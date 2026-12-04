@@ -21,7 +21,8 @@ static uint64_t gcd_u64(uint64_t a, uint64_t b) {
 /* Extract constant byte stride factor for a variable ptr_add offset (e.g. mul(idx, 56) or shl(idx, 3)).
  * Non-power-of-two strides are ONLY sound when the ptr_add chain is [inbounds] AND the mul is
  * [unsafe_s]; [unsafe_u] alone permits signed wraparound mod 2^64 (e.g. 1537228672809129301 * 12 = -4). */
-static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op, bool inbounds) {
+static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op,
+                                   bool inbounds, uint8_t ptr_bytes) {
     if (off_op.kind != PIR_OPER_VAL || off_op.u.val >= fn->values.len) return 1u;
     PirInstId did = fn->values.data[off_op.u.val].def_inst;
     if (did == PIR_INVALID_ID) return 1u;
@@ -40,7 +41,7 @@ static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op, boo
         }
     } else if (ins->op == PIR_OP_SHL && ins->operand_count == 2u) {
         int64_t sh = 0;
-        uint32_t bits = pir_type_bits(ins->ty, 8u);
+        uint32_t bits = pir_type_bits(ins->ty, ptr_bytes);
         if (bits > 0u && pir_op_const_i64(fn, ins->operands[1], &sh)) {
             if ((ins->flags & (PIR_FLAG_TRAP | PIR_FLAG_UNSAFE)) == 0u) {
                 sh = (int64_t)((uint64_t)sh & (uint64_t)(bits - 1u));
@@ -161,7 +162,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                     info.offset += d;
                 }
             } else {
-                uint64_t st = extract_var_stride(fn, ins->operands[1], all_inbounds);
+                uint64_t st = extract_var_stride(fn, ins->operands[1], all_inbounds, ptr_bytes);
                 info.stride = info.has_offset ? st : gcd_u64(info.stride, st);
                 info.has_offset = false;
             }
@@ -175,28 +176,6 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
     return info;
 }
 
-static uint32_t alias_resolve_global_id(const PirModule *mod, const PirPtrInfo *pi,
-                                        const char **canon_name_out) {
-    const char *canon = pir_mod_resolve_alias_name(mod, pi->global_name);
-    if (canon_name_out) *canon_name_out = canon;
-    if (!mod || !canon) return PIR_INVALID_ID;
-    if (pi->obj_id < mod->globals.len) {
-        const PirGlobal *g = &mod->globals.data[pi->obj_id];
-        if (g->name && strcmp(g->name, canon) == 0) {
-            return pi->obj_id;
-        }
-    }
-    uint32_t fallback = PIR_INVALID_ID;
-    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
-        const PirGlobal *g = &mod->globals.data[i];
-        if (g->name && strcmp(g->name, canon) == 0) {
-            if (g->linkage != PIR_LINK_EXTERN) return i;
-            if (fallback == PIR_INVALID_ID) fallback = i;
-        }
-    }
-    return fallback;
-}
-
 static bool same_base(const PirModule *mod, const PirPtrInfo *a, const PirPtrInfo *b,
                       uint32_t *ga_out, uint32_t *gb_out) {
     *ga_out = PIR_INVALID_ID;
@@ -206,8 +185,8 @@ static bool same_base(const PirModule *mod, const PirPtrInfo *a, const PirPtrInf
         if (mod) {
             const char *ca = NULL;
             const char *cb = NULL;
-            uint32_t ga = alias_resolve_global_id(mod, a, &ca);
-            uint32_t gb = alias_resolve_global_id(mod, b, &cb);
+            uint32_t ga = pir_mod_find_global_by_name(mod, a->global_name, a->obj_id, &ca);
+            uint32_t gb = pir_mod_find_global_by_name(mod, b->global_name, b->obj_id, &cb);
             *ga_out = ga;
             *gb_out = gb;
             if (ga != PIR_INVALID_ID && gb != PIR_INVALID_ID) return ga == gb;
@@ -269,6 +248,11 @@ static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *
         uint64_t stride = a.has_offset ? b.stride
                         : b.has_offset ? a.stride
                         : gcd_u64(a.stride, b.stride);
+        /* Without [inbounds] on both chains, pointer wraparound mod 2^(8*ptr_bytes) only
+         * preserves congruence modulo power-of-two divisors of stride. */
+        if (!a.all_inbounds || !b.all_inbounds) {
+            stride &= (UINT64_C(0) - stride);
+        }
         if (stride > 1u && sz1 > 0u && sz2 > 0u && sz1 <= stride && sz2 <= stride) {
             int64_t s  = (int64_t)stride;
             int64_t oa = ((a.offset % s) + s) % s;

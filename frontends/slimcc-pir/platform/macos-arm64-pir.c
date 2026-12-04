@@ -7,25 +7,7 @@
  * Adapted from slimcc (Copyright (c) 2019 Rui Ueyama;
  * Copyright (c) 2023-2026 Hsiang-Ying Fu; MIT License).
  */
-#include "slimcc.h"
-
-static const char *resolve_pirc(void) {
-  if (opt_pirc && opt_pirc[0])
-    return opt_pirc;
-  const char *env = getenv("PIRC");
-  if (env && env[0])
-    return env;
-
-  /* Try ../../build/pirc relative to slimcc-pir binary */
-  char *dir = dirname(strdup(argv0));
-  char *cand = format("%s/../../build/pirc", dir);
-  if (file_exists(cand))
-    return cand;
-  cand = format("%s/pirc", dir);
-  if (file_exists(cand))
-    return cand;
-  return "pirc";
-}
+#include "pir-common.h"
 
 static const char *resolve_sdkroot(void) {
   static const char *cached;
@@ -72,63 +54,51 @@ void platform_init_driver(void) {
 }
 
 void platform_init_cc1(void) {
-  bool is_target_macos = !pir_tinfo.loaded || strcmp(pir_tinfo.os, "macos") == 0;
-  if (is_target_macos) {
-    define_macro("__APPLE__", "1");
-    define_macro("__MACH__", "1");
-    define_macro("__APPLE_CC__", "6000");
-    define_macro("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000");
-    define_macro("__DARWIN_C_LEVEL", "200809L");
-    define_macro("__DYNAMIC__", "1");
-    define_macro("__PIC__", "2");
-    define_macro("__pic__", "2");
-    /* Prevent macOS SDK headers from trying to use clang blocks/availability/inline asm tricks */
-    define_macro("__NO_INLINE__", "1");
-    define_macro("__DARWIN_NO_LONG_LONG", "0");
-    /* macOS 15+ <math.h> unconditionally declares _Float16 prototypes */
-    define_macro("_Float16", "float");
-  }
-
-  init_ty_for_target();
+  pir_common_init_cc1("macos");
 }
 
 void platform_stdinc_paths(StringArray *paths) {
-  char *hdr_dir = format("%s/slimcc_headers", dirname(strdup(argv0)));
-  if (!file_exists(hdr_dir)) {
-    /* Try current working directory / frontends/slimcc-pir */
-    if (file_exists("slimcc_headers"))
-      hdr_dir = "slimcc_headers";
-    else if (file_exists("frontends/slimcc-pir/slimcc_headers"))
-      hdr_dir = "frontends/slimcc-pir/slimcc_headers";
-    else
-      error("can't find built-in headers");
-  }
+  char *hdr_dir = resolve_slimcc_headers();
+  const char *os = pir_effective_os("macos");
 
-  char *mac_fix = format("%s/platform_fix/macos_arm64", hdr_dir);
-  if (file_exists(mac_fix))
-    add_include_path(paths, mac_fix);
-  add_include_path(paths, format("%s/include", hdr_dir));
+  if (strcmp(os, "macos") == 0) {
+    char *mac_fix = format("%s/platform_fix/macos_arm64", hdr_dir);
+    if (file_exists(mac_fix))
+      add_include_path(paths, mac_fix);
+    add_include_path(paths, format("%s/include", hdr_dir));
 
-  const char *sdk = resolve_sdkroot();
-  if (sdk) {
-    add_include_path(paths, format("%s/usr/include", sdk));
-    static const char *const fw_subdirs[] = {
-      "System/Library/Frameworks",
-      "System/Library/SubFrameworks",
-      "Library/Frameworks",
-    };
-    for (size_t i = 0; i < sizeof(fw_subdirs) / sizeof(fw_subdirs[0]); i++) {
-      char *fw = format("%s/%s", sdk, fw_subdirs[i]);
-      if (file_exists(fw))
-        add_include_path(&sys_framework_paths, fw);
+    const char *sdk = resolve_sdkroot();
+    if (sdk) {
+      add_include_path(paths, format("%s/usr/include", sdk));
+      static const char *const fw_subdirs[] = {
+        "System/Library/Frameworks",
+        "System/Library/SubFrameworks",
+        "Library/Frameworks",
+      };
+      for (size_t i = 0; i < sizeof(fw_subdirs) / sizeof(fw_subdirs[0]); i++) {
+        char *fw = format("%s/%s", sdk, fw_subdirs[i]);
+        if (file_exists(fw))
+          add_include_path(&sys_framework_paths, fw);
+      }
+    } else {
+      add_include_path(paths, "/usr/include");
+      if (file_exists("/System/Library/Frameworks"))
+        add_include_path(&sys_framework_paths, "/System/Library/Frameworks");
+      if (file_exists("/Library/Frameworks"))
+        add_include_path(&sys_framework_paths, "/Library/Frameworks");
     }
-  } else {
-    add_include_path(paths, "/usr/include");
-    if (file_exists("/System/Library/Frameworks"))
-      add_include_path(&sys_framework_paths, "/System/Library/Frameworks");
-    if (file_exists("/Library/Frameworks"))
-      add_include_path(&sys_framework_paths, "/Library/Frameworks");
+    return;
   }
+
+  /* Cross-targeting non-macOS OS: avoid host macOS SDK headers. */
+  if (strcmp(os, "linux") == 0) {
+    char *linux_fix = format("%s/platform_fix/linux", hdr_dir);
+    if (file_exists(linux_fix))
+      add_include_path(paths, linux_fix);
+  }
+  add_include_path(paths, format("%s/include", hdr_dir));
+  if (opt_isysroot && opt_isysroot[0])
+    add_include_path(paths, format("%s/usr/include", opt_isysroot));
 }
 
 void platform_search_dirs(StringArray *paths) {
@@ -136,20 +106,6 @@ void platform_search_dirs(StringArray *paths) {
   if (sdk)
     strarray_push(paths, format("%s/usr/lib", sdk));
   strarray_push(paths, "/usr/lib");
-}
-
-void run_assembler(const char *input, const char *output) {
-  StringArray arr = {0};
-  strarray_push(&arr, resolve_pirc());
-  strarray_push(&arr, "--target");
-  strarray_push(&arr, opt_pir_target);
-  strarray_push(&arr, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : "-O2");
-  strarray_push(&arr, "-c");
-  strarray_push(&arr, input);
-  strarray_push(&arr, "-o");
-  strarray_push(&arr, output);
-  strarray_push(&arr, NULL);
-  run_subprocess(arr.data);
 }
 
 void run_host_assembler(const char *input, const char *output, bool preprocess,

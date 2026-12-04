@@ -114,20 +114,21 @@ static bool m68k_reg_dead_after(const MInst *insts, uint32_t len, uint32_t pos, 
     return false;
 }
 
-/* Check if scratch register `r` is a pure temporary (d5/d6/d7) never live across blocks. */
-static bool m68k_is_scratch_d(MPReg r) {
-    return r == M68K_D5 || r == M68K_D6 || r == M68K_D7;
+/* Check if scratch register `r` is a pure temporary (d5/d6/d7, excluding promoted d5) never live across blocks. */
+static bool m68k_is_scratch_d(MPReg r, bool d5_promoted) {
+    return (!d5_promoted && r == M68K_D5) || r == M68K_D6 || r == M68K_D7;
 }
 
-static bool m68k_reg_dead_after_or_scratch_end(const MInst *insts, uint32_t len, uint32_t pos, MPReg r) {
+static bool m68k_reg_dead_after_or_scratch_end(const MInst *insts, uint32_t len, uint32_t pos,
+                                               MPReg r, bool d5_promoted) {
     for (uint32_t k = pos + 1u; k < len; ++k) {
         const MInst *ins = &insts[k];
         if (ins->op == MI_NOP) continue;
         if (m68k_inst_reads_reg(ins, r)) return false;
         if (m68k_inst_writes_reg(ins, r)) return true;
-        if (m68k_is_barrier(ins)) return m68k_is_scratch_d(r);
+        if (m68k_is_barrier(ins)) return m68k_is_scratch_d(r, d5_promoted);
     }
-    return m68k_is_scratch_d(r);
+    return m68k_is_scratch_d(r, d5_promoted);
 }
 
 /* Resolve 1-instruction unconditional jump trampolines to get true CFG targets. */
@@ -640,7 +641,8 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
     /* Candidate callee-saved registers for promotion: %a2..%a5 (always unused by regalloc) + %d5 if unused! */
     MPReg a_cands[4] = { M68K_A(2u), M68K_A(3u), M68K_A(4u), M68K_A(5u) };
     bool  a_used[4]  = { false, false, false, false };
-    bool  d5_avail   = ((used_d_mask & (1u << 5u)) == 0u);
+    bool  d5_avail    = ((used_d_mask & (1u << 5u)) == 0u);
+    bool  d5_promoted = false;
 
     /* 1. Promote hottest remaining ALU spill slot into %d5 if unused (threshold weight >= 8). */
     if (d5_avail) {
@@ -654,6 +656,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
             slot_promo_reg[best_s] = M68K_D5;
             promo_gp_mask |= (1u << 5u);
             slot_is_inarg[best_s] = 0u;
+            d5_promoted = true;
         }
     }
 
@@ -698,7 +701,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                     ins->op_count = 0u;
                     if (sr != MREG_NONE && j > 0u && blk->insts.data[j - 1u].op == MI_LOAD_INARG &&
                         blk->insts.data[j - 1u].ops[0].u.preg == sr &&
-                        m68k_reg_dead_after_or_scratch_end(blk->insts.data, blk->insts.len, j, sr)) {
+                        m68k_reg_dead_after_or_scratch_end(blk->insts.data, blk->insts.len, j, sr, d5_promoted)) {
                         blk->insts.data[j - 1u].op = MI_NOP;
                         blk->insts.data[j - 1u].op_count = 0u;
                     }
@@ -713,7 +716,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                         if (j > 0u && blk->insts.data[j - 1u].op == MI_LOAD_INARG &&
                             blk->insts.data[j - 1u].width == 4u &&
                             blk->insts.data[j - 1u].ops[0].u.preg == sr &&
-                            m68k_reg_dead_after_or_scratch_end(blk->insts.data, blk->insts.len, j, sr)) {
+                            m68k_reg_dead_after_or_scratch_end(blk->insts.data, blk->insts.len, j, sr, d5_promoted)) {
                             blk->insts.data[j - 1u].ops[0] = mop_preg_def(pr);
                             ins->op = MI_NOP;
                             ins->op_count = 0u;
@@ -772,6 +775,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
 
     /* 2. Compute saved callee-saved GP (%d2..%d7, %a2..%a5) and FP (%fp2..%fp7) masks. */
     uint32_t gp_mask = (mf->used_callee_gp_mask & 0x00FCu) | (promo_gp_mask & 0x3CFCu);
+    mf->used_callee_gp_mask = gp_mask;
     uint32_t fp_mask = mf->used_callee_fp_mask & 0x00FCu; /* bits 2..7 => fp2..fp7 */
     uint64_t gp_saved_bytes = (uint64_t)pir_frame_popcount_u32(gp_mask) * 4u;
     uint64_t fp_saved_bytes = (uint64_t)pir_frame_popcount_u32(fp_mask) * 12u; /* 68040 extended = 12B */
@@ -945,7 +949,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                         out.data[j].ops[0].kind == MOP_PREG && out.data[j].ops[1].kind == MOP_PREG &&
                         out.data[j].ops[1].u.preg == tmp &&
                         (out.data[j].ops[0].u.preg == tmp ||
-                         m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp))) {
+                         m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp, d5_promoted))) {
                         out.data[j].ops[1] = mop_preg_use(src);
                         mi->op = MI_NOP; mi->op_count = 0u;
                         continue;
@@ -970,7 +974,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                             nx->ops[0].u.preg != tmp &&
                             ((nx->ops[0].u.preg == nx->ops[1].u.preg && nx->ops[2].u.preg == tmp) ||
                              (nx->op == MI_T2_ADD && nx->ops[0].u.preg == nx->ops[2].u.preg && nx->ops[1].u.preg == tmp)) &&
-                            m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp)) {
+                            m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp, d5_promoted)) {
                             if (nx->ops[2].u.preg == tmp) nx->ops[2] = mop_preg_use(ar);
                             else                          nx->ops[1] = mop_preg_use(ar);
                             mi->op = MI_NOP; mi->op_count = 0u;
@@ -985,7 +989,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                               nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg == tmp)) {
                             bool tmp_dead = ((nx->op == MI_T2_LD || nx->op == MI_T2_LD_IDX) &&
                                              nx->ops[0].u.preg == tmp) ||
-                                            m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp);
+                                            m68k_reg_dead_after_or_scratch_end(out.data, out.len, j, tmp, d5_promoted);
                             if (tmp_dead) {
                                 nx->ops[1] = mop_preg_use(ar);
                                 mi->op = MI_NOP; mi->op_count = 0u;
@@ -1001,7 +1005,7 @@ bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {
                             if (k < out.len && out.data[k].op == MI_T2_MOV &&
                                 out.data[k].ops[0].kind == MOP_PREG && out.data[k].ops[0].u.preg == ar &&
                                 out.data[k].ops[1].kind == MOP_PREG && out.data[k].ops[1].u.preg == tmp &&
-                                m68k_reg_dead_after_or_scratch_end(out.data, out.len, k, tmp)) {
+                                m68k_reg_dead_after_or_scratch_end(out.data, out.len, k, tmp, d5_promoted)) {
                                 nx->ops[0] = mop_preg_def(ar);
                                 nx->ops[1] = mop_preg_use(ar);
                                 mi->op = MI_NOP; mi->op_count = 0u;

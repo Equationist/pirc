@@ -13,6 +13,7 @@
 #include "backend/backend.h"
 #include "backend/asm_common.h"
 #include "backend/isel_common.h"
+#include "backend/s390x/s390x_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -68,15 +69,11 @@ static uint32_t s390_sym_add(S390SymPool *sp, const char *name, int64_t offset, 
     return id;
 }
 
-static bool fits_s16(int64_t v) { return v >= -32768 && v <= 32767; }
-static bool fits_s20(int64_t v) { return v >= -524288 && v <= 524287; }
-static bool fits_s32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
-
 static void emit_li64_reg(FILE *out, const char *reg, uint64_t val) {
     int64_t sv = (int64_t)val;
-    if (fits_s16(sv)) {
+    if (s390_fits_s16(sv)) {
         fprintf(out, "\tlghi %s, %" PRId64 "\n", reg, sv);
-    } else if (fits_s32(sv)) {
+    } else if (s390_fits_s32(sv)) {
         fprintf(out, "\tlgfi %s, %" PRId64 "\n", reg, sv);
     } else if (val <= 0xFFFFFFFFu) {
         fprintf(out, "\tllilf %s, %" PRIu64 "\n", reg, val);
@@ -88,7 +85,7 @@ static void emit_li64_reg(FILE *out, const char *reg, uint64_t val) {
 
 static const char *emit_addr_r1(FILE *out, MPReg base, int64_t disp, int64_t *out_disp) {
     const char *bn = s390_reg_name(base);
-    if (fits_s20(disp)) {
+    if (s390_fits_s20(disp)) {
         *out_disp = disp;
         return bn;
     }
@@ -104,7 +101,7 @@ static const char *emit_addr_r1_u12(FILE *out, MPReg base, int64_t disp, int64_t
         *out_disp = disp;
         return bn;
     }
-    if (fits_s20(disp)) {
+    if (s390_fits_s20(disp)) {
         fprintf(out, "\tlay %%r1, %" PRId64 "(%s)\n", disp, bn);
     } else {
         emit_li64_reg(out, "%r1", (uint64_t)disp);
@@ -114,65 +111,18 @@ static const char *emit_addr_r1_u12(FILE *out, MPReg base, int64_t disp, int64_t
     return "%r1";
 }
 
-static uint32_t s390_arr_es(MVecArr arr) {
-    switch (arr) {
-        case MARR_8B: case MARR_16B: return 0u;
-        case MARR_4H: case MARR_8H:  return 1u;
-        case MARR_2S: case MARR_4S:  return 2u;
-        case MARR_2D:                return 3u;
-        case MARR_NONE:              return 2u;
-    }
-    return 2u;
-}
-
 static char s390_es_ch(uint32_t es) {
     static const char CH[4] = { 'b', 'h', 'f', 'g' };
     return CH[es & 3u];
-}
-
-static uint64_t s390_bswap64(uint64_t x) {
-    return ((x & UINT64_C(0x00000000000000FF)) << 56u)
-         | ((x & UINT64_C(0x000000000000FF00)) << 40u)
-         | ((x & UINT64_C(0x0000000000FF0000)) << 24u)
-         | ((x & UINT64_C(0x00000000FF000000)) << 8u)
-         | ((x & UINT64_C(0x000000FF00000000)) >> 8u)
-         | ((x & UINT64_C(0x0000FF0000000000)) >> 24u)
-         | ((x & UINT64_C(0x00FF000000000000)) >> 40u)
-         | ((x & UINT64_C(0xFF00000000000000)) >> 56u);
-}
-
-static bool s390_cond_is_unsigned(MCond c) {
-    return c == MCOND_CC || c == MCOND_LS || c == MCOND_HI || c == MCOND_CS;
-}
-
-static uint32_t s390_int_mask(MCond c) {
-    /* SystemZ CC masks: EQ=8, LT=4, GT=2, UN/OVF=1 */
-    static const uint8_t M[16] = {
-        [MCOND_EQ] = 8u,  [MCOND_NE] = 7u,  [MCOND_LT] = 4u,  [MCOND_CC] = 4u,
-        [MCOND_LE] = 12u, [MCOND_LS] = 12u, [MCOND_GT] = 2u,  [MCOND_HI] = 2u,
-        [MCOND_GE] = 10u, [MCOND_CS] = 10u
-    };
-    return ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
-}
-
-static uint32_t s390_fp_mask(MCond c, uint32_t unord) {
-    /* SystemZ BFP compare CC masks: EQ=8, LT=4, GT=2, UN=1 */
-    static const uint8_t M[16] = {
-        [MCOND_EQ] = 8u, [MCOND_NE] = 6u, [MCOND_LT] = 4u,
-        [MCOND_LE] = 12u, [MCOND_GT] = 2u, [MCOND_GE] = 10u
-    };
-    uint32_t m = ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
-    if (unord != 0u) m |= 1u;
-    return m;
 }
 
 static void emit_s390_cmpi(FILE *out, const char *an, int64_t imm, bool is_u) {
     if (!is_u) {
         if (imm == 0) {
             fprintf(out, "\tltgr %s, %s\n", an, an);
-        } else if (fits_s16(imm)) {
+        } else if (s390_fits_s16(imm)) {
             fprintf(out, "\tcghi %s, %" PRId64 "\n", an, imm);
-        } else if (fits_s32(imm)) {
+        } else if (s390_fits_s32(imm)) {
             fprintf(out, "\tcgfi %s, %" PRId64 "\n", an, imm);
         } else {
             emit_li64_reg(out, "%r0", (uint64_t)imm);
@@ -240,8 +190,8 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tlgrl %s, .Lsy_%u_%u\n", dn, func_id, sid);
                 fprintf(out, "\tagr %s, %%r0\n", dn);
                 if (off != 0) {
-                    if (fits_s16(off))      fprintf(out, "\taghi %s, %" PRId64 "\n", dn, off);
-                    else if (fits_s32(off)) fprintf(out, "\tagfi %s, %" PRId64 "\n", dn, off);
+                    if (s390_fits_s16(off))      fprintf(out, "\taghi %s, %" PRId64 "\n", dn, off);
+                    else if (s390_fits_s32(off)) fprintf(out, "\tagfi %s, %" PRId64 "\n", dn, off);
                     else { emit_li64_reg(out, "%r0", (uint64_t)off); fprintf(out, "\tagr %s, %%r0\n", dn); }
                 }
             } else {
@@ -278,8 +228,8 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tlgr %%r0, %%r15\n");
             }
             if (fsz > 0) {
-                if (fits_s16(-fsz))      fprintf(out, "\taghi %%r15, %" PRId64 "\n", -fsz);
-                else if (fits_s32(-fsz)) fprintf(out, "\tagfi %%r15, %" PRId64 "\n", -fsz);
+                if (s390_fits_s16(-fsz))      fprintf(out, "\taghi %%r15, %" PRId64 "\n", -fsz);
+                else if (s390_fits_s32(-fsz)) fprintf(out, "\tagfi %%r15, %" PRId64 "\n", -fsz);
                 else { emit_li64_reg(out, "%r1", (uint64_t)(-fsz)); fprintf(out, "\tagr %%r15, %%r1\n"); }
             }
             if (use_fp) {
@@ -300,13 +250,13 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 int64_t disp = 48 + (int64_t)(rf - 6u) * 8;
                 fprintf(out, "\tlmg %%r%u, %%r15, %" PRId64 "(%%r11)\n", rf, disp);
             } else if (rf <= last_gp && last_gp == 15u && fsz > 0 &&
-                       fits_s20(fsz + 48 + (int64_t)(rf - 6u) * 8)) {
+                       s390_fits_s20(fsz + 48 + (int64_t)(rf - 6u) * 8)) {
                 int64_t disp = fsz + 48 + (int64_t)(rf - 6u) * 8;
                 fprintf(out, "\tlmg %%r%u, %%r15, %" PRId64 "(%%r15)\n", rf, disp);
             } else {
                 if (fsz > 0) {
-                    if (fits_s16(fsz))      fprintf(out, "\taghi %%r15, %" PRId64 "\n", fsz);
-                    else if (fits_s32(fsz)) fprintf(out, "\tagfi %%r15, %" PRId64 "\n", fsz);
+                    if (s390_fits_s16(fsz))      fprintf(out, "\taghi %%r15, %" PRId64 "\n", fsz);
+                    else if (s390_fits_s32(fsz)) fprintf(out, "\tagfi %%r15, %" PRId64 "\n", fsz);
                     else { emit_li64_reg(out, "%r1", (uint64_t)fsz); fprintf(out, "\tagr %%r15, %%r1\n"); }
                 }
                 if (rf <= last_gp) {
@@ -517,8 +467,8 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 MPReg a = ins->ops[1].u.preg;
                 int64_t imm = ins->ops[2].u.imm;
                 if (d != a) fprintf(out, "\tlgr %s, %s\n", s390_reg_name(d), s390_reg_name(a));
-                if (fits_s16(imm))      fprintf(out, "\tmghi %s, %" PRId64 "\n", s390_reg_name(d), imm);
-                else if (fits_s32(imm)) fprintf(out, "\tmsgfi %s, %" PRId64 "\n", s390_reg_name(d), imm);
+                if (s390_fits_s16(imm))      fprintf(out, "\tmghi %s, %" PRId64 "\n", s390_reg_name(d), imm);
+                else if (s390_fits_s32(imm)) fprintf(out, "\tmsgfi %s, %" PRId64 "\n", s390_reg_name(d), imm);
                 else { emit_li64_reg(out, "%r0", (uint64_t)imm); fprintf(out, "\tmsgr %s, %%r0\n", s390_reg_name(d)); }
             } else {
                 MPReg d = ins->ops[0].u.preg;
@@ -602,15 +552,15 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             int64_t imm = ins->ops[2].u.imm;
             if (imm == 0) {
                 if (d != s) fprintf(out, "\tlgr %s, %s\n", dn, sn);
-            } else if (d == s && fits_s16(imm)) {
+            } else if (d == s && s390_fits_s16(imm)) {
                 fprintf(out, "\taghi %s, %" PRId64 "\n", dn, imm);
-            } else if (imm >= 0 && imm <= 4095) {
+            } else if (s != S390_R0 && imm >= 0 && imm <= 4095) {
                 fprintf(out, "\tla %s, %" PRId64 "(%s)\n", dn, imm, sn);
-            } else if (fits_s16(imm)) {
+            } else if (s390_fits_s16(imm)) {
                 fprintf(out, "\taghik %s, %s, %" PRId64 "\n", dn, sn, imm);
-            } else if (fits_s20(imm)) {
+            } else if (s != S390_R0 && s390_fits_s20(imm)) {
                 fprintf(out, "\tlay %s, %" PRId64 "(%s)\n", dn, imm, sn);
-            } else if (d == s && fits_s32(imm)) {
+            } else if (d == s && s390_fits_s32(imm)) {
                 fprintf(out, "\tagfi %s, %" PRId64 "\n", dn, imm);
             } else {
                 emit_li64_reg(out, "%r0", (uint64_t)imm);
@@ -870,33 +820,18 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
 
             const char *cmpr = src_d ? "cdbr" : "cebr";
             const char *cmpm = src_d ? "cdb"  : "ceb";
-            PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, dw);
-            uint64_t lo_c = b.lo_f64_bits;
-            uint64_t hi_c = b.hi_f64_bits;
-            bool lo_lt = b.lo_use_lt;
-            if (!src_d) {
-                double dlo = 0.0, dhi = 0.0;
-                memcpy(&dlo, &b.lo_f64_bits, 8u);
-                memcpy(&dhi, &b.hi_f64_bits, 8u);
-                float flo = (float)dlo, fhi = (float)dhi;
-                uint32_t u32_lo = 0u, u32_hi = 0u;
-                memcpy(&u32_lo, &flo, 4u);
-                memcpy(&u32_hi, &fhi, 4u);
-                lo_c = u32_lo;
-                hi_c = u32_hi;
-                if (ins->is_signed && dw == 4u) lo_lt = true;
-            }
+            S390FptoiBounds b = s390_fptoi_bounds(ins->is_signed, dw, src_d);
 
             uint32_t l_nan = (*lbl_seq)++, l_min = (*lbl_seq)++,
                      l_max = (*lbl_seq)++, l_done = (*lbl_seq)++;
-            uint32_t cmin = s390_const_add(cpool, lo_c, src_d ? 8u : 4u);
-            uint32_t cmax = s390_const_add(cpool, hi_c, src_d ? 8u : 4u);
+            uint32_t cmin = s390_const_add(cpool, b.lo_bits, src_d ? 8u : 4u);
+            uint32_t cmax = s390_const_add(cpool, b.hi_bits, src_d ? 8u : 4u);
 
             fprintf(out, "\t%s %s, %s\n", cmpr, sn, sn);
             fprintf(out, "\tjgo .L%u_s%u\n", func_id, l_nan);
             fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmin);
             fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
-            fprintf(out, "\t%s .L%u_s%u\n", lo_lt ? "jgl" : "jgle", func_id, l_min);
+            fprintf(out, "\t%s .L%u_s%u\n", b.lo_use_lt ? "jgl" : "jgle", func_id, l_min);
             fprintf(out, "\tlarl %%r1, .Lfc_%u_%u\n", func_id, cmax);
             fprintf(out, "\t%s %s, 0(%%r1)\n", cmpm, sn);
             fprintf(out, "\tjghe .L%u_s%u\n", func_id, l_max);
@@ -1099,7 +1034,7 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             }
             fprintf(out, "\tsgr %%r15, %%r1\n");
             fprintf(out, "\tstg %%r11, 0(%%r15)\n");
-            if (fits_s16((int64_t)out_area)) {
+            if (s390_fits_s16((int64_t)out_area)) {
                 fprintf(out, "\taghik %s, %%r15, %" PRIu64 "\n", dn, out_area);
             } else {
                 emit_li64_reg(out, "%r0", out_area);
@@ -1123,7 +1058,7 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tstg %%r0, 0(%s)\n", ap);
             fprintf(out, "\tlghi %%r0, %" PRId64 "\n", fpr);
             fprintf(out, "\tstg %%r0, 8(%s)\n", ap);
-            if (fits_s20(oaa)) {
+            if (s390_fits_s20(oaa)) {
                 fprintf(out, "\tlay %%r0, %" PRId64 "(%%r11)\n", oaa);
             } else {
                 emit_li64_reg(out, "%r0", (uint64_t)oaa);
@@ -1617,6 +1552,43 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
+static uint32_t s390_est_inst_bytes(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_VEC_FCMP:
+        case MI_VEC_FADD:
+        case MI_VEC_FSUB:
+        case MI_VEC_FMUL:
+        case MI_VEC_FDIV:
+        case MI_VEC_FSQRT:
+            return (ins->arr == MARR_4S || ins->arr == MARR_2S) ? 192u : 24u;
+        case MI_T2_FCVT_F2I:
+            return 192u;
+        case MI_T2_ADJ_SP:
+            return 128u;
+        case MI_VEC_CVT:
+        case MI_VEC_SHUFFLE:
+            return 96u;
+        case MI_T2_PUSH:
+        case MI_T2_DIV:
+        case MI_VA_START:
+            return 64u;
+        case MI_T2_MUL:
+            return (ins->aux_id == 1u || ins->aux_id == 2u) ? 64u : 24u;
+        case MI_VEC_MUL:
+            return (ins->arr == MARR_2D) ? 64u : 24u;
+        case MI_T2_SYM_ADDR:
+        case MI_T2_ATOMIC_RMW:
+        case MI_T2_ATOMIC_CAS:
+            return 48u;
+        case MI_T2_CMP_SELECT:
+            return 32u;
+        case MI_NOP:
+            return 0u;
+        default:
+            return 24u;
+    }
+}
+
 static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
@@ -1633,9 +1605,13 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
 
-    uint32_t total_insts = 0u;
+    uint64_t est_bytes = 0u;
     for (uint32_t bi = 0u; bi < mf->blocks.len; ++bi) {
-        total_insts += mf->blocks.data[bi].insts.len;
+        if (bi > 0u && blk_skip && blk_skip[bi]) continue;
+        const MBlock *blk = &mf->blocks.data[bi];
+        for (uint32_t ji = 0u; ji < blk->insts.len; ++ji) {
+            est_bytes += (uint64_t)s390_est_inst_bytes(&blk->insts.data[ji]);
+        }
     }
 
     S390EmitCtx ec;
@@ -1646,7 +1622,7 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     ec.spool        = &spool;
     ec.lbl_seq      = &lbl_seq;
     ec.blk_redir    = blk_redir;
-    ec.use_short_cb = (total_insts < 400u);
+    ec.use_short_cb = (est_bytes < 60000u);
 
     pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_T2_B, true, emit_inst_s390x, &ec);
 

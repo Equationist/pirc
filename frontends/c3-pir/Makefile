@@ -208,6 +208,10 @@ $(GEN_DIR)/docs_template.h: $(C3C_SRC)/src/compiler/compiler.c
 	@mkdir -p $(GEN_DIR)
 	@printf '#pragma once\nstatic const unsigned char docs_html[] = { 0 };\nstatic const unsigned int docs_html_len = 0;\n' > $@
 
+$(UP_OBJ_DIR)/src/compiler/target.o: $(C3C_SRC)/src/compiler/target.c $(GEN_DIR)/git_hash.h $(GEN_DIR)/docs_template.h Makefile
+	@mkdir -p $(dir $@)
+	@$(CC) $(C3_COMMON_FLAGS) $(C3_UPSTREAM_WARN) -Dtype_setup=pir_type_setup_hook -c $< -o $@
+
 $(UP_OBJ_DIR)/%.o: $(C3C_SRC)/%.c $(GEN_DIR)/git_hash.h $(GEN_DIR)/docs_template.h
 	@mkdir -p $(dir $@)
 	@$(CC) $(C3_COMMON_FLAGS) $(C3_UPSTREAM_WARN) -c $< -o $@

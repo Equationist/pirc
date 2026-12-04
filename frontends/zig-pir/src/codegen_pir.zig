@@ -333,6 +333,7 @@ pub const FuncGen = struct {
                 if (val.isUndef(self.zcu)) {
                     const r = try self.freshReg();
                     switch (sc) {
+                        .f16 => try self.body.print("    {s} = const.f16 0.0\n", .{r}),
                         .f32 => try self.body.print("    {s} = const.f32 0.0\n", .{r}),
                         .f64 => try self.body.print("    {s} = const.f64 0.0\n", .{r}),
                         .ptr => try self.body.print("    {s} = const.ptr 0\n", .{r}),
@@ -368,8 +369,21 @@ pub const FuncGen = struct {
                     .float => |fl| {
                         const r = try self.freshReg();
                         switch (sc) {
+                            .f16 => {
+                                const h: f16 = switch (fl.storage) {
+                                    .f16 => |v| v,
+                                    .f32 => |v| @floatCast(v),
+                                    .f64 => |v| @floatCast(v),
+                                    .f128 => |v| @floatCast(v),
+                                    else => 0,
+                                };
+                                try self.body.print("    {s} = const.f16 ", .{r});
+                                try self.body.writeFloat16Lit(h);
+                                try self.body.writeByte('\n');
+                            },
                             .f32 => {
                                 const f: f32 = switch (fl.storage) {
+                                    .f16 => |v| @floatCast(v),
                                     .f32 => |v| v,
                                     .f64 => |v| @floatCast(v),
                                     .f128 => |v| @floatCast(v),
@@ -381,6 +395,7 @@ pub const FuncGen = struct {
                             },
                             .f64 => {
                                 const d: f64 = switch (fl.storage) {
+                                    .f16 => |v| @floatCast(v),
                                     .f64 => |v| v,
                                     .f32 => |v| @floatCast(v),
                                     .f128 => |v| @floatCast(v),
@@ -1636,12 +1651,25 @@ pub const FuncGen = struct {
     }
 
     fn emitFloatMath1(self: *FuncGen, operand: Air.Inst.Ref, ty: Type, fn32: []const u8, fn64: []const u8) !Val {
-        const sc = self.mod.classifyType(ty).scalar;
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        if (rep != .scalar) {
+            std.process.fatal("zig-pir: unsupported aggregate float math op ({s})", .{fn64});
+        }
+        const sc = rep.scalar;
         const v = (try self.resolveRef(operand)).expectReg();
         return self.callFloatMath1Reg(v, sc, fn32, fn64);
     }
 
     fn callFloatMath1Reg(self: *FuncGen, v: []const u8, sc: ScalarTy, fn32: []const u8, fn64: []const u8) !Val {
+        if (sc == .f16) {
+            const v32 = try self.freshReg();
+            try self.body.print("    {s} = fpext.f32 {s}\n", .{ v32, v });
+            const res32 = (try self.callFloatMath1Reg(v32, .f32, fn32, fn64)).expectReg();
+            const r16 = try self.freshReg();
+            try self.body.print("    {s} = fptrunc.f16 {s}\n", .{ r16, res32 });
+            return .{ .reg = r16 };
+        }
         const fname = if (sc == .f32) fn32 else fn64;
         const decl = try std.fmt.allocPrint(self.arena, "extern func @{s}(%x: {s}) -> {s} cc \"c\"", .{
             fname, sc.name(), sc.name(),
@@ -1653,6 +1681,16 @@ pub const FuncGen = struct {
     }
 
     fn callFloatMath2Reg(self: *FuncGen, a: []const u8, b: []const u8, sc: ScalarTy, fn32: []const u8, fn64: []const u8) !Val {
+        if (sc == .f16) {
+            const a32 = try self.freshReg();
+            const b32 = try self.freshReg();
+            try self.body.print("    {s} = fpext.f32 {s}\n", .{ a32, a });
+            try self.body.print("    {s} = fpext.f32 {s}\n", .{ b32, b });
+            const res32 = (try self.callFloatMath2Reg(a32, b32, .f32, fn32, fn64)).expectReg();
+            const r16 = try self.freshReg();
+            try self.body.print("    {s} = fptrunc.f16 {s}\n", .{ r16, res32 });
+            return .{ .reg = r16 };
+        }
         const fname = if (sc == .f32) fn32 else fn64;
         const decl = try std.fmt.allocPrint(self.arena, "extern func @{s}(%a: {s}, %b: {s}) -> {s} cc \"c\"", .{
             fname, sc.name(), sc.name(), sc.name(),
@@ -1875,10 +1913,17 @@ pub const FuncGen = struct {
     }
 
     fn emitFpConv(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, op: []const u8) !Val {
-        const dst_sc = self.mod.classifyType(dst_ty).scalar;
-        const v = (try self.resolveRef(operand)).expectReg();
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
         const src_ty = self.air.typeOf(operand, self.ip);
-        const src_sc = self.mod.classifyType(src_ty).scalar;
+        const src_rep = self.mod.classifyType(src_ty);
+        if (src_rep == .none) return .none;
+        if (src_rep != .scalar or dst_rep != .scalar) {
+            std.process.fatal("zig-pir: unsupported aggregate float conversion ({s})", .{op});
+        }
+        const dst_sc = dst_rep.scalar;
+        const src_sc = src_rep.scalar;
+        const v = (try self.resolveRef(operand)).expectReg();
         if (src_sc == dst_sc) return .{ .reg = v };
         const r = try self.freshReg();
         try self.body.print("    {s} = {s}.{s} {s}\n", .{ r, op, dst_sc.name(), v });
@@ -1888,6 +1933,12 @@ pub const FuncGen = struct {
     fn emitIntFromFloat(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
         const dst_rep = self.mod.classifyType(dst_ty);
         if (dst_rep == .none) return .none;
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const src_rep = self.mod.classifyType(src_ty);
+        if (src_rep == .none) return .none;
+        if (src_rep != .scalar or dst_rep != .scalar) {
+            std.process.fatal("zig-pir: unsupported aggregate int_from_float conversion", .{});
+        }
         const dst_sc = dst_rep.scalar;
         const v = (try self.resolveRef(operand)).expectReg();
         const signed = self.mod.isSignedInt(dst_ty);
@@ -1898,8 +1949,15 @@ pub const FuncGen = struct {
     }
 
     fn emitFloatFromInt(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type) !Val {
-        const dst_sc = self.mod.classifyType(dst_ty).scalar;
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
         const src_ty = self.air.typeOf(operand, self.ip);
+        const src_rep = self.mod.classifyType(src_ty);
+        if (src_rep == .none) return .none;
+        if (src_rep != .scalar or dst_rep != .scalar) {
+            std.process.fatal("zig-pir: unsupported aggregate float_from_int conversion", .{});
+        }
+        const dst_sc = dst_rep.scalar;
         const v = (try self.resolveRef(operand)).expectReg();
         const signed = self.mod.isSignedInt(src_ty);
         const op = if (signed) "sitofp" else "uitofp";
@@ -3102,13 +3160,19 @@ pub const FuncGen = struct {
                 .scalar => |sc| {
                     var arg_reg = val;
                     var out_sc = sc;
-                    // C default argument promotions for variadic calls (float -> double, small int -> i32).
+                    // C default argument promotions for variadic calls (float -> double, small int -> c_int).
                     if (is_vararg and is_c) {
-                        if (sc == .f32) {
+                        const is_16bit_c_int = self.mod.target.cTypeByteSize(.int) == 2 or self.mod.ptr_bytes == 2;
+                        if (sc == .f16 or sc == .f32) {
                             const w = try self.freshReg();
                             try self.body.print("    {s} = fpext.f64 {s}\n", .{ w, val });
                             arg_reg = w;
                             out_sc = .f64;
+                        } else if (is_16bit_c_int) {
+                            if (sc == .i8) {
+                                arg_reg = try self.coerceIntScalar(val, sc, .i16, self.mod.isSignedInt(arg_ty));
+                                out_sc = .i16;
+                            }
                         } else if (sc == .i8 or sc == .i16) {
                             arg_reg = try self.coerceIntScalar(val, sc, .i32, self.mod.isSignedInt(arg_ty));
                             out_sc = .i32;
@@ -3191,20 +3255,53 @@ pub const FuncGen = struct {
         try decl.print("extern func @{s}(", .{fname});
         var arg_regs: std.ArrayList([]const u8) = .empty;
         defer arg_regs.deinit(self.gpa);
+
+        var ret_slot: ?[]const u8 = null;
+        var first = true;
+        if (ret_rep == .aggregate) {
+            const rs = try self.emitEntryAlloca(ret_ty.abiSize(self.zcu), self.mod.getAlignBytes(ret_ty));
+            ret_slot = rs;
+            try arg_regs.append(self.gpa, rs);
+            const tname = try self.mod.getOrRegisterCAbiType(ret_ty);
+            try decl.writeAll("%ret_out: retbuf(");
+            try decl.writeGlobalSym(tname);
+            try decl.writeByte(')');
+            first = false;
+        }
         for (u.args, 0..) |aref, idx| {
             const aty = self.air.typeOf(aref, self.ip);
-            const sc = self.mod.classifyType(aty).scalar;
+            const arep = self.mod.classifyType(aty);
+            if (arep == .none) continue;
             const r = (try self.resolveRef(aref)).expectReg();
-            try arg_regs.append(self.gpa, r);
-            if (idx > 0) try decl.writeAll(", ");
-            try decl.print("%a{d}: {s}", .{ idx, sc.name() });
+            if (!first) try decl.writeAll(", ");
+            first = false;
+            switch (arep) {
+                .none => unreachable,
+                .scalar => |sc| {
+                    try arg_regs.append(self.gpa, r);
+                    try decl.print("%a{d}: {s}", .{ idx, sc.name() });
+                    try self.mod.writeSmallIntExtAttr(&decl, aty, sc);
+                },
+                .aggregate => {
+                    const copy_slot = try self.emitEntryAlloca(aty.abiSize(self.zcu), self.mod.getAlignBytes(aty));
+                    try self.emitMemcpy(copy_slot, r, aty.abiSize(self.zcu), self.mod.getAlignBytes(aty));
+                    try arg_regs.append(self.gpa, copy_slot);
+                    const tname = try self.mod.getOrRegisterCAbiType(aty);
+                    try decl.print("%a{d}: byval(", .{idx});
+                    try decl.writeGlobalSym(tname);
+                    try decl.writeByte(')');
+                },
+            }
         }
         try decl.writeAll(") -> ");
         switch (ret_rep) {
             .scalar => |s| try decl.writeAll(s.name()),
-            else => try decl.writeAll("void"),
+            .none, .aggregate => try decl.writeAll("void"),
         }
         try decl.writeAll(" cc \"c\"");
+        if (ret_rep == .scalar) {
+            try self.mod.writeSmallIntExtAttr(&decl, ret_ty, ret_rep.scalar);
+        }
         try self.mod.registerHelperExtern(fname, decl.items());
 
         var res_reg: ?[]const u8 = null;
@@ -3219,6 +3316,7 @@ pub const FuncGen = struct {
             try self.body.writeAll(ar);
         }
         try self.body.writeAll(")\n");
+        if (ret_slot) |rs| return .{ .reg = rs };
         if (res_reg) |rr| return .{ .reg = rr };
         return .none;
     }
@@ -3239,9 +3337,56 @@ pub const FuncGen = struct {
 
     fn atomicIntScalar(sc: ScalarTy) ScalarTy {
         return switch (sc) {
+            .f16 => .i16,
             .f32 => .i32,
             .f64 => .i64,
             else => sc,
+        };
+    }
+
+    fn atomicCarrierScalar(self: *const FuncGen, ty: Type, rep: PirRep) ScalarTy {
+        return switch (rep) {
+            .aggregate => ScalarTy.intForBits(ty.abiSize(self.zcu) * 8),
+            .scalar => |sc| atomicIntScalar(sc),
+            .none => unreachable,
+        };
+    }
+
+    fn emitAtomicValToInt(self: *FuncGen, val_reg: []const u8, ty: Type, rep: PirRep, int_sc: ScalarTy) ![]const u8 {
+        return switch (rep) {
+            .aggregate => {
+                const r = try self.freshReg();
+                try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, int_sc.name(), val_reg, self.mod.getAlignBytes(ty) });
+                return r;
+            },
+            .scalar => |sc| {
+                if (sc.isFloat()) {
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, int_sc.name(), val_reg });
+                    return r;
+                }
+                return val_reg;
+            },
+            .none => unreachable,
+        };
+    }
+
+    fn emitAtomicIntToVal(self: *FuncGen, int_reg: []const u8, ty: Type, rep: PirRep, int_sc: ScalarTy) ![]const u8 {
+        return switch (rep) {
+            .aggregate => {
+                const slot = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
+                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ int_sc.name(), int_reg, slot, self.mod.getAlignBytes(ty) });
+                return slot;
+            },
+            .scalar => |sc| {
+                if (sc.isFloat()) {
+                    const r = try self.freshReg();
+                    try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, sc.name(), int_reg });
+                    return r;
+                }
+                return try self.normalizeInt(int_reg, ty);
+            },
+            .none => unreachable,
         };
     }
 
@@ -3249,31 +3394,10 @@ pub const FuncGen = struct {
         const rep = self.mod.classifyType(ty);
         if (rep == .none) return .none;
         const ptr = (try self.resolveRef(al.ptr)).expectReg();
-        switch (rep) {
-            .none => unreachable,
-            .scalar => |sc| {
-                if (sc.isFloat()) {
-                    const isc = atomicIntScalar(sc);
-                    const raw = try self.freshReg();
-                    const r = try self.freshReg();
-                    try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ raw, isc.name(), ptr, pirMemOrder(al.order) });
-                    try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, sc.name(), raw });
-                    return .{ .reg = r };
-                }
-                const r = try self.freshReg();
-                try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ r, sc.name(), ptr, pirMemOrder(al.order) });
-                return .{ .reg = try self.normalizeInt(r, ty) };
-            },
-            .aggregate => {
-                const sz = ty.abiSize(self.zcu);
-                const isc = ScalarTy.intForBits(sz * 8);
-                const r = try self.freshReg();
-                try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ r, isc.name(), ptr, pirMemOrder(al.order) });
-                const slot = try self.emitEntryAlloca(sz, self.mod.getAlignBytes(ty));
-                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ isc.name(), r, slot, self.mod.getAlignBytes(ty) });
-                return .{ .reg = slot };
-            },
-        }
+        const isc = self.atomicCarrierScalar(ty, rep);
+        const raw = try self.freshReg();
+        try self.body.print("    {s} = atomic_load.{s} {s} [{s}]\n", .{ raw, isc.name(), ptr, pirMemOrder(al.order) });
+        return .{ .reg = try self.emitAtomicIntToVal(raw, ty, rep, isc) };
     }
 
     fn emitAtomicStore(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ord: []const u8) !Val {
@@ -3282,26 +3406,9 @@ pub const FuncGen = struct {
         if (rep == .none) return .none;
         const ptr = (try self.resolveRef(bin.lhs)).expectReg();
         const val = (try self.resolveRef(bin.rhs)).expectReg();
-        switch (rep) {
-            .none => unreachable,
-            .scalar => |sc| {
-                if (sc.isFloat()) {
-                    const isc = atomicIntScalar(sc);
-                    const raw = try self.freshReg();
-                    try self.body.print("    {s} = bitcast.{s} {s}\n", .{ raw, isc.name(), val });
-                    try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ isc.name(), raw, ptr, ord });
-                } else {
-                    try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ sc.name(), val, ptr, ord });
-                }
-            },
-            .aggregate => {
-                const sz = val_ty.abiSize(self.zcu);
-                const isc = ScalarTy.intForBits(sz * 8);
-                const raw = try self.freshReg();
-                try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ raw, isc.name(), val, self.mod.getAlignBytes(val_ty) });
-                try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ isc.name(), raw, ptr, ord });
-            },
-        }
+        const isc = self.atomicCarrierScalar(val_ty, rep);
+        const raw = try self.emitAtomicValToInt(val, val_ty, rep, isc);
+        try self.body.print("    atomic_store.{s} {s}, {s} [{s}]\n", .{ isc.name(), raw, ptr, ord });
         return .none;
     }
 
@@ -3314,28 +3421,24 @@ pub const FuncGen = struct {
         const ord = pirMemOrder(extra.ordering());
         const is_agg = (rep == .aggregate);
         const is_float = (!is_agg and rep.scalar.isFloat());
+        const sc = self.atomicCarrierScalar(ty, rep);
 
         if (is_float) {
             const fsc = rep.scalar;
-            const isc = atomicIntScalar(fsc);
             if (extra.op() == .Xchg) {
-                const val_bits = try self.freshReg();
+                const val_bits = try self.emitAtomicValToInt(val_raw, ty, rep, sc);
                 const old_bits = try self.freshReg();
-                const res = try self.freshReg();
-                try self.body.print("    {s} = bitcast.{s} {s}\n", .{ val_bits, isc.name(), val_raw });
-                try self.body.print("    {s} = atomic_rmw.xchg.{s} {s}, {s} [{s}]\n", .{ old_bits, isc.name(), ptr, val_bits, ord });
-                try self.body.print("    {s} = bitcast.{s} {s}\n", .{ res, fsc.name(), old_bits });
-                return .{ .reg = res };
+                try self.body.print("    {s} = atomic_rmw.xchg.{s} {s}, {s} [{s}]\n", .{ old_bits, sc.name(), ptr, val_bits, ord });
+                return .{ .reg = try self.emitAtomicIntToVal(old_bits, ty, rep, sc) };
             }
             const hdr = try self.freshBlock("rmw_fcas");
             const exit_b = try self.freshBlock("rmw_fdone");
             const init_old = try self.freshReg();
-            try self.body.print("    {s} = atomic_load.{s} {s} [relaxed]\n", .{ init_old, isc.name(), ptr });
+            try self.body.print("    {s} = atomic_load.{s} {s} [relaxed]\n", .{ init_old, sc.name(), ptr });
             try self.body.print("    jmp {s}({s})\n", .{ hdr, init_old });
             const cur = try self.freshReg();
-            try self.startBlockWithParam(hdr, cur, isc);
-            const cur_f = try self.freshReg();
-            try self.body.print("    {s} = bitcast.{s} {s}\n", .{ cur_f, fsc.name(), cur });
+            try self.startBlockWithParam(hdr, cur, sc);
+            const cur_f = try self.emitAtomicIntToVal(cur, ty, rep, sc);
             const next_f = try self.freshReg();
             const fop = switch (extra.op()) {
                 .Add => "fadd",
@@ -3345,28 +3448,20 @@ pub const FuncGen = struct {
                 else => unreachable,
             };
             try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ next_f, fop, fsc.name(), cur_f, val_raw });
-            const next_bits = try self.freshReg();
-            try self.body.print("    {s} = bitcast.{s} {s}\n", .{ next_bits, isc.name(), next_f });
+            const next_bits = try self.emitAtomicValToInt(next_f, ty, rep, sc);
             const fail_ord = if (extra.ordering() == .release or extra.ordering() == .acq_rel) "relaxed" else ord;
             const prev = try self.freshReg();
             const ok = try self.freshReg();
             try self.body.print("    {s}, {s} = atomic_cmpxchg.{s} {s}, {s}, {s} [{s}, {s}] [weak]\n", .{
-                prev, ok, isc.name(), ptr, cur, next_bits, ord, fail_ord,
+                prev, ok, sc.name(), ptr, cur, next_bits, ord, fail_ord,
             });
             const res_bits = try self.freshReg();
             try self.body.print("    br {s}, {s}({s}), {s}({s})\n", .{ ok, exit_b, prev, hdr, prev });
-            try self.startBlockWithParam(exit_b, res_bits, isc);
-            const res_f = try self.freshReg();
-            try self.body.print("    {s} = bitcast.{s} {s}\n", .{ res_f, fsc.name(), res_bits });
-            return .{ .reg = res_f };
+            try self.startBlockWithParam(exit_b, res_bits, sc);
+            return .{ .reg = try self.emitAtomicIntToVal(res_bits, ty, rep, sc) };
         }
 
-        const sc: ScalarTy = if (is_agg) ScalarTy.intForBits(ty.abiSize(self.zcu) * 8) else rep.scalar;
-        const val = if (is_agg) blk: {
-            const lv = try self.freshReg();
-            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ lv, sc.name(), val_raw, self.mod.getAlignBytes(ty) });
-            break :blk lv;
-        } else val_raw;
+        const val = try self.emitAtomicValToInt(val_raw, ty, rep, sc);
         const bits = self.mod.intBitWidth(ty);
         const is_nonpow2_int = !is_agg and bits > 0 and bits < sc.bitWidth(self.mod.ptr_bits);
         const pir_op: ?[]const u8 = switch (extra.op()) {
@@ -3381,12 +3476,7 @@ pub const FuncGen = struct {
         if (pir_op) |op| {
             const r = try self.freshReg();
             try self.body.print("    {s} = atomic_rmw.{s}.{s} {s}, {s} [{s}]\n", .{ r, op, sc.name(), ptr, val, ord });
-            if (is_agg) {
-                const slot = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
-                try self.body.print("    store.{s} {s}, {s}, align {d}\n", .{ sc.name(), r, slot, self.mod.getAlignBytes(ty) });
-                return .{ .reg = slot };
-            }
-            return .{ .reg = try self.normalizeInt(r, ty) };
+            return .{ .reg = try self.emitAtomicIntToVal(r, ty, rep, sc) };
         }
         // Emulate min/max/nand (and non-pow2 add/sub) via CAS loop!
         const hdr = try self.freshBlock("rmw_cas");
@@ -3429,42 +3519,19 @@ pub const FuncGen = struct {
         const res = try self.freshReg();
         try self.body.print("    br {s}, {s}({s}), {s}({s})\n", .{ ok, exit_b, prev, hdr, prev });
         try self.startBlockWithParam(exit_b, res, sc);
-        return .{ .reg = try self.normalizeInt(res, ty) };
+        return .{ .reg = try self.emitAtomicIntToVal(res, ty, rep, sc) };
     }
 
     fn emitCmpxchg(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), opt_ty: Type, is_weak: bool) !Val {
         const extra = self.air.extraData(Air.Cmpxchg, ty_pl.payload).data;
         const child_ty = opt_ty.optionalChild(self.zcu);
         const child_rep = self.mod.classifyType(child_ty);
-        const is_agg = (child_rep == .aggregate);
-        const is_float = (!is_agg and child_rep.scalar.isFloat());
-        const sc: ScalarTy = if (is_agg)
-            ScalarTy.intForBits(child_ty.abiSize(self.zcu) * 8)
-        else if (is_float)
-            atomicIntScalar(child_rep.scalar)
-        else
-            child_rep.scalar;
+        const sc = self.atomicCarrierScalar(child_ty, child_rep);
         const ptr = (try self.resolveRef(extra.ptr)).expectReg();
         const exp_raw = (try self.resolveRef(extra.expected_value)).expectReg();
         const new_raw = (try self.resolveRef(extra.new_value)).expectReg();
-        const exp = if (is_agg) blk: {
-            const r = try self.freshReg();
-            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), exp_raw, self.mod.getAlignBytes(child_ty) });
-            break :blk r;
-        } else if (is_float) blk: {
-            const r = try self.freshReg();
-            try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, sc.name(), exp_raw });
-            break :blk r;
-        } else exp_raw;
-        const new_v = if (is_agg) blk: {
-            const r = try self.freshReg();
-            try self.body.print("    {s} = load.{s} {s}, align {d}\n", .{ r, sc.name(), new_raw, self.mod.getAlignBytes(child_ty) });
-            break :blk r;
-        } else if (is_float) blk: {
-            const r = try self.freshReg();
-            try self.body.print("    {s} = bitcast.{s} {s}\n", .{ r, sc.name(), new_raw });
-            break :blk r;
-        } else new_raw;
+        const exp = try self.emitAtomicValToInt(exp_raw, child_ty, child_rep, sc);
+        const new_v = try self.emitAtomicValToInt(new_raw, child_ty, child_rep, sc);
         const succ_ord = pirMemOrder(extra.successOrder());
         const fail_ord = pirMemOrder(extra.failureOrder());
 

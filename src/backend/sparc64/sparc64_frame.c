@@ -9,11 +9,8 @@
  * resolves empty jump trampolines, and runs the shared post-RA peephole & branch-inversion pass.
  */
 
-#include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
-
-#include <stdlib.h>
 
 static bool sparc64_post_ra_is_pure(const MInst *ins) {
     if (ins->op_count == 0u || ins->ops[0].kind != MOP_PREG) return false;
@@ -65,33 +62,6 @@ bool pir_sparc64_frame_lower(MFunc *mf, PirDiag *diag) {
     if (!pir_frame_lower_sparc(mf, true)) return false;
 
     uint32_t nb = mf->blocks.len;
-    if (nb > 0u) {
-        /* Redirect jump/branch/jtable targets past single-jump trampolines so post-RA
-         * branch inversion sees true loop backedges and never falls into a skipped block. */
-        uint32_t *blk_redir = NULL;
-        bool     *blk_skip  = NULL;
-        pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
-        for (uint32_t b = 0u; b < nb; ++b) {
-            MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                MInst *ins = &blk->insts.data[j];
-                for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id < nb) {
-                        ins->ops[k].u.block_id = blk_redir[ins->ops[k].u.block_id];
-                    }
-                }
-            }
-        }
-        for (uint32_t jt_i = 0u; jt_i < mf->jtables.len; ++jt_i) {
-            MJTable *jt = &mf->jtables.data[jt_i];
-            for (uint32_t e = 0u; e < jt->num_entries; ++e) {
-                if (jt->targets[e] < nb) jt->targets[e] = blk_redir[jt->targets[e]];
-            }
-        }
-        free(blk_redir);
-        free(blk_skip);
-    }
-
     pir_mir_post_ra_opt(mf, &SPARC64_POST_RA_OPS);
 
     /* Compact MI_NOPs out of all blocks. */

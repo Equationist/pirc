@@ -231,7 +231,7 @@ static const CrossAsmDesc CROSS_ASM_TABLE[] = {
     { PIR_ARCH_S390X,       "PIRC_S390X_CC",       "s390x-unknown-linux-gnu",
       { "-march=z13", "-fno-pic", NULL, NULL, NULL } },
     { PIR_ARCH_LOONGARCH64, "PIRC_LOONGARCH64_CC", NULL,
-      { "-mabi=lp64d", "-fno-pic", NULL, NULL, NULL } },
+      { "-mabi=lp64d", "-mlsx", "-fno-pic", NULL, NULL } },
 };
 
 static bool assemble_to_obj(const char *asm_path, const char *obj_path,
@@ -452,9 +452,13 @@ int main(int argc, char **argv) {
             do_verify = true;
             want_hir  = true;
         } else if (strncmp(arg, "--target=", 9u) == 0) {
+            if (arg[9] == '\0') {
+                fprintf(stderr, "pirc: '--target=' requires a triple argument\n");
+                return 1;
+            }
             target_override = arg + 9;
         } else if (strcmp(arg, "--target") == 0) {
-            if (i + 1 >= argc) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 fprintf(stderr, "pirc: '--target' requires a triple argument\n");
                 return 1;
             }
@@ -497,6 +501,19 @@ int main(int argc, char **argv) {
     if (do_list_tgts) {
         pir_target_list_all(stdout);
         return 0;
+    }
+
+    if (target_override) {
+        PirTargetSpec chk_spec;
+        if (!pir_target_from_triple(target_override, &chk_spec)) {
+            fprintf(stderr, "pirc: invalid or unsupported target triple '%s'\n", target_override);
+            return 1;
+        }
+    }
+
+    if (force_direct_obj && use_external_as) {
+        fprintf(stderr, "pirc: conflicting options '--direct-obj' and '--use-external-as'\n");
+        return 1;
     }
 
     if (do_print_tinfo) {

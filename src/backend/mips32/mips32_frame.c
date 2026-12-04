@@ -20,6 +20,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/mips32/mips32_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -56,32 +57,6 @@ static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     emit_add_off(out, MIPS_SP, MIPS_SP, delta, MIPS_SCRATCH_GP1, loc);
 }
 
-static uint64_t mips32_preg_bit(MPReg p) {
-    if (mips_is_fp_preg(p)) {
-        return UINT64_C(1) << (32u + (mips_reg_num(p) & 31u));
-    }
-    uint32_t r = mips_reg_num(p) & 31u;
-    if (r == 0u) return 0u; /* $0 is hardwired zero */
-    return UINT64_C(1) << r;
-}
-
-static void mips32_inst_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *out_wr) {
-    uint64_t rd = 0u, wr = 0u;
-    for (uint32_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG) {
-            uint64_t bit = mips32_preg_bit(ins->ops[k].u.preg);
-            if (ins->ops[k].is_use) rd |= bit;
-            if (ins->ops[k].is_def) wr |= bit;
-        }
-    }
-    if (ins->op == MI_T2_SELECT || ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI ||
-        ins->op == MI_RV32_FEQ || ins->op == MI_RV32_FLT || ins->op == MI_RV32_FLE) {
-        wr |= (UINT64_C(1) << 1u); /* $1 ($at) clobbered by macro expansions */
-    }
-    *out_rd = rd;
-    *out_wr = wr;
-}
-
 static bool mips32_is_movable_alu(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_RV32_ADD:   case MI_RV32_SUB:   case MI_RV32_ADDI:
@@ -102,21 +77,6 @@ static bool mips32_is_movable_alu(const MInst *ins) {
     if ((wr & (UINT64_C(1) << 29u)) != 0u) return false; /* Never reorder $sp adjustments */
     if ((wr & (UINT64_C(1) << 1u)) != 0u)  return false; /* Never reorder $1 */
     return true;
-}
-
-static bool mips32_is_sched_barrier(const MInst *ins) {
-    if (ins->is_call) return true;
-    switch ((unsigned)ins->op) {
-        case MI_RV32_BCC: case MI_T2_BCI: case MI_T2_FBC:
-        case MI_RV32_J:   case MI_RV32_RET: case MI_RV32_UNIMP:
-        case MI_RV32_CALL: case MI_RV32_CALL_IND:
-        case MI_RV32_SWITCH_TBL: case MI_RV32_FENCE:
-        case MI_RV32_ATOMIC_RMW: case MI_RV32_ATOMIC_CAS:
-        case MI_RV32_MOV_SP:
-            return true;
-        default:
-            return false;
-    }
 }
 
 static void mips32_post_ra_opt(MFunc *mf) {
@@ -173,8 +133,8 @@ static void mips32_post_ra_opt(MFunc *mf) {
                 MOpcode pair_op = (ins->op == MI_RV32_DIV)  ? MI_RV32_REM
                                 : (ins->op == MI_RV32_DIVU) ? MI_RV32_REMU
                                 : (ins->op == MI_RV32_REM)  ? MI_RV32_DIV : MI_RV32_DIVU;
-                uint64_t src_mask = mips32_preg_bit(s1) | mips32_preg_bit(s2);
-                if ((mips32_preg_bit(d0) & src_mask) == 0u) {
+                uint64_t src_mask = mips32_preg_bits(s1, 4u) | mips32_preg_bits(s2, 4u);
+                if ((mips32_preg_bits(d0, 4u) & src_mask) == 0u) {
                     for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
                         MInst *ni = &blk->insts.data[k];
                         if (ni->op == MI_NOP) continue;
@@ -188,7 +148,7 @@ static void mips32_post_ra_opt(MFunc *mf) {
                             ni->op == MI_RV32_MULHU || ni->op == MI_T2_MUL_WIDE ||
                             ni->op == MI_RV32_DIV || ni->op == MI_RV32_DIVU ||
                             ni->op == MI_RV32_REM || ni->op == MI_RV32_REMU ||
-                            mips32_is_sched_barrier(ni)) {
+                            mips32_is_barrier(ni)) {
                             break;
                         }
                         uint64_t nrd = 0u, nwr = 0u;
@@ -207,12 +167,12 @@ static void mips32_post_ra_opt(MFunc *mf) {
             if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG) continue;
             MPReg rd = ins->ops[0].u.preg;
             if (rd == MIPS_SP || rd == MIPS_ZERO) continue;
-            uint64_t rbit = mips32_preg_bit(rd);
+            uint64_t rbit = mips32_preg_bits(rd, 4u);
             bool overwritten = false;
             for (uint32_t k = j + 1u; k < blk->insts.len; ++k) {
                 const MInst *ni = &blk->insts.data[k];
                 if (ni->op == MI_NOP) continue;
-                if (mips32_is_sched_barrier(ni)) break;
+                if (mips32_is_barrier(ni)) break;
                 uint64_t nrd = 0u, nwr = 0u;
                 mips32_inst_rw_masks(ni, &nrd, &nwr);
                 if ((nrd & rbit) != 0u) break;
@@ -233,7 +193,7 @@ static void mips32_post_ra_opt(MFunc *mf) {
             const MInst *ld = &blk->insts.data[i];
             if (ld->op != MI_RV32_LD && ld->op != MI_RV32_FLD) continue;
             if (ld->op_count < 2u || ld->ops[0].kind != MOP_PREG) continue;
-            uint64_t ld_dst = mips32_preg_bit(ld->ops[0].u.preg);
+            uint64_t ld_dst = mips32_preg_bits(ld->ops[0].u.preg, ld->width);
             if (ld_dst == 0u) continue;
             uint64_t next_rd = 0u, next_wr = 0u;
             mips32_inst_rw_masks(&blk->insts.data[i + 1u], &next_rd, &next_wr);
@@ -243,7 +203,7 @@ static void mips32_post_ra_opt(MFunc *mf) {
             bool fixed = false;
             uint32_t limit = (i + 7u < blk->insts.len) ? (i + 7u) : blk->insts.len;
             for (uint32_t k = i + 2u; k < limit; ++k) {
-                if (mips32_is_sched_barrier(&blk->insts.data[k - 1u])) break;
+                if (mips32_is_barrier(&blk->insts.data[k - 1u])) break;
                 const MInst *cand = &blk->insts.data[k];
                 if (!mips32_is_movable_alu(cand)) continue;
                 uint64_t crd = 0u, cwr = 0u;
@@ -251,7 +211,7 @@ static void mips32_post_ra_opt(MFunc *mf) {
                 if ((crd & ld_dst) != 0u || (cwr & ld_dst) != 0u) continue;
                 bool indep = true;
                 for (uint32_t m = i + 1u; m < k; ++m) {
-                    if (mips32_is_sched_barrier(&blk->insts.data[m])) { indep = false; break; }
+                    if (mips32_is_barrier(&blk->insts.data[m])) { indep = false; break; }
                     uint64_t mrd = 0u, mwr = 0u;
                     mips32_inst_rw_masks(&blk->insts.data[m], &mrd, &mwr);
                     if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) {

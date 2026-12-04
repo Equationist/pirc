@@ -5,6 +5,26 @@
 
 #include "pir_internal.h"
 
+static Type *pir_atomic_float_int_type(Type *t)
+{
+	if (!t) return NULL;
+	switch (t->type_kind)
+	{
+		case TYPE_F16: return type_ushort;
+		case TYPE_F32: return type_uint;
+		case TYPE_F64: return type_ulong;
+		default:       return NULL;
+	}
+}
+
+static int pir_emit_bitcast_reg(PirFunc *f, int src_reg, Type *dst_type)
+{
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n",
+	               r, pir_scalar_type_str(f->ctx, dst_type), src_reg);
+	return r;
+}
+
 static void emit_libm_unary(PirFunc *f, const char *fn_f64, const char *fn_f32, Type *rt, PirVal a0, PirVal *out)
 {
 	rt = pir_lower_type(rt);
@@ -341,27 +361,13 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				PirVal p = pir_coerce_scalar(f, av[0], type_voidptr);
 				const char *ord = atomic_ord_from_arg(args, 2, nargs, "seq_cst");
 				if (strcmp(ord, "release") == 0 || strcmp(ord, "acq_rel") == 0) ord = "seq_cst";
-				Type *it = NULL;
-				if (rt->type_kind == TYPE_F16) it = type_ushort;
-				else if (rt->type_kind == TYPE_F32) it = type_uint;
-				else if (rt->type_kind == TYPE_F64) it = type_ulong;
-				if (it)
-				{
-					int raw = pir_new_reg(f);
-					int r   = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = atomic_load.%s %%v%d [%s]\n",
-					               raw, pir_scalar_type_str(f->ctx, it), p.reg, ord);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n",
-					               r, pir_scalar_type_str(f->ctx, rt), raw);
-					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
-				}
-				else
-				{
-					int r = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = atomic_load.%s %%v%d [%s]\n",
-					               r, pir_scalar_type_str(f->ctx, rt), p.reg, ord);
-					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
-				}
+				Type *it = pir_atomic_float_int_type(rt);
+				Type *at = it ? it : rt;
+				int raw = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = atomic_load.%s %%v%d [%s]\n",
+				               raw, pir_scalar_type_str(f->ctx, at), p.reg, ord);
+				int r = it ? pir_emit_bitcast_reg(f, raw, rt) : raw;
+				if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
 			}
 			break;
 		}
@@ -374,23 +380,11 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				PirVal v = pir_coerce_scalar(f, av[1], vt);
 				const char *ord = atomic_ord_from_arg(args, 3, nargs, "seq_cst");
 				if (strcmp(ord, "acquire") == 0 || strcmp(ord, "acq_rel") == 0) ord = "seq_cst";
-				Type *it = NULL;
-				if (vt->type_kind == TYPE_F16) it = type_ushort;
-				else if (vt->type_kind == TYPE_F32) it = type_uint;
-				else if (vt->type_kind == TYPE_F64) it = type_ulong;
-				if (it)
-				{
-					int raw = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n",
-					               raw, pir_scalar_type_str(f->ctx, it), v.reg);
-					pir_buf_printf(&f->body_buf, "    atomic_store.%s %%v%d, %%v%d [%s]\n",
-					               pir_scalar_type_str(f->ctx, it), raw, p.reg, ord);
-				}
-				else
-				{
-					pir_buf_printf(&f->body_buf, "    atomic_store.%s %%v%d, %%v%d [%s]\n",
-					               pir_scalar_type_str(f->ctx, vt), v.reg, p.reg, ord);
-				}
+				Type *it = pir_atomic_float_int_type(vt);
+				Type *at = it ? it : vt;
+				int val_reg = it ? pir_emit_bitcast_reg(f, v.reg, it) : v.reg;
+				pir_buf_printf(&f->body_buf, "    atomic_store.%s %%v%d, %%v%d [%s]\n",
+				               pir_scalar_type_str(f->ctx, at), val_reg, p.reg, ord);
 			}
 			if (out) *out = pir_val_void();
 			break;
@@ -408,7 +402,6 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 			if (nargs >= 2)
 			{
 				PirVal p = pir_coerce_scalar(f, av[0], type_voidptr);
-				PirVal v = pir_coerce_scalar(f, av[1], rt);
 				const char *ord = atomic_ord_from_arg(args, 3, nargs, "seq_cst");
 				const char *op = "add";
 				switch (bi)
@@ -424,27 +417,27 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 					case BUILTIN_ATOMIC_FETCH_MIN:      op = type_is_signed(rt) ? "min_s" : "min_u"; break;
 					default: break;
 				}
-				Type *it = NULL;
-				if (bi == BUILTIN_ATOMIC_FETCH_EXCHANGE)
+				if (pir_type_is_ptr_like(rt) && bi != BUILTIN_ATOMIC_FETCH_EXCHANGE)
 				{
-					if (rt->type_kind == TYPE_F16) it = type_ushort;
-					else if (rt->type_kind == TYPE_F32) it = type_uint;
-					else if (rt->type_kind == TYPE_F64) it = type_ulong;
-				}
-				if (it)
-				{
-					int vi = pir_new_reg(f), old_i = pir_new_reg(f), r = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n", vi, pir_scalar_type_str(f->ctx, it), v.reg);
-					pir_buf_printf(&f->body_buf, "    %%v%d = atomic_rmw.xchg.%s %%v%d, %%v%d [%s]\n",
-					               old_i, pir_scalar_type_str(f->ctx, it), p.reg, vi, ord);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n", r, pir_scalar_type_str(f->ctx, rt), old_i);
+					/* PIR only permits atomic_rmw.xchg on ptr; route add/sub/etc. via iptr */
+					PirVal vi = pir_coerce_scalar(f, av[1], type_uptr);
+					int old_i = pir_new_reg(f);
+					int r     = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = atomic_rmw.%s.%s %%v%d, %%v%d [%s]\n",
+					               old_i, op, f->ctx->iptr_ty, p.reg, vi.reg, ord);
+					pir_buf_printf(&f->body_buf, "    %%v%d = inttoptr.ptr %%v%d\n", r, old_i);
 					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
 				}
 				else
 				{
-					int r = pir_new_reg(f);
+					PirVal v = pir_coerce_scalar(f, av[1], rt);
+					Type *it = (bi == BUILTIN_ATOMIC_FETCH_EXCHANGE) ? pir_atomic_float_int_type(rt) : NULL;
+					Type *at = it ? it : rt;
+					int val_reg = it ? pir_emit_bitcast_reg(f, v.reg, it) : v.reg;
+					int raw = pir_new_reg(f);
 					pir_buf_printf(&f->body_buf, "    %%v%d = atomic_rmw.%s.%s %%v%d, %%v%d [%s]\n",
-					               r, op, pir_scalar_type_str(f->ctx, rt), p.reg, v.reg, ord);
+					               raw, op, pir_scalar_type_str(f->ctx, at), p.reg, val_reg, ord);
+					int r = it ? pir_emit_bitcast_reg(f, raw, rt) : raw;
 					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
 				}
 			}
@@ -459,26 +452,14 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				PirVal des = pir_coerce_scalar(f, av[2], rt);
 				int old_r  = pir_new_reg(f);
 				int ok_r   = pir_new_reg(f);
-				Type *it = NULL;
-				if (rt->type_kind == TYPE_F16) it = type_ushort;
-				else if (rt->type_kind == TYPE_F32) it = type_uint;
-				else if (rt->type_kind == TYPE_F64) it = type_ulong;
-				if (it)
-				{
-					int ei = pir_new_reg(f), di = pir_new_reg(f), res = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n", ei, pir_scalar_type_str(f->ctx, it), exp.reg);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n", di, pir_scalar_type_str(f->ctx, it), des.reg);
-					pir_buf_printf(&f->body_buf, "    %%v%d, %%v%d = atomic_cmpxchg.%s %%v%d, %%v%d, %%v%d [seq_cst, seq_cst]\n",
-					               old_r, ok_r, pir_scalar_type_str(f->ctx, it), p.reg, ei, di);
-					pir_buf_printf(&f->body_buf, "    %%v%d = bitcast.%s %%v%d\n", res, pir_scalar_type_str(f->ctx, rt), old_r);
-					if (out) *out = (PirVal){ .reg = res, .type = rt, .is_addr = false };
-				}
-				else
-				{
-					pir_buf_printf(&f->body_buf, "    %%v%d, %%v%d = atomic_cmpxchg.%s %%v%d, %%v%d, %%v%d [seq_cst, seq_cst]\n",
-					               old_r, ok_r, pir_scalar_type_str(f->ctx, rt), p.reg, exp.reg, des.reg);
-					if (out) *out = (PirVal){ .reg = old_r, .type = rt, .is_addr = false };
-				}
+				Type *it   = pir_atomic_float_int_type(rt);
+				Type *at   = it ? it : rt;
+				int exp_r  = it ? pir_emit_bitcast_reg(f, exp.reg, it) : exp.reg;
+				int des_r  = it ? pir_emit_bitcast_reg(f, des.reg, it) : des.reg;
+				pir_buf_printf(&f->body_buf, "    %%v%d, %%v%d = atomic_cmpxchg.%s %%v%d, %%v%d, %%v%d [seq_cst, seq_cst]\n",
+				               old_r, ok_r, pir_scalar_type_str(f->ctx, at), p.reg, exp_r, des_r);
+				int res = it ? pir_emit_bitcast_reg(f, old_r, rt) : old_r;
+				if (out) *out = (PirVal){ .reg = res, .type = rt, .is_addr = false };
 			}
 			break;
 		}

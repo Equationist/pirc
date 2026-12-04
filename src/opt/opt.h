@@ -54,6 +54,8 @@ typedef enum {
 
 /* Shared optimizer predicates & utilities */
 const char      *pir_mod_resolve_alias_name(const PirModule *mod, const char *name);
+uint32_t         pir_mod_find_global_by_name(const PirModule *mod, const char *name,
+                                             uint32_t hint_id, const char **canon_out);
 uint32_t         pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op);
 bool             pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
 uint32_t         pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);

@@ -17,6 +17,7 @@
 
 #define COFF_MACHINE_AMD64  0x8664u
 #define COFF_MACHINE_ARM64  0xAA64u
+#define COFF_MAX_SECTIONS   0xFEFFu
 
 #define COFF_SCN_CNT_CODE               0x00000020u
 #define COFF_SCN_CNT_INITIALIZED_DATA   0x00000040u
@@ -76,11 +77,45 @@ static void coff_emit_sym(PirByteBuf *symtab, PirByteBuf *strtab, const char *na
     pir_bb_u8(symtab, naux);
 }
 
-static char *coff_make_weak_default_name(const char *sym_name, const char *anchor) {
-    size_t need = strlen(".weak.") + strlen(sym_name) + strlen(".default.") + strlen(anchor) + 1u;
+static uint64_t coff_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0u; i < n; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t coff_compute_obj_hash(const PirObj *obj, const char *output_path) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (output_path) {
+        h = coff_fnv1a_bytes(h, output_path, strlen(output_path) + 1u);
+    }
+    for (uint32_t i = 0u; i < obj->sec_len; ++i) {
+        const PirObjSec *s = &obj->secs[i];
+        if (s->name) h = coff_fnv1a_bytes(h, s->name, strlen(s->name) + 1u);
+        h = coff_fnv1a_bytes(h, &s->len, sizeof(s->len));
+        if (!s->is_nobits && s->data && s->len > 0u) {
+            size_t sample = s->len > 256u ? 256u : (size_t)s->len;
+            h = coff_fnv1a_bytes(h, s->data, sample);
+        }
+    }
+    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+        const PirObjSym *sy = &obj->syms[i];
+        if (sy->name) h = coff_fnv1a_bytes(h, sy->name, strlen(sy->name) + 1u);
+        h = coff_fnv1a_bytes(h, &sy->offset, sizeof(sy->offset));
+    }
+    return h;
+}
+
+static char *coff_make_weak_default_name(const char *sym_name, const char *anchor, uint32_t seq) {
+    char seq_buf[16];
+    snprintf(seq_buf, sizeof(seq_buf), "%u", seq);
+    size_t need = strlen(".weak.") + strlen(sym_name) + strlen(".default.")
+                + strlen(anchor) + 1u + strlen(seq_buf) + 1u;
     char *buf = (char *)malloc(need);
     if (!buf) abort();
-    snprintf(buf, need, ".weak.%s.default.%s", sym_name, anchor);
+    snprintf(buf, need, ".weak.%s.default.%s.%s", sym_name, anchor, seq_buf);
     return buf;
 }
 
@@ -179,7 +214,7 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
     if (machine == 0u) return false;
 
     uint32_t nsec = obj->sec_len;
-    if (nsec > 0xFFFFu) return false;
+    if (nsec > COFF_MAX_SECTIONS) return false;
 
     PirByteBuf strtab = { 0 };
     pir_bb_u32_le(&strtab, 4u); /* size placeholder */
@@ -187,15 +222,32 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
     bool       *sec_nobits = (bool *)calloc(nsec + 1u, sizeof(bool));
     const char **sec_names = (const char **)calloc(nsec + 1u, sizeof(const char *));
     uint32_t   *sec_flags  = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
-    if (!sec_nobits || !sec_names || !sec_flags) abort();
+    char (*sec_hdr_names)[8] = (char (*)[8])calloc(nsec + 1u, 8u);
+    if (!sec_nobits || !sec_names || !sec_flags || !sec_hdr_names) abort();
 
+    bool reloc_ok = true;
     for (uint32_t i = 0u; i < nsec; ++i) {
         coff_sec_name_and_flags(&obj->secs[i], &sec_names[i], &sec_flags[i], &sec_nobits[i]);
+        /* Encode section names into strtab BEFORE symbols so "/<offset>" stays within 8 bytes. */
+        size_t nlen = strlen(sec_names[i]);
+        if (nlen <= 8u) {
+            memcpy(sec_hdr_names[i], sec_names[i], nlen);
+        } else {
+            uint32_t soff = coff_str_add(&strtab, sec_names[i]);
+            char tmp[16];
+            int nw = snprintf(tmp, sizeof(tmp), "/%u", soff);
+            if (nw < 0 || nw > 8) {
+                reloc_ok = false;
+                break;
+            }
+            memcpy(sec_hdr_names[i], tmp, (size_t)nw);
+        }
     }
     uint8_t **sec_copies = pir_obj_clone_sections(obj, sec_nobits);
 
     /* Find a unique per-object anchor symbol name for weak-external default aliases. */
-    const char *weak_anchor = "obj";
+    char fallback_anchor[32];
+    const char *weak_anchor = NULL;
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (sy->is_defined && (sy->bind == PIR_SYM_GLOBAL || sy->bind == PIR_SYM_HIDDEN) &&
@@ -204,15 +256,26 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
             break;
         }
     }
+    if (!weak_anchor) {
+        uint64_t h = coff_compute_obj_hash(obj, output_path);
+        snprintf(fallback_anchor, sizeof(fallback_anchor), "obj_%08x%08x",
+                 (uint32_t)(h >> 32u), (uint32_t)(h & 0xFFFFFFFFu));
+        weak_anchor = fallback_anchor;
+    }
 
     /* Build COFF symbol table (18 bytes per IMAGE_SYMBOL / AUX entry) with sym_map[]. */
     PirByteBuf symtab = { 0 };
     uint32_t *sym_map = (uint32_t *)calloc(obj->sym_len + 1u, sizeof(uint32_t));
     if (!sym_map) abort();
     uint32_t coff_nsym = 0u;
+    uint32_t weak_seq  = 0u;
 
-    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+    for (uint32_t i = 0u; i < obj->sym_len && reloc_ok; ++i) {
         const PirObjSym *sy = &obj->syms[i];
+        if (sy->is_defined && sy->sec_idx >= nsec) {
+            reloc_ok = false;
+            break;
+        }
         uint16_t sym_type = (sy->type == PIR_SYM_FUNC) ? 0x0020u : 0x0000u;
 
         if ((!sy->is_defined && sy->bind == PIR_SYM_WEAK_UNDEF) ||
@@ -226,7 +289,12 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
             pir_bb_u32_le(&symtab, COFF_WEAK_EXTERN_SEARCH_ALIAS);
             pir_bb_zeros(&symtab, 10u);
 
-            char *def_name = coff_make_weak_default_name(sy->name, weak_anchor);
+            char *def_name = NULL;
+            for (;;) {
+                free(def_name);
+                def_name = coff_make_weak_default_name(sy->name, weak_anchor, weak_seq++);
+                if (!pir_obj_has_sym_name(obj, def_name)) break;
+            }
             if (sy->is_defined) {
                 coff_emit_sym(&symtab, &strtab, def_name, (uint32_t)sy->offset,
                               (uint16_t)(sy->sec_idx + 1u), sym_type,
@@ -257,39 +325,36 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
     uint32_t *rel_counts = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
     if (!rel_bufs || !rel_counts) abort();
 
-    bool reloc_ok = true;
     for (uint32_t si = 0u; si < nsec && reloc_ok; ++si) {
         const PirObjSec *s = &obj->secs[si];
         for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
             const PirObjReloc *r = &s->relocs[ri];
+            if (r->sym_idx >= obj->sym_len || r->offset > UINT32_MAX) {
+                reloc_ok = false;
+                break;
+            }
             if (r->kind == PIR_REL_REL32) {
-                if (!sec_copies[si] || r->offset + 4u > s->len) {
+                int64_t addend = 0;
+                PirObjRel32Result rr = pir_obj_resolve_rel32_sub(
+                    obj, si, sec_copies[si], r, false, false, &addend);
+                if (rr == PIR_REL32_ERROR) {
                     reloc_ok = false;
                     break;
                 }
-                if (r->sub_sym_idx != UINT32_MAX) {
-                    if (r->sym_idx == r->sub_sym_idx) {
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        continue;
-                    }
-                    const PirObjSym *a = &obj->syms[r->sym_idx];
-                    const PirObjSym *b = &obj->syms[r->sub_sym_idx];
-                    if (a->is_defined && b->is_defined && a->sec_idx == b->sec_idx &&
-                        a->bind != PIR_SYM_WEAK && b->bind != PIR_SYM_WEAK) {
-                        int32_t delta = (int32_t)((int64_t)a->offset + r->addend - (int64_t)b->offset);
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)delta, false);
-                        continue;
-                    }
-                    if (!b->is_defined || b->sec_idx != si || b->bind == PIR_SYM_WEAK) {
-                        reloc_ok = false;
-                        break;
-                    }
-                    /* IMAGE_REL_{AMD64,ARM64}_REL32 computes S - (P + 4) + slot. */
-                    int32_t disp = (int32_t)(r->addend + (int64_t)r->offset + 4 - (int64_t)b->offset);
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)disp, false);
-                } else {
-                    int32_t disp = (int32_t)(r->addend + 4);
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)disp, false);
+                if (rr == PIR_REL32_RESOLVED) {
+                    continue;
+                }
+                /* IMAGE_REL_{AMD64,ARM64}_REL32 computes S - (P + 4) + slot. */
+                if (addend > INT64_MAX - 4) {
+                    reloc_ok = false;
+                    break;
+                }
+                int64_t disp64 = addend + 4;
+                if (disp64 < INT32_MIN || disp64 > INT32_MAX ||
+                    !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                           (uint32_t)(int32_t)disp64, false)) {
+                    reloc_ok = false;
+                    break;
                 }
                 uint16_t rtype = coff_reloc_type(target->arch, PIR_REL_REL32);
                 if (rtype == 0u) {
@@ -308,12 +373,91 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
                 reloc_ok = false;
                 break;
             }
-            /* Patch in-place addend for data / x86-64 PC-relative relocs */
+            /* Patch in-place addend and validate bounds/ranges for data & instruction relocs */
             if (r->kind == PIR_REL_ABS64) {
-                pir_buf_patch_u64(sec_copies[si] + r->offset, (uint64_t)r->addend, false);
+                if (!pir_obj_patch_sec_u64(s, sec_copies[si], r->offset,
+                                           (uint64_t)r->addend, false)) {
+                    reloc_ok = false;
+                    break;
+                }
             } else if (r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_X64_PC32 ||
-                       r->kind == PIR_REL_X64_PLT32 || r->kind == PIR_REL_X64_SECREL) {
-                pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
+                       r->kind == PIR_REL_X64_PLT32 || r->kind == PIR_REL_X64_GOTPCREL ||
+                       r->kind == PIR_REL_X64_SECREL) {
+                if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
+                    !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                           (uint32_t)(int32_t)r->addend, false)) {
+                    reloc_ok = false;
+                    break;
+                }
+            } else if (target->arch == PIR_ARCH_ARM64) {
+                if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u)) {
+                    reloc_ok = false;
+                    break;
+                }
+                if (r->addend != 0) {
+                    if (r->kind == PIR_REL_A64_ADR_PREL_PG21) {
+                        if (r->addend < -(INT64_C(1) << 20) ||
+                            r->addend > ((INT64_C(1) << 20) - 1)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t insn = 0u;
+                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t imm21 = (uint32_t)(int32_t)r->addend & 0x1FFFFFu;
+                        uint32_t immlo = (imm21 & 3u) << 29u;
+                        uint32_t immhi = ((imm21 >> 2u) & 0x7FFFFu) << 5u;
+                        insn = (insn & 0x9F00001Fu) | immlo | immhi;
+                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                    } else if (r->kind == PIR_REL_A64_ADD_LO12) {
+                        if (r->addend < -(INT64_C(1) << 20) ||
+                            r->addend > ((INT64_C(1) << 20) - 1)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t insn = 0u;
+                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t imm12 = (uint32_t)(int32_t)r->addend & 0xFFFu;
+                        insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
+                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                    } else if (r->kind == PIR_REL_A64_LDST32_LO12 ||
+                               r->kind == PIR_REL_A64_LDST64_LO12) {
+                        uint32_t sh = (r->kind == PIR_REL_A64_LDST64_LO12) ? 3u : 2u;
+                        int64_t align_mask = (INT64_C(1) << sh) - 1;
+                        if (r->addend < -(INT64_C(1) << 20) ||
+                            r->addend > ((INT64_C(1) << 20) - 1) ||
+                            (r->addend & align_mask) != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t insn = 0u;
+                        if (!pir_obj_sec_read_u32(s, sec_copies[si], r->offset, false, &insn)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        uint32_t imm12 = ((uint32_t)(int32_t)r->addend & 0xFFFu) >> sh;
+                        insn = (insn & ~(0xFFFu << 10u)) | (imm12 << 10u);
+                        if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset, insn, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                    } else {
+                        /* BRANCH26 / GOT / SECREL COFF relocs do not support non-zero addends */
+                        reloc_ok = false;
+                        break;
+                    }
+                }
             }
             pir_bb_u32_le(&rel_bufs[si], (uint32_t)r->offset);
             pir_bb_u32_le(&rel_bufs[si], sym_map[r->sym_idx]);
@@ -322,31 +466,15 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
         }
     }
 
-    char (*sec_hdr_names)[8] = (char (*)[8])calloc(nsec + 1u, 8u);
     uint32_t *sec_raw_off = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
     uint32_t *sec_rel_off = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
-    if (!sec_hdr_names || !sec_raw_off || !sec_rel_off) abort();
+    if (!sec_raw_off || !sec_rel_off) abort();
 
     PirByteBuf body = { 0 };
     PirByteBuf out  = { 0 };
     bool ok = false;
 
-    if (reloc_ok) {
-        /* Section name encoding (for names > 8 chars, "/<offset>" in strtab) */
-        for (uint32_t i = 0u; i < nsec; ++i) {
-            size_t nlen = strlen(sec_names[i]);
-            if (nlen <= 8u) {
-                memcpy(sec_hdr_names[i], sec_names[i], nlen);
-            } else {
-                uint32_t soff = coff_str_add(&strtab, sec_names[i]);
-                char tmp[16];
-                snprintf(tmp, sizeof(tmp), "/%u", soff);
-                size_t tlen = strlen(tmp);
-                if (tlen > 8u) tlen = 8u;
-                memcpy(sec_hdr_names[i], tmp, tlen);
-            }
-        }
-
+    if (reloc_ok && strtab.len >= 4u && strtab.len <= UINT32_MAX) {
         /* Patch string table total byte length at strtab[0..3] */
         pir_buf_patch_u32(strtab.data, (uint32_t)strtab.len, false);
 

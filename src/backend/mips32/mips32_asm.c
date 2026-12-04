@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "backend/asm_common.h"
+#include "backend/mips32/mips32_common.h"
 
 typedef struct {
     PirAsmBaseCtx   base;
@@ -118,20 +119,6 @@ static void emit_mips_bc1(Mips32AsmCtx *ctx, const MFunc *mf, bool on_true, uint
 
 static void emit_mask_subword(FILE *out, const char *dst, const char *src, uint32_t wmask) {
     fprintf(out, "\tandi %s, %s, %u\n", dst, src, (unsigned)wmask);
-}
-
-static uint32_t mips32_max_inst_words(const MInst *ins) {
-    if (ins->op == MI_RV32_ATOMIC_CAS) return 32u;
-    if (ins->op == MI_RV32_ATOMIC_RMW) return 28u;
-    if (ins->op == MI_RV32_SWITCH_TBL) return 16u;
-    if (ins->op == MI_RV32_FCVT_F_WU || ins->op == MI_RV32_FCVT_WU_F) return 14u;
-    if (ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI || ins->op == MI_T2_FBC ||
-        ins->op == MI_RV32_CALL ||
-        ins->op == MI_RV32_LI || ins->op == MI_RV32_SYM_ADDR ||
-        ins->op == MI_RV32_TLS_ADDR || ins->op == MI_RV32_LOAD_IMM_F64) {
-        return 5u;
-    }
-    return 3u;
 }
 
 static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
@@ -745,46 +732,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static uint64_t mips32_asm_preg_bit(MPReg p) {
-    if (mips_is_fp_preg(p)) return UINT64_C(1) << (32u + (mips_reg_num(p) & 31u));
-    uint32_t r = mips_reg_num(p) & 31u;
-    return (r == 0u) ? 0u : (UINT64_C(1) << r);
-}
-
-static void mips32_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *out_wr) {
-    uint64_t rd = 0u, wr = 0u;
-    for (uint32_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG) {
-            uint64_t bit = mips32_asm_preg_bit(ins->ops[k].u.preg);
-            if (ins->ops[k].is_use) rd |= bit;
-            if (ins->ops[k].is_def) wr |= bit;
-        }
-    }
-    if (ins->op == MI_RV32_MOV_SP) {
-        if (ins->aux_id == 0u) rd |= (UINT64_C(1) << 29u);
-        else                   wr |= (UINT64_C(1) << 29u);
-    }
-    if (ins->op == MI_T2_SELECT || ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI ||
-        ins->op == MI_RV32_FEQ || ins->op == MI_RV32_FLT || ins->op == MI_RV32_FLE ||
-        ins->op == MI_RV32_LOAD_IMM_F64 || ins->op == MI_RV32_TLS_ADDR) {
-        wr |= (UINT64_C(1) << 1u);
-    }
-    if (ins->op == MI_RV32_FCVT_F_W || ins->op == MI_RV32_FCVT_W_F) {
-        wr |= (UINT64_C(3) << (32u + 18u)); /* $f18/$f19 scratch pair */
-    } else if (ins->op == MI_RV32_FCVT_F_WU) {
-        wr |= (UINT64_C(3) << (32u + 18u)) | (UINT64_C(1) << 1u);
-    } else if (ins->op == MI_RV32_FCVT_WU_F) {
-        wr |= (UINT64_C(3) << (32u + 18u)) | (UINT64_C(3) << (32u + 16u)) | (UINT64_C(1) << 1u);
-    }
-    *out_rd = rd;
-    *out_wr = wr;
-}
-
-static bool mips32_is_mem_op(const MInst *ins) {
-    return ins->op == MI_RV32_LD || ins->op == MI_RV32_ST ||
-           ins->op == MI_RV32_FLD || ins->op == MI_RV32_FST;
-}
-
 static bool mips32_can_fill_delay_slot(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_RV32_MV:
@@ -880,42 +827,19 @@ static bool mips32_is_delay_branch(const Mips32AsmCtx *ctx, const MInst *ins) {
     return false;
 }
 
-/* Any control-flow or synchronization instruction that a dist==2 delay-slot
- * candidate must NEVER be hoisted across (regardless of need_branch_relax). */
-static bool mips32_is_ctrl_or_barrier(const MInst *ins) {
-    if (ins->is_call) return true;
-    switch ((unsigned)ins->op) {
-        case MI_RV32_J:
-        case MI_RV32_BCC:
-        case MI_T2_BCI:
-        case MI_T2_FBC:
-        case MI_RV32_RET:
-        case MI_RV32_CALL:
-        case MI_RV32_CALL_IND:
-        case MI_RV32_SWITCH_TBL:
-        case MI_RV32_FENCE:
-        case MI_RV32_ATOMIC_RMW:
-        case MI_RV32_ATOMIC_CAS:
-        case MI_RV32_UNIMP:
-            return true;
-        default:
-            return false;
-    }
-}
-
 static void mips32_branch_reads(const MInst *br, uint64_t *out_rd, bool *out_uses_at) {
     *out_rd = 0u;
     *out_uses_at = false;
     if (br->op == MI_RV32_RET) {
         *out_rd = UINT64_C(1) << 31u; /* $ra */
     } else if (br->op == MI_T2_BCI) {
-        *out_rd = mips32_asm_preg_bit(br->ops[0].u.preg);
+        *out_rd = mips32_preg_bits(br->ops[0].u.preg, 4u);
         *out_uses_at = true;
     } else if (br->op == MI_RV32_BCC) {
         MCond c = br->ops[0].u.cond;
         MPReg r1 = br->ops[1].u.preg;
         MPReg r2 = br->ops[2].u.preg;
-        *out_rd = mips32_asm_preg_bit(r1) | mips32_asm_preg_bit(r2);
+        *out_rd = mips32_preg_bits(r1, 4u) | mips32_preg_bits(r2, 4u);
         bool single_br = (c == MCOND_EQ || c == MCOND_NE ||
                           (r2 == MIPS_ZERO &&
                            (c == MCOND_LT || c == MCOND_GE || c == MCOND_GT || c == MCOND_LE)));
@@ -969,20 +893,20 @@ static void mips32_emit_blocks_with_ds(Mips32AsmCtx *ctx, const PirModule *mod, 
                 const MInst *cand = &blk->insts.data[ci];
                 if (!mips32_can_fill_delay_slot(cand)) continue;
                 uint64_t crd = 0u, cwr = 0u;
-                mips32_asm_rw_masks(cand, &crd, &cwr);
+                mips32_inst_rw_masks(cand, &crd, &cwr);
                 if ((cwr & br_rd) != 0u) continue;
                 if (br_at && (((crd | cwr) & (UINT64_C(1) << 1u)) != 0u)) continue;
 
                 if (dist == 2u) {
                     const MInst *mid = &blk->insts.data[j - 1u];
-                    if (mips32_is_ctrl_or_barrier(mid)) {
+                    if (mips32_is_barrier(mid)) {
                         continue;
                     }
                     if (mips32_is_mem_op(cand) && (mips32_is_mem_op(mid) || mid->op == MI_RV32_MOV_SP)) {
                         continue;
                     }
                     uint64_t mrd = 0u, mwr = 0u;
-                    mips32_asm_rw_masks(mid, &mrd, &mwr);
+                    mips32_inst_rw_masks(mid, &mrd, &mwr);
                     if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) continue;
                     /* Do not move a load/store across $sp update! */
                     if ((mips32_is_mem_op(cand) && ((mwr & (UINT64_C(1) << 29u)) != 0u)) ||

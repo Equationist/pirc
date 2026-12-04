@@ -42,11 +42,13 @@ void pir_buf_vprintf(PirBuf *b, const char *fmt, va_list ap);
 
 typedef struct {
 	const char *target_triple;
+	char arch[32];
 	bool emit_debug_loc;
 	bool interp_mode;
 	bool strip_unused;
 	int ptr_bytes;
 	int ptr_align;
+	int c_int_bytes;
 	bool is_big_endian;
 	PirBuf output;
 	bool generated;
@@ -65,6 +67,7 @@ typedef struct {
 	char pal[16];
 	int ptr_bytes;
 	int ptr_align;
+	int c_int_bytes;
 	bool is_big_endian;
 } PirTargetInfo;
 
@@ -73,6 +76,7 @@ bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTar
 ArchOsTarget pir_target_info_to_arch_os(const PirTargetInfo *info);
 ArchOsTarget pir_target_to_arch_os(const char *triple);
 const char *pir_default_host_triple(void);
+void pir_type_setup_hook(PlatformTarget *target);
 
 /* =========================================================================
  * SSA Value representation
@@ -145,11 +149,13 @@ typedef struct PirFunc {
 
 typedef struct PirContext {
 	const char *target_triple;
+	char arch[32];
 	bool emit_debug_loc;
 	bool interp_mode;
 	bool is_big_endian;
 	int ptr_bytes;
 	int ptr_align;
+	int c_int_bytes;
 	const char *iptr_ty; /* "i64", "i32", or "i16" */
 
 	PirBuf files_buf;
@@ -229,7 +235,7 @@ bool pir_type_is_vec_or_arr(Type *t);
 bool pir_type_is_zst(Type *t);
 
 const char *pir_scalar_type_str(PirContext *ctx, Type *t);
-const char *pir_small_int_ext_attr(Type *t);
+const char *pir_small_int_ext_attr(PirContext *ctx, Type *t);
 const char *pir_agg_type_name(PirContext *ctx, Type *t);
 const char *pir_type_ref(PirContext *ctx, Type *t);
 const char *pir_zero_scalar_lit(PirContext *ctx, Type *t);

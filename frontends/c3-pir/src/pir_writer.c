@@ -385,8 +385,9 @@ const char *pir_default_host_triple(void)
 bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTargetInfo *out)
 {
 	memset(out, 0, sizeof(*out));
-	out->ptr_bytes = 8;
-	out->ptr_align = 8;
+	out->ptr_bytes   = 8;
+	out->ptr_align   = 8;
+	out->c_int_bytes = 4;
 
 	int pipefd[2];
 	if (pipe(pipefd) != 0) return false;
@@ -463,6 +464,7 @@ bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTar
 			else if (strcmp(k, "pal") == 0) snprintf(out->pal, sizeof(out->pal), "%s", v);
 			else if (strcmp(k, "ptr_bytes") == 0) out->ptr_bytes = atoi(v);
 			else if (strcmp(k, "ptr_align") == 0) { out->ptr_align = atoi(v); saw_ptr_align = true; }
+			else if (strcmp(k, "c_int_bytes") == 0) out->c_int_bytes = atoi(v);
 			else if (strcmp(k, "endian") == 0) out->is_big_endian = (strcmp(v, "big") == 0);
 		}
 		if (!nl) break;
@@ -535,4 +537,23 @@ ArchOsTarget pir_target_to_arch_os(const char *triple)
 	if (!triple || !*triple) return default_target;
 	ArchOsTarget parsed = arch_os_target_from_string(triple);
 	return parsed != ARCH_OS_TARGET_DEFAULT ? parsed : default_target;
+}
+
+void pir_type_setup_hook(PlatformTarget *target)
+{
+	/* Synchronize upstream c3c platform endianness and pointer layout with pirc's
+	 * PirTargetInfo before type_setup() and update_feature_flags() run, so
+	 * $env::BIG_ENDIAN and pointer alignment match cross targets like s390x/msp430. */
+	if (g_pir_bridge.target_triple)
+	{
+		target->big_endian = g_pir_bridge.is_big_endian;
+		if (g_pir_bridge.ptr_bytes > 0)
+		{
+			unsigned pbits = (unsigned)(g_pir_bridge.ptr_bytes * 8);
+			unsigned pal_bits = (unsigned)((g_pir_bridge.ptr_align > 0 ? g_pir_bridge.ptr_align : g_pir_bridge.ptr_bytes) * 8);
+			target->width_pointer = pbits;
+			target->align_pointer = (AlignData){ pal_bits, pal_bits };
+		}
+	}
+	type_setup(target);
 }

@@ -17,6 +17,19 @@ _start:
     lea     _pir_vbr_table, %a0
     movec   %a0, %vbr
 
+    // Zero .bss [_pir_bss_start, __heap_start)
+    move.l  #_pir_bss_start, %d0
+    move.l  #__heap_start, %d1
+    moveq   #0, %d2
+.L_bss_loop:
+    cmp.l   %d1, %d0
+    bhs     .L_bss_done
+    movea.l %d0, %a0
+    move.b  %d2, (%a0)
+    add.l   #1, %d0
+    bra     .L_bss_loop
+.L_bss_done:
+
     // Call main(0, NULL)
     move.l  #0, -(%sp)
     move.l  #0, -(%sp)
@@ -29,6 +42,7 @@ _start:
 
     .p2align 2
 _pir_m68k_trap:
+    movea.l #_stack_top, %sp
     move.l  #132, -(%sp)
     jsr     _pir_m68k_exit
 
@@ -167,3 +181,6 @@ _pir_vbr_table:
     .long _pir_m68k_trap
     .long _pir_m68k_trap
     .long _pir_m68k_trap
+
+    .bss
+_pir_bss_start:

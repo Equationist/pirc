@@ -926,10 +926,7 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
                 ins->op == PIR_OP_VA_START) {
                 return false;
             }
-            if (pir_call_is_returns_twice(mod, ins) ||
-                ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
-                 ins->sig_id < mod->sigs.len &&
-                 (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+            if (pir_call_is_returns_twice(mod, ins)) {
                 return false;
             }
             if (ins->op == PIR_OP_TAILCALL || ins->op == PIR_OP_TAILCALL_INDIRECT) {
@@ -1792,7 +1789,7 @@ static bool try_rotate_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
                 nbr.targets[body_side].args = pir_alloc_ops(mod, total_b_params);
                 uint32_t bi = 0u;
                 for (uint32_t k = 0u; k < nparams; ++k) {
-                    nbr.targets[body_side].args[bi++] = next_ops[k];
+                    nbr.targets[body_side].args[bi++] = pir_op_val(next_vals[k], h_ptys[k]);
                 }
                 for (uint32_t m = 0u; m < n_alu; ++m) {
                     if (!alu_in_b[m]) continue;

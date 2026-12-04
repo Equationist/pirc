@@ -224,8 +224,6 @@ pub const PirModule = struct {
 
     // Error name table emitted on demand (`@errorName`).
     need_error_name_table: bool = false,
-    // Enum tag name tables emitted on demand (`@tagName`).
-    tag_name_enums: std.AutoArrayHashMapUnmanaged(InternPool.Index, []const u8) = .empty,
 
     // Output section buffers.
     globals_buf: Buf,
@@ -274,7 +272,6 @@ pub const PirModule = struct {
         self.helper_externs.deinit(self.gpa);
         self.file_ids.deinit(self.gpa);
         self.file_paths.deinit(self.gpa);
-        self.tag_name_enums.deinit(self.gpa);
         self.globals_buf.deinit();
         self.funcs_buf.deinit();
     }
@@ -297,6 +294,7 @@ pub const PirModule = struct {
             .float => blk: {
                 const bits = ty.floatBits(self.target);
                 break :blk switch (bits) {
+                    16 => .{ .scalar = .f16 },
                     32 => .{ .scalar = .f32 },
                     64 => .{ .scalar = .f64 },
                     else => .aggregate,
@@ -406,48 +404,48 @@ pub const PirModule = struct {
 
         switch (ty.zigTypeTag(self.zcu)) {
             .@"struct" => {
-                const st = self.ip.loadStructType(ty.toIntern());
-                if (st.layout == .@"packed") {
-                    // Packed struct in C ABI: treat as backing integer or packed byte array.
-                    try def.print("[{d} x i8], align {d}", .{ @max(abi_size, 1), abi_align });
-                } else {
-                    try def.writeAll("{ ");
-                    const field_types = st.field_types.get(self.ip);
-                    const offsets = st.field_offsets.get(self.ip);
+                if (ty.isTuple(self.zcu)) {
+                    const tup = self.ip.indexToKey(ty.toIntern()).tuple_type;
+                    const eff_size = @max(abi_size, 1);
+                    const eff_align = @min(abi_align, 4096);
+                    try def.print("layout(size {d}, align {d}) {{ ", .{ eff_size, eff_align });
                     var first = true;
-                    var cur_off: u64 = 0;
-                    var it = st.iterateRuntimeOrder(self.ip);
-                    while (it.next()) |fi| {
-                        const fty = Type.fromInterned(field_types[fi]);
+                    for (tup.types.get(self.ip), tup.values.get(self.ip), 0..) |fty_ip, fval_ip, fi| {
+                        if (fval_ip != .none) continue;
+                        const fty = Type.fromInterned(fty_ip);
                         if (!fty.hasRuntimeBits(self.zcu)) continue;
-                        const foff = offsets[fi];
-                        if (foff > cur_off) {
-                            // Check if natural alignment already inserts this padding; if not, pad explicitly.
-                            const falign = self.getAlignBytes(fty);
-                            const nat_off = std.mem.alignForward(u64, cur_off, falign);
-                            if (foff > nat_off) {
-                                if (!first) try def.writeAll(", ");
-                                first = false;
-                                try def.print("[{d} x i8]", .{foff - cur_off});
-                                cur_off = foff;
-                            }
-                        }
                         if (!first) try def.writeAll(", ");
                         first = false;
+                        try def.print("@{d}: ", .{ty.structFieldOffset(fi, self.zcu)});
                         try self.writeCAbiFieldType(&def, fty);
-                        cur_off = foff + fty.abiSize(self.zcu);
                     }
-                    if (first) {
-                        try def.writeAll("i8");
-                    } else if (cur_off < abi_size) {
-                        const nat_end = std.mem.alignForward(u64, cur_off, abi_align);
-                        if (abi_size > nat_end) {
-                            try def.print(", [{d} x i8]", .{abi_size - cur_off});
-                        }
-                    }
+                    if (first) try def.writeAll("@0: i8");
                     try def.writeAll(" }");
-                    if (abi_align > 1) {
-                        try def.print(", align {d}", .{abi_align});
+                } else {
+                    const st = self.ip.loadStructType(ty.toIntern());
+                    if (st.layout == .@"packed") {
+                        // Packed struct in C ABI: treat as backing integer or packed byte array.
+                        try def.print("[{d} x i8], align {d}", .{ @max(abi_size, 1), abi_align });
+                    } else {
+                        const eff_size = @max(abi_size, 1);
+                        const eff_align = @min(abi_align, 4096);
+                        try def.print("layout(size {d}, align {d}) {{ ", .{ eff_size, eff_align });
+                        const field_types = st.field_types.get(self.ip);
+                        const offsets = st.field_offsets.get(self.ip);
+                        var first = true;
+                        var it = st.iterateRuntimeOrder(self.ip);
+                        while (it.next()) |fi| {
+                            const fty = Type.fromInterned(field_types[fi]);
+                            if (!fty.hasRuntimeBits(self.zcu)) continue;
+                            if (!first) try def.writeAll(", ");
+                            first = false;
+                            try def.print("@{d}: ", .{offsets[fi]});
+                            try self.writeCAbiFieldType(&def, fty);
+                        }
+                        if (first) {
+                            try def.writeAll("@0: i8");
+                        }
+                        try def.writeAll(" }");
                     }
                 }
             },
@@ -513,8 +511,16 @@ pub const PirModule = struct {
         };
     }
 
-    fn writeSmallIntExtAttr(self: *const PirModule, out: *Buf, ty: Type, sc: ScalarTy) !void {
-        if (sc != .i8 and sc != .i16) return;
+    pub fn writeSmallIntExtAttr(self: *const PirModule, out: *Buf, ty: Type, sc: ScalarTy) !void {
+        const needs_ext = switch (sc) {
+            .i8, .i16 => true,
+            .i32 => switch (self.target.cpu.arch) {
+                .powerpc64, .powerpc64le, .s390x, .sparc64 => true,
+                else => false,
+            },
+            else => false,
+        };
+        if (!needs_ext) return;
         if (self.isSignedInt(ty)) {
             try out.writeAll(" signext");
         } else {
@@ -726,14 +732,6 @@ pub const PirModule = struct {
         return gop.value_ptr.*;
     }
 
-    pub fn registerTagNameEnum(self: *PirModule, enum_ty: Type) ![]const u8 {
-        const key = enum_ty.toIntern();
-        if (self.tag_name_enums.get(key)) |sym| return sym;
-        const sym = try std.fmt.allocPrint(self.arena, "__zig_tagnames_{d}", .{self.tag_name_enums.count()});
-        try self.tag_name_enums.put(self.gpa, key, sym);
-        return sym;
-    }
-
     /// Resolve a constant Zig `ptr` InternPool value into either a symbol + byte offset
     /// or a fixed integer address.
     pub const ResolvedPtr = union(enum) {
@@ -777,7 +775,8 @@ pub const PirModule = struct {
                         Value.slice_len_index => self.ptr_bytes,
                         else => unreachable,
                     },
-                    .@"struct", .@"union" => base_ty.structFieldOffset(@intCast(field.index), self.zcu),
+                    .@"struct" => base_ty.structFieldOffset(@intCast(field.index), self.zcu),
+                    .@"union" => self.unionOffsets(base_ty).payload_off,
                     else => 0,
                 };
                 return self.resolveConstPtr(field.base, offset + field_off);
@@ -1174,12 +1173,37 @@ pub const PirModule = struct {
     }
 
     pub fn emitExternDecls(self: *PirModule, out: *Buf) !void {
+        var defined_syms: std.StringHashMapUnmanaged(void) = .empty;
+        defer defined_syms.deinit(self.gpa);
+
+        for (self.func_queue.keys()) |func_ip| {
+            const func = self.zcu.funcInfo(func_ip);
+            const sym = try self.getNavSymbol(func.owner_nav);
+            try defined_syms.put(self.gpa, sym, {});
+        }
+        for (self.global_nav_queue.keys()) |nav_idx| {
+            const sym = try self.getNavSymbol(nav_idx);
+            try defined_syms.put(self.gpa, sym, {});
+        }
+        var uav_it = self.uav_sym_names.valueIterator();
+        while (uav_it.next()) |sym_ptr| {
+            try defined_syms.put(self.gpa, sym_ptr.*, {});
+        }
+        for (self.extra_uav_exports.items) |extra| {
+            try defined_syms.put(self.gpa, extra.info.name, {});
+        }
+
+        var emitted_externs: std.StringHashMapUnmanaged(void) = .empty;
+        defer emitted_externs.deinit(self.gpa);
+
         for (self.extern_global_queue.keys()) |nav_idx| {
+            const sym = try self.getNavSymbol(nav_idx);
+            if (defined_syms.contains(sym) or emitted_externs.contains(sym)) continue;
+            try emitted_externs.put(self.gpa, sym, {});
             const nav = self.ip.getNav(nav_idx);
             const res = nav.resolved.?;
             const ext = self.ip.indexToKey(res.value).@"extern";
             const ext_ty = Type.fromInterned(ext.ty);
-            const sym = try self.getNavSymbol(nav_idx);
             const sz: u64 = if (ext_ty.zigTypeTag(self.zcu) == .@"opaque" or !ext_ty.hasRuntimeBits(self.zcu)) 1 else @max(ext_ty.abiSize(self.zcu), 1);
             const al: u32 = @intCast(@max(ext.alignment.toByteUnits() orelse 1, if (ext_ty.zigTypeTag(self.zcu) == .@"opaque") @as(u32, 1) else self.getAlignBytes(ext_ty)));
             try out.writeAll("extern ");
@@ -1189,16 +1213,20 @@ pub const PirModule = struct {
         }
 
         for (self.extern_func_queue.keys()) |nav_idx| {
+            const sym = try self.getNavSymbol(nav_idx);
+            if (defined_syms.contains(sym) or emitted_externs.contains(sym)) continue;
+            try emitted_externs.put(self.gpa, sym, {});
             const nav = self.ip.getNav(nav_idx);
             const res = nav.resolved.?;
             const ext = self.ip.indexToKey(res.value).@"extern";
             const fn_ty = Type.fromInterned(ext.ty);
-            const sym = try self.getNavSymbol(nav_idx);
             try self.writeFuncHeader(out, "extern ", sym, fn_ty, null, true);
             try out.writeByte('\n');
         }
 
-        for (self.helper_externs.values()) |decl_line| {
+        for (self.helper_externs.keys(), self.helper_externs.values()) |sym, decl_line| {
+            if (defined_syms.contains(sym) or emitted_externs.contains(sym)) continue;
+            try emitted_externs.put(self.gpa, sym, {});
             try out.writeAll(decl_line);
             try out.writeByte('\n');
         }
@@ -1280,6 +1308,13 @@ pub const PirModule = struct {
         }
         try out.writeByte('\n');
 
+        // Emit extern declarations into a temporary buffer BEFORE writing
+        // `agg_type_defs` and `sig_defs`, so any C-ABI `type @T_N` registered
+        // by extern declarations is emitted before its first use.
+        var externs_buf = Buf.init(self.gpa);
+        defer externs_buf.deinit();
+        try self.emitExternDecls(&externs_buf);
+
         for (self.agg_type_defs.items) |td| {
             try out.writeAll("type ");
             try out.writeGlobalSym(td.name);
@@ -1298,7 +1333,7 @@ pub const PirModule = struct {
         }
         if (self.sig_defs.items.len > 0) try out.writeByte('\n');
 
-        try self.emitExternDecls(&out);
+        try out.writeAll(externs_buf.items());
         try self.emitErrorAndTagTables(&out);
         if (self.globals_buf.items().len > 0) {
             try out.writeByte('\n');

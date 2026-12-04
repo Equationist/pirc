@@ -1275,10 +1275,10 @@ static void emit_call_inst(I8051ISelCtx *c, const PirInst *inst) {
         if (aop->call_byval_size > 0u) {
             byval_sz[i] = aop->call_byval_size;
         }
-        if (cal_params && pi < cal_param_cnt && cal_params[pi].abi_group_words >= 4u) {
+        if (cal_params && pi < cal_param_cnt && cal_params[pi].abi_group_words >= 2u) {
             grp_words[i] = cal_params[pi].abi_group_words;
         }
-        if (aop->call_group_words >= 4u) {
+        if (aop->call_group_words >= 2u) {
             grp_words[i] = aop->call_group_words;
         }
         arg_vregs[i] = mat_op(c, aop, loc);
@@ -2433,6 +2433,45 @@ bool pir_i8051_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     ctx.cur_mblk = ctx.blk_map[0];
     bool is_multi_ret = (fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG);
     uint32_t first_p = is_multi_ret ? 1u : 0u;
+
+    uint32_t np = (fn->param_count > first_p) ? (fn->param_count - first_p) : 0u;
+    uint64_t *byval_sz  = np ? (uint64_t *)calloc(np, sizeof(uint64_t)) : NULL;
+    uint8_t  *grp_words = np ? (uint8_t *)calloc(np, sizeof(uint8_t)) : NULL;
+    MPReg    *p_regs    = np ? (MPReg *)calloc(np, sizeof(MPReg)) : NULL;
+    int64_t  *p_offs    = np ? (int64_t *)calloc(np, sizeof(int64_t)) : NULL;
+    if (np && (!byval_sz || !grp_words || !p_regs || !p_offs)) abort();
+
+    for (uint32_t i = 0u; i < np; ++i) {
+        byval_sz[i] = fn->params[first_p + i].abi_byval_size;
+        if (fn->params[first_p + i].abi_group_words >= 2u) {
+            grp_words[i] = fn->params[first_p + i].abi_group_words;
+        }
+    }
+    uint64_t fixed_stk = i8051_plan_args(np, fn->is_variadic, byval_sz, grp_words, p_regs, p_offs);
+    out_mf->va_fixed_stack_bytes = (uint32_t)fixed_stk;
+
+    /* Copy incoming ABI register args FIRST, then stack args, then multi_ret_vreg
+     * and uninitialized promoted scalar slots so arg regs do not spuriously interfere. */
+    for (uint32_t i = 0u; i < np; ++i) {
+        if (p_regs[i] == MREG_NONE) continue;
+        MVReg dst = ctx.val_vreg[fn->params[first_p + i].val_id];
+        out_mf->vregs.data[dst].hint_preg = p_regs[i];
+        emit(&ctx, minst_make_2(MI_COPY, 2u, 0u, mop_vreg_def(dst), mop_preg_use(p_regs[i])));
+    }
+    for (uint32_t i = 0u; i < np; ++i) {
+        if (p_regs[i] != MREG_NONE) continue;
+        MVReg dst = ctx.val_vreg[fn->params[first_p + i].val_id];
+        if (byval_sz[i] > 0u) {
+            emit(&ctx, minst_make_2(MI_INARG_ADDR, 2u, 0u, mop_vreg_def(dst), mop_imm(p_offs[i])));
+        } else {
+            emit(&ctx, minst_make_2(MI_LOAD_INARG, 2u, 0u, mop_vreg_def(dst), mop_imm(p_offs[i])));
+        }
+    }
+    free(byval_sz);
+    free(grp_words);
+    free(p_regs);
+    free(p_offs);
+
     if (is_multi_ret && fn->param_count > 0u && !ctx.multi_ret_promoted) {
         uint32_t sz = fn->cabi_ret.agg_size ? (uint32_t)((fn->cabi_ret.agg_size + 1u) & ~(uint64_t)1u) : 4u;
         uint32_t sid = mfunc_add_slot(out_mf, sz, 2u, false);
@@ -2444,38 +2483,6 @@ bool pir_i8051_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             emit_li(&ctx, ctx.promo_slots[p].vreg, 0u, 0u);
         }
     }
-
-    uint32_t np = (fn->param_count > first_p) ? (fn->param_count - first_p) : 0u;
-    uint64_t *byval_sz  = np ? (uint64_t *)calloc(np, sizeof(uint64_t)) : NULL;
-    uint8_t  *grp_words = np ? (uint8_t *)calloc(np, sizeof(uint8_t)) : NULL;
-    MPReg    *p_regs    = np ? (MPReg *)calloc(np, sizeof(MPReg)) : NULL;
-    int64_t  *p_offs    = np ? (int64_t *)calloc(np, sizeof(int64_t)) : NULL;
-    if (np && (!byval_sz || !grp_words || !p_regs || !p_offs)) abort();
-
-    for (uint32_t i = 0u; i < np; ++i) {
-        byval_sz[i] = fn->params[first_p + i].abi_byval_size;
-        if (fn->params[first_p + i].abi_group_words >= 4u) {
-            grp_words[i] = fn->params[first_p + i].abi_group_words;
-        }
-    }
-    uint64_t fixed_stk = i8051_plan_args(np, fn->is_variadic, byval_sz, grp_words, p_regs, p_offs);
-    out_mf->va_fixed_stack_bytes = (uint32_t)fixed_stk;
-
-    for (uint32_t i = 0u; i < np; ++i) {
-        MVReg dst = ctx.val_vreg[fn->params[first_p + i].val_id];
-        if (p_regs[i] != MREG_NONE) {
-            out_mf->vregs.data[dst].hint_preg = p_regs[i];
-            emit(&ctx, minst_make_2(MI_COPY, 2u, 0u, mop_vreg_def(dst), mop_preg_use(p_regs[i])));
-        } else if (byval_sz[i] > 0u) {
-            emit(&ctx, minst_make_2(MI_INARG_ADDR, 2u, 0u, mop_vreg_def(dst), mop_imm(p_offs[i])));
-        } else {
-            emit(&ctx, minst_make_2(MI_LOAD_INARG, 2u, 0u, mop_vreg_def(dst), mop_imm(p_offs[i])));
-        }
-    }
-    free(byval_sz);
-    free(grp_words);
-    free(p_regs);
-    free(p_offs);
 
     for (uint32_t b = 0u; b < nb && ctx.ok; ++b) {
         ctx.cur_mblk = ctx.blk_map[b];

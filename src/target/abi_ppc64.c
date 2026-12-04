@@ -47,7 +47,7 @@ bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
     }
 
     PirAbiHfaInfo hfa;
-    if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, false, false, true, &hfa)) {
+    if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, 0u, false, true, &hfa)) {
         out->kind            = PIR_ABI_DIRECT;
         out->has_reg_offsets = true;
         out->reg_count       = hfa.count;
@@ -92,7 +92,7 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
         }
 
         PirAbiHfaInfo hfa;
-        if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, false, false, true, &hfa)) {
+        if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, 0u, false, true, &hfa)) {
             uint32_t nslots = (uint32_t)((ly.size + 7u) / 8u);
             uint32_t fp_rem = (st->fp_used < 13u) ? (13u - st->fp_used) : 0u;
             uint32_t fp_use = (hfa.count < fp_rem) ? hfa.count : fp_rem;
@@ -107,6 +107,12 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
             st->fp_used += fp_use;
             st->gp_used += nslots;
             return true;
+        }
+
+        if (ly.align >= 16u && (st->gp_used & 1u) != 0u) {
+            /* ELFv2: 16-byte aligned aggregates start on an even 8-byte parameter slot. */
+            out->pad_gp_before = 1u;
+            st->gp_used += 1u;
         }
 
         if (ly.size <= 16u) {
@@ -158,15 +164,16 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
         if (target->caps.max_simd_bits >= 128u) {
-            /* ELFv2 VSX/VMX ABI: 8B/16B vectors pass in v2..v13 (up to 12 VRs) and reserve
-             * 1 (8B) or 2 (16B, 16B-aligned) 8-byte slots in the parameter save area. */
+            /* ELFv2 VSX/VMX ABI: 8B/16B vectors pass in v2..v13 (up to 12 VRs, independent
+             * of scalar f1..f13) and reserve 1 (8B) or 2 (16B, 16B-aligned) 8-byte slots
+             * in the parameter save area. */
             if (ly.size >= 16u && (st->gp_used & 1u) != 0u) {
                 st->gp_used++;
             }
             uint32_t nslots = (ly.size >= 16u) ? 2u : 1u;
-            if (st->fp_used < 12u) {
-                out->fp_used = 1u;
-                st->fp_used += 1u;
+            if (st->vec_used < 12u) {
+                out->vec_used = 1u;
+                st->vec_used += 1u;
             }
             st->gp_used += nslots;
             if (ly.size >= 16u) out->stack_align = 16u;

@@ -90,10 +90,15 @@ static void walk_sparc64_slices(const PirModule *mod, const PirTargetSpec *targe
     }
     if (agg->kind == PIR_AGG_ARRAY) {
         if (agg->array_len == 0u) return;
+        PirTypeLayout al = pir_type_layout(mod, target, ty);
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
         if (el.size == 0u) return;
+        uint64_t stride = (al.stride > 0u) ? al.stride : el.size;
+        uint64_t limit  = (uint64_t)nslices * 8u;
         for (uint64_t i = 0u; i < agg->array_len; ++i) {
-            walk_sparc64_slices(mod, target, agg->elem_type, base_off + i * el.size, slices, nslices);
+            uint64_t eoff = base_off + i * stride;
+            if (eoff >= limit) break;
+            walk_sparc64_slices(mod, target, agg->elem_type, eoff, slices, nslices);
         }
         return;
     }

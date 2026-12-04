@@ -1359,7 +1359,8 @@ static void pir_fo_puts(PirFmtOut *o, const char *s) {
     while (*s) pir_fo_putc(o, *s++);
 }
 
-static void pir_fo_uint(PirFmtOut *o, uint64_t v, unsigned base, int upper, int width, char pad) {
+static void pir_fo_int_fmt(PirFmtOut *o, uint64_t v, unsigned base, int upper,
+                           int width, char pad, int left_align, char sign) {
     char tmp[32];
     const char *digs = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     int n = 0;
@@ -1378,8 +1379,25 @@ static void pir_fo_uint(PirFmtOut *o, uint64_t v, unsigned base, int upper, int 
 #endif
         }
     }
-    for (int i = n; i < width; ++i) pir_fo_putc(o, pad);
-    while (n > 0) pir_fo_putc(o, tmp[--n]);
+    int has_sign = (sign != 0) ? 1 : 0;
+    int pad_len = (width > n + has_sign) ? (width - (n + has_sign)) : 0;
+    if (left_align) {
+        if (has_sign) pir_fo_putc(o, sign);
+        while (n > 0) pir_fo_putc(o, tmp[--n]);
+        for (int i = 0; i < pad_len; ++i) pir_fo_putc(o, ' ');
+    } else if (pad == '0') {
+        if (has_sign) pir_fo_putc(o, sign);
+        for (int i = 0; i < pad_len; ++i) pir_fo_putc(o, '0');
+        while (n > 0) pir_fo_putc(o, tmp[--n]);
+    } else {
+        for (int i = 0; i < pad_len; ++i) pir_fo_putc(o, ' ');
+        if (has_sign) pir_fo_putc(o, sign);
+        while (n > 0) pir_fo_putc(o, tmp[--n]);
+    }
+}
+
+static void pir_fo_uint(PirFmtOut *o, uint64_t v, unsigned base, int upper, int width, char pad) {
+    pir_fo_int_fmt(o, v, base, upper, width, pad, 0, 0);
 }
 
 static void pir_fo_frac_digits(PirFmtOut *o, uint32_t fpart, int prec) {
@@ -1497,12 +1515,17 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
         if (!*fmt) break;
         if (*fmt == '%') { pir_fo_putc(o, '%'); fmt++; continue; }
 
-        char pad = ' ';
+        char pad = ' ', pos_sign = 0;
+        int left_align = 0;
         int width = 0, prec = -1;
         while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '0' || *fmt == '#') {
-            if (*fmt == '0') pad = '0';
+            if (*fmt == '-') left_align = 1;
+            else if (*fmt == '0') pad = '0';
+            else if (*fmt == '+') pos_sign = '+';
+            else if (*fmt == ' ' && pos_sign == 0) pos_sign = ' ';
             fmt++;
         }
+        if (left_align) pad = ' ';
         while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt++ - '0'); }
         if (*fmt == '.') {
             fmt++;
@@ -1536,10 +1559,9 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
                 (void)is_h;
 #endif
                 if (v < 0) {
-                    pir_fo_putc(o, '-');
-                    pir_fo_uint(o, UINT64_C(0) - (uint64_t)v, 10u, 0, width > 0 ? width - 1 : 0, pad);
+                    pir_fo_int_fmt(o, UINT64_C(0) - (uint64_t)v, 10u, 0, width, pad, left_align, '-');
                 } else {
-                    pir_fo_uint(o, (uint64_t)v, 10u, 0, width, pad);
+                    pir_fo_int_fmt(o, (uint64_t)v, 10u, 0, width, pad, left_align, pos_sign);
                 }
                 break;
             }
@@ -1553,7 +1575,7 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
                             (is_z && sizeof(size_t) == 8u);
                 uint64_t v = is_64 ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, uint32_t);
 #endif
-                pir_fo_uint(o, v, 10u, 0, width, pad);
+                pir_fo_int_fmt(o, v, 10u, 0, width, pad, left_align, 0);
                 break;
             }
             case 'x':
@@ -1567,7 +1589,7 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
                             (is_z && sizeof(size_t) == 8u);
                 uint64_t v = is_64 ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, uint32_t);
 #endif
-                pir_fo_uint(o, v, 16u, (*fmt == 'X'), width, pad);
+                pir_fo_int_fmt(o, v, 16u, (*fmt == 'X'), width, pad, left_align, 0);
                 break;
             }
             case 'p': {

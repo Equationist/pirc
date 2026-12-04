@@ -617,6 +617,7 @@ static bool i386_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
         }
     }
 
+    uint32_t fn_base_sym = UINT32_MAX;
     for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
         const I386Fixup *fx = &ctx->fixups[fi];
         uint64_t dst = blk_off[fx->target_b];
@@ -624,8 +625,14 @@ static bool i386_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
             int32_t rel = (int32_t)((int64_t)dst - (int64_t)(fx->pos + 4u));
             pir_obj_patch_u32_le(ctx->obj, fx->sec_idx, fx->pos, (uint32_t)rel);
         } else if (fx->kind == I386_FIX_JT_ABS32) {
+            if (fn_base_sym == UINT32_MAX) {
+                char base_lbl[64];
+                snprintf(base_lbl, sizeof(base_lbl), ".Lfn_base_%u", ctx->cur_fn_idx);
+                fn_base_sym = pir_obj_define_sym(ctx->obj, base_lbl, true, ctx->cur_sec,
+                                                 fn_start, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+            }
             /* Absolute 32-bit address of target block in .rodata jump table */
-            pir_obj_add_reloc(ctx->obj, fx->sec_idx, fx->pos, fn_sym, PIR_REL_ABS32, (int64_t)(dst - fn_start));
+            pir_obj_add_reloc(ctx->obj, fx->sec_idx, fx->pos, fn_base_sym, PIR_REL_ABS32, (int64_t)(dst - fn_start));
         }
     }
 

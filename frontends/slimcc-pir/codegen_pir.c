@@ -457,10 +457,10 @@ static const char *emit_opaque_agg_def(int64_t sz, int32_t elem_al, int32_t al, 
   SBuf sb;
   sb_init(&sb);
   int32_t nat_al = 1;
-  if (elem_al >= 16 && (sz % 16) == 0)      { sb_printf(&sb, "[%" PRIi64 " x i128]", sz / 16); nat_al = 16; }
-  else if (elem_al >= 8 && (sz % 8) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i64]", sz / 8);   nat_al = 8; }
-  else if (elem_al >= 4 && (sz % 4) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i32]", sz / 4);   nat_al = 4; }
-  else if (elem_al >= 2 && (sz % 2) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i16]", sz / 2);   nat_al = 2; }
+  if (elem_al >= 16 && (sz % 16) == 0)      { sb_printf(&sb, "[%" PRIi64 " x i128]", sz / 16); nat_al = ty_int128->align; }
+  else if (elem_al >= 8 && (sz % 8) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i64]", sz / 8);   nat_al = ty_llong->align; }
+  else if (elem_al >= 4 && (sz % 4) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i32]", sz / 4);   nat_al = ty_float->align; }
+  else if (elem_al >= 2 && (sz % 2) == 0)   { sb_printf(&sb, "[%" PRIi64 " x i16]", sz / 2);   nat_al = ty_short->align; }
   else                                      { sb_printf(&sb, "[%" PRIi64 " x i8]", sz);        nat_al = 1; }
   if (al > nat_al)
     sb_printf(&sb, ", align %d", align_ceil_pow2(al, 4096));
@@ -916,23 +916,41 @@ static void emit_jmp_id(const char *pfx, int64_t id) {
   emit_jmp(buf);
 }
 
+static int32_t clamp_stack_align(int32_t align) {
+  if (is_ip16_pir_target() && align >= 65536)
+    error("alignment %d exceeds 16-bit target address space", align);
+  int32_t max_al = is_ip16_pir_target() ? 32768 : (1 << 20);
+  return align_ceil_pow2(align, max_al);
+}
+
+static void emit_align_ptr_up(SBuf *sb, const char *dst_name, const char *raw_name,
+                              const char *tmp_pfx, int tmp_id, int32_t al) {
+  const char *pit = pir_ptr_int_ty();
+  uint64_t mask = is_ip16_pir_target() ? (uint16_t)~(uint16_t)(al - 1)
+                : is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(al - 1)
+                : ~(uint64_t)(al - 1);
+  sb_printf(sb, "    %%%s_pi_%d = ptrtoint.%s %s\n", tmp_pfx, tmp_id, pit, raw_name);
+  sb_printf(sb, "    %%%s_pa_%d = add.%s %%%s_pi_%d, %d [wrap]\n",
+            tmp_pfx, tmp_id, pit, tmp_pfx, tmp_id, al - 1);
+  sb_printf(sb, "    %%%s_pm_%d = and.%s %%%s_pa_%d, 0x%" PRIx64 "\n",
+            tmp_pfx, tmp_id, pit, tmp_pfx, tmp_id, mask);
+  sb_printf(sb, "    %s = inttoptr.ptr %%%s_pm_%d\n", dst_name, tmp_pfx, tmp_id);
+}
+
 /* Allocate a fresh entry-block stack slot (strictly dominates entire function!). */
 static int emit_entry_alloca(int64_t bytes, int32_t align) {
   if (bytes <= 0)
     bytes = 1;
-  int32_t al = align_ceil_pow2(align, 1 << 20);
+  int32_t al = clamp_stack_align(align);
   int id = fc->next_loc_id++;
   if (al > 16) {
     /* Runtime over-alignment beyond 16-byte ABI stack alignment */
     int64_t total = bytes + (int64_t)al - 1;
-    const char *pit = pir_ptr_int_ty();
-    uint64_t mask = is_ip16_pir_target() ? (uint16_t)~(uint16_t)(al - 1)
-                  : is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(al - 1) : ~(uint64_t)(al - 1);
-    sb_printf(&fc->entry_sb, "    %%loc_raw_%d = alloca [%" PRIi64 " x i8], align 16\n", id, total);
-    sb_printf(&fc->entry_sb, "    %%loc_pi_%d = ptrtoint.%s %%loc_raw_%d\n", id, pit, id);
-    sb_printf(&fc->entry_sb, "    %%loc_pa_%d = add.%s %%loc_pi_%d, %d [wrap]\n", id, pit, id, al - 1);
-    sb_printf(&fc->entry_sb, "    %%loc_pm_%d = and.%s %%loc_pa_%d, 0x%" PRIx64 "\n", id, pit, id, mask);
-    sb_printf(&fc->entry_sb, "    %%loc_%d = inttoptr.ptr %%loc_pm_%d\n", id, id);
+    char raw_buf[32], dst_buf[32];
+    snprintf(raw_buf, sizeof(raw_buf), "%%loc_raw_%d", id);
+    snprintf(dst_buf, sizeof(dst_buf), "%%loc_%d", id);
+    sb_printf(&fc->entry_sb, "    %s = alloca [%" PRIi64 " x i8], align 16\n", raw_buf, total);
+    emit_align_ptr_up(&fc->entry_sb, dst_buf, raw_buf, "loc", id, al);
   } else {
     sb_printf(&fc->entry_sb, "    %%loc_%d = alloca [%" PRIi64 " x i8], align %d\n", id, bytes, al);
   }
@@ -940,7 +958,7 @@ static int emit_entry_alloca(int64_t bytes, int32_t align) {
 }
 
 static int emit_entry_scalar_alloca(const char *pir_ty, int64_t bytes, int32_t align) {
-  int32_t al = align_ceil_pow2(align, 1 << 20);
+  int32_t al = clamp_stack_align(align);
   if (al > 16)
     return emit_entry_alloca(bytes > 0 ? bytes : 8, al);
   int id = fc->next_loc_id++;
@@ -996,7 +1014,7 @@ static LocalInfo *register_local(Obj *var, bool is_param) {
   } else {
     li->pir_ty = pir_scalar_ty_name(var->ty);
     int32_t min_al = pir_scalar_align(var->ty);
-    if ((var->ty->qual & Q_ATOMIC) && li->size > 1 && li->size <= 8 && min_al < (int32_t)li->size)
+    if ((var->ty->qual & Q_ATOMIC) && li->size > 1 && li->size <= 16 && min_al < (int32_t)li->size)
       min_al = (int32_t)li->size;
     if (al < min_al)
       al = min_al;
@@ -1467,7 +1485,7 @@ static int emit_atomic_scalar_op(AtomicOp op, PirVal addr, int val_tid, const ch
   char abuf[32];
   snprintf(abuf, sizeof(abuf), "%%t%d", addr.id);
   int r = (op != AT_STORE) ? new_tid() : -1;
-  if (sz > 1 && sz <= 8) {
+  if (sz > 1 && sz <= 16) {
     AtomicAlignBlocks ab = emit_atomic_align_begin(addr, sz, "at");
     int rf = (op != AT_STORE) ? new_tid() : -1;
     emit_atomic_scalar_raw(op, rf, pt, val_tid, abuf);
@@ -1537,7 +1555,7 @@ static PirVal emit_ptr_add_imm(PirVal base, int64_t off) {
  * 8. Bitfield Load / Store Lowering (Aligned & Unaligned)
  * ========================================================================= */
 
-static int emit_load_le_bytes(PirVal addr, int32_t count, const char *vsuf) {
+static int emit_load_bytes(PirVal addr, int32_t count, const char *vsuf, bool big_endian) {
   int acc = new_tid();
   sb_printf(&fc->body_sb, "    %%t%d = const.i64 0\n", acc);
   for (int32_t i = 0; i < count; i++) {
@@ -1546,28 +1564,7 @@ static int emit_load_le_bytes(PirVal addr, int32_t count, const char *vsuf) {
     int b64 = new_tid();
     sb_printf(&fc->body_sb, "    %%t%d = load.i8 %%t%d, align 1%s\n", b, bp.id, vsuf);
     sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", b64, b);
-    int sh = b64;
-    if (i > 0) {
-      sh = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", sh, b64, i * 8);
-    }
-    int nacc = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", nacc, acc, sh);
-    acc = nacc;
-  }
-  return acc;
-}
-
-static int emit_load_be_bytes(PirVal addr, int32_t count, const char *vsuf) {
-  int acc = new_tid();
-  sb_printf(&fc->body_sb, "    %%t%d = const.i64 0\n", acc);
-  for (int32_t i = 0; i < count; i++) {
-    PirVal bp = emit_ptr_add_imm(addr, i);
-    int b = new_tid();
-    int b64 = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = load.i8 %%t%d, align 1%s\n", b, bp.id, vsuf);
-    sb_printf(&fc->body_sb, "    %%t%d = zext.i64 %%t%d\n", b64, b);
-    int shift = (count - 1 - i) * 8;
+    int shift = (big_endian ? (count - 1 - i) : i) * 8;
     int sh = b64;
     if (shift > 0) {
       sh = new_tid();
@@ -1580,10 +1577,10 @@ static int emit_load_be_bytes(PirVal addr, int32_t count, const char *vsuf) {
   return acc;
 }
 
-static void emit_store_be_bytes(PirVal addr, int val64, int32_t count, const char *vsuf) {
+static void emit_store_bytes(PirVal addr, int val64, int32_t count, const char *vsuf, bool big_endian) {
   for (int32_t i = 0; i < count; i++) {
     PirVal bp = emit_ptr_add_imm(addr, i);
-    int shift = (count - 1 - i) * 8;
+    int shift = (big_endian ? (count - 1 - i) : i) * 8;
     int src = val64;
     if (shift > 0) {
       src = new_tid();
@@ -1637,7 +1634,7 @@ static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
     int32_t trail = fp * 8 - eff_off - mem->bit_width;
     int acc;
     if (fp <= 8) {
-      acc = emit_load_be_bytes(addr, fp, vsuf);
+      acc = emit_load_bytes(addr, fp, vsuf, true);
       if (trail > 0) {
         int s = new_tid();
         sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", s, acc, trail);
@@ -1645,7 +1642,7 @@ static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
       }
     } else {
       PirVal lo_addr = emit_ptr_add_imm(addr, 1);
-      int lo64 = emit_load_be_bytes(lo_addr, 8, vsuf);
+      int lo64 = emit_load_bytes(lo_addr, 8, vsuf, true);
       int lo_part = lo64;
       if (trail > 0) {
         lo_part = new_tid();
@@ -1665,7 +1662,7 @@ static PirVal emit_bitfield_load(PirVal addr, Member *mem, bool is_vol) {
   }
 
   int32_t lo_bytes = fp > 8 ? 8 : fp;
-  int acc = emit_load_le_bytes(addr, lo_bytes, vsuf);
+  int acc = emit_load_bytes(addr, lo_bytes, vsuf, false);
 
   /* Shift out eff_off, merge 9th byte if bitfield crosses 64-bit boundary */
   if (eff_off > 0) {
@@ -1724,7 +1721,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
         merged = new_tid();
         sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", merged, v64, val_mask);
       } else {
-        int old = emit_load_be_bytes(addr, fp, vsuf);
+        int old = emit_load_bytes(addr, fp, vsuf, true);
         uint64_t field_mask = val_mask << trail;
         uint64_t clear_mask = ~field_mask;
         int cleared = new_tid();
@@ -1739,7 +1736,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
         merged = new_tid();
         sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", merged, cleared, shifted);
       }
-      emit_store_be_bytes(addr, merged, fp, vsuf);
+      emit_store_bytes(addr, merged, fp, vsuf, true);
     } else {
       /* 9-byte BE bitfield: bottom (8 - eff_off) bits of byte 0 + top (64 - trail) bits of bytes 1..8 */
       int hi_bits = 8 - eff_off;
@@ -1759,7 +1756,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
       sb_printf(&fc->body_sb, "    store.i8 %%t%d, %%t%d, align 1%s\n", nb0, addr.id, vsuf);
 
       PirVal lo_addr = emit_ptr_add_imm(addr, 1);
-      int old_lo = emit_load_be_bytes(lo_addr, 8, vsuf);
+      int old_lo = emit_load_bytes(lo_addr, 8, vsuf, true);
       uint64_t keep_mask = (UINT64_C(1) << trail) - 1;
       int clo = new_tid();
       int vlo = new_tid();
@@ -1767,7 +1764,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
       sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", clo, old_lo, keep_mask);
       sb_printf(&fc->body_sb, "    %%t%d = shl.i64 %%t%d, %d [mask]\n", vlo, v64, trail);
       sb_printf(&fc->body_sb, "    %%t%d = or.i64 %%t%d, %%t%d\n", mlo, clo, vlo);
-      emit_store_be_bytes(lo_addr, mlo, 8, vsuf);
+      emit_store_bytes(lo_addr, mlo, 8, vsuf, true);
     }
     return emit_bitfield_result(v64, mem);
   }
@@ -1780,7 +1777,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
     sb_printf(&fc->body_sb, "    %%t%d = and.i64 %%t%d, 0x%" PRIx64 "\n", merged, v64, val_mask);
   } else {
     /* Read current low bytes (0..lo_bytes-1) into i64 */
-    int old = emit_load_le_bytes(addr, lo_bytes, vsuf);
+    int old = emit_load_bytes(addr, lo_bytes, vsuf, false);
 
     uint64_t field_mask = val_mask << eff_off;
     uint64_t clear_mask = ~field_mask;
@@ -1800,17 +1797,7 @@ static PirVal emit_bitfield_store(PirVal val, PirVal addr, Member *mem, bool is_
   }
 
   /* Store `lo_bytes` bytes back */
-  for (int32_t i = 0; i < lo_bytes; i++) {
-    PirVal bp = emit_ptr_add_imm(addr, i);
-    int src = merged;
-    if (i > 0) {
-      src = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = shr.i64 %%t%d, %d [mask]\n", src, merged, i * 8);
-    }
-    int b8 = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = trunc.i8 %%t%d\n", b8, src);
-    sb_printf(&fc->body_sb, "    store.i8 %%t%d, %%t%d, align 1%s\n", b8, bp.id, vsuf);
-  }
+  emit_store_bytes(addr, merged, lo_bytes, vsuf, false);
 
   /* If bitfield spans into 9th byte, update byte 8 */
   if (fp > 8) {
@@ -3135,7 +3122,7 @@ static PirVal gen_expr(Node *node) {
           break;
       }
     }
-    int32_t p2 = align_ceil_pow2(al, 1 << 20);
+    int32_t p2 = clamp_stack_align(al);
     if (!is_ip16_pir_target() && p2 < 16)
       p2 = 16;
     if (fc->fn->dealloc_vla && node->m.var && node->m.var->vptr) {
@@ -3150,17 +3137,12 @@ static PirVal gen_expr(Node *node) {
     if (p2 > 16) {
       int extra = new_tid();
       int raw = new_tid();
-      int pi = new_tid();
-      int pa = new_tid();
-      int pm = new_tid();
-      uint64_t mask = is_ip16_pir_target() ? (uint16_t)~(uint16_t)(p2 - 1)
-                    : is_ilp32_pir_target() ? (uint32_t)~(uint32_t)(p2 - 1) : ~(uint64_t)(p2 - 1);
+      char raw_buf[32], dst_buf[32];
+      snprintf(raw_buf, sizeof(raw_buf), "%%t%d", raw);
+      snprintf(dst_buf, sizeof(dst_buf), "%%t%d", r);
       sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %d [wrap]\n", extra, pit, sz.id, p2 - 1);
-      sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align 16\n", raw, extra);
-      sb_printf(&fc->body_sb, "    %%t%d = ptrtoint.%s %%t%d\n", pi, pit, raw);
-      sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %d [wrap]\n", pa, pit, pi, p2 - 1);
-      sb_printf(&fc->body_sb, "    %%t%d = and.%s %%t%d, 0x%" PRIx64 "\n", pm, pit, pa, mask);
-      sb_printf(&fc->body_sb, "    %%t%d = inttoptr.ptr %%t%d\n", r, pm);
+      sb_printf(&fc->body_sb, "    %s = alloca_dyn %%t%d, align 16\n", raw_buf, extra);
+      emit_align_ptr_up(&fc->body_sb, dst_buf, raw_buf, "vla", r, p2);
     } else {
       sb_printf(&fc->body_sb, "    %%t%d = alloca_dyn %%t%d, align %d\n", r, sz.id, p2);
     }
@@ -3253,7 +3235,7 @@ static PirVal gen_expr(Node *node) {
     int32_t p2_old = align_floor_pow2(old_al);
 
     int64_t cas_sz = ty->size > 0 ? ty->size : (pir_ty_bits(it) / 8);
-    if (cas_sz > 1 && cas_sz <= 8) {
+    if (cas_sz > 1 && cas_sz <= 16) {
       AtomicAlignBlocks ab = emit_atomic_align_begin(addr, cas_sz, "cas");
       (void)emit_cas_inline_attempt(addr, old_ptr, eff_old, eff_new, node->cas.new_val,
                                     it, is_agg_cas, is_fp, pad_old, pad_new, old_sz,

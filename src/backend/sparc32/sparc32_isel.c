@@ -821,13 +821,6 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
         sparc32_recompute_uses(c, alias);
     }
 
-    for (uint32_t v = 0u; v < nv; ++v) {
-        PirOperand tmp = {0};
-        tmp.kind = PIR_OPER_VAL;
-        tmp.u.val = sparc32_canon_val(alias, v);
-        if (sparc32_is_already_zext_subword(c, &tmp, 2u)) c->val_u16_bounded[v] = 1u;
-    }
-
     /* Pass 1d: Demanded-bits backward fixed-point (elides dead SEXT, ZEXT, AND TRUNC masks!). */
     pir_isel_compute_demanded_bits32(fn, alias, c->inst_fused, c->val_demanded);
 
@@ -880,6 +873,15 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
                     }
                 }
             }
+            for (uint32_t sc = 0u; sc < inst->switch_case_count; ++sc) {
+                const PirBranchTarget *bt = &inst->switch_cases[sc].target;
+                for (uint32_t a = 0u; a < bt->arg_count; ++a) {
+                    if (bt->args[a].kind == PIR_OPER_VAL && bt->args[a].u.val < nv) {
+                        PirInstId liid = c->val_def_inst[sparc32_canon_val(alias, bt->args[a].u.val)];
+                        if (liid != PIR_INVALID_ID) load_bad_use[liid] = 1u;
+                    }
+                }
+            }
         }
     }
     for (uint32_t iid = 0u; iid < ni; ++iid) {
@@ -902,6 +904,14 @@ static void sparc32_analyze_fusion(Sparc32ISelCtx *c) {
     }
     free(load_has_sext);
     free(load_bad_use);
+
+    /* Compute val_u16_bounded AFTER ext_elided & load_signed_ext are finalized. */
+    for (uint32_t v = 0u; v < nv; ++v) {
+        PirOperand tmp = {0};
+        tmp.kind = PIR_OPER_VAL;
+        tmp.u.val = sparc32_canon_val(alias, v);
+        if (sparc32_is_already_zext_subword(c, &tmp, 2u)) c->val_u16_bounded[v] = 1u;
+    }
 
     /* Pass 2b: mem address folding, cmp/fcmp+br, bittest/cmp+select, div+rem CSE */
     for (uint32_t b = 0u; b < nb; ++b) {

@@ -52,6 +52,8 @@ _start:
     .text
     .p2align 2
 _pir_rv64_trap:
+    /* Reset stack pointer so stack-overflow traps do not double-fault in _pir_rv64_exit. */
+    lla     sp, _stack_top
     /* PIR trap (unimp) -> exit code 132 (matches SIGILL / pirc --interp). */
     li      a0, 132
     j       _pir_rv64_exit

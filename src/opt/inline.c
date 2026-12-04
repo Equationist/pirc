@@ -159,9 +159,7 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
             }
             if (ins->op == PIR_OP_CALL_INDIRECT) {
                 has_call = true;
-                if (pir_call_is_returns_twice(mod, ins) ||
-                    (ins->sig_id < mod->sigs.len &&
-                     (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+                if (pir_call_is_returns_twice(mod, ins)) {
                     return false;
                 }
             }
@@ -175,9 +173,7 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
                     has_call = true;
                 }
                 /* Never inline returns_twice functions (setjmp / shadow-stack invoke frames / vfork). */
-                if (pir_call_is_returns_twice(mod, ins) ||
-                    (ins->sig_id < mod->sigs.len &&
-                     (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u)) {
+                if (pir_call_is_returns_twice(mod, ins)) {
                     return false;
                 }
             }
@@ -200,14 +196,38 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     return true;
 }
 
-static bool call_site_matches_callee(const PirFunction *caller, const PirInst *call_ins,
-                                     const PirFunction *callee) {
+typedef struct {
+    const PirInst *call_ins;
+    PirInstId      rbuf_alloca;
+} InlineCabiRbufCtx;
+
+static bool inline_cabi_rbuf_filter(const PirModule *mod, const PirFunction *fn,
+                                    PirBlockId bid, uint32_t inst_pos, PirInstId iid,
+                                    const PirInst *ins, const PirInstId *root_alloca,
+                                    const uint32_t *use_count, bool *non_esc, void *user) {
+    (void)mod; (void)bid; (void)inst_pos; (void)iid; (void)use_count; (void)non_esc;
+    const InlineCabiRbufCtx *rctx = (const InlineCabiRbufCtx *)user;
+    if (ins != rctx->call_ins) return false;
+    uint32_t nvals = fn->values.len;
+    for (uint32_t k = 2u; k < ins->operand_count; ++k) {
+        if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals &&
+            root_alloca[ins->operands[k].u.val] == rctx->rbuf_alloca) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool call_site_matches_callee(const PirModule *mod, const PirFunction *caller,
+                                     const PirInst *call_ins, const PirFunction *callee,
+                                     uint8_t ptr_bytes) {
     if (call_ins->sig_id != PIR_INVALID_ID) return false;
     if (call_ins->operand_count != 1u + callee->param_count) return false;
 
     if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
-        /* Only inline multi_ret/sret callees when arg 0 is a fresh local alloca.ptr
-         * not aliased with any other call argument (guarantees alias-free return write). */
+        /* Only inline multi_ret/sret callees when arg 0 is a fresh, non-escaping local
+         * alloca.ptr that does not alias any other call argument (including derived
+         * ptr_add/bitcast pointers). */
         const PirOperand *rbuf = &call_ins->operands[1];
         if (rbuf->kind != PIR_OPER_VAL || rbuf->u.val >= caller->values.len) return false;
         PirInstId rdef = caller->values.data[rbuf->u.val].def_inst;
@@ -215,9 +235,17 @@ static bool call_site_matches_callee(const PirFunction *caller, const PirInst *c
             caller->insts.data[rdef].op != PIR_OP_ALLOCA_PTR) {
             return false;
         }
+        InlineCabiRbufCtx rctx;
+        rctx.call_ins    = call_ins;
+        rctx.rbuf_alloca = rdef;
+        bool *non_esc = pir_fn_find_nonescaping_allocas(mod, caller, true,
+                                                        inline_cabi_rbuf_filter, &rctx, NULL);
+        bool rbuf_ok = non_esc[rdef];
+        free(non_esc);
+        if (!rbuf_ok) return false;
         for (uint32_t k = 2u; k < call_ins->operand_count; ++k) {
-            if (call_ins->operands[k].kind == PIR_OPER_VAL &&
-                call_ins->operands[k].u.val == rbuf->u.val) {
+            PirPtrInfo pi = pir_alias_decompose(caller, call_ins->operands[k], ptr_bytes);
+            if (pi.kind == PIR_PTR_ALLOCA && pi.obj_id == rdef) {
                 return false;
             }
         }
@@ -284,6 +312,31 @@ static bool dbg_rec_name_exists(const PirModule *mod, const char *name) {
     return false;
 }
 
+static PirDbgId clone_inlined_at_chain(PirModule *mod, PirDbgId orig_loc,
+                                       PirDbgId tail_inlined_at, uint32_t *loc_seq) {
+    PirDbgId chain[32];
+    uint32_t depth = 0u;
+    PirDbgId cur = orig_loc;
+    while (cur != PIR_INVALID_ID && cur < mod->dbg_recs.len &&
+           mod->dbg_recs.data[cur].kind == PIR_DBG_LOC && depth < 32u) {
+        chain[depth++] = cur;
+        cur = mod->dbg_recs.data[cur].u.loc.inlined_at;
+    }
+    PirDbgId parent = tail_inlined_at;
+    for (uint32_t k = depth; k > 0u; --k) {
+        PirDbgRec src = mod->dbg_recs.data[chain[k - 1u]];
+        char name_buf[32];
+        do {
+            snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", (*loc_seq)++);
+        } while (dbg_rec_name_exists(mod, name_buf));
+        src.id_name          = pir_arena_strdup(&mod->arena, name_buf);
+        src.u.loc.inlined_at = parent;
+        parent = mod->dbg_recs.len;
+        PIR_VEC_PUSH(&mod->dbg_recs, src);
+    }
+    return parent;
+}
+
 static void inline_call_site(PirModule *mod, PirFunction *caller,
                              PirBlockId caller_bid, uint32_t call_pos,
                              const PirFunction *callee, const PirCfg *ccfg) {
@@ -336,7 +389,7 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
             for (uint32_t li = 1u; li < callee_nlocs; ++li) {
                 PirSourceLoc nsl = callee->locs.data[li];
                 if (nsl.scope_id == PIR_INVALID_ID) nsl.scope_id = callee->dbg_id;
-                nsl.inlined_at = call_dloc;
+                nsl.inlined_at = clone_inlined_at_chain(mod, nsl.inlined_at, call_dloc, &loc_seq);
                 loc_map[li] = caller->locs.len;
                 PIR_VEC_PUSH(&caller->locs, nsl);
             }
@@ -722,7 +775,8 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 }
 
                 const PirFunction *callee = &mod->funcs.data[cid];
-                if (!call_site_matches_callee(caller, ins, callee)) continue;
+                uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
+                if (!call_site_matches_callee(mod, caller, ins, callee, ptr_bytes)) continue;
 
                 PirCfg ccfg;
                 pir_cfg_build(&ccfg, callee);

@@ -69,98 +69,6 @@ typedef struct {
     uint32_t cap;
 } LicmNonEsc;
 
-static LicmNonEsc licm_build_nonescaping_allocas(const PirModule *mod, const PirFunction *fn,
-                                                 uint8_t ptr_bytes) {
-    uint32_t ninsts = fn->insts.len;
-    uint32_t nvals  = fn->values.len;
-    LicmNonEsc res;
-    res.non_esc = (bool *)calloc(ninsts > 0u ? ninsts : 1u, sizeof(bool));
-    res.cap     = ninsts;
-    if (!res.non_esc) abort();
-    if (ninsts == 0u || nvals == 0u) return res;
-
-    bool has_any = false;
-    PirInstId *root_a = pir_build_alloca_roots(fn, &has_any);
-    if (!has_any) { free(root_a); return res; }
-    uint32_t *use_count = pir_fn_build_use_counts(fn);
-    for (uint32_t v = 0u; v < nvals; ++v) {
-        if (root_a[v] != PIR_INVALID_ID && root_a[v] < ninsts) {
-            res.non_esc[root_a[v]] = true;
-        }
-    }
-
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            uint32_t nt = pir_inst_target_count(ins);
-            for (uint32_t ti = 0u; ti < nt; ++ti) {
-                const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
-                for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
-                    PirOperand op = bt->args[ai];
-                    if (op.kind == PIR_OPER_VAL && op.u.val < nvals && root_a[op.u.val] != PIR_INVALID_ID) {
-                        res.non_esc[root_a[op.u.val]] = false;
-                    }
-                }
-            }
-            if (ins->op == PIR_OP_LOAD) continue;
-            if (ins->op == PIR_OP_PTR_ADD) {
-                if (ins->operand_count >= 2u && ins->operands[1].kind == PIR_OPER_VAL &&
-                    ins->operands[1].u.val < nvals && root_a[ins->operands[1].u.val] != PIR_INVALID_ID) {
-                    res.non_esc[root_a[ins->operands[1].u.val]] = false;
-                }
-                continue;
-            }
-            if (ins->op == PIR_OP_STORE) {
-                /* Storing the address itself escapes the alloca; storing TO it does not. */
-                if (ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
-                    ins->operands[0].u.val < nvals && root_a[ins->operands[0].u.val] != PIR_INVALID_ID) {
-                    res.non_esc[root_a[ins->operands[0].u.val]] = false;
-                }
-                continue;
-            }
-            {
-                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
-                if (mk != PIR_STDLIB_MEM_NONE) {
-                    /* External C non-capturing memory functions.
-                     * memset/memcpy/memmove return dst (operands[1]); if that return value
-                     * is used anywhere, dst aliases an untracked pointer and escapes. */
-                    if (mk != PIR_STDLIB_MEM_MEMCMP &&
-                        ins->results[0] != PIR_INVALID_ID && ins->results[0] < nvals &&
-                        use_count[ins->results[0]] > 0u &&
-                        ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals &&
-                        root_a[ins->operands[1].u.val] != PIR_INVALID_ID) {
-                        res.non_esc[root_a[ins->operands[1].u.val]] = false;
-                    }
-                    continue;
-                }
-            }
-            for (uint32_t k = 0u; k < ins->operand_count; ++k) {
-                PirOperand op = ins->operands[k];
-                if (op.kind == PIR_OPER_VAL && op.u.val < nvals && root_a[op.u.val] != PIR_INVALID_ID) {
-                    res.non_esc[root_a[op.u.val]] = false;
-                }
-            }
-        }
-    }
-
-    /* Stay strictly aligned with pir_alias_decompose: if any value derived from an
-     * alloca fails to decompose back to that exact alloca (e.g. >32-step ptr_add chain
-     * or bitcast), mark the alloca escaped so licm_alias_query never returns false NO. */
-    for (uint32_t v = 0u; v < nvals; ++v) {
-        PirInstId aid = root_a[v];
-        if (aid == PIR_INVALID_ID || aid >= ninsts || !res.non_esc[aid]) continue;
-        PirPtrInfo pi = pir_alias_decompose(fn, pir_op_val(v, fn->values.data[v].type), ptr_bytes);
-        if (pi.kind != PIR_PTR_ALLOCA || pi.obj_id != aid) {
-            res.non_esc[aid] = false;
-        }
-    }
-
-    free(use_count);
-    free(root_a);
-    return res;
-}
-
 static PirAliasResult licm_alias_query(const PirFunction *fn, const LicmNonEsc *non_esc,
                                        PirOperand p1, uint32_t sz1,
                                        PirOperand p2, uint32_t sz2, uint8_t ptr_bytes) {
@@ -259,7 +167,8 @@ static bool load_is_safe_to_hoist(const PirModule *mod, const PirFunction *fn,
         const PirBlock *hblk = &fn->blocks.data[b];
         bool preceded_by_hazard = false;
         for (uint32_t k = 0u; k < inst_idx; ++k) {
-            if ((pir_inst_effects(mod, fn, &fn->insts.data[hblk->insts.data[k]]) & PIR_EFF_MAY_TRAP) != 0u) {
+            if ((pir_inst_effects(mod, fn, &fn->insts.data[hblk->insts.data[k]]) &
+                 (PIR_EFF_MAY_TRAP | PIR_EFF_REAL_CALL)) != 0u) {
                 preceded_by_hazard = true;
                 break;
             }
@@ -282,23 +191,6 @@ static PirInstId licm_insert_before_term(PirFunction *fn, PirBlockId blk_id, Pir
         dst->data[dst->len - 2u] = iid;
         dst->data[dst->len - 1u] = term;
     }
-    const PirInst *ins = &fn->insts.data[iid];
-    uint32_t rc = pir_inst_result_count(ins);
-    for (uint32_t r = 0u; r < rc; ++r) {
-        PirValueId rv = pir_inst_result(ins, r);
-        if (rv != PIR_INVALID_ID) fn->values.data[rv].def_block = blk_id;
-    }
-    return iid;
-}
-
-static PirInstId licm_insert_at(PirFunction *fn, PirBlockId blk_id, uint32_t pos, PirInst new_ins) {
-    PirInstId iid = pir_fn_append_inst(fn, NULL, new_ins);
-    PirInstIdVec *dst = &fn->blocks.data[blk_id].insts;
-    PIR_VEC_PUSH(dst, iid);
-    for (uint32_t k = dst->len - 1u; k > pos; --k) {
-        dst->data[k] = dst->data[k - 1u];
-    }
-    dst->data[pos] = iid;
     const PirInst *ins = &fn->insts.data[iid];
     uint32_t rc = pir_inst_result_count(ins);
     for (uint32_t r = 0u; r < rc; ++r) {
@@ -544,7 +436,7 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
         vsh.operands[0]   = var_op;
         vsh.operands[1]   = pir_op_imm_i(shift_k, false, idx_ty);
         vsh.results[0]    = vsh_v;
-        licm_insert_at(fn, b, *j_io, vsh);
+        pir_block_insert_inst_at(fn, b, *j_io, vsh);
         (*j_io)++;
         var_off_op = pir_op_val(vsh_v, idx_ty);
     } else if (skind == SPLIT_MUL) {
@@ -555,7 +447,7 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
         vml.operands[0]   = var_op;
         vml.operands[1]   = scale_op;
         vml.results[0]    = vml_v;
-        licm_insert_at(fn, b, *j_io, vml);
+        pir_block_insert_inst_at(fn, b, *j_io, vml);
         (*j_io)++;
         var_off_op = pir_op_val(vml_v, idx_ty);
     }
@@ -1458,7 +1350,8 @@ static bool licm_block_prefix_trap_free(const PirModule *mod, const PirFunction 
     const PirBlock *blk = &fn->blocks.data[b];
     if (limit > blk->insts.len) limit = blk->insts.len;
     for (uint32_t k = 0u; k < limit; ++k) {
-        if ((pir_inst_effects(mod, fn, &fn->insts.data[blk->insts.data[k]]) & PIR_EFF_MAY_TRAP) != 0u) {
+        if ((pir_inst_effects(mod, fn, &fn->insts.data[blk->insts.data[k]]) &
+             (PIR_EFF_MAY_TRAP | PIR_EFF_REAL_CALL)) != 0u) {
             return false;
         }
     }
@@ -1866,7 +1759,8 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                         PirInstId ki = sblk_chk->insts.data[k];
                         if (ki == st_id) { seen_st = true; continue; }
                         if (seen_st &&
-                            (pir_inst_effects(mod, fn, &fn->insts.data[ki]) & PIR_EFF_MAY_TRAP) != 0u) {
+                            (pir_inst_effects(mod, fn, &fn->insts.data[ki]) &
+                             (PIR_EFF_MAY_TRAP | PIR_EFF_REAL_CALL)) != 0u) {
                             exit_val_known = false;
                             break;
                         }
@@ -1894,7 +1788,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     exit_st.operands      = pir_alloc_ops(mod, 2u);
                     exit_st.operands[0]   = exit_val;
                     exit_st.operands[1]   = ptr;
-                    licm_insert_at(fn, unique_exit, 0u, exit_st);
+                    pir_block_insert_inst_at(fn, unique_exit, 0u, exit_st);
                 }
             }
 
@@ -2074,7 +1968,9 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
             }
         }
 
-        LicmNonEsc non_esc = licm_build_nonescaping_allocas(mod, fn, target->ptr_bytes);
+        LicmNonEsc non_esc;
+        non_esc.non_esc = pir_fn_find_nonescaping_allocas(mod, fn, true, NULL, NULL, NULL);
+        non_esc.cap     = fn->insts.len;
 
         for (uint32_t oi = 0u; oi < nl && !rebuilt_needed; ++oi) {
             PirLoop *lp = &li.loops.data[order[oi]];

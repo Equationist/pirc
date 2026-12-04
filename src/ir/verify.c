@@ -193,6 +193,10 @@ static bool check_lir_type(Verifier *v, PirType ty, uint32_t line, const char *c
             }
             return true;
         case PIR_TYPE_VECTOR:
+            if (ty.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(v->diag, line, 0u, "invalid vector type 'none' in %s", ctx);
+                return false;
+            }
             if (v->target && pir_vec_bits(ty.u.vec) > v->target->caps.max_simd_bits) {
                 pir_diag_error(v->diag, line, 0u,
                                "LIR vector width %u exceeds target max_simd_bits %u in %s",
@@ -273,6 +277,10 @@ static bool check_agg_cycles(Verifier *v, uint32_t start_id, uint8_t *color) {
 
 static bool is_ptr_type(PirType t) {
     return t.kind == PIR_TYPE_SCALAR && t.u.scalar == PIR_SCALAR_PTR;
+}
+
+static bool is_valid_vec_type(PirType t) {
+    return t.kind == PIR_TYPE_VECTOR && t.u.vec != PIR_VEC_NONE;
 }
 
 static bool align_valid_u32(uint32_t al) {
@@ -957,6 +965,22 @@ static void check_result_count(Verifier *v, const PirInst *inst, uint32_t expect
     }
 }
 
+static void check_result_type(Verifier *v, const PirFunction *fn,
+                              const PirInst *inst, uint32_t idx,
+                              PirType expected, const char *ctx) {
+    PirValueId rv = pir_inst_result(inst, idx);
+    if (rv == PIR_INVALID_ID || rv >= fn->values.len) return;
+    PirType actual = fn->values.data[rv].type;
+    if (!pir_type_eq(actual, expected)) {
+        char b1[64], b2[64];
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "%s result %u type mismatch (expected %s, got %s)",
+                       ctx, idx,
+                       type_str(v->mod, expected, b1, sizeof(b1)),
+                       type_str(v->mod, actual, b2, sizeof(b2)));
+    }
+}
+
 static void check_op_count(Verifier *v, const PirInst *inst, uint32_t expected) {
     if (inst->operand_count != expected) {
         pir_diag_error(v->diag, inst->src_line, 0u,
@@ -1021,20 +1045,32 @@ static void check_operand_kind_and_type(Verifier *v, const PirFunction *fn,
         if (!(expected.kind == PIR_TYPE_SCALAR &&
               (pir_scalar_is_int(expected.u.scalar) || expected.u.scalar == PIR_SCALAR_PTR))) {
             pir_diag_error(v->diag, line, 0u, "integer immediate invalid for type in %s", ctx);
-        } else if (expected.u.scalar == PIR_SCALAR_PTR) {
-            if (op->u.imm_int.lo != 0u || op->u.imm_int.hi != 0u || op->u.imm_int.is_negative) {
-                pir_diag_error(v->diag, line, 0u, "only null literal '0' is valid for ptr in %s", ctx);
-            }
         } else {
-            uint32_t bits = pir_type_bits(expected, v->target ? v->target->ptr_bytes : 8u);
-            check_int_imm_range(v, bits, op->u.imm_int.lo, op->u.imm_int.hi,
-                                op->u.imm_int.is_negative, line, ctx);
+            if (!(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID) &&
+                !pir_type_eq(op->type, expected)) {
+                pir_diag_error(v->diag, line, 0u, "integer immediate type mismatch in %s", ctx);
+            }
+            if (expected.u.scalar == PIR_SCALAR_PTR) {
+                if (op->u.imm_int.lo != 0u || op->u.imm_int.hi != 0u || op->u.imm_int.is_negative) {
+                    pir_diag_error(v->diag, line, 0u, "only null literal '0' is valid for ptr in %s", ctx);
+                }
+            } else {
+                uint32_t bits = pir_type_bits(expected, v->target ? v->target->ptr_bytes : 8u);
+                check_int_imm_range(v, bits, op->u.imm_int.lo, op->u.imm_int.hi,
+                                    op->u.imm_int.is_negative, line, ctx);
+            }
         }
     } else if (op->kind == PIR_OPER_IMM_FLOAT) {
         if (!(expected.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(expected.u.scalar))) {
             pir_diag_error(v->diag, line, 0u, "float immediate invalid for type in %s", ctx);
-        } else if (expected.u.scalar == PIR_SCALAR_F32 && op->u.imm_float.f32_overflow) {
-            pir_diag_error(v->diag, line, 0u, "float literal overflows f32 range in %s", ctx);
+        } else {
+            if (!(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID) &&
+                !pir_type_eq(op->type, expected)) {
+                pir_diag_error(v->diag, line, 0u, "float immediate type mismatch in %s", ctx);
+            }
+            if (expected.u.scalar == PIR_SCALAR_F32 && op->u.imm_float.f32_overflow) {
+                pir_diag_error(v->diag, line, 0u, "float literal overflows f32 range in %s", ctx);
+            }
         }
     } else if (op->kind == PIR_OPER_SYM) {
         if (!is_ptr_type(expected)) {
@@ -1047,8 +1083,9 @@ static void check_operand_kind_and_type(Verifier *v, const PirFunction *fn,
     } else if (op->kind == PIR_OPER_UNDEF) {
         if (expected.kind != PIR_TYPE_SCALAR && expected.kind != PIR_TYPE_VECTOR) {
             pir_diag_error(v->diag, line, 0u, "undef invalid for non-value type in %s", ctx);
-        } else if (expected.kind == PIR_TYPE_SCALAR && expected.u.scalar == PIR_SCALAR_VOID) {
-            pir_diag_error(v->diag, line, 0u, "undef cannot have void type in %s", ctx);
+        } else if ((expected.kind == PIR_TYPE_SCALAR && expected.u.scalar == PIR_SCALAR_VOID) ||
+                   (expected.kind == PIR_TYPE_VECTOR && expected.u.vec == PIR_VEC_NONE)) {
+            pir_diag_error(v->diag, line, 0u, "undef cannot have void or invalid vector type in %s", ctx);
         } else if (op->has_explicit_type && !pir_type_eq(op->type, expected)) {
             pir_diag_error(v->diag, line, 0u, "undef explicit type mismatch in %s", ctx);
         }
@@ -1105,6 +1142,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
             check_ssa_type(v, inst->ty, inst->src_line, "const");
+            check_result_type(v, fn, inst, 0u, inst->ty, "const");
             if (inst->ty.kind == PIR_TYPE_VECTOR) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "const requires scalar type (use splat for vectors)");
             }
@@ -1124,6 +1162,13 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (inst->operand_count == 1u && (inst->operands[0].kind != PIR_OPER_SYM ||
                 !has_symbol(v, inst->operands[0].u.sym.name))) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "addr requires defined @symbol");
+            } else if (inst->operand_count == 1u) {
+                PirType exp_ptr = pir_type_scalar(PIR_SCALAR_PTR);
+                if (!inst->operands[0].u.sym.is_func &&
+                    inst->operands[0].u.sym.id < v->mod->globals.len) {
+                    exp_ptr = pir_type_ptr_as(v->mod->globals.data[inst->operands[0].u.sym.id].addrspace);
+                }
+                check_result_type(v, fn, inst, 0u, exp_ptr, "addr");
             }
             break;
 
@@ -1137,6 +1182,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "integer opcode requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "integer op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "integer op");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "integer op");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "integer op");
@@ -1155,6 +1201,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "*_ovf_* requires scalar integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "ovf op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "*_ovf_*");
+            check_result_type(v, fn, inst, 1u, pir_type_scalar(PIR_SCALAR_I8), "*_ovf_*");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "*_ovf_*");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "*_ovf_*");
@@ -1172,6 +1220,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "add_carry/sub_borrow requires scalar integer");
             }
             check_lir_type(v, inst->ty, inst->src_line, "carry/borrow op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "add_carry/sub_borrow");
+            check_result_type(v, fn, inst, 1u, pir_type_scalar(PIR_SCALAR_I8), "add_carry/sub_borrow");
             if (inst->operand_count == 3u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "add_carry/sub_borrow");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "add_carry/sub_borrow");
@@ -1189,6 +1239,9 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!is_idx_int(v->target, inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "mul_wide_* requires i32 or i64 (or i16 on 16-bit targets)");
             }
+            check_lir_type(v, inst->ty, inst->src_line, "mul_wide_*");
+            check_result_type(v, fn, inst, 0u, inst->ty, "mul_wide_*");
+            check_result_type(v, fn, inst, 1u, inst->ty, "mul_wide_*");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "mul_wide_*");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "mul_wide_*");
@@ -1208,6 +1261,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "bswap is not valid on i8");
             }
             check_lir_type(v, inst->ty, inst->src_line, "bitop");
+            check_result_type(v, fn, inst, 0u, inst->ty, "bitop");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "bitop");
             }
@@ -1220,6 +1274,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "float op requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "float op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "float op");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "float op");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "float op");
@@ -1236,6 +1291,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "unary integer opcode requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "unary integer op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "unary integer op");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "unary integer op");
             }
@@ -1253,6 +1309,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "integer opcode requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "integer op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "integer op");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "integer op");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "integer op");
@@ -1271,6 +1328,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "rotate requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "rotate");
+            check_result_type(v, fn, inst, 0u, inst->ty, "rotate");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "rotate");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "rotate");
@@ -1289,6 +1347,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "bitrev requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "bitrev");
+            check_result_type(v, fn, inst, 0u, inst->ty, "bitrev");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "bitrev");
             }
@@ -1305,6 +1364,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fmin/fmax requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fmin/fmax");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fmin/fmax");
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fmin/fmax");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "fmin/fmax");
@@ -1322,6 +1382,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fabs/fsqrt requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fabs/fsqrt");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fabs/fsqrt");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fabs/fsqrt");
             }
@@ -1338,6 +1399,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "float rounding op requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "float rounding op");
+            check_result_type(v, fn, inst, 0u, inst->ty, "float rounding op");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "float rounding op");
             }
@@ -1354,6 +1416,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fma requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fma");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fma");
             if (inst->operand_count == 3u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fma");
                 check_operand_kind_and_type(v, fn, &inst->operands[1], inst->ty, inst->src_line, "fma");
@@ -1368,6 +1431,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fneg requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fneg");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fneg");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fneg");
             }
@@ -1446,6 +1510,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 3u);
             check_ssa_type(v, inst->ty, inst->src_line, "select");
+            check_result_type(v, fn, inst, 0u, inst->ty, "select");
             if (inst->operand_count == 3u) {
                 PirType cond_ty = (inst->ty.kind == PIR_TYPE_VECTOR)
                                   ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
@@ -1463,6 +1528,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "int cast requires integer dst type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "int cast");
+            check_result_type(v, fn, inst, 0u, inst->ty, "int cast");
             if (inst->operand_count == 1u) {
                 PirType src = inst->operands[0].type;
                 check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "int cast");
@@ -1499,6 +1565,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fpext/fptrunc requires float dst");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fp cast");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fp cast");
             if (inst->operand_count == 1u) {
                 PirType src = inst->operands[0].type;
                 check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "fp cast");
@@ -1531,6 +1598,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fptosi/fptoui requires integer dst");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fpto*");
+            check_result_type(v, fn, inst, 0u, inst->ty, "fpto*");
             if (inst->operand_count == 1u) {
                 PirType src = inst->operands[0].type;
                 check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "fpto*");
@@ -1550,6 +1618,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "sitofp/uitofp requires float dst");
             }
             check_lir_type(v, inst->ty, inst->src_line, "*tofp");
+            check_result_type(v, fn, inst, 0u, inst->ty, "*tofp");
             if (inst->operand_count == 1u) {
                 PirType src = (inst->operands[0].kind == PIR_OPER_VAL && inst->operands[0].u.val < fn->values.len)
                               ? fn->values.data[inst->operands[0].u.val].type
@@ -1570,6 +1639,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!is_idx_int(v->target, inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "ptrtoint dst must be i32, i64, or iptr");
             }
+            check_lir_type(v, inst->ty, inst->src_line, "ptrtoint");
+            check_result_type(v, fn, inst, 0u, inst->ty, "ptrtoint");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
                                             inst->src_line, "ptrtoint");
@@ -1582,6 +1653,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!is_ptr_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "inttoptr dst must be ptr");
             }
+            check_result_type(v, fn, inst, 0u, inst->ty, "inttoptr");
             if (inst->operand_count == 1u) {
                 if (!is_idx_int(v->target, inst->operands[0].type)) {
                     pir_diag_error(v->diag, inst->src_line, 0u, "inttoptr src must be i32, i64, or iptr");
@@ -1599,6 +1671,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             if (!is_ptr_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "addrspacecast dst must be ptr");
             }
+            check_result_type(v, fn, inst, 0u, inst->ty, "addrspacecast");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
                                             inst->src_line, "addrspacecast");
@@ -1609,6 +1682,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
             check_ssa_type(v, inst->ty, inst->src_line, "bitcast");
+            check_result_type(v, fn, inst, 0u, inst->ty, "bitcast");
             if (inst->operand_count == 1u) {
                 const PirOperand *op0 = &inst->operands[0];
                 PirType src = (op0->kind == PIR_OPER_VAL && op0->u.val < fn->values.len)
@@ -1656,10 +1730,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_SPLAT:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
-            if (inst->ty.kind != PIR_TYPE_VECTOR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "splat requires vector type");
+            if (!is_valid_vec_type(inst->ty)) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "splat requires valid vector type");
             } else {
                 check_lir_type(v, inst->ty, inst->src_line, "splat");
+                check_result_type(v, fn, inst, 0u, inst->ty, "splat");
                 PirType elem = pir_type_scalar(pir_vec_elem_scalar(inst->ty.u.vec));
                 if (inst->operand_count == 1u) {
                     check_operand_kind_and_type(v, fn, &inst->operands[0], elem, inst->src_line, "splat");
@@ -1670,10 +1745,12 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_EXTRACT:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
-            if (inst->ty.kind != PIR_TYPE_VECTOR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "extract requires vector type");
+            if (!is_valid_vec_type(inst->ty)) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "extract requires valid vector type");
             } else {
                 check_lir_type(v, inst->ty, inst->src_line, "extract");
+                PirType elem = pir_type_scalar(pir_vec_elem_scalar(inst->ty.u.vec));
+                check_result_type(v, fn, inst, 0u, elem, "extract");
                 if (inst->operand_count == 1u) {
                     check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "extract");
                 }
@@ -1686,10 +1763,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_INSERT:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 2u);
-            if (inst->ty.kind != PIR_TYPE_VECTOR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "insert requires vector type");
+            if (!is_valid_vec_type(inst->ty)) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "insert requires valid vector type");
             } else {
                 check_lir_type(v, inst->ty, inst->src_line, "insert");
+                check_result_type(v, fn, inst, 0u, inst->ty, "insert");
                 PirType elem = pir_type_scalar(pir_vec_elem_scalar(inst->ty.u.vec));
                 if (inst->operand_count == 2u) {
                     check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "insert");
@@ -1704,10 +1782,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_SHUFFLE:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 2u);
-            if (inst->ty.kind != PIR_TYPE_VECTOR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "shuffle requires vector type");
+            if (!is_valid_vec_type(inst->ty)) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "shuffle requires valid vector type");
             } else {
                 check_lir_type(v, inst->ty, inst->src_line, "shuffle");
+                check_result_type(v, fn, inst, 0u, inst->ty, "shuffle");
                 uint32_t lanes = pir_vec_lanes(inst->ty.u.vec);
                 if (inst->operand_count == 2u) {
                     check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "shuffle");
@@ -1717,12 +1796,15 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                     pir_diag_error(v->diag, inst->src_line, 0u,
                                    "shuffle mask length %u does not match %u lanes",
                                    inst->shuffle_len, lanes);
-                }
-                for (uint32_t k = 0u; k < inst->shuffle_len; ++k) {
-                    if (inst->shuffle_mask[k] >= 2u * lanes) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "shuffle mask index %u out of bounds (max %u)",
-                                       (unsigned)inst->shuffle_mask[k], 2u * lanes - 1u);
+                } else if (!inst->shuffle_mask) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "shuffle missing lane mask");
+                } else {
+                    for (uint32_t k = 0u; k < inst->shuffle_len; ++k) {
+                        if (inst->shuffle_mask[k] >= 2u * lanes) {
+                            pir_diag_error(v->diag, inst->src_line, 0u,
+                                           "shuffle mask index %u out of bounds (max %u)",
+                                           (unsigned)inst->shuffle_mask[k], 2u * lanes - 1u);
+                        }
                     }
                 }
             }
@@ -1733,8 +1815,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids typed 'alloca' (use alloca.ptr)");
             }
             check_result_count(v, inst, 1u);
+            check_result_type(v, fn, inst, 0u, pir_type_scalar(PIR_SCALAR_PTR), "alloca");
             if (inst->aux_type.kind == PIR_TYPE_SCALAR && inst->aux_type.u.scalar == PIR_SCALAR_VOID) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "cannot alloca void");
+            } else if (inst->aux_type.kind == PIR_TYPE_VECTOR && inst->aux_type.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "cannot alloca invalid vector type");
             }
             if (inst->align != 0u && !align_valid_u32(inst->align)) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
@@ -1745,6 +1830,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_ALLOCA_PTR:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 0u);
+            check_result_type(v, fn, inst, 0u, pir_type_scalar(PIR_SCALAR_PTR), "alloca.ptr");
             if (inst->imm_u64 > max_obj_bytes(v->target)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "alloca.ptr byte size %" PRIu64 " exceeds maximum",
                                inst->imm_u64);
@@ -1769,6 +1855,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_ALLOCA_DYN:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
+            check_result_type(v, fn, inst, 0u, pir_type_scalar(PIR_SCALAR_PTR), "alloca_dyn");
             if (inst->operand_count == 1u) {
                 if (!is_idx_int(v->target, inst->operands[0].type)) {
                     pir_diag_error(v->diag, inst->src_line, 0u, "alloca_dyn size must be i32 or i64");
@@ -1787,6 +1874,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_STACKSAVE:
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 0u);
+            check_result_type(v, fn, inst, 0u, pir_type_scalar(PIR_SCALAR_PTR), "stacksave");
             break;
 
         case PIR_OP_STACKRESTORE:
@@ -1871,6 +1959,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
             check_ssa_type(v, inst->ty, inst->src_line, "load");
+            check_result_type(v, fn, inst, 0u, inst->ty, "load");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(fn, &inst->operands[0]),
                                             inst->src_line, "load");
@@ -1935,6 +2024,9 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_op_count(v, inst, 1u);
             if (!is_atomic_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "invalid atomic_load type");
+            } else {
+                check_lir_type(v, inst->ty, inst->src_line, "atomic_load");
+                check_result_type(v, fn, inst, 0u, inst->ty, "atomic_load");
             }
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
@@ -1970,6 +2062,9 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_op_count(v, inst, 2u);
             if (!is_atomic_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "invalid atomic_rmw type");
+            } else {
+                check_lir_type(v, inst->ty, inst->src_line, "atomic_rmw");
+                check_result_type(v, fn, inst, 0u, inst->ty, "atomic_rmw");
             }
             if (v->mode == PIR_VERIFY_LIR &&
                 (inst->rmw_op == PIR_RMW_NAND ||
@@ -1996,6 +2091,10 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_op_count(v, inst, 3u);
             if (!is_atomic_type(inst->ty)) {
                 pir_diag_error(v->diag, inst->src_line, 0u, "invalid atomic_cmpxchg type");
+            } else {
+                check_lir_type(v, inst->ty, inst->src_line, "atomic_cmpxchg");
+                check_result_type(v, fn, inst, 0u, inst->ty, "atomic_cmpxchg");
+                check_result_type(v, fn, inst, 1u, pir_type_scalar(PIR_SCALAR_I8), "atomic_cmpxchg");
             }
             if (inst->operand_count == 3u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
@@ -2039,6 +2138,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
             check_ssa_type(v, inst->ty, inst->src_line, "va_arg");
+            check_result_type(v, fn, inst, 0u, inst->ty, "va_arg");
             if (inst->operand_count == 1u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
                                             inst->src_line, "va_arg");
@@ -3199,11 +3299,15 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         if (a->kind == PIR_AGG_ARRAY) {
             if (a->elem_type.kind == PIR_TYPE_SCALAR && a->elem_type.u.scalar == PIR_SCALAR_VOID) {
                 pir_diag_error(diag, a->src_line, 0u, "array element type cannot be void");
+            } else if (a->elem_type.kind == PIR_TYPE_VECTOR && a->elem_type.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(diag, a->src_line, 0u, "array element type cannot be invalid vector");
             }
         } else {
             for (uint32_t f = 0u; f < a->field_count; ++f) {
                 if (a->fields[f].kind == PIR_TYPE_SCALAR && a->fields[f].u.scalar == PIR_SCALAR_VOID) {
                     pir_diag_error(diag, a->src_line, 0u, "struct/union/layout field cannot have type void");
+                } else if (a->fields[f].kind == PIR_TYPE_VECTOR && a->fields[f].u.vec == PIR_VEC_NONE) {
+                    pir_diag_error(diag, a->src_line, 0u, "struct/union/layout field cannot have invalid vector type");
                 }
             }
         }
@@ -3287,6 +3391,9 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             }
             if (g->type.kind == PIR_TYPE_SCALAR && g->type.u.scalar == PIR_SCALAR_VALIST) {
                 pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have type va_list", g->name);
+            }
+            if (g->type.kind == PIR_TYPE_VECTOR && g->type.u.vec == PIR_VEC_NONE) {
+                pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
             }
             if (g->type.kind == PIR_TYPE_VECTOR && !g->is_braced && !g->is_zeroinit &&
                 g->item_count > 0u) {

@@ -19,6 +19,7 @@
 
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/mips64/mips64_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -98,12 +99,6 @@ static const PirPostRaOps MIPS64_POST_RA_OPS = {
     .ptr_width   = 8u,
     .is_pure     = mips64_is_pure_op
 };
-
-static uint64_t mips64_preg_bit(MPReg p) {
-    if (mips_is_fp_preg(p)) return UINT64_C(1) << (32u + (mips_reg_num(p) & 31u));
-    uint32_t r = mips_reg_num(p) & 31u;
-    return (r == 0u) ? 0u : (UINT64_C(1) << r);
-}
 
 static uint64_t mips64_inst_wr_mask(const MInst *ins) {
     uint64_t wr = 0u;

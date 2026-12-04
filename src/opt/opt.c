@@ -29,16 +29,15 @@ const char *pir_mod_resolve_alias_name(const PirModule *mod, const char *name) {
     return cur;
 }
 
-uint32_t pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op) {
-    if (!mod || !sym_op || sym_op->kind != PIR_OPER_SYM ||
-        sym_op->u.sym.is_func || !sym_op->u.sym.name) {
-        return PIR_INVALID_ID;
-    }
-    const char *canon = pir_mod_resolve_alias_name(mod, sym_op->u.sym.name);
-    if (sym_op->u.sym.id < mod->globals.len) {
-        const PirGlobal *g = &mod->globals.data[sym_op->u.sym.id];
+uint32_t pir_mod_find_global_by_name(const PirModule *mod, const char *name,
+                                     uint32_t hint_id, const char **canon_out) {
+    const char *canon = pir_mod_resolve_alias_name(mod, name);
+    if (canon_out) *canon_out = canon;
+    if (!mod || !canon) return PIR_INVALID_ID;
+    if (hint_id < mod->globals.len) {
+        const PirGlobal *g = &mod->globals.data[hint_id];
         if (g->name && strcmp(g->name, canon) == 0) {
-            return sym_op->u.sym.id;
+            return hint_id;
         }
     }
     uint32_t fallback = PIR_INVALID_ID;
@@ -50,6 +49,14 @@ uint32_t pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op) {
         }
     }
     return fallback;
+}
+
+uint32_t pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op) {
+    if (!mod || !sym_op || sym_op->kind != PIR_OPER_SYM ||
+        sym_op->u.sym.is_func || !sym_op->u.sym.name) {
+        return PIR_INVALID_ID;
+    }
+    return pir_mod_find_global_by_name(mod, sym_op->u.sym.name, sym_op->u.sym.id, NULL);
 }
 
 bool pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op) {
@@ -1079,6 +1086,8 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
             PirInst copy  = fn->insts.data[iid];
             if ((copy.op == PIR_OP_REM_U || copy.op == PIR_OP_REM_S) &&
                 copy.operand_count == 2u && copy.results[0] != PIR_INVALID_ID &&
+                copy.operands[0].kind != PIR_OPER_UNDEF &&
+                copy.operands[1].kind != PIR_OPER_UNDEF &&
                 copy.ty.kind == PIR_TYPE_SCALAR &&
                 (copy.ty.u.scalar == PIR_SCALAR_I16 || copy.ty.u.scalar == PIR_SCALAR_I8)) {
                 PirOpcode want_div = (copy.op == PIR_OP_REM_U) ? PIR_OP_DIV_U : PIR_OP_DIV_S;

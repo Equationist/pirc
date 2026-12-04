@@ -188,6 +188,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
 
     uint32_t nsec = obj->sec_len;
     if (nsec > 255u) return false; /* Mach-O nlist_64.n_sect is 1-byte (1..255) */
+    if (obj->sym_len > 0x00FFFFFFu) return false; /* Mach-O r_symbolnum is 24-bit */
 
     /* Reorder sections so all file-backed sections precede zerofill sections, as required by Mach-O. */
     uint32_t *sec_order  = (uint32_t *)calloc(nsec + 1u, sizeof(uint32_t));
@@ -247,19 +248,28 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
 
     uint32_t n_local = 0u, n_extdef = 0u, n_undef = 0u;
     uint32_t cur_sym = 0u;
+    bool reloc_ok = true;
 
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (!sy->is_defined || sy->bind != PIR_SYM_LOCAL) continue;
+        if (sy->sec_idx >= nsec) {
+            reloc_ok = false;
+            break;
+        }
         uint32_t sx = macho_str_add(&strtab, sy->name, sy->raw_name);
         emit_nlist64(&symtab, sx, MACHO_N_SECT, (uint8_t)(old_to_new[sy->sec_idx] + 1u), 0u,
                      sec_vmaddr[sy->sec_idx] + sy->offset);
         sym_map[i] = cur_sym++;
         n_local++;
     }
-    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+    for (uint32_t i = 0u; i < obj->sym_len && reloc_ok; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (!sy->is_defined || sy->bind == PIR_SYM_LOCAL) continue;
+        if (sy->sec_idx >= nsec) {
+            reloc_ok = false;
+            break;
+        }
         uint32_t sx = macho_str_add(&strtab, sy->name, sy->raw_name);
         uint8_t ntype = MACHO_N_SECT | MACHO_N_EXT;
         uint16_t ndesc = 0u;
@@ -270,7 +280,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         sym_map[i] = cur_sym++;
         n_extdef++;
     }
-    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+    for (uint32_t i = 0u; i < obj->sym_len && reloc_ok; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (sy->is_defined) continue;
         uint32_t sx = macho_str_add(&strtab, sy->name, sy->raw_name);
@@ -285,31 +295,44 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
     PirByteBuf *rel_bufs = (PirByteBuf *)calloc(nsec + 1u, sizeof(PirByteBuf));
     if (!rel_bufs) abort();
 
-    bool reloc_ok = true;
     for (uint32_t si = 0u; si < nsec && reloc_ok; ++si) {
         const PirObjSec *s = &obj->secs[si];
         for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
             const PirObjReloc *r = &s->relocs[ri];
+            if (r->sym_idx >= obj->sym_len || r->offset > UINT32_MAX) {
+                reloc_ok = false;
+                break;
+            }
             uint32_t msym = sym_map[r->sym_idx];
             uint32_t addr = (uint32_t)r->offset;
 
             if (r->kind == PIR_REL_REL32 && r->sub_sym_idx != UINT32_MAX) {
-                if (!sec_copies[si] || r->offset + 4u > s->len) {
+                if (r->sub_sym_idx >= obj->sym_len ||
+                    r->addend < INT32_MIN || r->addend > INT32_MAX) {
                     reloc_ok = false;
                     break;
                 }
                 if (r->sym_idx == r->sub_sym_idx) {
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
+                    if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                               (uint32_t)(int32_t)r->addend, false)) {
+                        reloc_ok = false;
+                        break;
+                    }
                     continue;
                 }
+                const PirObjSym *a = &obj->syms[r->sym_idx];
                 const PirObjSym *b = &obj->syms[r->sub_sym_idx];
-                if (!b->is_defined) {
+                if (!a->is_defined || !b->is_defined) {
                     reloc_ok = false;
                     break;
                 }
                 /* Under MH_SUBSECTIONS_VIA_SYMBOLS, distinct symbols form independent atoms even
                  * within the same section; always emit SUBTRACTOR + UNSIGNED so ld64 can relocate. */
-                pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
+                if (!pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                           (uint32_t)(int32_t)r->addend, false)) {
+                    reloc_ok = false;
+                    break;
+                }
                 uint32_t sub_type = is_arm64 ? ARM64_RELOC_SUBTRACTOR : X86_64_RELOC_SUBTRACTOR;
                 emit_macho_reloc(&rel_bufs[si], addr, sym_map[r->sub_sym_idx], 0u, 2u, 1u, sub_type);
                 emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, 0u);
@@ -319,20 +342,44 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
             if (is_arm64) {
                 switch ((unsigned)r->kind) {
                     case PIR_REL_ABS64:
-                        pir_buf_patch_u64(sec_copies[si] + r->offset, (uint64_t)r->addend, false);
+                        if (!pir_obj_patch_sec_u64(s, sec_copies[si], r->offset,
+                                                   (uint64_t)r->addend, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 3u, 1u, ARM64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_ABS32:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
+                        if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
+                            !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                                   (uint32_t)(int32_t)r->addend, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_A64_CALL26:
                     case PIR_REL_A64_JUMP26:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u) ||
+                            r->addend != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, ARM64_RELOC_BRANCH26);
                         break;
                     case PIR_REL_A64_ADR_PREL_PG21:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u)) {
+                            reloc_ok = false;
+                            break;
+                        }
                         if (r->addend != 0) {
-                            emit_macho_reloc(&rel_bufs[si], addr, (uint32_t)r->addend & 0xFFFFFFu,
+                            if (r->addend < -(INT64_C(1) << 23) ||
+                                r->addend > ((INT64_C(1) << 23) - 1)) {
+                                reloc_ok = false;
+                                break;
+                            }
+                            emit_macho_reloc(&rel_bufs[si], addr,
+                                             (uint32_t)(int32_t)r->addend & 0xFFFFFFu,
                                              0u, 2u, 0u, ARM64_RELOC_ADDEND);
                         }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, ARM64_RELOC_PAGE21);
@@ -340,22 +387,52 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                     case PIR_REL_A64_ADD_LO12:
                     case PIR_REL_A64_LDST32_LO12:
                     case PIR_REL_A64_LDST64_LO12:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u)) {
+                            reloc_ok = false;
+                            break;
+                        }
                         if (r->addend != 0) {
-                            emit_macho_reloc(&rel_bufs[si], addr, (uint32_t)r->addend & 0xFFFFFFu,
+                            if (r->addend < -(INT64_C(1) << 23) ||
+                                r->addend > ((INT64_C(1) << 23) - 1)) {
+                                reloc_ok = false;
+                                break;
+                            }
+                            emit_macho_reloc(&rel_bufs[si], addr,
+                                             (uint32_t)(int32_t)r->addend & 0xFFFFFFu,
                                              0u, 2u, 0u, ARM64_RELOC_ADDEND);
                         }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_PAGEOFF12);
                         break;
                     case PIR_REL_A64_GOT_PG21:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u) ||
+                            r->addend != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, ARM64_RELOC_GOT_LOAD_PAGE21);
                         break;
                     case PIR_REL_A64_GOT_LO12:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u) ||
+                            r->addend != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_GOT_LOAD_PAGEOFF12);
                         break;
                     case PIR_REL_A64_TLVP_PG21:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u) ||
+                            r->addend != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, ARM64_RELOC_TLVP_LOAD_PAGE21);
                         break;
                     case PIR_REL_A64_TLVP_LO12:
+                        if (!pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, 4u) ||
+                            r->addend != 0) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, ARM64_RELOC_TLVP_LOAD_PAGEOFF12);
                         break;
                     default:
@@ -364,30 +441,44 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                 }
             } else {
                 /* x86-64 Mach-O */
+                uint32_t x64_rtype = 0u;
+                uint32_t x64_pcrel = 0u;
                 switch ((unsigned)r->kind) {
                     case PIR_REL_ABS64:
-                        pir_buf_patch_u64(sec_copies[si] + r->offset, (uint64_t)r->addend, false);
+                        if (!pir_obj_patch_sec_u64(s, sec_copies[si], r->offset,
+                                                   (uint64_t)r->addend, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 3u, 1u, X86_64_RELOC_UNSIGNED);
                         break;
                     case PIR_REL_ABS32:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        emit_macho_reloc(&rel_bufs[si], addr, msym, 0u, 2u, 1u, X86_64_RELOC_UNSIGNED);
-                        break;
+                        x64_rtype = X86_64_RELOC_UNSIGNED;
+                        x64_pcrel = 0u;
+                        goto emit_x64_32;
                     case PIR_REL_X64_PLT32:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_BRANCH);
-                        break;
+                        x64_rtype = X86_64_RELOC_BRANCH;
+                        x64_pcrel = 1u;
+                        goto emit_x64_32;
                     case PIR_REL_X64_PC32:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_SIGNED);
-                        break;
+                        x64_rtype = X86_64_RELOC_SIGNED;
+                        x64_pcrel = 1u;
+                        goto emit_x64_32;
                     case PIR_REL_X64_GOTPCREL:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_GOT_LOAD);
-                        break;
+                        x64_rtype = X86_64_RELOC_GOT_LOAD;
+                        x64_pcrel = 1u;
+                        goto emit_x64_32;
                     case PIR_REL_X64_TLV:
-                        pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)r->addend, false);
-                        emit_macho_reloc(&rel_bufs[si], addr, msym, 1u, 2u, 1u, X86_64_RELOC_TLV);
+                        x64_rtype = X86_64_RELOC_TLV;
+                        x64_pcrel = 1u;
+                    emit_x64_32:
+                        if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
+                            !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                                   (uint32_t)(int32_t)r->addend, false)) {
+                            reloc_ok = false;
+                            break;
+                        }
+                        emit_macho_reloc(&rel_bufs[si], addr, msym, x64_pcrel, 2u, 1u, x64_rtype);
                         break;
                     default:
                         reloc_ok = false;

@@ -39,9 +39,22 @@ function GlobalSymFor(const AName, AOwnerUnit, ACurrentUnit, AProgramName: strin
                       AOwnModuleVars: TStringList): string;
 function DynElemHookName(AElemType: TTypeDesc): string;
 
-{ Build a deterministic PIR signature identifier and type list for indirect calls. }
+{ C ABI small-integer extension attributes (' signext' / ' zeroext' / '') and
+  corresponding signature-key suffix ('s' / 'z' / '') for i8/i16 (and i32 on
+  ppc64le/s390x/sparc64). }
+function PirSmallIntExtAttr(AType: TTypeDesc; const ATargetTriple: string): string;
+function PirSmallIntExtKey(AType: TTypeDesc; const ATargetTriple: string): string;
+
+{ Register a PIR structural/layout C-ABI type (`type @T_... = layout(...)`)
+  for an aggregate type and return its symbol name (without '@'). }
+function RegisterCAbiType(AW: TPIRWriter; AType: TTypeDesc): string;
+
+{ Unified PIR function/signature builders (used by both EmitExternalDecls and
+  indirect procedural-variable calls). }
+function BuildExternalFuncSig(ADecl: TMethodDecl; const ASym, ATargetTriple: string;
+                              AW: TPIRWriter): string;
 function BuildProcSigBody(AProcType: TProceduralTypeDesc; AHasHiddenFirstPtr: Boolean;
-                          out ASigName: string): string;
+                          const ATargetTriple: string; out ASigName: string): string;
 
 implementation
 
@@ -242,7 +255,7 @@ begin
   begin
     Base := CodegenMangle(AType.Name);
     Owner := AType.OwningUnit;
-    if (Owner <> '') and (Pos('<', AType.Name) = 0) then
+    if (Owner <> '') and (Pos('<', AType.Name) < 0) then
       Result := MangleUnitPrefix(Owner) + Base
     else
       Result := Base;
@@ -307,15 +320,322 @@ begin
   else if ArcTypeIsRefClosure(AElemType) then Result := '_DynElemsRefEnv';
 end;
 
+function StartsWithPrefix(const S, Prefix: string): Boolean;
+begin
+  Result := (Length(S) >= Length(Prefix)) and (Copy(S, 0, Length(Prefix)) = Prefix);
+end;
+
+function TargetNeedsI32Ext(const ATargetTriple: string): Boolean;
+var
+  L: string;
+begin
+  L := LowerCase(ATargetTriple);
+  Result := StartsWithPrefix(L, 'powerpc64')
+         or StartsWithPrefix(L, 'ppc64')
+         or StartsWithPrefix(L, 's390x')
+         or StartsWithPrefix(L, 'sparc64');
+end;
+
+function PirSmallIntExtAttr(AType: TTypeDesc; const ATargetTriple: string): string;
+var
+  PT: string;
+begin
+  Result := '';
+  if (AType = nil) or IsAggType(AType) then Exit;
+  PT := PirScalarType(AType);
+  if (PT = 'i8') or (PT = 'i16') or ((PT = 'i32') and TargetNeedsI32Ext(ATargetTriple)) then
+  begin
+    if IsSignedIntType(AType) then
+      Result := ' signext'
+    else
+      Result := ' zeroext';
+  end;
+end;
+
+function PirSmallIntExtKey(AType: TTypeDesc; const ATargetTriple: string): string;
+var
+  Attr: string;
+begin
+  Attr := PirSmallIntExtAttr(AType, ATargetTriple);
+  if Attr = ' signext' then Result := 's'
+  else if Attr = ' zeroext' then Result := 'z'
+  else Result := '';
+end;
+
+function PirCAbiFieldType(AW: TPIRWriter; AType: TTypeDesc; out AKey: string): string;
+var
+  SubName: string;
+begin
+  if (AType = nil) or (AType.Kind = tyVoid) then
+  begin
+    AKey := 'i8';
+    Exit('i8');
+  end;
+  if IsAggType(AType) then
+  begin
+    SubName := RegisterCAbiType(AW, AType);
+    AKey := SubName;
+    Exit(PirSym(SubName));
+  end;
+  Result := PirScalarType(AType);
+  AKey := Result;
+end;
+
+function RegisterCAbiType(AW: TPIRWriter; AType: TTypeDesc): string;
+var
+  Rec: TRecordTypeDesc;
+  SAT: TStaticArrayTypeDesc;
+  FI: TFieldInfo;
+  DefSB, KeySB: TStringBuilder;
+  I, Sz, Al, Cnt: Int;
+  FTyStr, FKey, ElemStr, EKey: string;
+begin
+  if AType = nil then
+  begin
+    Result := 'T_bytes_1';
+    if AW <> nil then
+      AW.DeclareType(Result, 'type @T_bytes_1 = [1 x i8]');
+    Exit;
+  end;
+
+  if AType.Kind = tyRecord then
+  begin
+    Rec := TRecordTypeDesc(AType);
+    Sz := Rec.TotalSize();
+    if Sz < 1 then Sz := 1;
+    Al := Rec.MaxAlign();
+    if Al < 1 then Al := 1;
+    if Al > 4096 then Al := 4096;
+
+    DefSB := TStringBuilder.Create();
+    KeySB := TStringBuilder.Create();
+    try
+      if Rec.Fields.Count = 0 then
+      begin
+        DefSB.Append('@0: i8');
+        KeySB.Append('_0_i8');
+      end
+      else
+      begin
+        for I := 0 to Rec.Fields.Count - 1 do
+        begin
+          FI := TFieldInfo(Rec.Fields.Items[I]);
+          if I > 0 then DefSB.Append(', ');
+          FTyStr := PirCAbiFieldType(AW, FI.TypeDesc, FKey);
+          DefSB.Append('@');
+          DefSB.Append(IntToStr(FI.Offset));
+          DefSB.Append(': ');
+          DefSB.Append(FTyStr);
+          KeySB.Append('_');
+          KeySB.Append(IntToStr(FI.Offset));
+          KeySB.Append('_');
+          KeySB.Append(FKey);
+        end;
+      end;
+
+      if AType.Name <> '' then
+        Result := 'T_' + TypeSymBase(AType, 'rec')
+      else
+        Result := 'T_rec_' + IntToStr(Sz) + '_' + IntToStr(Al) + KeySB.ToString();
+
+      if AW <> nil then
+        AW.DeclareType(Result,
+          'type ' + PirSym(Result) + ' = layout(size ' + IntToStr(Sz) +
+          ', align ' + IntToStr(Al) + ') { ' + DefSB.ToString() + ' }');
+    finally
+      DefSB.Free();
+      KeySB.Free();
+    end;
+    Exit;
+  end;
+
+  if AType.Kind = tyStaticArray then
+  begin
+    SAT := TStaticArrayTypeDesc(AType);
+    Cnt := SAT.HighBound - SAT.LowBound + 1;
+    if Cnt < 1 then Cnt := 1;
+    ElemStr := PirCAbiFieldType(AW, SAT.ElementType, EKey);
+    Result := 'T_arr_' + IntToStr(Cnt) + '_' + EKey;
+    if AW <> nil then
+      AW.DeclareType(Result, 'type ' + PirSym(Result) + ' = [' + IntToStr(Cnt) + ' x ' + ElemStr + ']');
+    Exit;
+  end;
+
+  if (AType.Kind = tyInterface) or IsFatProcType(AType) then
+  begin
+    Result := 'T_pair_ptr';
+    if AW <> nil then
+      AW.DeclareType(Result, 'type @T_pair_ptr = layout(size 16, align 8) { @0: ptr, @8: ptr }');
+    Exit;
+  end;
+
+  Sz := PirTypeByteSize(AType);
+  if Sz < 1 then Sz := 1;
+  Result := 'T_bytes_' + IntToStr(Sz);
+  if AW <> nil then
+    AW.DeclareType(Result, 'type ' + PirSym(Result) + ' = [' + IntToStr(Sz) + ' x i8]');
+end;
+
+procedure AppendPirSigRetBufParam(ASB, AKeySB: TStringBuilder; ARetType: TTypeDesc;
+                                  ANamed, AUseCAbiAgg: Boolean; AW: TPIRWriter);
+var
+  TName: string;
+begin
+  if ANamed then ASB.Append('%sret: ');
+  if AUseCAbiAgg then
+  begin
+    TName := RegisterCAbiType(AW, ARetType);
+    ASB.Append('retbuf(');
+    ASB.Append(PirSym(TName));
+    ASB.Append(')');
+    if AKeySB <> nil then AKeySB.Append('rb_' + TName + '_');
+  end
+  else
+  begin
+    ASB.Append('ptr');
+    if AKeySB <> nil then AKeySB.Append('sret_');
+  end;
+end;
+
+procedure AppendPirSigParam(ASB, AKeySB: TStringBuilder; AIdx: Int;
+                            AType: TTypeDesc; AIsVar, AIsOpenArray, ANamed, AUseCAbiAgg: Boolean;
+                            const ATargetTriple: string; AW: TPIRWriter);
+var
+  PTy, ExtAttr, ExtKey, TName: string;
+begin
+  if AIsOpenArray then
+  begin
+    if ANamed then
+      ASB.Append('%p' + IntToStr(AIdx) + ': ptr, %p' + IntToStr(AIdx) + '_hi: i64')
+    else
+      ASB.Append('ptr, i64');
+    if AKeySB <> nil then AKeySB.Append('oa_');
+  end
+  else if AIsVar then
+  begin
+    if ANamed then ASB.Append('%p' + IntToStr(AIdx) + ': ');
+    ASB.Append('ptr');
+    if AKeySB <> nil then AKeySB.Append('p_');
+  end
+  else if IsAggType(AType) then
+  begin
+    if ANamed then ASB.Append('%p' + IntToStr(AIdx) + ': ');
+    if AUseCAbiAgg then
+    begin
+      TName := RegisterCAbiType(AW, AType);
+      ASB.Append('byval(');
+      ASB.Append(PirSym(TName));
+      ASB.Append(')');
+      if AKeySB <> nil then AKeySB.Append('bv_' + TName + '_');
+    end
+    else
+    begin
+      ASB.Append('ptr');
+      if AKeySB <> nil then AKeySB.Append('p_');
+    end;
+  end
+  else
+  begin
+    PTy := PirScalarType(AType);
+    ExtAttr := PirSmallIntExtAttr(AType, ATargetTriple);
+    if ANamed then ASB.Append('%p' + IntToStr(AIdx) + ': ');
+    ASB.Append(PTy);
+    ASB.Append(ExtAttr);
+    if AKeySB <> nil then
+    begin
+      ExtKey := PirSmallIntExtKey(AType, ATargetTriple);
+      AKeySB.Append(PTy);
+      AKeySB.Append(ExtKey);
+      AKeySB.Append('_');
+    end;
+  end;
+end;
+
+procedure AppendPirSigTail(ASB, AKeySB: TStringBuilder; ARetType: TTypeDesc;
+                           ARetIsAgg, AIsVarArgs, AForcePtrRet: Boolean;
+                           var AFirst: Boolean; const ATargetTriple: string);
+var
+  RetTy, ExtAttr, ExtKey: string;
+begin
+  if AIsVarArgs then
+  begin
+    if not AFirst then ASB.Append(', ');
+    ASB.Append('...');
+    if AKeySB <> nil then AKeySB.Append('va_');
+  end;
+  ASB.Append(') -> ');
+  if AForcePtrRet then
+  begin
+    RetTy := 'ptr';
+    ExtAttr := '';
+    ExtKey := '';
+  end
+  else if (ARetType = nil) or (ARetType.Kind = tyVoid) or ARetIsAgg then
+  begin
+    RetTy := 'void';
+    ExtAttr := '';
+    ExtKey := '';
+  end
+  else
+  begin
+    RetTy := PirScalarType(ARetType);
+    ExtAttr := PirSmallIntExtAttr(ARetType, ATargetTriple);
+    ExtKey := PirSmallIntExtKey(ARetType, ATargetTriple);
+  end;
+  ASB.Append(RetTy);
+  ASB.Append(' cc "c"');
+  ASB.Append(ExtAttr);
+  if AKeySB <> nil then
+  begin
+    AKeySB.Append('r_');
+    AKeySB.Append(RetTy);
+    AKeySB.Append(ExtKey);
+  end;
+end;
+
+function BuildExternalFuncSig(ADecl: TMethodDecl; const ASym, ATargetTriple: string;
+                              AW: TPIRWriter): string;
+var
+  SB: TStringBuilder;
+  J: Int;
+  P: TMethodParam;
+  First, RetIsAgg, ForcePtrRet: Boolean;
+begin
+  SB := TStringBuilder.Create();
+  try
+    SB.Append('(');
+    First := True;
+    RetIsAgg := (ADecl.ResolvedReturnType <> nil) and IsAggType(ADecl.ResolvedReturnType);
+    if RetIsAgg then
+    begin
+      AppendPirSigRetBufParam(SB, nil, ADecl.ResolvedReturnType, True, True, AW);
+      First := False;
+    end;
+    for J := 0 to ADecl.Params.Count - 1 do
+    begin
+      P := TMethodParam(ADecl.Params.Items[J]);
+      if not First then SB.Append(', ');
+      First := False;
+      AppendPirSigParam(SB, nil, J, P.ResolvedType, P.IsVarParam, P.IsOpenArray,
+                        True, True, ATargetTriple, AW);
+    end;
+    ForcePtrRet := (ASym = 'memcpy') or (ASym = 'memset');
+    AppendPirSigTail(SB, nil, ADecl.ResolvedReturnType, RetIsAgg, ADecl.IsVarArgs,
+                     ForcePtrRet, First, ATargetTriple);
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
+end;
+
 function BuildProcSigBody(AProcType: TProceduralTypeDesc; AHasHiddenFirstPtr: Boolean;
-                          out ASigName: string): string;
+                          const ATargetTriple: string; out ASigName: string): string;
 var
   SB, KeySB: TStringBuilder;
   I: Int;
   P: TProcParamInfo;
-  RetIsAgg: Boolean;
-  PTy: string;
-  First: Boolean;
+  RetIsAgg, First, IsOA: Boolean;
+  RetType: TTypeDesc;
 begin
   SB := TStringBuilder.Create();
   KeySB := TStringBuilder.Create();
@@ -323,12 +643,11 @@ begin
     KeySB.Append('__sig_');
     SB.Append('(');
     First := True;
-    RetIsAgg := (AProcType <> nil) and (AProcType.ReturnType <> nil) and
-                IsAggType(AProcType.ReturnType);
+    if AProcType <> nil then RetType := AProcType.ReturnType else RetType := nil;
+    RetIsAgg := (RetType <> nil) and IsAggType(RetType);
     if RetIsAgg then
     begin
-      SB.Append('ptr');
-      KeySB.Append('sret_');
+      AppendPirSigRetBufParam(SB, KeySB, RetType, False, False, nil);
       First := False;
     end;
     if AHasHiddenFirstPtr then
@@ -345,39 +664,12 @@ begin
         P := TProcParamInfo(AProcType.Params.Items[I]);
         if not First then SB.Append(', ');
         First := False;
-        if (P.TypeDesc <> nil) and (P.TypeDesc.Kind = tyOpenArray) then
-        begin
-          SB.Append('ptr, i64');
-          KeySB.Append('oa_');
-        end
-        else if P.IsVarParam or IsAggType(P.TypeDesc) then
-        begin
-          SB.Append('ptr');
-          KeySB.Append('p_');
-        end
-        else
-        begin
-          PTy := PirScalarType(P.TypeDesc);
-          SB.Append(PTy);
-          KeySB.Append(PTy);
-          KeySB.Append('_');
-        end;
+        IsOA := (P.TypeDesc <> nil) and (P.TypeDesc.Kind = tyOpenArray);
+        AppendPirSigParam(SB, KeySB, I, P.TypeDesc, P.IsVarParam, IsOA,
+                          False, False, ATargetTriple, nil);
       end;
     end;
-    SB.Append(') -> ');
-    if (AProcType = nil) or (AProcType.ReturnType = nil) or RetIsAgg then
-    begin
-      SB.Append('void');
-      KeySB.Append('r_void');
-    end
-    else
-    begin
-      PTy := PirScalarType(AProcType.ReturnType);
-      SB.Append(PTy);
-      KeySB.Append('r_');
-      KeySB.Append(PTy);
-    end;
-    SB.Append(' cc "c"');
+    AppendPirSigTail(SB, KeySB, RetType, RetIsAgg, False, False, First, ATargetTriple);
     ASigName := KeySB.ToString();
     Result := SB.ToString();
   finally

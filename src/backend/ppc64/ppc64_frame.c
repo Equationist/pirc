@@ -167,23 +167,95 @@ static const PirPostRaOps PPC64_POST_RA_OPS = {
     .is_pure     = ppc64_post_ra_is_pure
 };
 
+static uint64_t ppc64_layout_frame_slots(MFunc *mf, bool save_fp,
+                                         uint32_t n_cs_gp, int64_t *cs_gp_off,
+                                         uint32_t n_cs_fp, int64_t *cs_fp_off,
+                                         uint32_t n_cs_vr, int64_t *cs_vr_off,
+                                         int64_t *out_fp_save_off) {
+    uint64_t cur_neg = 0u;
+    *out_fp_save_off = 0;
+    if (save_fp) {
+        cur_neg += 8u;
+        *out_fp_save_off = -(int64_t)cur_neg;
+    }
+    for (uint32_t i = 0u; i < n_cs_gp; ++i) {
+        cur_neg += 8u;
+        cs_gp_off[i] = -(int64_t)cur_neg;
+    }
+    for (uint32_t i = 0u; i < n_cs_fp; ++i) {
+        cur_neg += 8u;
+        cs_fp_off[i] = -(int64_t)cur_neg;
+    }
+    if (n_cs_vr > 0u) {
+        cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
+        for (uint32_t i = 0u; i < n_cs_vr; ++i) {
+            cur_neg += 16u;
+            cs_vr_off[i] = -(int64_t)cur_neg;
+        }
+    }
+    /* Small slots (<= 64B) first for simm16 reachability, 4B min align for DS-form ld/std. */
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t s = 0u; s < mf->slots.len; ++s) {
+            uint64_t sz = mf->slots.data[s].size;
+            if ((pass == 0u) != (sz <= 64u)) continue;
+            uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
+            if (al > 16u) al = 16u;
+            if (al < 4u && sz >= 4u) al = 4u;
+            cur_neg = pir_frame_align_up_u64(cur_neg + sz, al);
+            mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
+        }
+    }
+    return cur_neg;
+}
+
 bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
 
-    /* Scan all instructions so any callee-saved GP (r14..r30), scalar FP (f14..f31), or
-     * ELFv2 AltiVec VR (v20..v31, incl. PPC64_SCRATCH_FP0..2 = v29..v31) touched is saved/restored. */
+    /* Reset scalar FP callee-saved mask before scanning so vector-only functions
+     * do not inherit VR allocations from regalloc and emit spurious stfd/lfd saves. */
+    mf->used_callee_fp_mask = 0u;
     uint32_t used_callee_vr_mask = 0u;
+    bool     r12_store_slot_seen = false;
+    uint64_t max_r12_extra       = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
             bool is_vec_op = (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) ||
                              (ins->width == 16u);
             if (is_vec_op) mf->has_vec = true;
             if (ins->op == MI_VEC_ABI_COPY && ins->aux_width == 1u &&
                 ins->aux_id >= 20u && ins->aux_id <= 31u) {
                 used_callee_vr_mask |= (1u << ins->aux_id);
+            }
+            /* Detect any frame-lowering site that may materialize an address in PPC_SCRATCH_GP2 (r30)
+             * (unaligned DS-form 8B disp, small <4B slot with 8B store, or large offset) so r30 is saved. */
+            if (ins->op == MI_STORE_SLOT && ins->op_count >= 2u &&
+                ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == PPC_SCRATCH_GP1) {
+                r12_store_slot_seen = true;
+                uint32_t sid = ins->ops[1].u.slot_id;
+                int64_t extra = (ins->op_count >= 3u) ? ins->ops[2].u.imm : 0;
+                uint64_t abs_extra = (extra < 0) ? ((uint64_t)(-(extra + 1)) + 1u) : (uint64_t)extra;
+                if (abs_extra > max_r12_extra) max_r12_extra = abs_extra;
+                if (!fits_ds_imm(extra, ins->width, false) ||
+                    (ins->width == 8u && sid < mf->slots.len && mf->slots.data[sid].size < 4u)) {
+                    mf->used_callee_gp_mask |= (1u << 30u);
+                }
+            } else if (ins->op == MI_STORE_OUTARG && ins->op_count >= 2u &&
+                       ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == PPC_SCRATCH_GP1) {
+                if (!fits_ds_imm(32 + ins->ops[1].u.imm, ins->width, false)) {
+                    mf->used_callee_gp_mask |= (1u << 30u);
+                }
+            } else if (ins->op == MI_COPY_OUTARG_MEM && ins->op_count >= 3u &&
+                       ins->ops[0].kind == MOP_PREG &&
+                       (ins->ops[0].u.preg == PPC_SCRATCH_GP0 || ins->ops[0].u.preg == PPC_SCRATCH_GP1)) {
+                int64_t dst_off = 32 + ins->ops[1].u.imm;
+                uint64_t sz = (uint64_t)ins->ops[2].u.imm;
+                if ((dst_off & 3) != 0 || sz > 32767u || !fits_simm16(dst_off + (int64_t)sz)) {
+                    mf->used_callee_gp_mask |= (1u << 30u);
+                }
             }
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
                 if (ins->ops[k].kind != MOP_PREG) continue;
@@ -207,11 +279,11 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
-    uint64_t est_slots = 640u;
+    uint64_t est_slots = 640u + mf->max_out_args_bytes;
     for (uint32_t s = 0u; s < mf->slots.len; ++s) {
         est_slots += mf->slots.data[s].size + 16u;
     }
-    if (est_slots > 32768u || mf->max_out_args_bytes + 96u > 32768u) {
+    if (est_slots > 32700u || (r12_store_slot_seen && est_slots + max_r12_extra > 32700u)) {
         mf->used_callee_gp_mask |= (1u << 30u);
     }
 
@@ -254,38 +326,11 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t  cs_vr_off[16];
 
     if (need_frame) {
-        if (!try_omit_fp) {
-            cur_neg += 8u;
-            fp_save_off = -(int64_t)cur_neg;
-        }
-
-        for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-            cur_neg += 8u;
-            cs_gp_off[i] = -(int64_t)cur_neg;
-        }
-        for (uint32_t i = 0u; i < n_cs_fp; ++i) {
-            cur_neg += 8u;
-            cs_fp_off[i] = -(int64_t)cur_neg;
-        }
-        if (n_cs_vr > 0u) {
-            cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
-            for (uint32_t i = 0u; i < n_cs_vr; ++i) {
-                cur_neg += 16u;
-                cs_vr_off[i] = -(int64_t)cur_neg;
-            }
-        }
-        /* Small slots (<= 64B) first for simm16 reachability, 4B min align for DS-form ld/std. */
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-                uint64_t sz = mf->slots.data[s].size;
-                if ((pass == 0u) != (sz <= 64u)) continue;
-                uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
-                if (al > 16u) al = 16u;
-                if (al < 4u && sz >= 4u) al = 4u;
-                cur_neg = pir_frame_align_up_u64(cur_neg + sz, al);
-                mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
-            }
-        }
+        cur_neg = ppc64_layout_frame_slots(mf, !try_omit_fp,
+                                           n_cs_gp, cs_gp_off,
+                                           n_cs_fp, cs_fp_off,
+                                           n_cs_vr, cs_vr_off,
+                                           &fp_save_off);
     }
 
     uint64_t out_area = 0u;
@@ -296,28 +341,11 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
     uint64_t total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u) : 0u;
     bool omit_fp = try_omit_fp && (total_frame <= 32700u);
     if (try_omit_fp && !omit_fp) {
-        cur_neg = 8u;
-        fp_save_off = -8;
-        for (uint32_t i = 0u; i < n_cs_gp; ++i) { cur_neg += 8u; cs_gp_off[i] = -(int64_t)cur_neg; }
-        for (uint32_t i = 0u; i < n_cs_fp; ++i) { cur_neg += 8u; cs_fp_off[i] = -(int64_t)cur_neg; }
-        if (n_cs_vr > 0u) {
-            cur_neg = pir_frame_align_up_u64(cur_neg, 16u);
-            for (uint32_t i = 0u; i < n_cs_vr; ++i) {
-                cur_neg += 16u;
-                cs_vr_off[i] = -(int64_t)cur_neg;
-            }
-        }
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            for (uint32_t s = 0u; s < mf->slots.len; ++s) {
-                uint64_t sz = mf->slots.data[s].size;
-                if ((pass == 0u) != (sz <= 64u)) continue;
-                uint64_t al = mf->slots.data[s].align > 0u ? mf->slots.data[s].align : 1u;
-                if (al > 16u) al = 16u;
-                if (al < 4u && sz >= 4u) al = 4u;
-                cur_neg = pir_frame_align_up_u64(cur_neg + sz, al);
-                mf->slots.data[s].fp_offset = -(int64_t)cur_neg;
-            }
-        }
+        cur_neg = ppc64_layout_frame_slots(mf, true,
+                                           n_cs_gp, cs_gp_off,
+                                           n_cs_fp, cs_fp_off,
+                                           n_cs_vr, cs_vr_off,
+                                           &fp_save_off);
         total_frame = pir_frame_align_up_u64(cur_neg + 32u + out_area, 16u);
     }
     mf->local_frame_size = total_frame;
@@ -526,63 +554,6 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
-    }
-
-    /* Redirect branches past single-jump trampoline blocks (coalesced pcopy edges) so
-     * post-RA branch inversion recognizes true backward loop edges. */
-    {
-        uint32_t nb = mf->blocks.len;
-        uint32_t *redir = nb ? (uint32_t *)malloc((size_t)nb * sizeof(uint32_t)) : NULL;
-        uint32_t *vis   = nb ? (uint32_t *)calloc((size_t)nb, sizeof(uint32_t)) : NULL;
-        if (nb && (!redir || !vis)) abort();
-        for (uint32_t b = 0u; b < nb; ++b) redir[b] = b;
-        for (uint32_t b = 1u; b < nb; ++b) {
-            const MBlock *blk = &mf->blocks.data[b];
-            if (blk->insts.len == 1u && blk->insts.data[0].op == MI_PPC_B &&
-                blk->insts.data[0].op_count >= 1u && blk->insts.data[0].ops[0].kind == MOP_BLOCK) {
-                uint32_t dst = blk->insts.data[0].ops[0].u.block_id;
-                if (dst < nb && dst != b) redir[b] = dst;
-            }
-        }
-        for (uint32_t b = 1u; b < nb; ++b) {
-            uint32_t cur = b;
-            while (redir[cur] != cur) {
-                if (vis[cur] == b) { redir[cur] = cur; break; }
-                if (vis[cur] != 0u) break;
-                vis[cur] = b;
-                cur = redir[cur];
-            }
-        }
-        for (uint32_t b = 1u; b < nb; ++b) {
-            uint32_t cur = redir[b];
-            while (redir[cur] != cur) cur = redir[cur];
-            redir[b] = cur;
-        }
-        for (uint32_t b = 0u; b < nb; ++b) {
-            MBlock *blk = &mf->blocks.data[b];
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                MInst *ins = &blk->insts.data[j];
-                if (ins->op == MI_PPC_B && ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK &&
-                    ins->ops[0].u.block_id < nb) {
-                    ins->ops[0].u.block_id = redir[ins->ops[0].u.block_id];
-                } else if (ins->op == MI_PPC_BC && ins->op_count >= 2u && ins->ops[1].kind == MOP_BLOCK &&
-                           ins->ops[1].u.block_id < nb) {
-                    ins->ops[1].u.block_id = redir[ins->ops[1].u.block_id];
-                } else if (ins->op == MI_PPC_SWITCH_TBL && ins->op_count >= 3u &&
-                           ins->ops[2].kind == MOP_BLOCK && ins->ops[2].u.block_id < nb) {
-                    ins->ops[2].u.block_id = redir[ins->ops[2].u.block_id];
-                }
-            }
-        }
-        for (uint32_t jt_i = 0u; jt_i < mf->jtables.len; ++jt_i) {
-            MJTable *jt = &mf->jtables.data[jt_i];
-            if (jt->default_blk < nb) jt->default_blk = redir[jt->default_blk];
-            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-                if (jt->targets[k] < nb) jt->targets[k] = redir[jt->targets[k]];
-            }
-        }
-        free(vis);
-        free(redir);
     }
 
     pir_mir_post_ra_opt(mf, &PPC64_POST_RA_OPS);

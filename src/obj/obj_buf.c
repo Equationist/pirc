@@ -367,44 +367,38 @@ void pir_obj_emit_u8(PirObj *obj, uint32_t sec_idx, uint8_t v) {
 
 void pir_obj_emit_u16_le(PirObj *obj, uint32_t sec_idx, uint16_t v) {
     uint8_t b[2];
-    b[0] = (uint8_t)(v & 0xFFu);
-    b[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    pir_buf_patch_u16(b, v, false);
     pir_obj_emit_bytes(obj, sec_idx, b, 2u);
 }
 
 void pir_obj_emit_u32_le(PirObj *obj, uint32_t sec_idx, uint32_t v) {
     uint8_t b[4];
-    b[0] = (uint8_t)(v & 0xFFu);
-    b[1] = (uint8_t)((v >> 8u) & 0xFFu);
-    b[2] = (uint8_t)((v >> 16u) & 0xFFu);
-    b[3] = (uint8_t)((v >> 24u) & 0xFFu);
+    pir_buf_patch_u32(b, v, false);
     pir_obj_emit_bytes(obj, sec_idx, b, 4u);
 }
 
 void pir_obj_emit_u64_le(PirObj *obj, uint32_t sec_idx, uint64_t v) {
-    pir_obj_emit_u32_le(obj, sec_idx, (uint32_t)(v & 0xFFFFFFFFu));
-    pir_obj_emit_u32_le(obj, sec_idx, (uint32_t)(v >> 32u));
+    uint8_t b[8];
+    pir_buf_patch_u64(b, v, false);
+    pir_obj_emit_bytes(obj, sec_idx, b, 8u);
 }
 
 void pir_obj_emit_u16_be(PirObj *obj, uint32_t sec_idx, uint16_t v) {
     uint8_t b[2];
-    b[0] = (uint8_t)((v >> 8u) & 0xFFu);
-    b[1] = (uint8_t)(v & 0xFFu);
+    pir_buf_patch_u16(b, v, true);
     pir_obj_emit_bytes(obj, sec_idx, b, 2u);
 }
 
 void pir_obj_emit_u32_be(PirObj *obj, uint32_t sec_idx, uint32_t v) {
     uint8_t b[4];
-    b[0] = (uint8_t)((v >> 24u) & 0xFFu);
-    b[1] = (uint8_t)((v >> 16u) & 0xFFu);
-    b[2] = (uint8_t)((v >> 8u) & 0xFFu);
-    b[3] = (uint8_t)(v & 0xFFu);
+    pir_buf_patch_u32(b, v, true);
     pir_obj_emit_bytes(obj, sec_idx, b, 4u);
 }
 
 void pir_obj_emit_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t v) {
-    pir_obj_emit_u32_be(obj, sec_idx, (uint32_t)(v >> 32u));
-    pir_obj_emit_u32_be(obj, sec_idx, (uint32_t)(v & 0xFFFFFFFFu));
+    uint8_t b[8];
+    pir_buf_patch_u64(b, v, true);
+    pir_obj_emit_bytes(obj, sec_idx, b, 8u);
 }
 
 void pir_obj_emit_u16(PirObj *obj, uint32_t sec_idx, uint16_t v) {
@@ -422,46 +416,49 @@ void pir_obj_emit_u64(PirObj *obj, uint32_t sec_idx, uint64_t v) {
     else                                           pir_obj_emit_u64_le(obj, sec_idx, v);
 }
 
+static void obj_patch_u16(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v, bool be) {
+    if (sec_idx >= obj->sec_len || obj->secs[sec_idx].is_nobits ||
+        !pir_obj_patch_sec_u16(&obj->secs[sec_idx], obj->secs[sec_idx].data, offset, v, be)) {
+        abort();
+    }
+}
+
+static void obj_patch_u32(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v, bool be) {
+    if (sec_idx >= obj->sec_len || obj->secs[sec_idx].is_nobits ||
+        !pir_obj_patch_sec_u32(&obj->secs[sec_idx], obj->secs[sec_idx].data, offset, v, be)) {
+        abort();
+    }
+}
+
+static void obj_patch_u64(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v, bool be) {
+    if (sec_idx >= obj->sec_len || obj->secs[sec_idx].is_nobits ||
+        !pir_obj_patch_sec_u64(&obj->secs[sec_idx], obj->secs[sec_idx].data, offset, v, be)) {
+        abort();
+    }
+}
+
 void pir_obj_patch_u16_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v) {
-    PirObjSec *s = &obj->secs[sec_idx];
-    if (s->is_nobits || offset + 2u > s->len) abort();
-    s->data[offset + 0u] = (uint8_t)(v & 0xFFu);
-    s->data[offset + 1u] = (uint8_t)((v >> 8u) & 0xFFu);
+    obj_patch_u16(obj, sec_idx, offset, v, false);
 }
 
 void pir_obj_patch_u16_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint16_t v) {
-    PirObjSec *s = &obj->secs[sec_idx];
-    if (s->is_nobits || offset + 2u > s->len) abort();
-    s->data[offset + 0u] = (uint8_t)((v >> 8u) & 0xFFu);
-    s->data[offset + 1u] = (uint8_t)(v & 0xFFu);
+    obj_patch_u16(obj, sec_idx, offset, v, true);
 }
 
 void pir_obj_patch_u32_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v) {
-    PirObjSec *s = &obj->secs[sec_idx];
-    if (s->is_nobits || offset + 4u > s->len) abort();
-    s->data[offset + 0u] = (uint8_t)(v & 0xFFu);
-    s->data[offset + 1u] = (uint8_t)((v >> 8u) & 0xFFu);
-    s->data[offset + 2u] = (uint8_t)((v >> 16u) & 0xFFu);
-    s->data[offset + 3u] = (uint8_t)((v >> 24u) & 0xFFu);
+    obj_patch_u32(obj, sec_idx, offset, v, false);
 }
 
 void pir_obj_patch_u32_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint32_t v) {
-    PirObjSec *s = &obj->secs[sec_idx];
-    if (s->is_nobits || offset + 4u > s->len) abort();
-    s->data[offset + 0u] = (uint8_t)((v >> 24u) & 0xFFu);
-    s->data[offset + 1u] = (uint8_t)((v >> 16u) & 0xFFu);
-    s->data[offset + 2u] = (uint8_t)((v >> 8u) & 0xFFu);
-    s->data[offset + 3u] = (uint8_t)(v & 0xFFu);
+    obj_patch_u32(obj, sec_idx, offset, v, true);
 }
 
 void pir_obj_patch_u64_le(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v) {
-    pir_obj_patch_u32_le(obj, sec_idx, offset, (uint32_t)(v & 0xFFFFFFFFu));
-    pir_obj_patch_u32_le(obj, sec_idx, offset + 4u, (uint32_t)(v >> 32u));
+    obj_patch_u64(obj, sec_idx, offset, v, false);
 }
 
 void pir_obj_patch_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64_t v) {
-    pir_obj_patch_u32_be(obj, sec_idx, offset, (uint32_t)(v >> 32u));
-    pir_obj_patch_u32_be(obj, sec_idx, offset + 4u, (uint32_t)(v & 0xFFFFFFFFu));
+    obj_patch_u64(obj, sec_idx, offset, v, true);
 }
 
 /* ---- Symbol table with open-addressed hash table ---- */
@@ -1030,40 +1027,20 @@ void pir_bb_u8(PirByteBuf *b, uint8_t v) {
 
 void pir_bb_u16(PirByteBuf *b, uint16_t v, bool be) {
     uint8_t p[2];
-    if (be) {
-        p[0] = (uint8_t)((v >> 8u) & 0xFFu);
-        p[1] = (uint8_t)(v & 0xFFu);
-    } else {
-        p[0] = (uint8_t)(v & 0xFFu);
-        p[1] = (uint8_t)((v >> 8u) & 0xFFu);
-    }
+    pir_buf_patch_u16(p, v, be);
     pir_bb_append(b, p, 2u);
 }
 
 void pir_bb_u32(PirByteBuf *b, uint32_t v, bool be) {
     uint8_t p[4];
-    if (be) {
-        p[0] = (uint8_t)((v >> 24u) & 0xFFu);
-        p[1] = (uint8_t)((v >> 16u) & 0xFFu);
-        p[2] = (uint8_t)((v >> 8u) & 0xFFu);
-        p[3] = (uint8_t)(v & 0xFFu);
-    } else {
-        p[0] = (uint8_t)(v & 0xFFu);
-        p[1] = (uint8_t)((v >> 8u) & 0xFFu);
-        p[2] = (uint8_t)((v >> 16u) & 0xFFu);
-        p[3] = (uint8_t)((v >> 24u) & 0xFFu);
-    }
+    pir_buf_patch_u32(p, v, be);
     pir_bb_append(b, p, 4u);
 }
 
 void pir_bb_u64(PirByteBuf *b, uint64_t v, bool be) {
-    if (be) {
-        pir_bb_u32(b, (uint32_t)(v >> 32u), true);
-        pir_bb_u32(b, (uint32_t)(v & 0xFFFFFFFFu), true);
-    } else {
-        pir_bb_u32(b, (uint32_t)(v & 0xFFFFFFFFu), false);
-        pir_bb_u32(b, (uint32_t)(v >> 32u), false);
-    }
+    uint8_t p[8];
+    pir_buf_patch_u64(p, v, be);
+    pir_bb_append(b, p, 8u);
 }
 
 void pir_bb_u16_le(PirByteBuf *b, uint16_t v) { pir_bb_u16(b, v, false); }
@@ -1094,6 +1071,16 @@ uint32_t pir_buf_read_u32(const uint8_t *src, bool be) {
          | ((uint32_t)src[2] << 16u) | ((uint32_t)src[3] << 24u);
 }
 
+void pir_buf_patch_u16(uint8_t *dst, uint16_t v, bool be) {
+    if (be) {
+        dst[0] = (uint8_t)((v >> 8u) & 0xFFu);
+        dst[1] = (uint8_t)(v & 0xFFu);
+    } else {
+        dst[0] = (uint8_t)(v & 0xFFu);
+        dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    }
+}
+
 void pir_buf_patch_u32(uint8_t *dst, uint32_t v, bool be) {
     if (be) {
         dst[0] = (uint8_t)((v >> 24u) & 0xFFu);
@@ -1116,6 +1103,113 @@ void pir_buf_patch_u64(uint8_t *dst, uint64_t v, bool be) {
         pir_buf_patch_u32(dst,      (uint32_t)(v & 0xFFFFFFFFu), false);
         pir_buf_patch_u32(dst + 4u, (uint32_t)(v >> 32u), false);
     }
+}
+
+bool pir_obj_sec_in_bounds(const PirObjSec *sec, const uint8_t *sec_data,
+                           uint64_t off, uint64_t width) {
+    if (!sec || !sec_data) return false;
+    return off <= sec->len && width <= sec->len - off;
+}
+
+bool pir_obj_sec_read_u32(const PirObjSec *sec, const uint8_t *sec_data,
+                          uint64_t off, bool be, uint32_t *out) {
+    if (!out || !pir_obj_sec_in_bounds(sec, sec_data, off, 4u)) return false;
+    *out = pir_buf_read_u32(sec_data + off, be);
+    return true;
+}
+
+bool pir_obj_patch_sec_u16(const PirObjSec *sec, uint8_t *sec_data,
+                           uint64_t off, uint16_t v, bool be) {
+    if (!pir_obj_sec_in_bounds(sec, sec_data, off, 2u)) return false;
+    pir_buf_patch_u16(sec_data + off, v, be);
+    return true;
+}
+
+bool pir_obj_patch_sec_u32(const PirObjSec *sec, uint8_t *sec_data,
+                           uint64_t off, uint32_t v, bool be) {
+    if (!pir_obj_sec_in_bounds(sec, sec_data, off, 4u)) return false;
+    pir_buf_patch_u32(sec_data + off, v, be);
+    return true;
+}
+
+bool pir_obj_patch_sec_u64(const PirObjSec *sec, uint8_t *sec_data,
+                           uint64_t off, uint64_t v, bool be) {
+    if (!pir_obj_sec_in_bounds(sec, sec_data, off, 8u)) return false;
+    pir_buf_patch_u64(sec_data + off, v, be);
+    return true;
+}
+
+static bool obj_i64_add_checked(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool obj_i64_sub_checked(int64_t a, int64_t b, int64_t *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
+    *out = a - b;
+    return true;
+}
+
+PirObjRel32Result pir_obj_resolve_rel32_sub(const PirObj *obj, uint32_t sec_idx,
+                                            uint8_t *sec_data, const PirObjReloc *r,
+                                            bool be, bool is_thumb, int64_t *out_addend) {
+    if (!obj || !r || !out_addend || sec_idx >= obj->sec_len || r->sym_idx >= obj->sym_len) {
+        return PIR_REL32_ERROR;
+    }
+    const PirObjSec *s = &obj->secs[sec_idx];
+    if (r->sub_sym_idx == UINT32_MAX) {
+        *out_addend = r->addend;
+        return PIR_REL32_EMIT_PCREL;
+    }
+    if (r->sub_sym_idx >= obj->sym_len) {
+        return PIR_REL32_ERROR;
+    }
+    if (r->sym_idx == r->sub_sym_idx) {
+        if (r->addend < INT32_MIN || r->addend > INT32_MAX) {
+            return PIR_REL32_ERROR;
+        }
+        if (!pir_obj_patch_sec_u32(s, sec_data, r->offset, (uint32_t)(int32_t)r->addend, be)) {
+            return PIR_REL32_ERROR;
+        }
+        return PIR_REL32_RESOLVED;
+    }
+    const PirObjSym *a = &obj->syms[r->sym_idx];
+    const PirObjSym *b = &obj->syms[r->sub_sym_idx];
+    if (a->is_defined && b->is_defined && a->sec_idx == b->sec_idx &&
+        a->bind != PIR_SYM_WEAK && b->bind != PIR_SYM_WEAK) {
+        uint64_t a_val = a->offset | ((is_thumb && a->type == PIR_SYM_FUNC) ? 1u : 0u);
+        uint64_t b_val = b->offset | ((is_thumb && b->type == PIR_SYM_FUNC) ? 1u : 0u);
+        int64_t diff = 0, delta64 = 0;
+        if (a_val > (uint64_t)INT64_MAX || b_val > (uint64_t)INT64_MAX ||
+            !obj_i64_sub_checked((int64_t)a_val, (int64_t)b_val, &diff) ||
+            !obj_i64_add_checked(diff, r->addend, &delta64) ||
+            delta64 < INT32_MIN || delta64 > INT32_MAX) {
+            return PIR_REL32_ERROR;
+        }
+        if (!pir_obj_patch_sec_u32(s, sec_data, r->offset, (uint32_t)(int32_t)delta64, be)) {
+            return PIR_REL32_ERROR;
+        }
+        return PIR_REL32_RESOLVED;
+    }
+    if (!b->is_defined || b->sec_idx != sec_idx || b->bind == PIR_SYM_WEAK) {
+        return PIR_REL32_ERROR;
+    }
+    uint64_t b_val = b->offset | ((is_thumb && b->type == PIR_SYM_FUNC) ? 1u : 0u);
+    int64_t off_diff = 0, adj = 0;
+    if (r->offset > (uint64_t)INT64_MAX || b_val > (uint64_t)INT64_MAX ||
+        !obj_i64_sub_checked((int64_t)r->offset, (int64_t)b_val, &off_diff) ||
+        !obj_i64_add_checked(r->addend, off_diff, &adj)) {
+        return PIR_REL32_ERROR;
+    }
+    *out_addend = adj;
+    return PIR_REL32_EMIT_PCREL;
+}
+
+bool pir_obj_has_sym_name(const PirObj *obj, const char *name) {
+    if (!obj || !name) return false;
+    return obj_find_sym(obj, name, false) != UINT32_MAX ||
+           obj_find_sym(obj, name, true)  != UINT32_MAX;
 }
 
 uint8_t **pir_obj_clone_sections(const PirObj *obj, const bool *override_nobits) {

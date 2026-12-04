@@ -276,15 +276,17 @@ static void enc_cmp_rr(T2EncCtx *ctx, uint32_t rn, uint32_t rm) {
     }
 }
 
-static void enc_cmp_mod_imm(T2EncCtx *ctx, uint32_t rn, uint32_t imm) {
+static bool enc_cmp_mod_imm(T2EncCtx *ctx, uint32_t rn, uint32_t imm) {
     if (is_lo(rn) && imm <= 255u) {
         emit16(ctx, (uint16_t)(0x2800u | (rn << 8u) | imm));
-        return;
+        return true;
     }
     uint32_t imm12 = 0u;
     if (t2_encode_mod_imm(imm, &imm12)) {
         enc_dp_mod_imm(ctx, 0xDu, 1u, rn, 15u, imm12);
+        return true;
     }
+    return false;
 }
 
 static void enc_it(T2EncCtx *ctx, MCond c) {
@@ -689,7 +691,7 @@ static uint64_t t2_inst_max_bytes(const MFunc *mf, const MInst *mi) {
  * Helper: Emit Condition Compare for Conditional Branches
  * ========================================================================= */
 
-static void enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
+static bool enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
     switch ((unsigned)ins->op) {
         case MI_T2_BC:
             *out_cc = ins->ops[2].u.cond;
@@ -697,13 +699,13 @@ static void enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
                 uint32_t ahi = gnum(ins->ops[4].u.preg);
                 uint32_t alo = gnum(ins->ops[0].u.preg);
                 if (ins->ops[5].kind == MOP_IMM) {
-                    enc_cmp_mod_imm(ctx, ahi, (uint32_t)ins->ops[5].u.imm);
+                    enc_cmp_imm32(ctx, ahi, (uint32_t)ins->ops[5].u.imm);
                 } else {
                     enc_cmp_rr(ctx, ahi, gnum(ins->ops[5].u.preg));
                 }
                 enc_it(ctx, MCOND_EQ);
                 if (ins->ops[1].kind == MOP_IMM) {
-                    enc_cmp_mod_imm(ctx, alo, (uint32_t)ins->ops[1].u.imm);
+                    if (!enc_cmp_mod_imm(ctx, alo, (uint32_t)ins->ops[1].u.imm)) return false;
                 } else {
                     enc_cmp_rr(ctx, alo, gnum(ins->ops[1].u.preg));
                 }
@@ -711,13 +713,13 @@ static void enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
                 uint32_t alo = gnum(ins->ops[0].u.preg);
                 uint32_t ahi = gnum(ins->ops[4].u.preg);
                 if (ins->ops[1].kind == MOP_IMM) {
-                    enc_cmp_mod_imm(ctx, alo, (uint32_t)ins->ops[1].u.imm);
+                    enc_cmp_imm32(ctx, alo, (uint32_t)ins->ops[1].u.imm);
                 } else {
                     enc_cmp_rr(ctx, alo, gnum(ins->ops[1].u.preg));
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     uint32_t imm12 = 0u;
-                    (void)t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12);
+                    if (!t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12)) return false;
                     enc_dp_mod_imm(ctx, 0xBu, 1u, ahi, 12u, imm12); /* sbcs r12, ahi, #imm */
                 } else {
                     enc_dp_shifted(ctx, 0xBu, 1u, ahi, 12u, gnum(ins->ops[5].u.preg), 0u, 0u); /* sbcs.w r12, ahi, bhi */
@@ -725,12 +727,12 @@ static void enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
             } else {
                 enc_cmp_rr(ctx, gnum(ins->ops[0].u.preg), gnum(ins->ops[1].u.preg));
             }
-            return;
+            return true;
 
         case MI_T2_BCI:
             *out_cc = ins->ops[2].u.cond;
             enc_cmp_imm32(ctx, gnum(ins->ops[0].u.preg), (uint32_t)ins->ops[1].u.imm);
-            return;
+            return true;
 
         case MI_T2_TST_BR: {
             uint32_t lhs = gnum(ins->ops[0].u.preg);
@@ -753,18 +755,18 @@ static void enc_cond_cmp(T2EncCtx *ctx, const MInst *ins, MCond *out_cc) {
                     enc_dp_shifted(ctx, 0x0u, 1u, lhs, 15u, rhs, 0u, 0u);
                 }
             }
-            return;
+            return true;
         }
 
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z:
             *out_cc = (ins->op == MI_T2_BR_NZ) ? MCOND_NE : MCOND_EQ;
-            enc_cmp_mod_imm(ctx, gnum(ins->ops[0].u.preg), 0u);
-            return;
+            (void)enc_cmp_mod_imm(ctx, gnum(ins->ops[0].u.preg), 0u);
+            return true;
 
         default:
             *out_cc = MCOND_EQ;
-            return;
+            return true;
     }
 }
 
@@ -946,7 +948,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     uint32_t imm12 = 0u;
-                    (void)t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12);
+                    if (!t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12)) return false;
                     enc_dp_mod_imm(ctx, 0xAu, 0u, ahi, dhi, imm12); /* adc dhi, ahi, #imm */
                 } else {
                     enc_dp_shifted(ctx, 0xAu, 0u, ahi, dhi, gnum(ins->ops[5].u.preg), 0u, 0u);
@@ -972,7 +974,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t d = gnum(ins->ops[0].u.preg), s = gnum(ins->ops[1].u.preg);
             if (ins->aux_id == 1u) {
                 uint32_t imm12 = 0u;
-                (void)t2_encode_mod_imm((uint32_t)ins->ops[2].u.imm, &imm12);
+                if (!t2_encode_mod_imm((uint32_t)ins->ops[2].u.imm, &imm12)) return false;
                 enc_dp_mod_imm(ctx, 0xEu, 0u, s, d, imm12); /* rsb.w d, s, #imm */
                 return true;
             }
@@ -992,7 +994,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     uint32_t imm12 = 0u;
-                    (void)t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12);
+                    if (!t2_encode_mod_imm((uint32_t)ins->ops[5].u.imm, &imm12)) return false;
                     enc_dp_mod_imm(ctx, 0xBu, 0u, ahi, dhi, imm12); /* sbc dhi, ahi, #imm */
                 } else {
                     enc_dp_shifted(ctx, 0xBu, 0u, ahi, dhi, gnum(ins->ops[5].u.preg), 0u, 0u);
@@ -1721,7 +1723,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_BCI:
         case MI_T2_TST_BR: {
             MCond cc = MCOND_EQ;
-            enc_cond_cmp(ctx, ins, &cc);
+            if (!enc_cond_cmp(ctx, ins, &cc)) return false;
             enc_bcc_block(ctx, cc, redir_blk(ctx, ins->ops[3].u.block_id));
             return true;
         }
@@ -1744,7 +1746,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z: {
             MCond cc = MCOND_EQ;
-            enc_cond_cmp(ctx, ins, &cc);
+            if (!enc_cond_cmp(ctx, ins, &cc)) return false;
             enc_bcc_block(ctx, cc, redir_blk(ctx, ins->ops[1].u.block_id));
             return true;
         }

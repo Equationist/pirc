@@ -305,11 +305,13 @@ int main(int argc, char *argv[])
 	/* Configure bridge global state */
 	memset(&g_pir_bridge, 0, sizeof(g_pir_bridge));
 	g_pir_bridge.target_triple  = target_triple;
+	snprintf(g_pir_bridge.arch, sizeof(g_pir_bridge.arch), "%s", tinfo.arch);
 	g_pir_bridge.emit_debug_loc = debug_loc;
 	g_pir_bridge.interp_mode    = run_interp;
 	g_pir_bridge.strip_unused   = strip_unused_opt;
 	g_pir_bridge.ptr_bytes      = tinfo.ptr_bytes;
 	g_pir_bridge.ptr_align      = tinfo.ptr_align > 0 ? tinfo.ptr_align : tinfo.ptr_bytes;
+	g_pir_bridge.c_int_bytes    = tinfo.c_int_bytes > 0 ? tinfo.c_int_bytes : (tinfo.ptr_bytes == 2 ? 2 : 4);
 	g_pir_bridge.is_big_endian  = tinfo.is_big_endian;
 	pir_buf_init(&g_pir_bridge.output);
 

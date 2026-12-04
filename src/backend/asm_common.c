@@ -533,7 +533,8 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
     for (uint32_t b = 0u; b < nblks; ++b) blk_redir[b] = b;
     for (uint32_t b = 1u; b < nblks; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
-        if (blk->insts.len == 1u && blk->insts.data[0].op == jmp_op) {
+        if (jmp_op != MI_NOP && blk->insts.len == 1u && blk->insts.data[0].op == jmp_op &&
+            blk->insts.data[0].op_count >= 1u && blk->insts.data[0].ops[0].kind == MOP_BLOCK) {
             uint32_t dst = blk->insts.data[0].ops[0].u.block_id;
             if (dst < nblks && dst != b) blk_redir[b] = dst;
         }
@@ -541,7 +542,7 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
     /* Break any empty-block cycles by pinning one canonical representative per cycle. */
     for (uint32_t b = 1u; b < nblks; ++b) {
         uint32_t cur = b;
-        while (blk_redir[cur] != cur) {
+        while (cur < nblks && blk_redir[cur] != cur) {
             if (vis_mark[cur] == b) {
                 blk_redir[cur] = cur;
                 break;
@@ -555,7 +556,8 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
     /* Path-compress every block to its live root (guaranteed blk_redir[root] == root). */
     for (uint32_t b = 1u; b < nblks; ++b) {
         uint32_t cur = blk_redir[b];
-        while (blk_redir[cur] != cur) cur = blk_redir[cur];
+        while (cur < nblks && blk_redir[cur] != cur) cur = blk_redir[cur];
+        if (cur >= nblks) cur = b;
         blk_redir[b] = cur;
         if (cur != b) blk_skip[b] = true;
     }
@@ -575,15 +577,21 @@ void pir_asm_build_blk_redir(const MFunc *mf, MOpcode jmp_op,
                 break;
             }
         }
-        bool ends_uncond = (last_op == jmp_op ||
+        bool ends_uncond = ((jmp_op != MI_NOP && last_op == jmp_op) ||
                             last_op == MI_RV32_RET || last_op == MI_T2_RET ||
                             last_op == MI_PPC_RET  || last_op == MI_A64_RET ||
                             last_op == MI_X64_RET  || last_op == MI_AVR_RET ||
+                            last_op == MI_A64_TAIL_B || last_op == MI_A64_TAIL_BR ||
+                            last_op == MI_X64_TAIL_JMP || last_op == MI_X64_TAIL_JMP_IND ||
                             last_op == MI_T2_TRAP  || last_op == MI_PPC_TRAP ||
-                            last_op == MI_AVR_TRAP ||
+                            last_op == MI_AVR_TRAP || last_op == MI_RV32_UNIMP ||
+                            last_op == MI_A64_UDF  || last_op == MI_X64_UD2 ||
                             last_op == MI_RV32_SWITCH_TBL ||
                             last_op == MI_T2_SWITCH_TBL ||
-                            last_op == MI_PPC_SWITCH_TBL);
+                            last_op == MI_PPC_SWITCH_TBL ||
+                            last_op == MI_AVR_SWITCH_TBL ||
+                            last_op == MI_A64_SWITCH_TBL ||
+                            last_op == MI_X64_SWITCH_TBL);
         if (!ends_uncond) {
             blk_skip[b] = false;
         }
@@ -600,7 +608,8 @@ void pir_asm_emit_jtables(FILE *out, const PirTargetSpec *target, const MFunc *m
         fputs("\t.p2align 2\n", out);
         fprintf(out, "%sJT%u_%u:\n", lp, mf->fn_index, j);
         for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-            uint32_t dst = blk_redir ? blk_redir[jt->targets[k]] : jt->targets[k];
+            uint32_t raw_dst = jt->targets[k];
+            uint32_t dst = (blk_redir && raw_dst < mf->blocks.len) ? blk_redir[raw_dst] : raw_dst;
             fprintf(out, "\t.long %sBB%u_%u - %sJT%u_%u\n",
                     lp, mf->fn_index, dst, lp, mf->fn_index, j);
         }
@@ -1482,7 +1491,7 @@ void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *t
             if (jmp_op != MI_NOP && ins->op == jmp_op && j + 1u == blk->insts.len &&
                 ins->op_count >= 1u && ins->ops[0].kind == MOP_BLOCK) {
                 uint32_t bid = ins->ops[0].u.block_id;
-                uint32_t tgt = blk_redir ? blk_redir[bid] : bid;
+                uint32_t tgt = (blk_redir && bid < nb) ? blk_redir[bid] : bid;
                 if (tgt == next_live) continue;
             }
             pir_asm_emit_dwarf_loc(out, mod, mf->pir_fn, &loc_st, ins->loc_idx);

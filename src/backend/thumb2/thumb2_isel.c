@@ -2594,7 +2594,7 @@ static uint64_t t2_plan_args(uint32_t n, bool is_variadic, bool has_hw_fp,
             continue;
         }
 
-        if (is_fp[i] && !is_variadic && force_stack && force_stack[i]) {
+        if (has_hw_fp && is_fp[i] && !is_variadic && force_stack && force_stack[i]) {
             /* Spilled HFA elements forced directly to stack without consuming GP regs.
              * Per AAPCS32-VFP §6.1.2.1, once any CPRC spills to stack, no later FP arg
              * may backfill remaining VFP registers. */
@@ -2635,6 +2635,7 @@ static uint64_t t2_plan_args(uint32_t n, bool is_variadic, bool has_hw_fp,
             }
         }
 
+        gp_used = 4u;
         uint64_t sz = (widths[i] == 8u) ? 8u : 4u;
         uint64_t al = need_al8 ? 8u : 4u;
         stk_off = (stk_off + al - 1u) & ~(al - 1u);

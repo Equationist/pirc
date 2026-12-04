@@ -454,8 +454,22 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_AND:  sb_printf(&ctx->body, "\tand a8, %s, %s\n", gp_name(d), gp_name(v)); break;
                 case PIR_RMW_OR:   sb_printf(&ctx->body, "\tor a8, %s, %s\n", gp_name(d), gp_name(v)); break;
                 case PIR_RMW_XOR:  sb_printf(&ctx->body, "\txor a8, %s, %s\n", gp_name(d), gp_name(v)); break;
-                case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                case PIR_RMW_NAND:
+                    sb_printf(&ctx->body, "\tand a8, %s, %s\n\tneg a8, a8\n\taddi a8, a8, -1\n",
+                              gp_name(d), gp_name(v));
+                    break;
+                case PIR_RMW_MIN_S:
+                case PIR_RMW_MIN_U:
+                case PIR_RMW_MAX_S:
+                case PIR_RMW_MAX_U: {
+                    uint32_t seq = ctx->local_lbl_seq++;
+                    const char *br = ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_S) ? "blt"
+                                   : ((PirRmwOp)ins->aux_id == PIR_RMW_MIN_U) ? "bltu"
+                                   : ((PirRmwOp)ins->aux_id == PIR_RMW_MAX_S) ? "bge" : "bgeu";
+                    sb_printf(&ctx->body, "\tmov a8, %s\n\t%s %s, %s, %srmw_%u\n\tmov a8, %s\n%srmw_%u:\n",
+                              gp_name(d), br, gp_name(d), gp_name(v), lp, seq, gp_name(v), lp, seq);
+                    break;
+                }
             }
             sb_printf(&ctx->body, "\t%s a8, %s, 0\n\tmemw\n", stm, gp_name(p));
             return;

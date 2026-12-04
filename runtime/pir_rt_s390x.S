@@ -148,7 +148,7 @@ __pir_setjmp:
     .p2align 3
 __pir_longjmp:
     lgr     %r1, %r2
-    ltgr    %r2, %r3
+    ltgfr   %r2, %r3
     jgne    1f
     lghi    %r2, 1
 1:

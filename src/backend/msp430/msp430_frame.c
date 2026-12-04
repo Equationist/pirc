@@ -24,6 +24,7 @@
 
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/msp430/msp430_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -51,62 +52,6 @@ static void msp_mark_if_cs(MFunc *mf, MPReg r) {
     if (r >= MSP_R5 && r <= MSP_R10) {
         mf->used_callee_gp_mask |= (1u << r);
     }
-}
-
-static uint16_t msp_inst_reads(const MInst *ins) {
-    if (ins->op == MI_NOP) return 0u;
-    uint16_t mask = 0u;
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
-            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
-        }
-    }
-    switch ((unsigned)ins->op) {
-        case MI_AVR_CALL:
-        case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MSP_R12) | (1u << MSP_R13) | (1u << MSP_R14) |
-                               (1u << MSP_R15) | (1u << MSP_SP));
-            break;
-        case MI_AVR_RET:
-            mask |= 0xF7F2u; /* SP, FP, r5..r10, r12..r15 */
-            break;
-        case MI_AVR_PUSH:
-        case MI_AVR_POP:
-        case MI_AVR_ADJ_SP:
-        case MI_AVR_IN_SP:
-            mask |= (uint16_t)(1u << MSP_SP);
-            break;
-        case MI_AVR_TRAP:
-            mask = 0xFFFFu;
-            break;
-        default:
-            break;
-    }
-    return mask;
-}
-
-static uint16_t msp_inst_writes(const MInst *ins) {
-    if (ins->op == MI_NOP) return 0u;
-    uint16_t mask = 0u;
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
-        }
-    }
-    switch ((unsigned)ins->op) {
-        case MI_AVR_CALL:
-        case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MSP_R11) | (1u << MSP_R12) | (1u << MSP_R13) |
-                               (1u << MSP_R14) | (1u << MSP_R15));
-            break;
-        case MI_AVR_OUT_SP:
-        case MI_AVR_ADJ_SP:
-            mask |= (uint16_t)(1u << MSP_SP);
-            break;
-        default:
-            break;
-    }
-    return mask;
 }
 
 static bool msp_is_pure_reg_def(MOpcode op) {

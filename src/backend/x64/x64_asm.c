@@ -27,6 +27,7 @@ typedef struct {
     uint32_t             local_seq;
     const uint32_t      *blk_redir;
     bool                 need_uw_tbl;
+    bool                 had_error;
     PIR_VEC(uint32_t)    uw_lpads;
     PIR_VEC(X64FpConst)  fp_pool;
 } X64AsmCtx;
@@ -273,7 +274,12 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_MOV_RSP:
             if (ins->aux_id == 3u) {
                 /* Linux/generic static frame stack probe: ops[0] = imm bytes. */
-                fprintf(out, "\tmov r11, %lld\n", (long long)ins->ops[0].u.imm);
+                uint64_t pbytes = (uint64_t)ins->ops[0].u.imm;
+                if (pbytes <= (uint64_t)INT32_MAX) {
+                    fprintf(out, "\tmov r11, %" PRIu64 "\n", pbytes);
+                } else {
+                    fprintf(out, "\tmovabs r11, %" PRIu64 "\n", pbytes);
+                }
                 fprintf(out, "1:\n");
                 fprintf(out, "\tcmp r11, 4096\n");
                 fprintf(out, "\tjbe 2f\n");
@@ -550,7 +556,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 /* ops[0] = dst_old (defuse initialized to val or -val), ops[1] = ptr */
                 fprintf(out, "\tlock xadd %s [%s], %s\n",
                         q, gp_name(ins->ops[1].u.preg, 8u), gp_name(ins->ops[0].u.preg, w));
-            } else {
+            } else if (rop == PIR_RMW_AND || rop == PIR_RMW_OR || rop == PIR_RMW_XOR) {
                 /* AND / OR / XOR: CAS loop with fixed rax = old, ops[0]=ptr, ops[1]=val, ops[3]=tmp */
                 uint32_t seq = ctx->local_seq++;
                 const char *ptr = gp_name(ins->ops[0].u.preg, 8u);
@@ -564,6 +570,9 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\t%s %s, %s\n", opm, rt, val);
                 fprintf(out, "\tlock cmpxchg %s [%s], %s\n", q, ptr, rt);
                 fprintf(out, "\tjne %sRMW_%u_%u\n", lp, mf->fn_index, seq);
+            } else {
+                fprintf(stderr, "pirc internal error: x64 asm unhandled PirRmwOp %u\n", (unsigned)rop);
+                ctx->had_error = true;
             }
             return;
         }
@@ -825,6 +834,65 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tpshufd %s, %s, %u\n", x0, x1, (unsigned)ins->aux_width);
             return;
 
+        case MI_VEC_MUL:
+            fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
+            fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
+            fprintf(out, "\tpmuludq %s, %s\n", x0, x1);
+            return;
+
+        case MI_VEC_CVT: {
+            fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
+            fmt_xmm(x1, sizeof(x1), ins->ops[1].u.preg);
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_FPEXT_S2D:   fprintf(out, "\tcvtps2pd %s, %s\n", x0, x1); return;
+                case PIR_VCVT_FPTRUNC_D2S: fprintf(out, "\tcvtpd2ps %s, %s\n", x0, x1); return;
+                case PIR_VCVT_TRUNC_W2H:   fprintf(out, "\tpackssdw %s, %s\n", x0, x1); return;
+                case PIR_VCVT_TRUNC_H2B:   fprintf(out, "\tpacksswb %s, %s\n", x0, x1); return;
+                case PIR_VCVT_NONE:
+                case PIR_VCVT_SEXT_B2H: case PIR_VCVT_SEXT_H2W: case PIR_VCVT_SEXT_W2D:
+                case PIR_VCVT_ZEXT_B2H: case PIR_VCVT_ZEXT_H2W: case PIR_VCVT_ZEXT_W2D:
+                case PIR_VCVT_TRUNC_D2W:
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    fprintf(stderr, "pirc internal error: x64 asm unhandled MI_VEC_CVT kind %u\n",
+                            (unsigned)ins->aux_id);
+                    ctx->had_error = true;
+                    return;
+            }
+            fprintf(stderr, "pirc internal error: x64 asm unhandled MI_VEC_CVT kind %u\n",
+                    (unsigned)ins->aux_id);
+            ctx->had_error = true;
+            return;
+        }
+
+        case MI_VEC_SAR:
+        case MI_VEC_SHL:
+        case MI_VEC_SHR: {
+            fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
+            uint32_t imm = (uint32_t)ins->ops[1].u.imm & 0xFFu;
+            const char *m = NULL;
+            if (ins->op == MI_VEC_SAR) {
+                if (ins->arr == MARR_8H)      m = "psraw";
+                else if (ins->arr == MARR_4S) m = "psrad";
+            } else if (ins->op == MI_VEC_SHL) {
+                if (ins->arr == MARR_16B)     m = "pslldq";
+                else if (ins->arr == MARR_8H) m = "psllw";
+                else if (ins->arr == MARR_4S) m = "pslld";
+            } else {
+                if (ins->arr == MARR_16B)     m = "psrldq";
+            }
+            if (!m) {
+                fprintf(stderr, "pirc internal error: x64 asm unhandled MI_VEC shift op=%u arr=%u\n",
+                        (unsigned)ins->op, (unsigned)ins->arr);
+                ctx->had_error = true;
+                return;
+            }
+            fprintf(out, "\t%s %s, %u\n", m, x0, imm);
+            return;
+        }
+
         /* Control Flow */
         case MI_X64_JMP:
             fprintf(out, "\tjmp %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, ins->ops[0].u.block_id));
@@ -920,6 +988,7 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     X64AsmCtx *ctx = (X64AsmCtx *)em->ctx;
+    ctx->had_error = false;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
     const PirFunction *fn = mf->pir_fn;
@@ -1035,7 +1104,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
         else                      fputs("\t.text\n", out);
         PIR_VEC_FREE(&ctx->fp_pool);
     }
-    return true;
+    return !ctx->had_error;
 }
 
 void pir_x64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {

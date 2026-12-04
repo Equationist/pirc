@@ -13,6 +13,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/abi.h"
 #include "target/target.h"
 
 #include <stdlib.h>
@@ -443,11 +444,7 @@ static void apply_cabi_ret_split(const PirTargetSpec *target, const WideIntSpec 
     PirType thalf = pir_type_scalar(spec->half_sc);
     if (spec->kind == WIDE_KIND_I128 &&
         pir_abi_ret_uses_hidden_sret(target, pir_type_scalar(PIR_SCALAR_I128))) {
-        cr->kind      = (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS)
-                        ? PIR_CABI_RET_SRET_RAX : PIR_CABI_RET_NONE;
-        cr->reg_count = 0u;
-        cr->agg_size  = 0u;
-        cr->agg_align = 0u;
+        pir_abi_set_hidden_sret_cabi(target, spec->wide_bytes, pir_i128_align(target), cr);
         return;
     }
     cr->kind      = PIR_CABI_RET_MULTI_REG;
@@ -2033,6 +2030,23 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 ld.operands[0] = pir_op_val(slot, tptr);
                 ld.results[0]  = copy.results[0];
                 pir_fn_append_inst(ctx.fn, &new_insts, ld);
+                continue;
+            }
+
+            if (copy.op == PIR_OP_DBG_VALUE) {
+                PirInst *slot = &fn->insts.data[iid];
+                if (slot->operand_count == 1u) {
+                    PirOperand *ao = &slot->operands[0];
+                    bool dead_wide = (ao->kind == PIR_OPER_VAL && ao->u.val < orig_vals &&
+                                      map[ao->u.val].lo != PIR_INVALID_ID) ||
+                                     is_wide(spec, ao->type);
+                    if (dead_wide) {
+                        memset(ao, 0, sizeof(*ao));
+                        ao->kind = PIR_OPER_UNDEF;
+                        ao->type = thalf;
+                    }
+                }
+                PIR_VEC_PUSH(&new_insts, iid);
                 continue;
             }
 

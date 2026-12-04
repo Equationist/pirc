@@ -618,8 +618,9 @@ static bool i386_asm_flags_live_after(const MBlock *blk, uint32_t pos,
     return live;
 }
 
-static bool i386_asm_reg_dead_after(const MBlock *blk, uint32_t pos, MPReg r) {
-    bool is_scr = (r == I386_SCRATCH_GP0 || r == I386_SCRATCH_GP1);
+static bool i386_asm_reg_dead_after(const MFunc *mf, const MBlock *blk, uint32_t pos, MPReg r) {
+    bool edi_used = (mf != NULL && (mf->used_callee_gp_mask & (1u << x64_reg_num(X64_RDI))) != 0u);
+    bool is_scr = (r == I386_SCRATCH_GP0) || (!edi_used && r == I386_SCRATCH_GP1);
     for (uint32_t k = pos + 1u; k < blk->insts.len; ++k) {
         const MInst *nx = &blk->insts.data[k];
         if (nx->op == MI_NOP) continue;
@@ -714,7 +715,7 @@ static void i386_emit_blocks(I386AsmCtx *ctx, const PirModule *mod, const MFunc 
                 const char *mn = i386_mem_alu_mn(nx->op);
                 if (mn && nx->op_count >= 2u && nx->ops[1].kind == MOP_PREG &&
                     nx->ops[1].u.preg == tmp && nx->ops[0].u.preg != tmp &&
-                    i386_asm_reg_dead_after(blk, j + 1u, tmp)) {
+                    i386_asm_reg_dead_after(mf, blk, j + 1u, tmp)) {
                     pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, nx->loc_idx);
                     fprintf(out, "\t%s %s, dword ptr ", mn, gp32(nx->ops[0].u.preg));
                     emit_mem_disp(out, bas, disp);
@@ -733,7 +734,7 @@ static void i386_emit_blocks(I386AsmCtx *ctx, const PirModule *mod, const MFunc 
                     continue;
                 }
                 if (nx->op == MI_X64_TEST_RR && nx->ops[0].u.preg == tmp && nx->ops[1].u.preg == tmp &&
-                    i386_asm_reg_dead_after(blk, j + 1u, tmp)) {
+                    i386_asm_reg_dead_after(mf, blk, j + 1u, tmp)) {
                     pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, nx->loc_idx);
                     fprintf(out, "\tcmp dword ptr ");
                     emit_mem_disp(out, bas, disp);

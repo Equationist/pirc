@@ -41,6 +41,8 @@ SECTIONS {
         __tbss_end = .;
     } > RAM
 
+    . = ALIGN(__tbss_end, 16);
+
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.*)

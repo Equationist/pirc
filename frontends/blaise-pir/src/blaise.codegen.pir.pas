@@ -656,7 +656,7 @@ end;
 
 function TCodeGenPIR.CoerceScalar(const AVal: string; ASrcTy, ADstTy: TTypeDesc): string;
 var
-  ST, DT: string;
+  ST, DT, WVal: string;
 begin
   if (ASrcTy = nil) or (ADstTy = nil) then Exit(AVal);
   if IsAggType(ADstTy) then Exit(AVal);
@@ -713,8 +713,12 @@ begin
   end;
   if (DT = 'ptr') and ((ST = 'i8') or (ST = 'i16') or (ST = 'i32') or (ST = 'i64')) then
   begin
+    if (ST = 'i8') or (ST = 'i16') then
+      WVal := CoerceIntWidth(AVal, ST, 'i64', IsUnsignedIntType(ASrcTy))
+    else
+      WVal := AVal;
     Result := FW.FreshTmp('itp');
-    EmitI(Result + ' = inttoptr.ptr ' + AVal);
+    EmitI(Result + ' = inttoptr.ptr ' + WVal);
     Exit;
   end;
   { Int <-> Int }
@@ -1603,10 +1607,7 @@ begin
       else if IsFlt then
       begin
         if ElemSz = 4 then SB.Append('f32 ') else SB.Append('f64 ');
-        if (Pos('.', RawVal) = 0) and (Pos('e', RawVal) = 0) and (Pos('E', RawVal) = 0) then
-          SB.Append(RawVal + '.0')
-        else
-          SB.Append(RawVal);
+        SB.Append(FormatPirFloatLit(RawVal));
       end
       else
       begin
@@ -1645,12 +1646,15 @@ begin
     SB.Append(LinkKw);
     SB.Append(PirSym(Sym));
     SB.Append(' = data align 1 { ');
-    for I := 0 to ACD.ConstSetBytes.Count - 1 do
-    begin
-      if I > 0 then SB.Append(', ');
-      SB.Append('i8 ');
-      SB.Append(ACD.ConstSetBytes.Strings[I]);
-    end;
+    if ACD.ConstSetBytes.Count = 0 then
+      SB.Append('zeroinit 1')
+    else
+      for I := 0 to ACD.ConstSetBytes.Count - 1 do
+      begin
+        if I > 0 then SB.Append(', ');
+        SB.Append('i8 ');
+        SB.Append(ACD.ConstSetBytes.Strings[I]);
+      end;
     SB.Append(' }');
     FW.EmitGlobalLine(SB.ToString());
   finally
@@ -1697,12 +1701,9 @@ end;
 
 procedure TCodeGenPIR.EmitExternalDecls(ABlock: TBlock);
 var
-  I, J: Int;
+  I: Int;
   MD: TMethodDecl;
-  P: TMethodParam;
-  SB: TStringBuilder;
-  Sym, RetTy: string;
-  First, RetIsAgg: Boolean;
+  Sym: string;
 begin
   if ABlock = nil then Exit;
   for I := 0 to ABlock.ProcDecls.Count - 1 do
@@ -1710,46 +1711,7 @@ begin
     MD := TMethodDecl(ABlock.ProcDecls.Items[I]);
     if not MD.IsExternal then Continue;
     Sym := MethodEmitSym(MD);
-    SB := TStringBuilder.Create();
-    try
-      SB.Append('(');
-      First := True;
-      RetIsAgg := (MD.ResolvedReturnType <> nil) and IsAggType(MD.ResolvedReturnType);
-      if RetIsAgg then
-      begin
-        SB.Append('%sret: ptr');
-        First := False;
-      end;
-      for J := 0 to MD.Params.Count - 1 do
-      begin
-        P := TMethodParam(MD.Params.Items[J]);
-        if not First then SB.Append(', ');
-        First := False;
-        if P.IsOpenArray then
-          SB.Append('%p' + IntToStr(J) + ': ptr, %p' + IntToStr(J) + '_hi: i64')
-        else if P.IsVarParam or IsAggType(P.ResolvedType) then
-          SB.Append('%p' + IntToStr(J) + ': ptr')
-        else
-          SB.Append('%p' + IntToStr(J) + ': ' + PirScalarType(P.ResolvedType));
-      end;
-      if MD.IsVarArgs then
-      begin
-        if not First then SB.Append(', ');
-        SB.Append('...');
-      end;
-      SB.Append(') -> ');
-      if (Sym = 'memcpy') or (Sym = 'memset') then
-        RetTy := 'ptr'
-      else if (MD.ResolvedReturnType = nil) or (MD.ResolvedReturnType.Kind = tyVoid) or RetIsAgg then
-        RetTy := 'void'
-      else
-        RetTy := PirScalarType(MD.ResolvedReturnType);
-      SB.Append(RetTy);
-      SB.Append(' cc "c"');
-      FW.DeclareExternFunc(Sym, SB.ToString());
-    finally
-      SB.Free();
-    end;
+    FW.DeclareExternFunc(Sym, BuildExternalFuncSig(MD, Sym, FW.TargetTriple, FW));
   end;
 end;
 
@@ -2110,7 +2072,8 @@ begin
         else if P.IsVarParam or IsAggType(P.ResolvedType) then
           SigSB.Append('%p_' + IntToStr(I) + ': ptr')
         else
-          SigSB.Append('%p_' + IntToStr(I) + ': ' + PirScalarType(P.ResolvedType));
+          SigSB.Append('%p_' + IntToStr(I) + ': ' + PirScalarType(P.ResolvedType) +
+                       PirSmallIntExtAttr(P.ResolvedType, FW.TargetTriple));
       end;
 
       SigSB.Append(') -> ');
@@ -2119,7 +2082,10 @@ begin
       else
         RetPirTy := PirScalarType(FCurRetType);
       SigSB.Append(RetPirTy);
-      SigSB.Append(' cc "c" {');
+      SigSB.Append(' cc "c"');
+      if (FCurRetType <> nil) and (not FCurRetIsAgg) then
+        SigSB.Append(PirSmallIntExtAttr(FCurRetType, FW.TargetTriple));
+      SigSB.Append(' {');
 
       { ---- Function prologue: bind params into local slots ---- }
       if HasEnv then
@@ -2309,11 +2275,11 @@ begin
             end
             else if VD.InitConst.IsFloat then
             begin
-              FltStr := VD.InitConst.StrVal;
-              if (Pos('.', FltStr) = 0) and (Pos('e', FltStr) = 0) and (Pos('E', FltStr) = 0) then
-                FltStr := FltStr + '.0';
+              FltStr := FormatPirFloatLit(VD.InitConst.StrVal);
               StoreScalar(FltStr, Slot.SlotReg, VD.ResolvedType);
             end
+            else if IsFloatScalarType(VD.ResolvedType) then
+              StoreScalar(FormatPirFloatLit(IntToStr(VD.InitConst.IntVal)), Slot.SlotReg, VD.ResolvedType)
             else if not IsAggType(VD.ResolvedType) then
               StoreScalar(IntToStr(VD.InitConst.IntVal), Slot.SlotReg, VD.ResolvedType);
           end;
@@ -2416,11 +2382,11 @@ begin
       end
       else if VD.InitConst.IsFloat then
       begin
-        FltStr := VD.InitConst.StrVal;
-        if (Pos('.', FltStr) = 0) and (Pos('e', FltStr) = 0) and (Pos('E', FltStr) = 0) then
-          FltStr := FltStr + '.0';
+        FltStr := FormatPirFloatLit(VD.InitConst.StrVal);
         StoreScalar(FltStr, GAddr, VD.ResolvedType);
       end
+      else if IsFloatScalarType(VD.ResolvedType) then
+        StoreScalar(FormatPirFloatLit(IntToStr(VD.InitConst.IntVal)), GAddr, VD.ResolvedType)
       else if not IsAggType(VD.ResolvedType) then
         StoreScalar(IntToStr(VD.InitConst.IntVal), GAddr, VD.ResolvedType);
     end;
@@ -2993,9 +2959,8 @@ begin
     if (AE.ResolvedType <> nil) and IsFloatScalarType(AE.ResolvedType) then
     begin
       Tmp := AE.ConstString;
-      if Tmp = '' then Tmp := IntToStr(AE.ConstValue) + '.0';
-      if (Pos('.', Tmp) = 0) and (Pos('e', Tmp) = 0) and (Pos('E', Tmp) = 0) then
-        Tmp := Tmp + '.0';
+      if Tmp = '' then Tmp := IntToStr(AE.ConstValue);
+      Tmp := FormatPirFloatLit(Tmp);
       Result := FW.FreshTmp('fc');
       EmitI(Result + ' = const.' + PirScalarType(AE.ResolvedType) + ' ' + Tmp);
       Exit;
@@ -3079,7 +3044,8 @@ begin
     if (AE.ResolvedType <> nil) and IsFloatScalarType(AE.ResolvedType) then
     begin
       Tmp := AE.ConstString;
-      if Tmp = '' then Tmp := IntToStr(AE.ConstValue) + '.0';
+      if Tmp = '' then Tmp := IntToStr(AE.ConstValue);
+      Tmp := FormatPirFloatLit(Tmp);
       Result := FW.FreshTmp('fc');
       EmitI(Result + ' = const.' + PirScalarType(AE.ResolvedType) + ' ' + Tmp);
       Exit;
@@ -3897,7 +3863,7 @@ var
   P: TMethodParam;
   IP: TIntfParamInfo;
   IntfParams: TObjectList;
-  PTy, ArgTy: TTypeDesc;
+  PTy, ArgTy, RetDesc: TTypeDesc;
   Val, PtrVal, HiVal, TmpBuf, FnSym, VTPtr, SlotPtr, FnPtr, SigName, RetPirTy, CapAddr: string;
   SAT: TStaticArrayTypeDesc;
   AL: TArrayLiteralExpr;
@@ -4097,14 +4063,19 @@ begin
         if PTy <> nil then
         begin
           Val := CoerceScalar(Val, ArgExpr.ResolvedType, PTy);
-          SigSB.Append(PirScalarType(PTy));
-          KeySB.Append(PirScalarType(PTy) + '_');
+          SigSB.Append(PirScalarType(PTy) + PirSmallIntExtAttr(PTy, FW.TargetTriple));
+          KeySB.Append(PirScalarType(PTy) + PirSmallIntExtKey(PTy, FW.TargetTriple) + '_');
         end
         else
         begin
           { Varargs trailing argument: apply C default promotions & PIR literal typing }
           if (ADecl <> nil) and ADecl.IsVarArgs and (I >= ADecl.Params.Count) then
           begin
+            if (ArgExpr.ResolvedType <> nil) and IsAggType(ArgExpr.ResolvedType) then
+            begin
+              ArgsSB.Append(Val + ': byval(' + PirSym(RegisterCAbiType(FW, ArgExpr.ResolvedType)) + ')');
+              Continue;
+            end;
             if ArgExpr.ResolvedType <> nil then
             begin
               if ArgExpr.ResolvedType.Kind = tySingle then
@@ -4114,8 +4085,8 @@ begin
                 Val := CoerceIntWidth(Val, PirScalarType(ArgExpr.ResolvedType), 'i32',
                                       IsUnsignedIntType(ArgExpr.ResolvedType));
             end;
-            if (Length(Val) > 0) and (Val[1] <> '%') and (Val <> 'null') and
-               (Pos(':', Val) = 0) and (ArgExpr.ResolvedType <> nil) then
+            if (Length(Val) > 0) and (StrAt(Val, 0) <> Ord('%')) and (Val <> 'null') and
+               (Pos(':', Val) < 0) and (ArgExpr.ResolvedType <> nil) then
             begin
               if ArgExpr.ResolvedType.Kind = tySingle then
                 Val := Val + ': f64'
@@ -4128,14 +4099,15 @@ begin
             ArgsSB.Append(Val);
             Continue;
           end;
-          SigSB.Append(PirScalarType(ArgExpr.ResolvedType));
-          KeySB.Append(PirScalarType(ArgExpr.ResolvedType) + '_');
+          SigSB.Append(PirScalarType(ArgExpr.ResolvedType) + PirSmallIntExtAttr(ArgExpr.ResolvedType, FW.TargetTriple));
+          KeySB.Append(PirScalarType(ArgExpr.ResolvedType) + PirSmallIntExtKey(ArgExpr.ResolvedType, FW.TargetTriple) + '_');
         end;
         ArgsSB.Append(Val);
       end;
     end;
 
     { Determine return PIR type }
+    RetDesc := nil;
     if RetIsAgg then
       RetPirTy := 'void'
     else if (ADecl <> nil) and ADecl.IsExternal and
@@ -4143,7 +4115,10 @@ begin
       RetPirTy := 'ptr'
     else if (ADecl <> nil) and (ADecl.ResolvedReturnType <> nil) and
             (ADecl.ResolvedReturnType.Kind <> tyVoid) then
-      RetPirTy := PirScalarType(ADecl.ResolvedReturnType)
+    begin
+      RetDesc := ADecl.ResolvedReturnType;
+      RetPirTy := PirScalarType(RetDesc);
+    end
     else if (AIntfDesc <> nil) and (AIntfMethIdx >= 0) and
             (AIntfDesc.MethodReturnTypeName(AIntfMethIdx) <> '') then
     begin
@@ -4151,13 +4126,14 @@ begin
         PTy := FSymTable.FindType(AIntfDesc.MethodReturnTypeName(AIntfMethIdx))
       else
         PTy := nil;
+      RetDesc := PTy;
       if PTy <> nil then RetPirTy := PirScalarType(PTy) else RetPirTy := 'i64';
     end
     else
       RetPirTy := 'void';
 
-    SigSB.Append(') -> ' + RetPirTy + ' cc "c"');
-    KeySB.Append('r_' + RetPirTy);
+    SigSB.Append(') -> ' + RetPirTy + ' cc "c"' + PirSmallIntExtAttr(RetDesc, FW.TargetTriple));
+    KeySB.Append('r_' + RetPirTy + PirSmallIntExtKey(RetDesc, FW.TargetTriple));
     SigName := KeySB.ToString();
 
     { Emit interface dispatch, virtual dispatch, or direct call }
@@ -4245,7 +4221,7 @@ begin
     DataPtr := '';
   end;
 
-  SigBody := BuildProcSigBody(AProcType, IsFat, SigName);
+  SigBody := BuildProcSigBody(AProcType, IsFat, FW.TargetTriple, SigName);
   FW.DeclareSig(SigName, SigBody);
 
   ArgsSB := TStringBuilder.Create();
@@ -5305,9 +5281,7 @@ begin
   if AExpr is TFloatLiteral then
   begin
     FL := TFloatLiteral(AExpr);
-    FltStr := FL.Value;
-    if (Pos('.', FltStr) = 0) and (Pos('e', FltStr) = 0) and (Pos('E', FltStr) = 0) then
-      FltStr := FltStr + '.0';
+    FltStr := FormatPirFloatLit(FL.Value);
     Result := FW.FreshTmp('f');
     EmitI(Result + ' = const.' + PirScalarType(FL.ResolvedType) + ' ' + FltStr);
     Exit;

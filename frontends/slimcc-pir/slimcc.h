@@ -1241,6 +1241,22 @@ static inline bool is_avr_pir_target(void) {
   return opt_pir_target && strncmp(opt_pir_target, "avr", 3) == 0;
 }
 
+static inline bool is_s390x_pir_target(void) {
+  if (pir_tinfo.loaded)
+    return strcmp(pir_tinfo.arch, "s390x") == 0;
+  return opt_pir_target && strncmp(opt_pir_target, "s390x", 5) == 0;
+}
+
+static inline int pir_i128_align(void) {
+  if (is_avr_pir_target())
+    return 1;
+  if (is_ip16_pir_target())
+    return 2;
+  if (is_s390x_pir_target())
+    return 8;
+  return 16;
+}
+
 static inline int pir_ptr_size(void) {
   if (pir_tinfo.loaded && pir_tinfo.ptr_bytes > 0)
     return pir_tinfo.ptr_bytes;

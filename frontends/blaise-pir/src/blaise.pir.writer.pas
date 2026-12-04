@@ -41,6 +41,8 @@ type
 
     procedure Reset;
     procedure SetTargetTriple(const ATriple: string);
+    function  GetTargetTriple: string;
+    property  TargetTriple: string read FTargetTriple;
     function  AddSourceFile(const APath: string): Int;
 
     function  FreshTmp(const APrefix: string = 't'): string;
@@ -76,6 +78,9 @@ function PirSym(const AName: string): string;
 function RawSymName(const AName: string): string;
 { Escape bytes of S for a PIR double-quoted string literal (without outer quotes). }
 function PirEscapeStr(const S: string): string;
+{ Normalize a Blaise float literal string (including NaN/Inf and integer-form
+  floats) to valid PIR v1.0.0 float literal syntax. }
+function FormatPirFloatLit(const S: string): string;
 { Convert a Blaise target name or triple to a canonical PIR target triple. }
 function CanonicalPirTriple(const ATarget: string): string;
 
@@ -144,7 +149,7 @@ begin
   Clean := RawSymName(AName);
   N := Length(Clean);
   if N = 0 then
-    Exit('@""');
+    Exit('@_anon');
   NeedsQuote := not IsIdentStart(StrAt(Clean, 0));
   if not NeedsQuote then
   begin
@@ -159,6 +164,30 @@ begin
     Result := '@"' + PirEscapeStr(Clean) + '"'
   else
     Result := '@' + Clean;
+end;
+
+function FormatPirFloatLit(const S: string): string;
+var
+  T, L: string;
+begin
+  T := Trim(S);
+  if T = '' then
+    Exit('0.0');
+  if StrAt(T, 0) = Ord('+') then
+    T := Copy(T, 1, Length(T) - 1);
+  L := LowerCase(T);
+  if (L = 'nan') or (L = 'qnan') or (L = 'snan') then
+    Exit('nan');
+  if (L = '-nan') or (L = '-qnan') or (L = '-snan') then
+    Exit('-nan');
+  if (L = 'inf') or (L = 'infinity') then
+    Exit('inf');
+  if (L = '-inf') or (L = '-infinity') then
+    Exit('-inf');
+  if (Pos('.', T) < 0) and (Pos('e', T) < 0) and (Pos('E', T) < 0) then
+    Result := T + '.0'
+  else
+    Result := T;
 end;
 
 function CanonicalPirTriple(const ATarget: string): string;
@@ -257,6 +286,11 @@ end;
 procedure TPIRWriter.SetTargetTriple(const ATriple: string);
 begin
   FTargetTriple := CanonicalPirTriple(ATriple);
+end;
+
+function TPIRWriter.GetTargetTriple: string;
+begin
+  Result := FTargetTriple;
 end;
 
 function TPIRWriter.AddSourceFile(const APath: string): Int;

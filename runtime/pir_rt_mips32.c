@@ -28,7 +28,7 @@ void _pir_mips32_exit(int code) __attribute__((noreturn));
 #include "pir_rt_bare_common.h"
 
 void _pir_mips32_exit(int code) {
-    printf("<<PIR_EXIT:%d>>\n", code);
+    printf("<<PIR_EXIT:%d>>\n", code & 0xFF);
     _pir_mips32_halt();
 }
 
@@ -41,7 +41,17 @@ float  sqrtf(float x);
 
 int    abs(int x)      { return x < 0 ? -x : x; }
 long   labs(long x)    { return x < 0 ? -x : x; }
-double fabs(double x)  { return x < 0.0 ? -x : x; }
-float  fabsf(float x)  { return x < 0.0f ? -x : x; }
+double fabs(double x) {
+    union { double d; uint64_t u; } v;
+    v.d = x;
+    v.u &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+    return v.d;
+}
+float fabsf(float x) {
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    v.u &= UINT32_C(0x7FFFFFFF);
+    return v.f;
+}
 double sqrt(double x)  { double r; __asm__("sqrt.d %0, %1" : "=f"(r) : "f"(x)); return r; }
 float  sqrtf(float x)  { float  r; __asm__("sqrt.s %0, %1" : "=f"(r) : "f"(x)); return r; }

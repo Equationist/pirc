@@ -50,7 +50,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         if (!has_special) return true;
     }
 
-    PirAbiRegState st = { 0u, 0u };
+    PirAbiRegState st = { 0u, 0u, 0u };
     uint32_t start_p = 0u;
 
     if (param_count > 0u && params[0].abi_kind == PIR_PARAM_RETBUF) {
@@ -543,7 +543,7 @@ static void classify_va_byval_gp_only(const PirModule *mod, const PirTargetSpec 
             uint32_t rem    = (va_st->gp_used < max_gp) ? (max_gp - va_st->gp_used) : 0u;
             uint32_t used   = (nslots < rem) ? nslots : rem;
             vinfo->stack_byval_size  = vly.size;
-            vinfo->stack_byval_align = (vly.align >= 16u) ? 16u : 8u;
+            vinfo->stack_byval_align = 8u;
             vinfo->gp_used           = used;
             va_st->gp_used          += used;
         } else {
@@ -555,11 +555,10 @@ static void classify_va_byval_gp_only(const PirModule *mod, const PirTargetSpec 
     uint32_t nw = (uint32_t)((vly.size + (uint64_t)word_bytes - 1u) / (uint64_t)word_bytes);
     if (nw == 0u) nw = 1u;
     PirType wty = pir_type_scalar(word_bytes == 4u ? PIR_SCALAR_I32 : PIR_SCALAR_I64);
+    memset(vinfo, 0, sizeof(*vinfo));
+    vinfo->kind            = PIR_ABI_DIRECT;
     vinfo->reg_count       = nw;
-    vinfo->fp_used         = 0u;
     vinfo->gp_used         = nw;
-    vinfo->force_stack     = false;
-    vinfo->has_reg_offsets = false;
     for (uint32_t w = 0u; w < nw; ++w) {
         vinfo->regs[w] = wty;
     }
@@ -640,7 +639,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
             vpd.abi_type = arg.call_abi_type;
             vpd.type     = tptr;
             PirAbiArgInfo vinfo;
-            PirAbiRegState darwin_va_st = { 0u, 0u };
+            PirAbiRegState darwin_va_st = { 0u, 0u, 0u };
             PirAbiRegState saved_va_st  = va_st;
             PirAbiRegState *va_st_ptr = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_MACOS)
                                         ? &darwin_va_st : &va_st;
@@ -711,11 +710,12 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                                  ? 0u : 16u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
                                           8u, 16u, 8u, al_th, false);
-            } else if (target->arch == PIR_ARCH_MIPS64 &&
-                       vinfo.kind == PIR_ABI_INDIRECT && vinfo.stack_byval_size > 0u &&
-                       vinfo.stack_byval_align > 8u) {
-                /* MIPS64 N64 variadic args use uniform 8-byte slot homing matching pir_abi_plan_va_arg. */
+            } else if ((target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
+                       vinfo.kind == PIR_ABI_INDIRECT && vinfo.stack_byval_size > 0u) {
+                /* MIPS64 N64 & PPC64 ELFv2 variadic byval args use uniform 8-byte slot homing
+                 * matching pir_abi_plan_va_arg, interp.c, and backend ISel. */
                 vinfo.stack_byval_align = 8u;
+                vinfo.pad_gp_before     = 0u;
             } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS) {
                 emit_va_reg_pads(&new_ops, &vinfo, ti64);
             }
@@ -763,9 +763,15 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                 } else {
                     classified = pir_abi_classify_param(mod, target, &vpd, &va_st, &vinfo);
                     if (classified && target->arch == PIR_ARCH_MIPS64 &&
-                        vinfo.kind == PIR_ABI_DIRECT && vinfo.stack_align > 8u) {
-                        /* MIPS64 N64 variadic args use uniform 8-byte slot homing matching pir_abi_plan_va_arg. */
-                        vinfo.stack_align = 0u;
+                        vinfo.kind == PIR_ABI_DIRECT) {
+                        /* MIPS64 N64 variadic args: never emit synthetic GP pad args into the
+                         * variadic list (mips64_isel aligns variadic v128 directly; i128 and
+                         * scalarized vectors stay 8B). */
+                        vinfo.pad_gp_before = 0u;
+                        if ((arg.type.kind != PIR_TYPE_VECTOR || target->caps.max_simd_bits < 128u) &&
+                            vinfo.stack_align > 8u) {
+                            vinfo.stack_align = 0u;
+                        }
                     }
                 }
                 if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
@@ -882,19 +888,9 @@ static void populate_cabi_ret(const PirModule *mod, const PirTargetSpec *target,
         out->agg_align = ly.align;
         return;
     }
-    /* PIR_ABI_INDIRECT: on ARM64, hidden sret pointer is passed in x8;
-     * on x86-64 (SysV and Win64), hidden sret pointer is returned in rax. */
-    if (target->arch == PIR_ARCH_ARM64) {
-        out->kind = PIR_CABI_RET_SRET_X8;
-    } else if (target->arch == PIR_ARCH_SPARC32) {
-        PirTypeLayout ly = pir_type_layout(mod, target, plan->retbuf_agg_ty);
-        out->kind      = PIR_CABI_RET_SRET_X8; /* SPARC32: [%sp+64] + unimp <size> + jmp %i7+12 */
-        out->agg_size  = ly.size;
-        out->agg_align = ly.align;
-    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386 ||
-               target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64) {
-        out->kind = PIR_CABI_RET_SRET_RAX;
-    }
+    /* PIR_ABI_INDIRECT: delegate hidden-sret cabi_ret metadata to shared helper. */
+    PirTypeLayout ly = pir_type_layout(mod, target, plan->retbuf_agg_ty);
+    pir_abi_set_hidden_sret_cabi(target, ly.size, ly.align, out);
 }
 
 typedef PIR_VEC(PirParamDecl) PirParamDeclVec;

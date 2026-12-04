@@ -217,6 +217,23 @@ begin
   Result := True;
 end;
 
+procedure AppendMacOSArchFlags(AArgs: TStringList; const AInfo: TPirTargetInfo);
+begin
+  if AInfo.OS = 'macos' then
+  begin
+    if AInfo.Arch = 'aarch64' then
+    begin
+      AArgs.Add('-arch');
+      AArgs.Add('arm64');
+    end
+    else if AInfo.Arch = 'x86_64' then
+    begin
+      AArgs.Add('-arch');
+      AArgs.Add('x86_64');
+    end;
+  end;
+end;
+
 function CompileCObjectIfNeeded(const ASrcC, AObjPath: string;
                                 const AInfo: TPirTargetInfo;
                                 out AErr: string): Boolean;
@@ -233,19 +250,7 @@ begin
   try
     Args.Add('-std=c99');
     Args.Add('-O2');
-    if AInfo.OS = 'macos' then
-    begin
-      if AInfo.Arch = 'aarch64' then
-      begin
-        Args.Add('-arch');
-        Args.Add('arm64');
-      end
-      else if AInfo.Arch = 'x86_64' then
-      begin
-        Args.Add('-arch');
-        Args.Add('x86_64');
-      end;
-    end;
+    AppendMacOSArchFlags(Args, AInfo);
     Args.Add('-c');
     Args.Add(ASrcC);
     Args.Add('-o');
@@ -395,6 +400,12 @@ begin
     if not QueryPircTargetInfo(PircPath, TargetTriple, TInfo, ErrMsg) then
     begin
       WriteLn(StdErr, ErrMsg);
+      Halt(1);
+    end;
+    if (TInfo.PtrBytes <> 8) or TInfo.IsBigEndian then
+    begin
+      WriteLn(StdErr, 'blaise-pir: unsupported target ''', TInfo.Triple,
+              ''': blaise-pir requires a 64-bit little-endian target');
       Halt(1);
     end;
     TargetTriple := TInfo.Triple;
@@ -698,13 +709,7 @@ begin
 
     Args := TStringList.Create();
     try
-      if TInfo.OS = 'macos' then
-      begin
-        if TInfo.Arch = 'aarch64' then
-        begin Args.Add('-arch'); Args.Add('arm64'); end
-        else if TInfo.Arch = 'x86_64' then
-        begin Args.Add('-arch'); Args.Add('x86_64'); end;
-      end;
+      AppendMacOSArchFlags(Args, TInfo);
       Args.Add(TmpAsm);
       Args.Add(BlaiseRtObj);
       Args.Add(PirRtObj);

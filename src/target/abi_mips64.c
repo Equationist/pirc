@@ -162,6 +162,11 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
+        if (ly.align >= 16u && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+            /* MIPS64 N64: 16-byte aligned aggregates start on an even 8-byte arg slot. */
+            out->pad_gp_before = 1u;
+            st->gp_used += 1u;
+        }
         if (ly.size <= 16u) {
             uint32_t nslices = (ly.size <= 8u) ? 1u : 2u;
             Mips64AggWalk w;
@@ -172,6 +177,7 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
             out->kind            = PIR_ABI_DIRECT;
             out->has_reg_offsets = true;
             out->reg_count       = nslices;
+            if (ly.align >= 16u) out->stack_align = 16u;
             for (uint32_t s = 0u; s < nslices; ++s) {
                 bool pure_f64 = w.has_f64_at[s] && !w.has_non_f64_at[s];
                 out->regs[s]        = pure_f64 ? tf64 : ti64;
@@ -222,6 +228,13 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 1u;
         out->regs[0]   = pd->type;
+        if (ly.size >= 16u && target->caps.max_simd_bits >= 128u) {
+            if (st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+                out->pad_gp_before = 1u;
+                st->gp_used += 1u;
+            }
+            out->stack_align = 16u;
+        }
         uint32_t vgp = 0u, vfp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &vgp, &vfp);
         uint32_t slots = vgp + vfp;

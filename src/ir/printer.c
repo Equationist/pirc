@@ -886,9 +886,11 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[1], out);
             fputs(" [", out);
-            for (uint32_t k = 0u; k < inst->shuffle_len; ++k) {
-                if (k > 0u) fputs(", ", out);
-                fprintf(out, "%u", (unsigned)inst->shuffle_mask[k]);
+            if (inst->shuffle_mask) {
+                for (uint32_t k = 0u; k < inst->shuffle_len; ++k) {
+                    if (k > 0u) fputs(", ", out);
+                    fprintf(out, "%u", (unsigned)inst->shuffle_mask[k]);
+                }
             }
             fputc(']', out);
             break;
@@ -911,7 +913,11 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_CALL_INDIRECT:
         case PIR_OP_TAILCALL_INDIRECT:
             fputc(' ', out);
-            print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            if (inst->sig_id < mod->sigs.len) {
+                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            } else {
+                fputs("@<invalid_sig>", out);
+            }
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[0], out);
             fputc('(', out);
@@ -968,7 +974,11 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             break;
         case PIR_OP_INVOKE_INDIRECT:
             fputc(' ', out);
-            print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            if (inst->sig_id < mod->sigs.len) {
+                print_global_sym(mod->sigs.data[inst->sig_id].name, out);
+            } else {
+                fputs("@<invalid_sig>", out);
+            }
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[0], out);
             fputc('(', out);
@@ -1067,13 +1077,32 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_STACKRESTORE:
         case PIR_OP_PTR_ADD:
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
-        case PIR_OP_RESUME:
+        case PIR_OP_RESUME: {
+            bool need_typed_undef =
+                (inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SEXT || inst->op == PIR_OP_TRUNC ||
+                 inst->op == PIR_OP_FPTOSI || inst->op == PIR_OP_FPTOUI ||
+                 inst->op == PIR_OP_SITOFP || inst->op == PIR_OP_UITOFP ||
+                 inst->op == PIR_OP_FPEXT || inst->op == PIR_OP_FPTRUNC ||
+                 inst->op == PIR_OP_BITCAST || inst->op == PIR_OP_PTRTOINT ||
+                 inst->op == PIR_OP_INTTOPTR || inst->op == PIR_OP_ADDRSPACECAST);
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 fputs(k == 0u ? " " : ", ", out);
-                print_operand(mod, fn, &inst->operands[k], out);
+                if (need_typed_undef && inst->operands[k].kind == PIR_OPER_UNDEF &&
+                    !inst->operands[k].has_explicit_type &&
+                    !(inst->operands[k].type.kind == PIR_TYPE_SCALAR &&
+                      inst->operands[k].type.u.scalar == PIR_SCALAR_VOID) &&
+                    !(inst->operands[k].type.kind == PIR_TYPE_VECTOR &&
+                      inst->operands[k].type.u.vec == PIR_VEC_NONE)) {
+                    PirOperand op_copy = inst->operands[k];
+                    op_copy.has_explicit_type = true;
+                    print_operand(mod, fn, &op_copy, out);
+                } else {
+                    print_operand(mod, fn, &inst->operands[k], out);
+                }
             }
             print_flags(inst->flags, out);
             break;
+        }
     }
     fputc('\n', out);
 }

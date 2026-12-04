@@ -1142,7 +1142,8 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             bool is_fp  = pir_type_is_float(va->ty);
             if (is_fp) {
                 PirPtr dst;
-                if (cur_fp < 4u) {
+                bool in_rsa = (cur_fp < 4u);
+                if (in_rsa) {
                     dst.alloc_id = rsa_aid;
                     dst.offset   = (int64_t)(128u + cur_fp * 8u);
                     cur_fp++;
@@ -1152,8 +1153,17 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 8u;
                 }
                 uint8_t tmp[8];
-                memcpy(tmp, va->bytes, 8u);
-                bswap_inplace(tmp, 8u);
+                memset(tmp, 0, sizeof(tmp));
+                if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_F32) {
+                    /* SystemZ s390x: unpromoted 4B single-f32 struct sits at +0 in FP reg_save_area
+                     * (high 32 bits of 64-bit FP reg) and right-justified at +4 in overflow stack slot. */
+                    uint8_t *slot_p = in_rsa ? tmp : (tmp + 4u);
+                    memcpy(slot_p, va->bytes, 4u);
+                    bswap_inplace(slot_p, 4u);
+                } else {
+                    memcpy(tmp, va->bytes, 8u);
+                    bswap_inplace(tmp, 8u);
+                }
                 pir_interp_mem_write(it, dst, tmp, 8u, 1u);
             } else {
                 PirPtr dst;
@@ -1235,6 +1245,13 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 if (al > 8u) {
                     off = (off + al - 1u) & ~(al - 1u);
                 }
+            } else if (it->target && (it->target->arch == PIR_ARCH_PPC64 ||
+                                      it->target->arch == PIR_ARCH_MIPS64)) {
+                size_t al = (va->ty.kind == PIR_TYPE_VECTOR && vsz >= 16u) ? 16u : 8u;
+                if (mt && mt->stack_align > al) al = mt->stack_align;
+                if (al > 8u) {
+                    off = (off + al - 1u) & ~(al - 1u);
+                }
             } else if (it->target && (it->target->arch == PIR_ARCH_RV32 ||
                                       it->target->arch == PIR_ARCH_THUMB2 ||
                                       it->target->arch == PIR_ARCH_THUMB1 ||
@@ -1251,6 +1268,12 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             bool be_tgt = (it->target && it->target->is_big_endian);
             if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
                 pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+            } else if (be_tgt && va->ty.kind == PIR_TYPE_VECTOR && vsz <= 32u) {
+                uint8_t tmp[32];
+                memset(tmp, 0, sizeof(tmp));
+                memcpy(tmp, va->bytes, vsz);
+                interp_endian_conv(it, tmp, va->ty);
+                pir_interp_mem_write(it, dst, tmp, vsz, 1u);
             } else if (be_tgt && vsz <= 16u) {
                 if (vsz < slot_sz && slot_sz <= 8u) {
                     uint64_t wv = pir_val_get_u64(va);
@@ -1261,7 +1284,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 } else {
                     uint8_t tmp[16];
                     memcpy(tmp, va->bytes, vsz);
-                    bswap_inplace(tmp, vsz);
+                    interp_endian_conv(it, tmp, va->ty);
                     pir_interp_mem_write(it, dst, tmp, vsz, 1u);
                 }
             } else {
@@ -1815,14 +1838,29 @@ tail_enter:
                     if (src_is_ptr && dst_is_ptr) {
                         r0.ptr = src.ptr;
                     } else if (src_is_ptr) {
+                        uint8_t buf[32];
+                        memset(buf, 0, sizeof(buf));
                         uint64_t a = pir_interp_ptr_to_int(it, src.ptr);
-                        memcpy(r0.bytes, &a, it->ptr_bytes);
+                        memcpy(buf, &a, it->ptr_bytes);
+                        interp_endian_conv(it, buf, src.ty);
+                        interp_endian_conv(it, buf, inst->ty);
+                        memcpy(r0.bytes, buf, sizeof(r0.bytes));
                     } else if (dst_is_ptr) {
+                        uint8_t buf[32];
+                        memset(buf, 0, sizeof(buf));
+                        memcpy(buf, src.bytes, sizeof(buf));
+                        interp_endian_conv(it, buf, src.ty);
+                        interp_endian_conv(it, buf, inst->ty);
                         uint64_t a = 0u;
-                        memcpy(&a, src.bytes, it->ptr_bytes);
+                        memcpy(&a, buf, it->ptr_bytes);
                         r0.ptr = pir_interp_int_to_ptr(it, a);
                     } else {
-                        memcpy(r0.bytes, src.bytes, sizeof(r0.bytes));
+                        uint8_t buf[32];
+                        memset(buf, 0, sizeof(buf));
+                        memcpy(buf, src.bytes, sizeof(buf));
+                        interp_endian_conv(it, buf, src.ty);
+                        interp_endian_conv(it, buf, inst->ty);
+                        memcpy(r0.bytes, buf, sizeof(r0.bytes));
                     }
                     break;
                 }

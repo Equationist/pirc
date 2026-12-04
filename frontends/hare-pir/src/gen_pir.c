@@ -1620,6 +1620,18 @@ gen_expr_cast_into(struct fn_ctx *fc, const struct expression *expr, const char 
 	abort();
 }
 
+static void
+ensure_ssa_val(struct fn_ctx *fc, struct pir_val v, enum pir_vkind k, char out[96])
+{
+	if (v.is_imm) {
+		new_tmp(fc, out);
+		pir_buf_printf(&fc->body, "    %s = const.%s %s\n",
+			out, pir_vkind_str(k), v.text);
+	} else {
+		snprintf(out, 96, "%s", v.text);
+	}
+}
+
 static struct pir_val
 gen_expr_cast(struct fn_ctx *fc, const struct expression *expr)
 {
@@ -1742,13 +1754,7 @@ gen_expr_cast(struct fn_ctx *fc, const struct expression *expr)
 			return v;
 		}
 		char src_ssa[96];
-		if (v.is_imm) {
-			new_tmp(fc, src_ssa);
-			pir_buf_printf(&fc->body, "    %s = const.%s %s\n",
-				src_ssa, pir_vkind_str(fk), v.text);
-		} else {
-			snprintf(src_ssa, sizeof(src_ssa), "%s", v.text);
-		}
+		ensure_ssa_val(fc, v, fk, src_ssa);
 		char tmp[96];
 		new_tmp(fc, tmp);
 		if (tk == PK_F64) {
@@ -1762,13 +1768,7 @@ gen_expr_cast(struct fn_ctx *fc, const struct expression *expr)
 	/* Float -> Int */
 	if (pir_vkind_is_float(fk) && pir_vkind_is_int(tk)) {
 		char src_ssa[96];
-		if (v.is_imm) {
-			new_tmp(fc, src_ssa);
-			pir_buf_printf(&fc->body, "    %s = const.%s %s\n",
-				src_ssa, pir_vkind_str(fk), v.text);
-		} else {
-			snprintf(src_ssa, sizeof(src_ssa), "%s", v.text);
-		}
+		ensure_ssa_val(fc, v, fk, src_ssa);
 		char tmp[96];
 		new_tmp(fc, tmp);
 		bool sgn = type_is_signed(NULL, to);
@@ -1780,13 +1780,7 @@ gen_expr_cast(struct fn_ctx *fc, const struct expression *expr)
 	/* Int -> Float */
 	if (pir_vkind_is_int(fk) && pir_vkind_is_float(tk)) {
 		char src_ssa[96];
-		if (v.is_imm) {
-			new_tmp(fc, src_ssa);
-			pir_buf_printf(&fc->body, "    %s = const.%s %s\n",
-				src_ssa, pir_vkind_str(fk), v.text);
-		} else {
-			snprintf(src_ssa, sizeof(src_ssa), "%s", v.text);
-		}
+		ensure_ssa_val(fc, v, fk, src_ssa);
 		char tmp[96];
 		new_tmp(fc, tmp);
 		bool sgn = type_is_signed(NULL, from);
@@ -2695,14 +2689,6 @@ gen_expr_switch_into(struct fn_ctx *fc, const struct expression *expr, const cha
 			emit_jmp(fc, lend);
 		}
 		free(case_lbls);
-
-		emit_label(fc, ldef);
-		if (def_case) {
-			gen_branch_into(fc, def_case->value, dst_ptr);
-			emit_jmp(fc, lend);
-		} else {
-			emit_fixed_abort(fc, expr->loc, ABORT_UNREACHABLE);
-		}
 	} else {
 		/* String or pointer switch: compare/branch chain */
 		for (const struct switch_case *c = expr->_switch.cases; c; c = c->next) {
@@ -2726,13 +2712,14 @@ gen_expr_switch_into(struct fn_ctx *fc, const struct expression *expr, const cha
 			emit_jmp(fc, lend);
 			emit_label(fc, lnext);
 		}
-		emit_label(fc, ldef);
-		if (def_case) {
-			gen_branch_into(fc, def_case->value, dst_ptr);
-			emit_jmp(fc, lend);
-		} else {
-			emit_fixed_abort(fc, expr->loc, ABORT_UNREACHABLE);
-		}
+	}
+
+	emit_label(fc, ldef);
+	if (def_case) {
+		gen_branch_into(fc, def_case->value, dst_ptr);
+		emit_jmp(fc, lend);
+	} else {
+		emit_fixed_abort(fc, expr->loc, ABORT_UNREACHABLE);
 	}
 
 	if (expr->result->storage != STORAGE_NEVER) {
@@ -3715,13 +3702,10 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 
 	bool first_p = true;
 	if (has_retbuf) {
-		pir_buf_puts(out, "%_retbuf: retbuf(");
-		if (hare_type_is_valist(res_ty)) {
-			pir_buf_puts(out, "va_list");
-		} else {
-			pir_buf_printf(out, "@%s", pir_type_intern_agg(&m->treg, res_ty));
-		}
-		pir_buf_putc(out, ')');
+		const char *ret_agg = hare_type_is_valist(res_ty)
+			? pir_type_intern_valist_ret(&m->treg)
+			: pir_type_intern_agg(&m->treg, res_ty);
+		pir_buf_printf(out, "%%_retbuf: retbuf(@%s)", ret_agg);
 		first_p = false;
 	}
 
@@ -3747,7 +3731,7 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 			bind_local(&fc, obj, obj->type, pname);
 		} else {
 			enum pir_vkind pk = hare_scalar_vkind(pt);
-			pir_buf_printf(out, "%s: %s%s", pname, pir_vkind_str(pk), hare_abi_ext_attr(pt));
+			pir_buf_printf(out, "%s: %s%s", pname, pir_vkind_str(pk), hare_abi_ext_attr(&m->treg, pt));
 			/* Spill scalar param to stack slot so it can be mutated or address-taken
 			 * (`pirc` mem2reg promotes un-address-taken params straight back to SSA). */
 			char slot[96];
@@ -3767,7 +3751,7 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 		pir_buf_puts(out, "void cc \"c\"");
 	} else {
 		pir_buf_printf(out, "%s cc \"c\"%s",
-			pir_vkind_str(hare_scalar_vkind(res_ty)), hare_abi_ext_attr(res_ty));
+			pir_vkind_str(hare_scalar_vkind(res_ty)), hare_abi_ext_attr(&m->treg, res_ty));
 	}
 	pir_buf_puts(out, " {\n");
 
@@ -3842,9 +3826,14 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 		pir_buf_printf(&m->data_buf, "@__htest_s_%d = data align 1 { ", tid);
 		pir_buf_quoted_bytes(&m->data_buf, tname, tlen);
 		pir_buf_puts(&m->data_buf, " }\n");
+		const char *test_sec = (m->opts && m->opts->target_triple &&
+			(strstr(m->opts->target_triple, "darwin") != NULL ||
+			 strstr(m->opts->target_triple, "macos") != NULL))
+			? "__DATA,__hare_tests"
+			: ".data.hare_test_array";
 		pir_buf_printf(&m->data_buf,
-			"@__htest_%d = global section \".data.hare_test_array\" align 8 { ptr @__htest_s_%d, i64 %zu, i64 %zu, ptr ",
-			tid, tid, tlen, tlen);
+			"@__htest_%d = global section \"%s\" align 8 { ptr @__htest_s_%d, i64 %zu, i64 %zu, ptr ",
+			tid, test_sec, tid, tlen, tlen);
 		pir_buf_sym(&m->data_buf, pir_name);
 		pir_buf_puts(&m->data_buf, " }\n");
 		free(tname);
@@ -3874,6 +3863,7 @@ gen_pir(const struct unit *unit,
 	m.itbl = itbl;
 	m.opts = opts;
 	pir_type_reg_init(&m.treg);
+	pir_type_reg_set_target(&m.treg, opts ? opts->target_triple : NULL);
 	pir_buf_init(&m.hdr_buf);
 	pir_buf_init(&m.ext_buf);
 	pir_buf_init(&m.data_buf);

@@ -265,7 +265,8 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
                            : (target->arch == PIR_ARCH_MSP430 ||
                               target->arch == PIR_ARCH_PIC18 ||
                               target->arch == PIR_ARCH_PIC16 ||
-                              target->arch == PIR_ARCH_I8051) ? 24u : 384u;
+                              target->arch == PIR_ARCH_I8051) ? 24u
+                           : (target->arch == PIR_ARCH_PPC64) ? 656u : 384u;
             uint32_t al_align = (target->arch == PIR_ARCH_AVR) ? 1u
                               : (target->arch == PIR_ARCH_MSP430 ||
                                  target->arch == PIR_ARCH_PIC18 ||

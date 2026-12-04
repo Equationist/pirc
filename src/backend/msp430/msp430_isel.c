@@ -1652,10 +1652,10 @@ static void emit_call_inst(MspISelCtx *c, const PirInst *inst) {
         if (aop->call_byval_size > 0u) {
             byval_sz[i] = aop->call_byval_size;
         }
-        if (cal_params && pi < cal_param_cnt && cal_params[pi].abi_group_words >= 4u) {
+        if (cal_params && pi < cal_param_cnt && cal_params[pi].abi_group_words >= 2u) {
             grp_words[i] = cal_params[pi].abi_group_words;
         }
-        if (aop->call_group_words >= 4u) {
+        if (aop->call_group_words >= 2u) {
             grp_words[i] = aop->call_group_words;
         }
         arg_vregs[i] = mat_op(c, aop, loc);
@@ -2908,7 +2908,7 @@ bool pir_msp430_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
 
     for (uint32_t i = 0u; i < np; ++i) {
         byval_sz[i] = fn->params[first_p + i].abi_byval_size;
-        if (fn->params[first_p + i].abi_group_words >= 4u) {
+        if (fn->params[first_p + i].abi_group_words >= 2u) {
             grp_words[i] = fn->params[first_p + i].abi_group_words;
         }
     }

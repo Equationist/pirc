@@ -97,8 +97,12 @@ __pir_t2_exit:
 	.type __pir_t2_trap, %function
 	.thumb_func
 __pir_t2_trap:
+	ldr r0, =__stack_top
+	mov sp, r0
 	movs r0, #132
 	b __pir_t2_exit
+	.p2align 2
+	.ltorg
 	.size __pir_t2_trap, .-__pir_t2_trap
 
 	.p2align 1
@@ -166,18 +170,18 @@ __pir_longjmp:
 	.thumb_func
 __aeabi_uldivmod:
 	@ RTABI32: (r0:r1 / r2:r3) -> quot in r0:r1, rem in r2:r3
+	@ Maintain 8-byte SP alignment across the C call (-8 push, -24 sub = -32B).
 	push {r4, lr}
-	sub sp, sp, #16
-	mov r4, sp
-	push {r4}
+	sub sp, sp, #24
+	add r4, sp, #8
+	str r4, [sp, #0]
 	@ Call __pir_t1_uldivmod_out(a_lo=r0, a_hi=r1, b_lo=r2, b_hi=r3, out=[sp])
 	bl __pir_t1_uldivmod_out
-	add sp, sp, #4
-	ldr r0, [sp, #0]
-	ldr r1, [sp, #4]
-	ldr r2, [sp, #8]
-	ldr r3, [sp, #12]
-	add sp, sp, #16
+	ldr r0, [sp, #8]
+	ldr r1, [sp, #12]
+	ldr r2, [sp, #16]
+	ldr r3, [sp, #20]
+	add sp, sp, #24
 	pop {r4, pc}
 	.size __aeabi_uldivmod, .-__aeabi_uldivmod
 
@@ -186,16 +190,16 @@ __aeabi_uldivmod:
 	.type __aeabi_ldivmod, %function
 	.thumb_func
 __aeabi_ldivmod:
+	@ Maintain 8-byte SP alignment across the C call (-8 push, -24 sub = -32B).
 	push {r4, lr}
-	sub sp, sp, #16
-	mov r4, sp
-	push {r4}
+	sub sp, sp, #24
+	add r4, sp, #8
+	str r4, [sp, #0]
 	bl __pir_t1_ldivmod_out
-	add sp, sp, #4
-	ldr r0, [sp, #0]
-	ldr r1, [sp, #4]
-	ldr r2, [sp, #8]
-	ldr r3, [sp, #12]
-	add sp, sp, #16
+	ldr r0, [sp, #8]
+	ldr r1, [sp, #12]
+	ldr r2, [sp, #16]
+	ldr r3, [sp, #20]
+	add sp, sp, #24
 	pop {r4, pc}
 	.size __aeabi_ldivmod, .-__aeabi_ldivmod

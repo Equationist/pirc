@@ -68,7 +68,7 @@ static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
             mop_preg_def(X64_RAX), mop_imm((int64_t)bytes)));
         MInst call = minst_make(MI_X64_CALL, 8u, loc);
         call.op_count = 1u;
-        call.ops[0]   = mop_sym(probe_mode == 1 ? "___chkstk_darwin" : win_chkstk_sym,
+        call.ops[0]   = mop_sym(probe_mode == 1 ? "__chkstk_darwin" : win_chkstk_sym,
                                 0, true, false, false);
         PIR_VEC_PUSH(out, call);
         PIR_VEC_PUSH(out, minst_make_2(MI_X64_SUB_RR, 8u, loc,

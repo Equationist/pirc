@@ -34,6 +34,25 @@ const char  *pir_asm_lbl_pfx(const PirTargetSpec *target);
 uint32_t     pir_asm_log2_align(uint32_t align);
 MCond        pir_asm_invert_cond(MCond c);
 
+static inline MCond pir_cond_swap(MCond c) {
+    switch (c) {
+        case MCOND_LT: return MCOND_GT;
+        case MCOND_LE: return MCOND_GE;
+        case MCOND_GT: return MCOND_LT;
+        case MCOND_GE: return MCOND_LE;
+        case MCOND_CC: return MCOND_HI;
+        case MCOND_LS: return MCOND_CS;
+        case MCOND_HI: return MCOND_CC;
+        case MCOND_CS: return MCOND_LS;
+        case MCOND_EQ: case MCOND_NE:
+        case MCOND_MI: case MCOND_PL:
+        case MCOND_VS: case MCOND_VC:
+        case MCOND_P:  case MCOND_NP:
+            return c;
+    }
+    return c;
+}
+
 /* Emit a properly escaped double-quoted C/gas string literal (including quotes). */
 void pir_asm_emit_escaped_cstr(FILE *out, const char *s);
 

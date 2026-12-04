@@ -13,6 +13,7 @@ void _pir_ppc64_exit(int code) __attribute__((noreturn));
 #define PIR_RT_PUTC(ch)          _pir_ppc64_putchar((int)(ch))
 #define PIR_RT_EXIT(code)        _pir_ppc64_exit((int)(code))
 #define PIR_RT_EXIT_NO_MASK      1
+#define PIR_RT_EXC_JB_BYTES      656u
 #define PIR_RT_UNWIND_EXIT_CODE  134
 #define PIR_RT_ABORT_EXIT_CODE   134
 

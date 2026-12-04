@@ -821,6 +821,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_ATOMIC_RMW: {
+            PirRmwOp rop = (PirRmwOp)ins->aux_id;
+            if (rop != PIR_RMW_ADD && rop != PIR_RMW_SUB && rop != PIR_RMW_AND &&
+                rop != PIR_RMW_OR  && rop != PIR_RMW_XOR && rop != PIR_RMW_XCHG) {
+                return false;
+            }
             uint32_t sz  = (ins->width == 1u) ? 0u : (ins->width == 2u) ? 1u
                          : (ins->width == 4u) ? 2u : 3u;
             uint32_t rsf = (ins->width > 4u) ? 1u : 0u;
@@ -832,7 +837,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             bool rel = (ord == PIR_ORDER_RELEASE || ord == PIR_ORDER_ACQ_REL || ord == PIR_ORDER_SEQ_CST);
             /* loop: ld(a)xr r0, [r1] */
             emit32(ctx, (sz << 30u) | 0x085F7C00u | (acq ? (1u << 15u) : 0u) | (r1 << 5u) | r0);
-            switch ((PirRmwOp)ins->aux_id) {
+            switch (rop) {
                 case PIR_RMW_ADD:  enc_addsub_reg(ctx, rsf, false, false, 16u, r0, r2, 0u, 0u); break;
                 case PIR_RMW_SUB:  enc_addsub_reg(ctx, rsf, true,  false, 16u, r0, r2, 0u, 0u); break;
                 case PIR_RMW_AND:  emit32(ctx, (rsf << 31u) | 0x0A000000u | (r2 << 16u) | (r0 << 5u) | 16u); break;
@@ -840,7 +845,8 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_XOR:  emit32(ctx, (rsf << 31u) | 0x4A000000u | (r2 << 16u) | (r0 << 5u) | 16u); break;
                 case PIR_RMW_XCHG: enc_mov_rr(ctx, rsf, 16u, r2, false, false); break;
                 case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U:
+                    return false;
             }
             /* st(l)xr w17, r16, [r1] */
             emit32(ctx, (sz << 30u) | 0x08007C00u | (17u << 16u) | (rel ? (1u << 15u) : 0u)
@@ -1143,6 +1149,45 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit32(ctx, 0x0E31B800u | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
             return true;
 
+        case MI_VEC_CVT: {
+            uint32_t rd = fp_num(ins->ops[0].u.preg);
+            uint32_t rn = fp_num(ins->ops[1].u.preg);
+            uint32_t base = 0u;
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_SEXT_B2H:    base = 0x0F08A400u; break; /* sxtl  vD.8h, vN.8b */
+                case PIR_VCVT_SEXT_H2W:    base = 0x0F10A400u; break; /* sxtl  vD.4s, vN.4h */
+                case PIR_VCVT_SEXT_W2D:    base = 0x0F20A400u; break; /* sxtl  vD.2d, vN.2s */
+                case PIR_VCVT_ZEXT_B2H:    base = 0x2F08A400u; break; /* uxtl  vD.8h, vN.8b */
+                case PIR_VCVT_ZEXT_H2W:    base = 0x2F10A400u; break; /* uxtl  vD.4s, vN.4h */
+                case PIR_VCVT_ZEXT_W2D:    base = 0x2F20A400u; break; /* uxtl  vD.2d, vN.2s */
+                case PIR_VCVT_TRUNC_H2B:   base = 0x0E212800u; break; /* xtn   vD.8b, vN.8h */
+                case PIR_VCVT_TRUNC_W2H:   base = 0x0E612800u; break; /* xtn   vD.4h, vN.4s */
+                case PIR_VCVT_TRUNC_D2W:   base = 0x0EA12800u; break; /* xtn   vD.2s, vN.2d */
+                case PIR_VCVT_FPEXT_S2D:   base = 0x0E617800u; break; /* fcvtl vD.2d, vN.2s */
+                case PIR_VCVT_FPTRUNC_D2S: base = 0x0E616800u; break; /* fcvtn vD.2s, vN.2d */
+                case PIR_VCVT_NONE:
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    return false;
+            }
+            if (base == 0u) return false;
+            emit32(ctx, base | (rn << 5u) | rd);
+            return true;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            uint32_t q    = (ins->width == 8u) ? 0u : 1u;
+            uint32_t imm4 = (uint32_t)ins->aux_width & (q ? 0xFu : 0x7u);
+            uint32_t rd   = fp_num(ins->ops[0].u.preg);
+            uint32_t rn   = fp_num(ins->ops[1].u.preg);
+            uint32_t rm   = fp_num(ins->ops[2].u.preg);
+            /* EXT Vd.<8B|16B>, Vn.<8B|16B>, Vm.<8B|16B>, #imm */
+            emit32(ctx, 0x2E000000u | (q << 30u) | (rm << 16u) | (imm4 << 11u) | (rn << 5u) | rd);
+            return true;
+        }
+
         /* ---- Control Flow ---- */
 
         case MI_A64_B:
@@ -1160,6 +1205,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_A64_BL: {
+            if (ins->aux_id > 0u) return false; /* Unwind landing-pad LSDA requires asm path */
             uint64_t pos = a64_pos(ctx);
             uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
             emit32(ctx, 0x94000000u);
@@ -1168,6 +1214,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_BLR:
+            if (ins->aux_id > 0u) return false; /* Unwind landing-pad LSDA requires asm path */
             emit32(ctx, 0xD63F0000u | (gp_num(ins->ops[0].u.preg) << 5u));
             return true;
 

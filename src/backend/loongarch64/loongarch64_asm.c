@@ -14,6 +14,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/loongarch64/loongarch64_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -71,18 +72,6 @@ static const char *vr_name(MPReg r) {
         "$vr31", "$vr31", "$vr31", "$vr31", "$vr16", "$vr17", "$vr18", "$vr19"
     };
     return N[rv32_reg_num(r) & 31u];
-}
-
-static char la64_vec_isuf(MVecArr arr) {
-    uint8_t eb = pir_isel_vec_arr_elem_bytes(arr);
-    if (eb == 1u) return 'b';
-    if (eb == 2u) return 'h';
-    if (eb == 8u) return 'd';
-    return 'w';
-}
-
-static char la64_vec_fsuf(MVecArr arr) {
-    return (pir_isel_vec_arr_elem_bytes(arr) == 8u) ? 'd' : 's';
 }
 
 static uint32_t redir_blk(const La64AsmCtx *ctx, uint32_t b) {
@@ -767,10 +756,27 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *vb = vr_name(ins->ops[2].u.preg);
             int64_t lo = ins->ops[3].u.imm;
             int64_t hi = ins->ops[4].u.imm;
-            fprintf(out, "\tli.d $t7, %" PRId64 "\n", lo);
-            fprintf(out, "\tvinsgr2vr.d $vr20, $t7, 0\n");
-            fprintf(out, "\tli.d $t7, %" PRId64 "\n", hi);
-            fprintf(out, "\tvinsgr2vr.d $vr20, $t7, 1\n");
+            if (lo == hi) {
+                if (lo == 0) {
+                    fprintf(out, "\tvxor.v $vr20, $vr20, $vr20\n");
+                } else {
+                    fprintf(out, "\tli.d $t7, %" PRId64 "\n", lo);
+                    fprintf(out, "\tvreplgr2vr.d $vr20, $t7\n");
+                }
+            } else {
+                if (lo == 0) {
+                    fprintf(out, "\tvinsgr2vr.d $vr20, $zero, 0\n");
+                } else {
+                    fprintf(out, "\tli.d $t7, %" PRId64 "\n", lo);
+                    fprintf(out, "\tvinsgr2vr.d $vr20, $t7, 0\n");
+                }
+                if (hi == 0) {
+                    fprintf(out, "\tvinsgr2vr.d $vr20, $zero, 1\n");
+                } else {
+                    fprintf(out, "\tli.d $t7, %" PRId64 "\n", hi);
+                    fprintf(out, "\tvinsgr2vr.d $vr20, $t7, 1\n");
+                }
+            }
             /* vshuf.b vd, vj(16..31=vb), vk(0..15=va), va(mask) */
             fprintf(out, "\tvshuf.b %s, %s, %s, $vr20\n", vd, vb, va);
             return;
@@ -810,29 +816,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_CMP: {
+            static const char *const MN[5] = { "vseq", "vslt", "vsle", "vslt", "vsle" };
+            static const char *const US[5] = { "", "", "", "u", "u" };
             const char *vd = vr_name(ins->ops[0].u.preg);
             const char *va = vr_name(ins->ops[1].u.preg);
             const char *vb = vr_name(ins->ops[2].u.preg);
-            MCond cc = ins->ops[3].u.cond;
-            char suf = la64_vec_isuf(ins->arr);
-            const char *mn = "vseq";
-            const char *us = "";
             bool swap = false, invert = false;
-            switch ((unsigned)cc) {
-                case MCOND_EQ: mn = "vseq"; break;
-                case MCOND_NE: mn = "vseq"; invert = true; break;
-                case MCOND_LT: mn = "vslt"; break;
-                case MCOND_LE: mn = "vsle"; break;
-                case MCOND_GT: mn = "vslt"; swap = true; break;
-                case MCOND_GE: mn = "vsle"; swap = true; break;
-                case MCOND_CC: mn = "vslt"; us = "u"; break;
-                case MCOND_LS: mn = "vsle"; us = "u"; break;
-                case MCOND_HI: mn = "vslt"; us = "u"; swap = true; break;
-                case MCOND_CS: mn = "vsle"; us = "u"; swap = true; break;
-                default: break;
-            }
-            fprintf(out, "\t%s.%c%s %s, %s, %s\n", mn, suf, us, vd,
-                    swap ? vb : va, swap ? va : vb);
+            La64VecIcmpKind k = la64_vec_icmp_info(ins->ops[3].u.cond, &swap, &invert);
+            fprintf(out, "\t%s.%c%s %s, %s, %s\n", MN[k], la64_vec_isuf(ins->arr), US[k],
+                    vd, swap ? vb : va, swap ? va : vb);
             if (invert) {
                 fprintf(out, "\tvnor.v %s, %s, %s\n", vd, vd, vd);
             }
@@ -884,19 +876,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *vd = vr_name(ins->ops[0].u.preg);
             const char *va = vr_name(ins->ops[1].u.preg);
             const char *vb = vr_name(ins->ops[2].u.preg);
-            MCond cc = ins->ops[3].u.cond;
-            bool unord = (ins->aux_id != 0u);
             bool swap = false;
             const char *cm = "ceq";
-            switch ((unsigned)cc) {
-                case MCOND_EQ: cm = unord ? "cueq" : "ceq"; break;
-                case MCOND_NE: cm = unord ? "cune" : "cne"; break;
-                case MCOND_LT: cm = unord ? "cult" : "clt"; break;
-                case MCOND_LE: cm = unord ? "cule" : "cle"; break;
-                case MCOND_GT: cm = unord ? "cult" : "clt"; swap = true; break;
-                case MCOND_GE: cm = unord ? "cule" : "cle"; swap = true; break;
-                default: break;
-            }
+            la64_vec_fcmp_info(ins->ops[3].u.cond, ins->aux_id != 0u, &swap, NULL, &cm);
             fprintf(out, "\tvfcmp.%s.%c %s, %s, %s\n", cm, la64_vec_fsuf(ins->arr),
                     vd, swap ? vb : va, swap ? va : vb);
             return;
@@ -957,54 +939,6 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static uint32_t la64_max_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return 0u;
-        case MI_RV32_ATOMIC_RMW:
-        case MI_RV32_ATOMIC_CAS:
-        case MI_RV32_FCVT_WU_F:
-            return 32u;
-        case MI_RV32_SWITCH_TBL:
-        case MI_VEC_SHUFFLE:
-            return 12u;
-        case MI_RV32_FCVT_F_WU:
-            return 10u;
-        case MI_VEC_LD:
-        case MI_VEC_ST:
-            return 6u;
-        case MI_VEC_INSERT:
-            return 3u;
-        case MI_RV32_SYM_ADDR: {
-            int64_t off = ins->ops[1].u.sym.offset;
-            if (off == 0) return 2u;
-            if (off >= -2048 && off <= 2047) return 3u;
-            return 7u;
-        }
-        case MI_RV32_ANDI:
-        case MI_RV32_ORI:
-        case MI_RV32_XORI: {
-            int64_t imm = ins->ops[2].u.imm;
-            return (imm >= 0 && imm <= 4095) ? 1u : 5u;
-        }
-        case MI_RV32_LI:
-            return 4u;
-        case MI_RV32_TLS_ADDR:
-            return 3u;
-        case MI_RV32_FEQ:
-        case MI_RV32_FLT:
-        case MI_RV32_FLE:
-        case MI_RV32_FCVT_F_W:
-        case MI_RV32_FCVT_W_F:
-        case MI_RV32_BCC:
-        case MI_VEC_CMP:
-        case MI_VEC_FROM_GP:
-            return 2u;
-        default:
-            return 1u;
-    }
-}
-
 static bool la64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     La64AsmCtx *ctx = (La64AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -1017,7 +951,7 @@ static bool la64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
             total_words += la64_max_inst_words(&blk->insts.data[j]);
         }
     }
-    ctx->need_branch_relax = (total_words > 20000u);
+    ctx->need_branch_relax = (total_words > LA64_BRANCH_RELAX_THRESHOLD);
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;

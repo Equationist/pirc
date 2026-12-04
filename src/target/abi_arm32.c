@@ -36,7 +36,7 @@ static bool arm32_detect_hfa(const PirModule *mod, const PirTargetSpec *target,
                              PirType agg_ty, PirType *out_base, uint32_t *out_cnt) {
     if (!target->caps.has_hw_fp) return false;
     PirAbiHfaInfo hfa;
-    if (!pir_abi_walk_hfa(mod, target, agg_ty, 4u, false, true, false, &hfa)) return false;
+    if (!pir_abi_walk_hfa(mod, target, agg_ty, 4u, 0u, true, false, &hfa)) return false;
     *out_base = hfa.base_ty;
     *out_cnt  = hfa.count;
     return true;

@@ -110,10 +110,11 @@ static uint32_t i386_gp_write_mask(const MInst *ins) {
     return m;
 }
 
-static bool i386_reg_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos, MPReg r) {
+static bool i386_reg_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos,
+                                       MPReg r, bool edi_promoted) {
     if (x64_is_fp_preg(r)) return false;
     uint32_t bit = 1u << (x64_reg_num(r) & 7u);
-    bool is_scr = (r == I386_SCRATCH_GP0 || r == I386_SCRATCH_GP1);
+    bool is_scr = (r == I386_SCRATCH_GP0) || (!edi_promoted && r == I386_SCRATCH_GP1);
     for (uint32_t k = pos + 1u; k < len; ++k) {
         if (insts[k].op == MI_NOP) continue;
         if (i386_gp_read_mask(&insts[k]) & bit) return false;
@@ -289,7 +290,7 @@ static bool i386_is_comm_alu_rr(MOpcode op) {
            op == MI_X64_OR_RR  || op == MI_X64_XOR_RR || op == MI_X64_IMUL_RR;
 }
 
-static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr) {
+static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr, bool edi_promoted) {
     MInst *insts = blk->insts.data;
     uint32_t len = blk->insts.len;
     if (len == 0u) return;
@@ -311,7 +312,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
             MPReg scr = l2->ops[0].u.preg;
             if (m1->ops[0].u.preg == r1 && r1 != r2 && scr != r1 && scr != r2 &&
                 a3->ops[0].u.preg == r1 && a3->ops[1].u.preg == scr &&
-                i386_reg_dead_after_in_blk(insts, len, j + 3u, scr)) {
+                i386_reg_dead_after_in_blk(insts, len, j + 3u, scr, edi_promoted)) {
                 m1->op = MI_NOP; m1->op_count = 0u;
                 l2->op = MI_NOP; l2->op_count = 0u;
                 a3->ops[1].u.preg = r2;
@@ -331,7 +332,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
             MPReg r2  = m1->ops[1].u.preg;
             if (m1->ops[0].u.preg == r1 && scr != r1 && scr != r2 && r1 != r2 &&
                 a2->ops[0].u.preg == r1 && a2->ops[1].u.preg == scr &&
-                i386_reg_dead_after_in_blk(insts, len, j + 2u, scr)) {
+                i386_reg_dead_after_in_blk(insts, len, j + 2u, scr, edi_promoted)) {
                 m0->op = MI_NOP; m0->op_count = 0u;
                 m1->op = MI_NOP; m1->op_count = 0u;
                 a2->ops[1].u.preg = r2;
@@ -351,7 +352,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
             if (scr != reg && m1->op_count >= 1u &&
                 m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == scr &&
                 m2->ops[0].u.preg == reg && m2->ops[1].u.preg == scr &&
-                i386_reg_dead_after_in_blk(insts, len, j + 2u, scr)) {
+                i386_reg_dead_after_in_blk(insts, len, j + 2u, scr, edi_promoted)) {
                 /* Safe if m1's second operand (if any) is not scr (or if it is, becomes reg too). */
                 for (uint8_t k = 0u; k < m1->op_count; ++k) {
                     if (m1->ops[k].kind == MOP_PREG && m1->ops[k].u.preg == scr) {
@@ -385,7 +386,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
         if (ins->op == MI_X64_MOV_RR && nx->op == MI_X64_MOV_MR && nx->width == 4u &&
             nx->ops[0].u.preg == ins->ops[0].u.preg &&
             nx->ops[1].u.preg != ins->ops[0].u.preg &&
-            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg)) {
+            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg, edi_promoted)) {
             nx->ops[0].u.preg = ins->ops[1].u.preg;
             ins->op = MI_NOP; ins->op_count = 0u;
             continue;
@@ -395,7 +396,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
             nx->op == MI_X64_MOV_MR && nx->width == 4u &&
             nx->ops[0].u.preg == ins->ops[0].u.preg &&
             nx->ops[1].u.preg != ins->ops[0].u.preg &&
-            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg)) {
+            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg, edi_promoted)) {
             *nx = minst_make_3(MI_X64_MOV_MI, 4u, nx->loc_idx,
                 mop_imm(ins->ops[1].u.imm), nx->ops[1], nx->ops[2]);
             ins->op = MI_NOP; ins->op_count = 0u;
@@ -404,7 +405,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
         /* mov scr, src; mov dst, scr -> mov dst, src (when scr dead after). */
         if (ins->op == MI_X64_MOV_RR && nx->op == MI_X64_MOV_RR &&
             nx->ops[1].u.preg == ins->ops[0].u.preg &&
-            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg)) {
+            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg, edi_promoted)) {
             nx->ops[1].u.preg = ins->ops[1].u.preg;
             ins->op = MI_NOP; ins->op_count = 0u;
             if (nx->ops[0].u.preg == nx->ops[1].u.preg) { nx->op = MI_NOP; nx->op_count = 0u; }
@@ -413,7 +414,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
         /* mov scr, [base+off]; mov dst, scr -> mov dst, [base+off] (when scr dead after). */
         if (ins->op == MI_X64_MOV_RM && nx->op == MI_X64_MOV_RR &&
             nx->ops[1].u.preg == ins->ops[0].u.preg &&
-            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg)) {
+            i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg, edi_promoted)) {
             ins->ops[0].u.preg = nx->ops[0].u.preg;
             nx->op = MI_NOP; nx->op_count = 0u;
             continue;
@@ -615,8 +616,8 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
             if (a->op == MI_LOAD_SLOT && c->op == MI_STORE_SLOT &&
                 a->ops[0].kind == MOP_PREG && a->ops[0].u.preg == X64_RDI &&
                 c->ops[0].kind == MOP_PREG && c->ops[0].u.preg == X64_RDI &&
-                i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j + 1u, X64_RDI) &&
-                i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j + 1u, X64_RSI)) {
+                i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j + 1u, X64_RDI, false) &&
+                i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j + 1u, X64_RSI, false)) {
                 a->ops[0].u.preg = X64_RSI;
                 c->ops[0].u.preg = X64_RSI;
                 j++;
@@ -655,6 +656,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
     bool omit_fp = (!mf->has_calls && !mf->has_alloca_dyn && !mf->is_variadic && max_slot_al <= 4u);
 
     /* 1b. Spill-slot promotion to free ebp (when omit_fp) & unused edi, plus read-only inarg remapping! */
+    bool edi_promoted = false;
     uint32_t ns = mf->slots.len;
     uint32_t nb = mf->blocks.len;
     uint8_t *slot_used = ns ? (uint8_t *)calloc(ns, sizeof(uint8_t)) : NULL;
@@ -737,6 +739,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (best == UINT32_MAX) break;
             promo[best] = cands[ci];
+            if (cands[ci] == X64_RDI) edi_promoted = true;
             s_is_inarg[best] = 0u;
             cs_mask |= (1u << x64_reg_num(cands[ci]));
         }
@@ -757,7 +760,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                         ins->op = MI_NOP; ins->op_count = 0u;
                         if (j > 0u && blk->insts.data[j - 1u].op == MI_LOAD_INARG &&
                             blk->insts.data[j - 1u].ops[0].u.preg == sr &&
-                            i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j, sr)) {
+                            i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j, sr, edi_promoted)) {
                             blk->insts.data[j - 1u].op = MI_NOP;
                             blk->insts.data[j - 1u].op_count = 0u;
                         }
@@ -1012,9 +1015,9 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
-        i386_peephole_block(blk, base_reg, has_frame_addr);
+        i386_peephole_block(blk, base_reg, has_frame_addr, edi_promoted);
         i386_bypass_temp_spills(blk, base_reg, has_frame_addr);
-        i386_peephole_block(blk, base_reg, has_frame_addr);
+        i386_peephole_block(blk, base_reg, has_frame_addr, edi_promoted);
     }
 
     /* 4. Whole-function dead spill-slot store elimination!
@@ -1067,7 +1070,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                     if (blk->insts.data[j].op != MI_NOP) blk->insts.data[w++] = blk->insts.data[j];
                 }
                 blk->insts.len = w;
-                i386_peephole_block(blk, base_reg, has_frame_addr);
+                i386_peephole_block(blk, base_reg, has_frame_addr, edi_promoted);
             }
         }
         free(off_is_spill);

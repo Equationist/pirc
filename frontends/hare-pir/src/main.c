@@ -296,6 +296,21 @@ append_file_skip_target(FILE *dst, const char *src_path)
 	return true;
 }
 
+static void
+append_macos_arch_flags(const struct pir_target_info *tinfo, char **argv, int *ac)
+{
+	if (strcmp(tinfo->os, "macos") != 0) {
+		return;
+	}
+	if (strcmp(tinfo->arch, "x86_64") == 0) {
+		argv[(*ac)++] = "-arch";
+		argv[(*ac)++] = "x86_64";
+	} else if (strcmp(tinfo->arch, "aarch64") == 0) {
+		argv[(*ac)++] = "-arch";
+		argv[(*ac)++] = "arm64";
+	}
+}
+
 static bool
 ensure_rt_object(const char *frontend_dir, const struct pir_target_info *tinfo,
                  char *out_obj, size_t out_sz)
@@ -336,15 +351,7 @@ ensure_rt_object(const char *frontend_dir, const struct pir_target_info *tinfo,
 	argv[ac++] = "-std=c99";
 	argv[ac++] = "-O2";
 	argv[ac++] = "-c";
-	if (strcmp(tinfo->os, "macos") == 0) {
-		if (strcmp(tinfo->arch, "x86_64") == 0) {
-			argv[ac++] = "-arch";
-			argv[ac++] = "x86_64";
-		} else if (strcmp(tinfo->arch, "aarch64") == 0) {
-			argv[ac++] = "-arch";
-			argv[ac++] = "arm64";
-		}
-	}
+	append_macos_arch_flags(tinfo, argv, &ac);
 	argv[ac++] = rt_src;
 	argv[ac++] = "-o";
 	argv[ac++] = out_obj;
@@ -719,15 +726,7 @@ main(int argc, char *argv[])
 	char **largv = calloc(nlink_objs + nlink_libs + 16, sizeof(char *));
 	int lac = 0;
 	largv[lac++] = (char *)cc;
-	if (strcmp(tinfo.os, "macos") == 0) {
-		if (strcmp(tinfo.arch, "x86_64") == 0) {
-			largv[lac++] = "-arch";
-			largv[lac++] = "x86_64";
-		} else if (strcmp(tinfo.arch, "aarch64") == 0) {
-			largv[lac++] = "-arch";
-			largv[lac++] = "arm64";
-		}
-	}
+	append_macos_arch_flags(&tinfo, largv, &lac);
 	largv[lac++] = tmp_obj;
 	if (!no_rt && rt_obj[0]) {
 		largv[lac++] = rt_obj;

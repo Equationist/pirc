@@ -263,6 +263,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         out->caps.max_ret_regs = 4u;
     } else if (out->arch == PIR_ARCH_X86_64 ||
                out->arch == PIR_ARCH_RV64 ||
+               out->arch == PIR_ARCH_LOONGARCH64 ||
                out->arch == PIR_ARCH_RV32) {
         out->caps.max_ret_regs = 2u;
     } else {
@@ -273,7 +274,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
                                   (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_PPC64 ||
-                                   out->arch == PIR_ARCH_RV64  || out->arch == PIR_ARCH_RV32 ||
+                                   out->arch == PIR_ARCH_RV64  || out->arch == PIR_ARCH_LOONGARCH64 ||
+                                   out->arch == PIR_ARCH_RV32  ||
                                    out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_MIPS32 ||
                                    out->arch == PIR_ARCH_S390X || out->arch == PIR_ARCH_SPARC64 ||
                                    out->arch == PIR_ARCH_M68K  ||
@@ -296,7 +298,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->abi_supports_sret_rax =
         (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
          out->arch == PIR_ARCH_MIPS32 || out->arch == PIR_ARCH_MIPS64);
-    if (out->arch == PIR_ARCH_PPC64) {
+    if (out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_SPARC64) {
         out->abi_max_multi_ret_regs = 8u;
     } else if (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
                out->arch == PIR_ARCH_RV32 || out->arch == PIR_ARCH_RV64 ||
@@ -899,15 +901,16 @@ void pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
     if (max_bits == 0u) {
         uint32_t lanes = pir_vec_lanes(vt);
         PirScalarType elem = pir_vec_elem_scalar(vt);
-        if (pir_scalar_is_float(elem)) {
+        if (target->caps.has_hw_fp &&
+            (elem == PIR_SCALAR_F32 || elem == PIR_SCALAR_F64)) {
             *out_fp = lanes;
         } else {
             *out_gp = lanes;
         }
     } else if (target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
                target->arch == PIR_ARCH_MIPS64) {
-        /* LP64D (RV64/LoongArch64) & N64 (MIPS64): <=128-bit vectors pass in 1 or 2 GP regs. */
-        *out_gp = (bits > 64u) ? 2u : 1u;
+        /* LP64D (RV64/LoongArch64) & N64 (MIPS64): vectors pass in GP 64-bit chunks. */
+        *out_gp = (uint32_t)((bits + 63u) / 64u);
     } else if (bits <= max_bits) {
         *out_fp = 1u;
     } else {
@@ -915,139 +918,89 @@ void pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
     }
 }
 
+typedef bool (*PirAbiParamFn)(const PirModule *mod, const PirTargetSpec *target,
+                              const PirParamDecl *pd, PirAbiRegState *st,
+                              PirAbiArgInfo *out);
+typedef bool (*PirAbiRetbufFn)(const PirModule *mod, const PirTargetSpec *target,
+                               PirType agg_ty, PirAbiArgInfo *out);
+
+typedef struct {
+    PirAbiParamFn  param;
+    PirAbiRetbufFn retbuf;
+} PirAbiOps;
+
+static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
+    if (!target) return false;
+    switch (target->arch) {
+        case PIR_ARCH_X86_64:
+            if (target->os == PIR_OS_WINDOWS) {
+                ops->param  = pir_abi_win64_param;
+                ops->retbuf = pir_abi_win64_retbuf;
+            } else {
+                ops->param  = pir_abi_sysv_x64_param;
+                ops->retbuf = pir_abi_sysv_x64_retbuf;
+            }
+            return true;
+        case PIR_ARCH_ARM64:       ops->param = pir_abi_aapcs64_param; ops->retbuf = pir_abi_aapcs64_retbuf; return true;
+        case PIR_ARCH_RV32:        ops->param = pir_abi_rv32_param;    ops->retbuf = pir_abi_rv32_retbuf;    return true;
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64: ops->param = pir_abi_rv64_param;    ops->retbuf = pir_abi_rv64_retbuf;    return true;
+        case PIR_ARCH_PPC32:       ops->param = pir_abi_ppc32_param;   ops->retbuf = pir_abi_ppc32_retbuf;   return true;
+        case PIR_ARCH_PPC64:       ops->param = pir_abi_ppc64_param;   ops->retbuf = pir_abi_ppc64_retbuf;   return true;
+        case PIR_ARCH_AVR:         ops->param = pir_abi_avr_param;     ops->retbuf = pir_abi_avr_retbuf;     return true;
+        case PIR_ARCH_MSP430:      ops->param = pir_abi_msp430_param;  ops->retbuf = pir_abi_msp430_retbuf;  return true;
+        case PIR_ARCH_M68K:        ops->param = pir_abi_m68k_param;    ops->retbuf = pir_abi_m68k_retbuf;    return true;
+        case PIR_ARCH_SPARC32:     ops->param = pir_abi_sparc32_param; ops->retbuf = pir_abi_sparc32_retbuf; return true;
+        case PIR_ARCH_SPARC64:     ops->param = pir_abi_sparc64_param; ops->retbuf = pir_abi_sparc64_retbuf; return true;
+        case PIR_ARCH_MIPS32:      ops->param = pir_abi_mips32_param;  ops->retbuf = pir_abi_mips32_retbuf;  return true;
+        case PIR_ARCH_MIPS64:      ops->param = pir_abi_mips64_param;  ops->retbuf = pir_abi_mips64_retbuf;  return true;
+        case PIR_ARCH_S390X:       ops->param = pir_abi_s390x_param;   ops->retbuf = pir_abi_s390x_retbuf;   return true;
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_ARM32:       ops->param = pir_abi_arm32_param;   ops->retbuf = pir_abi_arm32_retbuf;   return true;
+        case PIR_ARCH_I386:        ops->param = pir_abi_i386_param;    ops->retbuf = pir_abi_i386_retbuf;    return true;
+        case PIR_ARCH_XTENSA:      ops->param = pir_abi_xtensa_param;  ops->retbuf = pir_abi_xtensa_retbuf;  return true;
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:       ops->param = pir_abi_pic_param;     ops->retbuf = pir_abi_pic_retbuf;     return true;
+        case PIR_ARCH_I8051:       ops->param = pir_abi_i8051_param;   ops->retbuf = pir_abi_i8051_retbuf;   return true;
+        case PIR_ARCH_CUSTOM:
+        case PIR_ARCH_UNKNOWN:
+            return false;
+    }
+    return false;
+}
+
 bool pir_abi_classify_param(const PirModule *mod, const PirTargetSpec *target,
                             const PirParamDecl *pd, PirAbiRegState *st,
                             PirAbiArgInfo *out) {
     if (out) memset(out, 0, sizeof(*out));
-    if (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) {
-        return pir_abi_win64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_X86_64) {
-        return pir_abi_sysv_x64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_ARM64) {
-        return pir_abi_aapcs64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_RV32) {
-        return pir_abi_rv32_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64) {
-        return pir_abi_rv64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_PPC32) {
-        return pir_abi_ppc32_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_PPC64) {
-        return pir_abi_ppc64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_AVR) {
-        return pir_abi_avr_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_MSP430) {
-        return pir_abi_msp430_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_M68K) {
-        return pir_abi_m68k_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_SPARC32) {
-        return pir_abi_sparc32_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_SPARC64) {
-        return pir_abi_sparc64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_MIPS32) {
-        return pir_abi_mips32_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_MIPS64) {
-        return pir_abi_mips64_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_S390X) {
-        return pir_abi_s390x_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-        target->arch == PIR_ARCH_ARM32) {
-        return pir_abi_arm32_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_I386) {
-        return pir_abi_i386_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_XTENSA) {
-        return pir_abi_xtensa_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16) {
-        return pir_abi_pic_param(mod, target, pd, st, out);
-    }
-    if (target->arch == PIR_ARCH_I8051) {
-        return pir_abi_i8051_param(mod, target, pd, st, out);
-    }
-    return false;
+    PirAbiOps ops;
+    if (!pir_abi_lookup_ops(target, &ops)) return false;
+    return ops.param(mod, target, pd, st, out);
 }
 
 bool pir_abi_classify_retbuf(const PirModule *mod, const PirTargetSpec *target,
                              PirType agg_ty, PirAbiArgInfo *out) {
     if (out) memset(out, 0, sizeof(*out));
-    if (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) {
-        return pir_abi_win64_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_X86_64) {
-        return pir_abi_sysv_x64_retbuf(mod, target, agg_ty, out);
-    }
+    PirAbiOps ops;
+    if (!pir_abi_lookup_ops(target, &ops)) return false;
+    return ops.retbuf(mod, target, agg_ty, out);
+}
+
+void pir_abi_set_hidden_sret_cabi(const PirTargetSpec *target, uint64_t size,
+                                  uint32_t align, PirCabiRetInfo *out) {
+    memset(out, 0, sizeof(*out));
+    if (!target) return;
     if (target->arch == PIR_ARCH_ARM64) {
-        return pir_abi_aapcs64_retbuf(mod, target, agg_ty, out);
+        out->kind = PIR_CABI_RET_SRET_X8;
+    } else if (target->arch == PIR_ARCH_SPARC32) {
+        out->kind      = PIR_CABI_RET_SRET_X8; /* SPARC32: [%sp+64] + unimp <size> + jmp %i7+12 */
+        out->agg_size  = size;
+        out->agg_align = align;
+    } else if (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_I386 ||
+               target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64) {
+        out->kind = PIR_CABI_RET_SRET_RAX;
     }
-    if (target->arch == PIR_ARCH_RV32) {
-        return pir_abi_rv32_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64) {
-        return pir_abi_rv64_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_PPC32) {
-        return pir_abi_ppc32_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_PPC64) {
-        return pir_abi_ppc64_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_AVR) {
-        return pir_abi_avr_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_MSP430) {
-        return pir_abi_msp430_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_M68K) {
-        return pir_abi_m68k_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_SPARC32) {
-        return pir_abi_sparc32_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_SPARC64) {
-        return pir_abi_sparc64_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_MIPS32) {
-        return pir_abi_mips32_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_MIPS64) {
-        return pir_abi_mips64_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_S390X) {
-        return pir_abi_s390x_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-        target->arch == PIR_ARCH_ARM32) {
-        return pir_abi_arm32_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_I386) {
-        return pir_abi_i386_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_XTENSA) {
-        return pir_abi_xtensa_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16) {
-        return pir_abi_pic_retbuf(mod, target, agg_ty, out);
-    }
-    if (target->arch == PIR_ARCH_I8051) {
-        return pir_abi_i8051_retbuf(mod, target, agg_ty, out);
-    }
-    return false;
 }
 
 uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
@@ -1122,7 +1075,7 @@ uint64_t pir_abi_align_up(uint64_t v, uint32_t al) {
 
 typedef struct {
     uint32_t max_elems;
-    bool     allow_vec;
+    uint16_t min_vec_bits;
     bool     allow_union;
     bool     reject_packed;
 } HfaCfg;
@@ -1140,16 +1093,16 @@ static bool hfa_is_leaf(const PirTargetSpec *target, const HfaCfg *cfg, PirType 
     if (ty.kind == PIR_TYPE_SCALAR) {
         return ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64;
     }
-    if (cfg->allow_vec && ty.kind == PIR_TYPE_VECTOR) {
+    if (cfg->min_vec_bits > 0u && ty.kind == PIR_TYPE_VECTOR) {
         uint16_t b = pir_vec_bits(ty.u.vec);
-        return (b == 64u || b == 128u) && b <= target->caps.max_simd_bits;
+        return (b == 64u || b == 128u) && b >= cfg->min_vec_bits && b <= target->caps.max_simd_bits;
     }
     return false;
 }
 
 static bool hfa_leaf_compat(const HfaCfg *cfg, PirType a, PirType b) {
     if (pir_type_eq(a, b)) return true;
-    if (cfg->allow_vec && a.kind == PIR_TYPE_VECTOR && b.kind == PIR_TYPE_VECTOR) {
+    if (cfg->min_vec_bits > 0u && a.kind == PIR_TYPE_VECTOR && b.kind == PIR_TYPE_VECTOR) {
         return pir_vec_bits(a.u.vec) == pir_vec_bits(b.u.vec);
     }
     return false;
@@ -1305,13 +1258,13 @@ static void hfa_walk_rec(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
                       PirType agg_ty, uint32_t max_elems,
-                      bool allow_vec, bool allow_union, bool reject_packed,
+                      uint16_t min_vec_bits, bool allow_union, bool reject_packed,
                       PirAbiHfaInfo *out) {
     if (out) memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
     if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) return false;
 
-    HfaCfg cfg = { max_elems, allow_vec, allow_union, reject_packed };
+    HfaCfg cfg = { max_elems, min_vec_bits, allow_union, reject_packed };
     HfaWalkState w;
     memset(&w, 0, sizeof(w));
     w.valid     = true;
@@ -1443,7 +1396,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         pd.abi_kind = PIR_PARAM_NORMAL;
         pd.type     = out->load_ty;
     }
-    PirAbiRegState st0 = { 0u, 0u };
+    PirAbiRegState st0 = { 0u, 0u, 0u };
     out->abi_valid = pir_abi_classify_param(mod, target, &pd, &st0, &out->abi);
 
     out->is_empty = is_buf &&
@@ -1480,9 +1433,13 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         }
     }
 
-    if (target->arch == PIR_ARCH_S390X && !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR &&
-        target->caps.max_simd_bits > 0u) {
-        /* SystemZ z13 Vector ABI: variadic vector args always live in 8B-aligned overflow_arg_area. */
+    if (target->arch == PIR_ARCH_S390X && !out->is_indirect &&
+        target->caps.max_simd_bits > 0u &&
+        ((!is_buf && out->load_ty.kind == PIR_TYPE_VECTOR) ||
+         (is_buf && out->abi_valid && out->abi.kind == PIR_ABI_DIRECT &&
+          out->abi.reg_count == 1u && out->abi.regs[0].kind == PIR_TYPE_VECTOR))) {
+        /* SystemZ z13 Vector ABI: variadic <=16B vector & single-vector struct args
+         * always live in 8B-aligned overflow_arg_area. */
         out->force_mem = true;
     }
 
@@ -1550,7 +1507,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         if (out->align >= 16u) out->mem_align = 16u;
     }
 
-    out->align_gp16 = (is_aapcs64_lin && !out->is_fp && !out->is_indirect && out->nat_align >= 16u);
+    out->align_gp16 = (is_aapcs64_lin && !out->is_fp && !out->is_indirect && !out->is_empty && out->nat_align >= 16u);
 }
 
 /* =========================================================================

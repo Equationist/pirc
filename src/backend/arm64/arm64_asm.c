@@ -22,6 +22,7 @@ typedef struct {
     const uint32_t    *blk_redir; /* Empty jump-only trampoline redirection */
     bool               need_branch_relax; /* Relax 19-bit b.cond/cbz/cbnz when fn > 512 KiB */
     bool               need_uw_tbl;
+    bool               had_error;
     PIR_VEC(uint32_t)  uw_lpads;  /* Landing-pad IDs for --unwind=table LSDA */
 } A64AsmCtx;
 
@@ -580,7 +581,11 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_RMW_XOR:  fprintf(out, "\teor %s, %s, %s\n", t1, r0, r2); break;
                 case PIR_RMW_XCHG: fprintf(out, "\tmov %s, %s\n", t1, r2); break;
                 case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
-                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                case PIR_RMW_MAX_S: case PIR_RMW_MAX_U:
+                    fprintf(stderr, "pirc internal error: arm64 asm unhandled PirRmwOp %u\n",
+                            (unsigned)ins->aux_id);
+                    ctx->had_error = true;
+                    return;
             }
             fprintf(out, "\t%s%s w17, %s, [%s]\n", stm, sfx, t1, r1);
             fprintf(out, "\tcbnz w17, %sARM_%u_%u\n", lp, mf->fn_index, seq);
@@ -817,6 +822,47 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\taddv %s, %s.8b\n", r0, r1);
             return;
 
+        case MI_VEC_CVT: {
+            fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+            fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_SEXT_B2H:    fprintf(out, "\tsxtl %s.8h, %s.8b\n", r0, r1); return;
+                case PIR_VCVT_SEXT_H2W:    fprintf(out, "\tsxtl %s.4s, %s.4h\n", r0, r1); return;
+                case PIR_VCVT_SEXT_W2D:    fprintf(out, "\tsxtl %s.2d, %s.2s\n", r0, r1); return;
+                case PIR_VCVT_ZEXT_B2H:    fprintf(out, "\tuxtl %s.8h, %s.8b\n", r0, r1); return;
+                case PIR_VCVT_ZEXT_H2W:    fprintf(out, "\tuxtl %s.4s, %s.4h\n", r0, r1); return;
+                case PIR_VCVT_ZEXT_W2D:    fprintf(out, "\tuxtl %s.2d, %s.2s\n", r0, r1); return;
+                case PIR_VCVT_TRUNC_H2B:   fprintf(out, "\txtn %s.8b, %s.8h\n", r0, r1); return;
+                case PIR_VCVT_TRUNC_W2H:   fprintf(out, "\txtn %s.4h, %s.4s\n", r0, r1); return;
+                case PIR_VCVT_TRUNC_D2W:   fprintf(out, "\txtn %s.2s, %s.2d\n", r0, r1); return;
+                case PIR_VCVT_FPEXT_S2D:   fprintf(out, "\tfcvtl %s.2d, %s.2s\n", r0, r1); return;
+                case PIR_VCVT_FPTRUNC_D2S: fprintf(out, "\tfcvtn %s.2s, %s.2d\n", r0, r1); return;
+                case PIR_VCVT_NONE:
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    fprintf(stderr, "pirc internal error: arm64 asm unhandled MI_VEC_CVT kind %u\n",
+                            (unsigned)ins->aux_id);
+                    ctx->had_error = true;
+                    return;
+            }
+            fprintf(stderr, "pirc internal error: arm64 asm unhandled MI_VEC_CVT kind %u\n",
+                    (unsigned)ins->aux_id);
+            ctx->had_error = true;
+            return;
+        }
+
+        case MI_VEC_SHUFFLE: {
+            const char *ba = (ins->width == 8u) ? "8b" : "16b";
+            fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+            fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
+            fmt_v(r2, sizeof(r2), ins->ops[2].u.preg);
+            fprintf(out, "\text %s.%s, %s.%s, %s.%s, #%u\n",
+                    r0, ba, r1, ba, r2, ba, (unsigned)ins->aux_width);
+            return;
+        }
+
         /* Control Flow */
         case MI_A64_B:
             fprintf(out, "\tb %sBB%u_%u\n", lp, mf->fn_index, redir_blk(ctx, ins->ops[0].u.block_id));
@@ -949,6 +995,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     A64AsmCtx *ctx = (A64AsmCtx *)em->ctx;
+    ctx->had_error = false;
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
     const PirFunction *fn = mf->pir_fn;
@@ -1050,7 +1097,7 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     free(blk_skip);
 
     pir_asm_emit_func_epilogue(out, mod, target, mf, a64_needs_sym_quote);
-    return true;
+    return !ctx->had_error;
 }
 
 void pir_arm64_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target) {

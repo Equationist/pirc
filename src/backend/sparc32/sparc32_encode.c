@@ -22,6 +22,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/sparc32/sparc32_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -612,7 +613,7 @@ static bool encode_inst(Sparc32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_li32(ctx, SP_G1, al - 1u);
             emit32(ctx, sp_f3_r(2u, SP_G2, 0x00u /* add */, s, SP_G1));
             emit32(ctx, sp_f3_r(2u, SP_G2, 0x05u /* andn */, SP_G2, SP_G1));
-            if (al > 16u) {
+            if (al > 8u) {
                 emit32(ctx, sp_f3_r(2u, SP_G2, 0x00u /* add */, SP_G2, SP_G1));
                 emit32(ctx, sp_f3_i(2u, SP_G2, 0x05u /* andn */, SP_G2, 7));
             }
@@ -1474,141 +1475,6 @@ static bool encode_inst(Sparc32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
 /* ---- Peephole: Indexed Load Fusion & Delay-Slot Filling (Parity with sparc32_asm.c) ---- */
 
-static uint64_t sparc32_preg_bits(MPReg p, uint8_t width) {
-    if (p == SPARC_G0 || p >= 64u) return 0u;
-    uint64_t m = UINT64_C(1) << p;
-    if (p >= 32u && width == 8u && p + 1u < 64u) {
-        m |= UINT64_C(1) << (p + 1u);
-    }
-    return m;
-}
-
-static void sparc32_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *out_wr) {
-    uint64_t rd = 0u, wr = 0u;
-    for (uint32_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG) {
-            uint8_t w = ins->width;
-            if (ins->op == MI_T2_FCVT_F2F && k == 1u && ins->width == 4u) w = 8u;
-            if ((ins->op == MI_T2_VMOV_G2D || ins->op == MI_T2_VMOV_D2G) && ins->ops[k].u.preg >= 32u) {
-                w = 8u;
-            }
-            uint64_t bits = sparc32_preg_bits(ins->ops[k].u.preg, w);
-            if (ins->ops[k].is_use) rd |= bits;
-            if (ins->ops[k].is_def) wr |= bits;
-        }
-    }
-    switch ((unsigned)ins->op) {
-        case MI_T2_DIV: case MI_T2_MUL_WIDE: case MI_T2_ADJ_SP:
-        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL:
-        case MI_T2_LOAD_IMM_FP:
-            wr |= (UINT64_C(0xF) << 1u);
-            break;
-        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-            /* Clobbers %g1..%g4 and regalloc scratch FP pairs %f26..%f31. */
-            wr |= (UINT64_C(0xF) << 1u) | (UINT64_C(0x3F) << 58u);
-            break;
-        default:
-            break;
-    }
-    *out_rd = rd;
-    *out_wr = wr;
-}
-
-static bool sparc32_is_mem_op(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST:
-        case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
-        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
-        case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
-        case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G:
-        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-        case MI_T2_DMB: case MI_VA_START:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static bool sparc32_is_barrier(const MInst *ins) {
-    if (ins->is_call) return true;
-    switch ((unsigned)ins->op) {
-        case MI_T2_B: case MI_T2_BC: case MI_T2_BCI:
-        case MI_T2_FBC: case MI_T2_BR_Z: case MI_T2_BR_NZ:
-        case MI_T2_CALL: case MI_T2_CALL_IND: case MI_T2_RET:
-        case MI_T2_TRAP: case MI_T2_PUSH: case MI_T2_ADJ_SP:
-        case MI_T2_SWITCH_TBL: case MI_T2_DMB:
-        case MI_T2_ATOMIC_LD: case MI_T2_ATOMIC_ST:
-        case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
-        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: case MI_T2_FCMP_SET:
-        case MI_T2_SELECT: case MI_T2_CMP_SELECT: case MI_T2_FSELECT:
-        case MI_T2_DIV: case MI_T2_MUL_WIDE:
-        case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-            return true;
-        default:
-            return false;
-    }
-}
-
-/* Returns true iff `ins` emits EXACTLY 1 SPARCv8 instruction and does NOT modify %icc or %g1..%g4. */
-static bool sparc32_is_single_ds_insn(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_T2_MOV:
-            return ins->op_count >= 2u && ins->ops[0].kind == MOP_PREG &&
-                   ins->ops[1].kind == MOP_PREG && ins->ops[0].u.preg != ins->ops[1].u.preg;
-        case MI_T2_LI: {
-            if (ins->op_count < 2u || ins->ops[0].kind != MOP_PREG) return false;
-            uint32_t u = (uint32_t)ins->ops[1].u.imm;
-            int32_t sv = (int32_t)u;
-            return (sv >= -4096 && sv <= 4095) || ((u & 0x3FFu) == 0u);
-        }
-        case MI_T2_ADD: case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR: case MI_T2_NEG:
-        case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
-        case MI_T2_SHLI: case MI_T2_LSRI: case MI_T2_ASRI:
-            return true;
-        case MI_T2_ADDI: {
-            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
-            if (imm == 0) {
-                return ins->ops[0].u.preg != ins->ops[1].u.preg;
-            }
-            return fits_simm13(imm);
-        }
-        case MI_T2_SUB:
-        case MI_T2_MUL:
-            if (ins->ops[2].kind == MOP_IMM) {
-                return fits_simm13((int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm);
-            }
-            return true;
-        case MI_T2_ANDI:
-        case MI_T2_ORI:
-        case MI_T2_XORI:
-            return fits_simm13((int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm);
-        case MI_T2_EXT:
-            return (ins->width == 1u && !ins->is_signed);
-        case MI_T2_LD:
-        case MI_T2_ST: {
-            bool unaligned = (ins->aux_width > 0u && ins->aux_width < ins->width);
-            return !unaligned && fits_simm13(ins->ops[2].u.imm);
-        }
-        case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL: case MI_T2_FDIV:
-        case MI_T2_FCVT_F2F:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static bool sparc32_is_idx_load_pair(const MInst *a, const MInst *ld) {
-    if (a->op != MI_T2_ADD || ld->op != MI_T2_LD) return false;
-    if (a->op_count < 3u || ld->op_count < 3u) return false;
-    if (a->ops[0].kind != MOP_PREG || a->ops[1].kind != MOP_PREG || a->ops[2].kind != MOP_PREG) return false;
-    if (ld->ops[0].kind != MOP_PREG || ld->ops[1].kind != MOP_PREG || ld->ops[2].kind != MOP_IMM) return false;
-    bool unaligned = (ld->aux_width > 0u && ld->aux_width < ld->width);
-    if (unaligned || ld->ops[2].u.imm != 0) return false;
-    MPReg tmp = a->ops[0].u.preg;
-    if (tmp == SPARC_G0) return false;
-    return ld->ops[0].u.preg == tmp && ld->ops[1].u.preg == tmp;
-}
-
 static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
                               const uint32_t *blk_redir, const bool *blk_skip,
                               uint64_t *blk_off) {
@@ -1655,7 +1521,7 @@ static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
             if (!is_br && !is_cl) continue;
 
             uint64_t br_rd = 0u, br_wr = 0u;
-            sparc32_rw_masks(ins, &br_rd, &br_wr);
+            sparc32_inst_rw_masks(ins, &br_rd, &br_wr);
             if (is_cl) {
                 br_rd |= (UINT64_C(1) << SPARC_O7);
                 br_wr |= (UINT64_C(1) << SPARC_O7);
@@ -1669,7 +1535,7 @@ static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
                 if (sparc32_is_barrier(cand)) break;
                 if (!sparc32_is_single_ds_insn(cand)) continue;
                 uint64_t crd = 0u, cwr = 0u;
-                sparc32_rw_masks(cand, &crd, &cwr);
+                sparc32_inst_rw_masks(cand, &crd, &cwr);
                 if ((cwr & (UINT64_C(1) << SPARC_SP)) != 0u) continue;
                 if ((cwr & (UINT64_C(1) << SPARC_I(6u))) != 0u) continue;
                 if ((cwr & (UINT64_C(0xF) << 1u)) != 0u) continue;
@@ -1686,7 +1552,7 @@ static bool encode_blocks_opt(Sparc32EncCtx *ctx, const MFunc *mf,
                     if (sparc32_is_barrier(mid)) { dep_ok = false; break; }
                     if (cand_mem && sparc32_is_mem_op(mid)) { dep_ok = false; break; }
                     uint64_t mrd = 0u, mwr = 0u;
-                    sparc32_rw_masks(mid, &mrd, &mwr);
+                    sparc32_inst_rw_masks(mid, &mrd, &mwr);
                     if ((cwr & mrd) != 0u || (crd & mwr) != 0u || (cwr & mwr) != 0u) {
                         dep_ok = false;
                         break;

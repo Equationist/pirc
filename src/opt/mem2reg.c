@@ -548,22 +548,6 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
     free(val_base);
 }
 
-static bool mem2reg_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn) {
-    if (pir_fn_has_returns_twice(mod, fn)) return true;
-    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        const PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
-                ins->sig_id < mod->sigs.len &&
-                (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     if (fn->blocks.len == 0u) return;
 
@@ -571,7 +555,7 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
      * abnormal CFG edges from unwinding calls/resume back to the setjmp landing pad.
      * Promoting stack slots to SSA across those invisible edges would drop stores
      * executed before an exception unwinds (or clobber callee-saved regs on longjmp). */
-    if (mem2reg_fn_has_returns_twice(mod, fn)) return;
+    if (pir_fn_has_returns_twice(mod, fn)) return;
 
     uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
     run_sroa(mod, fn, ptr_bytes);

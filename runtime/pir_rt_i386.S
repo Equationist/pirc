@@ -18,6 +18,7 @@
     .p2align 4
 _start:
     cli
+    cld
 
     /* Initialize 16-byte aligned stack pointer. */
     movl    $_stack_top, %esp
@@ -68,9 +69,9 @@ _start:
     movw    $0x18, %ax
     movw    %ax, %gs
 
-    /* Populate 16-entry IDT (vectors 0..15: #DE, #UD, #GP, #PF, etc.) -> _pir_i386_trap. */
+    /* Populate 32-entry IDT (vectors 0..31: all x86 architectural CPU exceptions) -> _pir_i386_trap. */
     movl    $_pir_idt, %edi
-    movl    $16, %ecx
+    movl    $32, %ecx
 2:
     movl    $_pir_i386_trap, %eax
     movw    %ax, 0(%edi)            /* offset 15..0 */
@@ -96,6 +97,9 @@ _start:
     .text
     .p2align 4
 _pir_i386_trap:
+    /* Reset DF and stack pointer so traps with DF=1 or stack overflow exit cleanly. */
+    cld
+    movl    $_stack_top, %esp
     /* PIR trap (ud2) / CPU exception -> exit code 132 (matches SIGILL / pirc --interp). */
     pushl   $132
     call    _pir_i386_exit
@@ -171,10 +175,10 @@ _pir_gdtr:
     .long   _pir_gdt
 
 _pir_idtr:
-    .word   16 * 8 - 1
+    .word   32 * 8 - 1
     .long   _pir_idt
 
     .bss
     .p2align 4
 _pir_idt:
-    .space  16 * 8
+    .space  32 * 8

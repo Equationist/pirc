@@ -211,9 +211,32 @@ void     pir_bb_align(PirByteBuf *b, size_t al);
 void     pir_bb_fixed16(PirByteBuf *b, const char *s);
 
 uint32_t pir_buf_read_u32(const uint8_t *src, bool be);
+void     pir_buf_patch_u16(uint8_t *dst, uint16_t v, bool be);
 void     pir_buf_patch_u32(uint8_t *dst, uint32_t v, bool be);
 void     pir_buf_patch_u64(uint8_t *dst, uint64_t v, bool be);
 
+bool     pir_obj_sec_in_bounds(const PirObjSec *sec, const uint8_t *sec_data,
+                               uint64_t off, uint64_t width);
+bool     pir_obj_sec_read_u32(const PirObjSec *sec, const uint8_t *sec_data,
+                              uint64_t off, bool be, uint32_t *out);
+bool     pir_obj_patch_sec_u16(const PirObjSec *sec, uint8_t *sec_data,
+                               uint64_t off, uint16_t v, bool be);
+bool     pir_obj_patch_sec_u32(const PirObjSec *sec, uint8_t *sec_data,
+                               uint64_t off, uint32_t v, bool be);
+bool     pir_obj_patch_sec_u64(const PirObjSec *sec, uint8_t *sec_data,
+                               uint64_t off, uint64_t v, bool be);
+
+typedef enum {
+    PIR_REL32_ERROR = 0,
+    PIR_REL32_RESOLVED,
+    PIR_REL32_EMIT_PCREL,
+} PirObjRel32Result;
+
+PirObjRel32Result pir_obj_resolve_rel32_sub(const PirObj *obj, uint32_t sec_idx,
+                                            uint8_t *sec_data, const PirObjReloc *r,
+                                            bool be, bool is_thumb, int64_t *out_addend);
+
+bool      pir_obj_has_sym_name(const PirObj *obj, const char *name);
 uint8_t **pir_obj_clone_sections(const PirObj *obj, const bool *override_nobits);
 void      pir_obj_free_section_clones(uint8_t **clones, uint32_t nsec);
 bool      pir_obj_write_file(const char *path, const uint8_t *data, size_t len);

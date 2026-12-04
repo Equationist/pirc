@@ -22,12 +22,11 @@ typedef struct {
     uint32_t  f32_cnt[2];
     uint32_t  f64_cnt[2];
     bool      f32_hi[2];
+    bool      vec64[2];
     bool      unaligned;
     bool      single_v128;
     PirType   v128_ty;
     bool      single_v256;
-    bool      has_v256;
-    bool      has_explicit_align32;
     PirType   v256_ty;
     uint32_t  non_v256_leaves;
 } SysvAggWalk;
@@ -81,7 +80,6 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         }
         uint16_t bits = pir_vec_bits(ty.u.vec);
         if (bits == 256u) {
-            w->has_v256 = true;
             if (base_off == 0u) {
                 w->single_v256 = true;
                 w->v256_ty     = ty;
@@ -99,7 +97,10 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         } else {
             w->non_v256_leaves++;
             uint64_t eb = base_off / 8u;
-            if (eb < 2u) w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
+            if (eb < 2u) {
+                w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
+                if (bits >= 64u) w->vec64[eb] = true;
+            }
         }
         return;
     }
@@ -114,9 +115,6 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         seen_off[aid] |= bit;
     }
     const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->min_align >= 32u) {
-        w->has_explicit_align32 = true;
-    }
     if (agg->abi_memory) {
         w->unaligned = true;
         return;
@@ -129,9 +127,11 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
     if (agg->kind == PIR_AGG_ARRAY) {
         PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
         if (el.size == 0u || agg->array_len == 0u) return;
-        uint64_t stride = el.size;
+        uint64_t stride = (aly.stride > 0u) ? aly.stride : el.size;
         for (uint64_t i = 0u; i < agg->array_len && !w->unaligned; ++i) {
-            walk_sysv(mod, target, agg->elem_type, base_off + i * stride, w, seen_off);
+            uint64_t eoff = base_off + i * stride;
+            if (eoff >= 32u) break;
+            walk_sysv(mod, target, agg->elem_type, eoff, w, seen_off);
         }
     } else if (agg->kind == PIR_AGG_UNION) {
         for (uint32_t i = 0u; i < agg->field_count && !w->unaligned; ++i) {
@@ -148,6 +148,42 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             pos = foff + fl.size;
         }
     }
+}
+
+static void sysv_scan_v256_align32_rec(const PirModule *mod, PirType ty, uint8_t *seen,
+                                       bool *has_v256, bool *has_explicit_align32) {
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        if (pir_vec_bits(ty.u.vec) == 256u) *has_v256 = true;
+        return;
+    }
+    if (ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) return;
+    uint32_t aid = ty.u.agg_id;
+    if (seen[aid]) return;
+    seen[aid] = 1u;
+    const PirAggDef *agg = &mod->agg_types.data[aid];
+    if (agg->min_align >= 32u) *has_explicit_align32 = true;
+    if (agg->kind == PIR_AGG_ARRAY) {
+        /* Inspect element type once — O(1) regardless of array_len. */
+        sysv_scan_v256_align32_rec(mod, agg->elem_type, seen, has_v256, has_explicit_align32);
+    } else {
+        for (uint32_t i = 0u; i < agg->field_count; ++i) {
+            sysv_scan_v256_align32_rec(mod, agg->fields[i], seen, has_v256, has_explicit_align32);
+        }
+    }
+}
+
+static void sysv_scan_v256_align32(const PirModule *mod, PirType agg_ty,
+                                   bool *has_v256, bool *has_explicit_align32) {
+    *has_v256 = false;
+    *has_explicit_align32 = false;
+    uint32_t n = mod->agg_types.len;
+    if (n == 0u) return;
+    uint8_t stack_seen[64];
+    uint8_t *seen = (n <= 64u) ? stack_seen : (uint8_t *)calloc(n, sizeof(uint8_t));
+    if (!seen) abort();
+    if (seen == stack_seen) memset(stack_seen, 0, n * sizeof(uint8_t));
+    sysv_scan_v256_align32_rec(mod, agg_ty, seen, has_v256, has_explicit_align32);
+    if (seen != stack_seen) free(seen);
 }
 
 static void run_walk_sysv(const PirModule *mod, const PirTargetSpec *target,
@@ -192,9 +228,9 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
             mod->agg_types.data[agg_ty.u.agg_id].min_align < 32u) {
             /* Apple x86_64 without AVX caps v256 aggregate stack alignment at 16B
              * unless explicitly over-aligned with _Alignas(>=32). */
-            SysvAggWalk w2;
-            run_walk_sysv(mod, target, agg_ty, &w2);
-            if (w2.has_v256 && !w2.has_explicit_align32) byval_al = 16u;
+            bool has_v256 = false, has_explicit_align32 = false;
+            sysv_scan_v256_align32(mod, agg_ty, &has_v256, &has_explicit_align32);
+            if (has_v256 && !has_explicit_align32) byval_al = 16u;
         }
         out->kind              = PIR_ABI_INDIRECT;
         out->gp_used           = 0u;
@@ -229,10 +265,10 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
         out->reg_offsets[out->reg_count] = (uint64_t)i * 8u;
         if (w.cls[i] == EB_SSE || w.cls[i] == EB_SSEUP) {
             PirType st = pir_type_scalar(PIR_SCALAR_F64);
-            if (w.f64_cnt[i] == 0u && w.f32_cnt[i] >= 1u &&
+            if (!w.vec64[i] && w.f64_cnt[i] == 0u && w.f32_cnt[i] >= 1u &&
                 (((uint64_t)i * 8u + 4u >= ly.size) || !w.f32_hi[i])) {
                 st = pir_type_scalar(PIR_SCALAR_F32);
-            } else if (w.f64_cnt[i] == 0u && w.f32_cnt[i] >= 2u) {
+            } else if (!w.vec64[i] && w.f64_cnt[i] == 0u && w.f32_cnt[i] >= 2u) {
                 st = (target->caps.max_simd_bits >= 64u)
                      ? pir_type_vec(PIR_VEC_V2F32) : pir_type_scalar(PIR_SCALAR_F64);
             }

@@ -45,15 +45,16 @@ typedef struct {
     PirObj              *obj;
     const PirTargetSpec *target;
     uint32_t             cur_sec;
-    uint32_t             cur_fn_idx;
     const uint32_t      *blk_redir;
     bool                 need_branch_relax;
-    uint32_t             local_seq;
     Ppc64Fixup          *fixups;
     uint32_t             fix_len;
     uint32_t             fix_cap;
     uint32_t            *jt_syms;
     uint32_t             jt_count;
+    PirConstPool         cpool;
+    uint32_t            *cpool_syms;
+    uint32_t             cpool_syms_cap;
 } Ppc64EncCtx;
 
 static uint32_t gp_num(MPReg p) { return ppc_reg_num(p) & 31u; }
@@ -222,6 +223,33 @@ static void enc_toc_addr(Ppc64EncCtx *ctx, uint32_t rd, uint32_t sym) {
     uint64_t p1 = cur_pos(ctx);
     emit32(ctx, ppc_d(14u, rd, rd, 0)); /* addi rd, rd, sym@toc@l */
     pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1, sym, R_PPC64_TOC16_LO, 0);
+}
+
+static uint32_t enc_const_pool_sym(Ppc64EncCtx *ctx, uint64_t bits, uint8_t width) {
+    if (width == 4u) bits = (uint32_t)bits;
+    uint32_t prev_len = ctx->cpool.len;
+    uint32_t cid = pir_const_pool_add(&ctx->cpool, bits, width);
+    if (cid < prev_len) {
+        return ctx->cpool_syms[cid];
+    }
+    if (ctx->cpool.len > ctx->cpool_syms_cap) {
+        uint32_t nc = ctx->cpool_syms_cap ? ctx->cpool_syms_cap * 2u : 16u;
+        while (nc < ctx->cpool.len) nc *= 2u;
+        uint32_t *ns = (uint32_t *)realloc(ctx->cpool_syms, (size_t)nc * sizeof(uint32_t));
+        if (!ns) abort();
+        ctx->cpool_syms     = ns;
+        ctx->cpool_syms_cap = nc;
+    }
+    uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
+    pir_obj_sec_align(ctx->obj, ro, width == 4u ? 4u : 8u);
+    uint64_t co = ctx->obj->secs[ro].len;
+    char cn[64];
+    snprintf(cn, sizeof(cn), ".LFC_%u", cid);
+    uint32_t csym = pir_obj_define_sym(ctx->obj, cn, true, ro, co, width, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+    if (width == 4u) pir_obj_emit_u32(ctx->obj, ro, (uint32_t)bits);
+    else             pir_obj_emit_u64(ctx->obj, ro, bits);
+    ctx->cpool_syms[cid] = csym;
+    return csym;
 }
 
 static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
@@ -597,14 +625,7 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_LOAD_IMM_FP: {
             uint32_t fd = fp_num(ins->ops[0].u.preg);
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
-            uint32_t ro = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
-            pir_obj_sec_align(ctx->obj, ro, 8u);
-            uint64_t co = ctx->obj->secs[ro].len;
-            char cn[64];
-            snprintf(cn, sizeof(cn), ".LFC_%u_%u", ctx->cur_fn_idx, ctx->local_seq++);
-            uint32_t csym = pir_obj_define_sym(ctx->obj, cn, true, ro, co, ins->width, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-            if (ins->width == 4u) pir_obj_emit_u32(ctx->obj, ro, (uint32_t)bits);
-            else                  pir_obj_emit_u64(ctx->obj, ro, bits);
+            uint32_t csym = enc_const_pool_sym(ctx, bits, ins->width == 4u ? 4u : 8u);
             uint64_t p0 = cur_pos(ctx);
             emit32(ctx, ppc_d(15u, 12u, 2u, 0));
             pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, csym, R_PPC64_TOC16_HA, 0);
@@ -1205,7 +1226,6 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     } else {
         ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
     }
-    ctx->cur_fn_idx = mf->fn_index;
     ctx->fix_len    = 0u;
 
     uint32_t total_words = 0u;
@@ -1351,6 +1371,10 @@ static bool ppc64_obj_emit_footer(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->fixups  = NULL;
     ctx->fix_len = 0u;
     ctx->fix_cap = 0u;
+    pir_const_pool_free(&ctx->cpool);
+    free(ctx->cpool_syms);
+    ctx->cpool_syms     = NULL;
+    ctx->cpool_syms_cap = 0u;
     return true;
 }
 

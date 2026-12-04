@@ -614,7 +614,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tadds.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
-                    fprintf(out, "\tadc %s, %s, #0\n", gp_name(dhi), gp_name(ahi));
+                    fprintf(out, "\tadc %s, %s, #%u\n", gp_name(dhi), gp_name(ahi),
+                            (unsigned)(uint32_t)ins->ops[5].u.imm);
                 } else {
                     fprintf(out, "\tadc.w %s, %s, %s\n",
                             gp_name(dhi), gp_name(ahi), gp_name(ins->ops[5].u.preg));
@@ -659,7 +660,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tsubs.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
-                    fprintf(out, "\tsbc %s, %s, #0\n", gp_name(dhi), gp_name(ahi));
+                    fprintf(out, "\tsbc %s, %s, #%u\n", gp_name(dhi), gp_name(ahi),
+                            (unsigned)(uint32_t)ins->ops[5].u.imm);
                 } else {
                     fprintf(out, "\tsbc.w %s, %s, %s\n",
                             gp_name(dhi), gp_name(ahi), gp_name(ins->ops[5].u.preg));

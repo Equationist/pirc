@@ -24,6 +24,9 @@ OBJS := $(SRCS:.c=.pir.o)
 
 all: slimcc-pir
 
+platform/%.pir.o: platform/%.c slimcc.h platform/pir-common.h
+	$(CC) $(CFLAGS) $(PIRFLAGS) -I. -c -o $@ $<
+
 %.pir.o: %.c slimcc.h
 	$(CC) $(CFLAGS) $(PIRFLAGS) -I. -c -o $@ $<
 

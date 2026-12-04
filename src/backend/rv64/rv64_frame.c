@@ -431,6 +431,16 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                     const_known[sr]  = false;
                 }
             }
+            if ((ins->op == MI_RV32_SYM_ADDR && ins->op_count >= 2u &&
+                 ins->ops[1].kind == MOP_SYM &&
+                 (ins->ops[1].u.sym.offset < -2048 || ins->ops[1].u.sym.offset > 2047)) ||
+                (ins->op == MI_RV32_FCVT_WU_F && mf->target &&
+                 mf->target->arch == PIR_ARCH_LOONGARCH64)) {
+                for (uint32_t sr = 30u; sr <= 31u; ++sr) {
+                    sext32_known[sr] = false;
+                    const_known[sr]  = false;
+                }
+            }
 
             if (ins->op_count > 0u && ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def &&
                 !rv32_is_fp_preg(ins->ops[0].u.preg)) {

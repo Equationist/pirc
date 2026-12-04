@@ -89,6 +89,11 @@ static void init_data_model(const DataModelSpec *m) {
   set_ty_layout(ty_ulong, m->long_sz, ma);
   set_ty_layout(ty_llong, 8, ma);
   set_ty_layout(ty_ullong, 8, ma);
+  int32_t i128_al = pir_i128_align();
+  ty_int128->size = 16;
+  ty_int128->align = (ma > 0 && i128_al > ma) ? ma : i128_al;
+  ty_uint128->size = 16;
+  ty_uint128->align = ty_int128->align;
   set_ty_layout(ty_nullptr, m->ptr_sz, ma);
   set_ty_layout(ty_float, 4, ma);
   set_ty_layout(ty_double, 8, ma);
@@ -256,10 +261,13 @@ Type *new_bitint(int64_t width, Token *tok) {
     sz = align = 4;
   else if (width <= 64)
     sz = align = 8;
-  else if (is_x64_pir_target())
+  else if (is_x64_pir_target() || ty_int128->align < 16)
     sz = align_to(width, 64) / 8, align = 8;
   else
     sz = align_to(width, 128) / 8, align = 16;
+
+  if (align > ty_int128->align)
+    align = ty_int128->align;
 
   Type *ty = new_type(TY_BITINT, sz, align);
   ty->bit_cnt = width;

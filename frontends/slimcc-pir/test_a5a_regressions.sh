@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Regression tests for slimcc-pir Track A5a fixes:
+#  1. ty_int128 / ty_uint128 & _BitInt(>64) alignment on s390x (8), avr (1), msp430 (2), aarch64 (16)
+#     and emit_opaque_agg_def preserving `, align 16` for _Alignas(16) structs on s390x
+#  2. _Atomic __int128 runtime alignment guard (load, store, exchange, CAS)
+#  3. IP16 over-alignment cap at 32768 (mask never wraps to 0x0)
+#  4. Cross-target OS predefined macros (__APPLE__ vs __ELF__/__linux__ vs _WIN32)
+#     and no host macOS SDK headers when cross-targeting Linux
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+SLIMCC="${SLIMCC:-$SCRIPT_DIR/slimcc-pir}"
+PIRC="${PIRC:-$ROOT/build/pirc}"
+
+TMPD="$(mktemp -d /tmp/slimcc_a5a_reg.XXXXXX)"
+trap 'rm -rf "$TMPD"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS + 1)); echo "  PASS: $1"; }
+fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+
+check() {
+  local name="$1"; shift
+  if "$@"; then ok "$name"; else fail "$name"; fi
+}
+
+echo "=== Running slimcc-pir A5a Regression Suite ==="
+
+# ---------------------------------------------------------------------------
+# 1. __int128, _BitInt(>64) alignment & s390x opaque _Alignas(16) aggregate
+# ---------------------------------------------------------------------------
+cat > "$TMPD/t1_s390x.c" <<'EOF'
+_Static_assert(_Alignof(__int128) == 8, "s390x __int128 align");
+_Static_assert(_Alignof(unsigned __int128) == 8, "s390x unsigned __int128 align");
+_Static_assert(_Alignof(_BitInt(128)) == 8, "s390x _BitInt(128) align");
+struct Big16 {
+  _Alignas(16) char pad[80];
+};
+struct Big16 passthrough(struct Big16 s) { return s; }
+EOF
+"$SLIMCC" --target=s390x-unknown-linux-gnu --emit-pir "$TMPD/t1_s390x.c" -o "$TMPD/t1_s390x.pir"
+check "1a. s390x __int128/_BitInt(128) align & opaque _Alignas(16) verify" "$PIRC" --verify-hir "$TMPD/t1_s390x.pir"
+check "1b. s390x opaque _Alignas(16) struct emits ', align 16'" grep -q ", align 16" "$TMPD/t1_s390x.pir"
+
+cat > "$TMPD/t1_avr.c" <<'EOF'
+_Static_assert(_Alignof(__int128) == 1, "avr __int128 align");
+_Static_assert(_Alignof(unsigned __int128) == 1, "avr unsigned __int128 align");
+_Static_assert(_Alignof(_BitInt(128)) == 1, "avr _BitInt(128) align");
+int ok(void) { return 0; }
+EOF
+"$SLIMCC" --target=avr-unknown-elf --emit-pir "$TMPD/t1_avr.c" -o "$TMPD/t1_avr.pir"
+check "1c. avr __int128/_BitInt(128) align 1 verify" "$PIRC" --verify-hir "$TMPD/t1_avr.pir"
+
+cat > "$TMPD/t1_msp430.c" <<'EOF'
+_Static_assert(_Alignof(__int128) == 2, "msp430 __int128 align");
+_Static_assert(_Alignof(unsigned __int128) == 2, "msp430 unsigned __int128 align");
+_Static_assert(_Alignof(_BitInt(128)) == 2, "msp430 _BitInt(128) align");
+int ok(void) { return 0; }
+EOF
+"$SLIMCC" --target=msp430-unknown-elf --emit-pir "$TMPD/t1_msp430.c" -o "$TMPD/t1_msp430.pir"
+check "1d. msp430 __int128/_BitInt(128) align 2 verify" "$PIRC" --verify-hir "$TMPD/t1_msp430.pir"
+
+cat > "$TMPD/t1_a64.c" <<'EOF'
+_Static_assert(_Alignof(__int128) == 16, "aarch64 __int128 align");
+_Static_assert(_Alignof(_BitInt(128)) == 16, "aarch64 _BitInt(128) align");
+int ok(void) { return 0; }
+EOF
+"$SLIMCC" --target=aarch64-apple-darwin --emit-pir "$TMPD/t1_a64.c" -o "$TMPD/t1_a64.pir"
+check "1e. aarch64 __int128/_BitInt(128) align 16 verify" "$PIRC" --verify-hir "$TMPD/t1_a64.pir"
+
+# ---------------------------------------------------------------------------
+# 2. _Atomic __int128 misaligned runtime guard (load, store, exch, cas)
+# ---------------------------------------------------------------------------
+cat > "$TMPD/t2_atom128.c" <<'EOF'
+#include <stdatomic.h>
+
+__int128 load128(_Atomic __int128 *p) { return *p; }
+void store128(_Atomic __int128 *p, __int128 v) { *p = v; }
+__int128 exch128(_Atomic __int128 *p, __int128 v) { return atomic_exchange(p, v); }
+int cas128(_Atomic __int128 *p, __int128 *exp, __int128 des) {
+  return atomic_compare_exchange_strong(p, exp, des);
+}
+
+int main(void) {
+  /* Deliberately 8-byte aligned buffer (not 16-byte aligned!) */
+  unsigned char buf[32] __attribute__((aligned(16)));
+  _Atomic __int128 *p = (_Atomic __int128 *)(buf + 8);
+  store128(p, ((__int128)0x1234 << 64) | 0x5678);
+  __int128 v = load128(p);
+  if (v != (((__int128)0x1234 << 64) | 0x5678)) return 1;
+  __int128 old = exch128(p, 99);
+  if (old != v) return 2;
+  __int128 exp = 99;
+  if (!cas128(p, &exp, 123)) return 3;
+  if (load128(p) != 123) return 4;
+  return 0;
+}
+EOF
+for tgt in s390x-unknown-linux-gnu aarch64-apple-darwin; do
+  "$SLIMCC" --target="$tgt" --emit-pir "$TMPD/t2_atom128.c" -o "$TMPD/t2_${tgt}.pir"
+  check "2a. $tgt _Atomic __int128 HIR verify" "$PIRC" --verify-hir "$TMPD/t2_${tgt}.pir"
+  check "2b. $tgt _Atomic __int128 guards with & 15 + lock helpers" bash -c '
+    grep -q "and\.i64 .*, 15" "'"$TMPD/t2_${tgt}.pir"'" &&
+    grep -q "call @__pir_atomic_copy_n" "'"$TMPD/t2_${tgt}.pir"'" &&
+    grep -q "call @__pir_atomic_exch_n" "'"$TMPD/t2_${tgt}.pir"'" &&
+    grep -q "call @__pir_atomic_cas_n" "'"$TMPD/t2_${tgt}.pir"'"
+  '
+  check "2c. $tgt _Atomic __int128 misaligned interp exec" "$PIRC" --target="$tgt" --interp "$TMPD/t2_${tgt}.pir"
+done
+
+# ---------------------------------------------------------------------------
+# 3. IP16 over-alignment cap (never wraps mask to 0x0; >= 65536 errors cleanly)
+# ---------------------------------------------------------------------------
+cat > "$TMPD/t3_ip16_err.c" <<'EOF'
+int f(void) {
+  _Alignas(65536) int x = 42;
+  return x;
+}
+EOF
+if "$SLIMCC" --target=msp430-unknown-elf --emit-pir "$TMPD/t3_ip16_err.c" -o "$TMPD/t3_ip16_err.pir" 2>"$TMPD/t3_err.log"; then
+  fail "3a. msp430 _Alignas(65536) must error cleanly"
+else
+  check "3a. msp430 _Alignas(65536) errors cleanly" grep -q "exceeds 16-bit target" "$TMPD/t3_err.log"
+fi
+
+cat > "$TMPD/t3_ip16_align.c" <<'EOF'
+int f(void) {
+  _Alignas(16384) int x = 42;
+  return x;
+}
+int g(int n) {
+  _Alignas(32768) char vla[n];
+  vla[0] = 7;
+  return vla[0];
+}
+EOF
+"$SLIMCC" --target=msp430-unknown-elf --emit-pir "$TMPD/t3_ip16_align.c" -o "$TMPD/t3_ip16.pir"
+check "3b. msp430 over-aligned local(16384) & VLA(32768) HIR verify" "$PIRC" --verify-hir "$TMPD/t3_ip16.pir"
+check "3c. msp430 over-alignment masks are 0xc000 and 0x8000 (never 0x0)" bash -c '
+  grep -q "and\.i16 .*, 0xc000" "'"$TMPD/t3_ip16.pir"'" &&
+  grep -q "and\.i16 .*, 0x8000" "'"$TMPD/t3_ip16.pir"'" &&
+  ! grep -q "and\.i16 .*, 0x0$" "'"$TMPD/t3_ip16.pir"'"
+'
+
+# ---------------------------------------------------------------------------
+# 4. Cross-target OS predefined macros & SDK isolation
+# ---------------------------------------------------------------------------
+cat > "$TMPD/t4_linux.c" <<'EOF'
+#if !defined(__ELF__) || !defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+#error "bad linux macros"
+#endif
+int ok(void) { return 1; }
+EOF
+"$SLIMCC" --target=x86_64-unknown-linux-gnu --emit-pir "$TMPD/t4_linux.c" -o "$TMPD/t4_linux.pir"
+check "4a. Cross-target Linux defines __ELF__/__linux__ and not __APPLE__/_WIN32" "$PIRC" --verify-hir "$TMPD/t4_linux.pir"
+
+cat > "$TMPD/t4_win.c" <<'EOF'
+#if !defined(_WIN32) || !defined(_WIN64) || defined(__APPLE__) || defined(__linux__) || defined(__ELF__)
+#error "bad windows macros"
+#endif
+int ok(void) { return 2; }
+EOF
+"$SLIMCC" --target=x86_64-pc-windows-msvc --emit-pir "$TMPD/t4_win.c" -o "$TMPD/t4_win.pir"
+check "4b. Cross-target Windows defines _WIN32/_WIN64 and not __APPLE__/__linux__" "$PIRC" --verify-hir "$TMPD/t4_win.pir"
+
+cat > "$TMPD/t4_mac.c" <<'EOF'
+#if !defined(__APPLE__) || !defined(__MACH__) || defined(__linux__) || defined(__ELF__) || defined(_WIN32)
+#error "bad macOS macros"
+#endif
+int ok(void) { return 3; }
+EOF
+"$SLIMCC" --target=aarch64-apple-darwin --emit-pir "$TMPD/t4_mac.c" -o "$TMPD/t4_mac.pir"
+check "4c. Target macOS defines __APPLE__/__MACH__ and not __linux__/_WIN32" "$PIRC" --verify-hir "$TMPD/t4_mac.pir"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat > "$TMPD/t4_nomacsdk.c" <<'EOF'
+#include <TargetConditionals.h>
+int x;
+EOF
+  if "$SLIMCC" --target=x86_64-unknown-linux-gnu -E "$TMPD/t4_nomacsdk.c" >/dev/null 2>&1; then
+    fail "4d. Cross-targeting Linux on macOS must not include macOS SDK headers"
+  else
+    ok "4d. Cross-targeting Linux on macOS does not include macOS SDK headers"
+  fi
+fi
+
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

@@ -2327,13 +2327,6 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
         mips32_recompute_uses(c, alias);
     }
 
-    for (uint32_t v = 0u; v < nv; ++v) {
-        PirOperand tmp = {0};
-        tmp.kind = PIR_OPER_VAL;
-        tmp.u.val = mips32_canon_val(alias, v);
-        if (mips32_is_already_zext_subword(c, &tmp, 2u)) c->val_u16_bounded[v] = 1u;
-    }
-
     /* Pass 1d: Demanded-bits backward fixed-point to elide dead subword SEXT/ZEXT. */
     pir_isel_compute_demanded_bits32(fn, alias, c->skip_inst, c->val_demanded);
 
@@ -2405,6 +2398,8 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
                         ins->switch_cases[s].target.args[a].u.val < nv) {
                         PirValueId av = mips32_canon_val(alias, ins->switch_cases[s].target.args[a].u.val);
                         addr_taken[av] = true;
+                        const PirInst *ld = c->val_def[av];
+                        if (ld && ld->op == PIR_OP_LOAD) load_bad_use[(uint32_t)(ld - fn->insts.data)] = 1u;
                     }
                 }
             }
@@ -2430,6 +2425,14 @@ static void mips32_prescan_fusion(Mips32ISelCtx *c) {
     }
     free(load_has_sext);
     free(load_bad_use);
+
+    /* Compute val_u16_bounded AFTER ext_elided & load_signed_ext are finalized. */
+    for (uint32_t v = 0u; v < nv; ++v) {
+        PirOperand tmp = {0};
+        tmp.kind = PIR_OPER_VAL;
+        tmp.u.val = mips32_canon_val(alias, v);
+        if (mips32_is_already_zext_subword(c, &tmp, 2u)) c->val_u16_bounded[v] = 1u;
+    }
 
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];

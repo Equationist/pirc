@@ -145,14 +145,22 @@ bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,
     out->kind      = PIR_ABI_DIRECT;
     out->reg_count = 1u;
     out->regs[0]   = ty;
-    uint32_t pairs = (uint32_t)((ly.size + 1u) / 2u);
-    if (pairs == 0u) pairs = 1u;
-    if (st->gp_used + pairs <= 9u) {
-        out->gp_used = pairs;
-        st->gp_used += pairs;
+    uint32_t pairs = 0u;
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        /* AVR has no SIMD regs: scalarized lanes each consume ceil(elem_bytes / 2) pairs
+         * (e.g. v8i8 -> 8 x i8 -> 8 register pairs, not 4). */
+        uint32_t lanes = pir_vec_lanes(ty.u.vec);
+        uint32_t ebytes = pir_scalar_bits(pir_vec_elem_scalar(ty.u.vec), target->ptr_bytes) / 8u;
+        uint32_t lpairs = (ebytes + 1u) / 2u;
+        if (lpairs == 0u) lpairs = 1u;
+        pairs = lanes * lpairs;
     } else {
-        st->gp_used = 9u;
+        pairs = (uint32_t)((ly.size + 1u) / 2u);
     }
+    if (pairs == 0u) pairs = 1u;
+    uint32_t rem = (st->gp_used < 9u) ? (9u - st->gp_used) : 0u;
+    out->gp_used = (pairs < rem) ? pairs : rem;
+    st->gp_used += out->gp_used;
     return true;
 }
 

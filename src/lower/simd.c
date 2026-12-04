@@ -4,6 +4,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/abi.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -260,27 +261,27 @@ static bool is_vec_cast_op(PirOpcode op) {
 static void set_simd_sret_cabi(const PirTargetSpec *target, PirCallingConv cc,
                                PirType orig_ret_ty, PirCabiRetInfo *cabi_ret) {
     if (cc != PIR_CC_C) return;
-    memset(cabi_ret, 0, sizeof(*cabi_ret));
-    if (target->arch == PIR_ARCH_ARM64) {
-        cabi_ret->kind = PIR_CABI_RET_SRET_X8;
-    } else if (target->arch == PIR_ARCH_X86_64) {
-        if (target->os != PIR_OS_WINDOWS && target->caps.max_simd_bits == 128u &&
-            orig_ret_ty.kind == PIR_TYPE_VECTOR && pir_vec_bits(orig_ret_ty.u.vec) == 256u) {
-            /* SysV AMD64 without AVX returns bare 256-bit vectors split across (xmm0, xmm1). */
-            PirType pty;
-            uint32_t cnt = 0u;
-            pir_vec_split_spec(orig_ret_ty.u.vec, 128u, &pty, &cnt);
-            cabi_ret->kind      = PIR_CABI_RET_MULTI_REG;
-            cabi_ret->reg_count = cnt;
-            for (uint32_t k = 0u; k < cnt && k < 8u; ++k) {
-                cabi_ret->regs[k] = pty;
-            }
-            cabi_ret->agg_size  = 32u;
-            cabi_ret->agg_align = 16u;
-        } else {
-            cabi_ret->kind = PIR_CABI_RET_SRET_RAX;
+    if (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS &&
+        target->caps.max_simd_bits == 128u &&
+        orig_ret_ty.kind == PIR_TYPE_VECTOR && pir_vec_bits(orig_ret_ty.u.vec) == 256u) {
+        /* SysV AMD64 without AVX returns bare 256-bit vectors split across (xmm0, xmm1). */
+        memset(cabi_ret, 0, sizeof(*cabi_ret));
+        PirType pty;
+        uint32_t cnt = 0u;
+        pir_vec_split_spec(orig_ret_ty.u.vec, 128u, &pty, &cnt);
+        cabi_ret->kind      = PIR_CABI_RET_MULTI_REG;
+        cabi_ret->reg_count = cnt;
+        for (uint32_t k = 0u; k < cnt && k < 8u; ++k) {
+            cabi_ret->regs[k] = pty;
         }
+        cabi_ret->agg_size  = 32u;
+        cabi_ret->agg_align = 16u;
+        return;
     }
+    uint64_t vsz = (orig_ret_ty.kind == PIR_TYPE_VECTOR)
+                   ? (uint64_t)(pir_vec_bits(orig_ret_ty.u.vec) / 8u) : 0u;
+    uint32_t val = (vsz > 0u && vsz <= 32u) ? (uint32_t)vsz : 16u;
+    pir_abi_set_hidden_sret_cabi(target, vsz, val, cabi_ret);
 }
 
 static PirValueId split_simd_signature(PirModule *mod, const PirTargetSpec *target,
@@ -485,6 +486,23 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                 } else if (copy.op == PIR_OP_SWITCH) {
                     for (uint32_t c = 0u; c < slot->switch_case_count; ++c) {
                         expand_branch_target_simd(mod, &slot->switch_cases[c].target, splits, orig_vals, max_bits);
+                    }
+                }
+                PIR_VEC_PUSH(&new_insts, iid);
+                continue;
+            }
+
+            if (copy.op == PIR_OP_DBG_VALUE) {
+                PirInst *slot = &fn->insts.data[iid];
+                if (slot->operand_count == 1u) {
+                    PirOperand *ao = &slot->operands[0];
+                    bool dead_vec = (ao->kind == PIR_OPER_VAL && ao->u.val < orig_vals &&
+                                     splits[ao->u.val].count > 0u) ||
+                                    needs_split(ao->type, max_bits);
+                    if (dead_vec) {
+                        memset(ao, 0, sizeof(*ao));
+                        ao->kind = PIR_OPER_UNDEF;
+                        ao->type = pir_type_scalar(PIR_SCALAR_I8);
                     }
                 }
                 PIR_VEC_PUSH(&new_insts, iid);

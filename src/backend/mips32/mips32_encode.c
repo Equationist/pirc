@@ -15,6 +15,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/mips32/mips32_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -229,20 +230,6 @@ static void enc_bcc(Mips32EncCtx *ctx, MCond c, uint32_t rs1, uint32_t rs2, uint
     uint32_t br  = m_i(br_nz ? 5u : 4u, 1u, 0u, 0);
     uint32_t inv = m_i(br_nz ? 4u : 5u, 1u, 0u, 0);
     enc_br16_block(ctx, br, inv, dst_blk);
-}
-
-static uint32_t mips32_max_inst_words(const MInst *ins) {
-    if (ins->op == MI_RV32_ATOMIC_CAS) return 32u;
-    if (ins->op == MI_RV32_ATOMIC_RMW) return 28u;
-    if (ins->op == MI_RV32_SWITCH_TBL) return 16u;
-    if (ins->op == MI_RV32_FCVT_F_WU || ins->op == MI_RV32_FCVT_WU_F) return 16u;
-    if (ins->op == MI_RV32_BCC || ins->op == MI_T2_BCI || ins->op == MI_T2_FBC ||
-        ins->op == MI_RV32_CALL ||
-        ins->op == MI_RV32_LI || ins->op == MI_RV32_SYM_ADDR ||
-        ins->op == MI_RV32_TLS_ADDR || ins->op == MI_RV32_LOAD_IMM_F64) {
-        return 6u;
-    }
-    return 3u;
 }
 
 static bool encode_inst(Mips32EncCtx *ctx, const MFunc *mf, const MInst *ins) {

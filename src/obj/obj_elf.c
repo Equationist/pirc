@@ -474,10 +474,16 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
     }
     uint32_t elf_sym_count = 1u + nsec;
 
+    bool reloc_ok = true;
+
     /* Pass 1: defined LOCAL symbols */
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (!sy->is_defined || sy->bind != PIR_SYM_LOCAL) continue;
+        if (sy->sec_idx >= nsec) {
+            reloc_ok = false;
+            break;
+        }
         uint32_t name_off = strtab_add(&strtab, sy->name);
         uint8_t stt = (sy->type == PIR_SYM_FUNC)   ? ELF_STT_FUNC
                     : (sy->type == PIR_SYM_OBJECT) ? ELF_STT_OBJECT
@@ -493,9 +499,13 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
     uint32_t first_global = elf_sym_count;
 
     /* Pass 2: GLOBAL / WEAK / HIDDEN / UNDEF symbols */
-    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+    for (uint32_t i = 0u; i < obj->sym_len && reloc_ok; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (sy->is_defined && sy->bind == PIR_SYM_LOCAL) continue;
+        if (sy->is_defined && sy->sec_idx >= nsec) {
+            reloc_ok = false;
+            break;
+        }
         uint32_t name_off = strtab_add(&strtab, sy->name);
         uint8_t stb = ELF_STB_GLOBAL;
         uint8_t stv = ELF_STV_DEFAULT;
@@ -522,42 +532,37 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
     PirByteBuf *rel_bufs = (PirByteBuf *)calloc(nsec + 1u, sizeof(PirByteBuf));
     if (!rel_bufs) abort();
     uint32_t n_rel_secs = 0u;
-    bool reloc_ok = true;
     for (uint32_t si = 0u; si < nsec && reloc_ok; ++si) {
         const PirObjSec *s = &obj->secs[si];
         for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
             const PirObjReloc *r = &s->relocs[ri];
+            if (r->sym_idx >= obj->sym_len) {
+                reloc_ok = false;
+                break;
+            }
             int64_t addend = r->addend;
             if (r->kind == PIR_REL_REL32 && r->sub_sym_idx != UINT32_MAX) {
-                const PirObjSym *a = &obj->syms[r->sym_idx];
-                const PirObjSym *b = &obj->syms[r->sub_sym_idx];
-                if (r->sym_idx == r->sub_sym_idx) {
-                    if (!sec_copies[si] || r->offset + 4u > s->len) {
-                        reloc_ok = false;
-                        break;
-                    }
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)(int32_t)addend, be);
-                    continue;
-                }
-                if (a->is_defined && b->is_defined && a->sec_idx == b->sec_idx &&
-                    a->bind != PIR_SYM_WEAK && b->bind != PIR_SYM_WEAK) {
-                    if (!sec_copies[si] || r->offset + 4u > s->len) {
-                        reloc_ok = false;
-                        break;
-                    }
-                    uint64_t a_val = a->offset | ((ai.is_thumb && a->type == PIR_SYM_FUNC) ? 1u : 0u);
-                    uint64_t b_val = b->offset | ((ai.is_thumb && b->type == PIR_SYM_FUNC) ? 1u : 0u);
-                    int32_t delta = (int32_t)((int64_t)a_val + addend - (int64_t)b_val);
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, (uint32_t)delta, be);
-                    continue;
-                }
-                if (!b->is_defined || b->sec_idx != si || b->bind == PIR_SYM_WEAK) {
-                    /* Single ELF PC-rel relocation cannot subtract a symbol in another section or weak/undef. */
+                PirObjRel32Result rr = pir_obj_resolve_rel32_sub(
+                    obj, si, sec_copies[si], r, be, ai.is_thumb, &addend);
+                if (rr == PIR_REL32_ERROR) {
                     reloc_ok = false;
                     break;
                 }
-                uint64_t b_val = b->offset | ((ai.is_thumb && b->type == PIR_SYM_FUNC) ? 1u : 0u);
-                addend += (int64_t)r->offset - (int64_t)b_val;
+                if (rr == PIR_REL32_RESOLVED) {
+                    continue;
+                }
+            }
+            uint64_t min_width = 0u;
+            if (r->kind == PIR_REL_ABS64) {
+                min_width = 8u;
+            } else if (r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_REL32) {
+                min_width = 4u;
+            } else if (r->kind == PIR_REL_ABS16 || r->kind == PIR_REL_ABS16_PM) {
+                min_width = 2u;
+            }
+            if (min_width > 0u && !pir_obj_sec_in_bounds(s, sec_copies[si], r->offset, min_width)) {
+                reloc_ok = false;
+                break;
             }
             uint32_t rtype = elf_reloc_type(&ai, target->arch, r, &addend);
             if (rtype == 0u) {
@@ -580,20 +585,45 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
                     pir_bb_u64(&rel_bufs[si], ((uint64_t)esym << 32u) | (uint64_t)rtype, be);
                 }
                 pir_bb_u64(&rel_bufs[si], (uint64_t)addend, be);
-            } else if (ai.use_rel) {
-                /* ELF32 SHT_REL (8 bytes): patch explicit addend for generic 32-bit data relocs */
-                if ((r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_REL32) &&
-                    addend != 0 && sec_copies[si] && r->offset + 4u <= s->len) {
-                    uint32_t cur = pir_buf_read_u32(sec_copies[si] + r->offset, be);
-                    pir_buf_patch_u32(sec_copies[si] + r->offset, cur + (uint32_t)(int32_t)addend, be);
-                }
-                pir_bb_u32(&rel_bufs[si], (uint32_t)r->offset, be);
-                pir_bb_u32(&rel_bufs[si], ((esym & 0xFFFFFFu) << 8u) | (rtype & 0xFFu), be);
             } else {
-                /* ELF32 SHT_RELA (12 bytes) */
-                pir_bb_u32(&rel_bufs[si], (uint32_t)r->offset, be);
-                pir_bb_u32(&rel_bufs[si], ((esym & 0xFFFFFFu) << 8u) | (rtype & 0xFFu), be);
-                pir_bb_u32(&rel_bufs[si], (uint32_t)(int32_t)addend, be);
+                if (r->offset > UINT32_MAX || esym > 0xFFFFFFu) {
+                    reloc_ok = false;
+                    break;
+                }
+                if (ai.use_rel) {
+                    /* ELF32 SHT_REL (8 bytes): patch explicit addend for generic 32-bit data relocs */
+                    if (r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_REL32) {
+                        if (addend != 0) {
+                            uint32_t cur = 0u;
+                            if (addend < INT32_MIN || addend > INT32_MAX ||
+                                !pir_obj_sec_read_u32(s, sec_copies[si], r->offset, be, &cur)) {
+                                reloc_ok = false;
+                                break;
+                            }
+                            int64_t sum = (int64_t)(int32_t)cur + addend;
+                            if (sum < INT32_MIN || sum > INT32_MAX ||
+                                !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
+                                                       (uint32_t)(int32_t)sum, be)) {
+                                reloc_ok = false;
+                                break;
+                            }
+                        }
+                    } else if (addend != 0) {
+                        reloc_ok = false;
+                        break;
+                    }
+                    pir_bb_u32(&rel_bufs[si], (uint32_t)r->offset, be);
+                    pir_bb_u32(&rel_bufs[si], ((esym & 0xFFFFFFu) << 8u) | (rtype & 0xFFu), be);
+                } else {
+                    /* ELF32 SHT_RELA (12 bytes) */
+                    if (addend < INT32_MIN || addend > INT32_MAX) {
+                        reloc_ok = false;
+                        break;
+                    }
+                    pir_bb_u32(&rel_bufs[si], (uint32_t)r->offset, be);
+                    pir_bb_u32(&rel_bufs[si], ((esym & 0xFFFFFFu) << 8u) | (rtype & 0xFFu), be);
+                    pir_bb_u32(&rel_bufs[si], (uint32_t)(int32_t)addend, be);
+                }
             }
         }
         if (rel_bufs[si].len > 0u) n_rel_secs++;

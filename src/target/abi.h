@@ -27,6 +27,7 @@ typedef struct {
     uint32_t        reg_count;
     uint32_t        gp_used;
     uint32_t        fp_used;
+    uint32_t        vec_used;
     uint32_t        pad_gp_before; /* Dummy i64 GP pads (e.g. odd-reg or all-or-nothing spill) */
     uint32_t        pad_fp_before; /* Dummy f64 FP pads (all-or-nothing HFA/HVA spill) */
     uint32_t        stack_align;   /* Stack slot alignment override when spilled (0 = default) */
@@ -38,6 +39,7 @@ typedef struct {
 typedef struct {
     uint32_t gp_used;
     uint32_t fp_used;
+    uint32_t vec_used;
 } PirAbiRegState;
 
 /* Unified variadic argument plan derived directly from pir_abi_classify_param */
@@ -76,8 +78,18 @@ typedef struct {
 
 bool     pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, uint32_t max_elems,
-                          bool allow_vec, bool allow_union, bool reject_packed,
+                          uint16_t min_vec_bits, bool allow_union, bool reject_packed,
                           PirAbiHfaInfo *out);
+
+/* Shared hidden-sret cabi_ret metadata helper (cabi.c, simd.c, wide_int.c) */
+void     pir_abi_set_hidden_sret_cabi(const PirTargetSpec *target, uint64_t size,
+                                      uint32_t align, PirCabiRetInfo *out);
+
+/* Shared RISC-V ILP32D / LP64D hardware-FP struct flattening helper */
+bool     pir_abi_riscv_try_fp_struct(const PirModule *mod, const PirTargetSpec *target,
+                                     PirType agg_ty, uint32_t max_int_bytes,
+                                     uint32_t avail_gp, uint32_t avail_fp,
+                                     PirAbiArgInfo *out);
 
 /* Shared 16-bit MCU ABI classifier (MSP430, PIC18/PIC16, i8051) */
 bool     pir_abi_mcu16_param(const PirModule *mod, const PirTargetSpec *target,

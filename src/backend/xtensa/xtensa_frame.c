@@ -408,14 +408,16 @@ static void xt_peephole_and_schedule_block(MBlock *blk, MPReg frame_base) {
             ins->ops[2].kind == MOP_IMM) {
             int64_t off = ins->ops[2].u.imm;
             MPReg   src = ins->ops[0].u.preg;
-            bool updated = false;
+            /* Purge any tracked 4-byte entry whose range overlaps [off, off + 4). */
+            uint32_t out_n = 0u;
             for (uint32_t k = 0u; k < nstlf; ++k) {
-                if (stlf[k].off == off) { stlf[k].reg = src; updated = true; break; }
+                if (!(stlf[k].off + 4 > off && off + 4 > stlf[k].off)) {
+                    stlf[out_n++] = stlf[k];
+                }
             }
-            if (!updated) {
-                if (nstlf < 16u) { stlf[nstlf].off = off; stlf[nstlf].reg = src; nstlf++; }
-                else { memmove(&stlf[0], &stlf[1], 15u * sizeof(XtStlf)); stlf[15].off = off; stlf[15].reg = src; }
-            }
+            nstlf = out_n;
+            if (nstlf < 16u) { stlf[nstlf].off = off; stlf[nstlf].reg = src; nstlf++; }
+            else { memmove(&stlf[0], &stlf[1], 15u * sizeof(XtStlf)); stlf[15].off = off; stlf[15].reg = src; }
             continue;
         }
         if (ins->op == MI_RV32_ST) {

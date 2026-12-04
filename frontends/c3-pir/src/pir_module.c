@@ -133,7 +133,7 @@ static void img_emit_braced_body(PirBuf *b, PirDataImage *img)
 			}
 			else if (img->relocs[ridx].addend < 0)
 			{
-				pir_buf_printf(b, " - %" PRId64, -img->relocs[ridx].addend);
+				pir_buf_printf(b, " - %" PRIu64, 0ULL - (uint64_t)img->relocs[ridx].addend);
 			}
 			pos += (size_t)img->ptr_bytes;
 			ridx++;
@@ -448,8 +448,11 @@ static bool eval_const_i64(Expr *e, int64_t *out)
 		case EXPR_EXT_TRUNC:
 		case EXPR_RVALUE:
 		case EXPR_PTR_TO_INT:
-		case EXPR_INT_TO_BOOL:
 			return eval_const_i64(e->inner_expr, out);
+		case EXPR_INT_TO_BOOL:
+			if (!eval_const_i64(e->inner_expr, out)) return false;
+			*out = (*out != 0) ? 1 : 0;
+			return true;
 		default:
 			return false;
 	}
@@ -1553,12 +1556,12 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			}
 			else
 			{
-				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s%s", i, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(pt));
+				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s%s", i, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(ctx, pt));
 			}
 		}
 		pir_buf_append(&ctx->funcs_buf, ") -> ");
 		if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "void cc \"c\" {\n");
-		else pir_buf_printf(&ctx->funcs_buf, "%s cc \"c\"%s {\n", pir_scalar_type_str(ctx, rtype), pir_small_int_ext_attr(rtype));
+		else pir_buf_printf(&ctx->funcs_buf, "%s cc \"c\"%s {\n", pir_scalar_type_str(ctx, rtype), pir_small_int_ext_attr(ctx, rtype));
 
 		pir_buf_printf(&ctx->funcs_buf,
 			".entry:\n"
@@ -1801,12 +1804,14 @@ static void try_emit_func(PirContext *ctx, Decl *fn)
 void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 {
 	ctx->target_triple  = g_pir_bridge.target_triple ? g_pir_bridge.target_triple : pir_default_host_triple();
+	snprintf(ctx->arch, sizeof(ctx->arch), "%s", g_pir_bridge.arch);
 	ctx->emit_debug_loc = g_pir_bridge.emit_debug_loc;
 	ctx->interp_mode    = g_pir_bridge.interp_mode;
 	ctx->is_big_endian  = g_pir_bridge.is_big_endian;
 	ctx->ptr_bytes      = g_pir_bridge.ptr_bytes > 0 ? g_pir_bridge.ptr_bytes : (compiler.platform.width_pointer / 8);
 	if (ctx->ptr_bytes != 2 && ctx->ptr_bytes != 4 && ctx->ptr_bytes != 8) ctx->ptr_bytes = 8;
 	ctx->ptr_align      = g_pir_bridge.ptr_align > 0 ? g_pir_bridge.ptr_align : ctx->ptr_bytes;
+	ctx->c_int_bytes    = g_pir_bridge.c_int_bytes > 0 ? g_pir_bridge.c_int_bytes : (ctx->ptr_bytes == 2 ? 2 : 4);
 	ctx->iptr_ty        = (ctx->ptr_bytes == 2) ? "i16" : (ctx->ptr_bytes == 4) ? "i32" : "i64";
 
 	pir_buf_init(&ctx->files_buf);

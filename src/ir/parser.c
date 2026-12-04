@@ -1572,6 +1572,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_EXTRACT: {
             PirOperand vec;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &vec)) goto fail;
+            assign_literal_type(&vec, inst.ty);
             PIR_VEC_PUSH(&ops, vec);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
@@ -1585,6 +1586,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_INSERT: {
             PirOperand vec, sc;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &vec)) goto fail;
+            assign_literal_type(&vec, inst.ty);
             PIR_VEC_PUSH(&ops, vec);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &sc)) goto fail;
@@ -1604,9 +1606,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_SHUFFLE: {
             PirOperand v1, v2;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &v1)) goto fail;
+            assign_literal_type(&v1, inst.ty);
             PIR_VEC_PUSH(&ops, v1);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &v2)) goto fail;
+            assign_literal_type(&v2, inst.ty);
             PIR_VEC_PUSH(&ops, v2);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
             PIR_VEC(uint8_t) mask = {0};

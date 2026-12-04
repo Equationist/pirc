@@ -25,6 +25,7 @@
 
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/s390x/s390x_common.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +69,9 @@ static void emit_slot_store(MInstVec *out, MPReg src, MPReg base, int64_t off, u
 }
 
 static bool s390x_is_pure_def(const MInst *ins) {
+    if (ins->op_count > 0u && ins->ops[0].kind == MOP_PREG && ins->ops[0].u.preg == S390_SP) {
+        return false;
+    }
     switch ((int)ins->op) {
         case MI_T2_LI:
         case MI_T2_MOV:
@@ -308,7 +312,7 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
                 l->ops[0].kind == MOP_PREG && l->ops[1].kind == MOP_PREG && l->ops[2].kind == MOP_IMM &&
                 a->ops[0].u.preg == l->ops[0].u.preg && a->ops[0].u.preg == l->ops[1].u.preg &&
                 a->ops[1].u.preg != S390_R0 && a->ops[2].u.preg != S390_R0 &&
-                l->ops[2].u.imm >= -524288 && l->ops[2].u.imm <= 524287) {
+                s390_fits_s20(l->ops[2].u.imm)) {
                 MInst idx_ld = minst_make_4(MI_T2_LD_IDX, l->width, l->loc_idx,
                     l->ops[0], a->ops[1], a->ops[2], l->ops[2]);
                 idx_ld.is_signed = l->is_signed;

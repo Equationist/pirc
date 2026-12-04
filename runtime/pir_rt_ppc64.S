@@ -178,7 +178,7 @@ _pir_ppc64_halt:
     b     2b
     .size _pir_ppc64_halt, .-_pir_ppc64_halt
 
-    /* int __pir_setjmp(void *env) / setjmp — saves r1, r2, LR, CR, r14..r31, f14..f31 */
+    /* int __pir_setjmp(void *env) / setjmp — saves r1, r2, LR, CR, r14..r31, f14..f31, v20..v31 (512B) */
     .globl __pir_setjmp
     .type __pir_setjmp, @function
     .globl setjmp
@@ -227,6 +227,31 @@ setjmp:
     stfd  29, 296(3)
     stfd  30, 304(3)
     stfd  31, 312(3)
+    /* Save callee-saved AltiVec/VSX v20..v31 (vs52..vs63) at offsets 320..496. */
+    addi  5, 3, 320
+    stxvd2x 52, 0, 5
+    addi  5, 5, 16
+    stxvd2x 53, 0, 5
+    addi  5, 5, 16
+    stxvd2x 54, 0, 5
+    addi  5, 5, 16
+    stxvd2x 55, 0, 5
+    addi  5, 5, 16
+    stxvd2x 56, 0, 5
+    addi  5, 5, 16
+    stxvd2x 57, 0, 5
+    addi  5, 5, 16
+    stxvd2x 58, 0, 5
+    addi  5, 5, 16
+    stxvd2x 59, 0, 5
+    addi  5, 5, 16
+    stxvd2x 60, 0, 5
+    addi  5, 5, 16
+    stxvd2x 61, 0, 5
+    addi  5, 5, 16
+    stxvd2x 62, 0, 5
+    addi  5, 5, 16
+    stxvd2x 63, 0, 5
     li    3, 0
     blr
     .size setjmp, .-setjmp
@@ -279,13 +304,38 @@ longjmp:
     lfd   29, 296(3)
     lfd   30, 304(3)
     lfd   31, 312(3)
+    /* Restore callee-saved AltiVec/VSX v20..v31 (vs52..vs63) from offsets 320..496. */
+    addi  6, 3, 320
+    lxvd2x 52, 0, 6
+    addi  6, 6, 16
+    lxvd2x 53, 0, 6
+    addi  6, 6, 16
+    lxvd2x 54, 0, 6
+    addi  6, 6, 16
+    lxvd2x 55, 0, 6
+    addi  6, 6, 16
+    lxvd2x 56, 0, 6
+    addi  6, 6, 16
+    lxvd2x 57, 0, 6
+    addi  6, 6, 16
+    lxvd2x 58, 0, 6
+    addi  6, 6, 16
+    lxvd2x 59, 0, 6
+    addi  6, 6, 16
+    lxvd2x 60, 0, 6
+    addi  6, 6, 16
+    lxvd2x 61, 0, 6
+    addi  6, 6, 16
+    lxvd2x 62, 0, 6
+    addi  6, 6, 16
+    lxvd2x 63, 0, 6
     mtlr  0
     mtcr  5
     cmpwi 4, 0
     bne   1f
     li    4, 1
 1:
-    mr    3, 4
+    extsw 3, 4
     blr
     .size longjmp, .-longjmp
     .size __pir_longjmp, .-__pir_longjmp

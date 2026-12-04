@@ -1232,18 +1232,71 @@ bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *di
 
 /* Check whether a PIR_OP_TAILCALL* can be executed as a true zero-stack-growth
  * native tail jump on the target backend (all args in registers, native types, no alloca_dyn). */
-static bool tailcall_is_native_eligible(const PirTargetSpec *target, const PirFunction *fn,
-                                        bool fn_has_dyn_stack, const PirInst *ins) {
+static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpec *target,
+                                        const PirFunction *fn, bool fn_has_dyn_stack,
+                                        const PirInst *ins) {
     if (!target->caps.has_tailcall || fn_has_dyn_stack ||
         fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
         return false;
     }
+    if ((fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
+        return false;
+    }
+
+    bool callee_variadic = false;
+    uint32_t callee_attrs = 0u;
+    PirCabiRetInfo callee_cabi_ret;
+    memset(&callee_cabi_ret, 0, sizeof(callee_cabi_ret));
+    const PirParamDecl *callee_params = NULL;
+    uint32_t callee_param_count = 0u;
+
+    if (ins->op == PIR_OP_TAILCALL) {
+        if (ins->operand_count < 1u || ins->operands[0].kind != PIR_OPER_SYM ||
+            ins->operands[0].u.sym.id >= mod->funcs.len) {
+            return false;
+        }
+        const PirFunction *cfn = &mod->funcs.data[ins->operands[0].u.sym.id];
+        callee_variadic    = cfn->is_variadic;
+        callee_attrs       = cfn->attrs;
+        callee_cabi_ret    = cfn->cabi_ret;
+        callee_params      = cfn->params;
+        callee_param_count = cfn->param_count;
+    } else if (ins->op == PIR_OP_TAILCALL_INDIRECT) {
+        if (ins->sig_id >= mod->sigs.len) {
+            return false;
+        }
+        const PirSigDef *csig = &mod->sigs.data[ins->sig_id];
+        callee_variadic    = csig->is_variadic;
+        callee_attrs       = csig->attrs;
+        callee_cabi_ret    = csig->cabi_ret;
+        callee_params      = csig->params;
+        callee_param_count = csig->param_count;
+    } else {
+        return false;
+    }
+
+    if (callee_variadic || callee_cabi_ret.kind != PIR_CABI_RET_NONE) {
+        return false;
+    }
+    if ((callee_attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
+        return false;
+    }
+    for (uint32_t p = 0u; p < callee_param_count; ++p) {
+        if ((callee_params[p].attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u ||
+            callee_params[p].abi_byval_size > 0u || callee_params[p].abi_force_stack) {
+            return false;
+        }
+    }
+
     uint32_t fn_rc = pir_fn_ret_count(fn);
     for (uint32_t r = 0u; r < fn_rc; ++r) {
         if (!multiret_type_is_native_lir(target, pir_fn_ret_type(fn, r))) return false;
     }
     uint32_t gp = 0u, fp = 0u, total = 0u;
     for (uint32_t k = 1u; k < ins->operand_count; ++k) {
+        if (ins->operands[k].call_byval_size > 0u || ins->operands[k].call_force_stack) {
+            return false;
+        }
         PirType t = ins->operands[k].type;
         if (!multiret_type_is_native_lir(target, t)) return false;
         bool is_fp = (t.kind == PIR_TYPE_VECTOR) ||
@@ -1285,7 +1338,7 @@ static bool pir_lower_tailcalls(PirModule *mod, const PirTargetSpec *target, Pir
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst copy  = fn->insts.data[iid];
                 if ((copy.op != PIR_OP_TAILCALL && copy.op != PIR_OP_TAILCALL_INDIRECT) ||
-                    tailcall_is_native_eligible(target, fn, has_dyn, &copy)) {
+                    tailcall_is_native_eligible(mod, target, fn, has_dyn, &copy)) {
                     PIR_VEC_PUSH(&out, iid);
                     continue;
                 }

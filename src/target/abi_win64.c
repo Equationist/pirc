@@ -13,6 +13,11 @@ static void classify_win64_agg(const PirModule *mod, const PirTargetSpec *target
                                PirType agg_ty, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
+    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
+        out->kind      = PIR_ABI_DIRECT;
+        out->reg_count = 0u;
+        return;
+    }
     if (ly.size == 1u || ly.size == 2u || ly.size == 4u || ly.size == 8u) {
         PirScalarType sc = (ly.size == 1u) ? PIR_SCALAR_I8
                          : (ly.size == 2u) ? PIR_SCALAR_I16
@@ -32,6 +37,9 @@ bool pir_abi_win64_param(const PirModule *mod, const PirTargetSpec *target,
     memset(out, 0, sizeof(*out));
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         classify_win64_agg(mod, target, pd->abi_type, out);
+        if (out->kind == PIR_ABI_DIRECT && out->reg_count == 0u) {
+            return true;
+        }
     } else {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->type);
         if (ly.size > 8u || pd->type.kind == PIR_TYPE_VECTOR) {

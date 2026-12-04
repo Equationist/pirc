@@ -36,111 +36,6 @@
 
 #include "lower/lower.h"
 
-typedef struct {
-    bool     valid;
-    uint32_t count;
-    PirType  tys[2];
-    uint64_t offs[2];
-    uint32_t fp_cnt;
-    uint32_t gp_cnt;
-} Rv32FpStructWalk;
-
-static void walk_rv32_fp_struct(const PirModule *mod, const PirTargetSpec *target,
-                                PirType ty, uint64_t base_off, Rv32FpStructWalk *w) {
-    if (!w->valid) return;
-    if (ty.kind == PIR_TYPE_SCALAR) {
-        if (ty.u.scalar == PIR_SCALAR_VOID) return;
-        if (w->count >= 2u) {
-            w->valid = false;
-            return;
-        }
-        PirTypeLayout ly = pir_type_layout(mod, target, ty);
-        if (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64) {
-            w->tys[w->count]  = ty;
-            w->offs[w->count] = base_off;
-            w->count++;
-            w->fp_cnt++;
-            return;
-        }
-        if (ly.size <= 4u &&
-            (ty.u.scalar == PIR_SCALAR_I8 || ty.u.scalar == PIR_SCALAR_I16 ||
-             ty.u.scalar == PIR_SCALAR_I32 || ty.u.scalar == PIR_SCALAR_PTR)) {
-            w->tys[w->count]  = ty;
-            w->offs[w->count] = base_off;
-            w->count++;
-            w->gp_cnt++;
-            if (w->gp_cnt > 1u) w->valid = false;
-            return;
-        }
-        w->valid = false;
-        return;
-    }
-    if (ty.kind == PIR_TYPE_VECTOR) {
-        w->valid = false;
-        return;
-    }
-    /* PIR_TYPE_NAMED_AGG */
-    uint32_t aid = ty.u.agg_id;
-    if (aid >= mod->agg_types.len) {
-        w->valid = false;
-        return;
-    }
-    const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_UNION) {
-        w->valid = false;
-        return;
-    }
-    if (agg->kind == PIR_AGG_ARRAY) {
-        if (agg->array_len == 0u) return;
-        PirTypeLayout el = pir_type_layout(mod, target, agg->elem_type);
-        if (el.size == 0u || pir_abi_is_pad_only_agg(mod, agg->elem_type)) return;
-        if (agg->array_len > 2u) {
-            w->valid = false;
-            return;
-        }
-        for (uint64_t i = 0u; i < agg->array_len && w->valid; ++i) {
-            walk_rv32_fp_struct(mod, target, agg->elem_type, base_off + i * el.size, w);
-        }
-        return;
-    }
-    /* PIR_AGG_STRUCT, PIR_AGG_PACKED_STRUCT, or PIR_AGG_LAYOUT */
-    bool is_packed = (agg->kind == PIR_AGG_PACKED_STRUCT);
-    uint64_t pos = 0u;
-    for (uint32_t i = 0u; i < agg->field_count && w->valid; ++i) {
-        PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-        uint64_t foff = (agg->kind == PIR_AGG_LAYOUT)
-                        ? (agg->field_offsets ? agg->field_offsets[i] : 0u)
-                        : (is_packed ? pos : pir_abi_align_up(pos, fl.align));
-        walk_rv32_fp_struct(mod, target, agg->fields[i], base_off + foff, w);
-        pos = foff + fl.size;
-    }
-}
-
-static bool try_rv32_fp_struct(const PirModule *mod, const PirTargetSpec *target,
-                               PirType agg_ty, uint32_t avail_gp, uint32_t avail_fp,
-                               PirAbiArgInfo *out) {
-    Rv32FpStructWalk w;
-    memset(&w, 0, sizeof(w));
-    w.valid = true;
-    walk_rv32_fp_struct(mod, target, agg_ty, 0u, &w);
-    if (!w.valid || w.fp_cnt == 0u || w.count == 0u || w.count > 2u) {
-        return false;
-    }
-    if (w.fp_cnt > avail_fp || w.gp_cnt > avail_gp) {
-        return false;
-    }
-    out->kind            = PIR_ABI_DIRECT;
-    out->reg_count       = w.count;
-    out->gp_used         = w.gp_cnt;
-    out->fp_used         = w.fp_cnt;
-    out->has_reg_offsets = true;
-    for (uint32_t i = 0u; i < w.count; ++i) {
-        out->regs[i]        = w.tys[i];
-        out->reg_offsets[i] = w.offs[i];
-    }
-    return true;
-}
-
 bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
@@ -155,7 +50,7 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
         }
         uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
         uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
-        if (try_rv32_fp_struct(mod, target, pd->abi_type, avail_gp, avail_fp, out)) {
+        if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 4u, avail_gp, avail_fp, out)) {
             st->gp_used += out->gp_used;
             st->fp_used += out->fp_used;
             return true;
@@ -273,7 +168,7 @@ bool pir_abi_rv32_retbuf(const PirModule *mod, const PirTargetSpec *target,
         return true;
     }
     /* Return registers on ILP32D: up to 2 GP (a0, a1) and/or 2 FP (fa0, fa1). */
-    if (try_rv32_fp_struct(mod, target, agg_ty, 2u, 2u, out)) {
+    if (pir_abi_riscv_try_fp_struct(mod, target, agg_ty, 4u, 2u, 2u, out)) {
         return true;
     }
     if (ly.size <= 8u) {

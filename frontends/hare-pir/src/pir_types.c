@@ -278,8 +278,33 @@ pir_vkind_bits(enum pir_vkind k)
 	abort();
 }
 
+void
+pir_type_reg_set_target(struct pir_type_reg *reg, const char *target_triple)
+{
+	reg->ext_i32 = false;
+	if (!target_triple || !target_triple[0]) {
+		return;
+	}
+	if (strncmp(target_triple, "powerpc64", 9) == 0 ||
+	    strncmp(target_triple, "ppc64", 5) == 0 ||
+	    strncmp(target_triple, "s390x", 5) == 0 ||
+	    strncmp(target_triple, "sparc64", 7) == 0) {
+		reg->ext_i32 = true;
+	}
+}
+
 const char *
-hare_abi_ext_attr(const struct type *t)
+pir_type_intern_valist_ret(struct pir_type_reg *reg)
+{
+	if (!reg->has_valist_ret) {
+		pir_buf_puts(&reg->type_buf, "type @__hare_valist_ret = { va_list }\n");
+		reg->has_valist_ret = true;
+	}
+	return "__hare_valist_ret";
+}
+
+const char *
+hare_abi_ext_attr(const struct pir_type_reg *reg, const struct type *t)
 {
 	const struct type *d = hare_canon_type(t);
 	if (d->storage == STORAGE_ENUM) {
@@ -293,6 +318,13 @@ hare_abi_ext_attr(const struct type *t)
 	case STORAGE_BOOL:
 	case STORAGE_U16:
 		return " zeroext";
+	case STORAGE_I32:
+	case STORAGE_INT:
+		return (reg && reg->ext_i32) ? " signext" : "";
+	case STORAGE_U32:
+	case STORAGE_UINT:
+	case STORAGE_RUNE:
+		return (reg && reg->ext_i32) ? " zeroext" : "";
 	default:
 		return "";
 	}
@@ -314,7 +346,7 @@ emit_tagged_agg_def(struct pir_type_reg *reg, const char *pir_name,
 	char *batch_names[8];
 	size_t nbatches = 0;
 
-	for (uint8_t al = 1; al <= 16; al <<= 1) {
+	for (unsigned al = 1; al <= 128; al <<= 1) {
 		size_t cnt = 0;
 		for (size_t i = 0; i < d->tagged.len; ++i) {
 			const struct type *m = d->tagged.types[i];
@@ -538,20 +570,16 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 
 	/* Pre-intern all aggregate types before emitting sig text */
 	const char *ret_agg = NULL;
-	if (has_retbuf && !hare_type_is_valist(res)) {
-		ret_agg = pir_type_intern_agg(reg, res);
+	if (has_retbuf) {
+		ret_agg = hare_type_is_valist(res)
+			? pir_type_intern_valist_ret(reg)
+			: pir_type_intern_agg(reg, res);
 	}
 
 	pir_buf_putc(b, '(');
 	bool first = true;
 	if (has_retbuf) {
-		pir_buf_puts(b, "retbuf(");
-		if (hare_type_is_valist(res)) {
-			pir_buf_puts(b, "va_list");
-		} else {
-			pir_buf_printf(b, "@%s", ret_agg);
-		}
-		pir_buf_putc(b, ')');
+		pir_buf_printf(b, "retbuf(@%s)", ret_agg);
 		first = false;
 	}
 
@@ -569,7 +597,7 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 			pir_buf_printf(b, "byval(@%s)", an);
 		} else {
 			pir_buf_puts(b, pir_vkind_str(hare_scalar_vkind(pt)));
-			pir_buf_puts(b, hare_abi_ext_attr(pt));
+			pir_buf_puts(b, hare_abi_ext_attr(reg, pt));
 		}
 	}
 
@@ -584,7 +612,7 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 	} else {
 		pir_buf_puts(b, pir_vkind_str(hare_scalar_vkind(res)));
 		pir_buf_puts(b, " cc \"c\"");
-		pir_buf_puts(b, hare_abi_ext_attr(res));
+		pir_buf_puts(b, hare_abi_ext_attr(reg, res));
 	}
 }
 

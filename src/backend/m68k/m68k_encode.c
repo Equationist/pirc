@@ -18,6 +18,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/m68k/m68k_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -144,14 +145,6 @@ typedef struct {
 /* =========================================================================
  * Register & Condition Code Helpers
  * ========================================================================= */
-
-static bool m68k_is_a_reg(MPReg r) {
-    return r >= 8u && r < 16u;
-}
-
-static bool m68k_is_fp_preg(MPReg r) {
-    return r >= 32u && r < 40u;
-}
 
 static uint8_t m68k_dnum(MPReg r) {
     return (uint8_t)(r & 7u);
@@ -1897,108 +1890,8 @@ static bool encode_inst_m68k(M68kEncCtx *ctx, const MFunc *mf, const MInst *ins)
 }
 
 /* =========================================================================
- * Condition-Code Tracking & Memory-Operand Folding (parity with m68k_asm.c)
+ * Memory-Operand Folding (parity with m68k_asm.c; CC/scratch in m68k_common.h)
  * ========================================================================= */
-
-static void m68k_update_cc(M68kEncCtx *ctx, const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return;
-        case MI_T2_LI:
-        case MI_T2_MOV: {
-            MPReg d = ins->ops[0].u.preg;
-            if (!m68k_is_a_reg(d) && !m68k_is_fp_preg(d)) {
-                if (ins->op == MI_T2_MOV && ins->ops[1].u.preg == d) return;
-                ctx->cc_reg    = d;
-                ctx->cc_v_zero = true;
-            }
-            return;
-        }
-        case MI_T2_LD: {
-            MPReg d = ins->ops[0].u.preg;
-            if (m68k_is_a_reg(d)) return;
-            if (ins->width == 4u || (ins->is_signed && (ins->aux_id & 2u) == 0u)) {
-                ctx->cc_reg    = d;
-                ctx->cc_v_zero = true;
-            } else {
-                ctx->cc_reg    = MREG_NONE;
-                ctx->cc_v_zero = false;
-            }
-            return;
-        }
-        case MI_T2_AND: case MI_T2_ANDI:
-        case MI_T2_OR:  case MI_T2_ORI:
-        case MI_T2_XOR: case MI_T2_XORI:
-        case MI_T2_EXT:
-        case MI_T2_CMP_SET: case MI_T2_CMPI_SET: {
-            MPReg d = ins->ops[0].u.preg;
-            if (!m68k_is_a_reg(d)) {
-                ctx->cc_reg    = d;
-                ctx->cc_v_zero = true;
-            } else {
-                ctx->cc_reg    = MREG_NONE;
-                ctx->cc_v_zero = false;
-            }
-            return;
-        }
-        case MI_T2_ADD: case MI_T2_SUB: {
-            MPReg d = ins->ops[0].u.preg;
-            if (m68k_is_a_reg(d)) return;
-            ctx->cc_reg    = d;
-            ctx->cc_v_zero = false;
-            return;
-        }
-        case MI_T2_ADDI: {
-            MPReg d     = ins->ops[0].u.preg;
-            MPReg s     = ins->ops[1].u.preg;
-            int64_t imm = (int64_t)(int32_t)(uint32_t)ins->ops[2].u.imm;
-            if (m68k_is_a_reg(d)) return;
-            if (m68k_is_a_reg(s) && imm != 0 && imm >= -32768 && imm <= 32767) {
-                ctx->cc_reg    = d;
-                ctx->cc_v_zero = true;
-                return;
-            }
-            if (imm == 0 && d == s) return;
-            ctx->cc_reg    = d;
-            ctx->cc_v_zero = (imm == 0) || (ins->aux_id == 1u);
-            return;
-        }
-        case MI_T2_ST:
-        case MI_T2_ST_IDX:
-            ctx->cc_reg    = MREG_NONE;
-            ctx->cc_v_zero = false;
-            return;
-        case MI_T2_ADJ_SP:
-            return;
-        default:
-            ctx->cc_reg    = MREG_NONE;
-            ctx->cc_v_zero = false;
-            return;
-    }
-}
-
-static bool m68k_is_scratch_d(MPReg r) {
-    return r == M68K_D5 || r == M68K_D6 || r == M68K_D7;
-}
-
-static bool m68k_scratch_dead_after(const MBlock *blk, uint32_t pos, MPReg r) {
-    if (!m68k_is_scratch_d(r)) return false;
-    for (uint32_t k = pos + 1u; k < blk->insts.len; ++k) {
-        const MInst *ins = &blk->insts.data[k];
-        if (ins->op == MI_NOP) continue;
-        for (uint8_t o = 0u; o < ins->op_count; ++o) {
-            if (ins->ops[o].kind == MOP_PREG && ins->ops[o].is_use && ins->ops[o].u.preg == r) {
-                return false;
-            }
-        }
-        for (uint8_t o = 0u; o < ins->op_count; ++o) {
-            if (ins->ops[o].kind == MOP_PREG && ins->ops[o].is_def && ins->ops[o].u.preg == r) {
-                return true;
-            }
-        }
-    }
-    return true;
-}
 
 static bool m68k_try_fold_mem_pair(M68kEncCtx *ctx, const MFunc *mf, const MBlock *blk,
                                    uint32_t j, const MInst *ld, const MInst *nx, bool *out_ok) {
@@ -2006,7 +1899,7 @@ static bool m68k_try_fold_mem_pair(M68kEncCtx *ctx, const MFunc *mf, const MBloc
     MPReg sc     = ld->ops[0].u.preg;
     MPReg base   = ld->ops[1].u.preg;
     int64_t disp = ld->ops[2].u.imm;
-    if (!m68k_is_scratch_d(sc) || !m68k_is_a_reg(base)) return false;
+    if (!m68k_is_scratch_d(mf, sc) || !m68k_is_a_reg(base)) return false;
     if (disp < -32768 || disp > 32767) return false;
 
     uint8_t ba = m68k_anum(base);
@@ -2021,19 +1914,19 @@ static bool m68k_try_fold_mem_pair(M68kEncCtx *ctx, const MFunc *mf, const MBloc
         !((nx->op == MI_T2_LD_IDX || nx->op == MI_T2_ST_IDX) &&
           nx->ops[2].kind == MOP_PREG && nx->ops[2].u.preg == sc) &&
         (((nx->op == MI_T2_LD || nx->op == MI_T2_LD_IDX) && nx->ops[0].u.preg == sc) ||
-         m68k_scratch_dead_after(blk, j + 1u, sc))) {
+         m68k_scratch_dead_after(mf, blk, j + 1u, sc))) {
         enc_movea_l(ctx, &ea, 0u);
         MInst folded = *nx;
         folded.ops[1] = mop_preg_use(M68K_A0);
         *out_ok = encode_inst_m68k(ctx, mf, &folded);
-        m68k_update_cc(ctx, &folded);
+        m68k_update_cc(&ctx->cc_reg, &ctx->cc_v_zero, &folded);
         return true;
     }
 
     /* Case 2: load scratch, then in-place add/sub/and/or/mul on %dN */
     if ((nx->op == MI_T2_ADD || nx->op == MI_T2_SUB || nx->op == MI_T2_AND ||
          nx->op == MI_T2_OR  || nx->op == MI_T2_MUL) &&
-        m68k_scratch_dead_after(blk, j + 1u, sc)) {
+        m68k_scratch_dead_after(mf, blk, j + 1u, sc)) {
         MPReg d = nx->ops[0].u.preg;
         MPReg l = nx->ops[1].u.preg;
         MPReg r = nx->ops[2].u.preg;
@@ -2055,7 +1948,7 @@ static bool m68k_try_fold_mem_pair(M68kEncCtx *ctx, const MFunc *mf, const MBloc
 
     /* Case 3: load scratch, then cmp.l scratch, %dN; b<cc> */
     if (nx->op == MI_T2_BC && nx->ops[1].u.preg == sc && nx->ops[0].u.preg != sc &&
-        !m68k_is_a_reg(nx->ops[0].u.preg) && m68k_scratch_dead_after(blk, j + 1u, sc)) {
+        !m68k_is_a_reg(nx->ops[0].u.preg) && m68k_scratch_dead_after(mf, blk, j + 1u, sc)) {
         enc_alu_l_ea_dn(ctx, 0xB080u, &ea, m68k_dnum(nx->ops[0].u.preg));
         enc_bcc_block(ctx, m68k_cond_code(nx->ops[2].u.cond),
                       m68k_redir(ctx, nx->ops[3].u.block_id));
@@ -2067,7 +1960,7 @@ static bool m68k_try_fold_mem_pair(M68kEncCtx *ctx, const MFunc *mf, const MBloc
 
     /* Case 4: load scratch, then tst.l scratch; beq/bne */
     if ((nx->op == MI_T2_BR_Z || nx->op == MI_T2_BR_NZ) &&
-        nx->ops[0].u.preg == sc && m68k_scratch_dead_after(blk, j + 1u, sc)) {
+        nx->ops[0].u.preg == sc && m68k_scratch_dead_after(mf, blk, j + 1u, sc)) {
         enc_tst_l(ctx, &ea);
         enc_bcc_block(ctx, (nx->op == MI_T2_BR_Z) ? M68K_CC_EQ : M68K_CC_NE,
                       m68k_redir(ctx, nx->ops[1].u.block_id));
@@ -2220,7 +2113,7 @@ static bool m68k_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
             if (invert_pair && j == prev_idx) {
                 ok = encode_inst_m68k(ctx, mf, &inv_br);
-                m68k_update_cc(ctx, &inv_br);
+                m68k_update_cc(&ctx->cc_reg, &ctx->cc_v_zero, &inv_br);
                 continue;
             }
             if (invert_pair && j == last_idx) {
@@ -2248,7 +2141,7 @@ static bool m68k_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
             }
 
             ok = encode_inst_m68k(ctx, mf, ins);
-            m68k_update_cc(ctx, ins);
+            m68k_update_cc(&ctx->cc_reg, &ctx->cc_v_zero, ins);
         }
     }
 

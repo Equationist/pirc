@@ -27,6 +27,17 @@ _start:
     sw     $10, 8($9)
     lw     $10, 12($8)
     sw     $10, 12($9)
+    /* Synchronize D-cache/I-cache for the installed exception vector (MIPS64r2). */
+    synci  0($9)
+    synci  4($9)
+    synci  8($9)
+    synci  12($9)
+    sync
+    lui    $10, %hi(.Lexc_synced)
+    daddiu $10, $10, %lo(.Lexc_synced)
+    jr.hb  $10
+    nop
+.Lexc_synced:
 
     /* Enable CP1 FPU (CU1 = bit 29, FR = bit 26 -> 32x64-bit FPRs) and clear BEV (bit 22) */
     mfc0   $8, $12
@@ -38,9 +49,12 @@ _start:
     mtc0   $8, $12
     ehb
 
-    /* If MIPS MSA is present (Config3.MSAP = bit 28), enable Config5.MSAEn (bit 27). */
+    /* If MIPS MSA is present (Config0..4 continuation chain + Config3.MSAP), enable Config5.MSAEn. */
+    mfc0   $8, $16, 0
+    bgez   $8, .Lno_msa        /* Config0.M (bit 31) == 0 -> no Config1 */
+    nop
     mfc0   $8, $16, 1
-    bgez   $8, .Lno_msa        /* Config1.M (bit 31) == 0 -> no Config2/Config3 */
+    bgez   $8, .Lno_msa        /* Config1.M (bit 31) == 0 -> no Config2 */
     nop
     mfc0   $8, $16, 2
     bgez   $8, .Lno_msa        /* Config2.M (bit 31) == 0 -> no Config3 */
@@ -49,6 +63,11 @@ _start:
     lui    $9, 0x1000          /* Config3.MSAP (bit 28) */
     and    $10, $8, $9
     beq    $10, $0, .Lno_msa
+    nop
+    bgez   $8, .Lno_msa        /* Config3.M (bit 31) == 0 -> no Config4/Config5 */
+    nop
+    mfc0   $8, $16, 4
+    bgez   $8, .Lno_msa        /* Config4.M (bit 31) == 0 -> no Config5 */
     nop
     mfc0   $8, $16, 5
     lui    $9, 0x0800          /* Config5.MSAEn (bit 27) */
@@ -64,18 +83,27 @@ _start:
     daddiu $sp, $sp, %lo(__stack_top)
     daddu  $fp, $0, $0
 
-    /* Zero .bss */
+    /* Zero .bss (8-byte chunks, then any trailing bytes) */
     lui    $8, %hi(__bss_start)
     daddiu $8, $8, %lo(__bss_start)
     lui    $9, %hi(__bss_end)
     daddiu $9, $9, %lo(__bss_end)
 1:
-    beq    $8, $9, 2f
+    daddiu $11, $8, 8
+    sltu   $10, $9, $11        /* $10 = (__bss_end < cur + 8) */
+    bne    $10, $0, 2f
     nop
     sd     $0, 0($8)
     b      1b
     daddiu $8, $8, 8
 2:
+    sltu   $10, $8, $9         /* $10 = (cur < __bss_end) */
+    beq    $10, $0, 3f
+    nop
+    sb     $0, 0($8)
+    b      2b
+    daddiu $8, $8, 1
+3:
     /* Call main(0, NULL) */
     daddu  $4, $0, $0
     daddu  $5, $0, $0
@@ -87,8 +115,8 @@ _start:
     jal    _pir_mips64_exit
     nop
 
-3:
-    b      3b
+4:
+    b      4b
     nop
     .size _start, .-_start
 

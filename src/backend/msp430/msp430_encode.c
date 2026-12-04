@@ -29,6 +29,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/msp430/msp430_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -1196,131 +1197,6 @@ static void encode_inst(MspEncCtx *ctx, const MFunc *mf, const MInst *ins) {
  * Size Estimation, Register Liveness, and Peephole Folding
  * ========================================================================= */
 
-static uint32_t msp_est_inst_bytes(const MFunc *mf, const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:             return 0u;
-        case MI_AVR_MOV:
-        case MI_AVR_PUSH:
-        case MI_AVR_POP:
-        case MI_AVR_IN_SP:
-        case MI_AVR_OUT_SP:
-        case MI_AVR_ICALL:
-        case MI_AVR_RET:
-        case MI_AVR_ZEXT8:
-        case MI_AVR_TRAP:        return 2u;
-        case MI_AVR_LI:
-        case MI_AVR_SYM_ADDR:
-        case MI_AVR_ADJ_SP:
-        case MI_AVR_ADD:
-        case MI_AVR_AND:
-        case MI_AVR_OR:
-        case MI_AVR_XOR:
-        case MI_AVR_SEXT8:
-        case MI_AVR_JMP:
-        case MI_AVR_CALL:        return 4u;
-        case MI_AVR_LD:
-            return (ins->width == 2u && ins->aux_width == 1u) ? 14u : 4u;
-        case MI_AVR_ST:
-            return (ins->width == 2u && ins->aux_width == 1u) ? 16u : 4u;
-        case MI_AVR_SUB:
-        case MI_AVR_ADDI:
-        case MI_AVR_ANDI:
-        case MI_AVR_ORI:
-        case MI_AVR_XORI:        return 6u;
-        case MI_AVR_BR_NZ:
-        case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_BR_CMP:      return 10u;
-        case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 14u;
-        case MI_AVR_CMP_SET:
-        case MI_AVR_SELECT:      return 12u;
-        case MI_AVR_SHLI:
-        case MI_AVR_SHRI:
-        case MI_AVR_SARI: {
-            uint32_t s = (uint32_t)ins->ops[2].u.imm & 15u;
-            uint32_t b = (ins->ops[0].u.preg != ins->ops[1].u.preg) ? 2u : 0u;
-            if (s == 15u) return b + 6u;
-            if (s >= 8u) {
-                b += (ins->op == MI_AVR_SHLI) ? 6u : 4u;
-                s -= 8u;
-            }
-            b += s * ((ins->op == MI_AVR_SHRI) ? 4u : 2u);
-            return b;
-        }
-        case MI_AVR_SHL:
-        case MI_AVR_SHR:
-        case MI_AVR_SAR:         return 20u;
-        case MI_AVR_FSHR16I:     return 40u;
-        case MI_AVR_ADD_CY:      return 8u;
-        case MI_AVR_MUL:         return 24u;
-        case MI_AVR_ATOMIC_CAS:  return 28u;
-        case MI_AVR_ATOMIC_RMW:  return 36u;
-        case MI_AVR_MUL_WIDE:    return 112u;
-        case MI_AVR_SWITCH_TBL: {
-            uint32_t jtid = ins->ops[1].u.jtable_id;
-            uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 0u;
-            return 22u + nent * 2u;
-        }
-        default:                 return 16u;
-    }
-}
-
-static uint16_t msp_enc_inst_reads(const MInst *ins) {
-    if (ins->op == MI_NOP) return 0u;
-    uint16_t mask = 0u;
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
-            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
-        }
-    }
-    switch ((unsigned)ins->op) {
-        case MI_AVR_CALL:
-        case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MSP_R12) | (1u << MSP_R13) | (1u << MSP_R14) |
-                               (1u << MSP_R15) | (1u << MSP_SP));
-            break;
-        case MI_AVR_RET:
-            mask |= 0xF7F2u;
-            break;
-        case MI_AVR_PUSH:
-        case MI_AVR_POP:
-        case MI_AVR_ADJ_SP:
-        case MI_AVR_IN_SP:
-            mask |= (uint16_t)(1u << MSP_SP);
-            break;
-        case MI_AVR_TRAP:
-            mask = 0xFFFFu;
-            break;
-        default:
-            break;
-    }
-    return mask;
-}
-
-static uint16_t msp_enc_inst_writes(const MInst *ins) {
-    if (ins->op == MI_NOP) return 0u;
-    uint16_t mask = 0u;
-    for (uint8_t k = 0u; k < ins->op_count; ++k) {
-        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-            mask |= (uint16_t)(1u << ((uint32_t)ins->ops[k].u.preg & 15u));
-        }
-    }
-    switch ((unsigned)ins->op) {
-        case MI_AVR_CALL:
-        case MI_AVR_ICALL:
-            mask |= (uint16_t)((1u << MSP_R11) | (1u << MSP_R12) | (1u << MSP_R13) |
-                               (1u << MSP_R14) | (1u << MSP_R15));
-            break;
-        case MI_AVR_OUT_SP:
-        case MI_AVR_ADJ_SP:
-            mask |= (uint16_t)(1u << MSP_SP);
-            break;
-        default:
-            break;
-    }
-    return mask;
-}
-
 static bool msp_try_encode_mem_cmp_br(MspEncCtx *ctx, const MInst *ld,
                                       const MInst *br, MCond cc, uint32_t tgt_blk) {
     if (ld->op != MI_AVR_LD || ld->width != 2u || ld->aux_width == 1u) return false;
@@ -1372,15 +1248,11 @@ static bool msp_emit_function_pass(MspEncCtx *ctx, const MFunc *mf,
             const MInst *ins = &blk->insts.data[j];
             live_after[j] = live;
             if (ins->op == MI_NOP) continue;
-            live = (uint16_t)((live & (uint16_t)~msp_enc_inst_writes(ins)) | msp_enc_inst_reads(ins));
+            live = (uint16_t)((live & (uint16_t)~msp_inst_writes(ins)) | msp_inst_reads(ins));
         }
 
         uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
-        for (uint32_t j = n; j-- > 0u; ) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (last_idx == UINT32_MAX) last_idx = j;
-            else { prev_idx = j; break; }
-        }
+        msp_find_tail_insts(blk, &last_idx, &prev_idx);
 
         bool invert_br = false;
         bool skip_last_jmp = false;
@@ -1678,8 +1550,8 @@ static bool msp_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
-            u |= (uint16_t)(msp_enc_inst_reads(ins) & (uint16_t)~d);
-            d |= msp_enc_inst_writes(ins);
+            u |= (uint16_t)(msp_inst_reads(ins) & (uint16_t)~d);
+            d |= msp_inst_writes(ins);
         }
         blk_use[b] = u;
         blk_def[b] = d;

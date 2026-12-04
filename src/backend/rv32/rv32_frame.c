@@ -205,7 +205,8 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
-                emit_add_off(&out, dst, frame_base, off, RV32_SCRATCH_GP1, loc);
+                emit_add_off(&out, dst, frame_base, off,
+                             (dst != frame_base) ? dst : RV32_SCRATCH_GP1, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {

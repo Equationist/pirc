@@ -20,6 +20,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/pic18/pic_common.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -48,7 +49,7 @@ static void fsr0_invalidate_reg(Pic18AsmCtx *ctx, MPReg r) {
 static bool pic18_needs_sym_quote(const char *name) {
     if (!name || !name[0]) return true;
     static const char *const RESERVED[] = {
-        "W", "F", "WREG", "STATUS", "BSR", "PRODL", "PRODH", "PCL", "PCLATH",
+        "W", "F", "WREG", "STATUS", "BSR", "PRODL", "PRODH", "PCL", "PCLATH", "INTCON",
         "FSR0L", "FSR0H", "INDF0", "POSTINC0", "POSTDEC0", "PREINC0", "PLUSW0",
         "FSR1L", "FSR1H", "INDF1", "POSTINC1", "POSTDEC1", "PREINC1", "PLUSW1",
         "FSR2L", "FSR2H", "INDF2", "POSTINC2", "POSTDEC2", "PREINC2", "PLUSW2",
@@ -78,6 +79,16 @@ static const char *rhi(MPReg r) {
 
 static uint32_t redir_blk(const Pic18AsmCtx *ctx, uint32_t b) {
     return ctx->blk_redir ? ctx->blk_redir[b] : b;
+}
+
+static void emit_irq_save_disable(FILE *out) {
+    /* Save INTCON (0xFF2) into AT5 and clear GIE (bit 7). */
+    fputs("\tMOVFF 0xFF2, AT5\n\tBCF 0xFF2, 7\n", out);
+}
+
+static void emit_irq_restore(FILE *out) {
+    /* Restore INTCON.GIE (0xFF2 bit 7) if it was previously set. */
+    fputs("\tBTFSC AT5, 7\n\tBSF 0xFF2, 7\n", out);
 }
 
 static void emit_mov_pair(FILE *out, MPReg d, MPReg s, uint8_t w) {
@@ -966,15 +977,20 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
         }
 
         case MI_AVR_ATOMIC_LD:
+            emit_irq_save_disable(out);
             emit_load(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_irq_restore(out);
             return;
 
         case MI_AVR_ATOMIC_ST:
+            emit_irq_save_disable(out);
             emit_store(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_irq_restore(out);
             return;
 
         case MI_AVR_ATOMIC_RMW: {
             fsr0_invalidate_all(ctx);
+            emit_irq_save_disable(out);
             MPReg d = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg, val = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             /* Load old value into AT0:AT1. */
@@ -1047,11 +1063,13 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
                              "\tMOVFF AT0, %s\n\tMOVFF AT1, %s\n", rlo(d), rhi(d));
             }
             fsr0_invalidate_all(ctx);
+            emit_irq_restore(out);
             return;
         }
 
         case MI_AVR_ATOMIC_CAS: {
             fsr0_invalidate_all(ctx);
+            emit_irq_save_disable(out);
             MPReg d_old = ins->ops[0].u.preg, d_ok = ins->ops[1].u.preg;
             MPReg ptr = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             uint32_t neq = ctx->local_seq++;
@@ -1072,6 +1090,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
             fprintf(out, "\tMOVLW 1\n\tMOVWF %s\n\tCLRF %s\n\tBRA %scas_%u\n", rlo(d_ok), rhi(d_ok), lp, end);
             fprintf(out, "%scas_%u:\n\tCLRF %s\n\tCLRF %s\n%scas_%u:\n",
                     lp, neq, rlo(d_ok), rhi(d_ok), lp, end);
+            emit_irq_restore(out);
             fsr0_invalidate_all(ctx);
             return;
         }
@@ -1162,58 +1181,6 @@ static bool pic18_emit_header(PirCodeEmitter *em, const PirModule *mod, const Pi
     return true;
 }
 
-static uint32_t pic18_est_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:             return 0u;
-        case MI_AVR_RET:
-        case MI_AVR_TRAP:        return 1u;
-        case MI_AVR_JMP:
-        case MI_AVR_CALL:        return 2u;
-        case MI_AVR_LI:
-        case MI_AVR_MOV:
-        case MI_COPY:
-        case MI_AVR_SYM_ADDR:
-        case MI_AVR_IN_SP:
-        case MI_AVR_OUT_SP:
-        case MI_AVR_POP:
-        case MI_AVR_ZEXT8:
-        case MI_AVR_SEXT8:       return 4u;
-        case MI_AVR_PUSH:        return 5u;
-        case MI_AVR_ICALL:
-        case MI_AVR_ADJ_SP:      return 6u;
-        case MI_AVR_ADD:
-        case MI_AVR_SUB:
-        case MI_AVR_ADDI:
-        case MI_AVR_AND:
-        case MI_AVR_OR:
-        case MI_AVR_XOR:
-        case MI_AVR_ANDI:
-        case MI_AVR_ORI:
-        case MI_AVR_XORI:
-        case MI_AVR_BR_NZ:
-        case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_LD:
-        case MI_AVR_ST:
-        case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 12u;
-        case MI_AVR_SELECT:      return 14u;
-        case MI_AVR_BR_CMP:      return 16u;
-        case MI_AVR_CMP_SET:
-        case MI_AVR_SHL:
-        case MI_AVR_SHR:
-        case MI_AVR_SAR:
-        case MI_AVR_SWITCH_TBL:  return 24u;
-        case MI_AVR_SHLI:
-        case MI_AVR_SHRI:
-        case MI_AVR_SARI:        return 26u;
-        case MI_AVR_MUL:         return 32u;
-        case MI_AVR_MUL_WIDE:
-        case MI_AVR_ATOMIC_RMW:  return 48u;
-        case MI_AVR_ATOMIC_CAS:  return 56u;
-        default:                 return 16u;
-    }
-}
-
 static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     Pic18AsmCtx *ctx = (Pic18AsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -1251,38 +1218,27 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
         if (b > 0u) fprintf(out, "%sF%u_B%u:\n", lp, mf->fn_index, b);
         fsr0_invalidate_all(ctx);
         const MBlock *blk = &mf->blocks.data[b];
-        /* Find next emitted block for fallthrough JMP elision & branch inversion. */
+        /* Find next emitted block & plan fallthrough JMP elision / branch inversion skipping MI_NOP. */
         uint32_t next_b = b + 1u;
         while (next_b < nb && blk_skip[next_b]) next_b++;
+        PicTailPlan tail = pic_plan_block_tail(blk, ctx->blk_redir, next_b, nb);
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_AVR_JMP && j + 1u == blk->insts.len &&
-                next_b < nb && redir_blk(ctx, ins->ops[0].u.block_id) == next_b) {
-                continue;
-            }
-            /* Invert conditional branch over fallthrough JMP: saves 2 TCY on every loop/branch! */
-            if (j + 2u == blk->insts.len && blk->insts.data[j + 1u].op == MI_AVR_JMP && next_b < nb) {
-                uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
-                if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
-                    MInst inv = *ins;
+            if (ins->op == MI_NOP) continue;
+            if (tail.skip_last_jmp && j == tail.last_idx) continue;
+            if (tail.invert_br && j == tail.prev_idx) {
+                MInst inv = *ins;
+                if (ins->op == MI_AVR_BR_CMP) {
                     inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
-                    inv.ops[3].u.block_id = jmp_tgt;
-                    emit_inst(out, ctx, target, mf, &inv, lp);
-                    fsr0_invalidate_all(ctx);
-                    j++; /* skip elided JMP */
-                    continue;
-                }
-                if ((ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z) &&
-                    redir_blk(ctx, ins->ops[1].u.block_id) == next_b) {
-                    MInst inv = *ins;
+                    inv.ops[3].u.block_id = tail.inv_tgt_blk;
+                } else {
                     inv.op                = (ins->op == MI_AVR_BR_NZ) ? MI_AVR_BR_Z : MI_AVR_BR_NZ;
-                    inv.ops[1].u.block_id = jmp_tgt;
-                    emit_inst(out, ctx, target, mf, &inv, lp);
-                    fsr0_invalidate_all(ctx);
-                    j++; /* skip elided JMP */
-                    continue;
+                    inv.ops[1].u.block_id = tail.inv_tgt_blk;
                 }
+                emit_inst(out, ctx, target, mf, &inv, lp);
+                fsr0_invalidate_all(ctx);
+                continue;
             }
             emit_inst(out, ctx, target, mf, ins, lp);
             /* Maintain airtight FSR0 tracking: invalidate if ins modifies fsr0_base or FSR0. */

@@ -754,7 +754,16 @@ const char *pir_type_ref(PirContext *ctx, Type *t)
  * Signatures & Extern Declarations
  * ========================================================================= */
 
-const char *pir_small_int_ext_attr(Type *t)
+static bool pir_arch_needs_i32_ext(const PirContext *ctx)
+{
+	if (!ctx || !ctx->arch[0]) return false;
+	return strcmp(ctx->arch, "powerpc64le") == 0 ||
+	       strcmp(ctx->arch, "powerpc64") == 0 ||
+	       strcmp(ctx->arch, "s390x") == 0 ||
+	       strcmp(ctx->arch, "sparc64") == 0;
+}
+
+const char *pir_small_int_ext_attr(PirContext *ctx, Type *t)
 {
 	if (!pir_valid_type(t)) return "";
 	t = pir_lower_type(t);
@@ -767,6 +776,10 @@ const char *pir_small_int_ext_attr(Type *t)
 		case TYPE_U8:
 		case TYPE_U16:
 			return " zeroext";
+		case TYPE_I32:
+			return pir_arch_needs_i32_ext(ctx) ? " signext" : "";
+		case TYPE_U32:
+			return pir_arch_needs_i32_ext(ctx) ? " zeroext" : "";
 		default:
 			return "";
 	}
@@ -798,7 +811,7 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 		else
 		{
 			const char *sc  = pir_scalar_type_str(ctx, pt);
-			const char *ext = pir_small_int_ext_attr(pt);
+			const char *ext = pir_small_int_ext_attr(ctx, pt);
 			if (is_decl_params) pir_buf_printf(b, "%%p%d: %s%s", i, sc, ext);
 			else                pir_buf_printf(b, "%s%s", sc, ext);
 		}
@@ -816,7 +829,7 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 	}
 	else
 	{
-		pir_buf_printf(b, "%s cc \"c\"%s", pir_scalar_type_str(ctx, rt), pir_small_int_ext_attr(rt));
+		pir_buf_printf(b, "%s cc \"c\"%s", pir_scalar_type_str(ctx, rt), pir_small_int_ext_attr(ctx, rt));
 	}
 }
 
@@ -918,8 +931,13 @@ void pir_ensure_extern_global(PirContext *ctx, Decl *var)
 	const char *tref = pir_type_is_zst(vt) ? "i8" : pir_type_ref(ctx, vt);
 	pir_buf_append(&ctx->externs_buf, "extern ");
 	pir_emit_sym(&ctx->externs_buf, sym);
-	pir_buf_printf(&ctx->externs_buf, " = %s %s\n",
+	pir_buf_printf(&ctx->externs_buf, " = %s %s",
 	               var->var.is_threadlocal ? "tls" : "global", tref);
+	if (var->alignment > 0)
+	{
+		pir_buf_printf(&ctx->externs_buf, ", align %zu", round_pow2_align((size_t)var->alignment));
+	}
+	pir_buf_append_char(&ctx->externs_buf, '\n');
 }
 
 /* =========================================================================

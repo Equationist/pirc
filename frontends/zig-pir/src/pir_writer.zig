@@ -12,6 +12,7 @@ pub const ScalarTy = enum {
     i32,
     i64,
     i128,
+    f16,
     f32,
     f64,
     ptr,
@@ -24,6 +25,7 @@ pub const ScalarTy = enum {
             .i32 => "i32",
             .i64 => "i64",
             .i128 => "i128",
+            .f16 => "f16",
             .f32 => "f32",
             .f64 => "f64",
             .ptr => "ptr",
@@ -39,13 +41,13 @@ pub const ScalarTy = enum {
     }
 
     pub fn isFloat(self: ScalarTy) bool {
-        return self == .f32 or self == .f64;
+        return self == .f16 or self == .f32 or self == .f64;
     }
 
     pub fn bitWidth(self: ScalarTy, ptr_bits: u16) u16 {
         return switch (self) {
             .i8 => 8,
-            .i16 => 16,
+            .i16, .f16 => 16,
             .i32, .f32 => 32,
             .i64, .f64 => 64,
             .i128 => 128,
@@ -57,7 +59,7 @@ pub const ScalarTy = enum {
     pub fn byteSize(self: ScalarTy, ptr_bytes: u64) u64 {
         return switch (self) {
             .i8 => 1,
-            .i16 => 2,
+            .i16, .f16 => 2,
             .i32, .f32 => 4,
             .i64, .f64 => 8,
             .i128 => 16,
@@ -139,6 +141,11 @@ pub const Buf = struct {
         } else {
             try self.print("0x{x}{x:0>16}", .{ hi, lo });
         }
+    }
+
+    pub fn writeFloat16Lit(self: *Buf, h: f16) !void {
+        const bits: u16 = @bitCast(h);
+        try self.print("f16:0x{x:0>4}", .{bits});
     }
 
     pub fn writeFloat32Lit(self: *Buf, f: f32) !void {

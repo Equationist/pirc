@@ -26,6 +26,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/pic18/pic_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -57,6 +58,7 @@
 #define PIC_AT1 0x017u
 #define PIC_AT2 0x018u
 #define PIC_AT3 0x019u
+#define PIC_AT5 0x01Bu
 
 #define PIC_SFR_STATUS   0xFD8u
 #define PIC_SFR_FSR2L    0xFD9u
@@ -84,6 +86,7 @@
 #define PIC_SFR_POSTINC0 0xFEEu
 #define PIC_SFR_INDF0    0xFEFu
 
+#define PIC_SFR_INTCON   0xFF2u /* bit 7 = GIE */
 #define PIC_SFR_PRODL    0xFF3u
 #define PIC_SFR_PRODH    0xFF4u
 #define PIC_SFR_PCL      0xFF9u
@@ -292,6 +295,7 @@ static uint16_t pic18_bit(uint16_t base, uint16_t f, uint8_t b) {
     return (uint16_t)(base | (((uint16_t)b & 7u) << 9u) | (f & 0xFFu));
 }
 
+static uint16_t pic18_bsf(uint16_t f, uint8_t b)   { return pic18_bit(0x8000u, f, b); }
 static uint16_t pic18_bcf(uint16_t f, uint8_t b)   { return pic18_bit(0x9000u, f, b); }
 static uint16_t pic18_btfss(uint16_t f, uint8_t b) { return pic18_bit(0xA000u, f, b); }
 static uint16_t pic18_btfsc(uint16_t f, uint8_t b) { return pic18_bit(0xB000u, f, b); }
@@ -308,6 +312,16 @@ static uint16_t pic18_bcc(uint16_t base, int32_t disp_words) {
 static void emit_movff(Pic18EncCtx *ctx, uint16_t fs12, uint16_t fd12) {
     emit16(ctx, (uint16_t)(0xC000u | (fs12 & 0xFFFu)));
     emit16(ctx, (uint16_t)(0xF000u | (fd12 & 0xFFFu)));
+}
+
+static void emit_irq_save_disable(Pic18EncCtx *ctx) {
+    emit_movff(ctx, PIC_SFR_INTCON, PIC_AT5);
+    emit16(ctx, pic18_bcf(PIC_SFR_INTCON, 7u));
+}
+
+static void emit_irq_restore(Pic18EncCtx *ctx) {
+    emit16(ctx, pic18_btfsc(PIC_AT5, 7u));
+    emit16(ctx, pic18_bsf(PIC_SFR_INTCON, 7u));
 }
 
 static void emit_call_sym(Pic18EncCtx *ctx, uint32_t sym_idx, int64_t addend) {
@@ -1526,15 +1540,20 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_AVR_ATOMIC_LD:
+            emit_irq_save_disable(ctx);
             emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_irq_restore(ctx);
             return;
 
         case MI_AVR_ATOMIC_ST:
+            emit_irq_save_disable(ctx);
             emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_irq_restore(ctx);
             return;
 
         case MI_AVR_ATOMIC_RMW: {
             fsr0_invalidate_all(ctx);
+            emit_irq_save_disable(ctx);
             MPReg d = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg, val = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             /* Load old value into AT0:AT1. */
@@ -1662,11 +1681,13 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_movff(ctx, PIC_AT1, rhi(d));
             }
             fsr0_invalidate_all(ctx);
+            emit_irq_restore(ctx);
             return;
         }
 
         case MI_AVR_ATOMIC_CAS: {
             fsr0_invalidate_all(ctx);
+            emit_irq_save_disable(ctx);
             MPReg d_old = ins->ops[0].u.preg, d_ok = ins->ops[1].u.preg;
             MPReg ptr = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             emit_load_fsr0(ctx, ptr, 0);
@@ -1709,6 +1730,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit16(ctx, pic18_clrf(rlo(d_ok)));
             emit16(ctx, pic18_clrf(rhi(d_ok)));
             if (!patch_bra(ctx, end_br, cur_pos(ctx))) ctx->encode_err = true;
+            emit_irq_restore(ctx);
             fsr0_invalidate_all(ctx);
             return;
         }
@@ -1814,58 +1836,6 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
  * Function & Module Object Emission
  * ========================================================================= */
 
-static uint32_t pic18_est_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:             return 0u;
-        case MI_AVR_RET:
-        case MI_AVR_TRAP:        return 1u;
-        case MI_AVR_JMP:
-        case MI_AVR_CALL:        return 2u;
-        case MI_AVR_LI:
-        case MI_AVR_MOV:
-        case MI_COPY:
-        case MI_AVR_SYM_ADDR:
-        case MI_AVR_IN_SP:
-        case MI_AVR_OUT_SP:
-        case MI_AVR_POP:
-        case MI_AVR_ZEXT8:
-        case MI_AVR_SEXT8:       return 4u;
-        case MI_AVR_PUSH:        return 5u;
-        case MI_AVR_ICALL:
-        case MI_AVR_ADJ_SP:      return 6u;
-        case MI_AVR_ADD:
-        case MI_AVR_SUB:
-        case MI_AVR_ADDI:
-        case MI_AVR_AND:
-        case MI_AVR_OR:
-        case MI_AVR_XOR:
-        case MI_AVR_ANDI:
-        case MI_AVR_ORI:
-        case MI_AVR_XORI:
-        case MI_AVR_BR_NZ:
-        case MI_AVR_BR_Z:        return 8u;
-        case MI_AVR_LD:
-        case MI_AVR_ST:
-        case MI_AVR_ATOMIC_LD:
-        case MI_AVR_ATOMIC_ST:   return 12u;
-        case MI_AVR_SELECT:      return 14u;
-        case MI_AVR_BR_CMP:      return 16u;
-        case MI_AVR_CMP_SET:
-        case MI_AVR_SHL:
-        case MI_AVR_SHR:
-        case MI_AVR_SAR:
-        case MI_AVR_SWITCH_TBL:  return 24u;
-        case MI_AVR_SHLI:
-        case MI_AVR_SHRI:
-        case MI_AVR_SARI:        return 26u;
-        case MI_AVR_MUL:         return 32u;
-        case MI_AVR_MUL_WIDE:
-        case MI_AVR_ATOMIC_RMW:  return 48u;
-        case MI_AVR_ATOMIC_CAS:  return 56u;
-        default:                 return 16u;
-    }
-}
-
 static PirObjSymBind pic18_bind(PirLinkage l) {
     switch (l) {
         case PIR_LINK_INTERNAL: return PIR_SYM_LOCAL;
@@ -1897,36 +1867,24 @@ static bool pic18_emit_blocks_pass(Pic18EncCtx *ctx, const MFunc *mf,
         const MBlock *blk = &mf->blocks.data[b];
         uint32_t next_b = b + 1u;
         while (next_b < nb && blk_skip[next_b]) next_b++;
+        PicTailPlan tail = pic_plan_block_tail(blk, ctx->blk_redir, next_b, nb);
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
-            /* Elide fallthrough JMP to immediately following live block. */
-            if (ins->op == MI_AVR_JMP && j + 1u == blk->insts.len &&
-                next_b < nb && redir_blk(ctx, ins->ops[0].u.block_id) == next_b) {
-                continue;
-            }
-            /* Invert conditional branch over fallthrough JMP. */
-            if (j + 2u == blk->insts.len && blk->insts.data[j + 1u].op == MI_AVR_JMP && next_b < nb) {
-                uint32_t jmp_tgt = redir_blk(ctx, blk->insts.data[j + 1u].ops[0].u.block_id);
-                if (ins->op == MI_AVR_BR_CMP && redir_blk(ctx, ins->ops[3].u.block_id) == next_b) {
-                    MInst inv = *ins;
+            if (ins->op == MI_NOP) continue;
+            if (tail.skip_last_jmp && j == tail.last_idx) continue;
+            if (tail.invert_br && j == tail.prev_idx) {
+                MInst inv = *ins;
+                if (ins->op == MI_AVR_BR_CMP) {
                     inv.ops[2].u.cond     = pir_asm_invert_cond(ins->ops[2].u.cond);
-                    inv.ops[3].u.block_id = jmp_tgt;
-                    encode_inst(ctx, mf, &inv);
-                    fsr0_invalidate_all(ctx);
-                    j++;
-                    continue;
-                }
-                if ((ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z) &&
-                    redir_blk(ctx, ins->ops[1].u.block_id) == next_b) {
-                    MInst inv = *ins;
+                    inv.ops[3].u.block_id = tail.inv_tgt_blk;
+                } else {
                     inv.op                = (ins->op == MI_AVR_BR_NZ) ? MI_AVR_BR_Z : MI_AVR_BR_NZ;
-                    inv.ops[1].u.block_id = jmp_tgt;
-                    encode_inst(ctx, mf, &inv);
-                    fsr0_invalidate_all(ctx);
-                    j++;
-                    continue;
+                    inv.ops[1].u.block_id = tail.inv_tgt_blk;
                 }
+                encode_inst(ctx, mf, &inv);
+                fsr0_invalidate_all(ctx);
+                continue;
             }
 
             encode_inst(ctx, mf, ins);

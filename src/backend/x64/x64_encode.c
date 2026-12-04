@@ -496,10 +496,14 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_MOV_RSP: {
             if (ins->aux_id == 3u) {
-                /* Static stack probe loop using r11 / r10 */
-                int64_t bytes = ins->ops[0].u.imm;
+                /* Static stack probe loop using r11 / r10 (64-bit REX.W) */
+                uint64_t bytes = (uint64_t)ins->ops[0].u.imm;
                 emit_rex(ctx, true, 0u, 0u, 11u, false);
-                b1(ctx, 0xC7u); emit_modrm_reg(ctx, 0u, 11u); b4(ctx, (uint32_t)bytes);
+                if (bytes <= (uint64_t)INT32_MAX) {
+                    b1(ctx, 0xC7u); emit_modrm_reg(ctx, 0u, 11u); b4(ctx, (uint32_t)bytes);
+                } else {
+                    b1(ctx, (uint8_t)(0xB8u | (11u & 7u))); b8(ctx, bytes); /* movabs r11, imm64 */
+                }
                 uint64_t loop1 = x64_pos(ctx);
                 enc_alu_ri(ctx, 7u, 8u, 11u, 4096); /* cmp r11, 4096 */
                 b1(ctx, 0x76u); /* jbe rel8 -> label 2 */
@@ -864,7 +868,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_rex_mem(ctx, w == 8u, r, &m, w == 1u && needs_byte_rex(r));
                 b1(ctx, 0x0Fu); b1(ctx, w == 1u ? 0xC0u : 0xC1u);
                 emit_modrm_mem(ctx, r, &m);
-            } else {
+            } else if (rop == PIR_RMW_AND || rop == PIR_RMW_OR || rop == PIR_RMW_XOR) {
                 X64Mem m = mem_bd(ins->ops[0].u.preg, 0);
                 uint32_t val = rnum(ins->ops[1].u.preg);
                 uint32_t rt  = rnum(ins->ops[3].u.preg);
@@ -885,6 +889,8 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit_modrm_mem(ctx, rt, &m);
                 int8_t back = (int8_t)((int64_t)loop - (int64_t)(x64_pos(ctx) + 2u));
                 b1(ctx, 0x75u); b1(ctx, (uint8_t)back); /* jne loop */
+            } else {
+                return false;
             }
             return true;
         }
@@ -1177,6 +1183,64 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_VEC_MUL: {
+            /* pmuludq xmmD, xmmS: 66 0F F4 /r */
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            enc_sse_op_rr(ctx, 0x66u, 0xF4u, d, s);
+            return true;
+        }
+
+        case MI_VEC_CVT: {
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint32_t s = rnum(ins->ops[1].u.preg);
+            switch ((PirVecCvtKind)ins->aux_id) {
+                case PIR_VCVT_FPEXT_S2D:   enc_sse_op_rr(ctx, 0x00u, 0x5Au, d, s); return true; /* cvtps2pd */
+                case PIR_VCVT_FPTRUNC_D2S: enc_sse_op_rr(ctx, 0x66u, 0x5Au, d, s); return true; /* cvtpd2ps */
+                case PIR_VCVT_TRUNC_W2H:   enc_sse_op_rr(ctx, 0x66u, 0x6Bu, d, s); return true; /* packssdw */
+                case PIR_VCVT_TRUNC_H2B:   enc_sse_op_rr(ctx, 0x66u, 0x63u, d, s); return true; /* packsswb */
+                case PIR_VCVT_NONE:
+                case PIR_VCVT_SEXT_B2H: case PIR_VCVT_SEXT_H2W: case PIR_VCVT_SEXT_W2D:
+                case PIR_VCVT_ZEXT_B2H: case PIR_VCVT_ZEXT_H2W: case PIR_VCVT_ZEXT_W2D:
+                case PIR_VCVT_TRUNC_D2W:
+                case PIR_VCVT_SITOFP_W2S: case PIR_VCVT_UITOFP_W2S:
+                case PIR_VCVT_SITOFP_D2D: case PIR_VCVT_UITOFP_D2D:
+                case PIR_VCVT_FPTOSI_S2W: case PIR_VCVT_FPTOUI_S2W:
+                case PIR_VCVT_FPTOSI_D2D: case PIR_VCVT_FPTOUI_D2D:
+                    return false;
+            }
+            return false;
+        }
+
+        case MI_VEC_SAR:
+        case MI_VEC_SHL:
+        case MI_VEC_SHR: {
+            uint32_t d   = rnum(ins->ops[0].u.preg);
+            uint8_t  imm = (uint8_t)((uint64_t)ins->ops[1].u.imm & 0xFFu);
+            uint8_t  op2 = 0u;
+            uint32_t ext = 0u;
+            if (ins->op == MI_VEC_SAR) {
+                if (ins->arr == MARR_8H)      { op2 = 0x71u; ext = 4u; } /* psraw */
+                else if (ins->arr == MARR_4S) { op2 = 0x72u; ext = 4u; } /* psrad */
+                else return false;
+            } else if (ins->op == MI_VEC_SHL) {
+                if (ins->arr == MARR_16B)     { op2 = 0x73u; ext = 7u; } /* pslldq */
+                else if (ins->arr == MARR_8H) { op2 = 0x71u; ext = 6u; } /* psllw */
+                else if (ins->arr == MARR_4S) { op2 = 0x72u; ext = 6u; } /* pslld */
+                else return false;
+            } else {
+                if (ins->arr == MARR_16B)     { op2 = 0x73u; ext = 3u; } /* psrldq */
+                else return false;
+            }
+            b1(ctx, 0x66u);
+            emit_rex(ctx, false, 0u, 0u, d, false);
+            b1(ctx, 0x0Fu);
+            b1(ctx, op2);
+            emit_modrm_reg(ctx, ext, d);
+            b1(ctx, imm);
+            return true;
+        }
+
         /* ---- Control Flow ---- */
 
         case MI_X64_JMP:
@@ -1188,6 +1252,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_X64_CALL: {
+            if (ins->aux_id > 0u) return false; /* Unwind landing-pad LSDA requires asm path */
             uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, ins->ops[0].u.sym.name, false);
             b1(ctx, 0xE8u);
             uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
@@ -1196,6 +1261,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_CALL_IND: {
+            if (ins->aux_id > 0u) return false; /* Unwind landing-pad LSDA requires asm path */
             uint32_t r = rnum(ins->ops[0].u.preg);
             if (r >= 8u) b1(ctx, 0x41u);
             b1(ctx, 0xFFu); emit_modrm_reg(ctx, 2u, r);

@@ -10,6 +10,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/loongarch64/loongarch64_common.h"
 #include "obj/obj.h"
 
 #include <inttypes.h>
@@ -127,17 +128,6 @@ static uint32_t la_2ri12(uint32_t op, uint32_t rd, uint32_t rj, int32_t imm12) {
 }
 static uint32_t la_vori_b(uint32_t vd, uint32_t vj, uint32_t ui8) {
     return 0x73D40000u | ((ui8 & 0xFFu) << 10u) | ((vj & 31u) << 5u) | (vd & 31u);
-}
-static uint32_t la_vec_elem_idx(MVecArr arr) {
-    uint8_t eb = pir_isel_vec_arr_elem_bytes(arr);
-    if (eb == 1u) return 0u;
-    if (eb == 2u) return 1u;
-    if (eb == 8u) return 3u;
-    return 2u;
-}
-static uint32_t la_vec_lane_mask(uint32_t eidx) {
-    static const uint32_t M[4] = { 15u, 7u, 3u, 1u };
-    return M[eidx & 3u];
 }
 static uint32_t la_1ri20(uint32_t op, uint32_t rd, uint32_t imm20) {
     return op | ((imm20 & 0xFFFFFu) << 5u) | (rd & 31u);
@@ -777,7 +767,7 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_VEC_SPLAT: {
             uint32_t vd = fp_num(ins->ops[0].u.preg);
-            uint32_t ei = la_vec_elem_idx(ins->arr);
+            uint32_t ei = la64_vec_elem_idx(ins->arr);
             if (ins->aux_id != 0u) {
                 uint32_t vs = fp_num(ins->ops[1].u.preg);
                 uint32_t op = (ei == 3u) ? 0x72F7F000u : 0x72F7E000u; /* vreplvei.{d,w} vd, vs, 0 */
@@ -790,8 +780,8 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_VEC_EXTRACT: {
-            uint32_t ei = la_vec_elem_idx(ins->arr);
-            uint32_t lane = (uint32_t)ins->ops[2].u.imm & la_vec_lane_mask(ei);
+            uint32_t ei = la64_vec_elem_idx(ins->arr);
+            uint32_t lane = (uint32_t)ins->ops[2].u.imm & la64_vec_lane_mask(ei);
             uint32_t vs = fp_num(ins->ops[1].u.preg);
             if (ins->aux_id != 0u) {
                 uint32_t vd = fp_num(ins->ops[0].u.preg);
@@ -811,8 +801,8 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             static const uint32_t INS_OP[4] = { 0x72EB8000u, 0x72EBC000u, 0x72EBE000u, 0x72EBF000u };
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t vs = fp_num(ins->ops[1].u.preg);
-            uint32_t ei = la_vec_elem_idx(ins->arr);
-            uint32_t lane = (uint32_t)ins->ops[3].u.imm & la_vec_lane_mask(ei);
+            uint32_t ei = la64_vec_elem_idx(ins->arr);
+            uint32_t lane = (uint32_t)ins->ops[3].u.imm & la64_vec_lane_mask(ei);
             if (ins->aux_id != 0u) {
                 uint32_t fe = fp_num(ins->ops[2].u.preg);
                 emit32(ctx, la_2r((ei == 3u) ? 0x0114B800u : 0x0114B400u, LA_T7, fe)); /* movfr2gr.{d,s} */
@@ -830,11 +820,30 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
-            enc_li_d(ctx, LA_T7, ins->ops[3].u.imm);
-            emit32(ctx, 0x72EBF000u | (0u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 0 */
-            enc_li_d(ctx, LA_T7, ins->ops[4].u.imm);
-            emit32(ctx, 0x72EBF000u | (1u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 1 */
-            emit32(ctx, la_4r(0x0D500000u, vd, vb, va, LA_FT12));             /* vshuf.b vd, vb, va, $vr20 */
+            int64_t lo = ins->ops[3].u.imm;
+            int64_t hi = ins->ops[4].u.imm;
+            if (lo == hi) {
+                if (lo == 0) {
+                    emit32(ctx, la_3r(0x71270000u, LA_FT12, LA_FT12, LA_FT12)); /* vxor.v $vr20, $vr20, $vr20 */
+                } else {
+                    enc_li_d(ctx, LA_T7, lo);
+                    emit32(ctx, la_2r(0x729F0C00u, LA_FT12, LA_T7)); /* vreplgr2vr.d $vr20, $t7 */
+                }
+            } else {
+                if (lo == 0) {
+                    emit32(ctx, 0x72EBF000u | (0u << 10u) | (LA_ZERO << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $zero, 0 */
+                } else {
+                    enc_li_d(ctx, LA_T7, lo);
+                    emit32(ctx, 0x72EBF000u | (0u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 0 */
+                }
+                if (hi == 0) {
+                    emit32(ctx, 0x72EBF000u | (1u << 10u) | (LA_ZERO << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $zero, 1 */
+                } else {
+                    enc_li_d(ctx, LA_T7, hi);
+                    emit32(ctx, 0x72EBF000u | (1u << 10u) | (LA_T7 << 5u) | LA_FT12); /* vinsgr2vr.d $vr20, $t7, 1 */
+                }
+            }
+            emit32(ctx, la_4r(0x0D500000u, vd, vb, va, LA_FT12)); /* vshuf.b vd, vb, va, $vr20 */
             return true;
         }
 
@@ -850,7 +859,7 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             static const uint32_t SLL_OP[4] = { 0x70E80000u, 0x70E88000u, 0x70E90000u, 0x70E98000u };
             static const uint32_t SRL_OP[4] = { 0x70EA0000u, 0x70EA8000u, 0x70EB0000u, 0x70EB8000u };
             static const uint32_t SRA_OP[4] = { 0x70EC0000u, 0x70EC8000u, 0x70ED0000u, 0x70ED8000u };
-            uint32_t ei = la_vec_elem_idx(ins->arr);
+            uint32_t ei = la64_vec_elem_idx(ins->arr);
             const uint32_t *tab = (ins->op == MI_VEC_ADD) ? ADD_OP
                                 : (ins->op == MI_VEC_SUB) ? SUB_OP
                                 : (ins->op == MI_VEC_MUL) ? MUL_OP
@@ -863,7 +872,7 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_VEC_NEG: {
             static const uint32_t NEG_OP[4] = { 0x729C3000u, 0x729C3400u, 0x729C3800u, 0x729C3C00u };
-            emit32(ctx, la_2r(NEG_OP[la_vec_elem_idx(ins->arr)],
+            emit32(ctx, la_2r(NEG_OP[la64_vec_elem_idx(ins->arr)],
                               fp_num(ins->ops[0].u.preg), fp_num(ins->ops[1].u.preg)));
             return true;
         }
@@ -884,31 +893,20 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_VEC_CMP: {
-            static const uint32_t SEQ_OP[4]  = { 0x70000000u, 0x70008000u, 0x70010000u, 0x70018000u };
-            static const uint32_t SLT_OP[4]  = { 0x70060000u, 0x70068000u, 0x70070000u, 0x70078000u };
-            static const uint32_t SLTU_OP[4] = { 0x70080000u, 0x70088000u, 0x70090000u, 0x70098000u };
-            static const uint32_t SLE_OP[4]  = { 0x70020000u, 0x70028000u, 0x70030000u, 0x70038000u };
-            static const uint32_t SLEU_OP[4] = { 0x70040000u, 0x70048000u, 0x70050000u, 0x70058000u };
+            static const uint32_t CMP_OP[5][4] = {
+                { 0x70000000u, 0x70008000u, 0x70010000u, 0x70018000u }, /* vseq */
+                { 0x70060000u, 0x70068000u, 0x70070000u, 0x70078000u }, /* vslt */
+                { 0x70020000u, 0x70028000u, 0x70030000u, 0x70038000u }, /* vsle */
+                { 0x70080000u, 0x70088000u, 0x70090000u, 0x70098000u }, /* vsltu */
+                { 0x70040000u, 0x70048000u, 0x70050000u, 0x70058000u }, /* vsleu */
+            };
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
-            uint32_t ei = la_vec_elem_idx(ins->arr);
-            const uint32_t *tab = SEQ_OP;
+            uint32_t ei = la64_vec_elem_idx(ins->arr);
             bool swap = false, invert = false;
-            switch ((unsigned)ins->ops[3].u.cond) {
-                case MCOND_EQ: tab = SEQ_OP; break;
-                case MCOND_NE: tab = SEQ_OP; invert = true; break;
-                case MCOND_LT: tab = SLT_OP; break;
-                case MCOND_LE: tab = SLE_OP; break;
-                case MCOND_GT: tab = SLT_OP; swap = true; break;
-                case MCOND_GE: tab = SLE_OP; swap = true; break;
-                case MCOND_CC: tab = SLTU_OP; break;
-                case MCOND_LS: tab = SLEU_OP; break;
-                case MCOND_HI: tab = SLTU_OP; swap = true; break;
-                case MCOND_CS: tab = SLEU_OP; swap = true; break;
-                default: break;
-            }
-            emit32(ctx, la_3r(tab[ei], vd, swap ? vb : va, swap ? va : vb));
+            La64VecIcmpKind k = la64_vec_icmp_info(ins->ops[3].u.cond, &swap, &invert);
+            emit32(ctx, la_3r(CMP_OP[k][ei], vd, swap ? vb : va, swap ? va : vb));
             if (invert) {
                 emit32(ctx, la_3r(0x71278000u, vd, vd, vd)); /* vnor.v vd, vd, vd */
             }
@@ -963,18 +961,9 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd = fp_num(ins->ops[0].u.preg);
             uint32_t va = fp_num(ins->ops[1].u.preg);
             uint32_t vb = fp_num(ins->ops[2].u.preg);
-            bool unord = (ins->aux_id != 0u);
             bool swap = false;
             uint32_t cond = 0x04u;
-            switch ((unsigned)ins->ops[3].u.cond) {
-                case MCOND_EQ: cond = unord ? 0x0Cu : 0x04u; break;
-                case MCOND_NE: cond = unord ? 0x18u : 0x10u; break;
-                case MCOND_LT: cond = unord ? 0x0Au : 0x02u; break;
-                case MCOND_LE: cond = unord ? 0x0Eu : 0x06u; break;
-                case MCOND_GT: cond = unord ? 0x0Au : 0x02u; swap = true; break;
-                case MCOND_GE: cond = unord ? 0x0Eu : 0x06u; swap = true; break;
-                default: break;
-            }
+            la64_vec_fcmp_info(ins->ops[3].u.cond, ins->aux_id != 0u, &swap, &cond, NULL);
             uint32_t vj = swap ? vb : va;
             uint32_t vk = swap ? va : vb;
             emit32(ctx, base | (cond << 15u) | (vk << 10u) | (vj << 5u) | vd);
@@ -1059,54 +1048,6 @@ static bool la64_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const
     return true;
 }
 
-static uint32_t la64_max_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return 0u;
-        case MI_RV32_ATOMIC_RMW:
-        case MI_RV32_ATOMIC_CAS:
-        case MI_RV32_FCVT_WU_F:
-            return 32u;
-        case MI_RV32_SWITCH_TBL:
-        case MI_VEC_SHUFFLE:
-            return 12u;
-        case MI_RV32_FCVT_F_WU:
-            return 10u;
-        case MI_VEC_LD:
-        case MI_VEC_ST:
-            return 6u;
-        case MI_VEC_INSERT:
-            return 3u;
-        case MI_RV32_SYM_ADDR: {
-            int64_t off = ins->ops[1].u.sym.offset;
-            if (off == 0) return 2u;
-            if (off >= -2048 && off <= 2047) return 3u;
-            return 7u;
-        }
-        case MI_RV32_ANDI:
-        case MI_RV32_ORI:
-        case MI_RV32_XORI: {
-            int64_t imm = ins->ops[2].u.imm;
-            return (imm >= 0 && imm <= 4095) ? 1u : 5u;
-        }
-        case MI_RV32_LI:
-            return 4u;
-        case MI_RV32_TLS_ADDR:
-            return 3u;
-        case MI_RV32_FEQ:
-        case MI_RV32_FLT:
-        case MI_RV32_FLE:
-        case MI_RV32_FCVT_F_W:
-        case MI_RV32_FCVT_W_F:
-        case MI_RV32_BCC:
-        case MI_VEC_CMP:
-        case MI_VEC_FROM_GP:
-            return 2u;
-        default:
-            return 1u;
-    }
-}
-
 static bool la64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     La64EncCtx *ctx = (La64EncCtx *)em->ctx;
     const PirFunction *fn = mf->pir_fn;
@@ -1127,7 +1068,7 @@ static bool la64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
             total_words += la64_max_inst_words(&blk->insts.data[j]);
         }
     }
-    ctx->need_branch_relax = (total_words > 20000u);
+    ctx->need_branch_relax = (total_words > LA64_BRANCH_RELAX_THRESHOLD);
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;

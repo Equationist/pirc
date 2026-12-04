@@ -22,7 +22,7 @@ static void classify_aapcs64_agg(const PirModule *mod, const PirTargetSpec *targ
     }
 
     PirAbiHfaInfo hfa;
-    if (pir_abi_walk_hfa(mod, target, agg_ty, 4u, true, true, false, &hfa)) {
+    if (pir_abi_walk_hfa(mod, target, agg_ty, 4u, 64u, true, false, &hfa)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = hfa.count;
         out->fp_used   = hfa.count;
@@ -57,6 +57,9 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
         uint32_t nsaa_al = (nat_al > 16u) ? 16u : ((nat_al > 8u) ? nat_al : 8u);
         uint32_t dar_al  = (agg_ly.align > 16u) ? 16u : ((agg_ly.align > 8u) ? agg_ly.align : 8u);
         if (out->kind == PIR_ABI_DIRECT) {
+            if (out->reg_count == 0u) {
+                return true;
+            }
             if (out->fp_used > 0u) {
                 if (st->fp_used + out->fp_used > 8u) {
                     /* AAPCS64 all-or-nothing spill: consume remaining FP regs and pass by value on stack.

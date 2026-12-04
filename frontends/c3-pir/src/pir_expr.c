@@ -143,6 +143,32 @@ static Decl *struct_decl_from_type(Type *t)
 	return NULL;
 }
 
+typedef struct {
+	int bidx;
+	int bib;
+	int step;
+	int shift;
+	uint32_t smask;
+} PirBitstructChunk;
+
+static PirBitstructChunk pir_bitstruct_next_chunk(int sb, int bit_size, int done, bool rev)
+{
+	int bit   = sb + done;
+	int bidx  = bit / 8;
+	int bib   = bit % 8;
+	int rem_b = 8 - bib;
+	int rem_t = bit_size - done;
+	int step  = rem_t < rem_b ? rem_t : rem_b;
+	int shift = rev ? (bit_size - done - step) : done;
+	return (PirBitstructChunk){
+		.bidx  = bidx,
+		.bib   = bib,
+		.step  = step,
+		.shift = shift,
+		.smask = (1u << step) - 1u,
+	};
+}
+
 static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, Type *result_type)
 {
 	Decl *parent_decl = struct_decl_from_type(parent_expr->type);
@@ -177,43 +203,40 @@ static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, T
 	result_type = pir_lower_type(result_type);
 	if (ct->type_kind == TYPE_ARRAY)
 	{
-		bool rev = pir_is_bitstruct_big_endian(f->ctx, bs_decl);
-		int acc = pir_new_reg(f);
-		pir_buf_printf(&f->body_buf, "    %%v%d = const.i64 0\n", acc);
+		bool rev        = pir_is_bitstruct_big_endian(f->ctx, bs_decl);
+		bool wide       = (bit_size > 64);
+		int acc_bits    = wide ? 128 : 64;
+		const char *aty = wide ? "i128" : "i64";
+		int acc         = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s 0\n", acc, aty);
 		for (int done = 0; done < bit_size;)
 		{
-			int bit   = sb + done;
-			int bidx  = bit / 8;
-			int bib   = bit % 8;
-			int rem_b = 8 - bib;
-			int rem_t = bit_size - done;
-			int step  = rem_t < rem_b ? rem_t : rem_b;
-			int shift = rev ? (bit_size - done - step) : done;
-			uint32_t smask = (1u << step) - 1u;
-
-			int bp  = pir_emit_ptr_offset(f, base_ptr, bidx);
+			PirBitstructChunk ck = pir_bitstruct_next_chunk(sb, bit_size, done, rev);
+			int bp  = pir_emit_ptr_offset(f, base_ptr, ck.bidx);
 			int b8  = pir_emit_load_scalar(f, bp, type_char, 1);
-			int b64 = pir_new_reg(f);
+			int bw  = pir_new_reg(f);
 			int sh1 = pir_new_reg(f);
 			int msk = pir_new_reg(f);
 			int sh2 = pir_new_reg(f);
 			int nx  = pir_new_reg(f);
-			pir_buf_printf(&f->body_buf, "    %%v%d = zext.i64 %%v%d\n", b64, b8);
-			pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, %d\n", sh1, b64, bib);
-			pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, %u\n", msk, sh1, smask);
-			pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, %d\n", sh2, msk, shift);
-			pir_buf_printf(&f->body_buf, "    %%v%d = or.i64 %%v%d, %%v%d\n", nx, acc, sh2);
+			pir_buf_printf(&f->body_buf, "    %%v%d = zext.%s %%v%d\n", bw, aty, b8);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shr.%s %%v%d, %d\n", sh1, aty, bw, ck.bib);
+			pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %u\n", msk, aty, sh1, ck.smask);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %d\n", sh2, aty, msk, ck.shift);
+			pir_buf_printf(&f->body_buf, "    %%v%d = or.%s %%v%d, %%v%d\n", nx, aty, acc, sh2);
 			acc = nx;
-			done += step;
+			done += ck.step;
 		}
-		if (type_is_signed(result_type) && bit_size < 64)
+		if (type_is_signed(result_type) && bit_size < acc_bits)
 		{
 			int s1 = pir_new_reg(f), s2 = pir_new_reg(f);
-			pir_buf_printf(&f->body_buf, "    %%v%d = shl.i64 %%v%d, %d\n", s1, acc, 64 - bit_size);
-			pir_buf_printf(&f->body_buf, "    %%v%d = sar.i64 %%v%d, %d\n", s2, s1, 64 - bit_size);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %d\n", s1, aty, acc, acc_bits - bit_size);
+			pir_buf_printf(&f->body_buf, "    %%v%d = sar.%s %%v%d, %d\n", s2, aty, s1, acc_bits - bit_size);
 			acc = s2;
 		}
-		return pir_coerce_scalar(f, (PirVal){ .reg = acc, .type = type_is_signed(result_type) ? type_long : type_ulong, .is_addr = false }, result_type);
+		Type *acc_type = wide ? (type_is_signed(result_type) ? type_i128 : type_u128)
+		                      : (type_is_signed(result_type) ? type_long : type_ulong);
+		return pir_coerce_scalar(f, (PirVal){ .reg = acc, .type = acc_type, .is_addr = false }, result_type);
 	}
 
 	int raw = pir_emit_load_scalar(f, base_ptr, ct, 0);
@@ -260,21 +283,16 @@ static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl,
 
 	if (ct->type_kind == TYPE_ARRAY)
 	{
-		bool rev   = pir_is_bitstruct_big_endian(f->ctx, bs_decl);
-		PirVal v64 = pir_coerce_scalar(f, rhs, type_ulong);
+		bool rev        = pir_is_bitstruct_big_endian(f->ctx, bs_decl);
+		bool wide       = (bit_size > 64);
+		const char *aty = wide ? "i128" : "i64";
+		PirVal vw       = pir_coerce_scalar(f, rhs, wide ? type_u128 : type_ulong);
 		for (int done = 0; done < bit_size;)
 		{
-			int bit   = sb + done;
-			int bidx  = bit / 8;
-			int bib   = bit % 8;
-			int rem_b = 8 - bib;
-			int rem_t = bit_size - done;
-			int step  = rem_t < rem_b ? rem_t : rem_b;
-			int shift = rev ? (bit_size - done - step) : done;
-			uint32_t smask = (1u << step) - 1u;
-			uint8_t bmask  = (uint8_t)(smask << bib);
+			PirBitstructChunk ck = pir_bitstruct_next_chunk(sb, bit_size, done, rev);
+			uint8_t bmask        = (uint8_t)(ck.smask << ck.bib);
 
-			int bp  = pir_emit_ptr_offset(f, base_ptr, bidx);
+			int bp  = pir_emit_ptr_offset(f, base_ptr, ck.bidx);
 			int old = pir_emit_load_scalar(f, bp, type_char, 1);
 			int clr = pir_new_reg(f);
 			int sh  = pir_new_reg(f);
@@ -283,13 +301,13 @@ static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl,
 			int ins = pir_new_reg(f);
 			int fin = pir_new_reg(f);
 			pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %u\n", clr, old, (unsigned)(uint8_t)(~bmask));
-			pir_buf_printf(&f->body_buf, "    %%v%d = shr.i64 %%v%d, %d\n", sh, v64.reg, shift);
-			pir_buf_printf(&f->body_buf, "    %%v%d = and.i64 %%v%d, %u\n", msk, sh, smask);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shr.%s %%v%d, %d\n", sh, aty, vw.reg, ck.shift);
+			pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %u\n", msk, aty, sh, ck.smask);
 			pir_buf_printf(&f->body_buf, "    %%v%d = trunc.i8 %%v%d\n", tr8, msk);
-			pir_buf_printf(&f->body_buf, "    %%v%d = shl.i8 %%v%d, %d\n", ins, tr8, bib);
+			pir_buf_printf(&f->body_buf, "    %%v%d = shl.i8 %%v%d, %d\n", ins, tr8, ck.bib);
 			pir_buf_printf(&f->body_buf, "    %%v%d = or.i8 %%v%d, %%v%d\n", fin, clr, ins);
 			pir_emit_store_scalar(f, fin, bp, type_char, 1);
-			done += step;
+			done += ck.step;
 		}
 		return;
 	}
@@ -1389,6 +1407,13 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 			if (pt->type_kind == TYPE_F32 || pt->type_kind == TYPE_F16 || pt->type_kind == TYPE_BF16)
 			{
 				pt = type_double;
+			}
+			else if (f->ctx->c_int_bytes == 2 || f->ctx->ptr_bytes == 2)
+			{
+				if (pt->type_kind == TYPE_BOOL || pt->type_kind == TYPE_I8 || pt->type_kind == TYPE_U8)
+				{
+					pt = type_is_signed(pt) ? type_short : type_ushort;
+				}
 			}
 			else if (pt->type_kind == TYPE_BOOL || pt->type_kind == TYPE_I8 || pt->type_kind == TYPE_U8 ||
 			         pt->type_kind == TYPE_I16 || pt->type_kind == TYPE_U16)

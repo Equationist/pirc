@@ -546,11 +546,45 @@ PirVal pir_coerce_scalar(PirFunc *f, PirVal v, Type *dst_type)
 	}
 	else if (s_ptr && d_int)
 	{
-		pir_buf_printf(&f->body_buf, "    %%v%d = ptrtoint.%s %%v%d\n", r, dst_s, v.reg);
+		int pb = f->ctx->ptr_bytes * 8;
+		int db = scalar_bits(f->ctx, dst_type);
+		if (db == pb)
+		{
+			pir_buf_printf(&f->body_buf, "    %%v%d = ptrtoint.%s %%v%d\n", r, dst_s, v.reg);
+		}
+		else
+		{
+			int pi = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = ptrtoint.%s %%v%d\n", pi, f->ctx->iptr_ty, v.reg);
+			if (db < pb)
+			{
+				pir_buf_printf(&f->body_buf, "    %%v%d = trunc.%s %%v%d\n", r, dst_s, pi);
+			}
+			else
+			{
+				pir_buf_printf(&f->body_buf, "    %%v%d = zext.%s %%v%d\n", r, dst_s, pi);
+			}
+		}
 	}
 	else if (s_int && d_ptr)
 	{
-		pir_buf_printf(&f->body_buf, "    %%v%d = inttoptr.ptr %%v%d\n", r, v.reg);
+		int pb = f->ctx->ptr_bytes * 8;
+		int sb = scalar_bits(f->ctx, src_type);
+		int iv = v.reg;
+		if (sb != pb)
+		{
+			iv = pir_new_reg(f);
+			if (sb > pb)
+			{
+				pir_buf_printf(&f->body_buf, "    %%v%d = trunc.%s %%v%d\n", iv, f->ctx->iptr_ty, v.reg);
+			}
+			else
+			{
+				const char *ext = type_is_signed(src_type) ? "sext" : "zext";
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n", iv, ext, f->ctx->iptr_ty, v.reg);
+			}
+		}
+		pir_buf_printf(&f->body_buf, "    %%v%d = inttoptr.ptr %%v%d\n", r, iv);
 	}
 	else
 	{
@@ -1809,7 +1843,7 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 		}
 		else
 		{
-			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(pt));
+			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(ctx, pt));
 		}
 		emitted_params++;
 
@@ -1845,7 +1879,7 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 	}
 	else
 	{
-		pir_buf_printf(&hdr, "%s cc \"c\"%s", pir_scalar_type_str(ctx, low_ret), pir_small_int_ext_attr(low_ret));
+		pir_buf_printf(&hdr, "%s cc \"c\"%s", pir_scalar_type_str(ctx, low_ret), pir_small_int_ext_attr(ctx, low_ret));
 	}
 	if (fn->func_decl.signature.attrs.noreturn) pir_buf_append(&hdr, " noreturn");
 	if (fn->func_decl.attr_noinline) pir_buf_append(&hdr, " noinline");

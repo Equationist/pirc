@@ -12,21 +12,32 @@
  * Canonical frame layout (matches lower/exceptions.c):
  *   offset 0:               struct PirExcFrame *prev;
  *   offset sizeof(void *):  void *exn;
- *   offset 2*sizeof(void*): jmp_buf jb; (384 bytes reserved on stack)
+ *   offset 2*sizeof(void*): jmp_buf jb; (384 bytes reserved on stack; 656 on PPC64)
  */
 #include <setjmp.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__powerpc64__)
+#define PIR_EXC_JB_BYTES 656u
+#else
+#define PIR_EXC_JB_BYTES 384u
+#endif
+
 typedef struct PirExcFrame {
     struct PirExcFrame *prev;
     void               *exn;
-    jmp_buf             jb;
+    union {
+        jmp_buf  jb;
+        uint64_t pad[PIR_EXC_JB_BYTES / sizeof(uint64_t)];
+    } jb_u;
 } PirExcFrame;
 
-typedef char pir_exc_frame_jmpbuf_check[(sizeof(jmp_buf) <= 384u) ? 1 : -1];
+typedef char pir_exc_frame_jmpbuf_check[(sizeof(jmp_buf) <= PIR_EXC_JB_BYTES) ? 1 : -1];
+typedef char pir_exc_frame_jb_off_check[(offsetof(PirExcFrame, jb_u) == 2u * sizeof(void *)) ? 1 : -1];
 
 /* Shared TLS shadow-stack head (weak so PIR modules can also emit a weak zeroinit definition). */
 #if defined(_MSC_VER)
@@ -147,11 +158,11 @@ void __pir_unwind_resume(void *exn) {
             /* Standard shadow-stack frame: pop and jump to landing pad. */
             __pir_exc_head = prev;
             top->exn = exn;
-            PIR_LONGJMP(top->jb, 1);
+            PIR_LONGJMP(top->jb_u.jb, 1);
         }
         /* Table-based unwind frame: inspect exact call-site return PC of `top`'s frame. */
         const PirLsdaTable *lsda = NULL;
-        memcpy(&lsda, (const uint8_t *)top + 2u * sizeof(void *) + 384u, sizeof(lsda));
+        memcpy(&lsda, (const uint8_t *)top + 2u * sizeof(void *) + PIR_EXC_JB_BYTES, sizeof(lsda));
         int lpad_val = 0;
         if (lsda && lsda->count > 0u) {
             uintptr_t base = (uintptr_t)lsda;
@@ -179,7 +190,7 @@ void __pir_unwind_resume(void *exn) {
         }
         if (lpad_val > 0) {
             top->exn = exn;
-            PIR_LONGJMP(top->jb, lpad_val);
+            PIR_LONGJMP(top->jb_u.jb, lpad_val);
         }
         /* Unmatched (e.g. `resume` inside catch block): pop and continue walking up. */
         __pir_exc_head = prev;

@@ -22,6 +22,7 @@
  */
 
 #include "backend/asm_common.h"
+#include "backend/avr/avr_common.h"
 #include "backend/backend.h"
 #include "obj/obj.h"
 
@@ -74,6 +75,7 @@ typedef struct {
     uint32_t             cur_blk;
     uint32_t             fn_anchor_sym;
     bool                 has_fn_anchor;
+    bool                 allow_short_br;
     bool                 use_rjmp;
     const uint32_t      *blk_redir;
     const uint32_t      *blk_word_off;
@@ -296,7 +298,7 @@ static void enc_call_sym(AvrEncCtx *ctx, const char *name) {
  * ========================================================================= */
 
 static bool avr_can_short_br(const AvrEncCtx *ctx, uint32_t tgt_blk) {
-    if (!ctx->blk_word_off) return false;
+    if (!ctx->allow_short_br || !ctx->blk_word_off) return false;
     uint32_t dist;
     if (tgt_blk > ctx->cur_blk) {
         dist = ctx->blk_word_off[tgt_blk] - ctx->blk_word_off[ctx->cur_blk];
@@ -1629,85 +1631,6 @@ static bool encode_inst(AvrEncCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static uint32_t avr_estimate_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:             return 0u;
-        case MI_AVR_LI:          return (ins->ops[0].u.preg >= AVR_PAIR(8)) ? 2u : 4u;
-        case MI_AVR_MOV:         return 1u;
-        case MI_AVR_SYM_ADDR:    return (ins->ops[0].u.preg >= AVR_PAIR(8)) ? 2u : 3u;
-        case MI_AVR_LD: {
-            int64_t disp = ins->ops[2].u.imm;
-            uint8_t w = ins->width;
-            bool pm = (ins->aux_id != 0u);
-            if (!pm && disp >= 0 && disp + (int64_t)(w - 1u) <= 63) {
-                uint32_t base_c = (ins->ops[1].u.preg == AVR_Y || ins->ops[1].u.preg == AVR_Z) ? 0u : 1u;
-                return base_c + ((w == 1u) ? (ins->is_signed ? 4u : 1u) : 3u);
-            }
-            return 8u;
-        }
-        case MI_AVR_ST: {
-            int64_t disp = ins->ops[2].u.imm;
-            uint8_t w = ins->width;
-            if (disp >= 0 && disp + (int64_t)(w - 1u) <= 63 && ins->ops[0].u.preg != AVR_Z) {
-                uint32_t base_c = (ins->ops[1].u.preg == AVR_Y || ins->ops[1].u.preg == AVR_Z) ? 0u : 1u;
-                return base_c + w;
-            }
-            return 14u;
-        }
-        case MI_AVR_PUSH:        return 2u;
-        case MI_AVR_POP:         return 2u;
-        case MI_AVR_IN_SP:       return 2u;
-        case MI_AVR_OUT_SP:      return 5u;
-        case MI_AVR_ADJ_SP:      return 9u;
-        case MI_AVR_ADD:         return (ins->ops[0].u.preg == ins->ops[1].u.preg || ins->ops[0].u.preg == ins->ops[2].u.preg) ? ins->width : (uint32_t)(1u + ins->width);
-        case MI_AVR_ADDI:        return (ins->ops[0].u.preg >= AVR_PAIR(8)) ? 3u : 4u;
-        case MI_AVR_SUB:         return (ins->ops[0].u.preg == ins->ops[2].u.preg && ins->ops[0].u.preg != ins->ops[1].u.preg) ? 6u : (uint32_t)(1u + ins->width);
-        case MI_AVR_MUL:         return (ins->width == 1u) ? 3u : 7u;
-        case MI_AVR_MUL_WIDE:    return 26u;
-        case MI_AVR_AND:
-        case MI_AVR_OR:
-        case MI_AVR_XOR:         return (ins->ops[0].u.preg == ins->ops[1].u.preg || ins->ops[0].u.preg == ins->ops[2].u.preg) ? ins->width : (uint32_t)(1u + ins->width);
-        case MI_AVR_ANDI:
-        case MI_AVR_ORI:         return 4u;
-        case MI_AVR_XORI:        return 7u;
-        case MI_AVR_SHLI:
-        case MI_AVR_SHRI:
-        case MI_AVR_SARI: {
-            uint32_t amt = (uint32_t)ins->ops[2].u.imm;
-            if (ins->width == 2u && amt == 15u) return 6u;
-            if (ins->width == 1u) return (amt == 7u) ? 4u : (1u + amt);
-            if (amt >= 8u) return 5u + (amt - 8u);
-            return 1u + 2u * amt;
-        }
-        case MI_AVR_SHL:
-        case MI_AVR_SHR:
-        case MI_AVR_SAR:         return 9u;
-        case MI_AVR_FSHR16I:     return 15u;
-        case MI_AVR_ADD_CY:      return 5u;
-        case MI_AVR_ZEXT8:       return 2u;
-        case MI_AVR_SEXT8:       return 4u;
-        case MI_AVR_CMP_SET:     return (ins->ops[2].kind == MOP_PREG) ? 7u : 12u;
-        case MI_AVR_SELECT:      return 6u;
-        case MI_AVR_ATOMIC_LD:   return 13u;
-        case MI_AVR_ATOMIC_ST:   return 13u;
-        case MI_AVR_ATOMIC_RMW:  return 18u;
-        case MI_AVR_ATOMIC_CAS:  return 19u;
-        case MI_AVR_JMP:         return 2u;
-        case MI_AVR_BR_NZ:
-        case MI_AVR_BR_Z:        return 5u;
-        case MI_AVR_BR_CMP:
-            if (ins->ops[1].kind == MOP_PREG) return 5u;
-            if ((uint16_t)ins->ops[1].u.imm == 0u) return 5u;
-            return 10u;
-        case MI_AVR_CALL:        return 2u;
-        case MI_AVR_ICALL:       return 2u;
-        case MI_AVR_SWITCH_TBL:  return 22u;
-        case MI_AVR_RET:         return 1u;
-        case MI_AVR_TRAP:        return 2u;
-        default:                 return 8u;
-    }
-}
-
 /* =========================================================================
  * CodeEmitter Vtable Implementation
  * ========================================================================= */
@@ -1732,66 +1655,9 @@ static bool avr_obj_emit_header(PirCodeEmitter *em, const PirModule *mod,
     return true;
 }
 
-static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
-    (void)mod;
-    AvrEncCtx *ctx = (AvrEncCtx *)em->ctx;
-    const PirFunction *fn = mf->pir_fn;
-
-    if (fn->section && fn->section[0] != '\0') {
-        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
-    } else {
-        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
-    }
-    ctx->cur_fn_idx    = mf->fn_index;
-    ctx->fix_len       = 0u;
-    ctx->has_fn_anchor = false;
-    ctx->fn_anchor_sym = 0u;
-
+static bool avr_emit_blocks_pass(AvrEncCtx *ctx, const MFunc *mf,
+                                 const bool *blk_skip, uint64_t *blk_off) {
     uint32_t nb = mf->blocks.len;
-    uint32_t *blk_redir = NULL;
-    bool     *blk_skip  = NULL;
-    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &blk_redir, &blk_skip);
-    ctx->blk_redir = blk_redir;
-
-    uint32_t *blk_word_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    if (!blk_word_off) abort();
-    uint32_t est_words = 0u;
-    for (uint32_t b = 0u; b < nb; ++b) {
-        blk_word_off[b] = est_words;
-        if (blk_skip && blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            est_words += avr_estimate_inst_words(&blk->insts.data[j]);
-        }
-    }
-    blk_word_off[nb]  = est_words;
-    ctx->blk_word_off = blk_word_off;
-    ctx->use_rjmp     = (est_words <= 1800u);
-
-    /* Pre-create local jump-table symbols so MI_AVR_SWITCH_TBL can reference them before
-     * the tables are emitted in .text right after the function body. */
-    uint32_t *jt_syms = NULL;
-    if (mf->jtables.len > 0u) {
-        jt_syms = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
-        if (!jt_syms) abort();
-        for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
-            char jt_name[64];
-            snprintf(jt_name, sizeof(jt_name), ".Lavr_jt_%u_%u", mf->fn_index, jt);
-            jt_syms[jt] = pir_obj_find_or_add_sym(ctx->obj, jt_name, true);
-        }
-    }
-    ctx->jt_syms  = jt_syms;
-    ctx->jt_count = mf->jtables.len;
-
-    /* Align function entry to 2 bytes (16-bit AVR instruction word alignment). */
-    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 2u);
-    uint64_t fn_start = cur_pos(ctx);
-    uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
-                                           fn_start, 0u, avr_bind(fn->linkage), PIR_SYM_FUNC);
-
-    uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
-    if (!blk_off) abort();
-
     bool ok = true;
     for (uint32_t b = 0u; b < nb && ok; ++b) {
         if (blk_skip && blk_skip[b]) continue;
@@ -1808,11 +1674,7 @@ static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         if (n == 0u) continue;
 
         uint32_t last_idx = UINT32_MAX, prev_idx = UINT32_MAX;
-        for (uint32_t j = n; j-- > 0u; ) {
-            if (blk->insts.data[j].op == MI_NOP) continue;
-            if (last_idx == UINT32_MAX) last_idx = j;
-            else { prev_idx = j; break; }
-        }
+        avr_find_tail_insts(blk, &last_idx, &prev_idx);
 
         bool invert_br = false;
         bool skip_last_jmp = false;
@@ -1936,30 +1798,135 @@ static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
             ok = encode_inst(ctx, mf, ins);
         }
     }
+    return ok;
+}
 
-    /* Patch intra-function branch/jump fixups. */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const AvrFixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
-        if (fx->kind == AVR_FIX_BR7) {
-            int64_t delta_bytes = (int64_t)dst - (int64_t)(fx->pos + 2u);
-            if ((delta_bytes & 1) != 0) { ok = false; break; }
-            int64_t k = delta_bytes / 2;
-            if (k < -64 || k > 63) { ok = false; break; }
-            uint16_t w = (uint16_t)(fx->base_op | (((uint16_t)(int16_t)k & 0x7Fu) << 3u));
-            pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, fx->pos, w);
-        } else if (fx->kind == AVR_FIX_RJMP12) {
-            int64_t delta_bytes = (int64_t)dst - (int64_t)(fx->pos + 2u);
-            if ((delta_bytes & 1) != 0) { ok = false; break; }
-            int64_t k = delta_bytes / 2;
-            if (k < -2048 || k > 2047) { ok = false; break; }
-            uint16_t w = (uint16_t)(0xC000u | ((uint16_t)(int16_t)k & 0x0FFFu));
-            pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, fx->pos, w);
-        } else {
+static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
+    (void)mod;
+    AvrEncCtx *ctx = (AvrEncCtx *)em->ctx;
+    const PirFunction *fn = mf->pir_fn;
+
+    if (fn->section && fn->section[0] != '\0') {
+        ctx->cur_sec = pir_obj_get_custom_section(ctx->obj, fn->section, true, false, false, false);
+    } else {
+        ctx->cur_sec = pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
+    }
+    ctx->cur_fn_idx    = mf->fn_index;
+    ctx->fix_len       = 0u;
+    ctx->has_fn_anchor = false;
+    ctx->fn_anchor_sym = 0u;
+
+    uint32_t nb = mf->blocks.len;
+    uint32_t *blk_redir = NULL;
+    bool     *blk_skip  = NULL;
+    pir_asm_build_blk_redir(mf, MI_AVR_JMP, &blk_redir, &blk_skip);
+    ctx->blk_redir = blk_redir;
+
+    uint32_t *blk_word_off = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
+    if (!blk_word_off) abort();
+    uint32_t est_words = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        blk_word_off[b] = est_words;
+        if (blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            est_words += avr_estimate_inst_words(&blk->insts.data[j]);
+        }
+    }
+    blk_word_off[nb]  = est_words;
+    ctx->blk_word_off = blk_word_off;
+    uint32_t start_rlvl = (est_words <= 1800u) ? 0u : 2u;
+
+    /* Pre-create local jump-table symbols so MI_AVR_SWITCH_TBL can reference them before
+     * the tables are emitted in .text right after the function body. */
+    uint32_t *jt_syms = NULL;
+    if (mf->jtables.len > 0u) {
+        jt_syms = (uint32_t *)calloc(mf->jtables.len, sizeof(uint32_t));
+        if (!jt_syms) abort();
+        for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
+            char jt_name[64];
+            snprintf(jt_name, sizeof(jt_name), ".Lavr_jt_%u_%u", mf->fn_index, jt);
+            jt_syms[jt] = pir_obj_find_or_add_sym(ctx->obj, jt_name, true);
+        }
+    }
+    ctx->jt_syms  = jt_syms;
+    ctx->jt_count = mf->jtables.len;
+
+    /* Align function entry to 2 bytes (16-bit AVR instruction word alignment). */
+    pir_obj_sec_align(ctx->obj, ctx->cur_sec, 2u);
+    uint64_t fn_start         = cur_pos(ctx);
+    uint32_t fn_sym           = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
+                                                   fn_start, 0u, avr_bind(fn->linkage), PIR_SYM_FUNC);
+    uint32_t sec_start_relocs = ctx->obj->secs[ctx->cur_sec].reloc_len;
+
+    uint64_t *blk_off = (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t));
+    if (!blk_off) abort();
+
+    /* 3-level branch-relaxation retry loop:
+     *   rlvl 0: short brcc (7-bit) + rjmp (12-bit)
+     *   rlvl 1: long  brcc         + rjmp (12-bit)
+     *   rlvl 2: long  brcc         + jmp  (22-bit) */
+    bool ok = false;
+    for (uint32_t rlvl = start_rlvl; rlvl < 3u; ++rlvl) {
+        ctx->obj->secs[ctx->cur_sec].len       = fn_start;
+        ctx->obj->secs[ctx->cur_sec].reloc_len = sec_start_relocs;
+        ctx->fix_len        = 0u;
+        ctx->allow_short_br = (rlvl == 0u);
+        ctx->use_rjmp       = (rlvl < 2u);
+        memset(blk_off, 0, ((size_t)nb + 1u) * sizeof(uint64_t));
+
+        if (!avr_emit_blocks_pass(ctx, mf, blk_skip, blk_off)) {
+            ok = false;
+            break;
+        }
+
+        /* Patch intra-function brcc ([-64, +63]w) and rjmp ([-2048, +2047]w); relax on overflow. */
+        bool br7_fail  = false;
+        bool rjmp_fail = false;
+        bool align_err = false;
+        for (uint32_t fi = 0u; fi < ctx->fix_len; ++fi) {
+            const AvrFixup *fx = &ctx->fixups[fi];
+            uint64_t dst = blk_off[fx->target_b];
+            if (fx->kind == AVR_FIX_BR7) {
+                int64_t delta_bytes = (int64_t)dst - (int64_t)(fx->pos + 2u);
+                if ((delta_bytes & 1) != 0) { align_err = true; break; }
+                int64_t k = delta_bytes / 2;
+                if (k < -64 || k > 63) { br7_fail = true; continue; }
+                uint16_t w = (uint16_t)(fx->base_op | (((uint16_t)(int16_t)k & 0x7Fu) << 3u));
+                pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, fx->pos, w);
+            } else if (fx->kind == AVR_FIX_RJMP12) {
+                int64_t delta_bytes = (int64_t)dst - (int64_t)(fx->pos + 2u);
+                if ((delta_bytes & 1) != 0) { align_err = true; break; }
+                int64_t k = delta_bytes / 2;
+                if (k < -2048 || k > 2047) { rjmp_fail = true; continue; }
+                uint16_t w = (uint16_t)(0xC000u | ((uint16_t)(int16_t)k & 0x0FFFu));
+                pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, fx->pos, w);
+            }
+        }
+        if (align_err) {
+            ok = false;
+            break;
+        }
+        if (rjmp_fail) {
+            if (rlvl < 1u) rlvl = 1u; /* advance directly to rlvl == 2u */
+            continue;
+        }
+        if (br7_fail) {
+            continue;
+        }
+
+        /* Emit R_AVR_CALL relocations for any 32-bit JMP fixups against local fn anchor. */
+        for (uint32_t fi = 0u; fi < ctx->fix_len; ++fi) {
+            const AvrFixup *fx = &ctx->fixups[fi];
+            if (fx->kind != AVR_FIX_JMP22) continue;
+            uint64_t dst = blk_off[fx->target_b];
             uint32_t anchor = avr_get_fn_anchor(ctx, mf->fn_index, fn_start);
             pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos, anchor,
                                   R_AVR_CALL, (int64_t)(dst - fn_start));
         }
+
+        ok = true;
+        break;
     }
 
     /* Emit Flash jump tables (.short pm(target)) right after function body in .text. */
@@ -1989,8 +1956,9 @@ static bool avr_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
     ctx->jt_syms      = NULL;
     ctx->jt_count     = 0u;
     ctx->blk_redir    = NULL;
-    ctx->blk_word_off = NULL;
-    ctx->use_rjmp     = false;
+    ctx->blk_word_off   = NULL;
+    ctx->allow_short_br = false;
+    ctx->use_rjmp       = false;
     free(jt_syms);
     free(blk_off);
     free(blk_word_off);

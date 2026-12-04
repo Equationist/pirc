@@ -13,6 +13,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "backend/s390x/s390x_common.h"
 #include "obj/obj.h"
 
 #include <stdio.h>
@@ -76,10 +77,6 @@ static uint32_t gp_num(MPReg p) {
 static uint32_t fp_num(MPReg p) {
     return (p >= 32u && p < 48u) ? (uint32_t)(p - 32u) : 0u;
 }
-
-static bool fits_s16(int64_t v) { return v >= -32768 && v <= 32767; }
-static bool fits_s20(int64_t v) { return v >= -524288 && v <= 524287; }
-static bool fits_s32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
 
 static uint32_t redir_blk(const S390EncCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
@@ -245,28 +242,6 @@ static void enc_vrep(S390EncCtx *ctx, uint32_t v1, uint32_t v3, uint16_t idx16, 
     emit48(ctx, hi, lo);
 }
 
-static uint32_t s390_arr_es(MVecArr arr) {
-    switch (arr) {
-        case MARR_8B: case MARR_16B: return 0u;
-        case MARR_4H: case MARR_8H:  return 1u;
-        case MARR_2S: case MARR_4S:  return 2u;
-        case MARR_2D:                return 3u;
-        case MARR_NONE:              return 2u;
-    }
-    return 2u;
-}
-
-static uint64_t s390_bswap64(uint64_t x) {
-    return ((x & UINT64_C(0x00000000000000FF)) << 56u)
-         | ((x & UINT64_C(0x000000000000FF00)) << 40u)
-         | ((x & UINT64_C(0x0000000000FF0000)) << 24u)
-         | ((x & UINT64_C(0x00000000FF000000)) << 8u)
-         | ((x & UINT64_C(0x000000FF00000000)) >> 8u)
-         | ((x & UINT64_C(0x0000FF0000000000)) >> 24u)
-         | ((x & UINT64_C(0x00FF000000000000)) >> 40u)
-         | ((x & UINT64_C(0xFF00000000000000)) >> 56u);
-}
-
 /* ---- PC-Relative & Branch Helpers ---- */
 
 static uint64_t enc_brcl_placeholder(S390EncCtx *ctx, uint32_t mask) {
@@ -367,38 +342,13 @@ static uint32_t spool_get_sym(S390EncCtx *ctx, const char *name, int64_t offset,
     return sym_idx;
 }
 
-/* ---- Condition Masks & Immediate Helpers ---- */
-
-static bool s390_cond_is_unsigned(MCond c) {
-    return c == MCOND_CC || c == MCOND_LS || c == MCOND_HI || c == MCOND_CS;
-}
-
-static uint32_t s390_int_mask(MCond c) {
-    /* SystemZ CC masks: EQ=8, LT=4, GT=2, UN/OVF=1 */
-    static const uint8_t M[16] = {
-        [MCOND_EQ] = 8u,  [MCOND_NE] = 7u,  [MCOND_LT] = 4u,  [MCOND_CC] = 4u,
-        [MCOND_LE] = 12u, [MCOND_LS] = 12u, [MCOND_GT] = 2u,  [MCOND_HI] = 2u,
-        [MCOND_GE] = 10u, [MCOND_CS] = 10u
-    };
-    return ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
-}
-
-static uint32_t s390_fp_mask(MCond c, uint32_t unord) {
-    /* SystemZ BFP compare CC masks: EQ=8, LT=4, GT=2, UN=1 */
-    static const uint8_t M[16] = {
-        [MCOND_EQ] = 8u, [MCOND_NE] = 6u, [MCOND_LT] = 4u,
-        [MCOND_LE] = 12u, [MCOND_GT] = 2u, [MCOND_GE] = 10u
-    };
-    uint32_t m = ((unsigned)c < 16u && M[(unsigned)c]) ? (uint32_t)M[(unsigned)c] : 8u;
-    if (unord != 0u) m |= 1u;
-    return m;
-}
+/* ---- Immediate & Address Helpers ---- */
 
 static void enc_li64(S390EncCtx *ctx, uint32_t reg, uint64_t val) {
     int64_t sv = (int64_t)val;
-    if (fits_s16(sv)) {
+    if (s390_fits_s16(sv)) {
         enc_ri(ctx, 0xA7u, reg, 0x9u, (uint16_t)(int16_t)sv);           /* lghi */
-    } else if (fits_s32(sv)) {
+    } else if (s390_fits_s32(sv)) {
         enc_ril(ctx, 0xC0u, reg, 0x1u, (uint32_t)(int32_t)sv);          /* lgfi */
     } else if (val <= 0xFFFFFFFFu) {
         enc_ril(ctx, 0xC0u, reg, 0xFu, (uint32_t)val);                  /* llilf */
@@ -409,9 +359,9 @@ static void enc_li64(S390EncCtx *ctx, uint32_t reg, uint64_t val) {
 }
 
 static void enc_add_imm_inplace(S390EncCtx *ctx, uint32_t reg, int64_t imm, uint32_t scratch) {
-    if (fits_s16(imm)) {
+    if (s390_fits_s16(imm)) {
         enc_ri(ctx, 0xA7u, reg, 0xBu, (uint16_t)(int16_t)imm);          /* aghi */
-    } else if (fits_s32(imm)) {
+    } else if (s390_fits_s32(imm)) {
         enc_ril(ctx, 0xC2u, reg, 0x8u, (uint32_t)(int32_t)imm);         /* agfi */
     } else {
         enc_li64(ctx, scratch, (uint64_t)imm);
@@ -421,7 +371,7 @@ static void enc_add_imm_inplace(S390EncCtx *ctx, uint32_t reg, int64_t imm, uint
 
 static uint32_t enc_addr_r1(S390EncCtx *ctx, MPReg base, int64_t disp, int64_t *out_disp) {
     uint32_t br = gp_num(base);
-    if (fits_s20(disp)) {
+    if (s390_fits_s20(disp)) {
         *out_disp = disp;
         return br;
     }
@@ -437,7 +387,7 @@ static uint32_t enc_addr_r1_u12(S390EncCtx *ctx, MPReg base, int64_t disp, int64
         *out_disp = disp;
         return br;
     }
-    if (fits_s20(disp)) {
+    if (s390_fits_s20(disp)) {
         enc_rxy_rsy(ctx, 0xE3u, Z_R1, 0u, br, disp, 0x71u);             /* lay %r1, disp(br) */
     } else {
         enc_li64(ctx, Z_R1, (uint64_t)disp);
@@ -451,9 +401,9 @@ static void enc_cmpi(S390EncCtx *ctx, uint32_t reg, int64_t imm, bool is_u) {
     if (!is_u) {
         if (imm == 0) {
             enc_rre(ctx, 0xB902u, reg, reg);                            /* ltgr */
-        } else if (fits_s16(imm)) {
+        } else if (s390_fits_s16(imm)) {
             enc_ri(ctx, 0xA7u, reg, 0xFu, (uint16_t)(int16_t)imm);      /* cghi */
-        } else if (fits_s32(imm)) {
+        } else if (s390_fits_s32(imm)) {
             enc_ril(ctx, 0xC2u, reg, 0xCu, (uint32_t)(int32_t)imm);     /* cgfi */
         } else {
             enc_li64(ctx, Z_R0, (uint64_t)imm);
@@ -554,7 +504,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 int64_t disp = 48 + ((int64_t)rf - 6) * 8;
                 enc_rxy_rsy(ctx, 0xEBu, rf, Z_R15, Z_R11, disp, 0x04u); /* lmg */
             } else if (rf <= last_gp && last_gp == 15u && fsz > 0 &&
-                       fits_s20(fsz + 48 + ((int64_t)rf - 6) * 8)) {
+                       s390_fits_s20(fsz + 48 + ((int64_t)rf - 6) * 8)) {
                 int64_t disp = fsz + 48 + ((int64_t)rf - 6) * 8;
                 enc_rxy_rsy(ctx, 0xEBu, rf, Z_R15, Z_R15, disp, 0x04u); /* lmg */
             } else {
@@ -772,9 +722,9 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t a  = gp_num(ins->ops[1].u.preg);
                 int64_t imm = ins->ops[2].u.imm;
                 if (d != a) enc_rre(ctx, 0xB904u, d, a);                /* lgr */
-                if (fits_s16(imm)) {
+                if (s390_fits_s16(imm)) {
                     enc_ri(ctx, 0xA7u, d, 0xDu, (uint16_t)(int16_t)imm); /* mghi */
-                } else if (fits_s32(imm)) {
+                } else if (s390_fits_s32(imm)) {
                     enc_ril(ctx, 0xC2u, d, 0x0u, (uint32_t)(int32_t)imm); /* msgfi */
                 } else {
                     enc_li64(ctx, Z_R0, (uint64_t)imm);
@@ -858,15 +808,15 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             int64_t imm = ins->ops[2].u.imm;
             if (imm == 0) {
                 if (d != s) enc_rre(ctx, 0xB904u, d, s);                /* lgr */
-            } else if (d == s && fits_s16(imm)) {
+            } else if (d == s && s390_fits_s16(imm)) {
                 enc_ri(ctx, 0xA7u, d, 0xBu, (uint16_t)(int16_t)imm);    /* aghi */
             } else if (s != 0u && imm >= 0 && imm <= 4095) {
                 enc_rx_rs(ctx, 0x41u, d, 0u, s, (uint32_t)imm);         /* la */
-            } else if (fits_s16(imm)) {
+            } else if (s390_fits_s16(imm)) {
                 enc_rie(ctx, 0xECu, d, s, (uint16_t)(int16_t)imm, 0xD9u); /* aghik */
-            } else if (s != 0u && fits_s20(imm)) {
+            } else if (s != 0u && s390_fits_s20(imm)) {
                 enc_rxy_rsy(ctx, 0xE3u, d, 0u, s, imm, 0x71u);          /* lay */
-            } else if (d == s && fits_s32(imm)) {
+            } else if (d == s && s390_fits_s32(imm)) {
                 enc_ril(ctx, 0xC2u, d, 0x8u, (uint32_t)(int32_t)imm);   /* agfi */
             } else {
                 enc_li64(ctx, Z_R0, (uint64_t)imm);
@@ -1114,31 +1064,16 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
             uint16_t cmpr_op = src_d ? 0xB319u /* cdbr */ : 0xB309u /* cebr */;
             uint8_t  cmpm_op = src_d ? 0x19u   /* cdb  */ : 0x09u   /* ceb  */;
-            PirFptoiBounds b = pir_isel_fptoi_bounds(ins->is_signed, dw);
-            uint64_t lo_c    = b.lo_f64_bits;
-            uint64_t hi_c    = b.hi_f64_bits;
-            bool     lo_lt   = b.lo_use_lt;
-            if (!src_d) {
-                double dlo = 0.0, dhi = 0.0;
-                memcpy(&dlo, &b.lo_f64_bits, 8u);
-                memcpy(&dhi, &b.hi_f64_bits, 8u);
-                float flo = (float)dlo, fhi = (float)dhi;
-                uint32_t u32_lo = 0u, u32_hi = 0u;
-                memcpy(&u32_lo, &flo, 4u);
-                memcpy(&u32_hi, &fhi, 4u);
-                lo_c = u32_lo;
-                hi_c = u32_hi;
-                if (ins->is_signed && dw == 4u) lo_lt = true;
-            }
+            S390FptoiBounds b = s390_fptoi_bounds(ins->is_signed, dw, src_d);
 
-            uint32_t sym_min = cpool_get_sym(ctx, lo_c, src_d ? 8u : 4u);
-            uint32_t sym_max = cpool_get_sym(ctx, hi_c, src_d ? 8u : 4u);
+            uint32_t sym_min = cpool_get_sym(ctx, b.lo_bits, src_d ? 8u : 4u);
+            uint32_t sym_max = cpool_get_sym(ctx, b.hi_bits, src_d ? 8u : 4u);
 
             enc_rre(ctx, cmpr_op, s, s);
             uint64_t br_nan = enc_brcl_placeholder(ctx, 1u);            /* jgo l_nan */
             enc_larl_sym(ctx, Z_R1, sym_min);                           /* larl %r1, cmin */
             enc_rxy_rsy(ctx, 0xEDu, s, 0u, Z_R1, 0, cmpm_op);           /* cdb/ceb s, 0(%r1) */
-            uint64_t br_min = enc_brcl_placeholder(ctx, lo_lt ? 4u : 12u); /* jgl/jgle l_min */
+            uint64_t br_min = enc_brcl_placeholder(ctx, b.lo_use_lt ? 4u : 12u); /* jgl/jgle l_min */
             enc_larl_sym(ctx, Z_R1, sym_max);                           /* larl %r1, cmax */
             enc_rxy_rsy(ctx, 0xEDu, s, 0u, Z_R1, 0, cmpm_op);           /* cdb/ceb s, 0(%r1) */
             uint64_t br_max = enc_brcl_placeholder(ctx, 10u);           /* jghe l_max */
@@ -1326,7 +1261,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             enc_rre(ctx, 0xB909u, Z_R15, Z_R1);                         /* sgr %r15, %r1 */
             enc_rxy_rsy(ctx, 0xE3u, Z_R11, 0u, Z_R15, 0, 0x24u);        /* stg %r11, 0(%r15) */
-            if (fits_s16((int64_t)out_area)) {
+            if (s390_fits_s16((int64_t)out_area)) {
                 enc_rie(ctx, 0xECu, d, Z_R15, (uint16_t)(int16_t)out_area, 0xD9u); /* aghik */
             } else {
                 enc_li64(ctx, Z_R0, out_area);
@@ -1350,7 +1285,7 @@ static bool encode_inst(S390EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 0, 0x24u);            /* stg %r0, 0(ap) */
             enc_ri(ctx, 0xA7u, Z_R0, 0x9u, (uint16_t)(int16_t)fpr);     /* lghi %r0, fpr */
             enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, ap, 8, 0x24u);            /* stg %r0, 8(ap) */
-            if (fits_s20(oaa)) {
+            if (s390_fits_s20(oaa)) {
                 enc_rxy_rsy(ctx, 0xE3u, Z_R0, 0u, Z_R11, oaa, 0x71u);   /* lay %r0, oaa(%r11) */
             } else {
                 enc_li64(ctx, Z_R0, (uint64_t)oaa);

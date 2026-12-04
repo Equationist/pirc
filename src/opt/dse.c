@@ -115,7 +115,8 @@ static bool dse_ro_alloca_filter(const PirModule *mod, const PirFunction *fn,
     uint64_t cpy_len = 0u;
     PirOperand len_imm;
     bool has_len = pir_op_const_int_op(fn, ins->operands[3], &len_imm) &&
-                   !len_imm.u.imm_int.is_negative;
+                   !len_imm.u.imm_int.is_negative &&
+                   len_imm.u.imm_int.hi == 0u;
     if (has_len) cpy_len = len_imm.u.imm_int.lo;
     PirOperand src_op = ins->operands[2];
     if (src_op.kind == PIR_OPER_VAL && src_op.u.val < nvals) {
@@ -133,7 +134,8 @@ static bool dse_ro_alloca_filter(const PirModule *mod, const PirFunction *fn,
     const PirGlobal *g = &mod->globals.data[gid];
     uint64_t gsz = g->flat_size;
     if (gsz == 0u && g->has_type) {
-        gsz = (uint64_t)(pir_type_bits(g->type, rctx->target->ptr_bytes) / 8u);
+        uint8_t ptr_b = rctx->target ? rctx->target->ptr_bytes : 8u;
+        gsz = (uint64_t)(pir_type_bits(g->type, ptr_b) / 8u);
     }
     if (gsz == 0u && g->is_braced) {
         for (uint32_t gi = 0u; gi < g->item_count; ++gi) {
@@ -465,7 +467,7 @@ static void dse_walk_dom_tree(DseCtx *ctx, PirBlockId root_b) {
 }
 
 void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (fn->blocks.len == 0u || fn->values.len == 0u) return;
+    if (!mod || !fn || !target || fn->blocks.len == 0u || fn->values.len == 0u) return;
 
     PirCfg cfg;
     PirDom dom;

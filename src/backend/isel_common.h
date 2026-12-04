@@ -330,8 +330,10 @@ typedef struct {
     uint8_t bcc_lhs_op;    /* Operand index of LHS vreg in op_bcc (1 for RV32/MIPS, 0 for SPARC/s390x) */
     uint8_t bcc_rhs_op;    /* Operand index of RHS vreg in op_bcc (2 for RV32/MIPS, 1 for SPARC/s390x) */
     uint8_t ptr_width;     /* Pointer width in bytes (0 => 4u for legacy 32-bit callers, 8u for 64-bit) */
-    MOpcode op_cmp;        /* Optional separate compare op immediately before op_bcc (MI_PPC_CMP or MI_NOP) */
-    MOpcode op_cmpi;       /* Optional separate compare-imm op before op_bcc (MI_PPC_CMPI or MI_NOP) */
+    MOpcode op_cmp;        /* Optional separate compare op immediately before op_bcc (MI_PPC_CMPW or MI_NOP) */
+    MOpcode op_cmpi;       /* Optional separate compare-imm op before op_bcc (MI_PPC_CMPWI or MI_NOP) */
+    MOpcode op_cmpl;       /* Optional separate unsigned compare op before op_bcc (MI_PPC_CMPLW or MI_NOP) */
+    MOpcode op_cmpli;      /* Optional separate unsigned compare-imm op before op_bcc (MI_PPC_CMPLWI or MI_NOP) */
 } PirMirLsr32Ops;
 
 void pir_mir_opt_lsr32(MFunc *mf, const PirMirLsr32Ops *ops,
@@ -434,7 +436,7 @@ typedef void (*PirVecScalarItofpFn)(void *ctx, bool is_signed, PirType src_ty, P
 typedef struct {
     MFunc               *mf;
     const PirFunction   *fn;
-    uint32_t             cur_mblk;
+    uint32_t            *cur_mblk;
     void                *ctx;
     PirIselMatOpFn       mat_op;
     PirVecScalarDivRemFn emit_scalar_div_rem;

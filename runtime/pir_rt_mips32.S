@@ -27,6 +27,17 @@ _start:
     sw    $10, 8($9)
     lw    $10, 12($8)
     sw    $10, 12($9)
+    /* Synchronize D-cache/I-cache for the installed exception vector (MIPS32r2). */
+    synci 0($9)
+    synci 4($9)
+    synci 8($9)
+    synci 12($9)
+    sync
+    lui   $10, %hi(.Lexc_synced)
+    addiu $10, $10, %lo(.Lexc_synced)
+    jr.hb $10
+    nop
+.Lexc_synced:
 
     /* Enable CP1 FPU (CU1 = bit 29) and clear BEV (bit 22) so exceptions vector to 0x80000180 */
     mfc0  $8, $12
@@ -46,18 +57,27 @@ _start:
     addiu $sp, $sp, -16
     addu  $fp, $0, $0
 
-    /* Zero .bss */
+    /* Zero .bss (4-byte chunks, then any trailing bytes) */
     lui   $8, %hi(__bss_start)
     addiu $8, $8, %lo(__bss_start)
     lui   $9, %hi(__bss_end)
     addiu $9, $9, %lo(__bss_end)
 1:
-    beq   $8, $9, 2f
+    addiu $11, $8, 4
+    sltu  $10, $9, $11         /* $10 = (__bss_end < cur + 4) */
+    bne   $10, $0, 2f
     nop
     sw    $0, 0($8)
     b     1b
     addiu $8, $8, 4
 2:
+    sltu  $10, $8, $9          /* $10 = (cur < __bss_end) */
+    beq   $10, $0, 3f
+    nop
+    sb    $0, 0($8)
+    b     2b
+    addiu $8, $8, 1
+3:
     /* Call main(0, NULL) */
     addu  $4, $0, $0
     addu  $5, $0, $0
@@ -69,8 +89,8 @@ _start:
     jal   _pir_mips32_exit
     nop
 
-3:
-    b     3b
+4:
+    b     4b
     nop
     .size _start, .-_start
 

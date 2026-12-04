@@ -16,11 +16,11 @@ SECTIONS {
         *(.text*)
     } > RAM
 
-    .rodata : ALIGN(8) {
+    .rodata : ALIGN(16) {
         *(.rodata*)
     } > RAM
 
-    .data : ALIGN(8) {
+    .data : ALIGN(16) {
         *(.data*)
         *(.got*)
         . = ALIGN(8);
@@ -28,11 +28,11 @@ SECTIONS {
         *(.toc*)
     } > RAM
 
-    .bss (NOLOAD) : ALIGN(8) {
+    .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss*)
         *(COMMON)
-        . = ALIGN(8);
+        . = ALIGN(16);
         __bss_end = .;
     } > RAM
 
