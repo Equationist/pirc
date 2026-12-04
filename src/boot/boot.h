@@ -121,10 +121,25 @@ typedef struct {
     const char  *close_str;
 } BootSkipRule;
 
+typedef enum {
+    TOK_CTX_NONE = 0,
+    TOK_CTX_AFTER,
+    TOK_CTX_NOT_AFTER
+} BootTokCtxKind;
+
 typedef struct {
-    const char *name;
-    RxNode     *rx;
+    bool        is_lit;   /* true: keyword or punct text; false: named token kind_id */
+    const char *text;
     uint32_t    kind_id;
+} BootTokCtxItem;
+
+typedef struct {
+    const char     *name;
+    RxNode         *rx;
+    uint32_t        kind_id;
+    BootTokCtxKind  ctx_kind;
+    BootTokCtxItem *ctx_items;
+    uint32_t        ctx_count;
 } BootTokRule;
 
 typedef struct {
@@ -142,7 +157,6 @@ typedef struct {
 
 typedef struct {
     bool         case_insensitive;
-    bool         ada_tick;
     PIR_VEC(BootSkipRule) skips;
     PIR_VEC(BootTokRule)  tokens;
     PIR_VEC(const char *) keywords;

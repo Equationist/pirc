@@ -8,7 +8,6 @@
 
 lexer {
   case_insensitive true
-  ada_tick true
 
   skip /[ \t\r\n]+/
   skip /--[^\n]*/
@@ -17,7 +16,7 @@ lexer {
   token BASED  /[0-9][0-9_]*#[0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?#([eE][+\-]?[0-9][0-9_]*)?/
   token INT    /[0-9][0-9_]*([eE]\+?[0-9][0-9_]*)?/
   token STRING /"([^"\n\r]|"")*"/
-  token CHAR   /'[^\n\r]'/
+  token CHAR   /'[^\n\r]'/ not_after(IDENT, ")", "all")
   token IDENT  /[a-zA-Z][a-zA-Z0-9_]*/
 
   keywords

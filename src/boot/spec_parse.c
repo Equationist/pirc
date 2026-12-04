@@ -1320,10 +1320,6 @@ static void sp_parse_lexer_section(SpecParser *sp) {
             if (sp_eat_kw(sp, "true")) sp->spec->lex.case_insensitive = true;
             else if (sp_eat_kw(sp, "false")) sp->spec->lex.case_insensitive = false;
             else sp_error(sp, "expected true or false after case_insensitive");
-        } else if (sp_eat_kw(sp, "ada_tick")) {
-            if (sp_eat_kw(sp, "true")) sp->spec->lex.ada_tick = true;
-            else if (sp_eat_kw(sp, "false")) sp->spec->lex.ada_tick = false;
-            else sp_error(sp, "expected true or false after ada_tick");
         } else if (sp_eat_kw(sp, "skip")) {
             BootSkipRule sr;
             memset(&sr, 0, sizeof(sr));
@@ -1370,9 +1366,42 @@ static void sp_parse_lexer_section(SpecParser *sp) {
             RxNode *rx = boot_rx_compile(&sp->spec->arena, rpat, sp->err, sp->err_cap);
             if (!rx) { sp->failed = true; break; }
             BootTokRule tr;
+            memset(&tr, 0, sizeof(tr));
             tr.name    = tname;
             tr.rx      = rx;
             tr.kind_id = (uint32_t)STOK_TOKEN_BASE + sp->spec->lex.tokens.len;
+            if (sp_is_kw(sp, "after") || sp_is_kw(sp, "not_after")) {
+                bool is_not = sp_eat_kw(sp, "not_after");
+                if (!is_not) sp_bump(sp);
+                tr.ctx_kind = is_not ? TOK_CTX_NOT_AFTER : TOK_CTX_AFTER;
+                sp_expect(sp, ST_LPAREN, "'('");
+                PIR_VEC(BootTokCtxItem) items = {0};
+                while (!sp->failed && sp_peek(sp)->kind != ST_RPAREN && sp_peek(sp)->kind != ST_EOF) {
+                    BootTokCtxItem it;
+                    memset(&it, 0, sizeof(it));
+                    if (sp_peek(sp)->kind == ST_STR) {
+                        it.is_lit = true;
+                        it.text   = sp_peek(sp)->text;
+                        sp_bump(sp);
+                    } else if (sp_peek(sp)->kind == ST_IDENT) {
+                        it.is_lit = false;
+                        it.text   = sp_peek(sp)->text;
+                        sp_bump(sp);
+                    } else {
+                        sp_error(sp, "expected token name or string literal in after/not_after");
+                        break;
+                    }
+                    PIR_VEC_PUSH(&items, it);
+                    if (!sp_eat(sp, ST_COMMA)) break;
+                }
+                sp_expect(sp, ST_RPAREN, "')'");
+                if (items.len > 0u) {
+                    tr.ctx_items = PIR_ARENA_NEW_ARRAY(&sp->spec->arena, BootTokCtxItem, items.len);
+                    memcpy(tr.ctx_items, items.data, (size_t)items.len * sizeof(BootTokCtxItem));
+                    tr.ctx_count = items.len;
+                }
+                PIR_VEC_FREE(&items);
+            }
             PIR_VEC_PUSH(&sp->spec->lex.tokens, tr);
         } else if (sp_eat_kw(sp, "keywords")) {
             for (;;) {
@@ -1395,6 +1424,28 @@ static void sp_parse_lexer_section(SpecParser *sp) {
         sp_eat(sp, ST_SEMI);
     }
     sp_expect(sp, ST_RBRACE, "'}'");
+    /* Resolve named token references inside after(...)/not_after(...) guards */
+    for (uint32_t i = 0u; !sp->failed && i < sp->spec->lex.tokens.len; ++i) {
+        BootTokRule *tr = &sp->spec->lex.tokens.data[i];
+        for (uint32_t j = 0u; j < tr->ctx_count; ++j) {
+            BootTokCtxItem *it = &tr->ctx_items[j];
+            if (it->is_lit) continue;
+            bool found = false;
+            for (uint32_t k = 0u; k < sp->spec->lex.tokens.len; ++k) {
+                if (strcmp(sp->spec->lex.tokens.data[k].name, it->text) == 0) {
+                    it->kind_id = sp->spec->lex.tokens.data[k].kind_id;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "unknown token '%s' in after/not_after guard", it->text);
+                sp_error(sp, msg);
+                break;
+            }
+        }
+    }
 }
 
 static void sp_parse_directives_section(SpecParser *sp) {

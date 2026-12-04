@@ -575,6 +575,38 @@ static bool is_keyword(const BootLexSpec *lex, const char *text, size_t len) {
     return false;
 }
 
+static bool tok_ctx_allows(const BootLexSpec *lex, const BootTokRule *tr,
+                           const SrcTokenStream *out) {
+    if (tr->ctx_kind == TOK_CTX_NONE) return true;
+    bool matched = false;
+    if (out->len > 0u) {
+        const SrcToken *prev = &out->tokens[out->len - 1u];
+        size_t plen = strlen(prev->text);
+        for (uint32_t i = 0u; i < tr->ctx_count; ++i) {
+            const BootTokCtxItem *it = &tr->ctx_items[i];
+            if (it->is_lit) {
+                if (prev->kind == STOK_PUNCT) {
+                    if (strcmp(prev->text, it->text) == 0) {
+                        matched = true;
+                        break;
+                    }
+                } else if (prev->kind == STOK_KW) {
+                    if (eq_str(prev->text, plen, it->text, lex->case_insensitive)) {
+                        matched = true;
+                        break;
+                    }
+                }
+            } else {
+                if (prev->kind == it->kind_id) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+    }
+    return (tr->ctx_kind == TOK_CTX_AFTER) ? matched : !matched;
+}
+
 bool boot_lex_source(const BootSpec *spec,
                      const BootDefine *defines, uint32_t define_count,
                      const char *filename, uint32_t file_id,
@@ -792,39 +824,13 @@ bool boot_lex_source(const BootSpec *spec,
         }
         if (skipped) continue;
 
-        /* 4. Ada tick disambiguation: after IDENT, ')', or 'all', '\'' is an attribute/qual tick */
-        if (lex->ada_tick && *cur == '\'' && out->len > 0u) {
-            uint32_t ident_kind = 0u;
-            for (uint32_t i = 0u; i < lex->tokens.len; ++i) {
-                if (strcmp(lex->tokens.data[i].name, "IDENT") == 0) {
-                    ident_kind = lex->tokens.data[i].kind_id;
-                    break;
-                }
-            }
-            const SrcToken *prev = &out->tokens[out->len - 1u];
-            bool prefix_end = (ident_kind != 0u && prev->kind == ident_kind) ||
-                              (prev->kind == STOK_PUNCT && strcmp(prev->text, ")") == 0) ||
-                              (prev->kind == STOK_KW && eq_str(prev->text, strlen(prev->text), "all", true));
-            if (prefix_end) {
-                SrcToken tok;
-                tok.kind    = STOK_PUNCT;
-                tok.text    = "'";
-                tok.file_id = file_id;
-                tok.line    = line;
-                tok.col     = col;
-                ts_push(out, tok);
-                advance_pos(cur, 1u, &line, &col);
-                pos += 1u;
-                continue;
-            }
-        }
-
-        /* 5. Longest match across token regexes and auto-registered punctuation */
+        /* 4. Longest match across token regexes (honoring after/not_after) and punctuation */
         size_t   best_len   = 0u;
         uint32_t best_kind  = 0u;
         bool     best_is_kw = false;
 
         for (uint32_t i = 0u; i < lex->tokens.len; ++i) {
+            if (!tok_ctx_allows(lex, &lex->tokens.data[i], out)) continue;
             size_t m = rx_match_longest(lex->tokens.data[i].rx, cur, rem);
             if (m > best_len) {
                 best_len  = m;
