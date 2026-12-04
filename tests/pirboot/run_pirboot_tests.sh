@@ -642,6 +642,62 @@ if [ -f "$ADA95_SRC/tools/ada95c.adb" ] && [ -f "$ADA95_SRC/tools/ada95_bind.adb
     fi
 fi
 
+echo "[pirboot] 13. Nim bootstrap: boot/nim.pbl against all 15 tests/nim/t*.nim..."
+NIM_RT="$ROOT/frontends/nim-pir/runtime/nim_pir_rt.c"
+NIM_RT_OBJ="$TMP_DIR/nim_pir_rt.o"
+NIM_REF_DIR="$ROOT/frontends/nim-pir/build/test_out"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -c "$NIM_RT" -o "$NIM_RT_OBJ"
+for f in "$ROOT"/tests/nim/t[0-9][0-9]_*.nim; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .nim)"
+    pir="$TMP_DIR/nim_${name}.pir"
+    o0="$TMP_DIR/nim_${name}_o0.o"
+    b0="$TMP_DIR/nim_${name}_o0"
+    o2="$TMP_DIR/nim_${name}_o2.o"
+    b2="$TMP_DIR/nim_${name}_o2"
+    out0="$TMP_DIR/nim_${name}_o0.out"
+    out2="$TMP_DIR/nim_${name}_o2.out"
+    err="$TMP_DIR/nim_${name}.err"
+    ref="$NIM_REF_DIR/${name}_ref.out"
+
+    if "$PIRBOOT" "$ROOT/boot/nim.pbl" -I "$ROOT/tests/nim" "$f" -o "$pir" 2>"$err" \
+       && "$PIRC" --verify-hir "$pir" 2>>"$err" \
+       && "$PIRC" -O0 -c "$pir" -o "$o0" 2>>"$err" \
+       && cc "$o0" "$NIM_RT_OBJ" "$PIR_RT_OBJ" -lm -o "$b0" 2>>"$err" \
+       && "$b0" >"$out0" 2>>"$err" \
+       && "$PIRC" -O2 -c "$pir" -o "$o2" 2>>"$err" \
+       && cc "$o2" "$NIM_RT_OBJ" "$PIR_RT_OBJ" -lm -o "$b2" 2>>"$err" \
+       && "$b2" >"$out2" 2>>"$err" \
+       && cmp -s "$out0" "$out2" \
+       && { [ ! -f "$ref" ] || cmp -s "$ref" "$out2"; }; then
+        echo "  PASS [nim/$name]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [nim/$name]:"
+        cat "$err"
+        if [ -f "$ref" ] && [ -f "$out2" ]; then
+            diff -u "$ref" "$out2" | head -n 20 || true
+        fi
+        FAIL=$((FAIL + 1))
+    fi
+done
+
+# Cross-target check for boot/nim.pbl (RISC-V 64)
+NIM_RV_PIR="$TMP_DIR/nim_rv64.pir"
+NIM_RV_ASM="$TMP_DIR/nim_rv64.s"
+NIM_RV_ERR="$TMP_DIR/nim_rv64.err"
+if "$PIRBOOT" "$ROOT/boot/nim.pbl" --target=riscv64-unknown-linux-gnu "$ROOT/tests/nim/t04_procs_var_and_recursion.nim" -o "$NIM_RV_PIR" 2>"$NIM_RV_ERR" \
+   && "$PIRC" --verify-hir "$NIM_RV_PIR" 2>>"$NIM_RV_ERR" \
+   && "$PIRC" --target=riscv64-unknown-linux-gnu -O2 -S "$NIM_RV_PIR" -o "$NIM_RV_ASM" 2>>"$NIM_RV_ERR" \
+   && [ -s "$NIM_RV_ASM" ]; then
+    echo "  PASS [nim/riscv64-unknown-linux-gnu -S]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [nim/riscv64-unknown-linux-gnu -S]:"
+    cat "$NIM_RV_ERR"
+    FAIL=$((FAIL + 1))
+fi
+
 echo "[pirboot] Summary: $PASS passed, $FAIL failed"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

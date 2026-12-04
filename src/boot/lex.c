@@ -905,6 +905,7 @@ bool boot_lex_source(const BootSpec *spec,
 
         for (uint32_t i = 0u; i < lex->tokens.len; ++i) {
             const BootTokRule *tr = &lex->tokens.data[i];
+            if (!tr->rx) continue; /* synthetic layout token (INDENT/DEDENT/NEWLINE) */
             if (!tok_ctx_allows(lex, tr, out, line, pos, prev_end_pos)) continue;
             size_t m = rx_match_longest(tr->rx, cur, rem);
             if (m <= best_len) continue;
@@ -962,6 +963,93 @@ bool boot_lex_source(const BootSpec *spec,
         PIR_VEC_FREE(&defs.names);
         boot_token_stream_free(out);
         return false;
+    }
+
+    if (lex->layout.enabled && out->len > 0u) {
+        const BootLayoutSpec *ly = &lex->layout;
+        SrcToken *raw = out->tokens;
+        uint32_t  raw_len = out->len;
+        out->tokens = NULL;
+        out->len    = 0u;
+        out->cap    = 0u;
+
+        uint32_t indent_stack[256];
+        uint32_t sp = 0u;
+        indent_stack[sp++] = raw[0].col;
+        int32_t bracket_depth = 0;
+        SrcToken prev = raw[0];
+        bool have_prev = false;
+
+        for (uint32_t i = 0u; i < raw_len; ++i) {
+            SrcToken t = raw[i];
+            if (have_prev && t.line != prev.line && bracket_depth == 0) {
+                bool cont = false;
+                size_t prev_len = strlen(prev.text);
+                for (uint32_t ci = 0u; ci < ly->continue_after.len; ++ci) {
+                    if (eq_str(prev.text, prev_len, ly->continue_after.data[ci], lex->case_insensitive)) {
+                        cont = true;
+                        break;
+                    }
+                }
+                if (!cont) {
+                    if (ly->newline_kind != 0u) {
+                        SrcToken nl_tok = { ly->newline_kind, "\n", file_id, prev.line, prev.col };
+                        ts_push(out, nl_tok);
+                    }
+                    if (t.col > indent_stack[sp - 1u]) {
+                        if (sp >= 256u) {
+                            free(raw);
+                            snprintf(err, err_cap, "%s:%u:%u: indentation nesting too deep",
+                                     filename, t.line, t.col);
+                            PIR_VEC_FREE(&defs.names);
+                            boot_token_stream_free(out);
+                            return false;
+                        }
+                        indent_stack[sp++] = t.col;
+                        if (ly->indent_kind != 0u) {
+                            SrcToken ind_tok = { ly->indent_kind, "", file_id, t.line, t.col };
+                            ts_push(out, ind_tok);
+                        }
+                    } else if (t.col < indent_stack[sp - 1u]) {
+                        while (sp > 1u && t.col < indent_stack[sp - 1u]) {
+                            sp--;
+                            if (ly->dedent_kind != 0u) {
+                                SrcToken ded_tok = { ly->dedent_kind, "", file_id, t.line, t.col };
+                                ts_push(out, ded_tok);
+                            }
+                        }
+                    }
+                }
+            }
+
+            ts_push(out, t);
+
+            for (uint32_t bi = 0u; bi < ly->open_brackets.len; ++bi) {
+                if (strcmp(t.text, ly->open_brackets.data[bi]) == 0) {
+                    bracket_depth++;
+                    break;
+                }
+                if (strcmp(t.text, ly->close_brackets.data[bi]) == 0) {
+                    if (bracket_depth > 0) bracket_depth--;
+                    break;
+                }
+            }
+            prev = t;
+            have_prev = true;
+        }
+
+        if (have_prev && ly->newline_kind != 0u) {
+            SrcToken nl_tok = { ly->newline_kind, "\n", file_id, prev.line, prev.col };
+            ts_push(out, nl_tok);
+        }
+        while (sp > 1u) {
+            sp--;
+            if (ly->dedent_kind != 0u) {
+                SrcToken ded_tok = { ly->dedent_kind, "", file_id, line, col };
+                ts_push(out, ded_tok);
+            }
+        }
+        free(raw);
     }
 
     SrcToken eof_tok = { STOK_EOF, "", file_id, line, col };

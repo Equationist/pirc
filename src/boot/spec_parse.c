@@ -1669,6 +1669,49 @@ static void sp_parse_lexer_section(SpecParser *sp) {
                 PIR_VEC_PUSH(&sp->spec->lex.puncts, bp);
                 if (!sp_eat(sp, ST_COMMA)) break;
             }
+        } else if (sp_eat_kw(sp, "layout")) {
+            BootLayoutSpec *ly = &sp->spec->lex.layout;
+            ly->enabled = true;
+            sp_expect(sp, ST_LBRACE, "'{'");
+            while (!sp->failed && sp_peek(sp)->kind != ST_RBRACE && sp_peek(sp)->kind != ST_EOF) {
+                if (sp_eat_kw(sp, "indent") || sp_is_kw(sp, "dedent") || sp_is_kw(sp, "newline")) {
+                    uint32_t *dst = &ly->indent_kind;
+                    if (sp_eat_kw(sp, "dedent"))       dst = &ly->dedent_kind;
+                    else if (sp_eat_kw(sp, "newline")) dst = &ly->newline_kind;
+                    const char *tname = sp_expect_ident(sp, "layout token name");
+                    if (sp->failed) break;
+                    BootTokRule tr;
+                    memset(&tr, 0, sizeof(tr));
+                    tr.name    = tname;
+                    tr.rx      = NULL;
+                    tr.kind_id = (uint32_t)STOK_TOKEN_BASE + sp->spec->lex.tokens.len;
+                    PIR_VEC_PUSH(&sp->spec->lex.tokens, tr);
+                    *dst = tr.kind_id;
+                } else if (sp_eat_kw(sp, "brackets")) {
+                    for (;;) {
+                        const char *op = sp_expect_str(sp, "open bracket");
+                        if (sp->failed) break;
+                        sp_expect(sp, ST_COMMA, "','");
+                        const char *cl = sp_expect_str(sp, "close bracket");
+                        if (sp->failed) break;
+                        PIR_VEC_PUSH(&ly->open_brackets, op);
+                        PIR_VEC_PUSH(&ly->close_brackets, cl);
+                        if (!sp_eat(sp, ST_COMMA)) break;
+                    }
+                } else if (sp_eat_kw(sp, "continue_after")) {
+                    for (;;) {
+                        const char *ca = sp_expect_str(sp, "continuation token");
+                        if (sp->failed) break;
+                        PIR_VEC_PUSH(&ly->continue_after, ca);
+                        if (!sp_eat(sp, ST_COMMA)) break;
+                    }
+                } else {
+                    sp_error(sp, "unexpected item in layout block");
+                    break;
+                }
+                sp_eat(sp, ST_SEMI);
+            }
+            sp_expect(sp, ST_RBRACE, "'}'");
         } else {
             sp_error(sp, "unexpected item in lexer section");
             break;
@@ -2313,6 +2356,9 @@ void boot_spec_destroy(BootSpec *spec) {
     PIR_VEC_FREE(&spec->lex.tokens);
     PIR_VEC_FREE(&spec->lex.keywords);
     PIR_VEC_FREE(&spec->lex.puncts);
+    PIR_VEC_FREE(&spec->lex.layout.open_brackets);
+    PIR_VEC_FREE(&spec->lex.layout.close_brackets);
+    PIR_VEC_FREE(&spec->lex.layout.continue_after);
     PIR_VEC_FREE(&spec->grammar);
     PIR_VEC_FREE(&spec->rewrites);
     PIR_VEC_FREE(&spec->tables);

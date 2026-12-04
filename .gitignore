@@ -47,6 +47,10 @@ a.out
 /frontends/c3-pir/bin/
 /frontends/c3-pir/build/
 
+# Frontends: nim-pir build outputs & fetched upstream Nim
+/frontends/nim-pir/bin/
+/frontends/nim-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/

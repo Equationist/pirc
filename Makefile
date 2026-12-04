@@ -83,7 +83,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83 ada95-pir test-ada95 zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 pirboot pirboot-san test-pirboot
+.PHONY: all clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap ada83-pir test-ada83 bench-ada83 ada95-pir test-ada95 zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim pirboot pirboot-san test-pirboot
 
 all: $(BIN)
 
@@ -363,6 +363,13 @@ c3-pir:
 test-c3: $(BIN_SAN) c3-pir
 	$(MAKE) -C frontends/c3-pir release-c3c
 	PIRC=./$(BIN_SAN) bash tests/c3/run_c3_tests.sh
+
+# Nim -> PIR frontend (zero-upstream-edits Nim 2.2 compiler library -> PIR backend)
+nim-pir:
+	$(MAKE) -C frontends/nim-pir all
+
+test-nim: $(BIN_SAN) nim-pir
+	PIRC=./$(BIN_SAN) bash tests/nim/run_nim_tests.sh
 
 # Declarative Frontend Bootstrapper (pirboot)
 BOOT_SRCS   := src/boot/spec_parse.c src/boot/lex.c src/boot/parse.c src/boot/pir_emit.c src/boot/eval.c src/common/arena.c

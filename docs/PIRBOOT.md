@@ -65,6 +65,17 @@ lexer {
   * `line_start`: Match only as the first token on its line.
   * `no_space`: Match only when immediately adjacent to the previous token with no skipped characters between them.
 * **Delimited Skip Modifiers:** `skip block(open, close)` and `skip nested(open, [inner_open,] close)` accept an optional `quotes("...")` clause specifying quote characters whose string contents (with `\` escapes) are skipped verbatim inside the delimited region.
+* **Offside-Rule Layout (`layout { ... }`):** Optional block inside `lexer` for indentation-sensitive languages (Nim, Python, Haskell, etc.):
+  ```text
+  layout {
+    indent   INDENT          // synthetic token emitted when line column increases
+    dedent   DEDENT          // synthetic token emitted for each popped indent level
+    newline  NEWLINE         // synthetic token emitted at logical line breaks (and EOF)
+    brackets "(", ")", "[", "]", "{", "}"
+    continue_after ",", "+", "-", "*", "&", "and", "or"
+  }
+  ```
+  Runs as a post-pass over real tokens (so blank lines and comments are naturally ignored), suppresses `NEWLINE`/`INDENT`/`DEDENT` while inside matched `brackets` or immediately following a `continue_after` token, and flushes pending `DEDENT`s before `EOF`. Registered token names (`INDENT`, `DEDENT`, `NEWLINE`) are matched directly in `grammar` rules.
 * **Token Priority:** Directives (if configured) > skip/comments > longest-match among `token` regexes (satisfying their context guards) and punctuation literals (ties broken by declaration order; `token` rules earlier in `lexer` win over later ones).
 * **Regex Subset:** Literals, `.` (any char except `\n`), `[abc]`, `[a-z]`, `[^...]`, `\s`, `\S`, `\d`, `\D`, `\w`, `\W`, `\n`, `\r`, `\t`, `\f`, `\v`, `\0`, `\xHH`, `\\`, `\/`, `*`, `+`, `?`, `|`, `(...)`.
 

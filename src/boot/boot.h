@@ -174,12 +174,23 @@ typedef struct {
 } BootPunct;
 
 typedef struct {
+    bool                  enabled;
+    uint32_t              indent_kind;
+    uint32_t              dedent_kind;
+    uint32_t              newline_kind;
+    PIR_VEC(const char *) open_brackets;
+    PIR_VEC(const char *) close_brackets;
+    PIR_VEC(const char *) continue_after;
+} BootLayoutSpec;
+
+typedef struct {
     bool         case_insensitive;
     PIR_VEC(BootSkipRule) skips;
     PIR_VEC(BootTokRule)  tokens;
     PIR_VEC(const char *) keywords;
     PIR_VEC(BootPunct)    puncts; /* auto-collected from grammar, sorted longest-first */
     BootDirectives        dirs;
+    BootLayoutSpec        layout;
 } BootLexSpec;
 
 /* =========================================================================
