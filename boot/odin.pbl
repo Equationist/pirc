@@ -1,0 +1,4092 @@
+// =========================================================================
+// boot/odin.pbl — Declarative Odin -> PIR v1.0.0 HIR Bootstrap Specification
+// =========================================================================
+// Compiles presumed-valid Odin source programs (and multi-file packages)
+// directly to verified PIR v1.0.0 HIR using only `pirboot` + `pirc` + `cc`.
+// Designed as a zero-dependency Stage-0 bootstrapper in case a self-hosted
+// Odin frontend is implemented in Odin.
+// =========================================================================
+
+lexer {
+  case_insensitive false
+  skip /[\s]+/
+  skip /\/\/[^\n]*/
+  skip /#\+[^\n]*/
+  skip nested("/*", "/*", "*/")
+
+  // Bare control-flow keywords (followed by newline, ';', '}', or line comment)
+  token RETURN_BARE   /return/      followed_by(/[ \t\r]*(\/\/[^\n]*)?(\n|;|\})/)
+  token BREAK_BARE    /break/       followed_by(/[ \t\r]*(\/\/[^\n]*)?(\n|;|\})/)
+  token CONT_BARE     /continue/    followed_by(/[ \t\r]*(\/\/[^\n]*)?(\n|;|\})/)
+  token OR_BREAK_BARE /or_break/    followed_by(/[ \t\r]*(\/\/[^\n]*)?(\n|;|\})/)
+  token OR_CONT_BARE  /or_continue/ followed_by(/[ \t\r]*(\/\/[^\n]*)?(\n|;|\})/)
+  token RETURN_KW     /return/      not_followed_by(/[A-Za-z0-9_]/)
+  token BREAK_KW      /break/       not_followed_by(/[A-Za-z0-9_]/)
+  token CONT_KW       /continue/    not_followed_by(/[A-Za-z0-9_]/)
+  token OR_BREAK_KW   /or_break/    not_followed_by(/[A-Za-z0-9_]/)
+  token OR_CONT_KW    /or_continue/ not_followed_by(/[A-Za-z0-9_]/)
+
+  // Directives & numeric / string / rune literals
+  token FLOAT  /[0-9][0-9_]*\.[0-9_]+([eE][+-]?[0-9_]+)?|[0-9][0-9_]*[eE][+-]?[0-9_]+/ not_after(".")
+  token HEXINT /0[xX][0-9a-fA-F_]+/
+  token BININT /0[bB][01_]+/
+  token OCTINT /0[oO][0-7_]+/
+  token INT    /[0-9][0-9_]*/
+  token RAWSTR /`[^`]*`/
+  token STR    /"([^"\\]|\\.)*"/
+  token CHAR   /'([^'\\]|\\.)*'/
+  token IDENT  /[A-Za-z_][A-Za-z0-9_]*/
+
+  keywords "package", "import", "foreign", "proc", "struct", "union", "enum",
+           "bit_set", "bit_field", "matrix", "map", "distinct", "dynamic",
+           "if", "else", "when", "for", "in", "not_in", "switch", "case",
+           "fallthrough", "defer", "using",
+           "cast", "transmute", "auto_cast", "or_else", "or_return",
+           "context", "true", "false", "nil", "where"
+
+  punct "..=", "..<", "%%=", "&~=", "<<=", ">>=", "&&=", "||=",
+        "::", ":=", "->", "---", "..", "%%", "&~", "[^]",
+        "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "~="
+}
+
+grammar {
+  start := pkg:pkg_decl? decls:top_decl* -> Program(pkg, decls)
+
+  pkg_decl := "package" name:IDENT ";"? -> PkgDecl(name)
+
+  top_decl :=
+      ";"                                            -> EmptyStmt()
+    | d:import_decl                                  -> d
+    | d:foreign_import_decl                          -> d
+    | attrs:attr* d:foreign_block_decl               -> ForeignBlockWrap(attrs, d)
+    | attrs:attr* d:decl_stmt                        -> TopDecl(attrs, d)
+
+  import_decl :=
+      "import" alias:IDENT path:STR ";"? -> ImportDecl(alias, path)
+    | "import" path:STR ";"?             -> ImportDecl(nil, path)
+
+  foreign_import_decl :=
+      "foreign" "import" name:IDENT path:STR ";"? -> ForeignImport(name, path)
+    | "foreign" "import" name:IDENT "{" ps:sep_end_by(STR, ",") "}" ";"? -> ForeignImport(name, ps)
+
+  foreign_block_decl :=
+      "foreign" lib:IDENT? "{" items:foreign_item* "}" ";"? -> ForeignBlock(lib, items)
+
+  foreign_item :=
+      ";" -> EmptyStmt()
+    | attrs:attr* name:IDENT "::" "proc" cc:STR? "(" ps:param_list ")" ret:proc_ret? "---" ";"?
+      -> ForeignProc(attrs, name, cc, ps, ret)
+    | attrs:attr* name:IDENT ":" ty:type_expr ";"?
+      -> ForeignVar(attrs, name, ty)
+
+  attr :=
+      "@" "(" items:sep_end_by1(attr_item, ",") ")" -> AttrGroup(items)
+    | "@" name:IDENT                                -> AttrGroup([AttrItem(name, nil)])
+
+  attr_item :=
+      name:IDENT "=" val:expr -> AttrItem(name, val)
+    | name:IDENT              -> AttrItem(name, nil)
+
+  // ---- Declarations (Top-Level & Local) ----
+  decl_stmt :=
+      // Constant / Type / Procedure declaration: `a, b :: rhs`
+      &(IDENT ("," IDENT)* "::")
+      names:sep_by1(IDENT, ",") "::" rhs:const_rhs ";"? -> ConstDecl(names, rhs)
+    // Short variable declaration: `a, b := rhs1, rhs2`
+    | &(IDENT ("," IDENT)* ":=")
+      names:sep_by1(IDENT, ",") ":=" vals:sep_by1(expr, ",") ";"? -> VarDecl(names, nil, vals)
+    // Typed variable declaration: `a, b: T [= rhs]`
+    | &(IDENT ("," IDENT)* ":")
+      names:sep_by1(IDENT, ",") ":" ty:type_expr init:("=" vs:sep_by1(expr, ",") -> vs)? ";"?
+      -> VarDecl(names, ty, init)
+
+  const_rhs :=
+      p:proc_lit                  -> p
+    | s:struct_type               -> s
+    | u:union_type                -> u
+    | e:enum_type                 -> e
+    | bs:bitset_type              -> bs
+    | bf:bitfield_type            -> bf
+    | "distinct" t:type_expr      -> TyDistinct(t)
+    | "#" "config" "(" n:IDENT "," d:expr ")" -> ConfigExpr(n, d)
+    | &(type_expr (";" | "}" | !("(" | "." | "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | ">" | "&" | "|" | "~" | "<<" | ">>")))
+      t:type_expr                 -> t
+    | e:expr                      -> e
+
+  // ---- Procedures ----
+  proc_lit :=
+    "proc" cc:STR? "(" ps:param_list ")" ret:proc_ret?
+    wh:("where" expr)? body:proc_body
+    -> ProcLit(cc, ps, ret, body)
+
+  proc_body :=
+      "---"   -> nil
+    | b:block -> b
+
+  proc_ret :=
+      "->" "!"                                      -> RetDiverge()
+    | "->" "(" rs:sep_end_by1(ret_group, ",") ")"   -> RetTuple(rs)
+    | "->" t:type_expr                              -> RetSingle(t)
+
+  ret_group :=
+      &(IDENT ("," IDENT)* ":")
+      names:sep_by1(IDENT, ",") ":" ty:type_expr -> RetGroup(names, ty)
+    | ty:type_expr                               -> RetGroup(["_"], ty)
+
+  param_list := ps:sep_end_by(param_group, ",") -> ps
+
+  param_group :=
+      pdir:param_dir* names:sep_by1(param_name, ",") ":" var:".."? ty:type_expr defv:("=" d:expr -> d)?
+      -> ParamGroup(pdir, names, var, ty, defv)
+    | pdir:param_dir* var:".."? ty:type_expr
+      -> ParamGroup(pdir, ["_"], var, ty, nil)
+
+  param_dir :=
+      "#" "by_ptr"   -> "by_ptr"
+    | "#" "c_vararg" -> "c_vararg"
+    | "#" "any_int"  -> "any_int"
+    | "using"        -> "using"
+
+  param_name :=
+      "$" n:IDENT -> PolyName(n)
+    | n:IDENT     -> n
+
+  // ---- Types ----
+  type_expr :=
+      "[^]" elem:type_expr                                     -> TyMultiPtr(elem)
+    | "^" elem:type_expr                                       -> TyPtr(elem)
+    | "[" "dynamic" ";" cap:expr "]" elem:type_expr            -> TyFixedDynArr(cap, elem)
+    | "[" "dynamic" "]" elem:type_expr                         -> TyDynArr(elem)
+    | "[" "]" elem:type_expr                                   -> TySlice(elem)
+    | "[" n:expr "]" elem:type_expr                            -> TyArr(n, elem)
+    | "#" "simd" "[" n:expr "]" elem:type_expr                 -> TySimd(n, elem)
+    | "matrix" "[" r:expr "," c:expr "]" elem:type_expr        -> TyMatrix(r, c, elem)
+    | "map" "[" k:type_expr "]" v:type_expr                    -> TyMap(k, v)
+    | s:struct_type                                            -> s
+    | u:union_type                                             -> u
+    | e:enum_type                                              -> e
+    | bs:bitset_type                                           -> bs
+    | bf:bitfield_type                                         -> bf
+    | "proc" cc:STR? "(" ps:param_list ")" ret:proc_ret?       -> TyProc(cc, ps, ret)
+    | "distinct" inner:type_expr                               -> TyDistinct(inner)
+    | "$" n:IDENT                                              -> TyPoly(n)
+    | name:IDENT "(" args:sep_end_by1(type_expr, ",") ")"      -> TyInst(name, args)
+    | pkg:IDENT "." name:IDENT                                 -> TyQual(pkg, name)
+    | name:IDENT                                               -> TyNamed(name)
+
+  struct_type :=
+    "struct" tparams:("(" ps:param_list ")" -> ps)?
+    tags:struct_tag* "{" flds:sep_end_by(struct_field, ",") "}"
+    -> TyStruct(tparams, tags, flds)
+
+  struct_tag :=
+      "#" "packed"    -> "packed"
+    | "#" "raw_union" -> "raw_union"
+    | "#" "align" "(" e:expr ")" -> AlignTag(e)
+
+  struct_field :=
+    us:"using"? names:sep_by1(IDENT, ",") ":" ty:type_expr tag:STR?
+    -> SField(us, names, ty, tag)
+
+  union_type :=
+    "union" tparams:("(" ps:param_list ")" -> ps)?
+    tags:union_tag* "{" vars:sep_end_by(type_expr, ",") "}"
+    -> TyUnion(tparams, tags, vars)
+
+  union_tag :=
+      "#" "no_nil"     -> "no_nil"
+    | "#" "shared_nil" -> "shared_nil"
+
+  enum_type :=
+    "enum" base:IDENT? "{" items:sep_end_by(enum_item, ",") "}"
+    -> TyEnum(base, items)
+
+  enum_item :=
+      name:IDENT "=" val:expr -> EItem(name, val)
+    | name:IDENT              -> EItem(name, nil)
+
+  bitset_type :=
+    "bit_set" "[" elem:bitset_elem back:(";" b:type_expr -> b)? "]"
+    -> TyBitSet(elem, back)
+
+  bitset_elem :=
+      lo:expr op:("..=" | "..<") hi:expr -> RangeExpr(op, lo, hi)
+    | t:type_expr                        -> t
+
+  bitfield_type :=
+    "bit_field" back:type_expr "{" flds:sep_end_by(bf_field, ",") "}"
+    -> TyBitField(back, flds)
+
+  bf_field :=
+    name:IDENT ":" ty:type_expr "|" bits:expr -> BFField(name, ty, bits)
+
+  // ---- Blocks & Statements ----
+  block := "{" stmts:stmt* "}" -> Block(stmts)
+
+  stmt :=
+      !("case" | "}") s:stmt_inner -> s
+
+  stmt_inner :=
+      ";"                                                               -> EmptyStmt()
+    | "defer" s:stmt_inner                                              -> DeferStmt(s)
+    | RETURN_BARE ";"?                                                  -> ReturnStmt([])
+    | RETURN_KW vals:sep_by1(expr, ",") ";"?                            -> ReturnStmt(vals)
+    | BREAK_BARE ";"?                                                   -> BreakStmt(nil)
+    | BREAK_KW lbl:IDENT ";"?                                           -> BreakStmt(lbl)
+    | CONT_BARE ";"?                                                    -> ContinueStmt(nil)
+    | CONT_KW lbl:IDENT ";"?                                            -> ContinueStmt(lbl)
+    | "fallthrough" ";"?                                                -> FallthroughStmt()
+    | "when" cond:hdr_expr body:block els:("else" eb:(if_when_else) -> eb)? -> WhenStmt(cond, body, els)
+    | lbl:(id:IDENT ":" &("if" | "for" | "switch" | "#" | "{") -> id)?
+      s:labeled_stmt                                                    -> is_nil(lbl) ? s : Labeled(lbl, s)
+    | attrs:attr+ d:decl_stmt                                           -> AttrLocalDecl(attrs, d)
+    | d:decl_stmt                                                       -> d
+    | lhs:sep_by1(expr, ",") op:assign_op rhs:sep_by1(expr, ",") ";"?   -> AssignStmt(op, lhs, rhs)
+    | e:expr ";"?                                                       -> ExprStmt(e)
+
+  if_when_else :=
+      "when" cond:hdr_expr body:block els:("else" eb:if_when_else -> eb)? -> WhenStmt(cond, body, els)
+    | b:block -> b
+
+  labeled_stmt :=
+      s:if_stmt     -> s
+    | s:for_stmt    -> s
+    | s:switch_stmt -> s
+    | b:block       -> b
+
+  if_stmt :=
+    "if" init:(s:hdr_init ";" -> s)? cond:hdr_expr body:block
+    els:("else" eb:(if_stmt | block) -> eb)?
+    -> IfStmt(init, cond, body, els)
+
+  hdr_init :=
+      &(IDENT ("," IDENT)* ":=") names:sep_by1(IDENT, ",") ":=" vals:sep_by1(hdr_expr, ",") -> VarDecl(names, nil, vals)
+    | &(IDENT ("," IDENT)* ":")  names:sep_by1(IDENT, ",") ":" ty:type_expr "=" vals:sep_by1(hdr_expr, ",") -> VarDecl(names, ty, vals)
+    | lhs:sep_by1(hdr_expr, ",") op:assign_op rhs:sep_by1(hdr_expr, ",") -> AssignStmt(op, lhs, rhs)
+
+  for_stmt :=
+      rev:("#" "reverse" -> true)? "for"
+      v0:for_bind v1:("," id:IDENT -> id)? "in" iter:for_iter body:block
+      -> RangeFor(rev, v0, v1, iter, body)
+    | "for" init:hdr_init? ";" cond:hdr_expr? ";" post:for_post? body:block
+      -> ForStmt(init, cond, post, body)
+    | "for" cond:hdr_expr body:block
+      -> ForStmt(nil, cond, nil, body)
+    | "for" body:block
+      -> ForStmt(nil, nil, nil, body)
+
+  for_bind :=
+      "&" id:IDENT -> ForBindRef(id)
+    | id:IDENT     -> ForBindVal(id)
+
+  for_iter :=
+      lo:hdr_expr op:("..=" | "..<") hi:hdr_expr -> RangeExpr(op, lo, hi)
+    | e:hdr_expr                                 -> e
+
+  for_post :=
+      lhs:sep_by1(hdr_expr, ",") op:assign_op rhs:sep_by1(hdr_expr, ",") -> AssignStmt(op, lhs, rhs)
+    | e:hdr_expr -> ExprStmt(e)
+
+  switch_stmt :=
+      "switch" bind:for_bind "in" target:hdr_expr "{" clauses:type_case_clause* "}"
+      -> TypeSwitchStmt(bind, target, clauses)
+    | "switch" init:(s:hdr_init ";" -> s)? tag:hdr_expr? "{" clauses:case_clause* "}"
+      -> SwitchStmt(init, tag, clauses)
+
+  case_clause :=
+      "case" vals:sep_by1(case_item, ",") ":" stmts:stmt* -> CaseClause(vals, stmts)
+    | "case" ":" stmts:stmt*                              -> CaseClause([], stmts)
+
+  case_item :=
+      lo:expr op:("..=" | "..<") hi:expr -> RangeExpr(op, lo, hi)
+    | e:expr                             -> e
+
+  type_case_clause :=
+      "case" tys:sep_by1(type_expr, ",") ":" stmts:stmt* -> TypeCaseClause(tys, stmts)
+    | "case" ":" stmts:stmt*                             -> TypeCaseClause([], stmts)
+
+  assign_op :=
+      "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "%%="
+    | "&=" | "|=" | "~=" | "&~=" | "<<=" | ">>=" | "&&=" | "||="
+
+  // ---- Expressions (Pratt: `expr` allows T{...} compound literals; `hdr_expr` forbids bare Ident{...}) ----
+  expr := pratt(atom_expr) {
+    postfix 95: "(" args:sep_end_by(call_arg, ",") ")"           -> Call($lhs, args)
+    postfix 95: "[" lo:expr? ":" hi:expr? "]"                    -> Slice($lhs, lo, hi)
+    postfix 95: "[" r:expr "," c:expr "]"                        -> MatIndex($lhs, r, c)
+    postfix 95: "[" idx:expr "]"                                 -> Index($lhs, idx)
+    postfix 95: "." "(" ty:type_expr ")"                         -> TypeAssert($lhs, ty)
+    postfix 95: "." field:IDENT                                  -> Field($lhs, field)
+    postfix 95: "^"                                              -> Deref($lhs)
+    postfix 92: "or_return"                                      -> OrReturn($lhs)
+    postfix 92: OR_BREAK_BARE                                    -> OrBreak($lhs, nil)
+    postfix 92: OR_BREAK_KW lbl:IDENT                            -> OrBreak($lhs, lbl)
+    postfix 92: OR_CONT_BARE                                     -> OrContinue($lhs, nil)
+    postfix 92: OR_CONT_KW lbl:IDENT                             -> OrContinue($lhs, lbl)
+    prefix  85: "transmute" "(" ty:type_expr ")"                 -> Transmute(ty, $rhs)
+    prefix  85: "cast" "(" ty:type_expr ")"                      -> Cast(ty, $rhs)
+    prefix  85: "auto_cast"                                      -> AutoCast($rhs)
+    prefix  85: "-" | "+" | "!" | "~" | "&"                      -> UnOp($op, $rhs)
+    left    70: "*" | "/" | "%" | "%%" | "&" | "&~" | "<<" | ">>" -> BinOp($op, $lhs, $rhs)
+    left    60: "+" | "-" | "|" | "~"                            -> BinOp($op, $lhs, $rhs)
+    left    50: "in" | "not_in"                                  -> InOp($op, $lhs, $rhs)
+    left    40: "==" | "!=" | "<" | "<=" | ">" | ">="            -> CmpOp($op, $lhs, $rhs)
+    left    30: "&&"                                             -> LogicAnd($lhs, $rhs)
+    left    20: "||"                                             -> LogicOr($lhs, $rhs)
+    infix_right 15: "or_else"                                    -> OrElse($lhs, $rhs)
+    infix_right 12: "?" t:expr ":"                               -> Ternary($lhs, t, $rhs)
+    infix_right 12: "if" c:expr "else"                           -> Ternary(c, $lhs, $rhs)
+  }
+
+  hdr_expr := pratt(atom_hdr) {
+    postfix 95: "(" args:sep_end_by(call_arg, ",") ")"           -> Call($lhs, args)
+    postfix 95: "[" lo:expr? ":" hi:expr? "]"                    -> Slice($lhs, lo, hi)
+    postfix 95: "[" r:expr "," c:expr "]"                        -> MatIndex($lhs, r, c)
+    postfix 95: "[" idx:expr "]"                                 -> Index($lhs, idx)
+    postfix 95: "." "(" ty:type_expr ")"                         -> TypeAssert($lhs, ty)
+    postfix 95: "." field:IDENT                                  -> Field($lhs, field)
+    postfix 95: "^"                                              -> Deref($lhs)
+    postfix 92: "or_return"                                      -> OrReturn($lhs)
+    postfix 92: OR_BREAK_BARE                                    -> OrBreak($lhs, nil)
+    postfix 92: OR_BREAK_KW lbl:IDENT                            -> OrBreak($lhs, lbl)
+    postfix 92: OR_CONT_BARE                                     -> OrContinue($lhs, nil)
+    postfix 92: OR_CONT_KW lbl:IDENT                             -> OrContinue($lhs, lbl)
+    prefix  85: "transmute" "(" ty:type_expr ")"                 -> Transmute(ty, $rhs)
+    prefix  85: "cast" "(" ty:type_expr ")"                      -> Cast(ty, $rhs)
+    prefix  85: "auto_cast"                                      -> AutoCast($rhs)
+    prefix  85: "-" | "+" | "!" | "~" | "&"                      -> UnOp($op, $rhs)
+    left    70: "*" | "/" | "%" | "%%" | "&" | "&~" | "<<" | ">>" -> BinOp($op, $lhs, $rhs)
+    left    60: "+" | "-" | "|" | "~"                            -> BinOp($op, $lhs, $rhs)
+    left    50: "in" | "not_in"                                  -> InOp($op, $lhs, $rhs)
+    left    40: "==" | "!=" | "<" | "<=" | ">" | ">="            -> CmpOp($op, $lhs, $rhs)
+    left    30: "&&"                                             -> LogicAnd($lhs, $rhs)
+    left    20: "||"                                             -> LogicOr($lhs, $rhs)
+    infix_right 15: "or_else"                                    -> OrElse($lhs, $rhs)
+    infix_right 12: "?" t:hdr_expr ":"                           -> Ternary($lhs, t, $rhs)
+    infix_right 12: "if" c:hdr_expr "else"                       -> Ternary(c, $lhs, $rhs)
+  }
+
+  call_arg :=
+      ".." e:expr                          -> SpreadArg(e)
+    | &(IDENT "=" !("==")) n:IDENT "=" v:expr -> NamedArg(n, v)
+    | &(type_expr ("," | ")")) t:type_arg  -> t
+    | e:expr                               -> e
+
+  type_arg :=
+      "[" "dynamic" ";" c:expr "]" el:type_expr -> TypeArg(TyFixedDynArr(c, el))
+    | "[" "dynamic" "]" el:type_expr            -> TypeArg(TyDynArr(el))
+    | "[" "]" el:type_expr                      -> TypeArg(TySlice(el))
+    | "[^]" el:type_expr                        -> TypeArg(TyMultiPtr(el))
+    | "^" el:type_expr                          -> TypeArg(TyPtr(el))
+
+  atom_expr :=
+      p:proc_lit                                                  -> p
+    | "#" "config" "(" n:IDENT "," d:expr ")"                     -> ConfigExpr(n, d)
+    | "{" elems:sep_end_by(comp_elem, ",") "}"                    -> CompLit(nil, elems)
+    | &(comp_type_head "{") ty:comp_type_head "{" elems:sep_end_by(comp_elem, ",") "}"
+      -> CompLit(ty, elems)
+    | "(" "^" ty:type_expr ")" "(" inner:expr ")"                 -> Cast(TyPtr(ty), inner)
+    | "(" "[^]" ty:type_expr ")" "(" inner:expr ")"               -> Cast(TyMultiPtr(ty), inner)
+    | "(" e:expr ")"                                              -> e
+    | a:atom_common                                               -> a
+
+  atom_hdr :=
+      p:proc_lit                                                  -> p
+    | "#" "config" "(" n:IDENT "," d:expr ")"                     -> ConfigExpr(n, d)
+    | "(" "^" ty:type_expr ")" "(" inner:expr ")"                 -> Cast(TyPtr(ty), inner)
+    | "(" "[^]" ty:type_expr ")" "(" inner:expr ")"               -> Cast(TyMultiPtr(ty), inner)
+    | "(" e:expr ")"                                              -> e
+    | a:atom_common                                               -> a
+
+  comp_type_head :=
+      "[" n:expr "]" elem:type_expr                            -> TyArr(n, elem)
+    | "[" "]" elem:type_expr                                   -> TySlice(elem)
+    | "#" "simd" "[" n:expr "]" elem:type_expr                 -> TySimd(n, elem)
+    | "matrix" "[" r:expr "," c:expr "]" elem:type_expr        -> TyMatrix(r, c, elem)
+    | name:IDENT "(" args:sep_end_by1(type_expr, ",") ")"      -> TyInst(name, args)
+    | name:IDENT                                               -> TyNamed(name)
+
+  comp_elem :=
+      lo:expr op:("..=" | "..<") hi:expr "=" val:expr -> CompRange(op, lo, hi, val)
+    | k:expr "=" val:expr                             -> CompKV(k, val)
+    | val:expr                                        -> val
+
+  atom_common :=
+      "---"            -> UninitLit()
+    | "true"           -> BoolLit(true)
+    | "false"          -> BoolLit(false)
+    | "nil"            -> NilLit()
+    | "context"        -> ContextExpr()
+    | "." id:IDENT     -> ImplicitEnum(id)
+    | f:FLOAT          -> FloatLit(f)
+    | h:HEXINT         -> IntLit(h)
+    | b:BININT         -> IntLit(b)
+    | o:OCTINT         -> IntLit(o)
+    | n:INT            -> IntLit(n)
+    | s:RAWSTR         -> RawStrLit(s)
+    | s:STR            -> StrLit(s)
+    | c:CHAR           -> CharLit(c)
+    | id:IDENT         -> Ident(id)
+}
+
+// =========================================================================
+// Global Symbol Tables & Pipeline
+// =========================================================================
+
+table types       = map         // type name -> resolved Type descriptor
+table poly_types  = map         // polymorphic struct ASTs
+table enums       = map         // enum name -> { base, items: map, list: [] }
+table consts      = map         // const name -> { ty, val }
+table globals     = map         // global var name -> { sym, ty, tls, init }
+table funcs       = map         // proc name -> proc descriptor
+table poly_funcs  = map         // polymorphic proc ASTs
+table typeids     = map         // canonical type key -> integer typeid
+table type_info_map = map       // typeid -> { sym, size, align }
+table vars        = scoped_map  // local var name -> { slot, ty, is_ref }
+
+var g_next_tid    = 1
+var g_next_anon   = 0
+var g_init_procs  = []
+var g_fini_procs  = []
+var g_dyn_globals = []
+var g_all_decls   = []          // merged decls across all input_files()
+var g_pending_procs = []        // monomorphized or anonymous procs to emit
+var g_emitted_procs = {}
+
+pipeline {
+  pass compile_all
+}
+
+// =========================================================================
+// Type Representation & Layout Engine
+// =========================================================================
+
+func ptr_bytes() -> { target_ptr_bytes() }
+func ptr_pir()   -> { ptr_bytes() == 8 ? "i64" : (ptr_bytes() == 4 ? "i32" : "i16") }
+
+func ty_void()    -> { { kind: "void",  pir: "void", size: 0, align: 1, signed: false, key: "void" } }
+func ty_bool()    -> { { kind: "bool",  pir: "i8",   size: 1, align: 1, signed: false, key: "bool" } }
+func ty_int_n(bits, sgn, be) -> {
+  let sz = bits / 8
+  let p = bits == 8 ? "i8" : (bits == 16 ? "i16" : (bits == 32 ? "i32" : (bits == 64 ? "i64" : "i128")))
+  let pfx = sgn ? "i" : "u"
+  let sfx = be ? "be" : ""
+  let k = "$(pfx)$(bits)$(sfx)"
+  { kind: "int", pir: p, size: sz, align: sz > 16 ? 16 : sz, signed: sgn, be: be, key: k }
+}
+func ty_int()     -> { ty_int_n(ptr_bytes() * 8, true, false) }
+func ty_uint()    -> { ty_int_n(ptr_bytes() * 8, false, false) }
+func ty_i8()      -> { ty_int_n(8, true, false) }
+func ty_u8()      -> { ty_int_n(8, false, false) }
+func ty_i16()     -> { ty_int_n(16, true, false) }
+func ty_u16()     -> { ty_int_n(16, false, false) }
+func ty_i32()     -> { ty_int_n(32, true, false) }
+func ty_u32()     -> { ty_int_n(32, false, false) }
+func ty_i64()     -> { ty_int_n(64, true, false) }
+func ty_u64()     -> { ty_int_n(64, false, false) }
+func ty_i128()    -> { ty_int_n(128, true, false) }
+func ty_u128()    -> { ty_int_n(128, false, false) }
+func ty_rune()    -> { { kind: "int", pir: "i32", size: 4, align: 4, signed: true, be: false, is_rune: true, key: "rune" } }
+func ty_typeid()  -> { { kind: "int", pir: ptr_pir(), size: ptr_bytes(), align: ptr_bytes(), signed: false, be: false, is_typeid: true, key: "typeid" } }
+func ty_f16()     -> { { kind: "float", pir: "f16", size: 2, align: 2, signed: true, key: "f16" } }
+func ty_f32()     -> { { kind: "float", pir: "f32", size: 4, align: 4, signed: true, key: "f32" } }
+func ty_f64()     -> { { kind: "float", pir: "f64", size: 8, align: 8, signed: true, key: "f64" } }
+func ty_ptr(elem) -> {
+  let ek = is_nil(elem) ? "raw" : elem.key
+  { kind: "ptr", pir: "ptr", size: ptr_bytes(), align: ptr_bytes(), elem: elem, key: "^$(ek)" }
+}
+func ty_mptr(elem) -> {
+  let ek = is_nil(elem) ? "raw" : elem.key
+  { kind: "mptr", pir: "ptr", size: ptr_bytes(), align: ptr_bytes(), elem: elem, key: "[^]$(ek)" }
+}
+func ty_cstring() -> { { kind: "cstring", pir: "ptr", size: ptr_bytes(), align: ptr_bytes(), elem: ty_u8(), key: "cstring" } }
+func ty_str()     -> { { kind: "str", pir: "@__od_str", size: ptr_bytes() * 2, align: ptr_bytes(), elem: ty_u8(), key: "string" } }
+func ty_any()     -> { { kind: "any", pir: "@__od_any", size: ptr_bytes() * 2, align: ptr_bytes(), key: "any" } }
+func ty_slice(elem) -> {
+  { kind: "slice", pir: "@__od_slice", size: ptr_bytes() * 2, align: ptr_bytes(), elem: elem, key: "[]$(elem.key)" }
+}
+func ty_dynarr(elem) -> {
+  // { data: ptr, len: int, cap: int, allocator: { proc: ptr, data: ptr } }
+  { kind: "dynarr", pir: "@__od_dynarr", size: ptr_bytes() * 5, align: ptr_bytes(), elem: elem, key: "[dynamic]$(elem.key)" }
+}
+func ty_fixed_dynarr(cap_n, elem) -> {
+  let arr_sz = cap_n * elem.size
+  let len_off = align_up(arr_sz, ptr_bytes())
+  let al = elem.align > ptr_bytes() ? elem.align : ptr_bytes()
+  let sz = align_up(len_off + ptr_bytes(), al)
+  let sname = sanitize_type_key("fda_$(cap_n)_$(elem.key)")
+  { kind: "fixed_dynarr", pir: "@__odt_$(sname)", size: sz, align: al, cap: cap_n, len_off: len_off, elem: elem, key: "[dynamic;$(cap_n)]$(elem.key)" }
+}
+func ty_arr(n, elem, enum_name) -> {
+  let sz = n * elem.size
+  let sname = sanitize_type_key("arr_$(n)_$(elem.key)")
+  { kind: "arr", pir: "@__odt_$(sname)", size: sz, align: elem.align, len: n, elem: elem, enum_name: enum_name, key: "[$(n)]$(elem.key)" }
+}
+func ty_simd(n, elem) -> {
+  let sz = n * elem.size
+  let al = sz > 16 ? 16 : (sz < 1 ? 1 : sz)
+  let sname = sanitize_type_key("simd_$(n)_$(elem.key)")
+  { kind: "simd", pir: "@__odt_$(sname)", size: sz, align: al, len: n, elem: elem, key: "#simd[$(n)]$(elem.key)" }
+}
+func ty_complex(elem) -> {
+  let sname = elem.size == 4 ? "c64" : "c128"
+  { kind: "complex", pir: "@__od_$(sname)", size: elem.size * 2, align: elem.align, elem: elem, key: sname }
+}
+func ty_quat(elem) -> {
+  let sname = elem.size == 4 ? "q128" : "q256"
+  { kind: "quat", pir: "@__od_$(sname)", size: elem.size * 4, align: elem.align, elem: elem, key: sname }
+}
+func ty_matrix(r, c, elem) -> {
+  // Column-major: column stride = align_up(r * elem.size, elem.align)
+  let stride = r * elem.size
+  let sz = stride * c
+  let sname = sanitize_type_key("mat_$(r)_$(c)_$(elem.key)")
+  { kind: "matrix", pir: "@__odt_$(sname)", size: sz, align: elem.align, rows: r, cols: c, stride: stride, elem: elem, key: "matrix[$(r),$(c)]$(elem.key)" }
+}
+func ty_proc(params, ret, ret_list, is_c, c_vararg) -> {
+  { kind: "proc", pir: "ptr", size: ptr_bytes(), align: ptr_bytes(), params: params, ret: ret, ret_list: ret_list, is_c: is_c, c_vararg: c_vararg, key: "proc" }
+}
+func ty_tuple(elems) -> {
+  let flds = []
+  let off = 0
+  let max_al = 1
+  for i, et in elems {
+    let al = et.align > 0 ? et.align : 1
+    if al > max_al { max_al = al }
+    off = align_up(off, al)
+    push(flds, { name: "_$(i)", ty: et, offset: off })
+    off += et.size
+  }
+  let sz = align_up(off, max_al)
+  let ks = []
+  for et in elems { push(ks, et.key) }
+  let sname = sanitize_type_key("tup_" + join(ks, "_"))
+  let kstr = join(ks, ",")
+  { kind: "tuple", pir: "@__odt_$(sname)", size: sz, align: max_al, fields: flds, elems: elems, key: "($(kstr))" }
+}
+
+func sanitize_type_key(s) -> {
+  let r = replace(s, "^", "P")
+  r = replace(r, "[", "B")
+  r = replace(r, "]", "E")
+  r = replace(r, "(", "L")
+  r = replace(r, ")", "R")
+  r = replace(r, "{", "C")
+  r = replace(r, "}", "D")
+  r = replace(r, "->", "TO")
+  r = replace(r, "-", "_")
+  r = replace(r, ">", "G")
+  r = replace(r, "<", "K")
+  r = replace(r, ":", "_")
+  r = replace(r, ",", "_")
+  r = replace(r, ";", "_")
+  r = replace(r, "#", "H")
+  r = replace(r, ".", "_")
+  r = replace(r, "$", "S")
+  r = replace(r, "@", "A")
+  r = replace(r, "%", "M")
+  r = replace(r, "*", "X")
+  r = replace(r, "\"", "")
+  r = replace(r, " ", "_")
+  r
+}
+
+func is_scalar_ty(t) -> {
+  if is_nil(t) || t.size == 0 { return false }
+  let k = t.kind
+  if k == "int" || k == "float" || k == "bool" || k == "ptr" || k == "mptr" || k == "cstring" || k == "proc" || k == "enum" || k == "bitset" || k == "bitfield" {
+    return true
+  }
+  if k == "union" && t.maybe_ptr { return true }
+  false
+}
+
+func is_be_ty(t) -> { !is_nil(t) && t.kind == "int" && !is_nil(t.be) && t.be && !target_is_big_endian() }
+
+func get_typeid(t) -> {
+  let k = is_nil(t) ? "void" : t.key
+  if has(typeids, k) { return typeids[k] }
+  let id = g_next_tid
+  g_next_tid += 1
+  typeids[k] = id
+  // Emit a minimal Type_Info struct: { size: int, align: int, id: int }
+  let sym = "@__od_ti_$(id)"
+  let sz = is_nil(t) ? 0 : t.size
+  let al = is_nil(t) ? 1 : t.align
+  let ity = ptr_pir()
+  pir_decl_once("ti:$(id)") {
+    $(sym) = data align $(ptr_bytes()) { $(ity) $(sz), $(ity) $(al), $(ity) $(id) }
+  }
+  type_info_map[id] = { sym: sym, size: sz, align: al }
+  id
+}
+
+func ensure_pir_type(t) -> {
+  if is_nil(t) || is_scalar_ty(t) || t.kind == "void" { return nil }
+  let pb = ptr_bytes()
+  let ip = ptr_pir()
+  if t.kind == "str" {
+    pir_decl_once("ty:@__od_str") {
+      type @__od_str = layout(size $(pb * 2), align $(pb)) { @0: ptr, @$(pb): $(ip) }
+    }
+  } else if t.kind == "any" {
+    pir_decl_once("ty:@__od_any") {
+      type @__od_any = layout(size $(pb * 2), align $(pb)) { @0: ptr, @$(pb): $(ip) }
+    }
+  } else if t.kind == "slice" {
+    pir_decl_once("ty:@__od_slice") {
+      type @__od_slice = layout(size $(pb * 2), align $(pb)) { @0: ptr, @$(pb): $(ip) }
+    }
+  } else if t.kind == "dynarr" {
+    pir_decl_once("ty:@__od_dynarr") {
+      type @__od_dynarr = layout(size $(pb * 5), align $(pb)) { @0: ptr, @$(pb): $(ip), @$(pb * 2): $(ip), @$(pb * 3): ptr, @$(pb * 4): ptr }
+    }
+  } else if t.kind == "complex" {
+    let ep = t.elem.pir
+    let esz = t.elem.size
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: $(ep), @$(esz): $(ep) }
+    }
+  } else if t.kind == "quat" {
+    let ep = t.elem.pir
+    let esz = t.elem.size
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: $(ep), @$(esz): $(ep), @$(esz * 2): $(ep), @$(esz * 3): $(ep) }
+    }
+  } else if t.kind == "arr" || t.kind == "simd" {
+    ensure_pir_type(t.elem)
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: [$(t.len) x $(t.elem.pir)] }
+    }
+  } else if t.kind == "matrix" {
+    ensure_pir_type(t.elem)
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: [$(t.rows * t.cols) x $(t.elem.pir)] }
+    }
+  } else if t.kind == "fixed_dynarr" {
+    ensure_pir_type(t.elem)
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: [$(t.cap) x $(t.elem.pir)], @$(t.len_off): $(ip) }
+    }
+  } else if t.kind == "struct" || t.kind == "tuple" {
+    for f in t.fields { ensure_pir_type(f.ty) }
+    let parts = []
+    for f in t.fields {
+      if f.ty.size > 0 { push(parts, "@$(f.offset): $(f.ty.pir)") }
+    }
+    let body = join(parts, ", ")
+    pir_decl_once("ty:$(t.pir)") {
+      type $(t.pir) = layout(size $(t.size), align $(t.align)) { $(body) }
+    }
+  } else if t.kind == "union" {
+    let vsz = t.pay_size
+    let toff = t.tag_off
+    if vsz > 0 {
+      pir_decl_once("ty:$(t.pir)") {
+        type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: [$(vsz) x i8], @$(toff): i32 }
+      }
+    } else {
+      pir_decl_once("ty:$(t.pir)") {
+        type $(t.pir) = layout(size $(t.size), align $(t.align)) { @0: i32 }
+      }
+    }
+  }
+}
+
+// =========================================================================
+// Constant & Number Parsing Helpers
+// =========================================================================
+
+func strip_underscores(s) -> { replace(s, "_", "") }
+
+func parse_odin_int(s) -> {
+  let c = strip_underscores(s)
+  if starts_with(c, "0x") || starts_with(c, "0X") { return parse_int(substr(c, 2, len(c) - 2), 16) }
+  if starts_with(c, "0b") || starts_with(c, "0B") { return parse_int(substr(c, 2, len(c) - 2), 2) }
+  if starts_with(c, "0o") || starts_with(c, "0O") { return parse_int(substr(c, 2, len(c) - 2), 8) }
+  parse_int(c, 10)
+}
+
+func parse_odin_char(raw) -> {
+  let inner = substr(raw, 1, len(raw) - 2)
+  let u = unescape(inner)
+  decode_rune(u, 0)
+}
+
+func parse_odin_str(raw) -> {
+  let inner = substr(raw, 1, len(raw) - 2)
+  // Handle \uXXXX escapes
+  let out = ""
+  let i = 0
+  let n = len(inner)
+  while i < n {
+    let ch = substr(inner, i, 1)
+    if ch == "\\" && i + 5 < n && substr(inner, i + 1, 1) == "u" {
+      let cp = parse_int(substr(inner, i + 2, 4), 16)
+      // UTF-8 encode BMP codepoint
+      if cp < 128 {
+        out = out + chr(cp)
+      } else if cp < 2048 {
+        out = out + chr(192 + (cp / 64)) + chr(128 + (cp % 64))
+      } else {
+        out = out + chr(224 + (cp / 4096)) + chr(128 + ((cp / 64) % 64)) + chr(128 + (cp % 64))
+      }
+      i += 6
+    } else if ch == "\\" && i + 1 < n {
+      out = out + unescape(substr(inner, i, 2))
+      i += 2
+    } else {
+      out = out + ch
+      i += 1
+    }
+  }
+  out
+}
+
+func eval_const_int(e) -> {
+  if is_nil(e) { return 0 }
+  let tag = node_tag(e)
+  if tag == "IntLit"  { return parse_odin_int(node_args(e)[0]) }
+  if tag == "CharLit" { return parse_odin_char(node_args(e)[0]) }
+  if tag == "BoolLit" { return node_args(e)[0] ? 1 : 0 }
+  if tag == "Ident" {
+    let nm = node_args(e)[0]
+    if has(consts, nm) && is_int(consts[nm].val) { return consts[nm].val }
+    return 0
+  }
+  if tag == "UnOp" {
+    let op = node_args(e)[0]
+    let v = eval_const_int(node_args(e)[1])
+    if op == "-" { return 0 - v }
+    if op == "~" { return bit_not(v) }
+    if op == "!" { return v == 0 ? 1 : 0 }
+    return v
+  }
+  if tag == "BinOp" {
+    let op = node_args(e)[0]
+    let a = eval_const_int(node_args(e)[1])
+    let b = eval_const_int(node_args(e)[2])
+    if op == "+"  { return a + b }
+    if op == "-"  { return a - b }
+    if op == "*"  { return a * b }
+    if op == "/"  { return b != 0 ? a / b : 0 }
+    if op == "%"  { return b != 0 ? a % b : 0 }
+    if op == "<<" { return bit_shl(a, b) }
+    if op == ">>" { return bit_shr(a, b) }
+    if op == "&"  { return bit_and(a, b) }
+    if op == "|"  { return bit_or(a, b) }
+    if op == "~"  { return bit_xor(a, b) }
+    return 0
+  }
+  if tag == "CmpOp" {
+    let op = node_args(e)[0]
+    let a = eval_const_int(node_args(e)[1])
+    let b = eval_const_int(node_args(e)[2])
+    if op == "==" { return a == b ? 1 : 0 }
+    if op == "!=" { return a != b ? 1 : 0 }
+    if op == "<"  { return a < b ? 1 : 0 }
+    if op == "<=" { return a <= b ? 1 : 0 }
+    if op == ">"  { return a > b ? 1 : 0 }
+    if op == ">=" { return a >= b ? 1 : 0 }
+    return 0
+  }
+  if tag == "ConfigExpr" {
+    let nm = node_args(e)[0]
+    let dv = node_args(e)[1]
+    if defined(nm) {
+      let s = define_val(nm)
+      if s == "true"  { return 1 }
+      if s == "false" { return 0 }
+      return parse_odin_int(s)
+    }
+    return eval_const_int(dv)
+  }
+  if tag == "Call" {
+    let fn_e = node_args(e)[0]
+    let args = node_args(e)[1]
+    if node_tag(fn_e) == "Ident" {
+      let fnm = node_args(fn_e)[0]
+      if fnm == "size_of" && len(args) == 1 {
+        let t = resolve_type_or_expr(args[0], {})
+        return t.size
+      }
+      if fnm == "align_of" && len(args) == 1 {
+        let t = resolve_type_or_expr(args[0], {})
+        return t.align
+      }
+    }
+  }
+  0
+}
+
+// =========================================================================
+// Type Resolution (with Polymorphic Struct & Maybe(^T) Instantiation)
+// =========================================================================
+
+func resolve_prim_name(nm) -> {
+  if nm == "bool" || nm == "b8"  { return ty_bool() }
+  if nm == "b16"                 { return ty_u16() }
+  if nm == "b32"                 { return ty_u32() }
+  if nm == "b64"                 { return ty_u64() }
+  if nm == "i8"                  { return ty_i8() }
+  if nm == "u8" || nm == "byte"  { return ty_u8() }
+  if nm == "i16" || nm == "i16le" { return ty_i16() }
+  if nm == "u16" || nm == "u16le" { return ty_u16() }
+  if nm == "i16be"               { return ty_int_n(16, true, true) }
+  if nm == "u16be"               { return ty_int_n(16, false, true) }
+  if nm == "i32" || nm == "i32le" { return ty_i32() }
+  if nm == "u32" || nm == "u32le" { return ty_u32() }
+  if nm == "i32be"               { return ty_int_n(32, true, true) }
+  if nm == "u32be"               { return ty_int_n(32, false, true) }
+  if nm == "i64" || nm == "i64le" { return ty_i64() }
+  if nm == "u64" || nm == "u64le" { return ty_u64() }
+  if nm == "i64be"               { return ty_int_n(64, true, true) }
+  if nm == "u64be"               { return ty_int_n(64, false, true) }
+  if nm == "i128"                { return ty_i128() }
+  if nm == "u128"                { return ty_u128() }
+  if nm == "int"                 { return ty_int() }
+  if nm == "uint" || nm == "uintptr" { return ty_uint() }
+  if nm == "rune"                { return ty_rune() }
+  if nm == "f16"                 { return ty_f16() }
+  if nm == "f32"                 { return ty_f32() }
+  if nm == "f64"                 { return ty_f64() }
+  if nm == "rawptr"              { return ty_ptr(nil) }
+  if nm == "cstring"             { return ty_cstring() }
+  if nm == "string"              { return ty_str() }
+  if nm == "any"                 { return ty_any() }
+  if nm == "typeid"              { return ty_typeid() }
+  if nm == "complex64"           { return ty_complex(ty_f32()) }
+  if nm == "complex128"          { return ty_complex(ty_f64()) }
+  if nm == "quaternion128"       { return ty_quat(ty_f32()) }
+  if nm == "quaternion256"       { return ty_quat(ty_f64()) }
+  nil
+}
+
+func resolve_type_or_expr(ast, tenv) -> {
+  if is_nil(ast) { return ty_void() }
+  let tag = node_tag(ast)
+  if tag == "TypeArg" { return resolve_type(node_args(ast)[0], tenv, nil) }
+  if tag == "Ident"   { return resolve_type(TyNamed(node_args(ast)[0]), tenv, nil) }
+  resolve_type(ast, tenv, nil)
+}
+
+func resolve_type(ast, tenv, name_hint) -> {
+  if is_nil(ast) { return ty_void() }
+  let tag = node_tag(ast)
+  if tag == "TyNamed" {
+    let nm = node_args(ast)[0]
+    if !is_nil(tenv) && has(tenv, nm) { return tenv[nm] }
+    let pr = resolve_prim_name(nm)
+    if !is_nil(pr) { return pr }
+    if has(types, nm) { return types[nm] }
+    if has(enums, nm) { return enums[nm].ty }
+    return ty_int()
+  }
+  if tag == "TyPoly" {
+    let nm = node_args(ast)[0]
+    if !is_nil(tenv) && has(tenv, nm) { return tenv[nm] }
+    return ty_int()
+  }
+  if tag == "TyQual" {
+    let nm = node_args(ast)[1]
+    return resolve_type(TyNamed(nm), tenv, name_hint)
+  }
+  if tag == "TyDistinct" {
+    return resolve_type(node_args(ast)[0], tenv, name_hint)
+  }
+  if tag == "TyPtr"      { return ty_ptr(resolve_type(node_args(ast)[0], tenv, nil)) }
+  if tag == "TyMultiPtr" { return ty_mptr(resolve_type(node_args(ast)[0], tenv, nil)) }
+  if tag == "TySlice"    { return ty_slice(resolve_type(node_args(ast)[0], tenv, nil)) }
+  if tag == "TyDynArr"   { return ty_dynarr(resolve_type(node_args(ast)[0], tenv, nil)) }
+  if tag == "TyFixedDynArr" {
+    let cap_n = eval_const_int(node_args(ast)[0])
+    let et = resolve_type(node_args(ast)[1], tenv, nil)
+    return ty_fixed_dynarr(cap_n, et)
+  }
+  if tag == "TyArr" {
+    let ne = node_args(ast)[0]
+    let et = resolve_type(node_args(ast)[1], tenv, nil)
+    // Enumerated array `[Color]i32`
+    if node_tag(ne) == "Ident" && has(enums, node_args(ne)[0]) {
+      let en = node_args(ne)[0]
+      return ty_arr(len(enums[en].list), et, en)
+    }
+    return ty_arr(eval_const_int(ne), et, nil)
+  }
+  if tag == "TySimd" {
+    let n = eval_const_int(node_args(ast)[0])
+    let et = resolve_type(node_args(ast)[1], tenv, nil)
+    return ty_simd(n, et)
+  }
+  if tag == "TyMatrix" {
+    let r = eval_const_int(node_args(ast)[0])
+    let c = eval_const_int(node_args(ast)[1])
+    let et = resolve_type(node_args(ast)[2], tenv, nil)
+    return ty_matrix(r, c, et)
+  }
+  if tag == "TyInst" {
+    let nm = node_args(ast)[0]
+    let args = node_args(ast)[1]
+    if nm == "Maybe" && len(args) == 1 {
+      let vt = resolve_type(args[0], tenv, nil)
+      let is_mp = (vt.kind == "ptr" || vt.kind == "mptr" || vt.kind == "cstring" || vt.kind == "proc")
+      if is_mp {
+        return { kind: "union", pir: "ptr", size: ptr_bytes(), align: ptr_bytes(), variants: [vt], no_nil: false, maybe_ptr: true, pay_size: ptr_bytes(), tag_off: 0, key: "Maybe($(vt.key))" }
+      }
+      let al = vt.align > 4 ? vt.align : 4
+      let toff = align_up(vt.size, 4)
+      let sz = align_up(toff + 4, al)
+      let sname = sanitize_type_key("Maybe_$(vt.key)")
+      return { kind: "union", pir: "@__odt_$(sname)", size: sz, align: al, variants: [vt], no_nil: false, maybe_ptr: false, pay_size: vt.size, tag_off: toff, key: "Maybe($(vt.key))" }
+    }
+    if has(poly_types, nm) {
+      let ps = poly_types[nm]
+      let penv = {}
+      let tps = node_args(ps)[0]
+      let pi = 0
+      for pg in tps {
+        for pnm in node_args(pg)[1] {
+          let pn = node_tag(pnm) == "PolyName" ? node_args(pnm)[0] : pnm
+          if pi < len(args) {
+            penv[pn] = resolve_type(args[pi], tenv, nil)
+          }
+          pi += 1
+        }
+      }
+      let ks = []
+      for a in args { push(ks, resolve_type(a, tenv, nil).key) }
+      let jks = sanitize_type_key(join(ks, "_"))
+      let inst_name = "$(nm)_$(jks)"
+      if has(types, inst_name) { return types[inst_name] }
+      let t = build_struct_type(ps, penv, inst_name)
+      types[inst_name] = t
+      return t
+    }
+    return ty_int()
+  }
+  if tag == "TyStruct" {
+    return build_struct_type(ast, tenv, name_hint)
+  }
+  if tag == "TyUnion" {
+    let tags = node_args(ast)[1]
+    let vars = node_args(ast)[2]
+    let no_nil = false
+    for tg in tags { if tg == "no_nil" { no_nil = true } }
+    let vts = []
+    let max_sz = 0
+    let max_al = 4
+    for va in vars {
+      let vt = resolve_type(va, tenv, nil)
+      push(vts, vt)
+      if vt.size > max_sz { max_sz = vt.size }
+      if vt.align > max_al { max_al = vt.align }
+    }
+    let toff = align_up(max_sz, 4)
+    let sz = align_up(toff + 4, max_al)
+    let uname = is_nil(name_hint) ? "u_$(g_next_anon)" : name_hint
+    if is_nil(name_hint) { g_next_anon += 1 }
+    let sname = sanitize_type_key(uname)
+    return { kind: "union", pir: "@__odt_$(sname)", size: sz, align: max_al, variants: vts, no_nil: no_nil, maybe_ptr: false, pay_size: max_sz, tag_off: toff, key: uname }
+  }
+  if tag == "TyEnum" {
+    let bname = node_args(ast)[0]
+    let base = is_nil(bname) ? ty_int() : resolve_type(TyNamed(bname), tenv, nil)
+    let ename = is_nil(name_hint) ? "e_$(g_next_anon)" : name_hint
+    if is_nil(name_hint) { g_next_anon += 1 }
+    return { kind: "enum", pir: base.pir, size: base.size, align: base.align, signed: base.signed, base: base, name: ename, key: ename }
+  }
+  if tag == "TyBitSet" {
+    let el = node_args(ast)[0]
+    let bk = node_args(ast)[1]
+    let lo = 0
+    let ename = nil
+    if node_tag(el) == "RangeExpr" {
+      lo = eval_const_int(node_args(el)[1])
+    } else if node_tag(el) == "TyNamed" {
+      ename = node_args(el)[0]
+    }
+    let base = is_nil(bk) ? ty_u64() : resolve_type(bk, tenv, nil)
+    let bname = is_nil(name_hint) ? "bs_$(g_next_anon)" : name_hint
+    if is_nil(name_hint) { g_next_anon += 1 }
+    return { kind: "bitset", pir: base.pir, size: base.size, align: base.align, signed: false, base: base, lower: lo, enum_name: ename, key: bname }
+  }
+  if tag == "TyBitField" {
+    let bk = resolve_type(node_args(ast)[0], tenv, nil)
+    let flds_ast = node_args(ast)[1]
+    let flds = []
+    let fmap = {}
+    let bit_off = 0
+    for fa in flds_ast {
+      let fnm = node_args(fa)[0]
+      let fty = resolve_type(node_args(fa)[1], tenv, nil)
+      let fbits = eval_const_int(node_args(fa)[2])
+      let fd = { name: fnm, ty: fty, bit_off: bit_off, bit_size: fbits }
+      push(flds, fd)
+      fmap[fnm] = fd
+      bit_off += fbits
+    }
+    let bname = is_nil(name_hint) ? "bf_$(g_next_anon)" : name_hint
+    if is_nil(name_hint) { g_next_anon += 1 }
+    return { kind: "bitfield", pir: bk.pir, size: bk.size, align: bk.align, signed: false, backing: bk, fields: flds, fmap: fmap, key: bname }
+  }
+  if tag == "TyProc" {
+    let cc = node_args(ast)[0]
+    let ps_ast = node_args(ast)[1]
+    let ret_ast = node_args(ast)[2]
+    let is_c = !is_nil(cc) && (cc == "\"c\"" || cc == "\"cdecl\"")
+    let pinfo = resolve_params(ps_ast, tenv)
+    let rinfo = resolve_ret(ret_ast, tenv)
+    return ty_proc(pinfo.params, rinfo.ret, rinfo.list, is_c, pinfo.c_vararg)
+  }
+  ty_int()
+}
+
+func build_struct_type(ast, tenv, name_hint) -> {
+  let tags = node_args(ast)[1]
+  let flds_ast = node_args(ast)[2]
+  let is_packed = false
+  let is_raw_union = false
+  for tg in tags {
+    if tg == "packed"    { is_packed = true }
+    if tg == "raw_union" { is_raw_union = true }
+  }
+  let flds = []
+  let fmap = {}
+  let off = 0
+  let max_al = 1
+  let max_sz = 0
+  for fa in flds_ast {
+    let is_using = !is_nil(node_args(fa)[0])
+    let names = node_args(fa)[1]
+    let fty = resolve_type(node_args(fa)[2], tenv, nil)
+    for fnm in names {
+      let fal = is_packed ? 1 : (fty.align > 0 ? fty.align : 1)
+      if fal > max_al { max_al = fal }
+      let foff = 0
+      if is_raw_union {
+        foff = 0
+        if fty.size > max_sz { max_sz = fty.size }
+      } else {
+        off = align_up(off, fal)
+        foff = off
+        off += fty.size
+      }
+      let fd = { name: fnm, ty: fty, offset: foff, is_using: is_using }
+      push(flds, fd)
+      fmap[fnm] = fd
+      // Promote `using` embedded struct fields directly into fmap
+      if is_using && fty.kind == "struct" {
+        for sf in fty.fields {
+          fmap[sf.name] = { name: sf.name, ty: sf.ty, offset: foff + sf.offset, is_using: false }
+        }
+      }
+    }
+  }
+  let sz = is_raw_union ? align_up(max_sz, max_al) : align_up(off, max_al)
+  let sname_raw = is_nil(name_hint) ? "s_$(g_next_anon)" : name_hint
+  if is_nil(name_hint) { g_next_anon += 1 }
+  let sname = sanitize_type_key(sname_raw)
+  { kind: "struct", pir: "@__odt_$(sname)", size: sz, align: max_al, packed: is_packed, raw_union: is_raw_union, fields: flds, fmap: fmap, key: sname_raw }
+}
+
+func resolve_params(ps_ast, tenv) -> {
+  let out = []
+  let c_vararg = false
+  if is_nil(ps_ast) { return { params: out, c_vararg: false } }
+  for pg in ps_ast {
+    let dirs = node_args(pg)[0]
+    let names = node_args(pg)[1]
+    let is_var = !is_nil(node_args(pg)[2])
+    let ty_ast = node_args(pg)[3]
+    let defv = node_args(pg)[4]
+    let by_ptr = false
+    let is_cv = false
+    for d in dirs {
+      if d == "by_ptr"   { by_ptr = true }
+      if d == "c_vararg" { is_cv = true }
+    }
+    if is_cv {
+      c_vararg = true
+      push(out, { name: "...", ty: ty_any(), by_ptr: false, variadic: false, c_vararg: true, defv: nil })
+    } else {
+      let base_ty = resolve_type(ty_ast, tenv, nil)
+      let pty = is_var ? ty_slice(base_ty) : base_ty
+      for nm in names {
+        let pnm = node_tag(nm) == "PolyName" ? node_args(nm)[0] : nm
+        push(out, { name: pnm, ty: pty, by_ptr: by_ptr, variadic: is_var, c_vararg: false, defv: defv })
+      }
+    }
+  }
+  { params: out, c_vararg: c_vararg }
+}
+
+func resolve_ret(ret_ast, tenv) -> {
+  if is_nil(ret_ast) { return { ret: ty_void(), list: [], diverge: false } }
+  let tag = node_tag(ret_ast)
+  if tag == "RetDiverge" { return { ret: ty_void(), list: [], diverge: true } }
+  if tag == "RetSingle" {
+    let t = resolve_type(node_args(ret_ast)[0], tenv, nil)
+    return { ret: t, list: [{ name: "_", ty: t }], diverge: false }
+  }
+  if tag == "RetTuple" {
+    let list = []
+    let elems = []
+    for rg in node_args(ret_ast)[0] {
+      let names = node_args(rg)[0]
+      let t = resolve_type(node_args(rg)[1], tenv, nil)
+      for nm in names {
+        push(list, { name: nm, ty: t })
+        push(elems, t)
+      }
+    }
+    if len(elems) == 1 { return { ret: elems[0], list: list, diverge: false } }
+    return { ret: ty_tuple(elems), list: list, diverge: false }
+  }
+  { ret: ty_void(), list: [], diverge: false }
+}
+
+func proc_sig_parts(params, ret, ret_list, is_c, c_vararg) -> {
+  let ret_is_retbuf = (!is_nil(ret) && ret.kind != "void" && !is_scalar_ty(ret) && len(ret_list) == 1)
+  let ret_is_sret   = (len(ret_list) > 1)
+  let pstrs = []
+  if ret_is_retbuf {
+    ensure_pir_type(ret)
+    push(pstrs, "retbuf($(ret.pir))")
+  } else if ret_is_sret {
+    push(pstrs, "ptr")
+  }
+  for p in params {
+    if p.c_vararg {
+      push(pstrs, "...")
+    } else if p.by_ptr {
+      push(pstrs, "ptr")
+    } else if p.ty.size > 0 {
+      if is_scalar_ty(p.ty) {
+        let s = p.ty.pir
+        if is_c && (s == "i8" || s == "i16") { s = s + (p.ty.signed ? " signext" : " zeroext") }
+        push(pstrs, s)
+      } else {
+        ensure_pir_type(p.ty)
+        push(pstrs, "byval($(p.ty.pir))")
+      }
+    }
+  }
+  let rstr = "void"
+  if !ret_is_retbuf && !ret_is_sret && !is_nil(ret) && ret.kind != "void" && ret.size > 0 {
+    rstr = ret.pir
+    if is_c && (rstr == "i8" || rstr == "i16") { rstr = rstr + (ret.signed ? " signext" : " zeroext") }
+  }
+  let pjoin = join(pstrs, ", ")
+  let sig_text = "($(pjoin)) -> $(rstr) cc \"c\""
+  let sk = sanitize_type_key(replace(replace(sig_text, " ", "_"), "\"", ""))
+  let sig_sym = "@__odsig_$(sk)"
+  pir_decl_once("sig:$(sig_sym)") {
+    sig $(sig_sym) = $(sig_text)
+  }
+  { sig_sym: sig_sym, sig_text: sig_text, ret_is_retbuf: ret_is_retbuf, ret_is_sret: ret_is_sret, rstr: rstr }
+}
+
+// =========================================================================
+// Low-Level PIR Emission Helpers
+// =========================================================================
+
+func emit_libc_externs() -> {
+  let ip = ptr_pir()
+  pir_decl_once("libc:core") {
+    extern func @calloc(%n: $(ip), %sz: $(ip)) -> ptr cc "c"
+    extern func @realloc(%p: ptr, %sz: $(ip)) -> ptr cc "c"
+    extern func @free(%p: ptr) -> void cc "c"
+    extern func @memcmp(%a: ptr, %b: ptr, %n: $(ip)) -> i32 cc "c"
+    extern func @strlen(%s: ptr) -> $(ip) cc "c"
+    extern func @exit(%code: i32) -> void cc "c" noreturn
+  }
+  pir_decl_once("rt:ctx") {
+    @__odin_context = global [64 x i8] = zeroinit, align 8
+  }
+}
+
+func emit_const_int(ity, val) -> {
+  let r = fresh("%t")
+  pir { $(r) = const.$(ity) $(val) }
+  r
+}
+
+func emit_const_f(ft, val) -> {
+  let r = fresh("%t")
+  if ft.pir == "f32" {
+    pir { $(r) = const.f32 $(fmt_f32_hex(val)) }
+  } else {
+    pir { $(r) = const.f64 $(fmt_f64_hex(val)) }
+  }
+  r
+}
+
+func emit_zero_mem(ptr_r, sz, al) -> {
+  if sz <= 0 || is_terminated() { return nil }
+  let lr = emit_const_int(ptr_pir(), sz)
+  pir { memset $(ptr_r), 0, $(lr), align $(al > 0 ? al : 1) }
+}
+
+func emit_copy_mem(dst, src, sz, al) -> {
+  if sz <= 0 || is_terminated() || dst == src { return nil }
+  let lr = emit_const_int(ptr_pir(), sz)
+  pir { memcpy $(dst), $(src), $(lr), align $(al > 0 ? al : 1) }
+}
+
+func emit_ptr_add_c(base, off) -> {
+  if off == 0 { return base }
+  let r = fresh("%t")
+  pir { $(r) = ptr_add.$(ptr_pir()) $(base), $(off) }
+  r
+}
+
+func emit_int_resize(reg, src_ty, dst_pir, is_signed) -> {
+  let sp = src_ty.pir
+  if sp == dst_pir { return reg }
+  let sb = sp == "i8" ? 8 : (sp == "i16" ? 16 : (sp == "i32" ? 32 : (sp == "i64" ? 64 : 128)))
+  let db = dst_pir == "i8" ? 8 : (dst_pir == "i16" ? 16 : (dst_pir == "i32" ? 32 : (dst_pir == "i64" ? 64 : 128)))
+  if sb == db { return reg }
+  let r = fresh("%t")
+  if db < sb {
+    pir { $(r) = trunc.$(dst_pir) $(reg) }
+  } else {
+    let op = is_signed ? "sext" : "zext"
+    pir { $(r) = $(op).$(dst_pir) $(reg) }
+  }
+  r
+}
+
+func emit_ptr_add_r(base, idx_r, idx_ty, elem_sz) -> {
+  if elem_sz == 0 { return base }
+  let ip = ptr_pir()
+  let ir = emit_int_resize(idx_r, idx_ty, ip, idx_ty.signed)
+  let off_r = ir
+  if elem_sz != 1 {
+    off_r = fresh("%t")
+    pir { $(off_r) = mul.$(ip) $(ir), $(elem_sz) [wrap] }
+  }
+  let r = fresh("%t")
+  pir { $(r) = ptr_add.$(ip) $(base), $(off_r) }
+  r
+}
+
+func emit_load_scalar(ptr_r, ty, al_ov) -> {
+  let al = !is_nil(al_ov) && al_ov > 0 ? al_ov : (ty.align > 0 ? ty.align : 1)
+  let r = fresh("%t")
+  pir { $(r) = load.$(ty.pir) $(ptr_r), align $(al) }
+  if is_be_ty(ty) && ty.size > 1 {
+    let sw = fresh("%t")
+    pir { $(sw) = bswap.$(ty.pir) $(r) }
+    return sw
+  }
+  r
+}
+
+func emit_store_scalar(val_r, ptr_r, ty, al_ov) -> {
+  if is_terminated() { return nil }
+  let vr = val_r
+  if is_be_ty(ty) && ty.size > 1 {
+    let sw = fresh("%t")
+    pir { $(sw) = bswap.$(ty.pir) $(val_r) }
+    vr = sw
+  }
+  let al = !is_nil(al_ov) && al_ov > 0 ? al_ov : (ty.align > 0 ? ty.align : 1)
+  pir { store.$(ty.pir) $(vr), $(ptr_r), align $(al) }
+}
+
+func val_scalar(reg, ty) -> { { reg: reg, ty: ty, is_addr: false, align: 0 } }
+func val_addr(reg, ty, al) -> { { reg: reg, ty: ty, is_addr: true, align: is_nil(al) ? 0 : al } }
+func val_void() -> { { reg: nil, ty: ty_void(), is_addr: false, align: 0 } }
+
+func load_if_addr(v) -> {
+  if is_nil(v) || !v.is_addr || !is_scalar_ty(v.ty) { return v }
+  let r = emit_load_scalar(v.reg, v.ty, v.align)
+  val_scalar(r, v.ty)
+}
+
+func ensure_addr(v) -> {
+  if v.is_addr { return v.reg }
+  if is_nil(v.ty) || v.ty.size == 0 { return alloca_bytes(0, 1) }
+  let slot = alloca_bytes(v.ty.size, v.ty.align)
+  emit_store_scalar(v.reg, slot, v.ty, 0)
+  slot
+}
+
+func to_bool_i8(v) -> {
+  let sv = load_if_addr(v)
+  if is_nil(sv) || is_nil(sv.reg) { return emit_const_int("i8", 0) }
+  let r = fresh("%t")
+  if sv.ty.pir == "ptr" {
+    pir { $(r) = cmp_ne.ptr $(sv.reg), null }
+  } else if sv.ty.kind == "float" {
+    pir { $(r) = fcmp_one.$(sv.ty.pir) $(sv.reg), 0.0 }
+  } else {
+    pir { $(r) = cmp_ne.$(sv.ty.pir) $(sv.reg), 0 }
+  }
+  r
+}
+
+func union_variant_tag(ut, vt) -> {
+  let off = ut.no_nil ? 0 : 1
+  for i, cand in ut.variants {
+    if cand.key == vt.key { return i + off }
+  }
+  for i, cand in ut.variants {
+    if cand.kind == vt.kind && cand.size == vt.size { return i + off }
+  }
+  off
+}
+
+func emit_conv(src, dst_ty) -> {
+  if is_nil(dst_ty) || is_nil(src) || is_nil(src.ty) { return src }
+  if src.ty.key == dst_ty.key { return src }
+  if dst_ty.size == 0 { return val_void() }
+
+  // Nil literal -> zero value of destination type
+  if src.ty.kind == "nil" {
+    if is_scalar_ty(dst_ty) {
+      if dst_ty.pir == "ptr" {
+        let r = fresh("%t")
+        pir { $(r) = const.ptr null }
+        return val_scalar(r, dst_ty)
+      }
+      return val_scalar(emit_const_int(dst_ty.pir, 0), dst_ty)
+    }
+    let slot = alloca_bytes(dst_ty.size, dst_ty.align)
+    emit_zero_mem(slot, dst_ty.size, dst_ty.align)
+    return val_addr(slot, dst_ty, 0)
+  }
+
+  // Target is `any`
+  if dst_ty.kind == "any" {
+    let slot = alloca_bytes(dst_ty.size, dst_ty.align)
+    let dp = ensure_addr(src)
+    let tid = get_typeid(src.ty)
+    let id_r = emit_const_int(ptr_pir(), tid)
+    emit_store_scalar(dp, slot, ty_ptr(nil), 0)
+    emit_store_scalar(id_r, emit_ptr_add_c(slot, ptr_bytes()), ty_typeid(), 0)
+    return val_addr(slot, dst_ty, 0)
+  }
+
+  // Target is union
+  if dst_ty.kind == "union" {
+    if dst_ty.maybe_ptr {
+      let sv = load_if_addr(emit_conv(src, dst_ty.variants[0]))
+      return val_scalar(sv.reg, dst_ty)
+    }
+    let slot = alloca_bytes(dst_ty.size, dst_ty.align)
+    emit_zero_mem(slot, dst_ty.size, dst_ty.align)
+    let tag = union_variant_tag(dst_ty, src.ty)
+    store_val_to_addr(src, slot, src.ty, 0)
+    let tr = emit_const_int("i32", tag)
+    emit_store_scalar(tr, emit_ptr_add_c(slot, dst_ty.tag_off), ty_i32(), 0)
+    return val_addr(slot, dst_ty, 0)
+  }
+
+  // cstring -> string
+  if src.ty.kind == "cstring" && dst_ty.kind == "str" {
+    let cs = load_if_addr(src)
+    let slot = alloca_bytes(dst_ty.size, dst_ty.align)
+    let lr = fresh("%t")
+    pir { $(lr) = call @strlen($(cs.reg)) }
+    emit_store_scalar(cs.reg, slot, ty_ptr(nil), 0)
+    emit_store_scalar(lr, emit_ptr_add_c(slot, ptr_bytes()), ty_int(), 0)
+    return val_addr(slot, dst_ty, 0)
+  }
+
+  // Scalar broadcast to array/simd
+  if (dst_ty.kind == "arr" || dst_ty.kind == "simd") && is_scalar_ty(src.ty) {
+    let ev = load_if_addr(emit_conv(src, dst_ty.elem))
+    let slot = alloca_bytes(dst_ty.size, dst_ty.align)
+    for i in 0..dst_ty.len {
+      emit_store_scalar(ev.reg, emit_ptr_add_c(slot, i * dst_ty.elem.size), dst_ty.elem, 0)
+    }
+    return val_addr(slot, dst_ty, 0)
+  }
+
+  // Scalar-to-scalar conversions
+  if is_scalar_ty(src.ty) && is_scalar_ty(dst_ty) {
+    let sv = load_if_addr(src)
+    if dst_ty.kind == "bool" {
+      return val_scalar(to_bool_i8(sv), dst_ty)
+    }
+    let sp = sv.ty.pir
+    let dp = dst_ty.pir
+    if sp == dp { return val_scalar(sv.reg, dst_ty) }
+    let r = fresh("%t")
+    if sp == "ptr" && dp != "ptr" {
+      pir { $(r) = ptrtoint.$(dp) $(sv.reg) }
+      return val_scalar(r, dst_ty)
+    }
+    if sp != "ptr" && dp == "ptr" {
+      pir { $(r) = inttoptr.ptr $(sv.reg) }
+      return val_scalar(r, dst_ty)
+    }
+    if sv.ty.kind == "float" && dst_ty.kind == "float" {
+      let op = dst_ty.size > sv.ty.size ? "fpext" : "fptrunc"
+      pir { $(r) = $(op).$(dp) $(sv.reg) }
+      return val_scalar(r, dst_ty)
+    }
+    if sv.ty.kind == "float" && dst_ty.kind != "float" {
+      let op = dst_ty.signed ? "fptosi" : "fptoui"
+      pir { $(r) = $(op).$(dp) $(sv.reg) [sat] }
+      return val_scalar(r, dst_ty)
+    }
+    if sv.ty.kind != "float" && dst_ty.kind == "float" {
+      let op = sv.ty.signed ? "sitofp" : "uitofp"
+      pir { $(r) = $(op).$(dp) $(sv.reg) }
+      return val_scalar(r, dst_ty)
+    }
+    let rr = emit_int_resize(sv.reg, sv.ty, dp, sv.ty.signed)
+    return val_scalar(rr, dst_ty)
+  }
+
+  if src.ty.size == dst_ty.size {
+    return val_addr(ensure_addr(src), dst_ty, src.align)
+  }
+  src
+}
+
+func store_val_to_addr(v, dst_ptr, dst_ty, al_ov) -> {
+  if is_terminated() || is_nil(dst_ty) || dst_ty.size == 0 { return nil }
+  let cv = emit_conv(v, dst_ty)
+  let al = !is_nil(al_ov) && al_ov > 0 ? al_ov : dst_ty.align
+  if is_scalar_ty(dst_ty) {
+    let sv = load_if_addr(cv)
+    emit_store_scalar(sv.reg, dst_ptr, dst_ty, al)
+  } else {
+    emit_copy_mem(dst_ptr, ensure_addr(cv), dst_ty.size, al)
+  }
+}
+
+// =========================================================================
+// BitField Read / Write Helpers
+// =========================================================================
+
+func emit_bf_read(base_ptr, bf_ty, fd) -> {
+  let bk = bf_ty.backing
+  let raw = emit_load_scalar(base_ptr, bk, 0)
+  let shifted = raw
+  if fd.bit_off > 0 {
+    shifted = fresh("%t")
+    pir { $(shifted) = shr.$(bk.pir) $(raw), $(fd.bit_off) [mask] }
+  }
+  let tbits = bk.size * 8
+  let masked = shifted
+  if fd.bit_size < tbits {
+    if fd.ty.signed {
+      let shl_n = tbits - fd.bit_size
+      let t1 = fresh("%t")
+      let t2 = fresh("%t")
+      pir { $(t1) = shl.$(bk.pir) $(shifted), $(shl_n) [mask] }
+      pir { $(t2) = sar.$(bk.pir) $(t1), $(shl_n) [mask] }
+      masked = t2
+    } else {
+      let mask = bit_shl(1, fd.bit_size) - 1
+      let mr = emit_const_int(bk.pir, mask)
+      masked = fresh("%t")
+      pir { $(masked) = and.$(bk.pir) $(shifted), $(mr) }
+    }
+  }
+  let res = emit_int_resize(masked, bk, fd.ty.pir, fd.ty.signed)
+  val_scalar(res, fd.ty)
+}
+
+func emit_bf_write(base_ptr, bf_ty, fd, val) -> {
+  let bk = bf_ty.backing
+  let sv = load_if_addr(emit_conv(val, fd.ty))
+  let ve = emit_int_resize(sv.reg, fd.ty, bk.pir, false)
+  let mask = bit_shl(1, fd.bit_size) - 1
+  let mr = emit_const_int(bk.pir, mask)
+  let vm = fresh("%t")
+  pir { $(vm) = and.$(bk.pir) $(ve), $(mr) }
+  let vs = vm
+  let ms = mr
+  if fd.bit_off > 0 {
+    vs = fresh("%t")
+    ms = fresh("%t")
+    pir { $(vs) = shl.$(bk.pir) $(vm), $(fd.bit_off) [mask] }
+    pir { $(ms) = shl.$(bk.pir) $(mr), $(fd.bit_off) [mask] }
+  }
+  let old_v = emit_load_scalar(base_ptr, bk, 0)
+  let inv = fresh("%t")
+  let clr = fresh("%t")
+  let mrg = fresh("%t")
+  pir { $(inv) = not.$(bk.pir) $(ms) }
+  pir { $(clr) = and.$(bk.pir) $(old_v), $(inv) }
+  pir { $(mrg) = or.$(bk.pir) $(clr), $(vs) }
+  emit_store_scalar(mrg, base_ptr, bk, 0)
+}
+
+// =========================================================================
+// Scalar Binary & Comparison Operations
+// =========================================================================
+
+func emit_scalar_binop(op, lhs, rhs, res_ty) -> {
+  let ty = is_nil(res_ty) ? lhs.ty : res_ty
+  let lv = load_if_addr(emit_conv(lhs, ty))
+  let rv = (op == "<<" || op == ">>") ? load_if_addr(rhs) : load_if_addr(emit_conv(rhs, ty))
+  let p = ty.pir
+  if ty.kind == "float" {
+    let r = fresh("%t")
+    let fop = op == "+" ? "fadd" : (op == "-" ? "fsub" : (op == "*" ? "fmul" : "fdiv"))
+    pir { $(r) = $(fop).$(p) $(lv.reg), $(rv.reg) }
+    return val_scalar(r, ty)
+  }
+  if op == "<<" || op == ">>" {
+    let bits = ty.size * 8
+    let amt = emit_int_resize(rv.reg, rv.ty, p, false)
+    let raw = fresh("%t")
+    let sop = op == "<<" ? "shl" : (ty.signed ? "sar" : "shr")
+    pir { $(raw) = $(sop).$(p) $(lv.reg), $(amt) [mask] }
+    let oob = fresh("%t")
+    pir { $(oob) = cmp_ge_u.$(p) $(amt), $(bits) }
+    let fb = emit_const_int(p, 0)
+    if op == ">>" && ty.signed {
+      fb = fresh("%t")
+      pir { $(fb) = sar.$(p) $(lv.reg), $(bits - 1) [mask] }
+    }
+    let r = fresh("%t")
+    pir { $(r) = select.$(p) $(oob), $(fb), $(raw) }
+    return val_scalar(r, ty)
+  }
+  let r = fresh("%t")
+  if op == "+"  { pir { $(r) = add.$(p) $(lv.reg), $(rv.reg) [wrap] } }
+  else if op == "-"  { pir { $(r) = sub.$(p) $(lv.reg), $(rv.reg) [wrap] } }
+  else if op == "*"  { pir { $(r) = mul.$(p) $(lv.reg), $(rv.reg) [wrap] } }
+  else if op == "/"  {
+    if ty.signed { pir { $(r) = div_s.$(p) $(lv.reg), $(rv.reg) [wrap] } }
+    else         { pir { $(r) = div_u.$(p) $(lv.reg), $(rv.reg) } }
+  }
+  else if op == "%"  {
+    if ty.signed { pir { $(r) = rem_s.$(p) $(lv.reg), $(rv.reg) [wrap] } }
+    else         { pir { $(r) = rem_u.$(p) $(lv.reg), $(rv.reg) } }
+  }
+  else if op == "%%" {
+    if !ty.signed {
+      pir { $(r) = rem_u.$(p) $(lv.reg), $(rv.reg) }
+    } else {
+      let rem = fresh("%t")
+      let nz = fresh("%t")
+      let rn = fresh("%t")
+      let bn = fresh("%t")
+      let ds = fresh("%t")
+      let nd = fresh("%t")
+      let adj = fresh("%t")
+      pir {
+        $(rem) = rem_s.$(p) $(lv.reg), $(rv.reg) [wrap]
+        $(nz)  = cmp_ne.$(p) $(rem), 0
+        $(rn)  = cmp_lt_s.$(p) $(rem), 0
+        $(bn)  = cmp_lt_s.$(p) $(rv.reg), 0
+        $(ds)  = xor.i8 $(rn), $(bn)
+        $(nd)  = and.i8 $(nz), $(ds)
+        $(adj) = add.$(p) $(rem), $(rv.reg) [wrap]
+        $(r)   = select.$(p) $(nd), $(adj), $(rem)
+      }
+    }
+  }
+  else if op == "&"  { pir { $(r) = and.$(p) $(lv.reg), $(rv.reg) } }
+  else if op == "|"  { pir { $(r) = or.$(p) $(lv.reg), $(rv.reg) } }
+  else if op == "~"  { pir { $(r) = xor.$(p) $(lv.reg), $(rv.reg) } }
+  else if op == "&~" {
+    let inv = fresh("%t")
+    pir {
+      $(inv) = not.$(p) $(rv.reg)
+      $(r)   = and.$(p) $(lv.reg), $(inv)
+    }
+  }
+  val_scalar(r, ty)
+}
+
+func emit_compare(op, lhs, rhs) -> {
+  let lt = lhs.ty
+  let rt = rhs.ty
+  let ip = ptr_pir()
+  let pb = ptr_bytes()
+
+  // Compare against nil
+  if lt.kind == "nil" || rt.kind == "nil" {
+    let nv = lt.kind == "nil" ? rhs : lhs
+    let nt = nv.ty
+    if nt.kind == "union" && !nt.maybe_ptr {
+      let bp = ensure_addr(nv)
+      let tag = emit_load_scalar(emit_ptr_add_c(bp, nt.tag_off), ty_i32(), 0)
+      let r = fresh("%t")
+      let cop = op == "==" ? "cmp_eq" : "cmp_ne"
+      pir { $(r) = $(cop).i32 $(tag), 0 }
+      return val_scalar(r, ty_bool())
+    }
+    let sv = load_if_addr(nv)
+    let r = fresh("%t")
+    let cop = op == "==" ? "cmp_eq" : "cmp_ne"
+    if sv.ty.pir == "ptr" { pir { $(r) = $(cop).ptr $(sv.reg), null } }
+    else                  { pir { $(r) = $(cop).$(sv.ty.pir) $(sv.reg), 0 } }
+    return val_scalar(r, ty_bool())
+  }
+
+  // String comparison
+  if lt.kind == "str" {
+    let lp = ensure_addr(lhs)
+    let rp = ensure_addr(rhs)
+    let ld = emit_load_scalar(lp, ty_ptr(nil), 0)
+    let ll = emit_load_scalar(emit_ptr_add_c(lp, pb), ty_int(), 0)
+    let rd = emit_load_scalar(rp, ty_ptr(nil), 0)
+    let rl = emit_load_scalar(emit_ptr_add_c(rp, pb), ty_int(), 0)
+    let res_slot = alloca_bytes(1, 1)
+    if op == "==" || op == "!=" {
+      emit_store_scalar(emit_const_int("i8", op == "==" ? 0 : 1), res_slot, ty_bool(), 0)
+      let leq = fresh("%t")
+      pir { $(leq) = cmp_eq.$(ip) $(ll), $(rl) }
+      let l_mc = fresh(".seq_m")
+      let l_done = fresh(".seq_d")
+      pir { br $(leq), $(l_mc), $(l_done) }
+      label(l_mc)
+      let mc = fresh("%t")
+      let cmp = fresh("%t")
+      let cop = op == "==" ? "cmp_eq" : "cmp_ne"
+      pir {
+        $(mc)  = call @memcmp($(ld), $(rd), $(ll))
+        $(cmp) = $(cop).i32 $(mc), 0
+      }
+      emit_store_scalar(cmp, res_slot, ty_bool(), 0)
+      fallthrough(l_done)
+      label(l_done)
+      return val_scalar(emit_load_scalar(res_slot, ty_bool(), 0), ty_bool())
+    } else {
+      let minl = fresh("%t")
+      let mc = fresh("%t")
+      let nz = fresh("%t")
+      let cop = op == "<" ? "cmp_lt_s" : (op == "<=" ? "cmp_le_s" : (op == ">" ? "cmp_gt_s" : "cmp_ge_s"))
+      let c1 = fresh("%t")
+      let c2 = fresh("%t")
+      let sel = fresh("%t")
+      pir {
+        $(minl) = min_s.$(ip) $(ll), $(rl)
+        $(mc)   = call @memcmp($(ld), $(rd), $(minl))
+        $(nz)   = cmp_ne.i32 $(mc), 0
+        $(c1)   = $(cop).i32 $(mc), 0
+        $(c2)   = $(cop).$(ip) $(ll), $(rl)
+        $(sel)  = select.i8 $(nz), $(c1), $(c2)
+      }
+      return val_scalar(sel, ty_bool())
+    }
+  }
+
+  // Scalar comparison (including bit_set subset/superset!)
+  if is_scalar_ty(lt) {
+    let lv = load_if_addr(lhs)
+    let rv = load_if_addr(emit_conv(rhs, lt))
+    let p = lt.pir
+    if lt.kind == "bitset" && op != "==" && op != "!=" {
+      let lr = (op == ">" || op == ">=") ? rv.reg : lv.reg
+      let rr = (op == ">" || op == ">=") ? lv.reg : rv.reg
+      let ba = fresh("%t")
+      let eq = fresh("%t")
+      pir {
+        $(ba) = and.$(p) $(lr), $(rr)
+        $(eq) = cmp_eq.$(p) $(ba), $(lr)
+      }
+      if op == "<" || op == ">" {
+        let ne = fresh("%t")
+        let bt = fresh("%t")
+        pir {
+          $(ne) = cmp_ne.$(p) $(lr), $(rr)
+          $(bt) = and.i8 $(eq), $(ne)
+        }
+        return val_scalar(bt, ty_bool())
+      }
+      return val_scalar(eq, ty_bool())
+    }
+    let r = fresh("%t")
+    if p == "ptr" {
+      let cop = op == "==" ? "cmp_eq" : (op == "!=" ? "cmp_ne" : (op == "<" ? "cmp_lt_u" : (op == "<=" ? "cmp_le_u" : (op == ">" ? "cmp_gt_u" : "cmp_ge_u"))))
+      pir { $(r) = $(cop).ptr $(lv.reg), $(rv.reg) }
+    } else if lt.kind == "float" {
+      let cop = op == "==" ? "fcmp_oeq" : (op == "!=" ? "fcmp_une" : (op == "<" ? "fcmp_olt" : (op == "<=" ? "fcmp_ole" : (op == ">" ? "fcmp_ogt" : "fcmp_oge"))))
+      pir { $(r) = $(cop).$(p) $(lv.reg), $(rv.reg) }
+    } else {
+      let sfx = lt.signed ? "s" : "u"
+      let cop = op == "==" ? "cmp_eq" : (op == "!=" ? "cmp_ne" : (op == "<" ? "cmp_lt_$(sfx)" : (op == "<=" ? "cmp_le_$(sfx)" : (op == ">" ? "cmp_gt_$(sfx)" : "cmp_ge_$(sfx)"))))
+      pir { $(r) = $(cop).$(p) $(lv.reg), $(rv.reg) }
+    }
+    return val_scalar(r, ty_bool())
+  }
+
+  // Struct / aggregate equality via field-wise or memcmp
+  let lp = ensure_addr(lhs)
+  let rp = ensure_addr(rhs)
+  if lt.kind == "struct" && !lt.raw_union {
+    let acc = emit_const_int("i8", 1)
+    for f in lt.fields {
+      if f.ty.size > 0 {
+        let al = lt.packed ? 1 : 0
+        let eq = emit_compare("==", val_addr(emit_ptr_add_c(lp, f.offset), f.ty, al), val_addr(emit_ptr_add_c(rp, f.offset), f.ty, al))
+        let na = fresh("%t")
+        pir { $(na) = and.i8 $(acc), $(eq.reg) }
+        acc = na
+      }
+    }
+    if op == "!=" {
+      let inv = fresh("%t")
+      pir { $(inv) = xor.i8 $(acc), 1 }
+      acc = inv
+    }
+    return val_scalar(acc, ty_bool())
+  }
+  let sz_r = emit_const_int(ip, lt.size)
+  let mc = fresh("%t")
+  let cmp = fresh("%t")
+  let cop = op == "==" ? "cmp_eq" : "cmp_ne"
+  pir {
+    $(mc)  = call @memcmp($(lp), $(rp), $(sz_r))
+    $(cmp) = $(cop).i32 $(mc), 0
+  }
+  val_scalar(cmp, ty_bool())
+}
+
+// =========================================================================
+// LValue Address Lowering
+// =========================================================================
+
+func emit_addr(e) -> {
+  if is_nil(e) { return val_void() }
+  let tag = node_tag(e)
+  if tag == "ContextExpr" {
+    let r = fresh("%t")
+    pir { $(r) = addr @__odin_context }
+    let ctx_ty = { kind: "struct", pir: "@__od_ctx", size: 64, align: 8, packed: false, raw_union: false,
+                   fields: [{ name: "user_index", ty: ty_int(), offset: 0 }],
+                   fmap: { user_index: { name: "user_index", ty: ty_int(), offset: 0 } }, key: "Context" }
+    return val_addr(r, ctx_ty, 8)
+  }
+  if tag == "Ident" {
+    let nm = node_args(e)[0]
+    if has(vars, nm) {
+      let v = vars[nm]
+      if v.is_ref {
+        let p = emit_load_scalar(v.slot, ty_ptr(v.ty), 0)
+        return val_addr(p, v.ty, 0)
+      }
+      return val_addr(v.slot, v.ty, 0)
+    }
+    if has(globals, nm) {
+      let gv = globals[nm]
+      let r = fresh("%t")
+      pir { $(r) = addr $(gv.sym) }
+      return val_addr(r, gv.ty, 0)
+    }
+  }
+  if tag == "Deref" {
+    let pv = load_if_addr(emit_expr(node_args(e)[0], nil))
+    let et = is_nil(pv.ty.elem) ? ty_i32() : pv.ty.elem
+    return val_addr(pv.reg, et, 0)
+  }
+  if tag == "Field" {
+    let base_e = node_args(e)[0]
+    let fname = node_args(e)[1]
+    let ba = emit_addr(base_e)
+    let bt = ba.ty
+    let bp = ba.reg
+    let bal = ba.align
+    if bt.kind == "ptr" {
+      bp = load_if_addr(ba).reg
+      bt = bt.elem
+      bal = 0
+    }
+    if bt.kind == "struct" && has(bt.fmap, fname) {
+      let fd = bt.fmap[fname]
+      let fal = bt.packed ? 1 : bal
+      return val_addr(emit_ptr_add_c(bp, fd.offset), fd.ty, fal)
+    }
+    if (bt.kind == "arr" || bt.kind == "simd") {
+      let idx = fname == "x" || fname == "r" ? 0 : (fname == "y" || fname == "g" ? 1 : (fname == "z" || fname == "b" ? 2 : (fname == "w" || fname == "a" ? 3 : -1)))
+      if idx >= 0 {
+        return val_addr(emit_ptr_add_c(bp, idx * bt.elem.size), bt.elem, bal)
+      }
+    }
+  }
+  if tag == "Index" {
+    let base_e = node_args(e)[0]
+    let idx_e = node_args(e)[1]
+    let ba = emit_addr(base_e)
+    let bt = ba.ty
+    let bp = ba.reg
+    if bt.kind == "ptr" {
+      bp = load_if_addr(ba).reg
+      bt = bt.elem
+    }
+    let idx_hint = !is_nil(bt.enum_name) ? enums[bt.enum_name].ty : ty_int()
+    let iv = load_if_addr(emit_expr(idx_e, idx_hint))
+    if bt.kind == "mptr" {
+      let dp = load_if_addr(ba).reg
+      return val_addr(emit_ptr_add_r(dp, iv.reg, iv.ty, bt.elem.size), bt.elem, 0)
+    }
+    if bt.kind == "arr" || bt.kind == "simd" || bt.kind == "fixed_dynarr" {
+      return val_addr(emit_ptr_add_r(bp, iv.reg, iv.ty, bt.elem.size), bt.elem, 0)
+    }
+    if bt.kind == "slice" || bt.kind == "dynarr" || bt.kind == "str" {
+      let dp = emit_load_scalar(bp, ty_ptr(nil), 0)
+      return val_addr(emit_ptr_add_r(dp, iv.reg, iv.ty, bt.elem.size), bt.elem, 0)
+    }
+  }
+  if tag == "MatIndex" {
+    let ba = emit_addr(node_args(e)[0])
+    let mt = ba.ty
+    let rv = load_if_addr(emit_expr(node_args(e)[1], ty_int()))
+    let cv = load_if_addr(emit_expr(node_args(e)[2], ty_int()))
+    let p1 = emit_ptr_add_r(ba.reg, cv.reg, cv.ty, mt.stride)
+    let p2 = emit_ptr_add_r(p1, rv.reg, rv.ty, mt.elem.size)
+    return val_addr(p2, mt.elem, 0)
+  }
+  let v = emit_expr(e, nil)
+  val_addr(ensure_addr(v), v.ty, v.align)
+}
+
+// =========================================================================
+// Expression Lowering
+// =========================================================================
+
+func emit_compound_into(elems, dst_ptr, dst_ty) -> {
+  emit_zero_mem(dst_ptr, dst_ty.size, dst_ty.align)
+  if len(elems) == 0 { return nil }
+  if dst_ty.kind == "struct" {
+    let al = dst_ty.packed ? 1 : 0
+    if node_tag(elems[0]) == "CompKV" {
+      for el in elems {
+        let kn = node_args(node_args(el)[0])[0]
+        if has(dst_ty.fmap, kn) {
+          let fd = dst_ty.fmap[kn]
+          let v = emit_expr(node_args(el)[1], fd.ty)
+          store_val_to_addr(v, emit_ptr_add_c(dst_ptr, fd.offset), fd.ty, al)
+        }
+      }
+    } else {
+      for i, el in elems {
+        if i < len(dst_ty.fields) {
+          let fd = dst_ty.fields[i]
+          let v = emit_expr(el, fd.ty)
+          store_val_to_addr(v, emit_ptr_add_c(dst_ptr, fd.offset), fd.ty, al)
+        }
+      }
+    }
+    return nil
+  }
+  if dst_ty.kind == "arr" || dst_ty.kind == "simd" {
+    let et = dst_ty.elem
+    let idx = 0
+    let khint = !is_nil(dst_ty.enum_name) ? enums[dst_ty.enum_name].ty : ty_int()
+    for el in elems {
+      let etag = node_tag(el)
+      if etag == "CompRange" {
+        let op = node_args(el)[0]
+        let lo = eval_const_int(node_args(el)[1])
+        let hi = eval_const_int(node_args(el)[2])
+        if op == "..<" { hi -= 1 }
+        let v = emit_expr(node_args(el)[3], et)
+        for k in lo..(hi + 1) {
+          store_val_to_addr(v, emit_ptr_add_c(dst_ptr, k * et.size), et, 0)
+        }
+        idx = hi + 1
+      } else if etag == "CompKV" {
+        let k_ast = node_args(el)[0]
+        let kv = 0
+        if node_tag(k_ast) == "ImplicitEnum" && !is_nil(dst_ty.enum_name) {
+          kv = enums[dst_ty.enum_name].items[node_args(k_ast)[0]]
+        } else {
+          kv = eval_const_int(k_ast)
+        }
+        let v = emit_expr(node_args(el)[1], et)
+        store_val_to_addr(v, emit_ptr_add_c(dst_ptr, kv * et.size), et, 0)
+        idx = kv + 1
+      } else {
+        let v = emit_expr(el, et)
+        store_val_to_addr(v, emit_ptr_add_c(dst_ptr, idx * et.size), et, 0)
+        idx += 1
+      }
+    }
+    return nil
+  }
+  if dst_ty.kind == "bitset" {
+    let acc = emit_const_int(dst_ty.pir, 0)
+    let ehint = !is_nil(dst_ty.enum_name) ? enums[dst_ty.enum_name].ty : ty_int()
+    for el in elems {
+      let ev = load_if_addr(emit_expr(el, ehint))
+      let er = emit_int_resize(ev.reg, ev.ty, dst_ty.pir, ev.ty.signed)
+      if dst_ty.lower != 0 {
+        let sub = fresh("%t")
+        pir { $(sub) = sub.$(dst_ty.pir) $(er), $(dst_ty.lower) [wrap] }
+        er = sub
+      }
+      let one = emit_const_int(dst_ty.pir, 1)
+      let bit = fresh("%t")
+      let nxt = fresh("%t")
+      pir {
+        $(bit) = shl.$(dst_ty.pir) $(one), $(er) [mask]
+        $(nxt) = or.$(dst_ty.pir) $(acc), $(bit)
+      }
+      acc = nxt
+    }
+    emit_store_scalar(acc, dst_ptr, dst_ty, 0)
+    return nil
+  }
+  if dst_ty.kind == "bitfield" {
+    for i, el in elems {
+      let fd = nil
+      let vast = el
+      if node_tag(el) == "CompKV" {
+        let kn = node_args(node_args(el)[0])[0]
+        if has(dst_ty.fmap, kn) { fd = dst_ty.fmap[kn] }
+        vast = node_args(el)[1]
+      } else if i < len(dst_ty.fields) {
+        fd = dst_ty.fields[i]
+      }
+      if !is_nil(fd) {
+        emit_bf_write(dst_ptr, dst_ty, fd, emit_expr(vast, fd.ty))
+      }
+    }
+    return nil
+  }
+  if dst_ty.kind == "matrix" {
+    let et = dst_ty.elem
+    for i, el in elems {
+      let r = i / dst_ty.cols
+      let c = i % dst_ty.cols
+      let off = c * dst_ty.stride + r * et.size
+      let v = emit_expr(el, et)
+      store_val_to_addr(v, emit_ptr_add_c(dst_ptr, off), et, 0)
+    }
+    return nil
+  }
+}
+
+func emit_min_max_two(a, b, ty, is_max) -> {
+  let av = load_if_addr(emit_conv(a, ty))
+  let bv = load_if_addr(emit_conv(b, ty))
+  let r = fresh("%t")
+  if ty.kind == "float" {
+    let op = is_max ? "fmax" : "fmin"
+    pir { $(r) = $(op).$(ty.pir) $(av.reg), $(bv.reg) }
+  } else {
+    let op = is_max ? (ty.signed ? "max_s" : "max_u") : (ty.signed ? "min_s" : "min_u")
+    pir { $(r) = $(op).$(ty.pir) $(av.reg), $(bv.reg) }
+  }
+  val_scalar(r, ty)
+}
+
+func emit_intrinsic_call(iname, args, hint) -> {
+  let ip = ptr_pir()
+  if iname == "count_ones" || iname == "count_trailing_zeros" || iname == "count_leading_zeros" || iname == "byte_swap" {
+    let v = load_if_addr(emit_expr(args[0], nil))
+    let op = iname == "count_ones" ? "popcnt" : (iname == "count_trailing_zeros" ? "ctz" : (iname == "count_leading_zeros" ? "clz" : "bswap"))
+    let r = fresh("%t")
+    pir { $(r) = $(op).$(v.ty.pir) $(v.reg) }
+    return val_scalar(r, v.ty)
+  }
+  if iname == "overflow_add" || iname == "overflow_sub" || iname == "overflow_mul" {
+    let a = load_if_addr(emit_expr(args[0], nil))
+    let b = load_if_addr(emit_expr(args[1], a.ty))
+    let sfx = a.ty.signed ? "s" : "u"
+    let base = iname == "overflow_add" ? "add_ovf" : (iname == "overflow_sub" ? "sub_ovf" : "mul_ovf")
+    let rv = fresh("%t")
+    let ov = fresh("%t")
+    pir { $(rv), $(ov) = $(base)_$(sfx).$(a.ty.pir) $(a.reg), $(b.reg) }
+    let tup = ty_tuple([a.ty, ty_bool()])
+    let slot = alloca_bytes(tup.size, tup.align)
+    emit_store_scalar(rv, emit_ptr_add_c(slot, tup.fields[0].offset), a.ty, 0)
+    emit_store_scalar(ov, emit_ptr_add_c(slot, tup.fields[1].offset), ty_bool(), 0)
+    return val_addr(slot, tup, 0)
+  }
+  if iname == "saturating_add" || iname == "saturating_sub" {
+    let a = load_if_addr(emit_expr(args[0], nil))
+    let b = load_if_addr(emit_expr(args[1], a.ty))
+    let sfx = a.ty.signed ? "s" : "u"
+    let base = iname == "saturating_add" ? "add_sat" : "sub_sat"
+    let r = fresh("%t")
+    pir { $(r) = $(base)_$(sfx).$(a.ty.pir) $(a.reg), $(b.reg) }
+    return val_scalar(r, a.ty)
+  }
+  if iname == "sqrt" {
+    let a = load_if_addr(emit_expr(args[0], ty_f64()))
+    let r = fresh("%t")
+    pir { $(r) = fsqrt.$(a.ty.pir) $(a.reg) }
+    return val_scalar(r, a.ty)
+  }
+  if iname == "fused_mul_add" {
+    let a = load_if_addr(emit_expr(args[0], ty_f64()))
+    let b = load_if_addr(emit_expr(args[1], a.ty))
+    let c = load_if_addr(emit_expr(args[2], a.ty))
+    let r = fresh("%t")
+    pir { $(r) = fma.$(a.ty.pir) $(a.reg), $(b.reg), $(c.reg) }
+    return val_scalar(r, a.ty)
+  }
+  if iname == "transpose" {
+    let m = emit_expr(args[0], nil)
+    let mt = m.ty
+    let dt = ty_matrix(mt.cols, mt.rows, mt.elem)
+    let sp = ensure_addr(m)
+    let dp = alloca_bytes(dt.size, dt.align)
+    for r in 0..mt.rows {
+      for c in 0..mt.cols {
+        let soff = c * mt.stride + r * mt.elem.size
+        let doff = r * dt.stride + c * dt.elem.size
+        emit_copy_mem(emit_ptr_add_c(dp, doff), emit_ptr_add_c(sp, soff), mt.elem.size, mt.elem.align)
+      }
+    }
+    return val_addr(dp, dt, 0)
+  }
+  if iname == "simd_add" {
+    let a = emit_expr(args[0], nil)
+    let b = emit_expr(args[1], a.ty)
+    let vt = a.ty
+    let pa = ensure_addr(a)
+    let pb = ensure_addr(b)
+    let dp = alloca_bytes(vt.size, vt.align)
+    for i in 0..vt.len {
+      let va = emit_load_scalar(emit_ptr_add_c(pa, i * vt.elem.size), vt.elem, 0)
+      let vb = emit_load_scalar(emit_ptr_add_c(pb, i * vt.elem.size), vt.elem, 0)
+      let vr = emit_scalar_binop("+", val_scalar(va, vt.elem), val_scalar(vb, vt.elem), vt.elem)
+      emit_store_scalar(vr.reg, emit_ptr_add_c(dp, i * vt.elem.size), vt.elem, 0)
+    }
+    return val_addr(dp, vt, 0)
+  }
+  if iname == "simd_extract" {
+    let v = emit_expr(args[0], nil)
+    let idx = load_if_addr(emit_expr(args[1], ty_int()))
+    let ep = emit_ptr_add_r(ensure_addr(v), idx.reg, idx.ty, v.ty.elem.size)
+    return val_scalar(emit_load_scalar(ep, v.ty.elem, 0), v.ty.elem)
+  }
+  if iname == "simd_reduce_add_ordered" || iname == "simd_reduce_add_bisect" {
+    let v = emit_expr(args[0], nil)
+    let bp = ensure_addr(v)
+    let et = v.ty.elem
+    let acc = val_scalar(emit_load_scalar(bp, et, 0), et)
+    for i in 1..v.ty.len {
+      let el = val_scalar(emit_load_scalar(emit_ptr_add_c(bp, i * et.size), et, 0), et)
+      acc = emit_scalar_binop("+", acc, el, et)
+    }
+    return acc
+  }
+  if iname == "atomic_add" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let v = load_if_addr(emit_conv(emit_expr(args[1], et), et))
+    let r = fresh("%t")
+    pir { $(r) = atomic_rmw.add.$(et.pir) $(p.reg), $(v.reg) [seq_cst] }
+    return val_scalar(r, et)
+  }
+  if iname == "atomic_load" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let r = fresh("%t")
+    pir { $(r) = atomic_load.$(et.pir) $(p.reg) [seq_cst] }
+    return val_scalar(r, et)
+  }
+  if iname == "atomic_store" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let v = load_if_addr(emit_conv(emit_expr(args[1], et), et))
+    pir { atomic_store.$(et.pir) $(v.reg), $(p.reg) [seq_cst] }
+    return val_void()
+  }
+  if iname == "atomic_compare_exchange_strong" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let exp = load_if_addr(emit_conv(emit_expr(args[1], et), et))
+    let nw  = load_if_addr(emit_conv(emit_expr(args[2], et), et))
+    let old_r = fresh("%t")
+    let ok_r  = fresh("%t")
+    pir { $(old_r), $(ok_r) = atomic_cmpxchg.$(et.pir) $(p.reg), $(exp.reg), $(nw.reg) [seq_cst, seq_cst] }
+    let tup = ty_tuple([et, ty_bool()])
+    let slot = alloca_bytes(tup.size, tup.align)
+    emit_store_scalar(old_r, emit_ptr_add_c(slot, tup.fields[0].offset), et, 0)
+    emit_store_scalar(ok_r,  emit_ptr_add_c(slot, tup.fields[1].offset), ty_bool(), 0)
+    return val_addr(slot, tup, 0)
+  }
+  if iname == "atomic_thread_fence" {
+    pir { fence [seq_cst] }
+    return val_void()
+  }
+  if iname == "volatile_store" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let v = load_if_addr(emit_conv(emit_expr(args[1], et), et))
+    pir { store.$(et.pir) $(v.reg), $(p.reg), align $(et.align) [volatile] }
+    return val_void()
+  }
+  if iname == "volatile_load" {
+    let p = load_if_addr(emit_expr(args[0], nil))
+    let et = p.ty.elem
+    let r = fresh("%t")
+    pir { $(r) = load.$(et.pir) $(p.reg), align $(et.align) [volatile] }
+    return val_scalar(r, et)
+  }
+  val_void()
+}
+
+func instantiate_poly_func(pf, args) -> {
+  // Infer $T bindings from call arguments
+  let tenv = {}
+  let eval_args = []
+  let ps_ast = node_args(pf.ast)[1]
+  let pi = 0
+  for pg in ps_ast {
+    let names = node_args(pg)[1]
+    let ty_ast = node_args(pg)[3]
+    for _ in names {
+      if pi < len(args) {
+        let av = emit_expr(args[pi], nil)
+        push(eval_args, av)
+        if node_tag(ty_ast) == "TyPoly" {
+          tenv[node_args(ty_ast)[0]] = av.ty
+        } else if node_tag(ty_ast) == "TyInst" {
+          let iargs = node_args(ty_ast)[1]
+          if len(iargs) == 1 && node_tag(iargs[0]) == "TyPoly" && av.ty.kind == "struct" && len(av.ty.fields) > 0 {
+            tenv[node_args(iargs[0])[0]] = av.ty.fields[0].ty
+          }
+        }
+      }
+      pi += 1
+    }
+  }
+  let ks = []
+  for k, vt in tenv { push(ks, "$(k)_$(sanitize_type_key(vt.key))") }
+  let jks = join(ks, "_")
+  let mname = "$(pf.name)__$(jks)"
+  if !has(funcs, mname) {
+    let pinfo = resolve_params(node_args(pf.ast)[1], tenv)
+    let rinfo = resolve_ret(node_args(pf.ast)[2], tenv)
+    let sym = "@$(mname)"
+    let desc = { name: mname, sym: sym, params: pinfo.params, ret: rinfo.ret, ret_list: rinfo.list,
+                 is_c: false, c_vararg: false, diverge: rinfo.diverge, body: node_args(pf.ast)[3], tenv: tenv, is_export: false }
+    funcs[mname] = desc
+    push(g_pending_procs, desc)
+  }
+  { desc: funcs[mname], eval_args: eval_args }
+}
+
+func emit_call_to_desc(desc, arg_vals, is_indirect, fn_reg) -> {
+  let sp = proc_sig_parts(desc.params, desc.ret, desc.ret_list, desc.is_c, desc.c_vararg)
+  let cargs = []
+  let ret_slot = nil
+  if sp.ret_is_retbuf {
+    ret_slot = alloca_bytes(desc.ret.size, desc.ret.align)
+    push(cargs, ret_slot)
+  } else if sp.ret_is_sret {
+    ret_slot = alloca_bytes(desc.ret.size, desc.ret.align)
+    push(cargs, ret_slot)
+  }
+  let n_params = len(desc.params)
+  let ai = 0
+  for pi, p in desc.params {
+    if p.c_vararg {
+      while ai < len(arg_vals) {
+        let av = arg_vals[ai]
+        if is_scalar_ty(av.ty) {
+          let sv = load_if_addr(av)
+          let pty = sv.ty.pir
+          if pty == "i8" || pty == "i16" {
+            let pr = emit_int_resize(sv.reg, sv.ty, "i32", sv.ty.signed)
+            push(cargs, "$(pr): i32")
+          } else if pty == "f32" {
+            let pr = fresh("%t")
+            pir { $(pr) = fpext.f64 $(sv.reg) }
+            push(cargs, "$(pr): f64")
+          } else {
+            push(cargs, "$(sv.reg): $(pty)")
+          }
+        } else {
+          ensure_pir_type(av.ty)
+          push(cargs, "$(ensure_addr(av)): byval($(av.ty.pir))")
+        }
+        ai += 1
+      }
+    } else if ai < len(arg_vals) {
+      let av = arg_vals[ai]
+      if p.by_ptr {
+        push(cargs, ensure_addr(av))
+      } else if p.ty.size > 0 {
+        let cv = emit_conv(av, p.ty)
+        if is_scalar_ty(p.ty) { push(cargs, load_if_addr(cv).reg) }
+        else                  { push(cargs, ensure_addr(cv)) }
+      }
+      ai += 1
+    }
+  }
+  let has_sret = !sp.ret_is_retbuf && !sp.ret_is_sret && !is_nil(desc.ret) && desc.ret.kind != "void" && desc.ret.size > 0
+  let r = has_sret ? fresh("%t") : nil
+  let astr = join(cargs, ", ")
+  if is_indirect {
+    if has_sret { pir { $(r) = call_indirect $(sp.sig_sym), $(fn_reg)($(astr)) } }
+    else        { pir { call_indirect $(sp.sig_sym), $(fn_reg)($(astr)) } }
+  } else {
+    if has_sret { pir { $(r) = call $(desc.sym) : $(sp.sig_sym)($(astr)) } }
+    else        { pir { call $(desc.sym) : $(sp.sig_sym)($(astr)) } }
+  }
+  if desc.diverge { pir { unreachable } }
+  if sp.ret_is_retbuf || sp.ret_is_sret { return val_addr(ret_slot, desc.ret, 0) }
+  if has_sret { return val_scalar(r, desc.ret) }
+  val_void()
+}
+
+func emit_expr(e, hint) -> {
+  if is_nil(e) || is_terminated() { return val_void() }
+  let tag = node_tag(e)
+
+  if tag == "UninitLit" {
+    if is_nil(hint) || hint.size == 0 { return val_void() }
+    if is_scalar_ty(hint) { return val_scalar(emit_const_int(hint.pir, 0), hint) }
+    return val_addr(alloca_bytes(hint.size, hint.align), hint, 0)
+  }
+  if tag == "BoolLit" { return val_scalar(emit_const_int("i8", node_args(e)[0] ? 1 : 0), ty_bool()) }
+  if tag == "NilLit"  { return { reg: nil, ty: { kind: "nil", pir: "ptr", size: 0, align: 1, key: "nil" }, is_addr: false, align: 0 } }
+  if tag == "IntLit" {
+    let iv = parse_odin_int(node_args(e)[0])
+    let ty = (!is_nil(hint) && (hint.kind == "int" || hint.kind == "enum")) ? hint : ty_int()
+    if !is_nil(hint) && hint.kind == "float" {
+      return val_scalar(emit_const_f(hint, iv + 0.0), hint)
+    }
+    return val_scalar(emit_const_int(ty.pir, iv), ty)
+  }
+  if tag == "FloatLit" {
+    let fv = parse_float(strip_underscores(node_args(e)[0]))
+    let ty = (!is_nil(hint) && hint.kind == "float") ? hint : ty_f64()
+    return val_scalar(emit_const_f(ty, fv), ty)
+  }
+  if tag == "CharLit" {
+    let cv = parse_odin_char(node_args(e)[0])
+    let ty = (!is_nil(hint) && hint.kind == "int") ? hint : ty_rune()
+    return val_scalar(emit_const_int(ty.pir, cv), ty)
+  }
+  if tag == "StrLit" || tag == "RawStrLit" {
+    let raw = node_args(e)[0]
+    let bytes = tag == "RawStrLit" ? substr(raw, 1, len(raw) - 2) : parse_odin_str(raw)
+    let sym = intern_cstr(bytes, len(bytes))
+    let pr = fresh("%t")
+    pir { $(pr) = addr $(sym) }
+    if !is_nil(hint) && hint.kind == "cstring" {
+      return val_scalar(pr, ty_cstring())
+    }
+    let slot = alloca_bytes(ptr_bytes() * 2, ptr_bytes())
+    emit_store_scalar(pr, slot, ty_ptr(nil), 0)
+    emit_store_scalar(emit_const_int(ptr_pir(), len(bytes)), emit_ptr_add_c(slot, ptr_bytes()), ty_int(), 0)
+    return val_addr(slot, ty_str(), 0)
+  }
+  if tag == "ConfigExpr" {
+    let iv = eval_const_int(e)
+    let ty = (!is_nil(hint) && hint.kind == "int") ? hint : ty_int()
+    return val_scalar(emit_const_int(ty.pir, iv), ty)
+  }
+  if tag == "ContextExpr" { return emit_addr(e) }
+  if tag == "ImplicitEnum" {
+    let mname = node_args(e)[0]
+    if !is_nil(hint) && hint.kind == "enum" && has(enums, hint.name) {
+      let ev = enums[hint.name].items[mname]
+      return val_scalar(emit_const_int(hint.pir, ev), hint)
+    }
+    // Search all enums for member name
+    for ename, ed in enums {
+      if has(ed.items, mname) {
+        return val_scalar(emit_const_int(ed.ty.pir, ed.items[mname]), ed.ty)
+      }
+    }
+    return val_scalar(emit_const_int(ptr_pir(), 0), ty_int())
+  }
+  if tag == "Ident" {
+    let nm = node_args(e)[0]
+    if has(vars, nm)    { return load_if_addr(emit_addr(e)) }
+    if has(globals, nm) { return load_if_addr(emit_addr(e)) }
+    if has(consts, nm) {
+      let c = consts[nm]
+      let ty = (!is_nil(hint) && hint.kind == "int") ? hint : c.ty
+      if is_int(c.val) { return val_scalar(emit_const_int(ty.pir, c.val), ty) }
+    }
+    if has(funcs, nm) {
+      let fdesc = funcs[nm]
+      let r = fresh("%t")
+      pir { $(r) = addr $(fdesc.sym) }
+      return val_scalar(r, ty_proc(fdesc.params, fdesc.ret, fdesc.ret_list, fdesc.is_c, fdesc.c_vararg))
+    }
+    return val_void()
+  }
+  if tag == "ProcLit" {
+    let aname = "__od_anon_$(g_next_anon)"
+    g_next_anon += 1
+    let pinfo = resolve_params(node_args(e)[1], ctx.tenv)
+    let rinfo = resolve_ret(node_args(e)[2], ctx.tenv)
+    let cc = node_args(e)[0]
+    let is_c = !is_nil(cc) && (cc == "\"c\"" || cc == "\"cdecl\"")
+    let desc = { name: aname, sym: "@$(aname)", params: pinfo.params, ret: rinfo.ret, ret_list: rinfo.list,
+                 is_c: is_c, c_vararg: pinfo.c_vararg, diverge: rinfo.diverge, body: node_args(e)[3], tenv: ctx.tenv, is_export: false }
+    funcs[aname] = desc
+    push(g_pending_procs, desc)
+    let r = fresh("%t")
+    pir { $(r) = addr $(desc.sym) }
+    return val_scalar(r, ty_proc(desc.params, desc.ret, desc.ret_list, is_c, desc.c_vararg))
+  }
+  if tag == "CompLit" {
+    let ty_ast = node_args(e)[0]
+    let elems = node_args(e)[1]
+    let t = is_nil(ty_ast) ? hint : resolve_type(ty_ast, ctx.tenv, nil)
+    let slot = alloca_bytes(t.size, t.align)
+    emit_compound_into(elems, slot, t)
+    return is_scalar_ty(t) ? load_if_addr(val_addr(slot, t, 0)) : val_addr(slot, t, 0)
+  }
+  if tag == "UnOp" {
+    let op = node_args(e)[0]
+    let sub_e = node_args(e)[1]
+    if op == "&" {
+      let a = emit_addr(sub_e)
+      return val_scalar(a.reg, ty_ptr(a.ty))
+    }
+    let sv = emit_expr(sub_e, hint)
+    if op == "+" { return sv }
+    if op == "!" {
+      let b = to_bool_i8(sv)
+      let r = fresh("%t")
+      pir { $(r) = xor.i8 $(b), 1 }
+      return val_scalar(r, ty_bool())
+    }
+    let lv = load_if_addr(sv)
+    let r = fresh("%t")
+    if op == "-" {
+      if lv.ty.kind == "float" { pir { $(r) = fneg.$(lv.ty.pir) $(lv.reg) } }
+      else                     { pir { $(r) = neg.$(lv.ty.pir) $(lv.reg) } }
+      return val_scalar(r, lv.ty)
+    }
+    if op == "~" {
+      pir { $(r) = not.$(lv.ty.pir) $(lv.reg) }
+      return val_scalar(r, lv.ty)
+    }
+    return lv
+  }
+  if tag == "Deref" { return load_if_addr(emit_addr(e)) }
+  if tag == "Field" {
+    let base_e = node_args(e)[0]
+    let fname = node_args(e)[1]
+    // Enum.Variant
+    if node_tag(base_e) == "Ident" && has(enums, node_args(base_e)[0]) {
+      let ed = enums[node_args(base_e)[0]]
+      return val_scalar(emit_const_int(ed.ty.pir, ed.items[fname]), ed.ty)
+    }
+    // BitField read
+    let ba = emit_addr(base_e)
+    let bt = ba.ty
+    let bp = ba.reg
+    if bt.kind == "ptr" { bp = load_if_addr(ba).reg; bt = bt.elem }
+    if bt.kind == "bitfield" && has(bt.fmap, fname) {
+      return emit_bf_read(bp, bt, bt.fmap[fname])
+    }
+    // Array swizzle (e.g. c.zyx)
+    if (bt.kind == "arr" || bt.kind == "simd") && len(fname) >= 2 && len(fname) <= 4 {
+      let lanes = []
+      let ok_sw = true
+      for ch in fname {
+        let li = ch == "x" || ch == "r" ? 0 : (ch == "y" || ch == "g" ? 1 : (ch == "z" || ch == "b" ? 2 : (ch == "w" || ch == "a" ? 3 : -1)))
+        if li < 0 { ok_sw = false } else { push(lanes, li) }
+      }
+      if ok_sw {
+        let dt = ty_arr(len(lanes), bt.elem, nil)
+        let dp = alloca_bytes(dt.size, dt.align)
+        for i, li in lanes {
+          emit_copy_mem(emit_ptr_add_c(dp, i * bt.elem.size), emit_ptr_add_c(bp, li * bt.elem.size), bt.elem.size, bt.elem.align)
+        }
+        return val_addr(dp, dt, 0)
+      }
+    }
+    return load_if_addr(emit_addr(e))
+  }
+  if tag == "Index" || tag == "MatIndex" { return load_if_addr(emit_addr(e)) }
+  if tag == "Slice" {
+    let base_e = node_args(e)[0]
+    let lo_e = node_args(e)[1]
+    let hi_e = node_args(e)[2]
+    let ba = emit_addr(base_e)
+    let bt = ba.ty
+    let dp = ba.reg
+    let orig_len = nil
+    let et = bt.elem
+    let ip = ptr_pir()
+    let pb = ptr_bytes()
+    if bt.kind == "arr" {
+      orig_len = emit_const_int(ip, bt.len)
+    } else if bt.kind == "slice" || bt.kind == "dynarr" || bt.kind == "str" {
+      dp = emit_load_scalar(ba.reg, ty_ptr(nil), 0)
+      orig_len = emit_load_scalar(emit_ptr_add_c(ba.reg, pb), ty_int(), 0)
+    } else if bt.kind == "fixed_dynarr" {
+      orig_len = emit_load_scalar(emit_ptr_add_c(ba.reg, bt.len_off), ty_int(), 0)
+    }
+    let lo_r = is_nil(lo_e) ? emit_const_int(ip, 0) : load_if_addr(emit_conv(emit_expr(lo_e, ty_int()), ty_int())).reg
+    let hi_r = is_nil(hi_e) ? orig_len : load_if_addr(emit_conv(emit_expr(hi_e, ty_int()), ty_int())).reg
+    let np = emit_ptr_add_r(dp, lo_r, ty_int(), et.size)
+    let nl = fresh("%t")
+    pir { $(nl) = sub.$(ip) $(hi_r), $(lo_r) [wrap] }
+    let rty = bt.kind == "str" ? ty_str() : ty_slice(et)
+    let slot = alloca_bytes(pb * 2, pb)
+    emit_store_scalar(np, slot, ty_ptr(nil), 0)
+    emit_store_scalar(nl, emit_ptr_add_c(slot, pb), ty_int(), 0)
+    return val_addr(slot, rty, 0)
+  }
+  if tag == "Cast" {
+    let dt = resolve_type(node_args(e)[0], ctx.tenv, nil)
+    return emit_conv(emit_expr(node_args(e)[1], dt), dt)
+  }
+  if tag == "AutoCast" {
+    return emit_conv(emit_expr(node_args(e)[0], hint), hint)
+  }
+  if tag == "Transmute" {
+    let dt = resolve_type(node_args(e)[0], ctx.tenv, nil)
+    let sv = emit_expr(node_args(e)[1], nil)
+    if is_scalar_ty(sv.ty) && is_scalar_ty(dt) && sv.ty.size == dt.size {
+      let lv = load_if_addr(sv)
+      if lv.ty.pir == dt.pir { return val_scalar(lv.reg, dt) }
+      let r = fresh("%t")
+      if lv.ty.pir == "ptr" { pir { $(r) = ptrtoint.$(dt.pir) $(lv.reg) } }
+      else if dt.pir == "ptr" { pir { $(r) = inttoptr.ptr $(lv.reg) } }
+      else { pir { $(r) = bitcast.$(dt.pir) $(lv.reg) } }
+      return val_scalar(r, dt)
+    }
+    let sp = ensure_addr(sv)
+    return is_scalar_ty(dt) ? load_if_addr(val_addr(sp, dt, 0)) : val_addr(sp, dt, 0)
+  }
+  if tag == "BinOp" {
+    let op = node_args(e)[0]
+    let le = node_args(e)[1]
+    let re = node_args(e)[2]
+    let lv = emit_expr(le, hint)
+    let rv = emit_expr(re, (op == "<<" || op == ">>") ? nil : (lv.ty.kind == "int" && is_nil(hint) ? nil : lv.ty))
+    // Resolve preferred numeric type when one side is typed
+    let ty = lv.ty
+    if ty.kind == "bitset" {
+      let bop = (op == "+" || op == "|") ? "|" : ((op == "-" || op == "&~") ? "&~" : (op == "&" ? "&" : "~"))
+      return emit_scalar_binop(bop, lv, rv, ty)
+    }
+    if ty.kind == "complex" {
+      let et = ty.elem
+      let lp = ensure_addr(lv)
+      let rp = ensure_addr(emit_conv(rv, ty))
+      let ar = emit_load_scalar(lp, et, 0)
+      let ai = emit_load_scalar(emit_ptr_add_c(lp, et.size), et, 0)
+      let br = emit_load_scalar(rp, et, 0)
+      let bi = emit_load_scalar(emit_ptr_add_c(rp, et.size), et, 0)
+      let rr = fresh("%t")
+      let ri = fresh("%t")
+      if op == "+" || op == "-" {
+        let fop = op == "+" ? "fadd" : "fsub"
+        pir {
+          $(rr) = $(fop).$(et.pir) $(ar), $(br)
+          $(ri) = $(fop).$(et.pir) $(ai), $(bi)
+        }
+      } else {
+        let t1 = fresh("%t")
+        let t2 = fresh("%t")
+        let t3 = fresh("%t")
+        let t4 = fresh("%t")
+        pir {
+          $(t1) = fmul.$(et.pir) $(ar), $(br)
+          $(t2) = fmul.$(et.pir) $(ai), $(bi)
+          $(rr) = fsub.$(et.pir) $(t1), $(t2)
+          $(t3) = fmul.$(et.pir) $(ar), $(bi)
+          $(t4) = fmul.$(et.pir) $(ai), $(br)
+          $(ri) = fadd.$(et.pir) $(t3), $(t4)
+        }
+      }
+      let slot = alloca_bytes(ty.size, ty.align)
+      emit_store_scalar(rr, slot, et, 0)
+      emit_store_scalar(ri, emit_ptr_add_c(slot, et.size), et, 0)
+      return val_addr(slot, ty, 0)
+    }
+    if op == "*" && ty.kind == "matrix" && rv.ty.kind == "matrix" {
+      let dt = ty_matrix(ty.rows, rv.ty.cols, ty.elem)
+      let et = ty.elem
+      let lp = ensure_addr(lv)
+      let rp = ensure_addr(rv)
+      let dp = alloca_bytes(dt.size, dt.align)
+      for r in 0..dt.rows {
+        for c in 0..dt.cols {
+          let acc = et.kind == "float" ? emit_const_f(et, 0.0) : emit_const_int(et.pir, 0)
+          for k in 0..ty.cols {
+            let a_v = emit_load_scalar(emit_ptr_add_c(lp, k * ty.stride + r * et.size), et, 0)
+            let b_v = emit_load_scalar(emit_ptr_add_c(rp, c * rv.ty.stride + k * et.size), et, 0)
+            let pr = emit_scalar_binop("*", val_scalar(a_v, et), val_scalar(b_v, et), et)
+            let sm = emit_scalar_binop("+", val_scalar(acc, et), pr, et)
+            acc = sm.reg
+          }
+          emit_store_scalar(acc, emit_ptr_add_c(dp, c * dt.stride + r * et.size), et, 0)
+        }
+      }
+      return val_addr(dp, dt, 0)
+    }
+    if ty.kind == "arr" || ty.kind == "simd" {
+      let rv2 = emit_conv(rv, ty)
+      let lp = ensure_addr(lv)
+      let rp = ensure_addr(rv2)
+      let dp = alloca_bytes(ty.size, ty.align)
+      let et = ty.elem
+      for i in 0..ty.len {
+        let ea = val_scalar(emit_load_scalar(emit_ptr_add_c(lp, i * et.size), et, 0), et)
+        let eb = val_scalar(emit_load_scalar(emit_ptr_add_c(rp, i * et.size), et, 0), et)
+        let er = emit_scalar_binop(op, ea, eb, et)
+        emit_store_scalar(er.reg, emit_ptr_add_c(dp, i * et.size), et, 0)
+      }
+      return val_addr(dp, ty, 0)
+    }
+    return emit_scalar_binop(op, lv, rv, ty)
+  }
+  if tag == "InOp" {
+    let op = node_args(e)[0]
+    let rv = load_if_addr(emit_expr(node_args(e)[2], nil))
+    let ehint = !is_nil(rv.ty.enum_name) ? enums[rv.ty.enum_name].ty : ty_int()
+    let lv = load_if_addr(emit_expr(node_args(e)[1], ehint))
+    let p = rv.ty.pir
+    let er = emit_int_resize(lv.reg, lv.ty, p, lv.ty.signed)
+    if rv.ty.lower != 0 {
+      let sub = fresh("%t")
+      pir { $(sub) = sub.$(p) $(er), $(rv.ty.lower) [wrap] }
+      er = sub
+    }
+    let one = emit_const_int(p, 1)
+    let bit = fresh("%t")
+    let msk = fresh("%t")
+    let res = fresh("%t")
+    let cop = op == "in" ? "cmp_ne" : "cmp_eq"
+    pir {
+      $(bit) = shl.$(p) $(one), $(er) [mask]
+      $(msk) = and.$(p) $(rv.reg), $(bit)
+      $(res) = $(cop).$(p) $(msk), 0
+    }
+    return val_scalar(res, ty_bool())
+  }
+  if tag == "CmpOp" {
+    let op = node_args(e)[0]
+    let lv = emit_expr(node_args(e)[1], nil)
+    let rv = emit_expr(node_args(e)[2], lv.ty)
+    return emit_compare(op, lv, rv)
+  }
+  if tag == "LogicAnd" || tag == "LogicOr" {
+    let slot = alloca_bytes(1, 1)
+    let lb = to_bool_i8(emit_expr(node_args(e)[0], ty_bool()))
+    emit_store_scalar(lb, slot, ty_bool(), 0)
+    let lr = fresh(".sc_r")
+    let le = fresh(".sc_e")
+    if tag == "LogicAnd" { pir { br $(lb), $(lr), $(le) } }
+    else                 { pir { br $(lb), $(le), $(lr) } }
+    label(lr)
+    let rb = to_bool_i8(emit_expr(node_args(e)[1], ty_bool()))
+    emit_store_scalar(rb, slot, ty_bool(), 0)
+    fallthrough(le)
+    label(le)
+    return val_scalar(emit_load_scalar(slot, ty_bool(), 0), ty_bool())
+  }
+  if tag == "Ternary" {
+    let cb = to_bool_i8(emit_expr(node_args(e)[0], ty_bool()))
+    let lt = fresh(".ter_t")
+    let lf = fresh(".ter_f")
+    let ld = fresh(".ter_d")
+    let rty = is_nil(hint) ? ty_int() : hint
+    let slot = alloca_bytes(rty.size > 0 ? rty.size : 8, rty.align > 0 ? rty.align : 8)
+    pir { br $(cb), $(lt), $(lf) }
+    label(lt)
+    let tv = emit_expr(node_args(e)[1], hint)
+    if is_nil(hint) { rty = tv.ty }
+    store_val_to_addr(tv, slot, rty, 0)
+    fallthrough(ld)
+    label(lf)
+    let fv = emit_expr(node_args(e)[2], rty)
+    store_val_to_addr(fv, slot, rty, 0)
+    fallthrough(ld)
+    label(ld)
+    return is_scalar_ty(rty) ? load_if_addr(val_addr(slot, rty, 0)) : val_addr(slot, rty, 0)
+  }
+  if tag == "TypeAssert" {
+    return emit_type_assert(node_args(e)[0], resolve_type(node_args(e)[1], ctx.tenv, nil), false)
+  }
+  if tag == "OrElse" {
+    let xv = emit_expr(node_args(e)[0], nil)
+    let xt = xv.ty
+    let xp = ensure_addr(xv)
+    let vt = xt.fields[0].ty
+    let ok = emit_load_scalar(emit_ptr_add_c(xp, xt.fields[1].offset), xt.fields[1].ty, 0)
+    let okb = to_bool_i8(val_scalar(ok, xt.fields[1].ty))
+    let slot = alloca_bytes(vt.size, vt.align)
+    let l_ok = fresh(".oe_ok")
+    let l_fb = fresh(".oe_fb")
+    let l_dn = fresh(".oe_dn")
+    pir { br $(okb), $(l_ok), $(l_fb) }
+    label(l_ok)
+    emit_copy_mem(slot, emit_ptr_add_c(xp, xt.fields[0].offset), vt.size, vt.align)
+    fallthrough(l_dn)
+    label(l_fb)
+    store_val_to_addr(emit_expr(node_args(e)[1], vt), slot, vt, 0)
+    fallthrough(l_dn)
+    label(l_dn)
+    return is_scalar_ty(vt) ? load_if_addr(val_addr(slot, vt, 0)) : val_addr(slot, vt, 0)
+  }
+  if tag == "OrReturn" {
+    let xv = emit_expr(node_args(e)[0], nil)
+    let xt = xv.ty
+    let xp = ensure_addr(xv)
+    let vt = xt.fields[0].ty
+    let ok = emit_load_scalar(emit_ptr_add_c(xp, xt.fields[1].offset), xt.fields[1].ty, 0)
+    let okb = to_bool_i8(val_scalar(ok, xt.fields[1].ty))
+    let l_ok = fresh(".or_ok")
+    let l_rt = fresh(".or_rt")
+    pir { br $(okb), $(l_ok), $(l_rt) }
+    label(l_rt)
+    if len(ctx.ret_slots) > 0 {
+      let last_i = len(ctx.ret_slots) - 1
+      store_val_to_addr(val_scalar(ok, xt.fields[1].ty), ctx.ret_slots[last_i], ctx.ret_list[last_i].ty, 0)
+    }
+    emit_defers_down(0)
+    emit_return_from_slots()
+    label(l_ok)
+    let vr = val_addr(emit_ptr_add_c(xp, xt.fields[0].offset), vt, 0)
+    return is_scalar_ty(vt) ? load_if_addr(vr) : vr
+  }
+  if tag == "OrBreak" || tag == "OrContinue" {
+    let xv = emit_expr(node_args(e)[0], nil)
+    let xt = xv.ty
+    let xp = ensure_addr(xv)
+    let vt = xt.fields[0].ty
+    let ok = emit_load_scalar(emit_ptr_add_c(xp, xt.fields[1].offset), xt.fields[1].ty, 0)
+    let okb = to_bool_i8(val_scalar(ok, xt.fields[1].ty))
+    let l_ok = fresh(".ob_ok")
+    let l_br = fresh(".ob_br")
+    pir { br $(okb), $(l_ok), $(l_br) }
+    label(l_br)
+    let lbl = node_args(e)[1]
+    let target = find_break_target(lbl, tag == "OrContinue")
+    emit_defers_down(target.defer_depth)
+    let dst_l = tag == "OrContinue" ? target.cont_lbl : target.brk_lbl
+    pir { jmp $(dst_l) }
+    label(l_ok)
+    let vr = val_addr(emit_ptr_add_c(xp, xt.fields[0].offset), vt, 0)
+    return is_scalar_ty(vt) ? load_if_addr(vr) : vr
+  }
+  if tag == "Call" {
+    return emit_call_expr(node_args(e)[0], node_args(e)[1], hint)
+  }
+  val_void()
+}
+
+func emit_type_assert(sub_e, target_t, want_ok) -> {
+  let sv = emit_expr(sub_e, nil)
+  let st = sv.ty
+  let ok_r = nil
+  let pay_p = nil
+  if st.kind == "union" {
+    if st.maybe_ptr {
+      let lv = load_if_addr(sv)
+      ok_r = fresh("%t")
+      pir { $(ok_r) = cmp_ne.ptr $(lv.reg), null }
+      pay_p = ensure_addr(lv)
+    } else {
+      let bp = ensure_addr(sv)
+      let tag = emit_load_scalar(emit_ptr_add_c(bp, st.tag_off), ty_i32(), 0)
+      let want = union_variant_tag(st, target_t)
+      ok_r = fresh("%t")
+      pir { $(ok_r) = cmp_eq.i32 $(tag), $(want) }
+      pay_p = bp
+    }
+  } else if st.kind == "any" {
+    let bp = ensure_addr(sv)
+    pay_p = emit_load_scalar(bp, ty_ptr(nil), 0)
+    let id_r = emit_load_scalar(emit_ptr_add_c(bp, ptr_bytes()), ty_typeid(), 0)
+    let want = get_typeid(target_t)
+    ok_r = fresh("%t")
+    pir { $(ok_r) = cmp_eq.$(ptr_pir()) $(id_r), $(want) }
+  }
+  if want_ok {
+    let tup = ty_tuple([target_t, ty_bool()])
+    let slot = alloca_bytes(tup.size, tup.align)
+    emit_zero_mem(slot, tup.size, tup.align)
+    let l_ok = fresh(".ta_ok")
+    let l_dn = fresh(".ta_dn")
+    pir { br $(ok_r), $(l_ok), $(l_dn) }
+    label(l_ok)
+    emit_copy_mem(emit_ptr_add_c(slot, tup.fields[0].offset), pay_p, target_t.size, target_t.align)
+    fallthrough(l_dn)
+    label(l_dn)
+    emit_store_scalar(ok_r, emit_ptr_add_c(slot, tup.fields[1].offset), ty_bool(), 0)
+    return val_addr(slot, tup, 0)
+  }
+  let v = val_addr(pay_p, target_t, 0)
+  is_scalar_ty(target_t) ? load_if_addr(v) : v
+}
+
+func emit_call_expr(fn_e, args, hint) -> {
+  let ip = ptr_pir()
+  let pb = ptr_bytes()
+
+  // intrinsics.<name>(...)
+  if node_tag(fn_e) == "Field" && node_tag(node_args(fn_e)[0]) == "Ident" && node_args(node_args(fn_e)[0])[0] == "intrinsics" {
+    return emit_intrinsic_call(node_args(fn_e)[1], args, hint)
+  }
+
+  if node_tag(fn_e) == "Ident" {
+    let nm = node_args(fn_e)[0]
+    // Type conversion call: `i32(x)`, `f64(x)`, `string(cs)`, `cstring(p)`, `u128(1)`, etc.
+    let prim = resolve_prim_name(nm)
+    if !is_nil(prim) {
+      return emit_conv(emit_expr(args[0], prim), prim)
+    }
+    if has(types, nm) || has(enums, nm) {
+      let dt = resolve_type(TyNamed(nm), ctx.tenv, nil)
+      return emit_conv(emit_expr(args[0], dt), dt)
+    }
+
+    // Built-in procedures
+    if nm == "len" {
+      let v = emit_expr(args[0], nil)
+      let t = v.ty
+      if t.kind == "arr" || t.kind == "simd" { return val_scalar(emit_const_int(ip, t.len), ty_int()) }
+      if t.kind == "cstring" {
+        let cs = load_if_addr(v)
+        let r = fresh("%t")
+        pir { $(r) = call @strlen($(cs.reg)) }
+        return val_scalar(r, ty_int())
+      }
+      let bp = ensure_addr(v)
+      let loff = t.kind == "fixed_dynarr" ? t.len_off : pb
+      return val_scalar(emit_load_scalar(emit_ptr_add_c(bp, loff), ty_int(), 0), ty_int())
+    }
+    if nm == "cap" {
+      let v = emit_expr(args[0], nil)
+      let t = v.ty
+      if t.kind == "arr"          { return val_scalar(emit_const_int(ip, t.len), ty_int()) }
+      if t.kind == "fixed_dynarr" { return val_scalar(emit_const_int(ip, t.cap), ty_int()) }
+      let bp = ensure_addr(v)
+      return val_scalar(emit_load_scalar(emit_ptr_add_c(bp, pb * 2), ty_int(), 0), ty_int())
+    }
+    if nm == "raw_data" {
+      let v = emit_expr(args[0], nil)
+      let t = v.ty
+      let bp = ensure_addr(v)
+      if t.kind == "arr" || t.kind == "fixed_dynarr" { return val_scalar(bp, ty_mptr(t.elem)) }
+      return val_scalar(emit_load_scalar(bp, ty_ptr(nil), 0), ty_mptr(t.elem))
+    }
+    if nm == "size_of"  { return val_scalar(emit_const_int(ip, resolve_type_or_expr(args[0], ctx.tenv).size), ty_int()) }
+    if nm == "align_of" { return val_scalar(emit_const_int(ip, resolve_type_or_expr(args[0], ctx.tenv).align), ty_int()) }
+    if nm == "typeid_of" {
+      let t = resolve_type_or_expr(args[0], ctx.tenv)
+      return val_scalar(emit_const_int(ip, get_typeid(t)), ty_typeid())
+    }
+    if nm == "type_info_of" {
+      let idv = load_if_addr(emit_expr(args[0], ty_typeid()))
+      let ti_ty = { kind: "struct", pir: "@__od_ti", size: pb * 3, align: pb, packed: false, raw_union: false,
+                    fields: [{ name: "size", ty: ty_int(), offset: 0 }, { name: "align", ty: ty_int(), offset: pb }, { name: "id", ty: ty_typeid(), offset: pb * 2 }],
+                    fmap: { size: { name: "size", ty: ty_int(), offset: 0 }, align: { name: "align", ty: ty_int(), offset: pb }, id: { name: "id", ty: ty_typeid(), offset: pb * 2 } }, key: "Type_Info" }
+      let slot = alloca_bytes(pb, pb)
+      let zn = fresh("%t")
+      pir { $(zn) = const.ptr null }
+      emit_store_scalar(zn, slot, ty_ptr(ti_ty), 0)
+      let l_done = fresh(".tio_d")
+      for tid, ti in type_info_map {
+        let eq = fresh("%t")
+        let l_hit = fresh(".tio_h")
+        let l_nxt = fresh(".tio_n")
+        pir {
+          $(eq) = cmp_eq.$(ip) $(idv.reg), $(tid)
+          br $(eq), $(l_hit), $(l_nxt)
+        }
+        label(l_hit)
+        let ap = fresh("%t")
+        pir { $(ap) = addr $(ti.sym) }
+        emit_store_scalar(ap, slot, ty_ptr(ti_ty), 0)
+        pir { jmp $(l_done) }
+        label(l_nxt)
+      }
+      fallthrough(l_done)
+      label(l_done)
+      return val_scalar(emit_load_scalar(slot, ty_ptr(ti_ty), 0), ty_ptr(ti_ty))
+    }
+    if nm == "abs" {
+      let v = load_if_addr(emit_expr(args[0], hint))
+      let r = fresh("%t")
+      if v.ty.kind == "float" { pir { $(r) = fabs.$(v.ty.pir) $(v.reg) } }
+      else                    { pir { $(r) = abs.$(v.ty.pir) $(v.reg) } }
+      return val_scalar(r, v.ty)
+    }
+    if nm == "min" || nm == "max" {
+      let is_max = nm == "max"
+      let acc = emit_expr(args[0], hint)
+      for i in 1..len(args) {
+        acc = emit_min_max_two(acc, emit_expr(args[i], acc.ty), acc.ty, is_max)
+      }
+      return acc
+    }
+    if nm == "clamp" {
+      let x = emit_expr(args[0], hint)
+      let lo = emit_expr(args[1], x.ty)
+      let hi = emit_expr(args[2], x.ty)
+      return emit_min_max_two(emit_min_max_two(x, lo, x.ty, true), hi, x.ty, false)
+    }
+    if nm == "complex" {
+      let re = load_if_addr(emit_expr(args[0], ty_f64()))
+      let im = load_if_addr(emit_expr(args[1], re.ty))
+      let ct = ty_complex(re.ty)
+      let slot = alloca_bytes(ct.size, ct.align)
+      emit_store_scalar(re.reg, slot, re.ty, 0)
+      emit_store_scalar(im.reg, emit_ptr_add_c(slot, re.ty.size), re.ty, 0)
+      return val_addr(slot, ct, 0)
+    }
+    if nm == "quaternion" {
+      // quaternion(w=..., x=..., y=..., z=...) or positional (w, x, y, z) -> stored (x, y, z, w)
+      let vals = [nil, nil, nil, nil]
+      for i, a in args {
+        if node_tag(a) == "NamedArg" {
+          let kn = node_args(a)[0]
+          let av = node_args(a)[1]
+          let kidx = kn == "x" ? 0 : (kn == "y" ? 1 : (kn == "z" ? 2 : 3))
+          vals[kidx] = load_if_addr(emit_expr(av, ty_f64()))
+        } else {
+          let kidx = i == 0 ? 3 : (i - 1)
+          vals[kidx] = load_if_addr(emit_expr(a, ty_f64()))
+        }
+      }
+      let et = vals[0].ty
+      let qt = ty_quat(et)
+      let slot = alloca_bytes(qt.size, qt.align)
+      for k in 0..4 {
+        emit_store_scalar(vals[k].reg, emit_ptr_add_c(slot, k * et.size), et, 0)
+      }
+      return val_addr(slot, qt, 0)
+    }
+    if nm == "real" || nm == "imag" || nm == "jmag" || nm == "kmag" {
+      let cv = emit_expr(args[0], nil)
+      let bp = ensure_addr(cv)
+      let et = cv.ty.elem
+      let idx = 0
+      if cv.ty.kind == "complex" { idx = nm == "real" ? 0 : 1 }
+      else { idx = nm == "imag" ? 0 : (nm == "jmag" ? 1 : (nm == "kmag" ? 2 : 3)) }
+      return val_scalar(emit_load_scalar(emit_ptr_add_c(bp, idx * et.size), et, 0), et)
+    }
+    if nm == "conj" {
+      let cv = emit_expr(args[0], nil)
+      let bp = ensure_addr(cv)
+      let et = cv.ty.elem
+      let slot = alloca_bytes(cv.ty.size, cv.ty.align)
+      if cv.ty.kind == "complex" {
+        let re = emit_load_scalar(bp, et, 0)
+        let im = emit_load_scalar(emit_ptr_add_c(bp, et.size), et, 0)
+        let nim = fresh("%t")
+        pir { $(nim) = fneg.$(et.pir) $(im) }
+        emit_store_scalar(re, slot, et, 0)
+        emit_store_scalar(nim, emit_ptr_add_c(slot, et.size), et, 0)
+      } else {
+        for k in 0..3 {
+          let v = emit_load_scalar(emit_ptr_add_c(bp, k * et.size), et, 0)
+          let nv = fresh("%t")
+          pir { $(nv) = fneg.$(et.pir) $(v) }
+          emit_store_scalar(nv, emit_ptr_add_c(slot, k * et.size), et, 0)
+        }
+        let w = emit_load_scalar(emit_ptr_add_c(bp, 3 * et.size), et, 0)
+        emit_store_scalar(w, emit_ptr_add_c(slot, 3 * et.size), et, 0)
+      }
+      return val_addr(slot, cv.ty, 0)
+    }
+    if nm == "swizzle" {
+      let av = emit_expr(args[0], nil)
+      let bp = ensure_addr(av)
+      let et = av.ty.elem
+      let cnt = len(args) - 1
+      let dt = ty_arr(cnt, et, nil)
+      let dp = alloca_bytes(dt.size, dt.align)
+      for i in 1..len(args) {
+        let li = eval_const_int(args[i])
+        emit_copy_mem(emit_ptr_add_c(dp, (i - 1) * et.size), emit_ptr_add_c(bp, li * et.size), et.size, et.align)
+      }
+      return val_addr(dp, dt, 0)
+    }
+    if nm == "expand_values" {
+      let sv = emit_expr(args[0], nil)
+      let st = sv.ty
+      let sp = ensure_addr(sv)
+      let elems = []
+      for f in st.fields { push(elems, f.ty) }
+      let tup = ty_tuple(elems)
+      let dp = alloca_bytes(tup.size, tup.align)
+      for i, f in st.fields {
+        emit_copy_mem(emit_ptr_add_c(dp, tup.fields[i].offset), emit_ptr_add_c(sp, f.offset), f.ty.size, f.ty.align)
+      }
+      return val_addr(dp, tup, 0)
+    }
+    // Dynamic array runtime builtins: make, append, delete
+    if nm == "make" {
+      let dt = resolve_type_or_expr(args[0], ctx.tenv)
+      let init_len = len(args) >= 2 ? load_if_addr(emit_conv(emit_expr(args[1], ty_int()), ty_int())).reg : emit_const_int(ip, 0)
+      let init_cap = len(args) >= 3 ? load_if_addr(emit_conv(emit_expr(args[2], ty_int()), ty_int())).reg : init_len
+      let slot = alloca_bytes(dt.size, dt.align)
+      emit_zero_mem(slot, dt.size, dt.align)
+      let esz = emit_const_int(ip, dt.elem.size > 0 ? dt.elem.size : 1)
+      let mem = fresh("%t")
+      pir { $(mem) = call @calloc($(init_cap), $(esz)) }
+      emit_store_scalar(mem, slot, ty_ptr(nil), 0)
+      emit_store_scalar(init_len, emit_ptr_add_c(slot, pb), ty_int(), 0)
+      if dt.kind == "dynarr" {
+        emit_store_scalar(init_cap, emit_ptr_add_c(slot, pb * 2), ty_int(), 0)
+      }
+      return val_addr(slot, dt, 0)
+    }
+    if nm == "append" {
+      let dp_v = load_if_addr(emit_expr(args[0], nil))
+      let dt = dp_v.ty.elem
+      let et = dt.elem
+      let val = emit_expr(args[1], et)
+      if dt.kind == "fixed_dynarr" {
+        let len_p = emit_ptr_add_c(dp_v.reg, dt.len_off)
+        let cur_l = emit_load_scalar(len_p, ty_int(), 0)
+        let dst_e = emit_ptr_add_r(dp_v.reg, cur_l, ty_int(), et.size)
+        store_val_to_addr(val, dst_e, et, 0)
+        let nl = fresh("%t")
+        pir { $(nl) = add.$(ip) $(cur_l), 1 [wrap] }
+        emit_store_scalar(nl, len_p, ty_int(), 0)
+        return val_void()
+      }
+      // [dynamic]T append with doubling growth via realloc
+      let len_p = emit_ptr_add_c(dp_v.reg, pb)
+      let cap_p = emit_ptr_add_c(dp_v.reg, pb * 2)
+      let cur_l = emit_load_scalar(len_p, ty_int(), 0)
+      let cur_c = emit_load_scalar(cap_p, ty_int(), 0)
+      let need_grow = fresh("%t")
+      pir { $(need_grow) = cmp_ge_s.$(ip) $(cur_l), $(cur_c) }
+      let l_grow = fresh(".ap_g")
+      let l_put  = fresh(".ap_p")
+      pir { br $(need_grow), $(l_grow), $(l_put) }
+      label(l_grow)
+      let dbl = fresh("%t")
+      let min8 = emit_const_int(ip, 8)
+      let ncap = fresh("%t")
+      let nbytes = fresh("%t")
+      let old_p = emit_load_scalar(dp_v.reg, ty_ptr(nil), 0)
+      let new_p = fresh("%t")
+      pir {
+        $(dbl)    = mul.$(ip) $(cur_c), 2 [wrap]
+        $(ncap)   = max_s.$(ip) $(dbl), $(min8)
+        $(nbytes) = mul.$(ip) $(ncap), $(et.size) [wrap]
+        $(new_p)  = call @realloc($(old_p), $(nbytes))
+      }
+      emit_store_scalar(new_p, dp_v.reg, ty_ptr(nil), 0)
+      emit_store_scalar(ncap, cap_p, ty_int(), 0)
+      fallthrough(l_put)
+      label(l_put)
+      let data_p = emit_load_scalar(dp_v.reg, ty_ptr(nil), 0)
+      let dst_e = emit_ptr_add_r(data_p, cur_l, ty_int(), et.size)
+      store_val_to_addr(val, dst_e, et, 0)
+      let nl = fresh("%t")
+      pir { $(nl) = add.$(ip) $(cur_l), 1 [wrap] }
+      emit_store_scalar(nl, len_p, ty_int(), 0)
+      return val_void()
+    }
+    if nm == "delete" {
+      let v = emit_expr(args[0], nil)
+      let bp = ensure_addr(v)
+      let dp = emit_load_scalar(bp, ty_ptr(nil), 0)
+      pir { call @free($(dp)) }
+      return val_void()
+    }
+
+    // Polymorphic procedure instantiation
+    if has(poly_funcs, nm) {
+      let inst = instantiate_poly_func(poly_funcs[nm], args)
+      return emit_call_to_desc(inst.desc, inst.eval_args, false, nil)
+    }
+
+    // Direct call to known procedure (supports default args, named args, Odin variadics, C varargs)
+    if has(funcs, nm) {
+      let desc = funcs[nm]
+      let mapped = []
+      for _ in desc.params { push(mapped, nil) }
+      let extra = []
+      let pos = 0
+      let is_spread = false
+      for a in args {
+        if node_tag(a) == "NamedArg" {
+          let kn = node_args(a)[0]
+          for pi, p in desc.params {
+            if p.name == kn { mapped[pi] = node_args(a)[1] }
+          }
+        } else if node_tag(a) == "SpreadArg" {
+          is_spread = true
+          push(extra, node_args(a)[0])
+        } else {
+          if pos < len(desc.params) && !desc.params[pos].variadic && !desc.params[pos].c_vararg {
+            mapped[pos] = a
+            pos += 1
+          } else {
+            push(extra, a)
+          }
+        }
+      }
+      let eval_args = []
+      for pi, p in desc.params {
+        if p.c_vararg {
+          for ea in extra { push(eval_args, emit_expr(ea, nil)) }
+        } else if p.variadic {
+          if is_spread && len(extra) == 1 {
+            push(eval_args, emit_expr(extra[0], p.ty))
+          } else {
+            let et = p.ty.elem
+            let sl_slot = alloca_bytes(pb * 2, pb)
+            if len(extra) == 0 {
+              emit_zero_mem(sl_slot, pb * 2, pb)
+            } else {
+              let arr_slot = alloca_bytes(len(extra) * et.size, et.align)
+              for k, ea in extra {
+                store_val_to_addr(emit_expr(ea, et), emit_ptr_add_c(arr_slot, k * et.size), et, 0)
+              }
+              emit_store_scalar(arr_slot, sl_slot, ty_ptr(nil), 0)
+              emit_store_scalar(emit_const_int(ip, len(extra)), emit_ptr_add_c(sl_slot, pb), ty_int(), 0)
+            }
+            push(eval_args, val_addr(sl_slot, p.ty, 0))
+          }
+        } else if !is_nil(mapped[pi]) {
+          push(eval_args, emit_expr(mapped[pi], p.ty))
+        } else if !is_nil(p.defv) {
+          push(eval_args, emit_expr(p.defv, p.ty))
+        } else {
+          push(eval_args, emit_conv({ reg: nil, ty: { kind: "nil", key: "nil" }, is_addr: false, align: 0 }, p.ty))
+        }
+      }
+      return emit_call_to_desc(desc, eval_args, false, nil)
+    }
+  }
+
+  // Indirect procedure pointer call
+  let fv = load_if_addr(emit_expr(fn_e, nil))
+  let ft = fv.ty
+  let eval_args = []
+  for i, a in args {
+    let pt = i < len(ft.params) ? ft.params[i].ty : nil
+    push(eval_args, emit_expr(a, pt))
+  }
+  let desc = { sym: nil, params: ft.params, ret: ft.ret, ret_list: ft.ret_list, is_c: ft.is_c, c_vararg: ft.c_vararg, diverge: false }
+  emit_call_to_desc(desc, eval_args, true, fv.reg)
+}
+
+// =========================================================================
+// Statements, Defers, Control Flow & Procedure Bodies
+// =========================================================================
+
+func emit_defers_down(target_depth) -> {
+  if is_terminated() { return nil }
+  let dstack = ctx.defers
+  let i = len(dstack) - 1
+  while i >= 0 {
+    let item = dstack[i]
+    if item.depth < target_depth { break }
+    emit_stmt(item.stmt)
+    if is_terminated() { break }
+    i -= 1
+  }
+}
+
+func find_break_target(lbl, need_loop) -> {
+  let brks = ctx.breaks
+  let i = len(brks) - 1
+  while i >= 0 {
+    let b = brks[i]
+    if (!need_loop || b.is_loop) && (is_nil(lbl) || b.label == lbl) { return b }
+    i -= 1
+  }
+  nil
+}
+
+func emit_return_from_slots() -> {
+  if is_terminated() { return nil }
+  if !is_nil(ctx.saved_ctx) {
+    let gctx = fresh("%t")
+    pir { $(gctx) = addr @__odin_context }
+    emit_copy_mem(gctx, ctx.saved_ctx, 64, 8)
+  }
+  if ctx.ret_is_retbuf {
+    emit_copy_mem(ctx.ret_ptr, ctx.ret_slots[0], ctx.ret_ty.size, ctx.ret_ty.align)
+    pir { ret }
+  } else if ctx.ret_is_sret {
+    for i, rs in ctx.ret_slots {
+      let ft = ctx.ret_ty.fields[i]
+      emit_copy_mem(emit_ptr_add_c(ctx.ret_ptr, ft.offset), rs, ft.ty.size, ft.ty.align)
+    }
+    pir { ret }
+  } else if !is_nil(ctx.ret_ty) && ctx.ret_ty.kind != "void" && ctx.ret_ty.size > 0 {
+    let rv = emit_load_scalar(ctx.ret_slots[0], ctx.ret_ty, 0)
+    pir { ret $(rv) }
+  } else {
+    pir { ret }
+  }
+}
+
+func eval_rhs_flat(rhs, hints) -> {
+  let out = []
+  let hi = 0
+  for e in rhs {
+    let h = hi < len(hints) ? hints[hi] : nil
+    // Check if `v, ok := u.(T)` (optional-ok type assertion!)
+    if node_tag(e) == "TypeAssert" && len(hints) > len(rhs) {
+      let tv = emit_type_assert(node_args(e)[0], resolve_type(node_args(e)[1], ctx.tenv, nil), true)
+      let tp = ensure_addr(tv)
+      for f in tv.ty.fields {
+        let fv = val_addr(emit_ptr_add_c(tp, f.offset), f.ty, 0)
+        push(out, is_scalar_ty(f.ty) ? load_if_addr(fv) : fv)
+        hi += 1
+      }
+    } else {
+      let v = emit_expr(e, h)
+      if !is_nil(v.ty) && v.ty.kind == "tuple" {
+        let tp = ensure_addr(v)
+        for f in v.ty.fields {
+          let fv = val_addr(emit_ptr_add_c(tp, f.offset), f.ty, 0)
+          push(out, is_scalar_ty(f.ty) ? load_if_addr(fv) : fv)
+          hi += 1
+        }
+      } else {
+        if is_scalar_ty(v.ty) { v = load_if_addr(v) }
+        else if !is_nil(v.ty) && v.ty.size > 0 && len(rhs) > 1 {
+          let tmp = alloca_bytes(v.ty.size, v.ty.align)
+          store_val_to_addr(v, tmp, v.ty, 0)
+          v = val_addr(tmp, v.ty, 0)
+        }
+        push(out, v)
+        hi += 1
+      }
+    }
+  }
+  out
+}
+
+func emit_stmt_list(stmts) -> {
+  for s in stmts {
+    if is_terminated() { break }
+    emit_stmt(s)
+  }
+}
+
+func emit_stmt(s) -> {
+  if is_nil(s) || is_terminated() { return nil }
+  let tag = node_tag(s)
+  if tag == "EmptyStmt" { return nil }
+  if tag == "ExprStmt"  { emit_expr(node_args(s)[0], nil); return nil }
+  if tag == "DeferStmt" {
+    push(ctx.defers, { stmt: node_args(s)[0], depth: ctx.depth })
+    return nil
+  }
+  if tag == "Block" {
+    let nd = ctx.depth + 1
+    scope {
+      with ctx(depth: nd) {
+        emit_stmt_list(node_args(s)[0])
+        emit_defers_down(nd)
+        while len(ctx.defers) > 0 && ctx.defers[len(ctx.defers) - 1].depth >= nd { pop(ctx.defers) }
+      }
+    }
+    return nil
+  }
+  if tag == "AttrLocalDecl" {
+    let attrs = node_args(s)[0]
+    let decl = node_args(s)[1]
+    let is_static = false
+    for ag in attrs {
+      for ai in node_args(ag)[0] {
+        if node_args(ai)[0] == "static" { is_static = true }
+      }
+    }
+    if is_static && node_tag(decl) == "VarDecl" {
+      let names = node_args(decl)[0]
+      let ty_ast = node_args(decl)[1]
+      let vals = node_args(decl)[2]
+      let dt = is_nil(ty_ast) ? ty_int() : resolve_type(ty_ast, ctx.tenv, nil)
+      for i, nm in names {
+        let gsym = "@__od_stat_$(g_next_anon)"
+        g_next_anon += 1
+        let init_v = (!is_nil(vals) && i < len(vals)) ? eval_const_int(vals[i]) : 0
+        pir_decl_once("stat:$(gsym)") {
+          $(gsym) = global $(dt.pir) = $(init_v), align $(dt.align)
+        }
+        globals[nm] = { sym: gsym, ty: dt }
+      }
+      return nil
+    }
+    emit_stmt(decl)
+    return nil
+  }
+  if tag == "VarDecl" {
+    let names = node_args(s)[0]
+    let ty_ast = node_args(s)[1]
+    let vals = node_args(s)[2]
+    let decl_ty = is_nil(ty_ast) ? nil : resolve_type(ty_ast, ctx.tenv, nil)
+    if is_nil(vals) {
+      for nm in names {
+        let slot = alloca_bytes(decl_ty.size, decl_ty.align)
+        emit_zero_mem(slot, decl_ty.size, decl_ty.align)
+        vars[nm] = { slot: slot, ty: decl_ty, is_ref: false }
+      }
+      return nil
+    }
+    let hints = []
+    for _ in names { push(hints, decl_ty) }
+    let rvals = eval_rhs_flat(vals, hints)
+    for i, nm in names {
+      if i < len(rvals) {
+        let rv = rvals[i]
+        let vt = is_nil(decl_ty) ? rv.ty : decl_ty
+        if nm != "_" {
+          let slot = alloca_bytes(vt.size, vt.align)
+          store_val_to_addr(rv, slot, vt, 0)
+          vars[nm] = { slot: slot, ty: vt, is_ref: false }
+        }
+      }
+    }
+    return nil
+  }
+  if tag == "AssignStmt" {
+    let op = node_args(s)[0]
+    let lhs = node_args(s)[1]
+    let rhs = node_args(s)[2]
+    if op != "=" {
+      let bop = substr(op, 0, len(op) - 1)
+      let le = lhs[0]
+      let re = rhs[0]
+      // BitField compound assign
+      if node_tag(le) == "Field" {
+        let ba = emit_addr(node_args(le)[0])
+        let bt = ba.ty
+        let bp = ba.reg
+        if bt.kind == "ptr" { bp = load_if_addr(ba).reg; bt = bt.elem }
+        let fnm = node_args(le)[1]
+        if bt.kind == "bitfield" && has(bt.fmap, fnm) {
+          let fd = bt.fmap[fnm]
+          let cur = emit_bf_read(bp, bt, fd)
+          let res = emit_scalar_binop(bop, cur, emit_expr(re, fd.ty), fd.ty)
+          emit_bf_write(bp, bt, fd, res)
+          return nil
+        }
+      }
+      let la = emit_addr(le)
+      let cur = load_if_addr(la)
+      let rv = emit_expr(re, la.ty)
+      if la.ty.kind == "bitset" {
+        let bsop = (bop == "+" || bop == "|") ? "|" : ((bop == "-" || bop == "&~") ? "&~" : (bop == "&" ? "&" : "~"))
+        let res = emit_scalar_binop(bsop, cur, rv, la.ty)
+        store_val_to_addr(res, la.reg, la.ty, la.align)
+      } else {
+        let res = emit_scalar_binop(bop, cur, rv, la.ty)
+        store_val_to_addr(res, la.reg, la.ty, la.align)
+      }
+      return nil
+    }
+    // Simple / parallel assignment
+    let hints = []
+    for le in lhs {
+      if node_tag(le) == "Ident" && node_args(le)[0] == "_" { push(hints, nil) }
+      else {
+        // Peek LHS type safely
+        let lt = nil
+        if node_tag(le) == "Ident" && has(vars, node_args(le)[0])    { lt = vars[node_args(le)[0]].ty }
+        if node_tag(le) == "Ident" && has(globals, node_args(le)[0]) { lt = globals[node_args(le)[0]].ty }
+        push(hints, lt)
+      }
+    }
+    let rvals = eval_rhs_flat(rhs, hints)
+    for i, le in lhs {
+      if node_tag(le) == "Ident" && node_args(le)[0] == "_" { continue }
+      if i < len(rvals) {
+        if node_tag(le) == "Field" {
+          let ba = emit_addr(node_args(le)[0])
+          let bt = ba.ty
+          let bp = ba.reg
+          if bt.kind == "ptr" { bp = load_if_addr(ba).reg; bt = bt.elem }
+          let fnm = node_args(le)[1]
+          if bt.kind == "bitfield" && has(bt.fmap, fnm) {
+            emit_bf_write(bp, bt, bt.fmap[fnm], rvals[i])
+            continue
+          }
+        }
+        let la = emit_addr(le)
+        store_val_to_addr(rvals[i], la.reg, la.ty, la.align)
+      }
+    }
+    return nil
+  }
+  if tag == "WhenStmt" {
+    let c = eval_const_int(node_args(s)[0])
+    if c != 0 {
+      let body = node_args(s)[1]
+      if node_tag(body) == "Block" { emit_stmt_list(node_args(body)[0]) }
+      else { emit_stmt(body) }
+    } else if !is_nil(node_args(s)[2]) {
+      let eb = node_args(s)[2]
+      if node_tag(eb) == "Block" { emit_stmt_list(node_args(eb)[0]) }
+      else { emit_stmt(eb) }
+    }
+    return nil
+  }
+  if tag == "Labeled" {
+    let lbl = node_args(s)[0]
+    let inner = node_args(s)[1]
+    with ctx(next_label: lbl) { emit_stmt(inner) }
+    return nil
+  }
+  if tag == "IfStmt" {
+    let nd = ctx.depth + 1
+    scope {
+      with ctx(depth: nd, next_label: nil) {
+        if !is_nil(node_args(s)[0]) { emit_stmt(node_args(s)[0]) }
+        let cb = to_bool_i8(emit_expr(node_args(s)[1], ty_bool()))
+        let lt = fresh(".if_t")
+        let le = fresh(".if_e")
+        let lf = is_nil(node_args(s)[3]) ? le : fresh(".if_f")
+        pir { br $(cb), $(lt), $(lf) }
+        label(lt)
+        emit_stmt(node_args(s)[2])
+        fallthrough(le)
+        if !is_nil(node_args(s)[3]) {
+          label(lf)
+          emit_stmt(node_args(s)[3])
+          fallthrough(le)
+        }
+        label(le)
+        emit_defers_down(nd)
+        while len(ctx.defers) > 0 && ctx.defers[len(ctx.defers) - 1].depth >= nd { pop(ctx.defers) }
+      }
+    }
+    return nil
+  }
+  if tag == "ForStmt" {
+    let lbl = ctx.next_label
+    let nd = ctx.depth + 1
+    let lc = fresh(".for_c")
+    let lb = fresh(".for_b")
+    let lp = fresh(".for_p")
+    let le = fresh(".for_e")
+    let nbrks = concat(ctx.breaks, [{ label: lbl, brk_lbl: le, cont_lbl: lp, defer_depth: nd, is_loop: true }])
+    scope {
+      with ctx(depth: nd, breaks: nbrks, next_label: nil) {
+        if !is_nil(node_args(s)[0]) { emit_stmt(node_args(s)[0]) }
+        fallthrough(lc)
+        label(lc)
+        if !is_nil(node_args(s)[1]) {
+          let cb = to_bool_i8(emit_expr(node_args(s)[1], ty_bool()))
+          pir { br $(cb), $(lb), $(le) }
+        } else {
+          fallthrough(lb)
+        }
+        label(lb)
+        emit_stmt(node_args(s)[3])
+        fallthrough(lp)
+        label(lp)
+        if !is_nil(node_args(s)[2]) { emit_stmt(node_args(s)[2]) }
+        fallthrough(lc)
+        label(le)
+        emit_defers_down(nd)
+        while len(ctx.defers) > 0 && ctx.defers[len(ctx.defers) - 1].depth >= nd { pop(ctx.defers) }
+      }
+    }
+    return nil
+  }
+  if tag == "RangeFor" {
+    emit_range_for(s)
+    return nil
+  }
+  if tag == "SwitchStmt" {
+    emit_switch_stmt(s)
+    return nil
+  }
+  if tag == "TypeSwitchStmt" {
+    emit_type_switch_stmt(s)
+    return nil
+  }
+  if tag == "BreakStmt" || tag == "ContinueStmt" {
+    let is_c = tag == "ContinueStmt"
+    let tgt = find_break_target(node_args(s)[0], is_c)
+    if !is_nil(tgt) {
+      emit_defers_down(tgt.defer_depth)
+      let dl = is_c ? tgt.cont_lbl : tgt.brk_lbl
+      pir { jmp $(dl) }
+    }
+    return nil
+  }
+  if tag == "FallthroughStmt" {
+    if !is_nil(ctx.ft_lbl) {
+      emit_defers_down(ctx.ft_depth)
+      pir { jmp $(ctx.ft_lbl) }
+    }
+    return nil
+  }
+  if tag == "ReturnStmt" {
+    let vals = node_args(s)[0]
+    if len(vals) > 0 && len(ctx.ret_slots) > 0 {
+      let hints = []
+      for rl in ctx.ret_list { push(hints, rl.ty) }
+      let rvals = eval_rhs_flat(vals, hints)
+      for i, rv in rvals {
+        if i < len(ctx.ret_slots) {
+          store_val_to_addr(rv, ctx.ret_slots[i], ctx.ret_list[i].ty, 0)
+        }
+      }
+    }
+    emit_defers_down(0)
+    emit_return_from_slots()
+    return nil
+  }
+}
+
+func emit_range_for(s) -> {
+  let is_rev = !is_nil(node_args(s)[0])
+  let v0_node = node_args(s)[1]
+  let v1_name = node_args(s)[2]
+  let iter_e = node_args(s)[3]
+  let body = node_args(s)[4]
+  let v0_ref = node_tag(v0_node) == "ForBindRef"
+  let v0_name = node_args(v0_node)[0]
+
+  let lbl = ctx.next_label
+  let nd = ctx.depth + 1
+  let lc = fresh(".rf_c")
+  let lb = fresh(".rf_b")
+  let lp = fresh(".rf_p")
+  let le = fresh(".rf_e")
+  let nbrks = concat(ctx.breaks, [{ label: lbl, brk_lbl: le, cont_lbl: lp, defer_depth: nd, is_loop: true }])
+  let ip = ptr_pir()
+  let pb = ptr_bytes()
+
+  scope {
+    with ctx(depth: nd, breaks: nbrks, next_label: nil) {
+      // 1. Integer range `lo..=hi` or `lo..<hi`
+      if node_tag(iter_e) == "RangeExpr" {
+        let op = node_args(iter_e)[0]
+        let lo = load_if_addr(emit_expr(node_args(iter_e)[1], nil))
+        let it_ty = lo.ty
+        let hi = load_if_addr(emit_conv(emit_expr(node_args(iter_e)[2], it_ty), it_ty))
+        let cur_slot = alloca_bytes(it_ty.size, it_ty.align)
+        emit_store_scalar(lo.reg, cur_slot, it_ty, 0)
+        if v0_name != "_" { vars[v0_name] = { slot: cur_slot, ty: it_ty, is_ref: false } }
+        fallthrough(lc)
+        label(lc)
+        let cv = emit_load_scalar(cur_slot, it_ty, 0)
+        let cmp = fresh("%t")
+        let sfx = it_ty.signed ? "s" : "u"
+        let cop = op == "..=" ? "cmp_le_$(sfx)" : "cmp_lt_$(sfx)"
+        pir {
+          $(cmp) = $(cop).$(it_ty.pir) $(cv), $(hi.reg)
+          br $(cmp), $(lb), $(le)
+        }
+        label(lb)
+        emit_stmt(body)
+        fallthrough(lp)
+        label(lp)
+        let cv2 = emit_load_scalar(cur_slot, it_ty, 0)
+        let nxt = fresh("%t")
+        pir { $(nxt) = add.$(it_ty.pir) $(cv2), 1 [wrap] }
+        emit_store_scalar(nxt, cur_slot, it_ty, 0)
+        fallthrough(lc)
+        label(le)
+        return nil
+      }
+
+      // 2. Enum type iteration (`for p in Perm`)
+      if node_tag(iter_e) == "Ident" && has(enums, node_args(iter_e)[0]) {
+        let ed = enums[node_args(iter_e)[0]]
+        let cnt = len(ed.list)
+        let arr_slot = alloca_bytes(cnt * ed.ty.size, ed.ty.align)
+        for i, ev in ed.list {
+          emit_store_scalar(emit_const_int(ed.ty.pir, ev), emit_ptr_add_c(arr_slot, i * ed.ty.size), ed.ty, 0)
+        }
+        let idx_slot = alloca_bytes(pb, pb)
+        emit_store_scalar(emit_const_int(ip, 0), idx_slot, ty_int(), 0)
+        let val_slot = alloca_bytes(ed.ty.size, ed.ty.align)
+        if v0_name != "_" { vars[v0_name] = { slot: val_slot, ty: ed.ty, is_ref: false } }
+        fallthrough(lc)
+        label(lc)
+        let iv = emit_load_scalar(idx_slot, ty_int(), 0)
+        let cmp = fresh("%t")
+        pir {
+          $(cmp) = cmp_lt_s.$(ip) $(iv), $(cnt)
+          br $(cmp), $(lb), $(le)
+        }
+        label(lb)
+        emit_copy_mem(val_slot, emit_ptr_add_r(arr_slot, iv, ty_int(), ed.ty.size), ed.ty.size, ed.ty.align)
+        emit_stmt(body)
+        fallthrough(lp)
+        label(lp)
+        let iv2 = emit_load_scalar(idx_slot, ty_int(), 0)
+        let niv = fresh("%t")
+        pir { $(niv) = add.$(ip) $(iv2), 1 [wrap] }
+        emit_store_scalar(niv, idx_slot, ty_int(), 0)
+        fallthrough(lc)
+        label(le)
+        return nil
+      }
+
+      // 3. String UTF-8 rune iteration or Array / Slice / DynArray iteration
+      let ba = emit_addr(iter_e)
+      let ct = ba.ty
+      if ct.kind == "str" {
+        let dp = emit_load_scalar(ba.reg, ty_ptr(nil), 0)
+        let slen = emit_load_scalar(emit_ptr_add_c(ba.reg, pb), ty_int(), 0)
+        let pos_slot = alloca_bytes(pb, pb)
+        let nxt_slot = alloca_bytes(pb, pb)
+        let r_slot = alloca_bytes(4, 4)
+        emit_store_scalar(emit_const_int(ip, 0), pos_slot, ty_int(), 0)
+        if v0_name != "_" { vars[v0_name] = { slot: r_slot, ty: ty_rune(), is_ref: false } }
+        if !is_nil(v1_name) && v1_name != "_" { vars[v1_name] = { slot: pos_slot, ty: ty_int(), is_ref: false } }
+        fallthrough(lc)
+        label(lc)
+        let pos = emit_load_scalar(pos_slot, ty_int(), 0)
+        let cmp = fresh("%t")
+        pir {
+          $(cmp) = cmp_lt_s.$(ip) $(pos), $(slen)
+          br $(cmp), $(lb), $(le)
+        }
+        label(lb)
+        let b0 = emit_load_scalar(emit_ptr_add_r(dp, pos, ty_int(), 1), ty_u8(), 0)
+        let b0_32 = fresh("%t")
+        let s1 = fresh("%t")
+        pir {
+          $(b0_32) = zext.i32 $(b0)
+          $(s1)    = add.$(ip) $(pos), 1 [wrap]
+        }
+        emit_store_scalar(b0_32, r_slot, ty_rune(), 0)
+        emit_store_scalar(s1, nxt_slot, ty_int(), 0)
+        // 2-byte UTF-8 decode (0xC0..0xDF)
+        let is_2b = fresh("%t")
+        let l_2b = fresh(".u2b")
+        let l_go = fresh(".ugo")
+        pir {
+          $(is_2b) = cmp_ge_u.i8 $(b0), 192
+          br $(is_2b), $(l_2b), $(l_go)
+        }
+        label(l_2b)
+        let b1 = emit_load_scalar(emit_ptr_add_r(dp, s1, ty_int(), 1), ty_u8(), 0)
+        let b1_32 = fresh("%t")
+        let hi5 = fresh("%t")
+        let hi_sh = fresh("%t")
+        let lo6 = fresh("%t")
+        let cp2 = fresh("%t")
+        let s2 = fresh("%t")
+        pir {
+          $(b1_32) = zext.i32 $(b1)
+          $(hi5)   = and.i32 $(b0_32), 31
+          $(hi_sh) = shl.i32 $(hi5), 6 [mask]
+          $(lo6)   = and.i32 $(b1_32), 63
+          $(cp2)   = or.i32 $(hi_sh), $(lo6)
+          $(s2)    = add.$(ip) $(pos), 2 [wrap]
+        }
+        emit_store_scalar(cp2, r_slot, ty_rune(), 0)
+        emit_store_scalar(s2, nxt_slot, ty_int(), 0)
+        fallthrough(l_go)
+        label(l_go)
+        emit_stmt(body)
+        fallthrough(lp)
+        label(lp)
+        emit_store_scalar(emit_load_scalar(nxt_slot, ty_int(), 0), pos_slot, ty_int(), 0)
+        fallthrough(lc)
+        label(le)
+        return nil
+      }
+
+      // Array / Slice / DynArray / FixedDynArr
+      let dp = ba.reg
+      let len_r = nil
+      let et = ct.elem
+      if ct.kind == "arr" { len_r = emit_const_int(ip, ct.len) }
+      else if ct.kind == "slice" || ct.kind == "dynarr" {
+        dp = emit_load_scalar(ba.reg, ty_ptr(nil), 0)
+        len_r = emit_load_scalar(emit_ptr_add_c(ba.reg, pb), ty_int(), 0)
+      } else if ct.kind == "fixed_dynarr" {
+        len_r = emit_load_scalar(emit_ptr_add_c(ba.reg, ct.len_off), ty_int(), 0)
+      }
+      let idx_slot = alloca_bytes(pb, pb)
+      if is_rev {
+        let last = fresh("%t")
+        pir { $(last) = sub.$(ip) $(len_r), 1 [wrap] }
+        emit_store_scalar(last, idx_slot, ty_int(), 0)
+      } else {
+        emit_store_scalar(emit_const_int(ip, 0), idx_slot, ty_int(), 0)
+      }
+      let val_slot = v0_ref ? alloca_bytes(pb, pb) : alloca_bytes(et.size, et.align)
+      if v0_name != "_" { vars[v0_name] = { slot: val_slot, ty: et, is_ref: v0_ref } }
+      if !is_nil(v1_name) && v1_name != "_" { vars[v1_name] = { slot: idx_slot, ty: ty_int(), is_ref: false } }
+      fallthrough(lc)
+      label(lc)
+      let iv = emit_load_scalar(idx_slot, ty_int(), 0)
+      let cmp = fresh("%t")
+      if is_rev { pir { $(cmp) = cmp_ge_s.$(ip) $(iv), 0 } }
+      else      { pir { $(cmp) = cmp_lt_s.$(ip) $(iv), $(len_r) } }
+      pir { br $(cmp), $(lb), $(le) }
+      label(lb)
+      let ep = emit_ptr_add_r(dp, iv, ty_int(), et.size)
+      if v0_ref { emit_store_scalar(ep, val_slot, ty_ptr(et), 0) }
+      else      { emit_copy_mem(val_slot, ep, et.size, et.align) }
+      emit_stmt(body)
+      fallthrough(lp)
+      label(lp)
+      let iv2 = emit_load_scalar(idx_slot, ty_int(), 0)
+      let niv = fresh("%t")
+      let step_op = is_rev ? "sub" : "add"
+      pir { $(niv) = $(step_op).$(ip) $(iv2), 1 [wrap] }
+      emit_store_scalar(niv, idx_slot, ty_int(), 0)
+      fallthrough(lc)
+      label(le)
+    }
+  }
+}
+
+func emit_switch_stmt(s) -> {
+  let init = node_args(s)[0]
+  let tag_e = node_args(s)[1]
+  let clauses = node_args(s)[2]
+  let lbl = ctx.next_label
+  let nd = ctx.depth + 1
+  let le = fresh(".sw_e")
+  let nbrks = concat(ctx.breaks, [{ label: lbl, brk_lbl: le, cont_lbl: nil, defer_depth: nd, is_loop: false }])
+
+  scope {
+    with ctx(depth: nd, breaks: nbrks, next_label: nil) {
+      if !is_nil(init) { emit_stmt(init) }
+      let clbls = []
+      let def_idx = -1
+      for i, cl in clauses {
+        push(clbls, fresh(".sw_c"))
+        if len(node_args(cl)[0]) == 0 { def_idx = i }
+      }
+      let def_lbl = def_idx >= 0 ? clbls[def_idx] : le
+
+      let tag_v = is_nil(tag_e) ? nil : emit_expr(tag_e, nil)
+      let use_native = !is_nil(tag_v) && is_scalar_ty(tag_v.ty) && tag_v.ty.kind != "float" && tag_v.ty.pir != "ptr" && tag_v.ty.pir != "i128"
+      if use_native {
+        let tv = load_if_addr(tag_v)
+        let arms = []
+        for i, cl in clauses {
+          for item in node_args(cl)[0] {
+            if node_tag(item) == "RangeExpr" {
+              let op = node_args(item)[0]
+              let lo = eval_const_int(node_args(item)[1])
+              let hi = eval_const_int(node_args(item)[2])
+              if op == "..<" { hi -= 1 }
+              if lo == hi { push(arms, "$(lo) -> $(clbls[i])") }
+              else        { push(arms, "$(lo)..$(hi) -> $(clbls[i])") }
+            } else {
+              let cv = eval_const_int(item)
+              push(arms, "$(cv) -> $(clbls[i])")
+            }
+          }
+        }
+        let body_a = join(arms, ", ")
+        pir { switch.$(tv.ty.pir) $(tv.reg), default $(def_lbl) [ $(body_a) ] }
+      } else {
+        for i, cl in clauses {
+          for item in node_args(cl)[0] {
+            let cb = nil
+            if is_nil(tag_v) {
+              cb = to_bool_i8(emit_expr(item, ty_bool()))
+            } else {
+              cb = emit_compare("==", tag_v, emit_expr(item, tag_v.ty)).reg
+            }
+            let ln = fresh(".sw_n")
+            pir { br $(cb), $(clbls[i]), $(ln) }
+            label(ln)
+          }
+        }
+        fallthrough(def_lbl)
+      }
+
+      for i, cl in clauses {
+        label(clbls[i])
+        let ft = (i + 1 < len(clauses)) ? clbls[i + 1] : le
+        let cd = ctx.depth + 1
+        scope {
+          with ctx(depth: cd, ft_lbl: ft, ft_depth: cd) {
+            emit_stmt_list(node_args(cl)[1])
+            emit_defers_down(cd)
+            while len(ctx.defers) > 0 && ctx.defers[len(ctx.defers) - 1].depth >= cd { pop(ctx.defers) }
+          }
+        }
+        fallthrough(le)
+      }
+      label(le)
+    }
+  }
+}
+
+func emit_type_switch_stmt(s) -> {
+  let bind = node_args(s)[0]
+  let target_e = node_args(s)[1]
+  let clauses = node_args(s)[2]
+  let by_ref = node_tag(bind) == "ForBindRef"
+  let bname = node_args(bind)[0]
+  let sv = by_ref ? emit_addr(target_e) : emit_expr(target_e, nil)
+  let st = sv.ty
+  let bp = ensure_addr(sv)
+  let is_any = st.kind == "any"
+  let tag_r = nil
+  let tag_pir = "i32"
+  if is_any {
+    tag_pir = ptr_pir()
+    tag_r = emit_load_scalar(emit_ptr_add_c(bp, ptr_bytes()), ty_typeid(), 0)
+  } else {
+    tag_r = emit_load_scalar(emit_ptr_add_c(bp, st.tag_off), ty_i32(), 0)
+  }
+  let clbls = []
+  let def_idx = -1
+  for i, cl in clauses {
+    push(clbls, fresh(".ts_c"))
+    if len(node_args(cl)[0]) == 0 { def_idx = i }
+  }
+  let le = fresh(".ts_e")
+  let def_lbl = def_idx >= 0 ? clbls[def_idx] : le
+  for i, cl in clauses {
+    for ta in node_args(cl)[0] {
+      let vt = resolve_type(ta, ctx.tenv, nil)
+      let want = is_any ? get_typeid(vt) : union_variant_tag(st, vt)
+      let eq = fresh("%t")
+      let ln = fresh(".ts_n")
+      pir {
+        $(eq) = cmp_eq.$(tag_pir) $(tag_r), $(want)
+        br $(eq), $(clbls[i]), $(ln)
+      }
+      label(ln)
+    }
+  }
+  fallthrough(def_lbl)
+
+  for i, cl in clauses {
+    label(clbls[i])
+    let tys = node_args(cl)[0]
+    scope {
+      if len(tys) == 1 && bname != "_" {
+        let vt = resolve_type(tys[0], ctx.tenv, nil)
+        let pay_p = is_any ? emit_load_scalar(bp, ty_ptr(nil), 0) : bp
+        if by_ref {
+          let rslot = alloca_bytes(ptr_bytes(), ptr_bytes())
+          emit_store_scalar(pay_p, rslot, ty_ptr(vt), 0)
+          vars[bname] = { slot: rslot, ty: vt, is_ref: true }
+        } else {
+          let slot = alloca_bytes(vt.size, vt.align)
+          emit_copy_mem(slot, pay_p, vt.size, vt.align)
+          vars[bname] = { slot: slot, ty: vt, is_ref: false }
+        }
+      }
+      emit_stmt_list(node_args(cl)[1])
+    }
+    fallthrough(le)
+  }
+  label(le)
+}
+
+func emit_proc(desc) -> {
+  if is_nil(desc.body) { return nil }
+  if has(g_emitted_procs, desc.sym) { return nil }
+  g_emitted_procs[desc.sym] = true
+
+  let sp = proc_sig_parts(desc.params, desc.ret, desc.ret_list, desc.is_c, desc.c_vararg)
+  let pdecls = []
+  let ret_ptr = nil
+  if sp.ret_is_retbuf {
+    ret_ptr = "%retbuf"
+    push(pdecls, "%retbuf: retbuf($(desc.ret.pir))")
+  } else if sp.ret_is_sret {
+    ret_ptr = "%sret"
+    push(pdecls, "%sret: ptr")
+  }
+  let pbinds = []
+  for i, p in desc.params {
+    if p.c_vararg {
+      push(pdecls, "...")
+    } else if p.by_ptr {
+      let pn = "%p_$(i)"
+      push(pdecls, "$(pn): ptr")
+      push(pbinds, { p: p, reg: pn, is_ptr: true })
+    } else if p.ty.size > 0 {
+      let pn = "%p_$(i)"
+      if is_scalar_ty(p.ty) {
+        let s = p.ty.pir
+        if desc.is_c && (s == "i8" || s == "i16") { s = s + (p.ty.signed ? " signext" : " zeroext") }
+        push(pdecls, "$(pn): $(s)")
+        push(pbinds, { p: p, reg: pn, is_ptr: false })
+      } else {
+        ensure_pir_type(p.ty)
+        push(pdecls, "$(pn): byval($(p.ty.pir))")
+        push(pbinds, { p: p, reg: pn, is_ptr: true })
+      }
+    }
+  }
+  let link = desc.is_export ? "export " : ""
+  let pjoin = join(pdecls, ", ")
+  let hdr = "$(link)func $(desc.sym)($(pjoin)) -> $(sp.rstr) cc \"c\""
+  pir_func(hdr) {
+    scope {
+      for b in pbinds {
+        if b.is_ptr {
+          vars[b.p.name] = { slot: b.reg, ty: b.p.ty, is_ref: false }
+        } else {
+          let slot = alloca_bytes(b.p.ty.size, b.p.ty.align)
+          emit_store_scalar(b.reg, slot, b.p.ty, 0)
+          vars[b.p.name] = { slot: slot, ty: b.p.ty, is_ref: false }
+        }
+      }
+      let ret_slots = []
+      for rl in desc.ret_list {
+        let rs = alloca_bytes(rl.ty.size > 0 ? rl.ty.size : 1, rl.ty.align)
+        emit_zero_mem(rs, rl.ty.size, rl.ty.align)
+        push(ret_slots, rs)
+        if rl.name != "_" {
+          vars[rl.name] = { slot: rs, ty: rl.ty, is_ref: false }
+        }
+      }
+      let saved_ctx = nil
+      if !desc.is_c {
+        saved_ctx = alloca_bytes(64, 8)
+        let gctx = fresh("%t")
+        pir { $(gctx) = addr @__odin_context }
+        emit_copy_mem(saved_ctx, gctx, 64, 8)
+      }
+      with ctx(ret_ty: desc.ret, ret_list: desc.ret_list, ret_slots: ret_slots,
+               ret_is_retbuf: sp.ret_is_retbuf, ret_is_sret: sp.ret_is_sret, ret_ptr: ret_ptr,
+               saved_ctx: saved_ctx,
+               defers: [], breaks: [], depth: 0, tenv: desc.tenv, next_label: nil, ft_lbl: nil, ft_depth: 0) {
+        emit_stmt_list(node_args(desc.body)[0])
+        if !is_terminated() {
+          emit_defers_down(0)
+          emit_return_from_slots()
+        }
+      }
+    }
+  }
+}
+
+// =========================================================================
+// Top-Level Declaration Collection & Whole-Module Pipeline
+// =========================================================================
+
+func is_poly_proc_ast(ast) -> {
+  for pg in node_args(ast)[1] {
+    for nm in node_args(pg)[1] {
+      if node_tag(nm) == "PolyName" { return true }
+    }
+    let ta = node_args(pg)[3]
+    if node_tag(ta) == "TyPoly" { return true }
+    if node_tag(ta) == "TyInst" {
+      for ia in node_args(ta)[1] { if node_tag(ia) == "TyPoly" { return true } }
+    }
+  }
+  false
+}
+
+func collect_type_and_const_decls(decls) -> {
+  // Pass 1a: enums & constants & polymorphic templates
+  for td in decls {
+    if node_tag(td) == "TopDecl" {
+      let d = node_args(td)[1]
+      if node_tag(d) == "ConstDecl" {
+        let nm = node_args(d)[0][0]
+        let rhs = node_args(d)[1]
+        let rtag = node_tag(rhs)
+        if rtag == "TyEnum" {
+          let bname = node_args(rhs)[0]
+          let base = is_nil(bname) ? ty_int() : resolve_type(TyNamed(bname), {}, nil)
+          let items = {}
+          let list = []
+          let cur = 0
+          for it in node_args(rhs)[1] {
+            let inm = node_args(it)[0]
+            let iv = node_args(it)[1]
+            if !is_nil(iv) { cur = eval_const_int(iv) }
+            items[inm] = cur
+            push(list, cur)
+            cur += 1
+          }
+          let ety = { kind: "enum", pir: base.pir, size: base.size, align: base.align, signed: base.signed, base: base, name: nm, key: nm }
+          enums[nm] = { ty: ety, items: items, list: list }
+          types[nm] = ety
+        } else if rtag == "TyStruct" && !is_nil(node_args(rhs)[0]) {
+          poly_types[nm] = rhs
+        } else if rtag == "ProcLit" && is_poly_proc_ast(rhs) {
+          poly_funcs[nm] = { name: nm, ast: rhs }
+        } else if rtag == "IntLit" || rtag == "ConfigExpr" || rtag == "BinOp" || rtag == "UnOp" || rtag == "CharLit" {
+          consts[nm] = { ty: ty_int(), val: eval_const_int(rhs) }
+        }
+      }
+    }
+  }
+  // Pass 1b: concrete structs, unions, bit_sets, bit_fields, aliases
+  for td in decls {
+    if node_tag(td) == "TopDecl" {
+      let d = node_args(td)[1]
+      if node_tag(d) == "ConstDecl" {
+        let nm = node_args(d)[0][0]
+        let rhs = node_args(d)[1]
+        let rtag = node_tag(rhs)
+        if rtag == "TyStruct" && is_nil(node_args(rhs)[0]) {
+          types[nm] = resolve_type(rhs, {}, nm)
+        } else if rtag == "TyUnion" || rtag == "TyBitSet" || rtag == "TyBitField" || rtag == "TyDistinct" || rtag == "TyNamed" || rtag == "TyArr" || rtag == "TyPtr" || rtag == "TySlice" {
+          types[nm] = resolve_type(rhs, {}, nm)
+        }
+      }
+    }
+  }
+}
+
+func collect_proc_and_global_decls(decls) -> {
+  for td in decls {
+    let ttag = node_tag(td)
+    if ttag == "ForeignBlockWrap" {
+      let attrs = node_args(td)[0]
+      let fb = node_args(td)[1]
+      let def_c = false
+      for ag in attrs {
+        for ai in node_args(ag)[0] {
+          if node_args(ai)[0] == "default_calling_convention" { def_c = true }
+        }
+      }
+      for fi in node_args(fb)[1] {
+        if node_tag(fi) == "ForeignProc" {
+          let nm = node_args(fi)[1]
+          let cc = node_args(fi)[2]
+          let pinfo = resolve_params(node_args(fi)[3], {})
+          let rinfo = resolve_ret(node_args(fi)[4], {})
+          let is_c = def_c || (!is_nil(cc) && (cc == "\"c\"" || cc == "\"cdecl\""))
+          let sym = "@$(nm)"
+          let sp = proc_sig_parts(pinfo.params, rinfo.ret, rinfo.list, is_c, pinfo.c_vararg)
+          let desc = { name: nm, sym: sym, params: pinfo.params, ret: rinfo.ret, ret_list: rinfo.list,
+                       is_c: is_c, c_vararg: pinfo.c_vararg, diverge: rinfo.diverge, body: nil, tenv: {}, is_export: false }
+          funcs[nm] = desc
+          if nm != "exit" && nm != "calloc" && nm != "realloc" && nm != "free" && nm != "memcmp" && nm != "strlen" {
+            pir_decl_once("ext:$(sym)") {
+              extern func $(sym)$(sp.sig_text)
+            }
+          }
+        }
+      }
+    }
+    if ttag == "TopDecl" {
+      let attrs = node_args(td)[0]
+      let d = node_args(td)[1]
+      let is_init = false
+      let is_fini = false
+      let is_tls  = false
+      let is_exp  = false
+      for ag in attrs {
+        for ai in node_args(ag)[0] {
+          let an = node_args(ai)[0]
+          if an == "init"         { is_init = true }
+          if an == "fini"         { is_fini = true }
+          if an == "thread_local" { is_tls  = true }
+          if an == "export"       { is_exp  = true }
+        }
+      }
+      if node_tag(d) == "ConstDecl" {
+        let nm = node_args(d)[0][0]
+        let rhs = node_args(d)[1]
+        if node_tag(rhs) == "ProcLit" && !is_poly_proc_ast(rhs) {
+          let cc = node_args(rhs)[0]
+          let is_c = !is_nil(cc) && (cc == "\"c\"" || cc == "\"cdecl\"")
+          let pinfo = resolve_params(node_args(rhs)[1], {})
+          let rinfo = resolve_ret(node_args(rhs)[2], {})
+          let sym = nm == "main" ? "@__odin_user_main" : "@$(nm)"
+          let desc = { name: nm, sym: sym, params: pinfo.params, ret: rinfo.ret, ret_list: rinfo.list,
+                       is_c: is_c, c_vararg: pinfo.c_vararg, diverge: rinfo.diverge, body: node_args(rhs)[3], tenv: {}, is_export: is_exp }
+          funcs[nm] = desc
+          if is_init { push(g_init_procs, desc) }
+          if is_fini { push(g_fini_procs, desc) }
+        }
+      } else if node_tag(d) == "VarDecl" {
+        let names = node_args(d)[0]
+        let ty_ast = node_args(d)[1]
+        let vals = node_args(d)[2]
+        let dt = is_nil(ty_ast) ? ty_int() : resolve_type(ty_ast, {}, nil)
+        for i, nm in names {
+          let sym = "@__odg_$(nm)"
+          let init_e = (!is_nil(vals) && i < len(vals)) ? vals[i] : nil
+          if is_tls {
+            if is_scalar_ty(dt) {
+              let z = dt.pir == "ptr" ? "null" : (dt.kind == "float" ? "0.0" : "0")
+              pir_decl_once("g:$(sym)") { $(sym) = tls $(dt.pir) = $(z), align $(dt.align) }
+            } else {
+              pir_decl_once("g:$(sym)") { $(sym) = tls [$(dt.size) x i8] = zeroinit, align $(dt.align) }
+            }
+          } else if is_nil(init_e) {
+            pir_decl_once("g:$(sym)") { $(sym) = global [$(dt.size > 0 ? dt.size : 1) x i8] = zeroinit, align $(dt.align) }
+          } else if is_scalar_ty(dt) && (node_tag(init_e) == "IntLit" || node_tag(init_e) == "UnOp") {
+            let iv = eval_const_int(init_e)
+            pir_decl_once("g:$(sym)") { $(sym) = global $(dt.pir) = $(iv), align $(dt.align) }
+          } else {
+            pir_decl_once("g:$(sym)") { $(sym) = global [$(dt.size > 0 ? dt.size : 1) x i8] = zeroinit, align $(dt.align) }
+            push(g_dyn_globals, { sym: sym, ty: dt, expr: init_e })
+          }
+          globals[nm] = { sym: sym, ty: dt }
+        }
+      }
+    }
+  }
+}
+
+rule compile_all Program(pkg, decls) -> {
+  pir_module {
+    target "$(target_triple())"
+  }
+  emit_libc_externs()
+
+  // Merge declarations across all input files (supports multi-file Odin packages!)
+  let all_decls = []
+  for d in decls { push(all_decls, d) }
+  let files = input_files()
+  let primary = source_file()
+  for fp in files {
+    if fp != primary {
+      let extra_ast = parse_file(fp)
+      for d in node_args(extra_ast)[1] { push(all_decls, d) }
+    }
+  }
+
+  collect_type_and_const_decls(all_decls)
+  collect_proc_and_global_decls(all_decls)
+
+  // Emit all user procedures + drain dynamically queued polymorphic/anonymous procs
+  for nm, desc in funcs {
+    if !is_nil(desc.body) { emit_proc(desc) }
+  }
+  let qi = 0
+  while qi < len(g_pending_procs) {
+    emit_proc(g_pending_procs[qi])
+    qi += 1
+  }
+
+  // Emit runtime startup (dynamic global initializers + @(init) procs)
+  pir_func("func @__odin_boot_init() -> void cc \"c\"") {
+    with ctx(ret_ty: ty_void(), ret_list: [], ret_slots: [], ret_is_retbuf: false, ret_is_sret: false, ret_ptr: nil,
+             defers: [], breaks: [], depth: 0, tenv: {}, next_label: nil, ft_lbl: nil, ft_depth: 0) {
+      for dg in g_dyn_globals {
+        let gp = fresh("%t")
+        pir { $(gp) = addr $(dg.sym) }
+        store_val_to_addr(emit_expr(dg.expr, dg.ty), gp, dg.ty, 0)
+      }
+      for iproc in g_init_procs {
+        pir { call $(iproc.sym)() }
+      }
+      pir { ret }
+    }
+  }
+
+  // Emit runtime cleanup (@(fini) procs in reverse order)
+  pir_func("func @__odin_boot_fini() -> void cc \"c\"") {
+    let fi = len(g_fini_procs) - 1
+    while fi >= 0 {
+      let fp = g_fini_procs[fi]
+      pir { call $(fp.sym)() }
+      fi -= 1
+    }
+    pir { ret }
+  }
+
+  // Emit C entry point wrapping Odin `main`
+  if has(funcs, "main") {
+    pir_func("export func @main() -> i32 cc \"c\"") {
+      pir {
+        call @__odin_boot_init()
+        call @__odin_user_main()
+        call @__odin_boot_fini()
+        ret 0
+      }
+    }
+  }
+}

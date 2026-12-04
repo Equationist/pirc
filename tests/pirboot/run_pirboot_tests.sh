@@ -698,6 +698,80 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+echo "[pirboot] 14. Odin bootstrap: boot/odin.pbl against all 14 tests/odin/*.odin + multi-file pkg (-O0 and -O2)..."
+for f in "$ROOT"/tests/odin/[0-9][0-9]_*.odin; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .odin)"
+    pir="$TMP_DIR/odin_${name}.pir"
+    o0="$TMP_DIR/odin_${name}_o0.o"
+    b0="$TMP_DIR/odin_${name}_o0"
+    o2="$TMP_DIR/odin_${name}_o2.o"
+    b2="$TMP_DIR/odin_${name}_o2"
+    err="$TMP_DIR/odin_${name}.err"
+    extra_defs=""
+    if [ "$name" = "11_generics_when_config" ]; then
+        extra_defs="-DMAGIC_NUM=42"
+    fi
+
+    if "$PIRBOOT" $extra_defs "$ROOT/boot/odin.pbl" "$f" -o "$pir" 2>"$err" \
+       && "$PIRC" --verify-hir "$pir" 2>>"$err" \
+       && "$PIRC" -O0 -c "$pir" -o "$o0" 2>>"$err" \
+       && cc "$o0" -lm -o "$b0" 2>>"$err" \
+       && "$b0" 2>>"$err" \
+       && "$PIRC" -O2 -c "$pir" -o "$o2" 2>>"$err" \
+       && cc "$o2" -lm -o "$b2" 2>>"$err" \
+       && "$b2" 2>>"$err"; then
+        echo "  PASS [odin/$name]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [odin/$name]:"
+        cat "$err"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
+# Multi-file package test for boot/odin.pbl
+ODIN_MF_PIR="$TMP_DIR/odin_15_multi.pir"
+ODIN_MF_O0="$TMP_DIR/odin_15_multi_o0.o"
+ODIN_MF_B0="$TMP_DIR/odin_15_multi_o0"
+ODIN_MF_O2="$TMP_DIR/odin_15_multi_o2.o"
+ODIN_MF_B2="$TMP_DIR/odin_15_multi_o2"
+ODIN_MF_ERR="$TMP_DIR/odin_15_multi.err"
+if "$PIRBOOT" "$ROOT/boot/odin.pbl" \
+       "$ROOT/tests/odin/15_multi_file_pkg/main.odin" \
+       "$ROOT/tests/odin/15_multi_file_pkg/helper.odin" \
+       -o "$ODIN_MF_PIR" 2>"$ODIN_MF_ERR" \
+   && "$PIRC" --verify-hir "$ODIN_MF_PIR" 2>>"$ODIN_MF_ERR" \
+   && "$PIRC" -O0 -c "$ODIN_MF_PIR" -o "$ODIN_MF_O0" 2>>"$ODIN_MF_ERR" \
+   && cc "$ODIN_MF_O0" -lm -o "$ODIN_MF_B0" 2>>"$ODIN_MF_ERR" \
+   && "$ODIN_MF_B0" 2>>"$ODIN_MF_ERR" \
+   && "$PIRC" -O2 -c "$ODIN_MF_PIR" -o "$ODIN_MF_O2" 2>>"$ODIN_MF_ERR" \
+   && cc "$ODIN_MF_O2" -lm -o "$ODIN_MF_B2" 2>>"$ODIN_MF_ERR" \
+   && "$ODIN_MF_B2" 2>>"$ODIN_MF_ERR"; then
+    echo "  PASS [odin/15_multi_file_pkg]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [odin/15_multi_file_pkg]:"
+    cat "$ODIN_MF_ERR"
+    FAIL=$((FAIL + 1))
+fi
+
+# Cross-target check for boot/odin.pbl (RISC-V 64)
+ODIN_RV_PIR="$TMP_DIR/odin_rv64.pir"
+ODIN_RV_ASM="$TMP_DIR/odin_rv64.s"
+ODIN_RV_ERR="$TMP_DIR/odin_rv64.err"
+if "$PIRBOOT" "$ROOT/boot/odin.pbl" --target=riscv64-unknown-linux-gnu "$ROOT/tests/odin/01_arith_and_bits.odin" -o "$ODIN_RV_PIR" 2>"$ODIN_RV_ERR" \
+   && "$PIRC" --verify-hir "$ODIN_RV_PIR" 2>>"$ODIN_RV_ERR" \
+   && "$PIRC" --target=riscv64-unknown-linux-gnu -O2 -S "$ODIN_RV_PIR" -o "$ODIN_RV_ASM" 2>>"$ODIN_RV_ERR" \
+   && [ -s "$ODIN_RV_ASM" ]; then
+    echo "  PASS [odin/riscv64-unknown-linux-gnu -S]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [odin/riscv64-unknown-linux-gnu -S]:"
+    cat "$ODIN_RV_ERR"
+    FAIL=$((FAIL + 1))
+fi
+
 echo "[pirboot] Summary: $PASS passed, $FAIL failed"
 if [ "$FAIL" -ne 0 ]; then
     exit 1
