@@ -383,6 +383,250 @@ if [ -d "$C3_EX_DIR" ]; then
     fi
 fi
 
+ADA_RT="$ROOT/tests/pirboot/ada_boot_rt.c"
+PIR_OS="$ROOT/runtime/pir_os_posix.c"
+ADA_RT_OBJ="$TMP_DIR/ada_boot_rt.o"
+PIR_OS_OBJ="$TMP_DIR/pir_os_posix.o"
+cc -std=c99 -Wall -Wextra -Werror -O2 -c "$ADA_RT" -o "$ADA_RT_OBJ"
+cc -std=c99 -O2 -c "$PIR_OS" -o "$PIR_OS_OBJ"
+
+echo "[pirboot] 10. Ada 83 & Ada 95 direct tests: boot/ada.pbl (-O0 and -O2)..."
+for f in \
+    "$ROOT"/tests/ada83/01_checked_arith_and_exceptions.ada \
+    "$ROOT"/tests/ada83/02_nested_subprograms_static_link.ada \
+    "$ROOT"/tests/ada83/03_arrays_slices_and_bounds.ada \
+    "$ROOT"/tests/ada83/04_records_variants_and_access.ada \
+    "$ROOT"/tests/ada83/05_generics_and_control_flow.ada \
+    "$ROOT"/tests/ada83/06_use_math.ada \
+    "$ROOT"/tests/ada83/07_strings_and_fixed.ada \
+    "$ROOT"/tests/ada95/01_scalars_modular_decimal.ada \
+    "$ROOT"/tests/ada95/02_arrays_slices_strings.ada \
+    "$ROOT"/tests/ada95/03_records_variants_discrims.ada; do
+    [ -f "$f" ] || continue
+    suite="$(basename "$(dirname "$f")")"
+    name="$(basename "$f" .ada)"
+    pir="$TMP_DIR/${suite}_${name}.pir"
+    o0="$TMP_DIR/${suite}_${name}_o0.o"
+    b0="$TMP_DIR/${suite}_${name}_o0"
+    o2="$TMP_DIR/${suite}_${name}_o2.o"
+    b2="$TMP_DIR/${suite}_${name}_o2"
+    out0="$TMP_DIR/${suite}_${name}_o0.out"
+    out2="$TMP_DIR/${suite}_${name}_o2.out"
+    err="$TMP_DIR/${suite}_${name}.err"
+    if "$PIRBOOT" "$ROOT/boot/ada.pbl" -I "$(dirname "$f")" "$f" -o "$pir" 2>"$err" \
+       && "$PIRC" --verify-hir "$pir" 2>>"$err" \
+       && "$PIRC" -O0 -c "$pir" -o "$o0" 2>>"$err" \
+       && cc "$o0" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$b0" 2>>"$err" \
+       && "$b0" >"$out0" 2>>"$err" \
+       && "$PIRC" -O2 -c "$pir" -o "$o2" 2>>"$err" \
+       && cc "$o2" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$b2" 2>>"$err" \
+       && "$b2" >"$out2" 2>>"$err" \
+       && cmp -s "$out0" "$out2"; then
+        echo "  PASS [${suite}/${name}]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [${suite}/${name}]:"
+        cat "$err"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
+BOOT_PB="$ROOT/build/pirboot"
+[ -x "$BOOT_PB" ] || BOOT_PB="$PIRBOOT"
+BOOT_PC="$ROOT/build/pirc"
+[ -x "$BOOT_PC" ] || BOOT_PC="$PIRC"
+HOST_ARCH="$(uname -m)"
+HOST_OS="$(uname -s)"
+HOST_TARGET="aarch64-apple-darwin"
+if [ "$HOST_OS" = "Linux" ]; then
+    if [ "$HOST_ARCH" = "x86_64" ]; then HOST_TARGET="x86_64-unknown-linux-gnu"
+    else HOST_TARGET="aarch64-unknown-linux-gnu"; fi
+elif [ "$HOST_ARCH" = "x86_64" ]; then
+    HOST_TARGET="x86_64-apple-darwin"
+fi
+
+ADA83_SRC="$ROOT/frontends/ada83-pir/src"
+DIANA_SRC="$ROOT/frontends/diana/source"
+if [ -f "$ADA83_SRC/diana2pir.adb" ] && [ -d "$DIANA_SRC" ]; then
+    echo "[pirboot] 11. Ada 83 compiler bootstrap (diana2pir + ada83_bind via boot/ada.pbl)..."
+    err="$TMP_DIR/ada83_boot.err"
+    d2p_pir="$TMP_DIR/diana2pir_s1.pir"
+    d2p_o="$TMP_DIR/diana2pir_s1.o"
+    d2p_bin="$TMP_DIR/diana2pir_s1"
+    b83_pir="$TMP_DIR/ada83_bind_s1.pir"
+    b83_o="$TMP_DIR/ada83_bind_s1.o"
+    b83_bin="$TMP_DIR/ada83_bind_s1"
+    if "$BOOT_PB" "$ROOT/boot/ada.pbl" -I "$ADA83_SRC" -I "$DIANA_SRC" \
+           "$ADA83_SRC/diana2pir.adb" -o "$d2p_pir" 2>"$err" \
+       && "$BOOT_PC" --verify-hir "$d2p_pir" 2>>"$err" \
+       && "$BOOT_PC" -O0 -c "$d2p_pir" -o "$d2p_o" 2>>"$err" \
+       && cc "$d2p_o" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$d2p_bin" 2>>"$err" \
+       && "$BOOT_PB" "$ROOT/boot/ada.pbl" -I "$ADA83_SRC" -I "$DIANA_SRC" \
+           "$ADA83_SRC/ada83_bind.adb" -o "$b83_pir" 2>>"$err" \
+       && "$BOOT_PC" --verify-hir "$b83_pir" 2>>"$err" \
+       && "$BOOT_PC" -O0 -c "$b83_pir" -o "$b83_o" 2>>"$err" \
+       && cc "$b83_o" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$b83_bin" 2>>"$err"; then
+        a83_ok=1
+        a83_n=0
+        if [ -x "$ROOT/frontends/ada83-pir/ada83-pir" ] && [ -x "$ROOT/frontends/ada83-pir/bin/diana2pir" ]; then
+            for tf in \
+                "$ROOT"/tests/ada83/01_checked_arith_and_exceptions.ada \
+                "$ROOT"/tests/ada83/02_nested_subprograms_static_link.ada \
+                "$ROOT"/tests/ada83/03_arrays_slices_and_bounds.ada \
+                "$ROOT"/tests/ada83/04_records_variants_and_access.ada \
+                "$ROOT"/tests/ada83/05_generics_and_control_flow.ada \
+                "$ROOT"/tests/ada83/07_strings_and_fixed.ada \
+                "$ROOT"/tests/ada83/08_non_c_semantics_stress.ada \
+                "$ROOT"/tests/ada83/09_returned_arrays_and_lifetimes.ada; do
+                [ -f "$tf" ] || continue
+                tb="$(basename "$tf" .ada)"
+                if "$ROOT/frontends/ada83-pir/ada83-pir" --emit-pir "$tf" -o "$TMP_DIR/a83_ref_${tb}.pir" 2>>"$err" \
+                   && DIANA2PIR="$d2p_bin" ADA83_BIND="$b83_bin" \
+                      "$ROOT/frontends/ada83-pir/ada83-pir" --emit-pir "$tf" -o "$TMP_DIR/a83_s1_${tb}.pir" 2>>"$err" \
+                   && cmp -s "$TMP_DIR/a83_ref_${tb}.pir" "$TMP_DIR/a83_s1_${tb}.pir"; then
+                    a83_n=$((a83_n + 1))
+                else
+                    echo "  FAIL [ada83/bootstrap $tb]: PIR mismatch"
+                    a83_ok=0
+                fi
+            done
+            # Multi-unit compile + bind via bootstrapped diana2pir + ada83_bind
+            a83_lib="$TMP_DIR/a83_multi_lib"
+            mkdir -p "$a83_lib"
+            if DIANA2PIR="$d2p_bin" ADA83_BIND="$b83_bin" \
+                   "$ROOT/frontends/ada83-pir/ada83-pir" --lib "$a83_lib" -c "$ROOT/tests/ada83/math_pkg.ads" 2>>"$err" \
+               && DIANA2PIR="$d2p_bin" ADA83_BIND="$b83_bin" \
+                   "$ROOT/frontends/ada83-pir/ada83-pir" --lib "$a83_lib" -c "$ROOT/tests/ada83/math_pkg.adb" 2>>"$err" \
+               && DIANA2PIR="$d2p_bin" ADA83_BIND="$b83_bin" \
+                   "$ROOT/frontends/ada83-pir/ada83-pir" --lib "$a83_lib" -c "$ROOT/tests/ada83/06_use_math.ada" 2>>"$err" \
+               && DIANA2PIR="$d2p_bin" ADA83_BIND="$b83_bin" \
+                   "$ROOT/frontends/ada83-pir/ada83-pir" --lib "$a83_lib" --bind USE_MATH -o "$TMP_DIR/a83_use_math" 2>>"$err" \
+               && "$TMP_DIR/a83_use_math" | grep -q "doti=56"; then
+                a83_n=$((a83_n + 1))
+            else
+                echo "  FAIL [ada83/bootstrap multi-unit USE_MATH]"
+                a83_ok=0
+            fi
+        fi
+        if [ "$a83_ok" -eq 1 ]; then
+            echo "  PASS [ada83/bootstrap diana2pir + ada83_bind ($(wc -l < "$d2p_pir" | tr -d ' ') PIR lines, ${a83_n} bit-identical/multi-unit checks)]"
+            PASS=$((PASS + 1))
+        else
+            cat "$err" | tail -n 30
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        echo "  FAIL [ada83/bootstrap build]:"
+        cat "$err" | tail -n 30
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
+ADA95_SRC="$ROOT/frontends/ada95-pir/src"
+if [ -f "$ADA95_SRC/tools/ada95c.adb" ] && [ -f "$ADA95_SRC/tools/ada95_bind.adb" ]; then
+    echo "[pirboot] 12. Ada 95 compiler bootstrap (ada95c + ada95_bind via boot/ada.pbl)..."
+    err="$TMP_DIR/ada95_boot.err"
+    a95_pir="$TMP_DIR/ada95c_s1.pir"
+    a95_o="$TMP_DIR/ada95c_s1.o"
+    a95_bin="$TMP_DIR/ada95c_s1"
+    b95_pir="$TMP_DIR/ada95_bind_s1.pir"
+    b95_o="$TMP_DIR/ada95_bind_s1.o"
+    b95_bin="$TMP_DIR/ada95_bind_s1"
+    A95_INC="-I $ADA95_SRC/asis -I $ADA95_SRC/frontend -I $ADA95_SRC/sem -I $ADA95_SRC/codegen -I $ADA95_SRC/support -I $ADA95_SRC/tools"
+    if "$BOOT_PB" "$ROOT/boot/ada.pbl" $A95_INC \
+           "$ADA95_SRC/tools/ada95c.adb" -o "$a95_pir" 2>"$err" \
+       && "$BOOT_PC" --verify-hir "$a95_pir" 2>>"$err" \
+       && "$BOOT_PC" -O0 -c "$a95_pir" -o "$a95_o" 2>>"$err" \
+       && cc "$a95_o" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$a95_bin" 2>>"$err" \
+       && "$BOOT_PB" "$ROOT/boot/ada.pbl" $A95_INC \
+           "$ADA95_SRC/tools/ada95_bind.adb" -o "$b95_pir" 2>>"$err" \
+       && "$BOOT_PC" --verify-hir "$b95_pir" 2>>"$err" \
+       && "$BOOT_PC" -O0 -c "$b95_pir" -o "$b95_o" 2>>"$err" \
+       && cc "$b95_o" "$ADA_RT_OBJ" "$PIR_RT_OBJ" "$PIR_OS_OBJ" -lm -o "$b95_bin" 2>>"$err"; then
+        a95_ok=1
+        a95_n=0
+        A95_RTL="$ROOT/frontends/ada95-pir/rtl"
+        A95_REF="$ROOT/frontends/ada95-pir/bin/ada95c"
+        A95_BREF="$ROOT/frontends/ada95-pir/bin/ada95_bind"
+        for tf in \
+            "$ROOT"/tests/ada95/01_scalars_modular_decimal.ada \
+            "$ROOT"/tests/ada95/02_arrays_slices_strings.ada \
+            "$ROOT"/tests/ada95/04_tagged_oop_dispatch.ada \
+            "$ROOT"/tests/ada95/08_generics_ada95.ada \
+            "$ROOT"/tests/ada95/09_protected_and_tasks.ada \
+            "$ROOT"/tests/ada95/14_rep_clauses_and_c_interop.ada \
+            "$ROOT"/tests/ada95/15_ch23_scalars_discrims_access.ada \
+            "$ROOT"/tests/ada95/16_ch4_exprs_aggs_attrs.ada \
+            "$ROOT"/tests/ada95/20_ch13_rep_stdlib_interop.ada \
+            "$ROOT"/tests/ada95/24_audit_a4_reg.ada; do
+            [ -f "$tf" ] || continue
+            tb="$(basename "$tf" .ada)"
+            if "$a95_bin" --target="$HOST_TARGET" --rtl="$A95_RTL" --main -o "$TMP_DIR/a95_s1_${tb}.pir" "$tf" 2>>"$err" \
+               && "$BOOT_PC" --verify-hir "$TMP_DIR/a95_s1_${tb}.pir" 2>>"$err"; then
+                if [ -x "$A95_REF" ]; then
+                    if "$A95_REF" --target="$HOST_TARGET" --rtl="$A95_RTL" --main -o "$TMP_DIR/a95_ref_${tb}.pir" "$tf" 2>>"$err" \
+                       && diff -q -B "$TMP_DIR/a95_ref_${tb}.pir" "$TMP_DIR/a95_s1_${tb}.pir" >/dev/null 2>&1; then
+                        a95_n=$((a95_n + 1))
+                    else
+                        echo "  FAIL [ada95/bootstrap $tb]: PIR mismatch vs GNAT"
+                        a95_ok=0
+                    fi
+                else
+                    a95_n=$((a95_n + 1))
+                fi
+            else
+                echo "  FAIL [ada95/bootstrap $tb]"
+                a95_ok=0
+            fi
+        done
+        # Multi-unit compile + bind via bootstrapped ada95c + ada95_bind
+        a95_lib="$TMP_DIR/a95_multi_lib"
+        a95_rlib="$TMP_DIR/a95_multi_rlib"
+        mkdir -p "$a95_lib" "$a95_rlib"
+        m95_ok=1
+        for mu in geometry.ads geometry.adb geometry-scaled.ads geometry-scaled.adb multi_child_main.adb; do
+            "$a95_bin" --target="$HOST_TARGET" --rtl="$A95_RTL" --lib="$a95_lib" \
+                --record-obj="$a95_lib/${mu}.o" -o "$a95_lib/${mu}.pir" "$ROOT/tests/ada95/multi/${mu}" 2>>"$err" \
+                || m95_ok=0
+            if [ -x "$A95_REF" ]; then
+                "$A95_REF" --target="$HOST_TARGET" --rtl="$A95_RTL" --lib="$a95_rlib" \
+                    --record-obj="$a95_rlib/${mu}.o" -o "$a95_rlib/${mu}.pir" "$ROOT/tests/ada95/multi/${mu}" 2>>"$err" \
+                    && diff -q -B "$a95_rlib/${mu}.pir" "$a95_lib/${mu}.pir" >/dev/null 2>&1 \
+                    || m95_ok=0
+            fi
+        done
+        if [ "$m95_ok" -eq 1 ] \
+           && "$b95_bin" --target="$HOST_TARGET" --lib="$a95_lib" --main=Multi_Child_Main --emit-pir="$a95_lib/bind.pir" 2>>"$err" \
+           && "$BOOT_PC" --verify-hir "$a95_lib/bind.pir" 2>>"$err"; then
+            if [ -x "$A95_BREF" ]; then
+                if "$A95_BREF" --target="$HOST_TARGET" --lib="$a95_rlib" --main=Multi_Child_Main --emit-pir="$a95_rlib/bind.pir" 2>>"$err" \
+                   && diff -q -B "$a95_rlib/bind.pir" "$a95_lib/bind.pir" >/dev/null 2>&1; then
+                    a95_n=$((a95_n + 1))
+                else
+                    echo "  FAIL [ada95/bootstrap multi-unit bind]: PIR mismatch vs GNAT"
+                    a95_ok=0
+                fi
+            else
+                a95_n=$((a95_n + 1))
+            fi
+        else
+            echo "  FAIL [ada95/bootstrap multi-unit]"
+            a95_ok=0
+        fi
+        if [ "$a95_ok" -eq 1 ]; then
+            echo "  PASS [ada95/bootstrap ada95c + ada95_bind ($(wc -l < "$a95_pir" | tr -d ' ') PIR lines, ${a95_n} identical/multi-unit checks)]"
+            PASS=$((PASS + 1))
+        else
+            cat "$err" | tail -n 30
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        echo "  FAIL [ada95/bootstrap build]:"
+        cat "$err" | tail -n 30
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
 echo "[pirboot] Summary: $PASS passed, $FAIL failed"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

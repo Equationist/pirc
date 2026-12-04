@@ -83,6 +83,7 @@ static void bitmap_add_escape(uint8_t bm[32], char esc) {
     case 'n': bitmap_set(bm, '\n'); break;
     case 'r': bitmap_set(bm, '\r'); break;
     case 't': bitmap_set(bm, '\t'); break;
+    case 'f': bitmap_set(bm, '\f'); break;
     default:  bitmap_set(bm, (unsigned char)esc); break;
     }
 }
@@ -791,7 +792,34 @@ bool boot_lex_source(const BootSpec *spec,
         }
         if (skipped) continue;
 
-        /* 4. Longest match across token regexes and auto-registered punctuation */
+        /* 4. Ada tick disambiguation: after IDENT, ')', or 'all', '\'' is an attribute/qual tick */
+        if (lex->ada_tick && *cur == '\'' && out->len > 0u) {
+            uint32_t ident_kind = 0u;
+            for (uint32_t i = 0u; i < lex->tokens.len; ++i) {
+                if (strcmp(lex->tokens.data[i].name, "IDENT") == 0) {
+                    ident_kind = lex->tokens.data[i].kind_id;
+                    break;
+                }
+            }
+            const SrcToken *prev = &out->tokens[out->len - 1u];
+            bool prefix_end = (ident_kind != 0u && prev->kind == ident_kind) ||
+                              (prev->kind == STOK_PUNCT && strcmp(prev->text, ")") == 0) ||
+                              (prev->kind == STOK_KW && eq_str(prev->text, strlen(prev->text), "all", true));
+            if (prefix_end) {
+                SrcToken tok;
+                tok.kind    = STOK_PUNCT;
+                tok.text    = "'";
+                tok.file_id = file_id;
+                tok.line    = line;
+                tok.col     = col;
+                ts_push(out, tok);
+                advance_pos(cur, 1u, &line, &col);
+                pos += 1u;
+                continue;
+            }
+        }
+
+        /* 5. Longest match across token regexes and auto-registered punctuation */
         size_t   best_len   = 0u;
         uint32_t best_kind  = 0u;
         bool     best_is_kw = false;

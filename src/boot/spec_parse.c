@@ -1320,6 +1320,10 @@ static void sp_parse_lexer_section(SpecParser *sp) {
             if (sp_eat_kw(sp, "true")) sp->spec->lex.case_insensitive = true;
             else if (sp_eat_kw(sp, "false")) sp->spec->lex.case_insensitive = false;
             else sp_error(sp, "expected true or false after case_insensitive");
+        } else if (sp_eat_kw(sp, "ada_tick")) {
+            if (sp_eat_kw(sp, "true")) sp->spec->lex.ada_tick = true;
+            else if (sp_eat_kw(sp, "false")) sp->spec->lex.ada_tick = false;
+            else sp_error(sp, "expected true or false after ada_tick");
         } else if (sp_eat_kw(sp, "skip")) {
             BootSkipRule sr;
             memset(&sr, 0, sizeof(sr));

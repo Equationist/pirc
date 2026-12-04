@@ -142,6 +142,7 @@ typedef struct {
 
 typedef struct {
     bool         case_insensitive;
+    bool         ada_tick;
     PIR_VEC(BootSkipRule) skips;
     PIR_VEC(BootTokRule)  tokens;
     PIR_VEC(const char *) keywords;
