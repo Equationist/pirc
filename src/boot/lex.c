@@ -105,6 +105,13 @@ static RxNode *rx_new(RxParser *rp, RxKind kind) {
 
 static RxNode *rx_parse_alt(RxParser *rp);
 
+static int rx_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 static unsigned char rx_parse_escape_char(const char **pp) {
     char c = **pp;
     if (c == '\0') return '\\';
@@ -113,7 +120,18 @@ static unsigned char rx_parse_escape_char(const char **pp) {
     case 'n': return '\n';
     case 'r': return '\r';
     case 't': return '\t';
+    case 'f': return '\f';
+    case 'v': return '\v';
     case '0': return '\0';
+    case 'x': {
+        int h1 = (**pp) ? rx_hex_val(**pp) : -1;
+        int h2 = (h1 >= 0 && (*pp)[1]) ? rx_hex_val((*pp)[1]) : -1;
+        if (h1 >= 0 && h2 >= 0) {
+            (*pp) += 2;
+            return (unsigned char)((h1 << 4) | h2);
+        }
+        return 'x';
+    }
     default:  return (unsigned char)c;
     }
 }
@@ -129,15 +147,12 @@ static RxNode *rx_parse_class(RxParser *rp) {
         first = false;
         if (*rp->p == '\\' && rp->p[1]) {
             rp->p++;
-            char esc = *rp->p++;
+            char esc = *rp->p;
             if (esc == 's' || esc == 'S' || esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W') {
+                rp->p++;
                 bitmap_add_escape(n->bitmap, esc);
             } else {
-                unsigned char c1;
-                if (esc == 'n') c1 = '\n';
-                else if (esc == 'r') c1 = '\r';
-                else if (esc == 't') c1 = '\t';
-                else c1 = (unsigned char)esc;
+                unsigned char c1 = rx_parse_escape_char(&rp->p);
                 if (rp->p[0] == '-' && rp->p[1] && rp->p[1] != ']') {
                     rp->p++;
                     unsigned char c2 = (*rp->p == '\\') ? (rp->p++, rx_parse_escape_char(&rp->p))
@@ -575,36 +590,105 @@ static bool is_keyword(const BootLexSpec *lex, const char *text, size_t len) {
     return false;
 }
 
-static bool tok_ctx_allows(const BootLexSpec *lex, const BootTokRule *tr,
-                           const SrcTokenStream *out) {
-    if (tr->ctx_kind == TOK_CTX_NONE) return true;
-    bool matched = false;
-    if (out->len > 0u) {
-        const SrcToken *prev = &out->tokens[out->len - 1u];
-        size_t plen = strlen(prev->text);
-        for (uint32_t i = 0u; i < tr->ctx_count; ++i) {
-            const BootTokCtxItem *it = &tr->ctx_items[i];
-            if (it->is_lit) {
-                if (prev->kind == STOK_PUNCT) {
-                    if (strcmp(prev->text, it->text) == 0) {
-                        matched = true;
-                        break;
-                    }
-                } else if (prev->kind == STOK_KW) {
-                    if (eq_str(prev->text, plen, it->text, lex->case_insensitive)) {
-                        matched = true;
-                        break;
-                    }
-                }
+static bool tok_ctx_list_matches(const BootLexSpec *lex,
+                                 const BootTokCtxItem *items, uint32_t count,
+                                 const SrcToken *prev, uint32_t cur_line) {
+    size_t plen = prev ? strlen(prev->text) : 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const BootTokCtxItem *it = &items[i];
+        switch (it->kind) {
+        case BCTX_SOF:
+            if (!prev) return true;
+            break;
+        case BCTX_NL:
+            if (!prev || prev->line < cur_line) return true;
+            break;
+        case BCTX_TOKEN:
+            if (prev && prev->kind == it->kind_id) return true;
+            break;
+        case BCTX_LIT:
+            if (!prev) break;
+            if (prev->kind == STOK_PUNCT) {
+                if (strcmp(prev->text, it->text) == 0) return true;
             } else {
-                if (prev->kind == it->kind_id) {
-                    matched = true;
-                    break;
-                }
+                /* Matches both reserved keywords (STOK_KW) and soft keywords (IDENT) */
+                if (eq_str(prev->text, plen, it->text, lex->case_insensitive)) return true;
             }
+            break;
         }
     }
-    return (tr->ctx_kind == TOK_CTX_AFTER) ? matched : !matched;
+    return false;
+}
+
+static bool tok_ctx_allows(const BootLexSpec *lex, const BootTokRule *tr,
+                           const SrcTokenStream *out, uint32_t cur_line,
+                           size_t pos, size_t prev_end_pos) {
+    const SrcToken *prev = (out->len > 0u) ? &out->tokens[out->len - 1u] : NULL;
+    if (tr->line_start && prev && prev->line == cur_line) return false;
+    if (tr->no_space && (!prev || prev_end_pos != pos)) return false;
+    if (tr->after_count > 0u &&
+        !tok_ctx_list_matches(lex, tr->after_items, tr->after_count, prev, cur_line)) {
+        return false;
+    }
+    if (tr->not_after_count > 0u &&
+        tok_ctx_list_matches(lex, tr->not_after_items, tr->not_after_count, prev, cur_line)) {
+        return false;
+    }
+    return true;
+}
+
+static bool at_line_start(const char *src, size_t pos) {
+    size_t i = pos;
+    while (i > 0u) {
+        char c = src[i - 1u];
+        if (c == '\n') return true;
+        if (c != ' ' && c != '\t' && c != '\r') return false;
+        i--;
+    }
+    return true;
+}
+
+/* Returns 1 if skipped (sets *out_len), 0 if did not match, -1 on unterminated comment */
+static int try_skip_rule(const BootSkipRule *sr, const char *cur, size_t rem, size_t *out_len) {
+    if (sr->kind == SKIP_REGEX) {
+        size_t m = rx_match_longest(sr->rx, cur, rem);
+        if (m > 0u) {
+            *out_len = m;
+            return 1;
+        }
+        return 0;
+    }
+    size_t olen = strlen(sr->open_str);
+    if (rem < olen || memcmp(cur, sr->open_str, olen) != 0) return 0;
+
+    const char *iopen = sr->inner_open_str ? sr->inner_open_str : sr->open_str;
+    size_t iolen = strlen(iopen);
+    size_t clen  = strlen(sr->close_str);
+    size_t off   = olen;
+    int depth    = 1;
+    while (off < rem && depth > 0) {
+        if (sr->quote_chars && strchr(sr->quote_chars, cur[off]) != NULL) {
+            char q = cur[off++];
+            while (off < rem && cur[off] != q) {
+                if (cur[off] == '\\' && off + 1u < rem) off += 2u;
+                else off++;
+            }
+            if (off < rem) off++;
+        } else if (sr->kind == SKIP_NESTED && rem - off >= iolen &&
+                   memcmp(cur + off, iopen, iolen) == 0) {
+            depth++;
+            off += iolen;
+        } else if (rem - off >= clen &&
+                   memcmp(cur + off, sr->close_str, clen) == 0) {
+            depth--;
+            off += clen;
+        } else {
+            off++;
+        }
+    }
+    if (depth > 0) return -1;
+    *out_len = off;
+    return 1;
 }
 
 bool boot_lex_source(const BootSpec *spec,
@@ -628,12 +712,14 @@ bool boot_lex_source(const BootSpec *spec,
 
     bool cond_active[64];
     bool cond_parent[64];
+    bool cond_taken[64];
     bool cond_else[64];
     uint32_t cond_depth = 0u;
     bool active = true;
 
     size_t total = strlen(src);
     size_t pos   = 0u;
+    size_t prev_end_pos = (size_t)-1;
     uint32_t line = 1u;
     uint32_t col  = 1u;
 
@@ -642,7 +728,9 @@ bool boot_lex_source(const BootSpec *spec,
         const char *cur = src + pos;
 
         /* 1. Conditional compilation directives (always scanned, even when inactive) */
-        if (d->enabled && d->prefix && starts_with_str(cur, rem, d->prefix, d->case_insensitive)) {
+        if (d->enabled && d->prefix &&
+            (!d->line_start || at_line_start(src, pos)) &&
+            starts_with_str(cur, rem, d->prefix, d->case_insensitive)) {
             size_t plen = strlen(d->prefix);
             size_t slen = (d->suffix && d->suffix[0]) ? strlen(d->suffix) : 1u;
             size_t end_off = plen;
@@ -685,6 +773,7 @@ bool boot_lex_source(const BootSpec *spec,
                 bool cond = active && (arg_len > 0u) && dir_def_has(&defs, body + arg_s, arg_len);
                 cond_parent[cond_depth] = active;
                 cond_active[cond_depth] = cond;
+                cond_taken[cond_depth]  = cond;
                 cond_else[cond_depth]   = false;
                 cond_depth++;
                 active = cond;
@@ -702,8 +791,27 @@ bool boot_lex_source(const BootSpec *spec,
                 bool cond = active && (arg_len > 0u) && !dir_def_has(&defs, body + arg_s, arg_len);
                 cond_parent[cond_depth] = active;
                 cond_active[cond_depth] = cond;
+                cond_taken[cond_depth]  = cond;
                 cond_else[cond_depth]   = false;
                 cond_depth++;
+                active = cond;
+                advance_pos(cur, consume, &line, &col);
+                pos += consume;
+                continue;
+            }
+            if (d->kw_elif && eq_str(body + cmd_s, cmd_len, d->kw_elif, d->case_insensitive)) {
+                if (cond_depth == 0u || cond_else[cond_depth - 1u]) {
+                    snprintf(err, err_cap, "%s:%u:%u: unexpected elif directive", filename, line, col);
+                    PIR_VEC_FREE(&defs.names);
+                    boot_token_stream_free(out);
+                    return false;
+                }
+                bool p_act = cond_parent[cond_depth - 1u];
+                bool taken = cond_taken[cond_depth - 1u];
+                bool cond  = p_act && !taken && (arg_len > 0u) &&
+                             dir_def_has(&defs, body + arg_s, arg_len);
+                if (cond) cond_taken[cond_depth - 1u] = true;
+                cond_active[cond_depth - 1u] = cond;
                 active = cond;
                 advance_pos(cur, consume, &line, &col);
                 pos += consume;
@@ -716,10 +824,11 @@ bool boot_lex_source(const BootSpec *spec,
                     boot_token_stream_free(out);
                     return false;
                 }
-                cond_else[cond_depth - 1u] = true;
+                cond_else[cond_depth - 1u]   = true;
                 bool p_act = cond_parent[cond_depth - 1u];
-                bool prev  = cond_active[cond_depth - 1u];
-                cond_active[cond_depth - 1u] = p_act && !prev;
+                bool taken = cond_taken[cond_depth - 1u];
+                cond_active[cond_depth - 1u] = p_act && !taken;
+                cond_taken[cond_depth - 1u]  = true;
                 active = cond_active[cond_depth - 1u];
                 advance_pos(cur, consume, &line, &col);
                 pos += consume;
@@ -760,90 +869,64 @@ bool boot_lex_source(const BootSpec *spec,
             continue;
         }
 
-        /* 2. If inside inactive conditional branch, advance 1 char */
+        /* 2. Skip rules (whitespace, line/block/nested comments — also skip comments in inactive branches) */
+        bool skipped = false;
+        for (uint32_t i = 0u; i < lex->skips.len; ++i) {
+            const BootSkipRule *sr = &lex->skips.data[i];
+            size_t slen = 0u;
+            int r = try_skip_rule(sr, cur, rem, &slen);
+            if (r < 0) {
+                snprintf(err, err_cap, "%s:%u:%u: unterminated comment '%s'",
+                         filename, line, col, sr->open_str);
+                PIR_VEC_FREE(&defs.names);
+                boot_token_stream_free(out);
+                return false;
+            }
+            if (r > 0) {
+                advance_pos(cur, slen, &line, &col);
+                pos += slen;
+                skipped = true;
+                break;
+            }
+        }
+        if (skipped) continue;
+
+        /* 3. If inside inactive conditional branch, advance 1 char */
         if (!active) {
             advance_pos(cur, 1u, &line, &col);
             pos++;
             continue;
         }
 
-        /* 3. Skip rules (whitespace, line/block/nested comments) */
-        bool skipped = false;
-        for (uint32_t i = 0u; i < lex->skips.len; ++i) {
-            const BootSkipRule *sr = &lex->skips.data[i];
-            if (sr->kind == SKIP_REGEX) {
-                size_t m = rx_match_longest(sr->rx, cur, rem);
-                if (m > 0u) {
-                    advance_pos(cur, m, &line, &col);
-                    pos += m;
-                    skipped = true;
-                    break;
-                }
-            } else {
-                size_t olen  = strlen(sr->open_str);
-                const char *iopen = sr->inner_open_str ? sr->inner_open_str : sr->open_str;
-                size_t iolen = strlen(iopen);
-                size_t clen  = strlen(sr->close_str);
-                if (rem >= olen && memcmp(cur, sr->open_str, olen) == 0) {
-                    size_t off = olen;
-                    int depth = 1;
-                    while (off < rem && depth > 0) {
-                        if (sr->kind == SKIP_NESTED && sr->inner_open_str &&
-                            strcmp(sr->inner_open_str, sr->open_str) != 0 && cur[off] == '"') {
-                            off++;
-                            while (off < rem && cur[off] != '"') {
-                                if (cur[off] == '\\' && off + 1u < rem) off += 2u;
-                                else off++;
-                            }
-                            if (off < rem) off++;
-                        } else if (sr->kind == SKIP_NESTED && rem - off >= iolen &&
-                            memcmp(cur + off, iopen, iolen) == 0) {
-                            depth++;
-                            off += iolen;
-                        } else if (rem - off >= clen &&
-                                   memcmp(cur + off, sr->close_str, clen) == 0) {
-                            depth--;
-                            off += clen;
-                        } else {
-                            off++;
-                        }
-                    }
-                    if (depth > 0) {
-                        snprintf(err, err_cap, "%s:%u:%u: unterminated comment '%s'",
-                                 filename, line, col, sr->open_str);
-                        PIR_VEC_FREE(&defs.names);
-                        boot_token_stream_free(out);
-                        return false;
-                    }
-                    advance_pos(cur, off, &line, &col);
-                    pos += off;
-                    skipped = true;
-                    break;
-                }
-            }
-        }
-        if (skipped) continue;
-
-        /* 4. Longest match across token regexes (honoring after/not_after) and punctuation */
+        /* 4. Longest match across token regexes (honoring context guards) and punctuation */
         size_t   best_len   = 0u;
         uint32_t best_kind  = 0u;
         bool     best_is_kw = false;
 
         for (uint32_t i = 0u; i < lex->tokens.len; ++i) {
-            if (!tok_ctx_allows(lex, &lex->tokens.data[i], out)) continue;
-            size_t m = rx_match_longest(lex->tokens.data[i].rx, cur, rem);
-            if (m > best_len) {
-                best_len  = m;
-                best_kind = lex->tokens.data[i].kind_id;
+            const BootTokRule *tr = &lex->tokens.data[i];
+            if (!tok_ctx_allows(lex, tr, out, line, pos, prev_end_pos)) continue;
+            size_t m = rx_match_longest(tr->rx, cur, rem);
+            if (m <= best_len) continue;
+            if (tr->followed_by &&
+                rx_match_longest(tr->followed_by, cur + m, rem - m) == 0u) {
+                continue;
             }
+            if (tr->not_followed_by &&
+                rx_match_longest(tr->not_followed_by, cur + m, rem - m) > 0u) {
+                continue;
+            }
+            best_len  = m;
+            best_kind = tr->kind_id;
         }
 
         for (uint32_t i = 0u; i < lex->puncts.len; ++i) {
-            const char *p = lex->puncts.data[i];
-            size_t plen   = strlen(p);
-            if (plen > best_len && plen <= rem && memcmp(cur, p, plen) == 0) {
+            size_t plen = lex->puncts.data[i].len;
+            if (plen <= best_len) break; /* sorted longest-first */
+            if (plen <= rem && memcmp(cur, lex->puncts.data[i].text, plen) == 0) {
                 best_len  = plen;
                 best_kind = STOK_PUNCT;
+                break;
             }
         }
 
@@ -871,6 +954,7 @@ bool boot_lex_source(const BootSpec *spec,
 
         advance_pos(cur, best_len, &line, &col);
         pos += best_len;
+        prev_end_pos = pos;
     }
 
     if (cond_depth > 0u) {

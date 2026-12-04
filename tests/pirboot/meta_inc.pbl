@@ -1,0 +1,7 @@
+// Included helper file for testing `include "..."` and top-level `var`
+var global_acc = 0
+
+func add_to_acc(n) -> {
+  global_acc += n
+  global_acc
+}

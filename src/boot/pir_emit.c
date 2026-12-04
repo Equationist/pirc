@@ -84,6 +84,77 @@ void boot_sb_appendf(BootStrBuf *sb, const char *fmt, ...) {
  * PIR Emitter
  * ========================================================================= */
 
+static uint64_t intern_hash_bytes(const char *bytes, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint8_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void intern_table_free(BootInternTable *t) {
+    free(t->entries);
+    free(t->buckets);
+    memset(t, 0, sizeof(*t));
+}
+
+static void intern_table_rehash(BootInternTable *t, uint32_t ncap) {
+    uint32_t *nb = (uint32_t *)calloc((size_t)ncap, sizeof(uint32_t));
+    if (!nb) abort();
+    uint32_t mask = ncap - 1u;
+    for (uint32_t i = 0u; i < t->len; ++i) {
+        uint32_t idx = (uint32_t)t->entries[i].hash & mask;
+        while (nb[idx] != 0u) idx = (idx + 1u) & mask;
+        nb[idx] = i + 1u;
+    }
+    free(t->buckets);
+    t->buckets    = nb;
+    t->bucket_cap = ncap;
+}
+
+static const char *intern_table_find(const BootInternTable *t, const char *bytes, size_t len, uint64_t hash) {
+    if (t->bucket_cap == 0u) return NULL;
+    uint32_t mask = t->bucket_cap - 1u;
+    uint32_t idx  = (uint32_t)hash & mask;
+    while (t->buckets[idx] != 0u) {
+        const BootInternEntry *e = &t->entries[t->buckets[idx] - 1u];
+        if (e->hash == hash && e->len == len && (len == 0u || memcmp(e->bytes, bytes, len) == 0)) {
+            return e->sym;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return NULL;
+}
+
+static void intern_table_insert(BootInternTable *t, PirArena *arena,
+                                const char *bytes, size_t len, uint64_t hash, const char *sym) {
+    if (t->len == t->cap) {
+        uint32_t ncap = (t->cap == 0u) ? 32u : t->cap * 2u;
+        BootInternEntry *ne = (BootInternEntry *)realloc(t->entries, (size_t)ncap * sizeof(BootInternEntry));
+        if (!ne) abort();
+        t->entries = ne;
+        t->cap     = ncap;
+    }
+    if (t->bucket_cap == 0u || t->len * 2u >= t->bucket_cap) {
+        intern_table_rehash(t, (t->bucket_cap == 0u) ? 64u : t->bucket_cap * 2u);
+    }
+    uint32_t eid = t->len++;
+    t->entries[eid].bytes = pir_arena_strndup(arena, bytes ? bytes : "", len);
+    t->entries[eid].len   = len;
+    t->entries[eid].sym   = sym;
+    t->entries[eid].hash  = hash;
+
+    uint32_t mask = t->bucket_cap - 1u;
+    uint32_t idx  = (uint32_t)hash & mask;
+    while (t->buckets[idx] != 0u) idx = (idx + 1u) & mask;
+    t->buckets[idx] = eid + 1u;
+}
+
+static PirFuncFrame *cur_func_frame(PirEmitter *em) {
+    return (em->func_stack.len > 0u) ? &em->func_stack.data[em->func_stack.len - 1u] : NULL;
+}
+
 void pir_emit_init(PirEmitter *em, PirArena *arena) {
     memset(em, 0, sizeof(*em));
     em->arena = arena;
@@ -91,8 +162,6 @@ void pir_emit_init(PirEmitter *em, PirArena *arena) {
     boot_sb_init(&em->module_buf);
     boot_sb_init(&em->data_buf);
     boot_sb_init(&em->funcs_buf);
-    boot_sb_init(&em->entry_allocas);
-    boot_sb_init(&em->func_body);
     pir_symset_init(&em->decl_once, 64u);
 }
 
@@ -101,11 +170,14 @@ void pir_emit_destroy(PirEmitter *em) {
     boot_sb_free(&em->module_buf);
     boot_sb_free(&em->data_buf);
     boot_sb_free(&em->funcs_buf);
-    boot_sb_free(&em->entry_allocas);
-    boot_sb_free(&em->func_body);
+    for (uint32_t i = 0u; i < em->func_stack.len; ++i) {
+        boot_sb_free(&em->func_stack.data[i].entry_allocas);
+        boot_sb_free(&em->func_stack.data[i].func_body);
+    }
+    PIR_VEC_FREE(&em->func_stack);
     pir_symset_destroy(&em->decl_once);
-    PIR_VEC_FREE(&em->str_interns);
-    PIR_VEC_FREE(&em->cstr_interns);
+    intern_table_free(&em->str_interns);
+    intern_table_free(&em->cstr_interns);
 }
 
 const char *pir_emit_fresh(PirEmitter *em, const char *prefix) {
@@ -125,18 +197,47 @@ static bool line_starts_with_kw(const char *s, size_t len, const char *kw) {
     return !(isalnum(next) || next == '_');
 }
 
+/* Strip trailing `// ...` comment outside quotes for structural checks */
+static size_t line_code_len(const char *s, size_t len) {
+    bool in_str = false;
+    for (size_t i = 0u; i < len; ++i) {
+        if (s[i] == '"' && (i == 0u || s[i - 1u] != '\\')) {
+            in_str = !in_str;
+        } else if (!in_str && s[i] == '/' && i + 1u < len && s[i + 1u] == '/') {
+            size_t cl = i;
+            while (cl > 0u && (s[cl - 1u] == ' ' || s[cl - 1u] == '\t')) cl--;
+            return cl;
+        }
+    }
+    return len;
+}
+
 static bool is_pir_terminator_line(const char *s, size_t len) {
-    return line_starts_with_kw(s, len, "ret") ||
-           line_starts_with_kw(s, len, "jmp") ||
-           line_starts_with_kw(s, len, "br") ||
-           line_starts_with_kw(s, len, "switch") ||
-           line_starts_with_kw(s, len, "trap") ||
-           line_starts_with_kw(s, len, "unreachable") ||
-           line_starts_with_kw(s, len, "tailcall") ||
-           line_starts_with_kw(s, len, "tailcall_indirect") ||
-           line_starts_with_kw(s, len, "invoke") ||
-           line_starts_with_kw(s, len, "invoke_indirect") ||
-           line_starts_with_kw(s, len, "resume");
+    if (line_starts_with_kw(s, len, "ret") ||
+        line_starts_with_kw(s, len, "jmp") ||
+        line_starts_with_kw(s, len, "br") ||
+        line_starts_with_kw(s, len, "switch") ||
+        line_starts_with_kw(s, len, "trap") ||
+        line_starts_with_kw(s, len, "unreachable") ||
+        line_starts_with_kw(s, len, "tailcall") ||
+        line_starts_with_kw(s, len, "tailcall_indirect") ||
+        line_starts_with_kw(s, len, "invoke") ||
+        line_starts_with_kw(s, len, "invoke_indirect") ||
+        line_starts_with_kw(s, len, "resume")) {
+        return true;
+    }
+    /* Result-bearing invoke / invoke_indirect: `%r = invoke ...` */
+    if (len > 0u && s[0] == '%') {
+        for (size_t i = 1u; i < len; ++i) {
+            if (s[i] == '=') {
+                size_t j = i + 1u;
+                while (j < len && (s[j] == ' ' || s[j] == '\t')) j++;
+                return line_starts_with_kw(s + j, len - j, "invoke") ||
+                       line_starts_with_kw(s + j, len - j, "invoke_indirect");
+            }
+        }
+    }
+    return false;
 }
 
 void pir_emit_module_text(PirEmitter *em, const char *text) {
@@ -200,33 +301,13 @@ static void append_pir_escaped_bytes(BootStrBuf *sb, const char *bytes, size_t l
 }
 
 const char *pir_emit_intern_str(PirEmitter *em, const char *bytes, size_t len, bool nul_term) {
-    /* Encode key with explicit length so embedded NULs are distinct */
-    BootStrBuf kbuf;
-    boot_sb_init(&kbuf);
-    boot_sb_appendf(&kbuf, "%zu:", len);
-    for (size_t i = 0u; i < len; ++i) {
-        boot_sb_appendf(&kbuf, "%02x", (unsigned char)bytes[i]);
-    }
-    const char *key = pir_arena_strndup(em->arena, kbuf.data ? kbuf.data : "", kbuf.len);
-    boot_sb_free(&kbuf);
-
-    BootInternEntry *arr = nul_term ? em->cstr_interns.data : em->str_interns.data;
-    uint32_t count       = nul_term ? em->cstr_interns.len  : em->str_interns.len;
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (strcmp(arr[i].key, key) == 0) {
-            return arr[i].sym;
-        }
-    }
+    BootInternTable *tab = nul_term ? &em->cstr_interns : &em->str_interns;
+    uint64_t hash = intern_hash_bytes(bytes ? bytes : "", len);
+    const char *existing = intern_table_find(tab, bytes ? bytes : "", len, hash);
+    if (existing) return existing;
 
     const char *sym = pir_emit_fresh(em, nul_term ? "@__cstr_" : "@__str_");
-    BootInternEntry ent;
-    ent.key = key;
-    ent.sym = sym;
-    if (nul_term) {
-        PIR_VEC_PUSH(&em->cstr_interns, ent);
-    } else {
-        PIR_VEC_PUSH(&em->str_interns, ent);
-    }
+    intern_table_insert(tab, em->arena, bytes ? bytes : "", len, hash, sym);
 
     boot_sb_appendf(&em->data_buf, "%s = data align 1 { ", sym);
     if (len == 0u) {
@@ -242,49 +323,57 @@ const char *pir_emit_intern_str(PirEmitter *em, const char *bytes, size_t len, b
 }
 
 void pir_emit_func_begin(PirEmitter *em, const char *header) {
-    em->in_func     = true;
-    em->func_header = pir_arena_strdup(em->arena, header ? header : "func @anon() -> void");
-    boot_sb_clear(&em->entry_allocas);
-    boot_sb_clear(&em->func_body);
-    em->terminated  = false;
+    PirFuncFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.func_header = pir_arena_strdup(em->arena, header ? header : "func @anon() -> void");
+    boot_sb_init(&frame.entry_allocas);
+    boot_sb_init(&frame.func_body);
+    frame.terminated = false;
+    PIR_VEC_PUSH(&em->func_stack, frame);
 }
 
 void pir_emit_func_end(PirEmitter *em) {
-    if (!em->in_func) return;
-    boot_sb_append(&em->funcs_buf, em->func_header);
+    if (em->func_stack.len == 0u) return;
+    PirFuncFrame frame = em->func_stack.data[--em->func_stack.len];
+    boot_sb_append(&em->funcs_buf, frame.func_header);
     boot_sb_append(&em->funcs_buf, " {\n.entry:\n");
-    if (em->entry_allocas.len > 0u) {
-        boot_sb_append_n(&em->funcs_buf, em->entry_allocas.data, em->entry_allocas.len);
+    if (frame.entry_allocas.len > 0u) {
+        boot_sb_append_n(&em->funcs_buf, frame.entry_allocas.data, frame.entry_allocas.len);
     }
-    if (em->func_body.len > 0u) {
-        boot_sb_append_n(&em->funcs_buf, em->func_body.data, em->func_body.len);
+    if (frame.func_body.len > 0u) {
+        boot_sb_append_n(&em->funcs_buf, frame.func_body.data, frame.func_body.len);
     }
     boot_sb_append(&em->funcs_buf, "}\n\n");
-    em->in_func    = false;
-    em->terminated = false;
+    boot_sb_free(&frame.entry_allocas);
+    boot_sb_free(&frame.func_body);
 }
 
 const char *pir_emit_alloca_entry(PirEmitter *em, const char *pir_ty, int64_t align) {
     const char *slot = pir_emit_fresh(em, "%slot_");
+    PirFuncFrame *f = cur_func_frame(em);
+    if (!f) return slot;
     if (align > 0) {
-        boot_sb_appendf(&em->entry_allocas, "    %s = alloca %s, align %lld\n",
+        boot_sb_appendf(&f->entry_allocas, "    %s = alloca %s, align %lld\n",
                         slot, pir_ty, (long long)align);
     } else {
-        boot_sb_appendf(&em->entry_allocas, "    %s = alloca %s\n", slot, pir_ty);
+        boot_sb_appendf(&f->entry_allocas, "    %s = alloca %s\n", slot, pir_ty);
     }
     return slot;
 }
 
 const char *pir_emit_alloca_bytes(PirEmitter *em, int64_t nbytes, int64_t align) {
     const char *slot = pir_emit_fresh(em, "%slot_");
+    PirFuncFrame *f = cur_func_frame(em);
+    if (!f) return slot;
     if (align <= 0) align = 1;
-    boot_sb_appendf(&em->entry_allocas, "    %s = alloca.ptr %lld, align %lld\n",
+    boot_sb_appendf(&f->entry_allocas, "    %s = alloca.ptr %lld, align %lld\n",
                     slot, (long long)nbytes, (long long)align);
     return slot;
 }
 
 void pir_emit_inst_text(PirEmitter *em, const char *text) {
-    if (!em->in_func || !text) return;
+    PirFuncFrame *f = cur_func_frame(em);
+    if (!f || !text) return;
     const char *p = text;
     bool in_switch_block = false;
     while (*p) {
@@ -298,74 +387,82 @@ void pir_emit_inst_text(PirEmitter *em, const char *text) {
         while (le > ls && (le[-1] == ' ' || le[-1] == '\t')) le--;
         size_t len = (size_t)(le - ls);
         if (len == 0u) continue;
+        size_t clen = line_code_len(ls, len);
 
         /* Basic block label inside pir { ... } re-opens reachability */
-        if (ls[0] == '.' && le[-1] == ':' && !in_switch_block) {
-            boot_sb_append_n(&em->func_body, ls, len);
-            boot_sb_append_c(&em->func_body, '\n');
-            em->terminated = false;
+        if (clen > 1u && ls[0] == '.' && ls[clen - 1u] == ':' && !in_switch_block) {
+            boot_sb_append_n(&f->func_body, ls, len);
+            boot_sb_append_c(&f->func_body, '\n');
+            f->terminated = false;
             continue;
         }
 
         /* Allow continuation lines of multi-line switch [...] */
         if (in_switch_block) {
-            boot_sb_append(&em->func_body, "    ");
-            boot_sb_append_n(&em->func_body, ls, len);
-            boot_sb_append_c(&em->func_body, '\n');
-            for (size_t i = 0u; i < len; ++i) {
+            boot_sb_append(&f->func_body, "    ");
+            boot_sb_append_n(&f->func_body, ls, len);
+            boot_sb_append_c(&f->func_body, '\n');
+            for (size_t i = 0u; i < clen; ++i) {
                 if (ls[i] == ']') {
                     in_switch_block = false;
-                    em->terminated  = true;
+                    f->terminated   = true;
                     break;
                 }
             }
             continue;
         }
 
-        if (em->terminated) {
+        if (f->terminated) {
             continue;
         }
 
-        boot_sb_append(&em->func_body, "    ");
-        boot_sb_append_n(&em->func_body, ls, len);
-        boot_sb_append_c(&em->func_body, '\n');
+        boot_sb_append(&f->func_body, "    ");
+        boot_sb_append_n(&f->func_body, ls, len);
+        boot_sb_append_c(&f->func_body, '\n');
 
-        if (line_starts_with_kw(ls, len, "switch")) {
+        if (clen > 0u && line_starts_with_kw(ls, clen, "switch")) {
             bool closed = false;
-            for (size_t i = 0u; i < len; ++i) {
+            for (size_t i = 0u; i < clen; ++i) {
                 if (ls[i] == ']') closed = true;
             }
             if (closed) {
-                em->terminated = true;
+                f->terminated = true;
             } else {
                 in_switch_block = true;
             }
-        } else if (is_pir_terminator_line(ls, len)) {
-            em->terminated = true;
+        } else if (clen > 0u && is_pir_terminator_line(ls, clen)) {
+            f->terminated = true;
         }
     }
 }
 
 void pir_emit_label(PirEmitter *em, const char *lbl) {
-    if (!em->in_func || !lbl) return;
-    if (lbl[0] != '.') boot_sb_append_c(&em->func_body, '.');
-    boot_sb_append(&em->func_body, lbl);
+    PirFuncFrame *f = cur_func_frame(em);
+    if (!f || !lbl) return;
+    if (lbl[0] != '.') boot_sb_append_c(&f->func_body, '.');
+    boot_sb_append(&f->func_body, lbl);
     size_t n = strlen(lbl);
     if (n == 0u || lbl[n - 1u] != ':') {
-        boot_sb_append_c(&em->func_body, ':');
+        boot_sb_append_c(&f->func_body, ':');
     }
-    boot_sb_append_c(&em->func_body, '\n');
-    em->terminated = false;
+    boot_sb_append_c(&f->func_body, '\n');
+    f->terminated = false;
 }
 
 void pir_emit_fallthrough(PirEmitter *em, const char *lbl) {
-    if (!em->in_func || em->terminated || !lbl) return;
+    PirFuncFrame *f = cur_func_frame(em);
+    if (!f || f->terminated || !lbl) return;
     if (lbl[0] == '.') {
-        boot_sb_appendf(&em->func_body, "    jmp %s\n", lbl);
+        boot_sb_appendf(&f->func_body, "    jmp %s\n", lbl);
     } else {
-        boot_sb_appendf(&em->func_body, "    jmp .%s\n", lbl);
+        boot_sb_appendf(&f->func_body, "    jmp .%s\n", lbl);
     }
-    em->terminated = true;
+    f->terminated = true;
+}
+
+bool pir_emit_is_terminated(const PirEmitter *em) {
+    if (em->func_stack.len == 0u) return false;
+    return em->func_stack.data[em->func_stack.len - 1u].terminated;
 }
 
 void pir_emit_write_module(const PirEmitter *em, FILE *out) {

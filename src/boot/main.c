@@ -44,7 +44,7 @@ static const char *default_host_triple(void) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: pirboot <spec.pbl> [options] <source>\n"
+            "Usage: pirboot <spec.pbl> [options] <source> [source2 ...]\n"
             "Options:\n"
             "  -o <file>           Write emitted PIR to <file> (default: stdout)\n"
             "  -D <NAME[=VAL]>     Define preprocessor / compile-time symbol\n"
@@ -59,7 +59,6 @@ static void print_usage(void) {
 
 int main(int argc, char **argv) {
     const char *spec_path   = NULL;
-    const char *src_path    = NULL;
     const char *out_path    = NULL;
     const char *target      = default_host_triple();
     const char *start_rule  = NULL;
@@ -68,6 +67,7 @@ int main(int argc, char **argv) {
 
     PIR_VEC(const char *) raw_defines = {0};
     PIR_VEC(const char *) inc_dirs    = {0};
+    PIR_VEC(const char *) src_paths   = {0};
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -75,6 +75,7 @@ int main(int argc, char **argv) {
             print_usage();
             PIR_VEC_FREE(&raw_defines);
             PIR_VEC_FREE(&inc_dirs);
+            PIR_VEC_FREE(&src_paths);
             return 0;
         } else if (strcmp(arg, "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
@@ -98,31 +99,30 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pirboot: unknown option '%s'\n", arg);
             PIR_VEC_FREE(&raw_defines);
             PIR_VEC_FREE(&inc_dirs);
+            PIR_VEC_FREE(&src_paths);
             return 1;
         } else if (!spec_path) {
             spec_path = arg;
-        } else if (!src_path) {
-            src_path = arg;
         } else {
-            fprintf(stderr, "pirboot: unexpected argument '%s'\n", arg);
-            PIR_VEC_FREE(&raw_defines);
-            PIR_VEC_FREE(&inc_dirs);
-            return 1;
+            PIR_VEC_PUSH(&src_paths, arg);
         }
     }
 
-    if (!spec_path || !src_path) {
+    if (!spec_path || src_paths.len == 0u) {
         print_usage();
         PIR_VEC_FREE(&raw_defines);
         PIR_VEC_FREE(&inc_dirs);
+        PIR_VEC_FREE(&src_paths);
         return 1;
     }
+    const char *src_path = src_paths.data[0];
 
     char *spec_src = read_file_all(spec_path);
     if (!spec_src) {
         fprintf(stderr, "pirboot: cannot read spec '%s'\n", spec_path);
         PIR_VEC_FREE(&raw_defines);
         PIR_VEC_FREE(&inc_dirs);
+        PIR_VEC_FREE(&src_paths);
         return 1;
     }
 
@@ -133,6 +133,7 @@ int main(int argc, char **argv) {
         free(spec_src);
         PIR_VEC_FREE(&raw_defines);
         PIR_VEC_FREE(&inc_dirs);
+        PIR_VEC_FREE(&src_paths);
         return 1;
     }
     free(spec_src);
@@ -143,6 +144,7 @@ int main(int argc, char **argv) {
         boot_spec_destroy(&spec);
         PIR_VEC_FREE(&raw_defines);
         PIR_VEC_FREE(&inc_dirs);
+        PIR_VEC_FREE(&src_paths);
         return 1;
     }
 
@@ -150,6 +152,10 @@ int main(int argc, char **argv) {
     boot_eval_init(&ctx, &spec);
     boot_eval_set_target(&ctx, target);
     ctx.source_file = pir_arena_strdup(&ctx.arena, src_path);
+    for (uint32_t i = 0u; i < src_paths.len; ++i) {
+        boot_eval_add_input_file(&ctx, src_paths.data[i]);
+    }
+    PIR_VEC_FREE(&src_paths);
 
     /* Add source directory as default search path, then user -I paths */
     const char *sl = strrchr(src_path, '/');

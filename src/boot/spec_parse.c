@@ -50,9 +50,14 @@ typedef enum {
     ST_MINUS,     /* - */
     ST_MINUSEQ,   /* -= */
     ST_STAR,      /* * */
+    ST_STAREQ,    /* *= */
     ST_SLASH,     /* / */
+    ST_SLASHEQ,   /* /= */
     ST_PERCENT,   /* % */
-    ST_QMARK      /* ? */
+    ST_PERCENTEQ, /* %= */
+    ST_QMARK,     /* ? */
+    ST_QMARKQMARK,/* ?? */
+    ST_AT         /* @ */
 } SpecTokKind;
 
 typedef struct {
@@ -107,7 +112,7 @@ static void sp_skip_ws(SpecParser *sp, bool *saw_nl) {
     }
 }
 
-static char *sp_unescape_str(PirArena *arena, const char *s, size_t len) {
+static char *sp_unescape_str(PirArena *arena, const char *s, size_t len, size_t *out_len) {
     BootStrBuf sb;
     boot_sb_init(&sb);
     for (size_t i = 0u; i < len; ++i) {
@@ -117,6 +122,8 @@ static char *sp_unescape_str(PirArena *arena, const char *s, size_t len) {
             case 'n':  boot_sb_append_c(&sb, '\n'); break;
             case 'r':  boot_sb_append_c(&sb, '\r'); break;
             case 't':  boot_sb_append_c(&sb, '\t'); break;
+            case 'f':  boot_sb_append_c(&sb, '\f'); break;
+            case 'v':  boot_sb_append_c(&sb, '\v'); break;
             case '0':  boot_sb_append_c(&sb, '\0'); break;
             case '\\': boot_sb_append_c(&sb, '\\'); break;
             case '"':  boot_sb_append_c(&sb, '"');  break;
@@ -127,6 +134,7 @@ static char *sp_unescape_str(PirArena *arena, const char *s, size_t len) {
             boot_sb_append_c(&sb, s[i]);
         }
     }
+    if (out_len) *out_len = sb.len;
     char *res = pir_arena_strndup(arena, sb.data ? sb.data : "", sb.len);
     boot_sb_free(&sb);
     return res;
@@ -197,8 +205,9 @@ static void sp_next_tok(SpecParser *sp) {
         size_t slen = sp->pos - start;
         sp->pos++; /* closing " */
         sp->cur.kind = ST_STR;
-        sp->cur.text = sp_unescape_str(sp->arena, sp->src + start, slen);
-        sp->cur.len  = strlen(sp->cur.text);
+        size_t ulen = 0u;
+        sp->cur.text = sp_unescape_str(sp->arena, sp->src + start, slen, &ulen);
+        sp->cur.len  = ulen;
         return;
     }
 
@@ -260,8 +269,12 @@ static void sp_next_tok(SpecParser *sp) {
     if (c == '=' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_EQEQ;    sp->cur.text = "=="; sp->cur.len = 2u; return; }
     if (c == '<' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_LE;      sp->cur.text = "<="; sp->cur.len = 2u; return; }
     if (c == '>' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_GE;      sp->cur.text = ">="; sp->cur.len = 2u; return; }
-    if (c == '+' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_PLUSEQ;  sp->cur.text = "+="; sp->cur.len = 2u; return; }
-    if (c == '-' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_MINUSEQ; sp->cur.text = "-="; sp->cur.len = 2u; return; }
+    if (c == '+' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_PLUSEQ;     sp->cur.text = "+="; sp->cur.len = 2u; return; }
+    if (c == '-' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_MINUSEQ;    sp->cur.text = "-="; sp->cur.len = 2u; return; }
+    if (c == '*' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_STAREQ;     sp->cur.text = "*="; sp->cur.len = 2u; return; }
+    if (c == '/' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_SLASHEQ;    sp->cur.text = "/="; sp->cur.len = 2u; return; }
+    if (c == '%' && n == '=') { sp->pos += 2u; sp->cur.kind = ST_PERCENTEQ;  sp->cur.text = "%="; sp->cur.len = 2u; return; }
+    if (c == '?' && n == '?') { sp->pos += 2u; sp->cur.kind = ST_QMARKQMARK; sp->cur.text = "??"; sp->cur.len = 2u; return; }
 
     /* 1-char puncts */
     sp->pos++;
@@ -289,6 +302,7 @@ static void sp_next_tok(SpecParser *sp) {
     case '/': sp->cur.kind = ST_SLASH;   sp->cur.text = "/"; return;
     case '%': sp->cur.kind = ST_PERCENT; sp->cur.text = "%"; return;
     case '?': sp->cur.kind = ST_QMARK;   sp->cur.text = "?"; return;
+    case '@': sp->cur.kind = ST_AT;      sp->cur.text = "@"; return;
     default: {
         char buf[64];
         snprintf(buf, sizeof(buf), "unexpected character '%c' in spec", c);
@@ -383,8 +397,11 @@ static SpecTok sp_peek2(SpecParser *sp) {
 }
 
 /* Scan raw balanced `{ ... }` for `pir { ... }` / `pir_module { ... }` */
-static const char *sp_scan_raw_braces(SpecParser *sp) {
-    if (!sp_expect(sp, ST_LBRACE, "'{'")) return "";
+static const char *sp_scan_raw_braces(SpecParser *sp, size_t *out_len) {
+    if (!sp_expect(sp, ST_LBRACE, "'{'")) {
+        if (out_len) *out_len = 0u;
+        return "";
+    }
     /* sp->pos is right after '{' (since sp_expect consumed ST_LBRACE and set has_cur=false) */
     size_t start = sp->pos;
     int depth = 1;
@@ -433,11 +450,13 @@ static const char *sp_scan_raw_braces(SpecParser *sp) {
     }
     if (depth != 0) {
         sp_error(sp, "unterminated pir { ... } block");
+        if (out_len) *out_len = 0u;
         return "";
     }
     size_t rlen = sp->pos - start;
     sp->pos++; /* consume closing '}' */
     sp->has_cur = false;
+    if (out_len) *out_len = rlen;
     return pir_arena_strndup(sp->arena, sp->src + start, rlen);
 }
 
@@ -448,6 +467,99 @@ static const char *sp_scan_raw_braces(SpecParser *sp) {
 static BootExpr *sp_parse_expr(SpecParser *sp);
 static BootExpr *sp_parse_block_expr(SpecParser *sp);
 static BootPat  *sp_parse_pat(SpecParser *sp);
+
+/* Pre-compile string / pir { ... } templates containing $(...) or \$ once at parse time */
+static BootTmpl *sp_compile_tmpl(SpecParser *sp, const char *raw, size_t raw_len, uint32_t line) {
+    PIR_VEC(BootTmplPart) parts = {0};
+    BootStrBuf lit;
+    boot_sb_init(&lit);
+
+    size_t i = 0u;
+    while (i < raw_len) {
+        if (raw[i] == '\\' && i + 1u < raw_len && raw[i + 1u] == '$') {
+            boot_sb_append_c(&lit, '$');
+            i += 2u;
+        } else if (raw[i] == '$' && i + 1u < raw_len && raw[i + 1u] == '(') {
+            if (lit.len > 0u) {
+                BootTmplPart pt;
+                pt.lit     = pir_arena_strndup(sp->arena, lit.data, lit.len);
+                pt.lit_len = (uint32_t)lit.len;
+                pt.expr    = NULL;
+                PIR_VEC_PUSH(&parts, pt);
+                boot_sb_clear(&lit);
+            }
+            i += 2u;
+            size_t es = i;
+            int depth = 1;
+            while (i < raw_len && depth > 0) {
+                char c = raw[i];
+                if (c == '(') depth++;
+                else if (c == ')') {
+                    depth--;
+                    if (depth == 0) break;
+                } else if (c == '"') {
+                    i++;
+                    while (i < raw_len && raw[i] != '"') {
+                        if (raw[i] == '\\' && i + 1u < raw_len) i += 2u;
+                        else i++;
+                    }
+                }
+                if (i < raw_len) i++;
+            }
+            if (depth != 0) {
+                boot_sb_free(&lit);
+                PIR_VEC_FREE(&parts);
+                sp_error(sp, "unterminated $(...) interpolation");
+                return NULL;
+            }
+            size_t elen = i - es;
+            i++; /* consume ')' */
+
+            SpecParser sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.spec    = sp->spec;
+            sub.arena   = sp->arena;
+            sub.path    = sp->path;
+            sub.src     = raw + es;
+            sub.len     = elen;
+            sub.line    = line;
+            sub.err     = sp->err;
+            sub.err_cap = sp->err_cap;
+            BootExpr *e = sp_parse_expr(&sub);
+            if (sub.failed || !e) {
+                sp->failed = true;
+                boot_sb_free(&lit);
+                PIR_VEC_FREE(&parts);
+                return NULL;
+            }
+            BootTmplPart pt;
+            pt.lit     = NULL;
+            pt.lit_len = 0u;
+            pt.expr    = e;
+            PIR_VEC_PUSH(&parts, pt);
+        } else {
+            boot_sb_append_c(&lit, raw[i++]);
+        }
+    }
+    if (lit.len > 0u) {
+        BootTmplPart pt;
+        pt.lit     = pir_arena_strndup(sp->arena, lit.data, lit.len);
+        pt.lit_len = (uint32_t)lit.len;
+        pt.expr    = NULL;
+        PIR_VEC_PUSH(&parts, pt);
+    }
+    boot_sb_free(&lit);
+
+    BootTmpl *t = PIR_ARENA_NEW(sp->arena, BootTmpl);
+    t->count = parts.len;
+    t->parts = NULL;
+    if (parts.len > 0u) {
+        t->parts = PIR_ARENA_NEW_ARRAY(sp->arena, BootTmplPart, parts.len);
+        memcpy(t->parts, parts.data, (size_t)parts.len * sizeof(BootTmplPart));
+    }
+    PIR_VEC_FREE(&parts);
+    return t;
+}
 
 static BootExpr *new_expr(SpecParser *sp, BootExprKind k, uint32_t line) {
     BootExpr *e = PIR_ARENA_NEW(sp->arena, BootExpr);
@@ -491,6 +603,16 @@ static BootPat *sp_parse_pat_atom(SpecParser *sp) {
         }
         const char *name = t->text;
         sp_bump(sp);
+        if (sp_eat(sp, ST_AT)) {
+            BootPat *sub = sp_parse_pat_atom(sp);
+            if (sp->failed) return NULL;
+            BootPat *p = new_pat(sp, BPAT_AS);
+            p->name      = name;
+            p->sub       = PIR_ARENA_NEW_ARRAY(sp->arena, BootPat *, 1u);
+            p->sub[0]    = sub;
+            p->sub_count = 1u;
+            return p;
+        }
         if (sp_eat(sp, ST_LPAREN)) {
             BootPat *p = new_pat(sp, BPAT_NODE);
             p->name = name;
@@ -560,10 +682,52 @@ static BootPat *sp_parse_pat_atom(SpecParser *sp) {
             sp_expect(sp, ST_RBRACK, "']'");
         }
         if (subs.len > 0u) {
-            p->sub = PIR_ARENA_NEW_ARRAY(&sp->spec->arena, BootPat *, subs.len);
+            p->sub = PIR_ARENA_NEW_ARRAY(sp->arena, BootPat *, subs.len);
             memcpy(p->sub, subs.data, (size_t)subs.len * sizeof(BootPat *));
             p->sub_count = subs.len;
         }
+        PIR_VEC_FREE(&subs);
+        return p;
+    }
+    if (sp_eat(sp, ST_LBRACE)) {
+        BootPat *p = new_pat(sp, BPAT_MAP);
+        PIR_VEC(const char *) keys = {0};
+        PIR_VEC(BootPat *)    subs = {0};
+        if (!sp_eat(sp, ST_RBRACE)) {
+            for (;;) {
+                SpecTok *kt = sp_peek(sp);
+                if (kt->kind != ST_IDENT && kt->kind != ST_STR) {
+                    sp_error(sp, "expected map pattern key");
+                    PIR_VEC_FREE(&keys);
+                    PIR_VEC_FREE(&subs);
+                    return NULL;
+                }
+                const char *k = kt->text;
+                sp_bump(sp);
+                BootPat *sub = NULL;
+                if (sp_eat(sp, ST_COLON)) {
+                    sub = sp_parse_pat(sp);
+                } else {
+                    /* Shorthand `{ kind, size }` binds `kind` and `size` */
+                    sub = new_pat(sp, BPAT_VAR);
+                    sub->name = k;
+                }
+                if (sp->failed) { PIR_VEC_FREE(&keys); PIR_VEC_FREE(&subs); return NULL; }
+                PIR_VEC_PUSH(&keys, k);
+                PIR_VEC_PUSH(&subs, sub);
+                if (!sp_eat(sp, ST_COMMA)) break;
+                if (sp_peek(sp)->kind == ST_RBRACE) break;
+            }
+            sp_expect(sp, ST_RBRACE, "'}'");
+        }
+        if (subs.len > 0u) {
+            p->map_keys = PIR_ARENA_NEW_ARRAY(sp->arena, const char *, keys.len);
+            memcpy(p->map_keys, keys.data, (size_t)keys.len * sizeof(const char *));
+            p->sub = PIR_ARENA_NEW_ARRAY(sp->arena, BootPat *, subs.len);
+            memcpy(p->sub, subs.data, (size_t)subs.len * sizeof(BootPat *));
+            p->sub_count = subs.len;
+        }
+        PIR_VEC_FREE(&keys);
         PIR_VEC_FREE(&subs);
         return p;
     }
@@ -654,8 +818,14 @@ static BootExpr *sp_parse_atom(SpecParser *sp) {
     }
     if (t->kind == ST_STR) {
         BootExpr *e = new_expr(sp, BEXPR_STR, ln);
-        e->u.s = t->text;
+        const char *raw = t->text;
+        size_t rlen = t->len;
         sp_bump(sp);
+        e->u.str.s   = raw;
+        e->u.str.len = (uint32_t)rlen;
+        if (memchr(raw, '$', rlen) != NULL) {
+            e->u.str.tmpl = sp_compile_tmpl(sp, raw, rlen, ln);
+        }
         return e;
     }
     if (sp_eat(sp, ST_LPAREN)) {
@@ -836,6 +1006,7 @@ static int binop_prec(SpecTokKind k) {
     if (k == ST_EQEQ || k == ST_NE) return 25;
     if (k == ST_ANDAND) return 15;
     if (k == ST_OROR) return 10;
+    if (k == ST_QMARKQMARK) return 5;
     return -1;
 }
 
@@ -908,14 +1079,24 @@ static BootStmt *sp_parse_stmt(SpecParser *sp) {
         return s;
     }
     if (sp_eat_kw(sp, "for")) {
-        BootPat *pat = sp_parse_pat(sp);
+        BootPat *pat  = sp_parse_pat(sp);
+        BootPat *pat2 = NULL;
+        if (sp_eat(sp, ST_COMMA)) {
+            pat2 = sp_parse_pat(sp);
+        }
         if (!sp_eat_kw(sp, "in")) sp_error(sp, "expected 'in' in for loop");
-        BootExpr *iter = sp_parse_expr(sp);
+        BootExpr *iter     = sp_parse_expr(sp);
+        BootExpr *iter_end = NULL;
+        if (sp_eat(sp, ST_DOTDOT)) {
+            iter_end = sp_parse_expr(sp);
+        }
         BootExpr *body = sp_parse_block_expr(sp);
         BootStmt *s = new_stmt(sp, BSTMT_FOR, ln);
-        s->u.for_s.pat  = pat;
-        s->u.for_s.iter = iter;
-        s->u.for_s.body = body;
+        s->u.for_s.pat      = pat;
+        s->u.for_s.pat2     = pat2;
+        s->u.for_s.iter     = iter;
+        s->u.for_s.iter_end = iter_end;
+        s->u.for_s.body     = body;
         return s;
     }
     if (sp_eat_kw(sp, "scope")) {
@@ -954,13 +1135,17 @@ static BootStmt *sp_parse_stmt(SpecParser *sp) {
     if (sp_is_kw(sp, "pir") && sp_peek2(sp).kind == ST_LBRACE) {
         sp_bump(sp);
         BootStmt *s = new_stmt(sp, BSTMT_PIR, ln);
-        s->u.pir_s.tmpl = sp_scan_raw_braces(sp);
+        size_t rlen = 0u;
+        const char *raw = sp_scan_raw_braces(sp, &rlen);
+        s->u.pir_s.tmpl = sp_compile_tmpl(sp, raw, rlen, ln);
         return s;
     }
     if (sp_is_kw(sp, "pir_module") && sp_peek2(sp).kind == ST_LBRACE) {
         sp_bump(sp);
         BootStmt *s = new_stmt(sp, BSTMT_PIR_MODULE, ln);
-        s->u.pir_s.tmpl = sp_scan_raw_braces(sp);
+        size_t rlen = 0u;
+        const char *raw = sp_scan_raw_braces(sp, &rlen);
+        s->u.pir_s.tmpl = sp_compile_tmpl(sp, raw, rlen, ln);
         return s;
     }
     if (sp_is_kw(sp, "pir_decl_once") && sp_peek2(sp).kind == ST_LPAREN) {
@@ -970,7 +1155,9 @@ static BootStmt *sp_parse_stmt(SpecParser *sp) {
         sp_expect(sp, ST_RPAREN, "')'");
         BootStmt *s = new_stmt(sp, BSTMT_PIR_DECL_ONCE, ln);
         s->u.pir_s.key  = key;
-        s->u.pir_s.tmpl = sp_scan_raw_braces(sp);
+        size_t rlen = 0u;
+        const char *raw = sp_scan_raw_braces(sp, &rlen);
+        s->u.pir_s.tmpl = sp_compile_tmpl(sp, raw, rlen, ln);
         return s;
     }
     if (sp_is_kw(sp, "pir_func") && sp_peek2(sp).kind == ST_LPAREN) {
@@ -1000,13 +1187,18 @@ static BootStmt *sp_parse_stmt(SpecParser *sp) {
     if (sp->failed) return NULL;
 
     SpecTok *nt = sp_peek(sp);
-    if (!nt->newline_before && (nt->kind == ST_EQ || nt->kind == ST_PLUSEQ || nt->kind == ST_MINUSEQ)) {
+    if (!nt->newline_before &&
+        (nt->kind == ST_EQ || nt->kind == ST_PLUSEQ || nt->kind == ST_MINUSEQ ||
+         nt->kind == ST_STAREQ || nt->kind == ST_SLASHEQ || nt->kind == ST_PERCENTEQ)) {
         SpecTokKind ak = nt->kind;
         sp_bump(sp);
         BootExpr *rhs = sp_parse_expr(sp);
-        if (ak == ST_PLUSEQ || ak == ST_MINUSEQ) {
+        if (ak != ST_EQ) {
             BootExpr *bin = new_expr(sp, BEXPR_BINOP, ln);
-            bin->u.op.op  = (ak == ST_PLUSEQ) ? "+" : "-";
+            bin->u.op.op  = (ak == ST_PLUSEQ)  ? "+" :
+                            (ak == ST_MINUSEQ) ? "-" :
+                            (ak == ST_STAREQ)  ? "*" :
+                            (ak == ST_SLASHEQ) ? "/" : "%";
             bin->u.op.lhs = e;
             bin->u.op.rhs = rhs;
             rhs = bin;
@@ -1195,6 +1387,15 @@ static PegExpr *sp_parse_peg_primary(SpecParser *sp) {
         PegExpr *p = new_peg(sp, PEG_RULE);
         p->text = t->text;
         sp_bump(sp);
+        if (!sp_peek(sp)->newline_before && sp_eat(sp, ST_AT)) {
+            SpecTok *pt = sp_peek(sp);
+            if (pt->kind != ST_INT) {
+                sp_error(sp, "expected integer precedence after '@'");
+                return NULL;
+            }
+            p->min_prec = (int32_t)pt->ival;
+            sp_bump(sp);
+        }
         return p;
     }
     sp_error(sp, "expected grammar expression");
@@ -1313,6 +1514,66 @@ static PegExpr *sp_parse_peg_choice(SpecParser *sp) {
  * Top-Level Sections
  * ========================================================================= */
 
+static void sp_parse_ctx_items(SpecParser *sp, BootTokCtxItem **out_items, uint32_t *out_count) {
+    sp_expect(sp, ST_LPAREN, "'('");
+    PIR_VEC(BootTokCtxItem) items = {0};
+    while (!sp->failed && sp_peek(sp)->kind != ST_RPAREN && sp_peek(sp)->kind != ST_EOF) {
+        BootTokCtxItem it;
+        memset(&it, 0, sizeof(it));
+        if (sp_peek(sp)->kind == ST_STR) {
+            it.kind = BCTX_LIT;
+            it.text = sp_peek(sp)->text;
+            sp_bump(sp);
+        } else if (sp_peek(sp)->kind == ST_IDENT) {
+            const char *id = sp_peek(sp)->text;
+            sp_bump(sp);
+            if (strcmp(id, "SOF") == 0) {
+                it.kind = BCTX_SOF;
+            } else if (strcmp(id, "NL") == 0) {
+                it.kind = BCTX_NL;
+            } else {
+                it.kind = BCTX_TOKEN;
+                it.text = id;
+            }
+        } else {
+            sp_error(sp, "expected token name, SOF, NL, or string literal in after/not_after");
+            break;
+        }
+        PIR_VEC_PUSH(&items, it);
+        if (!sp_eat(sp, ST_COMMA)) break;
+    }
+    sp_expect(sp, ST_RPAREN, "')'");
+    if (items.len > 0u) {
+        uint32_t prev = *out_count;
+        uint32_t total = prev + items.len;
+        BootTokCtxItem *arr = PIR_ARENA_NEW_ARRAY(&sp->spec->arena, BootTokCtxItem, total);
+        if (prev > 0u) memcpy(arr, *out_items, (size_t)prev * sizeof(BootTokCtxItem));
+        memcpy(arr + prev, items.data, (size_t)items.len * sizeof(BootTokCtxItem));
+        *out_items = arr;
+        *out_count = total;
+    }
+    PIR_VEC_FREE(&items);
+}
+
+static RxNode *sp_parse_paren_regex(SpecParser *sp, const char *what) {
+    sp_expect(sp, ST_LPAREN, "'('");
+    sp->allow_regex = true;
+    SpecTok *rt = sp_peek(sp);
+    sp->allow_regex = false;
+    if (rt->kind != ST_REGEX) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "expected /regex/ in %s(...)", what);
+        sp_error(sp, buf);
+        return NULL;
+    }
+    const char *rpat = rt->text;
+    sp_bump(sp);
+    sp_expect(sp, ST_RPAREN, "')'");
+    RxNode *rx = boot_rx_compile(&sp->spec->arena, rpat, sp->err, sp->err_cap);
+    if (!rx) sp->failed = true;
+    return rx;
+}
+
 static void sp_parse_lexer_section(SpecParser *sp) {
     sp_expect(sp, ST_LBRACE, "'{'");
     while (!sp->failed && sp_peek(sp)->kind != ST_RBRACE && sp_peek(sp)->kind != ST_EOF) {
@@ -1347,6 +1608,11 @@ static void sp_parse_lexer_section(SpecParser *sp) {
                     sr.close_str      = s2;
                 }
                 sp_expect(sp, ST_RPAREN, "')'");
+                if (!sp_peek(sp)->newline_before && sp_eat_kw(sp, "quotes")) {
+                    sp_expect(sp, ST_LPAREN, "'('");
+                    sr.quote_chars = sp_expect_str(sp, "quote chars");
+                    sp_expect(sp, ST_RPAREN, "')'");
+                }
             } else {
                 sp_error(sp, "expected /regex/, block(...), or nested(...) after skip");
                 break;
@@ -1370,37 +1636,22 @@ static void sp_parse_lexer_section(SpecParser *sp) {
             tr.name    = tname;
             tr.rx      = rx;
             tr.kind_id = (uint32_t)STOK_TOKEN_BASE + sp->spec->lex.tokens.len;
-            if (sp_is_kw(sp, "after") || sp_is_kw(sp, "not_after")) {
-                bool is_not = sp_eat_kw(sp, "not_after");
-                if (!is_not) sp_bump(sp);
-                tr.ctx_kind = is_not ? TOK_CTX_NOT_AFTER : TOK_CTX_AFTER;
-                sp_expect(sp, ST_LPAREN, "'('");
-                PIR_VEC(BootTokCtxItem) items = {0};
-                while (!sp->failed && sp_peek(sp)->kind != ST_RPAREN && sp_peek(sp)->kind != ST_EOF) {
-                    BootTokCtxItem it;
-                    memset(&it, 0, sizeof(it));
-                    if (sp_peek(sp)->kind == ST_STR) {
-                        it.is_lit = true;
-                        it.text   = sp_peek(sp)->text;
-                        sp_bump(sp);
-                    } else if (sp_peek(sp)->kind == ST_IDENT) {
-                        it.is_lit = false;
-                        it.text   = sp_peek(sp)->text;
-                        sp_bump(sp);
-                    } else {
-                        sp_error(sp, "expected token name or string literal in after/not_after");
-                        break;
-                    }
-                    PIR_VEC_PUSH(&items, it);
-                    if (!sp_eat(sp, ST_COMMA)) break;
+            while (!sp->failed && !sp_peek(sp)->newline_before) {
+                if (sp_eat_kw(sp, "after")) {
+                    sp_parse_ctx_items(sp, &tr.after_items, &tr.after_count);
+                } else if (sp_eat_kw(sp, "not_after")) {
+                    sp_parse_ctx_items(sp, &tr.not_after_items, &tr.not_after_count);
+                } else if (sp_eat_kw(sp, "followed_by")) {
+                    tr.followed_by = sp_parse_paren_regex(sp, "followed_by");
+                } else if (sp_eat_kw(sp, "not_followed_by")) {
+                    tr.not_followed_by = sp_parse_paren_regex(sp, "not_followed_by");
+                } else if (sp_eat_kw(sp, "line_start")) {
+                    tr.line_start = true;
+                } else if (sp_eat_kw(sp, "no_space")) {
+                    tr.no_space = true;
+                } else {
+                    break;
                 }
-                sp_expect(sp, ST_RPAREN, "')'");
-                if (items.len > 0u) {
-                    tr.ctx_items = PIR_ARENA_NEW_ARRAY(&sp->spec->arena, BootTokCtxItem, items.len);
-                    memcpy(tr.ctx_items, items.data, (size_t)items.len * sizeof(BootTokCtxItem));
-                    tr.ctx_count = items.len;
-                }
-                PIR_VEC_FREE(&items);
             }
             PIR_VEC_PUSH(&sp->spec->lex.tokens, tr);
         } else if (sp_eat_kw(sp, "keywords")) {
@@ -1414,7 +1665,8 @@ static void sp_parse_lexer_section(SpecParser *sp) {
             for (;;) {
                 const char *pu = sp_expect_str(sp, "punctuation");
                 if (sp->failed) break;
-                PIR_VEC_PUSH(&sp->spec->lex.puncts, pu);
+                BootPunct bp = { pu, strlen(pu) };
+                PIR_VEC_PUSH(&sp->spec->lex.puncts, bp);
                 if (!sp_eat(sp, ST_COMMA)) break;
             }
         } else {
@@ -1424,28 +1676,6 @@ static void sp_parse_lexer_section(SpecParser *sp) {
         sp_eat(sp, ST_SEMI);
     }
     sp_expect(sp, ST_RBRACE, "'}'");
-    /* Resolve named token references inside after(...)/not_after(...) guards */
-    for (uint32_t i = 0u; !sp->failed && i < sp->spec->lex.tokens.len; ++i) {
-        BootTokRule *tr = &sp->spec->lex.tokens.data[i];
-        for (uint32_t j = 0u; j < tr->ctx_count; ++j) {
-            BootTokCtxItem *it = &tr->ctx_items[j];
-            if (it->is_lit) continue;
-            bool found = false;
-            for (uint32_t k = 0u; k < sp->spec->lex.tokens.len; ++k) {
-                if (strcmp(sp->spec->lex.tokens.data[k].name, it->text) == 0) {
-                    it->kind_id = sp->spec->lex.tokens.data[k].kind_id;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                char msg[128];
-                snprintf(msg, sizeof(msg), "unknown token '%s' in after/not_after guard", it->text);
-                sp_error(sp, msg);
-                break;
-            }
-        }
-    }
 }
 
 static void sp_parse_directives_section(SpecParser *sp) {
@@ -1457,6 +1687,10 @@ static void sp_parse_directives_section(SpecParser *sp) {
             if (sp_eat_kw(sp, "true")) d->case_insensitive = true;
             else if (sp_eat_kw(sp, "false")) d->case_insensitive = false;
             else sp_error(sp, "expected true or false");
+        } else if (sp_eat_kw(sp, "line_start")) {
+            if (sp_eat_kw(sp, "true")) d->line_start = true;
+            else if (sp_eat_kw(sp, "false")) d->line_start = false;
+            else sp_error(sp, "expected true or false");
         } else if (sp_eat_kw(sp, "prefix")) {
             d->prefix = sp_expect_str(sp, "directive prefix");
         } else if (sp_eat_kw(sp, "suffix")) {
@@ -1465,6 +1699,8 @@ static void sp_parse_directives_section(SpecParser *sp) {
             d->kw_ifdef = sp_expect_str(sp, "ifdef keyword");
         } else if (sp_eat_kw(sp, "ifndef")) {
             d->kw_ifndef = sp_expect_str(sp, "ifndef keyword");
+        } else if (sp_eat_kw(sp, "elif") || sp_eat_kw(sp, "elseif")) {
+            d->kw_elif = sp_expect_str(sp, "elif keyword");
         } else if (sp_eat_kw(sp, "else")) {
             d->kw_else = sp_expect_str(sp, "else keyword");
         } else if (sp_eat_kw(sp, "endif")) {
@@ -1534,6 +1770,79 @@ static void sp_parse_table_decl(SpecParser *sp) {
     sp_eat(sp, ST_SEMI);
     BootTableDecl td = { name, scoped };
     PIR_VEC_PUSH(&sp->spec->tables, td);
+}
+
+static void sp_parse_var_decl(SpecParser *sp) {
+    const char *name = sp_expect_ident(sp, "global var name");
+    sp_expect(sp, ST_EQ, "'='");
+    BootExpr *init = sp_parse_expr(sp);
+    sp_eat(sp, ST_SEMI);
+    BootGlobalDecl gd = { name, init };
+    PIR_VEC_PUSH(&sp->spec->globals, gd);
+}
+
+static bool sp_parse_top_items(SpecParser *sp);
+
+static char *sp_read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, f);
+    buf[got] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void sp_parse_include(SpecParser *sp) {
+    const char *rel = sp_expect_str(sp, "include path");
+    sp_eat(sp, ST_SEMI);
+    if (sp->failed || !rel[0]) return;
+
+    const char *full = rel;
+    if (rel[0] != '/' && sp->path) {
+        const char *sl = strrchr(sp->path, '/');
+        if (sl) {
+            BootStrBuf sb;
+            boot_sb_init(&sb);
+            boot_sb_append_n(&sb, sp->path, (size_t)(sl - sp->path) + 1u);
+            boot_sb_append(&sb, rel);
+            full = pir_arena_strndup(sp->arena, sb.data, sb.len);
+            boot_sb_free(&sb);
+        }
+    }
+
+    for (uint32_t i = 0u; i < sp->spec->included_paths.len; ++i) {
+        if (strcmp(sp->spec->included_paths.data[i], full) == 0) return;
+    }
+    PIR_VEC_PUSH(&sp->spec->included_paths, pir_arena_strdup(sp->arena, full));
+
+    char *inc_src = sp_read_file(full);
+    if (!inc_src) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "cannot open included spec '%s'", full);
+        sp_error(sp, buf);
+        return;
+    }
+
+    SpecParser sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.spec    = sp->spec;
+    sub.arena   = sp->arena;
+    sub.path    = full;
+    sub.src     = inc_src;
+    sub.len     = strlen(inc_src);
+    sub.line    = 1u;
+    sub.err     = sp->err;
+    sub.err_cap = sp->err_cap;
+    if (!sp_parse_top_items(&sub)) {
+        sp->failed = true;
+    }
+    free(inc_src);
 }
 
 static void sp_parse_func_decl(SpecParser *sp) {
@@ -1613,9 +1922,10 @@ static void add_punct_if_needed(BootSpec *spec, const char *lit) {
     unsigned char c0 = (unsigned char)lit[0];
     if (isalpha(c0) || c0 == '_') return; /* keyword or soft keyword */
     for (uint32_t i = 0u; i < spec->lex.puncts.len; ++i) {
-        if (strcmp(spec->lex.puncts.data[i], lit) == 0) return;
+        if (strcmp(spec->lex.puncts.data[i].text, lit) == 0) return;
     }
-    PIR_VEC_PUSH(&spec->lex.puncts, lit);
+    BootPunct bp = { lit, strlen(lit) };
+    PIR_VEC_PUSH(&spec->lex.puncts, bp);
 }
 
 static bool resolve_peg(BootSpec *spec, PegExpr *e, char *err, size_t err_cap) {
@@ -1670,19 +1980,242 @@ static bool resolve_peg(BootSpec *spec, PegExpr *e, char *err, size_t err_cap) {
     return true;
 }
 
+static bool resolve_ctx_list(BootSpec *spec, BootTokCtxItem *items, uint32_t count,
+                             char *err, size_t err_cap) {
+    for (uint32_t j = 0u; j < count; ++j) {
+        BootTokCtxItem *it = &items[j];
+        if (it->kind != BCTX_TOKEN) continue;
+        bool found = false;
+        for (uint32_t k = 0u; k < spec->lex.tokens.len; ++k) {
+            if (strcmp(spec->lex.tokens.data[k].name, it->text) == 0) {
+                it->kind_id = spec->lex.tokens.data[k].kind_id;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            snprintf(err, err_cap, "unknown token '%s' in after/not_after guard", it->text);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void resolve_expr_calls(BootSpec *spec, BootExpr *e);
+static void resolve_stmt_calls(BootSpec *spec, BootStmt *s);
+
+static void resolve_tmpl_calls(BootSpec *spec, BootTmpl *t) {
+    if (!t) return;
+    for (uint32_t i = 0u; i < t->count; ++i) {
+        if (t->parts[i].expr) resolve_expr_calls(spec, t->parts[i].expr);
+    }
+}
+
+static void resolve_expr_calls(BootSpec *spec, BootExpr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case BEXPR_NIL:
+    case BEXPR_BOOL:
+    case BEXPR_INT:
+    case BEXPR_FLOAT:
+    case BEXPR_VAR:
+        break;
+    case BEXPR_STR:
+        resolve_tmpl_calls(spec, e->u.str.tmpl);
+        break;
+    case BEXPR_LIST:
+        for (uint32_t i = 0u; i < e->u.list.count; ++i) resolve_expr_calls(spec, e->u.list.items[i]);
+        break;
+    case BEXPR_MAP:
+        for (uint32_t i = 0u; i < e->u.map.count; ++i) resolve_expr_calls(spec, e->u.map.items[i].val);
+        break;
+    case BEXPR_NODE:
+        for (uint32_t i = 0u; i < e->u.call.arg_count; ++i) resolve_expr_calls(spec, e->u.call.args[i]);
+        break;
+    case BEXPR_CALL: {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; ++i) resolve_expr_calls(spec, e->u.call.args[i]);
+        int32_t bid = boot_builtin_lookup(e->u.call.name);
+        if (bid >= 0) {
+            e->u.call.target_kind = BCALL_BUILTIN;
+            e->u.call.target_idx  = bid;
+            break;
+        }
+        bool found = false;
+        for (uint32_t i = 0u; i < spec->funcs.len; ++i) {
+            if (strcmp(spec->funcs.data[i].name, e->u.call.name) == 0) {
+                e->u.call.target_kind = BCALL_FUNC;
+                e->u.call.target_idx  = (int32_t)i;
+                found = true;
+                break;
+            }
+        }
+        if (found) break;
+        for (uint32_t i = 0u; i < spec->rule_groups.len; ++i) {
+            if (strcmp(spec->rule_groups.data[i].mode, e->u.call.name) == 0) {
+                e->u.call.target_kind = BCALL_RULE;
+                e->u.call.target_idx  = (int32_t)i;
+                break;
+            }
+        }
+        break;
+    }
+    case BEXPR_INDEX:
+    case BEXPR_FIELD:
+        resolve_expr_calls(spec, e->u.access.base);
+        resolve_expr_calls(spec, e->u.access.idx);
+        break;
+    case BEXPR_UNOP:
+    case BEXPR_BINOP:
+    case BEXPR_TERNARY:
+    case BEXPR_IF:
+        resolve_expr_calls(spec, e->u.op.lhs);
+        resolve_expr_calls(spec, e->u.op.rhs);
+        resolve_expr_calls(spec, e->u.op.third);
+        break;
+    case BEXPR_MATCH:
+        resolve_expr_calls(spec, e->u.match.scrut);
+        for (uint32_t i = 0u; i < e->u.match.arm_count; ++i) {
+            resolve_expr_calls(spec, e->u.match.arms[i].guard);
+            resolve_expr_calls(spec, e->u.match.arms[i].body);
+        }
+        break;
+    case BEXPR_BLOCK:
+        for (uint32_t i = 0u; i < e->u.block.stmt_count; ++i) resolve_stmt_calls(spec, e->u.block.stmts[i]);
+        resolve_expr_calls(spec, e->u.block.tail);
+        break;
+    }
+}
+
+static void resolve_stmt_calls(BootSpec *spec, BootStmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+    case BSTMT_EXPR:
+    case BSTMT_RETURN:
+    case BSTMT_SCOPE:
+        resolve_expr_calls(spec, s->u.expr);
+        break;
+    case BSTMT_LET:
+        resolve_expr_calls(spec, s->u.let_s.init);
+        break;
+    case BSTMT_ASSIGN:
+        resolve_expr_calls(spec, s->u.assign.target);
+        resolve_expr_calls(spec, s->u.assign.val);
+        break;
+    case BSTMT_IF:
+        resolve_expr_calls(spec, s->u.if_s.cond);
+        resolve_expr_calls(spec, s->u.if_s.then_b);
+        resolve_expr_calls(spec, s->u.if_s.else_b);
+        break;
+    case BSTMT_WHILE:
+        resolve_expr_calls(spec, s->u.while_s.cond);
+        resolve_expr_calls(spec, s->u.while_s.body);
+        break;
+    case BSTMT_FOR:
+        resolve_expr_calls(spec, s->u.for_s.iter);
+        resolve_expr_calls(spec, s->u.for_s.iter_end);
+        resolve_expr_calls(spec, s->u.for_s.body);
+        break;
+    case BSTMT_BREAK:
+    case BSTMT_CONTINUE:
+        break;
+    case BSTMT_WITH_CTX:
+        for (uint32_t i = 0u; i < s->u.with_ctx.count; ++i) {
+            resolve_expr_calls(spec, s->u.with_ctx.items[i].val);
+        }
+        resolve_expr_calls(spec, s->u.with_ctx.body);
+        break;
+    case BSTMT_PIR:
+    case BSTMT_PIR_MODULE:
+    case BSTMT_PIR_DECL_ONCE:
+        resolve_expr_calls(spec, s->u.pir_s.key);
+        resolve_tmpl_calls(spec, s->u.pir_s.tmpl);
+        break;
+    case BSTMT_PIR_FUNC:
+    case BSTMT_BLOCK_LBL:
+        resolve_expr_calls(spec, s->u.pir_s.key);
+        resolve_expr_calls(spec, s->u.pir_s.body);
+        break;
+    }
+}
+
+static void resolve_peg_action_calls(BootSpec *spec, PegExpr *e) {
+    if (!e) return;
+    if (e->action) resolve_expr_calls(spec, e->action);
+    for (uint32_t i = 0u; i < e->sub_count; ++i) {
+        resolve_peg_action_calls(spec, e->subs[i]);
+    }
+    if (e->kind == PEG_PRATT) {
+        resolve_peg_action_calls(spec, e->pratt_atom);
+        for (uint32_t i = 0u; i < e->pratt_count; ++i) {
+            resolve_peg_action_calls(spec, e->pratt_clauses[i].peg);
+            resolve_expr_calls(spec, e->pratt_clauses[i].action);
+        }
+    }
+}
+
+static void build_rule_groups(BootSpec *spec) {
+    for (uint32_t i = 0u; i < spec->rules.len; ++i) {
+        const char *mode = spec->rules.data[i].mode;
+        bool seen = false;
+        for (uint32_t g = 0u; g < spec->rule_groups.len; ++g) {
+            if (strcmp(spec->rule_groups.data[g].mode, mode) == 0) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        PIR_VEC(uint32_t) idxs = {0};
+        for (uint32_t j = i; j < spec->rules.len; ++j) {
+            if (strcmp(spec->rules.data[j].mode, mode) == 0) {
+                PIR_VEC_PUSH(&idxs, j);
+            }
+        }
+        BootRuleGroup rg;
+        rg.mode           = mode;
+        rg.count          = idxs.len;
+        rg.clause_indices = PIR_ARENA_NEW_ARRAY(&spec->arena, uint32_t, idxs.len);
+        memcpy(rg.clause_indices, idxs.data, (size_t)idxs.len * sizeof(uint32_t));
+        PIR_VEC_FREE(&idxs);
+        PIR_VEC_PUSH(&spec->rule_groups, rg);
+    }
+}
+
 static int cmp_punct_desc(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    size_t la = strlen(sa);
-    size_t lb = strlen(sb);
-    if (la != lb) return (lb > la) ? 1 : -1;
-    return strcmp(sa, sb);
+    const BootPunct *pa = (const BootPunct *)a;
+    const BootPunct *pb = (const BootPunct *)b;
+    if (pa->len != pb->len) return (pb->len > pa->len) ? 1 : -1;
+    return strcmp(pa->text, pb->text);
+}
+
+static bool sp_parse_top_items(SpecParser *sp) {
+    while (!sp->failed && sp_peek(sp)->kind != ST_EOF) {
+        if (sp_eat_kw(sp, "lexer"))           sp_parse_lexer_section(sp);
+        else if (sp_eat_kw(sp, "directives")) sp_parse_directives_section(sp);
+        else if (sp_eat_kw(sp, "grammar"))    sp_parse_grammar_section(sp);
+        else if (sp_eat_kw(sp, "rewrite"))    sp_parse_rewrite_section(sp);
+        else if (sp_eat_kw(sp, "pipeline"))   sp_parse_pipeline_section(sp);
+        else if (sp_eat_kw(sp, "table"))      sp_parse_table_decl(sp);
+        else if (sp_eat_kw(sp, "var"))        sp_parse_var_decl(sp);
+        else if (sp_eat_kw(sp, "include"))    sp_parse_include(sp);
+        else if (sp_eat_kw(sp, "func"))       sp_parse_func_decl(sp);
+        else if (sp_eat_kw(sp, "rule"))       sp_parse_rule_decl(sp);
+        else {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "unexpected top-level token '%s'", sp_peek(sp)->text);
+            sp_error(sp, buf);
+            break;
+        }
+    }
+    return !sp->failed;
 }
 
 bool boot_spec_parse(BootSpec *spec, const char *path, const char *src, char *err, size_t err_cap) {
     memset(spec, 0, sizeof(*spec));
     pir_arena_init(&spec->arena, 65536u);
     spec->spec_path = pir_arena_strdup(&spec->arena, path ? path : "<spec>");
+    if (path) {
+        PIR_VEC_PUSH(&spec->included_paths, spec->spec_path);
+    }
 
     SpecParser sp;
     memset(&sp, 0, sizeof(sp));
@@ -1695,26 +2228,35 @@ bool boot_spec_parse(BootSpec *spec, const char *path, const char *src, char *er
     sp.err     = err;
     sp.err_cap = err_cap;
 
-    while (!sp.failed && sp_peek(&sp)->kind != ST_EOF) {
-        if (sp_eat_kw(&sp, "lexer"))           sp_parse_lexer_section(&sp);
-        else if (sp_eat_kw(&sp, "directives")) sp_parse_directives_section(&sp);
-        else if (sp_eat_kw(&sp, "grammar"))    sp_parse_grammar_section(&sp);
-        else if (sp_eat_kw(&sp, "rewrite"))    sp_parse_rewrite_section(&sp);
-        else if (sp_eat_kw(&sp, "pipeline"))   sp_parse_pipeline_section(&sp);
-        else if (sp_eat_kw(&sp, "table"))      sp_parse_table_decl(&sp);
-        else if (sp_eat_kw(&sp, "func"))       sp_parse_func_decl(&sp);
-        else if (sp_eat_kw(&sp, "rule"))       sp_parse_rule_decl(&sp);
-        else {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "unexpected top-level token '%s'", sp_peek(&sp)->text);
-            sp_error(&sp, buf);
-            break;
+    if (!sp_parse_top_items(&sp)) {
+        boot_spec_destroy(spec);
+        return false;
+    }
+
+    /* Resolve after/not_after token references across all lexer sections */
+    for (uint32_t i = 0u; i < spec->lex.tokens.len; ++i) {
+        BootTokRule *tr = &spec->lex.tokens.data[i];
+        if (!resolve_ctx_list(spec, tr->after_items, tr->after_count, err, err_cap) ||
+            !resolve_ctx_list(spec, tr->not_after_items, tr->not_after_count, err, err_cap)) {
+            boot_spec_destroy(spec);
+            return false;
         }
     }
 
-    if (sp.failed) {
-        boot_spec_destroy(spec);
-        return false;
+    /* Warn on user functions shadowing builtins or duplicate function names */
+    for (uint32_t i = 0u; i < spec->funcs.len; ++i) {
+        const char *fn = spec->funcs.data[i].name;
+        if (boot_builtin_lookup(fn) >= 0) {
+            fprintf(stderr, "pirboot: warning: %s: func '%s' is shadowed by builtin of the same name\n",
+                    spec->spec_path, fn);
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (strcmp(spec->funcs.data[j].name, fn) == 0) {
+                fprintf(stderr, "pirboot: warning: %s: duplicate func '%s' (first definition wins)\n",
+                        spec->spec_path, fn);
+                break;
+            }
+        }
     }
 
     for (uint32_t i = 0u; i < spec->grammar.len; ++i) {
@@ -1725,7 +2267,28 @@ bool boot_spec_parse(BootSpec *spec, const char *path, const char *src, char *er
     }
 
     if (spec->lex.puncts.len > 1u) {
-        qsort(spec->lex.puncts.data, spec->lex.puncts.len, sizeof(const char *), cmp_punct_desc);
+        qsort(spec->lex.puncts.data, spec->lex.puncts.len, sizeof(BootPunct), cmp_punct_desc);
+    }
+
+    build_rule_groups(spec);
+
+    /* Pre-resolve all call targets (builtin / func / rule group) */
+    for (uint32_t i = 0u; i < spec->grammar.len; ++i) {
+        resolve_peg_action_calls(spec, spec->grammar.data[i].body);
+    }
+    for (uint32_t i = 0u; i < spec->rewrites.len; ++i) {
+        resolve_expr_calls(spec, spec->rewrites.data[i].guard);
+        resolve_expr_calls(spec, spec->rewrites.data[i].replacement);
+    }
+    for (uint32_t i = 0u; i < spec->globals.len; ++i) {
+        resolve_expr_calls(spec, spec->globals.data[i].init);
+    }
+    for (uint32_t i = 0u; i < spec->funcs.len; ++i) {
+        resolve_expr_calls(spec, spec->funcs.data[i].body);
+    }
+    for (uint32_t i = 0u; i < spec->rules.len; ++i) {
+        resolve_expr_calls(spec, spec->rules.data[i].guard);
+        resolve_expr_calls(spec, spec->rules.data[i].body);
     }
     return true;
 }
@@ -1753,8 +2316,11 @@ void boot_spec_destroy(BootSpec *spec) {
     PIR_VEC_FREE(&spec->grammar);
     PIR_VEC_FREE(&spec->rewrites);
     PIR_VEC_FREE(&spec->tables);
+    PIR_VEC_FREE(&spec->globals);
     PIR_VEC_FREE(&spec->pipeline);
     PIR_VEC_FREE(&spec->funcs);
     PIR_VEC_FREE(&spec->rules);
+    PIR_VEC_FREE(&spec->rule_groups);
+    PIR_VEC_FREE(&spec->included_paths);
     pir_arena_destroy(&spec->arena);
 }

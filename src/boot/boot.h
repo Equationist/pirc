@@ -37,6 +37,7 @@ typedef struct BootNode BootNode;
 
 struct BootVal {
     BootValKind kind;
+    uint32_t    str_len;  /* exact byte length when kind == BVAL_STR */
     union {
         bool        b;
         int64_t     i;
@@ -63,6 +64,9 @@ struct BootMap {
     BootMapEntry *entries;
     uint32_t      len;
     uint32_t      cap;
+    uint32_t     *buckets;    /* lazy open-addressed index when len > 8 (0=empty, idx+1, UINT32_MAX=tomb) */
+    uint32_t      bucket_cap;
+    uint32_t      tombstones;
 };
 
 struct BootNode {
@@ -119,36 +123,45 @@ typedef struct {
     const char  *open_str;
     const char  *inner_open_str;
     const char  *close_str;
+    const char  *quote_chars; /* optional quote delimiters skipped inside block/nested */
 } BootSkipRule;
 
 typedef enum {
-    TOK_CTX_NONE = 0,
-    TOK_CTX_AFTER,
-    TOK_CTX_NOT_AFTER
-} BootTokCtxKind;
+    BCTX_TOKEN = 0,  /* named token kind_id */
+    BCTX_LIT,        /* punctuation, keyword, or soft keyword literal */
+    BCTX_SOF,        /* start of file (no preceding token) */
+    BCTX_NL          /* preceded by a newline (different line from previous token) */
+} BootTokCtxItemKind;
 
 typedef struct {
-    bool        is_lit;   /* true: keyword or punct text; false: named token kind_id */
-    const char *text;
-    uint32_t    kind_id;
+    BootTokCtxItemKind kind;
+    const char        *text;
+    uint32_t           kind_id;
 } BootTokCtxItem;
 
 typedef struct {
     const char     *name;
     RxNode         *rx;
     uint32_t        kind_id;
-    BootTokCtxKind  ctx_kind;
-    BootTokCtxItem *ctx_items;
-    uint32_t        ctx_count;
+    BootTokCtxItem *after_items;
+    uint32_t        after_count;
+    BootTokCtxItem *not_after_items;
+    uint32_t        not_after_count;
+    RxNode         *followed_by;
+    RxNode         *not_followed_by;
+    bool            line_start;
+    bool            no_space;
 } BootTokRule;
 
 typedef struct {
     bool        enabled;
     bool        case_insensitive;
+    bool        line_start;
     const char *prefix;
     const char *suffix;
     const char *kw_ifdef;
     const char *kw_ifndef;
+    const char *kw_elif;
     const char *kw_else;
     const char *kw_endif;
     const char *kw_define;
@@ -156,11 +169,16 @@ typedef struct {
 } BootDirectives;
 
 typedef struct {
+    const char *text;
+    size_t      len;
+} BootPunct;
+
+typedef struct {
     bool         case_insensitive;
     PIR_VEC(BootSkipRule) skips;
     PIR_VEC(BootTokRule)  tokens;
     PIR_VEC(const char *) keywords;
-    PIR_VEC(const char *) puncts; /* auto-collected from grammar, sorted longest-first */
+    PIR_VEC(BootPunct)    puncts; /* auto-collected from grammar, sorted longest-first */
     BootDirectives        dirs;
 } BootLexSpec;
 
@@ -244,6 +262,8 @@ typedef enum {
     BPAT_STR,
     BPAT_NODE,         /* Tag(p1, p2, ...) */
     BPAT_LIST,         /* [p1, p2] or [p1, ..rest] */
+    BPAT_MAP,          /* { k1: p1, k2: p2 } */
+    BPAT_AS,           /* name @ pat */
     BPAT_OR            /* p1 | p2 */
 } BootPatKind;
 
@@ -251,14 +271,33 @@ typedef struct BootExpr BootExpr;
 typedef struct BootStmt BootStmt;
 typedef struct BootPat BootPat;
 
+typedef struct {
+    const char *lit;
+    uint32_t    lit_len;
+    BootExpr   *expr;
+} BootTmplPart;
+
+typedef struct {
+    BootTmplPart *parts;
+    uint32_t      count;
+} BootTmpl;
+
+typedef enum {
+    BCALL_UNRESOLVED = 0,
+    BCALL_BUILTIN,
+    BCALL_FUNC,
+    BCALL_RULE
+} BootCallTargetKind;
+
 struct BootPat {
-    BootPatKind kind;
-    const char *name;     /* VAR or NODE tag */
-    int64_t     ival;
-    bool        bval;
-    BootPat   **sub;
-    uint32_t    sub_count;
-    bool        has_rest; /* for BPAT_LIST: last sub is rest var */
+    BootPatKind  kind;
+    const char  *name;     /* VAR, AS, or NODE tag */
+    int64_t      ival;
+    bool         bval;
+    BootPat    **sub;
+    const char **map_keys; /* for BPAT_MAP */
+    uint32_t     sub_count;
+    bool         has_rest; /* for BPAT_LIST: last sub is rest var */
 };
 
 typedef struct {
@@ -281,6 +320,11 @@ struct BootExpr {
         double      f;
         const char *s;
         struct {
+            const char *s;
+            uint32_t    len;
+            BootTmpl   *tmpl; /* non-NULL if string has $(...) or \$ */
+        } str;
+        struct {
             BootExpr **items;
             uint32_t   count;
         } list;
@@ -289,9 +333,11 @@ struct BootExpr {
             uint32_t        count;
         } map;
         struct {
-            const char *name;
-            BootExpr  **args;
-            uint32_t    arg_count;
+            const char        *name;
+            BootExpr         **args;
+            uint32_t           arg_count;
+            BootCallTargetKind target_kind;
+            int32_t            target_idx;
         } call;
         struct {
             BootExpr   *base;
@@ -341,7 +387,9 @@ struct BootStmt {
         } while_s;
         struct {
             BootPat  *pat;
+            BootPat  *pat2;     /* optional second pattern for `for i, x in list` / `for k, v in map` */
             BootExpr *iter;
+            BootExpr *iter_end; /* non-NULL for `for i in start..end` */
             BootExpr *body;
         } for_s;
         struct {
@@ -350,9 +398,9 @@ struct BootStmt {
             BootExpr       *body;
         } with_ctx;
         struct {
-            const char *tmpl;
-            BootExpr   *key;   /* for pir_decl_once or pir_func or block_lbl */
-            BootExpr   *body;  /* for pir_func or block_lbl */
+            BootTmpl *tmpl;
+            BootExpr *key;   /* for pir_decl_once or pir_func or block_lbl */
+            BootExpr *body;  /* for pir_func or block_lbl */
         } pir_s;
     } u;
 };
@@ -403,6 +451,7 @@ struct PegExpr {
     const char *text;       /* LIT, TOKEN, RULE, BIND name */
     uint32_t    tok_kind;   /* resolved token kind for PEG_TOKEN */
     int32_t     rule_idx;   /* resolved rule index for PEG_RULE */
+    int32_t     min_prec;   /* optional minimum Pratt precedence for `rule@prec` */
     PegExpr   **subs;
     uint32_t    sub_count;
     BootExpr   *action;     /* optional -> action on PEG_SEQ */
@@ -450,14 +499,28 @@ typedef struct {
 } BootRuleClause;
 
 typedef struct {
+    const char *name;
+    BootExpr   *init;
+} BootGlobalDecl;
+
+typedef struct {
+    const char *mode;
+    uint32_t   *clause_indices;
+    uint32_t    count;
+} BootRuleGroup;
+
+typedef struct {
     PirArena                  arena;
     BootLexSpec               lex;
     PIR_VEC(BootGramRule)     grammar;
     PIR_VEC(BootRewriteRule)  rewrites;
     PIR_VEC(BootTableDecl)    tables;
+    PIR_VEC(BootGlobalDecl)   globals;
     PIR_VEC(const char *)     pipeline;
     PIR_VEC(BootFuncDecl)     funcs;
     PIR_VEC(BootRuleClause)   rules;
+    PIR_VEC(BootRuleGroup)    rule_groups;
+    PIR_VEC(const char *)     included_paths;
     const char               *spec_path;
 } BootSpec;
 
@@ -472,9 +535,26 @@ typedef struct {
 } BootStrBuf;
 
 typedef struct {
-    const char *key;
+    const char *bytes;
+    size_t      len;
     const char *sym;
+    uint64_t    hash;
 } BootInternEntry;
+
+typedef struct {
+    BootInternEntry *entries;
+    uint32_t         len;
+    uint32_t         cap;
+    uint32_t        *buckets;
+    uint32_t         bucket_cap;
+} BootInternTable;
+
+typedef struct {
+    const char *func_header;
+    BootStrBuf  entry_allocas;
+    BootStrBuf  func_body;
+    bool        terminated;
+} PirFuncFrame;
 
 typedef struct {
     PirArena    *arena;
@@ -483,17 +563,13 @@ typedef struct {
     BootStrBuf   data_buf;     /* interned string/rodata */
     BootStrBuf   funcs_buf;    /* completed function bodies */
 
-    /* Active function state (supports nesting via saved state if needed) */
-    bool         in_func;
-    const char  *func_header;
-    BootStrBuf   entry_allocas;
-    BootStrBuf   func_body;
-    bool         terminated;
+    /* Nestable stack of active function frames */
+    PIR_VEC(PirFuncFrame) func_stack;
 
-    PirSymSet    decl_once;
-    PIR_VEC(BootInternEntry) str_interns;
-    PIR_VEC(BootInternEntry) cstr_interns;
-    uint64_t     fresh_counter;
+    PirSymSet       decl_once;
+    BootInternTable str_interns;
+    BootInternTable cstr_interns;
+    uint64_t        fresh_counter;
 } PirEmitter;
 
 /* =========================================================================
@@ -524,6 +600,7 @@ typedef struct BootEvalCtx {
 
     BootTableInst  *tables;
     uint32_t        table_count;
+    BootMap        *globals;      /* top-level `var` declarations */
 
     /* Dynamic context stack (`with ctx(...)`) */
     BootMap       **ctx_stack;
@@ -535,6 +612,7 @@ typedef struct BootEvalCtx {
     uint32_t        ptr_bytes;
     bool            big_endian;
     const char     *source_file;
+    PIR_VEC(const char *) input_files;
     PIR_VEC(BootDefine)   defines;
     PIR_VEC(const char *) search_paths;
     PIR_VEC(const char *) parsed_files;
@@ -587,13 +665,16 @@ const char *pir_emit_alloca_bytes(PirEmitter *em, int64_t nbytes, int64_t align)
 void pir_emit_inst_text(PirEmitter *em, const char *text);
 void pir_emit_label(PirEmitter *em, const char *lbl);
 void pir_emit_fallthrough(PirEmitter *em, const char *lbl);
+bool pir_emit_is_terminated(const PirEmitter *em);
 void pir_emit_write_module(const PirEmitter *em, FILE *out);
 
 /* eval.c */
+int32_t boot_builtin_lookup(const char *name);
 void boot_eval_init(BootEvalCtx *ctx, BootSpec *spec);
 void boot_eval_destroy(BootEvalCtx *ctx);
 void boot_eval_add_define(BootEvalCtx *ctx, const char *name, const char *val);
 void boot_eval_add_search_path(BootEvalCtx *ctx, const char *dir);
+void boot_eval_add_input_file(BootEvalCtx *ctx, const char *path);
 void boot_eval_set_target(BootEvalCtx *ctx, const char *triple);
 
 BootVal   boot_val_nil(void);
@@ -601,6 +682,7 @@ BootVal   boot_val_bool(bool b);
 BootVal   boot_val_int(int64_t i);
 BootVal   boot_val_float(double f);
 BootVal   boot_val_str(const char *s);
+BootVal   boot_val_str_n(const char *s, size_t len);
 BootList *boot_list_new(BootEvalCtx *ctx);
 void      boot_list_push(BootList *l, BootVal v);
 BootMap  *boot_map_new(BootEvalCtx *ctx);

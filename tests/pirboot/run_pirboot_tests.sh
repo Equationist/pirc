@@ -49,6 +49,21 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+echo "[pirboot] 1b. Metalanguage feature suite: meta_features.pbl..."
+"$PIRBOOT" "$ROOT/tests/pirboot/meta_features.pbl" -D PICK_ELIF "$ROOT/tests/pirboot/meta_features.src" "$ROOT/tests/pirboot/smoke_cond.pas" -o "$TMP_DIR/meta_features.pir"
+"$PIRC" --verify-hir "$TMP_DIR/meta_features.pir"
+set +e
+"$PIRC" --interp "$TMP_DIR/meta_features.pir"
+RC_META=$?
+set -e
+if [ "$RC_META" -eq 42 ]; then
+    echo "  PASS [meta_features => 42]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [meta_features]: expected 42, got $RC_META"
+    FAIL=$((FAIL + 1))
+fi
+
 echo "[pirboot] 2. Hare proof-of-concept: boot/hare.pbl against all 14 tests/hare/*.ha..."
 HARE_RT="$ROOT/frontends/hare-pir/runtime/hare_pir_rt.c"
 for f in "$ROOT"/tests/hare/[0-9][0-9]_*.ha; do

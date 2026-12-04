@@ -14,7 +14,10 @@
  * ========================================================================= */
 
 typedef struct {
-    uint64_t key;     /* ((uint64_t)(rule_idx + 1) << 32) | pos ; 0 = empty */
+    bool     used;
+    int32_t  rule_idx;
+    int32_t  min_prec;
+    uint32_t pos;
     bool     ok;
     uint32_t end_pos;
     BootVal  val;
@@ -40,7 +43,9 @@ static void memo_destroy(MemoTable *m) {
     m->len   = 0u;
 }
 
-static uint32_t memo_hash(uint64_t k) {
+static uint32_t memo_hash(int32_t rule_idx, int32_t min_prec, uint32_t pos) {
+    uint64_t k = ((uint64_t)(uint32_t)(rule_idx + 1) << 32) | (uint64_t)pos;
+    k ^= (uint64_t)(uint32_t)min_prec * 0x9e3779b97f4a7c15ULL;
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
     k ^= k >> 33;
@@ -55,9 +60,9 @@ static void memo_grow(MemoTable *m) {
     if (!ns) abort();
     uint32_t mask = ncap - 1u;
     for (uint32_t i = 0u; i < m->cap; ++i) {
-        if (m->slots[i].key == 0u) continue;
-        uint32_t idx = memo_hash(m->slots[i].key) & mask;
-        while (ns[idx].key != 0u) idx = (idx + 1u) & mask;
+        if (!m->slots[i].used) continue;
+        uint32_t idx = memo_hash(m->slots[i].rule_idx, m->slots[i].min_prec, m->slots[i].pos) & mask;
+        while (ns[idx].used) idx = (idx + 1u) & mask;
         ns[idx] = m->slots[i];
     }
     free(m->slots);
@@ -65,13 +70,14 @@ static void memo_grow(MemoTable *m) {
     m->cap   = ncap;
 }
 
-static bool memo_get(const MemoTable *m, int32_t rule_idx, uint32_t pos,
+static bool memo_get(const MemoTable *m, int32_t rule_idx, int32_t min_prec, uint32_t pos,
                      bool *out_ok, uint32_t *out_end, BootVal *out_val) {
-    uint64_t key  = ((uint64_t)(uint32_t)(rule_idx + 1) << 32) | (uint64_t)pos;
     uint32_t mask = m->cap - 1u;
-    uint32_t idx  = memo_hash(key) & mask;
-    while (m->slots[idx].key != 0u) {
-        if (m->slots[idx].key == key) {
+    uint32_t idx  = memo_hash(rule_idx, min_prec, pos) & mask;
+    while (m->slots[idx].used) {
+        if (m->slots[idx].rule_idx == rule_idx &&
+            m->slots[idx].min_prec == min_prec &&
+            m->slots[idx].pos == pos) {
             *out_ok  = m->slots[idx].ok;
             *out_end = m->slots[idx].end_pos;
             *out_val = m->slots[idx].val;
@@ -82,20 +88,25 @@ static bool memo_get(const MemoTable *m, int32_t rule_idx, uint32_t pos,
     return false;
 }
 
-static void memo_put(MemoTable *m, int32_t rule_idx, uint32_t pos,
+static void memo_put(MemoTable *m, int32_t rule_idx, int32_t min_prec, uint32_t pos,
                      bool ok, uint32_t end_pos, BootVal val) {
     if (m->len >= m->cap / 2u) memo_grow(m);
-    uint64_t key  = ((uint64_t)(uint32_t)(rule_idx + 1) << 32) | (uint64_t)pos;
     uint32_t mask = m->cap - 1u;
-    uint32_t idx  = memo_hash(key) & mask;
-    while (m->slots[idx].key != 0u && m->slots[idx].key != key) {
+    uint32_t idx  = memo_hash(rule_idx, min_prec, pos) & mask;
+    while (m->slots[idx].used &&
+           !(m->slots[idx].rule_idx == rule_idx &&
+             m->slots[idx].min_prec == min_prec &&
+             m->slots[idx].pos == pos)) {
         idx = (idx + 1u) & mask;
     }
-    if (m->slots[idx].key == 0u) m->len++;
-    m->slots[idx].key     = key;
-    m->slots[idx].ok      = ok;
-    m->slots[idx].end_pos = end_pos;
-    m->slots[idx].val     = val;
+    if (!m->slots[idx].used) m->len++;
+    m->slots[idx].used     = true;
+    m->slots[idx].rule_idx = rule_idx;
+    m->slots[idx].min_prec = min_prec;
+    m->slots[idx].pos      = pos;
+    m->slots[idx].ok       = ok;
+    m->slots[idx].end_pos  = end_pos;
+    m->slots[idx].val      = val;
 }
 
 /* =========================================================================
@@ -142,13 +153,24 @@ static bool lit_matches(const PegParser *p, const SrcToken *tok, const char *lit
 
 static bool peg_eval(PegParser *p, const PegExpr *e, uint32_t *pos,
                      BootMap *binds, BootVal *out);
+static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
+                           bool gate_prefix, uint32_t *pos, BootVal *out);
 
-static bool peg_eval_rule(PegParser *p, int32_t rule_idx, uint32_t *pos, BootVal *out) {
+/* Unwrap a single-item PEG_SEQ without action to find an underlying PEG_PRATT */
+static const PegExpr *unwrap_pratt(const PegExpr *e) {
+    while (e && e->kind == PEG_SEQ && e->sub_count == 1u && e->action == NULL) {
+        e = e->subs[0];
+    }
+    return (e && e->kind == PEG_PRATT) ? e : NULL;
+}
+
+static bool peg_eval_rule(PegParser *p, int32_t rule_idx, int32_t min_prec,
+                          uint32_t *pos, BootVal *out) {
     uint32_t start_pos = *pos;
     bool     cached_ok = false;
     uint32_t cached_end = 0u;
     BootVal  cached_val = boot_val_nil();
-    if (memo_get(&p->memo, rule_idx, start_pos, &cached_ok, &cached_end, &cached_val)) {
+    if (memo_get(&p->memo, rule_idx, min_prec, start_pos, &cached_ok, &cached_end, &cached_val)) {
         if (cached_ok) {
             *pos = cached_end;
             *out = cached_val;
@@ -159,9 +181,11 @@ static bool peg_eval_rule(PegParser *p, int32_t rule_idx, uint32_t *pos, BootVal
     const BootGramRule *rule = &p->ctx->spec->grammar.data[rule_idx];
     uint32_t cur = start_pos;
     BootVal  res = boot_val_nil();
-    bool ok = peg_eval(p, rule->body, &cur, NULL, &res);
+    const PegExpr *pratt = (min_prec > 0) ? unwrap_pratt(rule->body) : NULL;
+    bool ok = pratt ? peg_eval_pratt(p, pratt, min_prec, true, &cur, &res)
+                    : peg_eval(p, rule->body, &cur, NULL, &res);
     if (p->fatal) return false;
-    memo_put(&p->memo, rule_idx, start_pos, ok, cur, res);
+    memo_put(&p->memo, rule_idx, min_prec, start_pos, ok, cur, res);
     if (ok) {
         *pos = cur;
         *out = res;
@@ -170,7 +194,7 @@ static bool peg_eval_rule(PegParser *p, int32_t rule_idx, uint32_t *pos, BootVal
 }
 
 static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
-                           uint32_t *pos, BootVal *out) {
+                           bool gate_prefix, uint32_t *pos, BootVal *out) {
     uint32_t start_pos = *pos;
     BootVal  lhs       = boot_val_nil();
     bool     got_lhs   = false;
@@ -178,6 +202,7 @@ static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
     /* 1. Try prefix clauses in declaration order */
     for (uint32_t i = 0u; i < pe->pratt_count; ++i) {
         const PrattClause *cl = &pe->pratt_clauses[i];
+        if (gate_prefix && cl->prec < min_prec) continue;
         if (cl->kind == PRATT_PREFIX_OP) {
             const SrcToken *tok = &p->ts->tokens[*pos];
             const char *matched_op = NULL;
@@ -191,7 +216,7 @@ static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
             uint32_t saved = *pos;
             (*pos)++;
             BootVal rhs = boot_val_nil();
-            if (!peg_eval_pratt(p, pe, cl->prec, pos, &rhs)) {
+            if (!peg_eval_pratt(p, pe, cl->prec, false, pos, &rhs)) {
                 *pos = saved;
                 if (p->fatal) return false;
                 continue;
@@ -218,7 +243,7 @@ static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
                 continue;
             }
             BootVal rhs = boot_val_nil();
-            if (!peg_eval_pratt(p, pe, cl->prec, pos, &rhs)) {
+            if (!peg_eval_pratt(p, pe, cl->prec, false, pos, &rhs)) {
                 *pos = saved;
                 if (p->fatal) return false;
                 continue;
@@ -301,7 +326,7 @@ static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
                     (*pos)++;
                     int32_t next_min = (cl->kind == PRATT_LEFT) ? (cl->prec + 1) : cl->prec;
                     BootVal rhs = boot_val_nil();
-                    if (!peg_eval_pratt(p, pe, next_min, pos, &rhs)) {
+                    if (!peg_eval_pratt(p, pe, next_min, false, pos, &rhs)) {
                         *pos = saved;
                         if (p->fatal) return false;
                         continue;
@@ -331,7 +356,7 @@ static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
                     }
                     int32_t next_min = (cl->kind == PRATT_INFIX_LEFT) ? (cl->prec + 1) : cl->prec;
                     BootVal rhs = boot_val_nil();
-                    if (!peg_eval_pratt(p, pe, next_min, pos, &rhs)) {
+                    if (!peg_eval_pratt(p, pe, next_min, false, pos, &rhs)) {
                         *pos = saved;
                         if (p->fatal) return false;
                         continue;
@@ -388,7 +413,7 @@ static bool peg_eval(PegParser *p, const PegExpr *e, uint32_t *pos,
             p->fatal = true;
             return false;
         }
-        return peg_eval_rule(p, e->rule_idx, pos, out);
+        return peg_eval_rule(p, e->rule_idx, e->min_prec, pos, out);
     }
     case PEG_BIND: {
         BootVal v = boot_val_nil();
@@ -558,7 +583,7 @@ static bool peg_eval(PegParser *p, const PegExpr *e, uint32_t *pos,
         return true;
     }
     case PEG_PRATT: {
-        return peg_eval_pratt(p, e, 0, pos, out);
+        return peg_eval_pratt(p, e, 0, false, pos, out);
     }
     }
     return false;
@@ -594,7 +619,7 @@ bool boot_parse_tokens(BootEvalCtx *ctx, const SrcTokenStream *ts,
 
     uint32_t pos = 0u;
     BootVal  ast = boot_val_nil();
-    bool ok = peg_eval_rule(&p, start_idx, &pos, &ast);
+    bool ok = peg_eval_rule(&p, start_idx, 0, &pos, &ast);
 
     if (p.fatal) {
         memo_destroy(&p.memo);

@@ -16,7 +16,7 @@ lexer {
   token BASED  /[0-9][0-9_]*#[0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?#([eE][+\-]?[0-9][0-9_]*)?/
   token INT    /[0-9][0-9_]*([eE]\+?[0-9][0-9_]*)?/
   token STRING /"([^"\n\r]|"")*"/
-  token CHAR   /'[^\n\r]'/ not_after(IDENT, ")", "all")
+  token CHAR   /'[^\n\r]'/ not_after(IDENT, ")", "all", STRING)
   token IDENT  /[a-zA-Z][a-zA-Z0-9_]*/
 
   keywords
@@ -424,20 +424,7 @@ grammar {
   }
 
   // Simple expression (prec >= 30 — stops before relational/logical/`..`/`=>`/`|`/`in`)
-  simple_expr := pratt(primary) {
-    postfix 90: "." "all" -> Deref($lhs)
-    postfix 90: "." fld:IDENT -> Field($lhs, fld)
-    postfix 90: "." op:STRING -> Field($lhs, op)
-    postfix 90: "(" args:sep_by1(call_arg, ",") ")" -> Call($lhs, args)
-    postfix 90: "'" "(" elems:agg_list ")" -> QualAgg($lhs, elems)
-    postfix 90: "'" attr:attr_name -> Attr($lhs, attr)
-
-    right  60: "**" -> BinOp("**", $lhs, $rhs)
-    prefix 60: "not" | "abs" -> UnOp($op, $rhs)
-    left   50: "*" | "/" | "mod" | "rem" -> BinOp($op, $lhs, $rhs)
-    prefix 40: "+" | "-" -> UnOp($op, $rhs)
-    left   30: "+" | "-" | "&" -> BinOp($op, $lhs, $rhs)
-  }
+  simple_expr := expr@30
 
   // Name expression (identifier/primary + postfix chain only)
   name_expr := pratt(name_primary) {
@@ -533,17 +520,7 @@ pipeline {
 // Utility Helpers
 // =============================================================================
 
-func clean_num_str(s) -> {
-  let out = ""
-  let i = 0
-  let n = len(s)
-  while i < n {
-    let ch = substr(s, i, 1)
-    if ch != "_" { out = out + ch }
-    i = i + 1
-  }
-  return out
-}
+func clean_num_str(s) -> replace(s, "_", "")
 
 func parse_ada_int(s) -> {
   let c = clean_num_str(s)
@@ -555,8 +532,7 @@ func parse_ada_int(s) -> {
     if starts_with(exp_s, "+") { exp_s = substr(exp_s, 1, len(exp_s) - 1) }
     let e = parse_int(exp_s)
     let r = base
-    let k = 0
-    while k < e { r = r * 10; k = k + 1 }
+    for _ in 0..e { r *= 10 }
     return r
   }
   return parse_int(c)
@@ -569,25 +545,13 @@ func parse_ada_based(s) -> {
   let rest = substr(c, h1 + 1, len(c) - h1 - 1)
   let h2 = index_of(rest, "#")
   let digits = substr(rest, 0, h2)
-  let val = 0
-  let i = 0
-  let n = len(digits)
-  while i < n {
-    let ch = upper(substr(digits, i, 1))
-    let d = 0
-    let o = ord(ch)
-    if o >= 48 && o <= 57 { d = o - 48 }
-    else if o >= 65 && o <= 70 { d = o - 55 }
-    val = val * base + d
-    i = i + 1
-  }
+  let val = parse_int(digits, base)
   let after = substr(rest, h2 + 1, len(rest) - h2 - 1)
   if len(after) > 1 {
     let exp_s = substr(after, 1, len(after) - 1)
     if starts_with(exp_s, "+") { exp_s = substr(exp_s, 1, len(exp_s) - 1) }
     let e = parse_int(exp_s)
-    let k = 0
-    while k < e { val = val * base; k = k + 1 }
+    for _ in 0..e { val *= base }
   }
   return val
 }

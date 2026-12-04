@@ -5,9 +5,9 @@ lexer {
   case_insensitive false
   skip /[\s]+/
   skip /\/\/[^\n]*/
-  skip nested("#[", "[", "]")
+  skip nested("#[", "[", "]") quotes("\"")
 
-  token FLOAT  /0[xX][0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?[pP][+-]?[0-9_]+(f32|f64)?|[0-9][0-9_]*\.[0-9_]+([eE][+-]?[0-9_]+)?(f32|f64)?|[0-9][0-9_]*[eE]-[0-9_]+(f32|f64)?|[0-9][0-9_]*[eE][+-]?[0-9_]+(f32|f64)|[0-9][0-9_]*(f32|f64)/
+  token FLOAT  /0[xX][0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?[pP][+-]?[0-9_]+(f32|f64)?|[0-9][0-9_]*\.[0-9_]+([eE][+-]?[0-9_]+)?(f32|f64)?|[0-9][0-9_]*[eE]-[0-9_]+(f32|f64)?|[0-9][0-9_]*[eE][+-]?[0-9_]+(f32|f64)|[0-9][0-9_]*(f32|f64)/ not_after(".")
   token INT    /0[xX][0-9a-fA-F_]+([iu](8|16|32|64)?|z)?|0[bB][01_]+([iu](8|16|32|64)?|z)?|0[oO][0-7_]+([iu](8|16|32|64)?|z)?|[0-9][0-9_]*([eE][+]?[0-9_]+)?([iu](8|16|32|64)?|z)?/
   token RAWSTR /`[^`]*`/
   token STR    /"([^"\\]|\\.)*"/
@@ -159,7 +159,6 @@ grammar {
   // ---- Expressions (Pratt + Hare Atoms) ----
   expr := pratt(atom) {
     postfix 95: "." fld:IDENT                             -> Field($lhs, fld)
-    postfix 95: "." fl:FLOAT sfx:IDENT?                   -> TupleIdxChain($lhs, fl)
     postfix 95: "." idx:INT                               -> TupleIdx($lhs, parse_hare_int(idx).val)
     postfix 95: "(" args:sep_end_by(call_arg, ",") ")"    -> Call($lhs, args)
     postfix 95: "[" lo:expr? ".." hi:expr? "]"            -> Subslice($lhs, lo, hi)
@@ -312,13 +311,6 @@ grammar {
 // =========================================================================
 // Global & Scoped Tables
 // =========================================================================
-
-rewrite {
-  TupleIdxChain(base, fl) -> {
-    let ps = split(fl, ".")
-    TupleIdx(TupleIdx(base, parse_int(ps[0])), parse_hare_int(ps[1]).val)
-  }
-}
 
 table types      = map         // type name -> TypeInfo
 table type_defs  = map         // type name -> { node, mod, resolving }
