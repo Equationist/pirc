@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared declarations for bidirectional slimcc-pir <-> clang ABI interop:
  *   1. AAPCS64 HFAs containing zero-width unnamed bitfields (`int : 0`).

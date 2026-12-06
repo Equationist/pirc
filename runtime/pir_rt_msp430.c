@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Freestanding C99 runtime for bare-metal TI MSP430 (16-bit Von Neumann).
  */

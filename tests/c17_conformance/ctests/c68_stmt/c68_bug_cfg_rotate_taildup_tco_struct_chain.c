@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.8 — Adversarial simplify_cfg.c stress:
  *  - Loop rotation (try_rotate_one_loop) where header phi/IV values are used

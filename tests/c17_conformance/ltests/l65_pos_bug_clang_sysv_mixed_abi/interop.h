@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared declarations for bidirectional slimcc-pir <-> clang SysV AMD64
  * mixed-register struct ABI, all-or-nothing register exhaustion, and

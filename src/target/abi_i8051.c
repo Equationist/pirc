@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* Intel 8051 / MCS-51 (i8051-unknown-elf) C ABI Classifier — delegates to shared 16-bit MCU ABI. */

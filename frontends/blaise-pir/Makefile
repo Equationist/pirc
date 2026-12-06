@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # Makefile for blaise-pir: Zero-binary-bootstrap Blaise ICodeGen -> PIR backend
 # Builds bin/blaise-pir from source using only make, CC, linker, POSIX sh,

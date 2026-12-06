@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # Milestone M7.5: 3-Stage Self-Hosting Bootstrap Verification Gate (aarch64-apple-darwin)
 #

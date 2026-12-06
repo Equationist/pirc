@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.16.2, §7.17 — Atomic compound assignments on
  * float, double, pointers (scaled), _Bool, uint8_t/uint16_t (wrapping),

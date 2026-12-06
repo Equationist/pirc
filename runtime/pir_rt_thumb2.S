@@ -1,5 +1,5 @@
 @ Copyright (c) 2026 Ummon Karpe
-@ SPDX-License-Identifier: BSD-3-Clause
+@ SPDX-License-Identifier: MIT
 @
 @ Bare-metal Cortex-M7 / ARMv7E-M Thumb-2 startup, ARM semihosting I/O & exit,
 @ fault trap handler, and setjmp/longjmp for QEMU -M mps2-an500.

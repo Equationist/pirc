@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 Chapter 14 I/O Runtime Specification (replaces ada_io.c).
 -- Implements Text_IO, Sequential_IO, Direct_IO, and Low_Level_IO on top of

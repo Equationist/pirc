@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Compiled by Clang: verifies bidirectional ABI compatibility with slimcc-pir
  * for _Alignas(16) mixed [INTEGER, SSE] structs, _Alignas(16) HFAs (both fixed

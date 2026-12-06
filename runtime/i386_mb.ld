@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal Multiboot1 linker script for QEMU i386 (-kernel).
  * Loads at 1 MiB (0x00100000) with 16 MiB RAM.

@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # Makefile for ada-pir (DIANA Ada 83 -> PIR frontend + runtime + RTL image)
 # 100% zero-GNAT, zero-prebuilt-binary bootstrap via pirboot + boot/stage0/ada_s0.adb.

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ACVC 1.11 (Ada 83 Compiler Validation Capability) parallel test runner
  * for ada-pir + pirc.

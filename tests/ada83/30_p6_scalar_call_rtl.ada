@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Pass-6 regression test: Waves W2, W3, W4 (signed enum rep, Unchecked_Conversion,
 -- fixed/float attrs & conversions, subprogram calls, access/disc/saved-range checks).
 

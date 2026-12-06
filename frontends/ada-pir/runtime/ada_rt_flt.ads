@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Exact IEEE-754 binary64 <-> decimal conversion in pure Ada 83.
 -- Replaces libc strtod(), snprintf("%.*f"/"%.*E"), and libm ldexp().

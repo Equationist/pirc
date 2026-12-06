@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Self-contained strict-C99 Intel 8051 (MCS-51) Two-Pass Assembler, Garbage-Collecting
  * Linker, and Exact Intel MCS-51 Machine-Cycle Simulator (AT89C51 / Table 2-1 timing).

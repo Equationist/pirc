@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Shared low-level bindings for the pure-Ada 83 runtime.
 -- Imports:

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) Annex F / IEEE-754 — Floating-point signed-zero,
  * NaN, Inf, and algebraic-identity traps in GVN/CSE/select/constant folding.

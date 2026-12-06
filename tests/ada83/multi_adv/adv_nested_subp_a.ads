@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Regression [Audit-B2]: Nested subprogram subunit A -> B -> C with spec in A.
 
 package Adv_Nested_Subp_A is

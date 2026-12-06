@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 Core Runtime Specification (replaces ada_rt.c).
 -- Backed by Ada_Rt_Sys (PIR PAL + platform-independent PIR primitives).

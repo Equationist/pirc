@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal SPARCv9 (QEMU -M sun4u, MMU off, 128MB physical RAM at 0x00000000).
  * Loaded directly at 0x00100000 via `-device loader,file=prog.elf` and entered

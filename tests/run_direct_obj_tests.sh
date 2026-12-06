@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Direct Object Emission Differential Test Gate:
 # Verifies zero-subprocess direct object generation (--direct-obj -c) across:

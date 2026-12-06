@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.2.7 / §6.5.15 / §6.6 / §6.7.6.3 / §6.7.9 —
  * Regression tests for:

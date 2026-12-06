@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 
 //! Module-level PIR v0.3.0 HIR state: type classification, C-ABI aggregate type
 //! definitions, indirect call signatures, deterministic symbol naming, worklists,

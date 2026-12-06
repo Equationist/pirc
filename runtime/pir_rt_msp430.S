@@ -1,5 +1,5 @@
 ; Copyright (c) 2026 Ummon Karpe
-; SPDX-License-Identifier: BSD-3-Clause
+; SPDX-License-Identifier: MIT
 ;
 ; Bare-metal TI MSP430 startup, MMIO I/O (0x0020 putc, 0x0022 exit),
 ; __mspabi_mpyi / __mspabi_mpyl, and __pir_setjmp / __pir_longjmp.

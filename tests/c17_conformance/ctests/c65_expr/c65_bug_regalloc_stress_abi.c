@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.2.2 — Real-world register allocator & ABI copy-cycle bugs:
  *   - Argument-reversal call callee(h, g, f, e, d, c, b, a) creates 4 simultaneous

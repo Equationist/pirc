@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 
 -- ada83_bind -- Ada 83 Program Library Binder (LRM Chapter 10)
 -- Validates library consistency (LRM 10.3/10.5), selects live .o files,

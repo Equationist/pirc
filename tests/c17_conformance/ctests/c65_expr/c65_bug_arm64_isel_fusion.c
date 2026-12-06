@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 — Backend ISel fusion edge cases (ARM64 & x64):
  *   - ror / rorv fusion: OR, XOR, and ADD rotate idioms (32-bit & 64-bit)

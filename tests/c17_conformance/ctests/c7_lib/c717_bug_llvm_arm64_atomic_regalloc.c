@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.17 — Real-world compiler bug regressions:
  *   - LLVM AArch64 atomic LL/SC + large stack frame + high register pressure +

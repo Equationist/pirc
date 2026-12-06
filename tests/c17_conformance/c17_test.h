@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Strict ISO C17 (ISO/IEC 9899:2018) conformance test reporting harness
  * (inspired by ACVC REPORT).

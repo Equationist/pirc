@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Freestanding C99 runtime helpers for bare-metal ARM Thumb-2 (Cortex-M7 MPS2-AN500).
  */

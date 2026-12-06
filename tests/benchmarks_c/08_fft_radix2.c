@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* Iterative Cooley-Tukey Radix-2 FFT (N = 65536, double precision, pure C99). */

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Freestanding bare-metal PowerPC 64-bit Little-Endian runtime for QEMU pseries (x-vof=on).
  */

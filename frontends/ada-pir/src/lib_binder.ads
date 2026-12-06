@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 
 -- Pure-Ada Ada 83 Program Library Metadata & Binder (LRM Chapter 10)
 -- Extracts compilation unit metadata directly from attributed DIANA ASTs

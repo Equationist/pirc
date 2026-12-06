@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Regression tests for Track Fix_A5b (zig-pir):
 // - P0 assembleModule() ordering (extern func registering C-ABI type before emission)

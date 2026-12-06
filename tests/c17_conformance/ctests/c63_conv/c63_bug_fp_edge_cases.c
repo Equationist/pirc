@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §5.2.4.2.2 / §6.5.8 / §6.3.1.4 — Real-world FP bugs:
  *   - Signed zero (-0.0 vs +0.0): x + 0.0 != x when x is -0.0; x * 0.0 != +0.0

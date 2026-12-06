@@ -1,5 +1,5 @@
 ; Copyright (c) 2026 Ummon Karpe
-; SPDX-License-Identifier: BSD-3-Clause
+; SPDX-License-Identifier: MIT
 ;
 ; Bare-metal Intel 8051 (MCS-51) startup, MMIO I/O (XDATA 0xFFF0 putc, 0xFFF1 exit),
 ; indirect call trampoline, __pir_setjmp / __pir_longjmp, and hand-tuned 16-bit

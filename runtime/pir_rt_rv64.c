@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Freestanding C99 runtime helpers for bare-metal RISC-V 64-bit (riscv64-unknown-elf).
  */

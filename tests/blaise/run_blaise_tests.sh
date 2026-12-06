@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # End-to-end differential test suite for frontends/blaise-pir (Blaise -> PIR v1.0.0 HIR).
 # Verifies every test via:

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared header for bidirectional slimcc-pir <-> clang AAPCS64 union-HFA,
  * over-aligned HFA, and stack-spilled small struct ABI interoperability.

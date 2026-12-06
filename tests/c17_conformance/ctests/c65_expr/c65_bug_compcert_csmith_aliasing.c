@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 p6 / §6.5.2.5 / §6.5.8 — Real-world CompCert /
  * Csmith / GCC / LLVM aliasing & lifetime regressions:

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal TI MSP430 64 KiB flat Von Neumann linker script.
  *   0x0000..0x01FF : MMIO (0x0020 putc, 0x0022 exit)

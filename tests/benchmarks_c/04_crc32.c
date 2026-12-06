@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* Table-driven IEEE CRC-32 over 4 MB (table lookup + loop-carried dependency, pure C99). */

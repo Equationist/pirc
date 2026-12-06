@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Exact IEEE-754 binary64 <-> decimal conversion in pure Ada 83.
 -- Uses stack-allocated base-2^30 big integers (zero libc/libm dependencies).

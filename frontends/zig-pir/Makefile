@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # Makefile for zig-pir: Zero-upstream-edits Zig AIR -> PIR codegen backend
 # Pure-C bootstrap: builds bin/zig-pir using only make, $(CC), linker, and POSIX sh

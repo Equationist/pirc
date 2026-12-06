@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* Synthetic JSON lexer/tokenizer over ~1.5 MB text (branchy text scanning, pure C99). */

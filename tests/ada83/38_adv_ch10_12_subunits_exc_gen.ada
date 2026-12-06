@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Adversarial regression tests for Ada 83 Chapters 10-12:
 -- Subunits, elaboration pragmas, exceptions, checks, and generics (14 bugs):
 --   10_1_2-001, 10_1_2-002, 10_1_2-003, 10_1_2-004, 10_1_2-005,

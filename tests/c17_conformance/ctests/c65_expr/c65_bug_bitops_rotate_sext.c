@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.7 / §6.3.1.1 — Real-world bitops & rotate bugs:
  *   - 32-bit & 64-bit rotate idioms including shift-by-0 safe idiom ((-n) & 31)

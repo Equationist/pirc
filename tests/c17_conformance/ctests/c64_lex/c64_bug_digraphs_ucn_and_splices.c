@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.4.6p3, §6.4.3, §5.1.1.2 — Digraphs (<:, :>, <%, %>,
  * %:, %:%:), universal character names (\uXXXX, \UXXXXXXXX) in identifiers and

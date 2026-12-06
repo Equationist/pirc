@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.16 — Adversarial test for SysV AMD64 va_list
  * array-decay parameter passing, independent va_copy cursors, all-or-nothing

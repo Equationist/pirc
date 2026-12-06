@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.8.6.1 — Real-world SSA / CFG optimizer bugs:
  *   - Irreducible (multi-entry) loops constructed via `goto` into loop bodies:

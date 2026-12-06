@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal linker script for QEMU virt machine (riscv64-unknown-elf).
  * RAM starts at 0x80000000 (16 MiB).

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 
 //! Extracts and legalizes Zig AIR for a function using Zig's unmodified public
 //! `Sema`, `Air`, and `Air.Legalize` APIs.

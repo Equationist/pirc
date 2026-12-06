@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.2.2 / §6.7.4 — Real-world inliner & recursion bugs:
  *   - Inlining callee with local struct/array inside a loop (no alloca leak/aliasing)

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Linker script for QEMU ARM BBC micro:bit (nRF51822, Cortex-M0, ARMv6-M Thumb-1).
  *   FLASH : 0x00000000 .. 0x0003FFFF (256 KiB)

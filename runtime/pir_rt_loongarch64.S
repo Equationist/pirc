@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal LoongArch64 LP64D startup, EENTRY trap handler, NS16550A console,
  * GED syscon poweroff, and setjmp/longjmp for QEMU -M virt.

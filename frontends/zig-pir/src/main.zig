@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 
 //! `zig-pir`: Zig AIR -> PIR v0.3.0 HIR compiler driver.
 //! Uses Zig's unmodified upstream frontend (`Compilation`/`Zcu`/`Sema`/`Air`)

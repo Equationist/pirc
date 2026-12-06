@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §5.2.4.2.2 — Real-world FP algebraic-folding bugs
  * (GCC, LLVM, QBE, CompCert):

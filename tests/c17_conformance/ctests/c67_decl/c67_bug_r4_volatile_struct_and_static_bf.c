@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.7.3 / §6.7.9 / §6.6 — Round 4 regressions:
  *   1. volatile struct read/write/copy, local brace-init, and comma expression

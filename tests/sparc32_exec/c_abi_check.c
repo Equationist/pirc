@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang (--target=sparc-unknown-elf -mcpu=v8 -O2) <-> pirc
  * System V SPARCv8 32-bit Big-Endian C ABI conformance test:

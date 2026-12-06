@@ -103,8 +103,7 @@ make test-c3
 
 ## Licensing
 
-Original `pirc` source code, runtime, `ada-pir` frontend, documentation, and test suites are licensed under the **BSD 3-Clause License** (see [`LICENSE`](./LICENSE)).
-
-Third-party components retain their original licenses:
-- `frontends/cc-pir/`: Upstream [`slimcc`](https://github.com/fuhsnn/slimcc) is licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
+This repository is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)), with original upstream copyright notices preserved:
+- `pirc` compiler, `pirboot`, runtime, frontends, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
+- `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under **The Unlicense** (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).

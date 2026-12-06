@@ -2,7 +2,7 @@
  * Shared PIR platform driver helpers for cc-pir.
  *
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause AND MIT
+ * SPDX-License-Identifier: MIT
  */
 #ifndef CC_PIR_PLATFORM_COMMON_H
 #define CC_PIR_PLATFORM_COMMON_H

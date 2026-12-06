@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional TI MSP430 EABI C <-> PIR conformance harness compiled by
  * clang --target=msp430-unknown-elf -O2.

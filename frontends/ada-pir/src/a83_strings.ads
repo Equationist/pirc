@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 dynamic string & string-utility package.
 -- Replaces Ada.Strings.*, Ada.Characters.Handling, Ada.Strings.*.Hash.

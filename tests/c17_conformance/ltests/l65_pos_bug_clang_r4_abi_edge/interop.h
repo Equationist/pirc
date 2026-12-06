@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared header for Round 4 bidirectional slimcc-pir <-> clang ABI interop:
  *   - Unnamed bitfield padding in structs and unions (NO_CLASS / HFA rules)

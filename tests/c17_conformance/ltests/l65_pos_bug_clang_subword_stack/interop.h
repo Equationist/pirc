@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.2.2 — Bidirectional slimcc-pir <-> clang ABI interop
  * for sub-word stack arguments (Darwin ARM64 packs 1B/2B stack args tightly,

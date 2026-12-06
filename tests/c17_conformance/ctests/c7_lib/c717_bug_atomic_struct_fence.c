@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.17 — Real-world C17 atomics bug regressions:
  *   - atomic_compare_exchange_strong/weak failure path MUST leave target

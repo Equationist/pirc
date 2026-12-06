@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Bare-metal Xtensa Call0 (dc232b / QEMU -M sim -cpu dc232b) startup,
 # simcall semihosting I/O & exit, and setjmp/longjmp.

@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 
 with A83_Strings; use A83_Strings;
 with A83_Bits; use A83_Bits;

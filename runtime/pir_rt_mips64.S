@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal MIPS64r2 startup, Malta UART / reset, trap vector, and setjmp/longjmp.
  * Works identically for both Big-Endian (mips64) and Little-Endian (mips64el).

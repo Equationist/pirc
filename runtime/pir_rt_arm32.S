@@ -1,5 +1,5 @@
 @ Copyright (c) 2026 Ummon Karpe
-@ SPDX-License-Identifier: BSD-3-Clause
+@ SPDX-License-Identifier: MIT
 @
 @ Bare-metal ARMv7-A (A32 + VFPv3-D16) startup, exception vectors (VBAR),
 @ TPIDRURO Variant-I TLS init, ARM semihosting I/O & exit (svc #0x123456),

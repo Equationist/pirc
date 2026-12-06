@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.8.4.2 — Regression for case labels sharing the
  * same statement as `default:` (both `case X: default:` and `default: case X:`),

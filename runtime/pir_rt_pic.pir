@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Freestanding PIR runtime library shared by Microchip PIC18 (pic18-unknown-elf)
 // and Microchip PIC16 Enhanced Mid-Range (pic16-unknown-elf), compiled directly

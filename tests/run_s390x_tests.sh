@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # IBM s390x (SystemZ z13, 64-bit Big-Endian) verification gate:
 #   1. Bidirectional clang -O2 <-> pirc SystemZ ELF C ABI conformance (incl. 32B va_list)

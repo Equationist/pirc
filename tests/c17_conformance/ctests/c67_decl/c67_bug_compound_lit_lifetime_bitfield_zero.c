@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.2.5, §6.7.2.1, §6.7.6.2 — File-scope & loop-scope
  * compound literal lifetimes, zero-width & unnamed padding bitfields, functions

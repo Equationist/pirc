@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # Makefile for hare-pir: Zero-upstream-edits Hare checked-AST -> PIR v1.0.0 backend
 # Links directly against unmodified upstream harec's 13 pure frontend files (zero QBE code).

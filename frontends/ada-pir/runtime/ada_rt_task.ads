@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 Chapter 9 Tasking Runtime Specification (replaces ada_task.c).
 -- Implements tasks, activation, masters, distributed quiescence/termination,

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) — Bidirectional slimcc-pir <-> clang ABI interop
  * for unnamed-bitfield-padded structs, union-with-unnamed-bf HFAs, and

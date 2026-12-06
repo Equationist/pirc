@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Round 4 adversarial regression stress test for pirc:
 //   1. Multiple switch.i128 in the same function (unique labels + cur_out UAF fix)

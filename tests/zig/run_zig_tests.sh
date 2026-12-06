@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # End-to-end test suite for frontends/zig-pir (Zig AIR -> PIR v0.3.0 HIR).
 # Verifies every test via:

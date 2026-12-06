@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang -O2 <-> pirc IBM s390x (SystemZ z13) ELF C ABI conformance test.
  */

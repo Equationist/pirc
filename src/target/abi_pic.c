@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* Microchip PIC18 & PIC16 (16-bit register-pair) C ABI Classifier — delegates to shared 16-bit MCU ABI. */

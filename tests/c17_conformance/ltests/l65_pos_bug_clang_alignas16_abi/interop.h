@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared types and declarations for bidirectional slimcc-pir <-> clang
  * _Alignas(16) / _Alignas(32) mixed-struct & HFA stack/variadic ABI interop.

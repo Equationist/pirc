@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Regression & unit tests for Fix A3a (src/obj):
  * - Bounds-checked section read/patch helpers & integer-overflow safety

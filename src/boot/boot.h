@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * pirboot: Declarative PML (PEG + Pratt + Static Tree Templates + Pattern Rewrite)
  * compiler bootstrapper emitting PIR v1.0.0 HIR.

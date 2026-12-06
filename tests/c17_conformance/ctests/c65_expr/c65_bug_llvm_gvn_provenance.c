@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.9 / §7.20.1.4 — Real-world compiler bug regressions:
  *   - LLVM PR34548 / PR35229 / PR45725: GVN pointer-equality replacement &

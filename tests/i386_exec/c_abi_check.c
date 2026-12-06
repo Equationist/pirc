@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang (--target=i386-unknown-elf -march=pentium4 -O2) <-> pirc
  * System V i386 cdecl C ABI conformance test:

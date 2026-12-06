@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Freestanding PIR runtime library for bare-metal Motorola 68040 (m68k-unknown-elf),
 // compiled directly by pirc itself!

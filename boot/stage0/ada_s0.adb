@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Stage-0 Ada 83 compiler (ada_s0) written in the Ada bootstrap subset.
 -- Compiles Ada 83 programs & multi-unit packages into valid PIR v1.0.0 HIR.

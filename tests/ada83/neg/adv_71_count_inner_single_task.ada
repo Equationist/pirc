@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Negative test [Audit-B1]: LRM 9.9(5) / ACVC B99002C forbids E'Count inside
 -- any nested program unit within a task body, including a nested single task.
 

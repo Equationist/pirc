@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # PowerPC 64-bit Little-Endian (ELFv2 / POWER8) verification gate:
 #   1. Bidirectional clang -O2 <-> pirc ELFv2 C ABI conformance (incl. 8-float HFA, >16B byval, varargs)

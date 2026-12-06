@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 ## Nim PType -> PIR type classification, memory layout, and runtime TypeInfo registry.
 

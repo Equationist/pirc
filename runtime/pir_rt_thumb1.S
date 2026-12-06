@@ -1,5 +1,5 @@
 @ Copyright (c) 2026 Ummon Karpe
-@ SPDX-License-Identifier: BSD-3-Clause
+@ SPDX-License-Identifier: MIT
 @
 @ Bare-metal ARM Cortex-M0 / M0+ (ARMv6-M Thumb-1) startup, ARM semihosting I/O & exit,
 @ fault trap handler, setjmp/longjmp, and EABI 64-bit divmod wrappers for QEMU -M microbit.

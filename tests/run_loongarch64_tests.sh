@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # LoongArch64 (LP64D) verification gate:
 #   1. Bidirectional clang -O2 <-> pirc LoongArch64 LP64D C ABI conformance

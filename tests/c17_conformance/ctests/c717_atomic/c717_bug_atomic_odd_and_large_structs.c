@@ -1,7 +1,7 @@
 /* C17-LDFLAGS: -lpthread */
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.17 — Regression test for _Atomic odd-sized and
  * >8-byte structs (3B, 5B, 6B, 7B, 12B, 16B):

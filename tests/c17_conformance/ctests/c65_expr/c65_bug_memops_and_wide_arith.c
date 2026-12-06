@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.2.5 / §7.24 — Real-world memops & wide-arithmetic bugs:
  *   - Overlapping memmove (forward & backward) across odd/vector boundary sizes

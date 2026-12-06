@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Blaise (Object Pascal) declarative PML bootstrap specification -> PIR v1.0.0 HIR.
 

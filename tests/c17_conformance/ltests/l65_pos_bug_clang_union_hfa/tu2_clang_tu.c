@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Compiled by Clang: verifies true binary ABI compatibility with slimcc-pir
  * for AAPCS64 union HFAs, over-aligned HFAs, and stack-spilled structs.

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.16, §6.5.2.2 — Adversarial va_copy, passing
  * va_list * to helper functions, partially-consumed va_copy, >12 mixed

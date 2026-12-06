@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Platform-independent PIR primitive layer for the Ada 83 runtime.
 // Provides ONLY primitives Ada 83 cannot express directly:

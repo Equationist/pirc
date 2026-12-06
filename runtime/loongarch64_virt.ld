@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal LoongArch64 linker script for QEMU virt (128 MiB RAM at 0x0,
  * boot_info reserved at 0x0..0x100000; kernel image loaded at 0x00200000).

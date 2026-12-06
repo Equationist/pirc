@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.3.4 / §6.7.6.2 — Real-world VLA compiler bugs:
  *   - typedef int vla_t[n++] evaluates n++ ONCE at typedef point, NOT on sizeof(vla_t)

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.8 / §6.5.9 / §6.5.7 — Regression test for
  * vectorized loops across all integer widths (i8/u8/i16/u16/i32/u32/i64/u64)

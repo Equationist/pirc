@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  */
 
 /* TI MSP430 (msp430-unknown-elf) C ABI Classifier — delegates to shared 16-bit MCU ABI. */

@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 64-bit signed/unsigned integer and bitwise arithmetic package.
 -- Replaces Ada 95 Interfaces (Integer_64, Unsigned_32, Unsigned_64, shifts, masks).

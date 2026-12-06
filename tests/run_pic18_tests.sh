@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Microchip PIC18 (pic18-unknown-elf) Verification & Live Exact-TCY Simulator Gate
 set -u

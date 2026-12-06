@@ -1,5 +1,5 @@
 ; Copyright (c) 2026 Ummon Karpe
-; SPDX-License-Identifier: BSD-3-Clause
+; SPDX-License-Identifier: MIT
 ;
 ; Bare-metal ATmega1280 startup, dual-UART I/O, trap, and setjmp/longjmp
 ; for QEMU (-M mega -serial file:stdout -serial file:exitcode).

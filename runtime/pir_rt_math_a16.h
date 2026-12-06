@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Shared freestanding 128-bit atomics (__pir_atomic_*_16) and IEEE-754 C99 math
  * helpers (floor, ceil, trunc, round, sqrt, fma + float variants) for bare-metal

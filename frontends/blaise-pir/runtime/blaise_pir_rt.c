@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Portable C99 runtime support library for blaise-pir (Blaise -> PIR backend).
  * Matches upstream Blaise's exact ABI and memory layouts:

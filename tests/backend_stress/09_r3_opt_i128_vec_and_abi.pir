@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Round 3 comprehensive regression stress test for pirc:
 //   1. mem2reg uninitialized vector alloca zero-init (v4i32, v4f32)

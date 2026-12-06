@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal SPARCv8 (LEON3 / QEMU -M leon3_generic) startup, trap table
  * (register window overflow/underflow + ta 3 window flush + fault -> exit 132),

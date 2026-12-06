@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.8.4.2 — Real-world switch codegen bugs:
  *   - 64-bit switch cases differing only in upper 32 bits (no 32-bit truncation!)

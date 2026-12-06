@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Regression test: strict 7-bit Ada 83 Character enum-rep >= 128 string literals
 -- and >127-char source lines / string literals (DIANA USERPK.PNAME BYTE length).

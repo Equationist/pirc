@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.5, §6.3.1.1 — Adversarial signed & unsigned
  * integer division/remainder torture (GCC/LLVM/QBE/TCC/CompCert regressions):

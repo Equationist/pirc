@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §5.1.1.2 (phases 5 & 6), §6.4.4.4, §6.7.2.2 —
  * String/char escape sequences across adjacent literal concatenation

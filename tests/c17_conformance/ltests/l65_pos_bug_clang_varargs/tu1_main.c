@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.16 — Bidirectional slimcc-pir <-> clang variadic
  * struct ABI interoperability (small, 3-float HFA, 12B, 17B indirect, 4-double HFA).

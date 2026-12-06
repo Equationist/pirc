@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 regression test for the self-hosted compiler support library:
 -- A83_Bits, A83_Strings, A83_Vectors, A83_Hash_Maps, A83_Hash_Sets, A83_OS.

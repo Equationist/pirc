@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 generic hashed map package (separate chaining with auto-rehash).
 -- Replaces Ada.Containers.Hashed_Maps.

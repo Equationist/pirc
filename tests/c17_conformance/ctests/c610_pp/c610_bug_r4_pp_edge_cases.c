@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.10.9 / §6.4.2.1 — Round 4 preprocessor & lexer regressions:
  *   1. _Pragma("once") expanded inside a macro prevents duplicate header inclusion

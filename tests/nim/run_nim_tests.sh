@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Differential test suite for frontends/nim-pir (Nim 2.2 compiler library -> PIR v1.0.0 HIR).
 # Verifies every test via:

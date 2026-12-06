@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # TI MSP430 (16-bit Von Neumann, msp430-unknown-elf) Verification & Live Differential Gate:
 #   1. Differential LIR interpreter oracle (msp430-unknown-elf -O0 vs -O2)

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Self-contained 2-pass MC68040 GNU Assembler + Big-Endian ELF32 Linker.
  *

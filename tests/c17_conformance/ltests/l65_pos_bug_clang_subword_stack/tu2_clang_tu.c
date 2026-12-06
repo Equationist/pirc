@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Compiled by Clang: verifies Darwin ARM64 packed sub-word stack arguments
  * (int8_t, uint8_t, int16_t, uint16_t, int32_t, int64_t) in both directions.

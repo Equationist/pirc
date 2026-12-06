@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Pass-6 regression test: Wave W1 (C runtime: tasking entry families, select/delay/abort,
 -- Calendar arithmetic, Text_IO/Sequential_IO/Direct_IO error & edge handling).
 

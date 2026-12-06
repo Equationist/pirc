@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # SPARCv8 32-bit Big-Endian (sparc-unknown-elf, sparcv8-unknown-elf, sparc-unknown-linux-gnu)
 # verification gate:

@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Regression [Audit-B3]: Access-before-elaboration on package body subunit.
 
 with Text_IO; use Text_IO;

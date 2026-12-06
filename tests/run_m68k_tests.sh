@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Motorola 68000 / 68040 (m68k-unknown-elf & m68k-unknown-linux-gnu) verification gate:
 #   1. Differential LIR interpreter oracle (m68k-unknown-elf -O0 & -O2)

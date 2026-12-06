@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 ## CLI driver for nim-pir: Zero-upstream-edits Nim compiler frontend -> PIR v1.0.0 HIR.
 

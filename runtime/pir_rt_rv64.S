@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Minimal bare-metal RISC-V 64-bit startup, trap handler, semihosting I/O/exit,
  * and setjmp/longjmp for QEMU virt (-machine virt -bios none -semihosting).

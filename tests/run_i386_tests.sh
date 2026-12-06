@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # x86 32-bit (i386 / SysV cdecl + SSE2 scalar FP + x87 st(0) returns) verification gate:
 #   1. Differential LIR interpreter oracle (i386-unknown-elf -O0 & -O2)

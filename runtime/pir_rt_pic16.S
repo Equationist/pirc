@@ -1,5 +1,5 @@
 ; Copyright (c) 2026 Ummon Karpe
-; SPDX-License-Identifier: BSD-3-Clause
+; SPDX-License-Identifier: MIT
 ;
 ; Bare-metal Microchip PIC16 Enhanced Mid-Range (PIC16F1xxx) startup,
 ; MMIO I/O (0xFFF0 putchar, 0xFFF1 exit), setjmp/longjmp, and fast

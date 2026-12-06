@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Real Two-Pass Microchip PIC18 Assembler + Linker + Exact DS39631E TCY Simulator.
  *

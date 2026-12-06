@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.10 — Round 3 preprocessor regressions:
  *   1. `defined` inside macro expansion in #if (macro hide-set lock balance)

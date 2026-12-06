@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang -O2 <-> pirc MIPS32 O32 C ABI conformance test
  * (tested on BOTH Big-Endian mips-unknown-elf and Little-Endian mipsel-unknown-elf!).

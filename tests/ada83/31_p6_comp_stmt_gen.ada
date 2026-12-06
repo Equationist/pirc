@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Pass-6 regression test: Waves W5, W6, W7, W9.1 (aggregates, dynamic array concat,
 -- rep-claused record copy, signed case/loop, private type elab order, formal (<>) -> Integer,
 -- body-nested generic multi-instantiation, nested local generic captures, SS unwind, exc tags).

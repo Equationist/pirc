@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # cc-pir — PIR HIR C Frontend (adapted from slimcc)
 # Preserves original slimcc copyright (MIT License: Rui Ueyama, Hsiang-Ying Fu).

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // 16-bit target C variadic default promotion test (u8/i8 -> i16, u16/i16 kept as i16).
 

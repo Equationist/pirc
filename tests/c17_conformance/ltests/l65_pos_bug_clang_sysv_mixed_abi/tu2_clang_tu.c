@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Compiled by Clang: verifies true binary ABI compatibility with slimcc-pir
  * for SysV AMD64 mixed-register structs, all-or-nothing GP/XMM exhaustion,

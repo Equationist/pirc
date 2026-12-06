@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # RISC-V 32-bit (RV32IMAFD / ILP32D) backend verification gate:
 #   1. Differential LIR interpreter oracle (riscv32-unknown-elf -O0 & -O2 vs host -O0)

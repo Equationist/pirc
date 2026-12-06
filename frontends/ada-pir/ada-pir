@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 
 # ada-pir — Ada 83 -> DIANA -> PIR -> pirc compiler driver
 # Supports single-file, multi-file, persistent program libraries (-L),

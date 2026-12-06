@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal MIPS32 (BE & LE) C runtime shims + libgcc 64/128-bit helpers +
  * PIR exception runtime for QEMU Malta verification.

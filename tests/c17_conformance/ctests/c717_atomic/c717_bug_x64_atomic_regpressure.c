@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.17 — Adversarial test for x86-64 atomic
  * lock cmpxchg / lock xadd / xchg under extreme register pressure (14+ live GP

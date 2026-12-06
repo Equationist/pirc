@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Freestanding bare-metal IBM s390x (SystemZ, 64-bit Big-Endian) runtime for QEMU s390-ccw-virtio.
  */

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.2.8 / §6.5.2.2 — Regression tests for:
  *   1. ARM64 shrink-wrapping deleting 32-bit zero-extending `mov wN, wN`.

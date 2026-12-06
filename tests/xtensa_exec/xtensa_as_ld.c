@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Self-contained strict-C99 Xtensa Call0 Assembler & Static ELF32 Linker
  * targeting QEMU `qemu-system-xtensa -M sim -cpu dc232b -semihosting`.

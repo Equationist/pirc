@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Minimal bare-metal Motorola 68040 startup, exception vector table (VBR),
 // Goldfish TTY output (0xFF008000), Goldfish virt-ctrl poweroff (0xFF009004),

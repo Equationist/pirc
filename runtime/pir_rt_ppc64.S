@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal PowerPC 64-bit Little-Endian (ELFv2 / POWER8) startup for QEMU pseries (x-vof=on),
  * H_PUT_TERM_CHAR serial output, H_RTAS instant exit, Program Exception (0x700) trap vector,

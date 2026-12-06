@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal SPARCv9 64-bit Big-Endian (QEMU -M sun4u, MMU off) startup,
  * 32KB-aligned trap table (inline spill_0_normal / fill_0_normal + fault -> exit 132),

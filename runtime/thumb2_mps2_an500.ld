@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Linker script for QEMU ARM MPS2-AN500 (Cortex-M7, ARMv7E-M Thumb-2).
  *   FLASH : 0x00000000 .. 0x003FFFFF (4 MiB)

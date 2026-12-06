@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.7.3.1 / §6.8.5 — Real-world LICM safety regressions:
  *   - `int *restrict p` CAN legally be NULL! LICM must NOT hoist `*p` out of

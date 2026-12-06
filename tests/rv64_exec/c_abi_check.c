@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang (-march=rv64imafd -mabi=lp64d -O2) <-> pirc LP64D C ABI test.
  */

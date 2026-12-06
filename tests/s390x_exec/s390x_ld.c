@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Minimal C99 static linker for 64-bit Big-Endian IBM s390x ELF64 (EM_S390 = 22).
  *

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 / §6.8 — Real-world 2025/2026 LLVM & GCC bugs:
  *   - LLVM #244613: `(reduce_or ^ reduce_umax) >> 7` on uint8_t arrays

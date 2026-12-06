@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # AVR 8-bit / 16-bit-pointer (ATmega1280, avr-unknown-elf) backend verification gate:
 #   1. Differential LIR interpreter oracle (avr-unknown-elf -O0 vs -O2)

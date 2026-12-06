@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal linker script for QEMU bamboo machine (powerpc-unknown-elf).
  * RAM starts at 0x00100000 (16 MiB).

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.8.4.2, §6.5.2.5, §6.7.9 — Enum switch with
  * negative cases & fallthrough across nested blocks, compound literals of

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Minimal bare-metal i386 Multiboot1 startup, SSE2+x87 init, flat GDT + %gs TLS TCB,
  * IDT trap handler (#DE/#UD/#GP -> exit 132), debugcon I/O (0xE9/0xEA) + isa-debug-exit (0xF4),

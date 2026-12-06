@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bidirectional clang -O2 <-> pirc PowerPC 64-bit Little-Endian ELFv2 C ABI conformance test.
  */

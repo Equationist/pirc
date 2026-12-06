@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Exact C99 TI MSP430 ELF32 CPU Simulator for live differential verification.
  *   - 64 KiB unified Von Neumann address space (0x0000..0xFFFF)

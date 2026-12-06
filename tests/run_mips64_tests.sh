@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # MIPS64 (MIPS64r2 Big-Endian & Little-Endian, N64 ABI) verification gate:
 #   1. Bidirectional clang -O2 <-> pirc N64 C ABI conformance on BOTH BE & LE!

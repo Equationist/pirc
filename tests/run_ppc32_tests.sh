@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # PowerPC 32-bit Big-Endian (SysV SVR4) backend verification gate:
 #   1. Differential LIR interpreter oracle (powerpc-unknown-elf -O0 vs -O2)

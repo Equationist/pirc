@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 / §6.8 — Real-world LLVM & GCC optimizer bugs:
  *   - LLVM #79743: nested loop + narrow signed char compound &= + break (SLP/GVN)

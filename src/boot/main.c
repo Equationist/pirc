@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * pirboot CLI driver: compiles a source file using a declarative .pml language
  * specification straight into PIR v1.0.0 HIR.

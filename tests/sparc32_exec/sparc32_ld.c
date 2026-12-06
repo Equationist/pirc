@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Minimal C99 static linker for 32-bit Big-Endian SPARCv8 ELF32 (EM_SPARC = 2).
  *

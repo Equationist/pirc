@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Regression tests for:
 //   1. x86-64 PIR_OP_MUL_OVF_U with dead overflow flag (must not clobber RAX product)

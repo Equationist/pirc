@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Self-hosting bootstrap builder for ada-pir + DIANA (pure Ada 83, zero GNAT deps).
 # Usage:

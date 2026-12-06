@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Configurable source lexer driven by PmlSpec (regex subset, nested comments,
  * Pascal/C strings, case sensitivity, and INDENT/DEDENT layout).

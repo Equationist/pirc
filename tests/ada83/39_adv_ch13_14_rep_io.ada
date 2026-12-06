@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 -- Adversarial regression tests for Ada 83 Chapters 13-14:
 -- Representation clauses, System/Unchecked/Interface, and I/O (19 bugs):
 --   13_1_5-02, 13_1_5-03, 13_1_5-05, 13_1_5-07, 13_1_5-08,

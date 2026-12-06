@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Stage-0 GNAT bootstrap bridge ONLY (linked by ada_pir.gpr when building
  * Stage 0 with GNAT -gnat83). Self-hosted Stage 1/2 builds link against our

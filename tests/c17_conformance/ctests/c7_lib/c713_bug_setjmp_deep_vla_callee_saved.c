@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §7.13 — Deep multi-frame setjmp/longjmp unwinding
  * across nested VLA frames, >4KB stack frames, and callee-saved GP+FP state,

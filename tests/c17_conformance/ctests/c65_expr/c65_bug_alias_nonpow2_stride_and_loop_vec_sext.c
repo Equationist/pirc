@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.2.5 / §6.5.6 — Regression tests for:
  *   1. Non-power-of-2 modular stride wraparound in alias analysis (DSE

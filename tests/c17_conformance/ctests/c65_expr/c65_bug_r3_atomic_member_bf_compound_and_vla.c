@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 / §6.7 / §7.17 — Round 3 regressions:
  *   1. atomic_load(&agg).member & atomic_exchange(&agg, v).member (4B & 20B)

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Copyright (c) 2026 Ummon Karpe
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: MIT
 #
 # Intel 8051 / MCS-51 (i8051-unknown-elf) Verification & Live Differential Gate:
 #   1. Differential LIR interpreter oracle (i8051-unknown-elf -O0 vs -O2)

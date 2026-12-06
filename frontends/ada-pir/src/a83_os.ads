@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Ummon Karpe
--- SPDX-License-Identifier: BSD-3-Clause
+-- SPDX-License-Identifier: MIT
 --
 -- Pure Ada 83 OS / CLI / Filesystem / Stderr interface backed by PIR PAL
 -- (__pir_os_*) and our Ada 83 runtime (__ada_cmd_*).

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.2.8 / §6.7.6.2 / §7.13 — Adversarial test for
  * x86-64 ____chkstk_darwin (>= 4KB and >= 16KB frames) combined with SysV

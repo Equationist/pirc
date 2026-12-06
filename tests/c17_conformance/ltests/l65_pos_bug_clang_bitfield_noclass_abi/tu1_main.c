@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5.2.2 / §6.7.2.1 / §7.16 — Bidirectional
  * slimcc-pir <-> clang ABI interop for AAPCS64 zero-width bitfield HFAs,

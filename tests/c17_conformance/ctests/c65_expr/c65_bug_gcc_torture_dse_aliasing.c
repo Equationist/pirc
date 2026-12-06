@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 9899:2018 (C17) §6.5 / §6.7.3.1 / §7.13 — Real-world compiler bug regressions:
  *   - gcc.c-torture/execute DSE across escaped pointers & function calls

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
- * SPDX-License-Identifier: BSD-3-Clause
+ * SPDX-License-Identifier: MIT
  *
  * Bare-metal ARMv7-A (A32 + VFPv3-D16) linker script for QEMU -M virt -cpu cortex-a15.
  * RAM starts at 0x40000000; load at 0x40100000 (above DTB) with 64 MiB stack/heap headroom.

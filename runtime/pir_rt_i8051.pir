@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Ummon Karpe
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: MIT
 //
 // Freestanding PIR runtime library for bare-metal Intel 8051 (i8051-unknown-elf),
 // compiled directly by pirc itself!
