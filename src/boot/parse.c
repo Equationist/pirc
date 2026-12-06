@@ -1,652 +1,664 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Packrat-memoized PEG + Pratt precedence-climbing parser engine.
  */
 
 #include "boot/boot.h"
 
-#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* =========================================================================
- * Open-Addressed Packrat Memo Table
- * ========================================================================= */
-
-typedef struct {
-    bool     used;
-    int32_t  rule_idx;
-    int32_t  min_prec;
-    uint32_t pos;
-    bool     ok;
+typedef struct MemoSlot {
+    uint64_t key;
+    uint8_t state;      /* 0 = empty, 1 = ok, 2 = fail */
     uint32_t end_pos;
-    BootVal  val;
+    Node *node;
 } MemoSlot;
 
-typedef struct {
-    MemoSlot *slots;
-    uint32_t  cap;
-    uint32_t  len;
-} MemoTable;
+typedef struct PegParser {
+    PmlSpec *spec;
+    const TokenStream *ts;
+    const char *filename;
+    FILE *err;
+    MemoSlot *memo;
+    uint32_t memo_cap;
+    uint32_t memo_count;
+    uint32_t farthest_pos;
+    const char *farthest_exp;
+    uint32_t gensym_counter;
+} PegParser;
 
-static void memo_init(MemoTable *m) {
-    m->cap   = 1024u;
-    m->len   = 0u;
-    m->slots = (MemoSlot *)calloc((size_t)m->cap, sizeof(MemoSlot));
-    if (!m->slots) abort();
-}
-
-static void memo_destroy(MemoTable *m) {
-    free(m->slots);
-    m->slots = NULL;
-    m->cap   = 0u;
-    m->len   = 0u;
-}
-
-static uint32_t memo_hash(int32_t rule_idx, int32_t min_prec, uint32_t pos) {
-    uint64_t k = ((uint64_t)(uint32_t)(rule_idx + 1) << 32) | (uint64_t)pos;
-    k ^= (uint64_t)(uint32_t)min_prec * 0x9e3779b97f4a7c15ULL;
+static uint64_t memo_hash(uint64_t k) {
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
     k ^= k >> 33;
     k *= 0xc4ceb9fe1a85ec53ULL;
     k ^= k >> 33;
-    return (uint32_t)k;
+    return k;
 }
 
-static void memo_grow(MemoTable *m) {
-    uint32_t ncap = m->cap * 2u;
-    MemoSlot *ns  = (MemoSlot *)calloc((size_t)ncap, sizeof(MemoSlot));
-    if (!ns) abort();
-    uint32_t mask = ncap - 1u;
-    for (uint32_t i = 0u; i < m->cap; ++i) {
-        if (!m->slots[i].used) continue;
-        uint32_t idx = memo_hash(m->slots[i].rule_idx, m->slots[i].min_prec, m->slots[i].pos) & mask;
-        while (ns[idx].used) idx = (idx + 1u) & mask;
-        ns[idx] = m->slots[i];
-    }
-    free(m->slots);
-    m->slots = ns;
-    m->cap   = ncap;
+static void memo_init(PegParser *p, uint32_t cap) {
+    uint32_t c = 1024;
+    while (c < cap) c <<= 1;
+    p->memo_cap = c;
+    p->memo_count = 0;
+    p->memo = (MemoSlot *)calloc(c, sizeof(MemoSlot));
+    if (!p->memo) abort();
 }
 
-static bool memo_get(const MemoTable *m, int32_t rule_idx, int32_t min_prec, uint32_t pos,
-                     bool *out_ok, uint32_t *out_end, BootVal *out_val) {
-    uint32_t mask = m->cap - 1u;
-    uint32_t idx  = memo_hash(rule_idx, min_prec, pos) & mask;
-    while (m->slots[idx].used) {
-        if (m->slots[idx].rule_idx == rule_idx &&
-            m->slots[idx].min_prec == min_prec &&
-            m->slots[idx].pos == pos) {
-            *out_ok  = m->slots[idx].ok;
-            *out_end = m->slots[idx].end_pos;
-            *out_val = m->slots[idx].val;
-            return true;
+static void memo_grow(PegParser *p) {
+    uint32_t ncap = p->memo_cap * 2;
+    MemoSlot *nm = (MemoSlot *)calloc(ncap, sizeof(MemoSlot));
+    if (!nm) abort();
+    uint32_t mask = ncap - 1;
+    for (uint32_t i = 0; i < p->memo_cap; i++) {
+        if (p->memo[i].state != 0) {
+            uint32_t idx = (uint32_t)(memo_hash(p->memo[i].key) & mask);
+            while (nm[idx].state != 0) idx = (idx + 1) & mask;
+            nm[idx] = p->memo[i];
         }
-        idx = (idx + 1u) & mask;
     }
+    free(p->memo);
+    p->memo = nm;
+    p->memo_cap = ncap;
+}
+
+static MemoSlot *memo_lookup(const PegParser *p, uint64_t key) {
+    uint32_t mask = p->memo_cap - 1;
+    uint32_t idx = (uint32_t)(memo_hash(key) & mask);
+    while (p->memo[idx].state != 0) {
+        if (p->memo[idx].key == key) return &p->memo[idx];
+        idx = (idx + 1) & mask;
+    }
+    return NULL;
+}
+
+static void memo_store(PegParser *p, uint64_t key, bool ok, uint32_t end_pos, Node *node) {
+    if ((p->memo_count + 1) * 10 >= p->memo_cap * 7) memo_grow(p);
+    uint32_t mask = p->memo_cap - 1;
+    uint32_t idx = (uint32_t)(memo_hash(key) & mask);
+    while (p->memo[idx].state != 0 && p->memo[idx].key != key) {
+        idx = (idx + 1) & mask;
+    }
+    if (p->memo[idx].state == 0) p->memo_count++;
+    p->memo[idx].key = key;
+    p->memo[idx].state = ok ? 1 : 2;
+    p->memo[idx].end_pos = end_pos;
+    p->memo[idx].node = node;
+}
+
+static void note_fail(PegParser *p, uint32_t pos, const char *exp) {
+    if (pos >= p->farthest_pos) {
+        p->farthest_pos = pos;
+        p->farthest_exp = exp;
+    }
+}
+
+static const Token *tok_at(const PegParser *p, uint32_t pos) {
+    if (pos >= p->ts->ntoks) return &p->ts->toks[p->ts->ntoks - 1];
+    return &p->ts->toks[pos];
+}
+
+static bool match_lit_token(const PegParser *p, const Token *tok, const char *lit) {
+    if (tok->kind == TOK_EOF || tok->kind == TOK_STRING ||
+        tok->kind == TOK_CHAR || tok->kind == TOK_INT || tok->kind == TOK_FLOAT ||
+        tok->kind == TOK_INDENT || tok->kind == TOK_DEDENT || tok->kind == TOK_NEWLINE) {
+        return false;
+    }
+    if (p->spec->policy.case_sensitive) {
+        return strcmp(tok->text, lit) == 0;
+    }
+    const char *lc = intern_lower_n(&p->spec->intern, lit, strlen(lit));
+    return tok->canon == lc || strcmp(tok->canon, lc) == 0;
+}
+
+static int32_t find_op_table(const PmlSpec *spec, const char *name) {
+    for (uint32_t i = 0; i < spec->nops; i++) {
+        if (strcmp(spec->ops[i].rule_name, name) == 0) return (int32_t)i;
+    }
+    return -1;
+}
+
+static int32_t find_rule_id(const PmlSpec *spec, const char *name) {
+    for (uint32_t i = 0; i < spec->nrules; i++) {
+        if (strcmp(spec->rules[i].name, name) == 0) return (int32_t)i;
+    }
+    return -1;
+}
+
+typedef struct BindList {
+    EnvBinding items[64];
+    uint32_t count;
+} BindList;
+
+static void bind_set(BindList *bl, const char *name, Node *val) {
+    for (uint32_t i = 0; i < bl->count; i++) {
+        if (bl->items[i].name == name || strcmp(bl->items[i].name, name) == 0) {
+            bl->items[i].val = val;
+            return;
+        }
+    }
+    if (bl->count < 64) {
+        bl->items[bl->count].name = name;
+        bl->items[bl->count].val = val;
+        bl->count++;
+    }
+}
+
+static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
+                      BindList *binds, Node **out_node);
+static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node **out_node);
+static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
+                          uint32_t *pos, Node **out_node);
+
+static bool parse_rule_by_name(PegParser *p, const char *name, int32_t cached_id,
+                               uint32_t *pos, Node **out_node) {
+    if (cached_id >= 0) {
+        return parse_rule_by_id(p, (uint32_t)cached_id, pos, out_node);
+    }
+    int32_t op_idx = find_op_table(p->spec, name);
+    if (op_idx >= 0) {
+        return parse_op_expr(p, (uint32_t)op_idx, 0, pos, out_node);
+    }
+    int32_t rid = find_rule_id(p->spec, name);
+    if (rid >= 0) {
+        return parse_rule_by_id(p, (uint32_t)rid, pos, out_node);
+    }
+    fprintf(p->err, "%s: internal error: undefined grammar rule '%s'\n", p->filename, name);
     return false;
 }
 
-static void memo_put(MemoTable *m, int32_t rule_idx, int32_t min_prec, uint32_t pos,
-                     bool ok, uint32_t end_pos, BootVal val) {
-    if (m->len >= m->cap / 2u) memo_grow(m);
-    uint32_t mask = m->cap - 1u;
-    uint32_t idx  = memo_hash(rule_idx, min_prec, pos) & mask;
-    while (m->slots[idx].used &&
-           !(m->slots[idx].rule_idx == rule_idx &&
-             m->slots[idx].min_prec == min_prec &&
-             m->slots[idx].pos == pos)) {
-        idx = (idx + 1u) & mask;
-    }
-    if (!m->slots[idx].used) m->len++;
-    m->slots[idx].used     = true;
-    m->slots[idx].rule_idx = rule_idx;
-    m->slots[idx].min_prec = min_prec;
-    m->slots[idx].pos      = pos;
-    m->slots[idx].ok       = ok;
-    m->slots[idx].end_pos  = end_pos;
-    m->slots[idx].val      = val;
-}
-
-/* =========================================================================
- * PEG + Pratt Parser
- * ========================================================================= */
-
-typedef struct {
-    BootEvalCtx          *ctx;
-    const SrcTokenStream *ts;
-    MemoTable             memo;
-    uint32_t              furthest_pos;
-    const char           *furthest_expect;
-    bool                  fatal;
-    char                 *err;
-    size_t                err_cap;
-} PegParser;
-
-static void record_fail(PegParser *p, uint32_t pos, const char *expect) {
-    if (pos >= p->furthest_pos) {
-        p->furthest_pos    = pos;
-        p->furthest_expect = expect;
-    }
-}
-
-static bool is_alpha_lit(const char *s) {
-    if (!s || !s[0]) return false;
-    unsigned char c = (unsigned char)s[0];
-    return isalpha(c) || c == '_';
-}
-
-static bool lit_matches(const PegParser *p, const SrcToken *tok, const char *lit) {
-    if (tok->kind == STOK_EOF) return false;
-    bool ci = p->ctx->spec->lex.case_insensitive && is_alpha_lit(lit);
-    if (!ci) return strcmp(tok->text, lit) == 0;
-    const char *a = tok->text;
-    const char *b = lit;
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static bool peg_eval(PegParser *p, const PegExpr *e, uint32_t *pos,
-                     BootMap *binds, BootVal *out);
-static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
-                           bool gate_prefix, uint32_t *pos, BootVal *out);
-
-/* Unwrap a single-item PEG_SEQ without action to find an underlying PEG_PRATT */
-static const PegExpr *unwrap_pratt(const PegExpr *e) {
-    while (e && e->kind == PEG_SEQ && e->sub_count == 1u && e->action == NULL) {
-        e = e->subs[0];
-    }
-    return (e && e->kind == PEG_PRATT) ? e : NULL;
-}
-
-static bool peg_eval_rule(PegParser *p, int32_t rule_idx, int32_t min_prec,
-                          uint32_t *pos, BootVal *out) {
-    uint32_t start_pos = *pos;
-    bool     cached_ok = false;
-    uint32_t cached_end = 0u;
-    BootVal  cached_val = boot_val_nil();
-    if (memo_get(&p->memo, rule_idx, min_prec, start_pos, &cached_ok, &cached_end, &cached_val)) {
-        if (cached_ok) {
-            *pos = cached_end;
-            *out = cached_val;
+static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node **out_node) {
+    uint32_t start = *pos;
+    uint64_t key = ((uint64_t)rule_id << 32) | (uint64_t)start;
+    MemoSlot *ms = memo_lookup(p, key);
+    if (ms) {
+        if (ms->state == 1) {
+            *pos = ms->end_pos;
+            *out_node = ms->node;
+            return true;
         }
-        return cached_ok;
+        return false;
     }
 
-    const BootGramRule *rule = &p->ctx->spec->grammar.data[rule_idx];
-    uint32_t cur = start_pos;
-    BootVal  res = boot_val_nil();
-    const PegExpr *pratt = (min_prec > 0) ? unwrap_pratt(rule->body) : NULL;
-    bool ok = pratt ? peg_eval_pratt(p, pratt, min_prec, true, &cur, &res)
-                    : peg_eval(p, rule->body, &cur, NULL, &res);
-    if (p->fatal) return false;
-    memo_put(&p->memo, rule_idx, min_prec, start_pos, ok, cur, res);
-    if (ok) {
-        *pos = cur;
-        *out = res;
-    }
-    return ok;
-}
-
-static bool peg_eval_pratt(PegParser *p, const PegExpr *pe, int32_t min_prec,
-                           bool gate_prefix, uint32_t *pos, BootVal *out) {
-    uint32_t start_pos = *pos;
-    BootVal  lhs       = boot_val_nil();
-    bool     got_lhs   = false;
-
-    /* 1. Try prefix clauses in declaration order */
-    for (uint32_t i = 0u; i < pe->pratt_count; ++i) {
-        const PrattClause *cl = &pe->pratt_clauses[i];
-        if (gate_prefix && cl->prec < min_prec) continue;
-        if (cl->kind == PRATT_PREFIX_OP) {
-            const SrcToken *tok = &p->ts->tokens[*pos];
-            const char *matched_op = NULL;
-            for (uint32_t k = 0u; k < cl->op_count; ++k) {
-                if (lit_matches(p, tok, cl->ops[k])) {
-                    matched_op = tok->text;
-                    break;
-                }
-            }
-            if (!matched_op) continue;
-            uint32_t saved = *pos;
-            (*pos)++;
-            BootVal rhs = boot_val_nil();
-            if (!peg_eval_pratt(p, pe, cl->prec, false, pos, &rhs)) {
-                *pos = saved;
-                if (p->fatal) return false;
-                continue;
-            }
-            BootMap *b = boot_map_new(p->ctx);
-            boot_map_set(b, "$op", boot_val_str(matched_op));
-            boot_map_set(b, "$rhs", rhs);
-            if (!boot_eval_action(p->ctx, cl->action, b,
-                                  tok->file_id, tok->line, tok->col,
-                                  &lhs, p->err, p->err_cap)) {
-                p->fatal = true;
-                return false;
-            }
-            got_lhs = true;
-            break;
-        } else if (cl->kind == PRATT_PREFIX_PEG) {
-            uint32_t saved = *pos;
-            const SrcToken *tok = &p->ts->tokens[saved];
-            BootMap *b = boot_map_new(p->ctx);
-            BootVal tmp = boot_val_nil();
-            if (!peg_eval(p, cl->peg, pos, b, &tmp)) {
-                *pos = saved;
-                if (p->fatal) return false;
-                continue;
-            }
-            BootVal rhs = boot_val_nil();
-            if (!peg_eval_pratt(p, pe, cl->prec, false, pos, &rhs)) {
-                *pos = saved;
-                if (p->fatal) return false;
-                continue;
-            }
-            boot_map_set(b, "$rhs", rhs);
-            if (!boot_eval_action(p->ctx, cl->action, b,
-                                  tok->file_id, tok->line, tok->col,
-                                  &lhs, p->err, p->err_cap)) {
-                p->fatal = true;
-                return false;
-            }
-            got_lhs = true;
-            break;
+    const GrammarRule *rule = &p->spec->rules[rule_id];
+    const Token *st_tok = tok_at(p, start);
+    for (uint32_t a = 0; a < rule->narms; a++) {
+        uint32_t cur = start;
+        BindList binds;
+        binds.count = 0;
+        Node *ignored = NULL;
+        if (parse_peg(p, rule->arms[a].expr, &cur, &binds, &ignored)) {
+            const char *gs_k[32];
+            const char *gs_v[32];
+            uint32_t n_gs = 0;
+            Node *res = eval_tmpl(p->spec, rule->arms[a].action,
+                                  binds.items, binds.count,
+                                  &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                  st_tok->line, st_tok->col);
+            memo_store(p, key, true, cur, res);
+            *pos = cur;
+            *out_node = res;
+            return true;
         }
     }
 
-    /* 2. Otherwise parse atom */
+    memo_store(p, key, false, start, NULL);
+    return false;
+}
+
+static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
+                          uint32_t *pos, Node **out_node) {
+    uint32_t start = *pos;
+    uint32_t clamped_prec = (min_prec < 0) ? 0u : (min_prec > 63 ? 63u : (uint32_t)min_prec);
+    uint64_t key = ((uint64_t)(p->spec->nrules + 1u + op_idx * 64u + clamped_prec) << 32) | (uint64_t)start;
+    MemoSlot *ms = memo_lookup(p, key);
+    if (ms) {
+        if (ms->state == 1) {
+            *pos = ms->end_pos;
+            *out_node = ms->node;
+            return true;
+        }
+        return false;
+    }
+
+    const OpTable *ot = &p->spec->ops[op_idx];
+    const Token *st_tok = tok_at(p, start);
+    uint32_t cur = start;
+    Node *lhs = NULL;
+    bool got_lhs = false;
+
+    /* 1. Try prefix operators */
+    for (uint32_t a = 0; a < ot->narms; a++) {
+        if (ot->arms[a].assoc != OP_PREFIX) continue;
+        uint32_t try_pos = start;
+        BindList binds;
+        binds.count = 0;
+        Node *ignored = NULL;
+        if (parse_peg(p, ot->arms[a].expr, &try_pos, &binds, &ignored)) {
+            Node *rhs = NULL;
+            if (parse_op_expr(p, op_idx, ot->arms[a].prec, &try_pos, &rhs)) {
+                bind_set(&binds, intern_s(&p->spec->intern, "rhs"), rhs);
+                const char *gs_k[32];
+                const char *gs_v[32];
+                uint32_t n_gs = 0;
+                lhs = eval_tmpl(p->spec, ot->arms[a].action,
+                                binds.items, binds.count,
+                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                st_tok->line, st_tok->col);
+                cur = try_pos;
+                got_lhs = true;
+                break;
+            }
+        }
+    }
+
+    /* 2. Otherwise parse atom rule */
     if (!got_lhs) {
-        if (!peg_eval(p, pe->pratt_atom, pos, NULL, &lhs)) {
-            *pos = start_pos;
+        int32_t atom_id = find_rule_id(p->spec, ot->atom_rule);
+        if (atom_id < 0) atom_id = find_rule_id(p->spec, "atom");
+        if (atom_id < 0) atom_id = find_rule_id(p->spec, "primary");
+        if (atom_id < 0 || !parse_rule_by_id(p, (uint32_t)atom_id, &cur, &lhs)) {
+            memo_store(p, key, false, start, NULL);
             return false;
         }
     }
 
-    /* 3. Loop postfix / infix clauses while any clause with prec >= min_prec matches.
-     *    Try higher precedence first so postfix/tighter ops beat looser ops cleanly. */
+    /* 3. Pratt loop for postfix and infix operators */
+    int32_t cur_min = min_prec;
     for (;;) {
-        bool progressed = false;
-        int32_t best_try_prec = INT32_MAX;
+        bool matched = false;
+        for (uint32_t a = 0; a < ot->narms; a++) {
+            const OpArm *arm = &ot->arms[a];
+            if (arm->assoc == OP_PREFIX) continue;
+            if (arm->prec < cur_min) continue;
 
-        /* Iterate precedence tiers from highest down to min_prec */
-        for (;;) {
-            int32_t tier = INT32_MIN;
-            for (uint32_t i = 0u; i < pe->pratt_count; ++i) {
-                const PrattClause *cl = &pe->pratt_clauses[i];
-                if (cl->kind == PRATT_PREFIX_OP || cl->kind == PRATT_PREFIX_PEG) continue;
-                if (cl->prec >= min_prec && cl->prec < best_try_prec && cl->prec > tier) {
-                    tier = cl->prec;
-                }
+            uint32_t try_pos = cur;
+            const Token *op_tok = tok_at(p, try_pos);
+            BindList binds;
+            binds.count = 0;
+            Node *ignored = NULL;
+            if (!parse_peg(p, arm->expr, &try_pos, &binds, &ignored)) {
+                continue;
             }
-            if (tier == INT32_MIN) break;
-            best_try_prec = tier;
 
-            for (uint32_t i = 0u; i < pe->pratt_count; ++i) {
-                const PrattClause *cl = &pe->pratt_clauses[i];
-                if (cl->kind == PRATT_PREFIX_OP || cl->kind == PRATT_PREFIX_PEG) continue;
-                if (cl->prec != tier) continue;
-
-                uint32_t saved = *pos;
-                const SrcToken *tok = &p->ts->tokens[saved];
-
-                if (cl->kind == PRATT_POSTFIX) {
-                    BootMap *b = boot_map_new(p->ctx);
-                    boot_map_set(b, "$lhs", lhs);
-                    BootVal tmp = boot_val_nil();
-                    if (!peg_eval(p, cl->peg, pos, b, &tmp)) {
-                        *pos = saved;
-                        if (p->fatal) return false;
-                        continue;
-                    }
-                    BootVal next_lhs = boot_val_nil();
-                    if (!boot_eval_action(p->ctx, cl->action, b,
-                                          tok->file_id, tok->line, tok->col,
-                                          &next_lhs, p->err, p->err_cap)) {
-                        p->fatal = true;
-                        return false;
-                    }
-                    lhs        = next_lhs;
-                    progressed = true;
-                    break;
-                } else if (cl->kind == PRATT_LEFT || cl->kind == PRATT_RIGHT) {
-                    const char *matched_op = NULL;
-                    for (uint32_t k = 0u; k < cl->op_count; ++k) {
-                        if (lit_matches(p, tok, cl->ops[k])) {
-                            matched_op = tok->text;
-                            break;
-                        }
-                    }
-                    if (!matched_op) continue;
-                    (*pos)++;
-                    int32_t next_min = (cl->kind == PRATT_LEFT) ? (cl->prec + 1) : cl->prec;
-                    BootVal rhs = boot_val_nil();
-                    if (!peg_eval_pratt(p, pe, next_min, false, pos, &rhs)) {
-                        *pos = saved;
-                        if (p->fatal) return false;
-                        continue;
-                    }
-                    BootMap *b = boot_map_new(p->ctx);
-                    boot_map_set(b, "$op", boot_val_str(matched_op));
-                    boot_map_set(b, "$lhs", lhs);
-                    boot_map_set(b, "$rhs", rhs);
-                    BootVal next_lhs = boot_val_nil();
-                    if (!boot_eval_action(p->ctx, cl->action, b,
-                                          tok->file_id, tok->line, tok->col,
-                                          &next_lhs, p->err, p->err_cap)) {
-                        p->fatal = true;
-                        return false;
-                    }
-                    lhs        = next_lhs;
-                    progressed = true;
-                    break;
-                } else if (cl->kind == PRATT_INFIX_LEFT || cl->kind == PRATT_INFIX_RIGHT) {
-                    BootMap *b = boot_map_new(p->ctx);
-                    boot_map_set(b, "$lhs", lhs);
-                    BootVal tmp = boot_val_nil();
-                    if (!peg_eval(p, cl->peg, pos, b, &tmp)) {
-                        *pos = saved;
-                        if (p->fatal) return false;
-                        continue;
-                    }
-                    int32_t next_min = (cl->kind == PRATT_INFIX_LEFT) ? (cl->prec + 1) : cl->prec;
-                    BootVal rhs = boot_val_nil();
-                    if (!peg_eval_pratt(p, pe, next_min, false, pos, &rhs)) {
-                        *pos = saved;
-                        if (p->fatal) return false;
-                        continue;
-                    }
-                    boot_map_set(b, "$rhs", rhs);
-                    BootVal next_lhs = boot_val_nil();
-                    if (!boot_eval_action(p->ctx, cl->action, b,
-                                          tok->file_id, tok->line, tok->col,
-                                          &next_lhs, p->err, p->err_cap)) {
-                        p->fatal = true;
-                        return false;
-                    }
-                    lhs        = next_lhs;
-                    progressed = true;
-                    break;
+            if (arm->assoc == OP_POSTFIX) {
+                bind_set(&binds, intern_s(&p->spec->intern, "lhs"), lhs);
+                const char *gs_k[32];
+                const char *gs_v[32];
+                uint32_t n_gs = 0;
+                lhs = eval_tmpl(p->spec, arm->action,
+                                binds.items, binds.count,
+                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                op_tok->line, op_tok->col);
+                cur = try_pos;
+                matched = true;
+                break;
+            } else {
+                int32_t rhs_min = (arm->assoc == OP_RIGHT) ? arm->prec : (arm->prec + 1);
+                Node *rhs = NULL;
+                if (!parse_op_expr(p, op_idx, rhs_min, &try_pos, &rhs)) {
+                    continue;
                 }
+                bind_set(&binds, intern_s(&p->spec->intern, "lhs"), lhs);
+                bind_set(&binds, intern_s(&p->spec->intern, "rhs"), rhs);
+                const char *gs_k[32];
+                const char *gs_v[32];
+                uint32_t n_gs = 0;
+                lhs = eval_tmpl(p->spec, arm->action,
+                                binds.items, binds.count,
+                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                op_tok->line, op_tok->col);
+                cur = try_pos;
+                if (arm->assoc == OP_NON) {
+                    cur_min = arm->prec + 1;
+                }
+                matched = true;
+                break;
             }
-            if (progressed) break;
         }
-        if (!progressed) break;
+        if (!matched) break;
     }
 
-    *out = lhs;
+    memo_store(p, key, true, cur, lhs);
+    *pos = cur;
+    *out_node = lhs;
     return true;
 }
 
-static bool peg_eval(PegParser *p, const PegExpr *e, uint32_t *pos,
-                     BootMap *binds, BootVal *out) {
-    if (p->fatal) return false;
+static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
+                      BindList *binds, Node **out_node) {
+    uint32_t start = *pos;
+    Node *val = NULL;
+    bool ok = false;
+
     switch (e->kind) {
     case PEG_LIT: {
-        const SrcToken *tok = &p->ts->tokens[*pos];
-        if (lit_matches(p, tok, e->text)) {
+        const Token *tok = tok_at(p, start);
+        if (match_lit_token(p, tok, e->text)) {
             (*pos)++;
-            *out = boot_val_str(tok->text);
-            return true;
+            val = node_str(&p->spec->arena, tok->text);
+            val->line = tok->line;
+            val->col = tok->col;
+            ok = true;
+        } else {
+            note_fail(p, start, e->text);
         }
-        record_fail(p, *pos, e->text);
-        return false;
+        break;
     }
-    case PEG_TOKEN: {
-        const SrcToken *tok = &p->ts->tokens[*pos];
-        if (tok->kind == e->tok_kind) {
-            (*pos)++;
-            *out = boot_val_str(tok->text);
-            return true;
+    case PEG_BUILTIN: {
+        const Token *tok = tok_at(p, start);
+        switch (e->btok) {
+        case BTOK_IDENT:
+            if (tok->kind == TOK_IDENT) {
+                (*pos)++;
+                val = node_str(&p->spec->arena, tok->text);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "identifier");
+            }
+            break;
+        case BTOK_INT_LIT:
+            if (tok->kind == TOK_INT) {
+                (*pos)++;
+                val = node_int(&p->spec->arena, tok->ival);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "integer literal");
+            }
+            break;
+        case BTOK_FLOAT_LIT:
+            if (tok->kind == TOK_FLOAT) {
+                (*pos)++;
+                val = node_float(&p->spec->arena, tok->fval);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "float literal");
+            }
+            break;
+        case BTOK_STRING_LIT:
+            if (tok->kind == TOK_STRING) {
+                (*pos)++;
+                val = node_str(&p->spec->arena, tok->text);
+                val->ival = tok->ival; /* preserve exact byte length */
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "string literal");
+            }
+            break;
+        case BTOK_CHAR_LIT:
+            if (tok->kind == TOK_CHAR) {
+                (*pos)++;
+                val = node_int(&p->spec->arena, tok->ival);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "char literal");
+            }
+            break;
+        case BTOK_TYPE_KEYWORD:
+            if (tok->kind == TOK_TYPE_KW ||
+                (tok->kind == TOK_KEYWORD && tok->type_idx < p->spec->ntypes &&
+                 strcmp(p->spec->types[tok->type_idx].keyword, tok->canon) == 0)) {
+                (*pos)++;
+                const char *gs_k[8];
+                const char *gs_v[8];
+                uint32_t n_gs = 0;
+                val = eval_tmpl(p->spec, p->spec->types[tok->type_idx].tmpl,
+                                NULL, 0, &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                tok->line, tok->col);
+                ok = true;
+            } else {
+                note_fail(p, start, "type keyword");
+            }
+            break;
+        case BTOK_INDENT:
+            if (tok->kind == TOK_INDENT) { (*pos)++; val = node_new(&p->spec->arena, NODE_NONE, 0); ok = true; }
+            else note_fail(p, start, "INDENT");
+            break;
+        case BTOK_DEDENT:
+            if (tok->kind == TOK_DEDENT) { (*pos)++; val = node_new(&p->spec->arena, NODE_NONE, 0); ok = true; }
+            else note_fail(p, start, "DEDENT");
+            break;
+        case BTOK_NEWLINE:
+            if (tok->kind == TOK_NEWLINE) { (*pos)++; val = node_new(&p->spec->arena, NODE_NONE, 0); ok = true; }
+            else note_fail(p, start, "NEWLINE");
+            break;
+        case BTOK_EOF:
+            if (tok->kind == TOK_EOF) { val = node_new(&p->spec->arena, NODE_NONE, 0); ok = true; }
+            else note_fail(p, start, "EOF");
+            break;
         }
-        record_fail(p, *pos, e->text);
-        return false;
+        break;
     }
     case PEG_RULE: {
-        if (e->rule_idx < 0) {
-            snprintf(p->err, p->err_cap, "undefined grammar rule '%s'", e->text);
-            p->fatal = true;
-            return false;
-        }
-        return peg_eval_rule(p, e->rule_idx, e->min_prec, pos, out);
-    }
-    case PEG_BIND: {
-        BootVal v = boot_val_nil();
-        if (!peg_eval(p, e->subs[0], pos, binds, &v)) return false;
-        if (binds && e->text) {
-            boot_map_set(binds, e->text, v);
-        }
-        *out = v;
-        return true;
+        ok = parse_rule_by_name(p, e->text, e->rule_id, pos, &val);
+        break;
     }
     case PEG_SEQ: {
-        uint32_t saved = *pos;
-        const SrcToken *start_tok = &p->ts->tokens[saved];
-        BootMap *local_binds = (e->action != NULL || binds == NULL)
-                                   ? boot_map_new(p->ctx)
-                                   : binds;
-        BootVal  last_val     = boot_val_nil();
-        BootVal  single_bind  = boot_val_nil();
-        uint32_t bind_count   = 0u;
-        BootList *items       = NULL;
-        if (e->action == NULL && e->sub_count > 1u) {
-            items = boot_list_new(p->ctx);
+        uint32_t cur = start;
+        uint32_t saved_binds = binds->count;
+        Node *last_nonlit = NULL;
+        Node *last_any = NULL;
+        ok = true;
+        for (uint32_t i = 0; i < e->nitems; i++) {
+            Node *sub = NULL;
+            if (!parse_peg(p, e->items[i], &cur, binds, &sub)) {
+                ok = false;
+                break;
+            }
+            if (sub) {
+                last_any = sub;
+                if (e->items[i]->kind != PEG_LIT) last_nonlit = sub;
+            }
         }
-
-        for (uint32_t i = 0u; i < e->sub_count; ++i) {
-            BootVal v = boot_val_nil();
-            if (!peg_eval(p, e->subs[i], pos, local_binds, &v)) {
-                *pos = saved;
-                return false;
-            }
-            last_val = v;
-            if (e->subs[i]->kind == PEG_BIND) {
-                single_bind = v;
-                bind_count++;
-            }
-            if (items) boot_list_push(items, v);
-        }
-
-        if (e->action != NULL) {
-            if (!boot_eval_action(p->ctx, e->action, local_binds,
-                                  start_tok->file_id, start_tok->line, start_tok->col,
-                                  out, p->err, p->err_cap)) {
-                p->fatal = true;
-                return false;
-            }
-        } else if (e->sub_count == 1u) {
-            *out = last_val;
-        } else if (bind_count == 1u) {
-            *out = single_bind;
+        if (ok) {
+            *pos = cur;
+            val = last_nonlit ? last_nonlit : last_any;
         } else {
-            BootVal lv;
-            lv.kind   = BVAL_LIST;
-            lv.u.list = items;
-            *out      = lv;
+            binds->count = saved_binds;
+            *pos = start;
         }
-        return true;
+        break;
     }
     case PEG_CHOICE: {
-        uint32_t saved = *pos;
-        for (uint32_t i = 0u; i < e->sub_count; ++i) {
-            *pos = saved;
-            BootVal v = boot_val_nil();
-            if (peg_eval(p, e->subs[i], pos, binds, &v)) {
-                *out = v;
-                return true;
+        for (uint32_t i = 0; i < e->nitems; i++) {
+            uint32_t cur = start;
+            uint32_t saved_binds = binds->count;
+            Node *sub = NULL;
+            if (parse_peg(p, e->items[i], &cur, binds, &sub)) {
+                *pos = cur;
+                val = sub;
+                ok = true;
+                break;
             }
-            if (p->fatal) return false;
+            binds->count = saved_binds;
         }
-        *pos = saved;
-        return false;
+        break;
     }
     case PEG_OPT: {
-        uint32_t saved = *pos;
-        BootVal v = boot_val_nil();
-        if (peg_eval(p, e->subs[0], pos, binds, &v)) {
-            *out = v;
+        uint32_t cur = start;
+        uint32_t saved_binds = binds->count;
+        Node *sub = NULL;
+        if (parse_peg(p, e->items[0], &cur, binds, &sub)) {
+            *pos = cur;
+            val = sub;
         } else {
-            if (p->fatal) return false;
-            *pos = saved;
-            *out = boot_val_nil();
+            binds->count = saved_binds;
+            val = NULL;
         }
-        return true;
+        ok = true;
+        break;
     }
     case PEG_STAR:
     case PEG_PLUS: {
-        uint32_t saved = *pos;
-        BootList *list = boot_list_new(p->ctx);
+        uint32_t cap = 16;
+        Node **list = (Node **)malloc(sizeof(Node *) * cap);
+        if (!list) abort();
+        uint32_t count = 0;
+        uint32_t cur = start;
         for (;;) {
-            uint32_t before = *pos;
-            BootVal v = boot_val_nil();
-            if (!peg_eval(p, e->subs[0], pos, NULL, &v)) {
-                if (p->fatal) return false;
-                *pos = before;
+            uint32_t before = cur;
+            BindList sub_binds;
+            sub_binds.count = 0;
+            Node *sub = NULL;
+            if (!parse_peg(p, e->items[0], &cur, &sub_binds, &sub)) {
+                cur = before;
                 break;
             }
-            boot_list_push(list, v);
-            if (*pos == before) break; /* guard against zero-width infinite loop */
+            if (cur == before) break; /* guard against zero-width infinite loop */
+            if (count >= cap) {
+                cap *= 2;
+                list = (Node **)realloc(list, sizeof(Node *) * cap);
+                if (!list) abort();
+            }
+            list[count++] = sub;
         }
-        if (e->kind == PEG_PLUS && list->len == 0u) {
-            *pos = saved;
-            return false;
+        if (e->kind == PEG_PLUS && count == 0) {
+            free(list);
+            *pos = start;
+            ok = false;
+        } else {
+            Node *ln = node_new(&p->spec->arena, NODE_LIST, count);
+            if (count > 0) memcpy(ln->kids, list, sizeof(Node *) * count);
+            free(list);
+            *pos = cur;
+            val = ln;
+            ok = true;
         }
-        BootVal lv;
-        lv.kind   = BVAL_LIST;
-        lv.u.list = list;
-        *out      = lv;
-        return true;
+        break;
     }
-    case PEG_AND: {
-        uint32_t saved = *pos;
-        BootVal tmp = boot_val_nil();
-        bool ok = peg_eval(p, e->subs[0], pos, NULL, &tmp);
-        *pos = saved;
-        *out = boot_val_nil();
-        return ok;
-    }
-    case PEG_NOT: {
-        uint32_t saved = *pos;
-        BootVal tmp = boot_val_nil();
-        bool ok = peg_eval(p, e->subs[0], pos, NULL, &tmp);
-        *pos = saved;
-        if (p->fatal) return false;
-        *out = boot_val_nil();
-        return !ok;
-    }
-    case PEG_SEP_BY: {
-        uint32_t saved = *pos;
-        BootList *list = boot_list_new(p->ctx);
-        BootVal first  = boot_val_nil();
-        uint32_t p0    = *pos;
-        if (peg_eval(p, e->subs[0], pos, NULL, &first)) {
-            boot_list_push(list, first);
+    case PEG_SEP:
+    case PEG_SEP_PLUS: {
+        uint32_t cap = 16;
+        Node **list = (Node **)malloc(sizeof(Node *) * cap);
+        if (!list) abort();
+        uint32_t count = 0;
+        uint32_t cur = start;
+
+        BindList sub_binds;
+        sub_binds.count = 0;
+        Node *first = NULL;
+        if (parse_peg(p, e->items[0], &cur, &sub_binds, &first)) {
+            list[count++] = first;
             for (;;) {
-                uint32_t before_sep = *pos;
-                BootVal sep_v = boot_val_nil();
-                if (!peg_eval(p, e->subs[1], pos, NULL, &sep_v)) {
-                    if (p->fatal) return false;
-                    *pos = before_sep;
-                    break;
-                }
-                uint32_t after_sep = *pos;
-                BootVal item = boot_val_nil();
-                if (!peg_eval(p, e->subs[0], pos, NULL, &item)) {
-                    if (p->fatal) return false;
-                    if (e->allow_trailing) {
-                        *pos = after_sep;
-                    } else {
-                        *pos = before_sep;
+                const Token *dt = tok_at(p, cur);
+                if (!match_lit_token(p, dt, e->text)) break;
+                uint32_t after_sep = cur + 1;
+                sub_binds.count = 0;
+                Node *nxt = NULL;
+                if (!parse_peg(p, e->items[0], &after_sep, &sub_binds, &nxt)) {
+                    if (e->allow_trailing_sep) {
+                        cur++; /* consume trailing separator */
                     }
                     break;
                 }
-                boot_list_push(list, item);
-                if (*pos == before_sep) break;
-            }
-        } else {
-            if (p->fatal) return false;
-            *pos = p0;
-            if (!e->allow_empty) {
-                *pos = saved;
-                return false;
+                cur = after_sep;
+                if (count >= cap) {
+                    cap *= 2;
+                    list = (Node **)realloc(list, sizeof(Node *) * cap);
+                    if (!list) abort();
+                }
+                list[count++] = nxt;
             }
         }
-        BootVal lv;
-        lv.kind   = BVAL_LIST;
-        lv.u.list = list;
-        *out      = lv;
-        return true;
+        if (e->kind == PEG_SEP_PLUS && count == 0) {
+            free(list);
+            *pos = start;
+            ok = false;
+        } else {
+            Node *ln = node_new(&p->spec->arena, NODE_LIST, count);
+            if (count > 0) memcpy(ln->kids, list, sizeof(Node *) * count);
+            free(list);
+            *pos = cur;
+            val = ln;
+            ok = true;
+        }
+        break;
     }
-    case PEG_PRATT: {
-        return peg_eval_pratt(p, e, 0, false, pos, out);
+    case PEG_AND: {
+        uint32_t cur = start;
+        BindList sub_binds;
+        sub_binds.count = 0;
+        Node *sub = NULL;
+        ok = parse_peg(p, e->items[0], &cur, &sub_binds, &sub);
+        *pos = start;
+        val = NULL;
+        break;
+    }
+    case PEG_NOT: {
+        uint32_t cur = start;
+        BindList sub_binds;
+        sub_binds.count = 0;
+        Node *sub = NULL;
+        ok = !parse_peg(p, e->items[0], &cur, &sub_binds, &sub);
+        *pos = start;
+        val = NULL;
+        break;
     }
     }
-    return false;
+
+    if (ok && e->bind_name) {
+        bind_set(binds, e->bind_name, val);
+    }
+    if (out_node) *out_node = val;
+    return ok;
 }
 
-bool boot_parse_tokens(BootEvalCtx *ctx, const SrcTokenStream *ts,
-                       const char *start_rule, BootVal *out_ast,
-                       char *err, size_t err_cap) {
-    int32_t start_idx = -1;
-    if (start_rule) {
-        for (uint32_t i = 0u; i < ctx->spec->grammar.len; ++i) {
-            if (strcmp(ctx->spec->grammar.data[i].name, start_rule) == 0) {
-                start_idx = (int32_t)i;
-                break;
-            }
-        }
-    } else if (ctx->spec->grammar.len > 0u) {
-        start_idx = 0;
+Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err) {
+    if (!spec->start_rule) {
+        fprintf(err, "%s: pml spec has no 'grammar start = <rule>'\n", filename);
+        return NULL;
     }
-    if (start_idx < 0) {
-        snprintf(err, err_cap, "grammar start rule '%s' not found",
-                 start_rule ? start_rule : "<first>");
-        return false;
+    int32_t start_id = find_rule_id(spec, spec->start_rule);
+    if (start_id < 0) {
+        fprintf(err, "%s: start rule '%s' not defined\n", filename, spec->start_rule);
+        return NULL;
     }
 
     PegParser p;
     memset(&p, 0, sizeof(p));
-    p.ctx     = ctx;
-    p.ts      = ts;
-    p.err     = err;
-    p.err_cap = err_cap;
-    memo_init(&p.memo);
+    p.spec = spec;
+    p.ts = ts;
+    p.filename = filename;
+    p.err = err;
+    memo_init(&p, ts->ntoks * 4 + 1024);
 
-    uint32_t pos = 0u;
-    BootVal  ast = boot_val_nil();
-    bool ok = peg_eval_rule(&p, start_idx, 0, &pos, &ast);
+    uint32_t pos = 0;
+    Node *root = NULL;
+    bool ok = parse_rule_by_id(&p, (uint32_t)start_id, &pos, &root);
 
-    if (p.fatal) {
-        memo_destroy(&p.memo);
-        return false;
-    }
-    if (!ok || ts->tokens[pos].kind != STOK_EOF) {
-        uint32_t fpos = (p.furthest_pos > pos) ? p.furthest_pos : pos;
-        if (fpos >= ts->len) fpos = ts->len - 1u;
-        const SrcToken *ft = &ts->tokens[fpos];
-        snprintf(err, err_cap, "%s:%u:%u: parse error near '%s'%s%s",
-                 ts->filename ? ts->filename : "<input>",
-                 ft->line, ft->col,
-                 (ft->kind == STOK_EOF) ? "<EOF>" : ft->text,
-                 p.furthest_expect ? " (expected " : "",
-                 p.furthest_expect ? p.furthest_expect : "");
-        if (p.furthest_expect) {
-            size_t cur_l = strlen(err);
-            if (cur_l + 2u < err_cap) {
-                err[cur_l]     = ')';
-                err[cur_l + 1] = '\0';
-            }
-        }
-        memo_destroy(&p.memo);
-        return false;
+    if (!ok) {
+        const Token *ft = tok_at(&p, p.farthest_pos);
+        fprintf(err, "%s:%u:%u: parse error: unexpected token '%s'%s%s\n",
+                filename, ft->line, ft->col,
+                ft->text ? ft->text : "<eof>",
+                p.farthest_exp ? ", expected " : "",
+                p.farthest_exp ? p.farthest_exp : "");
+        free(p.memo);
+        return NULL;
     }
 
-    memo_destroy(&p.memo);
-    *out_ast = ast;
-    return true;
+    const Token *rem = tok_at(&p, pos);
+    if (rem->kind != TOK_EOF) {
+        const Token *ft = (p.farthest_pos > pos) ? tok_at(&p, p.farthest_pos) : rem;
+        fprintf(err, "%s:%u:%u: parse error: unexpected trailing token '%s'\n",
+                filename, ft->line, ft->col, ft->text ? ft->text : "?");
+        free(p.memo);
+        return NULL;
+    }
+
+    free(p.memo);
+    return root;
 }

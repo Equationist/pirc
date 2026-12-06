@@ -1,0 +1,540 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Unified static tree template evaluator (eval_tmpl), structural pattern matcher,
+ * type-shape guard matcher, and fixed-point rewrite engine.
+ */
+
+#include "boot/boot.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* Unified Static Tree Template Evaluator (Grammar Actions & Rewrite RHS)    */
+/* ========================================================================= */
+
+typedef struct NodeVec {
+    Node **data;
+    uint32_t count;
+    uint32_t cap;
+} NodeVec;
+
+static void nodevec_push(NodeVec *v, Node *n) {
+    if (v->count >= v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->data = (Node **)realloc(v->data, sizeof(Node *) * v->cap);
+        if (!v->data) abort();
+    }
+    v->data[v->count++] = n;
+}
+
+/* Universal splice `..x`: flatten lists recursively, skip NULL/NODE_NONE, else append */
+static void splice_into(NodeVec *v, Node *n) {
+    if (!n || n->kind == NODE_NONE) return;
+    if (n->kind == NODE_LIST) {
+        for (uint32_t i = 0; i < n->nkids; i++) {
+            splice_into(v, n->kids[i]);
+        }
+        return;
+    }
+    nodevec_push(v, n);
+}
+
+static Node *env_lookup(const EnvBinding *env, uint32_t nenv, const char *name) {
+    for (uint32_t i = 0; i < nenv; i++) {
+        if (env[i].name == name || strcmp(env[i].name, name) == 0) {
+            return env[i].val;
+        }
+    }
+    return NULL;
+}
+
+static const char *resolve_gensym(PmlSpec *spec, const char *base,
+                                  uint32_t *counter,
+                                  const char **gs_keys, const char **gs_vals, uint32_t *n_gs) {
+    for (uint32_t i = 0; i < *n_gs; i++) {
+        if (gs_keys[i] == base || strcmp(gs_keys[i], base) == 0) {
+            return gs_vals[i];
+        }
+    }
+    char buf[128];
+    uint32_t id = (*counter)++;
+    snprintf(buf, sizeof(buf), "__g%u_%s", id, base);
+    const char *fresh = intern_s(&spec->intern, buf);
+    if (*n_gs < 32) {
+        gs_keys[*n_gs] = base;
+        gs_vals[*n_gs] = fresh;
+        (*n_gs)++;
+    }
+    return fresh;
+}
+
+Node *eval_tmpl(PmlSpec *spec, const Tmpl *t,
+                const EnvBinding *env, uint32_t nenv,
+                uint32_t *gensym_counter,
+                const char **gs_keys, const char **gs_vals, uint32_t *n_gs,
+                uint32_t line, uint32_t col) {
+    if (!t) return NULL;
+    BootArena *a = &spec->arena;
+
+    switch (t->kind) {
+    case TMPL_VAR:
+        return env_lookup(env, nenv, t->name);
+
+    case TMPL_GENSYM: {
+        const char *fresh = resolve_gensym(spec, t->name, gensym_counter, gs_keys, gs_vals, n_gs);
+        Node *n = node_str(a, fresh);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_STR: {
+        Node *n = node_str(a, t->name);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_INT: {
+        Node *n = node_int(a, t->ival);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_FLOAT: {
+        Node *n = node_float(a, t->fval);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_BOOL: {
+        Node *n = node_bool(a, t->ival != 0);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_TAG: {
+        Node *bound = env_lookup(env, nenv, t->name);
+        if (bound) return bound;
+        Node *n = node_tag(a, t->name);
+        n->line = line;
+        n->col = col;
+        return n;
+    }
+
+    case TMPL_SPLICE:
+        return eval_tmpl(spec, t->kids[0], env, nenv, gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+
+    case TMPL_LIST: {
+        NodeVec v;
+        memset(&v, 0, sizeof(v));
+        for (uint32_t i = 0; i < t->nkids; i++) {
+            const Tmpl *el = t->kids[i];
+            if (el->kind == TMPL_SPLICE) {
+                Node *sv = eval_tmpl(spec, el->kids[0], env, nenv,
+                                     gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+                splice_into(&v, sv);
+            } else {
+                Node *ev = eval_tmpl(spec, el, env, nenv,
+                                     gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+                if (ev) nodevec_push(&v, ev);
+            }
+        }
+        Node *ln = node_new(a, NODE_LIST, v.count);
+        ln->line = line;
+        ln->col = col;
+        if (v.count > 0) memcpy(ln->kids, v.data, sizeof(Node *) * v.count);
+        free(v.data);
+        return ln;
+    }
+
+    case TMPL_NODE: {
+        Node *n = node_new(a, t->node_kind, t->nkids);
+        n->tag = t->name;
+        n->line = line;
+        n->col = col;
+        for (uint32_t i = 0; i < t->nkids; i++) {
+            if (t->kids[i]) {
+                n->kids[i] = eval_tmpl(spec, t->kids[i], env, nenv,
+                                       gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+            }
+        }
+        return n;
+    }
+    }
+    return NULL;
+}
+
+/* ========================================================================= */
+/* Structural Pattern Matcher & Type-Shape Guard Matcher                     */
+/* ========================================================================= */
+
+typedef struct MatchEnv {
+    EnvBinding items[64];
+    uint32_t count;
+} MatchEnv;
+
+static bool nodes_equal(const Node *a, const Node *b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (a->kind != b->kind) return false;
+    if (a->kind == NODE_STR || a->kind == NODE_TAG || a->kind == NODE_SUGAR) {
+        if (a->tag != b->tag && (!a->tag || !b->tag || strcmp(a->tag, b->tag) != 0)) return false;
+    }
+    if (a->kind == NODE_INT || a->kind == NODE_BOOL) {
+        if (a->ival != b->ival) return false;
+    }
+    if (a->nkids != b->nkids) return false;
+    for (uint32_t i = 0; i < a->nkids; i++) {
+        if (!nodes_equal(a->kids[i], b->kids[i])) return false;
+    }
+    return true;
+}
+
+static bool env_bind(MatchEnv *me, const char *name, Node *val) {
+    for (uint32_t i = 0; i < me->count; i++) {
+        if (me->items[i].name == name || strcmp(me->items[i].name, name) == 0) {
+            return nodes_equal(me->items[i].val, val);
+        }
+    }
+    if (me->count >= 64) return false;
+    me->items[me->count].name = name;
+    me->items[me->count].val = val;
+    me->count++;
+    return true;
+}
+
+static bool pat_match(PmlSpec *spec, const Pat *p, Node *n, MatchEnv *me) {
+    if (!p) return true;
+    switch (p->kind) {
+    case PAT_WILD:
+        return true;
+
+    case PAT_VAR:
+        return env_bind(me, p->name, n);
+
+    case PAT_STR:
+        return n && n->kind == NODE_STR && n->tag && strcmp(n->tag, p->name) == 0;
+
+    case PAT_INT:
+        return n && n->kind == NODE_INT && n->ival == p->ival;
+
+    case PAT_BOOL:
+        return n && n->kind == NODE_BOOL && n->ival == p->ival;
+
+    case PAT_TAG:
+        return n && n->kind == NODE_TAG && n->tag && strcmp(n->tag, p->name) == 0;
+
+    case PAT_LIST: {
+        if (!n || n->kind != NODE_LIST) return false;
+        if (p->has_rest) {
+            if (n->nkids < p->nkids) return false;
+        } else {
+            if (n->nkids != p->nkids) return false;
+        }
+        for (uint32_t i = 0; i < p->nkids; i++) {
+            if (!pat_match(spec, p->kids[i], n->kids[i], me)) return false;
+        }
+        if (p->has_rest && p->rest_var) {
+            uint32_t rem = n->nkids - p->nkids;
+            Node *tail = node_new(&spec->arena, NODE_LIST, rem);
+            tail->line = n->line;
+            tail->col = n->col;
+            if (rem > 0) memcpy(tail->kids, n->kids + p->nkids, sizeof(Node *) * rem);
+            if (!env_bind(me, p->rest_var, tail)) return false;
+        }
+        return true;
+    }
+
+    case PAT_NODE: {
+        if (!n) {
+            return p->node_kind == NODE_NONE;
+        }
+        if (n->kind != p->node_kind) return false;
+        if (p->node_kind == NODE_SUGAR) {
+            if (!n->tag || strcmp(n->tag, p->name) != 0) return false;
+            if (n->nkids != p->nkids) return false;
+        }
+        for (uint32_t i = 0; i < p->nkids; i++) {
+            Node *child = (i < n->nkids) ? n->kids[i] : NULL;
+            if (!pat_match(spec, p->kids[i], child, me)) return false;
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+static bool type_pat_match(PmlSpec *spec, const TypePat *tp, const Type *ty, MatchEnv *me) {
+    if (!tp) return true;
+    if (!ty) return tp->kind == TPAT_ANY;
+
+    switch (tp->kind) {
+    case TPAT_ANY:
+        return true;
+    case TPAT_VOID:
+        return ty->kind == TY_VOID;
+    case TPAT_BOOL:
+        return ty->kind == TY_BOOL;
+    case TPAT_INT:
+        return ty->kind == TY_INT || ty->kind == TY_IPTR;
+    case TPAT_FLOAT:
+        return ty->kind == TY_FLOAT;
+    case TPAT_STRING:
+        return ty->kind == TY_STRING;
+    case TPAT_ENUM:
+        return ty->kind == TY_ENUM;
+    case TPAT_PTR:
+        if (ty->kind != TY_PTR) return false;
+        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
+    case TPAT_SLICE:
+        if (ty->kind != TY_SLICE) return false;
+        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
+    case TPAT_ARRAY:
+        if (ty->kind != TY_ARRAY) return false;
+        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
+    case TPAT_STRUCT:
+        if (ty->kind != TY_STRUCT) return false;
+        if (tp->exact_name) {
+            if (!ty->name) return false;
+            if (spec->policy.case_sensitive) {
+                if (strcmp(ty->name, tp->exact_name) != 0) return false;
+            } else {
+                const char *a = intern_lower_n(&spec->intern, ty->name, strlen(ty->name));
+                const char *b = intern_lower_n(&spec->intern, tp->exact_name, strlen(tp->exact_name));
+                if (a != b) return false;
+            }
+        }
+        if (tp->bind_name && ty->name) {
+            return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
+        }
+        return true;
+    case TPAT_UNION:
+        if (ty->kind != TY_UNION) return false;
+        if (tp->bind_name && ty->name) {
+            return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
+        }
+        return true;
+    case TPAT_VAR:
+        if (tp->bind_name && ty->name) {
+            return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
+        }
+        return true;
+    }
+    return false;
+}
+
+/* ========================================================================= */
+/* Phase 1: Pure Structural Fixed-Point Rewriter                             */
+/* ========================================================================= */
+
+static Node *flatten_list_node(BootArena *a, Node *ln, bool *changed) {
+    bool needs_flat = false;
+    for (uint32_t i = 0; i < ln->nkids; i++) {
+        if (!ln->kids[i] || ln->kids[i]->kind == NODE_LIST || ln->kids[i]->kind == NODE_NONE) {
+            needs_flat = true;
+            break;
+        }
+    }
+    if (!needs_flat) return ln;
+    NodeVec v;
+    memset(&v, 0, sizeof(v));
+    for (uint32_t i = 0; i < ln->nkids; i++) {
+        splice_into(&v, ln->kids[i]);
+    }
+    Node *res = node_new(a, NODE_LIST, v.count);
+    res->line = ln->line;
+    res->col = ln->col;
+    if (v.count > 0) memcpy(res->kids, v.data, sizeof(Node *) * v.count);
+    free(v.data);
+    *changed = true;
+    return res;
+}
+
+static Node *rewrite_structural_node(PmlSpec *spec, Node *n, uint32_t *gs_counter, bool *changed) {
+    if (!n) return NULL;
+
+    /* Try matching pure structural rules (guard == NULL) */
+    for (uint32_t r = 0; r < spec->nrewrites; r++) {
+        const RewriteRule *rule = &spec->rewrites[r];
+        if (rule->guard != NULL) continue;
+        MatchEnv me;
+        me.count = 0;
+        if (pat_match(spec, rule->lhs, n, &me)) {
+            const char *gs_k[32];
+            const char *gs_v[32];
+            uint32_t n_gs = 0;
+            Node *rep = eval_tmpl(spec, rule->rhs, me.items, me.count,
+                                  gs_counter, gs_k, gs_v, &n_gs, n->line, n->col);
+            *changed = true;
+            return rep;
+        }
+    }
+
+    /* Recurse into children */
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i]) {
+            n->kids[i] = rewrite_structural_node(spec, n->kids[i], gs_counter, changed);
+        }
+    }
+
+    if (n->kind == NODE_LIST) {
+        n = flatten_list_node(&spec->arena, n, changed);
+    }
+    return n;
+}
+
+bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err) {
+    uint32_t gs_counter = 0;
+    const uint32_t max_iters = 512;
+    for (uint32_t iter = 0; iter < max_iters; iter++) {
+        bool changed = false;
+        *root = rewrite_structural_node(spec, *root, &gs_counter, &changed);
+        if (!changed) return true;
+    }
+    fprintf(err, "pirboot: structural rewrite did not reach fixed point after %u iterations\n", max_iters);
+    return false;
+}
+
+/* ========================================================================= */
+/* Phase 2: Type-Aware Rewriter (with SemaCtx scope tracking)                */
+/* ========================================================================= */
+
+static bool has_typed_rules(const PmlSpec *spec) {
+    for (uint32_t r = 0; r < spec->nrewrites; r++) {
+        if (spec->rewrites[r].guard != NULL) return true;
+    }
+    return false;
+}
+
+static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
+                                uint32_t *gs_counter, bool *changed) {
+    if (!n) return NULL;
+
+    /* Maintain lexical scopes for accurate typeof(e) in type-shape guards */
+    if (n->kind == NODE_FUNC) {
+        sema_push_scope(sema);
+        Node *params = (n->nkids > 1) ? n->kids[1] : NULL;
+        if (params && params->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < params->nkids; i++) {
+                Node *pr = params->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2 && pr->kids[0]) {
+                    Type *pt = sema_resolve_type_node(sema, pr->kids[1]);
+                    SymEntry *se = sema_define(sema, pr->kids[0]->tag, SYM_PARAM, pt);
+                    if (pr->nkids > 2 && pr->kids[2] && pr->kids[2]->kind == NODE_TAG &&
+                        strcmp(pr->kids[2]->tag, "ByRef") == 0) {
+                        se->is_byref = true;
+                    }
+                }
+            }
+        }
+        if (n->nkids > 3 && n->kids[3]) {
+            n->kids[3] = rewrite_typed_node(spec, sema, n->kids[3], gs_counter, changed);
+        }
+        sema_pop_scope(sema);
+        return n;
+    }
+
+    if (n->kind == NODE_BLOCK) {
+        sema_push_scope(sema);
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = rewrite_typed_node(spec, sema, n->kids[0], gs_counter, changed);
+        }
+        sema_pop_scope(sema);
+        return n;
+    }
+
+    if (n->kind == NODE_LET && n->nkids >= 3) {
+        if (n->kids[2]) {
+            n->kids[2] = rewrite_typed_node(spec, sema, n->kids[2], gs_counter, changed);
+        }
+        Type *vt = NULL;
+        if (n->kids[1] && n->kids[1]->kind != NODE_TY_INFER && n->kids[1]->kind != NODE_NONE) {
+            vt = sema_resolve_type_node(sema, n->kids[1]);
+        } else if (n->kids[2] && n->kids[2]->kind != NODE_NONE) {
+            vt = sema_infer_expr(sema, n->kids[2]);
+        }
+        if (!vt) vt = sema->ty_i32;
+        if (n->kids[0] && n->kids[0]->tag) {
+            sema_define(sema, n->kids[0]->tag, SYM_VAR, vt);
+        }
+        return n;
+    }
+
+    /* Recurse children first (bottom-up so inner types/rewrites resolve first) */
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i]) {
+            n->kids[i] = rewrite_typed_node(spec, sema, n->kids[i], gs_counter, changed);
+        }
+    }
+    if (n->kind == NODE_LIST) {
+        n = flatten_list_node(&spec->arena, n, changed);
+    }
+
+    /* Try matching type-guarded rules */
+    for (uint32_t r = 0; r < spec->nrewrites; r++) {
+        const RewriteRule *rule = &spec->rewrites[r];
+        if (rule->guard == NULL) continue;
+        MatchEnv me;
+        me.count = 0;
+        if (!pat_match(spec, rule->lhs, n, &me)) continue;
+
+        Node *guarded_node = env_lookup(me.items, me.count, rule->guard->var_name);
+        if (!guarded_node) continue;
+        Type *inferred = sema_infer_expr(sema, guarded_node);
+        if (!inferred) continue;
+        if (!type_pat_match(spec, rule->guard->tpat, inferred, &me)) continue;
+
+        const char *gs_k[32];
+        const char *gs_v[32];
+        uint32_t n_gs = 0;
+        Node *rep = eval_tmpl(spec, rule->rhs, me.items, me.count,
+                              gs_counter, gs_k, gs_v, &n_gs, n->line, n->col);
+        *changed = true;
+        return rep;
+    }
+
+    return n;
+}
+
+bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err) {
+    if (!has_typed_rules(spec)) return true;
+    uint32_t gs_counter = 10000;
+    const uint32_t max_iters = 128;
+    for (uint32_t iter = 0; iter < max_iters; iter++) {
+        bool changed = false;
+        *root = rewrite_typed_node(spec, sema, *root, &gs_counter, &changed);
+        if (!changed) return true;
+        /* Run structural rewrites on any newly created sugar nodes */
+        if (!boot_rewrite_structural(spec, root, err)) return false;
+    }
+    fprintf(err, "pirboot: type-aware rewrite did not reach fixed point after %u iterations\n", max_iters);
+    return false;
+}
+
+/* ========================================================================= */
+/* Post-Rewrite Invariant: Zero NODE_SUGAR Remaining                         */
+/* ========================================================================= */
+
+static bool check_no_sugar_rec(const Node *n, FILE *err) {
+    if (!n) return true;
+    if (n->kind == NODE_SUGAR) {
+        fprintf(err, "pirboot:%u:%u: error: unrewritten sugar node @%s remained after rewrite pass\n",
+                n->line, n->col, n->tag ? n->tag : "?");
+        return false;
+    }
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (!check_no_sugar_rec(n->kids[i], err)) return false;
+    }
+    return true;
+}
+
+bool boot_verify_no_sugar(const Node *root, FILE *err) {
+    return check_no_sugar_rec(root, err);
+}

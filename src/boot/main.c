@@ -1,230 +1,184 @@
 /*
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * pirboot CLI driver: compiles a source file using a declarative .pml language
+ * specification straight into PIR v1.0.0 HIR.
  */
 
 #include "boot/boot.h"
 
-#include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
-static char *read_file_all(const char *path) {
+static char *read_entire_file(const char *path, FILE *err) {
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    if (!f) {
+        fprintf(err, "pirboot: cannot open '%s': %s\n", path, strerror(errno));
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    if (sz < 0) { fclose(f); return NULL; }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)sz + 1u);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1u, (size_t)sz, f);
-    buf[got] = '\0';
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) {
+        fclose(f);
+        fprintf(err, "pirboot: cannot read '%s'\n", path);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) abort();
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    buf[nr] = '\0';
     fclose(f);
     return buf;
 }
 
-static const char *default_host_triple(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    return "aarch64-apple-darwin";
-#elif defined(__APPLE__) && defined(__x86_64__)
-    return "x86_64-apple-darwin";
-#elif defined(__linux__) && defined(__aarch64__)
-    return "aarch64-unknown-linux-gnu";
-#elif defined(__linux__) && defined(__x86_64__)
-    return "x86_64-unknown-linux-gnu";
-#elif defined(_WIN32) && defined(__aarch64__)
-    return "aarch64-pc-windows-msvc";
-#elif defined(_WIN32)
-    return "x86_64-pc-windows-msvc";
-#else
-    return "x86_64-unknown-linux-gnu";
-#endif
+static uint32_t ptr_bytes_for_target(const char *triple) {
+    if (!triple || !triple[0]) return 8;
+    if (strstr(triple, "avr") || strstr(triple, "msp430") || strstr(triple, "pic18") ||
+        strstr(triple, "pic16") || strstr(triple, "i8051")) {
+        return 2;
+    }
+    if (strstr(triple, "i386") || strstr(triple, "i686") || strstr(triple, "riscv32") ||
+        strstr(triple, "ppc32") || strstr(triple, "powerpc-") || strstr(triple, "arm-") ||
+        strstr(triple, "armv") || strstr(triple, "thumb") || strstr(triple, "mips-") ||
+        strstr(triple, "mipsel-") || strstr(triple, "sparc-") || strstr(triple, "m68k") ||
+        strstr(triple, "xtensa")) {
+        return 4;
+    }
+    return 8;
 }
 
-static void print_usage(void) {
-    fprintf(stderr,
-            "Usage: pirboot <spec.pbl> [options] <source> [source2 ...]\n"
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage: pirboot <spec.pml> <source> [options]\n"
             "Options:\n"
-            "  -o <file>           Write emitted PIR to <file> (default: stdout)\n"
-            "  -D <NAME[=VAL]>     Define preprocessor / compile-time symbol\n"
-            "  -I <dir>            Add module/unit search directory\n"
-            "  --target=<triple>   Set PIR target triple (default: %s)\n"
-            "  --start=<rule>      Override grammar start rule\n"
-            "  --dump-tokens       Dump lexed tokens and exit\n"
-            "  --dump-ast          Dump parsed AST and exit\n"
-            "  -h, --help          Show this help\n",
-            default_host_triple());
+            "  -o <file>           Write PIR v1.0.0 HIR output to <file> (default: stdout)\n"
+            "  --target=<triple>   Emit PIR target triple (e.g. aarch64-apple-darwin)\n"
+            "  --dump-tokens       Dump lexed source tokens and exit\n"
+            "  --dump-ast          Dump raw parsed AST (before rewrites) and exit\n"
+            "  --dump-ir           Dump lowered Core IL AST (after rewrites) and exit\n"
+            "  -h, --help          Show this help\n");
 }
 
 int main(int argc, char **argv) {
-    const char *spec_path   = NULL;
-    const char *out_path    = NULL;
-    const char *target      = default_host_triple();
-    const char *start_rule  = NULL;
-    bool        dump_tokens = false;
-    bool        dump_ast    = false;
+    const char *pml_path = NULL;
+    const char *src_path = NULL;
+    const char *out_path = NULL;
+    const char *target_triple = NULL;
+    bool dump_tokens = false;
+    bool dump_ast = false;
+    bool dump_ir = false;
 
-    PIR_VEC(const char *) raw_defines = {0};
-    PIR_VEC(const char *) inc_dirs    = {0};
-    PIR_VEC(const char *) src_paths   = {0};
-
-    for (int i = 1; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            print_usage();
-            PIR_VEC_FREE(&raw_defines);
-            PIR_VEC_FREE(&inc_dirs);
-            PIR_VEC_FREE(&src_paths);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(stdout);
             return 0;
-        } else if (strcmp(arg, "-o") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
-        } else if (strcmp(arg, "-D") == 0 && i + 1 < argc) {
-            PIR_VEC_PUSH(&raw_defines, argv[++i]);
-        } else if (strncmp(arg, "-D", 2) == 0 && arg[2] != '\0') {
-            PIR_VEC_PUSH(&raw_defines, arg + 2);
-        } else if (strcmp(arg, "-I") == 0 && i + 1 < argc) {
-            PIR_VEC_PUSH(&inc_dirs, argv[++i]);
-        } else if (strncmp(arg, "-I", 2) == 0 && arg[2] != '\0') {
-            PIR_VEC_PUSH(&inc_dirs, arg + 2);
-        } else if (strncmp(arg, "--target=", 9) == 0) {
-            target = arg + 9;
-        } else if (strncmp(arg, "--start=", 8) == 0) {
-            start_rule = arg + 8;
-        } else if (strcmp(arg, "--dump-tokens") == 0) {
+        } else if (strncmp(argv[i], "--target=", 9) == 0) {
+            target_triple = argv[i] + 9;
+        } else if (strcmp(argv[i], "--dump-tokens") == 0) {
             dump_tokens = true;
-        } else if (strcmp(arg, "--dump-ast") == 0) {
+        } else if (strcmp(argv[i], "--dump-ast") == 0) {
             dump_ast = true;
-        } else if (arg[0] == '-') {
-            fprintf(stderr, "pirboot: unknown option '%s'\n", arg);
-            PIR_VEC_FREE(&raw_defines);
-            PIR_VEC_FREE(&inc_dirs);
-            PIR_VEC_FREE(&src_paths);
+        } else if (strcmp(argv[i], "--dump-ir") == 0) {
+            dump_ir = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "pirboot: unknown option '%s'\n", argv[i]);
             return 1;
-        } else if (!spec_path) {
-            spec_path = arg;
+        } else if (!pml_path) {
+            pml_path = argv[i];
+        } else if (!src_path) {
+            src_path = argv[i];
         } else {
-            PIR_VEC_PUSH(&src_paths, arg);
+            fprintf(stderr, "pirboot: unexpected argument '%s'\n", argv[i]);
+            return 1;
         }
     }
 
-    if (!spec_path || src_paths.len == 0u) {
-        print_usage();
-        PIR_VEC_FREE(&raw_defines);
-        PIR_VEC_FREE(&inc_dirs);
-        PIR_VEC_FREE(&src_paths);
-        return 1;
-    }
-    const char *src_path = src_paths.data[0];
-
-    char *spec_src = read_file_all(spec_path);
-    if (!spec_src) {
-        fprintf(stderr, "pirboot: cannot read spec '%s'\n", spec_path);
-        PIR_VEC_FREE(&raw_defines);
-        PIR_VEC_FREE(&inc_dirs);
-        PIR_VEC_FREE(&src_paths);
+    if (!pml_path || !src_path) {
+        print_usage(stderr);
         return 1;
     }
 
-    char err[1024] = {0};
-    BootSpec spec;
-    if (!boot_spec_parse(&spec, spec_path, spec_src, err, sizeof(err))) {
-        fprintf(stderr, "pirboot: spec error: %s\n", err);
-        free(spec_src);
-        PIR_VEC_FREE(&raw_defines);
-        PIR_VEC_FREE(&inc_dirs);
-        PIR_VEC_FREE(&src_paths);
+    PmlSpec spec;
+    if (!pml_load_file(&spec, pml_path, stderr)) {
+        pml_spec_destroy(&spec);
         return 1;
     }
-    free(spec_src);
 
-    char *src = read_file_all(src_path);
+    char *src = read_entire_file(src_path, stderr);
     if (!src) {
-        fprintf(stderr, "pirboot: cannot read source '%s'\n", src_path);
-        boot_spec_destroy(&spec);
-        PIR_VEC_FREE(&raw_defines);
-        PIR_VEC_FREE(&inc_dirs);
-        PIR_VEC_FREE(&src_paths);
+        pml_spec_destroy(&spec);
         return 1;
     }
 
-    BootEvalCtx ctx;
-    boot_eval_init(&ctx, &spec);
-    boot_eval_set_target(&ctx, target);
-    ctx.source_file = pir_arena_strdup(&ctx.arena, src_path);
-    for (uint32_t i = 0u; i < src_paths.len; ++i) {
-        boot_eval_add_input_file(&ctx, src_paths.data[i]);
-    }
-    PIR_VEC_FREE(&src_paths);
-
-    /* Add source directory as default search path, then user -I paths */
-    const char *sl = strrchr(src_path, '/');
-    if (sl) {
-        char *dir = pir_arena_strndup(&ctx.arena, src_path, (size_t)(sl - src_path));
-        boot_eval_add_search_path(&ctx, dir);
-    } else {
-        boot_eval_add_search_path(&ctx, ".");
-    }
-    for (uint32_t i = 0u; i < inc_dirs.len; ++i) {
-        boot_eval_add_search_path(&ctx, inc_dirs.data[i]);
-    }
-    for (uint32_t i = 0u; i < raw_defines.len; ++i) {
-        const char *d = raw_defines.data[i];
-        const char *eq = strchr(d, '=');
-        if (eq) {
-            char *k = pir_arena_strndup(&ctx.arena, d, (size_t)(eq - d));
-            boot_eval_add_define(&ctx, k, eq + 1);
-        } else {
-            boot_eval_add_define(&ctx, d, NULL);
-        }
-    }
-    PIR_VEC_FREE(&raw_defines);
-    PIR_VEC_FREE(&inc_dirs);
-
-    SrcTokenStream ts;
-    if (!boot_lex_source(&spec, ctx.defines.data, ctx.defines.len,
-                         src_path, 0u, src, &ctx.arena, &ts, err, sizeof(err))) {
-        fprintf(stderr, "pirboot: lex error: %s\n", err);
+    TokenStream ts;
+    memset(&ts, 0, sizeof(ts));
+    if (!boot_lex_source(&spec, src, src_path, &ts, stderr)) {
         free(src);
-        boot_eval_destroy(&ctx);
-        boot_spec_destroy(&spec);
+        pml_spec_destroy(&spec);
         return 1;
     }
     free(src);
 
     if (dump_tokens) {
-        for (uint32_t i = 0u; i < ts.len; ++i) {
-            printf("%u:%u [%u] '%s'\n", ts.tokens[i].line, ts.tokens[i].col,
-                   ts.tokens[i].kind, ts.tokens[i].text);
+        for (uint32_t i = 0; i < ts.ntoks; i++) {
+            const Token *t = &ts.toks[i];
+            printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
         }
-        boot_token_stream_free(&ts);
-        boot_eval_destroy(&ctx);
-        boot_spec_destroy(&spec);
+        pml_spec_destroy(&spec);
         return 0;
     }
 
-    BootVal ast = boot_val_nil();
-    if (!boot_parse_tokens(&ctx, &ts, start_rule, &ast, err, sizeof(err))) {
-        fprintf(stderr, "pirboot: %s\n", err);
-        boot_token_stream_free(&ts);
-        boot_eval_destroy(&ctx);
-        boot_spec_destroy(&spec);
+    Node *ast = boot_parse_source(&spec, &ts, src_path, stderr);
+    if (!ast) {
+        pml_spec_destroy(&spec);
         return 1;
     }
-    boot_token_stream_free(&ts);
 
     if (dump_ast) {
-        boot_dump_val(&ast, stdout, 0);
-        fputc('\n', stdout);
-        boot_eval_destroy(&ctx);
-        boot_spec_destroy(&spec);
+        node_dump(ast, stdout, 0);
+        pml_spec_destroy(&spec);
         return 0;
     }
 
-    if (!boot_run_pipeline(&ctx, ast, err, sizeof(err))) {
-        fprintf(stderr, "pirboot: lowering error: %s\n", err);
-        boot_eval_destroy(&ctx);
-        boot_spec_destroy(&spec);
+    /* Phase 1: Pure structural rewrites (fixed point) */
+    if (!boot_rewrite_structural(&spec, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Collect top-level declarations for type resolution & type-aware rewrites */
+    SemaCtx sema;
+    sema_init(&sema, &spec, ptr_bytes_for_target(target_triple));
+    if (!sema_collect_decls(&sema, ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Phase 2: Type-aware rewrites (`when e : TypePat`) */
+    if (!boot_rewrite_typed(&spec, &sema, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Verify zero @Sugar nodes remain */
+    if (!boot_verify_no_sugar(ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    if (dump_ir) {
+        node_dump(ast, stdout, 0);
+        pml_spec_destroy(&spec);
+        return 0;
+    }
+
+    if (!sema_check_module(&sema, ast, stderr)) {
+        pml_spec_destroy(&spec);
         return 1;
     }
 
@@ -232,16 +186,15 @@ int main(int argc, char **argv) {
     if (out_path) {
         out = fopen(out_path, "wb");
         if (!out) {
-            fprintf(stderr, "pirboot: cannot open output '%s'\n", out_path);
-            boot_eval_destroy(&ctx);
-            boot_spec_destroy(&spec);
+            fprintf(stderr, "pirboot: cannot open output '%s': %s\n", out_path, strerror(errno));
+            pml_spec_destroy(&spec);
             return 1;
         }
     }
-    pir_emit_write_module(&ctx.emitter, out);
-    if (out_path) fclose(out);
 
-    boot_eval_destroy(&ctx);
-    boot_spec_destroy(&spec);
-    return 0;
+    bool ok = boot_emit_pir(&spec, &sema, ast, target_triple, out, stderr);
+
+    if (out_path) fclose(out);
+    pml_spec_destroy(&spec);
+    return ok ? 0 : 1;
 }

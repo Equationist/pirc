@@ -76,6 +76,11 @@ HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/commo
                  src/backend/mir.h src/backend/backend.h src/backend/asm_common.h src/backend/isel_common.h
 
 BUILD_DIR   := build
+BOOT_SRCS     := src/boot/main.c src/boot/pml_parse.c src/boot/lex.c src/boot/parse.c \
+                 src/boot/rewrite.c src/boot/sema.c src/boot/pir_emit.c
+BOOT_HEADERS  := src/boot/boot.h
+BOOT_BIN      := $(BUILD_DIR)/pirboot
+BOOT_BIN_SAN  := $(BUILD_DIR)/pirboot-san
 BIN         := $(BUILD_DIR)/pirc
 BIN_SAN     := $(BUILD_DIR)/pirc-san
 TEST_M0     := $(BUILD_DIR)/test_m0_ir
@@ -378,24 +383,19 @@ odin-pir:
 test-odin: $(BIN_SAN) odin-pir
 	PIRC=./$(BIN_SAN) bash tests/odin/run_odin_tests.sh
 
-# Declarative Frontend Bootstrapper (pirboot)
-BOOT_SRCS   := src/boot/spec_parse.c src/boot/lex.c src/boot/parse.c src/boot/pir_emit.c src/boot/eval.c src/common/arena.c
-BOOT_HDRS   := src/boot/boot.h src/common/arena.h src/common/vec.h src/common/symset.h
-PIRBOOT     := $(BUILD_DIR)/pirboot
-PIRBOOT_SAN := $(BUILD_DIR)/pirboot-san
+# Declarative PML compiler bootstrapper (pirboot)
+$(BOOT_BIN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) $(DBG) -Isrc -o $@ $(BOOT_SRCS)
 
-$(PIRBOOT): src/boot/main.c $(BOOT_SRCS) $(BOOT_HDRS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ src/boot/main.c $(BOOT_SRCS) $(LDFLAGS)
+$(BOOT_BIN_SAN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(BOOT_SRCS) $(SAN_FLAGS)
 
-$(PIRBOOT_SAN): src/boot/main.c $(BOOT_SRCS) $(BOOT_HDRS) | $(BUILD_DIR)
-	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ src/boot/main.c $(BOOT_SRCS) $(SAN_FLAGS) $(LDFLAGS)
+pirboot: $(BOOT_BIN)
 
-pirboot: $(PIRBOOT)
+pirboot-san: $(BOOT_BIN_SAN)
 
-pirboot-san: $(PIRBOOT_SAN)
-
-test-pirboot: $(BIN_SAN) $(PIRBOOT_SAN)
-	PIRC=./$(BIN_SAN) PIRBOOT=./$(PIRBOOT_SAN) bash tests/pirboot/run_pirboot_tests.sh
+test-pirboot: $(BIN_SAN) $(BOOT_BIN_SAN)
+	PIRC=./$(BIN_SAN) PIRBOOT=./$(BOOT_BIN_SAN) bash tests/pirboot/run_pirboot_tests.sh
 
 clean:
 	rm -rf $(BUILD_DIR)

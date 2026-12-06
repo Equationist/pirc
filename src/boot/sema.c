@@ -1,0 +1,855 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Symbol table, type resolver, struct/union/array layout engine,
+ * constant folder, and expression type inference.
+ */
+
+#include "boot/boot.h"
+
+#include <ctype.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+static Type *type_new(BootArena *a, TypeKind k) {
+    Type *t = (Type *)boot_arena_alloc(a, sizeof(Type), _Alignof(Type));
+    t->kind = k;
+    return t;
+}
+
+const char *sema_canon(const SemaCtx *sc, const char *name) {
+    if (!name) return "";
+    if (sc->spec->policy.case_sensitive) return intern_s(&sc->spec->intern, name);
+    return intern_lower_n(&sc->spec->intern, name, strlen(name));
+}
+
+static const char *mangle_qual(SemaCtx *sc, const Node *n) {
+    if (!n) return "";
+    if (n->kind == NODE_STR) return n->tag ? n->tag : "";
+    if (n->kind == NODE_IDENT && n->nkids > 0 && n->kids[0]) return n->kids[0]->tag ? n->kids[0]->tag : "";
+    if (n->kind == NODE_QUAL && n->nkids >= 2 && n->kids[0] && n->kids[1]) {
+        const char *p = mangle_qual(sc, n->kids[0]);
+        const char *m = mangle_qual(sc, n->kids[1]);
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%s__%s", p, m);
+        return intern_s(&sc->spec->intern, buf);
+    }
+    return "";
+}
+
+void sema_init(SemaCtx *sc, PmlSpec *spec, uint32_t ptr_bytes) {
+    memset(sc, 0, sizeof(*sc));
+    sc->spec = spec;
+    sc->arena = &spec->arena;
+    sc->ptr_bytes = ptr_bytes ? ptr_bytes : 8;
+
+    sc->ty_void = type_new(sc->arena, TY_VOID);
+    sc->ty_void->size = 0; sc->ty_void->align = 1; sc->ty_void->layout_done = true;
+
+    sc->ty_bool = type_new(sc->arena, TY_BOOL);
+    sc->ty_bool->bits = 8; sc->ty_bool->size = 1; sc->ty_bool->align = 1; sc->ty_bool->layout_done = true;
+
+    sc->ty_i8  = type_new(sc->arena, TY_INT); sc->ty_i8->bits = 8;   sc->ty_i8->is_signed = true;  sc->ty_i8->size = 1; sc->ty_i8->align = 1; sc->ty_i8->layout_done = true;
+    sc->ty_u8  = type_new(sc->arena, TY_INT); sc->ty_u8->bits = 8;   sc->ty_u8->is_signed = false; sc->ty_u8->size = 1; sc->ty_u8->align = 1; sc->ty_u8->layout_done = true;
+    sc->ty_i16 = type_new(sc->arena, TY_INT); sc->ty_i16->bits = 16; sc->ty_i16->is_signed = true;  sc->ty_i16->size = 2; sc->ty_i16->align = 2; sc->ty_i16->layout_done = true;
+    sc->ty_u16 = type_new(sc->arena, TY_INT); sc->ty_u16->bits = 16; sc->ty_u16->is_signed = false; sc->ty_u16->size = 2; sc->ty_u16->align = 2; sc->ty_u16->layout_done = true;
+    sc->ty_i32 = type_new(sc->arena, TY_INT); sc->ty_i32->bits = 32; sc->ty_i32->is_signed = true;  sc->ty_i32->size = 4; sc->ty_i32->align = 4; sc->ty_i32->layout_done = true;
+    sc->ty_u32 = type_new(sc->arena, TY_INT); sc->ty_u32->bits = 32; sc->ty_u32->is_signed = false; sc->ty_u32->size = 4; sc->ty_u32->align = 4; sc->ty_u32->layout_done = true;
+    sc->ty_i64 = type_new(sc->arena, TY_INT); sc->ty_i64->bits = 64; sc->ty_i64->is_signed = true;  sc->ty_i64->size = 8; sc->ty_i64->align = 8; sc->ty_i64->layout_done = true;
+    sc->ty_u64 = type_new(sc->arena, TY_INT); sc->ty_u64->bits = 64; sc->ty_u64->is_signed = false; sc->ty_u64->size = 8; sc->ty_u64->align = 8; sc->ty_u64->layout_done = true;
+
+    sc->ty_iptr_s = type_new(sc->arena, TY_IPTR); sc->ty_iptr_s->bits = sc->ptr_bytes * 8; sc->ty_iptr_s->is_signed = true;  sc->ty_iptr_s->size = sc->ptr_bytes; sc->ty_iptr_s->align = sc->ptr_bytes; sc->ty_iptr_s->layout_done = true;
+    sc->ty_iptr_u = type_new(sc->arena, TY_IPTR); sc->ty_iptr_u->bits = sc->ptr_bytes * 8; sc->ty_iptr_u->is_signed = false; sc->ty_iptr_u->size = sc->ptr_bytes; sc->ty_iptr_u->align = sc->ptr_bytes; sc->ty_iptr_u->layout_done = true;
+
+    sc->ty_f32 = type_new(sc->arena, TY_FLOAT); sc->ty_f32->bits = 32; sc->ty_f32->size = 4; sc->ty_f32->align = 4; sc->ty_f32->layout_done = true;
+    sc->ty_f64 = type_new(sc->arena, TY_FLOAT); sc->ty_f64->bits = 64; sc->ty_f64->size = 8; sc->ty_f64->align = 8; sc->ty_f64->layout_done = true;
+
+    sc->ty_ptr_void = sema_make_ptr(sc, sc->ty_void);
+
+    sc->ty_string = type_new(sc->arena, TY_STRING);
+    if (spec->policy.string_repr == STR_SLICE) {
+        sc->ty_string->size = (uint64_t)sc->ptr_bytes * 2;
+        sc->ty_string->align = sc->ptr_bytes;
+    } else {
+        sc->ty_string->size = sc->ptr_bytes;
+        sc->ty_string->align = sc->ptr_bytes;
+    }
+    sc->ty_string->layout_done = true;
+
+    sc->global_scope = sema_push_scope(sc);
+
+    /* Register all spec->types keywords in global scope so sizeof(Int32)/Low(Byte)/Int32(x) work */
+    uint32_t gs_cnt = 0;
+    for (uint32_t i = 0; i < spec->ntypes; i++) {
+        const char *gs_k[4];
+        const char *gs_v[4];
+        uint32_t n_gs = 0;
+        Node *tn = eval_tmpl(spec, spec->types[i].tmpl, NULL, 0, &gs_cnt, gs_k, gs_v, &n_gs, 0, 0);
+        Type *t = sema_resolve_type_node(sc, tn);
+        if (t) sema_define(sc, spec->types[i].keyword, SYM_TYPE, t);
+    }
+}
+
+Scope *sema_push_scope(SemaCtx *sc) {
+    Scope *s = (Scope *)boot_arena_alloc(sc->arena, sizeof(Scope), _Alignof(Scope));
+    s->parent = sc->cur_scope;
+    sc->cur_scope = s;
+    return s;
+}
+
+void sema_pop_scope(SemaCtx *sc) {
+    if (sc->cur_scope && sc->cur_scope->parent) {
+        sc->cur_scope = sc->cur_scope->parent;
+    }
+}
+
+SymEntry *sema_define(SemaCtx *sc, const char *name, SymKind kind, Type *ty) {
+    Scope *s = sc->cur_scope;
+    const char *cn = sema_canon(sc, name);
+    for (uint32_t i = 0; i < s->nentries; i++) {
+        if (s->entries[i].name == cn) {
+            s->entries[i].kind = kind;
+            s->entries[i].ty = ty;
+            s->entries[i].orig_name = name;
+            return &s->entries[i];
+        }
+    }
+    if (s->nentries >= s->cap) {
+        uint32_t ncap = s->cap ? s->cap * 2 : 16;
+        SymEntry *ne = (SymEntry *)boot_arena_alloc(sc->arena, sizeof(SymEntry) * ncap, _Alignof(SymEntry));
+        if (s->nentries > 0) memcpy(ne, s->entries, sizeof(SymEntry) * s->nentries);
+        s->entries = ne;
+        s->cap = ncap;
+    }
+    SymEntry *e = &s->entries[s->nentries++];
+    memset(e, 0, sizeof(*e));
+    e->name = cn;
+    e->orig_name = name;
+    e->kind = kind;
+    e->ty = ty;
+    return e;
+}
+
+SymEntry *sema_lookup(const SemaCtx *sc, const char *name) {
+    const char *cn = sema_canon(sc, name);
+    for (Scope *s = sc->cur_scope; s != NULL; s = s->parent) {
+        for (uint32_t i = 0; i < s->nentries; i++) {
+            if (s->entries[i].name == cn) return &s->entries[i];
+        }
+    }
+    return NULL;
+}
+
+SymEntry *sema_lookup_global(const SemaCtx *sc, const char *name) {
+    const char *cn = sema_canon(sc, name);
+    Scope *s = sc->global_scope;
+    for (uint32_t i = 0; i < s->nentries; i++) {
+        if (s->entries[i].name == cn) return &s->entries[i];
+    }
+    return NULL;
+}
+
+Type *sema_make_ptr(SemaCtx *sc, Type *elem) {
+    Type *t = type_new(sc->arena, TY_PTR);
+    t->elem = elem ? elem : sc->ty_void;
+    t->size = sc->ptr_bytes;
+    t->align = sc->ptr_bytes;
+    t->layout_done = true;
+    return t;
+}
+
+Type *sema_make_array(SemaCtx *sc, Type *elem, int64_t lo, int64_t len) {
+    Type *t = type_new(sc->arena, TY_ARRAY);
+    t->elem = elem ? elem : sc->ty_i32;
+    t->arr_lo = lo;
+    t->arr_len = len > 0 ? len : 0;
+    sema_compute_layout(sc, t);
+    return t;
+}
+
+Type *sema_make_slice(SemaCtx *sc, Type *elem) {
+    Type *t = type_new(sc->arena, TY_SLICE);
+    t->elem = elem ? elem : sc->ty_u8;
+    t->size = (uint64_t)sc->ptr_bytes * 2;
+    t->align = sc->ptr_bytes;
+    t->layout_done = true;
+    return t;
+}
+
+static uint64_t align_up(uint64_t v, uint64_t a) {
+    if (a <= 1) return v;
+    return (v + (a - 1)) & ~(a - 1);
+}
+
+void sema_compute_layout(SemaCtx *sc, Type *ty) {
+    if (!ty || ty->layout_done) return;
+    ty->layout_done = true; /* break cycles */
+
+    switch (ty->kind) {
+    case TY_VOID:
+        ty->size = 0; ty->align = 1; break;
+    case TY_BOOL:
+        ty->size = 1; ty->align = 1; break;
+    case TY_INT:
+        ty->size = (ty->bits + 7) / 8; ty->align = ty->size; break;
+    case TY_IPTR:
+    case TY_PTR:
+    case TY_FUNC:
+        ty->size = sc->ptr_bytes; ty->align = sc->ptr_bytes; break;
+    case TY_FLOAT:
+        ty->size = (ty->bits + 7) / 8; ty->align = ty->size; break;
+    case TY_ENUM:
+        ty->bits = 32; ty->is_signed = true; ty->size = 4; ty->align = 4; break;
+    case TY_SLICE:
+        ty->size = (uint64_t)sc->ptr_bytes * 2; ty->align = sc->ptr_bytes; break;
+    case TY_STRING:
+        ty->size = (sc->spec->policy.string_repr == STR_SLICE) ? (uint64_t)sc->ptr_bytes * 2 : sc->ptr_bytes;
+        ty->align = sc->ptr_bytes;
+        break;
+    case TY_ARRAY:
+        sema_compute_layout(sc, ty->elem);
+        ty->align = ty->elem->align ? ty->elem->align : 1;
+        ty->size = ty->elem->size * (uint64_t)(ty->arr_len > 0 ? ty->arr_len : 0);
+        break;
+    case TY_STRUCT: {
+        uint64_t off = 0;
+        uint64_t max_a = 1;
+        for (uint32_t i = 0; i < ty->nfields; i++) {
+            sema_compute_layout(sc, ty->fields[i].ty);
+            uint64_t fa = ty->is_packed ? 1 : (ty->fields[i].ty->align ? ty->fields[i].ty->align : 1);
+            off = align_up(off, fa);
+            ty->fields[i].offset = off;
+            off += ty->fields[i].ty->size;
+            if (fa > max_a) max_a = fa;
+        }
+        ty->align = ty->is_packed ? 1 : max_a;
+        ty->size = align_up(off, ty->align);
+        break;
+    }
+    case TY_UNION: {
+        uint64_t max_sz = 0;
+        uint64_t max_a = 1;
+        for (uint32_t i = 0; i < ty->nfields; i++) {
+            sema_compute_layout(sc, ty->fields[i].ty);
+            ty->fields[i].offset = 0;
+            if (ty->fields[i].ty->size > max_sz) max_sz = ty->fields[i].ty->size;
+            if (ty->fields[i].ty->align > max_a) max_a = ty->fields[i].ty->align;
+        }
+        ty->align = max_a;
+        ty->size = align_up(max_sz, max_a);
+        break;
+    }
+    }
+}
+
+Type *sema_resolve_type_node(SemaCtx *sc, const Node *tn) {
+    if (!tn) return sc->ty_void;
+    switch ((int)tn->kind) {
+    case NODE_TY_VOID:
+    case NODE_NONE:
+        return sc->ty_void;
+    case NODE_TY_BOOL:
+        return sc->ty_bool;
+    case NODE_TY_INT: {
+        int64_t bits = (tn->nkids > 0 && tn->kids[0]) ? tn->kids[0]->ival : 32;
+        bool is_s = true;
+        if (tn->nkids > 1 && tn->kids[1] && tn->kids[1]->tag &&
+            strcmp(tn->kids[1]->tag, "Unsigned") == 0) {
+            is_s = false;
+        }
+        if (bits == 8)  return is_s ? sc->ty_i8  : sc->ty_u8;
+        if (bits == 16) return is_s ? sc->ty_i16 : sc->ty_u16;
+        if (bits == 64) return is_s ? sc->ty_i64 : sc->ty_u64;
+        return is_s ? sc->ty_i32 : sc->ty_u32;
+    }
+    case NODE_TY_IPTR: {
+        bool is_s = true;
+        if (tn->nkids > 0 && tn->kids[0] && tn->kids[0]->tag &&
+            strcmp(tn->kids[0]->tag, "Unsigned") == 0) {
+            is_s = false;
+        }
+        return is_s ? sc->ty_iptr_s : sc->ty_iptr_u;
+    }
+    case NODE_TY_FLOAT: {
+        int64_t bits = (tn->nkids > 0 && tn->kids[0]) ? tn->kids[0]->ival : 64;
+        return (bits == 32) ? sc->ty_f32 : sc->ty_f64;
+    }
+    case NODE_TY_PTR: {
+        Type *elem = (tn->nkids > 0) ? sema_resolve_type_node(sc, tn->kids[0]) : sc->ty_void;
+        return sema_make_ptr(sc, elem);
+    }
+    case NODE_TY_ARRAY: {
+        Type *elem = (tn->nkids > 0) ? sema_resolve_type_node(sc, tn->kids[0]) : sc->ty_i32;
+        int64_t len = 0;
+        if (tn->nkids > 1 && tn->kids[1]) {
+            (void)sema_eval_const_int(sc, tn->kids[1], &len);
+        }
+        return sema_make_array(sc, elem, 0, len);
+    }
+    case NODE_TY_ARRAY_RANGE: {
+        Type *elem = (tn->nkids > 0) ? sema_resolve_type_node(sc, tn->kids[0]) : sc->ty_i32;
+        int64_t lo = 0, hi = 0;
+        if (tn->nkids > 1 && tn->kids[1]) (void)sema_eval_const_int(sc, tn->kids[1], &lo);
+        if (tn->nkids > 2 && tn->kids[2]) (void)sema_eval_const_int(sc, tn->kids[2], &hi);
+        int64_t len = (hi >= lo) ? (hi - lo + 1) : 0;
+        return sema_make_array(sc, elem, lo, len);
+    }
+    case NODE_TY_SLICE: {
+        Type *elem = (tn->nkids > 0) ? sema_resolve_type_node(sc, tn->kids[0]) : sc->ty_u8;
+        return sema_make_slice(sc, elem);
+    }
+    case NODE_TY_STRING:
+        return sc->ty_string;
+    case NODE_TY_NAMED: {
+        if (tn->nkids > 0 && tn->kids[0] && tn->kids[0]->tag) {
+            SymEntry *e = sema_lookup(sc, tn->kids[0]->tag);
+            if (e && e->kind == SYM_TYPE && e->ty) return e->ty;
+        }
+        return sc->ty_i32;
+    }
+    case NODE_TY_FUNC: {
+        Type *ft = type_new(sc->arena, TY_FUNC);
+        Node *ps = (tn->nkids > 0) ? tn->kids[0] : NULL;
+        if (ps && ps->kind == NODE_LIST && ps->nkids > 0) {
+            ft->nparams = ps->nkids;
+            ft->params = (TypeParam *)boot_arena_alloc(sc->arena, sizeof(TypeParam) * ps->nkids, _Alignof(TypeParam));
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
+                    ft->params[i].name = pr->kids[0] ? pr->kids[0]->tag : "";
+                    ft->params[i].ty = sema_resolve_type_node(sc, pr->kids[1]);
+                    ft->params[i].by_ref = (pr->nkids > 2 && pr->kids[2] && pr->kids[2]->tag &&
+                                            strcmp(pr->kids[2]->tag, "ByRef") == 0);
+                } else {
+                    ft->params[i].name = "";
+                    ft->params[i].ty = sema_resolve_type_node(sc, pr);
+                }
+            }
+        }
+        ft->ret = (tn->nkids > 1) ? sema_resolve_type_node(sc, tn->kids[1]) : sc->ty_void;
+        ft->size = sc->ptr_bytes;
+        ft->align = sc->ptr_bytes;
+        ft->layout_done = true;
+        return ft;
+    }
+    case NODE_TY_INFER:
+        return NULL;
+    default:
+        return sc->ty_i32;
+    }
+}
+
+bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
+    if (!n) return false;
+    switch ((int)n->kind) {
+    case NODE_INT:
+    case NODE_BOOL:
+        *out = n->ival;
+        return true;
+    case NODE_LIT_INT:
+    case NODE_LIT_CHAR:
+    case NODE_LIT_BOOL:
+        if (n->nkids > 0 && n->kids[0]) {
+            *out = n->kids[0]->ival;
+            return true;
+        }
+        return false;
+    case NODE_IDENT:
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+            SymEntry *e = sema_lookup(sc, n->kids[0]->tag);
+            if (e && (e->kind == SYM_CONST || e->kind == SYM_ENUM_VAL) && e->has_const_val) {
+                *out = e->const_ival;
+                return true;
+            }
+        }
+        return false;
+    case NODE_UNOP: {
+        int64_t v = 0;
+        if (n->nkids < 2 || !n->kids[0] || !sema_eval_const_int(sc, n->kids[1], &v)) return false;
+        const char *op = n->kids[0]->tag;
+        if (strcmp(op, "Neg") == 0) { *out = -v; return true; }
+        if (strcmp(op, "Pos") == 0) { *out = v; return true; }
+        if (strcmp(op, "BitNot") == 0) { *out = ~v; return true; }
+        if (strcmp(op, "LogNot") == 0) { *out = v ? 0 : 1; return true; }
+        return false;
+    }
+    case NODE_BINOP: {
+        int64_t l = 0, r = 0;
+        if (n->nkids < 3 || !n->kids[0] ||
+            !sema_eval_const_int(sc, n->kids[1], &l) ||
+            !sema_eval_const_int(sc, n->kids[2], &r)) return false;
+        const char *op = n->kids[0]->tag;
+        if (strcmp(op, "Add") == 0) { *out = l + r; return true; }
+        if (strcmp(op, "Sub") == 0) { *out = l - r; return true; }
+        if (strcmp(op, "Mul") == 0) { *out = l * r; return true; }
+        if (strcmp(op, "Div") == 0 && r != 0) { *out = l / r; return true; }
+        if (strcmp(op, "Rem") == 0 && r != 0) { *out = l % r; return true; }
+        if (strcmp(op, "BitAnd") == 0) { *out = l & r; return true; }
+        if (strcmp(op, "BitOr") == 0) { *out = l | r; return true; }
+        if (strcmp(op, "BitXor") == 0) { *out = l ^ r; return true; }
+        if (strcmp(op, "Shl") == 0) { *out = (int64_t)((uint64_t)l << (r & 63)); return true; }
+        if (strcmp(op, "Shr") == 0) { *out = (int64_t)((uint64_t)l >> (r & 63)); return true; }
+        if (strcmp(op, "Eq") == 0) { *out = (l == r) ? 1 : 0; return true; }
+        if (strcmp(op, "Ne") == 0) { *out = (l != r) ? 1 : 0; return true; }
+        if (strcmp(op, "Lt") == 0) { *out = (l < r) ? 1 : 0; return true; }
+        if (strcmp(op, "Le") == 0) { *out = (l <= r) ? 1 : 0; return true; }
+        if (strcmp(op, "Gt") == 0) { *out = (l > r) ? 1 : 0; return true; }
+        if (strcmp(op, "Ge") == 0) { *out = (l >= r) ? 1 : 0; return true; }
+        return false;
+    }
+    case NODE_SIZEOF: {
+        if (n->nkids > 0 && n->kids[0]) {
+            Type *t = NULL;
+            if (n->kids[0]->kind >= NODE_TY_VOID && n->kids[0]->kind <= NODE_TY_INFER) {
+                t = sema_resolve_type_node(sc, n->kids[0]);
+            } else if (n->kids[0]->kind == NODE_IDENT && n->kids[0]->nkids > 0) {
+                SymEntry *e = sema_lookup(sc, n->kids[0]->kids[0]->tag);
+                if (e) t = e->ty;
+            }
+            if (t) {
+                sema_compute_layout(sc, t);
+                *out = (int64_t)t->size;
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+Type *sema_common_arith_type(SemaCtx *sc, Type *a, Type *b) {
+    if (!a) return b ? b : sc->ty_i32;
+    if (!b) return a;
+    if (a->kind == TY_FLOAT || b->kind == TY_FLOAT) {
+        if ((a->kind == TY_FLOAT && a->bits == 64) || (b->kind == TY_FLOAT && b->bits == 64)) {
+            return sc->ty_f64;
+        }
+        return (a->kind == TY_FLOAT && b->kind == TY_FLOAT) ? sc->ty_f32 : sc->ty_f64;
+    }
+    if (a->kind == TY_IPTR || b->kind == TY_IPTR) {
+        return (a->is_signed && b->is_signed) ? sc->ty_iptr_s : sc->ty_iptr_u;
+    }
+    uint32_t abits = (a->kind == TY_INT) ? a->bits : 32;
+    uint32_t bbits = (b->kind == TY_INT) ? b->bits : 32;
+    uint32_t mbits = abits > bbits ? abits : bbits;
+    if (mbits < 32 && sc->spec->policy.implicit_widen) mbits = 32;
+    bool is_s = true;
+    if (abits == mbits && !a->is_signed && (bbits < mbits || !b->is_signed)) is_s = false;
+    if (bbits == mbits && !b->is_signed && (abits < mbits || !a->is_signed)) is_s = false;
+    if (mbits == 64) return is_s ? sc->ty_i64 : sc->ty_u64;
+    if (mbits == 32) return is_s ? sc->ty_i32 : sc->ty_u32;
+    if (mbits == 16) return is_s ? sc->ty_i16 : sc->ty_u16;
+    return is_s ? sc->ty_i8 : sc->ty_u8;
+}
+
+static bool is_builtin_ci(const SemaCtx *sc, const char *name, const char *target) {
+    (void)sc;
+    if (!name || !target) return false;
+    while (*name && *target) {
+        if (tolower((unsigned char)*name) != tolower((unsigned char)*target)) return false;
+        name++;
+        target++;
+    }
+    return *name == '\0' && *target == '\0';
+}
+
+Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
+    if (!expr) return sc->ty_void;
+    Type *res = sc->ty_i32;
+
+    switch ((int)expr->kind) {
+    case NODE_LIT_INT:
+    case NODE_INT: {
+        int64_t v = (expr->kind == NODE_INT) ? expr->ival :
+                    (expr->nkids > 0 && expr->kids[0] ? expr->kids[0]->ival : 0);
+        if (v > INT32_MAX || v < INT32_MIN) res = sc->ty_i64;
+        else res = sc->ty_i32;
+        break;
+    }
+    case NODE_LIT_FLOAT:
+    case NODE_FLOAT:
+        res = sc->ty_f64;
+        break;
+    case NODE_LIT_STR:
+    case NODE_STR:
+        res = sc->ty_string;
+        break;
+    case NODE_LIT_CHAR:
+        res = sc->ty_u8;
+        break;
+    case NODE_LIT_BOOL:
+    case NODE_BOOL:
+        res = sc->ty_bool;
+        break;
+    case NODE_LIT_NULL:
+        res = sc->ty_ptr_void;
+        break;
+    case NODE_IDENT: {
+        const char *nm = (expr->nkids > 0 && expr->kids[0]) ? expr->kids[0]->tag : "";
+        SymEntry *e = NULL;
+        const char *cn = sema_canon(sc, nm);
+        for (Scope *s = sc->cur_scope; s && s != sc->global_scope; s = s->parent) {
+            for (uint32_t i = 0; i < s->nentries; i++) {
+                if (s->entries[i].name == cn) { e = &s->entries[i]; break; }
+            }
+            if (e) break;
+        }
+        if (e && e->ty) {
+            res = e->ty;
+        } else {
+            /* Check implicit Self.field before globals inside record methods */
+            SymEntry *self = sema_lookup(sc, "self");
+            bool found_field = false;
+            if (self && self->ty && self->ty->kind == TY_PTR && self->ty->elem &&
+                (self->ty->elem->kind == TY_STRUCT || self->ty->elem->kind == TY_UNION)) {
+                Type *st = self->ty->elem;
+                for (uint32_t i = 0; i < st->nfields; i++) {
+                    if (sema_canon(sc, st->fields[i].name) == cn) {
+                        res = st->fields[i].ty;
+                        found_field = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_field) {
+                SymEntry *ge = sema_lookup_global(sc, nm);
+                res = (ge && ge->ty) ? ge->ty : sc->ty_i32;
+            }
+        }
+        break;
+    }
+    case NODE_QUAL: {
+        const char *q = mangle_qual(sc, expr);
+        SymEntry *e = sema_lookup(sc, q);
+        if (e && e->ty) res = e->ty;
+        else res = sc->ty_i32;
+        break;
+    }
+    case NODE_ADDR_OF: {
+        Type *inner = (expr->nkids > 0) ? sema_infer_expr(sc, expr->kids[0]) : sc->ty_void;
+        res = sema_make_ptr(sc, inner);
+        break;
+    }
+    case NODE_DEREF: {
+        Type *inner = (expr->nkids > 0) ? sema_infer_expr(sc, expr->kids[0]) : sc->ty_ptr_void;
+        res = (inner && inner->kind == TY_PTR && inner->elem) ? inner->elem : sc->ty_i32;
+        break;
+    }
+    case NODE_FIELD: {
+        Type *bt = (expr->nkids > 0) ? sema_infer_expr(sc, expr->kids[0]) : NULL;
+        const char *fn = (expr->nkids > 1 && expr->kids[1]) ? expr->kids[1]->tag : "";
+        if (bt && bt->kind == TY_PTR && sc->spec->policy.auto_deref_field && bt->elem) {
+            bt = bt->elem;
+        }
+        if (bt && bt->kind == TY_SLICE) {
+            if (is_builtin_ci(sc, fn, "ptr")) res = sema_make_ptr(sc, bt->elem);
+            else if (is_builtin_ci(sc, fn, "len")) res = sc->ty_iptr_s;
+            else res = sc->ty_iptr_s;
+        } else if (bt && (bt->kind == TY_STRUCT || bt->kind == TY_UNION)) {
+            const char *cfn = sema_canon(sc, fn);
+            res = sc->ty_i32;
+            for (uint32_t i = 0; i < bt->nfields; i++) {
+                if (sema_canon(sc, bt->fields[i].name) == cfn) {
+                    res = bt->fields[i].ty;
+                    break;
+                }
+            }
+        } else {
+            res = sc->ty_i32;
+        }
+        break;
+    }
+    case NODE_INDEX: {
+        Type *bt = (expr->nkids > 0) ? sema_infer_expr(sc, expr->kids[0]) : NULL;
+        if (expr->nkids > 1) (void)sema_infer_expr(sc, expr->kids[1]);
+        if (bt && (bt->kind == TY_ARRAY || bt->kind == TY_PTR || bt->kind == TY_SLICE) && bt->elem) {
+            res = bt->elem;
+        } else if (bt && bt->kind == TY_STRING) {
+            res = sc->ty_u8;
+        } else {
+            res = sc->ty_i32;
+        }
+        break;
+    }
+    case NODE_CAST: {
+        if (expr->nkids > 1) (void)sema_infer_expr(sc, expr->kids[1]);
+        res = (expr->nkids > 0) ? sema_resolve_type_node(sc, expr->kids[0]) : sc->ty_i32;
+        break;
+    }
+    case NODE_SIZEOF:
+        res = sc->ty_i64;
+        break;
+    case NODE_UNOP: {
+        const char *op = (expr->nkids > 0 && expr->kids[0]) ? expr->kids[0]->tag : "";
+        Type *rt = (expr->nkids > 1) ? sema_infer_expr(sc, expr->kids[1]) : sc->ty_i32;
+        if (strcmp(op, "LogNot") == 0) {
+            res = (rt && rt->kind == TY_BOOL) ? sc->ty_bool : rt;
+        } else {
+            res = rt;
+        }
+        break;
+    }
+    case NODE_BINOP: {
+        const char *op = (expr->nkids > 0 && expr->kids[0]) ? expr->kids[0]->tag : "";
+        Type *lt = (expr->nkids > 1) ? sema_infer_expr(sc, expr->kids[1]) : sc->ty_i32;
+        Type *rt = (expr->nkids > 2) ? sema_infer_expr(sc, expr->kids[2]) : sc->ty_i32;
+        if (strcmp(op, "Eq") == 0 || strcmp(op, "Ne") == 0 ||
+            strcmp(op, "Lt") == 0 || strcmp(op, "Le") == 0 ||
+            strcmp(op, "Gt") == 0 || strcmp(op, "Ge") == 0) {
+            res = sc->ty_bool;
+        } else if (strcmp(op, "LogAnd") == 0 || strcmp(op, "LogOr") == 0) {
+            /* Pascal 'and'/'or' are logical on Boolean and bitwise on integers */
+            if (lt && lt->kind == TY_BOOL && rt && rt->kind == TY_BOOL) {
+                res = sc->ty_bool;
+            } else {
+                res = sema_common_arith_type(sc, lt, rt);
+            }
+        } else if (strcmp(op, "FDiv") == 0) {
+            res = sc->ty_f64;
+        } else if (strcmp(op, "Add") == 0 && ((lt && lt->kind == TY_STRING) || (rt && rt->kind == TY_STRING))) {
+            res = sc->ty_string;
+        } else if ((strcmp(op, "Add") == 0 || strcmp(op, "Sub") == 0) && lt && lt->kind == TY_PTR) {
+            res = (rt && rt->kind == TY_PTR && strcmp(op, "Sub") == 0) ? sc->ty_iptr_s : lt;
+        } else {
+            res = sema_common_arith_type(sc, lt, rt);
+        }
+        break;
+    }
+    case NODE_CALL: {
+        Node *callee = (expr->nkids > 0) ? expr->kids[0] : NULL;
+        Node *args = (expr->nkids > 1) ? expr->kids[1] : NULL;
+        if (args && args->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < args->nkids; i++) {
+                (void)sema_infer_expr(sc, args->kids[i]);
+            }
+        }
+        if (callee && callee->kind == NODE_IDENT && callee->nkids > 0 && callee->kids[0]) {
+            const char *nm = callee->kids[0]->tag;
+            SymEntry *e = sema_lookup(sc, nm);
+            if (e && e->kind == SYM_TYPE && e->ty) {
+                /* Pascal type cast syntax: Int32(x), PChar(buf), Pointer(x) */
+                res = e->ty;
+                break;
+            }
+            if (e && e->kind == SYM_FUNC && e->ty && e->ty->kind == TY_FUNC) {
+                res = e->ty->ret ? e->ty->ret : sc->ty_void;
+                break;
+            }
+            if (is_builtin_ci(sc, nm, "writeln") || is_builtin_ci(sc, nm, "write") ||
+                is_builtin_ci(sc, nm, "inc") || is_builtin_ci(sc, nm, "dec") ||
+                is_builtin_ci(sc, nm, "freemem") || is_builtin_ci(sc, nm, "zeromem")) {
+                res = sc->ty_void;
+                break;
+            }
+            if (is_builtin_ci(sc, nm, "abs") && args && args->nkids >= 1) {
+                res = sema_infer_expr(sc, args->kids[0]);
+                break;
+            }
+            if (is_builtin_ci(sc, nm, "sqrt")) { res = sc->ty_f64; break; }
+            if (is_builtin_ci(sc, nm, "trunc") || is_builtin_ci(sc, nm, "round") ||
+                is_builtin_ci(sc, nm, "floor") || is_builtin_ci(sc, nm, "ceil") ||
+                is_builtin_ci(sc, nm, "sizeof") || is_builtin_ci(sc, nm, "length") ||
+                is_builtin_ci(sc, nm, "ord") || is_builtin_ci(sc, nm, "low") ||
+                is_builtin_ci(sc, nm, "high")) {
+                res = sc->ty_i64;
+                break;
+            }
+            if (is_builtin_ci(sc, nm, "chr")) { res = sc->ty_u8; break; }
+            if (is_builtin_ci(sc, nm, "getmem")) { res = sc->ty_ptr_void; break; }
+            if (is_builtin_ci(sc, nm, "strtodouble")) { res = sc->ty_f64; break; }
+            if (is_builtin_ci(sc, nm, "strtoint")) { res = sc->ty_i64; break; }
+            if (is_builtin_ci(sc, nm, "inttostr") || is_builtin_ci(sc, nm, "doubletostr")) {
+                res = sc->ty_string;
+                break;
+            }
+        } else if (callee && callee->kind == NODE_QUAL) {
+            const char *qn = mangle_qual(sc, callee);
+            SymEntry *e = sema_lookup(sc, qn);
+            if (e && e->kind == SYM_FUNC && e->ty && e->ty->kind == TY_FUNC) {
+                res = e->ty->ret ? e->ty->ret : sc->ty_void;
+                break;
+            }
+        } else if (callee) {
+            Type *ct = sema_infer_expr(sc, callee);
+            if (ct && ct->kind == TY_FUNC && ct->ret) res = ct->ret;
+            else if (ct && ct->kind == TY_PTR && ct->elem && ct->elem->kind == TY_FUNC && ct->elem->ret) {
+                res = ct->elem->ret;
+            }
+        }
+        break;
+    }
+    default:
+        res = sc->ty_i32;
+        break;
+    }
+
+    expr->resolved_ty = res;
+    return res;
+}
+
+bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err) {
+    (void)err;
+    if (!mod || mod->kind != NODE_MODULE || mod->nkids < 1 || !mod->kids[0]) return true;
+    Node *decls = mod->kids[0];
+    if (decls->kind != NODE_LIST) return true;
+
+    /* Pass 1: Pre-declare struct, union, enum shells and constants */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (!d) continue;
+        if (d->kind == NODE_TYPE_STRUCT && d->nkids >= 2 && d->kids[0]) {
+            Type *st = type_new(sc->arena, TY_STRUCT);
+            st->name = d->kids[0]->tag;
+            st->is_packed = (d->nkids > 2 && d->kids[2] && d->kids[2]->ival != 0);
+            sema_define(sc, st->name, SYM_TYPE, st);
+        } else if (d->kind == NODE_TYPE_UNION && d->nkids >= 2 && d->kids[0]) {
+            Type *ut = type_new(sc->arena, TY_UNION);
+            ut->name = d->kids[0]->tag;
+            sema_define(sc, ut->name, SYM_TYPE, ut);
+        } else if (d->kind == NODE_TYPE_ENUM && d->nkids >= 2 && d->kids[0]) {
+            Type *et = type_new(sc->arena, TY_ENUM);
+            et->name = d->kids[0]->tag;
+            et->bits = 32; et->is_signed = true; et->size = 4; et->align = 4; et->layout_done = true;
+            sema_define(sc, et->name, SYM_TYPE, et);
+            Node *items = d->kids[1];
+            int64_t next_val = 0;
+            if (items && items->kind == NODE_LIST) {
+                for (uint32_t k = 0; k < items->nkids; k++) {
+                    Node *it = items->kids[k];
+                    if (it && it->kind == NODE_ENUM_ITEM && it->nkids >= 1 && it->kids[0]) {
+                        int64_t ev = next_val;
+                        if (it->nkids > 1 && it->kids[1] && it->kids[1]->kind != NODE_NONE) {
+                            (void)sema_eval_const_int(sc, it->kids[1], &ev);
+                        }
+                        SymEntry *ee = sema_define(sc, it->kids[0]->tag, SYM_ENUM_VAL, et);
+                        ee->const_ival = ev;
+                        ee->has_const_val = true;
+                        next_val = ev + 1;
+                    }
+                }
+            }
+        } else if (d->kind == NODE_CONST_DECL && d->nkids >= 3 && d->kids[0]) {
+            Type *ct = (d->kids[1] && d->kids[1]->kind != NODE_TY_INFER && d->kids[1]->kind != NODE_NONE)
+                       ? sema_resolve_type_node(sc, d->kids[1])
+                       : sema_infer_expr(sc, d->kids[2]);
+            SymEntry *ce = sema_define(sc, d->kids[0]->tag, SYM_CONST, ct);
+            int64_t iv = 0;
+            if (sema_eval_const_int(sc, d->kids[2], &iv)) {
+                ce->const_ival = iv;
+                ce->has_const_val = true;
+            } else if (d->kids[2] && d->kids[2]->kind == NODE_LIT_FLOAT && d->kids[2]->nkids > 0) {
+                ce->const_fval = d->kids[2]->kids[0]->fval;
+                ce->has_const_val = true;
+            } else if (d->kids[2] && d->kids[2]->kind == NODE_LIT_STR && d->kids[2]->nkids > 0) {
+                ce->const_sval = d->kids[2]->kids[0]->tag;
+                ce->has_const_val = true;
+            }
+        }
+    }
+
+    /* Pass 1.5: Type aliases */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (d && d->kind == NODE_TYPE_ALIAS && d->nkids >= 2 && d->kids[0]) {
+            Type *t = sema_resolve_type_node(sc, d->kids[1]);
+            sema_define(sc, d->kids[0]->tag, SYM_TYPE, t);
+        }
+    }
+
+    /* Pass 2: Populate struct/union fields */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (!d) continue;
+        if ((d->kind == NODE_TYPE_STRUCT || d->kind == NODE_TYPE_UNION) && d->nkids >= 2 && d->kids[0]) {
+            SymEntry *se = sema_lookup_global(sc, d->kids[0]->tag);
+            if (!se || !se->ty) continue;
+            Type *st = se->ty;
+            Node *fl = d->kids[1];
+            if (fl && fl->kind == NODE_LIST && fl->nkids > 0) {
+                uint32_t nf = 0;
+                for (uint32_t k = 0; k < fl->nkids; k++) {
+                    if (fl->kids[k] && fl->kids[k]->kind == NODE_FIELD_DECL) nf++;
+                }
+                st->nfields = nf;
+                st->fields = (TypeField *)boot_arena_alloc(sc->arena, sizeof(TypeField) * (nf ? nf : 1), _Alignof(TypeField));
+                uint32_t idx = 0;
+                for (uint32_t k = 0; k < fl->nkids; k++) {
+                    Node *f = fl->kids[k];
+                    if (f && f->kind == NODE_FIELD_DECL && f->nkids >= 2 && f->kids[0]) {
+                        st->fields[idx].name = f->kids[0]->tag;
+                        st->fields[idx].ty = sema_resolve_type_node(sc, f->kids[1]);
+                        st->fields[idx].index = idx;
+                        idx++;
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (d && (d->kind == NODE_TYPE_STRUCT || d->kind == NODE_TYPE_UNION) && d->nkids >= 1 && d->kids[0]) {
+            SymEntry *se = sema_lookup_global(sc, d->kids[0]->tag);
+            if (se && se->ty) sema_compute_layout(sc, se->ty);
+        }
+    }
+
+    /* Pass 3: Register globals, externs, and functions */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (!d) continue;
+        if (d->kind == NODE_GLOBAL && d->nkids >= 2 && d->kids[0]) {
+            Type *gt = sema_resolve_type_node(sc, d->kids[1]);
+            sema_compute_layout(sc, gt);
+            SymEntry *ge = sema_define(sc, d->kids[0]->tag, SYM_GLOBAL, gt);
+            ge->is_const = (d->nkids > 3 && d->kids[3] && d->kids[3]->ival != 0);
+        } else if ((d->kind == NODE_FUNC || d->kind == NODE_EXTERN) && d->nkids >= 4 && d->kids[0]) {
+            const char *fname = mangle_qual(sc, d->kids[0]);
+            Type *ft = type_new(sc->arena, TY_FUNC);
+            Node *ps = (d->kind == NODE_FUNC) ? d->kids[1] : d->kids[2];
+            Node *rt = (d->kind == NODE_FUNC) ? d->kids[2] : d->kids[3];
+            Node *cc = (d->kind == NODE_FUNC) ? (d->nkids > 4 ? d->kids[4] : NULL)
+                                              : (d->nkids > 4 ? d->kids[4] : NULL);
+            if (ps && ps->kind == NODE_LIST && ps->nkids > 0) {
+                ft->nparams = ps->nkids;
+                ft->params = (TypeParam *)boot_arena_alloc(sc->arena, sizeof(TypeParam) * ps->nkids, _Alignof(TypeParam));
+                for (uint32_t k = 0; k < ps->nkids; k++) {
+                    Node *pr = ps->kids[k];
+                    if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
+                        ft->params[k].name = pr->kids[0] ? pr->kids[0]->tag : "";
+                        ft->params[k].ty = sema_resolve_type_node(sc, pr->kids[1]);
+                        ft->params[k].by_ref = (pr->nkids > 2 && pr->kids[2] && pr->kids[2]->tag &&
+                                                strcmp(pr->kids[2]->tag, "ByRef") == 0);
+                    }
+                }
+            }
+            ft->ret = sema_resolve_type_node(sc, rt);
+            if (cc && cc->tag && strcmp(cc->tag, "C") == 0) ft->cc = CC_C;
+            else if (cc && cc->tag && strcmp(cc->tag, "Internal") == 0) ft->cc = CC_INTERNAL;
+            else ft->cc = (d->kind == NODE_EXTERN) ? CC_C : sc->spec->policy.default_cc;
+
+            if (d->kind == NODE_EXTERN && d->nkids > 5 && d->kids[5] && d->kids[5]->ival != 0) {
+                ft->is_varargs = true;
+            }
+            ft->size = sc->ptr_bytes;
+            ft->align = sc->ptr_bytes;
+            ft->layout_done = true;
+
+            SymEntry *fe = sema_define(sc, fname, SYM_FUNC, ft);
+            if (d->kind == NODE_EXTERN && d->kids[1] && d->kids[1]->tag && d->kids[1]->tag[0]) {
+                fe->pir_name = d->kids[1]->tag;
+            } else {
+                fe->pir_name = fname;
+            }
+        }
+    }
+    return true;
+}
+
+bool sema_check_module(SemaCtx *sc, Node *mod, FILE *err) {
+    /* Re-collect declarations in case typed rewrites added or transformed anything */
+    return sema_collect_decls(sc, mod, err);
+}
