@@ -109,6 +109,7 @@ package body Ada_Rt_Task is
       Act_Group      : Act_Group_Ref;
       Body_Fn        : Long_Integer;
       Env            : Long_Integer;
+      Init_Display   : Long_Integer;
       Entries        : Long_Integer;  -- Ada_Entry_Queue[Num_Entries]
       Open_Accept    : Long_Integer;  -- U8_Byte[Num_Entries]
       Active_Calls   : Call_Ref;
@@ -125,8 +126,9 @@ package body Ada_Rt_Task is
       Tasks        : Task_Ref;
       Owner_Task   : Task_Ref;
       Next_Child   : Master_Ref;
-      Active_Count : Integer;
-      Completed    : Boolean;
+      Active_Count  : Integer;
+      Completed     : Boolean;
+      Saved_Display : Long_Integer;
    end record;
 
    type Ada_Act_Group is record
@@ -911,6 +913,7 @@ package body Ada_Rt_Task is
       Alt_Stk : Long_Integer;
    begin
       Ada_Pir_Tls_Set (TLS_CURRENT_TASK, Arg);
+      Ada_Pir_Tls_Set (TLS_SUBU_DISPLAY, Self.Init_Display);
       Alt_Stk := Ada_Rt_Core.Install_Stack_Overflow_Handler;
       Ada_Pir_Tls_Set (TLS_TASK_ALT_STK, Alt_Stk);
 
@@ -919,6 +922,7 @@ package body Ada_Rt_Task is
       end if;
 
       Task_Finish_Cleanup (Self);
+      Ada_Pir_Tls_Set (TLS_SUBU_DISPLAY, 0);
       Ada_Pir_Tls_Set (TLS_TASK_ALT_STK, 0);
       Ada_Rt_Core.Uninstall_Stack_Overflow_Handler (Alt_Stk);
    end Task_Thread_Trampoline;
@@ -971,6 +975,18 @@ package body Ada_Rt_Task is
       end if;
       return Master_To_Addr (M);
    end Master_Enter;
+
+   procedure Master_Set_Display (Master_Ptr : Long_Integer) is
+      M : Master_Ref;
+   begin
+      if Master_Ptr = 0 then
+         return;
+      end if;
+      M := Addr_To_Master (Master_Ptr);
+      Lock_Master (M);
+      M.Saved_Display := Ada_Pir_Tls_Get (TLS_SUBU_DISPLAY);
+      Unlock_Master (M);
+   end Master_Set_Display;
 
    procedure Task_Set_Elab_Flag (Task_Ptr : Long_Integer; Flag : Long_Integer) is
       T : Task_Ref;
@@ -1047,6 +1063,11 @@ package body Ada_Rt_Task is
       T.Act_Group      := Grp;
       Grp.Pending      := Grp.Pending + 1;
       T.Is_Callable    := True;
+      if T.Is_Alloc_Task and then M.Saved_Display /= 0 then
+         T.Init_Display := M.Saved_Display;
+      else
+         T.Init_Display := Ada_Pir_Tls_Get (TLS_SUBU_DISPLAY);
+      end if;
       T.Thread_Started := True;
       if not Spawn_Task_Thread (T) then
          T.Thread_Started := False;

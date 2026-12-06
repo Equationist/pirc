@@ -1,7 +1,6 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: BSD-3-Clause
 
-with A83_Vectors;
 with DIANA; use DIANA;
 with DIANATTR; use DIANATTR;
 with Diana_Util; use Diana_Util;
@@ -15,49 +14,6 @@ with Cg_Expr_RTL; use Cg_Expr_RTL;
 
 package body Cg_Expr_Call is
 
-   type Post_Disc_Check is record
-      Act_Ptr  : Unbounded_String;
-      Act_Type : TREE;
-      Src_Type : TREE := CONST_VOID;
-   end record;
-   package PDC_Vecs is new A83_Vectors (Natural, Post_Disc_Check);
-
-   type Post_Conv_Out is record
-      Tgt       : Scalar_Target;
-      Tmp_Ptr   : Unbounded_String;
-      Src_Pir   : Unbounded_String;
-      Src_Align : Natural := 4;
-      Src_Type  : TREE := CONST_VOID;
-   end record;
-   package PCO_Vecs is new A83_Vectors (Natural, Post_Conv_Out);
-
-   type Post_Rec_Conv is record
-      Tmp_Ptr        : Unbounded_String;
-      Dst_Ptr        : Unbounded_String;
-      Src_T          : TREE := CONST_VOID;
-      Dst_T          : TREE := CONST_VOID;
-      Check_Dst_Disc : Boolean := False;
-   end record;
-   package PRC_Vecs is new A83_Vectors (Natural, Post_Rec_Conv);
-
-   type Post_Bit_Slice_Out is record
-      Dst_Ptr     : Unbounded_String;
-      Dst_Bit_Off : Unbounded_String;
-      Tmp_Ptr     : Unbounded_String;
-      Count_I64   : Unbounded_String;
-   end record;
-   package PBSO_Vecs is new A83_Vectors (Natural, Post_Bit_Slice_Out);
-
-   type Call_Marshal_State is record
-      Args_Buf       : Unbounded_String;
-      First_Arg      : Boolean := True;
-      Ret_Buf        : Unbounded_String;
-      Post_Checks    : PDC_Vecs.Vector;
-      Conv_Outs      : PCO_Vecs.Vector;
-      Rec_Convs      : PRC_Vecs.Vector;
-      Bit_Slice_Outs : PBSO_Vecs.Vector;
-   end record;
-
    procedure Add_Call_Arg (MS : in out Call_Marshal_State; S : String) is
    begin
       if not MS.First_Arg then
@@ -66,6 +22,27 @@ package body Cg_Expr_Call is
       MS.First_Arg := False;
       Append (MS.Args_Buf, S);
    end Add_Call_Arg;
+
+   procedure Emit_Sink_Val
+     (Ctx    : Context;
+      MS     : in out Call_Marshal_State;
+      Val_R  : String;
+      Pir_Ty : String;
+      Align  : Natural)
+   is
+   begin
+      if Length (MS.Pkt_Reg) > 0 then
+         declare
+            Fld : constant String := Next_Reg (Ctx.E, "epf");
+         begin
+            Emit_Inst (Ctx.E, Fld & " = field_ptr " & To_String (MS.Pkt_Type) & ", " & To_String (MS.Pkt_Reg) & ", " & Img (MS.Pkt_FIdx));
+            Emit_Inst (Ctx.E, "store." & Pir_Ty & " " & Val_R & ", " & Fld & ", align " & Img (Max_Nat (1, Align)));
+            MS.Pkt_FIdx := MS.Pkt_FIdx + 1;
+         end;
+      else
+         Add_Call_Arg (MS, Val_R);
+      end if;
+   end Emit_Sink_Val;
 
    function Actual_Needs_Exact_Bounds (Act : TREE; ND_A : Natural) return Boolean is
       Act_U : TREE := Act;
@@ -95,10 +72,16 @@ package body Cg_Expr_Call is
             Cnt_S := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F_S), To_String (L_S)));
             AV := Emit_Materialize_Bit_Slice (Ctx, Orig_AV);
             if Mode /= DN_IN then
-               PBSO_Vecs.Append (MS.Bit_Slice_Outs, (Dst_Ptr     => Orig_AV.Reg,
-                   Dst_Bit_Off => Orig_AV.Bit_Idx_Reg,
-                   Tmp_Ptr     => AV.Reg,
-                   Count_I64   => Cnt_S));
+               declare
+                  CB : Copy_Back_Item;
+               begin
+                  CB.Kind        := CBK_Bit_Slice_Out;
+                  CB.Dst_Ptr     := Orig_AV.Reg;
+                  CB.Dst_Bit_Off := Orig_AV.Bit_Idx_Reg;
+                  CB.Tmp_Ptr     := AV.Reg;
+                  CB.Count_I64   := Cnt_S;
+                  CB_Vecs.Append (MS.Copy_Backs, CB);
+               end;
             end if;
          end;
       end if;
@@ -385,13 +368,19 @@ package body Cg_Expr_Call is
                   AV.Ada_Type := FT;
                   AV.Align    := Max_Nat (1, FTI.Align);
                   Emit_Conv_Chain_Disc_Checks (Ctx, Act, Tmp_R, FT);
-                  PRC_Vecs.Append (MS.Rec_Convs, (
-                    Tmp_Ptr        => AV.Reg,
-                    Dst_Ptr        => In_LV.Reg,
-                    Src_T          => FT,
-                    Dst_T          => In_T,
-                    Check_Dst_Disc => (not Is_Void_Tree (In_T)
-                                       and then KIND (Subst_Resolve_Type (Ctx, In_T)) = DN_CONSTRAINED_RECORD)));
+                  declare
+                     CB : Copy_Back_Item;
+                  begin
+                     CB.Kind           := CBK_Rec_Rep_Conv;
+                     CB.Tmp_Ptr        := AV.Reg;
+                     CB.Dst_Ptr        := In_LV.Reg;
+                     CB.Src_T          := FT;
+                     CB.Dst_T          := In_T;
+                     CB.Check_Dst_Disc :=
+                       not Is_Void_Tree (In_T)
+                       and then KIND (Subst_Resolve_Type (Ctx, In_T)) = DN_CONSTRAINED_RECORD;
+                     CB_Vecs.Append (MS.Copy_Backs, CB);
+                  end;
                end;
             elsif Has_Interm_Rep then
                -- Intermediate rep-change conversion whose outer & inner reps match:
@@ -413,7 +402,15 @@ package body Cg_Expr_Call is
             procedure Append_If_Constrained_Rec (T : TREE) is
             begin
                if not Is_Void_Tree (T) and then KIND (Subst_Resolve_Type (Ctx, T)) = DN_CONSTRAINED_RECORD then
-                  PDC_Vecs.Append (MS.Post_Checks, (Act_Ptr => AV.Reg, Act_Type => T, Src_Type => FT));
+                  declare
+                     CB : Copy_Back_Item;
+                  begin
+                     CB.Kind    := CBK_Post_Disc_Check;
+                     CB.Tmp_Ptr := AV.Reg;
+                     CB.Dst_T   := T;
+                     CB.Src_T   := FT;
+                     CB_Vecs.Append (MS.Copy_Backs, CB);
+                  end;
                end if;
             end Append_If_Constrained_Rec;
          begin
@@ -429,11 +426,358 @@ package body Cg_Expr_Call is
          end;
       end if;
 
-      Add_Call_Arg (MS, To_String (AV.Reg));
+      Emit_Sink_Val (Ctx, MS, To_String (AV.Reg), "ptr", 8);
       if not Is_C_ABI and then Needs_Constrained_Param (Ctx, FT, Mode) then
-         Add_Call_Arg (MS, Emit_Actual_Constrained (Ctx, Act));
+         Emit_Sink_Val (Ctx, MS, Emit_Actual_Constrained (Ctx, Act), "i8", 1);
       end if;
    end Marshal_Record_Actual;
+
+   procedure Marshal_Array_Actual
+     (Ctx      : Context;
+      Act      : TREE;
+      FT       : TREE;
+      FTI      : Type_Info;
+      Mode     : NODE_NAME;
+      Is_C_ABI : Boolean;
+      MS       : in out Call_Marshal_State)
+   is
+      AV       : Expr_Val;
+      Is_Uncon : constant Boolean :=
+        FTI.Kind = TK_Unconstrained_Array
+        or else (FTI.Kind = TK_Constrained_Array and then FTI.Is_Dynamic);
+      ND_A     : constant Natural := Max_Nat (1, Min_Nat (FTI.NDims, Max_Array_Dims));
+   begin
+      if Mode = DN_IN then
+         AV := Emit_Expr (Ctx, Act, FT);
+         if AV.Is_Bit_Packed /= FTI.Is_Bit_Packed then
+            AV := Emit_Composite_Conversion (Ctx, AV, FT);
+         end if;
+         Materialize_Bit_Slice_Actual (Ctx, AV, Mode, MS);
+      else
+         declare
+            In_A            : TREE := Act;
+            In_T            : TREE := CONST_VOID;
+            Act_T           : TREE := FT;
+            Has_Interm_Pack : Boolean := False;
+         begin
+            if not Is_Void_Tree (Act) and then KIND (Act) in CLASS_EXP then
+               Act_T := Subst_Tree (Ctx, D (SM_EXP_TYPE, Act));
+            end if;
+            while not Is_Void_Tree (In_A) and then (KIND (In_A) = DN_CONVERSION or else KIND (In_A) = DN_PARENTHESIZED) loop
+               if KIND (In_A) = DN_CONVERSION then
+                  if Get_Type_Info (Ctx, Subst_Tree (Ctx, D (SM_EXP_TYPE, In_A))).Is_Bit_Packed /= FTI.Is_Bit_Packed then
+                     Has_Interm_Pack := True;
+                  end if;
+               end if;
+               In_A := D (AS_EXP, In_A);
+            end loop;
+            if not Is_Void_Tree (In_A) and then KIND (In_A) in CLASS_EXP then
+               In_T := Subst_Tree (Ctx, D (SM_EXP_TYPE, In_A));
+            end if;
+            if not Is_Void_Tree (In_T) and then Get_Type_Info (Ctx, In_T).Is_Bit_Packed /= FTI.Is_Bit_Packed then
+               -- Packed <-> unpacked Boolean array view conversion or derived subprogram call (LRM 4.6, 6.4.1, 13.6)
+               declare
+                  In_LV  : constant Expr_Val := Emit_LValue (Ctx, In_A);
+                  Conv_T : TREE := Act_T;
+                  Base_D : constant TREE := Subst_Base_Type (Ctx, In_LV.Ada_Type);
+                  CB     : Copy_Back_Item;
+               begin
+                  if Get_Type_Info (Ctx, Conv_T).Is_Bit_Packed /= FTI.Is_Bit_Packed then
+                     Conv_T := FT;
+                  end if;
+                  AV := Emit_Composite_Conversion (Ctx, In_LV, Conv_T);
+                  CB.Kind        := CBK_Packed_Arr_Conv;
+                  CB.Dst_Ptr     := In_LV.Reg;
+                  CB.Dst_Bit_Off := In_LV.Bit_Idx_Reg;
+                  CB.Src_T       := FT;
+                  if not Is_Void_Tree (Base_D) then
+                     CB.Dst_T := Base_D;
+                  else
+                     CB.Dst_T := In_LV.Ada_Type;
+                  end if;
+                  CB.Tmp_Val := AV;
+                  CB_Vecs.Append (MS.Copy_Backs, CB);
+               end;
+            elsif Has_Interm_Pack then
+               AV := Emit_LValue (Ctx, In_A);
+               declare
+                  Walk_A : TREE := Act;
+               begin
+                  while not Is_Void_Tree (Walk_A) and then (KIND (Walk_A) = DN_CONVERSION or else KIND (Walk_A) = DN_PARENTHESIZED) loop
+                     if KIND (Walk_A) = DN_CONVERSION then
+                        declare
+                           CT_W  : constant TREE := Subst_Tree (Ctx, D (SM_EXP_TYPE, Walk_A));
+                           CTI_W : constant Type_Info := Get_Type_Info (Ctx, CT_W);
+                        begin
+                           if CTI_W.Kind = TK_Constrained_Array then
+                              Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, CT_W, CTI_W, AV, Exact_Bounds => False);
+                           end if;
+                        end;
+                     end if;
+                     Walk_A := D (AS_EXP, Walk_A);
+                  end loop;
+               end;
+               Materialize_Bit_Slice_Actual (Ctx, AV, Mode, MS);
+            else
+               AV := Emit_LValue (Ctx, Act);
+               Materialize_Bit_Slice_Actual (Ctx, AV, Mode, MS);
+            end if;
+         end;
+      end if;
+
+      if FTI.Kind = TK_Constrained_Array and then FTI.Is_Dynamic then
+         -- LRM 6.4.1(5): constrained array formal requires exact bounds match
+         declare
+            F_Rs, L_Rs : Str_Array_4;
+         begin
+            for D_Idx in 1 .. ND_A loop
+               Emit_Index_Bounds (Ctx, FTI.Dims (D_Idx).Idx_Type, F_Rs (D_Idx), L_Rs (D_Idx));
+            end loop;
+            Cg_Expr_Arrays.Emit_Constrained_Array_Check
+              (Ctx, FT, FTI, AV,
+               Exact_Bounds => Actual_Needs_Exact_Bounds (Act, ND_A),
+               Dst_Firsts   => F_Rs,
+               Dst_Lasts    => L_Rs);
+            Emit_Sink_Val (Ctx, MS, To_String (AV.Reg), "ptr", 8);
+            if not Is_C_ABI then
+               for D_Idx in 1 .. ND_A loop
+                  Emit_Sink_Val (Ctx, MS, To_String (F_Rs (D_Idx)), "i64", 8);
+                  Emit_Sink_Val (Ctx, MS, To_String (L_Rs (D_Idx)), "i64", 8);
+               end loop;
+            end if;
+         end;
+      elsif Is_Uncon then
+         Emit_Sink_Val (Ctx, MS, To_String (AV.Reg), "ptr", 8);
+         if not Is_C_ABI then
+            for D_Idx in 1 .. ND_A loop
+               declare
+                  F_R, L_R : Unbounded_String;
+               begin
+                  Get_Array_Dim_Bounds (Ctx, AV, D_Idx, F_R, L_R);
+                  Emit_Sink_Val (Ctx, MS, To_String (F_R), "i64", 8);
+                  Emit_Sink_Val (Ctx, MS, To_String (L_R), "i64", 8);
+               end;
+            end loop;
+         end if;
+      else
+         Cg_Expr_Arrays.Emit_Constrained_Array_Check
+           (Ctx, FT, FTI, AV,
+            Exact_Bounds => Actual_Needs_Exact_Bounds (Act, ND_A));
+         Emit_Sink_Val (Ctx, MS, To_String (AV.Reg), "ptr", 8);
+      end if;
+   end Marshal_Array_Actual;
+
+   procedure Marshal_Param_List
+     (Ctx      : Context;
+      Spec_N   : TREE;
+      Is_C_ABI : Boolean;
+      Param_L  : SEQ_TYPE;
+      MS       : in out Call_Marshal_State)
+   is
+      Is_Entry : constant Boolean := Length (MS.Pkt_Reg) > 0;
+   begin
+      if Is_Void_Tree (Spec_N) then
+         return;
+      end if;
+
+      -- Walk formal parameters in lockstep with actuals (shared by subprogram & task entry calls)
+      declare
+         PS : constant TREE := D (AS_PARAM_S, Spec_N);
+         FL : SEQ_TYPE := MAKE;
+         AL : SEQ_TYPE := Param_L;
+         FP : TREE;
+      begin
+         if not Is_Void_Tree (PS) then
+            FL := LIST (PS);
+         end if;
+         while not IS_EMPTY (FL) loop
+            POP (FL, FP);
+            declare
+               Mode : constant NODE_NAME := KIND (FP);
+               FNS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, FP));
+               FID  : TREE;
+               Act  : TREE;
+            begin
+               while not IS_EMPTY (FNS) loop
+                  POP (FNS, FID);
+                  if not IS_EMPTY (AL) then
+                     POP (AL, Act);
+                     if KIND (Act) = DN_ASSOC or else KIND (Act) = DN_NAMED then
+                        Act := D (AS_EXP, Act);
+                     end if;
+                  else
+                     Act := D (SM_INIT_EXP, FID);
+                  end if;
+                  declare
+                     FT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, FID));
+                     FTI : constant Type_Info := Get_Type_Info (Ctx, FT);
+                  begin
+                     if FTI.Kind = TK_Unconstrained_Array or else FTI.Kind = TK_Constrained_Array then
+                        Marshal_Array_Actual (Ctx, Act, FT, FTI, Mode, Is_C_ABI, MS);
+                     elsif FTI.Kind = TK_Record then
+                        Marshal_Record_Actual (Ctx, Act, FT, FTI, Mode, Is_C_ABI, MS);
+                     elsif not Is_Entry and then Is_Task_Type (FT) and then (Mode = DN_OUT or else Mode = DN_IN_OUT) then
+                        -- LRM 6.2(5): task types are ALWAYS passed by reference (never copy-in/copy-out zeroed)
+                        declare
+                           Task_A : TREE := Act;
+                        begin
+                           while not Is_Void_Tree (Task_A) and then (KIND (Task_A) = DN_CONVERSION or else KIND (Task_A) = DN_PARENTHESIZED) loop
+                              Task_A := D (AS_EXP, Task_A);
+                           end loop;
+                           declare
+                              LV : constant Expr_Val := Emit_LValue (Ctx, Task_A);
+                           begin
+                              Add_Call_Arg (MS, To_String (LV.Reg));
+                           end;
+                        end;
+                     elsif Mode = DN_OUT or else Mode = DN_IN_OUT then
+                        -- LRM 6.4.1(3-4): unified scalar/access OUT & IN OUT via Scalar_Target
+                        -- (handles DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
+                        declare
+                           Tgt      : constant Scalar_Target := Resolve_Scalar_Target (Ctx, Act);
+                           Al_F     : constant Natural := Max_Nat (1, FTI.Align);
+                           Tmp_Slot : Unbounded_String;
+                           CB       : Copy_Back_Item;
+                        begin
+                           if Is_Entry then
+                              declare
+                                 Fld : constant String := Next_Reg (Ctx.E, "epf");
+                              begin
+                                 Emit_Inst (Ctx.E, Fld & " = field_ptr " & To_String (MS.Pkt_Type) & ", " & To_String (MS.Pkt_Reg) & ", " & Img (MS.Pkt_FIdx));
+                                 MS.Pkt_FIdx := MS.Pkt_FIdx + 1;
+                                 Tmp_Slot := To_Unbounded_String (Fld);
+                              end;
+                           else
+                              declare
+                                 Slot : constant String := Next_Reg (Ctx.E, "iot");
+                              begin
+                                 Emit_Entry_Alloca (Ctx.E, Slot & " = alloca " & To_String (FTI.Pir_Type) & ", align " & Img (Al_F));
+                                 Tmp_Slot := To_Unbounded_String (Slot);
+                              end;
+                           end if;
+                           if Mode = DN_IN_OUT then
+                              declare
+                                 In_V : constant String := Emit_Load_Scalar_Target (Ctx, Tgt, FT, To_String (FTI.Pir_Type));
+                              begin
+                                 Cg_Expr_Scalar.Emit_Store_Scalar_Encoded (Ctx, In_V, To_String (FTI.Pir_Type), FT, To_String (Tmp_Slot), Al_F);
+                              end;
+                           elsif not Is_Entry then
+                              Emit_Inst (Ctx.E, "memset " & To_String (Tmp_Slot) & ", 0, " & Img (Max_Nat (1, FTI.Byte_Size)) & ", align 1");
+                           end if;
+                           CB.Kind      := CBK_Scalar_Out;
+                           CB.Tgt       := Tgt;
+                           CB.Tmp_Ptr   := Tmp_Slot;
+                           CB.Src_Pir   := FTI.Pir_Type;
+                           CB.Src_Align := Al_F;
+                           CB.Src_T     := FT;
+                           CB_Vecs.Append (MS.Copy_Backs, CB);
+                           if not Is_Entry then
+                              Add_Call_Arg (MS, To_String (Tmp_Slot));
+                           end if;
+                        end;
+                     else
+                        declare
+                           AV    : constant Expr_Val := Emit_Expr (Ctx, Act, FT);
+                           SP    : constant String := To_String (AV.Pir_Type);
+                           DP    : constant String := To_String (FTI.Pir_Type);
+                           Reg_S : constant String :=
+                             Emit_Typed_Scalar_Convert (Ctx, To_String (AV.Reg), AV.Ada_Type, SP, FT, DP, Check_Range => True);
+                        begin
+                           Emit_Discriminant_Check (Ctx, Reg_S, FT, Is_Access => True);
+                           if Is_Entry then
+                              Emit_Sink_Val (Ctx, MS, Reg_S, DP, FTI.Align);
+                           elsif Is_C_ABI then
+                              Add_Call_Arg (MS, Emit_Mem_Encode_Scalar (Ctx, Reg_S, DP, FT));
+                           else
+                              Add_Call_Arg (MS, Reg_S);
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end loop;
+            end;
+         end loop;
+      end;
+   end Marshal_Param_List;
+
+   procedure Marshal_Entry_Params
+     (Ctx          : Context;
+      Entry_Header : TREE;
+      Param_L      : SEQ_TYPE;
+      Pkt_Reg      : String;
+      Pkt_Type     : String;
+      MS           : in out Call_Marshal_State)
+   is
+   begin
+      MS.Pkt_Reg  := To_Unbounded_String (Pkt_Reg);
+      MS.Pkt_Type := To_Unbounded_String (Pkt_Type);
+      MS.Pkt_FIdx := 0;
+      CB_Vecs.Clear (MS.Copy_Backs);
+      Marshal_Param_List (Ctx, Entry_Header, Is_C_ABI => False, Param_L => Param_L, MS => MS);
+   end Marshal_Entry_Params;
+
+   procedure Emit_Call_Copy_Backs
+     (Ctx : Context;
+      MS  : Call_Marshal_State)
+   is
+   begin
+      -- Pass 1: run all post-call view-conversion discriminant checks BEFORE writing back
+      for I in 0 .. CB_Vecs.Last_Index (MS.Copy_Backs) loop
+         declare
+            CB : constant Copy_Back_Item := CB_Vecs.Element (MS.Copy_Backs, I);
+         begin
+            if CB.Kind = CBK_Post_Disc_Check then
+               Emit_Rec_Disc_Check_Maybe_Rep (Ctx, To_String (CB.Tmp_Ptr), CB.Src_T, CB.Dst_T);
+            end if;
+         end;
+      end loop;
+      -- Pass 2: execute all copy-backs (records, scalars, bit-packed slices, packed<->unpacked arrays)
+      for I in 0 .. CB_Vecs.Last_Index (MS.Copy_Backs) loop
+         declare
+            CB : constant Copy_Back_Item := CB_Vecs.Element (MS.Copy_Backs, I);
+         begin
+            case CB.Kind is
+               when CBK_Post_Disc_Check =>
+                  null;
+               when CBK_Rec_Rep_Conv =>
+                  if CB.Check_Dst_Disc then
+                     declare
+                        DTI   : constant Type_Info := Get_Type_Info (Ctx, CB.Dst_T);
+                        Sz_D  : constant Natural := Max_Nat (1, DTI.Byte_Size);
+                        Al_D  : constant Natural := Max_Nat (1, DTI.Align);
+                        Tmp_D : constant String :=
+                          Emit_Alloc_Record_Rep_Copy (Ctx, CB.Dst_T, To_String (CB.Tmp_Ptr), CB.Src_T, Reg_Pfx => "rccd");
+                     begin
+                        Emit_Discriminant_Check (Ctx, Tmp_D, CB.Dst_T, Is_Access => False);
+                        Emit_Inst (Ctx.E, "memcpy " & To_String (CB.Dst_Ptr) & ", " & Tmp_D & ", " & Img (Sz_D) & ", align " & Img (Al_D));
+                     end;
+                  else
+                     Cg_Expr_Composite.Emit_Record_Rep_Copy_Into (Ctx, To_String (CB.Dst_Ptr), CB.Dst_T, To_String (CB.Tmp_Ptr), CB.Src_T);
+                  end if;
+               when CBK_Scalar_Out =>
+                  declare
+                     Lv  : constant String := Next_Reg (Ctx.E, "vco");
+                     Dec : Unbounded_String;
+                  begin
+                     Emit_Inst (Ctx.E, Lv & " = load." & To_String (CB.Src_Pir) & " " & To_String (CB.Tmp_Ptr) & ", align " & Img (CB.Src_Align));
+                     Dec := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, Lv, To_String (CB.Src_Pir), CB.Src_T));
+                     Emit_Store_Scalar_Target (Ctx, CB.Tgt, To_String (Dec), To_String (CB.Src_Pir), CB.Src_T);
+                  end;
+               when CBK_Bit_Slice_Out =>
+                  Emit_Packed_Bit_Copy
+                    (Ctx, To_String (CB.Dst_Ptr), To_String (CB.Dst_Bit_Off),
+                     To_String (CB.Tmp_Ptr), "0", To_String (CB.Count_I64), May_Alias => False);
+               when CBK_Packed_Arr_Conv =>
+                  declare
+                     Back_V : constant Expr_Val := Emit_Composite_Conversion (Ctx, CB.Tmp_Val, CB.Dst_T);
+                  begin
+                     Emit_Copy_Composite (Ctx, To_String (CB.Dst_Ptr), Back_V, CB.Dst_T,
+                       Dst_Bit_Off => To_String (CB.Dst_Bit_Off));
+                  end;
+            end case;
+         end;
+      end loop;
+   end Emit_Call_Copy_Backs;
 
    procedure Marshal_Call_Params
      (Ctx      : Context;
@@ -472,169 +816,7 @@ package body Cg_Expr_Call is
          end;
       end if;
 
-      if Is_Void_Tree (SI.Spec_Node) then
-         return;
-      end if;
-
-      -- Walk formal parameters in lockstep with actuals
-      declare
-         PS : constant TREE := D (AS_PARAM_S, SI.Spec_Node);
-         FL : SEQ_TYPE := MAKE;
-         AL : SEQ_TYPE := Param_L;
-         FP : TREE;
-      begin
-         if not Is_Void_Tree (PS) then
-            FL := LIST (PS);
-         end if;
-         while not IS_EMPTY (FL) loop
-            POP (FL, FP);
-            declare
-               Mode : constant NODE_NAME := KIND (FP);
-               FNS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, FP));
-               FID  : TREE;
-               Act  : TREE;
-            begin
-               while not IS_EMPTY (FNS) loop
-                  POP (FNS, FID);
-                  if not IS_EMPTY (AL) then
-                     POP (AL, Act);
-                  else
-                     Act := D (SM_INIT_EXP, FID);
-                  end if;
-                  declare
-                     FT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, FID));
-                     FTI : constant Type_Info := Get_Type_Info (Ctx, FT);
-                  begin
-                     if FTI.Kind = TK_Unconstrained_Array
-                       or else (FTI.Kind = TK_Constrained_Array and then FTI.Is_Dynamic)
-                     then
-                        declare
-                           AV : Expr_Val;
-                        begin
-                           if Mode = DN_IN then
-                              AV := Emit_Expr (Ctx, Act, FT);
-                           else
-                              AV := Emit_LValue (Ctx, Act);
-                           end if;
-                           Materialize_Bit_Slice_Actual (Ctx, AV, Mode, MS);
-                           if FTI.Kind = TK_Constrained_Array then
-                              -- LRM 6.4.1(5) (cc1311b, P3-3.7): constrained array formal requires exact bounds match
-                              -- (positional/others aggregate & string literal slide; named-without-others checks exact bounds)
-                              declare
-                                 ND_A       : constant Natural := Max_Nat (1, Min_Nat (FTI.NDims, Max_Array_Dims));
-                                 F_Rs, L_Rs : Str_Array_4;
-                              begin
-                                 for D_Idx in 1 .. ND_A loop
-                                    Emit_Index_Bounds (Ctx, FTI.Dims (D_Idx).Idx_Type, F_Rs (D_Idx), L_Rs (D_Idx));
-                                 end loop;
-                                 Cg_Expr_Arrays.Emit_Constrained_Array_Check
-                                   (Ctx, FT, FTI, AV,
-                                    Exact_Bounds => Actual_Needs_Exact_Bounds (Act, ND_A),
-                                    Dst_Firsts   => F_Rs,
-                                    Dst_Lasts    => L_Rs);
-                                 Add_Call_Arg (MS, To_String (AV.Reg));
-                                 if not Is_C_ABI then
-                                    for D_Idx in 1 .. ND_A loop
-                                       Add_Call_Arg (MS, To_String (F_Rs (D_Idx)));
-                                       Add_Call_Arg (MS, To_String (L_Rs (D_Idx)));
-                                    end loop;
-                                 end if;
-                              end;
-                           else
-                              Add_Call_Arg (MS, To_String (AV.Reg));
-                              if not Is_C_ABI then
-                                 for D_Idx in 1 .. FTI.NDims loop
-                                    declare
-                                       F_R, L_R : Unbounded_String;
-                                    begin
-                                       Get_Array_Dim_Bounds (Ctx, AV, D_Idx, F_R, L_R);
-                                       Add_Call_Arg (MS, To_String (F_R));
-                                       Add_Call_Arg (MS, To_String (L_R));
-                                    end;
-                                 end loop;
-                              end if;
-                           end if;
-                        end;
-                     elsif FTI.Kind = TK_Record then
-                        Marshal_Record_Actual (Ctx, Act, FT, FTI, Mode, Is_C_ABI, MS);
-                     elsif FTI.Kind = TK_Constrained_Array then
-                        declare
-                           ND_A : constant Natural := Max_Nat (1, Min_Nat (FTI.NDims, Max_Array_Dims));
-                           AV   : Expr_Val;
-                        begin
-                           if Mode = DN_IN then
-                              AV := Emit_Expr (Ctx, Act, FT);
-                           else
-                              AV := Emit_LValue (Ctx, Act);
-                           end if;
-                           Cg_Expr_Arrays.Emit_Constrained_Array_Check
-                             (Ctx, FT, FTI, AV,
-                              Exact_Bounds => Actual_Needs_Exact_Bounds (Act, ND_A));
-                           Materialize_Bit_Slice_Actual (Ctx, AV, Mode, MS);
-                           Add_Call_Arg (MS, To_String (AV.Reg));
-                        end;
-                     elsif Is_Task_Type (FT) and then (Mode = DN_OUT or else Mode = DN_IN_OUT) then
-                        -- LRM 6.2(5): task types are ALWAYS passed by reference (never copy-in/copy-out zeroed)
-                        declare
-                           Task_A : TREE := Act;
-                        begin
-                           while not Is_Void_Tree (Task_A) and then (KIND (Task_A) = DN_CONVERSION or else KIND (Task_A) = DN_PARENTHESIZED) loop
-                              Task_A := D (AS_EXP, Task_A);
-                           end loop;
-                           declare
-                              LV : constant Expr_Val := Emit_LValue (Ctx, Task_A);
-                           begin
-                              Add_Call_Arg (MS, To_String (LV.Reg));
-                           end;
-                        end;
-                     elsif Mode = DN_OUT or else Mode = DN_IN_OUT then
-                        -- LRM 6.4.1(3-4): unified scalar/access OUT & IN OUT via Scalar_Target
-                        -- (handles DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
-                        declare
-                           Tgt      : constant Scalar_Target := Resolve_Scalar_Target (Ctx, Act);
-                           Tmp_Slot : constant String := Next_Reg (Ctx.E, "iot");
-                           Al_F     : constant Natural := Max_Nat (1, FTI.Align);
-                        begin
-                           Emit_Entry_Alloca (Ctx.E, Tmp_Slot & " = alloca " & To_String (FTI.Pir_Type) & ", align " & Img (Al_F));
-                           if Mode = DN_IN_OUT then
-                              declare
-                                 In_V : constant String := Emit_Load_Scalar_Target (Ctx, Tgt, FT, To_String (FTI.Pir_Type));
-                                 Enc  : constant String := Emit_Mem_Encode_Scalar (Ctx, In_V, To_String (FTI.Pir_Type), FT);
-                              begin
-                                 Emit_Inst (Ctx.E, "store." & To_String (FTI.Pir_Type) & " " & Enc & ", " & Tmp_Slot & ", align " & Img (Al_F));
-                              end;
-                           else
-                              Emit_Inst (Ctx.E, "memset " & Tmp_Slot & ", 0, " & Img (Max_Nat (1, FTI.Byte_Size)) & ", align 1");
-                           end if;
-                           PCO_Vecs.Append (MS.Conv_Outs, (
-                             Tgt       => Tgt,
-                             Tmp_Ptr   => To_Unbounded_String (Tmp_Slot),
-                             Src_Pir   => FTI.Pir_Type,
-                             Src_Align => Al_F,
-                             Src_Type  => FT));
-                           Add_Call_Arg (MS, Tmp_Slot);
-                        end;
-                     else
-                        declare
-                           AV    : constant Expr_Val := Emit_Expr (Ctx, Act, FT);
-                           SP    : constant String := To_String (AV.Pir_Type);
-                           DP    : constant String := To_String (FTI.Pir_Type);
-                           Reg_S : constant String :=
-                             Emit_Typed_Scalar_Convert (Ctx, To_String (AV.Reg), AV.Ada_Type, SP, FT, DP, Check_Range => True);
-                        begin
-                           Emit_Discriminant_Check (Ctx, Reg_S, FT, Is_Access => True);
-                           if Is_C_ABI then
-                              Add_Call_Arg (MS, Emit_Mem_Encode_Scalar (Ctx, Reg_S, DP, FT));
-                           else
-                              Add_Call_Arg (MS, Reg_S);
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end loop;
-            end;
-         end loop;
-      end;
+      Marshal_Param_List (Ctx, SI.Spec_Node, Is_C_ABI, Param_L, MS);
    end Marshal_Call_Params;
 
    procedure Emit_Call_And_Unpack_Result
@@ -700,54 +882,8 @@ package body Cg_Expr_Call is
             Emit_Subp_Call_Inst ("");
          end if;
 
-         -- Post-call record view-conversion discriminant checks & copy-outs
-         for I in 0 .. PDC_Vecs.Last_Index (MS.Post_Checks) loop
-            declare
-               PC : constant Post_Disc_Check := PDC_Vecs.Element (MS.Post_Checks, I);
-            begin
-               Emit_Rec_Disc_Check_Maybe_Rep (Ctx, To_String (PC.Act_Ptr), PC.Src_Type, PC.Act_Type);
-            end;
-         end loop;
-         for I in 0 .. PRC_Vecs.Last_Index (MS.Rec_Convs) loop
-            declare
-               RC : constant Post_Rec_Conv := PRC_Vecs.Element (MS.Rec_Convs, I);
-            begin
-               if RC.Check_Dst_Disc then
-                  declare
-                     DTI   : constant Type_Info := Get_Type_Info (Ctx, RC.Dst_T);
-                     Sz_D  : constant Natural := Max_Nat (1, DTI.Byte_Size);
-                     Al_D  : constant Natural := Max_Nat (1, DTI.Align);
-                     Tmp_D : constant String :=
-                       Emit_Alloc_Record_Rep_Copy (Ctx, RC.Dst_T, To_String (RC.Tmp_Ptr), RC.Src_T, Reg_Pfx => "rccd");
-                  begin
-                     Emit_Discriminant_Check (Ctx, Tmp_D, RC.Dst_T, Is_Access => False);
-                     Emit_Inst (Ctx.E, "memcpy " & To_String (RC.Dst_Ptr) & ", " & Tmp_D & ", " & Img (Sz_D) & ", align " & Img (Al_D));
-                  end;
-               else
-                  Cg_Expr_Composite.Emit_Record_Rep_Copy_Into (Ctx, To_String (RC.Dst_Ptr), RC.Dst_T, To_String (RC.Tmp_Ptr), RC.Src_T);
-               end if;
-            end;
-         end loop;
-         for I in 0 .. PCO_Vecs.Last_Index (MS.Conv_Outs) loop
-            declare
-               CO  : constant Post_Conv_Out := PCO_Vecs.Element (MS.Conv_Outs, I);
-               Lv  : constant String := Next_Reg (Ctx.E, "vco");
-               Dec : Unbounded_String;
-            begin
-               Emit_Inst (Ctx.E, Lv & " = load." & To_String (CO.Src_Pir) & " " & To_String (CO.Tmp_Ptr) & ", align " & Img (CO.Src_Align));
-               Dec := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, Lv, To_String (CO.Src_Pir), CO.Src_Type));
-               Emit_Store_Scalar_Target (Ctx, CO.Tgt, To_String (Dec), To_String (CO.Src_Pir), CO.Src_Type);
-            end;
-         end loop;
-         for I in 0 .. PBSO_Vecs.Last_Index (MS.Bit_Slice_Outs) loop
-            declare
-               BS : constant Post_Bit_Slice_Out := PBSO_Vecs.Element (MS.Bit_Slice_Outs, I);
-            begin
-               Emit_Packed_Bit_Copy
-                 (Ctx, To_String (BS.Dst_Ptr), To_String (BS.Dst_Bit_Off),
-                  To_String (BS.Tmp_Ptr), "0", To_String (BS.Count_I64), May_Alias => False);
-            end;
-         end loop;
+         -- Unified post-call checks & copy-backs
+         Emit_Call_Copy_Backs (Ctx, MS);
 
          if SI.Ret_Uncon_Arr then
             declare
@@ -757,7 +893,15 @@ package body Cg_Expr_Call is
             begin
                Emit_Unpack_Arr_Desc (Ctx, To_String (MS.Ret_Buf), SI.Ret_Type, Res, Desc_Ty => Desc_Ty);
                if not Is_Void_Tree (Res_Type) then
-                  Res.Ada_Type := Res_Type;
+                  declare
+                     Res_TI : constant Type_Info := Get_Type_Info (Ctx, Res_Type);
+                  begin
+                     if Res_TI.Is_Bit_Packed /= RTI.Is_Bit_Packed then
+                        Res := Emit_Composite_Conversion (Ctx, Res, Res_Type);
+                     else
+                        Res.Ada_Type := Res_Type;
+                     end if;
+                  end;
                else
                   Res.Ada_Type := SI.Ret_Type;
                end if;
@@ -800,20 +944,26 @@ package body Cg_Expr_Call is
                  and then Res_TI.Kind = TK_Constrained_Array
                then
                   -- LRM 3.4(6),(12): derived function returning a constrained parent array subtype
-                  -- preserves parent subtype's bounds, NOT derived subtype's constraint
+                  -- preserves parent subtype's bounds, and converts packed<->unpacked rep if changed
                   declare
                      ND_R : constant Natural := Max_Nat (1, Min_Nat (RTI.NDims, Max_Array_Dims));
                   begin
-                     Res.Kind     := EK_Slice;
-                     Res.Reg      := MS.Ret_Buf;
-                     Res.Pir_Type := RTI.Pir_Type;
-                     Res.Ada_Type := Res_Base;
-                     Res.Align    := RTI.Align;
-                     Res.NDims    := ND_R;
+                     Res.Kind          := EK_Slice;
+                     Res.Reg           := MS.Ret_Buf;
+                     Res.Pir_Type      := RTI.Pir_Type;
+                     Res.Ada_Type      := SI.Ret_Type;
+                     Res.Align         := RTI.Align;
+                     Res.NDims         := ND_R;
+                     Res.Is_Bit_Packed := RTI.Is_Bit_Packed;
                      for D_Idx in 1 .. ND_R loop
                         Emit_Index_Bounds (Ctx, RTI.Dims (D_Idx).Idx_Type,
                                            Res.First_Regs (D_Idx), Res.Last_Regs (D_Idx));
                      end loop;
+                     if Res_TI.Is_Bit_Packed /= RTI.Is_Bit_Packed then
+                        Res := Emit_Composite_Conversion (Ctx, Res, Res_Base);
+                     else
+                        Res.Ada_Type := Res_Base;
+                     end if;
                   end;
                else
                   Res.Kind     := EK_Addr;
@@ -829,6 +979,12 @@ package body Cg_Expr_Call is
                   end if;
                   Res.Align         := RTI.Align;
                   Res.Is_Bit_Packed := RTI.Is_Bit_Packed;
+                  if (RTI.Kind = TK_Constrained_Array or else RTI.Kind = TK_Unconstrained_Array)
+                    and then Res_TI.Is_Bit_Packed /= RTI.Is_Bit_Packed
+                  then
+                     Res.Ada_Type := SI.Ret_Type;
+                     Res := Emit_Composite_Conversion (Ctx, Res, Res_T_Eff);
+                  end if;
                end if;
             end;
          end if;

@@ -305,12 +305,12 @@ package body Cg_State is
       Snap.Cur_Is_Func                 := Ctx.Cur_Is_Func;
       Snap.Has_Stubs                   := Ctx.Has_Stubs;
       Snap.In_Lib_Pkg_Body             := Ctx.In_Lib_Pkg_Body;
-      Snap.Record_Subu_Body_Vars       := Ctx.Record_Subu_Body_Vars;
+      Snap.In_Local_Subu_Pkg           := Ctx.In_Local_Subu_Pkg;
       Snap.Cur_Task_Group_Id           := Ctx.Cur_Task_Group_Id;
       Loop_Vecs.Copy_Vector (Snap.Loops, Ctx.Loops);
       Handler_Vecs.Copy_Vector (Snap.Handlers, Ctx.Handlers);
       Copy_Out_Vecs.Copy_Vector (Snap.Copy_Outs, Ctx.Copy_Outs);
-      Copy_Out_Vecs.Copy_Vector (Snap.Stub_Restores, Ctx.Stub_Restores);
+      Snap.Saved_Display_Reg           := Ctx.Saved_Display_Reg;
       Cleanup_Vecs.Copy_Vector (Snap.Cleanups, Ctx.Cleanups);
       Accept_Vecs.Copy_Vector (Snap.Accept_Frames, Ctx.Accept_Frames);
       I64_Maps.Copy_Map (Snap.Label_Cleanup_Depths, Ctx.Label_Cleanup_Depths);
@@ -327,12 +327,12 @@ package body Cg_State is
       Ctx.Cur_Task_Base_Cleanup_Depth := 0;
       Ctx.Has_Stubs                   := False;
       Ctx.In_Lib_Pkg_Body             := False;
-      Ctx.Record_Subu_Body_Vars       := False;
+      Ctx.In_Local_Subu_Pkg           := False;
       Ctx.Cur_Task_Group_Id           := 0;
       Loop_Vecs.Clear (Ctx.Loops);
       Handler_Vecs.Clear (Ctx.Handlers);
       Copy_Out_Vecs.Clear (Ctx.Copy_Outs);
-      Copy_Out_Vecs.Clear (Ctx.Stub_Restores);
+      Ctx.Saved_Display_Reg           := Null_Unbounded_String;
       Cleanup_Vecs.Clear (Ctx.Cleanups);
       Accept_Vecs.Clear (Ctx.Accept_Frames);
       I64_Maps.Clear (Ctx.Label_Cleanup_Depths);
@@ -356,12 +356,12 @@ package body Cg_State is
       Ctx.Cur_Is_Func                 := Snap.Cur_Is_Func;
       Ctx.Has_Stubs                   := Snap.Has_Stubs;
       Ctx.In_Lib_Pkg_Body             := Snap.In_Lib_Pkg_Body;
-      Ctx.Record_Subu_Body_Vars       := Snap.Record_Subu_Body_Vars;
+      Ctx.In_Local_Subu_Pkg           := Snap.In_Local_Subu_Pkg;
       Ctx.Cur_Task_Group_Id           := Snap.Cur_Task_Group_Id;
       Ctx.Loops                       := Snap.Loops;
       Ctx.Handlers                    := Snap.Handlers;
       Ctx.Copy_Outs                   := Snap.Copy_Outs;
-      Ctx.Stub_Restores               := Snap.Stub_Restores;
+      Ctx.Saved_Display_Reg           := Snap.Saved_Display_Reg;
       Ctx.Cleanups                    := Snap.Cleanups;
       Ctx.Accept_Frames               := Snap.Accept_Frames;
       Ctx.Label_Cleanup_Depths        := Snap.Label_Cleanup_Depths;
@@ -392,64 +392,63 @@ package body Cg_State is
 
    procedure Emit_Stub_Restores (Ctx : Context) is
    begin
-      for SI in 0 .. Copy_Out_Vecs.Last_Index (Ctx.Stub_Restores) loop
-         declare
-            SR       : constant Copy_Out_Entry := Copy_Out_Vecs.Element (Ctx.Stub_Restores, Natural (SI));
-            Has_Flg  : constant Boolean := Length (SR.Flag_Reg) > 0;
-            L_Do     : Unbounded_String;
-            L_Skip   : Unbounded_String;
-            PT_S     : constant String := To_String (SR.Pir_Type);
-            Ptr_S    : constant String := To_String (SR.Ptr_Reg);
-            Dst_P    : Unbounded_String;
-         begin
-            if Has_Flg then
-               declare
-                  FV : constant String := Next_Reg (Ctx.E, "srf");
-               begin
-                  L_Do   := To_Unbounded_String (Next_Label (Ctx.E, "srdo"));
-                  L_Skip := To_Unbounded_String (Next_Label (Ctx.E, "srsk"));
-                  Emit_Inst (Ctx.E, FV & " = load.i8 " & To_String (SR.Flag_Reg) & ", align 1");
-                  Emit_Term (Ctx.E, "br " & FV & ", " & To_String (L_Do) & ", " & To_String (L_Skip));
-                  Emit_Label (Ctx.E, To_String (L_Do));
-               end;
-            end if;
-            if PT_S = "__CALL__" then
-               Emit_Inst (Ctx.E, "call " & Ptr_S & "()");
-            else
-               if Ptr_S'Length > 0 and then Ptr_S (Ptr_S'First) = '@' then
-                  declare
-                     GA : constant String := Next_Reg (Ctx.E, "srga");
-                  begin
-                     Emit_Inst (Ctx.E, GA & " = addr " & Ptr_S);
-                     Dst_P := To_Unbounded_String (GA);
-                  end;
-               else
-                  Dst_P := SR.Ptr_Reg;
-               end if;
-               if PT_S = "@__ada_arr_desc" then
-                  Emit_Inst (Ctx.E, "memcpy " & To_String (Dst_P) & ", " & To_String (SR.Loc_Reg) & ", " & Img (Arr_Desc_Size) & ", align 8");
-               elsif SR.Byte_Size > 0 then
-                  Emit_Inst (Ctx.E, "memcpy " & To_String (Dst_P) & ", " & To_String (SR.Loc_Reg) & ", " & Img (SR.Byte_Size) & ", align " & Img (Max_Nat (1, SR.Align)));
-               else
-                  declare
-                     V : constant String := Next_Reg (Ctx.E, "srr");
-                  begin
-                     Emit_Inst (Ctx.E,
-                       V & " = load." & PT_S & " " &
-                       To_String (SR.Loc_Reg) & ", align " & Img (SR.Align));
-                     Emit_Inst (Ctx.E,
-                       "store." & PT_S & " " & V &
-                       ", " & To_String (Dst_P) & ", align " & Img (SR.Align));
-                  end;
-               end if;
-            end if;
-            if Has_Flg then
-               Emit_Term (Ctx.E, "jmp " & To_String (L_Skip));
-               Emit_Label (Ctx.E, To_String (L_Skip));
-            end if;
-         end;
-      end loop;
+      if Length (Ctx.Saved_Display_Reg) > 0 then
+         Emit_Inst (Ctx.E, "call @__ada_display_pop_to(" & To_String (Ctx.Saved_Display_Reg) & ")");
+      end if;
    end Emit_Stub_Restores;
+
+   function Emit_Sym_Addr
+     (Ctx        : Context;
+      Sym        : String;
+      Is_Display : Boolean;
+      Pfx        : String := "ga") return String
+   is
+      R : constant String := Next_Reg (Ctx.E, Pfx);
+   begin
+      if Is_Display then
+         declare
+            K : constant String := Next_Reg (Ctx.E, Pfx & "k");
+         begin
+            Emit_Inst (Ctx.E, K & " = addr " & Sym);
+            Emit_Inst (Ctx.E, R & " = call @__ada_display_lookup(" & K & ")");
+            return R;
+         end;
+      else
+         Emit_Inst (Ctx.E, R & " = addr " & Sym);
+         return R;
+      end if;
+   end Emit_Sym_Addr;
+
+   procedure Emit_Display_Push_Slot
+     (Ctx     : Context;
+      Sym     : String;
+      Val_Ptr : String;
+      Pfx     : String := "dp")
+   is
+      Nd : constant String := Next_Reg (Ctx.E, Pfx & "n");
+      K  : constant String := Next_Reg (Ctx.E, Pfx & "k");
+   begin
+      Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global i8 = 0, align 1");
+      Emit_Entry_Alloca (Ctx.E, Nd & " = alloca [4 x ptr], align 8");
+      Emit_Inst (Ctx.E, K & " = addr " & Sym);
+      Emit_Inst (Ctx.E, "call @__ada_display_push(" & Nd & ", " & K & ", " & Val_Ptr & ")");
+   end Emit_Display_Push_Slot;
+
+   function Emit_Display_Alloc_Push
+     (Ctx       : Context;
+      Sym       : String;
+      Byte_Size : Natural;
+      Pfx       : String := "da") return String
+   is
+      K   : constant String := Next_Reg (Ctx.E, Pfx & "k");
+      R   : constant String := Next_Reg (Ctx.E, Pfx & "p");
+      Eff : constant Natural := Max_Nat (8, Byte_Size);
+   begin
+      Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global i8 = 0, align 1");
+      Emit_Inst (Ctx.E, K & " = addr " & Sym);
+      Emit_Inst (Ctx.E, R & " = call @__ada_display_alloc_push(" & K & ", " & Img (Eff) & ")");
+      return R;
+   end Emit_Display_Alloc_Push;
 
    function Emit_Elem_Ptr
      (Ctx      : Context;
@@ -491,8 +490,9 @@ package body Cg_State is
       for D in 1 .. Max_Array_Dims loop
          Append (Arr_Desc_Decl, ", i64, i64");
       end loop;
-      Append (Arr_Desc_Decl, " }");
+      Append (Arr_Desc_Decl, ", i64 }");
       Add_Type_Decl (Ctx.E, To_String (Arr_Desc_Decl));
+      Add_Type_Decl (Ctx.E, "type @__ada_bit_elem = { ptr, i64 }");
       Ext_C ("@__ada_raise", "%tag: ptr", Attrs => "noreturn");
       Ext_C ("@__ada_unhandled_exception", "%tag: ptr", Attrs => "noreturn");
       Ext_C ("@__ada_clock_ns", Ret => "i64");
@@ -592,8 +592,6 @@ package body Cg_State is
       Ext_C ("@__ada_bio_open", "%f: ptr, %k: i32, %m: i32, %np: ptr, %nl: i32, %fp: ptr, %fl: i32, %esz: i64");
       Ext_C ("@__ada_seq_read", "%f: ptr, %it: ptr, %esz: i64");
       Ext_C ("@__ada_seq_write", "%f: ptr, %it: ptr, %esz: i64");
-      Ext_C ("@__ada_seq_read_framed", "%f: ptr, %it: ptr, %esz: i64");
-      Ext_C ("@__ada_seq_write_framed", "%f: ptr, %it: ptr, %esz: i64");
       Ext_C ("@__ada_seq_read_framed_nd", "%f: ptr, %it: ptr, %nd: i32, %lens: ptr, %esz: i64");
       Ext_C ("@__ada_seq_write_framed_nd", "%f: ptr, %it: ptr, %nd: i32, %lens: ptr, %esz: i64");
       Ext_C ("@__ada_seq_eof", "%f: ptr", "i8 zeroext");
@@ -615,6 +613,12 @@ package body Cg_State is
       Ext_C ("@__ada_master_mark", "%m: ptr", "ptr");
       Ext_C ("@__ada_master_activate_since", "%m: ptr, %mk: ptr");
       Ext_C ("@__ada_master_abort_since", "%m: ptr, %mk: ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_master_set_display", "%m: ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_display_get", Ret => "ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_display_push", "%nd: ptr, %k: ptr, %v: ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_display_alloc_push", "%k: ptr, %sz: i64", "ptr");
+      Ext_C ("@__ada_display_lookup", "%k: ptr", "ptr", "nounwind");
+      Ext_C ("@__ada_display_pop_to", "%s: ptr", Attrs => "nounwind");
       Ext_C ("@__ada_cal_add", "%t: i64, %d: i64", "i64");
       Ext_C ("@__ada_cal_sub_dur", "%t: i64, %d: i64", "i64");
       Ext_C ("@__ada_cal_sub_time", "%t1: i64, %t2: i64", "i64");
@@ -698,7 +702,7 @@ package body Cg_State is
                TI.Needs_SL         := Root_TI.Needs_SL;
                TI.Elab_Flag        := Root_TI.Elab_Flag;
                TI.Elab_Is_Local    := Root_TI.Elab_Is_Local;
-               TI.Elab_Is_Tls      := Root_TI.Elab_Is_Tls;
+               TI.Elab_Is_Display  := Root_TI.Elab_Is_Display;
                TI.Elab_Owner       := Root_TI.Elab_Owner;
                TI.Elab_Cap_Slot    := Root_TI.Elab_Cap_Slot;
                TI.Elab_Fallback    := Root_TI.Elab_Fallback;
@@ -777,8 +781,8 @@ package body Cg_State is
                   elsif not Is_Void_Tree (Src) and then (Is_Library_Level (Src) or else Is_Sep_Task) then
                      TI.Body_Fn := To_Unbounded_String ("@ada_task__" & Nm);
                      if Ctx.Enable_Checks then
-                        TI.Elab_Flag   := To_Unbounded_String ("@ada_telab__" & Nm);
-                        TI.Elab_Is_Tls := not Is_Library_Level (Src);
+                        TI.Elab_Flag       := To_Unbounded_String ("@ada_telab__" & Nm);
+                        TI.Elab_Is_Display := not Is_Library_Level (Src);
                      end if;
                   else
                      TI.Body_Fn := To_Unbounded_String ("@ada_task__" & Nm & "_" & Tree_Key_Str (TS) & To_String (Ctx.Gen_Inst_Tag));
@@ -1256,6 +1260,24 @@ package body Cg_State is
    end Get_Exc_Tag;
 
    -- Build PIR struct type for a record (including discriminants and optional variant part)
+   function Min_Bytes_From_SM_Size (T : TREE) return Natural is
+      Sz_A : TREE := CONST_VOID;
+   begin
+      if not Is_Void_Tree (T) and then KIND (T) in CLASS_UNCONSTRAINED then
+         Sz_A := D (SM_SIZE, T);
+      end if;
+      if Has_Static_Val (Sz_A) then
+         declare
+            SB : constant Integer_64 := Eval_Int64 (Sz_A);
+         begin
+            if SB > 0 and then SB < 8_000_000 then
+               return Natural ((SB + 7) / 8);
+            end if;
+         end;
+      end if;
+      return 0;
+   end Min_Bytes_From_SM_Size;
+
    function Build_Record_Type (Ctx : Context; Rec_Spec : TREE) return Type_Info is
       Base_Rec : constant TREE := Subst_Base_Type (Ctx, Rec_Spec);
       Key      : constant Unsigned_32 := Tree_Key (Base_Rec);
@@ -1332,21 +1354,6 @@ package body Cg_State is
          end if;
          Walk_CL (CL);
       end For_Each_Record_Comp;
-
-      function Min_Bytes_From_SM_Size return Natural is
-         Sz_A : constant TREE := D (SM_SIZE, Base_Rec);
-      begin
-         if Has_Static_Val (Sz_A) then
-            declare
-               SB : constant Integer_64 := Eval_Int64 (Sz_A);
-            begin
-               if SB > 0 and then SB < 8_000_000 then
-                  return Natural ((SB + 7) / 8);
-               end if;
-            end;
-         end if;
-         return 0;
-      end Min_Bytes_From_SM_Size;
 
       procedure Append_Field (Comp_Id : TREE; FT : Type_Info) is
          FE     : Field_Entry;
@@ -1739,7 +1746,7 @@ package body Cg_State is
                   Max_End := 1;
                end if;
                -- P3-6.5: Honor explicit `for R'Size use N;` if larger than placed fields
-               Max_End := Max_Nat (Max_End, Min_Bytes_From_SM_Size);
+               Max_End := Max_Nat (Max_End, Min_Bytes_From_SM_Size (Base_Rec));
                -- Round Rep_Al up to a valid power-of-two alignment for PIR `type @T = { ... }, align N`
                declare
                   P2_Al : Natural := 1;
@@ -1821,7 +1828,7 @@ package body Cg_State is
 
       -- Honor explicit `for R'Size use N;` on non-rep-clause records if larger than natural size
       declare
-         Min_B : constant Natural := Align_Up (Min_Bytes_From_SM_Size, Max_Al);
+         Min_B : constant Natural := Align_Up (Min_Bytes_From_SM_Size (Base_Rec), Max_Al);
       begin
          if Min_B > Offset then
             Append (Fields_S, ", [" & Img (Min_B - Offset) & " x i8]");
@@ -1857,35 +1864,9 @@ package body Cg_State is
          return False;
       end if;
       -- Reject component types with non-identity enumeration representation clauses (0/1 required for 1-bit packing)
-      declare
-         ECur : TREE := Subst_Base_Type (Ctx, Comp_T);
-      begin
-         for Step in 1 .. 16 loop
-            exit when Is_Void_Tree (ECur) or else KIND (ECur) /= DN_ENUMERATION;
-            declare
-               LS : constant TREE := D (SM_LITERAL_S, ECur);
-               EL : SEQ_TYPE;
-               Lit : TREE;
-            begin
-               if not Is_Void_Tree (LS) then
-                  EL := LIST (LS);
-                  while not IS_EMPTY (EL) loop
-                     POP (EL, Lit);
-                     if Has_Static_Val (D (SM_REP, Lit))
-                       and then Eval_Int64 (D (SM_REP, Lit)) /= Integer_64 (DI (SM_POS, Lit))
-                     then
-                        return False;
-                     end if;
-                  end loop;
-               end if;
-            end;
-            if not Is_Void_Tree (D (SM_DERIVED, ECur)) then
-               ECur := Subst_Base_Type (Ctx, D (SM_DERIVED, ECur));
-            else
-               exit;
-            end if;
-         end loop;
-      end;
+      if Query_Enum_Rep (Subst_Base_Type (Ctx, Comp_T)).Non_Ident then
+         return False;
+      end if;
       -- Check SM_IS_PACKED on this array base type or any ancestor derived array type
       declare
          Cur : TREE := BT;
@@ -2061,11 +2042,31 @@ package body Cg_State is
                        "@ada_arr_" & Tree_Key_Str (R) &
                        A83_Strings.Sel_Str (not Tree_Maps.Is_Empty (Ctx.Generic_Subst), To_String (Ctx.Gen_Inst_Tag), "");
                   begin
-                     if Info.Is_Bit_Packed then
-                        Tot_Bytes := Max_I64 (1, (Long_Integer (Total) + 7) / 8);
-                     else
-                        Tot_Bytes := N_Elems * Elem_Stride;
-                     end if;
+                     declare
+                        Min_B : constant Long_Integer :=
+                          Long_Integer (Align_Up (Min_Bytes_From_SM_Size (Subst_Base_Type (Ctx, R)), E_Al));
+                     begin
+                        if Info.Is_Bit_Packed then
+                           Tot_Bytes := Max_I64 (1, (Long_Integer (Total) + 7) / 8);
+                        else
+                           Tot_Bytes := N_Elems * Elem_Stride;
+                        end if;
+                        if Min_B > Tot_Bytes and then Min_B <= 67_108_864 then
+                           if Info.Is_Bit_Packed then
+                              Tot_Bytes := Min_B;
+                           else
+                              Add_Type_Decl (Ctx.E,
+                                "type " & TName & " = { [" & Img (N_Elems) & " x " & E_Pir & "], [" & Img (Min_B - Tot_Bytes) & " x i8] }");
+                              Tot_Bytes := Min_B;
+                              Info.Pir_Type := To_Unbounded_String (TName);
+                              Info.Byte_Size := Natural (Tot_Bytes);
+                              if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
+                                 Type_Maps.Include (Ctx.Types, Key, Info);
+                              end if;
+                              return Info;
+                           end if;
+                        end if;
+                     end;
                      if Tot_Bytes <= 67_108_864 then
                         if Info.Is_Bit_Packed then
                            Add_Type_Decl (Ctx.E,
@@ -2408,7 +2409,7 @@ package body Cg_State is
          Append (Sig, My_Sfx);
          -- P6-W7.7: Disambiguate colliding overloads in library generic instantiations
          -- (e.g. `Foo (A : T)` and `Foo (B : Integer)` instantiated with `T => Integer`) deterministically!
-         if Is_Library_Level (Can) and then not Is_Subunit and then KIND (Can) in CLASS_SOURCE_NAME then
+         if Is_Library_Level (Can) and then KIND (Can) in CLASS_SOURCE_NAME then
             declare
                Reg : constant TREE := D (XD_REGION, Can);
             begin
@@ -2862,20 +2863,14 @@ package body Cg_State is
       if V.Kind = VK_Global
         and then (V.Owner_Subp = 0 or else V.Owner_Subp = Ctx.Cur_Subp_Key or else V.Captured_Slot <= 0)
       then
-         declare
-            R : constant String := Next_Reg (Ctx.E, "ga");
-         begin
-            Emit_Inst (Ctx.E, R & " = addr " & To_String (V.Pir_Name));
-            return R;
-         end;
+         return Emit_Sym_Addr (Ctx, To_String (V.Pir_Name), V.Is_Display_Sym, "ga");
       elsif V.Kind = VK_Global_Ptr
         and then (V.Owner_Subp = 0 or else V.Owner_Subp = Ctx.Cur_Subp_Key or else V.Captured_Slot <= 0)
       then
          declare
-            GA : constant String := Next_Reg (Ctx.E, "gpa");
+            GA : constant String := Emit_Sym_Addr (Ctx, To_String (V.Pir_Name), V.Is_Display_Sym, "gpa");
             LP : constant String := Next_Reg (Ctx.E, "gpl");
          begin
-            Emit_Inst (Ctx.E, GA & " = addr " & To_String (V.Pir_Name));
             Emit_Inst (Ctx.E, LP & " = load.ptr " & GA & ", align 8");
             return LP;
          end;
@@ -3057,7 +3052,8 @@ package body Cg_State is
             Spec : constant TREE := D (SM_SPEC, Def);
          begin
             SI.Spec_Node      := Spec;
-            SI.Pir_Name       := To_Unbounded_String (Mangle_Subp_Name (Ctx, Def, Spec, Is_Subunit => Ctx.In_Subunit));
+            SI.Pir_Name       := To_Unbounded_String (Mangle_Subp_Name (Ctx, Def, Spec,
+              Is_Subunit => Ctx.In_Subunit and then not Is_Library_Level (Def)));
             SI.Is_Function    := KIND (Spec) = DN_FUNCTION_SPEC;
             SI.Is_C_Interface := Is_C_Interfaced (Def);
             SI.Is_C_Export    := Get_C_Export_Name (Ctx, Def)'Length > 0;

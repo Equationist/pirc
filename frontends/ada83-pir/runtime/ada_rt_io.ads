@@ -239,12 +239,6 @@ package Ada_Rt_Io is
    procedure Seq_Write (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer);
    pragma Export (C, Seq_Write, "__ada_seq_write");
 
-   procedure Seq_Read_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer);
-   pragma Export (C, Seq_Read_Framed, "__ada_seq_read_framed");
-
-   procedure Seq_Write_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer);
-   pragma Export (C, Seq_Write_Framed, "__ada_seq_write_framed");
-
    procedure Seq_Read_Framed_Nd
      (F_Ptr : Long_Integer; Item : Long_Integer;
       Ndims : Integer; Lens : Long_Integer; Elem_Sz : Long_Integer);

@@ -1435,10 +1435,6 @@ package body Ada_Rt_Io is
          end loop;
          Io_Flush_Write (Slot);
       else
-         if G_Files (Slot).Col = Long_Integer (To) then
-            Release_Open_File (Slot);
-            return;
-         end if;
          loop
             exit when G_Files (Slot).Col = Long_Integer (To) and then Tio_End_Of_Line_Locked (Slot) = 0;
             if Tio_End_Of_Line_Locked (Slot) /= 0 then
@@ -2918,39 +2914,6 @@ package body Ada_Rt_Io is
       Release_Open_File (Slot);
    end Seq_Write;
 
-   procedure Seq_Read_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot    : constant Integer := Acquire_Bin_File (F_Ptr, True, 0, -1);
-      File_Sz : Long_Integer := 0;
-      Got     : Long_Integer := 0;
-      Err     : Boolean := False;
-   begin
-      Bio_Read_Exact (Slot, Long_Integer (File_Sz'Address), 8, Got, Err);
-      if Err then
-         Io_Raise (EXC_DEVICE_ERROR);
-      elsif Got /= 8 then
-         Io_Raise (EXC_END_ERROR);
-      end if;
-      if File_Sz /= Elem_Sz then
-         if File_Sz > 0 then
-            Bio_Skip_Forward (Slot, File_Sz);
-         end if;
-         Io_Raise (EXC_DATA_ERROR);
-      end if;
-      Bio_Read_Into_Safe (Slot, Item, Elem_Sz);
-      Release_Open_File (Slot);
-   end Seq_Read_Framed;
-
-   procedure Seq_Write_Framed (F_Ptr : Long_Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is
-      Slot : constant Integer := Acquire_Bin_File (F_Ptr, False, 1, -1);
-      Sz   : Long_Integer := Elem_Sz;
-   begin
-      Bio_Write_Exact (Slot, Long_Integer (Sz'Address), 8);
-      if Elem_Sz > 0 then
-         Bio_Write_Exact (Slot, Item, Elem_Sz);
-      end if;
-      Release_Open_File (Slot);
-   end Seq_Write_Framed;
-
    procedure Seq_Read_Framed_Nd
      (F_Ptr : Long_Integer; Item : Long_Integer;
       Ndims : Integer; Lens : Long_Integer; Elem_Sz : Long_Integer)
@@ -2960,10 +2923,17 @@ package body Ada_Rt_Io is
       Got          : Long_Integer := 0;
       Err          : Boolean := False;
       F_Lens_Stack : array (0 .. 15) of Long_Integer;
-      F_Lens       : Long_Integer;
+      F_Lens       : Long_Integer := 0;
       F_Sz         : Long_Integer := 0;
       Bytes_L      : Long_Integer;
       Mismatch     : Boolean;
+
+      procedure Free_F_Lens is
+      begin
+         if F_Lens /= 0 and then F_Lens /= Long_Integer (F_Lens_Stack (0)'Address) then
+            Pir_Os_Free (F_Lens);
+         end if;
+      end Free_F_Lens;
    begin
       Bio_Read_Exact (Slot, Long_Integer (F_Nd'Address), 4, Got, Err);
       if Err then
@@ -2985,16 +2955,12 @@ package body Ada_Rt_Io is
       end if;
       Bio_Read_Exact (Slot, F_Lens, Bytes_L, Got, Err);
       if Err or else Got /= Bytes_L then
-         if F_Lens /= Long_Integer (F_Lens_Stack (0)'Address) then
-            Pir_Os_Free (F_Lens);
-         end if;
+         Free_F_Lens;
          if Err then Io_Raise (EXC_DEVICE_ERROR); else Io_Raise (EXC_DATA_ERROR); end if;
       end if;
       Bio_Read_Exact (Slot, Long_Integer (F_Sz'Address), 8, Got, Err);
       if Err or else Got /= 8 then
-         if F_Lens /= Long_Integer (F_Lens_Stack (0)'Address) then
-            Pir_Os_Free (F_Lens);
-         end if;
+         Free_F_Lens;
          if Err then Io_Raise (EXC_DEVICE_ERROR); else Io_Raise (EXC_DATA_ERROR); end if;
       end if;
       Mismatch := (F_Nd /= Ndims) or else (F_Sz /= Elem_Sz) or else (Lens = 0);
@@ -3006,9 +2972,7 @@ package body Ada_Rt_Io is
             end if;
          end loop;
       end if;
-      if F_Lens /= Long_Integer (F_Lens_Stack (0)'Address) then
-         Pir_Os_Free (F_Lens);
-      end if;
+      Free_F_Lens;
       if Mismatch then
          if F_Sz > 0 then
             Bio_Skip_Forward (Slot, F_Sz);

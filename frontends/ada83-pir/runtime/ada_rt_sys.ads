@@ -61,6 +61,7 @@ package Ada_Rt_Sys is
    TLS_TASK_ALT_STK  : constant := 4;
    TLS_ACTIVE_MASTER : constant := 5;
    TLS_ALLOC_SP      : constant := 6;
+   TLS_SUBU_DISPLAY  : constant := 7;
 
    -- =========================================================================
    -- PIR PAL Bindings (direct C-ABI imports of __pir_os_*)

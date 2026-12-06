@@ -32,7 +32,7 @@ package Cg_State is
    end record;
 
    Max_Array_Dims : constant Natural := 16;
-   Arr_Desc_Size  : constant Natural := 8 + 2 * Max_Array_Dims * 8; -- 264 bytes
+   Arr_Desc_Size  : constant Natural := 8 + 2 * Max_Array_Dims * 8 + 8; -- 272 bytes (ptr + 16*(first,last) + bit_off)
 
    type Dim_Array is array (1 .. Max_Array_Dims) of Dim_Bound;
 
@@ -116,9 +116,14 @@ package Cg_State is
       -- For bitfield component object renamings (LRM 8.5, 13.4):
       Is_Bitfield     : Boolean := False;
       BF_FE           : Field_Entry;
-      -- For packed Boolean array element renamings (pragma Pack):
+      BF_Rec_Type     : TREE := (0, 0, 0);
+      -- For packed Boolean array element & slice renamings (pragma Pack):
       Is_Bit_Elem     : Boolean := False;
+      Has_Bit_Off     : Boolean := False;
       Bit_Idx_Reg     : Unbounded_String;
+      Bit_Idx_Global  : Unbounded_String;
+      -- True when Pir_Name / Desc_Global / Con_Global / Bit_Idx_Global is a subunit display key
+      Is_Display_Sym  : Boolean := False;
    end record;
 
    package Var_Maps is new A83_Hash_Maps
@@ -143,6 +148,7 @@ package Cg_State is
       Is_C_Export    : Boolean := False;
       Elab_Flag      : Unbounded_String;
       Elab_Is_Local  : Boolean := False;
+      Elab_Is_Display : Boolean := False;
       Elab_Owner     : Unsigned_32 := 0;
       Elab_Cap_Slot  : Natural := 0;
       Elab_Local_Ptr : Unbounded_String;
@@ -195,6 +201,8 @@ package Cg_State is
 
    -- Active secondary-stack marks in the current subprogram
    package Str_Vecs is new A83_Vectors (Natural, Unbounded_String);
+   package Nat_Vecs is new A83_Vectors (Natural, Natural);
+   package Tree_Vecs is new A83_Vectors (Natural, TREE);
 
    -- Captured variable list per subprogram
    package U32_Vecs is new A83_Vectors (Natural, Unsigned_32);
@@ -227,6 +235,7 @@ package Cg_State is
       Global_Sym : Unbounded_String;
       Owner_Subp : Unsigned_32 := 0;
       Cap_Slot   : Integer := 0;
+      Is_Display : Boolean := False;
    end record;
 
    package Access_Master_Maps is new A83_Hash_Maps
@@ -315,7 +324,7 @@ package Cg_State is
       Needs_SL         : Boolean := False;
       Elab_Flag        : Unbounded_String;
       Elab_Is_Local    : Boolean := False;
-      Elab_Is_Tls      : Boolean := False;
+      Elab_Is_Display  : Boolean := False;
       Elab_Owner       : Unsigned_32 := 0;
       Elab_Cap_Slot    : Natural := 0;
       Elab_Fallback    : Unbounded_String;
@@ -396,16 +405,12 @@ package Cg_State is
       Hash            => Hash_U32,
       Equivalent_Keys => "=");
 
-   type Saved_Disc_Ptrs  is array (1 .. 8) of Unbounded_String;
-   type Saved_Disc_Types is array (1 .. 8) of Unbounded_String;
-   type Saved_Disc_Aligns is array (1 .. 8) of Natural;
-
    type Saved_Disc_Info is record
       Count       : Natural := 0;
-      Ptrs        : Saved_Disc_Ptrs;
-      Ext_Arr_Sym : Unbounded_String; -- exported/imported [8 x i64] global symbol (cross-CU)
-      Pir_Types   : Saved_Disc_Types;
-      Aligns      : Saved_Disc_Aligns := (others => 4);
+      Ptrs        : Str_Vecs.Vector;
+      Ext_Arr_Sym : Unbounded_String; -- exported/imported [N x i64] global symbol (cross-CU)
+      Pir_Types   : Str_Vecs.Vector;
+      Aligns      : Nat_Vecs.Vector;
       Is_Global   : Boolean := False;
       Owner_Subp  : Unsigned_32 := 0;
       Cap_Slot    : Natural := 0;
@@ -490,8 +495,7 @@ package Cg_State is
       Uplevel_Cache     : U64_Str_Maps.Map; -- (Owner_Subp << 32 | Slot) -> entry-block uplevel var addr reg
       Pkg_Task_Groups   : I64_Maps.Map;  -- local package task group IDs (PID key -> group_id)
       Pkgs_With_Bodies  : U32_Sets.Set;  -- package ID keys known to have a package body in this CU
-      Record_Subu_Body_Vars : Boolean := False;
-      Subu_Body_Vars    : Copy_Out_Vecs.Vector; -- globals declared in a non-library separate package body
+      In_Local_Subu_Pkg : Boolean := False; -- True while elaborating a non-library separate package body
       Cur_Task_Group_Id : Integer_64 := 0;
       Next_Task_Group_Id : Integer_64 := 1;
       Renamed_Entries   : Renamed_Entry_Maps.Map; -- SID key -> pre-evaluated task/idx globals
@@ -503,7 +507,9 @@ package Cg_State is
       Saved_Var_Discs      : Saved_Disc_Maps.Map;  -- object ID key -> per-object frozen discs (record / access-to-record)
       Ext_Type_Range_Syms  : U32_Str_Maps.Map;     -- external library array index subtype key -> @ada_sr__...__dN
       Elab_Active_Types    : U32_Sets.Set;         -- types currently being elaborated (suppress self-import)
+      Explicit_Size_Types  : U32_Sets.Set;         -- scalar types/subtypes with an explicit `for T'Size use N;` clause
       Saved_Expr_Vals      : Saved_Expr_Maps.Map;  -- record comp constraint expr key -> pre-evaluated alloca/global
+      Cur_Comp_Key         : Unsigned_32 := 0;     -- active record component key for per-component Saved_Expr_Vals lookup
       Gen_Local_Exc_Tags : U32_Str_Maps.Map;    -- generic-local exception key -> tagged @__ada_exc_... sym
       Pool_Used_Syms     : U32_Str_Maps.Map;    -- access base type key -> declaring @ada_pool_used... sym
       Pool_Used_Locals   : Saved_Expr_Maps.Map; -- local access base type key -> stack alloca / cap slot
@@ -513,7 +519,7 @@ package Cg_State is
       Loops                : Loop_Vecs.Vector;
       Handlers             : Handler_Vecs.Vector;
       Copy_Outs            : Copy_Out_Vecs.Vector;
-      Stub_Restores        : Copy_Out_Vecs.Vector;
+      Saved_Display_Reg    : Unbounded_String;
       Cleanups             : Cleanup_Vecs.Vector;
       Accept_Frames        : Accept_Vecs.Vector;
       Label_Cleanup_Depths : I64_Maps.Map;
@@ -554,12 +560,12 @@ package Cg_State is
       Cur_Is_Func                 : Boolean := False;
       Has_Stubs                   : Boolean := False;
       In_Lib_Pkg_Body             : Boolean := False;
-      Record_Subu_Body_Vars       : Boolean := False;
+      In_Local_Subu_Pkg           : Boolean := False;
       Cur_Task_Group_Id           : Integer_64 := 0;
       Loops                       : Loop_Vecs.Vector;
       Handlers                    : Handler_Vecs.Vector;
       Copy_Outs                   : Copy_Out_Vecs.Vector;
-      Stub_Restores               : Copy_Out_Vecs.Vector;
+      Saved_Display_Reg           : Unbounded_String;
       Cleanups                    : Cleanup_Vecs.Vector;
       Accept_Frames               : Accept_Vecs.Vector;
       Label_Cleanup_Depths        : I64_Maps.Map;
@@ -605,8 +611,29 @@ package Cg_State is
    function Save_Eval_State (Ctx : Context) return Saved_Eval_Snapshot;
    procedure Restore_Eval_State (Ctx : Context; Snap : Saved_Eval_Snapshot);
 
-   -- Restore saved display-global slots for subprograms with separate subunits
+   -- Restore subunit lexical display on exit/unwind of stub-bearing scopes (A83-08-01)
    procedure Emit_Stub_Restores (Ctx : Context);
+
+   -- Resolve address of a global symbol or subunit display key
+   function Emit_Sym_Addr
+     (Ctx        : Context;
+      Sym        : String;
+      Is_Display : Boolean;
+      Pfx        : String := "ga") return String;
+
+   -- Export 1-byte display key Sym and push stack slot Val_Ptr onto current task's display
+   procedure Emit_Display_Push_Slot
+     (Ctx     : Context;
+      Sym     : String;
+      Val_Ptr : String;
+      Pfx     : String := "dp");
+
+   -- Export 1-byte display key Sym, allocate zeroed Byte_Size bytes on heap, push onto display, return storage ptr
+   function Emit_Display_Alloc_Push
+     (Ctx       : Context;
+      Sym       : String;
+      Byte_Size : Natural;
+      Pfx       : String := "da") return String;
 
    -- Emit element pointer for array of ETI (handles array-of-arrays via ptr_add byte stride!)
    function Emit_Elem_Ptr

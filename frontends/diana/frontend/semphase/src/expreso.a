@@ -332,11 +332,15 @@ package body EXPRESO is
 
 		-- expression type is designated subtype of name type
 		if not IS_EMPTY(NEW_NAME_TYPESET) then
-		    D(SM_EXP_TYPE
-			    , EXP
-			    , D(SM_DESIG_TYPE
-				    , GET_BASE_STRUCT
-					    ( GET_THE_TYPE(NEW_NAME_TYPESET))));
+		    declare
+			DESIG_T: constant TREE :=
+			    D(SM_DESIG_TYPE, GET_BASE_STRUCT(GET_THE_TYPE(NEW_NAME_TYPESET)));
+		    begin
+			if IS_UNCOMPLETED_INCOMPLETE(DESIG_T) then
+			    ERROR(D(LX_SRCPOS, EXP), "Premature dereference of incomplete type");
+			end if;
+			D(SM_EXP_TYPE, EXP, DESIG_T);
+		    end;
 		else
 		    D(SM_EXP_TYPE, EXP, TYPE_SPEC);
 		end if;
@@ -764,6 +768,9 @@ package body EXPRESO is
 		    ERROR(D(LX_SRCPOS, CONSTRAINT), "Range attribute type does not match subtype");
 		end if;
 		-- $$$$ is this right for a range attribute?
+		-- LRM 13.1(6): range constraint on a scalar subtype is a forcing occurrence
+		-- of the type (bounds are expressions of the type).
+		FREEZE_TYPE(TYPE_STRUCT);
 		NEW_TYPE_SPEC := UNWRAP_FULL_TYPE_SPEC(NEW_TYPE_SPEC);
 		D(SM_TYPE_SPEC, CONSTRAINT, NEW_TYPE_SPEC);
 
@@ -821,6 +828,7 @@ package body EXPRESO is
 			    WALK_RANGE
 				    ( GET_BASE_TYPE(TYPE_STRUCT)
 				    , RANGE_NODE );
+			    FREEZE_TYPE(TYPE_STRUCT);
 			    if ORIG_PAR_T /= CONST_VOID and then KIND(ORIG_PAR_T) in CLASS_SCALAR then
 				D(SM_TYPE_SPEC, RANGE_NODE, ORIG_PAR_T);
 			    end if;
@@ -868,6 +876,7 @@ package body EXPRESO is
 			    WALK_RANGE
 				    ( GET_BASE_TYPE(TYPE_STRUCT)
 				    , RANGE_NODE );
+			    FREEZE_TYPE(TYPE_STRUCT);
 			    if ORIG_PAR_T /= CONST_VOID and then KIND(ORIG_PAR_T) in CLASS_SCALAR then
 				D(SM_TYPE_SPEC, RANGE_NODE, ORIG_PAR_T);
 			    end if;

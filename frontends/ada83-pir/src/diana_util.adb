@@ -690,6 +690,69 @@ package body Diana_Util is
       return R;
    end Base_Type_Spec;
 
+   -- A83-04-02 / A83-04-09: attwalk.a folds T'Size to machine CD_IMPL_SIZE instead of
+   -- minimal discrete bit width (RM83 13.7.2(4)) or 0 for empty arrays. Avoid trusting
+   -- semphase's folded SM_VALUE on any expression tree that references a 'Size attribute.
+   function Expr_Contains_Size_Attr (Node : TREE; Depth : Natural := 0) return Boolean is
+      K : NODE_NAME;
+   begin
+      if Is_Void_Tree (Node) or else Depth > 24 then
+         return False;
+      end if;
+      K := KIND (Node);
+      case K is
+         when DN_ATTRIBUTE =>
+            declare
+               AI : constant TREE := D (AS_USED_NAME_ID, Node);
+            begin
+               if not Is_Void_Tree (AI) and then A83_Strings.To_Upper (Sym_Name (AI)) = "SIZE" then
+                  return True;
+               end if;
+               return Expr_Contains_Size_Attr (D (AS_NAME, Node), Depth + 1)
+                 or else Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
+            end;
+         when DN_FUNCTION_CALL =>
+            declare
+               PS : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
+            begin
+               if not Is_Void_Tree (PS) then
+                  declare
+                     PL : SEQ_TYPE := LIST (PS);
+                     P  : TREE;
+                  begin
+                     while not IS_EMPTY (PL) loop
+                        POP (PL, P);
+                        if Expr_Contains_Size_Attr (P, Depth + 1) then
+                           return True;
+                        end if;
+                     end loop;
+                  end;
+               end if;
+               return False;
+            end;
+         when DN_CONVERSION | DN_QUALIFIED | DN_PARENTHESIZED =>
+            return Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
+         when DN_SHORT_CIRCUIT =>
+            return Expr_Contains_Size_Attr (D (AS_EXP1, Node), Depth + 1)
+              or else Expr_Contains_Size_Attr (D (AS_EXP2, Node), Depth + 1);
+         when DN_RANGE_MEMBERSHIP =>
+            return Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
+         when DN_USED_OBJECT_ID =>
+            declare
+               Def : constant TREE := D (SM_DEFN, Node);
+            begin
+               if not Is_Void_Tree (Def)
+                 and then (KIND (Def) = DN_NUMBER_ID or else KIND (Def) = DN_CONSTANT_ID)
+               then
+                  return Expr_Contains_Size_Attr (D (SM_INIT_EXP, Def), Depth + 1);
+               end if;
+               return False;
+            end;
+         when others =>
+            return False;
+      end case;
+   end Expr_Contains_Size_Attr;
+
    function Safe_SM_Value (Node : TREE) return TREE is
    begin
       if Is_Void_Tree (Node) then
@@ -702,6 +765,9 @@ package body Diana_Util is
             | DN_FUNCTION_CALL
             | DN_CONVERSION | DN_QUALIFIED | DN_PARENTHESIZED
             | DN_SHORT_CIRCUIT | DN_RANGE_MEMBERSHIP | DN_TYPE_MEMBERSHIP =>
+            if Expr_Contains_Size_Attr (Node) then
+               return CONST_VOID;
+            end if;
             return D (SM_VALUE, Node);
          when others =>
             return CONST_VOID;
@@ -1247,6 +1313,87 @@ package body Diana_Util is
       end if;
    end Min_Bits_For_Range;
 
+   function Query_Enum_Rep
+     (T      : TREE;
+      Lo_Pos : Integer_64 := Integer_64'First;
+      Hi_Pos : Integer_64 := Integer_64'Last) return Enum_Rep_Info
+   is
+      Res : Enum_Rep_Info;
+      Cur : TREE := Base_Type_Spec (T);
+   begin
+      Res.Rep_Type := CONST_VOID;
+      if Is_Void_Tree (Cur) then
+         Cur := Resolve_Type_Spec (T);
+      end if;
+      for Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Cur) or else KIND (Cur) /= DN_ENUMERATION;
+         declare
+            LS : constant TREE := D (SM_LITERAL_S, Cur);
+         begin
+            if not Is_Void_Tree (LS) then
+               declare
+                  EL        : SEQ_TYPE := LIST (LS);
+                  Lit       : TREE;
+                  Any_Rep   : Boolean := False;
+                  Non_Ident : Boolean := False;
+                  Has_Neg   : Boolean := False;
+                  Has_Rng   : Boolean := False;
+                  Min_R     : Integer_64 := Integer_64'Last;
+                  Max_R     : Integer_64 := Integer_64'First;
+               begin
+                  while not IS_EMPTY (EL) loop
+                     POP (EL, Lit);
+                     declare
+                        Pos : constant Integer_64 := Integer_64 (DI (SM_POS, Lit));
+                        RV  : constant TREE := D (SM_REP, Lit);
+                        V   : Integer_64 := Pos;
+                     begin
+                        if Has_Static_Val (RV) then
+                           Any_Rep := True;
+                           V := Eval_Int64 (RV);
+                           if V /= Pos then
+                              Non_Ident := True;
+                           end if;
+                           if V < 0 then
+                              Has_Neg := True;
+                           end if;
+                        end if;
+                        if Pos >= Lo_Pos and then Pos <= Hi_Pos then
+                           if not Has_Rng then
+                              Min_R := V; Max_R := V; Has_Rng := True;
+                           else
+                              if V < Min_R then Min_R := V; end if;
+                              if V > Max_R then Max_R := V; end if;
+                           end if;
+                        end if;
+                     end;
+                  end loop;
+                  if Any_Rep then
+                     Res.Has_Any   := True;
+                     Res.Has_Own   := (Step = 1);
+                     Res.Non_Ident := Non_Ident;
+                     Res.Has_Neg   := Has_Neg;
+                     Res.Has_Range := Has_Rng;
+                     Res.Min_Rep   := Min_R;
+                     Res.Max_Rep   := Max_R;
+                     if Non_Ident then
+                        Res.Rep_Type := Cur;
+                     end if;
+                     return Res;
+                  end if;
+               end;
+            end if;
+         end;
+         declare
+            Next_E : constant TREE := Base_Type_Spec (D (SM_DERIVED, Cur));
+         begin
+            exit when Is_Void_Tree (Next_E) or else Next_E = Cur;
+            Cur := Next_E;
+         end;
+      end loop;
+      return Res;
+   end Query_Enum_Rep;
+
    function Scalar_Bits (T : TREE) return Natural is
       R : constant TREE := Resolve_Type_Spec (T);
       B : constant TREE := Base_Type_Spec (T);
@@ -1263,66 +1410,42 @@ package body Diana_Util is
             return 64;
          when DN_ENUMERATION =>
             declare
-               Sz      : Integer_64 := Safe_Impl_Size (R);
-               Min_Rep : Integer_64 := 0;
-               Max_Rep : Integer_64 := 0;
-               Has_Rep : Boolean := False;
-               Cur_E   : TREE := R;
+               Sz     : Integer_64 := Safe_Impl_Size (R);
+               ERI    : constant Enum_Rep_Info := Query_Enum_Rep (R);
+               Need_B : Natural := 8;
+               Sz_B   : Natural;
             begin
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_ENUMERATION then
                   Sz := Safe_Impl_Size (B);
                end if;
-               for Step in 1 .. 16 loop
-                  exit when Is_Void_Tree (Cur_E) or else KIND (Cur_E) /= DN_ENUMERATION;
+               if ERI.Has_Any and then ERI.Has_Range then
+                  Need_B := Min_Bits_For_Range (ERI.Min_Rep, ERI.Max_Rep);
+               end if;
+               -- Derived enum overriding a wide parent SM_REP back to narrow codes (A83-11-09):
+               -- ignore stale inherited parent CD_IMPL_SIZE when no distinct 'Size clause was specified.
+               if ERI.Has_Own and then not Is_Void_Tree (B) and then KIND (B) = DN_ENUMERATION
+                 and then not Is_Void_Tree (D (SM_DERIVED, B))
+               then
                   declare
-                     LS : constant TREE := D (SM_LITERAL_S, Cur_E);
+                     Par_B : constant TREE := Base_Type_Spec (D (SM_DERIVED, B));
                   begin
-                     if not Is_Void_Tree (LS) then
-                        declare
-                           EL  : SEQ_TYPE := LIST (LS);
-                           Lit : TREE;
-                        begin
-                           while not IS_EMPTY (EL) loop
-                              POP (EL, Lit);
-                              if Has_Static_Val (D (SM_REP, Lit)) then
-                                 declare
-                                    RV : constant Integer_64 := Eval_Int64 (D (SM_REP, Lit));
-                                 begin
-                                    if not Has_Rep then
-                                       Min_Rep := RV; Max_Rep := RV; Has_Rep := True;
-                                    else
-                                       if RV < Min_Rep then Min_Rep := RV; end if;
-                                       if RV > Max_Rep then Max_Rep := RV; end if;
-                                    end if;
-                                 end;
-                              end if;
-                           end loop;
-                        end;
-                        exit when Has_Rep;
+                     if not Is_Void_Tree (Par_B) and then KIND (Par_B) = DN_ENUMERATION
+                       and then Safe_Impl_Size (Par_B) = Sz and then Integer_64 (Need_B) < Sz
+                     then
+                        return Need_B;
                      end if;
                   end;
-                  Cur_E := Resolve_Type_Spec (D (SM_DERIVED, Cur_E));
-               end loop;
-               declare
-                  Need_B : Natural;
-                  Sz_B   : Natural;
-               begin
-                  if Has_Rep then
-                     Need_B := Min_Bits_For_Range (Min_Rep, Max_Rep);
-                  else
-                     Need_B := 8;
-                  end if;
-                  if Sz <= 8 then
-                     Sz_B := 8;
-                  elsif Sz <= 16 then
-                     Sz_B := 16;
-                  elsif Sz <= 32 then
-                     Sz_B := 32;
-                  else
-                     Sz_B := 64;
-                  end if;
-                  return Max_Nat (Sz_B, Need_B);
-               end;
+               end if;
+               if Sz <= 8 then
+                  Sz_B := 8;
+               elsif Sz <= 16 then
+                  Sz_B := 16;
+               elsif Sz <= 32 then
+                  Sz_B := 32;
+               else
+                  Sz_B := 64;
+               end if;
+               return Max_Nat (Sz_B, Need_B);
             end;
          when DN_INTEGER =>
             declare
@@ -1390,8 +1513,14 @@ package body Diana_Util is
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
                   Sz := Safe_Impl_Size (B);
                end if;
-               if Sz > 0 and then Sz <= 32 then
-                  return 32;
+               if Sz > 0 then
+                  if Sz <= 8 then
+                     return 8;
+                  elsif Sz <= 16 then
+                     return 16;
+                  elsif Sz <= 32 then
+                     return 32;
+                  end if;
                end if;
                return 64;
             end;
@@ -1553,41 +1682,187 @@ package body Diana_Util is
       end if;
    end Gcd_U64;
 
+   procedure Decode_Pos_Num_Val_U64
+     (Val_Node : TREE;
+      Val      : out Unsigned_64;
+      Ok       : out Boolean)
+   is
+      Dig : Big_Limb_Arr;
+      Len : Natural;
+      Neg : Boolean;
+      Tr  : Boolean;
+      Acc : Unsigned_64 := U64_Zero;
+      Base10K : constant Unsigned_64 := To_U64 (10000);
+   begin
+      Val := U64_Zero;
+      Ok  := False;
+      if Is_Void_Tree (Val_Node) or else KIND (Val_Node) /= DN_NUM_VAL then
+         return;
+      end if;
+      Decode_Num_Val_Limbs (Val_Node, Dig, Len, Neg, Tr);
+      if Neg or else Tr then
+         return;
+      end if;
+      for I in reverse 1 .. Len loop
+         declare
+            D_U : constant Unsigned_64 := To_U64 (Long_Integer (Dig (I)));
+         begin
+            if Acc > (U64_Last - D_U) / Base10K then
+               return;
+            end if;
+            Acc := Acc * Base10K + D_U;
+         end;
+      end loop;
+      if Acc = U64_Zero then
+         return;
+      end if;
+      Val := Acc;
+      Ok  := True;
+   end Decode_Pos_Num_Val_U64;
+
+   procedure Fixed_Small_Rational_U64
+     (T   : TREE;
+      Ok  : out Boolean;
+      Num : out Unsigned_64;
+      Den : out Unsigned_64)
+   is
+      Sm     : constant TREE := Find_Fixed_Small_Node (T);
+      Ok1, Ok2 : Boolean;
+      N, D_V : Unsigned_64;
+   begin
+      Ok  := False;
+      Num := U64_One;
+      Den := U64_One;
+      if not Is_Void_Tree (Sm) and then KIND (Sm) = DN_REAL_VAL then
+         Decode_Pos_Num_Val_U64 (D (XD_NUMER, Sm), N, Ok1);
+         Decode_Pos_Num_Val_U64 (D (XD_DENOM, Sm), D_V, Ok2);
+         if Ok1 and then Ok2 then
+            declare
+               G : constant Unsigned_64 := Gcd_U64 (N, D_V);
+            begin
+               Num := N / G;
+               Den := D_V / G;
+               Ok  := True;
+            end;
+         end if;
+      end if;
+   end Fixed_Small_Rational_U64;
+
    procedure Fixed_Small_Rational
      (T   : TREE;
       Ok  : out Boolean;
       Num : out Integer_64;
       Den : out Integer_64)
    is
-      Sm     : constant TREE := Find_Fixed_Small_Node (T);
-      O1, O2 : Boolean;
-      N, D_V : Integer_64;
+      U_Ok   : Boolean;
+      UN, UD : Unsigned_64;
+      Max63  : constant Unsigned_64 := To_U64 (Integer_64'Last);
    begin
       Ok  := False;
       Num := 1;
       Den := 1;
-      if not Is_Void_Tree (Sm) and then KIND (Sm) = DN_REAL_VAL then
-         Eval_Int64_Checked (D (XD_NUMER, Sm), N, O1);
-         Eval_Int64_Checked (D (XD_DENOM, Sm), D_V, O2);
-         if not O1 and then not O2 and then N > 0 and then D_V > 0 then
-            declare
-               G : constant Unsigned_64 := Gcd_U64 (To_U64 (N), To_U64 (D_V));
-            begin
-               Num := To_I64 (To_U64 (N) / G);
-               Den := To_I64 (To_U64 (D_V) / G);
-               Ok  := True;
-            end;
-         end if;
+      Fixed_Small_Rational_U64 (T, U_Ok, UN, UD);
+      if U_Ok and then UN <= Max63 and then UD <= Max63 then
+         Num := To_I64 (UN);
+         Den := To_I64 (UD);
+         Ok  := True;
       end if;
    end Fixed_Small_Rational;
 
+   procedure Compare_Static_Real_Exact
+     (A   : TREE;
+      B   : TREE;
+      Cmp : out Integer;
+      Ok  : out Boolean)
+   is
+      AN, AD, BN, BD, LHS, RHS : Big_Limb_Arr;
+      ANL, ADL, BNL, BDL, LL, RL : Natural;
+      AN_Neg, AD_Neg, BN_Neg, BD_Neg : Boolean := False;
+      AN_Tr, AD_Tr, BN_Tr, BD_Tr, L_Tr, R_Tr : Boolean := False;
+      A_Zero, B_Zero, A_Neg, B_Neg : Boolean;
+      Mag_Cmp : Integer;
+
+      procedure Decode_Real_Parts
+        (N    : TREE;
+         ND   : out Big_Limb_Arr;
+         NL   : out Natural;
+         DD   : out Big_Limb_Arr;
+         DL   : out Natural;
+         Neg  : out Boolean;
+         Zero : out Boolean;
+         Tr   : out Boolean)
+      is
+         L_ND   : Big_Limb_Arr := (others => 0);
+         L_NL   : Natural := 1;
+         L_DD   : Big_Limb_Arr := (others => 0);
+         L_DL   : Natural := 1;
+         N_Neg, D_Neg : Boolean := False;
+         N_Tr, D_Tr   : Boolean := False;
+         L_Zero : Boolean := True;
+      begin
+         L_DD (1) := 1;
+         ND := L_ND; NL := 1;
+         DD := L_DD; DL := 1;
+         Neg := False; Zero := True; Tr := True;
+         if Is_Void_Tree (N) then
+            return;
+         end if;
+         if KIND (N) = DN_NUM_VAL then
+            Decode_Num_Val_Limbs (N, L_ND, L_NL, N_Neg, N_Tr);
+            Tr := N_Tr;
+         elsif KIND (N) = DN_REAL_VAL then
+            Decode_Num_Val_Limbs (D (XD_NUMER, N), L_ND, L_NL, N_Neg, N_Tr);
+            Decode_Num_Val_Limbs (D (XD_DENOM, N), L_DD, L_DL, D_Neg, D_Tr);
+            Tr := N_Tr or else D_Tr or else (L_DL = 1 and then L_DD (1) = 0);
+         else
+            return;
+         end if;
+         L_Zero := (L_NL = 1 and then L_ND (1) = 0);
+         ND   := L_ND;
+         NL   := L_NL;
+         DD   := L_DD;
+         DL   := L_DL;
+         Zero := L_Zero;
+         Neg  := (not L_Zero) and then (N_Neg xor D_Neg);
+      end Decode_Real_Parts;
+   begin
+      Cmp := 0;
+      Ok  := False;
+      Decode_Real_Parts (A, AN, ANL, AD, ADL, A_Neg, A_Zero, AN_Tr);
+      Decode_Real_Parts (B, BN, BNL, BD, BDL, B_Neg, B_Zero, BN_Tr);
+      pragma Unreferenced (AD_Neg, BD_Neg, AD_Tr, BD_Tr, AN_Neg, BN_Neg);
+      if AN_Tr or else BN_Tr then
+         return;
+      end if;
+      if A_Zero and then B_Zero then
+         Cmp := 0; Ok := True; return;
+      elsif A_Neg and then not B_Neg then
+         Cmp := -1; Ok := True; return;
+      elsif not A_Neg and then B_Neg then
+         Cmp := 1; Ok := True; return;
+      end if;
+      Mul_Big (AN, ANL, BD, BDL, LHS, LL, L_Tr);
+      Mul_Big (BN, BNL, AD, ADL, RHS, RL, R_Tr);
+      if L_Tr or else R_Tr then
+         return;
+      end if;
+      Mag_Cmp := Cmp_Big (LHS, LL, RHS, RL);
+      if A_Neg then
+         Cmp := -Mag_Cmp;
+      else
+         Cmp := Mag_Cmp;
+      end if;
+      Ok := True;
+   end Compare_Static_Real_Exact;
+
    procedure Eval_Fixed_Ticks_Exact_Checked
-     (SV            : TREE;
-      Fixed_T       : TREE;
-      Val           : out Integer_64;
-      Ovf           : out Boolean;
-      Force_64      : Boolean := False;
-      Round_Outward : Boolean := False)
+     (SV                     : TREE;
+      Fixed_T                : TREE;
+      Val                    : out Integer_64;
+      Ovf                    : out Boolean;
+      Force_64               : Boolean := False;
+      Round_Outward          : Boolean := False;
+      Allow_Upper_Bound_Clamp : Boolean := False)
    is
       BT         : constant TREE := Base_Type_Spec (Fixed_T);
       Bits       : Natural;
@@ -1595,6 +1870,7 @@ package body Diana_Util is
       Max_I      : Integer_64;
       Sm_Node    : constant TREE := Find_Fixed_Small_Node (Fixed_T);
       Used_Exact : Boolean := False;
+      Do_Clamp   : Boolean;
    begin
       if Force_64 then
          Bits := 64;
@@ -1603,6 +1879,7 @@ package body Diana_Util is
       else
          Bits := Scalar_Bits (Fixed_T);
       end if;
+      Do_Clamp := Allow_Upper_Bound_Clamp and then Bits >= 64;
       if Bits >= 64 then
          Min_I := Integer_64'First;
          Max_I := Integer_64'Last;
@@ -1643,7 +1920,7 @@ package body Diana_Util is
                if not NP_Tr and then not DP_Tr and then not (DP_L = 1 and then Den_P (1) = 0) then
                   Eval_Big_Rational_To_I64_Checked
                     (Num_P, NP_L, Den_P, DP_L, VN_Neg xor VD_Neg,
-                     Min_I, Max_I, Bits >= 64, Val, Ovf, Round_Outward => Round_Outward);
+                     Min_I, Max_I, Do_Clamp, Val, Ovf, Round_Outward => Round_Outward);
                   Used_Exact := True;
                end if;
             end if;
@@ -1663,7 +1940,7 @@ package body Diana_Util is
               (Rat, Val, Ok,
                Min_I                => Min_I,
                Max_I                => Max_I,
-               Allow_Pos_2_63_Clamp => Bits >= 64,
+               Allow_Pos_2_63_Clamp => Do_Clamp,
                Round_Outward        => Round_Outward);
             Ovf := not Ok;
          end;
@@ -1863,6 +2140,29 @@ package body Diana_Util is
       end loop;
       return False;
    end Is_Task_Body_Local;
+
+   function Selected_Name_Chain
+     (N        : TREE;
+      Sep      : String := ".";
+      Sanitize : Boolean := False) return String
+   is
+      function Leaf (Node : TREE) return String is
+         Raw : constant String := Sym_Name (Node);
+      begin
+         if Sanitize then
+            return Sanitize_Ident (Raw);
+         end if;
+         return A83_Strings.To_Lower (Raw);
+      end Leaf;
+   begin
+      if Is_Void_Tree (N) then
+         return "";
+      elsif KIND (N) = DN_SELECTED then
+         return Selected_Name_Chain (D (AS_NAME, N), Sep, Sanitize) & Sep & Leaf (D (AS_DESIGNATOR, N));
+      else
+         return Leaf (N);
+      end if;
+   end Selected_Name_Chain;
 
    function Qualified_Ada_Name (Id : TREE) return String is
       Parts : Unbounded_String;

@@ -662,7 +662,7 @@ package body DEFUTIL is
 		    POP(L1, A1);
 		    POP(L2, A2);
 		    if KIND(A1) = DN_ASSOC and then KIND(A2) = DN_ASSOC then
-			if D(LX_SYMREP, D(AS_USED_NAME, A1)) /= D(LX_SYMREP, D(AS_USED_NAME, A2)) then
+			if PRINTNAME(D(LX_SYMREP, D(AS_USED_NAME, A1))) /= PRINTNAME(D(LX_SYMREP, D(AS_USED_NAME, A2))) then
 			    return FALSE;
 			end if;
 			if not IS_COMPATIBLE_EXPRESSION(D(AS_EXP, A1), D(AS_EXP, A2)) then
@@ -728,7 +728,7 @@ package body DEFUTIL is
 	    end;
 	when DN_ATTRIBUTE =>
 	    return IS_COMPATIBLE_EXPRESSION(D(AS_NAME, EXP_1), D(AS_NAME, EXP_2))
-	       and then D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_1)) = D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_2))
+	       and then PRINTNAME(D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_1))) = PRINTNAME(D(LX_SYMREP, D(AS_USED_NAME_ID, EXP_2)))
 	       and then IS_COMPATIBLE_EXPRESSION(D(AS_EXP, EXP_1), D(AS_EXP, EXP_2));
 	when DN_SHORT_CIRCUIT =>
 	    return KIND(D(AS_SHORT_CIRCUIT_OP, EXP_1)) = KIND(D(AS_SHORT_CIRCUIT_OP, EXP_2))

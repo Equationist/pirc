@@ -74,6 +74,28 @@ package Cg_Expr_Scalar is
       Dst_Pir : String;
       Tag     : String := "") return String;
 
+   -- Evaluate a fixed-point/universal-real bound expression and convert to Fixed_T ticks in Dst_Pir
+   function Emit_Fixed_Expr_To_Ticks
+     (Ctx         : Context;
+      Expr_Node   : TREE;
+      Fixed_T     : TREE;
+      Dst_Pir     : String;
+      Eval_Target : TREE := CONST_VOID) return String;
+
+   -- Scale signed i64 value by rational (F1 * F2) / (G1 * G2) using exact integer arithmetic when possible
+   procedure Try_Emit_Fixed_Rational_Scale_I64
+     (Ctx        : Context;
+      Val_I64    : String;
+      F1_In      : Unsigned_64;
+      F2_In      : Unsigned_64;
+      G1_In      : Unsigned_64;
+      G2_In      : Unsigned_64;
+      Dst_Pir    : String;
+      Dst_Type   : TREE;
+      Check_Ovf  : Boolean;
+      Result_Reg : out Unbounded_String;
+      Handled    : out Boolean);
+
    function Emit_Static_Scalar_Value
      (Ctx         : Context;
       SV          : TREE;
@@ -98,7 +120,8 @@ package Cg_Expr_Scalar is
       Rec_Ptr      : out Unbounded_String;
       FE           : out Field_Entry;
       Comp_T       : out TREE;
-      Base_Var_Def : out TREE);
+      Base_Var_Def : out TREE;
+      Rec_Type     : out TREE);
 
    function Resolve_Scalar_Target
      (Ctx   : Context;
@@ -122,6 +145,14 @@ package Cg_Expr_Scalar is
       Val_Reg : String;
       Val_Pir : String;
       Ada_T   : TREE) return String;
+
+   procedure Emit_Store_Scalar_Encoded
+     (Ctx      : Context;
+      Val_Reg  : String;
+      Pir_Type : String;
+      Ada_Type : TREE;
+      Dst_Ptr  : String;
+      Align    : Natural);
 
    function Emit_Mem_Decode_Scalar
      (Ctx     : Context;

@@ -112,31 +112,8 @@ package Cg_Stmt is
       Has_Dyn    : in out Boolean;
       Body_Only  : Boolean := False);
 
-   -- Shared Dijkstra-display save/restore for subunit-visible globals
-   procedure Emit_Save_Stub_Global
-     (Ctx          : Context;
-      Sym          : String;
-      Pir_Type     : String;
-      Align        : Natural;
-      Addr_Reg_Out : out Unbounded_String;
-      Guarded      : Boolean := True;
-      Byte_Size    : Natural := 0;
-      Addr_Reg_In  : String := "";
-      Pfx          : String := "sv");
-
-   procedure Emit_Save_Stub_Global
-     (Ctx         : Context;
-      Sym         : String;
-      Pir_Type    : String;
-      Align       : Natural;
-      Guarded     : Boolean := True;
-      Byte_Size   : Natural := 0;
-      Addr_Reg_In : String := "";
-      Pfx         : String := "sv");
-
-   -- Shared symbol naming, TLS storage, and string helpers
+   -- Shared symbol naming and string helpers
    function Strip_At_Prefix (Sym : String) return String;
-   function Global_Storage_Kind (Ctx : Context; Def : TREE) return String;
 
    function Should_Export_Global
      (Ctx        : Context;
@@ -161,8 +138,7 @@ package Cg_Stmt is
       Is_Global  : Boolean;
       Export_All : Boolean;
       Sym        : out Unbounded_String;
-      Link       : out Unbounded_String;
-      Stor_Kind  : out Unbounded_String);
+      Link       : out Unbounded_String);
 
    function Subp_Elab_Flag_Sym
      (Ctx      : Context;
@@ -202,6 +178,7 @@ package Cg_Stmt is
       Lasts    : Str_Array_4;
       NDims    : Natural;
       Has_Desc : in out Boolean;
+      Bit_Off  : String := "";
       Pfx      : String := "cdesc");
 
    procedure Maybe_Spill_Con_Flag_To_Frame
@@ -218,7 +195,6 @@ package Cg_Stmt is
       Align    : Natural;
       Ada_Type : TREE;
       V        : in out Var_Info;
-      Encode   : Boolean := True;
       Pfx      : String := "pspl");
 
    -- Shared exception, task/entry, and array-slide helpers
@@ -285,6 +261,15 @@ package Cg_Stmt is
    function Contains_Ext_Stub (Ctx : Context; Node : TREE) return Boolean;
    function Resolve_Generic_Body (Ctx : Context; Gen_Id : TREE) return TREE;
    function Get_Generic_Param_List (Ctx : Context; Gen_Id : TREE) return TREE;
+   procedure Bind_One_Formal_Type_Subst
+     (Ctx   : Context;
+      FItem : TREE;
+      ADecl : TREE);
+   procedure Bind_One_Formal_Subp_Subst
+     (Ctx             : Context;
+      FItem           : TREE;
+      ADecl           : TREE;
+      Resolve_Renamed : Boolean := True);
    procedure Bind_Generic_Formals_Subst
      (Ctx        : Context;
       Gen_Id     : TREE;

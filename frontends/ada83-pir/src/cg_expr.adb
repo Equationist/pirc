@@ -71,9 +71,10 @@ package body Cg_Expr is
    end Is_Non_Component_Object_Name;
 
    procedure Try_Resolve_Bitfield_Target (Ctx : Context; Node : TREE; Found : out Boolean;
-      Rec_Ptr : out Unbounded_String; FE : out Field_Entry; Comp_T : out TREE; Base_Var_Def : out TREE) is
+      Rec_Ptr : out Unbounded_String; FE : out Field_Entry; Comp_T : out TREE; Base_Var_Def : out TREE;
+      Rec_Type : out TREE) is
    begin
-      Cg_Expr_Scalar.Try_Resolve_Bitfield_Target (Ctx, Node, Found, Rec_Ptr, FE, Comp_T, Base_Var_Def);
+      Cg_Expr_Scalar.Try_Resolve_Bitfield_Target (Ctx, Node, Found, Rec_Ptr, FE, Comp_T, Base_Var_Def, Rec_Type);
    end Try_Resolve_Bitfield_Target;
 
    function Resolve_Scalar_Target (Ctx : Context; Act_N : TREE) return Scalar_Target is
@@ -120,15 +121,16 @@ package body Cg_Expr is
    end Resolve_Array_View;
 
    procedure Emit_Store_Arr_Desc (Ctx : Context; Desc_Ptr : String; Data_Ptr : String; Firsts : Str_Array_4;
-      Lasts : Str_Array_4; ND : Natural; Desc_Ty : String := "@__ada_arr_desc"; Align : Natural := 8) is
+      Lasts : Str_Array_4; ND : Natural; Desc_Ty : String := "@__ada_arr_desc"; Align : Natural := 8;
+      Bit_Off : String := "") is
    begin
-      Cg_Expr_Arrays.Emit_Store_Arr_Desc (Ctx, Desc_Ptr, Data_Ptr, Firsts, Lasts, ND, Desc_Ty, Align);
+      Cg_Expr_Arrays.Emit_Store_Arr_Desc (Ctx, Desc_Ptr, Data_Ptr, Firsts, Lasts, ND, Desc_Ty, Align, Bit_Off);
    end Emit_Store_Arr_Desc;
 
    procedure Emit_Unpack_Arr_Desc (Ctx : Context; Desc_Ptr : String; Des_T : TREE; Out_Val : out Expr_Val;
-      Desc_Ty : String := "@__ada_arr_desc"; Align : Natural := 8) is
+      Desc_Ty : String := "@__ada_arr_desc"; Align : Natural := 8; Load_Bit_Off : Boolean := False) is
    begin
-      Cg_Expr_Arrays.Emit_Unpack_Arr_Desc (Ctx, Desc_Ptr, Des_T, Out_Val, Desc_Ty, Align);
+      Cg_Expr_Arrays.Emit_Unpack_Arr_Desc (Ctx, Desc_Ptr, Des_T, Out_Val, Desc_Ty, Align, Load_Bit_Off);
    end Emit_Unpack_Arr_Desc;
 
    procedure Get_Array_Dim_Bounds (Ctx : Context; Arr : Expr_Val; Dim : Natural;
@@ -189,10 +191,20 @@ package body Cg_Expr is
       return Cg_Expr_Arrays.Emit_Bit_Load (Ctx, Base_Ptr, Bit_Idx_I64);
    end Emit_Bit_Load;
 
+   function Emit_Bit_Load_Typed (Ctx : Context; Base_Ptr : String; Bit_Idx_I64 : String; Dst_Pir : String) return String is
+   begin
+      return Cg_Expr_Arrays.Emit_Bit_Load_Typed (Ctx, Base_Ptr, Bit_Idx_I64, Dst_Pir);
+   end Emit_Bit_Load_Typed;
+
    procedure Emit_Bit_Store (Ctx : Context; Base_Ptr : String; Bit_Idx_I64 : String; Val_I8 : String) is
    begin
       Cg_Expr_Arrays.Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Val_I8);
    end Emit_Bit_Store;
+
+   procedure Emit_Bit_Store_Typed (Ctx : Context; Base_Ptr : String; Bit_Idx_I64 : String; Val_Reg : String; Val_Pir : String) is
+   begin
+      Cg_Expr_Arrays.Emit_Bit_Store_Typed (Ctx, Base_Ptr, Bit_Idx_I64, Val_Reg, Val_Pir);
+   end Emit_Bit_Store_Typed;
 
    function Emit_Packed_Byte_Size (Ctx : Context; Total_Bits_I64 : String) return String is
    begin
@@ -255,9 +267,9 @@ package body Cg_Expr is
    end Emit_Subtypes_Match_Check;
 
    procedure Emit_Range_Check (Ctx : Context; Val_Reg : String; Val_Pir_Ty : String; Sub_Type : TREE;
-      Tag : String := "") is
+      Tag : String := ""; Force_Check : Boolean := False) is
    begin
-      Cg_Expr_Checks.Emit_Range_Check (Ctx, Val_Reg, Val_Pir_Ty, Sub_Type, Tag);
+      Cg_Expr_Checks.Emit_Range_Check (Ctx, Val_Reg, Val_Pir_Ty, Sub_Type, Tag, Force_Check);
    end Emit_Range_Check;
 
    procedure Emit_Type_Elab_Checks (Ctx : Context; T : TREE; Depth : Natural := 0; Save_Allowed : Boolean := True;
@@ -683,6 +695,12 @@ package body Cg_Expr is
             -- LRM 4.6 / 13.6: convert representation between bit-packed and unpacked Boolean arrays
             if STI_C.Is_Bit_Packed /= ETI.Is_Bit_Packed then
                declare
+                  Src_ETI      : constant Type_Info := Get_Type_Info (Ctx, STI_C.Elem_Type);
+                  Dst_ETI      : constant Type_Info := Get_Type_Info (Ctx, ETI.Elem_Type);
+                  Src_EAl      : constant Natural := Elem_Storage_Align (Src_ETI);
+                  Dst_ESz      : constant Natural := Elem_Storage_Size (Dst_ETI);
+                  Dst_EAl      : constant Natural := Elem_Storage_Align (Dst_ETI);
+                  Buf_Al       : constant Natural := Natural (Sel_Int (ETI.Is_Bit_Packed, 1, Integer (Dst_EAl)));
                   Tot64, Byt64 : Unbounded_String;
                   AlB          : Unbounded_String;
                   Buf_U        : Unbounded_String;
@@ -690,35 +708,36 @@ package body Cg_Expr is
                   procedure On_Elem (C : Context; IR : String) is
                   begin
                      if STI_C.Is_Bit_Packed then
-                        -- Packed -> Unpacked
+                        -- Packed -> Unpacked (respects target element width & enum representation clause)
                         declare
-                           BV : constant String := Cg_Expr_Arrays.Emit_Bit_Load_At (C, Src, IR);
-                           DP : constant String := Next_Reg (C.E, "pbdp");
+                           BV : constant String := Cg_Expr_Arrays.Emit_Bit_Load_At (C, Src, IR, Dst_Pir => To_String (Dst_ETI.Pir_Type));
+                           DP : constant String := Emit_Elem_Ptr (C, Dst_ETI, To_String (Buf_U), IR);
                         begin
-                           Emit_Inst (C.E, DP & " = ptr_add.i64 " & To_String (Buf_U) & ", " & IR);
-                           Emit_Inst (C.E, "store.i8 " & BV & ", " & DP & ", align 1");
+                           Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
+                             (C, BV, To_String (Dst_ETI.Pir_Type), ETI.Elem_Type, DP, Dst_EAl);
                         end;
                      else
-                        -- Unpacked -> Packed
+                        -- Unpacked -> Packed (respects source element width & enum representation clause)
                         declare
-                           SP : constant String := Next_Reg (C.E, "pbsp");
+                           SP : constant String := Emit_Elem_Ptr (C, Src_ETI, To_String (Src.Reg), IR);
                            SV : constant String := Next_Reg (C.E, "pbsv");
+                           DV : Unbounded_String;
                         begin
-                           Emit_Inst (C.E, SP & " = ptr_add.i64 " & To_String (Src.Reg) & ", " & IR);
-                           Emit_Inst (C.E, SV & " = load.i8 " & SP & ", align 1");
-                           Emit_Bit_Store (C, To_String (Buf_U), IR, SV);
+                           Emit_Inst (C.E, SV & " = load." & To_String (Src_ETI.Pir_Type) & " " & SP & ", align " & Img (Src_EAl));
+                           DV := To_Unbounded_String (Emit_Mem_Decode_Scalar (C, SV, To_String (Src_ETI.Pir_Type), STI_C.Elem_Type));
+                           Emit_Bit_Store_Typed (C, To_String (Buf_U), IR, To_String (DV), To_String (Src_ETI.Pir_Type));
                         end;
                      end if;
                   end On_Elem;
                   procedure Run_Loop is new Emit_Counted_I64_Loop (On_Iter => On_Elem);
                begin
-                  Emit_Array_Byte_Size_I64 (Ctx, SF, SL, ND, 1, Tot64, Byt64, Is_Bit_Packed => ETI.Is_Bit_Packed);
-                  AlB := To_Unbounded_String (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt64), 1, "pbcv"));
-                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (AlB) & ", 1", "ptr", Buf_U);
+                  Emit_Array_Byte_Size_I64 (Ctx, SF, SL, ND, Dst_ESz, Tot64, Byt64, Is_Bit_Packed => ETI.Is_Bit_Packed);
+                  AlB := To_Unbounded_String (Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt64), Buf_Al, "pbcv"));
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", To_String (AlB) & ", " & Img (Buf_Al), "ptr", Buf_U);
                   Emit_Inst (Ctx.E, "memset " & To_String (Buf_U) & ", 0, " & To_String (AlB) & ", align 1");
                   Run_Loop (Ctx, To_String (Tot64), "pbc");
                   Res.Reg           := Buf_U;
-                  Res.Align         := 1;
+                  Res.Align         := Buf_Al;
                   Res.Is_Bit_Packed := ETI.Is_Bit_Packed;
                   Res.Bit_Idx_Reg   := Null_Unbounded_String;
                end;
@@ -767,6 +786,43 @@ package body Cg_Expr is
       TI     : constant Type_Info := Get_Type_Info (Ctx, ATy);
       Eff_PT : Unbounded_String := TI.Pir_Type;
       Eff_Al : Natural := TI.Align;
+
+      procedure Resolve_Addr_And_Bit_Idx
+        (Out_Ptr : out Unbounded_String;
+         Out_Bit : out Unbounded_String)
+      is
+      begin
+         if V.Is_Bit_Elem and then V.Has_Desc
+           and then V.Owner_Subp /= 0 and then V.Owner_Subp /= Ctx.Cur_Subp_Key and then V.Captured_Slot > 0
+         then
+            declare
+               Pair_P : constant String := Emit_Var_Addr (Ctx, V);
+               FP0    : constant String := Next_Reg (Ctx.E, "bep0");
+               FP1    : constant String := Next_Reg (Ctx.E, "bep1");
+               BP     : constant String := Next_Reg (Ctx.E, "bebp");
+               BI     : constant String := Next_Reg (Ctx.E, "bebi");
+            begin
+               Emit_Inst (Ctx.E, FP0 & " = field_ptr @__ada_bit_elem, " & Pair_P & ", 0");
+               Emit_Inst (Ctx.E, BP  & " = load.ptr " & FP0 & ", align 8");
+               Emit_Inst (Ctx.E, FP1 & " = field_ptr @__ada_bit_elem, " & Pair_P & ", 1");
+               Emit_Inst (Ctx.E, BI  & " = load.i64 " & FP1 & ", align 8");
+               Out_Ptr := To_Unbounded_String (BP);
+               Out_Bit := To_Unbounded_String (BI);
+            end;
+         elsif V.Is_Bit_Elem and then Length (V.Bit_Idx_Global) > 0 then
+            declare
+               BA : constant String := Emit_Sym_Addr (Ctx, To_String (V.Bit_Idx_Global), V.Is_Display_Sym, "rba");
+               BI : constant String := Next_Reg (Ctx.E, "rbi");
+            begin
+               Out_Ptr := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
+               Emit_Inst (Ctx.E, BI & " = load.i64 " & BA & ", align 8");
+               Out_Bit := To_Unbounded_String (BI);
+            end;
+         else
+            Out_Ptr := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
+            Out_Bit := V.Bit_Idx_Reg;
+         end if;
+      end Resolve_Addr_And_Bit_Idx;
    begin
       if TI.Kind = TK_Scalar and then not V.Is_Bitfield
         and then Length (V.Pir_Type) > 0 and then To_String (V.Pir_Type) /= "void"
@@ -798,16 +854,11 @@ package body Cg_Expr is
                DP : Unbounded_String;
             begin
                if Length (V.Desc_Global) > 0 then
-                  declare
-                     GA : constant String := Next_Reg (Ctx.E, "dg");
-                  begin
-                     Emit_Inst (Ctx.E, GA & " = addr " & To_String (V.Desc_Global));
-                     DP := To_Unbounded_String (GA);
-                  end;
+                  DP := To_Unbounded_String (Emit_Sym_Addr (Ctx, To_String (V.Desc_Global), V.Is_Display_Sym, "dg"));
                else
                   DP := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
                end if;
-               Emit_Unpack_Arr_Desc (Ctx, To_String (DP), ATy, Res);
+               Emit_Unpack_Arr_Desc (Ctx, To_String (DP), ATy, Res, Load_Bit_Off => V.Has_Bit_Off);
                Res.Align := V.Align;
                Res.NDims := V.NDims;
             end;
@@ -834,15 +885,18 @@ package body Cg_Expr is
          return Res;
       elsif Load_Scalar and then TI.Kind = TK_Scalar then
          declare
-            Tgt : Scalar_Target;
+            Tgt    : Scalar_Target;
+            Base_P : Unbounded_String;
+            Bit_R  : Unbounded_String;
          begin
-            Tgt.Dst_Ptr     := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
+            Resolve_Addr_And_Bit_Idx (Base_P, Bit_R);
+            Tgt.Dst_Ptr     := Base_P;
             Tgt.Inner_T     := ATy;
             Tgt.Outer_T     := ATy;
             Tgt.Is_BF       := V.Is_Bitfield;
             Tgt.BF_FE       := V.BF_FE;
             Tgt.Is_Bit_Elem := V.Is_Bit_Elem;
-            Tgt.Bit_Idx_Reg := V.Bit_Idx_Reg;
+            Tgt.Bit_Idx_Reg := Bit_R;
             if V.Is_Bitfield or else V.Is_Bit_Elem then
                Tgt.Inner_Pir := TI.Pir_Type;
             else
@@ -864,9 +918,8 @@ package body Cg_Expr is
          end;
       else
          Res.Kind          := EK_Addr;
-         Res.Reg           := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
          Res.Is_Bit_Packed := V.Is_Bit_Elem or else TI.Is_Bit_Packed;
-         Res.Bit_Idx_Reg   := V.Bit_Idx_Reg;
+         Resolve_Addr_And_Bit_Idx (Res.Reg, Res.Bit_Idx_Reg);
          return Res;
       end if;
    end Emit_Var_Ref;
@@ -932,6 +985,7 @@ package body Cg_Expr is
                      Is_DynA  : constant Boolean :=
                        TI.Kind = TK_Unconstrained_Array or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic);
                      Is_SubpP : constant Boolean := (KIND (Def) = DN_IN_ID or else KIND (Def) = DN_OUT_ID or else KIND (Def) = DN_IN_OUT_ID);
+                     Is_Disp  : constant Boolean := not Is_Library_Level (Def);
                   begin
                      if Is_Ren then
                         declare
@@ -941,27 +995,51 @@ package body Cg_Expr is
                            if Is_Slice then
                               declare
                                  GSym : constant String := "@ada_rnd__" & QName;
-                                 AR   : constant String := Next_Reg (Ctx.E, "erda");
-                                 SK   : constant String := A83_Strings.Sel_Str (Is_Library_Level (Def), "global ", "tls ");
+                                 AR   : Unbounded_String;
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = " & SK & "@__ada_arr_desc, align 8");
-                                 Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                                 Emit_Unpack_Arr_Desc (Ctx, AR, ATy, Res);
+                                 if Is_Disp then
+                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                                 else
+                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                                 end if;
+                                 AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erda"));
+                                 Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res, Load_Bit_Off => TI.Is_Bit_Packed);
                                  Res.Align := TI.Align;
                                  return Res;
                               end;
                            else
                               declare
                                  GSym : constant String := "@ada_rnp__" & QName;
-                                 AR   : constant String := Next_Reg (Ctx.E, "erpa");
+                                 AR   : Unbounded_String;
                                  LP   : constant String := Next_Reg (Ctx.E, "erpp");
-                                 SK   : constant String := A83_Strings.Sel_Str (Is_Library_Level (Def), "global ", "tls ");
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = " & SK & "ptr, align 8");
-                                 Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
+                                 if Is_Disp then
+                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                                 else
+                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                                 end if;
+                                 AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erpa"));
+                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
                                  Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (LP);
                                  Res.Pir_Type := TI.Pir_Type; Res.Ada_Type := ATy; Res.Align := TI.Align;
+                                 if Cg_Expr_Arrays.Is_Bit_Elem_Renaming_Expr (Ctx, Ren_E, ATy) then
+                                    declare
+                                       BSym : constant String := "@ada_rnb__" & QName;
+                                       BA   : Unbounded_String;
+                                       BI   : constant String := Next_Reg (Ctx.E, "erbi");
+                                    begin
+                                       if Is_Disp then
+                                          Add_Global_Decl (Ctx.E, BSym, "extern " & BSym & " = global i8, align 1");
+                                       else
+                                          Add_Global_Decl (Ctx.E, BSym, "extern " & BSym & " = global i64, align 8");
+                                       end if;
+                                       BA := To_Unbounded_String (Emit_Sym_Addr (Ctx, BSym, Is_Disp, "erba"));
+                                       Emit_Inst (Ctx.E, BI & " = load.i64 " & To_String (BA) & ", align 8");
+                                       Res.Is_Bit_Packed := True;
+                                       Res.Bit_Idx_Reg   := To_Unbounded_String (BI);
+                                       Res.Align         := 1;
+                                    end;
+                                 end if;
                                  return Res;
                               end;
                            end if;
@@ -970,25 +1048,28 @@ package body Cg_Expr is
                         -- External library dynamic/unconstrained array or subunit parent unconstrained-array param
                         declare
                            GSym : constant String := "@ada_g__" & QName;
-                           AR   : constant String := Next_Reg (Ctx.E, "egda");
-                           SK   : constant String := A83_Strings.Sel_Str (Is_Library_Level (Def), "global ", "tls ");
+                           AR   : Unbounded_String;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = " & SK & "@__ada_arr_desc, align 8");
-                           Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                           Emit_Unpack_Arr_Desc (Ctx, AR, ATy, Res);
+                           if Is_Disp then
+                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                           else
+                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                           end if;
+                           AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "egda"));
+                           Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res);
                            Res.Align := TI.Align;
                            return Res;
                         end;
                      elsif Is_SubpP and then (TI.Kind = TK_Record or else TI.Kind = TK_Constrained_Array) then
-                        -- Subunit accessing parent subprogram's composite formal parameter (exported tls ptr display)
+                        -- Subunit accessing parent subprogram's composite formal parameter (display ptr)
                         declare
                            GSym : constant String := "@ada_g__" & QName;
-                           AR   : constant String := Next_Reg (Ctx.E, "egpa");
+                           AR   : Unbounded_String;
                            LP   : constant String := Next_Reg (Ctx.E, "egpp");
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = tls ptr, align 8");
-                           Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                           Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
+                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                           AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, True, "egpa"));
+                           Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
                            Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (LP);
                            Res.Pir_Type := TI.Pir_Type; Res.Ada_Type := ATy; Res.Align := TI.Align;
                            return Res;
@@ -1015,14 +1096,17 @@ package body Cg_Expr is
                      else
                         declare
                            GSym : constant String := "@ada_g__" & QName;
-                           AR   : constant String := Next_Reg (Ctx.E, "ega");
-                           SK   : constant String := A83_Strings.Sel_Str (Is_Library_Level (Def), "global ", "tls ");
+                           AR   : Unbounded_String;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym,
-                             "extern " & GSym & " = " & SK & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
-                           Emit_Inst (Ctx.E, AR & " = addr " & GSym);
+                           if Is_Disp then
+                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                           else
+                              Add_Global_Decl (Ctx.E, GSym,
+                                "extern " & GSym & " = global " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
+                           end if;
+                           AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "ega"));
                            Res.Kind     := EK_Addr;
-                           Res.Reg      := To_Unbounded_String (AR);
+                           Res.Reg      := AR;
                            Res.Pir_Type := TI.Pir_Type;
                            Res.Ada_Type := ATy;
                            Res.Align    := TI.Align;
@@ -1806,34 +1890,50 @@ package body Cg_Expr is
                            T1 : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, A1));
                            T2 : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, A2));
                            Ok1, Ok2, OkT : Boolean;
-                           N1, D1, N2, D2, NT, DT : Integer_64;
+                           N1, D1, N2, D2, NT, DT : Unsigned_64;
                         begin
                            if Is_Fixed_Type (T1) and then Is_Fixed_Type (T2) then
-                              Fixed_Small_Rational (T1, Ok1, N1, D1);
-                              Fixed_Small_Rational (T2, Ok2, N2, D2);
+                              Fixed_Small_Rational_U64 (T1, Ok1, N1, D1);
+                              Fixed_Small_Rational_U64 (T2, Ok2, N2, D2);
                               if Is_Fixed_Type (ET) then
-                                 Fixed_Small_Rational (ET, OkT, NT, DT);
+                                 Fixed_Small_Rational_U64 (ET, OkT, NT, DT);
                               else
-                                 OkT := True; NT := 1; DT := 1;
+                                 OkT := True; NT := U64_One; DT := U64_One;
                               end if;
                               if Ok1 and then Ok2 and then OkT then
                                  declare
                                     Is_Mul : constant Boolean := DI (SM_OPERATOR, FN_Def) = 15;
                                     -- Mul: (a*b) * (N1/D1)*(N2/D2)/(NT/DT) = (a*b) * (N1*N2*DT)/(D1*D2*NT)
                                     -- Div: (a/b) * (N1/D1)/(N2/D2)/(NT/DT) = (a/b) * (N1*D2*DT)/(D1*N2*NT)
-                                    F1 : Unsigned_64 := To_U64 (N1);
+                                    F1 : Unsigned_64 := N1;
                                     F2 : Unsigned_64;
-                                    F3 : Unsigned_64 := To_U64 (DT);
-                                    G1 : Unsigned_64 := To_U64 (D1);
+                                    F3 : Unsigned_64 := DT;
+                                    G1 : Unsigned_64 := D1;
                                     G2 : Unsigned_64;
-                                    G3 : Unsigned_64 := To_U64 (NT);
+                                    G3 : Unsigned_64 := NT;
+                                    Max63 : constant Unsigned_64 := To_U64 (Integer_64'Last);
+                                    U64_2 : constant Unsigned_64 := To_U64 (2);
                                     F_Fits1, G_Fits1 : Boolean;
                                     F_Fits2, G_Fits2 : Boolean := False;
 
-                                    procedure Combine_Two (A, B, C : in out Unsigned_64; Ok_2 : out Boolean) is
-                                       Max63 : constant Unsigned_64 := To_U64 (Integer_64'Last);
+                                    procedure Split_Over_Max63 (X, Slot : in out Unsigned_64) is
                                     begin
-                                       if A <= Max63 / B then
+                                       if X > Max63 and then Slot = U64_One
+                                         and then (X mod U64_2) = U64_Zero and then X / U64_2 <= Max63
+                                       then
+                                          X := X / U64_2;
+                                          Slot := U64_2;
+                                       end if;
+                                    end Split_Over_Max63;
+
+                                    procedure Combine_Two (A, B, C : in out Unsigned_64; Ok_2 : out Boolean) is
+                                    begin
+                                       Split_Over_Max63 (A, B); Split_Over_Max63 (A, C);
+                                       Split_Over_Max63 (B, A); Split_Over_Max63 (B, C);
+                                       Split_Over_Max63 (C, A); Split_Over_Max63 (C, B);
+                                       if A > Max63 or else B > Max63 or else C > Max63 then
+                                          Ok_2 := False;
+                                       elsif A <= Max63 / B then
                                           A := A * B; B := C; C := U64_One; Ok_2 := True;
                                        elsif A <= Max63 / C then
                                           A := A * C; C := U64_One; Ok_2 := True;
@@ -1871,19 +1971,19 @@ package body Cg_Expr is
                                     end Emit_Fixed_Op_Call;
                                  begin
                                     if Is_Mul then
-                                       F2 := To_U64 (N2);
-                                       G2 := To_U64 (D2);
+                                       F2 := N2;
+                                       G2 := D2;
                                     else
-                                       F2 := To_U64 (D2);
-                                       G2 := To_U64 (N2);
+                                       F2 := D2;
+                                       G2 := N2;
                                     end if;
                                     Cancel_U64 (F1, G1); Cancel_U64 (F1, G2); Cancel_U64 (F1, G3);
                                     Cancel_U64 (F2, G1); Cancel_U64 (F2, G2); Cancel_U64 (F2, G3);
                                     Cancel_U64 (F3, G1); Cancel_U64 (F3, G2); Cancel_U64 (F3, G3);
-                                    F_Fits1 := F1 <= To_U64 (Integer_64'Last) / F2
-                                      and then F1 * F2 <= To_U64 (Integer_64'Last) / F3;
-                                    G_Fits1 := G1 <= To_U64 (Integer_64'Last) / G2
-                                      and then G1 * G2 <= To_U64 (Integer_64'Last) / G3;
+                                    F_Fits1 := F1 <= Max63 and then F2 <= Max63 and then F3 <= Max63
+                                      and then F1 <= Max63 / F2 and then F1 * F2 <= Max63 / F3;
+                                    G_Fits1 := G1 <= Max63 and then G2 <= Max63 and then G3 <= Max63
+                                      and then G1 <= Max63 / G2 and then G1 * G2 <= Max63 / G3;
                                     if F_Fits1 and then G_Fits1 then
                                        return Emit_Fixed_Op_Call
                                          (A83_Strings.Sel_Str (Is_Mul, "@__ada_fixed_mul_i64", "@__ada_fixed_div_i64"),
@@ -2475,9 +2575,9 @@ package body Cg_Expr is
                end if;
 
                -- Named number (DN_NUMBER_ID) or static constant (e.g. ASCII.LF)
-               if KIND (Def) = DN_NUMBER_ID or else Has_Static_Val (D (SM_VALUE, Node)) then
+               if KIND (Def) = DN_NUMBER_ID or else Has_Static_Val (Safe_SM_Value (Node)) then
                   declare
-                     SV : constant TREE := D (SM_VALUE, Node);
+                     SV : constant TREE := Safe_SM_Value (Node);
                   begin
                      if Has_Static_Val (SV) then
                         return Cg_Expr_Scalar.Emit_Static_Scalar_Value (Ctx, SV, ET, Target_Type, "nc");
@@ -2503,9 +2603,10 @@ package body Cg_Expr is
                   BF_FE    : Field_Entry;
                   BF_CT    : TREE;
                   BF_VDef  : TREE;
+                  BF_RecT  : TREE;
                begin
-                  Try_Resolve_Bitfield_Target (Ctx, Node, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef);
-                  pragma Unreferenced (BF_VDef);
+                  Try_Resolve_Bitfield_Target (Ctx, Node, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef, BF_RecT);
+                  pragma Unreferenced (BF_VDef, BF_RecT);
                   if BF_Found then
                      declare
                         BTI : constant Type_Info := Get_Type_Info (Ctx, BF_CT);
@@ -2536,12 +2637,14 @@ package body Cg_Expr is
                      declare
                         Tgt : Scalar_Target;
                      begin
-                        Tgt.Dst_Ptr   := LV.Reg;
-                        Tgt.Inner_T   := LV.Ada_Type;
-                        Tgt.Outer_T   := LV.Ada_Type;
-                        Tgt.Inner_Pir := TI.Pir_Type;
-                        Tgt.Inner_Al  := TI.Align;
-                        Tgt.Is_Shared := Is_Shared_Object (Ctx, Node);
+                        Tgt.Dst_Ptr     := LV.Reg;
+                        Tgt.Inner_T     := LV.Ada_Type;
+                        Tgt.Outer_T     := LV.Ada_Type;
+                        Tgt.Is_Bit_Elem := LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0;
+                        Tgt.Bit_Idx_Reg := LV.Bit_Idx_Reg;
+                        Tgt.Inner_Pir   := TI.Pir_Type;
+                        Tgt.Inner_Al    := Natural (Sel_Int (Tgt.Is_Bit_Elem, 1, Integer (TI.Align)));
+                        Tgt.Is_Shared   := Is_Shared_Object (Ctx, Node);
                         Res.Kind      := EK_Scalar;
                         Res.Reg       := To_Unbounded_String (Emit_Load_Scalar_Target (Ctx, Tgt));
                         Res.Pir_Type  := TI.Pir_Type;
@@ -2571,9 +2674,10 @@ package body Cg_Expr is
                   BF_FE    : Field_Entry;
                   BF_CT    : TREE;
                   BF_VDef  : TREE;
+                  BF_RecT  : TREE;
                begin
-                  Try_Resolve_Bitfield_Target (Ctx, Node, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef);
-                  pragma Unreferenced (BF_VDef);
+                  Try_Resolve_Bitfield_Target (Ctx, Node, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef, BF_RecT);
+                  pragma Unreferenced (BF_VDef, BF_RecT);
                   if BF_Found then
                      declare
                         CTI : constant Type_Info := Get_Type_Info (Ctx, BF_CT);
@@ -2613,10 +2717,10 @@ package body Cg_Expr is
                if LV.Kind = EK_Addr and then TI.Kind = TK_Scalar then
                   if LV.Is_Bit_Packed then
                      Res.Kind     := EK_Scalar;
-                     Res.Reg      := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (LV.Reg), To_String (LV.Bit_Idx_Reg)));
+                     Res.Reg      := To_Unbounded_String (Emit_Bit_Load_Typed (Ctx, To_String (LV.Reg), To_String (LV.Bit_Idx_Reg), To_String (TI.Pir_Type)));
                      Res.Pir_Type := TI.Pir_Type;
                      Res.Ada_Type := LV.Ada_Type;
-                     Res.Align    := 1;
+                     Res.Align    := TI.Align;
                      return Res;
                   end if;
                   declare

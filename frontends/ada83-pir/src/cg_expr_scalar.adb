@@ -13,54 +13,29 @@ package body Cg_Expr_Scalar is
    -- Format an Integer_64 immediate guaranteed to fit in Pir_Ty's verifier range (signed or unsigned).
    -- Preserves exact value whenever in range; otherwise wraps two's-complement to match trunc.<Pir_Ty>.
    function Format_Int_Imm_For_Pir (Val : Integer_64; Pir_Ty : String) return String is
+      Bits : constant Natural := Int_Bits_Of_Pir (Pir_Ty);
    begin
-      if Pir_Ty = "i32" then
-         if Val >= -2_147_483_648 and then Val <= 4_294_967_295 then
-            return Img (Long_Integer (Val));
-         end if;
-         declare
-            U : constant Unsigned_32 := U32_Mod (Val);
-            I : Long_Integer;
-         begin
-            if U >= 16#8000_0000# then
-               I := U - 16#1_0000_0000#;
-            else
-               I := U;
-            end if;
-            return Img (I);
-         end;
-      elsif Pir_Ty = "i16" then
-         if Val >= -32_768 and then Val <= 65_535 then
-            return Img (Long_Integer (Val));
-         end if;
-         declare
-            U : constant Unsigned_32 := U32_And (U32_Mod (Val), 16#FFFF#);
-            I : Long_Integer;
-         begin
-            if U >= 16#8000# then
-               I := U - 16#1_0000#;
-            else
-               I := U;
-            end if;
-            return Img (I);
-         end;
-      elsif Pir_Ty = "i8" then
-         if Val >= -128 and then Val <= 255 then
-            return Img (Long_Integer (Val));
-         end if;
-         declare
-            U : constant Unsigned_32 := U32_And (U32_Mod (Val), 16#FF#);
-            I : Long_Integer;
-         begin
-            if U >= 16#80# then
-               I := U - 256;
-            else
-               I := U;
-            end if;
-            return Img (I);
-         end;
+      if Bits >= 64 then
+         return Img (Long_Integer (Val));
       end if;
-      return Img (Long_Integer (Val));
+      declare
+         Sign_B : constant Unsigned_32 := U32_Shl (1, Bits - 1);
+         Full_R : constant Long_Integer := Long_Integer (Sign_B) * 2;
+      begin
+         if Val >= -Long_Integer (Sign_B) and then Val <= Full_R - 1 then
+            return Img (Long_Integer (Val));
+         end if;
+         declare
+            Mask : constant Unsigned_32 := Unsigned_32 (Full_R - 1);
+            U    : constant Unsigned_32 := U32_And (U32_Mod (Val), Mask);
+         begin
+            if U >= Sign_B then
+               return Img (Long_Integer (U) - Full_R);
+            else
+               return Img (Long_Integer (U));
+            end if;
+         end;
+      end;
    end Format_Int_Imm_For_Pir;
 
    function Emit_Int_Const
@@ -505,6 +480,103 @@ package body Cg_Expr_Scalar is
    end Emit_Float_Const_Safe;
 
    -- Shared helper: emit a static scalar value (numeric literal, named number, or static constant)
+   function Emit_Fixed_Expr_To_Ticks
+     (Ctx         : Context;
+      Expr_Node   : TREE;
+      Fixed_T     : TREE;
+      Dst_Pir     : String;
+      Eval_Target : TREE := CONST_VOID) return String
+   is
+      Tgt : TREE := Eval_Target;
+      EV  : Expr_Val;
+      PT  : Unbounded_String;
+   begin
+      if Is_Void_Tree (Tgt) then
+         Tgt := Fixed_T;
+      end if;
+      EV := Emit_Expr (Ctx, Expr_Node, Tgt);
+      PT := EV.Pir_Type;
+      if To_String (PT) = "f32" or else To_String (PT) = "f64" then
+         return Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV.Reg), To_String (PT), Fixed_T, Dst_Pir);
+      else
+         return Emit_Int_Convert (Ctx, To_String (EV.Reg), To_String (PT), Dst_Pir);
+      end if;
+   end Emit_Fixed_Expr_To_Ticks;
+
+   procedure Try_Emit_Fixed_Rational_Scale_I64
+     (Ctx        : Context;
+      Val_I64    : String;
+      F1_In      : Unsigned_64;
+      F2_In      : Unsigned_64;
+      G1_In      : Unsigned_64;
+      G2_In      : Unsigned_64;
+      Dst_Pir    : String;
+      Dst_Type   : TREE;
+      Check_Ovf  : Boolean;
+      Result_Reg : out Unbounded_String;
+      Handled    : out Boolean)
+   is
+      Max63  : constant Unsigned_64 := To_U64 (Integer_64'Last);
+      U64_2  : constant Unsigned_64 := To_U64 (2);
+      F1     : Unsigned_64 := F1_In;
+      F2     : Unsigned_64 := F2_In;
+      G1     : Unsigned_64 := G1_In;
+      G2     : Unsigned_64 := G2_In;
+      F_One, F_Two, G_One, G_Two : Boolean;
+      MinB, MaxB : Long_Integer;
+      Chk    : constant String := A83_Strings.Sel_Str (Check_Ovf, "1", "0");
+      V64    : Unbounded_String;
+
+      procedure Prepare_Pair (A, B : in out Unsigned_64; Fits1, Fits2 : out Boolean) is
+         Ok2 : Boolean;
+      begin
+         -- Split even factors > 2^63 - 1 (notably 2^63 for Small = 2**(-63)) into 2 * (X / 2)
+         if A > Max63 and then B = U64_One and then (A mod U64_2) = U64_Zero and then A / U64_2 <= Max63 then
+            A := A / U64_2;
+            B := U64_2;
+         elsif B > Max63 and then A = U64_One and then (B mod U64_2) = U64_Zero and then B / U64_2 <= Max63 then
+            B := B / U64_2;
+            A := U64_2;
+         end if;
+         Ok2   := A <= Max63 and then B <= Max63;
+         Fits2 := Ok2;
+         Fits1 := Ok2 and then A <= Max63 / B;
+      end Prepare_Pair;
+   begin
+      Result_Reg := Null_Unbounded_String;
+      Handled    := False;
+      Cancel_U64 (F1, G1); Cancel_U64 (F1, G2);
+      Cancel_U64 (F2, G1); Cancel_U64 (F2, G2);
+      Prepare_Pair (F1, F2, F_One, F_Two);
+      Prepare_Pair (G1, G2, G_One, G_Two);
+      if not (F_Two and then G_Two) then
+         return;
+      end if;
+      Get_Pir_Int_Bounds (Dst_Pir, Is_Unsigned_Scalar (Dst_Type, Dst_Pir), MinB, MaxB);
+      if F1 = U64_One and then F2 = U64_One and then G1 = U64_One and then G2 = U64_One then
+         if Check_Ovf and then Dst_Pir /= "i64" then
+            Cg_Expr_Checks.Emit_I64_Bounds_Check (Ctx, Val_I64, Img (MinB), Img (MaxB));
+         end if;
+         Result_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, Val_I64, "i64", Dst_Pir));
+         Handled    := True;
+         return;
+      end if;
+      if F_One and then G_One then
+         Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_i64",
+           Val_I64 & ", 1, " &
+           Img (To_I64 (F1 * F2)) & ", " & Img (To_I64 (G1 * G2)) & ", " &
+           Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
+      else
+         Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_rat_i64",
+           Val_I64 & ", 1, " &
+           Img (To_I64 (F1)) & ", " & Img (To_I64 (F2)) & ", " &
+           Img (To_I64 (G1)) & ", " & Img (To_I64 (G2)) & ", " &
+           Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
+      end if;
+      Result_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
+      Handled    := True;
+   end Try_Emit_Fixed_Rational_Scale_I64;
+
    function Emit_Static_Scalar_Value
      (Ctx         : Context;
       SV          : TREE;
@@ -731,7 +803,8 @@ package body Cg_Expr_Scalar is
       Rec_Ptr      : out Unbounded_String;
       FE           : out Field_Entry;
       Comp_T       : out TREE;
-      Base_Var_Def : out TREE)
+      Base_Var_Def : out TREE;
+      Rec_Type     : out TREE)
    is
       procedure Check_Selected_Bitfield
         (Sel_Node  : TREE;
@@ -789,6 +862,7 @@ package body Cg_Expr_Scalar is
       Rec_Ptr      := Null_Unbounded_String;
       Comp_T       := CONST_VOID;
       Base_Var_Def := CONST_VOID;
+      Rec_Type     := CONST_VOID;
       if Is_Void_Tree (Node) then
          return;
       end if;
@@ -807,6 +881,7 @@ package body Cg_Expr_Scalar is
                   FE           := VO.BF_FE;
                   Comp_T       := VO.Ada_Type;
                   Base_Var_Def := OD;
+                  Rec_Type     := VO.BF_Rec_Type;
                   return;
                end;
             elsif not Is_Void_Tree (OD) and then not Var_Maps.Contains (Ctx.Vars, Tree_Key (OD))
@@ -842,6 +917,7 @@ package body Cg_Expr_Scalar is
                                  FE           := Field_Maps.Element (Ctx.Fields, CK_X);
                                  Comp_T       := CT_X;
                                  Base_Var_Def := OD;
+                                 Rec_Type     := RT_X;
                                  return;
                               end;
                            elsif not Is_Void_Tree (DF_X)
@@ -891,10 +967,11 @@ package body Cg_Expr_Scalar is
                   if Field_Maps.Element (Ctx.Fields, CK).In_Union and then Ctx.Enable_Checks then
                      Cg_Expr_Composite.Emit_Variant_Check_For_Field (Ctx, To_String (RP), Rec_Ts, Def_F, CK);
                   end if;
-                  Found   := True;
-                  Rec_Ptr := RP;
-                  FE      := Field_Maps.Element (Ctx.Fields, CK);
-                  Comp_T  := CT;
+                  Found    := True;
+                  Rec_Ptr  := RP;
+                  FE       := Field_Maps.Element (Ctx.Fields, CK);
+                  Comp_T   := CT;
+                  Rec_Type := Rec_Ts;
                   return;
                end;
             end if;
@@ -913,6 +990,7 @@ package body Cg_Expr_Scalar is
       BF_FE    : Field_Entry;
       BF_CT    : TREE;
       BF_VDef  : TREE;
+      BF_Rec_T : TREE;
    begin
       while not Is_Void_Tree (Cur) and then KIND (Cur) = DN_PARENTHESIZED loop
          Cur := D (AS_EXP, Cur);
@@ -932,7 +1010,7 @@ package body Cg_Expr_Scalar is
       end loop;
       Tgt.Is_Shared := Is_Shared_Object (Ctx, Cur);
       Tgt.Obj_Node  := Cur;
-      Try_Resolve_Bitfield_Target (Ctx, Cur, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef);
+      Try_Resolve_Bitfield_Target (Ctx, Cur, BF_Found, BF_Ptr, BF_FE, BF_CT, BF_VDef, BF_Rec_T);
       pragma Unreferenced (BF_VDef);
       if BF_Found then
          declare
@@ -944,6 +1022,18 @@ package body Cg_Expr_Scalar is
             Tgt.Inner_T   := BF_CT;
             Tgt.Inner_Pir := TI.Pir_Type;
             Tgt.Inner_Al  := 1;
+            if Length (BF_Ptr) > 0 and then not Is_Void_Tree (BF_Rec_T)
+              and then Is_Access_Type (Subst_Resolve_Type (Ctx, BF_CT))
+            then
+               declare
+                  DT_S : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Subst_Resolve_Type (Ctx, BF_CT)));
+               begin
+                  if not Is_Void_Tree (DT_S) and then Expr_Has_Unbound_Discr (Ctx, DT_S) then
+                     Tgt.Rec_Ptr  := BF_Ptr;
+                     Tgt.Rec_Type := BF_Rec_T;
+                  end if;
+               end;
+            end if;
             if Is_Void_Tree (Tgt.Outer_T) then
                Tgt.Outer_T := BF_CT;
             end if;
@@ -955,7 +1045,7 @@ package body Cg_Expr_Scalar is
          TI : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
       begin
          Tgt.Dst_Ptr     := LV.Reg;
-         Tgt.Is_Bit_Elem := LV.Is_Bit_Packed;
+         Tgt.Is_Bit_Elem := LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0;
          Tgt.Bit_Idx_Reg := LV.Bit_Idx_Reg;
          Tgt.Inner_T     := LV.Ada_Type;
          Tgt.Inner_Pir   := TI.Pir_Type;
@@ -996,7 +1086,7 @@ package body Cg_Expr_Scalar is
       if Tgt.Is_BF then
          Cur_R := To_Unbounded_String (Emit_Bitfield_Load (Ctx, To_String (Tgt.Dst_Ptr), Tgt.BF_FE, Tgt.Inner_T));
       elsif Tgt.Is_Bit_Elem then
-         Cur_R := To_Unbounded_String (Emit_Bit_Load (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg)));
+         Cur_R := To_Unbounded_String (Emit_Bit_Load_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Tgt.Inner_Pir)));
       else
          declare
             R : constant String := Next_Reg (Ctx.E, "stld");
@@ -1077,9 +1167,15 @@ package body Cg_Expr_Scalar is
          Restore_Temp_Vars (Ctx, DScp);
          Pop_Var_Saved_Overlay (Ctx, Ov);
          if Tgt.Is_BF then
+            if Tgt.Is_Shared then
+               Emit_Inst (Ctx.E, "fence [seq_cst]");
+            end if;
             Emit_Bitfield_Store (Ctx, To_String (Tgt.Dst_Ptr), Tgt.BF_FE, To_String (Fin_R), To_String (Tgt.Inner_Pir), Tgt.Inner_T);
+            if Tgt.Is_Shared then
+               Emit_Inst (Ctx.E, "fence [seq_cst]");
+            end if;
          elsif Tgt.Is_Bit_Elem then
-            Emit_Bit_Store (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Fin_R));
+            Emit_Bit_Store_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Fin_R), To_String (Tgt.Inner_Pir));
          else
             declare
                Enc_R : constant String := Emit_Mem_Encode_Scalar (Ctx, To_String (Fin_R), To_String (Tgt.Inner_Pir), Tgt.Inner_T);
@@ -1113,6 +1209,20 @@ package body Cg_Expr_Scalar is
          return Emit_Int_Convert (Ctx, Rep64, "i64", Val_Pir);
       end;
    end Emit_Mem_Encode_Scalar;
+
+   procedure Emit_Store_Scalar_Encoded
+     (Ctx      : Context;
+      Val_Reg  : String;
+      Pir_Type : String;
+      Ada_Type : TREE;
+      Dst_Ptr  : String;
+      Align    : Natural)
+   is
+      Eff_Al : constant Natural := Max_Nat (1, Align);
+      Stored : constant String := Emit_Mem_Encode_Scalar (Ctx, Val_Reg, Pir_Type, Ada_Type);
+   begin
+      Emit_Inst (Ctx.E, "store." & Pir_Type & " " & Stored & ", " & Dst_Ptr & ", align " & Img (Eff_Al));
+   end Emit_Store_Scalar_Encoded;
 
    function Emit_Mem_Decode_Scalar
      (Ctx     : Context;
@@ -1225,49 +1335,33 @@ package body Cg_Expr_Scalar is
                end;
             elsif Is_Fixed_Type (DT) and then not Src_Is_FP and then not Is_Void_Tree (ST) and then Is_Fixed_Type (ST) then
                declare
-                  OkS, OkD : Boolean;
-                  NS, DS, ND, DD : Integer_64;
+                  OkS, OkD       : Boolean;
+                  NS, DS, ND, DD : Unsigned_64;
+                  Same_Small     : Boolean := False;
                begin
-                  Fixed_Small_Rational (ST, OkS, NS, DS);
-                  Fixed_Small_Rational (DT, OkD, ND, DD);
+                  Fixed_Small_Rational_U64 (ST, OkS, NS, DS);
+                  Fixed_Small_Rational_U64 (DT, OkD, ND, DD);
                   if OkS and then OkD then
-                     declare
-                        F1 : Unsigned_64 := To_U64 (NS);
-                        F2 : Unsigned_64 := To_U64 (DD);
-                        G1 : Unsigned_64 := To_U64 (DS);
-                        G2 : Unsigned_64 := To_U64 (ND);
-                     begin
-                        Cancel_U64 (F1, G1); Cancel_U64 (F1, G2);
-                        Cancel_U64 (F2, G1); Cancel_U64 (F2, G2);
-                        if not (F1 = U64_One and then F2 = U64_One and then G1 = U64_One and then G2 = U64_One) then
-                           declare
-                              V64_In : constant String := Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, "i64");
-                              V64    : Unbounded_String;
-                              R      : Unbounded_String;
-                           begin
-                              if F1 <= To_U64 (Integer_64'Last) / F2
-                                and then G1 <= To_U64 (Integer_64'Last) / G2
-                              then
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_i64",
-                                   V64_In & ", 1, " &
-                                   Img (To_I64 (F1 * F2)) & ", " & Img (To_I64 (G1 * G2)) & ", " &
-                                   Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                              else
-                                 Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_rat_i64",
-                                   V64_In & ", 1, " &
-                                   Img (To_I64 (F1)) & ", " & Img (To_I64 (F2)) & ", " &
-                                   Img (To_I64 (G1)) & ", " & Img (To_I64 (G2)) & ", " &
-                                   Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                              end if;
-                              R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
+                     if NS = ND and then DS = DD then
+                        Same_Small := True;
+                     else
+                        declare
+                           V64_In : constant String := Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, "i64");
+                           R      : Unbounded_String;
+                           Done   : Boolean;
+                        begin
+                           Try_Emit_Fixed_Rational_Scale_I64
+                             (Ctx, V64_In, NS, DD, DS, ND, Dst_Pir, DT, Ctx.Enable_Checks, R, Done);
+                           if Done then
                               if Check_Range then
                                  Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
                               end if;
                               return To_String (R);
-                           end;
-                        end if;
-                     end;
-                  else
+                           end if;
+                        end;
+                     end if;
+                  end if;
+                  if not Same_Small then
                      declare
                         Rat : constant IEEE_Float_64 := Fixed_Small (ST) / Fixed_Small (DT);
                      begin
@@ -1287,25 +1381,24 @@ package body Cg_Expr_Scalar is
             elsif Is_Fixed_Type (DT) and then not Src_Is_FP and then not Is_Void_Tree (ST) and then Is_Discrete_Type (ST) then
                declare
                   OkD    : Boolean;
-                  ND, DD : Integer_64;
+                  ND, DD : Unsigned_64;
+                  R      : Unbounded_String;
+                  Done   : Boolean := False;
                begin
-                  Fixed_Small_Rational (DT, OkD, ND, DD);
+                  Fixed_Small_Rational_U64 (DT, OkD, ND, DD);
                   if OkD then
                      declare
                         V64_In : constant String := Emit_Widen_To_I64 (Ctx, Val_Reg, Src_Pir, ST);
-                        V64    : Unbounded_String;
-                        R      : Unbounded_String;
                      begin
-                        Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_i64",
-                          V64_In & ", 1, " &
-                          Img (Long_Integer (DD)) & ", " & Img (Long_Integer (ND)) & ", " &
-                          Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                        R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
-                        if Check_Range then
-                           Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
-                        end if;
-                        return To_String (R);
+                        Try_Emit_Fixed_Rational_Scale_I64
+                          (Ctx, V64_In, DD, U64_One, ND, U64_One, Dst_Pir, DT, Ctx.Enable_Checks, R, Done);
                      end;
+                  end if;
+                  if Done then
+                     if Check_Range then
+                        Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
+                     end if;
+                     return To_String (R);
                   else
                      declare
                         Fl : constant String := Next_Reg (Ctx.E, "i2xf");
@@ -1321,25 +1414,24 @@ package body Cg_Expr_Scalar is
             elsif Is_Discrete_Type (DT) and then not Src_Is_FP and then not Is_Void_Tree (ST) and then Is_Fixed_Type (ST) then
                declare
                   OkS    : Boolean;
-                  NS, DS : Integer_64;
+                  NS, DS : Unsigned_64;
+                  R      : Unbounded_String;
+                  Done   : Boolean := False;
                begin
-                  Fixed_Small_Rational (ST, OkS, NS, DS);
+                  Fixed_Small_Rational_U64 (ST, OkS, NS, DS);
                   if OkS then
                      declare
                         V64_In : constant String := Emit_Int_Convert (Ctx, Val_Reg, Src_Pir, "i64");
-                        V64    : Unbounded_String;
-                        R      : Unbounded_String;
                      begin
-                        Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_i64",
-                          V64_In & ", 1, " &
-                          Img (Long_Integer (NS)) & ", " & Img (Long_Integer (DS)) & ", " &
-                          Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                        R := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (V64), "i64", Dst_Pir));
-                        if Check_Range then
-                           Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
-                        end if;
-                        return To_String (R);
+                        Try_Emit_Fixed_Rational_Scale_I64
+                          (Ctx, V64_In, NS, U64_One, DS, U64_One, Dst_Pir, DT, Ctx.Enable_Checks, R, Done);
                      end;
+                  end if;
+                  if Done then
+                     if Check_Range then
+                        Emit_Range_Check (Ctx, To_String (R), Dst_Pir, DT);
+                     end if;
+                     return To_String (R);
                   else
                      return Round_F64_To_Dst (Emit_Fixed_Ticks_To_F64 (Ctx, Val_Reg, ST, "x2i"));
                   end if;

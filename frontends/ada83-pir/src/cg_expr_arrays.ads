@@ -97,16 +97,30 @@ package Cg_Expr_Arrays is
       Base_Ptr    : String;
       Bit_Idx_I64 : String) return String;
 
+   function Emit_Bit_Load_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Dst_Pir     : String) return String;
+
    procedure Emit_Bit_Store
      (Ctx         : Context;
       Base_Ptr    : String;
       Bit_Idx_I64 : String;
       Val_I8      : String);
 
+   procedure Emit_Bit_Store_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Val_Reg     : String;
+      Val_Pir     : String);
+
    function Emit_Bit_Load_At
      (Ctx     : Context;
       Val     : Expr_Val;
-      Idx_I64 : String) return String;
+      Idx_I64 : String;
+      Dst_Pir : String := "i8") return String;
 
    function Emit_Packed_Byte_Size
      (Ctx            : Context;
@@ -153,14 +167,21 @@ package Cg_Expr_Arrays is
       Lasts    : Str_Array_4;
       ND       : Natural;
       Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8);
+      Align    : Natural := 8;
+      Bit_Off  : String := "");
 
    procedure Emit_Unpack_Arr_Desc
-     (Ctx      : Context;
-      Desc_Ptr : String;
-      Des_T    : TREE;
-      Out_Val  : out Expr_Val;
-      Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8);
+     (Ctx          : Context;
+      Desc_Ptr     : String;
+      Des_T        : TREE;
+      Out_Val      : out Expr_Val;
+      Desc_Ty      : String := "@__ada_arr_desc";
+      Align        : Natural := 8;
+      Load_Bit_Off : Boolean := False);
+
+   function Is_Bit_Elem_Renaming_Expr
+     (Ctx   : Context;
+      Ren_E : TREE;
+      ATy   : TREE) return Boolean;
 
 end Cg_Expr_Arrays;

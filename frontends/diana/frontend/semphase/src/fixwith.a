@@ -587,7 +587,8 @@ package body FIXWITH is
 			begin
 			    while not IS_EMPTY(NE_LIST) loop
 				POP(NE_LIST, NE_IT);
-				if D(XD_SOURCE_NAME, NE_IT) = NE_ID then
+				if D(XD_SOURCE_NAME, NE_IT) = NE_ID
+				and then D(XD_REGION_DEF, NE_IT) = REGION_DEF then
 				    HAS_NE_DEF := TRUE;
 				    exit;
 				end if;

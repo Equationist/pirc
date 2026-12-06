@@ -18,6 +18,8 @@ package REPCLAU is
 		; COMP_REP_S:	TREE
 		; H:		H_TYPE );
 
+    procedure CHECK_TYPE_IN_CURRENT_REGION(ID: TREE; SRCPOS: TREE; H: H_TYPE);
+
     procedure RESET_REP_TABLES;
 
 end REPCLAU;

@@ -66,6 +66,9 @@ package Ada_Rt_Task is
    procedure Master_Abort_Since (Master_Ptr : Long_Integer; Mark : Long_Integer);
    pragma Export (C, Master_Abort_Since, "__ada_master_abort_since");
 
+   procedure Master_Set_Display (Master_Ptr : Long_Integer);
+   pragma Export (C, Master_Set_Display, "__ada_master_set_display");
+
    function Task_Create
      (Master_Ptr : Long_Integer; Body_Fn : Long_Integer;
       Env : Long_Integer; Num_Entries : Integer) return Long_Integer;

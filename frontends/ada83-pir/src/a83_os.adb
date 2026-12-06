@@ -169,4 +169,48 @@ package body A83_OS is
       end if;
    end Write_File;
 
+   procedure Match_Opt
+     (Prog_Name   : String;
+      Arg         : String;
+      Arg_Idx     : in out Natural;
+      Opt_Name    : String;
+      Out_Val     : in out A83_Strings.Unbounded_String;
+      Matched     : out Boolean;
+      Failed      : in out Boolean;
+      Allow_Eq    : Boolean := True;
+      Allow_Empty : Boolean := False)
+   is
+      Eq_Prefix : constant String := Opt_Name & "=";
+      Raw_Val   : A83_Strings.Unbounded_String;
+      Err_Opt   : A83_Strings.Unbounded_String;
+   begin
+      if Arg = Opt_Name then
+         if Arg_Idx + 1 > Argument_Count then
+            Put_Err_Line (Prog_Name & ": missing value for " & Opt_Name);
+            Failed  := True;
+            Matched := True;
+            return;
+         end if;
+         Arg_Idx := Arg_Idx + 1;
+         Raw_Val := A83_Strings.To_Unbounded_String (Argument (Arg_Idx));
+         Err_Opt := A83_Strings.To_Unbounded_String (Opt_Name);
+      elsif Allow_Eq and then Arg'Length >= Eq_Prefix'Length
+        and then Arg (Arg'First .. Arg'First + Eq_Prefix'Length - 1) = Eq_Prefix
+      then
+         Raw_Val := A83_Strings.To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
+         Err_Opt := A83_Strings.To_Unbounded_String (Eq_Prefix);
+      else
+         Matched := False;
+         return;
+      end if;
+      if not Allow_Empty and then A83_Strings.Length (Raw_Val) = 0 then
+         Put_Err_Line (Prog_Name & ": empty value for " & A83_Strings.To_String (Err_Opt));
+         Failed  := True;
+         Matched := True;
+         return;
+      end if;
+      Out_Val := Raw_Val;
+      Matched := True;
+   end Match_Opt;
+
 end A83_OS;

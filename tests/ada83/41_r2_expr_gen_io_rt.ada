@@ -385,14 +385,14 @@ begin
    Test_M19;
    Test_Real_IO;
 
-   -- M21b: Chained renaming of "="
+   -- M21b: Renaming of "=" (RM83 6.7(4) / B67004A: direct operator "=" rename + identifier alias)
    declare
       L1, L2 : Eq_P.Lim;
-      function "=" (A, B : Eq_P.Lim) return Boolean renames Eq_P.Alias_Eq;
+      function "=" (A, B : Eq_P.Lim) return Boolean renames Eq_P."=";
    begin
       Eq_P.Init (L1, 7);
       Eq_P.Init (L2, 7);
-      if not (L1 = L2) then
+      if not (L1 = L2) or else not Eq_P.Alias_Eq (L1, L2) then
          Put_Line ("FAIL M21b");
          raise Program_Error;
       end if;

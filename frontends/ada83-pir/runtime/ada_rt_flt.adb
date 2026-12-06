@@ -288,24 +288,51 @@ package body Ada_Rt_Flt is
    -- =========================================================================
 
    function Ldexp_F64 (Val : Long_Float; Exp : Integer) return Long_Float is
-      V   : Long_Float := Val;
-      E   : Integer := Exp;
-      P512 : constant Long_Float := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (1023 + 512, 52));
-      M512 : constant Long_Float := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (1023 - 512, 52));
-      Sc   : Long_Float;
+      V     : Long_Float := Val;
+      E     : Integer := Exp;
+      P512  : constant Long_Float := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (1023 + 512, 52));
+      M1022 : constant Long_Float := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (1, 52));
+      Sc    : Long_Float;
    begin
       if V = 0.0 or else E = 0 then
          return V;
+      end if;
+      if E < -2100 then
+         E := -2100;
+      elsif E > 2100 then
+         E := 2100;
       end if;
       while E > 512 loop
          V := V * P512;
          E := E - 512;
          exit when V = 0.0 or else (V - V /= 0.0);
       end loop;
-      while E < -512 loop
-         V := V * M512;
-         E := E + 512;
-         exit when V = 0.0 or else (V - V /= 0.0);
+      -- Step negative exponents without entering subnormal range early,
+      -- so at most one final multiply rounds into subnormals (no double rounding).
+      while E < -1022 loop
+         declare
+            Bits : constant Long_Integer := Ada_Pir_F64_To_Bits (V);
+            BExp : constant Integer := Integer (Ada_Pir_And64 (Ada_Pir_Shr64 (Bits, 52), 2047));
+            Take : Integer;
+         begin
+            exit when BExp = 2047;
+            if BExp <= 1 then
+               V := V * M1022;
+               E := E + 1022;
+            else
+               Take := BExp - 1;
+               if Take > 1022 then
+                  Take := 1022;
+               end if;
+               if Take > -E then
+                  Take := -E;
+               end if;
+               Sc := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (Long_Integer (1023 - Take), 52));
+               V  := V * Sc;
+               E  := E + Take;
+            end if;
+            exit when V = 0.0 or else (V - V /= 0.0);
+         end;
       end loop;
       if E /= 0 and then V /= 0.0 and then (V - V = 0.0) then
          Sc := Ada_Pir_Bits_To_F64 (Ada_Pir_Shl64 (Long_Integer (1023 + E), 52));

@@ -307,6 +307,10 @@ package body REQUTIL is
 	while E /= CONST_VOID and then KIND(E) = DN_PARENTHESIZED loop
 	    E := D(AS_EXP, E);
 	end loop;
+	if E /= CONST_VOID and then KIND(E) = DN_RANGE then
+	    return IS_UNIV_REAL_MUL_DIV(D(AS_EXP1, E))
+		or else IS_UNIV_REAL_MUL_DIV(D(AS_EXP2, E));
+	end if;
 	if E = CONST_VOID or else KIND(E) /= DN_FUNCTION_CALL then
 	    return FALSE;
 	end if;

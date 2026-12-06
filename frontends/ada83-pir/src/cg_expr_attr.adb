@@ -465,10 +465,11 @@ package body Cg_Expr_Attr is
    end Emit_Checked_I64_Attr_Narrow;
 
    function Emit_Fixed_Bound_I64
-     (Ctx           : Context;
-      Expr_Node     : TREE;
-      Base_T        : TREE;
-      Round_Outward : Boolean := False) return String
+     (Ctx                     : Context;
+      Expr_Node               : TREE;
+      Base_T                  : TREE;
+      Round_Outward           : Boolean := False;
+      Allow_Upper_Bound_Clamp : Boolean := False) return String
    is
       SV : constant TREE := Safe_SM_Value (Expr_Node);
       Sm : constant IEEE_Float_64 := Fixed_Small (Base_T);
@@ -479,22 +480,15 @@ package body Cg_Expr_Attr is
             Ovf : Boolean;
             R   : constant String := Next_Reg (Ctx.E, "fxb");
          begin
-            Eval_Fixed_Ticks_Exact_Checked (SV, Base_T, Sc, Ovf, Force_64 => True, Round_Outward => Round_Outward);
+            Eval_Fixed_Ticks_Exact_Checked
+              (SV, Base_T, Sc, Ovf, Force_64 => True, Round_Outward => Round_Outward,
+               Allow_Upper_Bound_Clamp => Allow_Upper_Bound_Clamp);
             pragma Unreferenced (Ovf);
             Emit_Inst (Ctx.E, R & " = const.i64 " & Img (Long_Integer (Sc)));
             return R;
          end;
       end if;
-      declare
-         EV : constant Expr_Val := Emit_Expr (Ctx, Expr_Node, Base_T);
-         PT : constant String := To_String (EV.Pir_Type);
-      begin
-         if PT = "f32" or else PT = "f64" then
-            return Cg_Expr_Scalar.Emit_F64_To_Fixed_Ticks (Ctx, To_String (EV.Reg), PT, Base_T, "i64");
-         else
-            return Emit_Int_Convert (Ctx, To_String (EV.Reg), PT, "i64");
-         end if;
-      end;
+      return Cg_Expr_Scalar.Emit_Fixed_Expr_To_Ticks (Ctx, Expr_Node, Base_T, "i64");
    end Emit_Fixed_Bound_I64;
 
    procedure Emit_Fixed_Range_Bounds_I64
@@ -540,7 +534,7 @@ package body Cg_Expr_Attr is
             end;
          else
             Lo64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (Ctx, D (AS_EXP1, Rng), BT, Round_Outward => Round_Outward));
-            Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (Ctx, D (AS_EXP2, Rng), BT, Round_Outward => Round_Outward));
+            Hi64 := To_Unbounded_String (Emit_Fixed_Bound_I64 (Ctx, D (AS_EXP2, Rng), BT, Round_Outward => Round_Outward, Allow_Upper_Bound_Clamp => True));
          end if;
          Has_Bounds := True;
       elsif Round_Outward then
@@ -813,7 +807,8 @@ package body Cg_Expr_Attr is
                         end if;
                         if Is_Fixed_Type (RTS) then
                            declare
-                              B64 : constant String := Emit_Fixed_Bound_I64 (Ctx, E_B, Subst_Base_Type (Ctx, RTS));
+                              B64 : constant String := Emit_Fixed_Bound_I64 (Ctx, E_B, Subst_Base_Type (Ctx, RTS),
+                                Allow_Upper_Bound_Clamp => AName /= "FIRST");
                            begin
                               return Make_Attr_Scalar
                                 (Emit_Checked_I64_Attr_Narrow (Ctx, B64, ET, PT_Str), PT_Str, ET, Align);
@@ -999,6 +994,94 @@ package body Cg_Expr_Attr is
             return B;
          end if;
       end Min_Discrete_Bits;
+      function Check_Decl_List_Size (DS, Target_SN, Target_TS, Target_BT : TREE) return Boolean is
+         L  : SEQ_TYPE;
+         It : TREE;
+      begin
+         if Is_Void_Tree (DS) then return False; end if;
+         L := LIST (DS);
+         while not IS_EMPTY (L) loop
+            POP (L, It);
+            if KIND (It) = DN_LENGTH_ENUM_REP then
+               declare
+                  AN : constant TREE := D (AS_NAME, It);
+               begin
+                  if not Is_Void_Tree (AN) and then KIND (AN) = DN_ATTRIBUTE
+                    and then not Is_Void_Tree (D (AS_USED_NAME_ID, AN))
+                    and then Sym_Name (D (AS_USED_NAME_ID, AN)) = "SIZE"
+                    and then not Is_Void_Tree (D (AS_NAME, AN))
+                  then
+                     declare
+                        PD_L : constant TREE := Canonical_Def (Get_Name_Defn (D (AS_NAME, AN)));
+                        TS_L : TREE := CONST_VOID;
+                        BT_L : TREE := CONST_VOID;
+                     begin
+                        if not Is_Void_Tree (PD_L) and then KIND (PD_L) in CLASS_TYPE_NAME then
+                           TS_L := Subst_Resolve_Type (Ctx, D (SM_TYPE_SPEC, PD_L));
+                           BT_L := Subst_Base_Type (Ctx, TS_L);
+                           if PD_L = Target_SN or else TS_L = Target_TS
+                             or else (not Is_Void_Tree (Target_BT) and then BT_L = Target_BT)
+                           then
+                              return True;
+                           end if;
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end loop;
+         return False;
+      end Check_Decl_List_Size;
+
+      function Has_Explicit_Size_Clause (T_Start : TREE) return Boolean is
+         Cur : TREE := T_Start;
+      begin
+         for Step in 1 .. 16 loop
+            exit when Is_Void_Tree (Cur);
+            declare
+               Cur_B : constant TREE := Subst_Base_Type (Ctx, Cur);
+               SN    : TREE := D (XD_SOURCE_NAME, Cur);
+            begin
+               if U32_Sets.Contains (Ctx.Explicit_Size_Types, Tree_Key (Cur))
+                 or else (not Is_Void_Tree (Cur_B) and then U32_Sets.Contains (Ctx.Explicit_Size_Types, Tree_Key (Cur_B)))
+               then
+                  return True;
+               end if;
+               if Is_Void_Tree (SN) and then not Is_Void_Tree (Cur_B) then
+                  SN := D (XD_SOURCE_NAME, Cur_B);
+               end if;
+               if not Is_Void_Tree (SN) and then KIND (SN) in CLASS_TYPE_NAME then
+                  declare
+                     Reg : constant TREE := D (XD_REGION, SN);
+                  begin
+                     if not Is_Void_Tree (Reg) and then KIND (Reg) = DN_PACKAGE_ID
+                       and then not Is_Void_Tree (D (SM_SPEC, Reg))
+                       and then KIND (D (SM_SPEC, Reg)) = DN_PACKAGE_SPEC
+                     then
+                        declare
+                           PS : constant TREE := D (SM_SPEC, Reg);
+                        begin
+                           if Check_Decl_List_Size (D (AS_DECL_S1, PS), Canonical_Def (SN), Cur, Cur_B)
+                             or else Check_Decl_List_Size (D (AS_DECL_S2, PS), Canonical_Def (SN), Cur, Cur_B)
+                           then
+                              U32_Sets.Include (Ctx.Explicit_Size_Types, Tree_Key (Cur));
+                              return True;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               end if;
+               exit when Is_Void_Tree (Cur_B) or else KIND (Cur_B) not in CLASS_SCALAR;
+               declare
+                  Der : constant TREE := Subst_Resolve_Type (Ctx, D (SM_DERIVED, Cur_B));
+               begin
+                  exit when Is_Void_Tree (Der) or else Der = Cur or else Der = Cur_B;
+                  Cur := Der;
+               end;
+            end;
+         end loop;
+         return False;
+      end Has_Explicit_Size_Clause;
    begin
       Explicit_Sz := Extract_Size_Attr (TS);
       if Explicit_Sz = 0 then
@@ -1021,43 +1104,11 @@ package body Cg_Expr_Attr is
                -- Honor custom enumeration SM_REP codes when computing minimal bits for enum 'Size
                if St and then KIND (TS) = DN_ENUMERATION then
                   declare
-                     Rep_T : constant TREE := Cg_Expr_Composite.Find_Enum_Rep_Type (Ctx, TS);
+                     ERI : constant Enum_Rep_Info := Query_Enum_Rep (TS, Lo_Pos => Lo, Hi_Pos => Hi);
                   begin
-                     if not Is_Void_Tree (Rep_T) then
-                        declare
-                           LS    : constant TREE := D (SM_LITERAL_S, Rep_T);
-                           LL    : SEQ_TYPE := MAKE;
-                           Lit   : TREE;
-                           Min_R : Integer_64 := Integer_64'Last;
-                           Max_R : Integer_64 := Integer_64'First;
-                        begin
-                           if not Is_Void_Tree (LS) then
-                              LL := LIST (LS);
-                           end if;
-                           while not IS_EMPTY (LL) loop
-                              POP (LL, Lit);
-                              declare
-                                 Pos : constant Integer_64 := Integer_64 (DI (SM_POS, Lit));
-                              begin
-                                 if Pos >= Lo and then Pos <= Hi then
-                                    declare
-                                       RV : constant TREE := D (SM_REP, Lit);
-                                       V  : Integer_64 := Pos;
-                                    begin
-                                       if Has_Static_Val (RV) then
-                                          V := Eval_Int64 (RV);
-                                       end if;
-                                       if V < Min_R then Min_R := V; end if;
-                                       if V > Max_R then Max_R := V; end if;
-                                    end;
-                                 end if;
-                              end;
-                           end loop;
-                           if Min_R <= Max_R then
-                              Rep_Lo := Min_R;
-                              Rep_Hi := Max_R;
-                           end if;
-                        end;
+                     if ERI.Has_Any and then ERI.Has_Range then
+                        Rep_Lo := ERI.Min_Rep;
+                        Rep_Hi := ERI.Max_Rep;
                      end if;
                   end;
                end if;
@@ -1075,39 +1126,64 @@ package body Cg_Expr_Attr is
                   if not Is_Void_Tree (First_Named) then
                      Get_Discrete_Bounds (First_Named, FN_St, FN_Lo, FN_Hi);
                   end if;
-                  if St and then not Is_Void_Tree (PD) and then KIND (PD) = DN_SUBTYPE_ID then
+                  if St then
                      if FN_St then
                         Is_Narrower_Sub := (Lo > FN_Lo or else Hi < FN_Hi);
                      elsif BSt then
                         Is_Narrower_Sub := (Lo > BLo or else Hi < BHi);
                      end if;
                   end if;
-                  if Is_Narrower_Sub and then (TS_Sz = 0 or else TS_Sz = BT_Sz) then
+                  -- RM83 13.7.2(4): discrete Type'Size is minimal bit width unless an explicit
+                  -- `for T'Size use N;` length clause applies (and not a narrower subtype).
+                  if not Is_Narrower_Sub and then Has_Explicit_Size_Clause (TS) then
+                     if TS_Sz > 0 then
+                        Bits := TS_Sz;
+                     elsif BT_Sz > 0 then
+                        Bits := BT_Sz;
+                     elsif St then
+                        Bits := Min_Discrete_Bits (Rep_Lo, Rep_Hi);
+                     end if;
+                  elsif St then
                      Bits := Min_Discrete_Bits (Rep_Lo, Rep_Hi);
                   elsif TS_Sz > 0 then
                      Bits := TS_Sz;
                   elsif BT_Sz > 0 then
                      Bits := BT_Sz;
-                  elsif St then
-                     Bits := Min_Discrete_Bits (Rep_Lo, Rep_Hi);
                   end if;
                end;
             end;
          elsif Explicit_Sz > 0 then
             Bits := Explicit_Sz;
-         elsif PTI.Kind = TK_Constrained_Array and then not PTI.Is_Dynamic and then PTI.Is_Bit_Packed then
-            -- LRM 13.2 / 13.7.2: pragma Pack Boolean array Type'Size = exact element count in bits
+         elsif PTI.Kind = TK_Constrained_Array and then not PTI.Is_Dynamic then
+            -- Static constrained array Type'Size: exact element count * element storage bits
+            -- (yields 0 for empty arrays, matching packed arrays and dynamic formal views, RM83 13.7.2(4))
             declare
-               N_Tot   : Integer_64;
-               Valid   : Boolean;
-               Use_Tot : Integer_64 := 0;
+               N_Tot    : Integer_64;
+               Valid    : Boolean;
+               Use_Bits : Integer_64 := 0;
+               Ovf_B    : Boolean := False;
             begin
                Cg_Expr_Arrays.Static_Array_Total_Elems (PTI, N_Tot, Valid);
-               if Valid and then N_Tot > 0 then
-                  Use_Tot := N_Tot;
+               if not Valid then
+                  Ovf_B := True;
+               elsif N_Tot > 0 then
+                  if PTI.Is_Bit_Packed then
+                     Use_Bits := N_Tot;
+                  else
+                     declare
+                        ETI   : constant Type_Info := Get_Type_Info (Ctx, PTI.Elem_Type);
+                        EBits : constant Integer_64 := Integer_64 (Elem_Storage_Size (ETI)) * 8;
+                     begin
+                        if EBits > 0 and then N_Tot > Integer_64'Last / EBits then
+                           Ovf_B := True;
+                        else
+                           Use_Bits := N_Tot * EBits;
+                        end if;
+                     end;
+                  end if;
                end if;
                return Make_Attr_Scalar
-                 (Emit_Checked_Int_Attr_Const (Ctx, Use_Tot, not Valid, "sz", ET, PT_Str),
+                 (Emit_Checked_Int_Attr_Const (Ctx, Use_Bits, Ovf_B, "sz", ET, PT_Str),
                   PT_Str, ET, Align);
             end;
          elsif PTI.Kind = TK_Constrained_Array and then PTI.Is_Dynamic then
@@ -1121,6 +1197,10 @@ package body Cg_Expr_Attr is
          Obj_Pfx := Emit_LValue (Ctx, Pfx);
          -- Object'SIZE must be >= Type'SIZE and >= storage byte size * 8;
          -- for dynamic or unconstrained array objects, compute length * elem_bits at runtime!
+         if Obj_Pfx.Is_Bit_Packed and then PTI.Kind = TK_Scalar then
+            return Make_Attr_Scalar
+              (Emit_Checked_Int_Attr_Const (Ctx, 1, False, "sz", ET, PT_Str), PT_Str, ET, Align);
+         end if;
          if PTI.Kind = TK_Unconstrained_Array
            or else (PTI.Kind = TK_Constrained_Array and then PTI.Is_Dynamic)
          then
@@ -1176,7 +1256,7 @@ package body Cg_Expr_Attr is
          end if;
       end if;
 
-      if Bits = 0 then Bits := 8; end if;
+      if not Is_Type_Pfx and then Bits = 0 then Bits := 8; end if;
       return Make_Attr_Scalar
         (Emit_Checked_Int_Attr_Const (Ctx, Integer_64 (Bits), False, "sz", ET, PT_Str), PT_Str, ET, Align);
    end Emit_Size_Attr;
@@ -1254,84 +1334,118 @@ package body Cg_Expr_Attr is
       end if;
 
       declare
-         LV : constant Expr_Val := Emit_LValue (Ctx, Pfx);
-         R  : constant String := Next_Reg (Ctx.E, "ad");
+         PDef_U : TREE := CONST_VOID;
+         LV     : Expr_Val;
+         R      : constant String := Next_Reg (Ctx.E, "ad");
+
+         function Unwrap_Obj_Renaming_Def (Node : TREE) return TREE is
+            Cur : TREE := Node;
+            Def : TREE := CONST_VOID;
+         begin
+            for Hop in 1 .. 16 loop
+               while not Is_Void_Tree (Cur) and then KIND (Cur) = DN_PARENTHESIZED loop
+                  Cur := D (AS_EXP, Cur);
+               end loop;
+               exit when Is_Void_Tree (Cur) or else not Is_Non_Component_Object_Name (Ctx, Cur);
+               Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Cur)));
+               if not Is_Void_Tree (Def)
+                 and then (KIND (Def) = DN_VARIABLE_ID or else KIND (Def) = DN_CONSTANT_ID)
+                 and then DB (SM_RENAMES_OBJ, Def)
+               then
+                  Cur := D (SM_INIT_EXP, Def);
+               else
+                  exit;
+               end if;
+            end loop;
+            return Def;
+         end Unwrap_Obj_Renaming_Def;
       begin
-         if LV.Kind = EK_Scalar or else Length (LV.Reg) = 0 then
-            -- LRM 13.7.2: scalar constants and IN parameters must have a stable address (C'Address = C'Address)
-            declare
-               PDef_A     : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Pfx)));
-               Got_Stable : Boolean := False;
-            begin
-               if not Is_Void_Tree (PDef_A) and then Var_Maps.Contains (Ctx.Vars, Tree_Key (PDef_A)) then
-                  declare
-                     VK_A : constant Unsigned_32 := Tree_Key (PDef_A);
-                     V_A  : Var_Info := Var_Maps.Element (Ctx.Vars, VK_A);
-                     ATi  : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
-                  begin
-                     if V_A.Kind = VK_Const_Int or else V_A.Kind = VK_Const_Float then
-                        declare
-                           CSym : constant String := "@ada_caddr_" & Tree_Key_Str (PDef_A) & To_String (Ctx.Gen_Inst_Tag);
-                           CA   : constant String := Next_Reg (Ctx.E, "cad");
-                        begin
-                           Add_Global_Decl (Ctx.E, CSym,
-                             CSym & " = global " & To_String (ATi.Pir_Type) & " = zeroinit, align " & Img (Max_Nat (1, ATi.Align)));
-                           Emit_Inst (Ctx.E, CA & " = addr " & CSym);
-                           if Length (LV.Reg) > 0 and then Length (LV.Pir_Type) > 0 then
-                              Emit_Inst (Ctx.E, "store." & To_String (LV.Pir_Type) & " " & To_String (LV.Reg) & ", " & CA & ", align " & Img (Max_Nat (1, ATi.Align)));
-                           end if;
-                           Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & CA);
-                           Got_Stable := True;
-                        end;
-                     elsif V_A.Kind = VK_Param_Val and then V_A.Owner_Subp = Ctx.Cur_Subp_Key then
-                        declare
-                           Slot : Unbounded_String := V_A.Desc_Global;
-                        begin
-                           if Length (Slot) = 0 then
-                              Slot := To_Unbounded_String (Next_Reg (Ctx.E, "pads"));
-                              Emit_Entry_Alloca (Ctx.E, To_String (Slot) & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1,
-                                 ATi.Align)));
-                              V_A.Desc_Global := Slot;
-                              Var_Maps.Replace (Ctx.Vars, VK_A, V_A);
-                           end if;
-                           if Length (LV.Reg) > 0 and then Length (LV.Pir_Type) > 0 then
-                              Emit_Inst (Ctx.E, "store." & To_String (LV.Pir_Type) & " " & To_String (LV.Reg) & ", " & To_String (Slot) & ", align " & Img (Max_Nat (1,
-                                 ATi.Align)));
-                           end if;
-                           Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & To_String (Slot));
-                           Got_Stable := True;
-                        end;
-                     elsif V_A.Kind = VK_Param_Val and then V_A.Owner_Subp /= Ctx.Cur_Subp_Key and then V_A.Captured_Slot > 0 then
-                        -- P3-6.8: Uplevel IN parameter has a stable captured slot in parent's static-link frame!
-                        declare
-                           UP : constant String := Emit_Captured_Slot_Ptr (Ctx, V_A.Owner_Subp, V_A.Captured_Slot);
-                           LP : constant String := Next_Reg (Ctx.E, "uap");
-                        begin
-                           Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align 8");
-                           Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & LP);
-                           Got_Stable := True;
-                        end;
-                     end if;
-                  end;
-               end if;
-               if not Got_Stable then
-                  declare
-                     ATi  : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
-                     Slot : constant String := Next_Reg (Ctx.E, "ads");
-                  begin
-                     Emit_Entry_Alloca (Ctx.E, Slot & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1, ATi.Align)));
-                     if Length (LV.Reg) > 0 and then Length (LV.Pir_Type) > 0 then
-                        Emit_Inst (Ctx.E, "store." & To_String (LV.Pir_Type) & " " & To_String (LV.Reg) & ", " & Slot & ", align " & Img (Max_Nat (1, ATi.Align)));
-                     end if;
-                     Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & Slot);
-                  end;
-               end if;
-            end;
-         else
-            Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & To_String (LV.Reg));
-         end if;
-         return Make_Attr_Scalar (R, "i64", ET, 8);
-      end;
+         PDef_U := Unwrap_Obj_Renaming_Def (Pfx);
+      -- LRM 8.5(5), 13.7.2(2): scalar constants and IN parameters (and renamings thereof)
+      -- share a single stable, SM_REP-encoded backing slot.
+      if not Is_Void_Tree (PDef_U) and then Var_Maps.Contains (Ctx.Vars, Tree_Key (PDef_U)) then
+         declare
+            VK_A : constant Unsigned_32 := Tree_Key (PDef_U);
+            V_A  : Var_Info := Var_Maps.Element (Ctx.Vars, VK_A);
+         begin
+            if V_A.Kind = VK_Const_Int or else V_A.Kind = VK_Const_Float then
+               declare
+                  SV   : constant Expr_Val := Emit_Var_Ref (Ctx, V_A, PDef_U, Load_Scalar => True);
+                  ATi  : constant Type_Info := Get_Type_Info (Ctx, SV.Ada_Type);
+                  CSym : constant String := "@ada_caddr_" & Tree_Key_Str (PDef_U) & To_String (Ctx.Gen_Inst_Tag);
+                  CA   : constant String := Next_Reg (Ctx.E, "cad");
+               begin
+                  Add_Global_Decl (Ctx.E, CSym,
+                    CSym & " = global " & To_String (ATi.Pir_Type) & " = zeroinit, align " & Img (Max_Nat (1, ATi.Align)));
+                  Emit_Inst (Ctx.E, CA & " = addr " & CSym);
+                  if Length (SV.Reg) > 0 and then Length (SV.Pir_Type) > 0 then
+                     Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
+                       (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), SV.Ada_Type, CA, ATi.Align);
+                  end if;
+                  Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & CA);
+                  return Make_Attr_Scalar (R, "i64", ET, 8);
+               end;
+            elsif V_A.Kind = VK_Param_Val and then V_A.Owner_Subp = Ctx.Cur_Subp_Key then
+               declare
+                  SV   : constant Expr_Val := Emit_Var_Ref (Ctx, V_A, PDef_U, Load_Scalar => True);
+                  ATi  : constant Type_Info := Get_Type_Info (Ctx, SV.Ada_Type);
+                  Slot : Unbounded_String := V_A.Desc_Global;
+               begin
+                  if Length (Slot) = 0 then
+                     Slot := To_Unbounded_String (Next_Reg (Ctx.E, "pads"));
+                     Emit_Entry_Alloca (Ctx.E, To_String (Slot) & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1,
+                        ATi.Align)));
+                     V_A.Desc_Global := Slot;
+                     Var_Maps.Replace (Ctx.Vars, VK_A, V_A);
+                  end if;
+                  if Length (SV.Reg) > 0 and then Length (SV.Pir_Type) > 0 then
+                     Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
+                       (Ctx, To_String (SV.Reg), To_String (SV.Pir_Type), SV.Ada_Type, To_String (Slot), ATi.Align);
+                  end if;
+                  Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & To_String (Slot));
+                  return Make_Attr_Scalar (R, "i64", ET, 8);
+               end;
+            elsif V_A.Kind = VK_Param_Val and then V_A.Owner_Subp /= Ctx.Cur_Subp_Key and then V_A.Captured_Slot > 0 then
+               -- P3-6.8: Uplevel IN parameter has a stable captured slot in parent's static-link frame!
+               declare
+                  UP : constant String := Emit_Captured_Slot_Ptr (Ctx, V_A.Owner_Subp, V_A.Captured_Slot);
+                  LP : constant String := Next_Reg (Ctx.E, "uap");
+               begin
+                  Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align 8");
+                  Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & LP);
+                  return Make_Attr_Scalar (R, "i64", ET, 8);
+               end;
+            end if;
+         end;
+      end if;
+
+      LV := Emit_LValue (Ctx, Pfx);
+      if LV.Kind = EK_Scalar or else Length (LV.Reg) = 0 then
+         declare
+            ATi  : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
+            Slot : constant String := Next_Reg (Ctx.E, "ads");
+         begin
+            Emit_Entry_Alloca (Ctx.E, Slot & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1, ATi.Align)));
+            if Length (LV.Reg) > 0 and then Length (LV.Pir_Type) > 0 then
+               Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
+                 (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), LV.Ada_Type, Slot, ATi.Align);
+            end if;
+            Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & Slot);
+         end;
+      elsif LV.Is_Bit_Packed and then Length (LV.Bit_Idx_Reg) > 0 then
+         declare
+            Byte_Off : constant String := Next_Reg (Ctx.E, "pabo");
+            BP       : constant String := Next_Reg (Ctx.E, "pabp");
+         begin
+            Emit_Inst (Ctx.E, Byte_Off & " = shr.i64 " & To_String (LV.Bit_Idx_Reg) & ", 3");
+            Emit_Inst (Ctx.E, BP & " = ptr_add.i64 " & To_String (LV.Reg) & ", " & Byte_Off);
+            Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & BP);
+         end;
+      else
+         Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & To_String (LV.Reg));
+      end if;
+      return Make_Attr_Scalar (R, "i64", ET, 8);
+   end;
    end Emit_Address_Attr;
 
    -- WIDTH attribute for static and dynamic discrete subtypes
@@ -1623,30 +1737,25 @@ package body Cg_Expr_Attr is
                   else
                      declare
                         Sm_Ok      : Boolean;
-                        Sm_N, Sm_D : Integer_64;
-                        Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
-                        MinB, MaxB : Long_Integer;
-                        V64        : Unbounded_String;
+                        Sm_N, Sm_D : Unsigned_64;
+                        R_Out      : Unbounded_String;
+                        Done       : Boolean := False;
                      begin
-                        Fixed_Small_Rational (BT, Sm_Ok, Sm_N, Sm_D);
-                        Cg_Expr_Scalar.Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
-                        if Sm_Ok and then not (Sm_N = 1 and then Sm_D = 1) then
-                           Emit_Call_Or_Invoke (Ctx, "@__ada_fixed_mul_i64",
-                             To_String (Ticks) & ", 1, " &
-                             Img (Long_Integer (Sm_N)) & ", " & Img (Long_Integer (Sm_D)) & ", " &
-                             Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
-                           return Make_Attr_Scalar
-                             (Emit_Int_Convert (Ctx, To_String (V64), "i64", PT_Str), PT_Str, ET, Align);
-                        elsif Sm_Ok then
-                           return Make_Attr_Scalar
-                             (Emit_Checked_I64_Attr_Narrow (Ctx, To_String (Ticks), ET, PT_Str), PT_Str, ET, Align);
+                        Fixed_Small_Rational_U64 (BT, Sm_Ok, Sm_N, Sm_D);
+                        if Sm_Ok then
+                           Cg_Expr_Scalar.Try_Emit_Fixed_Rational_Scale_I64
+                             (Ctx, To_String (Ticks), Sm_N, U64_One, Sm_D, U64_One, PT_Str, ET, Ctx.Enable_Checks, R_Out, Done);
+                        end if;
+                        if Done then
+                           return Make_Attr_Scalar (To_String (R_Out), PT_Str, ET, Align);
                         else
                            declare
-                              Fl : constant String := Next_Reg (Ctx.E, "flf");
-                              Sc : constant String := Next_Reg (Ctx.E, "fls");
+                              Chk        : constant String := A83_Strings.Sel_Str (Ctx.Enable_Checks, "1", "0");
+                              MinB, MaxB : Long_Integer;
+                              V64        : Unbounded_String;
+                              Sc         : constant String := Cg_Expr_Scalar.Emit_Fixed_Ticks_To_F64 (Ctx, To_String (Ticks), BT, "fl");
                            begin
-                              Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & To_String (Ticks));
-                              Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (BSm));
+                              Cg_Expr_Scalar.Get_Pir_Int_Bounds (PT_Str, Is_Unsigned_Scalar (ET, PT_Str), MinB, MaxB);
                               Emit_Call_Or_Invoke (Ctx, "@__ada_f64_to_i64_round",
                                 Sc & ", " & Img (MinB) & ", " & Img (MaxB) & ", " & Chk, "i64", V64);
                               return Make_Attr_Scalar
@@ -2009,6 +2118,26 @@ package body Cg_Expr_Attr is
                                  if FE.Bit_Size > 0 then
                                     Val := Integer_64 (FE.Bit_Offset + FE.Bit_Size - 1);
                                  else
+                                    declare
+                                       Comp_T  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Def));
+                                       Comp_TI : constant Type_Info := Get_Type_Info (Ctx, Comp_T);
+                                    begin
+                                       if Comp_TI.Kind = TK_Unconstrained_Array
+                                         or else (Comp_TI.Kind = TK_Constrained_Array and then Comp_TI.Is_Dynamic)
+                                       then
+                                          -- RM83 13.7.2(7): dynamic array component 'Last_Bit = First_Bit + Dynamic_Size - 1
+                                          declare
+                                             Obj_C : constant Expr_Val := Emit_LValue (Ctx, Pfx);
+                                             Sz_V  : constant Expr_Val :=
+                                               Emit_Dynamic_Array_Size_Attr (Ctx, Comp_TI, False, Obj_C, ET, "i64", 8);
+                                             LB64  : constant String := Next_Reg (Ctx.E, "dlb");
+                                          begin
+                                             Emit_Inst (Ctx.E, LB64 & " = sub.i64 " & To_String (Sz_V.Reg) & ", 1");
+                                             return Make_Attr_Scalar
+                                               (Emit_Checked_I64_Attr_Narrow (Ctx, LB64, ET, PT_Str), PT_Str, ET, Align);
+                                          end;
+                                       end if;
+                                    end;
                                     Val := Integer_64 (Max_Nat (1, FE.Field_Size) * 8 - 1);
                                  end if;
                               end if;
@@ -2172,9 +2301,10 @@ package body Cg_Expr_Attr is
                     and then Is_Fixed_Type (Pfx_TS_Check))
            or else AName = "MACHINE_OVERFLOWS"
            or else AName = "FORE"
+           or else AName = "SIZE"
            or else (not Is_Type_Prefix (Pfx)
                     and then (AName = "FIRST" or else AName = "LAST" or else AName = "LENGTH"
-                              or else AName = "SIZE" or else AName = "ADDRESS"));
+                              or else AName = "ADDRESS"));
       begin
          -- Static value already folded by semphase!
          -- Skip direct f64 decimal decoding for float binary attrs (LARGE/SMALL/SAFE_*/EPSILON)

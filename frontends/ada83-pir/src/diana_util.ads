@@ -67,6 +67,22 @@ package Diana_Util is
    function Type_Contains_Task_AST (Raw_T : TREE; Depth : Natural := 0) return Boolean;
 
    -- Scalar bit-width & PIR scalar type name
+   type Enum_Rep_Info is record
+      Rep_Type  : TREE := (0, 0, 0); -- DN_ENUMERATION carrying active non-identity SM_REP (CONST_VOID if none)
+      Has_Any   : Boolean := False;  -- True iff an explicit SM_REP clause exists on this type or an ancestor
+      Has_Own   : Boolean := False;  -- True iff this enum's own base type carries an explicit SM_REP clause
+      Non_Ident : Boolean := False;  -- True iff any literal has SM_REP /= SM_POS
+      Has_Neg   : Boolean := False;  -- True iff any literal has SM_REP < 0
+      Has_Range : Boolean := False;  -- True iff at least one literal fell in Lo_Pos .. Hi_Pos
+      Min_Rep   : Integer_64 := 0;
+      Max_Rep   : Integer_64 := 0;
+   end record;
+
+   function Query_Enum_Rep
+     (T      : TREE;
+      Lo_Pos : Integer_64 := Integer_64'First;
+      Hi_Pos : Integer_64 := Integer_64'Last) return Enum_Rep_Info;
+
    function Scalar_Bits (T : TREE) return Natural;
    function Pir_Scalar_Type (T : TREE) return String;
    function Fixed_Small (T : TREE) return IEEE_Float_64;
@@ -91,6 +107,10 @@ package Diana_Util is
    -- Check if a symbol belongs to a predefined RTL package (STANDARD, TEXT_IO, CALENDAR, etc.)
    function Enclosing_Package_Name (Id : TREE) return String;
    function Qualified_Ada_Name (Id : TREE) return String;
+   function Selected_Name_Chain
+     (N        : TREE;
+      Sep      : String := ".";
+      Sanitize : Boolean := False) return String;
    function Is_Library_Level (Id : TREE) return Boolean;
    function Is_Predefined_Standard_Pkg (Pkg_Id : TREE) return Boolean;
    function Is_Predefined_Top_Decl (Id : TREE) return Boolean;
@@ -100,21 +120,36 @@ package Diana_Util is
    -- Convert a DIANA string literal node's symbol text into raw characters (unquoting "")
    function Decode_Ada_String_Lit (Raw : String) return String;
 
-   -- Exact rational representation of a fixed-point type's base 'Small (Num / Den), when representable in i64
+   -- Exact rational representation of a fixed-point type's base 'Small (Num / Den)
+   procedure Fixed_Small_Rational_U64
+     (T   : TREE;
+      Ok  : out Boolean;
+      Num : out Unsigned_64;
+      Den : out Unsigned_64);
+
    procedure Fixed_Small_Rational
      (T   : TREE;
       Ok  : out Boolean;
       Num : out Integer_64;
       Den : out Integer_64);
 
+   -- Exact arbitrary-precision comparison of two static DN_REAL_VAL / DN_NUM_VAL trees
+   -- Cmp = -1 (A < B), 0 (A = B), +1 (A > B)
+   procedure Compare_Static_Real_Exact
+     (A   : TREE;
+      B   : TREE;
+      Cmp : out Integer;
+      Ok  : out Boolean);
+
    -- Exact rational fixed-point tick evaluation with asymmetric [-2^(Bits-1) .. 2^(Bits-1)-1] overflow check
    procedure Eval_Fixed_Ticks_Exact_Checked
-     (SV       : TREE;
-      Fixed_T       : TREE;
-      Val           : out Integer_64;
-      Ovf           : out Boolean;
-      Force_64      : Boolean := False;
-      Round_Outward : Boolean := False);
+     (SV                     : TREE;
+      Fixed_T                : TREE;
+      Val                    : out Integer_64;
+      Ovf                    : out Boolean;
+      Force_64               : Boolean := False;
+      Round_Outward          : Boolean := False;
+      Allow_Upper_Bound_Clamp : Boolean := False);
 
    -- Exact arbitrary-precision fixed-point 'Aft (LRM 3.5.10(8)): returns 0 if unavailable.
    function Fixed_Delta_Aft_Exact (Del_T : TREE) return Integer;

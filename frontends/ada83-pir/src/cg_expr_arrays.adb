@@ -157,7 +157,8 @@ package body Cg_Expr_Arrays is
    function Emit_Bit_Load_At
      (Ctx     : Context;
       Val     : Expr_Val;
-      Idx_I64 : String) return String
+      Idx_I64 : String;
+      Dst_Pir : String := "i8") return String
    is
       Bit_Idx : Unbounded_String := To_Unbounded_String (Idx_I64);
    begin
@@ -169,7 +170,7 @@ package body Cg_Expr_Arrays is
             Bit_Idx := To_Unbounded_String (Sum);
          end;
       end if;
-      return Emit_Bit_Load (Ctx, To_String (Val.Reg), To_String (Bit_Idx));
+      return Emit_Bit_Load_Typed (Ctx, To_String (Val.Reg), To_String (Bit_Idx), Dst_Pir);
    end Emit_Bit_Load_At;
 
    procedure Get_Array_Dim_Bounds
@@ -1106,6 +1107,20 @@ package body Cg_Expr_Arrays is
       return Res;
    end Emit_Bit_Load;
 
+   function Emit_Bit_Load_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Dst_Pir     : String) return String
+   is
+      B8 : constant String := Emit_Bit_Load (Ctx, Base_Ptr, Bit_Idx_I64);
+   begin
+      if Dst_Pir = "i8" or else Dst_Pir = "" then
+         return B8;
+      end if;
+      return Emit_Int_Convert (Ctx, B8, "i8", Dst_Pir, Is_Unsigned => True);
+   end Emit_Bit_Load_Typed;
+
    procedure Emit_Bit_Store
      (Ctx         : Context;
       Base_Ptr    : String;
@@ -1137,6 +1152,21 @@ package body Cg_Expr_Arrays is
       Emit_Inst (Ctx.E, New_V    & " = or.i8 " & Clrd & ", " & Set_B);
       Emit_Inst (Ctx.E, "store.i8 " & New_V & ", " & BP & ", align 1");
    end Emit_Bit_Store;
+
+   procedure Emit_Bit_Store_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Val_Reg     : String;
+      Val_Pir     : String)
+   is
+   begin
+      if Val_Pir = "i8" or else Val_Pir = "" then
+         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Val_Reg);
+      else
+         Emit_Bit_Store (Ctx, Base_Ptr, Bit_Idx_I64, Emit_Int_Convert (Ctx, Val_Reg, Val_Pir, "i8"));
+      end if;
+   end Emit_Bit_Store_Typed;
 
    function Emit_Packed_Byte_Size
      (Ctx            : Context;
@@ -1204,11 +1234,49 @@ package body Cg_Expr_Arrays is
       Use_Src_Off : constant String := A83_Strings.Sel_Str (Src_Bit_Off'Length > 0, Src_Bit_Off, "0");
    begin
       if Use_Dst_Off = "0" and then Use_Src_Off = "0" then
+         -- Copy whole bytes via memmove and read-modify-write any partial trailing byte
+         -- so sibling bitfields sharing the trailing byte are never clobbered (LRM 5.2, 13.4).
          declare
-            Byt : constant String := Emit_Packed_Byte_Size (Ctx, Count_I64);
+            Whole : constant String := Next_Reg (Ctx.E, "pbcw");
+            Rem_B : constant String := Next_Reg (Ctx.E, "pbcr");
+            Has_R : constant String := Next_Reg (Ctx.E, "pbch");
+            L_Rem : constant String := Next_Label (Ctx.E, "pbtr");
+            L_End : constant String := Next_Label (Ctx.E, "pbte");
          begin
-            Emit_Inst (Ctx.E, "memmove " & Dst_Ptr & ", " & Src_Ptr & ", " & Byt & ", align 1");
-            Emit_Packed_Tail_Mask (Ctx, Dst_Ptr, Count_I64);
+            Emit_Inst (Ctx.E, Whole & " = shr.i64 " & Count_I64 & ", 3");
+            Emit_Inst (Ctx.E, "memmove " & Dst_Ptr & ", " & Src_Ptr & ", " & Whole & ", align 1");
+            Emit_Inst (Ctx.E, Rem_B & " = and.i64 " & Count_I64 & ", 7");
+            Emit_Inst (Ctx.E, Has_R & " = cmp_ne.i64 " & Rem_B & ", 0");
+            Emit_Term (Ctx.E, "br " & Has_R & ", " & L_Rem & ", " & L_End);
+            Emit_Label (Ctx.E, L_Rem);
+            declare
+               DP    : constant String := Next_Reg (Ctx.E, "pbdp");
+               SP    : constant String := Next_Reg (Ctx.E, "pbsp");
+               Old_D : constant String := Next_Reg (Ctx.E, "pbod");
+               Src_B : constant String := Next_Reg (Ctx.E, "pbsb");
+               R8    : constant String := Next_Reg (Ctx.E, "pbr8");
+               Sh1   : constant String := Next_Reg (Ctx.E, "pbs1");
+               Msk   : constant String := Next_Reg (Ctx.E, "pbmk");
+               NMsk  : constant String := Next_Reg (Ctx.E, "pbnm");
+               Keep  : constant String := Next_Reg (Ctx.E, "pbkp");
+               Take  : constant String := Next_Reg (Ctx.E, "pbtk");
+               New_B : constant String := Next_Reg (Ctx.E, "pbnb");
+            begin
+               Emit_Inst (Ctx.E, DP    & " = ptr_add.i64 " & Dst_Ptr & ", " & Whole);
+               Emit_Inst (Ctx.E, SP    & " = ptr_add.i64 " & Src_Ptr & ", " & Whole);
+               Emit_Inst (Ctx.E, Old_D & " = load.i8 " & DP & ", align 1");
+               Emit_Inst (Ctx.E, Src_B & " = load.i8 " & SP & ", align 1");
+               Emit_Inst (Ctx.E, R8    & " = trunc.i8 " & Rem_B);
+               Emit_Inst (Ctx.E, Sh1   & " = shl.i8 1, " & R8);
+               Emit_Inst (Ctx.E, Msk   & " = sub.i8 " & Sh1 & ", 1 [wrap]");
+               Emit_Inst (Ctx.E, NMsk  & " = xor.i8 " & Msk & ", -1");
+               Emit_Inst (Ctx.E, Keep  & " = and.i8 " & Old_D & ", " & NMsk);
+               Emit_Inst (Ctx.E, Take  & " = and.i8 " & Src_B & ", " & Msk);
+               Emit_Inst (Ctx.E, New_B & " = or.i8 " & Keep & ", " & Take);
+               Emit_Inst (Ctx.E, "store.i8 " & New_B & ", " & DP & ", align 1");
+               Emit_Term (Ctx.E, "jmp " & L_End);
+            end;
+            Emit_Label (Ctx.E, L_End);
             return;
          end;
       end if;
@@ -1405,7 +1473,8 @@ package body Cg_Expr_Arrays is
       Lasts    : Str_Array_4;
       ND       : Natural;
       Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8)
+      Align    : Natural := 8;
+      Bit_Off  : String := "")
    is
       P0 : constant String := Next_Reg (Ctx.E, "adp0");
       Al : constant String := Img (Max_Nat (1, Min_Nat (8, Align)));
@@ -1423,15 +1492,25 @@ package body Cg_Expr_Arrays is
             Emit_Inst (Ctx.E, "store.i64 " & To_String (Lasts (D_Idx)) & ", " & LP & ", align " & Al);
          end;
       end loop;
+      if Desc_Ty = "@__ada_arr_desc" then
+         declare
+            BP  : constant String := Next_Reg (Ctx.E, "adbp");
+            B_V : constant String := A83_Strings.Sel_Str (Bit_Off'Length > 0, Bit_Off, "0");
+         begin
+            Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_arr_desc, " & Desc_Ptr & ", " & Img (2 * Max_Array_Dims + 1));
+            Emit_Inst (Ctx.E, "store.i64 " & B_V & ", " & BP & ", align " & Al);
+         end;
+      end if;
    end Emit_Store_Arr_Desc;
 
    procedure Emit_Unpack_Arr_Desc
-     (Ctx      : Context;
-      Desc_Ptr : String;
-      Des_T    : TREE;
-      Out_Val  : out Expr_Val;
-      Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8)
+     (Ctx          : Context;
+      Desc_Ptr     : String;
+      Des_T        : TREE;
+      Out_Val      : out Expr_Val;
+      Desc_Ty      : String := "@__ada_arr_desc";
+      Align        : Natural := 8;
+      Load_Bit_Off : Boolean := False)
    is
       DTI : constant Type_Info := Get_Type_Info (Ctx, Des_T);
       ETI : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
@@ -1469,6 +1548,16 @@ package body Cg_Expr_Arrays is
             Out_Val.Last_Regs (D_Idx)  := To_Unbounded_String (LV);
          end;
       end loop;
+      if Load_Bit_Off and then DTI.Is_Bit_Packed and then Desc_Ty = "@__ada_arr_desc" then
+         declare
+            BP : constant String := Next_Reg (Ctx.E, "adbp");
+            BV : constant String := Next_Reg (Ctx.E, "adbo");
+         begin
+            Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_arr_desc, " & Desc_Ptr & ", " & Img (2 * Max_Array_Dims + 1));
+            Emit_Inst (Ctx.E, BV & " = load.i64 " & BP & ", align " & Al);
+            Out_Val.Bit_Idx_Reg := To_Unbounded_String (BV);
+         end;
+      end if;
    end Emit_Unpack_Arr_Desc;
 
    function Is_Slice_Renaming_Expr
@@ -1570,5 +1659,69 @@ package body Cg_Expr_Arrays is
       end loop;
       return False;
    end Is_Slice_Renaming_Expr;
+
+   function Is_Bit_Elem_Renaming_Expr
+     (Ctx   : Context;
+      Ren_E : TREE;
+      ATy   : TREE) return Boolean
+   is
+      TI  : constant Type_Info := Get_Type_Info (Ctx, ATy);
+      Cur : TREE := Ren_E;
+   begin
+      if TI.Kind /= TK_Scalar then
+         return False;
+      end if;
+      for Step in 1 .. 16 loop
+         exit when Is_Void_Tree (Cur);
+         case KIND (Cur) is
+            when DN_PARENTHESIZED =>
+               Cur := D (AS_EXP, Cur);
+            when DN_INDEXED =>
+               declare
+                  Pfx_E : constant TREE := D (AS_NAME, Cur);
+                  Pfx_T : TREE := CONST_VOID;
+               begin
+                  if not Is_Void_Tree (Pfx_E) and then KIND (Pfx_E) in CLASS_EXP then
+                     Pfx_T := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Pfx_E));
+                     if not Is_Void_Tree (Pfx_T) and then Is_Access_Type (Pfx_T) then
+                        Pfx_T := Subst_Resolve_Type (Ctx, D (SM_DESIG_TYPE, Pfx_T));
+                     end if;
+                  end if;
+                  return not Is_Void_Tree (Pfx_T) and then Get_Type_Info (Ctx, Pfx_T).Is_Bit_Packed;
+               end;
+            when DN_SELECTED =>
+               declare
+                  Des : TREE := D (AS_DESIGNATOR, Cur);
+                  Def : TREE;
+               begin
+                  while not Is_Void_Tree (Des) and then KIND (Des) = DN_SELECTED loop
+                     Des := D (AS_DESIGNATOR, Des);
+                  end loop;
+                  Def := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Des)));
+                  if Is_Void_Tree (Def) or else KIND (Def) = DN_COMPONENT_ID or else KIND (Def) = DN_DISCRIMINANT_ID then
+                     return False;
+                  end if;
+                  Cur := Des;
+               end;
+            when DN_USED_OBJECT_ID | DN_USED_NAME_ID =>
+               declare
+                  Def : constant TREE := Canonical_Def (Subst_Tree (Ctx, Get_Name_Defn (Cur)));
+               begin
+                  if not Is_Void_Tree (Def)
+                    and then (KIND (Def) = DN_VARIABLE_ID or else KIND (Def) = DN_CONSTANT_ID)
+                    and then DB (SM_RENAMES_OBJ, Def)
+                    and then not Is_Void_Tree (D (SM_INIT_EXP, Def))
+                  then
+                     Cur := D (SM_INIT_EXP, Def);
+                  else
+                     return False;
+                  end if;
+               end;
+            when others =>
+               return False;
+         end case;
+      end loop;
+      return False;
+   end Is_Bit_Elem_Renaming_Expr;
 
 end Cg_Expr_Arrays;

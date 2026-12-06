@@ -1,5 +1,5 @@
 with USERPK; use USERPK;
-with DIANA; use DIANA;
+with DIANA, DIANAMAN; use DIANA, DIANAMAN;
 package CHKSTAT is
 
     function IS_STATIC_RANGE(A: TREE) return BOOLEAN;
@@ -17,6 +17,8 @@ package CHKSTAT is
 		; CHECK_BOUNDS:	BOOLEAN
 		; IS_UNIV:	BOOLEAN
 		; HAS_RANGE:	BOOLEAN
-		; LABEL:	STRING );
+		; LABEL:	STRING
+		; B_LO:		TREE := CONST_VOID
+		; B_HI:		TREE := CONST_VOID );
     -- function is_static_discriminant_constraint ... (not used)
 end CHKSTAT;

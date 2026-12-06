@@ -36,6 +36,19 @@ package Cg_Expr is
    -- Evaluate an lvalue (returns address pointer or slice descriptor for assignment/out param)
    function Emit_LValue (Ctx : Context; Node : TREE) return Expr_Val;
 
+   -- Convert a composite value (packed<->unpacked Boolean array, array sliding/checks, record rep change)
+   function Emit_Composite_Conversion
+     (Ctx : Context;
+      Src : Expr_Val;
+      ET  : TREE) return Expr_Val;
+
+   -- Resolve a bound Var_Info as either an lvalue (Load_Scalar=False) or rvalue (Load_Scalar=True)
+   function Emit_Var_Ref
+     (Ctx         : Context;
+      V           : Var_Info;
+      Def         : TREE;
+      Load_Scalar : Boolean) return Expr_Val;
+
    -- Emit scalar cast/widening/narrowing between PIR types (int, float, ptr)
    function Int_Bits_Of_Pir (Pir_Ty : String) return Natural;
 
@@ -120,11 +133,12 @@ package Cg_Expr is
 
    -- Emit runtime subtype range check on a scalar register against Ada_Type's bounds
    procedure Emit_Range_Check
-     (Ctx        : Context;
-      Val_Reg    : String;
-      Val_Pir_Ty : String;
-      Sub_Type   : TREE;
-      Tag        : String := "");
+     (Ctx         : Context;
+      Val_Reg     : String;
+      Val_Pir_Ty  : String;
+      Sub_Type    : TREE;
+      Tag         : String := "";
+      Force_Check : Boolean := False);
 
    -- Emit initialization of a composite aggregate or expression into Dst_Ptr
    procedure Emit_Init_Composite
@@ -236,11 +250,24 @@ package Cg_Expr is
       Base_Ptr    : String;
       Bit_Idx_I64 : String) return String;
 
+   function Emit_Bit_Load_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Dst_Pir     : String) return String;
+
    procedure Emit_Bit_Store
      (Ctx         : Context;
       Base_Ptr    : String;
       Bit_Idx_I64 : String;
       Val_I8      : String);
+
+   procedure Emit_Bit_Store_Typed
+     (Ctx         : Context;
+      Base_Ptr    : String;
+      Bit_Idx_I64 : String;
+      Val_Reg     : String;
+      Val_Pir     : String);
 
    function Emit_Packed_Byte_Size
      (Ctx            : Context;
@@ -310,7 +337,8 @@ package Cg_Expr is
       Rec_Ptr      : out Unbounded_String;
       FE           : out Field_Entry;
       Comp_T       : out TREE;
-      Base_Var_Def : out TREE);
+      Base_Var_Def : out TREE;
+      Rec_Type     : out TREE);
 
    -- Unified scalar writable target (DN_CONVERSION chains, bitfields, SM_REP enums, variant checks, pragma Shared)
    type Tree_Arr_8 is array (1 .. 8) of TREE;
@@ -405,15 +433,17 @@ package Cg_Expr is
       Lasts    : Str_Array_4;
       ND       : Natural;
       Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8);
+      Align    : Natural := 8;
+      Bit_Off  : String := "");
 
    procedure Emit_Unpack_Arr_Desc
-     (Ctx      : Context;
-      Desc_Ptr : String;
-      Des_T    : TREE;
-      Out_Val  : out Expr_Val;
-      Desc_Ty  : String := "@__ada_arr_desc";
-      Align    : Natural := 8);
+     (Ctx          : Context;
+      Desc_Ptr     : String;
+      Des_T        : TREE;
+      Out_Val      : out Expr_Val;
+      Desc_Ty      : String := "@__ada_arr_desc";
+      Align        : Natural := 8;
+      Load_Bit_Off : Boolean := False);
 
    -- Check exact i64 First/Last bounds equality across dims 1..NDims (raises Constraint_Error on mismatch)
    procedure Emit_Exact_Bounds_Check
@@ -524,11 +554,13 @@ package Cg_Expr is
    type Saved_Rng_Backup_Arr is array (1 .. Max_Array_Dims) of Saved_Rng_Backup;
 
    type Var_Saved_Overlay is record
-      Rng_Count : Natural := 0;
-      Rngs      : Saved_Rng_Backup_Arr;
-      Disc_Key  : Unsigned_32 := 0;
-      Had_Disc  : Boolean := False;
-      Orig_Disc : Saved_Disc_Info;
+      Rng_Count     : Natural := 0;
+      Rngs          : Saved_Rng_Backup_Arr;
+      Disc_Key      : Unsigned_32 := 0;
+      Had_Disc      : Boolean := False;
+      Orig_Disc     : Saved_Disc_Info;
+      Has_Comp_Key  : Boolean := False;
+      Prev_Comp_Key : Unsigned_32 := 0;
    end record;
 
    procedure Push_Var_Saved_Overlay

@@ -105,7 +105,16 @@ package body ATTWALK is
     function GET_FIXED_SMALL(CONSTRAINT: TREE) return TREE is
         SMALL: TREE := D(CD_IMPL_SMALL, CONSTRAINT);
         ACC: TREE;
+        BT: TREE;
     begin
+        if SMALL = CONST_VOID then
+            BT := GET_BASE_TYPE(CONSTRAINT);
+            if BT /= CONST_VOID and then BT /= CONSTRAINT and then KIND(BT) = DN_FIXED
+            and then D(CD_IMPL_SMALL, BT) /= CONST_VOID
+            and then D(SM_ACCURACY, CONSTRAINT) = D(SM_ACCURACY, BT) then
+                SMALL := D(CD_IMPL_SMALL, BT);
+            end if;
+        end if;
         if SMALL = CONST_VOID then
             ACC := D(SM_ACCURACY, CONSTRAINT);
             if ACC /= CONST_VOID and then KIND(ACC) = DN_REAL_VAL
@@ -480,9 +489,10 @@ package body ATTWALK is
             PREFIX := MAKE_USED_OP_FROM_STRING(PREFIX);
         end if;
 
-        -- if prefix is a [selected] name
+        -- if prefix is a [selected] name or operator symbol
         if KIND(PREFIX) = DN_SELECTED
-        or else KIND(PREFIX) in CLASS_USED_OBJECT then
+        or else KIND(PREFIX) in CLASS_USED_OBJECT
+        or else KIND(PREFIX) = DN_USED_OP then
 
             -- evaluate the name
             FIND_VISIBILITY(PREFIX, DEFSET);
@@ -490,6 +500,10 @@ package body ATTWALK is
 
             case KIND(ID) is
             when DN_VOID =>
+                if KIND(PREFIX) = DN_USED_OP then
+                    D(SM_DEFN, PREFIX, CONST_VOID);
+                    return;
+                end if;
                 PREFIX := RESOLVE_EXP(PREFIX, CONST_VOID);
             when CLASS_OBJECT_NAME =>
                 REQUIRE_UNIQUE_DEF(PREFIX,DEFSET);
@@ -506,7 +520,8 @@ package body ATTWALK is
                     if CONTAINS_UNCOMPLETED_PRIVATE(D(SM_TYPE_SPEC, ID))
                     and then (IN_DEFAULT_EXP
                               or else (ATTRIBUTE_ID /= CONST_VOID
-                                       and then DEFINED_ATTRIBUTES'VAL(DI(XD_POS, ATTRIBUTE_ID)) = SIZE))
+                                       and then (DEFINED_ATTRIBUTES'VAL(DI(XD_POS, ATTRIBUTE_ID)) = SIZE
+                                                 or else DEFINED_ATTRIBUTES'VAL(DI(XD_POS, ATTRIBUTE_ID)) = CONSTRAINED)))
                     then
                         ERROR(D(LX_SRCPOS, PREFIX),
                               "Premature use of uncompleted private type");
@@ -709,7 +724,7 @@ package body ATTWALK is
                                 ( BASE_PREFIX
                                 , BASE_PREFIX_ID
                                 , BASE_PREFIX_TYPE
-                                , EVAL_ATTRIBUTE_IDENTIFIER(PREFIX) );
+                                , ATTRIBUTE_ID );
                         if KIND(BASE_PREFIX_ID) in CLASS_TYPE_NAME then
                             PREFIX_ID := BASE_PREFIX_ID;
                             PREFIX_TYPE_OUT := GET_BASE_TYPE(BASE_PREFIX_TYPE);
@@ -741,7 +756,7 @@ package body ATTWALK is
                                 ( BASE_PREFIX
                                 , BASE_PREFIX_ID
                                 , BASE_PREFIX_TYPE
-                                , EVAL_ATTRIBUTE_IDENTIFIER(PREFIX) );
+                                , ATTRIBUTE_ID );
                         if KIND(BASE_PREFIX_ID) in CLASS_TYPE_NAME then
                             PREFIX_ID := CONST_VOID;
                             PREFIX_TYPE_OUT := CONST_VOID;
@@ -902,20 +917,10 @@ package body ATTWALK is
                         "Predefined SYSTEM not withed");
             end if;
             if PREFIX_ID = CONST_VOID then
-                -- P3-6.8 (LRM 13.7.2(2)): Reject non-entity/non-object expression prefixes (e.g. 123'Address, (A+B)'Address)
-                declare
-                    PN: TREE := D(AS_NAME, ATTRIBUTE_NODE);
-                begin
-                    if PN = CONST_VOID
-                    or else (KIND(PN) /= DN_USED_OBJECT_ID
-                             and then KIND(PN) /= DN_SELECTED
-                             and then KIND(PN) /= DN_INDEXED
-                             and then KIND(PN) /= DN_SLICE
-                             and then KIND(PN) /= DN_ALL)
-                    then
-                        PREFIX_ERROR := TRUE;
-                    end if;
-                end;
+                -- LRM 13.7.2(2): Reject non-object prefixes (literals, named numbers, function calls, expressions)
+                if not IS_OBJECT_NAME(D(AS_NAME, ATTRIBUTE_NODE)) then
+                    PREFIX_ERROR := TRUE;
+                end if;
             elsif KIND(PREFIX_ID) not in CLASS_UNIT_NAME'FIRST .. DN_ENTRY_ID
             and then KIND(PREFIX_ID) /= DN_LABEL_ID
             and then ( KIND(PREFIX_ID) /= DN_TYPE_ID
@@ -1000,8 +1005,7 @@ package body ATTWALK is
             if ( PREFIX_ID = CONST_VOID
                     and then HAS_DISCRIMINANTS(PREFIX_TYPE) )
             or else ( KIND(PREFIX_ID) in CLASS_TYPE_NAME
-                    --and then IS_NONLIMITED_TYPE(D(SM_TYPE_SPEC,PREFIX_ID))
-                    and then IS_PRIVATE_TYPE(D(SM_TYPE_SPEC,PREFIX_ID)) )
+                    and then KIND(GET_BASE_STRUCT(D(SM_TYPE_SPEC,PREFIX_ID))) in CLASS_PRIVATE_SPEC )
             then
                 null;
             else
@@ -1257,6 +1261,7 @@ package body ATTWALK is
             if KIND(D(AS_NAME,ATTRIBUTE_NODE)) = DN_SELECTED
             and then KIND(D(SM_DEFN,D(AS_DESIGNATOR,D(AS_NAME,ATTRIBUTE_NODE))))
                          in CLASS_COMP_NAME
+            and then IS_OBJECT_NAME(D(AS_NAME, ATTRIBUTE_NODE))
             then
                 null;
             else
@@ -1320,8 +1325,9 @@ package body ATTWALK is
                     ATTRIBUTE_VALUE := D(CD_IMPL_SIZE, PREFIX_SUBSTRUCT);
                 end if;
             elsif PREFIX_ID = CONST_VOID then
-                -- $$$$ check that it is an object
-                null;
+                if not IS_OBJECT_NAME(D(AS_NAME, ATTRIBUTE_NODE)) then
+                    PREFIX_ERROR := TRUE;
+                end if;
             else
                 PREFIX_ERROR := TRUE;
             end if;

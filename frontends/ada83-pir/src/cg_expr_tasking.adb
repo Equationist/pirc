@@ -64,23 +64,15 @@ package body Cg_Expr_Tasking is
                   end;
                end if;
                if Length (TI.Elab_Fallback) > 0 then
-                  declare
-                     FA : constant String := Next_Reg (Ctx.E, "tfa");
-                  begin
-                     Emit_Inst (Ctx.E, FA & " = addr " & To_String (TI.Elab_Fallback));
-                     return FA;
-                  end;
+                  return Emit_Sym_Addr (Ctx, To_String (TI.Elab_Fallback), TI.Elab_Is_Display, "tfa");
                end if;
                return "";
             else
                declare
                   FSym : constant String := To_String (TI.Elab_Flag);
-                  FA   : constant String := Next_Reg (Ctx.E, "tfa");
-                  SK   : constant String := A83_Strings.Sel_Str (TI.Elab_Is_Tls, "tls ", "global ");
                begin
-                  Add_Global_Decl (Ctx.E, FSym, "extern " & FSym & " = " & SK & "i8, align 1");
-                  Emit_Inst (Ctx.E, FA & " = addr " & FSym);
-                  return FA;
+                  Add_Global_Decl (Ctx.E, FSym, "extern " & FSym & " = global i8, align 1");
+                  return Emit_Sym_Addr (Ctx, FSym, TI.Elab_Is_Display, "tfa");
                end;
             end if;
          end Emit_Elab_Flag_Addr;

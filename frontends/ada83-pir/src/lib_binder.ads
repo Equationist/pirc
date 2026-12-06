@@ -8,6 +8,7 @@
 -- binder_main.pir elaboration generation.
 
 with USERPK; use USERPK;
+with Pir_Emit;
 
 package Lib_Binder is
 
@@ -45,5 +46,16 @@ package Lib_Binder is
       Skip_Checks   : Boolean;
       Success       : out Boolean;
       Main_Obj      : String := "");
+
+   -- Single-file (--main / -S / --emit-pir / --interp) elaboration ordering, cycle detection,
+   -- elab-flag globals, and @main wrapper emission sharing the binder's exact graph & rules (A83-08-06).
+   procedure Emit_Single_File_Main
+     (Comp_Node     : TREE;
+      Main_Unit     : String;
+      Main_Pir_Name : String;
+      Has_Tasks     : Boolean;
+      E             : in out Pir_Emit.Emitter;
+      Success       : out Boolean;
+      Lib_Dir       : String := "");
 
 end Lib_Binder;

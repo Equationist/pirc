@@ -43,37 +43,8 @@ procedure Diana2Pir is
       Allow_Eq    : Boolean := True;
       Allow_Empty : Boolean := False)
    is
-      Eq_Prefix : constant String := Opt_Name & "=";
-      Raw_Val   : Unbounded_String;
-      Err_Opt   : Unbounded_String;
    begin
-      if Arg = Opt_Name then
-         if I + 1 > A83_OS.Argument_Count then
-            A83_OS.Put_Err_Line ("diana2pir: missing value for " & Opt_Name);
-            Failed := True;
-            Matched := True;
-            return;
-         end if;
-         I := I + 1;
-         Raw_Val := To_Unbounded_String (A83_OS.Argument (I));
-         Err_Opt := To_Unbounded_String (Opt_Name);
-      elsif Allow_Eq and then Arg'Length >= Eq_Prefix'Length
-        and then Arg (Arg'First .. Arg'First + Eq_Prefix'Length - 1) = Eq_Prefix
-      then
-         Raw_Val := To_Unbounded_String (Arg (Arg'First + Eq_Prefix'Length .. Arg'Last));
-         Err_Opt := To_Unbounded_String (Eq_Prefix);
-      else
-         Matched := False;
-         return;
-      end if;
-      if not Allow_Empty and then Length (Raw_Val) = 0 then
-         A83_OS.Put_Err_Line ("diana2pir: empty value for " & To_String (Err_Opt));
-         Failed := True;
-         Matched := True;
-         return;
-      end if;
-      Out_Val := Raw_Val;
-      Matched := True;
+      A83_OS.Match_Opt ("diana2pir", Arg, I, Opt_Name, Out_Val, Matched, Failed, Allow_Eq, Allow_Empty);
    end Match_Opt;
 begin
    while I <= A83_OS.Argument_Count loop

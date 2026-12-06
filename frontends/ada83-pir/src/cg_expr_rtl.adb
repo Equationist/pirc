@@ -718,10 +718,25 @@ package body Cg_Expr_RTL is
                      Scan_Comps (CL);
                      if Comp_Count = 1 then
                         declare
-                           CT  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Only_CID));
-                           CTI : constant Type_Info := Get_Type_Info (Ctx, CT);
+                           CT          : constant TREE := Subst_Resolve_Type (Ctx, D (SM_OBJ_TYPE, Only_CID));
+                           CTI         : constant Type_Info := Get_Type_Info (Ctx, CT);
+                           CK          : constant Unsigned_32 := Lookup_Record_Field_Key (Ctx, Res_Type, Only_CID);
+                           Has_Rep_Off : Boolean := False;
                         begin
-                           if Is_Integer_Type (CT) and then Cg_Expr_Scalar.Scalar_Needs_Bit_Sign_Ext (Ctx, CT, CTI) then
+                           if Field_Maps.Contains (Ctx.Fields, CK) then
+                              declare
+                                 FE : constant Field_Entry := Field_Maps.Element (Ctx.Fields, CK);
+                              begin
+                                 if Cg_Expr_Scalar.Uses_Bitfield_Access (Ctx, FE, CT)
+                                   or else FE.Byte_Offset /= 0 or else FE.Bit_Offset /= 0
+                                 then
+                                    Has_Rep_Off := True;
+                                 end if;
+                              end;
+                           end if;
+                           if not Has_Rep_Off and then Is_Integer_Type (CT)
+                             and then Cg_Expr_Scalar.Scalar_Needs_Bit_Sign_Ext (Ctx, CT, CTI)
+                           then
                               declare
                                  FBits : constant Natural := CTI.Byte_Size * 8;
                                  Lv0   : constant String := Next_Reg (Ctx.E, "rslv");
@@ -925,7 +940,8 @@ package body Cg_Expr_RTL is
                if Res_Has_Rep then
                   declare
                      V64 : constant String := Cg_Expr_Scalar.Emit_Scalar_Bits_To_I64 (Ctx, Src, Src.Ada_Type, STI);
-                     Fin : constant String := Cg_Expr_Scalar.Emit_I64_To_Scalar_Bits (Ctx, V64, Res_Type, RTI);
+                     BW  : constant Natural := Max_Nat (1, Min_Nat (64, Min_Nat (STI.Byte_Size, RTI.Byte_Size) * 8));
+                     Fin : constant String := Cg_Expr_Scalar.Emit_I64_To_Scalar_Bits (Ctx, V64, Res_Type, RTI, Bit_Width => BW);
                   begin
                      Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (Fin);
                      Res.Pir_Type := RTI.Pir_Type; Res.Ada_Type := Res_Type; Res.Align := RTI.Align;
@@ -1335,10 +1351,11 @@ package body Cg_Expr_RTL is
                            Commit_Get_Result (Cv, To_String (Inst_TI.Pir_Type), Check_Data => False);
                         end;
                      elsif To_String (Inst_TI.Pir_Type) = "f32" then
+                        Emit_Inst_Range_Data_Check_RTL (Ctx, To_String (RV), "f64", Inst_T);
                         declare
                            F32_V : constant String := Emit_Scalar_Coerce (Ctx, To_String (RV), "f64", "f32");
                         begin
-                           Commit_Get_Result (F32_V, "f32");
+                           Commit_Get_Result (F32_V, "f32", Check_Data => False);
                         end;
                      else
                         Commit_Get_Result (To_String (RV), "f64");
@@ -1399,82 +1416,6 @@ package body Cg_Expr_RTL is
       DS                : constant TREE := D (SM_DECL_S, PUD);
       Common_Handled    : Boolean;
 
-      procedure Emit_Bio_Type_Extra_Dyn_Size
-        (T_In    : TREE;
-         Acc_Ptr : String;
-         Mult_R  : String;
-         Depth   : Natural := 0)
-      is
-         RT_X : constant TREE := Subst_Resolve_Type (Ctx, T_In);
-         TI_X : constant Type_Info := Get_Type_Info (Ctx, RT_X);
-      begin
-         if Is_Void_Tree (RT_X) or else Depth > 8 or else not Cg_Expr_Composite.Type_Has_Dyn_Arr (Ctx, RT_X) then
-            return;
-         end if;
-         if TI_X.Kind = TK_Constrained_Array and then TI_X.Is_Dynamic then
-            declare
-               ETI_X        : constant Type_Info := Get_Type_Info (Ctx, TI_X.Elem_Type);
-               ESz_X        : constant Natural := Elem_Storage_Size (ETI_X);
-               ND_X         : constant Natural := Max_Nat (1, Min_Nat (TI_X.NDims, Max_Array_Dims));
-               Fs, Ls       : Str_Array_4;
-               Tot_X, Byt_X : Unbounded_String;
-               Mul_B        : constant String := Next_Reg (Ctx.E, "btmb");
-               Cur_A        : constant String := Next_Reg (Ctx.E, "btca");
-               New_A        : constant String := Next_Reg (Ctx.E, "btna");
-            begin
-               for D_I in 1 .. ND_X loop
-                  Emit_Index_Bounds (Ctx, TI_X.Dims (D_I).Idx_Type, Fs (D_I), Ls (D_I));
-               end loop;
-               Emit_Array_Byte_Size_I64 (Ctx, Fs, Ls, ND_X, ESz_X, Tot_X, Byt_X, Is_Bit_Packed => TI_X.Is_Bit_Packed);
-               Emit_Inst (Ctx.E, Mul_B & " = mul.i64 " & To_String (Byt_X) & ", " & Mult_R);
-               Emit_Inst (Ctx.E, Cur_A & " = load.i64 " & Acc_Ptr & ", align 8");
-               Emit_Inst (Ctx.E, New_A & " = add.i64 " & Cur_A & ", " & Mul_B);
-               Emit_Inst (Ctx.E, "store.i64 " & New_A & ", " & Acc_Ptr & ", align 8");
-               if Cg_Expr_Composite.Type_Has_Dyn_Arr (Ctx, TI_X.Elem_Type) then
-                  declare
-                     Sub_M : constant String := Next_Reg (Ctx.E, "btsm");
-                  begin
-                     Emit_Inst (Ctx.E, Sub_M & " = mul.i64 " & To_String (Tot_X) & ", " & Mult_R);
-                     Emit_Bio_Type_Extra_Dyn_Size (TI_X.Elem_Type, Acc_Ptr, Sub_M, Depth + 1);
-                  end;
-               end if;
-            end;
-         elsif TI_X.Kind = TK_Constrained_Array then
-            declare
-               Tot_S : Integer_64;
-               St_Ok : Boolean;
-            begin
-               Cg_Expr_Arrays.Static_Array_Total_Elems (TI_X, Tot_S, St_Ok);
-               if St_Ok and then Tot_S > 0 then
-                  declare
-                     Sub_M : constant String := Next_Reg (Ctx.E, "btcm");
-                  begin
-                     Emit_Inst (Ctx.E, Sub_M & " = mul.i64 " & Mult_R & ", " & Img (Long_Integer (Tot_S)));
-                     Emit_Bio_Type_Extra_Dyn_Size (TI_X.Elem_Type, Acc_Ptr, Sub_M, Depth + 1);
-                  end;
-               end if;
-            end;
-         elsif TI_X.Kind = TK_Record then
-            declare
-               BT_X : constant TREE := Subst_Base_Type (Ctx, RT_X);
-               CL_X : TREE := CONST_VOID;
-
-               procedure On_Comp (Comp_Id : TREE; Var_Decl : TREE) is
-                  pragma Unreferenced (Var_Decl);
-               begin
-                  Emit_Bio_Type_Extra_Dyn_Size (D (SM_OBJ_TYPE, Comp_Id), Acc_Ptr, Mult_R, Depth + 1);
-               end On_Comp;
-
-               procedure Walk_Comps is new Diana_Util.For_Each_Comp_Decl (On_Comp);
-            begin
-               if not Is_Void_Tree (BT_X) and then KIND (BT_X) = DN_RECORD then
-                  CL_X := D (SM_COMP_LIST, BT_X);
-               end if;
-               Walk_Comps (CL_X);
-            end;
-         end if;
-      end Emit_Bio_Type_Extra_Dyn_Size;
-
       function Emit_Bio_Elem_Type_Size return String is
       begin
          if Dir_Fixed_Flat_Sz > 0 then
@@ -1484,13 +1425,11 @@ package body Cg_Expr_RTL is
             if Is_Dir and then not Is_Uncon_Arr and then Cg_Expr_Composite.Type_Has_Dyn_Arr (Ctx, Bio_Elem_T) then
                declare
                   AccP : constant String := Next_Reg (Ctx.E, "btfa");
-                  One1 : constant String := Next_Reg (Ctx.E, "btf1");
                   ResS : constant String := Next_Reg (Ctx.E, "btfr");
                begin
                   Emit_Entry_Alloca (Ctx.E, AccP & " = alloca i64, align 8");
                   Emit_Inst (Ctx.E, "store.i64 " & Img (Elem_Sz) & ", " & AccP & ", align 8");
-                  Emit_Inst (Ctx.E, One1 & " = const.i64 1");
-                  Emit_Bio_Type_Extra_Dyn_Size (Bio_Elem_T, AccP, One1);
+                  Cg_Expr_Composite.Emit_Bio_Flat_Dyn_Size (Ctx, "", Bio_Elem_T, AccP);
                   Emit_Inst (Ctx.E, ResS & " = load.i64 " & AccP & ", align 8");
                   return ResS;
                end;
@@ -1824,14 +1763,11 @@ package body Cg_Expr_RTL is
                        To_String (FLV.Reg) & ", " & To_String (Read_Ptr) & ", " & To_String (Sz64) & ", " & To_String (Fr64) & ", " & HasPos, "", Dummy);
                   end if;
                end;
-            elsif Is_Uncon_Arr and then Arr_NDims > 1 then
-               -- P3-6.18: Frame all NDims lengths for multi-D unconstrained arrays!
+            elsif Is_Uncon_Arr then
+               -- Frame exact per-dimension element lengths + byte size for all unconstrained arrays (1D & N-D)
                Emit_Call_Or_Invoke (Ctx, "@__ada_seq_read_framed_nd",
                  To_String (FLV.Reg) & ", " & To_String (Read_Ptr) & ", " & Img (Arr_NDims) & ", " & Emit_Bio_Pack_Dim_Lens (ItLV) & ", " & To_String (Sz64), "",
                     Dummy);
-            elsif Is_Uncon_Arr then
-               Emit_Call_Or_Invoke (Ctx, "@__ada_seq_read_framed",
-                 To_String (FLV.Reg) & ", " & To_String (Read_Ptr) & ", " & To_String (Sz64), "", Dummy);
             else
                Emit_Call_Or_Invoke (Ctx, "@__ada_seq_read",
                  To_String (FLV.Reg) & ", " & To_String (Read_Ptr) & ", " & To_String (Sz64), "", Dummy);
@@ -1946,12 +1882,9 @@ package body Cg_Expr_RTL is
                        To_String (FLV.Reg) & ", " & To_String (ItP) & ", " & Sz64 & ", " & To_String (To64) & ", " & HasPos, "", Dummy);
                   end if;
                end;
-            elsif Is_Uncon_Arr and then Arr_NDims > 1 then
+            elsif Is_Uncon_Arr then
                Emit_Call_Or_Invoke (Ctx, "@__ada_seq_write_framed_nd",
                  To_String (FLV.Reg) & ", " & To_String (ItP) & ", " & Img (Arr_NDims) & ", " & Emit_Bio_Pack_Dim_Lens (ItV) & ", " & Sz64, "", Dummy);
-            elsif Is_Uncon_Arr then
-               Emit_Call_Or_Invoke (Ctx, "@__ada_seq_write_framed",
-                 To_String (FLV.Reg) & ", " & To_String (ItP) & ", " & Sz64, "", Dummy);
             else
                Emit_Call_Or_Invoke (Ctx, "@__ada_seq_write",
                  To_String (FLV.Reg) & ", " & To_String (ItP) & ", " & Sz64, "", Dummy);

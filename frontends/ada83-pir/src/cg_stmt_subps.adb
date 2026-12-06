@@ -419,8 +419,8 @@ package body Cg_Stmt_Subps is
                   Saved_Sub : Tree_Maps.Map;
                begin
                   Tree_Maps.Copy_Map (Saved_Sub, Ctx.Generic_Subst);
-                  Collect_Scope_Owners (Ctx, D (SM_DECL_S, UK), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args, Inst_Tag);
-                  Collect_Scope_Owners (Ctx, ISp, Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args, Inst_Tag);
+                  Collect_Scope_Owners (Ctx, D (SM_DECL_S, UK), Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args, Sub_Tag);
+                  Collect_Scope_Owners (Ctx, ISp, Owner_Key, Temp_Owners, Local_Meta, In_Gen_Bdy, Include_Accept_Args, Sub_Tag);
                   -- P3-5.1 + LRM 9.4(3)(a): Bind generic formals BEFORE scanning generic body GB
                   -- so access-to-formal-limited-private task types are detected and tagged per instantiation!
                   Bind_Generic_Formals_Subst (Ctx, Gen_Id, UK, Types_Only => False);
@@ -641,11 +641,12 @@ package body Cg_Stmt_Subps is
       GA_Out   : out Unbounded_String)
    is
       GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
+      Loc  : constant String := Next_Reg (Ctx.E, "sp");
    begin
-      Add_Global_Decl (Ctx.E, GSym,
-        "export " & GSym & " = tls " & Pir_Type & " = zeroinit, align " & Img (Align));
-      Emit_Save_Stub_Global (Ctx, GSym, Pir_Type, Align, GA_Out, Guarded => False, Pfx => "sp");
+      Emit_Entry_Alloca (Ctx.E, Loc & " = alloca " & Pir_Type & ", align " & Img (Align));
+      Emit_Display_Push_Slot (Ctx, GSym, Loc, "sp");
       GSym_Out := To_Unbounded_String (GSym);
+      GA_Out   := To_Unbounded_String (Loc);
    end Emit_Stub_Display_Global;
 
    -- =========================================================================
@@ -783,24 +784,19 @@ package body Cg_Stmt_Subps is
                   FA := To_Unbounded_String (PtrR);
                end;
             else
-               declare
-                  GA : constant String := Next_Reg (Ctx.E, "sfa");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & To_String (SI.Elab_Flag));
-                  FA := To_Unbounded_String (GA);
-               end;
+               FA := To_Unbounded_String (Emit_Sym_Addr (Ctx, To_String (SI.Elab_Flag), SI.Elab_Is_Display, "sfa"));
             end if;
             Emit_Check_Elab_Flag_Ptr (Ctx, To_String (FA), "spe");
          end;
       elsif Ctx.Enable_Checks and then Extern_Elab_Flag'Length > 0 then
          declare
-            GA : constant String := Next_Reg (Ctx.E, "sfa");
-            SK : constant String := Global_Storage_Kind (Ctx, Subp_Id);
+            Is_Disp : constant Boolean := not Is_Library_Level (Subp_Id);
+            GA      : Unbounded_String;
          begin
             Add_Global_Decl (Ctx.E, Extern_Elab_Flag,
-              "extern " & Extern_Elab_Flag & " = " & SK & "i8, align 1");
-            Emit_Inst (Ctx.E, GA & " = addr " & Extern_Elab_Flag);
-            Emit_Check_Elab_Flag_Ptr (Ctx, GA, "spe");
+              "extern " & Extern_Elab_Flag & " = global i8, align 1");
+            GA := To_Unbounded_String (Emit_Sym_Addr (Ctx, Extern_Elab_Flag, Is_Disp, "sfa"));
+            Emit_Check_Elab_Flag_Ptr (Ctx, To_String (GA), "spe");
          end;
       end if;
    end Emit_Subp_Elab_Check;
@@ -817,11 +813,11 @@ package body Cg_Stmt_Subps is
       if Subp_Has_Stubs and then SI.Has_Frame then
          declare
             SL_Sym : constant String := "@ada_sl__" & Qualified_Ada_Name (Subp_Id);
-            SGA    : Unbounded_String;
+            SLoc   : constant String := Next_Reg (Ctx.E, "sll");
          begin
-            Add_Global_Decl (Ctx.E, SL_Sym, SL_Sym & " = tls ptr = zeroinit, align 8");
-            Emit_Save_Stub_Global (Ctx, SL_Sym, "ptr", 8, SGA, Guarded => False, Pfx => "sl");
-            Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Frame_Reg) & ", " & To_String (SGA) & ", align 8");
+            Emit_Entry_Alloca (Ctx.E, SLoc & " = alloca ptr, align 8");
+            Emit_Display_Push_Slot (Ctx, SL_Sym, SLoc, "sl");
+            Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Frame_Reg) & ", " & SLoc & ", align 8");
          end;
       end if;
 
@@ -879,15 +875,13 @@ package body Cg_Stmt_Subps is
                               -- Export array descriptor display so separate subunits can access parent unconstrained array params
                               declare
                                  GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
-                                 GA   : Unbounded_String;
+                                 Slot : constant String := Next_Reg (Ctx.E, "spd");
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym,
-                                   "export " & GSym & " = tls @__ada_arr_desc = zeroinit, align 8");
-                                 Emit_Save_Stub_Global (Ctx, GSym, "@__ada_arr_desc", 8, GA, Guarded => False, Byte_Size => Arr_Desc_Size, Pfx => "spd");
-                                 Emit_Store_Arr_Desc (Ctx, To_String (GA), PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, ND);
-                                 VInfo.Has_Desc    := True;
-                                 VInfo.Desc_Global := To_Unbounded_String (GSym);
-                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, To_String (GA));
+                                 Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align 8");
+                                 Emit_Display_Push_Slot (Ctx, GSym, Slot, "spd");
+                                 Emit_Store_Arr_Desc (Ctx, Slot, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, ND);
+                                 VInfo.Has_Desc := True;
+                                 Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Slot);
                               end;
                            else
                               Maybe_Spill_Arr_Desc_To_Frame
@@ -912,11 +906,11 @@ package body Cg_Stmt_Subps is
                               if Length (VInfo.Constrained_Reg) > 0 then
                                  declare
                                     CSym : constant String := "@ada_con__" & Qualified_Ada_Name (Can_P);
-                                    CGA  : Unbounded_String;
+                                    CLoc : constant String := Next_Reg (Ctx.E, "scl");
                                  begin
-                                    Add_Global_Decl (Ctx.E, CSym, "export " & CSym & " = tls i8 = zeroinit, align 1");
-                                    Emit_Save_Stub_Global (Ctx, CSym, "i8", 1, CGA, Guarded => False, Pfx => "sc");
-                                    Emit_Inst (Ctx.E, "store.i8 " & To_String (VInfo.Constrained_Reg) & ", " & To_String (CGA) & ", align 1");
+                                    Emit_Entry_Alloca (Ctx.E, CLoc & " = alloca i8, align 1");
+                                    Emit_Display_Push_Slot (Ctx, CSym, CLoc, "sc");
+                                    Emit_Inst (Ctx.E, "store.i8 " & To_String (VInfo.Constrained_Reg) & ", " & CLoc & ", align 1");
                                  end;
                               end if;
                            end;
@@ -935,8 +929,8 @@ package body Cg_Stmt_Subps is
                                  GSym_U : Unbounded_String;
                               begin
                                  Emit_Stub_Display_Global (Ctx, Can_P, To_String (TI.Pir_Type), TI.Align, GSym_U, Loc_Ptr);
-                                 VInfo.Kind     := VK_Global;
-                                 VInfo.Pir_Name := GSym_U;
+                                 VInfo.Kind     := VK_Local_Alloca;
+                                 VInfo.Pir_Name := Loc_Ptr;
                               end;
                            else
                               declare
@@ -987,15 +981,15 @@ package body Cg_Stmt_Subps is
                                     Emit_Stub_Display_Global (Ctx, Can_P, To_String (TI.Pir_Type), TI.Align, GSym_U, GA_U);
                                     Emit_Inst (Ctx.E, "store." & To_String (TI.Pir_Type) & " " & Enc_P & ", " & To_String (GA_U) & ", align " & Img (TI.Align));
                                     Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, To_String (GA_U));
-                                    VInfo.Kind     := VK_Global;
-                                    VInfo.Pir_Name := GSym_U;
+                                    VInfo.Kind     := VK_Local_Alloca;
+                                    VInfo.Pir_Name := GA_U;
                                  end;
                               else
                                  VInfo.Kind     := VK_Param_Val;
                                  VInfo.Pir_Name := PN_Eff_U;
                                  Maybe_Spill_Scalar_To_Frame
                                    (Ctx, VInfo.Captured_Slot, PN_Eff, To_String (TI.Pir_Type),
-                                    TI.Align, PT, VInfo, Encode => True, Pfx => "pspl");
+                                    TI.Align, PT, VInfo, Pfx => "pspl");
                               end if;
                            end;
                         end;
@@ -1200,13 +1194,15 @@ package body Cg_Stmt_Subps is
             Ctx.Cur_SL_Reg := To_Unbounded_String ("%__sl");
          elsif Length (SI.SL_Display_Global) > 0 then
             declare
-               SGA : constant String := Next_Reg (Ctx.E, "slda");
-               SGV : constant String := Next_Reg (Ctx.E, "sldv");
+               SL_Sym : constant String := To_String (SI.SL_Display_Global);
+               SGA    : constant String := Next_Reg (Ctx.E, "slda");
+               SGL    : constant String := Next_Reg (Ctx.E, "sldl");
+               SGV    : constant String := Next_Reg (Ctx.E, "sldv");
             begin
-               Add_Global_Decl (Ctx.E, To_String (SI.SL_Display_Global),
-                 To_String (SI.SL_Display_Global) & " = tls ptr = zeroinit, align 8");
-               Emit_Entry_Alloca (Ctx.E, SGA & " = addr " & To_String (SI.SL_Display_Global));
-               Emit_Entry_Alloca (Ctx.E, SGV & " = load.ptr " & SGA & ", align 8");
+               Add_Global_Decl (Ctx.E, SL_Sym, "extern " & SL_Sym & " = global i8, align 1");
+               Emit_Entry_Alloca (Ctx.E, SGA & " = addr " & SL_Sym);
+               Emit_Entry_Alloca (Ctx.E, SGL & " = call @__ada_display_lookup(" & SGA & ")");
+               Emit_Entry_Alloca (Ctx.E, SGV & " = load.ptr " & SGL & ", align 8");
                Ctx.Cur_SL_Reg := To_Unbounded_String (SGV);
             end;
          else
@@ -1248,6 +1244,10 @@ package body Cg_Stmt_Subps is
             end;
          end if;
 
+         if Subp_Has_Stubs then
+            Emit_Call_Or_Invoke (Ctx, "@__ada_display_get", "", "ptr", Ctx.Saved_Display_Reg, Nounwind => True);
+         end if;
+
          Bind_Subp_Formal_Params (Ctx, Subp_Id, Subp_Key, Spec_Node, SI, Subp_Has_Stubs);
 
          -- Mark Secondary Stack at subprogram entry if it uses SS and does not return on SS
@@ -1262,7 +1262,7 @@ package body Cg_Stmt_Subps is
             end if;
 
             -- P6-W7.5: Also install unwind landing pad when Subp_SS_Mark or external stubs are active!
-            Need_Stub_Unwind := not Copy_Out_Vecs.Is_Empty (Ctx.Stub_Restores)
+            Need_Stub_Unwind := Length (Ctx.Saved_Display_Reg) > 0
               or else Subp_Has_Stubs
               or else Length (Subp_SS_Mark) > 0;
             if Need_Stub_Unwind then
@@ -1367,442 +1367,24 @@ package body Cg_Stmt_Subps is
    end Package_Has_Compiled_Body;
 
    procedure Emit_Main_Wrapper
-     (Ctx            : Context;
-      Entry_Sym      : String;
-      Comp_Node      : TREE;
-      In_Unit_Bodies : String := "|")
+     (Ctx       : Context;
+      Main_Unit : String;
+      Entry_Sym : String;
+      Comp_Node : TREE)
    is
-      Saved : Pir_Emit.Func_Buffer;
-      type Elab_Node is record
-         Name      : Unbounded_String; -- UPPERCASE unit name
-         Is_Body   : Boolean := False;
-         Emit_Call : Boolean := True;
-      end record;
-      package Elab_Node_Vecs is new A83_Vectors (Positive, Elab_Node);
-      type Edge_Pair is record
-         U : Positive;
-         V : Positive; -- V must elaborate BEFORE U
-      end record;
-      package Edge_Vecs is new A83_Vectors (Natural, Edge_Pair);
-      Nodes          : Elab_Node_Vecs.Vector;
-      Edges          : Edge_Vecs.Vector;
-      Visited_CUs    : U32_Sets.Set;
-      Lib_D          : constant String := To_String (Ctx.Lib_Dir);
-      L1             : SEQ_TYPE := LIST (D (AS_COMPLTN_UNIT_S, Comp_Node));
-      CU             : TREE;
-      Has_Elab_Calls : Boolean := False;
-
-      function Has_Edge (U, V : Positive) return Boolean is
-      begin
-         for I in 0 .. Edge_Vecs.Length (Edges) - 1 loop
-            declare
-               E : constant Edge_Pair := Edge_Vecs.Element (Edges, I);
-            begin
-               if E.U = U and then E.V = V then return True; end if;
-            end;
-         end loop;
-         return False;
-      end Has_Edge;
-
-      procedure Add_Edge (U, V : Positive; Allow_Self : Boolean := False) is
-      begin
-         if (Allow_Self or else U /= V) and then not Has_Edge (U, V) then
-            Edge_Vecs.Append (Edges, (U => U, V => V));
-         end if;
-      end Add_Edge;
-
-      function Can_Reach (From_Idx, To_Idx : Positive) return Boolean is
-         N_C : constant Natural := Natural (Elab_Node_Vecs.Length (Nodes));
-         Vis : array (1 .. Max_Int (1, N_C)) of Boolean := (others => False);
-         function DFS (Cur : Positive) return Boolean is
-         begin
-            if Cur = To_Idx then
-               return True;
-            end if;
-            Vis (Cur) := True;
-            for I in 0 .. Edge_Vecs.Length (Edges) - 1 loop
-               declare
-                  E : constant Edge_Pair := Edge_Vecs.Element (Edges, I);
-               begin
-                  if E.U = Cur and then not Vis (E.V) then
-                     if DFS (E.V) then
-                        return True;
-                     end if;
-                  end if;
-               end;
-            end loop;
-            return False;
-         end DFS;
-      begin
-         if From_Idx = To_Idx then
-            return True;
-         end if;
-         return DFS (From_Idx);
-      end Can_Reach;
-
-      function Is_RTL_Pkg (PN : String) return Boolean is
-      begin
-         return Lib_Binder.Is_Predefined_Unit
-           (A83_Strings.To_Lower (PN));
-      end Is_RTL_Pkg;
-
-      function Is_Support_Pkg (PN : String) return Boolean is
-      begin
-         return PN = "REPORT" or else PN = "FCNDECL" or else PN = "SPPRT13";
-      end Is_Support_Pkg;
-
-      function Find_Or_Add (PN : String; Is_Bdy : Boolean; Emit_Call : Boolean := True) return Natural is
-      begin
-         for I in 1 .. Natural (Elab_Node_Vecs.Length (Nodes)) loop
-            if Elab_Node_Vecs.Element (Nodes, I).Is_Body = Is_Bdy and then To_String (Elab_Node_Vecs.Element (Nodes, I).Name) = PN then
-               if Emit_Call and then not Elab_Node_Vecs.Element (Nodes, I).Emit_Call then
-                  declare
-                     N_Rec : Elab_Node := Elab_Node_Vecs.Element (Nodes, I);
-                  begin
-                     N_Rec.Emit_Call := True;
-                     Elab_Node_Vecs.Replace_Element (Nodes, I, N_Rec);
-                  end;
-               end if;
-               return I;
-            end if;
-         end loop;
-         Elab_Node_Vecs.Append (Nodes, (Name => To_Unbounded_String (PN), Is_Body => Is_Bdy, Emit_Call => Emit_Call));
-         return Natural (Elab_Node_Vecs.Length (Nodes));
-      end Find_Or_Add;
-
-      function Find_Node (PN : String; Is_Bdy : Boolean) return Natural is
-      begin
-         for I in 1 .. Natural (Elab_Node_Vecs.Length (Nodes)) loop
-            if Elab_Node_Vecs.Element (Nodes, I).Is_Body = Is_Bdy and then To_String (Elab_Node_Vecs.Element (Nodes, I).Name) = PN then
-               return I;
-            end if;
-         end loop;
-         return 0;
-      end Find_Node;
-
-      function Root_Parent_Name (N : TREE) return String is
-         Cur : TREE := N;
-      begin
-         for Step in 1 .. 16 loop
-            exit when Is_Void_Tree (Cur);
-            if KIND (Cur) = DN_SELECTED then
-               Cur := D (AS_NAME, Cur);
-            else
-               return A83_Strings.To_Upper (Sym_Name (Cur));
-            end if;
-         end loop;
-         return "";
-      end Root_Parent_Name;
-
-      procedure Register_Pkg (PN : String; Emit_Call : Boolean := True; Has_Body_Node : Boolean := False) is
-         SI, BI  : Natural;
-         Has_Bdy : Boolean;
-      begin
-         if PN'Length = 0 or else Is_RTL_Pkg (PN) then
-            return;
-         end if;
-         SI := Find_Or_Add (PN, False, Emit_Call => Emit_Call);
-         Has_Bdy := Emit_Call and then Package_Has_Compiled_Body (PN, In_Unit_Bodies, Lib_D);
-         if Has_Bdy or else Has_Body_Node then
-            BI := Find_Or_Add (PN, True, Emit_Call => Has_Bdy);
-            if SI > 0 and then BI > 0 then
-               Add_Edge (BI, SI);
-            end if;
-         end if;
-      end Register_Pkg;
-
-      procedure Register_Decl_Unit (AD : TREE) is
-      begin
-         if Is_Void_Tree (AD) then
-            return;
-         end if;
-         if (KIND (AD) = DN_PACKAGE_DECL or else KIND (AD) = DN_GENERIC_DECL) then
-            Register_Pkg (A83_Strings.To_Upper (Sym_Name (D (AS_SOURCE_NAME, AD))), Emit_Call => True);
-         elsif KIND (AD) = DN_SUBPROG_ENTRY_DECL then
-            declare
-               Is_Inst : constant Boolean :=
-                 not Is_Void_Tree (D (AS_UNIT_KIND, AD)) and then KIND (D (AS_UNIT_KIND, AD)) = DN_INSTANTIATION;
-            begin
-               Register_Pkg (A83_Strings.To_Upper (Sym_Name (D (AS_SOURCE_NAME, AD))), Emit_Call => Is_Inst);
-            end;
-         elsif KIND (AD) = DN_SUBPROGRAM_BODY then
-            declare
-               SID : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, AD));
-            begin
-               Register_Pkg (A83_Strings.To_Upper (Sym_Name (SID)),
-                 Emit_Call => (KIND (SID) = DN_GENERIC_ID), Has_Body_Node => True);
-            end;
-         end if;
-      end Register_Decl_Unit;
-
-      procedure Add_Context_Edges (CU : TREE; U_Idx : Natural);
-
-      procedure Add_Decl_Context_Edges (CU, AD : TREE; Allow_Subunit : Boolean := False) is
-      begin
-         if Is_Void_Tree (AD) then
-            return;
-         end if;
-         if (KIND (AD) = DN_PACKAGE_DECL or else KIND (AD) = DN_GENERIC_DECL or else KIND (AD) = DN_SUBPROG_ENTRY_DECL) then
-            Add_Context_Edges (CU, Find_Node (A83_Strings.To_Upper (Sym_Name (D (AS_SOURCE_NAME, AD))), False));
-         elsif (KIND (AD) = DN_PACKAGE_BODY or else KIND (AD) = DN_SUBPROGRAM_BODY) then
-            Add_Context_Edges (CU, Find_Node (A83_Strings.To_Upper (Sym_Name (Canonical_Def (D (AS_SOURCE_NAME, AD)))), True));
-         elsif Allow_Subunit and then KIND (AD) = DN_SUBUNIT then
-            declare
-               BI : constant Natural := Find_Node (Root_Parent_Name (D (AS_NAME, AD)), True);
-            begin
-               if BI > 0 then
-                  Add_Context_Edges (CU, BI);
-               end if;
-            end;
-         end if;
-      end Add_Decl_Context_Edges;
-
-      procedure Collect_Withs_From_CU (CU : TREE) is
-         WL : SEQ_TYPE := LIST (CU);
-         TW : TREE;
-      begin
-         while not IS_EMPTY (WL) loop
-            POP (WL, TW);
-            declare
-               WCU : constant TREE := D (TW_COMP_UNIT, TW);
-            begin
-               if not Is_Void_Tree (WCU) then
-                  Register_Decl_Unit (D (AS_ALL_DECL, WCU));
-               end if;
-            end;
-         end loop;
-      end Collect_Withs_From_CU;
-
-      procedure Add_Context_Edges (CU : TREE; U_Idx : Natural) is
-         Pending_Elabs : Str_Vecs.Vector;
-         procedure Scan_List (Seq_Node : TREE) is
-            CL : SEQ_TYPE;
-            CE : TREE;
-         begin
-            if Is_Void_Tree (Seq_Node) then
-               return;
-            end if;
-            CL := LIST (Seq_Node);
-            while not IS_EMPTY (CL) loop
-               POP (CL, CE);
-               if KIND (CE) = DN_WITH then
-                  -- M13: LRM 10.5(9) / 2.8(8): any pragma Elaborate before a later with/use is ignored
-                  Str_Vecs.Clear (Pending_Elabs);
-                  declare
-                     NL : SEQ_TYPE := LIST (D (AS_NAME_S, CE));
-                     NM : TREE;
-                  begin
-                     while not IS_EMPTY (NL) loop
-                        POP (NL, NM);
-                        declare
-                           WN : constant String := A83_Strings.To_Upper (Sym_Name (NM));
-                           VI : constant Natural := Find_Node (WN, False);
-                        begin
-                           if VI > 0 and then VI /= U_Idx then
-                              Add_Edge (U_Idx, VI);
-                           end if;
-                        end;
-                     end loop;
-                  end;
-                  Scan_List (D (AS_USE_PRAGMA_S, CE));
-               elsif KIND (CE) = DN_USE then
-                  Str_Vecs.Clear (Pending_Elabs);
-               elsif KIND (CE) = DN_PRAGMA then
-                  declare
-                     PN_Str : constant String := A83_Strings.To_Upper (Sym_Name (D (AS_USED_NAME_ID, CE)));
-                  begin
-                     if PN_Str = "ELABORATE"
-                       and then not Is_Void_Tree (D (AS_USED_NAME_ID, CE))
-                       and then not Is_Void_Tree (D (SM_DEFN, D (AS_USED_NAME_ID, CE)))
-                       and then not Is_Void_Tree (D (AS_GENERAL_ASSOC_S, CE))
-                     then
-                        declare
-                           AL : SEQ_TYPE := LIST (D (AS_GENERAL_ASSOC_S, CE));
-                           AI : TREE;
-                        begin
-                           while not IS_EMPTY (AL) loop
-                              POP (AL, AI);
-                              declare
-                                 Exp : TREE := AI;
-                              begin
-                                 if KIND (AI) = DN_ASSOC then
-                                    Exp := D (AS_EXP, AI);
-                                 end if;
-                                 declare
-                                    EN : constant String := A83_Strings.To_Upper (Sym_Name (Exp));
-                                 begin
-                                    if EN'Length > 0 then
-                                       Str_Vecs.Append (Pending_Elabs, To_Unbounded_String (EN));
-                                    end if;
-                                 end;
-                              end;
-                           end loop;
-                        end;
-                     end if;
-                  end;
-               end if;
-            end loop;
-         end Scan_List;
-      begin
-         if U_Idx = 0 then
-            return;
-         end if;
-         Scan_List (D (AS_CONTEXT_ELEM_S, CU));
-         for I in 0 .. Str_Vecs.Length (Pending_Elabs) - 1 loop
-            declare
-               EN : constant String := To_String (Str_Vecs.Element (Pending_Elabs, I));
-               VS : constant Natural := Find_Node (EN, False);
-               VB : constant Natural := Find_Node (EN, True);
-            begin
-               if VS > 0 then Add_Edge (U_Idx, VS, Allow_Self => True); end if;
-               if VB > 0 then Add_Edge (U_Idx, VB, Allow_Self => True); end if;
-            end;
-         end loop;
-      end Add_Context_Edges;
-
-      procedure Add_Ext_With_Edges (CU : TREE) is
-         WL : SEQ_TYPE := LIST (CU);
-         TW : TREE;
-      begin
-         while not IS_EMPTY (WL) loop
-            POP (WL, TW);
-            declare
-               WCU : constant TREE := D (TW_COMP_UNIT, TW);
-               WAD : TREE := CONST_VOID;
-            begin
-               if not Is_Void_Tree (WCU) then
-                  WAD := D (AS_ALL_DECL, WCU);
-               end if;
-               if not Is_Void_Tree (WCU) and then not Is_Void_Tree (WAD)
-                 and then not U32_Sets.Contains (Visited_CUs, Tree_Key (WCU))
-               then
-                  U32_Sets.Include (Visited_CUs, Tree_Key (WCU));
-                  Add_Decl_Context_Edges (WCU, WAD, Allow_Subunit => False);
-               end if;
-            end;
-         end loop;
-      end Add_Ext_With_Edges;
+      OK : Boolean := False;
    begin
-      Begin_Func (Ctx.E, Saved, "export func @main() -> i32 cc ""c""");
-
-      -- Pass 1: discover all non-RTL library units across ALL CUs (specs, bodies, subprograms, subunits, and their WITHs)
-      while not IS_EMPTY (L1) loop
-         POP (L1, CU);
-         Collect_Withs_From_CU (CU);
-         Register_Decl_Unit (D (AS_ALL_DECL, CU));
-      end loop;
-
-      -- Pass 2: add WITH and PRAGMA ELABORATE edges from every CU (in-file and external WITHed CUs)
-      L1 := LIST (D (AS_COMPLTN_UNIT_S, Comp_Node));
-      while not IS_EMPTY (L1) loop
-         POP (L1, CU);
-         Add_Ext_With_Edges (CU);
-         Add_Decl_Context_Edges (CU, D (AS_ALL_DECL, CU), Allow_Subunit => True);
-      end loop;
-
-      -- Support packages (REPORT, FCNDECL, SPPRT13) elaborate before user packages when unconstrained (transitively!)
-      declare
-         N_Count : constant Natural := Natural (Elab_Node_Vecs.Length (Nodes));
-      begin
-         for U in 1 .. N_Count loop
-            if not Is_Support_Pkg (To_String (Elab_Node_Vecs.Element (Nodes, U).Name)) then
-               for V in 1 .. N_Count loop
-                  if Is_Support_Pkg (To_String (Elab_Node_Vecs.Element (Nodes, V).Name)) and then not Can_Reach (V, U) then
-                     Add_Edge (U, V);
-                  end if;
-               end loop;
-            end if;
-         end loop;
-
-         -- Topological sort (Kahn's: support first, specs before bodies, original order)
-         declare
-            Done    : array (1 .. N_Count) of Boolean := (others => False);
-            Emitted : Natural := 0;
-            Step_No : Natural := 0;
-         begin
-            while Emitted < N_Count loop
-               declare
-                  Pick : Natural := 0;
-                  function Node_Prio (I : Natural) return Natural is
-                     PN : constant String := To_String (Elab_Node_Vecs.Element (Nodes, I).Name);
-                     R  : Natural := 20;
-                  begin
-                     if PN = "REPORT" then
-                        R := 0;
-                     elsif Is_Support_Pkg (PN) then
-                        R := 10;
-                     end if;
-                     if Elab_Node_Vecs.Element (Nodes, I).Is_Body then R := R + 5; end if;
-                     return R;
-                  end Node_Prio;
-               begin
-                  for I in 1 .. N_Count loop
-                     if not Done (I) then
-                        declare
-                           Ready : Boolean := True;
-                        begin
-                           for J in 0 .. Edge_Vecs.Length (Edges) - 1 loop
-                              declare
-                                 E : constant Edge_Pair := Edge_Vecs.Element (Edges, J);
-                              begin
-                                 if E.U = I and then not Done (E.V) then
-                                    Ready := False;
-                                    exit;
-                                 end if;
-                              end;
-                           end loop;
-                           if Ready then
-                              if Pick = 0 or else Node_Prio (I) < Node_Prio (Pick) then
-                                 Pick := I;
-                              end if;
-                           end if;
-                        end;
-                     end if;
-                  end loop;
-                  if Pick = 0 then
-                     -- P3-5.15: Reject circular elaboration dependencies (LRM 10.5(2, 11))!
-                     A83_OS.Put_Err_Line ( "elaboration error: circular elaboration dependency detected");
-                     raise Elab_Cycle_Error;
-                  end if;
-                  Done (Pick) := True;
-                  Emitted := Emitted + 1;
-                  if Elab_Node_Vecs.Element (Nodes, Pick).Emit_Call then
-                     Has_Elab_Calls := True;
-                     Step_No := Step_No + 1;
-                     declare
-                        PN_Low : constant String := Ada_Sym_Util.Sanitize_Ada_Ident (To_String (Elab_Node_Vecs.Element (Nodes, Pick).Name));
-                        Sym    : constant String := "@ada__" & PN_Low & A83_Strings.Sel_Str (Elab_Node_Vecs.Element (Nodes, Pick).Is_Body, "__elab_body", "__elab_spec");
-                        NxtL   : constant String := ".el_" & Img (Step_No);
-                     begin
-                        Add_Extern_Func (Ctx.E, Sym, "extern func " & Sym & "() -> void cc ""internal""");
-                        Emit_Term (Ctx.E, "invoke " & Sym & "() then " & NxtL & " unwind .unhandled(exn)");
-                        Emit_Label (Ctx.E, NxtL);
-                     end;
-                  end if;
-               end;
-            end loop;
-         end;
-      end;
-
-      -- Activate any library-level tasks before entering main, and wait for them on exit!
-      -- Skip when the single-file CU has no tasks and no library packages (also keeps --interp working).
-      if not Task_Maps.Is_Empty (Ctx.Tasks) or else Has_Elab_Calls then
-         Emit_Inst (Ctx.E, "%__gm = call @__ada_global_master()");
-         Emit_Term (Ctx.E, "invoke @__ada_master_activate(%__gm) then .run_main unwind .unhandled(exn)");
-         Emit_Label (Ctx.E, ".run_main");
-         Emit_Term (Ctx.E, "invoke " & Entry_Sym & "() then .done unwind .unhandled(exn)");
-         Emit_Label (Ctx.E, ".done");
-         Emit_Inst (Ctx.E, "call @__ada_master_leave(%__gm)");
-      else
-         Emit_Term (Ctx.E, "invoke " & Entry_Sym & "() then .done unwind .unhandled(exn)");
-         Emit_Label (Ctx.E, ".done");
+      Lib_Binder.Emit_Single_File_Main
+        (Comp_Node     => Comp_Node,
+         Main_Unit     => A83_Strings.To_Lower (Main_Unit),
+         Main_Pir_Name => Entry_Sym,
+         Has_Tasks     => not Task_Maps.Is_Empty (Ctx.Tasks),
+         E             => Ctx.E,
+         Success       => OK,
+         Lib_Dir       => To_String (Ctx.Lib_Dir));
+      if not OK then
+         raise Elab_Cycle_Error;
       end if;
-      Emit_Term (Ctx.E, "ret 0");
-      Emit_Label (Ctx.E, ".unhandled", "%exn: ptr");
-      Emit_Inst (Ctx.E, "call @__ada_unhandled_exception(%exn)");
-      Emit_Term (Ctx.E, "unreachable");
-
-      End_Func (Ctx.E, Saved);
    end Emit_Main_Wrapper;
 
    -- =========================================================================
@@ -1956,10 +1538,14 @@ package body Cg_Stmt_Subps is
                Saved_Has_Stubs : constant Boolean := Ctx.Has_Stubs;
             begin
                if Task_Has_Stubs then
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_display_get", "", "ptr", Ctx.Saved_Display_Reg, Nounwind => True);
                   Ctx.Has_Stubs := True;
                end if;
                Emit_Decl_Items (Ctx, Item_S, Is_Global => Task_Has_Stubs, Export_All => Task_Has_Stubs, Has_Dyn => Has_Dyn);
                Ctx.Has_Stubs := Saved_Has_Stubs;
+               if Has_Tasks and then Task_Has_Stubs then
+                  Emit_Call_Or_Invoke (Ctx, "@__ada_master_set_display", To_String (Local_Mst), "", Dummy, Nounwind => True);
+               end if;
             end;
             Handler_Vecs.Delete_Last (Ctx.Handlers);
 
@@ -1992,6 +1578,7 @@ package body Cg_Stmt_Subps is
                   Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_unactivated", ML, "", Dummy, Nounwind => True);
                end;
             end if;
+            Emit_Stub_Restores (Ctx);
             Emit_Term (Ctx.E, "ret");
 
             Emit_Label (Ctx.E, Top_Exc, Exn_Top & ": ptr");
@@ -2002,6 +1589,7 @@ package body Cg_Stmt_Subps is
                Emit_Call_Or_Invoke (Ctx, "@__ada_task_completed", "%__self", "", Dummy, Nounwind => True);
                Emit_Call_Or_Invoke (Ctx, "@__ada_master_leave", To_String (Local_Mst), "", Dummy);
             end if;
+            Emit_Stub_Restores (Ctx);
             Emit_Term (Ctx.E, "ret");
          end;
 
@@ -2067,12 +1655,7 @@ package body Cg_Stmt_Subps is
 
    function Subunit_Parent_Prefix (N : TREE) return String is
    begin
-      if Is_Void_Tree (N) then return ""; end if;
-      if KIND (N) = DN_SELECTED then
-         return Subunit_Parent_Prefix (D (AS_NAME, N)) & "__" & Sanitize_Ident (Sym_Name (D (AS_DESIGNATOR, N)));
-      else
-         return Sanitize_Ident (Sym_Name (N));
-      end if;
+      return Selected_Name_Chain (N, "__", Sanitize => True);
    end Subunit_Parent_Prefix;
 
    procedure Scan_Nested_Generics (Ctx : Context; Item_S : TREE) is
@@ -2463,7 +2046,7 @@ package body Cg_Stmt_Subps is
          declare
             Raw_SID     : constant TREE := D (AS_SOURCE_NAME, All_Decl);
             Has_Sep_Spc : constant Boolean :=
-              not Is_Subu and then not Ctx.Emit_Main
+              not Is_Subu
               and then not Is_Void_Tree (Raw_SID)
               and then (KIND (Raw_SID) = DN_PROCEDURE_ID or else KIND (Raw_SID) = DN_FUNCTION_ID or else KIND (Raw_SID) = DN_OPERATOR_ID)
               and then not Is_Void_Tree (D (SM_FIRST, Raw_SID))
@@ -2486,7 +2069,7 @@ package body Cg_Stmt_Subps is
             declare
                SI : constant Subp_Info := Subp_Maps.Element (Ctx.Subps, Tree_Key (SID));
             begin
-               Emit_Main_Wrapper (Ctx, To_String (SI.Pir_Name), Comp_Node, In_Unit_Bodies);
+               Emit_Main_Wrapper (Ctx, Sym_Name (SID), To_String (SI.Pir_Name), Comp_Node);
             end;
          end if;
       end if;
@@ -2519,7 +2102,7 @@ package body Cg_Stmt_Subps is
          end if;
          End_Func (Ctx.E, Saved);
          if Ctx.Emit_Main and then not Is_Subu and then CU_Idx = Main_CU_Idx then
-            Emit_Main_Wrapper (Ctx, Ada_Sym_Util.Main_Entry_Sym (Sym_Name (SID)), Comp_Node, In_Unit_Bodies);
+            Emit_Main_Wrapper (Ctx, Sym_Name (SID), Ada_Sym_Util.Main_Entry_Sym (Sym_Name (SID)), Comp_Node);
          end if;
       end if;
    end Emit_CU_Subprog_Inst;
@@ -2594,97 +2177,6 @@ package body Cg_Stmt_Subps is
       End_Func (Ctx.E, Saved);
    end Emit_CU_Package_Decl;
 
-   procedure Emit_Subu_Save_Restore_Funcs
-     (Ctx        : Context;
-      Push_Sym   : String;
-      Rest_Sym   : String;
-      Stk_Sym    : String;
-      Saved_Vars : Copy_Out_Vecs.Vector)
-   is
-      Off_Arr      : array (0 .. Natural (Copy_Out_Vecs.Length (Saved_Vars))) of Natural := (others => 0);
-      Tot_Sz       : Natural := 8;
-      SBuf1, SBuf2 : Pir_Emit.Func_Buffer;
-   begin
-      for I in 0 .. Natural (Copy_Out_Vecs.Length (Saved_Vars)) - 1 loop
-         declare
-            SV : constant Copy_Out_Entry := Copy_Out_Vecs.Element (Saved_Vars, I);
-            Al : constant Natural := Max_Int (1, SV.Align);
-         begin
-            if Tot_Sz mod Al /= 0 then
-               Tot_Sz := Tot_Sz + (Al - (Tot_Sz mod Al));
-            end if;
-            Off_Arr (I) := Tot_Sz;
-            Tot_Sz := Tot_Sz + Max_Int (1, SV.Byte_Size);
-         end;
-      end loop;
-      Add_Global_Decl (Ctx.E, Stk_Sym, Stk_Sym & " = tls ptr = zeroinit, align 8");
-
-      Begin_Func (Ctx.E, SBuf1, "func " & Push_Sym & "() -> void cc ""internal""");
-      if not Copy_Out_Vecs.Is_Empty (Saved_Vars) then
-         declare
-            Nd_R : Unbounded_String;
-            SA_R : constant String := Next_Reg (Ctx.E, "psa");
-            OH_R : constant String := Next_Reg (Ctx.E, "poh");
-         begin
-            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Img (Tot_Sz), "ptr", Nd_R);
-            Emit_Inst (Ctx.E, SA_R & " = addr " & Stk_Sym);
-            Emit_Inst (Ctx.E, OH_R & " = load.ptr " & SA_R & ", align 8");
-            Emit_Inst (Ctx.E, "store.ptr " & OH_R & ", " & To_String (Nd_R) & ", align 8");
-            for I in 0 .. Natural (Copy_Out_Vecs.Length (Saved_Vars)) - 1 loop
-               declare
-                  SV : constant Copy_Out_Entry := Copy_Out_Vecs.Element (Saved_Vars, I);
-                  GA : constant String := Next_Reg (Ctx.E, "pga");
-                  DP : constant String := Next_Reg (Ctx.E, "pdp");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & To_String (SV.Ptr_Reg));
-                  Emit_Inst (Ctx.E, DP & " = ptr_add.i64 " & To_String (Nd_R) & ", " & Img (Off_Arr (I)));
-                  Emit_Inst (Ctx.E, "memcpy " & DP & ", " & GA & ", " & Img (Max_Int (1, SV.Byte_Size)) & ", align 1");
-               end;
-            end loop;
-            Emit_Inst (Ctx.E, "store.ptr " & To_String (Nd_R) & ", " & SA_R & ", align 8");
-         end;
-      end if;
-      Emit_Term (Ctx.E, "ret");
-      End_Func (Ctx.E, SBuf1);
-
-      Begin_Func (Ctx.E, SBuf2, "export func " & Rest_Sym & "() -> void cc ""internal""");
-      if not Copy_Out_Vecs.Is_Empty (Saved_Vars) then
-         declare
-            SA_R : constant String := Next_Reg (Ctx.E, "rsa");
-            HD_R : constant String := Next_Reg (Ctx.E, "rhd");
-            OK_R : constant String := Next_Reg (Ctx.E, "rok");
-            L_Do : constant String := Next_Label (Ctx.E, "rdo");
-            L_Dn : constant String := Next_Label (Ctx.E, "rdn");
-            PR_R : constant String := Next_Reg (Ctx.E, "rpr");
-            Dum  : Unbounded_String;
-         begin
-            Emit_Inst (Ctx.E, SA_R & " = addr " & Stk_Sym);
-            Emit_Inst (Ctx.E, HD_R & " = load.ptr " & SA_R & ", align 8");
-            Emit_Inst (Ctx.E, OK_R & " = cmp_ne.ptr " & HD_R & ", 0");
-            Emit_Term (Ctx.E, "br " & OK_R & ", " & L_Do & ", " & L_Dn);
-            Emit_Label (Ctx.E, L_Do);
-            Emit_Inst (Ctx.E, PR_R & " = load.ptr " & HD_R & ", align 8");
-            Emit_Inst (Ctx.E, "store.ptr " & PR_R & ", " & SA_R & ", align 8");
-            for I in 0 .. Natural (Copy_Out_Vecs.Length (Saved_Vars)) - 1 loop
-               declare
-                  SV : constant Copy_Out_Entry := Copy_Out_Vecs.Element (Saved_Vars, I);
-                  GA : constant String := Next_Reg (Ctx.E, "rga");
-                  SP : constant String := Next_Reg (Ctx.E, "rsp");
-               begin
-                  Emit_Inst (Ctx.E, GA & " = addr " & To_String (SV.Ptr_Reg));
-                  Emit_Inst (Ctx.E, SP & " = ptr_add.i64 " & HD_R & ", " & Img (Off_Arr (I)));
-                  Emit_Inst (Ctx.E, "memcpy " & GA & ", " & SP & ", " & Img (Max_Int (1, SV.Byte_Size)) & ", align 1");
-               end;
-            end loop;
-            Emit_Call_Or_Invoke (Ctx, "@__ada_free", HD_R, "", Dum, Nounwind => True);
-            Emit_Term (Ctx.E, "jmp " & L_Dn);
-            Emit_Label (Ctx.E, L_Dn);
-         end;
-      end if;
-      Emit_Term (Ctx.E, "ret");
-      End_Func (Ctx.E, SBuf2);
-   end Emit_Subu_Save_Restore_Funcs;
-
    procedure Emit_CU_Package_Body
      (Ctx      : Context;
       CU       : TREE;
@@ -2702,8 +2194,6 @@ package body Cg_Stmt_Subps is
       Bdy     : constant TREE := D (AS_BODY, All_Decl);
       Saved   : Pir_Emit.Func_Buffer;
       Dyn     : Boolean;
-      Is_Sup  : constant Boolean :=
-        UPN = "REPORT" or else UPN = "FCNDECL" or else UPN = "SPPRT13" or else UPN = "CHECK_FILE";
    begin
       if Is_Subu then
          Sub_P_U := To_Unbounded_String (Subunit_Parent_Prefix (D (AS_NAME, Raw_All)));
@@ -2729,16 +2219,9 @@ package body Cg_Stmt_Subps is
          elsif Is_Subu or else Get_Latest (Latest, "PB:" & UPN) = CU_Idx then
             declare
                Need_Subu_Save : constant Boolean := Is_Subu and then not Is_Library_Level (PID);
-               Push_Sym       : constant String := "@ada__" & PName & "__push_save";
-               Rest_Sym       : constant String := "@ada__" & PName & "__restore_body";
-               Stk_Sym        : constant String := "@ada_pb_stk__" & PName;
-               Saved_Vars     : Copy_Out_Vecs.Vector;
             begin
                Begin_Func (Ctx.E, Saved,
                  "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
-               if Need_Subu_Save then
-                  Emit_Inst (Ctx.E, "call " & Push_Sym & "()");
-               end if;
                if not Is_Void_Tree (Bdy) and then KIND (Bdy) = DN_BLOCK_BODY then
                   declare
                      Spec_Hdr   : TREE := CONST_VOID;
@@ -2753,7 +2236,7 @@ package body Cg_Stmt_Subps is
                      Prev_LPB   : constant Boolean := Ctx.In_Lib_Pkg_Body;
                      Prev_HS    : constant Boolean := Ctx.Has_Stubs;
                      Bdy_Stubs  : constant Boolean := Contains_Ext_Stub (Ctx, D (AS_ITEM_S, Bdy));
-                     Prev_Rec   : constant Boolean := Ctx.Record_Subu_Body_Vars;
+                     Prev_LSP   : constant Boolean := Ctx.In_Local_Subu_Pkg;
                   begin
                      if KIND (PID) = DN_PACKAGE_ID then
                         Spec_Hdr := D (SM_SPEC, PID);
@@ -2786,17 +2269,13 @@ package body Cg_Stmt_Subps is
                         Ctx.Has_Stubs := True;
                      end if;
                      if Need_Subu_Save then
-                        Copy_Out_Vecs.Clear (Ctx.Subu_Body_Vars);
-                        Ctx.Record_Subu_Body_Vars := True;
+                        Ctx.In_Local_Subu_Pkg := True;
                      end if;
-                     Ctx.In_Lib_Pkg_Body := (not Is_Subu and then not Is_Sup);
+                     Ctx.In_Lib_Pkg_Body := not Is_Subu;
                      Emit_Decl_Items (Ctx, D (AS_ITEM_S, Bdy), Is_Global => True, Export_All => True, Has_Dyn => Dyn);
-                     Ctx.In_Lib_Pkg_Body := Prev_LPB;
-                     Ctx.Has_Stubs := Prev_HS;
-                     if Need_Subu_Save then
-                        Copy_Out_Vecs.Copy_Vector (Saved_Vars, Ctx.Subu_Body_Vars);
-                        Ctx.Record_Subu_Body_Vars := Prev_Rec;
-                     end if;
+                     Ctx.In_Lib_Pkg_Body   := Prev_LPB;
+                     Ctx.Has_Stubs         := Prev_HS;
+                     Ctx.In_Local_Subu_Pkg := Prev_LSP;
                      if Any_Has_T then
                         Ctx.Cur_Task_Group_Id := Saved_G;
                      end if;
@@ -2812,10 +2291,6 @@ package body Cg_Stmt_Subps is
                   Emit_Term (Ctx.E, "ret");
                end if;
                End_Func (Ctx.E, Saved);
-
-               if Need_Subu_Save then
-                  Emit_Subu_Save_Restore_Funcs (Ctx, Push_Sym, Rest_Sym, Stk_Sym, Saved_Vars);
-               end if;
             end;
          end if;
       end;

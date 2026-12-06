@@ -286,6 +286,16 @@ procedure SEMPHASE is
 		COMPILATION_UNIT_LEX_LEVEL := H.LEX_LEVEL + 1;
 		WALK_ITEM(D(AS_SUBUNIT_BODY, ALL_DECL), H);
 	    else
+		-- LRM 10.1(4) / BA1001A: library-level subprogram/generic cannot use an operator symbol designator
+		if ALL_DECL /= CONST_VOID
+		and then (KIND(ALL_DECL) = DN_SUBPROG_ENTRY_DECL
+			  or else KIND(ALL_DECL) = DN_SUBPROGRAM_BODY
+			  or else KIND(ALL_DECL) = DN_GENERIC_DECL)
+		and then D(AS_SOURCE_NAME, ALL_DECL) /= CONST_VOID
+		and then KIND(D(AS_SOURCE_NAME, ALL_DECL)) = DN_OPERATOR_ID then
+		    ERROR(D(LX_SRCPOS, D(AS_SOURCE_NAME, ALL_DECL)),
+			  "Operator symbol not allowed as library unit designator");
+		end if;
 		COMPILATION_UNIT_LEX_LEVEL := H.LEX_LEVEL + 1;
 		WALK_ITEM(ALL_DECL, H);
 	    end if;

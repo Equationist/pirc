@@ -171,7 +171,9 @@ package body CHKSTAT is
 		; CHECK_BOUNDS:	BOOLEAN
 		; IS_UNIV:	BOOLEAN
 		; HAS_RANGE:	BOOLEAN
-		; LABEL:	STRING )
+		; LABEL:	STRING
+		; B_LO:		TREE := CONST_VOID
+		; B_HI:		TREE := CONST_VOID )
     is
 	MAX_INTV: constant INTEGER := 4096;
 	LO_ARR: array (1 .. MAX_INTV) of TREE;
@@ -240,6 +242,10 @@ package body CHKSTAT is
 			    NON_STATIC := TRUE;
 			    ERROR(D(LX_SRCPOS, CH), LABEL & " choice must be static");
 			else
+			    if B_LO /= CONST_VOID and then B_HI /= CONST_VOID
+			    and then (not UARITH."<="(B_LO, C_LO) or else not UARITH."<="(C_LO, B_HI)) then
+				ERROR(D(LX_SRCPOS, CH), LABEL & " choice outside base type range");
+			    end if;
 			    RECORD_INTERVAL(C_LO, C_LO, D(LX_SRCPOS, CH), "Duplicate " & LABEL & " choice");
 			end if;
 		    elsif KIND(CH) = DN_CHOICE_RANGE then
@@ -299,8 +305,17 @@ package body CHKSTAT is
 				    if C_LO = CONST_VOID or else C_HI = CONST_VOID then
 					NON_STATIC := TRUE;
 					ERROR(D(LX_SRCPOS, CH), LABEL & " range must be static");
-				    elsif UARITH."<="(C_LO, C_HI) then
-					RECORD_INTERVAL(C_LO, C_HI, D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
+				    else
+					-- LRM 4.9(10), 5.4(4)-(5), 3.7.3(3): static choice bounds must belong
+					-- to the base type even when the range is null (C_LO > C_HI).
+					if B_LO /= CONST_VOID and then B_HI /= CONST_VOID
+					and then (not UARITH."<="(B_LO, C_LO) or else not UARITH."<="(C_LO, B_HI)
+						  or else not UARITH."<="(B_LO, C_HI) or else not UARITH."<="(C_HI, B_HI)) then
+					    ERROR(D(LX_SRCPOS, CH), LABEL & " choice outside base type range");
+					end if;
+					if UARITH."<="(C_LO, C_HI) then
+					    RECORD_INTERVAL(C_LO, C_HI, D(LX_SRCPOS, CH), "Overlapping " & LABEL & " choice");
+					end if;
 				    end if;
 				elsif not NON_STATIC then
 				    NON_STATIC := TRUE;

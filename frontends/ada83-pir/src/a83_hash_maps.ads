@@ -38,6 +38,10 @@ package A83_Hash_Maps is
    procedure Clear (M : in out Map);
    procedure Copy_Map (Target : out Map; Source : Map);
 
+   -- Monotonic write revision tracking (for O(1) overlay/change-set capture)
+   function Current_Rev (M : Map) return Natural;
+   procedure Copy_Since_Rev (Target : out Map; Source : Map; Since_Rev : Natural);
+
    -- Overlay support (replaces Ada 2005 formal-package U32_Map_Overlay)
    type Overlay_State is private;
    procedure Apply_Overlay (Target : in out Map; Src : Map; S : in out Overlay_State);
@@ -51,6 +55,7 @@ private
    type Entry_Node is record
       K    : Key_Type;
       V    : Element_Type;
+      Rev  : Natural := 0;
       Next : Node_Acc := null;
    end record;
 
@@ -58,6 +63,7 @@ private
 
    type Table_Rec (NBuckets : Positive) is record
       Count   : Natural := 0;
+      Cur_Rev : Natural := 0;
       Buckets : Bucket_Array (1 .. NBuckets) := (others => null);
    end record;
 

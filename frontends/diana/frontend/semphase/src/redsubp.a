@@ -2006,6 +2006,70 @@ package body REDSUBP is
 	end loop;
     end CHECK_OUT_TARGET_SUBEXPRS;
 
+    function IS_OBJECT_NAME(E: TREE) return BOOLEAN is
+	CUR: TREE := E;
+    begin
+	loop
+	    if CUR = CONST_VOID or else CUR.TPG <= 0 then
+		return FALSE;
+	    end if;
+	    case KIND(CUR) is
+	    when DN_ALL =>
+		return TRUE;
+	    when DN_USED_OBJECT_ID =>
+		declare
+		    DF: constant TREE := D(SM_DEFN, CUR);
+		begin
+		    return DF /= CONST_VOID and then DF.TPG > 0
+		       and then (KIND(DF) = DN_VARIABLE_ID
+				 or else KIND(DF) = DN_CONSTANT_ID
+				 or else KIND(DF) = DN_IN_ID
+				 or else KIND(DF) = DN_IN_OUT_ID
+				 or else KIND(DF) = DN_OUT_ID
+				 or else KIND(DF) = DN_ITERATION_ID
+				 or else KIND(DF) = DN_COMPONENT_ID
+				 or else KIND(DF) = DN_DISCRIMINANT_ID);
+		end;
+	    when DN_SELECTED =>
+		declare
+		    PFX: constant TREE := D(AS_NAME, CUR);
+		    DES: constant TREE := D(AS_DESIGNATOR, CUR);
+		    DF: TREE := CONST_VOID;
+		begin
+		    if DES /= CONST_VOID and then DES.TPG > 0
+		    and then (KIND(DES) in CLASS_USED_OBJECT or else KIND(DES) in CLASS_USED_NAME) then
+			DF := D(SM_DEFN, DES);
+		    end if;
+		    if DF /= CONST_VOID and then DF.TPG > 0
+		    and then KIND(DF) /= DN_COMPONENT_ID
+		    and then KIND(DF) /= DN_DISCRIMINANT_ID then
+			return KIND(DF) = DN_VARIABLE_ID
+			    or else KIND(DF) = DN_CONSTANT_ID
+			    or else KIND(DF) = DN_IN_ID
+			    or else KIND(DF) = DN_IN_OUT_ID
+			    or else KIND(DF) = DN_OUT_ID
+			    or else KIND(DF) = DN_ITERATION_ID;
+		    end if;
+		    if IS_ACCESS_EXPR(PFX) then
+			return TRUE;
+		    end if;
+		    CUR := PFX;
+		end;
+	    when DN_INDEXED | DN_SLICE =>
+		declare
+		    PFX: constant TREE := D(AS_NAME, CUR);
+		begin
+		    if IS_ACCESS_EXPR(PFX) then
+			return TRUE;
+		    end if;
+		    CUR := PFX;
+		end;
+	    when others =>
+		return FALSE;
+	    end case;
+	end loop;
+    end IS_OBJECT_NAME;
+
     function IS_VARIABLE_TARGET(NAME: TREE; ALLOW_CONVERSION: BOOLEAN := FALSE) return BOOLEAN is
 	BASE_N: TREE := NAME;
     begin

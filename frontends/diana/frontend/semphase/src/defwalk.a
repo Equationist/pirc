@@ -1428,8 +1428,10 @@ package body DEFWALK is
         DECL_S:         constant TREE := D(AS_DECL_S, COMP_LIST);
         VARIANT_PART:   constant TREE := D(AS_VARIANT_PART, COMP_LIST);
         PRAGMA_S:       constant TREE := D(AS_PRAGMA_S, COMP_LIST);
+        PREV_PP:        constant PRAGMA_PLACE_KIND := PRAGMA_PLACE;
 
     begin
+        PRAGMA_PLACE := PP_OTHER;
 
         -- Walk the fixed part
         WALK_ITEM_S(DECL_S, H);
@@ -1490,8 +1492,14 @@ package body DEFWALK is
                         DISCR_T: TREE := CONST_VOID;
                         IS_STAT_SUB: BOOLEAN := FALSE;
                         RNG: TREE := CONST_VOID;
+                        BASE_RNG: constant TREE := D(SM_RANGE, NAME_TYPE);
                         S_LO, S_HI: TREE := CONST_VOID;
+                        B_LO, B_HI: TREE := CONST_VOID;
                     begin
+                        if BASE_RNG /= CONST_VOID and then KIND(BASE_RNG) = DN_RANGE then
+                            B_LO := GET_STATIC_VALUE(D(AS_EXP1, BASE_RNG));
+                            B_HI := GET_STATIC_VALUE(D(AS_EXP2, BASE_RNG));
+                        end if;
                         if (KIND(NAME) in CLASS_USED_NAME or else KIND(NAME) = DN_USED_OBJECT_ID)
                         and then D(SM_DEFN, NAME) /= CONST_VOID
                         and then KIND(D(SM_DEFN, NAME)) in CLASS_OBJECT_NAME then
@@ -1503,7 +1511,7 @@ package body DEFWALK is
                                 RNG := D(SM_RANGE, DISCR_T);
                             end if;
                         else
-                            RNG := D(SM_RANGE, NAME_TYPE);
+                            RNG := BASE_RNG;
                         end if;
                         if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
                             S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
@@ -1518,7 +1526,9 @@ package body DEFWALK is
                             , CHECK_BOUNDS => IS_STAT_SUB
                             , IS_UNIV      => FALSE
                             , HAS_RANGE    => TRUE
-                            , LABEL        => "Variant" );
+                            , LABEL        => "Variant"
+                            , B_LO         => B_LO
+                            , B_HI         => B_HI );
                     end;
                 end if;
             end;
@@ -1526,6 +1536,7 @@ package body DEFWALK is
 
         -- Walk the pragma part
         WALK_ITEM_S(PRAGMA_S, H);
+        PRAGMA_PLACE := PREV_PP;
     end WALK_COMP_LIST;
 
 end DEFWALK;

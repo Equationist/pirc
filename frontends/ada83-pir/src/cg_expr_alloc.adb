@@ -236,9 +236,8 @@ package body Cg_Expr_Alloc is
                      end if;
                      if Length (AMI.Global_Sym) > 0 then
                         declare
-                           MA : constant String := Next_Reg (Ctx.E, "ama");
+                           MA : constant String := Emit_Sym_Addr (Ctx, To_String (AMI.Global_Sym), AMI.Is_Display, "ama");
                         begin
-                           Emit_Inst (Ctx.E, MA & " = addr " & To_String (AMI.Global_Sym));
                            Emit_Inst (Ctx.E, MV & " = load.ptr " & MA & ", align 8");
                            return To_Unbounded_String (MV);
                         end;
@@ -272,13 +271,18 @@ package body Cg_Expr_Alloc is
             then
                -- LRM 9.4(3)(a), 10.2: Access type declared in enclosing unit of a separate subunit
                declare
-                  MSym : constant String := "@ada_accmst__" & Qualified_Ada_Name (Src_A);
-                  MA   : constant String := Next_Reg (Ctx.E, "amxs");
-                  MV   : constant String := Next_Reg (Ctx.E, "amxv");
+                  MSym    : constant String := "@ada_accmst__" & Qualified_Ada_Name (Src_A);
+                  Is_Disp : constant Boolean := not Is_Library_Level (Src_A);
+                  MA      : Unbounded_String;
+                  MV      : constant String := Next_Reg (Ctx.E, "amxv");
                begin
-                  Add_Global_Decl (Ctx.E, MSym, "extern " & MSym & " = global ptr, align 8");
-                  Emit_Inst (Ctx.E, MA & " = addr " & MSym);
-                  Emit_Inst (Ctx.E, MV & " = load.ptr " & MA & ", align 8");
+                  if Is_Disp then
+                     Add_Global_Decl (Ctx.E, MSym, "extern " & MSym & " = global i8, align 1");
+                  else
+                     Add_Global_Decl (Ctx.E, MSym, "extern " & MSym & " = global ptr, align 8");
+                  end if;
+                  MA := To_Unbounded_String (Emit_Sym_Addr (Ctx, MSym, Is_Disp, "amxs"));
+                  Emit_Inst (Ctx.E, MV & " = load.ptr " & To_String (MA) & ", align 8");
                   return To_Unbounded_String (MV);
                end;
             end if;

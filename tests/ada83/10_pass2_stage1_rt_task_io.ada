@@ -313,22 +313,26 @@ procedure Pass2_Stage1_Test is
          if LV <= 0.0 then raise Program_Error; end if;
       end;
 
-      -- (4) SET_COL on IN_FILE at EOL when COL = TO is a no-op
+      -- (4) SET_COL on IN_FILE: no-op when next character is at TO, skips EOL when at EOL (RM83 14.3.4(23))
       Text_IO.Create (F, Text_IO.Out_File);
       Text_IO.Put_Line (F, "AB");
-      Text_IO.Put_Line (F, "CD");
+      Text_IO.Put_Line (F, "CDE");
       Text_IO.Reset (F, Text_IO.In_File);
       declare
          Ch1, Ch2, Ch3 : Character;
       begin
-         Text_IO.Get (F, Ch1); -- 'A', col=2
+         Text_IO.Get (F, Ch1); -- 'A', col=2, not EOL
+         Text_IO.Set_Col (F, 2); -- next char 'B' is already at col 2 -> no-op
+         if Integer (Text_IO.Line (F)) /= 1 or else Integer (Text_IO.Col (F)) /= 2 then
+            raise Program_Error;
+         end if;
          Text_IO.Get (F, Ch2); -- 'B', col=3, End_Of_Line=True
-         Text_IO.Set_Col (F, 3); -- col=3 already -> MUST be a no-op (not skip line!)
-         if not Text_IO.End_Of_Line (F) or else Integer (Text_IO.Line (F)) /= 1 then
+         Text_IO.Set_Col (F, 3); -- at EOL: must skip terminator to line 2 col 3 ('E')
+         if Text_IO.End_Of_Line (F) or else Integer (Text_IO.Line (F)) /= 2 then
             raise Program_Error;
          end if;
          Text_IO.Get (F, Ch3);
-         if Ch3 /= 'C' then raise Program_Error; end if;
+         if Ch3 /= 'E' then raise Program_Error; end if;
       end;
       Text_IO.Close (F);
 

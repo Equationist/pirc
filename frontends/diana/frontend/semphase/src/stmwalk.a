@@ -840,107 +840,53 @@ package body STMWALK is
 			-- if static, otherwise base type.
 			-- (05_3_4_BUG_02): selected/indexed component of a function call result is a
 			-- value, NOT an object (LRM 3.2(1)), unless dereferencing an access value.
-			if not IS_UNIV then
-			    declare
-				function IS_CASE_OBJECT_NAME(E: TREE) return BOOLEAN is
-				    Cur: TREE := E;
-				begin
-				    loop
-					if Cur = CONST_VOID then
-					    return FALSE;
-					end if;
-					case KIND(Cur) is
-					when DN_ALL =>
-					    return TRUE;
-					when DN_USED_OBJECT_ID =>
-					    declare
-						DF: constant TREE := D(SM_DEFN, Cur);
-					    begin
-						return DF /= CONST_VOID
-						   and then (KIND(DF) = DN_VARIABLE_ID
-							     or else KIND(DF) = DN_CONSTANT_ID
-							     or else KIND(DF) = DN_IN_ID
-							     or else KIND(DF) = DN_IN_OUT_ID
-							     or else KIND(DF) = DN_OUT_ID
-							     or else KIND(DF) = DN_ITERATION_ID
-							     or else KIND(DF) = DN_COMPONENT_ID
-							     or else KIND(DF) = DN_DISCRIMINANT_ID);
-					    end;
-					when DN_SELECTED =>
-					    declare
-						Pfx: constant TREE := D(AS_NAME, Cur);
-						Des: constant TREE := D(AS_DESIGNATOR, Cur);
-						Df: TREE := CONST_VOID;
-					    begin
-						if Des /= CONST_VOID
-						and then (KIND(Des) in CLASS_USED_OBJECT or else KIND(Des) in CLASS_USED_NAME) then
-						    Df := D(SM_DEFN, Des);
-						end if;
-						if Df /= CONST_VOID
-						and then KIND(Df) /= DN_COMPONENT_ID
-						and then KIND(Df) /= DN_DISCRIMINANT_ID then
-						    return KIND(Df) = DN_VARIABLE_ID
-							or else KIND(Df) = DN_CONSTANT_ID
-							or else KIND(Df) = DN_IN_ID
-							or else KIND(Df) = DN_IN_OUT_ID
-							or else KIND(Df) = DN_OUT_ID
-							or else KIND(Df) = DN_ITERATION_ID;
-						end if;
-						if IS_ACCESS_EXPR(Pfx) then
-						    return TRUE;
-						end if;
-						Cur := Pfx;
-					    end;
-					when DN_INDEXED | DN_SLICE =>
-					    declare
-						Pfx: constant TREE := D(AS_NAME, Cur);
-					    begin
-						if IS_ACCESS_EXPR(Pfx) then
-						    return TRUE;
-						end if;
-						Cur := Pfx;
-					    end;
-					when others =>
-					    return FALSE;
-					end case;
-				    end loop;
-				end IS_CASE_OBJECT_NAME;
-			    begin
+			declare
+			    B_LO, B_HI: TREE := CONST_VOID;
+			    BASE_T, BASE_RNG: TREE := CONST_VOID;
+			begin
+			    if not IS_UNIV then
 				if KIND(EXP) = DN_QUALIFIED
 				or else KIND(EXP) = DN_CONVERSION
-				or else IS_CASE_OBJECT_NAME(EXP) then
+				or else IS_OBJECT_NAME(EXP) then
 				    APP_T := EXP_T;
 				else
 				    APP_T := REQUIRED_TYPE;
 				end if;
-			    end;
-			    APP_T := UNWRAP_FULL_TYPE_SPEC(APP_T);
-			    if APP_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(APP_T) then
-				if KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
-				    RNG := D(SM_RANGE, APP_T);
+				BASE_T := UNWRAP_FULL_TYPE_SPEC(REQUIRED_TYPE);
+				if BASE_T /= CONST_VOID and then KIND(BASE_T) in DN_ENUMERATION .. DN_INTEGER then
+				    BASE_RNG := D(SM_RANGE, BASE_T);
+				    if BASE_RNG /= CONST_VOID and then KIND(BASE_RNG) = DN_RANGE then
+					B_LO := GET_STATIC_VALUE(D(AS_EXP1, BASE_RNG));
+					B_HI := GET_STATIC_VALUE(D(AS_EXP2, BASE_RNG));
+				    end if;
 				end if;
-			    else
-				APP_T := UNWRAP_FULL_TYPE_SPEC(REQUIRED_TYPE);
-				if APP_T /= CONST_VOID and then KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
-				    RNG := D(SM_RANGE, APP_T);
+				APP_T := UNWRAP_FULL_TYPE_SPEC(APP_T);
+				if APP_T /= CONST_VOID and then CHKSTAT.IS_STATIC_SUBTYPE(APP_T) then
+				    if KIND(APP_T) in DN_ENUMERATION .. DN_INTEGER then
+					RNG := D(SM_RANGE, APP_T);
+				    end if;
+				else
+				    RNG := BASE_RNG;
+				end if;
+				if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
+				    S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
+				    S_HI := GET_STATIC_VALUE(D(AS_EXP2, RNG));
 				end if;
 			    end if;
-			    if RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE then
-				S_LO := GET_STATIC_VALUE(D(AS_EXP1, RNG));
-				S_HI := GET_STATIC_VALUE(D(AS_EXP2, RNG));
-			    end if;
-			end if;
 
-			CHKSTAT.CHECK_DISCRETE_CHOICES
-			    ( ITEM_S       => ALTERNATIVE_S
-			    , ITEM_KIND    => DN_ALTERNATIVE
-			    , PARENT_NODE  => STM
-			    , S_LO         => S_LO
-			    , S_HI         => S_HI
-			    , CHECK_BOUNDS => not IS_UNIV
-			    , IS_UNIV      => IS_UNIV
-			    , HAS_RANGE    => RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE
-			    , LABEL        => "Case" );
+			    CHKSTAT.CHECK_DISCRETE_CHOICES
+				( ITEM_S       => ALTERNATIVE_S
+				, ITEM_KIND    => DN_ALTERNATIVE
+				, PARENT_NODE  => STM
+				, S_LO         => S_LO
+				, S_HI         => S_HI
+				, CHECK_BOUNDS => not IS_UNIV
+				, IS_UNIV      => IS_UNIV
+				, HAS_RANGE    => RNG /= CONST_VOID and then KIND(RNG) = DN_RANGE
+				, LABEL        => "Case"
+				, B_LO         => B_LO
+				, B_HI         => B_HI );
+			end;
 		    end;
 		end if;
 	    end;

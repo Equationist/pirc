@@ -424,7 +424,7 @@ EOF
     local badidx="$TMP/p6_bad_idx"
     mkdir -p "$badidx/ADA__LIB"
     printf 'U|1|procedure_body|main\n' > "$badidx/ADA__LIB/UNITS.IDX"
-    if "$ROOT/frontends/ada83-pir/bin/ada83_bind" --lib "$badidx/ADA__LIB" --check-only >/dev/null 2>&1; then
+    if "${ADA83_BIND:-$ROOT/frontends/ada83-pir/bin/ada83_bind}" --lib "$badidx/ADA__LIB" --check-only >/dev/null 2>&1; then
         echo "FAIL [p6_bad_units_idx] truncated UNITS.IDX was accepted!"
         FAIL=$((FAIL + 1))
     else
@@ -450,7 +450,7 @@ EOF
     fi
 
     # W8.7: ada83_bind rejects empty --lib ""
-    if "$ROOT/frontends/ada83-pir/bin/ada83_bind" --lib "" --check-only >/dev/null 2>&1; then
+    if "${ADA83_BIND:-$ROOT/frontends/ada83-pir/bin/ada83_bind}" --lib "" --check-only >/dev/null 2>&1; then
         echo "FAIL [p6_bind_empty_lib] ada83_bind accepted empty --lib!"
         FAIL=$((FAIL + 1))
     else
@@ -739,6 +739,215 @@ run_r2_multi_and_driver_case() {
     echo "  PASS r2_multi_and_driver"
 }
 
+run_audit_w2_multi_case() {
+    local mdir="$TDIR/multi_w2"
+    local rtdir="$ROOT/frontends/ada83-pir/build"
+
+    # [A83-06-02] Overloaded subprogram in library generic inst called from separate subunit
+    local d0602="$TMP/w2_0602_lib"
+    mkdir -p "$d0602"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" -c "$mdir/w2_0602_g.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" -c "$mdir/w2_0602_g.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" -c "$mdir/w2_0602_i.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" -c "$mdir/w2_0602_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" -c "$mdir/w2_0602_main_sub.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0602" --bind w2_0602_main -o "$TMP/w2_0602_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_0602_bin" >"$TMP/w2_0602.out" 2>"$TMP/run.err" &&
+       [ "$(cat "$TMP/w2_0602.out")" = "$(printf 'Called Foo(A : T)\nCalled Foo(B : Integer) = 20\nCalled Foo(A : T)\nCalled Foo(B : Integer) = 200')" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0602] overloaded generic subp from subunit failed:"
+        cat "$TMP/cc.err" "$TMP/w2_0602.out" "$TMP/run.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-08-01] Separate task/subprogram subunits share parent locals/tasks/elab flags across threads (no TLS)
+    local d0801_1="$TMP/w2_0801_c1_lib"
+    mkdir -p "$d0801_1"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_1" -c "$mdir/w2_0801_c1_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_1" -c "$mdir/w2_0801_c1_worker.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_1" --bind w2_0801_c1_main -o "$TMP/w2_0801_c1_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_0801_c1_bin" | grep -qx "C1= 42"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0801_c1] separate task body writing parent local failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    local d0801_2="$TMP/w2_0801_c2_lib"
+    mkdir -p "$d0801_2"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_2" -c "$mdir/w2_0801_c2_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_2" -c "$mdir/w2_0801_c2_set.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_2" --bind w2_0801_c2_main -o "$TMP/w2_0801_c2_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_0801_c2_bin" | grep -qx "C2= 42"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0801_c2] local task calling separate procedure subunit failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    local d0801_3="$TMP/w2_0801_c3_lib"
+    mkdir -p "$d0801_3"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_3" -c "$mdir/w2_0801_c3_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_3" -c "$mdir/w2_0801_c3_w2.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0801_3" --bind w2_0801_c3_main -o "$TMP/w2_0801_c3_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_0801_c3_bin" | grep -qx "GOT= 99"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0801_c3] separate task body calling sibling task failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-08-02] User library units named Report and Length_Check still get RM83 3.9 ABE Program_Error
+    local d0802_1="$TMP/w2_0802_c1_lib"
+    mkdir -p "$d0802_1"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_1" -c "$mdir/w2_0802_report.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_1" -c "$mdir/w2_0802_client.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_1" -c "$mdir/w2_0802_report.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_1" -c "$mdir/w2_0802_main1.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_1" --bind w2_0802_main1 -o "$TMP/w2_0802_c1_bin" 2>"$TMP/cc.err" &&
+       ! "$TMP/w2_0802_c1_bin" >"$TMP/w2_0802_c1.out" 2>&1 &&
+       grep -qi "PROGRAM_ERROR" "$TMP/w2_0802_c1.out"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0802_report] user library unit Report did not raise PROGRAM_ERROR:"
+        cat "$TMP/cc.err" "$TMP/w2_0802_c1.out" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    local d0802_2="$TMP/w2_0802_c2_lib"
+    mkdir -p "$d0802_2"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" -c "$mdir/w2_0802_p.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" -c "$mdir/w2_0802_lc.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" -c "$mdir/w2_0802_lc.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" -c "$mdir/w2_0802_p.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" -c "$mdir/w2_0802_main2.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0802_2" --bind w2_0802_main2 -o "$TMP/w2_0802_c2_bin" 2>"$TMP/cc.err" &&
+       ! "$TMP/w2_0802_c2_bin" >"$TMP/w2_0802_c2.out" 2>&1 &&
+       grep -qi "PROGRAM_ERROR" "$TMP/w2_0802_c2.out"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0802_length_check] user generic Length_Check did not raise PROGRAM_ERROR:"
+        cat "$TMP/cc.err" "$TMP/w2_0802_c2.out" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-08-03] Binder invalidates dependent instantiators when obsolete optional generic body is pruned
+    local d0803="$TMP/w2_0803_lib"
+    mkdir -p "$d0803"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_a1.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_g.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_g.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_p.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_a2.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" -c "$mdir/w2_0803_main.adb" 2>"$TMP/cc.err" &&
+       ! "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d0803" --bind w2_0803_main -o "$TMP/w2_0803_bin" >"$TMP/w2_0803.err" 2>&1 &&
+       grep -qi "obsolete" "$TMP/w2_0803.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0803] binder did not reject stale instantiator after optional generic body obsoleted:"
+        cat "$TMP/cc.err" "$TMP/w2_0803.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-08-04] Same-file library unit kind replacement advances Seq & enforces obsolescence
+    if ! "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 "$mdir/w2_0804_kind_replace.ada" -o "$TMP/w2_0804_bin" >"$TMP/w2_0804.err" 2>&1 &&
+       grep -qi "obsolete" "$TMP/w2_0804.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0804] same-file library unit kind replacement did not report binder obsolescence:"
+        cat "$TMP/w2_0804.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-08-06] Single-file -S/--emit-pir enforces library-subp ABE check & standalone subunit elab cycle
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -S "$mdir/w2_0806_abe_subp.ada" -o "$TMP/w2_0806_abe.s" 2>"$TMP/cc.err" &&
+       cc -arch arm64 "$TMP/w2_0806_abe.s" \
+          "$rtdir/ada_rt_arm64.o" "$rtdir/ada_io_arm64.o" "$rtdir/ada_task_arm64.o" \
+          "$rtdir/pir_rt_arm64.o" "$rtdir/pir_os_arm64.o" -lm -lpthread -o "$TMP/w2_0806_abe_bin" 2>"$TMP/cc.err" &&
+       ! "$TMP/w2_0806_abe_bin" >"$TMP/w2_0806_abe.out" 2>&1 &&
+       grep -qi "PROGRAM_ERROR" "$TMP/w2_0806_abe.out"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0806_abe] single-file -S did not enforce library-subprogram ABE check:"
+        cat "$TMP/cc.err" "$TMP/w2_0806_abe.out" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    if ! "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -S "$mdir/w2_0806_circ_standalone.ada" -o "$TMP/w2_0806_circ.s" >"$TMP/w2_0806_circ.err" 2>&1 &&
+       grep -qi "circular" "$TMP/w2_0806_circ.err" &&
+       ! "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 --emit-pir "$mdir/w2_0806_circ_standalone.ada" -o "$TMP/w2_0806_circ.pir" >"$TMP/w2_0806_circ_pir.err" 2>&1 &&
+       grep -qi "circular" "$TMP/w2_0806_circ_pir.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_0806_circ] single-file -S/--emit-pir did not reject standalone subunit elab cycle:"
+        cat "$TMP/w2_0806_circ.err" "$TMP/w2_0806_circ_pir.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-10-04 + A83-10-06] Separately-compiled nested generic with outer formal private discr & body obj renaming
+    local d1004="$TMP/w2_1004_lib"
+    mkdir -p "$d1004"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" -c "$mdir/w2_1004_recs.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" -c "$mdir/w2_1004_outer.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" -c "$mdir/w2_1004_outer.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" -c "$mdir/w2_1004_inst.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" -c "$mdir/w2_1004_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1004" --bind w2_1004_main -o "$TMP/w2_1004_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_1004_bin" | grep -qx "CALC= 56 BUMP= 11"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_1004_1006] separately-compiled nested generic discr/renaming failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-10-07] RM83 12.3.4(4) null int/float/fixed formal array component subtype mismatch raises CE
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 "$mdir/w2_1007_null_match.ada" -o "$TMP/w2_1007_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_1007_bin" >"$TMP/w2_1007.out" 2>"$TMP/run.err" &&
+       [ "$(cat "$TMP/w2_1007.out")" = "$(printf 'INT_NULL: CE\nFLT_NULL: CE\nFIX_NULL: CE')" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_1007] null float/fixed formal array component match failed:"
+        cat "$TMP/cc.err" "$TMP/w2_1007.out" "$TMP/run.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [A83-11-06] Library-level dynamic constrained array with Address clause across units
+    local d1106="$TMP/w2_1106_lib"
+    mkdir -p "$d1106"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1106" -c "$mdir/w2_1106_lib.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1106" -c "$mdir/w2_1106_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$d1106" --bind w2_1106_main -o "$TMP/w2_1106_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_1106_bin" | grep -qx "OV4= 40 BUF2= 222 LAST= 4"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_1106] library-level dynamic constrained array with Address clause failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [RM83 6.3.1] Cross-CU attribute & named-assoc default parameter conformance
+    local dconf="$TMP/w2_attr_conf_lib"
+    mkdir -p "$dconf"
+    if "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$dconf" -c "$mdir/w2_attr_conf_p.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$dconf" -c "$mdir/w2_attr_conf_p.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$dconf" -c "$mdir/w2_attr_conf_main.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="aarch64-apple-darwin" -O2 -L "$dconf" --bind w2_attr_conf_main -o "$TMP/w2_attr_conf_bin" 2>"$TMP/cc.err" &&
+       "$TMP/w2_attr_conf_bin" | grep -qx "ATTR_CONF= 8"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [w2_attr_conf] cross-CU attribute/named-assoc default conformance failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    echo "  PASS audit_w2_multi"
+}
+
 run_a83_support_lib_case() {
     local name="45_a83_support_lib"
     local sdir="$ROOT/frontends/ada83-pir/src"
@@ -838,6 +1047,9 @@ run_case "40_r2_pack" "$TDIR/40_r2_packed_bool_and_rep.ada"
 run_case "41_r2_expr" "$TDIR/41_r2_expr_gen_io_rt.ada"
 run_case "42_r2_subu" "$TDIR/42_r2_subunits_tasking.ada"
 run_case "44_sh7bit"  "$TDIR/44_selfhost_7bit_and_lines.ada"
+run_case "46_diana"   "$TDIR/46_audit_diana_reg.ada"
+run_case "47_packio"  "$TDIR/47_audit_pack_marshal_io.ada"
+run_case "48_tgre"    "$TDIR/48_audit_types_gen_rep_elab.ada"
 run_multi_sep_case
 run_c_iface_case
 run_r2_c_abi_case
@@ -846,6 +1058,7 @@ run_p5_driver_binder_case
 run_p6_driver_binder_case
 run_adv_multi_sep_case
 run_r2_multi_and_driver_case
+run_audit_w2_multi_case
 run_a83_support_lib_case
 
 NEG_OK=0

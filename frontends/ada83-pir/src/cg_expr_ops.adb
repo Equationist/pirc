@@ -75,8 +75,15 @@ package body Cg_Expr_Ops is
       end if;
       if Is_Integer_Type (T1) then
          Base_T := Subst_Base_Type (Ctx, T1);
-      else
+      elsif not Is_Void_Tree (T2) and then Is_Integer_Type (T2) then
          Base_T := Subst_Base_Type (Ctx, T2);
+      elsif Is_Fixed_Type (T1) or else (not Is_Void_Tree (T2) and then Is_Fixed_Type (T2)) then
+         if Cur_PT = "i8" or else Cur_PT = "i16" then
+            return "i32";
+         end if;
+         return Cur_PT;
+      else
+         return Cur_PT;
       end if;
       Get_Discrete_Bounds (Base_T, St_B, BLo, BHi);
       if not St_B or else BLo < -2147483648 or else BHi > 2147483647 then
@@ -307,7 +314,7 @@ package body Cg_Expr_Ops is
                   VR_W     : Unbounded_String := V.Reg;
                   UnsV     : constant Boolean := Is_Unsigned_Scalar (V.Ada_Type, PT);
                begin
-                  if Is_Integer_Type (V.Ada_Type) then
+                  if Is_Integer_Type (V.Ada_Type) or else Is_Fixed_Type (V.Ada_Type) then
                      W_PT_U := To_Unbounded_String (Widen_Int_Arith_Type (Ctx, PT, V.Ada_Type));
                   end if;
                   declare
@@ -352,7 +359,7 @@ package body Cg_Expr_Ops is
                   VR_W     : Unbounded_String := V.Reg;
                   UnsV     : constant Boolean := Is_Unsigned_Scalar (V.Ada_Type, PT);
                begin
-                  if Is_Integer_Type (V.Ada_Type) then
+                  if Is_Integer_Type (V.Ada_Type) or else Is_Fixed_Type (V.Ada_Type) then
                      W_PT_U := To_Unbounded_String (Widen_Int_Arith_Type (Ctx, PT, V.Ada_Type));
                   end if;
                   declare
@@ -435,37 +442,52 @@ package body Cg_Expr_Ops is
                          Comp_T, To_String (ETI.Pir_Type), Check_Range => True);
                   begin
                      Emit_Discriminant_Check (Ctx, SV, Comp_T, Is_Access => True);
-                     Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
-                     declare
-                        SE : constant String := Emit_Mem_Encode_Scalar (Ctx, SV, To_String (ETI.Pir_Type), Comp_T);
-                     begin
-                        Emit_Inst (Ctx.E, "store." & To_String (ETI.Pir_Type) & " " & SE & ", " & Tmp & ", align " & Img (EAl));
-                     end;
+                     if BTI.Is_Bit_Packed then
+                        -- Store logical unencoded bit (i8) for bit-packed Boolean arrays (LRM 4.5.3, 13.3)
+                        declare
+                           B8 : constant String := Emit_Int_Convert (Ctx, SV, To_String (ETI.Pir_Type), "i8");
+                        begin
+                           Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca i8, align 1");
+                           Emit_Inst (Ctx.E, "store.i8 " & B8 & ", " & Tmp & ", align 1");
+                        end;
+                     else
+                        Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (ETI.Pir_Type) & ", align " & Img (EAl));
+                        Cg_Expr_Scalar.Emit_Store_Scalar_Encoded (Ctx, SV, To_String (ETI.Pir_Type), Comp_T, Tmp, EAl);
+                     end if;
                      Out_Ptr := To_Unbounded_String (Tmp);
                   end;
-               elsif Is_DE then
-                  declare
-                     TmpD   : constant String := Next_Reg (Ctx.E, "ced");
-                     Firsts : Str_Array_4;
-                     Lasts  : Str_Array_4;
-                     ND_E   : constant Natural := Max_Nat (1, Min_Nat (ETI.NDims, Max_Array_Dims));
-                  begin
-                     for D_I in 1 .. ND_E loop
-                        Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
-                     end loop;
-                     Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Op_Val,
-                       Dst_Firsts => Firsts, Dst_Lasts => Lasts);
-                     Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
-                     Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Op_Val.Reg), Firsts, Lasts, ND_E);
-                     Out_Ptr := To_Unbounded_String (TmpD);
-                  end;
                else
-                  if ETI.Kind = TK_Record then
-                     Emit_Discriminant_Check (Ctx, To_String (Op_Val.Reg), Comp_T, Is_Access => False);
-                  elsif ETI.Kind = TK_Constrained_Array then
-                     Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Op_Val);
-                  end if;
-                  Out_Ptr := Op_Val.Reg;
+                  declare
+                     Src_E : Expr_Val := Op_Val;
+                  begin
+                     if Src_E.Is_Bit_Packed and then Length (Src_E.Bit_Idx_Reg) > 0 then
+                        Src_E := Emit_Materialize_Bit_Slice (Ctx, Src_E);
+                     end if;
+                     if Is_DE then
+                        declare
+                           TmpD   : constant String := Next_Reg (Ctx.E, "ced");
+                           Firsts : Str_Array_4;
+                           Lasts  : Str_Array_4;
+                           ND_E   : constant Natural := Max_Nat (1, Min_Nat (ETI.NDims, Max_Array_Dims));
+                        begin
+                           for D_I in 1 .. ND_E loop
+                              Emit_Index_Bounds (Ctx, ETI.Dims (D_I).Idx_Type, Firsts (D_I), Lasts (D_I));
+                           end loop;
+                           Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Src_E,
+                             Dst_Firsts => Firsts, Dst_Lasts => Lasts);
+                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
+                           Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Src_E.Reg), Firsts, Lasts, ND_E);
+                           Out_Ptr := To_Unbounded_String (TmpD);
+                        end;
+                     else
+                        if ETI.Kind = TK_Record then
+                           Emit_Discriminant_Check (Ctx, To_String (Src_E.Reg), Comp_T, Is_Access => False);
+                        elsif ETI.Kind = TK_Constrained_Array then
+                           Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Src_E);
+                        end if;
+                        Out_Ptr := Src_E.Reg;
+                     end if;
+                  end;
                end if;
             end;
          else
@@ -1251,9 +1273,21 @@ package body Cg_Expr_Ops is
          Out_R   : constant String := Next_Reg (Ctx.E, "b");
       begin
          if Op_Pos = 15 and then Is_Fixed_Type (R_V.Ada_Type) and then not Is_Fixed_Type (LT) then
-            Op_PT   := R_V.Pir_Type;
-            Is_Real := False;
-            L_Reg   := To_Unbounded_String (Emit_Scalar_Coerce (Ctx, To_String (L_Reg), PT, To_String (Op_PT)));
+            declare
+               R_PT : constant String := To_String (R_V.Pir_Type);
+               Max_B : constant Natural := Max_Nat (32, Max_Nat (Int_Bits_Of_Pir (PT), Int_Bits_Of_Pir (R_PT)));
+               Use_W : constant String := Sel_Str (Max_B >= 64, "i64", "i32");
+            begin
+               Op_PT   := To_Unbounded_String (Use_W);
+               Is_Real := False;
+               if PT /= Use_W then
+                  L_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (L_Reg), PT, Use_W,
+                             Is_Unsigned => Is_Unsigned_Scalar (LT, PT)));
+               end if;
+               if R_PT /= Use_W then
+                  R_Reg := To_Unbounded_String (Emit_Int_Convert (Ctx, To_String (R_Reg), R_PT, Use_W));
+               end if;
+            end;
          elsif Is_Fixed_Type (LT) and then (To_String (R_V.Pir_Type) = "f32" or else To_String (R_V.Pir_Type) = "f64") then
             R_Reg := To_Unbounded_String (Cg_Expr_Scalar.Emit_F64_To_Fixed_Ticks (Ctx, To_String (R_Reg), To_String (R_V.Pir_Type), LT, PT));
          elsif Is_Fixed_Type (R_V.Ada_Type) and then Is_Real then
@@ -1282,7 +1316,8 @@ package body Cg_Expr_Ops is
          -- so Byte(120)+Byte(20), U32(3e9)/2, U16_64(50000)*50000, etc. use T'Base semantics!
          if not Is_Real and then (To_String (Op_PT) = "i8" or else To_String (Op_PT) = "i16" or else To_String (Op_PT) = "i32")
            and then Op_Pos in 7 .. 20
-           and then (Is_Integer_Type (LT) or else Is_Integer_Type (R_V.Ada_Type))
+           and then (Is_Integer_Type (LT) or else Is_Integer_Type (R_V.Ada_Type)
+                     or else Is_Fixed_Type (LT) or else Is_Fixed_Type (R_V.Ada_Type))
          then
             declare
                Cur_PT : constant String := To_String (Op_PT);

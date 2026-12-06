@@ -4,38 +4,91 @@
 #
 # Self-hosting bootstrap builder for ada83-pir + DIANA (pure Ada 83, zero GNAT deps).
 # Usage:
-#   build_selfhost.sh <out_dir> [--verify-stage2]
+#   build_selfhost.sh [out_dir] [--verify-stage2] [--install]
 #
-# Uses DIANA_BIN, DIANA2PIR, ADA83_BIND env overrides if set (defaults to current bin/).
+# Modes:
+#   default          : Stage 0 (current bin/ or DIANA_BIN/DIANA2PIR/ADA83_BIND) -> Stage 1
+#                      (with --verify-stage2: Stage 1 -> Stage 2, asserts Stage 1 == Stage 2 PIR)
+#   --install        : Install final self-hosted binaries into frontends/diana/bin and bin/
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ADA="$SCRIPT_DIR/ada83-pir"
-DIANA_SRC="$ROOT/frontends/diana/source"
-DIANA_FE="$ROOT/frontends/diana/frontend"
+DIANA_DIR="$ROOT/frontends/diana"
+DIANA_SRC="$DIANA_DIR/source"
+DIANA_FE="$DIANA_DIR/frontend"
 A83_SRC="$SCRIPT_DIR/src"
+PIRC="${PIRC:-$ROOT/build/pirc}"
 
-OUT_DIR="${1:-$SCRIPT_DIR/build/selfhost}"
+OUT_DIR="$SCRIPT_DIR/build/selfhost"
+VERIFY_S2=0
+DO_INSTALL=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --verify-stage2) VERIFY_S2=1 ;;
+        --install)       DO_INSTALL=1 ;;
+        -*)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+        *)
+            OUT_DIR="$arg"
+            ;;
+    esac
+done
+
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-VERIFY_S2=0
-if [ "${2:-}" = "--verify-stage2" ]; then
-    VERIFY_S2=1
-fi
+
+build_rtl_img() {
+    local d_bin="$1"
+    local rtl_dir="$2"
+    rm -rf "${rtl_dir}.tmp" "$rtl_dir"
+    mkdir -p "${rtl_dir}.tmp/ADA__LIB"
+    (
+        cd "${rtl_dir}.tmp"
+        ln -sf "$d_bin" exe
+        cp "$DIANA_DIR/share/diana/data/PARSE.TBL" .
+        cp "$DIANA_DIR/share/diana/data/DIANA.TBL" .
+        cp "$DIANA_DIR/share/diana/data/ADA__LIB.CTL" .
+        exe/loadgrmr >/dev/null
+        rm -f PARSE.TBL DIANA.TBL
+        mv '$$$$$$.TMP' PARSE.VM
+        cp "$SCRIPT_DIR/rtl/_standrd.aa" _standrd.aa
+        sh "$DIANA_DIR/share/diana/scripts/makepre" >/dev/null
+        for f in \
+            "$SCRIPT_DIR/rtl/system.aa" \
+            "$DIANA_DIR/share/diana/rtl/io__exc.aa" \
+            "$SCRIPT_DIR/rtl/text_io.aa" \
+            "$SCRIPT_DIR/rtl/seq__io.aa" \
+            "$SCRIPT_DIR/rtl/dir__io.aa" \
+            "$SCRIPT_DIR/rtl/low__io.aa" \
+            "$SCRIPT_DIR/rtl/calendar.aa" \
+            "$DIANA_DIR/share/diana/rtl/unc__dea.aa" \
+            "$DIANA_DIR/share/diana/rtl/unc__con.aa"; do
+            sh "$DIANA_DIR/share/diana/scripts/front" "$f" >/dev/null || exit 1
+        done
+        rm -f *.TMP _standrd.aa
+        touch .ready
+    )
+    mv "${rtl_dir}.tmp" "$rtl_dir"
+}
 
 build_stage() {
     local stage_dir="$1"
     local d_bin="$2"
     local d2p="$3"
     local abind="$4"
+    local rtl_img="$5"
     local opt="${OPT:--O2}"
 
     rm -rf "$stage_dir"
     mkdir -p "$stage_dir/bin"
     local lib="$stage_dir/lib"
 
-    local env_cmd=(env DIANA_BIN="$d_bin" DIANA2PIR="$d2p" ADA83_BIND="$abind")
+    local env_cmd=(env DIANA_BIN="$d_bin" DIANA2PIR="$d2p" ADA83_BIND="$abind" RTL_IMG="$rtl_img")
 
     echo "[ada83-selfhost] Building DIANA runtime library into $stage_dir ..."
     for f in \
@@ -153,32 +206,54 @@ build_stage() {
     done
 }
 
+compare_stages() {
+    local a_dir="$1"
+    local b_dir="$2"
+    local label="$3"
+    echo "=== [ada83-selfhost] Comparing $label generated PIR (fixed-point check) ==="
+    local diff_fail=0
+    for pf in "$a_dir"/lib/objs/unit_*.pir; do
+        local bn
+        bn="$(basename "$pf")"
+        if ! diff -q "$pf" "$b_dir/lib/objs/$bn" >/dev/null; then
+            echo "MISMATCH in $bn!" >&2
+            diff -u "$pf" "$b_dir/lib/objs/$bn" | head -n 40 >&2 || true
+            diff_fail=1
+        fi
+    done
+    if [ "$diff_fail" -ne 0 ]; then
+        echo "FAIL: $label PIR mismatch!" >&2
+        exit 1
+    fi
+    echo "=== PASS: $label BIT-EXACT PIR FIXED POINT ACROSS ALL $(ls "$a_dir"/lib/objs/unit_*.pir | wc -l | tr -d ' ') UNITS! ==="
+}
+
+FINAL_BIN=""
 S0_DIANA="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
 S0_D2P="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
 S0_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
+S0_RTL="${RTL_IMG:-$SCRIPT_DIR/build/rtl_lib}"
 
 if [ "$VERIFY_S2" -eq 1 ]; then
     S1_DIR="$OUT_DIR/stage1"
     S2_DIR="$OUT_DIR/stage2"
     echo "=== [ada83-selfhost] Stage 0 -> Stage 1 ==="
-    build_stage "$S1_DIR" "$S0_DIANA" "$S0_D2P" "$S0_BIND"
+    build_stage "$S1_DIR" "$S0_DIANA" "$S0_D2P" "$S0_BIND" "$S0_RTL"
     echo "=== [ada83-selfhost] Stage 1 -> Stage 2 (100% self-hosted!) ==="
-    build_stage "$S2_DIR" "$S1_DIR/bin" "$S1_DIR/bin/diana2pir" "$S1_DIR/bin/ada83_bind"
-    echo "=== [ada83-selfhost] Comparing Stage 1 vs Stage 2 generated PIR (fixed-point check) ==="
-    DIFF_FAIL=0
-    for pf in "$S1_DIR"/lib/objs/unit_*.pir; do
-        bn="$(basename "$pf")"
-        if ! diff -q "$pf" "$S2_DIR/lib/objs/$bn" >/dev/null; then
-            echo "MISMATCH in $bn!" >&2
-            diff -u "$pf" "$S2_DIR/lib/objs/$bn" | head -n 40 >&2 || true
-            DIFF_FAIL=1
-        fi
-    done
-    if [ "$DIFF_FAIL" -ne 0 ]; then
-        echo "FAIL: Stage 1 vs Stage 2 PIR mismatch!" >&2
-        exit 1
-    fi
-    echo "=== PASS: Stage 1 == Stage 2 BIT-EXACT PIR FIXED POINT ACROSS ALL $(ls "$S1_DIR"/lib/objs/unit_*.pir | wc -l | tr -d ' ') UNITS! ==="
+    build_stage "$S2_DIR" "$S1_DIR/bin" "$S1_DIR/bin/diana2pir" "$S1_DIR/bin/ada83_bind" "$S0_RTL"
+    compare_stages "$S1_DIR" "$S2_DIR" "Stage 1 vs Stage 2"
+    FINAL_BIN="$S2_DIR/bin"
 else
-    build_stage "$OUT_DIR" "$S0_DIANA" "$S0_D2P" "$S0_BIND"
+    build_stage "$OUT_DIR" "$S0_DIANA" "$S0_D2P" "$S0_BIND" "$S0_RTL"
+    FINAL_BIN="$OUT_DIR/bin"
+fi
+
+if [ "$DO_INSTALL" -eq 1 ]; then
+    echo "[ada83-selfhost] Installing self-hosted binaries from $FINAL_BIN ..."
+    mkdir -p "$DIANA_DIR/bin" "$SCRIPT_DIR/bin"
+    for p in errphase fixpre libphase loadgrmr parphase prettydi semphase writelib; do
+        cp "$FINAL_BIN/$p" "$DIANA_DIR/bin/$p"
+    done
+    cp "$FINAL_BIN/diana2pir" "$SCRIPT_DIR/bin/diana2pir"
+    cp "$FINAL_BIN/ada83_bind" "$SCRIPT_DIR/bin/ada83_bind"
 fi

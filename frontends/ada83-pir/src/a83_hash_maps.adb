@@ -23,7 +23,8 @@ package body A83_Hash_Maps is
       end if;
       New_N := M.Tbl.NBuckets * 2;
       New_Tbl := new Table_Rec (New_N);
-      New_Tbl.Count := M.Tbl.Count;
+      New_Tbl.Count   := M.Tbl.Count;
+      New_Tbl.Cur_Rev := M.Tbl.Cur_Rev;
       for I in 1 .. M.Tbl.NBuckets loop
          Cur := M.Tbl.Buckets (I);
          while Cur /= null loop
@@ -157,7 +158,9 @@ package body A83_Hash_Maps is
       Cur := M.Tbl.Buckets (B);
       while Cur /= null loop
          if Equivalent_Keys (Cur.K, Key) then
-            Cur.V := New_Item;
+            M.Tbl.Cur_Rev := M.Tbl.Cur_Rev + 1;
+            Cur.V   := New_Item;
+            Cur.Rev := M.Tbl.Cur_Rev;
             return;
          end if;
          Cur := Cur.Next;
@@ -168,7 +171,8 @@ package body A83_Hash_Maps is
          Grow (M);
          B := Bucket_Of (M.Tbl, Key);
       end if;
-      N := new Entry_Node'(K => Key, V => New_Item, Next => M.Tbl.Buckets (B));
+      M.Tbl.Cur_Rev := M.Tbl.Cur_Rev + 1;
+      N := new Entry_Node'(K => Key, V => New_Item, Rev => M.Tbl.Cur_Rev, Next => M.Tbl.Buckets (B));
       M.Tbl.Buckets (B) := N;
       M.Tbl.Count := M.Tbl.Count + 1;
    end Include;
@@ -187,7 +191,9 @@ package body A83_Hash_Maps is
       if C.Node = null then
          raise Constraint_Error;
       end if;
-      C.Node.V := New_Item;
+      M.Tbl.Cur_Rev := M.Tbl.Cur_Rev + 1;
+      C.Node.V   := New_Item;
+      C.Node.Rev := M.Tbl.Cur_Rev;
    end Replace;
 
    procedure Exclude (M : in out Map; Key : Key_Type) is
@@ -238,6 +244,27 @@ package body A83_Hash_Maps is
       end loop;
       Target := Res;
    end Copy_Map;
+
+   function Current_Rev (M : Map) return Natural is
+   begin
+      if M.Tbl = null then
+         return 0;
+      end if;
+      return M.Tbl.Cur_Rev;
+   end Current_Rev;
+
+   procedure Copy_Since_Rev (Target : out Map; Source : Map; Since_Rev : Natural) is
+      Res : Map;
+      C   : Cursor := First (Source);
+   begin
+      while Has_Element (C) loop
+         if C.Node.Rev > Since_Rev then
+            Include (Res, Key (C), Element (C));
+         end if;
+         Next (C);
+      end loop;
+      Target := Res;
+   end Copy_Since_Rev;
 
    function In_Added (List : Added_Key_Acc; K : Key_Type) return Boolean is
       N : Added_Key_Acc := List;

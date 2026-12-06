@@ -99,6 +99,19 @@ package Cg_Expr_Checks is
       Is_Global  : Boolean;
       Export_All : Boolean);
 
+   function Is_Named_Subtype_Node (Ctx : Context; TS : TREE) return Boolean;
+
+   procedure Exclude_Type_Constraints
+     (Ctx       : Context;
+      T         : TREE;
+      Anon_Only : Boolean := False);
+
+   procedure Propagate_Saved_Constraints
+     (Ctx      : Context;
+      Dst_T    : TREE;
+      Src_T    : TREE;
+      Did_Copy : in out Boolean);
+
    procedure Export_Inherited_Type_Constraints
      (Ctx    : Context;
       Dst_Id : TREE;
@@ -115,11 +128,12 @@ package Cg_Expr_Checks is
       Ov  : Var_Saved_Overlay);
 
    procedure Emit_Range_Check
-     (Ctx        : Context;
-      Val_Reg    : String;
-      Val_Pir_Ty : String;
-      Sub_Type   : TREE;
-      Tag        : String := "");
+     (Ctx         : Context;
+      Val_Reg     : String;
+      Val_Pir_Ty  : String;
+      Sub_Type    : TREE;
+      Tag         : String := "";
+      Force_Check : Boolean := False);
 
    procedure Emit_Exact_Bounds_Check
      (Ctx    : Context;

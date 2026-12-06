@@ -33,7 +33,8 @@ package body AGGRESO is
 	    ; COMP_TYPE:	TREE
 	    ; INDEX_LIST:	SEQ_TYPE
 	    ; SCALAR_LIST:	in out SEQ_TYPE
-	    ; NAMED_OTHERS_OK:	BOOLEAN := FALSE );
+	    ; NAMED_OTHERS_OK:	BOOLEAN := FALSE
+	    ; CHECK_POS_OTHERS:	BOOLEAN := TRUE );
     procedure RESOLVE_STRING_SUBAGGREGATE
 	    ( EXP:		TREE
 	    ; COMP_TYPE:	TREE
@@ -477,6 +478,12 @@ package body AGGRESO is
 	end if;
     end CHECK_ARRAY_AGG_OTHERS;
 
+    procedure RESOLVE_ARRAY_AGG_FOR_SUBTYPE
+		( EXP:			TREE
+		; SUB_TS:		TREE
+		; NAMED_OTHERS_OK:	BOOLEAN
+		; CHECK_POS_OTHERS:	BOOLEAN := TRUE );
+
     function RESOLVE_TARGET_EXP
 		( EXP:			TREE
 		; SUBTYPE_SPEC:		TREE
@@ -492,6 +499,15 @@ package body AGGRESO is
 	and then not IS_EMPTY(TYPESET)
 	and then U_TS /= CONST_VOID and then KIND(U_TS) = DN_CONSTRAINED_ARRAY then
 	    RES := RESOLVE_EXP_OR_AGGREGATE(EXP, U_TS, NAMED_OTHERS_OK => NAMED_OTHERS_OK);
+	elsif EXP /= CONST_VOID and then KIND(EXP) = DN_AGGREGATE
+	and then not IS_EMPTY(TYPESET) and then not CHECK_OTHERS
+	and then U_TS /= CONST_VOID and then KIND(U_TS) = DN_ARRAY then
+	    RESOLVE_ARRAY_AGG_FOR_SUBTYPE
+		( EXP, U_TS
+		, NAMED_OTHERS_OK => NAMED_OTHERS_OK
+		, CHECK_POS_OTHERS => FALSE );
+	    D(SM_EXP_TYPE, EXP, SUBTYPE_SPEC);
+	    RES := EXP;
 	else
 	    RES := RESOLVE_EXP(EXP, TYPESET);
 	end if;
@@ -504,7 +520,8 @@ package body AGGRESO is
     procedure RESOLVE_ARRAY_AGG_FOR_SUBTYPE
 		( EXP:			TREE
 		; SUB_TS:		TREE
-		; NAMED_OTHERS_OK:	BOOLEAN )
+		; NAMED_OTHERS_OK:	BOOLEAN
+		; CHECK_POS_OTHERS:	BOOLEAN := TRUE )
     is
 	SCALAR_LIST: SEQ_TYPE := MAKE;
 	IDX_L: SEQ_TYPE;
@@ -520,7 +537,8 @@ package body AGGRESO is
 	    , D(SM_COMP_TYPE, GET_BASE_STRUCT(SUB_TS))
 	    , IDX_L
 	    , SCALAR_LIST
-	    , NAMED_OTHERS_OK => NAMED_OTHERS_OK );
+	    , NAMED_OTHERS_OK => NAMED_OTHERS_OK
+	    , CHECK_POS_OTHERS => CHECK_POS_OTHERS );
     end RESOLVE_ARRAY_AGG_FOR_SUBTYPE;
 
     function RESOLVE_EXP_OR_AGGREGATE
@@ -751,7 +769,8 @@ package body AGGRESO is
 	    ; COMP_TYPE:	TREE
 	    ; INDEX_LIST:	SEQ_TYPE
 	    ; SCALAR_LIST:	in out SEQ_TYPE
-	    ; NAMED_OTHERS_OK:	BOOLEAN := FALSE )
+	    ; NAMED_OTHERS_OK:	BOOLEAN := FALSE
+	    ; CHECK_POS_OTHERS:	BOOLEAN := TRUE )
     is
 	GENERAL_ASSOC_S: TREE := D(AS_GENERAL_ASSOC_S, EXP);
 	INDEX:		TREE := HEAD(INDEX_LIST);
@@ -845,10 +864,11 @@ package body AGGRESO is
 	end if;
 
 	-- LRM 4.3.2(5) (AGG-04): positional associations with OTHERS require a static applicable
-	-- index constraint (KIND(INDEX) /= DN_INDEX guarantees a constrained applicable subtype).
+	-- index constraint (KIND(INDEX) /= DN_INDEX guarantees a constrained applicable subtype;
+	-- slice assignments pass CHECK_POS_OTHERS => False and validate the slice range in stmwalk.a).
 	if POSITIONAL_SEEN and then OTHERS_SEEN and then not NAMED_SEEN then
-	    if KIND(INDEX) = DN_INDEX
-	    or else not CHKSTAT.IS_STATIC_SUBTYPE(INDEX) then
+	    if (KIND(INDEX) = DN_INDEX and then CHECK_POS_OTHERS)
+	    or else (KIND(INDEX) /= DN_INDEX and then not CHKSTAT.IS_STATIC_SUBTYPE(INDEX)) then
 		ERROR(D(LX_SRCPOS, EXP),
 		      "OTHERS with positional associations requires static array subtype");
 	    end if;

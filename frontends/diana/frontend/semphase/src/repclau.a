@@ -7,6 +7,7 @@ with UARITH;
 with SEMGLOB; use SEMGLOB;
 with EXPTYPE, EXPRESO; use EXPTYPE, EXPRESO;
 with REQUTIL; use REQUTIL;
+with REDSUBP; use REDSUBP;
 with SETUTIL; use SETUTIL;
 with ATTWALK; use ATTWALK;
 with NODWALK; use NODWALK;
@@ -764,37 +765,71 @@ package body REPCLAU is
 			end if;
 			declare
 			    use UARITH;
-			    CL: constant TREE := D(SM_COMP_LIST, PREFIX_TYPE);
 			    MIN_BITS: INTEGER := 0;
-			begin
-			    if CL /= CONST_VOID and then D(AS_DECL_S, CL) /= CONST_VOID then
-				declare
-				    DL: SEQ_TYPE := LIST(D(AS_DECL_S, CL));
-				    IT: TREE;
-				    NS: SEQ_TYPE;
-				    SN: TREE;
-				    CBITS: INTEGER;
-				begin
-				    while not IS_EMPTY(DL) loop
-					POP(DL, IT);
-					if KIND(IT) = DN_VARIABLE_DECL then
-					    NS := LIST(D(AS_SOURCE_NAME_S, IT));
-					    while not IS_EMPTY(NS) loop
-						POP(NS, SN);
-						CBITS := MIN_COMP_BITS
-							( D(SM_OBJ_TYPE, SN)
-							, HONOR_EXPLICIT_SIZE => TRUE
-							, HONOR_BASE_IMPL_SIZE => TRUE );
-						if CBITS >= INTEGER'LAST - MIN_BITS then
-						    MIN_BITS := INTEGER'LAST;
-						else
-						    MIN_BITS := MIN_BITS + CBITS;
-						end if;
-					    end loop;
+
+			    function ADD_BITS(A, B: INTEGER) return INTEGER is
+			    begin
+				if B >= INTEGER'LAST - A then
+				    return INTEGER'LAST;
+				else
+				    return A + B;
+				end if;
+			    end ADD_BITS;
+
+			    function MIN_DECL_S_BITS(DS: TREE) return INTEGER is
+				DL: SEQ_TYPE;
+				IT, SN: TREE;
+				NS: SEQ_TYPE;
+				TOTAL: INTEGER := 0;
+				CBITS: INTEGER;
+			    begin
+				if DS = CONST_VOID then return 0; end if;
+				DL := LIST(DS);
+				while not IS_EMPTY(DL) loop
+				    POP(DL, IT);
+				    if KIND(IT) = DN_VARIABLE_DECL or else KIND(IT) = DN_DSCRMT_DECL then
+					NS := LIST(D(AS_SOURCE_NAME_S, IT));
+					while not IS_EMPTY(NS) loop
+					    POP(NS, SN);
+					    CBITS := MIN_COMP_BITS
+						( D(SM_OBJ_TYPE, SN)
+						, HONOR_EXPLICIT_SIZE => TRUE
+						, HONOR_BASE_IMPL_SIZE => TRUE );
+					    TOTAL := ADD_BITS(TOTAL, CBITS);
+					end loop;
+				    end if;
+				end loop;
+				return TOTAL;
+			    end MIN_DECL_S_BITS;
+
+			    function MIN_COMP_LIST_BITS(CL: TREE) return INTEGER is
+				TOTAL: INTEGER := 0;
+				VP, VN: TREE;
+				VL: SEQ_TYPE;
+				MAX_VAR, VBITS: INTEGER := 0;
+			    begin
+				if CL = CONST_VOID then return 0; end if;
+				TOTAL := MIN_DECL_S_BITS(D(AS_DECL_S, CL));
+				VP := D(AS_VARIANT_PART, CL);
+				if VP /= CONST_VOID and then KIND(VP) = DN_VARIANT_PART
+				and then D(AS_VARIANT_S, VP) /= CONST_VOID then
+				    VL := LIST(D(AS_VARIANT_S, VP));
+				    while not IS_EMPTY(VL) loop
+					POP(VL, VN);
+					if KIND(VN) = DN_VARIANT then
+					    VBITS := MIN_COMP_LIST_BITS(D(AS_COMP_LIST, VN));
+					    if VBITS > MAX_VAR then
+						MAX_VAR := VBITS;
+					    end if;
 					end if;
 				    end loop;
-				end;
-			    end if;
+				end if;
+				return ADD_BITS(TOTAL, MAX_VAR);
+			    end MIN_COMP_LIST_BITS;
+			begin
+			    MIN_BITS := ADD_BITS
+				( MIN_DECL_S_BITS(D(SM_DISCRIMINANT_S, PREFIX_TYPE))
+				, MIN_COMP_LIST_BITS(D(SM_COMP_LIST, PREFIX_TYPE)) );
 			    if GET_REC_EXTENT(PREFIX_TYPE) > MIN_BITS then
 				MIN_BITS := GET_REC_EXTENT(PREFIX_TYPE);
 			    end if;
@@ -814,6 +849,7 @@ package body REPCLAU is
 		REQUIRE_INTEGER_TYPE(EXP, TYPESET);
 		REQUIRE_UNIQUE_TYPE(EXP, TYPESET);
 		EXP := RESOLVE_EXP(EXP, TYPESET);
+		CHECK_NO_OUT_READ(EXP);
 		if GET_NAME_DEFN(PREFIX) /= CONST_VOID
 		and then KIND(GET_NAME_DEFN(PREFIX)) = DN_SUBTYPE_ID then
 		    ERROR(D(LX_SRCPOS, PREFIX), "Storage_Size clause not allowed for subtype");
@@ -1166,27 +1202,31 @@ package body REPCLAU is
 	EVAL_EXP_TYPES(EXP, TYPESET);
 	REQUIRE_TYPE(GET_BASE_TYPE(PREDEFINED_ADDRESS), EXP, TYPESET);
 	EXP := RESOLVE_EXP(EXP, TYPESET);
+	CHECK_NO_OUT_READ(EXP);
 
-	if NAME_ID /= CONST_VOID
-	and then (KIND(NAME_ID) = DN_VARIABLE_ID or else KIND(NAME_ID) = DN_CONSTANT_ID
-		  or else KIND(NAME_ID) in CLASS_SUBPROG_NAME or else KIND(NAME_ID) = DN_PACKAGE_ID
-		  or else KIND(NAME_ID) = DN_ENTRY_ID)
-	and then D(SM_ADDRESS, NAME_ID) /= CONST_VOID then
-	    ERROR(D(LX_SRCPOS, SIMPLE_NAME), "Duplicate address clause");
-	end if;
-	case KIND(NAME_ID) is
-	when DN_VARIABLE_ID | DN_CONSTANT_ID =>
-	    D(SM_ADDRESS, NAME_ID, EXP);
-	    if KIND(D(SM_OBJ_TYPE,NAME_ID)) = DN_TASK_SPEC then
-		D(SM_ADDRESS, D(SM_OBJ_TYPE,NAME_ID), EXP);
+	declare
+	    ADDR_NODE: TREE := CONST_VOID;
+	begin
+	    case KIND(NAME_ID) is
+	    when DN_VARIABLE_ID | DN_CONSTANT_ID | CLASS_SUBPROG_NAME | DN_ENTRY_ID | DN_PACKAGE_ID =>
+		ADDR_NODE := NAME_ID;
+	    when CLASS_TYPE_NAME =>
+		ADDR_NODE := D(SM_TYPE_SPEC, NAME_ID);
+	    when others =>
+		null;
+	    end case;
+	    if ADDR_NODE /= CONST_VOID then
+		if D(SM_ADDRESS, ADDR_NODE) /= CONST_VOID then
+		    ERROR(D(LX_SRCPOS, SIMPLE_NAME), "Duplicate address clause");
+		else
+		    D(SM_ADDRESS, ADDR_NODE, EXP);
+		    if (KIND(NAME_ID) = DN_VARIABLE_ID or else KIND(NAME_ID) = DN_CONSTANT_ID)
+		    and then KIND(D(SM_OBJ_TYPE, NAME_ID)) = DN_TASK_SPEC then
+			D(SM_ADDRESS, D(SM_OBJ_TYPE, NAME_ID), EXP);
+		    end if;
+		end if;
 	    end if;
-	when CLASS_SUBPROG_NAME | DN_ENTRY_ID | DN_PACKAGE_ID =>
-	    D(SM_ADDRESS, NAME_ID, EXP);
-	when CLASS_TYPE_NAME =>
-	    D(SM_ADDRESS, D(SM_TYPE_SPEC,NAME_ID), EXP);
-	when others =>
-	    null;
-	end case;
+	end;
     end;
 
     procedure RESOLVE_RECORD_REP
@@ -1232,7 +1272,13 @@ package body REPCLAU is
 	SIMPLE_NAME := MAKE_USED_NAME_ID_FROM_OBJECT (SIMPLE_NAME);
 	D(SM_DEFN, SIMPLE_NAME, NAME_ID);
 
-	WALK_ITEM_S(D(AS_PRAGMA_S,ALIGNMENT), H);
+	declare
+	    PREV_PP: constant PRAGMA_PLACE_KIND := PRAGMA_PLACE;
+	begin
+	    PRAGMA_PLACE := PP_OTHER;
+	    WALK_ITEM_S(D(AS_PRAGMA_S,ALIGNMENT), H);
+	    PRAGMA_PLACE := PREV_PP;
+	end;
 	if D(AS_EXP,ALIGNMENT) /= CONST_VOID then
 	    EVAL_EXP_TYPES(D(AS_EXP,ALIGNMENT), TYPESET);
 	    REQUIRE_INTEGER_TYPE(D(AS_EXP,ALIGNMENT),TYPESET);

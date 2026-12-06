@@ -23,6 +23,8 @@ extern func @__pir_os_exit(%code: i32) -> void cc "c" noreturn
 extern func @__pir_os_abort() -> void cc "c" noreturn
 extern func @__pir_os_set_stack_overflow_tag(%tag: ptr) -> void cc "c"
 extern func @__pir_os_stack_guard_install() -> ptr cc "c"
+extern func @__pir_os_calloc(%count: i64, %size: i64) -> ptr cc "c"
+extern func @__pir_os_free(%p: ptr) -> void cc "c"
 
 // =========================================================================
 // Predefined Ada Exception Identity Tags
@@ -261,6 +263,127 @@ export func @ada_pir_tls_alloc_buf() -> i64 cc "c" {
     %base = addr @__ada_tls_alloc
     %r = ptrtoint.i64 %base
     ret %r
+}
+
+// =========================================================================
+// Task-Inheritable Lexical Display for Separate Subunits (A83-08-01)
+// Node layout: [4 x ptr] = { prev, key, val, is_heap } (32 bytes, align 8)
+// Head pointer lives in @__ada_tls_slots[7] (TLS_SUBU_DISPLAY) and is
+// inherited by child tasks at activation so parent activation memory and
+// elaboration flags are shared across OS threads while concurrent callers
+// and recursive activations stay isolated.
+// =========================================================================
+
+export func @__ada_display_get() -> ptr cc "c" {
+.entry:
+    %base = addr @__ada_tls_slots
+    %ep = elem_ptr i64, %base, 7
+    %v = load.i64 %ep, align 8
+    %p = inttoptr.ptr %v
+    ret %p
+}
+
+export func @__ada_display_push(%node: ptr, %key: ptr, %val: ptr) -> void cc "c" {
+.entry:
+    %base = addr @__ada_tls_slots
+    %ep = elem_ptr i64, %base, 7
+    %old_i = load.i64 %ep, align 8
+    %old = inttoptr.ptr %old_i
+    %f0 = elem_ptr ptr, %node, 0
+    store.ptr %old, %f0, align 8
+    %f1 = elem_ptr ptr, %node, 1
+    store.ptr %key, %f1, align 8
+    %f2 = elem_ptr ptr, %node, 2
+    store.ptr %val, %f2, align 8
+    %f3 = elem_ptr ptr, %node, 3
+    store.ptr 0, %f3, align 8
+    %ni = ptrtoint.i64 %node
+    store.i64 %ni, %ep, align 8
+    ret
+}
+
+export func @__ada_display_alloc_push(%key: ptr, %sz: i64) -> ptr cc "c" {
+.entry:
+    %tot = add.i64 %sz, 32
+    %buf = call @__pir_os_calloc(1, %tot)
+    %is_null = cmp_eq.ptr %buf, 0
+    br %is_null, .oom, .ok
+.oom:
+    call @ada_pir_raise_id(3)
+    unreachable
+.ok:
+    %val = ptr_add.i64 %buf, 32
+    %base = addr @__ada_tls_slots
+    %ep = elem_ptr i64, %base, 7
+    %old_i = load.i64 %ep, align 8
+    %old = inttoptr.ptr %old_i
+    %f0 = elem_ptr ptr, %buf, 0
+    store.ptr %old, %f0, align 8
+    %f1 = elem_ptr ptr, %buf, 1
+    store.ptr %key, %f1, align 8
+    %f2 = elem_ptr ptr, %buf, 2
+    store.ptr %val, %f2, align 8
+    %f3 = elem_ptr ptr, %buf, 3
+    %one = inttoptr.ptr 1
+    store.ptr %one, %f3, align 8
+    %bi = ptrtoint.i64 %buf
+    store.i64 %bi, %ep, align 8
+    ret %val
+}
+
+export func @__ada_display_lookup(%key: ptr) -> ptr cc "c" {
+.entry:
+    %base = addr @__ada_tls_slots
+    %ep = elem_ptr i64, %base, 7
+    %head_i = load.i64 %ep, align 8
+    %head = inttoptr.ptr %head_i
+    jmp .loop(%head)
+.loop(%cur: ptr):
+    %at_end = cmp_eq.ptr %cur, 0
+    br %at_end, .miss, .chk(%cur)
+.chk(%c: ptr):
+    %fk = elem_ptr ptr, %c, 1
+    %k = load.ptr %fk, align 8
+    %hit = cmp_eq.ptr %k, %key
+    br %hit, .found(%c), .next(%c)
+.found(%f: ptr):
+    %fv = elem_ptr ptr, %f, 2
+    %v = load.ptr %fv, align 8
+    ret %v
+.next(%n: ptr):
+    %fp = elem_ptr ptr, %n, 0
+    %nxt = load.ptr %fp, align 8
+    jmp .loop(%nxt)
+.miss:
+    ret %key
+}
+
+export func @__ada_display_pop_to(%saved: ptr) -> void cc "c" {
+.entry:
+    %base = addr @__ada_tls_slots
+    %ep = elem_ptr i64, %base, 7
+    %head_i = load.i64 %ep, align 8
+    %head = inttoptr.ptr %head_i
+    jmp .loop(%head)
+.loop(%cur: ptr):
+    %done1 = cmp_eq.ptr %cur, %saved
+    %done2 = cmp_eq.ptr %cur, 0
+    %done = or.i8 %done1, %done2
+    br %done, .finish, .step(%cur)
+.step(%c: ptr):
+    %fp = elem_ptr ptr, %c, 0
+    %nxt = load.ptr %fp, align 8
+    %fh = elem_ptr ptr, %c, 3
+    %hv = load.ptr %fh, align 8
+    %is_heap = cmp_ne.ptr %hv, 0
+    br %is_heap, .do_free(%c, %nxt), .loop(%nxt)
+.do_free(%cf: ptr, %nx: ptr):
+    call @__pir_os_free(%cf)
+    jmp .loop(%nx)
+.finish:
+    %si = ptrtoint.i64 %saved
+    store.i64 %si, %ep, align 8
+    ret
 }
 
 // =========================================================================

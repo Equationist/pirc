@@ -47,8 +47,8 @@ package body Cg_Stmt_Generics is
                   New_TI.Body_Fn := To_Unbounded_String (Gen_Body_Export_Sym (Exp_Pfx, Nm, GBK_Task_Body));
                   if Ctx.Enable_Checks then
                      New_TI.Elab_Flag     := To_Unbounded_String (Gen_Body_Export_Sym (Exp_Pfx, Nm, GBK_Task_Elab));
-                     New_TI.Elab_Is_Local := False;
-                     New_TI.Elab_Is_Tls   := False;
+                     New_TI.Elab_Is_Local   := False;
+                     New_TI.Elab_Is_Display := False;
                   end if;
                end;
             end if;
@@ -1219,7 +1219,6 @@ package body Cg_Stmt_Generics is
             Emit_Check_Elab_Flag_Ptr (Ctx, To_String (Flag_Ptr), "gpe");
          else
             if Length (GSym_U) = 0 and then not Is_Void_Tree (Gen_Id) and then Is_Library_Level (Gen_Id)
-              and then Gen_Name /= "LENGTH_CHECK" and then Gen_Name /= "ENUM_CHECK"
               and then not Is_Predefined_Top_Pkg (D (XD_REGION, Canonical_Def (Gen_Id)), "TEXT_IO")
             then
                declare
@@ -1325,6 +1324,59 @@ package body Cg_Stmt_Generics is
                      Var_Maps.Include (Ext_Vars, Tree_Key (Can_Id), VInfo);
                   end;
                end loop;
+            end;
+         elsif KIND (It) = DN_RENAMES_OBJ_DECL then
+            -- Bind outer library generic body-local object renaming (exported as @ada_rnp__ / @ada_rnd__ with Exp_Pfx)
+            declare
+               Can_Id : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, It));
+            begin
+               if not Is_Void_Tree (Can_Id) then
+                  declare
+                     Ada_T    : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, Can_Id));
+                     TI       : constant Type_Info := Get_Type_Info (Ctx, Ada_T);
+                     Exp_Name : constant String := Exp_Pfx & Qualified_Ada_Name (Can_Id);
+                     Src_N    : constant TREE := D (AS_NAME, It);
+                     Is_Arr_D : constant Boolean :=
+                       TI.Kind = TK_Unconstrained_Array
+                       or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
+                       or else (not Is_Void_Tree (Src_N) and then KIND (Src_N) = DN_SLICE);
+                     VInfo    : Var_Info;
+                  begin
+                     if Is_Arr_D then
+                        declare
+                           GSym : constant String := "@ada_rnd__" & Exp_Name;
+                        begin
+                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                           VInfo.Kind        := VK_Dyn_Array;
+                           VInfo.Has_Desc    := True;
+                           VInfo.Desc_Global := To_Unbounded_String (GSym);
+                           VInfo.Pir_Name    := To_Unbounded_String (GSym);
+                           VInfo.Pir_Type    := To_Unbounded_String ("ptr");
+                           VInfo.NDims       := Max_Int (1, Min_Int (TI.NDims, Max_Array_Dims));
+                        end;
+                     else
+                        declare
+                           GSym : constant String := "@ada_rnp__" & Exp_Name;
+                        begin
+                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                           VInfo.Kind     := VK_Global_Ptr;
+                           VInfo.Pir_Name := To_Unbounded_String (GSym);
+                           VInfo.Pir_Type := TI.Pir_Type;
+                        end;
+                     end if;
+                     if TI.Kind = TK_Record then
+                        declare
+                           CSym : constant String := "@ada_rnc__" & Exp_Name;
+                        begin
+                           Add_Global_Decl (Ctx.E, CSym, "extern " & CSym & " = global i8, align 1");
+                           VInfo.Con_Global := To_Unbounded_String (CSym);
+                        end;
+                     end if;
+                     VInfo.Ada_Type := Ada_T;
+                     VInfo.Align    := TI.Align;
+                     Var_Maps.Include (Ext_Vars, Tree_Key (Can_Id), VInfo);
+                  end;
+               end if;
             end;
          elsif KIND (It) = DN_EXCEPTION_DECL then
             -- H18: Preserve outer library generic body-local exception identity!
@@ -1782,54 +1834,16 @@ package body Cg_Stmt_Generics is
                                     else
                                        Emit_Subtypes_Match_Check (Ctx, D (SM_OBJ_TYPE, FID), D (SM_OBJ_TYPE, AID), For_Generic => True);
                                     end if;
-                                    Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (Canonical_Def (FID)), Canonical_Def (AID));
-                                    Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (FID), Canonical_Def (AID));
                                  end loop;
                               end;
                            end if;
                         end;
                      end if;
                   end if;
-                  Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (F_Tid), A_Sid);
-                  if not Is_Void_Tree (F_Ts) and then not Is_Void_Tree (A_Ts) then
-                     Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (F_Ts), A_Ts);
-                     -- P6-W7.9: Also map Base_Type_Spec(F_Ts) -> Base_Type_Spec(A_Ts) for formal constrained array/access!
-                     declare
-                        F_BT : constant TREE := Base_Type_Spec (F_Ts);
-                        A_BT : constant TREE := Base_Type_Spec (A_Ts);
-                     begin
-                        if not Is_Void_Tree (F_BT) and then F_BT /= F_Ts and then not Is_Void_Tree (A_BT) then
-                           Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (F_BT), A_BT);
-                        end if;
-                     end;
-                  end if;
+                  Bind_One_Formal_Type_Subst (Ctx, FItem, ADecl);
                end;
             elsif KIND (FItem) = DN_SUBPROG_ENTRY_DECL and then KIND (ADecl) = DN_SUBPROG_ENTRY_DECL then
-               declare
-                  F_Sid  : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, FItem));
-                  A_Unit : constant TREE := D (AS_UNIT_KIND, ADecl);
-               begin
-                  if not Is_Void_Tree (A_Unit) and then KIND (A_Unit) = DN_RENAMES_UNIT then
-                     declare
-                        RN    : constant TREE := D (AS_NAME, A_Unit);
-                        A_Sid : constant TREE := Canonical_Def (D (AS_SOURCE_NAME, ADecl));
-                        A_Sub : TREE := CONST_VOID;
-                     begin
-                        if not Is_Void_Tree (RN) and then KIND (RN) /= DN_ATTRIBUTE then
-                           A_Sub := Canonical_Def (Get_Name_Defn (RN));
-                        end if;
-                        if (not Is_Void_Tree (RN) and then KIND (RN) = DN_ATTRIBUTE)
-                          or else (not Is_Void_Tree (A_Sid) and then Renamed_Entry_Maps.Contains (Ctx.Renamed_Entries, Tree_Key (A_Sid)))
-                          or else (not Is_Void_Tree (A_Sub) and then KIND (A_Sub) = DN_ENTRY_ID)
-                        then
-                           -- Attribute default or task entry / renamed-entry actual: map to ADecl's ID
-                           Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (F_Sid), A_Sid);
-                        else
-                           Tree_Maps.Include (Ctx.Generic_Subst, Tree_Key (F_Sid), A_Sub);
-                        end if;
-                     end;
-                  end if;
-               end;
+               Bind_One_Formal_Subp_Subst (Ctx, FItem, ADecl, Resolve_Renamed => True);
             end if;
          end if;
       end loop;
@@ -2002,11 +2016,10 @@ package body Cg_Stmt_Generics is
    end Emit_Generic_Subp_Inst_Body;
 
    procedure Snapshot_Nested_Gen_Envs
-     (Ctx           : Context;
-      Gen_Is_Global : Boolean;
-      Pre_Var_Keys  : U32_Sets.Set;
-      Pre_Sub_Keys  : U32_Sets.Set;
-      Pre_Tsk_Keys  : U32_Sets.Set)
+     (Ctx       : Context;
+      Pre_V_Rev : Natural;
+      Pre_S_Rev : Natural;
+      Pre_T_Rev : Natural)
    is
       Cur_Tag    : constant String := To_String (Ctx.Gen_Inst_Tag);
       Body_Vars  : Var_Maps.Map;
@@ -2016,64 +2029,10 @@ package body Cg_Stmt_Generics is
       if Nested_Gen_Vecs.Is_Empty (Ctx.Gen_Body_Nested_Gens) then
          return;
       end if;
-      -- Snapshot outer generic body Exc_Tags, Vars, Subps, and Tasks via key-diff (Static #11: preserves VK_Const_Int/Float & Gen_Export_Pfx!)
-      declare
-         C : Var_Maps.Cursor := Var_Maps.First (Ctx.Vars);
-      begin
-         while Var_Maps.Has_Element (C) loop
-         declare
-            VK    : constant Unsigned_32 := Var_Maps.Key (C);
-            VI    : constant Var_Info := Var_Maps.Element (C);
-            Cap_K : constant Unsigned_64 := Gen_Env_Key (Cur_Tag, VK);
-         begin
-            if not U32_Sets.Contains (Pre_Var_Keys, VK)
-              or else (Cur_Tag'Length > 0 and then A83_Strings.Index (To_String (VI.Pir_Name), Cur_Tag) > 0)
-              or else (Cur_Tag'Length > 0 and then A83_Strings.Index (To_String (VI.Desc_Global), Cur_Tag) > 0)
-              or else (not Gen_Is_Global and then U64_Cap_Maps.Contains (Ctx.Gen_Cap_Slots, Cap_K))
-            then
-               Var_Maps.Include (Body_Vars, VK, VI);
-            end if;
-         end;
-                  Var_Maps.Next (C);
-         end loop;
-      end;
-      declare
-         C : Subp_Maps.Cursor := Subp_Maps.First (Ctx.Subps);
-      begin
-         while Subp_Maps.Has_Element (C) loop
-         declare
-            SK   : constant Unsigned_32 := Subp_Maps.Key (C);
-            SI_E : constant Subp_Info := Subp_Maps.Element (C);
-         begin
-            if not U32_Sets.Contains (Pre_Sub_Keys, SK)
-              or else (Cur_Tag'Length > 0
-                       and then A83_Strings.Index (To_String (SI_E.Pir_Name), Cur_Tag) > 0)
-            then
-               Subp_Maps.Include (Body_Subp, SK, SI_E);
-            end if;
-         end;
-                  Subp_Maps.Next (C);
-         end loop;
-      end;
-      declare
-         C : Task_Maps.Cursor := Task_Maps.First (Ctx.Tasks);
-      begin
-         while Task_Maps.Has_Element (C) loop
-         declare
-            TK_E : constant Unsigned_32 := Task_Maps.Key (C);
-            TI_E : constant Task_Info := Task_Maps.Element (C);
-         begin
-            if not U32_Sets.Contains (Pre_Tsk_Keys, TK_E)
-              or else (Cur_Tag'Length > 0 and then
-                       (To_String (TI_E.Inst_Tag) = Cur_Tag
-                        or else A83_Strings.Index (To_String (TI_E.Body_Fn), Cur_Tag) > 0))
-            then
-               Task_Maps.Include (Body_Tasks, TK_E, TI_E);
-            end if;
-         end;
-                  Task_Maps.Next (C);
-         end loop;
-      end;
+      -- Exact revision-based capture of every Var/Subp/Task written during this generic instance!
+      Var_Maps.Copy_Since_Rev (Body_Vars, Ctx.Vars, Pre_V_Rev);
+      Subp_Maps.Copy_Since_Rev (Body_Subp, Ctx.Subps, Pre_S_Rev);
+      Task_Maps.Copy_Since_Rev (Body_Tasks, Ctx.Tasks, Pre_T_Rev);
       for I in 0 .. Nested_Gen_Vecs.Length (Ctx.Gen_Body_Nested_Gens) - 1 loop
          declare
             NGE : constant Nested_Gen_Entry := Nested_Gen_Vecs.Element (Ctx.Gen_Body_Nested_Gens, I);
@@ -2124,6 +2083,9 @@ package body Cg_Stmt_Generics is
       Body_Only     : Boolean;
       Pkg_Gid       : Integer_64;
       Saved_Pkg_G   : Integer_64;
+      Pre_V_Rev     : Natural;
+      Pre_S_Rev     : Natural;
+      Pre_T_Rev     : Natural;
       Has_Dyn       : in out Boolean)
    is
       Inst_Spec : constant TREE := D (SM_SPEC, Inst_Id);
@@ -2219,28 +2181,7 @@ package body Cg_Stmt_Generics is
          declare
             Sub_Dyn       : Boolean;
             Saved_Exp_Pfx : constant Unbounded_String := Ctx.Gen_Export_Pfx;
-            Pre_Var_Keys  : U32_Sets.Set;
-            Pre_Sub_Keys  : U32_Sets.Set;
-            Pre_Tsk_Keys  : U32_Sets.Set;
          begin
-            declare
-               C : Var_Maps.Cursor := Var_Maps.First (Ctx.Vars);
-            begin
-               while Var_Maps.Has_Element (C) loop U32_Sets.Include (Pre_Var_Keys, Var_Maps.Key (C));                   Var_Maps.Next (C);
-               end loop;
-            end;
-            declare
-               C : Subp_Maps.Cursor := Subp_Maps.First (Ctx.Subps);
-            begin
-               while Subp_Maps.Has_Element (C) loop U32_Sets.Include (Pre_Sub_Keys, Subp_Maps.Key (C));                   Subp_Maps.Next (C);
-               end loop;
-            end;
-            declare
-               C : Task_Maps.Cursor := Task_Maps.First (Ctx.Tasks);
-            begin
-               while Task_Maps.Has_Element (C) loop U32_Sets.Include (Pre_Tsk_Keys, Task_Maps.Key (C));                   Task_Maps.Next (C);
-               end loop;
-            end;
             if Export_All and then Ctx.Cur_Subp_Key = 0 and then Is_Library_Level (Inst_Id)
               and then not Is_Void_Tree (Inst_Spec) and then KIND (Inst_Spec) = DN_PACKAGE_SPEC
               and then (Spec_Has_Gen (D (AS_DECL_S1, Inst_Spec)) or else Spec_Has_Gen (D (AS_DECL_S2, Inst_Spec)))
@@ -2253,7 +2194,7 @@ package body Cg_Stmt_Generics is
               Has_Dyn    => Sub_Dyn);
             Ctx.Gen_Export_Pfx := Saved_Exp_Pfx;
             if Sub_Dyn then Has_Dyn := True; end if;
-            Snapshot_Nested_Gen_Envs (Ctx, Gen_Is_Global, Pre_Var_Keys, Pre_Sub_Keys, Pre_Tsk_Keys);
+            Snapshot_Nested_Gen_Envs (Ctx, Pre_V_Rev, Pre_S_Rev, Pre_T_Rev);
             if Pkg_Gid /= 0 then
                Ctx.Cur_Task_Group_Id := Saved_Pkg_G;
             end if;
@@ -2351,6 +2292,9 @@ package body Cg_Stmt_Generics is
          Gen_Is_Global : constant Boolean := (Ctx.Cur_Subp_Key = 0) or else Ctx.Has_Stubs;
          Saved_Pkg_G   : constant Integer_64 := Ctx.Cur_Task_Group_Id;
          Pkg_Gid       : Integer_64 := 0;
+         Pre_V_Rev     : constant Natural := Var_Maps.Current_Rev (Ctx.Vars);
+         Pre_S_Rev     : constant Natural := Subp_Maps.Current_Rev (Ctx.Subps);
+         Pre_T_Rev     : constant Natural := Task_Maps.Current_Rev (Ctx.Tasks);
          Sub_Dyn       : Boolean;
 
          procedure Restore_Overlays is
@@ -2423,7 +2367,9 @@ package body Cg_Stmt_Generics is
             if KIND (GBody) = DN_SUBPROGRAM_BODY then
                Emit_Generic_Subp_Inst_Body (Ctx, Inst_Id, Gen_Id, Gen_Key, GBody, Export_All, Body_Only);
             elsif KIND (GBody) = DN_PACKAGE_BODY or else KIND (GBody) = DN_BLOCK_BODY then
-               Emit_Generic_Pkg_Inst_Body (Ctx, Inst_Id, Gen_Id, GBody, Gen_Is_Global, Export_All, Body_Only, Pkg_Gid, Saved_Pkg_G, Has_Dyn);
+               Emit_Generic_Pkg_Inst_Body
+                 (Ctx, Inst_Id, Gen_Id, GBody, Gen_Is_Global, Export_All, Body_Only, Pkg_Gid, Saved_Pkg_G,
+                  Pre_V_Rev, Pre_S_Rev, Pre_T_Rev, Has_Dyn);
             end if;
             Restore_Eval_State (Ctx, Saved_Eval);
          end;
