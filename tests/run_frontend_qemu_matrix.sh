@@ -11,7 +11,6 @@
 #   - c3-pir     (C3)
 #   - hare-pir   (Hare, 64-bit little-endian targets)
 #   - blaise-pir (Blaise / Object Pascal)
-#   - ada95-pir  (Ada 95)
 # links each frontend's compiled code with a shared PIR main() caller + bare-metal
 # startup runtime, and EXECUTES EVERY COMBO LIVE on QEMU (or native macOS/Rosetta2),
 # verifying the exact return value 42!
@@ -131,31 +130,6 @@ end;
 end.
 EOF
 
-cat > "$TMP/fe.adb" <<'EOF'
-package Fe_Pkg is
-   function Fe_Compute (A, B : Integer) return Integer;
-   pragma Export (C, Fe_Compute, "fe_compute");
-end Fe_Pkg;
-package body Fe_Pkg is
-   function Fib (N : Integer) return Integer is
-   begin
-      if N <= 1 then
-         return N;
-      else
-         return Fib (N - 1) + Fib (N - 2);
-      end if;
-   end Fib;
-   function Fe_Compute (A, B : Integer) return Integer is
-      S : Integer := 0;
-   begin
-      for I in 1 .. B loop
-         S := S + I;
-      end loop;
-      return Fib (A) + S + A * 2;
-   end Fe_Compute;
-end Fe_Pkg;
-EOF
-
 # Shared PIR main() callers
 cat > "$TMP/main_std.pir" <<'EOF'
 extern func @fe_compute(%a: i32, %b: i32) -> i32 cc "c"
@@ -184,20 +158,6 @@ export func @TObject_AfterConstruction(%self: ptr) -> void cc "c" {
 export func @main() -> i32 cc "c" {
 .entry:
     %r = call @fe_mod_fe_compute(7, 5)
-    ret %r
-}
-EOF
-
-cat > "$TMP/main_ada95.pir" <<'EOF'
-export @__ada_atc_active = global i32 = 0, align 4
-export func @__ada_atc_check() -> void cc "c" {
-.entry:
-    ret
-}
-extern func @fe_compute(%a: i32, %b: i32) -> i32 cc "c"
-export func @main() -> i32 cc "c" {
-.entry:
-    %r = call @fe_compute(7, 5)
     ret %r
 }
 EOF
@@ -257,8 +217,6 @@ compile_fe_asm() {
             PIRC="$PIRC" "$ROOT/frontends/hare-pir/bin/hare-pir" --no-main-wrapper --target="$tgt" -O2 -S "$TMP/fe.ha" -o "$out_s" ;;
         blaise)
             PIRC="$PIRC" "$ROOT/frontends/blaise-pir/bin/blaise-pir" --target="$tgt" -O2 -S "$TMP/fe.pas" -o "$out_s" ;;
-        ada95)
-            PIRC="$PIRC" "$ROOT/frontends/ada95-pir/ada95-pir" --no-checks --target="$tgt" -O2 -S "$TMP/fe.adb" -o "$out_s" ;;
         *) return 1 ;;
     esac
 }
@@ -366,7 +324,6 @@ run_combo() {
     local key="$1" tgt="$2" fe="$3"
     local main_pir="$TMP/main_std.pir"
     [ "$fe" = "blaise" ] && main_pir="$TMP/main_blaise.pir"
-    [ "$fe" = "ada95" ]  && main_pir="$TMP/main_ada95.pir"
 
     local fe_s="$TMP/work_fe.s"
     local main_s="$TMP/work_main.s"
@@ -579,7 +536,6 @@ FRONTENDS=()
 [ -x "$ROOT/frontends/c3-pir/bin/c3-pir" ] && FRONTENDS+=("c3")
 [ -x "$ROOT/frontends/hare-pir/bin/hare-pir" ] && FRONTENDS+=("hare")
 [ -x "$ROOT/frontends/blaise-pir/bin/blaise-pir" ] && FRONTENDS+=("blaise")
-[ -x "$ROOT/frontends/ada95-pir/ada95-pir" ] && [ -x "$ROOT/frontends/ada95-pir/bin/ada95c" ] && FRONTENDS+=("ada95")
 
 PASS=0
 FAIL=0

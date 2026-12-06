@@ -297,23 +297,6 @@ EOF
     fi
   done
 fi
-
-if [ -x "$ROOT/frontends/ada95-pir/ada95-pir" ] && [ -x "$ROOT/frontends/ada95-pir/bin/ada95c" ]; then
-  FE_CHECKED=$((FE_CHECKED + 1))
-  cat > "$TMP/fe.adb" <<'EOF'
-function Add_Mul (A, B : Integer) return Integer is
-begin
-   return A * 3 + B;
-end Add_Mul;
-EOF
-  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-openbsd loongarch64-unknown-linux-gnu; do
-    if PIRC="$PIRC" "$ROOT/frontends/ada95-pir/ada95-pir" --target="$tgt" -O2 -S "$TMP/fe.adb" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
-      ok
-    else
-      fail "ada95-pir $tgt: $(head -n 3 "$TMP/err.txt")"
-    fi
-  done
-fi
 echo "  Verified $FE_CHECKED built frontends across cross-targets"
 
 echo ""

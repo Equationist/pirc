@@ -24,11 +24,6 @@ a.out
 /frontends/ada83-pir/obj/
 /frontends/ada83-pir/build/
 
-# Frontends: ada95-pir build outputs
-/frontends/ada95-pir/bin/
-/frontends/ada95-pir/obj/
-/frontends/ada95-pir/build/
-
 # Frontends: zig-pir build outputs & fetched upstream Zig
 /frontends/zig-pir/bin/
 /frontends/zig-pir/build/
@@ -69,7 +64,3 @@ a.out
 !frontends/diana/frontend/*/src/*.a
 !frontends/diana/misc/*.a
 !frontends/diana/source/*.a
-
-# ACATS 2.6 Ada 95 test sources use .A extension (do not ignore as C static archives)
-!tests/acats26/**/*.A
-!tests/acats26/**/*.a
