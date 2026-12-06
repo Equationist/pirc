@@ -46,10 +46,6 @@ a.out
 /frontends/nim-pir/bin/
 /frontends/nim-pir/build/
 
-# Frontends: odin-pir build outputs & fetched upstream Odin
-/frontends/odin-pir/bin/
-/frontends/odin-pir/build/
-
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/
