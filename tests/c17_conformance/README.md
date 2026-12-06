@@ -18,15 +18,18 @@ Every test is validated against a strict ISO C17 reference compiler (`clang -std
 ## Usage
 
 ```sh
+# Build the C17 conformance runner
+make -C tests/c17_conformance
+
 # Run the full C17 suite on slimcc-pir + pirc at -O2 with PIR HIR verification
-python3 tests/c17_conformance/run_c17.py --opt O2 --verify-pir --verbose
+./tests/c17_conformance/run_c17 --opt O2 --verify-pir --verbose
 
 # Run across all optimization levels (-O0, -O1, -O2)
-python3 tests/c17_conformance/run_c17.py --opt all --verbose
+./tests/c17_conformance/run_c17 --opt all --verbose
 
 # Validate the suite itself against host clang (-std=c17 -pedantic-errors)
-python3 tests/c17_conformance/run_c17.py --compiler clang --opt O2 --verbose
+./tests/c17_conformance/run_c17 --compiler clang --opt O2 --verbose
 
 # Filter by class, section, or regex
-python3 tests/c17_conformance/run_c17.py --classes c,l --filter "atomic|tls" --opt all --verbose
+./tests/c17_conformance/run_c17 --classes c,l --filter "atomic|tls" --opt all --verbose
 ```

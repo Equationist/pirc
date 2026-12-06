@@ -21,6 +21,9 @@ PIRC="${1:-$ROOT/build/pirc}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pir_fe_qemu.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+PIR_TIMEOUT="$TMP/pir_run_timeout"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror "$ROOT/tests/tools/pir_run_timeout.c" -o "$PIR_TIMEOUT"
+
 CLANG=""
 for cand in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
     if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then CLANG="$cand"; break; fi
@@ -226,31 +229,18 @@ compile_fe_asm() {
 # ---------------------------------------------------------------------------
 run_pir_exit_cmd() {
     local raw="$TMP/qemu_raw.out"
-    rm -f "$raw"
-    python3 -c '
-import subprocess, sys
-with open(sys.argv[1], "wb") as fo, open(sys.argv[2], "wb") as fe:
-    try:
-        subprocess.run(sys.argv[3:], stdout=fo, stderr=fe, timeout=15)
-    except subprocess.TimeoutExpired:
-        pass
-' "$raw" "$TMP/qemu.err" "$@" || true
-    if grep -q "<<PIR_EXIT:[0-9][0-9]*>>" "$raw" 2>/dev/null; then
-        sed -n 's/.*<<PIR_EXIT:\([0-9][0-9]*\)>>.*/\1/p' "$raw" | tail -n 1
-    else
-        echo "255"
-    fi
+    local stripped="$TMP/qemu_stripped.out"
+    rm -f "$raw" "$stripped"
+    "$PIR_TIMEOUT" --stdout "$raw" --stderr "$TMP/qemu.err" 15 "$@" || true
+    local rc=0
+    "$PIR_TIMEOUT" --strip-pir-exit "$raw" "$stripped" || rc=$?
+    echo "$rc"
 }
 
 run_semihost_cmd() {
-    python3 -c '
-import subprocess, sys
-try:
-    r = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    print(r.returncode)
-except subprocess.TimeoutExpired:
-    print(255)
-' "$@"
+    local rc=0
+    "$PIR_TIMEOUT" --devnull --timeout-rc 255 15 "$@" || rc=$?
+    echo "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -472,24 +462,11 @@ run_combo() {
             "$CLANG" --target=avr -mmcu=atmega1280 -c "$main_s" -o "$main_o" 2>>"$TMP/err.txt" &&
             "$CLANG" --target=avr -mmcu=atmega1280 -c "$fe_s" -o "$fe_o" 2>>"$TMP/err.txt" &&
             "$LLD" -T "$ROOT/runtime/avr_mega1280.ld" "$TMP/rt_avr_s.o" "$TMP/rt_avr_c.o" "$main_o" "$fe_o" -o "$elf" 2>>"$TMP/err.txt" || { echo "LINK_FAIL"; return 1; }
-            rc="$(python3 - "$(find_qemu qemu-system-avr)" "$elf" "$TMP/avr.out" "$TMP/avr.ec" <<'PY'
-import os, subprocess, sys, time
-qemu, elf, out_f, ec_f = sys.argv[1:5]
-for f in (out_f, ec_f):
-    if os.path.exists(f): os.remove(f)
-p = subprocess.Popen([qemu, "-M", "mega", "-display", "none", "-no-reboot",
-    "-serial", "file:" + out_f, "-serial", "file:" + ec_f, "-bios", elf],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-t0 = time.time(); ec = 255
-while time.time() - t0 < 8.0:
-    if os.path.exists(ec_f) and os.path.getsize(ec_f) > 0:
-        time.sleep(0.008)
-        with open(ec_f, "rb") as fh: ec = fh.read(1)[0]
-        break
-    time.sleep(0.004)
-p.kill(); p.wait(); print(ec)
-PY
-            )" ;;
+            rm -f "$TMP/avr.out" "$TMP/avr.ec"
+            rc=0
+            "$PIR_TIMEOUT" --poll-byte 8 "$TMP/avr.ec" "$(find_qemu qemu-system-avr)" \
+                -M mega -display none -no-reboot \
+                -serial "file:$TMP/avr.out" -serial "file:$TMP/avr.ec" -bios "$elf" || rc=$? ;;
     esac
     echo "$rc"
     [ "$rc" = "42" ]

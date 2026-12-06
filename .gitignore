@@ -60,3 +60,10 @@ a.out
 !frontends/diana/frontend/*/src/*.a
 !frontends/diana/misc/*.a
 !frontends/diana/source/*.a
+
+# Compiled C99 test runner binaries & test caches
+/tests/tools/pir_run_timeout
+/tests/c99_conformance/run_c99
+/tests/c17_conformance/run_c17
+/tests/acvc83/run_acvc83
+/tests/acvc83/.support_lib/

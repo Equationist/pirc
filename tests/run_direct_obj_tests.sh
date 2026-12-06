@@ -16,6 +16,9 @@ BIN="${1:-./build/pirc}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_dirobj.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+PIR_TIMEOUT="$TMP_DIR/pir_run_timeout"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_run_timeout.c -o "$PIR_TIMEOUT"
+
 OBJDUMP="$(xcrun -f objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || command -v objdump 2>/dev/null || true)"
 
 PASS=0
@@ -424,87 +427,87 @@ if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
         "$CLANG_X" --target=riscv64-unknown-elf -march=rv64imafd -mabi=lp64d -mcmodel=medany -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_rv64.c -o "$TMP_DIR/rt_rv64_c.o"
         run_live_smoke rv64 riscv64-unknown-elf \
             "\"$LLD_X\" -T runtime/rv64_virt.ld \"$TMP_DIR/rt_rv64_s.o\" \"$TMP_DIR/rt_rv64_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-riscv64 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-riscv64 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
     fi
     if command -v qemu-system-riscv32 >/dev/null 2>&1; then
         "$CLANG_X" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -c runtime/pir_rt_rv32.S -o "$TMP_DIR/rt_rv32_s.o"
         "$CLANG_X" --target=riscv32-unknown-elf -march=rv32imafd -mabi=ilp32d -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_rv32.c -o "$TMP_DIR/rt_rv32_c.o"
         run_live_smoke rv32 riscv32-unknown-elf \
             "\"$LLD_X\" -T runtime/rv32_virt.ld \"$TMP_DIR/rt_rv32_s.o\" \"$TMP_DIR/rt_rv32_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-riscv32 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-riscv32 -M virt -bios none -nographic -monitor none -kernel \"\$elf\""
     fi
     if command -v qemu-system-loongarch64 >/dev/null 2>&1; then
         "$CLANG_X" --target=loongarch64-unknown-elf -march=loongarch64 -mabi=lp64d -fno-pic -c runtime/pir_rt_loongarch64.S -o "$TMP_DIR/rt_la64_s.o"
         "$CLANG_X" --target=loongarch64-unknown-elf -march=loongarch64 -mabi=lp64d -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_loongarch64.c -o "$TMP_DIR/rt_la64_c.o"
         run_live_smoke loongarch64 loongarch64-unknown-elf \
             "\"$LLD_X\" -T runtime/loongarch64_virt.ld \"$TMP_DIR/rt_la64_s.o\" \"$TMP_DIR/rt_la64_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-loongarch64 -M virt -nographic -monitor none -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-loongarch64 -M virt -nographic -monitor none -kernel \"\$elf\""
     fi
     if command -v qemu-system-i386 >/dev/null 2>&1; then
         "$CLANG_X" --target=i386-unknown-elf -march=pentium4 -c runtime/pir_rt_i386.S -o "$TMP_DIR/rt_i386_s.o"
         "$CLANG_X" --target=i386-unknown-elf -march=pentium4 -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_i386.c -o "$TMP_DIR/rt_i386_c.o"
         run_live_smoke i386 i386-unknown-elf \
             "\"$LLD_X\" -T runtime/i386_mb.ld \"$TMP_DIR/rt_i386_s.o\" \"$TMP_DIR/rt_i386_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15); print(open(sys.argv[1], \"rb\").read().decode(\"latin1\"))' \"\$TMP_DIR/i386_pout.txt\" qemu-system-i386 -cpu max -m 32M -display none -monitor none -serial none -nic none -chardev \"file,id=pout,path=\$TMP_DIR/i386_pout.txt\" -device isa-debugcon,iobase=0xe9,chardev=pout -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot -kernel \"\$elf\""
+            "rm -f \"\$TMP_DIR/i386_pout.txt\"; \"$PIR_TIMEOUT\" --stdin-null --devnull 15 qemu-system-i386 -cpu max -m 32M -display none -monitor none -serial none -nic none -chardev \"file,id=pout,path=\$TMP_DIR/i386_pout.txt\" -device isa-debugcon,iobase=0xe9,chardev=pout -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot -kernel \"\$elf\" || true; cat \"\$TMP_DIR/i386_pout.txt\" 2>/dev/null || true"
     fi
     if command -v qemu-system-ppc64 >/dev/null 2>&1; then
         "$CLANG_X" --target=powerpc64le-unknown-linux-gnu -mcpu=pwr8 -fno-pic -c runtime/pir_rt_ppc64.S -o "$TMP_DIR/rt_ppc64_s.o"
         "$CLANG_X" --target=powerpc64le-unknown-linux-gnu -mcpu=pwr8 -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_ppc64.c -o "$TMP_DIR/rt_ppc64_c.o"
         run_live_smoke ppc64 powerpc64le-unknown-elf \
             "\"$LLD_X\" -T runtime/ppc64_pseries.ld \"$TMP_DIR/rt_ppc64_s.o\" \"$TMP_DIR/rt_ppc64_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-ppc64 -M pseries,x-vof=on -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-ppc64 -M pseries,x-vof=on -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-ppc >/dev/null 2>&1; then
         "$CLANG_X" --target=powerpc-unknown-elf -c runtime/pir_rt_ppc32.S -o "$TMP_DIR/rt_ppc32_s.o"
         "$CLANG_X" --target=powerpc-unknown-elf -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_ppc32.c -o "$TMP_DIR/rt_ppc32_c.o"
         run_live_smoke ppc32 powerpc-unknown-elf \
             "\"$LLD_X\" -m elf32ppc -T runtime/ppc32_bamboo.ld \"$TMP_DIR/rt_ppc32_s.o\" \"$TMP_DIR/rt_ppc32_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-ppc -M bamboo -display none -no-reboot -bios none -serial stdio -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-ppc -M bamboo -display none -no-reboot -bios none -serial stdio -kernel \"\$elf\""
     fi
     if command -v qemu-system-mips64 >/dev/null 2>&1; then
         "$CLANG_X" --target=mips64-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -c runtime/pir_rt_mips64.S -o "$TMP_DIR/rt_m64_s.o"
         "$CLANG_X" --target=mips64-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips64.c -o "$TMP_DIR/rt_m64_c.o"
         run_live_smoke mips64 mips64-unknown-elf \
             "\"$LLD_X\" -T runtime/mips64_malta.ld \"$TMP_DIR/rt_m64_s.o\" \"$TMP_DIR/rt_m64_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips64 -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-mips64 -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-mips64el >/dev/null 2>&1; then
         "$CLANG_X" --target=mips64el-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -c runtime/pir_rt_mips64.S -o "$TMP_DIR/rt_m64el_s.o"
         "$CLANG_X" --target=mips64el-unknown-elf -mcpu=mips64r2 -mabi=64 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips64.c -o "$TMP_DIR/rt_m64el_c.o"
         run_live_smoke mips64el mips64el-unknown-elf \
             "\"$LLD_X\" -T runtime/mips64_malta.ld \"$TMP_DIR/rt_m64el_s.o\" \"$TMP_DIR/rt_m64el_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips64el -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-mips64el -M malta -cpu MIPS64R2-generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-mips >/dev/null 2>&1; then
         "$CLANG_X" --target=mips-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -c runtime/pir_rt_mips32.S -o "$TMP_DIR/rt_m32_s.o"
         "$CLANG_X" --target=mips-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips32.c -o "$TMP_DIR/rt_m32_c.o"
         run_live_smoke mips32 mips-unknown-elf \
             "\"$LLD_X\" -T runtime/mips32_malta.ld \"$TMP_DIR/rt_m32_s.o\" \"$TMP_DIR/rt_m32_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mips -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-mips -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-mipsel >/dev/null 2>&1; then
         "$CLANG_X" --target=mipsel-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -c runtime/pir_rt_mips32.S -o "$TMP_DIR/rt_m32el_s.o"
         "$CLANG_X" --target=mipsel-unknown-elf -mcpu=mips32r2 -mabi=32 -mno-abicalls -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_mips32.c -o "$TMP_DIR/rt_m32el_c.o"
         run_live_smoke mipsel mipsel-unknown-elf \
             "\"$LLD_X\" -T runtime/mips32_malta.ld \"$TMP_DIR/rt_m32el_s.o\" \"$TMP_DIR/rt_m32el_c.o\" \"\$obj\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-mipsel -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-mipsel -M malta -cpu 24Kf -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-arm >/dev/null 2>&1; then
         "$CLANG_X" --target=armv7-unknown-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -c runtime/pir_rt_arm32.S -o "$TMP_DIR/rt_a32_s.o"
         "$CLANG_X" --target=armv7-unknown-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -mtp=cp15 -ftls-model=local-exec -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_arm32.c -o "$TMP_DIR/rt_a32_c.o"
         run_live_smoke arm32 armv7-unknown-eabihf \
             "\"$LLD_X\" -T runtime/arm32_virt.ld \"$TMP_DIR/rt_a32_s.o\" \"\$obj\" \"$TMP_DIR/rt_a32_c.o\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M virt -cpu cortex-a15 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-arm -M virt -cpu cortex-a15 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
         "$CLANG_X" --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -c runtime/pir_rt_thumb2.S -o "$TMP_DIR/rt_t2_s.o"
         "$CLANG_X" --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_thumb2.c -o "$TMP_DIR/rt_t2_c.o"
         run_live_smoke thumb2 thumbv7em-none-eabihf \
             "\"$LLD_X\" -T runtime/thumb2_mps2_an500.ld \"$TMP_DIR/rt_t2_s.o\" \"\$obj\" \"$TMP_DIR/rt_t2_c.o\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M mps2-an500 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-arm -M mps2-an500 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
         "$CLANG_X" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft -c runtime/pir_rt_thumb1.S -o "$TMP_DIR/rt_t1_s.o"
         "$CLANG_X" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_thumb1.c -o "$TMP_DIR/rt_t1_c.o"
         run_live_smoke thumb1 thumbv6m-none-eabi \
             "\"$LLD_X\" -T runtime/cortex_m0.ld \"$TMP_DIR/rt_t1_s.o\" \"\$obj\" \"$TMP_DIR/rt_t1_c.o\" -o \"\$elf\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-arm -M microbit -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-arm -M microbit -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
     fi
     if command -v qemu-system-sparc >/dev/null 2>&1; then
         cc -std=c99 -Wall -Wextra -Werror -O2 tests/sparc32_exec/sparc32_ld.c -o "$TMP_DIR/sparc32_ld"
@@ -512,7 +515,7 @@ if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
         "$CLANG_X" --target=sparc-unknown-elf -mcpu=v8 -ffreestanding -fno-pic -fno-builtin -O2 -c runtime/pir_rt_sparc32.c -o "$TMP_DIR/rt_s32_c.o"
         run_live_smoke sparc32 sparc-unknown-elf \
             "\"$TMP_DIR/sparc32_ld\" -o \"\$elf\" \"$TMP_DIR/rt_s32_s.o\" \"$TMP_DIR/rt_s32_c.o\" \"\$obj\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-sparc -M leon3_generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-sparc -M leon3_generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-s390x >/dev/null 2>&1; then
         cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/s390x_exec/s390x_ld.c -o "$TMP_DIR/s390x_ld"
@@ -520,7 +523,7 @@ if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
         "$CLANG_X" --target=s390x-unknown-linux-gnu -march=z13 -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_s390x.c -o "$TMP_DIR/rt_z_c.o"
         run_live_smoke s390x s390x-unknown-elf \
             "\"$TMP_DIR/s390x_ld\" -o \"\$elf\" \"$TMP_DIR/rt_z_s.o\" \"$TMP_DIR/rt_z_c.o\" \"\$obj\"" \
-            "python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=15)' qemu-system-s390x -M s390-ccw-virtio -cpu max -nographic -monitor none -no-reboot -kernel \"\$elf\""
+            "\"$PIR_TIMEOUT\" 15 qemu-system-s390x -M s390-ccw-virtio -cpu max -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
 fi
 

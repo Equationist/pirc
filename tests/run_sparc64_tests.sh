@@ -16,6 +16,9 @@ BIN="${1:-./build/pirc-san}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_sparc64.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+PIR_TIMEOUT="$TMP_DIR/pir_run_timeout"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_run_timeout.c -o "$PIR_TIMEOUT"
+
 PASS=0
 FAIL=0
 
@@ -83,23 +86,11 @@ run_qemu_sparc64() {
     out_path="$2"
     raw_path="$TMP_DIR/qemu_raw.out"
     rm -f "$out_path" "$raw_path"
-    python3 -c '
-import subprocess, sys
-with open(sys.argv[1], "wb") as fo, open(sys.argv[2], "wb") as fe:
-    subprocess.run(sys.argv[3:], stdout=fo, stderr=fe)
-' "$raw_path" "$TMP_DIR/qemu.err" \
+    "$PIR_TIMEOUT" --stdout "$raw_path" --stderr "$TMP_DIR/qemu.err" 30 \
         "$QEMU_SPARC64" -M sun4u -nographic -monitor none -no-reboot \
         -bios "$BOOT_BIN" -device "loader,file=$elf_path" || true
-    if ! grep -q "<<PIR_EXIT:[0-9][0-9]*>>" "$raw_path"; then
-        return 255
-    fi
-    q_rc="$(sed -n 's/.*<<PIR_EXIT:\([0-9][0-9]*\)>>.*/\1/p' "$raw_path" | tail -n 1)"
-    python3 -c '
-import sys, re
-raw = open(sys.argv[1], "rb").read()
-m = re.search(rb"<<PIR_EXIT:(\d+)>>\r?\n?", raw)
-open(sys.argv[2], "wb").write(raw[:m.start()] if m else raw)
-' "$raw_path" "$out_path"
+    q_rc=0
+    "$PIR_TIMEOUT" --strip-pir-exit "$raw_path" "$out_path" || q_rc=$?
     return "$q_rc"
 }
 

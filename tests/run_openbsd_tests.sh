@@ -22,6 +22,9 @@ QEMU_PPC64="$(command -v qemu-system-ppc64 || true)"
 TMPDIR_B="$(mktemp -d /tmp/pirc_openbsd_XXXXXX)"
 trap 'rm -rf "$TMPDIR_B"' EXIT
 
+PIR_TIMEOUT="$TMPDIR_B/pir_run_timeout"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_run_timeout.c -o "$PIR_TIMEOUT"
+
 PASS=0
 FAIL=0
 
@@ -133,11 +136,8 @@ if [ -n "$QEMU_PPC64" ] && [ -n "$LLD" ]; then
         "$CLANG" --target=powerpc64le-unknown-openbsd -mcpu=pwr8 -fno-pic -c "$TMPDIR_B/ppc64_cabi_${opt#-}.s" -o "$TMPDIR_B/ppc64_cabi_${opt#-}.o"
         "$LLD" -T runtime/ppc64_pseries.ld -o "$TMPDIR_B/ppc64_cabi_${opt#-}.elf" \
             "$TMPDIR_B/ppc64_rt_s.o" "$TMPDIR_B/ppc64_rt_c.o" "$TMPDIR_B/ppc64_cabi_c.o" "$TMPDIR_B/ppc64_cabi_${opt#-}.o"
-        python3 -c '
-import subprocess, sys
-with open(sys.argv[1], "wb") as fo:
-    subprocess.run(sys.argv[2:], stdout=fo, stderr=subprocess.DEVNULL, timeout=15)
-' "$TMPDIR_B/ppc64.out" "$QEMU_PPC64" -M pseries -cpu power8 -nographic -monitor none -no-reboot -kernel "$TMPDIR_B/ppc64_cabi_${opt#-}.elf" || true
+        "$PIR_TIMEOUT" --stdout "$TMPDIR_B/ppc64.out" --stderr /dev/null 15 \
+            "$QEMU_PPC64" -M pseries -cpu power8 -nographic -monitor none -no-reboot -kernel "$TMPDIR_B/ppc64_cabi_${opt#-}.elf" || true
         if grep -q "<<PIR_EXIT:0>>" "$TMPDIR_B/ppc64.out"; then
             PASS=$((PASS + 1))
         else

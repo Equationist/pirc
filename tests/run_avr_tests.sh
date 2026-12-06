@@ -14,6 +14,9 @@ BIN="${1:-./build/pirc-san}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_avr.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+PIR_TIMEOUT="$TMP_DIR/pir_run_timeout"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_run_timeout.c -o "$PIR_TIMEOUT"
+
 PASS=0
 FAIL=0
 
@@ -72,30 +75,10 @@ run_qemu_avr() {
     elf_path="$1"
     out_path="$2"
     ec_path="$3"
-    python3 - "$QEMU_AVR" "$elf_path" "$out_path" "$ec_path" <<'PY'
-import os, subprocess, sys, time
-qemu, elf, out_f, ec_f = sys.argv[1:5]
-for f in (out_f, ec_f):
-    if os.path.exists(f):
-        os.remove(f)
-p = subprocess.Popen(
-    [qemu, "-M", "mega", "-display", "none", "-no-reboot",
-     "-serial", "file:" + out_f, "-serial", "file:" + ec_f, "-bios", elf],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-)
-t0 = time.time()
-ec = 255
-while time.time() - t0 < 8.0:
-    if os.path.exists(ec_f) and os.path.getsize(ec_f) > 0:
-        time.sleep(0.008)
-        with open(ec_f, "rb") as fh:
-            ec = fh.read(1)[0]
-        break
-    time.sleep(0.004)
-p.kill()
-p.wait()
-sys.exit(ec)
-PY
+    rm -f "$out_path" "$ec_path"
+    "$PIR_TIMEOUT" --poll-byte 8 "$ec_path" "$QEMU_AVR" \
+        -M mega -display none -no-reboot \
+        -serial "file:$out_path" -serial "file:$ec_path" -bios "$elf_path"
 }
 
 select_rt_start() {

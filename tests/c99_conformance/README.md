@@ -14,15 +14,18 @@ Unlike C11/C17 where `_Complex` and VLAs are optional, ISO C99 mandates full hos
 ## Usage
 
 ```sh
+# Build the C99 conformance runner
+make -C tests/c99_conformance
+
 # Run the full C99 suite on slimcc-pir + pirc at -O2 with PIR HIR verification
-python3 tests/c99_conformance/run_c99.py --opt O2 --verify-pir --verbose
+./tests/c99_conformance/run_c99 --opt O2 --verify-pir --verbose
 
 # Run across all optimization levels (-O0, -O1, -O2)
-python3 tests/c99_conformance/run_c99.py --opt all --verify-pir --verbose
+./tests/c99_conformance/run_c99 --opt all --verify-pir --verbose
 
 # Run on x86-64 (via Rosetta 2 on Apple Silicon)
-python3 tests/c99_conformance/run_c99.py --target x86_64-apple-darwin --opt O2 --verify-pir --verbose
+./tests/c99_conformance/run_c99 --target x86_64-apple-darwin --opt O2 --verify-pir --verbose
 
 # Validate the suite itself against host clang (-std=c99 -pedantic-errors)
-python3 tests/c99_conformance/run_c99.py --compiler clang --opt O2 --verbose
+./tests/c99_conformance/run_c99 --compiler clang --opt O2 --verbose
 ```
