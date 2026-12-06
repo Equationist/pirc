@@ -4,8 +4,7 @@
  */
 
 /*
- * Portable strict-C99 runtime for Nim -> PIR v1.0.0 HIR (shared by both
- * frontends/nim-pir and boot/nim.pbl).
+ * Portable strict-C99 runtime for Nim -> PIR v1.0.0 HIR.
  *
  * Canonical layouts:
  *   NimStr (16 bytes, align 8):  { int64_t len; NimStrPayload *p; }

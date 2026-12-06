@@ -23,10 +23,9 @@ and inline-iterator transformer (`semPass` + `transf`), and emits verified
   `try`/`except`/`finally`/`raise`, generics, templates, inline & closure
   iterators, `std/` library modules, and `importc`/`exportc` C FFI) into clean
   PIR v1.0.0 text via `src/pir_writer.nim`.
-- **Shared C99 runtime (`runtime/nim_pir_rt.c`):** Strict-C99 runtime providing
+- **C99 runtime (`runtime/nim_pir_rt.c`):** Strict-C99 runtime providing
   strings, sequences, sets, RTTI subtype checks, `echo`, and `setjmp`/`longjmp`
-  exceptions (using `pirc`'s `runtime/pir_rt.c`). Shared directly with the
-  declarative `boot/nim.pbl` bootstrap specification.
+  exceptions (using `pirc`'s `runtime/pir_rt.c`).
 
 ## Building & Testing
 
