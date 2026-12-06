@@ -1355,7 +1355,7 @@ static bool thread_const_param_branches(PirModule *mod, PirFunction *fn, const P
     return changed;
 }
 
-void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
+void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, bool aggressive) {
     if (fn->blocks.len == 0u) return;
     (void)simplify_hints_and_noreturn(mod, fn);
     {
@@ -1364,7 +1364,9 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
         (void)prune_unreachable_blocks(fn, &init_cfg);
         pir_cfg_destroy(&init_cfg);
     }
-    (void)eliminate_self_tail_calls(mod, fn);
+    if (aggressive) {
+        (void)eliminate_self_tail_calls(mod, fn);
+    }
     for (uint32_t iter = 0u; iter < 1024u; ++iter) {
         bool changed = false;
         if (fold_const_terminators(fn)) changed = true;
@@ -1375,7 +1377,7 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
             pir_cfg_destroy(&cfg);
             continue;
         }
-        if (if_convert_diamonds(mod, fn, &cfg)) {
+        if (aggressive && if_convert_diamonds(mod, fn, &cfg)) {
             pir_cfg_destroy(&cfg);
             continue;
         }
@@ -1383,7 +1385,7 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn) {
             pir_cfg_destroy(&cfg);
             continue;
         }
-        if (thread_const_param_branches(mod, fn, &cfg)) {
+        if (aggressive && thread_const_param_branches(mod, fn, &cfg)) {
             pir_cfg_destroy(&cfg);
             continue;
         }
