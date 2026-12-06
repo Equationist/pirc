@@ -1,84 +1,167 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Makefile for blaise-pir: Zero-upstream-edits Blaise ICodeGen -> PIR backend
-ROOT           := $(abspath ../..)
-PIRC           := $(ROOT)/build/pirc
+# Makefile for blaise-pir: Zero-binary-bootstrap Blaise ICodeGen -> PIR backend
+# Builds bin/blaise-pir from source using only make, CC, linker, POSIX sh,
+# $(ROOT)/build/pirc, and $(ROOT)/build/pirboot (no prebuilt Blaise binaries).
+ROOT             := $(abspath ../..)
+PIRC             ?= $(ROOT)/build/pirc
+PIRBOOT          ?= $(ROOT)/build/pirboot
+CC               ?= cc
+RT_CFLAGS        := -std=c99 -O2
 
-BLAISE_REPO    ?= https://github.com/graemeg/blaise.git
-BLAISE_RELEASE ?= v0.16.1
+HOST_ARCH        := $(shell uname -m)
+HOST_OS          := $(shell uname -s)
 
-HOST_ARCH      := $(shell uname -m)
-HOST_OS        := $(shell uname -s)
-ifeq ($(HOST_OS),Darwin)
-  BLAISE_REL_ASSET := blaise-$(BLAISE_RELEASE)-macos-arm64.tar.gz
-else ifeq ($(HOST_OS),FreeBSD)
-  BLAISE_REL_ASSET := blaise-$(BLAISE_RELEASE)-freebsd-x86_64.tar.gz
+ifeq ($(HOST_ARCH),arm64)
+  TRIPLE_ARCH    := aarch64
+else ifeq ($(HOST_ARCH),aarch64)
+  TRIPLE_ARCH    := aarch64
+else ifeq ($(HOST_ARCH),amd64)
+  TRIPLE_ARCH    := x86_64
+else ifeq ($(HOST_ARCH),x86_64)
+  TRIPLE_ARCH    := x86_64
 else
-  BLAISE_REL_ASSET := blaise-$(BLAISE_RELEASE)-linux-x86_64.tar.gz
+  TRIPLE_ARCH    := $(HOST_ARCH)
 endif
-BLAISE_REL_URL := https://github.com/graemeg/blaise/releases/download/$(BLAISE_RELEASE)/$(BLAISE_REL_ASSET)
 
-UPSTREAM_DIR   := build/upstream
-BLAISE_SRC     ?= $(abspath $(UPSTREAM_DIR)/blaise)
-BLAISE_REL_BIN := $(BLAISE_SRC)/releases/$(BLAISE_RELEASE)/blaise
-BLAISE_BIN     ?= $(BLAISE_SRC)/compiler/target/blaise
+ifeq ($(HOST_OS),Darwin)
+  TARGET         ?= $(TRIPLE_ARCH)-apple-darwin
+else ifeq ($(HOST_OS),FreeBSD)
+  TARGET         ?= $(TRIPLE_ARCH)-unknown-freebsd
+else ifeq ($(HOST_OS),OpenBSD)
+  TARGET         ?= $(TRIPLE_ARCH)-unknown-openbsd
+else ifeq ($(HOST_OS),NetBSD)
+  TARGET         ?= $(TRIPLE_ARCH)-unknown-netbsd
+else
+  TARGET         ?= $(TRIPLE_ARCH)-unknown-linux-gnu
+endif
 
-UNIT_CACHE     := build/unit-cache
-BIN            := bin/blaise-pir
-PAS_SRCS       := $(wildcard src/*.pas)
-RT_C           := runtime/blaise_pir_rt.c
+BLAISE_REPO      ?= https://github.com/graemeg/blaise.git
+UPSTREAM_DIR     := build/upstream
+BLAISE_SRC       ?= $(abspath $(UPSTREAM_DIR)/blaise)
+BLAISE_SRC_ABS   := $(abspath $(BLAISE_SRC))
+BLAISE_COMP_DIR  := $(BLAISE_SRC_ABS)/compiler/src/main/pascal
+BLAISE_STD_DIR   := $(BLAISE_SRC_ABS)/stdlib/src/main/pascal
 
-.PHONY: all clean distclean upstream bootstrap-blaise test
+PIRC_ABS         := $(abspath $(PIRC))
+PIRBOOT_ABS      := $(abspath $(PIRBOOT))
+
+BOOT_DIR         := build/boot
+STAGE0_PML       := $(ROOT)/boot/blaise.pml
+STAGE0_SRC       := $(ROOT)/boot/stage0/blaise_s0.pas
+STAGE0_PIR       := $(BOOT_DIR)/blaise_s0.pir
+STAGE0_OBJ       := $(BOOT_DIR)/blaise_s0.o
+STAGE0_BIN       := $(BOOT_DIR)/blaise_s0
+
+STAGE1_PIR       := $(BOOT_DIR)/blaise_pir_s1.pir
+STAGE1_OBJ       := $(BOOT_DIR)/blaise_pir_s1.o
+STAGE1_RT_OBJ    := $(BOOT_DIR)/blaise_pir_rt.o
+STAGE1_PIRRT_OBJ := $(BOOT_DIR)/pir_rt.o
+STAGE1_BIN       := $(BOOT_DIR)/blaise_pir_s1
+
+FIXPOINT_S1_PIR  := $(BOOT_DIR)/fixpoint_s1.pir
+FIXPOINT_S2_PIR  := $(BOOT_DIR)/fixpoint_s2.pir
+
+BIN              := bin/blaise-pir
+PAS_SRCS         := $(wildcard src/*.pas)
+RT_C             := runtime/blaise_pir_rt.c
+PIR_RT_C         := $(ROOT)/runtime/pir_rt.c
+
+.DELETE_ON_ERROR:
+
+.PHONY: all stage0 stage1 fixpoint clean distclean upstream
 
 all: $(BIN)
 
-$(BLAISE_SRC)/compiler/src/main/pascal/Blaise.pas:
+# Ensure host pirc and pirboot exist when not overridden
+$(ROOT)/build/pirc:
+	$(MAKE) -C $(ROOT) build/pirc
+
+$(ROOT)/build/pirboot:
+	$(MAKE) -C $(ROOT) build/pirboot
+
+# Fallback clone of unmodified upstream Blaise Pascal sources (only when absent on disk)
+$(BLAISE_COMP_DIR)/Blaise.pas:
 	@mkdir -p $(UPSTREAM_DIR)
-	@echo "[blaise-pir] Cloning upstream Blaise (read-only, not vendored)..."
-	@git clone "$(BLAISE_REPO)" "$(BLAISE_SRC)"
+	@echo "[blaise-pir] Cloning upstream Blaise sources (read-only, not vendored)..."
+	@git clone "$(BLAISE_REPO)" "$(BLAISE_SRC_ABS)"
 
-$(BLAISE_REL_BIN): | $(BLAISE_SRC)/compiler/src/main/pascal/Blaise.pas
-	@rm -rf $(BLAISE_SRC)/releases/$(BLAISE_RELEASE)
-	@mkdir -p $(BLAISE_SRC)/releases/$(BLAISE_RELEASE)
-	@echo "[blaise-pir] Fetching Blaise $(BLAISE_RELEASE) bootstrap release binary..."
-	@curl -fsSL -o $(BLAISE_SRC)/releases/$(BLAISE_REL_ASSET) "$(BLAISE_REL_URL)"
-	@tar -xzf $(BLAISE_SRC)/releases/$(BLAISE_REL_ASSET) -C $(BLAISE_SRC)/releases/$(BLAISE_RELEASE) --strip-components=1
-	@touch $@
+upstream: $(BLAISE_COMP_DIR)/Blaise.pas
 
-$(BLAISE_BIN): | $(BLAISE_REL_BIN)
-	@echo "[blaise-pir] Bootstrapping upstream Blaise compiler (stage 1 -> 2 -> 3 fixpoint)..."
-ifeq ($(HOST_OS),Darwin)
-	@cd $(BLAISE_SRC) && ./scripts/macos-dev.sh fixpoint --install
-else
-	@mkdir -p $(BLAISE_SRC)/compiler/target
-	@$(BLAISE_REL_BIN) \
-		--source $(BLAISE_SRC)/compiler/src/main/pascal/Blaise.pas \
-		--rtl-src $(BLAISE_SRC)/compiler/src/main/pascal \
-		--unit-path $(BLAISE_SRC)/compiler/src/main/pascal \
-		--unit-path $(BLAISE_SRC)/stdlib/src/main/pascal \
-		--output $(BLAISE_BIN)
-	@cd $(BLAISE_SRC) && ./scripts/fixpoint-binary.sh --compiler $(BLAISE_BIN)
-endif
+# ---- Stage 0: PML declarative bootstrapper -> stage-0 Blaise compiler ----
+$(STAGE0_PIR): $(STAGE0_PML) $(STAGE0_SRC) $(PIRBOOT_ABS)
+	@mkdir -p $(BOOT_DIR)
+	@echo "[blaise-pir] Stage 0: pirboot -> $(STAGE0_PIR) ($(TARGET))..."
+	$(PIRBOOT_ABS) $(STAGE0_PML) $(STAGE0_SRC) --target=$(TARGET) -o $@
 
-upstream: $(BLAISE_BIN)
-bootstrap-blaise: $(BLAISE_BIN)
+$(STAGE0_OBJ): $(STAGE0_PIR) $(PIRC_ABS)
+	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
 
-$(BIN): $(BLAISE_BIN) $(PAS_SRCS)
-	@mkdir -p bin $(UNIT_CACHE)
-	@echo "[blaise-pir] Compiling blaise-pir against unmodified upstream Blaise frontend..."
-	$(BLAISE_BIN) \
-		--source src/blaise_pir.pas \
-		--rtl-src $(BLAISE_SRC)/compiler/src/main/pascal \
+$(STAGE0_BIN): $(STAGE0_OBJ)
+	$(CC) $< -o $@ -lm
+
+stage0: $(STAGE0_BIN)
+
+# ---- Stage 1: Stage-0 compiler -> blaise-pir Stage 1 ----
+$(STAGE1_PIR): $(STAGE0_BIN) $(PAS_SRCS) | $(BLAISE_COMP_DIR)/Blaise.pas
+	@mkdir -p $(BOOT_DIR)
+	@echo "[blaise-pir] Stage 1: blaise_s0 -> $(STAGE1_PIR) ($(TARGET))..."
+	$(STAGE0_BIN) --blaise-rt --target=$(TARGET) \
 		--unit-path src \
-		--unit-path $(BLAISE_SRC)/compiler/src/main/pascal \
-		--unit-path $(BLAISE_SRC)/stdlib/src/main/pascal \
-		--unit-cache $(UNIT_CACHE) \
-		--output $(BIN).tmp
+		--unit-path $(BLAISE_COMP_DIR) \
+		--unit-path $(BLAISE_STD_DIR) \
+		src/blaise_pir.pas -o $@
+
+$(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
+	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
+
+$(STAGE1_RT_OBJ): $(RT_C)
+	@mkdir -p $(BOOT_DIR)
+	$(CC) $(RT_CFLAGS) -c $< -o $@
+
+$(STAGE1_PIRRT_OBJ): $(PIR_RT_C)
+	@mkdir -p $(BOOT_DIR)
+	$(CC) $(RT_CFLAGS) -c $< -o $@
+
+$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ)
+	$(CC) $^ -o $@ -lm
+
+stage1: $(STAGE1_BIN)
+
+# ---- Stage 2: Self-hosted full blaise-pir compiler (bin/blaise-pir) ----
+$(BIN): $(STAGE1_BIN) $(PAS_SRCS) $(RT_C) $(PIR_RT_C) $(PIRC_ABS) | $(BLAISE_COMP_DIR)/Blaise.pas
+	@mkdir -p bin
+	@echo "[blaise-pir] Stage 2: blaise_pir_s1 -> $(BIN) ($(TARGET))..."
+	cd $(ROOT) && PIRC="$(PIRC_ABS)" CC="$(CC)" "$(abspath $(STAGE1_BIN))" \
+		-O2 --target=$(TARGET) \
+		--unit-path "$(abspath src)" \
+		--unit-path "$(BLAISE_COMP_DIR)" \
+		--unit-path "$(BLAISE_STD_DIR)" \
+		"$(abspath src/blaise_pir.pas)" -o "$(abspath $(BIN).tmp)"
 	@mv -f $(BIN).tmp $(BIN)
 
+# ---- Fixpoint verification: Stage 1 PIR == Stage 2 PIR (0-byte diff) ----
+fixpoint: $(STAGE1_BIN) $(BIN) | $(BLAISE_COMP_DIR)/Blaise.pas
+	@mkdir -p $(BOOT_DIR)
+	@echo "[blaise-pir] Fixpoint: emitting PIR with Stage 1 and Stage 2..."
+	cd $(ROOT) && PIRC="$(PIRC_ABS)" "$(abspath $(STAGE1_BIN))" \
+		--emit-pir --target=$(TARGET) \
+		--unit-path "$(abspath src)" \
+		--unit-path "$(BLAISE_COMP_DIR)" \
+		--unit-path "$(BLAISE_STD_DIR)" \
+		"$(abspath src/blaise_pir.pas)" -o "$(abspath $(FIXPOINT_S1_PIR))"
+	cd $(ROOT) && PIRC="$(PIRC_ABS)" "$(abspath $(BIN))" \
+		--emit-pir --target=$(TARGET) \
+		--unit-path "$(abspath src)" \
+		--unit-path "$(BLAISE_COMP_DIR)" \
+		--unit-path "$(BLAISE_STD_DIR)" \
+		"$(abspath src/blaise_pir.pas)" -o "$(abspath $(FIXPOINT_S2_PIR))"
+	@diff -u $(FIXPOINT_S1_PIR) $(FIXPOINT_S2_PIR)
+	@echo "[blaise-pir] FIXPOINT OK: Stage 1 and Stage 2 emitted byte-identical PIR ($$(wc -c < $(FIXPOINT_S2_PIR) | tr -d ' ') bytes)"
+
 clean:
-	rm -rf bin $(UNIT_CACHE) build/rt_cache build/test_out
+	rm -rf bin $(BOOT_DIR) build/unit-cache build/rt_cache build/test_out
 
 distclean: clean
 	rm -rf build

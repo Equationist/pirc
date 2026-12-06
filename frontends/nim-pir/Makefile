@@ -42,6 +42,10 @@ $(BIN): $(NIM_BIN) $(NIM_SRCS)
 	@mkdir -p bin $(NIM_CACHE)
 	@echo "[nim-pir] Compiling nim-pir against unmodified upstream Nim $(NIM_VERSION) compiler library..."
 	$(NIM_BIN) c \
+		--gcc.exe:"$(CC)" \
+		--gcc.linkerexe:"$(CC)" \
+		--clang.exe:"$(CC)" \
+		--clang.linkerexe:"$(CC)" \
 		-d:nimcore \
 		-d:release \
 		--mm:refc \

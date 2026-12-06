@@ -459,7 +459,25 @@ if [ -z "$OUTPUT" ]; then
     OUTPUT="a.out"
 fi
 
-if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+if [ -n "${ADA_RT_DIR:-}" ]; then
+    RT_OBJS=(
+        "$ADA_RT_DIR/ada_rt_core.o"
+        "$ADA_RT_DIR/ada_rt_pir.o"
+        "$ADA_RT_DIR/ada_rt_flt.o"
+        "$ADA_RT_DIR/ada_rt_io.o"
+        "$ADA_RT_DIR/ada_rt_task.o"
+        "$ADA_RT_DIR/pir_rt.o"
+        "$ADA_RT_DIR/pir_os.o"
+    )
+    if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+        if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
+        "${CC:-cc}" -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+            "${RT_OBJS[@]}" -lm -lpthread -o "$OUTPUT"
+    else
+        "${CC:-cc}" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+            "${RT_OBJS[@]}" -lm -lpthread -o "$OUTPUT"
+    fi
+elif [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
     if [ "$PIRC_ARCH" = "aarch64" ]; then
         CC_ARCH="arm64"; RT_SFX="arm64"
     else

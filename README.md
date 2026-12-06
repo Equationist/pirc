@@ -29,19 +29,22 @@ make test-san
 # Run release test suite (M0-M8)
 make test
 
+# Build the entire compiler suite (only Make, a C compiler, linker/ar, and POSIX sh needed)
+make suite
+
 # Build C frontend and run 3-stage self-hosting bootstrap
 make slimcc-pir
 make bootstrap
 
-# Build Ada 83 frontend and run Ada 83 tests (requires GNAT/gprbuild + built DIANA)
+# Build Ada 83 frontend (zero-GNAT pirboot bootstrap of DIANA + diana2pir) and run Ada 83 tests
 make ada83-pir
 make test-ada83
 
-# Build Zig AIR -> PIR backend and run Zig tests (syncs read-only with upstream Zig)
+# Build Zig AIR -> PIR backend (pure-C zig1.wasm bootstrap, zero prebuilt Zig) and run Zig tests
 make zig-pir
 make test-zig
 
-# Bootstrap Blaise, build Blaise ICodeGen -> PIR backend, and run differential tests
+# Bootstrap Blaise (zero-binary pirboot bootstrap), build blaise-pir, and run differential tests
 make blaise-pir
 make test-blaise
 
