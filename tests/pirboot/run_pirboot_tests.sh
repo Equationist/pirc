@@ -218,7 +218,109 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# G. Verify PIR version was NOT bumped (must remain 1.0.0)
+# G. Self-hosting frontends (Blaise, Ada 83): two-stage bootstrap (pirboot -> stage0 -> smoke -> native)
+#    plus direct pirboot parity check on each language's smoke test.
+check_stage0_lang() {
+    local lang="$1"
+    local pml="$2"
+    local s0_src="$3"
+    local smoke="$4"
+    local selfhost="${5:-0}"
+
+    local s0_pir="$TMP_DIR/${lang}_s0.pir"
+    local s0_obj="$TMP_DIR/${lang}_s0.o"
+    local s0_bin="$TMP_DIR/${lang}_s0"
+    local sm_pir="$TMP_DIR/${lang}_s0_smoke.pir"
+    local sm_obj="$TMP_DIR/${lang}_s0_smoke.o"
+    local sm_bin="$TMP_DIR/${lang}_s0_smoke"
+    local sm_out="$TMP_DIR/${lang}_s0_smoke.out"
+    local dir_pir="$TMP_DIR/${lang}_direct_smoke.pir"
+    local dir_obj="$TMP_DIR/${lang}_direct_smoke.o"
+    local dir_bin="$TMP_DIR/${lang}_direct_smoke"
+    local dir_out="$TMP_DIR/${lang}_direct_smoke.out"
+
+    # 1. Build stage-0 compiler via pirboot -> pirc
+    if ! "$PIRBOOT" "$pml" "$s0_src" --target="$TARGET" -o "$s0_pir" 2>"$TMP_DIR/${lang}_s0.err"; then
+        echo "  FAIL [stage0_${lang}]: pirboot failed on $s0_src:"
+        cat "$TMP_DIR/${lang}_s0.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! "$PIRC" --verify-hir "$s0_pir" 2>"$TMP_DIR/${lang}_s0_verify.err"; then
+        echo "  FAIL [stage0_${lang}]: pirc --verify-hir failed on $s0_pir:"
+        cat "$TMP_DIR/${lang}_s0_verify.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    "$PIRC" -O2 -c "$s0_pir" -o "$s0_obj"
+    cc "$s0_obj" -o "$s0_bin" -lm
+
+    # 2. Run stage-0 compiler on smoke test -> verify HIR -> native exec
+    if ! "$s0_bin" "$smoke" -o "$sm_pir" 2>"$TMP_DIR/${lang}_sm.err"; then
+        echo "  FAIL [stage0_${lang}]: stage-0 compiler failed on $smoke:"
+        cat "$TMP_DIR/${lang}_sm.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! "$PIRC" --verify-hir "$sm_pir" 2>"$TMP_DIR/${lang}_sm_verify.err"; then
+        echo "  FAIL [stage0_${lang}]: pirc --verify-hir failed on stage-0 output:"
+        cat "$TMP_DIR/${lang}_sm_verify.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    "$PIRC" -O2 -c "$sm_pir" -o "$sm_obj"
+    cc "$sm_obj" -o "$sm_bin" -lm
+    "$sm_bin" > "$sm_out"
+
+    # 3. Direct pirboot on smoke test -> verify stdout matches stage-0 byte-for-byte
+    if ! "$PIRBOOT" "$pml" "$smoke" --target="$TARGET" -o "$dir_pir" 2>"$TMP_DIR/${lang}_dir.err"; then
+        echo "  FAIL [stage0_${lang}]: direct pirboot failed on $smoke:"
+        cat "$TMP_DIR/${lang}_dir.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! "$PIRC" --verify-hir "$dir_pir" 2>"$TMP_DIR/${lang}_dir_verify.err"; then
+        echo "  FAIL [stage0_${lang}]: direct pirboot HIR verify failed:"
+        cat "$TMP_DIR/${lang}_dir_verify.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    "$PIRC" -O2 -c "$dir_pir" -o "$dir_obj"
+    cc "$dir_obj" -o "$dir_bin" -lm
+    "$dir_bin" > "$dir_out"
+
+    if ! diff -u "$dir_out" "$sm_out"; then
+        echo "  FAIL [stage0_${lang}]: stage-0 vs direct pirboot stdout mismatch"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+
+    # 4. Optional Stage-1 == Stage-2 self-hosting fixpoint check
+    if [ "$selfhost" = "1" ]; then
+        local s1_pir="$TMP_DIR/${lang}_s1.pir"
+        local s1_obj="$TMP_DIR/${lang}_s1.o"
+        local s1_bin="$TMP_DIR/${lang}_s1"
+        local s2_pir="$TMP_DIR/${lang}_s2.pir"
+        "$s0_bin" "$s0_src" -o "$s1_pir"
+        "$PIRC" --verify-hir "$s1_pir"
+        "$PIRC" -O2 -c "$s1_pir" -o "$s1_obj"
+        cc "$s1_obj" -o "$s1_bin" -lm
+        "$s1_bin" "$s0_src" -o "$s2_pir"
+        if ! diff -u "$s1_pir" "$s2_pir"; then
+            echo "  FAIL [stage0_${lang}]: stage-1 vs stage-2 self-host fixpoint diff"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+    fi
+
+    echo "  PASS [stage0_${lang}]"
+    PASS=$((PASS + 1))
+}
+
+check_stage0_lang "blaise" "$ROOT/boot/blaise.pml" "$ROOT/boot/stage0/blaise_s0.pas" "$ROOT/tests/pirboot/blaise_s0_smoke.pas" 1
+check_stage0_lang "ada"    "$ROOT/boot/ada.pml"    "$ROOT/boot/stage0/ada_s0.adb"    "$ROOT/tests/pirboot/ada_s0_smoke.adb"    0
+
+# H. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"
     PASS=$((PASS + 1))

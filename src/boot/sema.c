@@ -662,6 +662,8 @@ Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
             if (is_builtin_ci(sc, nm, "getmem")) { res = sc->ty_ptr_void; break; }
             if (is_builtin_ci(sc, nm, "strtodouble")) { res = sc->ty_f64; break; }
             if (is_builtin_ci(sc, nm, "strtoint")) { res = sc->ty_i64; break; }
+            if (is_builtin_ci(sc, nm, "paramcount")) { res = sc->ty_i32; break; }
+            if (is_builtin_ci(sc, nm, "paramstr")) { res = sc->ty_string; break; }
             if (is_builtin_ci(sc, nm, "inttostr") || is_builtin_ci(sc, nm, "doubletostr")) {
                 res = sc->ty_string;
                 break;

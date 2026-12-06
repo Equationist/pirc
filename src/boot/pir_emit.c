@@ -109,6 +109,7 @@ typedef struct PirEmit {
     Type *cur_ret_ty;
     bool cur_ret_is_agg;
     const char *cur_ret_buf_reg;
+    bool uses_cli_args;
 
     /* Control flow & defer stacks */
     LoopTarget loops[64];
@@ -937,7 +938,28 @@ static Val emit_call(PirEmit *e, Node *n) {
                 Val s = emit_expr(e, args->kids[0]);
                 const char *r = fresh_reg(e);
                 sb_printf(&e->cur_body_buf, "    %s = call @strtol(%s, null, 10)\n", r, s.reg);
-                return (Val){ r, e->sema->ty_i64, false , 0 };
+                return (Val){ r, e->sema->ty_i64, false, 0 };
+            }
+            if (ci_eq(e, nm, "paramcount") && nargs == 0) {
+                const char *ap = fresh_reg(e);
+                const char *ac = fresh_reg(e);
+                const char *r = fresh_reg(e);
+                sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argc\n", ap);
+                sb_printf(&e->cur_body_buf, "    %s = load.i32 %s, align 4\n", ac, ap);
+                sb_printf(&e->cur_body_buf, "    %s = sub.i32 %s, 1 [wrap]\n", r, ac);
+                return (Val){ r, e->sema->ty_i32, false, 0 };
+            }
+            if (ci_eq(e, nm, "paramstr") && nargs == 1) {
+                Val idx = emit_coerce(e, emit_expr(e, args->kids[0]), e->sema->ty_i64);
+                const char *vp = fresh_reg(e);
+                const char *av = fresh_reg(e);
+                const char *ep = fresh_reg(e);
+                const char *r = fresh_reg(e);
+                sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", vp);
+                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", av, vp);
+                sb_printf(&e->cur_body_buf, "    %s = elem_ptr ptr, %s, %s\n", ep, av, idx.reg);
+                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", r, ep);
+                return (Val){ r, e->sema->ty_string, false, 0 };
             }
         }
     }
@@ -1810,8 +1832,13 @@ static void emit_func(PirEmit *e, Node *fn) {
 
     sema_push_scope(e->sema);
 
+    bool synth_main_args = (e->uses_cli_args && strcmp(fe->pir_name, "main") == 0 && ft->nparams == 0);
     sb_printf(&e->funcs_buf, "%sfunc @%s(", is_export ? "export " : "", fe->pir_name);
     uint32_t pidx = 0;
+    if (synth_main_args) {
+        sb_printf(&e->funcs_buf, "%%__argc: i32, %%__argv: ptr");
+        pidx = 2;
+    }
     if (e->cur_ret_is_agg) {
         if (ft->cc == CC_C) {
             char rts[128];
@@ -1862,6 +1889,22 @@ static void emit_func(PirEmit *e, Node *fn) {
               e->cur_ret_is_agg ? "void" : pir_scalar_type(e, ft->ret),
               ft->cc == CC_C ? "c" : "internal");
 
+    if (synth_main_args) {
+        const char *acp = fresh_reg(e);
+        const char *avp = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argc\n", acp);
+        sb_printf(&e->cur_body_buf, "    store.i32 %%__argc, %s, align 4\n", acp);
+        sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", avp);
+        sb_printf(&e->cur_body_buf, "    store.ptr %%__argv, %s, align 8\n", avp);
+    } else if (e->uses_cli_args && strcmp(fe->pir_name, "main") == 0 && ft->nparams >= 2) {
+        const char *acp = fresh_reg(e);
+        const char *avp = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argc\n", acp);
+        sb_printf(&e->cur_body_buf, "    store.i32 %%arg_0, %s, align 4\n", acp);
+        sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", avp);
+        sb_printf(&e->cur_body_buf, "    store.ptr %%arg_1, %s, align 8\n", avp);
+    }
+
     if (fn->nkids > 3 && fn->kids[3]) {
         emit_stmt(e, fn->kids[3]);
     }
@@ -1883,6 +1926,19 @@ static void emit_func(PirEmit *e, Node *fn) {
     sema_pop_scope(e->sema);
 }
 
+static bool ast_uses_cli_args(const PirEmit *e, const Node *n) {
+    if (!n) return false;
+    if (n->kind == NODE_CALL && n->nkids >= 1 && n->kids[0] &&
+        n->kids[0]->kind == NODE_IDENT && n->kids[0]->nkids >= 1 && n->kids[0]->kids[0]) {
+        const char *nm = n->kids[0]->kids[0]->tag;
+        if (ci_eq(e, nm, "paramcount") || ci_eq(e, nm, "paramstr")) return true;
+    }
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (ast_uses_cli_args(e, n->kids[i])) return true;
+    }
+    return false;
+}
+
 bool boot_emit_pir(PmlSpec *spec, SemaCtx *sema, Node *mod,
                    const char *target_triple, FILE *out, FILE *err) {
     if (!mod || mod->kind != NODE_MODULE || mod->nkids < 1 || !mod->kids[0]) {
@@ -1895,12 +1951,18 @@ bool boot_emit_pir(PmlSpec *spec, SemaCtx *sema, Node *mod,
     e.spec = spec;
     e.sema = sema;
     e.err = err;
+    e.uses_cli_args = ast_uses_cli_args(&e, mod);
     sb_init(&e.types_buf);
     sb_init(&e.data_buf);
     sb_init(&e.externs_buf);
     sb_init(&e.funcs_buf);
     sb_init(&e.cur_alloca_buf);
     sb_init(&e.cur_body_buf);
+
+    if (e.uses_cli_args) {
+        sb_printf(&e.data_buf, "@__boot_argc = global i32 = 0, align 4\n");
+        sb_printf(&e.data_buf, "@__boot_argv = global ptr = null, align 8\n");
+    }
 
     Node *decls = mod->kids[0];
     emit_type_decls(&e, decls);
