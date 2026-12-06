@@ -9,13 +9,46 @@
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind), `va_list`/varargs, platform C ABIs (`aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), aggregates, `i128`, and fixed-width SIMD.
 - **SSA Optimizer (`-O0` / `-O1` / `-O2`):** CFG simplification, `mem2reg`, dominator-scoped GVN + constant folding, LICM, DSE, DCE, inlining, and loop vectorization.
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2` and native codegen.
-- **Native Backends:** ARM64 (`aarch64`) and x86-64 (`x86_64`) instruction selection, linear-scan register allocation, frame layout, and assembly emission.
+- **Native Backends:** 23 native target architectures (64-bit, 32-bit, and 8/16-bit MCUs) across bare-metal, Linux, macOS, Windows, and the BSDs, with instruction selection, linear-scan register allocation, frame layout, assembly emission (`-S`), and direct object emission (`-c`).
 - **Frontends:**
   - `frontends/cc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
   - `frontends/ada-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + pure-Ada runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
   - `frontends/zig-pir/`: Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`) linking directly against an unmodified upstream Zig compiler frontend.
   - `frontends/blaise-pir/`: Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend.
+  - `frontends/hare-pir/`: Zero-upstream-edits Hare checked-AST → PIR backend (`hare-pir`) linking directly against unmodified upstream `harec` frontend sources (zero QBE).
   - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
+  - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
+
+## Supported Targets
+
+Run `./build/pirc --list-targets` for the full list of canonical target triples (including soft/hard-float, `musl`, `mingw`, and big/little-endian variants) and `--target=<triple> --print-target-info` for ABI metadata.
+
+| Architecture | Bare-metal | Linux | macOS | Windows | FreeBSD | OpenBSD | NetBSD | DragonFly |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `x86_64` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `aarch64` (ARM64) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — |
+| `riscv64` | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `powerpc64le` | ✓ | ✓ | — | — | ✓ | ✓ | — | — |
+| `sparc64` | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `mips64` / `mips64el` | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `loongarch64` | ✓ | ✓ | — | — | — | ✓ | — | — |
+| `s390x` | ✓ | ✓ | — | — | — | — | — | — |
+| `i386` | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `armv7` (ARM32) | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `thumbv7em` / `thumbv7m` (Thumb-2) | ✓ | ✓ | — | — | — | — | — | — |
+| `riscv32` | ✓ | ✓ | — | — | — | — | ✓ | — |
+| `powerpc` (PPC32) | ✓ | ✓ | — | — | ✓ | ✓ | ✓ | — |
+| `mips` / `mipsel` (MIPS32) | ✓ | ✓ | — | — | ✓ | — | ✓ | — |
+| `sparc` (SPARC32) | ✓ | ✓ | — | — | — | — | ✓ | — |
+| `m68k` | ✓ | ✓ | — | — | — | — | ✓ | — |
+| `xtensa` | ✓ | ✓ | — | — | — | — | — | — |
+| `thumbv6m` (Thumb-1 / Cortex-M0) | ✓ | — | — | — | — | — | — | — |
+| `avr` | ✓ | — | — | — | — | — | — | — |
+| `msp430` | ✓ | — | — | — | — | — | — | — |
+| `pic18` | ✓ | — | — | — | — | — | — | — |
+| `pic16` | ✓ | — | — | — | — | — | — | — |
+| `i8051` | ✓ | — | — | — | — | — | — | — |
+| `wasm32` *(LIR only)* | ✓ | — | — | — | — | — | — | — |
 
 ## Quick Start
 
