@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for slimcc-pir Track A5a fixes:
+# Regression tests for cc-pir Track A5a fixes:
 #  1. ty_int128 / ty_uint128 & _BitInt(>64) alignment on s390x (8), avr (1), msp430 (2), aarch64 (16)
 #     and emit_opaque_agg_def preserving `, align 16` for _Alignas(16) structs on s390x
 #  2. _Atomic __int128 runtime alignment guard (load, store, exchange, CAS)
@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SLIMCC="${SLIMCC:-$SCRIPT_DIR/slimcc-pir}"
+SLIMCC="${SLIMCC:-$SCRIPT_DIR/cc-pir}"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 
 TMPD="$(mktemp -d /tmp/slimcc_a5a_reg.XXXXXX)"
@@ -28,7 +28,7 @@ check() {
   if "$@"; then ok "$name"; else fail "$name"; fi
 }
 
-echo "=== Running slimcc-pir A5a Regression Suite ==="
+echo "=== Running cc-pir A5a Regression Suite ==="
 
 # ---------------------------------------------------------------------------
 # 1. __int128, _BitInt(>64) alignment & s390x opaque _Alignas(16) aggregate

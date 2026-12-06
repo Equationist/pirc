@@ -1,5 +1,5 @@
 /*
- * macOS ARM64 (aarch64-apple-darwin) platform driver for slimcc-pir.
+ * macOS ARM64 (aarch64-apple-darwin) platform driver for cc-pir.
  *
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause AND MIT

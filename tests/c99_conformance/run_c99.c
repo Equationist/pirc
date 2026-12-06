@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * ISO/IEC 9899:1999 (C99) Conformance Test Suite runner for slimcc-pir + pirc.
+ * ISO/IEC 9899:1999 (C99) Conformance Test Suite runner for cc-pir + pirc.
  *
  *   - Class A (atests/): Compile-only conformance, translation limits, & headers
  *   - Class B (btests/): Negative compile-time syntax & C99 constraint violations
@@ -1322,7 +1322,7 @@ static void detect_suite_dir(const char *argv0, char *suite_dir, size_t sz) {
 static void print_usage(void) {
     printf(
         "Usage: run_c99 [options]\n"
-        "Run ISO C99 Conformance Suite on slimcc-pir + pirc\n\n"
+        "Run ISO C99 Conformance Suite on cc-pir + pirc\n\n"
         "Options:\n"
         "  --classes LIST     Comma-separated classes (a,b,c,l) [default: a,b,c,l]\n"
         "  --sections LIST    Comma-separated ISO C99 sections (e.g. 5.1,6.5,6.7,7)\n"
@@ -1331,7 +1331,7 @@ static void print_usage(void) {
         "  --opt OPT          Optimization level: O0, O1, O2, -O0, -O1, -O2, all [default: O2]\n"
         "  --target TRIPLE    Target triple [default: aarch64-apple-darwin]\n"
         "  --compiler COMP    'slimcc' or reference host C compiler (e.g. 'clang') [default: slimcc]\n"
-        "  --slimcc PATH      Path to slimcc-pir binary\n"
+        "  --slimcc PATH      Path to cc-pir binary\n"
         "  --pirc PATH        Path to pirc binary\n"
         "  --verify-pir       Also verify emitted PIR HIR with pirc --verify-hir\n"
         "  --jobs N, -j N     Parallel worker count\n"
@@ -1369,7 +1369,7 @@ int main(int argc, char **argv) {
     path_dirname(parent1, root_dir, sizeof(root_dir));
 
     snprintf(cfg.compiler, sizeof(cfg.compiler), "slimcc");
-    snprintf(cfg.slimcc, sizeof(cfg.slimcc), "%s/frontends/slimcc-pir/slimcc-pir", root_dir);
+    snprintf(cfg.slimcc, sizeof(cfg.slimcc), "%s/frontends/cc-pir/cc-pir", root_dir);
     snprintf(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", root_dir);
     snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");
     snprintf(cfg.std, sizeof(cfg.std), "c99");

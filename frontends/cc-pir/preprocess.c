@@ -2576,6 +2576,7 @@ void init_macros(void) {
     define_macro("__AARCH64EL__", "1");
   }
   define_macro("__SLIMCC_PIR__", "1");
+  define_macro("__CC_PIR__", "1");
 
   if (!is_iso_std) {
     if (pir_ptr_size() == 8)

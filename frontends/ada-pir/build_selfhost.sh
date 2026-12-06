@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Self-hosting bootstrap builder for ada83-pir + DIANA (pure Ada 83, zero GNAT deps).
+# Self-hosting bootstrap builder for ada-pir + DIANA (pure Ada 83, zero GNAT deps).
 # Usage:
 #   build_selfhost.sh [out_dir] [--verify-stage2] [--install]
 #
@@ -15,7 +15,7 @@ set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ADA="$SCRIPT_DIR/ada83-pir"
+ADA="$SCRIPT_DIR/ada-pir"
 DIANA_DIR="$ROOT/frontends/diana"
 DIANA_SRC="$DIANA_DIR/source"
 DIANA_FE="$DIANA_DIR/frontend"

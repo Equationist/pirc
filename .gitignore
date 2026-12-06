@@ -14,15 +14,15 @@ a.out
 *.swp
 *~
 
-# Frontends: slimcc-pir build outputs
-/frontends/slimcc-pir/slimcc-pir
-/frontends/slimcc-pir/*.pir.o
-/frontends/slimcc-pir/platform/*.pir.o
+# Frontends: cc-pir build outputs
+/frontends/cc-pir/cc-pir
+/frontends/cc-pir/*.pir.o
+/frontends/cc-pir/platform/*.pir.o
 
-# Frontends: ada83-pir build outputs
-/frontends/ada83-pir/bin/
-/frontends/ada83-pir/obj/
-/frontends/ada83-pir/build/
+# Frontends: ada-pir build outputs
+/frontends/ada-pir/bin/
+/frontends/ada-pir/obj/
+/frontends/ada-pir/build/
 
 # Frontends: zig-pir build outputs & fetched upstream Zig
 /frontends/zig-pir/bin/

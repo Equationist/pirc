@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Stage-0 GNAT bootstrap bridge ONLY (linked by ada83_pir.gpr when building
+ * Stage-0 GNAT bootstrap bridge ONLY (linked by ada_pir.gpr when building
  * Stage 0 with GNAT -gnat83). Self-hosted Stage 1/2 builds link against our
  * own Ada 83 runtime (ada_rt_pir.o + pir_os.o) and never use this file.
  */

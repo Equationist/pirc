@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TDIR="$ROOT/tests/ada83"
-ADA_CC="$ROOT/frontends/ada83-pir/ada83-pir"
+ADA_CC="$ROOT/frontends/ada-pir/ada-pir"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 WITH_GNAT="${WITH_GNAT:-0}"
 SDK15="/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk"
@@ -424,7 +424,7 @@ EOF
     local badidx="$TMP/p6_bad_idx"
     mkdir -p "$badidx/ADA__LIB"
     printf 'U|1|procedure_body|main\n' > "$badidx/ADA__LIB/UNITS.IDX"
-    if "${ADA83_BIND:-$ROOT/frontends/ada83-pir/bin/ada83_bind}" --lib "$badidx/ADA__LIB" --check-only >/dev/null 2>&1; then
+    if "${ADA83_BIND:-$ROOT/frontends/ada-pir/bin/ada83_bind}" --lib "$badidx/ADA__LIB" --check-only >/dev/null 2>&1; then
         echo "FAIL [p6_bad_units_idx] truncated UNITS.IDX was accepted!"
         FAIL=$((FAIL + 1))
     else
@@ -450,7 +450,7 @@ EOF
     fi
 
     # W8.7: ada83_bind rejects empty --lib ""
-    if "${ADA83_BIND:-$ROOT/frontends/ada83-pir/bin/ada83_bind}" --lib "" --check-only >/dev/null 2>&1; then
+    if "${ADA83_BIND:-$ROOT/frontends/ada-pir/bin/ada83_bind}" --lib "" --check-only >/dev/null 2>&1; then
         echo "FAIL [p6_bind_empty_lib] ada83_bind accepted empty --lib!"
         FAIL=$((FAIL + 1))
     else
@@ -741,7 +741,7 @@ run_r2_multi_and_driver_case() {
 
 run_audit_w2_multi_case() {
     local mdir="$TDIR/multi_w2"
-    local rtdir="$ROOT/frontends/ada83-pir/build"
+    local rtdir="$ROOT/frontends/ada-pir/build"
 
     # [A83-06-02] Overloaded subprogram in library generic inst called from separate subunit
     local d0602="$TMP/w2_0602_lib"
@@ -950,7 +950,7 @@ run_audit_w2_multi_case() {
 
 run_a83_support_lib_case() {
     local name="45_a83_support_lib"
-    local sdir="$ROOT/frontends/ada83-pir/src"
+    local sdir="$ROOT/frontends/ada-pir/src"
     for cfg in "aarch64-apple-darwin:-O0" "aarch64-apple-darwin:-O2" "x86_64-apple-darwin:-O2"; do
         local tgt="${cfg%%:*}"
         local opt="${cfg##*:}"

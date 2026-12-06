@@ -4,7 +4,7 @@
 
 ## Architecture: Staying in Sync with Upstream Zig
 
-Unlike `slimcc-pir` and `diana`, **no upstream Zig frontend files are vendored or modified in this repository**:
+Unlike `cc-pir` and `diana`, **no upstream Zig frontend files are vendored or modified in this repository**:
 
 1. `frontends/zig-pir/Makefile` points at an unmodified upstream Zig source tree (`ZIG_SRC`, or automatically downloads and SHA-256-verifies the official upstream Zig release tarball into gitignored `build/upstream/`).
 2. A build-time read-only facade (`build/mod_root/zig_api.zig`, symlinked to `$(ZIG_SRC)/src`) exposes Zig's public compiler frontend modules (`Compilation`, `Zcu`, `Sema`, `InternPool`, `Type`, `Value`, `Air`, `Air.Legalize`, `Module`, `codegen`) as a single Zig module (`"zig_compiler"`) built with `have_llvm = false` (zero LLVM/C++ dependency).

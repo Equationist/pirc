@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression tests for slimcc-pir Track A1 fixes:
+# Regression tests for cc-pir Track A1 fixes:
 #  1. va_list indirection (Win64 x64, s390x, powerpc32, x86_64 SysV, aarch64 Linux)
 #  2. Big-endian static initializers, wide strings, constexpr, and bitfields (aligned & 9-byte packed)
 #  3. 32-bit int/unsigned int signext/zeroext on ppc64le, s390x, sparc64 (and preserved on rv64/mips64)
@@ -15,7 +15,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SLIMCC="${SLIMCC:-$SCRIPT_DIR/slimcc-pir}"
+SLIMCC="${SLIMCC:-$SCRIPT_DIR/cc-pir}"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 
 TMPD="$(mktemp -d /tmp/slimcc_a1_reg.XXXXXX)"
@@ -32,7 +32,7 @@ check() {
   if "$@"; then ok "$name"; else fail "$name"; fi
 }
 
-echo "=== Running slimcc-pir A1 Regression Suite ==="
+echo "=== Running cc-pir A1 Regression Suite ==="
 
 # ---------------------------------------------------------------------------
 # 1. va_list indirection (Win64 x64, s390x, powerpc32, x86_64 SysV)

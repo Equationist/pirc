@@ -6,7 +6,7 @@
 #
 # Compiles a real algorithmic workload (recursive fib(7)=13 + loop sum(1..5)=15
 # + 7*2=14 => exact exit code 42) from EVERY built frontend:
-#   - slimcc-pir (C)
+#   - cc-pir (C)
 #   - zig-pir    (Zig)
 #   - c3-pir     (C3)
 #   - hare-pir   (Hare, 64-bit little-endian targets)
@@ -211,7 +211,7 @@ compile_fe_asm() {
     local fe="$1" tgt="$2" out_s="$3"
     case "$fe" in
         slimcc)
-            PIRC="$PIRC" "$ROOT/frontends/slimcc-pir/slimcc-pir" --target="$tgt" -O2 -S "$TMP/fe.c" -o "$out_s" ;;
+            PIRC="$PIRC" "$ROOT/frontends/cc-pir/cc-pir" --target="$tgt" -O2 -S "$TMP/fe.c" -o "$out_s" ;;
         zig)
             PIRC="$PIRC" "$ROOT/frontends/zig-pir/bin/zig-pir" --target="$tgt" -O2 -S "$TMP/fe.zig" -o "$out_s" ;;
         c3)
@@ -508,7 +508,7 @@ TARGETS=(
 )
 
 FRONTENDS=()
-[ -x "$ROOT/frontends/slimcc-pir/slimcc-pir" ] && FRONTENDS+=("slimcc")
+[ -x "$ROOT/frontends/cc-pir/cc-pir" ] && FRONTENDS+=("slimcc")
 [ -x "$ROOT/frontends/zig-pir/bin/zig-pir" ] && FRONTENDS+=("zig")
 [ -x "$ROOT/frontends/c3-pir/bin/c3-pir" ] && FRONTENDS+=("c3")
 [ -x "$ROOT/frontends/hare-pir/bin/hare-pir" ] && FRONTENDS+=("hare")

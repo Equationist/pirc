@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# slimcc-pir — PIR HIR Frontend Adapter for slimcc
+# cc-pir — PIR HIR C Frontend (adapted from slimcc)
 # Preserves original slimcc copyright (MIT License: Rui Ueyama, Hsiang-Ying Fu).
 
 CC       ?= cc
@@ -22,7 +22,7 @@ OBJS := $(SRCS:.c=.pir.o)
 
 .PHONY: all clean
 
-all: slimcc-pir
+all: cc-pir
 
 platform/%.pir.o: platform/%.c slimcc.h platform/pir-common.h
 	$(CC) $(CFLAGS) $(PIRFLAGS) -I. -c -o $@ $<
@@ -30,8 +30,8 @@ platform/%.pir.o: platform/%.c slimcc.h platform/pir-common.h
 %.pir.o: %.c slimcc.h
 	$(CC) $(CFLAGS) $(PIRFLAGS) -I. -c -o $@ $<
 
-slimcc-pir: $(OBJS)
+cc-pir: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS)
 
 clean:
-	rm -f slimcc-pir $(OBJS)
+	rm -f cc-pir $(OBJS)

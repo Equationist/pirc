@@ -4,4 +4,4 @@
 **/*.s
 **/a.out
 /test/*.exe
-/slimcc-pir
+/cc-pir

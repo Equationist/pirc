@@ -211,16 +211,16 @@ done
 echo "[5/5] Verifying built frontends cross-compile via pirc --print-target-info..."
 FE_CHECKED=0
 
-if [ -x "$ROOT/frontends/slimcc-pir/slimcc-pir" ]; then
+if [ -x "$ROOT/frontends/cc-pir/cc-pir" ]; then
   FE_CHECKED=$((FE_CHECKED + 1))
   cat > "$TMP/fe.c" <<'EOF'
 int add_mul(int a, int b) { return a * 3 + b; }
 EOF
   for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-elf s390x-unknown-linux-gnu sparc64-unknown-openbsd m68k-unknown-netbsd avr-unknown-elf i8051-unknown-elf; do
-    if PIRC="$PIRC" "$ROOT/frontends/slimcc-pir/slimcc-pir" --target="$tgt" -O2 -S "$TMP/fe.c" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
+    if PIRC="$PIRC" "$ROOT/frontends/cc-pir/cc-pir" --target="$tgt" -O2 -S "$TMP/fe.c" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
       ok
     else
-      fail "slimcc-pir $tgt: $(head -n 3 "$TMP/err.txt")"
+      fail "cc-pir $tgt: $(head -n 3 "$TMP/err.txt")"
     fi
   done
 fi

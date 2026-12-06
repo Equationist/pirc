@@ -11,8 +11,8 @@
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2` and native codegen.
 - **Native Backends:** ARM64 (`aarch64`) and x86-64 (`x86_64`) instruction selection, linear-scan register allocation, frame layout, and assembly emission.
 - **Frontends:**
-  - `frontends/slimcc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
-  - `frontends/ada83-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + C99 runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
+  - `frontends/cc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
+  - `frontends/ada-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + pure-Ada runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
   - `frontends/zig-pir/`: Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`) linking directly against an unmodified upstream Zig compiler frontend.
   - `frontends/blaise-pir/`: Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend.
   - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
@@ -33,12 +33,12 @@ make test
 make suite
 
 # Build C frontend and run 3-stage self-hosting bootstrap
-make slimcc-pir
+make cc-pir
 make bootstrap
 
 # Build Ada 83 frontend (zero-GNAT pirboot bootstrap of DIANA + diana2pir) and run Ada 83 tests
-make ada83-pir
-make test-ada83
+make ada-pir
+make test-ada
 
 # Build Zig AIR -> PIR backend (pure-C zig1.wasm bootstrap, zero prebuilt Zig) and run Zig tests
 make zig-pir
@@ -60,8 +60,8 @@ make test-c3
 - `IMPLEMENTATION_PLAN.md` — Architecture and milestone plan
 - `src/` — `pirc` compiler (`common/`, `ir/`, `analysis/`, `target/`, `lower/`, `opt/`, `interp/`, `backend/`)
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`)
-- `frontends/slimcc-pir/` — C → PIR frontend (adapted from `slimcc`)
-- `frontends/ada83-pir/` — Ada 83 → PIR frontend (`diana2pir`) and runtime
+- `frontends/cc-pir/` — C → PIR frontend (adapted from `slimcc`)
+- `frontends/ada-pir/` — Ada 83 → PIR frontend (`diana2pir`) and runtime
 - `frontends/diana/` — Vendored upstream DIANA Ada 83 frontend
 - `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
 - `frontends/blaise-pir/` — Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) and portable C99/PIR runtime
@@ -70,8 +70,8 @@ make test-c3
 
 ## Licensing
 
-Original `pirc` source code, runtime, `ada83-pir` frontend, documentation, and test suites are licensed under the **BSD 3-Clause License** (see [`LICENSE`](./LICENSE)).
+Original `pirc` source code, runtime, `ada-pir` frontend, documentation, and test suites are licensed under the **BSD 3-Clause License** (see [`LICENSE`](./LICENSE)).
 
 Third-party components retain their original licenses:
-- `frontends/slimcc-pir/`: Upstream [`slimcc`](https://github.com/fuhsnn/slimcc) is licensed under the **MIT License** (see [`frontends/slimcc-pir/LICENSE`](./frontends/slimcc-pir/LICENSE) and [`frontends/slimcc-pir/README_PIR.md`](./frontends/slimcc-pir/README_PIR.md)).
+- `frontends/cc-pir/`: Upstream [`slimcc`](https://github.com/fuhsnn/slimcc) is licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under **The Unlicense** (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).

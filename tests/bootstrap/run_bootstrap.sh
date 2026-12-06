@@ -4,12 +4,12 @@
 
 # Milestone M7.5: 3-Stage Self-Hosting Bootstrap Verification Gate (aarch64-apple-darwin)
 #
-#   Stage 0: Host CC builds pirc-stage0 and slimcc-pir-stage0.
-#   Stage 1: slimcc-pir-stage0 -> pirc-stage0 -O2 compiles pirc & slimcc-pir
-#            into pirc-stage1 and slimcc-pir-stage1.
-#   Stage 2: slimcc-pir-stage1 -> pirc-stage1 -O2 emits stage2_asm/*.s for all
+#   Stage 0: Host CC builds pirc-stage0 and cc-pir-stage0.
+#   Stage 1: cc-pir-stage0 -> pirc-stage0 -O2 compiles pirc & cc-pir
+#            into pirc-stage1 and cc-pir-stage1.
+#   Stage 2: cc-pir-stage1 -> pirc-stage1 -O2 emits stage2_asm/*.s for all
 #            pirc sources and links pirc-stage2.
-#   Stage 3: slimcc-pir-stage1 -> pirc-stage2 -O2 emits stage3_asm/*.s for all
+#   Stage 3: cc-pir-stage1 -> pirc-stage2 -O2 emits stage3_asm/*.s for all
 #            pirc sources.
 #   Gate 1:  diff -ru stage2_asm/ stage3_asm/ MUST be empty (byte-identical).
 #   Gate 2:  pirc-stage2 MUST pass the full pirc test suite (M1-M7).
@@ -159,35 +159,35 @@ mkdir -p "$BOOT_DIR/stage1_pirc_obj" \
 
 cd "$ROOT"
 
-echo "=== [Bootstrap Stage 0] Building pirc-stage0 and slimcc-pir-stage0 with host $CC ==="
+echo "=== [Bootstrap Stage 0] Building pirc-stage0 and cc-pir-stage0 with host $CC ==="
 make build/pirc >/dev/null
-make -C frontends/slimcc-pir -f Makefile.pir >/dev/null
+make -C frontends/cc-pir -f Makefile.pir >/dev/null
 cp build/pirc "$BOOT_DIR/pirc-stage0"
-cp frontends/slimcc-pir/slimcc-pir "$BOOT_DIR/slimcc-pir-stage0"
+cp frontends/cc-pir/cc-pir "$BOOT_DIR/cc-pir-stage0"
 
-echo "=== [Bootstrap Stage 1] Compiling pirc ($N_PIRC_SRCS TUs) with slimcc-pir-stage0 -> pirc-stage0 -O2 ==="
+echo "=== [Bootstrap Stage 1] Compiling pirc ($N_PIRC_SRCS TUs) with cc-pir-stage0 -> pirc-stage0 -O2 ==="
 for f in $PIRC_SRCS; do
     tag="$(printf '%s' "$f" | tr '/' '_' | sed 's/\.c$//')"
-    "$BOOT_DIR/slimcc-pir-stage0" --pirc="$BOOT_DIR/pirc-stage0" -O2 \
+    "$BOOT_DIR/cc-pir-stage0" --pirc="$BOOT_DIR/pirc-stage0" -O2 \
         -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE \
         -c "$f" -o "$BOOT_DIR/stage1_pirc_obj/${tag}.o"
 done
 "$CC" "$BOOT_DIR"/stage1_pirc_obj/*.o -lm -o "$BOOT_DIR/pirc-stage1"
 "$BOOT_DIR/pirc-stage1" --version
 
-echo "=== [Bootstrap Stage 1] Compiling slimcc-pir (12 TUs) with slimcc-pir-stage0 -> pirc-stage0 -O2 ==="
+echo "=== [Bootstrap Stage 1] Compiling cc-pir (12 TUs) with cc-pir-stage0 -> pirc-stage0 -O2 ==="
 for f in $SLIMCC_SRCS; do
     tag="$(printf '%s' "$f" | tr '/' '_' | sed 's/\.c$//')"
-    "$BOOT_DIR/slimcc-pir-stage0" --pirc="$BOOT_DIR/pirc-stage0" -O2 \
-        -Ifrontends/slimcc-pir -DSLIMCC_PIR -DBOOTSTRAP_NO_LDOUBLE \
-        -c "frontends/slimcc-pir/$f" -o "$BOOT_DIR/stage1_slimcc_obj/${tag}.o"
+    "$BOOT_DIR/cc-pir-stage0" --pirc="$BOOT_DIR/pirc-stage0" -O2 \
+        -Ifrontends/cc-pir -DSLIMCC_PIR -DBOOTSTRAP_NO_LDOUBLE \
+        -c "frontends/cc-pir/$f" -o "$BOOT_DIR/stage1_slimcc_obj/${tag}.o"
 done
-"$CC" "$BOOT_DIR"/stage1_slimcc_obj/*.o -o "$BOOT_DIR/slimcc-pir-stage1"
+"$CC" "$BOOT_DIR"/stage1_slimcc_obj/*.o -o "$BOOT_DIR/cc-pir-stage1"
 
-echo "=== [Bootstrap Stage 2] Emitting stage2_asm/ & linking pirc-stage2 via slimcc-pir-stage1 -> pirc-stage1 -O2 ==="
+echo "=== [Bootstrap Stage 2] Emitting stage2_asm/ & linking pirc-stage2 via cc-pir-stage1 -> pirc-stage1 -O2 ==="
 for f in $PIRC_SRCS; do
     tag="$(printf '%s' "$f" | tr '/' '_' | sed 's/\.c$//')"
-    "$BOOT_DIR/slimcc-pir-stage1" --pirc="$BOOT_DIR/pirc-stage1" -O2 \
+    "$BOOT_DIR/cc-pir-stage1" --pirc="$BOOT_DIR/pirc-stage1" -O2 \
         -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE \
         -S "$f" -o "$BOOT_DIR/stage2_asm/${tag}.s"
     "$CC" -c "$BOOT_DIR/stage2_asm/${tag}.s" -o "$BOOT_DIR/stage2_obj/${tag}.o"
@@ -195,10 +195,10 @@ done
 "$CC" "$BOOT_DIR"/stage2_obj/*.o -lm -o "$BOOT_DIR/pirc-stage2"
 "$BOOT_DIR/pirc-stage2" --version
 
-echo "=== [Bootstrap Stage 3] Emitting stage3_asm/ via slimcc-pir-stage1 -> pirc-stage2 -O2 ==="
+echo "=== [Bootstrap Stage 3] Emitting stage3_asm/ via cc-pir-stage1 -> pirc-stage2 -O2 ==="
 for f in $PIRC_SRCS; do
     tag="$(printf '%s' "$f" | tr '/' '_' | sed 's/\.c$//')"
-    "$BOOT_DIR/slimcc-pir-stage1" --pirc="$BOOT_DIR/pirc-stage2" -O2 \
+    "$BOOT_DIR/cc-pir-stage1" --pirc="$BOOT_DIR/pirc-stage2" -O2 \
         -Isrc -D_POSIX_C_SOURCE=200809L -DBOOTSTRAP_NO_LDOUBLE \
         -S "$f" -o "$BOOT_DIR/stage3_asm/${tag}.s"
 done

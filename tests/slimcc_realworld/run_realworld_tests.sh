@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Real-world usability regression tests for slimcc-pir:
+# Real-world usability regression tests for cc-pir:
 #   - macOS SDK header fixes (TargetConditionals.h, _OSByteOrder.h, sys/cdefs.h)
 #   - GNU extern inline (__gnu_inline__) linkage
 #   - Driver compatibility (-Wl,..., -Xlinker, -arch, -dynamiclib/-shared,
@@ -8,7 +8,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SLIMCC="${SLIMCC:-$ROOT/frontends/slimcc-pir/slimcc-pir}"
+SLIMCC="${SLIMCC:-$ROOT/frontends/cc-pir/cc-pir}"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 export PIRC
 

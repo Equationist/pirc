@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 --
 -- Pure Ada 83 Core Runtime Implementation (replaces ada_rt.c).
--- Compiled with ada83-pir --no-checks; zero OS headers or libc dependencies.
+-- Compiled with ada-pir --no-checks; zero OS headers or libc dependencies.
 
 with Ada_Rt_Sys; use Ada_Rt_Sys;
 

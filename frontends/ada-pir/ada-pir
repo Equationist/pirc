@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: BSD-3-Clause
 
-# ada83-pir — Ada 83 -> DIANA -> PIR -> pirc compiler driver
+# ada-pir — Ada 83 -> DIANA -> PIR -> pirc compiler driver
 # Supports single-file, multi-file, persistent program libraries (-L),
 # separate compilation (-c), and pure-Ada LRM Chapter 10 binding (ada83_bind).
 set -euo pipefail
@@ -43,7 +43,7 @@ EXTRA_LINK=()
 usage() {
     local code="${1:-1}"
     cat >&2 <<EOF
-Usage: ada83-pir [options] [file1.ada ...]
+Usage: ada-pir [options] [file1.ada ...]
 Options:
   -o <file>           Output executable (or .pir/.s with --emit-pir/-S)
   -L <dir>|--lib=<d>  Use/create persistent Ada 83 program library directory
@@ -67,7 +67,7 @@ require_arg() {
     local opt="$1"
     local rem="$2"
     if [ "$rem" -lt 2 ]; then
-        echo "ada83-pir: option '$opt' requires an argument" >&2
+        echo "ada-pir: option '$opt' requires an argument" >&2
         exit 1
     fi
 }
@@ -76,7 +76,7 @@ require_nonempty() {
     local opt="$1"
     local val="$2"
     if [ -z "$val" ]; then
-        echo "ada83-pir: option '$opt' requires a non-empty argument" >&2
+        echo "ada-pir: option '$opt' requires a non-empty argument" >&2
         exit 1
     fi
 }
@@ -120,7 +120,7 @@ while [ $# -gt 0 ]; do
         -l) require_arg "$1" "$#"; shift; require_nonempty "-l" "$1"; EXTRA_LINK+=("-l$1") ;;
         -l*|-Wl,*) EXTRA_LINK+=("$1") ;;
         -h|--help) usage 0 ;;
-        -*) echo "ada83-pir: unknown option '$1'" >&2; usage 1 ;;
+        -*) echo "ada-pir: unknown option '$1'" >&2; usage 1 ;;
         *.o) EXTRA_LINK+=("$1") ;;
         *.a) if is_archive_file "$1"; then EXTRA_LINK+=("$1"); else SRCS+=("$1"); fi ;;
         *) SRCS+=("$1") ;;
@@ -135,27 +135,27 @@ fi
 # Validate conflicting mode flags
 SINGLE_MODES=$((EMIT_PIR + EMIT_ASM + DO_INTERP))
 if [ "$SINGLE_MODES" -gt 1 ]; then
-    echo "ada83-pir: --emit-pir, -S, and --interp are mutually exclusive" >&2
+    echo "ada-pir: --emit-pir, -S, and --interp are mutually exclusive" >&2
     exit 1
 fi
 if [ "$BIND_ONLY" -eq 1 ] && { [ "$COMPILE_ONLY" -eq 1 ] || [ "$SINGLE_MODES" -gt 0 ]; }; then
-    echo "ada83-pir: --bind cannot be combined with -c, --emit-pir, -S, or --interp" >&2
+    echo "ada-pir: --bind cannot be combined with -c, --emit-pir, -S, or --interp" >&2
     exit 1
 fi
 if [ "$COMPILE_ONLY" -eq 1 ] && [ "$SINGLE_MODES" -gt 0 ]; then
-    echo "ada83-pir: -c cannot be combined with --emit-pir, -S, or --interp" >&2
+    echo "ada-pir: -c cannot be combined with --emit-pir, -S, or --interp" >&2
     exit 1
 fi
 if [ "$COMPILE_ONLY" -eq 1 ] && [ -z "$LIB_DIR" ] && [ -z "$OUTPUT" ]; then
-    echo "ada83-pir: -c requires -L <dir> (or -o <file> for a single unit)" >&2
+    echo "ada-pir: -c requires -L <dir> (or -o <file> for a single unit)" >&2
     exit 1
 fi
 if [ "$COMPILE_ONLY" -eq 1 ] && [ -n "$OUTPUT" ] && [ ${#SRCS[@]} -ne 1 ]; then
-    echo "ada83-pir: -c with -o requires exactly one source file" >&2
+    echo "ada-pir: -c with -o requires exactly one source file" >&2
     exit 1
 fi
 if [ "$SINGLE_MODES" -eq 1 ] && [ ${#SRCS[@]} -ne 1 ]; then
-    echo "ada83-pir: --emit-pir, -S, and --interp require exactly one source file" >&2
+    echo "ada-pir: --emit-pir, -S, and --interp require exactly one source file" >&2
     exit 1
 fi
 
@@ -166,14 +166,14 @@ if [ "$COMPILE_ONLY" -eq 0 ] && [ "$SINGLE_MODES" -eq 0 ]; then
 fi
 for tool in "${REQ_TOOLS[@]}"; do
     if [ ! -x "$tool" ]; then
-        echo "ada83-pir: required tool not found or not executable: $tool" >&2
+        echo "ada-pir: required tool not found or not executable: $tool" >&2
         exit 1
     fi
 done
 if [ ${#SRCS[@]} -gt 0 ]; then
     for s in "${SRCS[@]}"; do
         if [ ! -f "$s" ]; then
-            echo "ada83-pir: source file not found: $s" >&2
+            echo "ada-pir: source file not found: $s" >&2
             exit 1
         fi
     done
@@ -200,7 +200,7 @@ while IFS='=' read -r _k _v; do
     esac
 done <<< "$PIRC_TINFO"
 if [ -z "$PIRC_TRIPLE" ]; then
-    echo "ada83-pir: failed to query target info from '$PIRC'" >&2
+    echo "ada-pir: failed to query target info from '$PIRC'" >&2
     exit 1
 fi
 TARGET="$PIRC_TRIPLE"
@@ -224,7 +224,7 @@ if [ -n "$LIB_DIR" ]; then
     fi
     mkdir -p "$WORK/objs"
 else
-    WORK="$(mktemp -d "${TMPDIR:-/tmp}/ada83_pir.XXXXXX")"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/ada_pir.XXXXXX")"
     trap 'rm -rf "$WORK"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM

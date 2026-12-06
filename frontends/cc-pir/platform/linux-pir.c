@@ -1,6 +1,6 @@
 /*
  * Linux (aarch64-unknown-linux-gnu / x86_64-unknown-linux-gnu) platform driver
- * for slimcc-pir.
+ * for cc-pir.
  *
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause AND MIT

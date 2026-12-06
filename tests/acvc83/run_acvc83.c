@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * ACVC 1.11 (Ada 83 Compiler Validation Capability) parallel test runner
- * for ada83-pir + pirc.
+ * for ada-pir + pirc.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -2283,7 +2283,7 @@ static void detect_acvc_dir(const char *argv0, char *out, size_t sz) {
 static void print_usage(void) {
     printf(
         "Usage: run_acvc83 [options]\n"
-        "Run ACVC 1.11 test suite against ada83-pir + pirc\n\n"
+        "Run ACVC 1.11 test suite against ada-pir + pirc\n\n"
         "Options:\n"
         "  --classes LIST       Comma-separated classes (a,b,c,d,e,l) [default: a,b,c,d,e,l]\n"
         "  --chapters LIST      Comma-separated chapters (2,3,4,5,6,7,8,9,a,b,c,d,e)\n"
@@ -2327,7 +2327,7 @@ int main(int argc, char **argv) {
     path_dirname(cfg.acvc_dir, parent1, sizeof(parent1));
     path_dirname(parent1, cfg.root_dir, sizeof(cfg.root_dir));
 
-    snprintf(cfg.ada_front_dir, sizeof(cfg.ada_front_dir), "%s/frontends/ada83-pir", cfg.root_dir);
+    snprintf(cfg.ada_front_dir, sizeof(cfg.ada_front_dir), "%s/frontends/ada-pir", cfg.root_dir);
     snprintf(cfg.diana_bin, sizeof(cfg.diana_bin), "%s/frontends/diana/bin", cfg.root_dir);
     snprintf(cfg.diana2pir, sizeof(cfg.diana2pir), "%s/bin/diana2pir", cfg.ada_front_dir);
     snprintf(cfg.ada83_bind, sizeof(cfg.ada83_bind), "%s/bin/ada83_bind", cfg.ada_front_dir);

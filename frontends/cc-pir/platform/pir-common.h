@@ -1,5 +1,5 @@
 /*
- * Shared PIR platform driver helpers for slimcc-pir.
+ * Shared PIR platform driver helpers for cc-pir.
  *
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause AND MIT
@@ -16,7 +16,7 @@ static const char *resolve_pirc(void) {
   if (env && env[0])
     return env;
 
-  /* Try ../../build/pirc relative to slimcc-pir binary */
+  /* Try ../../build/pirc relative to cc-pir binary */
   char *dir = dirname(strdup(argv0));
   char *cand = format("%s/../../build/pirc", dir);
   if (file_exists(cand))
@@ -32,8 +32,8 @@ static char *resolve_slimcc_headers(void) {
   if (!file_exists(hdr_dir)) {
     if (file_exists("slimcc_headers"))
       hdr_dir = "slimcc_headers";
-    else if (file_exists("frontends/slimcc-pir/slimcc_headers"))
-      hdr_dir = "frontends/slimcc-pir/slimcc_headers";
+    else if (file_exists("frontends/cc-pir/slimcc_headers"))
+      hdr_dir = "frontends/cc-pir/slimcc_headers";
     else
       error("can't find built-in headers");
   }

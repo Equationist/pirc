@@ -3,14 +3,14 @@
 **Specification Target:** `docs/PIR.md` (v0.3.0-draft)  
 **Implementation Language:** Strict C99 (`-std=c99`), zero third-party dependencies  
 **Primary Host & First Native Target:** Apple Silicon macOS (`aarch64-apple-darwin`), followed by `aarch64-unknown-linux-gnu` and `x86_64` (`x86_64-apple-darwin` / `x86_64-unknown-linux-gnu`)  
-**Self-Hosting Frontend:** Adapted `slimcc` (`frontends/slimcc-pir/`)  
+**Self-Hosting Frontend:** Adapted `slimcc` (`frontends/cc-pir/`)  
 **Performance Target:** $\ge 80\%$ of host `clang -O2` (macOS) / `gcc -O2` (Linux) throughput on scalar, `i128`, and fixed-width SIMD workloads
 
 ---
 
 ## 1. Architectural Strategy & Build Philosophy
 
-`pirc` is written in clean, portable **C99** so that it compiles in under two seconds on any POSIX system, requires no external libraries or parser generators, and can **self-host** via an adapted C frontend (`slimcc-pir`).
+`pirc` is written in clean, portable **C99** so that it compiles in under two seconds on any POSIX system, requires no external libraries or parser generators, and can **self-host** via an adapted C frontend (`cc-pir`).
 
 ### Core Engineering Principles
 1. **Single-Pass Bump Arenas:** Every `Module`, `Function`, and compiler pass allocates from contiguous `Arena` blocks. Individual IR nodes are never freed piecemeal, eliminating use-after-free bugs and allocator overhead.
@@ -93,7 +93,7 @@ pirc/
 ├── runtime/
 │   └── pir_rt.c                  # Minimal native shadow-stack exception runtime (__pir_setjmp / __pir_unwind_resume)
 ├── frontends/
-│   └── slimcc-pir/               # Adapted slimcc with codegen_pir.c emitting PIR HIR
+│   └── cc-pir/               # Adapted slimcc with codegen_pir.c emitting PIR HIR
 └── tests/
     ├── run_tests.sh              # Master test harness invoked by `make test`
     ├── roundtrip/                # .pir parse -> verify -> print -> parse equivalence
@@ -398,9 +398,9 @@ All backends target a shared **Machine IR (`MFunc`)** with virtual registers (`V
 
 ---
 
-## 8. Adapting `slimcc` as the Self-Hosting C Frontend (`frontends/slimcc-pir/`)
+## 8. Adapting `slimcc` as the Self-Hosting C Frontend (`frontends/cc-pir/`)
 
-To make `pirc` fully self-compilable and exercise real C codebases, fork `slimcc` into `frontends/slimcc-pir/` with a clean, isolated PIR backend:
+To make `pirc` fully self-compilable and exercise real C codebases, fork `slimcc` into `frontends/cc-pir/` with a clean, isolated PIR backend:
 
 ### Integration Architecture
 1. **Replace `codegen.c` with `codegen_pir.c`:**
@@ -414,17 +414,17 @@ To make `pirc` fully self-compilable and exercise real C codebases, fork `slimcc
      * C varargs emit `alloca va_list`, `va_start`, `va_arg`, `va_arg_buf`, `va_copy`, `va_end`.
      * Emit `file` and sticky `loc` directives from `slimcc` token source locations.
 2. **Floating-Point & `long double` Alignment:**
-   * On `aarch64-apple-darwin`, `long double` is natively 64-bit IEEE `double` (`f64`). Build `slimcc-pir` with `BOOTSTRAP_NO_LDOUBLE` enabled so `long double` consistently maps to `f64` across all targets and rejects 80-bit x87 / 128-bit IEEE quad extensions cleanly if requested.
+   * On `aarch64-apple-darwin`, `long double` is natively 64-bit IEEE `double` (`f64`). Build `cc-pir` with `BOOTSTRAP_NO_LDOUBLE` enabled so `long double` consistently maps to `f64` across all targets and rejects 80-bit x87 / 128-bit IEEE quad extensions cleanly if requested.
 3. **Target Layout Synchronization:**
    * Parameterize `slimcc`'s type size/alignment table via a shared `target_config.h` matching `pirc`'s `TargetSpec` (pointer size, natural alignment, `va_list` size/align) so C `sizeof`/`_Alignof` constant expressions match `pirc`'s `lower_aggregates` byte-for-byte.
 4. **System Header Hygiene:**
-   * Locate macOS SDK headers via `xcrun --show-sdk-path` (`-isysroot $(xcrun --show-sdk-path)`) and define target & feature macros in `slimcc-pir`'s built-in headers (`__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__` on macOS ARM64) so macOS SDK headers (e.g., `<libkern/OSByteOrder.h>`, `<sys/cdefs.h>`) and glibc headers do not expand to unsupported GNU inline-asm macros (routing `__builtin_bswap*` directly to PIR `bswap`), and emit a clear diagnostic if user code contains unsupported `asm(...)` statements.
+   * Locate macOS SDK headers via `xcrun --show-sdk-path` (`-isysroot $(xcrun --show-sdk-path)`) and define target & feature macros in `cc-pir`'s built-in headers (`__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__` on macOS ARM64) so macOS SDK headers (e.g., `<libkern/OSByteOrder.h>`, `<sys/cdefs.h>`) and glibc headers do not expand to unsupported GNU inline-asm macros (routing `__builtin_bswap*` directly to PIR `bswap`), and emit a clear diagnostic if user code contains unsupported `asm(...)` statements.
 
 ### 3-Stage Self-Hosting Bootstrap Protocol (`tests/bootstrap/run_bootstrap.sh`)
-1. **Stage 0:** Compile `pirc-stage0` and `slimcc-pir-stage0` with host `cc` (Apple `clang` on macOS, or `gcc`/`clang` on Linux).
-2. **Stage 1:** Compile every `.c` file of `pirc` and `slimcc-pir` via `slimcc-pir-stage0 -> pirc-stage0 -O2 -> as/ld` to build `pirc-stage1` and `slimcc-pir-stage1`.
-3. **Stage 2:** Compile every `.c` file of `pirc` again via `slimcc-pir-stage1 -> pirc-stage1 -O2` to emit Stage 2 `.s` files and link `pirc-stage2`.
-4. **Stage 3 (Fixed-Point Check):** Compile `pirc` once more via `slimcc-pir-stage1 -> pirc-stage2 -O2` to emit Stage 3 `.s` files.
+1. **Stage 0:** Compile `pirc-stage0` and `cc-pir-stage0` with host `cc` (Apple `clang` on macOS, or `gcc`/`clang` on Linux).
+2. **Stage 1:** Compile every `.c` file of `pirc` and `cc-pir` via `cc-pir-stage0 -> pirc-stage0 -O2 -> as/ld` to build `pirc-stage1` and `cc-pir-stage1`.
+3. **Stage 2:** Compile every `.c` file of `pirc` again via `cc-pir-stage1 -> pirc-stage1 -O2` to emit Stage 2 `.s` files and link `pirc-stage2`.
+4. **Stage 3 (Fixed-Point Check):** Compile `pirc` once more via `cc-pir-stage1 -> pirc-stage2 -O2` to emit Stage 3 `.s` files.
 5. **Gate:** `diff -ru stage2_asm/ stage3_asm/` must be **empty (byte-for-byte identical)**, and `pirc-stage2` must pass the full `make test` suite.
 
 ---
@@ -443,6 +443,6 @@ An implementing agent must pass every gate in a milestone (under both default an
 | **M5: LIR Optimizer (`-O2`)** | `analysis/{loops,alias}.c`, `opt/{opt,simplify_cfg,mem2reg,gvn,licm,dse,dce}.c`. | Differential gate: every test in `tests/interp_exec/`, `tests/hir_exec/`, and `tests/hir_m4_exec/` produces **bit-identical** output at `-O0`, `-O1`, and `-O2`, passes `verify_lir` after every single pass (`PIR_VERIFY_ALL=1`), and all pass-firing snapshots in `tests/opt/` prove `mem2reg`, `simplify_cfg`, `gvn`, `licm`, `dse`, `dce`, and `edge_split` actually fire while preserving trap/volatile/alias/IEEE safety. |
 | **M6: Shared Backend & ARM64 (AArch64) Asm** | `backend/{mir,regalloc}.c`, `backend/arm64/{arm64_isel,arm64_frame,arm64_asm}.c`, `runtime/pir_rt.c`. | Every test in `tests/interp_exec/`, `tests/hir_exec/`, `tests/hir_m4_exec/` (linked with `runtime/pir_rt.c`), and `tests/backend_stress/` compiles to a native macOS ARM64 (`aarch64-apple-darwin`) executable via `--target=aarch64-apple-darwin -S` + host `cc` and matches `pir-interp` output; `lldb` steps cleanly through a `.loc`-annotated PIR binary (and Linux `aarch64-unknown-linux-gnu` assembly snapshots verify cleanly). |
 | **M7: C ABI Conformance & Perf Gate** | `tests/c_abi_conformance/` (bidirectional C $\leftrightarrow$ PIR: 1–64B structs, HFA float/vector structs, mixed int/float structs, unions, `i128`, `v4f32`, Darwin stack varargs, function pointers, `weak`, custom sections) + `tests/benchmarks/`. | 100% pass on bidirectional C $\leftrightarrow$ PIR conformance tests against host Apple `clang` on `aarch64-apple-darwin`; benchmark suite (`matmul`, `quicksort`, `wyhash`/`i128`, `simd_clamp`, `switch` bytecode VM) achieves $\ge 80\%$ of host `clang -O2` throughput. |
-| **M7.5: `slimcc-pir` & Self-Hosting Bootstrap** | `frontends/slimcc-pir/codegen_pir.c`, `tests/bootstrap/run_bootstrap.sh`. | `slimcc-pir` passes `slimcc`'s core C test suite through `pirc` on `aarch64-apple-darwin`; 3-stage bootstrap compiles `pirc` with itself on macOS ARM64 and produces **byte-identical** Stage 2 vs. Stage 3 assembly; `pirc-stage2` passes `make test`. |
+| **M7.5: `cc-pir` & Self-Hosting Bootstrap** | `frontends/cc-pir/codegen_pir.c`, `tests/bootstrap/run_bootstrap.sh`. | `cc-pir` passes `slimcc`'s core C test suite through `pirc` on `aarch64-apple-darwin`; 3-stage bootstrap compiles `pirc` with itself on macOS ARM64 and produces **byte-identical** Stage 2 vs. Stage 3 assembly; `pirc-stage2` passes `make test`. |
 | **M8: x86-64 Asm Backend** | `backend/x64/{x64_isel,x64_frame,x64_asm}.c`. | Full `interp_exec` and `c_abi_conformance` suites pass on x86-64 via macOS Rosetta 2 (`x86_64-apple-darwin` with `cc -arch x86_64` and `arch -x86_64`) and/or on `x86_64-unknown-linux-gnu` (Docker/QEMU/Linux host). |
 | **M9: Direct Native Mach-O 64-bit Object Emitter (AArch64)** | `backend/obj/{macho64,arm64_encode}.c` (plus optional `elf64.c`/`x64_encode.c`). | `pirc -c` emits native Mach-O 64-bit ARM64 `.o` files directly on macOS without calling `as`; linked binaries pass the entire `interp_exec`, `c_abi_conformance`, and 3-stage bootstrap suites identically to `-S`. |

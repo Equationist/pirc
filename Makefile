@@ -88,7 +88,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench slimcc-pir bootstrap test-c99 test-c17 ada83-pir test-ada83 test-acvc83 bench-ada83 selfhost-ada83 zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim pirboot pirboot-san test-pirboot
+.PHONY: all suite clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim pirboot pirboot-san test-pirboot
 
 all: $(BIN)
 
@@ -302,40 +302,40 @@ test: $(BIN) test-m0 test-m1
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh
 
-# M7.5: slimcc-pir frontend & 3-stage self-hosting bootstrap
-SLIMCC_PIR ?= frontends/slimcc-pir/slimcc-pir
-slimcc-pir:
-	$(MAKE) -C frontends/slimcc-pir -f Makefile.pir
+# M7.5: cc-pir frontend & 3-stage self-hosting bootstrap
+CC_PIR ?= frontends/cc-pir/cc-pir
+cc-pir:
+	$(MAKE) -C frontends/cc-pir -f Makefile.pir
 
-bootstrap: $(BIN) slimcc-pir
+bootstrap: $(BIN) cc-pir
 	PIRC_SRCS="src/main.c $(CORE_SRCS)" sh tests/bootstrap/run_bootstrap.sh
 
-test-slimcc-realworld: $(BIN) slimcc-pir
+test-cc-realworld: $(BIN) cc-pir
 	PIRC=./$(BIN) bash tests/slimcc_realworld/run_realworld_tests.sh
 
-test-c99: $(BIN) slimcc-pir
+test-c99: $(BIN) cc-pir
 	$(MAKE) -C tests/c99_conformance all
 	./tests/c99_conformance/run_c99
 
-test-c17: $(BIN) slimcc-pir
+test-c17: $(BIN) cc-pir
 	$(MAKE) -C tests/c17_conformance all
 	./tests/c17_conformance/run_c17
 
 # Ada 83 -> PIR frontend (zero-GNAT pirboot bootstrap of DIANA + diana2pir)
-ada83-pir: $(BIN) $(BOOT_BIN)
-	$(MAKE) -C frontends/ada83-pir all
+ada-pir: $(BIN) $(BOOT_BIN)
+	$(MAKE) -C frontends/ada-pir all
 
-selfhost-ada83: $(BIN) $(BOOT_BIN)
-	$(MAKE) -C frontends/ada83-pir selfhost
+selfhost-ada: $(BIN) $(BOOT_BIN)
+	$(MAKE) -C frontends/ada-pir selfhost
 
-test-ada83: $(BIN_SAN) ada83-pir
+test-ada: $(BIN_SAN) ada-pir
 	PIRC=./$(BIN_SAN) bash tests/ada83/run_ada83_tests.sh
 
-test-acvc83: $(BIN) ada83-pir
+test-acvc83: $(BIN) ada-pir
 	$(MAKE) -C tests/acvc83 all
 	./tests/acvc83/run_acvc83
 
-bench-ada83: $(BIN)
+bench-ada: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks_ada83/run_ada_benchmarks.sh
 
 # Cross-target Arch x OS matrix gate (all 90 canonical targets)
@@ -399,11 +399,11 @@ test-pirboot: $(BIN_SAN) $(BOOT_BIN_SAN)
 	PIRC=./$(BIN_SAN) PIRBOOT=./$(BOOT_BIN_SAN) bash tests/pirboot/run_pirboot_tests.sh
 
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
-suite: $(BIN) $(BOOT_BIN) slimcc-pir ada83-pir blaise-pir hare-pir c3-pir nim-pir zig-pir
+suite: $(BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir zig-pir
 
 clean:
 	rm -rf $(BUILD_DIR)
-	$(MAKE) -C frontends/slimcc-pir -f Makefile.pir clean
+	$(MAKE) -C frontends/cc-pir -f Makefile.pir clean
 	$(MAKE) -C tests/tools clean
 	$(MAKE) -C tests/c99_conformance clean
 	$(MAKE) -C tests/c17_conformance clean

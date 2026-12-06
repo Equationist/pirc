@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BDIR="$ROOT/tests/benchmarks_c"
 PIRC="${PIRC:-$ROOT/build/pirc}"
-SLIMCC="${SLIMCC:-$ROOT/frontends/slimcc-pir/slimcc-pir}"
+SLIMCC="${SLIMCC:-$ROOT/frontends/cc-pir/cc-pir}"
 CLANG="${CLANG:-clang}"
 GCC="${GCC:-/opt/homebrew/Cellar/gcc/16.2.0/bin/gcc-16}"
 ITERS="${ITERS:-15}"

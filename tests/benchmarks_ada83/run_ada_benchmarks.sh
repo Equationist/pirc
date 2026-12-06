@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BDIR="$ROOT/tests/benchmarks_ada83"
-ADA_CC="$ROOT/frontends/ada83-pir/ada83-pir"
+ADA_CC="$ROOT/frontends/ada-pir/ada-pir"
 PIRC="${PIRC:-$ROOT/build/pirc}"
 SDK15="/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk"
 
@@ -62,5 +62,5 @@ run_mode() {
     printf "%-18s | %12s | %15s | %10s |\n\n" "GEOMETRIC MEAN" "" "" "$gm"
 }
 
-run_mode "Mode A: Full Ada Runtime Checks (GNAT -O2 -gnato vs ada83-pir -O2 --checks)" "-gnato" "--checks"
-run_mode "Mode B: Unchecked Performance Mode (GNAT -O2 -gnatp vs ada83-pir -O2 --no-checks)" "-gnatp" "--no-checks"
+run_mode "Mode A: Full Ada Runtime Checks (GNAT -O2 -gnato vs ada-pir -O2 --checks)" "-gnato" "--checks"
+run_mode "Mode B: Unchecked Performance Mode (GNAT -O2 -gnatp vs ada-pir -O2 --no-checks)" "-gnatp" "--no-checks"
