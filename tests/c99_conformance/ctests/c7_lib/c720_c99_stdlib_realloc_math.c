@@ -46,14 +46,14 @@ int main(void) {
         C99_CHECK_EQ(p[i], (unsigned char)(i + 10));
     }
     void *rz = realloc(p, (size_t)c99_opaque_int(0));
-#if defined(__SLIMCC_PIR__) || !defined(__APPLE__)
+#if defined(__CC_PIR__) || !defined(__APPLE__)
     C99_CHECK(rz == NULL);
 #else
     if (rz != NULL) free(rz);
     C99_CHECK(1);
 #endif
     void *rz2 = realloc(NULL, 0);
-#if defined(__SLIMCC_PIR__) || !defined(__APPLE__)
+#if defined(__CC_PIR__) || !defined(__APPLE__)
     C99_CHECK(rz2 == NULL);
 #else
     if (rz2 != NULL) free(rz2);

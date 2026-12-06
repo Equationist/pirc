@@ -38,7 +38,7 @@ int main(void) {
     /* realloc(p, 0) frees p and returns NULL (not a non-null 0-byte block) */
     size_t zero = (size_t)c17_opaque_int(0);
     void *z1 = realloc(p3, zero);
-#if defined(__SLIMCC_PIR__) || !defined(__APPLE__)
+#if defined(__CC_PIR__) || !defined(__APPLE__)
     C17_CHECK(z1 == NULL);
 #else
     if (z1 != NULL) {
@@ -49,7 +49,7 @@ int main(void) {
 
     /* realloc(NULL, 0) returns NULL */
     void *z2 = realloc(NULL, zero);
-#if defined(__SLIMCC_PIR__) || !defined(__APPLE__)
+#if defined(__CC_PIR__) || !defined(__APPLE__)
     C17_CHECK(z2 == NULL);
 #else
     if (z2 != NULL) {
@@ -63,7 +63,7 @@ int main(void) {
     C17_CHECK(p4 != NULL);
     p4[0] = 0x42;
     void *z3 = realloc(p4, 0);
-#if defined(__SLIMCC_PIR__) || !defined(__APPLE__)
+#if defined(__CC_PIR__) || !defined(__APPLE__)
     C17_CHECK(z3 == NULL);
 #else
     if (z3 != NULL) {

@@ -4,8 +4,8 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: BSD-3-Clause AND MIT
  */
-#ifndef SLIMCC_PIR_PLATFORM_COMMON_H
-#define SLIMCC_PIR_PLATFORM_COMMON_H
+#ifndef CC_PIR_PLATFORM_COMMON_H
+#define CC_PIR_PLATFORM_COMMON_H
 
 #include "slimcc.h"
 

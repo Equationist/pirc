@@ -179,7 +179,7 @@ echo "=== [Bootstrap Stage 1] Compiling cc-pir (12 TUs) with cc-pir-stage0 -> pi
 for f in $SLIMCC_SRCS; do
     tag="$(printf '%s' "$f" | tr '/' '_' | sed 's/\.c$//')"
     "$BOOT_DIR/cc-pir-stage0" --pirc="$BOOT_DIR/pirc-stage0" -O2 \
-        -Ifrontends/cc-pir -DSLIMCC_PIR -DBOOTSTRAP_NO_LDOUBLE \
+        -Ifrontends/cc-pir -DCC_PIR -DBOOTSTRAP_NO_LDOUBLE \
         -c "frontends/cc-pir/$f" -o "$BOOT_DIR/stage1_slimcc_obj/${tag}.o"
 done
 "$CC" "$BOOT_DIR"/stage1_slimcc_obj/*.o -o "$BOOT_DIR/cc-pir-stage1"

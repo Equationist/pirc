@@ -45,7 +45,7 @@ int main(void) {
     struct S3 w3 = {{ 0xAA, 0xBB, 0xCC }};
     C17_CHECK(!atomic_compare_exchange_strong(&a3, &g3.val, w3));
     C17_CHECK(g3.canary == 0xEE);
-#ifdef __SLIMCC_PIR__
+#ifdef __CC_PIR__
     C17_CHECK(g3.val.b[0] == 0x44 && g3.val.b[1] == 0x55 && g3.val.b[2] == 0x66);
 #endif
     r3 = atomic_load(&a3);
@@ -68,7 +68,7 @@ int main(void) {
     struct S5 w5 = {{ 10, 20, 30, 40, 50 }};
     C17_CHECK(!atomic_compare_exchange_strong(&a5, &g5.val, w5));
     C17_CHECK(g5.canary[0] == 0xA1 && g5.canary[1] == 0xA2 && g5.canary[2] == 0xA3);
-#ifdef __SLIMCC_PIR__
+#ifdef __CC_PIR__
     C17_CHECK(g5.val.b[0] == 1 && g5.val.b[4] == 5);
 #endif
     struct GuardS5 exp5 = { {{ 1, 2, 3, 4, 5 }}, { 0xB1, 0xB2, 0xB3 } };
@@ -90,7 +90,7 @@ int main(void) {
     struct S12 w12 = {{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 }};
     C17_CHECK(!atomic_compare_exchange_strong(&a12, &g12.val, w12));
     C17_CHECK(g12.canary[0] == 0xC1 && g12.canary[3] == 0xC4);
-#ifdef __SLIMCC_PIR__
+#ifdef __CC_PIR__
     C17_CHECK(g12.val.b[0] == 1 && g12.val.b[11] == 12);
 #endif
     struct GuardS12 exp12 = {

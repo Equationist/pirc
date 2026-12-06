@@ -26,7 +26,7 @@
  * (BOOTSTRAP_NO_LDOUBLE), route *l complex math functions through their
  * binary64 double complex counterparts rather than x87 80-bit libc entrypoints.
  */
-#if defined(__SLIMCC_PIR__) && defined(__x86_64__)
+#if defined(__CC_PIR__) && defined(__x86_64__)
 static __inline__ long double __slimcc_creall(long double _Complex __z) { return (long double)creal((double _Complex)__z); }
 static __inline__ long double __slimcc_cimagl(long double _Complex __z) { return (long double)cimag((double _Complex)__z); }
 static __inline__ long double __slimcc_cabsl(long double _Complex __z) { return (long double)cabs((double _Complex)__z); }
