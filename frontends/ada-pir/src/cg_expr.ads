@@ -33,6 +33,15 @@ package Cg_Expr is
    -- Evaluate an expression (produces a scalar value, composite pointer, or slice descriptor)
    function Emit_Expr (Ctx : Context; Node : TREE; Target_Type : TREE := (0, 0, 0)) return Expr_Val;
 
+   -- Evaluate a string literal with optional applicable index bounds (e.g. slice assignment target)
+   function Emit_String_Literal_Expr
+     (Ctx               : Context;
+      Node              : TREE;
+      Target_Type       : TREE;
+      Has_Target_Bounds : Boolean := False;
+      Tgt_Lo            : String := "";
+      Tgt_Hi            : String := "") return Expr_Val;
+
    -- Evaluate an lvalue (returns address pointer or slice descriptor for assignment/out param)
    function Emit_LValue (Ctx : Context; Node : TREE) return Expr_Val;
 

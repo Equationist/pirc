@@ -116,6 +116,16 @@ package body DIANAMAN is
     end if;
   end NODE_REP;
 
+  procedure QUIT_NODE (MSG: STRING; T: TREE) is
+  begin
+    QUIT(MSG & NODE_REP(T));
+  end QUIT_NODE;
+
+  procedure QUIT_ATTR (MSG1: STRING; A: INTEGER; MSG2: STRING; T: TREE; MSG3: STRING := "") is
+  begin
+    QUIT(MSG1 & ATTR_IMAGE(A) & MSG2 & NODE_REP(T) & MSG3);
+  end QUIT_ATTR;
+
   procedure CREATE_IDL	(SPEC_FILE: STRING) is
     ROOT:      TREE;
     TR:        TREE;
@@ -184,7 +194,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY in UNARY .. TERNARY then
       return DABS(1, T);
     else
-      QUIT("Cannot fetch SON1 of " & NODE_REP(T));
+      QUIT_NODE("Cannot fetch SON1 of ", T);
     end if;
   end SON1;
 
@@ -193,7 +203,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY in UNARY .. TERNARY then
       DABS(1, T, V);
     else
-      QUIT("Cannot store SON1 in " & NODE_REP(T));
+      QUIT_NODE("Cannot store SON1 in ", T);
     end if;
   end SON1;
 
@@ -202,7 +212,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY in BINARY .. TERNARY then
       return DABS(2, T);
     else
-      QUIT("Cannot fetch SON2 of " & NODE_REP(T));
+      QUIT_NODE("Cannot fetch SON2 of ", T);
     end if;
   end SON2;
 
@@ -211,7 +221,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY in BINARY .. TERNARY then
       DABS(2, T, V);
     else
-      QUIT("Cannot store SON2 in " & NODE_REP(T));
+      QUIT_NODE("Cannot store SON2 in ", T);
     end if;
   end SON2;
 
@@ -220,7 +230,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY = TERNARY then
       return DABS(3, T);
     else
-      QUIT("Cannot fetch SON3 of " & NODE_REP(T));
+      QUIT_NODE("Cannot fetch SON3 of ", T);
     end if;
   end SON3;
 
@@ -229,7 +239,7 @@ package body DIANAMAN is
     if N_SPEC(INTEGER(T.TTY)).NS_ARITY = TERNARY then
       DABS(3, T, V);
     else
-      QUIT("Cannot store SON3 in " & NODE_REP(T));
+      QUIT_NODE("Cannot store SON3 in ", T);
     end if;
   end SON3;
 
@@ -354,7 +364,7 @@ package body DIANAMAN is
       end if;
       A_SUB := A_SUB + 1;
     end loop;
-    QUIT("Cannot store a list in " & NODE_REP(T));
+    QUIT_NODE("Cannot store a list in ", T);
   end LIST;
 
   function  LIST	(T: in TREE)	    return SEQ_TYPE is
@@ -369,7 +379,7 @@ package body DIANAMAN is
       end if;
       A_SUB := A_SUB + 1;
     end loop;
-    QUIT("Cannot fetch a list from " & NODE_REP(T));
+    QUIT_NODE("Cannot fetch a list from ", T);
   end LIST;
 
   procedure D(A: INTEGER; T: in TREE; V: in TREE) is
@@ -382,7 +392,7 @@ package body DIANAMAN is
       end if;
       A_SUB := A_SUB + 1;
     end loop;
-    QUIT("Cannot store " & ATTR_IMAGE(A) & " in " & NODE_REP(T));
+    QUIT_ATTR("Cannot store ", A, " in ", T);
   end D;
 
   function  D(A: INTEGER; T: in TREE) return TREE is
@@ -394,7 +404,7 @@ package body DIANAMAN is
       end if;
       A_SUB := A_SUB + 1;
     end loop;
-    QUIT("Cannot fetch " & ATTR_IMAGE(A) & " from " & NODE_REP(T));
+    QUIT_ATTR("Cannot fetch ", A, " from ", T);
   end D;
 
   procedure DB(A: INTEGER; T: in TREE; V: in BOOLEAN) is
@@ -431,8 +441,7 @@ package body DIANAMAN is
         return INTEGER(TEMP.TLN) * 32768 + INTEGER(TEMP.TPG);
       end if;
     else
-      QUIT("Value of " & ATTR_IMAGE(A) & " in " & NODE_REP(T)
-                      & " is not an integer");
+      QUIT_ATTR("Value of ", A, " in ", T, " is not an integer");
     end if;
   end DI;
 
@@ -597,7 +606,7 @@ package body DIANAMAN is
     if TR.TTY = BYTE(DN_INT_VAL) then
       TR := CONST_VOID;
     elsif TR.TTY /= BYTE(DN_SYMBOL_REP) then
-      QUIT("Bad result from HASHSEARCH - " & NODE_REP(TR));
+      QUIT_NODE("Bad result from HASHSEARCH - ", TR);
     end if;
     return TR;
   end FINDSYM;
@@ -612,7 +621,7 @@ package body DIANAMAN is
   function MAKE_SOURCE_POSITION (T: TREE; COL: NATURAL) return TREE is
   begin
     if T.TTY /= DN_SOURCELINE then
-      QUIT("MAKE_SOURCE_POSITION: Bad source line - " & NODE_REP(T));
+      QUIT_NODE("MAKE_SOURCE_POSITION: Bad source line - ", T);
     end if;
     return MAKE_TREE(-INTEGER(T.TPG),COL,INTEGER(T.TLN));
   end MAKE_SOURCE_POSITION;
@@ -620,7 +629,7 @@ package body DIANAMAN is
   function GET_SOURCE_LINE (T:TREE) return TREE is
   begin
     if T.TPG >= 0 then
-      QUIT("GET_SOURCE_LINE: Bad source position - " & NODE_REP(T));
+      QUIT_NODE("GET_SOURCE_LINE: Bad source position - ", T);
     end if;
     return MAKE_TREE(-INTEGER(T.TPG),DN_SOURCELINE,INTEGER(T.TLN));
   end GET_SOURCE_LINE;
@@ -643,7 +652,7 @@ package body DIANAMAN is
 
     if SP = CONST_VIRGIN or SP.TLN = ZERO_BYTE or SP.TPG = 0 then
       PUT("???: ");PUT_LINE(MSG);
-      QUIT("BAD SOURCE POSITION IN ERROR - " & NODE_REP(SP_ARG));
+      QUIT_NODE("BAD SOURCE POSITION IN ERROR - ", SP_ARG);
     end if;
 
     DABS(1, ERRNOD, SP);

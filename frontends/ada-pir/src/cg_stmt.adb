@@ -2352,6 +2352,17 @@ package body Cg_Stmt is
            and then not Agg_Has_Others (RHS_Node, Max_Int (1, DTI.NDims))
          then
             RHS := Emit_Expr (Ctx, RHS_Node, Subst_Base_Type (Ctx, LHS.Ada_Type));
+         elsif KIND (RHS_Node) = DN_STRING_LITERAL
+           and then (DTI.Kind = TK_Unconstrained_Array
+                     or else (DTI.Kind = TK_Constrained_Array and then DTI.Is_Dynamic))
+         then
+            declare
+               LF1, LL1 : Unbounded_String;
+            begin
+               Get_Array_Dim_Bounds (Ctx, LHS, 1, LF1, LL1);
+               RHS := Emit_String_Literal_Expr (Ctx, RHS_Node, LHS.Ada_Type,
+                 Has_Target_Bounds => True, Tgt_Lo => To_String (LF1), Tgt_Hi => To_String (LL1));
+            end;
          else
             RHS := Emit_Expr (Ctx, RHS_Node, LHS.Ada_Type);
          end if;

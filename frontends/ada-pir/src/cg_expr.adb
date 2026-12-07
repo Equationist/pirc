@@ -1582,9 +1582,12 @@ package body Cg_Expr is
    end Needs_Record_Rep_Conv;
 
    function Emit_String_Literal_Expr
-     (Ctx         : Context;
-      Node        : TREE;
-      Target_Type : TREE) return Expr_Val
+     (Ctx               : Context;
+      Node              : TREE;
+      Target_Type       : TREE;
+      Has_Target_Bounds : Boolean := False;
+      Tgt_Lo            : String := "";
+      Tgt_Hi            : String := "") return Expr_Val
    is
       Res : Expr_Val;
       Raw  : constant String := Sym_Name (Node);
@@ -1792,7 +1795,11 @@ package body Cg_Expr is
                   end if;
                end;
             end if;
-            if not Is_Void_Tree (Idx_T) then
+            if Has_Target_Bounds then
+               F_R := To_Unbounded_String (Tgt_Lo);
+               L_R := To_Unbounded_String
+                 (Cg_Expr_Arrays.Emit_Range_End_Checked_I64 (Ctx, Tgt_Lo, Integer_64 (Len), Tgt_Hi, Idx_T));
+            elsif not Is_Void_Tree (Idx_T) then
                Emit_Index_Bounds (Ctx, Idx_T, Idx_Lo, Idx_Hi);
                F_R := Idx_Lo;
                L_R := To_Unbounded_String

@@ -534,7 +534,7 @@ package body Diana_Util is
       Ty : constant Unsigned_32 := Unsigned_32 (T.TTY);
       Ln : constant Unsigned_32 := Unsigned_32 (T.TLN);
    begin
-      return U32_Or (U32_Or (U32_Shl (Pg, 16), U32_Shl (Ty, 8)), Ln);
+      return Pg * 65_536 + Ty * 256 + Ln;
    end Tree_Key;
 
    function Tree_Key_Str (T : TREE) return String is
@@ -690,69 +690,6 @@ package body Diana_Util is
       return R;
    end Base_Type_Spec;
 
-   -- A83-04-02 / A83-04-09: attwalk.a folds T'Size to machine CD_IMPL_SIZE instead of
-   -- minimal discrete bit width (RM83 13.7.2(4)) or 0 for empty arrays. Avoid trusting
-   -- semphase's folded SM_VALUE on any expression tree that references a 'Size attribute.
-   function Expr_Contains_Size_Attr (Node : TREE; Depth : Natural := 0) return Boolean is
-      K : NODE_NAME;
-   begin
-      if Is_Void_Tree (Node) or else Depth > 24 then
-         return False;
-      end if;
-      K := KIND (Node);
-      case K is
-         when DN_ATTRIBUTE =>
-            declare
-               AI : constant TREE := D (AS_USED_NAME_ID, Node);
-            begin
-               if not Is_Void_Tree (AI) and then A83_Strings.To_Upper (Sym_Name (AI)) = "SIZE" then
-                  return True;
-               end if;
-               return Expr_Contains_Size_Attr (D (AS_NAME, Node), Depth + 1)
-                 or else Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
-            end;
-         when DN_FUNCTION_CALL =>
-            declare
-               PS : constant TREE := D (SM_NORMALIZED_PARAM_S, Node);
-            begin
-               if not Is_Void_Tree (PS) then
-                  declare
-                     PL : SEQ_TYPE := LIST (PS);
-                     P  : TREE;
-                  begin
-                     while not IS_EMPTY (PL) loop
-                        POP (PL, P);
-                        if Expr_Contains_Size_Attr (P, Depth + 1) then
-                           return True;
-                        end if;
-                     end loop;
-                  end;
-               end if;
-               return False;
-            end;
-         when DN_CONVERSION | DN_QUALIFIED | DN_PARENTHESIZED =>
-            return Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
-         when DN_SHORT_CIRCUIT =>
-            return Expr_Contains_Size_Attr (D (AS_EXP1, Node), Depth + 1)
-              or else Expr_Contains_Size_Attr (D (AS_EXP2, Node), Depth + 1);
-         when DN_RANGE_MEMBERSHIP =>
-            return Expr_Contains_Size_Attr (D (AS_EXP, Node), Depth + 1);
-         when DN_USED_OBJECT_ID =>
-            declare
-               Def : constant TREE := D (SM_DEFN, Node);
-            begin
-               if not Is_Void_Tree (Def)
-                 and then (KIND (Def) = DN_NUMBER_ID or else KIND (Def) = DN_CONSTANT_ID)
-               then
-                  return Expr_Contains_Size_Attr (D (SM_INIT_EXP, Def), Depth + 1);
-               end if;
-               return False;
-            end;
-         when others =>
-            return False;
-      end case;
-   end Expr_Contains_Size_Attr;
-
    function Safe_SM_Value (Node : TREE) return TREE is
    begin
       if Is_Void_Tree (Node) then
@@ -765,9 +702,6 @@ package body Diana_Util is
             | DN_FUNCTION_CALL
             | DN_CONVERSION | DN_QUALIFIED | DN_PARENTHESIZED
             | DN_SHORT_CIRCUIT | DN_RANGE_MEMBERSHIP | DN_TYPE_MEMBERSHIP =>
-            if Expr_Contains_Size_Attr (Node) then
-               return CONST_VOID;
-            end if;
             return D (SM_VALUE, Node);
          when others =>
             return CONST_VOID;
@@ -790,15 +724,25 @@ package body Diana_Util is
       Val        : out Integer_64;
       Overflowed : out Boolean)
    is
-      Acc : Unsigned_64 := U64_Zero;
-      Ovf : Boolean := Trunc;
+      -- U64_Last = 1_844_674_407_370_955 * 10_000 + 1_615
+      Lim_Hi : constant Unsigned_64 := U64_From_Halves (429_496, 3_133_608_139);
+      Lim_Lo : constant Unsigned_64 := U64_From_Halves (429_496, 3_133_608_138);
+      Acc    : Unsigned_64 := U64_Zero;
+      Ovf    : Boolean := Trunc;
    begin
       Overflowed := False;
       for I in reverse 1 .. Ndig loop
          declare
-            D_U : constant Unsigned_64 := To_U64 (Long_Integer (Digs (I)));
+            D_I : constant Integer := Digs (I);
+            D_U : constant Unsigned_64 := To_U64 (Long_Integer (D_I));
+            Lim : Unsigned_64;
          begin
-            if Acc > (U64_Last - D_U) / U64_10000 then
+            if D_I <= 1_615 then
+               Lim := Lim_Hi;
+            else
+               Lim := Lim_Lo;
+            end if;
+            if Acc > Lim then
                Ovf := True;
                Acc := U64_Last;
             else
@@ -1508,21 +1452,63 @@ package body Diana_Util is
             end;
          when DN_FIXED =>
             declare
-               Sz : Integer_64 := Safe_Impl_Size (R);
+               Sz     : Integer_64 := Safe_Impl_Size (R);
+               Sz_B   : Natural := 64;
+               Need_B : Natural := 8;
+               Rng    : TREE := D (SM_RANGE, R);
             begin
                if Sz = 0 and then not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
                   Sz := Safe_Impl_Size (B);
                end if;
                if Sz > 0 then
                   if Sz <= 8 then
-                     return 8;
+                     Sz_B := 8;
                   elsif Sz <= 16 then
-                     return 16;
+                     Sz_B := 16;
                   elsif Sz <= 32 then
-                     return 32;
+                     Sz_B := 32;
+                  else
+                     Sz_B := 64;
                   end if;
                end if;
-               return 64;
+               -- Ensure signed PIR integer storage width holds the subtype's scaled bounds
+               -- (e.g. unsigned 7-bit fixed point 0.0..8.0 with delta 2**-4 has bound 128 > 127).
+               if Is_Void_Tree (Rng) and then not Is_Void_Tree (B) and then KIND (B) = DN_FIXED then
+                  Rng := D (SM_RANGE, B);
+               end if;
+               if not Is_Void_Tree (Rng) and then KIND (Rng) = DN_RANGE then
+                  declare
+                     Lo_V : constant TREE := Safe_SM_Value (D (AS_EXP1, Rng));
+                     Hi_V : constant TREE := Safe_SM_Value (D (AS_EXP2, Rng));
+                     Lo_T, Hi_T : Integer_64;
+                     Ovf_L, Ovf_H : Boolean;
+                  begin
+                     if Has_Static_Val (Lo_V) and then Has_Static_Val (Hi_V) then
+                        Eval_Fixed_Ticks_Exact_Checked (Lo_V, R, Lo_T, Ovf_L, Force_64 => True);
+                        Eval_Fixed_Ticks_Exact_Checked (Hi_V, R, Hi_T, Ovf_H, Force_64 => True);
+                        if Ovf_L or else Ovf_H then
+                           Need_B := 64;
+                        else
+                           declare
+                              Mn : constant Integer_64 := Min_I64 (Lo_T, Hi_T);
+                              Mx : constant Integer_64 := Max_I64 (Lo_T, Hi_T);
+                           begin
+                              -- Fixed-point ticks are always signed PIR integers
+                              if Mn >= -128 and then Mx <= 127 then
+                                 Need_B := 8;
+                              elsif Mn >= -32768 and then Mx <= 32767 then
+                                 Need_B := 16;
+                              elsif Mn >= -2147483648 and then Mx <= 2147483647 then
+                                 Need_B := 32;
+                              else
+                                 Need_B := 64;
+                              end if;
+                           end;
+                        end if;
+                     end if;
+                  end;
+               end if;
+               return Max_Nat (Sz_B, Need_B);
             end;
          when others =>
             return 64;

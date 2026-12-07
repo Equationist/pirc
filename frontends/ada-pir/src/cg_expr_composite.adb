@@ -94,8 +94,7 @@ package body Cg_Expr_Composite is
       Val_Node          : TREE;
       Comp_Al           : Natural;
       Desc_Al           : Natural;
-      Check_Base_Bounds : Boolean := True;
-      Allow_Sliding     : Boolean := False)
+      Check_Base_Bounds : Boolean := True)
    is
    begin
       if CTI.Kind = TK_Constrained_Array and then CTI.Is_Dynamic then
@@ -113,22 +112,12 @@ package body Cg_Expr_Composite is
                      SV_W : constant Array_View := Resolve_Array_View (Ctx, SV);
                   begin
                      if Ctx.Enable_Checks then
-                        if Allow_Sliding then
-                           declare
-                              Tgt : Expr_Val;
-                           begin
-                              Tgt.Kind := EK_Slice; Tgt.Reg := DataP; Tgt.Ada_Type := Comp_T;
-                              Tgt.NDims := ND_A; Tgt.First_Regs := Firsts; Tgt.Last_Regs := Lasts;
-                              Emit_Array_Length_Check (Ctx, Tgt, SV, ND_A);
-                           end;
-                        else
-                           Emit_Exact_Bounds_Check (Ctx, SV_W.Firsts, SV_W.Lasts, Firsts, Lasts, ND_A);
-                        end if;
+                        Emit_Exact_Bounds_Check (Ctx, SV_W.Firsts, SV_W.Lasts, Firsts, Lasts, ND_A);
                      end if;
                      Emit_Copy_Composite (Ctx, To_String (DataP), SV, Comp_T);
                   end;
                else
-                  Emit_Init_Composite (Ctx, To_String (DataP), Comp_T, Val_Node, Firsts, Lasts, Exact_Bounds => not Allow_Sliding);
+                  Emit_Init_Composite (Ctx, To_String (DataP), Comp_T, Val_Node, Firsts, Lasts, Exact_Bounds => True);
                end if;
             else
                declare
@@ -143,7 +132,7 @@ package body Cg_Expr_Composite is
                   SV := Emit_Expr (Ctx, Val_Node, Eval_T);
                   Tgt.Kind := EK_Slice; Tgt.Reg := DataP; Tgt.Ada_Type := Comp_T;
                   Tgt.NDims := ND_A; Tgt.First_Regs := Firsts; Tgt.Last_Regs := Lasts;
-                  if Allow_Sliding or else (not Is_Par and then not Is_Void_Tree (Val_Node) and then KIND (Val_Node) = DN_STRING_LITERAL) then
+                  if not Is_Par and then not Is_Void_Tree (Val_Node) and then KIND (Val_Node) = DN_STRING_LITERAL then
                      Emit_Array_Length_Check (Ctx, Tgt, SV, ND_A);
                   elsif Ctx.Enable_Checks then
                      declare
@@ -159,8 +148,7 @@ package body Cg_Expr_Composite is
       else
          declare
             Need_Exact : constant Boolean :=
-              (not Allow_Sliding)
-              and then CTI.Kind = TK_Constrained_Array
+              CTI.Kind = TK_Constrained_Array
               and then not Is_Void_Tree (Val_Node)
               and then (KIND (Val_Node) /= DN_AGGREGATE and then KIND (Val_Node) /= DN_STRING_LITERAL);
          begin
@@ -171,12 +159,12 @@ package body Cg_Expr_Composite is
                declare
                   SV : constant Expr_Val := Emit_Expr (Ctx, Val_Node, Comp_T);
                begin
-                  Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, CTI, SV, Exact_Bounds => not Allow_Sliding);
+                  Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, CTI, SV, Exact_Bounds => True);
                   Emit_Copy_Composite (Ctx, Dst_Ptr, SV, Comp_T, Max_Align => Comp_Al);
                end;
             else
                Emit_Init_Composite (Ctx, Dst_Ptr, Comp_T, Val_Node,
-                 Exact_Bounds => (not Allow_Sliding) and then (Need_Exact or else (not Is_Void_Tree (Val_Node) and then KIND (Val_Node) = DN_AGGREGATE)),
+                 Exact_Bounds => Need_Exact or else (not Is_Void_Tree (Val_Node) and then KIND (Val_Node) = DN_AGGREGATE),
                  Max_Align    => Comp_Al);
                if CTI.Kind = TK_Record then
                   Emit_Discriminant_Check (Ctx, Dst_Ptr, Comp_T, Is_Access => False);
@@ -3681,7 +3669,7 @@ package body Cg_Expr_Composite is
                            end if;
                         end;
                      else
-                        Emit_Init_Nested_Comp (Ctx, To_String (FP), CT, CTI, IE, Comp_Al => Comp_Al, Desc_Al => Desc_Al, Allow_Sliding => True);
+                        Emit_Init_Nested_Comp (Ctx, To_String (FP), CT, CTI, IE, Comp_Al => Comp_Al, Desc_Al => Desc_Al);
                      end if;
                   elsif Elem_Needs_Default_Init (Ctx, CT, CTI) then
                      Emit_Default_Init (Ctx, To_String (FP), CT, Activate_Tasks => Activate_Tasks, Max_Align => Comp_Al);

@@ -778,10 +778,17 @@ package body Cg_Stmt_Subps is
             if SI.Elab_Is_Local and then SI.Elab_Cap_Slot > 0 and then Length (Ctx.Cur_SL_Reg) > 0 then
                declare
                   SlotP : constant String := Emit_Captured_Slot_Ptr (Ctx, SI.Elab_Owner, SI.Elab_Cap_Slot);
-                  PtrR  : constant String := Next_Reg (Ctx.E, "sfp");
                begin
-                  Emit_Inst (Ctx.E, PtrR & " = load.ptr " & SlotP & ", align 8");
-                  FA := To_Unbounded_String (PtrR);
+                  if SlotP /= "0" then
+                     declare
+                        PtrR : constant String := Next_Reg (Ctx.E, "sfp");
+                     begin
+                        Emit_Inst (Ctx.E, PtrR & " = load.ptr " & SlotP & ", align 8");
+                        FA := To_Unbounded_String (PtrR);
+                     end;
+                  else
+                     FA := To_Unbounded_String (Emit_Sym_Addr (Ctx, To_String (SI.Elab_Flag), SI.Elab_Is_Display, "sfa"));
+                  end if;
                end;
             else
                FA := To_Unbounded_String (Emit_Sym_Addr (Ctx, To_String (SI.Elab_Flag), SI.Elab_Is_Display, "sfa"));

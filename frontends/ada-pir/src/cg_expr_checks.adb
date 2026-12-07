@@ -3374,7 +3374,10 @@ package body Cg_Expr_Checks is
             Emit_Type_Elab_Checks (Ctx, D (SM_DESIG_TYPE, R), Depth + 1, Save_Allowed => Save_Allowed,
               Mark_Type => Mark_Type, Has_Real_Constraint => Has_Real_Constraint);
          when DN_RECORD =>
-            Elab_Check_Record_Components (Ctx, R, Depth, Save_Allowed => Save_Allowed);
+            -- Derived record types inherit already-elaborated parent component subtypes (RM 3.4(6), c37213b/d/f/h).
+            if Is_Void_Tree (D (SM_DERIVED, R)) then
+               Elab_Check_Record_Components (Ctx, R, Depth, Save_Allowed => Save_Allowed);
+            end if;
          when others =>
             null;
       end case;

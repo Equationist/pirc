@@ -20,6 +20,10 @@ package REPCLAU is
 
     procedure CHECK_TYPE_IN_CURRENT_REGION(ID: TREE; SRCPOS: TREE; H: H_TYPE);
 
+    function IS_PRAGMA_REP_VALID(ID: TREE; SRCPOS: TREE; H: H_TYPE) return BOOLEAN;
+
+    function STATIC_DISCRETE_SIZE(T: TREE) return INTEGER;
+
     procedure RESET_REP_TABLES;
 
 end REPCLAU;

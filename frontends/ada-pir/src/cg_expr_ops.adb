@@ -1392,7 +1392,19 @@ package body Cg_Expr_Ops is
                   end;
                when 16 => -- /
                   if Is_Real then
-                     -- Float'Machine_Overflows = False (RM 4.5.5(11), ACVC C45523A, GNAT -gnato).
+                     -- RM 4.5.5(10)/4.10(4), ACVC C4A012A: universal_real division by zero always raises Numeric_Error.
+                     -- Ordinary float types have Float'Machine_Overflows = False (RM 4.5.5(11), ACVC C45523A).
+                     if Ctx.Enable_Checks and then not Is_Void_Tree (LT)
+                       and then (KIND (Resolve_Type_Spec (LT)) = DN_UNIVERSAL_REAL
+                                 or else KIND (Resolve_Type_Spec (LT)) = DN_ANY_REAL)
+                     then
+                        declare
+                           Z : constant String := Next_Reg (Ctx.E, "fdz");
+                        begin
+                           Emit_Inst (Ctx.E, Z & " = fcmp_oeq." & Use_PT & " " & Use_R & ", 0.0");
+                           Emit_Check_Fail_If (Ctx, Z);
+                        end;
+                     end if;
                      Emit_Inst (Ctx.E, Out_R & " = fdiv." & Use_PT & " " & Use_L & ", " & Use_R);
                   else
                      if Ctx.Enable_Checks then

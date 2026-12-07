@@ -21,7 +21,8 @@ package body Ada_Sym_Util is
       Prime : constant Unsigned_64 := U64_From_Halves (16#0000_0100#, 16#0000_01B3#);
    begin
       for I in S'Range loop
-         H := Bit_Xor (H, To_U64 (Long_Integer (Character'Pos (S (I))))) * Prime;
+         H.Lo := U32_Xor (H.Lo, Unsigned_32 (Character'Pos (S (I))));
+         H := H * Prime;
       end loop;
       return H;
    end FNV1a_64;

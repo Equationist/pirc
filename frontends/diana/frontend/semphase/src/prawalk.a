@@ -124,8 +124,8 @@ package body PRAWALK is
         case PRAGMA_KIND is
 
 	when CONTROLLED | PACK =>
-	    -- LRM 13.1(3), 13.1(6): immediately within declarative part or package specification,
-	    -- same declarative part as the type, and before any forcing occurrence.
+	    -- LRM 2.8(7), 13.1(3), 13.1(6): Pragmas with invalid placement or
+	    -- arguments have no effect (ignored with a warning, not an error).
 	    GET_ARGUMENT_EXP(USED_NAME_ID,ASSOC_LIST,ASSOC_EXP);
 	    if not IS_EMPTY(ASSOC_LIST) then
 		WARNING(D(LX_SRCPOS, USED_NAME_ID), "Too many pragma arguments");
@@ -137,12 +137,10 @@ package body PRAWALK is
 	    ASSOC_TYPE := GET_BASE_STRUCT(ASSOC_EXP);
 	    ID := GET_NAME_DEFN(ASSOC_EXP);
 	    if PRAGMA_PLACE not in PP_DECL_PART .. PP_PKG_SPEC then
-		PRAGMA_CONTEXT := CONST_VOID;
-		ERROR(D(LX_SRCPOS, USED_NAME_ID), "Representation pragma not allowed here");
+		WARNING(D(LX_SRCPOS, USED_NAME_ID), "Representation pragma ignored here");
 		raise PRAGMA_ERROR;
 	    elsif ID /= CONST_VOID and then KIND(ID) = DN_SUBTYPE_ID then
-		PRAGMA_CONTEXT := CONST_VOID;
-		ERROR(D(LX_SRCPOS, ASSOC_EXP), "Representation pragma not allowed for subtype");
+		WARNING(D(LX_SRCPOS, ASSOC_EXP), "Representation pragma ignored for subtype");
 		raise PRAGMA_ERROR;
 	    elsif ASSOC_TYPE = CONST_VOID
 	    or else (PRAGMA_KIND = CONTROLLED
@@ -150,26 +148,14 @@ package body PRAWALK is
 			       or else D(SM_DERIVED,ASSOC_TYPE) /= CONST_VOID))
 	    or else (PRAGMA_KIND = PACK
 		     and then KIND(ASSOC_TYPE) not in DN_ARRAY .. DN_RECORD) then
-		if PRAGMA_KIND = CONTROLLED then
-		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "CONTROLLED not allowed for type");
-		else
-		    ERROR(D(LX_SRCPOS,ASSOC_EXP), "PACK not allowed for type");
-		end if;
+		WARNING(D(LX_SRCPOS,ASSOC_EXP), "Representation pragma ignored for type");
+		raise PRAGMA_ERROR;
+	    elsif not REPCLAU.IS_PRAGMA_REP_VALID(ID, D(LX_SRCPOS, ASSOC_EXP), H) then
+		raise PRAGMA_ERROR;
+	    elsif PRAGMA_KIND = CONTROLLED then
+		DB(SM_IS_CONTROLLED, ASSOC_TYPE, TRUE);
 	    else
-		declare
-		    PREV_ERRS: constant INTEGER := INTEGER(DABS(4, CONST_ROOT).TPG);
-		begin
-		    PRAGMA_CONTEXT := CONST_VOID;
-		    REPCLAU.CHECK_TYPE_IN_CURRENT_REGION(ID, D(LX_SRCPOS, ASSOC_EXP), H);
-		    PRAGMA_CONTEXT := USED_NAME_ID;
-		    if INTEGER(DABS(4, CONST_ROOT).TPG) /= PREV_ERRS then
-			raise PRAGMA_ERROR;
-		    elsif PRAGMA_KIND = CONTROLLED then
-			DB(SM_IS_CONTROLLED, ASSOC_TYPE, TRUE);
-		    else
-			DB(SM_IS_PACKED, ASSOC_TYPE, TRUE);
-		    end if;
-		end;
+		DB(SM_IS_PACKED, ASSOC_TYPE, TRUE);
 	    end if;
 
 	when ELABORATE =>

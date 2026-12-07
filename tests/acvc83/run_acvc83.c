@@ -278,7 +278,7 @@ static bool write_all_bytes(const char *path, const char *data, size_t len) {
     return ok;
 }
 
-static char *read_file_text(const char *path, size_t *out_len) {
+static char *read_file_bytes(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         if (out_len) *out_len = 0;
@@ -300,10 +300,17 @@ static char *read_file_text(const char *path, size_t *out_len) {
         if (got == 0) break;
     }
     fclose(f);
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static char *read_file_text(const char *path, size_t *out_len) {
+    size_t len = 0;
+    char *buf = read_file_bytes(path, &len);
     for (size_t i = 0; i < len; i++) {
         if (buf[i] == '\0') buf[i] = ' ';
     }
-    buf[len] = '\0';
     if (out_len) *out_len = len;
     return buf;
 }
@@ -435,7 +442,7 @@ static char *str_to_upper_dup(const char *s, size_t len) {
     char *u = (char *)malloc(len + 1);
     if (!u) exit(2);
     for (size_t i = 0; i < len; i++) {
-        u[i] = (char)toupper((unsigned char)s[i]);
+        u[i] = s[i] == '\0' ? ' ' : (char)toupper((unsigned char)s[i]);
     }
     u[len] = '\0';
     return u;
@@ -743,7 +750,7 @@ static void sb_push(StrBuf *sb, char c) {
 
 static char *preprocess_source(const char *path, const MacroTable *macros, size_t *out_len) {
     size_t raw_len = 0;
-    char *raw = read_file_text(path, &raw_len);
+    char *raw = read_file_bytes(path, &raw_len);
     bool is_tst = has_ext_ci(path, ".tst");
 
     StrBuf sb;
@@ -1524,8 +1531,10 @@ static bool build_support_library(
         StrVec unit_objs;
         sv_init(&unit_objs);
 
+        char sup_rec_obj[PATH_MAX];
+        snprintf(sup_rec_obj, sizeof(sup_rec_obj), "%s/%s.o", sup_obj_dir, utag);
         bool ok = compile_unit_in_dir(
-            cfg, sup_lib_out, src, src_len, utag, false, true, true, 15.0, false, NULL,
+            cfg, sup_lib_out, src, src_len, utag, false, true, true, 15.0, false, sup_rec_obj,
             &seq, phase, sizeof(phase), detail, sizeof(detail), &unit_objs
         );
         free(src);

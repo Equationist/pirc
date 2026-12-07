@@ -412,8 +412,10 @@ for idx in "${!SRCS[@]}"; do
     done
 
     # Commit compiled unit into ADA__LIB only AFTER codegen & pirc -c succeed!
-    rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
-    cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+    if [ -n "$LIB_DIR" ]; then
+        rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+        (cp -cR "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" 2>/dev/null || cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp") && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+    fi
     if ! (
         cd "$WORK"
         if [ -f ADA__LIB.TMP ]; then
@@ -425,7 +427,9 @@ for idx in "${!SRCS[@]}"; do
         rollback_lib
         exit 1
     fi
-    rm -rf "$WORK/ADA__LIB.bak"
+    if [ -n "$LIB_DIR" ]; then
+        rm -rf "$WORK/ADA__LIB.bak"
+    fi
 
     TX_ACTIVE=0
     rm -f "$WORK/ADA__LIB.CTL.bak" "$WORK/UNITS.IDX.bak"

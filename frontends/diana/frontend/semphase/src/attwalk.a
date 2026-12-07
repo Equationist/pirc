@@ -10,6 +10,7 @@ with EXPTYPE, EXPRESO; use EXPTYPE, EXPRESO;
 with MAKENOD; use MAKENOD;
 with SEMGLOB; use SEMGLOB;
 with REDSUBP; use REDSUBP;
+with REPCLAU;
 with CHKSTAT; use CHKSTAT;
 
 package body ATTWALK is
@@ -1322,7 +1323,11 @@ package body ATTWALK is
             if KIND(PREFIX_ID) in CLASS_TYPE_NAME then
                 PREFIX_SUBSTRUCT := GET_VISIBLE_SUBSTRUCT(PREFIX_TYPE);
                 if IS_STATIC_SUBTYPE(PREFIX_SUBSTRUCT) then
-                    ATTRIBUTE_VALUE := D(CD_IMPL_SIZE, PREFIX_SUBSTRUCT);
+                    if KIND(PREFIX_SUBSTRUCT) in DN_ENUMERATION .. DN_INTEGER then
+                        ATTRIBUTE_VALUE := U_VAL(REPCLAU.STATIC_DISCRETE_SIZE(PREFIX_SUBSTRUCT));
+                    else
+                        ATTRIBUTE_VALUE := D(CD_IMPL_SIZE, PREFIX_SUBSTRUCT);
+                    end if;
                 end if;
             elsif PREFIX_ID = CONST_VOID then
                 if not IS_OBJECT_NAME(D(AS_NAME, ATTRIBUTE_NODE)) then

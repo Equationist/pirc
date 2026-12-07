@@ -1802,35 +1802,24 @@ package body Lib_Binder is
          NB : constant ENode := ENode_Vecs.Element (S.ENodes, B);
          SA : constant String := To_String (NA.Name);
          SB : constant String := To_String (NB.Name);
-         RA : Natural;
-         RB : Natural;
+
+         RA, RB : Natural;
+
+         function Unit_Rank (N : ENode; Name : String) return Natural is
+         begin
+            if Name = "report" then
+               return 0;
+            elsif Is_Support_Pkg (Name) then
+               return 1;
+            elsif N.Is_Gen then
+               return 2;
+            else
+               return 3;
+            end if;
+         end Unit_Rank;
       begin
-         if not Unit_Maps.Contains (S.Specs, NA.Name) and then not Unit_Maps.Contains (S.Bodies, NA.Name)
-           and then SA = "report"
-         then
-            RA := 0;
-         elsif not Unit_Maps.Contains (S.Specs, NA.Name) and then not Unit_Maps.Contains (S.Bodies, NA.Name)
-           and then Is_Support_Pkg (SA)
-         then
-            RA := 1;
-         elsif NA.Is_Gen then
-            RA := 2;
-         else
-            RA := 3;
-         end if;
-         if not Unit_Maps.Contains (S.Specs, NB.Name) and then not Unit_Maps.Contains (S.Bodies, NB.Name)
-           and then SB = "report"
-         then
-            RB := 0;
-         elsif not Unit_Maps.Contains (S.Specs, NB.Name) and then not Unit_Maps.Contains (S.Bodies, NB.Name)
-           and then Is_Support_Pkg (SB)
-         then
-            RB := 1;
-         elsif NB.Is_Gen then
-            RB := 2;
-         else
-            RB := 3;
-         end if;
+         RA := Unit_Rank (NA, SA);
+         RB := Unit_Rank (NB, SB);
          if RA /= RB then return RA < RB; end if;
          if NA.Is_Body /= NB.Is_Body then return not NA.Is_Body; end if;
          return SA < SB;

@@ -9,6 +9,13 @@ package body A83_Bits is
    Pow2_31 : constant Long_Integer := 2_147_483_648;
    Pow2_16 : constant Long_Integer := 65_536;
 
+   type Pow2_Arr is array (0 .. 31) of Long_Integer;
+   Pow2 : constant Pow2_Arr :=
+     (1, 2, 4, 8, 16, 32, 64, 128,
+      256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
+      65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
+      16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648);
+
    function F64_Bits_To_I64 is new Unchecked_Conversion (Long_Float, Long_Integer);
    function I64_Bits_To_F64 is new Unchecked_Conversion (Long_Integer, Long_Float);
 
@@ -46,7 +53,7 @@ package body A83_Bits is
       Res : Unsigned_32 := 0;
       Bit : Long_Integer := 1;
    begin
-      while X /= 0 or else Y /= 0 loop
+      while X /= 0 and then Y /= 0 loop
          if (X mod 2) = 1 or else (Y mod 2) = 1 then
             Res := Res + Bit;
          end if;
@@ -54,6 +61,11 @@ package body A83_Bits is
          Y := Y / 2;
          Bit := Bit * 2;
       end loop;
+      if X /= 0 then
+         Res := Res + X * Bit;
+      elsif Y /= 0 then
+         Res := Res + Y * Bit;
+      end if;
       return Res;
    end U32_Or;
 
@@ -63,7 +75,7 @@ package body A83_Bits is
       Res : Unsigned_32 := 0;
       Bit : Long_Integer := 1;
    begin
-      while X /= 0 or else Y /= 0 loop
+      while X /= 0 and then Y /= 0 loop
          if (X mod 2) /= (Y mod 2) then
             Res := Res + Bit;
          end if;
@@ -71,35 +83,32 @@ package body A83_Bits is
          Y := Y / 2;
          Bit := Bit * 2;
       end loop;
+      if X /= 0 then
+         Res := Res + X * Bit;
+      elsif Y /= 0 then
+         Res := Res + Y * Bit;
+      end if;
       return Res;
    end U32_Xor;
 
    function U32_Shl (A : Unsigned_32; N : Natural) return Unsigned_32 is
-      R : Long_Integer := A;
-      I : Natural := 0;
    begin
-      if N >= 32 then
+      if N = 0 then
+         return A;
+      elsif N >= 32 then
          return 0;
+      else
+         return (A mod Pow2 (32 - N)) * Pow2 (N);
       end if;
-      while I < N loop
-         R := (R * 2) mod Pow2_32;
-         I := I + 1;
-      end loop;
-      return R;
    end U32_Shl;
 
    function U32_Shr (A : Unsigned_32; N : Natural) return Unsigned_32 is
-      R : Unsigned_32 := A;
-      I : Natural := 0;
    begin
       if N >= 32 then
          return 0;
+      else
+         return A / Pow2 (N);
       end if;
-      while I < N loop
-         R := R / 2;
-         I := I + 1;
-      end loop;
-      return R;
    end U32_Shr;
 
    function U32_Hash (K : Unsigned_32) return Natural is
@@ -355,20 +364,38 @@ package body A83_Bits is
    end "*";
 
    procedure Div_Mod_U64 (A, B : Unsigned_64; Q_Out, R_Out : out Unsigned_64) is
-      Q : Unsigned_64 := U64_Zero;
-      R : Unsigned_64 := U64_Zero;
+      Q       : Unsigned_64 := U64_Zero;
+      R       : Unsigned_64 := U64_Zero;
       Bit_Idx : Integer := 63;
       Bit_Val : Unsigned_32;
    begin
       if B = U64_Zero then
          raise Numeric_Error;
       end if;
+      if A.Hi = 0 and then B.Hi = 0 then
+         Q_Out := (Lo => A.Lo / B.Lo, Hi => 0);
+         R_Out := (Lo => A.Lo mod B.Lo, Hi => 0);
+         return;
+      end if;
+      if A.Hi < Pow2_31 and then B.Hi < Pow2_31 then
+         declare
+            AI : constant Long_Integer := A.Hi * Pow2_32 + A.Lo;
+            BI : constant Long_Integer := B.Hi * Pow2_32 + B.Lo;
+            QI : constant Long_Integer := AI / BI;
+            RI : constant Long_Integer := AI mod BI;
+         begin
+            Q_Out := (Lo => QI mod Pow2_32, Hi => QI / Pow2_32);
+            R_Out := (Lo => RI mod Pow2_32, Hi => RI / Pow2_32);
+            return;
+         end;
+      end if;
       while Bit_Idx >= 0 loop
-         R := Shift_Left (R, 1);
+         R.Hi := (R.Hi mod Pow2_31) * 2 + (R.Lo / Pow2_31);
+         R.Lo := (R.Lo mod Pow2_31) * 2;
          if Bit_Idx >= 32 then
-            Bit_Val := U32_Shr (A.Hi, Bit_Idx - 32) mod 2;
+            Bit_Val := (A.Hi / Pow2 (Bit_Idx - 32)) mod 2;
          else
-            Bit_Val := U32_Shr (A.Lo, Bit_Idx) mod 2;
+            Bit_Val := (A.Lo / Pow2 (Bit_Idx)) mod 2;
          end if;
          if Bit_Val = 1 then
             R.Lo := R.Lo + 1;
@@ -376,9 +403,9 @@ package body A83_Bits is
          if R >= B then
             R := R - B;
             if Bit_Idx >= 32 then
-               Q.Hi := Q.Hi + U32_Shl (1, Bit_Idx - 32);
+               Q.Hi := Q.Hi + Pow2 (Bit_Idx - 32);
             else
-               Q.Lo := Q.Lo + U32_Shl (1, Bit_Idx);
+               Q.Lo := Q.Lo + Pow2 (Bit_Idx);
             end if;
          end if;
          Bit_Idx := Bit_Idx - 1;
@@ -465,7 +492,7 @@ package body A83_Bits is
          return (Lo => 0, Hi => U32_Shl (A.Lo, N - 32));
       else
          return (Lo => U32_Shl (A.Lo, N),
-                 Hi => U32_Or (U32_Shl (A.Hi, N), U32_Shr (A.Lo, 32 - N)));
+                 Hi => U32_Shl (A.Hi, N) + U32_Shr (A.Lo, 32 - N));
       end if;
    end Shift_Left;
 
@@ -478,7 +505,7 @@ package body A83_Bits is
       elsif N >= 32 then
          return (Lo => U32_Shr (A.Hi, N - 32), Hi => 0);
       else
-         return (Lo => U32_Or (U32_Shr (A.Lo, N), U32_Shl (A.Hi, 32 - N)),
+         return (Lo => U32_Shr (A.Lo, N) + U32_Shl (A.Hi, 32 - N),
                  Hi => U32_Shr (A.Hi, N));
       end if;
    end Shift_Right;

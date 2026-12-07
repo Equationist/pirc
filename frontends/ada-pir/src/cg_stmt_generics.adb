@@ -771,8 +771,16 @@ package body Cg_Stmt_Generics is
                return True;
             end if;
          end if;
-      elsif K = DN_AGGREGATE or else K = DN_QUALIFIED_ALLOCATOR then
+      elsif K = DN_QUALIFIED_ALLOCATOR then
          return True;
+      elsif K = DN_AGGREGATE then
+         declare
+            ET : constant TREE := Subst_Resolve_Type (Ctx, D (SM_EXP_TYPE, Node));
+         begin
+            if not Is_Record_Type (ET) then
+               return True;
+            end if;
+         end;
       elsif K = DN_ATTRIBUTE then
          declare
             AD : constant TREE := D (AS_USED_NAME_ID, Node);

@@ -101,9 +101,17 @@ procedure Test_46_Audit_Diana is
    end record;
    for Var_Rec'Size use 128;
 
-   -- A83-13-10 positive: legal Pack, Controlled, Shared, Priority in task spec
+   -- A83-13-10 positive: legal Pack, Controlled, Shared, Priority in task spec;
+   -- invalid pragma Pack (post-forcing occurrence / wrong region) ignored per RM83 2.8(7).
    type Flag_Arr is array (1 .. 8) of Boolean;
    pragma Pack (Flag_Arr);
+   type Unpacked_After_Force is array (1 .. 8) of Boolean;
+   UAF_Obj : Unpacked_After_Force := (others => False);
+   pragma Pack (Unpacked_After_Force);
+   package Pack_Body_Ign is
+      type Spec_Arr is array (1 .. 8) of Boolean;
+      procedure Touch;
+   end Pack_Body_Ign;
    type Int_Acc is access Integer;
    pragma Controlled (Int_Acc);
    Shared_Val : Integer := 0;
@@ -125,6 +133,14 @@ procedure Test_46_Audit_Diana is
    W      : Worker;
    W_Out  : Integer := 0;
    Flags  : Flag_Arr := (True, others => False);
+
+   package body Pack_Body_Ign is
+      pragma Pack (Spec_Arr);
+      procedure Touch is
+      begin
+         null;
+      end Touch;
+   end Pack_Body_Ign;
 
    package body Gen_Der is
       function Next_Of (X : D) return D is
@@ -245,7 +261,11 @@ begin
    -- A83-13-10 positive
    Shared_Val := 5;
    W.Ping (W_Out);
-   if not Flags (1) or else Flags (2) or else Shared_Val /= 5 or else W_Out /= 77 then
+   Pack_Body_Ign.Touch;
+   if not Flags (1) or else Flags (2) or else Shared_Val /= 5 or else W_Out /= 77
+     or else Flag_Arr'Size /= 8 or else Unpacked_After_Force'Size /= 64
+     or else Pack_Body_Ign.Spec_Arr'Size /= 64 or else UAF_Obj (1)
+   then
       Put_Line ("FAIL A83-13-10");
       raise Program_Error;
    end if;

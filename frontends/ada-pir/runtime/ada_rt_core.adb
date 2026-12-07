@@ -1386,6 +1386,18 @@ package body Ada_Rt_Core is
       if Cur = 0 then
          return;
       end if;
+      -- Fast path: release within the current chunk (avoids chunk-chain walk and TLS/pthread_setspecific).
+      Base := Ada_Pir_Load_I64 (Cur + SS_OFF_BASE);
+      if Ada_Pir_U64_Le (Base, Mark) /= 0 then
+         Off := Ada_Pir_I64_Sub_Wrap (Mark, Base);
+         Cap := Ada_Pir_Load_I64 (Cur + SS_OFF_CAP);
+         if Ada_Pir_U64_Le (Off, Cap) /= 0 then
+            if Ada_Pir_Load_I64 (Cur + SS_OFF_USED) /= Off then
+               Ada_Pir_Store_I64 (Cur + SS_OFF_USED, Off);
+            end if;
+            return;
+         end if;
+      end if;
       loop
          Pv   := Ada_Pir_Load_I64 (Cur + SS_OFF_PREV);
          Base := Ada_Pir_Load_I64 (Cur + SS_OFF_BASE);

@@ -380,34 +380,219 @@ package body REPCLAU is
 	end if;
     end MIN_COMP_BITS;
 
-    procedure CHECK_TYPE_IN_CURRENT_REGION(ID: TREE; SRCPOS: TREE; H: H_TYPE) is
-	DEF: TREE;
+    function CHECK_REP_TARGET
+		( ID         : TREE
+		; SRCPOS     : TREE
+		; H          : H_TYPE
+		; AS_WARNING : BOOLEAN ) return BOOLEAN
+    is
+	DEF : TREE;
+	OK  : BOOLEAN := TRUE;
+
+	procedure REPORT(MSG: STRING) is
+	begin
+	    OK := FALSE;
+	    if AS_WARNING then
+		WARNING(SRCPOS, MSG);
+	    else
+		ERROR(SRCPOS, MSG);
+	    end if;
+	end REPORT;
     begin
 	if ID = CONST_VOID or else KIND(ID) not in CLASS_TYPE_NAME then
-	    return;
+	    return FALSE;
 	end if;
 	if IS_GENERIC_FORMAL_TYPE_ID(ID) then
-	    ERROR(SRCPOS, "Representation clause not allowed for generic formal type");
-	    return;
+	    REPORT("Representation clause not allowed for generic formal type");
+	    return FALSE;
 	end if;
 	DEF := GET_DEF_FOR_ID(ID);
 	if D(XD_REGION_DEF, DEF) /= H.REGION_DEF
 	or else (H.IS_IN_BODY and then DB(XD_IS_IN_SPEC, DEF)) then
-	    ERROR(SRCPOS, "Representation clause must be in same declarative part");
+	    REPORT("Representation clause must be in same declarative part");
 	end if;
 	if DERIVED.HAS_DERIVED_SUBPROGRAMS(ID) then
-	    ERROR(SRCPOS, "Representation clause not allowed for derived type with derived subprograms");
+	    REPORT("Representation clause not allowed for derived type with derived subprograms");
 	end if;
 	if D(SM_TYPE_SPEC, ID) /= CONST_VOID
 	and then KIND(D(SM_TYPE_SPEC, ID)) in CLASS_PRIVATE_SPEC
 	and then D(SM_TYPE_SPEC, D(SM_TYPE_SPEC, ID)) = CONST_VOID
 	and then D(SM_DERIVED, D(SM_TYPE_SPEC, ID)) = CONST_VOID then
-	    ERROR(SRCPOS, "Representation clause not allowed before full declaration of private type");
+	    REPORT("Representation clause not allowed before full declaration of private type");
 	end if;
 	if IS_FROZEN(D(SM_TYPE_SPEC, ID)) then
-	    ERROR(SRCPOS, "Representation clause cannot follow a forcing occurrence");
+	    REPORT("Representation clause cannot follow a forcing occurrence");
 	end if;
+	return OK;
+    end CHECK_REP_TARGET;
+
+    procedure CHECK_TYPE_IN_CURRENT_REGION(ID: TREE; SRCPOS: TREE; H: H_TYPE) is
+	UNUSED : constant BOOLEAN := CHECK_REP_TARGET(ID, SRCPOS, H, AS_WARNING => FALSE);
+    begin
+	null;
     end CHECK_TYPE_IN_CURRENT_REGION;
+
+    function IS_PRAGMA_REP_VALID(ID: TREE; SRCPOS: TREE; H: H_TYPE) return BOOLEAN is
+    begin
+	return CHECK_REP_TARGET(ID, SRCPOS, H, AS_WARNING => TRUE);
+    end IS_PRAGMA_REP_VALID;
+
+    function STATIC_DISCRETE_SIZE(T: TREE) return INTEGER is
+	CT : constant TREE := GET_VISIBLE_SUBSTRUCT(T);
+	BT : constant TREE := GET_BASE_STRUCT(CT);
+	V1, V2 : TREE;
+
+	function HAS_EXPLICIT_SIZE_SPEC(TS: TREE) return BOOLEAN is
+	    CUR : TREE := TS;
+	    CUR_B, SN, REG, PS : TREE;
+
+	    function SCAN_DECLS(DS, TGT_SN, TGT_TS, TGT_BT: TREE) return BOOLEAN is
+		DL : SEQ_TYPE;
+		IT, AN, PD, LTS, LBT : TREE;
+	    begin
+		if DS = CONST_VOID then return FALSE; end if;
+		DL := LIST(DS);
+		while not IS_EMPTY(DL) loop
+		    POP(DL, IT);
+		    if KIND(IT) = DN_LENGTH_ENUM_REP then
+			AN := D(AS_NAME, IT);
+			if AN /= CONST_VOID and then KIND(AN) = DN_ATTRIBUTE
+			and then D(AS_USED_NAME_ID, AN) /= CONST_VOID
+			and then PRINTNAME(D(LX_SYMREP, D(AS_USED_NAME_ID, AN))) = "SIZE"
+			and then D(AS_NAME, AN) /= CONST_VOID then
+			    PD := GET_NAME_DEFN(D(AS_NAME, AN));
+			    if PD /= CONST_VOID and then KIND(PD) in CLASS_TYPE_NAME then
+				LTS := GET_VISIBLE_SUBSTRUCT(D(SM_TYPE_SPEC, PD));
+				LBT := GET_BASE_STRUCT(LTS);
+				if PD = TGT_SN or else LTS = TGT_TS
+				or else (TGT_BT /= CONST_VOID and then LBT = TGT_BT) then
+				    return TRUE;
+				end if;
+			    end if;
+			end if;
+		    end if;
+		end loop;
+		return FALSE;
+	    end SCAN_DECLS;
+	begin
+	    for STEP in 1 .. 16 loop
+		exit when CUR = CONST_VOID;
+		CUR_B := GET_BASE_STRUCT(CUR);
+		if HAS_SEEN_REP(RC_SIZE, CUR)
+		or else (CUR_B /= CONST_VOID and then HAS_SEEN_REP(RC_SIZE, CUR_B)) then
+		    return TRUE;
+		end if;
+		SN := D(XD_SOURCE_NAME, CUR);
+		if SN = CONST_VOID and then CUR_B /= CONST_VOID then
+		    SN := D(XD_SOURCE_NAME, CUR_B);
+		end if;
+		if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME then
+		    REG := D(XD_REGION, SN);
+		    if REG /= CONST_VOID and then KIND(REG) = DN_PACKAGE_ID then
+			PS := D(SM_SPEC, REG);
+			if PS /= CONST_VOID and then KIND(PS) = DN_PACKAGE_SPEC then
+			    if SCAN_DECLS(D(AS_DECL_S1, PS), SN, CUR, CUR_B)
+			    or else SCAN_DECLS(D(AS_DECL_S2, PS), SN, CUR, CUR_B) then
+				return TRUE;
+			    end if;
+			end if;
+		    end if;
+		end if;
+		exit when CUR_B = CONST_VOID or else KIND(CUR_B) not in CLASS_SCALAR;
+		declare
+		    DER : constant TREE := D(SM_DERIVED, CUR_B);
+		begin
+		    exit when DER = CONST_VOID or else DER = CUR or else DER = CUR_B;
+		    CUR := GET_VISIBLE_SUBSTRUCT(DER);
+		end;
+	    end loop;
+	    return FALSE;
+	end HAS_EXPLICIT_SIZE_SPEC;
+
+	function IS_NARROWER_DISCRETE_SUB return BOOLEAN is
+	    CRNG, FRNG, FIRST_SUB, SN : TREE;
+	    CLO, CHI, FLO, FHI : TREE;
+	begin
+	    if CT = CONST_VOID or else BT = CONST_VOID or else CT = BT then
+		return FALSE;
+	    end if;
+	    CRNG := D(SM_RANGE, CT);
+	    if CRNG = CONST_VOID or else KIND(CRNG) /= DN_RANGE then
+		return FALSE;
+	    end if;
+	    CLO := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
+	    CHI := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
+	    if CLO = CONST_VOID or else CHI = CONST_VOID then
+		return FALSE;
+	    end if;
+	    FIRST_SUB := BT;
+	    SN := D(XD_SOURCE_NAME, BT);
+	    if SN /= CONST_VOID and then KIND(SN) in CLASS_TYPE_NAME then
+		FIRST_SUB := GET_VISIBLE_SUBSTRUCT(D(SM_TYPE_SPEC, SN));
+	    end if;
+	    FRNG := D(SM_RANGE, FIRST_SUB);
+	    if FRNG = CONST_VOID or else KIND(FRNG) /= DN_RANGE then
+		FRNG := D(SM_RANGE, BT);
+	    end if;
+	    if FRNG = CONST_VOID or else KIND(FRNG) /= DN_RANGE then
+		return FALSE;
+	    end if;
+	    FLO := GET_STATIC_VALUE(D(AS_EXP1, FRNG));
+	    FHI := GET_STATIC_VALUE(D(AS_EXP2, FRNG));
+	    if FLO = CONST_VOID or else FHI = CONST_VOID then
+		return FALSE;
+	    end if;
+	    return UARITH."<"(FLO, CLO) or else UARITH."<"(CHI, FHI);
+	end IS_NARROWER_DISCRETE_SUB;
+    begin
+	if CT = CONST_VOID or else KIND(CT) not in DN_ENUMERATION .. DN_INTEGER then
+	    return MIN_COMP_BITS(T, HONOR_EXPLICIT_SIZE => TRUE, HONOR_BASE_IMPL_SIZE => FALSE);
+	end if;
+	if not IS_NARROWER_DISCRETE_SUB and then HAS_EXPLICIT_SIZE_SPEC(CT) then
+	    if SAFE_IMPL_SIZE(CT) /= CONST_VOID then
+		return SAFE_U_POS(SAFE_IMPL_SIZE(CT));
+	    elsif SAFE_IMPL_SIZE(BT) /= CONST_VOID then
+		return SAFE_U_POS(SAFE_IMPL_SIZE(BT));
+	    end if;
+	end if;
+	if KIND(CT) = DN_ENUMERATION then
+	    declare
+		CRNG : constant TREE := D(SM_RANGE, CT);
+		LITS : SEQ_TYPE := LIST(D(SM_LITERAL_S, BT));
+		LIT  : TREE;
+		LO_P, HI_P : INTEGER := 0;
+		HAS_BND : BOOLEAN := FALSE;
+		POS : INTEGER := 0;
+		FIRST_R, LAST_R : TREE := CONST_VOID;
+		HAS_REP : BOOLEAN := FALSE;
+	    begin
+		if CRNG /= CONST_VOID and then KIND(CRNG) = DN_RANGE then
+		    V1 := GET_STATIC_VALUE(D(AS_EXP1, CRNG));
+		    V2 := GET_STATIC_VALUE(D(AS_EXP2, CRNG));
+		    if V1 /= CONST_VOID and then V2 /= CONST_VOID then
+			LO_P := SAFE_U_POS(V1);
+			HI_P := SAFE_U_POS(V2);
+			HAS_BND := TRUE;
+		    end if;
+		end if;
+		while not IS_EMPTY(LITS) loop
+		    POP(LITS, LIT);
+		    if not HAS_BND or else (POS >= LO_P and then POS <= HI_P) then
+			if D(SM_REP, LIT) /= CONST_VOID and then KIND(D(SM_REP, LIT)) = DN_NUM_VAL then
+			    HAS_REP := TRUE;
+			    if FIRST_R = CONST_VOID then FIRST_R := D(SM_REP, LIT); end if;
+			    LAST_R := D(SM_REP, LIT);
+			end if;
+		    end if;
+		    POS := POS + 1;
+		end loop;
+		if HAS_REP and then FIRST_R /= CONST_VOID and then LAST_R /= CONST_VOID then
+		    return MIN_DISCRETE_BITS(FIRST_R, LAST_R);
+		end if;
+	    end;
+	end if;
+	return MIN_COMP_BITS(CT, HONOR_EXPLICIT_SIZE => FALSE, HONOR_BASE_IMPL_SIZE => FALSE);
+    end STATIC_DISCRETE_SIZE;
 
     function HAS_NONSTATIC_CONSTRAINT(TS: TREE; DEPTH: NATURAL := 0) return BOOLEAN is
 	BS: constant TREE := GET_BASE_STRUCT(TS);
