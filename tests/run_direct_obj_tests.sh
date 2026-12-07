@@ -240,8 +240,8 @@ for f in "${WIN_TESTS[@]}"; do
     done
 done
 
-# 4. ALL 89 native canonical target triples (all 23 native architectures) direct -c verification
-echo "[direct-obj] All 89 native canonical target triples (23 architectures) --direct-obj -c sweep..."
+# 4. ALL 90 canonical target triples (all 24 architectures) direct -c verification
+echo "[direct-obj] All 90 canonical target triples (24 architectures) --direct-obj -c sweep..."
 READELF="$(command -v /usr/local/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v llvm-readelf 2>/dev/null || command -v readelf 2>/dev/null || true)"
 LLVM_OBJDUMP="$(command -v /usr/local/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || echo "$OBJDUMP")"
 
@@ -261,7 +261,6 @@ ELF_STRESS_TESTS=(
 ALL_TRIPLES=()
 while IFS= read -r t; do
     [ -n "$t" ] || continue
-    [ "$t" = "wasm32-unknown-unknown" ] && continue
     ALL_TRIPLES+=("$t")
 done < <("$BIN" --list-targets)
 
@@ -283,6 +282,17 @@ for triple in "${ALL_TRIPLES[@]}"; do
         fi
         case "$triple" in
             *-apple-darwin|*-pc-windows-*)
+                PASS=$((PASS + 1))
+                ;;
+            wasm32-*)
+                if command -v node >/dev/null 2>&1; then
+                    if ! node tests/wasm_run.mjs --validate-only "$obj" 2>"$TMP_DIR/wval.err"; then
+                        echo "FAIL [$triple] WebAssembly.validate rejected $f:"
+                        cat "$TMP_DIR/wval.err"
+                        FAIL=$((FAIL + 1))
+                        continue
+                    fi
+                fi
                 PASS=$((PASS + 1))
                 ;;
             *)

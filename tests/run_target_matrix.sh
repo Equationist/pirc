@@ -85,6 +85,7 @@ check_info "mipsel-unknown-netbsd"       "triple=mipsel-unknown-netbsd" "os=netb
 check_info "cortex-m0"                   "triple=thumbv6m-none-eabi" "os=baremetal" "ptr_bytes=4" "has_hw_fp=0"
 check_info "avr"                         "triple=avr-unknown-elf" "os=baremetal" "ptr_bytes=2" "ptr_align=1" "c_int_bytes=2"
 check_info "i8051"                       "triple=i8051-unknown-elf" "os=baremetal" "ptr_bytes=2" "c_int_bytes=2"
+check_info "wasm32"                      "triple=wasm32-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=4" "endian=little"
 echo "  PASS: alias/musl/BSD/Windows/baremetal metadata verified"
 
 # 3. Portable PIR HIR -> LIR -> Assembly across ALL canonical targets (-O0 and -O2)
@@ -144,14 +145,6 @@ TARGET_COUNT=0
 while IFS= read -r tgt; do
   [ -z "$tgt" ] && continue
   TARGET_COUNT=$((TARGET_COUNT + 1))
-  if [ "$tgt" = "wasm32-unknown-unknown" ]; then
-    if "$PIRC" --target="$tgt" --emit-lir "$TMP/portable.pir" > "$TMP/out.lir" 2>"$TMP/err.txt"; then
-      ok
-    else
-      fail "$tgt --emit-lir: $(head -n 3 "$TMP/err.txt")"
-    fi
-    continue
-  fi
   for opt in -O0 -O2; do
     if "$PIRC" --target="$tgt" "$opt" -S "$TMP/portable.pir" -o "$TMP/out.s" 2>"$TMP/err.txt" && [ -s "$TMP/out.s" ]; then
       ok

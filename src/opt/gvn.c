@@ -715,8 +715,9 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
             if (op == PIR_OP_AND) return m == 0xFFu || m == 0xFFFFu;
             if (op == PIR_OP_XOR) return bits == 32u && (uint32_t)m == 0xFFFFFFFFu;
             return false;
+        case PIR_ARCH_WASM32:
+            return true;
         case PIR_ARCH_ARM64:
-        case PIR_ARCH_CUSTOM:
         case PIR_ARCH_UNKNOWN:
         default:
             if (is_add || is_sub || is_cmp) return m <= 4095u;

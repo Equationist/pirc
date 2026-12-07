@@ -9,7 +9,7 @@
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind), `va_list`/varargs, platform C ABIs (`aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`), aggregates, `i128`, and fixed-width SIMD.
 - **SSA Optimizer (`-O0` / `-O1` / `-O2`):** CFG simplification, `mem2reg`, dominator-scoped GVN + constant folding, LICM, DSE, DCE, inlining, and loop vectorization.
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2` and native codegen.
-- **Native Backends:** 23 native target architectures (64-bit, 32-bit, and 8/16-bit MCUs) across bare-metal, Linux, macOS, Windows, and the BSDs, with instruction selection, linear-scan register allocation, frame layout, assembly emission (`-S`), and direct object emission (`-c`).
+- **Native & WebAssembly Backends:** 24 target architectures (64-bit, 32-bit, 8/16-bit MCUs, and WebAssembly `wasm32`) across bare-metal, Linux, macOS, Windows, and the BSDs, with instruction selection, linear-scan register allocation, frame layout, assembly/WAT emission (`-S`), and direct object/Wasm binary emission (`-c`).
 - **Frontends:**
   - `frontends/cc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
   - `frontends/ada-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + pure-Ada runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
@@ -49,7 +49,7 @@ Run `./build/pirc --list-targets` for the full list of canonical target triples 
 | `pic18` | ✓ | — | — | — | — | — | — | — |
 | `pic16` | ✓ | — | — | — | — | — | — | — |
 | `i8051` | ✓ | — | — | — | — | — | — | — |
-| `wasm32` *(LIR only)* | ✓ | — | — | — | — | — | — | — |
+| `wasm32` | ✓ | — | — | — | — | — | — | — |
 
 ## Quick Start
 
@@ -62,6 +62,9 @@ make test-san
 
 # Run release test suite (M0-M8)
 make test
+
+# Run WebAssembly (wasm32) WAT + binary emission & Node.js V8 differential test suite
+make test-wasm32
 
 # Build the entire compiler suite (only Make, a C compiler, linker/ar, and POSIX sh needed)
 make suite

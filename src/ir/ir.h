@@ -813,7 +813,7 @@ typedef enum {
     PIR_ARCH_PIC18,
     PIR_ARCH_PIC16,
     PIR_ARCH_I8051,
-    PIR_ARCH_CUSTOM
+    PIR_ARCH_WASM32
 } PirArch;
 
 typedef enum {

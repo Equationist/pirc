@@ -767,7 +767,7 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_PIC16:       return &DESC_PIC;
         case PIR_ARCH_I8051:       return &DESC_I8051;
         case PIR_ARCH_UNKNOWN:
-        case PIR_ARCH_CUSTOM:      return &DESC_ARM64;
+        case PIR_ARCH_WASM32:      return &DESC_ARM64;
     }
     return &DESC_ARM64;
 }
@@ -2964,7 +2964,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         /* Unified intra-block spill-slot store-to-reload forwarding cache: eliminates
          * redundant spill reloads (and x86 STLF stalls) on non-address-taken spill slots. */
         if (mf->target && mf->target->arch != PIR_ARCH_ARM64 &&
-            mf->target->arch != PIR_ARCH_UNKNOWN && mf->target->arch != PIR_ARCH_CUSTOM) {
+            mf->target->arch != PIR_ARCH_UNKNOWN && mf->target->arch != PIR_ARCH_WASM32) {
             PirArch fw_arch = mf->target->arch;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];

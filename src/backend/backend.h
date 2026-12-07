@@ -185,6 +185,12 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i8051_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_i8051_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
+/* WebAssembly 32-bit (wasm32-unknown-unknown) WAT & binary module backend */
+bool pir_wasm_emit_wat(const PirModule *mod, const PirTargetSpec *target,
+                       FILE *out, PirDiag *diag);
+bool pir_wasm_emit_wasm(const PirModule *mod, const PirTargetSpec *target,
+                        const char *output_path, PirDiag *diag);
+
 /* Top-level backend drivers: lower every defined function to post-regalloc MFunc
  * and stream through either the text assembly emitter or direct object emitter. */
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,

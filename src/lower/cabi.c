@@ -39,17 +39,6 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         }
     }
 
-    if (target->arch == PIR_ARCH_CUSTOM) {
-        bool has_special = false;
-        for (uint32_t i = 0u; i < param_count; ++i) {
-            if (params[i].abi_kind != PIR_PARAM_NORMAL) {
-                has_special = true;
-                break;
-            }
-        }
-        if (!has_special) return true;
-    }
-
     PirAbiRegState st = { 0u, 0u, 0u };
     uint32_t start_p = 0u;
 
