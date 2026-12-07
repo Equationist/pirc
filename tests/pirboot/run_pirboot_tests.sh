@@ -184,6 +184,60 @@ EOF
 check_pir_and_run "indent_layout_defer" "$ROOT/tests/pirboot/indent_lang.pml" \
     "$ROOT/tests/pirboot/indent_test.src" "$TMP_DIR/indent_test.expected" 0 1
 
+# D2. Tutorial simplified language (Kite: structs, enums, slices, methods, labeled loops, fn ptrs, ternary, defer, assert)
+cat > "$TMP_DIR/kite_demo.expected" << 'EOF'
+dot=11
+scaled=6,8
+slice_sum=90 len=3
+labeled=11 visits=3
+swap=9,7 cb=16
+match=medium rawlen=8 oct=63
+done
+EOF
+check_pir_and_run "kite_tutorial_demo" "$ROOT/tests/pirboot/kite.pml" \
+    "$ROOT/tests/pirboot/kite_demo.kite" "$TMP_DIR/kite_demo.expected" 0 1
+
+# D3. Advanced declarative PML power suite (include, multi-file, STR_SLICE, Try/Throw, BlockExpr, TypeOf, BitCast, Intrinsic, is_type, FuncTy)
+cat > "$TMP_DIR/pml_power.expected" << 'EOF'
+str=hello eq=True len=5 raw3=5 tag=105
+inc=11,11 wrap=True
+ops=13,4,4,9,1065353216,9876
+cb=21 gsum=15 gpi2=7
+slice=4,6 blk=20
+try_ok=50
+caught=42
+EOF
+"$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$ROOT/tests/pirboot/pml_power_lib.src" \
+    "$ROOT/tests/pirboot/pml_power_main.src" \
+    --target="$TARGET" -o "$TMP_DIR/pml_power.pir"
+"$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$ROOT/tests/pirboot/pml_power_lib.src" \
+    "$ROOT/tests/pirboot/pml_power_main.src" \
+    --target="$TARGET" -o "$TMP_DIR/pml_power_det.pir"
+if ! diff -u "$TMP_DIR/pml_power.pir" "$TMP_DIR/pml_power_det.pir"; then
+    echo "  FAIL [pml_power_suite]: non-deterministic PIR output"
+    FAIL=$((FAIL + 1))
+elif ! "$PIRC" --verify-hir "$TMP_DIR/pml_power.pir"; then
+    echo "  FAIL [pml_power_suite]: pirc --verify-hir failed"
+    FAIL=$((FAIL + 1))
+else
+    "$PIRC" -O0 -c "$TMP_DIR/pml_power.pir" -o "$TMP_DIR/pml_power_o0.o"
+    cc "$TMP_DIR/pml_power_o0.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/pml_power_o0" -lm
+    "$TMP_DIR/pml_power_o0" > "$TMP_DIR/pml_power_o0.out"
+    "$PIRC" -O2 -c "$TMP_DIR/pml_power.pir" -o "$TMP_DIR/pml_power_o2.o"
+    cc "$TMP_DIR/pml_power_o2.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/pml_power_o2" -lm
+    "$TMP_DIR/pml_power_o2" > "$TMP_DIR/pml_power_o2.out"
+    if diff -u "$TMP_DIR/pml_power.expected" "$TMP_DIR/pml_power_o0.out" && \
+       diff -u "$TMP_DIR/pml_power.expected" "$TMP_DIR/pml_power_o2.out"; then
+        echo "  PASS [pml_power_suite]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [pml_power_suite]: output mismatch"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
 # E. Cross-target lowering sanity (riscv64-unknown-linux-gnu)
 "$PIRBOOT" "$BLAISE_PML" "$ROOT/tests/pirboot/blaise_mini_compiler.pas" \
     --target=riscv64-unknown-linux-gnu -o "$TMP_DIR/mini_rv64.pir"

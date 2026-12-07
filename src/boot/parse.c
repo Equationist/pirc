@@ -154,13 +154,13 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                           uint32_t *pos, Node **out_node);
 
 static bool parse_rule_by_name(PegParser *p, const char *name, int32_t cached_id,
-                               uint32_t *pos, Node **out_node) {
+                               int32_t min_prec, uint32_t *pos, Node **out_node) {
     if (cached_id >= 0) {
         return parse_rule_by_id(p, (uint32_t)cached_id, pos, out_node);
     }
     int32_t op_idx = find_op_table(p->spec, name);
     if (op_idx >= 0) {
-        return parse_op_expr(p, (uint32_t)op_idx, 0, pos, out_node);
+        return parse_op_expr(p, (uint32_t)op_idx, min_prec, pos, out_node);
     }
     int32_t rid = find_rule_id(p->spec, name);
     if (rid >= 0) {
@@ -268,12 +268,14 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
 
     /* 3. Pratt loop for postfix and infix operators */
     int32_t cur_min = min_prec;
+    int32_t forbid_prec = -1;
     for (;;) {
         bool matched = false;
         for (uint32_t a = 0; a < ot->narms; a++) {
             const OpArm *arm = &ot->arms[a];
             if (arm->assoc == OP_PREFIX) continue;
             if (arm->prec < cur_min) continue;
+            if (arm->prec == forbid_prec) continue;
 
             uint32_t try_pos = cur;
             const Token *op_tok = tok_at(p, try_pos);
@@ -312,9 +314,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                                 &p->gensym_counter, gs_k, gs_v, &n_gs,
                                 op_tok->line, op_tok->col);
                 cur = try_pos;
-                if (arm->assoc == OP_NON) {
-                    cur_min = arm->prec + 1;
-                }
+                forbid_prec = (arm->assoc == OP_NON) ? arm->prec : -1;
                 matched = true;
                 break;
             }
@@ -360,6 +360,17 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 ok = true;
             } else {
                 note_fail(p, start, "identifier");
+            }
+            break;
+        case BTOK_WORD:
+            if (tok->kind == TOK_IDENT || tok->kind == TOK_TYPE_KW) {
+                (*pos)++;
+                val = node_str(&p->spec->arena, tok->text);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "word");
             }
             break;
         case BTOK_INT_LIT:
@@ -443,7 +454,7 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
         break;
     }
     case PEG_RULE: {
-        ok = parse_rule_by_name(p, e->text, e->rule_id, pos, &val);
+        ok = parse_rule_by_name(p, e->text, e->rule_id, e->min_prec, pos, &val);
         break;
     }
     case PEG_SEQ: {
@@ -553,18 +564,27 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
         if (parse_peg(p, e->items[0], &cur, &sub_binds, &first)) {
             list[count++] = first;
             for (;;) {
-                const Token *dt = tok_at(p, cur);
-                if (!match_lit_token(p, dt, e->text)) break;
-                uint32_t after_sep = cur + 1;
+                uint32_t after_sep = cur;
+                if (e->sep_expr) {
+                    sub_binds.count = 0;
+                    Node *sep_ign = NULL;
+                    if (!parse_peg(p, e->sep_expr, &after_sep, &sub_binds, &sep_ign)) break;
+                    if (after_sep == cur) break;
+                } else {
+                    const Token *dt = tok_at(p, cur);
+                    if (!match_lit_token(p, dt, e->text)) break;
+                    after_sep = cur + 1;
+                }
+                uint32_t after_item = after_sep;
                 sub_binds.count = 0;
                 Node *nxt = NULL;
-                if (!parse_peg(p, e->items[0], &after_sep, &sub_binds, &nxt)) {
+                if (!parse_peg(p, e->items[0], &after_item, &sub_binds, &nxt)) {
                     if (e->allow_trailing_sep) {
-                        cur++; /* consume trailing separator */
+                        cur = after_sep; /* consume trailing separator */
                     }
                     break;
                 }
-                cur = after_sep;
+                cur = after_item;
                 if (count >= cap) {
                     cap *= 2;
                     list = (Node **)realloc(list, sizeof(Node *) * cap);

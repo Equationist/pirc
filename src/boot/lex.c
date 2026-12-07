@@ -194,6 +194,9 @@ static int64_t parse_int_literal(const char *s, size_t len) {
     if (buf[0] == '0' && (buf[1] == 'b' || buf[1] == 'B')) {
         return (int64_t)strtoull(buf + 2, NULL, 2);
     }
+    if (buf[0] == '0' && (buf[1] == 'o' || buf[1] == 'O')) {
+        return (int64_t)strtoull(buf + 2, NULL, 8);
+    }
     if (buf[0] == '%') {
         return (int64_t)strtoull(buf + 1, NULL, 2);
     }
@@ -277,6 +280,10 @@ static bool scan_escaped_string(const char *s, size_t *pos, uint32_t *line, uint
                     case 'n': ch = '\n'; break;
                     case 'r': ch = '\r'; break;
                     case 't': ch = '\t'; break;
+                    case 'a': ch = '\a'; break;
+                    case 'b': ch = '\b'; break;
+                    case 'f': ch = '\f'; break;
+                    case 'v': ch = '\v'; break;
                     case '\\': ch = '\\'; break;
                     case '"': ch = '"'; break;
                     case '\'': ch = '\''; break;
@@ -479,17 +486,57 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
 
         uint32_t tline = line, tcol = col;
 
-        /* String literal (or Pascal #NN char-code literal) */
-        if (src[i] == lx->string_quote ||
-            (lx->string_pascal_hash && src[i] == '#' &&
-             (isdigit((unsigned char)src[i + 1]) || src[i + 1] == '$'))) {
+        /* String literal(s) (including multi-char raw strings & Pascal #NN char-code literals) */
+        const StringLitSpec *matched_sl = NULL;
+        for (uint32_t si = 0; si < lx->n_string_lits; si++) {
+            const StringLitSpec *sl = &lx->string_lits[si];
+            if (sl->open && sl->open[0] && starts_with(src + i, sl->open)) {
+                matched_sl = sl;
+                break;
+            }
+            if (sl->pascal_hash && src[i] == '#' &&
+                (isdigit((unsigned char)src[i + 1]) || src[i + 1] == '$')) {
+                matched_sl = sl;
+                break;
+            }
+        }
+        if (matched_sl) {
             char *buf = NULL;
             size_t blen = 0;
-            if (!scan_escaped_string(src, &i, &line, &col, lx->string_quote,
-                                     lx->string_escape, lx->string_pascal_hash,
-                                     &buf, &blen, filename, err)) {
-                free(tb.data);
-                return false;
+            size_t olen = strlen(matched_sl->open);
+            size_t clen = strlen(matched_sl->close);
+            if (matched_sl->escape == ESC_RAW && (olen > 1 || clen > 1 || matched_sl->open[0] != matched_sl->close[0])) {
+                uint32_t sline = line, scol = col;
+                i += olen; col += (uint32_t)olen;
+                size_t cap = 128;
+                buf = (char *)malloc(cap);
+                if (!buf) abort();
+                bool closed = false;
+                while (src[i] != '\0') {
+                    if (starts_with(src + i, matched_sl->close)) {
+                        i += clen; col += (uint32_t)clen;
+                        closed = true;
+                        break;
+                    }
+                    char ch = src[i++];
+                    if (ch == '\n') { line++; col = 1; } else { col++; }
+                    if (blen + 2 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); if (!buf) abort(); }
+                    buf[blen++] = ch;
+                }
+                if (!closed) {
+                    fprintf(err, "%s:%u:%u: lex error: unterminated raw string literal\n", filename, sline, scol);
+                    free(buf);
+                    free(tb.data);
+                    return false;
+                }
+                buf[blen] = '\0';
+            } else {
+                if (!scan_escaped_string(src, &i, &line, &col, matched_sl->open[0],
+                                         matched_sl->escape, matched_sl->pascal_hash,
+                                         &buf, &blen, filename, err)) {
+                    free(tb.data);
+                    return false;
+                }
             }
             Token t; memset(&t, 0, sizeof(t));
             t.kind = TOK_STRING;
@@ -502,8 +549,8 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             continue;
         }
 
-        /* Char literal (if distinct quote from string_quote) */
-        if (lx->char_quote && lx->char_quote != lx->string_quote && src[i] == lx->char_quote) {
+        /* Char literal (if distinct quote from string_lits) */
+        if (lx->char_quote && src[i] == lx->char_quote) {
             char *buf = NULL;
             size_t blen = 0;
             if (!scan_escaped_string(src, &i, &line, &col, lx->char_quote,

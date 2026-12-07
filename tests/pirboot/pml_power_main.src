@@ -1,0 +1,55 @@
+// Main source unit (compiled together with pml_power_lib.src)
+
+type MyI32 = i32;
+global g_table: [4]i32 = [3, 6, 9, 12];
+global g_pi: f64 = 3.5;
+
+fn main() -> i32 {
+    // 1. Word-named fields (i32, str) + STR_SLICE concat, eq, len, raw triple strings
+    let s1: str = "hel";
+    let s2: str = `lo`;
+    let s3: str = s1 + s2;
+    let raw3: str = """ab\nc""";
+    let h = Holder { i32: 100, str: s3 };
+    println("str=", s3, " eq=", s3 == "hello", " len=", len(s3), " raw3=", len(raw3), " tag=", h.tag());
+
+    // 2. Prefix ++ via BlockExpr + TypeOf + wrapping +%
+    let k: i32 = 10;
+    let k2 = ++k;
+    let wrapped = (2147483647 as i32) +% (1 as i32);
+    println("inc=", k2, ",", k, " wrap=", wrapped < 0);
+
+    // 3. Bitops, rotates, bitcast, min/max, int2str/str2int
+    let bits: u32 = 0x12345678 as u32;
+    let fbits: u32 = bitcast(u32, 1.0 as f32);
+    let parsed = str2int(int2str(9876));
+    println("ops=", popcnt(bits), ",", ctz(16 as u32), ",", min(9, 4), ",", max(9, 4), ",", fbits, ",", parsed);
+
+    // 4. Function pointer callback + global array/float
+    let fn_v: fn(i32) -> i32 = triple;
+    let gsum = g_table[0] + g_table[3];
+    let gpi2 = (g_pi * 2.0) as i32;
+    println("cb=", run_cb(fn_v, 7), " gsum=", gsum, " gpi2=", gpi2);
+
+    // 5. SliceLit & SliceExpr & BlockExpr
+    let arr: [4]i32 = [2, 4, 6, 8];
+    let sl = slice(i32, &arr[1], 2);
+    let blk_v = { let t = sl[0] + sl[1]; => t * 2 };
+    println("slice=", sl[0], ",", sl[1], " blk=", blk_v);
+
+    // 6. Structured exceptions across function calls (Try / Throw -> PIR invoke / resume)
+    let caught: i32 = 0;
+    try {
+        let ok_v = may_fail(5);
+        println("try_ok=", ok_v);
+        let bad_v = may_fail(-1);
+        println("unreachable=", bad_v);
+    } catch e {
+        caught = e as i32;
+    }
+    println("caught=", caught);
+
+    // 7. Declarative is_type cast syntax on user type alias + octals
+    assert(MyI32(3.9) == 3 && 0o10 == 8);
+    return 0;
+}

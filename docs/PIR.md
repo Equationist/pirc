@@ -1,7 +1,7 @@
 # Portable Intermediate Representation (PIR) — Master Specification
 
 **Version:** 1.0.0  
-**Companion Specifications:** [`docs/PAL.md`](./PAL.md) (Optional Platform Abstraction Layer `__pir_os_*`)
+**Companion Specifications:** [`docs/PAL.md`](./PAL.md) (Optional Platform Abstraction Layer `__pir_os_*`), [`docs/PML_TUTORIAL.md`](./PML_TUTORIAL.md) (Declarative PML Frontend Bootstrapper)
 
 ---
 
@@ -18,7 +18,7 @@ PIR is an opinionated, two-tiered Intermediate Representation stored in a single
 PIR targets architectures satisfying:
 
 1. **8-bit bytes** (`1 byte = 8 bits`) and byte-addressed memory (with optional numbered address spaces `addrspace(N)` for Harvard/segmented memory such as AVR Flash or `%fs`/`%gs`; default address space `0` is flat RAM).
-2. **Power-of-two pointer widths:** `16`-bit (e.g., AVR, MSP430), `32`-bit, or `64`-bit pointers (declared by the target triple).
+2. **Power-of-two pointer widths:** `16`-bit (e.g., AVR, MSP430, PIC18, PIC16, 8051), `32`-bit, or `64`-bit pointers (declared by the target triple).
 3. **Two's-complement signed integers** in power-of-two widths (`i8`, `i16`, `i32`, `i64`, plus `iptr` and `i128` in HIR).
 4. **IEEE 754 binary floating-point** (`f16` binary16, `f32` binary32, `f64` binary64). 80-bit x87 `long double` is intentionally omitted.
 5. **Uniform byte order:** strictly little-endian or big-endian per target triple (no mixed-endian).
@@ -84,14 +84,14 @@ Sigils eliminate lookahead and symbol-table lookups during lexing and parsing:
 
 ### 2.4. Literals & Inline Immediates
 
-Inline literals and `undef` may appear **uniformly in any scalar operand position** (LHS or RHS of arithmetic/bitwise/shift/comparison ops, `select`, `store`, `atomic_store`, `atomic_rmw`, `ret`, branch arguments) whenever the opcode or signature determines the type. In variadic call positions after `...`, literals and `byval` structs must carry an explicit type annotation (`42: i32`, `%pt: byval(@Point)`).
+Inline literals and `undef` may appear **uniformly in any scalar operand position** (LHS or RHS of arithmetic/bitwise/shift/comparison ops, `select`, `store`, `atomic_store`, `atomic_rmw`, `ret`, branch arguments) whenever the opcode or signature determines the type. In variadic call positions after `...`, literals and `byval` structs must carry an explicit type annotation (`42: i32`, `%pt: byval(@Point)`). Duplicate explicit type annotations on an operand are invalid.
 
 * **Integers:** Decimal (`42`, `-1`), hexadecimal (`0x2A`, `-0x10`), binary (`0b1010`).
 * **Floats:**
-  * Decimal with fractional or exponent part (`3.14`, `1.0`, `1e-5`), hexadecimal floats (`0x1.8p+1`), and special values (`nan`, `inf`, `-inf`).
+  * Decimal with fractional or exponent part (`3.14`, `1.0`, `1e-5`), hexadecimal floats (`0x1.8p+1`), and special values (`nan`, `inf`, `-inf`). `f16` literals convert directly from IEEE 754 `f64` bit patterns to avoid double-rounding through `f32`.
   * **Lossless Bit-Pattern Literals:** `f16:0xHHHH`, `f32:0xHHHHHHHH`, `f64:0xHHHHHHHHHHHHHHHH` encode exact IEEE 754 bit patterns (preserving NaN payloads, negative zero, and subnormals without rounding).
 * **Null Pointer:** `null` or `0` in any `ptr` / `ptr<N>` operand position.
-* **Undefined Value:** `undef` (or `undef.<T>`) represents an arbitrary bit pattern of the expected scalar/vector type.
+* **Undefined Value:** `undef` (or explicitly typed `undef.<T>`, e.g., `undef.i32` in variadic positions) represents an arbitrary bit pattern of the expected scalar/vector type; `undef` may never have `void` type.
 * **Strings (in `data` / `global` / `asm`):** Double-quoted UTF-8 bytes supporting standard escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\xNN`).
 
 ---
@@ -123,6 +123,8 @@ Only power-of-two lane counts totaling 64, 128, or 256 bits are permitted:
 | **64-bit** | `v8i8`, `v4i16`, `v2i32`, `v4f16`, `v2f32` | Sub-register / NEON 64-bit |
 | **128-bit** | `v16i8`, `v8i16`, `v4i32`, `v2i64`, `v8f16`, `v4f32`, `v2f64` | x86-64 SSE2, ARM64 NEON, WASM `v128` |
 | **256-bit** | `v32i8`, `v16i16`, `v8i32`, `v4i64`, `v16f16`, `v8f32`, `v4f64` | x86-64 AVX2 |
+
+*(Note: `pirc` v1.0.0 implements all integer and `f32`/`f64` vector types above; `v4f16`/`v8f16`/`v16f16` are reserved in the specification while scalar `f16` is fully supported.)*
 
 ### 3.4. Structural, Signature, ABI & Zero-Sized Types (HIR Only)
 
@@ -260,7 +262,7 @@ Every operation class has an explicit, deterministic default when no `[flag]` is
 * `%r = sitofp.<dst_fp> %val` / `%r = uitofp.<dst_fp> %val` — Signed/unsigned integer to float.
 * `%r = ptrtoint.<dst_int> %ptr` / `%r = inttoptr.ptr[<N>] %int` — Converts between `ptr[<N>]` and integer types.
 * `%p2 = addrspacecast.ptr<N> %p1` — Converts pointer between address spaces.
-* `%r = bitcast.<dst_T> %val` — Zero-cost bitwise reinterpretation between equal-bit-width scalar or vector types.
+* `%r = bitcast.<dst_T> %val` — Zero-cost bitwise reinterpretation between equal-bit-width scalar or vector types (including inline `f16`↔`i16`, `f32`↔`i32`, and `f64`↔`i64` immediates).
 
 ### 5.3. Integer Arithmetic, Bitwise, Bit-Manipulation & Saturating Ops
 
@@ -315,6 +317,8 @@ Supported on `f16`, `f32`, `f64`, and float vectors (capability-gated / legalize
 * `%s = extract.<V> %v, <const_lane>`
 * `%v2 = insert.<V> %v, %scalar, <const_lane>`
 * `%v3 = shuffle.<V> %v1, %v2 [<idx_0>, <idx_1>, ...]`
+
+*(Vector operands to `extract`, `insert`, and `shuffle` may be `undef` / `undef.<V>` typed from `<V>`. At `-O2`, `pirc` auto-vectorizes eligible scalar loops including integer and floating-point reductions.)*
 
 ### 5.8. Memory, Stack & Pointer Operations
 
@@ -449,18 +453,19 @@ Each backend declares a granular capability profile guiding legalization so expe
 | Capability | Values | Middle-End Behavior When Unsupported |
 | :--- | :--- | :--- |
 | `ptr_bytes` | `2`, `4`, or `8` | Sets `ptr` size, `iptr` width, and `target` layout. |
-| `max_int_bits` | `16`, `32`, or `64` | Splits wider integers (`i128`→`i64`→`i32`→`i16`) into native register pairs. |
+| `max_int_bits` | `16`, `32`, or `64` | Unified wide-integer legalization splits wider integers (`i128`→`i64`→`i32`→`i16`) into native register pairs. |
 | `max_simd_bits` | `0`, `128`, or `256` | Splits `v256`→`v128` or scalarizes; per-op SIMD legality hooks scalarize unsupported vector ops (e.g., vector int `div`/`rem`). |
 | `max_ret_regs` | `1..8` | Spills excess multi-value `cc "internal"` return slots into a hidden caller buffer. |
-| `has_hw_fp` / `has_hw_f16` | `bool` | Legalizes `f16` via `f32`, or all FP via IEEE-754 soft-float helpers. |
+| `unwind_model` | `shadow_stack` or `table` | Lowers `invoke`/`resume` to TLS shadow stack or PC-range `.rodata` (`rel32` LSDA) unwind tables. |
+| `has_hw_fp` | `bool` | Legalizes all `f32`/`f64` ops via IEEE 754 soft-float helpers (`f16` is always legalized via `f32` + `i16` storage). |
 | `has_hw_div` | `bool` | Lowers `div_*`/`rem_*` on native integer width to runtime division helpers. |
-| `has_mul_wide_u` / `has_mul_wide_s` | `bool` | Expands widening multiply to half-word multiplies. |
+| `has_mul_wide` | `bool` | Expands `mul_wide_u`/`mul_wide_s` to half-word multiplies. |
 | `has_ovf_ops` / `has_add_carry` | `bool` | Independently expands `*_ovf_*` and `add_carry`/`sub_borrow` into primitive arithmetic. |
-| `bitops_mask` | bitmask (`clz`, `ctz`, `popcnt`, `bswap`, `bitrev`, `rot`) | Per-op legalization of unsupported bit-manipulation instructions. |
-| `fp_ops_mask` | bitmask (`fsqrt`, `fma`, `fmin_fmax`, `round_ops`) | Per-op legalization to `libm` calls (`sqrt`, `fma`, `floor`, `ceil`, `trunc`, `round`). |
+| `has_bitops` / `has_hw_rot` / `has_hw_bitrev` | `bool` | Legalizes `clz`, `ctz`, `popcnt`, `bswap`, `rotl`/`rotr`, and `bitrev` into shift/mask sequences. |
+| `has_hw_fabs_fsqrt` / `has_hw_fma` / `has_hw_round_fp` / `has_hw_fmin_fmax` | `bool` | Per-op legalization of scalar `fabs`/`fsqrt`, `fma`, `floor`/`ceil`/`trunc`/`round`, and `fmin`/`fmax` to bitops or `libm` calls. |
 | `has_switch` | `bool` | Lowers `switch` (including range cases) to balanced compare/branch trees. |
-| `has_native_traps` / `has_native_fptoi_sat` | `bool` | Lowers `[trap]`/`[trap_s]`/`[trap_u]`/`[sat]` flags once in middle-end via `trap_if` / explicit branches. |
-| `unwind` | `shadow_stack` or `table` | Lowers `invoke`/`resume` to TLS shadow stack or PC-range `.rodata` unwind tables. |
+| `has_trap_if` | `bool` | Lowers `trap_if %cond` to an explicit `br` + `trap` block in middle-end legalization. |
+| `has_tailcall` | `bool` | Lowers `tailcall`/`tailcall_indirect` to a regular `call`/`call_indirect` followed by `ret`. |
 
 ### 6.2. Mandatory HIR to LIR Lowering Pipeline (Strict Order)
 
@@ -468,9 +473,20 @@ Each backend declares a granular capability profile guiding legalization so expe
 2. **Exception Lowering (`shadow_stack` or `table`):** Downgrade `nounwind` `invoke`s; lower remaining `invoke`/`resume` to TLS shadow-stack frames (`__pir_exc_head` / `__pir_setjmp` / `__pir_unwind_resume`) or PC-range `.rodata` unwind tables + runtime walker.
 3. **Varargs Lowering:** Lower `alloca va_list`, `va_arg`, `va_arg_buf`, `va_copy`, `va_end`; retain `va_start` for backend prologue wiring.
 4. **Symmetric C ABI Lowering (`cc "c"`):** Perform variadic default promotions (`f32`→`f64`, sub-word ints); eliminate `byval`/`retbuf`; lower register-returned aggregates into LIR multi-value returns `-> (T0, T1, ...)` and large aggregates to hidden `sret` pointers.
-5. **Structural, ZST & Memory Flattening:** Remove `type @Name`; lower `alloca <Type>`, `field_ptr`, `elem_ptr`, `memcpy`/`memmove`/`memset` (preserving `[volatile]` loops for volatile mem intrinsics), and typed global initializers.
-6. **Multi-Value Return & Width Legalization:** Split `i128` (using internal PIR helpers `@__pir_divti3`, `@__pir_udivti3`, `@__pir_modti3`, `@__pir_umodti3` — never colliding with host `libgcc`'s `__divti3` ABI), legalize `f16` / soft-float, split `i64`/`i32` per `max_int_bits`, and spill any return tuples exceeding `target.max_ret_regs`.
-7. **SIMD & Optional-Op Legalization:** Split/scalarize unsupported vectors and vector ops; lower trapping/saturating arithmetic flags, `has_hw_div = false`, saturating ops, bitops, FP math ops, `switch` ranges, and over-aligned `alloca.ptr` / `alloca_dyn`.
+5. **Structural, ZST & Memory Flattening:** Remove `type @Name`; lower `alloca <Type>`, `field_ptr`, `elem_ptr`, `memcpy`/`memmove`/`memset` (preserving `[volatile]` loops for volatile mem intrinsics), and typed global initializers (preserving original aggregate byte size across flattening).
+6. **Multi-Value Return & Unified Wide-Integer Legalization:** Split `i128` (using internal PIR helpers `@__pir_divti3`, `@__pir_udivti3`, `@__pir_modti3`, `@__pir_umodti3` — never colliding with host `libgcc`'s `__divti3` ABI), legalize `f16` / soft-float, split `i64`/`i32` per `max_int_bits`, and spill any return tuples exceeding `target.max_ret_regs`.
+7. **SIMD & Optional-Op Legalization:** Split/scalarize unsupported vectors and vector ops; lower trapping/saturating arithmetic flags, `has_hw_div = false`, saturating ops, bitops/rotates/bitrev, FP math ops, `switch` ranges, `trap_if` (when `!has_trap_if`), `tailcall` (when `!has_tailcall`), and over-aligned `alloca.ptr` / `alloca_dyn`.
+
+### 6.3. Target Registry, CLI Discovery & Optimization Tiers
+
+`pirc` provides a unified `Arch x OS` target registry supporting **24 target architectures** (64-bit: `x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `sparc64`, `mips64`/`mips64el`, `loongarch64`, `s390x`; 32-bit: `i386`, `armv7`, `thumbv7em`/`thumbv7m`, `riscv32`, `powerpc`, `mips`/`mipsel`, `sparc`, `m68k`, `xtensa`; 8/16-bit MCUs: `thumbv6m`, `avr`, `msp430`, `pic18`, `pic16`, `i8051`; and WebAssembly `wasm32`) across bare-metal, Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD.
+
+* **Target Discovery:** `--list-targets` prints every canonical supported target triple. `--target=<triple> --print-target-info` prints canonical `key=value` metadata (`triple`, `arch`, `os`, `abi`, `obj_format`, `pal`, `ptr_bytes`, `ptr_align`, `endian`, `c_int_bytes`, `c_long_bytes`, `va_list_size`, `va_list_align`, `sym_prefix`, `max_int_bits`, `max_simd_bits`, `has_hw_fp`, `has_hw_div`, `rt_pal`, `rt_arch`) so frontends query ABI/layout facts without duplicating target tables.
+* **Object & Wasm Emission & Capability Profiles:** `-c` emits native ELF/Mach-O/COFF object files or WebAssembly binary modules (`.wasm`, with `-S` emitting WAT) directly in-process (`--direct-obj` enforces in-process emission; `--use-external-as` forces the external assembler). `--caps=<profile>` overrides backend capabilities (`default`, `scalar`, `avx2`, `rvv`, `msa`, `vsx`, `vx`, `lsx`, `minimal`), and `--unwind=shadow_stack|table` selects the exception unwinding model.
+* **Optimization Tiers:**
+  * `-O0`: Unoptimized HIR→LIR lowering and direct codegen.
+  * `-O1`: Fast, debug-friendly optimization tier (basic cleanup and register promotion while gating aggressive CFG/GVN transforms to `-O2`).
+  * `-O2`: Full SSA optimization pipeline (`mem2reg`, dominator-scoped GVN with known-zero-bits/range/rotate folding, LICM, DSE, DCE, inlining, loop rotation/strength reduction, and SIMD loop + reduction vectorization).
 
 ---
 
@@ -481,12 +497,12 @@ Each backend declares a granular capability profile guiding legalization so expe
 A module is valid HIR if and only if:
 
 1. All `loc` directives reference declared `file` IDs; all `!id` debug references resolve to valid `dbg_*` records of the expected kind (`!dbg` on functions references `dbg_func`; on globals references `dbg_global`; `dbg_declare`/`dbg_value` reference `dbg_var`; `scope` references `dbg_cu`/`dbg_namespace`/`dbg_func`/`dbg_scope`; `inlined_at` references an acyclic `dbg_loc` chain).
-2. Every symbol (`@name`), block label (`.lbl` per function), and SSA value (`%v` per function) is defined **at most once** (an `extern` declaration plus one matching definition of `@name` is permitted).
+2. Every symbol (`@name`), block label (`.lbl` per function), and SSA value (`%v` per function) is defined **at most once** (an `extern` declaration plus one matching definition of `@name` is permitted when calling convention, parameter types, ABI attributes, return types, and variadic flags match).
 3. `blocks[0]` (entry block) has `param_count == 0` and zero predecessors. Function parameters are bound on the function signature.
 4. Every basic block ends with **exactly one terminator**; no terminator appears mid-block. `naked` functions contain only a single `asm "..."` directive.
 5. **Strict Dominance:** Every use of `%v` is strictly dominated by its definition.
-6. **Type & Arity Soundness:** Operand types match opcode rules; `br`, `trap_if`, `assume`, and scalar `select` conditions are strictly `i8`; `switch` case values and ranges are disjoint; branch/jump arguments match target block parameters 1-to-1; `ret` operand count and types match function return types.
-7. **Aggregate, Address-Space & ABI Validity:** SSA registers never hold structural types or `va_list`; `byval`/`retbuf`/`...` appear only on `cc "c"` functions; `retbuf` is parameter 0 of a `void` function; `signext`/`zeroext` appear only on `i8`/`i16`/`i32`; `layout(...)` field ranges fit within declared `size`; `field_ptr` index is in bounds; pointer ops preserve address spaces (cross-space casts require `addrspacecast`); all alignments are non-zero powers of two.
+6. **Type & Arity Soundness:** Operand types and result value types match opcode rules (`undef` never has `void` or invalid vector type; no duplicate `: <type>` annotations); `br`, `trap_if`, `assume`, and scalar `select` conditions are strictly `i8`; `switch` case values and ranges are disjoint; branch/jump arguments match target block parameters 1-to-1; `ret` operand count and types match function return types.
+7. **Aggregate, Address-Space & ABI Validity:** SSA registers never hold structural types or `va_list`; `byval`/`retbuf`/`...` appear only on `cc "c"` functions; `retbuf` is parameter 0 of a `void` function; `signext`/`zeroext` appear only on `i8`/`i16`/`i32`; `layout(...)` field ranges fit within declared `size`; `field_ptr` index is in bounds; `addr`, `ptr_add`, `field_ptr`, and `elem_ptr` preserve pointer address spaces (cross-space casts require `addrspacecast`); all alignments are non-zero powers of two.
 8. **Flag & Ordering Validity:** No conflicting semantic flags; `atomic_*` and `fence` use only legal memory orderings (`fail_ord` is neither `release` nor `acq_rel` and no stronger than `succ_ord`).
 9. **Invoke Binding:** `ret` (single-return) or `ret.<k>` (multi-return, $0 \le k < \text{arity}$) appear only in `.ok(...)` of `invoke`/`invoke_indirect`; `exn` appears only in `.catch(...)` matching a `ptr` block parameter.
 
@@ -497,7 +513,7 @@ A module is valid LIR if and only if it passes **all HIR invariants**, plus:
 1. **Zero HIR Types:** No `type @Name`, `iptr`, `i128`, or `va_list` remains anywhere.
 2. **Zero HIR Attributes:** No `byval(...)` or `retbuf(...)` remains.
 3. **Zero HIR Instructions:** None of `field_ptr`, `elem_ptr`, `invoke`, `invoke_indirect`, `resume`, `va_arg`, `va_arg_buf`, `va_copy`, `va_end`, `memcpy`, `memmove`, `memset`, or typed `alloca <Type>` remain.
-4. **Capability Compliance:** All integer widths $\le \text{max\_int\_bits}$, vector widths $\le \text{max\_simd\_bits}$, multi-value return arity $\le \text{max\_ret\_regs}$, and all disabled optional opcodes/flags have been legalized.
+4. **Capability Compliance:** All integer widths $\le \text{max\_int\_bits}$, vector widths $\le \text{max\_simd\_bits}$, multi-value return arity $\le \text{max\_ret\_regs}$, and all disabled optional opcodes/flags (`has_trap_if`, `has_tailcall`, `has_hw_fp`, `has_hw_div`, `has_bitops`, `has_hw_rot`, `has_hw_bitrev`, `has_hw_fabs_fsqrt`, `has_hw_fma`, `has_hw_round_fp`, `has_hw_fmin_fmax`, `has_switch`) have been legalized.
 
 ---
 

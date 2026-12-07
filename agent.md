@@ -3,8 +3,8 @@
 This repository implements **`pirc`**, the strict C99 reference compiler, LIR interpreter/sanitizer, and self-hosting toolchain for the **Portable Intermediate Representation (PIR)**.
 
 ## 1. Source of Truth (Read Before Writing Code)
-1. **`docs/PIR.md`** — Frozen v0.3.0 specification. Never invent syntax, opcodes, or flags outside this document. If you discover a genuine spec ambiguity, document it clearly and raise it rather than guessing silently.
-2. **`IMPLEMENTATION_PLAN.md`** — Canonical architecture, data structures, pass ordering, and milestone gates (`M0` through `M9`). Follow milestones strictly in order.
+1. **`docs/PIR.md`** — Frozen v1.0.0 specification. Never invent syntax, opcodes, or flags outside this document. If you discover a genuine spec ambiguity, document it clearly and raise it rather than guessing silently.
+2. **`docs/PAL.md`** — Optional Platform Abstraction Layer (`__pir_os_*`) companion specification.
 
 ---
 
@@ -45,7 +45,7 @@ Every `.c` and `.h` file in `src/` must adhere to these rules without exception:
 
 When assigned a milestone (e.g., `M1`, `M3`, `M6`):
 
-1. **Inspect State:** Read `IMPLEMENTATION_PLAN.md` for the milestone's exact deliverables, pass ordering, and verification gate. Check existing tests and run `make test-san` to confirm a green baseline.
+1. **Inspect State:** Check existing tests and run `make test-san` to confirm a green baseline.
 2. **Write Tests Alongside Code:** Add unit tests and `.pir` fixtures for both happy paths and negative edge cases *before* considering a component complete.
 3. **Run Full Gates:**
    ```sh

@@ -124,6 +124,13 @@ typedef struct BlockCommentSpec {
     bool nested;
 } BlockCommentSpec;
 
+typedef struct StringLitSpec {
+    const char *open;
+    const char *close;
+    EscapeMode escape;
+    bool pascal_hash;
+} StringLitSpec;
+
 typedef struct LexerSpec {
     LayoutMode layout;
     const char *line_comments[8];
@@ -136,6 +143,8 @@ typedef struct LexerSpec {
     char string_quote;
     EscapeMode string_escape;
     bool string_pascal_hash;
+    StringLitSpec string_lits[8];
+    uint32_t n_string_lits;
     char char_quote;
     EscapeMode char_escape;
     const char **keywords;
@@ -170,7 +179,7 @@ typedef enum NodeKind {
     NODE_TYPE_ENUM,     /* [0]=name, [1]=items */
     NODE_ENUM_ITEM,     /* [0]=name, [1]=val */
     NODE_FIELD_DECL,    /* [0]=name, [1]=ty */
-    NODE_GLOBAL,        /* [0]=name, [1]=ty, [2]=init, [3]=is_const */
+    NODE_GLOBAL,        /* [0]=name, [1]=ty, [2]=init, [3]=is_const, [4]=linkage */
     NODE_CONST_DECL,    /* [0]=name, [1]=ty, [2]=val */
 
     /* Statements */
@@ -178,6 +187,7 @@ typedef enum NodeKind {
     NODE_LET,           /* [0]=name, [1]=ty, [2]=init */
     NODE_IF,            /* [0]=cond, [1]=then, [2]=else */
     NODE_WHILE,         /* [0]=cond, [1]=body */
+    NODE_LABELED,       /* [0]=label(str), [1]=stmt */
     NODE_SWITCH,        /* [0]=expr, [1]=arms, [2]=default */
     NODE_CASE_ARM,      /* [0]=pats, [1]=body */
     NODE_CASE_VAL,      /* [0]=expr */
@@ -188,18 +198,28 @@ typedef enum NodeKind {
     NODE_BREAK,         /* [0]=label */
     NODE_CONTINUE,      /* [0]=label */
     NODE_DEFER,         /* [0]=stmt */
+    NODE_TRY,           /* [0]=body, [1]=exn_var(str), [2]=catch_body */
+    NODE_THROW,         /* [0]=expr */
+    NODE_TRAP,
+    NODE_ASSERT,        /* [0]=cond */
     NODE_NOP,
 
     /* Expressions */
     NODE_BINOP,         /* [0]=op(tag), [1]=lhs, [2]=rhs */
     NODE_UNOP,          /* [0]=op(tag), [1]=rhs */
+    NODE_TERNARY,       /* [0]=cond, [1]=then, [2]=else */
+    NODE_BLOCK_EXPR,    /* [0]=stmts(list), [1]=result(expr) */
     NODE_CALL,          /* [0]=callee, [1]=args(list) */
+    NODE_INTRINSIC,     /* [0]=op(tag), [1]=args(list) */
     NODE_FIELD,         /* [0]=base, [1]=field(str) */
     NODE_INDEX,         /* [0]=base, [1]=idx */
+    NODE_SLICE_EXPR,    /* [0]=base, [1]=lo, [2]=hi */
     NODE_DEREF,         /* [0]=expr */
     NODE_ADDR_OF,       /* [0]=expr */
     NODE_CAST,          /* [0]=ty, [1]=expr */
+    NODE_BITCAST,       /* [0]=ty, [1]=expr */
     NODE_SIZEOF,        /* [0]=ty_or_expr */
+    NODE_ALIGNOF,       /* [0]=ty_or_expr */
     NODE_QUAL,          /* [0]=prefix, [1]=name */
     NODE_IDENT,         /* [0]=name */
     NODE_LIT_INT,       /* [0]=val */
@@ -209,6 +229,9 @@ typedef enum NodeKind {
     NODE_LIT_BOOL,      /* [0]=val */
     NODE_LIT_NULL,
     NODE_ARRAY_LIT,     /* [0]=elems(list) */
+    NODE_STRUCT_LIT,    /* [0]=ty, [1]=fields(list) */
+    NODE_FIELD_INIT,    /* [0]=name(str), [1]=val(expr) */
+    NODE_SLICE_LIT,     /* [0]=elem_ty, [1]=ptr, [2]=len */
 
     /* Type expressions */
     NODE_TY_VOID,
@@ -223,6 +246,7 @@ typedef enum NodeKind {
     NODE_TY_STRING,
     NODE_TY_NAMED,      /* [0]=name */
     NODE_TY_FUNC,       /* [0]=params, [1]=ret, [2]=cc */
+    NODE_TY_TYPEOF,     /* [0]=expr */
     NODE_TY_INFER,
 
     NODE_KIND_COUNT
@@ -317,6 +341,7 @@ typedef enum PegKind {
 
 typedef enum BuiltinTokKind {
     BTOK_IDENT = 0,
+    BTOK_WORD,              /* TOK_IDENT or TOK_TYPE_KW (useful for field/method names) */
     BTOK_INT_LIT,
     BTOK_FLOAT_LIT,
     BTOK_STRING_LIT,
@@ -331,9 +356,11 @@ typedef enum BuiltinTokKind {
 typedef struct PegExpr {
     PegKind kind;
     const char *bind_name;  /* Optional capture name ("cond", "body", ...) */
-    const char *text;       /* PEG_LIT / PEG_RULE / delimiter for PEG_SEP */
+    const char *text;       /* PEG_LIT / PEG_RULE / delimiter text for PEG_SEP */
     BuiltinTokKind btok;    /* For PEG_BUILTIN */
     bool allow_trailing_sep;/* For PEG_SEP / PEG_SEP_PLUS */
+    struct PegExpr *sep_expr; /* Generalized separator PEG expr for PEG_SEP / PEG_SEP_PLUS */
+    int32_t min_prec;       /* Optional Pratt min precedence for PEG_RULE (`expr@prec`) */
     struct PegExpr **items;
     uint32_t nitems;
     int32_t rule_id;        /* Resolved rule index (-1 if operator rule) */
@@ -353,7 +380,9 @@ typedef enum TmplKind {
     TMPL_INT,               /* Literal int */
     TMPL_FLOAT,             /* Literal float */
     TMPL_BOOL,              /* Literal bool */
-    TMPL_TAG                /* Bareword enum tag */
+    TMPL_TAG,               /* Bareword enum tag */
+    TMPL_COALESCE,          /* a ?? b (fallback if a is NULL/None) */
+    TMPL_CONCAT             /* concat(a, b, ...) -> interned NODE_STR */
 } TmplKind;
 
 typedef struct Tmpl {
@@ -439,27 +468,42 @@ typedef enum TypePatKind {
     TPAT_VAR,               /* T (binds resolved struct/type name if applicable) */
     TPAT_VOID,
     TPAT_BOOL,
-    TPAT_INT,               /* optional bits/sign */
-    TPAT_FLOAT,
+    TPAT_INT,               /* Int or Int(bits, sign) */
+    TPAT_FLOAT,             /* Float or Float(bits) */
     TPAT_PTR,               /* Ptr(inner) */
     TPAT_SLICE,             /* Slice(inner) */
     TPAT_ARRAY,             /* Array(inner) */
     TPAT_STRING,
     TPAT_STRUCT,            /* Struct or Struct(T) or Struct("Name") */
-    TPAT_UNION,
-    TPAT_ENUM
+    TPAT_UNION,             /* Union or Union(T) or Union("Name") */
+    TPAT_ENUM,              /* Enum or Enum(T) or Enum("Name") */
+    TPAT_FUNC,              /* FuncTy */
+    TPAT_NUMERIC,           /* Int | Float */
+    TPAT_AGGREGATE,         /* Struct | Union | Array | Slice */
+    TPAT_SCALAR,            /* Bool | Int | IPtr | Float | Ptr | Enum | FuncTy */
+    TPAT_NOT,               /* !TypePat */
+    TPAT_OR,                /* TypePat | TypePat */
+    TPAT_IS_TYPE,           /* is_type */
+    TPAT_IS_FUNC,           /* is_func */
+    TPAT_IS_CONST,          /* is_const */
+    TPAT_IS_VAR             /* is_var */
 } TypePatKind;
 
 typedef struct TypePat {
     TypePatKind kind;
     const char *bind_name;  /* Variable name to bind (e.g., T in Struct(T)) */
     const char *exact_name; /* Exact name match (e.g., Struct("Foo")) */
-    struct TypePat *inner;
+    int32_t match_bits;     /* 0 = any; 8/16/32/64 for Int/Float */
+    int8_t match_sign;      /* 0 = any; 1 = Signed; -1 = Unsigned */
+    struct TypePat *inner;  /* For Ptr/Slice/Array/Not */
+    struct TypePat *lhs;    /* For Or */
+    struct TypePat *rhs;    /* For Or */
 } TypePat;
 
 typedef struct TypeGuard {
     const char *var_name;   /* Pattern capture variable e in `when e : TypePat` */
     TypePat *tpat;
+    struct TypeGuard *next; /* Optional `and ...` chained guard */
 } TypeGuard;
 
 typedef struct RewriteRule {

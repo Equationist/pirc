@@ -52,7 +52,7 @@ static uint32_t ptr_bytes_for_target(const char *triple) {
 
 static void print_usage(FILE *out) {
     fprintf(out,
-            "Usage: pirboot <spec.pml> <source> [options]\n"
+            "Usage: pirboot <spec.pml> <source> [<source2> ...] [options]\n"
             "Options:\n"
             "  -o <file>           Write PIR v1.0.0 HIR output to <file> (default: stdout)\n"
             "  --target=<triple>   Emit PIR target triple (e.g. aarch64-apple-darwin)\n"
@@ -64,7 +64,8 @@ static void print_usage(FILE *out) {
 
 int main(int argc, char **argv) {
     const char *pml_path = NULL;
-    const char *src_path = NULL;
+    const char *src_paths[128];
+    uint32_t n_src_paths = 0;
     const char *out_path = NULL;
     const char *target_triple = NULL;
     bool dump_tokens = false;
@@ -90,15 +91,15 @@ int main(int argc, char **argv) {
             return 1;
         } else if (!pml_path) {
             pml_path = argv[i];
-        } else if (!src_path) {
-            src_path = argv[i];
+        } else if (n_src_paths < 128) {
+            src_paths[n_src_paths++] = argv[i];
         } else {
-            fprintf(stderr, "pirboot: unexpected argument '%s'\n", argv[i]);
+            fprintf(stderr, "pirboot: too many source files (>128)\n");
             return 1;
         }
     }
 
-    if (!pml_path || !src_path) {
+    if (!pml_path || n_src_paths == 0) {
         print_usage(stderr);
         return 1;
     }
@@ -109,46 +110,120 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char *src = read_entire_file(src_path, stderr);
-    if (!src) {
-        pml_spec_destroy(&spec);
-        return 1;
-    }
-
-    TokenStream ts;
-    memset(&ts, 0, sizeof(ts));
-    if (!boot_lex_source(&spec, src, src_path, &ts, stderr)) {
-        free(src);
-        pml_spec_destroy(&spec);
-        return 1;
-    }
-    free(src);
-
-    if (dump_tokens) {
-        for (uint32_t i = 0; i < ts.ntoks; i++) {
-            const Token *t = &ts.toks[i];
-            printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
+    Node *ast = NULL;
+    if (n_src_paths == 1) {
+        char *src = read_entire_file(src_paths[0], stderr);
+        if (!src) {
+            pml_spec_destroy(&spec);
+            return 1;
         }
-        pml_spec_destroy(&spec);
-        return 0;
-    }
 
-    Node *ast = boot_parse_source(&spec, &ts, src_path, stderr);
-    if (!ast) {
-        pml_spec_destroy(&spec);
-        return 1;
-    }
+        TokenStream ts;
+        memset(&ts, 0, sizeof(ts));
+        if (!boot_lex_source(&spec, src, src_paths[0], &ts, stderr)) {
+            free(src);
+            pml_spec_destroy(&spec);
+            return 1;
+        }
+        free(src);
 
-    if (dump_ast) {
-        node_dump(ast, stdout, 0);
-        pml_spec_destroy(&spec);
-        return 0;
-    }
+        if (dump_tokens) {
+            for (uint32_t i = 0; i < ts.ntoks; i++) {
+                const Token *t = &ts.toks[i];
+                printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
+            }
+            pml_spec_destroy(&spec);
+            return 0;
+        }
 
-    /* Phase 1: Pure structural rewrites (fixed point) */
-    if (!boot_rewrite_structural(&spec, &ast, stderr)) {
-        pml_spec_destroy(&spec);
-        return 1;
+        ast = boot_parse_source(&spec, &ts, src_paths[0], stderr);
+        if (!ast) {
+            pml_spec_destroy(&spec);
+            return 1;
+        }
+
+        if (dump_ast) {
+            node_dump(ast, stdout, 0);
+            pml_spec_destroy(&spec);
+            return 0;
+        }
+
+        /* Phase 1: Pure structural rewrites (fixed point) */
+        if (!boot_rewrite_structural(&spec, &ast, stderr)) {
+            pml_spec_destroy(&spec);
+            return 1;
+        }
+    } else {
+        /* Multi-file compilation: parse + structural rewrite each unit, then merge Modules */
+        Node **all_decls = NULL;
+        uint32_t total_decls = 0;
+        uint32_t cap_decls = 0;
+
+        for (uint32_t fi = 0; fi < n_src_paths; fi++) {
+            char *src = read_entire_file(src_paths[fi], stderr);
+            if (!src) {
+                free(all_decls);
+                pml_spec_destroy(&spec);
+                return 1;
+            }
+            TokenStream ts;
+            memset(&ts, 0, sizeof(ts));
+            if (!boot_lex_source(&spec, src, src_paths[fi], &ts, stderr)) {
+                free(src);
+                free(all_decls);
+                pml_spec_destroy(&spec);
+                return 1;
+            }
+            free(src);
+
+            if (dump_tokens) {
+                printf("=== %s ===\n", src_paths[fi]);
+                for (uint32_t i = 0; i < ts.ntoks; i++) {
+                    const Token *t = &ts.toks[i];
+                    printf("%u:%u kind=%d text='%s'\n", t->line, t->col, (int)t->kind, t->text ? t->text : "");
+                }
+                continue;
+            }
+
+            Node *unit = boot_parse_source(&spec, &ts, src_paths[fi], stderr);
+            if (!unit) {
+                free(all_decls);
+                pml_spec_destroy(&spec);
+                return 1;
+            }
+            if (dump_ast) {
+                printf("=== %s ===\n", src_paths[fi]);
+                node_dump(unit, stdout, 0);
+                continue;
+            }
+            if (!boot_rewrite_structural(&spec, &unit, stderr)) {
+                free(all_decls);
+                pml_spec_destroy(&spec);
+                return 1;
+            }
+            if (unit->kind == NODE_MODULE && unit->nkids > 0 && unit->kids[0] &&
+                unit->kids[0]->kind == NODE_LIST) {
+                Node *dl = unit->kids[0];
+                if (total_decls + dl->nkids > cap_decls) {
+                    cap_decls = (total_decls + dl->nkids) * 2 + 16;
+                    all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
+                    if (!all_decls) abort();
+                }
+                for (uint32_t k = 0; k < dl->nkids; k++) {
+                    all_decls[total_decls++] = dl->kids[k];
+                }
+            }
+        }
+        if (dump_tokens || dump_ast) {
+            free(all_decls);
+            pml_spec_destroy(&spec);
+            return 0;
+        }
+        Node *merged_list = node_new(&spec.arena, NODE_LIST, total_decls);
+        if (total_decls > 0) memcpy(merged_list->kids, all_decls, sizeof(Node *) * total_decls);
+        free(all_decls);
+        ast = node_new(&spec.arena, NODE_MODULE, 1);
+        ast->kids[0] = merged_list;
     }
 
     /* Collect top-level declarations for type resolution & type-aware rewrites */

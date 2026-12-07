@@ -1,0 +1,45 @@
+-- Included PML fragment: types & operators (tests `include`, `expr@prec`, `word`, `??`).
+
+types
+  | "void" -> Void
+  | "bool" -> Bool
+  | "u8"   -> Int(8, Unsigned)
+  | "i32"  -> Int(32, Signed)
+  | "u32"  -> Int(32, Unsigned)
+  | "i64"  -> Int(64, Signed)
+  | "f32"  -> Float(32)
+  | "f64"  -> Float(64)
+  | "str"  -> String
+  | "ptr"  -> Ptr(Void)
+
+operators expr
+  | 12 postfix : "." meth:word "(" args:(expr sep "," trailing) ")" -> @MethodCall(lhs, meth, args)
+               | "(" args:(expr sep "," trailing) ")"               -> Call(lhs, args)
+               | "." field:word                                     -> Field(lhs, field)
+               | "[" lo:expr? ".." hi:expr? "]"                     -> SliceExpr(lhs, lo ?? None, hi ?? None)
+               | "[" idx:expr "]"                                   -> Index(lhs, idx)
+               | ".*"                                               -> Deref(lhs)
+               | "as" t:ty                                          -> Cast(t, lhs)
+  | 11 prefix  : "-"  -> UnOp(Neg, rhs)
+               | "!"  -> UnOp(LogNot, rhs)
+               | "~"  -> UnOp(BitNot, rhs)
+               | "&"  -> AddrOf(rhs)
+               | "++" -> @PreInc(rhs)
+  | 10 left    : "*"   -> BinOp(Mul, lhs, rhs)
+               | "/"   -> BinOp(Div, lhs, rhs)
+               | "%"   -> BinOp(Rem, lhs, rhs)
+               | "+%"  -> BinOp(AddWrap, lhs, rhs)
+               | "<<"  -> BinOp(Shl, lhs, rhs)
+               | ">>>" -> BinOp(ShrU, lhs, rhs)
+               | ">>"  -> BinOp(Shr, lhs, rhs)
+  |  9 left    : "+"   -> BinOp(Add, lhs, rhs)
+               | "-"   -> BinOp(Sub, lhs, rhs)
+  |  8 non     : "=="  -> BinOp(Eq, lhs, rhs)
+               | "!="  -> BinOp(Ne, lhs, rhs)
+               | "<="  -> BinOp(Le, lhs, rhs)
+               | "<"   -> BinOp(Lt, lhs, rhs)
+               | ">="  -> BinOp(Ge, lhs, rhs)
+               | ">"   -> BinOp(Gt, lhs, rhs)
+  |  7 left    : "&&"  -> BinOp(LogAnd, lhs, rhs)
+  |  6 left    : "||"  -> BinOp(LogOr, lhs, rhs)
+  |  2 right   : "?" t:expr ":" -> Ternary(lhs, t, rhs)

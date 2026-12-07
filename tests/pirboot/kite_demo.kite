@@ -1,0 +1,101 @@
+/* Nested /* block */ comment in Kite */
+// Line comment
+
+enum Color {
+    Red = 1,
+    Green,
+    Blue,
+}
+
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+const SCALE = 2;
+var visits: i32 = 0;
+
+extern fn strlen(s: str) -> i64;
+
+fn Vec2.dot(other: Vec2) -> f64 {
+    return self.x * other.x + self.y * other.y;
+}
+
+fn Vec2.scale(factor: f64) {
+    self.x *= factor;
+    self.y *= factor;
+}
+
+fn apply(f: fn(i32, i32) -> i32, a: i32, b: i32) -> i32 {
+    return f(a, b);
+}
+
+fn add_i32(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn swap(ref a: i32, ref b: i32) {
+    let t = a;
+    a = b;
+    b = t;
+}
+
+fn classify(n: i32) -> str {
+    match n {
+        0 => return "zero";
+        1, 2 => return "small";
+        3..9 => return "medium";
+        _ => return "large";
+    }
+    return "unreachable";
+}
+
+fn sum_slice(xs: []i32) -> i32 {
+    let acc: i32 = 0;
+    for i in 0..len(xs) {
+        acc += xs[i];
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    defer println("done");
+
+    let a = Vec2 { x: 3.0, y: 4.0 };
+    let b = Vec2 { x: 1.0, y: 2.0 };
+    println("dot=", a.dot(b));
+
+    let pa: *Vec2 = &a;
+    pa.scale(SCALE as f64);
+    println("scaled=", a.x, ",", a.y);
+
+    let arr: [5]i32 = [10, 20, 30, 40, 50];
+    let mid = arr[1..4];
+    println("slice_sum=", sum_slice(mid), " len=", len(mid));
+
+    let total: i32 = 0;
+    outer: while visits < 5 {
+        visits += 1;
+        let j: i32 = 0;
+        while j < 5 {
+            j += 1;
+            if visits == 3 && j == 2 {
+                break outer;
+            }
+            total += 1;
+        }
+    }
+    println("labeled=", total, " visits=", visits);
+
+    let x: i32 = 7;
+    let y: i32 = 9;
+    swap(x, y);
+    let cb: fn(i32, i32) -> i32 = add_i32;
+    println("swap=", x, ",", y, " cb=", apply(cb, x, y));
+
+    let tag = (Blue as i32) > 2 ? classify(5) : classify(0);
+    let raw = `raw\nlit`;
+    println("match=", tag, " rawlen=", strlen(raw), " oct=", 0o77);
+    assert(sizeof(Vec2) == 16 && alignof(Vec2) == 8);
+    return 0;
+}

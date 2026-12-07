@@ -222,13 +222,14 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_TYPE_ENUM,      "TypeEnum",   2, {"name", "items"} },
     { NODE_ENUM_ITEM,      "EnumItem",   2, {"name", "val"} },
     { NODE_FIELD_DECL,     "FieldDecl",  2, {"name", "ty"} },
-    { NODE_GLOBAL,         "Global",     4, {"name", "ty", "init", "is_const"} },
+    { NODE_GLOBAL,         "Global",     5, {"name", "ty", "init", "is_const", "linkage"} },
     { NODE_CONST_DECL,     "ConstDecl",  3, {"name", "ty", "val"} },
 
     { NODE_BLOCK,          "Block",      1, {"stmts"} },
     { NODE_LET,            "Let",        3, {"name", "ty", "init"} },
     { NODE_IF,             "If",         3, {"cond", "then", "else"} },
     { NODE_WHILE,          "While",      2, {"cond", "body"} },
+    { NODE_LABELED,        "Labeled",    2, {"label", "stmt"} },
     { NODE_SWITCH,         "Switch",     3, {"expr", "arms", "default"} },
     { NODE_CASE_ARM,       "CaseArm",    2, {"pats", "body"} },
     { NODE_CASE_VAL,       "CaseVal",    1, {"expr"} },
@@ -239,17 +240,27 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_BREAK,          "Break",      1, {"label"} },
     { NODE_CONTINUE,       "Continue",   1, {"label"} },
     { NODE_DEFER,          "Defer",      1, {"stmt"} },
+    { NODE_TRY,            "Try",        3, {"body", "exn", "catch"} },
+    { NODE_THROW,          "Throw",      1, {"expr"} },
+    { NODE_TRAP,           "Trap",       0, {NULL} },
+    { NODE_ASSERT,         "Assert",     1, {"cond"} },
     { NODE_NOP,            "Nop",        0, {NULL} },
 
     { NODE_BINOP,          "BinOp",      3, {"op", "lhs", "rhs"} },
     { NODE_UNOP,           "UnOp",       2, {"op", "rhs"} },
+    { NODE_TERNARY,        "Ternary",    3, {"cond", "then", "else"} },
+    { NODE_BLOCK_EXPR,     "BlockExpr",  2, {"stmts", "result"} },
     { NODE_CALL,           "Call",       2, {"callee", "args"} },
+    { NODE_INTRINSIC,      "Intrinsic",  2, {"op", "args"} },
     { NODE_FIELD,          "Field",      2, {"base", "field"} },
     { NODE_INDEX,          "Index",      2, {"base", "idx"} },
+    { NODE_SLICE_EXPR,     "SliceExpr",  3, {"base", "lo", "hi"} },
     { NODE_DEREF,          "Deref",      1, {"expr"} },
     { NODE_ADDR_OF,        "AddrOf",     1, {"expr"} },
     { NODE_CAST,           "Cast",       2, {"ty", "expr"} },
+    { NODE_BITCAST,        "BitCast",    2, {"ty", "expr"} },
     { NODE_SIZEOF,         "SizeOf",     1, {"arg"} },
+    { NODE_ALIGNOF,        "AlignOf",    1, {"arg"} },
     { NODE_QUAL,           "Qual",       2, {"prefix", "name"} },
     { NODE_IDENT,          "Ident",      1, {"name"} },
     { NODE_LIT_INT,        "LitInt",     1, {"val"} },
@@ -259,6 +270,9 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_LIT_BOOL,       "LitBool",    1, {"val"} },
     { NODE_LIT_NULL,       "LitNull",    0, {NULL} },
     { NODE_ARRAY_LIT,      "ArrayLit",   1, {"elems"} },
+    { NODE_STRUCT_LIT,     "StructLit",  2, {"ty", "fields"} },
+    { NODE_FIELD_INIT,     "FieldInit",  2, {"name", "val"} },
+    { NODE_SLICE_LIT,      "SliceLit",   3, {"elem", "ptr", "len"} },
 
     { NODE_TY_VOID,        "Void",       0, {NULL} },
     { NODE_TY_BOOL,        "Bool",       0, {NULL} },
@@ -272,6 +286,7 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_TY_STRING,      "String",     0, {NULL} },
     { NODE_TY_NAMED,       "Named",      1, {"name"} },
     { NODE_TY_FUNC,        "FuncTy",     3, {"params", "ret", "cc"} },
+    { NODE_TY_TYPEOF,      "TypeOf",     1, {"expr"} },
     { NODE_TY_INFER,       "Infer",      0, {NULL} }
 };
 
@@ -377,6 +392,7 @@ typedef enum PmlTokKind {
     PT_EOF = 0,
     PT_IDENT,
     PT_AT_IDENT,    /* @SugarName */
+    PT_AT_INT,      /* @prec (for expr@prec Pratt calls) */
     PT_DOLLAR_IDENT,/* $gensym */
     PT_STR,         /* "..." */
     PT_CHAR,        /* '\'' */
@@ -393,6 +409,7 @@ typedef enum PmlTokKind {
     PT_RPAREN,      /* ) */
     PT_LBRACK,      /* [ */
     PT_RBRACK,      /* ] */
+    PT_QMARKQMARK,  /* ?? */
     PT_QMARK,       /* ? */
     PT_STAR,        /* * */
     PT_PLUS,        /* + */
@@ -502,6 +519,11 @@ static bool pml_lex_all(PmlParser *p) {
             tok.kind = PT_LBRACK; tok.text = intern_s(&p->spec->intern, "["); i++; col++;
         } else if (c == ']') {
             tok.kind = PT_RBRACK; tok.text = intern_s(&p->spec->intern, "]"); i++; col++;
+        } else if (c == '?' && s[i + 1] == '?') {
+            tok.kind = PT_QMARKQMARK;
+            tok.text = intern_s(&p->spec->intern, "??");
+            i += 2;
+            col += 2;
         } else if (c == '?') {
             tok.kind = PT_QMARK; tok.text = intern_s(&p->spec->intern, "?"); i++; col++;
         } else if (c == '*') {
@@ -600,6 +622,14 @@ static bool pml_lex_all(PmlParser *p) {
             while (isalnum((unsigned char)s[i]) || s[i] == '_') { i++; col++; }
             tok.kind = PT_AT_IDENT;
             tok.text = intern_n(&p->spec->intern, s + start, i - start);
+        } else if (c == '@' && isdigit((unsigned char)s[i + 1])) {
+            i++; col++;
+            size_t start = i;
+            while (isdigit((unsigned char)s[i])) { i++; col++; }
+            char *tmp = boot_arena_strndup(&p->spec->arena, s + start, i - start);
+            tok.kind = PT_AT_INT;
+            tok.ival = strtoll(tmp, NULL, 10);
+            tok.text = intern_s(&p->spec->intern, tmp);
         } else if (c == '$' && (isalpha((unsigned char)s[i + 1]) || s[i + 1] == '_')) {
             i++; col++;
             size_t start = i;
@@ -681,6 +711,7 @@ static bool is_section_start(const PmlParser *p) {
     const PmlTok *t = peek(p, 0);
     if (t->kind != PT_IDENT) return false;
     if (strcmp(t->text, "language") == 0 ||
+        strcmp(t->text, "include") == 0 ||
         strcmp(t->text, "policy") == 0 ||
         strcmp(t->text, "lexer") == 0 ||
         strcmp(t->text, "types") == 0 ||
@@ -801,14 +832,21 @@ static Tmpl *parse_tmpl_ctor_args(PmlParser *p, NodeKind nk, const char *sugar_t
     return t;
 }
 
-static Tmpl *parse_tmpl(PmlParser *p) {
+static Tmpl *parse_tmpl_atom(PmlParser *p) {
     const PmlTok *tok = peek(p, 0);
+    if (tok->kind == PT_LPAREN) {
+        advance(p);
+        Tmpl *inner = parse_tmpl(p);
+        if (!inner) return NULL;
+        if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+        return inner;
+    }
     if (tok->kind == PT_LBRACK) {
         advance(p);
-        Tmpl *items[128];
+        Tmpl *items[256];
         uint32_t n = 0;
         while (peek(p, 0)->kind != PT_RBRACK && peek(p, 0)->kind != PT_EOF && !p->failed) {
-            if (n >= 128) {
+            if (n >= 256) {
                 pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "template list too long");
                 return NULL;
             }
@@ -887,6 +925,30 @@ static Tmpl *parse_tmpl(PmlParser *p) {
             t->ival = 0;
             return t;
         }
+        if (strcmp(tok->text, "concat") == 0 && peek(p, 0)->kind == PT_LPAREN) {
+            advance(p); /* '(' */
+            Tmpl *args[32];
+            uint32_t nargs = 0;
+            while (peek(p, 0)->kind != PT_RPAREN && peek(p, 0)->kind != PT_EOF && !p->failed) {
+                if (nargs >= 32) {
+                    pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "too many concat arguments");
+                    return NULL;
+                }
+                Tmpl *arg = parse_tmpl(p);
+                if (!arg) return NULL;
+                args[nargs++] = arg;
+                if (peek(p, 0)->kind == PT_COMMA) advance(p);
+                else break;
+            }
+            if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+            Tmpl *ct = tmpl_new(&p->spec->arena, TMPL_CONCAT);
+            ct->nkids = nargs;
+            if (nargs > 0) {
+                ct->kids = (Tmpl **)boot_arena_alloc(&p->spec->arena, sizeof(Tmpl *) * nargs, _Alignof(Tmpl *));
+                memcpy(ct->kids, args, sizeof(Tmpl *) * nargs);
+            }
+            return ct;
+        }
         NodeKind nk;
         if (node_kind_from_name(tok->text, &nk)) {
             return parse_tmpl_ctor_args(p, nk, NULL);
@@ -907,6 +969,23 @@ static Tmpl *parse_tmpl(PmlParser *p) {
     return NULL;
 }
 
+static Tmpl *parse_tmpl(PmlParser *p) {
+    Tmpl *lhs = parse_tmpl_atom(p);
+    if (!lhs) return NULL;
+    while (peek(p, 0)->kind == PT_QMARKQMARK && !p->failed) {
+        advance(p);
+        Tmpl *rhs = parse_tmpl_atom(p);
+        if (!rhs) return NULL;
+        Tmpl *c = tmpl_new(&p->spec->arena, TMPL_COALESCE);
+        c->nkids = 2;
+        c->kids = (Tmpl **)boot_arena_alloc(&p->spec->arena, sizeof(Tmpl *) * 2, _Alignof(Tmpl *));
+        c->kids[0] = lhs;
+        c->kids[1] = rhs;
+        lhs = c;
+    }
+    return lhs;
+}
+
 /* ========================================================================= */
 /* PEG Expression Parser                                                     */
 /* ========================================================================= */
@@ -922,6 +1001,7 @@ static PegExpr *parse_peg_choice(PmlParser *p, bool in_parens);
 
 static bool is_builtin_rule(const char *name, BuiltinTokKind *out) {
     if (strcmp(name, "ident") == 0) { *out = BTOK_IDENT; return true; }
+    if (strcmp(name, "word") == 0) { *out = BTOK_WORD; return true; }
     if (strcmp(name, "int_lit") == 0) { *out = BTOK_INT_LIT; return true; }
     if (strcmp(name, "float_lit") == 0) { *out = BTOK_FLOAT_LIT; return true; }
     if (strcmp(name, "string_lit") == 0) { *out = BTOK_STRING_LIT; return true; }
@@ -972,12 +1052,15 @@ static PegExpr *parse_peg_atom(PmlParser *p) {
         } else {
             base = peg_new(&p->spec->arena, PEG_RULE);
             base->text = tok->text;
+            if (peek(p, 0)->kind == PT_AT_INT) {
+                base->min_prec = (int32_t)advance(p)->ival;
+            }
         }
     } else if (tok->kind == PT_LPAREN) {
         advance(p);
         PegExpr *inner = parse_peg_choice(p, true);
         if (!inner) return NULL;
-        /* Check for (inner sep "," [trailing]) or (inner sep+ "," [trailing]) */
+        /* Check for (inner sep <delim> [trailing]) or (inner sep+ <delim> [trailing]) */
         if (is_ident(peek(p, 0), "sep") || is_ident(peek(p, 0), "sep_plus")) {
             bool plus = is_ident(peek(p, 0), "sep_plus");
             advance(p);
@@ -986,12 +1069,18 @@ static PegExpr *parse_peg_atom(PmlParser *p) {
                 advance(p);
             }
             const PmlTok *dt = peek(p, 0);
-            if (dt->kind != PT_STR) {
-                pml_error(p, dt->line, dt->col, "expected separator string after 'sep'");
-                return NULL;
+            PegExpr *sep_e = NULL;
+            const char *sep_txt = NULL;
+            if (dt->kind == PT_STR) {
+                advance(p);
+                register_symbol(p, dt->text);
+                sep_txt = dt->text;
+                sep_e = peg_new(&p->spec->arena, PEG_LIT);
+                sep_e->text = dt->text;
+            } else {
+                sep_e = parse_peg_atom(p);
+                if (!sep_e) return NULL;
             }
-            advance(p);
-            register_symbol(p, dt->text);
             bool trail = false;
             if (is_ident(peek(p, 0), "trailing")) {
                 trail = true;
@@ -999,7 +1088,8 @@ static PegExpr *parse_peg_atom(PmlParser *p) {
             }
             if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
             base = peg_new(&p->spec->arena, plus ? PEG_SEP_PLUS : PEG_SEP);
-            base->text = dt->text;
+            base->text = sep_txt;
+            base->sep_expr = sep_e;
             base->allow_trailing_sep = trail;
             base->nitems = 1;
             base->items = (PegExpr **)boot_arena_alloc(&p->spec->arena, sizeof(PegExpr *), _Alignof(PegExpr *));
@@ -1257,8 +1347,26 @@ static Pat *parse_pat(PmlParser *p) {
     return NULL;
 }
 
-static TypePat *parse_type_pat(PmlParser *p) {
+static TypePat *parse_type_pat(PmlParser *p);
+
+static TypePat *parse_type_pat_atom(PmlParser *p) {
     const PmlTok *tok = peek(p, 0);
+    if (tok->kind == PT_BANG) {
+        advance(p);
+        TypePat *sub = parse_type_pat_atom(p);
+        if (!sub) return NULL;
+        TypePat *tp = (TypePat *)boot_arena_alloc(&p->spec->arena, sizeof(TypePat), _Alignof(TypePat));
+        tp->kind = TPAT_NOT;
+        tp->inner = sub;
+        return tp;
+    }
+    if (tok->kind == PT_LPAREN) {
+        advance(p);
+        TypePat *sub = parse_type_pat(p);
+        if (!sub) return NULL;
+        if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+        return sub;
+    }
     if (tok->kind != PT_IDENT) {
         pml_error(p, tok->line, tok->col, "expected type pattern");
         return NULL;
@@ -1273,10 +1381,53 @@ static TypePat *parse_type_pat(PmlParser *p) {
         tp->kind = TPAT_BOOL;
     } else if (strcmp(tok->text, "Int") == 0) {
         tp->kind = TPAT_INT;
+        if (peek(p, 0)->kind == PT_LPAREN) {
+            advance(p);
+            const PmlTok *b = peek(p, 0);
+            if (b->kind == PT_INT) {
+                tp->match_bits = (int32_t)advance(p)->ival;
+            } else if (is_ident(b, "_")) {
+                advance(p);
+            }
+            if (peek(p, 0)->kind == PT_COMMA) {
+                advance(p);
+                const PmlTok *sg = peek(p, 0);
+                if (is_ident(sg, "Signed")) { tp->match_sign = 1; advance(p); }
+                else if (is_ident(sg, "Unsigned")) { tp->match_sign = -1; advance(p); }
+                else if (is_ident(sg, "_")) { advance(p); }
+            }
+            if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+        }
     } else if (strcmp(tok->text, "Float") == 0) {
         tp->kind = TPAT_FLOAT;
+        if (peek(p, 0)->kind == PT_LPAREN) {
+            advance(p);
+            const PmlTok *b = peek(p, 0);
+            if (b->kind == PT_INT) {
+                tp->match_bits = (int32_t)advance(p)->ival;
+            } else if (is_ident(b, "_")) {
+                advance(p);
+            }
+            if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
+        }
     } else if (strcmp(tok->text, "String") == 0) {
         tp->kind = TPAT_STRING;
+    } else if (strcmp(tok->text, "FuncTy") == 0) {
+        tp->kind = TPAT_FUNC;
+    } else if (strcmp(tok->text, "Numeric") == 0) {
+        tp->kind = TPAT_NUMERIC;
+    } else if (strcmp(tok->text, "Aggregate") == 0) {
+        tp->kind = TPAT_AGGREGATE;
+    } else if (strcmp(tok->text, "Scalar") == 0) {
+        tp->kind = TPAT_SCALAR;
+    } else if (strcmp(tok->text, "is_type") == 0) {
+        tp->kind = TPAT_IS_TYPE;
+    } else if (strcmp(tok->text, "is_func") == 0) {
+        tp->kind = TPAT_IS_FUNC;
+    } else if (strcmp(tok->text, "is_const") == 0) {
+        tp->kind = TPAT_IS_CONST;
+    } else if (strcmp(tok->text, "is_var") == 0) {
+        tp->kind = TPAT_IS_VAR;
     } else if (strcmp(tok->text, "Ptr") == 0) {
         tp->kind = TPAT_PTR;
         if (peek(p, 0)->kind == PT_LPAREN) {
@@ -1298,8 +1449,10 @@ static TypePat *parse_type_pat(PmlParser *p) {
             tp->inner = parse_type_pat(p);
             if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
         }
-    } else if (strcmp(tok->text, "Struct") == 0) {
-        tp->kind = TPAT_STRUCT;
+    } else if (strcmp(tok->text, "Struct") == 0 || strcmp(tok->text, "Union") == 0 ||
+               strcmp(tok->text, "Enum") == 0) {
+        tp->kind = (strcmp(tok->text, "Struct") == 0) ? TPAT_STRUCT :
+                   (strcmp(tok->text, "Union") == 0) ? TPAT_UNION : TPAT_ENUM;
         if (peek(p, 0)->kind == PT_LPAREN) {
             advance(p);
             const PmlTok *arg = peek(p, 0);
@@ -1311,24 +1464,27 @@ static TypePat *parse_type_pat(PmlParser *p) {
             }
             if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
         }
-    } else if (strcmp(tok->text, "Union") == 0) {
-        tp->kind = TPAT_UNION;
-        if (peek(p, 0)->kind == PT_LPAREN) {
-            advance(p);
-            if (peek(p, 0)->kind == PT_IDENT && strcmp(peek(p, 0)->text, "_") != 0) {
-                tp->bind_name = advance(p)->text;
-            } else if (peek(p, 0)->kind == PT_IDENT) {
-                advance(p);
-            }
-            if (!expect_tok(p, PT_RPAREN, "')'")) return NULL;
-        }
-    } else if (strcmp(tok->text, "Enum") == 0) {
-        tp->kind = TPAT_ENUM;
     } else {
         tp->kind = TPAT_VAR;
         tp->bind_name = tok->text;
     }
     return tp;
+}
+
+static TypePat *parse_type_pat(PmlParser *p) {
+    TypePat *lhs = parse_type_pat_atom(p);
+    if (!lhs) return NULL;
+    while (peek(p, 0)->kind == PT_PIPE && !p->failed) {
+        advance(p);
+        TypePat *rhs = parse_type_pat_atom(p);
+        if (!rhs) return NULL;
+        TypePat *orp = (TypePat *)boot_arena_alloc(&p->spec->arena, sizeof(TypePat), _Alignof(TypePat));
+        orp->kind = TPAT_OR;
+        orp->lhs = lhs;
+        orp->rhs = rhs;
+        lhs = orp;
+    }
+    return lhs;
 }
 
 /* ========================================================================= */
@@ -1380,12 +1536,14 @@ static bool parse_policy_section(PmlParser *p) {
 
 static bool parse_lexer_section(PmlParser *p) {
     LexerSpec *lx = &p->spec->lexer;
-    const char *kws[512];
+    uint32_t kw_cap = 128;
+    const char **kws = (const char **)malloc(sizeof(const char *) * kw_cap);
+    if (!kws) abort();
     uint32_t nkws = 0;
 
     while (peek(p, 0)->kind == PT_IDENT && !is_section_start(p) && !p->failed) {
         const PmlTok *key = advance(p);
-        if (!expect_tok(p, PT_EQ, "'='")) return false;
+        if (!expect_tok(p, PT_EQ, "'='")) { free(kws); return false; }
         if (strcmp(key->text, "layout") == 0) {
             const PmlTok *v = advance(p);
             lx->layout = is_ident(v, "Indented") ? LAYOUT_INDENTED : LAYOUT_FREE;
@@ -1393,12 +1551,13 @@ static bool parse_lexer_section(PmlParser *p) {
             const PmlTok *v = advance(p);
             if (v->kind != PT_STR) {
                 pml_error(p, v->line, v->col, "expected string for line_comment");
+                free(kws);
                 return false;
             }
             if (lx->n_line_comments < 8) lx->line_comments[lx->n_line_comments++] = v->text;
         } else if (strcmp(key->text, "block_comment") == 0) {
             const PmlTok *op = advance(p);
-            if (!expect_tok(p, PT_DOTDOT, "'..'")) return false;
+            if (!expect_tok(p, PT_DOTDOT, "'..'")) { free(kws); return false; }
             const PmlTok *cl = advance(p);
             bool nested = false;
             if (is_ident(peek(p, 0), "nested")) {
@@ -1424,15 +1583,37 @@ static bool parse_lexer_section(PmlParser *p) {
             const PmlTok *q1 = advance(p);
             const PmlTok *esc = advance(p);
             const PmlTok *q2 = advance(p);
-            (void)q2;
-            lx->string_quote = (char)(q1->kind == PT_CHAR ? q1->ival : (unsigned char)q1->text[0]);
+            char qch = (char)(q1->kind == PT_CHAR ? q1->ival : (unsigned char)q1->text[0]);
+            EscapeMode em = ESC_C;
+            bool phash = false;
             if (is_ident(esc, "escape_pascal")) {
-                lx->string_escape = ESC_PASCAL;
-                lx->string_pascal_hash = true;
+                em = ESC_PASCAL;
+                phash = true;
             } else if (is_ident(esc, "escape_raw")) {
-                lx->string_escape = ESC_RAW;
-            } else {
-                lx->string_escape = ESC_C;
+                em = ESC_RAW;
+            }
+            if (lx->n_string_lits == 0) {
+                lx->string_quote = qch;
+                lx->string_escape = em;
+                lx->string_pascal_hash = phash;
+            }
+            if (lx->n_string_lits < 8) {
+                StringLitSpec *sl = &lx->string_lits[lx->n_string_lits++];
+                sl->open = q1->text;
+                sl->close = q2->text;
+                sl->escape = em;
+                sl->pascal_hash = phash;
+            }
+        } else if (strcmp(key->text, "raw_string_lit") == 0) {
+            const PmlTok *op = advance(p);
+            if (!expect_tok(p, PT_DOTDOT, "'..'")) { free(kws); return false; }
+            const PmlTok *cl = advance(p);
+            if (lx->n_string_lits < 8) {
+                StringLitSpec *sl = &lx->string_lits[lx->n_string_lits++];
+                sl->open = op->text;
+                sl->close = cl->text;
+                sl->escape = ESC_RAW;
+                sl->pascal_hash = false;
             }
         } else if (strcmp(key->text, "char_lit") == 0) {
             const PmlTok *q1 = advance(p);
@@ -1448,49 +1629,71 @@ static bool parse_lexer_section(PmlParser *p) {
                 if (!p->spec->policy.case_sensitive) {
                     kw = intern_lower_n(&p->spec->intern, kw, strlen(kw));
                 }
-                if (nkws < 512) kws[nkws++] = kw;
+                if (nkws >= kw_cap) {
+                    kw_cap *= 2;
+                    kws = (const char **)realloc(kws, sizeof(const char *) * kw_cap);
+                    if (!kws) abort();
+                }
+                kws[nkws++] = kw;
             }
         } else {
             pml_error(p, key->line, key->col, "unknown lexer key '%s'", key->text);
+            free(kws);
             return false;
         }
     }
 
     if (nkws > 0) {
-        lx->keywords = (const char **)boot_arena_alloc(&p->spec->arena, sizeof(const char *) * nkws, _Alignof(const char *));
-        memcpy(lx->keywords, kws, sizeof(const char *) * nkws);
-        lx->n_keywords = nkws;
+        uint32_t old_n = lx->n_keywords;
+        const char **nkw = (const char **)boot_arena_alloc(
+            &p->spec->arena, sizeof(const char *) * (old_n + nkws), _Alignof(const char *));
+        if (old_n > 0) memcpy(nkw, lx->keywords, sizeof(const char *) * old_n);
+        memcpy(nkw + old_n, kws, sizeof(const char *) * nkws);
+        lx->keywords = nkw;
+        lx->n_keywords = old_n + nkws;
     }
+    free(kws);
     return !p->failed;
 }
 
 static bool parse_types_section(PmlParser *p) {
-    TypeMapEntry entries[128];
+    uint32_t cap = 64;
+    TypeMapEntry *entries = (TypeMapEntry *)malloc(sizeof(TypeMapEntry) * cap);
+    if (!entries) abort();
     uint32_t n = 0;
     while (peek(p, 0)->kind == PT_PIPE && !p->failed) {
         advance(p);
         const PmlTok *kw = peek(p, 0);
         if (kw->kind != PT_STR) {
             pml_error(p, kw->line, kw->col, "expected type keyword string");
+            free(entries);
             return false;
         }
         advance(p);
-        if (!expect_tok(p, PT_ARROW, "'->'")) return false;
+        if (!expect_tok(p, PT_ARROW, "'->'")) { free(entries); return false; }
         Tmpl *tm = parse_tmpl(p);
-        if (!tm) return false;
+        if (!tm) { free(entries); return false; }
         const char *k = kw->text;
         if (!p->spec->policy.case_sensitive) {
             k = intern_lower_n(&p->spec->intern, k, strlen(k));
         }
-        if (n < 128) {
-            entries[n].keyword = k;
-            entries[n].tmpl = tm;
-            n++;
+        if (n >= cap) {
+            cap *= 2;
+            entries = (TypeMapEntry *)realloc(entries, sizeof(TypeMapEntry) * cap);
+            if (!entries) abort();
         }
+        entries[n].keyword = k;
+        entries[n].tmpl = tm;
+        n++;
     }
-    p->spec->types = (TypeMapEntry *)boot_arena_alloc(&p->spec->arena, sizeof(TypeMapEntry) * (n ? n : 1), _Alignof(TypeMapEntry));
-    if (n > 0) memcpy(p->spec->types, entries, sizeof(TypeMapEntry) * n);
-    p->spec->ntypes = n;
+    uint32_t old_n = p->spec->ntypes;
+    TypeMapEntry *nt = (TypeMapEntry *)boot_arena_alloc(
+        &p->spec->arena, sizeof(TypeMapEntry) * ((old_n + n) ? (old_n + n) : 1), _Alignof(TypeMapEntry));
+    if (old_n > 0) memcpy(nt, p->spec->types, sizeof(TypeMapEntry) * old_n);
+    if (n > 0) memcpy(nt + old_n, entries, sizeof(TypeMapEntry) * n);
+    p->spec->types = nt;
+    p->spec->ntypes = old_n + n;
+    free(entries);
     return !p->failed;
 }
 
@@ -1581,98 +1784,129 @@ static bool parse_grammar_section(PmlParser *p) {
         p->spec->start_rule = advance(p)->text;
     }
 
-    GrammarRule rules[256];
+    uint32_t rcap = 64;
+    GrammarRule *rules = (GrammarRule *)malloc(sizeof(GrammarRule) * rcap);
+    if (!rules) abort();
     uint32_t nrules = 0;
 
     while (peek(p, 0)->kind == PT_IDENT && !is_section_start(p) && !p->failed) {
         const PmlTok *rname = advance(p);
-        if (!expect_tok(p, PT_EQ, "'='")) return false;
+        if (!expect_tok(p, PT_EQ, "'='")) { free(rules); return false; }
 
-        GrammarArm arms[128];
+        uint32_t acap = 32;
+        GrammarArm *arms = (GrammarArm *)malloc(sizeof(GrammarArm) * acap);
+        if (!arms) abort();
         uint32_t narms = 0;
         if (peek(p, 0)->kind == PT_PIPE) {
             while (peek(p, 0)->kind == PT_PIPE && !p->failed) {
                 advance(p);
                 PegExpr *ex = parse_peg_seq(p, false);
-                if (!ex) return false;
-                if (!expect_tok(p, PT_ARROW, "'->'")) return false;
+                if (!ex) { free(arms); free(rules); return false; }
+                if (!expect_tok(p, PT_ARROW, "'->'")) { free(arms); free(rules); return false; }
                 Tmpl *act = parse_tmpl(p);
-                if (!act) return false;
-                if (narms < 128) {
-                    arms[narms].expr = ex;
-                    arms[narms].action = act;
-                    narms++;
+                if (!act) { free(arms); free(rules); return false; }
+                if (narms >= acap) {
+                    acap *= 2;
+                    arms = (GrammarArm *)realloc(arms, sizeof(GrammarArm) * acap);
+                    if (!arms) abort();
                 }
+                arms[narms].expr = ex;
+                arms[narms].action = act;
+                narms++;
             }
         } else {
             PegExpr *ex = parse_peg_seq(p, false);
-            if (!ex) return false;
-            if (!expect_tok(p, PT_ARROW, "'->'")) return false;
+            if (!ex) { free(arms); free(rules); return false; }
+            if (!expect_tok(p, PT_ARROW, "'->'")) { free(arms); free(rules); return false; }
             Tmpl *act = parse_tmpl(p);
-            if (!act) return false;
+            if (!act) { free(arms); free(rules); return false; }
             arms[narms].expr = ex;
             arms[narms].action = act;
             narms++;
         }
 
-        if (nrules < 256) {
-            rules[nrules].name = rname->text;
-            rules[nrules].narms = narms;
-            rules[nrules].arms = (GrammarArm *)boot_arena_alloc(&p->spec->arena, sizeof(GrammarArm) * (narms ? narms : 1), _Alignof(GrammarArm));
-            if (narms > 0) memcpy(rules[nrules].arms, arms, sizeof(GrammarArm) * narms);
-            nrules++;
+        if (nrules >= rcap) {
+            rcap *= 2;
+            rules = (GrammarRule *)realloc(rules, sizeof(GrammarRule) * rcap);
+            if (!rules) abort();
         }
+        rules[nrules].name = rname->text;
+        rules[nrules].narms = narms;
+        rules[nrules].arms = (GrammarArm *)boot_arena_alloc(&p->spec->arena, sizeof(GrammarArm) * (narms ? narms : 1), _Alignof(GrammarArm));
+        if (narms > 0) memcpy(rules[nrules].arms, arms, sizeof(GrammarArm) * narms);
+        free(arms);
+        nrules++;
     }
 
     uint32_t old_n = p->spec->nrules;
-    GrammarRule *nr = (GrammarRule *)boot_arena_alloc(&p->spec->arena, sizeof(GrammarRule) * (old_n + nrules), _Alignof(GrammarRule));
+    GrammarRule *nr = (GrammarRule *)boot_arena_alloc(&p->spec->arena, sizeof(GrammarRule) * ((old_n + nrules) ? (old_n + nrules) : 1), _Alignof(GrammarRule));
     if (old_n > 0) memcpy(nr, p->spec->rules, sizeof(GrammarRule) * old_n);
     if (nrules > 0) memcpy(nr + old_n, rules, sizeof(GrammarRule) * nrules);
     p->spec->rules = nr;
     p->spec->nrules = old_n + nrules;
+    free(rules);
     return !p->failed;
 }
 
 static bool parse_rewrite_section(PmlParser *p) {
-    RewriteRule rules[256];
+    uint32_t cap = 64;
+    RewriteRule *rules = (RewriteRule *)malloc(sizeof(RewriteRule) * cap);
+    if (!rules) abort();
     uint32_t n = 0;
     while (peek(p, 0)->kind == PT_PIPE && !p->failed) {
         advance(p);
         Pat *lhs = parse_pat(p);
-        if (!lhs) return false;
-        TypeGuard *guard = NULL;
+        if (!lhs) { free(rules); return false; }
+        TypeGuard *guard_head = NULL;
+        TypeGuard *guard_tail = NULL;
         if (is_ident(peek(p, 0), "when")) {
             advance(p);
-            const PmlTok *v = peek(p, 0);
-            if (v->kind != PT_IDENT) {
-                pml_error(p, v->line, v->col, "expected variable name after 'when'");
-                return false;
+            for (;;) {
+                const PmlTok *v = peek(p, 0);
+                if (v->kind != PT_IDENT) {
+                    pml_error(p, v->line, v->col, "expected variable name after 'when'/'and'");
+                    free(rules);
+                    return false;
+                }
+                advance(p);
+                if (!expect_tok(p, PT_COLON, "':'")) { free(rules); return false; }
+                TypePat *tp = parse_type_pat(p);
+                if (!tp) { free(rules); return false; }
+                TypeGuard *g = (TypeGuard *)boot_arena_alloc(&p->spec->arena, sizeof(TypeGuard), _Alignof(TypeGuard));
+                g->var_name = v->text;
+                g->tpat = tp;
+                g->next = NULL;
+                if (!guard_head) guard_head = g;
+                else guard_tail->next = g;
+                guard_tail = g;
+                if (is_ident(peek(p, 0), "and")) {
+                    advance(p);
+                    continue;
+                }
+                break;
             }
-            advance(p);
-            if (!expect_tok(p, PT_COLON, "':'")) return false;
-            TypePat *tp = parse_type_pat(p);
-            if (!tp) return false;
-            guard = (TypeGuard *)boot_arena_alloc(&p->spec->arena, sizeof(TypeGuard), _Alignof(TypeGuard));
-            guard->var_name = v->text;
-            guard->tpat = tp;
         }
-        if (!expect_tok(p, PT_ARROW, "'->'")) return false;
+        if (!expect_tok(p, PT_ARROW, "'->'")) { free(rules); return false; }
         Tmpl *rhs = parse_tmpl(p);
-        if (!rhs) return false;
-        if (n < 256) {
-            rules[n].lhs = lhs;
-            rules[n].guard = guard;
-            rules[n].rhs = rhs;
-            n++;
+        if (!rhs) { free(rules); return false; }
+        if (n >= cap) {
+            cap *= 2;
+            rules = (RewriteRule *)realloc(rules, sizeof(RewriteRule) * cap);
+            if (!rules) abort();
         }
+        rules[n].lhs = lhs;
+        rules[n].guard = guard_head;
+        rules[n].rhs = rhs;
+        n++;
     }
 
     uint32_t old_n = p->spec->nrewrites;
-    RewriteRule *nr = (RewriteRule *)boot_arena_alloc(&p->spec->arena, sizeof(RewriteRule) * (old_n + n), _Alignof(RewriteRule));
+    RewriteRule *nr = (RewriteRule *)boot_arena_alloc(&p->spec->arena, sizeof(RewriteRule) * ((old_n + n) ? (old_n + n) : 1), _Alignof(RewriteRule));
     if (old_n > 0) memcpy(nr, p->spec->rewrites, sizeof(RewriteRule) * old_n);
     if (n > 0) memcpy(nr + old_n, rules, sizeof(RewriteRule) * n);
     p->spec->rewrites = nr;
     p->spec->nrewrites = old_n + n;
+    free(rules);
     return !p->failed;
 }
 
@@ -1696,9 +1930,129 @@ static void resolve_peg_rule_ids(PmlSpec *spec, PegExpr *e) {
             }
         }
     }
+    if (e->sep_expr) resolve_peg_rule_ids(spec, e->sep_expr);
     for (uint32_t i = 0; i < e->nitems; i++) {
         resolve_peg_rule_ids(spec, e->items[i]);
     }
+}
+
+static char *read_pml_file_buf(const char *path, FILE *err) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(err, "pirboot: cannot open '%s': %s\n", path, strerror(errno));
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) {
+        fclose(f);
+        fprintf(err, "pirboot: cannot stat '%s'\n", path);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) abort();
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    buf[nr] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static bool pml_parse_into_spec(PmlSpec *spec, const char *src, const char *filename,
+                                const char ***io_syms, uint32_t *io_nsyms, uint32_t *io_sym_cap,
+                                uint32_t include_depth, FILE *err) {
+    if (include_depth > 16) {
+        fprintf(err, "%s: pml error: include nesting depth exceeded (>16)\n", filename);
+        return false;
+    }
+    PmlParser p;
+    memset(&p, 0, sizeof(p));
+    p.spec = spec;
+    p.src = src;
+    p.filename = filename;
+    p.err = err;
+    p.syms = *io_syms;
+    p.nsyms = *io_nsyms;
+    p.sym_cap = *io_sym_cap;
+
+    if (!pml_lex_all(&p)) {
+        *io_syms = p.syms;
+        *io_nsyms = p.nsyms;
+        *io_sym_cap = p.sym_cap;
+        return false;
+    }
+
+    while (peek(&p, 0)->kind != PT_EOF && !p.failed) {
+        const PmlTok *sec = advance(&p);
+        if (sec->kind != PT_IDENT) {
+            pml_error(&p, sec->line, sec->col, "expected section header, got '%s'", sec->text ? sec->text : "?");
+            break;
+        }
+        if (strcmp(sec->text, "language") == 0) {
+            const PmlTok *nm = peek(&p, 0);
+            if (nm->kind != PT_STR) {
+                pml_error(&p, nm->line, nm->col, "expected language name string");
+                break;
+            }
+            spec->language = advance(&p)->text;
+        } else if (strcmp(sec->text, "include") == 0) {
+            const PmlTok *inc = peek(&p, 0);
+            if (inc->kind != PT_STR) {
+                pml_error(&p, inc->line, inc->col, "expected file path string after 'include'");
+                break;
+            }
+            const char *rel = advance(&p)->text;
+            char resolved[1024];
+            const char *slash = strrchr(filename, '/');
+            if (rel[0] == '/' || !slash) {
+                snprintf(resolved, sizeof(resolved), "%s", rel);
+            } else {
+                size_t dlen = (size_t)(slash - filename);
+                if (dlen + 1 + strlen(rel) + 1 >= sizeof(resolved)) {
+                    pml_error(&p, inc->line, inc->col, "include path too long");
+                    break;
+                }
+                memcpy(resolved, filename, dlen);
+                resolved[dlen] = '/';
+                strcpy(resolved + dlen + 1, rel);
+            }
+            char *ibuf = read_pml_file_buf(resolved, err);
+            if (!ibuf) {
+                p.failed = true;
+                break;
+            }
+            const char *intern_path = intern_s(&spec->intern, resolved);
+            bool ok_inc = pml_parse_into_spec(spec, ibuf, intern_path,
+                                              &p.syms, &p.nsyms, &p.sym_cap,
+                                              include_depth + 1, err);
+            free(ibuf);
+            if (!ok_inc) {
+                p.failed = true;
+                break;
+            }
+        } else if (strcmp(sec->text, "policy") == 0) {
+            parse_policy_section(&p);
+        } else if (strcmp(sec->text, "lexer") == 0) {
+            parse_lexer_section(&p);
+        } else if (strcmp(sec->text, "types") == 0) {
+            parse_types_section(&p);
+        } else if (strcmp(sec->text, "operators") == 0) {
+            parse_operators_section(&p);
+        } else if (strcmp(sec->text, "grammar") == 0) {
+            parse_grammar_section(&p);
+        } else if (strcmp(sec->text, "rewrite") == 0) {
+            parse_rewrite_section(&p);
+        } else {
+            pml_error(&p, sec->line, sec->col, "unknown section '%s'", sec->text);
+            break;
+        }
+    }
+
+    free(p.toks);
+    *io_syms = p.syms;
+    *io_nsyms = p.nsyms;
+    *io_sym_cap = p.sym_cap;
+    return !p.failed;
 }
 
 bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE *err) {
@@ -1721,57 +2075,37 @@ bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE 
     spec->lexer.string_quote = '"';
     spec->lexer.string_escape = ESC_C;
 
-    PmlParser p;
-    memset(&p, 0, sizeof(p));
-    p.spec = spec;
-    p.src = src;
-    p.filename = filename;
-    p.err = err;
+    const char **syms = NULL;
+    uint32_t nsyms = 0;
+    uint32_t sym_cap = 0;
 
-    if (!pml_lex_all(&p)) {
-        free(p.syms);
-        return false;
-    }
+    bool ok = pml_parse_into_spec(spec, src, filename, &syms, &nsyms, &sym_cap, 0, err);
 
-    while (peek(&p, 0)->kind != PT_EOF && !p.failed) {
-        const PmlTok *sec = advance(&p);
-        if (sec->kind != PT_IDENT) {
-            pml_error(&p, sec->line, sec->col, "expected section header, got '%s'", sec->text ? sec->text : "?");
-            break;
+    if (ok) {
+        if (spec->lexer.n_string_lits == 0) {
+            spec->lexer.string_lits[0].open = intern_s(&spec->intern, "\"");
+            spec->lexer.string_lits[0].close = intern_s(&spec->intern, "\"");
+            spec->lexer.string_lits[0].escape = spec->lexer.string_escape;
+            spec->lexer.string_lits[0].pascal_hash = spec->lexer.string_pascal_hash;
+            spec->lexer.n_string_lits = 1;
         }
-        if (strcmp(sec->text, "language") == 0) {
-            const PmlTok *nm = peek(&p, 0);
-            if (nm->kind != PT_STR) {
-                pml_error(&p, nm->line, nm->col, "expected language name string");
-                break;
+        /* Sort string literal specs by open delimiter length descending (so """ matches before ") */
+        for (uint32_t i = 0; i < spec->lexer.n_string_lits; i++) {
+            for (uint32_t j = i + 1; j < spec->lexer.n_string_lits; j++) {
+                if (strlen(spec->lexer.string_lits[j].open) > strlen(spec->lexer.string_lits[i].open)) {
+                    StringLitSpec tmp = spec->lexer.string_lits[i];
+                    spec->lexer.string_lits[i] = spec->lexer.string_lits[j];
+                    spec->lexer.string_lits[j] = tmp;
+                }
             }
-            spec->language = advance(&p)->text;
-        } else if (strcmp(sec->text, "policy") == 0) {
-            parse_policy_section(&p);
-        } else if (strcmp(sec->text, "lexer") == 0) {
-            parse_lexer_section(&p);
-        } else if (strcmp(sec->text, "types") == 0) {
-            parse_types_section(&p);
-        } else if (strcmp(sec->text, "operators") == 0) {
-            parse_operators_section(&p);
-        } else if (strcmp(sec->text, "grammar") == 0) {
-            parse_grammar_section(&p);
-        } else if (strcmp(sec->text, "rewrite") == 0) {
-            parse_rewrite_section(&p);
-        } else {
-            pml_error(&p, sec->line, sec->col, "unknown section '%s'", sec->text);
-            break;
         }
-    }
-
-    if (!p.failed) {
         /* Sort collected multi-char symbols longest-first for greedy tokenization */
-        if (p.nsyms > 0) {
-            qsort(p.syms, p.nsyms, sizeof(const char *), cmp_sym_len_desc);
+        if (nsyms > 0) {
+            qsort(syms, nsyms, sizeof(const char *), cmp_sym_len_desc);
             spec->lexer.symbols = (const char **)boot_arena_alloc(
-                &spec->arena, sizeof(const char *) * p.nsyms, _Alignof(const char *));
-            memcpy(spec->lexer.symbols, p.syms, sizeof(const char *) * p.nsyms);
-            spec->lexer.n_symbols = p.nsyms;
+                &spec->arena, sizeof(const char *) * nsyms, _Alignof(const char *));
+            memcpy(spec->lexer.symbols, syms, sizeof(const char *) * nsyms);
+            spec->lexer.n_symbols = nsyms;
         }
         /* Pre-resolve PEG rule IDs */
         for (uint32_t i = 0; i < spec->nrules; i++) {
@@ -1786,31 +2120,13 @@ bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE 
         }
     }
 
-    free(p.toks);
-    free(p.syms);
-    return !p.failed;
+    free(syms);
+    return ok;
 }
 
 bool pml_load_file(PmlSpec *spec, const char *path, FILE *err) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(err, "pirboot: cannot open '%s': %s\n", path, strerror(errno));
-        return false;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) {
-        fclose(f);
-        fprintf(err, "pirboot: cannot stat '%s'\n", path);
-        return false;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) abort();
-    size_t nr = fread(buf, 1, (size_t)sz, f);
-    buf[nr] = '\0';
-    fclose(f);
-
+    char *buf = read_pml_file_buf(path, err);
+    if (!buf) return false;
     bool ok = pml_load_string(spec, buf, path, err);
     free(buf);
     return ok;

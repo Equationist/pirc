@@ -1,0 +1,25 @@
+// Library source unit (multi-file compilation test)
+
+struct Holder {
+    i32: i32,
+    str: str,
+}
+
+fn Holder.tag() -> i32 {
+    return self.i32 + (len(self.str) as i32);
+}
+
+fn may_fail(x: i32) -> i32 {
+    if x < 0 {
+        throw 42;
+    }
+    return x * 10;
+}
+
+fn run_cb(cb: fn(i32) -> i32, v: i32) -> i32 {
+    return cb(v);
+}
+
+fn triple(x: i32) -> i32 {
+    return x * 3;
+}

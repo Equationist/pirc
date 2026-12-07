@@ -167,6 +167,49 @@ Node *eval_tmpl(PmlSpec *spec, const Tmpl *t,
         }
         return n;
     }
+
+    case TMPL_COALESCE: {
+        Node *lv = eval_tmpl(spec, t->kids[0], env, nenv,
+                             gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+        if (lv && lv->kind != NODE_NONE) return lv;
+        return eval_tmpl(spec, t->kids[1], env, nenv,
+                         gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+    }
+
+    case TMPL_CONCAT: {
+        char buf[1024];
+        size_t pos = 0;
+        buf[0] = '\0';
+        for (uint32_t i = 0; i < t->nkids; i++) {
+            Node *part = eval_tmpl(spec, t->kids[i], env, nenv,
+                                   gensym_counter, gs_keys, gs_vals, n_gs, line, col);
+            if (!part) continue;
+            const char *s = NULL;
+            char numbuf[64];
+            if ((part->kind == NODE_STR || part->kind == NODE_TAG) && part->tag) {
+                s = part->tag;
+            } else if (part->kind == NODE_IDENT && part->nkids > 0 && part->kids[0] && part->kids[0]->tag) {
+                s = part->kids[0]->tag;
+            } else if (part->kind == NODE_INT) {
+                snprintf(numbuf, sizeof(numbuf), "%lld", (long long)part->ival);
+                s = numbuf;
+            } else if (part->kind == NODE_LIT_STR && part->nkids > 0 && part->kids[0] && part->kids[0]->tag) {
+                s = part->kids[0]->tag;
+            }
+            if (s) {
+                size_t slen = strlen(s);
+                if (pos + slen + 1 < sizeof(buf)) {
+                    memcpy(buf + pos, s, slen);
+                    pos += slen;
+                    buf[pos] = '\0';
+                }
+            }
+        }
+        Node *n = node_str(a, intern_n(&spec->intern, buf, pos));
+        n->line = line;
+        n->col = col;
+        return n;
+    }
     }
     return NULL;
 }
@@ -271,61 +314,125 @@ static bool pat_match(PmlSpec *spec, const Pat *p, Node *n, MatchEnv *me) {
     return false;
 }
 
-static bool type_pat_match(PmlSpec *spec, const TypePat *tp, const Type *ty, MatchEnv *me) {
+static SymEntry *lookup_node_sym(const SemaCtx *sema, const Node *n) {
+    if (!sema || !n) return NULL;
+    if (n->kind == NODE_STR && n->tag) return sema_lookup(sema, n->tag);
+    if (n->kind == NODE_IDENT && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+        return sema_lookup(sema, n->kids[0]->tag);
+    }
+    if (n->kind == NODE_TY_NAMED && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+        return sema_lookup(sema, n->kids[0]->tag);
+    }
+    return NULL;
+}
+
+static bool match_exact_name(PmlSpec *spec, const char *actual, const char *expected) {
+    if (!actual) return false;
+    if (spec->policy.case_sensitive) return strcmp(actual, expected) == 0;
+    const char *a = intern_lower_n(&spec->intern, actual, strlen(actual));
+    const char *b = intern_lower_n(&spec->intern, expected, strlen(expected));
+    return a == b;
+}
+
+static bool type_pat_match(PmlSpec *spec, SemaCtx *sema, const TypePat *tp,
+                           const Node *node, const Type *ty, MatchEnv *me) {
     if (!tp) return true;
-    if (!ty) return tp->kind == TPAT_ANY;
 
     switch (tp->kind) {
     case TPAT_ANY:
         return true;
-    case TPAT_VOID:
-        return ty->kind == TY_VOID;
-    case TPAT_BOOL:
-        return ty->kind == TY_BOOL;
-    case TPAT_INT:
-        return ty->kind == TY_INT || ty->kind == TY_IPTR;
-    case TPAT_FLOAT:
-        return ty->kind == TY_FLOAT;
-    case TPAT_STRING:
-        return ty->kind == TY_STRING;
-    case TPAT_ENUM:
-        return ty->kind == TY_ENUM;
-    case TPAT_PTR:
-        if (ty->kind != TY_PTR) return false;
-        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
-    case TPAT_SLICE:
-        if (ty->kind != TY_SLICE) return false;
-        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
-    case TPAT_ARRAY:
-        if (ty->kind != TY_ARRAY) return false;
-        return tp->inner ? type_pat_match(spec, tp->inner, ty->elem, me) : true;
-    case TPAT_STRUCT:
-        if (ty->kind != TY_STRUCT) return false;
-        if (tp->exact_name) {
-            if (!ty->name) return false;
-            if (spec->policy.case_sensitive) {
-                if (strcmp(ty->name, tp->exact_name) != 0) return false;
-            } else {
-                const char *a = intern_lower_n(&spec->intern, ty->name, strlen(ty->name));
-                const char *b = intern_lower_n(&spec->intern, tp->exact_name, strlen(tp->exact_name));
-                if (a != b) return false;
-            }
+    case TPAT_NOT: {
+        MatchEnv snap = *me;
+        bool hit = type_pat_match(spec, sema, tp->inner, node, ty, &snap);
+        return !hit;
+    }
+    case TPAT_OR: {
+        MatchEnv snap = *me;
+        if (type_pat_match(spec, sema, tp->lhs, node, ty, &snap)) {
+            *me = snap;
+            return true;
         }
+        return type_pat_match(spec, sema, tp->rhs, node, ty, me);
+    }
+    case TPAT_IS_TYPE: {
+        if (node && node->kind >= NODE_TY_VOID && node->kind <= NODE_TY_INFER) return true;
+        SymEntry *se = lookup_node_sym(sema, node);
+        return se != NULL && se->kind == SYM_TYPE;
+    }
+    case TPAT_IS_FUNC: {
+        SymEntry *se = lookup_node_sym(sema, node);
+        return se != NULL && se->kind == SYM_FUNC;
+    }
+    case TPAT_IS_CONST: {
+        SymEntry *se = lookup_node_sym(sema, node);
+        return se != NULL && (se->kind == SYM_CONST || se->kind == SYM_ENUM_VAL);
+    }
+    case TPAT_IS_VAR: {
+        SymEntry *se = lookup_node_sym(sema, node);
+        return se != NULL && (se->kind == SYM_VAR || se->kind == SYM_PARAM || se->kind == SYM_GLOBAL);
+    }
+    case TPAT_VOID:
+        return ty && ty->kind == TY_VOID;
+    case TPAT_BOOL:
+        return ty && ty->kind == TY_BOOL;
+    case TPAT_INT:
+        if (!ty || (ty->kind != TY_INT && ty->kind != TY_IPTR)) return false;
+        if (tp->match_bits > 0 && (int32_t)ty->bits != tp->match_bits) return false;
+        if (tp->match_sign > 0 && !ty->is_signed) return false;
+        if (tp->match_sign < 0 && ty->is_signed) return false;
+        return true;
+    case TPAT_FLOAT:
+        if (!ty || ty->kind != TY_FLOAT) return false;
+        if (tp->match_bits > 0 && (int32_t)ty->bits != tp->match_bits) return false;
+        return true;
+    case TPAT_STRING:
+        return ty && ty->kind == TY_STRING;
+    case TPAT_FUNC:
+        return ty && ty->kind == TY_FUNC;
+    case TPAT_NUMERIC:
+        return ty && (ty->kind == TY_INT || ty->kind == TY_IPTR || ty->kind == TY_FLOAT);
+    case TPAT_AGGREGATE:
+        return ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION ||
+                      ty->kind == TY_ARRAY || ty->kind == TY_SLICE);
+    case TPAT_SCALAR:
+        return ty && (ty->kind == TY_BOOL || ty->kind == TY_INT || ty->kind == TY_IPTR ||
+                      ty->kind == TY_FLOAT || ty->kind == TY_PTR || ty->kind == TY_ENUM ||
+                      ty->kind == TY_FUNC);
+    case TPAT_PTR:
+        if (!ty || ty->kind != TY_PTR) return false;
+        return tp->inner ? type_pat_match(spec, sema, tp->inner, NULL, ty->elem, me) : true;
+    case TPAT_SLICE:
+        if (!ty || ty->kind != TY_SLICE) return false;
+        return tp->inner ? type_pat_match(spec, sema, tp->inner, NULL, ty->elem, me) : true;
+    case TPAT_ARRAY:
+        if (!ty || ty->kind != TY_ARRAY) return false;
+        return tp->inner ? type_pat_match(spec, sema, tp->inner, NULL, ty->elem, me) : true;
+    case TPAT_STRUCT:
+        if (!ty || ty->kind != TY_STRUCT) return false;
+        if (tp->exact_name && !match_exact_name(spec, ty->name, tp->exact_name)) return false;
         if (tp->bind_name && ty->name) {
             return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
         }
         return true;
     case TPAT_UNION:
-        if (ty->kind != TY_UNION) return false;
+        if (!ty || ty->kind != TY_UNION) return false;
+        if (tp->exact_name && !match_exact_name(spec, ty->name, tp->exact_name)) return false;
+        if (tp->bind_name && ty->name) {
+            return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
+        }
+        return true;
+    case TPAT_ENUM:
+        if (!ty || ty->kind != TY_ENUM) return false;
+        if (tp->exact_name && !match_exact_name(spec, ty->name, tp->exact_name)) return false;
         if (tp->bind_name && ty->name) {
             return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
         }
         return true;
     case TPAT_VAR:
-        if (tp->bind_name && ty->name) {
+        if (tp->bind_name && ty && ty->name) {
             return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
         }
-        return true;
+        return ty != NULL;
     }
     return false;
 }
@@ -450,6 +557,33 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
         return n;
     }
 
+    if (n->kind == NODE_BLOCK_EXPR) {
+        sema_push_scope(sema);
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = rewrite_typed_node(spec, sema, n->kids[0], gs_counter, changed);
+        }
+        if (n->nkids > 1 && n->kids[1]) {
+            n->kids[1] = rewrite_typed_node(spec, sema, n->kids[1], gs_counter, changed);
+        }
+        sema_pop_scope(sema);
+        return n;
+    }
+
+    if (n->kind == NODE_TRY) {
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = rewrite_typed_node(spec, sema, n->kids[0], gs_counter, changed);
+        }
+        sema_push_scope(sema);
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->tag) {
+            sema_define(sema, n->kids[1]->tag, SYM_VAR, sema->ty_ptr_void);
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = rewrite_typed_node(spec, sema, n->kids[2], gs_counter, changed);
+        }
+        sema_pop_scope(sema);
+        return n;
+    }
+
     if (n->kind == NODE_LET && n->nkids >= 3) {
         if (n->kids[2]) {
             n->kids[2] = rewrite_typed_node(spec, sema, n->kids[2], gs_counter, changed);
@@ -477,7 +611,7 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
         n = flatten_list_node(&spec->arena, n, changed);
     }
 
-    /* Try matching type-guarded rules */
+    /* Try matching type-guarded rules (supports chained `when a : T1 and b : T2`) */
     for (uint32_t r = 0; r < spec->nrewrites; r++) {
         const RewriteRule *rule = &spec->rewrites[r];
         if (rule->guard == NULL) continue;
@@ -485,11 +619,17 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
         me.count = 0;
         if (!pat_match(spec, rule->lhs, n, &me)) continue;
 
-        Node *guarded_node = env_lookup(me.items, me.count, rule->guard->var_name);
-        if (!guarded_node) continue;
-        Type *inferred = sema_infer_expr(sema, guarded_node);
-        if (!inferred) continue;
-        if (!type_pat_match(spec, rule->guard->tpat, inferred, &me)) continue;
+        bool all_ok = true;
+        for (const TypeGuard *g = rule->guard; g != NULL; g = g->next) {
+            Node *guarded_node = env_lookup(me.items, me.count, g->var_name);
+            if (!guarded_node) { all_ok = false; break; }
+            Type *inferred = sema_infer_expr(sema, guarded_node);
+            if (!type_pat_match(spec, sema, g->tpat, guarded_node, inferred, &me)) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (!all_ok) continue;
 
         const char *gs_k[32];
         const char *gs_v[32];
