@@ -1,6 +1,6 @@
 # Building a Language Frontend in PML — Step-by-Step Tutorial
 
-**PML** (PIR Metalanguage) is the purely declarative specification format consumed by **`pirboot`**. Instead of writing a hand-coded lexer, parser, AST, type-checker, and code generator in C, you describe your language's lexical rules, operator precedence, PEG grammar, and algebraic desugaring rules in a single `.pml` file (or modular `.pml` files composed with `include`). `pirboot` compiles source programs straight into verified **PIR v1.0.0 HIR** ([`docs/PIR.md`](./PIR.md)), which `pirc` then optimizes and compiles to any of its 24 native and WebAssembly target architectures.
+**PML** (PIR Metalanguage) is the purely declarative specification format consumed by **`pirboot`**. Instead of writing a hand-coded lexer, parser, AST, type-checker, and code generator in C, you describe your language's lexical rules, operator precedence, PEG grammar, and algebraic desugaring rules in a single `.pml` file (or modular `.pml` files composed with `include`). `pirboot` compiles source programs straight into verified **PIR v1.0.0 HIR** ([`docs/PIR.md`](./PIR.md)), which `pirc` then optimizes and compiles to any of its 24 native target architectures.
 
 > **Purely Declarative by Design:** PML has no mutable variables, no loops, and no imperative statements. Every section is a declarative table or rule set: regex/token definitions, PEG + Pratt grammar rules, static tree templates, and fixed-point algebraic term-rewriting rules.
 
