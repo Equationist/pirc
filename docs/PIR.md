@@ -1,7 +1,7 @@
 # Portable Intermediate Representation (PIR) — Master Specification
 
 **Version:** 1.0.0  
-**Companion Specifications:** [`docs/PAL.md`](./PAL.md) (Optional Platform Abstraction Layer `__pir_os_*`), [`docs/PML_TUTORIAL.md`](./PML_TUTORIAL.md) (Declarative PML Frontend Bootstrapper)
+**Companion Specifications:** [`docs/PAL.md`](./PAL.md) (Optional Platform Abstraction Layer `__pir_os_*`), [`docs/PML.md`](./PML.md) (Declarative PML Specification), [`docs/PML_TUTORIAL.md`](./PML_TUTORIAL.md) (Pascal-S Tutorial)
 
 ---
 

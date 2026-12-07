@@ -785,6 +785,12 @@ Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
                     break;
                 }
             }
+            /* Allow calling global function when shadowed by local return variable (Pascal-S `f := f(n-1)`) */
+            SymEntry *ge = sema_lookup_global(sc, nm);
+            if (ge && ge->kind == SYM_FUNC && ge->ty && ge->ty->kind == TY_FUNC) {
+                res = ge->ty->ret ? ge->ty->ret : sc->ty_void;
+                break;
+            }
             if (is_builtin_ci(sc, nm, "writeln") || is_builtin_ci(sc, nm, "write") ||
                 is_builtin_ci(sc, nm, "inc") || is_builtin_ci(sc, nm, "dec") ||
                 is_builtin_ci(sc, nm, "freemem") || is_builtin_ci(sc, nm, "zeromem")) {

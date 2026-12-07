@@ -1148,6 +1148,11 @@ static Val emit_call(PirEmit *e, Node *n) {
     /* Direct user / extern function call (including Qual(T, meth)) or Indirect call */
     const char *fn_name = mangle_node_name(e, callee);
     SymEntry *fe = (fn_name && fn_name[0]) ? sema_lookup(e->sema, fn_name) : NULL;
+    if (fe && fe->kind != SYM_FUNC &&
+        !(fe->ty && (fe->ty->kind == TY_FUNC || (fe->ty->kind == TY_PTR && fe->ty->elem && fe->ty->elem->kind == TY_FUNC)))) {
+        SymEntry *ge = sema_lookup_global(e->sema, fn_name);
+        if (ge && ge->kind == SYM_FUNC) fe = ge;
+    }
     bool is_indirect = false;
     const char *fn_ptr_reg = NULL;
     Type *ft = NULL;

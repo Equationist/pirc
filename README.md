@@ -98,7 +98,8 @@ make test-c3
 
 - `docs/PIR.md` — PIR v1.0.0 specification
 - `docs/PAL.md` — Optional Platform Abstraction Layer (`__pir_os_*`) companion specification
-- `docs/PML_TUTORIAL.md` — Step-by-step tutorial & reference for declarative PML (`pirboot`) language specs
+- `docs/PML.md` — Declarative PML (`pirboot`) language specification
+- `docs/PML_TUTORIAL.md` — Step-by-step Pascal-S tutorial for writing a `.pml` frontend
 - `src/` — `pirc` compiler (`common/`, `ir/`, `analysis/`, `target/`, `lower/`, `opt/`, `interp/`, `backend/`)
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`)
 - `frontends/cc-pir/` — C → PIR frontend (adapted from `slimcc`)

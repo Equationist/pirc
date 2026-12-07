@@ -184,18 +184,17 @@ EOF
 check_pir_and_run "indent_layout_defer" "$ROOT/tests/pirboot/indent_lang.pml" \
     "$ROOT/tests/pirboot/indent_test.src" "$TMP_DIR/indent_test.expected" 0 1
 
-# D2. Tutorial simplified language (Kite: structs, enums, slices, methods, labeled loops, fn ptrs, ternary, defer, assert)
-cat > "$TMP_DIR/kite_demo.expected" << 'EOF'
-dot=11
-scaled=6,8
-slice_sum=90 len=3
-labeled=11 visits=3
-swap=9,7 cb=16
-match=medium rawlen=8 oct=63
-done
+# D2. Tutorial language (Pascal-S: Wirth's Pascal-S subset — recursion via fn-name return, var params, 1-based & 2D arrays, records, case, repeat, for to/downto, 1-based string indexing)
+cat > "$TMP_DIR/pascal_s_demo.expected" << 'EOF'
+fact5=120 gcd=6
+swap=25,10
+sumsq=55 v3=9
+mat=11,23
+pt=7,4 rep=5 avg=12.5
+grade=2 ch1=80 ch8=83
 EOF
-check_pir_and_run "kite_tutorial_demo" "$ROOT/tests/pirboot/kite.pml" \
-    "$ROOT/tests/pirboot/kite_demo.kite" "$TMP_DIR/kite_demo.expected" 0 1
+check_pir_and_run "pascal_s_tutorial_demo" "$ROOT/tests/pirboot/pascal_s.pml" \
+    "$ROOT/tests/pirboot/pascal_s_demo.pas" "$TMP_DIR/pascal_s_demo.expected" 0 1
 
 # D3. Advanced declarative PML power suite (include, multi-file, STR_SLICE, Try/Throw, BlockExpr, TypeOf, BitCast, Intrinsic, is_type, FuncTy)
 cat > "$TMP_DIR/pml_power.expected" << 'EOF'
