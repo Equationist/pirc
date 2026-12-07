@@ -88,7 +88,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim pirboot pirboot-san test-pirboot
+.PHONY: all suite clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim m2-pir test-m2 pirboot pirboot-san test-pirboot
 
 all: $(BIN)
 
@@ -384,6 +384,14 @@ nim-pir:
 test-nim: $(BIN_SAN) nim-pir
 	PIRC=./$(BIN_SAN) bash tests/nim/run_nim_tests.sh
 
+# Modula-2 (MacMETH PIM4) -> PIR frontend (zero-binary pirboot self-hosted bootstrap)
+m2-pir: $(BIN) $(BOOT_BIN)
+	$(MAKE) -C frontends/m2-pir all
+
+test-m2: $(BIN_SAN) m2-pir
+	$(MAKE) -C frontends/m2-pir fixpoint
+	PIRC=./$(BIN_SAN) bash tests/m2/run_m2_tests.sh
+
 # Declarative PML compiler bootstrapper (pirboot)
 $(BOOT_BIN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
 	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) $(DBG) -Isrc -o $@ $(BOOT_SRCS)
@@ -399,7 +407,7 @@ test-pirboot: $(BIN_SAN) $(BOOT_BIN_SAN)
 	PIRC=./$(BIN_SAN) PIRBOOT=./$(BOOT_BIN_SAN) bash tests/pirboot/run_pirboot_tests.sh
 
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
-suite: $(BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir zig-pir
+suite: $(BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir zig-pir m2-pir
 
 clean:
 	rm -rf $(BUILD_DIR)

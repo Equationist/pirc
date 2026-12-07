@@ -1,0 +1,19 @@
+DEFINITION MODULE M2RA; (* JG 24.10.85 / NW 17.12.85 *)
+                        (* PIR v1.0.0 refactoring, 2026 *)
+
+  FROM M2DA IMPORT ObjPtr;
+  FROM FileSystem IMPORT File;
+
+  VAR ModNo: INTEGER;   (* current module number *)
+      ModList: ObjPtr;  (* list of loaded modules *)
+      RefFile: File;
+
+  PROCEDURE InitRef;
+  PROCEDURE FindModByNo(mno: INTEGER): ObjPtr;
+  PROCEDURE InRef(VAR filename: ARRAY OF CHAR; VAR hdr: ObjPtr;
+                  VAR adr, pno: INTEGER);
+  PROCEDURE OpenRef;
+  PROCEDURE CloseRef(adr, pno: INTEGER);
+  PROCEDURE OutUnit(unit: ObjPtr);
+
+END M2RA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

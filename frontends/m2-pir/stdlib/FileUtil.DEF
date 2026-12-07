@@ -1,0 +1,14 @@
+DEFINITION MODULE FileUtil;
+
+  FROM FileSystem IMPORT File;
+
+  PROCEDURE ClearSearchPaths;
+  PROCEDURE AddSearchPath(dir: ARRAY OF CHAR);
+  PROCEDURE SetOutDir(dir: ARRAY OF CHAR);
+  PROCEDURE MakeOutPath(name: ARRAY OF CHAR; VAR full: ARRAY OF CHAR);
+  PROCEDURE ExtLookup(VAR f: File; filename: ARRAY OF CHAR;
+                      new: BOOLEAN; VAR ok: BOOLEAN);
+  PROCEDURE GetPos(VAR f: File; VAR pos: LONGINT);
+  PROCEDURE SetPos(VAR f: File; pos: LONGINT);
+
+END FileUtil.

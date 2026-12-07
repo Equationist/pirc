@@ -1,0 +1,21 @@
+DEFINITION MODULE InOut;
+
+  CONST EOL = 12C;
+
+  VAR Done: BOOLEAN;
+      termCH: CHAR;
+
+  PROCEDURE Write(ch: CHAR);
+  PROCEDURE WriteLn;
+  PROCEDURE WriteString(s: ARRAY OF CHAR);
+  PROCEDURE WriteInt(x: INTEGER; n: CARDINAL);
+  PROCEDURE WriteLongInt(x: LONGINT; n: CARDINAL);
+  PROCEDURE WriteCard(x, n: CARDINAL);
+  PROCEDURE WriteHex(x, n: CARDINAL);
+  PROCEDURE WriteOct(x, n: CARDINAL);
+  PROCEDURE Read(VAR ch: CHAR);
+  PROCEDURE ReadInt(VAR x: INTEGER);
+  PROCEDURE ReadCard(VAR x: CARDINAL);
+  PROCEDURE ReadString(VAR s: ARRAY OF CHAR);
+
+END InOut.

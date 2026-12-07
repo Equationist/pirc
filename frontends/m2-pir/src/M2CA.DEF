@@ -1,0 +1,50 @@
+DEFINITION MODULE M2CA; (* HS 19.4.85 / 21.3.91; WH 9.5.85 / 27.6.85 *)
+                        (* PIR v1.0.0 refactoring, 2026              *)
+
+  FROM M2DA IMPORT ObjPtr, ParPtr;
+  FROM M2HA IMPORT Item;
+
+  TYPE LabelRange = RECORD low, high: INTEGER; label: INTEGER END;
+
+  VAR curPrio: INTEGER;
+
+  PROCEDURE GenAssign(VAR x, y: Item);
+
+  PROCEDURE GenFJ(VAR loc: INTEGER);
+  PROCEDURE GenCFJ(VAR x: Item; VAR loc: INTEGER);
+  PROCEDURE GenBJ(loc: INTEGER);
+  PROCEDURE GenCBJ(VAR x: Item; loc: INTEGER);
+  PROCEDURE FixLink(loc: INTEGER);
+  PROCEDURE PlaceLabel(VAR loc: INTEGER);
+
+  PROCEDURE PrepCall(VAR x: Item; VAR fp: ParPtr; VAR callId: INTEGER);
+  PROCEDURE GenParam(VAR ap: Item; f: ParPtr; callId: INTEGER);
+  PROCEDURE GenCall(VAR x: Item; callId: INTEGER);
+
+  PROCEDURE GenResult(VAR x: Item; proc: ObjPtr);
+  PROCEDURE GenReturn(proc: ObjPtr);
+
+  PROCEDURE GenCase1(VAR x: Item; VAR dispLbl: INTEGER; VAR caseReg: LONGINT);
+  PROCEDURE GenCase2(VAR endLbl: INTEGER);
+  PROCEDURE GenCase3(caseReg: LONGINT; dispLbl, elseLbl, endLbl, n: INTEGER;
+                     VAR tab: ARRAY OF LabelRange);
+
+  PROCEDURE GenFor1(v: Item; VAR e1: Item);
+  PROCEDURE GenFor2(v: Item; VAR e1, e2: Item;
+                    VAR limSlot: INTEGER; VAR limConst: LONGINT;
+                    VAR isConstLim: BOOLEAN);
+  PROCEDURE GenFor3(v: Item; e3: Item;
+                    limSlot: INTEGER; limConst: LONGINT; isConstLim: BOOLEAN;
+                    VAR loopLbl, exitLbl: INTEGER);
+  PROCEDURE GenFor4(v: Item; e3: Item;
+                    limSlot: INTEGER; limConst: LONGINT; isConstLim: BOOLEAN;
+                    loopLbl, exitLbl: INTEGER);
+
+  PROCEDURE GenLoop1(VAR loopLbl, exitLbl: INTEGER);
+  PROCEDURE GenExit(VAR exitLbl: INTEGER);
+  PROCEDURE GenLoop2(loopLbl, exitLbl: INTEGER);
+
+  PROCEDURE GenInitMainMod(modList: ObjPtr);
+  PROCEDURE InitM2CM;
+
+END M2CA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

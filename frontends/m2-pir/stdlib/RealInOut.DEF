@@ -1,0 +1,6 @@
+DEFINITION MODULE RealInOut;
+
+  PROCEDURE WriteReal(x: REAL; n: CARDINAL);
+  PROCEDURE WriteLongReal(x: LONGREAL; n: CARDINAL);
+
+END RealInOut.

@@ -46,6 +46,10 @@ a.out
 /frontends/nim-pir/bin/
 /frontends/nim-pir/build/
 
+# Frontends: m2-pir build outputs
+/frontends/m2-pir/bin/
+/frontends/m2-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/

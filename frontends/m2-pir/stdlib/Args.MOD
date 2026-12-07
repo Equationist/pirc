@@ -1,0 +1,25 @@
+IMPLEMENTATION MODULE Args;
+
+  IMPORT M2RT;
+
+  PROCEDURE ArgCount(): INTEGER;
+  BEGIN
+    RETURN M2RT.ArgCount();
+  END ArgCount;
+
+  PROCEDURE GetArg(idx: INTEGER; VAR buf: ARRAY OF CHAR): INTEGER;
+  BEGIN
+    RETURN M2RT.GetArg(idx, buf);
+  END GetArg;
+
+  PROCEDURE GetEnv(name: ARRAY OF CHAR; VAR buf: ARRAY OF CHAR): INTEGER;
+  BEGIN
+    RETURN M2RT.GetEnv(name, buf);
+  END GetEnv;
+
+  PROCEDURE RunCmd(cmd: ARRAY OF CHAR): INTEGER;
+  BEGIN
+    RETURN M2RT.RunCmd(cmd);
+  END RunCmd;
+
+END Args.

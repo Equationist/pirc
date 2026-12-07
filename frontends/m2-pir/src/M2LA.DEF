@@ -1,0 +1,64 @@
+DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
+                        (* PIR v1.0.0 HIR Module Emitter, 2026 *)
+
+  FROM M2DA IMPORT ObjPtr, StrPtr, ParPtr;
+
+  VAR nextReg    : LONGINT;
+      nextLbl    : INTEGER;
+      blockTerm  : BOOLEAN;
+      inFunc     : BOOLEAN;
+      curFrameSz : INTEGER;
+
+  PROCEDURE SetTarget(triple: ARRAY OF CHAR);
+
+  PROCEDURE InitM2LM;
+  PROCEDURE NewReg(): LONGINT;
+  PROCEDURE NewLabel(): INTEGER;
+  PROCEDURE AllocFrame(sz, align: INTEGER): INTEGER;
+
+  (* String / char constant pool -> PIR data globals @.str_N *)
+  PROCEDURE AllocString(s: INTEGER; VAR strId, length: INTEGER);
+  PROCEDURE AllocChar(ch: CHAR; VAR strId: INTEGER);
+
+  (* Type name & symbol mangling helpers *)
+  PROCEDURE PirTypeName(t: StrPtr; VAR buf: ARRAY OF CHAR);
+  PROCEDURE EnsureExtGlobal(modObj: ObjPtr);
+  PROCEDURE EnsureExtFunc(modObj: ObjPtr; procObj: ObjPtr);
+  PROCEDURE EnsureExtInit(modObj: ObjPtr);
+  PROCEDURE EnsureRtFunc(name, sig: ARRAY OF CHAR);
+  PROCEDURE InternSig(firstPar: ParPtr; resTyp: StrPtr): INTEGER;
+
+  (* Function lifecycle *)
+  PROCEDURE BeginFunc(modObj: ObjPtr; procObj: ObjPtr;
+                      isExport, isNested: BOOLEAN);
+  PROCEDURE BeginInitFunc(modObj: ObjPtr; localIdx: INTEGER);
+  PROCEDURE SetEntryMode(on: BOOLEAN);
+  PROCEDURE EnsureOpenBlock;
+  PROCEDURE EmitLabelDef(lbl: INTEGER);
+  PROCEDURE EndFunc(hasRet: BOOLEAN; retTyp: StrPtr);
+  PROCEDURE RecordLocalInit(idx: INTEGER);
+  PROCEDURE GetLocalInitCount(): INTEGER;
+  PROCEDURE GetLocalInit(i: INTEGER): INTEGER;
+
+  (* Low-level PIR emission to current function (entryBuf or funcBuf) *)
+  PROCEDURE ECh(ch: CHAR);
+  PROCEDURE EStr(s: ARRAY OF CHAR);
+  PROCEDURE EId(idIdx: INTEGER);
+  PROCEDURE EInt(n: INTEGER);
+  PROCEDURE ELong(n: LONGINT);
+  PROCEDURE EReg(r: LONGINT);
+  PROCEDURE ELbl(l: INTEGER);
+  PROCEDURE EReal(r: REAL);
+  PROCEDURE ELongReal(x: LONGREAL);
+  PROCEDURE ELn;
+  PROCEDURE EProcSym(modObj: ObjPtr; procObj: ObjPtr);
+  PROCEDURE EModGlobalSym(modObj: ObjPtr);
+  PROCEDURE EModInitSym(modObj: ObjPtr);
+
+  (* Emit complete PIR v1.0.0 HIR module file *)
+  PROCEDURE OutPirFile(VAR outPath: ARRAY OF CHAR;
+                       datasize: INTEGER;
+                       isImp: BOOLEAN;
+                       ModList: ObjPtr);
+
+END M2LA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

@@ -1,0 +1,13 @@
+DEFINITION MODULE Terminal;
+
+  PROCEDURE Write(ch: CHAR);
+  PROCEDURE WriteLn;
+  PROCEDURE WriteString(s: ARRAY OF CHAR);
+  PROCEDURE WriteErr(ch: CHAR);
+  PROCEDURE WriteErrLn;
+  PROCEDURE WriteErrString(s: ARRAY OF CHAR);
+  PROCEDURE WriteErrInt(v: LONGINT);
+  PROCEDURE Read(VAR ch: CHAR);
+  PROCEDURE BusyRead(VAR ch: CHAR);
+
+END Terminal.

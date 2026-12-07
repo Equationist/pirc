@@ -1,0 +1,25 @@
+DEFINITION MODULE FileSystem;
+
+  FROM SYSTEM IMPORT WORD, ADDRESS;
+
+  TYPE Response = (done, notdone, notsupported, callerror, unknownmedium,
+                   unknownfile, paramerror, toomanyfiles, eom, deviceoff);
+
+       File = RECORD
+                res: Response;
+                eof: BOOLEAN;
+                fd:  INTEGER;
+              END;
+
+  PROCEDURE Lookup(VAR f: File; filename: ARRAY OF CHAR; new: BOOLEAN);
+  PROCEDURE Close(VAR f: File);
+  PROCEDURE Delete(VAR f: File);
+  PROCEDURE ReadChar(VAR f: File; VAR ch: CHAR);
+  PROCEDURE WriteChar(VAR f: File; ch: CHAR);
+  PROCEDURE ReadWord(VAR f: File; VAR w: WORD);
+  PROCEDURE WriteWord(VAR f: File; w: WORD);
+  PROCEDURE WriteBytes(VAR f: File; buf: ADDRESS; len: LONGINT);
+  PROCEDURE GetPos(VAR f: File; VAR pos: LONGINT);
+  PROCEDURE SetPos(VAR f: File; pos: LONGINT);
+
+END FileSystem.

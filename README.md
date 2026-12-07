@@ -18,6 +18,7 @@
   - `frontends/hare-pir/`: Zero-upstream-edits Hare checked-AST → PIR backend (`hare-pir`) linking directly against unmodified upstream `harec` frontend sources (zero QBE).
   - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
   - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
+  - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a zero-binary `pirboot` 3-stage self-hosting bootstrap.
 
 ## Supported Targets
 
@@ -81,6 +82,10 @@ make test-zig
 make blaise-pir
 make test-blaise
 
+# Bootstrap MacMETH Modula-2 (zero-binary pirboot bootstrap), build m2-pir, verify fixpoint, and run tests
+make m2-pir
+make test-m2
+
 # Build C3 -> PIR backend (links read-only against upstream c3c) and run differential tests
 make c3-pir
 make test-c3
@@ -99,6 +104,7 @@ make test-c3
 - `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
 - `frontends/blaise-pir/` — Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) and portable C99/PIR runtime
 - `frontends/c3-pir/` — Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking against unmodified upstream `c3c`
+- `frontends/m2-pir/` — MacMETH Modula-2 (PIM4) → PIR compiler (`m2-pir`), stdlib, and C99 runtime
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
 ## Licensing
@@ -107,3 +113,4 @@ This repository is licensed under the **MIT License** (see [`LICENSE`](./LICENSE
 - `pirc` compiler, `pirboot`, runtime, frontends, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
 - `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under **The Unlicense** (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
+- `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).

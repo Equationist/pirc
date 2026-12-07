@@ -1,0 +1,109 @@
+DEFINITION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
+                        (* PIR v1.0.0 HIR Code Generator, 2026      *)
+
+  FROM M2DA IMPORT ObjPtr, StrPtr, ParPtr, ConstValue, Standard;
+  FROM M2SA IMPORT Symbol;
+
+  TYPE  ItemMode = (varMd, regMd, conMd, cocMd, typMd, procMd, codMd);
+
+        ShiType  = (Asl, Asr, Lsl, Lsr, Rol, Ror);
+
+        Item     = RECORD
+                     typ:      StrPtr;
+                     mode:     ItemMode;
+                     mod, lev: INTEGER;
+                     adr, off: INTEGER;
+                     indir:    BOOLEAN;
+                     dynArr:   BOOLEAN;
+                     hasPtr:   BOOLEAN;
+                     ptrReg:   LONGINT;
+                     reg:      LONGINT;
+                     condSlot: INTEGER;
+                     endLbl:   INTEGER;
+                     val:      ConstValue;
+                     proc:     ObjPtr;
+                   END;
+
+  VAR curLev : INTEGER;
+
+  PROCEDURE LongVal  (VAR x: Item): LONGINT;
+  PROCEDURE WordVal  (VAR x: Item): INTEGER;
+  PROCEDURE SimpleC  (VAR x: Item): BOOLEAN;
+  PROCEDURE SignedT  (VAR x: Item): BOOLEAN;
+  PROCEDURE SimpleT  (VAR x: Item): BOOLEAN;
+  PROCEDURE RealT    (VAR x: Item): BOOLEAN;
+
+  PROCEDURE SetConInt(VAR x: Item; v: LONGINT; ftyp: StrPtr);
+  PROCEDURE SetGlbVar(VAR x: Item; fmod, fadr: INTEGER; ftyp: StrPtr);
+  PROCEDURE SetLocVar(VAR x: Item; flev, fadr: INTEGER; ftyp: StrPtr;
+                      findir, fdyn: BOOLEAN);
+
+  (* Core PIR loading, addressing, conversion *)
+  PROCEDURE EmitAddr (VAR x: Item): LONGINT;
+  PROCEDURE LoadVal  (VAR x: Item): LONGINT;
+  PROCEDURE LoadI32  (VAR x: Item): LONGINT;
+  PROCEDURE LoadBool (VAR x: Item): LONGINT;
+  PROCEDURE EmitCast (reg: LONGINT; srcTyp, dstTyp: StrPtr): LONGINT;
+
+  (* Memory & block transfers *)
+  PROCEDURE Move      (VAR src, dst: Item);
+  PROCEDURE MoveBlock (VAR src, dst: Item; sz: INTEGER; isstring: BOOLEAN);
+  PROCEDURE LoadAdr   (VAR x: Item);
+
+  (* Unary & floating ops *)
+  PROCEDURE Neg1      (VAR x: Item);
+  PROCEDURE Abs1      (VAR x: Item);
+  PROCEDURE Cap1      (VAR x: Item);
+  PROCEDURE Com1      (VAR x: Item);
+  PROCEDURE Odd1      (VAR x: Item);
+  PROCEDURE IncDec    (VAR x, amt: Item; isInc: BOOLEAN);
+  PROCEDURE FMonad    (op: Standard; VAR x: Item);
+
+  (* Binary ops & comparisons *)
+  PROCEDURE Add2      (VAR x, y: Item);
+  PROCEDURE Sub2      (VAR x, y: Item);
+  PROCEDURE Mul2      (VAR x, y: Item);
+  PROCEDURE Div2      (VAR x, y: Item);
+  PROCEDURE Mod2      (VAR x, y: Item);
+  PROCEDURE And2      (VAR x, y: Item);
+  PROCEDURE Or2       (VAR x, y: Item);
+  PROCEDURE Eor2      (VAR x, y: Item);
+  PROCEDURE In2       (VAR x, y: Item);
+  PROCEDURE Shi2      (VAR x, y: Item; shiftop: ShiType);
+  PROCEDURE Ash2      (VAR x, y: Item; shiftop: ShiType);
+  PROCEDURE FDyad     (op: Symbol; VAR x, y: Item);
+  PROCEDURE CmpOp     (op: Symbol; VAR x, y: Item);
+  PROCEDURE SetCmpOp  (op: Symbol; VAR x, y: Item);
+  PROCEDURE ConvertTyp(functyp: StrPtr; VAR x: Item);
+
+  (* Indexing, bounds, checks *)
+  PROCEDURE ConIndex   (VAR x: Item; inc: INTEGER);
+  PROCEDURE VarIndex   (VAR x, y: Item; elsize: INTEGER);
+  PROCEDURE GetHigh    (VAR x: Item);
+  PROCEDURE GetHighI32 (VAR x: Item): LONGINT;
+  PROCEDURE CheckRange (VAR x: Item; min, max: INTEGER);
+  PROCEDURE CheckClimit(VAR x: Item; limit: LONGINT);
+  PROCEDURE CheckHigh  (VAR x: Item; hiReg: LONGINT);
+  PROCEDURE CheckPointer(VAR x: Item);
+  PROCEDURE GenHalt    (code: INTEGER);
+
+  (* Procedure prologue / epilogue / calls *)
+  PROCEDURE EmitProcPrologue(procObj: ObjPtr; VAR frameAdr: INTEGER);
+  PROCEDURE EmitStaticLink(calleeLev: INTEGER): LONGINT;
+  PROCEDURE EmitDirectCall(procObj: ObjPtr; slReg: LONGINT;
+                           hasSL: BOOLEAN;
+                           VAR argRegs: ARRAY OF LONGINT;
+                           nArgs: INTEGER;
+                           VAR res: Item);
+  PROCEDURE EmitIndirectCall(fnReg: LONGINT; fnTyp: StrPtr;
+                             VAR argRegs: ARRAY OF LONGINT;
+                             nArgs: INTEGER;
+                             VAR res: Item);
+  PROCEDURE EmitReturn(hasVal: BOOLEAN; VAR x: Item; resTyp: StrPtr);
+  PROCEDURE EmitCondJump(VAR x: Item; falseLbl: INTEGER);
+  PROCEDURE EmitCondJumpBack(VAR x: Item; loopLbl: INTEGER);
+  PROCEDURE EmitJump(lbl: INTEGER);
+
+  PROCEDURE InitM2HM;
+
+END M2HA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

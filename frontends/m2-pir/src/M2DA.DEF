@@ -1,0 +1,120 @@
+DEFINITION MODULE M2DA; (* NW 23.3.85; WH 22.5.85 / 9.1.86  *)
+                        (* HS 19.4.85 / 31.5.86 / 21.3.91 *)
+                        (* PIR v1.0.0 refactoring, 2026   *)
+
+  FROM SYSTEM IMPORT ADDRESS;
+
+  CONST   WordSize   =     16;
+          MaxChar    =   377C;
+          MinInt     = -32767 - 1;
+          MaxInt     =  32767;
+          MinDouble  = -2147483647D - 1D;
+          MaxDouble  =  2147483647D;
+          NilVal     =     0D;
+
+  TYPE    ObjPtr     = POINTER TO Object;
+          StrPtr     = POINTER TO Structure;
+          ParPtr     = POINTER TO Parameter;
+          PDPtr      = POINTER TO PDesc;
+          KeyPtr     = POINTER TO Key;
+
+          ObjClass   = (Header, Const, Typ, Var, Field, Proc, Code, Module, Temp);
+
+          StrForm    = (Undef, Byte, Bool, Char, Int, Enum, Word, LWord, Double,
+                        Range, Real, LongReal, Pointer, Addr, Set, ProcTyp, Opaque,
+                        String, Array, Record);
+
+          Standard   = (Abs, Adr, Cap, Chr, Dec, Excl, Float, FloatD, Halt,
+                        High, Inc, Incl, Long, Max, Min, Odd, Ord,
+                        Short, Size, Tsize, Trunc, TruncD, Val,
+                        Sqrt, Entier, Round, XAsh, XLsh, XRot, XMsk, NonStand);
+
+          ConstValue = RECORD
+                         I:  INTEGER;
+                         D:  LONGINT;
+                         R:  REAL;
+                         X:  LONGREAL;
+                         B:  BOOLEAN;
+                         Ch: CHAR;
+                         S:  BITSET;
+                         prev: ObjPtr;
+                         D0, D1, D2, D3: INTEGER;
+                       END;
+
+          PDesc      = RECORD
+                         forward, exp: BOOLEAN;
+                         num, lev, adr, size: INTEGER;
+                       END;
+
+          Object     = RECORD
+                         name:     INTEGER;  (* index to name buffer *)
+                         typ:      StrPtr;
+                         left,
+                         right,
+                         next:     ObjPtr;
+                         exported: BOOLEAN;
+                         CASE class: ObjClass OF
+                           Header: kind:       ObjClass;  (* Typ, Proc, Module *)
+                                   last, heap: ObjPtr;
+                                   withadr:    INTEGER;
+                         | Const:  conval:     ConstValue;
+                         | Typ:    mod:        ObjPtr;
+                         | Var:    varpar:     BOOLEAN;
+                                   vmod, vlev,
+                                   vadr:       INTEGER;
+                         | Field:  offset:     INTEGER;
+                         | Proc:   pd:         PDPtr;
+                                   firstParam: ParPtr;
+                                   firstLocal: ObjPtr;
+                                   pmod:       INTEGER;
+                         | Code:   firstArg:   ParPtr;
+                                   std:        Standard;
+                         | Module: key:        KeyPtr;
+                                   firstObj,
+                                   root:       ObjPtr;
+                                   modno:      INTEGER;
+                         | Temp:   baseref:    INTEGER;
+                         END;
+                       END;
+
+          Structure  = RECORD
+                         strobj: ObjPtr;  (* object (type) naming structure *)
+                         size, ref: INTEGER;
+                         CASE form: StrForm OF
+                         | Undef, Byte, Bool, Char, Int, Word, LWord, Double,
+                           Real, LongReal, Addr, String: (* no field *)
+                         | Enum:    ConstLink: ObjPtr;
+                                    NofConst:  INTEGER;
+                         | Range:   RBaseTyp:  StrPtr;
+                                    min, max:  INTEGER;
+                         | Pointer: PBaseTyp:  StrPtr;
+                                    BaseId:    INTEGER;  (* forward refs *)
+                         | Set:     SBaseTyp:  StrPtr;
+                         | Array:   ElemTyp,
+                                    IndexTyp:  StrPtr;
+                                    dyn:       BOOLEAN;
+                         | Record:  firstFld:  ObjPtr;
+                         | ProcTyp: firstPar:  ParPtr;
+                                    resTyp:    StrPtr;
+                         | Opaque:  (* no field *)
+                         END;
+                       END;
+
+          Parameter  = RECORD
+                        name: INTEGER; varpar: BOOLEAN; typ: StrPtr; next: ParPtr
+                       END;
+          Key        = RECORD k0, k1, k2: INTEGER END;
+
+  VAR     mainmod, sysmod: ObjPtr;
+          notyp, undftyp, booltyp, chartyp, cardtyp, inttyp,
+          bitstyp, lwordtyp, dbltyp, realtyp, lrltyp, proctyp, stringtyp,
+          addrtyp, wordtyp, bytetyp: StrPtr;
+          rngchk    : BOOLEAN;
+          ovflchk   : BOOLEAN;
+          PtrSize   : INTEGER;
+
+  PROCEDURE ALLOCATE(VAR a: ADDRESS; n: INTEGER);
+  PROCEDURE ResetHeap(a: ADDRESS);
+  PROCEDURE TypeAlign(t: StrPtr): INTEGER;
+
+END M2DA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

@@ -1,0 +1,12 @@
+DEFINITION MODULE Counter;
+
+  TYPE Handle;
+
+  VAR GlobalCount: INTEGER;
+
+  PROCEDURE New(init: INTEGER): Handle;
+  PROCEDURE Bump(h: Handle; delta: INTEGER);
+  PROCEDURE Get(h: Handle): INTEGER;
+  PROCEDURE Free(VAR h: Handle);
+
+END Counter.
