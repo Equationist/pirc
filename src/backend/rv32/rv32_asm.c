@@ -20,9 +20,23 @@ typedef struct {
     PirAsmBaseCtx   base;
     uint32_t        local_seq;
     const uint32_t *blk_redir;
+    const uint64_t *blk_est_word;
+    uint32_t        nblocks;
+    uint32_t        cur_blk;
     bool            need_branch_relax;
     PirConstPool    f64_pool;
 } Rv32AsmCtx;
+
+static bool rv32_branch_needs_relax(const Rv32AsmCtx *ctx, uint32_t tgt_blk) {
+    if (ctx->need_branch_relax || !ctx->blk_est_word ||
+        ctx->cur_blk >= ctx->nblocks || tgt_blk >= ctx->nblocks) {
+        return true;
+    }
+    uint64_t dist = (tgt_blk > ctx->cur_blk)
+        ? (ctx->blk_est_word[tgt_blk] - ctx->blk_est_word[ctx->cur_blk])
+        : (ctx->blk_est_word[ctx->cur_blk + 1u] - ctx->blk_est_word[tgt_blk]);
+    return dist > 750u;
+}
 
 static uint32_t redir_blk(const Rv32AsmCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
@@ -63,7 +77,7 @@ static void emit_bcc(Rv32AsmCtx *ctx, const MFunc *mf, MCond c,
     FILE *out = ctx->base.out;
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     bool swap = false;
-    if (ctx->need_branch_relax) {
+    if (rv32_branch_needs_relax(ctx, dst_blk)) {
         const char *inv = pir_asm_rv_bcc_mnem(pir_asm_invert_cond(c), &swap);
         const char *a = swap ? rs2 : rs1;
         const char *b = swap ? rs1 : rs2;
@@ -518,14 +532,21 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
 
     ctx->f64_pool.len = 0u;
 
+    uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_est_word) abort();
     uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        blk_est_word[b] = total_words;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             total_words += rv32_max_inst_words(&blk->insts.data[j]);
         }
     }
-    ctx->need_branch_relax = (total_words > 750u);
+    blk_est_word[mf->blocks.len] = total_words;
+    ctx->blk_est_word      = blk_est_word;
+    ctx->nblocks           = mf->blocks.len;
+    ctx->cur_blk           = 0u;
+    ctx->need_branch_relax = false;
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
@@ -533,13 +554,16 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     ctx->blk_redir = blk_redir;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_rv_needs_sym_quote);
-    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true, emit_inst, ctx);
+    pir_asm_emit_blocks_tracked(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true,
+                                emit_inst, ctx, &ctx->cur_blk);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_rv_needs_sym_quote);
     pir_asm_emit_const_pool(out, target, mf->fn_index, &ctx->f64_pool, "FC", ".quad");
     pir_const_pool_free(&ctx->f64_pool);
 
-    ctx->blk_redir = NULL;
+    ctx->blk_redir    = NULL;
+    ctx->blk_est_word = NULL;
+    free(blk_est_word);
     free(blk_redir);
     free(blk_skip);
     return true;

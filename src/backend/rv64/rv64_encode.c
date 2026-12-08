@@ -47,6 +47,9 @@ typedef struct {
     uint32_t             cur_sec;
     uint32_t             cur_fn_idx;
     const uint32_t      *blk_redir;
+    const uint64_t      *blk_est_word;
+    uint32_t             nblocks;
+    uint32_t             cur_blk;
     bool                 need_branch_relax;
     uint32_t             local_seq;
     Rv64Fixup           *fixups;
@@ -214,7 +217,8 @@ static void enc_bcc_info(MCond c, uint32_t *out_f3, bool *out_swap) {
 static void enc_bcc_block(Rv64EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc, uint32_t tgt_blk) {
     uint32_t f3 = 0u;
     bool swap = false;
-    if (!ctx->need_branch_relax) {
+    if (!rv64_branch_needs_relax(ctx->blk_est_word, ctx->nblocks, ctx->cur_blk, tgt_blk,
+                                 ctx->need_branch_relax)) {
         enc_bcc_info(cc, &f3, &swap);
         uint32_t a = swap ? rs2 : rs1;
         uint32_t b = swap ? rs1 : rs2;
@@ -1262,14 +1266,21 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->cur_fn_idx = mf->fn_index;
     ctx->fix_len    = 0u;
 
+    uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_est_word) abort();
     uint64_t total_words = 0u;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        blk_est_word[b] = total_words;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             total_words += rv64_max_inst_words(&blk->insts.data[j]);
         }
     }
-    ctx->need_branch_relax = (total_words > RV64_BRANCH_RELAX_THRESHOLD);
+    blk_est_word[mf->blocks.len] = total_words;
+    ctx->blk_est_word      = blk_est_word;
+    ctx->nblocks           = mf->blocks.len;
+    ctx->cur_blk           = 0u;
+    ctx->need_branch_relax = false;
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
@@ -1331,6 +1342,7 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
 
         for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
             if (blk_skip && blk_skip[b]) continue;
+            ctx->cur_blk = b;
             blk_off[b] = cur_pos(ctx);
             uint32_t next_live = UINT32_MAX;
             for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
@@ -1409,7 +1421,9 @@ static bool rv64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, con
     ctx->fix_len   = 0u;
     ctx->fix_cap   = 0u;
     free(blk_off);
-    ctx->blk_redir = NULL;
+    ctx->blk_redir    = NULL;
+    ctx->blk_est_word = NULL;
+    free(blk_est_word);
     free(blk_redir);
     free(blk_skip);
     return ok;

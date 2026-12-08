@@ -1571,7 +1571,14 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
          *    interval (rematerializable constants have weight 0; ties broken by furthest end),
          *    only if it is cheaper (or equal score and ends strictly later) than cur. */
         bool use_density = (mf->target &&
-                            (mf->target->arch == PIR_ARCH_THUMB2 ||
+                            (mf->target->arch == PIR_ARCH_X86_64 ||
+                             mf->target->arch == PIR_ARCH_I386 ||
+                             mf->target->arch == PIR_ARCH_ARM32 ||
+                             mf->target->arch == PIR_ARCH_THUMB2 ||
+                             mf->target->arch == PIR_ARCH_THUMB1 ||
+                             mf->target->arch == PIR_ARCH_M68K ||
+                             mf->target->arch == PIR_ARCH_XTENSA ||
+                             mf->target->arch == PIR_ARCH_S390X ||
                              mf->target->arch == PIR_ARCH_AVR ||
                              mf->target->arch == PIR_ARCH_MSP430));
         uint64_t cur_w = use_density ? iv_spill_score(cur)

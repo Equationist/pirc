@@ -50,7 +50,7 @@ Options:
   -c                  Compile source file(s) into the program library only
   --main=<unit>       Specify main library procedure name for binding
   --bind <unit>       Bind and link main library procedure from library (-L)
-  -O0 | -O1 | -O2     Optimization level passed to pirc (default: -O2)
+  -O0 | -O1 | -O2 | -O3  Optimization level passed to pirc (default: -O2)
   --target=<triple>   Target triple (default: pirc host triple)
   --no-checks         Suppress Ada runtime range/index/overflow checks
   --checks            Enable Ada runtime checks (default)
@@ -107,7 +107,7 @@ while [ $# -gt 0 ]; do
         --main) require_arg "$1" "$#"; shift; require_nonempty "--main" "$1"; MAIN_UNIT="$1" ;;
         --bind) require_arg "$1" "$#"; shift; require_nonempty "--bind" "$1"; BIND_ONLY=1; MAIN_UNIT="$1" ;;
         --bind=*) BIND_ONLY=1; MAIN_UNIT="${1#--bind=}"; require_nonempty "--bind" "$MAIN_UNIT" ;;
-        -O0|-O1|-O2) OPT="$1" ;;
+        -O0|-O1|-O2|-O3) OPT="$1" ;;
         --target=*) TARGET="${1#--target=}"; require_nonempty "--target" "$TARGET" ;;
         --target) require_arg "$1" "$#"; shift; require_nonempty "--target" "$1"; TARGET="$1" ;;
         --no-checks) CHECKS_FLAG="--no-checks" ;;

@@ -12,7 +12,7 @@
 #include "common/diag.h"
 #include "ir/ir.h"
 
-/* Run LIR optimization pipeline at opt_level (0, 1, or 2). */
+/* Run LIR optimization pipeline at opt_level (0, 1, 2, or 3). */
 bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, PirDiag *diag);
 
 /* Prune defined PIR_LINK_INTERNAL functions unreachable from all external roots. */
@@ -20,14 +20,18 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 
 /* Individual LIR optimization passes */
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
-void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, bool aggressive);
+void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
+bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_edge_split(PirModule *mod, PirFunction *fn);
 void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
+void pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                    bool aggressive, bool o3);
 void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
 bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
 void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
 
 /* Centralized instruction effect flags (single source of truth for all opt passes) */

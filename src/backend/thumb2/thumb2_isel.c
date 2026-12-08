@@ -4232,6 +4232,36 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             uint8_t w = t2_val_width(inst->ty);
             uint32_t bits = (uint32_t)w * 8u;
             bool is_rotl = (inst->op == PIR_OP_ROTL);
+            if (w == 4u && c->target->arch == PIR_ARCH_THUMB1) {
+                MVReg lhs = mat_op(c, &inst->operands[0], loc);
+                if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                    uint32_t k = pir_isel_eval_imm_u32(&inst->operands[1]) & 31u;
+                    uint32_t rk = is_rotl ? ((32u - k) & 31u) : k;
+                    if (rk == 0u) {
+                        emit_copy(c, dst, lhs, 4u, loc);
+                    } else {
+                        MVReg cnt = new_gp(c);
+                        emit_li(c, cnt, rk, loc);
+                        MInst ror = minst_make_3(MI_T2_LSR, 4u, loc,
+                            mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+                        ror.aux_id = 1u; /* Thumb-1 RORS Rdn, Rm */
+                        emit(c, ror);
+                    }
+                } else {
+                    MVReg rhs = mat_op(c, &inst->operands[1], loc);
+                    MVReg cnt = rhs;
+                    if (is_rotl) {
+                        cnt = new_gp(c);
+                        emit(c, minst_make_2(MI_T2_NEG, 4u, loc,
+                            mop_vreg_def(cnt), mop_vreg_use(rhs)));
+                    }
+                    MInst ror = minst_make_3(MI_T2_LSR, 4u, loc,
+                        mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+                    ror.aux_id = 1u; /* Thumb-1 RORS Rdn, Rm */
+                    emit(c, ror);
+                }
+                return;
+            }
             if (w == 4u && (c->target->arch == PIR_ARCH_THUMB2 || c->target->arch == PIR_ARCH_ARM32)) {
                 MVReg lhs = mat_op(c, &inst->operands[0], loc);
                 if (inst->operands[1].kind == PIR_OPER_IMM_INT) {

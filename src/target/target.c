@@ -286,7 +286,10 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
-                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_WASM32);
+                                   out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_S390X ||
+                                   out->arch == PIR_ARCH_I386  || out->arch == PIR_ARCH_ARM32  ||
+                                   out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_THUMB1 ||
+                                   out->arch == PIR_ARCH_WASM32);
     out->caps.has_hw_bitrev     = (out->arch == PIR_ARCH_ARM64);
     out->abi_supports_byval_size =
         (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||

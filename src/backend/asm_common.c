@@ -1467,15 +1467,16 @@ bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod,
     return pir_asm_emit_module_footer(ctx->out, mod, target);
 }
 
-void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *target,
-                         const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
-                         MOpcode jmp_op, bool use_bb_label,
-                         PirAsmEmitInstFn emit_inst, void *ctx) {
+void pir_asm_emit_blocks_tracked(FILE *out, const PirModule *mod, const PirTargetSpec *target,
+                                 const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
+                                 MOpcode jmp_op, bool use_bb_label,
+                                 PirAsmEmitInstFn emit_inst, void *ctx, uint32_t *cur_blk_out) {
     const char *lp = pir_asm_lbl_pfx(target);
     uint32_t nb = mf->blocks.len;
     PirDwarfLocState loc_st = { 0u, false };
     for (uint32_t b = 0u; b < nb; ++b) {
         if (b > 0u && blk_skip && blk_skip[b]) continue;
+        if (cur_blk_out) *cur_blk_out = b;
         const MBlock *blk = &mf->blocks.data[b];
         if (b > 0u) {
             if (use_bb_label) {
@@ -1498,6 +1499,14 @@ void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *t
             emit_inst(ctx, mf, ins);
         }
     }
+}
+
+void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *target,
+                         const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
+                         MOpcode jmp_op, bool use_bb_label,
+                         PirAsmEmitInstFn emit_inst, void *ctx) {
+    pir_asm_emit_blocks_tracked(out, mod, target, mf, blk_redir, blk_skip,
+                                jmp_op, use_bb_label, emit_inst, ctx, NULL);
 }
 
 uint32_t pir_const_pool_add(PirConstPool *pool, uint64_t bits, uint8_t width) {

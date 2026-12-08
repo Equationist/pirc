@@ -272,9 +272,27 @@ typedef struct {
     uint32_t   src_line;
     bool       ok;
     bool       has_nonzero_off;
+    bool       has_bitcast;
     uint32_t   nslices;
     SroaSlice  slices[SROA_MAX_SLICES];
 } SroaCand;
+
+static bool sroa_types_bitcastable(PirType a, PirType b, const PirTargetSpec *target) {
+    if (a.kind != PIR_TYPE_SCALAR || b.kind != PIR_TYPE_SCALAR) return false;
+    uint32_t max_bits = (target && target->caps.max_int_bits > 0u) ? target->caps.max_int_bits : 64u;
+    if (max_bits < 32u) return false;
+    PirScalarType sa = a.u.scalar, sb = b.u.scalar;
+    if ((sa == PIR_SCALAR_F32 && sb == PIR_SCALAR_I32) ||
+        (sa == PIR_SCALAR_I32 && sb == PIR_SCALAR_F32)) {
+        return true;
+    }
+    if (max_bits >= 64u &&
+        ((sa == PIR_SCALAR_F64 && sb == PIR_SCALAR_I64) ||
+         (sa == PIR_SCALAR_I64 && sb == PIR_SCALAR_F64))) {
+        return true;
+    }
+    return false;
+}
 
 static uint32_t sroa_type_bytes(PirType ty, uint8_t ptr_bytes) {
     if (!pir_type_is_ssa(ty)) return 0u;
@@ -294,7 +312,8 @@ static void sroa_disqualify_ops(const PirOperand *ops, uint32_t n,
 }
 
 static void sroa_record_access(SroaCand *cand, int64_t off, PirType ty, uint32_t flags,
-                               uint32_t align, uint8_t ptr_bytes) {
+                               uint32_t align, uint8_t ptr_bytes,
+                               const PirTargetSpec *target) {
     if (!cand->ok) return;
     if ((flags & PIR_FLAG_VOLATILE) != 0u) { cand->ok = false; return; }
     uint32_t sz = sroa_type_bytes(ty, ptr_bytes);
@@ -307,7 +326,16 @@ static void sroa_record_access(SroaCand *cand, int64_t off, PirType ty, uint32_t
     for (uint32_t k = 0u; k < cand->nslices; ++k) {
         SroaSlice *sl = &cand->slices[k];
         if (sl->offset == off && sl->size == sz) {
-            if (!pir_type_eq(sl->ty, ty)) cand->ok = false;
+            if (!pir_type_eq(sl->ty, ty)) {
+                if (sroa_types_bitcastable(sl->ty, ty, target)) {
+                    cand->has_bitcast = true;
+                    if (pir_type_is_float(ty) && !pir_type_is_float(sl->ty)) {
+                        sl->ty = ty;
+                    }
+                } else {
+                    cand->ok = false;
+                }
+            }
             if (eff_al > sl->max_align) sl->max_align = eff_al;
             return;
         }
@@ -328,7 +356,302 @@ static void sroa_record_access(SroaCand *cand, int64_t off, PirType ty, uint32_t
     ns->new_alloca_val = PIR_INVALID_ID;
 }
 
-static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
+static uint64_t sroa_byte_mask(int64_t off, uint64_t len) {
+    if (off < 0 || len == 0u || (uint64_t)off >= 64u || len > 64u - (uint64_t)off) {
+        return 0u;
+    }
+    uint64_t m = (len == 64u) ? UINT64_MAX : ((UINT64_C(1) << len) - UINT64_C(1));
+    return m << (uint64_t)off;
+}
+
+/* Expand small constant-size memcpy/memmove involving local allocas into scalar
+ * load/store sequences (all loads before all stores so memmove overlap is exact),
+ * ONLY when every copied byte is provably initialized in-block (either written to
+ * the source alloca before the copy or unconditionally read from the destination
+ * alloca after the copy, guaranteeing no uninitialized padding bytes are read). */
+static void sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
+                                         uint8_t ptr_bytes,
+                                         const PirTargetSpec *target) {
+    if (!target || (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64)) {
+        return;
+    }
+    uint32_t nvals = fn->values.len;
+    if (nvals == 0u || fn->blocks.len == 0u) return;
+
+    int32_t *val_alloc = (int32_t *)malloc(nvals * sizeof(int32_t));
+    int64_t *val_off   = (int64_t *)calloc(nvals, sizeof(int64_t));
+    if (!val_alloc || !val_off) abort();
+    for (uint32_t v = 0u; v < nvals; ++v) val_alloc[v] = -1;
+
+    uint32_t nallocas = 0u;
+    const PirBlock *entry = &fn->blocks.data[0];
+    for (uint32_t j = 0u; j < entry->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[entry->insts.data[j]];
+        if (ins->op == PIR_OP_ALLOCA_PTR && ins->results[0] < nvals &&
+            ins->imm_u64 > 0u && ins->imm_u64 <= 64u) {
+            val_alloc[ins->results[0]] = (int32_t)nallocas++;
+            val_off[ins->results[0]]   = 0;
+        }
+    }
+    if (nallocas == 0u) {
+        free(val_off);
+        free(val_alloc);
+        return;
+    }
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        bool changed = false;
+        for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
+                    ins->results[0] < nvals && val_alloc[ins->results[0]] < 0 &&
+                    ins->operands[0].kind == PIR_OPER_VAL &&
+                    ins->operands[0].u.val < nvals &&
+                    val_alloc[ins->operands[0].u.val] >= 0) {
+                    int64_t delta = 0;
+                    if (pir_op_const_i64(fn, ins->operands[1], &delta)) {
+                        int64_t bo = val_off[ins->operands[0].u.val];
+                        if (!((delta > 0 && bo > INT64_MAX - delta) ||
+                              (delta < 0 && bo < INT64_MIN - delta))) {
+                            val_alloc[ins->results[0]] = val_alloc[ins->operands[0].u.val];
+                            val_off[ins->results[0]]   = bo + delta;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    uint64_t *written = (uint64_t *)calloc(nallocas, sizeof(uint64_t));
+    if (!written) abort();
+
+    PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
+    PirType i64_ty = pir_type_scalar(PIR_SCALAR_I64);
+    PirType i32_ty = pir_type_scalar(PIR_SCALAR_I32);
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        bool blk_has = false;
+        uint32_t ninst = fn->blocks.data[b].insts.len;
+        for (uint32_t j = 0u; j < ninst; ++j) {
+            const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+            PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
+            if ((mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) &&
+                ins->results[0] == PIR_INVALID_ID && ins->unwind_lpad_id == 0u &&
+                ins->operand_count == 4u) {
+                blk_has = true;
+                break;
+            }
+        }
+        if (!blk_has) continue;
+
+        for (int rep = 0; rep < 3; ++rep) {
+            bool rep_changed = false;
+            ninst = fn->blocks.data[b].insts.len;
+            memset(written, 0, nallocas * sizeof(uint64_t));
+            PirInstIdVec out = {NULL, 0u, 0u};
+            for (uint32_t j = 0u; j < ninst; ++j) {
+                PirInstId iid = fn->blocks.data[b].insts.data[j];
+                PirInst copy = fn->insts.data[iid];
+
+                if (copy.op == PIR_OP_STORE && copy.operand_count == 2u &&
+                    copy.operands[0].kind != PIR_OPER_UNDEF &&
+                    copy.operands[1].kind == PIR_OPER_VAL && copy.operands[1].u.val < nvals) {
+                    int32_t ai = val_alloc[copy.operands[1].u.val];
+                    if (ai >= 0) {
+                        uint32_t sz = sroa_type_bytes(copy.ty, ptr_bytes);
+                        written[ai] |= sroa_byte_mask(val_off[copy.operands[1].u.val], (uint64_t)sz);
+                    }
+                }
+
+                PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, &copy);
+                uint64_t nbytes = 0u;
+                if ((mk == PIR_STDLIB_MEM_MEMCPY || mk == PIR_STDLIB_MEM_MEMMOVE) &&
+                    copy.results[0] == PIR_INVALID_ID && copy.unwind_lpad_id == 0u &&
+                    copy.operand_count == 4u &&
+                    copy.operands[1].kind == PIR_OPER_VAL && copy.operands[1].u.val < nvals &&
+                    copy.operands[2].kind == PIR_OPER_VAL && copy.operands[2].u.val < nvals &&
+                    fn->values.data[copy.operands[1].u.val].type.addrspace == 0u &&
+                    fn->values.data[copy.operands[2].u.val].type.addrspace == 0u &&
+                    pir_op_const_int(fn, copy.operands[3], &nbytes) &&
+                    nbytes >= 4u && nbytes <= 64u && (nbytes % 4u) == 0u) {
+                    int32_t da = val_alloc[copy.operands[1].u.val];
+                    int32_t sa = val_alloc[copy.operands[2].u.val];
+                    bool safe_no_pad = false;
+                    if (sa >= 0) {
+                        uint64_t sm = sroa_byte_mask(val_off[copy.operands[2].u.val], nbytes);
+                        if (sm != 0u && (written[sa] & sm) == sm) {
+                            safe_no_pad = true;
+                        }
+                    }
+                    if (!safe_no_pad && da >= 0) {
+                        uint64_t dm = sroa_byte_mask(val_off[copy.operands[1].u.val], nbytes);
+                        if (dm != 0u) {
+                            uint64_t rmask = 0u;
+                            for (uint32_t k = j + 1u; k < ninst && (rmask & dm) != dm; ++k) {
+                                const PirInst *ni = &fn->insts.data[fn->blocks.data[b].insts.data[k]];
+                                if (ni->op == PIR_OP_LOAD && (ni->flags & PIR_FLAG_VOLATILE) == 0u &&
+                                    ni->operand_count >= 1u &&
+                                    ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals &&
+                                    val_alloc[ni->operands[0].u.val] == da) {
+                                    uint32_t sz = sroa_type_bytes(ni->ty, ptr_bytes);
+                                    rmask |= sroa_byte_mask(val_off[ni->operands[0].u.val], (uint64_t)sz);
+                                } else if (ni->op == PIR_OP_LOAD && (ni->flags & PIR_FLAG_VOLATILE) == 0u &&
+                                           ni->operand_count >= 1u &&
+                                           ni->operands[0].kind == PIR_OPER_VAL &&
+                                           ni->operands[0].u.val < nvals &&
+                                           val_alloc[ni->operands[0].u.val] >= 0) {
+                                    /* Non-volatile load from another local alloca cannot fault or mutate da. */
+                                } else if (ni->op == PIR_OP_STORE && (ni->flags & PIR_FLAG_VOLATILE) == 0u &&
+                                           ni->operand_count == 2u &&
+                                           ni->operands[1].kind == PIR_OPER_VAL &&
+                                           ni->operands[1].u.val < nvals &&
+                                           val_alloc[ni->operands[1].u.val] >= 0 &&
+                                           val_alloc[ni->operands[1].u.val] != da) {
+                                    /* Non-volatile store to another local alloca cannot overwrite da or fault. */
+                                } else if ((pir_inst_effects(mod, fn, ni) &
+                                            (PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM)) != 0u) {
+                                    break;
+                                }
+                            }
+                            if ((rmask & dm) == dm) {
+                                safe_no_pad = true;
+                            }
+                        }
+                    }
+                    if (safe_no_pad) {
+                        rep_changed = true;
+                        if (da >= 0) {
+                            written[da] |= sroa_byte_mask(val_off[copy.operands[1].u.val], nbytes);
+                        }
+                        PirOperand dst_op = copy.operands[1];
+                        PirOperand src_op = copy.operands[2];
+                        pir_op_strip_call_meta(&dst_op);
+                        pir_op_strip_call_meta(&src_op);
+                        uint32_t step = ((nbytes % 8u) == 0u) ? 8u : 4u;
+                        PirType cty = (step == 8u) ? i64_ty : i32_ty;
+                        /* Prefer float chunk type when the local dst/src alloca is accessed as f64/f32
+                         * in this block, avoiding redundant GPR<->FP bitcast moves after SROA. */
+                        if (da >= 0 || sa >= 0) {
+                            PirType fty = pir_type_scalar(step == 8u ? PIR_SCALAR_F64 : PIR_SCALAR_F32);
+                            bool saw_f = false, saw_other = false;
+                            for (uint32_t k = 0u; k < ninst && !saw_other; ++k) {
+                                const PirInst *ni = &fn->insts.data[fn->blocks.data[b].insts.data[k]];
+                                int32_t pa = -1;
+                                if (ni->op == PIR_OP_LOAD && ni->operand_count >= 1u &&
+                                    ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals) {
+                                    pa = val_alloc[ni->operands[0].u.val];
+                                } else if (ni->op == PIR_OP_STORE && ni->operand_count == 2u &&
+                                           ni->operands[1].kind == PIR_OPER_VAL && ni->operands[1].u.val < nvals) {
+                                    pa = val_alloc[ni->operands[1].u.val];
+                                }
+                                if (pa >= 0 && (pa == da || pa == sa)) {
+                                    if (pir_type_eq(ni->ty, fty)) saw_f = true;
+                                    else saw_other = true;
+                                }
+                            }
+                            if (saw_f && !saw_other) cty = fty;
+                        }
+                        uint32_t nchunks = (uint32_t)(nbytes / step);
+                        PirValueId vals[16];
+                        uint32_t sline = copy.src_line, sloc = copy.loc_idx;
+
+                        for (uint32_t k = 0u; k < nchunks; ++k) {
+                            PirOperand sp = src_op;
+                            if (k > 0u) {
+                                PirValueId pv = pir_fn_new_val(mod, fn, "mcp_s", ptr_ty, b, PIR_INVALID_ID, 0u);
+                                PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, sline, sloc);
+                                pa.operand_count = 2u;
+                                pa.operands      = pir_alloc_ops(mod, 2u);
+                                pa.operands[0]   = src_op;
+                                pa.operands[1]   = pir_op_imm_i((uint64_t)(k * step), false, i64_ty);
+                                pa.results[0]    = pv;
+                                pir_fn_append_inst(fn, &out, pa);
+                                sp = pir_op_val(pv, ptr_ty);
+                            }
+                            PirValueId lv = pir_fn_new_val(mod, fn, "mcp_v", cty, b, PIR_INVALID_ID, 0u);
+                            PirInst ld = pir_make_inst(PIR_OP_LOAD, cty, sline, sloc);
+                            ld.align         = 1u;
+                            ld.operand_count = 1u;
+                            ld.operands      = pir_alloc_ops(mod, 1u);
+                            ld.operands[0]   = sp;
+                            ld.results[0]    = lv;
+                            pir_fn_append_inst(fn, &out, ld);
+                            vals[k] = lv;
+                        }
+                        for (uint32_t k = 0u; k < nchunks; ++k) {
+                            PirOperand dp = dst_op;
+                            if (k > 0u) {
+                                PirValueId pv = pir_fn_new_val(mod, fn, "mcp_d", ptr_ty, b, PIR_INVALID_ID, 0u);
+                                PirInst pa = pir_make_inst(PIR_OP_PTR_ADD, i64_ty, sline, sloc);
+                                pa.operand_count = 2u;
+                                pa.operands      = pir_alloc_ops(mod, 2u);
+                                pa.operands[0]   = dst_op;
+                                pa.operands[1]   = pir_op_imm_i((uint64_t)(k * step), false, i64_ty);
+                                pa.results[0]    = pv;
+                                pir_fn_append_inst(fn, &out, pa);
+                                dp = pir_op_val(pv, ptr_ty);
+                            }
+                            PirInst st = pir_make_inst(PIR_OP_STORE, cty, sline, sloc);
+                            st.align         = 1u;
+                            st.operand_count = 2u;
+                            st.operands      = pir_alloc_ops(mod, 2u);
+                            st.operands[0]   = pir_op_val(vals[k], cty);
+                            st.operands[1]   = dp;
+                            pir_fn_append_inst(fn, &out, st);
+                        }
+                        continue;
+                    }
+                }
+                PIR_VEC_PUSH(&out, iid);
+            }
+            PIR_VEC_FREE(&fn->blocks.data[b].insts);
+            fn->blocks.data[b].insts = out;
+            if (!rep_changed) break;
+            /* Grow val_alloc/val_off for newly created ptr_add values before next pass. */
+            if (fn->values.len > nvals) {
+                uint32_t new_n = fn->values.len;
+                int32_t *na = (int32_t *)realloc(val_alloc, new_n * sizeof(int32_t));
+                int64_t *no = (int64_t *)realloc(val_off, new_n * sizeof(int64_t));
+                if (!na || !no) abort();
+                val_alloc = na;
+                val_off   = no;
+                for (uint32_t v = nvals; v < new_n; ++v) {
+                    val_alloc[v] = -1;
+                    val_off[v]   = 0;
+                }
+                nvals = new_n;
+                for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[fn->blocks.data[b].insts.data[j]];
+                    if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
+                        ins->results[0] < nvals && val_alloc[ins->results[0]] < 0 &&
+                        ins->operands[0].kind == PIR_OPER_VAL &&
+                        ins->operands[0].u.val < nvals &&
+                        val_alloc[ins->operands[0].u.val] >= 0) {
+                        int64_t delta = 0;
+                        if (pir_op_const_i64(fn, ins->operands[1], &delta)) {
+                            int64_t bo = val_off[ins->operands[0].u.val];
+                            if (!((delta > 0 && bo > INT64_MAX - delta) ||
+                                  (delta < 0 && bo < INT64_MIN - delta))) {
+                                val_alloc[ins->results[0]] = val_alloc[ins->operands[0].u.val];
+                                val_off[ins->results[0]]   = bo + delta;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(written);
+    free(val_off);
+    free(val_alloc);
+}
+
+static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
+                     const PirTargetSpec *target) {
+    sroa_expand_small_mem_copies(mod, fn, ptr_bytes, target);
     uint32_t nvals = fn->values.len;
     if (nvals == 0u || fn->blocks.len == 0u) return;
 
@@ -434,7 +757,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                     int32_t ci = val_base[ins->operands[0].u.val];
                     if (ci >= 0) {
                         sroa_record_access(&cands.data[ci], val_off[ins->operands[0].u.val],
-                                           ins->ty, ins->flags, ins->align, ptr_bytes);
+                                           ins->ty, ins->flags, ins->align, ptr_bytes, target);
                     }
                 }
             } else if (ins->op == PIR_OP_STORE) {
@@ -443,7 +766,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                     int32_t ci = val_base[ins->operands[1].u.val];
                     if (ci >= 0) {
                         sroa_record_access(&cands.data[ci], val_off[ins->operands[1].u.val],
-                                           ins->ty, ins->flags, ins->align, ptr_bytes);
+                                           ins->ty, ins->flags, ins->align, ptr_bytes, target);
                     }
                 }
             } else if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
@@ -463,7 +786,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
 
     for (uint32_t ci = 0u; ci < cands.len; ++ci) {
         SroaCand *sc = &cands.data[ci];
-        if (!sc->ok || !sc->has_nonzero_off || sc->nslices == 0u) {
+        if (!sc->ok || (!sc->has_nonzero_off && !sc->has_bitcast) || sc->nslices == 0u) {
             sc->ok = false;
             continue;
         }
@@ -482,12 +805,13 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
     }
 
     if (any_split) {
-        /* Rewrite loads/stores to point directly at slice allocas and drop dead base/ptr_adds. */
+        /* Rewrite loads/stores to point directly at slice allocas (bitcasting same-size
+         * float/int punning into the canonical slice type) and drop dead base/ptr_adds. */
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-            PirBlock *blk = &fn->blocks.data[b];
-            uint32_t out_j = 0u;
-            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-                PirInstId iid = blk->insts.data[j];
+            PirInstIdVec out = {NULL, 0u, 0u};
+            uint32_t ninst = fn->blocks.data[b].insts.len;
+            for (uint32_t j = 0u; j < ninst; ++j) {
+                PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst *ins = &fn->insts.data[iid];
                 if ((ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_PTR_ADD) &&
                     ins->results[0] < nvals && val_base[ins->results[0]] >= 0 &&
@@ -514,7 +838,28 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                         const SroaCand *sc = &cands.data[ci];
                         for (uint32_t k = 0u; k < sc->nslices; ++k) {
                             if (sc->slices[k].offset == off) {
-                                ins->operands[0] = pir_op_val(sc->slices[k].new_alloca_val, ptr_ty);
+                                PirType sl_ty = sc->slices[k].ty;
+                                PirValueId sl_alloca = sc->slices[k].new_alloca_val;
+                                if (pir_type_eq(ins->ty, sl_ty)) {
+                                    ins->operands[0] = pir_op_val(sl_alloca, ptr_ty);
+                                } else {
+                                    uint32_t sline = ins->src_line, sloc = ins->loc_idx;
+                                    uint32_t al = ins->align;
+                                    PirValueId tmp = pir_fn_new_val(mod, fn, "sroa_l", sl_ty, b, PIR_INVALID_ID, 0u);
+                                    PirInst ld = pir_make_inst(PIR_OP_LOAD, sl_ty, sline, sloc);
+                                    ld.align         = al;
+                                    ld.operand_count = 1u;
+                                    ld.operands      = pir_alloc_ops(mod, 1u);
+                                    ld.operands[0]   = pir_op_val(sl_alloca, ptr_ty);
+                                    ld.results[0]    = tmp;
+                                    pir_fn_append_inst(fn, &out, ld);
+                                    ins = &fn->insts.data[iid];
+                                    ins->op            = PIR_OP_BITCAST;
+                                    ins->flags         = PIR_FLAG_NONE;
+                                    ins->align         = 0u;
+                                    ins->operands[0]   = pir_op_val(tmp, sl_ty);
+                                    ins->operand_count = 1u;
+                                }
                                 break;
                             }
                         }
@@ -527,15 +872,35 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes) {
                         const SroaCand *sc = &cands.data[ci];
                         for (uint32_t k = 0u; k < sc->nslices; ++k) {
                             if (sc->slices[k].offset == off) {
-                                ins->operands[1] = pir_op_val(sc->slices[k].new_alloca_val, ptr_ty);
+                                PirType sl_ty = sc->slices[k].ty;
+                                PirValueId sl_alloca = sc->slices[k].new_alloca_val;
+                                if (pir_type_eq(ins->ty, sl_ty)) {
+                                    ins->operands[1] = pir_op_val(sl_alloca, ptr_ty);
+                                } else {
+                                    uint32_t sline = ins->src_line, sloc = ins->loc_idx;
+                                    PirOperand orig_val = ins->operands[0];
+                                    orig_val.type = ins->ty;
+                                    PirValueId tmp = pir_fn_new_val(mod, fn, "sroa_s", sl_ty, b, PIR_INVALID_ID, 0u);
+                                    PirInst bc = pir_make_inst(PIR_OP_BITCAST, sl_ty, sline, sloc);
+                                    bc.operand_count = 1u;
+                                    bc.operands      = pir_alloc_ops(mod, 1u);
+                                    bc.operands[0]   = orig_val;
+                                    bc.results[0]    = tmp;
+                                    pir_fn_append_inst(fn, &out, bc);
+                                    ins = &fn->insts.data[iid];
+                                    ins->ty          = sl_ty;
+                                    ins->operands[0] = pir_op_val(tmp, sl_ty);
+                                    ins->operands[1] = pir_op_val(sl_alloca, ptr_ty);
+                                }
                                 break;
                             }
                         }
                     }
                 }
-                blk->insts.data[out_j++] = iid;
+                PIR_VEC_PUSH(&out, iid);
             }
-            blk->insts.len = out_j;
+            PIR_VEC_FREE(&fn->blocks.data[b].insts);
+            fn->blocks.data[b].insts = out;
         }
 
         /* Prepend new scalar allocas to entry block. */
@@ -558,7 +923,7 @@ void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *targe
     if (pir_fn_has_returns_twice(mod, fn)) return;
 
     uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
-    run_sroa(mod, fn, ptr_bytes);
+    run_sroa(mod, fn, ptr_bytes, target);
 
     uint32_t nvals = fn->values.len;
     int32_t *val_to_slot = (int32_t *)malloc(nvals * sizeof(int32_t));

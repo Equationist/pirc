@@ -426,6 +426,17 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
+        case MI_X64_ALU_MI: {
+            const char *m = (ins->aux_id == (uint32_t)MI_X64_ADD_RI) ? "add"
+                          : (ins->aux_id == (uint32_t)MI_X64_SUB_RI) ? "sub"
+                          : (ins->aux_id == (uint32_t)MI_X64_AND_RI) ? "and"
+                          : (ins->aux_id == (uint32_t)MI_X64_OR_RI)  ? "or" : "xor";
+            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
+            fprintf(out, "\t%s %s %s, %" PRId64 "\n", m,
+                    pir_asm_x86_ptr_qual(ins->width), mem, ins->ops[0].u.imm);
+            return;
+        }
+
         case MI_X64_CMP_RM:
         case MI_X64_CMP_RM_IDX: {
             if (ins->op == MI_X64_CMP_RM) {
@@ -511,7 +522,10 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_BSF:
-            fprintf(out, "\tbsf %s, %s\n",
+            /* rep bsf (0xF3 0x0F 0xBC) executes as tzcnt on BMI1+ CPUs (eliminating bsf's
+             * false destination dependency) while remaining backward-compatible as bsf on
+             * baseline x86-64 CPUs (x64_isel guards zero via explicit test+cmove). */
+            fprintf(out, "\trep bsf %s, %s\n",
                     gp_name(ins->ops[0].u.preg, ins->width),
                     gp_name(ins->ops[1].u.preg, ins->width));
             return;

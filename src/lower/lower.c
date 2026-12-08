@@ -1457,7 +1457,7 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
             PirFunction *fn = &mod->funcs.data[fi];
             if (!fn->is_defined || fn->naked_asm != NULL) continue;
-            pir_opt_simplify_cfg(mod, fn, true);
+            pir_opt_simplify_cfg(mod, fn, target, true);
             pir_opt_mem2reg(mod, fn, target);
             pir_opt_gvn(mod, fn, target, true);
             pir_opt_dce(mod, fn);

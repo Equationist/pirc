@@ -93,6 +93,283 @@ static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         mop_preg_defuse(X64_RSP), mop_preg_use(X64_SCRATCH_GP0)));
 }
 
+static bool x64_kills_scratch(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_X64_JMP: case MI_X64_RET: case MI_X64_TAIL_JMP: case MI_X64_TAIL_JMP_IND:
+        case MI_X64_SWITCH_TBL: case MI_X64_UD2:
+        case MI_X64_CALL: case MI_X64_CALL_IND:
+            return true;
+        default:
+            return ins->is_call;
+    }
+}
+
+static bool x64_is_barrier(const MInst *ins) {
+    if (x64_kills_scratch(ins)) return true;
+    switch ((unsigned)ins->op) {
+        case MI_X64_JCC:
+        case MI_X64_MFENCE: case MI_X64_ATOMIC_RMW: case MI_X64_ATOMIC_CAS:
+        case MI_X64_MOV_RSP: case MI_X64_PUSH: case MI_X64_POP:
+        case MI_X64_IDIV: case MI_X64_DIV: case MI_X64_MUL_1: case MI_X64_IMUL_1:
+        case MI_X64_CQO:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool x64_inst_reads_flags(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_X64_JCC: case MI_X64_SETCC: case MI_X64_CMOVCC:
+        case MI_X64_ADC_RR: case MI_X64_ADC_RI: case MI_X64_SBB_RR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool x64_gp_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos, MPReg r) {
+    if (x64_is_fp_preg(r)) return false;
+    bool is_scr = (r == X64_SCRATCH_GP0 || r == X64_SCRATCH_GP1);
+    for (uint32_t k = pos + 1u; k < len; ++k) {
+        const MInst *nx = &insts[k];
+        if (nx->op == MI_NOP) continue;
+        bool reads = false, writes_full = false;
+        for (uint8_t m = 0u; m < nx->op_count; ++m) {
+            if (nx->ops[m].kind == MOP_PREG && nx->ops[m].u.preg == r) {
+                if (nx->ops[m].is_use) reads = true;
+                else if (nx->ops[m].is_def && nx->width >= 4u && nx->op != MI_X64_SETCC) {
+                    writes_full = true;
+                }
+            }
+        }
+        if (reads) return false;
+        if (x64_kills_scratch(nx)) return is_scr;
+        if (x64_is_barrier(nx)) return false;
+        if (writes_full) return true;
+    }
+    return is_scr;
+}
+
+static bool x64_xmm_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos, MPReg r) {
+    if (!x64_is_fp_preg(r)) return false;
+    bool is_scr = (r == X64_SCRATCH_FP0 || r == X64_SCRATCH_FP1 || r == X64_SCRATCH_FP2);
+    for (uint32_t k = pos + 1u; k < len; ++k) {
+        const MInst *nx = &insts[k];
+        if (nx->op == MI_NOP) continue;
+        bool reads = false, writes_pure = false;
+        for (uint8_t m = 0u; m < nx->op_count; ++m) {
+            if (nx->ops[m].kind == MOP_PREG && nx->ops[m].u.preg == r) {
+                if (nx->ops[m].is_use) reads = true;
+                else if (nx->ops[m].is_def) writes_pure = true;
+            }
+        }
+        if (reads) return false;
+        if (x64_kills_scratch(nx)) return is_scr;
+        if (x64_is_barrier(nx)) return false;
+        if (writes_pure) return true;
+    }
+    return is_scr;
+}
+
+static bool x64_flags_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos) {
+    for (uint32_t k = pos + 1u; k < len; ++k) {
+        const MInst *nx = &insts[k];
+        if (nx->op == MI_NOP) continue;
+        if (x64_inst_reads_flags(nx)) return false;
+        switch ((unsigned)nx->op) {
+            case MI_X64_JMP: case MI_X64_RET:
+            case MI_X64_TAIL_JMP: case MI_X64_TAIL_JMP_IND:
+            case MI_X64_CMP_RR: case MI_X64_CMP_RI:
+            case MI_X64_CMP_RM: case MI_X64_CMP_RM_IDX:
+            case MI_X64_CMP_MI: case MI_X64_CMP_MI_IDX:
+            case MI_X64_TEST_RR: case MI_X64_TEST_RI:
+            case MI_X64_ADD_RR: case MI_X64_ADD_RI: case MI_X64_SUB_RR: case MI_X64_SUB_RI:
+            case MI_X64_AND_RR: case MI_X64_AND_RI: case MI_X64_OR_RR:  case MI_X64_OR_RI:
+            case MI_X64_XOR_RR: case MI_X64_XOR_RI:
+            case MI_X64_ALU_RM: case MI_X64_ALU_RM_IDX: case MI_X64_ALU_MI:
+            case MI_X64_UCOMISS: case MI_X64_UCOMISD:
+            case MI_X64_CALL: case MI_X64_CALL_IND:
+                return true;
+            default:
+                if (x64_is_barrier(nx)) return false;
+                break;
+        }
+    }
+    return true;
+}
+
+static bool x64_is_foldable_alu_rr(MOpcode op) {
+    return op == MI_X64_ADD_RR || op == MI_X64_SUB_RR || op == MI_X64_AND_RR ||
+           op == MI_X64_OR_RR  || op == MI_X64_XOR_RR || op == MI_X64_IMUL_RR;
+}
+
+static bool x64_is_foldable_alu_ri(MOpcode op) {
+    return op == MI_X64_ADD_RI || op == MI_X64_SUB_RI || op == MI_X64_AND_RI ||
+           op == MI_X64_OR_RI  || op == MI_X64_XOR_RI;
+}
+
+static bool x64_is_foldable_fp_rr(MOpcode op, uint8_t w) {
+    if (w == 4u) {
+        return op == MI_X64_ADDSS || op == MI_X64_SUBSS || op == MI_X64_MULSS ||
+               op == MI_X64_DIVSS || op == MI_X64_UCOMISS;
+    }
+    if (w == 8u) {
+        return op == MI_X64_ADDSD || op == MI_X64_SUBSD || op == MI_X64_MULSD ||
+               op == MI_X64_DIVSD || op == MI_X64_UCOMISD;
+    }
+    return false;
+}
+
+/* Post-RA CISC folding for spill reloads and read-modify-write spill updates. */
+static void x64_cisc_fold_block(MBlock *blk) {
+    MInst *insts = blk->insts.data;
+    uint32_t len = blk->insts.len;
+    if (len < 2u) return;
+
+    /* A. Spilled-counter RMW folding -> MI_X64_ALU_MI. */
+    for (uint32_t j = 0u; j + 2u < len; ++j) {
+        MInst *m0 = &insts[j], *m1 = &insts[j + 1u], *m2 = &insts[j + 2u];
+        if (m0->op != MI_X64_MOV_RM || (m0->width != 4u && m0->width != 8u) || m0->is_signed) continue;
+        if (m2->op != MI_X64_MOV_MR || m2->width != m0->width) continue;
+        if (m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
+        if (m2->ops[0].kind != MOP_PREG || m2->ops[1].kind != MOP_PREG || m2->ops[2].kind != MOP_IMM) continue;
+        MPReg r    = m0->ops[0].u.preg;
+        MPReg base = m0->ops[1].u.preg;
+        int64_t disp = m0->ops[2].u.imm;
+        if (r == base || m2->ops[0].u.preg != r || m2->ops[1].u.preg != base || m2->ops[2].u.imm != disp) continue;
+
+        MOpcode alu_ri = MI_NOP;
+        int64_t imm = 0;
+        if (x64_is_foldable_alu_ri(m1->op) && m1->width == m0->width &&
+            m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == r &&
+            m1->ops[1].kind == MOP_IMM && fits_i32(m1->ops[1].u.imm)) {
+            alu_ri = m1->op;
+            imm    = m1->ops[1].u.imm;
+        } else if (m1->op == MI_X64_LEA && m1->aux_id == 0u &&
+                   (m1->width == m0->width || (m0->width == 4u && m1->width == 8u)) &&
+                   m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == r &&
+                   m1->ops[1].kind == MOP_PREG && m1->ops[1].u.preg == r &&
+                   m1->ops[2].kind == MOP_IMM && fits_i32(m1->ops[2].u.imm) &&
+                   x64_flags_dead_after_in_blk(insts, len, j + 2u)) {
+            alu_ri = MI_X64_ADD_RI;
+            imm    = m1->ops[2].u.imm;
+        }
+        if (alu_ri == MI_NOP) continue;
+        if (!x64_gp_dead_after_in_blk(insts, len, j + 2u, r)) continue;
+
+        MInst rmw = minst_make_3(MI_X64_ALU_MI, m0->width, m1->loc_idx,
+            mop_imm(imm), mop_preg_use(base), mop_imm(disp));
+        rmw.aux_id = (uint32_t)alu_ri;
+        *m0 = rmw;
+        m1->op = MI_NOP; m1->op_count = 0u;
+        m2->op = MI_NOP; m2->op_count = 0u;
+        j += 2u;
+    }
+
+    uint32_t w = 0u;
+    for (uint32_t j = 0u; j < len; ++j) {
+        if (insts[j].op != MI_NOP) insts[w++] = insts[j];
+    }
+    len = w;
+    blk->insts.len = len;
+    if (len < 2u) return;
+
+    /* B. Spill-reload + ALU / CMP / FP folding. */
+    for (uint32_t j = 0u; j + 1u < len; ++j) {
+        MInst *ld = &insts[j];
+        MInst *nx = &insts[j + 1u];
+        if (ld->op == MI_NOP || nx->op == MI_NOP) continue;
+
+        if ((ld->op == MI_X64_MOV_RM || ld->op == MI_X64_MOV_RM_IDX) &&
+            (ld->width == 4u || ld->width == 8u) && !ld->is_signed &&
+            ld->ops[0].kind == MOP_PREG && ld->ops[1].kind == MOP_PREG &&
+            ((ld->op == MI_X64_MOV_RM && ld->ops[2].kind == MOP_IMM) ||
+             (ld->op == MI_X64_MOV_RM_IDX && ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
+            MPReg r_s = ld->ops[0].u.preg;
+            bool is_idx = (ld->op == MI_X64_MOV_RM_IDX);
+            uint8_t lw = ld->width;
+
+            if (x64_is_foldable_alu_rr(nx->op) && nx->width == lw &&
+                nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                nx->ops[1].u.preg == r_s && nx->ops[0].u.preg != r_s &&
+                x64_gp_dead_after_in_blk(insts, len, j + 1u, r_s)) {
+                MInst fm = is_idx
+                    ? minst_make_4(MI_X64_ALU_RM_IDX, lw, nx->loc_idx,
+                        nx->ops[0], ld->ops[1], ld->ops[2], ld->ops[3])
+                    : minst_make_3(MI_X64_ALU_RM, lw, nx->loc_idx,
+                        nx->ops[0], ld->ops[1], ld->ops[2]);
+                fm.aux_id    = (uint32_t)nx->op;
+                fm.aux_width = ld->aux_width;
+                *ld = fm;
+                nx->op = MI_NOP; nx->op_count = 0u;
+                j++;
+                continue;
+            }
+            if (nx->op == MI_X64_CMP_RR && nx->width == lw &&
+                nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                ((nx->ops[1].u.preg == r_s && nx->ops[0].u.preg != r_s) ||
+                 (nx->ops[0].u.preg == r_s && nx->ops[1].u.preg != r_s)) &&
+                x64_gp_dead_after_in_blk(insts, len, j + 1u, r_s)) {
+                bool mem_lhs = (nx->ops[0].u.preg == r_s);
+                MOperand reg_op = mem_lhs ? nx->ops[1] : nx->ops[0];
+                MInst fm = is_idx
+                    ? minst_make_4(MI_X64_CMP_RM_IDX, lw, nx->loc_idx,
+                        reg_op, ld->ops[1], ld->ops[2], ld->ops[3])
+                    : minst_make_3(MI_X64_CMP_RM, lw, nx->loc_idx,
+                        reg_op, ld->ops[1], ld->ops[2]);
+                fm.aux_id    = mem_lhs ? 1u : 0u;
+                fm.aux_width = ld->aux_width;
+                *ld = fm;
+                nx->op = MI_NOP; nx->op_count = 0u;
+                j++;
+                continue;
+            }
+            if (!is_idx && nx->op == MI_X64_CMP_RI && nx->width == lw &&
+                nx->ops[0].kind == MOP_PREG && nx->ops[0].u.preg == r_s &&
+                nx->ops[1].kind == MOP_IMM && fits_i32(nx->ops[1].u.imm) &&
+                x64_gp_dead_after_in_blk(insts, len, j + 1u, r_s)) {
+                *ld = minst_make_3(MI_X64_CMP_MI, lw, nx->loc_idx,
+                    nx->ops[1], ld->ops[1], ld->ops[2]);
+                nx->op = MI_NOP; nx->op_count = 0u;
+                j++;
+                continue;
+            }
+        }
+
+        if ((ld->op == MI_X64_MOVX_RM || ld->op == MI_X64_MOVX_RM_IDX) &&
+            (ld->width == 4u || ld->width == 8u) && ld->aux_lane2 == 0u &&
+            ld->ops[0].kind == MOP_PREG && ld->ops[1].kind == MOP_PREG &&
+            ((ld->op == MI_X64_MOVX_RM && ld->ops[2].kind == MOP_IMM) ||
+             (ld->op == MI_X64_MOVX_RM_IDX && ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
+            MPReg x_s = ld->ops[0].u.preg;
+            bool is_idx = (ld->op == MI_X64_MOVX_RM_IDX);
+            if (x64_is_foldable_fp_rr(nx->op, ld->width) &&
+                nx->ops[0].kind == MOP_PREG && nx->ops[1].kind == MOP_PREG &&
+                nx->ops[1].u.preg == x_s && nx->ops[0].u.preg != x_s &&
+                x64_xmm_dead_after_in_blk(insts, len, j + 1u, x_s)) {
+                MInst fm = is_idx
+                    ? minst_make_4(MI_X64_FP_RM_IDX, ld->width, nx->loc_idx,
+                        nx->ops[0], ld->ops[1], ld->ops[2], ld->ops[3])
+                    : minst_make_3(MI_X64_FP_RM, ld->width, nx->loc_idx,
+                        nx->ops[0], ld->ops[1], ld->ops[2]);
+                fm.aux_id    = (uint32_t)nx->op;
+                fm.aux_width = ld->aux_width;
+                *ld = fm;
+                nx->op = MI_NOP; nx->op_count = 0u;
+                j++;
+                continue;
+            }
+        }
+    }
+
+    w = 0u;
+    for (uint32_t j = 0u; j < len; ++j) {
+        if (insts[j].op != MI_NOP) insts[w++] = insts[j];
+    }
+    blk->insts.len = w;
+}
+
 bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     bool is_darwin   = (mf->target->os == PIR_OS_MACOS);
@@ -549,6 +826,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+        x64_cisc_fold_block(blk);
     }
 
     return true;

@@ -1225,7 +1225,7 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_T2_LSR:
-            emit_binop_rr(ctx, "lsrs", false, false,
+            emit_binop_rr(ctx, ins->aux_id == 1u ? "rors" : "lsrs", false, false,
                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return;
 

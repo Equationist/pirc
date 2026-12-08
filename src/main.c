@@ -157,7 +157,7 @@ static void print_usage(void) {
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
             "  --caps=<profile>    Override backend caps (default|scalar|avx2|rvv|msa|vsx|vx|lsx|minimal)\n"
             "  --unwind=<model>    Select exception unwind model (shadow_stack|table)\n"
-            "  -O0 | -O1 | -O2     Set LIR optimization level (default: -O0)\n");
+            "  -O0 | -O1 | -O2 | -O3  Set LIR optimization level (default: -O0)\n");
 }
 
 static const char *resolve_cross_cc(const char *env_var, const char *fallback) {
@@ -408,6 +408,8 @@ int main(int argc, char **argv) {
             opt_level = 1;
         } else if (strcmp(arg, "-O2") == 0) {
             opt_level = 2;
+        } else if (strcmp(arg, "-O3") == 0) {
+            opt_level = 3;
         } else if (strcmp(arg, "-S") == 0 || strcmp(arg, "--emit-asm") == 0) {
             do_emit_asm = true;
             do_verify   = true;

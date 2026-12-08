@@ -229,18 +229,18 @@ static uint32_t sp_shift_i(uint32_t rd, uint32_t op3, uint32_t rs1, uint32_t shc
          | ((rs1 & 31u) << 14u) | (1u << 13u) | (is64 ? (1u << 12u) : 0u) | (shcnt & mask);
 }
 
-static uint32_t sp_movcc_i(uint32_t cond, int32_t simm11, uint32_t rd) {
-    /* mov<cc> %xcc, simm11, rd: op=2, op3=0x2C, cc2=1, i=1, cc1:cc0=2 (%xcc) */
+static uint32_t sp_movcc_i(uint32_t cond, uint32_t cc, int32_t simm11, uint32_t rd) {
+    /* mov<cc> %icc/%xcc, simm11, rd: op=2, op3=0x2C, cc2=1, i=1, cc1:cc0=0(%icc)/2(%xcc) */
     return (2u << 30u) | ((rd & 31u) << 25u) | (0x2Cu << 19u)
          | (1u << 18u) | ((cond & 15u) << 14u) | (1u << 13u)
-         | (2u << 11u) | ((uint32_t)simm11 & 0x7FFu);
+         | ((cc & 3u) << 11u) | ((uint32_t)simm11 & 0x7FFu);
 }
 
-static uint32_t sp_movcc_r(uint32_t cond, uint32_t rs2, uint32_t rd) {
-    /* mov<cc> %xcc, rs2, rd: op=2, op3=0x2C, cc2=1, i=0, cc1:cc0=2 (%xcc) */
+static uint32_t sp_movcc_r(uint32_t cond, uint32_t cc, uint32_t rs2, uint32_t rd) {
+    /* mov<cc> %icc/%xcc, rs2, rd: op=2, op3=0x2C, cc2=1, i=0, cc1:cc0=0(%icc)/2(%xcc) */
     return (2u << 30u) | ((rd & 31u) << 25u) | (0x2Cu << 19u)
          | (1u << 18u) | ((cond & 15u) << 14u)
-         | (2u << 11u) | (rs2 & 31u);
+         | ((cc & 3u) << 11u) | (rs2 & 31u);
 }
 
 static uint32_t sp_fmovcc(uint32_t cond, bool is_double, uint32_t rs2, uint32_t rd) {
@@ -666,7 +666,8 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t op3 = (ins->op == MI_T2_SHL) ? 0x25u
                          : (ins->op == MI_T2_LSR) ? 0x26u : 0x27u;
             emit32(ctx, sp_shift_r(gp_num(ins->ops[0].u.preg), op3,
-                                   gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg), true));
+                                   gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg),
+                                   ins->width != 4u));
             return true;
         }
 
@@ -740,20 +741,29 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_T2_SHLI:
+        case MI_T2_SHLI: {
+            bool is64 = (ins->width != 4u);
             emit32(ctx, sp_shift_i(gp_num(ins->ops[0].u.preg), 0x25u,
-                                   gp_num(ins->ops[1].u.preg), (uint32_t)ins->ops[2].u.imm & 63u, true));
+                                   gp_num(ins->ops[1].u.preg),
+                                   (uint32_t)ins->ops[2].u.imm & (is64 ? 63u : 31u), is64));
             return true;
+        }
 
-        case MI_T2_LSRI:
+        case MI_T2_LSRI: {
+            bool is64 = (ins->width != 4u);
             emit32(ctx, sp_shift_i(gp_num(ins->ops[0].u.preg), 0x26u,
-                                   gp_num(ins->ops[1].u.preg), (uint32_t)ins->ops[2].u.imm & 63u, true));
+                                   gp_num(ins->ops[1].u.preg),
+                                   (uint32_t)ins->ops[2].u.imm & (is64 ? 63u : 31u), is64));
             return true;
+        }
 
-        case MI_T2_ASRI:
+        case MI_T2_ASRI: {
+            bool is64 = (ins->width != 4u);
             emit32(ctx, sp_shift_i(gp_num(ins->ops[0].u.preg), 0x27u,
-                                   gp_num(ins->ops[1].u.preg), (uint32_t)ins->ops[2].u.imm & 63u, true));
+                                   gp_num(ins->ops[1].u.preg),
+                                   (uint32_t)ins->ops[2].u.imm & (is64 ? 63u : 31u), is64));
             return true;
+        }
 
         case MI_T2_EXT: {
             uint32_t d = gp_num(ins->ops[0].u.preg);
@@ -790,9 +800,10 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t a = gp_num(ins->ops[1].u.preg);
             uint32_t b = gp_num(ins->ops[2].u.preg);
             uint32_t c = sp_icond(ins->ops[3].u.cond);
+            uint32_t cc = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             emit32(ctx, sp_cmp_r(a, b));
             emit32(ctx, sp_mov_i(0, d));
-            emit32(ctx, sp_movcc_i(c, 1, d));
+            emit32(ctx, sp_movcc_i(c, cc, 1, d));
             return true;
         }
 
@@ -801,6 +812,7 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t a   = gp_num(ins->ops[1].u.preg);
             int64_t  imm = ins->ops[2].u.imm;
             uint32_t c   = sp_icond(ins->ops[3].u.cond);
+            uint32_t cc  = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             if (fits_simm13(imm)) {
                 emit32(ctx, sp_cmp_i(a, (int32_t)imm));
             } else {
@@ -808,7 +820,7 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, sp_cmp_r(a, SP_G1));
             }
             emit32(ctx, sp_mov_i(0, d));
-            emit32(ctx, sp_movcc_i(c, 1, d));
+            emit32(ctx, sp_movcc_i(c, cc, 1, d));
             return true;
         }
 
@@ -823,12 +835,12 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             emit32(ctx, sp_f3_i(2u, SP_G0, 0x11u, c, 255)); /* andcc c, 255, %g0 */
             if (d == tv) {
-                emit32(ctx, sp_movcc_r(SP_ICOND_E, fv, d));
+                emit32(ctx, sp_movcc_r(SP_ICOND_E, SP_CC_XCC, fv, d));
             } else if (d == fv) {
-                emit32(ctx, sp_movcc_r(SP_ICOND_NE, tv, d));
+                emit32(ctx, sp_movcc_r(SP_ICOND_NE, SP_CC_XCC, tv, d));
             } else {
                 emit32(ctx, sp_mov_r(fv, d));
-                emit32(ctx, sp_movcc_r(SP_ICOND_NE, tv, d));
+                emit32(ctx, sp_movcc_r(SP_ICOND_NE, SP_CC_XCC, tv, d));
             }
             return true;
         }
@@ -841,6 +853,7 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MCond    inv    = pir_asm_invert_cond(cc);
             uint32_t cc_enc = sp_icond(cc);
             uint32_t inv_enc = sp_icond(inv);
+            uint32_t sp_cc  = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             bool     tv_imm = (ins->ops[3].kind == MOP_IMM);
             bool     fv_imm = (ins->ops[4].kind == MOP_IMM);
             int64_t  tv_v   = tv_imm ? ins->ops[3].u.imm : 0;
@@ -869,37 +882,37 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (!tv_imm && dr == tv_r) {
                 if (fv_imm) {
                     if (fits_simm11(fv_v)) {
-                        emit32(ctx, sp_movcc_i(inv_enc, (int32_t)fv_v, d));
+                        emit32(ctx, sp_movcc_i(inv_enc, sp_cc, (int32_t)fv_v, d));
                     } else {
                         enc_li64(ctx, SP_G1, (uint64_t)fv_v);
-                        emit32(ctx, sp_movcc_r(inv_enc, SP_G1, d));
+                        emit32(ctx, sp_movcc_r(inv_enc, sp_cc, SP_G1, d));
                     }
                 } else {
-                    emit32(ctx, sp_movcc_r(inv_enc, gp_num(fv_r), d));
+                    emit32(ctx, sp_movcc_r(inv_enc, sp_cc, gp_num(fv_r), d));
                 }
             } else if (!fv_imm && dr == fv_r) {
                 if (tv_imm) {
                     if (fits_simm11(tv_v)) {
-                        emit32(ctx, sp_movcc_i(cc_enc, (int32_t)tv_v, d));
+                        emit32(ctx, sp_movcc_i(cc_enc, sp_cc, (int32_t)tv_v, d));
                     } else {
                         enc_li64(ctx, SP_G1, (uint64_t)tv_v);
-                        emit32(ctx, sp_movcc_r(cc_enc, SP_G1, d));
+                        emit32(ctx, sp_movcc_r(cc_enc, sp_cc, SP_G1, d));
                     }
                 } else {
-                    emit32(ctx, sp_movcc_r(cc_enc, gp_num(tv_r), d));
+                    emit32(ctx, sp_movcc_r(cc_enc, sp_cc, gp_num(tv_r), d));
                 }
             } else {
                 if (fv_imm) enc_li64(ctx, d, (uint64_t)fv_v);
                 else        emit32(ctx, sp_mov_r(gp_num(fv_r), d));
                 if (tv_imm) {
                     if (fits_simm11(tv_v)) {
-                        emit32(ctx, sp_movcc_i(cc_enc, (int32_t)tv_v, d));
+                        emit32(ctx, sp_movcc_i(cc_enc, sp_cc, (int32_t)tv_v, d));
                     } else {
                         enc_li64(ctx, SP_G1, (uint64_t)tv_v);
-                        emit32(ctx, sp_movcc_r(cc_enc, SP_G1, d));
+                        emit32(ctx, sp_movcc_r(cc_enc, sp_cc, SP_G1, d));
                     }
                 } else {
-                    emit32(ctx, sp_movcc_r(cc_enc, gp_num(tv_r), d));
+                    emit32(ctx, sp_movcc_r(cc_enc, sp_cc, gp_num(tv_r), d));
                 }
             }
             return true;
@@ -1183,8 +1196,9 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t a = gp_num(ins->ops[0].u.preg);
             uint32_t b = gp_num(ins->ops[1].u.preg);
             uint32_t c = sp_icond(ins->ops[2].u.cond);
+            uint32_t cc = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             emit32(ctx, sp_cmp_r(a, b));
-            enc_bpcc_block(ctx, c, SP_CC_XCC, redir_blk(ctx, ins->ops[3].u.block_id));
+            enc_bpcc_block(ctx, c, cc, redir_blk(ctx, ins->ops[3].u.block_id));
             return true;
         }
 
@@ -1192,13 +1206,14 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t a   = gp_num(ins->ops[0].u.preg);
             int64_t  imm = ins->ops[1].u.imm;
             uint32_t c   = sp_icond(ins->ops[2].u.cond);
+            uint32_t cc  = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             if (fits_simm13(imm)) {
                 emit32(ctx, sp_cmp_i(a, (int32_t)imm));
             } else {
                 enc_li64(ctx, SP_G1, (uint64_t)imm);
                 emit32(ctx, sp_cmp_r(a, SP_G1));
             }
-            enc_bpcc_block(ctx, c, SP_CC_XCC, redir_blk(ctx, ins->ops[3].u.block_id));
+            enc_bpcc_block(ctx, c, cc, redir_blk(ctx, ins->ops[3].u.block_id));
             return true;
         }
 
@@ -1216,8 +1231,9 @@ static bool encode_inst(Sparc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_BR_Z: {
             uint32_t r = gp_num(ins->ops[0].u.preg);
             uint32_t c = (ins->op == MI_T2_BR_NZ) ? SP_ICOND_NE : SP_ICOND_E;
+            uint32_t cc = (ins->width == 4u) ? SP_CC_ICC : SP_CC_XCC;
             emit32(ctx, sp_cmp_i(r, 0));
-            enc_bpcc_block(ctx, c, SP_CC_XCC, redir_blk(ctx, ins->ops[1].u.block_id));
+            enc_bpcc_block(ctx, c, cc, redir_blk(ctx, ins->ops[1].u.block_id));
             return true;
         }
 

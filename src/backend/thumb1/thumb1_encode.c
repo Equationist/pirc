@@ -32,6 +32,7 @@ typedef enum {
     T1_ALU_LSL,
     T1_ALU_LSR,
     T1_ALU_ASR,
+    T1_ALU_ROR,
     T1_ALU_ORR,
     T1_ALU_MUL,
 } T1AluOp;
@@ -237,6 +238,7 @@ static uint16_t t1_alu2(T1AluOp op, uint32_t rdn, uint32_t rm) {
         case T1_ALU_LSL: base = 0x4080u; break;
         case T1_ALU_LSR: base = 0x40C0u; break;
         case T1_ALU_ASR: base = 0x4100u; break;
+        case T1_ALU_ROR: base = 0x41C0u; break;
         case T1_ALU_ORR: base = 0x4300u; break;
         case T1_ALU_MUL: base = 0x4340u; break;
         case T1_ALU_ADD:
@@ -1558,7 +1560,7 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_T2_LSR:
-            emit_binop_rr(ctx, T1_ALU_LSR, false, false,
+            emit_binop_rr(ctx, ins->aux_id == 1u ? T1_ALU_ROR : T1_ALU_LSR, false, false,
                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
 

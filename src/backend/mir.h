@@ -855,6 +855,7 @@ typedef enum {
     MI_X64_CMP_MI_IDX,  /* cmp <qual> [base + idx*scale + disp], imm32 */
     MI_X64_ALU_RM,      /* aux_id=ADD/SUB/AND/OR/XOR/IMUL_RR: op dst, [base+disp] */
     MI_X64_ALU_RM_IDX,  /* aux_id=ALU op: op dst, [base + idx*scale + disp] */
+    MI_X64_ALU_MI,      /* aux_id=ADD/SUB/AND/OR/XOR_RI: op <qual> [base+disp], imm32 */
     MI_X64_TEST_RR,
     MI_X64_TEST_RI,
     MI_X64_SETCC,       /* set<cc> dst8; movzx dst32, dst8 */

@@ -136,10 +136,24 @@ static bool is_same_blk_single_use(const X64ISelCtx *c, const PirOperand *op, Pi
     return vd->def_inst != PIR_INVALID_ID && vd->def_block == cur_blk_id;
 }
 
+static bool is_same_blk_load(const X64ISelCtx *c, const PirOperand *op, PirBlockId cur_blk_id) {
+    if (op->kind != PIR_OPER_VAL) return false;
+    PirValueId v = op->u.val;
+    if (v >= c->fn->values.len) return false;
+    const PirValueDef *vd = &c->fn->values.data[v];
+    return vd->def_inst != PIR_INVALID_ID && vd->def_block == cur_blk_id &&
+           c->fn->insts.data[vd->def_inst].op == PIR_OP_LOAD;
+}
+
 static bool should_commute_2addr(const X64ISelCtx *c, const PirOperand *lhs,
                                  const PirOperand *rhs, PirBlockId cur_blk_id) {
-    return !is_same_blk_single_use(c, lhs, cur_blk_id) &&
-            is_same_blk_single_use(c, rhs, cur_blk_id);
+    bool l1 = is_same_blk_single_use(c, lhs, cur_blk_id);
+    bool r1 = is_same_blk_single_use(c, rhs, cur_blk_id);
+    if (!l1 && r1) return true;
+    if (l1 && r1 && is_same_blk_load(c, lhs, cur_blk_id) && !is_same_blk_load(c, rhs, cur_blk_id)) {
+        return true;
+    }
+    return false;
 }
 
 static bool is_inline_memop_call(const PirModule *mod, const PirFunction *fn, const PirInst *inst,

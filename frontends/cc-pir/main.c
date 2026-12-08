@@ -789,9 +789,11 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       case 's':
       case 'z':
       case '2':
+        opt_pir_opt_level = 2;
+        break;
       case '3':
       case 'f':
-        opt_pir_opt_level = 2;
+        opt_pir_opt_level = 3;
         break;
       }
       continue;
@@ -1586,7 +1588,7 @@ int main(int argc, char **argv) {
         strarray_push(&pargs, opt_pirc ? opt_pirc : default_as);
         strarray_push(&pargs, "--target");
         strarray_push(&pargs, opt_pir_target);
-        strarray_push(&pargs, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : "-O2");
+        strarray_push(&pargs, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
         strarray_push(&pargs, "-S");
         strarray_push(&pargs, tmp);
         strarray_push(&pargs, "-o");

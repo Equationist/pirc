@@ -83,8 +83,83 @@ static uint32_t inst_inline_cost(const PirFunction *callee, const PirInst *ins,
     return 1u;
 }
 
+static PirFuncId inline_find_or_declare_memcpy(PirModule *mod, const PirTargetSpec *target) {
+    if (!target || target->ptr_bytes < 4u) return PIR_INVALID_ID;
+    bool need_byval = false;
+    for (uint32_t fi = 0u; fi < mod->funcs.len && !need_byval; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->linkage == PIR_LINK_WEAK ||
+            (fn->attrs & PIR_FATTR_NOINLINE) != 0u) {
+            continue;
+        }
+        for (uint32_t k = 0u; k < fn->param_count; ++k) {
+            uint64_t bsz = fn->params[k].abi_byval_size;
+            uint32_t bal = fn->params[k].abi_byval_align;
+            if (bsz > 0u && bsz <= 256u && bal <= 64u) {
+                need_byval = true;
+                break;
+            }
+        }
+    }
+    if (!need_byval) return PIR_INVALID_ID;
+
+    /* Never collide with any existing module symbol namespace (aliases, globals, sigs, agg_types). */
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        if (mod->aliases.data[i].name && strcmp(mod->aliases.data[i].name, "memcpy") == 0) {
+            return PIR_INVALID_ID;
+        }
+    }
+    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+        if (mod->globals.data[i].name && strcmp(mod->globals.data[i].name, "memcpy") == 0) {
+            return PIR_INVALID_ID;
+        }
+    }
+    for (uint32_t i = 0u; i < mod->sigs.len; ++i) {
+        if (mod->sigs.data[i].name && strcmp(mod->sigs.data[i].name, "memcpy") == 0) {
+            return PIR_INVALID_ID;
+        }
+    }
+    for (uint32_t i = 0u; i < mod->agg_types.len; ++i) {
+        if (mod->agg_types.data[i].name && strcmp(mod->agg_types.data[i].name, "memcpy") == 0) {
+            return PIR_INVALID_ID;
+        }
+    }
+    PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
+    PirType idx_ty = pir_type_scalar(target->ptr_bytes >= 8u ? PIR_SCALAR_I64 : PIR_SCALAR_I32);
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->name || strcmp(fn->name, "memcpy") != 0) continue;
+        if (fn->is_defined || fn->is_weak_extern || fn->linkage == PIR_LINK_INTERNAL ||
+            fn->cc != PIR_CC_C || fn->is_variadic ||
+            (fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u ||
+            fn->cabi_ret.kind != PIR_CABI_RET_NONE || fn->param_count != 3u) {
+            return PIR_INVALID_ID;
+        }
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            if (fn->params[k].abi_kind != PIR_PARAM_NORMAL ||
+                fn->params[k].abi_byval_size > 0u ||
+                fn->params[k].abi_stack_align != 0u ||
+                fn->params[k].abi_force_stack ||
+                fn->params[k].abi_group_words != 0u) {
+                return PIR_INVALID_ID;
+            }
+        }
+        uint32_t rc = pir_fn_ret_count(fn);
+        if (!pir_type_eq(fn->params[0].type, ptr_ty) ||
+            !pir_type_eq(fn->params[1].type, ptr_ty) ||
+            !pir_type_eq(fn->params[2].type, idx_ty) ||
+            (rc != 0u && !(rc == 1u && pir_type_eq(fn->ret_type, ptr_ty)))) {
+            return PIR_INVALID_ID;
+        }
+        return fi;
+    }
+    PirType ptys[3] = { ptr_ty, ptr_ty, idx_ty };
+    return pir_ensure_extern_func(mod, "memcpy", ptys, 3u, ptr_ty);
+}
+
 static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee,
                                  const PirCfg *ccfg, const PirTargetSpec *target,
+                                 PirFuncId memcpy_cid,
                                  uint32_t total_calls_to_callee,
                                  bool has_const_arg,
                                  uint32_t *out_inst_count, uint64_t *out_alloca_bytes,
@@ -115,17 +190,30 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     uint32_t max_insts  = prefer_inline ? INLINE_MAX_INSTS_SINGLE_CALL  : INLINE_MAX_INSTS_GENERAL;
     if (ccfg->rpo_len > max_blocks) return false;
 
+    uint64_t alloca_bytes = 0u;
+    uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
     for (uint32_t k = 0u; k < callee->param_count; ++k) {
-        if (callee->params[k].abi_byval_size > 0u ||
-            callee->params[k].val_id == PIR_INVALID_ID ||
+        if (callee->params[k].val_id == PIR_INVALID_ID ||
             callee->params[k].val_id >= callee->values.len) {
             return false;
+        }
+        if (callee->params[k].abi_byval_size > 0u) {
+            uint64_t bsz = callee->params[k].abi_byval_size;
+            uint32_t bal = callee->params[k].abi_byval_align;
+            if (memcpy_cid == PIR_INVALID_ID || ptr_bytes < 4u || bsz > 256u ||
+                bal > 64u || (bal != 0u && (bal & (bal - 1u)) != 0u) ||
+                callee->params[k].type.kind != PIR_TYPE_SCALAR ||
+                callee->params[k].type.u.scalar != PIR_SCALAR_PTR ||
+                callee->params[k].type.addrspace != 0u ||
+                alloca_bytes > 4096u - bsz) {
+                return false;
+            }
+            alloca_bytes += bsz;
         }
     }
 
     uint32_t n_insts = 0u;
     uint32_t n_rets  = 0u;
-    uint64_t alloca_bytes = 0u;
     bool has_call    = false;
     for (uint32_t ri = 0u; ri < ccfg->rpo_len; ++ri) {
         PirBlockId cb = ccfg->rpo[ri];
@@ -205,17 +293,61 @@ static bool inline_cabi_rbuf_filter(const PirModule *mod, const PirFunction *fn,
                                     PirBlockId bid, uint32_t inst_pos, PirInstId iid,
                                     const PirInst *ins, const PirInstId *root_alloca,
                                     const uint32_t *use_count, bool *non_esc, void *user) {
-    (void)mod; (void)bid; (void)inst_pos; (void)iid; (void)use_count; (void)non_esc;
+    (void)bid; (void)inst_pos; (void)iid; (void)non_esc;
     const InlineCabiRbufCtx *rctx = (const InlineCabiRbufCtx *)user;
-    if (ins != rctx->call_ins) return false;
     uint32_t nvals = fn->values.len;
-    for (uint32_t k = 2u; k < ins->operand_count; ++k) {
+    if (ins == rctx->call_ins) {
+        for (uint32_t k = 2u; k < ins->operand_count; ++k) {
+            if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals &&
+                root_alloca[ins->operands[k].u.val] == rctx->rbuf_alloca) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ins->op != PIR_OP_CALL || ins->operand_count < 2u ||
+        ins->operands[0].kind != PIR_OPER_SYM) {
+        return false;
+    }
+    bool uses_rbuf = false;
+    for (uint32_t k = 1u; k < ins->operand_count; ++k) {
         if (ins->operands[k].kind == PIR_OPER_VAL && ins->operands[k].u.val < nvals &&
             root_alloca[ins->operands[k].u.val] == rctx->rbuf_alloca) {
-            return false;
+            uses_rbuf = true;
+            break;
         }
     }
-    return true;
+    if (!uses_rbuf) return false;
+    /* Standard libc memory ops never capture pointer addresses (provided retval is unused). */
+    if (pir_call_stdlib_mem_kind(mod, ins) != PIR_STDLIB_MEM_NONE) {
+        uint32_t rc = pir_inst_result_count(ins);
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId rv = pir_inst_result(ins, r);
+            if (rv != PIR_INVALID_ID && rv < nvals && use_count[rv] > 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /* Passing rbuf exclusively as byval args to direct calls copies bytes and never captures &rbuf. */
+    if (ins->sig_id == PIR_INVALID_ID) {
+        uint32_t dcid = pir_mod_find_func(mod, &ins->operands[0]);
+        if (dcid < mod->funcs.len) {
+            const PirFunction *dc = &mod->funcs.data[dcid];
+            if (ins->operand_count == 1u + dc->param_count) {
+                for (uint32_t k = 1u; k < ins->operand_count; ++k) {
+                    if (ins->operands[k].kind == PIR_OPER_VAL &&
+                        ins->operands[k].u.val < nvals &&
+                        root_alloca[ins->operands[k].u.val] == rctx->rbuf_alloca &&
+                        dc->params[k - 1u].abi_byval_size == 0u) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool call_site_matches_callee(const PirModule *mod, const PirFunction *caller,
@@ -271,6 +403,9 @@ static bool call_site_matches_callee(const PirModule *mod, const PirFunction *ca
             if (!pir_type_eq(caller->values.data[arg->u.val].type, callee->params[k].type)) {
                 return false;
             }
+        } else if (callee->params[k].abi_byval_size > 0u) {
+            /* byval parameters must receive a concrete pointer value to copy from. */
+            return false;
         } else if (arg->kind == PIR_OPER_IMM_INT || arg->kind == PIR_OPER_IMM_FLOAT ||
                    arg->kind == PIR_OPER_SYM || arg->kind == PIR_OPER_UNDEF) {
             /* Materialized via PIR_OP_CONST in caller before entry jump */
@@ -339,7 +474,8 @@ static PirDbgId clone_inlined_at_chain(PirModule *mod, PirDbgId orig_loc,
 
 static void inline_call_site(PirModule *mod, PirFunction *caller,
                              PirBlockId caller_bid, uint32_t call_pos,
-                             const PirFunction *callee, const PirCfg *ccfg) {
+                             const PirFunction *callee, const PirCfg *ccfg,
+                             PirFuncId memcpy_cid, uint8_t ptr_bytes) {
     PirInstId call_iid = caller->blocks.data[caller_bid].insts.data[call_pos];
     uint32_t ret_cnt   = pir_inst_result_count(&caller->insts.data[call_iid]);
     PirValueId *ret_vids = ret_cnt > 0u ? (PirValueId *)malloc(ret_cnt * sizeof(PirValueId)) : NULL;
@@ -396,12 +532,39 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
         }
     }
 
-    /* 1. Map callee parameters; materialize immediate/symbol/undef args. */
+    /* 1. Map callee parameters; materialize immediate/symbol/undef args and copy byval params. */
+    PirInstIdVec hoisted_allocas = {0};
     PirInstIdVec arg_consts = {0};
+    PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
+    PirType idx_ty = pir_type_scalar(ptr_bytes >= 8u ? PIR_SCALAR_I64 : PIR_SCALAR_I32);
     for (uint32_t k = 0u; k < callee->param_count; ++k) {
         PirValueId pv = callee->params[k].val_id;
         PirOperand arg = call_args[k];
-        if (arg.kind == PIR_OPER_VAL) {
+        if (callee->params[k].abi_byval_size > 0u) {
+            uint64_t bsz = callee->params[k].abi_byval_size;
+            uint32_t bal = callee->params[k].abi_byval_align;
+            if (bal == 0u) bal = ptr_bytes;
+            PirValueId tmp = pir_fn_new_val(mod, caller, "byv", ptr_ty, 0u, PIR_INVALID_ID, 0u);
+            PirInst ai = pir_make_inst(PIR_OP_ALLOCA_PTR, ptr_ty, call_line, 0u);
+            ai.imm_u64    = bsz;
+            ai.align      = bal;
+            ai.results[0] = tmp;
+            PirInstId aiid = caller->insts.len;
+            PIR_VEC_PUSH(&caller->insts, ai);
+            caller->values.data[tmp].def_inst = aiid;
+            PIR_VEC_PUSH(&hoisted_allocas, aiid);
+
+            PirInst mc = pir_make_inst(PIR_OP_CALL, ptr_ty, call_line, call_loc);
+            mc.flags         = PIR_FLAG_NOUNWIND;
+            mc.operand_count = 4u;
+            mc.operands      = pir_alloc_ops(mod, 4u);
+            mc.operands[0]   = pir_op_sym_func(mod->funcs.data[memcpy_cid].name, memcpy_cid);
+            mc.operands[1]   = pir_op_val(tmp, ptr_ty);
+            mc.operands[2]   = pir_op_val(arg.u.val, ptr_ty);
+            mc.operands[3]   = pir_op_imm_i(bsz, false, idx_ty);
+            pir_fn_append_inst(caller, &arg_consts, mc);
+            val_map[pv] = tmp;
+        } else if (arg.kind == PIR_OPER_VAL) {
             val_map[pv] = arg.u.val;
         } else {
             val_map[pv] = pir_emit_materialize_op(mod, caller, caller_bid, &arg_consts,
@@ -488,7 +651,6 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
     }
 
     /* 5. Pass 2: Clone instructions, convert RET -> JMP cont_bid, hoist entry alloca.ptr. */
-    PirInstIdVec hoisted_allocas = {0};
     for (uint32_t ri = 0u; ri < ccfg->rpo_len; ++ri) {
         PirBlockId cb = ccfg->rpo[ri];
         PirBlockId nb = blk_map[cb];
@@ -721,8 +883,9 @@ static uint32_t build_bottom_up_order(const PirModule *mod, uint32_t *order) {
 }
 
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
+    if (mod->funcs.len == 0u) return;
+    PirFuncId memcpy_cid = inline_find_or_declare_memcpy(mod, target);
     uint32_t nfuncs = mod->funcs.len;
-    if (nfuncs == 0u) return;
 
     /* Count direct calls and detect self-recursive functions across the module. */
     uint32_t *call_counts = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
@@ -784,7 +947,8 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 uint64_t callee_alloca_bytes = 0u;
                 bool callee_has_call = false;
                 bool has_const_arg = call_has_const_int_arg(caller, ins);
-                bool ok = is_callee_inlineable(mod, callee, &ccfg, target, call_counts[cid],
+                bool ok = is_callee_inlineable(mod, callee, &ccfg, target, memcpy_cid,
+                                               call_counts[cid],
                                                has_const_arg, &callee_insts,
                                                &callee_alloca_bytes, &callee_has_call);
                 if (ok && is_self_rec[fi] && callee_alloca_bytes > 0u) {
@@ -822,7 +986,7 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                             }
                         }
                     }
-                    inline_call_site(mod, caller, bi, j, callee, &ccfg);
+                    inline_call_site(mod, caller, bi, j, callee, &ccfg, memcpy_cid, ptr_bytes);
                     added_insts += callee_insts;
                     added_alloca_bytes += callee_alloca_bytes;
                     if (mut_rec) {

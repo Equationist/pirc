@@ -1018,9 +1018,6 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR: {
             MVReg dst = c->val_vreg[inst->results[0]];
-            MVReg a = (inst->op == PIR_OP_SHR) ? mat_ext(c, &inst->operands[0], w, false, loc)
-                    : (inst->op == PIR_OP_SAR) ? mat_ext(c, &inst->operands[0], w, true, loc)
-                                               : mat_op(c, &inst->operands[0], loc);
             uint32_t bits = (uint32_t)w * 8u;
             uint64_t mask = (uint64_t)(bits - 1u);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
@@ -1035,11 +1032,24 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
                     break;
                 }
                 uint64_t sh = raw & mask;
+                if (inst->op == PIR_OP_SHR && w < 8u) {
+                    /* risbgn performs narrow logical right shift + 64-bit zero-ext in 1 inst. */
+                    MVReg a = mat_op(c, &inst->operands[0], loc);
+                    emit(c, minst_make_3(MI_T2_LSRI, w, loc,
+                        mop_vreg_def(dst), mop_vreg_use(a), mop_imm((int64_t)sh)));
+                    break;
+                }
+                MVReg a = (inst->op == PIR_OP_SHR) ? mat_ext(c, &inst->operands[0], w, false, loc)
+                        : (inst->op == PIR_OP_SAR) ? mat_ext(c, &inst->operands[0], w, true, loc)
+                                                   : mat_op(c, &inst->operands[0], loc);
                 MOpcode mop = (inst->op == PIR_OP_SHL) ? MI_T2_SHLI
                             : (inst->op == PIR_OP_SHR) ? MI_T2_LSRI : MI_T2_ASRI;
                 emit(c, minst_make_3(mop, 8u, loc, mop_vreg_def(dst), mop_vreg_use(a), mop_imm((int64_t)sh)));
                 break;
             }
+            MVReg a = (inst->op == PIR_OP_SHR) ? mat_ext(c, &inst->operands[0], w, false, loc)
+                    : (inst->op == PIR_OP_SAR) ? mat_ext(c, &inst->operands[0], w, true, loc)
+                                               : mat_op(c, &inst->operands[0], loc);
             MVReg b = ((inst->flags & PIR_FLAG_TRAP) != 0u)
                     ? mat_ext(c, &inst->operands[1], w, false, loc)
                     : mat_op(c, &inst->operands[1], loc);
@@ -1054,6 +1064,33 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             MOpcode mop = (inst->op == PIR_OP_SHL) ? MI_T2_SHL
                         : (inst->op == PIR_OP_SHR) ? MI_T2_LSR : MI_T2_ASR;
             emit_bin_rr(c, mop, dst, a, cnt, loc);
+            break;
+        }
+
+        case PIR_OP_ROTL: case PIR_OP_ROTR: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg a   = mat_op(c, &inst->operands[0], loc);
+            uint32_t bits = (uint32_t)w * 8u;
+            uint64_t mask = (uint64_t)(bits - 1u);
+            if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                uint64_t sh = pir_isel_eval_imm_u64(&inst->operands[1]) & mask;
+                uint64_t rot_l = (inst->op == PIR_OP_ROTL) ? sh : ((bits - sh) & mask);
+                MInst rot = minst_make_3(MI_T2_LSRI, w, loc,
+                    mop_vreg_def(dst), mop_vreg_use(a), mop_imm((int64_t)rot_l));
+                rot.aux_id = 1u; /* rll (w=4) / rllg (w=8) */
+                emit(c, rot);
+            } else {
+                MVReg cnt = mat_op(c, &inst->operands[1], loc);
+                if (inst->op == PIR_OP_ROTR) {
+                    MVReg neg_cnt = new_gp(c);
+                    emit(c, minst_make_2(MI_T2_NEG, 8u, loc, mop_vreg_def(neg_cnt), mop_vreg_use(cnt)));
+                    cnt = neg_cnt;
+                }
+                MInst rot = minst_make_3(MI_T2_LSR, w, loc,
+                    mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(cnt));
+                rot.aux_id = 1u; /* rll/rllg 0(cnt) */
+                emit(c, rot);
+            }
             break;
         }
 
@@ -1178,19 +1215,24 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U: {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t cw = s390_val_width(inst->operands[0].type);
-            bool is_s = s390_icmp_is_signed(c, inst->op, &inst->operands[0], &inst->operands[1], cw);
             MCond mc = pir_isel_icmp_to_mcond(inst->op);
-            MVReg a = mat_ext(c, &inst->operands[0], cw, is_s, loc);
+            bool is_32 = (cw == 4u);
+            uint8_t cmp_w = is_32 ? 4u : 8u;
+            bool is_s = is_32 ? !s390_cond_is_unsigned(mc)
+                              : s390_icmp_is_signed(c, inst->op, &inst->operands[0], &inst->operands[1], cw);
+            MVReg a = is_32 ? mat_op(c, &inst->operands[0], loc)
+                            : mat_ext(c, &inst->operands[0], cw, is_s, loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 int64_t imm = (int64_t)s390_ext_imm(pir_isel_eval_imm_u64(&inst->operands[1]), cw, is_s);
                 if (s390_cmp_imm_fits(imm, mc)) {
-                    emit(c, minst_make_4(MI_T2_CMPI_SET, 8u, loc,
+                    emit(c, minst_make_4(MI_T2_CMPI_SET, cmp_w, loc,
                         mop_vreg_def(dst), mop_vreg_use(a), mop_imm(imm), mop_cond(mc)));
                     break;
                 }
             }
-            MVReg b = mat_ext(c, &inst->operands[1], cw, is_s, loc);
-            emit(c, minst_make_4(MI_T2_CMP_SET, 8u, loc,
+            MVReg b = is_32 ? mat_op(c, &inst->operands[1], loc)
+                            : mat_ext(c, &inst->operands[1], cw, is_s, loc);
+            emit(c, minst_make_4(MI_T2_CMP_SET, cmp_w, loc,
                 mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(b), mop_cond(mc)));
             break;
         }
@@ -1217,19 +1259,25 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
                             cs.ops[2]    = mop_vreg_use(mat_op(c, &cdef->operands[1], loc));
                         } else {
                             uint8_t cw = s390_val_width(cdef->operands[0].type);
-                            bool is_s = s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
                             MCond mc = pir_isel_icmp_to_mcond(cdef->op);
+                            bool is_32 = (cw == 4u);
+                            bool is_s = is_32 ? !s390_cond_is_unsigned(mc)
+                                              : s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
+                            cs.width  = is_32 ? 4u : 8u;
                             cs.aux_id = (uint32_t)mc;
-                            cs.ops[1] = mop_vreg_use(mat_ext(c, &cdef->operands[0], cw, is_s, loc));
+                            cs.ops[1] = mop_vreg_use(is_32 ? mat_op(c, &cdef->operands[0], loc)
+                                                           : mat_ext(c, &cdef->operands[0], cw, is_s, loc));
                             if (cdef->operands[1].kind == PIR_OPER_IMM_INT) {
                                 int64_t imm = (int64_t)s390_ext_imm(pir_isel_eval_imm_u64(&cdef->operands[1]), cw, is_s);
                                 if (s390_cmp_imm_fits(imm, mc)) {
                                     cs.ops[2] = mop_imm(imm);
                                 } else {
-                                    cs.ops[2] = mop_vreg_use(mat_ext(c, &cdef->operands[1], cw, is_s, loc));
+                                    cs.ops[2] = mop_vreg_use(is_32 ? mat_op(c, &cdef->operands[1], loc)
+                                                                   : mat_ext(c, &cdef->operands[1], cw, is_s, loc));
                                 }
                             } else {
-                                cs.ops[2] = mop_vreg_use(mat_ext(c, &cdef->operands[1], cw, is_s, loc));
+                                cs.ops[2] = mop_vreg_use(is_32 ? mat_op(c, &cdef->operands[1], loc)
+                                                               : mat_ext(c, &cdef->operands[1], cw, is_s, loc));
                             }
                         }
                         if (inst->operands[1].kind == PIR_OPER_IMM_INT &&
@@ -1476,13 +1524,17 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
                     uint32_t cidx = (uint32_t)(cdef - c->fn->insts.data);
                     if (c->skip_inst[cidx] && s390_is_icmp(cdef->op)) {
                         uint8_t cw = s390_val_width(cdef->operands[0].type);
-                        bool is_s = s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
                         MCond mc = pir_isel_icmp_to_mcond(cdef->op);
-                        MVReg a = mat_ext(c, &cdef->operands[0], cw, is_s, loc);
+                        bool is_32 = (cw == 4u);
+                        uint8_t cmp_w = is_32 ? 4u : 8u;
+                        bool is_s = is_32 ? !s390_cond_is_unsigned(mc)
+                                          : s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
+                        MVReg a = is_32 ? mat_op(c, &cdef->operands[0], loc)
+                                        : mat_ext(c, &cdef->operands[0], cw, is_s, loc);
                         if (cdef->operands[1].kind == PIR_OPER_IMM_INT) {
                             int64_t imm = (int64_t)s390_ext_imm(pir_isel_eval_imm_u64(&cdef->operands[1]), cw, is_s);
                             if (s390_cmp_imm_fits(imm, mc)) {
-                                emit(c, minst_make_4(MI_T2_BCI, 8u, loc,
+                                emit(c, minst_make_4(MI_T2_BCI, cmp_w, loc,
                                     mop_vreg_use(a), mop_imm(imm), mop_cond(mc), mop_block(t_mb)));
                                 emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(f_mb)));
                                 mfunc_add_edge(c->mf, c->cur_mblk, t_mb);
@@ -1490,8 +1542,9 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
                                 break;
                             }
                         }
-                        MVReg b = mat_ext(c, &cdef->operands[1], cw, is_s, loc);
-                        emit(c, minst_make_4(MI_T2_BC, 8u, loc,
+                        MVReg b = is_32 ? mat_op(c, &cdef->operands[1], loc)
+                                        : mat_ext(c, &cdef->operands[1], cw, is_s, loc);
+                        emit(c, minst_make_4(MI_T2_BC, cmp_w, loc,
                             mop_vreg_use(a), mop_vreg_use(b), mop_cond(mc), mop_block(t_mb)));
                         emit(c, minst_make_1(MI_T2_B, 8u, loc, mop_block(f_mb)));
                         mfunc_add_edge(c->mf, c->cur_mblk, t_mb);
@@ -1627,7 +1680,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_BITREV:
         case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         default:
@@ -1863,8 +1916,9 @@ static void s390_prescan_fusion(S390xISelCtx *c) {
                         can_fuse = true;
                     } else if (s390_is_icmp(cdef->op)) {
                         uint8_t cw = s390_val_width(cdef->operands[0].type);
-                        bool is_s = s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
                         MCond mc = pir_isel_icmp_to_mcond(cdef->op);
+                        bool is_s = (cw == 4u) ? !s390_cond_is_unsigned(mc)
+                                               : s390_icmp_is_signed(c, cdef->op, &cdef->operands[0], &cdef->operands[1], cw);
                         bool rhs_imm = (cdef->operands[1].kind == PIR_OPER_IMM_INT &&
                             s390_cmp_imm_fits((int64_t)s390_ext_imm(pir_isel_eval_imm_u64(&cdef->operands[1]), cw, is_s), mc));
                         bool tv_imm = (ins->operands[1].kind == PIR_OPER_IMM_INT &&

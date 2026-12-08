@@ -116,25 +116,26 @@ static char s390_es_ch(uint32_t es) {
     return CH[es & 3u];
 }
 
-static void emit_s390_cmpi(FILE *out, const char *an, int64_t imm, bool is_u) {
+static void emit_s390_cmpi(FILE *out, const char *an, int64_t imm, bool is_u, uint8_t width) {
+    bool is_32 = (width == 4u);
     if (!is_u) {
         if (imm == 0) {
-            fprintf(out, "\tltgr %s, %s\n", an, an);
+            fprintf(out, "\t%s %s, %s\n", is_32 ? "ltr" : "ltgr", an, an);
         } else if (s390_fits_s16(imm)) {
-            fprintf(out, "\tcghi %s, %" PRId64 "\n", an, imm);
+            fprintf(out, "\t%s %s, %" PRId64 "\n", is_32 ? "chi" : "cghi", an, imm);
         } else if (s390_fits_s32(imm)) {
-            fprintf(out, "\tcgfi %s, %" PRId64 "\n", an, imm);
+            fprintf(out, "\t%s %s, %" PRId64 "\n", is_32 ? "cfi" : "cgfi", an, imm);
         } else {
             emit_li64_reg(out, "%r0", (uint64_t)imm);
-            fprintf(out, "\tcgr %s, %%r0\n", an);
+            fprintf(out, "\t%s %s, %%r0\n", is_32 ? "cr" : "cgr", an);
         }
     } else {
         uint64_t u = (uint64_t)imm;
         if (u <= 0xFFFFFFFFULL) {
-            fprintf(out, "\tclgfi %s, %" PRIu64 "\n", an, u);
+            fprintf(out, "\t%s %s, %" PRIu64 "\n", is_32 ? "clfi" : "clgfi", an, u);
         } else {
             emit_li64_reg(out, "%r0", u);
-            fprintf(out, "\tclgr %s, %%r0\n", an);
+            fprintf(out, "\t%s %s, %%r0\n", is_32 ? "clr" : "clgr", an);
         }
     }
 }
@@ -282,7 +283,7 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             int64_t disp = ins->ops[2].u.imm;
             int64_t imm = 0;
             const char *br = emit_addr_r1(out, base, disp, &imm);
-            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "lgb"  : "llc")
+            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "lgb"  : "llgc")
                            : (ins->width == 2u) ? (ins->is_signed ? "lgh"  : "llgh")
                            : (ins->width == 4u) ? (ins->is_signed ? "lgf"  : "llgf")
                                                 : "lg";
@@ -295,7 +296,7 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *bn = s390_reg_name(ins->ops[1].u.preg);
             const char *xn = s390_reg_name(ins->ops[2].u.preg);
             int64_t disp   = ins->ops[3].u.imm;
-            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "lgb"  : "llc")
+            const char *mn = (ins->width == 1u) ? (ins->is_signed ? "lgb"  : "llgc")
                            : (ins->width == 2u) ? (ins->is_signed ? "lgh"  : "llgh")
                            : (ins->width == 4u) ? (ins->is_signed ? "lgf"  : "llgf")
                                                 : "lg";
@@ -379,12 +380,15 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             uint64_t u = (uint64_t)ins->ops[2].u.imm;
             const char *dn = s390_reg_name(d);
             const char *an = s390_reg_name(a);
+            uint32_t ri3 = 0u, ri4 = 0u;
             if (u == 0xFFu) {
                 fprintf(out, "\tllgcr %s, %s\n", dn, an);
             } else if (u == 0xFFFFu) {
                 fprintf(out, "\tllghr %s, %s\n", dn, an);
             } else if (u == 0xFFFFFFFFULL) {
                 fprintf(out, "\tllgfr %s, %s\n", dn, an);
+            } else if (s390_risbgn_and_mask(u, &ri3, &ri4)) {
+                fprintf(out, "\trisbgn %s, %s, %u, %u, 0\n", dn, an, ri3, ri4);
             } else if ((u & ~UINT64_C(0xFFFF)) == ~UINT64_C(0xFFFF)) {
                 if (d != a) fprintf(out, "\tlgr %s, %s\n", dn, an);
                 fprintf(out, "\tnill %s, %u\n", dn, (unsigned)(u & 0xFFFFu));
@@ -487,8 +491,13 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR: {
-            const char *mn = (ins->op == MI_T2_SHL) ? "sllg"
-                           : (ins->op == MI_T2_LSR) ? "srlg" : "srag";
+            const char *mn;
+            if (ins->op == MI_T2_LSR && ins->aux_id == 1u) {
+                mn = (ins->width == 4u) ? "rll" : "rllg";
+            } else {
+                mn = (ins->op == MI_T2_SHL) ? "sllg"
+                   : (ins->op == MI_T2_LSR) ? "srlg" : "srag";
+            }
             fprintf(out, "\t%s %s, %s, 0(%s)\n", mn,
                     s390_reg_name(ins->ops[0].u.preg),
                     s390_reg_name(ins->ops[1].u.preg),
@@ -503,6 +512,17 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                         s390_reg_name(ins->ops[0].u.preg),
                         s390_reg_name(ins->ops[1].u.preg),
                         ins->ops[2].u.imm & 63);
+                break;
+            }
+            if (ins->op == MI_T2_LSRI && ins->aux_id == 0u && ins->width < 8u) {
+                uint32_t bits = (uint32_t)ins->width * 8u;
+                uint32_t sh   = (uint32_t)(ins->ops[2].u.imm & (int64_t)(bits - 1u));
+                uint32_t i3   = (64u - bits) + sh;
+                uint32_t i4   = 63u | 128u;
+                uint32_t i5   = (64u - sh) & 63u;
+                fprintf(out, "\trisbgn %s, %s, %u, %u, %u\n",
+                        s390_reg_name(ins->ops[0].u.preg),
+                        s390_reg_name(ins->ops[1].u.preg), i3, i4, i5);
                 break;
             }
             const char *mn = (ins->op == MI_T2_SHLI) ? "sllg"
@@ -592,7 +612,10 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *an = s390_reg_name(ins->ops[1].u.preg);
             const char *bn = s390_reg_name(ins->ops[2].u.preg);
             MCond mc       = ins->ops[3].u.cond;
-            fprintf(out, "\t%s %s, %s\n", s390_cond_is_unsigned(mc) ? "clgr" : "cgr", an, bn);
+            bool is_32     = (ins->width == 4u);
+            const char *cm = is_32 ? (s390_cond_is_unsigned(mc) ? "clr" : "cr")
+                                   : (s390_cond_is_unsigned(mc) ? "clgr" : "cgr");
+            fprintf(out, "\t%s %s, %s\n", cm, an, bn);
             fprintf(out, "\tlghi %s, 0\n", dn);
             fprintf(out, "\tlocghi %s, 1, %u\n", dn, s390_int_mask(mc));
             break;
@@ -603,7 +626,7 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *an = s390_reg_name(ins->ops[1].u.preg);
             int64_t imm    = ins->ops[2].u.imm;
             MCond mc       = ins->ops[3].u.cond;
-            emit_s390_cmpi(out, an, imm, s390_cond_is_unsigned(mc));
+            emit_s390_cmpi(out, an, imm, s390_cond_is_unsigned(mc), ins->width);
             fprintf(out, "\tlghi %s, 0\n", dn);
             fprintf(out, "\tlocghi %s, 1, %u\n", dn, s390_int_mask(mc));
             break;
@@ -622,11 +645,13 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
                 m = s390_fp_mask(mc, ins->is_signed ? 1u : 0u);
             } else {
                 const char *an = s390_reg_name(ins->ops[1].u.preg);
+                bool is_32     = (ins->width == 4u);
                 if (ins->ops[2].kind == MOP_IMM) {
-                    emit_s390_cmpi(out, an, ins->ops[2].u.imm, s390_cond_is_unsigned(mc));
+                    emit_s390_cmpi(out, an, ins->ops[2].u.imm, s390_cond_is_unsigned(mc), ins->width);
                 } else {
-                    fprintf(out, "\t%s %s, %s\n", s390_cond_is_unsigned(mc) ? "clgr" : "cgr",
-                            an, s390_reg_name(ins->ops[2].u.preg));
+                    const char *cm = is_32 ? (s390_cond_is_unsigned(mc) ? "clr" : "cr")
+                                           : (s390_cond_is_unsigned(mc) ? "clgr" : "cgr");
+                    fprintf(out, "\t%s %s, %s\n", cm, an, s390_reg_name(ins->ops[2].u.preg));
                 }
                 m = s390_int_mask(mc);
             }
@@ -885,12 +910,15 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *bn = s390_reg_name(ins->ops[1].u.preg);
             MCond mc       = ins->ops[2].u.cond;
             uint32_t tb    = s390_redir(ec, ins->ops[3].u.block_id);
+            bool is_32     = (ins->width == 4u);
+            bool is_u      = s390_cond_is_unsigned(mc);
             if (ec->use_short_cb) {
+                const char *cb = is_32 ? (is_u ? "clrj" : "crj") : (is_u ? "clgrj" : "cgrj");
                 fprintf(out, "\t%s %s, %s, %u, %sBB%u_%u\n",
-                        s390_cond_is_unsigned(mc) ? "clgrj" : "cgrj",
-                        an, bn, s390_int_mask(mc), lp, func_id, tb);
+                        cb, an, bn, s390_int_mask(mc), lp, func_id, tb);
             } else {
-                fprintf(out, "\t%s %s, %s\n", s390_cond_is_unsigned(mc) ? "clgr" : "cgr", an, bn);
+                const char *cm = is_32 ? (is_u ? "clr" : "cr") : (is_u ? "clgr" : "cgr");
+                fprintf(out, "\t%s %s, %s\n", cm, an, bn);
                 fprintf(out, "\tbrcl %u, %sBB%u_%u\n", s390_int_mask(mc), lp, func_id, tb);
             }
             break;
@@ -901,15 +929,16 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
             int64_t imm    = ins->ops[1].u.imm;
             MCond mc       = ins->ops[2].u.cond;
             uint32_t tb    = s390_redir(ec, ins->ops[3].u.block_id);
+            bool is_32     = (ins->width == 4u);
             bool is_u      = s390_cond_is_unsigned(mc);
             if (ec->use_short_cb && !is_u && imm >= -128 && imm <= 127) {
-                fprintf(out, "\tcgij %s, %" PRId64 ", %u, %sBB%u_%u\n",
-                        an, imm, s390_int_mask(mc), lp, func_id, tb);
+                fprintf(out, "\t%s %s, %" PRId64 ", %u, %sBB%u_%u\n",
+                        is_32 ? "cij" : "cgij", an, imm, s390_int_mask(mc), lp, func_id, tb);
             } else if (ec->use_short_cb && is_u && (uint64_t)imm <= 255u) {
-                fprintf(out, "\tclgij %s, %" PRIu64 ", %u, %sBB%u_%u\n",
-                        an, (uint64_t)imm, s390_int_mask(mc), lp, func_id, tb);
+                fprintf(out, "\t%s %s, %" PRIu64 ", %u, %sBB%u_%u\n",
+                        is_32 ? "clij" : "clgij", an, (uint64_t)imm, s390_int_mask(mc), lp, func_id, tb);
             } else {
-                emit_s390_cmpi(out, an, imm, is_u);
+                emit_s390_cmpi(out, an, imm, is_u, ins->width);
                 fprintf(out, "\tbrcl %u, %sBB%u_%u\n", s390_int_mask(mc), lp, func_id, tb);
             }
             break;
@@ -1552,43 +1581,6 @@ static void emit_inst_s390x(void *vctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static uint32_t s390_est_inst_bytes(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_VEC_FCMP:
-        case MI_VEC_FADD:
-        case MI_VEC_FSUB:
-        case MI_VEC_FMUL:
-        case MI_VEC_FDIV:
-        case MI_VEC_FSQRT:
-            return (ins->arr == MARR_4S || ins->arr == MARR_2S) ? 192u : 24u;
-        case MI_T2_FCVT_F2I:
-            return 192u;
-        case MI_T2_ADJ_SP:
-            return 128u;
-        case MI_VEC_CVT:
-        case MI_VEC_SHUFFLE:
-            return 96u;
-        case MI_T2_PUSH:
-        case MI_T2_DIV:
-        case MI_VA_START:
-            return 64u;
-        case MI_T2_MUL:
-            return (ins->aux_id == 1u || ins->aux_id == 2u) ? 64u : 24u;
-        case MI_VEC_MUL:
-            return (ins->arr == MARR_2D) ? 64u : 24u;
-        case MI_T2_SYM_ADDR:
-        case MI_T2_ATOMIC_RMW:
-        case MI_T2_ATOMIC_CAS:
-            return 48u;
-        case MI_T2_CMP_SELECT:
-            return 32u;
-        case MI_NOP:
-            return 0u;
-        default:
-            return 24u;
-    }
-}
-
 static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
     FILE *out = ctx->out;
@@ -1605,14 +1597,7 @@ static bool s390x_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
     bool     *blk_skip  = NULL;
     pir_asm_build_blk_redir(mf, MI_T2_B, &blk_redir, &blk_skip);
 
-    uint64_t est_bytes = 0u;
-    for (uint32_t bi = 0u; bi < mf->blocks.len; ++bi) {
-        if (bi > 0u && blk_skip && blk_skip[bi]) continue;
-        const MBlock *blk = &mf->blocks.data[bi];
-        for (uint32_t ji = 0u; ji < blk->insts.len; ++ji) {
-            est_bytes += (uint64_t)s390_est_inst_bytes(&blk->insts.data[ji]);
-        }
-    }
+    uint64_t est_bytes = s390_est_func_bytes(mf, blk_skip);
 
     S390EmitCtx ec;
     ec.out          = out;

@@ -272,11 +272,15 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
             return;
         case MI_RV32_SRL:
-            fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "srl.w" : "srl.d",
+            fprintf(out, "\t%s %s, %s, %s\n",
+                    (ins->aux_id == 1u) ? ((ins->width == 4u) ? "rotr.w" : "rotr.d")
+                                        : ((ins->width == 4u) ? "srl.w"  : "srl.d"),
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
             return;
         case MI_RV32_SRLI:
-            fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "srli.w" : "srli.d",
+            fprintf(out, "\t%s %s, %s, %" PRId64 "\n",
+                    (ins->aux_id == 1u) ? ((ins->width == 4u) ? "rotri.w" : "rotri.d")
+                                        : ((ins->width == 4u) ? "srli.w"  : "srli.d"),
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
             return;
         case MI_RV32_SRA:

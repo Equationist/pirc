@@ -715,6 +715,27 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_ALU_MI: {
+            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            int64_t imm = ins->ops[0].u.imm;
+            uint32_t sub = (ins->aux_id == (uint32_t)MI_X64_ADD_RI) ? 0u
+                         : (ins->aux_id == (uint32_t)MI_X64_OR_RI)  ? 1u
+                         : (ins->aux_id == (uint32_t)MI_X64_AND_RI) ? 4u
+                         : (ins->aux_id == (uint32_t)MI_X64_SUB_RI) ? 5u : 6u;
+            if (w == 2u) b1(ctx, 0x66u);
+            emit_rex_mem(ctx, w == 8u, 0u, &m, false);
+            if (w == 1u) {
+                b1(ctx, 0x80u); emit_modrm_mem(ctx, sub, &m); b1(ctx, (uint8_t)imm);
+            } else if (fits_i8(imm)) {
+                b1(ctx, 0x83u); emit_modrm_mem(ctx, sub, &m); b1(ctx, (uint8_t)(int8_t)imm);
+            } else {
+                b1(ctx, 0x81u); emit_modrm_mem(ctx, sub, &m);
+                if (w == 2u) b2(ctx, (uint16_t)imm);
+                else         b4(ctx, (uint32_t)imm);
+            }
+            return true;
+        }
+
         case MI_X64_CMP_RM:
         case MI_X64_CMP_RM_IDX: {
             X64Mem m = (ins->op == MI_X64_CMP_RM)
@@ -803,6 +824,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_BSR: case MI_X64_BSF: {
             uint32_t dst = rnum(ins->ops[0].u.preg);
             uint32_t src = rnum(ins->ops[1].u.preg);
+            if (ins->op == MI_X64_BSF) b1(ctx, 0xF3u); /* rep bsf -> tzcnt on BMI1+ */
             if (w == 2u) b1(ctx, 0x66u);
             emit_rex(ctx, w == 8u, dst, 0u, src, false);
             b1(ctx, 0x0Fu);

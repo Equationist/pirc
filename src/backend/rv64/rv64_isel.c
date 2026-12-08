@@ -365,6 +365,7 @@ static bool rv64_is_already_sext_i32(const Rv64ISelCtx *c, const PirOperand *op)
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
+        case PIR_OP_ROTL: case PIR_OP_ROTR:
         case PIR_OP_AND: case PIR_OP_OR: case PIR_OP_XOR:
         case PIR_OP_TRUNC: case PIR_OP_PTRTOINT:
             return dw == 4u;
@@ -4091,8 +4092,50 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
+        case PIR_OP_ROTL:
+        case PIR_OP_ROTR: {
+            if (c->target->arch == PIR_ARCH_LOONGARCH64) {
+                MVReg dst = c->val_vreg[inst->results[0]];
+                uint8_t w = rv64_val_width(inst->ty);
+                if (w == 4u || w == 8u) {
+                    uint32_t bits = (uint32_t)w * 8u;
+                    bool is_rotl = (inst->op == PIR_OP_ROTL);
+                    MVReg lhs = mat_op(c, &inst->operands[0], loc);
+                    if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
+                        uint32_t k  = (uint32_t)pir_isel_eval_imm_u64(&inst->operands[1]) & (bits - 1u);
+                        uint32_t rk = is_rotl ? ((bits - k) & (bits - 1u)) : k;
+                        if (rk == 0u && w == 8u) {
+                            emit_copy(c, dst, lhs, 8u, loc);
+                        } else {
+                            MInst rot = minst_make_3(MI_RV32_SRLI, w, loc,
+                                mop_vreg_def(dst), mop_vreg_use(lhs), mop_imm((int64_t)rk));
+                            rot.aux_id = 1u; /* LoongArch64 rotri.w / rotri.d */
+                            emit(c, rot);
+                        }
+                    } else {
+                        MVReg rhs = mat_op(c, &inst->operands[1], loc);
+                        MVReg cnt = rhs;
+                        if (is_rotl) {
+                            cnt = new_gp(c);
+                            emit(c, minst_make_3(MI_RV32_SUB, w, loc,
+                                mop_vreg_def(cnt), mop_preg_use(RV32_ZERO), mop_vreg_use(rhs)));
+                        }
+                        MInst rot = minst_make_3(MI_RV32_SRL, w, loc,
+                            mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(cnt));
+                        rot.aux_id = 1u; /* LoongArch64 rotr.w / rotr.d */
+                        emit(c, rot);
+                    }
+                    return;
+                }
+            }
+            pir_diag_error(c->diag, inst->src_line, 0u,
+                           "RV64 ISel: unsupported LIR opcode %u", (unsigned)inst->op);
+            c->ok = false;
+            return;
+        }
+
         case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U: case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
-        case PIR_OP_ROTL: case PIR_OP_ROTR: case PIR_OP_BITREV:
+        case PIR_OP_BITREV:
         case PIR_OP_FMIN: case PIR_OP_FMAX: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_RESUME:

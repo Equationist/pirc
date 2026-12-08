@@ -19,6 +19,18 @@
 
 #define RV64_BRANCH_RELAX_THRESHOLD 900u
 
+/* Sound per-branch relaxation decision using conservative prefix-sum word offsets
+ * blk_est_word[0..nb]. Uses identical logic in both rv64_asm.c and rv64_encode.c. */
+static inline bool rv64_branch_needs_relax(const uint64_t *blk_est_word, uint32_t nb,
+                                           uint32_t cur_blk, uint32_t tgt_blk,
+                                           bool force_all) {
+    if (force_all || !blk_est_word || cur_blk >= nb || tgt_blk >= nb) return true;
+    uint64_t dist = (tgt_blk > cur_blk)
+        ? (blk_est_word[tgt_blk] - blk_est_word[cur_blk])
+        : (blk_est_word[cur_blk + 1u] - blk_est_word[tgt_blk]);
+    return dist > RV64_BRANCH_RELAX_THRESHOLD;
+}
+
 /* RVV vector register mapping:
  *   RV32_FP(0..28) -> v1..v29 (allocatable vector regs, never v0)
  *   RV32_SCRATCH_FP0 (f29) -> v30

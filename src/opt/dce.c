@@ -204,13 +204,18 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
             PirInstId iid = blk->insts.data[j];
             if (ctx.inst_live[iid]) {
                 PirInst *ins = &fn->insts.data[iid];
-                if ((ins->op == PIR_OP_MUL_WIDE_U || ins->op == PIR_OP_MUL_WIDE_S) &&
+                if ((ins->op == PIR_OP_MUL_WIDE_U || ins->op == PIR_OP_MUL_WIDE_S ||
+                     ins->op == PIR_OP_ADD_OVF_S  || ins->op == PIR_OP_ADD_OVF_U  ||
+                     ins->op == PIR_OP_SUB_OVF_S  || ins->op == PIR_OP_SUB_OVF_U  ||
+                     ins->op == PIR_OP_MUL_OVF_S  || ins->op == PIR_OP_MUL_OVF_U) &&
                     ins->results[0] != PIR_INVALID_ID &&
                     ins->results[1] != PIR_INVALID_ID &&
                     ins->results[1] < fn->values.len &&
                     !ctx.val_live[ins->results[1]]) {
                     PirValueId dead_hi = ins->results[1];
-                    ins->op           = PIR_OP_MUL;
+                    ins->op           = (ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U) ? PIR_OP_ADD
+                                      : (ins->op == PIR_OP_SUB_OVF_S || ins->op == PIR_OP_SUB_OVF_U) ? PIR_OP_SUB
+                                                                                                      : PIR_OP_MUL;
                     ins->flags        = PIR_FLAG_NONE;
                     ins->results[1]   = PIR_INVALID_ID;
                     ins->result_count = 0u;

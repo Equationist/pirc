@@ -105,6 +105,19 @@ static void emit_modrm_bd(I386EncCtx *ctx, uint32_t reg, uint32_t base, int32_t 
     else if (mod == 2u) b4(ctx, (uint32_t)disp);
 }
 
+static void emit_modrm_sib(I386EncCtx *ctx, uint32_t reg, uint32_t base, uint32_t idx,
+                           uint32_t scale_log2, int32_t disp) {
+    uint32_t mod = 0u;
+    if (disp == 0 && base != 5u) mod = 0u;
+    else if (disp >= -128 && disp <= 127) mod = 1u;
+    else mod = 2u;
+
+    b1(ctx, (uint8_t)((mod << 6u) | ((reg & 7u) << 3u) | 4u)); /* rm=4 -> SIB */
+    b1(ctx, (uint8_t)(((scale_log2 & 3u) << 6u) | ((idx & 7u) << 3u) | (base & 7u)));
+    if (mod == 1u) b1(ctx, (uint8_t)(int8_t)disp);
+    else if (mod == 2u) b4(ctx, (uint32_t)disp);
+}
+
 static void enc_alu_ri(I386EncCtx *ctx, uint32_t ext, uint32_t dst, int32_t imm) {
     if (imm >= -128 && imm <= 127) {
         b1(ctx, 0x83u);
@@ -232,6 +245,43 @@ static bool encode_inst(I386EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_X64_MOV_RM_IDX: {
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            uint32_t bas = rnum(ins->ops[1].u.preg);
+            uint32_t idx = rnum(ins->ops[2].u.preg);
+            int32_t disp = (int32_t)ins->ops[3].u.imm;
+            if (ins->width == 1u) {
+                b1(ctx, 0x0Fu); b1(ctx, ins->is_signed ? 0xBEu : 0xB6u);
+            } else if (ins->width == 2u) {
+                b1(ctx, 0x0Fu); b1(ctx, ins->is_signed ? 0xBFu : 0xB7u);
+            } else {
+                b1(ctx, 0x8Bu);
+            }
+            emit_modrm_sib(ctx, dst, bas, idx, ins->aux_width, disp);
+            return true;
+        }
+
+        case MI_X64_MOV_MI_IDX: {
+            int32_t imm  = (int32_t)ins->ops[0].u.imm;
+            uint32_t bas = rnum(ins->ops[1].u.preg);
+            uint32_t idx = rnum(ins->ops[2].u.preg);
+            int32_t disp = (int32_t)ins->ops[3].u.imm;
+            if (ins->width == 1u) {
+                b1(ctx, 0xC6u); emit_modrm_sib(ctx, 0u, bas, idx, ins->aux_width, disp); b1(ctx, (uint8_t)imm);
+            } else if (ins->width == 2u) {
+                b1(ctx, 0x66u); b1(ctx, 0xC7u); emit_modrm_sib(ctx, 0u, bas, idx, ins->aux_width, disp); b2(ctx, (uint16_t)imm);
+            } else {
+                b1(ctx, 0xC7u); emit_modrm_sib(ctx, 0u, bas, idx, ins->aux_width, disp); b4(ctx, (uint32_t)imm);
+            }
+            return true;
+        }
+
+        case MI_X64_LEA_IDX:
+            b1(ctx, 0x8Du);
+            emit_modrm_sib(ctx, rnum(ins->ops[0].u.preg), rnum(ins->ops[1].u.preg),
+                           rnum(ins->ops[2].u.preg), ins->aux_width, (int32_t)ins->ops[3].u.imm);
+            return true;
+
         case MI_X64_LEA: {
             uint32_t d = rnum(ins->ops[0].u.preg);
             uint32_t b = rnum(ins->ops[1].u.preg);
@@ -328,6 +378,91 @@ static bool encode_inst(I386EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_X64_CMP_RR:  b1(ctx, 0x39u); emit_modrm_reg(ctx, rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg)); return true;
         case MI_X64_CMP_RI:  enc_alu_ri(ctx, 7u, rnum(ins->ops[0].u.preg), (int32_t)ins->ops[1].u.imm); return true;
+        case MI_X64_ALU_RM:
+        case MI_X64_ALU_RM_IDX: {
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            if (ins->aux_id == (uint32_t)MI_X64_IMUL_RR) {
+                b1(ctx, 0x0Fu); b1(ctx, 0xAFu);
+            } else {
+                uint8_t op = (ins->aux_id == (uint32_t)MI_X64_ADD_RR) ? 0x03u
+                           : (ins->aux_id == (uint32_t)MI_X64_SUB_RR) ? 0x2Bu
+                           : (ins->aux_id == (uint32_t)MI_X64_AND_RR) ? 0x23u
+                           : (ins->aux_id == (uint32_t)MI_X64_OR_RR)  ? 0x0Bu : 0x33u;
+                b1(ctx, op);
+            }
+            if (ins->op == MI_X64_ALU_RM) {
+                emit_modrm_bd(ctx, dst, rnum(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm);
+            } else {
+                emit_modrm_sib(ctx, dst, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg),
+                               ins->aux_width, (int32_t)ins->ops[3].u.imm);
+            }
+            return true;
+        }
+        case MI_X64_ALU_MI: {
+            int32_t imm = (int32_t)ins->ops[0].u.imm;
+            uint32_t bas = rnum(ins->ops[1].u.preg);
+            int32_t disp = (int32_t)ins->ops[2].u.imm;
+            uint32_t sub = (ins->aux_id == (uint32_t)MI_X64_ADD_RI) ? 0u
+                         : (ins->aux_id == (uint32_t)MI_X64_OR_RI)  ? 1u
+                         : (ins->aux_id == (uint32_t)MI_X64_AND_RI) ? 4u
+                         : (ins->aux_id == (uint32_t)MI_X64_SUB_RI) ? 5u : 6u;
+            if (imm >= -128 && imm <= 127) {
+                b1(ctx, 0x83u); emit_modrm_bd(ctx, sub, bas, disp); b1(ctx, (uint8_t)(int8_t)imm);
+            } else {
+                b1(ctx, 0x81u); emit_modrm_bd(ctx, sub, bas, disp); b4(ctx, (uint32_t)imm);
+            }
+            return true;
+        }
+        case MI_X64_CMP_RM:
+        case MI_X64_CMP_RM_IDX: {
+            uint32_t reg = rnum(ins->ops[0].u.preg);
+            b1(ctx, (ins->aux_id != 0u) ? 0x39u : 0x3Bu);
+            if (ins->op == MI_X64_CMP_RM) {
+                emit_modrm_bd(ctx, reg, rnum(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm);
+            } else {
+                emit_modrm_sib(ctx, reg, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg),
+                               ins->aux_width, (int32_t)ins->ops[3].u.imm);
+            }
+            return true;
+        }
+        case MI_X64_CMP_MI: {
+            int32_t imm = (int32_t)ins->ops[0].u.imm;
+            uint32_t bas = rnum(ins->ops[1].u.preg);
+            int32_t disp = (int32_t)ins->ops[2].u.imm;
+            if (imm >= -128 && imm <= 127) {
+                b1(ctx, 0x83u); emit_modrm_bd(ctx, 7u, bas, disp); b1(ctx, (uint8_t)(int8_t)imm);
+            } else {
+                b1(ctx, 0x81u); emit_modrm_bd(ctx, 7u, bas, disp); b4(ctx, (uint32_t)imm);
+            }
+            return true;
+        }
+        case MI_X64_FP_RM:
+        case MI_X64_FP_RM_IDX: {
+            uint32_t dst = rnum(ins->ops[0].u.preg);
+            uint8_t pfx = 0u, op2 = 0u;
+            switch ((unsigned)ins->aux_id) {
+                case MI_X64_ADDSS:   pfx = 0xF3u; op2 = 0x58u; break;
+                case MI_X64_ADDSD:   pfx = 0xF2u; op2 = 0x58u; break;
+                case MI_X64_SUBSS:   pfx = 0xF3u; op2 = 0x5Cu; break;
+                case MI_X64_SUBSD:   pfx = 0xF2u; op2 = 0x5Cu; break;
+                case MI_X64_MULSS:   pfx = 0xF3u; op2 = 0x59u; break;
+                case MI_X64_MULSD:   pfx = 0xF2u; op2 = 0x59u; break;
+                case MI_X64_DIVSS:   pfx = 0xF3u; op2 = 0x5Eu; break;
+                case MI_X64_DIVSD:   pfx = 0xF2u; op2 = 0x5Eu; break;
+                case MI_X64_UCOMISS: pfx = 0x00u; op2 = 0x2Eu; break;
+                case MI_X64_UCOMISD: pfx = 0x66u; op2 = 0x2Eu; break;
+                default: return false;
+            }
+            if (pfx != 0u) b1(ctx, pfx);
+            b1(ctx, 0x0Fu); b1(ctx, op2);
+            if (ins->op == MI_X64_FP_RM) {
+                emit_modrm_bd(ctx, dst, rnum(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm);
+            } else {
+                emit_modrm_sib(ctx, dst, rnum(ins->ops[1].u.preg), rnum(ins->ops[2].u.preg),
+                               ins->aux_width, (int32_t)ins->ops[3].u.imm);
+            }
+            return true;
+        }
         case MI_X64_TEST_RR: b1(ctx, 0x85u); emit_modrm_reg(ctx, rnum(ins->ops[1].u.preg), rnum(ins->ops[0].u.preg)); return true;
         case MI_X64_TEST_RI: b1(ctx, 0xF7u); emit_modrm_reg(ctx, 0u, rnum(ins->ops[0].u.preg)); b4(ctx, (uint32_t)(int32_t)ins->ops[1].u.imm); return true;
 
@@ -432,6 +567,18 @@ static bool encode_inst(I386EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             b1(ctx, (ins->width == 4u) ? 0xF3u : 0xF2u);
             b1(ctx, 0x0Fu); b1(ctx, 0x11u);
             emit_modrm_bd(ctx, rnum(ins->ops[0].u.preg), rnum(ins->ops[1].u.preg), (int32_t)ins->ops[2].u.imm);
+            return true;
+        case MI_X64_MOVX_RM_IDX:
+            b1(ctx, (ins->width == 4u) ? 0xF3u : 0xF2u);
+            b1(ctx, 0x0Fu); b1(ctx, 0x10u);
+            emit_modrm_sib(ctx, rnum(ins->ops[0].u.preg), rnum(ins->ops[1].u.preg),
+                           rnum(ins->ops[2].u.preg), ins->aux_width, (int32_t)ins->ops[3].u.imm);
+            return true;
+        case MI_X64_MOVX_MR_IDX:
+            b1(ctx, (ins->width == 4u) ? 0xF3u : 0xF2u);
+            b1(ctx, 0x0Fu); b1(ctx, 0x11u);
+            emit_modrm_sib(ctx, rnum(ins->ops[0].u.preg), rnum(ins->ops[1].u.preg),
+                           rnum(ins->ops[2].u.preg), ins->aux_width, (int32_t)ins->ops[3].u.imm);
             return true;
         case MI_X64_MOV_G2X:
             b1(ctx, 0x66u); b1(ctx, 0x0Fu); b1(ctx, 0x6Eu);

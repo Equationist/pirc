@@ -358,7 +358,13 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_RV32_SLL:  emit32(ctx, la_3r((ins->width == 4u) ? 0x00170000u : 0x00188000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
-        case MI_RV32_SRL:  emit32(ctx, la_3r((ins->width == 4u) ? 0x00178000u : 0x00190000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
+        case MI_RV32_SRL: {
+            uint32_t op = (ins->aux_id == 1u)
+                ? ((ins->width == 4u) ? 0x001B0000u : 0x001B8000u)
+                : ((ins->width == 4u) ? 0x00178000u : 0x00190000u);
+            emit32(ctx, la_3r(op, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg)));
+            return true;
+        }
         case MI_RV32_SRA:  emit32(ctx, la_3r((ins->width == 4u) ? 0x00180000u : 0x00198000u, gp_num(ins->ops[0].u.preg), gp_num(ins->ops[1].u.preg), gp_num(ins->ops[2].u.preg))); return true;
         case MI_RV32_SLLI: {
             uint32_t sh = (uint32_t)ins->ops[2].u.imm & ((ins->width == 4u) ? 31u : 63u);
@@ -367,7 +373,10 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
         case MI_RV32_SRLI: {
             uint32_t sh = (uint32_t)ins->ops[2].u.imm & ((ins->width == 4u) ? 31u : 63u);
-            emit32(ctx, ((ins->width == 4u) ? 0x00448000u : 0x00450000u) | (sh << 10u) | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
+            uint32_t op = (ins->aux_id == 1u)
+                ? ((ins->width == 4u) ? 0x004C8000u : 0x004D0000u)
+                : ((ins->width == 4u) ? 0x00448000u : 0x00450000u);
+            emit32(ctx, op | (sh << 10u) | (gp_num(ins->ops[1].u.preg) << 5u) | gp_num(ins->ops[0].u.preg));
             return true;
         }
         case MI_RV32_SRAI: {

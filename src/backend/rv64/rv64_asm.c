@@ -20,6 +20,9 @@ typedef struct {
     PirAsmBaseCtx    base;
     const PirModule *mod;
     const uint32_t  *blk_redir;
+    const uint64_t  *blk_est_word;
+    uint32_t         nblocks;
+    uint32_t         cur_blk;
     bool             need_branch_relax;
     uint32_t         local_lbl_seq;
 } Rv64AsmCtx;
@@ -518,7 +521,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             bool swap = false;
             MCond cc = ins->ops[2].u.cond;
             uint32_t tgt = redir_blk(ctx, ins->ops[3].u.block_id);
-            if (!ctx->need_branch_relax) {
+            if (!rv64_branch_needs_relax(ctx->blk_est_word, ctx->nblocks, ctx->cur_blk, tgt,
+                                         ctx->need_branch_relax)) {
                 const char *mn = pir_asm_rv_bcc_mnem(cc, &swap);
                 MPReg a = swap ? ins->ops[1].u.preg : ins->ops[0].u.preg;
                 MPReg b = swap ? ins->ops[0].u.preg : ins->ops[1].u.preg;
@@ -577,7 +581,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *t0  = gp_name(sc0);
             const char *t1  = gp_name(sc1);
             fprintf(out, "\tli %s, %u\n", t0, jt->num_entries);
-            if (!ctx->need_branch_relax) {
+            if (!rv64_branch_needs_relax(ctx->blk_est_word, ctx->nblocks, ctx->cur_blk, def_b,
+                                         ctx->need_branch_relax)) {
                 fprintf(out, "\tbgeu %s, %s, %sF%u_B%u\n", idx, t0, lp, mf->fn_index, def_b);
             } else {
                 uint32_t seq = ctx->local_lbl_seq++;
@@ -1118,9 +1123,12 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
 
+    uint64_t *blk_est_word = (uint64_t *)calloc((size_t)mf->blocks.len + 1u, sizeof(uint64_t));
+    if (!blk_est_word) abort();
     uint64_t total_words = 0u;
     bool has_vec = mf->has_vec;
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        blk_est_word[b] = total_words;
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *mi = &blk->insts.data[j];
@@ -1128,7 +1136,11 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
             if (!has_vec && rv64_inst_is_vec(mi)) has_vec = true;
         }
     }
-    ctx->need_branch_relax = (total_words > RV64_BRANCH_RELAX_THRESHOLD);
+    blk_est_word[mf->blocks.len] = total_words;
+    ctx->blk_est_word      = blk_est_word;
+    ctx->nblocks           = mf->blocks.len;
+    ctx->cur_blk           = 0u;
+    ctx->need_branch_relax = false;
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;
@@ -1139,13 +1151,16 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
         fputs("\t.option push\n\t.option arch, +v\n", out);
     }
     pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_rv_needs_sym_quote);
-    pir_asm_emit_blocks(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, false, emit_inst, ctx);
+    pir_asm_emit_blocks_tracked(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, false,
+                                emit_inst, ctx, &ctx->cur_blk);
     pir_asm_emit_func_epilogue(out, mod, target, mf, pir_asm_rv_needs_sym_quote);
     if (has_vec) {
         fputs("\t.option pop\n", out);
     }
 
-    ctx->blk_redir = NULL;
+    ctx->blk_redir    = NULL;
+    ctx->blk_est_word = NULL;
+    free(blk_est_word);
     free(blk_redir);
     free(blk_skip);
     return true;

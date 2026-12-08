@@ -29,6 +29,21 @@ static inline bool s390_fits_s32(int64_t v) {
     return v >= -2147483648LL && v <= 2147483647LL;
 }
 
+/* Match a non-zero contiguous bitmask ((1<<len)-1)<<tz for single-inst risbgn dst, src, i3, i4, 0. */
+static inline bool s390_risbgn_and_mask(uint64_t u, uint32_t *out_i3, uint32_t *out_i4) {
+    if (u == 0u || u == UINT64_MAX) return false;
+    uint32_t tz = 0u;
+    uint64_t v = u;
+    while ((v & 1u) == 0u) { v >>= 1u; tz++; }
+    if (v != UINT64_MAX && (v & (v + 1u)) != 0u) return false;
+    uint32_t len = 0u;
+    while (v != 0u) { v >>= 1u; len++; }
+    uint32_t hi = tz + len - 1u;
+    *out_i3 = 63u - hi;
+    *out_i4 = (63u - tz) | 128u; /* bit 0 = zero unselected bits */
+    return true;
+}
+
 static inline uint32_t s390_arr_es(MVecArr arr) {
     switch (arr) {
         case MARR_8B: case MARR_16B: return 0u;
@@ -105,6 +120,56 @@ static inline S390FptoiBounds s390_fptoi_bounds(bool is_signed, uint8_t dst_w, b
         if (is_signed && dst_w == 4u) out.lo_use_lt = true;
     }
     return out;
+}
+
+static inline uint32_t s390_est_inst_bytes(const MInst *ins) {
+    switch ((unsigned)ins->op) {
+        case MI_VEC_FCMP:
+        case MI_VEC_FADD:
+        case MI_VEC_FSUB:
+        case MI_VEC_FMUL:
+        case MI_VEC_FDIV:
+        case MI_VEC_FSQRT:
+            return (ins->arr == MARR_4S || ins->arr == MARR_2S) ? 192u : 24u;
+        case MI_T2_FCVT_F2I:
+            return 192u;
+        case MI_T2_ADJ_SP:
+            return 128u;
+        case MI_VEC_CVT:
+        case MI_VEC_SHUFFLE:
+            return 96u;
+        case MI_T2_PUSH:
+        case MI_T2_DIV:
+        case MI_VA_START:
+            return 64u;
+        case MI_T2_MUL:
+            return (ins->aux_id == 1u || ins->aux_id == 2u) ? 64u : 24u;
+        case MI_VEC_MUL:
+            return (ins->arr == MARR_2D) ? 64u : 24u;
+        case MI_T2_SYM_ADDR:
+        case MI_T2_ATOMIC_RMW:
+        case MI_T2_ATOMIC_CAS:
+            return 48u;
+        case MI_T2_CMPI_SET:
+        case MI_T2_CMP_SELECT:
+            return 32u;
+        case MI_NOP:
+            return 0u;
+        default:
+            return 24u;
+    }
+}
+
+static inline uint64_t s390_est_func_bytes(const MFunc *mf, const bool *blk_skip) {
+    uint64_t est = 0u;
+    for (uint32_t bi = 0u; bi < mf->blocks.len; ++bi) {
+        if (bi > 0u && blk_skip && blk_skip[bi]) continue;
+        const MBlock *blk = &mf->blocks.data[bi];
+        for (uint32_t ji = 0u; ji < blk->insts.len; ++ji) {
+            est += (uint64_t)s390_est_inst_bytes(&blk->insts.data[ji]);
+        }
+    }
+    return est;
 }
 
 #endif /* PIR_BACKEND_S390X_COMMON_H */

@@ -130,6 +130,10 @@ void pir_asm_emit_blocks(FILE *out, const PirModule *mod, const PirTargetSpec *t
                          const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
                          MOpcode jmp_op, bool use_bb_label,
                          PirAsmEmitInstFn emit_inst, void *ctx);
+void pir_asm_emit_blocks_tracked(FILE *out, const PirModule *mod, const PirTargetSpec *target,
+                                 const MFunc *mf, const uint32_t *blk_redir, const bool *blk_skip,
+                                 MOpcode jmp_op, bool use_bb_label,
+                                 PirAsmEmitInstFn emit_inst, void *ctx, uint32_t *cur_blk_out);
 
 /* Reusable deduplicating literal pool for FP/integer constants. */
 typedef struct {

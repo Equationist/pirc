@@ -1149,16 +1149,17 @@ static bool run_simplify_cfg(PirModule *mod, const PirTargetSpec *target, PirDia
                              bool aggressive) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            pir_opt_simplify_cfg(mod, &mod->funcs.data[fi], aggressive);
+            pir_opt_simplify_cfg(mod, &mod->funcs.data[fi], target, aggressive);
         }
     }
     return verify_after_pass(mod, target, diag);
 }
 
-static bool run_gvn(PirModule *mod, const PirTargetSpec *target, PirDiag *diag, bool aggressive) {
+static bool run_gvn(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
+                    bool aggressive, bool o3) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            pir_opt_gvn(mod, &mod->funcs.data[fi], target, aggressive);
+            pir_opt_gvn_ex(mod, &mod->funcs.data[fi], target, aggressive, o3);
         }
     }
     return verify_after_pass(mod, target, diag);
@@ -1170,9 +1171,10 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     }
 
     bool aggressive = (opt_level >= 2);
+    bool o3         = (opt_level >= 3);
     if (!run_simplify_cfg(mod, target, diag, aggressive)) return false;
     if (!run_target(mod, target, diag, pir_opt_mem2reg))  return false;
-    if (!run_gvn(mod, target, diag, aggressive))          return false;
+    if (!run_gvn(mod, target, diag, aggressive, o3))      return false;
 
     if (opt_level >= 2) {
         if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
@@ -1181,7 +1183,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!verify_after_pass(mod, target, diag))             return false;
         if (!run_simplify_cfg(mod, target, diag, true))        return false;
         if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
-        if (!run_gvn(mod, target, diag, true))                 return false;
+        if (!run_gvn(mod, target, diag, true, o3))             return false;
         if (!run_target(mod, target, diag, pir_opt_licm))      return false;
         if (!run_target(mod, target, diag, pir_opt_dse))       return false;
     }
@@ -1192,18 +1194,60 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         bool any_vec = false;
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
             if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                if (pir_opt_loop_vec(mod, &mod->funcs.data[fi], target)) any_vec = true;
+                if (pir_opt_loop_vec_ex(mod, &mod->funcs.data[fi], target, o3)) any_vec = true;
             }
         }
         if (any_vec) {
             if (!verify_after_pass(mod, target, diag))         return false;
-            if (!run_gvn(mod, target, diag, true))             return false;
+            if (!run_gvn(mod, target, diag, true, o3))         return false;
             if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
         }
         if (!run_simple(mod, target, diag, pir_opt_loop_rotate))      return false;
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
-        if (!run_gvn(mod, target, diag, true))                        return false;
+        if (!run_gvn(mod, target, diag, true, o3))                    return false;
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
+        if (o3) {
+            /* Two rounds of small constant-trip full loop unrolling (inner then outer). */
+            for (int uround = 0; uround < 2; ++uround) {
+                bool any_unroll = false;
+                for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                    if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                        if (pir_opt_loop_unroll(mod, &mod->funcs.data[fi], target)) {
+                            any_unroll = true;
+                        }
+                    }
+                }
+                if (!any_unroll) break;
+                if (!verify_after_pass(mod, target, diag))             return false;
+                if (!run_simplify_cfg(mod, target, diag, true))        return false;
+                if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+                if (!run_gvn(mod, target, diag, true, true))           return false;
+                if (!run_target(mod, target, diag, pir_opt_dse))       return false;
+                if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
+                if (uround == 0) {
+                    if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
+                        if (!run_target(mod, target, diag, pir_opt_licm))      return false;
+                        bool any_pvec = false;
+                        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                            if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                                if (pir_opt_loop_vec_ex(mod, &mod->funcs.data[fi], target, true)) {
+                                    any_pvec = true;
+                                }
+                            }
+                        }
+                        if (any_pvec) {
+                            if (!verify_after_pass(mod, target, diag))         return false;
+                            if (!run_gvn(mod, target, diag, true, true))       return false;
+                            if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+                        }
+                    }
+                    if (!run_simple(mod, target, diag, pir_opt_loop_rotate)) return false;
+                    if (!run_simplify_cfg(mod, target, diag, true))          return false;
+                    if (!run_gvn(mod, target, diag, true, true))             return false;
+                    if (!run_simplify_cfg(mod, target, diag, true))          return false;
+                }
+            }
+        }
         if (!run_target(mod, target, diag, pir_opt_licm))             return false;
         if (!run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
         if (!run_simple(mod, target, diag, pir_opt_dce))              return false;
