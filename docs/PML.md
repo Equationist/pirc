@@ -26,10 +26,10 @@ TokenStream
    ▼  Stage 2: PEG + Pratt       Packrat-memoized parser driven by `grammar` + `operators`
 Raw AST (Core IL + @Sugar)
    │
-   ▼  Stage 3: Structural        Top-down fixed-point rewriting of unguarded `rewrite` rules
-   │           Rewriter          (eliminates pure syntactic sugar)
-   ▼  Stage 4: Sema & Typed      Declaration collection, type/layout resolution, and bottom-up
-   │           Rewriter          `when`-guarded rewriting (type-shape & symbol-kind dispatch)
+   ▼  Stage 3: Structural        Top-down fixed-point rewriting of structural `rewrite` rules
+   │           Rewriter & Hoist  (unguarded + `==`/`!=` guards), plus hoisting of `Lambda` & nested decls
+   ▼  Stage 4: Sema & Typed      Declaration collection, type/layout resolution, bottom-up
+   │           Rewriter          type-guarded `when` rewriting, and post-rewrite hoisting
 Core IL AST                      Verified invariant: ZERO @Sugar nodes remain
    │
    ▼  Stage 5: PIR Emitter       Lowers Core IL + `policy` directly to PIR v1.0.0 HIR text
@@ -52,9 +52,9 @@ A `.pml` file is UTF-8 text tokenized according to the following rules:
 * **Hygienic Gensyms (`$name`):** `$` followed by `[A-Za-z_][A-Za-z0-9_]*` generates a unique interned identifier scoped to a single template instantiation (see §9.4).
 * **String Literals (`"..."`):** Double-quoted strings supporting escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`.
 * **Character Literals (`'c'`):** Single-quoted single character supporting escapes `\n`, `\r`, `\t`, `\\`, `\'`, `\"`.
-* **Regex Literals (`/.../`):** Slash-delimited anchored regular expressions used in `lexer` (`ident`, `int_lit`, `float_lit`); `\/` escapes a literal slash.
+* **Regex Literals (`/.../`):** Slash-delimited anchored regular expressions used in `lexer` (`ident`, `int_lit`, `float_lit`, `token <name>`); `\/` escapes a literal slash.
 * **Numeric Literals:** Optional leading `-` followed by decimal digits (`42`, `-1`) or decimal floats (`3.14`).
-* **Punctuators:** `|`, `->`, `..`, `??`, `=`, `:`, `,`, `(`, `)`, `[`, `]`, `?`, `*`, `+`, `&`, `!`.
+* **Punctuators:** `|`, `->`, `..`, `??`, `==`, `!=`, `=`, `:`, `,`, `(`, `)`, `[`, `]`, `?`, `*`, `+`, `&`, `!`.
 
 ---
 
@@ -106,19 +106,22 @@ The `lexer` section configures how `pirboot` scans source files into tokens:
 
 ```pml
 lexer
-  layout         = Free | Indented
-  line_comment   = "//"
-  block_comment  = "/*" .. "*/" [nested]
-  ident          = /[A-Za-z_][A-Za-z0-9_]*/
-  int_lit        = /0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*/
-  float_lit      = /[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?/
-  string_lit     = '"' escape_c '"'
-  raw_string_lit = '`' .. '`'
-  char_lit       = '\'' escape_c '\''
-  keywords       = "fn" "let" "if" "else" "while" "return"
+  layout          = Free | Indented | Newlines
+  line_continue   = "\\"
+  line_comment    = "//"
+  block_comment   = "/*" .. "*/" [nested]
+  token lifetime  = /'[a-z][a-z0-9_]*/
+  token upper_id  = /[A-Z][A-Za-z0-9_]*/
+  ident           = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit         = /[0-9]+#[0-9A-Fa-f_]+#|0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9A-Fa-f_]*[Hh]|[0-9][0-9_]*/
+  float_lit       = /[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?/
+  string_lit      = '"' escape_c '"'
+  raw_string_lit  = '`' .. '`'
+  char_lit        = '\'' escape_c '\''
+  keywords        = "fn" "let" "if" "else" "while" "return"
 ```
 
-### 5.1. Layout Modes (`Free` vs. `Indented`)
+### 5.1. Layout Modes (`Free`, `Indented`, `Newlines`) & `line_continue`
 
 * **`Free` (default):** All spaces, tabs, `\r`, and `\n` are skipped.
 * **`Indented`:** Tracks an indentation stack (tabs expand to 4 spaces). Blank lines and comment-only lines are ignored.
@@ -127,13 +130,15 @@ lexer
   * End of a non-empty logical line emits `NEWLINE` (deduplicated after `NEWLINE`/`INDENT`).
   * Inside balanced `(...)` or `[...]`, `NEWLINE`/`INDENT`/`DEDENT` generation is automatically suspended so multi-line expressions and parameter lists need no line-continuation markers.
   * At end-of-file, any open indentation levels are flushed with trailing `NEWLINE` and `DEDENT` tokens before `EOF`.
+* **`Newlines`:** Emits deduplicated `NEWLINE` tokens on line breaks outside balanced `(...)` and `[...]` (plus a trailing `NEWLINE` before `EOF`), **without** tracking indentation or emitting `INDENT`/`DEDENT`. Ideal for Go-, Swift-, Ruby-, Lua-, or BASIC-style newline-terminated grammars.
+* **`line_continue = "<str>"`:** When `<str>` (typically `"\\"`) is followed by optional spaces/tabs and a newline (`\r?\n`), the continuation marker and newline are skipped completely without emitting `NEWLINE` or triggering indentation tracking. If `<str>` is not followed by end-of-line, it falls through normally as an ordinary token.
 
 ### 5.2. Comments
 
 * Up to 8 `line_comment = "<prefix>"` entries may be declared.
 * Up to 8 `block_comment = "<open>" .. "<close>" [nested]` entries may be declared. Adding `nested` tracks comment nesting depth cleanly (e.g., Modula-2 `(* ... *)`, Rust `/* ... */`, Pascal `{ ... }`).
 
-### 5.3. Anchored Regex Subset (`ident`, `int_lit`, `float_lit`)
+### 5.3. Anchored Regex Subset (`ident`, `int_lit`, `float_lit`, `token`)
 
 `pirboot`'s built-in lexer regex engine supports:
 * Literals, `.` (any non-newline char), escapes `\d` (digit), `\w` (`[A-Za-z0-9_]`), `\s` (whitespace), `\<char>`
@@ -143,8 +148,16 @@ lexer
 
 **Defaults & Parsing Rules:**
 * `ident` defaults to `/[A-Za-z_][A-Za-z0-9_]*/`.
-* `int_lit` defaults to `/0[xX][0-9A-Fa-f]+|[0-9]+/`. Underscores (`_`) are stripped before conversion. Prefixes `0x`/`0X`/`$` parse as hex (base 16); `0b`/`0B`/`%` parse as binary (base 2); `0o`/`0O` parse as octal (base 8); all others parse as decimal (base 10).
+* `int_lit` defaults to `/0[xX][0-9A-Fa-f]+|[0-9]+/`. Underscores (`_`) are stripped before conversion. Supported integer bases:
+  * Hexadecimal: `0x`/`0X`/`$` prefix, or Modula-2/Intel trailing `H`/`h` suffix (`0FFH`, `1Ah`)
+  * Binary: `0b`/`0B`/`%` prefix
+  * Octal: `0o`/`0O` prefix
+  * Ada based literals: `<base>#<digits>#` for any base `2..36` (e.g. `16#FF#`, `2#1010_0101#`)
+  * Decimal: all other integer literals
 * `float_lit` is checked **before** `int_lit`. When omitted, the built-in float scanner matches `<digits>.<digits>[eE[+-]<digits>]` and `<digits>[eE[+-]<digits>]` while **never** consuming `..` range tokens (so `1..10` lexes cleanly as `1`, `..`, `10`!).
+* **Custom Declarative Tokens (`token <name> = /regex/`):** Up to 32 named custom tokens may be declared in `lexer` (e.g., Rust lifetimes `/'[a-z][a-z0-9_]*/`, Haskell/ML uppercase constructors `/[A-Z][A-Za-z0-9_]*/`, Zig builtins `/@[A-Za-z_][A-Za-z0-9_]*/`, PHP/Ruby sigils `/\$[A-Za-z_][A-Za-z0-9_]*/`).
+  * Custom tokens are tried in declaration order and emit `TOK_CUSTOM`, matched directly by `<name>` in `grammar` and `operators` (producing `NODE_STR`).
+  * If a custom token match begins with `[A-Za-z_]`, exact `keywords`, `types` entries, and strictly longer `ident` matches still take precedence so keywords and maximal-munch identifiers are never split.
 
 ### 5.4. String and Character Literals
 
@@ -153,7 +166,7 @@ lexer
   * `escape_pascal`: Doubled closing quote (`''` → `'`), plus adjacent Pascal `#NN` / `#$HH` character codes (e.g., `'hello'#10'world'`).
   * `escape_raw`: No escape processing; newlines are permitted verbatim.
 * **`raw_string_lit = <open> .. <close>`:** Shorthand for an `escape_raw` string spec supporting both single-char (`'` `` ` `` `'`) and multi-char (`"\"\"\"" .. "\"\"\""`) delimiters.
-* **`char_lit = <quote> <escape_mode> <quote>`:** Produces `TOK_CHAR` (distinct from `TOK_STRING` when the delimiter does not match a `string_lit`).
+* **`char_lit = <quote> <escape_mode> <quote>` (Fallback-Safe):** Produces `TOK_CHAR` only when a single character or valid escape sequence closes with `<quote>` on the same line (e.g., `'A'`, `'\n'`, `'\x41'`, `''''`). Otherwise it falls through without error to custom tokens or punctuators, enabling `'a'` character literals to coexist seamlessly with Rust `'outer:` lifetimes, Ada `Arr'First` attributes, ML `'a` type variables, and Lisp `'(...)` quotes.
 
 ### 5.5. Keywords, Contextual Keywords & Auto-Collected Symbols
 
@@ -165,15 +178,16 @@ lexer
 ### 5.6. Tokenization Priority Order
 
 At each source position, the lexer matches in strict order:
-1. Indentation / whitespace (`LAYOUT_INDENTED` or `LAYOUT_FREE`)
+1. Indentation / whitespace / `line_continue` (`LAYOUT_INDENTED`, `LAYOUT_NEWLINES`, or `LAYOUT_FREE`)
 2. Line comments, then block comments
 3. String literals (`string_lits`, longest open delimiter first)
-4. Character literal (`char_lit`)
-5. Float literal (`float_lit` or range-safe default)
-6. Integer literal (`int_lit`)
-7. Identifier / keyword / type keyword (`ident` regex, classified against `keywords` and `types`)
-8. Longest-matching auto-collected punctuator/operator (`TOK_SYM`)
-9. Fallback single-character symbol (`TOK_SYM`)
+4. Fallback-safe character literal (`char_lit`, if single char/escape closes on same line)
+5. Custom regex tokens (`token <name> = /regex/`, in declaration order)
+6. Float literal (`float_lit` or range-safe default)
+7. Integer literal (`int_lit`)
+8. Identifier / keyword / type keyword (`ident` regex, classified against `keywords` and `types`)
+9. Longest-matching auto-collected punctuator/operator (`TOK_SYM`)
+10. Fallback single-character symbol (`TOK_SYM`)
 
 ---
 
@@ -206,7 +220,7 @@ operators expr [atom = primary]
 ```
 
 * If `atom = <rule>` is omitted, the parser looks for `<name>_atom` (e.g., `expr_atom`), falling back to `atom` or `primary`.
-* Multiple `operators` tables with distinct names may exist in one specification.
+* Multiple `operators` tables with distinct names may exist in one specification — for example, a second `operators ty atom = ty_atom` table cleanly parses postfix (`T*`, `T[]`) and right-associative (`T -> R`) type syntax without left recursion!
 * Precedence `<prec>` is a non-negative integer (clamped to `0..63` for packrat memoization); **higher numbers bind tighter**.
 
 ### 7.1. Associativity Modes
@@ -258,6 +272,7 @@ A single-arm rule may omit the leading `|`. Every `(rule_id, token_pos)` parse a
 | `DEDENT` | `TOK_DEDENT` | `NODE_NONE` |
 | `NEWLINE` | `TOK_NEWLINE` | `NODE_NONE` |
 | `EOF` | `TOK_EOF` (does not consume) | `NODE_NONE` |
+| `<custom_token>` | `TOK_CUSTOM` declared by `token <name> = /regex/` | `NODE_STR` (matched token text) |
 
 ### 8.2. PEG Combinators & Capture Semantics
 
@@ -284,7 +299,7 @@ Static tree templates are shared across `types`, `operators`, `grammar`, and `re
 * **Strings:** `"main"` → `NODE_STR`
 * **Integers / Floats / Booleans:** `0`, `3.14`, `true`, `false` → `NODE_INT` / `NODE_FLOAT` / `NODE_BOOL`
 * **Lowercase capture variable:** `body` → value bound to `body` (or `NULL` if unbound optional)
-* **Uppercase enum tag:** `Signed`, `Unsigned`, `Add`, `ByVal`, `ByRef`, `Internal`, `C`, `Export`, `Private`, `Extern` → `NODE_TAG` (unless an uppercase type-guard variable like `T` is currently bound in scope, in which case the bound `NODE_STR` is substituted!)
+* **Uppercase enum tag:** `Signed`, `Unsigned`, `Add`, `ByVal`, `ByRef`, `Internal`, `C`, `Export`, `Private`, `Extern` → `NODE_TAG` (unless an uppercase `when`-guard variable is bound in scope: `Struct(T)`/`Union(T)`/`Enum(T)` bind a `NODE_STR` name, while bare type variables like `E` in `Slice(E)` bind a `NODE_TY_*` type node!)
 
 ### 9.2. Constructors (Positional & Named Slots)
 * **Core IL Node:** `Func(name=n, params=ps, ret=r, body=b, cc=Internal, linkage=Private)` or positional `BinOp(Add, lhs, rhs)`. Omitted slots default to `NULL`.
@@ -315,22 +330,26 @@ The `rewrite` section defines pure tree-to-tree transformation rules:
 ```pml
 rewrite
   | <pattern> -> <tmpl>
-  | <pattern> when <var> : <type_pat> [and <var2> : <type_pat2> ...] -> <tmpl>
+  | <pattern> when <guard> [and <guard2> ...] -> <tmpl>
 ```
 
-### 10.1. Two-Phase Fixed-Point Execution
+### 10.1. Two-Phase Fixed-Point Execution & Hoisting
 
-1. **Phase 1 — Structural Rewriting (Unguarded Rules):**
+1. **Phase 1 — Structural Rewriting (Unguarded & `==`/`!=`-Only Rules):**
    * Runs immediately after parsing, before semantic analysis.
-   * Traverses the AST top-down; the first matching unguarded rule replaces the node, then recurses and flattens nested `NODE_LIST`s / strips `NODE_NONE`s inside lists.
+   * Executes all rules that have no `:` type-shape guard (both unguarded rules and rules using only structural `when a == pat` / `when a != pat` guards).
+   * Traverses the AST top-down; the first matching rule replaces the node, then recurses and flattens nested `NODE_LIST`s / strips `NODE_NONE`s inside lists.
    * Repeats until a fixed point is reached (limit: `512` iterations; non-terminating rewrite loops report an error).
-2. **Declaration Collection (`sema_collect_decls`):**
+2. **Hoisting Pass (`boot_hoist_nested`):**
+   * Automatically hoists non-capturing `Lambda(params, ret, body, cc)` expressions to module-level `Private` functions (`__lambda_N`), replacing each lambda expression with `AddrOf(Ident("__lambda_N"))`.
+   * Also lifts any nested `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, or `ConstDecl` declarations placed inside a `Block` or `BlockExpr` up to `Module.decls` (replacing them in-place with `Nop`).
+3. **Declaration Collection (`sema_collect_decls`):**
    * Collects top-level structs, unions, enums, constants, type aliases (multi-pass for out-of-order chains), globals, externs, and functions, and computes target memory layouts.
-3. **Phase 2 — Type-Aware Rewriting (`when`-Guarded Rules):**
-   * Runs if any rule carries a `when` guard.
-   * Traverses the AST bottom-up while maintaining lexical scopes (`Func` parameters, `Block`, `BlockExpr`, `Let`, `Try` catch variables) so expression types and symbol kinds are exact.
-   * After each typed rewrite iteration that changes the tree, Phase 1 structural rewriting re-runs automatically on any newly synthesized `@Sugar` nodes. Repeats to fixed point (limit: `128` iterations).
-4. **Post-Rewrite Verification Invariant:**
+4. **Phase 2 — Type-Aware Rewriting (`:` Type-Guarded Rules):**
+   * Runs if any rule carries a `when x : TypePat` guard (which may also be chained with `and y == pat` / `and y != pat`).
+   * Traverses the AST bottom-up while maintaining lexical scopes (`Func` and `Lambda` parameters, `Block`, `BlockExpr`, `Let`, `Try` catch variables) so expression types and symbol kinds are exact.
+   * After each typed rewrite iteration that changes the tree, Phase 1 structural rewriting re-runs automatically on any newly synthesized `@Sugar` nodes. Repeats to fixed point (limit: `128` iterations), followed by a second hoisting pass for any `Lambda` or nested declaration generated during Phase 2.
+5. **Post-Rewrite Verification Invariant:**
    * `boot_verify_no_sugar` walks the entire tree and rejects any remaining `@Sugar` node with source line and column diagnostics.
 
 ### 10.2. Pattern Syntax
@@ -343,25 +362,33 @@ rewrite
 | `None` | `NULL` or `NODE_NONE` |
 | `Node(p1, p2)` / `Node(slot=p)` | Core IL node (unspecified slots act as `_`) |
 | `@Sugar(p1, p2)` | Sugar node with exact tag and arity |
-| `[]`, `[p1, p2]`, `[p1, ..rest]`, `[p1, .._]` | Exact list or head/tail list match (`rest` binds a `NODE_LIST` of remaining elements) |
+| `[]`, `[p1, p2]` | Exact-length list match |
+| `[head, ..tail]`, `[..init, last]`, `[first, ..mid, last]`, `[.._]` | List pattern with a single `..rest` (or `.._`) slice at **any** position (prefix, middle, or suffix); `rest` binds the middle `NODE_LIST` |
 
-### 10.3. `when` Type-Shape & Symbol-Kind Guards
+### 10.3. `when` Guards (Structural `==`/`!=` & Type-Shape / Symbol-Kind)
 
-Multiple guards may be conjoined with `and` (`when a : Int and b : !Float`). Within each guard, `|` denotes disjunction, `!` denotes negation, and `(...)` groups sub-patterns:
+A `when` clause may conjoin any mix of structural and type guards with `and` (`when x : Int and y != LitInt(0)`):
+
+* **Structural Comparison Guards (Phase 1 when no `:` guard is present):**
+  * `when v == <pat>` — succeeds iff the node bound to `v` matches `<pat>` (including another bound pattern variable, e.g., `when a == b`, or a constructor/literal pattern like `when last == Return(_)`).
+  * `when v != <pat>` — succeeds iff the node bound to `v` does **not** match `<pat>` (e.g., `when a != b`, `when last != Return(_)`).
+* **Type-Shape & Symbol-Kind Guards (`when v : <type_pat>`, Phase 2):**
+  Within `<type_pat>`, `|` denotes disjunction, `!` denotes negation, and `(...)` groups sub-patterns:
 
 | Type / Symbol Pattern | Matches | Binds |
 | :--- | :--- | :--- |
 | `_` | Any type | — |
 | `Void`, `Bool`, `String`, `FuncTy` | Exact type kind | — |
-| `Int` / `Int(bits, sign)` | `TY_INT` or `TY_IPTR`; optional `bits` (`8`\|`16`\|`32`\|`64`\|`_`) and `sign` (`Signed`\|`Unsigned`\|`_`) | — |
-| `Float` / `Float(bits)` | `TY_FLOAT`; optional `bits` (`32`\|`64`\|`_`) | — |
+| `Int` / `Int(bits, sign)` | `TY_INT` or `TY_IPTR`; optional `bits` (`8`\|`16`\|`32`\|`64`\|`128`\|`_`) and `sign` (`Signed`\|`Unsigned`\|`_`) | — |
+| `Float` / `Float(bits)` | `TY_FLOAT`; optional `bits` (`16`\|`32`\|`64`\|`_`) | — |
 | `Numeric` | `Int` or `Float` | — |
-| `Aggregate` | `Struct`, `Union`, `Array`, or `Slice` | — |
+| `Aggregate` | `Struct` (including tuples), `Union`, `Array`, or `Slice` | — |
 | `Scalar` | `Bool`, `Int`, `IPtr`, `Float`, `Ptr`, `Enum`, or `FuncTy` | — |
 | `Ptr(P)`, `Slice(P)`, `Array(P)` | Pointer / slice / array whose element matches `P` (omit `(P)` for any element) | Binds inside `P` |
 | `Struct`, `Struct(T)`, `Struct("Name")` | Struct type (optionally matching exact name or binding struct name to `T`) | `T` → `NODE_STR` |
 | `Union`, `Union(T)`, `Union("Name")` | Union type | `T` → `NODE_STR` |
 | `Enum`, `Enum(T)`, `Enum("Name")` | Enum type | `T` → `NODE_STR` |
+| `E` (bare type variable) | Any resolved type; converts it back to a usable Core IL `NODE_TY_*` AST node (usable in `SizeOf(E)`, `Cast(E, v)`, `Let("x", E, ...)`, `Ptr(E)`) | `E` → `NODE_TY_*` |
 | `is_type` | Symbol resolves to `SYM_TYPE` (or node is already a `NODE_TY_*`) | — |
 | `is_func` | Symbol resolves to `SYM_FUNC` | — |
 | `is_const` | Symbol resolves to `SYM_CONST` or `SYM_ENUM_VAL` | — |
@@ -391,13 +418,16 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `FieldDecl` | `name`, `ty` | Struct or union field declaration. |
 | `Global` | `name`, `ty`, `init`, `is_const`, `linkage` | Module global (`Private` prefixes `g_`; `Export`/`Extern` preserves exact symbol). Supports constant `LitInt`, `LitBool`, `LitFloat`, `LitStr`, `LitNull`, and constant `ArrayLit` initializers (others zero-initialized). |
 | `ConstDecl` | `name`, `ty`, `val` | Compile-time constant (`Infer` infers type from `val`); folded into constant expressions (`Array` bounds, `CaseVal`/`CaseRange`, `EnumItem`) and materialized inline as PIR `const`. |
+| `Asm` | `text` (`str`) | Module-level verbatim assembly emitted as PIR `asm "..."`. |
+
+*(Note: `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, and `ConstDecl` may also appear inside a `Block` or `BlockExpr` and are automatically hoisted to module scope.)*
 
 ### 11.2. Statements
 
 | Constructor | Slots | Semantics & PIR Lowering |
 | :--- | :--- | :--- |
 | `Block` | `stmts` (list) | Introduces a lexical scope; runs any `Defer` statements registered in this block in LIFO order on normal exit. |
-| `Let` | `name`, `ty`, `init` | Local variable allocated via hoisted entry-block `alloca`. If `ty` is `Infer`, inferred from `init`. If `init` is `None`, zero-initialized (`memset` for aggregates, `0`/`0.0`/`null` for scalars). |
+| `Let` | `name`, `ty`, `init` | Local variable allocated via hoisted entry-block `alloca`. If `ty` is `Infer`, inferred from `init`. If `ty` is an explicit `Array` or `TupleTy`/`Struct` and `init` is `ArrayLit`/`TupleLit`, elements are coerced and stored directly into the slot. If `init` is `None`, zero-initialized (`memset` for aggregates, `0`/`0.0`/`null` for scalars). |
 | `If` | `cond`, `then`, `else` | Coerces `cond` to `Bool`, emits `br` + merge block (`else` may be `Nop`/`None`). |
 | `While` | `cond`, `body` | Condition-tested loop with `Break`/`Continue` targets. |
 | `Labeled` | `label`, `stmt` | Attaches a label to a `While` loop (supports labeled `Break(lbl)` and `Continue(lbl)`) or any `Block`/statement (supports labeled `Break(lbl)`). |
@@ -413,6 +443,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `Throw` | `expr` | Raises an exception (coercing non-pointers via `inttoptr.ptr`). Inside an enclosing `Try`, runs defers down to the `Try` and jumps to its catch pad; otherwise runs all defers and emits PIR `resume`. |
 | `Trap` | *(none)* | Emits PIR `trap` (unconditional abort terminator). |
 | `Assert` | `cond` | Emits `cmp_eq.i8 %cond, 0` followed by PIR `trap_if`. |
+| `VolatileStore` | `ptr`, `val` | Emits PIR `store.<T> %val, %ptr, align <n> [volatile]` (or `memcpy ... [volatile]` for aggregates) for MMIO / hardware registers. |
 | `Nop` | *(none)* | No-operation statement. |
 
 ### 11.3. Expressions
@@ -423,12 +454,15 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `UnOp` | `op` (tag), `rhs` | `Neg` (`neg`/`fneg`), `Pos` (no-op), `LogNot` (`cmp_eq.i8 0` on `Bool`, `not` on int), `BitNot` (`not`). |
 | `Ternary` | `cond`, `then`, `else` | Short-circuiting conditional expression supporting both scalars and aggregates. |
 | `BlockExpr` | `stmts` (list), `result` | Scoped statement sequence returning the value of `result` (runs block `Defer`s after evaluating `result`). Enables hygienic expression-level desugaring (`sqr(x)`, `++x`). |
+| `Lambda` | `params`, `ret`, `body`, `cc` | Non-capturing anonymous function (`body` may be a `Block` or a single expression). Hoisted to a `Private` function `@__lambda_N` and replaced with `AddrOf(Ident("__lambda_N"))` (safe for 0-arg thunks and `call_indirect`). |
 | `Call` | `callee`, `args` (list) | Direct call (`call`/`invoke`), indirect function-pointer call (`call_indirect`/`invoke_indirect` with auto-deduplicated `sig @__sig_N`), or Pascal-style built-in/type-cast call. If a local variable shadows a global function name (e.g., Pascal-S return variable `Fact := k * Fact(k - 1)`), calls resolve to the global function cleanly unless the local variable itself holds a function pointer. |
 | `Intrinsic` | `op` (tag), `args` (list) | Language-agnostic declarative intrinsics (§11.6). |
 | `Field` | `base`, `field` | Struct/union field access (`field_ptr`), slice `.ptr`/`.len`, or `STR_SLICE` `.ptr`/`.len`. Honors `auto_deref_field`. |
+| `TupleGet` | `base`, `index` | Positional field access (`field_ptr`) on a tuple or struct by constant integer index (`0`, `1`, ...). Honors `auto_deref_field`. |
 | `Index` | `base`, `idx` | Indexes `Array` (subtracting `arr_lo`), `Ptr`, `Slice`, or `String` (`elem_ptr`). |
 | `SliceExpr` | `base`, `lo`, `hi` | Subslices an `Array`, `Slice`, `Ptr`, or `String` into `Slice(elem)` (`lo == None` → `0`; `hi == None` → container length). |
 | `Deref` / `AddrOf` | `expr` | Dereferences a pointer / takes the address of an lvalue (materializing rvalues to a stack slot if needed). |
+| `VolatileLoad` | `ptr` | Emits PIR `load.<T> %ptr, align <n> [volatile]` for MMIO / volatile memory reads. |
 | `Cast` / `BitCast` | `ty`, `expr` | Numeric/pointer coercion (`sext`, `zext`, `trunc`, `fpext`, `fptrunc`, `sitofp`, `uitofp`, `fptosi`/`fptoui [sat]`, `ptrtoint`, `inttoptr`) vs. zero-cost PIR `bitcast`. |
 | `SizeOf` / `AlignOf` | `arg` | Compile-time `i64` byte size or alignment of a type node, type identifier, or expression. |
 | `Qual` | `prefix`, `name` | Qualified symbol (`owner__name`) for methods and namespaced routines. |
@@ -437,6 +471,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `ArrayLit` | `elems` (list) | Stack-allocated fixed array initialized element-by-element (also usable as constant global initializer). |
 | `StructLit` | `ty`, `fields` (list) | Zero-initializes a struct/union slot and assigns named `FieldInit(name, val)` or positional fields. |
 | `FieldInit` | `name`, `val` | Named field initializer inside `StructLit`. |
+| `TupleLit` | `elems` (list) | Stack-allocated anonymous tuple struct (`@__tuple_N`) initialized element-by-element (stored directly with coercion when initializing a typed `Let` or `Return`). |
 | `SliceLit` | `elem`, `ptr`, `len` | Constructs a `{ ptr, iptr }` `Slice(elem)` value. |
 
 ### 11.4. Type Expressions
@@ -444,15 +479,18 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | Constructor | Slots | Resolved Type |
 | :--- | :--- | :--- |
 | `Void` / `Bool` / `String` | *(none)* | `TY_VOID`, `TY_BOOL` (`i8`), `TY_STRING` (`ptr` or `{ ptr, iptr }`) |
-| `Int` | `bits` (`8`\|`16`\|`32`\|`64`), `sign` (`Signed`\|`Unsigned`) | Fixed-width integer |
+| `Int` | `bits` (`8`\|`16`\|`32`\|`64`\|`128`), `sign` (`Signed`\|`Unsigned`) | Fixed-width integer (`i8`..`i128`) |
 | `IPtr` | `sign` (`Signed`\|`Unsigned`) | Target pointer-width integer (PIR `iptr`) |
-| `Float` | `bits` (`32`\|`64`) | IEEE 754 `f32` or `f64` |
+| `Float` | `bits` (`16`\|`32`\|`64`) | IEEE 754 `f16`, `f32`, or `f64` |
 | `Ptr` | `elem` | Typed pointer (PIR `ptr`) |
 | `Array` | `elem`, `len` (const expr) | 0-based fixed array `[len x elem]` |
 | `ArrayRange` | `elem`, `lo`, `hi` (const exprs) | Explicit-bound array `[hi - lo + 1 x elem]` with lower bound `lo` |
 | `Slice` | `elem` | Fat slice struct `{ ptr, iptr }` (`@__slice_<elem>`) |
 | `Named` | `name` | Lookup `SYM_TYPE` in scope |
 | `FuncTy` | `params` (list of types or `Param`), `ret`, `cc` | First-class function pointer type |
+| `TupleTy` | `elems` (list of types) | Auto-deduplicated anonymous tuple struct (`@__tuple_N`, fields `_0`, `_1`, ...) |
+| `StructTy` | `fields` (list of `FieldDecl`), `packed` (`bool`) | Auto-deduplicated anonymous inline struct (`@__anon_s_N`) |
+| `UnionTy` | `fields` (list of `FieldDecl`) | Auto-deduplicated anonymous inline union (`@__anon_u_N`) |
 | `TypeOf` | `expr` | Resolves to the inferred type of `expr` |
 | `Infer` | *(none)* | Inferred from initializer expression |
 
@@ -519,9 +557,11 @@ include_decl  = "include" STRING ;
 policy_sec    = "policy" { IDENT "=" IDENT } ;
 
 lexer_sec     = "lexer" { lexer_entry } ;
-lexer_entry   = "layout" "=" ( "Free" | "Indented" )
+lexer_entry   = "layout" "=" ( "Free" | "Indented" | "Newlines" )
+              | "line_continue" "=" STRING
               | "line_comment" "=" STRING
               | "block_comment" "=" STRING ".." STRING [ "nested" ]
+              | "token" IDENT "=" REGEX
               | ( "ident" | "int_lit" | "float_lit" ) "=" REGEX
               | "string_lit" "=" ( CHAR | STRING ) escape_mode ( CHAR | STRING )
               | "raw_string_lit" "=" ( CHAR | STRING ) ".." ( CHAR | STRING )
@@ -547,11 +587,14 @@ peg_base      = STRING
               | "(" peg_choice [ ( "sep" [ "+" ] | "sep_plus" ) ( STRING | peg_atom ) [ "trailing" ] ] ")" ;
 
 rewrite_sec   = "rewrite" { "|" pat [ when_clause ] "->" tmpl } ;
-when_clause   = "when" IDENT ":" type_pat { "and" IDENT ":" type_pat } ;
+when_clause   = "when" guard_item { "and" guard_item } ;
+guard_item    = IDENT ":" type_pat
+              | IDENT ( "==" | "!=" ) pat ;
 
 pat           = "_" | "true" | "false" | STRING | INT
-              | "[" [ pat { "," pat } [ "," ".." ( IDENT | "_" ) ] | ".." ( IDENT | "_" ) ] "]"
+              | "[" [ pat_list_el { "," pat_list_el } ] "]"
               | ( IDENT | AT_IDENT ) [ "(" [ pat_arg { "," pat_arg } ] ")" ] ;
+pat_list_el   = ".." ( IDENT | "_" ) | pat ;
 pat_arg       = [ IDENT "=" ] pat ;
 
 type_pat      = type_pat_atom { "|" type_pat_atom } ;

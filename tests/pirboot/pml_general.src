@@ -1,0 +1,90 @@
+// Comprehensive Wave-2 Declarative PML Generalization Program
+asm "/* pml_asm_ok */"
+
+fn divmod(a: i32, b: i32) -> (i32, i32) {
+    (a / b, a - (a / b) * b)
+}
+
+fn apply(f: i32 -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+fn call_thunk(g: fn() -> i32) -> i32 {
+    g()
+}
+
+fn main() -> i32 {
+    // 1. Line continuation + Ada/Intel integer bases + char_lit + custom token ctor_tok
+    let base_sum = 16#FF# + 2#1010_0101# + \
+                   0FFH + 10
+    let ch = 'A'
+    let tag_s = Some
+    let tag_n = None
+    println("bases=", base_sum, " ch=", ch, " tags=", tag_s, ",", tag_n)
+
+    // 2. Fallback-safe char_lit coexisting with Rust-style 'outer: lifetime loop label
+    let total = 0
+    let i = 0
+    'outer: while i < 5 {
+        let j = 0
+        while j < 5 {
+            total = total + 1
+            if total == 7 {
+                break 'outer
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    println("lbl=", total)
+
+    // 3. Tuples (multi-value return + .0/.1 indexing)
+    let dm = divmod(23, 5)
+    println("tup=", dm.0, ",", dm.1)
+
+    // 4. Anonymous inline StructTy + UnionTy (tagged ADT)
+    let v: struct { tag: i32, payload: union { n: i64, f: f64 } } = \
+        struct { tag: i32, payload: union { n: i64, f: f64 } } {
+            tag: Some,
+            payload: union { n: i64, f: f64 } { n: 12345 },
+        }
+    println("adt=", v.tag, ",", v.payload.n)
+
+    // 5. Lambdas (0-arg and N-arg) + nested Func inside Block
+    fn sq(n: i32) -> i32 {
+        n * n
+    }
+    let mul3 = fn(x: i32) -> i32 => x * 3
+    let thunk = fn() -> i32 => 77
+    let r1 = apply(mul3, 6)
+    let r2 = apply(fn(x: i32) -> i32 => x + 10, 5)
+    let r3 = call_thunk(thunk)
+    let r4 = sq(9)
+    println("lam=", r1, ",", r2, ",", r3, ",", r4)
+
+    // 6. i128, f16, VolatileLoad / VolatileStore
+    let big_dummy: i128 = 1000000
+    let big2: i128 = big_dummy * big_dummy + 42
+    let big_lo: i64 = big2
+    let half_a: f16 = 1.5
+    let half_b: f16 = 2.25
+    let half_sum: f16 = half_a + half_b
+    let mmio: i32 = 10
+    vstore(&mmio, 99)
+    let mmio_val = vload(&mmio)
+    println("pir=", big_lo, ",", half_sum, ",", mmio_val)
+
+    // 7. List patterns [first, ..mid, last] + structural == / != guards + TPAT_VAR type binding
+    let fl = firstlast(10, 20, 30, 40)
+    let d1 = distinct(fl, r1)
+    let d2 = distinct(fl, fl)
+    fl = fl
+    let arr: [i64; 3] = [1, 2, 3]
+    let sl: i64[] = arr[0..3]
+    let p: i128* = &big_dummy
+    let esz = elemsize(sl)
+    let psz = ptrsize(p)
+    println("pat=", fl, ",", d1, ",", d2, " sz=", esz, ",", psz)
+
+    0
+}

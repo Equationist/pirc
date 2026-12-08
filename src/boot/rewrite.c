@@ -278,19 +278,27 @@ static bool pat_match(PmlSpec *spec, const Pat *p, Node *n, MatchEnv *me) {
         if (!n || n->kind != NODE_LIST) return false;
         if (p->has_rest) {
             if (n->nkids < p->nkids) return false;
-        } else {
-            if (n->nkids != p->nkids) return false;
+            uint32_t pre = p->rest_pos;
+            uint32_t suf = p->nkids - pre;
+            uint32_t rem = n->nkids - p->nkids;
+            for (uint32_t i = 0; i < pre; i++) {
+                if (!pat_match(spec, p->kids[i], n->kids[i], me)) return false;
+            }
+            for (uint32_t i = 0; i < suf; i++) {
+                if (!pat_match(spec, p->kids[pre + i], n->kids[pre + rem + i], me)) return false;
+            }
+            if (p->rest_var) {
+                Node *mid = node_new(&spec->arena, NODE_LIST, rem);
+                mid->line = n->line;
+                mid->col = n->col;
+                if (rem > 0) memcpy(mid->kids, n->kids + pre, sizeof(Node *) * rem);
+                if (!env_bind(me, p->rest_var, mid)) return false;
+            }
+            return true;
         }
+        if (n->nkids != p->nkids) return false;
         for (uint32_t i = 0; i < p->nkids; i++) {
             if (!pat_match(spec, p->kids[i], n->kids[i], me)) return false;
-        }
-        if (p->has_rest && p->rest_var) {
-            uint32_t rem = n->nkids - p->nkids;
-            Node *tail = node_new(&spec->arena, NODE_LIST, rem);
-            tail->line = n->line;
-            tail->col = n->col;
-            if (rem > 0) memcpy(tail->kids, n->kids + p->nkids, sizeof(Node *) * rem);
-            if (!env_bind(me, p->rest_var, tail)) return false;
         }
         return true;
     }
@@ -332,6 +340,100 @@ static bool match_exact_name(PmlSpec *spec, const char *actual, const char *expe
     const char *a = intern_lower_n(&spec->intern, actual, strlen(actual));
     const char *b = intern_lower_n(&spec->intern, expected, strlen(expected));
     return a == b;
+}
+
+static Node *type_to_node(PmlSpec *spec, const Type *ty) {
+    BootArena *a = &spec->arena;
+    if (!ty) return node_new(a, NODE_TY_INFER, 0);
+    switch (ty->kind) {
+    case TY_VOID:   return node_new(a, NODE_TY_VOID, 0);
+    case TY_BOOL:   return node_new(a, NODE_TY_BOOL, 0);
+    case TY_INT: {
+        Node *n = node_new(a, NODE_TY_INT, 2);
+        n->kids[0] = node_int(a, (int64_t)ty->bits);
+        n->kids[1] = node_tag(a, intern_s(&spec->intern, ty->is_signed ? "Signed" : "Unsigned"));
+        return n;
+    }
+    case TY_IPTR: {
+        Node *n = node_new(a, NODE_TY_IPTR, 1);
+        n->kids[0] = node_tag(a, intern_s(&spec->intern, ty->is_signed ? "Signed" : "Unsigned"));
+        return n;
+    }
+    case TY_FLOAT: {
+        Node *n = node_new(a, NODE_TY_FLOAT, 1);
+        n->kids[0] = node_int(a, (int64_t)ty->bits);
+        return n;
+    }
+    case TY_PTR: {
+        Node *n = node_new(a, NODE_TY_PTR, 1);
+        n->kids[0] = type_to_node(spec, ty->elem);
+        return n;
+    }
+    case TY_ARRAY: {
+        if (ty->arr_lo != 0) {
+            Node *n = node_new(a, NODE_TY_ARRAY_RANGE, 3);
+            n->kids[0] = type_to_node(spec, ty->elem);
+            n->kids[1] = node_int(a, ty->arr_lo);
+            n->kids[2] = node_int(a, ty->arr_lo + ty->arr_len - 1);
+            return n;
+        }
+        Node *n = node_new(a, NODE_TY_ARRAY, 2);
+        n->kids[0] = type_to_node(spec, ty->elem);
+        n->kids[1] = node_int(a, ty->arr_len);
+        return n;
+    }
+    case TY_SLICE: {
+        Node *n = node_new(a, NODE_TY_SLICE, 1);
+        n->kids[0] = type_to_node(spec, ty->elem);
+        return n;
+    }
+    case TY_STRING: return node_new(a, NODE_TY_STRING, 0);
+    case TY_STRUCT:
+    case TY_UNION:
+    case TY_ENUM: {
+        if (ty->name) {
+            Node *n = node_new(a, NODE_TY_NAMED, 1);
+            n->kids[0] = node_str(a, ty->name);
+            return n;
+        }
+        return node_new(a, NODE_TY_INFER, 0);
+    }
+    case TY_FUNC: {
+        Node *n = node_new(a, NODE_TY_FUNC, 3);
+        Node *pl = node_new(a, NODE_LIST, ty->nparams);
+        for (uint32_t i = 0; i < ty->nparams; i++) {
+            Node *pr = node_new(a, NODE_PARAM, 3);
+            pr->kids[0] = node_str(a, ty->params[i].name ? ty->params[i].name : intern_s(&spec->intern, "_"));
+            pr->kids[1] = type_to_node(spec, ty->params[i].ty);
+            pr->kids[2] = node_tag(a, intern_s(&spec->intern, ty->params[i].by_ref ? "ByRef" : "ByVal"));
+            pl->kids[i] = pr;
+        }
+        n->kids[0] = pl;
+        n->kids[1] = type_to_node(spec, ty->ret);
+        n->kids[2] = node_tag(a, intern_s(&spec->intern, ty->cc == CC_C ? "C" : "Internal"));
+        return n;
+    }
+    }
+    return node_new(a, NODE_TY_INFER, 0);
+}
+
+static bool rule_needs_sema(const RewriteRule *rule) {
+    for (const TypeGuard *g = rule->guard; g != NULL; g = g->next) {
+        if (g->kind == GUARD_TYPE) return true;
+    }
+    return false;
+}
+
+static bool eval_cmp_guard(PmlSpec *spec, const TypeGuard *g, MatchEnv *me) {
+    Node *lhs = env_lookup(me->items, me->count, g->var_name);
+    if (!lhs) return false;
+    MatchEnv snap = *me;
+    bool hit = pat_match(spec, g->cmp_pat, lhs, &snap);
+    if (g->kind == GUARD_EQ) {
+        if (hit) { *me = snap; return true; }
+        return false;
+    }
+    return !hit;
 }
 
 static bool type_pat_match(PmlSpec *spec, SemaCtx *sema, const TypePat *tp,
@@ -429,10 +531,11 @@ static bool type_pat_match(PmlSpec *spec, SemaCtx *sema, const TypePat *tp,
         }
         return true;
     case TPAT_VAR:
-        if (tp->bind_name && ty && ty->name) {
-            return env_bind(me, tp->bind_name, node_str(&spec->arena, ty->name));
+        if (!ty) return false;
+        if (tp->bind_name) {
+            return env_bind(me, tp->bind_name, type_to_node(spec, ty));
         }
-        return ty != NULL;
+        return true;
     }
     return false;
 }
@@ -467,21 +570,25 @@ static Node *flatten_list_node(BootArena *a, Node *ln, bool *changed) {
 static Node *rewrite_structural_node(PmlSpec *spec, Node *n, uint32_t *gs_counter, bool *changed) {
     if (!n) return NULL;
 
-    /* Try matching pure structural rules (guard == NULL) */
+    /* Try matching pure structural rules (no GUARD_TYPE guards) */
     for (uint32_t r = 0; r < spec->nrewrites; r++) {
         const RewriteRule *rule = &spec->rewrites[r];
-        if (rule->guard != NULL) continue;
+        if (rule_needs_sema(rule)) continue;
         MatchEnv me;
         me.count = 0;
-        if (pat_match(spec, rule->lhs, n, &me)) {
-            const char *gs_k[32];
-            const char *gs_v[32];
-            uint32_t n_gs = 0;
-            Node *rep = eval_tmpl(spec, rule->rhs, me.items, me.count,
-                                  gs_counter, gs_k, gs_v, &n_gs, n->line, n->col);
-            *changed = true;
-            return rep;
+        if (!pat_match(spec, rule->lhs, n, &me)) continue;
+        bool guards_ok = true;
+        for (const TypeGuard *g = rule->guard; g != NULL; g = g->next) {
+            if (!eval_cmp_guard(spec, g, &me)) { guards_ok = false; break; }
         }
+        if (!guards_ok) continue;
+        const char *gs_k[32];
+        const char *gs_v[32];
+        uint32_t n_gs = 0;
+        Node *rep = eval_tmpl(spec, rule->rhs, me.items, me.count,
+                              gs_counter, gs_k, gs_v, &n_gs, n->line, n->col);
+        *changed = true;
+        return rep;
     }
 
     /* Recurse into children */
@@ -515,7 +622,7 @@ bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err) {
 
 static bool has_typed_rules(const PmlSpec *spec) {
     for (uint32_t r = 0; r < spec->nrewrites; r++) {
-        if (spec->rewrites[r].guard != NULL) return true;
+        if (rule_needs_sema(&spec->rewrites[r])) return true;
     }
     return false;
 }
@@ -543,6 +650,29 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
         }
         if (n->nkids > 3 && n->kids[3]) {
             n->kids[3] = rewrite_typed_node(spec, sema, n->kids[3], gs_counter, changed);
+        }
+        sema_pop_scope(sema);
+        return n;
+    }
+
+    if (n->kind == NODE_LAMBDA) {
+        sema_push_scope(sema);
+        Node *params = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (params && params->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < params->nkids; i++) {
+                Node *pr = params->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2 && pr->kids[0]) {
+                    Type *pt = sema_resolve_type_node(sema, pr->kids[1]);
+                    SymEntry *se = sema_define(sema, pr->kids[0]->tag, SYM_PARAM, pt);
+                    if (pr->nkids > 2 && pr->kids[2] && pr->kids[2]->kind == NODE_TAG &&
+                        strcmp(pr->kids[2]->tag, "ByRef") == 0) {
+                        se->is_byref = true;
+                    }
+                }
+            }
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = rewrite_typed_node(spec, sema, n->kids[2], gs_counter, changed);
         }
         sema_pop_scope(sema);
         return n;
@@ -611,16 +741,20 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
         n = flatten_list_node(&spec->arena, n, changed);
     }
 
-    /* Try matching type-guarded rules (supports chained `when a : T1 and b : T2`) */
+    /* Try matching type-guarded rules (supports chained `when a : T1 and b != p`) */
     for (uint32_t r = 0; r < spec->nrewrites; r++) {
         const RewriteRule *rule = &spec->rewrites[r];
-        if (rule->guard == NULL) continue;
+        if (!rule_needs_sema(rule)) continue;
         MatchEnv me;
         me.count = 0;
         if (!pat_match(spec, rule->lhs, n, &me)) continue;
 
         bool all_ok = true;
         for (const TypeGuard *g = rule->guard; g != NULL; g = g->next) {
+            if (g->kind != GUARD_TYPE) {
+                if (!eval_cmp_guard(spec, g, &me)) { all_ok = false; break; }
+                continue;
+            }
             Node *guarded_node = env_lookup(me.items, me.count, g->var_name);
             if (!guarded_node) { all_ok = false; break; }
             Type *inferred = sema_infer_expr(sema, guarded_node);
@@ -656,6 +790,157 @@ bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err) {
     }
     fprintf(err, "pirboot: type-aware rewrite did not reach fixed point after %u iterations\n", max_iters);
     return false;
+}
+
+/* ========================================================================= */
+/* Hoisting Pass: Non-Capturing Lambdas & Nested Block Declarations          */
+/* ========================================================================= */
+
+typedef struct HoistCtx {
+    PmlSpec *spec;
+    NodeVec hoisted_types;
+    NodeVec hoisted_funcs;
+    uint32_t lambda_counter;
+} HoistCtx;
+
+static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
+    if (!n) return NULL;
+    BootArena *a = &ctx->spec->arena;
+
+    /* First recurse into children */
+    if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
+        Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (stmts && stmts->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < stmts->nkids; i++) {
+                Node *st = stmts->kids[i];
+                if (!st) continue;
+                st = hoist_walk(ctx, st, true);
+                if (st->kind == NODE_FUNC) {
+                    nodevec_push(&ctx->hoisted_funcs, st);
+                    stmts->kids[i] = node_new(a, NODE_NOP, 0);
+                } else if (st->kind == NODE_TYPE_STRUCT || st->kind == NODE_TYPE_UNION ||
+                           st->kind == NODE_TYPE_ENUM || st->kind == NODE_TYPE_ALIAS ||
+                           st->kind == NODE_CONST_DECL) {
+                    nodevec_push(&ctx->hoisted_types, st);
+                    stmts->kids[i] = node_new(a, NODE_NOP, 0);
+                } else {
+                    stmts->kids[i] = st;
+                }
+            }
+        }
+        if (n->kind == NODE_BLOCK_EXPR && n->nkids > 1 && n->kids[1]) {
+            n->kids[1] = hoist_walk(ctx, n->kids[1], false);
+        }
+        return n;
+    }
+
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i]) {
+            n->kids[i] = hoist_walk(ctx, n->kids[i], in_block);
+        }
+    }
+
+    if (n->kind == NODE_LAMBDA) {
+        char lbuf[64];
+        snprintf(lbuf, sizeof(lbuf), "__lambda_%u", ctx->lambda_counter++);
+        const char *lname = intern_s(&ctx->spec->intern, lbuf);
+
+        Node *params = (n->nkids > 0 && n->kids[0]) ? n->kids[0] : node_new(a, NODE_LIST, 0);
+        Node *ret = (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE &&
+                     n->kids[1]->kind != NODE_TY_INFER)
+                    ? n->kids[1]
+                    : node_new(a, NODE_TY_VOID, 0);
+        Node *body = (n->nkids > 2) ? n->kids[2] : NULL;
+        Node *cc = (n->nkids > 3 && n->kids[3] && n->kids[3]->kind != NODE_NONE) ? n->kids[3] : NULL;
+
+        if (!body || body->kind != NODE_BLOCK) {
+            Node *stmt = NULL;
+            if (!body || body->kind == NODE_NONE) {
+                stmt = node_new(a, NODE_NOP, 0);
+            } else if (ret->kind == NODE_TY_VOID) {
+                stmt = node_new(a, NODE_EXPR_STMT, 1);
+                stmt->kids[0] = body;
+            } else {
+                stmt = node_new(a, NODE_RETURN, 1);
+                stmt->kids[0] = body;
+            }
+            Node *sl = node_new(a, NODE_LIST, 1);
+            sl->kids[0] = stmt;
+            Node *blk = node_new(a, NODE_BLOCK, 1);
+            blk->kids[0] = sl;
+            blk->line = n->line;
+            blk->col = n->col;
+            body = blk;
+        }
+
+        Node *fn = node_new(a, NODE_FUNC, 6);
+        fn->line = n->line;
+        fn->col = n->col;
+        fn->kids[0] = node_str(a, lname);
+        fn->kids[1] = params;
+        fn->kids[2] = ret;
+        fn->kids[3] = body;
+        fn->kids[4] = cc;
+        fn->kids[5] = node_tag(a, intern_s(&ctx->spec->intern, "Private"));
+        nodevec_push(&ctx->hoisted_funcs, fn);
+
+        Node *id = node_new(a, NODE_IDENT, 1);
+        id->line = n->line;
+        id->col = n->col;
+        id->kids[0] = node_str(a, lname);
+
+        Node *ao = node_new(a, NODE_ADDR_OF, 1);
+        ao->line = n->line;
+        ao->col = n->col;
+        ao->kids[0] = id;
+        return ao;
+    }
+
+    return n;
+}
+
+bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err) {
+    (void)err;
+    if (!root || !*root || (*root)->kind != NODE_MODULE) return true;
+    Node *mod = *root;
+    if (mod->nkids == 0 || !mod->kids[0] || mod->kids[0]->kind != NODE_LIST) return true;
+
+    HoistCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.spec = spec;
+
+    /* Find existing max __lambda_N index so repeated hoisting never collides */
+    Node *decls = mod->kids[0];
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (d && d->kind == NODE_FUNC && d->nkids > 0 && d->kids[0] && d->kids[0]->tag &&
+            strncmp(d->kids[0]->tag, "__lambda_", 9) == 0) {
+            uint32_t idx = (uint32_t)strtoul(d->kids[0]->tag + 9, NULL, 10);
+            if (idx + 1 > ctx.lambda_counter) ctx.lambda_counter = idx + 1;
+        }
+    }
+
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        if (decls->kids[i]) {
+            decls->kids[i] = hoist_walk(&ctx, decls->kids[i], false);
+        }
+    }
+
+    if (ctx.hoisted_types.count > 0 || ctx.hoisted_funcs.count > 0) {
+        uint32_t total = ctx.hoisted_types.count + decls->nkids + ctx.hoisted_funcs.count;
+        Node *nl = node_new(&spec->arena, NODE_LIST, total);
+        nl->line = decls->line;
+        nl->col = decls->col;
+        uint32_t pos = 0;
+        for (uint32_t i = 0; i < ctx.hoisted_types.count; i++) nl->kids[pos++] = ctx.hoisted_types.data[i];
+        for (uint32_t i = 0; i < decls->nkids; i++) nl->kids[pos++] = decls->kids[i];
+        for (uint32_t i = 0; i < ctx.hoisted_funcs.count; i++) nl->kids[pos++] = ctx.hoisted_funcs.data[i];
+        mod->kids[0] = nl;
+    }
+
+    free(ctx.hoisted_types.data);
+    free(ctx.hoisted_funcs.data);
+    return true;
 }
 
 /* ========================================================================= */

@@ -237,6 +237,22 @@ else
     fi
 fi
 
+# D4. Wave-2 declarative generalization suite (Newlines layout, line_continue, custom regex tokens,
+#     fallback-safe char_lit, Ada/Intel int bases, operators ty, [..init, last] & [first, ..mid, last],
+#     when == / != guards, TPAT_VAR type binding, TupleTy/TupleLit/TupleGet, StructTy/UnionTy,
+#     Lambda & nested Func hoisting, i128, f16, VolatileLoad/VolatileStore, module-level Asm)
+cat > "$TMP_DIR/pml_general.expected" << 'EOF'
+bases=685 ch=65 tags=1,0
+lbl=7
+tup=4,3
+adt=1,12345
+lam=18,15,77,81
+pir=1000000000042,3.75,99
+pat=50,1,0 sz=8,16
+EOF
+check_pir_and_run "pml_general_suite" "$ROOT/tests/pirboot/pml_general.pml" \
+    "$ROOT/tests/pirboot/pml_general.src" "$TMP_DIR/pml_general.expected" 0 1
+
 # E. Cross-target lowering sanity (riscv64-unknown-linux-gnu)
 "$PIRBOOT" "$BLAISE_PML" "$ROOT/tests/pirboot/blaise_mini_compiler.pas" \
     --target=riscv64-unknown-linux-gnu -o "$TMP_DIR/mini_rv64.pir"

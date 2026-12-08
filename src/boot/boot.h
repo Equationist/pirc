@@ -96,7 +96,8 @@ typedef enum ArrayBasePolicy {
 
 typedef enum LayoutMode {
     LAYOUT_FREE = 0,
-    LAYOUT_INDENTED
+    LAYOUT_INDENTED,
+    LAYOUT_NEWLINES
 } LayoutMode;
 
 typedef enum EscapeMode {
@@ -131,8 +132,14 @@ typedef struct StringLitSpec {
     bool pascal_hash;
 } StringLitSpec;
 
+typedef struct CustomTokenSpec {
+    const char *name;
+    const char *regex;
+} CustomTokenSpec;
+
 typedef struct LexerSpec {
     LayoutMode layout;
+    const char *line_continue;
     const char *line_comments[8];
     uint32_t n_line_comments;
     BlockCommentSpec block_comments[8];
@@ -147,6 +154,8 @@ typedef struct LexerSpec {
     uint32_t n_string_lits;
     char char_quote;
     EscapeMode char_escape;
+    CustomTokenSpec custom_tokens[32];
+    uint32_t n_custom_tokens;
     const char **keywords;
     uint32_t n_keywords;
     const char **symbols; /* Auto-collected multi-char punctuators/operators */
@@ -181,6 +190,7 @@ typedef enum NodeKind {
     NODE_FIELD_DECL,    /* [0]=name, [1]=ty */
     NODE_GLOBAL,        /* [0]=name, [1]=ty, [2]=init, [3]=is_const, [4]=linkage */
     NODE_CONST_DECL,    /* [0]=name, [1]=ty, [2]=val */
+    NODE_ASM,           /* [0]=text(str) — module-level PIR asm */
 
     /* Statements */
     NODE_BLOCK,         /* [0]=stmts(list) */
@@ -202,6 +212,7 @@ typedef enum NodeKind {
     NODE_THROW,         /* [0]=expr */
     NODE_TRAP,
     NODE_ASSERT,        /* [0]=cond */
+    NODE_VOLATILE_STORE,/* [0]=ptr, [1]=val */
     NODE_NOP,
 
     /* Expressions */
@@ -209,12 +220,15 @@ typedef enum NodeKind {
     NODE_UNOP,          /* [0]=op(tag), [1]=rhs */
     NODE_TERNARY,       /* [0]=cond, [1]=then, [2]=else */
     NODE_BLOCK_EXPR,    /* [0]=stmts(list), [1]=result(expr) */
+    NODE_LAMBDA,        /* [0]=params, [1]=ret, [2]=body, [3]=cc */
     NODE_CALL,          /* [0]=callee, [1]=args(list) */
     NODE_INTRINSIC,     /* [0]=op(tag), [1]=args(list) */
     NODE_FIELD,         /* [0]=base, [1]=field(str) */
+    NODE_TUPLE_GET,     /* [0]=base, [1]=index(int) */
     NODE_INDEX,         /* [0]=base, [1]=idx */
     NODE_SLICE_EXPR,    /* [0]=base, [1]=lo, [2]=hi */
     NODE_DEREF,         /* [0]=expr */
+    NODE_VOLATILE_LOAD, /* [0]=ptr */
     NODE_ADDR_OF,       /* [0]=expr */
     NODE_CAST,          /* [0]=ty, [1]=expr */
     NODE_BITCAST,       /* [0]=ty, [1]=expr */
@@ -231,6 +245,7 @@ typedef enum NodeKind {
     NODE_ARRAY_LIT,     /* [0]=elems(list) */
     NODE_STRUCT_LIT,    /* [0]=ty, [1]=fields(list) */
     NODE_FIELD_INIT,    /* [0]=name(str), [1]=val(expr) */
+    NODE_TUPLE_LIT,     /* [0]=elems(list) */
     NODE_SLICE_LIT,     /* [0]=elem_ty, [1]=ptr, [2]=len */
 
     /* Type expressions */
@@ -246,6 +261,9 @@ typedef enum NodeKind {
     NODE_TY_STRING,
     NODE_TY_NAMED,      /* [0]=name */
     NODE_TY_FUNC,       /* [0]=params, [1]=ret, [2]=cc */
+    NODE_TY_TUPLE,      /* [0]=elems(list of types) */
+    NODE_TY_STRUCT_ANON,/* [0]=fields(list of FieldDecl), [1]=packed */
+    NODE_TY_UNION_ANON, /* [0]=fields(list of FieldDecl) */
     NODE_TY_TYPEOF,     /* [0]=expr */
     NODE_TY_INFER,
 
@@ -327,7 +345,8 @@ struct Type {
 typedef enum PegKind {
     PEG_LIT = 0,            /* Exact token string match */
     PEG_RULE,               /* Reference to grammar rule or operators rule */
-    PEG_BUILTIN,            /* ident, int_lit, float_lit, string_lit, char_lit, type_keyword, INDENT, DEDENT, NEWLINE, EOF */
+    PEG_BUILTIN,            /* ident, word, int_lit, float_lit, string_lit, char_lit, type_keyword, INDENT, DEDENT, NEWLINE, EOF */
+    PEG_CUSTOM_TOK,         /* Custom lexer `token <name> = /regex/` */
     PEG_SEQ,                /* Sequence of PegExpr* */
     PEG_CHOICE,             /* Ordered choice of PegExpr* */
     PEG_OPT,                /* e? */
@@ -358,6 +377,7 @@ typedef struct PegExpr {
     const char *bind_name;  /* Optional capture name ("cond", "body", ...) */
     const char *text;       /* PEG_LIT / PEG_RULE / delimiter text for PEG_SEP */
     BuiltinTokKind btok;    /* For PEG_BUILTIN */
+    uint32_t custom_idx;    /* For PEG_CUSTOM_TOK */
     bool allow_trailing_sep;/* For PEG_SEP / PEG_SEP_PLUS */
     struct PegExpr *sep_expr; /* Generalized separator PEG expr for PEG_SEP / PEG_SEP_PLUS */
     int32_t min_prec;       /* Optional Pratt min precedence for PEG_RULE (`expr@prec`) */
@@ -459,7 +479,8 @@ typedef struct Pat {
     int64_t ival;
     struct Pat **kids;
     uint32_t nkids;
-    const char *rest_var;   /* For PAT_LIST with trailing ..rest (NULL if exact) */
+    const char *rest_var;   /* For PAT_LIST with ..rest (NULL if exact or .._) */
+    uint32_t rest_pos;      /* Split index in kids[] where ..rest sits (0..nkids) */
     bool has_rest;
 } Pat;
 
@@ -500,9 +521,17 @@ typedef struct TypePat {
     struct TypePat *rhs;    /* For Or */
 } TypePat;
 
+typedef enum GuardKind {
+    GUARD_TYPE = 0,         /* var : TypePat */
+    GUARD_NE,               /* var != pat */
+    GUARD_EQ                /* var == pat */
+} GuardKind;
+
 typedef struct TypeGuard {
-    const char *var_name;   /* Pattern capture variable e in `when e : TypePat` */
-    TypePat *tpat;
+    GuardKind kind;
+    const char *var_name;   /* Pattern capture variable e in `when e : TypePat` or `when e != p` */
+    TypePat *tpat;          /* For GUARD_TYPE */
+    Pat *cmp_pat;           /* For GUARD_NE / GUARD_EQ */
     struct TypeGuard *next; /* Optional `and ...` chained guard */
 } TypeGuard;
 
@@ -542,6 +571,7 @@ typedef enum TokKind {
     TOK_IDENT,
     TOK_KEYWORD,
     TOK_TYPE_KW,
+    TOK_CUSTOM,
     TOK_INT,
     TOK_FLOAT,
     TOK_STRING,
@@ -560,7 +590,7 @@ typedef struct Token {
     double fval;
     uint32_t line;
     uint32_t col;
-    uint32_t type_idx;      /* Index into spec->types for TOK_TYPE_KW */
+    uint32_t type_idx;      /* Index into spec->types for TOK_TYPE_KW or spec->lexer.custom_tokens for TOK_CUSTOM */
 } Token;
 
 typedef struct TokenStream {
@@ -618,12 +648,18 @@ typedef struct SemaCtx {
     Type *ty_u32;
     Type *ty_i64;
     Type *ty_u64;
+    Type *ty_i128;
+    Type *ty_u128;
     Type *ty_iptr_s;
     Type *ty_iptr_u;
+    Type *ty_f16;
     Type *ty_f32;
     Type *ty_f64;
     Type *ty_ptr_void;
     Type *ty_string;
+    Type **anon_types;      /* Auto-named TupleTy / StructTy / UnionTy declarations */
+    uint32_t n_anon_types;
+    uint32_t cap_anon_types;
     uint32_t ptr_bytes;     /* 8 for 64-bit targets, 4 for 32-bit */
     const char *cur_func_name;
     Type *cur_func_ret;
@@ -672,6 +708,7 @@ Node *eval_tmpl(PmlSpec *spec, const Tmpl *t,
 
 bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err);
 bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err);
+bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err);
 bool boot_verify_no_sugar(const Node *root, FILE *err);
 
 /* sema.c */

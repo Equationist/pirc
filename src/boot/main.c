@@ -226,6 +226,12 @@ int main(int argc, char **argv) {
         ast->kids[0] = merged_list;
     }
 
+    /* Hoist non-capturing lambdas & nested block decls before decl collection */
+    if (!boot_hoist_nested(&spec, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
     /* Collect top-level declarations for type resolution & type-aware rewrites */
     SemaCtx sema;
     sema_init(&sema, &spec, ptr_bytes_for_target(target_triple));
@@ -236,6 +242,12 @@ int main(int argc, char **argv) {
 
     /* Phase 2: Type-aware rewrites (`when e : TypePat`) */
     if (!boot_rewrite_typed(&spec, &sema, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Hoist any lambdas or nested decls produced by Phase 2 rewrites */
+    if (!boot_hoist_nested(&spec, &ast, stderr)) {
         pml_spec_destroy(&spec);
         return 1;
     }

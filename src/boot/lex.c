@@ -200,7 +200,41 @@ static int64_t parse_int_literal(const char *s, size_t len) {
     if (buf[0] == '%') {
         return (int64_t)strtoull(buf + 1, NULL, 2);
     }
+    /* Ada based literal: base#digits# (e.g. 16#FF#, 2#1010#) */
+    char *hash1 = strchr(buf, '#');
+    if (hash1 && hash1 > buf) {
+        long base = strtol(buf, NULL, 10);
+        if (base >= 2 && base <= 36) {
+            return (int64_t)strtoull(hash1 + 1, NULL, (int)base);
+        }
+    }
+    /* Modula-2 / Intel trailing hex suffix: 0FFH / 1Ah */
+    if (j > 1 && (buf[j - 1] == 'H' || buf[j - 1] == 'h')) {
+        buf[j - 1] = '\0';
+        return (int64_t)strtoull(buf, NULL, 16);
+    }
     return (int64_t)strtoull(buf, NULL, 10);
+}
+
+static bool is_valid_char_lit(const char *s, size_t i, char q, EscapeMode mode) {
+    if (s[i] != q) return false;
+    if (mode == ESC_PASCAL) {
+        if (s[i + 1] == q && s[i + 2] == q && s[i + 3] == q) return true;
+        return s[i + 1] != '\0' && s[i + 1] != '\n' && s[i + 1] != '\r' &&
+               s[i + 1] != q && s[i + 2] == q;
+    }
+    if (mode == ESC_C && s[i + 1] == '\\') {
+        if (s[i + 2] == '\0' || s[i + 2] == '\n' || s[i + 2] == '\r') return false;
+        if (s[i + 2] == 'x') {
+            size_t k = i + 3;
+            int digits = 0;
+            while (digits < 2 && isxdigit((unsigned char)s[k])) { k++; digits++; }
+            return digits > 0 && s[k] == q;
+        }
+        return s[i + 3] == q;
+    }
+    return s[i + 1] != '\0' && s[i + 1] != '\n' && s[i + 1] != '\r' &&
+           s[i + 1] != q && s[i + 2] == q;
 }
 
 static bool is_keyword(const PmlSpec *spec, const char *canon) {
@@ -424,8 +458,20 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             i++; col++;
             continue;
         }
+        /* Line continuation (e.g. `\` before optional spaces + newline) */
+        if (lx->line_continue && lx->line_continue[0] && starts_with(src + i, lx->line_continue)) {
+            size_t k = i + strlen(lx->line_continue);
+            while (src[k] == ' ' || src[k] == '\t') k++;
+            if (src[k] == '\r') k++;
+            if (src[k] == '\n') {
+                i = k + 1;
+                line++;
+                col = 1;
+                continue;
+            }
+        }
         if (src[i] == '\n') {
-            if (lx->layout == LAYOUT_INDENTED && paren_depth == 0) {
+            if ((lx->layout == LAYOUT_INDENTED || lx->layout == LAYOUT_NEWLINES) && paren_depth == 0) {
                 if (tb.count > 0 && tb.data[tb.count - 1].kind != TOK_NEWLINE &&
                     tb.data[tb.count - 1].kind != TOK_INDENT) {
                     Token t; memset(&t, 0, sizeof(t));
@@ -435,7 +481,7 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
                     t.line = line; t.col = col;
                     tokbuf_push(&tb, t);
                 }
-                at_line_start = true;
+                if (lx->layout == LAYOUT_INDENTED) at_line_start = true;
             }
             i++; line++; col = 1;
             continue;
@@ -549,8 +595,8 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             continue;
         }
 
-        /* Char literal (if distinct quote from string_lits) */
-        if (lx->char_quote && src[i] == lx->char_quote) {
+        /* Fallback-safe char literal (only consumes if single char/escape closes on same line) */
+        if (lx->char_quote && is_valid_char_lit(src, i, lx->char_quote, lx->char_escape)) {
             char *buf = NULL;
             size_t blen = 0;
             if (!scan_escaped_string(src, &i, &line, &col, lx->char_quote,
@@ -569,6 +615,40 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             free(buf);
             continue;
         }
+
+        /* Custom declarative regex tokens (`token <name> = /regex/`) */
+        bool matched_custom = false;
+        for (uint32_t ci = 0; ci < lx->n_custom_tokens; ci++) {
+            size_t clen = re_match_prefix(lx->custom_tokens[ci].regex, src + i);
+            if (clen == 0) continue;
+            /* If word-like, let longer identifiers or exact keywords/type keywords win */
+            if (isalpha((unsigned char)src[i]) || src[i] == '_') {
+                size_t idlen_chk = re_match_prefix(ident_re, src + i);
+                if (idlen_chk > clen) continue;
+                const char *raw_chk = intern_n(&spec->intern, src + i, clen);
+                const char *canon_chk = spec->policy.case_sensitive
+                                        ? raw_chk
+                                        : intern_lower_n(&spec->intern, src + i, clen);
+                if (is_keyword(spec, canon_chk) || find_type_keyword(spec, canon_chk) >= 0) {
+                    continue;
+                }
+            }
+            const char *raw = intern_n(&spec->intern, src + i, clen);
+            const char *canon = spec->policy.case_sensitive
+                                ? raw
+                                : intern_lower_n(&spec->intern, src + i, clen);
+            Token t; memset(&t, 0, sizeof(t));
+            t.kind = TOK_CUSTOM;
+            t.text = raw;
+            t.canon = canon;
+            t.type_idx = ci;
+            t.line = tline; t.col = tcol;
+            tokbuf_push(&tb, t);
+            i += clen; col += (uint32_t)clen;
+            matched_custom = true;
+            break;
+        }
+        if (matched_custom) continue;
 
         /* Float literal (must check before int_lit; avoid consuming `1..5` range!) */
         size_t flen = 0;
@@ -692,8 +772,8 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
         i++; col++;
     }
 
-    /* Flush remaining INDENT levels at EOF */
-    if (lx->layout == LAYOUT_INDENTED) {
+    /* Flush trailing NEWLINE and remaining INDENT levels at EOF */
+    if (lx->layout == LAYOUT_INDENTED || lx->layout == LAYOUT_NEWLINES) {
         if (tb.count > 0 && tb.data[tb.count - 1].kind != TOK_NEWLINE &&
             tb.data[tb.count - 1].kind != TOK_DEDENT) {
             Token nl; memset(&nl, 0, sizeof(nl));
@@ -703,14 +783,16 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             nl.line = line; nl.col = col;
             tokbuf_push(&tb, nl);
         }
-        while (indent_top > 0) {
-            indent_top--;
-            Token dd; memset(&dd, 0, sizeof(dd));
-            dd.kind = TOK_DEDENT;
-            dd.text = intern_s(&spec->intern, "<DEDENT>");
-            dd.canon = dd.text;
-            dd.line = line; dd.col = col;
-            tokbuf_push(&tb, dd);
+        if (lx->layout == LAYOUT_INDENTED) {
+            while (indent_top > 0) {
+                indent_top--;
+                Token dd; memset(&dd, 0, sizeof(dd));
+                dd.kind = TOK_DEDENT;
+                dd.text = intern_s(&spec->intern, "<DEDENT>");
+                dd.canon = dd.text;
+                dd.line = line; dd.col = col;
+                tokbuf_push(&tb, dd);
+            }
         }
     }
 

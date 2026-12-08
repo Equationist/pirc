@@ -224,6 +224,7 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_FIELD_DECL,     "FieldDecl",  2, {"name", "ty"} },
     { NODE_GLOBAL,         "Global",     5, {"name", "ty", "init", "is_const", "linkage"} },
     { NODE_CONST_DECL,     "ConstDecl",  3, {"name", "ty", "val"} },
+    { NODE_ASM,            "Asm",        1, {"text"} },
 
     { NODE_BLOCK,          "Block",      1, {"stmts"} },
     { NODE_LET,            "Let",        3, {"name", "ty", "init"} },
@@ -244,18 +245,22 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_THROW,          "Throw",      1, {"expr"} },
     { NODE_TRAP,           "Trap",       0, {NULL} },
     { NODE_ASSERT,         "Assert",     1, {"cond"} },
+    { NODE_VOLATILE_STORE, "VolatileStore", 2, {"ptr", "val"} },
     { NODE_NOP,            "Nop",        0, {NULL} },
 
     { NODE_BINOP,          "BinOp",      3, {"op", "lhs", "rhs"} },
     { NODE_UNOP,           "UnOp",       2, {"op", "rhs"} },
     { NODE_TERNARY,        "Ternary",    3, {"cond", "then", "else"} },
     { NODE_BLOCK_EXPR,     "BlockExpr",  2, {"stmts", "result"} },
+    { NODE_LAMBDA,         "Lambda",     4, {"params", "ret", "body", "cc"} },
     { NODE_CALL,           "Call",       2, {"callee", "args"} },
     { NODE_INTRINSIC,      "Intrinsic",  2, {"op", "args"} },
     { NODE_FIELD,          "Field",      2, {"base", "field"} },
+    { NODE_TUPLE_GET,      "TupleGet",   2, {"base", "index"} },
     { NODE_INDEX,          "Index",      2, {"base", "idx"} },
     { NODE_SLICE_EXPR,     "SliceExpr",  3, {"base", "lo", "hi"} },
     { NODE_DEREF,          "Deref",      1, {"expr"} },
+    { NODE_VOLATILE_LOAD,  "VolatileLoad", 1, {"ptr"} },
     { NODE_ADDR_OF,        "AddrOf",     1, {"expr"} },
     { NODE_CAST,           "Cast",       2, {"ty", "expr"} },
     { NODE_BITCAST,        "BitCast",    2, {"ty", "expr"} },
@@ -272,6 +277,7 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_ARRAY_LIT,      "ArrayLit",   1, {"elems"} },
     { NODE_STRUCT_LIT,     "StructLit",  2, {"ty", "fields"} },
     { NODE_FIELD_INIT,     "FieldInit",  2, {"name", "val"} },
+    { NODE_TUPLE_LIT,      "TupleLit",   1, {"elems"} },
     { NODE_SLICE_LIT,      "SliceLit",   3, {"elem", "ptr", "len"} },
 
     { NODE_TY_VOID,        "Void",       0, {NULL} },
@@ -286,6 +292,9 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_TY_STRING,      "String",     0, {NULL} },
     { NODE_TY_NAMED,       "Named",      1, {"name"} },
     { NODE_TY_FUNC,        "FuncTy",     3, {"params", "ret", "cc"} },
+    { NODE_TY_TUPLE,       "TupleTy",    1, {"elems"} },
+    { NODE_TY_STRUCT_ANON, "StructTy",   2, {"fields", "packed"} },
+    { NODE_TY_UNION_ANON,  "UnionTy",    1, {"fields"} },
     { NODE_TY_TYPEOF,      "TypeOf",     1, {"expr"} },
     { NODE_TY_INFER,       "Infer",      0, {NULL} }
 };
@@ -402,6 +411,8 @@ typedef enum PmlTokKind {
     PT_PIPE,        /* | */
     PT_ARROW,       /* -> */
     PT_DOTDOT,      /* .. */
+    PT_EQEQ,        /* == */
+    PT_BANGEQ,      /* != */
     PT_EQ,          /* = */
     PT_COLON,       /* : */
     PT_COMMA,       /* , */
@@ -505,6 +516,10 @@ static bool pml_lex_all(PmlParser *p) {
             col += 2;
         } else if (c == '|') {
             tok.kind = PT_PIPE; tok.text = intern_s(&p->spec->intern, "|"); i++; col++;
+        } else if (c == '=' && s[i + 1] == '=') {
+            tok.kind = PT_EQEQ; tok.text = intern_s(&p->spec->intern, "=="); i += 2; col += 2;
+        } else if (c == '!' && s[i + 1] == '=') {
+            tok.kind = PT_BANGEQ; tok.text = intern_s(&p->spec->intern, "!="); i += 2; col += 2;
         } else if (c == '=') {
             tok.kind = PT_EQ; tok.text = intern_s(&p->spec->intern, "="); i++; col++;
         } else if (c == ':') {
@@ -1268,9 +1283,15 @@ static Pat *parse_pat(PmlParser *p) {
         Pat *items[64];
         uint32_t n = 0;
         const char *rest_var = NULL;
+        uint32_t rest_pos = 0;
         bool has_rest = false;
         while (peek(p, 0)->kind != PT_RBRACK && peek(p, 0)->kind != PT_EOF && !p->failed) {
             if (peek(p, 0)->kind == PT_DOTDOT) {
+                if (has_rest) {
+                    pml_error(p, peek(p, 0)->line, peek(p, 0)->col,
+                              "at most one '..' rest pattern allowed in list pattern");
+                    return NULL;
+                }
                 advance(p);
                 const PmlTok *rv = peek(p, 0);
                 if (rv->kind != PT_IDENT) {
@@ -1279,12 +1300,17 @@ static Pat *parse_pat(PmlParser *p) {
                 }
                 advance(p);
                 has_rest = true;
+                rest_pos = n;
                 rest_var = (strcmp(rv->text, "_") == 0) ? NULL : rv->text;
-                break;
+            } else {
+                if (n >= 64) {
+                    pml_error(p, peek(p, 0)->line, peek(p, 0)->col, "list pattern too long");
+                    return NULL;
+                }
+                Pat *el = parse_pat(p);
+                if (!el) return NULL;
+                items[n++] = el;
             }
-            Pat *el = parse_pat(p);
-            if (!el) return NULL;
-            items[n++] = el;
             if (peek(p, 0)->kind == PT_COMMA) advance(p);
             else break;
         }
@@ -1297,6 +1323,7 @@ static Pat *parse_pat(PmlParser *p) {
         }
         lp->has_rest = has_rest;
         lp->rest_var = rest_var;
+        lp->rest_pos = rest_pos;
         return lp;
     }
 
@@ -1543,10 +1570,46 @@ static bool parse_lexer_section(PmlParser *p) {
 
     while (peek(p, 0)->kind == PT_IDENT && !is_section_start(p) && !p->failed) {
         const PmlTok *key = advance(p);
+        if (strcmp(key->text, "token") == 0) {
+            const PmlTok *tname = peek(p, 0);
+            if (tname->kind != PT_IDENT) {
+                pml_error(p, tname->line, tname->col, "expected custom token name after 'token'");
+                free(kws);
+                return false;
+            }
+            advance(p);
+            if (!expect_tok(p, PT_EQ, "'='")) { free(kws); return false; }
+            const PmlTok *re = peek(p, 0);
+            if (re->kind != PT_REGEX) {
+                pml_error(p, re->line, re->col, "expected /regex/ for custom token '%s'", tname->text);
+                free(kws);
+                return false;
+            }
+            advance(p);
+            if (lx->n_custom_tokens >= 32) {
+                pml_error(p, tname->line, tname->col, "too many custom tokens (max 32)");
+                free(kws);
+                return false;
+            }
+            lx->custom_tokens[lx->n_custom_tokens].name = tname->text;
+            lx->custom_tokens[lx->n_custom_tokens].regex = re->text;
+            lx->n_custom_tokens++;
+            continue;
+        }
         if (!expect_tok(p, PT_EQ, "'='")) { free(kws); return false; }
         if (strcmp(key->text, "layout") == 0) {
             const PmlTok *v = advance(p);
-            lx->layout = is_ident(v, "Indented") ? LAYOUT_INDENTED : LAYOUT_FREE;
+            if (is_ident(v, "Indented")) lx->layout = LAYOUT_INDENTED;
+            else if (is_ident(v, "Newlines")) lx->layout = LAYOUT_NEWLINES;
+            else lx->layout = LAYOUT_FREE;
+        } else if (strcmp(key->text, "line_continue") == 0) {
+            const PmlTok *v = advance(p);
+            if (v->kind != PT_STR) {
+                pml_error(p, v->line, v->col, "expected string for line_continue");
+                free(kws);
+                return false;
+            }
+            lx->line_continue = v->text;
         } else if (strcmp(key->text, "line_comment") == 0) {
             const PmlTok *v = advance(p);
             if (v->kind != PT_STR) {
@@ -1869,13 +1932,27 @@ static bool parse_rewrite_section(PmlParser *p) {
                     return false;
                 }
                 advance(p);
-                if (!expect_tok(p, PT_COLON, "':'")) { free(rules); return false; }
-                TypePat *tp = parse_type_pat(p);
-                if (!tp) { free(rules); return false; }
                 TypeGuard *g = (TypeGuard *)boot_arena_alloc(&p->spec->arena, sizeof(TypeGuard), _Alignof(TypeGuard));
                 g->var_name = v->text;
-                g->tpat = tp;
                 g->next = NULL;
+                const PmlTok *op = peek(p, 0);
+                if (op->kind == PT_COLON) {
+                    advance(p);
+                    TypePat *tp = parse_type_pat(p);
+                    if (!tp) { free(rules); return false; }
+                    g->kind = GUARD_TYPE;
+                    g->tpat = tp;
+                } else if (op->kind == PT_BANGEQ || op->kind == PT_EQEQ) {
+                    g->kind = (op->kind == PT_BANGEQ) ? GUARD_NE : GUARD_EQ;
+                    advance(p);
+                    Pat *cp = parse_pat(p);
+                    if (!cp) { free(rules); return false; }
+                    g->cmp_pat = cp;
+                } else {
+                    pml_error(p, op->line, op->col, "expected ':', '==', or '!=' in 'when' guard");
+                    free(rules);
+                    return false;
+                }
                 if (!guard_head) guard_head = g;
                 else guard_tail->next = g;
                 guard_tail = g;
@@ -1927,6 +2004,24 @@ static void resolve_peg_rule_ids(PmlSpec *spec, PegExpr *e) {
             if (strcmp(spec->rules[i].name, e->text) == 0) {
                 e->rule_id = (int32_t)i;
                 break;
+            }
+        }
+        if (e->rule_id < 0) {
+            bool is_op = false;
+            for (uint32_t i = 0; i < spec->nops; i++) {
+                if (strcmp(spec->ops[i].rule_name, e->text) == 0) {
+                    is_op = true;
+                    break;
+                }
+            }
+            if (!is_op) {
+                for (uint32_t i = 0; i < spec->lexer.n_custom_tokens; i++) {
+                    if (strcmp(spec->lexer.custom_tokens[i].name, e->text) == 0) {
+                        e->kind = PEG_CUSTOM_TOK;
+                        e->custom_idx = i;
+                        break;
+                    }
+                }
             }
         }
     }

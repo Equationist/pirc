@@ -453,6 +453,19 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
         }
         break;
     }
+    case PEG_CUSTOM_TOK: {
+        const Token *tok = tok_at(p, start);
+        if (tok->kind == TOK_CUSTOM && tok->type_idx == e->custom_idx) {
+            (*pos)++;
+            val = node_str(&p->spec->arena, tok->text);
+            val->line = tok->line;
+            val->col = tok->col;
+            ok = true;
+        } else {
+            note_fail(p, start, e->text);
+        }
+        break;
+    }
     case PEG_RULE: {
         ok = parse_rule_by_name(p, e->text, e->rule_id, e->min_prec, pos, &val);
         break;

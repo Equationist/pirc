@@ -211,33 +211,38 @@ lexer
 
 Let's examine **every element** in `lexer` and the alternatives available for your own language:
 
-1. **`layout = Free` vs. `layout = Indented`**
+1. **`layout = Free` vs. `Indented` vs. `Newlines` (and `line_continue`)**
    - **Why `Free` for Pascal-S:** Pascal uses `begin ... end` and `;` to delimit statements, so newlines and spaces are insignificant.
-   - **Other option (`Indented`):** For Python-, Nim-, or Haskell-style languages, set `layout = Indented`. `pirboot` then automatically tracks leading indentation (tabs = 4 spaces), ignores blank/comment-only lines, suppresses layout tokens inside `(...)` and `[...]`, flushes open blocks at EOF, and emits `INDENT`, `DEDENT`, and `NEWLINE` tokens you match directly in `grammar` (see [`tests/pirboot/indent_lang.pml`](../tests/pirboot/indent_lang.pml)).
+   - **Other options:**
+     - `layout = Indented`: For Python-, Nim-, or Haskell-style languages. `pirboot` automatically tracks leading indentation (tabs = 4 spaces), ignores blank/comment-only lines, suppresses layout tokens inside `(...)` and `[...]`, flushes open blocks at EOF, and emits `INDENT`, `DEDENT`, and `NEWLINE` tokens (see [`tests/pirboot/indent_lang.pml`](../tests/pirboot/indent_lang.pml)).
+     - `layout = Newlines`: For Go-, Swift-, Ruby-, or Lua-style languages where line breaks terminate statements **without** off-side indentation rules (emits deduplicated `NEWLINE` outside `(...)`/`[...]`, with no `INDENT`/`DEDENT`).
+     - `line_continue = "\\"`: Joins continued lines (`\` followed by optional spaces + newline) cleanly in `Indented` or `Newlines` mode without emitting `NEWLINE`.
 
 2. **`block_comment` & `line_comment`**
    - **Why two `block_comment` lines for Pascal-S:** Pascal supports both `{ ... }` and `(* ... *)`. Adding `nested` tracks nesting depth so `{ outer { inner } }` closes cleanly.
    - **Other options:** You can declare up to 8 `line_comment = "<prefix>"` entries (e.g., `"//"`, `"#"`, `"--"`) and up to 8 `block_comment = "<open>" .. "<close>"` entries. Omit `nested` for C-style non-nested `/* .. */` comments.
 
-3. **`ident = /.../`**
+3. **`ident = /.../` and custom `token <name> = /.../`**
    - **Why `/[A-Za-z][A-Za-z0-9_]*/`:** Pascal-S identifiers must start with a letter.
    - **Other options:** Default is `/[A-Za-z_][A-Za-z0-9_]*/` (C/Rust/Python). The built-in anchored regex matcher supports literals, `.`, `\d`, `\w`, `\s`, `[a-z0-9_]`, `[^...]`, `*`, `+`, `?`, `(...)`, and `|` (longest match wins).
+   - **Custom declarative tokens (`token <name> = /regex/`):** Need distinct lexical classes such as Rust lifetimes (`token label = /'[a-z][a-z0-9_]*/`), ML/Haskell capitalized constructors (`token ctor = /[A-Z][A-Za-z0-9_]*/`), Zig `@builtin` names, or `$sigil` variables? Declare up to 32 `token` entries in `lexer` and match them directly by `<name>` in `grammar` (keywords and longer `ident` matches still take priority automatically).
 
 4. **`int_lit = /.../` and `float_lit = /.../`**
    - **Why `/[0-9]+/` and omitting `float_lit`:** Classic Pascal-S only has decimal integers and standard decimal floats (`20.0`, `1e-5`). Omitting `float_lit` activates `pirboot`'s built-in **range-safe float scanner**, which matches `20.0` and `1e5` while **never** consuming `..` in `1..N`!
-   - **Other options:** If your language supports hex, binary, octal, or `_` digit separators, simply allow them in `int_lit` — `pirboot`'s integer parser strips `_` and decodes `0x`/`0X`/`$` (hex), `0b`/`0B`/`%` (binary), and `0o`/`0O` (octal) automatically! Example for Rust/Zig/Kite:
+   - **Other options:** If your language supports hex, binary, octal, Ada based literals, trailing `H` hex suffixes, or `_` digit separators, simply allow them in `int_lit` — `pirboot`'s integer parser strips `_` and decodes `0x`/`0X`/`$` (hex), trailing `H`/`h` (Modula-2/Intel hex, e.g., `0FFH`), `0b`/`0B`/`%` (binary), `0o`/`0O` (octal), and Ada `<base>#<digits>#` (`16#FF#`, `2#1010#`) automatically! Example:
      ```pml
-     int_lit = /0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*/
+     int_lit = /[0-9]+#[0-9A-Fa-f_]+#|0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9A-Fa-f_]*[Hh]|[0-9][0-9_]*/
      ```
 
-5. **`string_lit`, `raw_string_lit`, and `char_lit`**
+5. **`string_lit`, `raw_string_lit`, and fallback-safe `char_lit`**
    - **Why `'\'' escape_pascal '\''`:** Pascal strings are single-quoted with doubled-quote escaping (`'it''s'`) and adjacent `#NN`/`#$HH` character codes (`'line1'#10'line2'`).
    - **Other options:**
-     - **C-style strings & chars:**
+     - **C-style strings & fallback-safe chars:**
        ```pml
        string_lit = '"' escape_c '"'    -- supports \n \r \t \a \b \f \v \\ \" \' \0 \xHH
-       char_lit   = '\'' escape_c '\''  -- distinct TOK_CHAR matched by `char_lit` in grammar
+       char_lit   = '\'' escape_c '\''  -- fallback-safe TOK_CHAR (coexists with 'outer:, 'a, Arr'First!)
        ```
+       `char_lit` only consumes `'` when a single character or valid escape closes with `'` on the same line — otherwise it falls through cleanly so `'A'` coexists with Rust `'outer:` labels, Ada `'First` attributes, ML `'a` type variables, and Lisp `'(...)` quotes!
      - **Multiple string quote styles (Python/JS/Ruby):** Declare multiple `string_lit` entries (up to 8 total including raw strings); longer opening delimiters are matched first.
      - **Raw / multi-line strings (Go/Rust/Python):** Use `raw_string_lit = '`' .. '`'` or multi-character `raw_string_lit = "\"\"\"" .. "\"\"\""` (no escape processing, verbatim newlines allowed).
 
@@ -290,12 +295,14 @@ types
 | :--- | :--- | :--- |
 | `Void` | `void` | `void`, `unit` |
 | `Bool` | `i8` (`0`/`1`) | `bool`, `boolean` |
-| `Int(bits, Signed\|Unsigned)` | `i8`, `i16`, `i32`, `i64` | `i8`..`i64`, `u8`..`u64`, `byte`, `char`, `integer`, `int` |
+| `Int(bits, Signed\|Unsigned)` | `i8`, `i16`, `i32`, `i64`, `i128` | `i8`..`i128`, `u8`..`u128`, `byte`, `char`, `integer`, `int` |
 | `IPtr(Signed\|Unsigned)` | `iptr` (16/32/64-bit per target) | `isize`, `usize`, `intptr_t`, `ptrint` |
-| `Float(32\|64)` | `f32`, `f64` | `f32`/`single`/`float`, `f64`/`double`/`real` |
+| `Float(16\|32\|64)` | `f16`, `f32`, `f64` | `f16`/`half`, `f32`/`single`/`float`, `f64`/`double`/`real` |
 | `Ptr(T)` | `ptr` | `Ptr(Void)` (`void*`/`pointer`/`address`), `Ptr(Int(8, Unsigned))` (`pchar`/`cstr`) |
 | `String` | `ptr` (`CStr`) or `{ ptr, iptr }` (`Slice`) | `string`, `str` |
 | `Slice(T)` | `@__slice_<T>` (`{ ptr, iptr }`) | `[]u8`, `bytes` |
+| `TupleTy([T1, T2, ...])` | `@__tuple_N` (`{ T1, T2, ... }`) | `(i32, i32)` multi-value returns & pairs |
+| `StructTy(fields, packed)` / `UnionTy(fields)` | `@__anon_s_N` / `@__anon_u_N` | Anonymous inline structs/unions & tagged-union ADTs |
 
 ---
 
@@ -362,7 +369,8 @@ operators expr
   - `AddWrap` / `SubWrap` / `MulWrap` (Zig `+%`, `-%`, `*%`), `AddTrap` / `SubTrap` / `MulTrap`
   - `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` (signed arithmetic / unsigned logical), `ShrU` (Java/JS `>>>` always logical), `RotL`, `RotR`, `Min`, `Max`
   - Prefix `UnOp(BitNot, rhs)` (`~x`), `AddrOf(rhs)` (`&x` or `@x`)
-- **Sub-precedence calls (`expr@prec`):** Inside grammar rules, write `expr@8` to parse an expression stopping before any operator below precedence `8` (handy for assignment LHS or comma-separated lists when `,` is an operator).
+- **Sub-precedence calls (`expr@prec`) & Pratt type tables (`operators ty`):** Inside grammar rules, write `expr@8` to parse an expression stopping before any operator below precedence `8`. You can also declare a second `operators ty atom = ty_atom` table to parse postfix (`T*`, `T[]`) and right-associative (`T -> R`) types cleanly without left recursion!
+- **Tuple indexing:** `"." idx:int_lit -> TupleGet(lhs, idx)` accesses positional tuple fields (`p.0`, `p.1`).
 
 Now add `expr_atom` (in the `grammar` section) for primary expressions:
 
@@ -383,7 +391,7 @@ expr_atom =
 
 Notice how `odd`, `succ`, and `pred` lower directly to Core IL right inside the grammar template (no runtime helper needed!), while `sqr(e)` emits `@Sqr(e)` so Step 9 can desugar it hygienically without evaluating `e` twice.
 
-> **Other primary expressions for your own language:** `LitChar(c)`, `LitNull` (`null`/`nil`), `ArrayLit(elems)` (`[1, 2, 3]`), `StructLit(Named(name), fields)` with `FieldInit(name, val)` (`Point { x: 1, y: 2 }`), `SliceLit(ty, ptr, len)`, `SizeOf(ty)`, `AlignOf(ty)`, `BitCast(ty, expr)`, `BlockExpr(stmts, res)`, and `Intrinsic(Op, args)` (see Step 9 and [`docs/PML.md`](./PML.md#116-intrinsicop-args-reference)).
+> **Other primary expressions for your own language:** `LitChar(c)`, `LitNull` (`null`/`nil`), `ArrayLit(elems)` (`[1, 2, 3]`), `TupleLit(elems)` (`(a, b)`), `StructLit(ty, fields)` with `FieldInit(name, val)` (`Point { x: 1, y: 2 }` — also accepts inline `StructTy`/`UnionTy`!), `SliceLit(ty, ptr, len)`, `Lambda(params, ret, body, cc)` (non-capturing anonymous functions), `VolatileLoad(ptr)` (MMIO reads), `SizeOf(ty)`, `AlignOf(ty)`, `BitCast(ty, expr)`, `BlockExpr(stmts, res)`, and `Intrinsic(Op, args)` (see Step 9 and [`docs/PML.md`](./PML.md#116-intrinsicop-args-reference)).
 
 ---
 
@@ -540,14 +548,18 @@ type @Point = { i32, i32 }
 
 #### Other declaration & type options for your own language
 
-- **0-based arrays, pointers, slices, and function pointers in `ty`:**
+- **0-based arrays, pointers, slices, tuples, inline structs/unions, and function pointers in `ty`:**
   ```pml
   | "[" n:expr "]" t:ty                         -> Array(t, n)               -- 0-based [N]T
   | "[" "]" t:ty                                -> Slice(t)                  -- fat { ptr, iptr }
   | "*" t:ty                                    -> Ptr(t)                    -- pointer *T
+  | "(" a:ty "," bs:(ty sep+ ",") ")"           -> TupleTy([a, ..bs])        -- auto-named @__tuple_N
+  | "struct" "{" fs:(field_decl sep ",") "}"    -> StructTy(fs, false)       -- inline @__anon_s_N
+  | "union"  "{" fs:(field_decl sep ",") "}"    -> UnionTy(fs)               -- inline @__anon_u_N
   | "fn" "(" ps:(ty sep ",") ")" ret:("->" ty)? -> FuncTy(ps, ret ?? Void, Internal)
   ```
-- **Rich `Global` initializers & linkage:** `Global(name, ty, init, is_const, linkage)` accepts constant integer, bool, float, string, `LitNull`, and `ArrayLit` initializers, plus optional `linkage` (`Private` [default], `Export`, or `Extern`).
+- **Rich `Global` initializers, linkage, and module-level `Asm`:** `Global(name, ty, init, is_const, linkage)` accepts constant integer, bool, float, string, `LitNull`, and `ArrayLit` initializers, plus optional `linkage` (`Private` [default], `Export`, or `Extern`). Use `Asm(str)` for module-level raw assembly directives.
+- **Arbitrary-position list rest patterns in `rewrite`:** Beyond `[head, ..tail]`, list patterns support `[..init, last]` (great for implicit returns!) and `[first, ..mid, last]`.
 - **C FFI (`Extern`):** Declare external C libraries cleanly:
   ```pml
   | "extern" "fn" name:ident "(" ps:(param sep ",") ")" ret:("->" ty)? ";"
@@ -636,7 +648,7 @@ Why use `$cur` and `$hi` instead of ordinary variable names?
 - **Labeled loops & blocks:** `Labeled(lbl, While(c, b))` or `Labeled(lbl, Block(ss))`, paired with `Break(lbl)` / `Continue(lbl)` (like Rust, Zig, Go, Java, Ada).
 - **LIFO deferred cleanup:** `Defer(stmt)` (like Go/Zig/Blaise — runs automatically on block exit, `Return`, `Break`, `Continue`, and `Throw`).
 - **Structured exceptions (PIR `invoke`/`resume`):** `Try(body, exn_var, catch_body)` and `Throw(expr)` (link native binaries with `runtime/pir_rt.c`).
-- **Runtime assertions & traps:** `Assert(cond)` (emits PIR `trap_if`) and `Trap` (emits PIR `trap`).
+- **Runtime assertions, traps & volatile MMIO:** `Assert(cond)` (emits PIR `trap_if`), `Trap` (emits PIR `trap`), and `VolatileStore(ptr, val)` / `VolatileLoad(ptr)` (emit PIR `[volatile]` loads/stores).
 - **String `Switch`:** `Switch` works on `String` scrutinees too (emitting chained `strcmp` comparisons), not just integers/enums!
 
 ---
@@ -737,10 +749,10 @@ func @Fact(%arg_0: i32) -> i32 cc "internal" {
 
 #### Other function options for your own language
 
-- **Explicit `return` languages (C/Rust/Go/Python/Modula-2):** Emit `Func(...)` directly without `@PascalFunc`, and map `"return" e:expr? ";"` → `Return(e ?? None)`.
+- **Explicit `return` & implicit final-expression return (Rust/Ruby/ML):** Emit `Func(...)` directly without `@PascalFunc`, mapping `"return" e:expr? ";"` → `Return(e ?? None)`. For expression-oriented bodies, a 1-line suffix list pattern turns the final expression into a return: `| @FnBody([..init, ExprStmt(last)]) -> Block([..init, Return(last)])`!
 - **Delphi/Blaise `result` return variable:** Emit `Let("result", ret, None)` instead of `Let(name, ret, None)` (see [`boot/blaise.pml`](../boot/blaise.pml)). Bare `Return(None)` inside a non-void function even loads `result` automatically!
 - **Methods on structs (`fn Vec2.dot(...)`):** Use `name=Qual(owner, meth)` (mangled as `Vec2__dot`) and prepend `Param("self", Ptr(Named(owner)), ByVal)` — inside methods, unqualified field names automatically resolve to `self.<field>`!
-- **First-class function pointers:** Pass functions as values to parameters of type `FuncTy(...)` and call them with ordinary `Call(cb, args)`; `pirboot` automatically emits deduplicated PIR `sig @__sig_N` declarations and `call_indirect`!
+- **First-class function pointers, non-capturing `Lambda`, and nested declarations:** Pass functions or `Lambda(params, ret, body, cc)` (with either a `Block` or single expression body) to `FuncTy(...)` parameters and call them with `Call(cb, args)`; `pirboot` automatically hoists lambdas (as well as any nested `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, or `ConstDecl` inside a `Block`) to module scope and emits deduplicated PIR `sig @__sig_N` + `call_indirect`!
 
 ---
 
@@ -782,10 +794,16 @@ After Stage 4 finishes, `pirboot` enforces the **zero-`@Sugar` invariant**: if a
 
 #### All `when` guard & `Intrinsic` options for your own language
 
-- **Type-shape patterns:**
+- **Structural comparison guards (`==` / `!=`, Phase 1):**
+  Compare pattern variables against other variables or AST patterns before semantic analysis:
+  ```pml
+  | Assign(a, b) when a == b       -> Nop
+  | @Tail(s)     when s != Return(_) -> ...
+  ```
+- **Type-shape patterns (Phase 2):**
   - Primitives & categories: `_`, `Void`, `Bool`, `String`, `FuncTy`, `Numeric` (`Int|Float`), `Aggregate` (`Struct|Union|Array|Slice`), `Scalar`
-  - Width/signedness filters: `Int`, `Int(32, Signed)`, `Int(_, Unsigned)`, `Float`, `Float(64)`
-  - Compound patterns & name binders: `Ptr(P)`, `Slice(P)`, `Array(P)`, `Struct(T)` / `Struct("Name")`, `Union(T)`, `Enum(T)`
+  - Width/signedness filters: `Int`, `Int(32, Signed)`, `Int(128, _)`, `Int(_, Unsigned)`, `Float`, `Float(16)`, `Float(64)`
+  - Compound patterns, name binders & type-node binders: `Ptr(P)`, `Slice(P)`, `Array(P)`, `Struct(T)` / `Struct("Name")`, `Union(T)`, `Enum(T)`. A bare type variable like `E` in `when s : Slice(E)` binds `E` as a usable Core IL `NODE_TY_*` node — so `| @ElemSize(s) when s : Slice(E) -> SizeOf(E)` works directly!
 - **Boolean combinators:**
   - Disjunction: `when x : Array(_) | Slice(_) | String`
   - Negation: `when f : !FuncTy`
@@ -863,3 +881,4 @@ grade=2 ch1=80 ch8=83
 * **Feature-Showcase Specs in `tests/pirboot/`:**
   * [`tests/pirboot/indent_lang.pml`](../tests/pirboot/indent_lang.pml) — Indentation-sensitive Python-style syntax (`layout = Indented`) + `Defer`
   * [`tests/pirboot/pml_power.pml`](../tests/pirboot/pml_power.pml) — Modular `include`, multi-file sources, `string_repr = Slice`, `Try`/`Throw`, `FuncTy`/`call_indirect`, `BlockExpr`/`TypeOf`, `BitCast`, `Intrinsic`, and `is_type`
+  * [`tests/pirboot/pml_general.pml`](../tests/pirboot/pml_general.pml) — `layout = Newlines` + `line_continue`, custom `token` regexes + fallback-safe `char_lit`, Ada/Intel int bases, `operators ty`, `[..init, last]` / `[first, ..mid, last]`, `when ==`/`!=`, `TPAT_VAR` type binding, tuples, inline `StructTy`/`UnionTy` ADTs, `Lambda` & nested `Func` hoisting, `i128`, `f16`, `VolatileLoad`/`VolatileStore`, and module-level `Asm`
