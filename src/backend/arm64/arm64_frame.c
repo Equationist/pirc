@@ -364,9 +364,12 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
-                int64_t off = ins.ops[1].u.imm; /* Relative to current SP */
+                MPReg base = (ins.aux_id == 1u) ? A64_FP_REG : A64_SP;
+                int64_t off = (ins.aux_id == 1u)
+                              ? ((is_win64_va ? 80 : 16) + ins.ops[1].u.imm)
+                              : ins.ops[1].u.imm;
                 MPReg scratch = (src == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
-                emit_mem_at_base_off(&out, false, src, A64_SP, off, ins.width,
+                emit_mem_at_base_off(&out, false, src, base, off, ins.width,
                                      false, scratch, loc);
                 continue;
             }

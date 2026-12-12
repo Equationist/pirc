@@ -389,7 +389,136 @@ check_stage0_lang() {
 check_stage0_lang "blaise" "$ROOT/boot/blaise.pml" "$ROOT/boot/stage0/blaise_s0.pas" "$ROOT/tests/pirboot/blaise_s0_smoke.pas" 1
 check_stage0_lang "ada"    "$ROOT/boot/ada.pml"    "$ROOT/boot/stage0/ada_s0.adb"    "$ROOT/tests/pirboot/ada_s0_smoke.adb"    0
 
-# H. Verify PIR version was NOT bumped (must remain 1.0.0)
+# H. Audit regressions:
+#    H1: Exceptions across function calls must run active defer blocks in LIFO order
+#        (both defers inside `try` and defers in intermediate callees).
+cat > "$TMP_DIR/audit_exc_defer.src" << 'EOF'
+fn leaf_throw() -> i32 {
+    defer println("leaf-defer");
+    throw 77;
+    return 0;
+}
+
+fn mid_call() -> i32 {
+    defer println("mid-defer");
+    return leaf_throw();
+}
+
+fn main() -> i32 {
+    try {
+        defer println("try-defer-1");
+        defer println("try-defer-2");
+        let v: i32 = mid_call();
+        println(v);
+    } catch ex {
+        println("caught");
+    }
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_exc_defer.expected" << 'EOF'
+leaf-defer
+mid-defer
+try-defer-2
+try-defer-1
+caught
+EOF
+if ! "$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_exc_defer.src" \
+        --target="$TARGET" -o "$TMP_DIR/audit_exc_defer.pir" 2>"$TMP_DIR/audit_exc_defer.err" || \
+   ! "$PIRC" --verify-hir "$TMP_DIR/audit_exc_defer.pir" 2>"$TMP_DIR/audit_exc_defer_v.err"; then
+    echo "  FAIL [audit_exc_defer]: pirboot/verify failed"
+    cat "$TMP_DIR/audit_exc_defer.err" "$TMP_DIR/audit_exc_defer_v.err"
+    FAIL=$((FAIL + 1))
+else
+    "$PIRC" -O0 -c "$TMP_DIR/audit_exc_defer.pir" -o "$TMP_DIR/audit_exc_defer_o0.o"
+    cc "$TMP_DIR/audit_exc_defer_o0.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/audit_exc_defer_o0" -lm
+    "$TMP_DIR/audit_exc_defer_o0" > "$TMP_DIR/audit_exc_defer_o0.out"
+    "$PIRC" -O2 -c "$TMP_DIR/audit_exc_defer.pir" -o "$TMP_DIR/audit_exc_defer_o2.o"
+    cc "$TMP_DIR/audit_exc_defer_o2.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/audit_exc_defer_o2" -lm
+    "$TMP_DIR/audit_exc_defer_o2" > "$TMP_DIR/audit_exc_defer_o2.out"
+    if diff -u "$TMP_DIR/audit_exc_defer.expected" "$TMP_DIR/audit_exc_defer_o0.out" && \
+       diff -u "$TMP_DIR/audit_exc_defer.expected" "$TMP_DIR/audit_exc_defer_o2.out"; then
+        echo "  PASS [audit_exc_defer]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [audit_exc_defer]: defer cleanup order mismatch"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
+#    H2: PML structural equality must distinguish distinct float literals (e.g. 0.0 vs 1.0)
+cat > "$TMP_DIR/audit_float_eq_assign.pml" << 'EOF'
+language "float-eq-assign"
+lexer
+  layout       = Free
+  ident        = /[A-Za-z_][A-Za-z0-9_]*/
+  float_lit    = /[0-9]+\.[0-9]+/
+  int_lit      = /[0-9]+/
+  keywords     = "fn" "let" "return" "println"
+grammar start = prog
+prog = ds:decl* -> Module(ds)
+decl =
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+  | "fn" n:ident "(" p:ident ")" "{" ss:stmt* "}" -> Func(n, [Param(p, Float(64), ByVal)], Int(32, Signed), Block(ss), Internal, Private)
+stmt =
+  | "let" n:ident "=" "[" a:expr "," b:expr "]" ";" -> Let(n, Array(Int(32, Signed), 2), ArrayLit([a, b]))
+  | a:expr "=" b:expr ";"        -> Assign(a, b)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";"          -> Return(e)
+expr =
+  | b:ident "[" i:expr "]" -> Index(Ident(b), i)
+  | n:ident "(" a:expr ")" -> Call(Ident(n), [a])
+  | f:float_lit            -> LitFloat(f)
+  | i:int_lit              -> LitInt(i)
+  | n:ident                -> Ident(n)
+rewrite
+  | Assign(x, x) -> Nop
+EOF
+cat > "$TMP_DIR/audit_float_eq_assign.src" << 'EOF'
+fn idx(v) {
+    return v;
+}
+fn main() {
+    let a = [11, 22];
+    a[idx(0.0)] = a[idx(1.0)];
+    println(a[0]);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_float_eq_assign.expected" << 'EOF'
+22
+EOF
+check_pir_and_run "audit_float_eq_assign" "$TMP_DIR/audit_float_eq_assign.pml" \
+    "$TMP_DIR/audit_float_eq_assign.src" "$TMP_DIR/audit_float_eq_assign.expected" 0 1
+
+#    H3: pirboot --target=wasm32-unknown-unknown must evaluate sizeof(ptr) == 4
+cat > "$TMP_DIR/audit_wasm_ptr.src" << 'EOF'
+fn main() -> i32 {
+    let p: *i32 = null;
+    return sizeof(p) as i32;
+}
+EOF
+"$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_wasm_ptr.src" \
+    --target=wasm32-unknown-unknown -o "$TMP_DIR/audit_wasm_ptr.pir"
+if "$PIRC" --verify-hir "$TMP_DIR/audit_wasm_ptr.pir" && \
+   "$PIRC" --interp --target=wasm32-unknown-unknown "$TMP_DIR/audit_wasm_ptr.pir"; then
+    echo "  FAIL [audit_wasm_ptr_size]: expected exit 4, got 0"
+    FAIL=$((FAIL + 1))
+else
+    set +e
+    "$PIRC" --interp --target=wasm32-unknown-unknown "$TMP_DIR/audit_wasm_ptr.pir"
+    wrc=$?
+    set -e
+    if [ "$wrc" -eq 4 ]; then
+        echo "  PASS [audit_wasm_ptr_size]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [audit_wasm_ptr_size]: expected sizeof(ptr)==4, got $wrc"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
+# I. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"
     PASS=$((PASS + 1))

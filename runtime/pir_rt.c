@@ -54,6 +54,7 @@ _Thread_local PirExcFrame *__pir_exc_head = NULL;
  */
 #if defined(__APPLE__) && defined(__aarch64__)
 __asm__(
+    ".text\n"
     ".globl ___pir_setjmp\n"
     ".p2align 2\n"
     "___pir_setjmp:\n"
@@ -61,12 +62,14 @@ __asm__(
 );
 #elif defined(__APPLE__) && defined(__x86_64__)
 __asm__(
+    ".text\n"
     ".globl ___pir_setjmp\n"
     "___pir_setjmp:\n"
     "    jmp __setjmp\n"
 );
 #elif defined(_WIN32) && defined(__x86_64__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     "__pir_setjmp:\n"
     "    xor %edx, %edx\n"
@@ -74,6 +77,7 @@ __asm__(
 );
 #elif defined(_WIN32) && defined(__aarch64__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"
@@ -83,6 +87,7 @@ __asm__(
 #elif defined(__aarch64__) || defined(__loongarch__) || \
       defined(__powerpc64__) || defined(__powerpc__) || defined(__arm__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"
@@ -90,12 +95,14 @@ __asm__(
 );
 #elif defined(__x86_64__) || defined(__i386__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     "__pir_setjmp:\n"
     "    jmp _setjmp\n"
 );
 #elif defined(__riscv)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"
@@ -103,6 +110,7 @@ __asm__(
 );
 #elif defined(__s390x__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"
@@ -110,6 +118,7 @@ __asm__(
 );
 #elif defined(__sparc__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"
@@ -118,6 +127,7 @@ __asm__(
 );
 #elif defined(__mips__)
 __asm__(
+    ".text\n"
     ".globl __pir_setjmp\n"
     ".p2align 2\n"
     "__pir_setjmp:\n"

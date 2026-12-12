@@ -1379,6 +1379,11 @@ bool pir_abi_mcu16_retbuf(const PirModule *mod, const PirTargetSpec *target,
     return true;
 }
 
+bool pir_target_cabi_f16_in_fp_reg(const PirTargetSpec *target) {
+    return target != NULL && target->caps.has_hw_fp &&
+           (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_ARM64);
+}
+
 void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
                          PirType arg_ty, bool is_buf, PirVaArgPlan *out) {
     memset(out, 0, sizeof(*out));
@@ -1449,10 +1454,13 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         out->force_mem = true;
     }
 
-    /* f16 is always legalized to i16 and passed in GP registers, never FP save area. */
+    /* Targets where cc "c" passes _Float16 in FP/SSE regs (x86-64, ARM64) also save
+     * variadic f16 in the FP save area; other targets legalize f16 to i16 in GP regs. */
     bool is_hw_fp = (out->load_ty.kind == PIR_TYPE_SCALAR &&
                      (out->load_ty.u.scalar == PIR_SCALAR_F32 ||
-                      out->load_ty.u.scalar == PIR_SCALAR_F64));
+                      out->load_ty.u.scalar == PIR_SCALAR_F64 ||
+                      (out->load_ty.u.scalar == PIR_SCALAR_F16 &&
+                       pir_target_cabi_f16_in_fp_reg(target))));
     out->is_hfa = (is_aapcs64_lin && is_buf && !out->is_indirect &&
                    out->abi_valid && out->abi.kind == PIR_ABI_DIRECT && out->abi.fp_used > 0u);
     out->is_fp  = out->is_hfa ||

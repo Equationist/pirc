@@ -8,24 +8,38 @@ BIN="${1:-./build/pirc-san}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_m6.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+CAN_RUN_ARM64=0
+A64_TARGET="aarch64-unknown-linux-gnu"
+if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
+    CAN_RUN_ARM64=1
+    A64_TARGET="aarch64-apple-darwin"
+elif [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "aarch64" ]; then
+    CAN_RUN_ARM64=1
+    A64_TARGET="aarch64-unknown-linux-gnu"
+fi
+
 PASS=0
 FAIL=0
 
-# Compile runtime/pir_rt.c and runtime/pir_os_posix.c once for linking exception & PAL tests
 RT_OBJ="$TMP_DIR/pir_rt.o"
 OS_OBJ="$TMP_DIR/pir_os_posix.o"
-cc -O2 -c runtime/pir_rt.c -o "$RT_OBJ"
-cc -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_OBJ"
+if [ "$CAN_RUN_ARM64" -eq 1 ]; then
+    # Compile runtime/pir_rt.c and runtime/pir_os_posix.c once for linking exception & PAL tests
+    cc -O2 -c runtime/pir_rt.c -o "$RT_OBJ"
+    cc -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_OBJ"
+fi
 
 run_native_suite() {
     dir="$1"
     link_rt="$2"
-    echo "[M6 gate] Native aarch64-apple-darwin differential execution: $dir/*.pir..."
+    echo "[M6 gate] Native $A64_TARGET differential execution: $dir/*.pir..."
     for f in "$dir"/*.pir; do
         base="$(basename "$f" .pir)"
-        # Reference oracle: pirc --interp --target=aarch64-apple-darwin
+        # Reference oracle: pirc --interp --target=$A64_TARGET
         set +e
-        "$BIN" --interp --target=aarch64-apple-darwin -O0 "$f" >"$TMP_DIR/ref.out" 2>"$TMP_DIR/ref.err"
+        "$BIN" --interp --target="$A64_TARGET" -O0 "$f" >"$TMP_DIR/ref.out" 2>"$TMP_DIR/ref.err"
         ref_rc=$?
         set -e
 
@@ -33,7 +47,7 @@ run_native_suite() {
             asm="$TMP_DIR/${base}_${opt#-}.s"
             exe="$TMP_DIR/${base}_${opt#-}"
 
-            if ! "$BIN" --target=aarch64-apple-darwin "$opt" -S "$f" -o "$asm" 2>"$TMP_DIR/cg.err"; then
+            if ! "$BIN" --target="$A64_TARGET" "$opt" -S "$f" -o "$asm" 2>"$TMP_DIR/cg.err"; then
                 echo "FAIL: codegen ($opt) failed on $f:"
                 cat "$TMP_DIR/cg.err"
                 FAIL=$((FAIL + 1))
@@ -41,9 +55,9 @@ run_native_suite() {
             fi
 
             if [ "$link_rt" = "1" ]; then
-                link_cmd_extra="$RT_OBJ $OS_OBJ -lpthread"
+                link_cmd_extra="$RT_OBJ $OS_OBJ -lpthread -lm"
             else
-                link_cmd_extra=""
+                link_cmd_extra="-lm"
             fi
 
             if ! cc "$asm" $link_cmd_extra -o "$exe" 2>"$TMP_DIR/cc.err"; then
@@ -70,28 +84,32 @@ run_native_suite() {
     done
 }
 
-run_native_suite "tests/interp_exec" 0
-run_native_suite "tests/hir_exec" 0
-run_native_suite "tests/hir_m4_exec" 1
-run_native_suite "tests/backend_stress" 0
+if [ "$CAN_RUN_ARM64" -eq 1 ]; then
+    run_native_suite "tests/interp_exec" 0
+    run_native_suite "tests/hir_exec" 0
+    run_native_suite "tests/hir_m4_exec" 1
+    run_native_suite "tests/backend_stress" 0
 
-echo "[M6 gate] Checking -c object compilation and linking..."
-if "$BIN" --target=aarch64-apple-darwin -O2 -c tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/obj_test.o" && \
-   cc "$TMP_DIR/obj_test.o" -o "$TMP_DIR/obj_test"; then
-    set +e
-    "$TMP_DIR/obj_test"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 75 ]; then
-        echo "  OBJ PASS (-c -> .o -> link -> exit 75)"
-        PASS=$((PASS + 1))
+    echo "[M6 gate] Checking -c object compilation and linking ($A64_TARGET)..."
+    if "$BIN" --target="$A64_TARGET" -O2 -c tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/obj_test.o" && \
+       cc "$TMP_DIR/obj_test.o" -o "$TMP_DIR/obj_test"; then
+        set +e
+        "$TMP_DIR/obj_test"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 75 ]; then
+            echo "  OBJ PASS (-c -> .o -> link -> exit 75)"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: -c object binary exited $rc (expected 75)"
+            FAIL=$((FAIL + 1))
+        fi
     else
-        echo "FAIL: -c object binary exited $rc (expected 75)"
+        echo "FAIL: -c object compilation failed"
         FAIL=$((FAIL + 1))
     fi
 else
-    echo "FAIL: -c object compilation failed"
-    FAIL=$((FAIL + 1))
+    echo "[M6 gate] Skipping native ARM64 execution on $HOST_OS/$HOST_ARCH (running codegen & snapshot checks)"
 fi
 
 echo "[M6 gate] Checking Linux aarch64-unknown-linux-gnu ELF assembly snapshots..."
@@ -122,43 +140,46 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[M6 gate] Checking DWARF .file/.loc debug info on macOS ARM64..."
+echo "[M6 gate] Checking DWARF .file/.loc debug info ($A64_TARGET)..."
 DBG_ASM="$TMP_DIR/dbg.s"
 DBG_OBJ="$TMP_DIR/dbg.o"
 DBG_BIN="$TMP_DIR/dbg_bin"
-if "$BIN" --target=aarch64-apple-darwin -O0 -S tests/interp_exec/22_volatile_and_debug_locs.pir -o "$DBG_ASM" && \
+if "$BIN" --target="$A64_TARGET" -O0 -S tests/interp_exec/22_volatile_and_debug_locs.pir -o "$DBG_ASM" && \
    grep -Fq '.file 1 "tests/interp_exec/22_volatile_and_debug_locs.pir"' "$DBG_ASM" && \
    grep -Fq '.loc 1 8 5' "$DBG_ASM" && \
    grep -Fq '.loc 1 16 5' "$DBG_ASM" && \
-   grep -Fq '.loc 1 21 5' "$DBG_ASM" && \
-   cc -g -c "$DBG_ASM" -o "$DBG_OBJ" && \
-   cc -g "$DBG_OBJ" -o "$DBG_BIN"; then
+   grep -Fq '.loc 1 21 5' "$DBG_ASM"; then
     dbg_ok=1
-    if command -v dwarfdump >/dev/null 2>&1; then
-        DLINE="$TMP_DIR/dwarfdump.txt"
-        dwarfdump --debug-line "$DBG_OBJ" >"$DLINE" 2>/dev/null || true
-        if ! grep -Fq "22_volatile_and_debug_locs.pir" "$DLINE" || \
-           ! grep -Eq "[[:space:]]+8[[:space:]]+5[[:space:]]" "$DLINE" || \
-           ! grep -Eq "[[:space:]]+16[[:space:]]+5[[:space:]]" "$DLINE" || \
-           ! grep -Eq "[[:space:]]+21[[:space:]]+5[[:space:]]" "$DLINE"; then
-            echo "FAIL: dwarfdump missing expected 22_volatile_and_debug_locs.pir line entries (8, 16, 21)"
-            cat "$DLINE"
+    if [ "$CAN_RUN_ARM64" -eq 1 ]; then
+        if ! cc -g -c "$DBG_ASM" -o "$DBG_OBJ" || ! cc -g "$DBG_OBJ" -o "$DBG_BIN"; then
             dbg_ok=0
         fi
-    fi
-    if [ "$dbg_ok" -eq 1 ] && command -v lldb >/dev/null 2>&1; then
-        LLDB_OUT="$TMP_DIR/lldb.txt"
-        lldb --batch -o "image dump line-table 22_volatile_and_debug_locs.pir" "$DBG_BIN" >"$LLDB_OUT" 2>&1 || true
-        if ! grep -Fq "22_volatile_and_debug_locs.pir:8:5" "$LLDB_OUT" || \
-           ! grep -Fq "22_volatile_and_debug_locs.pir:16:5" "$LLDB_OUT" || \
-           ! grep -Fq "22_volatile_and_debug_locs.pir:21:5" "$LLDB_OUT"; then
-            echo "FAIL: lldb line-table did not resolve 22_volatile_and_debug_locs.pir lines 8, 16, 21 in linked binary"
-            cat "$LLDB_OUT"
-            dbg_ok=0
+        if [ "$dbg_ok" -eq 1 ] && command -v dwarfdump >/dev/null 2>&1; then
+            DLINE="$TMP_DIR/dwarfdump.txt"
+            dwarfdump --debug-line "$DBG_OBJ" >"$DLINE" 2>/dev/null || true
+            if ! grep -Fq "22_volatile_and_debug_locs.pir" "$DLINE" || \
+               ! grep -Eq "[[:space:]]+8[[:space:]]+5[[:space:]]" "$DLINE" || \
+               ! grep -Eq "[[:space:]]+16[[:space:]]+5[[:space:]]" "$DLINE" || \
+               ! grep -Eq "[[:space:]]+21[[:space:]]+5[[:space:]]" "$DLINE"; then
+                echo "FAIL: dwarfdump missing expected 22_volatile_and_debug_locs.pir line entries (8, 16, 21)"
+                cat "$DLINE"
+                dbg_ok=0
+            fi
+        fi
+        if [ "$dbg_ok" -eq 1 ] && [ "$HOST_OS" = "Darwin" ] && command -v lldb >/dev/null 2>&1; then
+            LLDB_OUT="$TMP_DIR/lldb.txt"
+            lldb --batch -o "image dump line-table 22_volatile_and_debug_locs.pir" "$DBG_BIN" >"$LLDB_OUT" 2>&1 || true
+            if ! grep -Fq "22_volatile_and_debug_locs.pir:8:5" "$LLDB_OUT" || \
+               ! grep -Fq "22_volatile_and_debug_locs.pir:16:5" "$LLDB_OUT" || \
+               ! grep -Fq "22_volatile_and_debug_locs.pir:21:5" "$LLDB_OUT"; then
+                echo "FAIL: lldb line-table did not resolve 22_volatile_and_debug_locs.pir lines 8, 16, 21 in linked binary"
+                cat "$LLDB_OUT"
+                dbg_ok=0
+            fi
         fi
     fi
     if [ "$dbg_ok" -eq 1 ]; then
-        echo "  DWARF & LLDB LINE-TABLE PASS (22_volatile_and_debug_locs.pir:8,16,21 verified in linked binary)"
+        echo "  DWARF LINE-TABLE PASS (22_volatile_and_debug_locs.pir:8,16,21)"
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -169,8 +190,8 @@ else
 fi
 
 echo "[M6 gate] Checking byte-identical deterministic assembly emission..."
-"$BIN" --target=aarch64-apple-darwin -O2 -S tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/det1.s"
-"$BIN" --target=aarch64-apple-darwin -O2 -S tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/det2.s"
+"$BIN" --target="$A64_TARGET" -O2 -S tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/det1.s"
+"$BIN" --target="$A64_TARGET" -O2 -S tests/backend_stress/01_high_reg_pressure_gp.pir -o "$TMP_DIR/det2.s"
 if cmp -s "$TMP_DIR/det1.s" "$TMP_DIR/det2.s"; then
     echo "  DETERMINISM PASS"
     PASS=$((PASS + 1))
@@ -180,30 +201,32 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[M6 gate] Checking --unwind=table PC-range LSDA unwinding on ARM64..."
-cc -c -O2 -fno-omit-frame-pointer runtime/pir_rt.c -o "$TMP_DIR/rt_tw.o"
-TW_OK=1
-for t in tests/hir_m4_exec/06_exc_multiframe_cleanup_resume.pir tests/hir_m4_exec/07_exc_nested_and_loop_lifo.pir tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir tests/hir_m4_exec/17_v1_m3_multiret_and_attrs.pir tests/hir_m4_exec/26_exc_table_dom_exec.pir; do
-    set +e
-    "$BIN" --interp "$t" >/dev/null 2>&1
-    tw_exp=$?
-    set -e
-    "$BIN" --unwind=table -O2 -c "$t" -o "$TMP_DIR/tw.o"
-    cc "$TMP_DIR/tw.o" "$TMP_DIR/rt_tw.o" -lm -o "$TMP_DIR/tw.exe"
-    set +e
-    "$TMP_DIR/tw.exe" >/dev/null 2>&1
-    tw_got=$?
-    set -e
-    if [ "$tw_got" != "$tw_exp" ]; then
-        echo "FAIL: --unwind=table mismatch on $t (exp=$tw_exp got=$tw_got)"
-        TW_OK=0
+if [ "$CAN_RUN_ARM64" -eq 1 ]; then
+    echo "[M6 gate] Checking --unwind=table PC-range LSDA unwinding on ARM64..."
+    cc -c -O2 -fno-omit-frame-pointer runtime/pir_rt.c -o "$TMP_DIR/rt_tw.o"
+    TW_OK=1
+    for t in tests/hir_m4_exec/06_exc_multiframe_cleanup_resume.pir tests/hir_m4_exec/07_exc_nested_and_loop_lifo.pir tests/hir_m4_exec/08_exc_void_and_indirect_invoke.pir tests/hir_m4_exec/17_v1_m3_multiret_and_attrs.pir tests/hir_m4_exec/26_exc_table_dom_exec.pir; do
+        set +e
+        "$BIN" --interp --target="$A64_TARGET" "$t" >/dev/null 2>&1
+        tw_exp=$?
+        set -e
+        "$BIN" --target="$A64_TARGET" --unwind=table -O2 -c "$t" -o "$TMP_DIR/tw.o"
+        cc "$TMP_DIR/tw.o" "$TMP_DIR/rt_tw.o" -lm -o "$TMP_DIR/tw.exe"
+        set +e
+        "$TMP_DIR/tw.exe" >/dev/null 2>&1
+        tw_got=$?
+        set -e
+        if [ "$tw_got" != "$tw_exp" ]; then
+            echo "FAIL: --unwind=table mismatch on $t (exp=$tw_exp got=$tw_got)"
+            TW_OK=0
+        fi
+    done
+    if [ "$TW_OK" -eq 1 ]; then
+        echo "  TABLE-UNWIND ARM64 PASS"
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
     fi
-done
-if [ "$TW_OK" -eq 1 ]; then
-    echo "  TABLE-UNWIND ARM64 PASS"
-    PASS=$((PASS + 1))
-else
-    FAIL=$((FAIL + 1))
 fi
 
 echo "[M6 gate] Summary: $PASS passed, $FAIL failed"

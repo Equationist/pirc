@@ -1230,13 +1230,70 @@ bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *di
     return true;
 }
 
+/* Compute the ABI stack-argument byte footprint for native non-variadic, non-byval
+ * argument lists on targets that support native tailcalls (x86-64 and ARM64). */
+static void tailcall_plan_stack_bytes(const PirTargetSpec *target,
+                                      const PirType *tys, const uint32_t *aligns,
+                                      uint32_t count, uint64_t *out_bytes,
+                                      uint32_t *out_max_align) {
+    bool is_x64    = (target->arch == PIR_ARCH_X86_64);
+    bool is_win64  = is_x64 && (target->os == PIR_OS_WINDOWS);
+    bool is_darwin = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_MACOS);
+    uint32_t gp = 0u, fp = 0u;
+    uint64_t st_off = is_win64 ? 32u : 0u;
+    uint32_t max_al = 1u;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        PirType t = tys[i];
+        bool is_fp = (t.kind == PIR_TYPE_VECTOR) ||
+                     (t.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(t.u.scalar));
+        uint64_t mb = (uint64_t)(pir_type_bits(t, target->ptr_bytes) / 8u);
+        uint32_t sa = aligns ? aligns[i] : 0u;
+
+        if (is_win64) {
+            if (gp < 4u) {
+                gp++;
+                continue;
+            }
+            uint64_t al = (mb > 8u) ? mb : 8u;
+            if ((uint64_t)sa > al) al = (uint64_t)sa;
+            uint64_t sz = (mb > 8u) ? mb : 8u;
+            st_off = pir_abi_align_up(st_off, (uint32_t)al) + sz;
+            if ((uint32_t)al > max_al) max_al = (uint32_t)al;
+        } else if (is_x64) {
+            if (is_fp && fp < 8u) { fp++; continue; }
+            if (!is_fp && gp < 6u) { gp++; continue; }
+            uint64_t al = (mb > 8u) ? mb : 8u;
+            if ((uint64_t)sa > al) al = (uint64_t)sa;
+            uint64_t sz = (mb > 8u) ? mb : 8u;
+            st_off = pir_abi_align_up(st_off, (uint32_t)al) + sz;
+            if ((uint32_t)al > max_al) max_al = (uint32_t)al;
+        } else {
+            /* ARM64 */
+            if (is_fp && fp < 8u) { fp++; continue; }
+            if (!is_fp && gp < 8u) { gp++; continue; }
+            uint64_t al = is_darwin ? mb : ((mb > 8u) ? mb : 8u);
+            if ((uint64_t)sa > al) al = (uint64_t)sa;
+            uint64_t sz = is_darwin ? mb : ((mb > 8u) ? mb : 8u);
+            st_off = pir_abi_align_up(st_off, (uint32_t)al) + sz;
+            if ((uint32_t)al > max_al) max_al = (uint32_t)al;
+        }
+    }
+    *out_bytes     = st_off;
+    *out_max_align = max_al;
+}
+
 /* Check whether a PIR_OP_TAILCALL* can be executed as a true zero-stack-growth
- * native tail jump on the target backend (all args in registers, native types, no alloca_dyn). */
+ * native tail jump on the target backend (register args, or stack args that fit
+ * within the caller's incoming stack-argument area). */
 static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpec *target,
                                         const PirFunction *fn, bool fn_has_dyn_stack,
                                         const PirInst *ins) {
     if (!target->caps.has_tailcall || fn_has_dyn_stack ||
         fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
+        return false;
+    }
+    if (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64) {
         return false;
     }
     if ((fn->attrs & (PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT)) != 0u) {
@@ -1292,28 +1349,66 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
     for (uint32_t r = 0u; r < fn_rc; ++r) {
         if (!multiret_type_is_native_lir(target, pir_fn_ret_type(fn, r))) return false;
     }
-    uint32_t gp = 0u, fp = 0u, total = 0u;
-    for (uint32_t k = 1u; k < ins->operand_count; ++k) {
-        if (ins->operands[k].call_byval_size > 0u || ins->operands[k].call_force_stack) {
-            return false;
+
+    uint32_t nargs = (ins->operand_count > 1u) ? (ins->operand_count - 1u) : 0u;
+    PirType  *out_tys    = nargs > 0u ? (PirType *)calloc(nargs, sizeof(PirType)) : NULL;
+    uint32_t *out_aligns = nargs > 0u ? (uint32_t *)calloc(nargs, sizeof(uint32_t)) : NULL;
+    if (nargs > 0u && (!out_tys || !out_aligns)) abort();
+
+    bool args_ok = true;
+    for (uint32_t k = 0u; k < nargs; ++k) {
+        const PirOperand *op = &ins->operands[1u + k];
+        if (op->call_byval_size > 0u || op->call_force_stack ||
+            !multiret_type_is_native_lir(target, op->type)) {
+            args_ok = false;
+            break;
         }
-        PirType t = ins->operands[k].type;
-        if (!multiret_type_is_native_lir(target, t)) return false;
-        bool is_fp = (t.kind == PIR_TYPE_VECTOR) ||
-                     (t.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(t.u.scalar));
-        if (is_fp) fp++; else gp++;
-        total++;
+        out_tys[k]    = op->type;
+        out_aligns[k] = op->call_stack_align;
     }
-    if (target->arch == PIR_ARCH_ARM64) {
-        return gp <= 8u && fp <= 8u;
+    if (!args_ok) {
+        free(out_tys);
+        free(out_aligns);
+        return false;
     }
-    if (target->arch == PIR_ARCH_X86_64) {
-        if (target->os == PIR_OS_WINDOWS) {
-            return total <= 4u;
+
+    uint64_t out_stack = 0u;
+    uint32_t out_max_al = 1u;
+    tailcall_plan_stack_bytes(target, out_tys, out_aligns, nargs, &out_stack, &out_max_al);
+    free(out_tys);
+    free(out_aligns);
+
+    uint64_t base_stack = (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) ? 32u : 0u;
+    if (out_stack <= base_stack) {
+        return true;
+    }
+
+    /* Stack arguments must fit within caller's own incoming stack-argument area
+     * and respect standard 16-byte ABI incoming-stack alignment. */
+    if (fn->is_variadic || out_max_al > 16u || fn->param_count == 0u) {
+        return false;
+    }
+    PirType  *in_tys    = (PirType *)calloc(fn->param_count, sizeof(PirType));
+    uint32_t *in_aligns = (uint32_t *)calloc(fn->param_count, sizeof(uint32_t));
+    if (!in_tys || !in_aligns) abort();
+    bool in_ok = true;
+    for (uint32_t p = 0u; p < fn->param_count; ++p) {
+        if (fn->params[p].abi_byval_size > 0u || fn->params[p].abi_force_stack ||
+            !multiret_type_is_native_lir(target, fn->params[p].type)) {
+            in_ok = false;
+            break;
         }
-        return gp <= 6u && fp <= 8u;
+        in_tys[p]    = fn->params[p].type;
+        in_aligns[p] = fn->params[p].abi_stack_align;
     }
-    return false;
+    uint64_t in_stack = 0u;
+    uint32_t in_max_al = 1u;
+    if (in_ok) {
+        tailcall_plan_stack_bytes(target, in_tys, in_aligns, fn->param_count, &in_stack, &in_max_al);
+    }
+    free(in_tys);
+    free(in_aligns);
+    return in_ok && out_stack <= in_stack;
 }
 
 /* Pass 4.3: Lower non-native tailcalls to call + ret so narrow/unsupported targets

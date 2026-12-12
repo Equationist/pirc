@@ -35,10 +35,19 @@ typedef struct {
     bool           all_inbounds;
 } PirPtrInfo;
 
-PirPtrInfo     pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr_bytes);
-PirAliasResult pir_alias_query(const PirFunction *fn,
-                               PirOperand p1, uint32_t sz1,
-                               PirOperand p2, uint32_t sz2,
-                               uint8_t ptr_bytes);
+typedef enum {
+    PIR_BASE_UNKNOWN = 0,
+    PIR_BASE_SAME,
+    PIR_BASE_DISJOINT
+} PirBaseRelation;
+
+PirPtrInfo      pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr_bytes);
+PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
+                                        const PirPtrInfo *a,
+                                        const PirPtrInfo *b);
+PirAliasResult  pir_alias_query(const PirFunction *fn,
+                                PirOperand p1, uint32_t sz1,
+                                PirOperand p2, uint32_t sz2,
+                                uint8_t ptr_bytes);
 
 #endif /* PIR_ANALYSIS_ALIAS_H */

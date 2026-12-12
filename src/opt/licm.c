@@ -69,10 +69,11 @@ typedef struct {
     uint32_t cap;
 } LicmNonEsc;
 
-static PirAliasResult licm_alias_query(const PirFunction *fn, const LicmNonEsc *non_esc,
+static PirAliasResult licm_alias_query(const PirModule *mod, const PirFunction *fn,
+                                       const LicmNonEsc *non_esc,
                                        PirOperand p1, uint32_t sz1,
                                        PirOperand p2, uint32_t sz2, uint8_t ptr_bytes) {
-    PirAliasResult ar = pir_alias_query(fn, p1, sz1, p2, sz2, ptr_bytes);
+    PirAliasResult ar = pir_alias_query_mod(mod, fn, p1, sz1, p2, sz2, ptr_bytes);
     if (ar != PIR_ALIAS_MAY || !non_esc || !non_esc->non_esc) return ar;
     PirPtrInfo a = pir_alias_decompose(fn, p1, ptr_bytes);
     PirPtrInfo b = pir_alias_decompose(fn, p2, ptr_bytes);
@@ -94,26 +95,24 @@ static bool licm_ptr_is_deref_safe(const PirModule *mod, const PirFunction *fn,
     uint32_t req_align = (align > 0u) ? align : sz;
     PirPtrInfo pi = pir_alias_decompose(fn, ptr, target->ptr_bytes);
     if (pi.kind == PIR_PTR_GLOBAL && pi.has_offset && pi.offset >= 0 && pi.global_name) {
-        for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+        uint32_t gi = pir_mod_find_global_by_name(mod, pi.global_name, pi.obj_id, NULL);
+        if (gi < mod->globals.len) {
             const PirGlobal *g = &mod->globals.data[gi];
-            if (g->name && strcmp(g->name, pi.global_name) == 0) {
-                if (g->linkage != PIR_LINK_WEAK && !g->is_weak_extern &&
-                    g->seg != PIR_GSEG_TLS) {
-                    PirTypeLayout gly;
-                    memset(&gly, 0, sizeof(gly));
-                    gly.align = 1u;
-                    if (g->has_type) gly = pir_type_layout(mod, target, g->type);
-                    uint64_t gsz = g->flat_size > 0u ? g->flat_size : gly.size;
-                    uint32_t ga  = g->align ? g->align : gly.align;
-                    if (gsz > 0u &&
-                        (uint64_t)pi.offset <= gsz &&
-                        (uint64_t)sz <= gsz - (uint64_t)pi.offset &&
-                        (req_align <= 1u ||
-                         (ga >= req_align && ((uint64_t)pi.offset % req_align) == 0u))) {
-                        return true;
-                    }
+            if (g->linkage != PIR_LINK_WEAK && !g->is_weak_extern &&
+                g->seg != PIR_GSEG_TLS) {
+                PirTypeLayout gly;
+                memset(&gly, 0, sizeof(gly));
+                gly.align = 1u;
+                if (g->has_type) gly = pir_type_layout(mod, target, g->type);
+                uint64_t gsz = g->flat_size > 0u ? g->flat_size : gly.size;
+                uint32_t ga  = g->align ? g->align : gly.align;
+                if (gsz > 0u &&
+                    (uint64_t)pi.offset <= gsz &&
+                    (uint64_t)sz <= gsz - (uint64_t)pi.offset &&
+                    (req_align <= 1u ||
+                     (ga >= req_align && ((uint64_t)pi.offset % req_align) == 0u))) {
+                    return true;
                 }
-                break;
             }
         }
     }
@@ -151,7 +150,7 @@ static bool load_is_safe_to_hoist(const PirModule *mod, const PirFunction *fn,
             const PirInst *st = &fn->insts.data[blk->insts.data[j]];
             if (st->op == PIR_OP_STORE) {
                 uint32_t ssz = pir_type_bits(st->ty, target->ptr_bytes) / 8u;
-                if (licm_alias_query(fn, non_esc, ins->operands[0], lsz,
+                if (licm_alias_query(mod, fn, non_esc, ins->operands[0], lsz,
                                      st->operands[1], ssz, target->ptr_bytes) != PIR_ALIAS_NO) {
                     return false;
                 }
@@ -1569,7 +1568,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     const PirInst *i2 = &fn->insts.data[iid2];
                     if (i2->op == PIR_OP_STORE) {
                         uint32_t s2 = pir_type_bits(i2->ty, target->ptr_bytes) / 8u;
-                        if (licm_alias_query(fn, non_esc, ptr, ssz, i2->operands[1], s2,
+                        if (licm_alias_query(mod, fn, non_esc, ptr, ssz, i2->operands[1], s2,
                                              target->ptr_bytes) != PIR_ALIAS_NO) {
                             other_store_aliases = true;
                             break;
@@ -1591,7 +1590,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                     const PirInst *i2 = &fn->insts.data[b2->insts.data[j2]];
                     if (i2->op != PIR_OP_LOAD) continue;
                     uint32_t lsz = pir_type_bits(i2->ty, target->ptr_bytes) / 8u;
-                    PirAliasResult ar = licm_alias_query(fn, non_esc, ptr, ssz,
+                    PirAliasResult ar = licm_alias_query(mod, fn, non_esc, ptr, ssz,
                                                          i2->operands[0], lsz, target->ptr_bytes);
                     if (ar == PIR_ALIAS_NO) continue;
                     if (ar == PIR_ALIAS_MUST && pir_type_eq(i2->ty, st->ty) &&
@@ -1649,7 +1648,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                         if ((pi->flags & PIR_FLAG_VOLATILE) != 0u) break;
                         uint32_t psz = pir_type_bits(pi->ty, target->ptr_bytes) / 8u;
                         if (psz == 0u) break;
-                        PirAliasResult ar = licm_alias_query(fn, non_esc, ptr, ssz,
+                        PirAliasResult ar = licm_alias_query(mod, fn, non_esc, ptr, ssz,
                                                              pi->operands[1], psz, target->ptr_bytes);
                         if (ar == PIR_ALIAS_MUST && pir_type_eq(pi->ty, st->ty)) {
                             init_op = pi->operands[0];
@@ -1730,7 +1729,7 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                         bool before_st = (b2id == sb) ? (j2 < sj)
                                                       : (pir_dom_dominates(dom, b2id, sb) && !pir_dom_dominates(dom, sb, b2id));
                         if (before_st &&
-                            licm_alias_query(fn, non_esc, ptr, ssz, i2->operands[0], lsz,
+                            licm_alias_query(mod, fn, non_esc, ptr, ssz, i2->operands[0], lsz,
                                              target->ptr_bytes) == PIR_ALIAS_MUST) {
                             alias[i2->results[0]] = acc_v;
                             continue;
@@ -1864,7 +1863,7 @@ static bool licm_try_sink_past_inner_loop(const PirModule *mod, PirFunction *fn,
                 if (mi->op == PIR_OP_STORE && (mi->flags & PIR_FLAG_VOLATILE) == 0u) {
                     uint32_t msz = pir_type_bits(mi->ty, target->ptr_bytes) / 8u;
                     if (msz == 0u ||
-                        licm_alias_query(fn, non_esc, ins->operands[0], lsz,
+                        licm_alias_query(mod, fn, non_esc, ins->operands[0], lsz,
                                          mi->operands[1], msz, target->ptr_bytes) != PIR_ALIAS_NO) {
                         clobbered_in_pre = true;
                     }

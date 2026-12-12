@@ -233,6 +233,12 @@ static bool nodes_equal(const Node *a, const Node *b) {
     if (a->kind == NODE_INT || a->kind == NODE_BOOL) {
         if (a->ival != b->ival) return false;
     }
+    if (a->kind == NODE_FLOAT) {
+        uint64_t ba = 0u, bb = 0u;
+        memcpy(&ba, &a->fval, sizeof(ba));
+        memcpy(&bb, &b->fval, sizeof(bb));
+        if (ba != bb) return false;
+    }
     if (a->nkids != b->nkids) return false;
     for (uint32_t i = 0; i < a->nkids; i++) {
         if (!nodes_equal(a->kids[i], b->kids[i])) return false;

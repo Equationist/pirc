@@ -24,6 +24,7 @@
  */
 
 #include "lower/lower.h"
+#include "target/target.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -573,6 +574,62 @@ static PirType map_f16_type(PirType t) {
     return is_f16(t) ? pir_type_scalar(PIR_SCALAR_I16) : t;
 }
 
+static PirType map_f16_abi_type(bool is_c, bool cabi_f16_fp, PirType t) {
+    if (!is_f16(t)) return t;
+    return pir_type_scalar((is_c && cabi_f16_fp) ? PIR_SCALAR_F32 : PIR_SCALAR_I16);
+}
+
+static bool op_was_f16(PirOperand op, uint32_t orig_vals, const uint8_t *was_f16) {
+    return is_f16(op.type) ||
+           (op.kind == PIR_OPER_VAL && op.u.val < orig_vals && was_f16[op.u.val] != 0u);
+}
+
+/* Pack a legalized i16 bit-pattern into the low 16 bits of an f32 carrier so
+ * x86-64 / ARM64 C ABI calls pass/return _Float16 in XMM / VFP registers. */
+static PirOperand emit_i16_to_f32_carrier(PirModule *mod, PirFunction *fn,
+                                          PirBlockId b, PirInstIdVec *out,
+                                          PirOperand i16_op, uint32_t ln, uint32_t lc) {
+    PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+    PirType tf32 = pir_type_scalar(PIR_SCALAR_F32);
+    PirOperand res;
+    if (i16_op.kind == PIR_OPER_UNDEF) {
+        res = i16_op;
+        res.type = tf32;
+    } else if (i16_op.kind == PIR_OPER_IMM_INT) {
+        uint32_t u32 = (uint32_t)(i16_op.u.imm_int.lo & 0xFFFFu);
+        PirValueId fv = pir_lower_emit_un(mod, fn, b, out, PIR_OP_BITCAST, tf32,
+                                          pir_op_imm_i(u32, false, ti32), ln, lc, PIR_INVALID_ID);
+        res = pir_op_val(fv, tf32);
+    } else {
+        PirOperand clean = i16_op;
+        pir_op_strip_call_meta(&clean);
+        PirValueId zv = pir_lower_emit_un(mod, fn, b, out, PIR_OP_ZEXT, ti32,
+                                          clean, ln, lc, PIR_INVALID_ID);
+        PirValueId fv = pir_lower_emit_un(mod, fn, b, out, PIR_OP_BITCAST, tf32,
+                                          pir_op_val(zv, ti32), ln, lc, PIR_INVALID_ID);
+        res = pir_op_val(fv, tf32);
+    }
+    res.call_byval_size  = i16_op.call_byval_size;
+    res.call_byval_align = i16_op.call_byval_align;
+    res.call_stack_align = i16_op.call_stack_align;
+    res.call_force_stack = i16_op.call_force_stack;
+    res.call_group_words = i16_op.call_group_words;
+    return res;
+}
+
+static void emit_f32_carrier_to_i16(PirModule *mod, PirFunction *fn,
+                                    PirBlockId b, PirInstIdVec *out,
+                                    PirValueId f32_v, PirValueId dst_i16_v,
+                                    uint32_t ln, uint32_t lc) {
+    PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+    PirType tf32 = pir_type_scalar(PIR_SCALAR_F32);
+    PirType t16  = pir_type_scalar(PIR_SCALAR_I16);
+    PirValueId iv = pir_lower_emit_un(mod, fn, b, out, PIR_OP_BITCAST, ti32,
+                                      pir_op_val(f32_v, tf32), ln, lc, PIR_INVALID_ID);
+    pir_lower_emit_un(mod, fn, b, out, PIR_OP_TRUNC, t16,
+                      pir_op_val(iv, ti32), ln, lc, dst_i16_v);
+}
+
 static PirOperand map_f16_op(PirOperand op) {
     if (is_f16(op.type)) {
         if (op.kind == PIR_OPER_IMM_FLOAT) {
@@ -984,7 +1041,8 @@ static bool bt_has_f16(const PirBranchTarget *bt) {
 }
 
 bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
-    (void)target; (void)diag;
+    (void)diag;
+    bool cabi_f16_fp = pir_target_cabi_f16_in_fp_reg(target);
     bool has_f16 = false;
     bool needs_helpers = false;
     bool needs_f64_to_f16 = false;
@@ -1112,28 +1170,30 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
     uint32_t orig_funcs = mod->funcs.len;
     for (uint32_t i = 0u; i < mod->sigs.len; ++i) {
         PirSigDef *s = &mod->sigs.data[i];
-        s->ret_type = map_f16_type(s->ret_type);
+        bool is_c = (s->cc == PIR_CC_C);
+        s->ret_type = map_f16_abi_type(is_c, cabi_f16_fp, s->ret_type);
         for (uint32_t r = 0u; r < s->ret_count; ++r) {
-            if (s->ret_types) s->ret_types[r] = map_f16_type(s->ret_types[r]);
+            if (s->ret_types) s->ret_types[r] = map_f16_abi_type(is_c, cabi_f16_fp, s->ret_types[r]);
         }
         for (uint32_t r = 0u; r < s->cabi_ret.reg_count; ++r) {
-            s->cabi_ret.regs[r] = map_f16_type(s->cabi_ret.regs[r]);
+            s->cabi_ret.regs[r] = map_f16_abi_type(is_c, cabi_f16_fp, s->cabi_ret.regs[r]);
         }
         for (uint32_t p = 0u; p < s->param_count; ++p) {
-            s->params[p].type = map_f16_type(s->params[p].type);
+            s->params[p].type = map_f16_abi_type(is_c, cabi_f16_fp, s->params[p].type);
         }
     }
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
-        fn->ret_type = map_f16_type(fn->ret_type);
+        bool is_c = (fn->cc == PIR_CC_C);
+        fn->ret_type = map_f16_abi_type(is_c, cabi_f16_fp, fn->ret_type);
         for (uint32_t r = 0u; r < fn->ret_count; ++r) {
-            if (fn->ret_types) fn->ret_types[r] = map_f16_type(fn->ret_types[r]);
+            if (fn->ret_types) fn->ret_types[r] = map_f16_abi_type(is_c, cabi_f16_fp, fn->ret_types[r]);
         }
         for (uint32_t r = 0u; r < fn->cabi_ret.reg_count; ++r) {
-            fn->cabi_ret.regs[r] = map_f16_type(fn->cabi_ret.regs[r]);
+            fn->cabi_ret.regs[r] = map_f16_abi_type(is_c, cabi_f16_fp, fn->cabi_ret.regs[r]);
         }
         for (uint32_t p = 0u; p < fn->param_count; ++p) {
-            fn->params[p].type = map_f16_type(fn->params[p].type);
+            fn->params[p].type = map_f16_abi_type(is_c, cabi_f16_fp, fn->params[p].type);
         }
     }
 
@@ -1162,6 +1222,21 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
             }
         }
         PIR_VEC(PirAliasPair) aliases = {0};
+        PirInstIdVec entry_unpack = {0};
+        if (fn->cc == PIR_CC_C && cabi_f16_fp && fn->blocks.len > 0u) {
+            for (uint32_t p = 0u; p < fn->param_count; ++p) {
+                PirValueId orig_v = fn->params[p].val_id;
+                if (orig_v < orig_vals && was_f16[orig_v] != 0u) {
+                    PirValueId p_f32 = pir_fn_new_val(mod, fn, "f16p", tf32,
+                                                      PIR_INVALID_ID, PIR_INVALID_ID, p);
+                    fn->params[p].val_id = p_f32;
+                    fn->values.data[orig_v].def_block   = 0u;
+                    fn->values.data[orig_v].param_index = 0u;
+                    emit_f32_carrier_to_i16(mod, fn, 0u, &entry_unpack, p_f32, orig_v,
+                                            fn->src_line, 0u);
+                }
+            }
+        }
 
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             PirInstIdVec out = {0};
@@ -1295,6 +1370,68 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
                     continue;
                 }
 
+                if (cabi_f16_fp && fn->cc == PIR_CC_C && copy.op == PIR_OP_RET &&
+                    (dst_f16 || (copy.operand_count >= 1u &&
+                                 op_was_f16(copy.operands[0], orig_vals, was_f16)))) {
+                    for (uint32_t k = 0u; k < copy.operand_count; ++k) {
+                        if (dst_f16 || op_was_f16(copy.operands[k], orig_vals, was_f16)) {
+                            PirOperand packed = emit_i16_to_f32_carrier(
+                                mod, fn, b, &out, map_f16_op(copy.operands[k]), ln, lc);
+                            fn->insts.data[iid].operands[k] = packed;
+                        } else {
+                            fn->insts.data[iid].operands[k] = map_f16_op(copy.operands[k]);
+                        }
+                    }
+                    fn->insts.data[iid].ty = dst_f16 ? tf32 : map_f16_type(copy.ty);
+                    PIR_VEC_PUSH(&out, iid);
+                    continue;
+                }
+
+                if (cabi_f16_fp &&
+                    (copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT ||
+                     copy.op == PIR_OP_TAILCALL || copy.op == PIR_OP_TAILCALL_INDIRECT)) {
+                    bool is_c_call = false;
+                    if (copy.sig_id < mod->sigs.len) {
+                        is_c_call = (mod->sigs.data[copy.sig_id].cc == PIR_CC_C);
+                    } else if ((copy.op == PIR_OP_CALL || copy.op == PIR_OP_TAILCALL) &&
+                               copy.operand_count >= 1u &&
+                               copy.operands[0].kind == PIR_OPER_SYM &&
+                               copy.operands[0].u.sym.is_func &&
+                               copy.operands[0].u.sym.id < mod->funcs.len) {
+                        is_c_call = (mod->funcs.data[copy.operands[0].u.sym.id].cc == PIR_CC_C);
+                    }
+                    if (is_c_call) {
+                        for (uint32_t k = 0u; k < copy.operand_count; ++k) {
+                            if (k >= 1u && op_was_f16(copy.operands[k], orig_vals, was_f16)) {
+                                PirOperand packed = emit_i16_to_f32_carrier(
+                                    mod, fn, b, &out, map_f16_op(copy.operands[k]), ln, lc);
+                                fn->insts.data[iid].operands[k] = packed;
+                            } else {
+                                fn->insts.data[iid].operands[k] = map_f16_op(copy.operands[k]);
+                            }
+                        }
+                        if (dst_f16) {
+                            if (copy.op == PIR_OP_TAILCALL || copy.op == PIR_OP_TAILCALL_INDIRECT) {
+                                fn->insts.data[iid].ty = tf32;
+                                PIR_VEC_PUSH(&out, iid);
+                            } else {
+                                PirValueId orig_res = copy.results[0];
+                                PirValueId f32_res  = pir_fn_new_val(mod, fn, "f16r", tf32, b, iid, 0u);
+                                fn->insts.data[iid].ty = tf32;
+                                fn->insts.data[iid].results[0] = f32_res;
+                                PIR_VEC_PUSH(&out, iid);
+                                if (orig_res != PIR_INVALID_ID) {
+                                    emit_f32_carrier_to_i16(mod, fn, b, &out, f32_res, orig_res, ln, lc);
+                                }
+                            }
+                        } else {
+                            fn->insts.data[iid].ty = map_f16_type(copy.ty);
+                            PIR_VEC_PUSH(&out, iid);
+                        }
+                        continue;
+                    }
+                }
+
                 /* Generic mapping for load/store/select/ret/call/etc. */
                 PirInst *slot = &fn->insts.data[iid];
                 slot->ty = map_f16_type(slot->ty);
@@ -1307,6 +1444,7 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
             fn->blocks.data[b].insts = out;
         }
 
+        pir_fn_prepend_entry_insts(fn, &entry_unpack);
         pir_lower_apply_alias_pairs(fn, aliases.data, aliases.len);
         PIR_VEC_FREE(&aliases);
         free(was_f16);

@@ -36,16 +36,31 @@ static char *read_entire_file(const char *path, FILE *err) {
 
 static uint32_t ptr_bytes_for_target(const char *triple) {
     if (!triple || !triple[0]) return 8;
-    if (strstr(triple, "avr") || strstr(triple, "msp430") || strstr(triple, "pic18") ||
-        strstr(triple, "pic16") || strstr(triple, "i8051")) {
-        return 2;
+    const char *dash = strchr(triple, '-');
+    size_t len = dash ? (size_t)(dash - triple) : strlen(triple);
+    char arch[32];
+    if (len == 0 || len >= sizeof(arch)) return 8;
+    memcpy(arch, triple, len);
+    arch[len] = '\0';
+
+    /* Aligned with ARCH_TABLE / match_arch_token in src/target/target.c. */
+    static const char *const PTR2_ARCHS[] = {
+        "avr", "msp430", "pic18", "pic18f", "pic16", "pic16f",
+        "i8051", "mcs51", "8051"
+    };
+    static const char *const PTR4_ARCHS[] = {
+        "wasm32",
+        "i386", "i486", "i586", "i686", "x86",
+        "riscv32", "powerpc", "ppc", "ppc32",
+        "arm", "armv7", "armv7a", "armv7em", "armv6m",
+        "thumbv7", "thumbv7m", "thumbv7em", "thumbv6m",
+        "mips", "mipsel", "sparc", "sparcv8", "m68k", "xtensa"
+    };
+    for (size_t i = 0; i < sizeof(PTR2_ARCHS) / sizeof(PTR2_ARCHS[0]); i++) {
+        if (strcmp(arch, PTR2_ARCHS[i]) == 0) return 2;
     }
-    if (strstr(triple, "i386") || strstr(triple, "i686") || strstr(triple, "riscv32") ||
-        strstr(triple, "ppc32") || strstr(triple, "powerpc-") || strstr(triple, "arm-") ||
-        strstr(triple, "armv") || strstr(triple, "thumb") || strstr(triple, "mips-") ||
-        strstr(triple, "mipsel-") || strstr(triple, "sparc-") || strstr(triple, "m68k") ||
-        strstr(triple, "xtensa")) {
-        return 4;
+    for (size_t i = 0; i < sizeof(PTR4_ARCHS) / sizeof(PTR4_ARCHS[0]); i++) {
+        if (strcmp(arch, PTR4_ARCHS[i]) == 0) return 4;
     }
     return 8;
 }

@@ -555,7 +555,8 @@ static PirOperand emit_vec_eff_base(PirModule *mod, PirFunction *fn, PirBlockId 
  * wrongly returns NO for `buf + 4` vs `buf` when checking only i=0 — this decomposes to
  * the underlying base object so inlined overlapping slices (e.g. dst = buf + 1, src = buf)
  * are never mis-vectorized! */
-static LoopVecAlias classify_loop_pair(const PirFunction *fn,
+static LoopVecAlias classify_loop_pair(const PirModule *mod,
+                                       const PirFunction *fn,
                                        const MemAccessDesc *a,
                                        const MemAccessDesc *b,
                                        uint32_t elem_bytes, uint8_t ptr_bytes) {
@@ -567,11 +568,8 @@ static LoopVecAlias classify_loop_pair(const PirFunction *fn,
     }
     PirPtrInfo pa = pir_alias_decompose(fn, a->base, ptr_bytes);
     PirPtrInfo pb = pir_alias_decompose(fn, b->base, ptr_bytes);
-    bool same_obj = (pa.kind != PIR_PTR_UNKNOWN && pa.kind == pb.kind) &&
-                    ((pa.kind == PIR_PTR_GLOBAL)
-                     ? (pa.global_name && pb.global_name && strcmp(pa.global_name, pb.global_name) == 0)
-                     : (pa.obj_id == pb.obj_id));
-    if (same_obj) {
+    PirBaseRelation rel = pir_alias_compare_bases(mod, &pa, &pb);
+    if (rel == PIR_BASE_SAME) {
         if (!a->has_row_off && !b->has_row_off && pa.has_offset && pb.has_offset) {
             int64_t eb = (int64_t)elem_bytes;
             if (a->delta > INT64_MAX / eb || a->delta < INT64_MIN / eb ||
@@ -595,12 +593,7 @@ static LoopVecAlias classify_loop_pair(const PirFunction *fn,
         }
         return LV_ALIAS_MAY;
     }
-    if ((pa.kind == PIR_PTR_ALLOCA && pb.kind == PIR_PTR_ALLOCA) ||
-        (pa.kind == PIR_PTR_ALLOCA && pb.kind == PIR_PTR_GLOBAL) ||
-        (pa.kind == PIR_PTR_GLOBAL && pb.kind == PIR_PTR_ALLOCA) ||
-        (pa.kind == PIR_PTR_GLOBAL && pb.kind == PIR_PTR_GLOBAL) ||
-        (pa.kind == PIR_PTR_PARAM_NOALIAS && pb.kind != PIR_PTR_UNKNOWN) ||
-        (pb.kind == PIR_PTR_PARAM_NOALIAS && pa.kind != PIR_PTR_UNKNOWN)) {
+    if (rel == PIR_BASE_DISJOINT) {
         return LV_ALIAS_NONE;
     }
     return LV_ALIAS_MAY;
@@ -957,7 +950,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         memset(&inv_d, 0, sizeof(inv_d));
         inv_d.base = inv_load_ptrs[k];
         for (uint32_t si = 0u; si < store_cnt; ++si) {
-            if (classify_loop_pair(fn, &store_descs[si], &inv_d,
+            if (classify_loop_pair(mod, fn, &store_descs[si], &inv_d,
                                    elem_bytes, target->ptr_bytes) != LV_ALIAS_NONE) {
                 legal = false;
                 break;
@@ -971,7 +964,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
     for (uint32_t si = 0u; si < store_cnt && legal; ++si) {
         for (uint32_t sj = si + 1u; sj < store_cnt; ++sj) {
-            LoopVecAlias al = classify_loop_pair(fn, &store_descs[si], &store_descs[sj],
+            LoopVecAlias al = classify_loop_pair(mod, fn, &store_descs[si], &store_descs[sj],
                                                  elem_bytes, target->ptr_bytes);
             if (al == LV_ALIAS_DIFF_OFF ||
                 (al == LV_ALIAS_MAY && !lv_add_may_pair(mod, fn, target, may_pairs, &may_pair_cnt,
@@ -980,7 +973,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
         }
         for (uint32_t li = 0u; li < load_cnt && legal; ++li) {
-            LoopVecAlias al = classify_loop_pair(fn, &store_descs[si], &load_descs[li],
+            LoopVecAlias al = classify_loop_pair(mod, fn, &store_descs[si], &load_descs[li],
                                                  elem_bytes, target->ptr_bytes);
             if (al == LV_ALIAS_DIFF_OFF ||
                 (al == LV_ALIAS_MAY && !lv_add_may_pair(mod, fn, target, may_pairs, &may_pair_cnt,

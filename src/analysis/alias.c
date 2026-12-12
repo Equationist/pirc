@@ -176,28 +176,56 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
     return info;
 }
 
-static bool same_base(const PirModule *mod, const PirPtrInfo *a, const PirPtrInfo *b,
-                      uint32_t *ga_out, uint32_t *gb_out) {
-    *ga_out = PIR_INVALID_ID;
-    *gb_out = PIR_INVALID_ID;
-    if (a->kind == PIR_PTR_UNKNOWN || a->kind != b->kind) return false;
-    if (a->kind == PIR_PTR_GLOBAL) {
-        if (mod) {
-            const char *ca = NULL;
-            const char *cb = NULL;
-            uint32_t ga = pir_mod_find_global_by_name(mod, a->global_name, a->obj_id, &ca);
-            uint32_t gb = pir_mod_find_global_by_name(mod, b->global_name, b->obj_id, &cb);
-            *ga_out = ga;
-            *gb_out = gb;
-            if (ga != PIR_INVALID_ID && gb != PIR_INVALID_ID) return ga == gb;
-            return ca && cb && strcmp(ca, cb) == 0;
-        }
-        if (a->obj_id != PIR_INVALID_ID && b->obj_id != PIR_INVALID_ID) {
-            return a->obj_id == b->obj_id;
-        }
-        return a->global_name && b->global_name && strcmp(a->global_name, b->global_name) == 0;
+PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
+                                        const PirPtrInfo *a,
+                                        const PirPtrInfo *b) {
+    if (!a || !b || a->kind == PIR_PTR_UNKNOWN || b->kind == PIR_PTR_UNKNOWN) {
+        return PIR_BASE_UNKNOWN;
     }
-    return a->obj_id == b->obj_id;
+
+    if (a->kind == b->kind) {
+        if (a->kind == PIR_PTR_GLOBAL) {
+            if (mod) {
+                const char *ca = NULL;
+                const char *cb = NULL;
+                uint32_t ga = pir_mod_find_global_by_name(mod, a->global_name, a->obj_id, &ca);
+                uint32_t gb = pir_mod_find_global_by_name(mod, b->global_name, b->obj_id, &cb);
+                if (ga != PIR_INVALID_ID && gb != PIR_INVALID_ID) {
+                    if (ga == gb) return PIR_BASE_SAME;
+                    /* Distinct defined non-extern globals cannot alias; extern globals may alias
+                     * via linker aliases across translation units. */
+                    if (mod->globals.data[ga].linkage != PIR_LINK_EXTERN &&
+                        mod->globals.data[gb].linkage != PIR_LINK_EXTERN) {
+                        return PIR_BASE_DISJOINT;
+                    }
+                    return PIR_BASE_UNKNOWN;
+                }
+                if (ca && cb && strcmp(ca, cb) == 0) return PIR_BASE_SAME;
+                return PIR_BASE_UNKNOWN;
+            }
+            if (a->obj_id != PIR_INVALID_ID && b->obj_id != PIR_INVALID_ID) {
+                return (a->obj_id == b->obj_id) ? PIR_BASE_SAME : PIR_BASE_UNKNOWN;
+            }
+            if (a->global_name && b->global_name && strcmp(a->global_name, b->global_name) == 0) {
+                return PIR_BASE_SAME;
+            }
+            return PIR_BASE_UNKNOWN;
+        }
+        if (a->obj_id == b->obj_id) {
+            return PIR_BASE_SAME;
+        }
+        if (a->kind == PIR_PTR_ALLOCA || a->kind == PIR_PTR_PARAM_NOALIAS) {
+            return PIR_BASE_DISJOINT;
+        }
+        return PIR_BASE_UNKNOWN;
+    }
+
+    /* Distinct known base kinds: allocas and noalias params cannot alias any other base object. */
+    if (a->kind == PIR_PTR_ALLOCA || b->kind == PIR_PTR_ALLOCA ||
+        a->kind == PIR_PTR_PARAM_NOALIAS || b->kind == PIR_PTR_PARAM_NOALIAS) {
+        return PIR_BASE_DISJOINT;
+    }
+    return PIR_BASE_UNKNOWN;
 }
 
 static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *fn,
@@ -211,10 +239,13 @@ static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *
 
     PirPtrInfo a = pir_alias_decompose(fn, p1, ptr_bytes);
     PirPtrInfo b = pir_alias_decompose(fn, p2, ptr_bytes);
-    uint32_t ga_id = PIR_INVALID_ID;
-    uint32_t gb_id = PIR_INVALID_ID;
+    PirBaseRelation rel = pir_alias_compare_bases(mod, &a, &b);
 
-    if (same_base(mod, &a, &b, &ga_id, &gb_id)) {
+    if (rel == PIR_BASE_DISJOINT) {
+        return PIR_ALIAS_NO;
+    }
+
+    if (rel == PIR_BASE_SAME) {
         if (a.has_offset && b.has_offset) {
             if (ptr_bytes == 2u && (!a.all_inbounds || !b.all_inbounds)) {
                 uint16_t oa = (uint16_t)a.offset;
@@ -264,30 +295,6 @@ static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *
             }
         }
         return PIR_ALIAS_MAY;
-    }
-
-    /* Distinct known objects never alias. */
-    if (a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_ALLOCA) return PIR_ALIAS_NO;
-    if ((a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_GLOBAL) ||
-        (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
-    if ((a.kind == PIR_PTR_ALLOCA && b.kind == PIR_PTR_PARAM) ||
-        (a.kind == PIR_PTR_PARAM && b.kind == PIR_PTR_ALLOCA)) return PIR_ALIAS_NO;
-    if (a.kind == PIR_PTR_GLOBAL && b.kind == PIR_PTR_GLOBAL) {
-        /* Distinct defined non-extern globals cannot alias; extern globals may alias
-         * via linker aliases across translation units, and without `mod` we must stay conservative. */
-        if (mod && ga_id < mod->globals.len && gb_id < mod->globals.len &&
-            ga_id != gb_id &&
-            mod->globals.data[ga_id].linkage != PIR_LINK_EXTERN &&
-            mod->globals.data[gb_id].linkage != PIR_LINK_EXTERN) {
-            return PIR_ALIAS_NO;
-        }
-        return PIR_ALIAS_MAY;
-    }
-
-    /* noalias parameter cannot alias any other base object (alloca, global, other param). */
-    if ((a.kind == PIR_PTR_PARAM_NOALIAS && b.kind != PIR_PTR_UNKNOWN) ||
-        (b.kind == PIR_PTR_PARAM_NOALIAS && a.kind != PIR_PTR_UNKNOWN)) {
-        return PIR_ALIAS_NO;
     }
 
     return PIR_ALIAS_MAY;

@@ -664,6 +664,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 return;
             }
             pir_asm_unexpected_op("loongarch64", ins->op);
+            return;
 
         case MI_VEC_LD: {
             MPReg d = ins->ops[0].u.preg, b = ins->ops[1].u.preg;

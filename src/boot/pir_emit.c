@@ -131,6 +131,7 @@ typedef struct PirEmit {
     bool cur_ret_is_agg;
     const char *cur_ret_buf_reg;
     bool uses_cli_args;
+    bool uses_exceptions;
 
     /* Control flow, exception catch, & defer stacks */
     LoopTarget loops[64];
@@ -281,32 +282,31 @@ static void ensure_anon_type_emitted(PirEmit *e, const Type *st) {
     sb_free(&line);
 }
 
-static void format_pir_type(PirEmit *e, const Type *t, char *out, size_t out_sz) {
-    if (!t) { snprintf(out, out_sz, "i32"); return; }
+static void format_pir_type_sb(PirEmit *e, const Type *t, StrBuf *sb) {
+    if (!t) { sb_printf(sb, "i32"); return; }
     switch (t->kind) {
     case TY_STRUCT:
     case TY_UNION:
         ensure_anon_type_emitted(e, t);
-        snprintf(out, out_sz, "@%s", t->name ? t->name : "Anon");
+        sb_printf(sb, "@%s", t->name ? t->name : "Anon");
         return;
-    case TY_ARRAY: {
-        char el[128];
-        format_pir_type(e, t->elem, el, sizeof(el));
-        snprintf(out, out_sz, "[%" PRId64 " x %s]", t->arr_len, el);
+    case TY_ARRAY:
+        sb_printf(sb, "[%" PRId64 " x ", t->arr_len);
+        format_pir_type_sb(e, t->elem, sb);
+        sb_printf(sb, "]");
         return;
-    }
     case TY_SLICE: {
         const char *sn = ensure_slice_type(e, t);
-        snprintf(out, out_sz, "@%s", sn);
+        sb_printf(sb, "@%s", sn);
         return;
     }
     case TY_STRING:
         if (is_str_slice_type(t)) {
             const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            snprintf(out, out_sz, "@%s", sn);
+            sb_printf(sb, "@%s", sn);
             return;
         }
-        snprintf(out, out_sz, "ptr");
+        sb_printf(sb, "ptr");
         return;
     case TY_VOID:
     case TY_BOOL:
@@ -316,9 +316,20 @@ static void format_pir_type(PirEmit *e, const Type *t, char *out, size_t out_sz)
     case TY_PTR:
     case TY_ENUM:
     case TY_FUNC:
-        snprintf(out, out_sz, "%s", pir_scalar_type(e, t));
+        sb_printf(sb, "%s", pir_scalar_type(e, t));
         return;
     }
+}
+
+static void format_pir_type(PirEmit *e, const Type *t, char *out, size_t out_sz) {
+    if (out_sz == 0) return;
+    StrBuf sb;
+    sb_init(&sb);
+    format_pir_type_sb(e, t, &sb);
+    size_t n = sb.len < out_sz - 1 ? sb.len : out_sz - 1;
+    if (n > 0) memcpy(out, sb.data, n);
+    out[n] = '\0';
+    sb_free(&sb);
 }
 
 static const char *ensure_pir_sig(PirEmit *e, const Type *ft) {
@@ -1306,9 +1317,11 @@ static Val emit_call(PirEmit *e, Node *n) {
     bool has_scalar_ret = (!agg_ret && ft->ret && ft->ret->kind != TY_VOID);
     const char *res_reg = NULL;
 
-    if (e->ncatches > 0) {
+    if (e->ncatches > 0 || (e->uses_exceptions && e->ndefers > 0)) {
         uint32_t ok_blk = fresh_blk(e);
-        uint32_t catch_blk = e->catches[e->ncatches - 1].catch_blk;
+        uint32_t defer_base = (e->ncatches > 0) ? e->catches[e->ncatches - 1].defer_base : 0u;
+        bool need_lpad = (e->ndefers > defer_base);
+        uint32_t unwind_blk = need_lpad ? fresh_blk(e) : e->catches[e->ncatches - 1].catch_blk;
         if (is_indirect) {
             sb_printf(&e->cur_body_buf, "    invoke_indirect @%s, %s(", sig_sym, fn_ptr_reg);
         } else {
@@ -1320,10 +1333,27 @@ static Val emit_call(PirEmit *e, Node *n) {
         }
         if (has_scalar_ret) {
             res_reg = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, ") then .L%u(ret) unwind .L%u(exn)\n", ok_blk, catch_blk);
+            sb_printf(&e->cur_body_buf, ") then .L%u(ret) unwind .L%u(exn)\n", ok_blk, unwind_blk);
+        } else {
+            sb_printf(&e->cur_body_buf, ") then .L%u unwind .L%u(exn)\n", ok_blk, unwind_blk);
+        }
+        if (need_lpad) {
+            const char *exn_reg = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, ".L%u(%s: ptr):\n", unwind_blk, exn_reg);
+            e->block_terminated = false;
+            emit_defers_down_to(e, defer_base);
+            if (!e->block_terminated) {
+                if (e->ncatches > 0) {
+                    sb_printf(&e->cur_body_buf, "    jmp .L%u(%s)\n",
+                              e->catches[e->ncatches - 1].catch_blk, exn_reg);
+                } else {
+                    sb_printf(&e->cur_body_buf, "    resume %s\n", exn_reg);
+                }
+            }
+        }
+        if (has_scalar_ret) {
             sb_printf(&e->cur_body_buf, ".L%u(%s: %s):\n", ok_blk, res_reg, pir_scalar_type(e, ft->ret));
         } else {
-            sb_printf(&e->cur_body_buf, ") then .L%u unwind .L%u(exn)\n", ok_blk, catch_blk);
             sb_printf(&e->cur_body_buf, ".L%u:\n", ok_blk);
         }
         e->block_terminated = false;
@@ -2568,14 +2598,19 @@ static void emit_stmt(PirEmit *e, Node *n) {
         const char *exn_name = (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE && n->kids[1]->tag)
                                ? n->kids[1]->tag : NULL;
 
+        uint32_t try_defer_base = e->ndefers;
         if (e->ncatches < 32) {
             e->catches[e->ncatches].catch_blk = catch_b;
-            e->catches[e->ncatches].defer_base = e->ndefers;
+            e->catches[e->ncatches].defer_base = try_defer_base;
             e->ncatches++;
         }
         if (n->nkids > 0 && n->kids[0]) {
             emit_stmt(e, n->kids[0]);
         }
+        if (!e->block_terminated && e->ndefers > try_defer_base) {
+            emit_defers_down_to(e, try_defer_base);
+        }
+        e->ndefers = try_defer_base;
         bool try_term = e->block_terminated;
         if (!try_term) sb_printf(&e->cur_body_buf, "    jmp .L%u\n", end_b);
         if (e->ncatches > 0) e->ncatches--;
@@ -2621,10 +2656,14 @@ static void emit_stmt(PirEmit *e, Node *n) {
         if (e->ncatches > 0) {
             CatchTarget ct = e->catches[e->ncatches - 1];
             emit_defers_down_to(e, ct.defer_base);
-            sb_printf(&e->cur_body_buf, "    jmp .L%u(%s)\n", ct.catch_blk, exn_ptr);
+            if (!e->block_terminated) {
+                sb_printf(&e->cur_body_buf, "    jmp .L%u(%s)\n", ct.catch_blk, exn_ptr);
+            }
         } else {
             emit_defers_down_to(e, 0);
-            sb_printf(&e->cur_body_buf, "    resume %s\n", exn_ptr);
+            if (!e->block_terminated) {
+                sb_printf(&e->cur_body_buf, "    resume %s\n", exn_ptr);
+            }
         }
         e->block_terminated = true;
         break;
@@ -3153,6 +3192,15 @@ static bool ast_uses_cli_args(const PirEmit *e, const Node *n) {
     return false;
 }
 
+static bool ast_uses_exceptions(const Node *n) {
+    if (!n) return false;
+    if (n->kind == NODE_TRY || n->kind == NODE_THROW) return true;
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (ast_uses_exceptions(n->kids[i])) return true;
+    }
+    return false;
+}
+
 bool boot_emit_pir(PmlSpec *spec, SemaCtx *sema, Node *mod,
                    const char *target_triple, FILE *out, FILE *err) {
     if (!mod || mod->kind != NODE_MODULE || mod->nkids < 1 || !mod->kids[0]) {
@@ -3166,6 +3214,7 @@ bool boot_emit_pir(PmlSpec *spec, SemaCtx *sema, Node *mod,
     e.sema = sema;
     e.err = err;
     e.uses_cli_args = ast_uses_cli_args(&e, mod);
+    e.uses_exceptions = ast_uses_exceptions(mod);
     sb_init(&e.types_buf);
     sb_init(&e.sigs_buf);
     sb_init(&e.data_buf);

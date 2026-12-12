@@ -990,7 +990,8 @@ static void emit_div_rem(WasmFuncCtx *fc, const PirInst *inst) {
     bool is_signed = (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_REM_S);
     bool is_div    = (inst->op == PIR_OP_DIV_S || inst->op == PIR_OP_DIV_U);
     bool is_wrap   = (inst->flags & PIR_FLAG_WRAP) != 0u;
-    bool is_trap   = (inst->flags & PIR_FLAG_TRAP) != 0u;
+    bool is_unsafe = (inst->flags & PIR_FLAG_UNSAFE) != 0u;
+    bool is_trap   = !is_wrap && !is_unsafe; /* Default flagless div/rem is [trap] */
 
     if (!is_signed) {
         /* Unsigned div/rem: Wasm natively traps on div-by-zero; inputs already zero-extended. */

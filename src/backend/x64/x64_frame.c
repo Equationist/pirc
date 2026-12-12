@@ -682,9 +682,10 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
-                int64_t off = ins.ops[1].u.imm; /* Relative to current RSP */
+                MPReg base = (ins.aux_id == 1u) ? frame_base : X64_RSP;
+                int64_t off = (ins.aux_id == 1u) ? (inarg_base_off + ins.ops[1].u.imm) : ins.ops[1].u.imm;
                 MPReg scratch = (src == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
-                emit_x64_mem(&out, false, src, X64_RSP, off, ins.width, false, scratch, loc);
+                emit_x64_mem(&out, false, src, base, off, ins.width, false, scratch, loc);
                 continue;
             }
             if (ins.op == MI_COPY_OUTARG_MEM) {

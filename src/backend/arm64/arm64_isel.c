@@ -3313,20 +3313,42 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             c->mf->has_calls = true;
             bool is_ind = (inst->op == PIR_OP_TAILCALL_INDIRECT);
             MVReg fn_ptr_v = is_ind ? mat_op(c, &inst->operands[0], loc) : MVREG_NONE;
-            uint32_t nargs = inst->operand_count - 1u;
-            MVReg avregs[16];
-            MPReg pregs[16];
-            uint8_t awidths[16];
-            uint32_t gp_i = 0u, fp_i = 0u;
-            for (uint32_t k = 0u; k < nargs && k < 16u; ++k) {
-                PirType aty = inst->operands[1u + k].type;
-                avregs[k]  = mat_op(c, &inst->operands[1u + k], loc);
-                awidths[k] = pir_type_vreg_bytes(aty);
-                pregs[k]   = (pir_type_rclass(aty) == MREG_CLASS_FP) ? A64_FP(fp_i++) : A64_GP(gp_i++);
-            }
-            for (uint32_t k = 0u; k < nargs && k < 16u; ++k) {
-                emit(c, minst_make_2(MI_COPY, awidths[k], loc,
-                    mop_preg_def(pregs[k]), mop_vreg_use(avregs[k])));
+            uint32_t nargs = (inst->operand_count > 1u) ? (inst->operand_count - 1u) : 0u;
+            if (nargs > 0u) {
+                PirType  *arg_tys    = (PirType *)calloc(nargs, sizeof(PirType));
+                uint32_t *arg_aligns = (uint32_t *)calloc(nargs, sizeof(uint32_t));
+                ArgLoc   *alocs      = (ArgLoc *)calloc(nargs, sizeof(ArgLoc));
+                MVReg    *avregs     = (MVReg *)calloc(nargs, sizeof(MVReg));
+                if (!arg_tys || !arg_aligns || !alocs || !avregs) abort();
+
+                for (uint32_t k = 0u; k < nargs; ++k) {
+                    arg_tys[k]    = inst->operands[1u + k].type;
+                    arg_aligns[k] = inst->operands[1u + k].call_stack_align;
+                    avregs[k]     = mat_op(c, &inst->operands[1u + k], loc);
+                }
+                uint64_t out_stack = 0u;
+                uint32_t gp_used = 0u, fp_used = 0u;
+                plan_call_args(c->target, arg_tys, arg_aligns, nargs, false, nargs,
+                               alocs, &out_stack, &gp_used, &fp_used);
+
+                /* 1. Store outgoing stack args directly into caller's incoming arg area. */
+                for (uint32_t k = 0u; k < nargs; ++k) {
+                    if (alocs[k].is_reg) continue;
+                    MInst st = minst_make_2(MI_STORE_OUTARG, alocs[k].mem_bytes, loc,
+                                            mop_vreg_use(avregs[k]), mop_imm(alocs[k].stack_off));
+                    st.aux_id = 1u; /* Tailcall: store relative to caller's incoming arg base */
+                    emit(c, st);
+                }
+                /* 2. Copy register arguments into ABI physical registers. */
+                for (uint32_t k = 0u; k < nargs; ++k) {
+                    if (!alocs[k].is_reg) continue;
+                    emit(c, minst_make_2(MI_COPY, pir_type_vreg_bytes(arg_tys[k]), loc,
+                        mop_preg_def(alocs[k].preg), mop_vreg_use(avregs[k])));
+                }
+                free(arg_tys);
+                free(arg_aligns);
+                free(alocs);
+                free(avregs);
             }
             if (is_ind) {
                 emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(A64_SCRATCH_GP2), mop_vreg_use(fn_ptr_v)));

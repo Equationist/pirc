@@ -237,11 +237,10 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
             if ((cattrs & PIR_FATTR_READONLY) != 0u &&
                 (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
                 cret == PIR_CABI_RET_NONE) {
-                eff |= PIR_EFF_MAY_READ_MEM | PIR_EFF_REAL_CALL;
-                if ((cattrs & PIR_FATTR_NOUNWIND) == 0u &&
-                    (ins->flags & PIR_FLAG_NOUNWIND) == 0u) {
-                    eff |= PIR_EFF_MAY_TRAP;
-                }
+                /* readonly + nounwind still allows deterministic traps (trap/trap_if/div0)
+                 * and non-termination; preserve PIR_EFF_MAY_TRAP so DCE never deletes calls,
+                 * while omitting WRITE_MEM/MEM_BARRIER to enable read-only memory optimizations. */
+                eff |= PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_REAL_CALL;
             } else {
                 eff |= PIR_EFF_MAY_TRAP | PIR_EFF_MAY_READ_MEM | PIR_EFF_MAY_WRITE_MEM |
                        PIR_EFF_MEM_BARRIER | PIR_EFF_REAL_CALL;

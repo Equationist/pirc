@@ -154,7 +154,8 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
         if (vgp > 0u) st->gp_used = (st->gp_used + vgp < 8u) ? (st->gp_used + vgp) : 8u;
         if (vfp > 0u) st->fp_used = (st->fp_used + vfp < 8u) ? (st->fp_used + vfp) : 8u;
     } else if (pd->type.kind == PIR_TYPE_SCALAR &&
-               (pd->type.u.scalar == PIR_SCALAR_F32 || pd->type.u.scalar == PIR_SCALAR_F64)) {
+               (pd->type.u.scalar == PIR_SCALAR_F32 || pd->type.u.scalar == PIR_SCALAR_F64 ||
+                (pd->type.u.scalar == PIR_SCALAR_F16 && pir_target_cabi_f16_in_fp_reg(target)))) {
         out->fp_used = 1u;
         if (st->fp_used < 8u) st->fp_used++;
     } else {

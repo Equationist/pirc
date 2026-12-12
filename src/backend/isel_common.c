@@ -2645,11 +2645,13 @@ void pir_isel_shuffle_mask_u64(PirVecType vt, const uint8_t *lane_mask,
     uint8_t eb    = (uint8_t)(pir_vec_bits(vt) / (8u * lanes));
     uint8_t bytes[16];
     memset(bytes, 0, sizeof(bytes));
-    for (uint8_t l = 0u; l < lanes && (uint32_t)(l * eb) < 16u; ++l) {
-        uint8_t m = lane_mask[l];
-        uint8_t base_byte = (m < lanes) ? (uint8_t)(m * eb) : (uint8_t)(16u + (m - lanes) * eb);
-        for (uint8_t b = 0u; b < eb; ++b) {
-            uint8_t idx = (uint8_t)(l * eb + b);
+    for (uint32_t l = 0u; l < (uint32_t)lanes && l * (uint32_t)eb < 16u; ++l) {
+        uint32_t m = lane_mask[l];
+        uint32_t base_byte = (m < (uint32_t)lanes)
+                             ? (m * (uint32_t)eb)
+                             : (16u + (m - (uint32_t)lanes) * (uint32_t)eb);
+        for (uint32_t b = 0u; b < (uint32_t)eb; ++b) {
+            uint32_t idx = l * (uint32_t)eb + b;
             if (idx < 16u) bytes[idx] = (uint8_t)(base_byte + b);
         }
     }

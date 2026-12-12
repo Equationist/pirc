@@ -127,6 +127,72 @@ run_wasm_suite tests/hir_exec
 run_wasm_suite tests/hir_m4_exec
 run_wasm_suite tests/backend_stress
 
+# Default arithmetic trap checks: flagless div_s/rem_s must trap on INT_MIN / -1
+# for all integer widths (i8, i16, i32, i64), matching PIR's default [trap] semantics.
+echo "[WASM32 gate] Checking default arithmetic traps (div_s/rem_s INT_MIN / -1)..."
+check_wasm_trap() {
+    name="$1"
+    pir_body="$2"
+    src="$TMP_DIR/trap_${name}.pir"
+    wasm="$TMP_DIR/trap_${name}.wasm"
+    printf '%s\n' "$pir_body" > "$src"
+    if ! "$BIN" --target=wasm32-unknown-unknown -O0 --direct-obj -c "$src" -o "$wasm" 2>"$TMP_DIR/trap.err"; then
+        echo "FAIL: WASM32 trap test [$name] compile failed:"
+        cat "$TMP_DIR/trap.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if [ -n "$NODE_BIN" ]; then
+        if ! "$NODE_BIN" tests/wasm_run.mjs --validate-only "$wasm" 2>"$TMP_DIR/trap.err"; then
+            echo "FAIL: WASM32 trap test [$name] invalid wasm"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+        set +e
+        "$NODE_BIN" tests/wasm_run.mjs "$wasm" >"$TMP_DIR/trap.out" 2>"$TMP_DIR/trap.err"
+        trc=$?
+        set -e
+        if [ "$trc" -eq 0 ]; then
+            echo "FAIL: WASM32 trap test [$name] returned 0 instead of trapping!"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+    fi
+    PASS=$((PASS + 1))
+}
+
+check_wasm_trap "div_s_i8" 'export func @main() -> i32 cc "c" {
+.entry:
+    %a = const.i8 -128
+    %b = const.i8 -1
+    %q = div_s.i8 %a, %b
+    %r = sext.i32 %q
+    ret %r
+}'
+check_wasm_trap "div_s_i16" 'export func @main() -> i32 cc "c" {
+.entry:
+    %a = const.i16 -32768
+    %b = const.i16 -1
+    %q = div_s.i16 %a, %b
+    %r = sext.i32 %q
+    ret %r
+}'
+check_wasm_trap "rem_s_i32" 'export func @main() -> i32 cc "c" {
+.entry:
+    %a = const.i32 -2147483648
+    %b = const.i32 -1
+    %r = rem_s.i32 %a, %b
+    ret %r
+}'
+check_wasm_trap "rem_s_i64" 'export func @main() -> i32 cc "c" {
+.entry:
+    %a = const.i64 -9223372036854775808
+    %b = const.i64 -1
+    %r = rem_s.i64 %a, %b
+    %r32 = trunc.i32 %r
+    ret %r32
+}'
+
 # Determinism check: compile twice and verify byte-identical .wat and .wasm
 echo "[WASM32 gate] Checking byte-identical determinism..."
 DET_SRC="tests/hir_exec/15_combined_hir_pipeline.pir"
