@@ -497,12 +497,14 @@ static PirOperand emit_indirect_arg_stage(PirModule *mod, const PirTargetSpec *t
 static void set_sysv_va_indirect_info(const PirTargetSpec *target, PirTypeLayout vly,
                                       PirAbiArgInfo *vinfo) {
     memset(vinfo, 0, sizeof(*vinfo));
+    uint32_t mac_cap = (target->caps.max_simd_bits >= 256u)
+                       ? (uint32_t)(target->caps.max_simd_bits / 8u) : 16u;
     vinfo->kind              = PIR_ABI_INDIRECT;
     vinfo->stack_byval_size  = vly.size;
     vinfo->stack_byval_align = (target->os == PIR_OS_MACOS &&
-                                target->caps.max_simd_bits < 256u &&
-                                vly.align > 16u)
-                               ? 16u : vly.align;
+                                target->caps.max_simd_bits < vly.size * 8u &&
+                                vly.align > mac_cap)
+                               ? mac_cap : vly.align;
 }
 
 static void emit_va_reg_pads(PirOperandVec *new_ops, const PirAbiArgInfo *vinfo, PirType gp_pad) {

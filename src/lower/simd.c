@@ -20,7 +20,7 @@ typedef struct {
 typedef struct {
     PirType    piece_ty;
     uint32_t   count;
-    PirOperand ops[32];      /* Max lanes in any PIR vector is 32 (v32i8) */
+    PirOperand ops[64];      /* Max lanes in any PIR vector is 64 (v64i8) */
 } SimdPieces;
 
 typedef PIR_VEC(PirAliasPair) SimdAliasVec;
@@ -31,6 +31,12 @@ static bool needs_split(PirType t, uint16_t max_bits) {
 
 static PirVecType half_vec_type(PirVecType v) {
     switch (v) {
+        case PIR_VEC_V64I8:  return PIR_VEC_V32I8;
+        case PIR_VEC_V32I16: return PIR_VEC_V16I16;
+        case PIR_VEC_V16I32: return PIR_VEC_V8I32;
+        case PIR_VEC_V8I64:  return PIR_VEC_V4I64;
+        case PIR_VEC_V16F32: return PIR_VEC_V8F32;
+        case PIR_VEC_V8F64:  return PIR_VEC_V4F64;
         case PIR_VEC_V32I8:  return PIR_VEC_V16I8;
         case PIR_VEC_V16I16: return PIR_VEC_V8I16;
         case PIR_VEC_V8I32:  return PIR_VEC_V4I32;
@@ -53,6 +59,18 @@ void pir_vec_split_spec(PirVecType v, uint16_t max_bits, PirType *out_piece_ty, 
     if (max_bits < 64u || (max_bits == 64u && (elem == PIR_SCALAR_I64 || elem == PIR_SCALAR_F64))) {
         *out_piece_ty = pir_type_scalar(elem);
         *out_count    = lanes;
+        return;
+    }
+    if (max_bits == 256u && bits == 512u) {
+        PirVecType half = half_vec_type(v);
+        *out_piece_ty   = pir_type_vec(half != PIR_VEC_NONE ? half : v);
+        *out_count      = 2u;
+        return;
+    }
+    if (max_bits == 128u && bits == 512u) {
+        PirVecType qtr = half_vec_type(half_vec_type(v));
+        *out_piece_ty  = pir_type_vec(qtr != PIR_VEC_NONE ? qtr : v);
+        *out_count     = 4u;
         return;
     }
     if (max_bits == 128u && bits == 256u) {
@@ -280,7 +298,7 @@ static void set_simd_sret_cabi(const PirTargetSpec *target, PirCallingConv cc,
     }
     uint64_t vsz = (orig_ret_ty.kind == PIR_TYPE_VECTOR)
                    ? (uint64_t)(pir_vec_bits(orig_ret_ty.u.vec) / 8u) : 0u;
-    uint32_t val = (vsz > 0u && vsz <= 32u) ? (uint32_t)vsz : 16u;
+    uint32_t val = (vsz > 0u && vsz <= 64u) ? (uint32_t)vsz : 16u;
     pir_abi_set_hidden_sret_cabi(target, vsz, val, cabi_ret);
 }
 
@@ -609,11 +627,11 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                                             rsp->ids[l], rsp->piece_ty, src_op, ln, lc);
                     }
                 } else {
-                    /* Build each vector output piece via extract + insert (handles 2 or 4 pieces). */
+                    /* Build each vector output piece via extract + insert (handles 2, 4, or 8 pieces). */
                     uint32_t piece_lanes = pir_vec_lanes(rsp->piece_ty.u.vec);
                     PirType elem_ty = pir_type_scalar(pir_vec_elem_scalar(copy.ty.u.vec));
-                    PirOperand sources[8];
-                    for (uint32_t p = 0u; p < aps.count && p < 4u; ++p) {
+                    PirOperand sources[16];
+                    for (uint32_t p = 0u; p < aps.count && p < 8u; ++p) {
                         sources[p]             = aps.ops[p];
                         sources[aps.count + p] = bps.ops[p];
                     }
@@ -1005,7 +1023,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
 }
 
 bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
-    if (target->caps.max_simd_bits >= 256u) {
+    if (target->caps.max_simd_bits >= 512u) {
         return true;
     }
     uint16_t max_bits   = target->caps.max_simd_bits;

@@ -26,9 +26,9 @@ typedef struct {
     bool      unaligned;
     bool      single_v128;
     PirType   v128_ty;
-    bool      single_v256;
-    PirType   v256_ty;
-    uint32_t  non_v256_leaves;
+    bool      single_wide_vec;
+    PirType   wide_vec_ty;
+    uint32_t  non_wide_leaves;
 } SysvAggWalk;
 
 static SysvClass merge_cls(SysvClass a, SysvClass b) {
@@ -50,7 +50,7 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             w->unaligned = true;
             return;
         }
-        w->non_v256_leaves++;
+        w->non_wide_leaves++;
         uint64_t eb = base_off / 8u;
         if (ty.u.scalar == PIR_SCALAR_I128) {
             w->cls[0] = merge_cls(w->cls[0], EB_INT);
@@ -80,23 +80,23 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             return;
         }
         uint16_t bits = pir_vec_bits(ty.u.vec);
-        if (bits == 256u) {
+        if (bits == 256u || bits == 512u) {
             if (base_off == 0u) {
-                w->single_v256 = true;
-                w->v256_ty     = ty;
+                w->single_wide_vec = true;
+                w->wide_vec_ty     = ty;
                 w->cls[0] = merge_cls(w->cls[0], EB_SSE);
                 w->cls[1] = merge_cls(w->cls[1], EB_SSEUP);
             } else {
-                w->non_v256_leaves++;
+                w->non_wide_leaves++;
             }
         } else if (bits == 128u && base_off == 0u) {
-            w->non_v256_leaves++;
+            w->non_wide_leaves++;
             w->single_v128 = true;
             w->v128_ty     = ty;
             w->cls[0] = merge_cls(w->cls[0], EB_SSE);
             w->cls[1] = merge_cls(w->cls[1], EB_SSEUP);
         } else {
-            w->non_v256_leaves++;
+            w->non_wide_leaves++;
             uint64_t eb = base_off / 8u;
             if (eb < 2u) {
                 w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
@@ -131,7 +131,7 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         uint64_t stride = (aly.stride > 0u) ? aly.stride : el.size;
         for (uint64_t i = 0u; i < agg->array_len && !w->unaligned; ++i) {
             uint64_t eoff = base_off + i * stride;
-            if (eoff >= 32u) break;
+            if (eoff >= 64u) break;
             walk_sysv(mod, target, agg->elem_type, eoff, w, seen_off);
         }
     } else if (agg->kind == PIR_AGG_UNION) {
@@ -211,13 +211,15 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
         return;
     }
     if (ly.size > 16u) {
-        if (ly.size == 32u && target->caps.max_simd_bits >= 256u) {
+        if ((ly.size == 32u && target->caps.max_simd_bits >= 256u) ||
+            (ly.size == 64u && target->caps.max_simd_bits >= 512u)) {
             SysvAggWalk w2;
             run_walk_sysv(mod, target, agg_ty, &w2);
-            if (!w2.unaligned && w2.single_v256 && w2.non_v256_leaves == 0u) {
+            if (!w2.unaligned && w2.single_wide_vec && w2.non_wide_leaves == 0u &&
+                pir_vec_bits(w2.wide_vec_ty.u.vec) == ly.size * 8u) {
                 out->kind      = PIR_ABI_DIRECT;
                 out->reg_count = 1u;
-                out->regs[0]   = w2.v256_ty;
+                out->regs[0]   = w2.wide_vec_ty;
                 out->fp_used   = 1u;
                 return;
             }
@@ -319,16 +321,19 @@ bool pir_abi_sysv_x64_param(const PirModule *mod, const PirTargetSpec *target,
         }
     } else if (pd->type.kind == PIR_TYPE_VECTOR) {
         uint16_t vbits = pir_vec_bits(pd->type.u.vec);
-        if (vbits > 128u && target->caps.max_simd_bits < 256u) {
-            /* SysV AMD64 without AVX: 256-bit vectors are MEMORY class (inline 32B stack slot).
-             * Apple x86_64 without AVX aligns v256 stack slots to 16B; Linux aligns to 32B. */
+        if (vbits > 128u && target->caps.max_simd_bits < vbits) {
+            /* SysV AMD64 without native width support: wide vectors are MEMORY class (inline stack slot).
+             * Apple x86_64 without AVX caps v256 stack slots at 16B; Linux aligns naturally. */
             PirTypeLayout vly = pir_type_layout(mod, target, pd->type);
+            uint32_t mac_cap = (target->caps.max_simd_bits >= 256u)
+                               ? (uint32_t)(target->caps.max_simd_bits / 8u) : 16u;
             out->kind              = PIR_ABI_INDIRECT;
             out->reg_count         = 0u;
             out->gp_used           = 0u;
             out->fp_used           = 0u;
             out->stack_byval_size  = vly.size;
-            out->stack_byval_align = (target->os == PIR_OS_MACOS && vly.align > 16u) ? 16u : vly.align;
+            out->stack_byval_align = (target->os == PIR_OS_MACOS && vly.align > mac_cap)
+                                     ? mac_cap : vly.align;
             return true;
         }
         uint32_t vgp = 0u, vfp = 0u;

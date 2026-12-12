@@ -587,7 +587,15 @@ typedef enum {
     MARR_16B,
     MARR_8H,
     MARR_4S,
-    MARR_2D
+    MARR_2D,
+    MARR_32B,
+    MARR_16H,
+    MARR_8S,
+    MARR_4D,
+    MARR_64B,
+    MARR_32H,
+    MARR_16S,
+    MARR_8D
 } MVecArr;
 
 typedef enum {
@@ -751,6 +759,7 @@ typedef enum {
     MI_A64_VFADD,       /* fadd vd.arr, vn.arr, vm.arr */
     MI_A64_VFSUB,       /* fsub vd.arr, vn.arr, vm.arr */
     MI_A64_VFMUL,       /* fmul vd.arr, vn.arr, vm.arr */
+    MI_A64_VFMLA,       /* fmla vd.arr, vn.arr, vm.arr (in-place accumulator: vd += vn * vm) */
     MI_A64_VFDIV,       /* fdiv vd.arr, vn.arr, vm.arr */
     MI_A64_VFMIN,       /* fmin vd.arr, vn.arr, vm.arr */
     MI_A64_VFMAX,       /* fmax vd.arr, vn.arr, vm.arr */
@@ -847,6 +856,13 @@ typedef enum {
     MI_X64_BSR,
     MI_X64_BSF,
     MI_X64_BSWAP,
+    /* x86-64 BMI2 (3-operand / flagless) */
+    MI_X64_SHLX,        /* shlx dst, src, cnt (width 4 or 8) */
+    MI_X64_SHRX,        /* shrx dst, src, cnt (width 4 or 8) */
+    MI_X64_SARX,        /* sarx dst, src, cnt (width 4 or 8) */
+    MI_X64_RORX,        /* rorx dst, src, imm8 (width 4 or 8) */
+    MI_X64_MULX,        /* mulx dst_hi, dst_lo, src (implicit use rdx; width 4 or 8) */
+    MI_X64_BZHI,        /* bzhi dst, src, idx (width 4 or 8) */
     MI_X64_CMP_RR,
     MI_X64_CMP_RI,
     MI_X64_CMP_RM,      /* aux_id=0: cmp reg, [base+disp]; aux_id=1: cmp [base+disp], reg */
@@ -909,7 +925,13 @@ typedef enum {
     MI_X64_PSUBQ,
     MI_X64_PMULLW,
     MI_X64_VPMULLD,
+    MI_X64_VPMULLQ,     /* vpmullq zmm, zmm, zmm (AVX-512DQ) */
     MI_X64_VPBROADCAST,
+    MI_X64_VFMADD213,   /* vfmadd213{ss,sd,ps,pd} dst, src1, src2 (width=4/8/16/32/64, aux_width=4/8) */
+    MI_X64_VFMADD213_RM,/* vfmadd213{ss,sd,ps,pd} dst, src1, [base+disp] (or MOP_SLOT pre-frame) */
+    MI_X64_VPSLLV,      /* vpsllv{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
+    MI_X64_VPSRLV,      /* vpsrlv{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
+    MI_X64_VPSRAV,      /* vpsrav{d,q} dst, src, cnt (width=16/32/64, aux_width=4/8) */
     MI_X64_PAND,
     MI_X64_POR,
     MI_X64_PXOR,
@@ -929,18 +951,25 @@ typedef enum {
     MI_X64_PCMPEQB,
     MI_X64_PCMPEQW,
     MI_X64_PCMPEQD,
+    MI_X64_PCMPEQQ,     /* vpcmpeqq ymm, ymm, ymm (AVX2) */
     MI_X64_PCMPGTB,
     MI_X64_PCMPGTW,
     MI_X64_PCMPGTD,
+    MI_X64_PCMPGTQ,     /* vpcmpgtq ymm, ymm, ymm (AVX2) */
     MI_X64_CMPPS,
     MI_X64_CMPPD,
+    MI_X64_VPCMP_MASK,  /* AVX-512 compare to k1 + vpmovm2{b,w,d,q} zmm, k1 (aux_id=kind, aux_width=pred) */
     MI_X64_PSHUFD,
+    MI_X64_VPERM2I128,  /* vperm2i128 ymm, ymm, ymm, imm8 (aux_width=imm8) */
+    MI_X64_VPERMQ,      /* vpermq {ymm,zmm}, {ymm,zmm}, imm8 (aux_width=imm8) */
+    MI_X64_VSHUFI64X2,  /* vshufi64x2 zmm, zmm, zmm, imm8 (aux_width=imm8) */
     MI_X64_PUNPCKLBW,
     MI_X64_PUNPCKLWD,
     MI_X64_PUNPCKLDQ,
     MI_X64_PUNPCKLQDQ,
     MI_X64_CVTDQ2PS,
     MI_X64_CVTTPS2DQ,
+    MI_X64_VZEROUPPER,  /* vzeroupper (clears upper YMM/ZMM bits before SSE/ABI transitions) */
 
     /* x86-64 Control Flow */
     MI_X64_JMP,
@@ -1274,8 +1303,9 @@ typedef enum {
     MI_VEC_SELECT,          /* dst_v, mask_v, tv_v, fv_v (arr; bit/lane select, mask is all-1s/0s) */
     MI_VEC_FADD,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
     MI_VEC_FSUB,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
-    MI_VEC_FMUL,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
-    MI_VEC_FDIV,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D) */
+    MI_VEC_FMUL,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D|8S|4D|16S|8D) */
+    MI_VEC_FMA,             /* dst_v (defuse acc), a_v, b_v (dst = a * b + dst) */
+    MI_VEC_FDIV,            /* dst_v, lhs_v, rhs_v (arr = 2S|4S|2D|8S|4D|16S|8D) */
     MI_VEC_FNEG,            /* dst_v, src_v (arr = 2S|4S|2D) */
     MI_VEC_FABS,            /* dst_v, src_v (arr = 2S|4S|2D) */
     MI_VEC_FSQRT,           /* dst_v, src_v (arr = 2S|4S|2D) */
@@ -1380,6 +1410,11 @@ typedef struct {
     uint32_t   default_blk;
 } MJTable;
 
+typedef struct {
+    uint8_t    bytes[64];
+    uint8_t    nbytes;       /* 32 or 64 byte shuffle index table */
+} MVecShufMask;
+
 typedef PIR_VEC(MInst) MInstVec;
 
 typedef struct {
@@ -1401,11 +1436,14 @@ typedef struct {
     PIR_VEC(MStackSlot)   slots;
     PIR_VEC(MPCopyBundle) pcopies;
     PIR_VEC(MJTable)      jtables;
+    PIR_VEC(MVecShufMask) vec_shuf_masks;
 
     /* Frame & ABI metadata */
     bool                  has_calls;
     bool                  has_alloca_dyn;
     bool                  has_vec;
+    bool                  x64_uses_wide_vec;    /* Function emits 256-bit YMM or 512-bit ZMM ops */
+    bool                  x64_ret_wide_vec;     /* Function returns a 256/512-bit vector in YMM0/ZMM0 */
     bool                  is_variadic;
     uint32_t              va_fixed_gp;
     uint32_t              va_fixed_fp;
@@ -1439,6 +1477,7 @@ uint32_t mfunc_add_slot(MFunc *mf, uint64_t size, uint32_t align, bool is_spill)
 uint32_t mfunc_add_pcopy(MFunc *mf, const MPCopyEntry *entries, uint32_t count);
 uint32_t mfunc_add_jtable(MFunc *mf, int64_t min_val, uint32_t num_entries,
                           const uint32_t *targets, uint32_t default_blk);
+uint32_t mfunc_add_vec_shuf_mask(MFunc *mf, const uint8_t *bytes, uint8_t nbytes);
 void     mfunc_add_edge(MFunc *mf, uint32_t from_blk, uint32_t to_blk);
 void     mblock_push(MBlock *blk, MInst inst);
 

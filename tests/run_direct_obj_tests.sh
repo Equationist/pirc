@@ -183,30 +183,32 @@ if [ "$HAVE_X64" -eq 1 ]; then
     run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/hir_m4_exec" 1
     run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/backend_stress" 0
 
-    # Also test AVX2 direct VEX encoding on x86-64
-    echo "[direct-obj] $X64_TRIPLE --caps=avx2 VEX encoding check..."
-    for f in tests/hir_exec/10_simd_v256_f32.pir tests/hir_exec/11_simd_v256_i32_v128_mix.pir tests/hir_exec/32_v1_m7_avx2_v256_exec.pir tests/backend_stress/22_r10_x64_v256_and_agg.pir; do
+    # Also test AVX2 / x86-64-v3 (AVX2+FMA+BMI2) / AVX-512 direct VEX & EVEX encoding on x86-64
+    echo "[direct-obj] $X64_TRIPLE --caps=avx2 / x86-64-v3 / avx512 VEX+EVEX encoding check..."
+    for f in tests/hir_exec/10_simd_v256_f32.pir tests/hir_exec/11_simd_v256_i32_v128_mix.pir tests/hir_exec/32_v1_m7_avx2_v256_exec.pir tests/backend_stress/22_r10_x64_v256_and_agg.pir tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir; do
         [ -f "$f" ] || continue
         base="$(basename "$f" .pir)"
-        for opt in -O0 -O2; do
-            obj="$TMP_DIR/avx2_${base}_${opt#-}.o"
-            if "$BIN" --target="$X64_TRIPLE" --caps=avx2 "$opt" --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
-                if [ -n "$OBJDUMP" ]; then
-                    if "$OBJDUMP" -d "$obj" 2>"$TMP_DIR/od.err" | grep -q '<unknown>'; then
-                        echo "FAIL [x86_64 AVX2 $opt] <unknown> instruction in $f"
-                        "$OBJDUMP" -d "$obj" | grep -C 2 '<unknown>'
-                        FAIL=$((FAIL + 1))
+        for cap in avx2 x86-64-v3 avx512; do
+            for opt in -O0 -O2; do
+                obj="$TMP_DIR/${cap}_${base}_${opt#-}.o"
+                if "$BIN" --target="$X64_TRIPLE" --caps="$cap" "$opt" --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
+                    if [ -n "$OBJDUMP" ]; then
+                        if "$OBJDUMP" -d "$obj" 2>"$TMP_DIR/od.err" | grep -qiE '<unknown>|\(bad\)'; then
+                            echo "FAIL [x86_64 $cap $opt] <unknown>/(bad) instruction in $f"
+                            "$OBJDUMP" -d "$obj" | grep -iE -C 2 '<unknown>|\(bad\)'
+                            FAIL=$((FAIL + 1))
+                        else
+                            PASS=$((PASS + 1))
+                        fi
                     else
                         PASS=$((PASS + 1))
                     fi
                 else
-                    PASS=$((PASS + 1))
+                    echo "FAIL [x86_64 $cap $opt] direct -c failed on $f:"
+                    cat "$TMP_DIR/cg.err"
+                    FAIL=$((FAIL + 1))
                 fi
-            else
-                echo "FAIL [x86_64 AVX2 $opt] direct -c failed on $f:"
-                cat "$TMP_DIR/cg.err"
-                FAIL=$((FAIL + 1))
-            fi
+            done
         done
     done
 fi

@@ -16,11 +16,11 @@
 
 static inline uint32_t mips64_msa_arr_df(MVecArr arr) {
     switch (arr) {
-        case MARR_8B:  case MARR_16B: return 0u;
-        case MARR_4H:  case MARR_8H:  return 1u;
-        case MARR_2S:  case MARR_4S:  return 2u;
-        case MARR_2D:                 return 3u;
-        case MARR_NONE:               return 2u;
+        case MARR_8B:  case MARR_16B: case MARR_32B: case MARR_64B: return 0u;
+        case MARR_4H:  case MARR_8H:  case MARR_16H: case MARR_32H: return 1u;
+        case MARR_2S:  case MARR_4S:  case MARR_8S:  case MARR_16S: return 2u;
+        case MARR_2D:  case MARR_4D:  case MARR_8D:                 return 3u;
+        case MARR_NONE:                                             return 2u;
     }
     return 2u;
 }

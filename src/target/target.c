@@ -282,7 +282,8 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                                    out->arch == PIR_ARCH_M68K  ||
                                    out->arch == PIR_ARCH_THUMB2 || out->arch == PIR_ARCH_ARM32 ||
                                    out->arch == PIR_ARCH_WASM32);
-    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64);
+    out->caps.has_hw_fma        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_RV64);
+    out->caps.has_hw_vec_fma    = (out->arch == PIR_ARCH_ARM64 && out->caps.max_simd_bits > 0u);
     out->caps.has_hw_round_fp   = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_fmin_fmax  = (out->arch == PIR_ARCH_ARM64);
     out->caps.has_hw_rot        = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
@@ -569,6 +570,9 @@ void pir_target_print_info(const PirTargetSpec *spec, FILE *out) {
     fprintf(out, "max_simd_bits=%u\n", (unsigned)spec->caps.max_simd_bits);
     fprintf(out, "has_hw_fp=%u\n", spec->caps.has_hw_fp ? 1u : 0u);
     fprintf(out, "has_hw_div=%u\n", spec->caps.has_hw_div ? 1u : 0u);
+    fprintf(out, "has_hw_fma=%u\n", spec->caps.has_hw_fma ? 1u : 0u);
+    fprintf(out, "has_hw_vec_fma=%u\n", spec->caps.has_hw_vec_fma ? 1u : 0u);
+    fprintf(out, "has_bmi2=%u\n", spec->caps.has_bmi2 ? 1u : 0u);
     fprintf(out, "rt_pal=%s\n", rt_pal);
     fprintf(out, "rt_arch=%s\n", (d && d->rt_arch) ? d->rt_arch : "");
 }
@@ -618,53 +622,132 @@ bool pir_target_from_triple(const char *triple, PirTargetSpec *out) {
     return true;
 }
 
-bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
-    if (!spec || !profile) {
-        return false;
-    }
-    if (strcmp(profile, "default") == 0) {
+static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, size_t len) {
+    if (len == 0u) return false;
+#define CAP_EQ(lit) (len == sizeof(lit) - 1u && memcmp(tok, (lit), sizeof(lit) - 1u) == 0)
+    if (CAP_EQ("default")) {
         return true;
     }
-    if (strcmp(profile, "scalar") == 0) {
+    if (CAP_EQ("scalar")) {
         spec->caps.max_simd_bits = 0u;
+        spec->caps.has_hw_vec_fma = false;
         return true;
     }
-    if (strcmp(profile, "avx2") == 0) {
-        if (spec->arch == PIR_ARCH_X86_64 && spec->caps.max_simd_bits > 0u) {
+    if (CAP_EQ("avx2")) {
+        if (spec->arch == PIR_ARCH_X86_64 && spec->caps.max_simd_bits > 0u &&
+            spec->caps.max_simd_bits < 256u) {
             spec->caps.max_simd_bits = 256u;
         }
         return true;
     }
-    if (strcmp(profile, "rvv") == 0) {
-        if (spec->arch == PIR_ARCH_RV64) spec->caps.max_simd_bits = 128u;
+    if (CAP_EQ("avx512") || CAP_EQ("x86-64-v4")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            if (spec->caps.max_simd_bits > 0u) {
+                spec->caps.max_simd_bits = 512u;
+                spec->caps.has_hw_vec_fma = true;
+            }
+            spec->caps.has_hw_fma = true;
+            spec->caps.has_bmi2   = true;
+        }
         return true;
     }
-    if (strcmp(profile, "msa") == 0) {
+    if (CAP_EQ("x86-64-v3")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            if (spec->caps.max_simd_bits > 0u && spec->caps.max_simd_bits < 256u) {
+                spec->caps.max_simd_bits = 256u;
+            }
+            if (spec->caps.max_simd_bits > 0u) {
+                spec->caps.has_hw_vec_fma = true;
+            }
+            spec->caps.has_hw_fma = true;
+            spec->caps.has_bmi2   = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("fma")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_hw_fma = true;
+            if (spec->caps.max_simd_bits > 0u) {
+                spec->caps.has_hw_vec_fma = true;
+            }
+        }
+        return true;
+    }
+    if (CAP_EQ("bmi2")) {
+        if (spec->arch == PIR_ARCH_X86_64) {
+            spec->caps.has_bmi2 = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("rvv")) {
+        if (spec->arch == PIR_ARCH_RV64) {
+            if (spec->caps.max_simd_bits < 128u) spec->caps.max_simd_bits = 128u;
+            spec->caps.has_hw_vec_fma = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("rvv256")) {
+        if (spec->arch == PIR_ARCH_RV64) {
+            if (spec->caps.max_simd_bits < 256u) spec->caps.max_simd_bits = 256u;
+            spec->caps.has_hw_vec_fma = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("rvv512")) {
+        if (spec->arch == PIR_ARCH_RV64) {
+            spec->caps.max_simd_bits = 512u;
+            spec->caps.has_hw_vec_fma = true;
+        }
+        return true;
+    }
+    if (CAP_EQ("msa")) {
         if (spec->arch == PIR_ARCH_MIPS64) spec->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(profile, "vsx") == 0) {
+    if (CAP_EQ("vsx")) {
         if (spec->arch == PIR_ARCH_PPC64) spec->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(profile, "vx") == 0) {
+    if (CAP_EQ("vx")) {
         if (spec->arch == PIR_ARCH_S390X) spec->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(profile, "lsx") == 0) {
+    if (CAP_EQ("lsx")) {
         if (spec->arch == PIR_ARCH_LOONGARCH64) spec->caps.max_simd_bits = 128u;
         return true;
     }
-    if (strcmp(profile, "minimal") == 0) {
-        spec->caps.max_simd_bits = 0u;
-        spec->caps.has_mul_wide  = false;
-        spec->caps.has_add_carry = false;
-        spec->caps.has_ovf_ops   = false;
-        spec->caps.has_bitops    = false;
-        spec->caps.has_switch    = false;
+    if (CAP_EQ("minimal")) {
+        spec->caps.max_simd_bits  = 0u;
+        spec->caps.has_hw_vec_fma = false;
+        spec->caps.has_hw_fma     = false;
+        spec->caps.has_bmi2       = false;
+        spec->caps.has_mul_wide   = false;
+        spec->caps.has_add_carry  = false;
+        spec->caps.has_ovf_ops    = false;
+        spec->caps.has_bitops     = false;
+        spec->caps.has_switch     = false;
         return true;
     }
+#undef CAP_EQ
     return false;
+}
+
+bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
+    if (!spec || !profile || !profile[0]) {
+        return false;
+    }
+    const char *p = profile;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (!pir_target_apply_single_cap(spec, p, len)) {
+            return false;
+        }
+        if (!comma) break;
+        p = comma + 1;
+        if (!*p) return false; /* trailing comma */
+    }
+    return true;
 }
 
 const char *pir_target_elf_builtin_section_dir(const char *name) {
@@ -1062,6 +1145,10 @@ bool pir_abi_ret_uses_hidden_sret(const PirTargetSpec *target, PirType ret_type)
     if (ret_type.kind == PIR_TYPE_VECTOR) {
         uint16_t vbits = pir_vec_bits(ret_type.u.vec);
         uint16_t mbits = target->caps.max_simd_bits;
+        if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
+             target->arch == PIR_ARCH_MIPS64) && vbits > 128u) {
+            return true; /* LP64D / N64 C ABI returns vectors > 16B via hidden sret */
+        }
         if (vbits <= mbits) return false;
         if (target->arch == PIR_ARCH_ARM64) return false; /* ARM64 sret uses x8, not x0..x7 */
         if (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS &&
@@ -1493,9 +1580,11 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
             out->mem_align = (out->abi.stack_byval_align > 8u) ? out->abi.stack_byval_align : 8u;
         } else if (out->align > 8u) {
             uint64_t mal = (is_buf && out->align < 16u) ? 16u : out->align;
-            if (target->os == PIR_OS_MACOS && target->caps.max_simd_bits < 256u &&
-                !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR && out->size > 16u && mal > 16u) {
-                mal = 16u;
+            uint32_t mac_cap = (target->caps.max_simd_bits >= 256u)
+                               ? (uint32_t)(target->caps.max_simd_bits / 8u) : 16u;
+            if (target->os == PIR_OS_MACOS && target->caps.max_simd_bits < out->size * 8u &&
+                !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR && out->size > 16u && mal > mac_cap) {
+                mal = mac_cap;
             }
             out->mem_align = mal;
         }

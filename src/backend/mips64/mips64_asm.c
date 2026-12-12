@@ -72,17 +72,17 @@ static char msa_df_ch(uint32_t df) {
 
 static void emit_msa_be_swap(FILE *out, MVecArr arr, const char *wd, const char *ws) {
     switch (arr) {
-        case MARR_2S: case MARR_4S:
+        case MARR_2S: case MARR_4S: case MARR_8S: case MARR_16S:
             fprintf(out, "\tshf.w %s, %s, 0xb1\n", wd, ws);
             break;
-        case MARR_4H: case MARR_8H:
+        case MARR_4H: case MARR_8H: case MARR_16H: case MARR_32H:
             fprintf(out, "\tshf.h %s, %s, 0x1b\n", wd, ws);
             break;
-        case MARR_8B: case MARR_16B:
+        case MARR_8B: case MARR_16B: case MARR_32B: case MARR_64B:
             fprintf(out, "\tshf.b %s, %s, 0x1b\n", wd, ws);
             fprintf(out, "\tshf.w %s, %s, 0xb1\n", wd, wd);
             break;
-        case MARR_2D: case MARR_NONE:
+        case MARR_2D: case MARR_4D: case MARR_8D: case MARR_NONE:
             if (strcmp(wd, ws) != 0) fprintf(out, "\tmove.v %s, %s\n", wd, ws);
             break;
     }

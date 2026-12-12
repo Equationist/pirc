@@ -2795,6 +2795,55 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
             }
 
+            if (mf->target && mf->target->arch == PIR_ARCH_X86_64 &&
+                ins.op == MI_X64_VFMADD213 && ins.op_count == 3u &&
+                ins.ops[0].kind == MOP_VREG && ins.ops[1].kind == MOP_VREG &&
+                ins.ops[2].kind == MOP_VREG) {
+                MVReg v0 = ins.ops[0].u.vreg, v1 = ins.ops[1].u.vreg, v2 = ins.ops[2].u.vreg;
+                if (v0 != v1 && v0 != v2 && v1 != v2 &&
+                    mf->vregs.data[v0].assigned_preg == MREG_NONE &&
+                    mf->vregs.data[v1].assigned_preg == MREG_NONE &&
+                    mf->vregs.data[v2].assigned_preg == MREG_NONE) {
+                    /* All 3 distinct FP operands are spilled: use VFMADD213_RM with slot(v2)
+                     * so only the 2 reserved x64 FP scratches (xmm14, xmm15) are needed! */
+                    MPReg f0 = FP_SCRATCH[0];
+                    MPReg f1 = FP_SCRATCH[1];
+                    if (is_callee_saved_fp(desc, f0)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, f0));
+                    if (is_callee_saved_fp(desc, f1)) mf->used_callee_fp_mask |= (1u << callee_fp_bit_num(mf, f1));
+                    uint32_t c_slot = (uint32_t)mf->vregs.data[v2].spill_slot;
+                    if (remat_ok[v2]) {
+                        if (t2_tmp_slot == UINT32_MAX) {
+                            t2_tmp_slot = mfunc_add_slot(mf, 8u, 8u, true);
+                        }
+                        c_slot = t2_tmp_slot;
+                        MInst rm2 = remat_inst[v2];
+                        rm2.loc_idx = ins.loc_idx;
+                        rm2.ops[0]  = mop_preg_def(f1);
+                        PIR_VEC_PUSH(&out, rm2);
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v2].byte_size,
+                            ins.loc_idx, mop_preg_use(f1), mop_slot(c_slot)));
+                    }
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v0].byte_size,
+                        ins.loc_idx, mop_preg_def(f0), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
+                    if (remat_ok[v1]) {
+                        MInst rm1 = remat_inst[v1];
+                        rm1.loc_idx = ins.loc_idx;
+                        rm1.ops[0]  = mop_preg_def(f1);
+                        PIR_VEC_PUSH(&out, rm1);
+                    } else {
+                        PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, mf->vregs.data[v1].byte_size,
+                            ins.loc_idx, mop_preg_def(f1), mop_slot((uint32_t)mf->vregs.data[v1].spill_slot)));
+                    }
+                    MInst fma_m = minst_make_4(MI_X64_VFMADD213_RM, ins.width, ins.loc_idx,
+                        mop_preg_defuse(f0), mop_preg_use(f1), mop_slot(c_slot), mop_imm(0));
+                    fma_m.aux_width = ins.aux_width;
+                    PIR_VEC_PUSH(&out, fma_m);
+                    PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, mf->vregs.data[v0].byte_size,
+                        ins.loc_idx, mop_preg_use(f0), mop_slot((uint32_t)mf->vregs.data[v0].spill_slot)));
+                    continue;
+                }
+            }
+
             if (t2_try_lower_2scratch(mf, desc, remat_ok, remat_inst, &ins, &out, &t2_tmp_slot)) {
                 continue;
             }

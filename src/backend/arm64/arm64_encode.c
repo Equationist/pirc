@@ -346,27 +346,32 @@ static void neon_arr_bits(MVecArr a, uint32_t *out_q, uint32_t *out_size) {
         case MARR_2S:  *out_q = 0u; *out_size = 2u; return;
         case MARR_4S:  *out_q = 1u; *out_size = 2u; return;
         case MARR_2D:  *out_q = 1u; *out_size = 3u; return;
-        case MARR_NONE:*out_q = 1u; *out_size = 0u; return;
+        case MARR_NONE:
+        case MARR_32B: case MARR_16H: case MARR_8S:  case MARR_4D:
+        case MARR_64B: case MARR_32H: case MARR_16S: case MARR_8D:
+            *out_q = 1u; *out_size = 0u; return;
     }
     *out_q = 1u; *out_size = 0u;
 }
 
 static uint32_t neon_imm5(MVecArr a, uint32_t lane) {
     switch (a) {
-        case MARR_8B: case MARR_16B: case MARR_NONE: return ((lane & 15u) << 1u) | 1u;
-        case MARR_4H: case MARR_8H:                  return ((lane & 7u)  << 2u) | 2u;
-        case MARR_2S: case MARR_4S:                  return ((lane & 3u)  << 3u) | 4u;
-        case MARR_2D:                                return ((lane & 1u)  << 4u) | 8u;
+        case MARR_8B: case MARR_16B: case MARR_32B: case MARR_64B:
+        case MARR_NONE: return ((lane & 15u) << 1u) | 1u;
+        case MARR_4H: case MARR_8H:  case MARR_16H: case MARR_32H: return ((lane & 7u)  << 2u) | 2u;
+        case MARR_2S: case MARR_4S:  case MARR_8S:  case MARR_16S: return ((lane & 3u)  << 3u) | 4u;
+        case MARR_2D: case MARR_4D:  case MARR_8D:                 return ((lane & 1u)  << 4u) | 8u;
     }
     return 1u;
 }
 
 static uint32_t neon_imm4_lane(MVecArr a, uint32_t lane) {
     switch (a) {
-        case MARR_8B: case MARR_16B: case MARR_NONE: return lane & 15u;
-        case MARR_4H: case MARR_8H:                  return (lane & 7u) << 1u;
-        case MARR_2S: case MARR_4S:                  return (lane & 3u) << 2u;
-        case MARR_2D:                                return (lane & 1u) << 3u;
+        case MARR_8B: case MARR_16B: case MARR_32B: case MARR_64B:
+        case MARR_NONE: return lane & 15u;
+        case MARR_4H: case MARR_8H:  case MARR_16H: case MARR_32H: return (lane & 7u) << 1u;
+        case MARR_2S: case MARR_4S:  case MARR_8S:  case MARR_16S: return (lane & 3u) << 2u;
+        case MARR_2D: case MARR_4D:  case MARR_8D:                 return (lane & 1u) << 3u;
     }
     return 0u;
 }
@@ -1039,7 +1044,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFDIV:
+        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
         case MI_A64_VFMIN: case MI_A64_VFMAX:
         case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE: {
             uint32_t q = 0u, sz = 0u;
@@ -1048,6 +1053,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t base = (ins->op == MI_A64_VFADD)  ? 0x0E20D400u
                           : (ins->op == MI_A64_VFSUB)  ? 0x0EA0D400u
                           : (ins->op == MI_A64_VFMUL)  ? 0x2E20DC00u
+                          : (ins->op == MI_A64_VFMLA)  ? 0x0E20CC00u
                           : (ins->op == MI_A64_VFDIV)  ? 0x2E20FC00u
                           : (ins->op == MI_A64_VFMAX)  ? 0x0E20F400u
                           : (ins->op == MI_A64_VFMIN)  ? 0x0EA0F400u

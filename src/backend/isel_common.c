@@ -2697,20 +2697,26 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
     }
 
     h->mf->has_vec = true;
+    uint8_t vbytes = dst_is_vec
+                     ? pir_isel_vec_arr_mem_bytes(pir_isel_vec_to_arr(inst->ty.u.vec))
+                     : (op0_is_vec ? pir_isel_vec_arr_mem_bytes(pir_isel_vec_to_arr(inst->operands[0].type.u.vec)) : 16u);
+    uint8_t vreg_w = (vbytes <= 16u) ? 16u : vbytes;
+    MVecArr byte_arr = (vreg_w == 64u) ? MARR_64B : (vreg_w == 32u) ? MARR_32B : MARR_16B;
 
     switch ((unsigned)inst->op) {
         case PIR_OP_CONST: {
             if (!dst_is_vec) return false;
+            PirVecType vt = inst->ty.u.vec;
+            MVecArr arr = pir_isel_vec_to_arr(vt);
             if (inst->operand_count >= 1u) {
                 const PirOperand *op = &inst->operands[0];
-                PirVecType vt = inst->ty.u.vec;
                 PirScalarType el = pir_vec_elem_scalar(vt);
                 if (op->kind == PIR_OPER_IMM_INT && pir_isel_eval_imm_u64(op) != 0u) {
                     PirOperand sop = *op;
                     sop.type = pir_type_scalar(el);
                     MVReg s = h->mat_op(h->ctx, &sop, loc);
-                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
-                    sp.arr = pir_isel_vec_to_arr(vt);
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+                    sp.arr = arr;
                     sp.aux_id = 0u;
                     vec_emit(h, sp);
                     return true;
@@ -2719,15 +2725,31 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                     PirOperand sop = *op;
                     sop.type = pir_type_scalar(el);
                     MVReg s = h->mat_op(h->ctx, &sop, loc);
-                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
-                    sp.arr = pir_isel_vec_to_arr(vt);
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+                    sp.arr = arr;
                     sp.aux_id = 1u;
                     vec_emit(h, sp);
                     return true;
                 }
             }
             /* Vector undef / all-zero const (+0.0 / 0) */
-            vec_emit(h, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(dst0)));
+            MInst z = minst_make_1(MI_VEC_ZERO, vreg_w, loc, mop_vreg_def(dst0));
+            z.arr = arr;
+            vec_emit(h, z);
+            return true;
+        }
+
+        case PIR_OP_FMA: {
+            if (!dst_is_vec) return false;
+            MVecArr arr = pir_isel_vec_to_arr(inst->ty.u.vec);
+            MVReg a  = h->mat_op(h->ctx, &inst->operands[0], loc);
+            MVReg b  = h->mat_op(h->ctx, &inst->operands[1], loc);
+            MVReg cv = h->mat_op(h->ctx, &inst->operands[2], loc);
+            vec_emit(h, minst_make_2(MI_COPY, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(cv)));
+            MInst mi = minst_make_3(MI_VEC_FMA, vreg_w, loc,
+                                    mop_vreg_defuse(dst0), mop_vreg_use(a), mop_vreg_use(b));
+            mi.arr = arr;
+            vec_emit(h, mi);
             return true;
         }
 
@@ -2765,7 +2787,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                 case PIR_OP_FDIV: mop = MI_VEC_FDIV; break;
                 default: break;
             }
-            MInst mi = minst_make_3(mop, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b));
+            MInst mi = minst_make_3(mop, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b));
             mi.arr = arr;
             vec_emit(h, mi);
             return true;
@@ -2782,7 +2804,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                         : (inst->op == PIR_OP_FNEG)  ? MI_VEC_FNEG
                         : (inst->op == PIR_OP_FABS)  ? MI_VEC_FABS
                         :                              MI_VEC_FSQRT;
-            MInst mi = minst_make_2(mop, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+            MInst mi = minst_make_2(mop, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(s));
             mi.arr = arr;
             vec_emit(h, mi);
             return true;
@@ -2805,17 +2827,17 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                 MVReg la = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
                 MVReg lb = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
                 MVReg lr = mfunc_new_vreg(h->mf, MREG_CLASS_GP, ew);
-                MInst ea = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(la), mop_vreg_use(va), mop_imm((int64_t)l));
+                MInst ea = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(la), mop_vreg_use(va), mop_imm((int64_t)l));
                 ea.arr = arr; ea.is_signed = is_s; vec_emit(h, ea);
-                MInst eb = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(lb), mop_vreg_use(vb), mop_imm((int64_t)l));
+                MInst eb = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(lb), mop_vreg_use(vb), mop_imm((int64_t)l));
                 eb.arr = arr; eb.is_signed = is_s; vec_emit(h, eb);
                 h->emit_scalar_div_rem(h->ctx, inst->op, el_ty, inst->flags, la, lb, lr, loc);
-                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
                 if (l == 0u) {
-                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(lr));
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(lr));
                     sp.arr = arr; vec_emit(h, sp);
                 } else {
-                    MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                    MInst ii = minst_make_4(MI_VEC_INSERT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
                                             mop_vreg_use(lr), mop_imm((int64_t)l));
                     ii.arr = arr; vec_emit(h, ii);
                 }
@@ -2834,7 +2856,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
             MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
             MCond cc = pir_isel_icmp_to_mcond(inst->op);
-            MInst mi = minst_make_4(MI_VEC_CMP, 16u, loc, mop_vreg_def(dst0),
+            MInst mi = minst_make_4(MI_VEC_CMP, vreg_w, loc, mop_vreg_def(dst0),
                                     mop_vreg_use(a), mop_vreg_use(b), mop_cond(cc));
             mi.arr = arr;
             vec_emit(h, mi);
@@ -2853,7 +2875,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
             uint32_t unord = 0u;
             MCond cc = pir_isel_fcmp_to_mcond(inst->op, &unord);
-            MInst mi = minst_make_4(MI_VEC_FCMP, 16u, loc, mop_vreg_def(dst0),
+            MInst mi = minst_make_4(MI_VEC_FCMP, vreg_w, loc, mop_vreg_def(dst0),
                                     mop_vreg_use(a), mop_vreg_use(b), mop_cond(cc));
             mi.arr = arr;
             mi.aux_id = unord;
@@ -2870,28 +2892,33 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVReg mask = cond;
             if (inst->operands[0].type.kind != PIR_TYPE_VECTOR) {
                 /* Scalar i8 condition selecting between two vectors: splat low byte
-                 * across all 16 byte lanes and compare NE 0 to form an all-1s/0s mask. */
-                MVReg sv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
-                MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(sv), mop_vreg_use(cond));
-                sp.arr = MARR_16B;
+                 * across all byte lanes and compare NE 0 to form an all-1s/0s mask. */
+                MVReg sv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
+                MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(sv), mop_vreg_use(cond));
+                sp.arr = byte_arr;
                 vec_emit(h, sp);
-                MVReg zv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
-                vec_emit(h, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(zv)));
-                mask = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
-                MInst cm = minst_make_4(MI_VEC_CMP, 16u, loc, mop_vreg_def(mask),
+                MVReg zv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
+                MInst zi = minst_make_1(MI_VEC_ZERO, vreg_w, loc, mop_vreg_def(zv));
+                zi.arr = byte_arr;
+                vec_emit(h, zi);
+                mask = mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
+                MInst cm = minst_make_4(MI_VEC_CMP, vreg_w, loc, mop_vreg_def(mask),
                                         mop_vreg_use(sv), mop_vreg_use(zv), mop_cond(MCOND_NE));
-                cm.arr = MARR_16B;
+                cm.arr = byte_arr;
                 vec_emit(h, cm);
             } else if (!vec_op_is_cmp_mask(h->fn, &inst->operands[0])) {
-                MVReg zv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
-                vec_emit(h, minst_make_1(MI_VEC_ZERO, 16u, loc, mop_vreg_def(zv)));
-                mask = mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
-                MInst cm = minst_make_4(MI_VEC_CMP, 16u, loc, mop_vreg_def(mask),
+                MVecArr carr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+                MVReg zv = mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
+                MInst zi = minst_make_1(MI_VEC_ZERO, vreg_w, loc, mop_vreg_def(zv));
+                zi.arr = carr;
+                vec_emit(h, zi);
+                mask = mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
+                MInst cm = minst_make_4(MI_VEC_CMP, vreg_w, loc, mop_vreg_def(mask),
                                         mop_vreg_use(cond), mop_vreg_use(zv), mop_cond(MCOND_NE));
-                cm.arr = pir_isel_vec_to_arr(inst->operands[0].type.u.vec);
+                cm.arr = carr;
                 vec_emit(h, cm);
             }
-            MInst sel = minst_make_4(MI_VEC_SELECT, 16u, loc, mop_vreg_def(dst0),
+            MInst sel = minst_make_4(MI_VEC_SELECT, vreg_w, loc, mop_vreg_def(dst0),
                                      mop_vreg_use(mask), mop_vreg_use(tv), mop_vreg_use(fv));
             sel.arr = arr;
             vec_emit(h, sel);
@@ -2922,7 +2949,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                    : (sb == 64u && db == 32u) ? PIR_VCVT_TRUNC_D2W : PIR_VCVT_NONE;
             }
             if (ck != PIR_VCVT_NONE) {
-                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                MInst cv = minst_make_2(MI_VEC_CVT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src));
                 cv.arr = pir_isel_vec_to_arr(dvt);
                 cv.aux_id = (uint32_t)ck;
                 vec_emit(h, cv);
@@ -2935,14 +2962,14 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVReg acc = MVREG_NONE;
             for (uint32_t l = 0u; l < lanes; ++l) {
                 MVReg g = mfunc_new_vreg(h->mf, MREG_CLASS_GP, 8u);
-                MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(g), mop_vreg_use(src), mop_imm((int64_t)l));
+                MInst ex = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(g), mop_vreg_use(src), mop_imm((int64_t)l));
                 ex.arr = sarr; ex.is_signed = (inst->op == PIR_OP_SEXT); vec_emit(h, ex);
-                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
                 if (l == 0u) {
-                    MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(g));
+                    MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(g));
                     sp.arr = darr; vec_emit(h, sp);
                 } else {
-                    MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                    MInst ii = minst_make_4(MI_VEC_INSERT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
                                             mop_vreg_use(g), mop_imm((int64_t)l));
                     ii.arr = darr; vec_emit(h, ii);
                 }
@@ -2955,7 +2982,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
         case PIR_OP_FPTRUNC: {
             if (!dst_is_vec) return false;
             MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
-            MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+            MInst cv = minst_make_2(MI_VEC_CVT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src));
             cv.arr = pir_isel_vec_to_arr(inst->ty.u.vec);
             cv.aux_id = (uint32_t)((inst->op == PIR_OP_FPEXT) ? PIR_VCVT_FPEXT_S2D : PIR_VCVT_FPTRUNC_D2S);
             vec_emit(h, cv);
@@ -2972,7 +2999,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             uint32_t db = pir_scalar_bits(pir_vec_elem_scalar(dvt), 8u);
             MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
             if (sb == db && (sb == 32u || sb == 64u)) {
-                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                MInst cv = minst_make_2(MI_VEC_CVT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src));
                 cv.arr = pir_isel_vec_to_arr(dvt);
                 cv.aux_id = (uint32_t)(sb == 32u ? (is_s ? PIR_VCVT_SITOFP_W2S : PIR_VCVT_UITOFP_W2S)
                                                  : (is_s ? PIR_VCVT_SITOFP_D2D : PIR_VCVT_UITOFP_D2D));
@@ -2991,15 +3018,15 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                 for (uint32_t l = 0u; l < lanes; ++l) {
                     MVReg ls = mfunc_new_vreg(h->mf, MREG_CLASS_GP, sw);
                     MVReg ld = mfunc_new_vreg(h->mf, MREG_CLASS_FP, dw);
-                    MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
+                    MInst ex = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
                     ex.arr = sarr; ex.is_signed = is_s; vec_emit(h, ex);
                     h->emit_scalar_itofp(h->ctx, is_s, sel_ty, del_ty, ls, ld, loc);
-                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
                     if (l == 0u) {
-                        MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
+                        MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
                         sp.arr = darr; sp.aux_id = 1u; vec_emit(h, sp);
                     } else {
-                        MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                        MInst ii = minst_make_4(MI_VEC_INSERT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
                                                 mop_vreg_use(ld), mop_imm((int64_t)l));
                         ii.arr = darr; ii.aux_id = 1u; vec_emit(h, ii);
                     }
@@ -3020,7 +3047,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             uint32_t db = pir_scalar_bits(pir_vec_elem_scalar(dvt), 8u);
             MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
             if (sb == db && (sb == 32u || sb == 64u) && (inst->flags & PIR_FLAG_UNSAFE) != 0u) {
-                MInst cv = minst_make_2(MI_VEC_CVT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+                MInst cv = minst_make_2(MI_VEC_CVT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src));
                 cv.arr = pir_isel_vec_to_arr(dvt);
                 cv.aux_id = (uint32_t)(sb == 32u ? (is_s ? PIR_VCVT_FPTOSI_S2W : PIR_VCVT_FPTOUI_S2W)
                                                  : (is_s ? PIR_VCVT_FPTOSI_D2D : PIR_VCVT_FPTOUI_D2D));
@@ -3039,15 +3066,15 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
                 for (uint32_t l = 0u; l < lanes; ++l) {
                     MVReg ls = mfunc_new_vreg(h->mf, MREG_CLASS_FP, sw);
                     MVReg ld = mfunc_new_vreg(h->mf, MREG_CLASS_GP, dw);
-                    MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
+                    MInst ex = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(ls), mop_vreg_use(src), mop_imm((int64_t)l));
                     ex.arr = sarr; ex.aux_id = 1u; vec_emit(h, ex);
                     h->emit_scalar_fptoi(h->ctx, is_s, sel_ty, del_ty, inst->flags, ls, ld, loc);
-                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, 16u);
+                    MVReg nxt = (l + 1u == lanes) ? dst0 : mfunc_new_vreg(h->mf, MREG_CLASS_FP, vreg_w);
                     if (l == 0u) {
-                        MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
+                        MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(ld));
                         sp.arr = darr; vec_emit(h, sp);
                     } else {
-                        MInst ii = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
+                        MInst ii = minst_make_4(MI_VEC_INSERT, vreg_w, loc, mop_vreg_def(nxt), mop_vreg_use(acc),
                                                 mop_vreg_use(ld), mop_imm((int64_t)l));
                         ii.arr = darr; vec_emit(h, ii);
                     }
@@ -3062,7 +3089,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             PirType sty = inst->operands[0].type;
             MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
             if (dst_is_vec && op0_is_vec) {
-                vec_emit(h, minst_make_2(MI_COPY, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
+                vec_emit(h, minst_make_2(MI_COPY, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
                 return true;
             }
             if (dst_is_vec && sty.kind == PIR_TYPE_SCALAR) {
@@ -3101,7 +3128,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVecArr arr = pir_isel_vec_to_arr(vt);
             bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
             MVReg s = h->mat_op(h->ctx, &inst->operands[0], loc);
-            MInst sp = minst_make_2(MI_VEC_SPLAT, 16u, loc, mop_vreg_def(dst0), mop_vreg_use(s));
+            MInst sp = minst_make_2(MI_VEC_SPLAT, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(s));
             sp.arr = arr;
             sp.aux_id = is_fp ? 1u : 0u;
             vec_emit(h, sp);
@@ -3113,7 +3140,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVecArr arr = pir_isel_vec_to_arr(vt);
             bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
             MVReg v = h->mat_op(h->ctx, &inst->operands[0], loc);
-            MInst ex = minst_make_3(MI_VEC_EXTRACT, 16u, loc, mop_vreg_def(dst0),
+            MInst ex = minst_make_3(MI_VEC_EXTRACT, vreg_w, loc, mop_vreg_def(dst0),
                                     mop_vreg_use(v), mop_imm((int64_t)inst->imm_u64));
             ex.arr = arr;
             ex.aux_id = is_fp ? 1u : 0u;
@@ -3128,7 +3155,7 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             bool is_fp = pir_scalar_is_float(pir_vec_elem_scalar(vt));
             MVReg v = h->mat_op(h->ctx, &inst->operands[0], loc);
             MVReg s = h->mat_op(h->ctx, &inst->operands[1], loc);
-            MInst ins = minst_make_4(MI_VEC_INSERT, 16u, loc, mop_vreg_def(dst0),
+            MInst ins = minst_make_4(MI_VEC_INSERT, vreg_w, loc, mop_vreg_def(dst0),
                                      mop_vreg_use(v), mop_vreg_use(s), mop_imm((int64_t)inst->imm_u64));
             ins.arr = arr;
             ins.aux_id = is_fp ? 1u : 0u;
@@ -3141,6 +3168,28 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MVecArr arr = pir_isel_vec_to_arr(vt);
             MVReg a = h->mat_op(h->ctx, &inst->operands[0], loc);
             MVReg b = h->mat_op(h->ctx, &inst->operands[1], loc);
+            if (vbytes > 16u) {
+                uint8_t bmask[64];
+                memset(bmask, 0, sizeof(bmask));
+                uint32_t lanes = pir_vec_lanes(vt);
+                uint32_t eb = pir_isel_vec_arr_elem_bytes(arr);
+                for (uint32_t l = 0u; l < lanes; ++l) {
+                    uint32_t src_l = inst->shuffle_mask[l];
+                    uint32_t src_off = (src_l < lanes)
+                                       ? (src_l * eb)
+                                       : (vbytes + (src_l - lanes) * eb);
+                    for (uint32_t k = 0u; k < eb; ++k) {
+                        bmask[l * eb + k] = (uint8_t)(src_off + k);
+                    }
+                }
+                uint32_t mid = mfunc_add_vec_shuf_mask(h->mf, bmask, vbytes);
+                MInst sh = minst_make_3(MI_VEC_SHUFFLE, vbytes, loc,
+                                        mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b));
+                sh.arr = arr;
+                sh.aux_id = mid;
+                vec_emit(h, sh);
+                return true;
+            }
             int64_t lo = 0, hi = 0;
             pir_isel_shuffle_mask_u64(vt, inst->shuffle_mask, &lo, &hi);
             MInst sh = minst_make(MI_VEC_SHUFFLE, 16u, loc);

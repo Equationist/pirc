@@ -155,7 +155,7 @@ static void print_usage(void) {
             "  --use-external-as   Force external assembler for -c instead of direct emitter\n"
             "  -o <file>           Output file path for -S / --emit-asm / -c\n"
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
-            "  --caps=<profile>    Override backend caps (default|scalar|avx2|rvv|msa|vsx|vx|lsx|minimal)\n"
+            "  --caps=<profile>    Override backend caps (comma-separated: default|scalar|avx2|avx512|fma|bmi2|x86-64-v3|x86-64-v4|rvv|rvv256|rvv512|msa|vsx|vx|lsx|minimal)\n"
             "  --unwind=<model>    Select exception unwind model (shadow_stack|table)\n"
             "  -O0 | -O1 | -O2 | -O3  Set LIR optimization level (default: -O0)\n");
 }

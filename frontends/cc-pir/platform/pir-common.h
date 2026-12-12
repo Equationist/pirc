@@ -125,6 +125,10 @@ void run_assembler(const char *input, const char *output) {
   strarray_push(&arr, resolve_pirc());
   strarray_push(&arr, "--target");
   strarray_push(&arr, opt_pir_target);
+  if (opt_pir_caps && opt_pir_caps[0]) {
+    strarray_push(&arr, "--caps");
+    strarray_push(&arr, opt_pir_caps);
+  }
   strarray_push(&arr, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
   strarray_push(&arr, "-c");
   strarray_push(&arr, input);

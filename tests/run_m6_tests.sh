@@ -108,6 +108,19 @@ if [ "$CAN_RUN_ARM64" -eq 1 ]; then
         echo "FAIL: -c object compilation failed"
         FAIL=$((FAIL + 1))
     fi
+
+    echo "[M6 gate] Checking ARM64 NEON vector FMA auto-vectorization ($A64_TARGET)..."
+    if "$BIN" --target="$A64_TARGET" -O2 -S tests/opt/46_loopvec_avx2_avx512_fma.pir -o "$TMP_DIR/lv_a64.s" && \
+       grep -qE '^\s*fmla v[0-9]+\.4s,' "$TMP_DIR/lv_a64.s" && \
+       "$BIN" --target="$A64_TARGET" -O2 --direct-obj -c tests/opt/46_loopvec_avx2_avx512_fma.pir -o "$TMP_DIR/lv_a64.o" && \
+       cc "$TMP_DIR/lv_a64.o" "$RT_OBJ" "$OS_OBJ" -o "$TMP_DIR/lv_a64_bin" && \
+       "$TMP_DIR/lv_a64_bin"; then
+        echo "  ARM64 NEON VECTOR FMLA PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: ARM64 NEON vector FMLA check failed"
+        FAIL=$((FAIL + 1))
+    fi
 else
     echo "[M6 gate] Skipping native ARM64 execution on $HOST_OS/$HOST_ARCH (running codegen & snapshot checks)"
 fi

@@ -48,7 +48,7 @@ static inline MPReg rv64_pick_gp_tmp(MPReg avoid0, MPReg avoid1) {
 
 static inline bool rv64_inst_is_vec(const MInst *ins) {
     if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) return true;
-    if ((ins->op == MI_COPY || ins->op == MI_RV32_FMV_RR) && ins->width == 16u) return true;
+    if ((ins->op == MI_COPY || ins->op == MI_RV32_FMV_RR) && ins->width >= 16u) return true;
     return false;
 }
 
@@ -114,33 +114,33 @@ static inline uint32_t rv64_max_inst_words(const MInst *ins) {
         case MI_VEC_LD:
         case MI_VEC_ST: {
             int64_t d = ins->ops[2].u.imm;
-            if (d == 0) return 2u;
-            if (d >= -2048 && d <= 2047) return 3u;
-            return 11u;
+            if (d == 0) return 3u;
+            if (d >= -2048 && d <= 2047) return 4u;
+            return 12u;
         }
         case MI_VEC_SHUFFLE:
-            return 20u;
+            return 28u;
         case MI_VEC_FCMP:
-            return 14u;
+            return 16u;
         case MI_VEC_INSERT:
-            return 6u;
+            return 12u;
         case MI_VEC_EXTRACT:
-            return 5u;
+            return 8u;
         case MI_VEC_CMP:
         case MI_VEC_SELECT:
-            return 4u;
+            return 5u;
         case MI_VEC_CVT:
         case MI_VEC_FROM_GP:
         case MI_VEC_TO_GP:
-            return 3u;
+            return 4u;
         case MI_VEC_ZERO:
         case MI_VEC_SPLAT:
         case MI_VEC_ADD:  case MI_VEC_SUB:  case MI_VEC_MUL:  case MI_VEC_NEG:
         case MI_VEC_AND:  case MI_VEC_OR:   case MI_VEC_XOR:
         case MI_VEC_SHL:  case MI_VEC_SHR:  case MI_VEC_SAR:
-        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FDIV:
-        case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT:
-            return 2u;
+        case MI_VEC_FADD: case MI_VEC_FSUB: case MI_VEC_FMUL: case MI_VEC_FMA:
+        case MI_VEC_FDIV: case MI_VEC_FNEG: case MI_VEC_FABS: case MI_VEC_FSQRT:
+            return 3u;
         default:
             return 1u;
     }

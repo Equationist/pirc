@@ -379,21 +379,30 @@ static inline MVecArr pir_isel_vec_to_arr(PirVecType v) {
         case PIR_VEC_V4F32:  return MARR_4S;
         case PIR_VEC_V2I64:
         case PIR_VEC_V2F64:  return MARR_2D;
-        case PIR_VEC_NONE:
-        case PIR_VEC_V32I8:  case PIR_VEC_V16I16: case PIR_VEC_V8I32:
-        case PIR_VEC_V4I64:  case PIR_VEC_V8F32:  case PIR_VEC_V4F64:
-            return MARR_NONE;
+        case PIR_VEC_V32I8:  return MARR_32B;
+        case PIR_VEC_V16I16: return MARR_16H;
+        case PIR_VEC_V8I32:
+        case PIR_VEC_V8F32:  return MARR_8S;
+        case PIR_VEC_V4I64:
+        case PIR_VEC_V4F64:  return MARR_4D;
+        case PIR_VEC_V64I8:  return MARR_64B;
+        case PIR_VEC_V32I16: return MARR_32H;
+        case PIR_VEC_V16I32:
+        case PIR_VEC_V16F32: return MARR_16S;
+        case PIR_VEC_V8I64:
+        case PIR_VEC_V8F64:  return MARR_8D;
+        case PIR_VEC_NONE:   return MARR_NONE;
     }
     return MARR_NONE;
 }
 
 static inline uint8_t pir_isel_vec_arr_elem_bytes(MVecArr arr) {
     switch (arr) {
-        case MARR_8B:  case MARR_16B: return 1u;
-        case MARR_4H:  case MARR_8H:  return 2u;
-        case MARR_2S:  case MARR_4S:  return 4u;
-        case MARR_2D:                 return 8u;
-        case MARR_NONE:               return 4u;
+        case MARR_8B:  case MARR_16B: case MARR_32B: case MARR_64B: return 1u;
+        case MARR_4H:  case MARR_8H:  case MARR_16H: case MARR_32H: return 2u;
+        case MARR_2S:  case MARR_4S:  case MARR_8S:  case MARR_16S: return 4u;
+        case MARR_2D:  case MARR_4D:  case MARR_8D:                 return 8u;
+        case MARR_NONE:                                             return 4u;
     }
     return 4u;
 }
@@ -407,6 +416,14 @@ static inline uint8_t pir_isel_vec_arr_lanes(MVecArr arr) {
         case MARR_8H:   return 8u;
         case MARR_4S:   return 4u;
         case MARR_2D:   return 2u;
+        case MARR_32B:  return 32u;
+        case MARR_16H:  return 16u;
+        case MARR_8S:   return 8u;
+        case MARR_4D:   return 4u;
+        case MARR_64B:  return 64u;
+        case MARR_32H:  return 32u;
+        case MARR_16S:  return 16u;
+        case MARR_8D:   return 8u;
         case MARR_NONE: return 4u;
     }
     return 4u;
@@ -418,6 +435,10 @@ static inline uint8_t pir_isel_vec_arr_mem_bytes(MVecArr arr) {
             return 8u;
         case MARR_16B: case MARR_8H:  case MARR_4S: case MARR_2D: case MARR_NONE:
             return 16u;
+        case MARR_32B: case MARR_16H: case MARR_8S: case MARR_4D:
+            return 32u;
+        case MARR_64B: case MARR_32H: case MARR_16S: case MARR_8D:
+            return 64u;
     }
     return 16u;
 }

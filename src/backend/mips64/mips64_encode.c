@@ -164,17 +164,17 @@ static uint32_t m_msa_bit_sign(uint32_t sub3, bool is_d, uint32_t wd, uint32_t w
 
 static void enc_msa_be_swap(Mips64EncCtx *ctx, MVecArr arr, uint32_t wd, uint32_t ws) {
     switch (arr) {
-        case MARR_2S: case MARR_4S:
+        case MARR_2S: case MARR_4S: case MARR_8S: case MARR_16S:
             emit32(ctx, m_msa_shf(2u, wd, ws, 0xB1u));
             break;
-        case MARR_4H: case MARR_8H:
+        case MARR_4H: case MARR_8H: case MARR_16H: case MARR_32H:
             emit32(ctx, m_msa_shf(1u, wd, ws, 0x1Bu));
             break;
-        case MARR_8B: case MARR_16B:
+        case MARR_8B: case MARR_16B: case MARR_32B: case MARR_64B:
             emit32(ctx, m_msa_shf(0u, wd, ws, 0x1Bu));
             emit32(ctx, m_msa_shf(2u, wd, wd, 0xB1u));
             break;
-        case MARR_2D: case MARR_NONE:
+        case MARR_2D: case MARR_4D: case MARR_8D: case MARR_NONE:
             if (wd != ws) emit32(ctx, m_msa_move_v(wd, ws));
             break;
     }

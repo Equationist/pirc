@@ -71,7 +71,14 @@ typedef enum {
     PIR_VEC_V8I32,
     PIR_VEC_V4I64,
     PIR_VEC_V8F32,
-    PIR_VEC_V4F64
+    PIR_VEC_V4F64,
+    /* 512-bit vectors (AVX-512; split to 256/128-bit or scalarized in LIR) */
+    PIR_VEC_V64I8,
+    PIR_VEC_V32I16,
+    PIR_VEC_V16I32,
+    PIR_VEC_V8I64,
+    PIR_VEC_V16F32,
+    PIR_VEC_V8F64
 } PirVecType;
 
 typedef enum {
@@ -843,7 +850,7 @@ typedef enum {
 } PirUnwindModel;
 
 typedef struct {
-    uint16_t       max_simd_bits;   /* 0, 128, or 256 */
+    uint16_t       max_simd_bits;   /* 0, 128, 256, or 512 */
     uint8_t        max_int_bits;    /* 16, 32, or 64 (0 treated as 64) */
     uint8_t        max_ret_regs;    /* Max native LIR multi-value return regs (1..8; 0 treated as 1) */
     PirUnwindModel unwind_model;    /* shadow_stack (default) or table (PC-range rel32 LSDA) */
@@ -858,6 +865,8 @@ typedef struct {
     bool     has_tailcall;    /* true -> backend lowers PIR_OP_TAILCALL* directly */
     bool     has_hw_fabs_fsqrt; /* true -> backend lowers scalar fabs/fsqrt directly */
     bool     has_hw_fma;      /* true -> backend lowers scalar fma directly */
+    bool     has_hw_vec_fma;  /* true -> backend lowers vector fma directly */
+    bool     has_bmi2;        /* true -> x86-64 BMI2 (shlx/shrx/sarx/rorx/mulx/bzhi) */
     bool     has_hw_round_fp; /* true -> backend lowers scalar floor/ceil/trunc/round directly */
     bool     has_hw_fmin_fmax;/* true -> backend lowers scalar fmin/fmax directly */
     bool     has_hw_rot;      /* true -> backend lowers scalar rotl/rotr directly */
@@ -1195,26 +1204,28 @@ static inline uint32_t pir_f16_to_f32_bits(uint16_t h) {
 
 static inline PirScalarType pir_vec_elem_scalar(PirVecType v) {
     switch (v) {
-        case PIR_VEC_V8I8:  case PIR_VEC_V16I8:  case PIR_VEC_V32I8:  return PIR_SCALAR_I8;
-        case PIR_VEC_V4I16: case PIR_VEC_V8I16:  case PIR_VEC_V16I16: return PIR_SCALAR_I16;
-        case PIR_VEC_V2I32: case PIR_VEC_V4I32:  case PIR_VEC_V8I32:  return PIR_SCALAR_I32;
-        case PIR_VEC_V2I64: case PIR_VEC_V4I64:                       return PIR_SCALAR_I64;
-        case PIR_VEC_V2F32: case PIR_VEC_V4F32:  case PIR_VEC_V8F32:  return PIR_SCALAR_F32;
-        case PIR_VEC_V2F64: case PIR_VEC_V4F64:                       return PIR_SCALAR_F64;
-        case PIR_VEC_NONE:                                            return PIR_SCALAR_VOID;
+        case PIR_VEC_V8I8:  case PIR_VEC_V16I8:  case PIR_VEC_V32I8:  case PIR_VEC_V64I8:  return PIR_SCALAR_I8;
+        case PIR_VEC_V4I16: case PIR_VEC_V8I16:  case PIR_VEC_V16I16: case PIR_VEC_V32I16: return PIR_SCALAR_I16;
+        case PIR_VEC_V2I32: case PIR_VEC_V4I32:  case PIR_VEC_V8I32:  case PIR_VEC_V16I32: return PIR_SCALAR_I32;
+        case PIR_VEC_V2I64: case PIR_VEC_V4I64:  case PIR_VEC_V8I64:                       return PIR_SCALAR_I64;
+        case PIR_VEC_V2F32: case PIR_VEC_V4F32:  case PIR_VEC_V8F32:  case PIR_VEC_V16F32: return PIR_SCALAR_F32;
+        case PIR_VEC_V2F64: case PIR_VEC_V4F64:  case PIR_VEC_V8F64:                       return PIR_SCALAR_F64;
+        case PIR_VEC_NONE:                                                                 return PIR_SCALAR_VOID;
     }
     return PIR_SCALAR_VOID;
 }
 
 static inline uint32_t pir_vec_lanes(PirVecType v) {
     switch (v) {
-        case PIR_VEC_V2I32: case PIR_VEC_V2F32: case PIR_VEC_V2I64: case PIR_VEC_V2F64: return 2u;
-        case PIR_VEC_V4I16: case PIR_VEC_V4I32: case PIR_VEC_V4F32: case PIR_VEC_V4I64:
-        case PIR_VEC_V4F64: return 4u;
-        case PIR_VEC_V8I8:  case PIR_VEC_V8I16: case PIR_VEC_V8I32: case PIR_VEC_V8F32: return 8u;
-        case PIR_VEC_V16I8: case PIR_VEC_V16I16: return 16u;
-        case PIR_VEC_V32I8: return 32u;
-        case PIR_VEC_NONE:  return 0u;
+        case PIR_VEC_V2I32:  case PIR_VEC_V2F32:  case PIR_VEC_V2I64:  case PIR_VEC_V2F64: return 2u;
+        case PIR_VEC_V4I16:  case PIR_VEC_V4I32:  case PIR_VEC_V4F32:  case PIR_VEC_V4I64:
+        case PIR_VEC_V4F64:  return 4u;
+        case PIR_VEC_V8I8:   case PIR_VEC_V8I16:  case PIR_VEC_V8I32:  case PIR_VEC_V8F32:
+        case PIR_VEC_V8I64:  case PIR_VEC_V8F64:  return 8u;
+        case PIR_VEC_V16I8:  case PIR_VEC_V16I16: case PIR_VEC_V16I32: case PIR_VEC_V16F32: return 16u;
+        case PIR_VEC_V32I8:  case PIR_VEC_V32I16: return 32u;
+        case PIR_VEC_V64I8:  return 64u;
+        case PIR_VEC_NONE:   return 0u;
     }
     return 0u;
 }
@@ -1229,6 +1240,9 @@ static inline uint16_t pir_vec_bits(PirVecType v) {
         case PIR_VEC_V32I8: case PIR_VEC_V16I16: case PIR_VEC_V8I32: case PIR_VEC_V4I64:
         case PIR_VEC_V8F32: case PIR_VEC_V4F64:
             return 256u;
+        case PIR_VEC_V64I8: case PIR_VEC_V32I16: case PIR_VEC_V16I32: case PIR_VEC_V8I64:
+        case PIR_VEC_V16F32: case PIR_VEC_V8F64:
+            return 512u;
         case PIR_VEC_NONE:
             return 0u;
     }
@@ -1237,14 +1251,17 @@ static inline uint16_t pir_vec_bits(PirVecType v) {
 
 static inline PirVecType pir_vec_mask_type(PirVecType v) {
     switch (v) {
-        case PIR_VEC_V2F32: return PIR_VEC_V2I32;
-        case PIR_VEC_V4F32: return PIR_VEC_V4I32;
-        case PIR_VEC_V2F64: return PIR_VEC_V2I64;
-        case PIR_VEC_V8F32: return PIR_VEC_V8I32;
-        case PIR_VEC_V4F64: return PIR_VEC_V4I64;
-        case PIR_VEC_V8I8:  case PIR_VEC_V4I16:  case PIR_VEC_V2I32:
-        case PIR_VEC_V16I8: case PIR_VEC_V8I16:  case PIR_VEC_V4I32: case PIR_VEC_V2I64:
-        case PIR_VEC_V32I8: case PIR_VEC_V16I16: case PIR_VEC_V8I32: case PIR_VEC_V4I64:
+        case PIR_VEC_V2F32:  return PIR_VEC_V2I32;
+        case PIR_VEC_V4F32:  return PIR_VEC_V4I32;
+        case PIR_VEC_V2F64:  return PIR_VEC_V2I64;
+        case PIR_VEC_V8F32:  return PIR_VEC_V8I32;
+        case PIR_VEC_V4F64:  return PIR_VEC_V4I64;
+        case PIR_VEC_V16F32: return PIR_VEC_V16I32;
+        case PIR_VEC_V8F64:  return PIR_VEC_V8I64;
+        case PIR_VEC_V8I8:   case PIR_VEC_V4I16:  case PIR_VEC_V2I32:
+        case PIR_VEC_V16I8:  case PIR_VEC_V8I16:  case PIR_VEC_V4I32:  case PIR_VEC_V2I64:
+        case PIR_VEC_V32I8:  case PIR_VEC_V16I16: case PIR_VEC_V8I32:  case PIR_VEC_V4I64:
+        case PIR_VEC_V64I8:  case PIR_VEC_V32I16: case PIR_VEC_V16I32: case PIR_VEC_V8I64:
             return v;
         case PIR_VEC_NONE:
             return PIR_VEC_NONE;

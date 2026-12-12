@@ -29,6 +29,7 @@ void mfunc_destroy(MFunc *mf) {
     PIR_VEC_FREE(&mf->slots);
     PIR_VEC_FREE(&mf->pcopies);
     PIR_VEC_FREE(&mf->jtables);
+    PIR_VEC_FREE(&mf->vec_shuf_masks);
     pir_arena_destroy(&mf->arena);
 }
 
@@ -94,6 +95,17 @@ uint32_t mfunc_add_jtable(MFunc *mf, int64_t min_val, uint32_t num_entries,
         jt.targets = NULL;
     }
     PIR_VEC_PUSH(&mf->jtables, jt);
+    return id;
+}
+
+uint32_t mfunc_add_vec_shuf_mask(MFunc *mf, const uint8_t *bytes, uint8_t nbytes) {
+    uint32_t id = mf->vec_shuf_masks.len;
+    MVecShufMask m;
+    memset(&m, 0, sizeof(m));
+    if (nbytes > 64u) nbytes = 64u;
+    m.nbytes = nbytes;
+    if (bytes && nbytes > 0u) memcpy(m.bytes, bytes, nbytes);
+    PIR_VEC_PUSH(&mf->vec_shuf_masks, m);
     return id;
 }
 

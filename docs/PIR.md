@@ -116,15 +116,16 @@ Inline literals and `undef` may appear **uniformly in any scalar operand positio
 
 ### 3.3. Fixed-Width Vector Types (HIR; Capability-Gated in LIR)
 
-Only power-of-two lane counts totaling 64, 128, or 256 bits are permitted:
+Only power-of-two lane counts totaling 64, 128, 256, or 512 bits are permitted:
 
 | Total Width | Legal Vector Types | Typical Hardware Baseline |
 | :--- | :--- | :--- |
 | **64-bit** | `v8i8`, `v4i16`, `v2i32`, `v4f16`, `v2f32` | Sub-register / NEON 64-bit |
-| **128-bit** | `v16i8`, `v8i16`, `v4i32`, `v2i64`, `v8f16`, `v4f32`, `v2f64` | x86-64 SSE2, ARM64 NEON, WASM `v128` |
-| **256-bit** | `v32i8`, `v16i16`, `v8i32`, `v4i64`, `v16f16`, `v8f32`, `v4f64` | x86-64 AVX2 |
+| **128-bit** | `v16i8`, `v8i16`, `v4i32`, `v2i64`, `v8f16`, `v4f32`, `v2f64` | x86-64 SSE2, ARM64 NEON, RV64 RVV, PPC64 VSX, LoongArch64 LSX, MIPS64 MSA, s390x VX, WASM `v128` |
+| **256-bit** | `v32i8`, `v16i16`, `v8i32`, `v4i64`, `v16f16`, `v8f32`, `v4f64` | x86-64 AVX2, RV64 RVV `Zvl256b` |
+| **512-bit** | `v64i8`, `v32i16`, `v16i32`, `v8i64`, `v32f16`, `v16f32`, `v8f64` | x86-64 AVX-512, RV64 RVV `Zvl512b` |
 
-*(Note: `pirc` v1.0.0 implements all integer and `f32`/`f64` vector types above; `v4f16`/`v8f16`/`v16f16` are reserved in the specification while scalar `f16` is fully supported.)*
+*(Note: `pirc` v1.0.0 implements all integer and `f32`/`f64` vector types above; `v4f16`/`v8f16`/`v16f16`/`v32f16` are reserved in the specification while scalar `f16` is fully supported.)*
 
 ### 3.4. Structural, Signature, ABI & Zero-Sized Types (HIR Only)
 
@@ -454,7 +455,7 @@ Each backend declares a granular capability profile guiding legalization so expe
 | :--- | :--- | :--- |
 | `ptr_bytes` | `2`, `4`, or `8` | Sets `ptr` size, `iptr` width, and `target` layout. |
 | `max_int_bits` | `16`, `32`, or `64` | Unified wide-integer legalization splits wider integers (`i128`→`i64`→`i32`→`i16`) into native register pairs. |
-| `max_simd_bits` | `0`, `128`, or `256` | Splits `v256`→`v128` or scalarizes; per-op SIMD legality hooks scalarize unsupported vector ops (e.g., vector int `div`/`rem`). |
+| `max_simd_bits` | `0`, `128`, `256`, or `512` | Splits `v512`→`v256`→`v128` or scalarizes; per-op SIMD legality hooks scalarize unsupported vector ops (e.g., vector int `div`/`rem`). |
 | `max_ret_regs` | `1..8` | Spills excess multi-value `cc "internal"` return slots into a hidden caller buffer. |
 | `unwind_model` | `shadow_stack` or `table` | Lowers `invoke`/`resume` to TLS shadow stack or PC-range `.rodata` (`rel32` LSDA) unwind tables. |
 | `has_hw_fp` | `bool` | Legalizes all `f32`/`f64` ops via IEEE 754 soft-float helpers (`f16` is always legalized via `f32` + `i16` storage). |
@@ -462,7 +463,8 @@ Each backend declares a granular capability profile guiding legalization so expe
 | `has_mul_wide` | `bool` | Expands `mul_wide_u`/`mul_wide_s` to half-word multiplies. |
 | `has_ovf_ops` / `has_add_carry` | `bool` | Independently expands `*_ovf_*` and `add_carry`/`sub_borrow` into primitive arithmetic. |
 | `has_bitops` / `has_hw_rot` / `has_hw_bitrev` | `bool` | Legalizes `clz`, `ctz`, `popcnt`, `bswap`, `rotl`/`rotr`, and `bitrev` into shift/mask sequences. |
-| `has_hw_fabs_fsqrt` / `has_hw_fma` / `has_hw_round_fp` / `has_hw_fmin_fmax` | `bool` | Per-op legalization of scalar `fabs`/`fsqrt`, `fma`, `floor`/`ceil`/`trunc`/`round`, and `fmin`/`fmax` to bitops or `libm` calls. |
+| `has_bmi2` | `bool` | On x86-64, selects BMI2 non-destructive shifts (`shlx`/`shrx`/`sarx`), immediate rotates (`rorx`), flagless wide unsigned multiply (`mulx`), and zero-high-bits (`bzhi`); falls back to baseline x86-64 instructions when `false`. |
+| `has_hw_fabs_fsqrt` / `has_hw_fma` / `has_hw_vec_fma` / `has_hw_round_fp` / `has_hw_fmin_fmax` | `bool` | Per-op legalization of scalar `fabs`/`fsqrt`, scalar and vector `fma` (native FMA3 on x86-64, NEON `fmla` on ARM64, RVV `vfmacc.vv` on RV64), `floor`/`ceil`/`trunc`/`round`, and `fmin`/`fmax` to bitops or `libm` calls. |
 | `has_switch` | `bool` | Lowers `switch` (including range cases) to balanced compare/branch trees. |
 | `has_trap_if` | `bool` | Lowers `trap_if %cond` to an explicit `br` + `trap` block in middle-end legalization. |
 | `has_tailcall` | `bool` | Lowers `tailcall`/`tailcall_indirect` to a regular `call`/`call_indirect` followed by `ret`. |
@@ -481,12 +483,12 @@ Each backend declares a granular capability profile guiding legalization so expe
 
 `pirc` provides a unified `Arch x OS` target registry supporting **24 target architectures** (64-bit: `x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `sparc64`, `mips64`/`mips64el`, `loongarch64`, `s390x`; 32-bit: `i386`, `armv7`, `thumbv7em`/`thumbv7m`, `riscv32`, `powerpc`, `mips`/`mipsel`, `sparc`, `m68k`, `xtensa`; 8/16-bit MCUs: `thumbv6m`, `avr`, `msp430`, `pic18`, `pic16`, `i8051`; and WebAssembly `wasm32`) across bare-metal, Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD.
 
-* **Target Discovery:** `--list-targets` prints every canonical supported target triple. `--target=<triple> --print-target-info` prints canonical `key=value` metadata (`triple`, `arch`, `os`, `abi`, `obj_format`, `pal`, `ptr_bytes`, `ptr_align`, `endian`, `c_int_bytes`, `c_long_bytes`, `va_list_size`, `va_list_align`, `sym_prefix`, `max_int_bits`, `max_simd_bits`, `has_hw_fp`, `has_hw_div`, `rt_pal`, `rt_arch`) so frontends query ABI/layout facts without duplicating target tables.
-* **Object & Wasm Emission & Capability Profiles:** `-c` emits native ELF/Mach-O/COFF object files or WebAssembly binary modules (`.wasm`, with `-S` emitting WAT) directly in-process (`--direct-obj` enforces in-process emission; `--use-external-as` forces the external assembler). `--caps=<profile>` overrides backend capabilities (`default`, `scalar`, `avx2`, `rvv`, `msa`, `vsx`, `vx`, `lsx`, `minimal`), and `--unwind=shadow_stack|table` selects the exception unwinding model.
+* **Target Discovery:** `--list-targets` prints every canonical supported target triple. `--target=<triple> --print-target-info` prints canonical `key=value` metadata (`triple`, `arch`, `os`, `abi`, `obj_format`, `pal`, `ptr_bytes`, `ptr_align`, `endian`, `c_int_bytes`, `c_long_bytes`, `va_list_size`, `va_list_align`, `sym_prefix`, `max_int_bits`, `max_simd_bits`, `has_hw_fp`, `has_hw_div`, `has_hw_fma`, `has_hw_vec_fma`, `has_bmi2`, `rt_pal`, `rt_arch`) so frontends query ABI/layout facts without duplicating target tables.
+* **Object & Wasm Emission & Capability Profiles:** `-c` emits native ELF/Mach-O/COFF object files or WebAssembly binary modules (`.wasm`, with `-S` emitting WAT) directly in-process (`--direct-obj` enforces in-process emission; `--use-external-as` forces the external assembler). `--caps=<profile>` accepts a single profile or comma-separated list overriding backend capabilities (`default`, `scalar`, `avx2`, `avx512`, `fma`, `bmi2`, `x86-64-v3`, `x86-64-v4`, `rvv`, `rvv256`, `rvv512`, `msa`, `vsx`, `vx`, `lsx`, `minimal`), and `--unwind=shadow_stack|table` selects the exception unwinding model.
 * **Optimization Tiers:**
   * `-O0`: Unoptimized HIR→LIR lowering and direct codegen.
   * `-O1`: Fast, debug-friendly optimization tier (basic cleanup and register promotion while gating aggressive CFG/GVN transforms to `-O2`).
-  * `-O2`: Full SSA optimization pipeline (`mem2reg`, dominator-scoped GVN with known-zero-bits/range/rotate folding, LICM, DSE, DCE, inlining, loop rotation/strength reduction, and SIMD loop + reduction vectorization).
+  * `-O2`: Full SSA optimization pipeline (`mem2reg`, dominator-scoped GVN with known-zero-bits/range/rotate folding, LICM, DSE, DCE, inlining, loop rotation/strength reduction, `[fast]` FMA contraction preserving strict IEEE 754 for non-`[fast]` ops, and target-width 128/256/512-bit SIMD loop + reduction auto-vectorization).
 
 ---
 
@@ -513,7 +515,7 @@ A module is valid LIR if and only if it passes **all HIR invariants**, plus:
 1. **Zero HIR Types:** No `type @Name`, `iptr`, `i128`, or `va_list` remains anywhere.
 2. **Zero HIR Attributes:** No `byval(...)` or `retbuf(...)` remains.
 3. **Zero HIR Instructions:** None of `field_ptr`, `elem_ptr`, `invoke`, `invoke_indirect`, `resume`, `va_arg`, `va_arg_buf`, `va_copy`, `va_end`, `memcpy`, `memmove`, `memset`, or typed `alloca <Type>` remain.
-4. **Capability Compliance:** All integer widths $\le \text{max\_int\_bits}$, vector widths $\le \text{max\_simd\_bits}$, multi-value return arity $\le \text{max\_ret\_regs}$, and all disabled optional opcodes/flags (`has_trap_if`, `has_tailcall`, `has_hw_fp`, `has_hw_div`, `has_bitops`, `has_hw_rot`, `has_hw_bitrev`, `has_hw_fabs_fsqrt`, `has_hw_fma`, `has_hw_round_fp`, `has_hw_fmin_fmax`, `has_switch`) have been legalized.
+4. **Capability Compliance:** All integer widths $\le \text{max\_int\_bits}$, vector widths $\le \text{max\_simd\_bits}$, multi-value return arity $\le \text{max\_ret\_regs}$, and all disabled optional opcodes/flags (`has_trap_if`, `has_tailcall`, `has_hw_fp`, `has_hw_div`, `has_bitops`, `has_hw_rot`, `has_hw_bitrev`, `has_hw_fabs_fsqrt`, `has_hw_fma`, `has_hw_vec_fma`, `has_hw_round_fp`, `has_hw_fmin_fmax`, `has_switch`) have been legalized.
 
 ---
 

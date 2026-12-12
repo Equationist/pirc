@@ -1144,6 +1144,61 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
     }
 }
 
+/* Contract `fadd [fast] (fmul [fast] a, b), c` (and `fadd c, fmul(a, b)`) into
+ * single-rounding `fma [fast] a, b, c` when the target provides native hardware FMA
+ * (scalar via `has_hw_fma`, vector via `has_hw_vec_fma`). Only transforms `[fast]`
+ * FP ops so strict IEEE 754 semantics are preserved. */
+void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
+    if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return;
+    if (fn->values.len == 0u) return;
+
+    uint32_t *uses = pir_fn_build_use_counts(fn);
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op != PIR_OP_FADD || ins->operand_count != 2u ||
+                (ins->flags & PIR_FLAG_FAST) == 0u) {
+                continue;
+            }
+            bool hw_ok = (ins->ty.kind == PIR_TYPE_SCALAR && target->caps.has_hw_fma) ||
+                         (ins->ty.kind == PIR_TYPE_VECTOR && target->caps.has_hw_vec_fma &&
+                          pir_vec_bits(ins->ty.u.vec) <= target->caps.max_simd_bits);
+            if (!hw_ok) continue;
+
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                PirOperand mop = ins->operands[side];
+                if (mop.kind != PIR_OPER_VAL || mop.u.val >= fn->values.len ||
+                    uses[mop.u.val] != 1u) {
+                    continue;
+                }
+                PirInstId mid = fn->values.data[mop.u.val].def_inst;
+                if (mid == PIR_INVALID_ID) continue;
+                const PirInst *mul = &fn->insts.data[mid];
+                if (mul->op != PIR_OP_FMUL || mul->operand_count != 2u ||
+                    (mul->flags & PIR_FLAG_FAST) == 0u ||
+                    !pir_type_eq(mul->ty, ins->ty)) {
+                    continue;
+                }
+                PirOperand a = mul->operands[0];
+                PirOperand bv = mul->operands[1];
+                PirOperand c = ins->operands[1u - side];
+                PirOperand *nops = pir_alloc_ops(mod, 3u);
+                nops[0] = a;
+                nops[1] = bv;
+                nops[2] = c;
+                ins->op            = PIR_OP_FMA;
+                ins->flags         = PIR_FLAG_FAST;
+                ins->operands      = nops;
+                ins->operand_count = 3u;
+                uses[mop.u.val]    = 0u;
+                break;
+            }
+        }
+    }
+    free(uses);
+}
+
 static bool run_simplify_cfg(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
                              bool aggressive) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -1249,6 +1304,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         }
         if (!run_target(mod, target, diag, pir_opt_licm))             return false;
         if (!run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
+        if (!run_target(mod, target, diag, pir_opt_fma_contract))     return false;
         if (!run_simple(mod, target, diag, pir_opt_dce))              return false;
         if (!run_simple(mod, target, diag, pir_opt_edge_split))       return false;
     }

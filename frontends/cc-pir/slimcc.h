@@ -1149,6 +1149,7 @@ extern const char *dumpmachine_str;
 extern const char *opt_isysroot;
 extern const char *opt_pirc;
 extern const char *opt_pir_target;
+extern const char *opt_pir_caps;
 extern StringArray opt_ld_flags;
 
 typedef struct {

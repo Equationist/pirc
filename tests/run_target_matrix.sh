@@ -86,7 +86,22 @@ check_info "cortex-m0"                   "triple=thumbv6m-none-eabi" "os=baremet
 check_info "avr"                         "triple=avr-unknown-elf" "os=baremetal" "ptr_bytes=2" "ptr_align=1" "c_int_bytes=2"
 check_info "i8051"                       "triple=i8051-unknown-elf" "os=baremetal" "ptr_bytes=2" "c_int_bytes=2"
 check_info "wasm32"                      "triple=wasm32-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=4" "endian=little"
-echo "  PASS: alias/musl/BSD/Windows/baremetal metadata verified"
+if "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^max_simd_bits=256$' && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_fma=1$' && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_vec_fma=1$' && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_bmi2=1$' && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu --caps=avx512 --print-target-info | grep -q '^max_simd_bits=512$' && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu --caps=avx2,fma,bmi2 --print-target-info | grep -q '^has_bmi2=1$' && \
+   "$PIRC" --target=aarch64-unknown-linux-gnu --print-target-info | grep -q '^has_hw_vec_fma=1$' && \
+   "$PIRC" --target=riscv64-unknown-linux-gnu --caps=rvv --print-target-info | grep -q '^max_simd_bits=128$' && \
+   "$PIRC" --target=riscv64-unknown-linux-gnu --caps=rvv256 --print-target-info | grep -q '^max_simd_bits=256$' && \
+   "$PIRC" --target=riscv64-unknown-linux-gnu --caps=rvv512 --print-target-info | grep -q '^max_simd_bits=512$' && \
+   "$PIRC" --target=riscv64-unknown-linux-gnu --caps=rvv512 --print-target-info | grep -q '^has_hw_vec_fma=1$'; then
+  ok
+else
+  fail "capability profile metadata (x86-64-v3 / avx512 / aarch64 / rvv256 / rvv512)"
+fi
+echo "  PASS: alias/musl/BSD/Windows/baremetal/caps metadata verified"
 
 # 3. Portable PIR HIR -> LIR -> Assembly across ALL canonical targets (-O0 and -O2)
 cat << 'EOF' > "$TMP/portable.pir"

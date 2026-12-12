@@ -57,9 +57,17 @@ static const char *vec_name_raw(uint32_t vr) {
     return N[vr & 31u];
 }
 
-static void emit_vsetivli(FILE *out, uint32_t vl, uint32_t sew_bits, bool mf2, bool mu) {
-    fprintf(out, "\tvsetivli zero, %u, e%u, %s, ta, %s\n",
-            vl, sew_bits, mf2 ? "mf2" : "m1", mu ? "mu" : "ma");
+static void emit_vsetvl(FILE *out, uint32_t vl, uint32_t sew_bits, bool mf2, bool mu,
+                        MPReg avoid_gp) {
+    if (vl <= 31u) {
+        fprintf(out, "\tvsetivli zero, %u, e%u, %s, ta, %s\n",
+                vl, sew_bits, mf2 ? "mf2" : "m1", mu ? "mu" : "ma");
+    } else {
+        MPReg tmp = rv64_pick_gp_tmp(avoid_gp, MREG_NONE);
+        fprintf(out, "\tli %s, %u\n", gp_name(tmp), vl);
+        fprintf(out, "\tvsetvli zero, %s, e%u, %s, ta, %s\n",
+                gp_name(tmp), sew_bits, mf2 ? "mf2" : "m1", mu ? "mu" : "ma");
+    }
 }
 
 static uint32_t redir_blk(const Rv64AsmCtx *ctx, uint32_t b) {
@@ -78,7 +86,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_COPY: {
             MPReg d = ins->ops[0].u.preg, s = ins->ops[1].u.preg;
-            if (ins->width == 16u) {
+            if (ins->width >= 16u) {
                 uint32_t vd = rv64_vnum(d), vs = rv64_vnum(s);
                 if (vd != vs) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(vd), vec_name_raw(vs));
             } else if (d != s) {
@@ -633,7 +641,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tunimp\n");
             return;
 
-        /* ---- RVV 1.0 (VLEN=128 fixed-width vector instructions) ---- */
+        /* ---- RVV 1.0 (VLEN=128/256/512 fixed-width vector instructions) ---- */
 
         case MI_VEC_LD:
         case MI_VEC_ST: {
@@ -652,9 +660,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
                 addr = sc;
             }
-            uint8_t nbytes = (ins->width == 8u || ins->width == 16u)
+            uint8_t nbytes = (ins->width == 8u || ins->width == 16u ||
+                              ins->width == 32u || ins->width == 64u)
                              ? ins->width : pir_isel_vec_arr_mem_bytes(ins->arr);
-            emit_vsetivli(out, (uint32_t)nbytes, 8u, false, false);
+            emit_vsetvl(out, (uint32_t)nbytes, 8u, false, false, addr);
             fprintf(out, "\t%s %s, (%s)\n", is_ld ? "vle8.v" : "vse8.v",
                     vec_name_raw(vr), gp_name(addr));
             return;
@@ -662,7 +671,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
 
         case MI_VEC_ZERO: {
             uint32_t vd = rv64_vnum(ins->ops[0].u.preg);
-            emit_vsetivli(out, 16u, 8u, false, false);
+            uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
+            emit_vsetvl(out, nb, 8u, false, false, MREG_NONE);
             fprintf(out, "\tvmv.v.i %s, 0\n", vec_name_raw(vd));
             return;
         }
@@ -671,7 +681,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd = rv64_vnum(ins->ops[0].u.preg);
             uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            emit_vsetivli(out, vl, sew, false, false);
+            MPReg avoid = (ins->aux_id == 0u) ? ins->ops[1].u.preg : MREG_NONE;
+            emit_vsetvl(out, vl, sew, false, false, avoid);
             if (ins->aux_id != 0u) {
                 fprintf(out, "\tvfmv.v.f %s, %s\n", vec_name_raw(vd), fp_name(ins->ops[1].u.preg));
             } else {
@@ -686,10 +697,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
             uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
             uint32_t sew = (uint32_t)eb * 8u;
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             uint32_t src_v = vs;
             if (lane > 0u) {
-                fprintf(out, "\tvslidedown.vi v0, %s, %u\n", vec_name_raw(vs), lane);
+                if (lane <= 31u) {
+                    fprintf(out, "\tvslidedown.vi v0, %s, %u\n", vec_name_raw(vs), lane);
+                } else {
+                    MPReg tmp = rv64_pick_gp_tmp(MREG_NONE, MREG_NONE);
+                    fprintf(out, "\tli %s, %u\n", gp_name(tmp), lane);
+                    fprintf(out, "\tvslidedown.vx v0, %s, %s\n", vec_name_raw(vs), gp_name(tmp));
+                }
                 src_v = 0u;
             }
             if (ins->aux_id != 0u) {
@@ -717,11 +734,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t lane = (uint32_t)ins->ops[3].u.imm;
             uint32_t vl = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            MPReg tmp_gp = rv64_pick_gp_tmp((ins->aux_id == 0u) ? elem : MREG_NONE, MREG_NONE);
-            fprintf(out, "\tli %s, %u\n", gp_name(tmp_gp), 1u << (lane & 15u));
-            emit_vsetivli(out, 1u, 16u, false, false);
+            MPReg avoid = (ins->aux_id == 0u) ? elem : MREG_NONE;
+            MPReg tmp_gp = rv64_pick_gp_tmp(avoid, MREG_NONE);
+            uint64_t mask_bit = UINT64_C(1) << (lane & 63u);
+            fprintf(out, "\tli %s, %" PRId64 "\n", gp_name(tmp_gp), (int64_t)mask_bit);
+            emit_vsetvl(out, 1u, 64u, false, false, avoid);
             fprintf(out, "\tvmv.s.x v0, %s\n", gp_name(tmp_gp));
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, avoid);
             if (ins->aux_id != 0u) {
                 fprintf(out, "\tvfmerge.vfm %s, %s, %s, v0\n",
                         vec_name_raw(vd), vec_name_raw(vs), fp_name(elem));
@@ -736,8 +755,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t dst = rv64_vnum(ins->ops[0].u.preg);
             uint32_t va  = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vb  = rv64_vnum(ins->ops[2].u.preg);
-            uint64_t lo  = (uint64_t)ins->ops[3].u.imm;
-            uint64_t hi  = (uint64_t)ins->ops[4].u.imm;
+            uint32_t nb  = (ins->width > 16u) ? (uint32_t)ins->width : 16u;
             uint32_t seq = ctx->local_lbl_seq++;
             const char *gp_t = gp_name(RV32_SCRATCH_GP2);
 
@@ -746,12 +764,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             bool save_res = false, save_idx = false;
             rv64_pick_shuffle_tmps(dst, va, vb, &t_res, &t_idx, &save_res, &save_idx);
 
-            emit_vsetivli(out, 16u, 8u, false, false);
+            emit_vsetvl(out, nb, 8u, false, false, RV32_SCRATCH_GP2);
             if (save_res || save_idx) {
-                fprintf(out, "\taddi sp, sp, -32\n");
+                fprintf(out, "\taddi sp, sp, -%u\n", nb * 2u);
                 if (save_res) fprintf(out, "\tvse8.v %s, (sp)\n", vec_name_raw(t_res));
                 if (save_idx) {
-                    fprintf(out, "\taddi %s, sp, 16\n", gp_t);
+                    fprintf(out, "\taddi %s, sp, %u\n", gp_t, nb);
                     fprintf(out, "\tvse8.v %s, (%s)\n", vec_name_raw(t_idx), gp_t);
                 }
             }
@@ -759,28 +777,60 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tvle8.v %s, (%s)\n", vec_name_raw(t_idx), gp_t);
             fprintf(out, "\tvrgather.vv %s, %s, %s\n",
                     vec_name_raw(t_res), vec_name_raw(va), vec_name_raw(t_idx));
-            fprintf(out, "\tvmsgtu.vi v0, %s, 15\n", vec_name_raw(t_idx));
-            fprintf(out, "\tvadd.vi %s, %s, -16\n", vec_name_raw(t_idx), vec_name_raw(t_idx));
-            emit_vsetivli(out, 16u, 8u, false, true);
+            if (nb <= 16u) {
+                fprintf(out, "\tvmsgtu.vi v0, %s, 15\n", vec_name_raw(t_idx));
+                fprintf(out, "\tvadd.vi %s, %s, -16\n", vec_name_raw(t_idx), vec_name_raw(t_idx));
+            } else {
+                fprintf(out, "\tli %s, %u\n", gp_t, nb - 1u);
+                fprintf(out, "\tvmsgtu.vx v0, %s, %s\n", vec_name_raw(t_idx), gp_t);
+                fprintf(out, "\tli %s, %u\n", gp_t, nb);
+                fprintf(out, "\tvsub.vx %s, %s, %s\n", vec_name_raw(t_idx), vec_name_raw(t_idx), gp_t);
+            }
+            emit_vsetvl(out, nb, 8u, false, true, MREG_NONE);
             fprintf(out, "\tvrgather.vv %s, %s, %s, v0.t\n",
                     vec_name_raw(t_res), vec_name_raw(vb), vec_name_raw(t_idx));
             if (t_res != dst) {
                 fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(t_res));
             }
             if (save_res || save_idx) {
-                emit_vsetivli(out, 16u, 8u, false, false);
+                emit_vsetvl(out, nb, 8u, false, false, RV32_SCRATCH_GP2);
                 if (save_res) fprintf(out, "\tvle8.v %s, (sp)\n", vec_name_raw(t_res));
                 if (save_idx) {
-                    fprintf(out, "\taddi %s, sp, 16\n", gp_t);
+                    fprintf(out, "\taddi %s, sp, %u\n", gp_t, nb);
                     fprintf(out, "\tvle8.v %s, (%s)\n", vec_name_raw(t_idx), gp_t);
                 }
-                fprintf(out, "\taddi sp, sp, 32\n");
+                fprintf(out, "\taddi sp, sp, %u\n", nb * 2u);
             }
             fprintf(out, "\t.section .rodata\n\t.p2align 4\n");
             fprintf(out, "%sVS_%u_%u:\n", lp, mf->fn_index, seq);
-            fprintf(out, "\t.quad 0x%016" PRIx64 "\n\t.quad 0x%016" PRIx64 "\n", lo, hi);
+            if (nb <= 16u) {
+                uint64_t lo = (uint64_t)ins->ops[3].u.imm;
+                uint64_t hi = (uint64_t)ins->ops[4].u.imm;
+                fprintf(out, "\t.quad 0x%016" PRIx64 "\n\t.quad 0x%016" PRIx64 "\n", lo, hi);
+            } else {
+                const MVecShufMask *sm = &mf->vec_shuf_masks.data[ins->aux_id];
+                for (uint32_t off = 0u; off < nb; off += 8u) {
+                    uint64_t q = 0u;
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        q |= ((uint64_t)sm->bytes[off + b]) << (b * 8u);
+                    }
+                    fprintf(out, "\t.quad 0x%016" PRIx64 "\n", q);
+                }
+            }
             pir_asm_emit_section_directive(out, ctx->mod, target, mf->pir_fn->section,
                                            PIR_GSEG_DATA, false, false, true);
+            return;
+        }
+
+        case MI_VEC_FMA: {
+            uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
+            uint32_t vs1 = rv64_vnum(ins->ops[1].u.preg);
+            uint32_t vs2 = rv64_vnum(ins->ops[2].u.preg);
+            uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
+            uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
+            fprintf(out, "\tvfmacc.vv %s, %s, %s\n",
+                    vec_name_raw(vd), vec_name_raw(vs1), vec_name_raw(vs2));
             return;
         }
 
@@ -808,7 +858,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->op == MI_VEC_FADD) ? "vfadd.vv"
                            : (ins->op == MI_VEC_FSUB) ? "vfsub.vv"
                            : (ins->op == MI_VEC_FMUL) ? "vfmul.vv" : "vfdiv.vv";
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             fprintf(out, "\t%s %s, %s, %s\n", mn,
                     vec_name_raw(vd), vec_name_raw(lhs), vec_name_raw(rhs));
             return;
@@ -819,7 +869,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs  = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             fprintf(out, "\tvrsub.vi %s, %s, 0\n", vec_name_raw(vd), vec_name_raw(vs));
             return;
         }
@@ -830,9 +880,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd  = rv64_vnum(ins->ops[0].u.preg);
             uint32_t lhs = rv64_vnum(ins->ops[1].u.preg);
             uint32_t rhs = rv64_vnum(ins->ops[2].u.preg);
+            uint32_t nb  = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
             const char *mn = (ins->op == MI_VEC_AND) ? "vand.vv"
                            : (ins->op == MI_VEC_OR)  ? "vor.vv" : "vxor.vv";
-            emit_vsetivli(out, 16u, 8u, false, false);
+            emit_vsetvl(out, nb, 8u, false, false, MREG_NONE);
             fprintf(out, "\t%s %s, %s, %s\n", mn,
                     vec_name_raw(vd), vec_name_raw(lhs), vec_name_raw(rhs));
             return;
@@ -845,7 +896,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs  = rv64_vnum(ins->ops[1].u.preg);
             uint32_t vl  = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             if (ins->op == MI_VEC_FSQRT) {
                 fprintf(out, "\tvfsqrt.v %s, %s\n", vec_name_raw(vd), vec_name_raw(vs));
             } else {
@@ -880,7 +931,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             }
             uint32_t a = swap ? rhs : lhs;
             uint32_t b = swap ? lhs : rhs;
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             fprintf(out, "\t%s v0, %s, %s\n", mn, vec_name_raw(a), vec_name_raw(b));
             fprintf(out, "\tvmv.v.i %s, 0\n", vec_name_raw(vd));
             fprintf(out, "\tvmerge.vim %s, %s, -1, v0\n", vec_name_raw(vd), vec_name_raw(vd));
@@ -897,7 +948,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 if (dst != fv) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(dst), vec_name_raw(fv));
                 return;
             }
-            emit_vsetivli(out, 16u, 8u, false, false);
+            uint32_t nb = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
+            emit_vsetvl(out, nb, 8u, false, false, MREG_NONE);
             if (dst != mask && dst != fv) {
                 fprintf(out, "\tvxor.vv %s, %s, %s\n", vec_name_raw(dst), vec_name_raw(tv), vec_name_raw(fv));
                 fprintf(out, "\tvand.vv %s, %s, %s\n", vec_name_raw(dst), vec_name_raw(dst), vec_name_raw(mask));
@@ -922,6 +974,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             bool unord    = (ins->aux_id != 0u);
             uint32_t vl   = pir_isel_vec_arr_lanes(ins->arr);
             uint32_t sew  = (uint32_t)pir_isel_vec_arr_elem_bytes(ins->arr) * 8u;
+            uint32_t nb   = (ins->width >= 16u) ? (uint32_t)ins->width : 16u;
 
             /* ONE (NE, !unord) = (lhs < rhs) || (rhs < lhs);
              * UEQ (EQ, unord)  = !ONE. */
@@ -929,7 +982,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 int base_v = unord ? -1 : 0;
                 int fill_v = unord ? 0 : -1;
                 if (lhs == rhs) {
-                    emit_vsetivli(out, vl, sew, false, false);
+                    emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
                     fprintf(out, "\tvmv.v.i %s, %d\n", vec_name_raw(vd), base_v);
                     return;
                 }
@@ -941,11 +994,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     else { t_res = 1u; save_tmp = true; }
                 }
                 if (save_tmp) {
-                    emit_vsetivli(out, 16u, 8u, false, false);
-                    fprintf(out, "\taddi sp, sp, -16\n");
+                    emit_vsetvl(out, nb, 8u, false, false, MREG_NONE);
+                    fprintf(out, "\taddi sp, sp, -%u\n", nb);
                     fprintf(out, "\tvse8.v %s, (sp)\n", vec_name_raw(t_res));
                 }
-                emit_vsetivli(out, vl, sew, false, false);
+                emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
                 fprintf(out, "\tvmflt.vv v0, %s, %s\n", vec_name_raw(lhs), vec_name_raw(rhs));
                 fprintf(out, "\tvmv.v.i %s, %d\n", vec_name_raw(t_res), base_v);
                 fprintf(out, "\tvmerge.vim %s, %s, %d, v0\n", vec_name_raw(t_res), vec_name_raw(t_res), fill_v);
@@ -955,9 +1008,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(vd), vec_name_raw(t_res));
                 }
                 if (save_tmp) {
-                    emit_vsetivli(out, 16u, 8u, false, false);
+                    emit_vsetvl(out, nb, 8u, false, false, MREG_NONE);
                     fprintf(out, "\tvle8.v %s, (sp)\n", vec_name_raw(t_res));
-                    fprintf(out, "\taddi sp, sp, 16\n");
+                    fprintf(out, "\taddi sp, sp, %u\n", nb);
                 }
                 return;
             }
@@ -986,7 +1039,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             }
             uint32_t a = swap ? rhs : lhs;
             uint32_t b = swap ? lhs : rhs;
-            emit_vsetivli(out, vl, sew, false, false);
+            emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
             fprintf(out, "\t%s v0, %s, %s\n", mn, vec_name_raw(a), vec_name_raw(b));
             fprintf(out, "\tvmv.v.i %s, %d\n", vec_name_raw(vd), inv ? -1 : 0);
             fprintf(out, "\tvmerge.vim %s, %s, %d, v0\n",
@@ -1016,7 +1069,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                         fprintf(out, "\tvmv1r.v v0, %s\n", vec_name_raw(vs));
                         src_v = 0u;
                     }
-                    emit_vsetivli(out, vl, sew, false, false);
+                    emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
                     fprintf(out, "\t%s %s, %s\n", is_s ? "vsext.vf2" : "vzext.vf2",
                             vec_name_raw(vd), vec_name_raw(src_v));
                     return;
@@ -1026,7 +1079,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_TRUNC_D2W: {
                     uint32_t sew = (ck == PIR_VCVT_TRUNC_H2B) ? 8u
                                  : (ck == PIR_VCVT_TRUNC_W2H) ? 16u : 32u;
-                    emit_vsetivli(out, vl, sew, true, false);
+                    emit_vsetvl(out, vl, sew, true, false, MREG_NONE);
                     fprintf(out, "\tvnsrl.wi %s, %s, 0\n", vec_name_raw(vd), vec_name_raw(vs));
                     return;
                 }
@@ -1036,7 +1089,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_UITOFP_D2D: {
                     bool is_s = (ck == PIR_VCVT_SITOFP_W2S || ck == PIR_VCVT_SITOFP_D2D);
                     uint32_t sew = (ck == PIR_VCVT_SITOFP_W2S || ck == PIR_VCVT_UITOFP_W2S) ? 32u : 64u;
-                    emit_vsetivli(out, vl, sew, false, false);
+                    emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
                     fprintf(out, "\t%s %s, %s\n", is_s ? "vfcvt.f.x.v" : "vfcvt.f.xu.v",
                             vec_name_raw(vd), vec_name_raw(vs));
                     return;
@@ -1047,7 +1100,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_FPTOUI_D2D: {
                     bool is_s = (ck == PIR_VCVT_FPTOSI_S2W || ck == PIR_VCVT_FPTOSI_D2D);
                     uint32_t sew = (ck == PIR_VCVT_FPTOSI_S2W || ck == PIR_VCVT_FPTOUI_S2W) ? 32u : 64u;
-                    emit_vsetivli(out, vl, sew, false, false);
+                    emit_vsetvl(out, vl, sew, false, false, MREG_NONE);
                     fprintf(out, "\t%s %s, %s\n", is_s ? "vfcvt.rtz.x.f.v" : "vfcvt.rtz.xu.f.v",
                             vec_name_raw(vd), vec_name_raw(vs));
                     return;
@@ -1058,12 +1111,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                         fprintf(out, "\tvmv1r.v v0, %s\n", vec_name_raw(vs));
                         src_v = 0u;
                     }
-                    emit_vsetivli(out, vl, 32u, true, false);
+                    emit_vsetvl(out, vl, 32u, true, false, MREG_NONE);
                     fprintf(out, "\tvfwcvt.f.f.v %s, %s\n", vec_name_raw(vd), vec_name_raw(src_v));
                     return;
                 }
                 case PIR_VCVT_FPTRUNC_D2S:
-                    emit_vsetivli(out, vl, 32u, true, false);
+                    emit_vsetvl(out, vl, 32u, true, false, MREG_NONE);
                     fprintf(out, "\tvfncvt.f.f.w %s, %s\n", vec_name_raw(vd), vec_name_raw(vs));
                     return;
             }
@@ -1074,11 +1127,11 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vd = rv64_vnum(ins->ops[0].u.preg);
             const char *lo = gp_name(ins->ops[1].u.preg);
             if (ins->op_count < 3u || ins->width == 8u) {
-                emit_vsetivli(out, 1u, 64u, false, false);
+                emit_vsetvl(out, 1u, 64u, false, false, MREG_NONE);
                 fprintf(out, "\tvmv.s.x %s, %s\n", vec_name_raw(vd), lo);
             } else {
                 const char *hi = gp_name(ins->ops[2].u.preg);
-                emit_vsetivli(out, 2u, 64u, false, false);
+                emit_vsetvl(out, 2u, 64u, false, false, MREG_NONE);
                 fprintf(out, "\tvmv.v.x %s, %s\n", vec_name_raw(vd), lo);
                 fprintf(out, "\tvslide1down.vx %s, %s, %s\n",
                         vec_name_raw(vd), vec_name_raw(vd), hi);
@@ -1091,10 +1144,10 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs = rv64_vnum(ins->ops[1].u.preg);
             int64_t word = (ins->op_count >= 3u) ? ins->ops[2].u.imm : 0;
             if (word == 0) {
-                emit_vsetivli(out, 1u, 64u, false, false);
+                emit_vsetvl(out, 1u, 64u, false, false, MREG_NONE);
                 fprintf(out, "\tvmv.x.s %s, %s\n", dst, vec_name_raw(vs));
             } else {
-                emit_vsetivli(out, 2u, 64u, false, false);
+                emit_vsetvl(out, 2u, 64u, false, false, MREG_NONE);
                 fprintf(out, "\tvslidedown.vi v0, %s, 1\n", vec_name_raw(vs));
                 fprintf(out, "\tvmv.x.s %s, v0\n", dst);
             }

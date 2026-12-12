@@ -212,7 +212,10 @@ static bool parse_builtin_type_name(const char *s, PirType *out) {
         { "v4f32",  PIR_VEC_V4F32  }, { "v2f64",  PIR_VEC_V2F64  },
         { "v32i8",  PIR_VEC_V32I8  }, { "v16i16", PIR_VEC_V16I16 },
         { "v8i32",  PIR_VEC_V8I32  }, { "v4i64",  PIR_VEC_V4I64  },
-        { "v8f32",  PIR_VEC_V8F32  }, { "v4f64",  PIR_VEC_V4F64  }
+        { "v8f32",  PIR_VEC_V8F32  }, { "v4f64",  PIR_VEC_V4F64  },
+        { "v64i8",  PIR_VEC_V64I8  }, { "v32i16", PIR_VEC_V32I16 },
+        { "v16i32", PIR_VEC_V16I32 }, { "v8i64",  PIR_VEC_V8I64  },
+        { "v16f32", PIR_VEC_V16F32 }, { "v8f64",  PIR_VEC_V8F64  }
     };
     for (size_t i = 0u; i < sizeof(vecs) / sizeof(vecs[0]); ++i) {
         if (strcmp(s, vecs[i].name) == 0) {

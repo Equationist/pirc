@@ -137,6 +137,12 @@ static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t 
                 case PIR_VEC_V4I64:  return "v4i64";
                 case PIR_VEC_V8F32:  return "v8f32";
                 case PIR_VEC_V4F64:  return "v4f64";
+                case PIR_VEC_V64I8:  return "v64i8";
+                case PIR_VEC_V32I16: return "v32i16";
+                case PIR_VEC_V16I32: return "v16i32";
+                case PIR_VEC_V8I64:  return "v8i64";
+                case PIR_VEC_V16F32: return "v16f32";
+                case PIR_VEC_V8F64:  return "v8f64";
             }
             return "none";
         case PIR_TYPE_NAMED_AGG:
@@ -1406,9 +1412,13 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             break;
 
         case PIR_OP_FMA:
-            if (v->mode == PIR_VERIFY_LIR && v->target &&
-                (!v->target->caps.has_hw_fma || inst->ty.kind != PIR_TYPE_SCALAR)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fma for this type");
+            if (v->mode == PIR_VERIFY_LIR && v->target) {
+                bool fma_ok = (inst->ty.kind == PIR_TYPE_SCALAR && v->target->caps.has_hw_fma) ||
+                              (inst->ty.kind == PIR_TYPE_VECTOR && v->target->caps.has_hw_vec_fma &&
+                               pir_vec_bits(inst->ty.u.vec) <= v->target->caps.max_simd_bits);
+                if (!fma_ok) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fma for this type");
+                }
             }
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 3u);

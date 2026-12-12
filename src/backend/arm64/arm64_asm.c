@@ -81,17 +81,20 @@ static const char *arr_str(MVecArr a) {
         case MARR_8H:   return "8h";
         case MARR_4S:   return "4s";
         case MARR_2D:   return "2d";
-        case MARR_NONE: return "16b";
+        case MARR_NONE:
+        case MARR_32B: case MARR_16H: case MARR_8S:  case MARR_4D:
+        case MARR_64B: case MARR_32H: case MARR_16S: case MARR_8D:
+            return "16b";
     }
     return "16b";
 }
 
 static const char *arr_elem_str(MVecArr a) {
     switch (a) {
-        case MARR_8B:  case MARR_16B: return "b";
-        case MARR_4H:  case MARR_8H:  return "h";
-        case MARR_2S:  case MARR_4S:  return "s";
-        case MARR_2D:                 return "d";
+        case MARR_8B:  case MARR_16B: case MARR_32B: case MARR_64B: return "b";
+        case MARR_4H:  case MARR_8H:  case MARR_16H: case MARR_32H: return "h";
+        case MARR_2S:  case MARR_4S:  case MARR_8S:  case MARR_16S: return "s";
+        case MARR_2D:  case MARR_4D:  case MARR_8D:                 return "d";
         case MARR_NONE:               return "b";
     }
     return "b";
@@ -722,7 +725,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         /* NEON SIMD */
         case MI_A64_VADD:  case MI_A64_VSUB:  case MI_A64_VMUL:
         case MI_A64_VAND:  case MI_A64_VORR:  case MI_A64_VEOR:  case MI_A64_VBSL: case MI_A64_VBIT:
-        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFDIV:
+        case MI_A64_VFADD: case MI_A64_VFSUB: case MI_A64_VFMUL: case MI_A64_VFMLA: case MI_A64_VFDIV:
         case MI_A64_VFMIN: case MI_A64_VFMAX:
         case MI_A64_VCMEQ: case MI_A64_VCMGT: case MI_A64_VCMGE: case MI_A64_VCMHI: case MI_A64_VCMHS:
         case MI_A64_VFCMEQ: case MI_A64_VFCMGT: case MI_A64_VFCMGE:
@@ -738,6 +741,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_VFADD)  ? "fadd"
                           : (ins->op == MI_A64_VFSUB)  ? "fsub"
                           : (ins->op == MI_A64_VFMUL)  ? "fmul"
+                          : (ins->op == MI_A64_VFMLA)  ? "fmla"
                           : (ins->op == MI_A64_VFDIV)  ? "fdiv"
                           : (ins->op == MI_A64_VFMIN)  ? "fmin"
                           : (ins->op == MI_A64_VFMAX)  ? "fmax"

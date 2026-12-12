@@ -111,6 +111,7 @@ static bool x64_is_barrier(const MInst *ins) {
         case MI_X64_MFENCE: case MI_X64_ATOMIC_RMW: case MI_X64_ATOMIC_CAS:
         case MI_X64_MOV_RSP: case MI_X64_PUSH: case MI_X64_POP:
         case MI_X64_IDIV: case MI_X64_DIV: case MI_X64_MUL_1: case MI_X64_IMUL_1:
+        case MI_X64_MULX: case MI_X64_VZEROUPPER:
         case MI_X64_CQO:
             return true;
         default:
@@ -648,6 +649,21 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_x64_mem(&out, false, src, frame_base, off, ins.width, false, scratch, loc);
                 continue;
             }
+            if (ins.op == MI_X64_VFMADD213_RM && ins.op_count >= 4u && ins.ops[2].kind == MOP_SLOT) {
+                uint32_t sid = ins.ops[2].u.slot_id;
+                int64_t off = mf->slots.data[sid].fp_offset + ins.ops[3].u.imm;
+                if (fits_i32(off)) {
+                    ins.ops[2] = mop_preg_use(frame_base);
+                    ins.ops[3] = mop_imm(off);
+                    PIR_VEC_PUSH(&out, ins);
+                } else {
+                    emit_x64_lea_off(&out, X64_SCRATCH_GP0, frame_base, off, loc);
+                    ins.ops[2] = mop_preg_use(X64_SCRATCH_GP0);
+                    ins.ops[3] = mop_imm(0);
+                    PIR_VEC_PUSH(&out, ins);
+                }
+                continue;
+            }
             if ((ins.op == MI_X64_ALU_RM || ins.op == MI_X64_CMP_RM ||
                  ins.op == MI_X64_CMP_MI || ins.op == MI_X64_FP_RM) &&
                 ins.op_count >= 3u && ins.ops[1].kind == MOP_SLOT) {
@@ -783,6 +799,9 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 continue;
             }
             if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
+                if (ins.op == MI_X64_RET && mf->x64_uses_wide_vec && !mf->x64_ret_wide_vec) {
+                    PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+                }
                 if (omit_fp) {
                     for (uint32_t i = n_cs_gp; i-- > 0u; ) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_X64_POP, 8u, loc, mop_preg_def(cs_gp[i])));

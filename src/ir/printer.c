@@ -159,6 +159,12 @@ static const char *vec_name(PirVecType v) {
         case PIR_VEC_V4I64:  return "v4i64";
         case PIR_VEC_V8F32:  return "v8f32";
         case PIR_VEC_V4F64:  return "v4f64";
+        case PIR_VEC_V64I8:  return "v64i8";
+        case PIR_VEC_V32I16: return "v32i16";
+        case PIR_VEC_V16I32: return "v16i32";
+        case PIR_VEC_V8I64:  return "v8i64";
+        case PIR_VEC_V16F32: return "v16f32";
+        case PIR_VEC_V8F64:  return "v8f64";
     }
     return "none";
 }

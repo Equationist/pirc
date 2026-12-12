@@ -245,6 +245,64 @@ if [ -n "$RVCC" ]; then
         echo "FAIL: Linux RV64 ELF snapshot/assemble failed"
         FAIL=$((FAIL + 1))
     fi
+
+    # RVV 1.0 (128-bit rvv, 256-bit rvv256, 512-bit rvv512) + vector FMA live QEMU verification
+    echo "[RV64 gate] Checking RVV 128/256/512-bit (--caps=rvv/rvv256/rvv512) & FMA..."
+    for vf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir; do
+        [ -f "$vf" ] || continue
+        vbase="$(basename "$vf" .pir)"
+        for cap in rvv rvv256 rvv512; do
+            for opt in -O0 -O2; do
+                vasm="$TMP_DIR/${vbase}_${cap}_${opt#-}.s"
+                vobj="$TMP_DIR/${vbase}_${cap}_${opt#-}_s.o"
+                velf="$TMP_DIR/${vbase}_${cap}_${opt#-}_s.elf"
+                dobj="$TMP_DIR/${vbase}_${cap}_${opt#-}_d.o"
+                delf="$TMP_DIR/${vbase}_${cap}_${opt#-}_d.elf"
+                if ! "$BIN" --target=riscv64-unknown-elf --caps="$cap" "$opt" -S "$vf" -o "$vasm" 2>"$TMP_DIR/cg.err"; then
+                    echo "FAIL: RV64 --caps=$cap ($opt) codegen failed on $vf"
+                    cat "$TMP_DIR/cg.err"
+                    FAIL=$((FAIL + 1))
+                    continue
+                fi
+                if ! "$RVCC" --target=riscv64-unknown-elf -march=rv64gcv_zvl512b -mabi=lp64d -c "$vasm" -o "$vobj" 2>"$TMP_DIR/as.err"; then
+                    echo "FAIL: RV64 --caps=$cap ($opt) assemble failed on $vf"
+                    cat "$TMP_DIR/as.err"
+                    FAIL=$((FAIL + 1))
+                    continue
+                fi
+                if ! "$BIN" --target=riscv64-unknown-elf --caps="$cap" "$opt" --direct-obj -c "$vf" -o "$dobj" 2>"$TMP_DIR/cg.err"; then
+                    echo "FAIL: RV64 --caps=$cap ($opt) direct-obj failed on $vf"
+                    cat "$TMP_DIR/cg.err"
+                    FAIL=$((FAIL + 1))
+                    continue
+                fi
+                if [ -n "$RT_OBJS" ] && [ -n "$QEMU_RV64" ]; then
+                    if "$RVLD" -m elf64lriscv -T runtime/rv64_virt.ld $RT_OBJS "$vobj" -o "$velf" 2>"$TMP_DIR/ld.err" && \
+                       "$RVLD" -m elf64lriscv -T runtime/rv64_virt.ld $RT_OBJS "$dobj" -o "$delf" 2>"$TMP_DIR/ld.err" && \
+                       "$QEMU_RV64" -machine virt -cpu rv64,v=true,vlen=512 -nographic -monitor none -bios none \
+                           -semihosting-config enable=on,target=native -kernel "$velf" >/dev/null 2>&1 && \
+                       "$QEMU_RV64" -machine virt -cpu rv64,v=true,vlen=512 -nographic -monitor none -bios none \
+                           -semihosting-config enable=on,target=native -kernel "$delf" >/dev/null 2>&1; then
+                        PASS=$((PASS + 1))
+                    else
+                        echo "FAIL: RV64 --caps=$cap ($opt) QEMU VLEN=512 execution failed on $vf"
+                        FAIL=$((FAIL + 1))
+                        continue
+                    fi
+                else
+                    PASS=$((PASS + 1))
+                fi
+            done
+        done
+    done
+    if grep -q 'vfmacc\.vv' "$TMP_DIR/46_loopvec_avx2_avx512_fma_rvv512_O2.s" && \
+       grep -q 'vsetvli' "$TMP_DIR/46_loopvec_avx2_avx512_fma_rvv512_O2.s"; then
+        echo "  RVV 128/256/512-bit + FMA (QEMU VLEN=512 & direct-obj) PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: RV64 --caps=rvv512 -O2 did not emit expected 512-bit RVV vfmacc.vv / vsetvli"
+        FAIL=$((FAIL + 1))
+    fi
 fi
 
 # Byte-identical determinism check

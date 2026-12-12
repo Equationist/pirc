@@ -74,7 +74,17 @@ const char *opt_pir_target = "x86_64-unknown-linux-gnu";
 const char *opt_pir_target = "aarch64-apple-darwin";
 #endif
 int opt_pir_opt_level = 2;
+const char *opt_pir_caps;
 StringArray opt_ld_flags;
+
+static void append_pir_cap(const char *cap) {
+  if (!cap || !cap[0]) return;
+  if (!opt_pir_caps || !opt_pir_caps[0]) {
+    opt_pir_caps = strdup(cap);
+  } else {
+    opt_pir_caps = format("%s,%s", opt_pir_caps, cap);
+  }
+}
 PirTargetInfo pir_tinfo;
 
 static void copy_field(char *dst, size_t cap, const char *val) {
@@ -818,6 +828,40 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     if (startswith(argv[i], &arg, "--target=") || take_arg(argv, &i, &arg, "--target") ||
         take_arg(argv, &i, &arg, "-target")) {
       opt_pir_target = arg;
+      continue;
+    }
+    if (startswith(argv[i], &arg, "--caps=") || take_arg(argv, &i, &arg, "--caps")) {
+      append_pir_cap(arg);
+      continue;
+    }
+    if (!strcmp(argv[i], "-mavx2")) {
+      append_pir_cap("avx2");
+      continue;
+    }
+    if (!strcmp(argv[i], "-mavx512f") || !strcmp(argv[i], "-mavx512bw") ||
+        !strcmp(argv[i], "-mavx512dq") || !strcmp(argv[i], "-mavx512vl")) {
+      append_pir_cap("avx512");
+      continue;
+    }
+    if (!strcmp(argv[i], "-mfma")) {
+      append_pir_cap("fma");
+      continue;
+    }
+    if (!strcmp(argv[i], "-mbmi2")) {
+      append_pir_cap("bmi2");
+      continue;
+    }
+    if (startswith(argv[i], &arg, "-march=")) {
+      if (!strcmp(arg, "x86-64-v4") || !strcmp(arg, "skylake-avx512") ||
+          !strcmp(arg, "icelake-client") || !strcmp(arg, "icelake-server") ||
+          !strcmp(arg, "tigerlake") || !strcmp(arg, "sapphirerapids") ||
+          !strcmp(arg, "znver4") || !strcmp(arg, "znver5")) {
+        append_pir_cap("x86-64-v4");
+      } else if (!strcmp(arg, "x86-64-v3") || !strcmp(arg, "haswell") ||
+                 !strcmp(arg, "broadwell") || !strcmp(arg, "skylake") ||
+                 !strcmp(arg, "znver1") || !strcmp(arg, "znver2") || !strcmp(arg, "znver3")) {
+        append_pir_cap("x86-64-v3");
+      }
       continue;
     }
 
@@ -1588,6 +1632,10 @@ int main(int argc, char **argv) {
         strarray_push(&pargs, opt_pirc ? opt_pirc : default_as);
         strarray_push(&pargs, "--target");
         strarray_push(&pargs, opt_pir_target);
+        if (opt_pir_caps && opt_pir_caps[0]) {
+          strarray_push(&pargs, "--caps");
+          strarray_push(&pargs, opt_pir_caps);
+        }
         strarray_push(&pargs, opt_pir_opt_level == 0 ? "-O0" : opt_pir_opt_level == 1 ? "-O1" : opt_pir_opt_level == 2 ? "-O2" : "-O3");
         strarray_push(&pargs, "-S");
         strarray_push(&pargs, tmp);

@@ -1035,7 +1035,10 @@ bool pir_lower_universal_ops(PirModule *mod, const PirTargetSpec *target, PirDia
                     break;
                 } else if (op_is_universal_math(copy.op)) {
                     if (copy.ty.kind == PIR_TYPE_VECTOR) {
-                        if (!expand_vec_universal(mod, target, fi, b, &new_insts, &copy, diag)) {
+                        if (copy.op == PIR_OP_FMA && target->caps.has_hw_vec_fma &&
+                            target->caps.max_simd_bits >= 128u) {
+                            PIR_VEC_PUSH(&new_insts, iid);
+                        } else if (!expand_vec_universal(mod, target, fi, b, &new_insts, &copy, diag)) {
                             PIR_VEC_FREE(&new_insts);
                             return false;
                         }

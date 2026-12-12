@@ -88,6 +88,8 @@ static MVecArr pir_vec_to_arr(PirVecType v) {
         case PIR_VEC_NONE:
         case PIR_VEC_V32I8: case PIR_VEC_V16I16: case PIR_VEC_V8I32:
         case PIR_VEC_V4I64: case PIR_VEC_V8F32:  case PIR_VEC_V4F64:
+        case PIR_VEC_V64I8: case PIR_VEC_V32I16: case PIR_VEC_V16I32:
+        case PIR_VEC_V8I64: case PIR_VEC_V16F32: case PIR_VEC_V8F64:
             return MARR_NONE;
     }
     return MARR_NONE;
@@ -2231,8 +2233,16 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg a = mat_op(c, &inst->operands[0], loc);
             MVReg b = mat_op(c, &inst->operands[1], loc);
             MVReg cv = mat_op(c, &inst->operands[2], loc);
-            emit(c, minst_make_4(MI_A64_FMADD, w, loc,
-                mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b), mop_vreg_use(cv)));
+            if (inst->ty.kind == PIR_TYPE_VECTOR) {
+                emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(dst0), mop_vreg_use(cv)));
+                MInst v = minst_make_3(MI_A64_VFMLA, w, loc,
+                    mop_vreg_defuse(dst0), mop_vreg_use(a), mop_vreg_use(b));
+                v.arr = pir_vec_to_arr(inst->ty.u.vec);
+                emit(c, v);
+            } else {
+                emit(c, minst_make_4(MI_A64_FMADD, w, loc,
+                    mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(b), mop_vreg_use(cv)));
+            }
             return true;
         }
 

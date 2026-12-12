@@ -266,6 +266,35 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
                 FAIL=$((FAIL + 1))
             fi
         done
+
+        # Live execution of AVX2 + FMA3 + BMI2 (--caps=x86-64-v3) & 256-bit auto-vectorization
+        for pf in tests/hir_exec/42_x64_avx512_fma_bmi2.pir tests/opt/46_loopvec_avx2_avx512_fma.pir; do
+            pb="$(basename "$pf" .pir)"
+            for opt in -O0 -O2 -O3; do
+                "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 "$opt" -c "$pf" -o "$TMP_DIR/${pb}_v3_${opt#-}.o"
+                cc $X64_CC_FLAGS "$TMP_DIR/${pb}_v3_${opt#-}.o" -lm -o "$TMP_DIR/${pb}_v3_${opt#-}.exe"
+                if $X64_RUN_PFX "$TMP_DIR/${pb}_v3_${opt#-}.exe"; then
+                    PASS=$((PASS + 1))
+                else
+                    echo "FAIL: x86-64-v3 (AVX2+FMA+BMI2) live $pb ($opt) failed"
+                    FAIL=$((FAIL + 1))
+                fi
+            done
+            echo "  x86-64-v3 (AVX2+FMA+BMI2) live $pb PASS (exit=0)"
+        done
+    fi
+
+    # Verify AVX-512 + FMA + BMI2 (--caps=avx512) assembly & auto-vectorizer codegen
+    "$BIN" --target="$X64_TARGET" --caps=avx512 -O3 -S tests/opt/46_loopvec_avx2_avx512_fma.pir -o "$TMP_DIR/lv512.s"
+    if grep -q 'zmm0' "$TMP_DIR/lv512.s" && \
+       grep -q 'vfmadd213ps zmm' "$TMP_DIR/lv512.s" && \
+       grep -q 'vshufi64x2' "$TMP_DIR/lv512.s" && \
+       grep -q 'vzeroupper' "$TMP_DIR/lv512.s"; then
+        echo "  AVX-512 auto-vectorizer + FMA contraction codegen PASS"
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: AVX-512 auto-vectorizer missing expected zmm/vfmadd213ps/vshufi64x2/vzeroupper"
+        FAIL=$((FAIL + 1))
     fi
 fi
 

@@ -60,7 +60,10 @@ static void emit_vec_mem_at_off(MInstVec *out, bool is_load, MPReg reg,
                                 MPReg base, int64_t off, uint8_t width, MVecArr arr,
                                 MPReg addr_scratch, uint32_t loc) {
     MOpcode op = is_load ? MI_VEC_LD : MI_VEC_ST;
-    MVecArr use_arr = (arr != MARR_NONE) ? arr : ((width == 8u) ? MARR_8B : MARR_16B);
+    MVecArr use_arr = (arr != MARR_NONE) ? arr
+                    : (width == 8u) ? MARR_8B
+                    : (width == 32u) ? MARR_32B
+                    : (width == 64u) ? MARR_64B : MARR_16B;
     if (off >= -2048 && off <= 2047) {
         MInst m = minst_make_3(op, width, loc,
                                is_load ? mop_preg_def(reg) : mop_preg_use(reg),
@@ -190,8 +193,8 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_COPY) {
                 MPReg d = ins.ops[0].u.preg, s = ins.ops[1].u.preg;
                 if (d != s) {
-                    if (ins.width == 16u) {
-                        /* Keep as MI_COPY width 16u for vector register copy
+                    if (ins.width >= 16u) {
+                        /* Keep as MI_COPY width >= 16u for vector register copy
                          * (vori.b on LoongArch64 LSX, vmv1r.v on RV64 RVV). */
                         PIR_VEC_PUSH(&out, ins);
                     } else if (rv32_is_fp_preg(d)) {
@@ -206,10 +209,10 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
-                /* Spill loads (op_count==2) are 8B GP or 4B/8B/16B FP/vec; direct alloca loads carry width/is_signed/arr. */
+                /* Spill loads (op_count==2) are 8B GP or 4B/8B/16B/32B/64B FP/vec; direct alloca loads carry width/is_signed/arr. */
                 bool is_s = (ins.op_count >= 3u) ? ins.is_signed : true;
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(dst)) ? ins.width : 8u;
-                if (w == 16u || ins.arr != MARR_NONE) {
+                if (w >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, true, dst, frame_base, off, w, ins.arr, RV32_SCRATCH_GP1, loc);
                 } else {
                     emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
@@ -220,7 +223,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(src)) ? ins.width : 8u;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                if (w == 16u || ins.arr != MARR_NONE) {
+                if (w >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, false, src, frame_base, off, w, ins.arr, sc, loc);
                 } else {
                     emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
@@ -233,7 +236,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + ins.ops[1].u.imm;
-                if (ins.width == 16u || ins.arr != MARR_NONE) {
+                if (ins.width >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, true, dst, frame_base, off, ins.width, ins.arr, RV32_SCRATCH_GP1, loc);
                 } else {
                     emit_mem_at_off(&out, true, dst, frame_base, off, ins.width, true, RV32_SCRATCH_GP1, loc);
@@ -241,7 +244,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
-                if (ins.width == 16u || ins.arr != MARR_NONE) {
+                if (ins.width >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, ins.arr, sc, loc);
                 } else {
                     emit_mem_at_off(&out, false, src, RV32_SP, ins.ops[1].u.imm, ins.width, false, sc, loc);

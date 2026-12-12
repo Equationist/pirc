@@ -32,6 +32,7 @@ void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
 bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
+void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
 
 /* Centralized instruction effect flags (single source of truth for all opt passes) */
