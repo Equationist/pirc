@@ -13,7 +13,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
+TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 ZIG_PIR="${ZIG_PIR:-$ROOT/frontends/zig-pir/bin/zig-pir}"
 TMP_DIR="$ROOT/frontends/zig-pir/build/test_out"
 mkdir -p "$TMP_DIR"
@@ -40,7 +44,7 @@ run_one() {
     local bin_x64="$TMP_DIR/${name}_x64_o2"
 
     # 1. Emit PIR & verify HIR
-    if ! "$ZIG_PIR" --target=aarch64-apple-darwin --emit-pir "$src" -o "$pir"; then
+    if ! "$ZIG_PIR" --target="$TARGET" --emit-pir "$src" -o "$pir"; then
         echo "  FAIL [$name]: zig-pir --emit-pir failed"
         FAIL=$((FAIL + 1))
         return
@@ -65,31 +69,31 @@ run_one() {
         fi
     fi
 
-    # 3. Native ARM64 (-O0 and -O2)
-    if ! "$ZIG_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -O0 "$src" -o "$bin_o0"; then
-        echo "  FAIL [$name]: native arm64 -O0 build failed"
+    # 3. Native host target (-O0 and -O2)
+    if ! "$ZIG_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "$src" -o "$bin_o0"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o0"; then
-        echo "  FAIL [$name]: native arm64 -O0 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
 
-    if ! "$ZIG_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -O2 "$src" -o "$bin_o2"; then
-        echo "  FAIL [$name]: native arm64 -O2 build failed"
+    if ! "$ZIG_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "$src" -o "$bin_o2"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o2"; then
-        echo "  FAIL [$name]: native arm64 -O2 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
-    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+    if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
         if ! "$ZIG_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64"; then
             echo "  FAIL [$name]: x86_64 -O2 build failed"
             FAIL=$((FAIL + 1))
@@ -115,12 +119,12 @@ done
 echo "[zig-pir] Debug-mode safety & loc directives check..."
 DBG_PIR="$TMP_DIR/17_debug.pir"
 DBG_BIN="$TMP_DIR/17_debug_arm64"
-if "$ZIG_PIR" --zig-mode=Debug --target=aarch64-apple-darwin --emit-pir "$ROOT/tests/zig/17_safety_debug_mode.zig" -o "$DBG_PIR" \
+if "$ZIG_PIR" --zig-mode=Debug --target="$TARGET" --emit-pir "$ROOT/tests/zig/17_safety_debug_mode.zig" -o "$DBG_PIR" \
     && grep -q "^    loc " "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR" \
     && "$PIRC" --interp -O0 "$DBG_PIR" \
     && "$PIRC" --interp -O2 "$DBG_PIR" \
-    && "$ZIG_PIR" --pirc="$PIRC" --zig-mode=Debug --target=aarch64-apple-darwin -O2 "$ROOT/tests/zig/17_safety_debug_mode.zig" -o "$DBG_BIN" \
+    && "$ZIG_PIR" --pirc="$PIRC" --zig-mode=Debug --target="$TARGET" -O2 "$ROOT/tests/zig/17_safety_debug_mode.zig" -o "$DBG_BIN" \
     && "$DBG_BIN"; then
     echo "  PASS [zig-mode=Debug safety & loc]"
     PASS=$((PASS + 1))

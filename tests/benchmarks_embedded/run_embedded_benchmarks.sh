@@ -10,11 +10,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
 OPT="${OPT:--O2}"
-T2_CC="${PIRC_THUMB2_CC:-/usr/local/opt/llvm/bin/clang}"
-T2_LD="${PIRC_THUMB2_LD:-/usr/local/opt/llvm@17/bin/ld.lld}"
-T2_QEMU="${PIRC_THUMB2_QEMU:-/opt/homebrew/bin/qemu-system-arm}"
+T2_CC="${PIRC_THUMB2_CC:-$(pir_find_tool /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang || echo clang)}"
+T2_LD="${PIRC_THUMB2_LD:-$(pir_find_tool /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld || echo ld.lld)}"
+T2_QEMU="${PIRC_THUMB2_QEMU:-$(pir_find_tool qemu-system-arm /opt/homebrew/bin/qemu-system-arm /usr/local/bin/qemu-system-arm || echo qemu-system-arm)}"
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/pirc_emb_bench.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT
 

@@ -23,16 +23,26 @@ FAIL=0
 
 echo "=== Windows (x86_64 & aarch64 PE/COFF) Test Suite (compiler: $PIRC) ==="
 
+ROOT_W="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lib/host_env.sh
+. "$ROOT_W/tests/lib/host_env.sh"
+
 # Build native in-memory PE/COFF live runners
 X64_RUN="$TMPDIR_W/win64_coff_run"
 A64_RUN="$TMPDIR_W/win64_a64_coff_run"
 HAVE_X64_RUN=0
 HAVE_A64_RUN=0
 
-if cc -arch x86_64 -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_coff_run.c -o "$X64_RUN" -lm 2>/dev/null; then
-    HAVE_X64_RUN=1
+if [ "$PIR_HOST_OS" = "Darwin" ]; then
+    if cc -arch x86_64 -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_coff_run.c -o "$X64_RUN" -lm 2>/dev/null; then
+        HAVE_X64_RUN=1
+    fi
+elif [ "$PIR_HOST_ARCH_NORM" = "x86_64" ]; then
+    if cc -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_coff_run.c -o "$X64_RUN" -lm 2>/dev/null; then
+        HAVE_X64_RUN=1
+    fi
 fi
-if [ "$(uname -m)" = "arm64" ] && cc -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_a64_coff_run.c -o "$A64_RUN" -lm 2>/dev/null; then
+if [ "$PIR_HOST_ARCH_NORM" = "aarch64" ] && cc -std=c99 -O2 -Wall -Wextra tests/windows_exec/win64_a64_coff_run.c -o "$A64_RUN" -lm 2>/dev/null; then
     HAVE_A64_RUN=1
 fi
 

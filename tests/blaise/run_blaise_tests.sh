@@ -15,7 +15,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
+TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 BLAISE_PIR="${BLAISE_PIR:-$ROOT/frontends/blaise-pir/bin/blaise-pir}"
 BLAISE_UPSTREAM="${BLAISE_UPSTREAM:-$ROOT/frontends/blaise-pir/build/upstream/blaise/compiler/target/blaise}"
 BLAISE_RTL_SRC="$ROOT/frontends/blaise-pir/build/upstream/blaise/compiler/src/main/pascal"
@@ -70,7 +74,7 @@ run_one() {
     fi
 
     # 2. Emit PIR & verify HIR
-    if ! "$BLAISE_PIR" --target=aarch64-apple-darwin --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
+    if ! "$BLAISE_PIR" --target="$TARGET" --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
         echo "  FAIL [$name]: blaise-pir --emit-pir failed:"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
@@ -113,45 +117,45 @@ run_one() {
             ;;
     esac
 
-    # 4. Native ARM64 (-O0 and -O2)
-    if ! "$BLAISE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native arm64 -O0 build failed:"
+    # 4. Native host target (-O0 and -O2)
+    if ! "$BLAISE_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed:"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o0" >"$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native arm64 -O0 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native arm64 -O0 output mismatch vs upstream blaise:"
+        echo "  FAIL [$name]: native $TARGET -O0 output mismatch vs upstream blaise:"
         diff -u "$ref_out" "$TMP_DIR/${name}_o0.out" || true
         FAIL=$((FAIL + 1))
         return
     fi
 
-    if ! "$BLAISE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native arm64 -O2 build failed:"
+    if ! "$BLAISE_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed:"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o2" >"$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native arm64 -O2 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native arm64 -O2 output mismatch vs upstream blaise:"
+        echo "  FAIL [$name]: native $TARGET -O2 output mismatch vs upstream blaise:"
         diff -u "$ref_out" "$TMP_DIR/${name}_o2.out" || true
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 5. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
-    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+    if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
         if ! "$BLAISE_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
             echo "  FAIL [$name]: x86_64 -O2 build failed:"
             cat "$TMP_DIR/${name}_x64.err"
@@ -183,7 +187,7 @@ done
 # 6. Debug loc directives check
 echo "[blaise-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
-if "$BLAISE_PIR" -g --target=aarch64-apple-darwin --emit-pir "$ROOT/tests/blaise/01_arith_and_bits.pas" -o "$DBG_PIR" \
+if "$BLAISE_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/blaise/01_arith_and_bits.pas" -o "$DBG_PIR" \
     && grep -q "^    loc 0," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"

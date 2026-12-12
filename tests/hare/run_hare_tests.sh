@@ -15,7 +15,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
+TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 HARE_PIR="${HARE_PIR:-$ROOT/frontends/hare-pir/bin/hare-pir}"
 TMP_DIR="$ROOT/frontends/hare-pir/build/test_out"
 mkdir -p "$TMP_DIR"
@@ -47,7 +51,7 @@ run_one() {
     fi
 
     # 1. Emit PIR & verify HIR
-    if ! "$HARE_PIR" --target=aarch64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
+    if ! "$HARE_PIR" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
         echo "  FAIL [$name]: hare-pir --emit-pir failed:"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
@@ -76,33 +80,33 @@ run_one() {
         fi
     fi
 
-    # 3. Native ARM64 (-O0 and -O2)
-    if ! "$HARE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native arm64 -O0 build failed:"
+    # 3. Native host target (-O0 and -O2)
+    if ! "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed:"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o0"; then
-        echo "  FAIL [$name]: native arm64 -O0 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
 
-    if ! "$HARE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native arm64 -O2 build failed:"
+    if ! "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed:"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o2"; then
-        echo "  FAIL [$name]: native arm64 -O2 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
-    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+    if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
         if ! "$HARE_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
             echo "  FAIL [$name]: x86_64 -O2 build failed:"
             cat "$TMP_DIR/${name}_x64.err"
@@ -134,8 +138,8 @@ echo "[hare-pir] Multi-module check (m_helper.ha + 14_multi_module.ha)..."
 MOD_TD="$TMP_DIR/m_helper.td"
 MOD_O="$TMP_DIR/m_helper_arm64.o"
 MOD_BIN="$TMP_DIR/14_multi_module_arm64"
-if "$HARE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -N m_helper -t "$MOD_TD" -O2 -c "$ROOT/tests/hare/m_helper.ha" -o "$MOD_O" \
-    && HARE_TD_m_helper="$MOD_TD" "$HARE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin -O2 "$ROOT/tests/hare/14_multi_module.ha" "$MOD_O" -o "$MOD_BIN" \
+if "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" -N m_helper -t "$MOD_TD" -O2 -c "$ROOT/tests/hare/m_helper.ha" -o "$MOD_O" \
+    && HARE_TD_m_helper="$MOD_TD" "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "$ROOT/tests/hare/14_multi_module.ha" "$MOD_O" -o "$MOD_BIN" \
     && "$MOD_BIN"; then
     echo "  PASS [14_multi_module]"
     PASS=$((PASS + 1))
@@ -147,7 +151,7 @@ fi
 # 6. Debug loc directives check
 echo "[hare-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
-if "$HARE_PIR" -g --target=aarch64-apple-darwin --emit-pir "$ROOT/tests/hare/01_arith_and_bits.ha" -o "$DBG_PIR" \
+if "$HARE_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/hare/01_arith_and_bits.ha" -o "$DBG_PIR" \
     && grep -q "^    loc 1," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"

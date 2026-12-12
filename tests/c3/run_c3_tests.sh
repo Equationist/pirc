@@ -15,7 +15,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
+TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 C3_PIR="${C3_PIR:-$ROOT/frontends/c3-pir/bin/c3-pir}"
 C3_UPSTREAM="${C3_UPSTREAM:-$ROOT/frontends/c3-pir/build/upstream/c3-release/c3c}"
 TMP_DIR="$ROOT/frontends/c3-pir/build/test_out"
@@ -82,7 +86,7 @@ run_one() {
     fi
 
     # 2. Emit PIR & verify HIR
-    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --target=aarch64-apple-darwin --emit-pir "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
+    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --target="$TARGET" --emit-pir "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
         echo "  FAIL [$name]: c3-pir --emit-pir failed:"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
@@ -123,45 +127,45 @@ run_one() {
         fi
     fi
 
-    # 4. Native ARM64 (-O0 and -O2)
-    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --pirc="$PIRC" --target=aarch64-apple-darwin -O0 "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native arm64 -O0 build failed:"
+    # 4. Native host target (-O0 and -O2)
+    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --pirc="$PIRC" --target="$TARGET" -O0 "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed:"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o0" >"$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native arm64 -O0 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native arm64 -O0 output mismatch vs upstream c3c:"
+        echo "  FAIL [$name]: native $TARGET -O0 output mismatch vs upstream c3c:"
         diff -u "$ref_out" "$TMP_DIR/${name}_o0.out" || true
         FAIL=$((FAIL + 1))
         return
     fi
 
-    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --pirc="$PIRC" --target=aarch64-apple-darwin -O2 "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native arm64 -O2 build failed:"
+    if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --pirc="$PIRC" --target="$TARGET" -O2 "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed:"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! "$bin_o2" >"$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native arm64 -O2 execution returned non-zero ($?)"
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($?)"
         FAIL=$((FAIL + 1))
         return
     fi
     if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native arm64 -O2 output mismatch vs upstream c3c:"
+        echo "  FAIL [$name]: native $TARGET -O2 output mismatch vs upstream c3c:"
         diff -u "$ref_out" "$TMP_DIR/${name}_o2.out" || true
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 5. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
-    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+    if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
         if ! "$C3_PIR" ${stdlib_flags[@]+"${stdlib_flags[@]}"} --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" ${extra_srcs[@]+"${extra_srcs[@]}"} -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
             echo "  FAIL [$name]: x86_64 -O2 build failed:"
             cat "$TMP_DIR/${name}_x64.err"
@@ -193,7 +197,7 @@ done
 # 6. Debug loc directives check
 echo "[c3-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/03_debug.pir"
-if "$C3_PIR" --no-stdlib -g --target=aarch64-apple-darwin --emit-pir "$ROOT/tests/c3/03_control_flow.c3" -o "$DBG_PIR" 2>"$TMP_DIR/dbg.err" \
+if "$C3_PIR" --no-stdlib -g --target="$TARGET" --emit-pir "$ROOT/tests/c3/03_control_flow.c3" -o "$DBG_PIR" 2>"$TMP_DIR/dbg.err" \
     && grep -q "^    loc 0," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR" 2>>"$TMP_DIR/dbg.err"; then
     echo "  PASS [debug loc directives]"

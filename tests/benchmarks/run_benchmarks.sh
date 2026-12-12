@@ -5,11 +5,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=../lib/host_env.sh
+. "$ROOT_DIR/tests/lib/host_env.sh"
+
 BENCH_DIR="$ROOT_DIR/tests/benchmarks"
 BUILD_DIR="$ROOT_DIR/build/m7_benchmarks"
 PIRC="${PIRC:-$ROOT_DIR/build/pirc}"
-CC="${CC:-clang}"
-TARGET="${TARGET:-aarch64-apple-darwin}"
+CC="${CC:-cc}"
+TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 ITERS="${ITERS:-5}"
 THRESHOLD_PCT="${THRESHOLD_PCT:-80}"
 
@@ -39,9 +42,9 @@ for b in "${BENCHES[@]}"; do
     p_asm="$BUILD_DIR/${b}_pir.s"
     p_bin="$BUILD_DIR/${b}_pir"
 
-    "$CC" -std=c99 -O2 -Wall -Wextra -Werror "$BENCH_DIR/bench_harness.c" "$bdir/ref.c" -o "$c_bin"
+    "$CC" -std=c99 -O2 -Wall -Wextra -Werror "$BENCH_DIR/bench_harness.c" "$bdir/ref.c" -lm -o "$c_bin"
     "$PIRC" --target "$TARGET" -O2 --emit-asm "$bdir/impl.pir" -o "$p_asm"
-    "$CC" -std=c99 -O2 -Wall -Wextra -Werror "$BENCH_DIR/bench_harness.c" "$p_asm" -o "$p_bin"
+    "$CC" -std=c99 -O2 -Wall -Wextra -Werror "$BENCH_DIR/bench_harness.c" "$p_asm" -lm -o "$p_bin"
 
     c_out="$("$c_bin" "$ITERS")"
     p_out="$("$p_bin" "$ITERS")"

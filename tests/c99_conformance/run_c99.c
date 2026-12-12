@@ -1333,7 +1333,7 @@ static void print_usage(void) {
         "  --filter REGEX     Regex filter on test ID\n"
         "  --std STD          C standard mode: c99, c11, c17 [default: c99]\n"
         "  --opt OPT          Optimization level: O0, O1, O2, -O0, -O1, -O2, all [default: O2]\n"
-        "  --target TRIPLE    Target triple [default: aarch64-apple-darwin]\n"
+        "  --target TRIPLE    Target triple [default: host]\n"
         "  --compiler COMP    'slimcc' or reference host C compiler (e.g. 'clang') [default: slimcc]\n"
         "  --slimcc PATH      Path to cc-pir binary\n"
         "  --pirc PATH        Path to pirc binary\n"

@@ -1019,8 +1019,10 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
         StrVec lcmd;
         sv_init(&lcmd);
         sv_push_dup(&lcmd, "cc");
-        sv_push_dup(&lcmd, "-arch");
-        sv_push_dup(&lcmd, arch);
+        if (strstr(cfg->target, "apple-darwin") != NULL) {
+            sv_push_dup(&lcmd, "-arch");
+            sv_push_dup(&lcmd, arch);
+        }
         sv_push_dup(&lcmd, obj);
         sv_push_dup(&lcmd, "-lm");
         for (size_t i = 0; i < tc->directives.ldflags.len; i++) {
@@ -1133,8 +1135,10 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
         StrVec lcmd;
         sv_init(&lcmd);
         sv_push_dup(&lcmd, "cc");
-        sv_push_dup(&lcmd, "-arch");
-        sv_push_dup(&lcmd, arch);
+        if (strstr(cfg->target, "apple-darwin") != NULL) {
+            sv_push_dup(&lcmd, "-arch");
+            sv_push_dup(&lcmd, arch);
+        }
         for (size_t i = 0; i < objs.len; i++) {
             sv_push_dup(&lcmd, objs.items[i]);
         }
@@ -1334,7 +1338,7 @@ static void print_usage(void) {
         "  --filter REGEX     Regex filter on test ID\n"
         "  --std STD          C standard mode: c17, c11, c99 [default: c17]\n"
         "  --opt OPT          Optimization level: O0, O1, O2, -O0, -O1, -O2, all [default: O2]\n"
-        "  --target TRIPLE    Target triple [default: aarch64-apple-darwin]\n"
+        "  --target TRIPLE    Target triple [default: host]\n"
         "  --compiler COMP    'slimcc' or reference host C compiler (e.g. 'clang') [default: slimcc]\n"
         "  --slimcc PATH      Path to cc-pir binary\n"
         "  --pirc PATH        Path to pirc binary\n"
@@ -1376,7 +1380,18 @@ int main(int argc, char **argv) {
     snprintf(cfg.compiler, sizeof(cfg.compiler), "slimcc");
     snprintf(cfg.slimcc, sizeof(cfg.slimcc), "%s/frontends/cc-pir/cc-pir", root_dir);
     snprintf(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", root_dir);
+    /* Default target triple matches host OS and architecture. */
+#if defined(__APPLE__) && defined(__aarch64__)
     snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");
+#elif defined(__APPLE__) && defined(__x86_64__)
+    snprintf(cfg.target, sizeof(cfg.target), "x86_64-apple-darwin");
+#elif defined(__linux__) && defined(__aarch64__)
+    snprintf(cfg.target, sizeof(cfg.target), "aarch64-unknown-linux-gnu");
+#elif defined(__linux__) && defined(__x86_64__)
+    snprintf(cfg.target, sizeof(cfg.target), "x86_64-unknown-linux-gnu");
+#else
+    snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");
+#endif
     snprintf(cfg.std, sizeof(cfg.std), "c17");
     cfg.timeout_s = 15.0;
     cfg.verify_pir = false;

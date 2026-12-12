@@ -6,6 +6,10 @@
 #ifndef BENCH_C_HARNESS_H
 #define BENCH_C_HARNESS_H
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

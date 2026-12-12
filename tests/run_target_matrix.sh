@@ -181,9 +181,11 @@ OBJ_TARGETS=(
   "aarch64-unknown-netbsd"
   "aarch64-unknown-elf"
 )
-# Only run macOS/cross-clang targets when appropriate assembler is present
+# Only run cross-target assembly when an upstream LLVM clang (supporting ELF/PE/Mach-O) is present
 HAVE_LLVM_CLANG=0
 if [ -x /opt/homebrew/opt/llvm/bin/clang ] || [ -x /usr/local/opt/llvm/bin/clang ]; then
+  HAVE_LLVM_CLANG=1
+elif [ "$(uname -s)" != "Darwin" ] && command -v clang >/dev/null 2>&1; then
   HAVE_LLVM_CLANG=1
 fi
 

@@ -12,6 +12,10 @@
 
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=lib/host_env.sh
+. "$ROOT/tests/lib/host_env.sh"
+
 BIN="${1:-./build/pirc}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_dirobj.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -24,19 +28,42 @@ OBJDUMP="$(xcrun -f objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null |
 PASS=0
 FAIL=0
 
-echo "=== Direct Object Emission Gate (compiler: $BIN) ==="
+echo "=== Direct Object Emission Gate (compiler: $BIN, host: $PIR_HOST_TRIPLE) ==="
 
-# Compile runtime support objects for macOS arm64 and x86_64
+# Compile runtime support objects for available native execution targets
+HAVE_A64=0
 RT_A64="$TMP_DIR/pir_rt_a64.o"
 OS_A64="$TMP_DIR/pir_os_a64.o"
-cc -arch arm64 -O2 -c runtime/pir_rt.c -o "$RT_A64"
-cc -arch arm64 -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_A64"
+A64_CC_ARCH=""
+A64_TRIPLE=""
+if [ "$PIR_HOST_OS" = "Darwin" ] && [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+    A64_CC_ARCH="-arch arm64"
+    A64_TRIPLE="aarch64-apple-darwin"
+elif [ "$PIR_HOST_OS" = "Linux" ] && [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+    A64_TRIPLE="aarch64-unknown-linux-gnu"
+fi
+if [ -n "$A64_TRIPLE" ] && \
+   cc $A64_CC_ARCH -O2 -c runtime/pir_rt.c -o "$RT_A64" 2>/dev/null && \
+   cc $A64_CC_ARCH -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_A64" 2>/dev/null; then
+    HAVE_A64=1
+fi
 
 HAVE_X64=0
 RT_X64="$TMP_DIR/pir_rt_x64.o"
 OS_X64="$TMP_DIR/pir_os_x64.o"
-if cc -arch x86_64 -O2 -c runtime/pir_rt.c -o "$RT_X64" 2>/dev/null && \
-   cc -arch x86_64 -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_X64" 2>/dev/null; then
+X64_CC_ARCH=""
+X64_TRIPLE=""
+X64_RUNNER=""
+if [ "$PIR_HOST_OS" = "Darwin" ]; then
+    X64_CC_ARCH="-arch x86_64"
+    X64_TRIPLE="x86_64-apple-darwin"
+    if [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then X64_RUNNER="arch -x86_64"; fi
+elif [ "$PIR_HOST_OS" = "Linux" ] && [ "$PIR_HOST_ARCH_NORM" = "x86_64" ]; then
+    X64_TRIPLE="x86_64-unknown-linux-gnu"
+fi
+if [ -n "$X64_TRIPLE" ] && \
+   cc $X64_CC_ARCH -O2 -c runtime/pir_rt.c -o "$RT_X64" 2>/dev/null && \
+   cc $X64_CC_ARCH -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_X64" 2>/dev/null; then
     HAVE_X64=1
 fi
 
@@ -45,10 +72,10 @@ WIN_A64_RUN="$TMP_DIR/win64_a64_coff_run"
 WIN_X64_RUN="$TMP_DIR/win64_coff_run"
 HAVE_WIN_A64=0
 HAVE_WIN_X64=0
-if [ "$(uname -m)" = "arm64" ] && cc -std=c99 -O2 tests/windows_exec/win64_a64_coff_run.c -o "$WIN_A64_RUN" -lm 2>/dev/null; then
+if [ "$PIR_HOST_ARCH_NORM" = "aarch64" ] && cc -std=c99 -O2 tests/windows_exec/win64_a64_coff_run.c -o "$WIN_A64_RUN" -lm 2>/dev/null; then
     HAVE_WIN_A64=1
 fi
-if [ "$HAVE_X64" -eq 1 ] && cc -arch x86_64 -std=c99 -O2 tests/windows_exec/win64_coff_run.c -o "$WIN_X64_RUN" -lm 2>/dev/null; then
+if [ "$HAVE_X64" -eq 1 ] && cc $X64_CC_ARCH -std=c99 -O2 tests/windows_exec/win64_coff_run.c -o "$WIN_X64_RUN" -lm 2>/dev/null; then
     HAVE_WIN_X64=1
 fi
 
@@ -75,15 +102,16 @@ run_darwin_suite() {
         base="$(basename "$f" .pir)"
 
         # Skip architecture-specific tests that target a different ISA
-        if [ "$triple" = "x86_64-apple-darwin" ]; then
-            case "$base" in
-                *arm64*|*aapcs64*|*rv32*|*ppc32*|*s390x*|*mips64*|*be64*) continue ;;
-            esac
-        elif [ "$triple" = "aarch64-apple-darwin" ]; then
-            case "$base" in
-                *avx2*|*sysv_x64*|*win64*|*rv32*|*ppc32*|*s390x*|*mips64*) continue ;;
-            esac
-        fi
+        case "$triple" in
+            x86_64-*)
+                case "$base" in
+                    *arm64*|*aapcs64*|*rv32*|*ppc32*|*s390x*|*mips64*|*be64*) continue ;;
+                esac ;;
+            aarch64-*)
+                case "$base" in
+                    *avx2*|*sysv_x64*|*win64*|*rv32*|*ppc32*|*s390x*|*mips64*) continue ;;
+                esac ;;
+        esac
 
         # Reference oracle: pirc --interp
         set +e
@@ -107,12 +135,12 @@ run_darwin_suite() {
                 continue
             fi
 
-            local link_extra=""
+            local link_extra="-lm"
             if [ "$link_rt" = "1" ]; then
-                link_extra="$rt_obj $os_obj -lpthread"
+                link_extra="$rt_obj $os_obj -lpthread -lm"
             fi
 
-            if ! cc -arch "$arch_flag" "$obj" $link_extra -o "$exe" 2>"$TMP_DIR/cc.err"; then
+            if ! cc $arch_flag "$obj" $link_extra -o "$exe" 2>"$TMP_DIR/cc.err"; then
                 echo "FAIL [$triple $opt $extra_pirc_flags] link failed on $f:"
                 cat "$TMP_DIR/cc.err"
                 FAIL=$((FAIL + 1))
@@ -140,29 +168,29 @@ run_darwin_suite() {
     done
 }
 
-# 1. macOS AArch64 direct Mach-O live execution
-if [ "$(uname -m)" = "arm64" ]; then
-    run_darwin_suite "aarch64-apple-darwin" "arm64" "$RT_A64" "$OS_A64" "" "tests/interp_exec" 0
-    run_darwin_suite "aarch64-apple-darwin" "arm64" "$RT_A64" "$OS_A64" "" "tests/hir_exec" 0
-    run_darwin_suite "aarch64-apple-darwin" "arm64" "$RT_A64" "$OS_A64" "" "tests/hir_m4_exec" 1
-    run_darwin_suite "aarch64-apple-darwin" "arm64" "$RT_A64" "$OS_A64" "" "tests/backend_stress" 0
+# 1. Native AArch64 direct object live execution (Mach-O on macOS, ELF64 on Linux)
+if [ "$HAVE_A64" -eq 1 ]; then
+    run_darwin_suite "$A64_TRIPLE" "$A64_CC_ARCH" "$RT_A64" "$OS_A64" "" "tests/interp_exec" 0
+    run_darwin_suite "$A64_TRIPLE" "$A64_CC_ARCH" "$RT_A64" "$OS_A64" "" "tests/hir_exec" 0
+    run_darwin_suite "$A64_TRIPLE" "$A64_CC_ARCH" "$RT_A64" "$OS_A64" "" "tests/hir_m4_exec" 1
+    run_darwin_suite "$A64_TRIPLE" "$A64_CC_ARCH" "$RT_A64" "$OS_A64" "" "tests/backend_stress" 0
 fi
 
-# 2. macOS x86-64 direct Mach-O live execution (Rosetta 2)
+# 2. Native/Rosetta x86-64 direct object live execution (Mach-O on macOS, ELF64 on Linux)
 if [ "$HAVE_X64" -eq 1 ]; then
-    run_darwin_suite "x86_64-apple-darwin" "x86_64" "$RT_X64" "$OS_X64" "arch -x86_64" "tests/interp_exec" 0
-    run_darwin_suite "x86_64-apple-darwin" "x86_64" "$RT_X64" "$OS_X64" "arch -x86_64" "tests/hir_exec" 0
-    run_darwin_suite "x86_64-apple-darwin" "x86_64" "$RT_X64" "$OS_X64" "arch -x86_64" "tests/hir_m4_exec" 1
-    run_darwin_suite "x86_64-apple-darwin" "x86_64" "$RT_X64" "$OS_X64" "arch -x86_64" "tests/backend_stress" 0
+    run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/interp_exec" 0
+    run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/hir_exec" 0
+    run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/hir_m4_exec" 1
+    run_darwin_suite "$X64_TRIPLE" "$X64_CC_ARCH" "$RT_X64" "$OS_X64" "$X64_RUNNER" "tests/backend_stress" 0
 
-    # Also test AVX2 direct VEX encoding on x86-64 (objdump validation; Rosetta 2 lacks AVX2 execution on M-series)
-    echo "[direct-obj] x86_64-apple-darwin --caps=avx2 VEX encoding check..."
+    # Also test AVX2 direct VEX encoding on x86-64
+    echo "[direct-obj] $X64_TRIPLE --caps=avx2 VEX encoding check..."
     for f in tests/hir_exec/10_simd_v256_f32.pir tests/hir_exec/11_simd_v256_i32_v128_mix.pir tests/hir_exec/32_v1_m7_avx2_v256_exec.pir tests/backend_stress/22_r10_x64_v256_and_agg.pir; do
         [ -f "$f" ] || continue
         base="$(basename "$f" .pir)"
         for opt in -O0 -O2; do
             obj="$TMP_DIR/avx2_${base}_${opt#-}.o"
-            if "$BIN" --target=x86_64-apple-darwin --caps=avx2 "$opt" --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
+            if "$BIN" --target="$X64_TRIPLE" --caps=avx2 "$opt" --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
                 if [ -n "$OBJDUMP" ]; then
                     if "$OBJDUMP" -d "$obj" 2>"$TMP_DIR/od.err" | grep -q '<unknown>'; then
                         echo "FAIL [x86_64 AVX2 $opt] <unknown> instruction in $f"
@@ -242,8 +270,8 @@ done
 
 # 4. ALL 90 canonical target triples (all 24 architectures) direct -c verification
 echo "[direct-obj] All 90 canonical target triples (24 architectures) --direct-obj -c sweep..."
-READELF="$(command -v /usr/local/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-readelf 2>/dev/null || command -v llvm-readelf 2>/dev/null || command -v readelf 2>/dev/null || true)"
-LLVM_OBJDUMP="$(command -v /usr/local/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/llvm-objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || echo "$OBJDUMP")"
+READELF="$(pir_find_tool /usr/local/opt/llvm/bin/llvm-readelf /opt/homebrew/opt/llvm/bin/llvm-readelf llvm-readelf readelf || true)"
+LLVM_OBJDUMP="$(pir_find_tool /usr/local/opt/llvm/bin/llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump llvm-objdump || echo "$OBJDUMP")"
 
 ALL_TARGET_TESTS=(
     "tests/interp_exec/03_loop_sum.pir"
@@ -403,8 +431,12 @@ for triple in "${ELF_TRIPLES[@]}"; do
 done
 
 # 4c. Live QEMU / Simulator direct-obj execution smoke checks across cross-target ELF architectures
-CLANG_X="$(command -v /usr/local/opt/llvm/bin/clang 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/clang 2>/dev/null || true)"
-LLD_X="$(command -v /usr/local/opt/llvm@17/bin/ld.lld 2>/dev/null || command -v /opt/homebrew/opt/llvm/bin/ld.lld 2>/dev/null || command -v ld.lld 2>/dev/null || true)"
+if [ "$PIR_HOST_OS" = "Darwin" ]; then
+    CLANG_X="$(pir_find_tool /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang || true)"
+else
+    CLANG_X="$(pir_find_tool clang /usr/local/opt/llvm/bin/clang || true)"
+fi
+LLD_X="$(pir_find_tool /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld || true)"
 if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
     echo "[direct-obj] Live QEMU / simulator direct-obj execution smoke suite..."
     SMOKE_PIR="tests/interp_exec/03_loop_sum.pir"
@@ -538,10 +570,10 @@ if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
 fi
 
 # 5. Fallback & flag checks
-echo "[direct-obj] Checking --use-external-as, DWARF, and --unwind=table fallback..."
-if "$BIN" --target=aarch64-apple-darwin -O2 --use-external-as -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/ext_fb.o" 2>"$TMP_DIR/fb.err" && \
-   "$BIN" --target=aarch64-apple-darwin -O2 -c tests/hir_exec/31_v1_m6_debug_info_exec.pir -o "$TMP_DIR/dbg_fb.o" 2>"$TMP_DIR/fb.err" && \
-   "$BIN" --target=aarch64-apple-darwin -O2 --unwind=table -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/uw_fb.o" 2>"$TMP_DIR/fb.err"; then
+echo "[direct-obj] Checking --use-external-as, DWARF, and --unwind=table fallback ($PIR_HOST_TRIPLE)..."
+if "$BIN" --target="$PIR_HOST_TRIPLE" -O2 --use-external-as -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/ext_fb.o" 2>"$TMP_DIR/fb.err" && \
+   "$BIN" --target="$PIR_HOST_TRIPLE" -O2 -c tests/hir_exec/31_v1_m6_debug_info_exec.pir -o "$TMP_DIR/dbg_fb.o" 2>"$TMP_DIR/fb.err" && \
+   "$BIN" --target="$PIR_HOST_TRIPLE" -O2 --unwind=table -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/uw_fb.o" 2>"$TMP_DIR/fb.err"; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: fallback check failed"
@@ -550,8 +582,8 @@ else
 fi
 
 # Confirm --direct-obj cleanly rejects DWARF debug modules and --unwind=table
-if "$BIN" --target=aarch64-apple-darwin -O2 --direct-obj -c tests/hir_exec/31_v1_m6_debug_info_exec.pir -o "$TMP_DIR/dbg_strict.o" 2>/dev/null || \
-   "$BIN" --target=aarch64-apple-darwin -O2 --unwind=table --direct-obj -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/uw_strict.o" 2>/dev/null; then
+if "$BIN" --target="$PIR_HOST_TRIPLE" -O2 --direct-obj -c tests/hir_exec/31_v1_m6_debug_info_exec.pir -o "$TMP_DIR/dbg_strict.o" 2>/dev/null || \
+   "$BIN" --target="$PIR_HOST_TRIPLE" -O2 --unwind=table --direct-obj -c tests/hir_exec/15_combined_hir_pipeline.pir -o "$TMP_DIR/uw_strict.o" 2>/dev/null; then
     echo "FAIL: --direct-obj unexpectedly succeeded on unsupported debug/unwind module"
     FAIL=$((FAIL + 1))
 else
