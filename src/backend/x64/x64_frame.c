@@ -798,8 +798,13 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_x64_mem(&out, false, tmp, ap_ptr, 16, 8u, false, tmp, loc);
                 continue;
             }
+            if ((ins.op == MI_X64_CALL || ins.op == MI_X64_CALL_IND) &&
+                mf->x64_uses_wide_vec && ins.aux_width == 0u) {
+                PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
+            }
             if (ins.op == MI_X64_RET || ins.op == MI_X64_TAIL_JMP || ins.op == MI_X64_TAIL_JMP_IND) {
-                if (ins.op == MI_X64_RET && mf->x64_uses_wide_vec && !mf->x64_ret_wide_vec) {
+                bool keep_wide = (ins.op == MI_X64_RET) ? mf->x64_ret_wide_vec : (ins.aux_width != 0u);
+                if (mf->x64_uses_wide_vec && !keep_wide) {
                     PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
                 }
                 if (omit_fp) {

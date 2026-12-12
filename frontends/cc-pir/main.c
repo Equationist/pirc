@@ -85,6 +85,41 @@ static void append_pir_cap(const char *cap) {
     opt_pir_caps = format("%s,%s", opt_pir_caps, cap);
   }
 }
+
+static void append_native_pir_caps(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+  if (eax < 7u) return;
+  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+  bool has_osxsave = ((ecx >> 27u) & 1u) != 0u;
+  bool has_avx     = ((ecx >> 28u) & 1u) != 0u;
+  bool has_fma     = ((ecx >> 12u) & 1u) != 0u;
+  if (!has_osxsave || !has_avx) return;
+  uint32_t xcr0_lo = 0u, xcr0_hi = 0u;
+  __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
+  bool os_ymm = (xcr0_lo & 0x06u) == 0x06u;
+  bool os_zmm = (xcr0_lo & 0xE6u) == 0xE6u;
+  if (!os_ymm) return;
+  __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7u), "c"(0u));
+  bool has_avx2     = ((ebx >> 5u) & 1u) != 0u;
+  bool has_bmi2     = ((ebx >> 8u) & 1u) != 0u;
+  bool has_avx512f  = ((ebx >> 16u) & 1u) != 0u;
+  bool has_avx512dq = ((ebx >> 17u) & 1u) != 0u;
+  bool has_avx512bw = ((ebx >> 30u) & 1u) != 0u;
+  bool has_avx512vl = ((ebx >> 31u) & 1u) != 0u;
+  if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl &&
+      has_avx2 && has_fma && has_bmi2) {
+    append_pir_cap("x86-64-v4");
+  } else if (has_avx2 && has_fma && has_bmi2) {
+    append_pir_cap("x86-64-v3");
+  } else {
+    if (has_avx2) append_pir_cap("avx2");
+    if (has_fma)  append_pir_cap("fma");
+    if (has_bmi2) append_pir_cap("bmi2");
+  }
+#endif
+}
 PirTargetInfo pir_tinfo;
 
 static void copy_field(char *dst, size_t cap, const char *val) {
@@ -852,7 +887,9 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       continue;
     }
     if (startswith(argv[i], &arg, "-march=")) {
-      if (!strcmp(arg, "x86-64-v4") || !strcmp(arg, "skylake-avx512") ||
+      if (!strcmp(arg, "native")) {
+        append_native_pir_caps();
+      } else if (!strcmp(arg, "x86-64-v4") || !strcmp(arg, "skylake-avx512") ||
           !strcmp(arg, "icelake-client") || !strcmp(arg, "icelake-server") ||
           !strcmp(arg, "tigerlake") || !strcmp(arg, "sapphirerapids") ||
           !strcmp(arg, "znver4") || !strcmp(arg, "znver5")) {

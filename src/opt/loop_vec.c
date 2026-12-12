@@ -2449,11 +2449,11 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
             sh.shuffle_len = vf;
             sh.shuffle_mask = (uint8_t *)pir_arena_alloc(&mod->arena, vf);
             uint32_t k_bytes = half * acc_bytes;
-            bool use_xor_shuf = (vf * acc_bytes > 16u && k_bytes >= 4u);
+            bool use_xor_shuf = (vf * acc_bytes > 16u && k_bytes >= 2u);
             for (uint32_t l = 0u; l < vf; ++l) {
-                /* On 256/512-bit vectors, use XOR-butterfly for >= 4-byte strides so AVX-512
-                 * (vshufi64x2/vpshufd) and AVX2 (vperm2i128/vpshufd) emit 1 instruction;
-                 * on 128-bit vectors, cyclic shift emits 1 instruction on BOTH ARM64 (ext) and SSE2 (pshufd). */
+                /* On 256/512-bit vectors, use XOR-butterfly for >= 2-byte strides so AVX-512
+                 * (vshufi64x2/vpermq/vpshufd/vpshuflw+hw) and AVX2 (vperm2i128/vpermq/vpshufd/vpshuflw+hw)
+                 * avoid stack spills; on 128-bit vectors, cyclic shift emits 1 op on ARM64 (ext) & SSE2. */
                 sh.shuffle_mask[l] = use_xor_shuf
                     ? (uint8_t)(l ^ half)
                     : (uint8_t)((l + half) % vf);
@@ -2829,7 +2829,7 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
             sh.operand_count = 2u;
             sh.shuffle_len = sad_vf;
             sh.shuffle_mask = (uint8_t *)pir_arena_alloc(&mod->arena, sad_vf);
-            bool use_xor_shuf = (sad_vf * 2u > 16u && half * 2u >= 4u);
+            bool use_xor_shuf = (sad_vf * 2u > 16u);
             for (uint32_t l = 0u; l < sad_vf; ++l) {
                 sh.shuffle_mask[l] = use_xor_shuf
                     ? (uint8_t)(l ^ half)

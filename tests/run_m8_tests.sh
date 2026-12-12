@@ -284,16 +284,21 @@ if [ "$CAN_RUN_X64" -eq 1 ]; then
         done
     fi
 
-    # Verify AVX-512 + FMA + BMI2 (--caps=avx512) assembly & auto-vectorizer codegen
+    # Verify AVX-512 + FMA + BMI2 (--caps=avx512) assembly, auto-vectorizer, and zero legacy SSE
     "$BIN" --target="$X64_TARGET" --caps=avx512 -O3 -S tests/opt/46_loopvec_avx2_avx512_fma.pir -o "$TMP_DIR/lv512.s"
+    "$BIN" --target="$X64_TARGET" --caps=x86-64-v3 -O3 -S tests/hir_exec/42_x64_avx512_fma_bmi2.pir -o "$TMP_DIR/v3_noleg.s"
+    leg_pat='^\t(movss|movsd|movaps|movups|addss|addsd|subss|subsd|mulss|mulsd|divss|divsd|sqrtss|sqrtsd|ucomiss|ucomisd|xorps|andps|movd|movq|cvtsi2|cvtt|cvtss2|cvtsd2|padd|psub|pmul|pand|por|pxor|pcmp|pshuf|punpck|addps|addpd|subps|subpd|mulps|mulpd|divps|divpd|minps|minpd|maxps|maxpd|cmpps|cmppd|packss|psraw|psrad|psll|psrl)'
     if grep -q 'zmm0' "$TMP_DIR/lv512.s" && \
        grep -q 'vfmadd213ps zmm' "$TMP_DIR/lv512.s" && \
        grep -q 'vshufi64x2' "$TMP_DIR/lv512.s" && \
-       grep -q 'vzeroupper' "$TMP_DIR/lv512.s"; then
-        echo "  AVX-512 auto-vectorizer + FMA contraction codegen PASS"
+       grep -q 'vzeroupper' "$TMP_DIR/lv512.s" && \
+       ! grep -Eq "$leg_pat" "$TMP_DIR/lv512.s" && \
+       ! grep -Eq "$leg_pat" "$TMP_DIR/v3_noleg.s"; then
+        echo "  AVX-512 auto-vectorizer + FMA contraction + zero legacy SSE PASS"
         PASS=$((PASS + 1))
     else
-        echo "FAIL: AVX-512 auto-vectorizer missing expected zmm/vfmadd213ps/vshufi64x2/vzeroupper"
+        echo "FAIL: AVX-512/VEX codegen missing expected ops or emitted legacy SSE"
+        grep -E "$leg_pat" "$TMP_DIR/lv512.s" "$TMP_DIR/v3_noleg.s" | head -n 20 || true
         FAIL=$((FAIL + 1))
     fi
 fi

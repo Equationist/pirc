@@ -970,6 +970,140 @@ static MVReg emit_slot_addr(X64ISelCtx *c, uint32_t slot_id, int64_t off, uint32
     return p;
 }
 
+static bool try_emit_x64_vpmovx(X64ISelCtx *c, MVReg dst0, MVReg src,
+                                PirOpcode op, PirVecType svt, PirVecType dvt, uint32_t loc) {
+    uint8_t seb = pir_type_mem_bytes(pir_type_scalar(pir_vec_elem_scalar(svt)));
+    uint8_t deb = pir_type_mem_bytes(pir_type_scalar(pir_vec_elem_scalar(dvt)));
+    uint8_t dvb = (uint8_t)(pir_vec_bits(dvt) / 8u);
+    bool can = (dvb == 16u && pir_x64_use_vex(c->target)) ||
+               (dvb == 32u && c->target->caps.max_simd_bits >= 256u) ||
+               (dvb == 64u && c->target->caps.max_simd_bits >= 512u);
+    if (!can) return false;
+    bool is_sx = (op == PIR_OP_SEXT);
+    uint32_t kind = UINT32_MAX;
+    if      (seb == 1u && deb == 2u) kind = is_sx ? 1u : 0u;
+    else if (seb == 2u && deb == 4u) kind = is_sx ? 3u : 2u;
+    else if (seb == 4u && deb == 8u) kind = is_sx ? 5u : 4u;
+    else if (seb == 1u && deb == 4u) kind = is_sx ? 7u : 6u;
+    else if (seb == 2u && deb == 8u) kind = is_sx ? 9u : 8u;
+    else if (seb == 1u && deb == 8u) kind = is_sx ? 11u : 10u;
+    if (kind == UINT32_MAX) return false;
+    MInst pm = minst_make_2(MI_X64_VPMOVX, dvb, loc, mop_vreg_def(dst0), mop_vreg_use(src));
+    pm.aux_id = kind;
+    emit(c, pm);
+    return true;
+}
+
+static uint8_t pack_perm4(const uint8_t p[4]) {
+    return (uint8_t)(p[0] | (p[1] << 2u) | (p[2] << 4u) | (p[3] << 6u));
+}
+
+/* Match a shuffle mask that permutes `n_chunks` (<=4) contiguous `chunk_bytes`-sized
+ * chunks identically within every `outer_bytes` block at byte sub-offset `sub_off`. */
+static bool match_uniform_chunk_perm(const uint8_t *mask, uint32_t base_off, uint8_t eb,
+                                     uint32_t vb, uint32_t outer_bytes, uint32_t sub_off,
+                                     uint32_t chunk_bytes, uint32_t n_chunks, uint8_t perm[4]) {
+    if (eb > chunk_bytes || (chunk_bytes % eb) != 0u || (outer_bytes % eb) != 0u) return false;
+    uint32_t l_outer = outer_bytes / eb;
+    uint32_t l_sub   = sub_off / eb;
+    uint32_t l_chunk = chunk_bytes / eb;
+    uint32_t l_span  = n_chunks * l_chunk;
+    uint32_t n_outer = vb / outer_bytes;
+    for (uint32_t blk = 0u; blk < n_outer; ++blk) {
+        uint32_t win = blk * l_outer + l_sub;
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            uint32_t m0 = (uint32_t)(mask[win + ch * l_chunk] - base_off);
+            if (m0 < win || m0 >= win + l_span || ((m0 - win) % l_chunk) != 0u) return false;
+            uint8_t src_ch = (uint8_t)((m0 - win) / l_chunk);
+            for (uint32_t s = 1u; s < l_chunk; ++s) {
+                if ((uint32_t)(mask[win + ch * l_chunk + s] - base_off) != m0 + s) return false;
+            }
+            if (blk == 0u) perm[ch] = src_ch;
+            else if (perm[ch] != src_ch) return false;
+        }
+    }
+    return true;
+}
+
+/* Fast paths for 256-bit (AVX2) and 512-bit (AVX-512) single-source shuffles. */
+static bool try_emit_x64_wide_shuffle(X64ISelCtx *c, MVReg dst0, MVReg va, MVReg vb_r,
+                                      const PirInst *inst, uint32_t lanes,
+                                      uint8_t eb, uint8_t vb, uint32_t loc) {
+    bool all_a = true, all_b = true;
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        if (inst->shuffle_mask[l] >= lanes) all_a = false;
+        else                                all_b = false;
+    }
+    if (!all_a && !all_b) return false;
+    MVReg src_v = all_a ? va : vb_r;
+    uint32_t base_off = all_a ? 0u : lanes;
+    const uint8_t *mask = inst->shuffle_mask;
+
+    bool is_ident = true;
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        if ((uint32_t)(mask[l] - base_off) != l) { is_ident = false; break; }
+    }
+    if (is_ident) {
+        emit_copy(c, dst0, src_v, vb, loc);
+        return true;
+    }
+
+    uint8_t p[4] = { 0u, 0u, 0u, 0u };
+    /* 1. Uniform in-128b-lane 32-bit/64-bit shuffle -> single vpshufd ymm/zmm */
+    if ((eb <= 4u && match_uniform_chunk_perm(mask, base_off, eb, vb, 16u, 0u, 4u, 4u, p)) ||
+        (eb == 8u && match_uniform_chunk_perm(mask, base_off, eb, vb, 16u, 0u, 8u, 2u, p))) {
+        uint8_t dp[4];
+        if (eb == 8u) {
+            dp[0] = (uint8_t)(p[0] * 2u); dp[1] = (uint8_t)(p[0] * 2u + 1u);
+            dp[2] = (uint8_t)(p[1] * 2u); dp[3] = (uint8_t)(p[1] * 2u + 1u);
+        } else {
+            memcpy(dp, p, 4u);
+        }
+        MInst sh = minst_make_2(MI_X64_PSHUFD, vb, loc, mop_vreg_def(dst0), mop_vreg_use(src_v));
+        sh.aux_width = pack_perm4(dp);
+        emit(c, sh);
+        return true;
+    }
+    /* 2. Whole 128-bit lane permutation -> vperm2i128 (256b) / vshufi64x2 (512b) */
+    if (match_uniform_chunk_perm(mask, base_off, eb, vb, vb, 0u, 16u, (uint32_t)(vb / 16u), p)) {
+        MInst sh = minst_make_3(vb == 32u ? MI_X64_VPERM2I128 : MI_X64_VSHUFI64X2, vb, loc,
+                                mop_vreg_def(dst0), mop_vreg_use(src_v), mop_vreg_use(src_v));
+        sh.aux_width = (vb == 32u) ? (uint8_t)(p[0] | (p[1] << 4u)) : pack_perm4(p);
+        emit(c, sh);
+        return true;
+    }
+    /* 3. Uniform in-256b-lane 64-bit chunk permutation -> single vpermq ymm/zmm */
+    if (match_uniform_chunk_perm(mask, base_off, eb, vb, 32u, 0u, 8u, 4u, p)) {
+        MInst sh = minst_make_2(MI_X64_VPERMQ, vb, loc, mop_vreg_def(dst0), mop_vreg_use(src_v));
+        sh.aux_width = pack_perm4(p);
+        emit(c, sh);
+        return true;
+    }
+    /* 4. Uniform in-64b-half 16-bit word permutation -> vpshuflw / vpshufhw */
+    uint8_t hi_p[4] = { 0u, 0u, 0u, 0u };
+    if (eb <= 2u &&
+        match_uniform_chunk_perm(mask, base_off, eb, vb, 16u, 0u, 2u, 4u, p) &&
+        match_uniform_chunk_perm(mask, base_off, eb, vb, 16u, 8u, 2u, 4u, hi_p)) {
+        uint8_t lo_imm = pack_perm4(p);
+        uint8_t hi_imm = pack_perm4(hi_p);
+        MVReg cur = src_v;
+        if (lo_imm != 0xE4u) {
+            MVReg d = (hi_imm != 0xE4u) ? new_fp(c, vb) : dst0;
+            MInst sh = minst_make_2(MI_X64_VPSHUFLW, vb, loc, mop_vreg_def(d), mop_vreg_use(cur));
+            sh.aux_width = lo_imm;
+            emit(c, sh);
+            cur = d;
+        }
+        if (hi_imm != 0xE4u) {
+            MInst sh = minst_make_2(MI_X64_VPSHUFHW, vb, loc, mop_vreg_def(dst0), mop_vreg_use(cur));
+            sh.aux_width = hi_imm;
+            emit(c, sh);
+        }
+        return true;
+    }
+    return false;
+}
+
 static void emit_vec_lane_extract(X64ISelCtx *c, MVReg dst, MVReg vec, PirVecType vt,
                                   uint32_t lane, uint32_t loc) {
     PirScalarType el = pir_vec_elem_scalar(vt);
@@ -1879,9 +2013,11 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     /* 2. Move register arguments into SysV/Win64 GP & XMM registers. */
+    bool has_wide_reg_arg = false;
     for (uint32_t i = 0u; i < pass_nargs; ++i) {
         if (alocs[i].is_reg) {
             uint8_t w = pir_type_vreg_bytes(arg_tys[i]);
+            if (w >= 32u) has_wide_reg_arg = true;
             if (pir_type_rclass(arg_tys[i]) == MREG_CLASS_GP && w < 4u) {
                 bool norm_fixed = (cal_params && (i + arg_skip) < cal_param_count &&
                                    (cal_params[i + arg_skip].attrs &
@@ -1907,14 +2043,16 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     if (is_ind) {
         emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(X64_SCRATCH_GP0), mop_vreg_use(fn_ptr_v)));
         MInst ci = minst_make_1(MI_X64_CALL_IND, 8u, loc, mop_preg_use(X64_SCRATCH_GP0));
-        ci.is_call  = true;
-        ci.aux_id   = inst->unwind_lpad_id;
+        ci.is_call   = true;
+        ci.aux_id    = inst->unwind_lpad_id;
+        ci.aux_width = has_wide_reg_arg ? 1u : 0u;
         emit(c, ci);
     } else {
         MInst cl = minst_make_1(MI_X64_CALL, 8u, loc,
             mop_sym(inst->operands[0].u.sym.name, 0, true, false, false));
-        cl.is_call  = true;
-        cl.aux_id   = inst->unwind_lpad_id;
+        cl.is_call   = true;
+        cl.aux_id    = inst->unwind_lpad_id;
+        cl.aux_width = has_wide_reg_arg ? 1u : 0u;
         emit(c, cl);
     }
 
@@ -3300,6 +3438,10 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg src = mat_op(c, &inst->operands[0], loc);
             if (inst->ty.kind == PIR_TYPE_VECTOR) {
                 PirVecType svt = src_ty.u.vec, dvt = inst->ty.u.vec;
+                if ((inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SEXT) &&
+                    try_emit_x64_vpmovx(c, dst0, src, inst->op, svt, dvt, loc)) {
+                    return true;
+                }
                 /* Native baseline SSE2 sext/zext/trunc fast paths for 64<->128-bit casts */
                 if (inst->op == PIR_OP_ZEXT &&
                     ((svt == PIR_VEC_V8I8  && dvt == PIR_VEC_V8I16) ||
@@ -3645,117 +3787,9 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg va = mat_op(c, &inst->operands[0], loc);
             MVReg vb_r = mat_op(c, &inst->operands[1], loc);
 
-            /* Fast paths for 256-bit (AVX2) and 512-bit (AVX-512) shuffles (vpshufd / vperm2i128 / vpermq / vshufi64x2) */
-            if (vb == 32u || vb == 64u) {
-                bool all_a = true, all_b = true;
-                for (uint32_t l = 0u; l < lanes; ++l) {
-                    if (inst->shuffle_mask[l] >= lanes) all_a = false;
-                    else                                all_b = false;
-                }
-                if (all_a || all_b) {
-                    MVReg src_v = all_a ? va : vb_r;
-                    uint32_t base_off = all_a ? 0u : lanes;
-                    bool is_ident = true;
-                    for (uint32_t l = 0u; l < lanes; ++l) {
-                        if ((uint32_t)(inst->shuffle_mask[l] - base_off) != l) {
-                            is_ident = false;
-                            break;
-                        }
-                    }
-                    if (is_ident) {
-                        emit_copy(c, dst0, src_v, vb, loc);
-                        return true;
-                    }
-                    /* 1. Uniform in-lane 128-bit 32-bit/64-bit shuffle -> single vpshufd ymm/zmm */
-                    uint32_t lanes_per_128 = 16u / eb;
-                    uint32_t n_128 = vb / 16u;
-                    if (eb == 4u || eb == 8u) {
-                        uint8_t dperm[4] = { 0u, 0u, 0u, 0u };
-                        bool inlane_ok = true;
-                        for (uint32_t blk = 0u; blk < n_128 && inlane_ok; ++blk) {
-                            for (uint32_t sub = 0u; sub < lanes_per_128; ++sub) {
-                                uint32_t m = (uint32_t)(inst->shuffle_mask[blk * lanes_per_128 + sub] - base_off);
-                                if (m / lanes_per_128 != blk) { inlane_ok = false; break; }
-                                uint32_t ssub = m % lanes_per_128;
-                                if (eb == 4u) {
-                                    if (blk == 0u) dperm[sub] = (uint8_t)ssub;
-                                    else if (dperm[sub] != (uint8_t)ssub) { inlane_ok = false; break; }
-                                } else {
-                                    uint8_t d0 = (uint8_t)(ssub * 2u), d1 = (uint8_t)(ssub * 2u + 1u);
-                                    if (blk == 0u) { dperm[sub * 2u] = d0; dperm[sub * 2u + 1u] = d1; }
-                                    else if (dperm[sub * 2u] != d0 || dperm[sub * 2u + 1u] != d1) { inlane_ok = false; break; }
-                                }
-                            }
-                        }
-                        if (inlane_ok) {
-                            uint8_t imm = (uint8_t)(dperm[0] | (dperm[1] << 2u) | (dperm[2] << 4u) | (dperm[3] << 6u));
-                            MInst sh = minst_make_2(MI_X64_PSHUFD, vb, loc,
-                                                    mop_vreg_def(dst0), mop_vreg_use(src_v));
-                            sh.aux_width = imm;
-                            emit(c, sh);
-                            return true;
-                        }
-                    }
-                    /* 2. Whole 128-bit lane permutation:
-                     *    - 256-bit: vperm2i128 ymm, ymm, ymm, imm8
-                     *    - 512-bit: vshufi64x2 zmm, zmm, zmm, imm8 */
-                    uint8_t lane128_src[4] = { 0u, 0u, 0u, 0u };
-                    bool perm128_ok = true;
-                    for (uint32_t blk = 0u; blk < n_128 && perm128_ok; ++blk) {
-                        uint32_t m0 = (uint32_t)(inst->shuffle_mask[blk * lanes_per_128] - base_off);
-                        if ((m0 % lanes_per_128) != 0u) { perm128_ok = false; break; }
-                        uint32_t sb = m0 / lanes_per_128;
-                        for (uint32_t sub = 1u; sub < lanes_per_128; ++sub) {
-                            uint32_t m = (uint32_t)(inst->shuffle_mask[blk * lanes_per_128 + sub] - base_off);
-                            if (m != sb * lanes_per_128 + sub) { perm128_ok = false; break; }
-                        }
-                        lane128_src[blk] = (uint8_t)sb;
-                    }
-                    if (perm128_ok) {
-                        if (vb == 32u) {
-                            uint8_t imm = (uint8_t)(lane128_src[0] | (lane128_src[1] << 4u));
-                            MInst sh = minst_make_3(MI_X64_VPERM2I128, 32u, loc,
-                                                    mop_vreg_def(dst0), mop_vreg_use(src_v), mop_vreg_use(src_v));
-                            sh.aux_width = imm;
-                            emit(c, sh);
-                            return true;
-                        }
-                        /* 512-bit vshufi64x2 zmmD, src_v, src_v, imm8:
-                         * low 2 128b lanes come from src1[imm[1:0], imm[3:2]],
-                         * high 2 128b lanes come from src2[imm[5:4], imm[7:6]]. */
-                        uint8_t imm = (uint8_t)(lane128_src[0] | (lane128_src[1] << 2u) |
-                                                (lane128_src[2] << 4u) | (lane128_src[3] << 6u));
-                        MInst sh = minst_make_3(MI_X64_VSHUFI64X2, 64u, loc,
-                                                mop_vreg_def(dst0), mop_vreg_use(src_v), mop_vreg_use(src_v));
-                        sh.aux_width = imm;
-                        emit(c, sh);
-                        return true;
-                    }
-                    /* 3. 256-bit arbitrary 64-bit chunk permutation -> single vpermq ymm, ymm, imm8 */
-                    if (vb == 32u && eb <= 8u) {
-                        uint32_t lanes_per_64 = 8u / eb;
-                        uint8_t qsrc[4] = { 0u, 0u, 0u, 0u };
-                        bool q_ok = true;
-                        for (uint32_t q = 0u; q < 4u && q_ok; ++q) {
-                            uint32_t m0 = (uint32_t)(inst->shuffle_mask[q * lanes_per_64] - base_off);
-                            if ((m0 % lanes_per_64) != 0u) { q_ok = false; break; }
-                            uint32_t sq = m0 / lanes_per_64;
-                            for (uint32_t sub = 1u; sub < lanes_per_64; ++sub) {
-                                uint32_t m = (uint32_t)(inst->shuffle_mask[q * lanes_per_64 + sub] - base_off);
-                                if (m != sq * lanes_per_64 + sub) { q_ok = false; break; }
-                            }
-                            qsrc[q] = (uint8_t)sq;
-                        }
-                        if (q_ok) {
-                            uint8_t imm = (uint8_t)(qsrc[0] | (qsrc[1] << 2u) | (qsrc[2] << 4u) | (qsrc[3] << 6u));
-                            MInst sh = minst_make_2(MI_X64_VPERMQ, 32u, loc,
-                                                    mop_vreg_def(dst0), mop_vreg_use(src_v));
-                            sh.aux_width = imm;
-                            emit(c, sh);
-                            return true;
-                        }
-                    }
-                }
+            if ((vb == 32u || vb == 64u) &&
+                try_emit_x64_wide_shuffle(c, dst0, va, vb_r, inst, lanes, eb, vb, loc)) {
+                return true;
             }
 
             /* Fast paths for 64-bit and 128-bit SSE2 shuffles (pshufd / punpcklqdq / psrldq+pslldq) */
@@ -4540,6 +4574,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             bool is_ind = (inst->op == PIR_OP_TAILCALL_INDIRECT);
             MVReg fn_ptr_v = is_ind ? mat_op(c, &inst->operands[0], loc) : MVREG_NONE;
             uint32_t nargs = (inst->operand_count > 1u) ? (inst->operand_count - 1u) : 0u;
+            bool has_wide_reg_arg = false;
             if (nargs > 0u) {
                 PirType   *arg_tys    = (PirType *)calloc(nargs, sizeof(PirType));
                 uint32_t  *arg_aligns = (uint32_t *)calloc(nargs, sizeof(uint32_t));
@@ -4574,7 +4609,9 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 /* 2. Copy register arguments into ABI physical registers. */
                 for (uint32_t k = 0u; k < nargs; ++k) {
                     if (!alocs[k].is_reg) continue;
-                    emit(c, minst_make_2(MI_COPY, pir_type_vreg_bytes(arg_tys[k]), loc,
+                    uint8_t aw = pir_type_vreg_bytes(arg_tys[k]);
+                    if (aw >= 32u) has_wide_reg_arg = true;
+                    emit(c, minst_make_2(MI_COPY, aw, loc,
                         mop_preg_def(alocs[k].preg), mop_vreg_use(avregs[k])));
                 }
                 free(arg_tys);
@@ -4585,12 +4622,14 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             if (is_ind) {
                 emit(c, minst_make_2(MI_COPY, 8u, loc, mop_preg_def(X64_SCRATCH_GP1), mop_vreg_use(fn_ptr_v)));
                 MInst tj = minst_make_1(MI_X64_TAIL_JMP_IND, 8u, loc, mop_preg_use(X64_SCRATCH_GP1));
-                tj.is_call = true;
+                tj.is_call   = true;
+                tj.aux_width = has_wide_reg_arg ? 1u : 0u;
                 emit(c, tj);
             } else {
                 MInst tj = minst_make_1(MI_X64_TAIL_JMP, 8u, loc,
                     mop_sym(inst->operands[0].u.sym.name, 0, true, false, false));
-                tj.is_call = true;
+                tj.is_call   = true;
+                tj.aux_width = has_wide_reg_arg ? 1u : 0u;
                 emit(c, tj);
             }
             return true;

@@ -960,6 +960,9 @@ typedef enum {
     MI_X64_CMPPD,
     MI_X64_VPCMP_MASK,  /* AVX-512 compare to k1 + vpmovm2{b,w,d,q} zmm, k1 (aux_id=kind, aux_width=pred) */
     MI_X64_PSHUFD,
+    MI_X64_VPSHUFLW,    /* [v]pshuflw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
+    MI_X64_VPSHUFHW,    /* [v]pshufhw dst, src, imm8 (width=16/32/64, aux_width=imm8) */
+    MI_X64_VPMOVX,      /* vpmov{zx,sx}{bw,wd,dq,bd,wq,bq} dst, src (width=16/32/64, aux_id=0..11) */
     MI_X64_VPERM2I128,  /* vperm2i128 ymm, ymm, ymm, imm8 (aux_width=imm8) */
     MI_X64_VPERMQ,      /* vpermq {ymm,zmm}, {ymm,zmm}, imm8 (aux_width=imm8) */
     MI_X64_VSHUFI64X2,  /* vshufi64x2 zmm, zmm, zmm, imm8 (aux_width=imm8) */
