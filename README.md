@@ -18,6 +18,7 @@
   - `frontends/hare-pir/`: Zero-upstream-edits Hare checked-AST → PIR backend (`hare-pir`) linking directly against unmodified upstream `harec` frontend sources (zero QBE).
   - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
   - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
+  - `frontends/v-pir/`: Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking directly against unmodified upstream [`vlang/v`](https://github.com/vlang/v) compiler sources.
   - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a zero-binary `pirboot` 3-stage self-hosting bootstrap.
 
 ## Supported Targets
@@ -92,6 +93,10 @@ make test-m2
 # Build C3 -> PIR backend (links read-only against upstream c3c) and run differential tests
 make c3-pir
 make test-c3
+
+# Build V SSA -> PIR backend (pure-C vc bootstrap, zero prebuilt V) and run differential tests
+make v-pir
+make test-v
 ```
 
 ## Repository Layout
@@ -108,6 +113,7 @@ make test-c3
 - `frontends/zig-pir/` — Zero-upstream-edits Zig AIR → PIR backend (`zig-pir`)
 - `frontends/blaise-pir/` — Zero-upstream-edits Blaise `ICodeGen` → PIR backend (`blaise-pir`) and portable C99/PIR runtime
 - `frontends/c3-pir/` — Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking against unmodified upstream `c3c`
+- `frontends/v-pir/` — Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking against unmodified upstream `vlang/v`
 - `frontends/m2-pir/` — MacMETH Modula-2 (PIM4) → PIR compiler (`m2-pir`), stdlib, and C99 runtime
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
