@@ -323,7 +323,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_LOAD_SLOT) {
                 MPReg dst = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
-                int64_t off = mf->slots.data[sid].fp_offset;
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[sid].fp_offset + extra;
                 MPReg base = A64_FP_REG;
                 if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
                     int64_t sp_off = (int64_t)mf->local_frame_size + off;
@@ -340,7 +341,8 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 uint32_t sid = ins.ops[1].u.slot_id;
-                int64_t off = mf->slots.data[sid].fp_offset;
+                int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
+                int64_t off = mf->slots.data[sid].fp_offset + extra;
                 MPReg base = A64_FP_REG;
                 if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
                     int64_t sp_off = (int64_t)mf->local_frame_size + off;
@@ -485,6 +487,74 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         PIR_VEC_FREE(&blk->insts);
         blk->insts = out;
+
+        /* Post-RA intra-block peephole: drop redundant self-moves & pair adjacent ldr/str -> ldp/stp. */
+        {
+            MInst *insts = blk->insts.data;
+            uint32_t len = blk->insts.len;
+            uint32_t w = 0u;
+            for (uint32_t j = 0u; j < len; ++j) {
+                MInst mi = insts[j];
+                if (mi.op == MI_A64_MOV_RR && mi.width == 8u &&
+                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
+                    mi.ops[0].u.preg == mi.ops[1].u.preg) {
+                    continue;
+                }
+                if (mi.op == MI_A64_FMOV_RR && mi.width == 16u &&
+                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
+                    mi.ops[0].u.preg == mi.ops[1].u.preg) {
+                    continue;
+                }
+                if (j + 1u < len && mi.aux_id == 0u &&
+                    (mi.op == MI_A64_LDR || mi.op == MI_A64_STR) &&
+                    !mi.is_signed && mi.op_count == 3u &&
+                    mi.ops[0].kind == MOP_PREG && mi.ops[1].kind == MOP_PREG &&
+                    mi.ops[2].kind == MOP_IMM) {
+                    MInst nx = insts[j + 1u];
+                    bool is_fp = a64_is_fp_preg(mi.ops[0].u.preg);
+                    bool width_ok = is_fp ? (mi.width == 4u || mi.width == 8u || mi.width == 16u)
+                                          : (mi.width == 4u || mi.width == 8u);
+                    if (width_ok && nx.op == mi.op && nx.aux_id == 0u &&
+                        !nx.is_signed && nx.width == mi.width && nx.op_count == 3u &&
+                        nx.ops[0].kind == MOP_PREG && nx.ops[1].kind == MOP_PREG &&
+                        nx.ops[2].kind == MOP_IMM &&
+                        a64_is_fp_preg(nx.ops[0].u.preg) == is_fp &&
+                        nx.ops[1].u.preg == mi.ops[1].u.preg) {
+                        MPReg r0 = mi.ops[0].u.preg;
+                        MPReg r1 = nx.ops[0].u.preg;
+                        MPReg base = mi.ops[1].u.preg;
+                        int64_t o0 = mi.ops[2].u.imm;
+                        int64_t o1 = nx.ops[2].u.imm;
+                        int64_t step = (int64_t)mi.width;
+                        MPReg lo_r = r0, hi_r = r1;
+                        int64_t base_off = o0;
+                        bool adj = false;
+                        if (o1 == o0 + step) {
+                            adj = true;
+                        } else if (o0 == o1 + step) {
+                            lo_r = r1; hi_r = r0; base_off = o1;
+                            adj = true;
+                        }
+                        bool reg_ok = (mi.op == MI_A64_STR) || (r0 != r1 && r0 != base);
+                        if (adj && reg_ok && (base_off % step) == 0 &&
+                            (base_off / step) >= -64 && (base_off / step) <= 63) {
+                            MInst pair = minst_make_4(
+                                mi.op == MI_A64_LDR ? MI_A64_LDP : MI_A64_STP,
+                                mi.width, mi.loc_idx,
+                                mi.op == MI_A64_LDR ? mop_preg_def(lo_r) : mop_preg_use(lo_r),
+                                mi.op == MI_A64_LDR ? mop_preg_def(hi_r) : mop_preg_use(hi_r),
+                                mop_preg_use(base), mop_imm(base_off));
+                            pair.addr_mode = MADDR_OFFSET;
+                            insts[w++] = pair;
+                            j++;
+                            continue;
+                        }
+                    }
+                }
+                insts[w++] = mi;
+            }
+            blk->insts.len = w;
+        }
     }
 
     return true;

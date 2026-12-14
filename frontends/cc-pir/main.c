@@ -75,6 +75,8 @@ const char *opt_pir_target = "aarch64-apple-darwin";
 #endif
 int opt_pir_opt_level = 2;
 const char *opt_pir_caps;
+bool opt_fwrapv = false;
+bool opt_fp_contract = true;
 StringArray opt_ld_flags;
 
 static void append_pir_cap(const char *cap) {
@@ -132,15 +134,18 @@ static void copy_field(char *dst, size_t cap, const char *val) {
 void pir_init_target_info(void) {
   static const char *last_target = NULL;
   static const char *last_pirc = NULL;
+  static const char *last_caps = NULL;
   const char *pirc_bin = (opt_pirc && opt_pirc[0]) ? opt_pirc : default_as;
   if (!pirc_bin || !pirc_bin[0])
     pirc_bin = "pirc";
-  if (pir_tinfo.loaded && last_target == opt_pir_target && last_pirc == pirc_bin)
+  if (pir_tinfo.loaded && last_target == opt_pir_target && last_pirc == pirc_bin &&
+      last_caps == opt_pir_caps)
     return;
 
   memset(&pir_tinfo, 0, sizeof(pir_tinfo));
   last_target = opt_pir_target;
   last_pirc = pirc_bin;
+  last_caps = opt_pir_caps;
 
   int pfd[2];
   if (pipe(pfd) != 0)
@@ -161,12 +166,16 @@ void pir_init_target_info(void) {
       dup2(devnull, STDERR_FILENO);
       close(devnull);
     }
-    const char *argv_q[5];
+    const char *argv_q[7];
     int k = 0;
     argv_q[k++] = pirc_bin;
     if (opt_pir_target && opt_pir_target[0]) {
       argv_q[k++] = "--target";
       argv_q[k++] = opt_pir_target;
+    }
+    if (opt_pir_caps && opt_pir_caps[0]) {
+      argv_q[k++] = "--caps";
+      argv_q[k++] = opt_pir_caps;
     }
     argv_q[k++] = "--print-target-info";
     argv_q[k] = NULL;
@@ -206,6 +215,7 @@ void pir_init_target_info(void) {
       else if (!strcmp(key, "max_simd_bits")) pir_tinfo.max_simd_bits = atoi(val);
       else if (!strcmp(key, "has_hw_fp"))     pir_tinfo.has_hw_fp = (atoi(val) != 0);
       else if (!strcmp(key, "has_hw_div"))    pir_tinfo.has_hw_div = (atoi(val) != 0);
+      else if (!strcmp(key, "has_hw_fma"))    pir_tinfo.has_hw_fma = (atoi(val) != 0);
     }
     fclose(fp);
   } else {
@@ -931,7 +941,8 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
 
       if (set_bool(arg, b, "short-enums", &opt_short_enums) ||
           set_bool(arg, b, "gnu89-inline", &opt_gnu89_inline) ||
-          set_bool(arg, b, "strict-iso", &opt_strict_iso))
+          set_bool(arg, b, "strict-iso", &opt_strict_iso) ||
+          set_bool(arg, b, "wrapv", &opt_fwrapv))
         continue;
 
       if (set_bool(arg, b, "ms-anon-struct", &opt_ms_anon_struct) ||
@@ -967,7 +978,6 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
           !strcmp(arg, "function-sections") ||
           !strcmp(arg, "data-sections") ||
           !strcmp(arg, "emulated-tls") ||
-          !strcmp(arg, "wrapv") ||
           !strncmp(arg, "align-functions", 15) ||
           !strcmp(arg, "strict-aliasing") ||
           !strcmp(arg, "strict-overflow") ||
@@ -1057,6 +1067,10 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
       continue;
     }
 
+    if (startswith(argv[i], &arg, "-ffp-contract=")) {
+      opt_fp_contract = (strcmp(arg, "off") != 0);
+      continue;
+    }
     // These options are ignored for now.
     if (startswith(argv[i], &arg, "-march=") ||
         startswith(argv[i], &arg, "-mcpu=") ||
@@ -1119,7 +1133,6 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         !strcmp(argv[i], "-fpeel-loops") ||
         !strcmp(argv[i], "-fsplit-loops") ||
         !strcmp(argv[i], "-fprefetch-loop-arrays") ||
-        !strcmp(argv[i], "-fwrapv") ||
         !strcmp(argv[i], "-m64") ||
         !strcmp(argv[i], "-malign-double") ||
         !strcmp(argv[i], "-mfpmath=sse") ||

@@ -1184,7 +1184,9 @@ typedef struct {
 
 static bool hfa_is_leaf(const PirTargetSpec *target, const HfaCfg *cfg, PirType ty) {
     if (ty.kind == PIR_TYPE_SCALAR) {
-        return ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64;
+        return ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64 ||
+               (target->arch == PIR_ARCH_ARM64 && ty.u.scalar == PIR_SCALAR_F16 &&
+                pir_target_cabi_f16_in_fp_reg(target));
     }
     if (cfg->min_vec_bits > 0u && ty.kind == PIR_TYPE_VECTOR) {
         uint16_t b = pir_vec_bits(ty.u.vec);

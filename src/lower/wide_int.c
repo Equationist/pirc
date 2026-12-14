@@ -2034,7 +2034,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
             }
 
             if (copy.op == PIR_OP_DBG_VALUE) {
-                PirInst *slot = &fn->insts.data[iid];
+                PirInst *slot = &ctx.fn->insts.data[iid];
                 if (slot->operand_count == 1u) {
                     PirOperand *ao = &slot->operands[0];
                     bool dead_wide = (ao->kind == PIR_OPER_VAL && ao->u.val < orig_vals &&

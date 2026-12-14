@@ -1369,6 +1369,7 @@ typedef struct {
     MAddrMode  addr_mode;    /* Offset / pre-index / post-index */
     bool       is_signed;    /* Signed load/ext if true */
     bool       is_call;      /* Clobbers caller-saved registers */
+    bool       is_volatile;  /* Volatile / atomic memory barrier (do not reorder) */
     uint32_t   aux_id;       /* PCopy bundle index / RMW op / mem order */
     uint32_t   aux_id2;      /* Second order (cmpxchg fail_order) */
     uint32_t   loc_idx;      /* PIR source debug location index (0 = none) */
@@ -1443,6 +1444,7 @@ typedef struct {
 
     /* Frame & ABI metadata */
     bool                  has_calls;
+    bool                  has_returns_twice_call; /* Calls setjmp/vfork/getcontext/returns_twice */
     bool                  has_alloca_dyn;
     bool                  has_vec;
     bool                  x64_uses_wide_vec;    /* Function emits 256-bit YMM or 512-bit ZMM ops */

@@ -20,10 +20,10 @@ IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
                  src/lower/aggregates.c src/lower/wide_int.c src/lower/soft_float.c src/lower/simd.c src/lower/legalize.c
 OPT_SRCS      := src/opt/opt.c src/opt/inline.c src/opt/simplify_cfg.c src/opt/mem2reg.c src/opt/gvn.c \
-                 src/opt/licm.c src/opt/dse.c src/opt/dce.c src/opt/loop_vec.c
+                 src/opt/licm.c src/opt/dse.c src/opt/dce.c src/opt/loop_vec.c src/opt/slp_vec.c
 INTERP_SRCS   := src/interp/interp.c src/interp/runtime_shims.c
 OBJ_SRCS      := src/obj/obj_buf.c src/obj/obj_elf.c src/obj/obj_macho.c src/obj/obj_coff.c
-BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/asm_common.c src/backend/isel_common.c \
+BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c src/backend/asm_common.c src/backend/isel_common.c \
                  src/backend/arm64/arm64_isel.c src/backend/arm64/arm64_frame.c \
                  src/backend/arm64/arm64_asm.c src/backend/arm64/arm64_encode.c \
                  src/backend/x64/x64_isel.c src/backend/x64/x64_frame.c \

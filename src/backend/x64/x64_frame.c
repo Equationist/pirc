@@ -277,8 +277,16 @@ static void x64_cisc_fold_block(MBlock *blk) {
     if (len < 2u) return;
 
     /* B. Spill-reload + ALU / CMP / FP folding. */
-    for (uint32_t j = 0u; j + 1u < len; ++j) {
-        MInst *ld = &insts[j];
+    for (uint32_t j = 0u; j < len; ++j) {
+        MInst *cur = &insts[j];
+        if (cur->op == MI_X64_MOV_RR && cur->width == 8u &&
+            cur->ops[0].kind == MOP_PREG && cur->ops[1].kind == MOP_PREG &&
+            cur->ops[0].u.preg == cur->ops[1].u.preg) {
+            cur->op = MI_NOP; cur->op_count = 0u;
+            continue;
+        }
+        if (j + 1u >= len) continue;
+        MInst *ld = cur;
         MInst *nx = &insts[j + 1u];
         if (ld->op == MI_NOP || nx->op == MI_NOP) continue;
 

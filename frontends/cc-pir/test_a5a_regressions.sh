@@ -188,5 +188,54 @@ EOF
   fi
 fi
 
+# 5. Round-2 adversarial audit regressions (-fwrapv, returns_twice, GNU __atomic 3B struct,
+#    static __int128 init, switch on unsigned __int128, __builtin_sub_overflow u128->s32).
+cat > "$TMPD/t5_wrapv.c" <<'EOF'
+int main(void) {
+  volatile int x = 2147483647;
+  return (x + 1) < 0 ? 0 : 1;
+}
+EOF
+"$SLIMCC" -fwrapv --emit-pir "$TMPD/t5_wrapv.c" -o "$TMPD/t5_wrapv.pir"
+check "5a. -fwrapv wraps signed overflow without [unsafe_s]" "$PIRC" --interp "$TMPD/t5_wrapv.pir"
+
+cat > "$TMPD/t5_rt.c" <<'EOF'
+extern int my_setjmp(void *) __attribute__((returns_twice));
+int f(void *b) { int x = 1; if (my_setjmp(b) == 0) { x = 2; return 0; } return x; }
+EOF
+"$SLIMCC" --emit-pir "$TMPD/t5_rt.c" -o "$TMPD/t5_rt.pir"
+check "5b. returns_twice emitted on extern decl" grep -q 'extern func @my_setjmp.*returns_twice' "$TMPD/t5_rt.pir"
+
+cat > "$TMPD/t5_gnu_i128.c" <<'EOF'
+#include <stdint.h>
+struct S3 { char a[3]; };
+struct Wrap3 { struct S3 s; char canary; };
+static __int128 g_s128 = (__int128)0xffffffffffffffffull;
+static unsigned __int128 g_u128 = (unsigned __int128)-1;
+static int sw_u128(unsigned __int128 x) {
+  switch (x) {
+  case 0xffffffffffffffffull: return 1;
+  default: return 0;
+  }
+}
+int main(void) {
+  struct Wrap3 w = {{{1, 2, 3}}, 0x55};
+  struct S3 v = {{4, 5, 6}}, out = {{0, 0, 0}};
+  __atomic_store(&w.s, &v, __ATOMIC_SEQ_CST);
+  if (w.canary != 0x55) return 1;
+  __atomic_load(&w.s, &out, __ATOMIC_SEQ_CST);
+  if (out.a[0] != 4 || out.a[1] != 5 || out.a[2] != 6) return 2;
+  if (g_s128 <= 0 || (uint64_t)(g_s128 >> 64) != 0ull) return 3;
+  if ((uint64_t)(g_u128 >> 64) != 0xffffffffffffffffull) return 4;
+  if (sw_u128(0xffffffffffffffffull) != 1 || sw_u128((unsigned __int128)-1) != 0) return 5;
+  int32_t r = 0;
+  if (__builtin_sub_overflow((unsigned __int128)3, (unsigned __int128)5, &r) != 0 || r != -2) return 6;
+  if (__builtin_sub_overflow((unsigned __int128)0, (unsigned __int128)1 << 40, &r) != 1) return 7;
+  return 0;
+}
+EOF
+"$SLIMCC" --emit-pir "$TMPD/t5_gnu_i128.c" -o "$TMPD/t5_gnu_i128.pir"
+check "5c. GNU __atomic S3 / static i128 / switch u128 / ckd_sub u128->s32 (--interp -O2)" "$PIRC" --interp -O2 "$TMPD/t5_gnu_i128.pir"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

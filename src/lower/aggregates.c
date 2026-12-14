@@ -763,8 +763,9 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
         if (sc == PIR_SCALAR_F16) {
             uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
             if (it->item_scalar != PIR_SCALAR_F16) {
-                hb = it->has_f32_bits ? pir_f32_to_f16_bits(it->float32_bits)
-                                      : pir_f64_to_f16_bits(it->float_bits);
+                hb = (it->item_scalar == PIR_SCALAR_F32 && it->has_f32_bits)
+                     ? pir_f32_to_f16_bits(it->float32_bits)
+                     : pir_f64_to_f16_bits(it->float_bits);
             }
             uint8_t buf[2];
             encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);

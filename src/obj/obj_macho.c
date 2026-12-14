@@ -32,12 +32,21 @@
 
 #define MACHO_S_REGULAR                0x00u
 #define MACHO_S_ZEROFILL               0x01u
+#define MACHO_S_CSTRING_LITERALS       0x02u
+#define MACHO_S_4BYTE_LITERALS         0x03u
+#define MACHO_S_8BYTE_LITERALS         0x04u
 #define MACHO_S_MOD_INIT_FUNC_PTRS     0x09u
 #define MACHO_S_MOD_TERM_FUNC_PTRS     0x0Au
+#define MACHO_S_COALESCED              0x0Bu
+#define MACHO_S_16BYTE_LITERALS        0x0Eu
 #define MACHO_S_THREAD_LOCAL_REGULAR   0x11u
 #define MACHO_S_THREAD_LOCAL_ZEROFILL  0x12u
 #define MACHO_S_THREAD_LOCAL_VARIABLES 0x13u
 #define MACHO_S_ATTR_PURE_INSTS        0x80000000u
+#define MACHO_S_ATTR_STRIP_STATIC_SYMS 0x20000000u
+#define MACHO_S_ATTR_NO_DEAD_STRIP     0x10000000u
+#define MACHO_S_ATTR_LIVE_SUPPORT      0x08000000u
+#define MACHO_S_ATTR_DEBUG             0x02000000u
 #define MACHO_S_ATTR_SOME_INSTS        0x00000400u
 
 #define MACHO_N_UNDF  0x00u
@@ -67,8 +76,48 @@
 #define X86_64_RELOC_SUBTRACTOR  5u
 #define X86_64_RELOC_TLV         9u
 
-static bool macho_sec_is_zerofill(const PirObjSec *s) {
-    return !s->is_exec && s->is_nobits;
+static void macho_copy_trimmed(char *dst, size_t cap, const char *s, size_t len) {
+    while (len > 0u && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t')) { len--; }
+    if (len >= cap) len = cap - 1u;
+    memcpy(dst, s, len);
+    dst[len] = '\0';
+}
+
+static bool macho_parse_sec_type(const char *t, uint32_t *out) {
+    if (strcmp(t, "regular") == 0)                 { *out = MACHO_S_REGULAR; return true; }
+    if (strcmp(t, "zerofill") == 0)                { *out = MACHO_S_ZEROFILL; return true; }
+    if (strcmp(t, "cstring_literals") == 0)        { *out = MACHO_S_CSTRING_LITERALS; return true; }
+    if (strcmp(t, "4byte_literals") == 0)          { *out = MACHO_S_4BYTE_LITERALS; return true; }
+    if (strcmp(t, "8byte_literals") == 0)          { *out = MACHO_S_8BYTE_LITERALS; return true; }
+    if (strcmp(t, "16byte_literals") == 0)         { *out = MACHO_S_16BYTE_LITERALS; return true; }
+    if (strcmp(t, "mod_init_funcs") == 0)          { *out = MACHO_S_MOD_INIT_FUNC_PTRS; return true; }
+    if (strcmp(t, "mod_term_funcs") == 0)          { *out = MACHO_S_MOD_TERM_FUNC_PTRS; return true; }
+    if (strcmp(t, "coalesced") == 0)               { *out = MACHO_S_COALESCED; return true; }
+    if (strcmp(t, "thread_local_regular") == 0)    { *out = MACHO_S_THREAD_LOCAL_REGULAR; return true; }
+    if (strcmp(t, "thread_local_zerofill") == 0)   { *out = MACHO_S_THREAD_LOCAL_ZEROFILL; return true; }
+    if (strcmp(t, "thread_local_variables") == 0)  { *out = MACHO_S_THREAD_LOCAL_VARIABLES; return true; }
+    return false;
+}
+
+static uint32_t macho_parse_sec_attrs(const char *a) {
+    uint32_t flags = 0u;
+    const char *p = a;
+    while (*p) {
+        const char *bar = strchr(p, '+');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        char tok[32];
+        macho_copy_trimmed(tok, sizeof(tok), p, len);
+        if (strcmp(tok, "pure_instructions") == 0)      flags |= MACHO_S_ATTR_PURE_INSTS;
+        else if (strcmp(tok, "some_instructions") == 0) flags |= MACHO_S_ATTR_SOME_INSTS;
+        else if (strcmp(tok, "no_dead_strip") == 0)     flags |= MACHO_S_ATTR_NO_DEAD_STRIP;
+        else if (strcmp(tok, "live_support") == 0)      flags |= MACHO_S_ATTR_LIVE_SUPPORT;
+        else if (strcmp(tok, "strip_static_syms") == 0) flags |= MACHO_S_ATTR_STRIP_STATIC_SYMS;
+        else if (strcmp(tok, "debug") == 0)             flags |= MACHO_S_ATTR_DEBUG;
+        if (!bar) break;
+        p = bar + 1;
+    }
+    return flags;
 }
 
 static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint32_t *flags) {
@@ -121,12 +170,43 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
             *flags = MACHO_S_MOD_TERM_FUNC_PTRS;
             return;
         case PIR_SEC_CUSTOM: {
-            const char *comma = strchr(s->name, ',');
-            if (comma) {
-                size_t slen = (size_t)(comma - s->name);
-                if (slen > 16u) slen = 16u;
-                memcpy(seg, s->name, slen);
-                snprintf(sec, 17u, "%s", comma + 1);
+            const char *c1 = strchr(s->name, ',');
+            if (c1) {
+                macho_copy_trimmed(seg, 17u, s->name, (size_t)(c1 - s->name));
+                const char *p2 = c1 + 1;
+                const char *c2 = strchr(p2, ',');
+                macho_copy_trimmed(sec, 17u, p2, c2 ? (size_t)(c2 - p2) : strlen(p2));
+                uint32_t f_type = 0u;
+                bool has_explicit_type = false;
+                uint32_t f_attrs = 0u;
+                if (c2) {
+                    const char *p3 = c2 + 1;
+                    const char *c3 = strchr(p3, ',');
+                    char type_buf[32];
+                    macho_copy_trimmed(type_buf, sizeof(type_buf), p3, c3 ? (size_t)(c3 - p3) : strlen(p3));
+                    if (type_buf[0] != '\0') {
+                        has_explicit_type = macho_parse_sec_type(type_buf, &f_type);
+                        if (!has_explicit_type) f_attrs |= macho_parse_sec_attrs(type_buf);
+                    }
+                    if (c3) {
+                        f_attrs |= macho_parse_sec_attrs(c3 + 1);
+                    }
+                }
+                if (has_explicit_type) {
+                    if (s->is_exec) f_attrs |= (MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS);
+                    *flags = f_type | f_attrs;
+                    return;
+                }
+                if (s->is_exec) {
+                    *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS | f_attrs;
+                } else if (s->is_tls) {
+                    *flags = (s->is_nobits ? MACHO_S_THREAD_LOCAL_ZEROFILL : MACHO_S_THREAD_LOCAL_REGULAR) | f_attrs;
+                } else if (s->is_nobits && strcmp(seg, "__TEXT") != 0) {
+                    *flags = MACHO_S_ZEROFILL | f_attrs;
+                } else {
+                    *flags = MACHO_S_REGULAR | f_attrs;
+                }
+                return;
             } else if (pir_obj_sec_is_prefix(s->name, ".init_array") ||
                        pir_obj_sec_is_prefix(s->name, ".preinit_array")) {
                 snprintf(seg, 17u, "__DATA");
@@ -142,14 +222,27 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
                 snprintf(seg, 17u, "%s", s->is_exec ? "__TEXT" : "__DATA");
                 snprintf(sec, 17u, "%s", s->name);
             }
-            *flags = s->is_exec ? (MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS)
-                                : (s->is_nobits ? MACHO_S_ZEROFILL : MACHO_S_REGULAR);
+            if (s->is_exec) {
+                *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS;
+            } else if (s->is_tls) {
+                *flags = s->is_nobits ? MACHO_S_THREAD_LOCAL_ZEROFILL : MACHO_S_THREAD_LOCAL_REGULAR;
+            } else {
+                *flags = s->is_nobits ? MACHO_S_ZEROFILL : MACHO_S_REGULAR;
+            }
             return;
         }
     }
     snprintf(seg, 17u, "__DATA");
     snprintf(sec, 17u, "__data");
     *flags = MACHO_S_REGULAR;
+}
+
+static bool macho_sec_is_zerofill(const PirObjSec *s) {
+    char seg[17], sec[17];
+    uint32_t flags = 0u;
+    macho_sec_info(s, seg, sec, &flags);
+    uint32_t stype = flags & 0xFFu;
+    return stype == MACHO_S_ZEROFILL || stype == MACHO_S_THREAD_LOCAL_ZEROFILL;
 }
 
 static uint32_t macho_str_add(PirByteBuf *st, const char *name, bool raw_name) {

@@ -664,11 +664,14 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_FMADD: {
+            const char *m = (ins->aux_id == 1u) ? "fmsub"
+                          : (ins->aux_id == 2u) ? "fnmsub"
+                          : (ins->aux_id == 3u) ? "fnmadd" : "fmadd";
             fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_fp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             fmt_fp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
             fmt_fp(r3, sizeof(r3), ins->ops[3].u.preg, ins->width);
-            fprintf(out, "\tfmadd %s, %s, %s, %s\n", r0, r1, r2, r3);
+            fprintf(out, "\t%s %s, %s, %s, %s\n", m, r0, r1, r2, r3);
             return;
         }
 
@@ -741,7 +744,7 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_VFADD)  ? "fadd"
                           : (ins->op == MI_A64_VFSUB)  ? "fsub"
                           : (ins->op == MI_A64_VFMUL)  ? "fmul"
-                          : (ins->op == MI_A64_VFMLA)  ? "fmla"
+                          : (ins->op == MI_A64_VFMLA)  ? (ins->aux_id ? "fmls" : "fmla")
                           : (ins->op == MI_A64_VFDIV)  ? "fdiv"
                           : (ins->op == MI_A64_VFMIN)  ? "fmin"
                           : (ins->op == MI_A64_VFMAX)  ? "fmax"

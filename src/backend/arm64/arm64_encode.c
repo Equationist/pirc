@@ -941,7 +941,11 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_FMADD: {
             uint32_t ftype = (ins->width == 8u) ? 1u : 0u;
-            emit32(ctx, 0x1F000000u | (ftype << 22u) | (fp_num(ins->ops[2].u.preg) << 16u)
+            /* aux_id: 0=fmadd(0,0), 1=fmsub(0,1), 2=fnmsub(1,1), 3=fnmadd(1,0) */
+            uint32_t o1 = (ins->aux_id == 2u || ins->aux_id == 3u) ? 1u : 0u;
+            uint32_t o0 = (ins->aux_id == 1u || ins->aux_id == 2u) ? 1u : 0u;
+            emit32(ctx, 0x1F000000u | (ftype << 22u) | (o1 << 21u) | (o0 << 15u)
+                      | (fp_num(ins->ops[2].u.preg) << 16u)
                       | (fp_num(ins->ops[3].u.preg) << 10u) | (fp_num(ins->ops[1].u.preg) << 5u)
                       | fp_num(ins->ops[0].u.preg));
             return true;
@@ -1053,7 +1057,7 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t base = (ins->op == MI_A64_VFADD)  ? 0x0E20D400u
                           : (ins->op == MI_A64_VFSUB)  ? 0x0EA0D400u
                           : (ins->op == MI_A64_VFMUL)  ? 0x2E20DC00u
-                          : (ins->op == MI_A64_VFMLA)  ? 0x0E20CC00u
+                          : (ins->op == MI_A64_VFMLA)  ? (ins->aux_id ? 0x0EA0CC00u : 0x0E20CC00u)
                           : (ins->op == MI_A64_VFDIV)  ? 0x2E20FC00u
                           : (ins->op == MI_A64_VFMAX)  ? 0x0E20F400u
                           : (ins->op == MI_A64_VFMIN)  ? 0x0EA0F400u

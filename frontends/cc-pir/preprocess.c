@@ -2909,6 +2909,27 @@ static Token *preprocess3(Token *tok) {
         tok = end;
         continue;
       }
+      if (equal(tok, "STDC") && !tok->next->at_bol && equal(tok->next, "FP_CONTRACT")) {
+        Token *mode = tok->next->next;
+        if (!mode->at_bol &&
+            (equal(mode, "ON") || equal(mode, "OFF") || equal(mode, "DEFAULT"))) {
+          Token *end = mode->next;
+          tok->kind = TK_PRAGMA;
+          tok->at_bol = true;
+          for (Token *t = tok; t != end; t = t->next) {
+            t->attr_next = NULL;
+            cur = cur->next = t;
+          }
+          stash_attr(tok, &attr_head, &attr_cur);
+          to_freelist(start, start->next);
+          if (!end->at_bol) {
+            warn_tok(end, "extra token");
+            end = free_line(end, end);
+          }
+          tok = end;
+          continue;
+        }
+      }
       if (tok->at_bol) {
         to_freelist(start, start->next);
         continue;

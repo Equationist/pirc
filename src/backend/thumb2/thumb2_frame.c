@@ -210,9 +210,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
 
     bool is_t2 = (mf->target->arch == PIR_ARCH_THUMB2);
     bool is_t1 = (mf->target->arch == PIR_ARCH_THUMB1);
+    bool can_reclaim_r7_lr = is_t2 || (mf->target->arch == PIR_ARCH_ARM32);
     bool need_lr = mf->has_calls || use_fp ||
-                   (is_t2 && (mf->used_callee_gp_mask & (1u << 14u)) != 0u);
-    uint32_t gp_mask = (mf->used_callee_gp_mask & (is_t2 ? 0x0FF0u : 0x0F70u)) |
+                   (can_reclaim_r7_lr && (mf->used_callee_gp_mask & (1u << 14u)) != 0u);
+    uint32_t gp_mask = (mf->used_callee_gp_mask & (can_reclaim_r7_lr ? 0x0FF0u : 0x0F70u)) |
                        (use_fp ? (1u << 7u) : 0u) |
                        (need_lr ? (1u << 14u) : 0u);
     uint64_t gp_pad_bytes = 0u;
@@ -314,12 +315,20 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                uint32_t o0 = out.len;
                 emit_slot_load(&out, dst, frame_base, off, ins.width, ins.is_signed, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                uint32_t o0 = out.len;
                 emit_slot_store(&out, src, frame_base, off, ins.width, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset +

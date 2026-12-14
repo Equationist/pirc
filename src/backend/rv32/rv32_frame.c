@@ -213,8 +213,12 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
+                uint32_t o0 = out.len;
                 emit_mem_at_off(&out, true, dst, frame_base, off, ins.width, ins.is_signed,
                                 RV32_SCRATCH_GP1, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
@@ -222,7 +226,11 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                 int64_t off = frame_bias + mf->slots.data[ins.ops[1].u.slot_id].fp_offset +
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
                 MPReg atmp = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
+                uint32_t o0 = out.len;
                 emit_mem_at_off(&out, false, src, frame_base, off, ins.width, false, atmp, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
                 continue;
             }
             if (ins.op == MI_LOAD_INARG) {

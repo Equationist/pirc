@@ -1864,6 +1864,30 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
     free(pred_cnt);
     free(sole_pred);
 
+    /* Flatten chained ptr_disp_base pointers to their root PTR_ADD regardless of block order. */
+    for (uint32_t iid = 0u; iid < ni; ++iid) {
+        if (c->ptr_disp_base[iid] == PIR_INVALID_ID) continue;
+        PirValueId cur_base = c->ptr_disp_base[iid];
+        int64_t total_off   = (int64_t)c->ptr_disp_off[iid];
+        uint32_t hops       = 0u;
+        bool ok             = true;
+        while (hops < 32u) {
+            PirInstId biid = c->val_def_inst[rv64_canon_val(alias, cur_base)];
+            if (biid == PIR_INVALID_ID || c->ptr_disp_base[biid] == PIR_INVALID_ID) break;
+            total_off += (int64_t)c->ptr_disp_off[biid];
+            cur_base = c->ptr_disp_base[biid];
+            hops++;
+            if (total_off < -2048 || total_off > 2047) { ok = false; break; }
+        }
+        if (ok && hops < 32u) {
+            c->ptr_disp_base[iid] = cur_base;
+            c->ptr_disp_off[iid]  = (int16_t)total_off;
+        } else {
+            c->ptr_disp_base[iid] = PIR_INVALID_ID;
+            c->ptr_disp_off[iid]  = 0;
+        }
+    }
+
     /* Pass 2a-3: ptr_add/alloca address folding, cmp/fcmp+br, bittest SELECT, RV64 FMA, DIV+REM CSE. */
     rv64_recompute_uses(c, alias);
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -1884,6 +1908,7 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                             ptr_folded[piid]++;
                         } else if (pi->op == PIR_OP_PTR_ADD && c->ptr_disp_base[piid] != PIR_INVALID_ID) {
                             ptr_folded[piid]++;
+                            c->val_uses[rv64_canon_val(alias, c->ptr_disp_base[piid])]++;
                         } else if (pi->op == PIR_OP_PTR_ADD && pi->operands[0].kind == PIR_OPER_VAL &&
                                    pi->operands[1].kind == PIR_OPER_IMM_INT) {
                             uint8_t idx_w = rv64_val_width(pi->ty);
@@ -5193,7 +5218,14 @@ bool pir_rv64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len && ctx.ok; ++j) {
             PirInstId iid = blk->insts.data[j];
-            isel_inst(&ctx, iid, &fn->insts.data[iid]);
+            const PirInst *pi = &fn->insts.data[iid];
+            uint32_t m0 = out_mf->blocks.data[ctx.cur_mblk].insts.len;
+            isel_inst(&ctx, iid, pi);
+            if ((pi->flags & PIR_FLAG_VOLATILE) != 0u ||
+                pi->op == PIR_OP_ATOMIC_LOAD || pi->op == PIR_OP_ATOMIC_STORE) {
+                MBlock *mb = &out_mf->blocks.data[ctx.cur_mblk];
+                for (uint32_t k = m0; k < mb->insts.len; ++k) mb->insts.data[k].is_volatile = true;
+            }
         }
     }
 

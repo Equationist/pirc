@@ -34,6 +34,9 @@ struct PirCodeEmitter {
 /* Register allocation (target-configured linear scan + parallel copy sequentializer) */
 bool pir_regalloc_run(MFunc *mf, PirDiag *diag);
 
+/* Optional post-RA intra-block latency list scheduler for in-order RISC cores */
+void pir_sched_run(MFunc *mf);
+
 #ifdef PIR_VERIFY_ALL
 /* MIR structural verifiers (pre-regalloc and post-regalloc) */
 bool pir_mir_verify_pre_ra(const MFunc *mf, PirDiag *diag);

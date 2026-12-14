@@ -2514,14 +2514,26 @@ static PirVal gen_ckd_arith(Node *node) {
               back128, resu ? "zext" : "sext", store_v.id);
     int ovf_tr = new_tid();
     sb_printf(&fc->body_sb, "    %%t%d = cmp_ne.i128 %%t%d, %%t%d\n", ovf_tr, back128, exact);
-    int ovf = new_tid();
-    sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf, ovf128, ovf_tr);
-    if (use_ovf_u != resu) {
-      int ovf_sign = new_tid();
-      int ovf2 = new_tid();
-      sb_printf(&fc->body_sb, "    %%t%d = cmp_lt_s.i128 %%t%d, 0\n", ovf_sign, exact);
-      sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf2, ovf, ovf_sign);
-      ovf = ovf2;
+    int ovf = 0;
+    if (node->arith_kind == ND_SUB && use_ovf_u && !resu) {
+      /* Unsigned 128-bit a - b fits in signed res_ty iff sext(trunc(exact)) == exact
+       * AND the sign of exact agrees with the unsigned borrow ovf128. */
+      int exact_neg = new_tid();
+      int sign_bad = new_tid();
+      ovf = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = cmp_lt_s.i128 %%t%d, 0\n", exact_neg, exact);
+      sb_printf(&fc->body_sb, "    %%t%d = xor.i8 %%t%d, %%t%d\n", sign_bad, ovf128, exact_neg);
+      sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf, ovf_tr, sign_bad);
+    } else {
+      ovf = new_tid();
+      sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf, ovf128, ovf_tr);
+      if (use_ovf_u != resu) {
+        int ovf_sign = new_tid();
+        int ovf2 = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = cmp_lt_s.i128 %%t%d, 0\n", ovf_sign, exact);
+        sb_printf(&fc->body_sb, "    %%t%d = or.i8 %%t%d, %%t%d\n", ovf2, ovf, ovf_sign);
+        ovf = ovf2;
+      }
     }
     PirVal res = {ovf, "i8"};
     return res;
@@ -3339,6 +3351,44 @@ static PirVal gen_expr(Node *node) {
     if (is_bitint_mem(node->ty) || is_bitint_mem(node->m.lhs->ty) ||
         is_bitint_mem(node->m.rhs->ty))
       error_tok(node->tok, "wide _BitInt(>64) arithmetic/comparison is not yet supported in PIR backend");
+
+    /* ISO C99 FP_CONTRACT ON: contract single-expression a*b +/- c and c +/- a*b into hardware fma. */
+    if (!node->no_fp_contract && pir_tinfo.has_hw_fma &&
+        (node->kind == ND_ADD || node->kind == ND_SUB) &&
+        is_flonum(node->ty) && !is_complex(node->ty) &&
+        (node->ty->kind == TY_FLOAT || node->ty->kind == TY_DOUBLE)) {
+      bool lhs_mul = (node->m.lhs->kind == ND_MUL && node->m.lhs->ty->kind == node->ty->kind);
+      bool rhs_mul = (!lhs_mul && node->m.rhs->kind == ND_MUL && node->m.rhs->ty->kind == node->ty->kind);
+      if (lhs_mul || rhs_mul) {
+        PirVal a, b, cv;
+        if (lhs_mul) {
+          a  = gen_expr(node->m.lhs->m.lhs);
+          b  = gen_expr(node->m.lhs->m.rhs);
+          cv = gen_expr(node->m.rhs);
+        } else {
+          cv = gen_expr(node->m.lhs);
+          a  = gen_expr(node->m.rhs->m.lhs);
+          b  = gen_expr(node->m.rhs->m.rhs);
+        }
+        ensure_open_block();
+        if (node->kind == ND_SUB) {
+          int neg = new_tid();
+          if (lhs_mul) {
+            sb_printf(&fc->body_sb, "    %%t%d = fneg.%s %%t%d\n", neg, cv.ty, cv.id);
+            cv.id = neg;
+          } else {
+            sb_printf(&fc->body_sb, "    %%t%d = fneg.%s %%t%d\n", neg, a.ty, a.id);
+            a.id = neg;
+          }
+        }
+        int r = new_tid();
+        sb_printf(&fc->body_sb, "    %%t%d = fma.%s %%t%d, %%t%d, %%t%d\n",
+                  r, a.ty, a.id, b.id, cv.id);
+        PirVal v = {r, a.ty};
+        return v;
+      }
+    }
+
     PirVal lv = gen_expr(node->m.lhs);
     PirVal rv = gen_expr(node->m.rhs);
     ensure_open_block();
@@ -3530,16 +3580,19 @@ static PirVal gen_expr(Node *node) {
     if (strcmp(rv.ty, pt) != 0)
       rv = emit_cast_val(rv, rty, node->ty);
 
+    const char *int_flag = (!opt_fwrapv && !node->ty->is_unsigned &&
+                            node->ty->kind != TY_BITINT && node->ty->size >= 4)
+                           ? "unsafe_s" : "wrap";
     int r = new_tid();
     switch (node->kind) {
     case ND_ADD:
-      sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %%t%d [wrap]\n", r, pt, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = add.%s %%t%d, %%t%d [%s]\n", r, pt, lv.id, rv.id, int_flag);
       break;
     case ND_SUB:
-      sb_printf(&fc->body_sb, "    %%t%d = sub.%s %%t%d, %%t%d [wrap]\n", r, pt, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = sub.%s %%t%d, %%t%d [%s]\n", r, pt, lv.id, rv.id, int_flag);
       break;
     case ND_MUL:
-      sb_printf(&fc->body_sb, "    %%t%d = mul.%s %%t%d, %%t%d [wrap]\n", r, pt, lv.id, rv.id);
+      sb_printf(&fc->body_sb, "    %%t%d = mul.%s %%t%d, %%t%d [%s]\n", r, pt, lv.id, rv.id, int_flag);
       break;
     case ND_DIV:
       sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %%t%d [unsafe]\n",
@@ -3767,9 +3820,12 @@ static void gen_stmt(Node *node) {
           snprintf(tgt_lbl, sizeof(tgt_lbl), "sw_c_%d_%" PRIi64, c, cr->label->cases.id);
         uint64_t diff = (uint64_t)cr->hi - (uint64_t)cr->lo;
         for (uint64_t off = 0; off <= diff; off++) {
-          int64_t v = (int64_t)((uint64_t)cr->lo + off);
+          uint64_t uv = (uint64_t)cr->lo + off;
           if (!first_case) sb_printf(&fc->body_sb, ",\n");
-          sb_printf(&fc->body_sb, "        %" PRIi64 " -> .%s", v, tgt_lbl);
+          if (is_u)
+            sb_printf(&fc->body_sb, "        %" PRIu64 " -> .%s", uv, tgt_lbl);
+          else
+            sb_printf(&fc->body_sb, "        %" PRIi64 " -> .%s", (int64_t)uv, tgt_lbl);
           first_case = false;
         }
       }
@@ -3787,18 +3843,29 @@ static void gen_stmt(Node *node) {
         int nxt = new_bid();
         if (cr->lo == cr->hi) {
           int eq = new_tid();
-          sb_printf(&fc->body_sb, "    %%t%d = cmp_eq.%s %%t%d, %" PRIi64 "\n",
-                    eq, val.ty, val.id, cr->lo);
+          if (is_u)
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_eq.%s %%t%d, %" PRIu64 "\n",
+                      eq, val.ty, val.id, (uint64_t)cr->lo);
+          else
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_eq.%s %%t%d, %" PRIi64 "\n",
+                      eq, val.ty, val.id, cr->lo);
           sb_printf(&fc->body_sb, "    br %%t%d, .%s, .sw_chk_%d\n",
                     eq, tgt_lbl, nxt);
         } else {
           int c1 = new_tid();
           int c2 = new_tid();
           int both = new_tid();
-          sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %" PRIi64 "\n",
-                    c1, is_u ? "cmp_ge_u" : "cmp_ge_s", val.ty, val.id, cr->lo);
-          sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d, %" PRIi64 "\n",
-                    c2, is_u ? "cmp_le_u" : "cmp_le_s", val.ty, val.id, cr->hi);
+          if (is_u) {
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_ge_u.%s %%t%d, %" PRIu64 "\n",
+                      c1, val.ty, val.id, (uint64_t)cr->lo);
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_le_u.%s %%t%d, %" PRIu64 "\n",
+                      c2, val.ty, val.id, (uint64_t)cr->hi);
+          } else {
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_ge_s.%s %%t%d, %" PRIi64 "\n",
+                      c1, val.ty, val.id, cr->lo);
+            sb_printf(&fc->body_sb, "    %%t%d = cmp_le_s.%s %%t%d, %" PRIi64 "\n",
+                      c2, val.ty, val.id, cr->hi);
+          }
           sb_printf(&fc->body_sb, "    %%t%d = and.i8 %%t%d, %%t%d\n", both, c1, c2);
           sb_printf(&fc->body_sb, "    br %%t%d, .%s, .sw_chk_%d\n",
                     both, tgt_lbl, nxt);
@@ -3992,6 +4059,8 @@ void emit_text(Obj *fn) {
             ctx.has_retbuf ? "" : pir_int_ext_attr(rty));
   if (fn->is_noreturn)
     sb_printf(&hdr, " noreturn");
+  if (fn->returns_twice)
+    sb_printf(&hdr, " returns_twice");
   if (fn->is_noinline)
     sb_printf(&hdr, " noinline");
   else if (fn->is_inline || fn->is_always_inline)
@@ -4141,6 +4210,8 @@ static void emit_extern_decl(SBuf *sb, Obj *var) {
     format_pir_param_list(sb, var->ty, NULL, false);
     if (var->is_noreturn)
       sb_printf(sb, " noreturn");
+    if (var->returns_twice)
+      sb_printf(sb, " returns_twice");
     sb_printf(sb, "\n");
   } else {
     int32_t al = var->alt_align ? var->alt_align : (var->ty->align > 0 ? var->ty->align : 1);

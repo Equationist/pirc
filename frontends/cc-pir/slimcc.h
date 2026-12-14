@@ -667,10 +667,11 @@ typedef union {
 struct Node {
   Node *next;
   NodeKind kind;
-  NodeKind arith_kind : 29; // Arithmetic Assignment
+  NodeKind arith_kind : 28; // Arithmetic Assignment
   bool no_label : 1;
   bool is_nonlval : 1;
   bool is_implicit_cast : 1;
+  bool no_fp_contract : 1;
   Type *ty;
   Token *tok; // Representative token
 
@@ -1150,6 +1151,8 @@ extern const char *opt_isysroot;
 extern const char *opt_pirc;
 extern const char *opt_pir_target;
 extern const char *opt_pir_caps;
+extern bool opt_fwrapv;
+extern bool opt_fp_contract;
 extern StringArray opt_ld_flags;
 
 typedef struct {
@@ -1172,6 +1175,7 @@ typedef struct {
   int  max_simd_bits;
   bool has_hw_fp;
   bool has_hw_div;
+  bool has_hw_fma;
 } PirTargetInfo;
 
 extern PirTargetInfo pir_tinfo;

@@ -228,7 +228,7 @@ static inline bool arm32_sched_inst_masks(const MInst *ins, uint64_t *out_def, u
     *is_store = false;
     *is_barrier = false;
 
-    if (ins->is_call) { *is_barrier = true; return false; }
+    if (ins->is_call || ins->is_volatile) { *is_barrier = true; return false; }
     switch ((unsigned)ins->op) {
         case MI_NOP:
             return true;

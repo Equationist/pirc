@@ -70,7 +70,24 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
                     out->pad_fp_before = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
                     st->fp_used = 8u;
                     out->stack_align = (target->os == PIR_OS_MACOS) ? bl.align : nsaa_al;
-                    if (target->os != PIR_OS_MACOS &&
+                    if (out->regs[0].kind == PIR_TYPE_SCALAR &&
+                        out->regs[0].u.scalar == PIR_SCALAR_F16) {
+                        if (target->os == PIR_OS_MACOS) {
+                            /* Darwin ARM64 packs spilled f16 HFA elements at 2-byte stack slots;
+                             * use force_stack i16 carriers so f16 legalization does not widen to f32. */
+                            out->force_stack = true;
+                            for (uint32_t i = 0u; i < out->reg_count; ++i) {
+                                out->regs[i] = pir_type_scalar(PIR_SCALAR_I16);
+                            }
+                            out->fp_used = 0u;
+                        } else if (out->reg_count >= 2u) {
+                            /* Linux/Windows AAPCS64 packs 2..4 f16 elements into a single 8B NSAA slot. */
+                            out->regs[0]   = pir_type_scalar(out->reg_count == 2u ? PIR_SCALAR_F32
+                                                                                  : PIR_SCALAR_F64);
+                            out->reg_count = 1u;
+                            out->fp_used   = 1u;
+                        }
+                    } else if (target->os != PIR_OS_MACOS &&
                         out->regs[0].kind == PIR_TYPE_SCALAR &&
                         out->regs[0].u.scalar == PIR_SCALAR_F32 &&
                         out->reg_count >= 2u) {

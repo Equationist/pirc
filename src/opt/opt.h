@@ -22,6 +22,8 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
+                            uint32_t max_trips, uint32_t max_insts);
 void pir_opt_edge_split(PirModule *mod, PirFunction *fn);
 void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
@@ -32,6 +34,7 @@ void pir_opt_dse(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_dce(PirModule *mod, PirFunction *fn);
 bool pir_opt_loop_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_vec_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
+bool pir_opt_slp_vec(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn);
 
@@ -62,6 +65,7 @@ const char      *pir_mod_resolve_alias_name(const PirModule *mod, const char *na
 uint32_t         pir_mod_find_global_by_name(const PirModule *mod, const char *name,
                                              uint32_t hint_id, const char **canon_out);
 uint32_t         pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op);
+uint16_t         pir_mod_global_addrspace(const PirModule *mod, const PirOperand *sym_op);
 bool             pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op);
 uint32_t         pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins);
 PirStdlibMemKind pir_call_stdlib_mem_kind(const PirModule *mod, const PirInst *ins);

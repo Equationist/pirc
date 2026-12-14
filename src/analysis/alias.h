@@ -33,6 +33,7 @@ typedef struct {
     uint64_t       stride;     /* GCD of variable step multipliers when !has_offset (0/1 = unknown) */
     bool           has_offset; /* True if offset is statically known */
     bool           all_inbounds;
+    bool           stride_no_wrap; /* True if all variable steps are provably non-wrapping in 64-bit */
 } PirPtrInfo;
 
 typedef enum {

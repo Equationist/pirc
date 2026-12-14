@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "lower/lower.h"
+#include "opt/opt.h"
 #include "target/target.h"
 
 PirObjFormat pir_asm_obj_format(const PirTargetSpec *target) {
@@ -1659,6 +1660,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
 
         MFunc mf;
         ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
+        if (ok) mf.has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
 #ifdef PIR_VERIFY_ALL
         if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
 #endif
@@ -1667,6 +1669,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
         if (ok) ok = bd->frame_lower(&mf, diag);
+        if (ok) pir_sched_run(&mf);
         if (ok) ok = em.emit_function(&em, mod, &mf);
         mfunc_destroy(&mf);
     }
@@ -1730,6 +1733,7 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
 
         MFunc mf;
         ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
+        if (ok) mf.has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
 #ifdef PIR_VERIFY_ALL
         if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
 #endif
@@ -1738,6 +1742,7 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
         if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
 #endif
         if (ok) ok = bd->frame_lower(&mf, diag);
+        if (ok) pir_sched_run(&mf);
         if (ok) ok = em.emit_function(&em, mod, &mf);
         mfunc_destroy(&mf);
     }

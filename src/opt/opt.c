@@ -11,7 +11,8 @@
 #include "ir/verify.h"
 #include "lower/lower.h"
 
-const char *pir_mod_resolve_alias_name(const PirModule *mod, const char *name) {
+static const char *pir_mod_resolve_alias_name_ex(const PirModule *mod, const char *name,
+                                                 bool follow_weak) {
     if (!mod || !name || mod->aliases.len == 0u) return name;
     const char *cur = name;
     for (uint32_t step = 0u; step < mod->aliases.len; ++step) {
@@ -19,6 +20,7 @@ const char *pir_mod_resolve_alias_name(const PirModule *mod, const char *name) {
         for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
             const PirAlias *al = &mod->aliases.data[i];
             if (al->name && al->target && strcmp(al->name, cur) == 0) {
+                if (!follow_weak && al->linkage == PIR_LINK_WEAK) return cur;
                 cur = al->target;
                 found = true;
                 break;
@@ -29,9 +31,14 @@ const char *pir_mod_resolve_alias_name(const PirModule *mod, const char *name) {
     return cur;
 }
 
-uint32_t pir_mod_find_global_by_name(const PirModule *mod, const char *name,
-                                     uint32_t hint_id, const char **canon_out) {
-    const char *canon = pir_mod_resolve_alias_name(mod, name);
+const char *pir_mod_resolve_alias_name(const PirModule *mod, const char *name) {
+    return pir_mod_resolve_alias_name_ex(mod, name, false);
+}
+
+static uint32_t pir_mod_find_global_by_name_ex(const PirModule *mod, const char *name,
+                                               uint32_t hint_id, bool follow_weak,
+                                               const char **canon_out) {
+    const char *canon = pir_mod_resolve_alias_name_ex(mod, name, follow_weak);
     if (canon_out) *canon_out = canon;
     if (!mod || !canon) return PIR_INVALID_ID;
     if (hint_id < mod->globals.len) {
@@ -51,16 +58,33 @@ uint32_t pir_mod_find_global_by_name(const PirModule *mod, const char *name,
     return fallback;
 }
 
+uint32_t pir_mod_find_global_by_name(const PirModule *mod, const char *name,
+                                     uint32_t hint_id, const char **canon_out) {
+    return pir_mod_find_global_by_name_ex(mod, name, hint_id, false, canon_out);
+}
+
 uint32_t pir_mod_find_global(const PirModule *mod, const PirOperand *sym_op) {
     if (!mod || !sym_op || sym_op->kind != PIR_OPER_SYM ||
         sym_op->u.sym.is_func || !sym_op->u.sym.name) {
         return PIR_INVALID_ID;
     }
-    return pir_mod_find_global_by_name(mod, sym_op->u.sym.name, sym_op->u.sym.id, NULL);
+    return pir_mod_find_global_by_name_ex(mod, sym_op->u.sym.name, sym_op->u.sym.id, false, NULL);
+}
+
+uint16_t pir_mod_global_addrspace(const PirModule *mod, const PirOperand *sym_op) {
+    if (!mod || !sym_op || sym_op->kind != PIR_OPER_SYM ||
+        sym_op->u.sym.is_func || !sym_op->u.sym.name) {
+        return 0u;
+    }
+    uint32_t gid = pir_mod_find_global_by_name_ex(mod, sym_op->u.sym.name, sym_op->u.sym.id, true, NULL);
+    return (gid != PIR_INVALID_ID) ? mod->globals.data[gid].addrspace : 0u;
 }
 
 bool pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op) {
-    uint32_t gid = pir_mod_find_global(mod, op);
+    if (!mod || !op || op->kind != PIR_OPER_SYM || op->u.sym.is_func || !op->u.sym.name) {
+        return false;
+    }
+    uint32_t gid = pir_mod_find_global_by_name_ex(mod, op->u.sym.name, op->u.sym.id, true, NULL);
     return gid != PIR_INVALID_ID && mod->globals.data[gid].seg == PIR_GSEG_TLS;
 }
 
@@ -348,11 +372,12 @@ bool pir_is_returns_twice_name(const char *cn) {
            strcmp(cn, "savectx") == 0;
 }
 
-uint32_t pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op) {
+static uint32_t pir_mod_find_func_ex(const PirModule *mod, const PirOperand *sym_op,
+                                     bool follow_weak) {
     if (!mod || !sym_op || sym_op->kind != PIR_OPER_SYM || !sym_op->u.sym.name) {
         return PIR_INVALID_ID;
     }
-    const char *canon = pir_mod_resolve_alias_name(mod, sym_op->u.sym.name);
+    const char *canon = pir_mod_resolve_alias_name_ex(mod, sym_op->u.sym.name, follow_weak);
     if (sym_op->u.sym.is_func && sym_op->u.sym.id < mod->funcs.len) {
         const PirFunction *f = &mod->funcs.data[sym_op->u.sym.id];
         if (f->name && strcmp(f->name, canon) == 0) {
@@ -370,6 +395,10 @@ uint32_t pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op) {
     return fallback;
 }
 
+uint32_t pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op) {
+    return pir_mod_find_func_ex(mod, sym_op, false);
+}
+
 bool pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins) {
     if (!ins) return false;
     if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_CALL_INDIRECT &&
@@ -385,12 +414,12 @@ bool pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins) {
         ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_SYM) {
         if (pir_is_returns_twice_name(ins->operands[0].u.sym.name)) return true;
         if (mod) {
-            const char *canon = pir_mod_resolve_alias_name(mod, ins->operands[0].u.sym.name);
+            const char *canon = pir_mod_resolve_alias_name_ex(mod, ins->operands[0].u.sym.name, true);
             if (canon != ins->operands[0].u.sym.name && pir_is_returns_twice_name(canon)) {
                 return true;
             }
         }
-        uint32_t fi = pir_mod_find_func(mod, &ins->operands[0]);
+        uint32_t fi = pir_mod_find_func_ex(mod, &ins->operands[0], true);
         if (fi != PIR_INVALID_ID && (mod->funcs.data[fi].attrs & PIR_FATTR_RETURNS_TWICE) != 0u) {
             return true;
         }
@@ -948,7 +977,7 @@ static bool run_target(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
 static void mark_func_alive_by_name(const PirModule *mod, const char *name,
                                     bool *alive, uint32_t *wl, uint32_t *wl_len) {
     if (!name) return;
-    const char *canon = pir_mod_resolve_alias_name(mod, name);
+    const char *canon = pir_mod_resolve_alias_name_ex(mod, name, true);
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         if (!alive[fi] && mod->funcs.data[fi].is_defined &&
             mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, canon) == 0) {
@@ -962,7 +991,7 @@ static void mark_func_ops_alive(const PirModule *mod, const PirOperand *ops, uin
                                 bool *alive, uint32_t *wl, uint32_t *wl_len) {
     for (uint32_t i = 0u; i < n; ++i) {
         if (ops[i].kind == PIR_OPER_SYM) {
-            uint32_t cid = pir_mod_find_func(mod, &ops[i]);
+            uint32_t cid = pir_mod_find_func_ex(mod, &ops[i], true);
             if (cid < mod->funcs.len && !alive[cid] && mod->funcs.data[cid].is_defined) {
                 alive[cid] = true;
                 wl[(*wl_len)++] = cid;
@@ -1073,22 +1102,20 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
 }
 
 static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    if (!target || target->caps.has_hw_div || target->caps.max_int_bits == 0u ||
-        target->caps.max_int_bits > 16u) {
-        return;
-    }
+    if (!target) return;
+    uint32_t max_b = target->caps.max_int_bits > 0u ? (uint32_t)target->caps.max_int_bits : 64u;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         PirInstIdVec out = {0};
         uint32_t n = fn->blocks.data[b].insts.len;
         for (uint32_t j = 0u; j < n; ++j) {
             PirInstId iid = fn->blocks.data[b].insts.data[j];
             PirInst copy  = fn->insts.data[iid];
+            uint32_t cbits = pir_scalar_int_bits(copy.ty);
             if ((copy.op == PIR_OP_REM_U || copy.op == PIR_OP_REM_S) &&
                 copy.operand_count == 2u && copy.results[0] != PIR_INVALID_ID &&
                 copy.operands[0].kind != PIR_OPER_UNDEF &&
                 copy.operands[1].kind != PIR_OPER_UNDEF &&
-                copy.ty.kind == PIR_TYPE_SCALAR &&
-                (copy.ty.u.scalar == PIR_SCALAR_I16 || copy.ty.u.scalar == PIR_SCALAR_I8)) {
+                cbits > 0u && cbits <= max_b) {
                 PirOpcode want_div = (copy.op == PIR_OP_REM_U) ? PIR_OP_DIV_U : PIR_OP_DIV_S;
                 PirValueId qval = PIR_INVALID_ID;
                 for (uint32_t k = 0u; k < out.len; ++k) {
@@ -1144,21 +1171,22 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
     }
 }
 
-/* Contract `fadd [fast] (fmul [fast] a, b), c` (and `fadd c, fmul(a, b)`) into
- * single-rounding `fma [fast] a, b, c` when the target provides native hardware FMA
- * (scalar via `has_hw_fma`, vector via `has_hw_vec_fma`). Only transforms `[fast]`
- * FP ops so strict IEEE 754 semantics are preserved. */
+/* Contract `fadd/fsub [fast]` with a single-use `fmul [fast]` into single-rounding
+ * `fma [fast]` when the target provides native hardware FMA (scalar via `has_hw_fma`,
+ * vector via `has_hw_vec_fma`). Only transforms `[fast]` FP ops so strict IEEE 754
+ * semantics are preserved. */
 void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return;
     if (fn->values.len == 0u) return;
 
+    uint32_t orig_nvals = fn->values.len;
     uint32_t *uses = pir_fn_build_use_counts(fn);
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
-        PirBlock *blk = &fn->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-            if (ins->op != PIR_OP_FADD || ins->operand_count != 2u ||
-                (ins->flags & PIR_FLAG_FAST) == 0u) {
+        for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
+            PirInstId iid = fn->blocks.data[b].insts.data[j];
+            PirInst *ins = &fn->insts.data[iid];
+            if ((ins->op != PIR_OP_FADD && ins->op != PIR_OP_FSUB) ||
+                ins->operand_count != 2u || (ins->flags & PIR_FLAG_FAST) == 0u) {
                 continue;
             }
             bool hw_ok = (ins->ty.kind == PIR_TYPE_SCALAR && target->caps.has_hw_fma) ||
@@ -1166,9 +1194,10 @@ void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *
                           pir_vec_bits(ins->ty.u.vec) <= target->caps.max_simd_bits);
             if (!hw_ok) continue;
 
+            bool is_sub = (ins->op == PIR_OP_FSUB);
             for (uint32_t side = 0u; side < 2u; ++side) {
                 PirOperand mop = ins->operands[side];
-                if (mop.kind != PIR_OPER_VAL || mop.u.val >= fn->values.len ||
+                if (mop.kind != PIR_OPER_VAL || mop.u.val >= orig_nvals ||
                     uses[mop.u.val] != 1u) {
                     continue;
                 }
@@ -1180,9 +1209,27 @@ void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *
                     !pir_type_eq(mul->ty, ins->ty)) {
                     continue;
                 }
-                PirOperand a = mul->operands[0];
+                PirOperand a  = mul->operands[0];
                 PirOperand bv = mul->operands[1];
-                PirOperand c = ins->operands[1u - side];
+                PirOperand c  = ins->operands[1u - side];
+                PirType fty   = ins->ty;
+                uint32_t ln   = ins->src_line;
+                uint32_t lc   = ins->loc_idx;
+                if (is_sub) {
+                    /* fsub(fmul(a,b), c) -> fma(a, b, fneg(c)); fsub(c, fmul(a,b)) -> fma(fneg(a), b, c) */
+                    PirOperand neg_src = (side == 0u) ? c : a;
+                    PirValueId nv = pir_fn_new_val(mod, fn, "fman", fty, b, PIR_INVALID_ID, 0u);
+                    PirInst ni = pir_make_inst(PIR_OP_FNEG, fty, ln, lc);
+                    ni.operand_count = 1u;
+                    ni.operands      = pir_alloc_ops(mod, 1u);
+                    ni.operands[0]   = neg_src;
+                    ni.results[0]    = nv;
+                    pir_block_insert_inst_at(fn, b, j, ni);
+                    j++;
+                    if (side == 0u) c = pir_op_val(nv, fty);
+                    else            a = pir_op_val(nv, fty);
+                    ins = &fn->insts.data[iid];
+                }
                 PirOperand *nops = pir_alloc_ops(mod, 3u);
                 nops[0] = a;
                 nops[1] = bv;
@@ -1228,6 +1275,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     bool o3         = (opt_level >= 3);
     if (!run_simplify_cfg(mod, target, diag, aggressive)) return false;
     if (!run_target(mod, target, diag, pir_opt_mem2reg))  return false;
+    if (aggressive && !run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
     if (!run_gvn(mod, target, diag, aggressive, o3))      return false;
 
     if (opt_level >= 2) {
@@ -1266,7 +1314,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 bool any_unroll = false;
                 for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                     if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                        if (pir_opt_loop_unroll(mod, &mod->funcs.data[fi], target)) {
+                        if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target, 16u, 260u)) {
                             any_unroll = true;
                         }
                     }
@@ -1301,8 +1349,39 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                     if (!run_simplify_cfg(mod, target, diag, true))          return false;
                 }
             }
+        } else {
+            /* Conservative 1-round small constant-trip unrolling at -O2 (<=8 trips, <=96 insts). */
+            bool any_unroll = false;
+            for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                    if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target, 8u, 96u)) {
+                        any_unroll = true;
+                    }
+                }
+            }
+            if (any_unroll) {
+                if (!verify_after_pass(mod, target, diag))             return false;
+                if (!run_simplify_cfg(mod, target, diag, true))        return false;
+                if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+                if (!run_gvn(mod, target, diag, true, false))          return false;
+                if (!run_target(mod, target, diag, pir_opt_dse))       return false;
+                if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
+            }
         }
         if (!run_target(mod, target, diag, pir_opt_licm))             return false;
+        if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
+            bool any_slp = false;
+            for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                    if (pir_opt_slp_vec(mod, &mod->funcs.data[fi], target)) any_slp = true;
+                }
+            }
+            if (any_slp) {
+                if (!verify_after_pass(mod, target, diag))            return false;
+                if (!run_gvn(mod, target, diag, true, o3))            return false;
+                if (!run_simple(mod, target, diag, pir_opt_dce))      return false;
+            }
+        }
         if (!run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
         if (!run_target(mod, target, diag, pir_opt_fma_contract))     return false;
         if (!run_simple(mod, target, diag, pir_opt_dce))              return false;

@@ -212,10 +212,14 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 /* Spill loads (op_count==2) are 8B GP or 4B/8B/16B/32B/64B FP/vec; direct alloca loads carry width/is_signed/arr. */
                 bool is_s = (ins.op_count >= 3u) ? ins.is_signed : true;
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(dst)) ? ins.width : 8u;
+                uint32_t o0 = out.len;
                 if (w >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, true, dst, frame_base, off, w, ins.arr, RV32_SCRATCH_GP1, loc);
                 } else {
                     emit_mem_at_off(&out, true, dst, frame_base, off, w, is_s, RV32_SCRATCH_GP1, loc);
+                }
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
                 }
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
@@ -223,10 +227,14 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                               ((ins.op_count >= 3u) ? ins.ops[2].u.imm : 0);
                 uint8_t w = (ins.op_count >= 3u || rv32_is_fp_preg(src)) ? ins.width : 8u;
                 MPReg sc = (src == RV32_SCRATCH_GP1) ? RV32_SCRATCH_GP2 : RV32_SCRATCH_GP1;
+                uint32_t o0 = out.len;
                 if (w >= 16u || ins.arr != MARR_NONE) {
                     emit_vec_mem_at_off(&out, false, src, frame_base, off, w, ins.arr, sc, loc);
                 } else {
                     emit_mem_at_off(&out, false, src, frame_base, off, w, false, sc, loc);
+                }
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
                 }
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;

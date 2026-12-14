@@ -14,7 +14,16 @@
 static bool inst_is_live_root(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
     uint32_t eff = pir_inst_effects(mod, fn, ins);
     if ((eff & (PIR_EFF_CONTROL_FLOW | PIR_EFF_MAY_TRAP | PIR_EFF_MAY_WRITE_MEM |
-                PIR_EFF_MEM_BARRIER | PIR_EFF_HAS_UB_FLAG)) != 0u) {
+                PIR_EFF_MEM_BARRIER)) != 0u) {
+        return true;
+    }
+    if ((eff & PIR_EFF_HAS_UB_FLAG) != 0u) {
+        /* UB-only overflow flags on pure integer arithmetic (like nsw/nuw)
+         * have no observable side effects and may be eliminated when dead. */
+        if ((ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
+            (eff & PIR_EFF_PURE_HOISTABLE) != 0u) {
+            return false;
+        }
         return true;
     }
     return false;

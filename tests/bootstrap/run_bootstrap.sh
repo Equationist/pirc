@@ -71,10 +71,12 @@ src/opt/licm.c
 src/opt/dse.c
 src/opt/dce.c
 src/opt/loop_vec.c
+src/opt/slp_vec.c
 src/interp/interp.c
 src/interp/runtime_shims.c
 src/backend/mir.c
 src/backend/regalloc.c
+src/backend/sched.c
 src/backend/asm_common.c
 src/backend/isel_common.c
 src/backend/arm64/arm64_isel.c

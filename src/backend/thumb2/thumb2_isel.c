@@ -2072,7 +2072,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 }
             }
 
-            if (inst->op == PIR_OP_SELECT && !c->is_fusion_root[iid] &&
+            if (inst->op == PIR_OP_SELECT && !c->inst_fused[iid] && !c->is_fusion_root[iid] &&
                 inst->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId cv = inst->operands[0].u.val;
                 PirInstId ciid = c->val_def_inst[cv];
@@ -2094,7 +2094,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
             if (c->target->arch != PIR_ARCH_THUMB1 &&
                 (inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
                 !(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) &&
-                !c->is_fusion_root[iid]) {
+                !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
                 uint32_t start_k = (inst->op == PIR_OP_ADD) ? 0u : 1u;
                 for (uint32_t k = start_k; k < 2u; ++k) {
                     if (inst->operands[k].kind != PIR_OPER_VAL) continue;
@@ -5343,7 +5343,14 @@ bool pir_thumb2_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t 
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len && ctx.ok; ++j) {
             PirInstId iid = blk->insts.data[j];
-            isel_inst(&ctx, iid, &fn->insts.data[iid]);
+            const PirInst *pi = &fn->insts.data[iid];
+            uint32_t m0 = out_mf->blocks.data[ctx.cur_mblk].insts.len;
+            isel_inst(&ctx, iid, pi);
+            if ((pi->flags & PIR_FLAG_VOLATILE) != 0u ||
+                pi->op == PIR_OP_ATOMIC_LOAD || pi->op == PIR_OP_ATOMIC_STORE) {
+                MBlock *mb = &out_mf->blocks.data[ctx.cur_mblk];
+                for (uint32_t k = m0; k < mb->insts.len; ++k) mb->insts.data[k].is_volatile = true;
+            }
         }
     }
 

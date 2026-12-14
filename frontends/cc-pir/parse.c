@@ -401,10 +401,13 @@ static bool equal_substr(const char *loc, size_t len, const char *op) {
   return strlen(op) == len && !memcmp(loc, op, len);
 }
 
+static bool fp_contract_cur = true;
+
 Node *new_node(NodeKind kind, Token *tok) {
   Node *node = arena_calloc(&ast_arena, sizeof(Node));
   node->kind = kind;
   node->tok = tok;
+  node->no_fp_contract = !fp_contract_cur;
   return node;
 }
 
@@ -879,6 +882,16 @@ static bool pragma_pack_val(Token **rest, Token *tok, int *out_val) {
 }
 
 static void pragma_pack(Token **rest, Token *tok) {
+  if (consume(&tok, tok, "STDC") && consume(&tok, tok, "FP_CONTRACT")) {
+    if (consume(&tok, tok, "OFF"))
+      fp_contract_cur = false;
+    else if (consume(&tok, tok, "ON"))
+      fp_contract_cur = true;
+    else if (consume(&tok, tok, "DEFAULT"))
+      fp_contract_cur = opt_fp_contract;
+    *rest = tok;
+    return;
+  }
   if (consume(&tok, tok, "pack")) {
     tok = skip_tk(tok, TK_LPAREN);
     if (equal(tok, "pop")) {
@@ -3354,8 +3367,12 @@ static void write_gvar_data(Relocation *rel_head, Relocation **cur, Initializer 
         return;
       }
       if (init->ty->kind == TY_INT128) {
+        Type *src_ty = (node->kind == ND_CAST && node->m.lhs && node->m.lhs->ty)
+                           ? node->m.lhs->ty
+                           : node->ty;
+        bool src_u = src_ty && (src_ty->is_unsigned || src_ty->kind == TY_BOOL);
         uint64_t lo = (uint64_t)val;
-        uint64_t hi = (!init->ty->is_unsigned && val < 0) ? ~UINT64_C(0) : 0;
+        uint64_t hi = (!src_u && val < 0) ? ~UINT64_C(0) : 0;
         if (pir_tinfo.is_big_endian) {
           write_target_uint(buf + offset, 8, hi);
           write_target_uint(buf + offset + 8, 8, lo);
@@ -4182,6 +4199,7 @@ static Node *stmt_inner(Token **rest, Token *tok, Token *label_list) {
 }
 
 static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
+  bool saved_fp_contract = fp_contract_cur;
   Node *node = new_node(kind, tok);
   node->dfr_dest = fnctx->defr;
 
@@ -4264,6 +4282,7 @@ static Node *compound_stmt2(Token **rest, Token *tok, NodeKind kind) {
     }
   }
 
+  fp_contract_cur = saved_fp_contract;
   node->blk.body = head.next;
   *rest = tok->next;
   return node;
@@ -5839,10 +5858,11 @@ static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool ret
 
   add_type(lhs);
   add_type(rhs);
+  Type *base_ty = unqual(lhs->ty);
   Obj *addr = new_lvar(pointer_to(lhs->ty));
   Obj *val = new_lvar(rhs->ty);
-  Obj *old = new_lvar(lhs->ty);
-  Obj *new = new_lvar(lhs->ty);
+  Obj *old = new_lvar(base_ty);
+  Obj *new = new_lvar(base_ty);
 
   cur = cur->next = new_unary(ND_EXPR_STMT,
                               new_binary(ND_ASSIGN, new_var_node(addr, tok),
@@ -5858,12 +5878,22 @@ static Node *atomic_op(NodeKind kind, Node *lhs, Node *rhs, Token *tok, bool ret
                                          tok),
                               tok);
 
+  /* C11/C17 §7.17.7.5p3: atomic signed add/sub wraps in two's complement with no UB. */
+  Node *rmw_expr = NULL;
+  if ((kind == ND_ADD || kind == ND_SUB) && is_integer(base_ty) && !base_ty->is_unsigned) {
+    Type *uty = (base_ty->size < ty_int->size) ? ty_uint : copy_type(base_ty);
+    if (base_ty->size >= ty_int->size)
+      uty->is_unsigned = true;
+    rmw_expr = new_cast(new_binary(kind, new_cast(new_var_node(old, tok), uty),
+                                   new_cast(new_var_node(val, tok), uty), tok),
+                        base_ty);
+  } else {
+    rmw_expr = new_binary(kind, new_var_node(old, tok), new_var_node(val, tok), tok);
+  }
+
   Node *loop = new_node(ND_DO, tok);
   loop->ctrl.then = new_unary(ND_EXPR_STMT,
-                              new_binary(ND_ASSIGN, new_var_node(new, tok),
-                                         new_binary(kind, new_var_node(old, tok),
-                                                    new_var_node(val, tok), tok),
-                                         tok),
+                              new_binary(ND_ASSIGN, new_var_node(new, tok), rmw_expr, tok),
                               tok);
 
   Node *cas = new_node(ND_CAS, tok);
@@ -6296,9 +6326,10 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
       lhs->ty->base->size >= 0 && rhs->ty->base->size >= 0 &&
       is_compatible_unqual_ptr_target(lhs->ty->base, rhs->ty->base)) {
     Node *sz = new_cast(ptr_base_size(lhs->ty, tok), ty_ptrdiff_t);
-    lhs = new_cast(lhs, ty_ptrdiff_t);
-    rhs = new_cast(rhs, ty_ptrdiff_t);
-    return new_binary(ND_DIV, new_binary(ND_SUB, lhs, rhs, tok), sz, tok);
+    Node *diff = new_cast(
+        new_binary(ND_SUB, new_cast(lhs, ty_size_t), new_cast(rhs, ty_size_t), tok),
+        ty_ptrdiff_t);
+    return new_binary(ND_DIV, diff, sz, tok);
   }
 
   error_tok(tok, "invalid operands");
@@ -7412,8 +7443,15 @@ static Node *compound_literal(Token **rest, Token *tok) {
 }
 
 static Node *gnu_make_atomic_ptr(Node *ptr) {
-  if (!(ptr->ty->base->qual & Q_ATOMIC))
-    ptr->ty = pointer_to(add_qual(Q_ATOMIC, ptr->ty->base, ptr->tok));
+  if (!(ptr->ty->base->qual & Q_ATOMIC)) {
+    /* Preserve the non-atomic object's exact size and alignment (do not pad 3/5/6/7B
+     * structs via apply_atomic_size_align, which would overwrite adjacent memory). */
+    Type *orig = unqual(ptr->ty->base);
+    Type *aty = copy_type(ptr->ty->base);
+    aty->origin = orig;
+    aty->qual |= Q_ATOMIC;
+    ptr->ty = pointer_to(aty);
+  }
   return ptr;
 }
 
@@ -9023,6 +9061,7 @@ static Token *free_parsed_tok(Token *tok, Token *end) {
 
 Obj *parse(Token *tok) {
   ty_eval_int = ty_int;
+  fp_contract_cur = opt_fp_contract;
 
   Obj *glb_head = globals;
 

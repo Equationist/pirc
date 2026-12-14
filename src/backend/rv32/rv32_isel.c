@@ -800,6 +800,7 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
         const PirInst *ext_i = &fn->insts.data[niid];
         if (ext_i->op != PIR_OP_ZEXT && ext_i->op != PIR_OP_SEXT) continue;
         bool is_sext = (ext_i->op == PIR_OP_SEXT);
+        if (is_sext && cmp->op != PIR_OP_CMP_GE_S && cmp->op != PIR_OP_CMP_LT_S) continue;
         uint8_t w = rv32_mem_bytes(ext_i->operands[0].type);
         if ((w != 1u && w != 2u) || ext_i->operands[0].kind != PIR_OPER_VAL) continue;
         PirInstId tiid = c->val_def_inst[rv32_canon_val(alias, ext_i->operands[0].u.val)];
@@ -2896,7 +2897,14 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         ctx.cur_mblk = ctx.pir_to_mblk[pb];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
-            isel_inst(&ctx, iid, &fn->insts.data[iid]);
+            const PirInst *pi = &fn->insts.data[iid];
+            uint32_t m0 = out_mf->blocks.data[ctx.cur_mblk].insts.len;
+            isel_inst(&ctx, iid, pi);
+            if ((pi->flags & PIR_FLAG_VOLATILE) != 0u ||
+                pi->op == PIR_OP_ATOMIC_LOAD || pi->op == PIR_OP_ATOMIC_STORE) {
+                MBlock *mb = &out_mf->blocks.data[ctx.cur_mblk];
+                for (uint32_t k = m0; k < mb->insts.len; ++k) mb->insts.data[k].is_volatile = true;
+            }
             if (diag->error_count > 0u) break;
         }
         if (diag->error_count > 0u) break;

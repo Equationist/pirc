@@ -3041,6 +3041,12 @@ static void verify_scalar_global_item(Verifier *v, const PirGlobal *g, PirScalar
         return;
     }
     PirGlobalItemKind ik = gi->kind;
+    if (gi->item_scalar != PIR_SCALAR_VOID && gi->item_scalar != sk) {
+        pir_diag_error(v->diag, g->src_line, 0u,
+                       "typed global initializer prefix mismatches element type in global '@%s'",
+                       g->name);
+        return;
+    }
     uint8_t ptr_bytes = v->target ? v->target->ptr_bytes : 8u;
     uint64_t scalar_sz = (v->target)
                          ? pir_type_layout(v->mod, v->target, pir_type_scalar(sk)).size
@@ -3059,6 +3065,10 @@ static void verify_scalar_global_item(Verifier *v, const PirGlobal *g, PirScalar
             pir_diag_error(v->diag, g->src_line, 0u,
                            "relocation initializer invalid for non-ptr global '@%s'", g->name);
         }
+    } else if (ik == PIR_GITEM_REL32) {
+        pir_diag_error(v->diag, g->src_line, 0u,
+                       "rel32 initializer is only valid in untyped data blocks (global '@%s')",
+                       g->name);
     } else if (ik == PIR_GITEM_FLOAT) {
         if (!pir_scalar_is_float(sk)) {
             pir_diag_error(v->diag, g->src_line, 0u,

@@ -925,7 +925,8 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                         pir_fn_replace_val_uses(fn, ins->results[0], ins->operands[0].u.val);
                         continue;
                     }
-                    if (ins->operands[0].kind == PIR_OPER_IMM_INT) {
+                    if (ins->operands[0].kind == PIR_OPER_IMM_INT ||
+                        ins->operands[0].kind == PIR_OPER_UNDEF) {
                         ins->op = PIR_OP_CONST;
                     }
                 }
