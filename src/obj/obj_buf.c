@@ -703,21 +703,11 @@ static void obj_emit_scalar_item(PirObj *obj, uint32_t sec_idx, const PirModule 
                                  const PirTargetSpec *target,
                                  PirScalarType sc, uint64_t sz, const PirGlobalItem *gi) {
     if (gi->kind == PIR_GITEM_INT) {
-        if (sc == PIR_SCALAR_F16) {
-            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
-            pir_obj_emit_u16(obj, sec_idx, pir_f64_to_f16_bits(db));
-        } else if (sc == PIR_SCALAR_F32) {
-            float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-            uint32_t fb = 0u;
-            memcpy(&fb, &fv, 4u);
-            pir_obj_emit_u32(obj, sec_idx, fb);
-        } else if (sc == PIR_SCALAR_F64) {
-            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
-            pir_obj_emit_u64(obj, sec_idx, db);
+        if (pir_scalar_is_float(sc)) {
+            uint64_t fb = pir_gitem_float_bits(gi, sc);
+            if (sc == PIR_SCALAR_F16)      pir_obj_emit_u16(obj, sec_idx, (uint16_t)(fb & 0xFFFFu));
+            else if (sc == PIR_SCALAR_F32) pir_obj_emit_u32(obj, sec_idx, (uint32_t)(fb & 0xFFFFFFFFu));
+            else                           pir_obj_emit_u64(obj, sec_idx, fb);
         } else if (sz == 16u) {
             uint64_t lo = gi->int_lo;
             uint64_t hi = gi->int_hi;
@@ -740,9 +730,10 @@ static void obj_emit_scalar_item(PirObj *obj, uint32_t sec_idx, const PirModule 
             else               pir_obj_emit_u64(obj, sec_idx, x);
         }
     } else if (gi->kind == PIR_GITEM_FLOAT) {
-        if (sz == 2u)      pir_obj_emit_u16(obj, sec_idx, (uint16_t)(gi->float_bits & 0xFFFFu));
-        else if (sz == 4u) pir_obj_emit_u32(obj, sec_idx, (uint32_t)(gi->float_bits & 0xFFFFFFFFu));
-        else               pir_obj_emit_u64(obj, sec_idx, gi->float_bits);
+        uint64_t fb = pir_gitem_float_bits(gi, sc);
+        if (sz == 2u)      pir_obj_emit_u16(obj, sec_idx, (uint16_t)(fb & 0xFFFFu));
+        else if (sz == 4u) pir_obj_emit_u32(obj, sec_idx, (uint32_t)(fb & 0xFFFFFFFFu));
+        else               pir_obj_emit_u64(obj, sec_idx, fb);
     } else if (gi->kind == PIR_GITEM_RELOC) {
         obj_emit_ptr_reloc(obj, sec_idx, mod, target, gi->sym_name, gi->sym_offset);
     } else if (gi->kind == PIR_GITEM_ZERO) {

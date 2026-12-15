@@ -4,7 +4,7 @@ set -u
 
 PIRC="${1:-./build/pirc-san}"
 TARGET="armv7-unknown-eabihf"
-TMP_DIR="$(mktemp -d /tmp/pirc_arm32_XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_arm32_XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 . "$(dirname "$0")/lib/host_env.sh"

@@ -325,7 +325,7 @@ check_stage0_lang() {
     cc "$s0_obj" -o "$s0_bin" -lm
 
     # 2. Run stage-0 compiler on smoke test -> verify HIR -> native exec
-    if ! "$s0_bin" "$smoke" -o "$sm_pir" 2>"$TMP_DIR/${lang}_sm.err"; then
+    if ! "$s0_bin" "$smoke" --target="$TARGET" -o "$sm_pir" 2>"$TMP_DIR/${lang}_sm.err"; then
         echo "  FAIL [stage0_${lang}]: stage-0 compiler failed on $smoke:"
         cat "$TMP_DIR/${lang}_sm.err"
         FAIL=$((FAIL + 1))
@@ -370,11 +370,11 @@ check_stage0_lang() {
         local s1_obj="$TMP_DIR/${lang}_s1.o"
         local s1_bin="$TMP_DIR/${lang}_s1"
         local s2_pir="$TMP_DIR/${lang}_s2.pir"
-        "$s0_bin" "$s0_src" -o "$s1_pir"
+        "$s0_bin" "$s0_src" --target="$TARGET" -o "$s1_pir"
         "$PIRC" --verify-hir "$s1_pir"
         "$PIRC" -O2 -c "$s1_pir" -o "$s1_obj"
         cc "$s1_obj" -o "$s1_bin" -lm
-        "$s1_bin" "$s0_src" -o "$s2_pir"
+        "$s1_bin" "$s0_src" --target="$TARGET" -o "$s2_pir"
         if ! diff -u "$s1_pir" "$s2_pir"; then
             echo "  FAIL [stage0_${lang}]: stage-1 vs stage-2 self-host fixpoint diff"
             FAIL=$((FAIL + 1))
@@ -1983,6 +1983,316 @@ else
     cat "$TMP_DIR/c_multi.err" 2>/dev/null || true
     FAIL=$((FAIL + 1))
 fi
+
+# K1. Regression (Issue 02): floating-point global & const expressions + non-constant rejection
+cat > "$TMP_DIR/audit_k1_float_glob.src" << 'EOF'
+global g64: f64 = 1.5 + 2.5;
+global g32: f32 = (7.0 as f32) - (3.5 as f32);
+global gmul: f64 = 1.5 * 4.0 + 1.0;
+fn main() -> i32 {
+    let l64: f64 = 1.5 + 2.5;
+    let l32: f32 = (7.0 as f32) - (3.5 as f32);
+    let lmul: f64 = 1.5 * 4.0 + 1.0;
+    println(g64 as i32, ",", l64 as i32);
+    println((g32 * (2.0 as f32)) as i32, ",", (l32 * (2.0 as f32)) as i32);
+    println(gmul as i32, ",", lmul as i32);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k1_float_glob.expected" << 'EOF'
+4,4
+7,7
+7,7
+EOF
+check_pir_and_run "audit_k1_float_globals" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_k1_float_glob.src" "$TMP_DIR/audit_k1_float_glob.expected" 0 1
+
+cat > "$TMP_DIR/audit_k1_float_bad.src" << 'EOF'
+fn get_f() -> f64 { return 1.5; }
+global g_bad: f64 = get_f() + 1.0;
+fn main() -> i32 { return 0; }
+EOF
+if "$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_k1_float_bad.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_k1_float_bad.pir" 2>"$TMP_DIR/audit_k1_float_bad.err"; then
+    echo "  FAIL [audit_k1_float_nonconst_reject]: expected non-constant float global to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_k1_float_nonconst_reject]"
+    PASS=$((PASS + 1))
+fi
+
+# K2. Regression (Issue 03): policy- and width-aware integer constant folding
+cat > "$TMP_DIR/audit_k2_const_policy.src" << 'EOF'
+global g_and: i32 = 6 && 3;
+global g_or: i32 = 4 || 2;
+global g_shl: i32 = (1 as i32) << (32 as i32);
+global g_shl31: i32 = (1 as i32) << (31 as i32);
+global g_shl64: i64 = (1 as i64) << (32 as i64);
+fn main() -> i32 {
+    let l_and: i32 = 6 && 3;
+    let l_or: i32 = 4 || 2;
+    let l_shl: i32 = (1 as i32) << (32 as i32);
+    let l_shl31: i32 = (1 as i32) << (31 as i32);
+    let l_shl64: i64 = (1 as i64) << (32 as i64);
+    println(g_and, ",", l_and);
+    println(g_or, ",", l_or);
+    println(g_shl, ",", l_shl);
+    println(g_shl31 == l_shl31);
+    println(g_shl64 == l_shl64);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k2_const_policy.expected" << 'EOF'
+2,2
+6,6
+1,1
+True
+True
+EOF
+check_pir_and_run "audit_k2_const_policy_strict" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_k2_const_policy.src" "$TMP_DIR/audit_k2_const_policy.expected" 0 1
+
+# K3. Regression (Issue 04): defer lexical binding under shadowing (return, break, mutation)
+cat > "$TMP_DIR/audit_k3_defer_shadow.src" << 'EOF'
+fn test_return() -> i32 {
+    let x: i32 = 7;
+    defer println(x);
+    if true {
+        let x: i32 = 9;
+        println(x);
+        return 0;
+    }
+    return 0;
+}
+fn test_mutate() -> i32 {
+    let x: i32 = 7;
+    defer println(x);
+    x = 12;
+    if true {
+        let x: i32 = 99;
+        println(x);
+        return 0;
+    }
+    return 0;
+}
+fn test_break() -> i32 {
+    let i: i32 = 0;
+    while i < 1 {
+        let x: i32 = 21;
+        defer println(x);
+        x = 22;
+        if true {
+            let x: i32 = 33;
+            println(x);
+            break;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn test_same_scope_shadow() -> i32 {
+    let x: i32 = 55;
+    defer println(x);
+    let x: i32 = 66;
+    println(x);
+    return 0;
+}
+fn main() -> i32 {
+    test_return();
+    test_mutate();
+    test_break();
+    test_same_scope_shadow();
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k3_defer_shadow.expected" << 'EOF'
+9
+7
+99
+12
+33
+22
+66
+55
+EOF
+check_pir_and_run "audit_k3_defer_shadowing" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_k3_defer_shadow.src" "$TMP_DIR/audit_k3_defer_shadow.expected" 0 1
+
+# K4. Regression (Issue 05 & Issue 08): C preprocessor unsigned #if/#elif and macro alias rescan
+cp "$ROOT/tests/pirboot/pml_power_inc.pml" "$TMP_DIR/pml_power_inc.pml"
+awk '
+    /^lexer$/ { print; print "  preprocess = C"; next }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_k4_preproc.pml"
+
+cat > "$TMP_DIR/audit_k4_if_unsigned.src" << 'EOF'
+#if -1 < 1U // defined(NONEXISTENT) should be ignored in comment
+#define R1 7
+#else
+#define R1 42
+#endif
+
+#if -1 < 1
+#define R2 10
+#else
+#define R2 99
+#endif
+
+#if -1 < 0U
+#define R3 1
+#elif -2 < 1U
+#define R3 2
+#elif 2U > 1
+#define R3 3
+#else
+#define R3 4
+#endif
+
+#if (-1 >> 1) < 0 && !((-1U >> 1) < 0)
+#define R4 1
+#else
+#define R4 0
+#endif
+
+#if (1 ? -1 : 1U) < 0
+#define R5 0
+#else
+#define R5 1
+#endif
+
+fn main() -> i32 {
+    println(R1, ",", R2, ",", R3, ",", R4, ",", R5);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k4_if_unsigned.expected" << 'EOF'
+42,10,3,1,1
+EOF
+check_pir_and_run "audit_k4_preproc_unsigned_if" "$TMP_DIR/audit_k4_preproc.pml" \
+    "$TMP_DIR/audit_k4_if_unsigned.src" "$TMP_DIR/audit_k4_if_unsigned.expected" 0 1
+
+# Cross-check #if/#elif branch selection against host C preprocessor
+if cc -E -P -x c "$TMP_DIR/audit_k4_if_unsigned.src" 2>/dev/null | grep -q '42, ",", 10, ",", 3, ",", 1, ",", 1'; then
+    echo "  PASS [audit_k4_preproc_matches_cc]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [audit_k4_preproc_matches_cc]: cc -E -P disagreed with expected values"
+    FAIL=$((FAIL + 1))
+fi
+
+cat > "$TMP_DIR/audit_k4_macro_rescan.src" << 'EOF'
+#define ADD(a,b) ((a)+(b))
+#define SUM ADD
+#define CHAIN1 SUM
+#define CHAIN2 CHAIN1
+#define GET_ADD() ADD
+#define SELF SELF
+#define REC(x) REC(x)
+
+fn SELF() -> i32 { return 5; }
+fn REC(x: i32) -> i32 { return x + 1; }
+
+fn main() -> i32 {
+    let a: i32 = ADD(20, 22);
+    let b: i32 = SUM /* comment */ (40, 2);
+    let c: i32 = CHAIN2(30, 12);
+    let d: i32 = SUM(SUM(10, 11), 21);
+    let e: i32 = GET_ADD()(19, 23);
+    let f: i32 = SELF();
+    let g: i32 = REC(41);
+    println(a, ",", b, ",", c, ",", d, ",", e, ",", f, ",", g);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k4_macro_rescan.expected" << 'EOF'
+42,42,42,42,42,5,42
+EOF
+check_pir_and_run "audit_k4_macro_alias_rescan" "$TMP_DIR/audit_k4_preproc.pml" \
+    "$TMP_DIR/audit_k4_macro_rescan.src" "$TMP_DIR/audit_k4_macro_rescan.expected" 0 1
+
+# K5. Regression (Issue 06): float compound remainder + single lvalue eval + unsupported op rejection
+awk '
+    /^stmt =$/ {
+        print
+        print "  | x:expr \"%=\" y:expr \";\" -> ExprStmt(CompoundAssign(Rem, x, y))"
+        print "  | x:expr \"&=\" y:expr \";\" -> ExprStmt(CompoundAssign(BitAnd, x, y))"
+        next
+    }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_k5_compound.pml"
+
+cat > "$TMP_DIR/audit_k5_compound.src" << 'EOF'
+global hits: i32 = 0;
+fn pick_idx() -> i32 {
+    hits = hits + 1;
+    return 0;
+}
+fn main() -> i32 {
+    let y: f64 = 7.0;
+    y %= 2.0;
+    let arr: [2]f64 = [9.5, 0.0];
+    arr[pick_idx()] %= 3.0;
+    println(y as i32, ",", (arr[0] * 2.0) as i32, ",", hits);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_k5_compound.expected" << 'EOF'
+1,1,1
+EOF
+check_pir_and_run "audit_k5_float_compound_rem" "$TMP_DIR/audit_k5_compound.pml" \
+    "$TMP_DIR/audit_k5_compound.src" "$TMP_DIR/audit_k5_compound.expected" 0 1
+
+cat > "$TMP_DIR/audit_k5_compound_bad.src" << 'EOF'
+fn main() -> i32 {
+    let y: f64 = 7.0;
+    y &= 2.0;
+    return 0;
+}
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_k5_compound.pml" "$TMP_DIR/audit_k5_compound_bad.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_k5_compound_bad.pir" 2>"$TMP_DIR/audit_k5_compound_bad.err"; then
+    echo "  FAIL [audit_k5_float_compound_bad_reject]: expected float &= to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_k5_float_compound_bad_reject]"
+    PASS=$((PASS + 1))
+fi
+
+# K6. Regression (Issue 07): long namespace + symbol names (>260 chars) must not truncate or collide
+cat > "$TMP_DIR/audit_k6_long_ns.pml" << 'EOF'
+language "LongNsTest"
+policy
+  case_sensitive = true
+lexer
+  layout = Free
+  keywords = "ns" "fn" "return"
+grammar start = prog
+prog = decls:ns_decl* -> Module(decls)
+ns_decl =
+  | "ns" name:ident "{" fns:fn_decl* "}" -> Namespace(name, [], fns)
+  | f:fn_decl -> f
+fn_decl =
+  | "fn" name:ident "(" ")" "{" "return" v:int_lit ";" "}" -> Func(name, [], Int(32, Signed), Block([Return(LitInt(v))]), C, Export)
+  | "fn" name:ident "(" ")" "=" a:ident "." b:ident "+" c:ident "." d:ident ";" ->
+      Func(name, [], Int(32, Signed), Block([
+        ExprStmt(Intrinsic(Println, [BinOp(Add, Call(Qual(a, b), []), Call(Qual(c, d), []))])),
+        Return(LitInt(0))
+      ]), C, Export)
+EOF
+LONG_NS="LongNamespacePrefix_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789"
+LONG_FN="VeryLongFunctionIdentifier_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_tail"
+cat > "$TMP_DIR/audit_k6_long_ns.src" << EOF
+ns ${LONG_NS} {
+    fn ${LONG_FN}_ALPHA() { return 19; }
+    fn ${LONG_FN}_BETA() { return 23; }
+}
+fn main() = ${LONG_NS}.${LONG_FN}_ALPHA + ${LONG_NS}.${LONG_FN}_BETA;
+EOF
+cat > "$TMP_DIR/audit_k6_long_ns.expected" << 'EOF'
+42
+EOF
+check_pir_and_run "audit_k6_long_mangled_names" "$TMP_DIR/audit_k6_long_ns.pml" \
+    "$TMP_DIR/audit_k6_long_ns.src" "$TMP_DIR/audit_k6_long_ns.expected" 0 1
 
 # J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then

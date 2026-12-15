@@ -1126,24 +1126,13 @@ bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *dia
                 const PirGlobalItem *it = &g->items[l];
                 uint64_t raw = 0u;
                 if (it->kind == PIR_GITEM_INT) {
-                    uint64_t v = it->int_neg ? (UINT64_C(0) - it->int_lo) : it->int_lo;
-                    if (elem == PIR_SCALAR_F32) {
-                        float fv = it->int_neg ? -(float)it->int_lo : (float)it->int_lo;
-                        uint32_t fb = 0u;
-                        memcpy(&fb, &fv, 4u);
-                        raw = fb;
-                    } else if (elem == PIR_SCALAR_F64) {
-                        double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-                        memcpy(&raw, &dv, 8u);
+                    if (pir_scalar_is_float(elem)) {
+                        raw = pir_gitem_float_bits(it, elem);
                     } else {
-                        raw = v;
+                        raw = it->int_neg ? (UINT64_C(0) - it->int_lo) : it->int_lo;
                     }
                 } else if (it->kind == PIR_GITEM_FLOAT) {
-                    if (elem == PIR_SCALAR_F32) {
-                        raw = (uint32_t)it->float_bits;
-                    } else {
-                        raw = it->float_bits;
-                    }
+                    raw = pir_gitem_float_bits(it, elem);
                 }
                 for (uint32_t k = 0u; k < esz; ++k) {
                     uint32_t sh = target->is_big_endian ? ((esz - 1u - k) * 8u) : (k * 8u);

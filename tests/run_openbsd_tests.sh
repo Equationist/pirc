@@ -17,7 +17,7 @@ LLD="${LLD:-$(pir_find_ld || true)}"
 QEMU_RV64="$(command -v qemu-system-riscv64 || true)"
 QEMU_PPC64="$(command -v qemu-system-ppc64 || true)"
 
-TMPDIR_B="$(mktemp -d /tmp/pirc_openbsd_XXXXXX)"
+TMPDIR_B="$(mktemp -d "${TMPDIR:-/tmp}/pirc_openbsd_XXXXXX")"
 trap 'rm -rf "$TMPDIR_B"' EXIT
 
 PIR_TIMEOUT="$TMPDIR_B/pir_run_timeout"

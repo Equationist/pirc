@@ -760,10 +760,27 @@ int main(int argc, char **argv) {
                 rc = 1;
                 goto cleanup;
             } else {
-                char tmp_asm[] = "/tmp/pirc_obj_XXXXXX";
+                const char *tmpdir = getenv("TMPDIR");
+                if (!tmpdir || tmpdir[0] == '\0') tmpdir = "/tmp";
+                size_t dlen = strlen(tmpdir);
+                while (dlen > 1u && tmpdir[dlen - 1u] == '/') dlen--;
+                const char *suffix = (dlen == 1u && tmpdir[0] == '/')
+                                     ? "pirc_obj_XXXXXX"
+                                     : "/pirc_obj_XXXXXX";
+                size_t slen = strlen(suffix);
+                char *tmp_asm = (char *)malloc(dlen + slen + 1u);
+                if (!tmp_asm) {
+                    fprintf(stderr, "pirc: out of memory allocating temporary assembly path\n");
+                    rc = 1;
+                    goto cleanup;
+                }
+                memcpy(tmp_asm, tmpdir, dlen);
+                memcpy(tmp_asm + dlen, suffix, slen + 1u);
                 int tmp_fd = mkstemp(tmp_asm);
                 if (tmp_fd < 0) {
-                    fprintf(stderr, "pirc: cannot create temporary assembly file\n");
+                    fprintf(stderr, "pirc: cannot create temporary assembly file in '%.*s'\n",
+                            (int)dlen, tmpdir);
+                    free(tmp_asm);
                     rc = 1;
                     goto cleanup;
                 }
@@ -772,6 +789,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "pirc: cannot open temporary assembly '%s'\n", tmp_asm);
                     close(tmp_fd);
                     remove(tmp_asm);
+                    free(tmp_asm);
                     rc = 1;
                     goto cleanup;
                 }
@@ -782,6 +800,7 @@ int main(int argc, char **argv) {
                     rc = 1;
                 }
                 remove(tmp_asm);
+                free(tmp_asm);
                 if (rc != 0) goto cleanup;
             }
         } else {

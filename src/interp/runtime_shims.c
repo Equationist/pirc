@@ -2174,10 +2174,13 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
     /* Standard C99 libm FP math shims (works on native FP & soft-float 16/32/64-bit targets). */
     {
         enum {
-            LIBM_NONE = 0, LIBM_SQRT, LIBM_FLOOR, LIBM_CEIL, LIBM_TRUNC, LIBM_ROUND, LIBM_FMA
+            LIBM_NONE = 0, LIBM_FABS, LIBM_SQRT, LIBM_FLOOR, LIBM_CEIL, LIBM_TRUNC, LIBM_ROUND,
+            LIBM_FMOD, LIBM_FMA
         } op = LIBM_NONE;
         bool is_f32 = false;
-        if (strcmp(name, "sqrt") == 0)       { op = LIBM_SQRT; }
+        if (strcmp(name, "fabs") == 0)       { op = LIBM_FABS; }
+        else if (strcmp(name, "fabsf") == 0) { op = LIBM_FABS; is_f32 = true; }
+        else if (strcmp(name, "sqrt") == 0)  { op = LIBM_SQRT; }
         else if (strcmp(name, "sqrtf") == 0) { op = LIBM_SQRT; is_f32 = true; }
         else if (strcmp(name, "floor") == 0) { op = LIBM_FLOOR; }
         else if (strcmp(name, "floorf") == 0){ op = LIBM_FLOOR; is_f32 = true; }
@@ -2187,31 +2190,28 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
         else if (strcmp(name, "truncf") == 0){ op = LIBM_TRUNC; is_f32 = true; }
         else if (strcmp(name, "round") == 0) { op = LIBM_ROUND; }
         else if (strcmp(name, "roundf") == 0){ op = LIBM_ROUND; is_f32 = true; }
+        else if (strcmp(name, "fmod") == 0)  { op = LIBM_FMOD; }
+        else if (strcmp(name, "fmodf") == 0) { op = LIBM_FMOD; is_f32 = true; }
         else if (strcmp(name, "fma") == 0)   { op = LIBM_FMA; }
         else if (strcmp(name, "fmaf") == 0)  { op = LIBM_FMA; is_f32 = true; }
         if (op != LIBM_NONE) {
-            bool is_fma = (op == LIBM_FMA);
+            uint32_t arity = (op == LIBM_FMA) ? 3u : (op == LIBM_FMOD ? 2u : 1u);
             bool hw_fp  = (it->target == NULL || it->target->caps.has_hw_fp);
             uint32_t bits = is_f32 ? 32u : 64u;
             uint32_t ai = 0u;
             uint64_t b0 = 0u, b1 = 0u, b2 = 0u;
             bool ok = false;
             if (hw_fp) {
-                if (is_fma && ai + 3u <= arg_count) {
+                if (ai + arity <= arg_count) {
                     b0 = pir_val_get_u64(&args[ai++]);
-                    b1 = pir_val_get_u64(&args[ai++]);
-                    b2 = pir_val_get_u64(&args[ai++]);
-                    ok = true;
-                } else if (!is_fma && ai < arg_count) {
-                    b0 = pir_val_get_u64(&args[ai++]);
+                    if (arity >= 2u) b1 = pir_val_get_u64(&args[ai++]);
+                    if (arity >= 3u) b2 = pir_val_get_u64(&args[ai++]);
                     ok = true;
                 }
             } else {
                 ok = shim_read_int_arg(it, args, arg_count, &ai, bits, &b0);
-                if (ok && is_fma) {
-                    ok = shim_read_int_arg(it, args, arg_count, &ai, bits, &b1) &&
-                         shim_read_int_arg(it, args, arg_count, &ai, bits, &b2);
-                }
+                if (ok && arity >= 2u) ok = shim_read_int_arg(it, args, arg_count, &ai, bits, &b1);
+                if (ok && arity >= 3u) ok = shim_read_int_arg(it, args, arg_count, &ai, bits, &b2);
             }
             if (ok) {
                 if (is_f32) {
@@ -2219,7 +2219,9 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
                     float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, fr = 0.0f;
                     memcpy(&f0, &u0, 4u);
                     switch (op) {
+                        case LIBM_FABS:  fr = fabsf(f0);  break;
                         case LIBM_FMA:   memcpy(&f1, &u1, 4u); memcpy(&f2, &u2, 4u); fr = fmaf(f0, f1, f2); break;
+                        case LIBM_FMOD:  memcpy(&f1, &u1, 4u); fr = fmodf(f0, f1); break;
                         case LIBM_SQRT:  fr = sqrtf(f0);  break;
                         case LIBM_FLOOR: fr = floorf(f0); break;
                         case LIBM_CEIL:  fr = ceilf(f0);  break;
@@ -2234,7 +2236,9 @@ bool pir_interp_try_shim(PirInterp *it, const char *name,
                     double d0 = 0.0, d1 = 0.0, d2 = 0.0, dr = 0.0;
                     memcpy(&d0, &b0, 8u);
                     switch (op) {
+                        case LIBM_FABS:  dr = fabs(d0);  break;
                         case LIBM_FMA:   memcpy(&d1, &b1, 8u); memcpy(&d2, &b2, 8u); dr = fma(d0, d1, d2); break;
+                        case LIBM_FMOD:  memcpy(&d1, &b1, 8u); dr = fmod(d0, d1); break;
                         case LIBM_SQRT:  dr = sqrt(d0);  break;
                         case LIBM_FLOOR: dr = floor(d0); break;
                         case LIBM_CEIL:  dr = ceil(d0);  break;

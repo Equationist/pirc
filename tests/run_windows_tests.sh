@@ -15,7 +15,7 @@ fi
 OBJDUMP="$(dirname "$WIN_CC")/llvm-objdump"
 [ -x "$OBJDUMP" ] || OBJDUMP=llvm-objdump
 
-TMPDIR_W="$(mktemp -d /tmp/pirc_win_XXXXXX)"
+TMPDIR_W="$(mktemp -d "${TMPDIR:-/tmp}/pirc_win_XXXXXX")"
 trap 'rm -rf "$TMPDIR_W"' EXIT
 
 PASS=0

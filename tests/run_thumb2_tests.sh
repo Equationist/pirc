@@ -4,7 +4,7 @@ set -u
 
 PIRC="${1:-./build/pirc-san}"
 TARGET="thumbv7em-none-eabihf"
-TMP_DIR="$(mktemp -d /tmp/pirc_thumb2_XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_thumb2_XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 . "$(dirname "$0")/lib/host_env.sh"

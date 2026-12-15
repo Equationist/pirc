@@ -52,6 +52,166 @@ const allocSizes = new Map();
 function u8()  { return new Uint8Array(memory.buffer); }
 function dv()  { return new DataView(memory.buffer); }
 
+const fpScratchBuf = new ArrayBuffer(8);
+const fpScratchView = new DataView(fpScratchBuf);
+
+// Exact IEEE-754 round-to-nearest, ties away from zero (C99 round / roundf),
+// preserving NaN, ±Infinity, signed zero, and all large integers without x + 0.5 double rounding.
+function ieeeRound(x) {
+    if (!Number.isFinite(x) || x === 0) return x;
+    const t = Math.trunc(x);
+    const frac = Math.abs(x - t);
+    if (frac >= 0.5) {
+        return x < 0 ? t - 1 : t + 1;
+    }
+    return t;
+}
+
+function ieeeRoundF32(x) {
+    return Math.fround(ieeeRound(Math.fround(x)));
+}
+
+// Exact IEEE-754 binary32 / binary64 fused multiply-add (single round-to-nearest-even).
+function ieeeFma(a, b, c, isF32) {
+    const expBits = isF32 ? 8 : 11;
+    const mantBits = isF32 ? 23 : 52;
+    const expMask = (1 << expBits) - 1;
+    const bias = (1 << (expBits - 1)) - 1;
+    const minNormalExp = 1 - bias;
+    const maxNormalExp = expMask - 1 - bias;
+    const minSubShift = minNormalExp - mantBits;
+
+    const unpack = (x) => {
+        if (isF32) {
+            fpScratchView.setFloat32(0, x, true);
+            const bits = fpScratchView.getUint32(0, true);
+            return {
+                sign: (bits >>> 31) & 1,
+                exp: (bits >>> 23) & 0xFF,
+                mant: BigInt(bits & 0x7FFFFF),
+            };
+        }
+        fpScratchView.setFloat64(0, x, true);
+        const bits = fpScratchView.getBigUint64(0, true);
+        return {
+            sign: Number((bits >> 63n) & 1n),
+            exp: Number((bits >> 52n) & 0x7FFn),
+            mant: bits & 0xFFFFFFFFFFFFFn,
+        };
+    };
+
+    const pack = (sign, exp, mant) => {
+        if (isF32) {
+            const bits = (((sign & 1) << 31) | ((exp & 0xFF) << 23) | Number(mant & 0x7FFFFFn)) >>> 0;
+            fpScratchView.setUint32(0, bits, true);
+            return fpScratchView.getFloat32(0, true);
+        }
+        const bits = (BigInt(sign & 1) << 63n) | (BigInt(exp & 0x7FF) << 52n) | (mant & 0xFFFFFFFFFFFFFn);
+        fpScratchView.setBigUint64(0, bits, true);
+        return fpScratchView.getFloat64(0, true);
+    };
+
+    if (isF32) {
+        a = Math.fround(a);
+        b = Math.fround(b);
+        c = Math.fround(c);
+    }
+
+    const ua = unpack(a);
+    const ub = unpack(b);
+    const uc = unpack(c);
+
+    // NaN propagation
+    if ((ua.exp === expMask && ua.mant !== 0n) ||
+        (ub.exp === expMask && ub.mant !== 0n) ||
+        (uc.exp === expMask && uc.mant !== 0n)) {
+        return NaN;
+    }
+
+    const prodSign = ua.sign ^ ub.sign;
+    const aZero = ua.exp === 0 && ua.mant === 0n;
+    const bZero = ub.exp === 0 && ub.mant === 0n;
+    const cZero = uc.exp === 0 && uc.mant === 0n;
+    const aInf = ua.exp === expMask;
+    const bInf = ub.exp === expMask;
+    const cInf = uc.exp === expMask;
+
+    // Infinity handling
+    if (aInf || bInf) {
+        if (aZero || bZero) return NaN; // Inf * 0
+        if (cInf && uc.sign !== prodSign) return NaN; // Inf - Inf
+        return prodSign ? -Infinity : Infinity;
+    }
+    if (cInf) return c;
+
+    // Zero handling (preserving IEEE-754 RNE signed zero rules)
+    if (aZero || bZero) {
+        if (cZero) return (prodSign && uc.sign) ? -0 : 0;
+        return c;
+    }
+    if (cZero) {
+        return isF32 ? Math.fround(a * b) : (a * b);
+    }
+
+    // Exact significands and binary exponents: value = (-1)^sign * M * 2^E
+    const sigBit = 1n << BigInt(mantBits);
+    const ma = ua.exp === 0 ? ua.mant : (sigBit | ua.mant);
+    const ea = ua.exp === 0 ? minSubShift : (ua.exp - bias - mantBits);
+    const mb = ub.exp === 0 ? ub.mant : (sigBit | ub.mant);
+    const eb = ub.exp === 0 ? minSubShift : (ub.exp - bias - mantBits);
+    const mc = uc.exp === 0 ? uc.mant : (sigBit | uc.mant);
+    const ec = uc.exp === 0 ? minSubShift : (uc.exp - bias - mantBits);
+
+    const mp = ma * mb;
+    const ep = ea + eb;
+    const emin = ep < ec ? ep : ec;
+
+    const pAligned = mp << BigInt(ep - emin);
+    const cAligned = mc << BigInt(ec - emin);
+    const sum = (prodSign ? -pAligned : pAligned) + (uc.sign ? -cAligned : cAligned);
+
+    // Exact cancellation in RNE always yields +0.0
+    if (sum === 0n) return 0;
+
+    const resSign = sum < 0n ? 1 : 0;
+    const mag = sum < 0n ? -sum : sum;
+    const bitLen = mag.toString(2).length;
+
+    const shiftNormal = bitLen - (mantBits + 1);
+    const shiftSub = minSubShift - emin;
+    const shift = shiftNormal > shiftSub ? shiftNormal : shiftSub;
+
+    let q;
+    if (shift <= 0) {
+        q = mag << BigInt(-shift);
+    } else {
+        const s = BigInt(shift);
+        q = mag >> s;
+        const rem = mag & ((1n << s) - 1n);
+        const half = 1n << (s - 1n);
+        if (rem > half || (rem === half && (q & 1n) === 1n)) {
+            q += 1n;
+        }
+    }
+
+    let scaleExp = emin + shift;
+    const carryLimit = sigBit << 1n;
+    if (q >= carryLimit) {
+        q >>= 1n;
+        scaleExp += 1;
+    }
+
+    if (q === 0n) return resSign ? -0 : 0;
+    if (scaleExp === minSubShift && q < sigBit) {
+        return pack(resSign, 0, q);
+    }
+    const unbiasedExp = scaleExp + mantBits;
+    if (unbiasedExp > maxNormalExp) {
+        return resSign ? -Infinity : Infinity;
+    }
+    return pack(resSign, unbiasedExp + bias, q & (sigBit - 1n));
+}
+
 function ensureHeap(needBytes) {
     if (heapBase === 0) {
         heapBase = memory.buffer.byteLength;
@@ -289,19 +449,19 @@ const envBase = {
     _exit(code) { throw new ExitSignal(code); },
     abort() { throw new ExitSignal(134); },
     fabs: Math.abs,
-    fabsf: Math.abs,
+    fabsf(x) { return Math.fround(Math.abs(Math.fround(x))); },
     sqrt: Math.sqrt,
-    sqrtf: Math.sqrt,
+    sqrtf(x) { return Math.fround(Math.sqrt(Math.fround(x))); },
     floor: Math.floor,
-    floorf: Math.floor,
+    floorf(x) { return Math.fround(Math.floor(Math.fround(x))); },
     ceil: Math.ceil,
-    ceilf: Math.ceil,
+    ceilf(x) { return Math.fround(Math.ceil(Math.fround(x))); },
     trunc: Math.trunc,
-    truncf: Math.trunc,
-    round(x) { return x < 0 ? -Math.floor(-x + 0.5) : Math.floor(x + 0.5); },
-    roundf(x) { return Math.fround(x < 0 ? -Math.floor(-x + 0.5) : Math.floor(x + 0.5)); },
-    fma(a, b, c) { return a * b + c; },
-    fmaf(a, b, c) { return Math.fround(a * b + c); },
+    truncf(x) { return Math.fround(Math.trunc(Math.fround(x))); },
+    round: ieeeRound,
+    roundf: ieeeRoundF32,
+    fma(a, b, c) { return ieeeFma(a, b, c, false); },
+    fmaf(a, b, c) { return ieeeFma(a, b, c, true); },
     sin: Math.sin,
     cos: Math.cos,
     pow: Math.pow,

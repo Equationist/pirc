@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +96,7 @@ typedef struct CatchTarget {
 typedef struct DeferEntry {
     Node *stmt;
     uint32_t scope_depth;
+    Scope *scope;
 } DeferEntry;
 
 typedef struct PirEmit {
@@ -408,9 +410,7 @@ static void emit_pir_params_and_ret(PirEmit *e, StrBuf *sb, const Type *ft,
         if (pidx++ > 0) sb_printf(sb, ", ");
         const char *ipname = NULL;
         if (param_prefix) {
-            char pname[64];
-            snprintf(pname, sizeof(pname), "%s%u", param_prefix, k);
-            ipname = intern_s(&e->spec->intern, pname);
+            ipname = intern_fmt(&e->spec->intern, "%s%u", param_prefix, k);
             sb_printf(sb, "%s: ", ipname);
         }
         Type *pty = ft->params[k].ty;
@@ -1952,9 +1952,16 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
 }
 
 static void format_pir_float(double v, char *buf, size_t sz) {
+    if (isnan(v)) {
+        snprintf(buf, sz, "nan");
+        return;
+    }
+    if (isinf(v)) {
+        snprintf(buf, sz, "%s", v < 0.0 ? "-inf" : "inf");
+        return;
+    }
     snprintf(buf, sz, "%.17g", v);
-    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E') &&
-        strcmp(buf, "nan") != 0 && strcmp(buf, "inf") != 0 && strcmp(buf, "-inf") != 0) {
+    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
         size_t len = strlen(buf);
         if (len + 2 < sz) {
             buf[len] = '.';
@@ -1962,6 +1969,102 @@ static void format_pir_float(double v, char *buf, size_t sz) {
             buf[len + 2] = '\0';
         }
     }
+}
+
+static Val emit_numeric_binop(PirEmit *e, const char *op, Val lv, Val rv,
+                              bool allow_logical_bitwise, uint32_t line, uint32_t col) {
+    /* Float division `/` always promotes to f64 */
+    if (strcmp(op, "FDiv") == 0) {
+        Val lc = emit_coerce(e, lv, e->sema->ty_f64);
+        Val rc = emit_coerce(e, rv, e->sema->ty_f64);
+        const char *r = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = fdiv.f64 %s, %s\n", r, lc.reg, rc.reg);
+        return (Val){ r, e->sema->ty_f64, false, 0 };
+    }
+
+    Type *ct = sema_common_arith_type(e->sema, lv.ty, rv.ty);
+    Val lc = emit_coerce(e, lv, ct);
+    Val rc = emit_coerce(e, rv, ct);
+    const char *pt = pir_scalar_type(e, ct);
+    const char *r = fresh_reg(e);
+
+    /* Floating-point arithmetic */
+    if (ct->kind == TY_FLOAT) {
+        if (strcmp(op, "Rem") == 0) {
+            ensure_libc_extern(e, "fmod", ".proc extern @fmod (%a: f64, %b: f64) : f64, cc \"c\"");
+            Val lf = emit_coerce(e, lc, e->sema->ty_f64);
+            Val rf = emit_coerce(e, rc, e->sema->ty_f64);
+            sb_printf(&e->cur_body_buf, "    %s = call @fmod(%s, %s)\n", r, lf.reg, rf.reg);
+            return emit_coerce(e, (Val){ r, e->sema->ty_f64, false, 0 }, ct);
+        }
+        const char *fop = NULL;
+        if (strcmp(op, "Add") == 0) fop = "fadd";
+        else if (strcmp(op, "Sub") == 0) fop = "fsub";
+        else if (strcmp(op, "Mul") == 0) fop = "fmul";
+        else if (strcmp(op, "Div") == 0) fop = "fdiv";
+        else if (strcmp(op, "Min") == 0) fop = "fmin";
+        else if (strcmp(op, "Max") == 0) fop = "fmax";
+        else {
+            fprintf(e->err, "pirboot:%u:%u: error: unsupported float binary op '%s'\n", line, col, op);
+            e->failed = true;
+            return (Val){ "0.0", ct, false, 0 };
+        }
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, fop, pt, lc.reg, rc.reg);
+        return (Val){ r, ct, false, 0 };
+    }
+
+    /* Integer arithmetic, div/rem, bitwise, shifts, rotates, min/max */
+    if (strcmp(op, "Add") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
+    } else if (strcmp(op, "AddWrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "AddTrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
+    } else if (strcmp(op, "Sub") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
+    } else if (strcmp(op, "SubWrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "SubTrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
+    } else if (strcmp(op, "Mul") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
+    } else if (strcmp(op, "MulWrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "MulTrap") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
+    } else if (strcmp(op, "Div") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
+                  r, ct->is_signed ? "div_s" : "div_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
+    } else if (strcmp(op, "Rem") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
+                  r, ct->is_signed ? "rem_s" : "rem_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
+    } else if (strcmp(op, "BitAnd") == 0 || (allow_logical_bitwise && strcmp(op, "LogAnd") == 0)) {
+        sb_printf(&e->cur_body_buf, "    %s = and.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "BitOr") == 0 || (allow_logical_bitwise && strcmp(op, "LogOr") == 0)) {
+        sb_printf(&e->cur_body_buf, "    %s = or.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "BitXor") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = xor.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "Shl") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = shl.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
+    } else if (strcmp(op, "Shr") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
+                  r, ct->is_signed ? "sar" : "shr", pt, lc.reg, rc.reg, shift_flag(e));
+    } else if (strcmp(op, "ShrU") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = shr.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
+    } else if (strcmp(op, "RotL") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = rotl.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "RotR") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = rotr.%s %s, %s\n", r, pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "Min") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "min_s" : "min_u", pt, lc.reg, rc.reg);
+    } else if (strcmp(op, "Max") == 0) {
+        sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "max_s" : "max_u", pt, lc.reg, rc.reg);
+    } else {
+        fprintf(e->err, "pirboot:%u:%u: error: unknown binary op '%s'\n", line, col, op);
+        e->failed = true;
+        return (Val){ "0", ct, false, 0 };
+    }
+    return (Val){ r, ct, false, 0 };
 }
 
 static Val emit_expr(PirEmit *e, Node *n) {
@@ -2284,46 +2387,8 @@ static Val emit_expr(PirEmit *e, Node *n) {
             sb_free(&et_s);
             res_v = (Val){ r, cur.ty, false, 0 };
         } else {
-            Type *ct = sema_common_arith_type(e->sema, cur.ty, rv.ty);
-            Val lc = emit_coerce(e, cur, ct);
-            Val rc = emit_coerce(e, rv, ct);
-            const char *pt = pir_scalar_type(e, ct);
-            const char *r = fresh_reg(e);
-            if (ct->kind == TY_FLOAT) {
-                const char *fop = "fadd";
-                if (strcmp(op, "Sub") == 0) fop = "fsub";
-                else if (strcmp(op, "Mul") == 0) fop = "fmul";
-                else if (strcmp(op, "Div") == 0 || strcmp(op, "FDiv") == 0) fop = "fdiv";
-                sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, fop, pt, lc.reg, rc.reg);
-            } else if (strcmp(op, "Add") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-            } else if (strcmp(op, "Sub") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-            } else if (strcmp(op, "Mul") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-            } else if (strcmp(op, "Div") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                          r, ct->is_signed ? "div_s" : "div_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
-            } else if (strcmp(op, "Rem") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                          r, ct->is_signed ? "rem_s" : "rem_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
-            } else if (strcmp(op, "BitAnd") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = and.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-            } else if (strcmp(op, "BitOr") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = or.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-            } else if (strcmp(op, "BitXor") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = xor.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-            } else if (strcmp(op, "Shl") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = shl.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
-            } else if (strcmp(op, "Shr") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                          r, ct->is_signed ? "sar" : "shr", pt, lc.reg, rc.reg, shift_flag(e));
-            } else if (strcmp(op, "ShrU") == 0) {
-                sb_printf(&e->cur_body_buf, "    %s = shr.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
-            } else {
-                sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-            }
-            res_v = emit_coerce(e, (Val){ r, ct, false, 0 }, lv.ty);
+            Val op_res = emit_numeric_binop(e, op, cur, rv, false, n->line, n->col);
+            res_v = emit_coerce(e, op_res, lv.ty);
         }
         emit_store_to_addr_align(e, lv.reg, lv.ty, res_v, lv.align);
         return res_v;
@@ -2771,25 +2836,15 @@ static Val emit_expr(PirEmit *e, Node *n) {
             return (Val){ r, e->sema->ty_bool, false , 0 };
         }
 
-        /* Float division `/` always promotes to f64 */
-        if (strcmp(op, "FDiv") == 0) {
-            Val lc = emit_coerce(e, lv, e->sema->ty_f64);
-            Val rc = emit_coerce(e, rv, e->sema->ty_f64);
-            const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = fdiv.f64 %s, %s\n", r, lc.reg, rc.reg);
-            return (Val){ r, e->sema->ty_f64, false , 0 };
-        }
-
-        Type *ct = sema_common_arith_type(e->sema, lv.ty, rv.ty);
-        Val lc = emit_coerce(e, lv, ct);
-        Val rc = emit_coerce(e, rv, ct);
-        const char *pt = pir_scalar_type(e, ct);
-        const char *r = fresh_reg(e);
-
         /* Comparisons */
         if (strcmp(op, "Eq") == 0 || strcmp(op, "Ne") == 0 ||
             strcmp(op, "Lt") == 0 || strcmp(op, "Le") == 0 ||
             strcmp(op, "Gt") == 0 || strcmp(op, "Ge") == 0) {
+            Type *ct = sema_common_arith_type(e->sema, lv.ty, rv.ty);
+            Val lc = emit_coerce(e, lv, ct);
+            Val rc = emit_coerce(e, rv, ct);
+            const char *pt = pir_scalar_type(e, ct);
+            const char *r = fresh_reg(e);
             const char *cop = NULL;
             if (ct->kind == TY_FLOAT) {
                 if (strcmp(op, "Eq") == 0) cop = "fcmp_oeq";
@@ -2808,86 +2863,10 @@ static Val emit_expr(PirEmit *e, Node *n) {
                 else cop = s ? "cmp_ge_s" : "cmp_ge_u";
             }
             sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, cop, pt, lc.reg, rc.reg);
-            return (Val){ r, e->sema->ty_bool, false , 0 };
+            return (Val){ r, e->sema->ty_bool, false, 0 };
         }
 
-        /* Floating-point arithmetic */
-        if (ct->kind == TY_FLOAT) {
-            if (strcmp(op, "Rem") == 0) {
-                ensure_libc_extern(e, "fmod", ".proc extern @fmod (%a: f64, %b: f64) : f64, cc \"c\"");
-                Val lf = emit_coerce(e, lc, e->sema->ty_f64);
-                Val rf = emit_coerce(e, rc, e->sema->ty_f64);
-                sb_printf(&e->cur_body_buf, "    %s = call @fmod(%s, %s)\n", r, lf.reg, rf.reg);
-                return emit_coerce(e, (Val){ r, e->sema->ty_f64, false, 0 }, ct);
-            }
-            const char *fop = NULL;
-            if (strcmp(op, "Add") == 0) fop = "fadd";
-            else if (strcmp(op, "Sub") == 0) fop = "fsub";
-            else if (strcmp(op, "Mul") == 0) fop = "fmul";
-            else if (strcmp(op, "Div") == 0) fop = "fdiv";
-            else if (strcmp(op, "Min") == 0) fop = "fmin";
-            else if (strcmp(op, "Max") == 0) fop = "fmax";
-            else {
-                fprintf(e->err, "pirboot:%u:%u: error: unsupported float binary op '%s'\n", n->line, n->col, op);
-                e->failed = true;
-                return (Val){ "0.0", ct, false, 0 };
-            }
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, fop, pt, lc.reg, rc.reg);
-            return (Val){ r, ct, false , 0 };
-        }
-
-        /* Integer arithmetic, div/rem, bitwise, shifts, rotates, min/max */
-        if (strcmp(op, "Add") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-        } else if (strcmp(op, "AddWrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "AddTrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = add.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
-        } else if (strcmp(op, "Sub") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-        } else if (strcmp(op, "SubWrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "SubTrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = sub.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
-        } else if (strcmp(op, "Mul") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, arith_ovf_flag(e, ct));
-        } else if (strcmp(op, "MulWrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "MulTrap") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = mul.%s %s, %s %s\n", r, pt, lc.reg, rc.reg, ct->is_signed ? "[trap_s]" : "[trap_u]");
-        } else if (strcmp(op, "Div") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                      r, ct->is_signed ? "div_s" : "div_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
-        } else if (strcmp(op, "Rem") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                      r, ct->is_signed ? "rem_s" : "rem_u", pt, lc.reg, rc.reg, div_flag(e, ct->is_signed));
-        } else if (strcmp(op, "BitAnd") == 0 || strcmp(op, "LogAnd") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = and.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "BitOr") == 0 || strcmp(op, "LogOr") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = or.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "BitXor") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = xor.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "Shl") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = shl.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
-        } else if (strcmp(op, "Shr") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s%s\n",
-                      r, ct->is_signed ? "sar" : "shr", pt, lc.reg, rc.reg, shift_flag(e));
-        } else if (strcmp(op, "ShrU") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = shr.%s %s, %s%s\n", r, pt, lc.reg, rc.reg, shift_flag(e));
-        } else if (strcmp(op, "RotL") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = rotl.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "RotR") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = rotr.%s %s, %s\n", r, pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "Min") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "min_s" : "min_u", pt, lc.reg, rc.reg);
-        } else if (strcmp(op, "Max") == 0) {
-            sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "max_s" : "max_u", pt, lc.reg, rc.reg);
-        } else {
-            fprintf(e->err, "pirboot:%u:%u: error: unknown binary op '%s'\n", n->line, n->col, op);
-            e->failed = true;
-            return (Val){ "0", ct, false, 0 };
-        }
-        return (Val){ r, ct, false , 0 };
+        return emit_numeric_binop(e, op, lv, rv, true, n->line, n->col);
     }
     case NODE_CALL:
         return emit_call(e, n);
@@ -2902,12 +2881,23 @@ static Val emit_expr(PirEmit *e, Node *n) {
 
 static void emit_defers_down_to(PirEmit *e, uint32_t target_count) {
     uint32_t saved_ndefers = e->ndefers;
+    if (saved_ndefers <= target_count) return;
+    DeferEntry saved_entries[128];
+    uint32_t count = saved_ndefers - target_count;
+    memcpy(saved_entries, &e->defers[target_count], sizeof(DeferEntry) * count);
+    Scope *saved_scope = e->sema->cur_scope;
+    uint32_t saved_depth = e->scope_depth;
     for (uint32_t i = saved_ndefers; i > target_count; i--) {
-        Node *st = e->defers[i - 1].stmt;
+        DeferEntry de = saved_entries[i - 1 - target_count];
         /* Temporarily set ndefers so nested returns inside defer don't recurse infinitely */
         e->ndefers = i - 1;
-        emit_stmt(e, st);
+        e->sema->cur_scope = de.scope ? de.scope : saved_scope;
+        e->scope_depth = de.scope_depth;
+        emit_stmt(e, de.stmt);
     }
+    e->sema->cur_scope = saved_scope;
+    e->scope_depth = saved_depth;
+    memcpy(&e->defers[target_count], saved_entries, sizeof(DeferEntry) * count);
     e->ndefers = saved_ndefers;
 }
 
@@ -3009,6 +2999,7 @@ static void emit_stmt(PirEmit *e, Node *n) {
             }
             e->defers[e->ndefers].stmt = n->kids[0];
             e->defers[e->ndefers].scope_depth = e->scope_depth;
+            e->defers[e->ndefers].scope = sema_snapshot_local_scopes(e->sema);
             e->ndefers++;
         }
         break;
@@ -3807,30 +3798,6 @@ static void emit_const_ptr_line(PirEmit *e, StrBuf *buf, Node *init) {
     }
 }
 
-static bool eval_const_float(SemaCtx *sc, Node *n, double *out) {
-    if (!n || n->kind == NODE_NONE) { *out = 0.0; return true; }
-    if (n->kind == NODE_LIT_FLOAT && n->nkids > 0 && n->kids[0]) { *out = n->kids[0]->fval; return true; }
-    if (n->kind == NODE_FLOAT) { *out = n->fval; return true; }
-    if (n->kind == NODE_CAST && n->nkids > 1) return eval_const_float(sc, n->kids[1], out);
-    if (n->kind == NODE_UNOP && n->nkids >= 2 && n->kids[0] && n->kids[0]->tag) {
-        double sub = 0.0;
-        if (eval_const_float(sc, n->kids[1], &sub)) {
-            if (strcmp(n->kids[0]->tag, "Neg") == 0) { *out = -sub; return true; }
-            if (strcmp(n->kids[0]->tag, "Pos") == 0) { *out = sub; return true; }
-        }
-    }
-    if (n->kind == NODE_IDENT && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
-        SymEntry *se = sema_lookup(sc, n->kids[0]->tag);
-        if (se && se->kind == SYM_CONST && se->has_const_val && se->ty && se->ty->kind == TY_FLOAT) {
-            *out = se->const_fval;
-            return true;
-        }
-    }
-    int64_t iv = 0;
-    if (sema_eval_const_int(sc, n, &iv)) { *out = (double)iv; return true; }
-    return false;
-}
-
 static void emit_const_data_item(PirEmit *e, StrBuf *buf, Type *ty, Node *init) {
     sema_compute_layout(e->sema, ty);
     if (ty->size == 0) return;
@@ -4004,7 +3971,15 @@ static void emit_const_data_item(PirEmit *e, StrBuf *buf, Type *ty, Node *init) 
 
     if (ty->kind == TY_FLOAT) {
         double fv = 0.0;
-        (void)eval_const_float(e->sema, init, &fv);
+        if (!sema_eval_const_float(e->sema, init, &fv)) {
+            fprintf(e->err, "pirboot:%u:%u: error: unsupported or non-constant floating-point global initializer\n",
+                    init->line, init->col);
+            e->failed = true;
+            return;
+        }
+        if (ty->bits == 32) {
+            fv = (double)(float)fv;
+        }
         char fbuf[64];
         format_pir_float(fv, fbuf, sizeof(fbuf));
         sb_printf(buf, "    .%s %s\n", pir_scalar_type(e, ty), fbuf);
@@ -4012,7 +3987,13 @@ static void emit_const_data_item(PirEmit *e, StrBuf *buf, Type *ty, Node *init) 
     }
 
     int64_t iv = 0;
-    (void)sema_eval_const_int(e->sema, init, &iv);
+    if (!sema_eval_const_int(e->sema, init, &iv)) {
+        fprintf(e->err, "pirboot:%u:%u: error: unsupported or non-constant integer global initializer\n",
+                init->line, init->col);
+        e->failed = true;
+        return;
+    }
+    iv = sema_trunc_int_to_type(iv, ty, e->sema->ptr_bytes);
     sb_printf(buf, "    .%s %" PRId64 "\n", pir_scalar_type(e, ty), iv);
 }
 
@@ -4032,9 +4013,7 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
         if (has_link) {
             ge->pir_name = intern_s(&e->spec->intern, ge->orig_name);
         } else {
-            char gname[192];
-            snprintf(gname, sizeof(gname), "g_%s", ge->orig_name);
-            ge->pir_name = intern_s(&e->spec->intern, gname);
+            ge->pir_name = intern_fmt(&e->spec->intern, "g_%s", ge->orig_name);
         }
     }
 

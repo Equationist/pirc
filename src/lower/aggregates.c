@@ -760,34 +760,11 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
         emit_bytes_gitem(fc->mod, fc->out, it->bytes, copy_n);
         if (copy_n < byte_size) emit_zero_gitem(fc->out, byte_size - copy_n);
     } else if (it->kind == PIR_GITEM_FLOAT) {
-        if (sc == PIR_SCALAR_F16) {
-            uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
-            if (it->item_scalar != PIR_SCALAR_F16) {
-                hb = (it->item_scalar == PIR_SCALAR_F32 && it->has_f32_bits)
-                     ? pir_f32_to_f16_bits(it->float32_bits)
-                     : pir_f64_to_f16_bits(it->float_bits);
-            }
-            uint8_t buf[2];
-            encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 2u);
-        } else if (sc == PIR_SCALAR_F32) {
-            uint32_t fb = 0u;
-            if (it->has_f32_bits) {
-                fb = it->float32_bits;
-            } else {
-                double dv = 0.0;
-                memcpy(&dv, &it->float_bits, 8u);
-                float fv = (float)dv;
-                memcpy(&fb, &fv, 4u);
-            }
-            uint8_t buf[4];
-            encode_u64_bytes(buf, (uint64_t)fb, 4u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 4u);
-        } else {
-            uint8_t buf[8];
-            encode_u64_bytes(buf, it->float_bits, 8u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 8u);
-        }
+        uint64_t fb = pir_gitem_float_bits(it, sc);
+        uint32_t nb = (sc == PIR_SCALAR_F16) ? 2u : (sc == PIR_SCALAR_F32 ? 4u : 8u);
+        uint8_t buf[8];
+        encode_u64_bytes(buf, fb, nb, fc->target->is_big_endian);
+        emit_bytes_gitem(fc->mod, fc->out, buf, nb);
     } else if (it->kind == PIR_GITEM_INT) {
         uint64_t lo = it->int_lo;
         uint64_t hi = it->int_hi;
@@ -807,33 +784,12 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
                 encode_u64_bytes(buf + 8, hi, 8u, false);
             }
             emit_bytes_gitem(fc->mod, fc->out, buf, 16u);
-        } else if (sc == PIR_SCALAR_F16) {
-            uint16_t hb;
-            if (it->int_hi != 0u) {
-                hb = it->int_neg ? (uint16_t)0xFC00u : (uint16_t)0x7C00u;
-            } else {
-                double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-                uint64_t db = 0u;
-                memcpy(&db, &dv, 8u);
-                hb = pir_f64_to_f16_bits(db);
-            }
-            uint8_t buf[2];
-            encode_u64_bytes(buf, (uint64_t)hb, 2u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 2u);
-        } else if (sc == PIR_SCALAR_F32) {
-            float fv = it->int_neg ? -(float)it->int_lo : (float)it->int_lo;
-            uint32_t fb = 0u;
-            memcpy(&fb, &fv, 4u);
-            uint8_t buf[4];
-            encode_u64_bytes(buf, (uint64_t)fb, 4u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 4u);
-        } else if (sc == PIR_SCALAR_F64) {
-            double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
+        } else if (pir_scalar_is_float(sc)) {
+            uint64_t fb = pir_gitem_float_bits(it, sc);
+            uint32_t nb = (sc == PIR_SCALAR_F16) ? 2u : (sc == PIR_SCALAR_F32 ? 4u : 8u);
             uint8_t buf[8];
-            encode_u64_bytes(buf, db, 8u, fc->target->is_big_endian);
-            emit_bytes_gitem(fc->mod, fc->out, buf, 8u);
+            encode_u64_bytes(buf, fb, nb, fc->target->is_big_endian);
+            emit_bytes_gitem(fc->mod, fc->out, buf, nb);
         } else if (byte_size <= 8u) {
             uint8_t buf[8];
             encode_u64_bytes(buf, lo, (uint32_t)byte_size, fc->target->is_big_endian);

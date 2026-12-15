@@ -4,7 +4,7 @@ set -u
 
 PIRC="${1:-./build/pirc-san}"
 TARGET="xtensa-unknown-elf"
-TMP_DIR="$(mktemp -d /tmp/pirc_xtensa_XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pirc_xtensa_XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 XT_QEMU="${PIRC_XTENSA_QEMU:-}"

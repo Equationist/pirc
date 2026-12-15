@@ -147,6 +147,34 @@ const char *intern_s(InternTable *t, const char *s) {
     return intern_n(t, s, strlen(s));
 }
 
+const char *intern_fmt(InternTable *t, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        abort();
+    }
+    size_t len = (size_t)need;
+    char stack_buf[256];
+    char *buf = (len < sizeof(stack_buf)) ? stack_buf : (char *)malloc(len + 1u);
+    if (!buf) {
+        va_end(ap2);
+        abort();
+    }
+    int wrote = vsnprintf(buf, len + 1u, fmt, ap2);
+    va_end(ap2);
+    if (wrote < 0 || (size_t)wrote != len) {
+        if (buf != stack_buf) free(buf);
+        abort();
+    }
+    const char *res = intern_n(t, buf, len);
+    if (buf != stack_buf) free(buf);
+    return res;
+}
+
 const char *intern_lower_n(InternTable *t, const char *s, size_t len) {
     char stack_buf[256];
     char *buf = (len < sizeof(stack_buf)) ? stack_buf : (char *)malloc(len + 1);
@@ -1899,9 +1927,7 @@ static bool parse_operators_section(PmlParser *p) {
         atom_rule = advance(p)->text;
         explicit_atom = true;
     } else {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s_atom", rname->text);
-        atom_rule = intern_s(&p->spec->intern, buf);
+        atom_rule = intern_fmt(&p->spec->intern, "%s_atom", rname->text);
     }
 
     OpArm arms[256];
@@ -2286,7 +2312,11 @@ static bool pml_parse_into_spec(PmlSpec *spec, const char *src, const char *file
             char resolved[1024];
             const char *slash = strrchr(filename, '/');
             if (rel[0] == '/' || !slash) {
-                snprintf(resolved, sizeof(resolved), "%s", rel);
+                int wn = snprintf(resolved, sizeof(resolved), "%s", rel);
+                if (wn < 0 || (size_t)wn >= sizeof(resolved)) {
+                    pml_error(&p, inc->line, inc->col, "include path too long");
+                    break;
+                }
             } else {
                 size_t dlen = (size_t)(slash - filename);
                 if (dlen + 1 + strlen(rel) + 1 >= sizeof(resolved)) {

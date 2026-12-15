@@ -64,10 +64,8 @@ static const char *resolve_gensym(PmlSpec *spec, const char *base,
             return gs_vals[i];
         }
     }
-    char buf[128];
     uint32_t id = (*counter)++;
-    snprintf(buf, sizeof(buf), "__g%u_%s", id, base);
-    const char *fresh = intern_s(&spec->intern, buf);
+    const char *fresh = intern_fmt(&spec->intern, "__g%u_%s", id, base);
     if (*n_gs < 32) {
         gs_keys[*n_gs] = base;
         gs_vals[*n_gs] = fresh;
@@ -672,9 +670,7 @@ typedef struct NsCtx {
 } NsCtx;
 
 static const char *ns_mangle(PmlSpec *spec, const char *prefix, const char *name) {
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s__%s", prefix, name);
-    return intern_s(&spec->intern, buf);
+    return intern_fmt(&spec->intern, "%s__%s", prefix, name);
 }
 
 static void ns_add_top(NsCtx *ctx, const char *name) {
@@ -753,8 +749,7 @@ static void ns_prescan_block_nested(NsCtx *ctx, Node *blk) {
             st->kind == NODE_TYPE_UNION || st->kind == NODE_TYPE_ENUM ||
             st->kind == NODE_TYPE_ALIAS || st->kind == NODE_CONST_DECL) {
             const char *orig = st->kids[0]->tag;
-            char pbuf[256];
-            snprintf(pbuf, sizeof(pbuf), "%s__n%u", ctx->cur_prefix, ctx->nested_counter++);
+            const char *pbuf = intern_fmt(&ctx->spec->intern, "%s__n%u", ctx->cur_prefix, ctx->nested_counter++);
             const char *mangled = ns_mangle(ctx->spec, pbuf, orig);
             if (ctx->n_nested < 256) {
                 ctx->nested[ctx->n_nested].orig = orig;
@@ -2119,11 +2114,8 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
     BootArena *a = &ctx->spec->arena;
     const char *fn_name = boot_mangle_name(ctx->spec, fn->kids[0]);
     if (!fn_name || !fn_name[0]) fn_name = "fn";
-    char fbuf[256], dbuf[256];
-    snprintf(fbuf, sizeof(fbuf), "__frame_%s", fn_name);
-    snprintf(dbuf, sizeof(dbuf), "__disp_%s", fn_name);
-    const char *frame_name = intern_s(&ctx->spec->intern, fbuf);
-    const char *disp_name = intern_s(&ctx->spec->intern, dbuf);
+    const char *frame_name = intern_fmt(&ctx->spec->intern, "__frame_%s", fn_name);
+    const char *disp_name = intern_fmt(&ctx->spec->intern, "__disp_%s", fn_name);
     const char *fr_var = intern_s(&ctx->spec->intern, "__fr");
     const char *old_var = intern_s(&ctx->spec->intern, "__old_disp");
 
@@ -2299,9 +2291,7 @@ static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
                     const char *lname = st->kids[0]->tag;
                     Node *ty = st->kids[1];
                     Node *init = st->kids[2] ? hoist_walk(ctx, st->kids[2], false) : NULL;
-                    char gbuf[128];
-                    snprintf(gbuf, sizeof(gbuf), "__static_%u_%s", ctx->static_counter++, lname);
-                    const char *gname = intern_s(&ctx->spec->intern, gbuf);
+                    const char *gname = intern_fmt(&ctx->spec->intern, "__static_%u_%s", ctx->static_counter++, lname);
                     Node *g = node_new(a, NODE_GLOBAL, 5);
                     g->line = st->line;
                     g->col = st->col;

@@ -414,9 +414,16 @@ static void print_operand_ex(const PirModule *mod, const PirFunction *fn,
         case PIR_OPER_IMM_INT:
             print_u128(op->u.imm_int.hi, op->u.imm_int.lo, op->u.imm_int.is_negative, out);
             break;
-        case PIR_OPER_IMM_FLOAT:
-            self_typed_bits = print_float_bits(op->u.imm_float.bits, op->type, out);
+        case PIR_OPER_IMM_FLOAT: {
+            PirScalarType fsc = (op->type.kind == PIR_TYPE_VECTOR)
+                                ? pir_vec_elem_scalar(op->type.u.vec)
+                                : (op->type.kind == PIR_TYPE_SCALAR ? op->type.u.scalar : PIR_SCALAR_F64);
+            uint64_t fbits = (fsc == PIR_SCALAR_F32 && op->u.imm_float.has_f32_bits)
+                             ? (uint64_t)op->u.imm_float.f32_bits
+                             : op->u.imm_float.bits;
+            self_typed_bits = print_float_bits(fbits, op->type, out);
             break;
+        }
         case PIR_OPER_SYM:
             print_global_sym(op->u.sym.name, out);
             if (op->u.sym.offset > 0)      fprintf(out, " + %" PRId64, op->u.sym.offset);
@@ -766,23 +773,9 @@ static void data_emit_item(DataEmitCtx *dc, const PirGlobalItem *it,
                     print_u128(it->int_hi, it->int_lo, it->int_neg, dc->out);
                 }
             } else if (dk == DATA_DIR_F16 || dk == DATA_DIR_F32 || dk == DATA_DIR_F64) {
-                double dv = (double)it->int_lo;
-                if (it->int_neg) dv = -dv;
-                uint64_t fbits = 0u;
                 PirScalarType fsc = (dk == DATA_DIR_F16) ? PIR_SCALAR_F16
                                   : (dk == DATA_DIR_F32) ? PIR_SCALAR_F32 : PIR_SCALAR_F64;
-                if (fsc == PIR_SCALAR_F16) {
-                    uint64_t b64 = 0u;
-                    memcpy(&b64, &dv, sizeof(b64));
-                    fbits = (uint64_t)pir_f64_to_f16_bits(b64);
-                } else if (fsc == PIR_SCALAR_F32) {
-                    float fv = (float)dv;
-                    uint32_t b32 = 0u;
-                    memcpy(&b32, &fv, sizeof(b32));
-                    fbits = (uint64_t)b32;
-                } else {
-                    memcpy(&fbits, &dv, sizeof(fbits));
-                }
+                uint64_t fbits = pir_gitem_float_bits(it, fsc);
                 print_float_bits(fbits, pir_type_scalar(fsc), dc->out);
             } else {
                 print_u128(it->int_hi, it->int_lo, it->int_neg, dc->out);
@@ -790,9 +783,7 @@ static void data_emit_item(DataEmitCtx *dc, const PirGlobalItem *it,
             break;
         case PIR_GITEM_FLOAT: {
             PirScalarType fsc = pir_scalar_is_float(eff_sc) ? eff_sc : PIR_SCALAR_F64;
-            uint64_t fbits = (fsc == PIR_SCALAR_F32 && it->has_f32_bits)
-                             ? (uint64_t)it->float32_bits
-                             : it->float_bits;
+            uint64_t fbits = pir_gitem_float_bits(it, fsc);
             print_float_bits(fbits, pir_type_scalar(fsc), dc->out);
             break;
         }

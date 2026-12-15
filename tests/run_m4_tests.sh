@@ -5,6 +5,8 @@
 set -eu
 
 PIRC="${1:?usage: run_m4_tests.sh <pirc-bin>}"
+TMP_ERR="$(mktemp "${TMPDIR:-/tmp}/pirc_m4_err.XXXXXX")"
+trap 'rm -f build/m4_lir.pir "$TMP_ERR"' EXIT
 
 check_lir_directives() {
     f="$1"
@@ -89,16 +91,15 @@ for f in tests/hir_m4_exec/*.pir; do
         "$PIRC" --emit-lir --caps="$prof" "$f" > build/m4_lir.pir
         "$PIRC" --verify-lir --caps="$prof" build/m4_lir.pir
         set +e
-        "$PIRC" --interp --caps="$prof" "$f" >/dev/null 2>/tmp/pirc_m4_err.txt
+        "$PIRC" --interp --caps="$prof" "$f" >/dev/null 2>"$TMP_ERR"
         rc=$?
         set -e
         if [ "$rc" -ne "$exp" ]; then
             echo "FAIL: $f (--caps=$prof) exited with $rc (expected $exp)"
-            cat /tmp/pirc_m4_err.txt
+            cat "$TMP_ERR"
             exit 1
         fi
     done
 done
 
-rm -f build/m4_lir.pir /tmp/pirc_m4_err.txt
 echo "ALL M4 C-ABI / VARARGS / EXCEPTIONS TESTS PASSED"

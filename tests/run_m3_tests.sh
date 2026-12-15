@@ -5,6 +5,8 @@
 set -eu
 
 PIRC="${1:?usage: run_m3_tests.sh <pirc-bin>}"
+TMP_ERR="$(mktemp "${TMPDIR:-/tmp}/pirc_m3_err.XXXXXX")"
+trap 'rm -f build/m3_lir.pir build/m3_lir2.pir "$TMP_ERR"' EXIT
 
 echo "[M3 gate] Checking aggregate layout & LIR lowering in tests/lowering_layout/*.pir..."
 for f in tests/lowering_layout/*.pir; do
@@ -61,15 +63,47 @@ for f in tests/hir_exec/*.pir; do
         "$PIRC" --verify-lir --caps="$prof" build/m3_lir.pir
 
         set +e
-        "$PIRC" --interp --caps="$prof" "$f" > /dev/null 2>/tmp/pirc_m3_err.txt
+        "$PIRC" --interp --caps="$prof" "$f" > /dev/null 2>"$TMP_ERR"
         rc=$?
         set -e
         if [ "$rc" -ne "$exp" ]; then
             echo "FAIL: $f (--caps=$prof) exited with $rc (expected $exp)"
-            cat /tmp/pirc_m3_err.txt
+            cat "$TMP_ERR"
             exit 1
         fi
     done
 done
-rm -f build/m3_lir.pir build/m3_lir2.pir /tmp/pirc_m3_err.txt
+
+echo "[M3 gate] Checking semantic text round-trip for f32 data items (Issue 01)..."
+F32_SRC="tests/hir_exec/audit_f32_data_roundtrip.pir"
+for mode in --print --emit-lir; do
+    for opt in -O0 -O2; do
+        "$PIRC" "$mode" "$opt" "$F32_SRC" > build/m3_lir.pir
+        set +e
+        "$PIRC" --interp "$opt" build/m3_lir.pir > /dev/null 2>"$TMP_ERR"
+        rc=$?
+        set -e
+        if [ "$rc" -ne 42 ]; then
+            echo "FAIL: $F32_SRC semantic round-trip ($mode $opt) exited $rc (expected 42)"
+            cat "$TMP_ERR"
+            exit 1
+        fi
+    done
+done
+
+echo "[M3 gate] Checking --use-external-as honors TMPDIR (Issue 10)..."
+EXT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pirc_ext_as.XXXXXX")"
+if ! TMPDIR="$EXT_TMP" "$PIRC" --use-external-as -c tests/interp_exec/01_ret_const.pir -o "$EXT_TMP/out.o" 2>"$TMP_ERR"; then
+    echo "FAIL: --use-external-as failed with custom TMPDIR=$EXT_TMP"
+    cat "$TMP_ERR"
+    rm -rf "$EXT_TMP"
+    exit 1
+fi
+if [ ! -s "$EXT_TMP/out.o" ]; then
+    echo "FAIL: --use-external-as produced empty object file"
+    rm -rf "$EXT_TMP"
+    exit 1
+fi
+rm -rf "$EXT_TMP"
+
 echo "ALL M3 LOWERING TESTS PASSED"

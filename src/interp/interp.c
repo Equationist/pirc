@@ -4,6 +4,7 @@
  */
 
 #include "interp/interp.h"
+#include "lower/lower.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -2573,16 +2574,11 @@ static bool init_globals(PirInterp *it) {
                 PirPtr dst = { aid, (int64_t)off };
                 uint8_t tmp[8];
                 if (gi->kind == PIR_GITEM_INT && esz <= 8u) {
-                    if (elem == PIR_SCALAR_F32) {
-                        float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-                        memcpy(tmp, &fv, 4u);
-                        if (interp_is_be(it)) bswap_inplace(tmp, 4u);
-                        pir_interp_mem_write(it, dst, tmp, 4u, 1u);
-                    } else if (elem == PIR_SCALAR_F64) {
-                        double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-                        memcpy(tmp, &dv, 8u);
-                        if (interp_is_be(it)) bswap_inplace(tmp, 8u);
-                        pir_interp_mem_write(it, dst, tmp, 8u, 1u);
+                    if (pir_scalar_is_float(elem)) {
+                        uint64_t fb = pir_gitem_float_bits(gi, elem);
+                        memcpy(tmp, &fb, esz);
+                        if (interp_is_be(it)) bswap_inplace(tmp, esz);
+                        pir_interp_mem_write(it, dst, tmp, esz, 1u);
                     } else {
                         uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
                         memcpy(tmp, &x, esz);
@@ -2590,17 +2586,10 @@ static bool init_globals(PirInterp *it) {
                         pir_interp_mem_write(it, dst, tmp, esz, 1u);
                     }
                 } else if (gi->kind == PIR_GITEM_FLOAT && esz <= 8u) {
-                    if (elem == PIR_SCALAR_F32) {
-                        uint32_t fb32 = gi->has_f32_bits ? gi->float32_bits : (uint32_t)gi->float_bits;
-                        memcpy(tmp, &fb32, 4u);
-                        if (interp_is_be(it)) bswap_inplace(tmp, 4u);
-                        pir_interp_mem_write(it, dst, tmp, 4u, 1u);
-                    } else {
-                        uint64_t fb = gi->float_bits;
-                        memcpy(tmp, &fb, 8u);
-                        if (interp_is_be(it)) bswap_inplace(tmp, 8u);
-                        pir_interp_mem_write(it, dst, tmp, 8u, 1u);
-                    }
+                    uint64_t fb = pir_gitem_float_bits(gi, elem);
+                    memcpy(tmp, &fb, esz);
+                    if (interp_is_be(it)) bswap_inplace(tmp, esz);
+                    pir_interp_mem_write(it, dst, tmp, esz, 1u);
                 }
                 off += esz;
             }
@@ -2612,16 +2601,11 @@ static bool init_globals(PirInterp *it) {
                 uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
                 if (g->type.u.scalar == PIR_SCALAR_PTR) {
                     pir_interp_mem_write_ptr(it, base, pir_interp_int_to_ptr(it, x), 1u);
-                } else if (g->type.u.scalar == PIR_SCALAR_F32) {
-                    float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-                    memcpy(tmp, &fv, 4u);
-                    if (interp_is_be(it)) bswap_inplace(tmp, 4u);
-                    pir_interp_mem_write(it, base, tmp, 4u, 1u);
-                } else if (g->type.u.scalar == PIR_SCALAR_F64) {
-                    double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-                    memcpy(tmp, &dv, 8u);
-                    if (interp_is_be(it)) bswap_inplace(tmp, 8u);
-                    pir_interp_mem_write(it, base, tmp, 8u, 1u);
+                } else if (pir_scalar_is_float(g->type.u.scalar)) {
+                    uint64_t fb = pir_gitem_float_bits(gi, g->type.u.scalar);
+                    memcpy(tmp, &fb, sz);
+                    if (interp_is_be(it)) bswap_inplace(tmp, sz);
+                    pir_interp_mem_write(it, base, tmp, sz, 1u);
                 } else if (sz <= sizeof(x)) {
                     memcpy(tmp, &x, sz);
                     if (interp_is_be(it) && sz > 1u) bswap_inplace(tmp, sz);
@@ -2631,14 +2615,10 @@ static bool init_globals(PirInterp *it) {
                     return false;
                 }
             } else if (gi->kind == PIR_GITEM_FLOAT) {
-                if (sz == 4u) {
-                    uint32_t fb32 = gi->has_f32_bits ? gi->float32_bits : (uint32_t)gi->float_bits;
-                    memcpy(tmp, &fb32, 4u);
-                    if (interp_is_be(it)) bswap_inplace(tmp, 4u);
-                    pir_interp_mem_write(it, base, tmp, 4u, 1u);
-                } else if (sz <= sizeof(gi->float_bits)) {
-                    memcpy(tmp, &gi->float_bits, sz);
-                    if (interp_is_be(it) && sz > 1u) bswap_inplace(tmp, sz);
+                if (sz <= sizeof(tmp)) {
+                    uint64_t fb = pir_gitem_float_bits(gi, g->type.u.scalar);
+                    memcpy(tmp, &fb, sz);
+                    if (interp_is_be(it)) bswap_inplace(tmp, sz);
                     pir_interp_mem_write(it, base, tmp, sz, 1u);
                 } else {
                     pir_interp_fail(it, PIR_INTERP_ERR, "invalid scalar float global size %zu", sz);
@@ -2676,20 +2656,14 @@ static bool init_globals(PirInterp *it) {
                             uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
                             pir_interp_mem_write_ptr(it, dst, pir_interp_int_to_ptr(it, x), 1u);
                             off += it->ptr_bytes;
-                        } else if (gi->item_scalar == PIR_SCALAR_F32) {
-                            float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-                            uint8_t tmp[4];
-                            memcpy(tmp, &fv, 4u);
-                            if (interp_is_be(it)) bswap_inplace(tmp, 4u);
-                            pir_interp_mem_write(it, dst, tmp, 4u, 1u);
-                            off += 4u;
-                        } else if (gi->item_scalar == PIR_SCALAR_F64) {
-                            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
+                        } else if (pir_scalar_is_float(gi->item_scalar)) {
+                            size_t sz = pir_scalar_bits(gi->item_scalar, it->ptr_bytes) / 8u;
+                            uint64_t fb = pir_gitem_float_bits(gi, gi->item_scalar);
                             uint8_t tmp[8];
-                            memcpy(tmp, &dv, 8u);
-                            if (interp_is_be(it)) bswap_inplace(tmp, 8u);
-                            pir_interp_mem_write(it, dst, tmp, 8u, 1u);
-                            off += 8u;
+                            memcpy(tmp, &fb, sz);
+                            if (interp_is_be(it)) bswap_inplace(tmp, sz);
+                            pir_interp_mem_write(it, dst, tmp, sz, 1u);
+                            off += sz;
                         } else if (gi->item_scalar != PIR_SCALAR_VOID) {
                             size_t sz = pir_scalar_bits(gi->item_scalar, it->ptr_bytes) / 8u;
                             uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
@@ -2706,14 +2680,11 @@ static bool init_globals(PirInterp *it) {
                         break;
                     }
                     case PIR_GITEM_FLOAT: {
-                        size_t sz = (gi->item_scalar == PIR_SCALAR_F32) ? 4u : 8u;
+                        PirScalarType fsc = pir_scalar_is_float(gi->item_scalar) ? gi->item_scalar : PIR_SCALAR_F64;
+                        size_t sz = pir_scalar_bits(fsc, it->ptr_bytes) / 8u;
+                        uint64_t fb_val = pir_gitem_float_bits(gi, fsc);
                         uint8_t fb[8];
-                        if (sz == 4u) {
-                            uint32_t b32 = gi->has_f32_bits ? gi->float32_bits : (uint32_t)gi->float_bits;
-                            memcpy(fb, &b32, 4u);
-                        } else {
-                            memcpy(fb, &gi->float_bits, 8u);
-                        }
+                        memcpy(fb, &fb_val, sz);
                         if (interp_is_be(it)) bswap_inplace(fb, sz);
                         pir_interp_mem_write(it, dst, fb, sz, 1u);
                         off += sz;

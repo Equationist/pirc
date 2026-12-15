@@ -321,32 +321,6 @@ static uint32_t wasm_compute_global_bytes(const PirModule *mod, const PirTargetS
     return tot > 0u ? (uint32_t)tot : 1u;
 }
 
-static bool wasm_global_is_all_zero(const PirGlobal *g) {
-    if (g->is_zeroinit) return true;
-    for (uint32_t k = 0u; k < g->item_count; ++k) {
-        const PirGlobalItem *gi = &g->items[k];
-        switch (gi->kind) {
-            case PIR_GITEM_ZERO:
-                break;
-            case PIR_GITEM_BYTES:
-                for (uint64_t b = 0u; b < gi->len; ++b) {
-                    if (gi->bytes[b] != 0u) return false;
-                }
-                break;
-            case PIR_GITEM_INT:
-                if (gi->int_lo != 0u || gi->int_hi != 0u) return false;
-                break;
-            case PIR_GITEM_FLOAT:
-                if (gi->float_bits != 0u) return false;
-                break;
-            case PIR_GITEM_RELOC:
-            case PIR_GITEM_REL32:
-                return false;
-        }
-    }
-    return true;
-}
-
 static void buf_push_u8(uint8_t **buf, uint32_t *len, uint32_t *cap, uint8_t v) {
     if (*len == *cap) {
         uint32_t ncap = *cap ? (*cap * 2u) : 64u;
@@ -372,16 +346,8 @@ static void serialize_scalar_item(const WasmLowerMod *lm, PirScalarType sc, uint
                                   const PirGlobalItem *gi,
                                   uint8_t **buf, uint32_t *len, uint32_t *cap) {
     if (gi->kind == PIR_GITEM_INT) {
-        if (sc == PIR_SCALAR_F32) {
-            float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-            uint32_t fb = 0u;
-            memcpy(&fb, &fv, 4u);
-            buf_push_le(buf, len, cap, fb, 4u);
-        } else if (sc == PIR_SCALAR_F64) {
-            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
-            buf_push_le(buf, len, cap, db, 8u);
+        if (pir_scalar_is_float(sc)) {
+            buf_push_le(buf, len, cap, pir_gitem_float_bits(gi, sc), sz);
         } else if (sz == 16u) {
             uint64_t lo = gi->int_lo, hi = gi->int_hi;
             if (gi->int_neg) {
@@ -395,7 +361,7 @@ static void serialize_scalar_item(const WasmLowerMod *lm, PirScalarType sc, uint
             buf_push_le(buf, len, cap, x, sz);
         }
     } else if (gi->kind == PIR_GITEM_FLOAT) {
-        buf_push_le(buf, len, cap, gi->float_bits, sz);
+        buf_push_le(buf, len, cap, pir_gitem_float_bits(gi, sc), sz);
     } else if (gi->kind == PIR_GITEM_RELOC) {
         uint32_t a = resolve_sym_addr(lm, gi->sym_name, gi->sym_offset);
         buf_push_le(buf, len, cap, a, 4u);
@@ -405,7 +371,7 @@ static void serialize_scalar_item(const WasmLowerMod *lm, PirScalarType sc, uint
 }
 
 static void serialize_global(const WasmLowerMod *lm, const PirGlobal *g, uint32_t addr) {
-    if (wasm_global_is_all_zero(g)) return;
+    if (pir_global_is_all_zero(g)) return;
     uint8_t *buf = NULL;
     uint32_t len = 0u, cap = 0u;
     if (g->has_type && g->type.kind == PIR_TYPE_VECTOR) {

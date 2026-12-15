@@ -99,12 +99,22 @@ static PirTargetSpec must_target(const char *triple) {
     return t;
 }
 
+static void make_tmp_path(char *buf, size_t cap, const char *name) {
+    const char *td = getenv("TMPDIR");
+    if (!td || td[0] == '\0') td = "/tmp";
+    size_t dlen = strlen(td);
+    while (dlen > 1u && td[dlen - 1u] == '/') dlen--;
+    int n = snprintf(buf, cap, "%.*s/%s", (int)dlen, td, name);
+    assert(n > 0 && (size_t)n < cap);
+}
+
 static void test_macho_arm64_addend_and_subtractor(void) {
     PirTargetSpec t_a64_s = must_target("aarch64-apple-darwin");
     PirTargetSpec t_x64_s = must_target("x86_64-apple-darwin");
     const PirTargetSpec *t_a64 = &t_a64_s;
     const PirTargetSpec *t_x64 = &t_x64_s;
-    const char *out_path = "/tmp/audit_a3a_macho.o";
+    char out_path[512];
+    make_tmp_path(out_path, sizeof(out_path), "audit_a3a_macho.o");
 
     /* 1. Valid ARM64_RELOC_ADDEND boundaries: +0x7FFFFF and -0x800000 */
     {
@@ -227,7 +237,8 @@ static void test_coff_fixes(void) {
     PirTargetSpec t_x64_s = must_target("x86_64-pc-windows-msvc");
     const PirTargetSpec *t_a64 = &t_a64_s;
     const PirTargetSpec *t_x64 = &t_x64_s;
-    const char *out_path = "/tmp/audit_a3a_coff.obj";
+    char out_path[512];
+    make_tmp_path(out_path, sizeof(out_path), "audit_a3a_coff.obj");
 
     /* 1. COFF nsec > 0xFEFF must be rejected cleanly */
     {
@@ -319,8 +330,9 @@ static void test_coff_fixes(void) {
 
     /* 4. Two weak-only objects with different paths must get distinct fallback weak anchors */
     {
-        const char *p1 = "/tmp/audit_a3a_weak1.obj";
-        const char *p2 = "/tmp/audit_a3a_weak2.obj";
+        char p1[512], p2[512];
+        make_tmp_path(p1, sizeof(p1), "audit_a3a_weak1.obj");
+        make_tmp_path(p2, sizeof(p2), "audit_a3a_weak2.obj");
         PirObj o1, o2;
         pir_obj_init(&o1, t_x64);
         pir_obj_init(&o2, t_x64);
@@ -450,7 +462,8 @@ static void test_elf_rel_bounds_and_overflow(void) {
     const PirTargetSpec *t_i386   = &t_i386_s;
     const PirTargetSpec *t_mipsbe = &t_mipsbe_s;
     const PirTargetSpec *t_x64    = &t_x64_s;
-    const char *out_path = "/tmp/audit_a3a_elf.o";
+    char out_path[512];
+    make_tmp_path(out_path, sizeof(out_path), "audit_a3a_elf.o");
 
     /* 1. ELF32 SHT_REL OOB offset with non-zero addend MUST fail (previously silently skipped!) */
     {

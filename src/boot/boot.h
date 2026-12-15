@@ -54,6 +54,7 @@ void intern_init(InternTable *t, BootArena *arena, uint32_t init_cap);
 const char *intern_n(InternTable *t, const char *s, size_t len);
 const char *intern_s(InternTable *t, const char *s);
 const char *intern_lower_n(InternTable *t, const char *s, size_t len);
+const char *intern_fmt(InternTable *t, const char *fmt, ...);
 
 /* ========================================================================= */
 /* Policy & Lexer Specification                                              */
@@ -790,13 +791,16 @@ void sema_init(SemaCtx *sc, PmlSpec *spec, uint32_t ptr_bytes);
 const char *sema_canon(const SemaCtx *sc, const char *name);
 Scope *sema_push_scope(SemaCtx *sc);
 void sema_pop_scope(SemaCtx *sc);
+Scope *sema_snapshot_local_scopes(SemaCtx *sc);
 SymEntry *sema_define(SemaCtx *sc, const char *name, SymKind kind, Type *ty);
 SymEntry *sema_lookup(const SemaCtx *sc, const char *name);
 SymEntry *sema_lookup_local(const SemaCtx *sc, const char *name);
 SymEntry *sema_lookup_global(const SemaCtx *sc, const char *name);
 Type *sema_resolve_type_node(SemaCtx *sc, const Node *tn);
 void sema_compute_layout(SemaCtx *sc, Type *ty);
+int64_t sema_trunc_int_to_type(int64_t v, const Type *ty, uint32_t ptr_bytes);
 bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out);
+bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out);
 Type *sema_infer_expr(SemaCtx *sc, Node *expr);
 bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err);
 bool sema_check_module(SemaCtx *sc, Node *mod, FILE *err);

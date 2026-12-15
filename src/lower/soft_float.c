@@ -113,22 +113,8 @@ static PirValueId emit_call2(PirModule *mod, PirFuncId fi, PirBlockId b, PirInst
 
 static void rewrite_fp_gitem_to_int(PirGlobalItem *it, bool is_f32_item, PirScalarType new_item_sc) {
     uint64_t bits = 0u;
-    if (it->kind == PIR_GITEM_FLOAT) {
-        if (is_f32_item) {
-            bits = it->has_f32_bits ? (uint64_t)it->float32_bits : (it->float_bits & UINT32_MAX);
-        } else {
-            bits = it->float_bits;
-        }
-    } else if (it->kind == PIR_GITEM_INT) {
-        if (is_f32_item) {
-            float fv = it->int_neg ? -(float)it->int_lo : (float)it->int_lo;
-            uint32_t fb = 0u;
-            memcpy(&fb, &fv, 4u);
-            bits = (uint64_t)fb;
-        } else {
-            double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-            memcpy(&bits, &dv, 8u);
-        }
+    if (it->kind == PIR_GITEM_FLOAT || it->kind == PIR_GITEM_INT) {
+        bits = pir_gitem_float_bits(it, is_f32_item ? PIR_SCALAR_F32 : PIR_SCALAR_F64);
     } else {
         return;
     }
@@ -541,6 +527,62 @@ uint16_t pir_f64_to_f16_bits(uint64_t f64_bits) {
         f32_bits = sign32 | (exp32 << 23u) | mant32;
     }
     return pir_f32_to_f16_bits(f32_bits);
+}
+
+/* Canonical IEEE-754 bit encoding for a float global data item (f16, f32, f64).
+ * Converts integer literals directly to the target float width to avoid double rounding. */
+uint64_t pir_gitem_float_bits(const PirGlobalItem *gi, PirScalarType fsc) {
+    if (gi->kind == PIR_GITEM_INT) {
+        if (fsc == PIR_SCALAR_F16) {
+            if (gi->int_hi != 0u) {
+                return gi->int_neg ? UINT64_C(0xFC00) : UINT64_C(0x7C00);
+            }
+            double dv = (double)gi->int_lo;
+            if (gi->int_neg) dv = -dv;
+            uint64_t db = 0u;
+            memcpy(&db, &dv, sizeof(db));
+            return (uint64_t)pir_f64_to_f16_bits(db);
+        }
+        if (fsc == PIR_SCALAR_F32) {
+            float fv = (float)gi->int_lo;
+            if (gi->int_neg) fv = -fv;
+            uint32_t fb = 0u;
+            memcpy(&fb, &fv, sizeof(fb));
+            return (uint64_t)fb;
+        }
+        double dv = (double)gi->int_lo;
+        if (gi->int_neg) dv = -dv;
+        uint64_t db = 0u;
+        memcpy(&db, &dv, sizeof(db));
+        return db;
+    }
+    if (gi->kind == PIR_GITEM_FLOAT) {
+        if (fsc == PIR_SCALAR_F16) {
+            if (gi->item_scalar == PIR_SCALAR_F16) {
+                return gi->float_bits & UINT64_C(0xFFFF);
+            }
+            if (gi->item_scalar == PIR_SCALAR_F32 && gi->has_f32_bits) {
+                return (uint64_t)pir_f32_to_f16_bits(gi->float32_bits);
+            }
+            return (uint64_t)pir_f64_to_f16_bits(gi->float_bits);
+        }
+        if (fsc == PIR_SCALAR_F32) {
+            if (gi->has_f32_bits) {
+                return (uint64_t)gi->float32_bits;
+            }
+            if (gi->item_scalar == PIR_SCALAR_F32) {
+                return gi->float_bits & UINT64_C(0xFFFFFFFF);
+            }
+            double dv = 0.0;
+            memcpy(&dv, &gi->float_bits, sizeof(dv));
+            float fv = (float)dv;
+            uint32_t fb = 0u;
+            memcpy(&fb, &fv, sizeof(fb));
+            return (uint64_t)fb;
+        }
+        return gi->float_bits;
+    }
+    return 0u;
 }
 
 static PirType map_f16_type(PirType t) {
@@ -1092,41 +1134,18 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
             g->type = t16;
             if (g->linkage != PIR_LINK_EXTERN && !g->is_zeroinit && g->item_count == 1u) {
                 PirGlobalItem *it = &g->items[0];
-                if (it->kind == PIR_GITEM_FLOAT) {
-                    uint16_t hb = (uint16_t)(it->float_bits & 0xFFFFu);
+                if (it->kind == PIR_GITEM_FLOAT || it->kind == PIR_GITEM_INT) {
+                    uint16_t hb = (uint16_t)pir_gitem_float_bits(it, PIR_SCALAR_F16);
                     it->kind = PIR_GITEM_INT;
                     it->item_scalar = PIR_SCALAR_VOID;
                     it->int_lo = (uint64_t)hb; it->int_hi = 0u; it->int_neg = false;
-                } else if (it->kind == PIR_GITEM_INT) {
-                    uint16_t hb;
-                    if (it->int_hi != 0u) {
-                        hb = it->int_neg ? (uint16_t)0xFC00u : (uint16_t)0x7C00u;
-                    } else {
-                        double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-                        uint64_t db = 0u; memcpy(&db, &dv, 8u);
-                        hb = pir_f64_to_f16_bits(db);
-                    }
-                    it->item_scalar = PIR_SCALAR_VOID;
-                    it->int_lo = (uint64_t)hb;
-                    it->int_hi = 0u; it->int_neg = false;
                 }
             }
         }
         for (uint32_t k = 0u; k < g->item_count; ++k) {
             PirGlobalItem *it = &g->items[k];
             if (it->item_scalar == PIR_SCALAR_F16) {
-                uint16_t hb = 0u;
-                if (it->kind == PIR_GITEM_FLOAT) {
-                    hb = (uint16_t)(it->float_bits & 0xFFFFu);
-                } else if (it->kind == PIR_GITEM_INT) {
-                    if (it->int_hi != 0u) {
-                        hb = it->int_neg ? (uint16_t)0xFC00u : (uint16_t)0x7C00u;
-                    } else {
-                        double dv = it->int_neg ? -(double)it->int_lo : (double)it->int_lo;
-                        uint64_t db = 0u; memcpy(&db, &dv, 8u);
-                        hb = pir_f64_to_f16_bits(db);
-                    }
-                }
+                uint16_t hb = (uint16_t)pir_gitem_float_bits(it, PIR_SCALAR_F16);
                 it->kind = PIR_GITEM_INT;
                 it->item_scalar = PIR_SCALAR_I16;
                 it->int_lo = (uint64_t)hb; it->int_hi = 0u; it->int_neg = false;

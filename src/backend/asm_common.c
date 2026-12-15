@@ -712,22 +712,11 @@ static void emit_scalar_gitem(FILE *out, const PirModule *mod, const PirTargetSp
                               PirScalarType sc, uint64_t sz, const PirGlobalItem *gi,
                               PirAsmNeedsQuoteFn arch_needs_quote) {
     if (gi->kind == PIR_GITEM_INT) {
-        if (sc == PIR_SCALAR_F16) {
-            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
-            uint16_t hb = pir_f64_to_f16_bits(db);
-            fprintf(out, "\t.short 0x%04x\n", (unsigned)hb);
-        } else if (sc == PIR_SCALAR_F32) {
-            float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
-            uint32_t fb = 0u;
-            memcpy(&fb, &fv, 4u);
-            fprintf(out, "\t.long %" PRIu32 "\n", fb);
-        } else if (sc == PIR_SCALAR_F64) {
-            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
-            uint64_t db = 0u;
-            memcpy(&db, &dv, 8u);
-            fprintf(out, "\t.quad %" PRIu64 "\n", db);
+        if (pir_scalar_is_float(sc)) {
+            uint64_t fb = pir_gitem_float_bits(gi, sc);
+            if (sc == PIR_SCALAR_F16)      fprintf(out, "\t.short 0x%04x\n", (unsigned)(fb & 0xFFFFu));
+            else if (sc == PIR_SCALAR_F32) fprintf(out, "\t.long %" PRIu32 "\n", (uint32_t)(fb & 0xFFFFFFFFu));
+            else                           fprintf(out, "\t.quad %" PRIu64 "\n", fb);
         } else if (sz == 16u) {
             uint64_t lo = gi->int_lo;
             uint64_t hi = gi->int_hi;
@@ -748,9 +737,10 @@ static void emit_scalar_gitem(FILE *out, const PirModule *mod, const PirTargetSp
             else               fprintf(out, "\t.quad %" PRIu64 "\n", x);
         }
     } else if (gi->kind == PIR_GITEM_FLOAT) {
-        if (sz == 2u)      fprintf(out, "\t.short 0x%04x\n", (unsigned)(gi->float_bits & 0xFFFFu));
-        else if (sz == 4u) fprintf(out, "\t.long %" PRIu64 "\n", gi->float_bits & 0xFFFFFFFFu);
-        else               fprintf(out, "\t.quad %" PRIu64 "\n", gi->float_bits);
+        uint64_t fb = pir_gitem_float_bits(gi, sc);
+        if (sz == 2u)      fprintf(out, "\t.short 0x%04x\n", (unsigned)(fb & 0xFFFFu));
+        else if (sz == 4u) fprintf(out, "\t.long %" PRIu32 "\n", (uint32_t)(fb & 0xFFFFFFFFu));
+        else               fprintf(out, "\t.quad %" PRIu64 "\n", fb);
     } else if (gi->kind == PIR_GITEM_RELOC) {
         emit_reloc_ptr(out, mod, target, gi, arch_needs_quote);
     } else if (gi->kind == PIR_GITEM_ZERO) {

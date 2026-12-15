@@ -193,7 +193,8 @@ static char *pp_resolve_include(const PpCtx *ctx, const char *cur_file,
                                 char *resolved_buf, size_t resolved_cap) {
     if (!inc_name || !inc_name[0]) return NULL;
     if (inc_name[0] == '/') {
-        snprintf(resolved_buf, resolved_cap, "%s", inc_name);
+        int wn = snprintf(resolved_buf, resolved_cap, "%s", inc_name);
+        if (wn < 0 || (size_t)wn >= resolved_cap) return NULL;
         FILE *f = fopen(resolved_buf, "rb");
         if (f) { fclose(f); return boot_read_file(resolved_buf, ctx->err); }
         return NULL;
@@ -210,16 +211,19 @@ static char *pp_resolve_include(const PpCtx *ctx, const char *cur_file,
                 if (f) { fclose(f); return boot_read_file(resolved_buf, ctx->err); }
             }
         } else {
-            snprintf(resolved_buf, resolved_cap, "%s", inc_name);
-            FILE *f = fopen(resolved_buf, "rb");
-            if (f) { fclose(f); return boot_read_file(resolved_buf, ctx->err); }
+            int wn = snprintf(resolved_buf, resolved_cap, "%s", inc_name);
+            if (wn >= 0 && (size_t)wn < resolved_cap) {
+                FILE *f = fopen(resolved_buf, "rb");
+                if (f) { fclose(f); return boot_read_file(resolved_buf, ctx->err); }
+            }
         }
     }
     if (ctx->opts) {
         for (uint32_t i = 0; i < ctx->opts->n_include_dirs; i++) {
             const char *dir = ctx->opts->include_dirs[i];
             if (!dir || !dir[0]) continue;
-            snprintf(resolved_buf, resolved_cap, "%s/%s", dir, inc_name);
+            int wn = snprintf(resolved_buf, resolved_cap, "%s/%s", dir, inc_name);
+            if (wn < 0 || (size_t)wn >= resolved_cap) continue;
             FILE *f = fopen(resolved_buf, "rb");
             if (f) { fclose(f); return boot_read_file(resolved_buf, ctx->err); }
         }
@@ -350,154 +354,367 @@ static char *pp_subst_func_macro(PpCtx *ctx, const MacroDef *m,
     return out.data;
 }
 
+typedef struct PpSeg {
+    char *buf;
+    size_t pos;
+    const char *hide[32];
+    uint32_t nhide;
+} PpSeg;
+
+typedef struct PpStream {
+    PpSeg segs[128];
+    uint32_t nsegs;
+} PpStream;
+
+static void ps_init(PpStream *ps, const char *text, const char **hide, uint32_t nhide) {
+    ps->nsegs = 0;
+    if (!text || text[0] == '\0') return;
+    PpSeg *s = &ps->segs[ps->nsegs++];
+    s->buf = pp_strndup(text, strlen(text));
+    s->pos = 0;
+    s->nhide = nhide < 32 ? nhide : 32;
+    if (s->nhide > 0 && hide) memcpy(s->hide, hide, sizeof(const char *) * s->nhide);
+}
+
+static void ps_destroy(PpStream *ps) {
+    for (uint32_t i = 0; i < ps->nsegs; i++) {
+        free(ps->segs[i].buf);
+    }
+    ps->nsegs = 0;
+}
+
+static void ps_pop_empty(PpStream *ps) {
+    while (ps->nsegs > 0 && ps->segs[ps->nsegs - 1].buf[ps->segs[ps->nsegs - 1].pos] == '\0') {
+        free(ps->segs[ps->nsegs - 1].buf);
+        ps->nsegs--;
+    }
+}
+
+static bool ps_push(PpStream *ps, const char *text, const char *const *hide, uint32_t nhide) {
+    if (!text || text[0] == '\0') return true;
+    if (ps->nsegs >= 128) return false;
+    PpSeg *s = &ps->segs[ps->nsegs++];
+    s->buf = pp_strndup(text, strlen(text));
+    s->pos = 0;
+    s->nhide = nhide < 32 ? nhide : 32;
+    if (s->nhide > 0 && hide) memcpy(s->hide, hide, sizeof(const char *) * s->nhide);
+    return true;
+}
+
+static char ps_getc(PpStream *ps, const char *const **out_hide, uint32_t *out_nhide) {
+    ps_pop_empty(ps);
+    if (ps->nsegs == 0) {
+        if (out_hide) *out_hide = NULL;
+        if (out_nhide) *out_nhide = 0;
+        return '\0';
+    }
+    PpSeg *s = &ps->segs[ps->nsegs - 1];
+    if (out_hide) *out_hide = s->hide;
+    if (out_nhide) *out_nhide = s->nhide;
+    return s->buf[s->pos++];
+}
+
+/* Non-mutating lookahead: checks whether the remaining stream begins with optional
+ * spaces/tabs followed by a balanced `(...)` argument list. */
+static bool ps_peek_has_call_args(const PpStream *ps) {
+    int32_t si = (int32_t)ps->nsegs - 1;
+    size_t pos = (si >= 0) ? ps->segs[si].pos : 0;
+
+    /* Helper macro to advance (si, pos) across segment boundaries */
+    #define PS_ADV(cvar) do { \
+        (cvar) = '\0'; \
+        while (si >= 0) { \
+            if (ps->segs[si].buf[pos] != '\0') { \
+                (cvar) = ps->segs[si].buf[pos++]; \
+                break; \
+            } \
+            si--; \
+            if (si >= 0) pos = ps->segs[si].pos; \
+        } \
+    } while (0)
+
+    char c = '\0';
+    for (;;) {
+        PS_ADV(c);
+        if (c == ' ' || c == '\t') continue;
+        if (c == '/') {
+            int32_t save_si = si;
+            size_t save_pos = pos;
+            char c2 = '\0';
+            PS_ADV(c2);
+            if (c2 == '*') {
+                char prev = '\0';
+                for (;;) {
+                    PS_ADV(c2);
+                    if (c2 == '\0') return false;
+                    if (prev == '*' && c2 == '/') break;
+                    prev = c2;
+                }
+                continue;
+            }
+            si = save_si;
+            pos = save_pos;
+        }
+        break;
+    }
+    if (c != '(') {
+        return false;
+    }
+
+    int depth = 1;
+    while (depth > 0) {
+        PS_ADV(c);
+        if (c == '\0') return false;
+        if (c == '"' || c == '\'') {
+            char q = c;
+            for (;;) {
+                PS_ADV(c);
+                if (c == '\0') return false;
+                if (c == '\\') {
+                    PS_ADV(c);
+                    if (c == '\0') return false;
+                    continue;
+                }
+                if (c == q) break;
+            }
+            continue;
+        }
+        if (c == '(') depth++;
+        else if (c == ')') depth--;
+    }
+    #undef PS_ADV
+    return true;
+}
+
+static uint32_t hide_union(const char **dst, const char *const *base, uint32_t nbase, const char *add) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < nbase && n < 32; i++) {
+        dst[n++] = base[i];
+    }
+    if (add && !hide_contains(dst, n, add) && n < 32) {
+        dst[n++] = add;
+    }
+    return n;
+}
+
+static uint32_t hide_intersect_add(const char **dst,
+                                   const char *const *a, uint32_t na,
+                                   const char *const *b, uint32_t nb,
+                                   const char *add) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < na && n < 32; i++) {
+        if (hide_contains(b, nb, a[i]) && !hide_contains(dst, n, a[i])) {
+            dst[n++] = a[i];
+        }
+    }
+    if (add && !hide_contains(dst, n, add) && n < 32) {
+        dst[n++] = add;
+    }
+    return n;
+}
+
 static char *pp_expand_text(PpCtx *ctx, const char *text,
                             const char *cur_file, uint32_t cur_line,
                             const char **hide, uint32_t nhide) {
     PpBuf out;
     ppbuf_init(&out);
-    size_t i = 0;
-    while (text[i] != '\0') {
+    PpStream ps;
+    ps_init(&ps, text, hide, nhide);
+
+    for (;;) {
+        ps_pop_empty(&ps);
+        if (ps.nsegs == 0) break;
+        PpSeg *seg = &ps.segs[ps.nsegs - 1];
+        const char *sbuf = seg->buf;
+        size_t i = seg->pos;
+
         /* Preserve strings and char literals verbatim */
-        if (text[i] == '"' || text[i] == '\'') {
-            char q = text[i];
-            ppbuf_putc(&out, text[i++]);
-            while (text[i] != '\0' && text[i] != q) {
-                if (text[i] == '\\' && text[i + 1] != '\0') {
-                    ppbuf_putc(&out, text[i++]);
+        if (sbuf[i] == '"' || sbuf[i] == '\'') {
+            char q = sbuf[i];
+            ppbuf_putc(&out, sbuf[i++]);
+            while (sbuf[i] != '\0' && sbuf[i] != q) {
+                if (sbuf[i] == '\\' && sbuf[i + 1] != '\0') {
+                    ppbuf_putc(&out, sbuf[i++]);
                 }
-                ppbuf_putc(&out, text[i++]);
+                ppbuf_putc(&out, sbuf[i++]);
             }
-            if (text[i] == q) ppbuf_putc(&out, text[i++]);
+            if (sbuf[i] == q) ppbuf_putc(&out, sbuf[i++]);
+            seg->pos = i;
             continue;
         }
         /* Preserve // and block comments */
-        if (text[i] == '/' && text[i + 1] == '/') {
-            while (text[i] != '\0' && text[i] != '\n') ppbuf_putc(&out, text[i++]);
+        if (sbuf[i] == '/' && sbuf[i + 1] == '/') {
+            while (sbuf[i] != '\0' && sbuf[i] != '\n') ppbuf_putc(&out, sbuf[i++]);
+            seg->pos = i;
             continue;
         }
-        if (text[i] == '/' && text[i + 1] == '*') {
-            ppbuf_putc(&out, text[i++]);
-            ppbuf_putc(&out, text[i++]);
-            while (text[i] != '\0' && !(text[i] == '*' && text[i + 1] == '/')) {
-                ppbuf_putc(&out, text[i++]);
+        if (sbuf[i] == '/' && sbuf[i + 1] == '*') {
+            ppbuf_putc(&out, sbuf[i++]);
+            ppbuf_putc(&out, sbuf[i++]);
+            while (sbuf[i] != '\0' && !(sbuf[i] == '*' && sbuf[i + 1] == '/')) {
+                ppbuf_putc(&out, sbuf[i++]);
             }
-            if (text[i] == '*') { ppbuf_putc(&out, text[i++]); ppbuf_putc(&out, text[i++]); }
+            if (sbuf[i] == '*') { ppbuf_putc(&out, sbuf[i++]); ppbuf_putc(&out, sbuf[i++]); }
+            seg->pos = i;
             continue;
         }
-        if (is_id_start(text[i])) {
+        if (is_id_start(sbuf[i])) {
             size_t s = i;
-            while (is_id_char(text[i])) i++;
+            while (is_id_char(sbuf[i])) i++;
             size_t nlen = i - s;
-            if (nlen == 8 && memcmp(text + s, "__LINE__", 8) == 0) {
+            seg->pos = i;
+
+            if (nlen == 8 && memcmp(sbuf + s, "__LINE__", 8) == 0) {
                 char lbuf[32];
                 snprintf(lbuf, sizeof(lbuf), "%u", cur_line);
                 ppbuf_puts(&out, lbuf);
                 continue;
             }
-            if (nlen == 8 && memcmp(text + s, "__FILE__", 8) == 0) {
+            if (nlen == 8 && memcmp(sbuf + s, "__FILE__", 8) == 0) {
                 pp_stringify(&out, cur_file ? cur_file : "");
                 continue;
             }
-            char *name = pp_strndup(text + s, nlen);
-            int32_t mi = (!hide_contains(hide, nhide, name)) ? pp_find_macro(ctx, name) : -1;
+
+            /* Save this identifier's hide-set before any segment pop/push */
+            const char *name_hide[32];
+            uint32_t name_nhide = seg->nhide;
+            if (name_nhide > 0) memcpy(name_hide, seg->hide, sizeof(const char *) * name_nhide);
+
+            char *name = pp_strndup(sbuf + s, nlen);
+            int32_t mi = (!hide_contains(name_hide, name_nhide, name)) ? pp_find_macro(ctx, name) : -1;
             if (mi < 0) {
-                ppbuf_putn(&out, text + s, nlen);
+                ppbuf_putn(&out, name, nlen);
                 free(name);
                 continue;
             }
             const MacroDef *m = &ctx->macros[mi];
             if (!m->is_func) {
-                if (nhide < 32) {
-                    const char *next_hide[32];
-                    if (nhide > 0) memcpy(next_hide, hide, sizeof(const char *) * nhide);
-                    next_hide[nhide] = m->name;
-                    char *exp = pp_expand_text(ctx, m->body, cur_file, cur_line, next_hide, nhide + 1);
-                    ppbuf_puts(&out, exp);
-                    free(exp);
-                } else {
+                const char *next_hide[32];
+                uint32_t next_nhide = hide_union(next_hide, name_hide, name_nhide, m->name);
+                if (!ps_push(&ps, m->body, next_hide, next_nhide)) {
                     ppbuf_puts(&out, m->body);
                 }
                 free(name);
                 continue;
             }
-            /* Function-like macro: only expand if followed by '(' */
-            size_t j = i;
-            while (text[j] == ' ' || text[j] == '\t') j++;
-            if (text[j] != '(') {
-                ppbuf_putn(&out, text + s, nlen);
+            /* Function-like macro: rescan across segment boundaries for `(...)` */
+            if (!ps_peek_has_call_args(&ps)) {
+                ppbuf_putn(&out, name, nlen);
                 free(name);
                 continue;
             }
-            j++; /* skip '(' */
+
+            /* Consume spaces/tabs, optional block comments, and opening '(' */
+            const char *const *lp_hide_ptr = NULL;
+            uint32_t lp_nhide = 0;
+            char ch = '\0';
+            for (;;) {
+                ch = ps_getc(&ps, &lp_hide_ptr, &lp_nhide);
+                if (ch == ' ' || ch == '\t') continue;
+                if (ch == '/') {
+                    char c2 = ps_getc(&ps, NULL, NULL);
+                    if (c2 == '*') {
+                        char prev = '\0';
+                        for (;;) {
+                            c2 = ps_getc(&ps, NULL, NULL);
+                            if (c2 == '\0') break;
+                            if (prev == '*' && c2 == '/') break;
+                            prev = c2;
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
+            const char *arg_hide[32];
+            uint32_t arg_nhide = lp_nhide < 32 ? lp_nhide : 32;
+            if (arg_nhide > 0 && lp_hide_ptr) memcpy(arg_hide, lp_hide_ptr, sizeof(const char *) * arg_nhide);
+
+            /* Collect raw arguments up to matching ')' across segments */
             char *raw_args[32];
             char *exp_args[32];
             uint32_t nargs = 0;
             int depth = 1;
-            size_t arg_start = j;
-            bool closed = false;
-            while (text[j] != '\0') {
-                if (text[j] == '"' || text[j] == '\'') {
-                    char q = text[j++];
-                    while (text[j] != '\0' && text[j] != q) {
-                        if (text[j] == '\\' && text[j + 1] != '\0') j++;
-                        j++;
+            PpBuf cur_arg;
+            ppbuf_init(&cur_arg);
+            const char *rparen_hide[32];
+            uint32_t rparen_nhide = 0;
+
+            while (depth > 0) {
+                const char *const *ch_hide_ptr = NULL;
+                uint32_t ch_nhide = 0;
+                ch = ps_getc(&ps, &ch_hide_ptr, &ch_nhide);
+                if (ch == '\0') break;
+                if (ch == '"' || ch == '\'') {
+                    char q = ch;
+                    ppbuf_putc(&cur_arg, ch);
+                    for (;;) {
+                        ch = ps_getc(&ps, NULL, NULL);
+                        if (ch == '\0') break;
+                        ppbuf_putc(&cur_arg, ch);
+                        if (ch == '\\') {
+                            ch = ps_getc(&ps, NULL, NULL);
+                            if (ch == '\0') break;
+                            ppbuf_putc(&cur_arg, ch);
+                            continue;
+                        }
+                        if (ch == q) break;
                     }
-                    if (text[j] == q) j++;
                     continue;
                 }
-                if (text[j] == '(') { depth++; j++; continue; }
-                if (text[j] == ')') {
+                if (ch == '(') {
+                    depth++;
+                    ppbuf_putc(&cur_arg, ch);
+                    continue;
+                }
+                if (ch == ')') {
                     depth--;
                     if (depth == 0) {
-                        if (nargs > 0 || m->nparams > 0) {
-                            if (nargs < 32) raw_args[nargs++] = pp_trim(text + arg_start, j - arg_start);
+                        rparen_nhide = ch_nhide < 32 ? ch_nhide : 32;
+                        if (rparen_nhide > 0 && ch_hide_ptr) {
+                            memcpy(rparen_hide, ch_hide_ptr, sizeof(const char *) * rparen_nhide);
                         }
-                        j++;
-                        closed = true;
+                        if (nargs > 0 || m->nparams > 0) {
+                            if (nargs < 32) raw_args[nargs++] = pp_trim(cur_arg.data, cur_arg.len);
+                        }
                         break;
                     }
-                    j++;
+                    ppbuf_putc(&cur_arg, ch);
                     continue;
                 }
-                if (text[j] == ',' && depth == 1) {
-                    if (nargs < 32) raw_args[nargs++] = pp_trim(text + arg_start, j - arg_start);
-                    j++;
-                    arg_start = j;
+                if (ch == ',' && depth == 1) {
+                    if (nargs < 32) raw_args[nargs++] = pp_trim(cur_arg.data, cur_arg.len);
+                    cur_arg.len = 0;
+                    cur_arg.data[0] = '\0';
                     continue;
                 }
-                j++;
+                ppbuf_putc(&cur_arg, ch);
             }
-            if (!closed) {
-                for (uint32_t k = 0; k < nargs; k++) free(raw_args[k]);
-                ppbuf_putn(&out, text + s, nlen);
-                free(name);
-                continue;
-            }
-            i = j;
+            ppbuf_free(&cur_arg);
+
             for (uint32_t k = 0; k < nargs; k++) {
-                exp_args[k] = pp_expand_text(ctx, raw_args[k], cur_file, cur_line, hide, nhide);
+                exp_args[k] = pp_expand_text(ctx, raw_args[k], cur_file, cur_line, arg_hide, arg_nhide);
             }
             char *sub = pp_subst_func_macro(ctx, m, raw_args, exp_args, nargs);
             for (uint32_t k = 0; k < nargs; k++) {
                 free(raw_args[k]);
                 free(exp_args[k]);
             }
-            if (nhide < 32) {
-                const char *next_hide[32];
-                if (nhide > 0) memcpy(next_hide, hide, sizeof(const char *) * nhide);
-                next_hide[nhide] = m->name;
-                char *exp = pp_expand_text(ctx, sub, cur_file, cur_line, next_hide, nhide + 1);
-                ppbuf_puts(&out, exp);
-                free(exp);
-            } else {
+            const char *next_hide[32];
+            uint32_t next_nhide = hide_intersect_add(next_hide, name_hide, name_nhide,
+                                                     rparen_hide, rparen_nhide, m->name);
+            if (!ps_push(&ps, sub, next_hide, next_nhide)) {
                 ppbuf_puts(&out, sub);
             }
             free(sub);
             free(name);
             continue;
         }
-        ppbuf_putc(&out, text[i++]);
+        ppbuf_putc(&out, sbuf[i++]);
+        seg->pos = i;
     }
+
+    ps_destroy(&ps);
     return out.data;
 }
 
@@ -510,9 +727,18 @@ typedef struct IfEval {
     size_t pos;
 } IfEval;
 
+typedef struct IfVal {
+    uint64_t u;
+    bool is_unsigned;
+} IfVal;
+
 static void ie_skip(IfEval *e) {
     for (;;) {
         while (e->s[e->pos] == ' ' || e->s[e->pos] == '\t') e->pos++;
+        if (e->s[e->pos] == '/' && e->s[e->pos + 1] == '/') {
+            while (e->s[e->pos] != '\0') e->pos++;
+            break;
+        }
         if (e->s[e->pos] == '/' && e->s[e->pos + 1] == '*') {
             e->pos += 2;
             while (e->s[e->pos] != '\0' && !(e->s[e->pos] == '*' && e->s[e->pos + 1] == '/')) {
@@ -525,13 +751,13 @@ static void ie_skip(IfEval *e) {
     }
 }
 
-static int64_t ie_parse_ternary(IfEval *e);
+static IfVal ie_parse_expr(IfEval *e);
 
-static int64_t ie_parse_primary(IfEval *e) {
+static IfVal ie_parse_primary(IfEval *e) {
     ie_skip(e);
     if (e->s[e->pos] == '(') {
         e->pos++;
-        int64_t v = ie_parse_ternary(e);
+        IfVal v = ie_parse_expr(e);
         ie_skip(e);
         if (e->s[e->pos] == ')') e->pos++;
         return v;
@@ -551,165 +777,276 @@ static int64_t ie_parse_primary(IfEval *e) {
             v = (unsigned char)e->s[e->pos++];
         }
         if (e->s[e->pos] == '\'') e->pos++;
-        return v;
+        return (IfVal){ (uint64_t)v, false };
     }
     if (isdigit((unsigned char)e->s[e->pos])) {
+        const char *start = e->s + e->pos;
         char *endp = NULL;
-        int64_t v = (int64_t)strtoll(e->s + e->pos, &endp, 0);
+        uint64_t v = 0;
+        if (start[0] == '0' && (start[1] == 'b' || start[1] == 'B')) {
+            v = (uint64_t)strtoull(start + 2, &endp, 2);
+        } else {
+            v = (uint64_t)strtoull(start, &endp, 0);
+        }
         if (endp) e->pos = (size_t)(endp - e->s);
+        bool has_u = false;
         while (e->s[e->pos] == 'u' || e->s[e->pos] == 'U' ||
-               e->s[e->pos] == 'l' || e->s[e->pos] == 'L') e->pos++;
-        return v;
+               e->s[e->pos] == 'l' || e->s[e->pos] == 'L') {
+            if (e->s[e->pos] == 'u' || e->s[e->pos] == 'U') has_u = true;
+            e->pos++;
+        }
+        bool is_uns = has_u || (v > (uint64_t)INT64_MAX);
+        return (IfVal){ v, is_uns };
     }
     if (is_id_start(e->s[e->pos])) {
         size_t s = e->pos;
         while (is_id_char(e->s[e->pos])) e->pos++;
         size_t n = e->pos - s;
-        if (n == 4 && memcmp(e->s + s, "true", 4) == 0) return 1;
-        return 0; /* undefined identifiers evaluate to 0 in C #if */
+        if (n == 4 && memcmp(e->s + s, "true", 4) == 0) return (IfVal){ 1u, false };
+        return (IfVal){ 0u, false }; /* undefined identifiers evaluate to 0 in C #if */
     }
-    return 0;
+    return (IfVal){ 0u, false };
 }
 
-static int64_t ie_parse_unary(IfEval *e) {
+static IfVal ie_parse_unary(IfEval *e) {
     ie_skip(e);
-    if (e->s[e->pos] == '!') { e->pos++; return !ie_parse_unary(e); }
-    if (e->s[e->pos] == '~') { e->pos++; return ~ie_parse_unary(e); }
-    if (e->s[e->pos] == '-') { e->pos++; return -ie_parse_unary(e); }
-    if (e->s[e->pos] == '+') { e->pos++; return ie_parse_unary(e); }
+    if (e->s[e->pos] == '!') {
+        e->pos++;
+        IfVal v = ie_parse_unary(e);
+        return (IfVal){ v.u == 0u ? 1u : 0u, false };
+    }
+    if (e->s[e->pos] == '~') {
+        e->pos++;
+        IfVal v = ie_parse_unary(e);
+        return (IfVal){ ~v.u, v.is_unsigned };
+    }
+    if (e->s[e->pos] == '-') {
+        e->pos++;
+        IfVal v = ie_parse_unary(e);
+        return (IfVal){ 0ULL - v.u, v.is_unsigned };
+    }
+    if (e->s[e->pos] == '+') {
+        e->pos++;
+        return ie_parse_unary(e);
+    }
     return ie_parse_primary(e);
 }
 
-static int64_t ie_parse_mul(IfEval *e) {
-    int64_t v = ie_parse_unary(e);
+static IfVal ie_parse_mul(IfEval *e) {
+    IfVal v = ie_parse_unary(e);
     for (;;) {
         ie_skip(e);
         char c = e->s[e->pos];
-        if (c == '*') { e->pos++; v *= ie_parse_unary(e); }
-        else if (c == '/') { e->pos++; int64_t r = ie_parse_unary(e); v = r ? (v / r) : 0; }
-        else if (c == '%') { e->pos++; int64_t r = ie_parse_unary(e); v = r ? (v % r) : 0; }
-        else break;
-    }
-    return v;
-}
-
-static int64_t ie_parse_add(IfEval *e) {
-    int64_t v = ie_parse_mul(e);
-    for (;;) {
-        ie_skip(e);
-        char c = e->s[e->pos];
-        if (c == '+') { e->pos++; v += ie_parse_mul(e); }
-        else if (c == '-') { e->pos++; v -= ie_parse_mul(e); }
-        else break;
-    }
-    return v;
-}
-
-static int64_t ie_parse_shift(IfEval *e) {
-    int64_t v = ie_parse_add(e);
-    for (;;) {
-        ie_skip(e);
-        if (e->s[e->pos] == '<' && e->s[e->pos + 1] == '<') {
-            e->pos += 2; v = (int64_t)((uint64_t)v << (ie_parse_add(e) & 63));
-        } else if (e->s[e->pos] == '>' && e->s[e->pos + 1] == '>') {
-            e->pos += 2; v >>= (ie_parse_add(e) & 63);
+        if (c == '*') {
+            e->pos++;
+            IfVal r = ie_parse_unary(e);
+            v.u = v.u * r.u;
+            v.is_unsigned = v.is_unsigned || r.is_unsigned;
+        } else if (c == '/' || c == '%') {
+            e->pos++;
+            IfVal r = ie_parse_unary(e);
+            bool uns = v.is_unsigned || r.is_unsigned;
+            if (r.u == 0u) {
+                v = (IfVal){ 0u, uns };
+            } else if (uns) {
+                v = (IfVal){ (c == '/') ? (v.u / r.u) : (v.u % r.u), true };
+            } else {
+                int64_t ls = (int64_t)v.u;
+                int64_t rs = (int64_t)r.u;
+                if (ls == INT64_MIN && rs == -1) {
+                    v = (IfVal){ (c == '/') ? (uint64_t)INT64_MIN : 0u, false };
+                } else {
+                    v = (IfVal){ (uint64_t)((c == '/') ? (ls / rs) : (ls % rs)), false };
+                }
+            }
         } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_rel(IfEval *e) {
-    int64_t v = ie_parse_shift(e);
+static IfVal ie_parse_add(IfEval *e) {
+    IfVal v = ie_parse_mul(e);
     for (;;) {
         ie_skip(e);
-        if (e->s[e->pos] == '<' && e->s[e->pos + 1] == '=') { e->pos += 2; v = (v <= ie_parse_shift(e)); }
-        else if (e->s[e->pos] == '>' && e->s[e->pos + 1] == '=') { e->pos += 2; v = (v >= ie_parse_shift(e)); }
-        else if (e->s[e->pos] == '<') { e->pos++; v = (v < ie_parse_shift(e)); }
-        else if (e->s[e->pos] == '>') { e->pos++; v = (v > ie_parse_shift(e)); }
-        else break;
+        char c = e->s[e->pos];
+        if (c == '+' || c == '-') {
+            e->pos++;
+            IfVal r = ie_parse_mul(e);
+            v.u = (c == '+') ? (v.u + r.u) : (v.u - r.u);
+            v.is_unsigned = v.is_unsigned || r.is_unsigned;
+        } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_eq(IfEval *e) {
-    int64_t v = ie_parse_rel(e);
+static IfVal ie_parse_shift(IfEval *e) {
+    IfVal v = ie_parse_add(e);
     for (;;) {
         ie_skip(e);
-        if (e->s[e->pos] == '=' && e->s[e->pos + 1] == '=') { e->pos += 2; v = (v == ie_parse_rel(e)); }
-        else if (e->s[e->pos] == '!' && e->s[e->pos + 1] == '=') { e->pos += 2; v = (v != ie_parse_rel(e)); }
-        else break;
+        if (e->s[e->pos] == '<' && e->s[e->pos + 1] == '<') {
+            e->pos += 2;
+            IfVal r = ie_parse_add(e);
+            uint32_t sh = (uint32_t)(r.u & 63u);
+            v.u = (sh == 0u) ? v.u : (v.u << sh);
+        } else if (e->s[e->pos] == '>' && e->s[e->pos + 1] == '>') {
+            e->pos += 2;
+            IfVal r = ie_parse_add(e);
+            uint32_t sh = (uint32_t)(r.u & 63u);
+            if (sh > 0u) {
+                if (v.is_unsigned) {
+                    v.u >>= sh;
+                } else {
+                    int64_t ls = (int64_t)v.u;
+                    if (ls < 0) {
+                        v.u = (v.u >> sh) | (~0ULL << (64u - sh));
+                    } else {
+                        v.u >>= sh;
+                    }
+                }
+            }
+        } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_bitand(IfEval *e) {
-    int64_t v = ie_parse_eq(e);
+static IfVal ie_parse_rel(IfEval *e) {
+    IfVal v = ie_parse_shift(e);
     for (;;) {
         ie_skip(e);
-        if (e->s[e->pos] == '&' && e->s[e->pos + 1] != '&') { e->pos++; v &= ie_parse_eq(e); }
+        int op = 0; /* 1:<, 2:<=, 3:>, 4:>= */
+        if (e->s[e->pos] == '<' && e->s[e->pos + 1] == '=') { e->pos += 2; op = 2; }
+        else if (e->s[e->pos] == '>' && e->s[e->pos + 1] == '=') { e->pos += 2; op = 4; }
+        else if (e->s[e->pos] == '<') { e->pos++; op = 1; }
+        else if (e->s[e->pos] == '>') { e->pos++; op = 3; }
         else break;
+        IfVal r = ie_parse_shift(e);
+        bool uns = v.is_unsigned || r.is_unsigned;
+        bool res = false;
+        if (uns) {
+            if (op == 1) res = (v.u < r.u);
+            else if (op == 2) res = (v.u <= r.u);
+            else if (op == 3) res = (v.u > r.u);
+            else res = (v.u >= r.u);
+        } else {
+            int64_t ls = (int64_t)v.u;
+            int64_t rs = (int64_t)r.u;
+            if (op == 1) res = (ls < rs);
+            else if (op == 2) res = (ls <= rs);
+            else if (op == 3) res = (ls > rs);
+            else res = (ls >= rs);
+        }
+        v = (IfVal){ res ? 1u : 0u, false };
     }
     return v;
 }
 
-static int64_t ie_parse_bitxor(IfEval *e) {
-    int64_t v = ie_parse_bitand(e);
+static IfVal ie_parse_eq(IfEval *e) {
+    IfVal v = ie_parse_rel(e);
     for (;;) {
         ie_skip(e);
-        if (e->s[e->pos] == '^') { e->pos++; v ^= ie_parse_bitand(e); }
-        else break;
+        if (e->s[e->pos] == '=' && e->s[e->pos + 1] == '=') {
+            e->pos += 2;
+            IfVal r = ie_parse_rel(e);
+            v = (IfVal){ (v.u == r.u) ? 1u : 0u, false };
+        } else if (e->s[e->pos] == '!' && e->s[e->pos + 1] == '=') {
+            e->pos += 2;
+            IfVal r = ie_parse_rel(e);
+            v = (IfVal){ (v.u != r.u) ? 1u : 0u, false };
+        } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_bitor(IfEval *e) {
-    int64_t v = ie_parse_bitxor(e);
+static IfVal ie_parse_bitand(IfEval *e) {
+    IfVal v = ie_parse_eq(e);
     for (;;) {
         ie_skip(e);
-        if (e->s[e->pos] == '|' && e->s[e->pos + 1] != '|') { e->pos++; v |= ie_parse_bitxor(e); }
-        else break;
+        if (e->s[e->pos] == '&' && e->s[e->pos + 1] != '&') {
+            e->pos++;
+            IfVal r = ie_parse_eq(e);
+            v = (IfVal){ v.u & r.u, v.is_unsigned || r.is_unsigned };
+        } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_logand(IfEval *e) {
-    int64_t v = ie_parse_bitor(e);
+static IfVal ie_parse_bitxor(IfEval *e) {
+    IfVal v = ie_parse_bitand(e);
+    for (;;) {
+        ie_skip(e);
+        if (e->s[e->pos] == '^') {
+            e->pos++;
+            IfVal r = ie_parse_bitand(e);
+            v = (IfVal){ v.u ^ r.u, v.is_unsigned || r.is_unsigned };
+        } else break;
+    }
+    return v;
+}
+
+static IfVal ie_parse_bitor(IfEval *e) {
+    IfVal v = ie_parse_bitxor(e);
+    for (;;) {
+        ie_skip(e);
+        if (e->s[e->pos] == '|' && e->s[e->pos + 1] != '|') {
+            e->pos++;
+            IfVal r = ie_parse_bitxor(e);
+            v = (IfVal){ v.u | r.u, v.is_unsigned || r.is_unsigned };
+        } else break;
+    }
+    return v;
+}
+
+static IfVal ie_parse_logand(IfEval *e) {
+    IfVal v = ie_parse_bitor(e);
     for (;;) {
         ie_skip(e);
         if (e->s[e->pos] == '&' && e->s[e->pos + 1] == '&') {
             e->pos += 2;
-            int64_t r = ie_parse_bitor(e);
-            v = (v != 0 && r != 0) ? 1 : 0;
+            IfVal r = ie_parse_bitor(e);
+            v = (IfVal){ (v.u != 0u && r.u != 0u) ? 1u : 0u, false };
         } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_logor(IfEval *e) {
-    int64_t v = ie_parse_logand(e);
+static IfVal ie_parse_logor(IfEval *e) {
+    IfVal v = ie_parse_logand(e);
     for (;;) {
         ie_skip(e);
         if (e->s[e->pos] == '|' && e->s[e->pos + 1] == '|') {
             e->pos += 2;
-            int64_t r = ie_parse_logand(e);
-            v = (v != 0 || r != 0) ? 1 : 0;
+            IfVal r = ie_parse_logand(e);
+            v = (IfVal){ (v.u != 0u || r.u != 0u) ? 1u : 0u, false };
         } else break;
     }
     return v;
 }
 
-static int64_t ie_parse_ternary(IfEval *e) {
-    int64_t c = ie_parse_logor(e);
+static IfVal ie_parse_ternary(IfEval *e) {
+    IfVal c = ie_parse_logor(e);
     ie_skip(e);
     if (e->s[e->pos] == '?') {
         e->pos++;
-        int64_t t = ie_parse_ternary(e);
+        IfVal t = ie_parse_expr(e);
         ie_skip(e);
         if (e->s[e->pos] == ':') e->pos++;
-        int64_t f = ie_parse_ternary(e);
-        return c ? t : f;
+        IfVal f = ie_parse_ternary(e);
+        bool uns = t.is_unsigned || f.is_unsigned;
+        return (IfVal){ c.u != 0u ? t.u : f.u, uns };
     }
     return c;
+}
+
+static IfVal ie_parse_expr(IfEval *e) {
+    IfVal v = ie_parse_ternary(e);
+    for (;;) {
+        ie_skip(e);
+        if (e->s[e->pos] == ',') {
+            e->pos++;
+            v = ie_parse_ternary(e);
+        } else break;
+    }
+    return v;
 }
 
 static bool pp_eval_if_expr(PpCtx *ctx, const char *expr, const char *cur_file, uint32_t cur_line) {
@@ -718,6 +1055,26 @@ static bool pp_eval_if_expr(PpCtx *ctx, const char *expr, const char *cur_file, 
     ppbuf_init(&pre);
     size_t i = 0;
     while (expr[i] != '\0') {
+        if (expr[i] == '/' && expr[i + 1] == '/') {
+            break;
+        }
+        if (expr[i] == '/' && expr[i + 1] == '*') {
+            i += 2;
+            while (expr[i] != '\0' && !(expr[i] == '*' && expr[i + 1] == '/')) i++;
+            if (expr[i] == '*') i += 2;
+            ppbuf_putc(&pre, ' ');
+            continue;
+        }
+        if (expr[i] == '\'' || expr[i] == '"') {
+            char q = expr[i];
+            ppbuf_putc(&pre, expr[i++]);
+            while (expr[i] != '\0' && expr[i] != q) {
+                if (expr[i] == '\\' && expr[i + 1] != '\0') ppbuf_putc(&pre, expr[i++]);
+                ppbuf_putc(&pre, expr[i++]);
+            }
+            if (expr[i] == q) ppbuf_putc(&pre, expr[i++]);
+            continue;
+        }
         if (is_id_start(expr[i])) {
             size_t s = i;
             while (is_id_char(expr[i])) i++;
@@ -750,9 +1107,9 @@ static bool pp_eval_if_expr(PpCtx *ctx, const char *expr, const char *cur_file, 
     IfEval ev;
     ev.s = exp;
     ev.pos = 0;
-    int64_t val = ie_parse_ternary(&ev);
+    IfVal val = ie_parse_expr(&ev);
     free(exp);
-    return val != 0;
+    return val.u != 0u;
 }
 
 /* ========================================================================= */

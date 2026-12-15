@@ -477,7 +477,7 @@ test-dmd: $(BIN_SAN) dmd-pir
 
 # Declarative PML compiler bootstrapper (pirboot)
 $(BOOT_BIN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
-	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) $(DBG) -Isrc -o $@ $(BOOT_SRCS)
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) $(DBG) -Isrc -o $@ $(BOOT_SRCS) $(LDFLAGS)
 
 $(BOOT_BIN_SAN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
 	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(BOOT_SRCS) $(SAN_LDFLAGS)
