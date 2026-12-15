@@ -19,7 +19,7 @@
   - `frontends/c3-pir/`: Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking directly against an unmodified upstream [`c3lang/c3c`](https://github.com/c3lang/c3c) pure-C11 compiler frontend.
   - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
   - `frontends/v-pir/`: Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking directly against unmodified upstream [`vlang/v`](https://github.com/vlang/v) compiler sources.
-  - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a zero-binary `pirboot` 3-stage self-hosting bootstrap.
+  - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a **pure-PML** (`boot/m2.pml`, zero Stage-0 compiler) self-hosting bootstrap and 0-byte fixpoint.
   - `frontends/oberon-pir/`: Project Oberon 2013 (Oberon-07) single-pass compiler (`ORS`/`ORB`/`ORG`/`ORP`) refactored from RISC-5 to emit PIR v1.0.0 HIR, with a **pure-PML** (`boot/oberon.pml`, zero Stage-0 compiler) self-hosting bootstrap and 0-byte fixpoint.
   - `frontends/dmd-pir/`: Zero-upstream-edits D2 (DMD v2.114.0) → PIR backend (`dmd-pir`) linking directly against unmodified upstream [`dlang/dmd`](https://github.com/dlang/dmd) frontend sources, with a zero-binary `pirboot` 3-stage self-hosting bootstrap and 0-byte fixpoint.
 
@@ -88,7 +88,7 @@ make test-zig
 make blaise-pir
 make test-blaise
 
-# Bootstrap MacMETH Modula-2 (zero-binary pirboot bootstrap), build m2-pir, verify fixpoint, and run tests
+# Bootstrap MacMETH Modula-2 (pure-PML pirboot bootstrap, zero Stage-0 compiler), build m2-pir, verify fixpoint, and run tests
 make m2-pir
 make test-m2
 

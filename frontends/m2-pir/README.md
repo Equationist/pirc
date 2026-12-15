@@ -2,14 +2,13 @@
 
 `m2-pir` is a refactoring of the classic ETH Zurich **MacMETH Modula-2 V3.3** single-pass compiler (*Programming in Modula-2*, 4th Edition, Niklaus Wirth / Jürg Gutknecht / Werner Heiz / Hermann Seiler, 1992) to emit **PIR v1.0.0 HIR** instead of Motorola MC68000/MC68040 native code, bootstrapped from zero prebuilt Modula-2 binaries via `pirboot`.
 
-## Zero-Binary Bootstrap Pipeline
+## Pure-PML Zero-Binary Bootstrap Pipeline
 
-Mirroring `frontends/blaise-pir`:
+Like `frontends/oberon-pir`, `m2-pir` bootstraps **directly** from its unmodified Modula-2 compiler sources using pure declarative PML ([`boot/m2.pml`](../../boot/m2.pml)):
 
-1. **Stage 0 (`boot/m2.pml` + `boot/stage0/m2_s0.mod`):** `build/pirboot` compiles `m2_s0.mod` into PIR, which `pirc` + `cc` builds into `build/boot/m2_s0`.
-2. **Stage 1 (`build/boot/m2_pir_s1`):** `m2_s0` compiles `m2-pir`'s refactored MacMETH sources (`stdlib/*.DEF/.MOD` + `src/*.DEF/.MOD`) into `build/boot/m2_pir_s1.pir`, which `pirc` verifies, compiles, and links with `runtime/m2_pir_rt.c`.
-3. **Stage 2 (`bin/m2-pir`):** Stage 1 (`m2_pir_s1`) separately compiles all 17 `.DEF` modules into `.SBM` symbol files and all 17 `.MOD` modules into verified `.pir` → `.o` object files, linking the self-hosted `bin/m2-pir`.
-4. **Fixpoint (`make fixpoint`):** Stage 2 (`bin/m2-pir`) recompiles all 17 `.DEF` and 17 `.MOD` modules and confirms a **0-byte diff** against Stage 1 across all `.SBM` and `.pir` outputs.
+1. **Stage 1 (`build/boot/m2_pir_s1`):** `build/pirboot` compiles `m2-pir`'s refactored MacMETH sources (`stdlib/{M2RT,System,Terminal,Args,FileSystem,FileUtil}.DEF/.MOD` + `src/M2*.DEF/.MOD`) directly via `boot/m2.pml` into `build/boot/m2_pir_s1.pir`, which `pirc` verifies, compiles, and links with `runtime/m2_pir_rt.c` (zero Stage-0 compiler code, zero prebuilt Modula-2 binaries).
+2. **Stage 2 (`bin/m2-pir`):** Stage 1 (`m2_pir_s1`) separately compiles all 17 `.DEF` modules into `.SBM` symbol files and all 17 `.MOD` modules into verified `.pir` → `.o` object files, linking the self-hosted `bin/m2-pir`.
+3. **Fixpoint (`make fixpoint`):** Stage 2 (`bin/m2-pir`) recompiles all 17 `.DEF` and 17 `.MOD` modules and confirms a **0-byte diff** against Stage 1 across all `.SBM` and `.pir` outputs.
 
 ## Quick Start
 

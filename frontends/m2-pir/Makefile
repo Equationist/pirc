@@ -1,9 +1,10 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: MIT
 
-# Makefile for m2-pir: Zero-binary-bootstrap MacMETH Modula-2 (PIM4) -> PIR compiler
-# Builds bin/m2-pir from source using only make, CC, ar, linker, POSIX sh,
-# $(ROOT)/build/pirc, and $(ROOT)/build/pirboot (no prebuilt Modula-2 binaries).
+# Makefile for m2-pir: Pure-PML zero-binary-bootstrap MacMETH Modula-2 (PIM4) -> PIR compiler
+# Builds bin/m2-pir directly from unmodified Modula-2 sources using only make, CC, ar,
+# linker, POSIX sh, $(ROOT)/build/pirc, and $(ROOT)/build/pirboot (zero Stage-0 compiler,
+# zero prebuilt Modula-2 binaries).
 ROOT             := $(abspath ../..)
 PIRC             ?= $(ROOT)/build/pirc
 PIRBOOT          ?= $(ROOT)/build/pirboot
@@ -42,11 +43,7 @@ PIRC_ABS         := $(abspath $(PIRC))
 PIRBOOT_ABS      := $(abspath $(PIRBOOT))
 
 BOOT_DIR         := build/boot
-STAGE0_PML       := $(ROOT)/boot/m2.pml
-STAGE0_SRC       := $(ROOT)/boot/stage0/m2_s0.mod
-STAGE0_PIR       := $(BOOT_DIR)/m2_s0.pir
-STAGE0_OBJ       := $(BOOT_DIR)/m2_s0.o
-STAGE0_BIN       := $(BOOT_DIR)/m2_s0
+BOOT_PML         := $(ROOT)/boot/m2.pml
 
 STAGE1_PIR       := $(BOOT_DIR)/m2_pir_s1.pir
 STAGE1_OBJ       := $(BOOT_DIR)/m2_pir_s1.o
@@ -79,13 +76,30 @@ COMP_MODS := \
 	src/M2DA.MOD src/M2SA.MOD src/M2TA.MOD src/M2LA.MOD \
 	src/M2RA.MOD src/M2HA.MOD src/M2EA.MOD src/M2CA.MOD src/M2Pir.MOD
 
+BOOT_SRCS := \
+	stdlib/M2RT.DEF \
+	stdlib/System.DEF stdlib/System.MOD \
+	stdlib/Terminal.DEF stdlib/Terminal.MOD \
+	stdlib/Args.DEF stdlib/Args.MOD \
+	stdlib/FileSystem.DEF stdlib/FileSystem.MOD \
+	stdlib/FileUtil.DEF stdlib/FileUtil.MOD \
+	src/M2DA.DEF src/M2DA.MOD \
+	src/M2SA.DEF src/M2SA.MOD \
+	src/M2TA.DEF src/M2TA.MOD \
+	src/M2LA.DEF src/M2LA.MOD \
+	src/M2RA.DEF src/M2RA.MOD \
+	src/M2HA.DEF src/M2HA.MOD \
+	src/M2EA.DEF src/M2EA.MOD \
+	src/M2CA.DEF src/M2CA.MOD \
+	src/M2Pir.MOD
+
 ALL_DEFS         := $(STDLIB_DEFS) $(COMP_DEFS)
 ALL_MODS         := $(STDLIB_MODS) $(COMP_MODS)
 ALL_SRCS         := $(ALL_DEFS) $(ALL_MODS)
 
 .DELETE_ON_ERROR:
 
-.PHONY: all stage0 stage1 stdlib fixpoint clean distclean
+.PHONY: all stage1 stdlib fixpoint clean distclean
 
 all: $(BIN) $(STDLIB_LIB)
 
@@ -95,25 +109,11 @@ $(ROOT)/build/pirc:
 $(ROOT)/build/pirboot:
 	$(MAKE) -C $(ROOT) build/pirboot
 
-# ---- Stage 0: PML declarative bootstrapper -> stage-0 Modula-2 compiler ----
-$(STAGE0_PIR): $(STAGE0_PML) $(STAGE0_SRC) $(PIRBOOT_ABS)
+# ---- Stage 1: Pure declarative PML (pirboot + boot/m2.pml) -> m2-pir Stage 1 ----
+$(STAGE1_PIR): $(BOOT_PML) $(BOOT_SRCS) $(PIRBOOT_ABS)
 	@mkdir -p $(BOOT_DIR)
-	@echo "[m2-pir] Stage 0: pirboot -> $(STAGE0_PIR) ($(TARGET))..."
-	$(PIRBOOT_ABS) $(STAGE0_PML) $(STAGE0_SRC) --target=$(TARGET) -o $@
-
-$(STAGE0_OBJ): $(STAGE0_PIR) $(PIRC_ABS)
-	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
-
-$(STAGE0_BIN): $(STAGE0_OBJ)
-	$(CC) $< -o $@ -lm
-
-stage0: $(STAGE0_BIN)
-
-# ---- Stage 1: Stage-0 compiler -> m2-pir Stage 1 ----
-$(STAGE1_PIR): $(STAGE0_BIN) $(ALL_SRCS)
-	@mkdir -p $(BOOT_DIR)
-	@echo "[m2-pir] Stage 1: m2_s0 -> $(STAGE1_PIR) ($(TARGET))..."
-	$(STAGE0_BIN) --target=$(TARGET) -I stdlib -I src src/M2Pir.MOD -o $@
+	@echo "[m2-pir] Stage 1: pirboot (pure PML) -> $(STAGE1_PIR) ($(TARGET))..."
+	$(PIRBOOT_ABS) $(BOOT_PML) $(BOOT_SRCS) --target=$(TARGET) -o $@
 
 $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --verify-hir $<

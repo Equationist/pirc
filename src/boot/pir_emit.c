@@ -2312,6 +2312,8 @@ static Val emit_expr(PirEmit *e, Node *n) {
             (strcmp(op, "Eq") == 0 || strcmp(op, "Ne") == 0 ||
              strcmp(op, "Lt") == 0 || strcmp(op, "Le") == 0 ||
              strcmp(op, "Gt") == 0 || strcmp(op, "Ge") == 0)) {
+            Val lc = (lv.ty->kind == TY_PTR) ? lv : emit_coerce(e, lv, e->sema->ty_ptr_void);
+            Val rc = (rv.ty->kind == TY_PTR) ? rv : emit_coerce(e, rv, e->sema->ty_ptr_void);
             const char *cop = "cmp_eq";
             if (strcmp(op, "Ne") == 0) cop = "cmp_ne";
             else if (strcmp(op, "Lt") == 0) cop = "cmp_lt_u";
@@ -2319,7 +2321,7 @@ static Val emit_expr(PirEmit *e, Node *n) {
             else if (strcmp(op, "Gt") == 0) cop = "cmp_gt_u";
             else if (strcmp(op, "Ge") == 0) cop = "cmp_ge_u";
             const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = %s.ptr %s, %s\n", r, cop, lv.reg, rv.reg);
+            sb_printf(&e->cur_body_buf, "    %s = %s.ptr %s, %s\n", r, cop, lc.reg, rc.reg);
             return (Val){ r, e->sema->ty_bool, false , 0 };
         }
 

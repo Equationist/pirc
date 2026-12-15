@@ -494,6 +494,15 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
             return true;
         }
         return false;
+    case NODE_LIT_STR:
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+            const char *s = n->kids[0]->tag;
+            if (s[0] != '\0' && s[1] == '\0') {
+                *out = (int64_t)(unsigned char)s[0];
+                return true;
+            }
+        }
+        return false;
     case NODE_IDENT:
         if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
             SymEntry *e = sema_lookup(sc, n->kids[0]->tag);

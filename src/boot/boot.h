@@ -181,6 +181,7 @@ typedef enum NodeKind {
     NODE_MODULE,        /* [0]=decls(list) */
     NODE_NAMESPACE,     /* [0]=name(str), [1]=imports(list), [2]=decls(list) */
     NODE_IMPORT_ALIAS,  /* [0]=alias(str), [1]=target(str) */
+    NODE_IMPORT_FROM,   /* [0]=target(str), [1]=name(str) */
     NODE_FUNC,          /* [0]=name, [1]=params, [2]=ret, [3]=body, [4]=cc, [5]=linkage */
     NODE_EXTERN,        /* [0]=name, [1]=link, [2]=params, [3]=ret, [4]=cc, [5]=varargs */
     NODE_PARAM,         /* [0]=name, [1]=ty, [2]=mode */
@@ -210,6 +211,7 @@ typedef enum NodeKind {
     NODE_BREAK,         /* [0]=label */
     NODE_CONTINUE,      /* [0]=label */
     NODE_DEFER,         /* [0]=stmt */
+    NODE_WITH,          /* [0]=expr, [1]=body */
     NODE_TRY,           /* [0]=body, [1]=exn_var(str), [2]=catch_body */
     NODE_THROW,         /* [0]=expr */
     NODE_TRAP,
@@ -277,6 +279,7 @@ typedef struct Type Type;
 typedef struct Node {
     NodeKind kind;
     const char *tag;        /* Interned name for NODE_SUGAR / NODE_STR / NODE_TAG */
+    const char *orig_name;  /* Original unmangled ident name (preserved for With shadowing) */
     int64_t ival;           /* Value for NODE_INT / NODE_BOOL */
     double fval;            /* Value for NODE_FLOAT */
     uint32_t line;
@@ -710,6 +713,7 @@ Node *eval_tmpl(PmlSpec *spec, const Tmpl *t,
 
 bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err);
 bool boot_resolve_namespaces(PmlSpec *spec, Node **root, FILE *err);
+bool boot_desugar_with(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err);
 bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err);
 bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err);
 bool boot_verify_no_sugar(const Node *root, FILE *err);

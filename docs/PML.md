@@ -407,8 +407,9 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | Constructor | Slots (Positional Order) | Semantics & PIR Lowering |
 | :--- | :--- | :--- |
 | `Module` | `decls` (list) | Root AST node of a compilation unit. |
-| `Namespace` | `name`, `imports` (list of `ImportAlias`), `decls` (list) | Scoped module/namespace: mangles top-level declarations as `<name>__<decl>`, rewrites intra-module references while respecting lexical scopes, resolves `alias.sym` / `Qual(alias, sym)` via `ImportAlias(alias, target)`, and flattens into the enclosing `Module`. |
+| `Namespace` | `name`, `imports` (list of `ImportAlias` / `ImportFrom`), `decls` (list) | Scoped module/namespace: merges split interface/implementation units sharing `name` (e.g. `.DEF` + `.MOD`), mangles top-level declarations (and enum items) as `<name>__<decl>`, rewrites intra-module references while respecting lexical scopes, resolves `alias.sym` / `Qual(alias, sym)` via `ImportAlias` and unqualified imports (plus enum items) via `ImportFrom`, and flattens into the enclosing `Module`. |
 | `ImportAlias` | `alias`, `target` | Maps an imported namespace alias to its canonical module name inside `Namespace`. |
+| `ImportFrom` | `target`, `name` | Imports an unqualified symbol (and its enumerators, if `name` is a `TypeEnum`) from namespace `target` into the current `Namespace`. |
 | `Func` | `name`, `params`, `ret`, `body`, `cc`, `linkage` | Defines a function (`name` may be `Str` or `Qual(owner, meth)` mangled as `owner__meth`). `cc`: `Internal`\|`C`; `linkage`: `Private`\|`Export`. Aggregate returns use hidden `%__ret` (`retbuf(@T)` for `cc "c"`, `ptr` for `cc "internal"`). Scalar params spill to entry-block `alloca`s so parameters are assignable. |
 | `Extern` | `name`, `link`, `params`, `ret`, `cc`, `varargs` | Declares an external procedure (`.proc extern @<link> (...) : <ret>, cc "c"`). `varargs`: `true`\|`false`. |
 | `Param` | `name`, `ty`, `mode` | Function parameter. `mode`: `ByVal` (default) or `ByRef` (passed as `ptr`, lvalue-bound at call sites). |
@@ -422,7 +423,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `ConstDecl` | `name`, `ty`, `val` | Compile-time constant (`Infer` infers type from `val`); folded into constant expressions (`Array` bounds, `CaseVal`/`CaseRange`, `EnumItem`) and materialized inline as PIR `const`. |
 | `Asm` | `text` (`str`) | Module-level verbatim assembly emitted as PIR `.asm "..."`. |
 
-*(Note: `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, and `ConstDecl` may also appear inside a `Block` or `BlockExpr` and are automatically hoisted to module scope.)*
+*(Note: `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, and `ConstDecl` may also appear inside a `Block` or `BlockExpr` and are automatically hoisted to module scope. Nested `Func`s that read or mutate enclosing function parameters or locals automatically synthesize a stack-allocated display frame with `Defer`-based save/restore, supporting arbitrary nesting depth and recursion.)*
 
 ### 11.2. Statements
 
@@ -441,6 +442,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `Return` | `expr` | Evaluates `expr` (or loads `result` if bare `Return(None)` inside a non-void function with a local `result` variable), runs all active `Defer`s in LIFO order, copies aggregate return to `%__ret` if needed, and emits `ret`. |
 | `Break` / `Continue` | `label` | Jumps to matching enclosing labeled loop/block (or innermost loop if `label` is `None`), unwinding all intermediate `Defer`s. |
 | `Defer` | `stmt` | Registers `stmt` for LIFO execution when leaving the enclosing block (via fallthrough, `Return`, `Break`, `Continue`, or `Throw`). |
+| `With` | `expr`, `body` | Opens a named struct/record (or pointer-to-struct) expression's fields into lexical scope for `body`, evaluating `expr`'s address once on entry and supporting nested `With` blocks. |
 | `Try` | `body`, `exn`, `catch` | Structured exception handler: user/indirect calls inside `body` emit PIR `invoke` / `invoke_indirect` unwinding to the catch landing pad, which binds `exn: Ptr(Void)` and executes `catch`. Link native binaries with `runtime/pir_rt.c`. |
 | `Throw` | `expr` | Raises an exception (coercing non-pointers via `inttoptr.ptr`). Inside an enclosing `Try`, runs defers down to the `Try` and jumps to its catch pad; otherwise runs all defers and emits PIR `resume`. |
 | `Trap` | *(none)* | Emits PIR `trap` (unconditional abort terminator). |

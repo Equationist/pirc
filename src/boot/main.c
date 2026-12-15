@@ -163,9 +163,8 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-        /* Phase 1: Pure structural rewrites (fixed point) + namespace resolution */
-        if (!boot_rewrite_structural(&spec, &ast, stderr) ||
-            !boot_resolve_namespaces(&spec, &ast, stderr)) {
+        /* Phase 1: Pure structural rewrites (fixed point) */
+        if (!boot_rewrite_structural(&spec, &ast, stderr)) {
             pml_spec_destroy(&spec);
             return 1;
         }
@@ -212,8 +211,7 @@ int main(int argc, char **argv) {
                 node_dump(unit, stdout, 0);
                 continue;
             }
-            if (!boot_rewrite_structural(&spec, &unit, stderr) ||
-                !boot_resolve_namespaces(&spec, &unit, stderr)) {
+            if (!boot_rewrite_structural(&spec, &unit, stderr)) {
                 free(all_decls);
                 pml_spec_destroy(&spec);
                 return 1;
@@ -243,14 +241,28 @@ int main(int argc, char **argv) {
         ast->kids[0] = merged_list;
     }
 
-    /* Hoist non-capturing lambdas & nested block decls before decl collection */
+    /* Resolve & merge Namespaces across all compilation units */
+    if (!boot_resolve_namespaces(&spec, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Collect top-level types/decls and desugar lexical With blocks before hoisting */
+    SemaCtx sema;
+    sema_init(&sema, &spec, ptr_bytes_for_target(target_triple));
+    if (!sema_collect_decls(&sema, ast, stderr) ||
+        !boot_desugar_with(&spec, &sema, &ast, stderr)) {
+        pml_spec_destroy(&spec);
+        return 1;
+    }
+
+    /* Hoist lambdas & nested block decls (synthesizing lexical display frames when needed) */
     if (!boot_hoist_nested(&spec, &ast, stderr)) {
         pml_spec_destroy(&spec);
         return 1;
     }
 
-    /* Collect top-level declarations for type resolution & type-aware rewrites */
-    SemaCtx sema;
+    /* Re-collect all declarations (including hoisted nested funcs, frames, and displays) */
     sema_init(&sema, &spec, ptr_bytes_for_target(target_triple));
     if (!sema_collect_decls(&sema, ast, stderr)) {
         pml_spec_destroy(&spec);

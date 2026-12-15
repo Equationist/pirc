@@ -208,11 +208,24 @@ static int64_t parse_int_literal(const char *s, size_t len) {
             return (int64_t)strtoull(hash1 + 1, NULL, (int)base);
         }
     }
-    /* Modula-2 / Intel / Oberon trailing hex suffix: 0FFH / 1Ah / 22X */
-    if (j > 1 && (buf[j - 1] == 'H' || buf[j - 1] == 'h' ||
-                  buf[j - 1] == 'X' || buf[j - 1] == 'x')) {
-        buf[j - 1] = '\0';
-        return (int64_t)strtoull(buf, NULL, 16);
+    /* Modula-2 / Intel / Oberon trailing suffixes:
+     *   H/h, X/x -> hexadecimal (0FFH, 22X)
+     *   B/b, C/c -> octal (377C, 10000B)
+     *   D/d      -> decimal long integer (2147483647D) */
+    if (j > 1) {
+        char suf = buf[j - 1];
+        if (suf == 'H' || suf == 'h' || suf == 'X' || suf == 'x') {
+            buf[j - 1] = '\0';
+            return (int64_t)strtoull(buf, NULL, 16);
+        }
+        if (suf == 'B' || suf == 'b' || suf == 'C' || suf == 'c') {
+            buf[j - 1] = '\0';
+            return (int64_t)strtoull(buf, NULL, 8);
+        }
+        if (suf == 'D' || suf == 'd') {
+            buf[j - 1] = '\0';
+            return (int64_t)strtoull(buf, NULL, 10);
+        }
     }
     return (int64_t)strtoull(buf, NULL, 10);
 }
