@@ -20,6 +20,7 @@
   - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
   - `frontends/v-pir/`: Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking directly against unmodified upstream [`vlang/v`](https://github.com/vlang/v) compiler sources.
   - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a zero-binary `pirboot` 3-stage self-hosting bootstrap.
+  - `frontends/dmd-pir/`: Zero-upstream-edits D2 (DMD v2.114.0) → PIR backend (`dmd-pir`) linking directly against unmodified upstream [`dlang/dmd`](https://github.com/dlang/dmd) frontend sources, with a zero-binary `pirboot` 3-stage self-hosting bootstrap and 0-byte fixpoint.
 
 ## Supported Targets
 
@@ -90,6 +91,10 @@ make test-blaise
 make m2-pir
 make test-m2
 
+# Bootstrap DMD v2.114.0 (zero-binary pirboot bootstrap, zero upstream edits), build dmd-pir, verify fixpoint, and run D2 tests
+make dmd-pir
+make test-dmd
+
 # Build C3 -> PIR backend (links read-only against upstream c3c) and run differential tests
 make c3-pir
 make test-c3
@@ -115,6 +120,7 @@ make test-v
 - `frontends/c3-pir/` — Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking against unmodified upstream `c3c`
 - `frontends/v-pir/` — Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking against unmodified upstream `vlang/v`
 - `frontends/m2-pir/` — MacMETH Modula-2 (PIM4) → PIR compiler (`m2-pir`), stdlib, and C99 runtime
+- `frontends/dmd-pir/` — Zero-upstream-edits DMD v2.114.0 → PIR compiler bridge (`dmd-pir`), `pirboot` Stage-0 bootstrap (`boot/d.pml`), C99/PIR runtimes, and minimal druntime shim
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
 ## Licensing

@@ -54,6 +54,10 @@ a.out
 /frontends/m2-pir/bin/
 /frontends/m2-pir/build/
 
+# Frontends: dmd-pir build outputs & fetched upstream DMD
+/frontends/dmd-pir/bin/
+/frontends/dmd-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/

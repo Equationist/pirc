@@ -1,0 +1,687 @@
+// Copyright (c) 2026 Ummon Karpe
+// SPDX-License-Identifier: MIT
+//
+// DMD Type -> PIR v1.0.0 ABI/type mapping and deterministic symbol mangling.
+module pir_types;
+
+import core.stdc.stdio;
+import core.stdc.stdlib;
+import core.stdc.string;
+
+import dmd.astenums;
+import dmd.declaration;
+import dmd.dclass;
+import dmd.dmodule;
+import dmd.dstruct;
+import dmd.dsymbol;
+import dmd.dtemplate;
+import dmd.expressionsem : toInteger;
+import dmd.func;
+import dmd.identifier;
+import dmd.mtype;
+import dmd.typesem;
+
+import pir_writer;
+
+struct TargetAbi
+{
+    const(char)* triple;
+    int ptrSize;
+    bool isDarwin;
+    bool isArm64;
+    bool isX86_64;
+    bool isRiscv64;
+
+    void initFromTriple(const(char)* t)
+    {
+        triple = t;
+        ptrSize = 8;
+        isDarwin = (strstr(t, "darwin") != null || strstr(t, "apple") != null);
+        isArm64 = (strstr(t, "aarch64") != null || strstr(t, "arm64") != null);
+        isX86_64 = (strstr(t, "x86_64") != null || strstr(t, "amd64") != null);
+        isRiscv64 = (strstr(t, "riscv64") != null);
+    }
+}
+
+Type baseTypeOf(Type t)
+{
+    if (!t)
+        return null;
+    Type bt = t.toBasetype();
+    return bt ? bt : t;
+}
+
+bool isVoidType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return true;
+    return bt.ty == TY.Tvoid || bt.ty == TY.Tnoreturn || bt.ty == TY.Terror;
+}
+
+bool isBoolType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tbool;
+}
+
+bool isFloatType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tfloat32 || bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80 ||
+           bt.ty == TY.Timaginary32 || bt.ty == TY.Timaginary64 || bt.ty == TY.Timaginary80;
+}
+
+bool isFloat32Type(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tfloat32 || bt.ty == TY.Timaginary32;
+}
+
+bool isSignedIntType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return true;
+    return bt.ty == TY.Tint8 || bt.ty == TY.Tint16 || bt.ty == TY.Tint32 || bt.ty == TY.Tint64;
+}
+
+bool isUnsignedIntType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tbool || bt.ty == TY.Tuns8 || bt.ty == TY.Tuns16 ||
+           bt.ty == TY.Tuns32 || bt.ty == TY.Tuns64 ||
+           bt.ty == TY.Tchar || bt.ty == TY.Twchar || bt.ty == TY.Tdchar;
+}
+
+bool isIntLikeType(Type t)
+{
+    return isSignedIntType(t) || isUnsignedIntType(t);
+}
+
+bool isPointerLikeType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tpointer || bt.ty == TY.Tclass || bt.ty == TY.Taarray ||
+           bt.ty == TY.Tnull || bt.ty == TY.Tfunction || bt.ty == TY.Treference;
+}
+
+bool isSliceType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tarray;
+}
+
+bool isStaticArrayType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tsarray;
+}
+
+bool isStructType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tstruct;
+}
+
+bool isClassType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tclass;
+}
+
+bool isDelegateType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Tdelegate;
+}
+
+bool isAArrayType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    return bt !is null && bt.ty == TY.Taarray;
+}
+
+bool isComplexType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tcomplex32 || bt.ty == TY.Tcomplex64 || bt.ty == TY.Tcomplex80;
+}
+
+bool isAggValueType(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return false;
+    return bt.ty == TY.Tstruct || bt.ty == TY.Tarray || bt.ty == TY.Tsarray ||
+           bt.ty == TY.Tdelegate || bt.ty == TY.Tvector || isComplexType(bt);
+}
+
+bool isVaListType(Type t)
+{
+    if (!t)
+        return false;
+    if (auto ts = t.isTypeStruct())
+    {
+        if (ts.sym && ts.sym.ident)
+        {
+            const(char)* n = ts.sym.ident.toChars();
+            if (n && (strcmp(n, "__va_list_tag") == 0 || strcmp(n, "va_list") == 0))
+                return true;
+        }
+    }
+    return false;
+}
+
+long typeSize(Type t)
+{
+    if (!t)
+        return 8;
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return 8;
+    if (bt.ty == TY.Tvoid || bt.ty == TY.Tnoreturn || bt.ty == TY.Terror)
+        return 0;
+    if (bt.ty == TY.Tarray || bt.ty == TY.Tdelegate)
+        return 16;
+    if (bt.ty == TY.Tpointer || bt.ty == TY.Tclass || bt.ty == TY.Taarray ||
+        bt.ty == TY.Tnull || bt.ty == TY.Tfunction || bt.ty == TY.Treference)
+        return 8;
+    if (bt.ty == TY.Tbool || bt.ty == TY.Tint8 || bt.ty == TY.Tuns8 || bt.ty == TY.Tchar)
+        return 1;
+    if (bt.ty == TY.Tint16 || bt.ty == TY.Tuns16 || bt.ty == TY.Twchar)
+        return 2;
+    if (bt.ty == TY.Tint32 || bt.ty == TY.Tuns32 || bt.ty == TY.Tdchar || bt.ty == TY.Tfloat32 || bt.ty == TY.Timaginary32)
+        return 4;
+    if (bt.ty == TY.Tint64 || bt.ty == TY.Tuns64 || bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80 ||
+        bt.ty == TY.Timaginary64 || bt.ty == TY.Timaginary80)
+        return 8;
+    if (bt.ty == TY.Tcomplex32)
+        return 8;
+    if (bt.ty == TY.Tcomplex64 || bt.ty == TY.Tcomplex80)
+        return 16;
+    if (auto tsa = bt.isTypeSArray())
+    {
+        long dim = tsa.dim ? cast(long)tsa.dim.toInteger() : 0;
+        long esz = typeSize(tsa.next);
+        return dim * esz;
+    }
+    if (auto ts = bt.isTypeStruct())
+    {
+        if (ts.sym)
+        {
+            if (ts.sym.structsize > 0)
+                return cast(long)ts.sym.structsize;
+            return 0;
+        }
+    }
+    ulong s = bt.size();
+    if (s == SIZE_INVALID)
+        return 8;
+    return cast(long)s;
+}
+
+int typeAlign(Type t)
+{
+    if (!t)
+        return 8;
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return 8;
+    if (bt.ty == TY.Tvoid || bt.ty == TY.Tnoreturn || bt.ty == TY.Terror)
+        return 1;
+    if (bt.ty == TY.Tarray || bt.ty == TY.Tdelegate || bt.ty == TY.Tpointer ||
+        bt.ty == TY.Tclass || bt.ty == TY.Taarray || bt.ty == TY.Tnull || bt.ty == TY.Tfunction)
+        return 8;
+    if (bt.ty == TY.Tbool || bt.ty == TY.Tint8 || bt.ty == TY.Tuns8 || bt.ty == TY.Tchar)
+        return 1;
+    if (bt.ty == TY.Tint16 || bt.ty == TY.Tuns16 || bt.ty == TY.Twchar)
+        return 2;
+    if (bt.ty == TY.Tint32 || bt.ty == TY.Tuns32 || bt.ty == TY.Tdchar || bt.ty == TY.Tfloat32 || bt.ty == TY.Timaginary32)
+        return 4;
+    if (bt.ty == TY.Tint64 || bt.ty == TY.Tuns64 || bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80 ||
+        bt.ty == TY.Timaginary64 || bt.ty == TY.Timaginary80 || bt.ty == TY.Tcomplex64 || bt.ty == TY.Tcomplex80)
+        return 8;
+    if (bt.ty == TY.Tcomplex32)
+        return 4;
+    if (auto tsa = bt.isTypeSArray())
+        return typeAlign(tsa.next);
+    if (auto ts = bt.isTypeStruct())
+    {
+        if (ts.sym)
+        {
+            uint a = ts.sym.alignsize;
+            if (a == 0 || a == 1234)
+                return 8;
+            if (a > 16)
+                a = 16;
+            return cast(int)a;
+        }
+    }
+    return 8;
+}
+
+const(char)* pirScalarType(Type t)
+{
+    if (!t)
+        return "void";
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return "void";
+    if (bt.ty == TY.Tvoid || bt.ty == TY.Tnoreturn || bt.ty == TY.Terror)
+        return "void";
+    if (isPointerLikeType(bt) || isAggValueType(bt))
+        return "ptr";
+    if (bt.ty == TY.Tbool || bt.ty == TY.Tint8 || bt.ty == TY.Tuns8 || bt.ty == TY.Tchar)
+        return "i8";
+    if (bt.ty == TY.Tint16 || bt.ty == TY.Tuns16 || bt.ty == TY.Twchar)
+        return "i16";
+    if (bt.ty == TY.Tint32 || bt.ty == TY.Tuns32 || bt.ty == TY.Tdchar)
+        return "i32";
+    if (bt.ty == TY.Tint64 || bt.ty == TY.Tuns64)
+        return "i64";
+    if (bt.ty == TY.Tfloat32 || bt.ty == TY.Timaginary32)
+        return "f32";
+    if (bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80 || bt.ty == TY.Timaginary64 || bt.ty == TY.Timaginary80)
+        return "f64";
+    return "i64";
+}
+
+int intBitWidth(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return 64;
+    if (bt.ty == TY.Tbool || bt.ty == TY.Tint8 || bt.ty == TY.Tuns8 || bt.ty == TY.Tchar)
+        return 8;
+    if (bt.ty == TY.Tint16 || bt.ty == TY.Tuns16 || bt.ty == TY.Twchar)
+        return 16;
+    if (bt.ty == TY.Tint32 || bt.ty == TY.Tuns32 || bt.ty == TY.Tdchar)
+        return 32;
+    return 64;
+}
+
+Type elemTypeOf(Type t)
+{
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return null;
+    return bt.nextOf();
+}
+
+// =========================================================================
+// Deterministic Symbol Mangling (zero pointer-address dependence!)
+// =========================================================================
+
+void appendSanitized(ref PirBuf b, const(char)* s)
+{
+    if (!s)
+        return;
+    for (size_t i = 0; s[i] != 0; i++)
+    {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_';
+        if (ok)
+            b.putChar(c);
+        else
+            b.putChar('_');
+    }
+}
+
+void appendTypeKey(ref PirBuf b, Type t)
+{
+    if (!t)
+    {
+        b.putChar('v');
+        return;
+    }
+    if (t.mod & MODFlags.shared_) b.putChar('O');
+    if (t.mod & MODFlags.const_) b.putChar('x');
+    if (t.mod & MODFlags.immutable_) b.putChar('y');
+    if (t.mod & MODFlags.wild) b.putChar('N');
+    if (auto te = t.isTypeEnum())
+    {
+        b.putChar('E');
+        if (te.sym)
+            appendDsymbolChain(b, te.sym);
+        return;
+    }
+    Type bt = baseTypeOf(t);
+    if (!bt)
+    {
+        b.putChar('v');
+        return;
+    }
+    if (bt.ty == TY.Tvoid) { b.putChar('v'); return; }
+    if (bt.ty == TY.Tnoreturn) { b.putStr("nr"); return; }
+    if (bt.ty == TY.Tbool) { b.putChar('b'); return; }
+    if (bt.ty == TY.Tint8) { b.putStr("i8"); return; }
+    if (bt.ty == TY.Tuns8) { b.putStr("u8"); return; }
+    if (bt.ty == TY.Tchar) { b.putChar('c'); return; }
+    if (bt.ty == TY.Tint16) { b.putStr("i16"); return; }
+    if (bt.ty == TY.Tuns16) { b.putStr("u16"); return; }
+    if (bt.ty == TY.Twchar) { b.putChar('w'); return; }
+    if (bt.ty == TY.Tint32) { b.putStr("i32"); return; }
+    if (bt.ty == TY.Tuns32) { b.putStr("u32"); return; }
+    if (bt.ty == TY.Tdchar) { b.putChar('d'); return; }
+    if (bt.ty == TY.Tint64) { b.putStr("i64"); return; }
+    if (bt.ty == TY.Tuns64) { b.putStr("u64"); return; }
+    if (bt.ty == TY.Tfloat32) { b.putStr("f32"); return; }
+    if (bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80) { b.putStr("f64"); return; }
+    if (bt.ty == TY.Tpointer)
+    {
+        b.putChar('P');
+        appendTypeKey(b, bt.nextOf());
+        return;
+    }
+    if (bt.ty == TY.Tarray)
+    {
+        b.putChar('A');
+        appendTypeKey(b, bt.nextOf());
+        return;
+    }
+    if (auto tsa = bt.isTypeSArray())
+    {
+        b.putChar('G');
+        long dim = tsa.dim ? cast(long)tsa.dim.toInteger() : 0;
+        b.putInt(dim);
+        b.putChar('_');
+        appendTypeKey(b, tsa.next);
+        return;
+    }
+    if (auto taa = bt.isTypeAArray())
+    {
+        b.putChar('H');
+        appendTypeKey(b, taa.index);
+        b.putChar('_');
+        appendTypeKey(b, taa.next);
+        return;
+    }
+    if (auto ts = bt.isTypeStruct())
+    {
+        b.putChar('S');
+        if (ts.sym)
+            appendDsymbolChain(b, ts.sym);
+        return;
+    }
+    if (auto tc = bt.isTypeClass())
+    {
+        b.putChar('C');
+        if (tc.sym)
+            appendDsymbolChain(b, tc.sym);
+        return;
+    }
+    if (bt.ty == TY.Tdelegate)
+    {
+        b.putStr("Dg");
+        if (auto tf = bt.nextOf() ? bt.nextOf().isTypeFunction() : null)
+        {
+            appendTypeKey(b, tf.next);
+            for (size_t i = 0; i < tf.parameterList.length; i++)
+            {
+                b.putChar('_');
+                Parameter p = tf.parameterList[i];
+                if (p && p.isReference())
+                    b.putChar('R');
+                appendTypeKey(b, p ? p.type : null);
+            }
+        }
+        return;
+    }
+    if (bt.ty == TY.Tfunction)
+    {
+        b.putStr("Fn");
+        if (auto tf = bt.isTypeFunction())
+        {
+            appendTypeKey(b, tf.next);
+            for (size_t i = 0; i < tf.parameterList.length; i++)
+            {
+                b.putChar('_');
+                Parameter p = tf.parameterList[i];
+                if (p && p.isReference())
+                    b.putChar('R');
+                appendTypeKey(b, p ? p.type : null);
+            }
+        }
+        return;
+    }
+    b.putChar('X');
+}
+
+void appendDsymbolChain(ref PirBuf b, Dsymbol sym)
+{
+    if (!sym)
+        return;
+    Dsymbol[32] chain;
+    int depth = 0;
+    Dsymbol cur = sym;
+    while (cur !is null && depth < 32)
+    {
+        chain[depth] = cur;
+        depth += 1;
+        cur = cur.toParent();
+    }
+    for (int i = depth - 1; i >= 0; i--)
+    {
+        Dsymbol s = chain[i];
+        if (i < depth - 1)
+            b.putChar('_');
+        if (auto ti = s.isTemplateInstance())
+        {
+            if (ti.name)
+                appendSanitized(b, ti.name.toChars());
+            if (ti.tiargs)
+            {
+                for (size_t ai = 0; ai < ti.tiargs.length; ai++)
+                {
+                    b.putStr("_T");
+                    auto o = (*ti.tiargs)[ai];
+                    if (auto ty = isType(o))
+                        appendTypeKey(b, ty);
+                    else if (auto ds = isDsymbol(o))
+                    {
+                        if (ds.ident)
+                            appendSanitized(b, ds.ident.toChars());
+                    }
+                    else if (auto ex = isExpression(o))
+                    {
+                        if (auto ie = ex.isIntegerExp())
+                        {
+                            long iv = cast(long)ie.toInteger();
+                            if (iv < 0)
+                            {
+                                b.putChar('N');
+                                b.putUInt(cast(ulong)(-(iv + 1)) + 1);
+                            }
+                            else
+                                b.putInt(iv);
+                        }
+                        else if (auto se = ex.isStringExp())
+                        {
+                            b.putChar('S');
+                            b.putUInt(cast(ulong)se.len);
+                            b.putChar('_');
+                            for (size_t si = 0; si < se.len; si++)
+                            {
+                                uint ch = cast(uint)se.getIndex(si);
+                                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+                                {
+                                    b.putChar(cast(char)ch);
+                                }
+                                else
+                                {
+                                    b.putChar('x');
+                                    uint hi = (ch >> 4) & 0xF;
+                                    uint lo = ch & 0xF;
+                                    b.putChar(cast(char)(hi < 10 ? ('0' + hi) : ('A' + hi - 10)));
+                                    b.putChar(cast(char)(lo < 10 ? ('0' + lo) : ('A' + lo - 10)));
+                                }
+                            }
+                        }
+                        else
+                            b.putChar('E');
+                    }
+                    else
+                        b.putChar('O');
+                }
+            }
+        }
+        else if (s.ident)
+        {
+            appendSanitized(b, s.ident.toChars());
+        }
+        else
+        {
+            b.putStr("anon");
+        }
+        // Disambiguate nested functions/locals inside overloaded functions or sibling scopes.
+        if (auto pfd = s.isFuncDeclaration())
+        {
+            if (i > 0 || (pfd.toParent() && pfd.toParent().isFuncDeclaration()))
+            {
+                b.putStr("_L");
+                b.putInt(cast(long)pfd.loc.linnum);
+                if (pfd.loc.charnum > 0)
+                {
+                    b.putChar('_');
+                    b.putInt(cast(long)pfd.loc.charnum);
+                }
+            }
+        }
+    }
+}
+
+char* dupBufStr(ref PirBuf b)
+{
+    char* p = cast(char*)malloc(b.len + 1);
+    if (b.len > 0)
+        memcpy(p, b.data, b.len);
+    p[b.len] = 0;
+    b.destroy();
+    return p;
+}
+
+bool isExternCFunc(FuncDeclaration fd)
+{
+    if (!fd)
+        return false;
+    if (fd._linkage == LINK.c)
+        return true;
+    if (fd.type)
+    {
+        if (auto tf = fd.type.isTypeFunction())
+        {
+            if (tf.linkage == LINK.c)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool isDMainFunc(FuncDeclaration fd)
+{
+    if (!fd || !fd.ident)
+        return false;
+    if (isExternCFunc(fd))
+        return false;
+    if (strcmp(fd.ident.toChars(), "main") != 0)
+        return false;
+    Dsymbol p = fd.toParent();
+    return p !is null && p.isModule() !is null;
+}
+
+char* mangleFunc(FuncDeclaration fd)
+{
+    PirBuf b;
+    if (!fd)
+    {
+        b.putStr("_D_null");
+        return dupBufStr(b);
+    }
+    if (fd.mangleOverride.length > 0)
+    {
+        b.putSlice(fd.mangleOverride);
+        return dupBufStr(b);
+    }
+    if (isExternCFunc(fd) && fd.ident && fd.toParent() &&
+        (fd.toParent().isModule() !is null || fd.toParent().isNspace() !is null))
+    {
+        b.putStr(fd.ident.toChars());
+        return dupBufStr(b);
+    }
+    if (isDMainFunc(fd))
+    {
+        b.putStr("_Dmain");
+        return dupBufStr(b);
+    }
+    b.putStr("_D_");
+    appendDsymbolChain(b, fd);
+    // Disambiguate overloads deterministically by parameter types
+    if (fd.type)
+    {
+        if (auto tf = fd.type.isTypeFunction())
+        {
+            size_t nparams = tf.parameterList.length;
+            b.putStr("__");
+            for (size_t i = 0; i < nparams; i++)
+            {
+                if (i > 0)
+                    b.putChar('_');
+                Parameter p = tf.parameterList[i];
+                if (p && p.isReference())
+                    b.putChar('R');
+                appendTypeKey(b, p ? p.type : null);
+            }
+            if (tf.parameterList.varargs == VarArg.variadic)
+                b.putStr("_V");
+            if (tf.mod != 0)
+            {
+                b.putStr("_M");
+                b.putInt(cast(long)tf.mod);
+            }
+        }
+    }
+    return dupBufStr(b);
+}
+
+char* mangleVar(VarDeclaration vd)
+{
+    PirBuf b;
+    if (!vd)
+    {
+        b.putStr("_D_vnull");
+        return dupBufStr(b);
+    }
+    if (vd.mangleOverride.length > 0)
+    {
+        b.putSlice(vd.mangleOverride);
+        return dupBufStr(b);
+    }
+    if (vd._linkage == LINK.c && vd.ident)
+    {
+        b.putStr(vd.ident.toChars());
+        return dupBufStr(b);
+    }
+    b.putStr("_D_g_");
+    appendDsymbolChain(b, vd);
+    return dupBufStr(b);
+}
+
+char* mangleClass(ClassDeclaration cd)
+{
+    PirBuf b;
+    b.putStr("_D_cls_");
+    appendDsymbolChain(b, cd);
+    return dupBufStr(b);
+}
