@@ -1680,10 +1680,10 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
         if (!run_gvn(mod, target, diag, true, o3))                    return false;
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
-        /* Small constant-trip full loop unrolling: 2 rounds at -O3 (<=16 trips, <=260 insts),
+        /* Small constant-trip full loop unrolling: 2 rounds at -O3 (<=24 trips, <=260 insts),
          * conservative 1 round at -O2 (<=8 trips, <=96 insts). */
         int max_urounds     = o3 ? 2 : 1;
-        uint32_t max_utrips = o3 ? 16u : 8u;
+        uint32_t max_utrips = o3 ? 24u : 8u;
         uint32_t max_uinsts = o3 ? 260u : 96u;
         for (int uround = 0; uround < max_urounds; ++uround) {
             bool any_unroll = false;
@@ -1725,7 +1725,27 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (!run_simplify_cfg(mod, target, diag, true))          return false;
             }
         }
+        if (o3) {
+            bool any_partial = false;
+            for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                    if (pir_opt_loop_unroll_partial(mod, &mod->funcs.data[fi], target)) {
+                        any_partial = true;
+                    }
+                }
+            }
+            if (any_partial) {
+                if (!verify_after_pass(mod, target, diag))         return false;
+                if (!run_gvn(mod, target, diag, true, true))       return false;
+                if (!run_simplify_cfg(mod, target, diag, true))    return false;
+                if (!run_gvn(mod, target, diag, true, true))       return false;
+                if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+            }
+        }
         if (!run_target(mod, target, diag, pir_opt_licm))             return false;
+        if (o3) {
+            if (!run_gvn(mod, target, diag, true, true))               return false;
+        }
         if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
             bool any_slp = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
