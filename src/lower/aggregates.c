@@ -281,7 +281,7 @@ static void lower_volatile_mem_intrinsic(PirModule *mod, const PirTargetSpec *ta
     if (inst->op == PIR_OP_MEMMOVE) {
         is_bwd   = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_GT_U, dst_pty, 0u,
                                       dst, src, ln, lc, PIR_INVALID_ID);
-        last_idx = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, idx_ty, PIR_FLAG_WRAP,
+        last_idx = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, idx_ty, 0u,
                                       n_op, pir_op_imm_i(1u, false, idx_ty), ln, lc, PIR_INVALID_ID);
     }
 
@@ -306,7 +306,7 @@ static void lower_volatile_mem_intrinsic(PirModule *mod, const PirTargetSpec *ta
     PirInstIdVec *bb = &fn->blocks.data[body_b].insts;
     PirOperand off_op = pir_op_val(iv, idx_ty);
     if (inst->op == PIR_OP_MEMMOVE) {
-        PirValueId rev = pir_lower_emit_bin(mod, fn, body_b, bb, PIR_OP_SUB, idx_ty, PIR_FLAG_WRAP,
+        PirValueId rev = pir_lower_emit_bin(mod, fn, body_b, bb, PIR_OP_SUB, idx_ty, 0u,
                                             pir_op_val(last_idx, idx_ty), pir_op_val(iv, idx_ty),
                                             ln, lc, PIR_INVALID_ID);
         PirValueId sel = pir_lower_emit_sel(mod, fn, body_b, bb, idx_ty, pir_op_val(is_bwd, t8),
@@ -328,7 +328,7 @@ static void lower_volatile_mem_intrinsic(PirModule *mod, const PirTargetSpec *ta
                                                PIR_FLAG_INBOUNDS, ln, lc);
     pir_lower_emit_store(mod, fn, bb, t8, byte_op, dp, 1u, PIR_FLAG_VOLATILE, ln, lc);
 
-    PirValueId inc = pir_lower_emit_bin(mod, fn, body_b, bb, PIR_OP_ADD, idx_ty, PIR_FLAG_WRAP,
+    PirValueId inc = pir_lower_emit_bin(mod, fn, body_b, bb, PIR_OP_ADD, idx_ty, 0u,
                                         pir_op_val(iv, idx_ty), pir_op_imm_i(1u, false, idx_ty),
                                         ln, lc, PIR_INVALID_ID);
     PirOperand inc_op = pir_op_val(inc, idx_ty);
@@ -753,7 +753,7 @@ static void flatten_on_scalar(PirScalarType sc, const PirGlobalItem *it, uint64_
     FlattenCtx *fc = (FlattenCtx *)ctx;
     if (it->kind == PIR_GITEM_ZERO) {
         emit_zero_gitem(fc->out, byte_size);
-    } else if (it->kind == PIR_GITEM_RELOC) {
+    } else if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
         PIR_VEC_PUSH(fc->out, *it);
     } else if (it->kind == PIR_GITEM_BYTES) {
         uint64_t copy_n = (it->len < byte_size) ? it->len : byte_size;
@@ -1072,11 +1072,14 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
             }
             g->has_type = false;
             g->type     = pir_type_scalar(PIR_SCALAR_VOID);
-            if (g->is_zeroinit || g->item_count == 0u) {
+            if (g->is_zeroinit || g->item_count == 0u ||
+                (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO &&
+                 (g->items[0].len == 0u || g->items[0].len == ly.size))) {
                 g->is_zeroinit = true;
                 g->is_braced   = false;
                 g->item_count  = 1u;
                 g->items       = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, 1u);
+                memset(&g->items[0], 0, sizeof(PirGlobalItem));
                 g->items[0].kind = PIR_GITEM_ZERO;
                 g->items[0].len  = ly.size > 0u ? ly.size : 1u;
             } else {
@@ -1090,6 +1093,13 @@ bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *
                 g->items = PIR_ARENA_NEW_ARRAY(&mod->arena, PirGlobalItem, flat.len);
                 memcpy(g->items, flat.data, flat.len * sizeof(PirGlobalItem));
                 PIR_VEC_FREE(&flat);
+            }
+        } else if (!g->has_type && g->linkage != PIR_LINK_EXTERN) {
+            if (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO && g->items[0].len > 0u) {
+                g->is_zeroinit = true;
+                g->is_braced   = false;
+            } else if (g->item_count > 0u && !g->is_zeroinit) {
+                g->is_braced = true;
             }
         }
     }

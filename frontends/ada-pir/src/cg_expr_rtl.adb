@@ -81,7 +81,7 @@ package body Cg_Expr_RTL is
          return;
       end if;
       Add_Global_Decl (Ctx.E, "@__ada_exc_data_error",
-        "extern @__ada_exc_data_error = global i8, align 1");
+        Format_Extern_Data ("@__ada_exc_data_error", "i8", 1, Read_Only => True));
       -- Special case: FIXED_IO.Get validates raw parsed f64 against fixed-point subtype bounds before rounding to ticks
       if Is_Fixed_Type (RT) and then (Pir_T = "f64" or else Pir_T = "f32") then
          declare
@@ -434,7 +434,7 @@ package body Cg_Expr_RTL is
                   Emit_Inst (Ctx.E, DR & " = const.i64 " & Img (NBy));
                   Loc_NB64  := To_Unbounded_String (NR);
                   Loc_DSz64 := To_Unbounded_String (DR);
-                  Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (NBy) & " x i8], align 1");
+                  Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (NBy) & ", i8), align 1");
                   Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (NBy) & ", align 1");
                   Loc_Buf := To_Unbounded_String (Buf);
                end;
@@ -686,7 +686,7 @@ package body Cg_Expr_RTL is
                   declare
                      Stk : constant String := Next_Reg (Ctx.E, "upbf");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Stk & " = alloca [" & Img (DSz) & " x i8], align " & Img (DAl));
+                     Emit_Entry_Alloca (Ctx.E, Stk & " = alloca array(" & Img (DSz) & ", i8), align " & Img (DAl));
                      Emit_Inst (Ctx.E, "memset " & Stk & ", 0, " & Img (DSz) & ", align " & Img (DAl));
                      Buf := To_Unbounded_String (Stk);
                      MaxB_R := To_Unbounded_String (Img (DSz * 8));
@@ -800,7 +800,7 @@ package body Cg_Expr_RTL is
                         DSz : constant Natural := Max_Nat (1, RTI.Byte_Size);
                         Al  : constant Natural := Max_Nat (1, RTI.Align);
                      begin
-                        Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (DSz) & " x i8], align " & Img (Al));
+                        Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (DSz) & ", i8), align " & Img (Al));
                         Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (DSz) & ", align " & Img (Al));
                         Emit_Inst (Ctx.E, Cp_Lt & " = cmp_lt_s.i64 " & To_String (SSz64) & ", " & Img (DSz));
                         Emit_Inst (Ctx.E, Cp_Sz & " = select.i64 " & Cp_Lt & ", " & To_String (SSz64) & ", " & Img (DSz));
@@ -817,7 +817,7 @@ package body Cg_Expr_RTL is
                   DSz : constant Natural := Max_Nat (1, RTI.Byte_Size);
                   Al  : constant Natural := Max_Nat (1, RTI.Align);
                begin
-                  Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (DSz) & " x i8], align " & Img (Al));
+                  Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (DSz) & ", i8), align " & Img (Al));
                   Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (DSz) & ", align " & Img (Al));
                   Emit_Inst (Ctx.E, "memcpy " & Buf & ", " & To_String (Src.Reg) & ", " & Img (Sz) & ", align 1");
                   Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (Buf);
@@ -840,7 +840,7 @@ package body Cg_Expr_RTL is
                   Src_Sz   := 8;
                   Src_Al   := 8;
                end if;
-               Emit_Entry_Alloca (Ctx.E, STmp & " = alloca [" & Img (Src_Sz) & " x i8], align " & Img (Src_Al));
+               Emit_Entry_Alloca (Ctx.E, STmp & " = alloca array(" & Img (Src_Sz) & ", i8), align " & Img (Src_Al));
                Emit_Inst (Ctx.E, "store." & To_String (Store_PT) & " " & To_String (Store_R) & ", " & STmp & ", align " & Img (Src_Al));
                if Is_Dyn_Arr_UC (RTI) then
                   declare
@@ -868,7 +868,7 @@ package body Cg_Expr_RTL is
                      Cp  : constant Natural := Min_Nat (Src_Sz, DSz);
                      Al  : constant Natural := Max_Nat (1, RTI.Align);
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (DSz) & " x i8], align " & Img (Al));
+                     Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (DSz) & ", i8), align " & Img (Al));
                      Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (DSz) & ", align 1");
                      Emit_Inst (Ctx.E, "memcpy " & Buf & ", " & STmp & ", " & Img (Cp) & ", align 1");
                      Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (Buf);
@@ -890,7 +890,7 @@ package body Cg_Expr_RTL is
                Out_R   : Unbounded_String;
             begin
                Emit_UC_Val_Bytes (Src, STI, SSz64);
-               Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (RSz) & " x i8], align " & Img (Al));
+               Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (RSz) & ", i8), align " & Img (Al));
                Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (RSz) & ", align " & Img (Al));
                Emit_Inst (Ctx.E, Cp_Lt & " = cmp_lt_s.i64 " & To_String (SSz64) & ", " & Img (RSz));
                Emit_Inst (Ctx.E, Cp_Sz & " = select.i64 " & Cp_Lt & ", " & To_String (SSz64) & ", " & Img (RSz));
@@ -1002,7 +1002,7 @@ package body Cg_Expr_RTL is
                            Sz  : constant Natural := Max_Nat (Eff_STI.Byte_Size, RTI.Byte_Size);
                            Al  : constant Natural := Max_Nat (Eff_STI.Align, RTI.Align);
                         begin
-                           Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (Max_Nat (1, Sz)) & " x i8], align " & Img (Max_Nat (1, Al)));
+                           Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (Max_Nat (1, Sz)) & ", i8), align " & Img (Max_Nat (1, Al)));
                            Emit_Inst (Ctx.E, "memset " & Buf & ", 0, " & Img (Max_Nat (1, Sz)) & ", align 1");
                            Emit_Inst (Ctx.E, "store." & To_String (Eff_Src.Pir_Type) & " " & To_String (Eff_Src.Reg) & ", " & Buf & ", align " & Img (Max_Nat (1,
                               Eff_STI.Align)));
@@ -1523,7 +1523,7 @@ package body Cg_Expr_RTL is
       function Emit_Bio_Pack_Dim_Lens (Arr_V : Expr_Val) return String is
          LensP : constant String := Next_Reg (Ctx.E, "blns");
       begin
-         Emit_Entry_Alloca (Ctx.E, LensP & " = alloca [" & Img (Arr_NDims) & " x i64], align 8");
+         Emit_Entry_Alloca (Ctx.E, LensP & " = alloca array(" & Img (Arr_NDims) & ", i64), align 8");
          for D_I in 1 .. Arr_NDims loop
             declare
                F_D, L_D : Unbounded_String;
@@ -1623,7 +1623,7 @@ package body Cg_Expr_RTL is
       if Name = "CREATE" or else Name = "OPEN" then
          if Is_Dir and then (Is_Uncon_Arr or else Dir_Unbounded) then
             -- LRM 14.2.4 / AI-00037: Direct_IO with unconstrained array or unbounded dynamic record is unsupported
-            Add_Global_Decl (Ctx.E, "@__ada_exc_use_error", "extern @__ada_exc_use_error = global i8, align 1");
+            Add_Global_Decl (Ctx.E, "@__ada_exc_use_error", Format_Extern_Data ("@__ada_exc_use_error", "i8", 1, Read_Only => True));
             Emit_Always_Raise (Ctx, "@__ada_exc_use_error");
          else
             declare
@@ -1723,7 +1723,7 @@ package body Cg_Expr_RTL is
                   declare
                      Tmp : constant String := Next_Reg (Ctx.E, "biorc");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca [" & Img (Elem_Sz) & " x i8], align " & Img (Max_Nat (1, BTI.Align)));
+                     Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca array(" & Img (Elem_Sz) & ", i8), align " & Img (Max_Nat (1, BTI.Align)));
                      Read_Ptr := To_Unbounded_String (Tmp);
                      Need_Comp_Tmp := True;
                   end;
@@ -1789,7 +1789,7 @@ package body Cg_Expr_RTL is
                -- P3-6.12 & P5-R9: Bio_Elem_T discriminant violation raises DATA_ERROR (LRM 14.2.2(6), 14.2.4(7));
                -- Item's own subtype (and any view conversion target) raises CONSTRAINT_ERROR!
                Add_Global_Decl (Ctx.E, "@__ada_exc_data_error",
-                 "extern @__ada_exc_data_error = global i8, align 1");
+                 Format_Extern_Data ("@__ada_exc_data_error", "i8", 1, Read_Only => True));
                Emit_Discriminant_Check (Ctx, To_String (Read_Ptr), Bio_Elem_T, Is_Access => False,
                  Tag => "@__ada_exc_data_error");
                if Has_Rep_Conv then
@@ -1799,7 +1799,7 @@ package body Cg_Expr_RTL is
                      IT_Sz  : constant Natural := Max_Nat (1, IT_TI.Byte_Size);
                      Conv_T : constant String := Next_Reg (Ctx.E, "biorv");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Conv_T & " = alloca [" & Img (IT_Sz) & " x i8], align " & Img (Max_Nat (1, IT_TI.Align)));
+                     Emit_Entry_Alloca (Ctx.E, Conv_T & " = alloca array(" & Img (IT_Sz) & ", i8), align " & Img (Max_Nat (1, IT_TI.Align)));
                      Cg_Expr_Composite.Emit_Record_Rep_Copy_Into (Ctx, Conv_T, ItLV.Ada_Type, To_String (Read_Ptr), Bio_Elem_T);
                      Emit_Discriminant_Check (Ctx, Conv_T, ItLV.Ada_Type, Is_Access => False);
                      Emit_Inst (Ctx.E, "memcpy " & To_String (ItLV.Reg) & ", " & Conv_T & ", " & Img (IT_Sz) & ", align 1");

@@ -564,7 +564,7 @@ END EReg;
 
 PROCEDURE ELbl(l: INTEGER);
 BEGIN
-  EStr(".L"); EInt(LONGINT(l));
+  ECh('L'); EInt(LONGINT(l));
 END ELbl;
 
 PROCEDURE ELn;
@@ -609,7 +609,7 @@ PROCEDURE EnsureOpen;
 BEGIN
   IF gBlockTerm # 0 THEN
     dl := NewLbl();
-    BufStr(gFuncBuf, ".L"); BufInt(gFuncBuf, LONGINT(dl)); BufStr(gFuncBuf, ":\n");
+    BufStr(gFuncBuf, "L"); BufInt(gFuncBuf, LONGINT(dl)); BufStr(gFuncBuf, ":\n");
     gBlockTerm := 0;
   END;
 END EnsureOpen;
@@ -617,9 +617,9 @@ END EnsureOpen;
 PROCEDURE EmitLblDef(l: INTEGER);
 BEGIN
   IF gBlockTerm = 0 THEN
-    BufStr(gFuncBuf, "    jmp .L"); BufInt(gFuncBuf, LONGINT(l)); BufCh(gFuncBuf, CHAR(10));
+    BufStr(gFuncBuf, "    jmp L"); BufInt(gFuncBuf, LONGINT(l)); BufCh(gFuncBuf, CHAR(10));
   END;
-  BufStr(gFuncBuf, ".L"); BufInt(gFuncBuf, LONGINT(l)); BufStr(gFuncBuf, ":\n");
+  BufStr(gFuncBuf, "L"); BufInt(gFuncBuf, LONGINT(l)); BufStr(gFuncBuf, ":\n");
   gBlockTerm := 0;
 END EmitLblDef;
 
@@ -1166,8 +1166,8 @@ PROCEDURE InternString(strOff, strLen: INTEGER): INTEGER;
 BEGIN
   id := gNextStr;
   gNextStr := gNextStr + 1;
-  BufStr(gDataBuf, "@__str_"); BufInt(gDataBuf, LONGINT(id));
-  BufStr(gDataBuf, " = data align 1 { \"");
+  BufStr(gDataBuf, ".rodata @__str_"); BufInt(gDataBuf, LONGINT(id));
+  BufStr(gDataBuf, ", align 1\n    .bytes \"");
   FOR i := 0 TO strLen - 1 DO
     ch := INTEGER(gStrPool[strOff + i]);
     IF ch = 34 THEN BufStr(gDataBuf, "\\\"")
@@ -1178,7 +1178,7 @@ BEGIN
       BufStr(gDataBuf, @hex[0]);
     END;
   END;
-  BufStr(gDataBuf, "\", 0 }\n");
+  BufStr(gDataBuf, "\", 0\n.enddata\n");
   RETURN id;
 END InternString;
 
@@ -1250,15 +1250,15 @@ BEGIN
   c_snprintf(@buf[0], 256, "M2__%s__%s", @gStrPool[gMods[mIdx].nameOff], @gStrPool[gSyms[symIdx].nameOff]);
   keyOff := PoolAddS(@buf[0]);
   IF HasExtKey(keyOff) THEN RETURN END;
-  BufStr(gDeclBuf, "extern func @M2__");
+  BufStr(gDeclBuf, ".proc extern @M2__");
   BufPool(gDeclBuf, gMods[mIdx].nameOff);
   BufStr(gDeclBuf, "__");
   BufPool(gDeclBuf, gSyms[symIdx].nameOff);
-  BufCh(gDeclBuf, '(');
+  BufStr(gDeclBuf, " (");
   FormatParamTypes(gDeclBuf, gSyms[symIdx].parStart, gSyms[symIdx].parCount, 1, 0);
-  BufStr(gDeclBuf, ") -> ");
+  BufStr(gDeclBuf, ") : ");
   BufStr(gDeclBuf, PirTyStr(gSyms[symIdx].ty));
-  BufStr(gDeclBuf, " cc \"c\"\n");
+  BufStr(gDeclBuf, ", cc \"c\"\n");
 END EnsureExternProc;
 
 PROCEDURE EnsureRtExtern(name, sig: PCHAR);
@@ -1266,7 +1266,7 @@ PROCEDURE EnsureRtExtern(name, sig: PCHAR);
 BEGIN
   keyOff := PoolAddS(name);
   IF HasExtKey(keyOff) THEN RETURN END;
-  BufStr(gDeclBuf, "extern func @");
+  BufStr(gDeclBuf, ".proc extern @");
   BufStr(gDeclBuf, name);
   BufStr(gDeclBuf, sig);
   BufCh(gDeclBuf, CHAR(10));
@@ -1279,9 +1279,9 @@ BEGIN
   BufInit(tmp, 128);
   BufCh(tmp, '(');
   FormatParamTypes(tmp, parStart, parCount, 0, 0);
-  BufStr(tmp, ") -> ");
+  BufStr(tmp, ") : ");
   BufStr(tmp, PirTyStr(retTy));
-  BufStr(tmp, " cc \"c\"");
+  BufStr(tmp, ", cc \"c\"");
   BufCh(tmp, CHAR(0));
   sOff := PoolAddS(tmp.data);
   FOR i := 0 TO gSigCount - 1 DO
@@ -1292,8 +1292,8 @@ BEGIN
     gSigStrs[gSigCount] := sOff;
     gSigCount := gSigCount + 1;
   END;
-  BufStr(gDeclBuf, "sig @__sig_"); BufInt(gDeclBuf, LONGINT(i));
-  BufStr(gDeclBuf, " = "); BufPool(gDeclBuf, sOff); BufCh(gDeclBuf, CHAR(10));
+  BufStr(gDeclBuf, ".sig @__sig_"); BufInt(gDeclBuf, LONGINT(i));
+  BufCh(gDeclBuf, ' '); BufPool(gDeclBuf, sOff); BufCh(gDeclBuf, CHAR(10));
   RETURN i;
 END InternSig;
 
@@ -1452,7 +1452,7 @@ BEGIN
   EnsureOpen();
   IF calleeLev = gCurLev THEN
     r := NewReg();
-    EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, 0 [wrap]\n");
+    EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, 0\n");
     RETURN r;
   END;
   steps := gCurLev - calleeLev;
@@ -1650,7 +1650,7 @@ BEGIN
     IF gSyms[symIdx].offset # 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr "); EReg(base);
-      EStr(", "); EInt(LONGINT(gSyms[symIdx].offset)); EStr(" [wrap]\n");
+      EStr(", "); EInt(LONGINT(gSyms[symIdx].offset)); ELn();
       base := r;
     END;
     outVal.ptrReg := base;
@@ -1661,7 +1661,7 @@ BEGIN
   IF gSyms[symIdx].lev = gCurLev THEN
     base := NewReg();
     EStr("    "); EReg(base); EStr(" = ptr_add.iptr %fp, ");
-    EInt(LONGINT(gSyms[symIdx].offset)); EStr(" [wrap]\n");
+    EInt(LONGINT(gSyms[symIdx].offset)); ELn();
   ELSE
     base := NewReg();
     EStr("    "); EReg(base); EStr(" = load.ptr %fp, align "); EInt(LONGINT(gPtrSize)); ELn();
@@ -1676,7 +1676,7 @@ BEGIN
     IF gSyms[symIdx].offset # 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr "); EReg(base);
-      EStr(", "); EInt(LONGINT(gSyms[symIdx].offset)); EStr(" [wrap]\n");
+      EStr(", "); EInt(LONGINT(gSyms[symIdx].offset)); ELn();
       base := r;
     END;
   END;
@@ -1728,7 +1728,7 @@ BEGIN
       IF copyLen < sz THEN
         zp := NewReg();
         EStr("    "); EReg(zp); EStr(" = ptr_add.iptr "); EReg(dst.ptrReg);
-        EStr(", "); EInt(LONGINT(copyLen)); EStr(" [wrap]\n");
+        EStr(", "); EInt(LONGINT(copyLen)); ELn();
         EStr("    store.i8 0, "); EReg(zp); EStr(", align 1\n");
       END;
     ELSIF sz > 0 THEN
@@ -1756,7 +1756,7 @@ BEGIN
   EnsureOpen();
   hp := NewReg();
   EStr("    "); EReg(hp); EStr(" = ptr_add.iptr "); EReg(v.slotReg);
-  EStr(", "); EInt(LONGINT(gPtrSize)); EStr(" [wrap]\n");
+  EStr(", "); EInt(LONGINT(gPtrSize)); ELn();
   hr := NewReg();
   EStr("    "); EReg(hr); EStr(" = load.i32 "); EReg(hp); EStr(", align 4\n");
   RETURN hr;
@@ -1836,7 +1836,7 @@ BEGIN
               slot := AllocFrame(gTypes[BaseTy(ap.ty)].size, gTypes[BaseTy(ap.ty)].align);
               EnsureOpen();
               sp := NewReg();
-              EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+              EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
               ClearVal(tmp); tmp.kind := VK_VAR; tmp.ty := ap.ty; tmp.ptrReg := sp;
               EmitAssign(tmp, ap);
               ptrR := sp;
@@ -1857,7 +1857,7 @@ BEGIN
             slot := AllocFrame(gTypes[BaseTy(pty)].size, gTypes[BaseTy(pty)].align);
             EnsureOpen();
             sp := NewReg();
-            EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+            EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
             ClearVal(tmp); tmp.kind := VK_VAR; tmp.ty := pty; tmp.ptrReg := sp;
             EmitAssign(tmp, ap);
             argRegs[nArgs] := sp; nArgs := nArgs + 1;
@@ -1934,7 +1934,7 @@ BEGIN
   ClearVal(res);
   IF (stdId = STD_HALT) AND (gLex.tok # TK_LPAREN) THEN
     EnsureOpen();
-    EnsureRtExtern("M2__M2RT__Halt", "(%code: i16) -> void cc \"c\"");
+    EnsureRtExtern("M2__M2RT__Halt", " (%code: i16) : void, cc \"c\"");
     EStr("    call @M2__M2RT__Halt(0)\n    unreachable\n");
     gBlockTerm := 1;
     res.ty := tyVoid;
@@ -1956,7 +1956,7 @@ BEGIN
   CASE stdId OF
     STD_HALT:
       EnsureOpen();
-      EnsureRtExtern("M2__M2RT__Halt", "(%code: i16) -> void cc \"c\"");
+      EnsureRtExtern("M2__M2RT__Halt", " (%code: i16) : void, cc \"c\"");
       EStr("    call @M2__M2RT__Halt(0)\n    unreachable\n");
       gBlockTerm := 1;
       res.ty := tyVoid
@@ -1997,7 +1997,7 @@ BEGIN
         c1 := NewReg(); EStr("    "); EReg(c1); EStr(" = cmp_ge_u.i8 "); EReg(r); EStr(", 97\n");
         c2 := NewReg(); EStr("    "); EReg(c2); EStr(" = cmp_le_u.i8 "); EReg(r); EStr(", 122\n");
         ir := NewReg(); EStr("    "); EReg(ir); EStr(" = and.i8 "); EReg(c1); EStr(", "); EReg(c2); ELn();
-        up := NewReg(); EStr("    "); EReg(up); EStr(" = sub.i8 "); EReg(r); EStr(", 32 [wrap]\n");
+        up := NewReg(); EStr("    "); EReg(up); EStr(" = sub.i8 "); EReg(r); EStr(", 32\n");
         r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = select.i8 "); EReg(ir); EStr(", "); EReg(up); EStr(", "); EReg(r); ELn();
         res.kind := VK_REG; res.ty := tyChar; res.reg := r2;
       END
@@ -2035,7 +2035,7 @@ BEGIN
       IF has2 # 0 THEN
         EnsureOpen();
         r := EmitCast(EmitLoad(a), a.ty, tyLongInt);
-        r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = shl.i32 "); EReg(r); EStr(", 16 [mask]\n");
+        r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = shl.i32 "); EReg(r); EStr(", 16\n");
         r := EmitLoad(b);
         r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = zext.i32 "); EReg(r); ELn();
         cur := NewReg(); EStr("    "); EReg(cur); EStr(" = or.i32 "); EReg(r2); EStr(", "); EReg(r3); ELn();
@@ -2096,13 +2096,13 @@ BEGIN
   | STD_TRUNC:
       EnsureOpen();
       r := EmitLoad(a);
-      r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = fptosi.i16 "); EReg(r); EStr(" [sat]\n");
+      r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = fptosi.i16 "); EReg(r); ELn();
       res.kind := VK_REG; res.ty := tyInt; res.reg := r2
 
   | STD_TRUNCD:
       EnsureOpen();
       r := EmitLoad(a);
-      r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = fptosi.i32 "); EReg(r); EStr(" [sat]\n");
+      r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = fptosi.i32 "); EReg(r); ELn();
       res.kind := VK_REG; res.ty := tyLongInt; res.reg := r2
 
   | STD_SQRT:
@@ -2117,7 +2117,7 @@ BEGIN
       bt := BaseTy(a.ty);
       r := EmitLoad(a);
       r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = floor."); EStr(PirTyStr(bt)); ECh(' '); EReg(r); ELn();
-      r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = fptosi.i32 "); EReg(r2); EStr(" [sat]\n");
+      r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = fptosi.i32 "); EReg(r2); ELn();
       res.kind := VK_REG; res.ty := tyLongInt; res.reg := r3
 
   | STD_ROUND:
@@ -2125,7 +2125,7 @@ BEGIN
       bt := BaseTy(a.ty);
       r := EmitLoad(a);
       r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = round."); EStr(PirTyStr(bt)); ECh(' '); EReg(r); ELn();
-      r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = fptosi.i32 "); EReg(r2); EStr(" [sat]\n");
+      r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = fptosi.i32 "); EReg(r2); ELn();
       res.kind := VK_REG; res.ty := tyLongInt; res.reg := r3
 
   | STD_HIGH:
@@ -2187,9 +2187,9 @@ BEGIN
         ELSE r2 := NewReg(); EStr("    "); EReg(r2); EStr(" = const.iptr 1\n"); END;
         nxt := NewReg();
         IF stdId = STD_INC THEN
-          EStr("    "); EReg(nxt); EStr(" = add.iptr "); EReg(r); EStr(", "); EReg(r2); EStr(" [wrap]\n");
+          EStr("    "); EReg(nxt); EStr(" = add.iptr "); EReg(r); EStr(", "); EReg(r2); ELn();
         ELSE
-          EStr("    "); EReg(nxt); EStr(" = sub.iptr "); EReg(r); EStr(", "); EReg(r2); EStr(" [wrap]\n");
+          EStr("    "); EReg(nxt); EStr(" = sub.iptr "); EReg(r); EStr(", "); EReg(r2); ELn();
         END;
         r3 := NewReg(); EStr("    "); EReg(r3); EStr(" = inttoptr.ptr "); EReg(nxt); ELn();
         EStr("    store.ptr "); EReg(r3); EStr(", "); EReg(dp); EStr(", align "); EInt(LONGINT(gPtrSize)); ELn();
@@ -2204,9 +2204,9 @@ BEGIN
         END;
         nxt := NewReg();
         IF stdId = STD_INC THEN
-          EStr("    "); EReg(nxt); EStr(" = add."); EStr(tyS); ECh(' '); EReg(cur); EStr(", "); EReg(r2); EStr(" [wrap]\n");
+          EStr("    "); EReg(nxt); EStr(" = add."); EStr(tyS); ECh(' '); EReg(cur); EStr(", "); EReg(r2); ELn();
         ELSE
-          EStr("    "); EReg(nxt); EStr(" = sub."); EStr(tyS); ECh(' '); EReg(cur); EStr(", "); EReg(r2); EStr(" [wrap]\n");
+          EStr("    "); EReg(nxt); EStr(" = sub."); EStr(tyS); ECh(' '); EReg(cur); EStr(", "); EReg(r2); ELn();
         END;
         EStr("    store."); EStr(tyS); ECh(' '); EReg(nxt); EStr(", "); EReg(dp); EStr(", align "); EInt(LONGINT(al)); ELn();
       END;
@@ -2217,7 +2217,7 @@ BEGIN
       dp := a.ptrReg;
       cur := NewReg(); EStr("    "); EReg(cur); EStr(" = load.i16 "); EReg(dp); EStr(", align 2\n");
       sh := EmitCast(EmitLoad(b), b.ty, tyInt);
-      r := NewReg(); EStr("    "); EReg(r); EStr(" = shl.i16 1, "); EReg(sh); EStr(" [mask]\n");
+      r := NewReg(); EStr("    "); EReg(r); EStr(" = shl.i16 1, "); EReg(sh); ELn();
       nxt := NewReg();
       IF stdId = STD_INCL THEN
         EStr("    "); EReg(nxt); EStr(" = or.i16 "); EReg(cur); EStr(", "); EReg(r); ELn();
@@ -2242,11 +2242,11 @@ BEGIN
         c2 := NewReg(); EStr("    "); EReg(c2); EStr(" = neg."); EStr(tyS); ECh(' '); EReg(r2); ELn();
         ir := NewReg(); up := NewReg();
         IF stdId = STD_ASH THEN
-          EStr("    "); EReg(ir); EStr(" = shl."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(r2); EStr(" [mask]\n");
-          EStr("    "); EReg(up); EStr(" = sar."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(c2); EStr(" [mask]\n");
+          EStr("    "); EReg(ir); EStr(" = shl."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(r2); ELn();
+          EStr("    "); EReg(up); EStr(" = sar."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(c2); ELn();
         ELSIF stdId = STD_LSH THEN
-          EStr("    "); EReg(ir); EStr(" = shl."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(r2); EStr(" [mask]\n");
-          EStr("    "); EReg(up); EStr(" = shr."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(c2); EStr(" [mask]\n");
+          EStr("    "); EReg(ir); EStr(" = shl."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(r2); ELn();
+          EStr("    "); EReg(up); EStr(" = shr."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(c2); ELn();
         ELSE
           EStr("    "); EReg(ir); EStr(" = rotl."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(r2); ELn();
           EStr("    "); EReg(up); EStr(" = rotr."); EStr(tyS); ECh(' '); EReg(r); EStr(", "); EReg(c2); ELn();
@@ -2279,13 +2279,13 @@ BEGIN
     (* Field via enclosing WITH *)
     EnsureOpen();
     p := NewReg();
-    EStr("    "); EReg(p); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(withSlot)); EStr(" [wrap]\n");
+    EStr("    "); EReg(p); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(withSlot)); ELn();
     p2 := NewReg();
     EStr("    "); EReg(p2); EStr(" = load.ptr "); EReg(p); EStr(", align "); EInt(LONGINT(gPtrSize)); ELn();
     IF gFields[fldIdx].offset # 0 THEN
       p := NewReg();
       EStr("    "); EReg(p); EStr(" = ptr_add.iptr "); EReg(p2); EStr(", ");
-      EInt(LONGINT(gFields[fldIdx].offset)); EStr(" [wrap]\n");
+      EInt(LONGINT(gFields[fldIdx].offset)); ELn();
       p2 := p;
     END;
     ClearVal(v);
@@ -2345,7 +2345,7 @@ BEGIN
         EnsureOpen();
         p := NewReg();
         EStr("    "); EReg(p); EStr(" = ptr_add.iptr "); EReg(v.ptrReg);
-        EStr(", "); EInt(LONGINT(gFields[fldIdx].offset)); EStr(" [wrap]\n");
+        EStr(", "); EInt(LONGINT(gFields[fldIdx].offset)); ELn();
         v.ptrReg := p;
       END;
       v.ty := gFields[fldIdx].ty;
@@ -2366,19 +2366,19 @@ BEGIN
         IF lo # 0 THEN
           adjR := NewReg();
           EStr("    "); EReg(adjR); EStr(" = sub.iptr "); EReg(idxR);
-          EStr(", "); EInt(LONGINT(lo)); EStr(" [wrap]\n");
+          EStr(", "); EInt(LONGINT(lo)); ELn();
           idxR := adjR;
         END;
         IF elSz # 1 THEN
           byteOff := NewReg();
           EStr("    "); EReg(byteOff); EStr(" = mul.iptr "); EReg(idxR);
-          EStr(", "); EInt(LONGINT(elSz)); EStr(" [wrap]\n");
+          EStr(", "); EInt(LONGINT(elSz)); ELn();
         ELSE
           byteOff := idxR;
         END;
         p := NewReg();
         EStr("    "); EReg(p); EStr(" = ptr_add.iptr "); EReg(v.ptrReg);
-        EStr(", "); EReg(byteOff); EStr(" [wrap]\n");
+        EStr(", "); EReg(byteOff); ELn();
         v.ptrReg := p;
         v.ty := gTypes[bt].baseTy;
         v.isDynArr := 0;
@@ -2425,11 +2425,11 @@ BEGIN
           r1 := EmitLoadI32(e1);
           r2 := EmitLoadI32(e2);
           ok := NewReg(); EStr("    "); EReg(ok); EStr(" = cmp_le_s.i32 "); EReg(r1); EStr(", "); EReg(r2); ELn();
-          diff := NewReg(); EStr("    "); EReg(diff); EStr(" = sub.i32 "); EReg(r2); EStr(", "); EReg(r1); EStr(" [wrap]\n");
-          cnt := NewReg(); EStr("    "); EReg(cnt); EStr(" = add.i32 "); EReg(diff); EStr(", 1 [wrap]\n");
-          m1 := NewReg(); EStr("    "); EReg(m1); EStr(" = shl.i32 1, "); EReg(cnt); EStr(" [mask]\n");
-          m2 := NewReg(); EStr("    "); EReg(m2); EStr(" = sub.i32 "); EReg(m1); EStr(", 1 [wrap]\n");
-          sh := NewReg(); EStr("    "); EReg(sh); EStr(" = shl.i32 "); EReg(m2); EStr(", "); EReg(r1); EStr(" [mask]\n");
+          diff := NewReg(); EStr("    "); EReg(diff); EStr(" = sub.i32 "); EReg(r2); EStr(", "); EReg(r1); ELn();
+          cnt := NewReg(); EStr("    "); EReg(cnt); EStr(" = add.i32 "); EReg(diff); EStr(", 1\n");
+          m1 := NewReg(); EStr("    "); EReg(m1); EStr(" = shl.i32 1, "); EReg(cnt); ELn();
+          m2 := NewReg(); EStr("    "); EReg(m2); EStr(" = sub.i32 "); EReg(m1); EStr(", 1\n");
+          sh := NewReg(); EStr("    "); EReg(sh); EStr(" = shl.i32 "); EReg(m2); EStr(", "); EReg(r1); ELn();
           m1 := NewReg(); EStr("    "); EReg(m1); EStr(" = select.i32 "); EReg(ok); EStr(", "); EReg(sh); EStr(", 0\n");
           nr := NewReg(); EStr("    "); EReg(nr); EStr(" = trunc.i16 "); EReg(m1); ELn();
           IF hasDyn = 0 THEN accReg := nr; hasDyn := 1
@@ -2444,7 +2444,7 @@ BEGIN
         ELSE
           EnsureOpen();
           r1 := EmitCast(EmitLoad(e1), e1.ty, tyInt);
-          nr := NewReg(); EStr("    "); EReg(nr); EStr(" = shl.i16 1, "); EReg(r1); EStr(" [mask]\n");
+          nr := NewReg(); EStr("    "); EReg(nr); EStr(" = shl.i16 1, "); EReg(r1); ELn();
           IF hasDyn = 0 THEN accReg := nr; hasDyn := 1
           ELSE
             m2 := NewReg(); EStr("    "); EReg(m2); EStr(" = or.i16 "); EReg(accReg); EStr(", "); EReg(nr); ELn();
@@ -2592,8 +2592,8 @@ BEGIN
     xi := EmitLoadIptr(a);
     yi := EmitLoadIptr(b);
     ri := NewReg();
-    IF op = TK_PLUS THEN EStr("    "); EReg(ri); EStr(" = add.iptr "); EReg(xi); EStr(", "); EReg(yi); EStr(" [wrap]\n");
-    ELSE EStr("    "); EReg(ri); EStr(" = sub.iptr "); EReg(xi); EStr(", "); EReg(yi); EStr(" [wrap]\n"); END;
+    IF op = TK_PLUS THEN EStr("    "); EReg(ri); EStr(" = add.iptr "); EReg(xi); EStr(", "); EReg(yi); ELn();
+    ELSE EStr("    "); EReg(ri); EStr(" = sub.iptr "); EReg(xi); EStr(", "); EReg(yi); ELn(); END;
     r := NewReg(); EStr("    "); EReg(r); EStr(" = inttoptr.ptr "); EReg(ri); ELn();
     a.kind := VK_REG; a.ty := tyAddr; a.reg := r;
     RETURN;
@@ -2633,20 +2633,20 @@ BEGIN
       r := NewReg();
       IF op = TK_DIV THEN EStr("    "); EReg(r); EStr(" = div_u.");
       ELSE EStr("    "); EReg(r); EStr(" = rem_u."); END;
-      EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); EStr(" [trap]\n");
+      EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); ELn();
     ELSE
-      q := NewReg(); EStr("    "); EReg(q); EStr(" = div_s."); EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); EStr(" [trap]\n");
-      rem := NewReg(); EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); EStr(" [trap]\n");
+      q := NewReg(); EStr("    "); EReg(q); EStr(" = div_s."); EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); ELn();
+      rem := NewReg(); EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); ELn();
       rnz := NewReg(); EStr("    "); EReg(rnz); EStr(" = cmp_ne."); EStr(tyS); ECh(' '); EReg(rem); EStr(", 0\n");
       xb := NewReg(); EStr("    "); EReg(xb); EStr(" = xor."); EStr(tyS); ECh(' '); EReg(rem); EStr(", "); EReg(ry); ELn();
       neg := NewReg(); EStr("    "); EReg(neg); EStr(" = cmp_lt_s."); EStr(tyS); ECh(' '); EReg(xb); EStr(", 0\n");
       adj := NewReg(); EStr("    "); EReg(adj); EStr(" = and.i8 "); EReg(rnz); EStr(", "); EReg(neg); ELn();
       adjv := NewReg(); r := NewReg();
       IF op = TK_DIV THEN
-        EStr("    "); EReg(adjv); EStr(" = sub."); EStr(tyS); ECh(' '); EReg(q); EStr(", 1 [wrap]\n");
+        EStr("    "); EReg(adjv); EStr(" = sub."); EStr(tyS); ECh(' '); EReg(q); EStr(", 1\n");
         EStr("    "); EReg(r); EStr(" = select."); EStr(tyS); ECh(' '); EReg(adj); EStr(", "); EReg(adjv); EStr(", "); EReg(q); ELn();
       ELSE
-        EStr("    "); EReg(adjv); EStr(" = add."); EStr(tyS); ECh(' '); EReg(rem); EStr(", "); EReg(ry); EStr(" [wrap]\n");
+        EStr("    "); EReg(adjv); EStr(" = add."); EStr(tyS); ECh(' '); EReg(rem); EStr(", "); EReg(ry); ELn();
         EStr("    "); EReg(r); EStr(" = select."); EStr(tyS); ECh(' '); EReg(adj); EStr(", "); EReg(adjv); EStr(", "); EReg(rem); ELn();
       END;
     END;
@@ -2657,7 +2657,7 @@ BEGIN
   IF op = TK_PLUS THEN EStr("    "); EReg(r); EStr(" = add.");
   ELSIF op = TK_MINUS THEN EStr("    "); EReg(r); EStr(" = sub.");
   ELSE EStr("    "); EReg(r); EStr(" = mul."); END;
-  EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); EStr(" [wrap]\n");
+  EStr(tyS); ECh(' '); EReg(rx); EStr(", "); EReg(ry); ELn();
   a.kind := VK_REG; a.ty := resTy; a.reg := r;
 END EmitBinOp;
 
@@ -2681,7 +2681,7 @@ BEGIN
         slot := AllocFrame(1, 1);
         skipLbl := NewLbl(); rhsLbl := NewLbl();
         sp := NewReg();
-        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         EStr("    store.i8 0, "); EReg(sp); EStr(", align 1\n");
         EStr("    br "); EReg(c); EStr(", "); ELbl(rhsLbl); EStr(", "); ELbl(skipLbl); ELn();
         gBlockTerm := 1;
@@ -2690,11 +2690,11 @@ BEGIN
         EnsureOpen();
         cy := EmitLoadBool(rhs);
         sp2 := NewReg();
-        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         EStr("    store.i8 "); EReg(cy); EStr(", "); EReg(sp2); EStr(", align 1\n");
         EmitLblDef(skipLbl);
         sp2 := NewReg();
-        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         resR := NewReg();
         EStr("    "); EReg(resR); EStr(" = load.i8 "); EReg(sp2); EStr(", align 1\n");
         ClearVal(v); v.kind := VK_REG; v.ty := tyBool; v.reg := resR;
@@ -2749,7 +2749,7 @@ BEGIN
         slot := AllocFrame(1, 1);
         skipLbl := NewLbl(); rhsLbl := NewLbl();
         sp := NewReg();
-        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         EStr("    store.i8 1, "); EReg(sp); EStr(", align 1\n");
         EStr("    br "); EReg(c); EStr(", "); ELbl(skipLbl); EStr(", "); ELbl(rhsLbl); ELn();
         gBlockTerm := 1;
@@ -2758,11 +2758,11 @@ BEGIN
         EnsureOpen();
         cy := EmitLoadBool(rhs);
         sp2 := NewReg();
-        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         EStr("    store.i8 "); EReg(cy); EStr(", "); EReg(sp2); EStr(", align 1\n");
         EmitLblDef(skipLbl);
         sp2 := NewReg();
-        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+        EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
         resR := NewReg();
         EStr("    "); EReg(resR); EStr(" = load.i8 "); EReg(sp2); EStr(", align 1\n");
         ClearVal(v); v.kind := VK_REG; v.ty := tyBool; v.reg := resR;
@@ -2796,7 +2796,7 @@ BEGIN
       inhi := NewReg(); EStr("    "); EReg(inhi); EStr(" = cmp_lt_s.i32 "); EReg(rx); EStr(", 16\n");
       inok := NewReg(); EStr("    "); EReg(inok); EStr(" = and.i8 "); EReg(inlo); EStr(", "); EReg(inhi); ELn();
       sh := NewReg(); EStr("    "); EReg(sh); EStr(" = trunc.i16 "); EReg(rx); ELn();
-      bit := NewReg(); EStr("    "); EReg(bit); EStr(" = shr.i16 "); EReg(ry); EStr(", "); EReg(sh); EStr(" [mask]\n");
+      bit := NewReg(); EStr("    "); EReg(bit); EStr(" = shr.i16 "); EReg(ry); EStr(", "); EReg(sh); ELn();
       is1 := NewReg(); EStr("    "); EReg(is1); EStr(" = and.i16 "); EReg(bit); EStr(", 1\n");
       r := NewReg(); EStr("    "); EReg(r); EStr(" = cmp_ne.i16 "); EReg(is1); EStr(", 0\n");
       a := NewReg(); EStr("    "); EReg(a); EStr(" = and.i8 "); EReg(inok); EStr(", "); EReg(r); ELn();
@@ -3294,7 +3294,7 @@ BEGIN
       limSlot := AllocFrame(4, 4);
       EnsureOpen();
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); EStr(" [wrap]\n");
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); ELn();
       EStr("    store.i32 "); EReg(limR); EStr(", "); EReg(sp); EStr(", align 4\n");
 
       loopLbl := NewLbl(); bodyLbl := NewLbl(); incLbl := NewLbl(); exitLbl := NewLbl();
@@ -3303,7 +3303,7 @@ BEGIN
       v := forVar;
       curR := EmitLoadI32(v);
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); EStr(" [wrap]\n");
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); ELn();
       limR := NewReg();
       EStr("    "); EReg(limR); EStr(" = load.i32 "); EReg(sp); EStr(", align 4\n");
       condR := NewReg();
@@ -3321,11 +3321,11 @@ BEGIN
       v := forVar;
       curR := EmitLoadI32(v);
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); EStr(" [wrap]\n");
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(limSlot)); ELn();
       limR := NewReg();
       EStr("    "); EReg(limR); EStr(" = load.i32 "); EReg(sp); EStr(", align 4\n");
       threshR := NewReg();
-      EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR); EStr(", "); EInt(step); EStr(" [wrap]\n");
+      EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR); EStr(", "); EInt(step); ELn();
       condR := NewReg();
       IF step > 0 THEN
         EStr("    "); EReg(condR); EStr(" = cmp_le_s.i32 "); EReg(curR); EStr(", "); EReg(threshR); ELn();
@@ -3336,7 +3336,7 @@ BEGIN
       gBlockTerm := 1;
       EmitLblDef(incLbl);
       nxtR := NewReg();
-      EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR); EStr(", "); EInt(step); EStr(" [wrap]\n");
+      EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR); EStr(", "); EInt(step); ELn();
       vt := BaseTy(forVar.ty);
       castR := EmitCast(nxtR, tyLongInt, vt);
       al := gTypes[vt].align;
@@ -3400,17 +3400,18 @@ BEGIN
       IF nArms = 0 THEN
         EStr("    jmp "); ELbl(elseLbl); ELn();
       ELSE
-        EStr("    switch.i32 "); EReg(caseReg); EStr(", default "); ELbl(elseLbl); EStr(" [\n");
+        EStr("    switch.i32 "); EReg(caseReg); EStr(", "); ELbl(elseLbl); ELn();
         FOR i := 0 TO nArms - 1 DO
-          EStr("        "); EInt(LONGINT(arms[i].lo));
           IF arms[i].hi > arms[i].lo THEN
-            EStr(".."); EInt(LONGINT(arms[i].hi));
+            EStr("        .range_s "); EInt(LONGINT(arms[i].lo));
+            EStr(", "); EInt(LONGINT(arms[i].hi));
+            EStr(", "); ELbl(arms[i].lbl); ELn();
+          ELSE
+            EStr("        .case "); EInt(LONGINT(arms[i].lo));
+            EStr(", "); ELbl(arms[i].lbl); ELn();
           END;
-          EStr(" -> "); ELbl(arms[i].lbl);
-          IF i < nArms - 1 THEN ECh(',') END;
-          ELn();
         END;
-        EStr("    ]\n");
+        EStr("    .endswitch\n");
       END;
       gBlockTerm := 1;
       EmitLblDef(endLbl);
@@ -3421,7 +3422,7 @@ BEGIN
       EnsureOpen();
       withSlot := AllocFrame(gPtrSize, gPtrSize);
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(withSlot)); EStr(" [wrap]\n");
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(withSlot)); ELn();
       EStr("    store.ptr "); EReg(v.ptrReg); EStr(", "); EReg(sp); EStr(", align "); EInt(LONGINT(gPtrSize)); ELn();
       withSc := PushScope(0);
       gScopes[withSc].withSlot := withSlot;
@@ -3470,29 +3471,29 @@ BEGIN
   IF isInit # 0 THEN
     gCurIsNest := 0;
     IF locIdx < 0 THEN
-      BufStr(gHdrBuf, "export func @M2__");
+      BufStr(gHdrBuf, ".proc export @M2__");
       BufPool(gHdrBuf, gMods[gCurMod].nameOff);
-      BufStr(gHdrBuf, "__init() -> void cc \"c\" {\n");
+      BufStr(gHdrBuf, "__init () : void, cc \"c\"\n");
     ELSE
-      BufStr(gHdrBuf, "func @M2__");
+      BufStr(gHdrBuf, ".proc @M2__");
       BufPool(gHdrBuf, gMods[gCurMod].nameOff);
       BufStr(gHdrBuf, "__locinit_"); BufInt(gHdrBuf, LONGINT(locIdx));
-      BufStr(gHdrBuf, "() -> void cc \"internal\" {\n");
+      BufStr(gHdrBuf, " () : void, cc \"internal\"\n");
     END;
   ELSE
     gCurIsNest := 0;
     IF gSyms[procSym].lev > 0 THEN gCurIsNest := 1 END;
+    BufStr(gHdrBuf, ".proc ");
     IF (gSyms[procSym].isExp # 0) AND (gCurIsNest = 0) THEN
       BufStr(gHdrBuf, "export ");
     END;
-    BufStr(gHdrBuf, "func ");
     EmitProcName(gHdrBuf, procSym);
-    BufCh(gHdrBuf, '(');
+    BufStr(gHdrBuf, " (");
     FormatParamTypes(gHdrBuf, gSyms[procSym].parStart, gSyms[procSym].parCount, 1, gCurIsNest);
     retTy := gSyms[procSym].ty;
-    BufStr(gHdrBuf, ") -> "); BufStr(gHdrBuf, PirTyStr(retTy));
-    IF gCurIsNest # 0 THEN BufStr(gHdrBuf, " cc \"internal\" {\n")
-    ELSE BufStr(gHdrBuf, " cc \"c\" {\n") END;
+    BufStr(gHdrBuf, ") : "); BufStr(gHdrBuf, PirTyStr(retTy));
+    IF gCurIsNest # 0 THEN BufStr(gHdrBuf, ", cc \"internal\"\n")
+    ELSE BufStr(gHdrBuf, ", cc \"c\"\n") END;
   END;
 END BeginPirFunc;
 
@@ -3514,14 +3515,14 @@ BEGIN
   fsz := AlignUp(gFrameSize, 8);
   IF fsz < 8 THEN fsz := 8 END;
   BufAppend(gCodeBuf, gHdrBuf);
-  BufStr(gCodeBuf, ".entry:\n");
+  BufStr(gCodeBuf, "entry:\n");
   BufStr(gCodeBuf, "    %fp = alloca.ptr "); BufInt(gCodeBuf, LONGINT(fsz)); BufStr(gCodeBuf, ", align 8\n");
   IF gCurIsNest # 0 THEN
     BufStr(gCodeBuf, "    store.ptr %sl, %fp, align "); BufInt(gCodeBuf, LONGINT(gPtrSize)); BufCh(gCodeBuf, CHAR(10));
   END;
   BufAppend(gCodeBuf, gEntryBuf);
   BufAppend(gCodeBuf, gFuncBuf);
-  BufStr(gCodeBuf, "}\n\n");
+  BufStr(gCodeBuf, ".endproc\n\n");
   gInFunc := 0;
 END EndPirFunc;
 
@@ -3535,7 +3536,7 @@ BEGIN
     pty := gSyms[symIdx].ty;
     slot := gSyms[symIdx].offset;
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); EStr(" [wrap]\n");
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(LONGINT(slot)); ELn();
     IF gTypes[pty].kind = TY_DYNARR THEN
       IF gSyms[symIdx].isVar # 0 THEN
         EStr("    store.ptr %p"); EInt(LONGINT(i)); EStr(", "); EReg(sp);
@@ -3543,8 +3544,8 @@ BEGIN
       ELSE
         esz := gTypes[gTypes[pty].baseTy].size;
         IF esz < 1 THEN esz := 1 END;
-        cnt := NewReg(); EStr("    "); EReg(cnt); EStr(" = add.i32 %p"); EInt(LONGINT(i)); EStr("_hi, 1 [wrap]\n");
-        bytes := NewReg(); EStr("    "); EReg(bytes); EStr(" = mul.i32 "); EReg(cnt); EStr(", "); EInt(LONGINT(esz)); EStr(" [wrap]\n");
+        cnt := NewReg(); EStr("    "); EReg(cnt); EStr(" = add.i32 %p"); EInt(LONGINT(i)); EStr("_hi, 1\n");
+        bytes := NewReg(); EStr("    "); EReg(bytes); EStr(" = mul.i32 "); EReg(cnt); EStr(", "); EInt(LONGINT(esz)); ELn();
         ge1 := NewReg(); EStr("    "); EReg(ge1); EStr(" = cmp_gt_s.i32 "); EReg(bytes); EStr(", 0\n");
         one := NewReg(); EStr("    "); EReg(one); EStr(" = select.i32 "); EReg(ge1); EStr(", "); EReg(bytes); EStr(", 1\n");
         safeB := NewReg(); EStr("    "); EReg(safeB); EStr(" = sext.iptr "); EReg(one); ELn();
@@ -3552,7 +3553,7 @@ BEGIN
         EStr("    memcpy "); EReg(copyP); EStr(", %p"); EInt(LONGINT(i)); EStr(", "); EReg(safeB); EStr(", align 1\n");
         EStr("    store.ptr "); EReg(copyP); EStr(", "); EReg(sp); EStr(", align "); EInt(LONGINT(gPtrSize)); ELn();
       END;
-      hiP := NewReg(); EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp); EStr(", "); EInt(LONGINT(gPtrSize)); EStr(" [wrap]\n");
+      hiP := NewReg(); EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp); EStr(", "); EInt(LONGINT(gPtrSize)); ELn();
       EStr("    store.i32 %p"); EInt(LONGINT(i)); EStr("_hi, "); EReg(hiP); EStr(", align 4\n");
     ELSIF gSyms[symIdx].isVar # 0 THEN
       EStr("    store.ptr %p"); EInt(LONGINT(i)); EStr(", "); EReg(sp); EStr(", align "); EInt(LONGINT(gPtrSize)); ELn();
@@ -4159,9 +4160,9 @@ BEGIN
   gModOrdCnt := gModOrdCnt + 1;
 
   (* Emit final whole-program PIR file *)
-  EnsureRtExtern("M2__M2RT__Init", "(%argc: i32, %argv: ptr) -> void cc \"c\"");
+  EnsureRtExtern("M2__M2RT__Init", " (%argc: i32, %argv: ptr) : void, cc \"c\"");
 
-  BufStr(topBuf, "target \""); BufStr(topBuf, @gTarget[0]); BufStr(topBuf, "\"\n\n");
+  BufStr(topBuf, ".target \""); BufStr(topBuf, @gTarget[0]); BufStr(topBuf, "\"\n\n");
   BufAppend(topBuf, gDeclBuf);
   BufCh(topBuf, CHAR(10));
   BufAppend(topBuf, gDataBuf);
@@ -4172,23 +4173,23 @@ BEGIN
     IF (gModOrder[i] # gSysMod) AND (gMods[gModOrder[i]].isExtern = 0) THEN
       gsz := AlignUp(gMods[gModOrder[i]].dataSize, 8);
       IF gsz < 8 THEN gsz := 8 END;
-      BufStr(topBuf, "export @M2__"); BufPool(topBuf, gMods[gModOrder[i]].nameOff);
-      BufStr(topBuf, "__G = global ["); BufInt(topBuf, LONGINT(gsz));
-      BufStr(topBuf, " x i8] = zeroinit, align 8\n");
-      BufStr(topBuf, "@M2__"); BufPool(topBuf, gMods[gModOrder[i]].nameOff);
-      BufStr(topBuf, "__inited = global i8 = 0, align 1\n");
+      BufStr(topBuf, ".data export @M2__"); BufPool(topBuf, gMods[gModOrder[i]].nameOff);
+      BufStr(topBuf, "__G, array("); BufInt(topBuf, LONGINT(gsz));
+      BufStr(topBuf, ", i8), align 8\n    .zero\n.enddata\n");
+      BufStr(topBuf, ".data @M2__"); BufPool(topBuf, gMods[gModOrder[i]].nameOff);
+      BufStr(topBuf, "__inited, i8, align 1\n    .i8 0\n.enddata\n");
     END;
   END;
   BufCh(topBuf, CHAR(10));
   BufAppend(topBuf, gCodeBuf);
 
   (* Emit @main *)
-  BufStr(topBuf, "export func @main(%argc: i32, %argv: ptr) -> i32 cc \"c\" {\n");
-  BufStr(topBuf, ".entry:\n");
+  BufStr(topBuf, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc \"c\"\n");
+  BufStr(topBuf, "entry:\n");
   BufStr(topBuf, "    call @M2__M2RT__Init(%argc, %argv)\n");
   BufStr(topBuf, "    call @M2__"); BufPool(topBuf, gMods[mainMod].nameOff); BufStr(topBuf, "__init()\n");
   BufStr(topBuf, "    ret 0\n");
-  BufStr(topBuf, "}\n");
+  BufStr(topBuf, ".endproc\n");
 
   IF gOutPath[0] = CHAR(0) THEN
     CopyCStr(@gOutPath[0], "out.pir", 512);

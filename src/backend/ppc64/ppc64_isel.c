@@ -27,8 +27,6 @@ typedef struct {
     uint32_t            *block_map;
     uint32_t             cur_mblk;
     uint32_t             cur_loc;
-    bool                 has_multi_ret;
-    MVReg                multi_ret_ptr;
     uint32_t             fp_tmp_slot; /* 8B stack slot for f32<->i32 bitcast */
 
     /* O(N) fusion & integer value-extension analysis metadata. */
@@ -1019,18 +1017,9 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     const char        *callee_name = (!is_indirect && inst->operands[0].u.sym.name)
                                      ? inst->operands[0].u.sym.name : "";
     bool is_vararg               = csig.is_variadic;
-    PirCabiRetInfo cabi_ret      = csig.cabi_ret;
 
     /* Both PIR_OP_CALL (op0 = callee sym) and PIR_OP_CALL_INDIRECT (op0 = fn ptr) start args at 1 */
     uint32_t arg_start = 1u;
-
-    bool call_multi_ret = (cabi_ret.kind == PIR_CABI_RET_MULTI_REG &&
-                           inst->operand_count > arg_start);
-    MVReg multi_ret_buf = MVREG_NONE;
-    if (call_multi_ret) {
-        multi_ret_buf = mat_op(is, &inst->operands[arg_start], pir_type_scalar(PIR_SCALAR_PTR));
-        arg_start++;
-    }
 
     uint32_t nargs = (inst->operand_count > arg_start) ? (inst->operand_count - arg_start) : 0u;
     MVReg *arg_v = nargs > 0u ? (MVReg *)calloc(nargs, sizeof(MVReg)) : NULL;
@@ -1044,9 +1033,8 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *op = &inst->operands[arg_start + i];
         PirType ty = op->type;
-        uint32_t p_idx = call_multi_ret ? (i + 1u) : i;
-        if (callee_fn && p_idx < callee_fn->param_count) ty = callee_fn->params[p_idx].type;
-        else if (callee_sig && p_idx < callee_sig->param_count) ty = callee_sig->params[p_idx].type;
+        if (callee_fn && i < callee_fn->param_count) ty = callee_fn->params[i].type;
+        else if (callee_sig && i < callee_sig->param_count) ty = callee_sig->params[i].type;
         arg_ty[i] = ty;
         arg_v[i]  = mat_op(is, op, ty);
     }
@@ -1056,21 +1044,18 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     uint32_t fp_i = 0u;
     uint32_t vec_i = 0u;
     uint64_t out_bytes = 64u;
-    uint32_t fixed_n = is_vararg
-                       ? ((call_multi_ret && csig.fixed_count > 0u) ? (csig.fixed_count - 1u) : csig.fixed_count)
-                       : nargs;
+    uint32_t fixed_n = is_vararg ? csig.fixed_count : nargs;
     uint32_t i = 0u;
     while (i < nargs) {
         const PirOperand *op = &inst->operands[arg_start + i];
-        uint32_t p_idx = call_multi_ret ? (i + 1u) : i;
         uint64_t bv_sz = op->call_byval_size;
         uint8_t  gw    = op->call_group_words;
-        if (callee_fn && p_idx < callee_fn->param_count) {
-            if (bv_sz == 0u) bv_sz = callee_fn->params[p_idx].abi_byval_size;
-            if (gw == 0u)    gw    = callee_fn->params[p_idx].abi_group_words;
-        } else if (callee_sig && p_idx < callee_sig->param_count) {
-            if (bv_sz == 0u) bv_sz = callee_sig->params[p_idx].abi_byval_size;
-            if (gw == 0u)    gw    = callee_sig->params[p_idx].abi_group_words;
+        if (callee_fn && i < callee_fn->param_count) {
+            if (bv_sz == 0u) bv_sz = callee_fn->params[i].abi_byval_size;
+            if (gw == 0u)    gw    = callee_fn->params[i].abi_group_words;
+        } else if (callee_sig && i < callee_sig->param_count) {
+            if (bv_sz == 0u) bv_sz = callee_sig->params[i].abi_byval_size;
+            if (gw == 0u)    gw    = callee_sig->params[i].abi_group_words;
         }
 
         if (bv_sz > 0u) {
@@ -1122,18 +1107,17 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
     i = 0u;
     while (i < nargs) {
         const PirOperand *op = &inst->operands[arg_start + i];
-        uint32_t p_idx = call_multi_ret ? (i + 1u) : i;
         uint64_t bv_sz = op->call_byval_size;
         uint8_t  gw    = op->call_group_words;
         uint32_t pattr = 0u;
-        if (callee_fn && p_idx < callee_fn->param_count) {
-            if (bv_sz == 0u) bv_sz = callee_fn->params[p_idx].abi_byval_size;
-            if (gw == 0u)    gw    = callee_fn->params[p_idx].abi_group_words;
-            pattr = callee_fn->params[p_idx].attrs;
-        } else if (callee_sig && p_idx < callee_sig->param_count) {
-            if (bv_sz == 0u) bv_sz = callee_sig->params[p_idx].abi_byval_size;
-            if (gw == 0u)    gw    = callee_sig->params[p_idx].abi_group_words;
-            pattr = callee_sig->params[p_idx].attrs;
+        if (callee_fn && i < callee_fn->param_count) {
+            if (bv_sz == 0u) bv_sz = callee_fn->params[i].abi_byval_size;
+            if (gw == 0u)    gw    = callee_fn->params[i].abi_group_words;
+            pattr = callee_fn->params[i].attrs;
+        } else if (callee_sig && i < callee_sig->param_count) {
+            if (bv_sz == 0u) bv_sz = callee_sig->params[i].abi_byval_size;
+            if (gw == 0u)    gw    = callee_sig->params[i].abi_group_words;
+            pattr = callee_sig->params[i].attrs;
         }
 
         if (bv_sz > 0u) {
@@ -1296,38 +1280,32 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         emit(is, minst_make_1(MI_CALL_ADJ_UP, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
     }
 
-    if (call_multi_ret) {
-        uint32_t gp_r = 0u, fp_r = 0u;
-        MVReg rv[8];
-        for (uint32_t r = 0u; r < cabi_ret.reg_count; ++r) {
-            PirType rt = cabi_ret.regs[r];
-            bool rfp = pir_isel_is_fp_type(rt);
-            uint8_t rw = type_width(rt);
-            rv[r] = rfp ? new_fp(is, rw) : new_gp(is, 8u);
-            MPReg pr = rfp ? PPC_FP(1u + fp_r++) : PPC_GP(3u + gp_r++);
-            emit_copy_from_preg(is, rv[r], pr, rfp ? rw : 8u);
-        }
-        for (uint32_t r = 0u; r < cabi_ret.reg_count; ++r) {
-            PirType rt = cabi_ret.regs[r];
-            bool rfp = pir_isel_is_fp_type(rt);
-            uint8_t rw = type_width(rt);
-            uint64_t off = cabi_ret.has_reg_offsets ? cabi_ret.reg_offsets[r] : (uint64_t)r * 8u;
-            uint64_t rem = (cabi_ret.agg_size > off) ? (cabi_ret.agg_size - off) : 0u;
-            if (rfp) {
-                emit_store_mem(is, rv[r], multi_ret_buf, (int64_t)off, rw, true);
+    uint32_t rc = pir_inst_result_count(inst);
+    if (rc > 0u) {
+        uint32_t gp_r = 0u, fp_r = 0u, vec_r = 0u;
+        for (uint32_t r = 0u; r < rc; ++r) {
+            PirValueId rvid = pir_inst_result(inst, r);
+            PirType rt = (rvid != PIR_INVALID_ID) ? is->fn->values.data[rvid].type
+                       : (callee_fn ? pir_fn_ret_type(callee_fn, r)
+                                    : (callee_sig ? pir_sig_ret_type(callee_sig, r) : inst->ty));
+            if (rt.kind == PIR_TYPE_SCALAR && rt.u.scalar == PIR_SCALAR_VOID) continue;
+            MPReg pr;
+            uint8_t w;
+            if (rt.kind == PIR_TYPE_VECTOR) {
+                is->mf->has_vec = true;
+                pr = PPC_FP(2u + vec_r++);
+                w  = 16u;
+            } else if (pir_isel_is_fp_type(rt)) {
+                pr = PPC_FP(1u + fp_r++);
+                w  = type_width(rt);
             } else {
-                emit_store_partial_word(is, rv[r], multi_ret_buf, off, rem);
+                pr = PPC_GP(3u + gp_r++);
+                w  = reg_width(rt);
             }
-        }
-    } else if (inst->results[0] != PIR_INVALID_ID) {
-        MVReg dst = is->val_vreg[inst->results[0]];
-        if (inst->ty.kind == PIR_TYPE_VECTOR) {
-            is->mf->has_vec = true;
-            emit_copy_from_preg(is, dst, PPC_FP(2u), 16u);
-        } else if (pir_isel_is_fp_type(inst->ty)) {
-            emit_copy_from_preg(is, dst, PPC_F1, type_width(inst->ty));
-        } else {
-            emit_copy_from_preg(is, dst, PPC_R3, reg_width(inst->ty));
+            if (rvid == PIR_INVALID_ID) continue;
+            MVReg dst = is->val_vreg[rvid];
+            if (dst == MVREG_NONE) continue;
+            emit_copy_from_preg(is, dst, pr, w);
         }
     }
 
@@ -1492,6 +1470,12 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
                 return true;
             }
             MVReg v = mat_op(is, op, inst->ty);
+            emit_copy_v(is, dst, v, pir_isel_is_fp_type(inst->ty) ? w : rw);
+            return true;
+        }
+
+        case PIR_OP_COPY: {
+            MVReg v = mat_op(is, &inst->operands[0], inst->ty);
             emit_copy_v(is, dst, v, pir_isel_is_fp_type(inst->ty) ? w : rw);
             return true;
         }
@@ -2235,12 +2219,7 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
             uint32_t cur_dispatch = is->cur_mblk;
             for (uint32_t c = 0u; c < ncases; ++c) {
                 is->cur_mblk = cur_dispatch;
-                int64_t cv = inst->switch_cases[c].is_negative
-                             ? -(int64_t)inst->switch_cases[c].case_lo
-                             : (int64_t)inst->switch_cases[c].case_lo;
-                if (sw == 1u)      cv = (int8_t)cv;
-                else if (sw == 2u) cv = (int16_t)cv;
-                else if (sw == 4u) cv = (int32_t)cv;
+                int64_t cv = pir_isel_switch_case_s64(&inst->switch_cases[c], inst->ty);
                 if (cv >= -32768 && cv <= 32767) {
                     emit(is, minst_make_2(MI_PPC_CMPWI, 8u, is->cur_loc, mop_vreg_use(sv), mop_imm(cv)));
                 } else {
@@ -2269,52 +2248,41 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
         }
 
         case PIR_OP_RET: {
-            if (is->has_multi_ret) {
-                const PirCabiRetInfo *cr = &is->fn->cabi_ret;
-                uint32_t gp_r = 0u, fp_r = 0u;
-                MVReg rv[8];
-                MPReg rp[8];
+            if (inst->operand_count > 0u) {
+                uint32_t nret = inst->operand_count;
+                if (nret > 8u) nret = 8u;
+                MVReg   rv[8];
+                MPReg   rp[8];
                 uint8_t rw_a[8];
-                for (uint32_t r = 0u; r < cr->reg_count; ++r) {
-                    PirType rt = cr->regs[r];
-                    bool rfp = pir_isel_is_fp_type(rt);
-                    uint8_t rbw = type_width(rt);
-                    uint64_t off = cr->has_reg_offsets ? cr->reg_offsets[r] : (uint64_t)r * 8u;
-                    uint64_t rem = (cr->agg_size > off) ? (cr->agg_size - off) : 0u;
-                    rp[r] = rfp ? PPC_FP(1u + fp_r++) : PPC_GP(3u + gp_r++);
-                    rw_a[r] = rfp ? rbw : 8u;
-                    if (rfp) {
-                        rv[r] = new_fp(is, rbw);
-                        emit_load_mem(is, rv[r], is->multi_ret_ptr, (int64_t)off, rbw, true, false);
+                uint32_t gp_r = 0u, fp_r = 0u, vec_r = 0u;
+                for (uint32_t r = 0u; r < nret; ++r) {
+                    PirType rty = pir_fn_ret_type(is->fn, r);
+                    if (rty.kind == PIR_TYPE_VECTOR) {
+                        is->mf->has_vec = true;
+                        rv[r]   = mat_op(is, &inst->operands[r], rty);
+                        rp[r]   = PPC_FP(2u + vec_r++);
+                        rw_a[r] = 16u;
+                    } else if (pir_isel_is_fp_type(rty)) {
+                        rv[r]   = mat_op(is, &inst->operands[r], rty);
+                        rp[r]   = PPC_FP(1u + fp_r++);
+                        rw_a[r] = type_width(rty);
                     } else {
-                        rv[r] = emit_load_partial_word(is, is->multi_ret_ptr, off, rem);
+                        uint8_t rtw = type_width(rty);
+                        if (nret == 1u && rtw < 4u) {
+                            rv[r] = mat_ext(is, &inst->operands[r], rty, rtw,
+                                            (is->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u);
+                        } else if (nret == 1u && rtw == 4u) {
+                            rv[r] = mat_ext(is, &inst->operands[r], rty, 4u,
+                                            (is->fn->attrs & PIR_FATTR_RET_ZEROEXT) == 0u);
+                        } else {
+                            rv[r] = mat_op(is, &inst->operands[r], rty);
+                        }
+                        rp[r]   = PPC_GP(3u + gp_r++);
+                        rw_a[r] = 8u;
                     }
                 }
-                for (uint32_t r = 0u; r < cr->reg_count; ++r) {
+                for (uint32_t r = 0u; r < nret; ++r) {
                     emit_copy_to_preg(is, rp[r], rv[r], rw_a[r]);
-                }
-            } else if (inst->operand_count > 0u) {
-                PirType rty = is->fn->ret_type;
-                if (rty.kind == PIR_TYPE_VECTOR) {
-                    is->mf->has_vec = true;
-                    MVReg v = mat_op(is, &inst->operands[0], rty);
-                    emit_copy_to_preg(is, PPC_FP(2u), v, 16u);
-                } else if (pir_isel_is_fp_type(rty)) {
-                    MVReg v = mat_op(is, &inst->operands[0], rty);
-                    emit_copy_to_preg(is, PPC_F1, v, type_width(rty));
-                } else {
-                    uint8_t rtw = type_width(rty);
-                    MVReg v;
-                    if (rtw < 4u) {
-                        v = mat_ext(is, &inst->operands[0], rty, rtw,
-                                    (is->fn->attrs & PIR_FATTR_RET_SIGNEXT) != 0u);
-                    } else if (rtw == 4u) {
-                        v = mat_ext(is, &inst->operands[0], rty, 4u,
-                                    (is->fn->attrs & PIR_FATTR_RET_ZEROEXT) == 0u);
-                    } else {
-                        v = mat_op(is, &inst->operands[0], rty);
-                    }
-                    emit_copy_to_preg(is, PPC_R3, v, 8u);
                 }
             }
             MInst ret = minst_make(MI_PPC_RET, 8u, is->cur_loc);
@@ -2322,7 +2290,6 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
             return true;
         }
 
-        case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             return true;
@@ -2338,6 +2305,7 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
         case PIR_OP_ADD_CARRY: case PIR_OP_SUB_BORROW:
         case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY:
         case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
@@ -2405,7 +2373,6 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     is.mf            = out_mf;
     is.diag          = diag;
     is.fp_tmp_slot   = UINT32_MAX;
-    is.multi_ret_ptr = MVREG_NONE;
 
     PirIselFuncMaps maps;
     pir_isel_init_func_maps(out_mf, fn, ppc64_vreg_spec, true, PIR_ISEL_ALLOCA_BY_VAL, 1u, &maps);
@@ -2463,9 +2430,11 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
             uint32_t ii = pb->insts.data[j];
             if (is.inst_fused[ii]) continue;
             const PirInst *in = &fn->insts.data[ii];
-            for (uint32_t r = 0u; r < 2u; ++r) {
-                if (in->results[r] != PIR_INVALID_ID) {
-                    PirValueId rv = p64_canon_val(&is, in->results[r]);
+            uint32_t nr = pir_inst_result_count(in);
+            for (uint32_t r = 0u; r < nr; ++r) {
+                PirValueId rid = pir_inst_result(in, r);
+                if (rid != PIR_INVALID_ID) {
+                    PirValueId rv = p64_canon_val(&is, rid);
                     is.val_def_inst[rv] = ii;
                     is.val_def_blk[rv]  = b;
                 }
@@ -2597,23 +2566,10 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
     is.cur_mblk = is.block_map[0];
     is.cur_loc  = 0u;
 
-    uint32_t start_p = 0u;
-    if (fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && fn->param_count > 0u) {
-        is.has_multi_ret = true;
-        uint32_t rslot = mfunc_add_slot(out_mf,
-                                        fn->cabi_ret.agg_size > 0u ? fn->cabi_ret.agg_size : 1u,
-                                        fn->cabi_ret.agg_align > 0u ? fn->cabi_ret.agg_align : 8u,
-                                        false);
-        is.multi_ret_ptr = is.val_vreg[fn->params[0].val_id];
-        emit(&is, minst_make_3(MI_FRAME_ADDR, 8u, 0u,
-            mop_vreg_def(is.multi_ret_ptr), mop_slot(rslot), mop_imm(0)));
-        start_p = 1u;
-    }
-
     uint32_t slot = 0u;
     uint32_t fp_i = 0u;
     uint32_t vec_i = 0u;
-    uint32_t pi = start_p;
+    uint32_t pi = 0u;
     while (pi < fn->param_count) {
         const PirParamDecl *pd = &fn->params[pi];
         MVReg pv = is.val_vreg[pd->val_id];

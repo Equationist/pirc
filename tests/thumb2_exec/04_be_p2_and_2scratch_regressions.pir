@@ -1,13 +1,16 @@
-// Regression tests for Thumb-2 backend & regalloc correctness fixes:
-//   - BE-P2-04: isel_call i8/i16 arg extension indexing when call has hidden retbuf (first_arg == 2).
-//   - BE-P2-05: MI_T2_CMP_SELECT with non-modified immediate must not clobber spilled tv/fv in r12/r11.
-//   - BE-P1-T2: regalloc t2_try_lower_2scratch must sign-extend low 16 bits for MI_T2_MLA aux_id==1 (smlabb).
-target "thumbv7em-none-eabihf"
+; Regression tests for Thumb-2 backend & regalloc correctness fixes:
+;   - BE-P2-04: isel_call i8/i16 arg extension indexing when call has hidden retbuf (first_arg == 2).
+;   - BE-P2-05: MI_T2_CMP_SELECT with non-modified immediate must not clobber spilled tv/fv in r12/r11.
+;   - BE-P1-T2: regalloc t2_try_lower_2scratch must sign-extend low 16 bits for MI_T2_MLA aux_id==1 (smlabb).
+.target "thumbv7em-none-eabihf"
 
-type @HFA2 = { f32, f32 }
+.type @HFA2, struct
+    .field f32
+    .field f32
+.endtype
 
-func @make_hfa(%out: retbuf(@HFA2), %a: i8, %b: i16) -> void cc "c" noinline nounwind {
-.entry:
+.proc @make_hfa (%out: retbuf(@HFA2), %a: i8, %b: i16) : void, cc "c", nounwind, noinline
+entry:
     %a32 = zext.i32 %a
     %b32 = zext.i32 %b
     %fa = uitofp.f32 %a32
@@ -17,16 +20,16 @@ func @make_hfa(%out: retbuf(@HFA2), %a: i8, %b: i16) -> void cc "c" noinline nou
     %p1 = field_ptr @HFA2, %out, 1
     store.f32 %fb, %p1, align 4
     ret
-}
+.endproc
 
-func @get_val(%p: ptr) -> i32 noinline nounwind {
-.entry:
+.proc @get_val (%p: ptr) : i32, nounwind, noinline
+entry:
     %v = load.i32 %p, align 4
     ret %v
-}
+.endproc
 
-func @sel_spill(%arr: ptr, %x: i32, %n: i32) -> i32 noinline nounwind {
-.entry:
+.proc @sel_spill (%arr: ptr, %x: i32, %n: i32) : i32, nounwind, noinline
+entry:
     %p14 = ptr_add.i32 %arr, 56
     %v14 = call @get_val(%p14)
     %p0 = ptr_add.i32 %arr, 0
@@ -57,61 +60,58 @@ func @sel_spill(%arr: ptr, %x: i32, %n: i32) -> i32 noinline nounwind {
     %v12 = load.i32 %p12, align 4
     %p13 = ptr_add.i32 %arr, 52
     %v13 = load.i32 %p13, align 4
-    jmp .lp(0, 0)
-
-.lp(%i: i32, %acc: i32):
+    jmp lp(0, 0)
+lp (%i: i32, %acc: i32):
     %lc = cmp_lt_s.i32 %i, %n
-    br %lc, .body, .after
-
-.body:
+    br %lc, body, after
+body:
     %tx = xor.i32 %acc, %x
     %m0 = xor.i32 %tx, %v0
-    %t0 = add.i32 %m0, %i [wrap]
+    %t0 = add.i32 %m0, %i
     %m1 = xor.i32 %t0, %v1
-    %t1 = add.i32 %m1, %i [wrap]
+    %t1 = add.i32 %m1, %i
     %m2 = xor.i32 %t1, %v2
-    %t2 = add.i32 %m2, %i [wrap]
+    %t2 = add.i32 %m2, %i
     %m3 = xor.i32 %t2, %v3
-    %t3 = add.i32 %m3, %i [wrap]
+    %t3 = add.i32 %m3, %i
     %m4 = xor.i32 %t3, %v4
-    %t4 = add.i32 %m4, %i [wrap]
+    %t4 = add.i32 %m4, %i
     %m5 = xor.i32 %t4, %v5
-    %t5 = add.i32 %m5, %i [wrap]
+    %t5 = add.i32 %m5, %i
     %m6 = xor.i32 %t5, %v6
-    %t6 = add.i32 %m6, %i [wrap]
+    %t6 = add.i32 %m6, %i
     %m7 = xor.i32 %t6, %v7
-    %t7 = add.i32 %m7, %i [wrap]
+    %t7 = add.i32 %m7, %i
     %m8 = xor.i32 %t7, %v8
-    %t8 = add.i32 %m8, %i [wrap]
+    %t8 = add.i32 %m8, %i
     %m9 = xor.i32 %t8, %v9
-    %t9 = add.i32 %m9, %i [wrap]
+    %t9 = add.i32 %m9, %i
     %m10 = xor.i32 %t9, %v10
-    %t10 = add.i32 %m10, %i [wrap]
+    %t10 = add.i32 %m10, %i
     %m11 = xor.i32 %t10, %v11
-    %t11 = add.i32 %m11, %i [wrap]
+    %t11 = add.i32 %m11, %i
     %m12 = xor.i32 %t11, %v12
-    %t12 = add.i32 %m12, %i [wrap]
+    %t12 = add.i32 %m12, %i
     %m13 = xor.i32 %t12, %v13
-    %t13 = add.i32 %m13, %i [wrap]
-    %i2 = add.i32 %i, 1 [wrap]
-    jmp .lp(%i2, %t13)
-
-.after:
+    %t13 = add.i32 %m13, %i
+    %i2 = add.i32 %i, 1
+    jmp lp(%i2, %t13)
+after:
     %c1 = cmp_eq.i32 %x, 12345
     %s1 = select.i32 %c1, %v14, %v13
-    %sum1 = add.i32 %s1, %acc [wrap]
+    %sum1 = add.i32 %s1, %acc
     %out = and.i32 %sum1, 127
     ret %out
-}
+.endproc
 
-func @sink(%x: i32) -> i32 noinline nounwind {
-.entry:
-    %r = add.i32 %x, 1 [wrap]
+.proc @sink (%x: i32) : i32, nounwind, noinline
+entry:
+    %r = add.i32 %x, 1
     ret %r
-}
+.endproc
 
-func @smlabb_spill(%p: ptr) -> i32 noinline nounwind {
-.entry:
+.proc @smlabb_spill (%p: ptr) : i32, nounwind, noinline
+entry:
     %p0 = ptr_add.i32 %p, 0
     %p1 = ptr_add.i32 %p, 4
     %p2 = ptr_add.i32 %p, 8
@@ -128,7 +128,6 @@ func @smlabb_spill(%p: ptr) -> i32 noinline nounwind {
     %p13 = ptr_add.i32 %p, 52
     %p14 = ptr_add.i32 %p, 56
     %p15 = ptr_add.i32 %p, 60
-
     %v0 = load.i32 %p0, align 4
     %v1 = load.i32 %p1, align 4
     %v2 = load.i32 %p2, align 4
@@ -145,7 +144,6 @@ func @smlabb_spill(%p: ptr) -> i32 noinline nounwind {
     %v13 = load.i32 %p13, align 4
     %v14 = load.i32 %p14, align 4
     %v15 = load.i32 %p15, align 4
-
     %t0 = trunc.i16 %v0
     %t1 = trunc.i16 %v1
     %t3 = trunc.i16 %v3
@@ -161,76 +159,65 @@ func @smlabb_spill(%p: ptr) -> i32 noinline nounwind {
     %t13 = trunc.i16 %v13
     %t14 = trunc.i16 %v14
     %t15 = trunc.i16 %v15
-
     %k = call @sink(%v2)
-
     %s0 = sext.i32 %t0
     %s1 = sext.i32 %t1
-    %m0 = mul.i32 %s0, %s1 [wrap]
-    %a0 = add.i32 %m0, %v2 [wrap]
-
+    %m0 = mul.i32 %s0, %s1
+    %a0 = add.i32 %m0, %v2
     %s3 = sext.i32 %t3
     %s4 = sext.i32 %t4
-    %m1 = mul.i32 %s3, %s4 [wrap]
-    %a1 = add.i32 %m1, %v5 [wrap]
-
+    %m1 = mul.i32 %s3, %s4
+    %a1 = add.i32 %m1, %v5
     %s6 = sext.i32 %t6
     %s7 = sext.i32 %t7
-    %m2 = mul.i32 %s6, %s7 [wrap]
-    %a2 = add.i32 %m2, %v8 [wrap]
-
+    %m2 = mul.i32 %s6, %s7
+    %a2 = add.i32 %m2, %v8
     %s9 = sext.i32 %t9
     %s10 = sext.i32 %t10
-    %m3 = mul.i32 %s9, %s10 [wrap]
-    %a3 = add.i32 %m3, %v11 [wrap]
-
+    %m3 = mul.i32 %s9, %s10
+    %a3 = add.i32 %m3, %v11
     %s12 = sext.i32 %t12
     %s13 = sext.i32 %t13
-    %m4 = mul.i32 %s12, %s13 [wrap]
-    %a4 = add.i32 %m4, %v14 [wrap]
-
+    %m4 = mul.i32 %s12, %s13
+    %a4 = add.i32 %m4, %v14
     %s15 = sext.i32 %t15
-    %m5 = mul.i32 %s15, %s15 [wrap]
-    %a5 = add.i32 %m5, %k [wrap]
-
-    %u0 = add.i32 %a0, %a1 [wrap]
-    %u1 = add.i32 %u0, %a2 [wrap]
-    %u2 = add.i32 %u1, %a3 [wrap]
-    %u3 = add.i32 %u2, %a4 [wrap]
-    %u4 = add.i32 %u3, %a5 [wrap]
-    %u5 = add.i32 %u4, %v0 [wrap]
-    %u6 = add.i32 %u5, %v1 [wrap]
-    %u7 = add.i32 %u6, %v3 [wrap]
-    %u8 = add.i32 %u7, %v4 [wrap]
-    %u9 = add.i32 %u8, %v6 [wrap]
-    %u10 = add.i32 %u9, %v7 [wrap]
-    %u11 = add.i32 %u10, %v9 [wrap]
-    %u12 = add.i32 %u11, %v10 [wrap]
-    %u13 = add.i32 %u12, %v12 [wrap]
-    %u14 = add.i32 %u13, %v13 [wrap]
-    %u15 = add.i32 %u14, %v15 [wrap]
+    %m5 = mul.i32 %s15, %s15
+    %a5 = add.i32 %m5, %k
+    %u0 = add.i32 %a0, %a1
+    %u1 = add.i32 %u0, %a2
+    %u2 = add.i32 %u1, %a3
+    %u3 = add.i32 %u2, %a4
+    %u4 = add.i32 %u3, %a5
+    %u5 = add.i32 %u4, %v0
+    %u6 = add.i32 %u5, %v1
+    %u7 = add.i32 %u6, %v3
+    %u8 = add.i32 %u7, %v4
+    %u9 = add.i32 %u8, %v6
+    %u10 = add.i32 %u9, %v7
+    %u11 = add.i32 %u10, %v9
+    %u12 = add.i32 %u11, %v10
+    %u13 = add.i32 %u12, %v12
+    %u14 = add.i32 %u13, %v13
+    %u15 = add.i32 %u14, %v15
     ret %u15
-}
+.endproc
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
-    // 1. BE-P2-04: multi-reg return with narrow i8/i16 args
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %buf = alloca @HFA2
     call @make_hfa(%buf, 17, 42)
     %hp0 = field_ptr @HFA2, %buf, 0
     %hp1 = field_ptr @HFA2, %buf, 1
     %hf0 = load.f32 %hp0, align 4
     %hf1 = load.f32 %hp1, align 4
-    %hi0 = fptosi.i32 %hf0 [sat]
-    %hi1 = fptosi.i32 %hf1 [sat]
+    %hi0 = fptosi.i32 %hf0
+    %hi1 = fptosi.i32 %hf1
     %hok0 = cmp_eq.i32 %hi0, 17
     %hok1 = cmp_eq.i32 %hi1, 42
     %hok = and.i8 %hok0, %hok1
-    br %hok, .t2, .fail1
-
-.t2:
-    // 2. BE-P2-05: MI_T2_CMP_SELECT with non-modified imm (12345) and spilled tv/fv
-    %sarr = alloca [15 x i32]
+    br %hok, t2, fail1
+t2:
+    %sarr = alloca array(15, i32)
     %sq0 = ptr_add.i32 %sarr, 0
     store.i32 3, %sq0, align 4
     %sq1 = ptr_add.i32 %sarr, 4
@@ -263,11 +250,9 @@ export func @main() -> i32 cc "c" nounwind {
     store.i32 17, %sq14, align 4
     %sr = call @sel_spill(%sarr, 12345, 2)
     %sok = cmp_eq.i32 %sr, 31
-    br %sok, .t3, .fail2
-
-.t3:
-    // 3. BE-P1-T2: 2-scratch smlabb with non-zero upper 16 bits
-    %arr = alloca [16 x i32]
+    br %sok, t3, fail2
+t3:
+    %arr = alloca array(16, i32)
     %q0 = ptr_add.i32 %arr, 0
     %q1 = ptr_add.i32 %arr, 4
     %q2 = ptr_add.i32 %arr, 8
@@ -301,18 +286,17 @@ export func @main() -> i32 cc "c" nounwind {
     store.i32 50, %q14, align 4
     store.i32 720908, %q15, align 4
     %r = call @smlabb_spill(%arr)
-    %hi = shr.i32 %r, 16 [mask]
+    %hi = shr.i32 %r, 16
     %mix = xor.i32 %r, %hi
     %m = and.i32 %mix, 127
     %mok = cmp_eq.i32 %m, 58
-    br %mok, .pass, .fail3
-
-.pass:
+    br %mok, pass, fail3
+pass:
     ret 0
-.fail1:
+fail1:
     ret 1
-.fail2:
+fail2:
     ret 2
-.fail3:
+fail3:
     ret 3
-}
+.endproc

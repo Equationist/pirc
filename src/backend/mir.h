@@ -1419,6 +1419,27 @@ typedef struct {
     uint8_t    nbytes;       /* 32 or 64 byte shuffle index table */
 } MVecShufMask;
 
+typedef enum {
+    MVAR_LOC_NONE = 0,
+    MVAR_LOC_SLOT,
+    MVAR_LOC_VREG,
+    MVAR_LOC_IMM
+} MVarLocKind;
+
+typedef struct {
+    PirDbgId      dbg_var;
+    MVarLocKind   kind;
+    uint32_t      slot_id;
+    int64_t       disp;
+    MVReg         vreg;
+    int64_t       imm;
+    bool          is_deref;   /* true if MVAR_LOC_VREG holds pointer to var (dbg_declare fallback) */
+    PirDbgExprOp *exprs;
+    uint32_t      expr_count;
+} MVarBinding;
+
+typedef PIR_VEC(MVarBinding) MVarBindingVec;
+
 typedef PIR_VEC(MInst) MInstVec;
 
 typedef struct {
@@ -1441,8 +1462,10 @@ typedef struct {
     PIR_VEC(MPCopyBundle) pcopies;
     PIR_VEC(MJTable)      jtables;
     PIR_VEC(MVecShufMask) vec_shuf_masks;
+    MVarBindingVec        dbg_vars;
 
     /* Frame & ABI metadata */
+    bool                  omit_fp;
     bool                  has_calls;
     bool                  has_returns_twice_call; /* Calls setjmp/vfork/getcontext/returns_twice */
     bool                  has_alloca_dyn;
@@ -1483,6 +1506,7 @@ uint32_t mfunc_add_pcopy(MFunc *mf, const MPCopyEntry *entries, uint32_t count);
 uint32_t mfunc_add_jtable(MFunc *mf, int64_t min_val, uint32_t num_entries,
                           const uint32_t *targets, uint32_t default_blk);
 uint32_t mfunc_add_vec_shuf_mask(MFunc *mf, const uint8_t *bytes, uint8_t nbytes);
+void     mfunc_add_dbg_var(MFunc *mf, MVarBinding binding);
 void     mfunc_add_edge(MFunc *mf, uint32_t from_blk, uint32_t to_blk);
 void     mblock_push(MBlock *blk, MInst inst);
 

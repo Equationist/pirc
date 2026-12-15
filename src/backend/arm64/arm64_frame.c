@@ -257,10 +257,11 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                    : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
 
-    /* Pure zero-frame leaf omission: when a function has no calls, no callee-saved regs,
-     * no local stack slots, no dynamic alloca, is non-variadic, and never touches x29/stack args,
-     * omit the frame pointer push/pop completely (valid under AAPCS64 and Darwin ABI). */
-    bool omit_leaf_fp = (n_cs_gp == 0u && n_cs_fp == 0u &&
+    /* Pure zero-frame leaf omission: when a function has no debug metadata, no calls,
+     * no callee-saved regs, no local stack slots, no dynamic alloca, is non-variadic,
+     * and never touches x29/stack args, omit the frame pointer push/pop completely. */
+    bool has_dbg = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
+    bool omit_leaf_fp = (!has_dbg && n_cs_gp == 0u && n_cs_fp == 0u &&
                          mf->local_frame_size == 0u && !mf->has_alloca_dyn &&
                          !mf->is_variadic && !is_linux_va && !is_win64_va &&
                          mf->slots.len == 0u && mf->max_out_args_bytes == 0u);
@@ -280,6 +281,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
         }
     }
+    mf->omit_fp = omit_leaf_fp;
 
     /* 3. Rewrite every block: prepend prologue in block 0 (unless leaf-omitted),
      *    expand pseudo-ops, expand epilogue before RET. */
@@ -288,7 +290,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         MInstVec out = {0};
 
         if (b == 0u && !omit_leaf_fp) {
-            uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
+            uint32_t ploc = 0u;
             emit_arm64_prologue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
                                 probe_mode, is_linux_va, is_win64_va, ploc);

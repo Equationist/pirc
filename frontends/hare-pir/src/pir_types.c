@@ -54,7 +54,12 @@ pir_type_reg_init(struct pir_type_reg *reg)
 	pir_buf_init(&reg->type_buf);
 	pir_buf_init(&reg->sig_buf);
 	/* Canonical Hare slice/string header layout: { data: ptr, len: i64, cap: i64 } */
-	pir_buf_puts(&reg->type_buf, "type @__hare_str = { ptr, i64, i64 }\n");
+	pir_buf_puts(&reg->type_buf,
+		".type @__hare_str, struct\n"
+		"    .field ptr\n"
+		"    .field i64\n"
+		"    .field i64\n"
+		".endtype\n");
 }
 
 void
@@ -278,33 +283,21 @@ pir_vkind_bits(enum pir_vkind k)
 	abort();
 }
 
-void
-pir_type_reg_set_target(struct pir_type_reg *reg, const char *target_triple)
-{
-	reg->ext_i32 = false;
-	if (!target_triple || !target_triple[0]) {
-		return;
-	}
-	if (strncmp(target_triple, "powerpc64", 9) == 0 ||
-	    strncmp(target_triple, "ppc64", 5) == 0 ||
-	    strncmp(target_triple, "s390x", 5) == 0 ||
-	    strncmp(target_triple, "sparc64", 7) == 0) {
-		reg->ext_i32 = true;
-	}
-}
-
 const char *
 pir_type_intern_valist_ret(struct pir_type_reg *reg)
 {
 	if (!reg->has_valist_ret) {
-		pir_buf_puts(&reg->type_buf, "type @__hare_valist_ret = { va_list }\n");
+		pir_buf_puts(&reg->type_buf,
+			".type @__hare_valist_ret, struct\n"
+			"    .field va_list\n"
+			".endtype\n");
 		reg->has_valist_ret = true;
 	}
 	return "__hare_valist_ret";
 }
 
 const char *
-hare_abi_ext_attr(const struct pir_type_reg *reg, const struct type *t)
+hare_abi_ext_attr(const struct type *t)
 {
 	const struct type *d = hare_canon_type(t);
 	if (d->storage == STORAGE_ENUM) {
@@ -313,20 +306,18 @@ hare_abi_ext_attr(const struct pir_type_reg *reg, const struct type *t)
 	switch (d->storage) {
 	case STORAGE_I8:
 	case STORAGE_I16:
-		return " signext";
+	case STORAGE_I32:
+	case STORAGE_INT:
+		return "signext";
 	case STORAGE_U8:
 	case STORAGE_BOOL:
 	case STORAGE_U16:
-		return " zeroext";
-	case STORAGE_I32:
-	case STORAGE_INT:
-		return (reg && reg->ext_i32) ? " signext" : "";
 	case STORAGE_U32:
 	case STORAGE_UINT:
 	case STORAGE_RUNE:
-		return (reg && reg->ext_i32) ? " zeroext" : "";
+		return "zeroext";
 	default:
-		return "";
+		return NULL;
 	}
 }
 
@@ -363,45 +354,51 @@ emit_tagged_agg_def(struct pir_type_reg *reg, const char *pir_name,
 		pir_buf_init(&vbuf);
 		char vname[64];
 		snprintf(vname, sizeof(vname), "__ht_tu_v_%d", reg->helper_id++);
-		pir_buf_printf(&vbuf, "type @%s = union { ", vname);
-		bool first = true;
+		pir_buf_printf(&vbuf, ".type @%s, union\n", vname);
 		for (size_t i = 0; i < d->tagged.len; ++i) {
 			const struct type *m = d->tagged.types[i];
 			if (m->align != al || m->size == 0) {
 				continue;
 			}
-			if (!first) pir_buf_puts(&vbuf, ", ");
+			pir_buf_puts(&vbuf, "    .field ");
 			pir_format_field_type(reg, &vbuf, m);
-			first = false;
+			pir_buf_putc(&vbuf, '\n');
 		}
-		pir_buf_puts(&vbuf, " }\n");
+		pir_buf_puts(&vbuf, ".endtype\n");
 		pir_buf_puts(&reg->type_buf, vbuf.data);
 		pir_buf_free(&vbuf);
 
 		char bname[64];
 		snprintf(bname, sizeof(bname), "__ht_tu_b_%d", reg->helper_id++);
-		pir_buf_printf(&reg->type_buf, "type @%s = { i32, @%s }\n", bname, vname);
+		pir_buf_printf(&reg->type_buf,
+			".type @%s, struct\n"
+			"    .field i32\n"
+			"    .field @%s\n"
+			".endtype\n",
+			bname, vname);
 		batch_names[nbatches++] = pt_strdup(bname);
 	}
 
 	uint8_t al = hare_type_align(d);
 	if (nbatches == 0) {
 		/* Tagged union containing only zero-sized members (e.g. void | done) */
-		pir_buf_printf(&reg->type_buf, "type @%s = { i32 }, align %u\n",
+		pir_buf_printf(&reg->type_buf,
+			".type @%s, struct, align %u\n"
+			"    .field i32\n"
+			".endtype\n",
 			pir_name, (unsigned)al);
 		return;
 	}
 
-	pir_buf_printf(&reg->type_buf, "type @%s = union { ", pir_name);
+	pir_buf_printf(&reg->type_buf, ".type @%s, union, align %u\n", pir_name, (unsigned)al);
 	for (size_t i = 0; i < nbatches; ++i) {
-		if (i > 0) pir_buf_puts(&reg->type_buf, ", ");
-		pir_buf_printf(&reg->type_buf, "@%s", batch_names[i]);
+		pir_buf_printf(&reg->type_buf, "    .field @%s\n", batch_names[i]);
 		free(batch_names[i]);
 	}
 	if (minalign == 0) {
-		pir_buf_puts(&reg->type_buf, ", i32");
+		pir_buf_puts(&reg->type_buf, "    .field i32\n");
 	}
-	pir_buf_printf(&reg->type_buf, " }, align %u\n", (unsigned)al);
+	pir_buf_puts(&reg->type_buf, ".endtype\n");
 }
 
 const char *
@@ -433,7 +430,10 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 	uint8_t al = hare_type_align(d);
 
 	if (sz == 0) {
-		pir_buf_printf(&reg->type_buf, "type @%s = layout(size 0, align 1) {}\n", pname);
+		pir_buf_printf(&reg->type_buf,
+			".type @%s, layout, size 0, align 1\n"
+			".endtype\n",
+			pname);
 		return pname;
 	}
 
@@ -442,13 +442,15 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 		if (d->array.kind == ARR_UNBOUNDED || d->array.length == 0 ||
 		    d->array.members->size == 0) {
 			pir_buf_printf(&reg->type_buf,
-				"type @%s = layout(size %" PRIu64 ", align %u) {}\n",
+				".type @%s, layout, size %" PRIu64 ", align %u\n"
+				".endtype\n",
 				pname, sz, (unsigned)al);
 		} else {
 			struct pir_buf eb;
 			pir_buf_init(&eb);
 			pir_format_field_type(reg, &eb, d->array.members);
-			pir_buf_printf(&reg->type_buf, "type @%s = [%" PRIu64 " x %s]\n",
+			pir_buf_printf(&reg->type_buf,
+				".type @%s, array, %" PRIu64 ", %s\n",
 				pname, d->array.length, eb.data);
 			pir_buf_free(&eb);
 		}
@@ -457,9 +459,8 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 	case STORAGE_STRUCT: {
 		struct pir_buf fb;
 		pir_buf_init(&fb);
-		pir_buf_printf(&fb, "type @%s = layout(size %" PRIu64 ", align %u) { ",
+		pir_buf_printf(&fb, ".type @%s, layout, size %" PRIu64 ", align %u\n",
 			pname, sz, (unsigned)al);
-		bool first = true;
 		for (const struct struct_field *f = d->struct_union.fields; f; f = f->next) {
 			if (f->type->size == 0 || f->type->size == SIZE_UNDEFINED) {
 				continue;
@@ -467,12 +468,11 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 			if (f->offset + f->type->size > sz) {
 				continue;
 			}
-			if (!first) pir_buf_puts(&fb, ", ");
-			pir_buf_printf(&fb, "@%" PRIu64 ": ", f->offset);
+			pir_buf_printf(&fb, "    .at %" PRIu64 ", ", f->offset);
 			pir_format_field_type(reg, &fb, f->type);
-			first = false;
+			pir_buf_putc(&fb, '\n');
 		}
-		pir_buf_puts(&fb, " }\n");
+		pir_buf_puts(&fb, ".endtype\n");
 		pir_buf_puts(&reg->type_buf, fb.data);
 		pir_buf_free(&fb);
 		break;
@@ -480,9 +480,8 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 	case STORAGE_TUPLE: {
 		struct pir_buf fb;
 		pir_buf_init(&fb);
-		pir_buf_printf(&fb, "type @%s = layout(size %" PRIu64 ", align %u) { ",
+		pir_buf_printf(&fb, ".type @%s, layout, size %" PRIu64 ", align %u\n",
 			pname, sz, (unsigned)al);
-		bool first = true;
 		for (const struct type_tuple *tp = &d->tuple; tp; tp = tp->next) {
 			if (!tp->type || tp->type->size == 0 || tp->type->size == SIZE_UNDEFINED) {
 				continue;
@@ -490,12 +489,11 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 			if (tp->offset + tp->type->size > sz) {
 				continue;
 			}
-			if (!first) pir_buf_puts(&fb, ", ");
-			pir_buf_printf(&fb, "@%" PRIu64 ": ", tp->offset);
+			pir_buf_printf(&fb, "    .at %" PRIu64 ", ", tp->offset);
 			pir_format_field_type(reg, &fb, tp->type);
-			first = false;
+			pir_buf_putc(&fb, '\n');
 		}
-		pir_buf_puts(&fb, " }\n");
+		pir_buf_puts(&fb, ".endtype\n");
 		pir_buf_puts(&reg->type_buf, fb.data);
 		pir_buf_free(&fb);
 		break;
@@ -511,20 +509,21 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 			}
 		}
 		if (!any) {
-			pir_buf_printf(&fb, "type @%s = layout(size %" PRIu64 ", align %u) {}\n",
+			pir_buf_printf(&fb,
+				".type @%s, layout, size %" PRIu64 ", align %u\n"
+				".endtype\n",
 				pname, sz, (unsigned)al);
 		} else {
-			pir_buf_printf(&fb, "type @%s = union { ", pname);
-			bool first = true;
+			pir_buf_printf(&fb, ".type @%s, union, align %u\n", pname, (unsigned)al);
 			for (const struct struct_field *f = d->struct_union.fields; f; f = f->next) {
 				if (f->type->size == 0 || f->type->size == SIZE_UNDEFINED) {
 					continue;
 				}
-				if (!first) pir_buf_puts(&fb, ", ");
+				pir_buf_puts(&fb, "    .field ");
 				pir_format_field_type(reg, &fb, f->type);
-				first = false;
+				pir_buf_putc(&fb, '\n');
 			}
-			pir_buf_printf(&fb, " }, align %u\n", (unsigned)al);
+			pir_buf_puts(&fb, ".endtype\n");
 		}
 		pir_buf_puts(&reg->type_buf, fb.data);
 		pir_buf_free(&fb);
@@ -535,7 +534,8 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 		break;
 	default:
 		pir_buf_printf(&reg->type_buf,
-			"type @%s = layout(size %" PRIu64 ", align %u) {}\n",
+			".type @%s, layout, size %" PRIu64 ", align %u\n"
+			".endtype\n",
 			pname, sz, (unsigned)al);
 		break;
 	}
@@ -597,7 +597,10 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 			pir_buf_printf(b, "byval(@%s)", an);
 		} else {
 			pir_buf_puts(b, pir_vkind_str(hare_scalar_vkind(pt)));
-			pir_buf_puts(b, hare_abi_ext_attr(reg, pt));
+			const char *ext = hare_abi_ext_attr(pt);
+			if (ext) {
+				pir_buf_printf(b, " %s", ext);
+			}
 		}
 	}
 
@@ -606,13 +609,16 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 		pir_buf_puts(b, "...");
 	}
 
-	pir_buf_puts(b, ") -> ");
+	pir_buf_puts(b, ") : ");
 	if (has_retbuf || hare_type_is_zst(res)) {
-		pir_buf_puts(b, "void cc \"c\"");
+		pir_buf_puts(b, "void, cc \"c\"");
 	} else {
 		pir_buf_puts(b, pir_vkind_str(hare_scalar_vkind(res)));
-		pir_buf_puts(b, " cc \"c\"");
-		pir_buf_puts(b, hare_abi_ext_attr(reg, res));
+		pir_buf_puts(b, ", cc \"c\"");
+		const char *ext = hare_abi_ext_attr(res);
+		if (ext) {
+			pir_buf_printf(b, ", %s", ext);
+		}
 	}
 }
 
@@ -634,7 +640,7 @@ pir_type_intern_raw_sig(struct pir_type_reg *reg, const char *body)
 	ent->pir_name = pt_strdup(namebuf);
 	ent->body = pt_strdup(body);
 
-	pir_buf_printf(&reg->sig_buf, "sig @%s = %s\n", ent->pir_name, ent->body);
+	pir_buf_printf(&reg->sig_buf, ".sig @%s %s\n", ent->pir_name, ent->body);
 	return ent->pir_name;
 }
 

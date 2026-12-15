@@ -665,6 +665,8 @@ static void push_var_name2(const char *key, int keylen, Token *tok, Obj *var) {
   VarScope *vsc = push_var_scope(key, keylen, var);
   if (vsc)
     error_tok(tok, "redeclaration of '%.*s'", keylen, key);
+  if (opt_g && var && !var->name && key && keylen > 0)
+    var->name = arena_copy_string(fnctx ? &ast_arena : &cc1_arena, key, keylen);
 }
 
 static void push_var_name(Token *name, Obj *var) {

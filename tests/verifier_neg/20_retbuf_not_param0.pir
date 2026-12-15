@@ -1,10 +1,13 @@
-// MODE: HIR
-// EXPECT_ERR: retbuf must be parameter 0
-target "x86_64-unknown-linux-gnu"
+; MODE: HIR
+; EXPECT_ERR: retbuf must be parameter 0
+.target "x86_64-unknown-linux-gnu"
 
-type @Point = { i32, i32 }
+.type @Point, struct
+    .field i32
+    .field i32
+.endtype
 
-func @bad(%x: i32, %out: retbuf(@Point)) -> void cc "c" {
-.entry:
+.proc @bad (%x: i32, %out: retbuf(@Point)) : void, cc "c"
+entry:
     ret
-}
+.endproc

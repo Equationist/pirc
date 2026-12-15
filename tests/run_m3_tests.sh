@@ -11,7 +11,7 @@ for f in tests/lowering_layout/*.pir; do
     echo "  LAYOUT $f"
     layout_out=$("$PIRC" --dump-layout "$f")
     # Verify every EXPECT_LAYOUT line matches computed layout
-    sed -n 's|^// EXPECT_LAYOUT: ||p' "$f" | tr -d '\r' | while IFS= read -r want; do
+    sed -n 's|^; EXPECT_LAYOUT: ||p' "$f" | tr -d '\r' | while IFS= read -r want; do
         if ! printf '%s\n' "$layout_out" | grep -Fqx "$want"; then
             echo "FAIL: $f layout mismatch"
             echo "  expected line: $want"
@@ -27,13 +27,19 @@ for f in tests/lowering_layout/*.pir; do
     diff -u build/m3_lir.pir build/m3_lir2.pir
 
     # Check EXPECT_GLOBAL_LIR directives if present
-    sed -n 's|^// EXPECT_GLOBAL_LIR: ||p' "$f" | tr -d '\r' | while IFS= read -r gspec; do
+    sed -n 's|^; EXPECT_GLOBAL_LIR: ||p' "$f" | tr -d '\r' | while IFS= read -r gspec; do
         gname=$(printf '%s' "$gspec" | awk '{print $1}')
         gbytes=$(printf '%s' "$gspec" | sed -n 's/.*bytes=\([0-9]*\).*/\1/p')
         galign=$(printf '%s' "$gspec" | sed -n 's/.*align=\([0-9]*\).*/\1/p')
-        want_line="$gname = global [$gbytes] = zeroinit, align $galign"
-        if ! grep -Fq "$want_line" build/m3_lir.pir; then
-            echo "FAIL: $f missing flattened global '$want_line'"
+        want_hdr=".data $gname, align $galign"
+        if ! awk -v hdr="$want_hdr" -v bytes="$gbytes" '
+            $0 == hdr { in_g = 1; next }
+            in_g && $1 == ".zero" && $2 == bytes { got_zero = 1; next }
+            in_g && $1 == ".enddata" { if (got_zero) found = 1; in_g = 0; got_zero = 0; next }
+            in_g { in_g = 0; got_zero = 0 }
+            END { exit !found }
+        ' build/m3_lir.pir; then
+            echo "FAIL: $f missing flattened global '$want_hdr' / '.zero $gbytes' / '.enddata'"
             cat build/m3_lir.pir
             exit 1
         fi
@@ -42,7 +48,7 @@ done
 
 echo "[M3 gate] Running HIR -> LIR -> interp differential tests across default/scalar/minimal/avx2..."
 for f in tests/hir_exec/*.pir; do
-    exp=$(sed -n 's|^// EXPECT_RET: ||p' "$f" | tr -d '\r' | head -n 1)
+    exp=$(sed -n 's|^; EXPECT_RET: ||p' "$f" | tr -d '\r' | head -n 1)
     if [ -z "$exp" ]; then exp=0; fi
     profiles="default scalar minimal"
     if grep -q "TEST_SIMD_CAPS:.*256" "$f"; then

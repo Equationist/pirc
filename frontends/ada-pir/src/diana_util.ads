@@ -157,4 +157,14 @@ package Diana_Util is
    -- Safe discriminant list accessor for record type specs
    function Rec_Disc_S (BT : TREE) return TREE;
 
+   -- Safe source position extraction (line, col) from any DIANA AST node
+   procedure Get_Source_Pos
+     (Node  : TREE;
+      Line  : out Natural;
+      Col   : out Natural;
+      Valid : out Boolean);
+
+   -- Extract source file path from DIANA User_Root (or empty string if unavailable)
+   function Get_Source_File_Name (User_Root : TREE) return String;
+
 end Diana_Util;

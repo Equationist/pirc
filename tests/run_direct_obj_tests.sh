@@ -79,10 +79,10 @@ if [ "$HAVE_X64" -eq 1 ] && cc $X64_CC_ARCH -std=c99 -O2 tests/windows_exec/win6
     HAVE_WIN_X64=1
 fi
 
-# Check whether a .pir file uses module_asm / naked_asm / DWARF debug records that require external assembler
+# Check whether a .pir file uses .asm / naked / DWARF debug records that require external assembler
 needs_ext_as() {
     local f="$1"
-    grep -Eq '(^module_asm|^file [0-9]+|naked_asm|@naked)' "$f"
+    grep -Eq '(^[[:space:]]*\.asm([[:space:]]|$)|^\.file[[:space:]]+[0-9]+|^\.proc.*,[[:space:]]*naked([^A-Za-z0-9_]|$))' "$f"
 }
 
 run_darwin_suite() {

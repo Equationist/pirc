@@ -97,7 +97,7 @@ begin
   WriteLn('  --unit-path=<dir>      Add unit search directory (repeatable)');
   WriteLn('  -d, --define <sym>     Define conditional compilation symbol');
   WriteLn('  --pirc=<path>          Override pirc binary path (or set $PIRC)');
-  WriteLn('  -g, --debug            Emit PIR loc directives and enable debug mode');
+  WriteLn('  -g, --debug            Emit PIR .loc/.dbg_* debug info and enable debug mode');
   WriteLn('  -o, --output <path>    Output file path');
   WriteLn('  -l<lib>                Link extra library');
   WriteLn('  -h, --help             Show this help');

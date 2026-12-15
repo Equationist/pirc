@@ -1,10 +1,7 @@
-target "powerpc-unknown-elf"
+.target "powerpc-unknown-elf"
 
-// High register pressure (GP + FP spilling), >8 GP/FP call args,
-// alloca_dyn, i128 arithmetic/div/rem/shifts, and big-endian sub-word + word + 64-bit atomics.
-
-func @sum_12_i32(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6: i32, %a7: i32, %a8: i32, %a9: i32, %a10: i32, %a11: i32) -> i32 cc "c" nounwind {
-.entry:
+.proc @sum_12_i32 (%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6: i32, %a7: i32, %a8: i32, %a9: i32, %a10: i32, %a11: i32) : i32, cc "c", nounwind
+entry:
     %s0 = add.i32 %a0, %a1
     %s1 = add.i32 %a2, %a3
     %s2 = add.i32 %a4, %a5
@@ -17,10 +14,10 @@ func @sum_12_i32(%a0: i32, %a1: i32, %a2: i32, %a3: i32, %a4: i32, %a5: i32, %a6
     %u0 = add.i32 %t0, %t1
     %u1 = add.i32 %u0, %t2
     ret %u1
-}
+.endproc
 
-func @sum_10_f64(%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64) -> f64 cc "c" nounwind {
-.entry:
+.proc @sum_10_f64 (%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6: f64, %f7: f64, %f8: f64, %f9: f64) : f64, cc "c", nounwind
+entry:
     %a = fadd.f64 %f0, %f1
     %b = fadd.f64 %f2, %f3
     %c = fadd.f64 %f4, %f5
@@ -31,10 +28,10 @@ func @sum_10_f64(%f0: f64, %f1: f64, %f2: f64, %f3: f64, %f4: f64, %f5: f64, %f6
     %abcd = fadd.f64 %ab, %cd
     %r = fadd.f64 %abcd, %e
     ret %r
-}
+.endproc
 
-func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
-.entry:
+.proc @test_gp_spill_and_atomics (%base: i32) : i32, nounwind
+entry:
     %v00 = add.i32 %base, 1
     %v01 = add.i32 %base, 2
     %v02 = add.i32 %base, 3
@@ -61,10 +58,7 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %v23 = add.i32 %base, 24
     %v24 = add.i32 %base, 25
     %v25 = add.i32 %base, 26
-
     %csum = call @sum_12_i32(%v00, %v01, %v02, %v03, %v04, %v05, %v06, %v07, %v08, %v09, %v10, %v11)
-
-    // Sub-word (i8 at byte offset 1, i16 at byte offset 2) big-endian atomics + 64-bit atomics
     %ab = alloca i32, align 4
     store.i32 0, %ab, align 4
     %ab1 = ptr_add.i32 %ab, 1 [inbounds]
@@ -76,7 +70,6 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %old8_32 = zext.i32 %old8
     %cas8_old_32 = zext.i32 %cas8_old
     %cas8_ok_32 = zext.i32 %cas8_ok
-
     %ah = alloca i32, align 4
     store.i32 0, %ah, align 4
     %ah2 = ptr_add.i32 %ah, 2 [inbounds]
@@ -88,7 +81,6 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %old16_32 = zext.i32 %old16
     %cas16_old_32 = zext.i32 %cas16_old
     %cas16_ok_32 = zext.i32 %cas16_ok
-
     %a64 = alloca i64, align 8
     %k1 = const.i64 1000000000000
     %k2 = const.i64 500
@@ -101,7 +93,6 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %d64 = sub.i64 %v64, %o64
     %d64_32 = trunc.i32 %d64
     %c64_ok_32 = zext.i32 %c64_ok
-
     %p0 = add.i32 %v00, %v01
     %p1 = add.i32 %v02, %v03
     %p2 = add.i32 %v04, %v05
@@ -115,7 +106,6 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %pa = add.i32 %v20, %v21
     %pb = add.i32 %v22, %v23
     %pc = add.i32 %v24, %v25
-
     %q0 = add.i32 %p0, %p1
     %q1 = add.i32 %p2, %p3
     %q2 = add.i32 %p4, %p5
@@ -128,56 +118,51 @@ func @test_gp_spill_and_atomics(%base: i32) -> i32 nounwind {
     %q9 = add.i32 %q6, %q7
     %qa = add.i32 %q8, %pc
     %all_v = add.i32 %q9, %qa
-
     %a8_sum = add.i32 %old8_32, %cas8_old_32
     %a8_sum2 = add.i32 %a8_sum, %cas8_ok_32
     %a8_sum3 = add.i32 %a8_sum2, %b1_32
-
     %a16_sum = add.i32 %old16_32, %cas16_old_32
     %a16_sum2 = add.i32 %a16_sum, %cas16_ok_32
     %a16_sum3 = add.i32 %a16_sum2, %h2_32
-
     %r0 = add.i32 %all_v, %csum
     %r1 = add.i32 %r0, %a8_sum3
     %r2 = add.i32 %r1, %a16_sum3
     %r3 = add.i32 %r2, %d64_32
     %r4 = add.i32 %r3, %c64_ok_32
     ret %r4
-}
+.endproc
 
-func @test_fp_spill_and_alloca_dyn(%n: i32) -> i32 nounwind {
-.entry:
+.proc @test_fp_spill_and_alloca_dyn (%n: i32) : i32, nounwind
+entry:
     %buf = alloca_dyn %n, align 16
     store.i32 42, %buf, align 4
-
-    %f0  = const.f64 1.0
-    %f1  = const.f64 2.0
-    %f2  = const.f64 3.0
-    %f3  = const.f64 4.0
-    %f4  = const.f64 5.0
-    %f5  = const.f64 6.0
-    %f6  = const.f64 7.0
-    %f7  = const.f64 8.0
-    %f8  = const.f64 9.0
-    %f9  = const.f64 10.0
+    %f0 = const.f64 1.0
+    %f1 = const.f64 2.0
+    %f2 = const.f64 3.0
+    %f3 = const.f64 4.0
+    %f4 = const.f64 5.0
+    %f5 = const.f64 6.0
+    %f6 = const.f64 7.0
+    %f7 = const.f64 8.0
+    %f8 = const.f64 9.0
+    %f9 = const.f64 10.0
     %f10 = const.f64 11.0
     %f11 = const.f64 12.0
     %f12 = const.f64 13.0
     %f13 = const.f64 14.0
-
     %s = call @sum_10_f64(%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7, %f8, %f9)
     %t0 = fadd.f64 %f10, %f11
     %t1 = fadd.f64 %f12, %f13
     %t2 = fadd.f64 %t0, %t1
     %tot = fadd.f64 %s, %t2
-    %ti = fptosi.i32 %tot [sat]
+    %ti = fptosi.i32 %tot
     %b0 = load.i32 %buf, align 4
     %res = add.i32 %ti, %b0
     ret %res
-}
+.endproc
 
-func @test_i128(%a: i64, %b: i64) -> i32 nounwind {
-.entry:
+.proc @test_i128 (%a: i64, %b: i64) : i32, nounwind
+entry:
     %x = zext.i128 %a
     %y = zext.i128 %b
     %c40 = const.i128 40
@@ -191,30 +176,27 @@ func @test_i128(%a: i64, %b: i64) -> i32 nounwind {
     %r32 = trunc.i32 %r
     %out = add.i32 %r32, %ok1_32
     ret %out
-}
+.endproc
 
-export func @main() -> i32 cc "c" {
-.entry:
+.proc export @main () : i32, cc "c"
+entry:
     %r1 = call @test_gp_spill_and_atomics(1)
     %c1 = cmp_eq.i32 %r1, 1557
-    br %c1, .ok1, .fail1
-.fail1:
+    br %c1, ok1, fail1
+fail1:
     ret 1
-
-.ok1:
+ok1:
     %r2 = call @test_fp_spill_and_alloca_dyn(64)
     %c2 = cmp_eq.i32 %r2, 147
-    br %c2, .ok2, .fail2
-.fail2:
+    br %c2, ok2, fail2
+fail2:
     ret 2
-
-.ok2:
+ok2:
     %r3 = call @test_i128(1000, 7)
     %c3 = cmp_eq.i32 %r3, 6
-    br %c3, .ok3, .fail3
-.fail3:
+    br %c3, ok3, fail3
+fail3:
     ret 3
-
-.ok3:
+ok3:
     ret 0
-}
+.endproc

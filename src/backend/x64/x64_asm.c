@@ -1254,6 +1254,9 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
 
     ctx->fp_pool.len = 0u;
     PirDwarfLocState loc_st = { 0u, false };
+    bool emit_cfi = (!mf->omit_fp && pir_asm_obj_format(target) != PIR_OBJ_COFF);
+    bool cfi_push_emitted = false;
+    bool cfi_fp_emitted   = false;
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
@@ -1293,6 +1296,21 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             }
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
             emit_inst(ctx, mf, ins);
+            if (b == 0u && emit_cfi) {
+                if (!cfi_push_emitted && ins->op == MI_X64_PUSH &&
+                    ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
+                    ins->ops[0].u.preg == X64_RBP) {
+                    fputs("\t.cfi_def_cfa_offset 16\n", out);
+                    fputs("\t.cfi_offset rbp, -16\n", out);
+                    cfi_push_emitted = true;
+                } else if (cfi_push_emitted && !cfi_fp_emitted &&
+                           ins->op == MI_X64_MOV_RSP && ins->aux_id == 0u &&
+                           ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
+                           ins->ops[0].u.preg == X64_RBP) {
+                    fputs("\t.cfi_def_cfa_register rbp\n", out);
+                    cfi_fp_emitted = true;
+                }
+            }
         }
     }
 

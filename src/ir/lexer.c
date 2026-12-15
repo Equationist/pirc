@@ -303,7 +303,7 @@ PirToken pir_lexer_next(PirLexer *lex) {
         if (c == ' ' || c == '\t' || c == '\r') {
             skipped_ws = true;
             advance(lex);
-        } else if (c == '/' && peek(lex, 1) == '/') {
+        } else if (c == ';') {
             skipped_ws = true;
             while (lex->pos < lex->len && peek(lex, 0) != '\n') {
                 advance(lex);
@@ -317,7 +317,7 @@ PirToken pir_lexer_next(PirLexer *lex) {
     memset(&tok, 0, sizeof(tok));
     tok.line     = lex->line;
     tok.col      = lex->col;
-    tok.attached = !skipped_ws && lex->pos > 0u;
+    tok.attached = !skipped_ws && lex->col > 1u;
 
     if (lex->pos >= lex->len) {
         tok.kind = TOK_EOF;
@@ -331,8 +331,6 @@ PirToken pir_lexer_next(PirLexer *lex) {
         return tok;
     }
 
-    if (c == '{') { advance(lex); tok.kind = TOK_LBRACE;   return tok; }
-    if (c == '}') { advance(lex); tok.kind = TOK_RBRACE;   return tok; }
     if (c == '(') { advance(lex); tok.kind = TOK_LPAREN;   return tok; }
     if (c == ')') { advance(lex); tok.kind = TOK_RPAREN;   return tok; }
     if (c == '[') { advance(lex); tok.kind = TOK_LBRACKET; return tok; }
@@ -341,16 +339,8 @@ PirToken pir_lexer_next(PirLexer *lex) {
     if (c == ':') { advance(lex); tok.kind = TOK_COLON;    return tok; }
     if (c == '=') { advance(lex); tok.kind = TOK_EQ;       return tok; }
     if (c == '+') { advance(lex); tok.kind = TOK_PLUS;     return tok; }
-    if (c == '<') { advance(lex); tok.kind = TOK_LT;       return tok; }
-    if (c == '>') { advance(lex); tok.kind = TOK_GT;       return tok; }
 
     if (c == '-') {
-        if (peek(lex, 1) == '>') {
-            advance(lex);
-            advance(lex);
-            tok.kind = TOK_ARROW;
-            return tok;
-        }
         if (isdigit((unsigned char)peek(lex, 1))) {
             advance(lex);
             return lex_number(lex, true, tok.line, tok.col, tok.attached);
@@ -382,11 +372,6 @@ PirToken pir_lexer_next(PirLexer *lex) {
             tok.kind = TOK_ELLIPSIS;
             return tok;
         }
-        if (peek(lex, 1) == '.') {
-            advance(lex); advance(lex);
-            tok.kind = TOK_DOTDOT;
-            return tok;
-        }
         advance(lex);
         if (isdigit((unsigned char)peek(lex, 0))) {
             PirToken nt = lex_number(lex, false, tok.line, tok.col, tok.attached);
@@ -407,7 +392,7 @@ PirToken pir_lexer_next(PirLexer *lex) {
             return tok;
         }
         while (is_ident_cont((unsigned char)peek(lex, 0))) advance(lex);
-        tok.kind = TOK_LABEL;
+        tok.kind = TOK_DOT_IDENT;
         tok.len  = lex->pos - start;
         tok.text = pir_arena_strndup(lex->arena, lex->src + start, tok.len);
         return tok;
@@ -497,16 +482,6 @@ PirToken pir_lexer_next(PirLexer *lex) {
             tok.text = s;
             tok.len  = slen;
             return tok;
-        }
-        if (isdigit((unsigned char)peek(lex, 0))) {
-            PirToken nt = lex_number(lex, false, tok.line, tok.col, tok.attached);
-            if (nt.kind != TOK_INT || nt.int_neg || nt.int_hi != 0u) {
-                pir_diag_error(lex->diag, tok.line, tok.col, "expected unsigned byte offset after '@'");
-                tok.kind = TOK_ERR;
-                return tok;
-            }
-            nt.kind = TOK_AT_INT;
-            return nt;
         }
         size_t start = lex->pos;
         if (!is_ident_start((unsigned char)peek(lex, 0))) {

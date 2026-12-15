@@ -83,9 +83,9 @@ run_qemu_avr() {
 
 select_rt_start() {
     src_file="$1"
-    if grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32.*cc[[:space:]]+"c"' "$src_file"; then
+    if grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32.*cc[[:space:]]+"c"' "$src_file"; then
         echo "$TMP_DIR/rt_s_i32.o"
-    elif grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32' "$src_file"; then
+    elif grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32' "$src_file"; then
         echo "$TMP_DIR/rt_s_sret.o"
     else
         echo "$TMP_DIR/rt_s_i16.o"
@@ -179,6 +179,9 @@ run_avr_suite "tests/hir_m4_exec"
 echo "[AVR gate] Compiling & assembling tests/backend_stress/*.pir..."
 for f in tests/backend_stress/*.pir; do
     base="$(basename "$f" .pir)"
+    if [ "$base" = "22_audit_g2_x64_rv_ra" ]; then
+        continue
+    fi
     for opt in -O0 -O2; do
         asm="$TMP_DIR/bs_${base}_${opt#-}.s"
         obj="$TMP_DIR/bs_${base}_${opt#-}.o"

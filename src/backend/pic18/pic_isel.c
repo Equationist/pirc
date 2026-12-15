@@ -39,7 +39,6 @@ typedef struct {
     uint32_t *blk_map;
     uint32_t  cur_mblk;
 
-    MVReg     multi_ret_vreg;
     PirInstId *val_def_inst;
     uint32_t  *val_def_blk;
     uint32_t  *val_uses;
@@ -493,14 +492,11 @@ static void emit_call_inst(PicISelCtx *c, const PirInst *inst) {
     PirCallSigInfo csig;
     pir_isel_collect_call_sig(c->mod, inst, &csig);
     bool is_variadic               = csig.is_variadic;
-    PirCabiRetInfo cabi_ret        = csig.cabi_ret;
     PirType ret_ty                 = csig.ret_type;
     const PirParamDecl *cal_params = csig.params;
     uint32_t cal_param_cnt         = csig.param_count;
 
-    bool is_multi_ret = (cabi_ret.kind == PIR_CABI_RET_MULTI_REG && cabi_ret.reg_count > 0u);
-    uint32_t first_arg = is_multi_ret ? 2u : 1u;
-    MVReg multi_buf = is_multi_ret ? mat_op(c, &inst->operands[1], loc) : MVREG_NONE;
+    uint32_t first_arg = 1u;
     MVReg ind_target = is_ind ? mat_op(c, &inst->operands[0], loc) : MVREG_NONE;
 
     uint32_t nargs = (inst->operand_count > first_arg) ? (inst->operand_count - first_arg) : 0u;
@@ -513,7 +509,7 @@ static void emit_call_inst(PicISelCtx *c, const PirInst *inst) {
 
     for (uint32_t i = 0u; i < nargs; ++i) {
         const PirOperand *aop = &inst->operands[first_arg + i];
-        uint32_t pi = is_multi_ret ? (i + 1u) : i;
+        uint32_t pi = i;
         if (cal_params && pi < cal_param_cnt && cal_params[pi].abi_byval_size > 0u) {
             byval_sz[i] = cal_params[pi].abi_byval_size;
         }
@@ -584,46 +580,40 @@ static void emit_call_inst(PicISelCtx *c, const PirInst *inst) {
         emit(c, pc);
     }
 
-    if (is_ind) {
-        MInst ic = minst_make_1(MI_AVR_ICALL, 2u, loc, mop_vreg_use(ind_v));
-        ic.is_call = true;
-        emit(c, ic);
-    } else {
-        MInst cl = minst_make_1(MI_AVR_CALL, 2u, loc,
-            mop_sym(inst->operands[0].u.sym.name, 0, true, false, false));
-        cl.is_call = true;
-        emit(c, cl);
+    uint32_t rc = pir_inst_result_count(inst);
+    if (rc == 1u && ret_ty.kind == PIR_TYPE_SCALAR && ret_ty.u.scalar == PIR_SCALAR_VOID) {
+        rc = 0u;
     }
+    if (rc > 4u) rc = 4u;
+
+    MInst call_ins;
+    if (is_ind) {
+        call_ins = minst_make_1(MI_AVR_ICALL, 2u, loc, mop_vreg_use(ind_v));
+    } else {
+        call_ins = minst_make_1(MI_AVR_CALL, 2u, loc,
+            mop_sym(inst->operands[0].u.sym.name, 0, true, false, false));
+    }
+    call_ins.is_call = true;
+    for (uint32_t k = 0u; k < rc; ++k) {
+        if (call_ins.op_count < MINST_MAX_OPS) {
+            call_ins.ops[call_ins.op_count++] = mop_preg_def(PIC_ARG_REGS[k]);
+        }
+    }
+    emit(c, call_ins);
 
     if (out_bytes > 0u) {
         emit(c, minst_make_1(MI_CALL_ADJ_UP, 2u, loc, mop_imm((int64_t)out_bytes)));
     }
 
-    if (is_multi_ret) {
-        uint32_t rc = cabi_ret.reg_count;
-        if (rc > 4u) rc = 4u;
-        MVReg rvs[4];
-        for (uint32_t k = 0u; k < rc; ++k) {
-            rvs[k] = new_gp(c);
-            emit(c, minst_make_2(MI_COPY, 2u, loc,
-                mop_vreg_def(rvs[k]), mop_preg_use(PIC_ARG_REGS[k])));
-        }
-        uint64_t off = 0u;
-        for (uint32_t k = 0u; k < rc; ++k) {
-            uint8_t rw = pic_val_width(cabi_ret.regs[k]);
-            MInst st = minst_make_3(MI_AVR_ST, rw, loc,
-                mop_vreg_use(rvs[k]), mop_vreg_use(multi_buf), mop_imm((int64_t)off));
-            st.aux_width = rw;
-            emit(c, st);
-            off += rw;
-        }
-    } else if (inst->results[0] != PIR_INVALID_ID &&
-               !(ret_ty.kind == PIR_TYPE_SCALAR && ret_ty.u.scalar == PIR_SCALAR_VOID)) {
-        MVReg rv = c->val_vreg[inst->results[0]];
+    for (uint32_t k = 0u; k < rc; ++k) {
+        PirValueId rvid = pir_inst_result(inst, k);
+        if (rvid == PIR_INVALID_ID) continue;
+        MVReg rv = c->val_vreg[rvid];
+        MPReg rpreg = PIC_ARG_REGS[k];
         if (c->mf->vregs.data[rv].hint_preg == MREG_NONE) {
-            c->mf->vregs.data[rv].hint_preg = PIC_R0;
+            c->mf->vregs.data[rv].hint_preg = rpreg;
         }
-        emit(c, minst_make_2(MI_COPY, 2u, loc, mop_vreg_def(rv), mop_preg_use(PIC_R0)));
+        emit(c, minst_make_2(MI_COPY, 2u, loc, mop_vreg_def(rv), mop_preg_use(rpreg)));
     }
 
     free(byval_sz);
@@ -720,6 +710,13 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
                          ? pir_isel_eval_imm_u16(&inst->operands[0]) : 0u;
             if (w == 1u) v &= 0xFFu;
             emit_li(c, dst, v, w, loc);
+            return;
+        }
+
+        case PIR_OP_COPY: {
+            MVReg dst = c->val_vreg[inst->results[0]];
+            MVReg src = mat_op(c, &inst->operands[0], loc);
+            emit_copy(c, dst, src, loc);
             return;
         }
 
@@ -1414,35 +1411,30 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
         }
 
         case PIR_OP_RET: {
-            if (c->fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && c->multi_ret_vreg != MVREG_NONE) {
-                uint32_t rc = c->fn->cabi_ret.reg_count;
-                if (rc > 4u) rc = 4u;
-                MVReg lvs[4];
-                uint64_t off = 0u;
+            uint32_t rc = inst->operand_count;
+            if (rc > 4u) rc = 4u;
+            MInst ret_ins = minst_make(MI_AVR_RET, 2u, loc);
+            if (rc >= 1u) {
+                MVReg rvs[4];
                 for (uint32_t k = 0u; k < rc; ++k) {
-                    uint8_t rw = pic_val_width(c->fn->cabi_ret.regs[k]);
-                    lvs[k] = new_gp(c);
-                    MInst ld = minst_make_3(MI_AVR_LD, rw, loc,
-                        mop_vreg_def(lvs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)off));
-                    ld.aux_width = rw;
-                    emit(c, ld);
-                    off += rw;
-                }
-                for (uint32_t k = 0u; k < rc; ++k) {
-                    emit(c, minst_make_2(MI_COPY, 2u, loc,
-                        mop_preg_def(PIC_ARG_REGS[k]), mop_vreg_use(lvs[k])));
-                }
-            } else if (inst->operand_count > 0u) {
-                if (inst->operands[0].kind == PIR_OPER_VAL) {
-                    MVReg rvid = c->val_vreg[inst->operands[0].u.val];
-                    if (c->mf->vregs.data[rvid].hint_preg == MREG_NONE) {
-                        c->mf->vregs.data[rvid].hint_preg = PIC_R0;
+                    if (inst->operands[k].kind == PIR_OPER_VAL) {
+                        MVReg rvid = c->val_vreg[inst->operands[k].u.val];
+                        if (c->mf->vregs.data[rvid].hint_preg == MREG_NONE) {
+                            c->mf->vregs.data[rvid].hint_preg = PIC_ARG_REGS[k];
+                        }
+                    }
+                    rvs[k] = mat_op(c, &inst->operands[k], loc);
+                    if (c->mf->vregs.data[rvs[k]].hint_preg == MREG_NONE) {
+                        c->mf->vregs.data[rvs[k]].hint_preg = PIC_ARG_REGS[k];
                     }
                 }
-                MVReg rv = mat_op(c, &inst->operands[0], loc);
-                emit(c, minst_make_2(MI_COPY, 2u, loc, mop_preg_def(PIC_R0), mop_vreg_use(rv)));
+                for (uint32_t k = 0u; k < rc; ++k) {
+                    MPReg rpreg = PIC_ARG_REGS[k];
+                    emit(c, minst_make_2(MI_COPY, 2u, loc, mop_preg_def(rpreg), mop_vreg_use(rvs[k])));
+                    ret_ins.ops[ret_ins.op_count++] = mop_preg_use(rpreg);
+                }
             }
-            emit(c, minst_make(MI_AVR_RET, 2u, loc));
+            emit(c, ret_ins);
             return;
         }
 
@@ -1450,7 +1442,6 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
             emit(c, minst_make(MI_AVR_TRAP, 2u, loc));
             return;
 
-        case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             return;
@@ -1470,6 +1461,7 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC:
         case PIR_OP_SITOFP: case PIR_OP_UITOFP: case PIR_OP_FPTOSI: case PIR_OP_FPTOUI:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA: case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF: case PIR_OP_VA_COPY:
@@ -1503,7 +1495,6 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     c.mf             = out_mf;
     c.diag           = diag;
     c.ok             = true;
-    c.multi_ret_vreg = MVREG_NONE;
 
     uint32_t nvals = fn->values.len;
     uint32_t nblks = fn->blocks.len;
@@ -1539,10 +1530,12 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
-            for (uint32_t r = 0u; r < 2u; ++r) {
-                if (inst->results[r] != PIR_INVALID_ID) {
-                    c.val_def_inst[inst->results[r]] = iid;
-                    c.val_def_blk[inst->results[r]]  = b;
+            uint32_t nr = pir_inst_result_count(inst);
+            for (uint32_t r = 0u; r < nr; ++r) {
+                PirValueId rv = pir_inst_result(inst, r);
+                if (rv != PIR_INVALID_ID) {
+                    c.val_def_inst[rv] = iid;
+                    c.val_def_blk[rv]  = b;
                 }
             }
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
@@ -1617,13 +1610,10 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     }
 
     /* Pass 3: materialize incoming function arguments in entry block.
-     * Copy incoming register args FIRST, then stack args, then multi_ret_vreg
+     * Copy incoming register args FIRST, then stack args
      * so incoming ABI arg regs do not spuriously interfere with entry allocas. */
     c.cur_mblk = 0u;
-    bool is_multi_ret = (fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && fn->cabi_ret.reg_count > 0u);
-    uint32_t first_p = is_multi_ret ? 1u : 0u;
-
-    uint32_t nparams = (fn->param_count > first_p) ? (fn->param_count - first_p) : 0u;
+    uint32_t nparams = fn->param_count;
     uint64_t *p_byval = nparams ? (uint64_t *)calloc(nparams, sizeof(uint64_t)) : NULL;
     uint8_t  *p_grp   = nparams ? (uint8_t *)calloc(nparams, sizeof(uint8_t)) : NULL;
     MPReg    *p_regs  = nparams ? (MPReg *)calloc(nparams, sizeof(MPReg)) : NULL;
@@ -1631,7 +1621,7 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     if (nparams && (!p_byval || !p_grp || !p_regs || !p_off)) abort();
 
     for (uint32_t i = 0u; i < nparams; ++i) {
-        const PirParamDecl *pd = &fn->params[first_p + i];
+        const PirParamDecl *pd = &fn->params[i];
         p_byval[i] = pd->abi_byval_size;
         p_grp[i]   = pd->abi_group_words;
     }
@@ -1640,14 +1630,14 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
 
     for (uint32_t i = 0u; i < nparams; ++i) {
         if (p_regs[i] == MREG_NONE) continue;
-        const PirParamDecl *pd = &fn->params[first_p + i];
+        const PirParamDecl *pd = &fn->params[i];
         MVReg pv = c.val_vreg[pd->val_id];
         out_mf->vregs.data[pv].hint_preg = p_regs[i];
         emit(&c, minst_make_2(MI_COPY, 2u, 0u, mop_vreg_def(pv), mop_preg_use(p_regs[i])));
     }
     for (uint32_t i = 0u; i < nparams; ++i) {
         if (p_regs[i] != MREG_NONE) continue;
-        const PirParamDecl *pd = &fn->params[first_p + i];
+        const PirParamDecl *pd = &fn->params[i];
         MVReg pv = c.val_vreg[pd->val_id];
         if (p_byval[i] > 0u) {
             emit(&c, minst_make_2(MI_INARG_ADDR, 2u, 0u, mop_vreg_def(pv), mop_imm(p_off[i])));
@@ -1659,13 +1649,6 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     free(p_grp);
     free(p_regs);
     free(p_off);
-
-    if (is_multi_ret && fn->param_count > 0u) {
-        uint32_t slot = mfunc_add_slot(out_mf, fn->cabi_ret.agg_size > 0u ? fn->cabi_ret.agg_size : 2u, 2u, false);
-        c.multi_ret_vreg = c.val_vreg[fn->params[0].val_id];
-        emit(&c, minst_make_3(MI_FRAME_ADDR, 2u, 0u,
-            mop_vreg_def(c.multi_ret_vreg), mop_slot(slot), mop_imm(0)));
-    }
 
     /* Pass 4: lower every block's instructions. */
     for (uint32_t b = 0u; b < nblks && c.ok; ++b) {

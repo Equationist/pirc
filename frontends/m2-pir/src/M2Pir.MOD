@@ -15,7 +15,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
        ObjPtr, StrPtr, ParPtr, ConstValue, StrForm, ObjClass;
   FROM M2SA IMPORT
        Symbol, sym, id, numtyp, intval, dblval, realval, lrlval, source, IdBuf,
-       scanerr, errCount, InitScanner, GetSym, Diff, KeepId, Mark;
+       scanerr, errCount, curLine, curCol, InitScanner, GetSym, Diff, KeepId, Mark;
   FROM M2TA IMPORT
        topScope, Scope, NewObj, NewStr, NewPar, NewImp,
        NewScope, CloseScope, Find, FindImport, FindInScope, CheckUDP,
@@ -42,7 +42,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
        LongVal, WordVal, SetConInt, ConvertTyp, GenHalt,
        EmitProcPrologue, EmitReturn, InitM2HM;
   FROM M2LA IMPORT
-       SetTarget, InitM2LM, NewLabel, AllocString,
+       SetTarget, SetDebugInfo, SetSourceFile, EmitLoc,
+       InitM2LM, NewLabel, AllocString,
        BeginFunc, BeginInitFunc, EmitLabelDef, EndFunc,
        RecordLocalInit, OutPirFile;
   IMPORT M2RT;
@@ -910,9 +911,10 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         VAR cx: Item; n: INTEGER;
             dispLbl, elseLbl, endLbl, armLbl: INTEGER;
             caseReg: LONGINT;
+            isSigned: BOOLEAN;
             tab: ARRAY [0..NofCases-1] OF LabelRange;
       BEGIN n := 0; endLbl := 0;
-        Expression(cx); GenCase1(cx, dispLbl, caseReg); CheckSym(of, 23);
+        Expression(cx); GenCase1(cx, dispLbl, caseReg, isSigned); CheckSym(of, 23);
         LOOP
           IF sym < bar THEN
             armLbl := NewLabel();
@@ -931,7 +933,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         ELSE
           GenHalt(1);
         END;
-        GenCase3(caseReg, dispLbl, elseLbl, endLbl, n, tab);
+        GenCase3(caseReg, dispLbl, elseLbl, endLbl, n, isSigned, tab);
       END CasePart;
 
       PROCEDURE ForPart;
@@ -970,6 +972,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
       LOOP
         IF sym < ident THEN err(35);
           REPEAT GetSym UNTIL sym >= ident
+        END;
+        IF (sym = ident) OR ((if <= sym) & (sym <= for)) THEN
+          EmitLoc(curLine, curCol);
         END;
         IF sym = ident THEN
           qualident(sobj); selector(sx, sobj);
@@ -1421,10 +1426,12 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         rngchk := FALSE;
       ELSIF StrEq(arg, "--overflow-check") OR StrEq(arg, "-V") THEN
         ovflchk := TRUE;
+      ELSIF StrEq(arg, "-g") THEN
+        SetDebugInfo(TRUE);
       ELSIF StrEq(arg, "--emit-pir") THEN
         (* default behavior *)
       ELSIF StrEq(arg, "--help") OR StrEq(arg, "-h") THEN
-        WriteErrString("Usage: m2-pir [--target=<triple>] [-I <dir>] [--out-dir <dir>] [-o <out>] [--no-range-check] <input.DEF|input.MOD>");
+        WriteErrString("Usage: m2-pir [--target=<triple>] [-I <dir>] [--out-dir <dir>] [-o <out>] [-g] [--no-range-check] <input.DEF|input.MOD>");
         WriteErrLn;
         M2RT.Halt(0);
       ELSIF arg[0] = "-" THEN
@@ -1455,6 +1462,7 @@ BEGIN
   END;
   sysmod^.key^.k0 := 0; sysmod^.key^.k1 := 0; sysmod^.key^.k2 := 0;
   InitScanner(inFile);
+  SetSourceFile(inFile);
   InitTableHandler;
   InitRef;
   InitM2LM;

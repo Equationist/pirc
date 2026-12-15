@@ -1,8 +1,8 @@
-// Roundtrip test for PIR v1.0 V1-M5: universal math, bitops, saturating,
-// volatile mem intrinsics, extended atomic_rmw, and i128 atomics.
+; Roundtrip test for PIR v1.0 V1-M5: universal math, bitops, saturating,
+; volatile mem intrinsics, extended atomic_rmw, and i128 atomics.
 
-func @test_int(%a: i32, %b: i32) -> i32 {
-.entry:
+.proc @test_int (%a: i32, %b: i32) : i32
+entry:
     %n0 = neg.i32 %a
     %n1 = not.i32 %n0
     %n2 = abs.i32 %n1
@@ -18,10 +18,10 @@ func @test_int(%a: i32, %b: i32) -> i32 {
     %n12 = rotr.i32 %n11, %b
     %n13 = bitrev.i32 %n12
     ret %n13
-}
+.endproc
 
-func @test_fp(%x: f64, %y: f64, %z: f64, %h: f16) -> f64 {
-.entry:
+.proc @test_fp (%x: f64, %y: f64, %z: f64, %h: f16) : f64
+entry:
     %f0 = fabs.f64 %x
     %f1 = fmin.f64 %f0, %y
     %f2 = fmax.f64 %f1, %z
@@ -29,17 +29,17 @@ func @test_fp(%x: f64, %y: f64, %z: f64, %h: f16) -> f64 {
     %f4 = fma.f64 %f3, %y, %z
     %f5 = floor.f64 %f4
     %f6 = ceil.f64 %f5
-    %f7 = trunc.f64 %f6
+    %f7 = ftrunc.f64 %f6
     %f8 = round.f64 %f7
     %h0 = fabs.f16 %h
     %h1 = fsqrt.f16 %h0
     %he = fpext.f64 %h1
     %r = fadd.f64 %f8, %he
     ret %r
-}
+.endproc
 
-func @test_vec(%v: v4i32, %w: v4i32, %fv: v4f32) -> v4i32 {
-.entry:
+.proc @test_vec (%v: v4i32, %w: v4i32, %fv: v4f32) : v4i32
+entry:
     %a = neg.v4i32 %v
     %b = not.v4i32 %a
     %c = add_sat_s.v4i32 %b, %w
@@ -47,13 +47,13 @@ func @test_vec(%v: v4i32, %w: v4i32, %fv: v4f32) -> v4i32 {
     %e = fptosi.v4i32 %d
     %r = min_s.v4i32 %c, %e
     ret %r
-}
+.endproc
 
-func @test_vol_and_atomics(%p: ptr, %q: ptr, %p128: ptr, %v: i32, %v128: i128) -> i32 {
-.entry:
+.proc @test_vol_and_atomics (%p: ptr, %q: ptr, %p128: ptr, %v: i32, %v128: i128) : i32
+entry:
     memcpy %p, %q, 16, align 4 [volatile]
     memmove %p, %q, 16, align 4 [volatile]
-    memset %p, 0x55, 16, align 4 [volatile]
+    memset %p, 85, 16, align 4 [volatile]
     %r0 = atomic_rmw.nand.i32 %p, %v [seq_cst]
     %r1 = atomic_rmw.min_s.i32 %p, %r0 [acq_rel]
     %r2 = atomic_rmw.min_u.i32 %p, %r1 [acquire]
@@ -65,7 +65,7 @@ func @test_vol_and_atomics(%p: ptr, %q: ptr, %p128: ptr, %v: i32, %v128: i128) -
     %o128, %ok = atomic_cmpxchg.i128 %p128, %a128, %v128 [seq_cst, acquire]
     %lo = trunc.i32 %o128
     %ok32 = zext.i32 %ok
-    %s0 = add.i32 %r4, %lo [wrap]
-    %s1 = add.i32 %s0, %ok32 [wrap]
+    %s0 = add.i32 %r4, %lo
+    %s1 = add.i32 %s0, %ok32
     ret %s1
-}
+.endproc

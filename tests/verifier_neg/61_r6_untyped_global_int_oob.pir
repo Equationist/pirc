@@ -1,8 +1,10 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-@g = data align 4 { 300 }
+.rodata @g, align 4
+    .bytes 300
+.enddata
 
-func @main() -> i32 {
-.entry:
+.proc @main () : i32
+entry:
     ret 0
-}
+.endproc

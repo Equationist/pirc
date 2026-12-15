@@ -165,7 +165,7 @@ done
 echo "[nim-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
 if "$NIM_PIR" -g --target="$HOST_TRIPLE" --emit-pir "$ROOT/tests/nim/t01_arith_and_bits.nim" -o "$DBG_PIR" \
-    && grep -q "^    loc 1," "$DBG_PIR" \
+    && grep -q "^    \.loc 1," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))

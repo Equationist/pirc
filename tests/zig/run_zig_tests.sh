@@ -120,7 +120,7 @@ echo "[zig-pir] Debug-mode safety & loc directives check..."
 DBG_PIR="$TMP_DIR/17_debug.pir"
 DBG_BIN="$TMP_DIR/17_debug_arm64"
 if "$ZIG_PIR" --zig-mode=Debug --target="$TARGET" --emit-pir "$ROOT/tests/zig/17_safety_debug_mode.zig" -o "$DBG_PIR" \
-    && grep -q "^    loc " "$DBG_PIR" \
+    && grep -q "^    \.loc " "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR" \
     && "$PIRC" --interp -O0 "$DBG_PIR" \
     && "$PIRC" --interp -O2 "$DBG_PIR" \

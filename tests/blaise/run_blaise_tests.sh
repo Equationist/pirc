@@ -188,7 +188,7 @@ done
 echo "[blaise-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
 if "$BLAISE_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/blaise/01_arith_and_bits.pas" -o "$DBG_PIR" \
-    && grep -q "^    loc 0," "$DBG_PIR" \
+    && grep -q "^    \.loc 0," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))

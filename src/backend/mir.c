@@ -30,6 +30,7 @@ void mfunc_destroy(MFunc *mf) {
     PIR_VEC_FREE(&mf->pcopies);
     PIR_VEC_FREE(&mf->jtables);
     PIR_VEC_FREE(&mf->vec_shuf_masks);
+    PIR_VEC_FREE(&mf->dbg_vars);
     pir_arena_destroy(&mf->arena);
 }
 
@@ -107,6 +108,10 @@ uint32_t mfunc_add_vec_shuf_mask(MFunc *mf, const uint8_t *bytes, uint8_t nbytes
     if (bytes && nbytes > 0u) memcpy(m.bytes, bytes, nbytes);
     PIR_VEC_PUSH(&mf->vec_shuf_masks, m);
     return id;
+}
+
+void mfunc_add_dbg_var(MFunc *mf, MVarBinding binding) {
+    PIR_VEC_PUSH(&mf->dbg_vars, binding);
 }
 
 static bool vec_contains_u32(const uint32_t *data, uint32_t len, uint32_t val) {

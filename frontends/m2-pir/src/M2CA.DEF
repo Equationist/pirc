@@ -24,9 +24,11 @@ DEFINITION MODULE M2CA; (* HS 19.4.85 / 21.3.91; WH 9.5.85 / 27.6.85 *)
   PROCEDURE GenResult(VAR x: Item; proc: ObjPtr);
   PROCEDURE GenReturn(proc: ObjPtr);
 
-  PROCEDURE GenCase1(VAR x: Item; VAR dispLbl: INTEGER; VAR caseReg: LONGINT);
+  PROCEDURE GenCase1(VAR x: Item; VAR dispLbl: INTEGER; VAR caseReg: LONGINT;
+                     VAR isSigned: BOOLEAN);
   PROCEDURE GenCase2(VAR endLbl: INTEGER);
   PROCEDURE GenCase3(caseReg: LONGINT; dispLbl, elseLbl, endLbl, n: INTEGER;
+                     isSigned: BOOLEAN;
                      VAR tab: ARRAY OF LabelRange);
 
   PROCEDURE GenFor1(v: Item; VAR e1: Item);

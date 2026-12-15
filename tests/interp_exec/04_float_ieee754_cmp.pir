@@ -1,9 +1,9 @@
-// MODE: LIR
-// EXPECT_RET: 19
-target "x86_64-unknown-linux-gnu"
+; MODE: LIR
+; EXPECT_RET: 19
+.target "x86_64-unknown-linux-gnu"
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %a = const.f64 3.5
     %b = const.f64 2.0
     %sum = fadd.f64 %a, %b
@@ -11,11 +11,9 @@ export func @main() -> i32 cc "c" nounwind {
     %prd = fmul.f64 %dif, 3.0 [fast]
     %quo = fdiv.f64 %prd, 2.0
     %neg = fneg.f64 %quo
-    // sum=5.5, dif=4.0, prd=12.0, quo=6.0, neg=-6.0
     %c1 = fcmp_oeq.f64 %neg, -6.0
     %c2 = fcmp_olt.f64 %neg, %a
     %c3 = fcmp_oge.f64 %quo, 6.0
-    // NaN behavior: ordered comparisons must be false, unordered must be true
     %nanv = const.f64 nan
     %o_eq = fcmp_oeq.f64 %nanv, %nanv
     %o_lt = fcmp_olt.f64 %nanv, 1.0
@@ -31,21 +29,18 @@ export func @main() -> i32 cc "c" nounwind {
     %m1 = and.i8 %k1, %k2
     %m2 = and.i8 %k3, %k4
     %ok1 = and.i8 %m1, %m2
-    br %ok1, .inf_test, .fail
-
-.inf_test:
+    br %ok1, inf_test, fail
+inf_test:
     %pinf = const.f64 inf
     %ninf = const.f64 -inf
     %i1 = fcmp_ogt.f64 %pinf, %quo
     %i2 = fcmp_olt.f64 %ninf, %quo
     %ok2 = and.i8 %i1, %i2
-    br %ok2, .done, .fail
-
-.done:
-    %qi = fptosi.i32 %quo [sat]
+    br %ok2, done, fail
+done:
+    %qi = fptosi.i32 %quo
     %res = add.i32 %qi, 13
     ret %res
-
-.fail:
+fail:
     trap
-}
+.endproc

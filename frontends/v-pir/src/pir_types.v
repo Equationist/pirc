@@ -7,7 +7,7 @@ import strings
 import v.ssa
 
 // PirTypeRegistry maps v.ssa TypeIDs into PIR v1.0.0 scalar types, aggregate
-// `type @vty_*` declarations, and deduplicated `sig @vsig_*` descriptors.
+// `.type @vty_*` declarations, and deduplicated `.sig @vsig_*` descriptors.
 struct PirTypeRegistry {
 mut:
 	m              &ssa.Module = unsafe { nil }
@@ -160,8 +160,20 @@ fn (r &PirTypeRegistry) pir_scalar(tid ssa.TypeID) string {
 	}
 }
 
+// pir_int_ext_attr returns 'signext' or 'zeroext' for i8/i16/i32 integer types
+// where signedness is known, or '' otherwise.
+fn (r &PirTypeRegistry) pir_int_ext_attr(tid ssa.TypeID, pir_ty string) string {
+	if pir_ty !in ['i8', 'i16', 'i32'] {
+		return ''
+	}
+	if !r.is_int(tid) {
+		return ''
+	}
+	return if r.is_unsigned(tid) { 'zeroext' } else { 'signext' }
+}
+
 // pir_type_ref returns the PIR type token usable inside struct/array definitions
-// or byval()/retbuf() attributes, emitting any needed `type @vty_<id>` declaration.
+// or byval()/retbuf() attributes, emitting any needed `.type @vty_<id>` declaration.
 fn (mut r PirTypeRegistry) pir_type_ref(tid ssa.TypeID) string {
 	if !r.is_aggregate(tid) {
 		return r.pir_scalar(tid)
@@ -190,16 +202,17 @@ fn (mut r PirTypeRegistry) ensure_agg_type(tid ssa.TypeID) string {
 		if t.len >= 0 && elem_tid > 0 && !r.is_void(elem_tid) && elem_size > 0
 			&& int(elem_tid) !in r.visiting_types {
 			elem_ref := r.pir_type_ref(elem_tid)
-			r.type_decls << 'type ${name} = [${t.len} x ${elem_ref}]'
+			r.type_decls << '.type ${name}, array, ${t.len}, ${elem_ref}'
 		} else {
 			sz := if total_size >= 0 { total_size } else { 0 }
-			r.type_decls << 'type ${name} = layout(size ${sz}, align ${total_align}) {}'
+			r.type_decls << '.type ${name}, layout, size ${sz}, align ${total_align}\n.endtype'
 		}
 	} else {
 		// struct_t (covers V structs, C structs with probed offsets, packed structs,
 		// unions, tuples, sum types, options, results, strings, arrays, maps).
 		sz := if total_size >= 0 { total_size } else { 0 }
-		mut field_parts := []string{}
+		mut tb := strings.new_builder(128)
+		tb.writeln('.type ${name}, layout, size ${sz}, align ${total_align}')
 		for fi in 0 .. t.fields.len {
 			ftid := t.fields[fi]
 			if ftid <= 0 || r.is_void(ftid) {
@@ -214,13 +227,10 @@ fn (mut r PirTypeRegistry) ensure_agg_type(tid ssa.TypeID) string {
 				continue
 			}
 			fref := r.pir_type_ref(ftid)
-			field_parts << '@${foff}: ${fref}'
+			tb.writeln('    .at ${foff}, ${fref}')
 		}
-		if field_parts.len == 0 {
-			r.type_decls << 'type ${name} = layout(size ${sz}, align ${total_align}) {}'
-		} else {
-			r.type_decls << 'type ${name} = layout(size ${sz}, align ${total_align}) { ${field_parts.join(', ')} }'
-		}
+		tb.write_string('.endtype')
+		r.type_decls << tb.str()
 	}
 
 	r.visiting_types.delete(id)
@@ -228,9 +238,9 @@ fn (mut r PirTypeRegistry) ensure_agg_type(tid ssa.TypeID) string {
 	return name
 }
 
-// intern_sig interns a PIR function signature `sig @vsig_N = (<params>) -> <ret> cc "c"`
+// intern_sig interns a PIR function signature `.sig @vsig_N (<params>) : <ret>, cc "c"[, signext|zeroext]`
 // and returns `@vsig_N`.
-fn (mut r PirTypeRegistry) intern_sig(param_specs []string, ret_spec string, is_variadic bool) string {
+fn (mut r PirTypeRegistry) intern_sig(param_specs []string, ret_spec string, ret_ext string, is_variadic bool) string {
 	mut p := strings.new_builder(64)
 	for i, ps in param_specs {
 		if i > 0 {
@@ -244,14 +254,19 @@ fn (mut r PirTypeRegistry) intern_sig(param_specs []string, ret_spec string, is_
 		}
 		p.write_string('...')
 	}
-	body := '(${p.str()}) -> ${ret_spec} cc "c"'
+	ret_attr := if ret_ext.len > 0 && ret_spec in ['i8', 'i16', 'i32'] {
+		', ${ret_ext}'
+	} else {
+		''
+	}
+	body := '(${p.str()}) : ${ret_spec}, cc "c"${ret_attr}'
 	if existing := r.sig_map[body] {
 		return existing
 	}
 	name := '@vsig_${r.next_sig_id}'
 	r.next_sig_id++
 	r.sig_map[body] = name
-	r.sig_decls << 'sig ${name} = ${body}'
+	r.sig_decls << '.sig ${name} ${body}'
 	return name
 }
 
@@ -289,33 +304,36 @@ fn known_c_variadic_fixed_count(c_name string) int {
 	}
 }
 
-// is_known_c_int_param_libc checks whether parameter `idx` of a well-known C
-// library function takes C `int` (i32) even if v.ssa registered it as `i64`.
-fn c_libc_param_override(c_name string, idx int) string {
+// c_libc_param_override returns (pir_type, ext_attr) when parameter `idx` of a
+// well-known C library function takes C `int`/`mode_t` (i32) even if v.ssa registered it as `i64`.
+fn c_libc_param_override(c_name string, idx int) (string, string) {
 	return match c_name {
 		'write', 'read', 'close', 'dup', 'isatty', 'exit', '_exit', 'putchar', 'strerror' {
-			if idx == 0 { 'i32' } else { '' }
+			if idx == 0 { 'i32', 'signext' } else { '', '' }
 		}
 		'dup2' {
-			if idx == 0 || idx == 1 { 'i32' } else { '' }
+			if idx == 0 || idx == 1 { 'i32', 'signext' } else { '', '' }
 		}
 		'open' {
-			if idx == 1 { 'i32' } else { '' }
+			if idx == 1 { 'i32', 'signext' } else { '', '' }
 		}
 		'memset' {
-			if idx == 1 { 'i32' } else { '' }
+			if idx == 1 { 'i32', 'signext' } else { '', '' }
 		}
-		'strchr', 'strrchr', 'fseek', 'setenv', 'access', 'mkdir', 'chmod' {
-			if idx == 1 { 'i32' } else { '' }
+		'strchr', 'strrchr', 'fseek', 'setenv', 'access' {
+			if idx == 1 { 'i32', 'signext' } else { '', '' }
+		}
+		'mkdir', 'chmod' {
+			if idx == 1 { 'i32', 'zeroext' } else { '', '' }
 		}
 		'waitpid' {
-			if idx == 0 || idx == 2 { 'i32' } else { '' }
+			if idx == 0 || idx == 2 { 'i32', 'signext' } else { '', '' }
 		}
 		'clock_gettime' {
-			if idx == 0 { 'i32' } else { '' }
+			if idx == 0 { 'i32', 'signext' } else { '', '' }
 		}
 		else {
-			''
+			'', ''
 		}
 	}
 }

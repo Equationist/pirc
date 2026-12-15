@@ -154,7 +154,7 @@ pir_buf_local(struct pir_buf *b, const char *name)
 void
 pir_buf_label(struct pir_buf *b, const char *name)
 {
-	pir_buf_puts(b, ".L_");
+	pir_buf_puts(b, "L_");
 	pir_buf_sanitized(b, name);
 }
 

@@ -1,8 +1,8 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @unreach_undef() -> i32 {
-.entry:
+.proc @unreach_undef () : i32
+entry:
     ret 0
-.dead:
+dead:
     ret %does_not_exist
-}
+.endproc

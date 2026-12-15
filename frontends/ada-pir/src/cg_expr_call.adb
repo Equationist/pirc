@@ -845,25 +845,14 @@ package body Cg_Expr_Call is
                if SI.Is_Function and then not SI.Ret_Composite then
                   Ret_Ext := To_Unbounded_String (C_Ret_Ext_Attr (Ctx, SI.Ret_Type));
                end if;
-               Want_S := To_Unbounded_String ("(" & P_Tys & ") -> " & Ret_S & To_String (Ret_Ext));
+               Want_S := To_Unbounded_String ("(" & P_Tys & ") : " & Ret_S & To_String (Ret_Ext));
                if To_String (Str_Str_Maps.Element (Ctx.C_Extern_Sigs, SI.Pir_Name)) /= To_String (Want_S) then
                   Ctx.C_Sig_Counter := Ctx.C_Sig_Counter + 1;
                   declare
                      Sig_N : constant String := "@__ada_csig_" & Img (Ctx.C_Sig_Counter);
-                     FP_R  : constant String := Next_Reg (Ctx.E, "cfp");
                   begin
-                     Add_Type_Decl (Ctx.E, "sig " & Sig_N & " = (" & P_Tys & ") -> " & Ret_S & " cc ""c""" & To_String (Ret_Ext));
-                     Emit_Inst (Ctx.E, FP_R & " = addr " & Sym);
-                     if Ret_Pir'Length > 0 then
-                        declare
-                           R : constant String := Next_Reg (Ctx.E, "crv");
-                        begin
-                           Emit_Inst (Ctx.E, R & " = call_indirect " & Sig_N & ", " & FP_R & "(" & To_String (MS.Args_Buf) & ")");
-                           RV := To_Unbounded_String (R);
-                        end;
-                     else
-                        Emit_Inst (Ctx.E, "call_indirect " & Sig_N & ", " & FP_R & "(" & To_String (MS.Args_Buf) & ")");
-                     end if;
+                     Add_Type_Decl (Ctx.E, ".sig " & Sig_N & " (" & P_Tys & ") : " & Ret_S & ", cc ""c""" & To_String (Ret_Ext));
+                     Emit_Call_Or_Invoke (Ctx, Sym & " : " & Sig_N, To_String (MS.Args_Buf), Ret_Pir, RV);
                      return;
                   end;
                end if;

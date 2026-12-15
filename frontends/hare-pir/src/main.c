@@ -63,7 +63,7 @@ usage(const char *argv0)
 		"  -O0 | -O1 | -O2        Optimization level for pirc (default: -O0)\n"
 		"  --target=<triple>      PIR target triple (default: host triple)\n"
 		"  --pirc=<path>          Override pirc binary path (or set $PIRC)\n"
-		"  -g, --debug            Emit PIR file/loc debug directives\n"
+		"  -g, --debug            Emit PIR .file/.loc/.dbg_* debug metadata\n"
 		"  -o, --output <path>    Output file path\n"
 		"  -l<lib>                Link extra library\n"
 		"  --no-rt                Do not auto-link hare_pir_rt.c\n"
@@ -287,7 +287,7 @@ append_file_skip_target(FILE *dst, const char *src_path)
 	}
 	char line[4096];
 	while (fgets(line, sizeof(line), f)) {
-		if (strncmp(line, "target ", 7) == 0) {
+		if (strncmp(line, ".target ", 8) == 0 || strncmp(line, "target ", 7) == 0) {
 			continue;
 		}
 		fputs(line, dst);

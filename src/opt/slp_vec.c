@@ -196,12 +196,6 @@ static bool slp_is_commutative(PirOpcode op) {
 }
 
 static uint32_t slp_vec_flags(PirOpcode op, uint32_t flags) {
-    if (op == PIR_OP_ADD || op == PIR_OP_SUB || op == PIR_OP_MUL) {
-        return PIR_FLAG_WRAP;
-    }
-    if (op == PIR_OP_SHL || op == PIR_OP_SHR || op == PIR_OP_SAR) {
-        return PIR_FLAG_MASK;
-    }
     if (op == PIR_OP_FADD || op == PIR_OP_FSUB || op == PIR_OP_FMUL ||
         op == PIR_OP_FDIV || op == PIR_OP_FMA) {
         return flags & PIR_FLAG_FAST;
@@ -1015,7 +1009,7 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
                                                red_sc, red_vc, lane_ext)) {
                 continue;
             }
-            uint32_t rflags = (ins->op == PIR_OP_ADD) ? PIR_FLAG_WRAP : PIR_FLAG_FAST;
+            uint32_t rflags = (ins->op == PIR_OP_ADD) ? PIR_FLAG_NONE : PIR_FLAG_FAST;
             PirOperand dummy_ptr;
             memset(&dummy_ptr, 0, sizeof(dummy_ptr));
             return slp_commit_block(ctx, root_ids, ngroups, (uint32_t)p, lane_ext, false,

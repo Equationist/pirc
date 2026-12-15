@@ -311,6 +311,51 @@ int intBitWidth(Type t)
     return 64;
 }
 
+// Target-agnostic C-ABI signext/zeroext attribute for i8/i16/i32 scalars where signedness is known.
+const(char)* cAbiExtAttr(Type t)
+{
+    if (!t)
+        return null;
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return null;
+    if (bt.ty == TY.Tint8 || bt.ty == TY.Tint16 || bt.ty == TY.Tint32)
+        return "signext";
+    if (bt.ty == TY.Tbool || bt.ty == TY.Tuns8 || bt.ty == TY.Tuns16 || bt.ty == TY.Tuns32 ||
+        bt.ty == TY.Tchar || bt.ty == TY.Twchar || bt.ty == TY.Tdchar)
+        return "zeroext";
+    return null;
+}
+
+// Map DMD Type to canonical PIR v1.0.0 `.dbg_base` metadata handle (or null for void).
+const(char)* dbgTypeIdFor(Type t)
+{
+    if (!t)
+        return null;
+    Type bt = baseTypeOf(t);
+    if (!bt)
+        return null;
+    if (bt.ty == TY.Tvoid || bt.ty == TY.Tnoreturn || bt.ty == TY.Terror)
+        return null;
+    if (bt.ty == TY.Tbool) return "!t_bool";
+    if (bt.ty == TY.Tint8) return "!t_i8";
+    if (bt.ty == TY.Tuns8) return "!t_u8";
+    if (bt.ty == TY.Tchar) return "!t_char";
+    if (bt.ty == TY.Tint16) return "!t_i16";
+    if (bt.ty == TY.Tuns16) return "!t_u16";
+    if (bt.ty == TY.Twchar) return "!t_wchar";
+    if (bt.ty == TY.Tint32) return "!t_i32";
+    if (bt.ty == TY.Tuns32) return "!t_u32";
+    if (bt.ty == TY.Tdchar) return "!t_dchar";
+    if (bt.ty == TY.Tint64) return "!t_i64";
+    if (bt.ty == TY.Tuns64) return "!t_u64";
+    if (bt.ty == TY.Tfloat32 || bt.ty == TY.Timaginary32) return "!t_f32";
+    if (bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80 ||
+        bt.ty == TY.Timaginary64 || bt.ty == TY.Timaginary80)
+        return "!t_f64";
+    return "!t_ptr";
+}
+
 Type elemTypeOf(Type t)
 {
     Type bt = baseTypeOf(t);

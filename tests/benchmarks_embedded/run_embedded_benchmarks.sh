@@ -72,9 +72,9 @@ __pir_i8051_call_main:
 EOF
 
 is_sret_main() {
-    if grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32.*cc[[:space:]]+"c"' "$1"; then
+    if grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32.*cc[[:space:]]+"c"' "$1"; then
         return 1
-    elif grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32' "$1"; then
+    elif grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32' "$1"; then
         return 0
     else
         return 1

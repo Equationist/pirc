@@ -198,7 +198,7 @@ done
 echo "[c3-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/03_debug.pir"
 if "$C3_PIR" --no-stdlib -g --target="$TARGET" --emit-pir "$ROOT/tests/c3/03_control_flow.c3" -o "$DBG_PIR" 2>"$TMP_DIR/dbg.err" \
-    && grep -q "^    loc 0," "$DBG_PIR" \
+    && grep -q "^    \.loc 0," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR" 2>>"$TMP_DIR/dbg.err"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))

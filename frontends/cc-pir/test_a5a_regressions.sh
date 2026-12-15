@@ -204,7 +204,7 @@ extern int my_setjmp(void *) __attribute__((returns_twice));
 int f(void *b) { int x = 1; if (my_setjmp(b) == 0) { x = 2; return 0; } return x; }
 EOF
 "$SLIMCC" --emit-pir "$TMPD/t5_rt.c" -o "$TMPD/t5_rt.pir"
-check "5b. returns_twice emitted on extern decl" grep -q 'extern func @my_setjmp.*returns_twice' "$TMPD/t5_rt.pir"
+check "5b. returns_twice emitted on extern decl" grep -q '\.proc extern @my_setjmp.*returns_twice' "$TMPD/t5_rt.pir"
 
 cat > "$TMPD/t5_gnu_i128.c" <<'EOF'
 #include <stdint.h>

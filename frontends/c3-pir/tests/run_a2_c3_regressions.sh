@@ -42,7 +42,7 @@ EOF
 "$C3_PIR" --no-stdlib --target=s390x-unknown-linux-gnu --emit-pir "$TMP/be_test.c3" -o "$TMP/be_s390x.pir"
 "$PIRC" --verify-hir "$TMP/be_s390x.pir"
 # Big-endian 1 (i32) must be bytes 0, 0, 0, 1 (NOT 1, 0, 0, 0)!
-grep -q 'g_be = global align 4 { i8 0, i8 0, i8 0, i8 1 }' "$TMP/be_s390x.pir"
+grep -A1 '^\.data .*g_be, align 4$' "$TMP/be_s390x.pir" | grep -q '^    \.i8 0, 0, 0, 1$'
 
 echo "[c3-pir A2] 6. 16-bit pointer target checks (avr-unknown-elf & msp430-unknown-elf)..."
 cat > "$TMP/p16_test.c3" <<'EOF'
@@ -52,12 +52,14 @@ fn short main() { return (short)g_str.len; }
 EOF
 "$C3_PIR" --no-stdlib --target=avr-unknown-elf --emit-pir "$TMP/p16_test.c3" -o "$TMP/p16_avr.pir"
 "$PIRC" --verify-hir "$TMP/p16_avr.pir"
-grep -q 'type @__c3_slice = layout(size 4, align 1) { @0: ptr, @2: i16 }' "$TMP/p16_avr.pir"
-grep -q 'g_str = global align [12] { ptr @__c3_str_[0-9]*, i8 2, i8 0 }' "$TMP/p16_avr.pir"
+grep -A3 '^\.type @__c3_slice, layout, size 4, align 1$' "$TMP/p16_avr.pir" | grep -q '^    \.at 2, i16$'
+grep -A2 '^\.data .*g_str, align [12]$' "$TMP/p16_avr.pir" | grep -q '^    \.ptr @__c3_str_[0-9]*$'
+grep -A2 '^\.data .*g_str, align [12]$' "$TMP/p16_avr.pir" | grep -q '^    \.i8 2, 0$'
 
 "$C3_PIR" --no-stdlib --target=msp430-unknown-elf --emit-pir "$TMP/p16_test.c3" -o "$TMP/p16_msp430.pir"
 "$PIRC" --verify-hir "$TMP/p16_msp430.pir"
-grep -q 'type @__c3_slice = layout(size 4, align 2) { @0: ptr, @2: i16 }' "$TMP/p16_msp430.pir"
-grep -q 'g_str = global align 2 { ptr @__c3_str_[0-9]*, i8 2, i8 0 }' "$TMP/p16_msp430.pir"
+grep -A3 '^\.type @__c3_slice, layout, size 4, align 2$' "$TMP/p16_msp430.pir" | grep -q '^    \.at 2, i16$'
+grep -A2 '^\.data .*g_str, align 2$' "$TMP/p16_msp430.pir" | grep -q '^    \.ptr @__c3_str_[0-9]*$'
+grep -A2 '^\.data .*g_str, align 2$' "$TMP/p16_msp430.pir" | grep -q '^    \.i8 2, 0$'
 
 echo "[c3-pir A2] ALL REGRESSION CHECKS PASSED!"

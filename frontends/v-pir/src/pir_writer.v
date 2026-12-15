@@ -212,3 +212,42 @@ fn sanitize_pir_label(s string) string {
 	}
 	return res
 }
+
+// pir_param_base_type strips any trailing parameter attribute (e.g. `signext`/`zeroext`)
+// from a PIR parameter type specification such as `i32 signext`.
+fn pir_param_base_type(param_spec string) string {
+	if idx := param_spec.index(' ') {
+		return param_spec[..idx]
+	}
+	return param_spec
+}
+
+// format_param_with_ext appends `signext`/`zeroext` to i8/i16/i32 parameter types.
+fn format_param_with_ext(pty string, ext string) string {
+	if ext.len > 0 && pty in ['i8', 'i16', 'i32'] {
+		return '${pty} ${ext}'
+	}
+	return pty
+}
+
+// typed_cast_operand formats a PIR operand for cast instructions that accept typed
+// immediates (`sext`, `zext`, `trunc`, `icvt_s`, `icvt_u`, `sitofp`, `uitofp`,
+// `fptosi`, `fptoui`, `fpext`, `fptrunc`, `inttoptr`, `bitcast`), avoiding duplicate
+// type annotations on SSA registers and already-typed literals.
+fn typed_cast_operand(op string, ty string) string {
+	if op.starts_with('%') || op == 'null' || op.starts_with('f16:0x') || op.starts_with('f32:0x')
+		|| op.starts_with('f64:0x') || op.starts_with('undef.') {
+		return op
+	}
+	return '${op}: ${ty}'
+}
+
+// typed_variadic_operand formats a PIR operand for variadic call positions after `...`,
+// avoiding duplicate explicit type annotations on already-typed literals.
+fn typed_variadic_operand(op string, ty string) string {
+	if op == 'null' || op.starts_with('f16:0x') || op.starts_with('f32:0x')
+		|| op.starts_with('f64:0x') || op.starts_with('undef.') {
+		return op
+	}
+	return '${op}: ${ty}'
+}

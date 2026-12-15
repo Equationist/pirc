@@ -1,14 +1,27 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-@ro_bytes = data align 4 { "hi\t\x01\0", 0xFF, 0b1010 }
-export @counter = global i32 = 42, align 4
-weak @shared = global i64 = -1, align 8
-@arena = global [65536 x i8] = zeroinit, align 16
-export @init_fn = data section ".init_array" align 8 { ptr @read_globals }
-@reloc_neg = data align 8 { ptr @arena + 16, ptr @arena - 8 }
+.rodata @ro_bytes, align 4
+    .bytes "hi\t\x01\0", 255, 10
+.enddata
+.data export @counter, i32, align 4
+    .i32 42
+.enddata
+.data weak @shared, i64, align 8
+    .i64 -1
+.enddata
+.data @arena, array(65536, i8), align 16
+    .zero
+.enddata
+.rodata export @init_fn, section ".init_array", align 8
+    .ptr @read_globals
+.enddata
+.rodata @reloc_neg, align 8
+    .ptr @arena + 16
+    .ptr @arena - 8
+.enddata
 
-export func @read_globals() -> i64 {
-.entry:
+.proc export @read_globals () : i64
+entry:
     %p0 = addr @counter
     %p1 = addr @ro_bytes
     %p2 = addr @shared
@@ -20,4 +33,4 @@ export func @read_globals() -> i64 {
     %s0 = add.i64 %e0, %e1
     %s1 = add.i64 %s0, %v2
     ret %s1
-}
+.endproc

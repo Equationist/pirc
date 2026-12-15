@@ -1,22 +1,31 @@
-// EXPECT_OUT: 47 77
-target "x86_64-unknown-linux-gnu"
+; EXPECT_OUT: 47 77
+.target "x86_64-unknown-linux-gnu"
 
-sig @Op = (i32) -> i32 cc "c"
-extern func @printf(%fmt: ptr, ...) -> i32 cc "c"
+.sig @Op (i32) : i32, cc "c"
 
-@fmt    = data align 1 { "%d %d\n", 0 }
-@vtable = data align 8 { ptr @add_five }
-@g_num  = global i32 = 42, align 4
-@t_val  = tls i32 = 77, align 4
+.rodata @fmt, align 1
+    .bytes "%d %d\n", 0
+.enddata
+.rodata @vtable, align 8
+    .ptr @add_five
+.enddata
+.data @g_num, i32, align 4
+    .i32 42
+.enddata
+.tls @t_val, i32, align 4
+    .i32 77
+.enddata
 
-export func @add_five(%x: i32) -> i32 cc "c" {
-.entry:
+.proc extern @printf (%fmt: ptr, ...) : i32, cc "c"
+
+.proc export @add_five (%x: i32) : i32, cc "c"
+entry:
     %r = add.i32 %x, 5
     ret %r
-}
+.endproc
 
-export func @main() -> i32 {
-.entry:
+.proc export @main () : i32
+entry:
     %vt = addr @vtable
     %fn = load.ptr %vt, align 8
     %gp = addr @g_num
@@ -27,4 +36,4 @@ export func @main() -> i32 {
     %f = addr @fmt
     call @printf(%f, %res, %tv)
     ret 0
-}
+.endproc

@@ -88,12 +88,12 @@ The `policy` section sets global language semantics as `key = Value` pairs:
 | Key | Allowed Values | Default | Semantic Effect |
 | :--- | :--- | :--- | :--- |
 | `case_sensitive` | `true`, `false` | `true` | When `false`, identifiers, keywords, type names, fields, and symbols are canonicalized to lowercase during lexing, matching, and semantic lookup. |
-| `int_overflow` | `Wrap`, `Trap`, `Unsafe` | `Wrap` | Selects PIR flags on `BinOp(Add\|Sub\|Mul)`: `[wrap]`, `[trap_s]`/`[trap_u]`, or `[unsafe_s]`/`[unsafe_u]`. |
-| `int_div` | `Trap`, `Wrap`, `Unsafe` | `Trap` | Selects PIR flags on `BinOp(Div\|Rem)`: `[trap]`, `[wrap]`, or `[unsafe]`. |
-| `shift_oob` | `Mask`, `Trap`, `Unsafe` | `Mask` | Selects PIR flags on `BinOp(Shl\|Shr\|ShrU)`: `[mask]`, `[trap]`, or `[unsafe]`. |
+| `int_overflow` | `Wrap`, `Trap`, `Unsafe` | `Wrap` | Selects PIR flags on `BinOp(Add\|Sub\|Mul)`: default wrapping (no flag), `[trap_s]`/`[trap_u]`, or `[unsafe_s]`/`[unsafe_u]`. |
+| `int_div` | `Trap`, `Wrap`, `Unsafe` | `Trap` | Selects PIR flags on `BinOp(Div\|Rem)`: default trapping (no flag), `[wrap]`, or `[unsafe]`. |
+| `shift_oob` | `Mask`, `Trap`, `Unsafe` | `Mask` | Selects PIR flags on `BinOp(Shl\|Shr\|ShrU)`: default modulo-width masking (no flag), `[trap]`, or `[unsafe]`. |
 | `default_cc` | `Internal`, `C` | `Internal` | Default calling convention for `Func` and `FuncTy` when `cc` is omitted (`Extern` defaults to `C`). |
 | `aggregate_pass` | `ByValue`, `ByRef` | `ByValue` | Default aggregate parameter passing semantics. |
-| `string_repr` | `CStr`, `Slice`, `Pascal`, `Blaise` | `CStr` | `CStr`: NUL-terminated `ptr` (`strlen`/`strcmp`). `Slice`: fat `{ ptr, iptr }` aggregate with `.ptr`/`.len`, `memcmp` comparison, and `%.*s` printing. |
+| `string_repr` | `CStr`, `Slice`, `Pascal`, `Blaise` | `CStr` | `CStr`: NUL-terminated `ptr` (`strlen`/`strcmp`). `Slice`: fat `(ptr, iptr)` struct aggregate with `.ptr`/`.len`, `memcmp` comparison, and `%.*s` printing. |
 | `array_base` | `Zero`, `Explicit` | `Zero` | `Zero`: 0-based `Array(elem, len)`. `Explicit`: honors `ArrayRange(elem, lo, hi)` lower bounds on indexing (automatically subtracting `lo`). |
 | `implicit_widen` | `true`, `false` | `true` | When `true`, integer arithmetic on sub-32-bit types widens to at least 32 bits (`i32`/`u32`). |
 | `auto_deref_field` | `true`, `false` | `false` | When `true`, `Field(p, f)` on a `Ptr(Struct)` or `Ptr(Union)` automatically dereferences `p` before accessing field `f`. |
@@ -407,18 +407,20 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | Constructor | Slots (Positional Order) | Semantics & PIR Lowering |
 | :--- | :--- | :--- |
 | `Module` | `decls` (list) | Root AST node of a compilation unit. |
+| `Namespace` | `name`, `imports` (list of `ImportAlias`), `decls` (list) | Scoped module/namespace: mangles top-level declarations as `<name>__<decl>`, rewrites intra-module references while respecting lexical scopes, resolves `alias.sym` / `Qual(alias, sym)` via `ImportAlias(alias, target)`, and flattens into the enclosing `Module`. |
+| `ImportAlias` | `alias`, `target` | Maps an imported namespace alias to its canonical module name inside `Namespace`. |
 | `Func` | `name`, `params`, `ret`, `body`, `cc`, `linkage` | Defines a function (`name` may be `Str` or `Qual(owner, meth)` mangled as `owner__meth`). `cc`: `Internal`\|`C`; `linkage`: `Private`\|`Export`. Aggregate returns use hidden `%__ret` (`retbuf(@T)` for `cc "c"`, `ptr` for `cc "internal"`). Scalar params spill to entry-block `alloca`s so parameters are assignable. |
-| `Extern` | `name`, `link`, `params`, `ret`, `cc`, `varargs` | Declares an external function (`extern func @<link>(...) cc "c"`). `varargs`: `true`\|`false`. |
+| `Extern` | `name`, `link`, `params`, `ret`, `cc`, `varargs` | Declares an external procedure (`.proc extern @<link> (...) : <ret>, cc "c"`). `varargs`: `true`\|`false`. |
 | `Param` | `name`, `ty`, `mode` | Function parameter. `mode`: `ByVal` (default) or `ByRef` (passed as `ptr`, lvalue-bound at call sites). |
-| `TypeStruct` | `name`, `fields` (list of `FieldDecl`), `packed` (`bool`) | Emits `type @Name = [packed] { ... }` with target-accurate C or packed layout. |
-| `TypeUnion` | `name`, `fields` (list of `FieldDecl`) | Emits `type @Name = union { ... }` (all fields at offset 0). |
+| `TypeStruct` | `name`, `fields` (list of `FieldDecl`), `packed` (`bool`), `base` (optional) | Emits `.type @Name, struct` (or `packed`) ... `.endtype` with target-accurate C or packed layout; when `base` is provided, inherits all fields of the base struct as a layout-compatible prefix. |
+| `TypeUnion` | `name`, `fields` (list of `FieldDecl`) | Emits `.type @Name, union` ... `.endtype` (all fields at offset 0). |
 | `TypeAlias` | `name`, `ty` | Defines a named type alias (resolved via multi-pass fixed point for out-of-order chains). |
 | `TypeEnum` | `name`, `items` (list of `EnumItem`) | 32-bit signed enum type; defines each enumerator in global scope (auto-incrementing from `0` unless explicit `val`). |
 | `EnumItem` | `name`, `val` | Enumerator declaration (`val` may be `None` or a constant integer expression). |
 | `FieldDecl` | `name`, `ty` | Struct or union field declaration. |
 | `Global` | `name`, `ty`, `init`, `is_const`, `linkage` | Module global (`Private` prefixes `g_`; `Export`/`Extern` preserves exact symbol). Supports constant `LitInt`, `LitBool`, `LitFloat`, `LitStr`, `LitNull`, and constant `ArrayLit` initializers (others zero-initialized). |
 | `ConstDecl` | `name`, `ty`, `val` | Compile-time constant (`Infer` infers type from `val`); folded into constant expressions (`Array` bounds, `CaseVal`/`CaseRange`, `EnumItem`) and materialized inline as PIR `const`. |
-| `Asm` | `text` (`str`) | Module-level verbatim assembly emitted as PIR `asm "..."`. |
+| `Asm` | `text` (`str`) | Module-level verbatim assembly emitted as PIR `.asm "..."`. |
 
 *(Note: `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, and `ConstDecl` may also appear inside a `Block` or `BlockExpr` and are automatically hoisted to module scope.)*
 
@@ -455,7 +457,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `Ternary` | `cond`, `then`, `else` | Short-circuiting conditional expression supporting both scalars and aggregates. |
 | `BlockExpr` | `stmts` (list), `result` | Scoped statement sequence returning the value of `result` (runs block `Defer`s after evaluating `result`). Enables hygienic expression-level desugaring (`sqr(x)`, `++x`). |
 | `Lambda` | `params`, `ret`, `body`, `cc` | Non-capturing anonymous function (`body` may be a `Block` or a single expression). Hoisted to a `Private` function `@__lambda_N` and replaced with `AddrOf(Ident("__lambda_N"))` (safe for 0-arg thunks and `call_indirect`). |
-| `Call` | `callee`, `args` (list) | Direct call (`call`/`invoke`), indirect function-pointer call (`call_indirect`/`invoke_indirect` with auto-deduplicated `sig @__sig_N`), or Pascal-style built-in/type-cast call. If a local variable shadows a global function name (e.g., Pascal-S return variable `Fact := k * Fact(k - 1)`), calls resolve to the global function cleanly unless the local variable itself holds a function pointer. |
+| `Call` | `callee`, `args` (list) | Direct call (`call`/`invoke`), indirect function-pointer call (`call_indirect`/`invoke_indirect` with auto-deduplicated `.sig @__sig_N`), or Pascal-style built-in/type-cast call. If a local variable shadows a global function name (e.g., Pascal-S return variable `Fact := k * Fact(k - 1)`), calls resolve to the global function cleanly unless the local variable itself holds a function pointer. |
 | `Intrinsic` | `op` (tag), `args` (list) | Language-agnostic declarative intrinsics (§11.6). |
 | `Field` | `base`, `field` | Struct/union field access (`field_ptr`), slice `.ptr`/`.len`, or `STR_SLICE` `.ptr`/`.len`. Honors `auto_deref_field`. |
 | `TupleGet` | `base`, `index` | Positional field access (`field_ptr`) on a tuple or struct by constant integer index (`0`, `1`, ...). Honors `auto_deref_field`. |
@@ -463,7 +465,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `SliceExpr` | `base`, `lo`, `hi` | Subslices an `Array`, `Slice`, `Ptr`, or `String` into `Slice(elem)` (`lo == None` → `0`; `hi == None` → container length). |
 | `Deref` / `AddrOf` | `expr` | Dereferences a pointer / takes the address of an lvalue (materializing rvalues to a stack slot if needed). |
 | `VolatileLoad` | `ptr` | Emits PIR `load.<T> %ptr, align <n> [volatile]` for MMIO / volatile memory reads. |
-| `Cast` / `BitCast` | `ty`, `expr` | Numeric/pointer coercion (`sext`, `zext`, `trunc`, `fpext`, `fptrunc`, `sitofp`, `uitofp`, `fptosi`/`fptoui [sat]`, `ptrtoint`, `inttoptr`) vs. zero-cost PIR `bitcast`. |
+| `Cast` / `BitCast` | `ty`, `expr` | Numeric/pointer coercion (`sext`, `zext`, `trunc`, `fpext`, `fptrunc`, `sitofp`, `uitofp`, default-saturating `fptosi`/`fptoui`, `ptrtoint`, `inttoptr`) vs. zero-cost PIR `bitcast`. |
 | `SizeOf` / `AlignOf` | `arg` | Compile-time `i64` byte size or alignment of a type node, type identifier, or expression. |
 | `Qual` | `prefix`, `name` | Qualified symbol (`owner__name`) for methods and namespaced routines. |
 | `Ident` | `name` | Identifier lookup: local scopes (including implicit `self.<field>` inside methods when a `self: Ptr(Struct)` parameter is in scope), then global scope (constants, enums, globals, functions). |
@@ -472,20 +474,20 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `StructLit` | `ty`, `fields` (list) | Zero-initializes a struct/union slot and assigns named `FieldInit(name, val)` or positional fields. |
 | `FieldInit` | `name`, `val` | Named field initializer inside `StructLit`. |
 | `TupleLit` | `elems` (list) | Stack-allocated anonymous tuple struct (`@__tuple_N`) initialized element-by-element (stored directly with coercion when initializing a typed `Let` or `Return`). |
-| `SliceLit` | `elem`, `ptr`, `len` | Constructs a `{ ptr, iptr }` `Slice(elem)` value. |
+| `SliceLit` | `elem`, `ptr`, `len` | Constructs a `(ptr, iptr)` `Slice(elem)` struct value. |
 
 ### 11.4. Type Expressions
 
 | Constructor | Slots | Resolved Type |
 | :--- | :--- | :--- |
-| `Void` / `Bool` / `String` | *(none)* | `TY_VOID`, `TY_BOOL` (`i8`), `TY_STRING` (`ptr` or `{ ptr, iptr }`) |
+| `Void` / `Bool` / `String` | *(none)* | `TY_VOID`, `TY_BOOL` (`i8`), `TY_STRING` (`ptr` or `(ptr, iptr)` slice struct) |
 | `Int` | `bits` (`8`\|`16`\|`32`\|`64`\|`128`), `sign` (`Signed`\|`Unsigned`) | Fixed-width integer (`i8`..`i128`) |
 | `IPtr` | `sign` (`Signed`\|`Unsigned`) | Target pointer-width integer (PIR `iptr`) |
 | `Float` | `bits` (`16`\|`32`\|`64`) | IEEE 754 `f16`, `f32`, or `f64` |
 | `Ptr` | `elem` | Typed pointer (PIR `ptr`) |
-| `Array` | `elem`, `len` (const expr) | 0-based fixed array `[len x elem]` |
-| `ArrayRange` | `elem`, `lo`, `hi` (const exprs) | Explicit-bound array `[hi - lo + 1 x elem]` with lower bound `lo` |
-| `Slice` | `elem` | Fat slice struct `{ ptr, iptr }` (`@__slice_<elem>`) |
+| `Array` | `elem`, `len` (const expr) | 0-based fixed array `array(len, elem)` |
+| `ArrayRange` | `elem`, `lo`, `hi` (const exprs) | Explicit-bound array `array(hi - lo + 1, elem)` with lower bound `lo` |
+| `Slice` | `elem` | Fat slice struct (`@__slice_<elem>` with fields `ptr`, `iptr`) |
 | `Named` | `name` | Lookup `SYM_TYPE` in scope |
 | `FuncTy` | `params` (list of types or `Param`), `ret`, `cc` | First-class function pointer type |
 | `TupleTy` | `elems` (list of types) | Auto-deduplicated anonymous tuple struct (`@__tuple_N`, fields `_0`, `_1`, ...) |
@@ -499,7 +501,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | Category | Tags |
 | :--- | :--- |
 | **Policy-Checked Arithmetic** | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `FDiv` (always `fdiv.f64`) |
-| **Explicit Overflow Overrides** | `AddWrap`, `SubWrap`, `MulWrap` (`[wrap]`), `AddTrap`, `SubTrap`, `MulTrap` (`[trap_s]`/`[trap_u]`) |
+| **Explicit Overflow Overrides** | `AddWrap`, `SubWrap`, `MulWrap` (default wrapping, no flag), `AddTrap`, `SubTrap`, `MulTrap` (`[trap_s]`/`[trap_u]`) |
 | **Bitwise & Shifts** | `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr` (arithmetic for signed, logical for unsigned), `ShrU` (always logical `shr`), `RotL`, `RotR` |
 | **Min / Max** | `Min`, `Max` |
 | **Logical** | `LogAnd`, `LogOr` (short-circuiting on `Bool`; bitwise on integers) |
@@ -511,8 +513,8 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | :--- | :---: | :--- | :--- |
 | `Abs` | 1 | `typeof(x)` | `abs.<I>` or `fabs.<F>` |
 | `Sqrt` | 1 | `f64` | `fsqrt.f64` |
-| `Floor`, `Ceil`, `Round` | 1 | `i64` | `floor`/`ceil`/`round.f64` + `fptosi.i64 [sat]` |
-| `Trunc` | 1 | `i64` | `fptosi.i64 [sat]` |
+| `Floor`, `Ceil`, `Round` | 1 | `i64` | `floor`/`ceil`/`round.f64` + `fptosi.i64` (default saturating) |
+| `Trunc` | 1 | `i64` | `fptosi.i64` (default saturating) |
 | `Min`, `Max` | 2 | common arith | `min_s`/`min_u`/`fmin`, `max_s`/`max_u`/`fmax` |
 | `Clz`, `Ctz`, `PopCnt`, `BSwap`, `BitRev` | 1 | `typeof(x)` | `clz`, `ctz`, `popcnt`, `bswap`, `bitrev` |
 | `RotL`, `RotR` | 2 | `typeof(x)` | `rotl`, `rotr` |

@@ -14,12 +14,12 @@ TMP="$ROOT/frontends/zig-pir/build/test_out_a2"
 mkdir -p "$TMP"
 
 echo "[zig-pir A2] 1. Emit PIR & verify HIR (aarch64-apple-darwin)..."
-"$ZIG_PIR" --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP/reg_arm64.pir"
+"$ZIG_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP/reg_arm64.pir"
 "$PIRC" --verify-hir "$TMP/reg_arm64.pir"
 
 echo "[zig-pir A2] 2. Check exported UAV symbol and C ABI signext/zeroext in PIR..."
-grep -q '^export @a2_exported_uav = data align 4 ' "$TMP/reg_arm64.pir"
-grep -q 'export func @a2_c_abi_ext(%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i8 zeroext) -> i8 cc "c" signext' "$TMP/reg_arm64.pir"
+grep -q '^\.rodata export @a2_exported_uav, align 4$' "$TMP/reg_arm64.pir"
+grep -q '^\.proc export @a2_c_abi_ext (%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i8 zeroext) : i8, cc "c", signext' "$TMP/reg_arm64.pir"
 
 echo "[zig-pir A2] 3. Check fmin/fmax emitted for float @min/@max..."
 grep -q 'fmin\.f64' "$TMP/reg_arm64.pir"
@@ -42,9 +42,9 @@ if arch -x86_64 /usr/bin/true 2>/dev/null; then
 fi
 
 echo "[zig-pir A2] 7. Cross-target big-endian HIR verification (s390x-unknown-linux-gnu)..."
-"$ZIG_PIR" --target=s390x-unknown-linux-gnu --emit-pir "$SRC" -o "$TMP/reg_s390x.pir"
+"$ZIG_PIR" --pirc="$PIRC" --target=s390x-unknown-linux-gnu --emit-pir "$SRC" -o "$TMP/reg_s390x.pir"
 "$PIRC" --verify-hir "$TMP/reg_s390x.pir"
-grep -q 'export func @a2_c_abi_ext(%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i8 zeroext) -> i8 cc "c" signext' "$TMP/reg_s390x.pir"
-grep -q '^export @a2_exported_uav = data align 4 ' "$TMP/reg_s390x.pir"
+grep -q '^\.proc export @a2_c_abi_ext (%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i8 zeroext) : i8, cc "c", signext' "$TMP/reg_s390x.pir"
+grep -q '^\.rodata export @a2_exported_uav, align 4$' "$TMP/reg_s390x.pir"
 
 echo "[zig-pir A2] ALL REGRESSION CHECKS PASSED!"

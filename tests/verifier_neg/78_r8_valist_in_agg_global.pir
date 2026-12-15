@@ -1,10 +1,16 @@
-// Reject aggregate global containing va_list
-target "aarch64-apple-darwin"
+; Reject aggregate global containing va_list
+.target "aarch64-apple-darwin"
 
-type @HasVL = { i64, va_list }
-@g = global @HasVL = zeroinit, align 8
+.type @HasVL, struct
+    .field i64
+    .field va_list
+.endtype
 
-export func @f() -> i64 {
-.entry:
+.data @g, @HasVL, align 8
+    .zero
+.enddata
+
+.proc export @f () : i64
+entry:
     ret 0
-}
+.endproc

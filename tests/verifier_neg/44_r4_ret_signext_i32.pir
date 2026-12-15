@@ -1,6 +1,6 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @f() -> i64 signext cc "c" {
-.entry:
+.proc @f () : i64, cc "c", signext
+entry:
     ret 0
-}
+.endproc

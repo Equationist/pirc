@@ -34,7 +34,7 @@ static void emit_libm_unary(PirFunc *f, const char *fn_f64, const char *fn_f32, 
 	const char *ts = is_f32 ? "f32" : "f64";
 
 	char sig[96];
-	snprintf(sig, sizeof(sig), "(%%p0: %s) -> %s cc \"c\"", ts, ts);
+	snprintf(sig, sizeof(sig), "(%%p0: %s) : %s, cc \"c\"", ts, ts);
 	pir_ensure_extern_c_func(f->ctx, fn, sig);
 
 	PirVal arg = pir_coerce_scalar(f, a0, call_t);
@@ -54,7 +54,7 @@ static void emit_libm_binary(PirFunc *f, const char *fn_f64, const char *fn_f32,
 	const char *ts = is_f32 ? "f32" : "f64";
 
 	char sig[96];
-	snprintf(sig, sizeof(sig), "(%%p0: %s, %%p1: %s) -> %s cc \"c\"", ts, ts, ts);
+	snprintf(sig, sizeof(sig), "(%%p0: %s, %%p1: %s) : %s, cc \"c\"", ts, ts, ts);
 	pir_ensure_extern_c_func(f->ctx, fn, sig);
 
 	PirVal x0 = pir_coerce_scalar(f, a0, call_t);
@@ -472,7 +472,16 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 1)
 			{
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					Type *et = pir_lower_type(rt->array.base);
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					const char *op = pir_type_is_scalar_float(et) ? "fabs" : "abs";
+					int r = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n", r, op, pir_native_vec_str(rt), a.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -502,7 +511,18 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 			if (nargs >= 2)
 			{
 				bool is_min = (bi == BUILTIN_MIN);
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					Type *et = pir_lower_type(rt->array.base);
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					PirVal b = pir_coerce_scalar(f, av[1], rt);
+					const char *op = pir_type_is_scalar_float(et) ? (is_min ? "fmin" : "fmax")
+					               : (type_is_signed(et) ? (is_min ? "min_s" : "max_s") : (is_min ? "min_u" : "max_u"));
+					int r = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r, op, pir_native_vec_str(rt), a.reg, b.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -538,10 +558,17 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		case BUILTIN_ROUND:
 		{
 			const char *op = (bi == BUILTIN_SQRT) ? "fsqrt" : (bi == BUILTIN_FLOOR) ? "floor"
-			               : (bi == BUILTIN_CEIL) ? "ceil" : (bi == BUILTIN_TRUNC) ? "trunc" : "round";
+			               : (bi == BUILTIN_CEIL) ? "ceil" : (bi == BUILTIN_TRUNC) ? "ftrunc" : "round";
 			if (nargs >= 1)
 			{
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					int r = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n", r, op, pir_native_vec_str(rt), a.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -568,7 +595,17 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 3)
 			{
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					PirVal b = pir_coerce_scalar(f, av[1], rt);
+					PirVal c = pir_coerce_scalar(f, av[2], rt);
+					int r = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = fma.%s %%v%d, %%v%d, %%v%d\n",
+					               r, pir_native_vec_str(rt), a.reg, b.reg, c.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -637,7 +674,25 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 			if (nargs >= 1)
 			{
 				Type *at = pir_expr_type(args[0]);
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					Type *et       = pir_lower_type(rt->array.base);
+					const char *vs = pir_native_vec_str(rt);
+					PirVal a       = pir_coerce_scalar(f, av[0], rt);
+					int cur        = 0;
+					for (size_t i = 0; i < (size_t)rt->array.len; i++)
+					{
+						int v = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", v, vs, a.reg, i);
+						int r = (bi == BUILTIN_BSWAP && pir_type_size(et) == 1) ? v : pir_emit_scalar_unary_op(f, op, et, v);
+						int nx = pir_new_reg(f);
+						if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, vs, r);
+						else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, vs, cur, r, i);
+						cur = nx;
+					}
+					if (out) *out = (PirVal){ .reg = cur, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -653,7 +708,16 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				else
 				{
 					PirVal a = pir_coerce_scalar(f, av[0], at);
-					int r = (bi == BUILTIN_BSWAP && pir_type_size(at) == 1) ? a.reg : pir_emit_scalar_unary_op(f, op, at, a.reg);
+					int r;
+					if (bi == BUILTIN_BSWAP && pir_type_size(at) == 1)
+					{
+						r = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = copy.i8 %%v%d\n", r, a.reg);
+					}
+					else
+					{
+						r = pir_emit_scalar_unary_op(f, op, at, a.reg);
+					}
 					PirVal rv = pir_coerce_scalar(f, (PirVal){ .reg = r, .type = at, .is_addr = false }, rt);
 					if (out) *out = rv;
 				}
@@ -822,7 +886,55 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 3)
 			{
-				if (pir_type_is_vec_or_arr(rt))
+				if (pir_type_is_native_vec(rt))
+				{
+					const char *vs  = pir_native_vec_str(rt);
+					const char *ms  = pir_vec_mask_str(rt);
+					Type *me        = pir_vec_mask_elem_type(rt);
+					const char *mes = pir_scalar_type_str(f->ctx, me);
+					Type *mvt       = pir_lower_type(av[0].type);
+					int mask_reg    = 0;
+					if (pir_type_is_native_vec(mvt))
+					{
+						const char *mvs = pir_native_vec_str(mvt);
+						PirVal mv       = pir_rvalue(f, av[0]);
+						int z           = pir_emit_zero_val(f, mvt);
+						int nz          = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, %%v%d\n", nz, mvs, mv.reg, z);
+						if (strcmp(mvs, ms) != 0)
+						{
+							mask_reg = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = icvt_s.%s %%v%d\n", mask_reg, ms, nz);
+						}
+						else
+						{
+							mask_reg = nz;
+						}
+					}
+					else
+					{
+						PirVal ma = pir_to_addr(f, av[0]);
+						Type *mt  = pir_lower_type(mvt->array.base);
+						for (size_t i = 0; i < (size_t)rt->array.len; i++)
+						{
+							int vm    = pir_load_vec_elem(f, ma.reg, mt, i);
+							int ci    = pir_to_bool_i8(f, (PirVal){ .reg = vm, .type = mt, .is_addr = false });
+							PirVal zi = pir_coerce_scalar(f, (PirVal){ .reg = ci, .type = type_char, .is_addr = false }, me);
+							int neg_r = pir_new_reg(f);
+							int nx    = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = neg.%s %%v%d\n", neg_r, mes, zi.reg);
+							if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, ms, neg_r);
+							else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, ms, mask_reg, neg_r, i);
+							mask_reg = nx;
+						}
+					}
+					PirVal a = pir_coerce_scalar(f, av[1], rt);
+					PirVal b = pir_coerce_scalar(f, av[2], rt);
+					int r    = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", r, vs, mask_reg, a.reg, b.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
+				else if (pir_type_is_vec_or_arr(rt))
 				{
 					Type *et = pir_lower_type(rt->array.base);
 					int dst  = pir_alloca_type(f, rt, 0);
@@ -861,14 +973,91 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (pir_type_is_vec_or_arr(rt) && nargs >= 2)
 			{
-				bool is2   = (bi == BUILTIN_SWIZZLE2);
-				Type *et   = pir_lower_type(rt->array.base);
-				int dst    = pir_alloca_type(f, rt, 0);
-				PirVal a   = pir_to_addr(f, av[0]);
-				PirVal b   = is2 ? pir_to_addr(f, av[1]) : a;
-				size_t alen = (size_t)av[0].type->array.len;
-				int base_i = is2 ? 2 : 1;
-				for (size_t i = 0; i < (size_t)rt->array.len; i++)
+				bool is2    = (bi == BUILTIN_SWIZZLE2);
+				Type *et    = pir_lower_type(rt->array.base);
+				Type *at    = pir_lower_type(av[0].type);
+				size_t alen = (size_t)at->array.len;
+				size_t rlen = (size_t)rt->array.len;
+				int base_i  = is2 ? 2 : 1;
+
+				if (pir_type_is_native_vec(rt))
+				{
+					const char *rvs = pir_native_vec_str(rt);
+					bool can_shuffle = pir_type_is_native_vec(at) && strcmp(pir_native_vec_str(at), rvs) == 0;
+					int64_t idxs[64];
+					if (rlen > 64) can_shuffle = false;
+					for (size_t i = 0; i < rlen && i < 64; i++)
+					{
+						int64_t idx = 0;
+						if (base_i + (int)i < nargs && args[base_i + (int)i]->expr_kind == EXPR_CONST)
+						{
+							idx = int_to_i64(args[base_i + (int)i]->const_expr.ixx);
+						}
+						idxs[i] = idx;
+						if (idx < 0 || (size_t)idx >= 2 * alen) can_shuffle = false;
+					}
+					if (can_shuffle)
+					{
+						PirVal va = pir_coerce_scalar(f, av[0], rt);
+						PirVal vb = is2 ? pir_coerce_scalar(f, av[1], rt) : va;
+						int r = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = shuffle.%s %%v%d, %%v%d [", r, rvs, va.reg, vb.reg);
+						for (size_t i = 0; i < rlen; i++)
+						{
+							if (i > 0) pir_buf_append(&f->body_buf, ", ");
+							pir_buf_printf(&f->body_buf, "%" PRId64, idxs[i]);
+						}
+						pir_buf_append(&f->body_buf, "]\n");
+						if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+						break;
+					}
+					/* Build native vector lane-by-lane via extract/load + insert */
+					bool src_nv = pir_type_is_native_vec(at);
+					const char *avs = src_nv ? pir_native_vec_str(at) : NULL;
+					PirVal va = src_nv ? pir_coerce_scalar(f, av[0], at) : pir_to_addr(f, av[0]);
+					PirVal vb = is2 ? (src_nv ? pir_coerce_scalar(f, av[1], at) : pir_to_addr(f, av[1])) : va;
+					int cur = 0;
+					for (size_t i = 0; i < rlen; i++)
+					{
+						int64_t idx = (i < 64) ? idxs[i] : 0;
+						if (i >= 64 && base_i + (int)i < nargs && args[base_i + (int)i]->expr_kind == EXPR_CONST)
+						{
+							idx = int_to_i64(args[base_i + (int)i]->const_expr.ixx);
+						}
+						int v;
+						if (idx < 0)
+						{
+							v = pir_emit_zero_val(f, et);
+						}
+						else if (src_nv)
+						{
+							v = pir_new_reg(f);
+							if ((size_t)idx < alen)
+								pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", v, avs, va.reg, (size_t)idx);
+							else
+								pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", v, avs, vb.reg, (size_t)idx - alen);
+						}
+						else if ((size_t)idx < alen)
+						{
+							v = pir_load_vec_elem(f, va.reg, et, (size_t)idx);
+						}
+						else
+						{
+							v = pir_load_vec_elem(f, vb.reg, et, (size_t)idx - alen);
+						}
+						int nx = pir_new_reg(f);
+						if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, rvs, v);
+						else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, rvs, cur, v, i);
+						cur = nx;
+					}
+					if (out) *out = (PirVal){ .reg = cur, .type = rt, .is_addr = false };
+					break;
+				}
+
+				int dst  = pir_alloca_type(f, rt, 0);
+				PirVal a = pir_to_addr(f, av[0]);
+				PirVal b = is2 ? pir_to_addr(f, av[1]) : a;
+				for (size_t i = 0; i < rlen; i++)
 				{
 					int64_t idx = 0;
 					if (base_i + (int)i < nargs && args[base_i + (int)i]->expr_kind == EXPR_CONST)
@@ -915,7 +1104,9 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				Type *vt   = pir_lower_type(vec_v.type);
 				Type *et   = pir_lower_type(vt->array.base);
 				size_t len = (size_t)vt->array.len;
-				PirVal a   = pir_to_addr(f, vec_v);
+				bool is_nv = pir_type_is_native_vec(vt);
+				const char *vs = is_nv ? pir_native_vec_str(vt) : NULL;
+				PirVal a   = is_nv ? pir_coerce_scalar(f, vec_v, vt) : pir_to_addr(f, vec_v);
 				bool is_flt = pir_type_is_scalar_float(et);
 				bool is_s   = type_is_signed(et);
 				const char *op = "add";
@@ -940,12 +1131,29 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				}
 				else if (len > 0)
 				{
-					acc = pir_load_vec_elem(f, a.reg, et, 0);
+					if (is_nv)
+					{
+						acc = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, 0\n", acc, vs, a.reg);
+					}
+					else
+					{
+						acc = pir_load_vec_elem(f, a.reg, et, 0);
+					}
 					start = 1;
 				}
 				for (size_t i = start; i < len; i++)
 				{
-					int v = pir_load_vec_elem(f, a.reg, et, i);
+					int v;
+					if (is_nv)
+					{
+						v = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", v, vs, a.reg, i);
+					}
+					else
+					{
+						v = pir_load_vec_elem(f, a.reg, et, i);
+					}
 					acc = pir_emit_scalar_binary_op(f, op, et, acc, v);
 				}
 				if (out) *out = pir_coerce_scalar(f, (PirVal){ .reg = acc, .type = et, .is_addr = false }, rt);
@@ -961,15 +1169,12 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 2 && pir_type_is_vec_or_arr(rt))
 			{
-				Type *vt   = pir_lower_type(av[0].type);
-				Type *et   = pir_lower_type(vt->array.base);
+				Type *vt     = pir_lower_type(av[0].type);
+				Type *et     = pir_lower_type(vt->array.base);
 				Type *ret_et = pir_lower_type(rt->array.base);
-				size_t len = (size_t)rt->array.len;
-				int dst    = pir_alloca_type(f, rt, 0);
-				PirVal a   = pir_to_addr(f, av[0]);
-				PirVal b   = pir_to_addr(f, av[1]);
-				bool is_flt = pir_type_is_scalar_float(et);
-				bool is_s   = type_is_signed(et);
+				size_t len   = (size_t)rt->array.len;
+				bool is_flt  = pir_type_is_scalar_float(et);
+				bool is_s    = type_is_signed(et);
 				const char *op = "cmp_eq";
 				switch (bi)
 				{
@@ -981,6 +1186,48 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 					case BUILTIN_VECCOMPNE: op = is_flt ? "fcmp_une" : "cmp_ne"; break;
 					default: break;
 				}
+				if (pir_type_is_native_vec(vt))
+				{
+					const char *vs  = pir_native_vec_str(vt);
+					const char *ms  = pir_vec_mask_str(vt);
+					Type *me        = pir_vec_mask_elem_type(vt);
+					const char *mes = pir_scalar_type_str(f->ctx, me);
+					PirVal a        = pir_coerce_scalar(f, av[0], vt);
+					PirVal b        = pir_coerce_scalar(f, av[1], vt);
+					int m           = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", m, op, vs, a.reg, b.reg);
+					if (pir_type_is_native_vec(rt))
+					{
+						const char *rvs = pir_native_vec_str(rt);
+						int cur = m;
+						if (strcmp(ms, rvs) != 0)
+						{
+							cur = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = icvt_u.%s %%v%d\n", cur, rvs, m);
+						}
+						int one = pir_new_reg(f);
+						int res = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = splat.%s 1\n", one, rvs);
+						pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %%v%d\n", res, rvs, cur, one);
+						if (out) *out = (PirVal){ .reg = res, .type = rt, .is_addr = false };
+						break;
+					}
+					int dst = pir_alloca_type(f, rt, 0);
+					for (size_t i = 0; i < len; i++)
+					{
+						int lane = pir_new_reg(f);
+						int b8   = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", lane, ms, m, i);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n", b8, mes, lane);
+						PirVal cv = pir_coerce_scalar(f, (PirVal){ .reg = b8, .type = type_bool, .is_addr = false }, ret_et);
+						pir_store_vec_elem(f, dst, ret_et, i, cv.reg);
+					}
+					if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
+					break;
+				}
+				int dst  = pir_alloca_type(f, rt, 0);
+				PirVal a = pir_to_addr(f, av[0]);
+				PirVal b = pir_to_addr(f, av[1]);
 				for (size_t i = 0; i < len; i++)
 				{
 					int va = pir_load_vec_elem(f, a.reg, et, i);
@@ -999,13 +1246,24 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 			{
 				Type *vt = pir_lower_type(av[0].type);
 				Type *et = pir_lower_type(vt->array.base);
-				PirVal a = pir_to_addr(f, av[0]);
+				bool is_nv = pir_type_is_native_vec(vt);
+				const char *vs = is_nv ? pir_native_vec_str(vt) : NULL;
+				PirVal a = is_nv ? pir_coerce_scalar(f, av[0], vt) : pir_to_addr(f, av[0]);
 				const char *ts = pir_scalar_type_str(f->ctx, rt);
 				int acc = pir_new_reg(f);
 				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s 0\n", acc, ts);
 				for (size_t i = 0; i < (size_t)vt->array.len; i++)
 				{
-					int v  = pir_load_vec_elem(f, a.reg, et, i);
+					int v;
+					if (is_nv)
+					{
+						v = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", v, vs, a.reg, i);
+					}
+					else
+					{
+						v = pir_load_vec_elem(f, a.reg, et, i);
+					}
 					int bi8 = pir_to_bool_i8(f, (PirVal){ .reg = v, .type = et, .is_addr = false });
 					PirVal bv = pir_coerce_scalar(f, (PirVal){ .reg = bi8, .type = type_bool, .is_addr = false }, rt);
 					int sh = pir_new_reg(f);
@@ -1023,10 +1281,29 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 			if (nargs >= 1 && pir_type_is_vec_or_arr(rt))
 			{
 				Type *et = pir_lower_type(rt->array.base);
-				int dst  = pir_alloca_type(f, rt, 0);
 				Type *it = pir_expr_type(args[0]);
 				PirVal a = pir_coerce_scalar(f, av[0], it);
 				const char *its = pir_scalar_type_str(f->ctx, it);
+				if (pir_type_is_native_vec(rt))
+				{
+					const char *rvs = pir_native_vec_str(rt);
+					int cur = 0;
+					for (size_t i = 0; i < (size_t)rt->array.len; i++)
+					{
+						int sh = pir_new_reg(f), bit = pir_new_reg(f), b8 = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = shr.%s %%v%d, %zu\n", sh, its, a.reg, i);
+						pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, 1\n", bit, its, sh);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n", b8, its, bit);
+						PirVal ev = pir_coerce_scalar(f, (PirVal){ .reg = b8, .type = type_bool, .is_addr = false }, et);
+						int nx = pir_new_reg(f);
+						if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, rvs, ev.reg);
+						else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, rvs, cur, ev.reg, i);
+						cur = nx;
+					}
+					if (out) *out = (PirVal){ .reg = cur, .type = rt, .is_addr = false };
+					break;
+				}
+				int dst = pir_alloca_type(f, rt, 0);
 				for (size_t i = 0; i < (size_t)rt->array.len; i++)
 				{
 					int sh = pir_new_reg(f), bit = pir_new_reg(f), b8 = pir_new_reg(f);
@@ -1044,10 +1321,25 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 1 && pir_type_is_vec_or_arr(rt))
 			{
-				Type *et   = pir_lower_type(rt->array.base);
 				size_t len = (size_t)rt->array.len;
-				int dst    = pir_alloca_type(f, rt, 0);
-				PirVal a   = pir_to_addr(f, av[0]);
+				if (pir_type_is_native_vec(rt))
+				{
+					const char *vs = pir_native_vec_str(rt);
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					int r = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = shuffle.%s %%v%d, %%v%d [", r, vs, a.reg, a.reg);
+					for (size_t i = 0; i < len; i++)
+					{
+						if (i > 0) pir_buf_append(&f->body_buf, ", ");
+						pir_buf_printf(&f->body_buf, "%zu", len - 1 - i);
+					}
+					pir_buf_append(&f->body_buf, "]\n");
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+					break;
+				}
+				Type *et = pir_lower_type(rt->array.base);
+				int dst  = pir_alloca_type(f, rt, 0);
+				PirVal a = pir_to_addr(f, av[0]);
 				for (size_t i = 0; i < len; i++)
 				{
 					int v = pir_load_vec_elem(f, a.reg, et, len - 1 - i);
@@ -1073,9 +1365,7 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				}
 				else
 				{
-					int r = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %s\n",
-					               r, pir_scalar_type_str(f->ctx, rt), pir_zero_scalar_lit(f->ctx, rt));
+					int r = pir_emit_zero_val(f, rt);
 					*out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
 				}
 			}

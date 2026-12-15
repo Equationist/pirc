@@ -1,9 +1,11 @@
-// Reject non-zero initializer placed in ELF nobits .bss section
-target "x86_64-unknown-linux-gnu"
+; Reject non-zero initializer placed in ELF nobits .bss section
+.target "x86_64-unknown-linux-gnu"
 
-@b = global section ".bss" i64 = 1, align 8
+.data @b, i64, section ".bss", align 8
+    .i64 1
+.enddata
 
-export func @f() -> i64 {
-.entry:
+.proc export @f () : i64
+entry:
     ret 0
-}
+.endproc

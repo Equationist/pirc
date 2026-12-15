@@ -1,6 +1,12 @@
-target "aarch64-apple-darwin"
-type @S = { i64, i64 }
-export func @foo(%out: ptr, %a: byval(@S)) -> void cc "c" multi_ret(i64, i64, size 16, align 8) {
-.entry:
-    ret
-}
+; Reject mixing HIR byval(@S) with cc "c" multi-value return.
+.target "aarch64-apple-darwin"
+
+.type @S, struct
+    .field i64
+    .field i64
+.endtype
+
+.proc export @foo (%a: byval(@S)) : (i64, i64), cc "c"
+entry:
+    ret 0, 0
+.endproc

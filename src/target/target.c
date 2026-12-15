@@ -271,6 +271,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     }
     out->caps.has_trap_if       = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
                                    out->arch == PIR_ARCH_WASM32);
+    out->caps.has_trap_arith    = true;
     out->caps.has_tailcall      = (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64);
     out->caps.has_hw_fabs_fsqrt = out->caps.has_hw_fp &&
                                   (out->arch == PIR_ARCH_ARM64 || out->arch == PIR_ARCH_X86_64 ||
@@ -304,19 +305,41 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->abi_supports_sret_rax =
         (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
          out->arch == PIR_ARCH_MIPS32 || out->arch == PIR_ARCH_MIPS64);
-    if (out->arch == PIR_ARCH_PPC64 || out->arch == PIR_ARCH_SPARC64) {
-        out->abi_max_multi_ret_regs = 8u;
-    } else if (out->arch == PIR_ARCH_X86_64 || out->arch == PIR_ARCH_I386 ||
-               out->arch == PIR_ARCH_RV32 || out->arch == PIR_ARCH_RV64 ||
-               out->arch == PIR_ARCH_LOONGARCH64 || out->arch == PIR_ARCH_PPC32) {
-        out->abi_max_multi_ret_regs = 2u;
-    } else {
-        out->abi_max_multi_ret_regs = 4u;
+    switch (out->arch) {
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_SPARC64:
+            out->abi_max_multi_ret_regs = 8u;
+            break;
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_XTENSA:
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+            out->abi_max_multi_ret_regs = 4u;
+            break;
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_M68K:
+        case PIR_ARCH_I386:
+            out->abi_max_multi_ret_regs = 2u;
+            break;
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_WASM32:
+        case PIR_ARCH_UNKNOWN:
+            out->abi_max_multi_ret_regs = 1u;
+            break;
     }
-    out->abi_multi_ret_pads_regs =
-        (out->arch == PIR_ARCH_RV32 || out->arch == PIR_ARCH_RV64 ||
-         out->arch == PIR_ARCH_LOONGARCH64);
-    out->abi_multi_ret_allows_partial_fp = (out->arch == PIR_ARCH_X86_64);
     out->readonly_addrspace              = (out->arch == PIR_ARCH_AVR) ? 1u : 0u;
     out->forbids_func_reloc_offset       = (out->arch == PIR_ARCH_AVR);
 }
@@ -716,6 +739,10 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         if (spec->arch == PIR_ARCH_LOONGARCH64) spec->caps.max_simd_bits = 128u;
         return true;
     }
+    if (CAP_EQ("notraparith")) {
+        spec->caps.has_trap_arith = false;
+        return true;
+    }
     if (CAP_EQ("minimal")) {
         spec->caps.max_simd_bits  = 0u;
         spec->caps.has_hw_vec_fma = false;
@@ -724,6 +751,7 @@ static bool pir_target_apply_single_cap(PirTargetSpec *spec, const char *tok, si
         spec->caps.has_mul_wide   = false;
         spec->caps.has_add_carry  = false;
         spec->caps.has_ovf_ops    = false;
+        spec->caps.has_trap_arith = false;
         spec->caps.has_bitops     = false;
         spec->caps.has_switch     = false;
         return true;
@@ -1615,12 +1643,51 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     out->align_gp16 = (is_aapcs64_lin && !out->is_fp && !out->is_indirect && !out->is_empty && out->nat_align >= 16u);
 }
 
+bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
+    if (!target) return false;
+    if (sc == PIR_SCALAR_I8 || sc == PIR_SCALAR_I16) {
+        return true;
+    }
+    if (sc == PIR_SCALAR_I32) {
+        switch (target->arch) {
+            case PIR_ARCH_PPC64:
+            case PIR_ARCH_S390X:
+            case PIR_ARCH_SPARC64:
+            case PIR_ARCH_MIPS64:
+            case PIR_ARCH_RV64:
+            case PIR_ARCH_LOONGARCH64:
+                return true;
+            case PIR_ARCH_UNKNOWN:
+            case PIR_ARCH_X86_64:
+            case PIR_ARCH_ARM64:
+            case PIR_ARCH_RV32:
+            case PIR_ARCH_PPC32:
+            case PIR_ARCH_AVR:
+            case PIR_ARCH_MSP430:
+            case PIR_ARCH_M68K:
+            case PIR_ARCH_SPARC32:
+            case PIR_ARCH_MIPS32:
+            case PIR_ARCH_THUMB2:
+            case PIR_ARCH_THUMB1:
+            case PIR_ARCH_ARM32:
+            case PIR_ARCH_I386:
+            case PIR_ARCH_XTENSA:
+            case PIR_ARCH_PIC18:
+            case PIR_ARCH_PIC16:
+            case PIR_ARCH_I8051:
+            case PIR_ARCH_WASM32:
+                return false;
+        }
+    }
+    return false;
+}
+
 /* =========================================================================
  * Unified Switch Case Decoding & Per-Target Jump-Table Planning
  * ========================================================================= */
 
 uint64_t pir_switch_case_u64(const PirSwitchCase *sc, PirType ty) {
-    uint64_t uv = sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo;
+    uint64_t uv = sc->lo_neg ? (UINT64_C(0) - sc->lo_lo) : sc->lo_lo;
     if (ty.kind == PIR_TYPE_SCALAR) {
         if (ty.u.scalar == PIR_SCALAR_I8)  return uv & 0xFFu;
         if (ty.u.scalar == PIR_SCALAR_I16) return uv & 0xFFFFu;

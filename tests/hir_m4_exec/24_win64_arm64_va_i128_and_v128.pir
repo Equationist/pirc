@@ -1,17 +1,17 @@
-// MODE: HIR
-// EXPECT_RET: 0
-// Regression for LOW-4 (Win64 ARM64 va_arg.i128 no GP pad) & LOW-17 (Win64 ARM64 variadic v128 roundtrip).
-target "aarch64-pc-windows-msvc"
+; MODE: HIR
+; EXPECT_RET: 0
+; Regression for LOW-4 (Win64 ARM64 va_arg.i128 no GP pad) & LOW-17 (Win64 ARM64 variadic v128 roundtrip).
+.target "aarch64-pc-windows-msvc"
 
-func @v_i128(%n: i32, ...) -> i32 cc "c" nounwind {
-.entry:
+.proc @v_i128 (%n: i32, ...) : i32, cc "c", nounwind
+entry:
     %ap = alloca va_list
     va_start %ap
     %a = va_arg.i128 %ap
     %tail = va_arg.i64 %ap
     va_end %ap
     %lo = trunc.i64 %a
-    %hi128 = shr.i128 %a, 64 [mask]
+    %hi128 = shr.i128 %a, 64
     %hi = trunc.i64 %hi128
     %ok1 = cmp_eq.i64 %lo, 99
     %ok2 = cmp_eq.i64 %hi, 7
@@ -20,10 +20,10 @@ func @v_i128(%n: i32, ...) -> i32 cc "c" nounwind {
     %ok = and.i8 %ok12, %ok3
     %r = select.i32 %ok, 0, 1
     ret %r
-}
+.endproc
 
-func @v_vec(%n: i32, ...) -> i32 cc "c" nounwind {
-.entry:
+.proc @v_vec (%n: i32, ...) : i32, cc "c", nounwind
+entry:
     %ap = alloca va_list
     va_start %ap
     %v4 = va_arg.v4i32 %ap
@@ -35,22 +35,20 @@ func @v_vec(%n: i32, ...) -> i32 cc "c" nounwind {
     %ok = and.i8 %ok1, %ok2
     %r = select.i32 %ok, 0, 2
     ret %r
-}
+.endproc
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
-    %hi = shl.i128 7, 64 [mask]
+.proc export @main () : i32, cc "c", nounwind
+entry:
+    %hi = shl.i128 7, 64
     %x = or.i128 %hi, 99
     %r1 = call @v_i128(1, %x: i128, 123: i64)
     %c1 = cmp_ne.i32 %r1, 0
-    br %c1, .fail(%r1), .t2
-
-.t2:
+    br %c1, fail(%r1), t2
+t2:
     %v0 = splat.v4i32 10
     %v1 = insert.v4i32 %v0, 30, 2
     %r2 = call @v_vec(1, %v1: v4i32, 88: i32)
     ret %r2
-
-.fail(%code: i32):
+fail (%code: i32):
     ret %code
-}
+.endproc

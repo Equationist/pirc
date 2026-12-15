@@ -3,6 +3,7 @@
 
 module main
 
+import os
 import strings
 import v.flat
 import v.ssa
@@ -43,10 +44,22 @@ mut:
 	str_decls  []string
 	next_str   int
 
-	// Debug files & function declaration positions
+	// Debug files, structured debug metadata & function declaration positions
 	dbg_files      map[int]int // token file id -> PIR file id
 	dbg_file_paths []string
 	fn_decl_pos    map[string]token.Pos
+	dbg_base_map   map[string]string // key -> '!dt_...'
+	dbg_base_decls []string
+	dbg_ft_map     map[string]string // key -> '!dft_N'
+	dbg_ft_decls   []string
+	dbg_proc_decls []string
+	dbg_var_decls  []string
+	next_dbg_ft    int
+	next_dbg_proc  int
+	next_dbg_var   int
+	cur_dbg_scope  string
+	cur_dbg_file   int
+	cur_dbg_line   int
 
 	// Per-function codegen state
 	cur_fid        int
@@ -84,6 +97,8 @@ fn PirCodegen.new(m &ssa.Module, ast &flat.FlatAst, target string, ptr_bytes int
 		vstr_syms:      map[string]string{}
 		dbg_files:      map[int]int{}
 		fn_decl_pos:    map[string]token.Pos{}
+		dbg_base_map:   map[string]string{}
+		dbg_ft_map:     map[string]string{}
 		assigned_vals:  map[int]bool{}
 		hoisted_alloc:  map[int]int{}
 		phi_by_block:   map[int][]int{}
@@ -105,9 +120,9 @@ fn (g &PirCodegen) val_reg(vid int) string {
 fn (g &PirCodegen) blk_label(bid int) string {
 	if bid >= 0 && bid < g.m.blocks.len {
 		raw := sanitize_pir_label(g.m.blocks[bid].name)
-		return '.b${bid}_${raw}'
+		return 'b${bid}_${raw}'
 	}
-	return '.b${bid}'
+	return 'b${bid}'
 }
 
 // resolve_all_functions determines symbol names, extern status, and ABI overrides
@@ -270,7 +285,7 @@ fn (mut g PirCodegen) ensure_cstr(text string) string {
 	g.next_str++
 	g.cstr_syms[text] = sym
 	escaped := escape_pir_string(text)
-	g.str_decls << '${pir_sym(sym)} = data align 1 { "${escaped}", 0 }'
+	g.str_decls << '.rodata ${pir_sym(sym)}, align 1\n    .bytes "${escaped}", 0\n.enddata'
 	return pir_sym(sym)
 }
 
@@ -293,21 +308,22 @@ fn (mut g PirCodegen) ensure_vstr(tid ssa.TypeID, text string) string {
 	} else {
 		ssa.Type{}
 	}
-	mut items := []string{}
-	items << 'ptr ${bytes_sym}'
+	mut sb := strings.new_builder(128)
+	sb.writeln('.rodata ${pir_sym(sym)}, align ${str_align}')
+	sb.writeln('    .ptr ${bytes_sym}')
 	mut cur_off := g.ptr_bytes
 
 	if t.fields.len >= 2 && len_off >= cur_off {
 		if len_off > cur_off {
-			items << 'zeroinit ${len_off - cur_off}'
+			sb.writeln('    .zero ${len_off - cur_off}')
 			cur_off = len_off
 		}
 		len_size := g.m.type_size(t.fields[1])
 		if len_size == 8 {
-			items << 'i64 ${text.len}'
+			sb.writeln('    .i64 ${text.len}')
 			cur_off += 8
 		} else {
-			items << 'i32 ${text.len}'
+			sb.writeln('    .i32 ${text.len}')
 			cur_off += 4
 		}
 	}
@@ -315,26 +331,27 @@ fn (mut g PirCodegen) ensure_vstr(tid ssa.TypeID, text string) string {
 		lit_off := g.m.struct_field_offset(tid, 2)
 		if lit_off >= cur_off && lit_off < total_size {
 			if lit_off > cur_off {
-				items << 'zeroinit ${lit_off - cur_off}'
+				sb.writeln('    .zero ${lit_off - cur_off}')
 				cur_off = lit_off
 			}
 			lit_size := g.m.type_size(t.fields[2])
 			if lit_size == 1 {
-				items << 'i8 1'
+				sb.writeln('    .i8 1')
 				cur_off += 1
 			} else if lit_size == 8 {
-				items << 'i64 1'
+				sb.writeln('    .i64 1')
 				cur_off += 8
 			} else {
-				items << 'i32 1'
+				sb.writeln('    .i32 1')
 				cur_off += 4
 			}
 		}
 	}
 	if total_size > cur_off {
-		items << 'zeroinit ${total_size - cur_off}'
+		sb.writeln('    .zero ${total_size - cur_off}')
 	}
-	g.str_decls << '${pir_sym(sym)} = data align ${str_align} { ${items.join(', ')} }'
+	sb.write_string('.enddata')
+	g.str_decls << sb.str()
 	return pir_sym(sym)
 }
 
@@ -400,53 +417,53 @@ fn (mut g PirCodegen) collect_and_emit_globals() {
 			// `C._wyp` is V's generated wyhash 32-byte secret constant read by map hashing
 			// (see upstream vlib/v/gen/arm64/gen.v:449).
 			if sym == '_wyp' {
-				g.global_decls << '@_wyp = data align 8 { i64 0x2d358dccaa6c78a5, i64 0x8bb84b93962eacc9, i64 0x4b33a62ed433d4a3, i64 0x4d5a2da51de1aa47 }'
+				g.global_decls << '.rodata @_wyp, align 8\n    .i64 0x2d358dccaa6c78a5, 0x8bb84b93962eacc9, 0x4b33a62ed433d4a3, 0x4d5a2da51de1aa47\n.enddata'
 				continue
 			}
-			g.global_decls << 'extern ${pir_sym(sym)} = global [${size} x i8], align ${align}'
+			g.global_decls << '.data extern ${pir_sym(sym)}, array(${size}, i8), align ${align}'
 			continue
 		}
 
-		kw := if gv.is_constant { 'data' } else { 'global' }
+		dir := if gv.is_constant { '.rodata' } else { '.data' }
 		if gv.initial_data.len > 0 {
-			mut items := []string{}
-			items << '"${escape_pir_bytes(gv.initial_data)}"'
+			mut gb := strings.new_builder(128)
+			gb.writeln('${dir} ${pir_sym(sym)}, align ${align}')
+			gb.writeln('    .bytes "${escape_pir_bytes(gv.initial_data)}"')
 			if size > gv.initial_data.len {
-				items << 'zeroinit ${size - gv.initial_data.len}'
+				gb.writeln('    .zero ${size - gv.initial_data.len}')
 			}
-			g.global_decls << '${pir_sym(sym)} = ${kw} align ${align} { ${items.join(', ')} }'
+			gb.write_string('.enddata')
+			g.global_decls << gb.str()
 		} else if gv.initial_value != 0 {
 			if !g.types.is_aggregate(gv.typ) && g.types.is_int(gv.typ) {
 				ty_str := g.types.pir_scalar(gv.typ)
-				g.global_decls << '${pir_sym(sym)} = ${kw} ${ty_str} = ${gv.initial_value}, align ${align}'
+				g.global_decls << '${dir} ${pir_sym(sym)}, ${ty_str}, align ${align}\n    .${ty_str} ${gv.initial_value}\n.enddata'
 			} else {
 				mut bytes := []u8{len: if size < 8 { size } else { 8 }}
 				for bi in 0 .. bytes.len {
 					bytes[bi] = u8(u64(gv.initial_value) >> (bi * 8))
 				}
-				mut items := []string{}
-				items << '"${escape_pir_bytes(bytes)}"'
+				mut gb := strings.new_builder(128)
+				gb.writeln('${dir} ${pir_sym(sym)}, align ${align}')
+				gb.writeln('    .bytes "${escape_pir_bytes(bytes)}"')
 				if size > bytes.len {
-					items << 'zeroinit ${size - bytes.len}'
+					gb.writeln('    .zero ${size - bytes.len}')
 				}
-				g.global_decls << '${pir_sym(sym)} = ${kw} align ${align} { ${items.join(', ')} }'
+				gb.write_string('.enddata')
+				g.global_decls << gb.str()
 			}
 		} else {
 			if gv.is_constant {
-				g.global_decls << '${pir_sym(sym)} = data align ${align} { zeroinit ${size} }'
+				g.global_decls << '.rodata ${pir_sym(sym)}, align ${align}\n    .zero ${size}\n.enddata'
 			} else {
-				g.global_decls << '${pir_sym(sym)} = global [${size} x i8] = zeroinit, align ${align}'
+				g.global_decls << '.data ${pir_sym(sym)}, array(${size}, i8), align ${align}\n    .zero\n.enddata'
 			}
 		}
 	}
 }
 
-// register_extern_decl records an `extern func @sym(...) -> ret cc "c"` declaration.
-// Returns the canonical declared signature string for mismatch detection.
-fn (mut g PirCodegen) register_extern_decl(sym string, param_specs []string, ret_spec string, is_variadic bool) {
-	if sym in g.defined_syms || sym in g.extern_decls {
-		return
-	}
+// format_extern_proc_decl formats a single-line `.proc extern` declaration.
+fn format_extern_proc_decl(sym string, param_specs []string, ret_spec string, ret_ext string, is_variadic bool) string {
 	mut p := strings.new_builder(64)
 	for i, ps in param_specs {
 		if i > 0 {
@@ -460,40 +477,54 @@ fn (mut g PirCodegen) register_extern_decl(sym string, param_specs []string, ret
 		}
 		p.write_string('...')
 	}
-	g.extern_decls[sym] = 'extern func ${pir_sym(sym)}(${p.str()}) -> ${ret_spec} cc "c"'
+	ret_attr := if ret_ext.len > 0 && ret_spec in ['i8', 'i16', 'i32'] {
+		', ${ret_ext}'
+	} else {
+		''
+	}
+	return '.proc extern ${pir_sym(sym)} (${p.str()}) : ${ret_spec}, cc "c"${ret_attr}'
+}
+
+// register_extern_decl records a `.proc extern @sym (...) : ret, cc "c"` declaration.
+fn (mut g PirCodegen) register_extern_decl(sym string, param_specs []string, ret_spec string, ret_ext string, is_variadic bool) {
+	if sym in g.defined_syms || sym in g.extern_decls {
+		return
+	}
+	g.extern_decls[sym] = format_extern_proc_decl(sym, param_specs, ret_spec, ret_ext, is_variadic)
 	g.extern_order << sym
 }
 
-// canonical_libc_sig returns (params, ret, is_variadic, ok) for core libc symbols whose
+// canonical_libc_sig returns (params, ret, ret_ext, is_variadic, ok) for core libc symbols whose
 // exact C signature is required by pirc (e.g. memory intrinsic lowering) or variadic ABI.
-fn (g &PirCodegen) canonical_libc_sig(sym string) ([]string, string, bool, bool) {
+fn (g &PirCodegen) canonical_libc_sig(sym string) ([]string, string, string, bool, bool) {
 	iptr_t := g.types.iptr_type()
 	return match sym {
-		'memcpy', 'memmove' { [ 'ptr', 'ptr', iptr_t ], 'ptr', false, true }
-		'memset' { [ 'ptr', 'i32', iptr_t ], 'ptr', false, true }
-		'memcmp' { [ 'ptr', 'ptr', iptr_t ], 'i32', false, true }
-		'malloc' { [ iptr_t ], 'ptr', false, true }
-		'calloc' { [ iptr_t, iptr_t ], 'ptr', false, true }
-		'realloc' { [ 'ptr', iptr_t ], 'ptr', false, true }
-		'free' { [ 'ptr' ], 'void', false, true }
-		'exit', '_exit' { [ 'i32' ], 'void', false, true }
-		'abort' { []string{}, 'void', false, true }
-		'write', 'read' { [ 'i32', 'ptr', iptr_t ], iptr_t, false, true }
-		'strlen' { [ 'ptr' ], iptr_t, false, true }
-		'strcmp' { [ 'ptr', 'ptr' ], 'i32', false, true }
-		'strncmp' { [ 'ptr', 'ptr', iptr_t ], 'i32', false, true }
-		'printf' { [ 'ptr' ], 'i32', true, true }
-		'fprintf' { [ 'ptr', 'ptr' ], 'i32', true, true }
-		'sprintf' { [ 'ptr', 'ptr' ], 'i32', true, true }
-		'snprintf' { [ 'ptr', iptr_t, 'ptr' ], 'i32', true, true }
-		'open' { [ 'ptr', 'i32' ], 'i32', true, true }
-		'v_os_fd_poll_revents', 'v_cmdexec_poll_revents' { [ 'i32', 'i16' ], 'i16', false, true }
-		else { []string{}, '', false, false }
+		'memcpy', 'memmove' { ['ptr', 'ptr', iptr_t], 'ptr', '', false, true }
+		'memset' { ['ptr', 'i32 signext', iptr_t], 'ptr', '', false, true }
+		'memcmp' { ['ptr', 'ptr', iptr_t], 'i32', 'signext', false, true }
+		'malloc' { [iptr_t], 'ptr', '', false, true }
+		'calloc' { [iptr_t, iptr_t], 'ptr', '', false, true }
+		'realloc' { ['ptr', iptr_t], 'ptr', '', false, true }
+		'free' { ['ptr'], 'void', '', false, true }
+		'exit', '_exit' { ['i32 signext'], 'void', '', false, true }
+		'abort' { []string{}, 'void', '', false, true }
+		'write', 'read' { ['i32 signext', 'ptr', iptr_t], iptr_t, '', false, true }
+		'strlen' { ['ptr'], iptr_t, '', false, true }
+		'strcmp' { ['ptr', 'ptr'], 'i32', 'signext', false, true }
+		'strncmp' { ['ptr', 'ptr', iptr_t], 'i32', 'signext', false, true }
+		'printf' { ['ptr'], 'i32', 'signext', true, true }
+		'fprintf' { ['ptr', 'ptr'], 'i32', 'signext', true, true }
+		'sprintf' { ['ptr', 'ptr'], 'i32', 'signext', true, true }
+		'snprintf' { ['ptr', iptr_t, 'ptr'], 'i32', 'signext', true, true }
+		'open' { ['ptr', 'i32 signext'], 'i32', 'signext', true, true }
+		'v_os_fd_poll_revents', 'v_cmdexec_poll_revents' { ['i32 signext', 'i16 signext'], 'i16', 'signext', false, true }
+		else { []string{}, '', '', false, false }
 	}
 }
 
-// func_param_specs builds the PIR parameter specification list and return type for fid.
-fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, bool) {
+// func_signature_parts builds the PIR parameter specification list, return type,
+// return extension attribute (`signext`/`zeroext`), and variadic flag for fid.
+fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, string, bool) {
 	f := g.m.funcs[fid]
 	is_ext := g.fn_is_extern[fid]
 	c_sym := g.fn_pir_sym[fid]
@@ -501,6 +532,7 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, bool) {
 
 	mut params := []string{}
 	mut ret_spec := 'void'
+	mut ret_ext := ''
 	if g.types.is_aggregate(f.typ) {
 		agg_ref := g.types.pir_type_ref(f.typ)
 		params << 'retbuf(${agg_ref})'
@@ -508,8 +540,10 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, bool) {
 	} else if !g.types.is_void(f.typ) {
 		if g.fn_has_c_int_r[fid] {
 			ret_spec = 'i32'
+			ret_ext = 'signext'
 		} else {
 			ret_spec = g.types.pir_scalar(f.typ)
+			ret_ext = g.types.pir_int_ext_attr(f.typ, ret_spec)
 		}
 	}
 
@@ -522,16 +556,18 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, bool) {
 			params << 'byval(${agg_ref})'
 		} else {
 			mut pty := g.types.pir_scalar(ptid)
+			mut ext := g.types.pir_int_ext_attr(ptid, pty)
 			if is_ext {
-				ov := c_libc_param_override(c_sym, pi)
+				ov, ov_ext := c_libc_param_override(c_sym, pi)
 				if ov.len > 0 {
 					pty = ov
+					ext = ov_ext
 				}
 			}
-			params << pty
+			params << format_param_with_ext(pty, ext)
 		}
 	}
-	return params, ret_spec, var_fixed >= 0
+	return params, ret_spec, ret_ext, var_fixed >= 0
 }
 
 // emit_module generates the full PIR v1.0.0 HIR module string.
@@ -564,10 +600,10 @@ fn (mut g PirCodegen) emit_module() !string {
 	// Emit synthetic pure-PIR POSIX poll wrappers for V's static-inline C header helpers
 	// (`v_os_fd_poll_revents` / `v_cmdexec_poll_revents`) if referenced.
 	for helper_sym, _ in g.need_poll_helpers {
-		g.register_extern_decl('poll', ['ptr', 'i32', 'i32'], 'i32', false)
+		g.register_extern_decl('poll', ['ptr', 'i32 zeroext', 'i32 signext'], 'i32', 'signext', false)
 		iptr_t := g.types.iptr_type()
-		funcs_out.writeln('func ${pir_sym(helper_sym)}(%fd: i32, %events: i16) -> i16 cc "c" {')
-		funcs_out.writeln('.entry:')
+		funcs_out.writeln('.proc ${pir_sym(helper_sym)} (%fd: i32 signext, %events: i16 signext) : i16, cc "c", signext')
+		funcs_out.writeln('entry:')
 		funcs_out.writeln('    %pfd = alloca.ptr 8, align 4')
 		funcs_out.writeln('    store.i32 %fd, %pfd, align 4')
 		funcs_out.writeln('    %pe = ptr_add.${iptr_t} %pfd, 4')
@@ -576,13 +612,13 @@ fn (mut g PirCodegen) emit_module() !string {
 		funcs_out.writeln('    store.i16 0, %pr, align 2')
 		funcs_out.writeln('    %rc = call @poll(%pfd, 1, 0)')
 		funcs_out.writeln('    %ok = cmp_gt_s.i32 %rc, 0')
-		funcs_out.writeln('    br %ok, .got, .none')
-		funcs_out.writeln('.got:')
+		funcs_out.writeln('    br %ok, got, none')
+		funcs_out.writeln('got:')
 		funcs_out.writeln('    %rev = load.i16 %pr, align 2')
 		funcs_out.writeln('    ret %rev')
-		funcs_out.writeln('.none:')
+		funcs_out.writeln('none:')
 		funcs_out.writeln('    ret 0')
-		funcs_out.writeln('}')
+		funcs_out.writeln('.endproc')
 		funcs_out.nl()
 	}
 
@@ -593,7 +629,7 @@ fn (mut g PirCodegen) emit_module() !string {
 			if !g.fn_is_extern[fid] {
 				src_sym := g.fn_pir_sym[fid]
 				if alias_name != src_sym {
-					aliases_out << 'export ${pir_sym(alias_name)} = alias ${pir_sym(src_sym)}'
+					aliases_out << '.alias export ${pir_sym(alias_name)}, ${pir_sym(src_sym)}'
 				}
 			}
 		}
@@ -601,22 +637,50 @@ fn (mut g PirCodegen) emit_module() !string {
 
 	// Ensure runtime externs if needed.
 	if g.need_calloc {
-		g.register_extern_decl('calloc', [g.types.iptr_type(), g.types.iptr_type()], 'ptr', false)
+		g.register_extern_decl('calloc', [g.types.iptr_type(), g.types.iptr_type()], 'ptr', '', false)
 	}
 	if g.need_fmod {
-		g.register_extern_decl('fmod', ['f64', 'f64'], 'f64', false)
+		g.register_extern_decl('fmod', ['f64', 'f64'], 'f64', '', false)
 	}
 	if g.need_fmodf {
-		g.register_extern_decl('fmodf', ['f32', 'f32'], 'f32', false)
+		g.register_extern_decl('fmodf', ['f32', 'f32'], 'f32', '', false)
+	}
+
+	if g.debug {
+		g.ensure_default_dbg_file()
 	}
 
 	// Assemble final PIR v1.0.0 module in clean, deterministic order.
 	mut out := PirWriter.new(funcs_out.buf.len + 16384)
-	out.writeln('target "${g.target}"')
+	out.writeln('.target "${g.target}"')
 	for idx, fpath in g.dbg_file_paths {
-		out.writeln('file ${idx} "${escape_pir_string(fpath)}"')
+		out.writeln('.file ${idx}, "${escape_pir_string(fpath)}"')
 	}
 	out.nl()
+
+	if g.debug {
+		cu_dir := if g.dbg_file_paths.len > 0 && g.dbg_file_paths[0].len > 0
+			&& g.dbg_file_paths[0] != '<v>' {
+			d := os.dir(g.dbg_file_paths[0])
+			if d.len > 0 { d } else { '.' }
+		} else {
+			'.'
+		}
+		out.writeln('.dbg_cu !cu0, producer="v-pir 1.0", lang="v", dir="${escape_pir_string(cu_dir)}", opt=0')
+		for d in g.dbg_base_decls {
+			out.writeln(d)
+		}
+		for d in g.dbg_ft_decls {
+			out.writeln(d)
+		}
+		for d in g.dbg_proc_decls {
+			out.writeln(d)
+		}
+		for d in g.dbg_var_decls {
+			out.writeln(d)
+		}
+		out.nl()
+	}
 
 	for td in g.types.type_decls {
 		out.writeln(td)
@@ -633,7 +697,9 @@ fn (mut g PirCodegen) emit_module() !string {
 	}
 
 	if g.need_zero_buf > 0 {
-		out.writeln('@__vpir_zero = data align 16 { zeroinit ${g.need_zero_buf} }')
+		out.writeln('.rodata @__vpir_zero, align 16')
+		out.writeln('    .zero ${g.need_zero_buf}')
+		out.writeln('.enddata')
 	}
 	for sd in g.str_decls {
 		out.writeln(sd)
@@ -662,8 +728,27 @@ fn (mut g PirCodegen) emit_module() !string {
 }
 
 fn (mut g PirCodegen) emit_main_wrapper(v_main_fid int, mut out PirWriter) {
-	out.writeln('export func @main(%argc: i32, %argv: ptr) -> i32 cc "c" {')
-	out.writeln('.entry:')
+	mut dbg_attach := ''
+	mut main_sp := ''
+	mut main_fid := 0
+	mut main_line := 1
+	if g.debug {
+		if fn_pos := g.fn_decl_pos['main'] {
+			main_fid, main_line, _ = g.resolve_pos_file_line(fn_pos)
+		} else {
+			main_fid = g.ensure_default_dbg_file()
+		}
+		dt_i32 := g.ensure_dbg_base('i32', 'i32', 32, 'signed')
+		dt_ptr := g.ensure_dbg_base('ptr', 'ptr', g.ptr_bytes * 8, 'address')
+		ft := g.ensure_dbg_proc_type(dt_i32, [dt_i32, dt_ptr])
+		main_sp = g.register_dbg_proc('main', 'main', main_fid, main_line, ft)
+		dbg_attach = ', !dbg ${main_sp}'
+	}
+	out.writeln('.proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc "c", signext${dbg_attach}')
+	out.writeln('entry:')
+	if g.debug && main_sp.len > 0 {
+		out.writeln('    .loc ${main_fid}, ${main_line}, 1, scope ${main_sp}')
+	}
 	if argc_sym := g.global_pir_sym['g_main_argc'] {
 		// Check g_main_argc size (v.ssa uses i64 on 64-bit, i32 on 32-bit).
 		mut argc_size := 8
@@ -700,7 +785,7 @@ fn (mut g PirCodegen) emit_main_wrapper(v_main_fid int, mut out PirWriter) {
 		out.writeln('    %unused = call @__v_main()')
 		out.writeln('    ret 0')
 	}
-	out.writeln('}')
+	out.writeln('.endproc')
 	out.nl()
 }
 
@@ -731,6 +816,113 @@ fn (mut g PirCodegen) collect_fn_decl_positions() {
 	}
 }
 
+fn (mut g PirCodegen) ensure_default_dbg_file() int {
+	if g.dbg_file_paths.len > 0 {
+		return 0
+	}
+	if g.ast != unsafe { nil } {
+		for fid_key, sf in g.ast.source_files {
+			if sf.name.len > 0 {
+				id := g.dbg_file_paths.len
+				g.dbg_file_paths << sf.name
+				g.dbg_files[fid_key] = id
+				return id
+			}
+		}
+	}
+	g.dbg_file_paths << '<v>'
+	return 0
+}
+
+fn (mut g PirCodegen) resolve_pos_file_line(pos token.Pos) (int, int, int) {
+	if g.ast != unsafe { nil } && pos.id > 0 {
+		if file := g.ast.source_files[int(pos.id)] {
+			p := file.position(pos)
+			if p.line > 0 {
+				pir_fid := g.dbg_files[int(pos.id)] or {
+					new_id := g.dbg_file_paths.len
+					g.dbg_file_paths << p.filename
+					g.dbg_files[int(pos.id)] = new_id
+					new_id
+				}
+				col := if p.column > 0 { p.column } else { 1 }
+				return pir_fid, p.line, col
+			}
+		}
+	}
+	return g.ensure_default_dbg_file(), 1, 1
+}
+
+fn (mut g PirCodegen) ensure_dbg_base(key string, name string, bits int, enc string) string {
+	if existing := g.dbg_base_map[key] {
+		return existing
+	}
+	id := '!dt_${key}'
+	g.dbg_base_map[key] = id
+	g.dbg_base_decls << '.dbg_base ${id}, name="${escape_pir_string(name)}", bits=${bits}, enc=${enc}'
+	return id
+}
+
+fn (mut g PirCodegen) ensure_dbg_type(tid ssa.TypeID) string {
+	if g.types.is_void(tid) {
+		return 'void'
+	}
+	if g.types.is_bool(tid) {
+		return g.ensure_dbg_base('bool', 'bool', 8, 'bool')
+	}
+	pty := g.types.pir_scalar(tid)
+	if pty == 'ptr' || g.types.is_aggregate(tid) {
+		return g.ensure_dbg_base('ptr', 'ptr', g.ptr_bytes * 8, 'address')
+	}
+	if pty in ['f16', 'f32', 'f64'] {
+		bits := if pty == 'f16' { 16 } else if pty == 'f32' { 32 } else { 64 }
+		return g.ensure_dbg_base(pty, pty, bits, 'float')
+	}
+	bits := pir_int_bits_of(pty)
+	if bits > 0 {
+		if g.types.is_unsigned(tid) {
+			return g.ensure_dbg_base('u${bits}', 'u${bits}', bits, 'unsigned')
+		}
+		return g.ensure_dbg_base('i${bits}', 'i${bits}', bits, 'signed')
+	}
+	return g.ensure_dbg_base('i64', 'i64', 64, 'signed')
+}
+
+fn (mut g PirCodegen) ensure_dbg_var_type(tid ssa.TypeID) string {
+	t := g.ensure_dbg_type(tid)
+	if t == 'void' {
+		return g.ensure_dbg_base('ptr', 'ptr', g.ptr_bytes * 8, 'address')
+	}
+	return t
+}
+
+fn (mut g PirCodegen) ensure_dbg_proc_type(ret_dbg string, param_dbgs []string) string {
+	key := '${ret_dbg}(${param_dbgs.join(',')})'
+	if existing := g.dbg_ft_map[key] {
+		return existing
+	}
+	id := '!dft_${g.next_dbg_ft}'
+	g.next_dbg_ft++
+	g.dbg_ft_map[key] = id
+	g.dbg_ft_decls << '.dbg_proc_type ${id}, ret=${ret_dbg}, params=(${param_dbgs.join(', ')})'
+	return id
+}
+
+fn (mut g PirCodegen) register_dbg_proc(name string, link_sym string, file_id int, line int, proc_type string) string {
+	id := '!sp_${g.next_dbg_proc}'
+	g.next_dbg_proc++
+	g.dbg_proc_decls << '.dbg_proc ${id}, name="${escape_pir_string(name)}", link="${escape_pir_string(link_sym)}", file=${file_id}, line=${line}, type=${proc_type}, scope=!cu0'
+	return id
+}
+
+fn (mut g PirCodegen) register_dbg_var(name string, dbg_ty string, file_id int, line int, scope string, arg_idx int) string {
+	id := '!dv_${g.next_dbg_var}'
+	g.next_dbg_var++
+	arg_suffix := if arg_idx > 0 { ', arg=${arg_idx}' } else { '' }
+	g.dbg_var_decls << '.dbg_var ${id}, name="${escape_pir_string(name)}", type=${dbg_ty}, file=${file_id}, line=${line}, scope=${scope}${arg_suffix}'
+	return id
+}
+
 fn (mut g PirCodegen) emit_pos_loc(pos token.Pos) {
 	if !g.debug || g.ast == unsafe { nil } || pos.id <= 0 {
 		return
@@ -747,15 +939,19 @@ fn (mut g PirCodegen) emit_pos_loc(pos token.Pos) {
 		new_id
 	}
 	col := if p.column > 0 { p.column } else { 1 }
-	key := '${pir_fid}:${p.line}:${col}'
+	key := '${pir_fid}:${p.line}:${col}:${g.cur_dbg_scope}'
 	if key == g.last_loc_key {
 		return
 	}
 	g.last_loc_key = key
-	g.fn_body.writeln('    loc ${pir_fid}, ${p.line}, ${col}')
+	if g.cur_dbg_scope.len > 0 {
+		g.fn_body.writeln('    .loc ${pir_fid}, ${p.line}, ${col}, scope ${g.cur_dbg_scope}')
+	} else {
+		g.fn_body.writeln('    .loc ${pir_fid}, ${p.line}, ${col}')
+	}
 }
 
-// emit_debug_loc emits a `loc <fid>, <line>, <col>` directive when -g is enabled.
+// emit_debug_loc emits a `.loc <fid>, <line>, <col>[, scope !sp]` directive when -g is enabled.
 fn (mut g PirCodegen) emit_debug_loc(instr ssa.Instruction) {
 	g.emit_pos_loc(instr.pos)
 }
@@ -824,16 +1020,61 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 	g.tmp_counter = 0
 	g.sel_counter = 0
 	g.last_loc_key = ''
+	g.cur_dbg_scope = ''
+	g.cur_dbg_file = 0
+	g.cur_dbg_line = 1
 	g.assigned_vals = map[int]bool{}
 	g.hoisted_alloc = map[int]int{}
 	g.phi_by_block = map[int][]int{}
 	g.val_pir_type = map[int]string{}
 	g.reachable_blks = g.compute_reachable_blocks(f)
 
+	sym := g.fn_pir_sym[fid]
+
+	// Set up structured debug subprogram (!sp_N) when -g is enabled.
+	mut dbg_attach := ''
+	if g.debug {
+		mut fn_file_id := 0
+		mut fn_line := 1
+		if fn_pos := g.fn_decl_pos[f.name] {
+			fn_file_id, fn_line, _ = g.resolve_pos_file_line(fn_pos)
+		} else {
+			fn_file_id = g.ensure_default_dbg_file()
+		}
+		ret_dbg := if g.cur_has_retbuf || g.types.is_void(f.typ) {
+			'void'
+		} else {
+			g.ensure_dbg_type(f.typ)
+		}
+		mut param_dbgs := []string{}
+		if g.cur_has_retbuf {
+			param_dbgs << g.ensure_dbg_base('ptr', 'ptr', g.ptr_bytes * 8, 'address')
+		}
+		for pid in f.params {
+			ptid := g.m.values[pid].typ
+			param_dbgs << g.ensure_dbg_var_type(ptid)
+		}
+		ft := g.ensure_dbg_proc_type(ret_dbg, param_dbgs)
+		sp := g.register_dbg_proc(f.name, sym, fn_file_id, fn_line, ft)
+		g.cur_dbg_scope = sp
+		g.cur_dbg_file = fn_file_id
+		g.cur_dbg_line = fn_line
+		dbg_attach = ', !dbg ${sp}'
+	}
+
+	// Map param ValueID -> 1-based parameter index for .dbg_var arg=N annotations.
+	mut param_arg_idx := map[int]int{}
+	for pi, pid in f.params {
+		param_arg_idx[int(pid)] = pi + 1
+	}
+
+	saved_dbg_var_len := g.dbg_var_decls.len
+	saved_next_dbg_var := g.next_dbg_var
+
 	// Pre-scan reachable blocks for:
 	//  - .assign targets (need entry alloca slots)
 	//  - .phi nodes per block
-	//  - fixed-size .alloca instructions (hoisted to .entry)
+	//  - fixed-size .alloca instructions (hoisted to entry)
 	//  - aggregate-typed SSA values (need entry alloca slots)
 	mut entry_allocas := []string{}
 	mut agg_slot_emitted := map[int]bool{}
@@ -875,6 +1116,21 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 					align := valid_pir_align(g.m.type_align(elem_tid))
 					g.hoisted_alloc[int(vid)] = total_sz
 					entry_allocas << '    ${g.val_reg(int(vid))} = alloca.ptr ${total_sz}, align ${align}'
+					if g.debug && g.cur_dbg_scope.len > 0 {
+						vname := if g.m.values[vid].name.len > 0 {
+							g.m.values[vid].name
+						} else {
+							'local_${int(vid)}'
+						}
+						mut vfid := g.cur_dbg_file
+						mut vline := g.cur_dbg_line
+						if instr.pos.id > 0 {
+							vfid, vline, _ = g.resolve_pos_file_line(instr.pos)
+						}
+						vty := g.ensure_dbg_var_type(elem_tid)
+						dv := g.register_dbg_var(vname, vty, vfid, vline, g.cur_dbg_scope, 0)
+						entry_allocas << '    .dbg_declare ${dv}, ${g.val_reg(int(vid))}'
+					}
 					g.val_pir_type[int(vid)] = 'ptr'
 				}
 			} else if g.types.is_aggregate(instr.typ) && int(vid) !in agg_slot_emitted {
@@ -901,6 +1157,18 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 				sz := g.m.type_size(dtid)
 				align := valid_pir_align(g.m.type_align(dtid))
 				entry_allocas << '    ${g.val_reg(dst_id)} = alloca.ptr ${sz}, align ${align}'
+				if g.debug && g.cur_dbg_scope.len > 0 {
+					vname := if g.m.values[dst_id].name.len > 0 {
+						g.m.values[dst_id].name
+					} else {
+						'var_${dst_id}'
+					}
+					vty := g.ensure_dbg_var_type(dtid)
+					arg_i := param_arg_idx[dst_id] or { 0 }
+					dv := g.register_dbg_var(vname, vty, g.cur_dbg_file, g.cur_dbg_line,
+						g.cur_dbg_scope, arg_i)
+					entry_allocas << '    .dbg_declare ${dv}, ${g.val_reg(dst_id)}'
+				}
 				agg_slot_emitted[dst_id] = true
 				g.val_pir_type[dst_id] = 'ptr'
 			}
@@ -908,12 +1176,23 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 			sz := g.m.type_size(dtid)
 			align := valid_pir_align(if sz > 0 { sz } else { 8 })
 			entry_allocas << '    %aslot_${dst_id} = alloca.ptr ${if sz > 0 { sz } else { 8 }}, align ${align}'
+			if g.debug && g.cur_dbg_scope.len > 0 {
+				vname := if g.m.values[dst_id].name.len > 0 {
+					g.m.values[dst_id].name
+				} else {
+					'var_${dst_id}'
+				}
+				vty := g.ensure_dbg_var_type(dtid)
+				arg_i := param_arg_idx[dst_id] or { 0 }
+				dv := g.register_dbg_var(vname, vty, g.cur_dbg_file, g.cur_dbg_line,
+					g.cur_dbg_scope, arg_i)
+				entry_allocas << '    .dbg_declare ${dv}, %aslot_${dst_id}'
+			}
 			g.val_pir_type[dst_id] = g.types.pir_scalar(dtid)
 		}
 	}
 
 	// Function header
-	sym := g.fn_pir_sym[fid]
 	is_exported := f.name in g.m.export_aliases && g.m.export_aliases[f.name] == sym
 	linkage_prefix := if is_exported { 'export ' } else { '' }
 	mut header_params := []string{}
@@ -929,10 +1208,12 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 			g.val_pir_type[int(pid)] = 'ptr'
 		} else {
 			pty := g.types.pir_scalar(ptid)
+			ext := g.types.pir_int_ext_attr(ptid, pty)
+			p_spec := format_param_with_ext(pty, ext)
 			if int(pid) in g.assigned_vals {
-				header_params << '%p_in_${int(pid)}: ${pty}'
+				header_params << '%p_in_${int(pid)}: ${p_spec}'
 			} else {
-				header_params << '${g.val_reg(int(pid))}: ${pty}'
+				header_params << '${g.val_reg(int(pid))}: ${p_spec}'
 			}
 			g.val_pir_type[int(pid)] = pty
 		}
@@ -943,19 +1224,27 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 		g.types.pir_scalar(f.typ)
 	}
 	mut attrs := ''
+	if !g.cur_has_retbuf && !g.types.is_void(f.typ) {
+		ret_ext := g.types.pir_int_ext_attr(f.typ, ret_spec)
+		if ret_ext.len > 0 {
+			attrs += ', ${ret_ext}'
+		}
+	}
 	if f.name in g.m.noinline_fns {
-		attrs += ' noinline'
+		attrs += ', noinline'
 	}
 
-	// Lower stdlib `math.bits.{mul_64,mul_add_64,div_64}` directly to native PIR wide-int
+	// Lower stdlib `math` and `math.bits` functions directly to native PIR
 	// instructions so they work identically across all targets without inline asm.
-	if g.cur_has_retbuf && g.emit_math_bits_intrinsic(f, sym, linkage_prefix, header_params, ret_spec, attrs, mut out) {
+	if g.emit_math_intrinsic(f, sym, linkage_prefix, header_params, ret_spec, attrs, dbg_attach, mut out) {
+		g.dbg_var_decls.trim(saved_dbg_var_len)
+		g.next_dbg_var = saved_next_dbg_var
 		return
 	}
 
 	g.fn_body = PirWriter.new(4096)
-	g.fn_body.writeln('${linkage_prefix}func ${pir_sym(sym)}(${header_params.join(', ')}) -> ${ret_spec} cc "c"${attrs} {')
-	g.fn_body.writeln('.entry:')
+	g.fn_body.writeln('.proc ${linkage_prefix}${pir_sym(sym)} (${header_params.join(', ')}) : ${ret_spec}, cc "c"${attrs}${dbg_attach}')
+	g.fn_body.writeln('entry:')
 	if g.debug {
 		if fn_pos := g.fn_decl_pos[f.name] {
 			g.emit_pos_loc(fn_pos)
@@ -972,7 +1261,7 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 			g.fn_body.writeln('    store.${pty} %p_in_${int(pid)}, %aslot_${int(pid)}, align ${align}')
 		}
 	}
-	// Jump from .entry to the first SSA block (passing default args if block 0 has phis).
+	// Jump from entry to the first SSA block (passing default args if block 0 has phis).
 	first_blk := int(f.blocks[0])
 	first_args := g.build_edge_args(-1, first_blk)!
 	g.fn_body.writeln('    jmp ${g.blk_label(first_blk)}${first_args}')
@@ -986,74 +1275,233 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 		g.emit_block(int(bid))!
 	}
 
-	g.fn_body.writeln('}')
+	g.fn_body.writeln('.endproc')
 	g.fn_body.nl()
 	out.write(g.fn_body.str())
 }
 
-fn (mut g PirCodegen) emit_math_bits_intrinsic(f ssa.Function, sym string, linkage_prefix string, header_params []string, ret_spec string, attrs string, mut out PirWriter) bool {
-	if f.name == 'math.bits.mul_64' && f.params.len == 2 {
-		p0 := g.val_reg(int(f.params[0]))
-		p1 := g.val_reg(int(f.params[1]))
-		iptr_t := g.types.iptr_type()
-		out.writeln('${linkage_prefix}func ${pir_sym(sym)}(${header_params.join(', ')}) -> ${ret_spec} cc "c"${attrs} {')
-		out.writeln('.entry:')
-		out.writeln('    %lo, %hi = mul_wide_u.i64 ${p0}, ${p1}')
-		out.writeln('    store.i64 %hi, %sret, align 8')
-		out.writeln('    %p_lo = ptr_add.${iptr_t} %sret, 8')
-		out.writeln('    store.i64 %lo, %p_lo, align 8')
-		out.writeln('    ret')
-		out.writeln('}')
-		out.nl()
-		return true
+fn (g &PirCodegen) intrinsic_param_reg(pid int) string {
+	if pid in g.assigned_vals {
+		return '%p_in_${pid}'
 	}
-	if f.name == 'math.bits.mul_add_64' && f.params.len == 3 {
-		p0 := g.val_reg(int(f.params[0]))
-		p1 := g.val_reg(int(f.params[1]))
-		p2 := g.val_reg(int(f.params[2]))
-		iptr_t := g.types.iptr_type()
-		out.writeln('${linkage_prefix}func ${pir_sym(sym)}(${header_params.join(', ')}) -> ${ret_spec} cc "c"${attrs} {')
-		out.writeln('.entry:')
-		out.writeln('    %lo0, %hi0 = mul_wide_u.i64 ${p0}, ${p1}')
-		out.writeln('    %lo, %c = add_carry.i64 %lo0, ${p2}, 0')
-		out.writeln('    %c64 = zext.i64 %c')
-		out.writeln('    %hi = add.i64 %hi0, %c64')
-		out.writeln('    store.i64 %hi, %sret, align 8')
-		out.writeln('    %p_lo = ptr_add.${iptr_t} %sret, 8')
-		out.writeln('    store.i64 %lo, %p_lo, align 8')
-		out.writeln('    ret')
-		out.writeln('}')
-		out.nl()
-		return true
+	return g.val_reg(pid)
+}
+
+fn (mut g PirCodegen) emit_math_intrinsic(f ssa.Function, sym string, linkage_prefix string, header_params []string, ret_spec string, attrs string, dbg_attach string, mut out PirWriter) bool {
+	hdr := '.proc ${linkage_prefix}${pir_sym(sym)} (${header_params.join(', ')}) : ${ret_spec}, cc "c"${attrs}${dbg_attach}'
+
+	// Retbuf (multi-return) math.bits wide-integer intrinsics
+	if g.cur_has_retbuf {
+		if f.name == 'math.bits.mul_64' && f.params.len == 2 {
+			p0 := g.intrinsic_param_reg(int(f.params[0]))
+			p1 := g.intrinsic_param_reg(int(f.params[1]))
+			iptr_t := g.types.iptr_type()
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %lo, %hi = mul_wide_u.i64 ${p0}, ${p1}')
+			out.writeln('    store.i64 %hi, %sret, align 8')
+			out.writeln('    %p_lo = ptr_add.${iptr_t} %sret, 8')
+			out.writeln('    store.i64 %lo, %p_lo, align 8')
+			out.writeln('    ret')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+		if f.name == 'math.bits.mul_add_64' && f.params.len == 3 {
+			p0 := g.intrinsic_param_reg(int(f.params[0]))
+			p1 := g.intrinsic_param_reg(int(f.params[1]))
+			p2 := g.intrinsic_param_reg(int(f.params[2]))
+			iptr_t := g.types.iptr_type()
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %lo0, %hi0 = mul_wide_u.i64 ${p0}, ${p1}')
+			out.writeln('    %lo, %c = add_carry.i64 %lo0, ${p2}, 0')
+			out.writeln('    %c64 = zext.i64 %c')
+			out.writeln('    %hi = add.i64 %hi0, %c64')
+			out.writeln('    store.i64 %hi, %sret, align 8')
+			out.writeln('    %p_lo = ptr_add.${iptr_t} %sret, 8')
+			out.writeln('    store.i64 %lo, %p_lo, align 8')
+			out.writeln('    ret')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+		if f.name == 'math.bits.div_64' && f.params.len == 3 {
+			p0 := g.intrinsic_param_reg(int(f.params[0]))
+			p1 := g.intrinsic_param_reg(int(f.params[1]))
+			p2 := g.intrinsic_param_reg(int(f.params[2]))
+			iptr_t := g.types.iptr_type()
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %z = cmp_eq.i64 ${p2}, 0')
+			out.writeln('    trap_if %z')
+			out.writeln('    %ovf = cmp_le_u.i64 ${p2}, ${p0}')
+			out.writeln('    trap_if %ovf')
+			out.writeln('    %hi128 = zext.i128 ${p0}')
+			out.writeln('    %hi_sh = shl.i128 %hi128, 64')
+			out.writeln('    %lo128 = zext.i128 ${p1}')
+			out.writeln('    %num = or.i128 %hi_sh, %lo128')
+			out.writeln('    %den = zext.i128 ${p2}')
+			out.writeln('    %q128 = div_u.i128 %num, %den')
+			out.writeln('    %r128 = rem_u.i128 %num, %den')
+			out.writeln('    %q = trunc.i64 %q128')
+			out.writeln('    %r = trunc.i64 %r128')
+			out.writeln('    store.i64 %q, %sret, align 8')
+			out.writeln('    %p_r = ptr_add.${iptr_t} %sret, 8')
+			out.writeln('    store.i64 %r, %p_r, align 8')
+			out.writeln('    ret')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+		return false
 	}
-	if f.name == 'math.bits.div_64' && f.params.len == 3 {
-		p0 := g.val_reg(int(f.params[0]))
-		p1 := g.val_reg(int(f.params[1]))
-		p2 := g.val_reg(int(f.params[2]))
-		iptr_t := g.types.iptr_type()
-		out.writeln('${linkage_prefix}func ${pir_sym(sym)}(${header_params.join(', ')}) -> ${ret_spec} cc "c"${attrs} {')
-		out.writeln('.entry:')
-		out.writeln('    %z = cmp_eq.i64 ${p2}, 0')
-		out.writeln('    trap_if %z')
-		out.writeln('    %ovf = cmp_le_u.i64 ${p2}, ${p0}')
-		out.writeln('    trap_if %ovf')
-		out.writeln('    %hi128 = zext.i128 ${p0}')
-		out.writeln('    %hi_sh = shl.i128 %hi128, 64')
-		out.writeln('    %lo128 = zext.i128 ${p1}')
-		out.writeln('    %num = or.i128 %hi_sh, %lo128')
-		out.writeln('    %den = zext.i128 ${p2}')
-		out.writeln('    %q128 = div_u.i128 %num, %den')
-		out.writeln('    %r128 = rem_u.i128 %num, %den')
-		out.writeln('    %q = trunc.i64 %q128')
-		out.writeln('    %r = trunc.i64 %r128')
-		out.writeln('    store.i64 %q, %sret, align 8')
-		out.writeln('    %p_r = ptr_add.${iptr_t} %sret, 8')
-		out.writeln('    store.i64 %r, %p_r, align 8')
-		out.writeln('    ret')
-		out.writeln('}')
-		out.nl()
-		return true
+
+	// Scalar math.bits bit-manipulation intrinsics: clz, ctz, popcnt, bswap, bitrev, rotl, rotr
+	if f.params.len == 1 {
+		p0 := g.intrinsic_param_reg(int(f.params[0]))
+		p0_ty := g.types.pir_scalar(g.m.values[f.params[0]].typ)
+
+		// Zero-count & popcnt intrinsics (return V int, operand width i8/i16/i32/i64)
+		mut bit_op := ''
+		mut bit_wty := ''
+		match f.name {
+			'math.bits.leading_zeros_8' { bit_op, bit_wty = 'clz', 'i8' }
+			'math.bits.leading_zeros_16' { bit_op, bit_wty = 'clz', 'i16' }
+			'math.bits.leading_zeros_32' { bit_op, bit_wty = 'clz', 'i32' }
+			'math.bits.leading_zeros_64' { bit_op, bit_wty = 'clz', 'i64' }
+			'math.bits.trailing_zeros_8' { bit_op, bit_wty = 'ctz', 'i8' }
+			'math.bits.trailing_zeros_16' { bit_op, bit_wty = 'ctz', 'i16' }
+			'math.bits.trailing_zeros_32' { bit_op, bit_wty = 'ctz', 'i32' }
+			'math.bits.trailing_zeros_64' { bit_op, bit_wty = 'ctz', 'i64' }
+			'math.bits.ones_count_8' { bit_op, bit_wty = 'popcnt', 'i8' }
+			'math.bits.ones_count_16' { bit_op, bit_wty = 'popcnt', 'i16' }
+			'math.bits.ones_count_32' { bit_op, bit_wty = 'popcnt', 'i32' }
+			'math.bits.ones_count_64' { bit_op, bit_wty = 'popcnt', 'i64' }
+			else {}
+		}
+		if bit_op.len > 0 && p0_ty == bit_wty && pir_int_bits_of(ret_spec) > 0 {
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %r = ${bit_op}.${bit_wty} ${p0}')
+			if ret_spec == bit_wty {
+				out.writeln('    ret %r')
+			} else {
+				out.writeln('    %res = icvt_u.${ret_spec} %r')
+				out.writeln('    ret %res')
+			}
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+
+		// Byte-swap & bit-reverse intrinsics (return same width as operand)
+		mut rev_op := ''
+		mut rev_wty := ''
+		match f.name {
+			'math.bits.reverse_bytes_16' { rev_op, rev_wty = 'bswap', 'i16' }
+			'math.bits.reverse_bytes_32' { rev_op, rev_wty = 'bswap', 'i32' }
+			'math.bits.reverse_bytes_64' { rev_op, rev_wty = 'bswap', 'i64' }
+			'math.bits.reverse_8' { rev_op, rev_wty = 'bitrev', 'i8' }
+			'math.bits.reverse_16' { rev_op, rev_wty = 'bitrev', 'i16' }
+			'math.bits.reverse_32' { rev_op, rev_wty = 'bitrev', 'i32' }
+			'math.bits.reverse_64' { rev_op, rev_wty = 'bitrev', 'i64' }
+			else {}
+		}
+		if rev_op.len > 0 && p0_ty == rev_wty && ret_spec == rev_wty {
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %r = ${rev_op}.${rev_wty} ${p0}')
+			out.writeln('    ret %r')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+
+		// Unary IEEE 754 math intrinsics: floor, ceil, round, ftrunc, fabs, fsqrt
+		mut fp_op := ''
+		mut fp_ty := ''
+		match f.name {
+			'math.floor' { fp_op, fp_ty = 'floor', 'f64' }
+			'math.floorf' { fp_op, fp_ty = 'floor', 'f32' }
+			'math.ceil' { fp_op, fp_ty = 'ceil', 'f64' }
+			'math.ceilf' { fp_op, fp_ty = 'ceil', 'f32' }
+			'math.round' { fp_op, fp_ty = 'round', 'f64' }
+			'math.roundf' { fp_op, fp_ty = 'round', 'f32' }
+			'math.trunc' { fp_op, fp_ty = 'ftrunc', 'f64' }
+			'math.truncf' { fp_op, fp_ty = 'ftrunc', 'f32' }
+			'math.abs_T_f64' { fp_op, fp_ty = 'fabs', 'f64' }
+			'math.abs_T_f32' { fp_op, fp_ty = 'fabs', 'f32' }
+			'math.sqrt' { fp_op, fp_ty = 'fsqrt', 'f64' }
+			'math.sqrtf' { fp_op, fp_ty = 'fsqrt', 'f32' }
+			else {}
+		}
+		if fp_op.len > 0 && p0_ty == fp_ty && ret_spec == fp_ty {
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %r = ${fp_op}.${fp_ty} ${p0}')
+			out.writeln('    ret %r')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
 	}
+
+	// Rotate left / right intrinsics: rotl, rotr
+	if f.params.len == 2 {
+		p0 := g.intrinsic_param_reg(int(f.params[0]))
+		p1 := g.intrinsic_param_reg(int(f.params[1]))
+		p0_ty := g.types.pir_scalar(g.m.values[f.params[0]].typ)
+		p1_ty := g.types.pir_scalar(g.m.values[f.params[1]].typ)
+		mut rot_op := ''
+		mut rot_wty := ''
+		match f.name {
+			'math.bits.rotate_left_8' { rot_op, rot_wty = 'rotl', 'i8' }
+			'math.bits.rotate_left_16' { rot_op, rot_wty = 'rotl', 'i16' }
+			'math.bits.rotate_left_32' { rot_op, rot_wty = 'rotl', 'i32' }
+			'math.bits.rotate_left_64' { rot_op, rot_wty = 'rotl', 'i64' }
+			'math.bits.rotate_right_8' { rot_op, rot_wty = 'rotr', 'i8' }
+			'math.bits.rotate_right_16' { rot_op, rot_wty = 'rotr', 'i16' }
+			'math.bits.rotate_right_32' { rot_op, rot_wty = 'rotr', 'i32' }
+			'math.bits.rotate_right_64' { rot_op, rot_wty = 'rotr', 'i64' }
+			else {}
+		}
+		if rot_op.len > 0 && p0_ty == rot_wty && ret_spec == rot_wty && pir_int_bits_of(p1_ty) > 0 {
+			out.writeln(hdr)
+			out.writeln('entry:')
+			if p1_ty == rot_wty {
+				out.writeln('    %r = ${rot_op}.${rot_wty} ${p0}, ${p1}')
+			} else {
+				out.writeln('    %amt = icvt_u.${rot_wty} ${p1}')
+				out.writeln('    %r = ${rot_op}.${rot_wty} ${p0}, %amt')
+			}
+			out.writeln('    ret %r')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+	}
+
+	// Ternary IEEE 754 FMA intrinsic: math.fma / math.fmaf
+	if f.params.len == 3 && f.name in ['math.fma', 'math.fmaf'] {
+		fp_ty := if f.name == 'math.fma' { 'f64' } else { 'f32' }
+		p0 := g.intrinsic_param_reg(int(f.params[0]))
+		p1 := g.intrinsic_param_reg(int(f.params[1]))
+		p2 := g.intrinsic_param_reg(int(f.params[2]))
+		p0_ty := g.types.pir_scalar(g.m.values[f.params[0]].typ)
+		p1_ty := g.types.pir_scalar(g.m.values[f.params[1]].typ)
+		p2_ty := g.types.pir_scalar(g.m.values[f.params[2]].typ)
+		if p0_ty == fp_ty && p1_ty == fp_ty && p2_ty == fp_ty && ret_spec == fp_ty {
+			out.writeln(hdr)
+			out.writeln('entry:')
+			out.writeln('    %r = fma.${fp_ty} ${p0}, ${p1}, ${p2}')
+			out.writeln('    ret %r')
+			out.writeln('.endproc')
+			out.nl()
+			return true
+		}
+	}
+
 	return false
 }
 
@@ -1078,7 +1526,7 @@ fn (mut g PirCodegen) emit_block(bid int) ! {
 		}
 	}
 	if bparams.len > 0 {
-		g.fn_body.writeln('${g.blk_label(bid)}(${bparams.join(', ')}):')
+		g.fn_body.writeln('${g.blk_label(bid)} (${bparams.join(', ')}):')
 	} else {
 		g.fn_body.writeln('${g.blk_label(bid)}:')
 	}
@@ -1206,7 +1654,7 @@ fn (mut g PirCodegen) materialize_scalar(vid int) !(string, string) {
 					return 'null', 'ptr'
 				}
 				t := g.fresh_tmp()
-				g.fn_body.writeln('    ${t} = inttoptr.ptr ${ival}')
+				g.fn_body.writeln('    ${t} = inttoptr.ptr ${ival}: ${g.types.iptr_type()}')
 				return t, 'ptr'
 			}
 			if pty == 'f32' {
@@ -1259,12 +1707,12 @@ fn (mut g PirCodegen) materialize_scalar(vid int) !(string, string) {
 			if target_fid >= 0 {
 				sym = g.fn_pir_sym[target_fid]
 				if g.fn_is_extern[target_fid] {
-					cp, cr, cv, ok := g.canonical_libc_sig(sym)
+					cp, cr, cr_ext, cv, ok := g.canonical_libc_sig(sym)
 					if ok {
-						g.register_extern_decl(sym, cp, cr, cv)
+						g.register_extern_decl(sym, cp, cr, cr_ext, cv)
 					} else {
-						ps, rt, is_var := g.func_signature_parts(target_fid)
-						g.register_extern_decl(sym, ps, rt, is_var)
+						ps, rt, rt_ext, is_var := g.func_signature_parts(target_fid)
+						g.register_extern_decl(sym, ps, rt, rt_ext, is_var)
 					}
 				}
 			} else if sym.starts_with('C.') {
@@ -1287,17 +1735,6 @@ fn (mut g PirCodegen) materialize_scalar(vid int) !(string, string) {
 	}
 }
 
-// ensure_reg materializes an inline literal `op` into a typed SSA register of `ty`
-// when an opcode (such as a cast) requires an explicitly typed SSA register operand.
-fn (mut g PirCodegen) ensure_reg(op string, ty string) string {
-	if op.starts_with('%') {
-		return op
-	}
-	t := g.fresh_tmp()
-	g.fn_body.writeln('    ${t} = const.${ty} ${op}')
-	return t
-}
-
 // coerce_scalar converts a PIR scalar operand `op` of type `from_ty` into `to_ty`.
 fn (mut g PirCodegen) coerce_scalar(op string, from_ty string, to_ty string, signed bool) !string {
 	if from_ty == to_ty {
@@ -1308,9 +1745,11 @@ fn (mut g PirCodegen) coerce_scalar(op string, from_ty string, to_ty string, sig
 	}
 	// ptr <-> int
 	if from_ty == 'ptr' && pir_int_bits_of(to_ty) > 0 {
-		reg := g.ensure_reg(op, 'ptr')
+		if op == 'null' {
+			return '0'
+		}
 		t := g.fresh_tmp()
-		g.fn_body.writeln('    ${t} = ptrtoint.${to_ty} ${reg}')
+		g.fn_body.writeln('    ${t} = ptrtoint.${to_ty} ${op}')
 		return t
 	}
 	if pir_int_bits_of(from_ty) > 0 && to_ty == 'ptr' {
@@ -1322,65 +1761,59 @@ fn (mut g PirCodegen) coerce_scalar(op string, from_ty string, to_ty string, sig
 		if from_ty != iptr_t {
 			int_op = g.coerce_scalar(op, from_ty, iptr_t, false)!
 		}
-		reg := g.ensure_reg(int_op, iptr_t)
 		t := g.fresh_tmp()
-		g.fn_body.writeln('    ${t} = inttoptr.ptr ${reg}')
+		g.fn_body.writeln('    ${t} = inttoptr.ptr ${typed_cast_operand(int_op, iptr_t)}')
 		return t
 	}
-	// int <-> int
+	// int <-> int via portable HIR icvt_s / icvt_u with typed cast immediates
 	fb := pir_int_bits_of(from_ty)
 	tb := pir_int_bits_of(to_ty)
 	if fb > 0 && tb > 0 {
-		reg := g.ensure_reg(op, from_ty)
+		cast_op := typed_cast_operand(op, from_ty)
 		t := g.fresh_tmp()
-		if tb < fb {
-			g.fn_body.writeln('    ${t} = trunc.${to_ty} ${reg}')
-		} else if signed {
-			g.fn_body.writeln('    ${t} = sext.${to_ty} ${reg}')
-		} else {
-			g.fn_body.writeln('    ${t} = zext.${to_ty} ${reg}')
-		}
+		icvt := if signed { 'icvt_s' } else { 'icvt_u' }
+		g.fn_body.writeln('    ${t} = ${icvt}.${to_ty} ${cast_op}')
 		return t
 	}
 	// float <-> float
 	if from_ty in ['f16', 'f32', 'f64'] && to_ty in ['f16', 'f32', 'f64'] {
-		reg := g.ensure_reg(op, from_ty)
+		cast_op := typed_cast_operand(op, from_ty)
 		t := g.fresh_tmp()
 		fw := if from_ty == 'f16' { 16 } else if from_ty == 'f32' { 32 } else { 64 }
 		tw := if to_ty == 'f16' { 16 } else if to_ty == 'f32' { 32 } else { 64 }
 		if tw > fw {
-			g.fn_body.writeln('    ${t} = fpext.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = fpext.${to_ty} ${cast_op}')
 		} else {
-			g.fn_body.writeln('    ${t} = fptrunc.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = fptrunc.${to_ty} ${cast_op}')
 		}
 		return t
 	}
 	// int -> float
 	if fb > 0 && to_ty in ['f16', 'f32', 'f64'] {
-		reg := g.ensure_reg(op, from_ty)
+		cast_op := typed_cast_operand(op, from_ty)
 		t := g.fresh_tmp()
 		if signed {
-			g.fn_body.writeln('    ${t} = sitofp.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = sitofp.${to_ty} ${cast_op}')
 		} else {
-			g.fn_body.writeln('    ${t} = uitofp.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = uitofp.${to_ty} ${cast_op}')
 		}
 		return t
 	}
 	// float -> int
 	if from_ty in ['f16', 'f32', 'f64'] && tb > 0 {
-		reg := g.ensure_reg(op, from_ty)
+		cast_op := typed_cast_operand(op, from_ty)
 		t := g.fresh_tmp()
 		if signed {
-			g.fn_body.writeln('    ${t} = fptosi.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = fptosi.${to_ty} ${cast_op}')
 		} else {
-			g.fn_body.writeln('    ${t} = fptoui.${to_ty} ${reg}')
+			g.fn_body.writeln('    ${t} = fptoui.${to_ty} ${cast_op}')
 		}
 		return t
 	}
 	// Fallback: bitcast via equal width
-	reg := g.ensure_reg(op, from_ty)
+	cast_op := typed_cast_operand(op, from_ty)
 	t := g.fresh_tmp()
-	g.fn_body.writeln('    ${t} = bitcast.${to_ty} ${reg}')
+	g.fn_body.writeln('    ${t} = bitcast.${to_ty} ${cast_op}')
 	return t
 }
 
@@ -1397,7 +1830,7 @@ fn (mut g PirCodegen) materialize_scalar_as(vid int, to_ty string, signed_hint b
 				return 'null'
 			}
 			t := g.fresh_tmp()
-			g.fn_body.writeln('    ${t} = inttoptr.ptr ${ival}')
+			g.fn_body.writeln('    ${t} = inttoptr.ptr ${ival}: ${g.types.iptr_type()}')
 			return t
 		}
 		if to_ty == 'f32' {
@@ -1494,14 +1927,7 @@ fn (mut g PirCodegen) bind_scalar_copy(vid int, pir_ty string, op string) {
 		g.fn_body.writeln('    store.${pir_ty} ${op}, %aslot_${vid}, align ${align}')
 	} else {
 		if op.starts_with('%') {
-			// Identity copy in PIR via `add 0` / `or 0` / `select 1`
-			if pir_ty == 'ptr' {
-				g.fn_body.writeln('    ${g.val_reg(vid)} = ptr_add.${g.types.iptr_type()} ${op}, 0')
-			} else if pir_ty in ['f16', 'f32', 'f64'] {
-				g.fn_body.writeln('    ${g.val_reg(vid)} = select.${pir_ty} 1, ${op}, ${op}')
-			} else {
-				g.fn_body.writeln('    ${g.val_reg(vid)} = or.${pir_ty} ${op}, 0')
-			}
+			g.fn_body.writeln('    ${g.val_reg(vid)} = copy.${pir_ty} ${op}')
 		} else {
 			g.fn_body.writeln('    ${g.val_reg(vid)} = const.${pir_ty} ${op}')
 		}
@@ -1547,6 +1973,21 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 				bytes_tmp := g.fresh_tmp()
 				g.fn_body.writeln('    ${bytes_tmp} = mul.${iptr_t} ${cnt}, ${elem_sz}')
 				g.bind_scalar_result(vid, 'ptr', 'alloca_dyn ${bytes_tmp}, align ${align}')
+				if g.debug && g.cur_dbg_scope.len > 0 && vid !in g.assigned_vals {
+					vname := if g.m.values[vid].name.len > 0 {
+						g.m.values[vid].name
+					} else {
+						'local_${vid}'
+					}
+					mut vfid := g.cur_dbg_file
+					mut vline := g.cur_dbg_line
+					if instr.pos.id > 0 {
+						vfid, vline, _ = g.resolve_pos_file_line(instr.pos)
+					}
+					vty := g.ensure_dbg_var_type(elem_tid)
+					dv := g.register_dbg_var(vname, vty, vfid, vline, g.cur_dbg_scope, 0)
+					g.fn_body.writeln('    .dbg_declare ${dv}, ${g.val_reg(vid)}')
+				}
 				g.fn_body.writeln('    memset ${g.val_reg(vid)}, 0, ${bytes_tmp}, align ${align}')
 			}
 			return false
@@ -2020,7 +2461,7 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 			def_args := g.build_edge_args(g.cur_blk_id, def_blk)!
 
 			mut seen_cases := map[i64]bool{}
-			mut case_strs := []string{}
+			mut case_lines := []string{}
 			for oi := 2; oi + 1 < ops.len; oi += 2 {
 				cval := parse_ssa_int(g.m.values[ops[oi]].name)
 				if cval in seen_cases {
@@ -2029,12 +2470,16 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 				seen_cases[cval] = true
 				target_blk := int(ops[oi + 1])
 				t_args := g.build_edge_args(g.cur_blk_id, target_blk)!
-				case_strs << '${cval} -> ${g.blk_label(target_blk)}${t_args}'
+				case_lines << '        .case ${cval}, ${g.blk_label(target_blk)}${t_args}'
 			}
-			if case_strs.len == 0 {
+			if case_lines.len == 0 {
 				g.fn_body.writeln('    jmp ${g.blk_label(def_blk)}${def_args}')
 			} else {
-				g.fn_body.writeln('    switch.${cond_ty} ${cond_op}, default ${g.blk_label(def_blk)}${def_args} [ ${case_strs.join(', ')} ]')
+				g.fn_body.writeln('    switch.${cond_ty} ${cond_op}, ${g.blk_label(def_blk)}${def_args}')
+				for cl in case_lines {
+					g.fn_body.writeln(cl)
+				}
+				g.fn_body.writeln('    .endswitch')
 			}
 			return true
 		}
@@ -2208,13 +2653,13 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 				}
 			} else if pir_int_bits_of(src_ty) > 0 && pir_int_bits_of(dst_ty) > 0 {
 				if pir_int_bits_of(dst_ty) < pir_int_bits_of(src_ty) {
-					reg := g.ensure_reg(src_op, src_ty)
+					cast_op := typed_cast_operand(src_op, src_ty)
 					if g.types.is_bool(dst_tid) {
 						t := g.fresh_tmp()
-						g.fn_body.writeln('    ${t} = trunc.i8 ${reg}')
+						g.fn_body.writeln('    ${t} = trunc.i8 ${cast_op}')
 						g.bind_scalar_result(vid, 'i8', 'and.i8 ${t}, 1')
 					} else {
-						g.bind_scalar_result(vid, dst_ty, 'trunc.${dst_ty} ${reg}')
+						g.bind_scalar_result(vid, dst_ty, 'trunc.${dst_ty} ${cast_op}')
 					}
 				} else {
 					v := g.coerce_scalar(src_op, src_ty, dst_ty, false)!
@@ -2248,12 +2693,12 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 				fop = g.coerce_scalar(src_op, src_ty, 'f64', true)!
 				fty = 'f64'
 			}
-			freg := g.ensure_reg(fop, fty)
+			cast_op := typed_cast_operand(fop, fty)
 			if pir_int_bits_of(dst_ty) > 0 {
-				g.bind_scalar_result(vid, dst_ty, 'fptosi.${dst_ty} ${freg}')
+				g.bind_scalar_result(vid, dst_ty, 'fptosi.${dst_ty} ${cast_op}')
 			} else {
 				t := g.fresh_tmp()
-				g.fn_body.writeln('    ${t} = fptosi.i64 ${freg}')
+				g.fn_body.writeln('    ${t} = fptosi.i64 ${cast_op}')
 				v := g.coerce_scalar(t, 'i64', dst_ty, true)!
 				g.bind_scalar_copy(vid, dst_ty, v)
 			}
@@ -2265,12 +2710,12 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 				fop = g.coerce_scalar(src_op, src_ty, 'f64', true)!
 				fty = 'f64'
 			}
-			freg := g.ensure_reg(fop, fty)
+			cast_op := typed_cast_operand(fop, fty)
 			if pir_int_bits_of(dst_ty) > 0 {
-				g.bind_scalar_result(vid, dst_ty, 'fptoui.${dst_ty} ${freg}')
+				g.bind_scalar_result(vid, dst_ty, 'fptoui.${dst_ty} ${cast_op}')
 			} else {
 				t := g.fresh_tmp()
-				g.fn_body.writeln('    ${t} = fptoui.i64 ${freg}')
+				g.fn_body.writeln('    ${t} = fptoui.i64 ${cast_op}')
 				v := g.coerce_scalar(t, 'i64', dst_ty, false)!
 				g.bind_scalar_copy(vid, dst_ty, v)
 			}
@@ -2282,8 +2727,8 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 				iop = g.coerce_scalar(src_op, src_ty, 'i64', true)!
 				ity = 'i64'
 			}
-			ireg := g.ensure_reg(iop, ity)
-			g.bind_scalar_result(vid, dst_ty, 'sitofp.${dst_ty} ${ireg}')
+			cast_op := typed_cast_operand(iop, ity)
+			g.bind_scalar_result(vid, dst_ty, 'sitofp.${dst_ty} ${cast_op}')
 		}
 		.uitofp {
 			mut iop := src_op
@@ -2292,8 +2737,8 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 				iop = g.coerce_scalar(src_op, src_ty, 'i64', false)!
 				ity = 'i64'
 			}
-			ireg := g.ensure_reg(iop, ity)
-			g.bind_scalar_result(vid, dst_ty, 'uitofp.${dst_ty} ${ireg}')
+			cast_op := typed_cast_operand(iop, ity)
+			g.bind_scalar_result(vid, dst_ty, 'uitofp.${dst_ty} ${cast_op}')
 		}
 		.bitcast {
 			if src_ty == dst_ty {
@@ -2305,8 +2750,8 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 			} else if (src_ty == 'f32' && dst_ty == 'i32') || (src_ty == 'i32' && dst_ty == 'f32')
 				|| (src_ty == 'f64' && dst_ty == 'i64') || (src_ty == 'i64' && dst_ty == 'f64')
 				|| (src_ty == 'f16' && dst_ty == 'i16') || (src_ty == 'i16' && dst_ty == 'f16') {
-				sreg := g.ensure_reg(src_op, src_ty)
-				g.bind_scalar_result(vid, dst_ty, 'bitcast.${dst_ty} ${sreg}')
+				cast_op := typed_cast_operand(src_op, src_ty)
+				g.bind_scalar_result(vid, dst_ty, 'bitcast.${dst_ty} ${cast_op}')
 			} else {
 				src_signed := g.types.is_int(src_tid) && !g.types.is_unsigned(src_tid)
 				v := g.coerce_scalar(src_op, src_ty, dst_ty, src_signed)!
@@ -2326,19 +2771,40 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	callee_val := g.m.values[callee_id]
 	is_indirect := instr.op == .call_indirect
 
-	// Direct sqrt/sqrtf -> native PIR fsqrt instruction.
+	// Direct C libm IEEE 754 math calls -> native PIR FP instructions.
 	if !is_indirect && callee_val.kind == .func_ref {
 		target_fid := g.resolve_func_ref_id(callee_val)
-		if target_fid >= 0 && g.fn_is_extern[target_fid] && ops.len == 2 {
+		if target_fid >= 0 && g.fn_is_extern[target_fid] && g.types.is_float(instr.typ) {
 			csym := g.fn_pir_sym[target_fid]
-			if csym == 'sqrt' && g.types.is_float(instr.typ) {
-				arg := g.materialize_scalar_as(ops[1], 'f64', true)!
-				g.bind_scalar_result(vid, 'f64', 'fsqrt.f64 ${arg}')
-				return
-			}
-			if csym == 'sqrtf' && g.types.is_float(instr.typ) {
-				arg := g.materialize_scalar_as(ops[1], 'f32', true)!
-				g.bind_scalar_result(vid, 'f32', 'fsqrt.f32 ${arg}')
+			if ops.len == 2 {
+				mut fp_op := ''
+				mut fp_ty := ''
+				match csym {
+					'sqrt' { fp_op, fp_ty = 'fsqrt', 'f64' }
+					'sqrtf' { fp_op, fp_ty = 'fsqrt', 'f32' }
+					'floor' { fp_op, fp_ty = 'floor', 'f64' }
+					'floorf' { fp_op, fp_ty = 'floor', 'f32' }
+					'ceil' { fp_op, fp_ty = 'ceil', 'f64' }
+					'ceilf' { fp_op, fp_ty = 'ceil', 'f32' }
+					'round' { fp_op, fp_ty = 'round', 'f64' }
+					'roundf' { fp_op, fp_ty = 'round', 'f32' }
+					'trunc' { fp_op, fp_ty = 'ftrunc', 'f64' }
+					'truncf' { fp_op, fp_ty = 'ftrunc', 'f32' }
+					'fabs' { fp_op, fp_ty = 'fabs', 'f64' }
+					'fabsf' { fp_op, fp_ty = 'fabs', 'f32' }
+					else {}
+				}
+				if fp_op.len > 0 {
+					arg := g.materialize_scalar_as(ops[1], fp_ty, true)!
+					g.bind_scalar_result(vid, fp_ty, '${fp_op}.${fp_ty} ${arg}')
+					return
+				}
+			} else if ops.len == 4 && csym in ['fma', 'fmaf'] {
+				fp_ty := if csym == 'fma' { 'f64' } else { 'f32' }
+				a0 := g.materialize_scalar_as(ops[1], fp_ty, true)!
+				a1 := g.materialize_scalar_as(ops[2], fp_ty, true)!
+				a2 := g.materialize_scalar_as(ops[3], fp_ty, true)!
+				g.bind_scalar_result(vid, fp_ty, 'fma.${fp_ty} ${a0}, ${a1}, ${a2}')
 				return
 			}
 		}
@@ -2352,12 +2818,14 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 		mut sig_params := []string{}
 		mut call_args := []string{}
 		mut sig_ret := 'void'
+		mut sig_ret_ext := ''
 		if ret_is_agg {
 			agg_ref := g.types.pir_type_ref(instr.typ)
 			sig_params << 'retbuf(${agg_ref})'
 			call_args << g.val_reg(vid)
 		} else if !ret_is_void {
 			sig_ret = g.types.pir_scalar(instr.typ)
+			sig_ret_ext = g.types.pir_int_ext_attr(instr.typ, sig_ret)
 		}
 
 		// Check if callee_val.typ carries a func_t with parameter types.
@@ -2378,7 +2846,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 				cand := fn_t_params[ai - 1]
 				// In V/C ABI, fixed-size array parameters decay to `ptr` in compiled functions,
 				// even when the function-pointer type still records `.array_t`. Never override
-				// a `ptr` argument into `byval([N x T])`.
+				// a `ptr` argument into `byval(array(N, T))`.
 				if !(g.m.type_store.types[cand].kind == .array_t && g.types.is_ptr(arg_tid)) {
 					atid = cand
 				}
@@ -2389,11 +2857,12 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 				call_args << g.materialize_agg_ptr(arg_id, atid)!
 			} else {
 				pty := g.types.pir_scalar(atid)
-				sig_params << pty
+				ext := g.types.pir_int_ext_attr(atid, pty)
+				sig_params << format_param_with_ext(pty, ext)
 				call_args << g.materialize_scalar_as(arg_id, pty, !g.types.is_unsigned(atid))!
 			}
 		}
-		sig_sym := g.types.intern_sig(sig_params, sig_ret, false)
+		sig_sym := g.types.intern_sig(sig_params, sig_ret, sig_ret_ext, false)
 		if ret_is_agg || ret_is_void {
 			g.fn_body.writeln('    call_indirect ${sig_sym}, ${fn_ptr}(${call_args.join(', ')})')
 		} else {
@@ -2413,13 +2882,14 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	has_c_int_r := g.fn_has_c_int_r[target_fid]
 	var_fixed := g.fn_var_fixed[target_fid]
 
-	mut decl_params, mut decl_ret, mut decl_is_var := g.func_signature_parts(target_fid)
+	mut decl_params, mut decl_ret, mut decl_ret_ext, mut decl_is_var := g.func_signature_parts(target_fid)
 	mut use_canonical_ext := false
 	if is_ext {
-		cp, cr, cv, ok := g.canonical_libc_sig(callee_sym)
+		cp, cr, cr_ext, cv, ok := g.canonical_libc_sig(callee_sym)
 		if ok {
 			decl_params = cp.clone()
 			decl_ret = cr
+			decl_ret_ext = cr_ext
 			decl_is_var = cv
 			use_canonical_ext = true
 		}
@@ -2483,16 +2953,17 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 					vty = 'i32'
 				}
 				vop := g.materialize_scalar_as(arg_id, vty, !g.types.is_unsigned(arg_val.typ))!
-				call_args << '${vop}: ${vty}'
+				call_args << typed_variadic_operand(vop, vty)
 			}
 			continue
 		}
 
 		// Fixed argument: coerce to canonical/formal parameter type if available.
 		if use_canonical_ext && arg_idx < decl_params.len {
-			pty := decl_params[arg_idx]
-			override_params << pty
-			call_args << g.materialize_scalar_as(arg_id, pty, !g.types.is_unsigned(arg_val.typ))!
+			pspec := decl_params[arg_idx]
+			base_pty := pir_param_base_type(pspec)
+			override_params << pspec
+			call_args << g.materialize_scalar_as(arg_id, base_pty, !g.types.is_unsigned(arg_val.typ))!
 			continue
 		}
 		mut ftid := arg_val.typ
@@ -2505,13 +2976,15 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 			call_args << g.materialize_agg_ptr(arg_id, ftid)!
 		} else {
 			mut pty := g.types.pir_scalar(ftid)
+			mut ext := g.types.pir_int_ext_attr(ftid, pty)
 			if is_ext {
-				ov := c_libc_param_override(callee_sym, arg_idx)
+				ov, ov_ext := c_libc_param_override(callee_sym, arg_idx)
 				if ov.len > 0 {
 					pty = ov
+					ext = ov_ext
 				}
 			}
-			override_params << pty
+			override_params << format_param_with_ext(pty, ext)
 			call_args << g.materialize_scalar_as(arg_id, pty, !g.types.is_unsigned(ftid))!
 		}
 	}
@@ -2522,11 +2995,11 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 			g.need_poll_helpers[callee_sym] = true
 			g.defined_syms[callee_sym] = true
 		} else if use_canonical_ext {
-			g.register_extern_decl(callee_sym, decl_params, decl_ret, decl_is_var)
+			g.register_extern_decl(callee_sym, decl_params, decl_ret, decl_ret_ext, decl_is_var)
 		} else if ext_inferred {
-			g.register_extern_decl(callee_sym, override_params, decl_ret, decl_is_var)
+			g.register_extern_decl(callee_sym, override_params, decl_ret, decl_ret_ext, decl_is_var)
 		} else {
-			g.register_extern_decl(callee_sym, decl_params, decl_ret, decl_is_var)
+			g.register_extern_decl(callee_sym, decl_params, decl_ret, decl_ret_ext, decl_is_var)
 		}
 	}
 
@@ -2534,9 +3007,10 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	if num_passed < fixed_count {
 		for arg_idx in num_passed .. fixed_count {
 			if use_canonical_ext && arg_idx < decl_params.len {
-				pty := decl_params[arg_idx]
-				override_params << pty
-				call_args << zero_literal_for(pty)
+				pspec := decl_params[arg_idx]
+				base_pty := pir_param_base_type(pspec)
+				override_params << pspec
+				call_args << zero_literal_for(base_pty)
 			} else if arg_idx < callee_fn.params.len {
 				ftid := g.m.values[callee_fn.params[arg_idx]].typ
 				if g.types.is_aggregate(ftid) {
@@ -2549,13 +3023,15 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 					call_args << t
 				} else {
 					mut pty := g.types.pir_scalar(ftid)
+					mut ext := g.types.pir_int_ext_attr(ftid, pty)
 					if is_ext {
-						ov := c_libc_param_override(callee_sym, arg_idx)
+						ov, ov_ext := c_libc_param_override(callee_sym, arg_idx)
 						if ov.len > 0 {
 							pty = ov
+							ext = ov_ext
 						}
 					}
-					override_params << pty
+					override_params << format_param_with_ext(pty, ext)
 					call_args << zero_literal_for(pty)
 				}
 			}
@@ -2575,14 +3051,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 		if !decl_is_var && override_params.len != expected_decl.len {
 			need_sig_override = true
 		} else if !decl_is_var {
-			mut sig_str := strings.new_builder(64)
-			for pi, ps in override_params {
-				if pi > 0 {
-					sig_str.write_string(', ')
-				}
-				sig_str.write_string('%a${pi}: ${ps}')
-			}
-			cur_decl := 'extern func ${pir_sym(callee_sym)}(${sig_str.str()}) -> ${decl_ret} cc "c"'
+			cur_decl := format_extern_proc_decl(callee_sym, override_params, decl_ret, decl_ret_ext, false)
 			if existing := g.extern_decls[callee_sym] {
 				if existing != cur_decl {
 					need_sig_override = true
@@ -2595,7 +3064,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 
 	mut call_target := pir_sym(callee_sym)
 	if need_sig_override {
-		sig_sym := g.types.intern_sig(override_params, decl_ret, decl_is_var)
+		sig_sym := g.types.intern_sig(override_params, decl_ret, decl_ret_ext, decl_is_var)
 		call_target = '${call_target} : ${sig_sym}'
 	}
 

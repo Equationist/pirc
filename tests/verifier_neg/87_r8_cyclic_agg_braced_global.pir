@@ -1,10 +1,15 @@
-// Reject cyclic aggregate type with braced global initializer cleanly (no stack overflow)
-target "aarch64-apple-darwin"
+; Reject cyclic aggregate type with braced global initializer cleanly (no stack overflow)
+.target "aarch64-apple-darwin"
 
-type @Cyc = { @Cyc }
-@g = global @Cyc = { 0 }, align 1
+.type @Cyc, struct
+    .field @Cyc
+.endtype
 
-export func @f() -> i64 {
-.entry:
+.data @g, @Cyc, align 1
+    .bytes 0
+.enddata
+
+.proc export @f () : i64
+entry:
     ret 0
-}
+.endproc

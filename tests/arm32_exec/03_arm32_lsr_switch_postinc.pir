@@ -1,16 +1,10 @@
-target "armv7-unknown-eabihf"
+.target "armv7-unknown-eabihf"
 
-// Regression test for:
-//   - B2: ARM32 counted-loop LSR multi-use pointer IV (load + modify + store)
-//   - B4: ARM32 MI_T2_SWITCH_TBL clobbering spilled switch index in r12
-//   - B10: ARM32 post-inc folding emitting illegal `str rX, [rX], #imm`
-//   - Secondary: ARM32 hard-float variadic f32 return liveness & high-pressure i128 return
-
-func @lsr_rmw_all(%arr: ptr) -> i32 noinline nounwind {
-.entry:
+.proc @lsr_rmw_all (%arr: ptr) : i32, nounwind, noinline
+entry:
     %z = const.i32 0
-    jmp .loop(%z)
-.loop(%i: i32):
+    jmp loop(%z)
+loop (%i: i32):
     %off = shl.i32 %i, 2
     %p = ptr_add.i32 %arr, %off
     %v = load.i32 %p, align 4
@@ -18,13 +12,13 @@ func @lsr_rmw_all(%arr: ptr) -> i32 noinline nounwind {
     store.i32 %nv, %p, align 4
     %ni = add.i32 %i, 1
     %cond = cmp_lt_s.i32 %ni, 4
-    br %cond, .loop(%ni), .done
-.done:
+    br %cond, loop(%ni), done
+done:
     ret 0
-}
+.endproc
 
-func @sw_spill_r12(%x: i32, %k: i32) -> i32 noinline nounwind {
-.e:
+.proc @sw_spill_r12 (%x: i32, %k: i32) : i32, nounwind, noinline
+e:
     %idx = and.i32 %k, 7
     %v0 = add.i32 %x, 1
     %v1 = add.i32 %x, 2
@@ -54,29 +48,44 @@ func @sw_spill_r12(%x: i32, %k: i32) -> i32 noinline nounwind {
     %p11 = xor.i32 %v11, %v12
     %p12 = xor.i32 %v12, %v13
     %p13 = xor.i32 %v13, %v0
-    switch.i32 %idx, default .def [
-        0 -> .c0, 1 -> .c1, 2 -> .c2, 3 -> .c3,
-        4 -> .c4, 5 -> .c5, 6 -> .c6, 7 -> .c7
-    ]
-.c0: %j0 = const.i32 10
-    jmp .join(%j0)
-.c1: %j1 = const.i32 20
-    jmp .join(%j1)
-.c2: %j2 = const.i32 30
-    jmp .join(%j2)
-.c3: %j3 = const.i32 40
-    jmp .join(%j3)
-.c4: %j4 = const.i32 50
-    jmp .join(%j4)
-.c5: %j5 = const.i32 60
-    jmp .join(%j5)
-.c6: %j6 = const.i32 70
-    jmp .join(%j6)
-.c7: %j7 = const.i32 80
-    jmp .join(%j7)
-.def: %jd = const.i32 99
-    jmp .join(%jd)
-.join(%j: i32):
+    switch.i32 %idx, def
+        .case 0, c0
+        .case 1, c1
+        .case 2, c2
+        .case 3, c3
+        .case 4, c4
+        .case 5, c5
+        .case 6, c6
+        .case 7, c7
+    .endswitch
+c0:
+    %j0 = const.i32 10
+    jmp join(%j0)
+c1:
+    %j1 = const.i32 20
+    jmp join(%j1)
+c2:
+    %j2 = const.i32 30
+    jmp join(%j2)
+c3:
+    %j3 = const.i32 40
+    jmp join(%j3)
+c4:
+    %j4 = const.i32 50
+    jmp join(%j4)
+c5:
+    %j5 = const.i32 60
+    jmp join(%j5)
+c6:
+    %j6 = const.i32 70
+    jmp join(%j6)
+c7:
+    %j7 = const.i32 80
+    jmp join(%j7)
+def:
+    %jd = const.i32 99
+    jmp join(%jd)
+join (%j: i32):
     %s0 = add.i32 %v0, %p0
     %t1 = add.i32 %v1, %p1
     %s1 = add.i32 %s0, %t1
@@ -107,29 +116,28 @@ func @sw_spill_r12(%x: i32, %k: i32) -> i32 noinline nounwind {
     %r = add.i32 %s13, %j
     %m = and.i32 %r, 127
     ret %m
-}
+.endproc
 
-func @store_self_inc(%p: ptr) -> ptr noinline nounwind {
-.e:
+.proc @store_self_inc (%p: ptr) : ptr, nounwind, noinline
+e:
     store.ptr %p, %p, align 4
     %p2 = ptr_add.i32 %p, 4
     ret %p2
-}
+.endproc
 
-func @va_ret_f32_bc(%n: i32, ...) -> f32 cc "c" noinline nounwind {
-.e:
+.proc @va_ret_f32_bc (%n: i32, ...) : f32, cc "c", nounwind, noinline
+e:
     %ap = alloca va_list
     va_start %ap
     %a = va_arg.i32 %ap
     va_end %ap
     %f = bitcast.f32 %a
     ret %f
-}
+.endproc
 
-export func @main() -> i32 {
-.e:
-    // 1. B2: LSR multi-use pointer IV
-    %buf = alloca [4 x i32], align 4
+.proc export @main () : i32
+e:
+    %buf = alloca array(4, i32), align 4
     %p0 = ptr_add.i32 %buf, 0
     %p1 = ptr_add.i32 %buf, 4
     %p2 = ptr_add.i32 %buf, 8
@@ -147,35 +155,27 @@ export func @main() -> i32 {
     %s1 = add.i32 %v2, %v3
     %s = add.i32 %s0, %s1
     %ok1 = cmp_eq.i32 %s, 104
-    br %ok1, .check_sw, .fail(1)
-
-.check_sw:
-    // 2. B4: Spilled switch index in r12
+    br %ok1, check_sw, fail(1)
+check_sw:
     %sw = call @sw_spill_r12(1: i32, 3: i32)
     %ok2 = cmp_eq.i32 %sw, 89
-    br %ok2, .check_postinc, .fail(2)
-
-.check_postinc:
-    // 3. B10: Self-store + post-inc
-    %pbuf = alloca [4 x ptr], align 4
+    br %ok2, check_postinc, fail(2)
+check_postinc:
+    %pbuf = alloca array(4, ptr), align 4
     %q = call @store_self_inc(%pbuf)
     %l = load.ptr %pbuf, align 4
     %ok3a = cmp_eq.ptr %l, %pbuf
     %exp_q = ptr_add.i32 %pbuf, 4
     %ok3b = cmp_eq.ptr %q, %exp_q
     %ok3 = and.i8 %ok3a, %ok3b
-    br %ok3, .check_vafp, .fail(3)
-
-.check_vafp:
-    // 4. Secondary: variadic f32 return on hard-float
+    br %ok3, check_vafp, fail(3)
+check_vafp:
     %f = call @va_ret_f32_bc(1: i32, 1109917696: i32)
-    %fi = fptosi.i32 %f [sat]
+    %fi = fptosi.i32 %f
     %ok4 = cmp_eq.i32 %fi, 42
-    br %ok4, .ok, .fail(4)
-
-.ok:
+    br %ok4, ok, fail(4)
+ok:
     ret 0
-
-.fail(%code: i32):
+fail (%code: i32):
     ret %code
-}
+.endproc

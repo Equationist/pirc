@@ -1,7 +1,7 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-export func @checked_math(%a: i64, %b: i64, %x: i32, %y: i32) -> i64 {
-.entry:
+.proc export @checked_math (%a: i64, %b: i64, %x: i32, %y: i32) : i64
+entry:
     %r0, %o0 = add_ovf_u.i64 %a, %b
     %r1, %o1 = sub_ovf_s.i64 %r0, %b
     %r2, %o2 = sub_ovf_u.i64 %r1, 1
@@ -23,4 +23,4 @@ export func @checked_math(%a: i64, %b: i64, %x: i32, %y: i32) -> i64 {
     %t2 = add.i64 %t1, %w33
     %t3 = add.i64 %t2, %fz
     ret %t3
-}
+.endproc

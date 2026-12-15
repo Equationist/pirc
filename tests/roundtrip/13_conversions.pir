@@ -1,13 +1,13 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-export func @all_casts(%a: i8, %b: i64, %f: f32, %d: f64, %p: ptr) -> i32 {
-.entry:
-    %z  = zext.i32 %a
-    %s  = sext.i64 %z
-    %t  = trunc.i32 %b
+.proc export @all_casts (%a: i8, %b: i64, %f: f32, %d: f64, %p: ptr) : i32
+entry:
+    %z = zext.i32 %a
+    %s = sext.i64 %z
+    %t = trunc.i32 %b
     %fe = fpext.f64 %f
     %ft = fptrunc.f32 %d
-    %si = fptosi.i32 %ft [sat]
+    %si = fptosi.i32 %ft
     %ui = fptoui.i32 %fe [trap]
     %su = fptosi.i64 %d [unsafe]
     %sf = sitofp.f32 %si
@@ -26,4 +26,4 @@ export func @all_casts(%a: i8, %b: i64, %f: f32, %d: f64, %p: ptr) -> i32 {
     %r3 = xor.i32 %r2, %t3
     %r4 = xor.i32 %r3, %t4
     ret %r4
-}
+.endproc

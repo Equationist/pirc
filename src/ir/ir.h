@@ -33,7 +33,7 @@ typedef PIR_VEC(PirInstId)  PirInstIdVec;
 typedef PIR_VEC(PirBlockId) PirBlockIdVec;
 
 /* =========================================================================
- * 2. Type System (PIR v0.3.0)
+ * 2. Type System (PIR v1.0.0)
  * ========================================================================= */
 
 typedef enum {
@@ -187,9 +187,8 @@ typedef enum {
 typedef enum {
     PIR_PATTR_NONE     = 0u,
     PIR_PATTR_NOALIAS  = 1u << 0,
-    PIR_PATTR_READONLY = 1u << 1,
-    PIR_PATTR_SIGNEXT  = 1u << 2,
-    PIR_PATTR_ZEROEXT  = 1u << 3
+    PIR_PATTR_SIGNEXT  = 1u << 1,
+    PIR_PATTR_ZEROEXT  = 1u << 2
 } PirParamAttrs;
 
 typedef enum {
@@ -199,11 +198,10 @@ typedef enum {
     PIR_FATTR_READONLY      = 1u << 2,
     PIR_FATTR_RET_SIGNEXT   = 1u << 3,
     PIR_FATTR_RET_ZEROEXT   = 1u << 4,
-    PIR_FATTR_COLD          = 1u << 5,
-    PIR_FATTR_INLINE        = 1u << 6,
-    PIR_FATTR_NOINLINE      = 1u << 7,
-    PIR_FATTR_NAKED         = 1u << 8,
-    PIR_FATTR_RETURNS_TWICE = 1u << 9
+    PIR_FATTR_INLINE        = 1u << 5,
+    PIR_FATTR_NOINLINE      = 1u << 6,
+    PIR_FATTR_NAKED         = 1u << 7,
+    PIR_FATTR_RETURNS_TWICE = 1u << 8
 } PirFuncAttrs;
 
 typedef struct {
@@ -221,18 +219,13 @@ typedef struct {
 } PirParamDecl;
 
 typedef enum {
-    PIR_CABI_RET_NONE = 0,      /* Normal scalar/vec/void return in x0/v0 or rax/xmm0 */
+    PIR_CABI_RET_NONE = 0,      /* Normal scalar/vec/multi-reg/void return */
     PIR_CABI_RET_SRET_X8,       /* Param 0 is hidden indirect return ptr passed in x8 (ARM64) */
-    PIR_CABI_RET_SRET_RAX,      /* Param 0 is hidden sret ptr in rdi; callee returns it in rax (x64) */
-    PIR_CABI_RET_MULTI_REG      /* Param 0 is caller buffer; callee returns in 2..4 regs */
+    PIR_CABI_RET_SRET_RAX       /* Param 0 is hidden sret ptr in rdi; callee returns it in rax (x64) */
 } PirCabiRetKind;
 
 typedef struct {
     PirCabiRetKind kind;
-    uint32_t       reg_count;   /* 2..4 (up to 8 for PPC64 ELFv2 HFA) for MULTI_REG */
-    PirType        regs[8];     /* Machine register types for MULTI_REG */
-    bool           has_reg_offsets;
-    uint64_t       reg_offsets[8]; /* Exact byte offsets for MULTI_REG (when has_reg_offsets) */
     uint64_t       agg_size;    /* Exact byte size of aggregate */
     uint32_t       agg_align;   /* Natural alignment of aggregate */
 } PirCabiRetInfo;
@@ -253,21 +246,18 @@ typedef struct {
 
 typedef enum {
     PIR_FLAG_NONE     = 0u,
-    PIR_FLAG_WRAP     = 1u << 0,
-    PIR_FLAG_TRAP     = 1u << 1, /* div/rem, shifts, fptosi/fptoui */
+    PIR_FLAG_WRAP     = 1u << 0, /* div_s/rem_s wrap INT_MIN/-1 */
+    PIR_FLAG_TRAP     = 1u << 1, /* shifts, fptosi/fptoui trap */
     PIR_FLAG_TRAP_S   = 1u << 2, /* add/sub/mul signed trap */
     PIR_FLAG_TRAP_U   = 1u << 3, /* add/sub/mul unsigned trap */
-    PIR_FLAG_UNSAFE   = 1u << 4, /* div/rem, shifts, fptosi/fptoui */
+    PIR_FLAG_UNSAFE   = 1u << 4, /* div/rem, shifts, fptosi/fptoui UB */
     PIR_FLAG_UNSAFE_S = 1u << 5, /* add/sub/mul signed UB */
     PIR_FLAG_UNSAFE_U = 1u << 6, /* add/sub/mul unsigned UB */
-    PIR_FLAG_MASK     = 1u << 7, /* shifts: mod bit-width */
-    PIR_FLAG_FAST     = 1u << 8, /* float fast-math */
-    PIR_FLAG_SAT      = 1u << 9, /* fptosi/fptoui saturating */
-    PIR_FLAG_INBOUNDS = 1u << 10,/* ptr_add inbounds provenance */
-    PIR_FLAG_VOLATILE = 1u << 11,/* load/store volatile */
-    PIR_FLAG_WEAK     = 1u << 12,/* atomic_cmpxchg weak */
-    PIR_FLAG_NOUNWIND = 1u << 13,/* call-site nounwind */
-    PIR_FLAG_NONZERO  = 1u << 14 /* clz/ctz nonzero input */
+    PIR_FLAG_FAST     = 1u << 7, /* float fast-math */
+    PIR_FLAG_INBOUNDS = 1u << 8, /* ptr_add inbounds provenance */
+    PIR_FLAG_VOLATILE = 1u << 9, /* load/store/mem* volatile */
+    PIR_FLAG_NOUNWIND = 1u << 10,/* call-site nounwind */
+    PIR_FLAG_NONZERO  = 1u << 11 /* clz/ctz nonzero input */
 } PirSemFlags;
 
 typedef enum {
@@ -298,8 +288,9 @@ typedef enum {
  * ========================================================================= */
 
 typedef enum {
-    /* Constants & Addresses */
+    /* Constants, Copies & Addresses */
     PIR_OP_CONST = 0,
+    PIR_OP_COPY,
     PIR_OP_ADDR,
 
     /* Integer arithmetic (scalar & vector) */
@@ -402,6 +393,8 @@ typedef enum {
     PIR_OP_ZEXT,
     PIR_OP_SEXT,
     PIR_OP_TRUNC,
+    PIR_OP_ICVT_S,            /* HIR only: portable signed integer width cast */
+    PIR_OP_ICVT_U,            /* HIR only: portable unsigned integer width cast */
     PIR_OP_FPTOSI,
     PIR_OP_FPTOUI,
     PIR_OP_SITOFP,
@@ -448,11 +441,10 @@ typedef enum {
     PIR_OP_VA_COPY,           /* HIR only */
     PIR_OP_VA_END,            /* HIR only */
 
-    /* Calls, hints, and non-semantic debug bindings */
+    /* Calls, traps, and non-semantic debug bindings */
     PIR_OP_CALL,
     PIR_OP_CALL_INDIRECT,
     PIR_OP_TRAP_IF,           /* Non-terminator: trap if i8 cond != 0 */
-    PIR_OP_ASSUME,            /* Non-terminator: UB if i8 cond == 0 (0-cost hint) */
     PIR_OP_DBG_DECLARE,       /* Non-semantic: bind !var to memory slot ptr */
     PIR_OP_DBG_VALUE,         /* Non-semantic: bind !var to SSA value / undef / imm */
 
@@ -490,6 +482,7 @@ typedef struct {
     bool           has_explicit_type; /* Variadic explicit `: <type>` tag */
     PirParamAbiKind call_abi; /* Optional byval(@T) tag at variadic call sites */
     PirType         call_abi_type;
+    uint32_t        call_attrs;       /* Optional signext/zeroext on variadic i8/i16 call args */
     uint64_t        call_byval_size;  /* SysV x64 variadic inline stack byval size (0 = none) */
     uint32_t        call_byval_align; /* SysV x64 variadic inline stack byval alignment */
     uint32_t        call_stack_align; /* Call-site outgoing stack alignment override (0 = default) */
@@ -529,11 +522,14 @@ typedef struct {
 } PirBranchTarget;
 
 typedef struct {
-    uint64_t        case_lo;
-    uint64_t        case_hi;
-    bool            is_negative;
-    bool            hi_is_negative;
+    uint64_t        lo_lo;
+    uint64_t        lo_hi;
+    uint64_t        hi_lo;
+    uint64_t        hi_hi;
+    bool            lo_neg;
+    bool            hi_neg;
     bool            is_range;
+    bool            is_signed_range;
     PirBranchTarget target;
 } PirSwitchCase;
 
@@ -862,6 +858,7 @@ typedef struct {
     bool     has_hw_fp;       /* false -> soft-float legalization (f32->i32, f64->i64) */
     bool     has_hw_div;      /* false -> libcall div/rem on native int width */
     bool     has_trap_if;     /* true -> backend lowers PIR_OP_TRAP_IF directly */
+    bool     has_trap_arith;  /* true -> backend lowers [trap_s/u/trap] arith/shift/fp2i directly */
     bool     has_tailcall;    /* true -> backend lowers PIR_OP_TAILCALL* directly */
     bool     has_hw_fabs_fsqrt; /* true -> backend lowers scalar fabs/fsqrt directly */
     bool     has_hw_fma;      /* true -> backend lowers scalar fma directly */
@@ -886,8 +883,6 @@ typedef struct {
     bool           abi_supports_byval_size;
     bool           abi_supports_sret_x8;
     bool           abi_supports_sret_rax;
-    bool           abi_multi_ret_pads_regs;
-    bool           abi_multi_ret_allows_partial_fp;
     uint16_t       readonly_addrspace;
     bool           forbids_func_reloc_offset;
     PirBackendCaps caps;
@@ -1001,6 +996,7 @@ static inline uint64_t pir_max_alloc_bytes(uint8_t ptr_bytes) {
 
 typedef enum {
     PIR_VERIFY_HIR = 0,
+    PIR_VERIFY_MID,
     PIR_VERIFY_LIR
 } PirVerifyMode;
 
@@ -1061,15 +1057,7 @@ static inline bool pir_type_eq(PirType a, PirType b) {
 static inline bool pir_cabi_ret_eq(const PirCabiRetInfo *a, const PirCabiRetInfo *b) {
     if (a->kind != b->kind) return false;
     if (a->kind == PIR_CABI_RET_NONE) return true;
-    if (a->agg_size != b->agg_size || a->agg_align != b->agg_align) return false;
-    if (a->kind == PIR_CABI_RET_MULTI_REG) {
-        if (a->reg_count != b->reg_count || a->has_reg_offsets != b->has_reg_offsets) return false;
-        for (uint32_t r = 0u; r < a->reg_count && r < 8u; ++r) {
-            if (!pir_type_eq(a->regs[r], b->regs[r])) return false;
-            if (a->has_reg_offsets && a->reg_offsets[r] != b->reg_offsets[r]) return false;
-        }
-    }
-    return true;
+    return a->agg_size == b->agg_size && a->agg_align == b->agg_align;
 }
 
 static inline bool pir_param_abi_eq(const PirParamDecl *a, const PirParamDecl *b) {
@@ -1324,7 +1312,7 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_TRAP:
         case PIR_OP_UNREACHABLE:
             return true;
-        case PIR_OP_CONST: case PIR_OP_ADDR:
+        case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
@@ -1353,6 +1341,7 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
         case PIR_OP_SELECT:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
         case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
@@ -1367,7 +1356,7 @@ static inline bool pir_op_is_terminator(PirOpcode op) {
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
         case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-        case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+        case PIR_OP_TRAP_IF:
         case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
             return false;
     }

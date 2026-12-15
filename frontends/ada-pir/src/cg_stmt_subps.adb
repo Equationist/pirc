@@ -527,14 +527,14 @@ package body Cg_Stmt_Subps is
    is
       N_Cap    : constant Natural := Natural (Cap_Vecs.Length (Captured_Vars));
       Slot_Off : constant Natural := Sel_Int (Has_Self_Slot, 1, 0);
-      FT_Decl  : Unbounded_String :=
-        To_Unbounded_String ("type " & Frame_Type & A83_Strings.Sel_Str (Has_Self_Slot, " = { ptr, ptr", " = { ptr"));
+      FT_Fields : Unbounded_String :=
+        To_Unbounded_String (A83_Strings.Sel_Str (Has_Self_Slot, "ptr, ptr", "ptr"));
    begin
       for Slot in 1 .. N_Cap loop
-         Append (FT_Decl, ", ptr");
+         Append (FT_Fields, ", ptr");
       end loop;
       for Slot in 1 .. N_Cap loop
-         Append (FT_Decl, ", ptr");
+         Append (FT_Fields, ", ptr");
          declare
             CP : constant Cap_Pair := Cap_Vecs.Element (Captured_Vars, Slot - 1);
             CK : constant Unsigned_32 := CP.Var_Key;
@@ -560,8 +560,7 @@ package body Cg_Stmt_Subps is
             end if;
          end;
       end loop;
-      Append (FT_Decl, " }");
-      Add_Type_Decl (Ctx.E, To_String (FT_Decl));
+      Add_Type_Decl (Ctx.E, Format_Agg_Type (Frame_Type, "struct", To_String (FT_Fields)));
    end Build_Capture_Frame;
 
    procedure Analyze_And_Build_Capture_Frame
@@ -801,7 +800,7 @@ package body Cg_Stmt_Subps is
             GA      : Unbounded_String;
          begin
             Add_Global_Decl (Ctx.E, Extern_Elab_Flag,
-              "extern " & Extern_Elab_Flag & " = global i8, align 1");
+              Format_Extern_Data (Extern_Elab_Flag, "i8", 1));
             GA := To_Unbounded_String (Emit_Sym_Addr (Ctx, Extern_Elab_Flag, Is_Disp, "sfa"));
             Emit_Check_Elab_Flag_Ptr (Ctx, To_String (GA), "spe");
          end;
@@ -1003,6 +1002,11 @@ package body Cg_Stmt_Subps is
                      end if;
                      Var_Maps.Include (Ctx.Vars, PK, VInfo);
                      Var_Maps.Include (Ctx.Vars, Tree_Key (PID), VInfo);
+                     if VInfo.Kind = VK_Local_Alloca or else VInfo.Kind = VK_Param_Ptr then
+                        Emit_Dbg_Var (Ctx, PID, PT, To_String (VInfo.Pir_Name), Is_Addr => True, Arg_Idx => Idx + 1);
+                     elsif VInfo.Kind = VK_Param_Val then
+                        Emit_Dbg_Var (Ctx, PID, PT, To_String (VInfo.Pir_Name), Is_Addr => False, Arg_Idx => Idx + 1);
+                     end if;
                      Idx := Idx + 1;
                   end;
                end loop;
@@ -1185,9 +1189,15 @@ package body Cg_Stmt_Subps is
             if Is_C_Exp and then SI.Is_Function and then not SI.Ret_Composite then
                Ret_Attr_U := To_Unbounded_String (C_Ret_Ext_Attr (Ctx, SI.Ret_Type));
             end if;
-            Begin_Func (Ctx.E, Saved_Buf,
-              Link & "func " & To_String (SI.Pir_Name) & "(" & Params & ") -> " &
-              To_String (Ret_S_U) & " cc " & CC_S & To_String (Ret_Attr_U));
+            declare
+               Dbg_Att : constant String :=
+                 Begin_Dbg_Proc (Ctx, Sym_Name (Subp_Id), To_String (SI.Pir_Name),
+                   Body_Node, Spec_Node, SI.Is_Function, SI.Ret_Composite, SI.Ret_Type);
+            begin
+               Begin_Func (Ctx.E, Saved_Buf,
+                 ".proc " & Link & To_String (SI.Pir_Name) & " (" & Params & ") : " &
+                 To_String (Ret_S_U) & ", cc " & CC_S & To_String (Ret_Attr_U) & Dbg_Att);
+            end;
          end;
 
          Ctx.Cur_Subp_Key  := Subp_Key;
@@ -1206,7 +1216,7 @@ package body Cg_Stmt_Subps is
                SGL    : constant String := Next_Reg (Ctx.E, "sldl");
                SGV    : constant String := Next_Reg (Ctx.E, "sldv");
             begin
-               Add_Global_Decl (Ctx.E, SL_Sym, "extern " & SL_Sym & " = global i8, align 1");
+               Add_Global_Decl (Ctx.E, SL_Sym, Format_Extern_Data (SL_Sym, "i8", 1));
                Emit_Entry_Alloca (Ctx.E, SGA & " = addr " & SL_Sym);
                Emit_Entry_Alloca (Ctx.E, SGL & " = call @__ada_display_lookup(" & SGA & ")");
                Emit_Entry_Alloca (Ctx.E, SGV & " = load.ptr " & SGL & ", align 8");
@@ -1216,6 +1226,7 @@ package body Cg_Stmt_Subps is
             Ctx.Cur_SL_Reg := Null_Unbounded_String;
          end if;
          Reset_Subp_State (Ctx);
+         Emit_Dbg_Loc (Ctx, Body_Node);
 
          if KIND (Block_B) = DN_BLOCK_BODY then
             declare
@@ -1429,7 +1440,7 @@ package body Cg_Stmt_Subps is
                Block_B := D (AS_BODY, Sub_T);
             else
                Add_Extern_Func (Ctx.E, To_String (TI.Body_Fn),
-                 "extern func " & To_String (TI.Body_Fn) & "(%__sl: ptr, %__self: ptr) -> void cc ""c""");
+                 ".proc extern " & To_String (TI.Body_Fn) & " (%__sl: ptr, %__self: ptr) : void, cc ""c""");
                return;
             end if;
          end;
@@ -1469,7 +1480,10 @@ package body Cg_Stmt_Subps is
                  or else Ctx.In_Subunit
                  or else Ctx.Has_Stubs
                  or else not Is_Void_Tree (D (XD_STUB, TS)), "export ", "");
-            Hdr    : constant String := Link & "func " & To_String (TI.Body_Fn) & "(%__sl: ptr, %__self: ptr) -> void cc ""c""";
+            Dbg_Att : constant String :=
+              Begin_Dbg_Proc (Ctx, Sym_Name (TB_Id), To_String (TI.Body_Fn),
+                Body_Node, CONST_VOID, False, False, CONST_VOID);
+            Hdr    : constant String := ".proc " & Link & To_String (TI.Body_Fn) & " (%__sl: ptr, %__self: ptr) : void, cc ""c""" & Dbg_Att;
          begin
             Begin_Func (Ctx.E, Saved_Buf, Hdr);
          end;
@@ -1877,10 +1891,10 @@ package body Cg_Stmt_Subps is
       GA    : constant String := Next_Reg (Ctx.E, "lge1");
    begin
       if not Gen_Elab_Maps.Contains (Ctx.Gen_Elabs, Tree_Key (GID)) then
-         Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+         Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
       end if;
       Begin_Func (Ctx.E, Saved,
-        "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
+        ".proc export @ada__" & PName & "__elab_body () : void, cc ""internal""");
       Emit_Inst (Ctx.E, GA & " = addr " & GSym);
       Emit_Inst (Ctx.E, "store.i8 1, " & GA & ", align 1");
       Emit_Term (Ctx.E, "ret");
@@ -1936,7 +1950,7 @@ package body Cg_Stmt_Subps is
                            SBuf : Pir_Emit.Func_Buffer;
                         begin
                            Begin_Func (Ctx.E, SBuf,
-                             "export func " & ESym & "() -> void cc ""internal""");
+                             ".proc export " & ESym & " () : void, cc ""internal""");
                            Emit_Generic_Instantiation
                              (Ctx, N, Export_All => True, Has_Dyn => Sub_D, Body_Only => True);
                            if not Is_Terminated (Ctx.E) then
@@ -2007,13 +2021,13 @@ package body Cg_Stmt_Subps is
       Saved : Pir_Emit.Func_Buffer;
    begin
       if not Is_Subu and then Get_Latest (Latest, "PS:" & UPN) = CU_Idx then
-         Add_Global_Decl (Ctx.E, GSym, "export " & GSym & " = global i8 = 0, align 1");
+         Add_Global_Decl (Ctx.E, GSym, Format_Data_Item ("export", GSym, "i8", ".i8 0", 1));
          Gen_Elab_Maps.Include (Ctx.Gen_Elabs, Tree_Key (GID),
            (Flag_Sym   => To_Unbounded_String (GSym),
             Local_Ptr  => Null_Unbounded_String,
             Owner_Subp => 0));
          Begin_Func (Ctx.E, Saved,
-           "export func @ada__" & PName & "__elab_spec() -> void cc ""internal""");
+           ".proc export @ada__" & PName & "__elab_spec () : void, cc ""internal""");
          declare
             GA : constant String := Next_Reg (Ctx.E, "lgea");
          begin
@@ -2102,7 +2116,7 @@ package body Cg_Stmt_Subps is
         and then (Is_Subu or else Get_Latest (Latest, "SB:" & A83_Strings.To_Upper (Sym_Name (SID))) = CU_Idx)
       then
          Begin_Func (Ctx.E, Saved,
-           "export func @ada__" & PName & "__elab_spec() -> void cc ""internal""");
+           ".proc export @ada__" & PName & "__elab_spec () : void, cc ""internal""");
          Emit_Generic_Instantiation (Ctx, All_Decl, Export_All => True, Has_Dyn => Sub_Dyn);
          if not Is_Terminated (Ctx.E) then
             Emit_Term (Ctx.E, "ret");
@@ -2134,7 +2148,7 @@ package body Cg_Stmt_Subps is
          return;
       end if;
       Begin_Func (Ctx.E, Saved,
-        "export func @ada__" & PName & "__elab_spec() -> void cc ""internal""");
+        ".proc export @ada__" & PName & "__elab_spec () : void, cc ""internal""");
       if not Is_Void_Tree (UK) and then KIND (UK) = DN_INSTANTIATION then
          -- P6-W8.4: Tag tasks in bodyless library package_inst with Lib_Pkg_Task_Group_Id(UPN)
          -- so binder's __ada_master_activate_group activates them during elaboration!
@@ -2228,7 +2242,7 @@ package body Cg_Stmt_Subps is
                Need_Subu_Save : constant Boolean := Is_Subu and then not Is_Library_Level (PID);
             begin
                Begin_Func (Ctx.E, Saved,
-                 "export func @ada__" & PName & "__elab_body() -> void cc ""internal""");
+                 ".proc export @ada__" & PName & "__elab_body () : void, cc ""internal""");
                if not Is_Void_Tree (Bdy) and then KIND (Bdy) = DN_BLOCK_BODY then
                   declare
                      Spec_Hdr   : TREE := CONST_VOID;

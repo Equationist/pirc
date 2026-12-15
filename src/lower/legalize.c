@@ -20,8 +20,8 @@ static void expand_mul_wide_64(PirModule *mod, PirFunction *fn, PirBlockId blk, 
                                     rlo, is_signed ? PIR_INVALID_ID : rhi,
                                     NULL, &hu, ln, lc);
     if (is_signed) {
-        PirValueId sa  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, PIR_FLAG_MASK, a, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
-        PirValueId sb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, PIR_FLAG_MASK, b, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
+        PirValueId sa  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, 0u, a, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
+        PirValueId sb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, t64, 0u, b, pir_op_imm_i(63u, false, t64), ln, lc, PIR_INVALID_ID);
         PirValueId ca  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(sa, t64), b, ln, lc, PIR_INVALID_ID);
         PirValueId cb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, t64, 0u, pir_op_val(sb, t64), a, ln, lc, PIR_INVALID_ID);
         PirValueId hs0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, t64, 0u, pir_op_val(hu, t64), pir_op_val(ca, t64), ln, lc, PIR_INVALID_ID);
@@ -36,26 +36,26 @@ static PirValueId emit_popcnt_swar(PirModule *mod, PirFunction *fn, PirBlockId b
     uint64_t mask = (bits == 64u) ? UINT64_MAX : (((uint64_t)1u << bits) - 1u);
 
     /* Stage 1: pairs */
-    PirValueId s1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, x, pir_op_imm_i(1u, false, ty), ln, lc, PIR_INVALID_ID);
+    PirValueId s1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, x, pir_op_imm_i(1u, false, ty), ln, lc, PIR_INVALID_ID);
     PirValueId m1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(s1, ty), pir_op_imm_i(0x5555555555555555ULL & mask, false, ty), ln, lc, PIR_INVALID_ID);
     PirValueId r1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u, x, pir_op_val(m1, ty), ln, lc, PIR_INVALID_ID);
 
     /* Stage 2: nibbles */
     PirOperand m33 = pir_op_imm_i(0x3333333333333333ULL & mask, false, ty);
     PirValueId a2  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(r1, ty), m33, ln, lc, PIR_INVALID_ID);
-    PirValueId s2  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(r1, ty), pir_op_imm_i(2u, false, ty), ln, lc, PIR_INVALID_ID);
+    PirValueId s2  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(r1, ty), pir_op_imm_i(2u, false, ty), ln, lc, PIR_INVALID_ID);
     PirValueId b2  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(s2, ty), m33, ln, lc, PIR_INVALID_ID);
     PirValueId r2  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(a2, ty), pir_op_val(b2, ty), ln, lc, PIR_INVALID_ID);
 
     /* Stage 3: bytes */
-    PirValueId s3  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(r2, ty), pir_op_imm_i(4u, false, ty), ln, lc, PIR_INVALID_ID);
+    PirValueId s3  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(r2, ty), pir_op_imm_i(4u, false, ty), ln, lc, PIR_INVALID_ID);
     PirValueId c3  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(r2, ty), pir_op_val(s3, ty), ln, lc, PIR_INVALID_ID);
     PirValueId r3  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(c3, ty), pir_op_imm_i(0x0F0F0F0F0F0F0F0FULL & mask, false, ty), ln, lc, bits == 8u ? preset : PIR_INVALID_ID);
     if (bits == 8u) return r3;
 
     /* Horizontal byte sum via multiply + shift */
     PirValueId mul = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, ty, 0u, pir_op_val(r3, ty), pir_op_imm_i(0x0101010101010101ULL & mask, false, ty), ln, lc, PIR_INVALID_ID);
-    return pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(mul, ty), pir_op_imm_i(bits - 8u, false, ty), ln, lc, preset);
+    return pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(mul, ty), pir_op_imm_i(bits - 8u, false, ty), ln, lc, preset);
 }
 
 static void expand_bitop(PirModule *mod, PirFunction *fn, PirBlockId blk, PirInstIdVec *out,
@@ -72,7 +72,7 @@ static void expand_bitop(PirModule *mod, PirFunction *fn, PirBlockId blk, PirIns
         /* Smear highest set bit rightward, then return bits - popcnt(smeared). */
         PirOperand cur = x;
         for (unsigned sh = 1u; sh < bits; sh <<= 1u) {
-            PirValueId s = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, cur, pir_op_imm_i(sh, false, ty), ln, lc, PIR_INVALID_ID);
+            PirValueId s = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, cur, pir_op_imm_i(sh, false, ty), ln, lc, PIR_INVALID_ID);
             PirValueId o = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, ty, 0u, cur, pir_op_val(s, ty), ln, lc, PIR_INVALID_ID);
             cur = pir_op_val(o, ty);
         }
@@ -93,13 +93,13 @@ static void expand_bitop(PirModule *mod, PirFunction *fn, PirBlockId blk, PirIns
             unsigned dst_sh = (nbytes - 1u - i) * 8u;
             PirOperand b_op = x;
             if (src_sh > 0u) {
-                PirValueId s = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, b_op, pir_op_imm_i(src_sh, false, ty), ln, lc, PIR_INVALID_ID);
+                PirValueId s = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, b_op, pir_op_imm_i(src_sh, false, ty), ln, lc, PIR_INVALID_ID);
                 b_op = pir_op_val(s, ty);
             }
             PirValueId masked = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, b_op, pir_op_imm_i(0xFFu, false, ty), ln, lc, PIR_INVALID_ID);
             PirOperand placed = pir_op_val(masked, ty);
             if (dst_sh > 0u) {
-                PirValueId l = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, PIR_FLAG_MASK, placed, pir_op_imm_i(dst_sh, false, ty), ln, lc, PIR_INVALID_ID);
+                PirValueId l = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, 0u, placed, pir_op_imm_i(dst_sh, false, ty), ln, lc, PIR_INVALID_ID);
                 placed = pir_op_val(l, ty);
             }
             if (i == 0u) {
@@ -122,19 +122,19 @@ static void expand_ovf_or_carry(PirModule *mod, PirFunction *fn, PirBlockId blk,
     PirValueId r0 = inst->results[0], r1 = inst->results[1];
 
     if (inst->op == PIR_OP_ADD_OVF_U) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, PIR_FLAG_WRAP, a, b, ln, lc, r0);
+        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, a, b, ln, lc, r0);
         pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, pir_op_val(r0, ty), a, ln, lc, r1);
     } else if (inst->op == PIR_OP_SUB_OVF_U) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP, a, b, ln, lc, r0);
+        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u, a, b, ln, lc, r0);
         pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, a, b, ln, lc, r1);
     } else if (inst->op == PIR_OP_ADD_OVF_S) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, PIR_FLAG_WRAP, a, b, ln, lc, r0);
+        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, a, b, ln, lc, r0);
         PirValueId t1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_XOR, ty, 0u, pir_op_val(r0, ty), a, ln, lc, PIR_INVALID_ID);
         PirValueId t2 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_XOR, ty, 0u, pir_op_val(r0, ty), b, ln, lc, PIR_INVALID_ID);
         PirValueId t3 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(t1, ty), pir_op_val(t2, ty), ln, lc, PIR_INVALID_ID);
         pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_S, ty, 0u, pir_op_val(t3, ty), pir_op_imm_i(0u, false, ty), ln, lc, r1);
     } else if (inst->op == PIR_OP_SUB_OVF_S) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP, a, b, ln, lc, r0);
+        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u, a, b, ln, lc, r0);
         PirValueId t1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_XOR, ty, 0u, a, b, ln, lc, PIR_INVALID_ID);
         PirValueId t2 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_XOR, ty, 0u, a, pir_op_val(r0, ty), ln, lc, PIR_INVALID_ID);
         PirValueId t3 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(t1, ty), pir_op_val(t2, ty), ln, lc, PIR_INVALID_ID);
@@ -154,14 +154,14 @@ static void expand_ovf_or_carry(PirModule *mod, PirFunction *fn, PirBlockId blk,
                 PirValueId back = pir_lower_emit_un(mod, fn, blk, out, PIR_OP_SEXT, wty, pir_op_val(r0, ty), ln, lc, PIR_INVALID_ID);
                 pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_NE, wty, 0u, pir_op_val(wp, wty), pir_op_val(back, wty), ln, lc, r1);
             } else {
-                PirValueId hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, wty, PIR_FLAG_MASK, pir_op_val(wp, wty), pir_op_imm_i(bits, false, wty), ln, lc, PIR_INVALID_ID);
+                PirValueId hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, wty, 0u, pir_op_val(wp, wty), pir_op_imm_i(bits, false, wty), ln, lc, PIR_INVALID_ID);
                 pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_NE, wty, 0u, pir_op_val(hi, wty), pir_op_imm_i(0u, false, wty), ln, lc, r1);
             }
         } else {
             PirValueId hi = pir_fn_new_val(mod, fn, "mhi", ty, blk, PIR_INVALID_ID, 0u);
             expand_mul_wide_64(mod, fn, blk, out, is_s, a, b, r0, hi, ln, lc);
             if (is_s) {
-                PirValueId sgn = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, ty, PIR_FLAG_MASK, pir_op_val(r0, ty), pir_op_imm_i(63u, false, ty), ln, lc, PIR_INVALID_ID);
+                PirValueId sgn = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SAR, ty, 0u, pir_op_val(r0, ty), pir_op_imm_i(63u, false, ty), ln, lc, PIR_INVALID_ID);
                 pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_NE, ty, 0u, pir_op_val(hi, ty), pir_op_val(sgn, ty), ln, lc, r1);
             } else {
                 pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_NE, ty, 0u, pir_op_val(hi, ty), pir_op_imm_i(0u, false, ty), ln, lc, r1);
@@ -172,16 +172,16 @@ static void expand_ovf_or_carry(PirModule *mod, PirFunction *fn, PirBlockId blk,
         PirOperand c_ext = (bits == 8u) ? pir_op_val(c_bit, t8)
                                         : pir_op_val(pir_lower_emit_un(mod, fn, blk, out, PIR_OP_ZEXT, ty, pir_op_val(c_bit, t8), ln, lc, PIR_INVALID_ID), ty);
         if (inst->op == PIR_OP_ADD_CARRY) {
-            PirValueId s1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, PIR_FLAG_WRAP, a, b, ln, lc, PIR_INVALID_ID);
+            PirValueId s1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, a, b, ln, lc, PIR_INVALID_ID);
             PirValueId o1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, pir_op_val(s1, ty), a, ln, lc, PIR_INVALID_ID);
-            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, PIR_FLAG_WRAP, pir_op_val(s1, ty), c_ext, ln, lc, r0);
+            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(s1, ty), c_ext, ln, lc, r0);
             PirValueId o2 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, pir_op_val(r0, ty), pir_op_val(s1, ty), ln, lc, PIR_INVALID_ID);
             pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, t8, 0u, pir_op_val(o1, t8), pir_op_val(o2, t8), ln, lc, r1);
         } else {
             PirValueId o1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, a, b, ln, lc, PIR_INVALID_ID);
-            PirValueId d1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP, a, b, ln, lc, PIR_INVALID_ID);
+            PirValueId d1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u, a, b, ln, lc, PIR_INVALID_ID);
             PirValueId o2 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_U, ty, 0u, pir_op_val(d1, ty), c_ext, ln, lc, PIR_INVALID_ID);
-            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP, pir_op_val(d1, ty), c_ext, ln, lc, r0);
+            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u, pir_op_val(d1, ty), c_ext, ln, lc, r0);
             pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, t8, 0u, pir_op_val(o1, t8), pir_op_val(o2, t8), ln, lc, r1);
         }
     }
@@ -228,7 +228,7 @@ static PirValueId emit_interval_match(PirModule *mod, PirFunction *fn, PirBlockI
         return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_GE_U, ty, 0u,
                                   val, pir_op_imm_i(r->lo, false, ty), ln, lc, PIR_INVALID_ID);
     }
-    PirValueId diff = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
+    PirValueId diff = pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_SUB, ty, 0u,
                                          val, pir_op_imm_i(r->lo, false, ty), ln, lc, PIR_INVALID_ID);
     PirOperand span = pir_op_imm_i(r->hi - r->lo, false, ty);
     return pir_lower_emit_bin(mod, fn, blk_id, out, PIR_OP_CMP_LE_U, ty, 0u,
@@ -322,9 +322,9 @@ static bool switch_has_range(const PirInst *inst) {
 
 static void switch_case_u64_bounds(const PirSwitchCase *sc, uint64_t mask,
                                    uint64_t *out_lo, uint64_t *out_hi) {
-    uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
+    uint64_t ulo = (sc->lo_neg ? (UINT64_C(0) - sc->lo_lo) : sc->lo_lo) & mask;
     uint64_t uhi = sc->is_range
-                   ? ((sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask)
+                   ? ((sc->hi_neg ? (UINT64_C(0) - sc->hi_lo) : sc->hi_lo) & mask)
                    : ulo;
     *out_lo = ulo;
     *out_hi = uhi;
@@ -339,10 +339,10 @@ static uint32_t build_switch_intervals(const PirInst *sw, uint64_t mask, SwitchI
         if (pir_branch_target_equal(&sc->target, &sw->targets[0])) continue;
         uint64_t ulo = 0u, uhi = 0u;
         switch_case_u64_bounds(sc, mask, &ulo, &uhi);
-        if (ulo <= uhi) {
+        if (!sc->is_range || !sc->is_signed_range || ulo <= uhi) {
             ivs[niv].lo = ulo; ivs[niv].hi = uhi; ivs[niv].target = sc->target; niv++;
         } else {
-            /* Signed range crossing 0 splits cleanly into [ulo, mask] and [0, uhi]. */
+            /* Signed range (.range_s) crossing 0 splits cleanly into [ulo, mask] and [0, uhi]. */
             ivs[niv].lo = ulo; ivs[niv].hi = mask; ivs[niv].target = sc->target; niv++;
             ivs[niv].lo = 0u;  ivs[niv].hi = uhi;  ivs[niv].target = sc->target; niv++;
         }
@@ -394,10 +394,13 @@ static bool try_expand_range_switch_for_jtable(PirModule *mod, PirInst *sw,
         } else {
             uint64_t ulo = 0u, uhi = 0u;
             switch_case_u64_bounds(sc, mask, &ulo, &uhi);
-            uint64_t cnt = (ulo <= uhi)
-                           ? (uhi - ulo + 1u)
-                           : ((mask - ulo + 1u) + (uhi + 1u));
-            total += cnt;
+            if (!sc->is_signed_range || ulo <= uhi) {
+                if (uhi < ulo || (uhi - ulo) >= 256u) return false;
+                total += (uhi - ulo) + 1u;
+            } else {
+                if ((mask - ulo) >= 256u || uhi >= 256u) return false;
+                total += (mask - ulo + 1u) + (uhi + 1u);
+            }
         }
         if (total > 256u) return false;
     }
@@ -417,8 +420,8 @@ static bool try_expand_range_switch_for_jtable(PirModule *mod, PirInst *sw,
             uint64_t v = ulo;
             for (;;) {
                 memset(&pts[np], 0, sizeof(PirSwitchCase));
-                pts[np].case_lo = v;
-                pts[np].target  = sc->target;
+                pts[np].lo_lo  = v;
+                pts[np].target = sc->target;
                 np++;
                 if (v == uhi) break;
                 v = (v + 1u) & mask;
@@ -446,15 +449,114 @@ static bool try_expand_range_switch_for_jtable(PirModule *mod, PirInst *sw,
     return true;
 }
 
+static bool inst_is_trap_arith(const PirInst *ins) {
+    if ((ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
+        (ins->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+        return true;
+    }
+    if ((ins->op == PIR_OP_SHL || ins->op == PIR_OP_SHR || ins->op == PIR_OP_SAR) &&
+        (ins->flags & PIR_FLAG_TRAP) != 0u) {
+        return true;
+    }
+    if ((ins->op == PIR_OP_FPTOSI || ins->op == PIR_OP_FPTOUI) &&
+        (ins->flags & PIR_FLAG_TRAP) != 0u) {
+        return true;
+    }
+    return false;
+}
+
+static void scalarize_vec_trap_arith(PirModule *mod, PirFunction *fn, PirBlockId blk,
+                                     PirInstIdVec *out, const PirInst *copy) {
+    PirType dst_vty = copy->ty;
+    PirType dst_ety = pir_type_scalar(pir_vec_elem_scalar(dst_vty.u.vec));
+    uint32_t lanes  = pir_vec_lanes(dst_vty.u.vec);
+    uint32_t ln = copy->src_line, lc = copy->loc_idx;
+    PirValueId cur_vec = PIR_INVALID_ID;
+    for (uint32_t l = 0u; l < lanes; ++l) {
+        PirOperand lops[2];
+        for (uint32_t k = 0u; k < copy->operand_count && k < 2u; ++k) {
+            PirType op_vty = copy->operands[k].type;
+            if (copy->operands[k].kind == PIR_OPER_VAL &&
+                copy->operands[k].u.val < fn->values.len) {
+                op_vty = fn->values.data[copy->operands[k].u.val].type;
+            }
+            PirType op_ety = pir_type_scalar(pir_vec_elem_scalar(op_vty.u.vec));
+            PirInst ex = pir_make_inst(PIR_OP_EXTRACT, op_vty, ln, lc);
+            ex.imm_u64 = l; ex.operand_count = 1u; ex.operands = pir_alloc_ops(mod, 1u);
+            ex.operands[0] = copy->operands[k];
+            ex.results[0]  = pir_fn_new_val(mod, fn, "vtx", op_ety, blk, PIR_INVALID_ID, 0u);
+            pir_fn_append_inst(fn, out, ex);
+            lops[k] = pir_op_val(ex.results[0], op_ety);
+        }
+        PirInst sc = pir_make_inst(copy->op, dst_ety, ln, lc);
+        sc.flags         = copy->flags;
+        sc.operand_count = copy->operand_count;
+        sc.operands      = pir_alloc_ops(mod, copy->operand_count);
+        for (uint32_t k = 0u; k < copy->operand_count; ++k) sc.operands[k] = lops[k];
+        sc.results[0]    = pir_fn_new_val(mod, fn, "vtr", dst_ety, blk, PIR_INVALID_ID, 0u);
+        pir_fn_append_inst(fn, out, sc);
+        if (l == 0u) {
+            PirInst sp = pir_make_inst(PIR_OP_SPLAT, dst_vty, ln, lc);
+            sp.operand_count = 1u; sp.operands = pir_alloc_ops(mod, 1u);
+            sp.operands[0] = pir_op_val(sc.results[0], dst_ety);
+            sp.results[0]  = (lanes == 1u) ? copy->results[0]
+                                           : pir_fn_new_val(mod, fn, "vtv", dst_vty, blk, PIR_INVALID_ID, 0u);
+            pir_fn_append_inst(fn, out, sp);
+            cur_vec = sp.results[0];
+        } else {
+            PirInst ins = pir_make_inst(PIR_OP_INSERT, dst_vty, ln, lc);
+            ins.imm_u64 = l; ins.operand_count = 2u; ins.operands = pir_alloc_ops(mod, 2u);
+            ins.operands[0] = pir_op_val(cur_vec, dst_vty);
+            ins.operands[1] = pir_op_val(sc.results[0], dst_ety);
+            ins.results[0]  = (l + 1u == lanes) ? copy->results[0]
+                                                : pir_fn_new_val(mod, fn, "vtv", dst_vty, blk, PIR_INVALID_ID, 0u);
+            pir_fn_append_inst(fn, out, ins);
+            cur_vec = ins.results[0];
+        }
+    }
+}
+
 bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
     const PirBackendCaps *c = &target->caps;
     bool narrow_i64 = (c->max_int_bits > 0u && c->max_int_bits < 64u);
     bool narrow_i32 = (c->max_int_bits > 0u && c->max_int_bits < 32u);
+    unsigned max_ib = (c->max_int_bits > 0u) ? (unsigned)c->max_int_bits : 64u;
+    PirType t8 = pir_type_scalar(PIR_SCALAR_I8);
 
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined || fn->naked_asm != NULL) continue;
+
+        /* Pre-pass when !has_trap_arith: scalarize any vector trapping arith/shift/fp2i
+         * so the main loop lowers every lane uniformly with trap_if/branch. */
+        if (!c->has_trap_arith) {
+            bool has_vec_trap = false;
+            for (uint32_t i = 0u; i < fn->insts.len; ++i) {
+                if (fn->insts.data[i].ty.kind == PIR_TYPE_VECTOR &&
+                    inst_is_trap_arith(&fn->insts.data[i])) {
+                    has_vec_trap = true;
+                    break;
+                }
+            }
+            if (has_vec_trap) {
+                for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+                    PirInstIdVec tmp = {0};
+                    uint32_t blen = fn->blocks.data[b].insts.len;
+                    for (uint32_t j = 0u; j < blen; ++j) {
+                        PirInstId iid = fn->blocks.data[b].insts.data[j];
+                        PirInst copy  = fn->insts.data[iid];
+                        if (copy.ty.kind == PIR_TYPE_VECTOR && inst_is_trap_arith(&copy)) {
+                            scalarize_vec_trap_arith(mod, fn, b, &tmp, &copy);
+                        } else {
+                            PIR_VEC_PUSH(&tmp, iid);
+                        }
+                    }
+                    PIR_VEC_FREE(&fn->blocks.data[b].insts);
+                    fn->blocks.data[b].insts = tmp;
+                }
+            }
+        }
 
         /* Loop with dynamic fn->blocks.len so continuation blocks split by trap_if
          * are also scanned for subsequent instructions / trap_ifs. */
@@ -485,34 +587,138 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                 } else if ((!c->has_ovf_ops || !c->has_add_carry || is_op_wide) &&
                            (copy.op == PIR_OP_ADD_CARRY || copy.op == PIR_OP_SUB_BORROW)) {
                     expand_ovf_or_carry(mod, fn, b, &new_insts, &copy);
-                } else if (!c->has_mul_wide && copy.op == PIR_OP_MUL &&
+                } else if (copy.ty.kind == PIR_TYPE_SCALAR &&
+                           (copy.op == PIR_OP_ADD || copy.op == PIR_OP_SUB || copy.op == PIR_OP_MUL) &&
                            (copy.flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u &&
-                           copy.ty.kind == PIR_TYPE_SCALAR &&
-                           pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) ==
-                               (c->max_int_bits > 0u ? (unsigned)c->max_int_bits : 64u)) {
-                    /* Targets without wide multiply (e.g. Thumb-1, Xtensa, SPARC64, MSP430, PIC16)
-                     * expand full-width trapping multiply via MUL_OVF_{S,U} + trap_if/branch. */
+                           (!c->has_trap_arith ||
+                            (!c->has_mul_wide && copy.op == PIR_OP_MUL &&
+                             pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) == max_ib))) {
                     bool is_s = (copy.flags & PIR_FLAG_TRAP_S) != 0u;
-                    PirValueId ovf = pir_fn_new_val(mod, fn, "movf", pir_type_scalar(PIR_SCALAR_I8),
-                                                    b, PIR_INVALID_ID, 0u);
-                    PirInst mo = copy;
-                    mo.op         = is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U;
-                    mo.flags      = 0u;
-                    mo.results[0] = copy.results[0];
-                    mo.results[1] = ovf;
-                    expand_ovf_or_carry(mod, fn, b, &new_insts, &mo);
+                    PirOpcode ovf_op = (copy.op == PIR_OP_ADD)
+                                       ? (is_s ? PIR_OP_ADD_OVF_S : PIR_OP_ADD_OVF_U)
+                                       : (copy.op == PIR_OP_SUB)
+                                       ? (is_s ? PIR_OP_SUB_OVF_S : PIR_OP_SUB_OVF_U)
+                                       : (is_s ? PIR_OP_MUL_OVF_S : PIR_OP_MUL_OVF_U);
+                    PirValueId ovf = pir_fn_new_val(mod, fn, "tovf", t8, b, PIR_INVALID_ID, 0u);
+                    PirInst ov = copy;
+                    ov.op         = ovf_op;
+                    ov.flags      = 0u;
+                    ov.results[0] = copy.results[0];
+                    ov.results[1] = ovf;
+                    bool must_expand_ovf = !c->has_ovf_ops || is_op_wide ||
+                                           (!c->has_mul_wide && copy.op == PIR_OP_MUL &&
+                                            pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes) == max_ib);
+                    if (must_expand_ovf) {
+                        expand_ovf_or_carry(mod, fn, b, &new_insts, &ov);
+                    } else {
+                        pir_fn_append_inst(fn, &new_insts, ov);
+                    }
                     if (c->has_trap_if) {
                         PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
                         tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
-                        tif.operands[0] = pir_op_val(ovf, pir_type_scalar(PIR_SCALAR_I8));
+                        tif.operands[0] = pir_op_val(ovf, t8);
                         pir_fn_append_inst(fn, &new_insts, tif);
                     } else {
-                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "mt_t", ln);
-                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j + 1u, "mt_c", ln);
+                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "ta_t", ln);
+                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j + 1u, "ta_c", ln);
                         PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
                         pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
-                        pir_lower_emit_br(mod, fn, &new_insts,
-                                          pir_op_val(ovf, pir_type_scalar(PIR_SCALAR_I8)),
+                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(ovf, t8),
+                                          trap_blk, cont_blk, ln, lc);
+                        break;
+                    }
+                } else if (!c->has_trap_arith && copy.ty.kind == PIR_TYPE_SCALAR &&
+                           (copy.op == PIR_OP_SHL || copy.op == PIR_OP_SHR || copy.op == PIR_OP_SAR) &&
+                           (copy.flags & PIR_FLAG_TRAP) != 0u) {
+                    unsigned bits = pir_scalar_bits(copy.ty.u.scalar, target->ptr_bytes);
+                    PirOperand sh_amt = copy.operands[1];
+                    sh_amt.has_explicit_type = false;
+                    PirValueId bad = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_CMP_GE_U,
+                                                        copy.ty, 0u, sh_amt,
+                                                        pir_op_imm_i(bits, false, copy.ty),
+                                                        ln, lc, PIR_INVALID_ID);
+                    fn->insts.data[iid].flags &= ~(uint32_t)PIR_FLAG_TRAP;
+                    if (c->has_trap_if) {
+                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
+                        tif.operands[0] = pir_op_val(bad, t8);
+                        pir_fn_append_inst(fn, &new_insts, tif);
+                        PIR_VEC_PUSH(&new_insts, iid);
+                    } else {
+                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "sh_t", ln);
+                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j, "sh_c", ln);
+                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
+                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(bad, t8),
+                                          trap_blk, cont_blk, ln, lc);
+                        break;
+                    }
+                } else if (!c->has_trap_arith && copy.ty.kind == PIR_TYPE_SCALAR &&
+                           (copy.op == PIR_OP_FPTOSI || copy.op == PIR_OP_FPTOUI) &&
+                           (copy.flags & PIR_FLAG_TRAP) != 0u) {
+                    PirType fty = copy.operands[0].type;
+                    if (copy.operands[0].kind == PIR_OPER_VAL &&
+                        copy.operands[0].u.val < fn->values.len) {
+                        fty = fn->values.data[copy.operands[0].u.val].type;
+                    }
+                    bool s32 = (fty.kind == PIR_TYPE_SCALAR && fty.u.scalar == PIR_SCALAR_F32);
+                    PirScalarType dsc = copy.ty.u.scalar;
+                    bool is_s = (copy.op == PIR_OP_FPTOSI);
+                    double dmin = 0.0, dmax_excl = 0.0;
+                    if (is_s) {
+                        if (dsc == PIR_SCALAR_I8)       { dmin = -128.0; dmax_excl = 128.0; }
+                        else if (dsc == PIR_SCALAR_I16) { dmin = -32768.0; dmax_excl = 32768.0; }
+                        else if (dsc == PIR_SCALAR_I32) { dmin = -2147483648.0; dmax_excl = 2147483648.0; }
+                        else                            { dmin = -9223372036854775808.0; dmax_excl = 9223372036854775808.0; }
+                    } else {
+                        dmin = 0.0;
+                        if (dsc == PIR_SCALAR_I8)       { dmax_excl = 256.0; }
+                        else if (dsc == PIR_SCALAR_I16) { dmax_excl = 65536.0; }
+                        else if (dsc == PIR_SCALAR_I32) { dmax_excl = 4294967296.0; }
+                        else                            { dmax_excl = 18446744073709551616.0; }
+                    }
+                    double dmin_m1 = dmin - 1.0;
+                    bool use_ule = s32 ? ((float)dmin_m1 < (float)dmin) : (dmin_m1 < dmin);
+                    double dlo_cmp = use_ule ? dmin_m1 : dmin;
+                    uint64_t bmin = 0u, bmax = 0u;
+                    if (s32) {
+                        float fmin = (float)dlo_cmp, fmax = (float)dmax_excl;
+                        uint32_t umin = 0u, umax = 0u;
+                        memcpy(&umin, &fmin, 4u); memcpy(&umax, &fmax, 4u);
+                        bmin = (uint64_t)umin; bmax = (uint64_t)umax;
+                    } else {
+                        memcpy(&bmin, &dlo_cmp, 8u); memcpy(&bmax, &dmax_excl, 8u);
+                    }
+                    PirOperand fop = copy.operands[0];
+                    fop.has_explicit_type = false;
+                    PirOperand lo_op = pir_op_imm_f(bmin, fty);
+                    PirOperand hi_op = pir_op_imm_f(bmax, fty);
+                    if (s32) {
+                        lo_op.u.imm_float.f32_bits = (uint32_t)bmin; lo_op.u.imm_float.has_f32_bits = true;
+                        hi_op.u.imm_float.f32_bits = (uint32_t)bmax; hi_op.u.imm_float.has_f32_bits = true;
+                    }
+                    PirValueId too_lo = pir_lower_emit_bin(mod, fn, b, &new_insts,
+                                                           use_ule ? PIR_OP_FCMP_ULE : PIR_OP_FCMP_ULT,
+                                                           fty, 0u, fop, lo_op, ln, lc, PIR_INVALID_ID);
+                    PirValueId too_hi = pir_lower_emit_bin(mod, fn, b, &new_insts,
+                                                           PIR_OP_FCMP_OGE,
+                                                           fty, 0u, fop, hi_op, ln, lc, PIR_INVALID_ID);
+                    PirValueId bad = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_OR, t8, 0u,
+                                                        pir_op_val(too_lo, t8), pir_op_val(too_hi, t8),
+                                                        ln, lc, PIR_INVALID_ID);
+                    fn->insts.data[iid].flags = (copy.flags & ~(uint32_t)PIR_FLAG_TRAP) | PIR_FLAG_UNSAFE;
+                    if (c->has_trap_if) {
+                        PirInst tif = pir_make_inst(PIR_OP_TRAP_IF, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        tif.operand_count = 1u; tif.operands = pir_alloc_ops(mod, 1u);
+                        tif.operands[0] = pir_op_val(bad, t8);
+                        pir_fn_append_inst(fn, &new_insts, tif);
+                        PIR_VEC_PUSH(&new_insts, iid);
+                    } else {
+                        PirBlockId trap_blk = pir_fn_new_block(mod, fn, "fp_t", ln);
+                        PirBlockId cont_blk = pir_lower_split_block_tail(mod, fn, b, j, "fp_c", ln);
+                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                        pir_fn_append_inst(fn, &fn->blocks.data[trap_blk].insts, tr);
+                        pir_lower_emit_br(mod, fn, &new_insts, pir_op_val(bad, t8),
                                           trap_blk, cont_blk, ln, lc);
                         break;
                     }
@@ -530,7 +736,7 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                         PirValueId wb = pir_lower_emit_un(mod, fn, b, &new_insts, ext, wty, vb, ln, lc, PIR_INVALID_ID);
                         PirValueId wp = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_MUL, wty, 0u, pir_op_val(wa, wty), pir_op_val(wb, wty), ln, lc, PIR_INVALID_ID);
                         pir_lower_emit_un(mod, fn, b, &new_insts, PIR_OP_TRUNC, copy.ty, pir_op_val(wp, wty), ln, lc, copy.results[0]);
-                        PirValueId sh = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, wty, PIR_FLAG_MASK, pir_op_val(wp, wty), pir_op_imm_i(sh_amt, false, wty), ln, lc, PIR_INVALID_ID);
+                        PirValueId sh = pir_lower_emit_bin(mod, fn, b, &new_insts, PIR_OP_SHR, wty, 0u, pir_op_val(wp, wty), pir_op_imm_i(sh_amt, false, wty), ln, lc, PIR_INVALID_ID);
                         pir_lower_emit_un(mod, fn, b, &new_insts, PIR_OP_TRUNC, copy.ty, pir_op_val(sh, wty), ln, lc, copy.results[1]);
                     } else {
                         expand_mul_wide_64(mod, fn, b, &new_insts, is_s, copy.operands[0], copy.operands[1],
@@ -684,7 +890,7 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
     }
 
     if (op == PIR_OP_NEG) {
-        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
+        pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u,
                            pir_op_imm_i(0u, false, ty), ops[0], ln, lc, dst);
         return true;
     }
@@ -694,7 +900,7 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
         return true;
     }
     if (op == PIR_OP_ABS) {
-        PirValueId nv = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
+        PirValueId nv = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u,
                                            pir_op_imm_i(0u, false, ty), ops[0], ln, lc, PIR_INVALID_ID);
         PirValueId lt = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_CMP_LT_S, ty, 0u,
                                            ops[0], pir_op_imm_i(0u, false, ty), ln, lc, PIR_INVALID_ID);
@@ -754,13 +960,13 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
         unsigned bits = pir_scalar_bits(ty.u.scalar, target->ptr_bytes);
         PirOperand wmask = pir_op_imm_i(bits - 1u, false, ty);
         PirValueId a_m = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, ops[1], wmask, ln, lc, PIR_INVALID_ID);
-        PirValueId nb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, PIR_FLAG_WRAP,
+        PirValueId nb  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, ty, 0u,
                                             pir_op_imm_i(0u, false, ty), ops[1], ln, lc, PIR_INVALID_ID);
         PirValueId o_m = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u,
                                             pir_op_val(nb, ty), wmask, ln, lc, PIR_INVALID_ID);
-        PirValueId p1  = pir_lower_emit_bin(mod, fn, blk, out, is_l ? PIR_OP_SHL : PIR_OP_SHR, ty, PIR_FLAG_MASK,
+        PirValueId p1  = pir_lower_emit_bin(mod, fn, blk, out, is_l ? PIR_OP_SHL : PIR_OP_SHR, ty, 0u,
                                             ops[0], pir_op_val(a_m, ty), ln, lc, PIR_INVALID_ID);
-        PirValueId p2  = pir_lower_emit_bin(mod, fn, blk, out, is_l ? PIR_OP_SHR : PIR_OP_SHL, ty, PIR_FLAG_MASK,
+        PirValueId p2  = pir_lower_emit_bin(mod, fn, blk, out, is_l ? PIR_OP_SHR : PIR_OP_SHL, ty, 0u,
                                             ops[0], pir_op_val(o_m, ty), ln, lc, PIR_INVALID_ID);
         pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, ty, 0u,
                            pir_op_val(p1, ty), pir_op_val(p2, ty), ln, lc, dst);
@@ -775,10 +981,10 @@ static bool expand_scalar_universal(PirModule *mod, const PirTargetSpec *target,
         for (uint32_t s = 0u; s < 3u; ++s) {
             PirOperand m = repeat_byte_mask(pats[s], bits, ty);
             PirOperand sh = pir_op_imm_i(shs[s], false, ty);
-            PirValueId a1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, cur, sh, ln, lc, PIR_INVALID_ID);
+            PirValueId a1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, cur, sh, ln, lc, PIR_INVALID_ID);
             PirValueId b1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(a1, ty), m, ln, lc, PIR_INVALID_ID);
             PirValueId c1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, cur, m, ln, lc, PIR_INVALID_ID);
-            PirValueId d1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, PIR_FLAG_MASK, pir_op_val(c1, ty), sh, ln, lc, PIR_INVALID_ID);
+            PirValueId d1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, 0u, pir_op_val(c1, ty), sh, ln, lc, PIR_INVALID_ID);
             r = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, ty, 0u, pir_op_val(b1, ty), pir_op_val(d1, ty), ln, lc,
                                    (s == 2u && bits == 8u) ? dst : PIR_INVALID_ID);
             cur = pir_op_val(r, ty);
@@ -868,7 +1074,7 @@ static bool expand_vec_universal(PirModule *mod, const PirTargetSpec *target,
                                                                    : pir_op_imm_i(1u, true, ety),
                                           ln, lc, PIR_INVALID_ID);
         if (copy->op == PIR_OP_NEG) {
-            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, vty, PIR_FLAG_WRAP,
+            pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SUB, vty, 0u,
                                pir_op_val(sp, vty), copy->operands[0], ln, lc, copy->results[0]);
         } else {
             pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_XOR, vty, 0u,
@@ -983,7 +1189,7 @@ static void lower_extended_atomic_rmw(PirModule *mod, PirFunction *fn, PirBlockI
     PirInst cas = pir_make_inst(PIR_OP_ATOMIC_CMPXCHG, ty, ln, lc);
     cas.order      = copy->order;
     cas.fail_order = fail_ord;
-    cas.flags      = PIR_FLAG_WEAK;
+    cas.flags      = 0u;
     cas.operand_count = 3u; cas.operands = pir_alloc_ops(mod, 3u);
     cas.operands[0] = copy->operands[0];
     cas.operands[1] = cur_op;

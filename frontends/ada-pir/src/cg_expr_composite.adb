@@ -2474,7 +2474,7 @@ package body Cg_Expr_Composite is
       Sym : constant String := "@ada_erep_" & Tree_Key_Str (BT);
       EL  : SEQ_TYPE := LIST (D (SM_LITERAL_S, BT));
       Lit : TREE;
-      Buf : Unbounded_String;
+      Buf : Unbounded_String := To_Unbounded_String (".rodata " & Sym & ", align 8" & ASCII.LF);
       N   : Natural := 0;
    begin
       while not IS_EMPTY (EL) loop
@@ -2482,24 +2482,22 @@ package body Cg_Expr_Composite is
          declare
             RV : constant TREE := D (SM_REP, Lit);
             IV : Integer_64;
-            UV : Unsigned_64;
          begin
             if Has_Static_Val (RV) then
                IV := Eval_Int64 (RV);
             else
                IV := Integer_64 (DI (SM_POS, Lit));
             end if;
-            UV := U64_Mod (IV);
-            for Bk in 0 .. 7 loop
-               if N > 0 or else Bk > 0 then Append (Buf, ", "); end if;
-               Append (Buf, Img (Natural (UV.Lo mod 256)));
-               UV := Shift_Right (UV, 8);
-            end loop;
+            Append (Buf, "    .i64 " & Img (Long_Integer (IV)) & ASCII.LF);
             N := N + 1;
          end;
       end loop;
+      if N = 0 then
+         Append (Buf, "    .zero 8" & ASCII.LF);
+      end if;
+      Append (Buf, ".enddata");
       Count := N;
-      Add_Data_Decl (Ctx.E, Sym, Sym & " = data align 8 { " & To_String (Buf) & " }");
+      Add_Data_Decl (Ctx.E, Sym, To_String (Buf));
       Sym_Out := To_Unbounded_String (Sym);
    end Emit_Enum_Rep_Table;
 

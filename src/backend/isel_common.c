@@ -301,26 +301,6 @@ static uint8_t isel_scalar_bytes(PirType ty, uint8_t ptr_bytes) {
     return ptr_bytes;
 }
 
-uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
-                                            uint8_t ptr_bytes,
-                                            uint64_t out_offs[8]) {
-    uint64_t cur = 0u;
-    uint32_t np = (cr->reg_count <= 8u) ? cr->reg_count : 8u;
-    for (uint32_t k = 0u; k < np; ++k) {
-        uint8_t pw = isel_scalar_bytes(cr->regs[k], ptr_bytes);
-        if (cr->has_reg_offsets) {
-            out_offs[k] = cr->reg_offsets[k];
-            uint64_t end = out_offs[k] + pw;
-            if (end > cur) cur = end;
-        } else {
-            cur = pir_frame_align_up_u64(cur, pw);
-            out_offs[k] = cur;
-            cur += pw;
-        }
-    }
-    return cur;
-}
-
 /* =========================================================================
  * Pre-Pass Analysis: Pure-DCE, Demanded-Bits (32-bit), & DIV/REM Pairing
  * ========================================================================= */
@@ -328,6 +308,7 @@ uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
 bool pir_isel_is_pure_dce_op(const PirInst *inst) {
     if (pir_isel_inst_can_trap(inst)) return false;
     switch ((unsigned)inst->op) {
+        case PIR_OP_COPY:
         case PIR_OP_TRUNC:
         case PIR_OP_ZEXT:
         case PIR_OP_SEXT:
@@ -469,6 +450,11 @@ void pir_isel_compute_demanded_bits32(const PirFunction *fn,
                 uint64_t op_dm[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
                 bool is_scalar_int = (inst->ty.kind == PIR_TYPE_SCALAR && !pir_isel_is_fp_type(inst->ty));
                 switch ((unsigned)inst->op) {
+                    case PIR_OP_COPY:
+                        if (is_scalar_int) {
+                            op_dm[0] = dm;
+                        }
+                        break;
                     case PIR_OP_TRUNC:
                         if (is_scalar_int && inst->operand_count >= 1u &&
                             inst->operands[0].type.kind == PIR_TYPE_SCALAR) {
@@ -1815,6 +1801,11 @@ static uint8_t vprop_eval_inst(const PirInst *ins, PirInstId iid,
                 p = vprop_from_imm(pir_isel_eval_imm_u64(&ins->operands[0]));
             }
             break;
+        case PIR_OP_COPY:
+            if (ins->operand_count >= 1u) {
+                p = vprop_of_operand(&ins->operands[0], props, nv);
+            }
+            break;
         case PIR_OP_LOAD:
             if (w == 1u || w == 2u || w == 4u) {
                 bool sgn = (load_signed_ext && iid < insts_len && load_signed_ext[iid] != 0u);
@@ -2736,6 +2727,13 @@ bool pir_isel_emit_vec_inst(const PirVecIselHooks *h, const PirInst *inst,
             MInst z = minst_make_1(MI_VEC_ZERO, vreg_w, loc, mop_vreg_def(dst0));
             z.arr = arr;
             vec_emit(h, z);
+            return true;
+        }
+
+        case PIR_OP_COPY: {
+            if (!dst_is_vec || inst->operand_count < 1u) return false;
+            MVReg src = h->mat_op(h->ctx, &inst->operands[0], loc);
+            vec_emit(h, minst_make_2(MI_COPY, vreg_w, loc, mop_vreg_def(dst0), mop_vreg_use(src)));
             return true;
         }
 

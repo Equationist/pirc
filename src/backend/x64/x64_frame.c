@@ -439,8 +439,9 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         if (mf->slots.data[i].align > max_slot_al) max_slot_al = mf->slots.data[i].align;
     }
 
+    bool has_dbg = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
     bool omit_fp = false;
-    if (is_leaf && max_slot_al <= 16u) {
+    if (!has_dbg && is_leaf && max_slot_al <= 16u) {
         if (mf->slots.len == 0u) {
             omit_fp = true;
             mf->local_frame_size = 0u;
@@ -456,6 +457,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
         }
     }
+    mf->omit_fp = omit_fp;
 
     int64_t cs_gp_off[8];
     int64_t cs_fp_off[16];
@@ -531,7 +533,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         MInstVec out = {0};
 
         if (b == 0u) {
-            uint32_t ploc = (blk->insts.len > 0u) ? blk->insts.data[0].loc_idx : 0u;
+            uint32_t ploc = 0u;
 
             if (omit_fp) {
                 for (uint32_t i = 0u; i < n_cs_gp; ++i) {

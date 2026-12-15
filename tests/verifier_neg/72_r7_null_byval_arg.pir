@@ -1,11 +1,14 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @S = { i64, i64 }
+.type @S, struct
+    .field i64
+    .field i64
+.endtype
 
-extern func @take_s(byval(@S)) -> i64 cc "c"
+.proc extern @take_s (byval(@S)) : i64, cc "c"
 
-func @bad_call() -> i64 {
-.entry:
+.proc @bad_call () : i64
+entry:
     %r = call @take_s(0)
     ret %r
-}
+.endproc

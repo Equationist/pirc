@@ -632,7 +632,7 @@ procedure Ada_S0 is
 
    procedure Buf_Put_Lbl (Which : Integer; B : Integer) is
    begin
-      Buf_Put_Str (Which, ".L");
+      Buf_Put_Str (Which, "L");
       Buf_Put_Int (Which, Long_Integer (B));
    end Buf_Put_Lbl;
 
@@ -1796,11 +1796,11 @@ procedure Ada_S0 is
          if Tot <= 0 then
             Tot := 1;
          end if;
-         Buf_Put_Str (Which, "[");
+         Buf_Put_Str (Which, "array(");
          Buf_Put_Int (Which, Long_Integer (Tot));
-         Buf_Put_Str (Which, " x ");
+         Buf_Put_Str (Which, ", ");
          Emit_Pir_Full_Type (Which, Types (Ty).Elem_Ty);
-         Buf_Put_Str (Which, "]");
+         Buf_Put_Str (Which, ")");
       else
          Emit_Pir_Scalar_Type (Which, Ty);
       end if;
@@ -1843,7 +1843,7 @@ procedure Ada_S0 is
    begin
       if not Has_Printf then
          Has_Printf := True;
-         Buf_Put_Str (BUF_EXT, "extern func @printf(%fmt: ptr, ...) -> i32 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @printf (%fmt: ptr, ...) : i32, cc \"c\"\n");
       end if;
    end Ensure_Printf;
 
@@ -1851,7 +1851,7 @@ procedure Ada_S0 is
    begin
       if not Has_Snprintf then
          Has_Snprintf := True;
-         Buf_Put_Str (BUF_EXT, "extern func @snprintf(%buf: ptr, %sz: i64, %fmt: ptr, ...) -> i32 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @snprintf (%buf: ptr, %sz: i64, %fmt: ptr, ...) : i32, cc \"c\"\n");
       end if;
    end Ensure_Snprintf;
 
@@ -1859,7 +1859,7 @@ procedure Ada_S0 is
    begin
       if not Has_Putchar then
          Has_Putchar := True;
-         Buf_Put_Str (BUF_EXT, "extern func @putchar(%c: i32) -> i32 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @putchar (%c: i32) : i32, cc \"c\"\n");
       end if;
    end Ensure_Putchar;
 
@@ -1867,7 +1867,7 @@ procedure Ada_S0 is
    begin
       if not Has_Strcmp then
          Has_Strcmp := True;
-         Buf_Put_Str (BUF_EXT, "extern func @strcmp(%a: ptr, %b: ptr) -> i32 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc \"c\"\n");
       end if;
    end Ensure_Strcmp;
 
@@ -1875,7 +1875,7 @@ procedure Ada_S0 is
    begin
       if not Has_Memcmp then
          Has_Memcmp := True;
-         Buf_Put_Str (BUF_EXT, "extern func @memcmp(%a: ptr, %b: ptr, %n: i64) -> i32 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc \"c\"\n");
       end if;
    end Ensure_Memcmp;
 
@@ -1883,7 +1883,7 @@ procedure Ada_S0 is
    begin
       if not Has_Memcpy then
          Has_Memcpy := True;
-         Buf_Put_Str (BUF_EXT, "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @memcpy (%dst: ptr, %src: ptr, %n: i64) : ptr, cc \"c\"\n");
       end if;
    end Ensure_Memcpy;
 
@@ -1891,7 +1891,7 @@ procedure Ada_S0 is
    begin
       if not Has_Malloc then
          Has_Malloc := True;
-         Buf_Put_Str (BUF_EXT, "extern func @malloc(%sz: i64) -> ptr cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @malloc (%sz: i64) : ptr, cc \"c\"\n");
       end if;
    end Ensure_Malloc;
 
@@ -1899,7 +1899,7 @@ procedure Ada_S0 is
    begin
       if not Has_Calloc then
          Has_Calloc := True;
-         Buf_Put_Str (BUF_EXT, "extern func @calloc(%cnt: i64, %sz: i64) -> ptr cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @calloc (%cnt: i64, %sz: i64) : ptr, cc \"c\"\n");
       end if;
    end Ensure_Calloc;
 
@@ -1907,7 +1907,7 @@ procedure Ada_S0 is
    begin
       if not Has_Free then
          Has_Free := True;
-         Buf_Put_Str (BUF_EXT, "extern func @free(%p: ptr) -> void cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @free (%p: ptr) : void, cc \"c\"\n");
       end if;
    end Ensure_Free;
 
@@ -1915,7 +1915,7 @@ procedure Ada_S0 is
    begin
       if not Has_Exit then
          Has_Exit := True;
-         Buf_Put_Str (BUF_EXT, "extern func @exit(%code: i32) -> void cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @exit (%code: i32) : void, cc \"c\"\n");
       end if;
    end Ensure_Exit;
 
@@ -1923,7 +1923,7 @@ procedure Ada_S0 is
    begin
       if not Has_Strtol then
          Has_Strtol := True;
-         Buf_Put_Str (BUF_EXT, "extern func @strtol(%s: ptr, %endp: ptr, %base: i32) -> i64 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @strtol (%s: ptr, %endp: ptr, %base: i32) : i64, cc \"c\"\n");
       end if;
    end Ensure_Strtol;
 
@@ -1931,15 +1931,16 @@ procedure Ada_S0 is
    begin
       if not Has_Setjmp then
          Has_Setjmp := True;
-         Buf_Put_Str (BUF_EXT, "extern func @_setjmp(%buf: ptr) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @_longjmp(%buf: ptr, %val: i32) -> void cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @_setjmp (%buf: ptr) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @_longjmp (%buf: ptr, %val: i32) : void, cc \"c\"\n");
       end if;
       if not Has_Exc_Rt then
          Has_Exc_Rt := True;
-         Buf_Put_Str (BUF_DATA, "@__ada_exc_stk = global [64 x ptr] = zeroinit, align 8\n");
-         Buf_Put_Str (BUF_DATA, "@__ada_exc_sp  = global i32 = 0, align 4\n");
-         Buf_Put_Str (BUF_DATA, "@__ada_exc_cur = global i32 = 0, align 4\n");
-         Buf_Put_Str (BUF_DATA, "@__ada_exc_msg = data align 1 { \"Unhandled Ada exception (%d)\\n\", 0 }\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_exc_stk, array(64, ptr), align 8\n    .zero\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_exc_sp, i32, align 4\n    .i32 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_exc_cur, i32, align 4\n    .i32 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__ada_exc_msg, align 1\n");
+         Buf_Put_Str (BUF_DATA, "    .bytes \"Unhandled Ada exception (%d)\\n\", 0\n.enddata\n");
       end if;
    end Ensure_Exc_Rt;
 
@@ -1947,7 +1948,7 @@ procedure Ada_S0 is
    begin
       if not Has_Disp_Rt then
          Has_Disp_Rt := True;
-         Buf_Put_Str (BUF_DATA, "@__ada_disp = global [16 x ptr] = zeroinit, align 8\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_disp, array(16, ptr), align 8\n    .zero\n.enddata\n");
       end if;
    end Ensure_Disp_Rt;
 
@@ -1960,7 +1961,7 @@ procedure Ada_S0 is
    begin
       if not Has_Strlen then
          Has_Strlen := True;
-         Buf_Put_Str (BUF_EXT, "extern func @strlen(%s: ptr) -> i64 cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @strlen (%s: ptr) : i64, cc \"c\"\n");
       end if;
    end Ensure_Strlen;
 
@@ -1977,22 +1978,22 @@ procedure Ada_S0 is
          Ensure_Free;
          Ensure_Exc_Rt;
          Ensure_Exit;
-         Buf_Put_Str (BUF_EXT, "extern func @fopen(%p: ptr, %m: ptr) -> ptr cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fclose(%f: ptr) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fread(%b: ptr, %s: i64, %n: i64, %f: ptr) -> i64 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fwrite(%b: ptr, %s: i64, %n: i64, %f: ptr) -> i64 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fseek(%f: ptr, %off: i64, %w: i32) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fgetc(%f: ptr) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @ungetc(%c: i32, %f: ptr) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_EXT, "extern func @fputc(%c: i32, %f: ptr) -> i32 cc \"c\"\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_rb  = data align 1 { \"rb\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_wb  = data align 1 { \"wb\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_rpb = data align 1 { \"r+b\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_wpb = data align 1 { \"w+b\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_fms = data align 1 { \"%.*s\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_fmd = data align 1 { \"%lld\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_fmw = data align 1 { \"%*lld\", 0 }\n");
-         Buf_Put_Str (BUF_DATA, "@__fio_fme = data align 1 { \"%.16e\", 0 }\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fopen (%p: ptr, %m: ptr) : ptr, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fclose (%f: ptr) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fread (%b: ptr, %s: i64, %n: i64, %f: ptr) : i64, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fwrite (%b: ptr, %s: i64, %n: i64, %f: ptr) : i64, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fseek (%f: ptr, %off: i64, %w: i32) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fgetc (%f: ptr) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @ungetc (%c: i32, %f: ptr) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_EXT, ".proc extern @fputc (%c: i32, %f: ptr) : i32, cc \"c\"\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_rb, align 1\n    .bytes \"rb\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_wb, align 1\n    .bytes \"wb\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_rpb, align 1\n    .bytes \"r+b\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_wpb, align 1\n    .bytes \"w+b\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_fms, align 1\n    .bytes \"%.*s\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_fmd, align 1\n    .bytes \"%lld\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_fmw, align 1\n    .bytes \"%*lld\", 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".rodata @__fio_fme, align 1\n    .bytes \"%.16e\", 0\n.enddata\n");
       end if;
    end Ensure_File_IO;
 
@@ -2011,9 +2012,9 @@ procedure Ada_S0 is
       Str_Lits (Id).Id       := Id;
       Str_Lit_Count := Str_Lit_Count + 1;
 
-      Buf_Put_Str (BUF_DATA, "@__str_");
+      Buf_Put_Str (BUF_DATA, ".rodata @__str_");
       Buf_Put_Int (BUF_DATA, Long_Integer (Id));
-      Buf_Put_Str (BUF_DATA, " = data align 1 { \"");
+      Buf_Put_Str (BUF_DATA, ", align 1\n    .bytes \"");
       for I in 0 .. PLen - 1 loop
          Ch := Pool (POff + I);
          if Ch = 10 then
@@ -2035,7 +2036,7 @@ procedure Ada_S0 is
             Buf_Put_Byte (BUF_DATA, Ch);
          end if;
       end loop;
-      Buf_Put_Str (BUF_DATA, "\", 0 }\n");
+      Buf_Put_Str (BUF_DATA, "\", 0\n.enddata\n");
       return Id;
    end Intern_Str_Lit;
 
@@ -2700,7 +2701,7 @@ procedure Ada_S0 is
          Emit_Pir_Scalar_Type (BUF_BODY, Dst_Ty);
          Buf_Put_Str (BUF_BODY, " ");
          Buf_Put_Reg (BUF_BODY, Src_Reg);
-         Buf_Put_Str (BUF_BODY, " [sat]\n");
+         Buf_Put_Str (BUF_BODY, "\n");
          Out_Reg := R;
          return;
       end if;
@@ -2910,11 +2911,11 @@ procedure Ada_S0 is
          Buf_Put_Reg (BUF_BODY, Last_R);
          Buf_Put_Str (BUF_BODY, ", ");
          Buf_Put_Reg (BUF_BODY, First_R);
-         Buf_Put_Str (BUF_BODY, " [wrap]\n    ");
+         Buf_Put_Str (BUF_BODY, "\n    ");
          Buf_Put_Reg (BUF_BODY, Raw_L);
          Buf_Put_Str (BUF_BODY, " = add.i64 ");
          Buf_Put_Reg (BUF_BODY, Diff_R);
-         Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+         Buf_Put_Str (BUF_BODY, ", 1\n    ");
          Buf_Put_Reg (BUF_BODY, Zero_R);
          Buf_Put_Str (BUF_BODY, " = const.i64 0\n    ");
          Buf_Put_Reg (BUF_BODY, Cmp_R);
@@ -2956,7 +2957,7 @@ procedure Ada_S0 is
          Buf_Put_Reg (BUF_BODY, SLen);
          Buf_Put_Str (BUF_BODY, ", ");
          Buf_Put_Int (BUF_BODY, Long_Integer (Esz));
-         Buf_Put_Str (BUF_BODY, " [wrap]\n");
+         Buf_Put_Str (BUF_BODY, "\n");
       end if;
       Ign := Fresh_Reg;
       Buf_Put_Str (BUF_BODY, "    ");
@@ -2979,7 +2980,7 @@ procedure Ada_S0 is
          Buf_Put_Str (BUF_BODY, "    "); Buf_Put_Reg (BUF_BODY, Off_R);
          Buf_Put_Str (BUF_BODY, " = mul.i64 "); Buf_Put_Reg (BUF_BODY, Idx_R);
          Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Int (BUF_BODY, Long_Integer (Types (Elem_T).Size));
-         Buf_Put_Str (BUF_BODY, " [wrap]\n    "); Buf_Put_Reg (BUF_BODY, Out_R);
+         Buf_Put_Str (BUF_BODY, "\n    "); Buf_Put_Reg (BUF_BODY, Out_R);
          Buf_Put_Str (BUF_BODY, " = elem_ptr i8, "); Buf_Put_Reg (BUF_BODY, Base_R);
          Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Reg (BUF_BODY, Off_R); Buf_Put_Str (BUF_BODY, "\n");
       else
@@ -3161,7 +3162,7 @@ procedure Ada_S0 is
       Buf_Put_Reg (BUF_BODY, New_Sp);
       Buf_Put_Str (BUF_BODY, " = sub.i32 ");
       Buf_Put_Reg (BUF_BODY, Sp_Val);
-      Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    store.i32 ");
+      Buf_Put_Str (BUF_BODY, ", 1\n    store.i32 ");
       Buf_Put_Reg (BUF_BODY, New_Sp);
       Buf_Put_Str (BUF_BODY, ", ");
       Buf_Put_Reg (BUF_BODY, Sp_Addr);
@@ -3221,7 +3222,7 @@ procedure Ada_S0 is
       Buf_Put_Reg (BUF_BODY, Idx_V);
       Buf_Put_Str (BUF_BODY, " = sub.i32 ");
       Buf_Put_Reg (BUF_BODY, Sp_V);
-      Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    store.i32 ");
+      Buf_Put_Str (BUF_BODY, ", 1\n    store.i32 ");
       Buf_Put_Reg (BUF_BODY, Idx_V);
       Buf_Put_Str (BUF_BODY, ", ");
       Buf_Put_Reg (BUF_BODY, Sp_A);
@@ -4209,7 +4210,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Lo64);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Reg (BUF_BODY, SF);
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Emit_Elem_Ptr_Reg (Types (Cur_Ty).Elem_Ty, SP, Adj_R, Elem_R);
                   Sl_Slot := Emit_Alloca (TID_STR);
                   Emit_Make_Slice (Sl_Slot, Elem_R, Lo64, Hi64);
@@ -4239,7 +4240,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Idx64);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Int (BUF_BODY, Long_Integer (Types (Cur_Ty).Arr_Lo));
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Mul_R := Fresh_Reg;
                   Buf_Put_Str (BUF_BODY, "    ");
                   Buf_Put_Reg (BUF_BODY, Mul_R);
@@ -4247,7 +4248,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Adj_R);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Int (BUF_BODY, Long_Integer (Types (Cur_Ty).Arr_Len2));
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Adj2_R := Fresh_Reg;
                   Buf_Put_Str (BUF_BODY, "    ");
                   Buf_Put_Reg (BUF_BODY, Adj2_R);
@@ -4255,7 +4256,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Idx2_64);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Int (BUF_BODY, Long_Integer (Types (Cur_Ty).Arr_Lo2));
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Sum_R := Fresh_Reg;
                   Buf_Put_Str (BUF_BODY, "    ");
                   Buf_Put_Reg (BUF_BODY, Sum_R);
@@ -4263,7 +4264,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Mul_R);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Reg (BUF_BODY, Adj2_R);
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Emit_Elem_Ptr_Reg (Types (Cur_Ty).Elem_Ty, Addr_R, Sum_R, Elem_R);
                   Addr_R := Elem_R;
                   Cur_Ty := Types (Cur_Ty).Elem_Ty;
@@ -4286,7 +4287,7 @@ procedure Ada_S0 is
                      Buf_Put_Reg (BUF_BODY, Idx64);
                      Buf_Put_Str (BUF_BODY, ", ");
                      Buf_Put_Int (BUF_BODY, Long_Integer (Types (Cur_Ty).Arr_Lo));
-                     Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                     Buf_Put_Str (BUF_BODY, "\n");
                      Idx64 := Adj_R;
                   end if;
                   Emit_Elem_Ptr_Reg (Types (Cur_Ty).Elem_Ty, Addr_R, Idx64, Elem_R);
@@ -4302,7 +4303,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Idx64);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Reg (BUF_BODY, SF);
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                   Emit_Elem_Ptr_Reg (Types (Cur_Ty).Elem_Ty, SP, Adj_R, Elem_R);
                   Addr_R := Elem_R;
                   Cur_Ty := Types (Cur_Ty).Elem_Ty;
@@ -4411,9 +4412,9 @@ procedure Ada_S0 is
                         Buf_Put_Str (BUF_BODY, "    ");
                         Buf_Put_Reg (BUF_BODY, D_Sub); Buf_Put_Str (BUF_BODY, " = sub.i64 ");
                         Buf_Put_Reg (BUF_BODY, D_Hi64); Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Reg (BUF_BODY, D_Lo64);
-                        Buf_Put_Str (BUF_BODY, " [wrap]\n    ");
+                        Buf_Put_Str (BUF_BODY, "\n    ");
                         Buf_Put_Reg (BUF_BODY, D_Len); Buf_Put_Str (BUF_BODY, " = add.i64 ");
-                        Buf_Put_Reg (BUF_BODY, D_Sub); Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+                        Buf_Put_Reg (BUF_BODY, D_Sub); Buf_Put_Str (BUF_BODY, ", 1\n    ");
                         D_Cmp := Fresh_Reg; D_Cur := Fresh_Reg;
                         Buf_Put_Reg (BUF_BODY, D_Cmp); Buf_Put_Str (BUF_BODY, " = cmp_lt_s.i64 ");
                         Buf_Put_Reg (BUF_BODY, D_Len); Buf_Put_Str (BUF_BODY, ", 0\n    ");
@@ -4421,7 +4422,7 @@ procedure Ada_S0 is
                         Buf_Put_Reg (BUF_BODY, D_Cmp); Buf_Put_Str (BUF_BODY, ", 0, "); Buf_Put_Reg (BUF_BODY, D_Len);
                         Buf_Put_Str (BUF_BODY, "\n    ");
                         Buf_Put_Reg (BUF_BODY, D_N); Buf_Put_Str (BUF_BODY, " = add.i64 ");
-                        Buf_Put_Reg (BUF_BODY, D_Cur); Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+                        Buf_Put_Reg (BUF_BODY, D_Cur); Buf_Put_Str (BUF_BODY, ", 1\n    ");
                         Buf_Put_Reg (BUF_BODY, Buf_P); Buf_Put_Str (BUF_BODY, " = call @calloc(");
                         Buf_Put_Reg (BUF_BODY, D_N); Buf_Put_Str (BUF_BODY, ", ");
                         Buf_Put_Int (BUF_BODY, Long_Integer (Esz)); Buf_Put_Str (BUF_BODY, ")\n");
@@ -4441,7 +4442,7 @@ procedure Ada_S0 is
                         Emit_Store (FPtr, Elem_T, VR, VT);
                         D_Nxt := Fresh_Reg;
                         Buf_Put_Str (BUF_BODY, "    "); Buf_Put_Reg (BUF_BODY, D_Nxt); Buf_Put_Str (BUF_BODY, " = add.i64 ");
-                        Buf_Put_Reg (BUF_BODY, F_R); Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    store.i64 ");
+                        Buf_Put_Reg (BUF_BODY, F_R); Buf_Put_Str (BUF_BODY, ", 1\n    store.i64 ");
                         Buf_Put_Reg (BUF_BODY, D_Nxt); Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Reg (BUF_BODY, D_Idx);
                         Buf_Put_Str (BUF_BODY, ", align 8\n    jmp "); Buf_Put_Lbl (BUF_BODY, B_H); Buf_Put_Str (BUF_BODY, "\n");
                         Emit_Label (B_E);
@@ -4650,9 +4651,9 @@ procedure Ada_S0 is
          return;
       end if;
       Funcs (Fid).Emitted := True;
-      Buf_Put_Str (BUF_EXT, "extern func @");
+      Buf_Put_Str (BUF_EXT, ".proc extern @");
       Buf_Put_Pool (BUF_EXT, Funcs (Fid).Link_Off, Funcs (Fid).Link_Len);
-      Buf_Put_Str (BUF_EXT, "(");
+      Buf_Put_Str (BUF_EXT, " (");
       if Is_Sret then
          Buf_Put_Str (BUF_EXT, "%p0: ptr");
          Arg_Off := 1;
@@ -4670,13 +4671,13 @@ procedure Ada_S0 is
             Emit_Pir_Scalar_Type (BUF_EXT, FParams (P_Start + I).Ty_Id);
          end if;
       end loop;
-      Buf_Put_Str (BUF_EXT, ") -> ");
+      Buf_Put_Str (BUF_EXT, ") : ");
       if Is_Sret then
          Buf_Put_Str (BUF_EXT, "void");
       else
          Emit_Pir_Scalar_Type (BUF_EXT, Ret_T);
       end if;
-      Buf_Put_Str (BUF_EXT, " cc \"internal\"\n");
+      Buf_Put_Str (BUF_EXT, ", cc \"internal\"\n");
    end Emit_Extern_Ada_Decl;
 
    procedure Emit_Func_Call_By_Id (Fid : Integer;
@@ -5269,7 +5270,7 @@ procedure Ada_S0 is
          Emit_Pir_Scalar_Type (BUF_BODY, Ty);
          Buf_Put_Str (BUF_BODY, " ");
          Buf_Put_Reg (BUF_BODY, CR);
-         Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n");
+         Buf_Put_Str (BUF_BODY, ", 1\n");
          Out_Reg := R; Out_Ty := Ty;
       elsif Pool_Eq_Str_CI (AOff, ALen, "pred") then
          Expect (TK_LPAREN);
@@ -5283,7 +5284,7 @@ procedure Ada_S0 is
          Emit_Pir_Scalar_Type (BUF_BODY, Ty);
          Buf_Put_Str (BUF_BODY, " ");
          Buf_Put_Reg (BUF_BODY, CR);
-         Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n");
+         Buf_Put_Str (BUF_BODY, ", 1\n");
          Out_Reg := R; Out_Ty := Ty;
       elsif Pool_Eq_Str_CI (AOff, ALen, "min") or Pool_Eq_Str_CI (AOff, ALen, "max") then
          Expect (TK_LPAREN);
@@ -5351,24 +5352,22 @@ procedure Ada_S0 is
             Next_Blk := Next_Blk + Types (Ty).Enum_Count;
             Buf_Put_Str (BUF_BODY, "    switch.i64 ");
             Buf_Put_Reg (BUF_BODY, CR);
-            Buf_Put_Str (BUF_BODY, ", default ");
+            Buf_Put_Str (BUF_BODY, ", ");
             Buf_Put_Lbl (BUF_BODY, B1);
-            Buf_Put_Str (BUF_BODY, " [\n");
-            Is_Neg := 0;
+            Buf_Put_Str (BUF_BODY, "\n");
             for I in 0 .. Types (Ty).Enum_Count - 1 loop
                if Types (Ty).Enum_Start + I < Sym_Count
                   and Syms (Types (Ty).Enum_Start + I).Kind = SK_CONST
                   and Syms (Types (Ty).Enum_Start + I).Ty_Id = Ty
                then
-                  if Is_Neg > 0 then Buf_Put_Str (BUF_BODY, ",\n"); end if;
-                  Buf_Put_Str (BUF_BODY, "        ");
+                  Buf_Put_Str (BUF_BODY, "        .case ");
                   Buf_Put_Int (BUF_BODY, Syms (Types (Ty).Enum_Start + I).Const_Val);
-                  Buf_Put_Str (BUF_BODY, " -> ");
+                  Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Lbl (BUF_BODY, Z_R + I);
-                  Is_Neg := Is_Neg + 1;
+                  Buf_Put_Str (BUF_BODY, "\n");
                end if;
             end loop;
-            Buf_Put_Str (BUF_BODY, "\n    ]\n");
+            Buf_Put_Str (BUF_BODY, "    .endswitch\n");
             for I in 0 .. Types (Ty).Enum_Count - 1 loop
                if Types (Ty).Enum_Start + I < Sym_Count
                   and Syms (Types (Ty).Enum_Start + I).Kind = SK_CONST
@@ -5670,18 +5669,18 @@ procedure Ada_S0 is
                      Buf_Put_Reg (BUF_BODY, Hi_R);
                      Buf_Put_Str (BUF_BODY, ", ");
                      Buf_Put_Reg (BUF_BODY, Lo_R);
-                     Buf_Put_Str (BUF_BODY, " [wrap]\n    ");
+                     Buf_Put_Str (BUF_BODY, "\n    ");
                      Buf_Put_Reg (BUF_BODY, Len_R);
                      Buf_Put_Str (BUF_BODY, " = add.i64 ");
                      Buf_Put_Reg (BUF_BODY, Sub_R);
-                     Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n");
+                     Buf_Put_Str (BUF_BODY, ", 1\n");
                      NBytes := Fresh_Reg;
                      Buf_P  := Fresh_Reg;
                      Buf_Put_Str (BUF_BODY, "    ");
                      Buf_Put_Reg (BUF_BODY, NBytes);
                      Buf_Put_Str (BUF_BODY, " = add.i64 ");
                      Buf_Put_Reg (BUF_BODY, Len_R);
-                     Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+                     Buf_Put_Str (BUF_BODY, ", 1\n    ");
                      Buf_Put_Reg (BUF_BODY, Buf_P);
                      Buf_Put_Str (BUF_BODY, " = call @calloc(");
                      Buf_Put_Reg (BUF_BODY, NBytes);
@@ -5806,7 +5805,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, Idx64);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Reg (BUF_BODY, SF);
-               Buf_Put_Str (BUF_BODY, " [wrap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
                Emit_Elem_Ptr_Reg (Types (Cur_T).Elem_Ty, SP, Adj_R, Elem_R);
                Sl_Slot := Emit_Alloca (TID_STR);
                Emit_Make_Slice (Sl_Slot, Elem_R, Idx64, Hi64);
@@ -5830,7 +5829,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, Idx64);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Reg (BUF_BODY, SF);
-               Buf_Put_Str (BUF_BODY, " [wrap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
                Emit_Elem_Ptr_Reg (Types (Cur_T).Elem_Ty, SP, Adj_R, Elem_R);
                Cur_T := Types (Cur_T).Elem_Ty;
                Emit_Load (Elem_R, Cur_T, Cur_R);
@@ -6425,7 +6424,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, LC);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Reg (BUF_BODY, RC);
-               Buf_Put_Str (BUF_BODY, " [wrap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
             elsif Op = TK_SLASH then
                if Is_Unsigned_Type (CT) then Buf_Put_Str (BUF_BODY, " = div_u.");
                else Buf_Put_Str (BUF_BODY, " = div_s."); end if;
@@ -6434,7 +6433,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, LC);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Reg (BUF_BODY, RC);
-               Buf_Put_Str (BUF_BODY, " [trap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
             else
                if Is_Unsigned_Type (CT) then Buf_Put_Str (BUF_BODY, " = rem_u.");
                else Buf_Put_Str (BUF_BODY, " = rem_s."); end if;
@@ -6443,7 +6442,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, LC);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Reg (BUF_BODY, RC);
-               Buf_Put_Str (BUF_BODY, " [trap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
             end if;
             LR := Res;
             LT := CT;
@@ -6499,11 +6498,11 @@ procedure Ada_S0 is
       Buf_Put_Reg (BUF_BODY, LLen);
       Buf_Put_Str (BUF_BODY, ", ");
       Buf_Put_Reg (BUF_BODY, RLen);
-      Buf_Put_Str (BUF_BODY, " [wrap]\n    ");
+      Buf_Put_Str (BUF_BODY, "\n    ");
       Buf_Put_Reg (BUF_BODY, Alloc_Sz);
       Buf_Put_Str (BUF_BODY, " = add.i64 ");
       Buf_Put_Reg (BUF_BODY, Tot_L);
-      Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+      Buf_Put_Str (BUF_BODY, ", 1\n    ");
       Buf_Put_Reg (BUF_BODY, Buf_P);
       Buf_Put_Str (BUF_BODY, " = call @malloc(");
       Buf_Put_Reg (BUF_BODY, Alloc_Sz);
@@ -6600,7 +6599,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, LC);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Reg (BUF_BODY, RC);
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n");
+                  Buf_Put_Str (BUF_BODY, "\n");
                end if;
                LR := Res;
                LT := CT;
@@ -6662,7 +6661,7 @@ procedure Ada_S0 is
                Buf_Put_Reg (BUF_BODY, LLen);
                Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Int (BUF_BODY, Long_Integer (Esz));
-               Buf_Put_Str (BUF_BODY, " [wrap]\n");
+               Buf_Put_Str (BUF_BODY, "\n");
             end if;
             MC     := Fresh_Reg;
             Cmp_MC := Fresh_Reg;
@@ -7272,7 +7271,7 @@ procedure Ada_S0 is
       Jb_Slot := Fresh_Reg;
       Buf_Put_Str (BUF_ALLOC, "    ");
       Buf_Put_Reg (BUF_ALLOC, Jb_Slot);
-      Buf_Put_Str (BUF_ALLOC, " = alloca [512 x i8], align 16\n");
+      Buf_Put_Str (BUF_ALLOC, " = alloca array(512, i8), align 16\n");
 
       Sp_A    := Fresh_Reg;
       Sp_V    := Fresh_Reg;
@@ -7312,7 +7311,7 @@ procedure Ada_S0 is
       Buf_Put_Reg (BUF_BODY, Next_Sp);
       Buf_Put_Str (BUF_BODY, " = add.i32 ");
       Buf_Put_Reg (BUF_BODY, Sp_V);
-      Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    store.i32 ");
+      Buf_Put_Str (BUF_BODY, ", 1\n    store.i32 ");
       Buf_Put_Reg (BUF_BODY, Next_Sp);
       Buf_Put_Str (BUF_BODY, ", ");
       Buf_Put_Reg (BUF_BODY, Sp_A);
@@ -7763,7 +7762,7 @@ procedure Ada_S0 is
       Emit_Pir_Scalar_Type (BUF_BODY, Loop_Ty);
       Buf_Put_Str (BUF_BODY, " ");
       Buf_Put_Reg (BUF_BODY, Cur_V);
-      Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n");
+      Buf_Put_Str (BUF_BODY, ", 1\n");
       Emit_Store (Cur_Slot, Loop_Ty, Nxt_V, Loop_Ty);
       Buf_Put_Str (BUF_BODY, "    jmp ");
       Buf_Put_Lbl (BUF_BODY, Body_B);
@@ -7896,23 +7895,27 @@ procedure Ada_S0 is
       else
          Buf_Put_Str (BUF_BODY, "    switch.i64 ");
          Buf_Put_Reg (BUF_BODY, SV);
-         Buf_Put_Str (BUF_BODY, ", default ");
+         Buf_Put_Str (BUF_BODY, ", ");
          Buf_Put_Lbl (BUF_BODY, Def_B);
-         Buf_Put_Str (BUF_BODY, " [\n");
+         Buf_Put_Str (BUF_BODY, "\n");
          for I in 0 .. Pat_Cnt - 1 loop
-            if I > 0 then
-               Buf_Put_Str (BUF_BODY, ",\n");
-            end if;
-            Buf_Put_Str (BUF_BODY, "        ");
-            Buf_Put_Int (BUF_BODY, Pat_Lo (I));
-            if Pat_Rng (I) then
-               Buf_Put_Str (BUF_BODY, "..");
+            if Pat_Rng (I) and Pat_Hi (I) > Pat_Lo (I) then
+               Buf_Put_Str (BUF_BODY, "        .range_s ");
+               Buf_Put_Int (BUF_BODY, Pat_Lo (I));
+               Buf_Put_Str (BUF_BODY, ", ");
                Buf_Put_Int (BUF_BODY, Pat_Hi (I));
+               Buf_Put_Str (BUF_BODY, ", ");
+               Buf_Put_Lbl (BUF_BODY, Arm_Blk (Pat_Arm (I)));
+               Buf_Put_Str (BUF_BODY, "\n");
+            elsif not Pat_Rng (I) or Pat_Hi (I) = Pat_Lo (I) then
+               Buf_Put_Str (BUF_BODY, "        .case ");
+               Buf_Put_Int (BUF_BODY, Pat_Lo (I));
+               Buf_Put_Str (BUF_BODY, ", ");
+               Buf_Put_Lbl (BUF_BODY, Arm_Blk (Pat_Arm (I)));
+               Buf_Put_Str (BUF_BODY, "\n");
             end if;
-            Buf_Put_Str (BUF_BODY, " -> ");
-            Buf_Put_Lbl (BUF_BODY, Arm_Blk (Pat_Arm (I)));
          end loop;
-         Buf_Put_Str (BUF_BODY, "\n    ]\n");
+         Buf_Put_Str (BUF_BODY, "    .endswitch\n");
       end if;
 
       for I in 0 .. Arm_Cnt - 1 loop
@@ -7985,11 +7988,11 @@ procedure Ada_S0 is
          Expect (TK_IDENT);
          Expect (TK_GTGT);
          if not Blk_Term then
-            Buf_Put_Str (BUF_BODY, "    jmp .UL_");
+            Buf_Put_Str (BUF_BODY, "    jmp UL_");
             Buf_Put_Pool (BUF_BODY, NOff, NLen);
             Buf_Put_Str (BUF_BODY, "\n");
          end if;
-         Buf_Put_Str (BUF_BODY, ".UL_");
+         Buf_Put_Str (BUF_BODY, "UL_");
          Buf_Put_Pool (BUF_BODY, NOff, NLen);
          Buf_Put_Str (BUF_BODY, ":\n");
          Blk_Term := False;
@@ -8105,10 +8108,10 @@ procedure Ada_S0 is
                   Buf_Put_Str (BUF_BODY, "    "); Buf_Put_Reg (BUF_BODY, Exit_B);
                   Buf_Put_Str (BUF_BODY, " = mul.i64 "); Buf_Put_Reg (BUF_BODY, CR);
                   Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Int (BUF_BODY, Long_Integer (Body_B));
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n    "); Buf_Put_Reg (BUF_BODY, Cont_B);
+                  Buf_Put_Str (BUF_BODY, "\n    "); Buf_Put_Reg (BUF_BODY, Cont_B);
                   Buf_Put_Str (BUF_BODY, " = add.i64 "); Buf_Put_Reg (BUF_BODY, Exit_B);
                   Buf_Put_Str (BUF_BODY, ", "); Buf_Put_Int (BUF_BODY, Long_Integer (Body_B));
-                  Buf_Put_Str (BUF_BODY, " [wrap]\n    "); Buf_Put_Reg (BUF_BODY, Exc_Id);
+                  Buf_Put_Str (BUF_BODY, "\n    "); Buf_Put_Reg (BUF_BODY, Exc_Id);
                   Buf_Put_Str (BUF_BODY, " = call @calloc("); Buf_Put_Reg (BUF_BODY, Cont_B);
                   Buf_Put_Str (BUF_BODY, ", 1)\n");
                   Sid := Fresh_Reg; Pid := Fresh_Blk; NOff := Fresh_Blk;
@@ -8196,7 +8199,7 @@ procedure Ada_S0 is
          NLen := Toks (T_Pos).Len;
          Expect (TK_IDENT);
          Expect (TK_SEMI);
-         Buf_Put_Str (BUF_BODY, "    jmp .UL_");
+         Buf_Put_Str (BUF_BODY, "    jmp UL_");
          Buf_Put_Pool (BUF_BODY, NOff, NLen);
          Buf_Put_Str (BUF_BODY, "\n");
          Blk_Term := True;
@@ -8458,20 +8461,19 @@ procedure Ada_S0 is
          return;
       end if;
       Types (Tid).Emitted := True;
-      Buf_Put_Str (BUF_TYPES, "type @");
+      Buf_Put_Str (BUF_TYPES, ".type @");
       Buf_Put_Pool (BUF_TYPES, Types (Tid).Pir_Off, Types (Tid).Pir_Len);
-      Buf_Put_Str (BUF_TYPES, " = { ");
+      Buf_Put_Str (BUF_TYPES, ", struct\n");
       if F_Cnt = 0 then
-         Buf_Put_Str (BUF_TYPES, "i8");
+         Buf_Put_Str (BUF_TYPES, "    .field i8\n");
       else
          for I in 0 .. F_Cnt - 1 loop
-            if I > 0 then
-               Buf_Put_Str (BUF_TYPES, ", ");
-            end if;
+            Buf_Put_Str (BUF_TYPES, "    .field ");
             Emit_Pir_Full_Type (BUF_TYPES, Fields (F_St + I).Ty_Id);
+            Buf_Put_Str (BUF_TYPES, "\n");
          end loop;
       end if;
-      Buf_Put_Str (BUF_TYPES, " }\n");
+      Buf_Put_Str (BUF_TYPES, ".endtype\n");
    end Emit_Record_Type_Decl;
 
    -- Parse record fields (including flattened variant part `case D is when ... end case;`)
@@ -8877,9 +8879,9 @@ procedure Ada_S0 is
       P_Start : Integer := Funcs (Fid).Param_Start;
       P_Cnt   : Integer := Funcs (Fid).Param_Count;
    begin
-      Buf_Put_Str (BUF_EXT, "extern func @");
+      Buf_Put_Str (BUF_EXT, ".proc extern @");
       Buf_Put_Pool (BUF_EXT, Funcs (Fid).Link_Off, Funcs (Fid).Link_Len);
-      Buf_Put_Str (BUF_EXT, "(");
+      Buf_Put_Str (BUF_EXT, " (");
       for I in 0 .. P_Cnt - 1 loop
          if I > 0 then
             Buf_Put_Str (BUF_EXT, ", ");
@@ -8899,9 +8901,9 @@ procedure Ada_S0 is
          end if;
          Buf_Put_Str (BUF_EXT, "...");
       end if;
-      Buf_Put_Str (BUF_EXT, ") -> ");
+      Buf_Put_Str (BUF_EXT, ") : ");
       Emit_Pir_Scalar_Type (BUF_EXT, Funcs (Fid).Ret_Ty);
-      Buf_Put_Str (BUF_EXT, " cc \"c\"\n");
+      Buf_Put_Str (BUF_EXT, ", cc \"c\"\n");
    end Emit_Extern_Decl;
 
    -- Find an existing body-less spec Func_Rec matching (Pkg_Id, Name, Param_Count, Param types)
@@ -9985,9 +9987,9 @@ procedure Ada_S0 is
                Make_Mangled_Name ("gren_", Cur_Pkg, Names_Off (I), Names_Len (I), Sid, Link_Off, Link_Len);
                Syms (Sid).Link_Off := Link_Off;
                Syms (Sid).Link_Len := Link_Len;
-               Buf_Put_Str (BUF_DATA, "@");
+               Buf_Put_Str (BUF_DATA, ".data @");
                Buf_Put_Pool (BUF_DATA, Link_Off, Link_Len);
-               Buf_Put_Str (BUF_DATA, " = global ptr = null, align 8\n");
+               Buf_Put_Str (BUF_DATA, ", ptr, align 8\n    .ptr null\n.enddata\n");
                if Elab_Count < 4096 then
                   Elabs (Elab_Count).Kind     := 4;
                   Elabs (Elab_Count).Sym_Id   := Sid;
@@ -10021,15 +10023,15 @@ procedure Ada_S0 is
             Buf_Put_Reg (BUF_BODY, Hi64);
             Buf_Put_Str (BUF_BODY, ", ");
             Buf_Put_Reg (BUF_BODY, Lo64);
-            Buf_Put_Str (BUF_BODY, " [wrap]\n    ");
+            Buf_Put_Str (BUF_BODY, "\n    ");
             Buf_Put_Reg (BUF_BODY, Len_R);
             Buf_Put_Str (BUF_BODY, " = add.i64 ");
             Buf_Put_Reg (BUF_BODY, Sub_R);
-            Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+            Buf_Put_Str (BUF_BODY, ", 1\n    ");
             Buf_Put_Reg (BUF_BODY, NBytes);
             Buf_Put_Str (BUF_BODY, " = add.i64 ");
             Buf_Put_Reg (BUF_BODY, Len_R);
-            Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    ");
+            Buf_Put_Str (BUF_BODY, ", 1\n    ");
             Buf_Put_Reg (BUF_BODY, Buf_P);
             Buf_Put_Str (BUF_BODY, " = call @calloc(");
             Buf_Put_Reg (BUF_BODY, NBytes);
@@ -10077,7 +10079,7 @@ procedure Ada_S0 is
                   Buf_Put_Reg (BUF_BODY, Gid);
                   Buf_Put_Str (BUF_BODY, " = add.i64 ");
                   Buf_Put_Reg (BUF_BODY, TNLen);
-                  Buf_Put_Str (BUF_BODY, ", 1 [wrap]\n    store.i64 ");
+                  Buf_Put_Str (BUF_BODY, ", 1\n    store.i64 ");
                   Buf_Put_Reg (BUF_BODY, Gid);
                   Buf_Put_Str (BUF_BODY, ", ");
                   Buf_Put_Reg (BUF_BODY, Slot);
@@ -10213,21 +10215,27 @@ procedure Ada_S0 is
             Syms (Sid).Link_Len := Link_Len;
          end if;
 
-         Buf_Put_Str (BUF_DATA, "@");
+         Buf_Put_Str (BUF_DATA, ".data @");
          Buf_Put_Pool (BUF_DATA, Link_Off, Link_Len);
-         Buf_Put_Str (BUF_DATA, " = global ");
+         Buf_Put_Str (BUF_DATA, ", ");
          Emit_Pir_Full_Type (BUF_DATA, Ty);
-         if Is_Agg_Type (Ty) then
-            Buf_Put_Str (BUF_DATA, " = zeroinit, align ");
-         elsif Types (Ty).Kind = TYK_PTR then
-            Buf_Put_Str (BUF_DATA, " = null, align ");
-         elsif Types (Ty).Kind = TYK_F32 or Types (Ty).Kind = TYK_F64 then
-            Buf_Put_Str (BUF_DATA, " = 0.0, align ");
-         else
-            Buf_Put_Str (BUF_DATA, " = 0, align ");
-         end if;
+         Buf_Put_Str (BUF_DATA, ", align ");
          Buf_Put_Int (BUF_DATA, Long_Integer (Types (Ty).Align));
          Buf_Put_Str (BUF_DATA, "\n");
+         if Is_Agg_Type (Ty) then
+            Buf_Put_Str (BUF_DATA, "    .zero\n");
+         elsif Types (Ty).Kind = TYK_PTR then
+            Buf_Put_Str (BUF_DATA, "    .ptr null\n");
+         elsif Types (Ty).Kind = TYK_F32 then
+            Buf_Put_Str (BUF_DATA, "    .f32 0.0\n");
+         elsif Types (Ty).Kind = TYK_F64 then
+            Buf_Put_Str (BUF_DATA, "    .f64 0.0\n");
+         else
+            Buf_Put_Str (BUF_DATA, "    .");
+            Emit_Pir_Scalar_Type (BUF_DATA, Ty);
+            Buf_Put_Str (BUF_DATA, " 0\n");
+         end if;
+         Buf_Put_Str (BUF_DATA, ".enddata\n");
 
          if Expr_Start >= 0 then
             Elabs (Elab_Count).Kind     := 1;
@@ -10593,7 +10601,7 @@ procedure Ada_S0 is
       for I in 0 .. Body_Len - 1 loop
          Buf_Put_Byte (BUF_FUNC, Body_Buf (I));
       end loop;
-      Buf_Put_Str (BUF_FUNC, "}\n\n");
+      Buf_Put_Str (BUF_FUNC, ".endproc\n\n");
    end Flush_Cur_Func_To_Func_Buf;
 
    -- Scan ENTIRE subprogram body (including declare blocks) to detect nested subprograms or local generics
@@ -10700,12 +10708,12 @@ procedure Ada_S0 is
       Cur_Frm_Cnt   := 0;
 
       if Funcs (Fid).Is_Export then
-         Buf_Put_Str (BUF_FUNC, "export func @");
+         Buf_Put_Str (BUF_FUNC, ".proc export @");
       else
-         Buf_Put_Str (BUF_FUNC, "func @");
+         Buf_Put_Str (BUF_FUNC, ".proc @");
       end if;
       Buf_Put_Pool (BUF_FUNC, Funcs (Fid).Link_Off, Funcs (Fid).Link_Len);
-      Buf_Put_Str (BUF_FUNC, "(");
+      Buf_Put_Str (BUF_FUNC, " (");
 
       Arg_Off := 0;
       Cur_Sret_Reg := 0;
@@ -10751,8 +10759,8 @@ procedure Ada_S0 is
          end if;
       end loop;
 
-      Buf_Put_Str (BUF_FUNC, ") -> ");
-      -- Ensure body-less external Ada functions get an extern func declaration in PIR
+      Buf_Put_Str (BUF_FUNC, ") : ");
+      -- Ensure body-less external Ada functions get an extern decl in PIR
       if not Funcs (Fid).Has_Body and not Funcs (Fid).Is_Extern and Funcs (Fid).Special_Op = SOP_NONE then
          Emit_Extern_Ada_Decl (Fid);
       end if;
@@ -10763,9 +10771,9 @@ procedure Ada_S0 is
          Emit_Pir_Scalar_Type (BUF_FUNC, Ret_T);
       end if;
       if Funcs (Fid).Is_Export then
-         Buf_Put_Str (BUF_FUNC, " cc \"c\" {\n.entry:\n");
+         Buf_Put_Str (BUF_FUNC, ", cc \"c\"\nentry:\n");
       else
-         Buf_Put_Str (BUF_FUNC, " cc \"internal\" {\n.entry:\n");
+         Buf_Put_Str (BUF_FUNC, ", cc \"internal\"\nentry:\n");
       end if;
 
       -- Parse local declarations (including nested subprograms!)
@@ -10898,22 +10906,23 @@ procedure Ada_S0 is
       -- Emit PIR struct definition for @__frame_<fid> AFTER body so all declare-block fields are included!
       if Has_Nst then
          My_Frame_Cnt := Cur_Frm_Cnt;
-         Buf_Put_Str (BUF_TYPES, "type @__frame_");
+         Buf_Put_Str (BUF_TYPES, ".type @__frame_");
          Buf_Put_Int (BUF_TYPES, Long_Integer (Fid));
-         Buf_Put_Str (BUF_TYPES, " = { ");
+         Buf_Put_Str (BUF_TYPES, ", struct\n");
          if My_Frame_Cnt = 0 then
-            Buf_Put_Str (BUF_TYPES, "i8");
+            Buf_Put_Str (BUF_TYPES, "    .field i8\n");
          else
             for I in 0 .. My_Frame_Cnt - 1 loop
-               if I > 0 then Buf_Put_Str (BUF_TYPES, ", "); end if;
+               Buf_Put_Str (BUF_TYPES, "    .field ");
                if Frame_Vars (My_Frame_Base + I).Is_Ptr then
                   Buf_Put_Str (BUF_TYPES, "ptr");
                else
                   Emit_Pir_Full_Type (BUF_TYPES, Frame_Vars (My_Frame_Base + I).Ty_Id);
                end if;
+               Buf_Put_Str (BUF_TYPES, "\n");
             end loop;
          end if;
-         Buf_Put_Str (BUF_TYPES, " }\n");
+         Buf_Put_Str (BUF_TYPES, ".endtype\n");
       end if;
 
       if not Blk_Term then
@@ -11129,9 +11138,9 @@ procedure Ada_S0 is
 
       -- Emit CLI argc/argv/exit globals when main or __ada_cmd_* runtime is emitted
       if (Main_Body_Tok >= 0 or Has_Ada_Cmd_Rt) and not Compile_Only then
-         Buf_Put_Str (BUF_DATA, "@__ada_s0_argc = global i32 = 0, align 4\n");
-         Buf_Put_Str (BUF_DATA, "@__ada_s0_argv = global ptr = null, align 8\n");
-         Buf_Put_Str (BUF_DATA, "@__ada_s0_exit = global i32 = 0, align 4\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_s0_argc, i32, align 4\n    .i32 0\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_s0_argv, ptr, align 8\n    .ptr null\n.enddata\n");
+         Buf_Put_Str (BUF_DATA, ".data @__ada_s0_exit, i32, align 4\n    .i32 0\n.enddata\n");
       end if;
 
       -- Emit exported C @main if a top-level main procedure was compiled
@@ -11151,7 +11160,7 @@ procedure Ada_S0 is
          Cur_Frame_Old := -1;
          Cur_Pkg       := 0;
 
-         Buf_Put_Str (BUF_FUNC, "export func @main(%argc: i32, %argv: ptr) -> i32 cc \"c\" {\n.entry:\n");
+         Buf_Put_Str (BUF_FUNC, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc \"c\"\nentry:\n");
          R := Fresh_Reg; T := Fresh_Reg;
          Buf_Put_Str (BUF_BODY, "    "); Buf_Put_Reg (BUF_BODY, R); Buf_Put_Str (BUF_BODY, " = addr @__ada_s0_argc\n    store.i32 %argc, ");
          Buf_Put_Reg (BUF_BODY, R); Buf_Put_Str (BUF_BODY, ", align 4\n    ");
@@ -11451,15 +11460,15 @@ begin
       end if;
    end if;
 
-   Write_Raw_Str (Out_Fp, "// Generated by ada_s0 (Stage-0 Ada 83 compiler) -> PIR v1.0.0 HIR\n");
+   Write_Raw_Str (Out_Fp, "; Generated by ada_s0 (Stage-0 Ada 83 compiler) - PIR v1.0.0 HIR\n");
    if Has_Target and Target_Len > 0 then
-      Write_Raw_Str (Out_Fp, "target \"");
+      Write_Raw_Str (Out_Fp, ".target \"");
       Write_Raw_Pool (Out_Fp, Target_Off, Target_Len);
       Write_Raw_Str (Out_Fp, "\"\n");
    end if;
    Write_Raw_Str (Out_Fp, "\n");
    if Has_Slice_Type then
-      Write_Raw_Str (Out_Fp, "type @__ada_slice = { ptr, i64, i64 }\n");
+      Write_Raw_Str (Out_Fp, ".type @__ada_slice, struct\n    .field ptr\n    .field i64\n    .field i64\n.endtype\n");
    end if;
    if Types_Len > 0 then
       Write_Buf_Out (Out_Fp, BUF_TYPES);
@@ -11476,199 +11485,199 @@ begin
       Write_Raw_Str (Out_Fp, "\n");
    end if;
    if Has_Ipow then
-      Write_Raw_Str (Out_Fp, "func @__ada_ipow(%b: i64, %e: i64) -> i64 cc \"internal\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_ipow (%b: i64, %e: i64) : i64, cc \"internal\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %res = alloca i64, align 8\n    %cur = alloca i64, align 8\n    %exp = alloca i64, align 8\n");
       Write_Raw_Str (Out_Fp, "    store.i64 1, %res, align 8\n    store.i64 %b, %cur, align 8\n    store.i64 %e, %exp, align 8\n");
-      Write_Raw_Str (Out_Fp, "    jmp .L1\n.L1:\n    %ev = load.i64 %exp, align 8\n    %gt = cmp_gt_s.i64 %ev, 0\n");
-      Write_Raw_Str (Out_Fp, "    br %gt, .L2, .L4\n.L2:\n    %odd = and.i64 %ev, 1\n    %is1 = cmp_ne.i64 %odd, 0\n");
-      Write_Raw_Str (Out_Fp, "    br %is1, .L3, .L3b\n.L3:\n    %r1 = load.i64 %res, align 8\n    %c1 = load.i64 %cur, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %r2 = mul.i64 %r1, %c1 [wrap]\n    store.i64 %r2, %res, align 8\n    jmp .L3b\n.L3b:\n");
-      Write_Raw_Str (Out_Fp, "    %c2 = load.i64 %cur, align 8\n    %c3 = mul.i64 %c2, %c2 [wrap]\n    store.i64 %c3, %cur, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %e2 = div_s.i64 %ev, 2 [trap]\n    store.i64 %e2, %exp, align 8\n    jmp .L1\n.L4:\n");
-      Write_Raw_Str (Out_Fp, "    %fin = load.i64 %res, align 8\n    ret %fin\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    jmp L1\nL1:\n    %ev = load.i64 %exp, align 8\n    %gt = cmp_gt_s.i64 %ev, 0\n");
+      Write_Raw_Str (Out_Fp, "    br %gt, L2, L4\nL2:\n    %odd = and.i64 %ev, 1\n    %is1 = cmp_ne.i64 %odd, 0\n");
+      Write_Raw_Str (Out_Fp, "    br %is1, L3, L3b\nL3:\n    %r1 = load.i64 %res, align 8\n    %c1 = load.i64 %cur, align 8\n");
+      Write_Raw_Str (Out_Fp, "    %r2 = mul.i64 %r1, %c1\n    store.i64 %r2, %res, align 8\n    jmp L3b\nL3b:\n");
+      Write_Raw_Str (Out_Fp, "    %c2 = load.i64 %cur, align 8\n    %c3 = mul.i64 %c2, %c2\n    store.i64 %c3, %cur, align 8\n");
+      Write_Raw_Str (Out_Fp, "    %e2 = div_s.i64 %ev, 2\n    store.i64 %e2, %exp, align 8\n    jmp L1\nL4:\n");
+      Write_Raw_Str (Out_Fp, "    %fin = load.i64 %res, align 8\n    ret %fin\n.endproc\n\n");
    end if;
    if Has_Ada_Cmd_Rt and not Compile_Only then
-      Write_Raw_Str (Out_Fp, "func @__ada_cmd_arg_count() -> i32 cc \"c\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_cmd_arg_count () : i32, cc \"c\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %pa = addr @__ada_s0_argc\n    %ac = load.i32 %pa, align 4\n    %gt = cmp_gt_s.i32 %ac, 1\n");
-      Write_Raw_Str (Out_Fp, "    %d = sub.i32 %ac, 1 [wrap]\n    %r = select.i32 %gt, %d, 0\n    ret %r\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %d = sub.i32 %ac, 1\n    %r = select.i32 %gt, %d, 0\n    ret %r\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_cmd_arg_len(%idx: i32) -> i32 cc \"c\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_cmd_arg_len (%idx: i32) : i32, cc \"c\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %pa = addr @__ada_s0_argc\n    %ac = load.i32 %pa, align 4\n    %lt0 = cmp_lt_s.i32 %idx, 0\n");
-      Write_Raw_Str (Out_Fp, "    br %lt0, .z, .c1\n.c1:\n    %ge = cmp_ge_s.i32 %idx, %ac\n    br %ge, .z, .c2\n.c2:\n");
+      Write_Raw_Str (Out_Fp, "    br %lt0, z, c1\nc1:\n    %ge = cmp_ge_s.i32 %idx, %ac\n    br %ge, z, c2\nc2:\n");
       Write_Raw_Str (Out_Fp, "    %pv = addr @__ada_s0_argv\n    %av = load.ptr %pv, align 8\n    %nv = cmp_eq.ptr %av, null\n");
-      Write_Raw_Str (Out_Fp, "    br %nv, .z, .c3\n.c3:\n    %i64 = sext.i64 %idx\n    %ep = elem_ptr ptr, %av, %i64\n");
-      Write_Raw_Str (Out_Fp, "    %s = load.ptr %ep, align 8\n    %ns = cmp_eq.ptr %s, null\n    br %ns, .z, .ok\n.ok:\n");
-      Write_Raw_Str (Out_Fp, "    %l64 = call @strlen(%s)\n    %l32 = trunc.i32 %l64\n    ret %l32\n.z:\n    ret 0\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    br %nv, z, c3\nc3:\n    %i64 = sext.i64 %idx\n    %ep = elem_ptr ptr, %av, %i64\n");
+      Write_Raw_Str (Out_Fp, "    %s = load.ptr %ep, align 8\n    %ns = cmp_eq.ptr %s, null\n    br %ns, z, ok\nok:\n");
+      Write_Raw_Str (Out_Fp, "    %l64 = call @strlen(%s)\n    %l32 = trunc.i32 %l64\n    ret %l32\nz:\n    ret 0\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_cmd_arg_copy(%idx: i32, %buf: ptr, %max: i32) -> i32 cc \"c\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_cmd_arg_copy (%idx: i32, %buf: ptr, %max: i32) : i32, cc \"c\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %pa = addr @__ada_s0_argc\n    %ac = load.i32 %pa, align 4\n    %lt0 = cmp_lt_s.i32 %idx, 0\n");
-      Write_Raw_Str (Out_Fp, "    br %lt0, .z, .c1\n.c1:\n    %ge = cmp_ge_s.i32 %idx, %ac\n    br %ge, .z, .c2\n.c2:\n");
-      Write_Raw_Str (Out_Fp, "    %nb = cmp_eq.ptr %buf, null\n    br %nb, .z, .c3\n.c3:\n");
-      Write_Raw_Str (Out_Fp, "    %le0 = cmp_le_s.i32 %max, 0\n    br %le0, .z, .c4\n.c4:\n");
+      Write_Raw_Str (Out_Fp, "    br %lt0, z, c1\nc1:\n    %ge = cmp_ge_s.i32 %idx, %ac\n    br %ge, z, c2\nc2:\n");
+      Write_Raw_Str (Out_Fp, "    %nb = cmp_eq.ptr %buf, null\n    br %nb, z, c3\nc3:\n");
+      Write_Raw_Str (Out_Fp, "    %le0 = cmp_le_s.i32 %max, 0\n    br %le0, z, c4\nc4:\n");
       Write_Raw_Str (Out_Fp, "    %pv = addr @__ada_s0_argv\n    %av = load.ptr %pv, align 8\n    %nv = cmp_eq.ptr %av, null\n");
-      Write_Raw_Str (Out_Fp, "    br %nv, .z, .c5\n.c5:\n    %i64 = sext.i64 %idx\n    %ep = elem_ptr ptr, %av, %i64\n");
-      Write_Raw_Str (Out_Fp, "    %s = load.ptr %ep, align 8\n    %ns = cmp_eq.ptr %s, null\n    br %ns, .z, .ok\n.ok:\n");
+      Write_Raw_Str (Out_Fp, "    br %nv, z, c5\nc5:\n    %i64 = sext.i64 %idx\n    %ep = elem_ptr ptr, %av, %i64\n");
+      Write_Raw_Str (Out_Fp, "    %s = load.ptr %ep, align 8\n    %ns = cmp_eq.ptr %s, null\n    br %ns, z, ok\nok:\n");
       Write_Raw_Str (Out_Fp, "    %l64 = call @strlen(%s)\n    %m64 = sext.i64 %max\n    %gt = cmp_gt_s.i64 %l64, %m64\n");
-      Write_Raw_Str (Out_Fp, "    %n = select.i64 %gt, %m64, %l64\n    %pos = cmp_gt_s.i64 %n, 0\n    br %pos, .cp, .dn\n.cp:\n");
-      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%buf, %s, %n)\n    jmp .dn\n.dn:\n    %r = trunc.i32 %n\n    ret %r\n.z:\n    ret 0\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %n = select.i64 %gt, %m64, %l64\n    %pos = cmp_gt_s.i64 %n, 0\n    br %pos, cp, dn\ncp:\n");
+      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%buf, %s, %n)\n    jmp dn\ndn:\n    %r = trunc.i32 %n\n    ret %r\nz:\n    ret 0\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_cmd_set_exit_status(%code: i32) -> void cc \"c\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %pe = addr @__ada_s0_exit\n    store.i32 %code, %pe, align 4\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_cmd_set_exit_status (%code: i32) : void, cc \"c\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %pe = addr @__ada_s0_exit\n    store.i32 %code, %pe, align 4\n    ret\n.endproc\n\n");
    end if;
    if Has_File_IO then
-      Write_Raw_Str (Out_Fp, "func @__ada_raise_exc(%eid: i32) -> void cc \"internal\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_raise_exc (%eid: i32) : void, cc \"internal\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %ca = addr @__ada_exc_cur\n    store.i32 %eid, %ca, align 4\n");
       Write_Raw_Str (Out_Fp, "    %sa = addr @__ada_exc_sp\n    %sp = load.i32 %sa, align 4\n");
-      Write_Raw_Str (Out_Fp, "    %hh = cmp_gt_s.i32 %sp, 0\n    br %hh, .h, .u\n.h:\n");
-      Write_Raw_Str (Out_Fp, "    %idx = sub.i32 %sp, 1 [wrap]\n    store.i32 %idx, %sa, align 4\n");
+      Write_Raw_Str (Out_Fp, "    %hh = cmp_gt_s.i32 %sp, 0\n    br %hh, h, u\nh:\n");
+      Write_Raw_Str (Out_Fp, "    %idx = sub.i32 %sp, 1\n    store.i32 %idx, %sa, align 4\n");
       Write_Raw_Str (Out_Fp, "    %i64 = sext.i64 %idx\n    %st = addr @__ada_exc_stk\n    %sl = elem_ptr ptr, %st, %i64\n");
-      Write_Raw_Str (Out_Fp, "    %jb = load.ptr %sl, align 8\n    call @_longjmp(%jb, 1)\n    ret\n.u:\n");
-      Write_Raw_Str (Out_Fp, "    %m = addr @__ada_exc_msg\n    %d = call @printf(%m, %eid)\n    call @exit(1)\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %jb = load.ptr %sl, align 8\n    call @_longjmp(%jb, 1)\n    ret\nu:\n");
+      Write_Raw_Str (Out_Fp, "    %m = addr @__ada_exc_msg\n    %d = call @printf(%m, %eid)\n    call @exit(1)\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_open(%fp_out: ptr, %mode: i32, %name_sl: ptr, %is_cr: i32) -> void cc \"internal\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_open (%fp_out: ptr, %mode: i32, %name_sl: ptr, %is_cr: i32) : void, cc \"internal\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %p0 = field_ptr @__ada_slice, %name_sl, 0\n    %sp = load.ptr %p0, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p1 = field_ptr @__ada_slice, %name_sl, 1\n    %sf = load.i64 %p1, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p2 = field_ptr @__ada_slice, %name_sl, 2\n    %sl = load.i64 %p2, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf [wrap]\n    %d2 = add.i64 %d1, 1 [wrap]\n");
+      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf\n    %d2 = add.i64 %d1, 1\n");
       Write_Raw_Str (Out_Fp, "    %neg = cmp_lt_s.i64 %d2, 0\n    %len = select.i64 %neg, 0, %d2\n");
-      Write_Raw_Str (Out_Fp, "    %sz = add.i64 %len, 1 [wrap]\n    %cs = call @malloc(%sz)\n");
-      Write_Raw_Str (Out_Fp, "    %has = cmp_gt_s.i64 %len, 0\n    br %has, .cp, .nt\n.cp:\n");
-      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%cs, %sp, %len)\n    jmp .nt\n.nt:\n");
+      Write_Raw_Str (Out_Fp, "    %sz = add.i64 %len, 1\n    %cs = call @malloc(%sz)\n");
+      Write_Raw_Str (Out_Fp, "    %has = cmp_gt_s.i64 %len, 0\n    br %has, cp, nt\ncp:\n");
+      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%cs, %sp, %len)\n    jmp nt\nnt:\n");
       Write_Raw_Str (Out_Fp, "    %ep = elem_ptr i8, %cs, %len\n    store.i8 0, %ep, align 1\n");
       Write_Raw_Str (Out_Fp, "    %mrb = addr @__fio_rb\n    %mwb = addr @__fio_wb\n    %mrp = addr @__fio_rpb\n    %mwp = addr @__fio_wpb\n");
       Write_Raw_Str (Out_Fp, "    %ic = cmp_ne.i32 %is_cr, 0\n    %is2 = cmp_eq.i32 %mode, 2\n    %is1 = cmp_eq.i32 %mode, 1\n");
       Write_Raw_Str (Out_Fp, "    %cm = select.ptr %is2, %mwp, %mwb\n    %om1 = select.ptr %is1, %mwb, %mrb\n");
       Write_Raw_Str (Out_Fp, "    %om = select.ptr %is2, %mrp, %om1\n    %ms = select.ptr %ic, %cm, %om\n");
       Write_Raw_Str (Out_Fp, "    %fp = call @fopen(%cs, %ms)\n    call @free(%cs)\n");
-      Write_Raw_Str (Out_Fp, "    store.ptr %fp, %fp_out, align 8\n    %nf = cmp_eq.ptr %fp, null\n    br %nf, .err, .ok\n.err:\n");
-      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(8)\n    ret\n.ok:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    store.ptr %fp, %fp_out, align 8\n    %nf = cmp_eq.ptr %fp, null\n    br %nf, err, ok\nerr:\n");
+      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(8)\n    ret\nok:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_close(%fp_p: ptr) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %fp = load.ptr %fp_p, align 8\n    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .cl\n.cl:\n");
-      Write_Raw_Str (Out_Fp, "    %d = call @fclose(%fp)\n    store.ptr null, %fp_p, align 8\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_close (%fp_p: ptr) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %fp = load.ptr %fp_p, align 8\n    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, cl\ncl:\n");
+      Write_Raw_Str (Out_Fp, "    %d = call @fclose(%fp)\n    store.ptr null, %fp_p, align 8\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_is_open(%fp: ptr) -> i8 cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %ok = cmp_ne.ptr %fp, null\n    ret %ok\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_is_open (%fp: ptr) : i8, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %ok = cmp_ne.ptr %fp, null\n    ret %ok\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_eof(%fp: ptr) -> i8 cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .yes, .rd\n.rd:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .yes, .no\n.no:\n");
-      Write_Raw_Str (Out_Fp, "    %d = call @ungetc(%c, %fp)\n    ret 0\n.yes:\n    ret 1\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_eof (%fp: ptr) : i8, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, yes, rd\nrd:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, yes, no\nno:\n");
+      Write_Raw_Str (Out_Fp, "    %d = call @ungetc(%c, %fp)\n    ret 0\nyes:\n    ret 1\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_eol(%fp: ptr) -> i8 cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .yes, .rd\n.rd:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .yes, .pb\n.pb:\n");
-      Write_Raw_Str (Out_Fp, "    %d = call @ungetc(%c, %fp)\n    %n10 = cmp_eq.i32 %c, 10\n    br %n10, .yes, .c13\n.c13:\n");
-      Write_Raw_Str (Out_Fp, "    %n13 = cmp_eq.i32 %c, 13\n    ret %n13\n.yes:\n    ret 1\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_eol (%fp: ptr) : i8, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, yes, rd\nrd:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, yes, pb\npb:\n");
+      Write_Raw_Str (Out_Fp, "    %d = call @ungetc(%c, %fp)\n    %n10 = cmp_eq.i32 %c, 10\n    br %n10, yes, c13\nc13:\n");
+      Write_Raw_Str (Out_Fp, "    %n13 = cmp_eq.i32 %c, 13\n    ret %n13\nyes:\n    ret 1\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_skip_line(%fp: ptr) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .lp\n.lp:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .dn, .c1\n.c1:\n");
-      Write_Raw_Str (Out_Fp, "    %nl = cmp_eq.i32 %c, 10\n    br %nl, .dn, .lp\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_skip_line (%fp: ptr) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, lp\nlp:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, dn, c1\nc1:\n");
+      Write_Raw_Str (Out_Fp, "    %nl = cmp_eq.i32 %c, 10\n    br %nl, dn, lp\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_get_char(%fp: ptr, %out_p: ptr) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .eof, .lp\n.lp:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .eof, .c1\n.c1:\n");
-      Write_Raw_Str (Out_Fp, "    %is10 = cmp_eq.i32 %c, 10\n    br %is10, .lp, .c2\n.c2:\n");
-      Write_Raw_Str (Out_Fp, "    %is13 = cmp_eq.i32 %c, 13\n    br %is13, .lp, .ok\n.ok:\n");
-      Write_Raw_Str (Out_Fp, "    %b = trunc.i8 %c\n    store.i8 %b, %out_p, align 1\n    ret\n.eof:\n");
-      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(11)\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_get_char (%fp: ptr, %out_p: ptr) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, eof, lp\nlp:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, eof, c1\nc1:\n");
+      Write_Raw_Str (Out_Fp, "    %is10 = cmp_eq.i32 %c, 10\n    br %is10, lp, c2\nc2:\n");
+      Write_Raw_Str (Out_Fp, "    %is13 = cmp_eq.i32 %c, 13\n    br %is13, lp, ok\nok:\n");
+      Write_Raw_Str (Out_Fp, "    %b = trunc.i8 %c\n    store.i8 %b, %out_p, align 1\n    ret\neof:\n");
+      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(11)\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_get_int(%fp: ptr, %out_p: ptr) -> void cc \"internal\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_get_int (%fp: ptr, %out_p: ptr) : void, cc \"internal\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %v = alloca i64, align 8\n    %neg = alloca i32, align 4\n");
       Write_Raw_Str (Out_Fp, "    store.i64 0, %v, align 8\n    store.i32 0, %neg, align 4\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .ws\n.ws:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .dn, .w1\n.w1:\n");
-      Write_Raw_Str (Out_Fp, "    %s1 = cmp_eq.i32 %c, 32\n    br %s1, .ws, .w2\n.w2:\n");
-      Write_Raw_Str (Out_Fp, "    %s2 = cmp_eq.i32 %c, 9\n    br %s2, .ws, .w3\n.w3:\n");
-      Write_Raw_Str (Out_Fp, "    %s3 = cmp_eq.i32 %c, 10\n    br %s3, .ws, .w4\n.w4:\n");
-      Write_Raw_Str (Out_Fp, "    %s4 = cmp_eq.i32 %c, 13\n    br %s4, .ws, .sg\n.sg:\n");
-      Write_Raw_Str (Out_Fp, "    %im = cmp_eq.i32 %c, 45\n    br %im, .sm, .sp\n.sm:\n");
-      Write_Raw_Str (Out_Fp, "    store.i32 1, %neg, align 4\n    jmp .dg\n.sp:\n");
-      Write_Raw_Str (Out_Fp, "    %ip = cmp_eq.i32 %c, 43\n    br %ip, .dg, .ug\n.ug:\n");
-      Write_Raw_Str (Out_Fp, "    %du = call @ungetc(%c, %fp)\n    jmp .dg\n.dg:\n");
-      Write_Raw_Str (Out_Fp, "    %c2 = call @fgetc(%fp)\n    %e2 = cmp_lt_s.i32 %c2, 0\n    br %e2, .dn, .d1\n.d1:\n");
-      Write_Raw_Str (Out_Fp, "    %lo = cmp_lt_s.i32 %c2, 48\n    br %lo, .pb, .d2\n.d2:\n");
-      Write_Raw_Str (Out_Fp, "    %hi = cmp_gt_s.i32 %c2, 57\n    br %hi, .pb, .ac\n.ac:\n");
-      Write_Raw_Str (Out_Fp, "    %cur = load.i64 %v, align 8\n    %t10 = mul.i64 %cur, 10 [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %d32 = sub.i32 %c2, 48 [wrap]\n    %d64 = sext.i64 %d32\n");
-      Write_Raw_Str (Out_Fp, "    %nv = add.i64 %t10, %d64 [wrap]\n    store.i64 %nv, %v, align 8\n    jmp .dg\n.pb:\n");
-      Write_Raw_Str (Out_Fp, "    %dp = call @ungetc(%c2, %fp)\n    jmp .dn\n.dn:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, ws\nws:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, dn, w1\nw1:\n");
+      Write_Raw_Str (Out_Fp, "    %s1 = cmp_eq.i32 %c, 32\n    br %s1, ws, w2\nw2:\n");
+      Write_Raw_Str (Out_Fp, "    %s2 = cmp_eq.i32 %c, 9\n    br %s2, ws, w3\nw3:\n");
+      Write_Raw_Str (Out_Fp, "    %s3 = cmp_eq.i32 %c, 10\n    br %s3, ws, w4\nw4:\n");
+      Write_Raw_Str (Out_Fp, "    %s4 = cmp_eq.i32 %c, 13\n    br %s4, ws, sg\nsg:\n");
+      Write_Raw_Str (Out_Fp, "    %im = cmp_eq.i32 %c, 45\n    br %im, sm, sp\nsm:\n");
+      Write_Raw_Str (Out_Fp, "    store.i32 1, %neg, align 4\n    jmp dg\nsp:\n");
+      Write_Raw_Str (Out_Fp, "    %ip = cmp_eq.i32 %c, 43\n    br %ip, dg, ug\nug:\n");
+      Write_Raw_Str (Out_Fp, "    %du = call @ungetc(%c, %fp)\n    jmp dg\ndg:\n");
+      Write_Raw_Str (Out_Fp, "    %c2 = call @fgetc(%fp)\n    %e2 = cmp_lt_s.i32 %c2, 0\n    br %e2, dn, d1\nd1:\n");
+      Write_Raw_Str (Out_Fp, "    %lo = cmp_lt_s.i32 %c2, 48\n    br %lo, pb, d2\nd2:\n");
+      Write_Raw_Str (Out_Fp, "    %hi = cmp_gt_s.i32 %c2, 57\n    br %hi, pb, ac\nac:\n");
+      Write_Raw_Str (Out_Fp, "    %cur = load.i64 %v, align 8\n    %t10 = mul.i64 %cur, 10\n");
+      Write_Raw_Str (Out_Fp, "    %d32 = sub.i32 %c2, 48\n    %d64 = sext.i64 %d32\n");
+      Write_Raw_Str (Out_Fp, "    %nv = add.i64 %t10, %d64\n    store.i64 %nv, %v, align 8\n    jmp dg\npb:\n");
+      Write_Raw_Str (Out_Fp, "    %dp = call @ungetc(%c2, %fp)\n    jmp dn\ndn:\n");
       Write_Raw_Str (Out_Fp, "    %fv = load.i64 %v, align 8\n    %ng = load.i32 %neg, align 4\n    %in = cmp_ne.i32 %ng, 0\n");
       Write_Raw_Str (Out_Fp, "    %mf = neg.i64 %fv\n    %sv = select.i64 %in, %mf, %fv\n");
-      Write_Raw_Str (Out_Fp, "    %r32 = trunc.i32 %sv\n    store.i32 %r32, %out_p, align 4\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %r32 = trunc.i32 %sv\n    store.i32 %r32, %out_p, align 4\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_get_line(%fp: ptr, %sl_p: ptr, %last_p: ptr) -> void cc \"internal\" {\n.entry:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_get_line (%fp: ptr, %sl_p: ptr, %last_p: ptr) : void, cc \"internal\"\nentry:\n");
       Write_Raw_Str (Out_Fp, "    %i = alloca i64, align 8\n    store.i64 0, %i, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p0 = field_ptr @__ada_slice, %sl_p, 0\n    %bp = load.ptr %p0, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p1 = field_ptr @__ada_slice, %sl_p, 1\n    %sf = load.i64 %p1, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p2 = field_ptr @__ada_slice, %sl_p, 2\n    %sl = load.i64 %p2, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf [wrap]\n    %cap = add.i64 %d1, 1 [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .lp\n.lp:\n");
-      Write_Raw_Str (Out_Fp, "    %iv = load.i64 %i, align 8\n    %lt = cmp_lt_s.i64 %iv, %cap\n    br %lt, .rd, .dn\n.rd:\n");
-      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, .dn, .c1\n.c1:\n");
-      Write_Raw_Str (Out_Fp, "    %cr = cmp_eq.i32 %c, 13\n    br %cr, .lp, .c2\n.c2:\n");
-      Write_Raw_Str (Out_Fp, "    %nl = cmp_eq.i32 %c, 10\n    br %nl, .dn, .st\n.st:\n");
+      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf\n    %cap = add.i64 %d1, 1\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, lp\nlp:\n");
+      Write_Raw_Str (Out_Fp, "    %iv = load.i64 %i, align 8\n    %lt = cmp_lt_s.i64 %iv, %cap\n    br %lt, rd, dn\nrd:\n");
+      Write_Raw_Str (Out_Fp, "    %c = call @fgetc(%fp)\n    %e = cmp_lt_s.i32 %c, 0\n    br %e, dn, c1\nc1:\n");
+      Write_Raw_Str (Out_Fp, "    %cr = cmp_eq.i32 %c, 13\n    br %cr, lp, c2\nc2:\n");
+      Write_Raw_Str (Out_Fp, "    %nl = cmp_eq.i32 %c, 10\n    br %nl, dn, st\nst:\n");
       Write_Raw_Str (Out_Fp, "    %ep = elem_ptr i8, %bp, %iv\n    %b = trunc.i8 %c\n    store.i8 %b, %ep, align 1\n");
-      Write_Raw_Str (Out_Fp, "    %nx = add.i64 %iv, 1 [wrap]\n    store.i64 %nx, %i, align 8\n    jmp .lp\n.dn:\n");
-      Write_Raw_Str (Out_Fp, "    %fi = load.i64 %i, align 8\n    %s1 = add.i64 %sf, %fi [wrap]\n    %s2 = sub.i64 %s1, 1 [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %r32 = trunc.i32 %s2\n    store.i32 %r32, %last_p, align 4\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %nx = add.i64 %iv, 1\n    store.i64 %nx, %i, align 8\n    jmp lp\ndn:\n");
+      Write_Raw_Str (Out_Fp, "    %fi = load.i64 %i, align 8\n    %s1 = add.i64 %sf, %fi\n    %s2 = sub.i64 %s1, 1\n");
+      Write_Raw_Str (Out_Fp, "    %r32 = trunc.i32 %s2\n    store.i32 %r32, %last_p, align 4\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_put_str(%fp: ptr, %sl_p: ptr, %nl: i32) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .go\n.go:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_put_str (%fp: ptr, %sl_p: ptr, %nl: i32) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, go\ngo:\n");
       Write_Raw_Str (Out_Fp, "    %p0 = field_ptr @__ada_slice, %sl_p, 0\n    %bp = load.ptr %p0, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p1 = field_ptr @__ada_slice, %sl_p, 1\n    %sf = load.i64 %p1, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p2 = field_ptr @__ada_slice, %sl_p, 2\n    %sl = load.i64 %p2, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf [wrap]\n    %len = add.i64 %d1, 1 [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %pos = cmp_gt_s.i64 %len, 0\n    br %pos, .wr, .cn\n.wr:\n");
-      Write_Raw_Str (Out_Fp, "    %dw = call @fwrite(%bp, 1, %len, %fp)\n    jmp .cn\n.cn:\n");
-      Write_Raw_Str (Out_Fp, "    %wnl = cmp_ne.i32 %nl, 0\n    br %wnl, .pnl, .dn\n.pnl:\n");
-      Write_Raw_Str (Out_Fp, "    %dc = call @fputc(10, %fp)\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf\n    %len = add.i64 %d1, 1\n");
+      Write_Raw_Str (Out_Fp, "    %pos = cmp_gt_s.i64 %len, 0\n    br %pos, wr, cn\nwr:\n");
+      Write_Raw_Str (Out_Fp, "    %dw = call @fwrite(%bp, 1, %len, %fp)\n    jmp cn\ncn:\n");
+      Write_Raw_Str (Out_Fp, "    %wnl = cmp_ne.i32 %nl, 0\n    br %wnl, pnl, dn\npnl:\n");
+      Write_Raw_Str (Out_Fp, "    %dc = call @fputc(10, %fp)\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_put_char(%fp: ptr, %ch: i32) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .go\n.go:\n");
-      Write_Raw_Str (Out_Fp, "    %d = call @fputc(%ch, %fp)\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_put_char (%fp: ptr, %ch: i32) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, go\ngo:\n");
+      Write_Raw_Str (Out_Fp, "    %d = call @fputc(%ch, %fp)\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_fio_put_int(%fp: ptr, %val: i64, %w: i32) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %buf = alloca [64 x i8], align 1\n    %nr = alloca i32, align 4\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .go\n.go:\n");
-      Write_Raw_Str (Out_Fp, "    %hw = cmp_gt_s.i32 %w, 0\n    br %hw, .fw, .fd\n.fw:\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_fio_put_int (%fp: ptr, %val: i64, %w: i32) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %buf = alloca array(64, i8), align 1\n    %nr = alloca i32, align 4\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, go\ngo:\n");
+      Write_Raw_Str (Out_Fp, "    %hw = cmp_gt_s.i32 %w, 0\n    br %hw, fw, fd\nfw:\n");
       Write_Raw_Str (Out_Fp, "    %m1 = addr @__fio_fmw\n    %n1 = call @snprintf(%buf, 64, %m1, %w, %val)\n");
-      Write_Raw_Str (Out_Fp, "    store.i32 %n1, %nr, align 4\n    jmp .wr\n.fd:\n");
+      Write_Raw_Str (Out_Fp, "    store.i32 %n1, %nr, align 4\n    jmp wr\nfd:\n");
       Write_Raw_Str (Out_Fp, "    %m2 = addr @__fio_fmd\n    %n2 = call @snprintf(%buf, 64, %m2, %val)\n");
-      Write_Raw_Str (Out_Fp, "    store.i32 %n2, %nr, align 4\n    jmp .wr\n.wr:\n");
-      Write_Raw_Str (Out_Fp, "    %nv = load.i32 %nr, align 4\n    %pos = cmp_gt_s.i32 %nv, 0\n    br %pos, .w2, .dn\n.w2:\n");
-      Write_Raw_Str (Out_Fp, "    %n64 = sext.i64 %nv\n    %dw = call @fwrite(%buf, 1, %n64, %fp)\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    store.i32 %n2, %nr, align 4\n    jmp wr\nwr:\n");
+      Write_Raw_Str (Out_Fp, "    %nv = load.i32 %nr, align 4\n    %pos = cmp_gt_s.i32 %nv, 0\n    br %pos, w2, dn\nw2:\n");
+      Write_Raw_Str (Out_Fp, "    %n64 = sext.i64 %nv\n    %dw = call @fwrite(%buf, 1, %n64, %fp)\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_dio_read(%fp: ptr, %buf: ptr, %esz: i64, %pos: i64) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .eof, .c1\n.c1:\n");
-      Write_Raw_Str (Out_Fp, "    %hp = cmp_gt_s.i64 %pos, 0\n    br %hp, .sk, .rd\n.sk:\n");
-      Write_Raw_Str (Out_Fp, "    %p1 = sub.i64 %pos, 1 [wrap]\n    %off = mul.i64 %p1, %esz [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %ds = call @fseek(%fp, %off, 0)\n    jmp .rd\n.rd:\n");
-      Write_Raw_Str (Out_Fp, "    %got = call @fread(%buf, %esz, 1, %fp)\n    %z = cmp_eq.i64 %got, 0\n    br %z, .eof, .ok\n.eof:\n");
-      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(11)\n    ret\n.ok:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_dio_read (%fp: ptr, %buf: ptr, %esz: i64, %pos: i64) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, eof, c1\nc1:\n");
+      Write_Raw_Str (Out_Fp, "    %hp = cmp_gt_s.i64 %pos, 0\n    br %hp, sk, rd\nsk:\n");
+      Write_Raw_Str (Out_Fp, "    %p1 = sub.i64 %pos, 1\n    %off = mul.i64 %p1, %esz\n");
+      Write_Raw_Str (Out_Fp, "    %ds = call @fseek(%fp, %off, 0)\n    jmp rd\nrd:\n");
+      Write_Raw_Str (Out_Fp, "    %got = call @fread(%buf, %esz, 1, %fp)\n    %z = cmp_eq.i64 %got, 0\n    br %z, eof, ok\neof:\n");
+      Write_Raw_Str (Out_Fp, "    call @__ada_raise_exc(11)\n    ret\nok:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_dio_write(%fp: ptr, %buf: ptr, %esz: i64, %pos: i64) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, .dn, .c1\n.c1:\n");
-      Write_Raw_Str (Out_Fp, "    %hp = cmp_gt_s.i64 %pos, 0\n    br %hp, .sk, .wr\n.sk:\n");
-      Write_Raw_Str (Out_Fp, "    %p1 = sub.i64 %pos, 1 [wrap]\n    %off = mul.i64 %p1, %esz [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    %ds = call @fseek(%fp, %off, 0)\n    jmp .wr\n.wr:\n");
-      Write_Raw_Str (Out_Fp, "    %dw = call @fwrite(%buf, %esz, 1, %fp)\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_dio_write (%fp: ptr, %buf: ptr, %esz: i64, %pos: i64) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %nf = cmp_eq.ptr %fp, null\n    br %nf, dn, c1\nc1:\n");
+      Write_Raw_Str (Out_Fp, "    %hp = cmp_gt_s.i64 %pos, 0\n    br %hp, sk, wr\nsk:\n");
+      Write_Raw_Str (Out_Fp, "    %p1 = sub.i64 %pos, 1\n    %off = mul.i64 %p1, %esz\n");
+      Write_Raw_Str (Out_Fp, "    %ds = call @fseek(%fp, %off, 0)\n    jmp wr\nwr:\n");
+      Write_Raw_Str (Out_Fp, "    %dw = call @fwrite(%buf, %esz, 1, %fp)\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
 
-      Write_Raw_Str (Out_Fp, "func @__ada_flt_put_str(%sl_p: ptr, %val: f64) -> void cc \"internal\" {\n.entry:\n");
-      Write_Raw_Str (Out_Fp, "    %tmp = alloca [64 x i8], align 1\n    %i = alloca i64, align 8\n");
+      Write_Raw_Str (Out_Fp, ".proc @__ada_flt_put_str (%sl_p: ptr, %val: f64) : void, cc \"internal\"\nentry:\n");
+      Write_Raw_Str (Out_Fp, "    %tmp = alloca array(64, i8), align 1\n    %i = alloca i64, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p0 = field_ptr @__ada_slice, %sl_p, 0\n    %bp = load.ptr %p0, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p1 = field_ptr @__ada_slice, %sl_p, 1\n    %sf = load.i64 %p1, align 8\n");
       Write_Raw_Str (Out_Fp, "    %p2 = field_ptr @__ada_slice, %sl_p, 2\n    %sl = load.i64 %p2, align 8\n");
-      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf [wrap]\n    %cap = add.i64 %d1, 1 [wrap]\n");
-      Write_Raw_Str (Out_Fp, "    store.i64 0, %i, align 8\n    jmp .sp\n.sp:\n");
-      Write_Raw_Str (Out_Fp, "    %iv = load.i64 %i, align 8\n    %lt = cmp_lt_s.i64 %iv, %cap\n    br %lt, .s1, .fm\n.s1:\n");
+      Write_Raw_Str (Out_Fp, "    %d1 = sub.i64 %sl, %sf\n    %cap = add.i64 %d1, 1\n");
+      Write_Raw_Str (Out_Fp, "    store.i64 0, %i, align 8\n    jmp sp\nsp:\n");
+      Write_Raw_Str (Out_Fp, "    %iv = load.i64 %i, align 8\n    %lt = cmp_lt_s.i64 %iv, %cap\n    br %lt, s1, fm\ns1:\n");
       Write_Raw_Str (Out_Fp, "    %ep = elem_ptr i8, %bp, %iv\n    store.i8 32, %ep, align 1\n");
-      Write_Raw_Str (Out_Fp, "    %nx = add.i64 %iv, 1 [wrap]\n    store.i64 %nx, %i, align 8\n    jmp .sp\n.fm:\n");
+      Write_Raw_Str (Out_Fp, "    %nx = add.i64 %iv, 1\n    store.i64 %nx, %i, align 8\n    jmp sp\nfm:\n");
       Write_Raw_Str (Out_Fp, "    %fmt = addr @__fio_fme\n    %n32 = call @snprintf(%tmp, 64, %fmt, %val)\n");
       Write_Raw_Str (Out_Fp, "    %n64 = sext.i64 %n32\n    %gt = cmp_gt_s.i64 %n64, %cap\n");
-      Write_Raw_Str (Out_Fp, "    %cpn = select.i64 %gt, %cap, %n64\n    %pos = cmp_gt_s.i64 %cpn, 0\n    br %pos, .cp, .dn\n.cp:\n");
-      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%bp, %tmp, %cpn)\n    jmp .dn\n.dn:\n    ret\n}\n\n");
+      Write_Raw_Str (Out_Fp, "    %cpn = select.i64 %gt, %cap, %n64\n    %pos = cmp_gt_s.i64 %cpn, 0\n    br %pos, cp, dn\ncp:\n");
+      Write_Raw_Str (Out_Fp, "    %dm = call @memcpy(%bp, %tmp, %cpn)\n    jmp dn\ndn:\n    ret\n.endproc\n\n");
    end if;
    Write_Buf_Out (Out_Fp, BUF_FUNC);
 

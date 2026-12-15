@@ -1188,9 +1188,7 @@ static bool pic16_emit_globals(PirCodeEmitter *em, const PirModule *mod, const P
 }
 
 static bool pic16_emit_footer(PirCodeEmitter *em, const PirModule *mod, const PirTargetSpec *target) {
-    (void)mod; (void)target;
-    free(em->ctx);
-    em->ctx = NULL;
+    (void)em; (void)mod; (void)target;
     return true;
 }
 

@@ -4,6 +4,7 @@
 with Text_IO;
 with A83_Strings; use A83_Strings;
 with Unchecked_Conversion;
+with DIANATBL;
 with Ada_Sym_Util;
 
 package body Diana_Util is
@@ -2398,5 +2399,72 @@ package body Diana_Util is
    begin
       return Type_Contains_Task_AST_Inst (Raw_T, Depth);
    end Type_Contains_Task_AST;
+
+   procedure Get_Source_Pos
+     (Node  : TREE;
+      Line  : out Natural;
+      Col   : out Natural;
+      Valid : out Boolean)
+   is
+      N_Idx : Integer;
+      N_Sz  : Integer;
+      A_Sub : Integer;
+      SP    : TREE := CONST_VOID;
+      Found : Boolean := False;
+   begin
+      Line := 0;
+      Col := 1;
+      Valid := False;
+      if Is_Void_Tree (Node) or else Node.TPG <= 0 or else Node.TLN = ZERO_BYTE then
+         return;
+      end if;
+      N_Idx := Integer (Node.TTY);
+      if N_Idx < 0 or else N_Idx > DIANATBL.MAX_NODE then
+         return;
+      end if;
+      N_Sz := DIANATBL.N_SPEC (N_Idx).NS_SIZE;
+      A_Sub := DIANATBL.N_SPEC (N_Idx).NS_FIRST_A;
+      for I in 1 .. N_Sz loop
+         if A_Sub >= 1 and then A_Sub <= DIANATBL.MAX_NODE_ATTR then
+            if DIANATBL.A_SPEC (A_Sub).AS_ATNBR = ATTRIBUTE_NAME'Pos (LX_SRCPOS) then
+               SP := DABS (I, Node);
+               Found := True;
+               exit;
+            end if;
+         end if;
+         A_Sub := A_Sub + 1;
+      end loop;
+      if not Found or else SP = CONST_VIRGIN or else SP.TPG >= 0 or else SP.TLN = ZERO_BYTE then
+         return;
+      end if;
+      declare
+         SL : constant TREE := GET_SOURCE_LINE (SP);
+         LN : constant Integer := DI (XD_NUMBER, SL);
+         CN : constant Natural := GET_SOURCE_COL (SP);
+      begin
+         if LN > 0 then
+            Line := Natural (LN);
+            if CN > 0 then
+               Col := CN;
+            else
+               Col := 1;
+            end if;
+            Valid := True;
+         end if;
+      end;
+   end Get_Source_Pos;
+
+   function Get_Source_File_Name (User_Root : TREE) return String is
+      SN : TREE;
+   begin
+      if Is_Void_Tree (User_Root) or else User_Root.TPG <= 0 or else User_Root.TLN = ZERO_BYTE then
+         return "";
+      end if;
+      SN := D (XD_SOURCENAME, User_Root);
+      if Is_Void_Tree (SN) then
+         return "";
+      end if;
+      return PRINTNAME (SN);
+   end Get_Source_File_Name;
 
 end Diana_Util;

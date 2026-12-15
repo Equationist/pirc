@@ -20,6 +20,7 @@ procedure Diana2Pir is
    Lib_Dir       : Unbounded_String := To_Unbounded_String ("ADA__LIB");
    Enable_Checks : Boolean := True;
    Emit_Main     : Boolean := True;
+   Emit_Debug    : Boolean := False;
    Diana_Open    : Boolean := False;
    Failed        : Boolean := False;
 
@@ -60,6 +61,8 @@ begin
             Emit_Main := False;
          elsif Arg = "--main" then
             Emit_Main := True;
+         elsif Arg = "-g" or else Arg = "--debug" then
+            Emit_Debug := True;
          else
             Match_Opt (Arg, "--target", Target_Triple, Matched);
             if not Matched then
@@ -112,6 +115,7 @@ begin
       end if;
 
       declare
+         Src_File : constant String := Diana_Util.Get_Source_File_Name (User_Root);
          CU_Count : Natural := 0;
          SL_Cnt   : SEQ_TYPE := LIST (D (AS_COMPLTN_UNIT_S, Structure));
          Tmp_CU   : TREE;
@@ -145,7 +149,9 @@ begin
                        (Ctx           => CU_Ctx,
                         Target_Triple => To_String (Target_Triple),
                         Enable_Checks => Enable_Checks,
-                        Emit_Main     => False);
+                        Emit_Main     => False,
+                        Emit_Debug    => Emit_Debug,
+                        Source_File   => Src_File);
                      CU_Ctx.Lib_Dir := Lib_Dir;
                      Cg_Stmt.Emit_Compilation (CU_Ctx, Structure, Only_CU => CU_I);
                      Pir_Emit.Write_Module (CU_Ctx.E, To_String (Out_Base) & "__cu" & Pir_Emit.Img (CU_I) & ".pir");
@@ -158,7 +164,9 @@ begin
               (Ctx           => Ctx,
                Target_Triple => To_String (Target_Triple),
                Enable_Checks => Enable_Checks,
-               Emit_Main     => Emit_Main);
+               Emit_Main     => Emit_Main,
+               Emit_Debug    => Emit_Debug,
+               Source_File   => Src_File);
             Ctx.Lib_Dir := Lib_Dir;
 
             Cg_Stmt.Emit_Compilation (Ctx, Structure);

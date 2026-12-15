@@ -198,7 +198,7 @@ for dir in tests/interp_exec tests/hir_exec tests/hir_m4_exec tests/backend_stre
 
         can_run_x64=$HAVE_X64_RUN
         can_run_a64=$HAVE_A64_RUN
-        if grep -q "tls\|__thread\|section \"__DATA\|section \"\.init_array\|weak_extern\|extern.*weak\|invoke \|resume \|landingpad" "$pir"; then
+        if grep -qE '^\.tls|section "__DATA|section "\.init_array|weak extern|invoke |invoke_indirect |resume ' "$pir"; then
             can_run_x64=0
             can_run_a64=0
         fi
@@ -218,7 +218,7 @@ for dir in tests/interp_exec tests/hir_exec tests/hir_m4_exec tests/backend_stre
 
         extra_x64=""
         extra_a64=""
-        if grep -q "invoke\|resume\|landingpad" "$pir"; then
+        if grep -qE 'invoke |invoke_indirect |resume ' "$pir"; then
             extra_x64="$EXC_X64_OBJ"
             extra_a64="$EXC_A64_OBJ"
         fi
@@ -233,18 +233,22 @@ done
 
 # 4. Windows TLS COFF relocation verification (SECREL32 on x86_64, SECREL_HIGH12A/LOW12A on aarch64)
 cat > "$TMPDIR_W/tls_win.pir" << 'EOF'
-target "x86_64-pc-windows-msvc"
-@t_init = tls i32 = 42, align 4
-@t_zero = tls i32 = zeroinit, align 4
-export func @read_tls() -> i32 cc "c" nounwind {
-.entry:
+.target "x86_64-pc-windows-msvc"
+.tls @t_init, i32, align 4
+    .i32 42
+.enddata
+.tls @t_zero, i32, align 4
+    .zero
+.enddata
+.proc export @read_tls () : i32, cc "c", nounwind
+entry:
     %p0 = addr @t_init
     %p1 = addr @t_zero
     %a = load.i32 %p0, align 4
     %b = load.i32 %p1, align 4
-    %s = add.i32 %a, %b [wrap]
+    %s = add.i32 %a, %b
     ret %s
-}
+.endproc
 EOF
 
 PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=x86_64-pc-windows-msvc -O2 -c "$TMPDIR_W/tls_win.pir" -o "$TMPDIR_W/tls_x64.obj"

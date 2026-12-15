@@ -1,28 +1,47 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-type @F32Pair = { f32, f32 }
-type @TwoInts = { i32, i32 }
-type @ArrInts = [3 x i32]
+.type @F32Pair, struct
+    .field f32
+    .field f32
+.endtype
+.type @TwoInts, struct
+    .field i32
+    .field i32
+.endtype
+.type @ArrInts, array, 3, i32
 
-@f32_agg = data @F32Pair = { 1.2345678806304932, -0.10000000149011612 }, align 4
-@lead_z_struct = global @TwoInts = { zeroinit, 42 }, align 4
-@lead_z_arr = global @ArrInts = { zeroinit, 10, 20 }, align 4
-@base = global [4 x i64] = zeroinit, align 8
-@rel_bare = data align 8 { @base + 16, @base - 8 }
+.rodata @f32_agg, @F32Pair, align 4
+    .f32 1.23456788, -0.100000001
+.enddata
+.data @lead_z_struct, @TwoInts, align 4
+    .zero
+    .i32 42
+.enddata
+.data @lead_z_arr, @ArrInts, align 4
+    .zero
+    .i32 10, 20
+.enddata
+.data @base, array(4, i64), align 8
+    .zero
+.enddata
+.rodata @rel_bare, align 8
+    .ptr @base + 16
+    .ptr @base - 8
+.enddata
 
-export func @sym_no_space() -> ptr {
-.entry:
-    %p = addr @base-16
+.proc export @sym_no_space () : ptr
+entry:
+    %p = addr @base - 16
     ret %p
-}
+.endproc
 
-export func @unreach_bp(%cond: i8) -> i32 {
-.entry:
+.proc export @unreach_bp (%cond: i8) : i32
+entry:
     ret 0
-.dead_a(%x: i32):
-    jmp .dead_use
-.dead_b(%x: i32):
+dead_a (%x: i32):
+    jmp dead_use
+dead_b (%x: i32):
     ret %x
-.dead_use:
+dead_use:
     ret %x
-}
+.endproc

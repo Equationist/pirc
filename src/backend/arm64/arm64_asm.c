@@ -1038,6 +1038,8 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     ctx->need_branch_relax = (est_insts * 4u > 524288u);
 
     PirDwarfLocState loc_st = { 0u, false };
+    bool cfi_fp_emitted = false;
+    bool emit_cfi = (!mf->omit_fp && pir_asm_obj_format(target) != PIR_OBJ_COFF);
     for (uint32_t b = 0u; b < nblks; ++b) {
         if (blk_skip[b]) continue;
         const MBlock *blk = &mf->blocks.data[b];
@@ -1080,6 +1082,15 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             }
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
             emit_inst(ctx, mf, ins);
+            if (b == 0u && emit_cfi && !cfi_fp_emitted &&
+                ins->op == MI_A64_MOV_SP && ins->aux_id == 0u &&
+                ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
+                ins->ops[0].u.preg == A64_FP_REG) {
+                fputs("\t.cfi_def_cfa x29, 16\n", out);
+                fputs("\t.cfi_offset x30, -8\n", out);
+                fputs("\t.cfi_offset x29, -16\n", out);
+                cfi_fp_emitted = true;
+            }
         }
     }
 

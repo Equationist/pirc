@@ -45,7 +45,7 @@ package body Cg_Expr_Alloc is
          declare
             TR : constant String := Next_Reg (Ctx.E, "tbuf");
          begin
-            Emit_Entry_Alloca (Ctx.E, TR & " = alloca [" & Img (Static_Bytes) & " x i8], align " & Img (Al));
+            Emit_Entry_Alloca (Ctx.E, TR & " = alloca array(" & Img (Static_Bytes) & ", i8), align " & Img (Al));
             Buf_Ptr := To_Unbounded_String (TR);
          end;
       end if;
@@ -147,9 +147,9 @@ package body Cg_Expr_Alloc is
          UP   : constant String := Next_Reg (Ctx.E, "pup");
       begin
          if PI.Is_Lib_Pool then
-            Add_Global_Decl (Ctx.E, PSym, "extern " & PSym & " = global i64, align 8");
+            Add_Global_Decl (Ctx.E, PSym, Format_Extern_Data (PSym, "i64", 8));
          else
-            Add_Global_Decl (Ctx.E, PSym, PSym & " = global i64 = 0, align 8");
+            Add_Global_Decl (Ctx.E, PSym, Format_Data_Item ("", PSym, "i64", ".i64 0", 8));
          end if;
          Emit_Inst (Ctx.E, UP & " = addr " & PSym);
          return UP;
@@ -171,7 +171,7 @@ package body Cg_Expr_Alloc is
             SGA  : constant String := Next_Reg (Ctx.E, "sspa");
             SGV  : constant String := Next_Reg (Ctx.E, "sspv");
          begin
-            Add_Global_Decl (Ctx.E, SSym, "extern " & SSym & " = global i64, align 8");
+            Add_Global_Decl (Ctx.E, SSym, Format_Extern_Data (SSym, "i64", 8));
             Emit_Inst (Ctx.E, SGA & " = addr " & SSym);
             Emit_Inst (Ctx.E, SGV & " = load.i64 " & SGA & ", align 8");
             return SGV;
@@ -277,9 +277,9 @@ package body Cg_Expr_Alloc is
                   MV      : constant String := Next_Reg (Ctx.E, "amxv");
                begin
                   if Is_Disp then
-                     Add_Global_Decl (Ctx.E, MSym, "extern " & MSym & " = global i8, align 1");
+                     Add_Global_Decl (Ctx.E, MSym, Format_Extern_Data (MSym, "i8", 1));
                   else
-                     Add_Global_Decl (Ctx.E, MSym, "extern " & MSym & " = global ptr, align 8");
+                     Add_Global_Decl (Ctx.E, MSym, Format_Extern_Data (MSym, "ptr", 8));
                   end if;
                   MA := To_Unbounded_String (Emit_Sym_Addr (Ctx, MSym, Is_Disp, "amxs"));
                   Emit_Inst (Ctx.E, MV & " = load.ptr " & To_String (MA) & ", align 8");

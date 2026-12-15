@@ -1,23 +1,17 @@
-target "thumbv6m-none-eabi"
+.target "thumbv6m-none-eabi"
 
-// Audit C4 Thumb-1 regression test:
-// est_branch_dist in thumb1_asm.c must account for already-flushed .ltorg pools on
-// backward branches. Here, entry accumulates ~64 distinct 32-bit constants (lit_est_bytes
-// just under 420), then enters a compact loop where a few more constants trigger
-// maybe_flush_ltorg mid-loop (~260B pool), pushing the backward b<cc> past -256B!
-
-func @ltorg_flushed_in_loop(%x: i32, %n: i32) -> i32 noinline nounwind {
-.entry:
-    %a0  = xor.i32 %x, 305419896
-    %a1  = add.i32 %a0, 305419897
-    %a2  = xor.i32 %a1, 305419898
-    %a3  = add.i32 %a2, 305419899
-    %a4  = xor.i32 %a3, 305419900
-    %a5  = add.i32 %a4, 305419901
-    %a6  = xor.i32 %a5, 305419902
-    %a7  = add.i32 %a6, 305419903
-    %a8  = xor.i32 %a7, 305419904
-    %a9  = add.i32 %a8, 305419905
+.proc @ltorg_flushed_in_loop (%x: i32, %n: i32) : i32, nounwind, noinline
+entry:
+    %a0 = xor.i32 %x, 305419896
+    %a1 = add.i32 %a0, 305419897
+    %a2 = xor.i32 %a1, 305419898
+    %a3 = add.i32 %a2, 305419899
+    %a4 = xor.i32 %a3, 305419900
+    %a5 = add.i32 %a4, 305419901
+    %a6 = xor.i32 %a5, 305419902
+    %a7 = add.i32 %a6, 305419903
+    %a8 = xor.i32 %a7, 305419904
+    %a9 = add.i32 %a8, 305419905
     %a10 = xor.i32 %a9, 305419906
     %a11 = add.i32 %a10, 305419907
     %a12 = xor.i32 %a11, 305419908
@@ -58,9 +52,8 @@ func @ltorg_flushed_in_loop(%x: i32, %n: i32) -> i32 noinline nounwind {
     %a47 = add.i32 %a46, 305419943
     %a48 = xor.i32 %a47, 305419944
     %a49 = add.i32 %a48, 305419945
-    jmp .loop(%a49, %n)
-
-.loop(%acc: i32, %cnt: i32):
+    jmp loop(%a49, %n)
+loop (%acc: i32, %cnt: i32):
     %b0 = xor.i32 %acc, 305419956
     %b1 = add.i32 %b0, 305419957
     %b2 = xor.i32 %b1, 305419958
@@ -73,15 +66,13 @@ func @ltorg_flushed_in_loop(%x: i32, %n: i32) -> i32 noinline nounwind {
     %b9 = add.i32 %b8, 305419965
     %ncnt = sub.i32 %cnt, 1
     %more = cmp_ne.i32 %ncnt, 0
-    br %more, .loop(%b9, %ncnt), .done
-
-.done:
+    br %more, loop(%b9, %ncnt), done
+done:
     ret %b9
-}
+.endproc
 
-// Secondary: Peephole 3 rsb #1 guard on Thumb-1 as well.
-func @rsb_one_check(%s: i32) -> i32 noinline nounwind {
-.e:
+.proc @rsb_one_check (%s: i32) : i32, nounwind, noinline
+e:
     %r = and.i32 %s, 65535
     %s2 = sub.i32 1, %r
     %t = sub.i32 %s2, 1
@@ -90,23 +81,20 @@ func @rsb_one_check(%s: i32) -> i32 noinline nounwind {
     %lo = and.i32 %s2, 65535
     %res = or.i32 %hi, %lo
     ret %res
-}
+.endproc
 
-export func @main() -> i32 {
-.e:
+.proc export @main () : i32
+e:
     %r1 = call @ltorg_flushed_in_loop(42: i32, 3: i32)
     %r2 = call @ltorg_flushed_in_loop(42: i32, 3: i32)
     %ok1 = cmp_eq.i32 %r1, %r2
-    br %ok1, .t2, .fail(1)
-
-.t2:
+    br %ok1, t2, fail(1)
+t2:
     %rp = call @rsb_one_check(5: i32)
     %ok2 = cmp_eq.i32 %rp, -262148
-    br %ok2, .ok, .fail(2)
-
-.ok:
+    br %ok2, ok, fail(2)
+ok:
     ret 0
-
-.fail(%code: i32):
+fail (%code: i32):
     ret %code
-}
+.endproc

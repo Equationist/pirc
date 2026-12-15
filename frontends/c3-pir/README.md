@@ -10,7 +10,7 @@ Mirroring `frontends/zig-pir` and `frontends/blaise-pir`, **no upstream `c3c` fi
 2. The pure-C11 frontend sources are compiled with `-DLLVM_AVAILABLE=0 -DTB_AVAILABLE=0` (zero LLVM or C++ dependencies) and archived into `build/libc3_frontend.a`, omitting only `src/main.c`, `src/compiler/llvm_codegen*.c`, and `src/compiler/c_codegen*.c`.
 3. `src/main.c` drives `c3c`'s unmodified frontend pipeline (`parse_arguments` → `compiler_init` → `compile_target`), passing the upstream C3 standard library (`build/upstream/c3c/lib`) automatically unless `--no-stdlib` is specified.
 4. `src/pir_module.c` implements `c3c`'s `BACKEND_C` entry hooks (`c_gen` / `c_codegen`) to lower semantically analyzed `Module*` trees, static data blobs + relocations, runtime type metadata (`typeid`), fault descriptors, dynamic interface dispatchers/resolvers, and `@init`/`@finalizer` hooks into portable PIR v1.0.0 HIR text.
-5. `src/pir_types.c`, `src/pir_stmt.c`, `src/pir_expr.c`, `src/pir_builtins.c`, and `src/pir_writer.c` translate C3 types, C-ABI `layout`/`byval`/`retbuf` signatures, statements, expressions, `$$builtin` intrinsics, and `file`/`loc` debug locations into verified PIR v1.0.0 HIR, then invoke `pirc` (and the system linker when producing executables).
+5. `src/pir_types.c`, `src/pir_stmt.c`, `src/pir_expr.c`, `src/pir_builtins.c`, and `src/pir_writer.c` translate C3 types, C-ABI `layout`/`byval`/`retbuf` signatures, statements, expressions, `$$builtin` intrinsics, and `.file`/`.loc` debug locations into verified PIR v1.0.0 HIR, then invoke `pirc` (and the system linker when producing executables).
 
 To track a newer upstream `c3c` release, set `C3C_SRC=/path/to/c3c` (or bump `C3C_VERSION` in `Makefile`) and rebuild; only the bridge files in `frontends/c3-pir/` live in this repository.
 
@@ -54,7 +54,7 @@ make test-c3
 - `--strip-unused` / `--no-strip-unused` — Control unused declaration stripping
 - `--safe=yes|no` — Toggle C3 runtime safety checks
 - `-D <name>[=<val>]` — Define compile-time feature flag
-- `-g | --debug` — Emit PIR `file`/`loc` debug locations
+- `-g | --debug` — Emit PIR `.file`/`.loc` debug locations
 - `--pirc=<path>` — Override `pirc` binary path (or set `$PIRC`)
 - `-o <path>` — Output file path
 - `-l<lib>` — Extra link library
@@ -64,8 +64,8 @@ make test-c3
 - `Makefile` — Clones unmodified upstream `c3c` (or uses `C3C_SRC`), builds `build/libc3_frontend.a`, and links `bin/c3-pir` (plus `release-c3c` target for differential testing)
 - `src/pir_internal.h` — Shared bridge state, `PirBuf`, `PirVal`, `PirFunc`, `PirContext`, and configuration declarations
 - `src/main.c` — CLI driver invoking unmodified upstream `c3c` frontend → PIR codegen → `pirc` / linker
-- `src/pir_writer.c` — Dynamic output buffer, PIR symbol/string quoting, lossless IEEE 754 float literals, `file`/`loc` debug info, and target triple mapping
-- `src/pir_types.c` — C3 type lowering, PIR `layout` / `union` / array definitions, C-ABI signatures (`byval`/`retbuf`/`signext`/`zeroext`/`...`), `typeid` metadata, and fault string emission
+- `src/pir_writer.c` — Dynamic output buffer, PIR symbol/string quoting, lossless IEEE 754 float literals, `.file`/`.loc` debug info, and target triple mapping
+- `src/pir_types.c` — C3 type lowering, PIR `.type` (`layout` / `union` / `array`) definitions, C-ABI signatures (`byval`/`retbuf`/`signext`/`zeroext`/`...`), `typeid` metadata, and fault string emission
 - `src/pir_module.c` — `c_gen`/`c_codegen` hooks, byte-exact static data + relocation serializer, enum associated-value tables, dynamic interface dispatchers/resolvers, and runtime `@init`/`@finalizer` hooks
 - `src/pir_stmt.c` — Function definitions, entry-block allocas, control-flow statements (`if`, `for`, `foreach`/`foreach_r`, `switch`/`nextcase`, `defer`, `assert`), and inline `asm` rejection
 - `src/pir_expr.c` — Expressions, lvalues, bitstruct packing/unpacking (with endianness), anonymous nested aggregates, slices, generics/macros, optionals/faults (`~`/`!`/`!!`/`try`/`catch`/`??`), and direct/indirect/dynamic/variadic calls

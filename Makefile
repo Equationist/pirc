@@ -139,7 +139,7 @@ test-verifier-neg: $(BIN_SAN)
 		mode="--verify-hir"; \
 		caps=""; \
 		if grep -q "MODE: LIR" "$$f"; then mode="--verify-lir"; fi; \
-		cap_val=$$(sed -n 's|^// CAPS: ||p' "$$f" | head -n 1); \
+		cap_val=$$(sed -n 's|^; CAPS: ||p' "$$f" | head -n 1); \
 		if [ -n "$$cap_val" ]; then caps="--caps=$$cap_val"; fi; \
 		echo "  NEG ($$mode $$caps) $$f"; \
 		err=$$(./$(BIN_SAN) $$mode $$caps "$$f" 2>&1 >/dev/null); \
@@ -248,7 +248,10 @@ test-i8051: $(BIN_SAN)
 test-wasm32: $(BIN_SAN)
 	sh tests/run_wasm32_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
+test-debug: $(BIN_SAN)
+	sh tests/run_debug_tests.sh ./$(BIN_SAN)
+
+test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
 	./$(TEST_M0_SAN)
 	./$(TEST_M1_SAN)
 	./$(BIN_SAN) --version
@@ -266,7 +269,7 @@ test: $(BIN) test-m0 test-m1
 		mode="--verify-hir"; \
 		caps=""; \
 		if grep -q "MODE: LIR" "$$f"; then mode="--verify-lir"; fi; \
-		cap_val=$$(sed -n 's|^// CAPS: ||p' "$$f" | head -n 1); \
+		cap_val=$$(sed -n 's|^; CAPS: ||p' "$$f" | head -n 1); \
 		if [ -n "$$cap_val" ]; then caps="--caps=$$cap_val"; fi; \
 		if ./$(BIN) $$mode $$caps "$$f" >/dev/null 2>&1; then \
 			echo "FAIL: expected verification failure on $$f"; exit 1; \

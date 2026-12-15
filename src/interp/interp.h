@@ -107,6 +107,6 @@ void     pir_val_set_u64(PirVal *v, PirType ty, uint64_t x);
 /* Runtime libc / compiler-rt shims */
 bool pir_interp_try_shim(PirInterp *it, const char *name,
                          const PirVal *args, uint32_t arg_count,
-                         PirType ret_ty, PirVal *out_ret);
+                         PirType ret_ty, PirVal *out_rets, uint32_t out_ret_cap);
 
 #endif /* PIR_INTERP_INTERP_H */

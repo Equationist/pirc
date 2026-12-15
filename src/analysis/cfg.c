@@ -76,7 +76,7 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
             case PIR_OP_UNREACHABLE:
             case PIR_OP_RESUME:
                 break;
-            case PIR_OP_CONST: case PIR_OP_ADDR:
+            case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
             case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
             case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
             case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
@@ -105,6 +105,7 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
             case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
             case PIR_OP_SELECT:
             case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+            case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
             case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
             case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
             case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
@@ -119,7 +120,7 @@ void pir_cfg_build(PirCfg *cfg, const PirFunction *fn) {
             case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
             case PIR_OP_VA_COPY: case PIR_OP_VA_END:
             case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
-            case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+            case PIR_OP_TRAP_IF:
             case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
                 break;
         }

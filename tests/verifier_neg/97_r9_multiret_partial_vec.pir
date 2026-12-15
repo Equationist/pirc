@@ -1,5 +1,8 @@
-target "aarch64-apple-darwin"
-export func @foo(%out: ptr) -> void cc "c" multi_ret(v4f32, v4f32, size 24, align 16) {
-.entry:
-    ret
-}
+; MODE: LIR
+; Reject cc "c" multi-value return with vector exceeding target max_simd_bits.
+.target "aarch64-apple-darwin"
+
+.proc export @foo () : (v8f32, v8f32), cc "c"
+entry:
+    ret undef.v8f32, undef.v8f32
+.endproc

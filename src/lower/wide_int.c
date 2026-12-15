@@ -407,53 +407,41 @@ static void expand_branch_target(PirModule *mod, const WideIntSpec *spec,
     PIR_VEC_FREE(&nargs);
 }
 
-static void expand_cabi_ret_i32(PirCabiRetInfo *cr) {
-    if (cr->kind != PIR_CABI_RET_MULTI_REG) return;
-    bool has_i32 = false;
-    for (uint32_t k = 0u; k < cr->reg_count; ++k) {
-        if (cr->regs[k].kind == PIR_TYPE_SCALAR && cr->regs[k].u.scalar == PIR_SCALAR_I32) {
-            has_i32 = true;
-            break;
+#define WIDE_MAX_RET_SLOTS 16u
+
+typedef struct {
+    uint32_t ret_count;
+    PirType  ret_types[WIDE_MAX_RET_SLOTS];
+    bool     has_wide;
+    bool     uses_multiret;
+    uint32_t orig_params;
+} WideRetSnapshot;
+
+static bool wide_ret_uses_multiret(const PirTargetSpec *target,
+                                   const WideIntSpec *spec,
+                                   PirCallingConv cc) {
+    if (cc != PIR_CC_C) return false;
+    if (spec->kind == WIDE_KIND_I128 &&
+        pir_abi_ret_uses_hidden_sret(target, pir_type_scalar(PIR_SCALAR_I128))) {
+        return false;
+    }
+    return true;
+}
+
+static bool ret_list_has_wide(const WideIntSpec *spec, PirType ret_type,
+                              const PirType *ret_types, uint32_t ret_count) {
+    uint32_t rc = pir_ret_list_count(ret_type, ret_count);
+    for (uint32_t r = 0u; r < rc; ++r) {
+        if (is_wide(spec, pir_ret_list_type(ret_type, ret_types, ret_count, r))) {
+            return true;
         }
     }
-    if (!has_i32) return;
-    PirType t16 = pir_type_scalar(PIR_SCALAR_I16);
-    PirType nregs[4];
-    uint32_t nn = 0u;
-    for (uint32_t k = 0u; k < cr->reg_count && nn < 4u; ++k) {
-        if (cr->regs[k].kind == PIR_TYPE_SCALAR && cr->regs[k].u.scalar == PIR_SCALAR_I32) {
-            if (nn + 2u <= 4u) {
-                nregs[nn++] = t16;
-                nregs[nn++] = t16;
-            }
-        } else {
-            nregs[nn++] = cr->regs[k];
-        }
-    }
-    cr->reg_count = nn;
-    for (uint32_t k = 0u; k < nn; ++k) cr->regs[k] = nregs[k];
-    if (cr->agg_align > 2u) cr->agg_align = 2u;
+    return false;
 }
 
 /* =========================================================================
  * Unified Function / Signature Parameter & Return Splitter
  * ========================================================================= */
-
-static void apply_cabi_ret_split(const PirTargetSpec *target, const WideIntSpec *spec,
-                                 PirCabiRetInfo *cr) {
-    PirType thalf = pir_type_scalar(spec->half_sc);
-    if (spec->kind == WIDE_KIND_I128 &&
-        pir_abi_ret_uses_hidden_sret(target, pir_type_scalar(PIR_SCALAR_I128))) {
-        pir_abi_set_hidden_sret_cabi(target, spec->wide_bytes, pir_i128_align(target), cr);
-        return;
-    }
-    cr->kind      = PIR_CABI_RET_MULTI_REG;
-    cr->reg_count = 2u;
-    cr->regs[0]   = thalf;
-    cr->regs[1]   = thalf;
-    cr->agg_size  = spec->wide_bytes;
-    cr->agg_align = spec->half_bytes;
-}
 
 static void apply_split_param_abi(const PirTargetSpec *target, const WideIntSpec *spec,
                                   bool is_c, uint32_t *in_group_rem, uint8_t orig_gw,
@@ -488,12 +476,12 @@ static PirValueId split_wide_signature(PirModule *mod, const PirTargetSpec *targ
                                        const WidePair *map, PirCallingConv cc,
                                        uint32_t *attrs_io, PirParamDecl **params_io,
                                        uint32_t *count_io, PirType *ret_ty_io,
+                                       PirType **ret_types_io, uint32_t *ret_count_io,
                                        PirCabiRetInfo *cabi_ret_io) {
-    if (spec->kind == WIDE_KIND_I32) expand_cabi_ret_i32(cabi_ret_io);
     PirParamDecl *old_p = *params_io;
     uint32_t      old_n = *count_io;
-    bool ret_is_wide = is_wide(spec, *ret_ty_io);
-    bool has_any     = ret_is_wide;
+    bool ret_has_wide   = ret_list_has_wide(spec, *ret_ty_io, *ret_types_io, *ret_count_io);
+    bool has_any        = ret_has_wide;
     for (uint32_t i = 0u; i < old_n && !has_any; ++i) {
         if (is_wide(spec, old_p[i].type)) has_any = true;
     }
@@ -508,22 +496,45 @@ static PirValueId split_wide_signature(PirModule *mod, const PirTargetSpec *targ
     PIR_VEC(PirParamDecl) np = {0};
     PirValueId ret_out_val = PIR_INVALID_ID;
 
-    if (ret_is_wide) {
-        PirParamDecl op;
-        memset(&op, 0, sizeof(op));
-        op.type = tptr; op.abi_type = tvoid; op.val_id = PIR_INVALID_ID;
-        if (fn) {
-            ret_out_val = pir_fn_new_val(mod, fn, spec->out_pfx, tptr, PIR_INVALID_ID, PIR_INVALID_ID, 0u);
-            op.name   = fn->values.data[ret_out_val].name;
-            op.val_id = ret_out_val;
+    if (ret_has_wide) {
+        if (wide_ret_uses_multiret(target, spec, cc)) {
+            uint32_t orig_rc = pir_ret_list_count(*ret_ty_io, *ret_count_io);
+            PirType new_rets[WIDE_MAX_RET_SLOTS];
+            uint32_t new_rc = 0u;
+            for (uint32_t r = 0u; r < orig_rc; ++r) {
+                PirType rt = pir_ret_list_type(*ret_ty_io, *ret_types_io, *ret_count_io, r);
+                if (is_wide(spec, rt)) {
+                    if (new_rc + 2u <= WIDE_MAX_RET_SLOTS) {
+                        new_rets[new_rc++] = thalf;
+                        new_rets[new_rc++] = thalf;
+                    }
+                } else if (new_rc < WIDE_MAX_RET_SLOTS) {
+                    new_rets[new_rc++] = rt;
+                }
+            }
+            pir_set_ret_types(mod, ret_ty_io, ret_types_io, ret_count_io, new_rets, new_rc);
+            if (spec->kind == WIDE_KIND_I32) {
+                *attrs_io &= ~(uint32_t)(PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT);
+            }
+        } else {
+            PirParamDecl op;
+            memset(&op, 0, sizeof(op));
+            op.type = tptr; op.abi_type = tvoid; op.val_id = PIR_INVALID_ID;
+            if (fn) {
+                ret_out_val = pir_fn_new_val(mod, fn, spec->out_pfx, tptr, PIR_INVALID_ID, PIR_INVALID_ID, 0u);
+                op.name   = fn->values.data[ret_out_val].name;
+                op.val_id = ret_out_val;
+            }
+            PIR_VEC_PUSH(&np, op);
+            pir_set_ret_types(mod, ret_ty_io, ret_types_io, ret_count_io, NULL, 0u);
+            uint32_t clear_ret = (spec->kind == WIDE_KIND_I32)
+                                 ? (uint32_t)(PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT | PIR_FATTR_READONLY)
+                                 : (uint32_t)PIR_FATTR_READONLY;
+            *attrs_io &= ~clear_ret;
+            if (is_c) {
+                pir_abi_set_hidden_sret_cabi(target, spec->wide_bytes, pir_i128_align(target), cabi_ret_io);
+            }
         }
-        PIR_VEC_PUSH(&np, op);
-        *ret_ty_io = tvoid;
-        uint32_t clear_ret = (spec->kind == WIDE_KIND_I32)
-                             ? (uint32_t)(PIR_FATTR_RET_SIGNEXT | PIR_FATTR_RET_ZEROEXT | PIR_FATTR_READONLY)
-                             : (uint32_t)PIR_FATTR_READONLY;
-        *attrs_io &= ~clear_ret;
-        if (is_c) apply_cabi_ret_split(target, spec, cabi_ret_io);
     }
 
     uint32_t in_group_rem = 0u;
@@ -562,9 +573,13 @@ static PirValueId split_wide_signature(PirModule *mod, const PirTargetSpec *targ
             if (np.data[k].val_id != PIR_INVALID_ID) fn->values.data[np.data[k].val_id].param_index = k;
         }
     }
-    *count_io  = np.len;
-    *params_io = PIR_ARENA_NEW_ARRAY(&mod->arena, PirParamDecl, np.len);
-    memcpy(*params_io, np.data, np.len * sizeof(PirParamDecl));
+    *count_io = np.len;
+    if (np.len > 0u) {
+        *params_io = PIR_ARENA_NEW_ARRAY(&mod->arena, PirParamDecl, np.len);
+        memcpy(*params_io, np.data, np.len * sizeof(PirParamDecl));
+    } else {
+        *params_io = NULL;
+    }
     PIR_VEC_FREE(&np);
     return ret_out_val;
 }
@@ -602,13 +617,13 @@ static void emit_wide_addsub_pair(WideCtx *ctx, bool is_add,
     PirType th = ctx->thalf;
     PirType t8 = ctx->t8;
     PirOpcode op = is_add ? PIR_OP_ADD : PIR_OP_SUB;
-    PirValueId lo = w_bin(ctx, op, th, PIR_FLAG_WRAP, alo, blo, rlo_preset);
+    PirValueId lo = w_bin(ctx, op, th, 0u, alo, blo, rlo_preset);
     PirValueId c0 = is_add
         ? w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(lo, th), alo, PIR_INVALID_ID)
         : w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, alo, blo, PIR_INVALID_ID);
     PirValueId c_ext = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(c0, t8), PIR_INVALID_ID);
-    PirValueId h0    = w_bin(ctx, op, th, PIR_FLAG_WRAP, ahi, bhi, PIR_INVALID_ID);
-    PirValueId hi    = w_bin(ctx, op, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(c_ext, th), rhi_preset);
+    PirValueId h0    = w_bin(ctx, op, th, 0u, ahi, bhi, PIR_INVALID_ID);
+    PirValueId hi    = w_bin(ctx, op, th, 0u, pir_op_val(h0, th), pir_op_val(c_ext, th), rhi_preset);
     if (out_lo) *out_lo = lo;
     if (out_hi) *out_hi = hi;
     if (out_ovf_u) {
@@ -739,24 +754,24 @@ static void emit_mul_half_wide_u(WideCtx *ctx, PirOperand a, PirOperand b,
         if ((bv & (bv - 1u)) == 0u) {
             uint32_t sh = 0u;
             while ((bv >> sh) > 1u) sh++;
-            *out_lo = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK,
+            *out_lo = w_bin(ctx, PIR_OP_SHL, th, 0u,
                             a, pir_op_imm_i(sh, false, th), rlo_preset);
-            *out_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK,
+            *out_hi = w_bin(ctx, PIR_OP_SHR, th, 0u,
                             a, pir_op_imm_i(ctx->spec->half_bits - sh, false, th), PIR_INVALID_ID);
             return;
         }
         if (bv <= qmask) {
             /* Half x Quarter multiply: only two quarter-width products (b1 == 0). */
             PirValueId a0     = w_bin(ctx, PIR_OP_AND, th, 0u, a, mq, PIR_INVALID_ID);
-            PirValueId a1     = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, a, sq, PIR_INVALID_ID);
+            PirValueId a1     = w_bin(ctx, PIR_OP_SHR, th, 0u, a, sq, PIR_INVALID_ID);
             PirValueId p00    = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a0, th), b, PIR_INVALID_ID);
             PirValueId p10    = w_bin(ctx, PIR_OP_MUL, th, 0u, pir_op_val(a1, th), b, PIR_INVALID_ID);
-            PirValueId p00_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(p00, th), sq, PIR_INVALID_ID);
+            PirValueId p00_hi = w_bin(ctx, PIR_OP_SHR, th, 0u, pir_op_val(p00, th), sq, PIR_INVALID_ID);
             PirValueId mid    = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(p10, th), pir_op_val(p00_hi, th), PIR_INVALID_ID);
             PirValueId p00_lo = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(p00, th), mq, PIR_INVALID_ID);
-            PirValueId mid_sh = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK, pir_op_val(mid, th), sq, PIR_INVALID_ID);
+            PirValueId mid_sh = w_bin(ctx, PIR_OP_SHL, th, 0u, pir_op_val(mid, th), sq, PIR_INVALID_ID);
             *out_lo = w_bin(ctx, PIR_OP_OR,  th, 0u, pir_op_val(p00_lo, th), pir_op_val(mid_sh, th), rlo_preset);
-            *out_hi = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, pir_op_val(mid, th), sq, PIR_INVALID_ID);
+            *out_hi = w_bin(ctx, PIR_OP_SHR, th, 0u, pir_op_val(mid, th), sq, PIR_INVALID_ID);
             return;
         }
     }
@@ -786,10 +801,10 @@ static PirValueId emit_mul_ovf_u(WideCtx *ctx, PirOperand alo, PirOperand ahi,
         (void)emit_carry_op(ctx, PIR_OP_ADD_CARRY, pir_op_val(mt0, th), pir_op_val(m2l, th),
                             pir_op_imm_i(0u, false, t8), rhi, PIR_INVALID_ID, &c2);
     } else {
-        PirValueId mt0 = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP,
+        PirValueId mt0 = w_bin(ctx, PIR_OP_ADD, th, 0u,
                                pir_op_val(m0h, th), pir_op_val(m1l, th), PIR_INVALID_ID);
         c1 = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(mt0, th), pir_op_val(m0h, th), PIR_INVALID_ID);
-        PirValueId mhi = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP,
+        PirValueId mhi = w_bin(ctx, PIR_OP_ADD, th, 0u,
                                pir_op_val(mt0, th), pir_op_val(m2l, th), rhi);
         c2 = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(mhi, th), pir_op_val(mt0, th), PIR_INVALID_ID);
     }
@@ -903,32 +918,32 @@ static void emit_mul_wide_op(WideCtx *ctx, const PirInst *copy,
             emit_mul_half_wide_u(ctx, alo, blo, rlo, &m0l, &m0h);
             PirValueId c1 = w_bin(ctx, PIR_OP_AND, th, 0u, ahi, blo, PIR_INVALID_ID);
             PirValueId c2 = w_bin(ctx, PIR_OP_AND, th, 0u, bhi, alo, PIR_INVALID_ID);
-            PirValueId h1 = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(m0h, th), pir_op_val(c1, th), PIR_INVALID_ID);
-            w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_val(h1, th), pir_op_val(c2, th), rhi);
+            PirValueId h1 = w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_val(m0h, th), pir_op_val(c1, th), PIR_INVALID_ID);
+            w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_val(h1, th), pir_op_val(c2, th), rhi);
             return;
         }
     }
 
     PirValueId m0l = PIR_INVALID_ID, m0h = PIR_INVALID_ID;
     emit_mul_half_wide_u(ctx, alo, blo, rlo, &m0l, &m0h);
-    PirValueId t1 = w_bin(ctx, PIR_OP_MUL, th, PIR_FLAG_WRAP, alo, bhi, PIR_INVALID_ID);
-    PirValueId t2 = w_bin(ctx, PIR_OP_MUL, th, PIR_FLAG_WRAP, ahi, blo, PIR_INVALID_ID);
-    PirValueId h0 = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, pir_op_val(m0h, th), pir_op_val(t1, th), PIR_INVALID_ID);
-    w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, pir_op_val(h0, th), pir_op_val(t2, th), rhi);
+    PirValueId t1 = w_bin(ctx, PIR_OP_MUL, th, 0u, alo, bhi, PIR_INVALID_ID);
+    PirValueId t2 = w_bin(ctx, PIR_OP_MUL, th, 0u, ahi, blo, PIR_INVALID_ID);
+    PirValueId h0 = w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(m0h, th), pir_op_val(t1, th), PIR_INVALID_ID);
+    w_bin(ctx, PIR_OP_ADD, th, 0u, pir_op_val(h0, th), pir_op_val(t2, th), rhi);
 }
 
 static PirValueId add_half_with_carry(WideCtx *ctx, PirOperand a, PirOperand b,
                                       PirValueId *acc_carry, PirValueId preset) {
     PirType th = ctx->thalf;
     PirType t8 = ctx->t8;
-    PirValueId s = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP, a, b, preset);
+    PirValueId s = w_bin(ctx, PIR_OP_ADD, th, 0u, a, b, preset);
     if (acc_carry) {
         PirValueId c  = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(s, th), a, PIR_INVALID_ID);
         PirValueId ch = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(c, t8), PIR_INVALID_ID);
         if (*acc_carry == PIR_INVALID_ID) {
             *acc_carry = ch;
         } else {
-            *acc_carry = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP,
+            *acc_carry = w_bin(ctx, PIR_OP_ADD, th, 0u,
                                pir_op_val(*acc_carry, th), pir_op_val(ch, th), PIR_INVALID_ID);
         }
     }
@@ -968,7 +983,7 @@ static void emit_mul_wide_split(WideCtx *ctx, const PirInst *copy,
     PirValueId u_r1lo = add_half_with_carry(ctx, pir_op_val(w2b, th), pir_op_val(c_w2, th), &c_w3,
                                             is_s ? PIR_INVALID_ID : r1lo);
     /* Word 3 = p11h + c_w3 */
-    PirValueId u_r1hi = w_bin(ctx, PIR_OP_ADD, th, PIR_FLAG_WRAP,
+    PirValueId u_r1hi = w_bin(ctx, PIR_OP_ADD, th, 0u,
                               pir_op_val(p11h, th), pir_op_val(c_w3, th),
                               is_s ? PIR_INVALID_ID : r1hi);
     if (is_s) {
@@ -1011,12 +1026,12 @@ static void emit_shift_wide(WideCtx *ctx, const PirInst *copy,
     PirValueId sh   = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(sw, th), pir_op_imm_i(hb - 1u, false, th), PIR_INVALID_ID);
     PirValueId is_z = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, pir_op_val(sw, th), pir_op_imm_i(0u, false, th), PIR_INVALID_ID);
     PirValueId ge_h = w_bin(ctx, PIR_OP_CMP_GE_U, th, 0u, pir_op_val(sw, th), pir_op_imm_i(hb, false, th), PIR_INVALID_ID);
-    PirValueId inv  = w_bin(ctx, PIR_OP_SUB, th, PIR_FLAG_WRAP, pir_op_imm_i(hb, false, th), pir_op_val(sh, th), PIR_INVALID_ID);
+    PirValueId inv  = w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_imm_i(hb, false, th), pir_op_val(sh, th), PIR_INVALID_ID);
 
     if (copy->op == PIR_OP_SHL) {
-        PirValueId lo_s    = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK, alo, pir_op_val(sh, th), PIR_INVALID_ID);
-        PirValueId hi_s    = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK, ahi, pir_op_val(sh, th), PIR_INVALID_ID);
-        PirValueId cy      = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, alo, pir_op_val(inv, th), PIR_INVALID_ID);
+        PirValueId lo_s    = w_bin(ctx, PIR_OP_SHL, th, 0u, alo, pir_op_val(sh, th), PIR_INVALID_ID);
+        PirValueId hi_s    = w_bin(ctx, PIR_OP_SHL, th, 0u, ahi, pir_op_val(sh, th), PIR_INVALID_ID);
+        PirValueId cy      = w_bin(ctx, PIR_OP_SHR, th, 0u, alo, pir_op_val(inv, th), PIR_INVALID_ID);
         PirValueId hi_lt   = w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(hi_s, th), pir_op_val(cy, th), PIR_INVALID_ID);
         PirValueId hi_lt_z = w_sel(ctx, th, pir_op_val(is_z, t8), ahi, pir_op_val(hi_lt, th), PIR_INVALID_ID);
         w_sel(ctx, th, pir_op_val(ge_h, t8), pir_op_imm_i(0u, false, th), pir_op_val(lo_s, th), rlo);
@@ -1024,14 +1039,14 @@ static void emit_shift_wide(WideCtx *ctx, const PirInst *copy,
     } else {
         bool is_ar = (copy->op == PIR_OP_SAR);
         PirOpcode rsh = is_ar ? PIR_OP_SAR : PIR_OP_SHR;
-        PirValueId hi_s    = w_bin(ctx, rsh, th, PIR_FLAG_MASK, ahi, pir_op_val(sh, th), PIR_INVALID_ID);
-        PirValueId lo_s    = w_bin(ctx, PIR_OP_SHR, th, PIR_FLAG_MASK, alo, pir_op_val(sh, th), PIR_INVALID_ID);
-        PirValueId cy      = w_bin(ctx, PIR_OP_SHL, th, PIR_FLAG_MASK, ahi, pir_op_val(inv, th), PIR_INVALID_ID);
+        PirValueId hi_s    = w_bin(ctx, rsh, th, 0u, ahi, pir_op_val(sh, th), PIR_INVALID_ID);
+        PirValueId lo_s    = w_bin(ctx, PIR_OP_SHR, th, 0u, alo, pir_op_val(sh, th), PIR_INVALID_ID);
+        PirValueId cy      = w_bin(ctx, PIR_OP_SHL, th, 0u, ahi, pir_op_val(inv, th), PIR_INVALID_ID);
         PirValueId lo_lt   = w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(lo_s, th), pir_op_val(cy, th), PIR_INVALID_ID);
         PirValueId lo_lt_z = w_sel(ctx, th, pir_op_val(is_z, t8), alo, pir_op_val(lo_lt, th), PIR_INVALID_ID);
         PirOperand hi_fill = pir_op_imm_i(0u, false, th);
         if (is_ar) {
-            PirValueId sgn = w_bin(ctx, PIR_OP_SAR, th, PIR_FLAG_MASK,
+            PirValueId sgn = w_bin(ctx, PIR_OP_SAR, th, 0u,
                                    ahi, pir_op_imm_i(hb - 1u, false, th), PIR_INVALID_ID);
             hi_fill = pir_op_val(sgn, th);
         }
@@ -1094,11 +1109,10 @@ static void emit_cmp_wide(WideCtx *ctx, const PirInst *copy) {
 
 static PirFuncId ensure_div_pair_helper(PirModule *mod, const WideIntSpec *spec,
                                         const char *name, uint32_t ln, PirDiag *diag) {
-    PirType tptr  = pir_type_scalar(PIR_SCALAR_PTR);
     PirType thalf = pir_type_scalar(spec->half_sc);
     PirType twide = pir_type_scalar(spec->wide_sc);
-    PirType tvoid = pir_type_scalar(PIR_SCALAR_VOID);
-    PirType ptys[5] = { tptr, thalf, thalf, thalf, thalf };
+    PirType ptys[4] = { thalf, thalf, thalf, thalf };
+    PirType rts[2]  = { thalf, thalf };
 
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
         if (strcmp(mod->funcs.data[i].name, name) == 0) {
@@ -1107,18 +1121,17 @@ static PirFuncId ensure_div_pair_helper(PirModule *mod, const WideIntSpec *spec,
                             !f->is_variadic &&
                             f->linkage != PIR_LINK_INTERNAL);
             bool ok_post = ok_base &&
-                           f->param_count == 5u &&
-                           pir_type_eq(f->ret_type, tvoid) &&
-                           f->cabi_ret.kind == PIR_CABI_RET_MULTI_REG &&
-                           f->cabi_ret.reg_count == 2u &&
-                           pir_type_eq(f->cabi_ret.regs[0], thalf) &&
-                           pir_type_eq(f->cabi_ret.regs[1], thalf) &&
-                           pir_type_eq(f->params[0].type, tptr);
-            for (uint32_t k = 1u; ok_post && k < 5u; ++k) {
+                           f->param_count == 4u &&
+                           f->cabi_ret.kind == PIR_CABI_RET_NONE &&
+                           pir_fn_ret_count(f) == 2u &&
+                           pir_type_eq(pir_fn_ret_type(f, 0u), thalf) &&
+                           pir_type_eq(pir_fn_ret_type(f, 1u), thalf);
+            for (uint32_t k = 0u; ok_post && k < 4u; ++k) {
                 if (!pir_type_eq(f->params[k].type, thalf)) ok_post = false;
             }
             bool ok_pre = ok_base &&
                           f->param_count == 2u &&
+                          pir_fn_ret_count(f) == 1u &&
                           pir_type_eq(f->ret_type, twide) &&
                           pir_type_eq(f->params[0].type, twide) &&
                           pir_type_eq(f->params[1].type, twide);
@@ -1131,18 +1144,13 @@ static PirFuncId ensure_div_pair_helper(PirModule *mod, const WideIntSpec *spec,
             return i;
         }
     }
-    PirFuncId id = pir_ensure_verified_extern_func(mod, name, ptys, 5u, tvoid,
+    PirFuncId id = pir_ensure_verified_extern_func(mod, name, ptys, 4u, thalf,
                                                    ln, "wide division legalization", diag);
     if (id == PIR_INVALID_ID) return PIR_INVALID_ID;
     PirFunction *h = &mod->funcs.data[id];
-    h->params[1].abi_group_words = 2u;
-    h->params[3].abi_group_words = 2u;
-    h->cabi_ret.kind      = PIR_CABI_RET_MULTI_REG;
-    h->cabi_ret.reg_count = 2u;
-    h->cabi_ret.regs[0]   = thalf;
-    h->cabi_ret.regs[1]   = thalf;
-    h->cabi_ret.agg_size  = spec->wide_bytes;
-    h->cabi_ret.agg_align = spec->half_bytes;
+    pir_set_ret_types(mod, &h->ret_type, &h->ret_types, &h->ret_count, rts, 2u);
+    h->params[0].abi_group_words = 2u;
+    h->params[2].abi_group_words = 2u;
     return id;
 }
 
@@ -1179,7 +1187,7 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
             if (safe_no_ovf) {
                 PirOpcode op16 = is_rem ? PIR_OP_REM_S : PIR_OP_DIV_S;
                 w_bin(ctx, op16, th, copy->flags, alo, blo, rlo);
-                w_bin(ctx, PIR_OP_SAR, th, PIR_FLAG_MASK,
+                w_bin(ctx, PIR_OP_SAR, th, 0u,
                       pir_op_val(rlo, th), pir_op_imm_i(15u, false, th), rhi);
                 return true;
             }
@@ -1231,31 +1239,50 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
     if (hid == PIR_INVALID_ID) return false;
     ctx->fn = &ctx->mod->funcs.data[ctx->fi]; /* Re-fetch after potential realloc */
 
-    PirValueId obuf = w_alloca(ctx, "div_out", ctx->spec->wide_bytes, ctx->def_al);
-    /* __pir_*ti3 runtime/interpreter helpers take explicit (out, alo, ahi, blo, bhi)
-     * parameters on all targets; __divdi3/__divsi3 take native endianness pairs. */
-    bool swap_be = (ctx->spec->kind != WIDE_KIND_I128) && ctx->target->is_big_endian;
-    PirInst hc = pir_make_inst(PIR_OP_CALL, ctx->tvoid, ctx->ln, ctx->lc);
-    hc.flags         = PIR_FLAG_NOUNWIND;
-    hc.operand_count = 6u;
-    hc.operands      = pir_alloc_ops(ctx->mod, 6u);
-    hc.operands[0]   = pir_op_sym_func(ctx->mod->funcs.data[hid].name, hid);
-    hc.operands[1]   = pir_op_val(obuf, ctx->tptr);
-    hc.operands[2]   = swap_be ? ahi : alo;
-    hc.operands[3]   = swap_be ? alo : ahi;
-    hc.operands[4]   = swap_be ? call_bhi : call_blo;
-    hc.operands[5]   = swap_be ? call_blo : call_bhi;
-    if ((ctx->spec->kind == WIDE_KIND_I64 && is_16bit_mcu(ctx->target->arch)) ||
-        (ctx->spec->kind == WIDE_KIND_I32 && ctx->target->arch == PIR_ARCH_AVR)) {
-        hc.operands[2].call_group_words = 2u;
-        hc.operands[4].call_group_words = 2u;
-    }
-    pir_fn_append_inst(ctx->fn, ctx->out, hc);
-
     bool wrap_sel = (is_s && (copy->flags & PIR_FLAG_WRAP) != 0u && is_min_m1 != PIR_INVALID_ID);
     PirValueId lres0 = wrap_sel ? pir_fn_new_val(ctx->mod, ctx->fn, "dvl", th, ctx->blk, PIR_INVALID_ID, 0u) : rlo;
-    PirValueId lres1 = wrap_sel ? pir_fn_new_val(ctx->mod, ctx->fn, "dvh", th, ctx->blk, PIR_INVALID_ID, 0u) : rhi;
-    emit_pair_load(ctx, pir_op_val(obuf, ctx->tptr), ctx->def_al, 0u, lres0, lres1);
+    PirValueId lres1 = wrap_sel ? pir_fn_new_val(ctx->mod, ctx->fn, "dvh", th, ctx->blk, PIR_INVALID_ID, 1u) : rhi;
+
+    if (ctx->spec->kind == WIDE_KIND_I128) {
+        /* __pir_*ti3 runtime/interpreter helpers take explicit (out, alo, ahi, blo, bhi). */
+        PirValueId obuf = w_alloca(ctx, "div_out", ctx->spec->wide_bytes, ctx->def_al);
+        PirInst hc = pir_make_inst(PIR_OP_CALL, ctx->tvoid, ctx->ln, ctx->lc);
+        hc.flags         = PIR_FLAG_NOUNWIND;
+        hc.operand_count = 6u;
+        hc.operands      = pir_alloc_ops(ctx->mod, 6u);
+        hc.operands[0]   = pir_op_sym_func(ctx->mod->funcs.data[hid].name, hid);
+        hc.operands[1]   = pir_op_val(obuf, ctx->tptr);
+        hc.operands[2]   = alo;
+        hc.operands[3]   = ahi;
+        hc.operands[4]   = call_blo;
+        hc.operands[5]   = call_bhi;
+        pir_fn_append_inst(ctx->fn, ctx->out, hc);
+        emit_pair_load(ctx, pir_op_val(obuf, ctx->tptr), ctx->def_al, 0u, lres0, lres1);
+    } else {
+        /* __divdi3/__divsi3 take 4 native-endianness half-words and return (thalf, thalf). */
+        bool swap_be = ctx->target->is_big_endian;
+        PirInst hc = pir_make_inst(PIR_OP_CALL, th, ctx->ln, ctx->lc);
+        hc.flags         = PIR_FLAG_NOUNWIND;
+        hc.operand_count = 5u;
+        hc.operands      = pir_alloc_ops(ctx->mod, 5u);
+        hc.operands[0]   = pir_op_sym_func(ctx->mod->funcs.data[hid].name, hid);
+        hc.operands[1]   = swap_be ? ahi : alo;
+        hc.operands[2]   = swap_be ? alo : ahi;
+        hc.operands[3]   = swap_be ? call_bhi : call_blo;
+        hc.operands[4]   = swap_be ? call_blo : call_bhi;
+        if ((ctx->spec->kind == WIDE_KIND_I64 && is_16bit_mcu(ctx->target->arch)) ||
+            (ctx->spec->kind == WIDE_KIND_I32 && ctx->target->arch == PIR_ARCH_AVR)) {
+            hc.operands[1].call_group_words = 2u;
+            hc.operands[3].call_group_words = 2u;
+        }
+        hc.results[0] = swap_be ? lres1 : lres0;
+        hc.results[1] = swap_be ? lres0 : lres1;
+        ctx->fn->values.data[hc.results[0]].def_block   = ctx->blk;
+        ctx->fn->values.data[hc.results[0]].param_index = 0u;
+        ctx->fn->values.data[hc.results[1]].def_block   = ctx->blk;
+        ctx->fn->values.data[hc.results[1]].param_index = 1u;
+        pir_fn_append_inst(ctx->fn, ctx->out, hc);
+    }
 
     if (wrap_sel) {
         uint64_t whi = is_rem ? 0u : ctx->spec->half_sign_bit;
@@ -1291,11 +1318,11 @@ static void emit_i128_to_fp(WideCtx *ctx, const PirInst *copy) {
     PirValueId lz     = w_un(ctx, PIR_OP_CLZ, t64, w_ensure_val(ctx, uhi), PIR_INVALID_ID);
     PirValueId lz_z   = w_bin(ctx, PIR_OP_CMP_EQ, t64, 0u, pir_op_val(lz, t64), pir_op_imm_i(0u, false, t64), PIR_INVALID_ID);
     PirValueId sh_r   = w_bin(ctx, PIR_OP_SUB, t64, 0u, pir_op_imm_i(64u, false, t64), pir_op_val(lz, t64), PIR_INVALID_ID);
-    PirValueId hi_shl = w_bin(ctx, PIR_OP_SHL, t64, PIR_FLAG_MASK, uhi, pir_op_val(lz, t64), PIR_INVALID_ID);
-    PirValueId lo_shr = w_bin(ctx, PIR_OP_SHR, t64, PIR_FLAG_MASK, ulo, pir_op_val(sh_r, t64), PIR_INVALID_ID);
+    PirValueId hi_shl = w_bin(ctx, PIR_OP_SHL, t64, 0u, uhi, pir_op_val(lz, t64), PIR_INVALID_ID);
+    PirValueId lo_shr = w_bin(ctx, PIR_OP_SHR, t64, 0u, ulo, pir_op_val(sh_r, t64), PIR_INVALID_ID);
     PirValueId lo_top = w_sel(ctx, t64, pir_op_val(lz_z, t8), pir_op_imm_i(0u, false, t64), pir_op_val(lo_shr, t64), PIR_INVALID_ID);
     PirValueId top64  = w_bin(ctx, PIR_OP_OR, t64, 0u, pir_op_val(hi_shl, t64), pir_op_val(lo_top, t64), PIR_INVALID_ID);
-    PirValueId lo_rem = w_bin(ctx, PIR_OP_SHL, t64, PIR_FLAG_MASK, ulo, pir_op_val(lz, t64), PIR_INVALID_ID);
+    PirValueId lo_rem = w_bin(ctx, PIR_OP_SHL, t64, 0u, ulo, pir_op_val(lz, t64), PIR_INVALID_ID);
     PirValueId rem64  = w_sel(ctx, t64, pir_op_val(lz_z, t8), ulo, pir_op_val(lo_rem, t64), PIR_INVALID_ID);
     PirValueId has_st = w_bin(ctx, PIR_OP_CMP_NE, t64, 0u, pir_op_val(rem64, t64), pir_op_imm_i(0u, false, t64), PIR_INVALID_ID);
     PirValueId st64   = w_un(ctx, PIR_OP_ZEXT, t64, pir_op_val(has_st, t8), PIR_INVALID_ID);
@@ -1356,7 +1383,7 @@ static void emit_i64_to_fp(WideCtx *ctx, const PirInst *copy) {
     PirValueId low11  = w_bin(ctx, PIR_OP_AND, t32, 0u, alo, pir_op_imm_i(0x7FFu, false, t32), PIR_INVALID_ID);
     PirValueId stk_b  = w_bin(ctx, PIR_OP_CMP_NE, t32, 0u, pir_op_val(low11, t32), pir_op_imm_i(0u, false, t32), PIR_INVALID_ID);
     PirValueId stk32  = w_un(ctx, PIR_OP_ZEXT, t32, pir_op_val(stk_b, t8), PIR_INVALID_ID);
-    PirValueId stk_sh = w_bin(ctx, PIR_OP_SHL, t32, PIR_FLAG_MASK, pir_op_val(stk32, t32), pir_op_imm_i(11u, false, t32), PIR_INVALID_ID);
+    PirValueId stk_sh = w_bin(ctx, PIR_OP_SHL, t32, 0u, pir_op_val(stk32, t32), pir_op_imm_i(11u, false, t32), PIR_INVALID_ID);
     PirValueId hi21   = w_bin(ctx, PIR_OP_AND, t32, 0u, alo, pir_op_imm_i(0xFFFFF800u, false, t32), PIR_INVALID_ID);
     PirValueId adj_l  = w_bin(ctx, PIR_OP_OR, t32, 0u, pir_op_val(hi21, t32), pir_op_val(stk_sh, t32), PIR_INVALID_ID);
     PirValueId use_l  = w_sel(ctx, t32, pir_op_val(big, t8), pir_op_val(adj_l, t32), alo, PIR_INVALID_ID);
@@ -1382,7 +1409,7 @@ static void emit_fp_to_uwide_parts(WideCtx *ctx, PirValueId nonneg_f64,
     PirValueId q = w_bin(ctx, PIR_OP_FMUL, tf64, 0u, pir_op_val(nonneg_f64, tf64),
                          pir_op_imm_f(sp->f64_inv_half, tf64), PIR_INVALID_ID);
     PirInst hi_i = pir_make_inst(PIR_OP_FPTOUI, th, ctx->ln, ctx->lc);
-    hi_i.flags = PIR_FLAG_SAT; hi_i.operand_count = 1u; hi_i.operands = pir_alloc_ops(ctx->mod, 1u);
+    hi_i.flags = 0u; hi_i.operand_count = 1u; hi_i.operands = pir_alloc_ops(ctx->mod, 1u);
     hi_i.operands[0] = pir_op_val(q, tf64);
     hi_i.results[0]  = pir_fn_new_val(ctx->mod, ctx->fn, "fhi", th, ctx->blk, PIR_INVALID_ID, 0u);
     pir_fn_append_inst(ctx->fn, ctx->out, hi_i);
@@ -1394,7 +1421,7 @@ static void emit_fp_to_uwide_parts(WideCtx *ctx, PirValueId nonneg_f64,
                            pir_op_val(hs, tf64), PIR_INVALID_ID);
 
     PirInst lo_i = pir_make_inst(PIR_OP_FPTOUI, th, ctx->ln, ctx->lc);
-    lo_i.flags = PIR_FLAG_SAT; lo_i.operand_count = 1u; lo_i.operands = pir_alloc_ops(ctx->mod, 1u);
+    lo_i.flags = 0u; lo_i.operand_count = 1u; lo_i.operands = pir_alloc_ops(ctx->mod, 1u);
     lo_i.operands[0] = pir_op_val(rem, tf64);
     lo_i.results[0]  = pir_fn_new_val(ctx->mod, ctx->fn, "flo", th, ctx->blk, PIR_INVALID_ID, 0u);
     pir_fn_append_inst(ctx->fn, ctx->out, lo_i);
@@ -1635,10 +1662,10 @@ static void prescan_narrow_info(const WideIntSpec *spec, const PirFunction *fn,
 }
 
 static bool func_uses_wide(const PirModule *mod, const WideIntSpec *spec,
-                           const PirFunction *fn, bool ret_is_wide,
-                           const bool *fn_ret_wide, const bool *sig_ret_wide,
+                           const PirFunction *fn, bool ret_has_wide,
+                           const WideRetSnapshot *fn_snaps, const WideRetSnapshot *sig_snaps,
                            uint32_t orig_funcs) {
-    if (ret_is_wide) return true;
+    if (ret_has_wide) return true;
     for (uint32_t v = 0u; v < fn->values.len; ++v) {
         if (is_wide(spec, fn->values.data[v].type)) return true;
     }
@@ -1650,14 +1677,28 @@ static bool func_uses_wide(const PirModule *mod, const WideIntSpec *spec,
         }
         if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
             ins->sig_id < mod->sigs.len) {
-            if (sig_ret_wide[ins->sig_id]) return true;
-        } else if (ins->op == PIR_OP_CALL && ins->operands[0].u.sym.is_func &&
+            if (sig_snaps[ins->sig_id].has_wide) return true;
+        } else if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
+                   ins->operands[0].kind == PIR_OPER_SYM &&
+                   ins->operands[0].u.sym.is_func &&
                    ins->operands[0].u.sym.id < orig_funcs &&
-                   fn_ret_wide[ins->operands[0].u.sym.id]) {
+                   fn_snaps[ins->operands[0].u.sym.id].has_wide) {
             return true;
         }
     }
     return false;
+}
+
+static PirValueId emit_wide_pair_cmp_ord(WideCtx *ctx, PirOpcode hi_op, PirOpcode lo_op,
+                                         PirOperand alo, PirOperand ahi,
+                                         PirOperand blo, PirOperand bhi) {
+    PirType th = ctx->thalf;
+    PirType t8 = ctx->t8;
+    PirValueId hc   = w_bin(ctx, hi_op, th, 0u, ahi, bhi, PIR_INVALID_ID);
+    PirValueId he   = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, ahi, bhi, PIR_INVALID_ID);
+    PirValueId lc_v = w_bin(ctx, lo_op, th, 0u, alo, blo, PIR_INVALID_ID);
+    PirValueId eq_l = w_bin(ctx, PIR_OP_AND, t8, 0u, pir_op_val(he, t8), pir_op_val(lc_v, t8), PIR_INVALID_ID);
+    return w_bin(ctx, PIR_OP_OR, t8, 0u, pir_op_val(hc, t8), pir_op_val(eq_l, t8), PIR_INVALID_ID);
 }
 
 static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_out) {
@@ -1675,23 +1716,35 @@ static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_o
     PirBlockId cur_blk  = orig_blk;
     PirInstIdVec *cur_out = orig_out;
     for (uint32_t c = 0u; c < sw_copy.switch_case_count; ++c) {
-        PirOperand clo, chi;
-        PirOperand cop = pir_op_imm_i(sw_copy.switch_cases[c].case_lo,
-                                      sw_copy.switch_cases[c].is_negative,
-                                      sw_copy.ty);
-        cop.u.imm_int.hi = sw_copy.switch_cases[c].case_hi;
-        operand_to_pair(ctx->spec, &cop, ctx->map, &clo, &chi);
+        const PirSwitchCase *sc = &sw_copy.switch_cases[c];
+        PirOperand lo_lo, lo_hi;
+        PirOperand lo_op = pir_op_imm_i(sc->lo_lo, sc->lo_neg, sw_copy.ty);
+        lo_op.u.imm_int.hi = sc->lo_hi;
+        operand_to_pair(ctx->spec, &lo_op, ctx->map, &lo_lo, &lo_hi);
 
         ctx->blk = cur_blk;
         ctx->out = cur_out;
-        PirValueId c0  = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, vlo, clo, PIR_INVALID_ID);
-        PirValueId c1  = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, vhi, chi, PIR_INVALID_ID);
-        PirValueId ceq = w_bin(ctx, PIR_OP_AND, t8, 0u, pir_op_val(c0, t8), pir_op_val(c1, t8), PIR_INVALID_ID);
+        PirValueId matched;
+        if (!sc->is_range) {
+            PirValueId c0 = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, vlo, lo_lo, PIR_INVALID_ID);
+            PirValueId c1 = w_bin(ctx, PIR_OP_CMP_EQ, th, 0u, vhi, lo_hi, PIR_INVALID_ID);
+            matched = w_bin(ctx, PIR_OP_AND, t8, 0u, pir_op_val(c0, t8), pir_op_val(c1, t8), PIR_INVALID_ID);
+        } else {
+            PirOperand hi_lo, hi_hi;
+            PirOperand hi_op = pir_op_imm_i(sc->hi_lo, sc->hi_neg, sw_copy.ty);
+            hi_op.u.imm_int.hi = sc->hi_hi;
+            operand_to_pair(ctx->spec, &hi_op, ctx->map, &hi_lo, &hi_hi);
+            PirOpcode gt_hi = sc->is_signed_range ? PIR_OP_CMP_GT_S : PIR_OP_CMP_GT_U;
+            PirOpcode lt_hi = sc->is_signed_range ? PIR_OP_CMP_LT_S : PIR_OP_CMP_LT_U;
+            PirValueId ge_lo = emit_wide_pair_cmp_ord(ctx, gt_hi, PIR_OP_CMP_GE_U, vlo, vhi, lo_lo, lo_hi);
+            PirValueId le_hi = emit_wide_pair_cmp_ord(ctx, lt_hi, PIR_OP_CMP_LE_U, vlo, vhi, hi_lo, hi_hi);
+            matched = w_bin(ctx, PIR_OP_AND, t8, 0u, pir_op_val(ge_lo, t8), pir_op_val(le_hi, t8), PIR_INVALID_ID);
+        }
 
         PirInst br = pir_make_inst(PIR_OP_BR, ctx->tvoid, ctx->ln, ctx->lc);
         br.operand_count = 1u; br.operands = pir_alloc_ops(ctx->mod, 1u);
-        br.operands[0] = pir_op_val(ceq, t8);
-        br.targets[0]  = sw_copy.switch_cases[c].target;
+        br.operands[0] = pir_op_val(matched, t8);
+        br.targets[0]  = sc->target;
         if (c + 1u < sw_copy.switch_case_count) {
             PirBlockId next_b = pir_fn_new_block(ctx->mod, ctx->fn, "sww", ctx->ln);
             cur_out = (cur_blk == orig_blk) ? orig_out : &ctx->fn->blocks.data[cur_blk].insts;
@@ -1710,18 +1763,13 @@ static void emit_wide_switch(WideCtx *ctx, PirInst sw_copy, PirInstIdVec *orig_o
 
 static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                                const WideIntSpec *spec, PirFuncId fi,
-                               const bool *fn_ret_wide, const bool *sig_ret_wide,
-                               const uint32_t *fn_orig_params, const uint32_t *sig_orig_params,
+                               const WideRetSnapshot *fn_snaps, const WideRetSnapshot *sig_snaps,
                                uint32_t orig_funcs, PirDiag *diag) {
     PirFunction *fn = &mod->funcs.data[fi];
     if (!fn->is_defined) return true;
 
-    if (spec->kind == WIDE_KIND_I32) {
-        expand_cabi_ret_i32(&fn->cabi_ret);
-    }
-
-    bool ret_is_wide = fn_ret_wide[fi];
-    if (!func_uses_wide(mod, spec, fn, ret_is_wide, fn_ret_wide, sig_ret_wide, orig_funcs)) {
+    const WideRetSnapshot *my_snap = &fn_snaps[fi];
+    if (!func_uses_wide(mod, spec, fn, my_snap->has_wide, fn_snaps, sig_snaps, orig_funcs)) {
         return true;
     }
 
@@ -1774,10 +1822,11 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
         fn->blocks.data[b].params = nparams;
     }
 
-    /* Expand wide function parameters and prepend hidden ptr if returning wide. */
+    /* Expand wide function parameters and rewrite wide return (multi-ret or hidden ptr). */
     PirValueId ret_out_val = split_wide_signature(mod, target, spec, fn, map, fn->cc,
                                                   &fn->attrs, &fn->params, &fn->param_count,
-                                                  &fn->ret_type, &fn->cabi_ret);
+                                                  &fn->ret_type, &fn->ret_types, &fn->ret_count,
+                                                  &fn->cabi_ret);
 
     AliasPairVec aliases       = {0};
     PirInstIdVec entry_allocas = {0};
@@ -1821,7 +1870,8 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
             ctx.ln = copy.src_line;
             ctx.lc = copy.loc_idx;
 
-            /* 1. Rewrite ret %wide -> store (lo, hi) to hidden ret_out_val + ret void. */
+            /* 1. Rewrite ret with wide return value(s): either store to hidden ret_out_val
+             *    or expand wide slots in-place for C ABI multi-value return. */
             if (copy.op == PIR_OP_RET && ret_out_val != PIR_INVALID_ID && copy.operand_count == 1u) {
                 PirOperand vlo, vhi;
                 operand_to_pair(spec, &copy.operands[0], map, &vlo, &vhi);
@@ -1830,39 +1880,69 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 pir_fn_append_inst(ctx.fn, &new_insts, rt);
                 continue;
             }
+            if (copy.op == PIR_OP_RET && my_snap->has_wide && my_snap->uses_multiret &&
+                copy.operand_count > 0u) {
+                PirOperand nops[WIDE_MAX_RET_SLOTS];
+                uint32_t nn = 0u;
+                for (uint32_t r = 0u; r < copy.operand_count; ++r) {
+                    bool slot_wide = (r < my_snap->ret_count && is_wide(spec, my_snap->ret_types[r])) ||
+                                     is_wide(spec, copy.operands[r].type);
+                    if (slot_wide) {
+                        PirOperand vlo, vhi;
+                        operand_to_pair(spec, &copy.operands[r], map, &vlo, &vhi);
+                        if (nn + 2u <= WIDE_MAX_RET_SLOTS) {
+                            nops[nn++] = swap_call_be ? vhi : vlo;
+                            nops[nn++] = swap_call_be ? vlo : vhi;
+                        }
+                    } else if (nn < WIDE_MAX_RET_SLOTS) {
+                        nops[nn++] = copy.operands[r];
+                    }
+                }
+                PirInst rt = pir_make_inst(PIR_OP_RET, pir_fn_ret_type(ctx.fn, 0u), ctx.ln, ctx.lc);
+                rt.operand_count = nn;
+                rt.operands      = pir_alloc_ops(mod, nn);
+                memcpy(rt.operands, nops, nn * sizeof(PirOperand));
+                pir_fn_append_inst(ctx.fn, &new_insts, rt);
+                continue;
+            }
 
             /* 2. Split wide arguments and returns at call / call_indirect sites. */
             if (copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) {
-                bool call_ret_wide = false;
+                const WideRetSnapshot *call_snap = NULL;
                 bool call_is_var   = false;
                 bool call_is_c     = false;
                 uint32_t fixed_n   = 0u;
                 if (copy.sig_id < mod->sigs.len) {
                     const PirSigDef *sig = &mod->sigs.data[copy.sig_id];
-                    call_ret_wide = sig_ret_wide[copy.sig_id];
-                    call_is_var   = sig->is_variadic;
-                    call_is_c     = (sig->cc == PIR_CC_C);
-                    fixed_n       = sig_orig_params[copy.sig_id];
-                } else if (copy.op == PIR_OP_CALL && copy.operands[0].u.sym.is_func &&
+                    call_snap   = &sig_snaps[copy.sig_id];
+                    call_is_var = sig->is_variadic;
+                    call_is_c   = (sig->cc == PIR_CC_C);
+                    fixed_n     = call_snap->orig_params;
+                } else if (copy.op == PIR_OP_CALL && copy.operand_count >= 1u &&
+                           copy.operands[0].kind == PIR_OPER_SYM &&
+                           copy.operands[0].u.sym.is_func &&
                            copy.operands[0].u.sym.id < orig_funcs) {
                     const PirFunction *cal = &mod->funcs.data[copy.operands[0].u.sym.id];
-                    call_ret_wide = fn_ret_wide[copy.operands[0].u.sym.id];
-                    call_is_var   = cal->is_variadic;
-                    call_is_c     = (cal->cc == PIR_CC_C);
-                    fixed_n       = fn_orig_params[copy.operands[0].u.sym.id];
+                    call_snap   = &fn_snaps[copy.operands[0].u.sym.id];
+                    call_is_var = cal->is_variadic;
+                    call_is_c   = (cal->cc == PIR_CC_C);
+                    fixed_n     = call_snap->orig_params;
                 }
-                bool has_wide_arg = false;
+                bool call_ret_wide = (call_snap != NULL && call_snap->has_wide);
+                bool call_ret_mret = (call_ret_wide && call_snap->uses_multiret);
+                bool call_ret_sret = (call_ret_wide && !call_snap->uses_multiret);
+                bool has_wide_arg  = false;
                 for (uint32_t k = 1u; k < copy.operand_count; ++k) {
                     if (is_wide(spec, copy.operands[k].type)) { has_wide_arg = true; break; }
                 }
                 if (call_ret_wide || has_wide_arg) {
                     PirValueId rbuf = PIR_INVALID_ID;
-                    if (call_ret_wide) {
+                    if (call_ret_sret) {
                         rbuf = w_alloca(&ctx, spec->cout_pfx, spec->wide_bytes, call_out_al);
                     }
                     PIR_VEC(PirOperand) nargs = {0};
                     PIR_VEC_PUSH(&nargs, copy.operands[0]);
-                    if (call_ret_wide) {
+                    if (call_ret_sret) {
                         PIR_VEC_PUSH(&nargs, pir_op_val(rbuf, tptr));
                     }
                     uint32_t in_group_rem = 0u;
@@ -1903,16 +1983,63 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                     slot->operands      = pir_alloc_ops(mod, nargs.len);
                     memcpy(slot->operands, nargs.data, nargs.len * sizeof(PirOperand));
                     PIR_VEC_FREE(&nargs);
-                    if (call_ret_wide) {
+                    if (call_ret_sret) {
                         PirValueId orig_res = copy.results[0];
-                        slot->ty         = tvoid;
-                        slot->results[0] = PIR_INVALID_ID;
-                        slot->results[1] = PIR_INVALID_ID;
+                        slot->ty            = tvoid;
+                        slot->results[0]    = PIR_INVALID_ID;
+                        slot->results[1]    = PIR_INVALID_ID;
+                        slot->extra_results = NULL;
+                        slot->result_count  = 0u;
                         PIR_VEC_PUSH(&new_insts, iid);
                         if (orig_res != PIR_INVALID_ID && orig_res < orig_vals) {
                             emit_pair_load(&ctx, pir_op_val(rbuf, tptr), def_al, 0u,
                                            map[orig_res].lo, map[orig_res].hi);
                         }
+                        continue;
+                    }
+                    if (call_ret_mret) {
+                        slot->ty = is_wide(spec, call_snap->ret_types[0]) ? thalf : call_snap->ret_types[0];
+                        uint32_t orig_rc = pir_inst_result_count(&copy);
+                        if (orig_rc > 0u) {
+                            PirValueId new_res[WIDE_MAX_RET_SLOTS];
+                            uint32_t new_rc = 0u;
+                            for (uint32_t r = 0u; r < orig_rc; ++r) {
+                                PirValueId rv = pir_inst_result(&copy, r);
+                                bool slot_wide = (r < call_snap->ret_count &&
+                                                  is_wide(spec, call_snap->ret_types[r])) ||
+                                                 (rv < orig_vals && map[rv].lo != PIR_INVALID_ID);
+                                if (slot_wide) {
+                                    PirValueId lo_v = (rv < orig_vals && map[rv].lo != PIR_INVALID_ID)
+                                                      ? map[rv].lo
+                                                      : pir_fn_new_val(mod, ctx.fn, "wcl", thalf, b, iid, 0u);
+                                    PirValueId hi_v = (rv < orig_vals && map[rv].hi != PIR_INVALID_ID)
+                                                      ? map[rv].hi
+                                                      : pir_fn_new_val(mod, ctx.fn, "wch", thalf, b, iid, 0u);
+                                    if (new_rc + 2u <= WIDE_MAX_RET_SLOTS) {
+                                        new_res[new_rc++] = swap_call_be ? hi_v : lo_v;
+                                        new_res[new_rc++] = swap_call_be ? lo_v : hi_v;
+                                    }
+                                } else if (new_rc < WIDE_MAX_RET_SLOTS) {
+                                    new_res[new_rc++] = rv;
+                                }
+                            }
+                            slot->results[0]    = PIR_INVALID_ID;
+                            slot->results[1]    = PIR_INVALID_ID;
+                            slot->extra_results = NULL;
+                            slot->result_count  = 0u;
+                            if (new_rc > 2u) {
+                                pir_inst_alloc_results(mod, slot, new_rc);
+                            }
+                            for (uint32_t r = 0u; r < new_rc; ++r) {
+                                pir_inst_set_result(slot, r, new_res[r]);
+                                if (new_res[r] < ctx.fn->values.len) {
+                                    ctx.fn->values.data[new_res[r]].def_block   = b;
+                                    ctx.fn->values.data[new_res[r]].def_inst    = iid;
+                                    ctx.fn->values.data[new_res[r]].param_index = r;
+                                }
+                            }
+                        }
+                        PIR_VEC_PUSH(&new_insts, iid);
                         continue;
                     }
                 }
@@ -2066,6 +2193,11 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                 operand_to_pair(spec, &copy.operands[0], map, &clo, &chi);
                 w_un(&ctx, PIR_OP_CONST, thalf, clo, rlo);
                 w_un(&ctx, PIR_OP_CONST, thalf, chi, rhi);
+            } else if (copy.op == PIR_OP_COPY) {
+                PirOperand clo, chi;
+                operand_to_pair(spec, &copy.operands[0], map, &clo, &chi);
+                w_un(&ctx, clo.kind == PIR_OPER_VAL ? PIR_OP_COPY : PIR_OP_CONST, thalf, clo, rlo);
+                w_un(&ctx, chi.kind == PIR_OPER_VAL ? PIR_OP_COPY : PIR_OP_CONST, thalf, chi, rhi);
             } else if (copy.op == PIR_OP_LOAD) {
                 emit_pair_load(&ctx, copy.operands[0], clamp_align(copy.align, def_al),
                                copy.flags, rlo, rhi);
@@ -2092,7 +2224,7 @@ static bool legalize_wide_func(PirModule *mod, const PirTargetSpec *target,
                     w_un(&ctx, PIR_OP_SEXT, thalf, w_ensure_val(&ctx, src), rlo);
                     lo_op = pir_op_val(rlo, thalf);
                 }
-                w_bin(&ctx, PIR_OP_SAR, thalf, PIR_FLAG_MASK,
+                w_bin(&ctx, PIR_OP_SAR, thalf, 0u,
                       lo_op, pir_op_imm_i(spec->half_bits - 1u, false, thalf), rhi);
             } else if (copy.op == PIR_OP_PTRTOINT) {
                 w_un(&ctx, PIR_OP_PTRTOINT, thalf, copy.operands[0], rlo);
@@ -2226,7 +2358,7 @@ static void flatten_wide_globals(PirModule *mod, const PirTargetSpec *target,
     for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
         PirGlobal *g = &mod->globals.data[gi];
         if (!g->has_type) {
-            if (!g->is_braced || g->linkage == PIR_LINK_EXTERN) continue;
+            if (g->linkage == PIR_LINK_EXTERN) continue;
             for (uint32_t k = 0u; k < g->item_count; ++k) {
                 PirGlobalItem *it = &g->items[k];
                 if (it->kind == PIR_GITEM_INT && it->item_scalar == spec->wide_sc) {
@@ -2282,40 +2414,52 @@ static bool pir_legalize_wide_int(PirModule *mod, const PirTargetSpec *target,
 
     uint32_t orig_funcs = mod->funcs.len;
     uint32_t orig_sigs  = mod->sigs.len;
-    bool     *fn_ret_wide     = (bool *)calloc((size_t)orig_funcs + 1u, sizeof(bool));
-    bool     *sig_ret_wide    = (bool *)calloc((size_t)orig_sigs + 1u, sizeof(bool));
-    uint32_t *fn_orig_params  = (uint32_t *)calloc((size_t)orig_funcs + 1u, sizeof(uint32_t));
-    uint32_t *sig_orig_params = (uint32_t *)calloc((size_t)orig_sigs + 1u, sizeof(uint32_t));
-    if (!fn_ret_wide || !sig_ret_wide || !fn_orig_params || !sig_orig_params) abort();
+    WideRetSnapshot *fn_snaps  = (WideRetSnapshot *)calloc((size_t)orig_funcs + 1u, sizeof(WideRetSnapshot));
+    WideRetSnapshot *sig_snaps = (WideRetSnapshot *)calloc((size_t)orig_sigs + 1u, sizeof(WideRetSnapshot));
+    if (!fn_snaps || !sig_snaps) abort();
 
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
-        fn_ret_wide[fi]    = is_wide(spec, mod->funcs.data[fi].ret_type);
-        fn_orig_params[fi] = mod->funcs.data[fi].param_count;
+        const PirFunction *f = &mod->funcs.data[fi];
+        uint32_t rc = pir_fn_ret_count(f);
+        fn_snaps[fi].ret_count     = rc;
+        fn_snaps[fi].orig_params   = f->param_count;
+        fn_snaps[fi].uses_multiret = wide_ret_uses_multiret(target, spec, f->cc);
+        for (uint32_t r = 0u; r < rc && r < WIDE_MAX_RET_SLOTS; ++r) {
+            PirType rt = pir_fn_ret_type(f, r);
+            fn_snaps[fi].ret_types[r] = rt;
+            if (is_wide(spec, rt)) fn_snaps[fi].has_wide = true;
+        }
     }
     for (uint32_t si = 0u; si < orig_sigs; ++si) {
-        sig_ret_wide[si]    = is_wide(spec, mod->sigs.data[si].ret_type);
-        sig_orig_params[si] = mod->sigs.data[si].param_count;
+        const PirSigDef *s = &mod->sigs.data[si];
+        uint32_t rc = pir_sig_ret_count(s);
+        sig_snaps[si].ret_count     = rc;
+        sig_snaps[si].orig_params   = s->param_count;
+        sig_snaps[si].uses_multiret = wide_ret_uses_multiret(target, spec, s->cc);
+        for (uint32_t r = 0u; r < rc && r < WIDE_MAX_RET_SLOTS; ++r) {
+            PirType rt = pir_sig_ret_type(s, r);
+            sig_snaps[si].ret_types[r] = rt;
+            if (is_wide(spec, rt)) sig_snaps[si].has_wide = true;
+        }
     }
 
     bool ok = true;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
         if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-            if (!legalize_wide_func(mod, target, spec, fi, fn_ret_wide, sig_ret_wide,
-                                    fn_orig_params, sig_orig_params, orig_funcs, diag)) {
+            if (!legalize_wide_func(mod, target, spec, fi, fn_snaps, sig_snaps, orig_funcs, diag)) {
                 ok = false;
             }
         } else {
             PirFunction *f = &mod->funcs.data[fi];
             (void)split_wide_signature(mod, target, spec, NULL, NULL, f->cc,
                                        &f->attrs, &f->params, &f->param_count,
-                                       &f->ret_type, &f->cabi_ret);
+                                       &f->ret_type, &f->ret_types, &f->ret_count,
+                                       &f->cabi_ret);
         }
     }
     if (!ok) {
-        free(fn_ret_wide);
-        free(sig_ret_wide);
-        free(fn_orig_params);
-        free(sig_orig_params);
+        free(fn_snaps);
+        free(sig_snaps);
         return false;
     }
 
@@ -2323,15 +2467,14 @@ static bool pir_legalize_wide_int(PirModule *mod, const PirTargetSpec *target,
         PirSigDef *s = &mod->sigs.data[si];
         (void)split_wide_signature(mod, target, spec, NULL, NULL, s->cc,
                                    &s->attrs, &s->params, &s->param_count,
-                                   &s->ret_type, &s->cabi_ret);
+                                   &s->ret_type, &s->ret_types, &s->ret_count,
+                                   &s->cabi_ret);
     }
 
     flatten_wide_globals(mod, target, spec);
 
-    free(fn_ret_wide);
-    free(sig_ret_wide);
-    free(fn_orig_params);
-    free(sig_orig_params);
+    free(fn_snaps);
+    free(sig_snaps);
     return true;
 }
 

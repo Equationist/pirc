@@ -134,7 +134,10 @@ typedef struct PirFunc {
 
 	PirVal retval;
 
-	/* Debug loc deduplication */
+	/* Debug loc deduplication & structured debug scope */
+	const char *dbg_sp_name;
+	int dbg_file_id;
+	int dbg_line;
 	int last_dbg_file;
 	int last_dbg_line;
 	int last_dbg_col;
@@ -159,6 +162,7 @@ typedef struct PirContext {
 	const char *iptr_ty; /* "i64", "i32", or "i16" */
 
 	PirBuf files_buf;
+	PirBuf dbg_buf;
 	PirBuf types_buf;
 	PirBuf sigs_buf;
 	PirBuf externs_buf;
@@ -170,6 +174,10 @@ typedef struct PirContext {
 	int next_anon_id;
 	int next_sig_id;
 	int next_file_id;
+	int next_dbg_id;
+	bool dbg_cu_emitted;
+
+	HTable dbg_base_types;     /* key -> const char* dbg type id (with leading !) */
 
 	HTable decl_names;
 	HTable type_names;         /* Type* -> const char* PIR agg name (without @) */
@@ -211,7 +219,12 @@ uint16_t pir_float_to_bf16_bits(float f);
 void pir_double_to_f128_bits(double d, uint64_t *out_lo, uint64_t *out_hi);
 void pir_emit_float_bits(PirBuf *b, double val, TypeKind kind);
 int pir_register_file(PirContext *ctx, FileId file_id);
+int pir_ensure_default_file(PirContext *ctx);
 void pir_emit_loc(PirFunc *f, SourceLocId loc);
+void pir_dbg_init_cu(PirContext *ctx);
+const char *pir_dbg_type_ref(PirContext *ctx, Type *t);
+const char *pir_dbg_emit_proc(PirContext *ctx, Decl *fn, const char *sym, int *out_fid, int *out_line);
+void pir_dbg_emit_var(PirFunc *f, Decl *decl, int slot_reg, int arg_idx);
 
 /* =========================================================================
  * Type system, ABI & metadata (pir_types.c)
@@ -232,9 +245,14 @@ bool pir_type_is_scalar_float(Type *t);
 bool pir_type_is_ptr_like(Type *t);
 bool pir_type_is_any(Type *t);
 bool pir_type_is_vec_or_arr(Type *t);
+bool pir_type_is_native_vec(Type *t);
+const char *pir_native_vec_str(Type *t);
+const char *pir_vec_mask_str(Type *t);
+Type *pir_vec_mask_elem_type(Type *t);
 bool pir_type_is_zst(Type *t);
 
 const char *pir_scalar_type_str(PirContext *ctx, Type *t);
+const char *pir_small_int_ext_name(Type *t);
 const char *pir_small_int_ext_attr(PirContext *ctx, Type *t);
 const char *pir_agg_type_name(PirContext *ctx, Type *t);
 const char *pir_type_ref(PirContext *ctx, Type *t);
@@ -293,6 +311,7 @@ int pir_emit_ptr_offset(PirFunc *f, int base_reg, int64_t byte_offset);
 int pir_emit_ptr_add_reg(PirFunc *f, int base_reg, int byte_off_reg);
 int pir_emit_load_scalar(PirFunc *f, int ptr_reg, Type *t, size_t align_override);
 void pir_emit_store_scalar(PirFunc *f, int val_reg, int ptr_reg, Type *t, size_t align_override);
+int pir_emit_zero_val(PirFunc *f, Type *t);
 
 int pir_load_current_fault(PirFunc *f);
 void pir_store_current_fault(PirFunc *f, int fault_reg);
@@ -305,6 +324,7 @@ PirVal pir_coerce_scalar(PirFunc *f, PirVal v, Type *dst_type);
 void pir_store_value_to_slot(PirFunc *f, int dst_ptr, Type *dst_type, PirVal src);
 
 PirLocalInfo *pir_get_or_create_local(PirFunc *f, Decl *decl);
+PirLocalInfo *pir_get_or_create_local_arg(PirFunc *f, Decl *decl, int arg_idx);
 void pir_emit_local_decl(PirFunc *f, Decl *decl, PirVal *out);
 void pir_emit_check_fault_and_return(PirFunc *f, Expr *rethrow_expr);
 void pir_emit_stmt(PirFunc *f, Ast *stmt);

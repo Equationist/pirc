@@ -16,7 +16,7 @@
  * General PIR LIR Small-Function Inliner
  * =========================================================================
  * Inlines small defined direct callees (no weak linkage, no variadics, no
- * sret/multi-reg hidden return ABI, no dynamic stack allocation) into callers
+ * sret hidden return ABI, no dynamic stack allocation) into callers
  * using PIR's block-parameter SSA directly (no phi-node repair needed!).
  */
 
@@ -169,8 +169,8 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     if ((callee->attrs & (PIR_FATTR_NOINLINE | PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u) return false;
     if (callee->is_variadic) return false;
     if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
-        /* Void-returning multi_ret/sret callees (e.g. 16-bit i32 helpers like rotr32)
-         * pass their return buffer explicitly as param 0 and store into it before ret. */
+        /* Void-returning sret callees pass their return buffer explicitly as param 0
+         * and store into it before ret. */
         if (pir_fn_ret_count(callee) != 0u || callee->param_count == 0u ||
             callee->params[0].type.kind != PIR_TYPE_SCALAR ||
             callee->params[0].type.u.scalar != PIR_SCALAR_PTR) {
@@ -182,9 +182,6 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
 
     bool single_internal = (callee->linkage == PIR_LINK_INTERNAL && total_calls_to_callee == 1u);
     bool has_inline_attr = ((callee->attrs & PIR_FATTR_INLINE) != 0u);
-    if ((callee->attrs & PIR_FATTR_COLD) != 0u && !has_inline_attr && !single_internal) {
-        return false;
-    }
     bool prefer_inline = single_internal || has_inline_attr;
     uint32_t max_blocks = prefer_inline ? INLINE_MAX_BLOCKS_SINGLE_CALL : INLINE_MAX_BLOCKS_GENERAL;
     uint32_t max_insts  = prefer_inline ? INLINE_MAX_INSTS_SINGLE_CALL  : INLINE_MAX_INSTS_GENERAL;
@@ -357,7 +354,7 @@ static bool call_site_matches_callee(const PirModule *mod, const PirFunction *ca
     if (call_ins->operand_count != 1u + callee->param_count) return false;
 
     if (callee->cabi_ret.kind != PIR_CABI_RET_NONE) {
-        /* Only inline multi_ret/sret callees when arg 0 is a fresh, non-escaping local
+        /* Only inline sret callees when arg 0 is a fresh, non-escaping local
          * alloca.ptr that does not alias any other call argument (including derived
          * ptr_add/bitcast pointers). */
         const PirOperand *rbuf = &call_ins->operands[1];

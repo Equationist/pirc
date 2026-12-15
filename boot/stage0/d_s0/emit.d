@@ -201,7 +201,7 @@ int freshLbl(ref EmitCtx e) {
 }
 
 void emitLbl(ref EmitCtx e, int lbl) {
-    sbStr(e.bodyBuf, ".L");
+    sbStr(e.bodyBuf, "L");
     sbInt(e.bodyBuf, cast(long)lbl);
     sbStr(e.bodyBuf, ":\n");
     e.terminated = false;
@@ -266,14 +266,14 @@ void sbPirEscapedBytes(ref StrBuf sb, const(char)* s, long n) {
 int emitStrDataGlobal(ref EmitCtx e, const(char)* s, long n) {
     e.strCnt += 1;
     int id = e.strCnt;
-    sbStr(e.dataBuf, "@__d_str_");
+    sbStr(e.dataBuf, ".rodata @__d_str_");
     sbInt(e.dataBuf, cast(long)id);
-    sbStr(e.dataBuf, " = data align 1 { ");
+    sbStr(e.dataBuf, ", align 1\n    .bytes ");
     if (n > 0) {
         sbPirEscapedBytes(e.dataBuf, s, n);
         sbStr(e.dataBuf, ", ");
     }
-    sbStr(e.dataBuf, "i8 0 }\n");
+    sbStr(e.dataBuf, "0\n.enddata\n");
     return id;
 }
 
@@ -324,9 +324,9 @@ int internSig(ref EmitCtx e, const(char)* sigText) {
     int idx = g_n_sig_keys;
     g_sig_keys[idx] = k;
     g_n_sig_keys += 1;
-    sbStr(e.sigsBuf, "sig @__sig_");
+    sbStr(e.sigsBuf, ".sig @__sig_");
     sbInt(e.sigsBuf, cast(long)(idx + 1));
-    sbStr(e.sigsBuf, " = ");
+    sbChar(e.sigsBuf, ' ');
     sbStr(e.sigsBuf, sigText);
     sbNl(e.sigsBuf);
     return idx + 1;
@@ -342,9 +342,9 @@ int emitAllocaBytes(ref EmitCtx e, long sz, int al) {
     int r = freshReg(e);
     sbStr(e.entryBuf, "    ");
     sbReg(e.entryBuf, r);
-    sbStr(e.entryBuf, " = alloca [");
+    sbStr(e.entryBuf, " = alloca array(");
     sbInt(e.entryBuf, sz);
-    sbStr(e.entryBuf, " x i8], align ");
+    sbStr(e.entryBuf, ", i8), align ");
     sbInt(e.entryBuf, cast(long)al);
     sbNl(e.entryBuf);
     return r;
@@ -582,7 +582,7 @@ int emitCoerce(ref EmitCtx e, PirVal v, int dstTy) {
         sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, r);
         sbStr(e.bodyBuf, isUnsignedType(du) ? " = fptoui." : " = fptosi.");
         sbStr(e.bodyBuf, pirScalarTy(du));
-        sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, v.reg); sbStr(e.bodyBuf, " [sat]\n");
+        sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, v.reg); sbNl(e.bodyBuf);
         return r;
     }
     if (isFloatType(su) && isFloatType(du)) {
@@ -639,8 +639,8 @@ void ensureCapGlobal(ref EmitCtx e, int sym) {
     int id = spIntern(&nm[0]);
     if (hasEmittedExtern(id)) return;
     markEmittedExtern(id);
-    sbStr(e.dataBuf, "@"); sbStr(e.dataBuf, &nm[0]);
-    sbStr(e.dataBuf, " = global ptr = null, align 8\n");
+    sbStr(e.dataBuf, ".data @"); sbStr(e.dataBuf, &nm[0]);
+    sbStr(e.dataBuf, ", ptr, align 8\n    .ptr null\n.enddata\n");
 }
 
 bool astHasNestedFuncOrLambda(int nodeId, int depth) {
@@ -779,17 +779,17 @@ void emitInitToAddr(ref EmitCtx e, int dstAddr, int initNode, int dstTy, int sco
                 int z = emitConstInt(e, g_ty_i64, 0);
                 sbStr(e.bodyBuf, "    store.i64 "); sbReg(e.bodyBuf, z); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, idxSlot); sbStr(e.bodyBuf, ", align 8\n");
                 int hLbl = freshLbl(e); int bLbl = freshLbl(e); int eLbl = freshLbl(e);
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hLbl); sbNl(e.bodyBuf);
                 emitLbl(e, hLbl);
                 int ci = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ci); sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, idxSlot); sbStr(e.bodyBuf, ", align 8\n");
                 int cmp = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, " = cmp_lt_s.i64 "); sbReg(e.bodyBuf, ci); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, arrLen); sbNl(e.bodyBuf);
-                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bLbl); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bLbl); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
                 emitLbl(e, bLbl);
                 int ep = emitPtrOffsetReg(e, dstAddr, ci, esz);
                 emitStoreToAddr(e, ep, v, elemTy);
-                int ni = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ni); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, ci); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+                int ni = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ni); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, ci); sbStr(e.bodyBuf, ", 1\n");
                 sbStr(e.bodyBuf, "    store.i64 "); sbReg(e.bodyBuf, ni); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, idxSlot); sbStr(e.bodyBuf, ", align 8\n");
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hLbl); sbNl(e.bodyBuf);
                 emitLbl(e, eLbl);
             }
             return;
@@ -850,7 +850,7 @@ int emitPtrOffsetReg(ref EmitCtx e, int baseReg, int idxReg, long elemSz) {
         offReg = freshReg(e);
         sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, offReg);
         sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, idxReg);
-        sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, elemSz); sbStr(e.bodyBuf, " [wrap]\n");
+        sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, elemSz); sbNl(e.bodyBuf);
     }
     int r = freshReg(e);
     sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, r);
@@ -968,17 +968,17 @@ void emitAAKeyOps(ref EmitCtx e, int keyTy, int scopeId, ref int outHReg, ref in
     int eNameOff = spInternN(enb.data, enb.len);
     if (!hasEmittedFuncName(hNameOff)) {
         markEmittedFuncName(hNameOff);
-        sbStr(e.initBuf, "\nfunc @"); sbStr(e.initBuf, spAt(hNameOff));
-        sbStr(e.initBuf, "(%p: ptr) -> i64 cc \"c\" {\n.entry:\n");
+        sbStr(e.initBuf, "\n.proc @"); sbStr(e.initBuf, spAt(hNameOff));
+        sbStr(e.initBuf, " (%p: ptr) : i64, cc \"c\"\nentry:\n");
         sbStr(e.initBuf, "    %r = call @"); sbStr(e.initBuf, spAt(g_syms[hSym].mangled));
-        sbStr(e.initBuf, "(%p)\n    ret %r\n}\n");
+        sbStr(e.initBuf, "(%p)\n    ret %r\n.endproc\n");
     }
     if (!hasEmittedFuncName(eNameOff)) {
         markEmittedFuncName(eNameOff);
-        sbStr(e.initBuf, "\nfunc @"); sbStr(e.initBuf, spAt(eNameOff));
-        sbStr(e.initBuf, "(%a: ptr, %b: ptr) -> i32 cc \"c\" {\n.entry:\n");
+        sbStr(e.initBuf, "\n.proc @"); sbStr(e.initBuf, spAt(eNameOff));
+        sbStr(e.initBuf, " (%a: ptr, %b: ptr) : i32, cc \"c\"\nentry:\n");
         sbStr(e.initBuf, "    %r = call @"); sbStr(e.initBuf, spAt(g_syms[eqSym].mangled));
-        sbStr(e.initBuf, "(%a, %b)\n    %z = zext.i32 %r\n    ret %z\n}\n");
+        sbStr(e.initBuf, "(%a, %b)\n    %z = zext.i32 %r\n    ret %z\n.endproc\n");
     }
     outHReg = freshReg(e);
     sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, outHReg);
@@ -1123,7 +1123,7 @@ int emitLValue(ref EmitCtx e, int nodeId, int scopeId, ref int outType) {
             int hReg = 0; int eqReg = 0;
             emitAAKeyOps(e, keyTy, scopeId, hReg, eqReg);
             ensureRtExtern(e, "_d_aa_get_ex",
-                "extern func @_d_aa_get_ex(%aa: ptr, %key: ptr, %ksz: i64, %vsz: i64, %kk: i32, %hfn: ptr, %efn: ptr) -> ptr cc \"c\"");
+                ".proc extern @_d_aa_get_ex (%aa: ptr, %key: ptr, %ksz: i64, %vsz: i64, %kk: i32, %hfn: ptr, %efn: ptr) : ptr, cc \"c\"");
             int ksz = emitConstInt(e, g_ty_u64, g_types[keyTy].size);
             int vsz = emitConstInt(e, g_ty_u64, g_types[elemTy].size);
             int kkr = emitConstInt(e, g_ty_i32, cast(long)kkind);
@@ -1290,20 +1290,20 @@ int emitLValue(ref EmitCtx e, int nodeId, int scopeId, ref int outType) {
         int fLbl = freshLbl(e);
         int eLbl = freshLbl(e);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)tLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)fLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)tLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)fLbl); sbNl(e.bodyBuf);
         emitLbl(e, tLbl);
         int lt1 = 0;
         int p1 = emitLValue(e, g_nodes[nodeId].b, scopeId, lt1);
         sbStr(e.bodyBuf, "    store.ptr "); sbReg(e.bodyBuf, p1);
         sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, resPtrSlot); sbStr(e.bodyBuf, ", align 8\n");
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
         emitLbl(e, fLbl);
         int lt2 = 0;
         int p2 = emitLValue(e, g_nodes[nodeId].c, scopeId, lt2);
         sbStr(e.bodyBuf, "    store.ptr "); sbReg(e.bodyBuf, p2);
         sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, resPtrSlot); sbStr(e.bodyBuf, ", align 8\n");
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)eLbl); sbNl(e.bodyBuf);
         emitLbl(e, eLbl);
         outType = (lt1 > 0) ? lt1 : lt2;
         int res = freshReg(e);
@@ -1489,9 +1489,9 @@ void ensureFuncExternDecl(ref EmitCtx e, int fnSym) {
     bool fnNeedsThis = funcHasThisParam(fnSym);
     bool retByRef = funcReturnsByRef(fnSym);
     bool retByPtr = (!isExternC && !retByRef && isAggValueType(retTy));
-    sbStr(e.externsBuf, "extern func @");
+    sbStr(e.externsBuf, ".proc extern @");
     sbStr(e.externsBuf, spAt(linkName));
-    sbChar(e.externsBuf, '(');
+    sbStr(e.externsBuf, " (");
     int ei = 0;
     if (retByPtr) { sbStr(e.externsBuf, "%__ret: ptr"); ei += 1; }
     if (fnNeedsThis) { if (ei > 0) sbStr(e.externsBuf, ", "); sbStr(e.externsBuf, "%this: ptr"); ei += 1; }
@@ -1509,9 +1509,9 @@ void ensureFuncExternDecl(ref EmitCtx e, int fnSym) {
         if (ei > 0) sbStr(e.externsBuf, ", ");
         sbStr(e.externsBuf, "...");
     }
-    sbStr(e.externsBuf, ") -> ");
+    sbStr(e.externsBuf, ") : ");
     sbStr(e.externsBuf, retByRef ? "ptr" : (retByPtr ? "void" : pirScalarTy(retTy)));
-    sbStr(e.externsBuf, (isExternC || isVariadic) ? " cc \"c\"\n" : " cc \"internal\"\n");
+    sbStr(e.externsBuf, (isExternC || isVariadic) ? ", cc \"c\"\n" : ", cc \"internal\"\n");
 }
 
 void emitCtorCall(ref EmitCtx e, int ctorSym, int thisReg, int aks, int akl, int scopeId) {
@@ -1629,7 +1629,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
             int hReg = 0; int eqReg = 0;
             emitAAKeyOps(e, keyTy, scopeId, hReg, eqReg);
             ensureRtExtern(e, "_d_aa_del_ex",
-                "extern func @_d_aa_del_ex(%aa: ptr, %key: ptr, %ksz: i64, %kk: i32, %hfn: ptr, %efn: ptr) -> i32 cc \"c\"");
+                ".proc extern @_d_aa_del_ex (%aa: ptr, %key: ptr, %ksz: i64, %kk: i32, %hfn: ptr, %efn: ptr) : i32, cc \"c\"");
             int ksz = emitConstInt(e, g_ty_u64, g_types[keyTy].size);
             int kkr = emitConstInt(e, g_ty_i32, cast(long)kkind);
             int r = freshReg(e);
@@ -2085,9 +2085,9 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
                 else sbStr(sig, pirScalarTy(pt));
             }
             if (isVariadic) sbStr(sig, ", ...");
-            sbStr(sig, ") -> ");
+            sbStr(sig, ") : ");
             sbStr(sig, retByRef ? "ptr" : (retByPtr ? "void" : pirScalarTy(retTy)));
-            sbStr(sig, (isExternC || isVariadic) ? " cc \"c\"" : " cc \"internal\"");
+            sbStr(sig, (isExternC || isVariadic) ? ", cc \"c\"" : ", cc \"internal\"");
             int sigId = internSig(e, sig.data);
             free(sig.data);
 
@@ -2200,8 +2200,8 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
         int noCtxLbl = freshLbl(e);
         int mergeLbl = freshLbl(e);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, hasCtx);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)ctxLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)noCtxLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)ctxLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)noCtxLbl); sbNl(e.bodyBuf);
 
         // Branch 1: bound method delegate (pass %__ret if indRetByPtr, then ctxReg as %this)
         emitLbl(e, ctxLbl);
@@ -2211,7 +2211,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(sig1, ", ");
             sbStr(sig1, isAggValueType(argTys[i]) ? "ptr" : pirScalarTy(argTys[i]));
         }
-        sbStr(sig1, ") -> "); sbStr(sig1, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig1, " cc \"internal\"");
+        sbStr(sig1, ") : "); sbStr(sig1, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig1, ", cc \"internal\"");
         int sigId1 = internSig(e, sig1.data);
         free(sig1.data);
         int r1 = -1;
@@ -2230,7 +2230,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
             PirVal v1; v1.reg = r1; v1.typeId = retTy; v1.isAddr = false;
             emitStoreToAddr(e, resSlot, v1, retTy);
         }
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mergeLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mergeLbl); sbNl(e.bodyBuf);
 
         // Branch 2: nested func / lambda delegate (no extra ctx param)
         emitLbl(e, noCtxLbl);
@@ -2243,7 +2243,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(sig2, isAggValueType(argTys[i]) ? "ptr" : pirScalarTy(argTys[i]));
             pcnt2 += 1;
         }
-        sbStr(sig2, ") -> "); sbStr(sig2, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig2, " cc \"internal\"");
+        sbStr(sig2, ") : "); sbStr(sig2, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig2, ", cc \"internal\"");
         int sigId2 = internSig(e, sig2.data);
         free(sig2.data);
         int r2 = -1;
@@ -2263,7 +2263,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
             PirVal v2; v2.reg = r2; v2.typeId = retTy; v2.isAddr = false;
             emitStoreToAddr(e, resSlot, v2, retTy);
         }
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mergeLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mergeLbl); sbNl(e.bodyBuf);
 
         emitLbl(e, mergeLbl);
         if (indRetByPtr) {
@@ -2289,7 +2289,7 @@ PirVal emitCallExpr(ref EmitCtx e, int nodeId, int scopeId) {
         sbStr(sig, isAggValueType(argTys[i]) ? "ptr" : pirScalarTy(argTys[i]));
         pcnt += 1;
     }
-    sbStr(sig, ") -> "); sbStr(sig, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig, " cc \"internal\"");
+    sbStr(sig, ") : "); sbStr(sig, indRetByPtr ? "void" : pirScalarTy(retTy)); sbStr(sig, ", cc \"internal\"");
     int sigId = internSig(e, sig.data);
     free(sig.data);
     sbStr(e.bodyBuf, "    ");
@@ -2328,10 +2328,9 @@ PirVal emitToCStringThen(ref EmitCtx e, int srcNode, int dgNode, int scopeId) {
     sbStr(e.bodyBuf, " = load.ptr "); sbReg(e.bodyBuf, sps); sbStr(e.bodyBuf, ", align 8\n");
     int len1 = freshReg(e);
     sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, len1);
-    sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, slen); sbStr(e.bodyBuf, ", 1 [wrap]\n");
-    ensureRtExtern(e, "malloc", "extern func @malloc(%n: i64) -> ptr cc \"c\"");
-    ensureRtExtern(e, "free", "extern func @free(%p: ptr) -> void cc \"c\"");
-    ensureRtExtern(e, "memcpy", "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"");
+    sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, slen); sbStr(e.bodyBuf, ", 1\n");
+    ensureRtExtern(e, "malloc", ".proc extern @malloc (%n: i64) : ptr, cc \"c\"");
+    ensureRtExtern(e, "free", ".proc extern @free (%p: ptr) : void, cc \"c\"");
     int buf = freshReg(e);
     sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, buf);
     sbStr(e.bodyBuf, " = call @malloc("); sbReg(e.bodyBuf, len1); sbStr(e.bodyBuf, ")\n");
@@ -2341,13 +2340,11 @@ PirVal emitToCStringThen(ref EmitCtx e, int srcNode, int dgNode, int scopeId) {
     int cpLbl = freshLbl(e);
     int dnLbl = freshLbl(e);
     sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, hasBytes);
-    sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)cpLbl);
-    sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
+    sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)cpLbl);
+    sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
     emitLbl(e, cpLbl);
-    int ign = freshReg(e);
-    sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ign);
-    sbStr(e.bodyBuf, " = call @memcpy("); sbReg(e.bodyBuf, buf); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, sptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, slen); sbStr(e.bodyBuf, ")\n");
-    sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
+    sbStr(e.bodyBuf, "    memcpy "); sbReg(e.bodyBuf, buf); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, sptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, slen); sbStr(e.bodyBuf, ", align 1\n");
+    sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
     emitLbl(e, dnLbl);
     int nulPtr = emitPtrOffsetReg(e, buf, slen, 1);
     int z8 = emitConstInt(e, g_ty_u8, 0);
@@ -2572,28 +2569,25 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             if (spEqStr(mem, "min_exp")) { res.reg = emitConstInt(e, g_ty_i32, isF32 ? -125 : -1021); res.typeId = g_ty_i32; return res; }
             if (spEqStr(mem, "max_10_exp")) { res.reg = emitConstInt(e, g_ty_i32, isF32 ? 38 : 308); res.typeId = g_ty_i32; return res; }
             if (spEqStr(mem, "min_10_exp")) { res.reg = emitConstInt(e, g_ty_i32, isF32 ? -37 : -307); res.typeId = g_ty_i32; return res; }
-            long bits = 0;
             if (isF32) {
-                if (spEqStr(mem, "max")) bits = 2139095039;
-                else if (spEqStr(mem, "min_normal")) bits = 8388608;
-                else if (spEqStr(mem, "nan")) bits = 2143289344;
-                else if (spEqStr(mem, "infinity")) bits = 2139095040;
-                else if (spEqStr(mem, "epsilon")) bits = 872415232;
-                int ir = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ir); sbStr(e.bodyBuf, " = const.i32 "); sbInt(e.bodyBuf, bits); sbNl(e.bodyBuf);
+                const(char)* lit = "f32:0x00000000";
+                if (spEqStr(mem, "max")) lit = "f32:0x7f7fffff";
+                else if (spEqStr(mem, "min_normal")) lit = "f32:0x00800000";
+                else if (spEqStr(mem, "nan")) lit = "f32:0x7fc00000";
+                else if (spEqStr(mem, "infinity")) lit = "f32:0x7f800000";
+                else if (spEqStr(mem, "epsilon")) lit = "f32:0x34000000";
                 int fr = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, fr); sbStr(e.bodyBuf, " = bitcast.f32 "); sbReg(e.bodyBuf, ir); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, fr); sbStr(e.bodyBuf, " = const.f32 "); sbStr(e.bodyBuf, lit); sbNl(e.bodyBuf);
                 res.reg = fr; res.typeId = g_ty_f32; return res;
             } else {
-                if (spEqStr(mem, "max")) bits = 9218868437227405311L;
-                else if (spEqStr(mem, "min_normal")) bits = 4503599627370496L;
-                else if (spEqStr(mem, "nan")) bits = 9221120237041090560L;
-                else if (spEqStr(mem, "infinity")) bits = 9218868437227405312L;
-                else if (spEqStr(mem, "epsilon")) bits = 4372995238176751616L;
-                int ir = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ir); sbStr(e.bodyBuf, " = const.i64 "); sbInt(e.bodyBuf, bits); sbNl(e.bodyBuf);
+                const(char)* lit = "f64:0x0000000000000000";
+                if (spEqStr(mem, "max")) lit = "f64:0x7fefffffffffffff";
+                else if (spEqStr(mem, "min_normal")) lit = "f64:0x0010000000000000";
+                else if (spEqStr(mem, "nan")) lit = "f64:0x7ff8000000000000";
+                else if (spEqStr(mem, "infinity")) lit = "f64:0x7ff0000000000000";
+                else if (spEqStr(mem, "epsilon")) lit = "f64:0x3cb0000000000000";
                 int fr = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, fr); sbStr(e.bodyBuf, " = bitcast.f64 "); sbReg(e.bodyBuf, ir); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, fr); sbStr(e.bodyBuf, " = const.f64 "); sbStr(e.bodyBuf, lit); sbNl(e.bodyBuf);
                 res.reg = fr; res.typeId = g_ty_f64; return res;
             }
         }
@@ -2684,7 +2678,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             }
             if (spEqStr(mem, "dup") || spEqStr(mem, "idup")) {
                 ensureRtExtern(e, "_d_arraydup",
-                    "extern func @_d_arraydup(%esz: i64, %src: ptr, %len: i64) -> ptr cc \"c\"");
+                    ".proc extern @_d_arraydup (%esz: i64, %src: ptr, %len: i64) : ptr, cc \"c\"");
                 int lr = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, lr);
                 sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, saddr); sbStr(e.bodyBuf, ", align 8\n");
@@ -2706,7 +2700,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         }
         if (bt > 0 && g_types[bt].kind == TypeKind.TY_AARRAY && spEqStr(mem, "length")) {
             PirVal av = emitExpr(e, g_nodes[nodeId].a, scopeId);
-            ensureRtExtern(e, "_d_aa_len", "extern func @_d_aa_len(%aa: ptr) -> i64 cc \"c\"");
+            ensureRtExtern(e, "_d_aa_len", ".proc extern @_d_aa_len (%aa: ptr) : i64, cc \"c\"");
             int r = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, r);
             sbStr(e.bodyBuf, " = call @_d_aa_len("); sbReg(e.bodyBuf, av.reg); sbStr(e.bodyBuf, ")\n");
@@ -2861,7 +2855,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         e.curDollarReg = savedDollar;
         int newLen = freshReg(e);
         sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, newLen);
-        sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, hiReg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, loReg); sbStr(e.bodyBuf, " [wrap]\n");
+        sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, hiReg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, loReg); sbNl(e.bodyBuf);
         long esz = (elemTy > 0 && g_types[elemTy].size > 0) ? g_types[elemTy].size : 1;
         int newPtr = emitPtrOffsetReg(e, basePtr, loReg, esz);
         res.reg = emitMakeSliceSlot(e, newLen, newPtr);
@@ -2893,7 +2887,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             }
             if (!isCpp && !typesConvertible(sv.typeId, ty)) {
                 ensureRtExtern(e, "_d_dynamic_cast",
-                    "extern func @_d_dynamic_cast(%obj: ptr, %ci: ptr) -> ptr cc \"c\"");
+                    ".proc extern @_d_dynamic_cast (%obj: ptr, %ci: ptr) : ptr, cc \"c\"");
                 int ciReg = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ciReg);
                 sbStr(e.bodyBuf, " = addr @__d_ci_"); sbInt(e.bodyBuf, cast(long)g_types[ty].sym); sbNl(e.bodyBuf);
@@ -2922,8 +2916,8 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             long esz = (baseTy > 0 && g_types[baseTy].size > 0) ? g_types[baseTy].size : 1;
             int bytes = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, bytes);
-            sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, l64); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbStr(e.bodyBuf, " [wrap]\n");
-            ensureRtExtern(e, "__dmd_pir_alloc", "extern func @__dmd_pir_alloc(%sz: i64) -> ptr cc \"c\"");
+            sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, l64); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbNl(e.bodyBuf);
+            ensureRtExtern(e, "__dmd_pir_alloc", ".proc extern @__dmd_pir_alloc (%sz: i64) : ptr, cc \"c\"");
             int pr = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, pr);
             sbStr(e.bodyBuf, " = call @__dmd_pir_alloc("); sbReg(e.bodyBuf, bytes); sbStr(e.bodyBuf, ")\n");
@@ -2935,7 +2929,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         if (baseTy > 0 && g_types[baseTy].kind == TypeKind.TY_CLASS && g_types[baseTy].sym > 0) {
             int cs = g_types[baseTy].sym;
             layoutClassAndVtable(cs);
-            ensureRtExtern(e, "_d_newclass", "extern func @_d_newclass(%ci: ptr) -> ptr cc \"c\"");
+            ensureRtExtern(e, "_d_newclass", ".proc extern @_d_newclass (%ci: ptr) : ptr, cc \"c\"");
             int ciReg = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ciReg);
             sbStr(e.bodyBuf, " = addr @__d_ci_"); sbInt(e.bodyBuf, cast(long)cs); sbNl(e.bodyBuf);
@@ -2956,7 +2950,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             layoutStructOrUnion(g_types[baseTy].sym);
         }
         long sz = (baseTy > 0 && g_types[baseTy].size > 0) ? g_types[baseTy].size : 8;
-        ensureRtExtern(e, "__dmd_pir_alloc", "extern func @__dmd_pir_alloc(%sz: i64) -> ptr cc \"c\"");
+        ensureRtExtern(e, "__dmd_pir_alloc", ".proc extern @__dmd_pir_alloc (%sz: i64) : ptr, cc \"c\"");
         int szr = emitConstInt(e, g_ty_u64, sz);
         int pr = freshReg(e);
         sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, pr);
@@ -3081,7 +3075,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nr);
                 sbStr(e.bodyBuf, (op == TokKind.TK_PLUSPLUS) ? " = add." : " = sub.");
                 sbStr(e.bodyBuf, pirScalarTy(lt)); sbChar(e.bodyBuf, ' ');
-                sbReg(e.bodyBuf, oldv.reg); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+                sbReg(e.bodyBuf, oldv.reg); sbStr(e.bodyBuf, ", 1\n");
             }
             PirVal nv; nv.reg = nr; nv.typeId = lt; nv.isAddr = false;
             emitStoreToAddr(e, addr, nv, lt);
@@ -3135,18 +3129,18 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             int endLbl = freshLbl(e);
             sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, lb);
             if (op == TokKind.TK_ANDAND) {
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)rhsLbl);
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)rhsLbl);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
             } else {
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl);
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)rhsLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)rhsLbl); sbNl(e.bodyBuf);
             }
             emitLbl(e, rhsLbl);
             PirVal rv = emitExpr(e, g_nodes[nodeId].b, scopeId);
             int rb = emitCoerce(e, rv, g_ty_bool);
             sbStr(e.bodyBuf, "    store.i8 "); sbReg(e.bodyBuf, rb);
             sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, slot); sbStr(e.bodyBuf, ", align 1\n");
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
             emitLbl(e, endLbl);
             return emitLoadFromAddr(e, slot, g_ty_bool);
         }
@@ -3237,9 +3231,9 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             int l1 = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, l1); sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, pair1); sbStr(e.bodyBuf, ", align 8\n");
             int totLen = freshReg(e);
-            sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, totLen); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, l0); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, l1); sbStr(e.bodyBuf, " [wrap]\n");
+            sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, totLen); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, l0); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, l1); sbNl(e.bodyBuf);
             ensureRtExtern(e, "_d_arraycatnTX",
-                "extern func @_d_arraycatnTX(%esz: i64, %cnt: i64, %slices: ptr) -> ptr cc \"c\"");
+                ".proc extern @_d_arraycatnTX (%esz: i64, %cnt: i64, %slices: ptr) : ptr, cc \"c\"");
             int er = emitConstInt(e, g_ty_u64, esz);
             int two = emitConstInt(e, g_ty_u64, 2);
             int np = freshReg(e);
@@ -3257,7 +3251,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             lv.typeId > 0 && g_types[lv.typeId].kind == TypeKind.TY_SLICE &&
             rv.typeId > 0 && g_types[rv.typeId].kind == TypeKind.TY_SLICE) {
             ensureRtExtern(e, "_d_arrayeq",
-                "extern func @_d_arrayeq(%esz: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) -> i32 cc \"c\"");
+                ".proc extern @_d_arrayeq (%esz: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\"");
             long esz = g_types[g_types[lv.typeId].elem].size;
             int er = emitConstInt(e, g_ty_u64, esz > 0 ? esz : 1);
             int laddr = ensureSliceAddr(e, lv);
@@ -3339,7 +3333,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             int hReg = 0; int eqReg = 0;
             emitAAKeyOps(e, keyTy, scopeId, hReg, eqReg);
             ensureRtExtern(e, "_d_aa_in_ex",
-                "extern func @_d_aa_in_ex(%aa: ptr, %key: ptr, %ksz: i64, %kk: i32, %hfn: ptr, %efn: ptr) -> ptr cc \"c\"");
+                ".proc extern @_d_aa_in_ex (%aa: ptr, %key: ptr, %ksz: i64, %kk: i32, %hfn: ptr, %efn: ptr) : ptr, cc \"c\"");
             int ksz = emitConstInt(e, g_ty_u64, g_types[keyTy].size);
             int kkr = emitConstInt(e, g_ty_i32, cast(long)kkind);
             int r = freshReg(e);
@@ -3362,9 +3356,9 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             if (op == TokKind.TK_MINUS && rv.typeId > 0 && g_types[rv.typeId].kind == TypeKind.TY_PTR) {
                 int a64 = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, a64); sbStr(e.bodyBuf, " = ptrtoint.i64 "); sbReg(e.bodyBuf, lv.reg); sbNl(e.bodyBuf);
                 int b64 = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, b64); sbStr(e.bodyBuf, " = ptrtoint.i64 "); sbReg(e.bodyBuf, rv.reg); sbNl(e.bodyBuf);
-                int diff = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, diff); sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, a64); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, b64); sbStr(e.bodyBuf, " [wrap]\n");
+                int diff = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, diff); sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, a64); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, b64); sbNl(e.bodyBuf);
                 if (esz > 1) {
-                    int q = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, q); sbStr(e.bodyBuf, " = div_s.i64 "); sbReg(e.bodyBuf, diff); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbStr(e.bodyBuf, " [trap]\n");
+                    int q = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, q); sbStr(e.bodyBuf, " = div_s.i64 "); sbReg(e.bodyBuf, diff); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbNl(e.bodyBuf);
                     res.reg = q;
                 } else {
                     res.reg = diff;
@@ -3448,18 +3442,18 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf);
             res.reg = r; res.typeId = ct; return res;
         }
-        if (op == TokKind.TK_PLUS)       { sbStr(e.bodyBuf, "add."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [wrap]\n"); }
-        else if (op == TokKind.TK_MINUS) { sbStr(e.bodyBuf, "sub."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [wrap]\n"); }
-        else if (op == TokKind.TK_STAR)  { sbStr(e.bodyBuf, "mul."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [wrap]\n"); }
-        else if (op == TokKind.TK_SLASH) { sbStr(e.bodyBuf, isUns ? "div_u." : "div_s."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [trap]\n"); }
-        else if (op == TokKind.TK_PERCENT){ sbStr(e.bodyBuf, isUns ? "rem_u." : "rem_s."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [trap]\n"); }
+        if (op == TokKind.TK_PLUS)       { sbStr(e.bodyBuf, "add."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_MINUS) { sbStr(e.bodyBuf, "sub."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_STAR)  { sbStr(e.bodyBuf, "mul."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_SLASH) { sbStr(e.bodyBuf, isUns ? "div_u." : "div_s."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_PERCENT){ sbStr(e.bodyBuf, isUns ? "rem_u." : "rem_s."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
         else if (op == TokKind.TK_AMP)   { sbStr(e.bodyBuf, "and."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
         else if (op == TokKind.TK_PIPE)  { sbStr(e.bodyBuf, "or.");  sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
         else if (op == TokKind.TK_CARET) { sbStr(e.bodyBuf, "xor."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
-        else if (op == TokKind.TK_SHL)   { sbStr(e.bodyBuf, "shl."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [mask]\n"); }
-        else if (op == TokKind.TK_SHR)   { sbStr(e.bodyBuf, isUns ? "shr." : "sar."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [mask]\n"); }
-        else if (op == TokKind.TK_USHR)  { sbStr(e.bodyBuf, "shr."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [mask]\n"); }
-        else                             { sbStr(e.bodyBuf, "add."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbStr(e.bodyBuf, " [wrap]\n"); }
+        else if (op == TokKind.TK_SHL)   { sbStr(e.bodyBuf, "shl."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_SHR)   { sbStr(e.bodyBuf, isUns ? "shr." : "sar."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else if (op == TokKind.TK_USHR)  { sbStr(e.bodyBuf, "shr."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
+        else                             { sbStr(e.bodyBuf, "add."); sbStr(e.bodyBuf, st); sbChar(e.bodyBuf, ' '); sbReg(e.bodyBuf, lr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rr); sbNl(e.bodyBuf); }
         res.reg = r; res.typeId = ct; return res;
     }
 
@@ -3554,17 +3548,14 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
                 int cpLbl = freshLbl(e);
                 int dnLbl = freshLbl(e);
                 sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, hasBytes);
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)cpLbl);
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)cpLbl);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
                 emitLbl(e, cpLbl);
                 int nb = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nb);
-                sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, dlen); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbStr(e.bodyBuf, " [wrap]\n");
-                ensureRtExtern(e, "memcpy", "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"");
-                int ign = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ign);
-                sbStr(e.bodyBuf, " = call @memcpy("); sbReg(e.bodyBuf, dptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, sptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, ")\n");
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, dlen); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    memcpy "); sbReg(e.bodyBuf, dptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, sptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, ", align 1\n");
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)dnLbl); sbNl(e.bodyBuf);
                 emitLbl(e, dnLbl);
             } else {
                 int idxSlot = emitAllocaScalar(e, g_ty_u64);
@@ -3573,20 +3564,20 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
                 int condLbl = freshLbl(e);
                 int bodyLbl = freshLbl(e);
                 int doneLbl = freshLbl(e);
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf);
                 emitLbl(e, condLbl);
                 int iv = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, iv); sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, idxSlot); sbStr(e.bodyBuf, ", align 8\n");
                 int cmp = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, " = cmp_lt_u.i64 "); sbReg(e.bodyBuf, iv); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, dlen); sbNl(e.bodyBuf);
-                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)doneLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)doneLbl); sbNl(e.bodyBuf);
                 emitLbl(e, bodyLbl);
                 int ep = emitPtrOffsetReg(e, dptr, iv, esz);
                 emitStoreToAddr(e, ep, rv, elemTy);
                 int nxt = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nxt); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, iv); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nxt); sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, iv); sbStr(e.bodyBuf, ", 1\n");
                 sbStr(e.bodyBuf, "    store.i64 "); sbReg(e.bodyBuf, nxt); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, idxSlot); sbStr(e.bodyBuf, ", align 8\n");
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf);
                 emitLbl(e, doneLbl);
             }
             return lv;
@@ -3599,7 +3590,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
             long esz = (elemTy > 0 && g_types[elemTy].size > 0) ? g_types[elemTy].size : 1;
             PirVal rv = emitExpr(e, g_nodes[nodeId].b, scopeId);
             ensureRtExtern(e, "_d_arrayappendcTX",
-                "extern func @_d_arrayappendcTX(%esz: i64, %arr: ptr, %n: i64) -> ptr cc \"c\"");
+                ".proc extern @_d_arrayappendcTX (%esz: i64, %arr: ptr, %n: i64) : ptr, cc \"c\"");
             int oldLen = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, oldLen);
             sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, addr); sbStr(e.bodyBuf, ", align 8\n");
@@ -3618,10 +3609,8 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
                 sbStr(e.bodyBuf, " = call @_d_arrayappendcTX("); sbReg(e.bodyBuf, er); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, addr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rlen); sbStr(e.bodyBuf, ")\n");
                 int dst = emitPtrOffsetReg(e, np, oldLen, esz);
                 int nb = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, rlen); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbStr(e.bodyBuf, " [wrap]\n");
-                ensureRtExtern(e, "memcpy", "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"");
-                int ign = freshReg(e);
-                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ign); sbStr(e.bodyBuf, " = call @memcpy("); sbReg(e.bodyBuf, dst); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, ")\n");
+                sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, " = mul.i64 "); sbReg(e.bodyBuf, rlen); sbStr(e.bodyBuf, ", "); sbInt(e.bodyBuf, esz); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    memcpy "); sbReg(e.bodyBuf, dst); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, rptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, nb); sbStr(e.bodyBuf, ", align 1\n");
             } else {
                 int er = emitConstInt(e, g_ty_u64, esz);
                 int one = emitConstInt(e, g_ty_u64, 1);
@@ -3711,16 +3700,16 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         int fLbl = freshLbl(e);
         int mLbl = freshLbl(e);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)tLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)fLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)tLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)fLbl); sbNl(e.bodyBuf);
         emitLbl(e, tLbl);
         PirVal tv = emitExpr(e, g_nodes[nodeId].b, scopeId);
         if (ty != g_ty_void) emitStoreToAddr(e, slot, tv, ty);
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
         emitLbl(e, fLbl);
         PirVal fv = emitExpr(e, g_nodes[nodeId].c, scopeId);
         if (ty != g_ty_void) emitStoreToAddr(e, slot, fv, ty);
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
         emitLbl(e, mLbl);
         if (ty == g_ty_void) return res;
         return emitLoadFromAddr(e, slot, ty);
@@ -3748,7 +3737,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         int zptr = emitConstNull(e);
         sbStr(e.bodyBuf, "    store.ptr "); sbReg(e.bodyBuf, zptr); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, aaSlot); sbStr(e.bodyBuf, ", align 8\n");
         ensureRtExtern(e, "_d_aa_get_ex",
-            "extern func @_d_aa_get_ex(%aa: ptr, %key: ptr, %ksz: i64, %vsz: i64, %kk: i32, %hfn: ptr, %efn: ptr) -> ptr cc \"c\"");
+            ".proc extern @_d_aa_get_ex (%aa: ptr, %key: ptr, %ksz: i64, %vsz: i64, %kk: i32, %hfn: ptr, %efn: ptr) : ptr, cc \"c\"");
         int ksz = emitConstInt(e, g_ty_u64, g_types[keyTy].size);
         int vsz = emitConstInt(e, g_ty_u64, g_types[valTy].size);
         int kkr = emitConstInt(e, g_ty_i32, cast(long)kkind);
@@ -3784,7 +3773,7 @@ PirVal emitExpr(ref EmitCtx e, int nodeId, int scopeId) {
         int ks = g_nodes[nodeId].kidsStart;
         int elemTy = (ty > 0 && g_types[ty].kind == TypeKind.TY_SLICE) ? g_types[ty].elem : g_ty_i64;
         long esz = (elemTy > 0 && g_types[elemTy].size > 0) ? g_types[elemTy].size : 8;
-        ensureRtExtern(e, "__dmd_pir_alloc", "extern func @__dmd_pir_alloc(%sz: i64) -> ptr cc \"c\"");
+        ensureRtExtern(e, "__dmd_pir_alloc", ".proc extern @__dmd_pir_alloc (%sz: i64) : ptr, cc \"c\"");
         int bytes = emitConstInt(e, g_ty_u64, esz * cast(long)(kl > 0 ? kl : 1));
         int buf = freshReg(e);
         sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, buf);
@@ -3972,8 +3961,8 @@ void emitLocalVarDecl(ref EmitCtx e, int varNode, int scopeId) {
         emitGlobalVar(e, sym);
         bool hasSInit = (g_nodes[varNode].b > 0 && g_nodes[g_nodes[varNode].b].kind != NodeKind.NK_VOID_INIT);
         if (hasSInit && (isAggValueType(ty) || isPointerLikeType(ty) || isFloatType(ty))) {
-            sbStr(e.dataBuf, "@__d_lstatic_done_"); sbInt(e.dataBuf, cast(long)sym);
-            sbStr(e.dataBuf, " = global i8 = 0, align 1\n");
+            sbStr(e.dataBuf, ".data @__d_lstatic_done_"); sbInt(e.dataBuf, cast(long)sym);
+            sbStr(e.dataBuf, ", i8, align 1\n    .i8 0\n.enddata\n");
             int da = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, da);
             sbStr(e.bodyBuf, " = addr @__d_lstatic_done_"); sbInt(e.bodyBuf, cast(long)sym); sbNl(e.bodyBuf);
@@ -3986,17 +3975,17 @@ void emitLocalVarDecl(ref EmitCtx e, int varNode, int scopeId) {
             int lInit = freshLbl(e);
             int lDone = freshLbl(e);
             sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, need);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)lInit);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)lDone); sbNl(e.bodyBuf);
-            sbStr(e.bodyBuf, ".L"); sbInt(e.bodyBuf, cast(long)lInit); sbStr(e.bodyBuf, ":\n");
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)lInit);
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)lDone); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "L"); sbInt(e.bodyBuf, cast(long)lInit); sbStr(e.bodyBuf, ":\n");
             int one = emitConstInt(e, g_ty_u8, 1);
             sbStr(e.bodyBuf, "    store.i8 "); sbReg(e.bodyBuf, one); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, da); sbStr(e.bodyBuf, ", align 1\n");
             int ga = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ga);
             sbStr(e.bodyBuf, " = addr @"); sbStr(e.bodyBuf, spAt(g_syms[sym].mangled)); sbNl(e.bodyBuf);
             emitInitToAddr(e, ga, g_nodes[varNode].b, ty, scopeId);
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)lDone); sbNl(e.bodyBuf);
-            sbStr(e.bodyBuf, ".L"); sbInt(e.bodyBuf, cast(long)lDone); sbStr(e.bodyBuf, ":\n");
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)lDone); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "L"); sbInt(e.bodyBuf, cast(long)lDone); sbStr(e.bodyBuf, ":\n");
         }
         return;
     }
@@ -4170,7 +4159,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
 
     if (k == NodeKind.NK_LABEL) {
         int lbl = getOrCreateGotoLabel(e, g_nodes[nodeId].name);
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)lbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)lbl); sbNl(e.bodyBuf); }
         emitLbl(e, lbl);
         e.pendingLabelName = g_nodes[nodeId].name;
         if (g_nodes[nodeId].a > 0) emitStmt(e, g_nodes[nodeId].a, scopeId);
@@ -4363,15 +4352,15 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         int eLbl = freshLbl(e);
         int mLbl = freshLbl(e);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)tLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)(g_nodes[nodeId].c > 0 ? eLbl : mLbl)); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)tLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)(g_nodes[nodeId].c > 0 ? eLbl : mLbl)); sbNl(e.bodyBuf);
         emitLbl(e, tLbl);
         emitStmt(e, g_nodes[nodeId].b, ifSc);
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
         if (g_nodes[nodeId].c > 0) {
             emitLbl(e, eLbl);
             emitStmt(e, g_nodes[nodeId].c, ifSc);
-            if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
+            if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)mLbl); sbNl(e.bodyBuf); }
         }
         emitLbl(e, mLbl);
         return;
@@ -4383,12 +4372,12 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         int hdrLbl = freshLbl(e);
         int bodyLbl = freshLbl(e);
         int endLbl = freshLbl(e);
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
         emitLbl(e, hdrLbl);
         int cb = emitCoerce(e, emitExpr(e, g_nodes[nodeId].a, wSc), g_ty_bool);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
         emitLbl(e, bodyLbl);
         e.loops[e.nLoops].breakLbl = endLbl;
         e.loops[e.nLoops].contLbl = hdrLbl;
@@ -4398,7 +4387,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         e.nLoops += 1;
         emitStmt(e, g_nodes[nodeId].b, wSc);
         e.nLoops -= 1;
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf); }
         emitLbl(e, endLbl);
         return;
     }
@@ -4408,7 +4397,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         int bodyLbl = freshLbl(e);
         int condLbl = freshLbl(e);
         int endLbl = freshLbl(e);
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbNl(e.bodyBuf);
         emitLbl(e, bodyLbl);
         e.loops[e.nLoops].breakLbl = endLbl;
         e.loops[e.nLoops].contLbl = condLbl;
@@ -4418,12 +4407,12 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         e.nLoops += 1;
         emitStmt(e, g_nodes[nodeId].b, scopeId);
         e.nLoops -= 1;
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)condLbl); sbNl(e.bodyBuf); }
         emitLbl(e, condLbl);
         int cb = emitCoerce(e, emitExpr(e, g_nodes[nodeId].a, scopeId), g_ty_bool);
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
         emitLbl(e, endLbl);
         return;
     }
@@ -4436,15 +4425,15 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         int bodyLbl = freshLbl(e);
         int stepLbl = freshLbl(e);
         int endLbl = freshLbl(e);
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
         emitLbl(e, hdrLbl);
         if (g_nodes[nodeId].b > 0) {
             int cb = emitCoerce(e, emitExpr(e, g_nodes[nodeId].b, fSc), g_ty_bool);
             sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cb);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
         } else {
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)bodyLbl); sbNl(e.bodyBuf);
         }
         emitLbl(e, bodyLbl);
         e.loops[e.nLoops].breakLbl = endLbl;
@@ -4455,10 +4444,10 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         e.nLoops += 1;
         emitStmt(e, g_nodes[nodeId].d, fSc);
         e.nLoops -= 1;
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
         emitLbl(e, stepLbl);
         if (g_nodes[nodeId].c > 0) emitExpr(e, g_nodes[nodeId].c, fSc);
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf); }
         emitLbl(e, endLbl);
         return;
     }
@@ -4496,7 +4485,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             int bodyLbl = freshLbl(e);
             int stepLbl = freshLbl(e);
             int endLbl = freshLbl(e);
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
             emitLbl(e, hdrLbl);
             PirVal cv = emitLoadFromAddr(e, curSlot, vTy);
             PirVal hv = emitLoadFromAddr(e, hiSlot, vTy);
@@ -4507,14 +4496,14 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(e.bodyBuf, pirScalarTy(vTy)); sbChar(e.bodyBuf, ' ');
             sbReg(e.bodyBuf, cv.reg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, hv.reg); sbNl(e.bodyBuf);
             sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
-            sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
+            sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
             emitLbl(e, bodyLbl);
             if (isRev) {
                 int dec = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, dec);
                 sbStr(e.bodyBuf, " = sub."); sbStr(e.bodyBuf, pirScalarTy(vTy)); sbChar(e.bodyBuf, ' ');
-                sbReg(e.bodyBuf, cv.reg); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+                sbReg(e.bodyBuf, cv.reg); sbStr(e.bodyBuf, ", 1\n");
                 PirVal dv; dv.reg = dec; dv.typeId = vTy; dv.isAddr = false;
                 emitStoreToAddr(e, curSlot, dv, vTy);
             }
@@ -4526,18 +4515,18 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             e.nLoops += 1;
             emitStmt(e, g_nodes[nodeId].b, feSc);
             e.nLoops -= 1;
-            if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
+            if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
             emitLbl(e, stepLbl);
             if (!isRev) {
                 PirVal cv2 = emitLoadFromAddr(e, curSlot, vTy);
                 int inc = freshReg(e);
                 sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, inc);
                 sbStr(e.bodyBuf, " = add."); sbStr(e.bodyBuf, pirScalarTy(vTy)); sbChar(e.bodyBuf, ' ');
-                sbReg(e.bodyBuf, cv2.reg); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+                sbReg(e.bodyBuf, cv2.reg); sbStr(e.bodyBuf, ", 1\n");
                 PirVal iv; iv.reg = inc; iv.typeId = vTy; iv.isAddr = false;
                 emitStoreToAddr(e, curSlot, iv, vTy);
             }
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
             emitLbl(e, endLbl);
             return;
         }
@@ -4692,8 +4681,8 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                 sbStr(e.bodyBuf, " = cmp_eq.i32 "); sbReg(e.bodyBuf, resReg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, twoR); sbNl(e.bodyBuf);
                 int retLbl = freshLbl(e);
                 int contLbl = freshLbl(e);
-                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, isRet); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)retLbl);
-                sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)contLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, isRet); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)retLbl);
+                sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)contLbl); sbNl(e.bodyBuf);
                 emitLbl(e, retLbl);
                 if (retSlot > 0) {
                     PirVal loaded = emitLoadFromAddr(e, retSlot, e.curRetType);
@@ -4719,8 +4708,8 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                         sbStr(e.bodyBuf, " = cmp_eq.i32 "); sbReg(e.bodyBuf, resReg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, gcode); sbNl(e.bodyBuf);
                         int nxtL = freshLbl(e);
                         int tgtL = getOrCreateGotoLabel(e, g_opapply_infos[infoIdx].gotoNames[gi]);
-                        sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, isG); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)tgtL);
-                        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)nxtL); sbNl(e.bodyBuf);
+                        sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, isG); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)tgtL);
+                        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)nxtL); sbNl(e.bodyBuf);
                         emitLbl(e, nxtL);
                     }
                 }
@@ -4799,7 +4788,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         int bodyLbl = freshLbl(e);
         int stepLbl = freshLbl(e);
         int endLbl = freshLbl(e);
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
         emitLbl(e, hdrLbl);
         PirVal curI = emitLoadFromAddr(e, idxSlot, g_ty_u64);
         int cmp = freshReg(e);
@@ -4810,14 +4799,14 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(e.bodyBuf, " = cmp_lt_u.i64 "); sbReg(e.bodyBuf, curI.reg); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, lenReg); sbNl(e.bodyBuf);
         }
         sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, cmp);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
-        sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)bodyLbl);
+        sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf);
         emitLbl(e, bodyLbl);
         int useI = curI.reg;
         if (isRev) {
             useI = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, useI);
-            sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, curI.reg); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+            sbStr(e.bodyBuf, " = sub.i64 "); sbReg(e.bodyBuf, curI.reg); sbStr(e.bodyBuf, ", 1\n");
             PirVal dv; dv.reg = useI; dv.typeId = g_ty_u64; dv.isAddr = false;
             emitStoreToAddr(e, idxSlot, dv, g_ty_u64);
         }
@@ -4838,17 +4827,17 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         e.nLoops += 1;
         emitStmt(e, g_nodes[nodeId].b, feSc);
         e.nLoops -= 1;
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)stepLbl); sbNl(e.bodyBuf); }
         emitLbl(e, stepLbl);
         if (!isRev) {
             PirVal ci2 = emitLoadFromAddr(e, idxSlot, g_ty_u64);
             int inc = freshReg(e);
             sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, inc);
-            sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, ci2.reg); sbStr(e.bodyBuf, ", 1 [wrap]\n");
+            sbStr(e.bodyBuf, " = add.i64 "); sbReg(e.bodyBuf, ci2.reg); sbStr(e.bodyBuf, ", 1\n");
             PirVal iv; iv.reg = inc; iv.typeId = g_ty_u64; iv.isAddr = false;
             emitStoreToAddr(e, idxSlot, iv, g_ty_u64);
         }
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)hdrLbl); sbNl(e.bodyBuf);
         emitLbl(e, endLbl);
         return;
     }
@@ -4915,7 +4904,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, scrutSlot); sbStr(e.bodyBuf, ", align 8\n");
         }
         int dispatchLbl = freshLbl(e);
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)dispatchLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)dispatchLbl); sbNl(e.bodyBuf);
         emitLbl(e, dispatchLbl);
         int scrut64 = 0;
         if (!isStrSw) {
@@ -4935,7 +4924,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                 int c2 = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, c2); sbStr(e.bodyBuf, " = cmp_le_s.i64 "); sbReg(e.bodyBuf, scrut64); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, hi64); sbNl(e.bodyBuf);
                 int ok = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, ok); sbStr(e.bodyBuf, " = and.i8 "); sbReg(e.bodyBuf, c1); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, c2); sbNl(e.bodyBuf);
                 int nxt = freshLbl(e);
-                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, ok); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)targetLbl); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)nxt); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, ok); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)targetLbl); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)nxt); sbNl(e.bodyBuf);
                 emitLbl(e, nxt);
             } else {
                 for (int vi = 0; vi < g_nodes[cs].kidsLen; vi++) {
@@ -4945,7 +4934,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                         PirVal vv = emitExpr(e, vn, swOuterSc);
                         int raddr = ensureSliceAddr(e, vv);
                         ensureRtExtern(e, "_d_arrayeq",
-                            "extern func @_d_arrayeq(%esz: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) -> i32 cc \"c\"");
+                            ".proc extern @_d_arrayeq (%esz: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\"");
                         int er = emitConstInt(e, g_ty_u64, 1);
                         int al = freshReg(e); sbStr(e.bodyBuf, "    "); sbReg(e.bodyBuf, al); sbStr(e.bodyBuf, " = load.i64 "); sbReg(e.bodyBuf, scrutSlot); sbStr(e.bodyBuf, ", align 8\n");
                         int aps = emitPtrOffset(e, scrutSlot, 8);
@@ -4966,12 +4955,12 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                         sbStr(e.bodyBuf, " = cmp_eq.i64 "); sbReg(e.bodyBuf, scrut64); sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, v64); sbNl(e.bodyBuf);
                     }
                     int nxt = freshLbl(e);
-                    sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, eq); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)targetLbl); sbStr(e.bodyBuf, ", .L"); sbInt(e.bodyBuf, cast(long)nxt); sbNl(e.bodyBuf);
+                    sbStr(e.bodyBuf, "    br "); sbReg(e.bodyBuf, eq); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)targetLbl); sbStr(e.bodyBuf, ", L"); sbInt(e.bodyBuf, cast(long)nxt); sbNl(e.bodyBuf);
                     emitLbl(e, nxt);
                 }
             }
         }
-        sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)defLbl); sbNl(e.bodyBuf);
+        sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)defLbl); sbNl(e.bodyBuf);
         e.terminated = true;
 
         // Emit switch body statements sequentially (preserving D fallthrough + case labels + goto case/default!)
@@ -4994,14 +4983,14 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
         for (int i = 0; i < nFlat; i++) {
             int s = flatStmts[i];
             if (curCase < nCases && caseStmts[curCase] == i) {
-                if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)caseLbls[curCase]); sbNl(e.bodyBuf); }
+                if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)caseLbls[curCase]); sbNl(e.bodyBuf); }
                 emitLbl(e, caseLbls[curCase]);
                 curCase += 1;
                 e.loops[swIdx].nextCaseLbl = (curCase < nCases) ? caseLbls[curCase] : defLbl;
                 curSc = newScope(swSc, g_scopes[scopeId].ownerSym);
                 if (g_nodes[s].a > 0) emitStmt(e, g_nodes[s].a, curSc);
             } else if (i == defIdx) {
-                if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)defLbl); sbNl(e.bodyBuf); }
+                if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)defLbl); sbNl(e.bodyBuf); }
                 emitLbl(e, defLbl);
                 e.loops[swIdx].nextCaseLbl = (curCase < nCases) ? caseLbls[curCase] : endLbl;
                 curSc = newScope(swSc, g_scopes[scopeId].ownerSym);
@@ -5011,7 +5000,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             }
         }
         e.nLoops -= 1;
-        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf); }
+        if (!e.terminated) { sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)endLbl); sbNl(e.bodyBuf); }
         emitLbl(e, endLbl);
         return;
     }
@@ -5027,7 +5016,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             }
             runDefersDownTo(e, e.loops[idx].deferBase);
             if (!e.terminated) {
-                sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)e.loops[idx].breakLbl); sbNl(e.bodyBuf);
+                sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)e.loops[idx].breakLbl); sbNl(e.bodyBuf);
                 e.terminated = true;
             }
         } else if (e.curIsOpApply) {
@@ -5050,7 +5039,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                 (targetName == 0 || e.loops[i].labelName == targetName)) {
                 runDefersDownTo(e, e.loops[i].deferBase);
                 if (!e.terminated) {
-                    sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)e.loops[i].contLbl); sbNl(e.bodyBuf);
+                    sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)e.loops[i].contLbl); sbNl(e.bodyBuf);
                     e.terminated = true;
                 }
                 jumped = true;
@@ -5088,7 +5077,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                 }
             }
             int lbl = getOrCreateGotoLabel(e, g_nodes[nodeId].name);
-            sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)lbl); sbNl(e.bodyBuf);
+            sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)lbl); sbNl(e.bodyBuf);
             e.terminated = true;
         } else if (gop == 1 || gop == 2) {
             // Find innermost enclosing switch
@@ -5099,11 +5088,11 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
             if (swIdx >= 0) {
                 if (gop == 1) {
                     // `goto default;`
-                    sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].defLbl); sbNl(e.bodyBuf);
+                    sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].defLbl); sbNl(e.bodyBuf);
                     e.terminated = true;
                 } else if (g_nodes[nodeId].a == 0) {
                     // `goto case;` -> fall through to next case
-                    sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].nextCaseLbl); sbNl(e.bodyBuf);
+                    sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].nextCaseLbl); sbNl(e.bodyBuf);
                     e.terminated = true;
                 } else {
                     // `goto case expr;` -> store expr into scrutSlot and jump to switch dispatch!
@@ -5116,7 +5105,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
                         sbStr(e.bodyBuf, "    store.i64 "); sbReg(e.bodyBuf, g64);
                         sbStr(e.bodyBuf, ", "); sbReg(e.bodyBuf, e.loops[swIdx].scrutSlot); sbStr(e.bodyBuf, ", align 8\n");
                     }
-                    sbStr(e.bodyBuf, "    jmp .L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].dispatchLbl); sbNl(e.bodyBuf);
+                    sbStr(e.bodyBuf, "    jmp L"); sbInt(e.bodyBuf, cast(long)e.loops[swIdx].dispatchLbl); sbNl(e.bodyBuf);
                     e.terminated = true;
                 }
             }
@@ -5174,7 +5163,7 @@ void emitStmt(ref EmitCtx e, int nodeId, int scopeId) {
 
     if (k == NodeKind.NK_THROW) {
         PirVal ev = emitExpr(e, g_nodes[nodeId].a, scopeId);
-        ensureRtExtern(e, "_d_throw", "extern func @_d_throw(%obj: ptr) -> void cc \"c\"");
+        ensureRtExtern(e, "_d_throw", ".proc extern @_d_throw (%obj: ptr) : void, cc \"c\"");
         sbStr(e.bodyBuf, "    call @_d_throw("); sbReg(e.bodyBuf, ev.reg); sbStr(e.bodyBuf, ")\n");
         sbStr(e.bodyBuf, "    unreachable\n");
         e.terminated = true;
@@ -5267,9 +5256,9 @@ void emitFunction(ref EmitCtx e, int fnSym) {
     e.curScope = fnScope;
 
     // Function header
-    sbStr(e.funcsBuf, isMain || isExternC ? "export func @" : "func @");
+    sbStr(e.funcsBuf, isMain || isExternC ? ".proc export @" : ".proc @");
     sbStr(e.funcsBuf, spAt(g_syms[fnSym].mangled));
-    sbChar(e.funcsBuf, '(');
+    sbStr(e.funcsBuf, " (");
 
     int argIdx = 0;
     if (retByPtr) {
@@ -5300,9 +5289,9 @@ void emitFunction(ref EmitCtx e, int fnSym) {
         if (argIdx > 0) sbStr(e.funcsBuf, ", ");
         sbStr(e.funcsBuf, "...");
     }
-    sbStr(e.funcsBuf, ") -> ");
+    sbStr(e.funcsBuf, ") : ");
     sbStr(e.funcsBuf, retByRef ? "ptr" : (retByPtr ? "void" : pirScalarTy(retTy)));
-    sbStr(e.funcsBuf, (isExternC || isMain || isVariadic) ? " cc \"c\" {\n.entry:\n" : " cc \"internal\" {\n.entry:\n");
+    sbStr(e.funcsBuf, (isExternC || isMain || isVariadic) ? ", cc \"c\"\nentry:\n" : ", cc \"internal\"\nentry:\n");
 
     if (spEqStr(g_syms[fnSym].mangled, "main")) {
         sbStr(e.bodyBuf, "    call @__d_module_init()\n");
@@ -5381,7 +5370,7 @@ void emitFunction(ref EmitCtx e, int fnSym) {
 
     sbStrN(e.funcsBuf, e.entryBuf.data, e.entryBuf.len);
     sbStrN(e.funcsBuf, e.bodyBuf.data, e.bodyBuf.len);
-    sbStr(e.funcsBuf, "}\n\n");
+    sbStr(e.funcsBuf, ".endproc\n\n");
 }
 
 void emitClassMetadata(ref EmitCtx e, int cs) {
@@ -5393,51 +5382,54 @@ void emitClassMetadata(ref EmitCtx e, int cs) {
     // Class name string
     const(char)* cname = spAt(g_syms[cs].name);
     long clen = cast(long)strlen(cname);
-    sbStr(e.dataBuf, "@__d_cname_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, " = data align 1 { ");
+    sbStr(e.dataBuf, ".rodata @__d_cname_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ", align 1\n    .bytes ");
     if (clen > 0) { sbPirEscapedBytes(e.dataBuf, cname, clen); sbStr(e.dataBuf, ", "); }
-    sbStr(e.dataBuf, "i8 0 }\n");
+    sbStr(e.dataBuf, "0\n.enddata\n");
 
     // Vtable: slot 0 = @__d_ci_<cs>, slot 1.. = virtual methods
-    sbStr(e.dataBuf, "@__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, " = data align 8 { ptr @__d_ci_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ".rodata @__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ", align 8\n    .ptr @__d_ci_"); sbInt(e.dataBuf, cast(long)cs); sbNl(e.dataBuf);
     int vStart = g_syms[cs].vtblStart;
     int vLen = g_syms[cs].vtblLen;
     for (int i = 1; i < vLen; i++) {
         int mfn = g_vtbl_entries[vStart + i];
-        sbStr(e.dataBuf, ", ptr ");
+        sbStr(e.dataBuf, "    .ptr ");
         if (mfn > 0 && g_syms[mfn].nodeId > 0 && g_nodes[g_syms[mfn].nodeId].b > 0) {
             sbChar(e.dataBuf, '@'); sbStr(e.dataBuf, spAt(g_syms[mfn].mangled));
         } else {
             sbStr(e.dataBuf, "null");
         }
+        sbNl(e.dataBuf);
     }
-    sbStr(e.dataBuf, " }\n");
+    sbStr(e.dataBuf, ".enddata\n");
 
     // Instance initializer blob: vptr at offset 0, zeroes for remainder
-    sbStr(e.dataBuf, "@__d_init_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, " = data align 8 { ptr @__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ".rodata @__d_init_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ", align 8\n    .ptr @__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs); sbNl(e.dataBuf);
     if (sz > 8) {
-        sbStr(e.dataBuf, ", zeroinit "); sbInt(e.dataBuf, sz - 8);
+        sbStr(e.dataBuf, "    .zero "); sbInt(e.dataBuf, sz - 8); sbNl(e.dataBuf);
     }
-    sbStr(e.dataBuf, " }\n");
+    sbStr(e.dataBuf, ".enddata\n");
 
     // ClassInfo matching PirClassInfo in dmd_pir_rt.c
-    sbStr(e.dataBuf, "@__d_ci_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, " = data align 8 { ptr null, ptr null, i64 ");
-    sbInt(e.dataBuf, sz);
-    sbStr(e.dataBuf, ", ptr @__d_init_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, ", i64 "); sbInt(e.dataBuf, clen);
-    sbStr(e.dataBuf, ", ptr @__d_cname_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, ", i64 "); sbInt(e.dataBuf, cast(long)vLen);
-    sbStr(e.dataBuf, ", ptr @__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs);
-    sbStr(e.dataBuf, ", i64 0, ptr null, ptr ");
+    sbStr(e.dataBuf, ".rodata @__d_ci_"); sbInt(e.dataBuf, cast(long)cs);
+    sbStr(e.dataBuf, ", align 8\n");
+    sbStr(e.dataBuf, "    .ptr null, null\n");
+    sbStr(e.dataBuf, "    .i64 "); sbInt(e.dataBuf, sz); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .ptr @__d_init_"); sbInt(e.dataBuf, cast(long)cs); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .i64 "); sbInt(e.dataBuf, clen); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .ptr @__d_cname_"); sbInt(e.dataBuf, cast(long)cs); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .i64 "); sbInt(e.dataBuf, cast(long)vLen); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .ptr @__d_vtbl_"); sbInt(e.dataBuf, cast(long)cs); sbNl(e.dataBuf);
+    sbStr(e.dataBuf, "    .i64 0\n");
+    sbStr(e.dataBuf, "    .ptr null, ");
     if (g_syms[cs].baseSym > 0) {
         sbStr(e.dataBuf, "@__d_ci_"); sbInt(e.dataBuf, cast(long)g_syms[cs].baseSym);
     } else {
         sbStr(e.dataBuf, "null");
     }
-    sbStr(e.dataBuf, " }\n");
+    sbStr(e.dataBuf, "\n.enddata\n");
 }
 
 void emitGlobalVar(ref EmitCtx e, int vs) {
@@ -5451,14 +5443,18 @@ void emitGlobalVar(ref EmitCtx e, int vs) {
     long sz = (g_types[ty].size > 0) ? g_types[ty].size : 8;
     int al = (g_types[ty].alignBytes > 0) ? g_types[ty].alignBytes : 8;
 
-    sbStr(e.dataBuf, "@"); sbStr(e.dataBuf, spAt(g_syms[vs].mangled));
-    sbStr(e.dataBuf, " = global ");
+    sbStr(e.dataBuf, ".data @"); sbStr(e.dataBuf, spAt(g_syms[vs].mangled));
     if (isAggValueType(ty)) {
-        sbChar(e.dataBuf, '['); sbInt(e.dataBuf, sz); sbStr(e.dataBuf, " x i8] = zeroinit, align ");
+        sbStr(e.dataBuf, ", array("); sbInt(e.dataBuf, sz); sbStr(e.dataBuf, ", i8), align ");
+        sbInt(e.dataBuf, cast(long)al);
+        sbStr(e.dataBuf, "\n    .zero\n.enddata\n");
     } else {
-        sbStr(e.dataBuf, pirScalarTy(ty));
-        if (isPointerLikeType(ty)) sbStr(e.dataBuf, " = null, align ");
-        else if (isFloatType(ty)) sbStr(e.dataBuf, " = 0.0, align ");
+        const(char)* st = pirScalarTy(ty);
+        sbStr(e.dataBuf, ", "); sbStr(e.dataBuf, st); sbStr(e.dataBuf, ", align ");
+        sbInt(e.dataBuf, cast(long)al);
+        sbStr(e.dataBuf, "\n    ."); sbStr(e.dataBuf, st); sbChar(e.dataBuf, ' ');
+        if (isPointerLikeType(ty)) sbStr(e.dataBuf, "null");
+        else if (isFloatType(ty)) sbStr(e.dataBuf, "0.0");
         else {
             long iv = 0;
             int gnode = g_syms[vs].nodeId;
@@ -5473,19 +5469,18 @@ void emitGlobalVar(ref EmitCtx e, int vs) {
                     else if (bits == 32) iv = cast(long)(cast(int)iv);
                 }
             }
-            sbStr(e.dataBuf, " = "); sbInt(e.dataBuf, iv); sbStr(e.dataBuf, ", align ");
+            sbInt(e.dataBuf, iv);
         }
+        sbStr(e.dataBuf, "\n.enddata\n");
     }
-    sbInt(e.dataBuf, cast(long)al);
-    sbNl(e.dataBuf);
 }
 
 void emitWholeProgram(const(char)* outPath) {
     EmitCtx e;
     emitInit(e);
 
-    sbStr(e.typesBuf, "type @__d_slice = { i64, ptr }\n");
-    sbStr(e.typesBuf, "type @__d_delegate = { ptr, ptr }\n");
+    sbStr(e.typesBuf, ".type @__d_slice, struct\n    .field i64\n    .field ptr\n.endtype\n");
+    sbStr(e.typesBuf, ".type @__d_delegate, struct\n    .field ptr\n    .field ptr\n.endtype\n");
 
     // 0. Pre-register all defined function & global mangled names so we never emit a conflicting extern decl
     for (int i = 0; i < g_n_emit_funcs; i++) {
@@ -5568,16 +5563,16 @@ void emitWholeProgram(const(char)* outPath) {
             }
             if (e.bodyBuf.len > 0) {
                 nInitFns += 1;
-                sbStr(e.funcsBuf, "func @__d_ginit_"); sbInt(e.funcsBuf, cast(long)nInitFns);
-                sbStr(e.funcsBuf, "() -> void cc \"internal\" {\n.entry:\n");
+                sbStr(e.funcsBuf, ".proc @__d_ginit_"); sbInt(e.funcsBuf, cast(long)nInitFns);
+                sbStr(e.funcsBuf, " () : void, cc \"internal\"\nentry:\n");
                 sbStrN(e.funcsBuf, e.entryBuf.data, e.entryBuf.len);
                 sbStrN(e.funcsBuf, e.bodyBuf.data, e.bodyBuf.len);
-                sbStr(e.funcsBuf, "    ret\n}\n\n");
+                sbStr(e.funcsBuf, "    ret\n.endproc\n\n");
                 sbStr(modInitCalls, "    call @__d_ginit_"); sbInt(modInitCalls, cast(long)nInitFns); sbStr(modInitCalls, "()\n");
             }
         }
     }
-    sbStr(e.funcsBuf, "func @__d_module_init() -> void cc \"internal\" {\n.entry:\n");
+    sbStr(e.funcsBuf, ".proc @__d_module_init () : void, cc \"internal\"\nentry:\n");
     sbStrN(e.funcsBuf, modInitCalls.data, modInitCalls.len);
     // Call module-level `static this()` / `shared static this()` constructors (e.g. dmd.tokens!)
     for (int i = 0; i < g_n_emit_funcs; i++) {
@@ -5589,7 +5584,7 @@ void emitWholeProgram(const(char)* outPath) {
             sbStr(e.funcsBuf, "    call @"); sbStr(e.funcsBuf, spAt(g_syms[fs].mangled)); sbStr(e.funcsBuf, "()\n");
         }
     }
-    sbStr(e.funcsBuf, "    ret\n}\n\n");
+    sbStr(e.funcsBuf, "    ret\n.endproc\n\n");
     free(modInitCalls.data);
 
     // Emit any functions/classes instantiated during @__d_module_init (e.g. IIFE lambdas!)
@@ -5604,19 +5599,19 @@ void emitWholeProgram(const(char)* outPath) {
         int ft = g_syms[dmainSym].typeId;
         int retTy = (ft > 0) ? g_types[ft].elem : g_ty_void;
         int plen = (ft > 0) ? g_types[ft].pLen : 0;
-        sbStr(e.funcsBuf, "export func @main(%argc: i32, %argv: ptr) -> i32 cc \"c\" {\n.entry:\n");
+        sbStr(e.funcsBuf, ".proc export @main (%argc: i32, %argv: ptr) : i32, cc \"c\"\nentry:\n");
         sbStr(e.funcsBuf, "    call @__d_module_init()\n");
         if (plen == 1) {
             ensureRtExtern(e, "_d_run_main_args",
-                "extern func @_d_run_main_args(%argc: i32, %argv: ptr, %fn: ptr) -> i32 cc \"c\"");
+                ".proc extern @_d_run_main_args (%argc: i32, %argv: ptr, %fn: ptr) : i32, cc \"c\"");
             sbStr(e.funcsBuf, "    %fn = addr @_Dmain\n");
             sbStr(e.funcsBuf, "    %rc = call @_d_run_main_args(%argc, %argv, %fn)\n");
-            sbStr(e.funcsBuf, "    ret %rc\n}\n\n");
+            sbStr(e.funcsBuf, "    ret %rc\n.endproc\n\n");
         } else {
             if (retTy == g_ty_void) {
-                sbStr(e.funcsBuf, "    call @_Dmain()\n    ret 0\n}\n\n");
+                sbStr(e.funcsBuf, "    call @_Dmain()\n    ret 0\n.endproc\n\n");
             } else {
-                sbStr(e.funcsBuf, "    %rc = call @_Dmain()\n    ret %rc\n}\n\n");
+                sbStr(e.funcsBuf, "    %rc = call @_Dmain()\n    ret %rc\n.endproc\n\n");
             }
         }
     }
@@ -5625,9 +5620,9 @@ void emitWholeProgram(const(char)* outPath) {
     void* fp = (outPath != null) ? fopen(outPath, "wb") : g_stdout;
     if (fp == null) fatalFileLine(outPath, 0, "cannot open output PIR file");
 
-    fprintf(fp, "// Generated by d_s0 (D Stage-0 bootstrap compiler) -> PIR v1.0.0 HIR\n");
+    fprintf(fp, "; Generated by d_s0 (D Stage-0 bootstrap compiler) -> PIR v1.0.0 HIR\n");
     if (g_target_triple != 0) {
-        fprintf(fp, "target \"%s\"\n\n", spAt(g_target_triple));
+        fprintf(fp, ".target \"%s\"\n\n", spAt(g_target_triple));
     }
     if (e.typesBuf.len > 0)   fprintf(fp, "%s\n", e.typesBuf.data);
     if (e.sigsBuf.len > 0)    fprintf(fp, "%s\n", e.sigsBuf.data);

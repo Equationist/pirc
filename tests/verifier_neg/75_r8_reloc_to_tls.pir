@@ -1,10 +1,14 @@
-// Reject static relocation taking address of a TLS global
-target "aarch64-apple-darwin"
+; Reject static relocation taking address of a TLS global
+.target "aarch64-apple-darwin"
 
-@tls_x = tls i64 = 1, align 8
-@bad = global ptr = @tls_x, align 8
+.tls @tls_x, i64, align 8
+    .i64 1
+.enddata
+.data @bad, ptr, align 8
+    .ptr @tls_x
+.enddata
 
-export func @f() -> i64 {
-.entry:
+.proc export @f () : i64
+entry:
     ret 0
-}
+.endproc

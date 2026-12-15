@@ -1,16 +1,16 @@
-// EXPECT-ERR: overlapping or duplicate switch case range
-target "aarch64-apple-darwin"
+; EXPECT-ERR: overlapping or duplicate switch case range
+.target "aarch64-apple-darwin"
 
-func @f(%x: i32) -> i32 {
-.entry:
-    switch.i32 %x, default .d [
-        1..10 -> .a,
-        5..15 -> .b
-    ]
-.a:
+.proc @f (%x: i32) : i32
+entry:
+    switch.i32 %x, d
+        .range_u 1, 10, a
+        .range_u 5, 15, b
+    .endswitch
+a:
     ret 1
-.b:
+b:
     ret 2
-.d:
+d:
     ret 0
-}
+.endproc

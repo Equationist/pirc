@@ -9,8 +9,8 @@ Mirroring `frontends/zig-pir` and `frontends/blaise-pir`, **no upstream `harec` 
 1. `frontends/hare-pir/Makefile` clones unmodified upstream `harec` (`HAREC_VERSION`, e.g., `0.26.3`) into gitignored `build/upstream/harec` (or uses `HAREC_SRC`).
 2. Only `harec`'s **13 pure frontend files** (`lex.c`, `parse.c`, `check.c`, `eval.c`, `expr.c`, `types.c`, `type_store.c`, `typedef.c`, `scope.c`, `mod.c`, `identifier.c`, `utf8.c`, `util.c`) are compiled and linked — `harec`'s QBE backend (`gen.c`, `genutil.c`, `qbe.c`, `qinstr.c`, `qtype.c`, `emit.c`) is completely bypassed and not even compiled.
 3. `src/main.c` drives `harec`'s unmodified frontend (`lex_init` → `parse` → `check` → optional `emit_typedefs`), then invokes `gen_pir` and `pirc`.
-4. `src/pir_types.c` maps Hare types directly to PIR v1.0.0 scalar types (`i8`..`i64`, `f32`/`f64`, `ptr`, `va_list`) and structural aggregates (`layout`, `{ ptr, i64, i64 }`, `[N x T]`, `union`, tagged-union ABI layouts, and deduplicated `sig` descriptors).
-5. `src/gen_pir.c` lowers Hare's checked expressions directly into idiomatic PIR v1.0.0 HIR (`switch.<I>`, `alloca va_list` / `va_start` / `va_arg` / `va_arg_buf` / `va_copy` / `va_end`, `byval`/`retbuf`, `ptr_add`, `memcpy`/`memmove`/`memset`, `file`/`loc` debug locations, `tls`, and `.init_array`/`.fini_array`).
+4. `src/pir_types.c` maps Hare types directly to PIR v1.0.0 scalar types (`i8`..`i64`, `f32`/`f64`, `ptr`, `va_list`) and structural aggregates (`.type` `layout`, slice `struct` (`ptr`, `i64`, `i64`), `array(N, T)`, `union`, tagged-union ABI layouts, and deduplicated `.sig` descriptors).
+5. `src/gen_pir.c` lowers Hare's checked expressions directly into idiomatic PIR v1.0.0 HIR (`switch.<I>`, `alloca va_list` / `va_start` / `va_arg` / `va_arg_buf` / `va_copy` / `va_end`, `byval`/`retbuf`, `ptr_add`, `memcpy`/`memmove`/`memset`, `.file`/`.loc` debug locations, `.tls`, and `.init_array`/`.fini_array`).
 6. `runtime/hare_pir_rt.c` provides a portable strict-C99 implementation of Hare's compiler-required `rt.*` primitives (`rt.abort`, `rt.abort_fixed`, `rt.ensure`, `rt.unensure`, `rt.malloc`, `rt.free`, `rt.memcpy`, `rt.memmove`, `rt.memset`, `rt.strcmp`), while `runtime/hare_pir_rt_interp.pir` provides a pure-PIR runtime for `pirc --interp`.
 
 To track a newer upstream `harec` release, bump `HAREC_VERSION` (or set `HAREC_SRC=/path/to/harec`) and rebuild; only the bridge files in `frontends/hare-pir/` live in this repository.
@@ -50,7 +50,7 @@ make test-hare
 - `-O0 | -O1 | -O2` — `pirc` optimization level
 - `--target=<triple>` — PIR target triple (default: host triple)
 - `--pirc=<path>` — Override `pirc` binary path (or set `$PIRC`)
-- `-g | --debug` — Emit PIR `file`/`loc` debug locations
+- `-g | --debug` — Emit PIR `.file`/`.loc` debug locations
 - `-o | --output <path>` — Output file path
 - `-l<lib>` — Extra link library
 - `--no-rt` — Do not auto-link `runtime/hare_pir_rt.c`

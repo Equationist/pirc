@@ -61,18 +61,22 @@ done
 
 # 2. Verify native OpenBSD ELF TLS relocations across x86_64, aarch64, riscv64, sparc64
 cat > "$TMPDIR_B/tls_bsd.pir" << 'EOF'
-target "x86_64-unknown-openbsd"
-@t_init = tls i32 = 42, align 4
-@t_zero = tls i32 = zeroinit, align 4
-export func @read_tls() -> i32 cc "c" nounwind {
-.entry:
+.target "x86_64-unknown-openbsd"
+.tls @t_init, i32, align 4
+    .i32 42
+.enddata
+.tls @t_zero, i32, align 4
+    .zero
+.enddata
+.proc export @read_tls () : i32, cc "c", nounwind
+entry:
     %p0 = addr @t_init
     %p1 = addr @t_zero
     %a = load.i32 %p0, align 4
     %b = load.i32 %p1, align 4
-    %s = add.i32 %a, %b [wrap]
+    %s = add.i32 %a, %b
     ret %s
-}
+.endproc
 EOF
 
 check_tls() {

@@ -17,23 +17,23 @@
 
 int main(void) {
     const char *src =
-        "target \"x86_64-unknown-linux-gnu\"\n"
-        "func @cfg_test(%c: i8) -> i32 {\n"
-        ".entry:\n"
-        "    br %c, .left, .right\n"
-        ".left:\n"
-        "    jmp .merge\n"
-        ".right:\n"
-        "    jmp .merge\n"
-        ".merge:\n"
-        "    br %c, .loop, .exit\n"
-        ".loop:\n"
-        "    br %c, .loop, .exit\n"
-        ".exit:\n"
+        ".target \"x86_64-unknown-linux-gnu\"\n"
+        ".proc @cfg_test (%c: i8) : i32\n"
+        "entry:\n"
+        "    br %c, left, right\n"
+        "left:\n"
+        "    jmp merge\n"
+        "right:\n"
+        "    jmp merge\n"
+        "merge:\n"
+        "    br %c, loop, exit\n"
+        "loop:\n"
+        "    br %c, loop, exit\n"
+        "exit:\n"
         "    ret 0\n"
-        ".dead:\n"
+        "dead:\n"
         "    unreachable\n"
-        "}\n";
+        ".endproc\n";
 
     PirModule mod;
     pir_module_init(&mod);
@@ -51,7 +51,7 @@ int main(void) {
     pir_cfg_build(&cfg, fn);
     pir_dom_build(&dom, &cfg);
 
-    /* Blocks: 0=.entry, 1=.left, 2=.right, 3=.merge, 4=.loop, 5=.exit, 6=.dead */
+    /* Blocks: 0=entry, 1=left, 2=right, 3=merge, 4=loop, 5=exit, 6=dead */
     assert(cfg.num_blocks == 7u);
     assert(cfg.rpo_len == 6u);
     assert(cfg.reachable[0] && cfg.reachable[1] && cfg.reachable[2] &&
@@ -61,9 +61,9 @@ int main(void) {
     assert(dom.idom[0] == 0u);
     assert(dom.idom[1] == 0u);
     assert(dom.idom[2] == 0u);
-    assert(dom.idom[3] == 0u);  /* .entry immediately dominates .merge across diamond */
-    assert(dom.idom[4] == 3u);  /* .merge dominates .loop */
-    assert(dom.idom[5] == 3u);  /* .merge dominates .exit (reachable via .merge and .loop) */
+    assert(dom.idom[3] == 0u);  /* entry immediately dominates merge across diamond */
+    assert(dom.idom[4] == 3u);  /* merge dominates loop */
+    assert(dom.idom[5] == 3u);  /* merge dominates exit (reachable via merge and loop) */
     assert(dom.idom[6] == PIR_INVALID_ID);
 
     assert(pir_dom_dominates(&dom, 0u, 5u));

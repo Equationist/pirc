@@ -32,7 +32,7 @@ struct pir_agg_entry {
 
 struct pir_sig_entry {
 	char *pir_name; /* e.g. "__hsig_0" */
-	char *body;     /* "(...) -> ... cc \"c\" ..." */
+	char *body;     /* "(...) : ..., cc \"c\" ..." */
 };
 
 struct pir_type_reg {
@@ -46,12 +46,10 @@ struct pir_type_reg {
 	size_t nsigs, cap_sigs;
 
 	int helper_id;
-	bool ext_i32;
 	bool has_valist_ret;
 };
 
 void pir_type_reg_init(struct pir_type_reg *reg);
-void pir_type_reg_set_target(struct pir_type_reg *reg, const char *target_triple);
 void pir_type_reg_free(struct pir_type_reg *reg);
 
 /* Unwrap aliases, errors, and flexible constant types */
@@ -72,26 +70,26 @@ bool pir_vkind_is_float(enum pir_vkind k);
 bool pir_vkind_is_int(enum pir_vkind k);
 unsigned pir_vkind_bits(enum pir_vkind k);
 
-/* Optional C-ABI signext/zeroext attribute for sub-word integers */
-const char *hare_abi_ext_attr(const struct pir_type_reg *reg, const struct type *t);
+/* Optional C-ABI signext/zeroext attribute ("signext", "zeroext", or NULL) for i8/i16/i32. */
+const char *hare_abi_ext_attr(const struct type *t);
 
-/* Ensure a PIR `type @...` exists for an aggregate Hare type; returns symbol name (without '@'). */
+/* Ensure a PIR `.type @...` exists for an aggregate Hare type; returns symbol name (without '@'). */
 const char *pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t);
 
-/* Ensure wrapper `type @__hare_valist_ret = { va_list }` exists for valist retbuf returns. */
+/* Ensure wrapper `.type @__hare_valist_ret, struct` exists for valist retbuf returns. */
 const char *pir_type_intern_valist_ret(struct pir_type_reg *reg);
 
 /* Format a Hare type as a PIR field type (scalar, va_list, or @__ht_N). */
 void pir_format_field_type(struct pir_type_reg *reg, struct pir_buf *b, const struct type *t);
 
-/* Format a Hare function type's PIR signature body: "(...) -> ... cc \"c\" [signext|zeroext]" */
+/* Format a Hare function type's PIR signature body: "(...) : ..., cc \"c\"[, signext|zeroext]" */
 void pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
                               const struct type *fntype);
 
-/* Intern a PIR `sig @__hsig_N = ...` for a Hare function type; returns symbol name (without '@'). */
+/* Intern a PIR `.sig @__hsig_N ...` for a Hare function type; returns symbol name (without '@'). */
 const char *pir_type_intern_sig(struct pir_type_reg *reg, const struct type *fntype);
 
-/* Intern a PIR `sig @__hsig_N = <raw_body>`; returns symbol name (without '@'). */
+/* Intern a PIR `.sig @__hsig_N <raw_body>`; returns symbol name (without '@'). */
 const char *pir_type_intern_raw_sig(struct pir_type_reg *reg, const char *body);
 
 #endif

@@ -240,7 +240,7 @@ package body Cg_Expr_Checks is
             GSym : constant String := "@ada_sv_" & Img (Next_Sym_Id (Ctx.E));
             A    : constant String := Next_Reg (Ctx.E, "sva");
          begin
-            Add_Global_Decl (Ctx.E, GSym, GSym & " = global " & Pir_Ty & " = zeroinit, align " & Img (Al));
+            Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero ("", GSym, Pir_Ty, Al));
             Emit_Inst (Ctx.E, A & " = addr " & GSym);
             Emit_Inst (Ctx.E, "store." & Pir_Ty & " " & Val_Reg & ", " & A & ", align " & Img (Al));
             Ptr_Out     := To_Unbounded_String (GSym);
@@ -684,13 +684,13 @@ package body Cg_Expr_Checks is
       SR.Pir_Type   := To_Unbounded_String (Pir_Ty);
       SR.Align      := Al;
       SR.Owner_Subp := Ctx.Cur_Subp_Key;
-      -- Export deterministic global [2 x Pir_Ty] for cross-CU library subtypes
+      -- Export deterministic global array(2, Pir_Ty) for cross-CU library subtypes
       if SR.Is_Global and then Export_Sym'Length > 0 then
          declare
             GA : constant String := Next_Reg (Ctx.E, "srga");
          begin
             Add_Global_Decl (Ctx.E, Export_Sym,
-              "export " & Export_Sym & " = global [2 x " & Pir_Ty & "] = zeroinit, align " & Img (Al));
+              Format_Data_Zero ("export", Export_Sym, "array(2, " & Pir_Ty & ")", Al));
             Emit_Inst (Ctx.E, GA & " = addr " & Export_Sym);
             Emit_Store_Range_Pair (Ctx, GA, Lo_Reg, Hi_Reg, Pir_Ty, Al, "srg");
             SR.Ext_Pair_Sym := To_Unbounded_String (Export_Sym);
@@ -706,7 +706,7 @@ package body Cg_Expr_Checks is
          declare
             Pair : constant String := Next_Reg (Ctx.E, "srpr");
          begin
-            Emit_Entry_Alloca (Ctx.E, Pair & " = alloca [2 x " & Pir_Ty & "], align " & Img (Al));
+            Emit_Entry_Alloca (Ctx.E, Pair & " = alloca array(2, " & Pir_Ty & "), align " & Img (Al));
             Emit_Store_Range_Pair (Ctx, Pair, Lo_Reg, Hi_Reg, Pir_Ty, Al, "srp");
             Emit_Capture_To_Frame_Slot (Ctx, CS, Pair, "srcf");
             SR.Cap_Slot := CS;
@@ -785,7 +785,7 @@ package body Cg_Expr_Checks is
       function Load_Ext_Pair (Sym : String; PT : String; Al : Natural) return Boolean is
          GA : constant String := Next_Reg (Ctx.E, "srxa");
       begin
-         Add_Global_Decl (Ctx.E, Sym, "extern " & Sym & " = global [2 x " & PT & "], align " & Img (Al));
+         Add_Global_Decl (Ctx.E, Sym, Format_Extern_Data (Sym, "array(2, " & PT & ")", Al));
          Emit_Inst (Ctx.E, GA & " = addr " & Sym);
          Emit_Load_Range_Pair (Ctx, GA, PT, Al, "srx", Loc_Lo, Loc_Hi);
          Loc_PT := To_Unbounded_String (PT);
@@ -913,7 +913,7 @@ package body Cg_Expr_Checks is
          LV    : constant String := Next_Reg (Ctx.E, "sdxv");
          Arr_N : constant Natural := Max_Nat (8, Max_Nat (Disc_Idx, Count_Record_Discs (Ctx, Rec_Type)));
       begin
-         Add_Global_Decl (Ctx.E, Sym, "extern " & Sym & " = global [" & Img (Arr_N) & " x i64], align 8");
+         Add_Global_Decl (Ctx.E, Sym, Format_Extern_Data (Sym, "array(" & Img (Arr_N) & ", i64)", 8));
          Emit_Inst (Ctx.E, GA & " = addr " & Sym);
          Emit_Inst (Ctx.E, EP & " = elem_ptr i64, " & GA & ", " & Img (Disc_Idx - 1));
          Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align 8");
@@ -1122,7 +1122,7 @@ package body Cg_Expr_Checks is
                GA  : constant String := Next_Reg (Ctx.E, "vsrga");
             begin
                Add_Global_Decl (Ctx.E, Exp_Sym,
-                 "export " & Exp_Sym & " = global [2 x " & PT & "] = zeroinit, align " & Img (Al));
+                 Format_Data_Zero ("export", Exp_Sym, "array(2, " & PT & ")", Al));
                Emit_Inst (Ctx.E, GA & " = addr " & Exp_Sym);
                Emit_Store_Range_Pair (Ctx, GA, LoV, HiV, PT, Al, "vsrg");
                SR.Ext_Pair_Sym := To_Unbounded_String (Exp_Sym);
@@ -1139,7 +1139,7 @@ package body Cg_Expr_Checks is
                   HiV  : constant String := Load_Saved_Slot (Ctx, To_String (SR.Hi_Ptr), PT, Al, False);
                   Pair : constant String := Next_Reg (Ctx.E, "vsrpr");
                begin
-                  Emit_Entry_Alloca (Ctx.E, Pair & " = alloca [2 x " & PT & "], align " & Img (Al));
+                  Emit_Entry_Alloca (Ctx.E, Pair & " = alloca array(2, " & PT & "), align " & Img (Al));
                   Emit_Store_Range_Pair (Ctx, Pair, LoV, HiV, PT, Al, "vsrp");
                   Emit_Capture_To_Frame_Slot (Ctx, CS, Pair, "vsrcf");
                   SR.Cap_Slot := CS;
@@ -1163,7 +1163,7 @@ package body Cg_Expr_Checks is
             declare
                GA : constant String := Next_Reg (Ctx.E, "vsdga");
             begin
-               Add_Global_Decl (Ctx.E, Exp_Sym, "export " & Exp_Sym & " = global [" & Img (Arr_N) & " x i64] = zeroinit, align 8");
+               Add_Global_Decl (Ctx.E, Exp_Sym, Format_Data_Zero ("export", Exp_Sym, "array(" & Img (Arr_N) & ", i64)", 8));
                Emit_Inst (Ctx.E, GA & " = addr " & Exp_Sym);
                Emit_Store_Disc_Array (Ctx, GA, SD, DTs, Is_Glob => True, Prefix => "vsdep");
                SD.Ext_Arr_Sym := To_Unbounded_String (Exp_Sym);
@@ -1178,7 +1178,7 @@ package body Cg_Expr_Checks is
                declare
                   Arr : constant String := Next_Reg (Ctx.E, "vsdar");
                begin
-                  Emit_Entry_Alloca (Ctx.E, Arr & " = alloca [" & Img (Arr_N) & " x i64], align 8");
+                  Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align 8");
                   Emit_Store_Disc_Array (Ctx, Arr, SD, DTs, Is_Glob => False, Prefix => "vsdep");
                   Emit_Capture_To_Frame_Slot (Ctx, CS, Arr, "vsdcf");
                   SD.Cap_Slot := CS;
@@ -1292,7 +1292,7 @@ package body Cg_Expr_Checks is
                   GA  : constant String := Next_Reg (Ctx.E, "isga");
                begin
                   if SR.Is_Global and then Length (SR.Ext_Pair_Sym) = 0 then
-                     Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global [2 x " & PT & "] = zeroinit, align " & Img (Al));
+                     Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(2, " & PT & ")", Al));
                      Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                      Emit_Store_Range_Pair (Ctx, GA, LoV, HiV, PT, Al, "isg");
                      SR.Ext_Pair_Sym := To_Unbounded_String (Sym);
@@ -1314,7 +1314,7 @@ package body Cg_Expr_Checks is
             begin
                if SD.Is_Global and then Length (SD.Ext_Arr_Sym) = 0 then
                   Collect_Record_Disc_Types (Ctx, RT, DTs);
-                  Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global [" & Img (Arr_N) & " x i64] = zeroinit, align 8");
+                  Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", 8));
                   Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                   Emit_Store_Disc_Array (Ctx, GA, SD, DTs, Is_Glob => True, Prefix => "isd");
                   SD.Ext_Arr_Sym := To_Unbounded_String (Sym);
@@ -1342,7 +1342,7 @@ package body Cg_Expr_Checks is
                               GA  : constant String := Next_Reg (Ctx.E, "iaga");
                            begin
                               if SR.Is_Global then
-                                 Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global [2 x " & PT & "] = zeroinit, align " & Img (Al));
+                                 Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(2, " & PT & ")", Al));
                                  Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                                  Emit_Store_Range_Pair (Ctx, GA, LoV, HiV, PT, Al, "iag");
                               end if;
@@ -2670,7 +2670,7 @@ package body Cg_Expr_Checks is
                            Sym : constant String := "@ada_sd__" & Qualified_Ada_Name (SN_R);
                            GA  : constant String := Next_Reg (Ctx.E, "sdga");
                         begin
-                           Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global [" & Img (Arr_N) & " x i64] = zeroinit, align 8");
+                           Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", 8));
                            Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                            Emit_Store_Disc_Array (Ctx, GA, SD, Disc_Ada_Ts, Is_Glob => True, Prefix => "sdeg");
                            SD.Ext_Arr_Sym := To_Unbounded_String (Sym);
@@ -2688,7 +2688,7 @@ package body Cg_Expr_Checks is
                   declare
                      Arr : constant String := Next_Reg (Ctx.E, "sdar");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Arr & " = alloca [" & Img (Arr_N) & " x i64], align 8");
+                     Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align 8");
                      Emit_Store_Disc_Array (Ctx, Arr, SD, Disc_Ada_Ts, Is_Glob => False, Prefix => "sdep");
                      Emit_Capture_To_Frame_Slot (Ctx, CS, Arr, "sdcf");
                      SD.Cap_Slot := CS;
@@ -3541,7 +3541,7 @@ package body Cg_Expr_Checks is
                            CA      : Unbounded_String;
                            CV      : constant String := Next_Reg (Ctx.E, "ercv");
                         begin
-                           Add_Global_Decl (Ctx.E, CSym, "extern " & CSym & " = global i8, align 1");
+                           Add_Global_Decl (Ctx.E, CSym, Format_Extern_Data (CSym, "i8", 1));
                            CA := To_Unbounded_String (Emit_Sym_Addr (Ctx, CSym, Is_Disp, "erca"));
                            Emit_Inst (Ctx.E, CV & " = load.i8 " & To_String (CA) & ", align 1");
                            return CV;
@@ -3562,7 +3562,7 @@ package body Cg_Expr_Checks is
                            CA   : Unbounded_String;
                            CV   : constant String := Next_Reg (Ctx.E, "epcv");
                         begin
-                           Add_Global_Decl (Ctx.E, CSym, "extern " & CSym & " = global i8, align 1");
+                           Add_Global_Decl (Ctx.E, CSym, Format_Extern_Data (CSym, "i8", 1));
                            CA := To_Unbounded_String (Emit_Sym_Addr (Ctx, CSym, True, "epca"));
                            Emit_Inst (Ctx.E, CV & " = load.i8 " & To_String (CA) & ", align 1");
                            return CV;

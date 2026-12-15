@@ -110,11 +110,12 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
         va_save_bytes = (uint64_t)(8u - mf->va_fixed_gp) * 8u;
     }
 
-    bool need_frame = mf->has_calls || mf->has_alloca_dyn || mf->is_variadic ||
+    bool has_dbg    = (mf->pir_fn && mf->pir_fn->dbg_id != PIR_INVALID_ID);
+    bool need_frame = has_dbg || mf->has_calls || mf->has_alloca_dyn || mf->is_variadic ||
                       mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u ||
                       mf->max_out_args_bytes > 0u;
     bool need_ra    = mf->has_calls;
-    bool use_fp     = mf->has_alloca_dyn || mf->is_variadic;
+    bool use_fp     = has_dbg || mf->has_alloca_dyn || mf->is_variadic;
 
     uint64_t cur_neg = 0u;
     uint64_t total_frame = 0u;
@@ -145,6 +146,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
         use_fp = true;
     }
     mf->local_frame_size = total_frame;
+    mf->omit_fp = !(need_frame && use_fp);
 
     MPReg   frame_base = (need_frame && use_fp) ? RV32_FP_REG : RV32_SP;
     int64_t frame_bias = (need_frame && !use_fp) ? (int64_t)total_frame : 0;

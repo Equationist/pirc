@@ -1,8 +1,8 @@
-// MODE: LIR
-// R12: RV32 multi_ret(i8, f64, size 9, align 8) omits alignment padding
-target "riscv32-unknown-linux-gnu"
-export func @callee(%out: ptr) -> void cc "c" multi_ret(i8, f64, size 9, align 8) {
-.e:
-  store.i8 7, %out, align 1
-  ret
-}
+; MODE: LIR
+; R12: Reject cc "c" multi-value return exceeding target abi_max_multi_ret_regs (2 on RV32).
+.target "riscv32-unknown-linux-gnu"
+
+.proc export @callee () : (i32, i32, i32), cc "c"
+e:
+    ret 1, 2, 3
+.endproc

@@ -6,7 +6,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   FROM FileUtil IMPORT ExtLookup;
   FROM M2DA IMPORT ObjPtr, StrPtr, ParPtr, StrForm, ObjClass,
                    PtrSize, notyp, TypeAlign;
-  FROM M2SA IMPORT Mark, IdBuf;
+  FROM M2SA IMPORT Mark, IdBuf, curLine;
   IMPORT M2RT;
 
   CONST ChunkSize = 16384;
@@ -25,19 +25,25 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
                  END;
 
        NameStr = ARRAY [0..63] OF CHAR;
+       SigStr  = ARRAY [0..175] OF CHAR;
 
   VAR targetTriple: ARRAY [0..63] OF CHAR;
-      declBuf, dataBuf, codeBuf, hdrBuf, entryBuf, funcBuf, topBuf: TextBuf;
+      srcFile: ARRAY [0..255] OF CHAR;
+      dbgEnabled: BOOLEAN;
+      declBuf, dataBuf, codeBuf, hdrBuf, entryBuf, funcBuf, topBuf, dbgBuf: TextBuf;
       inEntry: BOOLEAN;
       nextStr: INTEGER;
       nextSig: INTEGER;
       extSyms: ARRAY [0..MaxExts-1] OF NameStr;
       nExts: INTEGER;
-      sigDecls: ARRAY [0..MaxSigs-1] OF NameStr;
+      sigDecls: ARRAY [0..MaxSigs-1] OF SigStr;
       nSigs: INTEGER;
       localInits: ARRAY [0..MaxLocIni-1] OF INTEGER;
       nLocalInits: INTEGER;
       curIsNested: BOOLEAN;
+      nextDbgProc, nextDbgVar: INTEGER;
+      curDbgProc, curProcLine: INTEGER;
+      lastLocLine, lastLocCol: INTEGER;
 
   (* ---- Chunked TextBuf helpers ---- *)
 
@@ -251,6 +257,21 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
   END SetTarget;
 
+  PROCEDURE SetDebugInfo(on: BOOLEAN);
+  BEGIN
+    dbgEnabled := on;
+  END SetDebugInfo;
+
+  PROCEDURE SetSourceFile(path: ARRAY OF CHAR);
+  BEGIN
+    CopyName(path, srcFile);
+  END SetSourceFile;
+
+  PROCEDURE DebugEnabled(): BOOLEAN;
+  BEGIN
+    RETURN dbgEnabled
+  END DebugEnabled;
+
   (* ---- Type & symbol formatting ---- *)
 
   PROCEDURE PirTypeName(t: StrPtr; VAR buf: ARRAY OF CHAR);
@@ -272,6 +293,62 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
   END PirTypeName;
 
+  PROCEDURE PirExtAttr(t: StrPtr; VAR buf: ARRAY OF CHAR);
+    (* Unconditional C-ABI signext/zeroext for i8/i16/i32 types *)
+    VAR bt: StrPtr;
+        isSigned: BOOLEAN;
+  BEGIN
+    buf[0] := 0C;
+    IF (t = NIL) OR (t = notyp) THEN RETURN END;
+    bt := t;
+    WHILE bt^.form = Range DO bt := bt^.RBaseTyp END;
+    CASE bt^.form OF
+      Byte, Bool, Char, Enum, Word, Set, LWord:
+        CopyName("zeroext", buf)
+    | Int, Double:
+        isSigned := TRUE;
+        IF (t^.form = Range) & (t^.min >= 0) THEN isSigned := FALSE END;
+        IF isSigned THEN CopyName("signext", buf)
+        ELSE CopyName("zeroext", buf)
+        END
+    | Undef:
+        CopyName("signext", buf)
+    ELSE
+    END;
+  END PirExtAttr;
+
+  PROCEDURE DbgTypeId(t: StrPtr; VAR buf: ARRAY OF CHAR);
+    VAR bt: StrPtr;
+  BEGIN
+    IF (t = NIL) OR (t = notyp) THEN
+      CopyName("void", buf);
+      RETURN
+    END;
+    IF (t^.form = Range) & (t^.min >= 0) THEN
+      bt := t^.RBaseTyp;
+      WHILE bt^.form = Range DO bt := bt^.RBaseTyp END;
+      IF bt^.form = Int THEN
+        CopyName("!t_card", buf);
+        RETURN
+      END;
+    END;
+    bt := t;
+    WHILE bt^.form = Range DO bt := bt^.RBaseTyp END;
+    CASE bt^.form OF
+      Bool:     CopyName("!t_bool", buf)
+    | Char:     CopyName("!t_char", buf)
+    | Byte, Enum: CopyName("!t_byte", buf)
+    | Int:      CopyName("!t_int", buf)
+    | Word:     CopyName("!t_word", buf)
+    | Set:      CopyName("!t_set", buf)
+    | Double, Undef: CopyName("!t_lint", buf)
+    | LWord:    CopyName("!t_lcard", buf)
+    | Real:     CopyName("!t_real", buf)
+    | LongReal: CopyName("!t_lreal", buf)
+    ELSE        CopyName("!t_ptr", buf)
+    END;
+  END DbgTypeId;
+
   PROCEDURE AppendStr(VAR dst: NameStr; VAR pos: INTEGER; s: ARRAY OF CHAR);
     VAR i, hi: INTEGER;
   BEGIN
@@ -281,6 +358,16 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
     dst[pos] := 0C;
   END AppendStr;
+
+  PROCEDURE AppendSigStr(VAR dst: SigStr; VAR pos: INTEGER; s: ARRAY OF CHAR);
+    VAR i, hi: INTEGER;
+  BEGIN
+    hi := HIGH(s); i := 0;
+    WHILE (i <= hi) & (s[i] # 0C) & (pos < 174) DO
+      dst[pos] := s[i]; INC(pos); INC(i);
+    END;
+    dst[pos] := 0C;
+  END AppendSigStr;
 
   PROCEDURE AppendId(VAR dst: NameStr; VAR pos: INTEGER; idIdx: INTEGER);
     VAR l, i: INTEGER;
@@ -307,9 +394,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     RETURN FALSE;
   END HasExt;
 
-  PROCEDURE BufProcSym(VAR b: TextBuf; modObj, procObj: ObjPtr);
+  PROCEDURE BufProcLinkName(VAR b: TextBuf; modObj, procObj: ObjPtr);
   BEGIN
-    BufStr(b, "@M2__");
+    BufStr(b, "M2__");
     BufId(b, modObj^.name);
     BufStr(b, "__");
     IF (procObj^.pd # NIL) & (procObj^.pd^.lev > 0) THEN
@@ -318,6 +405,12 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       BufCh(b, "_");
     END;
     BufId(b, procObj^.name);
+  END BufProcLinkName;
+
+  PROCEDURE BufProcSym(VAR b: TextBuf; modObj, procObj: ObjPtr);
+  BEGIN
+    BufCh(b, "@");
+    BufProcLinkName(b, modObj, procObj);
   END BufProcSym;
 
   PROCEDURE BufModGlobalSym(VAR b: TextBuf; modObj: ObjPtr);
@@ -341,9 +434,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     AppendStr(key, pos, "G:");
     AppendId(key, pos, modObj^.name);
     IF NOT HasExt(key) THEN
-      BufStr(declBuf, "extern ");
+      BufStr(declBuf, ".data extern ");
       BufModGlobalSym(declBuf, modObj);
-      BufStr(declBuf, " = global [1 x i8]");
+      BufStr(declBuf, ", array(1, i8)");
       BufCh(declBuf, 12C);
     END;
   END EnsureExtGlobal;
@@ -351,12 +444,13 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   PROCEDURE BufParamList(VAR b: TextBuf; firstPar: ParPtr;
                          withNames, isNested: BOOLEAN);
     VAR p: ParPtr;
-        first: BOOLEAN;
+        first, isCAbi: BOOLEAN;
         idx: INTEGER;
-        ty: ARRAY [0..15] OF CHAR;
+        ty, ext: ARRAY [0..15] OF CHAR;
   BEGIN
     first := TRUE;
     idx := 0;
+    isCAbi := NOT isNested;
     IF isNested THEN
       IF withNames THEN BufStr(b, "%sl: ptr") ELSE BufStr(b, "ptr") END;
       first := FALSE;
@@ -368,9 +462,14 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       IF (p^.typ^.form = Array) & p^.typ^.dyn THEN
         IF withNames THEN
           BufStr(b, "%p"); BufInt(b, idx); BufStr(b, ": ptr, %p");
-          BufInt(b, idx); BufStr(b, "_hi: i32");
+          BufInt(b, idx);
+          IF isCAbi THEN BufStr(b, "_hi: i32 signext")
+          ELSE BufStr(b, "_hi: i32")
+          END;
         ELSE
-          BufStr(b, "ptr, i32");
+          IF isCAbi THEN BufStr(b, "ptr, i32 signext")
+          ELSE BufStr(b, "ptr, i32")
+          END;
         END;
       ELSIF p^.varpar OR (p^.typ^.form = Array) OR (p^.typ^.form = Record) THEN
         IF withNames THEN
@@ -385,6 +484,12 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
         ELSE
           BufStr(b, ty);
         END;
+        IF isCAbi THEN
+          PirExtAttr(p^.typ, ext);
+          IF ext[0] # 0C THEN
+            BufCh(b, " "); BufStr(b, ext);
+          END;
+        END;
       END;
       INC(idx);
       p := p^.next;
@@ -393,7 +498,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
 
   PROCEDURE EnsureExtFunc(modObj: ObjPtr; procObj: ObjPtr);
     VAR key: NameStr; pos: INTEGER;
-        rty: ARRAY [0..15] OF CHAR;
+        rty, rext: ARRAY [0..15] OF CHAR;
   BEGIN
     pos := 0;
     AppendStr(key, pos, "M2__");
@@ -401,14 +506,18 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     AppendStr(key, pos, "__");
     AppendId(key, pos, procObj^.name);
     IF NOT HasExt(key) THEN
-      BufStr(declBuf, "extern func ");
+      BufStr(declBuf, ".proc extern ");
       BufProcSym(declBuf, modObj, procObj);
-      BufCh(declBuf, "(");
+      BufStr(declBuf, " (");
       BufParamList(declBuf, procObj^.firstParam, TRUE, FALSE);
-      BufStr(declBuf, ") -> ");
+      BufStr(declBuf, ") : ");
       PirTypeName(procObj^.typ, rty);
       BufStr(declBuf, rty);
-      BufStr(declBuf, ' cc "c"');
+      BufStr(declBuf, ', cc "c"');
+      PirExtAttr(procObj^.typ, rext);
+      IF rext[0] # 0C THEN
+        BufStr(declBuf, ", "); BufStr(declBuf, rext);
+      END;
       BufCh(declBuf, 12C);
     END;
   END EnsureExtFunc;
@@ -420,9 +529,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     AppendStr(key, pos, "I:");
     AppendId(key, pos, modObj^.name);
     IF NOT HasExt(key) THEN
-      BufStr(declBuf, "extern func ");
+      BufStr(declBuf, ".proc extern ");
       BufModInitSym(declBuf, modObj);
-      BufStr(declBuf, '() -> void cc "c"');
+      BufStr(declBuf, ' () : void, cc "c"');
       BufCh(declBuf, 12C);
     END;
   END EnsureExtInit;
@@ -433,40 +542,51 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     pos := 0;
     AppendStr(key, pos, name);
     IF NOT HasExt(key) THEN
-      BufStr(declBuf, "extern func @");
+      BufStr(declBuf, ".proc extern @");
       BufStr(declBuf, name);
+      BufCh(declBuf, " ");
       BufStr(declBuf, sig);
       BufCh(declBuf, 12C);
     END;
   END EnsureRtFunc;
 
   PROCEDURE InternSig(firstPar: ParPtr; resTyp: StrPtr): INTEGER;
-    VAR s: NameStr; pos, i: INTEGER;
+    VAR s: SigStr; pos, i: INTEGER;
         p: ParPtr;
         first: BOOLEAN;
-        ty: ARRAY [0..15] OF CHAR;
+        ty, ext: ARRAY [0..15] OF CHAR;
   BEGIN
     pos := 0;
-    AppendStr(s, pos, "(");
+    AppendSigStr(s, pos, "(");
     first := TRUE;
     p := firstPar;
     WHILE p # NIL DO
-      IF NOT first THEN AppendStr(s, pos, ", ") END;
+      IF NOT first THEN AppendSigStr(s, pos, ", ") END;
       first := FALSE;
       IF (p^.typ^.form = Array) & p^.typ^.dyn THEN
-        AppendStr(s, pos, "ptr, i32");
+        AppendSigStr(s, pos, "ptr, i32 signext");
       ELSIF p^.varpar OR (p^.typ^.form = Array) OR (p^.typ^.form = Record) THEN
-        AppendStr(s, pos, "ptr");
+        AppendSigStr(s, pos, "ptr");
       ELSE
         PirTypeName(p^.typ, ty);
-        AppendStr(s, pos, ty);
+        AppendSigStr(s, pos, ty);
+        PirExtAttr(p^.typ, ext);
+        IF ext[0] # 0C THEN
+          AppendSigStr(s, pos, " ");
+          AppendSigStr(s, pos, ext);
+        END;
       END;
       p := p^.next;
     END;
-    AppendStr(s, pos, ") -> ");
+    AppendSigStr(s, pos, ") : ");
     PirTypeName(resTyp, ty);
-    AppendStr(s, pos, ty);
-    AppendStr(s, pos, ' cc "c"');
+    AppendSigStr(s, pos, ty);
+    AppendSigStr(s, pos, ', cc "c"');
+    PirExtAttr(resTyp, ext);
+    IF ext[0] # 0C THEN
+      AppendSigStr(s, pos, ", ");
+      AppendSigStr(s, pos, ext);
+    END;
 
     FOR i := 0 TO nSigs - 1 DO
       IF StrEq(sigDecls[i], s) THEN RETURN i END;
@@ -476,9 +596,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       CopyName(s, sigDecls[nSigs]);
       INC(nSigs);
     END;
-    BufStr(declBuf, "sig @__sig_");
+    BufStr(declBuf, ".sig @__sig_");
     BufInt(declBuf, i);
-    BufStr(declBuf, " = ");
+    BufCh(declBuf, " ");
     BufStr(declBuf, s);
     BufCh(declBuf, 12C);
     RETURN i;
@@ -526,6 +646,18 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
   END EmitEscapedByte;
 
+  PROCEDURE BufEscapedStr(VAR b: TextBuf; s: ARRAY OF CHAR);
+    VAR i, hi: INTEGER;
+  BEGIN
+    BufCh(b, '"');
+    hi := HIGH(s); i := 0;
+    WHILE (i <= hi) & (s[i] # 0C) DO
+      EmitEscapedByte(b, s[i]);
+      INC(i);
+    END;
+    BufCh(b, '"');
+  END BufEscapedStr;
+
   PROCEDURE AllocString(s: INTEGER; VAR strId, length: INTEGER);
     VAR l, i: INTEGER;
   BEGIN
@@ -537,15 +669,19 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     ELSE
       length := l + 1;
     END;
-    BufStr(dataBuf, "@__str_");
+    BufStr(dataBuf, ".rodata @__str_");
     BufInt(dataBuf, strId);
-    BufStr(dataBuf, ' = data align 1 { "');
+    BufStr(dataBuf, ", align 1");
+    BufCh(dataBuf, 12C);
+    BufStr(dataBuf, '    .bytes "');
     i := s + 1;
     WHILE l > 0 DO
       EmitEscapedByte(dataBuf, IdBuf[i]);
       INC(i); DEC(l);
     END;
-    BufStr(dataBuf, '", 0 }');
+    BufStr(dataBuf, '", 0');
+    BufCh(dataBuf, 12C);
+    BufStr(dataBuf, ".enddata");
     BufCh(dataBuf, 12C);
   END AllocString;
 
@@ -553,19 +689,159 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   BEGIN
     strId := nextStr;
     INC(nextStr);
-    BufStr(dataBuf, "@__str_");
+    BufStr(dataBuf, ".rodata @__str_");
     BufInt(dataBuf, strId);
-    BufStr(dataBuf, ' = data align 1 { "');
+    BufStr(dataBuf, ", align 1");
+    BufCh(dataBuf, 12C);
+    BufStr(dataBuf, '    .bytes "');
     EmitEscapedByte(dataBuf, ch);
-    BufStr(dataBuf, '", 0 }');
+    BufStr(dataBuf, '", 0');
+    BufCh(dataBuf, 12C);
+    BufStr(dataBuf, ".enddata");
     BufCh(dataBuf, 12C);
   END AllocChar;
+
+  (* ---- Debug info helpers (-g) ---- *)
+
+  PROCEDURE EmitDbgProcDecl(modObj, procObj: ObjPtr);
+    VAR p: ParPtr;
+        first: BOOLEAN;
+        dt: ARRAY [0..15] OF CHAR;
+  BEGIN
+    curDbgProc := nextDbgProc;
+    INC(nextDbgProc);
+    curProcLine := curLine;
+    IF curProcLine < 1 THEN curProcLine := 1 END;
+
+    BufStr(dbgBuf, ".dbg_proc_type !pt_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ", ret=");
+    DbgTypeId(procObj^.typ, dt);
+    BufStr(dbgBuf, dt);
+    BufStr(dbgBuf, ", params=(");
+    first := TRUE;
+    p := procObj^.firstParam;
+    WHILE p # NIL DO
+      IF NOT first THEN BufStr(dbgBuf, ", ") END;
+      first := FALSE;
+      IF p^.varpar OR (p^.typ^.form = Array) OR (p^.typ^.form = Record) THEN
+        BufStr(dbgBuf, "!t_ptr");
+      ELSE
+        DbgTypeId(p^.typ, dt);
+        IF StrEq(dt, "void") THEN CopyName("!t_ptr", dt) END;
+        BufStr(dbgBuf, dt);
+      END;
+      p := p^.next;
+    END;
+    BufCh(dbgBuf, ")");
+    BufCh(dbgBuf, 12C);
+
+    BufStr(dbgBuf, ".dbg_proc !sp_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ', name="');
+    BufId(dbgBuf, procObj^.name);
+    BufStr(dbgBuf, '", link="');
+    BufProcLinkName(dbgBuf, modObj, procObj);
+    BufStr(dbgBuf, '", file=0, line=');
+    BufInt(dbgBuf, curProcLine);
+    BufStr(dbgBuf, ", type=!pt_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ", scope=!cu0");
+    BufCh(dbgBuf, 12C);
+  END EmitDbgProcDecl;
+
+  PROCEDURE EmitDbgInitDecl(modObj: ObjPtr; localIdx: INTEGER);
+  BEGIN
+    curDbgProc := nextDbgProc;
+    INC(nextDbgProc);
+    curProcLine := curLine;
+    IF curProcLine < 1 THEN curProcLine := 1 END;
+
+    BufStr(dbgBuf, ".dbg_proc_type !pt_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ", ret=void, params=()");
+    BufCh(dbgBuf, 12C);
+
+    BufStr(dbgBuf, ".dbg_proc !sp_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ', name="');
+    BufId(dbgBuf, modObj^.name);
+    IF localIdx >= 0 THEN
+      BufStr(dbgBuf, "_locinit_");
+      BufInt(dbgBuf, localIdx);
+    END;
+    BufStr(dbgBuf, '", link="M2__');
+    BufId(dbgBuf, modObj^.name);
+    IF localIdx < 0 THEN
+      BufStr(dbgBuf, '__init"');
+    ELSE
+      BufStr(dbgBuf, "__locinit_");
+      BufInt(dbgBuf, localIdx);
+      BufCh(dbgBuf, '"');
+    END;
+    BufStr(dbgBuf, ", file=0, line=");
+    BufInt(dbgBuf, curProcLine);
+    BufStr(dbgBuf, ", type=!pt_");
+    BufInt(dbgBuf, curDbgProc);
+    BufStr(dbgBuf, ", scope=!cu0");
+    BufCh(dbgBuf, 12C);
+  END EmitDbgInitDecl;
+
+  PROCEDURE EmitDbgVar(nameIdx: INTEGER; typ: StrPtr;
+                       argNo: INTEGER; slotReg: LONGINT);
+    VAR vid: INTEGER;
+        dt: ARRAY [0..15] OF CHAR;
+  BEGIN
+    IF (NOT dbgEnabled) OR (NOT inFunc) OR (nameIdx <= 0) THEN RETURN END;
+    vid := nextDbgVar;
+    INC(nextDbgVar);
+    DbgTypeId(typ, dt);
+    IF StrEq(dt, "void") THEN CopyName("!t_ptr", dt) END;
+    BufStr(dbgBuf, ".dbg_var !v_");
+    BufInt(dbgBuf, vid);
+    BufStr(dbgBuf, ', name="');
+    BufId(dbgBuf, nameIdx);
+    BufStr(dbgBuf, '", type=');
+    BufStr(dbgBuf, dt);
+    BufStr(dbgBuf, ", file=0, line=");
+    BufInt(dbgBuf, curProcLine);
+    BufStr(dbgBuf, ", scope=!sp_");
+    BufInt(dbgBuf, curDbgProc);
+    IF argNo > 0 THEN
+      BufStr(dbgBuf, ", arg=");
+      BufInt(dbgBuf, argNo);
+    END;
+    BufCh(dbgBuf, 12C);
+
+    EStr("    .dbg_declare !v_");
+    EInt(vid);
+    EStr(", ");
+    EReg(slotReg);
+    ELn;
+  END EmitDbgVar;
+
+  PROCEDURE EmitLoc(line, col: INTEGER);
+  BEGIN
+    IF (NOT dbgEnabled) OR (NOT inFunc) OR blockTerm THEN RETURN END;
+    IF line < 1 THEN line := 1 END;
+    IF col < 1 THEN col := 1 END;
+    IF (line = lastLocLine) & (col = lastLocCol) THEN RETURN END;
+    lastLocLine := line;
+    lastLocCol := col;
+    EStr("    .loc 0, ");
+    EInt(line);
+    EStr(", ");
+    EInt(col);
+    EStr(", scope !sp_");
+    EInt(curDbgProc);
+    ELn;
+  END EmitLoc;
 
   (* ---- Function lifecycle ---- *)
 
   PROCEDURE BeginFunc(modObj: ObjPtr; procObj: ObjPtr;
                       isExport, isNested: BOOLEAN);
-    VAR rty: ARRAY [0..15] OF CHAR;
+    VAR rty, rext: ARRAY [0..15] OF CHAR;
   BEGIN
     BufReset(hdrBuf);
     BufReset(entryBuf);
@@ -577,21 +853,35 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     inFunc := TRUE;
     inEntry := FALSE;
     curIsNested := isNested;
+    lastLocLine := 0;
+    lastLocCol := 0;
 
+    IF dbgEnabled THEN
+      EmitDbgProcDecl(modObj, procObj);
+    END;
+
+    BufStr(hdrBuf, ".proc ");
     IF isExport & NOT isNested THEN
       BufStr(hdrBuf, "export ");
     END;
-    BufStr(hdrBuf, "func ");
     BufProcSym(hdrBuf, modObj, procObj);
-    BufCh(hdrBuf, "(");
+    BufStr(hdrBuf, " (");
     BufParamList(hdrBuf, procObj^.firstParam, TRUE, isNested);
-    BufStr(hdrBuf, ") -> ");
+    BufStr(hdrBuf, ") : ");
     PirTypeName(procObj^.typ, rty);
     BufStr(hdrBuf, rty);
     IF isNested THEN
-      BufStr(hdrBuf, ' cc "internal" {');
+      BufStr(hdrBuf, ', cc "internal"');
     ELSE
-      BufStr(hdrBuf, ' cc "c" {');
+      BufStr(hdrBuf, ', cc "c"');
+      PirExtAttr(procObj^.typ, rext);
+      IF rext[0] # 0C THEN
+        BufStr(hdrBuf, ", "); BufStr(hdrBuf, rext);
+      END;
+    END;
+    IF dbgEnabled THEN
+      BufStr(hdrBuf, ", !dbg !sp_");
+      BufInt(hdrBuf, curDbgProc);
     END;
     BufCh(hdrBuf, 12C);
   END BeginFunc;
@@ -608,17 +898,27 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     inFunc := TRUE;
     inEntry := FALSE;
     curIsNested := FALSE;
+    lastLocLine := 0;
+    lastLocCol := 0;
+
+    IF dbgEnabled THEN
+      EmitDbgInitDecl(modObj, localIdx);
+    END;
 
     IF localIdx < 0 THEN
-      BufStr(hdrBuf, "export func ");
+      BufStr(hdrBuf, ".proc export ");
       BufModInitSym(hdrBuf, modObj);
-      BufStr(hdrBuf, '() -> void cc "c" {');
+      BufStr(hdrBuf, ' () : void, cc "c"');
     ELSE
-      BufStr(hdrBuf, "func @M2__");
+      BufStr(hdrBuf, ".proc @M2__");
       BufId(hdrBuf, modObj^.name);
       BufStr(hdrBuf, "__locinit_");
       BufInt(hdrBuf, localIdx);
-      BufStr(hdrBuf, '() -> void cc "internal" {');
+      BufStr(hdrBuf, ' () : void, cc "internal"');
+    END;
+    IF dbgEnabled THEN
+      BufStr(hdrBuf, ", !dbg !sp_");
+      BufInt(hdrBuf, curDbgProc);
     END;
     BufCh(hdrBuf, 12C);
   END BeginInitFunc;
@@ -633,7 +933,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   BEGIN
     IF blockTerm THEN
       dl := NewLabel();
-      BufStr(funcBuf, ".L");
+      BufStr(funcBuf, "L");
       BufInt(funcBuf, dl);
       BufCh(funcBuf, ":");
       BufCh(funcBuf, 12C);
@@ -644,11 +944,11 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   PROCEDURE EmitLabelDef(lbl: INTEGER);
   BEGIN
     IF NOT blockTerm THEN
-      BufStr(funcBuf, "    jmp .L");
+      BufStr(funcBuf, "    jmp L");
       BufInt(funcBuf, lbl);
       BufCh(funcBuf, 12C);
     END;
-    BufStr(funcBuf, ".L");
+    BufStr(funcBuf, "L");
     BufInt(funcBuf, lbl);
     BufCh(funcBuf, ":");
     BufCh(funcBuf, 12C);
@@ -681,7 +981,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF fsz < falign THEN fsz := falign END;
 
     BufAppendBuf(codeBuf, hdrBuf);
-    BufStr(codeBuf, ".entry:"); BufCh(codeBuf, 12C);
+    BufStr(codeBuf, "entry:"); BufCh(codeBuf, 12C);
     BufStr(codeBuf, "    %fp = alloca.ptr ");
     BufInt(codeBuf, fsz);
     BufStr(codeBuf, ", align ");
@@ -692,9 +992,16 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       BufInt(codeBuf, PtrSize);
       BufCh(codeBuf, 12C);
     END;
+    IF dbgEnabled THEN
+      BufStr(codeBuf, "    .loc 0, ");
+      BufInt(codeBuf, curProcLine);
+      BufStr(codeBuf, ", 1, scope !sp_");
+      BufInt(codeBuf, curDbgProc);
+      BufCh(codeBuf, 12C);
+    END;
     BufAppendBuf(codeBuf, entryBuf);
     BufAppendBuf(codeBuf, funcBuf);
-    BufCh(codeBuf, "}"); BufCh(codeBuf, 12C); BufCh(codeBuf, 12C);
+    BufStr(codeBuf, ".endproc"); BufCh(codeBuf, 12C); BufCh(codeBuf, 12C);
     inFunc := FALSE;
     inEntry := FALSE;
   END EndFunc;
@@ -755,7 +1062,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
 
   PROCEDURE ELbl(l: INTEGER);
   BEGIN
-    EStr(".L");
+    ECh("L");
     EInt(l);
   END ELbl;
 
@@ -813,6 +1120,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufReset(hdrBuf);
     BufReset(entryBuf);
     BufReset(funcBuf);
+    BufReset(dbgBuf);
     nextReg := 0;
     nextLbl := 1;
     nextStr := 0;
@@ -820,6 +1128,12 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     nExts := 0;
     nSigs := 0;
     nLocalInits := 0;
+    nextDbgProc := 0;
+    nextDbgVar := 0;
+    curDbgProc := 0;
+    curProcLine := 1;
+    lastLocLine := 0;
+    lastLocCol := 0;
     blockTerm := FALSE;
     inFunc := FALSE;
     inEntry := FALSE;
@@ -843,19 +1157,58 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufReset(topBuf);
     mainM := ModList^.next; (* mainmod *)
 
-    (* 1. Target header *)
-    BufStr(topBuf, 'target "');
+    (* 1. Target header & optional debug file/base descriptors *)
+    BufStr(topBuf, '.target "');
     BufStr(topBuf, targetTriple);
     BufStr(topBuf, '"');
-    BufCh(topBuf, 12C); BufCh(topBuf, 12C);
+    BufCh(topBuf, 12C);
+    IF dbgEnabled THEN
+      BufStr(topBuf, ".file 0, ");
+      IF srcFile[0] # 0C THEN
+        BufEscapedStr(topBuf, srcFile);
+      ELSE
+        BufStr(topBuf, '"<input>"');
+      END;
+      BufCh(topBuf, 12C);
+      BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_cu !cu0, producer="m2-pir 1.0", lang="modula2", dir=".", opt=0');
+      BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_bool, name="BOOLEAN", bits=8, enc=bool'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_char, name="CHAR", bits=8, enc=char'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_byte, name="BYTE", bits=8, enc=unsigned'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_int, name="INTEGER", bits=16, enc=signed'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_card, name="CARDINAL", bits=16, enc=unsigned'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_word, name="WORD", bits=16, enc=unsigned'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_set, name="BITSET", bits=16, enc=unsigned'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_lint, name="LONGINT", bits=32, enc=signed'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_lcard, name="LONGCARD", bits=32, enc=unsigned'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_real, name="REAL", bits=32, enc=float'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_lreal, name="LONGREAL", bits=64, enc=float'); BufCh(topBuf, 12C);
+      BufStr(topBuf, '.dbg_base !t_ptr, name="ADDRESS", bits=');
+      BufInt(topBuf, PtrSize * 8);
+      BufStr(topBuf, ", enc=address"); BufCh(topBuf, 12C);
+      IF NOT isImp THEN
+        BufStr(dbgBuf, ".dbg_proc_type !pt_main, ret=!t_lint, params=(!t_lint, !t_ptr)");
+        BufCh(dbgBuf, 12C);
+        BufStr(dbgBuf, '.dbg_proc !sp_main, name="main", link="main", file=0, line=1, type=!pt_main, scope=!cu0');
+        BufCh(dbgBuf, 12C);
+      END;
+    END;
+    BufCh(topBuf, 12C);
 
     (* 2. If main program, ensure M2__M2RT__Init extern *)
     IF NOT isImp THEN
-      EnsureRtFunc("M2__M2RT__Init", '(%argc: i32, %argv: ptr) -> void cc "c"');
+      EnsureRtFunc("M2__M2RT__Init", '(%argc: i32 signext, %argv: ptr) : void, cc "c"');
     END;
 
-    (* 3. Write header, decls, data *)
+    (* 3. Write header, debug records, decls, data *)
     BufWriteFile(out, topBuf);
+    IF dbgEnabled THEN
+      BufWriteFile(out, dbgBuf);
+      BufReset(topBuf);
+      BufCh(topBuf, 12C);
+      BufWriteFile(out, topBuf);
+    END;
     BufWriteFile(out, declBuf);
     BufReset(topBuf);
     BufCh(topBuf, 12C);
@@ -868,15 +1221,23 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     gsz := datasize;
     IF gsz < 8 THEN gsz := 8 END;
     gsz := ((gsz + 7) DIV 8) * 8;
-    BufStr(topBuf, "export ");
+    BufStr(topBuf, ".data export ");
     BufModGlobalSym(topBuf, mainM);
-    BufStr(topBuf, " = global [");
+    BufStr(topBuf, ", array(");
     BufInt(topBuf, gsz);
-    BufStr(topBuf, " x i8] = zeroinit, align 8");
+    BufStr(topBuf, ", i8), align 8");
     BufCh(topBuf, 12C);
-    BufStr(topBuf, "@M2__");
+    BufStr(topBuf, "    .zero");
+    BufCh(topBuf, 12C);
+    BufStr(topBuf, ".enddata");
+    BufCh(topBuf, 12C);
+    BufStr(topBuf, ".data @M2__");
     BufId(topBuf, mainM^.name);
-    BufStr(topBuf, "__inited = global i8 = 0, align 1");
+    BufStr(topBuf, "__inited, i8, align 1");
+    BufCh(topBuf, 12C);
+    BufStr(topBuf, "    .i8 0");
+    BufCh(topBuf, 12C);
+    BufStr(topBuf, ".enddata");
     BufCh(topBuf, 12C); BufCh(topBuf, 12C);
     BufWriteFile(out, topBuf);
 
@@ -886,13 +1247,19 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     (* 6. Entry point @main for program modules *)
     IF NOT isImp THEN
       BufReset(topBuf);
-      BufStr(topBuf, 'export func @main(%argc: i32, %argv: ptr) -> i32 cc "c" {');
+      BufStr(topBuf, '.proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc "c", signext');
+      IF dbgEnabled THEN
+        BufStr(topBuf, ", !dbg !sp_main");
+      END;
       BufCh(topBuf, 12C);
-      BufStr(topBuf, ".entry:"); BufCh(topBuf, 12C);
+      BufStr(topBuf, "entry:"); BufCh(topBuf, 12C);
+      IF dbgEnabled THEN
+        BufStr(topBuf, "    .loc 0, 1, 1, scope !sp_main"); BufCh(topBuf, 12C);
+      END;
       BufStr(topBuf, "    call @M2__M2RT__Init(%argc, %argv)"); BufCh(topBuf, 12C);
       BufStr(topBuf, "    call "); BufModInitSym(topBuf, mainM); BufStr(topBuf, "()"); BufCh(topBuf, 12C);
       BufStr(topBuf, "    ret 0"); BufCh(topBuf, 12C);
-      BufStr(topBuf, "}"); BufCh(topBuf, 12C);
+      BufStr(topBuf, ".endproc"); BufCh(topBuf, 12C);
       BufWriteFile(out, topBuf);
     END;
 
@@ -908,6 +1275,9 @@ BEGIN
   BufInit(entryBuf);
   BufInit(funcBuf);
   BufInit(topBuf);
+  BufInit(dbgBuf);
+  dbgEnabled := FALSE;
+  srcFile[0] := 0C;
   SetTarget("aarch64-apple-darwin");
   InitM2LM;
 END M2LA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

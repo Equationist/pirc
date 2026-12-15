@@ -17,70 +17,107 @@
 #include "target/target.h"
 
 typedef struct {
-    uint64_t lo;
     uint64_t hi;
-} SwitchUInterval;
+    uint64_t lo;
+} SwitchU128;
 
-static int cmp_switch_uinterval(const void *a, const void *b) {
-    const SwitchUInterval *x = (const SwitchUInterval *)a;
-    const SwitchUInterval *y = (const SwitchUInterval *)b;
-    if (x->lo < y->lo) return -1;
-    if (x->lo > y->lo) return 1;
-    if (x->hi < y->hi) return -1;
-    if (x->hi > y->hi) return 1;
+typedef struct {
+    SwitchU128 lo;
+    SwitchU128 hi;
+} SwitchU128Interval;
+
+static int cmp_u128(SwitchU128 a, SwitchU128 b) {
+    if (a.hi < b.hi) return -1;
+    if (a.hi > b.hi) return 1;
+    if (a.lo < b.lo) return -1;
+    if (a.lo > b.lo) return 1;
     return 0;
 }
 
-static bool check_switch_bound_range(uint32_t sw_bits, uint64_t mask, uint64_t val, bool is_neg) {
+static int cmp_switch_u128_interval(const void *a, const void *b) {
+    const SwitchU128Interval *x = (const SwitchU128Interval *)a;
+    const SwitchU128Interval *y = (const SwitchU128Interval *)b;
+    int c = cmp_u128(x->lo, y->lo);
+    if (c != 0) return c;
+    return cmp_u128(x->hi, y->hi);
+}
+
+static SwitchU128 switch_max_u128(uint32_t sw_bits) {
+    SwitchU128 r;
+    if (sw_bits >= 128u) {
+        r.hi = UINT64_MAX;
+        r.lo = UINT64_MAX;
+    } else if (sw_bits == 64u) {
+        r.hi = 0u;
+        r.lo = UINT64_MAX;
+    } else {
+        r.hi = 0u;
+        r.lo = (sw_bits > 0u) ? ((UINT64_C(1) << sw_bits) - 1u) : 0u;
+    }
+    return r;
+}
+
+static bool check_switch_signed_bound(uint32_t sw_bits, uint64_t hi, uint64_t lo, bool is_neg) {
     if (sw_bits < 64u) {
-        return is_neg ? (val <= (UINT64_C(1) << (sw_bits - 1u))) : (val <= mask);
+        if (hi != 0u) return false;
+        uint64_t min_mag = UINT64_C(1) << (sw_bits - 1u);
+        return is_neg ? (lo <= min_mag) : (lo <= min_mag - 1u);
     }
     if (sw_bits == 64u) {
-        return !is_neg || val <= (UINT64_C(1) << 63);
+        if (hi != 0u) return false;
+        uint64_t min_mag = UINT64_C(1) << 63;
+        return is_neg ? (lo <= min_mag) : (lo <= min_mag - 1u);
+    }
+    if (sw_bits == 128u) {
+        uint64_t sign_bit = UINT64_C(1) << 63;
+        if (is_neg) {
+            return (hi < sign_bit) || (hi == sign_bit && lo == 0u);
+        }
+        return hi < sign_bit;
     }
     return false;
 }
 
-static uint64_t switch_bound_to_u64(uint64_t val, bool is_neg, uint64_t mask) {
-    return (is_neg ? (UINT64_C(0) - val) : val) & mask;
+static bool check_switch_unsigned_bound(uint32_t sw_bits, uint64_t hi, uint64_t lo, bool is_neg) {
+    if (is_neg) return false;
+    if (sw_bits < 64u) {
+        return hi == 0u && lo <= ((UINT64_C(1) << sw_bits) - 1u);
+    }
+    if (sw_bits == 64u) {
+        return hi == 0u;
+    }
+    return sw_bits == 128u;
 }
 
-static int64_t switch_bound_to_s64(uint64_t val, bool is_neg) {
+static bool check_switch_case_bound(uint32_t sw_bits, uint64_t hi, uint64_t lo, bool is_neg) {
     if (is_neg) {
-        return (val == (UINT64_C(1) << 63)) ? INT64_MIN : -(int64_t)val;
+        return check_switch_signed_bound(sw_bits, hi, lo, true);
     }
-    return (int64_t)val;
+    return check_switch_unsigned_bound(sw_bits, hi, lo, false);
 }
 
-typedef struct {
-    uint64_t hi;
-    uint64_t lo;
-} SwitchNormCase;
-
-static int cmp_switch_norm_case(const void *a, const void *b) {
-    const SwitchNormCase *x = (const SwitchNormCase *)a;
-    const SwitchNormCase *y = (const SwitchNormCase *)b;
-    if (x->hi < y->hi) return -1;
-    if (x->hi > y->hi) return 1;
-    if (x->lo < y->lo) return -1;
-    if (x->lo > y->lo) return 1;
-    return 0;
+static int cmp_switch_signed_128(uint64_t a_hi, uint64_t a_lo, bool a_neg,
+                                 uint64_t b_hi, uint64_t b_lo, bool b_neg) {
+    bool an = a_neg && (a_hi != 0u || a_lo != 0u);
+    bool bn = b_neg && (b_hi != 0u || b_lo != 0u);
+    if (an && !bn) return -1;
+    if (!an && bn) return 1;
+    SwitchU128 a = { a_hi, a_lo };
+    SwitchU128 b = { b_hi, b_lo };
+    return an ? cmp_u128(b, a) : cmp_u128(a, b);
 }
 
-static SwitchNormCase norm_switch_case(const PirSwitchCase *sc, uint32_t sw_bits, uint64_t mask) {
-    uint64_t clo = sc->case_lo;
-    uint64_t chi = sc->case_hi;
-    if (sc->is_negative) {
-        uint64_t nlo = ~clo + 1u;
+static SwitchU128 switch_to_u128(uint64_t hi, uint64_t lo, bool is_neg, uint32_t sw_bits) {
+    if (is_neg) {
+        uint64_t nlo = ~lo + 1u;
         uint64_t cy  = (nlo == 0u) ? 1u : 0u;
-        clo = nlo;
-        chi = ~chi + cy;
+        lo = nlo;
+        hi = ~hi + cy;
     }
-    clo &= mask;
-    if (sw_bits <= 64u) chi = 0u;
-    SwitchNormCase r;
-    r.hi = chi;
-    r.lo = clo;
+    SwitchU128 mask = switch_max_u128(sw_bits);
+    SwitchU128 r;
+    r.hi = hi & mask.hi;
+    r.lo = lo & mask.lo;
     return r;
 }
 
@@ -111,7 +148,7 @@ static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t 
                 case PIR_SCALAR_F64:    return "f64";
                 case PIR_SCALAR_PTR:
                     if (ty.addrspace != 0u) {
-                        snprintf(buf, n, "ptr<%u>", (unsigned)ty.addrspace);
+                        snprintf(buf, n, "ptr(%u)", (unsigned)ty.addrspace);
                         return buf;
                     }
                     return "ptr";
@@ -146,10 +183,15 @@ static const char *type_str(const PirModule *mod, PirType ty, char *buf, size_t 
             }
             return "none";
         case PIR_TYPE_NAMED_AGG:
-            if (ty.u.agg_id < mod->agg_types.len && mod->agg_types.data[ty.u.agg_id].name) {
-                snprintf(buf, n, "@%s", mod->agg_types.data[ty.u.agg_id].name);
+            if (ty.u.agg_id < mod->agg_types.len) {
+                if (mod->agg_types.data[ty.u.agg_id].name) {
+                    snprintf(buf, n, "@%s", mod->agg_types.data[ty.u.agg_id].name);
+                } else {
+                    snprintf(buf, n, "array(%" PRIu64 ", ...)",
+                             mod->agg_types.data[ty.u.agg_id].array_len);
+                }
             } else {
-                snprintf(buf, n, "[array]");
+                snprintf(buf, n, "array(...)");
             }
             return buf;
     }
@@ -341,7 +383,7 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
     }
     uint32_t rc = pir_ret_list_count(ret_type, ret_count);
     if (rc >= 2u) {
-        if (cc != PIR_CC_INTERNAL) {
+        if (v->mode == PIR_VERIFY_HIR && cc != PIR_CC_INTERNAL) {
             pir_diag_error(v->diag, line, 0u,
                            "'%s': multi-value return requires cc \"internal\"", owner);
         }
@@ -357,10 +399,22 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             else gp_cnt++;
         }
         if (v->mode == PIR_VERIFY_LIR && v->target) {
-            uint32_t max_rr = v->target->caps.max_ret_regs > 0u ? (uint32_t)v->target->caps.max_ret_regs : 1u;
-            if (rc > max_rr || gp_cnt > max_rr || fp_cnt > max_rr) {
-                pir_diag_error(v->diag, line, 0u,
-                               "'%s': LIR multi-value return exceeds target max_ret_regs (%u)", owner, max_rr);
+            if (cc == PIR_CC_C) {
+                uint32_t max_mr = (uint32_t)v->target->abi_max_multi_ret_regs;
+                if (max_mr <= 1u) {
+                    pir_diag_error(v->diag, line, 0u,
+                                   "'%s': target does not support multi-value cc \"c\" returns", owner);
+                } else if (rc > max_mr) {
+                    pir_diag_error(v->diag, line, 0u,
+                                   "'%s': LIR cc \"c\" multi-value return exceeds target abi_max_multi_ret_regs (%u)",
+                                   owner, max_mr);
+                }
+            } else {
+                uint32_t max_rr = v->target->caps.max_ret_regs > 0u ? (uint32_t)v->target->caps.max_ret_regs : 1u;
+                if (rc > max_rr || gp_cnt > max_rr || fp_cnt > max_rr) {
+                    pir_diag_error(v->diag, line, 0u,
+                                   "'%s': LIR multi-value return exceeds target max_ret_regs (%u)", owner, max_rr);
+                }
             }
         }
     } else if (rc == 1u) {
@@ -377,7 +431,8 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
         }
     }
     bool has_hir_abi = false;
-    bool has_lowered_abi = (cabi_ret && cabi_ret->kind != PIR_CABI_RET_NONE);
+    bool has_lowered_abi = (cabi_ret && cabi_ret->kind != PIR_CABI_RET_NONE) ||
+                           (cc == PIR_CC_C && rc >= 2u);
     for (uint32_t i = 0u; i < param_count; ++i) {
         const PirParamDecl *pd = &params[i];
         if (pd->name && pd->name[0] != '\0') {
@@ -434,9 +489,9 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             (pd->abi_stack_align != 0u || pd->abi_force_stack || pd->abi_group_words != 0u)) {
             pir_diag_error(v->diag, line, 0u, "'%s': stack_align/force_stack/group_words cannot be combined with HIR byval/retbuf", owner);
         }
-        if ((pd->attrs & (PIR_PATTR_NOALIAS | PIR_PATTR_READONLY)) != 0u &&
+        if ((pd->attrs & PIR_PATTR_NOALIAS) != 0u &&
             !(pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_PTR)) {
-            pir_diag_error(v->diag, line, 0u, "'%s': noalias/readonly only valid on ptr parameter", owner);
+            pir_diag_error(v->diag, line, 0u, "'%s': noalias only valid on ptr parameter", owner);
         }
         if ((pd->attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u) {
             if (pd->type.kind != PIR_TYPE_SCALAR ||
@@ -455,7 +510,7 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
     }
     if (cabi_ret && cabi_ret->kind != PIR_CABI_RET_NONE) {
         if (cc != PIR_CC_C) {
-            pir_diag_error(v->diag, line, 0u, "'%s': sret/multi_ret requires cc \"c\"", owner);
+            pir_diag_error(v->diag, line, 0u, "'%s': sret requires cc \"c\"", owner);
         }
         if (v->target) {
             if (cabi_ret->kind == PIR_CABI_RET_SRET_X8 && !v->target->abi_supports_sret_x8) {
@@ -464,111 +519,15 @@ static void verify_params_and_ret(Verifier *v, const char *owner, uint32_t line,
             if (cabi_ret->kind == PIR_CABI_RET_SRET_RAX && !v->target->abi_supports_sret_rax) {
                 pir_diag_error(v->diag, line, 0u, "'%s': sret_rax is not valid on this target", owner);
             }
-            if (cabi_ret->kind == PIR_CABI_RET_MULTI_REG &&
-                cabi_ret->reg_count > (uint32_t)v->target->abi_max_multi_ret_regs) {
-                pir_diag_error(v->diag, line, 0u, "'%s': multi_ret supports at most %u registers on this target",
-                               owner, (unsigned)v->target->abi_max_multi_ret_regs);
-            }
         }
         if (rc != 0u) {
-            pir_diag_error(v->diag, line, 0u, "'%s': sret/multi_ret requires void return type", owner);
+            pir_diag_error(v->diag, line, 0u, "'%s': sret requires void return type", owner);
         }
         if (param_count == 0u || params[0].abi_kind != PIR_PARAM_NORMAL || !is_ptr_type(params[0].type)) {
-            pir_diag_error(v->diag, line, 0u, "'%s': sret/multi_ret requires normal ptr parameter 0", owner);
+            pir_diag_error(v->diag, line, 0u, "'%s': sret requires normal ptr parameter 0", owner);
         } else if (params[0].abi_byval_size != 0u || params[0].abi_stack_align != 0u ||
                    params[0].abi_force_stack) {
-            pir_diag_error(v->diag, line, 0u, "'%s': sret/multi_ret parameter 0 cannot have byval_size/stack_align/force_stack", owner);
-        }
-        if (cabi_ret->kind == PIR_CABI_RET_MULTI_REG) {
-            uint64_t total_sz = 0u;
-            uint64_t prev_sz  = 0u;
-            uint8_t  ptr_b    = v->target ? v->target->ptr_bytes : 8u;
-            uint32_t max_mr   = v->target ? (uint32_t)v->target->abi_max_multi_ret_regs : 8u;
-            if (cabi_ret->reg_count < 2u || cabi_ret->reg_count > max_mr) {
-                pir_diag_error(v->diag, line, 0u, "'%s': multi_ret requires 2..%u registers", owner, max_mr);
-            } else {
-                bool pad_regs = (v->target && v->target->abi_multi_ret_pads_regs);
-                for (uint32_t r = 0u; r < cabi_ret->reg_count; ++r) {
-                    PirType rt = cabi_ret->regs[r];
-                    check_ssa_type(v, rt, line, "multi_ret register");
-                    if (rt.kind == PIR_TYPE_SCALAR && rt.u.scalar == PIR_SCALAR_I128) {
-                        pir_diag_error(v->diag, line, 0u, "'%s': multi_ret register cannot be i128", owner);
-                    }
-                    if (rt.kind == PIR_TYPE_SCALAR && rt.u.scalar == PIR_SCALAR_I64 &&
-                        v->target && v->target->caps.max_int_bits > 0u &&
-                        v->target->caps.max_int_bits < 64u) {
-                        pir_diag_error(v->diag, line, 0u,
-                                       "'%s': multi_ret register cannot be i64 on 32-bit target", owner);
-                    }
-                    if (rt.kind == PIR_TYPE_VECTOR && v->target &&
-                        pir_vec_bits(rt.u.vec) > v->target->caps.max_simd_bits) {
-                        pir_diag_error(v->diag, line, 0u,
-                                       "'%s': multi_ret vector register exceeds target max_simd_bits", owner);
-                    }
-                    PirTypeLayout rly;
-                    if (v->target) {
-                        rly = pir_type_layout(v->mod, v->target, rt);
-                    } else {
-                        rly.size  = (uint64_t)(pir_type_bits(rt, ptr_b) / 8u);
-                        rly.align = (uint32_t)(rly.size > 0u ? rly.size : 1u);
-                    }
-                    if (pad_regs && rly.align > 1u) {
-                        uint64_t m = (uint64_t)rly.align - 1u;
-                        total_sz = (total_sz + m) & ~m;
-                    }
-                    if (r + 1u == cabi_ret->reg_count) prev_sz = total_sz;
-                    total_sz += rly.size;
-                }
-                if (cabi_ret->has_reg_offsets) {
-                    if (cabi_ret->agg_size == 0u) {
-                        pir_diag_error(v->diag, line, 0u, "'%s': multi_ret size 0 is invalid", owner);
-                    }
-                    for (uint32_t r = 0u; r < cabi_ret->reg_count; ++r) {
-                        PirType rt = cabi_ret->regs[r];
-                        PirTypeLayout rly;
-                        if (v->target) {
-                            rly = pir_type_layout(v->mod, v->target, rt);
-                        } else {
-                            rly.size  = (uint64_t)(pir_type_bits(rt, ptr_b) / 8u);
-                            rly.align = (uint32_t)(rly.size > 0u ? rly.size : 1u);
-                        }
-                        uint64_t roff = cabi_ret->reg_offsets[r];
-                        bool is_final_int = (r + 1u == cabi_ret->reg_count) &&
-                                            !(rt.kind == PIR_TYPE_VECTOR || pir_type_is_float(rt));
-                        bool bad_off = (roff >= cabi_ret->agg_size) ||
-                                       (!is_final_int && rly.size > cabi_ret->agg_size - roff);
-                        if (bad_off) {
-                            pir_diag_error(v->diag, line, 0u,
-                                           "'%s': multi_ret register %u at offset %" PRIu64 " (size %" PRIu64 ") exceeds aggregate size %" PRIu64,
-                                           owner, r, roff, rly.size, cabi_ret->agg_size);
-                        }
-                    }
-                } else {
-                    PirType last_rt = cabi_ret->regs[cabi_ret->reg_count - 1u];
-                    uint64_t max_agg_sz = total_sz;
-                    if (pad_regs && align_valid_u32(cabi_ret->agg_align)) {
-                        uint64_t m = (uint64_t)cabi_ret->agg_align - 1u;
-                        max_agg_sz = (total_sz + m) & ~m;
-                    } else if (v->target && v->target->abi_multi_ret_allows_partial_fp &&
-                               last_rt.kind == PIR_TYPE_SCALAR && last_rt.u.scalar == PIR_SCALAR_F32) {
-                        /* SysV packed struct { <8B>, f32, pad 1..3 }: trailing pad bytes after f32. */
-                        max_agg_sz = prev_sz + 8u;
-                    }
-                    if (cabi_ret->agg_size == 0u || cabi_ret->agg_size > max_agg_sz ||
-                        cabi_ret->agg_size <= prev_sz) {
-                        pir_diag_error(v->diag, line, 0u, "'%s': multi_ret size %" PRIu64 " is invalid for register capacity %" PRIu64,
-                                       owner, cabi_ret->agg_size, max_agg_sz);
-                    } else if (cabi_ret->agg_size < total_sz &&
-                               (last_rt.kind == PIR_TYPE_VECTOR || pir_type_is_float(last_rt))) {
-                        pir_diag_error(v->diag, line, 0u, "'%s': multi_ret partial size %" PRIu64 " invalid for non-integer final register",
-                                       owner, cabi_ret->agg_size);
-                    }
-                }
-            }
-            if (!align_valid_u32(cabi_ret->agg_align)) {
-                pir_diag_error(v->diag, line, 0u, "'%s': multi_ret align %u is invalid",
-                               owner, cabi_ret->agg_align);
-            }
+            pir_diag_error(v->diag, line, 0u, "'%s': sret parameter 0 cannot have byval_size/stack_align/force_stack", owner);
         }
     }
 }
@@ -643,7 +602,7 @@ static void check_flags(Verifier *v, const PirInst *inst) {
     uint32_t allowed = PIR_FLAG_NONE;
     switch (inst->op) {
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
-            allowed = PIR_FLAG_WRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U |
+            allowed = PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U |
                       PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U;
             if ((f & ~allowed) != 0u) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
@@ -655,15 +614,25 @@ static void check_flags(Verifier *v, const PirInst *inst) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "conflicting semantic flags on add/sub/mul");
             }
+            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
+                (f & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+                pir_diag_error(v->diag, inst->src_line, 0u,
+                               "LIR target does not support trapping add/sub/mul flags");
+            }
             return;
         case PIR_OP_DIV_S: case PIR_OP_REM_S:
-            allowed = PIR_FLAG_TRAP | PIR_FLAG_WRAP | PIR_FLAG_UNSAFE;
+            allowed = PIR_FLAG_WRAP | PIR_FLAG_UNSAFE;
             break;
         case PIR_OP_DIV_U: case PIR_OP_REM_U:
-            allowed = PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
+            allowed = PIR_FLAG_UNSAFE;
             break;
         case PIR_OP_SHL: case PIR_OP_SHR: case PIR_OP_SAR:
-            allowed = PIR_FLAG_MASK | PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
+            allowed = PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
+            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
+                (f & PIR_FLAG_TRAP) != 0u) {
+                pir_diag_error(v->diag, inst->src_line, 0u,
+                               "LIR target does not support [trap] on shifts");
+            }
             break;
         case PIR_OP_CLZ: case PIR_OP_CTZ:
             allowed = PIR_FLAG_NONZERO;
@@ -673,23 +642,25 @@ static void check_flags(Verifier *v, const PirInst *inst) {
             allowed = PIR_FLAG_FAST;
             break;
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI:
-            allowed = PIR_FLAG_SAT | PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
+            allowed = PIR_FLAG_TRAP | PIR_FLAG_UNSAFE;
+            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_trap_arith &&
+                (f & PIR_FLAG_TRAP) != 0u) {
+                pir_diag_error(v->diag, inst->src_line, 0u,
+                               "LIR target does not support [trap] on fptosi/fptoui");
+            }
             break;
         case PIR_OP_PTR_ADD:
-            allowed = PIR_FLAG_WRAP | PIR_FLAG_INBOUNDS;
+            allowed = PIR_FLAG_INBOUNDS;
             break;
         case PIR_OP_LOAD: case PIR_OP_STORE:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
             allowed = PIR_FLAG_VOLATILE;
             break;
-        case PIR_OP_ATOMIC_CMPXCHG:
-            allowed = PIR_FLAG_WEAK;
-            break;
         case PIR_OP_CALL: case PIR_OP_CALL_INDIRECT:
         case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
             allowed = PIR_FLAG_NOUNWIND;
             break;
-        case PIR_OP_CONST: case PIR_OP_ADDR:
+        case PIR_OP_CONST: case PIR_OP_COPY: case PIR_OP_ADDR:
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
@@ -713,6 +684,7 @@ static void check_flags(Verifier *v, const PirInst *inst) {
         case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
         case PIR_OP_SELECT:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
         case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
@@ -721,13 +693,13 @@ static void check_flags(Verifier *v, const PirInst *inst) {
         case PIR_OP_STACKSAVE: case PIR_OP_STACKRESTORE:
         case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
         case PIR_OP_ATOMIC_LOAD: case PIR_OP_ATOMIC_STORE:
-        case PIR_OP_ATOMIC_RMW: case PIR_OP_FENCE:
+        case PIR_OP_ATOMIC_RMW: case PIR_OP_ATOMIC_CMPXCHG: case PIR_OP_FENCE:
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_ARG_BUF:
         case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_JMP: case PIR_OP_BR: case PIR_OP_SWITCH:
         case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
         case PIR_OP_RET: case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
-        case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+        case PIR_OP_TRAP_IF:
         case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
             allowed = PIR_FLAG_NONE;
             break;
@@ -864,7 +836,18 @@ static void check_call_args(Verifier *v, const PirFunction *fn, const PirInst *i
                                  arg->kind != PIR_OPER_IMM_FLOAT,
                                  arg->call_byval_size, arg->call_byval_align, arg->call_stack_align,
                                  max_sz);
+        if (arg->call_attrs != PIR_PATTR_NONE &&
+            (arg->call_attrs & ~(uint32_t)(PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "call to '%s': invalid call-site parameter attribute on argument %u",
+                           callee_name, i);
+        }
         if (i < param_count) {
+            if (arg->call_attrs != PIR_PATTR_NONE) {
+                pir_diag_error(v->diag, inst->src_line, 0u,
+                               "call to '%s': signext/zeroext call-site attribute only valid on variadic arguments after '...'",
+                               callee_name);
+            }
             if (!pir_call_arg_abi_matches_param(arg, &params[i])) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
                                "call to '%s': argument %u ABI metadata mismatches callee parameter",
@@ -894,6 +877,21 @@ static void check_call_args(Verifier *v, const PirFunction *fn, const PirInst *i
                 check_operand_kind_and_type(v, fn, arg, params[i].type, inst->src_line, "call argument");
             }
         } else {
+            if (arg->call_attrs != PIR_PATTR_NONE) {
+                if ((arg->call_attrs & PIR_PATTR_SIGNEXT) != 0u &&
+                    (arg->call_attrs & PIR_PATTR_ZEROEXT) != 0u) {
+                    pir_diag_error(v->diag, inst->src_line, 0u,
+                                   "call to '%s': variadic argument %u cannot have both signext and zeroext",
+                                   callee_name, i);
+                }
+                if (arg->call_abi != PIR_PARAM_NORMAL ||
+                    arg->type.kind != PIR_TYPE_SCALAR ||
+                    (arg->type.u.scalar != PIR_SCALAR_I8 && arg->type.u.scalar != PIR_SCALAR_I16)) {
+                    pir_diag_error(v->diag, inst->src_line, 0u,
+                                   "call to '%s': variadic signext/zeroext only valid on i8/i16 argument",
+                                   callee_name);
+                }
+            }
             if (arg->call_abi == PIR_PARAM_BYVAL) {
                 bool ok_abi = (arg->call_abi_type.kind == PIR_TYPE_NAMED_AGG) ||
                               (arg->call_abi_type.kind == PIR_TYPE_SCALAR &&
@@ -1100,11 +1098,50 @@ static void check_operand_kind_and_type(Verifier *v, const PirFunction *fn,
 
 static bool operand_has_call_meta(const PirOperand *op) {
     return op->call_abi != PIR_PARAM_NORMAL ||
+           op->call_attrs != PIR_PATTR_NONE ||
            op->call_stack_align != 0u ||
            op->call_byval_size != 0u ||
            op->call_byval_align != 0u ||
            op->call_force_stack ||
            op->call_group_words != 0u;
+}
+
+static bool check_cast_src_operand(Verifier *v, const PirFunction *fn,
+                                   const PirOperand *op0, bool allow_sym,
+                                   uint32_t line, const char *ctx, PirType *out_src) {
+    if (op0->kind == PIR_OPER_VAL) {
+        if (op0->u.val >= fn->values.len) {
+            pir_diag_error(v->diag, line, 0u, "invalid value id in %s", ctx);
+            return false;
+        }
+        *out_src = fn->values.data[op0->u.val].type;
+        check_operand_kind_and_type(v, fn, op0, *out_src, line, ctx);
+        return true;
+    }
+    if (op0->kind == PIR_OPER_IMM_INT || op0->kind == PIR_OPER_IMM_FLOAT ||
+        op0->kind == PIR_OPER_UNDEF) {
+        if (pir_type_is_void(op0->type) ||
+            (op0->type.kind == PIR_TYPE_VECTOR && op0->type.u.vec == PIR_VEC_NONE)) {
+            pir_diag_error(v->diag, line, 0u,
+                           "untyped immediate/undef operand on %s requires explicit source type",
+                           ctx);
+            return false;
+        }
+        *out_src = op0->type;
+        check_operand_kind_and_type(v, fn, op0, *out_src, line, ctx);
+        return true;
+    }
+    if (op0->kind == PIR_OPER_SYM) {
+        if (!allow_sym) {
+            pir_diag_error(v->diag, line, 0u, "symbol operand invalid for %s", ctx);
+            return false;
+        }
+        *out_src = op0->has_explicit_type ? op0->type : pir_type_scalar(PIR_SCALAR_PTR);
+        check_operand_kind_and_type(v, fn, op0, *out_src, line, ctx);
+        return true;
+    }
+    pir_diag_error(v->diag, line, 0u, "invalid operand kind in %s", ctx);
+    return false;
 }
 
 static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst) {
@@ -1159,6 +1196,16 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 } else {
                     check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "const");
                 }
+            }
+            break;
+
+        case PIR_OP_COPY:
+            check_result_count(v, inst, 1u);
+            check_op_count(v, inst, 1u);
+            check_ssa_type(v, inst->ty, inst->src_line, "copy");
+            check_result_type(v, fn, inst, 0u, inst->ty, "copy");
+            if (inst->operand_count == 1u) {
+                check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "copy");
             }
             break;
 
@@ -1397,7 +1444,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
             if (v->mode == PIR_VERIFY_LIR && v->target &&
                 (!v->target->caps.has_hw_round_fp || inst->ty.kind != PIR_TYPE_SCALAR)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native floor/ceil/trunc/round for this type");
+                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native floor/ceil/ftrunc/round for this type");
             }
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);
@@ -1540,29 +1587,58 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_lir_type(v, inst->ty, inst->src_line, "int cast");
             check_result_type(v, fn, inst, 0u, inst->ty, "int cast");
             if (inst->operand_count == 1u) {
-                PirType src = inst->operands[0].type;
-                check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "int cast");
-                check_lir_type(v, src, inst->src_line, "int cast src");
-                if (!pir_type_is_int(src) || src.kind != inst->ty.kind) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "int cast requires matching int src kind");
-                } else {
-                    uint32_t sb = (src.kind == PIR_TYPE_VECTOR)
-                                  ? pir_scalar_bits(pir_vec_elem_scalar(src.u.vec), ptr_bytes)
-                                  : pir_scalar_bits(src.u.scalar, ptr_bytes);
-                    uint32_t db = (inst->ty.kind == PIR_TYPE_VECTOR)
-                                  ? pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), ptr_bytes)
-                                  : pir_scalar_bits(inst->ty.u.scalar, ptr_bytes);
-                    if (src.kind == PIR_TYPE_VECTOR &&
-                        pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "vector cast lane count mismatch");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "int cast", &src)) {
+                    check_lir_type(v, src, inst->src_line, "int cast src");
+                    if (!pir_type_is_int(src) || src.kind != inst->ty.kind) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "int cast requires matching int src kind");
+                    } else {
+                        uint32_t sb = (src.kind == PIR_TYPE_VECTOR)
+                                      ? pir_scalar_bits(pir_vec_elem_scalar(src.u.vec), ptr_bytes)
+                                      : pir_scalar_bits(src.u.scalar, ptr_bytes);
+                        uint32_t db = (inst->ty.kind == PIR_TYPE_VECTOR)
+                                      ? pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), ptr_bytes)
+                                      : pir_scalar_bits(inst->ty.u.scalar, ptr_bytes);
+                        if (src.kind == PIR_TYPE_VECTOR &&
+                            pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec)) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "vector cast lane count mismatch");
+                        }
+                        bool has_iptr = (src.kind == PIR_TYPE_SCALAR &&
+                                         (src.u.scalar == PIR_SCALAR_IPTR || inst->ty.u.scalar == PIR_SCALAR_IPTR));
+                        bool bad_dir  = has_iptr
+                                        ? (inst->op == PIR_OP_TRUNC ? (db > sb) : (db < sb))
+                                        : (inst->op == PIR_OP_TRUNC ? (db >= sb) : (db <= sb));
+                        if (bad_dir) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "invalid integer cast bit-width direction");
+                        }
                     }
-                    bool has_iptr = (src.kind == PIR_TYPE_SCALAR &&
-                                     (src.u.scalar == PIR_SCALAR_IPTR || inst->ty.u.scalar == PIR_SCALAR_IPTR));
-                    bool bad_dir  = has_iptr
-                                    ? (inst->op == PIR_OP_TRUNC ? (db > sb) : (db < sb))
-                                    : (inst->op == PIR_OP_TRUNC ? (db >= sb) : (db <= sb));
-                    if (bad_dir) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "invalid integer cast bit-width direction");
+                }
+            }
+            break;
+
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
+            if (v->mode == PIR_VERIFY_LIR) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids HIR-only 'icvt_s'/'icvt_u'");
+            }
+            check_result_count(v, inst, 1u);
+            check_op_count(v, inst, 1u);
+            if (!pir_type_is_int(inst->ty)) {
+                pir_diag_error(v->diag, inst->src_line, 0u, "icvt_s/icvt_u requires integer dst type");
+            }
+            check_lir_type(v, inst->ty, inst->src_line, "icvt");
+            check_result_type(v, fn, inst, 0u, inst->ty, "icvt");
+            if (inst->operand_count == 1u) {
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "icvt", &src)) {
+                    check_lir_type(v, src, inst->src_line, "icvt src");
+                    if (!pir_type_is_int(src) || src.kind != inst->ty.kind) {
+                        pir_diag_error(v->diag, inst->src_line, 0u,
+                                       "icvt_s/icvt_u requires matching int src kind");
+                    } else if (src.kind == PIR_TYPE_VECTOR &&
+                               pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec)) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "vector icvt lane count mismatch");
                     }
                 }
             }
@@ -1577,25 +1653,27 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_lir_type(v, inst->ty, inst->src_line, "fp cast");
             check_result_type(v, fn, inst, 0u, inst->ty, "fp cast");
             if (inst->operand_count == 1u) {
-                PirType src = inst->operands[0].type;
-                check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "fp cast");
-                check_lir_type(v, src, inst->src_line, "fp cast src");
-                if (!pir_type_is_float(src) || src.kind != inst->ty.kind) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "fpext/fptrunc requires float src");
-                } else {
-                    PirScalarType ss = (src.kind == PIR_TYPE_VECTOR) ? pir_vec_elem_scalar(src.u.vec) : src.u.scalar;
-                    PirScalarType ds = (inst->ty.kind == PIR_TYPE_VECTOR) ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
-                    if (src.kind == PIR_TYPE_VECTOR &&
-                        pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "vector fp cast lane mismatch");
-                    }
-                    uint32_t sbits = pir_scalar_bits(ss, ptr_bytes);
-                    uint32_t dbits = pir_scalar_bits(ds, ptr_bytes);
-                    if (inst->op == PIR_OP_FPEXT && dbits <= sbits) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "fpext requires wider float dst than src");
-                    }
-                    if (inst->op == PIR_OP_FPTRUNC && dbits >= sbits) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "fptrunc requires narrower float dst than src");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "fp cast", &src)) {
+                    check_lir_type(v, src, inst->src_line, "fp cast src");
+                    if (!pir_type_is_float(src) || src.kind != inst->ty.kind) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "fpext/fptrunc requires float src");
+                    } else {
+                        PirScalarType ss = (src.kind == PIR_TYPE_VECTOR) ? pir_vec_elem_scalar(src.u.vec) : src.u.scalar;
+                        PirScalarType ds = (inst->ty.kind == PIR_TYPE_VECTOR) ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
+                        if (src.kind == PIR_TYPE_VECTOR &&
+                            pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec)) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "vector fp cast lane mismatch");
+                        }
+                        uint32_t sbits = pir_scalar_bits(ss, ptr_bytes);
+                        uint32_t dbits = pir_scalar_bits(ds, ptr_bytes);
+                        if (inst->op == PIR_OP_FPEXT && dbits <= sbits) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "fpext requires wider float dst than src");
+                        }
+                        if (inst->op == PIR_OP_FPTRUNC && dbits >= sbits) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "fptrunc requires narrower float dst than src");
+                        }
                     }
                 }
             }
@@ -1610,13 +1688,15 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_lir_type(v, inst->ty, inst->src_line, "fpto*");
             check_result_type(v, fn, inst, 0u, inst->ty, "fpto*");
             if (inst->operand_count == 1u) {
-                PirType src = inst->operands[0].type;
-                check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "fpto*");
-                check_lir_type(v, src, inst->src_line, "fpto* src");
-                if (!pir_type_is_float(src) || src.kind != inst->ty.kind ||
-                    (src.kind == PIR_TYPE_VECTOR &&
-                     pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec))) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "fptosi/fptoui requires matching float src");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "fpto*", &src)) {
+                    check_lir_type(v, src, inst->src_line, "fpto* src");
+                    if (!pir_type_is_float(src) || src.kind != inst->ty.kind ||
+                        (src.kind == PIR_TYPE_VECTOR &&
+                         pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec))) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "fptosi/fptoui requires matching float src");
+                    }
                 }
             }
             break;
@@ -1630,15 +1710,15 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_lir_type(v, inst->ty, inst->src_line, "*tofp");
             check_result_type(v, fn, inst, 0u, inst->ty, "*tofp");
             if (inst->operand_count == 1u) {
-                PirType src = (inst->operands[0].kind == PIR_OPER_VAL && inst->operands[0].u.val < fn->values.len)
-                              ? fn->values.data[inst->operands[0].u.val].type
-                              : inst->operands[0].type;
-                check_operand_kind_and_type(v, fn, &inst->operands[0], src, inst->src_line, "*tofp");
-                check_lir_type(v, src, inst->src_line, "*tofp src");
-                if (!pir_type_is_int(src) || src.kind != inst->ty.kind ||
-                    (src.kind == PIR_TYPE_VECTOR &&
-                     pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec))) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "sitofp/uitofp requires matching int src");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "*tofp", &src)) {
+                    check_lir_type(v, src, inst->src_line, "*tofp src");
+                    if (!pir_type_is_int(src) || src.kind != inst->ty.kind ||
+                        (src.kind == PIR_TYPE_VECTOR &&
+                         pir_vec_lanes(src.u.vec) != pir_vec_lanes(inst->ty.u.vec))) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "sitofp/uitofp requires matching int src");
+                    }
                 }
             }
             break;
@@ -1665,12 +1745,14 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             }
             check_result_type(v, fn, inst, 0u, inst->ty, "inttoptr");
             if (inst->operand_count == 1u) {
-                if (!is_idx_int(v->target, inst->operands[0].type)) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "inttoptr src must be i32, i64, or iptr");
-                } else {
-                    check_lir_type(v, inst->operands[0].type, inst->src_line, "inttoptr");
-                    check_operand_kind_and_type(v, fn, &inst->operands[0], inst->operands[0].type,
-                                                inst->src_line, "inttoptr");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], false,
+                                           inst->src_line, "inttoptr", &src)) {
+                    if (!is_idx_int(v->target, src)) {
+                        pir_diag_error(v->diag, inst->src_line, 0u, "inttoptr src must be i32, i64, or iptr");
+                    } else {
+                        check_lir_type(v, src, inst->src_line, "inttoptr");
+                    }
                 }
             }
             break;
@@ -1695,44 +1777,19 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_type(v, fn, inst, 0u, inst->ty, "bitcast");
             if (inst->operand_count == 1u) {
                 const PirOperand *op0 = &inst->operands[0];
-                PirType src = (op0->kind == PIR_OPER_VAL && op0->u.val < fn->values.len)
-                              ? fn->values.data[op0->u.val].type
-                              : op0->type;
-                if (op0->kind == PIR_OPER_VAL) {
-                    check_operand_kind_and_type(v, fn, op0, src, inst->src_line, "bitcast");
-                } else if (op0->kind == PIR_OPER_SYM) {
-                    if (!is_ptr_type(inst->ty)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "symbol operand in bitcast requires ptr destination type");
-                    } else {
-                        check_operand_kind_and_type(v, fn, op0, pir_type_scalar(PIR_SCALAR_PTR),
-                                                    inst->src_line, "bitcast");
-                    }
-                } else if (op0->kind == PIR_OPER_IMM_INT) {
-                    uint32_t db_imm = pir_type_bits(inst->ty, ptr_bytes);
-                    if (inst->ty.kind != PIR_TYPE_SCALAR) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "integer immediate invalid for non-scalar bitcast");
-                    } else if (is_ptr_type(inst->ty) &&
-                               (op0->u.imm_int.lo != 0u || op0->u.imm_int.hi != 0u || op0->u.imm_int.is_negative)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "only null literal '0' is valid for ptr bitcast");
-                    } else {
-                        check_int_imm_range(v, db_imm, op0->u.imm_int.lo, op0->u.imm_int.hi,
-                                            op0->u.imm_int.is_negative, inst->src_line, "bitcast");
-                    }
-                } else if (op0->kind == PIR_OPER_IMM_FLOAT) {
-                    if (!(src.kind == PIR_TYPE_SCALAR && pir_scalar_is_float(src.u.scalar))) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "float immediate invalid for type in bitcast");
-                    } else if (src.u.scalar == PIR_SCALAR_F32 && op0->u.imm_float.f32_overflow) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "float literal overflows f32 range in bitcast");
-                    }
-                }
-                check_lir_type(v, src, inst->src_line, "bitcast src");
-                uint32_t sb = pir_type_bits(src, ptr_bytes);
-                uint32_t db = pir_type_bits(inst->ty, ptr_bytes);
-                if (sb == 0u || sb != db) {
+                PirType src;
+                if (op0->kind == PIR_OPER_SYM && !is_ptr_type(inst->ty)) {
                     pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "bitcast bit-width mismatch (%u vs %u)", sb, db);
+                                   "symbol operand in bitcast requires ptr destination type");
+                } else if (check_cast_src_operand(v, fn, op0, true,
+                                                  inst->src_line, "bitcast", &src)) {
+                    check_lir_type(v, src, inst->src_line, "bitcast src");
+                    uint32_t sb = pir_type_bits(src, ptr_bytes);
+                    uint32_t db = pir_type_bits(inst->ty, ptr_bytes);
+                    if (sb == 0u || sb != db) {
+                        pir_diag_error(v->diag, inst->src_line, 0u,
+                                       "bitcast bit-width mismatch (%u vs %u)", sb, db);
+                    }
                 }
             }
             break;
@@ -1992,7 +2049,7 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 if (v->target && v->target->readonly_addrspace != 0u &&
                     pt.addrspace == v->target->readonly_addrspace) {
                     pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "cannot store to read-only address space ptr<%u>",
+                                   "cannot store to read-only address space ptr(%u)",
                                    (unsigned)pt.addrspace);
                 }
             }
@@ -2306,15 +2363,6 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             }
             break;
 
-        case PIR_OP_ASSUME:
-            check_result_count(v, inst, 0u);
-            check_op_count(v, inst, 1u);
-            if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_I8),
-                                            inst->src_line, "assume condition");
-            }
-            break;
-
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             check_result_count(v, inst, 0u);
@@ -2491,7 +2539,6 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             uint32_t sw_bits = (inst->ty.kind == PIR_TYPE_SCALAR &&
                                 pir_scalar_is_int(inst->ty.u.scalar))
                                ? pir_scalar_bits(inst->ty.u.scalar, ptr_bytes) : 0u;
-            uint64_t mask = (sw_bits >= 64u) ? UINT64_MAX : ((sw_bits > 0u) ? ((UINT64_C(1) << sw_bits) - 1u) : 0u);
             bool bounds_ok = true;
             for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
                 const PirSwitchCase *sc = &inst->switch_cases[c];
@@ -2499,111 +2546,79 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                                     pir_type_scalar(PIR_SCALAR_VOID), NULL, 0u);
                 if (sw_bits == 0u) continue;
                 if (sc->is_range) {
-                    if (sw_bits > 64u) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "switch range not supported on 128-bit switch");
-                        bounds_ok = false;
-                    } else if (!check_switch_bound_range(sw_bits, mask, sc->case_lo, sc->is_negative) ||
-                               !check_switch_bound_range(sw_bits, mask, sc->case_hi, sc->hi_is_negative)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "switch range bound out of range for %u-bit switch", sw_bits);
-                        bounds_ok = false;
-                    } else if (sc->is_negative || sc->hi_is_negative) {
-                        if (switch_bound_to_s64(sc->case_lo, sc->is_negative) >
-                            switch_bound_to_s64(sc->case_hi, sc->hi_is_negative)) {
+                    if (sc->is_signed_range) {
+                        if (!check_switch_signed_bound(sw_bits, sc->lo_hi, sc->lo_lo, sc->lo_neg) ||
+                            !check_switch_signed_bound(sw_bits, sc->hi_hi, sc->hi_lo, sc->hi_neg)) {
                             pir_diag_error(v->diag, inst->src_line, 0u,
-                                           "switch range lower bound exceeds upper bound");
+                                           "switch .range_s bound out of signed %u-bit range", sw_bits);
+                            bounds_ok = false;
+                        } else if (cmp_switch_signed_128(sc->lo_hi, sc->lo_lo, sc->lo_neg,
+                                                         sc->hi_hi, sc->hi_lo, sc->hi_neg) > 0) {
+                            pir_diag_error(v->diag, inst->src_line, 0u,
+                                           "switch .range_s lower bound exceeds upper bound");
                             bounds_ok = false;
                         }
-                    } else if (sc->case_lo > sc->case_hi) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "switch range lower bound exceeds upper bound");
-                        bounds_ok = false;
+                    } else {
+                        if (sc->lo_neg || sc->hi_neg) {
+                            pir_diag_error(v->diag, inst->src_line, 0u,
+                                           "switch .range_u forbids negative bounds");
+                            bounds_ok = false;
+                        } else if (!check_switch_unsigned_bound(sw_bits, sc->lo_hi, sc->lo_lo, false) ||
+                                   !check_switch_unsigned_bound(sw_bits, sc->hi_hi, sc->hi_lo, false)) {
+                            pir_diag_error(v->diag, inst->src_line, 0u,
+                                           "switch .range_u bound out of unsigned %u-bit range", sw_bits);
+                            bounds_ok = false;
+                        } else {
+                            SwitchU128 vlo = { sc->lo_hi, sc->lo_lo };
+                            SwitchU128 vhi = { sc->hi_hi, sc->hi_lo };
+                            if (cmp_u128(vlo, vhi) > 0) {
+                                pir_diag_error(v->diag, inst->src_line, 0u,
+                                               "switch .range_u lower bound exceeds upper bound");
+                                bounds_ok = false;
+                            }
+                        }
                     }
                     continue;
                 }
-                uint64_t clo = sc->case_lo;
-                uint64_t chi = sc->case_hi;
-                if (sw_bits < 64u) {
-                    bool oob = (chi != 0u) ||
-                               (sc->is_negative
-                                ? (clo > (UINT64_C(1) << (sw_bits - 1u)))
-                                : (clo > mask));
-                    if (oob) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "switch case constant out of range for %u-bit switch", sw_bits);
-                        bounds_ok = false;
-                    }
-                } else if (sw_bits == 64u) {
-                    if (chi != 0u) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "128-bit switch case constant out of range for 64-bit switch");
-                        bounds_ok = false;
-                    } else if (sc->is_negative && clo > (UINT64_C(1) << 63)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "negative switch case constant out of range for 64-bit switch");
-                        bounds_ok = false;
-                    }
-                } else if (sw_bits == 128u && sc->is_negative) {
-                    if (chi > (UINT64_C(1) << 63) || (chi == (UINT64_C(1) << 63) && clo != 0u)) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "negative switch case constant out of range for 128-bit switch");
-                        bounds_ok = false;
-                    }
-                }
-                if (!any_range && inst->switch_case_count <= 16u) {
-                    SwitchNormCase nc = norm_switch_case(sc, sw_bits, mask);
-                    for (uint32_t d = 0u; d < c; ++d) {
-                        SwitchNormCase dc = norm_switch_case(&inst->switch_cases[d], sw_bits, mask);
-                        if (nc.lo == dc.lo && nc.hi == dc.hi) {
-                            pir_diag_error(v->diag, inst->src_line, 0u, "duplicate switch case constant");
-                            break;
-                        }
-                    }
+                if (!check_switch_case_bound(sw_bits, sc->lo_hi, sc->lo_lo, sc->lo_neg)) {
+                    pir_diag_error(v->diag, inst->src_line, 0u,
+                                   "switch case constant out of range for %u-bit switch", sw_bits);
+                    bounds_ok = false;
                 }
             }
-            if (any_range && bounds_ok && sw_bits > 0u && sw_bits <= 64u && inst->switch_case_count > 1u) {
-                SwitchUInterval *ivs = (SwitchUInterval *)malloc(
-                    (size_t)inst->switch_case_count * 2u * sizeof(SwitchUInterval));
+            if (bounds_ok && sw_bits > 0u && inst->switch_case_count > 1u) {
+                SwitchU128Interval stack_ivs[32];
+                SwitchU128Interval *ivs = (inst->switch_case_count <= 16u)
+                    ? stack_ivs
+                    : (SwitchU128Interval *)malloc((size_t)inst->switch_case_count * 2u * sizeof(SwitchU128Interval));
                 if (!ivs) abort();
+                SwitchU128 max_u  = switch_max_u128(sw_bits);
+                SwitchU128 zero_u = { 0u, 0u };
                 uint32_t niv = 0u;
                 for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
                     const PirSwitchCase *sc = &inst->switch_cases[c];
-                    uint64_t ulo = switch_bound_to_u64(sc->case_lo, sc->is_negative, mask);
-                    uint64_t uhi = sc->is_range
-                                   ? switch_bound_to_u64(sc->case_hi, sc->hi_is_negative, mask)
-                                   : ulo;
-                    if (ulo <= uhi) {
+                    SwitchU128 ulo = switch_to_u128(sc->lo_hi, sc->lo_lo, sc->lo_neg, sw_bits);
+                    SwitchU128 uhi = sc->is_range
+                                     ? switch_to_u128(sc->hi_hi, sc->hi_lo, sc->hi_neg, sw_bits)
+                                     : ulo;
+                    if (cmp_u128(ulo, uhi) <= 0) {
                         ivs[niv].lo = ulo; ivs[niv].hi = uhi; niv++;
                     } else {
-                        /* Signed range crossing 0 (e.g. -5..5) splits into [ulo, mask] and [0, uhi]. */
-                        ivs[niv].lo = ulo; ivs[niv].hi = mask; niv++;
-                        ivs[niv].lo = 0u;  ivs[niv].hi = uhi;  niv++;
+                        /* Signed range crossing 0 (e.g. -5..5) splits into [ulo, max_u] and [0, uhi]. */
+                        ivs[niv].lo = ulo;    ivs[niv].hi = max_u; niv++;
+                        ivs[niv].lo = zero_u; ivs[niv].hi = uhi;   niv++;
                     }
                 }
-                qsort(ivs, niv, sizeof(SwitchUInterval), cmp_switch_uinterval);
+                qsort(ivs, niv, sizeof(SwitchU128Interval), cmp_switch_u128_interval);
                 for (uint32_t k = 1u; k < niv; ++k) {
-                    if (ivs[k].lo <= ivs[k - 1u].hi) {
+                    if (cmp_u128(ivs[k].lo, ivs[k - 1u].hi) <= 0) {
                         pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "overlapping or duplicate switch case range");
+                                       any_range ? "overlapping or duplicate switch case range"
+                                                 : "duplicate switch case constant");
                         break;
                     }
                 }
-                free(ivs);
-            } else if (!any_range && inst->switch_case_count > 16u && sw_bits > 0u) {
-                SwitchNormCase *sc = (SwitchNormCase *)malloc(inst->switch_case_count * sizeof(SwitchNormCase));
-                if (!sc) abort();
-                for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
-                    sc[c] = norm_switch_case(&inst->switch_cases[c], sw_bits, mask);
-                }
-                qsort(sc, inst->switch_case_count, sizeof(SwitchNormCase), cmp_switch_norm_case);
-                for (uint32_t c = 1u; c < inst->switch_case_count; ++c) {
-                    if (sc[c].hi == sc[c - 1u].hi && sc[c].lo == sc[c - 1u].lo) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "duplicate switch case constant");
-                        break;
-                    }
-                }
-                free(sc);
+                if (ivs != stack_ivs) free(ivs);
             }
             break;
         }
@@ -3382,7 +3397,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             }
         } else {
             if (!g->is_zeroinit && g->item_count == 0u) {
-                bool allow_empty_zst = (g->is_braced && g->has_type &&
+                bool allow_empty_zst = (g->has_type &&
                                         g->type.kind == PIR_TYPE_NAMED_AGG &&
                                         g->type.u.agg_id < mod->agg_types.len &&
                                         agg_acyclic[g->type.u.agg_id] &&
@@ -3415,11 +3430,6 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
             if (g->type.kind == PIR_TYPE_VECTOR && g->type.u.vec == PIR_VEC_NONE) {
                 pir_diag_error(diag, g->src_line, 0u, "global '@%s' cannot have invalid vector type", g->name);
             }
-            if (g->type.kind == PIR_TYPE_VECTOR && !g->is_braced && !g->is_zeroinit &&
-                g->item_count > 0u) {
-                pir_diag_error(diag, g->src_line, 0u,
-                               "vector global '@%s' requires braced or zeroinit initializer", g->name);
-            }
             if (g->type.kind == PIR_TYPE_SCALAR && g->item_count > 0u) {
                 if (g->item_count != 1u) {
                     pir_diag_error(diag, g->src_line, 0u,
@@ -3428,7 +3438,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 } else {
                     verify_scalar_global_item(&v, g, g->type.u.scalar, &g->items[0]);
                 }
-            } else if (g->type.kind == PIR_TYPE_VECTOR && g->is_braced) {
+            } else if (g->type.kind == PIR_TYPE_VECTOR && !g->is_zeroinit && g->item_count > 0u) {
                 uint32_t lanes = pir_vec_lanes(g->type.u.vec);
                 PirScalarType elem = pir_vec_elem_scalar(g->type.u.vec);
                 uint64_t vec_bytes = (uint64_t)(pir_vec_bits(g->type.u.vec) / 8u);
@@ -3461,25 +3471,17 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     pir_diag_error(diag, g->src_line, 0u,
                                    "global '@%s' aggregate type cannot contain va_list", g->name);
                 }
-                const PirAggDef *ad = &mod->agg_types.data[g->type.u.agg_id];
-                if (!g->is_zeroinit && !g->is_braced && g->item_count > 0u) {
-                    bool is_i8_str = (ad->kind == PIR_AGG_ARRAY &&
-                                      ad->elem_type.kind == PIR_TYPE_SCALAR &&
-                                      ad->elem_type.u.scalar == PIR_SCALAR_I8 &&
-                                      g->item_count == 1u &&
-                                      g->items[0].kind == PIR_GITEM_BYTES);
-                    if (!is_i8_str) {
-                        pir_diag_error(diag, g->src_line, 0u,
-                                       "aggregate global '@%s' requires braced or zeroinit initializer", g->name);
-                    } else if (g->items[0].len > ad->array_len) {
-                        pir_diag_error(diag, g->src_line, 0u,
-                                       "string initializer for '@%s' exceeds array length (%" PRIu64 " > %" PRIu64 ")",
-                                       g->name, g->items[0].len, ad->array_len);
-                    }
-                } else if (g->is_braced && g->item_count > 0u && agg_acyclic[g->type.u.agg_id]) {
-                    if (!(g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO &&
-                          (g->items[0].len == 0u ||
-                           (target && g->items[0].len == pir_type_layout(mod, target, g->type).size)))) {
+                if (!g->is_zeroinit && g->item_count > 0u && agg_acyclic[g->type.u.agg_id]) {
+                    if (g->item_count == 1u && g->items[0].kind == PIR_GITEM_ZERO) {
+                        if (g->items[0].len != 0u && target) {
+                            PirTypeLayout ly = pir_type_layout(mod, target, g->type);
+                            if (!ly.overflow && g->items[0].len != ly.size) {
+                                pir_diag_error(diag, g->src_line, 0u,
+                                               "zeroinit size %" PRIu64 " mismatches aggregate size %" PRIu64 " in global '@%s'",
+                                               g->items[0].len, ly.size, g->name);
+                            }
+                        }
+                    } else {
                         uint32_t idx = verify_agg_global_items(&v, g, g->type, pad_cache);
                         if (idx < g->item_count) {
                             pir_diag_error(diag, g->src_line, 0u,
@@ -3498,7 +3500,10 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 pir_diag_error(diag, g->src_line, 0u, "flattened zeroinit global '@%s' size %" PRIu64 " exceeds maximum",
                                g->name, g->items[0].len);
             }
-        } else if (g->is_braced) {
+        } else if (g->is_zeroinit && g->item_count == 0u) {
+            pir_diag_error(diag, g->src_line, 0u,
+                           "untyped global '@%s' with .zero requires positive byte count", g->name);
+        } else if (g->item_count > 0u) {
             uint64_t total_bytes = 0u;
             uint64_t max_sz = max_obj_bytes(target);
             uint8_t ptr_b = target ? target->ptr_bytes : 8u;

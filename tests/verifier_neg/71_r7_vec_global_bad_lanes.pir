@@ -1,8 +1,10 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-@bad_vec = data v4i32 = { 1, 2 }, align 16
+.rodata @bad_vec, v4i32, align 16
+    .i32 1, 2
+.enddata
 
-func @main() -> i32 {
-.entry:
+.proc @main () : i32
+entry:
     ret 0
-}
+.endproc

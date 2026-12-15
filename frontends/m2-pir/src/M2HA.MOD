@@ -15,6 +15,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
        NewReg, NewLabel, AllocFrame, PirTypeName,
        EnsureExtGlobal, EnsureExtFunc, EnsureRtFunc, InternSig,
        SetEntryMode, EnsureOpenBlock, EmitLabelDef,
+       DebugEnabled, EmitDbgVar,
        ECh, EStr, EInt, ELong, EReg, ELbl, EReal, ELongReal, ELn,
        EProcSym, EModGlobalSym;
 
@@ -187,7 +188,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.lev < 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, ");
-      EInt(x.adr); EStr(" [wrap]"); ELn;
+      EInt(x.adr); ELn;
       RETURN r
     END;
     IF x.mod > 0 THEN
@@ -202,12 +203,12 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       IF x.lev = curLev THEN
         IF x.adr = 0 THEN
           r := NewReg();
-          EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, 0 [wrap]"); ELn;
+          EStr("    "); EReg(r); EStr(" = copy.ptr %fp"); ELn;
           RETURN r
         ELSE
           r := NewReg();
           EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, ");
-          EInt(x.adr); EStr(" [wrap]"); ELn;
+          EInt(x.adr); ELn;
           RETURN r
         END;
       ELSE
@@ -228,7 +229,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.adr # 0 THEN
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = ptr_add.iptr "); EReg(base);
-      EStr(", "); EInt(x.adr); EStr(" [wrap]"); ELn;
+      EStr(", "); EInt(x.adr); ELn;
       RETURN r
     ELSE
       RETURN base
@@ -266,7 +267,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.off # 0 THEN
       p2 := NewReg();
       EStr("    "); EReg(p2); EStr(" = ptr_add.iptr "); EReg(p);
-      EStr(", "); EInt(x.off); EStr(" [wrap]"); ELn;
+      EStr(", "); EInt(x.off); ELn;
       p := p2;
     END;
     RETURN p
@@ -373,18 +374,13 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         RETURN r
       END;
     ELSIF NOT IsPtrLike(sb) & IsPtrLike(db) THEN
-      tmp := reg;
-      sw := BitWidth(sb);
-      IF sw < PtrSize * 8 THEN
-        tmp := NewReg();
-        IF (sf = Int) OR (sf = Double) THEN
-          EStr("    "); EReg(tmp); EStr(" = sext.iptr "); EReg(reg); ELn;
-        ELSE
-          EStr("    "); EReg(tmp); EStr(" = zext.iptr "); EReg(reg); ELn;
-        END;
-      ELSIF sw > PtrSize * 8 THEN
-        tmp := NewReg();
-        EStr("    "); EReg(tmp); EStr(" = trunc.iptr "); EReg(reg); ELn;
+      tmp := NewReg();
+      isSigned := (sf = Int) OR (sf = Double);
+      IF (srcTyp^.form = Range) & (srcTyp^.min >= 0) THEN isSigned := FALSE END;
+      IF isSigned THEN
+        EStr("    "); EReg(tmp); EStr(" = icvt_s.iptr "); EReg(reg); ELn;
+      ELSE
+        EStr("    "); EReg(tmp); EStr(" = icvt_u.iptr "); EReg(reg); ELn;
       END;
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = inttoptr.ptr "); EReg(tmp); ELn;
@@ -430,8 +426,6 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   PROCEDURE LoadIptr(VAR x: Item): LONGINT;
     VAR r, r2: LONGINT;
         bt: StrPtr;
-        sw: INTEGER;
-        isSigned: BOOLEAN;
   BEGIN
     r := LoadVal(x);
     bt := BaseTyp(x.typ);
@@ -440,31 +434,11 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       EStr("    "); EReg(r2); EStr(" = ptrtoint.iptr "); EReg(r); ELn;
       RETURN r2
     END;
-    sw := BitWidth(bt);
-    IF sw = PtrSize * 8 THEN
-      r2 := NewReg();
-      isSigned := SignedT(x);
-      IF PtrSize = 4 THEN
-        IF sw = 32 THEN
-          EStr("    "); EReg(r2); EStr(" = sext.iptr "); EReg(r); ELn;
-        ELSE
-          EStr("    "); EReg(r2); EStr(" = zext.iptr "); EReg(r); ELn;
-        END;
-        RETURN r2
-      END;
-    END;
     r2 := NewReg();
-    isSigned := SignedT(x);
-    IF sw < PtrSize * 8 THEN
-      IF isSigned THEN
-        EStr("    "); EReg(r2); EStr(" = sext.iptr "); EReg(r); ELn;
-      ELSE
-        EStr("    "); EReg(r2); EStr(" = zext.iptr "); EReg(r); ELn;
-      END;
-    ELSIF sw > PtrSize * 8 THEN
-      EStr("    "); EReg(r2); EStr(" = trunc.iptr "); EReg(r); ELn;
+    IF SignedT(x) THEN
+      EStr("    "); EReg(r2); EStr(" = icvt_s.iptr "); EReg(r); ELn;
     ELSE
-      EStr("    "); EReg(r2); EStr(" = add.iptr "); EReg(r); EStr(", 0 [wrap]"); ELn;
+      EStr("    "); EReg(r2); EStr(" = icvt_u.iptr "); EReg(r); ELn;
     END;
     RETURN r2
   END LoadIptr;
@@ -518,7 +492,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       IF copyLen < sz THEN
         zp := NewReg();
         EStr("    "); EReg(zp); EStr(" = ptr_add.iptr "); EReg(dp);
-        EStr(", "); EInt(copyLen); EStr(" [wrap]"); ELn;
+        EStr(", "); EInt(copyLen); ELn;
         EStr("    store.i8 0, "); EReg(zp); EStr(", align 1"); ELn;
       END;
     ELSIF sz > 0 THEN
@@ -577,7 +551,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     inRange := NewReg();
     EStr("    "); EReg(inRange); EStr(" = and.i8 "); EReg(c1); EStr(", "); EReg(c2); ELn;
     upper := NewReg();
-    EStr("    "); EReg(upper); EStr(" = sub.i8 "); EReg(v); EStr(", 32 [wrap]"); ELn;
+    EStr("    "); EReg(upper); EStr(" = sub.i8 "); EReg(v); EStr(", 32"); ELn;
     r := NewReg();
     EStr("    "); EReg(r); EStr(" = select.i8 "); EReg(inRange); EStr(", ");
     EReg(upper); EStr(", "); EReg(v); ELn;
@@ -633,10 +607,10 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       resI := NewReg();
       IF isInc THEN
         EStr("    "); EReg(resI); EStr(" = add.iptr "); EReg(curI);
-        EStr(", "); EReg(delta); EStr(" [wrap]"); ELn;
+        EStr(", "); EReg(delta); ELn;
       ELSE
         EStr("    "); EReg(resI); EStr(" = sub.iptr "); EReg(curI);
-        EStr(", "); EReg(delta); EStr(" [wrap]"); ELn;
+        EStr(", "); EReg(delta); ELn;
       END;
       res := NewReg();
       EStr("    "); EReg(res); EStr(" = inttoptr.ptr "); EReg(resI); ELn;
@@ -654,10 +628,10 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     res := NewReg();
     IF isInc THEN
       EStr("    "); EReg(res); EStr(" = add."); EStr(ty); ECh(" ");
-      EReg(cur); EStr(", "); EReg(delta); EStr(" [wrap]"); ELn;
+      EReg(cur); EStr(", "); EReg(delta); ELn;
     ELSE
       EStr("    "); EReg(res); EStr(" = sub."); EStr(ty); ECh(" ");
-      EReg(cur); EStr(", "); EReg(delta); EStr(" [wrap]"); ELn;
+      EReg(cur); EStr(", "); EReg(delta); ELn;
     END;
     EStr("    store."); EStr(ty); ECh(" "); EReg(res); EStr(", ");
     EReg(dp); EStr(", align "); EInt(al); ELn;
@@ -693,20 +667,20 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         EStr("    "); EReg(r); EStr(" = fptrunc.f32 "); EReg(v); ELn;
         x.typ := realtyp;
     | Trunc:
-        EStr("    "); EReg(r); EStr(" = fptosi.i16 "); EReg(v); EStr(" [sat]"); ELn;
+        EStr("    "); EReg(r); EStr(" = fptosi.i16 "); EReg(v); ELn;
         x.typ := inttyp;
     | TruncD:
-        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(v); EStr(" [sat]"); ELn;
+        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(v); ELn;
         x.typ := dbltyp;
     | Entier:
         fl := NewReg();
         EStr("    "); EReg(fl); EStr(" = floor."); EStr(ty); ECh(" "); EReg(v); ELn;
-        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(fl); EStr(" [sat]"); ELn;
+        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(fl); ELn;
         x.typ := dbltyp;
     | Round:
         fl := NewReg();
         EStr("    "); EReg(fl); EStr(" = round."); EStr(ty); ECh(" "); EReg(v); ELn;
-        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(fl); EStr(" [sat]"); ELn;
+        EStr("    "); EReg(r); EStr(" = fptosi.i32 "); EReg(fl); ELn;
         x.typ := dbltyp;
     ELSE
       EStr("    "); EReg(r); EStr(" = const.f32 0.0"); ELn;
@@ -729,7 +703,6 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       ri := NewReg();
       EStr("    "); EReg(ri); EStr(" = "); EStr(opName); EStr(".iptr ");
       EReg(xi); EStr(", "); EReg(yi);
-      IF useFlag THEN EStr(" [wrap]") END;
       ELn;
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = inttoptr.ptr "); EReg(ri); ELn;
@@ -743,10 +716,8 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     r := NewReg();
     EStr("    "); EReg(r); EStr(" = "); EStr(opName); ECh("."); EStr(ty);
     ECh(" "); EReg(vx); EStr(", "); EReg(vy);
-    IF useFlag THEN
-      IF ovflchk & SignedT(x) THEN EStr(" [trap_s]")
-      ELSE EStr(" [wrap]")
-      END;
+    IF useFlag & ovflchk & SignedT(x) THEN
+      EStr(" [trap_s]");
     END;
     ELn;
     x.mode := regMd; x.reg := r;
@@ -790,17 +761,17 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte) THEN
       q := NewReg();
       EStr("    "); EReg(q); EStr(" = div_u."); EStr(ty); ECh(" ");
-      EReg(vx); EStr(", "); EReg(vy); EStr(" [trap]"); ELn;
+      EReg(vx); EStr(", "); EReg(vy); ELn;
       x.mode := regMd; x.reg := q;
       RETURN
     END;
     (* Exact PIM4 floored division: adjust when rem != 0 and (rem ^ vy) < 0 *)
     q := NewReg();
     EStr("    "); EReg(q); EStr(" = div_s."); EStr(ty); ECh(" ");
-    EReg(vx); EStr(", "); EReg(vy); EStr(" [trap]"); ELn;
+    EReg(vx); EStr(", "); EReg(vy); ELn;
     rem := NewReg();
     EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(ty); ECh(" ");
-    EReg(vx); EStr(", "); EReg(vy); EStr(" [trap]"); ELn;
+    EReg(vx); EStr(", "); EReg(vy); ELn;
     rnz := NewReg();
     EStr("    "); EReg(rnz); EStr(" = cmp_ne."); EStr(ty); ECh(" ");
     EReg(rem); EStr(", 0"); ELn;
@@ -814,7 +785,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     EStr("    "); EReg(adj); EStr(" = and.i8 "); EReg(rnz); EStr(", "); EReg(neg); ELn;
     qm1 := NewReg();
     EStr("    "); EReg(qm1); EStr(" = sub."); EStr(ty); ECh(" ");
-    EReg(q); EStr(", 1 [wrap]"); ELn;
+    EReg(q); EStr(", 1"); ELn;
     res := NewReg();
     EStr("    "); EReg(res); EStr(" = select."); EStr(ty); ECh(" ");
     EReg(adj); EStr(", "); EReg(qm1); EStr(", "); EReg(q); ELn;
@@ -835,14 +806,14 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF (bt^.form = LWord) OR (bt^.form = Word) OR (bt^.form = Byte) THEN
       rem := NewReg();
       EStr("    "); EReg(rem); EStr(" = rem_u."); EStr(ty); ECh(" ");
-      EReg(vx); EStr(", "); EReg(vy); EStr(" [trap]"); ELn;
+      EReg(vx); EStr(", "); EReg(vy); ELn;
       x.mode := regMd; x.reg := rem;
       RETURN
     END;
     (* Exact PIM4 floored MOD: 0 <= (a MOD b) < b for b > 0 *)
     rem := NewReg();
     EStr("    "); EReg(rem); EStr(" = rem_s."); EStr(ty); ECh(" ");
-    EReg(vx); EStr(", "); EReg(vy); EStr(" [trap]"); ELn;
+    EReg(vx); EStr(", "); EReg(vy); ELn;
     rnz := NewReg();
     EStr("    "); EReg(rnz); EStr(" = cmp_ne."); EStr(ty); ECh(" ");
     EReg(rem); EStr(", 0"); ELn;
@@ -856,7 +827,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     EStr("    "); EReg(adj); EStr(" = and.i8 "); EReg(rnz); EStr(", "); EReg(neg); ELn;
     rpb := NewReg();
     EStr("    "); EReg(rpb); EStr(" = add."); EStr(ty); ECh(" ");
-    EReg(rem); EStr(", "); EReg(vy); EStr(" [wrap]"); ELn;
+    EReg(rem); EStr(", "); EReg(vy); ELn;
     res := NewReg();
     EStr("    "); EReg(res); EStr(" = select."); EStr(ty); ECh(" ");
     EReg(adj); EStr(", "); EReg(rpb); EStr(", "); EReg(rem); ELn;
@@ -879,7 +850,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     sh := NewReg();
     EStr("    "); EReg(sh); EStr(" = trunc.i16 "); EReg(vx); ELn;
     bit := NewReg();
-    EStr("    "); EReg(bit); EStr(" = shr.i16 "); EReg(vy); EStr(", "); EReg(sh); EStr(" [mask]"); ELn;
+    EStr("    "); EReg(bit); EStr(" = shr.i16 "); EReg(vy); EStr(", "); EReg(sh); ELn;
     is1 := NewReg();
     EStr("    "); EReg(is1); EStr(" = and.i16 "); EReg(bit); EStr(", 1"); ELn;
     res := NewReg();
@@ -910,7 +881,6 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     | Ror:      EStr("rotr.")
     END;
     EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(vy);
-    IF (shiftop # Rol) & (shiftop # Ror) THEN EStr(" [mask]") END;
     ELn;
     x.mode := regMd; x.reg := r;
   END Shi2;
@@ -935,11 +905,11 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     rL := NewReg();
     rR := NewReg();
     IF shiftop = Asl THEN
-      EStr("    "); EReg(rL); EStr(" = shl."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(posAmt); EStr(" [mask]"); ELn;
-      EStr("    "); EReg(rR); EStr(" = sar."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(negAmt); EStr(" [mask]"); ELn;
+      EStr("    "); EReg(rL); EStr(" = shl."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(posAmt); ELn;
+      EStr("    "); EReg(rR); EStr(" = sar."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(negAmt); ELn;
     ELSIF shiftop = Lsl THEN
-      EStr("    "); EReg(rL); EStr(" = shl."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(posAmt); EStr(" [mask]"); ELn;
-      EStr("    "); EReg(rR); EStr(" = shr."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(negAmt); EStr(" [mask]"); ELn;
+      EStr("    "); EReg(rL); EStr(" = shl."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(posAmt); ELn;
+      EStr("    "); EReg(rR); EStr(" = shr."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(negAmt); ELn;
     ELSE (* Rol / Ror *)
       EStr("    "); EReg(rL); EStr(" = rotl."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(posAmt); ELn;
       EStr("    "); EReg(rR); EStr(" = rotr."); EStr(ty); ECh(" "); EReg(vx); EStr(", "); EReg(negAmt); ELn;
@@ -1075,13 +1045,13 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF elsize # 1 THEN
       byteOff := NewReg();
       EStr("    "); EReg(byteOff); EStr(" = mul.iptr "); EReg(idx);
-      EStr(", "); EInt(elsize); EStr(" [wrap]"); ELn;
+      EStr(", "); EInt(elsize); ELn;
     ELSE
       byteOff := idx;
     END;
     p := NewReg();
     EStr("    "); EReg(p); EStr(" = ptr_add.iptr "); EReg(base);
-    EStr(", "); EReg(byteOff); EStr(" [wrap]"); ELn;
+    EStr(", "); EReg(byteOff); ELn;
     ClearItem(x);
     x.mode := varMd;
     x.hasPtr := TRUE;
@@ -1095,7 +1065,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     slotP := EmitSlotAddr(x);
     hiP := NewReg();
     EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(slotP);
-    EStr(", "); EInt(PtrSize); EStr(" [wrap]"); ELn;
+    EStr(", "); EInt(PtrSize); ELn;
     hiR := NewReg();
     EStr("    "); EReg(hiR); EStr(" = load.i32 "); EReg(hiP); EStr(", align 4"); ELn;
     RETURN hiR
@@ -1172,7 +1142,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   PROCEDURE GenHalt(code: INTEGER);
   BEGIN
     EnsureOpenBlock;
-    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16) -> void cc "c"');
+    EnsureRtFunc("M2__M2RT__Halt", '(%code: i16 signext) : void, cc "c"');
     EStr("    call @M2__M2RT__Halt("); EInt(code); EStr(")"); ELn;
     EStr("    unreachable"); ELn;
     blockTerm := TRUE;
@@ -1200,7 +1170,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       slotOff := obj^.vadr;
       sp := NewReg();
       EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
-      EInt(slotOff); EStr(" [wrap]"); ELn;
+      EInt(slotOff); ELn;
 
       IF (p^.typ^.form = Array) & p^.typ^.dyn THEN
         (* Open array parameter: %p<idx>: ptr, %p<idx>_hi: i32 *)
@@ -1213,23 +1183,17 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
           IF esz < 1 THEN esz := 1 END;
           cnt := NewReg();
           EStr("    "); EReg(cnt); EStr(" = add.i32 %p"); EInt(idx);
-          EStr("_hi, 1 [wrap]"); ELn;
+          EStr("_hi, 1"); ELn;
           bytes := NewReg();
           EStr("    "); EReg(bytes); EStr(" = mul.i32 "); EReg(cnt);
-          EStr(", "); EInt(esz); EStr(" [wrap]"); ELn;
+          EStr(", "); EInt(esz); ELn;
           ge1 := NewReg();
           EStr("    "); EReg(ge1); EStr(" = cmp_gt_s.i32 "); EReg(bytes); EStr(", 0"); ELn;
           one := NewReg();
           EStr("    "); EReg(one); EStr(" = select.i32 "); EReg(ge1);
           EStr(", "); EReg(bytes); EStr(", 1"); ELn;
           safeB := NewReg();
-          IF PtrSize = 8 THEN
-            EStr("    "); EReg(safeB); EStr(" = sext.iptr "); EReg(one); ELn;
-          ELSIF PtrSize = 2 THEN
-            EStr("    "); EReg(safeB); EStr(" = trunc.iptr "); EReg(one); ELn;
-          ELSE
-            EStr("    "); EReg(safeB); EStr(" = sext.iptr "); EReg(one); ELn;
-          END;
+          EStr("    "); EReg(safeB); EStr(" = icvt_s.iptr "); EReg(one); ELn;
           copyP := NewReg();
           EStr("    "); EReg(copyP); EStr(" = alloca_dyn "); EReg(safeB); EStr(", align 8"); ELn;
           EStr("    memcpy "); EReg(copyP); EStr(", %p"); EInt(idx);
@@ -1239,7 +1203,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         END;
         hiP := NewReg();
         EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp);
-        EStr(", "); EInt(PtrSize); EStr(" [wrap]"); ELn;
+        EStr(", "); EInt(PtrSize); ELn;
         EStr("    store.i32 %p"); EInt(idx); EStr("_hi, "); EReg(hiP);
         EStr(", align 4"); ELn;
       ELSIF p^.varpar THEN
@@ -1258,9 +1222,23 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         EStr("    store."); EStr(ty); EStr(" %p"); EInt(idx);
         EStr(", "); EReg(sp); EStr(", align "); EInt(al); ELn;
       END;
+      IF DebugEnabled() THEN
+        EmitDbgVar(obj^.name, obj^.typ, idx + 1, sp);
+      END;
       INC(idx);
       p := p^.next;
       obj := obj^.next;
+    END;
+    IF DebugEnabled() THEN
+      WHILE obj # NIL DO
+        IF (obj^.class = Var) & (obj^.vlev = curLev) & (obj^.name > 0) THEN
+          sp := NewReg();
+          EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, ");
+          EInt(obj^.vadr); ELn;
+          EmitDbgVar(obj^.name, obj^.typ, 0, sp);
+        END;
+        obj := obj^.next;
+      END;
     END;
     SetEntryMode(FALSE);
   END EmitProcPrologue;
@@ -1273,7 +1251,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF calleeLev = curLev THEN
       (* Direct child: pass our own %fp *)
       r := NewReg();
-      EStr("    "); EReg(r); EStr(" = ptr_add.iptr %fp, 0 [wrap]"); ELn;
+      EStr("    "); EReg(r); EStr(" = copy.ptr %fp"); ELn;
       RETURN r
     END;
     (* Sibling or outer nested proc: walk up curLev - calleeLev links *)

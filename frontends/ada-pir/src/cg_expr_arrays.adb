@@ -1179,7 +1179,7 @@ package body Cg_Expr_Arrays is
    begin
       -- Branchless (Total_Bits > 0 ? (Total_Bits + 7) >> 3 : 0), safe even if Total_Bits = 0
       Emit_Inst (Ctx.E, Pos & " = cmp_gt_s.i64 " & Total_Bits_I64 & ", 0");
-      Emit_Inst (Ctx.E, P7  & " = add.i64 " & Total_Bits_I64 & ", 7 [wrap]");
+      Emit_Inst (Ctx.E, P7  & " = add.i64 " & Total_Bits_I64 & ", 7");
       Emit_Inst (Ctx.E, Sh  & " = shr.i64 " & P7 & ", 3");
       Emit_Inst (Ctx.E, Res & " = select.i64 " & Pos & ", " & Sh & ", 0");
       return Res;
@@ -1213,7 +1213,7 @@ package body Cg_Expr_Arrays is
          Emit_Inst (Ctx.E, Old_B    & " = load.i8 " & LP & ", align 1");
          Emit_Inst (Ctx.E, R8       & " = trunc.i8 " & Rem_B);
          Emit_Inst (Ctx.E, Sh1      & " = shl.i8 1, " & R8);
-         Emit_Inst (Ctx.E, Msk      & " = sub.i8 " & Sh1 & ", 1 [wrap]");
+         Emit_Inst (Ctx.E, Msk      & " = sub.i8 " & Sh1 & ", 1");
          Emit_Inst (Ctx.E, Cln      & " = and.i8 " & Old_B & ", " & Msk);
          Emit_Inst (Ctx.E, "store.i8 " & Cln & ", " & LP & ", align 1");
          Emit_Term (Ctx.E, "jmp " & L_End);
@@ -1268,7 +1268,7 @@ package body Cg_Expr_Arrays is
                Emit_Inst (Ctx.E, Src_B & " = load.i8 " & SP & ", align 1");
                Emit_Inst (Ctx.E, R8    & " = trunc.i8 " & Rem_B);
                Emit_Inst (Ctx.E, Sh1   & " = shl.i8 1, " & R8);
-               Emit_Inst (Ctx.E, Msk   & " = sub.i8 " & Sh1 & ", 1 [wrap]");
+               Emit_Inst (Ctx.E, Msk   & " = sub.i8 " & Sh1 & ", 1");
                Emit_Inst (Ctx.E, NMsk  & " = xor.i8 " & Msk & ", -1");
                Emit_Inst (Ctx.E, Keep  & " = and.i8 " & Old_D & ", " & NMsk);
                Emit_Inst (Ctx.E, Take  & " = and.i8 " & Src_B & ", " & Msk);

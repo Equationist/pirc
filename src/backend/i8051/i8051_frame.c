@@ -69,9 +69,7 @@ static uint16_t i8051_inst_reads(const MFunc *mf, const MInst *ins) {
             /* Preserve SP, FP, callee-saved r4..r9, r13, and ONLY the active return regs! */
             uint32_t nret = 0u;
             if (mf && mf->pir_fn) {
-                if (mf->pir_fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG) {
-                    nret = mf->pir_fn->cabi_ret.reg_count;
-                } else if (mf->pir_fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
+                if (mf->pir_fn->cabi_ret.kind != PIR_CABI_RET_NONE) {
                     nret = 1u;
                 } else {
                     nret = pir_fn_ret_count(mf->pir_fn);

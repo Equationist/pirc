@@ -1,13 +1,12 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-extern func @callee() -> void cc "c"
+.proc extern @callee () : void, cc "c"
 
-func @f() -> void cc "c" {
-.entry:
-    invoke @callee + 4() to .ok unwind .lp
-.ok:
+.proc @f () : void, cc "c"
+entry:
+    invoke @callee + 4(), then ok, unwind lp(exn)
+ok:
     ret
-.lp:
-    %e = landing_pad ptr
+lp (%e: ptr):
     resume %e
-}
+.endproc

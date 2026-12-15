@@ -438,7 +438,7 @@ package body Cg_Expr is
       Al  : constant Natural := Max_Nat (1, DTI.Align);
       Buf : constant String := Next_Reg (Ctx.E, Reg_Pfx);
    begin
-      Emit_Entry_Alloca (Ctx.E, Buf & " = alloca [" & Img (Sz) & " x i8], align " & Img (Al));
+      Emit_Entry_Alloca (Ctx.E, Buf & " = alloca array(" & Img (Sz) & ", i8), align " & Img (Al));
       Emit_Record_Rep_Copy_Into (Ctx, Buf, Dst_T, Src_Ptr, Src_T, Discs_Only => Discs_Only);
       return Buf;
    end Emit_Alloc_Record_Rep_Copy;
@@ -998,9 +998,9 @@ package body Cg_Expr is
                                  AR   : Unbounded_String;
                               begin
                                  if Is_Disp then
-                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                                  else
-                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
                                  end if;
                                  AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erda"));
                                  Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res, Load_Bit_Off => TI.Is_Bit_Packed);
@@ -1014,9 +1014,9 @@ package body Cg_Expr is
                                  LP   : constant String := Next_Reg (Ctx.E, "erpp");
                               begin
                                  if Is_Disp then
-                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                                  else
-                                    Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
                                  end if;
                                  AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erpa"));
                                  Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
@@ -1029,9 +1029,9 @@ package body Cg_Expr is
                                        BI   : constant String := Next_Reg (Ctx.E, "erbi");
                                     begin
                                        if Is_Disp then
-                                          Add_Global_Decl (Ctx.E, BSym, "extern " & BSym & " = global i8, align 1");
+                                          Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i8", 1));
                                        else
-                                          Add_Global_Decl (Ctx.E, BSym, "extern " & BSym & " = global i64, align 8");
+                                          Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i64", 8));
                                        end if;
                                        BA := To_Unbounded_String (Emit_Sym_Addr (Ctx, BSym, Is_Disp, "erba"));
                                        Emit_Inst (Ctx.E, BI & " = load.i64 " & To_String (BA) & ", align 8");
@@ -1051,9 +1051,9 @@ package body Cg_Expr is
                            AR   : Unbounded_String;
                         begin
                            if Is_Disp then
-                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                              Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                            else
-                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                              Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
                            end if;
                            AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "egda"));
                            Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res);
@@ -1067,7 +1067,7 @@ package body Cg_Expr is
                            AR   : Unbounded_String;
                            LP   : constant String := Next_Reg (Ctx.E, "egpp");
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                            AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, True, "egpa"));
                            Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
                            Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (LP);
@@ -1083,7 +1083,7 @@ package body Cg_Expr is
                            AR   : constant String := Next_Reg (Ctx.E, "egaa");
                            LP   : constant String := Next_Reg (Ctx.E, "egap");
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
                            Emit_Inst (Ctx.E, AR & " = addr " & GSym);
                            Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
                            Res.Kind     := EK_Addr;
@@ -1099,10 +1099,10 @@ package body Cg_Expr is
                            AR   : Unbounded_String;
                         begin
                            if Is_Disp then
-                              Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global i8, align 1");
+                              Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                            else
                               Add_Global_Decl (Ctx.E, GSym,
-                                "extern " & GSym & " = global " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
+                                Format_Extern_Data (GSym, To_String (TI.Pir_Type), TI.Align));
                            end if;
                            AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "ega"));
                            Res.Kind     := EK_Addr;
@@ -1770,8 +1770,8 @@ package body Cg_Expr is
                Append (Pad_Buf, "\0");
             end loop;
             Add_Data_Decl (Ctx.E, Sym,
-              Sym & " = data align " & Img (Elem_Bytes) & " { """ &
-              Escape_Mapped_Bytes & To_String (Pad_Buf) & """ }");
+              Format_Rodata_Bytes ("", Sym,
+                """" & Escape_Mapped_Bytes & To_String (Pad_Buf) & """", Elem_Bytes));
          end;
          Emit_Inst (Ctx.E, AR & " = addr " & Sym);
 
@@ -2403,7 +2403,7 @@ package body Cg_Expr is
                   EAl   : constant Natural := Elem_Storage_Align (ETI);
                begin
                   Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt_U, Is_Bit_Packed => TI.Is_Bit_Packed);
-                  Emit_Inst (Ctx.E, Byt & " = add.i64 " & To_String (Byt_U) & ", 0");
+                  Emit_Inst (Ctx.E, Byt & " = copy.i64 " & To_String (Byt_U));
                   Emit_Call_Or_Invoke (Ctx, "@__ada_ss_alloc", Byt & ", " & Img (EAl), "ptr", Buf_U);
                   Emit_Init_Composite (Ctx, To_String (Buf_U), ET, Node, Firsts, Lasts, Exact_Bounds => True);
                   Release_Agg_Pass1_Cache (Ctx, Temp_Rng_Keys, Temp_Exp_Keys);

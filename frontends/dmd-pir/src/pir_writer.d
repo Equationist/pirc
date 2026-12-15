@@ -96,9 +96,27 @@ struct PirBuf
             putBytes(tmp.ptr, cast(size_t)n);
     }
 
+    void putFloat32Bits(float fv)
+    {
+        uint bits = *cast(uint*)&fv;
+        char[32] tmp;
+        int n = snprintf(tmp.ptr, tmp.length, "f32:0x%08x", bits);
+        if (n > 0)
+            putBytes(tmp.ptr, cast(size_t)n);
+    }
+
+    void putFloat64Bits(double dv)
+    {
+        ulong bits = *cast(ulong*)&dv;
+        char[32] tmp;
+        int n = snprintf(tmp.ptr, tmp.length, "f64:0x%016llx", bits);
+        if (n > 0)
+            putBytes(tmp.ptr, cast(size_t)n);
+    }
+
     void putDouble(double v)
     {
-        // Lossless formatting; special values handled via bitcast in caller
+        // Lossless formatting; exact IEEE 754 bits emitted via putFloat32Bits/putFloat64Bits
         char[64] tmp;
         int n = snprintf(tmp.ptr, tmp.length, "%.17g", v);
         if (n <= 0)
@@ -133,8 +151,18 @@ struct PirBuf
 
     void putLbl(int l)
     {
-        putStr(".L");
+        putChar('L');
         putInt(cast(long)l);
+    }
+
+    void putPirEscapedStr(const(char)* s)
+    {
+        if (!s)
+        {
+            putStr("\"\"");
+            return;
+        }
+        putPirEscapedBytes(cast(const(ubyte)*)s, strlen(s));
     }
 
     void putPirEscapedBytes(const(ubyte)* p, size_t n)
@@ -274,8 +302,10 @@ struct StrSet
 struct PirModule
 {
     const(char)* targetTriple;
+    bool emitDebug;
 
     PirBuf typeBuf;
+    PirBuf dbgBuf;
     PirBuf dataBuf;
     PirBuf funcBuf;
 
@@ -284,18 +314,60 @@ struct PirModule
     StrSet externGlobals;
     StrSet sigs;
     StrSet strPool;
+    StrSet filePool;
     int nextSigId;
     int nextStrId;
     int nextAnonId;
+    int nextFileId;
+    int nextDbgId;
 
     void init(const(char)* triple)
     {
         targetTriple = triple;
+        emitDebug = false;
         nextSigId = 1;
         nextStrId = 1;
         nextAnonId = 1;
+        nextFileId = 0;
+        nextDbgId = 1;
         // Standard D slice C-ABI struct type for extern(C) slice params (e.g. _d_assert)
-        typeBuf.putStr("type @__d_slice = { i64, ptr }\n");
+        typeBuf.putStr(".type @__d_slice, struct\n    .field i64\n    .field ptr\n.endtype\n");
+    }
+
+    int internFile(const(char)* path)
+    {
+        const(char)* p = (path && path[0] != 0) ? path : "<unknown>";
+        int ex = filePool.findStr(p);
+        if (ex >= 0)
+            return filePool.items[ex].id;
+        int id = nextFileId;
+        nextFileId += 1;
+        filePool.addStr(p, p, id);
+        return id;
+    }
+
+    void initDebug(int optLevel, const(char)* firstFile)
+    {
+        emitDebug = true;
+        internFile(firstFile ? firstFile : "<unknown>");
+        dbgBuf.putStr(".dbg_cu !cu0, producer=\"dmd-pir (DMD v2.114.0)\", lang=\"d\", dir=\".\", opt=");
+        dbgBuf.putInt(cast(long)optLevel);
+        dbgBuf.putNl();
+        dbgBuf.putStr(".dbg_base !t_bool, name=\"bool\", bits=8, enc=bool\n");
+        dbgBuf.putStr(".dbg_base !t_i8, name=\"byte\", bits=8, enc=signed\n");
+        dbgBuf.putStr(".dbg_base !t_u8, name=\"ubyte\", bits=8, enc=unsigned\n");
+        dbgBuf.putStr(".dbg_base !t_char, name=\"char\", bits=8, enc=utf\n");
+        dbgBuf.putStr(".dbg_base !t_i16, name=\"short\", bits=16, enc=signed\n");
+        dbgBuf.putStr(".dbg_base !t_u16, name=\"ushort\", bits=16, enc=unsigned\n");
+        dbgBuf.putStr(".dbg_base !t_wchar, name=\"wchar\", bits=16, enc=utf\n");
+        dbgBuf.putStr(".dbg_base !t_i32, name=\"int\", bits=32, enc=signed\n");
+        dbgBuf.putStr(".dbg_base !t_u32, name=\"uint\", bits=32, enc=unsigned\n");
+        dbgBuf.putStr(".dbg_base !t_dchar, name=\"dchar\", bits=32, enc=utf\n");
+        dbgBuf.putStr(".dbg_base !t_i64, name=\"long\", bits=64, enc=signed\n");
+        dbgBuf.putStr(".dbg_base !t_u64, name=\"ulong\", bits=64, enc=unsigned\n");
+        dbgBuf.putStr(".dbg_base !t_f32, name=\"float\", bits=32, enc=float\n");
+        dbgBuf.putStr(".dbg_base !t_f64, name=\"double\", bits=64, enc=float\n");
+        dbgBuf.putStr(".dbg_base !t_ptr, name=\"void*\", bits=64, enc=address\n");
     }
 
     void markDefined(const(char)* name)
@@ -353,23 +425,45 @@ struct PirModule
         strPool.add(key.data, key.len, null, 0, id);
         key.destroy();
 
-        dataBuf.putStr("@__d_str_");
+        dataBuf.putStr(".rodata @__d_str_");
         dataBuf.putInt(cast(long)id);
-        dataBuf.putStr(" = data align ");
+        dataBuf.putStr(", align ");
         dataBuf.putInt(cast(long)elemWidth);
-        dataBuf.putStr(" { ");
-        if (totalBytes > 0 && bytes)
-        {
-            dataBuf.putPirEscapedBytes(bytes, totalBytes);
-            dataBuf.putStr(", ");
-        }
+        dataBuf.putNl();
         if (elemWidth == 1)
-            dataBuf.putStr("i8 0");
+        {
+            dataBuf.putStr("    .bytes ");
+            if (totalBytes > 0 && bytes)
+            {
+                dataBuf.putPirEscapedBytes(bytes, totalBytes);
+                dataBuf.putStr(", 0\n");
+            }
+            else
+            {
+                dataBuf.putStr("0\n");
+            }
+        }
         else if (elemWidth == 2)
-            dataBuf.putStr("i16 0");
+        {
+            if (totalBytes > 0 && bytes)
+            {
+                dataBuf.putStr("    .bytes ");
+                dataBuf.putPirEscapedBytes(bytes, totalBytes);
+                dataBuf.putNl();
+            }
+            dataBuf.putStr("    .i16 0\n");
+        }
         else
-            dataBuf.putStr("i32 0");
-        dataBuf.putStr(" }\n");
+        {
+            if (totalBytes > 0 && bytes)
+            {
+                dataBuf.putStr("    .bytes ");
+                dataBuf.putPirEscapedBytes(bytes, totalBytes);
+                dataBuf.putNl();
+            }
+            dataBuf.putStr("    .i32 0\n");
+        }
+        dataBuf.putStr(".enddata\n");
         return id;
     }
 
@@ -388,10 +482,20 @@ struct PirModule
             return false;
         }
         PirBuf outb;
-        outb.putStr("// Generated by dmd-pir (DMD v2.114.0 -> PIR v1.0.0 HIR)\n");
-        outb.putStr("target \"");
+        outb.putStr("; Generated by dmd-pir (DMD v2.114.0 -> PIR v1.0.0 HIR)\n");
+        outb.putStr(".target \"");
         outb.putStr(targetTriple);
-        outb.putStr("\"\n\n");
+        outb.putStr("\"\n");
+
+        for (size_t i = 0; i < filePool.len; i++)
+        {
+            outb.putStr(".file ");
+            outb.putInt(cast(long)filePool.items[i].id);
+            outb.putStr(", ");
+            outb.putPirEscapedBytes(cast(const(ubyte)*)filePool.items[i].key, filePool.items[i].keyLen);
+            outb.putNl();
+        }
+        outb.putNl();
 
         if (typeBuf.len > 0)
         {
@@ -401,14 +505,20 @@ struct PirModule
 
         for (size_t i = 0; i < sigs.len; i++)
         {
-            outb.putStr("sig @__sig_");
+            outb.putStr(".sig @__sig_");
             outb.putInt(cast(long)sigs.items[i].id);
-            outb.putStr(" = ");
+            outb.putChar(' ');
             outb.putBytes(sigs.items[i].decl, sigs.items[i].declLen);
             outb.putNl();
         }
         if (sigs.len > 0)
             outb.putNl();
+
+        if (dbgBuf.len > 0)
+        {
+            outb.putBytes(dbgBuf.data, dbgBuf.len);
+            outb.putNl();
+        }
 
         for (size_t i = 0; i < externGlobals.len; i++)
         {

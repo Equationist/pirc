@@ -315,7 +315,10 @@ package body Cg_Expr_Attr is
             PS : constant String := "@__ada_enum_p_empty";
          begin
             if not Has_Symbol (Ctx.E, PS) then
-               Add_Data_Decl (Ctx.E, PS, PS & " = data align 8 { 0, 0, 0, 0, 0, 0, 0, 0 }");
+               Add_Data_Decl (Ctx.E, PS,
+                 ".rodata " & PS & ", align 8" & ASCII.LF &
+                 "    .zero 8" & ASCII.LF &
+                 ".enddata");
             end if;
             Ptrs_Sym := To_Unbounded_String (PS);
             Count := 0;
@@ -328,7 +331,7 @@ package body Cg_Expr_Attr is
          Lits : SEQ_TYPE := LIST (D (SM_LITERAL_S, BE));
          Lit  : TREE;
          Idx  : Natural := 0;
-         PBuf : Unbounded_String := To_Unbounded_String (PS & " = data align 8 { ");
+         PBuf : Unbounded_String := To_Unbounded_String (".rodata " & PS & ", align 8" & ASCII.LF);
       begin
          Ptrs_Sym := To_Unbounded_String (PS);
          Count := 0;
@@ -344,11 +347,8 @@ package body Cg_Expr_Attr is
                end if;
                if not Has_Symbol (Ctx.E, PS) then
                   Add_Data_Decl (Ctx.E, SS,
-                    SS & " = data align 1 { """ & Escape_Pir_String (To_String (Txt_U)) & "\0"" }");
-                  if Idx > 0 then
-                     Append (PBuf, ", ");
-                  end if;
-                  Append (PBuf, "ptr " & SS);
+                    Format_Rodata_Bytes ("", SS, """" & Escape_Pir_String (To_String (Txt_U)) & "\0""", 1));
+                  Append (PBuf, "    .ptr " & SS & ASCII.LF);
                end if;
                Idx := Idx + 1;
             end;
@@ -356,9 +356,9 @@ package body Cg_Expr_Attr is
          Count := Idx;
          if not Has_Symbol (Ctx.E, PS) then
             if Idx = 0 then
-               Append (PBuf, "0, 0, 0, 0, 0, 0, 0, 0");
+               Append (PBuf, "    .zero 8" & ASCII.LF);
             end if;
-            Append (PBuf, " }");
+            Append (PBuf, ".enddata");
             Add_Data_Decl (Ctx.E, PS, To_String (PBuf));
          end if;
       end;
@@ -559,7 +559,7 @@ package body Cg_Expr_Attr is
       PA    : constant String := Next_Reg (Ctx.E, "usa");
       R     : constant String := Next_Reg (Ctx.E, "ad");
    begin
-      Add_Data_Decl (Ctx.E, Sym, Sym & " = data align 1 { 0 }");
+      Add_Data_Decl (Ctx.E, Sym, Format_Rodata_Bytes ("", Sym, "0", 1));
       Emit_Inst (Ctx.E, PA & " = addr " & Sym);
       Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & PA);
       return R;
@@ -1376,7 +1376,7 @@ package body Cg_Expr_Attr is
                   CA   : constant String := Next_Reg (Ctx.E, "cad");
                begin
                   Add_Global_Decl (Ctx.E, CSym,
-                    CSym & " = global " & To_String (ATi.Pir_Type) & " = zeroinit, align " & Img (Max_Nat (1, ATi.Align)));
+                    Format_Data_Zero ("", CSym, To_String (ATi.Pir_Type), Max_Nat (1, ATi.Align)));
                   Emit_Inst (Ctx.E, CA & " = addr " & CSym);
                   if Length (SV.Reg) > 0 and then Length (SV.Pir_Type) > 0 then
                      Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
@@ -1393,7 +1393,7 @@ package body Cg_Expr_Attr is
                begin
                   if Length (Slot) = 0 then
                      Slot := To_Unbounded_String (Next_Reg (Ctx.E, "pads"));
-                     Emit_Entry_Alloca (Ctx.E, To_String (Slot) & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1,
+                     Emit_Entry_Alloca (Ctx.E, To_String (Slot) & " = alloca array(" & Img (Max_Nat (1, ATi.Byte_Size)) & ", i8), align " & Img (Max_Nat (1,
                         ATi.Align)));
                      V_A.Desc_Global := Slot;
                      Var_Maps.Replace (Ctx.Vars, VK_A, V_A);
@@ -1425,7 +1425,7 @@ package body Cg_Expr_Attr is
             ATi  : constant Type_Info := Get_Type_Info (Ctx, LV.Ada_Type);
             Slot : constant String := Next_Reg (Ctx.E, "ads");
          begin
-            Emit_Entry_Alloca (Ctx.E, Slot & " = alloca [" & Img (Max_Nat (1, ATi.Byte_Size)) & " x i8], align " & Img (Max_Nat (1, ATi.Align)));
+            Emit_Entry_Alloca (Ctx.E, Slot & " = alloca array(" & Img (Max_Nat (1, ATi.Byte_Size)) & ", i8), align " & Img (Max_Nat (1, ATi.Align)));
             if Length (LV.Reg) > 0 and then Length (LV.Pir_Type) > 0 then
                Cg_Expr_Scalar.Emit_Store_Scalar_Encoded
                  (Ctx, To_String (LV.Reg), To_String (LV.Pir_Type), LV.Ada_Type, Slot, ATi.Align);

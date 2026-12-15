@@ -226,14 +226,16 @@ fi
 
 echo "[THUMB2 gate] Checking Thumb-2 Linux TLS (TPIDRURW + TPOFF) codegen..."
 cat > "$TMP_DIR/t2_linux_tls.pir" << 'EOF'
-target "thumbv7-unknown-linux-gnueabihf"
-@t_var = tls i32 = 42, align 4
-export func @get_tls() -> i32 noinline nounwind {
-.entry:
+.target "thumbv7-unknown-linux-gnueabihf"
+.tls @t_var, i32, align 4
+    .i32 42
+.enddata
+.proc export @get_tls () : i32, noinline, nounwind
+entry:
     %p = addr @t_var
     %v = load.i32 %p, align 4
     ret %v
-}
+.endproc
 EOF
 for opt in -O0 -O2; do
     tls_s="$TMP_DIR/t2_linux_tls_${opt}.s"

@@ -938,7 +938,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
                                 if (bit_sh > 0u) {
                                     PirValueId sv = pir_fn_new_val(mod, fn, "sroa_ms", cty, b, PIR_INVALID_ID, 0u);
                                     PirInst sh = pir_make_inst(PIR_OP_SHR, cty, sline, sloc);
-                                    sh.flags         = PIR_FLAG_MASK;
+                                    sh.flags         = PIR_FLAG_NONE;
                                     sh.operand_count = 2u;
                                     sh.operands      = pir_alloc_ops(mod, 2u);
                                     sh.operands[0]   = pir_op_val(cur_v, cty);
@@ -1065,7 +1065,7 @@ static void run_sroa(PirModule *mod, PirFunction *fn, uint8_t ptr_bytes,
                                 if (bit_sh > 0u) {
                                     PirValueId shv = pir_fn_new_val(mod, fn, "sroa_mh", cty, b, PIR_INVALID_ID, 0u);
                                     PirInst sh = pir_make_inst(PIR_OP_SHL, cty, sline, sloc);
-                                    sh.flags         = PIR_FLAG_MASK;
+                                    sh.flags         = PIR_FLAG_NONE;
                                     sh.operand_count = 2u;
                                     sh.operands      = pir_alloc_ops(mod, 2u);
                                     sh.operands[0]   = pir_op_val(ins_v, cty);

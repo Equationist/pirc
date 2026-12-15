@@ -70,15 +70,15 @@ Non-negative return values (`>= 0`) indicate success (or a valid fd / byte count
 
 ---
 
-## 3. Function Reference (`cc "c"`)
+## 3. Procedure Reference (`cc "c"`)
 
 ### 3.1 Heap Memory
 
-```text
-extern func @__pir_os_alloc(%size: i64) -> ptr cc "c"
-extern func @__pir_os_calloc(%count: i64, %size: i64) -> ptr cc "c"
-extern func @__pir_os_realloc(%ptr: ptr, %new_size: i64) -> ptr cc "c"
-extern func @__pir_os_free(%ptr: ptr) -> void cc "c"
+```asm
+.proc extern @__pir_os_alloc (%size: i64) : ptr, cc "c"
+.proc extern @__pir_os_calloc (%count: i64, %size: i64) : ptr, cc "c"
+.proc extern @__pir_os_realloc (%ptr: ptr, %new_size: i64) : ptr, cc "c"
+.proc extern @__pir_os_free (%ptr: ptr) : void, cc "c"
 ```
 
 * Allocations return suitably aligned memory (at least `max_align_t`) or `null` on failure.
@@ -86,10 +86,10 @@ extern func @__pir_os_free(%ptr: ptr) -> void cc "c"
 
 ### 3.2 Clocks & Sleep
 
-```text
-extern func @__pir_os_clock_wall_ns() -> i64 cc "c"
-extern func @__pir_os_clock_mono_ns() -> i64 cc "c"
-extern func @__pir_os_sleep_ns(%ns: i64) -> void cc "c"
+```asm
+.proc extern @__pir_os_clock_wall_ns () : i64, cc "c"
+.proc extern @__pir_os_clock_mono_ns () : i64, cc "c"
+.proc extern @__pir_os_sleep_ns (%ns: i64) : void, cc "c"
 ```
 
 * `__pir_os_clock_wall_ns`: Nanoseconds since Unix epoch (`1970-01-01T00:00:00Z`).
@@ -98,23 +98,23 @@ extern func @__pir_os_sleep_ns(%ns: i64) -> void cc "c"
 
 ### 3.3 Files, Filesystem, Environment & Process
 
-```text
-extern func @__pir_os_fd_open(%path: ptr, %flags: i32, %mode: i32) -> i32 cc "c"
-extern func @__pir_os_fd_close(%fd: i32) -> i32 cc "c"
-extern func @__pir_os_fd_read(%fd: i32, %buf: ptr, %len: i64) -> i64 cc "c"
-extern func @__pir_os_fd_write(%fd: i32, %buf: ptr, %len: i64) -> i64 cc "c"
-extern func @__pir_os_fd_seek(%fd: i32, %offset: i64, %whence: i32) -> i64 cc "c"
-extern func @__pir_os_fd_size(%fd: i32) -> i64 cc "c"
-extern func @__pir_os_fd_truncate(%fd: i32, %size: i64) -> i32 cc "c"
-extern func @__pir_os_fd_flush(%fd: i32) -> i32 cc "c"
-extern func @__pir_os_fd_isatty(%fd: i32) -> i32 cc "c"
-extern func @__pir_os_path_unlink(%path: ptr) -> i32 cc "c"
-extern func @__pir_os_temp_open(%out_path: ptr, %out_cap: i64) -> i32 cc "c"
-extern func @__pir_os_getcwd(%out_buf: ptr, %out_cap: i64) -> i32 cc "c"
-extern func @__pir_os_getenv(%name: ptr, %out_buf: ptr, %out_cap: i64) -> i64 cc "c"
-extern func @__pir_os_atexit(%fn: ptr) -> i32 cc "c"
-extern func @__pir_os_exit(%code: i32) -> void cc "c" noreturn
-extern func @__pir_os_abort() -> void cc "c" noreturn
+```asm
+.proc extern @__pir_os_fd_open (%path: ptr, %flags: i32, %mode: i32) : i32, cc "c"
+.proc extern @__pir_os_fd_close (%fd: i32) : i32, cc "c"
+.proc extern @__pir_os_fd_read (%fd: i32, %buf: ptr, %len: i64) : i64, cc "c"
+.proc extern @__pir_os_fd_write (%fd: i32, %buf: ptr, %len: i64) : i64, cc "c"
+.proc extern @__pir_os_fd_seek (%fd: i32, %offset: i64, %whence: i32) : i64, cc "c"
+.proc extern @__pir_os_fd_size (%fd: i32) : i64, cc "c"
+.proc extern @__pir_os_fd_truncate (%fd: i32, %size: i64) : i32, cc "c"
+.proc extern @__pir_os_fd_flush (%fd: i32) : i32, cc "c"
+.proc extern @__pir_os_fd_isatty (%fd: i32) : i32, cc "c"
+.proc extern @__pir_os_path_unlink (%path: ptr) : i32, cc "c"
+.proc extern @__pir_os_temp_open (%out_path: ptr, %out_cap: i64) : i32, cc "c"
+.proc extern @__pir_os_getcwd (%out_buf: ptr, %out_cap: i64) : i32, cc "c"
+.proc extern @__pir_os_getenv (%name: ptr, %out_buf: ptr, %out_cap: i64) : i64, cc "c"
+.proc extern @__pir_os_atexit (%fn: ptr) : i32, cc "c"
+.proc extern @__pir_os_exit (%code: i32) : void, cc "c", noreturn
+.proc extern @__pir_os_abort () : void, cc "c", noreturn
 ```
 
 * All paths and environment variable names are NUL-terminated UTF-8 strings.
@@ -126,45 +126,45 @@ extern func @__pir_os_abort() -> void cc "c" noreturn
 
 ### 3.4 Threads, Synchronization & Dynamic TLS
 
-```text
-extern func @__pir_os_mutex_new(%recursive: i32) -> ptr cc "c"
-extern func @__pir_os_mutex_free(%mtx: ptr) -> void cc "c"
-extern func @__pir_os_mutex_lock(%mtx: ptr) -> void cc "c"
-extern func @__pir_os_mutex_trylock(%mtx: ptr) -> i32 cc "c"
-extern func @__pir_os_mutex_unlock(%mtx: ptr) -> void cc "c"
+```asm
+.proc extern @__pir_os_mutex_new (%recursive: i32) : ptr, cc "c"
+.proc extern @__pir_os_mutex_free (%mtx: ptr) : void, cc "c"
+.proc extern @__pir_os_mutex_lock (%mtx: ptr) : void, cc "c"
+.proc extern @__pir_os_mutex_trylock (%mtx: ptr) : i32, cc "c"
+.proc extern @__pir_os_mutex_unlock (%mtx: ptr) : void, cc "c"
 
-extern func @__pir_os_cond_new() -> ptr cc "c"
-extern func @__pir_os_cond_free(%cv: ptr) -> void cc "c"
-extern func @__pir_os_cond_wait(%cv: ptr, %mtx: ptr) -> void cc "c"
-extern func @__pir_os_cond_timedwait_ns(%cv: ptr, %mtx: ptr, %rel_ns: i64) -> i32 cc "c"
-extern func @__pir_os_cond_signal(%cv: ptr) -> void cc "c"
-extern func @__pir_os_cond_broadcast(%cv: ptr) -> void cc "c"
+.proc extern @__pir_os_cond_new () : ptr, cc "c"
+.proc extern @__pir_os_cond_free (%cv: ptr) : void, cc "c"
+.proc extern @__pir_os_cond_wait (%cv: ptr, %mtx: ptr) : void, cc "c"
+.proc extern @__pir_os_cond_timedwait_ns (%cv: ptr, %mtx: ptr, %rel_ns: i64) : i32, cc "c"
+.proc extern @__pir_os_cond_signal (%cv: ptr) : void, cc "c"
+.proc extern @__pir_os_cond_broadcast (%cv: ptr) : void, cc "c"
 
-extern func @__pir_os_thread_spawn(%fn: ptr, %arg: ptr, %stack_size: i64, %priority: i32) -> ptr cc "c"
-extern func @__pir_os_thread_join(%thr: ptr) -> i32 cc "c"
-extern func @__pir_os_thread_detach(%thr: ptr) -> i32 cc "c"
-extern func @__pir_os_thread_yield() -> void cc "c"
-extern func @__pir_os_thread_exit() -> void cc "c" noreturn
-extern func @__pir_os_thread_set_prio(%prio: i32) -> i32 cc "c"
-extern func @__pir_os_thread_prio_push(%prio: i32) -> i64 cc "c"
-extern func @__pir_os_thread_prio_pop(%token: i64) -> void cc "c"
+.proc extern @__pir_os_thread_spawn (%fn: ptr, %arg: ptr, %stack_size: i64, %priority: i32) : ptr, cc "c"
+.proc extern @__pir_os_thread_join (%thr: ptr) : i32, cc "c"
+.proc extern @__pir_os_thread_detach (%thr: ptr) : i32, cc "c"
+.proc extern @__pir_os_thread_yield () : void, cc "c"
+.proc extern @__pir_os_thread_exit () : void, cc "c", noreturn
+.proc extern @__pir_os_thread_set_prio (%prio: i32) : i32, cc "c"
+.proc extern @__pir_os_thread_prio_push (%prio: i32) : i64, cc "c"
+.proc extern @__pir_os_thread_prio_pop (%token: i64) : void, cc "c"
 
-extern func @__pir_os_tls_key_new(%dtor: ptr) -> ptr cc "c"
-extern func @__pir_os_tls_key_set(%key: ptr, %val: ptr) -> void cc "c"
-extern func @__pir_os_tls_key_get(%key: ptr) -> ptr cc "c"
+.proc extern @__pir_os_tls_key_new (%dtor: ptr) : ptr, cc "c"
+.proc extern @__pir_os_tls_key_set (%key: ptr, %val: ptr) : void, cc "c"
+.proc extern @__pir_os_tls_key_get (%key: ptr) : ptr, cc "c"
 ```
 
 * `__pir_os_mutex_trylock` returns `1` if acquired, `0` if already locked.
 * `__pir_os_cond_timedwait_ns` waits up to `%rel_ns` relative nanoseconds; returns `PIR_OK` (`0`) on wakeup or `PIR_ERR_TIMEDOUT` (`-6`) on timeout.
-* `__pir_os_thread_spawn` starts `%fn(%arg)` (`sig = (ptr) -> void cc "c"`); `%stack_size <= 0` uses the OS default stack size; `%priority == 0` uses default priority.
+* `__pir_os_thread_spawn` starts `%fn(%arg)` (`.sig @ThrFn (ptr) : void, cc "c"`); `%stack_size <= 0` uses the OS default stack size; `%priority == 0` uses default priority.
 * `__pir_os_thread_prio_push` / `pop` support scoped priority ceiling / elevation protocols (returning an opaque `i64` token to restore on pop).
 
 ### 3.5 Faults & Stack Overflow Guards
 
-```text
-extern func @__pir_os_set_stack_overflow_tag(%exc_tag: ptr) -> void cc "c"
-extern func @__pir_os_stack_guard_install() -> ptr cc "c"
-extern func @__pir_os_stack_guard_uninstall(%token: ptr) -> void cc "c"
+```asm
+.proc extern @__pir_os_set_stack_overflow_tag (%exc_tag: ptr) : void, cc "c"
+.proc extern @__pir_os_stack_guard_install () : ptr, cc "c"
+.proc extern @__pir_os_stack_guard_uninstall (%token: ptr) : void, cc "c"
 ```
 
 * Allows language runtimes (e.g., Ada `STORAGE_ERROR`) to register an alternate signal stack / guard handler that unwinds via `@__pir_unwind_resume(%exc_tag)` upon stack overflow.

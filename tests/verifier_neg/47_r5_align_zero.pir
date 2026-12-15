@@ -1,7 +1,7 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @f(%p: ptr) -> i32 {
-.entry:
+.proc @f (%p: ptr) : i32
+entry:
     %v = load.i32 %p, align 0
     ret %v
-}
+.endproc

@@ -115,7 +115,8 @@ static void walk_sparc64_slices(const PirModule *mod, const PirTargetSpec *targe
 }
 
 static void classify_sparc64_agg(const PirModule *mod, const PirTargetSpec *target,
-                                 PirType agg_ty, uint64_t size, PirAbiArgInfo *out) {
+                                 PirType agg_ty, uint64_t size, bool for_ret,
+                                 PirAbiArgInfo *out) {
     uint32_t nslices = (uint32_t)((size + 7u) / 8u);
     if (nslices == 0u) nslices = 1u;
     if (nslices > 4u) nslices = 4u;
@@ -142,7 +143,11 @@ static void classify_sparc64_agg(const PirModule *mod, const PirTargetSpec *targ
         bool mixed_fi = !slices[s].has_f64 && !slices[s].has_other &&
                         !slices[s].has_int_lo && slices[s].has_int_hi &&
                         slices[s].has_f32_lo && !slices[s].has_f32_hi;
-        if ((pure_f32 && slices[s].has_f32_lo && slices[s].has_f32_hi) || mixed_if || mixed_fi) {
+        bool pure_f32_pair = pure_f32 &&
+            ((slices[s].has_f32_lo && slices[s].has_f32_hi) ||
+             (for_ret && ((!slices[s].has_f32_lo && slices[s].has_f32_hi) ||
+                          (slices[s].has_f32_lo && !slices[s].has_f32_hi && s + 1u < nslices))));
+        if (pure_f32_pair || mixed_if || mixed_fi) {
             need_regs += 2u;
         } else {
             need_regs += 1u;
@@ -177,13 +182,16 @@ static void classify_sparc64_agg(const PirModule *mod, const PirTargetSpec *targ
             out->reg_count++;
             out->fp_used++;
         } else if (pure_f32) {
-            if (slices[s].has_f32_lo) {
+            bool emit_lo = slices[s].has_f32_lo || (for_ret && slices[s].has_f32_hi);
+            bool emit_hi = slices[s].has_f32_hi ||
+                           (for_ret && slices[s].has_f32_lo && s + 1u < nslices);
+            if (emit_lo) {
                 out->regs[out->reg_count]        = tf32;
                 out->reg_offsets[out->reg_count] = off;
                 out->reg_count++;
                 out->fp_used++;
             }
-            if (slices[s].has_f32_hi) {
+            if (emit_hi) {
                 out->regs[out->reg_count]        = tf32;
                 out->reg_offsets[out->reg_count] = off + 4u;
                 out->reg_count++;
@@ -234,7 +242,7 @@ bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
             return true;
         }
         uint32_t nslices = (ly.size <= 8u) ? 1u : 2u;
-        classify_sparc64_agg(mod, target, pd->abi_type, ly.size, out);
+        classify_sparc64_agg(mod, target, pd->abi_type, ly.size, false, out);
         if (out->reg_count == 1u &&
             out->regs[0].kind == PIR_TYPE_SCALAR &&
             out->regs[0].u.scalar == PIR_SCALAR_F32 &&
@@ -303,6 +311,6 @@ bool pir_abi_sparc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->gp_used = 1u;
         return true;
     }
-    classify_sparc64_agg(mod, target, agg_ty, ly.size, out);
+    classify_sparc64_agg(mod, target, agg_ty, ly.size, true, out);
     return true;
 }

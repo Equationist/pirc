@@ -152,7 +152,7 @@ fi
 echo "[hare-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
 if "$HARE_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/hare/01_arith_and_bits.ha" -o "$DBG_PIR" \
-    && grep -q "^    loc 1," "$DBG_PIR" \
+    && grep -q "^    \.loc 1," "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))

@@ -291,6 +291,14 @@ package body Cg_Expr_Scalar is
       return Emit_Int_Convert (Ctx, Val_Reg, Pir_Ty, "i64", Is_Unsigned => Uns);
    end Emit_Widen_To_I64;
 
+   function Cast_Operand (Val_Reg : String; Src_Ty : String) return String is
+   begin
+      if Val_Reg'Length > 0 and then Val_Reg (Val_Reg'First) = '%' then
+         return Val_Reg;
+      end if;
+      return Val_Reg & ": " & Src_Ty;
+   end Cast_Operand;
+
    function Emit_Int_Convert
      (Ctx         : Context;
       Val_Reg     : String;
@@ -298,8 +306,6 @@ package body Cg_Expr_Scalar is
       To_Ty       : String;
       Is_Unsigned : Boolean := False) return String
    is
-      FB : constant Natural := Int_Bits_Of_Pir (From_Ty);
-      TB : constant Natural := Int_Bits_Of_Pir (To_Ty);
    begin
       if From_Ty = To_Ty then
          return Val_Reg;
@@ -314,22 +320,15 @@ package body Cg_Expr_Scalar is
          declare
             R : constant String := Next_Reg (Ctx.E, "i2p");
          begin
-            Emit_Inst (Ctx.E, R & " = inttoptr.ptr " & Val_Reg);
-            return R;
-         end;
-      elsif TB > FB then
-         declare
-            R : constant String := Next_Reg (Ctx.E, "ext");
-            Op : constant String := A83_Strings.Sel_Str (Is_Unsigned, "zext.", "sext.");
-         begin
-            Emit_Inst (Ctx.E, R & " = " & Op & To_Ty & " " & Val_Reg);
+            Emit_Inst (Ctx.E, R & " = inttoptr.ptr " & Cast_Operand (Val_Reg, From_Ty));
             return R;
          end;
       else
          declare
-            R : constant String := Next_Reg (Ctx.E, "tr");
+            R  : constant String := Next_Reg (Ctx.E, "cv");
+            Op : constant String := A83_Strings.Sel_Str (Is_Unsigned, "icvt_u.", "icvt_s.");
          begin
-            Emit_Inst (Ctx.E, R & " = trunc." & To_Ty & " " & Val_Reg);
+            Emit_Inst (Ctx.E, R & " = " & Op & To_Ty & " " & Cast_Operand (Val_Reg, From_Ty));
             return R;
          end;
       end if;
@@ -349,14 +348,14 @@ package body Cg_Expr_Scalar is
          declare
             R : constant String := Next_Reg (Ctx.E, "fe");
          begin
-            Emit_Inst (Ctx.E, R & " = fpext.f64 " & Val_Reg);
+            Emit_Inst (Ctx.E, R & " = fpext.f64 " & Cast_Operand (Val_Reg, From_Ty));
             return R;
          end;
       elsif To_Ty = "f32" and then From_Ty = "f64" then
          declare
             R : constant String := Next_Reg (Ctx.E, "ft");
          begin
-            Emit_Inst (Ctx.E, R & " = fptrunc.f32 " & Val_Reg);
+            Emit_Inst (Ctx.E, R & " = fptrunc.f32 " & Cast_Operand (Val_Reg, From_Ty));
             return R;
          end;
       elsif (To_Ty = "f64" or else To_Ty = "f32") and then From_Ty /= "ptr" then
@@ -364,7 +363,7 @@ package body Cg_Expr_Scalar is
             R  : constant String := Next_Reg (Ctx.E, "i2f");
             Op : constant String := A83_Strings.Sel_Str (Is_Unsigned, "uitofp.", "sitofp.");
          begin
-            Emit_Inst (Ctx.E, R & " = " & Op & To_Ty & " " & Val_Reg);
+            Emit_Inst (Ctx.E, R & " = " & Op & To_Ty & " " & Cast_Operand (Val_Reg, From_Ty));
             return R;
          end;
       elsif (From_Ty = "f64" or else From_Ty = "f32") and then To_Ty /= "ptr" then
@@ -909,7 +908,7 @@ package body Cg_Expr_Scalar is
                                  AR   : constant String := Next_Reg (Ctx.E, "bfrpa");
                                  LP   : constant String := Next_Reg (Ctx.E, "bfrpp");
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                                 Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
                                  Emit_Inst (Ctx.E, AR & " = addr " & GSym);
                                  Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
                                  Found        := True;

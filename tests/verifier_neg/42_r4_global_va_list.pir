@@ -1,3 +1,5 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-@g_va = global va_list = zeroinit, align 8
+.data @g_va, va_list, align 8
+    .zero
+.enddata

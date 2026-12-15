@@ -1,7 +1,7 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @f() -> ptr {
-.entry:
+.proc @f () : ptr
+entry:
     %p = const.ptr 42
     ret %p
-}
+.endproc

@@ -177,8 +177,8 @@ static bool m68k_reg_dead_at_block(const MFunc *mf, uint32_t start_b, MPReg r) {
                 bool ret_fp   = (mf->pir_fn->ret_type.kind == PIR_TYPE_SCALAR &&
                                  (mf->pir_fn->ret_type.u.scalar == PIR_SCALAR_F32 ||
                                   mf->pir_fn->ret_type.u.scalar == PIR_SCALAR_F64));
-                bool multi    = (mf->pir_fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG);
-                if (r == M68K_D0 && (!ret_void && !ret_fp)) dead = false;
+                bool multi    = (pir_fn_ret_count(mf->pir_fn) >= 2u);
+                if (r == M68K_D0 && (multi || (!ret_void && !ret_fp))) dead = false;
                 if (r == M68K_D1 && multi) dead = false;
                 has_term = true;
                 break;

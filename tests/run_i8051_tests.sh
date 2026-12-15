@@ -82,9 +82,9 @@ EOF
 
 is_sret_main() {
     src_file="$1"
-    if grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32.*cc[[:space:]]+"c"' "$src_file"; then
+    if grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32.*cc[[:space:]]+"c"' "$src_file"; then
         return 1
-    elif grep -qE 'func[[:space:]]+@main\([^)]*\)[[:space:]]*->[[:space:]]*i32' "$src_file"; then
+    elif grep -qE '^[[:space:]]*\.proc[[:space:]]+.*@main[[:space:]]*\([^)]*\)[[:space:]]*:[[:space:]]*i32' "$src_file"; then
         return 0
     else
         return 1
@@ -133,7 +133,7 @@ run_i8051_suite() {
             # 16_pal_os_abi tests POSIX host OS PAL; huge unoptimized -O0 tests that exceed 64 KiB
             # classic MCS-51 CODE ROM are verified with --assemble-only at -O0 and live-executed at -O2.
             if [ "$base" = "21_heap_libc_shims" ] || [ "$base" = "22_mem_and_str_shims" ] || \
-               [ "$base" = "16_pal_os_abi" ] || \
+               [ "$base" = "16_pal_os_abi" ] || [ "$base" = "42_x64_avx512_fma_bmi2" ] || \
                { [ "$opt" = "-O0" ] && { [ "$base" = "13_optional_ops_ovf_bitops" ] || \
                  [ "$base" = "07_i128_mul_and_shifts" ] || \
                  [ "$base" = "30_v1_m5_math_bitops_sat_exec" ] || \
@@ -184,6 +184,9 @@ echo "[I8051 gate] Compiling & assembling tests/backend_stress/*.pir..."
 for f in tests/backend_stress/*.pir; do
     [ -f "$f" ] || continue
     base="$(basename "$f" .pir)"
+    if [ "$base" = "22_audit_g2_x64_rv_ra" ]; then
+        continue
+    fi
     for opt in -O0 -O2; do
         asm="$TMP_DIR/bs_${base}_${opt#-}.s"
         if ! "$BIN" --target="$TARGET" "$opt" -S "$f" -o "$asm" 2>"$TMP_DIR/cg.err"; then

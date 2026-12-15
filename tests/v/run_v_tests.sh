@@ -193,7 +193,7 @@ fi
 echo "[v-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
 if "$V_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/v/01_arith_and_bits.v" -o "$DBG_PIR" \
-    && grep -q "^    loc " "$DBG_PIR" \
+    && grep -q "^    \.loc " "$DBG_PIR" \
     && "$PIRC" --verify-hir "$DBG_PIR"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))

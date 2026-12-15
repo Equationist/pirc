@@ -635,6 +635,15 @@ extern (C) int main(int argc, char** argv)
     // Lower post-semantic3 DMD AST -> PIR v1.0.0 HIR
     PirCodegen cg;
     cg.init(opts.targetTriple);
+    if (opts.debugInfo)
+    {
+        int optLvl = 0;
+        if (opts.optFlag && strcmp(opts.optFlag, "-O2") == 0)
+            optLvl = 2;
+        else if (opts.optFlag && strcmp(opts.optFlag, "-O1") == 0)
+            optLvl = 1;
+        cg.enableDebug(optLvl, opts.nInputs > 0 ? opts.inputs[0] : "<unknown>");
+    }
     if (!cg.generate(emitMods, nEmitMods))
         return 1;
 

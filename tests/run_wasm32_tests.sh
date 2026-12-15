@@ -48,7 +48,7 @@ run_wasm_suite() {
         base="$(basename "$f" .pir)"
 
         # Skip target-specific files containing inline/naked assembly
-        if grep -qE '^(module_asm|.*naked\b)' "$f"; then
+        if grep -qE '(^[[:space:]]*\.asm([[:space:]]|$)|^\.proc.*,[[:space:]]*naked([^A-Za-z0-9_]|$))' "$f"; then
             continue
         fi
 
@@ -161,37 +161,37 @@ check_wasm_trap() {
     PASS=$((PASS + 1))
 }
 
-check_wasm_trap "div_s_i8" 'export func @main() -> i32 cc "c" {
-.entry:
+check_wasm_trap "div_s_i8" '.proc export @main () : i32, cc "c"
+entry:
     %a = const.i8 -128
     %b = const.i8 -1
     %q = div_s.i8 %a, %b
     %r = sext.i32 %q
     ret %r
-}'
-check_wasm_trap "div_s_i16" 'export func @main() -> i32 cc "c" {
-.entry:
+.endproc'
+check_wasm_trap "div_s_i16" '.proc export @main () : i32, cc "c"
+entry:
     %a = const.i16 -32768
     %b = const.i16 -1
     %q = div_s.i16 %a, %b
     %r = sext.i32 %q
     ret %r
-}'
-check_wasm_trap "rem_s_i32" 'export func @main() -> i32 cc "c" {
-.entry:
+.endproc'
+check_wasm_trap "rem_s_i32" '.proc export @main () : i32, cc "c"
+entry:
     %a = const.i32 -2147483648
     %b = const.i32 -1
     %r = rem_s.i32 %a, %b
     ret %r
-}'
-check_wasm_trap "rem_s_i64" 'export func @main() -> i32 cc "c" {
-.entry:
+.endproc'
+check_wasm_trap "rem_s_i64" '.proc export @main () : i32, cc "c"
+entry:
     %a = const.i64 -9223372036854775808
     %b = const.i64 -1
     %r = rem_s.i64 %a, %b
     %r32 = trunc.i32 %r
     ret %r32
-}'
+.endproc'
 
 # Determinism check: compile twice and verify byte-identical .wat and .wasm
 echo "[WASM32 gate] Checking byte-identical determinism..."

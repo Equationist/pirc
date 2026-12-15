@@ -8,8 +8,8 @@ Mirroring `frontends/zig-pir`, `frontends/nim-pir`, `frontends/c3-pir`, and `fro
 
 1. `frontends/v-pir/Makefile` clones unmodified upstream `vlang/v` (pinned to `V_VERSION`, default `0.5.3`) into gitignored `build/upstream/v` (or uses `V_SRC=/path/to/v`), and bootstraps `v` purely from C via upstream `vlang/vc` (zero prebuilt V binary required).
 2. `src/frontend.v` links directly against unmodified upstream V's compiler library modules (`v.pref`, `v.flat`, `v.parser`, `v.types`, `v.transform`, `v.markused`, `v.ssa`, `v.ssa.optimize`), running V's full parser, recursive module importer (`vlib/builtin`, `vlib/builtin/closure`, stdlib & local modules), semantic type checker, AST transformer, generic monomorphizer, dead-code pruner, and SSA builder (`ssa.build_with_options`).
-3. `src/pir_types.v` maps `ssa.TypeStore` scalars (`i8`..`i128`, `f16`/`f32`/`f64`, `ptr`), structs, unions, packed structs, probed C structs, fixed arrays, and deduplicated `sig` descriptors to PIR v1.0.0 `layout(...)` / array types and symmetric C-ABI `byval`/`retbuf` signatures.
-4. `src/pir_codegen.v` lowers `ssa.Module` functions, globals, deduplicated V/C string literals, PIR block-argument phis, `switch`, atomics/fences, C variadics, `math.bits` wide-integer intrinsics, `@[export]` aliases, and `-g` `file`/`loc` debug locations into portable PIR v1.0.0 HIR text via `src/pir_writer.v`.
+3. `src/pir_types.v` maps `ssa.TypeStore` scalars (`i8`..`i128`, `f16`/`f32`/`f64`, `ptr`), structs, unions, packed structs, probed C structs, fixed arrays, and deduplicated `.sig` descriptors to PIR v1.0.0 `.type` (`layout` / `array(N, T)`) definitions and symmetric C-ABI `byval`/`retbuf` signatures.
+4. `src/pir_codegen.v` lowers `ssa.Module` functions, globals, deduplicated V/C string literals, PIR block-argument phis, `switch`, atomics/fences, C variadics, `math.bits` wide-integer intrinsics, `@[export]` aliases, and `-g` `.file`/`.loc` debug locations into portable PIR v1.0.0 HIR text via `src/pir_writer.v`.
 5. `src/main.v` invokes `pirc` (for `--verify-hir`, `--interp`, `-S`, `-c`, or native object emission) and links executables with the system C toolchain (`-lm -lpthread`).
 
 To track a newer upstream V release, set `V_SRC=/path/to/v` (or bump `V_VERSION` in `Makefile`) and rebuild; only the bridge files in `frontends/v-pir/` live in this repository.
@@ -56,7 +56,7 @@ make test-v
 - `-enable-globals` — Allow V `__global` declarations
 - `-d <sym> | --define=<sym>` — Define V compile-time flag
 - `-p <dir> | --path=<dir>` — Add module search directory
-- `-g | --debug` — Emit PIR `file`/`loc` debug locations
+- `-g | --debug` — Emit PIR `.file`/`.loc` debug locations
 - `-o | --output <path>` — Output file path
 - `-l<lib>` — Extra linker library
 
@@ -66,7 +66,7 @@ make test-v
 - `src/main.v` — CLI driver invoking upstream V frontend → `PirCodegen` → `pirc` / linker
 - `src/frontend.v` — Unmodified upstream V frontend driver (`v.parser`, `v.types`, `v.markused`, `v.transform`, `v.ssa`, `v.ssa.optimize`)
 - `src/pir_writer.v` — PIR v1.0.0 text formatting, symbol quoting, byte escaping, lossless IEEE 754 float literals
-- `src/pir_types.v` — `ssa.TypeStore` → PIR `layout`/array/scalar/signature lowering and C libc ABI metadata
+- `src/pir_types.v` — `ssa.TypeStore` → PIR `.type` (`layout`/`array`)/scalar/`.sig` lowering and C libc ABI metadata
 - `src/pir_codegen.v` — `ssa.Module` → PIR v1.0.0 HIR code generator
 
 ## Scope Notes

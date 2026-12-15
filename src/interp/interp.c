@@ -571,7 +571,7 @@ static bool eval_fpto_int_lane(PirInterp *it, PirOpcode op, uint32_t flags,
             pir_interp_fail(it, PIR_INTERP_UB, "float-to-int out of range or NaN [unsafe]");
             return false;
         }
-        /* Default / [sat] */
+        /* Default (flagless): saturate */
         if (isnan(d))       { *out = 0u; return true; }
         if (d < lo_lim)     { *out = is_signed ? ((uint64_t)smin_bits(dst_bits) & width_mask(dst_bits)) : 0u; return true; }
         *out = is_signed ? (uint64_t)smax_bits(dst_bits) : width_mask(dst_bits);
@@ -630,6 +630,7 @@ typedef struct {
     PirBlockId              setjmp_blk;
     uint32_t                setjmp_j;
     PirValueId              setjmp_res;
+    PirValueId              setjmp_res1;
 } CallFrame;
 
 static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand *op) {
@@ -649,9 +650,15 @@ static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand 
             }
             return v;
         }
-        case PIR_OPER_IMM_FLOAT:
-            pir_val_set_u64(&v, op->type, op->u.imm_float.bits);
+        case PIR_OPER_IMM_FLOAT: {
+            uint64_t fb = (op->type.kind == PIR_TYPE_SCALAR &&
+                           op->type.u.scalar == PIR_SCALAR_F32 &&
+                           op->u.imm_float.has_f32_bits)
+                          ? (uint64_t)op->u.imm_float.f32_bits
+                          : op->u.imm_float.bits;
+            pir_val_set_u64(&v, op->type, fb);
             return v;
+        }
         case PIR_OPER_SYM: {
             const PirModule *mod = it->mod;
             const char *sname = op->u.sym.name;
@@ -722,8 +729,12 @@ static bool exec_call_target(PirInterp *it, PirFuncId cid, PirSigId sig_id,
     PirType ret_ty = (sig_id < it->mod->sigs.len)
                      ? it->mod->sigs.data[sig_id].ret_type
                      : callee->ret_type;
+    uint32_t callee_rc = (sig_id < it->mod->sigs.len)
+                         ? pir_sig_ret_count(&it->mod->sigs.data[sig_id])
+                         : pir_fn_ret_count(callee);
+    uint32_t shim_rc = (callee_rc < out_ret_cap) ? callee_rc : out_ret_cap;
     const char *sname = pir_sym_is_raw(callee->name) ? callee->name + 1 : callee->name;
-    if (pir_interp_try_shim(it, sname, args, arg_count, ret_ty, out_ret_cap > 0u ? &out_rets[0] : NULL)) {
+    if (pir_interp_try_shim(it, sname, args, arg_count, ret_ty, out_rets, shim_rc)) {
         return it->status == PIR_INTERP_OK;
     }
     pir_interp_fail(it, PIR_INTERP_ERR, "unimplemented extern function '@%s'", callee->name);
@@ -782,7 +793,6 @@ static bool interp_resolve_indirect_callee(PirInterp *it, CallFrame *fr, const P
             sig->is_variadic != callee->is_variadic ||
             !ret_ok ||
             sig->cabi_ret.kind != callee->cabi_ret.kind ||
-            sig->cabi_ret.reg_count != callee->cabi_ret.reg_count ||
             sig->param_count != callee->param_count) {
             pir_interp_fail(it, PIR_INTERP_UB,
                             "%s signature mismatch for '@%s'", op_name, callee->name);
@@ -818,7 +828,6 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
     if (is_sysv_x64) {
         uint32_t gp_used = 0u, fp_used = 0u;
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
-            if (k == 0u && fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG) continue;
             if (fn->params[k].abi_byval_size > 0u || fn->params[k].abi_force_stack) continue;
             PirType pt = fn->params[k].type;
             if (pir_type_is_float(pt) || pt.kind == PIR_TYPE_VECTOR) {
@@ -921,8 +930,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
     } else if (is_aapcs64_lin) {
         uint32_t gp_used = 0u, fp_used = 0u;
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
-            if (k == 0u && (fn->cabi_ret.kind == PIR_CABI_RET_SRET_X8 ||
-                            fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG)) continue;
+            if (k == 0u && fn->cabi_ret.kind == PIR_CABI_RET_SRET_X8) continue;
             PirType pt = fn->params[k].type;
             if (pir_type_is_float(pt) || pt.kind == PIR_TYPE_VECTOR) {
                 if (fp_used < 8u) fp_used++;
@@ -1004,7 +1012,6 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
     } else if (is_sysv_ppc32) {
         uint32_t gp_used = 0u, fp_used = 0u;
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
-            if (k == 0u && fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG) continue;
             if (fn->params[k].abi_force_stack) {
                 if (!pir_type_is_float(fn->params[k].type)) gp_used = 8u;
                 continue;
@@ -1358,6 +1365,7 @@ tail_enter:
 
             switch (inst->op) {
                 case PIR_OP_CONST:
+                case PIR_OP_COPY:
                 case PIR_OP_ADDR:
                     r0 = eval_operand(it, &fr, &inst->operands[0]);
                     r0.ty = inst->ty;
@@ -2189,11 +2197,17 @@ tail_enter:
                             pir_interp_mem_write(it, fr.setjmp_out, &z32, 4u, 1u);
                         } else {
                             fr.setjmp_jb  = cargs[0].ptr;
-                            pir_val_set_u64(&r0, inst->ty, 0u);
+                            if (inst->results[0] != PIR_INVALID_ID) {
+                                pir_val_set_u64(&r0, fn->values.data[inst->results[0]].type, 0u);
+                            }
+                            if (inst->results[1] != PIR_INVALID_ID) {
+                                pir_val_set_u64(&r1, fn->values.data[inst->results[1]].type, 0u);
+                            }
                         }
-                        fr.setjmp_blk = cur_blk;
-                        fr.setjmp_j   = j;
-                        fr.setjmp_res = inst->results[0];
+                        fr.setjmp_blk  = cur_blk;
+                        fr.setjmp_j    = j;
+                        fr.setjmp_res  = inst->results[0];
+                        fr.setjmp_res1 = inst->results[1];
                     } else {
                         uint32_t got_rc = pir_inst_result_count(inst);
                         if (got_rc <= 1u) {
@@ -2273,15 +2287,6 @@ tail_enter:
                     break;
                 }
 
-                case PIR_OP_ASSUME: {
-                    PirVal cond = eval_operand(it, &fr, &inst->operands[0]);
-                    uint8_t cb = 0u;
-                    if (check_bool_i8(it, &cond, &cb) && cb == 0u) {
-                        pir_interp_fail(it, PIR_INTERP_UB, "executed assume with false condition");
-                    }
-                    break;
-                }
-
                 case PIR_OP_DBG_DECLARE:
                 case PIR_OP_DBG_VALUE:
                     /* Strict non-semantic invariant: zero runtime effect. */
@@ -2334,19 +2339,25 @@ tail_enter:
                     uint64_t val = pir_val_get_u64(&sv) & mask;
                     const PirBranchTarget *chosen = &inst->targets[0];
                     for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
-                        uint64_t lo = (inst->switch_cases[c].is_negative
-                                       ? (UINT64_C(0) - inst->switch_cases[c].case_lo)
-                                       : inst->switch_cases[c].case_lo) & mask;
-                        if (inst->switch_cases[c].is_range) {
-                            uint64_t hi = (inst->switch_cases[c].hi_is_negative
-                                           ? (UINT64_C(0) - inst->switch_cases[c].case_hi)
-                                           : inst->switch_cases[c].case_hi) & mask;
-                            if (((val - lo) & mask) <= ((hi - lo) & mask)) {
-                                chosen = &inst->switch_cases[c].target;
+                        const PirSwitchCase *sc = &inst->switch_cases[c];
+                        uint64_t lo = (sc->lo_neg ? (UINT64_C(0) - sc->lo_lo) : sc->lo_lo) & mask;
+                        if (sc->is_range) {
+                            uint64_t hi = (sc->hi_neg ? (UINT64_C(0) - sc->hi_lo) : sc->hi_lo) & mask;
+                            bool matched;
+                            if (sc->is_signed_range) {
+                                int64_t sval = sext_u64(val, bits);
+                                int64_t slo  = sext_u64(lo, bits);
+                                int64_t shi  = sext_u64(hi, bits);
+                                matched = (sval >= slo && sval <= shi);
+                            } else {
+                                matched = (val >= lo && val <= hi);
+                            }
+                            if (matched) {
+                                chosen = &sc->target;
                                 break;
                             }
                         } else if (lo == val) {
-                            chosen = &inst->switch_cases[c].target;
+                            chosen = &sc->target;
                             break;
                         }
                     }
@@ -2376,6 +2387,7 @@ tail_enter:
                 case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:
                 case PIR_OP_ADD_SAT_S: case PIR_OP_ADD_SAT_U:
                 case PIR_OP_SUB_SAT_S: case PIR_OP_SUB_SAT_U:
+                case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
                 case PIR_OP_ALLOCA:
                 case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
                 case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
@@ -2395,8 +2407,14 @@ tail_enter:
                         uint32_t one32 = 1u;
                         if (interp_is_be(it)) bswap_inplace((uint8_t *)&one32, 4u);
                         pir_interp_mem_write(it, fr.setjmp_out, &one32, 4u, 1u);
+                    } else if (fr.setjmp_res != PIR_INVALID_ID && fr.setjmp_res1 != PIR_INVALID_ID) {
+                        bool be = interp_is_be(it);
+                        PirType t0 = fn->values.data[fr.setjmp_res].type;
+                        PirType t1 = fn->values.data[fr.setjmp_res1].type;
+                        pir_val_set_u64(&fr.vals[fr.setjmp_res],  t0, be ? 0u : 1u);
+                        pir_val_set_u64(&fr.vals[fr.setjmp_res1], t1, be ? 1u : 0u);
                     } else if (fr.setjmp_res != PIR_INVALID_ID) {
-                        pir_val_set_u64(&fr.vals[fr.setjmp_res], pir_type_scalar(PIR_SCALAR_I32), 1u);
+                        pir_val_set_u64(&fr.vals[fr.setjmp_res], fn->values.data[fr.setjmp_res].type, 1u);
                     }
                     cur_blk = fr.setjmp_blk;
                     start_j = fr.setjmp_j + 1u;
@@ -2753,12 +2771,13 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
     }
 
     if (init_globals(&it)) {
-        PirVal ret_val;
-        memset(&ret_val, 0, sizeof(ret_val));
+        PirVal main_rets[8];
+        memset(main_rets, 0, sizeof(main_rets));
         const PirFunction *mfn = &mod->funcs.data[main_id];
-        bool main_hidden_ret = (mfn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && mfn->param_count >= 1u) ||
-                               (mfn->ret_type.kind == PIR_TYPE_SCALAR &&
-                                mfn->ret_type.u.scalar == PIR_SCALAR_VOID &&
+        uint32_t mrc = pir_fn_ret_count(mfn);
+        uint32_t main_cap = (mrc > 8u) ? 8u : ((mrc > 0u) ? mrc : 1u);
+        bool main_hidden_ret = (mfn->cabi_ret.kind != PIR_CABI_RET_NONE && mfn->param_count >= 1u) ||
+                               (mrc == 0u &&
                                 mfn->param_count == 1u &&
                                 mfn->params[0].type.kind == PIR_TYPE_SCALAR &&
                                 mfn->params[0].type.u.scalar == PIR_SCALAR_PTR);
@@ -2773,7 +2792,7 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
             arg0.ty = pir_type_scalar(PIR_SCALAR_PTR);
             arg0.ptr.alloc_id = rbuf_aid;
             arg0.ptr.offset   = 0;
-            exec_function(&it, main_id, &arg0, NULL, 1u, &ret_val, 1u);
+            exec_function(&it, main_id, &arg0, NULL, 1u, main_rets, main_cap);
             if (it.unwinding && it.status == PIR_INTERP_OK) {
                 pir_interp_fail(&it, PIR_INTERP_TRAP, "unhandled exception escaped @main");
             }
@@ -2796,13 +2815,27 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
                 it.exit_code = (int)(int32_t)ec32;
             }
         } else {
-            exec_function(&it, main_id, NULL, NULL, 0u, &ret_val, 1u);
+            exec_function(&it, main_id, NULL, NULL, 0u, main_rets, main_cap);
             if (it.unwinding && it.status == PIR_INTERP_OK) {
                 pir_interp_fail(&it, PIR_INTERP_TRAP, "unhandled exception escaped @main");
             }
             if (it.status == PIR_INTERP_OK && !it.exited) {
-                if (mfn->ret_type.kind == PIR_TYPE_SCALAR && mfn->ret_type.u.scalar != PIR_SCALAR_VOID) {
-                    it.exit_code = (int)(int32_t)pir_val_get_u64(&ret_val);
+                if (mrc >= 2u) {
+                    uint32_t n = (mrc > 8u) ? 8u : mrc;
+                    bool be = (target && target->is_big_endian);
+                    PirType r0_ty = pir_fn_ret_type(mfn, 0u);
+                    if (r0_ty.kind == PIR_TYPE_SCALAR && r0_ty.u.scalar == PIR_SCALAR_I16) {
+                        uint32_t lo_idx = be ? (n - 1u) : 0u;
+                        uint32_t hi_idx = be ? (n - 2u) : 1u;
+                        uint32_t lo16 = (uint16_t)pir_val_get_u64(&main_rets[lo_idx]);
+                        uint32_t hi16 = (uint16_t)pir_val_get_u64(&main_rets[hi_idx]);
+                        it.exit_code = (int)(int32_t)(lo16 | (hi16 << 16u));
+                    } else {
+                        uint32_t lo_idx = be ? (n - 1u) : 0u;
+                        it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[lo_idx]);
+                    }
+                } else if (mfn->ret_type.kind == PIR_TYPE_SCALAR && mfn->ret_type.u.scalar != PIR_SCALAR_VOID) {
+                    it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[0]);
                 } else {
                     it.exit_code = 0;
                 }

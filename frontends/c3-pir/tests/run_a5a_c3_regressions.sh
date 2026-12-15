@@ -16,8 +16,8 @@ mkdir -p "$TMP"
 echo "[c3-pir A5a] 1. Core runtime regressions (ptr<->int, int_to_bool, >64b char[] bitstruct, ptr atomic_rmw)..."
 "$C3_PIR" --no-stdlib --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP/reg_a5a.pir"
 "$PIRC" --verify-hir "$TMP/reg_a5a.pir"
-grep -q 'g_bool_42 = global align 1 { i8 1 }' "$TMP/reg_a5a.pir"
-grep -q 'g_bool_neg = global align 1 { i8 1 }' "$TMP/reg_a5a.pir"
+grep -A1 '^\.data .*g_bool_42, align 1$' "$TMP/reg_a5a.pir" | grep -q '^    \.i8 1$'
+grep -A1 '^\.data .*g_bool_neg, align 1$' "$TMP/reg_a5a.pir" | grep -q '^    \.i8 1$'
 grep -q 'atomic_rmw\.add\.i64' "$TMP/reg_a5a.pir"
 grep -q 'atomic_rmw\.sub\.i64' "$TMP/reg_a5a.pir"
 "$PIRC" --interp -O0 "$TMP/reg_a5a.pir"
@@ -36,23 +36,20 @@ fn int read_ext() { return ext_aligned_var; }
 EOF
 "$C3_PIR" --no-stdlib --no-entry --no-strip-unused --target=aarch64-apple-darwin --emit-pir "$TMP/ext_align.c3" -o "$TMP/ext_align.pir"
 "$PIRC" --verify-hir "$TMP/ext_align.pir"
-grep -q 'extern @ext_aligned_var = global i32, align 64' "$TMP/ext_align.pir"
+grep -q '^\.data extern @ext_aligned_var, i32, align 64$' "$TMP/ext_align.pir"
 
-echo "[c3-pir A5a] 3. i32/u32 signext/zeroext on powerpc64le, s390x, sparc64..."
+echo "[c3-pir A5a] 3. Unconditional i32/u32 signext/zeroext in HIR (powerpc64le, s390x, sparc64, aarch64)..."
 cat > "$TMP/i32_ext.c3" <<'EOF'
 module i32_ext;
 extern fn int ext_fn(int a, uint b);
 fn uint caller(int x, uint y) { return (uint)ext_fn(x, y); }
 EOF
-for tgt in powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-linux-gnu; do
+for tgt in powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-linux-gnu aarch64-apple-darwin; do
     "$C3_PIR" --no-stdlib --no-entry --no-strip-unused --target="$tgt" --emit-pir "$TMP/i32_ext.c3" -o "$TMP/i32_ext_${tgt}.pir"
     "$PIRC" --verify-hir "$TMP/i32_ext_${tgt}.pir"
-    grep -q 'extern func @ext_fn(%p0: i32 signext, %p1: i32 zeroext) -> i32 cc "c" signext' "$TMP/i32_ext_${tgt}.pir"
-    grep -q 'i32 signext,.*i32 zeroext) -> i32 cc "c" zeroext' "$TMP/i32_ext_${tgt}.pir"
+    grep -q '^\.proc extern @ext_fn (%p0: i32 signext, %p1: i32 zeroext) : i32, cc "c", signext$' "$TMP/i32_ext_${tgt}.pir"
+    grep -q 'i32 signext,.*i32 zeroext) : i32, cc "c", zeroext$' "$TMP/i32_ext_${tgt}.pir"
 done
-"$C3_PIR" --no-stdlib --no-entry --no-strip-unused --target=aarch64-apple-darwin --emit-pir "$TMP/i32_ext.c3" -o "$TMP/i32_ext_a64.pir"
-"$PIRC" --verify-hir "$TMP/i32_ext_a64.pir"
-grep -q 'extern func @ext_fn(%p0: i32, %p1: i32) -> i32 cc "c"$' "$TMP/i32_ext_a64.pir"
 
 echo "[c3-pir A5a] 4. 16-bit target variadic promotion (i8->i16, i16 stays i16)..."
 cat > "$TMP/va16.c3" <<'EOF'

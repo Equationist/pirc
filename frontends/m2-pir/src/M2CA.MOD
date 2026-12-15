@@ -10,7 +10,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
   FROM M2SA IMPORT Mark;
   FROM M2HA IMPORT
        ItemMode, Item, curLev,
-       LongVal, SimpleT, RealT,
+       LongVal, SignedT, SimpleT, RealT,
        SetConInt, SetLocVar,
        EmitAddr, LoadVal, LoadI32, EmitCast,
        Move, MoveBlock, GetHighI32, CheckRange,
@@ -414,9 +414,11 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   (* ---- CASE statement -> native PIR switch.i32 ---- *)
 
-  PROCEDURE GenCase1(VAR x: Item; VAR dispLbl: INTEGER; VAR caseReg: LONGINT);
+  PROCEDURE GenCase1(VAR x: Item; VAR dispLbl: INTEGER; VAR caseReg: LONGINT;
+                     VAR isSigned: BOOLEAN);
     VAR f: StrForm;
   BEGIN
+    isSigned := SignedT(x);
     SRTest(x);
     f := x.typ^.form;
     IF (f < Bool) OR ((f > Enum) & (f # Double)) THEN
@@ -433,6 +435,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
   END GenCase2;
 
   PROCEDURE GenCase3(caseReg: LONGINT; dispLbl, elseLbl, endLbl, n: INTEGER;
+                     isSigned: BOOLEAN;
                      VAR tab: ARRAY OF LabelRange);
     VAR i: INTEGER;
   BEGIN
@@ -440,19 +443,23 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     IF n = 0 THEN
       EmitJump(elseLbl);
     ELSE
-      EStr("    switch.i32 "); EReg(caseReg); EStr(", default ");
-      ELbl(elseLbl); EStr(" ["); ELn;
+      EStr("    switch.i32 "); EReg(caseReg); EStr(", ");
+      ELbl(elseLbl); ELn;
       FOR i := 0 TO n - 1 DO
-        EStr("        ");
-        EInt(tab[i].low);
         IF tab[i].high > tab[i].low THEN
-          EStr(".."); EInt(tab[i].high);
+          IF isSigned OR (tab[i].low < 0) THEN
+            EStr("        .range_s ");
+          ELSE
+            EStr("        .range_u ");
+          END;
+          EInt(tab[i].low); EStr(", "); EInt(tab[i].high);
+          EStr(", "); ELbl(tab[i].label); ELn;
+        ELSE
+          EStr("        .case "); EInt(tab[i].low);
+          EStr(", "); ELbl(tab[i].label); ELn;
         END;
-        EStr(" -> "); ELbl(tab[i].label);
-        IF i < n - 1 THEN ECh(",") END;
-        ELn;
       END;
-      EStr("    ]"); ELn;
+      EStr("    .endswitch"); ELn;
       blockTerm := TRUE;
     END;
     IF endLbl # 0 THEN EmitLabelDef(endLbl) END;
@@ -495,7 +502,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         limSlot := AllocFrame(4, 4);
         EnsureOpenBlock;
         sp := NewReg();
-        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); EStr(" [wrap]"); ELn;
+        EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
         EStr("    store.i32 "); EReg(limR); EStr(", "); EReg(sp); EStr(", align 4"); ELn;
       END;
     ELSE
@@ -515,7 +522,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       RETURN r
     ELSE
       sp := NewReg();
-      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); EStr(" [wrap]"); ELn;
+      EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = load.i32 "); EReg(sp); EStr(", align 4"); ELn;
       RETURN r
@@ -574,12 +581,12 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     contR := NewReg();
     IF step > 0D THEN
       EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR);
-      EStr(", "); ELong(step); EStr(" [wrap]"); ELn;
+      EStr(", "); ELong(step); ELn;
       EStr("    "); EReg(contR); EStr(" = cmp_le_s.i32 "); EReg(curR);
       EStr(", "); EReg(threshR); ELn;
     ELSE
       EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR);
-      EStr(", "); ELong(step); EStr(" [wrap]"); ELn;
+      EStr(", "); ELong(step); ELn;
       EStr("    "); EReg(contR); EStr(" = cmp_ge_s.i32 "); EReg(curR);
       EStr(", "); EReg(threshR); ELn;
     END;
@@ -589,7 +596,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     EmitLabelDef(incLbl);
     nxtR := NewReg();
     EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
-    EStr(", "); ELong(step); EStr(" [wrap]"); ELn;
+    EStr(", "); ELong(step); ELn;
     castR := EmitCast(nxtR, dbltyp, vt);
     dp := EmitAddr(v);
     (* Store updated control variable *)

@@ -1,126 +1,123 @@
-// Regression & stress test for Fix B3 (IBM s390x backend):
-//   1. High GP spill pressure on 64-bit mul_wide_u, mul_wide_s, and mul [trap_s]
-//   2. atomic_cmpxchg.i64 with 3 spilled GP uses (ptr, exp, des)
-//   3. FP select(fcmp, tv, fv) and GP select(fcmp, tv, fv) under heavy FP+GP spill pressure
-//   4. Large v4f32 fcmp function (< 400 MInsts, > 66KB emitted body) across cond branch (no 16-bit disp overflow)
-//   5. ptr_add.i32 negative immediate, u32 bit-pattern (4294967288), and register offset
-//   6. stacksave/alloca_dyn/stackrestore + load-sext/zext across atomic_load & stackrestore
+; Regression & stress test for Fix B3 (IBM s390x backend):
+;   1. High GP spill pressure on 64-bit mul_wide_u, mul_wide_s, and mul [trap_s]
+;   2. atomic_cmpxchg.i64 with 3 spilled GP uses (ptr, exp, des)
+;   3. FP select(fcmp, tv, fv) and GP select(fcmp, tv, fv) under heavy FP+GP spill pressure
+;   4. Large v4f32 fcmp function (< 400 MInsts, > 66KB emitted body) across cond branch (no 16-bit disp overflow)
+;   5. ptr_add.i32 negative immediate, u32 bit-pattern (4294967288), and register offset
+;   6. stacksave/alloca_dyn/stackrestore + load-sext/zext across atomic_load & stackrestore
 
-target "s390x-unknown-elf"
+.target "s390x-unknown-elf"
 
-@g_cas_slot = global i64 = 100, align 8
-@g_byte_mem = global i8  = -7, align 1
-@g_atom_flag = global i32 = 1, align 4
+.data @g_cas_slot, i64, align 8
+    .i64 100
+.enddata
+.data @g_byte_mem, i8, align 1
+    .i8 -7
+.enddata
+.data @g_atom_flag, i32, align 4
+    .i32 1
+.enddata
 
-// 1. High-pressure 64-bit mul_wide_u + mul_wide_s + mul [trap_s]
-func @stress_mul_wide(%seed: i64) -> i64 cc "c" nounwind {
-.entry:
-    %k0  = add.i64 %seed, 1 [wrap]
-    %k1  = add.i64 %seed, 2 [wrap]
-    %k2  = add.i64 %seed, 3 [wrap]
-    %k3  = add.i64 %seed, 4 [wrap]
-    %k4  = add.i64 %seed, 5 [wrap]
-    %k5  = add.i64 %seed, 6 [wrap]
-    %k6  = add.i64 %seed, 7 [wrap]
-    %k7  = add.i64 %seed, 8 [wrap]
-    %k8  = add.i64 %seed, 9 [wrap]
-    %k9  = add.i64 %seed, 10 [wrap]
-    %k10 = add.i64 %seed, 11 [wrap]
-    %k11 = add.i64 %seed, 12 [wrap]
-    %k12 = add.i64 %seed, 13 [wrap]
-    %k13 = add.i64 %seed, 14 [wrap]
-    %k14 = add.i64 %seed, 15 [wrap]
-    %k15 = add.i64 %seed, 16 [wrap]
-
-    %a_u = add.i64 %k0, 1000000000000 [wrap]
-    %b_u = add.i64 %k1, 2000000000000 [wrap]
+.proc @stress_mul_wide (%seed: i64) : i64, cc "c", nounwind
+entry:
+    %k0 = add.i64 %seed, 1
+    %k1 = add.i64 %seed, 2
+    %k2 = add.i64 %seed, 3
+    %k3 = add.i64 %seed, 4
+    %k4 = add.i64 %seed, 5
+    %k5 = add.i64 %seed, 6
+    %k6 = add.i64 %seed, 7
+    %k7 = add.i64 %seed, 8
+    %k8 = add.i64 %seed, 9
+    %k9 = add.i64 %seed, 10
+    %k10 = add.i64 %seed, 11
+    %k11 = add.i64 %seed, 12
+    %k12 = add.i64 %seed, 13
+    %k13 = add.i64 %seed, 14
+    %k14 = add.i64 %seed, 15
+    %k15 = add.i64 %seed, 16
+    %a_u = add.i64 %k0, 1000000000000
+    %b_u = add.i64 %k1, 2000000000000
     %lo_u, %hi_u = mul_wide_u.i64 %a_u, %b_u
-
-    %a_s = sub.i64 0, %k2 [wrap]
-    %b_s = add.i64 %k3, 3000000000000 [wrap]
+    %a_s = sub.i64 0, %k2
+    %b_s = add.i64 %k3, 3000000000000
     %lo_s, %hi_s = mul_wide_s.i64 %a_s, %b_s
-
     %t_p = mul.i64 %k4, %k5 [trap_s]
-
-    %s0  = add.i64 %k0, %k1 [wrap]
-    %s1  = add.i64 %k2, %k3 [wrap]
-    %s2  = add.i64 %k4, %k5 [wrap]
-    %s3  = add.i64 %k6, %k7 [wrap]
-    %s4  = add.i64 %k8, %k9 [wrap]
-    %s5  = add.i64 %k10, %k11 [wrap]
-    %s6  = add.i64 %k12, %k13 [wrap]
-    %s7  = add.i64 %k14, %k15 [wrap]
-    %t0  = add.i64 %s0, %s1 [wrap]
-    %t1  = add.i64 %s2, %s3 [wrap]
-    %t2  = add.i64 %s4, %s5 [wrap]
-    %t3  = add.i64 %s6, %s7 [wrap]
-    %u0  = add.i64 %t0, %t1 [wrap]
-    %u1  = add.i64 %t2, %t3 [wrap]
-    %sum = add.i64 %u0, %u1 [wrap]
-    %m0  = xor.i64 %lo_u, %hi_u
-    %m1  = xor.i64 %lo_s, %hi_s
-    %m2  = xor.i64 %m0, %m1
-    %m3  = add.i64 %m2, %t_p [wrap]
-    %res = add.i64 %m3, %sum [wrap]
+    %s0 = add.i64 %k0, %k1
+    %s1 = add.i64 %k2, %k3
+    %s2 = add.i64 %k4, %k5
+    %s3 = add.i64 %k6, %k7
+    %s4 = add.i64 %k8, %k9
+    %s5 = add.i64 %k10, %k11
+    %s6 = add.i64 %k12, %k13
+    %s7 = add.i64 %k14, %k15
+    %t0 = add.i64 %s0, %s1
+    %t1 = add.i64 %s2, %s3
+    %t2 = add.i64 %s4, %s5
+    %t3 = add.i64 %s6, %s7
+    %u0 = add.i64 %t0, %t1
+    %u1 = add.i64 %t2, %t3
+    %sum = add.i64 %u0, %u1
+    %m0 = xor.i64 %lo_u, %hi_u
+    %m1 = xor.i64 %lo_s, %hi_s
+    %m2 = xor.i64 %m0, %m1
+    %m3 = add.i64 %m2, %t_p
+    %res = add.i64 %m3, %sum
     ret %res
-}
+.endproc
 
-// 2. atomic_cmpxchg.i64 with 3 spilled GP uses (ptr, exp, des)
-func @stress_cas_spill(%ptr: ptr, %exp: i64, %des: i64, %seed: i64) -> i64 cc "c" nounwind {
-.entry:
-    %r0  = add.i64 %seed, 10 [wrap]
-    %r1  = add.i64 %seed, 20 [wrap]
-    %r2  = add.i64 %seed, 30 [wrap]
-    %r3  = add.i64 %seed, 40 [wrap]
-    %r4  = add.i64 %seed, 50 [wrap]
-    %r5  = add.i64 %seed, 60 [wrap]
-    %r6  = add.i64 %seed, 70 [wrap]
-    %r7  = add.i64 %seed, 80 [wrap]
-    %r8  = add.i64 %seed, 90 [wrap]
-    %r9  = add.i64 %seed, 100 [wrap]
-    %r10 = add.i64 %seed, 110 [wrap]
-    %r11 = add.i64 %seed, 120 [wrap]
-    %r12 = add.i64 %seed, 130 [wrap]
-    %r13 = add.i64 %seed, 140 [wrap]
-    %r14 = add.i64 %seed, 150 [wrap]
-    %r15 = add.i64 %seed, 160 [wrap]
-
+.proc @stress_cas_spill (%ptr: ptr, %exp: i64, %des: i64, %seed: i64) : i64, cc "c", nounwind
+entry:
+    %r0 = add.i64 %seed, 10
+    %r1 = add.i64 %seed, 20
+    %r2 = add.i64 %seed, 30
+    %r3 = add.i64 %seed, 40
+    %r4 = add.i64 %seed, 50
+    %r5 = add.i64 %seed, 60
+    %r6 = add.i64 %seed, 70
+    %r7 = add.i64 %seed, 80
+    %r8 = add.i64 %seed, 90
+    %r9 = add.i64 %seed, 100
+    %r10 = add.i64 %seed, 110
+    %r11 = add.i64 %seed, 120
+    %r12 = add.i64 %seed, 130
+    %r13 = add.i64 %seed, 140
+    %r14 = add.i64 %seed, 150
+    %r15 = add.i64 %seed, 160
     %old, %ok = atomic_cmpxchg.i64 %ptr, %exp, %des [seq_cst, seq_cst]
-
-    %a0 = add.i64 %r0, %r1 [wrap]
-    %a1 = add.i64 %r2, %r3 [wrap]
-    %a2 = add.i64 %r4, %r5 [wrap]
-    %a3 = add.i64 %r6, %r7 [wrap]
-    %a4 = add.i64 %r8, %r9 [wrap]
-    %a5 = add.i64 %r10, %r11 [wrap]
-    %a6 = add.i64 %r12, %r13 [wrap]
-    %a7 = add.i64 %r14, %r15 [wrap]
-    %b0 = add.i64 %a0, %a1 [wrap]
-    %b1 = add.i64 %a2, %a3 [wrap]
-    %b2 = add.i64 %a4, %a5 [wrap]
-    %b3 = add.i64 %a6, %a7 [wrap]
-    %c0 = add.i64 %b0, %b1 [wrap]
-    %c1 = add.i64 %b2, %b3 [wrap]
-    %s  = add.i64 %c0, %c1 [wrap]
+    %a0 = add.i64 %r0, %r1
+    %a1 = add.i64 %r2, %r3
+    %a2 = add.i64 %r4, %r5
+    %a3 = add.i64 %r6, %r7
+    %a4 = add.i64 %r8, %r9
+    %a5 = add.i64 %r10, %r11
+    %a6 = add.i64 %r12, %r13
+    %a7 = add.i64 %r14, %r15
+    %b0 = add.i64 %a0, %a1
+    %b1 = add.i64 %a2, %a3
+    %b2 = add.i64 %a4, %a5
+    %b3 = add.i64 %a6, %a7
+    %c0 = add.i64 %b0, %b1
+    %c1 = add.i64 %b2, %b3
+    %s = add.i64 %c0, %c1
     %ok64 = zext.i64 %ok
-    %t0 = add.i64 %old, %ok64 [wrap]
-    %res = add.i64 %t0, %s [wrap]
+    %t0 = add.i64 %old, %ok64
+    %res = add.i64 %t0, %s
     ret %res
-}
+.endproc
 
-// 3. FP select(fcmp, tv, fv) and GP select(fcmp, tv, fv) under heavy FP + GP spill pressure
-func @stress_fselect_spill(%x: f64, %y: f64, %gseed: i64) -> f64 cc "c" nounwind {
-.entry:
-    %f0  = fadd.f64 %x, 1.0
-    %f1  = fadd.f64 %x, 2.0
-    %f2  = fadd.f64 %x, 3.0
-    %f3  = fadd.f64 %x, 4.0
-    %f4  = fadd.f64 %x, 5.0
-    %f5  = fadd.f64 %x, 6.0
-    %f6  = fadd.f64 %x, 7.0
-    %f7  = fadd.f64 %x, 8.0
-    %f8  = fadd.f64 %y, 1.0
-    %f9  = fadd.f64 %y, 2.0
+.proc @stress_fselect_spill (%x: f64, %y: f64, %gseed: i64) : f64, cc "c", nounwind
+entry:
+    %f0 = fadd.f64 %x, 1.0
+    %f1 = fadd.f64 %x, 2.0
+    %f2 = fadd.f64 %x, 3.0
+    %f3 = fadd.f64 %x, 4.0
+    %f4 = fadd.f64 %x, 5.0
+    %f5 = fadd.f64 %x, 6.0
+    %f6 = fadd.f64 %x, 7.0
+    %f7 = fadd.f64 %x, 8.0
+    %f8 = fadd.f64 %y, 1.0
+    %f9 = fadd.f64 %y, 2.0
     %f10 = fadd.f64 %y, 3.0
     %f11 = fadd.f64 %y, 4.0
     %f12 = fadd.f64 %y, 5.0
@@ -129,69 +126,63 @@ func @stress_fselect_spill(%x: f64, %y: f64, %gseed: i64) -> f64 cc "c" nounwind
     %f15 = fadd.f64 %y, 8.0
     %f16 = fadd.f64 %f0, %f8
     %f17 = fadd.f64 %f1, %f9
-
-    %g0  = add.i64 %gseed, 1 [wrap]
-    %g1  = add.i64 %gseed, 2 [wrap]
-    %g2  = add.i64 %gseed, 3 [wrap]
-    %g3  = add.i64 %gseed, 4 [wrap]
-    %g4  = add.i64 %gseed, 5 [wrap]
-    %g5  = add.i64 %gseed, 6 [wrap]
-    %g6  = add.i64 %gseed, 7 [wrap]
-    %g7  = add.i64 %gseed, 8 [wrap]
-    %g8  = add.i64 %gseed, 9 [wrap]
-    %g9  = add.i64 %gseed, 10 [wrap]
-    %g10 = add.i64 %gseed, 11 [wrap]
-    %g11 = add.i64 %gseed, 12 [wrap]
-
-    %c1  = fcmp_olt.f64 %f0, %f8
+    %g0 = add.i64 %gseed, 1
+    %g1 = add.i64 %gseed, 2
+    %g2 = add.i64 %gseed, 3
+    %g3 = add.i64 %gseed, 4
+    %g4 = add.i64 %gseed, 5
+    %g5 = add.i64 %gseed, 6
+    %g6 = add.i64 %gseed, 7
+    %g7 = add.i64 %gseed, 8
+    %g8 = add.i64 %gseed, 9
+    %g9 = add.i64 %gseed, 10
+    %g10 = add.i64 %gseed, 11
+    %g11 = add.i64 %gseed, 12
+    %c1 = fcmp_olt.f64 %f0, %f8
     %sf1 = select.f64 %c1, %f16, %f17
-    %c2  = fcmp_ogt.f64 %f15, %f7
+    %c2 = fcmp_ogt.f64 %f15, %f7
     %sf2 = select.f64 %c2, %f2, %f10
-    %c3  = fcmp_ole.f64 %f3, %f11
+    %c3 = fcmp_ole.f64 %f3, %f11
     %sg1 = select.i64 %c3, %g0, %g11
-
-    %p0  = fadd.f64 %f0, %f1
-    %p1  = fadd.f64 %f2, %f3
-    %p2  = fadd.f64 %f4, %f5
-    %p3  = fadd.f64 %f6, %f7
-    %p4  = fadd.f64 %f8, %f9
-    %p5  = fadd.f64 %f10, %f11
-    %p6  = fadd.f64 %f12, %f13
-    %p7  = fadd.f64 %f14, %f15
-    %q0  = fadd.f64 %p0, %p1
-    %q1  = fadd.f64 %p2, %p3
-    %q2  = fadd.f64 %p4, %p5
-    %q3  = fadd.f64 %p6, %p7
-    %r0  = fadd.f64 %q0, %q1
-    %r1  = fadd.f64 %q2, %q3
-    %r2  = fadd.f64 %r0, %r1
-    %r3  = fadd.f64 %r2, %sf1
-    %r4  = fadd.f64 %r3, %sf2
-    %gs0 = add.i64 %g0, %g1 [wrap]
-    %gs1 = add.i64 %g2, %g3 [wrap]
-    %gs2 = add.i64 %g4, %g5 [wrap]
-    %gs3 = add.i64 %g6, %g7 [wrap]
-    %gs4 = add.i64 %g8, %g9 [wrap]
-    %gs5 = add.i64 %g10, %g11 [wrap]
-    %gt0 = add.i64 %gs0, %gs1 [wrap]
-    %gt1 = add.i64 %gs2, %gs3 [wrap]
-    %gt2 = add.i64 %gs4, %gs5 [wrap]
-    %gt3 = add.i64 %gt0, %gt1 [wrap]
-    %gt4 = add.i64 %gt2, %gt3 [wrap]
-    %gt5 = add.i64 %gt4, %sg1 [wrap]
-    %gf  = sitofp.f64 %gt5
+    %p0 = fadd.f64 %f0, %f1
+    %p1 = fadd.f64 %f2, %f3
+    %p2 = fadd.f64 %f4, %f5
+    %p3 = fadd.f64 %f6, %f7
+    %p4 = fadd.f64 %f8, %f9
+    %p5 = fadd.f64 %f10, %f11
+    %p6 = fadd.f64 %f12, %f13
+    %p7 = fadd.f64 %f14, %f15
+    %q0 = fadd.f64 %p0, %p1
+    %q1 = fadd.f64 %p2, %p3
+    %q2 = fadd.f64 %p4, %p5
+    %q3 = fadd.f64 %p6, %p7
+    %r0 = fadd.f64 %q0, %q1
+    %r1 = fadd.f64 %q2, %q3
+    %r2 = fadd.f64 %r0, %r1
+    %r3 = fadd.f64 %r2, %sf1
+    %r4 = fadd.f64 %r3, %sf2
+    %gs0 = add.i64 %g0, %g1
+    %gs1 = add.i64 %g2, %g3
+    %gs2 = add.i64 %g4, %g5
+    %gs3 = add.i64 %g6, %g7
+    %gs4 = add.i64 %g8, %g9
+    %gs5 = add.i64 %g10, %g11
+    %gt0 = add.i64 %gs0, %gs1
+    %gt1 = add.i64 %gs2, %gs3
+    %gt2 = add.i64 %gs4, %gs5
+    %gt3 = add.i64 %gt0, %gt1
+    %gt4 = add.i64 %gt2, %gt3
+    %gt5 = add.i64 %gt4, %sg1
+    %gf = sitofp.f64 %gt5
     %out = fadd.f64 %r4, %gf
     ret %out
-}
+.endproc
 
-// 4. Large v4f32 fcmp function (< 400 MInsts, > 66KB emitted bytes)
-//    Old `total_insts < 400u` heuristic would emit 16-bit `cgij` and fail GAS assembly!
-func @stress_large_v4f32_fcmp(%cond: i64, %a: v4f32, %b: v4f32) -> i32 cc "c" nounwind {
-.entry:
+.proc @stress_large_v4f32_fcmp (%cond: i64, %a: v4f32, %b: v4f32) : i32, cc "c", nounwind
+entry:
     %is_z = cmp_eq.i64 %cond, 0
-    br %is_z, .skip, .work
-
-.work:
+    br %is_z, skip, work
+work:
     %v0 = fcmp_ogt.v4f32 %a, %b
     %f0 = bitcast.v4f32 %v0
     %v1 = fcmp_une.v4f32 %f0, %b
@@ -1054,39 +1045,33 @@ func @stress_large_v4f32_fcmp(%cond: i64, %a: v4f32, %b: v4f32) -> i32 cc "c" no
     %f429 = bitcast.v4f32 %v429
     %v430 = fcmp_oeq.v4f32 %f429, %b
     %e0 = extract.v4i32 %v430, 0
-    %r1 = add.i32 %e0, 42 [wrap]
+    %r1 = add.i32 %e0, 42
     ret %r1
-
-.skip:
+skip:
     ret 7
-}
+.endproc
 
-// 5. stacksave + alloca_dyn + stackrestore + load-zext/sext across atomic_load & stackrestore
-func @stress_stack_and_load_ext(%n: i64) -> i64 cc "c" nounwind {
-.entry:
+.proc @stress_stack_and_load_ext (%n: i64) : i64, cc "c", nounwind
+entry:
     %sp = stacksave
     %dyn = alloca_dyn %n, align 16
     store.i8 -7, %dyn, align 1
     %ld_s = load.i8 %dyn, align 1
     stackrestore %sp
     %sext_s = sext.i64 %ld_s
-
     %bp = addr @g_byte_mem
     %ld_u = load.i8 %bp, align 1
     %fp = addr @g_atom_flag
     %af = atomic_load.i32 %fp [seq_cst]
     %zext_u = zext.i64 %ld_u
-
     %af64 = zext.i64 %af
-    %t0 = add.i64 %sext_s, %zext_u [wrap]
-    %res = add.i64 %t0, %af64 [wrap]
-    // -7 + 249 + 1 = 243
+    %t0 = add.i64 %sext_s, %zext_u
+    %res = add.i64 %t0, %af64
     ret %res
-}
+.endproc
 
-// 6. ptr_add.i32 negative immediate, u32 bit-pattern (4294967288), and register offset
-func @stress_ptr_add_i32(%idx_neg: i32) -> i32 cc "c" nounwind {
-.entry:
+.proc @stress_ptr_add_i32 (%idx_neg: i32) : i32, cc "c", nounwind
+entry:
     %buf = alloca.ptr 32, align 8
     %p0 = ptr_add.i64 %buf, 0
     %p1 = ptr_add.i64 %buf, 4
@@ -1096,54 +1081,46 @@ func @stress_ptr_add_i32(%idx_neg: i32) -> i32 cc "c" nounwind {
     store.i32 20, %p1, align 4
     store.i32 30, %p2, align 4
     store.i32 40, %p3, align 4
-
     %q1 = ptr_add.i32 %p3, -4
     %v1 = load.i32 %q1, align 4
     %q2 = ptr_add.i32 %p3, 4294967288
     %v2 = load.i32 %q2, align 4
     %q3 = ptr_add.i32 %p3, %idx_neg
     %v3 = load.i32 %q3, align 4
-    %s1 = add.i32 %v1, %v2 [wrap]
-    %s2 = add.i32 %s1, %v3 [wrap]
-    // 30 + 20 + 10 = 60
+    %s1 = add.i32 %v1, %v2
+    %s2 = add.i32 %s1, %v3
     ret %s2
-}
+.endproc
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %mw = call @stress_mul_wide(5)
     %mw_ok = cmp_ne.i64 %mw, 0
-
     %cp = addr @g_cas_slot
     %cr = call @stress_cas_spill(%cp, 100, 250, 3)
     %cv = atomic_load.i64 %cp [seq_cst]
     %cas_ok1 = cmp_eq.i64 %cr, 1509
     %cas_ok2 = cmp_eq.i64 %cv, 250
-    %cas_ok  = and.i8 %cas_ok1, %cas_ok2
-
+    %cas_ok = and.i8 %cas_ok1, %cas_ok2
     %fs = call @stress_fselect_spill(2.0, 5.0, 1)
     %fs_ok = fcmp_oeq.f64 %fs, 234.0
-
     %va = splat.v4f32 1.0
     %vb = splat.v4f32 0.5
     %l0 = call @stress_large_v4f32_fcmp(0, %va, %vb)
     %l1 = call @stress_large_v4f32_fcmp(1, %va, %vb)
     %lg_ok1 = cmp_eq.i32 %l0, 7
     %lg_ok2 = cmp_eq.i32 %l1, 42
-    %lg_ok  = and.i8 %lg_ok1, %lg_ok2
-
+    %lg_ok = and.i8 %lg_ok1, %lg_ok2
     %st = call @stress_stack_and_load_ext(64)
     %st_ok = cmp_eq.i64 %st, 243
-
     %pa = call @stress_ptr_add_i32(-12)
     %pa_ok = cmp_eq.i32 %pa, 60
-
     %a0 = and.i8 %mw_ok, %cas_ok
     %a1 = and.i8 %fs_ok, %lg_ok
     %a2 = and.i8 %st_ok, %pa_ok
     %b0 = and.i8 %a0, %a1
     %all = and.i8 %b0, %a2
     %z = zext.i32 %all
-    %ret = sub.i32 1, %z [wrap]
+    %ret = sub.i32 1, %z
     ret %ret
-}
+.endproc

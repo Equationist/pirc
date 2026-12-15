@@ -45,7 +45,7 @@ fn print_usage() {
 	eprintln('  -enable-globals       Allow V __global variables')
 	eprintln('  -d <sym>, --define=<sym>  Define V compile-time flag')
 	eprintln('  -p <dir>, --path=<dir>    Add module search directory')
-	eprintln('  -g, --debug           Emit PIR file/loc debug locations')
+	eprintln('  -g, --debug           Emit structured PIR debug info (.dbg_*, .loc)')
 	eprintln('  -o, --output <path>   Output file path')
 	eprintln('  -l<lib>               Extra link library')
 	eprintln('  -h, --help            Show this help')

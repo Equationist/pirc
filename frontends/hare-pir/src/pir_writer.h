@@ -34,7 +34,7 @@ void pir_buf_type_sym(struct pir_buf *b, const char *qbe_type_name);
 /* Emit a sanitized PIR local identifier: %<sanitized>. */
 void pir_buf_local(struct pir_buf *b, const char *name);
 
-/* Emit a sanitized PIR block label: .<sanitized>. */
+/* Emit a sanitized PIR block label: L_<sanitized>. */
 void pir_buf_label(struct pir_buf *b, const char *name);
 
 /* Emit a double-quoted PIR string literal with full byte escaping. */

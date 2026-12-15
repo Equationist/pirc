@@ -45,23 +45,27 @@ EOF
 "$BLAISE_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP_DIR/a5b_arm64.pir"
 "$PIRC" --verify-hir "$TMP_DIR/a5b_arm64.pir"
 
-# Check C ABI layout types, byval/retbuf, signext/zeroext, and widened inttoptr
-grep -q 'type @T_reg_a5b_blaise_fixes_TPoint2D = layout(size 16, align 8) { @0: f64, @8: f64 }' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'type @T_reg_a5b_blaise_fixes_TPackedHdr = layout(size 9, align 1) { @0: i8, @1: i64 }' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'extern func @a5b_c_add_points(%sret: retbuf(@T_reg_a5b_blaise_fixes_TPoint2D), %p0: byval(@T_reg_a5b_blaise_fixes_TPoint2D), %p1: byval(@T_reg_a5b_blaise_fixes_TPoint2D)) -> void cc "c"' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'extern func @a5b_c_bump_packed(%sret: retbuf(@T_reg_a5b_blaise_fixes_TPackedHdr), %p0: byval(@T_reg_a5b_blaise_fixes_TPackedHdr)) -> void cc "c"' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'extern func @a5b_c_small_ext(%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i32, %p5: i32) -> i8 cc "c" signext' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'sig @__sig_i8s_i8z_i16s_i16z_i32_i32_r_i8s = (i8 signext, i8 zeroext, i16 signext, i16 zeroext, i32, i32) -> i8 cc "c" signext' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'zext\.i64 ' "$TMP_DIR/a5b_arm64.pir"
-grep -q 'sext\.i64 ' "$TMP_DIR/a5b_arm64.pir"
+# Check C ABI layout types, byval/retbuf, unconditional signext/zeroext, and widened inttoptr
+grep -q '^\.type @T_reg_a5b_blaise_fixes_TPoint2D, layout, size 16, align 8$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^\.type @T_reg_a5b_blaise_fixes_TPackedHdr, layout, size 9, align 1$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^    \.at 0, f64$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^    \.at 8, f64$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^    \.at 0, i8$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^    \.at 1, i64$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^\.proc extern @a5b_c_add_points (%sret: retbuf(@T_reg_a5b_blaise_fixes_TPoint2D), %p0: byval(@T_reg_a5b_blaise_fixes_TPoint2D), %p1: byval(@T_reg_a5b_blaise_fixes_TPoint2D)) : void, cc "c"$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^\.proc extern @a5b_c_bump_packed (%sret: retbuf(@T_reg_a5b_blaise_fixes_TPackedHdr), %p0: byval(@T_reg_a5b_blaise_fixes_TPackedHdr)) : void, cc "c"$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^\.proc extern @a5b_c_small_ext (%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i32 signext, %p5: i32 zeroext) : i8, cc "c", signext$' "$TMP_DIR/a5b_arm64.pir"
+grep -q '^\.sig @__sig_i8s_i8z_i16s_i16z_i32s_i32z_r_i8s (i8 signext, i8 zeroext, i16 signext, i16 zeroext, i32 signext, i32 zeroext) : i8, cc "c", signext$' "$TMP_DIR/a5b_arm64.pir"
+grep -q 'icvt_u\.i64 ' "$TMP_DIR/a5b_arm64.pir"
+grep -q 'icvt_s\.i64 ' "$TMP_DIR/a5b_arm64.pir"
 grep -q 'inttoptr\.ptr ' "$TMP_DIR/a5b_arm64.pir"
 echo "  PASS [arm64 PIR checks + verify-hir]"
 
-# 2. Cross-target powerpc64le-unknown-linux-gnu: i32 signext/zeroext + verify-hir
+# 2. Cross-target powerpc64le-unknown-linux-gnu: target-agnostic i32 signext/zeroext + verify-hir
 "$BLAISE_PIR" --pirc="$PIRC" --target=powerpc64le-unknown-linux-gnu --emit-pir "$SRC" -o "$TMP_DIR/a5b_ppc64le.pir"
 "$PIRC" --verify-hir "$TMP_DIR/a5b_ppc64le.pir"
-grep -q 'extern func @a5b_c_small_ext(%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i32 signext, %p5: i32 zeroext) -> i8 cc "c" signext' "$TMP_DIR/a5b_ppc64le.pir"
-grep -q 'sig @__sig_i8s_i8z_i16s_i16z_i32s_i32z_r_i8s = (i8 signext, i8 zeroext, i16 signext, i16 zeroext, i32 signext, i32 zeroext) -> i8 cc "c" signext' "$TMP_DIR/a5b_ppc64le.pir"
+grep -q '^\.proc extern @a5b_c_small_ext (%p0: i8 signext, %p1: i8 zeroext, %p2: i16 signext, %p3: i16 zeroext, %p4: i32 signext, %p5: i32 zeroext) : i8, cc "c", signext$' "$TMP_DIR/a5b_ppc64le.pir"
+grep -q '^\.sig @__sig_i8s_i8z_i16s_i16z_i32s_i32z_r_i8s (i8 signext, i8 zeroext, i16 signext, i16 zeroext, i32 signext, i32 zeroext) : i8, cc "c", signext$' "$TMP_DIR/a5b_ppc64le.pir"
 echo "  PASS [ppc64le i32 signext/zeroext + verify-hir]"
 
 # 3. Native ARM64 execution (-O0 and -O2) with real C ABI record byval/retbuf helpers

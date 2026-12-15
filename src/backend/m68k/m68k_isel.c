@@ -88,9 +88,6 @@ typedef struct {
     uint32_t  cur_mblk;
     uint32_t  cur_pblk;
 
-    /* Hidden multi-reg return buffer vreg (for i64 returns in %d0:%d1). */
-    MVReg     multi_ret_vreg;
-
     /* O(N) fusion & value-use metadata */
     PirInstId  *val_def_inst;
     uint32_t   *val_def_blk;
@@ -1483,18 +1480,12 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
     PirCallSigInfo csig;
     pir_isel_collect_call_sig(c->mod, inst, &csig);
     bool is_ind                       = csig.is_ind;
-    PirCabiRetInfo cabi_ret           = csig.cabi_ret;
     bool is_variadic                  = csig.is_variadic;
     const PirParamDecl *callee_params = csig.params;
     uint32_t callee_param_count       = csig.param_count;
     PirType ret_ty                    = csig.ret_type;
 
-    bool is_multi_ret = (cabi_ret.kind == PIR_CABI_RET_MULTI_REG);
-    uint32_t first_arg = is_multi_ret ? 2u : 1u;
-    MVReg multi_ret_buf = MVREG_NONE;
-    if (is_multi_ret && inst->operand_count >= 2u) {
-        multi_ret_buf = mat_op(c, &inst->operands[1], loc);
-    }
+    uint32_t first_arg = 1u;
 
     MVReg ind_target = MVREG_NONE;
     if (is_ind) {
@@ -1502,8 +1493,7 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     uint32_t nargs = (inst->operand_count > first_arg) ? (inst->operand_count - first_arg) : 0u;
-    uint32_t eff_fixed = is_multi_ret ? (callee_param_count > 0u ? callee_param_count - 1u : 0u)
-                                      : callee_param_count;
+    uint32_t eff_fixed = callee_param_count;
 
     MVReg    *arg_v    = nargs ? (MVReg *)calloc(nargs, sizeof(MVReg)) : NULL;
     bool     *arg_fp   = nargs ? (bool *)calloc(nargs, sizeof(bool)) : NULL;
@@ -1521,7 +1511,7 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
         arg_w[i]   = m68k_val_width(aop->type);
         no_f32p[i] = false;
 
-        uint32_t pi = is_multi_ret ? (i + 1u) : i;
+        uint32_t pi = i;
         if (callee_params && pi < callee_param_count && callee_params[pi].abi_byval_size > 0u) {
             byval_sz[i] = callee_params[pi].abi_byval_size;
         }
@@ -1608,20 +1598,15 @@ static void isel_call(M68kISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     /* Capture return value(s) */
-    if (is_multi_ret && multi_ret_buf != MVREG_NONE) {
-        /* 64-bit i64 return in %d0:%d1. */
-        uint64_t offs[8];
-        pir_isel_compute_multi_ret_offsets(&cabi_ret, 4u, offs);
-        uint32_t rc = cabi_ret.reg_count;
+    uint32_t rc = pir_inst_result_count(inst);
+    if (rc >= 2u) {
+        /* Multi-value GP return in %d0:%d1 (e.g. 64-bit i64 return). */
         if (rc > 2u) rc = 2u;
-        MVReg rvs[2] = { MVREG_NONE, MVREG_NONE };
         for (uint32_t k = 0u; k < rc; ++k) {
-            rvs[k] = new_gp(c);
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(rvs[k]), mop_preg_use(M68K_D(k))));
-        }
-        for (uint32_t k = 0u; k < rc; ++k) {
-            emit(c, minst_make_3(MI_T2_ST, 4u, loc,
-                mop_vreg_use(rvs[k]), mop_vreg_use(multi_ret_buf), mop_imm((int64_t)offs[k])));
+            PirValueId rvid = pir_inst_result(inst, k);
+            if (rvid == PIR_INVALID_ID) continue;
+            emit(c, minst_make_2(MI_COPY, 4u, loc,
+                mop_vreg_def(c->val_vreg[rvid]), mop_preg_use(M68K_D(k))));
         }
     } else if (inst->results[0] != PIR_INVALID_ID) {
         MVReg dst = c->val_vreg[inst->results[0]];
@@ -1663,6 +1648,12 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
             } else {
                 emit_li(c, dst, pir_isel_eval_imm_u32(op), loc);
             }
+            break;
+        }
+
+        case PIR_OP_COPY: {
+            MVReg src = mat_op(c, &inst->operands[0], loc);
+            emit_copy(c, dst, src, pir_isel_is_fp_type(inst->ty) ? w : 4u, loc);
             break;
         }
 
@@ -2690,17 +2681,13 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
         }
 
         case PIR_OP_RET: {
-            if (c->fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG && c->multi_ret_vreg != MVREG_NONE) {
-                /* Load big-endian i64 return into %d0:%d1. */
-                uint64_t offs[8];
-                pir_isel_compute_multi_ret_offsets(&c->fn->cabi_ret, 4u, offs);
-                uint32_t rc = c->fn->cabi_ret.reg_count;
+            if (inst->operand_count >= 2u) {
+                /* Multi-value GP return in %d0:%d1 (e.g. big-endian i64 return). */
+                uint32_t rc = inst->operand_count;
                 if (rc > 2u) rc = 2u;
                 MVReg rvs[2] = { MVREG_NONE, MVREG_NONE };
                 for (uint32_t k = 0u; k < rc; ++k) {
-                    rvs[k] = new_gp(c);
-                    emit(c, minst_make_3(MI_T2_LD, 4u, loc,
-                        mop_vreg_def(rvs[k]), mop_vreg_use(c->multi_ret_vreg), mop_imm((int64_t)offs[k])));
+                    rvs[k] = mat_op(c, &inst->operands[k], loc);
                 }
                 for (uint32_t k = 0u; k < rc; ++k) {
                     emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(M68K_D(k)), mop_vreg_use(rvs[k])));
@@ -2723,7 +2710,6 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
             break;
         }
 
-        case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             break;
@@ -2740,6 +2726,7 @@ static void isel_inst(M68kISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U:
         case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
         case PIR_OP_SPLAT: case PIR_OP_EXTRACT: case PIR_OP_INSERT: case PIR_OP_SHUFFLE:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA:
         case PIR_OP_MEMCPY: case PIR_OP_MEMMOVE: case PIR_OP_MEMSET:
         case PIR_OP_FIELD_PTR: case PIR_OP_ELEM_PTR:
@@ -2784,7 +2771,6 @@ bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     c.mf             = mf;
     c.diag           = diag;
     c.ok             = true;
-    c.multi_ret_vreg = MVREG_NONE;
 
     PirIselFuncMaps maps;
     pir_isel_init_func_maps(mf, fn, m68k_vreg_spec, true, PIR_ISEL_ALLOCA_BY_INST, 4u, &maps);
@@ -2800,18 +2786,8 @@ bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     /* 3. Lower incoming arguments in entry block (all args on 4-byte aligned stack). */
     c.cur_mblk = c.blk_map[0];
     c.cur_pblk = 0u;
-    bool is_multi_ret = (fn->cabi_ret.kind == PIR_CABI_RET_MULTI_REG);
-    uint32_t first_p = is_multi_ret ? 1u : 0u;
 
-    if (is_multi_ret && fn->param_count >= 1u) {
-        /* Multi-reg return: param 0 is a local 8-byte buffer in our frame! */
-        uint32_t slot = mfunc_add_slot(mf, 8u, 4u, false);
-        MVReg bv = c.val_vreg[fn->params[0].val_id];
-        emit(&c, minst_make_3(MI_FRAME_ADDR, 4u, 0u, mop_vreg_def(bv), mop_slot(slot), mop_imm(0)));
-        c.multi_ret_vreg = bv;
-    }
-
-    uint32_t nparams = (fn->param_count > first_p) ? (fn->param_count - first_p) : 0u;
+    uint32_t nparams = fn->param_count;
     uint8_t  *pw   = nparams ? (uint8_t *)calloc(nparams, sizeof(uint8_t)) : NULL;
     bool     *pfp  = nparams ? (bool *)calloc(nparams, sizeof(bool)) : NULL;
     uint64_t *pbv  = nparams ? (uint64_t *)calloc(nparams, sizeof(uint64_t)) : NULL;
@@ -2819,7 +2795,7 @@ bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     if (nparams && (!pw || !pfp || !pbv || !poff)) abort();
 
     for (uint32_t i = 0u; i < nparams; ++i) {
-        const PirParamDecl *pd = &fn->params[first_p + i];
+        const PirParamDecl *pd = &fn->params[i];
         pw[i]  = m68k_val_width(pd->type);
         pfp[i] = pir_isel_is_fp_type(pd->type);
         pbv[i] = pd->abi_byval_size;
@@ -2830,7 +2806,7 @@ bool pir_m68k_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     mf->va_fixed_stack_bytes = (uint32_t)fixed_stk;
 
     for (uint32_t i = 0u; i < nparams; ++i) {
-        const PirParamDecl *pd = &fn->params[first_p + i];
+        const PirParamDecl *pd = &fn->params[i];
         MVReg pv = c.val_vreg[pd->val_id];
         if (pbv[i] > 0u) {
             /* Inline byval parameter: take address of caller's stack slot via MI_INARG_ADDR. */

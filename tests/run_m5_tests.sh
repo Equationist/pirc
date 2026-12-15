@@ -23,10 +23,10 @@ check_pattern() {
 
 echo "[M5 gate] Running optimizer fixture tests in tests/opt/*.pir..."
 for f in tests/opt/*.pir; do
-    opt_level="$(sed -n 's|^// OPT_LEVEL: ||p' "$f" | head -n 1)"
+    opt_level="$(sed -n 's|^; OPT_LEVEL: ||p' "$f" | head -n 1)"
     if [ -z "$opt_level" ]; then opt_level="-O2"; fi
-    exp_ret="$(sed -n 's|^// EXPECT_RET: ||p' "$f" | head -n 1)"
-    no_crit="$(sed -n 's|^// EXPECT_NO_CRITICAL_EDGES: ||p' "$f" | head -n 1)"
+    exp_ret="$(sed -n 's|^; EXPECT_RET: ||p' "$f" | head -n 1)"
+    no_crit="$(sed -n 's|^; EXPECT_NO_CRITICAL_EDGES: ||p' "$f" | head -n 1)"
 
     lir_out="$TMP_DIR/out.lir"
     if ! "$BIN" --emit-lir "$opt_level" "$f" >"$lir_out" 2>"$TMP_DIR/err.txt"; then
@@ -45,7 +45,7 @@ for f in tests/opt/*.pir; do
 
     ok=1
 
-    sed -n 's|^// EXPECT_LIR_CONTAINS: ||p' "$f" >"$TMP_DIR/contains.txt"
+    sed -n 's|^; EXPECT_LIR_CONTAINS: ||p' "$f" >"$TMP_DIR/contains.txt"
     while IFS= read -r pat; do
         [ -z "$pat" ] && continue
         if ! check_pattern "$lir_out" "$pat"; then
@@ -54,7 +54,7 @@ for f in tests/opt/*.pir; do
         fi
     done <"$TMP_DIR/contains.txt"
 
-    sed -n 's|^// EXPECT_LIR_FORBIDS: ||p' "$f" >"$TMP_DIR/forbids.txt"
+    sed -n 's|^; EXPECT_LIR_FORBIDS: ||p' "$f" >"$TMP_DIR/forbids.txt"
     while IFS= read -r pat; do
         [ -z "$pat" ] && continue
         if check_pattern "$lir_out" "$pat"; then
@@ -63,14 +63,14 @@ for f in tests/opt/*.pir; do
         fi
     done <"$TMP_DIR/forbids.txt"
 
-    sed -n 's|^// EXPECT_HOIST_BEFORE: ||p' "$f" >"$TMP_DIR/hoist.txt"
+    sed -n 's|^; EXPECT_HOIST_BEFORE: ||p' "$f" >"$TMP_DIR/hoist.txt"
     while IFS= read -r spec; do
         [ -z "$spec" ] && continue
         lbl="$(printf '%s' "$spec" | awk '{print $1}')"
         op="$(printf '%s' "$spec" | awk '{print $2}')"
         if ! awk -v lbl="$lbl" -v op="$op" '
             BEGIN { op_line = 0; lbl_line = 0 }
-            $0 ~ ("^" lbl "[:(]") { if (lbl_line == 0) lbl_line = NR }
+            $0 ~ ("^" lbl "([[:space:]]*\\([^)]*\\))?:") { if (lbl_line == 0) lbl_line = NR }
             index($0, op) > 0 { if (op_line == 0) op_line = NR }
             END { exit !(op_line > 0 && lbl_line > 0 && op_line < lbl_line) }
         ' "$lir_out"; then
@@ -79,13 +79,13 @@ for f in tests/opt/*.pir; do
         fi
     done <"$TMP_DIR/hoist.txt"
 
-    sed -n 's|^// EXPECT_IN_LOOP: ||p' "$f" >"$TMP_DIR/inloop.txt"
+    sed -n 's|^; EXPECT_IN_LOOP: ||p' "$f" >"$TMP_DIR/inloop.txt"
     while IFS= read -r op; do
         [ -z "$op" ] && continue
         if ! awk -v op="$op" '
             BEGIN { in_loop = 0; found = 0 }
-            /^\.(loop|body)[:(]/ { in_loop = 1 }
-            /^\.exit[:(]/ || /^\}/ { in_loop = 0 }
+            /^(loop|body)([[:space:]]*\([^)]*\))?:/ { in_loop = 1 }
+            /^exit([[:space:]]*\([^)]*\))?:/ || /^\.endproc/ { in_loop = 0 }
             in_loop && index($0, op) > 0 { found = 1 }
             END { exit !found }
         ' "$lir_out"; then
@@ -96,6 +96,14 @@ for f in tests/opt/*.pir; do
 
     if [ "$no_crit" = "true" ]; then
         if ! awk '
+            function add_edge(a, b) {
+                if (a == "" || b == "") return;
+                ne++;
+                edge_from[ne] = a;
+                edge_to[ne] = b;
+                succs[a]++;
+                preds[b]++;
+            }
             function check_fn() {
                 for (e in edge_from) {
                     a = edge_from[e]; b = edge_to[e];
@@ -107,23 +115,59 @@ for f in tests/opt/*.pir; do
                 delete succs; delete preds; delete edge_from; delete edge_to; ne = 0;
             }
             BEGIN { cur = ""; ne = 0; bad = 0 }
-            /^\}/ { check_fn(); cur = ""; next }
-            /^\.[A-Za-z0-9_]+[:(]/ {
-                sub(/[:(].*/, "", $0);
-                cur = $0;
+            /^\.endproc/ { check_fn(); cur = ""; next }
+            /^[A-Za-z_][A-Za-z0-9_]*([[:space:]]*\([^)]*\))?:/ {
+                lbl = $0;
+                sub(/[[:space:]]*(\([^)]*\))?:.*/, "", lbl);
+                cur = lbl;
                 next;
             }
-            cur != "" && ($1 == "jmp" || $1 == "br" || $1 == "switch") {
-                line = $0;
-                while (match(line, /\.[A-Za-z0-9_]+/)) {
-                    tgt = substr(line, RSTART, RLENGTH);
-                    ne++;
-                    edge_from[ne] = cur;
-                    edge_to[ne] = tgt;
-                    succs[cur]++;
-                    preds[tgt]++;
-                    line = substr(line, RSTART + RLENGTH);
+            cur != "" && $1 == "jmp" {
+                rest = $0;
+                sub(/^[[:space:]]*jmp[[:space:]]+/, "", rest);
+                if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                    add_edge(cur, substr(rest, RSTART, RLENGTH));
                 }
+                next;
+            }
+            cur != "" && $1 == "br" {
+                rest = $0;
+                sub(/^[[:space:]]*br[[:space:]]+[^,]+,[[:space:]]*/, "", rest);
+                if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                    t1 = substr(rest, RSTART, RLENGTH);
+                    add_edge(cur, t1);
+                    rest = substr(rest, RSTART + RLENGTH);
+                    sub(/^[[:space:]]*\([^)]*\)/, "", rest);
+                    sub(/^[[:space:]]*,[[:space:]]*/, "", rest);
+                    if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                        add_edge(cur, substr(rest, RSTART, RLENGTH));
+                    }
+                }
+                next;
+            }
+            cur != "" && $1 ~ /^switch\.i/ {
+                rest = $0;
+                sub(/^[[:space:]]*switch\.[^[:space:]]+[[:space:]]+[^,]+,[[:space:]]*/, "", rest);
+                if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                    add_edge(cur, substr(rest, RSTART, RLENGTH));
+                }
+                next;
+            }
+            cur != "" && $1 == ".case" {
+                rest = $0;
+                sub(/^[[:space:]]*\.case[[:space:]]+[^,]+,[[:space:]]*/, "", rest);
+                if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                    add_edge(cur, substr(rest, RSTART, RLENGTH));
+                }
+                next;
+            }
+            cur != "" && ($1 == ".range_s" || $1 == ".range_u") {
+                rest = $0;
+                sub(/^[[:space:]]*\.range_[su][[:space:]]+[^,]+,[[:space:]]*[^,]+,[[:space:]]*/, "", rest);
+                if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                    add_edge(cur, substr(rest, RSTART, RLENGTH));
+                }
+                next;
             }
             END { exit bad }
         ' "$lir_out"; then

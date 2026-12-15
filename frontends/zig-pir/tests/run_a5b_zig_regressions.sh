@@ -15,15 +15,18 @@ TMP="$ROOT/frontends/zig-pir/build/test_out_a5b"
 mkdir -p "$TMP"
 
 echo "[zig-pir A5b] 1. Emit PIR & verify HIR (aarch64-apple-darwin)..."
-"$ZIG_PIR" --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP/a5b_arm64.pir"
+"$ZIG_PIR" --pirc="$PIRC" --target=aarch64-apple-darwin --emit-pir "$SRC" -o "$TMP/a5b_arm64.pir"
 "$PIRC" --verify-hir "$TMP/a5b_arm64.pir"
 
-echo "[zig-pir A5b] 2. Check layout(...) for under-aligned struct, deduplicated externs, and f16..."
-grep -q 'layout(size 9, align 1) { @0: i8, @1: i64 }' "$TMP/a5b_arm64.pir"
-grep -q 'layout(size 10, align 2) { @0: i16, @2: i64 }' "$TMP/a5b_arm64.pir"
-test "$(grep -c '^extern func @a5b_dup_ext_fn(' "$TMP/a5b_arm64.pir")" -eq 1
-test "$(grep -c '^extern @a5b_dup_ext_var = ' "$TMP/a5b_arm64.pir")" -eq 1
-if grep -q '^extern func @a5b_defined_in_mod(' "$TMP/a5b_arm64.pir"; then
+echo "[zig-pir A5b] 2. Check .type layout for under-aligned struct, deduplicated externs, unconditional i32 ext, and f16..."
+grep -A3 '^\.type @T_[0-9]*, layout, size 9, align 1$' "$TMP/a5b_arm64.pir" | grep -q '^\s*\.at 0, i8$'
+grep -A3 '^\.type @T_[0-9]*, layout, size 9, align 1$' "$TMP/a5b_arm64.pir" | grep -q '^\s*\.at 1, i64$'
+grep -A3 '^\.type @T_[0-9]*, layout, size 10, align 2$' "$TMP/a5b_arm64.pir" | grep -q '^\s*\.at 0, i16$'
+grep -A3 '^\.type @T_[0-9]*, layout, size 10, align 2$' "$TMP/a5b_arm64.pir" | grep -q '^\s*\.at 2, i64$'
+grep -q '^\.proc export @a5b_c_abi_i32 (%p0: i32 signext, %p1: i32 zeroext) : i32, cc "c", signext' "$TMP/a5b_arm64.pir"
+test "$(grep -c '^\.proc extern @a5b_dup_ext_fn (' "$TMP/a5b_arm64.pir")" -eq 1
+test "$(grep -c '^\.data extern @a5b_dup_ext_var,' "$TMP/a5b_arm64.pir")" -eq 1
+if grep -q '^\.proc extern @a5b_defined_in_mod (' "$TMP/a5b_arm64.pir"; then
     echo "FAIL: extern emitted for already-defined symbol a5b_defined_in_mod"
     exit 1
 fi
@@ -60,13 +63,13 @@ fi
 
 echo "[zig-pir A5b] 6. Cross-target i32 signext/zeroext check (powerpc64le, s390x, sparc64)..."
 for tgt in powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-linux-gnu; do
-    "$ZIG_PIR" --target="$tgt" --emit-pir "$SRC" -o "$TMP/a5b_${tgt}.pir"
+    "$ZIG_PIR" --pirc="$PIRC" --target="$tgt" --emit-pir "$SRC" -o "$TMP/a5b_${tgt}.pir"
     "$PIRC" --verify-hir "$TMP/a5b_${tgt}.pir"
-    grep -q 'export func @a5b_c_abi_i32(%p0: i32 signext, %p1: i32 zeroext) -> i32 cc "c" signext' "$TMP/a5b_${tgt}.pir"
+    grep -q '^\.proc export @a5b_c_abi_i32 (%p0: i32 signext, %p1: i32 zeroext) : i32, cc "c", signext' "$TMP/a5b_${tgt}.pir"
 done
 
 echo "[zig-pir A5b] 7. Cross-target 16-bit C variadic promotion (msp430-unknown-none)..."
-"$ZIG_PIR" --target=msp430-unknown-none --emit-pir "$VA16_SRC" -o "$TMP/va16_msp430.pir"
+"$ZIG_PIR" --pirc="$PIRC" --target=msp430-unknown-none --emit-pir "$VA16_SRC" -o "$TMP/va16_msp430.pir"
 "$PIRC" --verify-hir "$TMP/va16_msp430.pir"
 grep -q 'sext\.i16 ' "$TMP/va16_msp430.pir"
 grep -q 'zext\.i16 ' "$TMP/va16_msp430.pir"

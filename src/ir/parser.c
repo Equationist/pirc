@@ -46,6 +46,8 @@ typedef struct {
 typedef struct {
     PirLexer   lex;
     PirToken   cur;
+    PirToken   peek;
+    bool       has_peek;
     PirModule *mod;
     PirDiag   *diag;
     bool      *agg_defined;     /* Dynamically sized bitmap of defined named aggregates */
@@ -90,7 +92,20 @@ static void mark_agg_defined(Parser *p, PirTypeId id) {
 }
 
 static void advance_tok(Parser *p) {
-    p->cur = pir_lexer_next(&p->lex);
+    if (p->has_peek) {
+        p->cur = p->peek;
+        p->has_peek = false;
+    } else {
+        p->cur = pir_lexer_next(&p->lex);
+    }
+}
+
+static const PirToken *peek_tok(Parser *p) {
+    if (!p->has_peek) {
+        p->peek = pir_lexer_next(&p->lex);
+        p->has_peek = true;
+    }
+    return &p->peek;
 }
 
 static void skip_newlines(Parser *p) {
@@ -120,6 +135,17 @@ static bool is_ident(const Parser *p, const char *s) {
     return p->cur.kind == TOK_IDENT && p->cur.text && strcmp(p->cur.text, s) == 0;
 }
 
+static bool is_directive(const Parser *p, const char *s) {
+    return p->cur.kind == TOK_DOT_IDENT && !p->cur.attached &&
+           p->cur.text && strcmp(p->cur.text, s) == 0;
+}
+
+static bool is_block_label_start(Parser *p) {
+    if (p->cur.kind != TOK_IDENT) return false;
+    const PirToken *nxt = peek_tok(p);
+    return nxt->kind == TOK_COLON || nxt->kind == TOK_LPAREN;
+}
+
 static PirDbgId intern_dbg_id(Parser *p, const char *name, uint32_t line) {
     uint32_t id = 0u;
     if (pir_symmap_get(&p->dbg_map, name, &id)) {
@@ -143,15 +169,6 @@ static bool parse_dbg_ref(Parser *p, PirDbgId *out) {
     }
     *out = intern_dbg_id(p, p->cur.text, p->cur.line);
     advance_tok(p);
-    return true;
-}
-
-static bool parse_opt_dbg_attach(Parser *p, PirDbgId *out) {
-    *out = PIR_INVALID_ID;
-    if (p->cur.kind == TOK_META && p->cur.text && strcmp(p->cur.text, "dbg") == 0) {
-        advance_tok(p);
-        return parse_dbg_ref(p, out);
-    }
     return true;
 }
 
@@ -264,16 +281,16 @@ static PirTypeId intern_anon_array(Parser *p, uint64_t len, PirType elem, uint32
 
 static bool parse_opt_ptr_addrspace(Parser *p, PirType *ty) {
     if (ty->kind == PIR_TYPE_SCALAR && ty->u.scalar == PIR_SCALAR_PTR &&
-        p->cur.kind == TOK_LT && p->cur.attached) {
+        p->cur.kind == TOK_LPAREN && p->cur.attached) {
         advance_tok(p);
         if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
             p->cur.int_lo > 65535u) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected address space 0..65535 in ptr<N>");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected address space 0..65535 in ptr(N)");
             return false;
         }
         ty->addrspace = (uint16_t)p->cur.int_lo;
         advance_tok(p);
-        if (!expect_tok(p, TOK_GT, "'>'")) return false;
+        if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
     }
     return true;
 }
@@ -286,6 +303,24 @@ static bool parse_type(Parser *p, PirType *out) {
     p->type_depth++;
     bool ok = false;
     if (p->cur.kind == TOK_IDENT) {
+        if (strcmp(p->cur.text, "array") == 0) {
+            uint32_t line = p->cur.line;
+            advance_tok(p);
+            if (!expect_tok(p, TOK_LPAREN, "'('")) goto done;
+            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected array length integer");
+                goto done;
+            }
+            uint64_t alen = p->cur.int_lo;
+            advance_tok(p);
+            if (!expect_tok(p, TOK_COMMA, "','")) goto done;
+            PirType elem;
+            if (!parse_type(p, &elem)) goto done;
+            if (!expect_tok(p, TOK_RPAREN, "')'")) goto done;
+            *out = pir_type_agg(intern_anon_array(p, alen, elem, line));
+            ok = true;
+            goto done;
+        }
         if (parse_builtin_type_name(p->cur.text, out)) {
             advance_tok(p);
             ok = parse_opt_ptr_addrspace(p, out);
@@ -301,31 +336,6 @@ static bool parse_type(Parser *p, PirType *out) {
         ok = true;
         goto done;
     }
-    if (p->cur.kind == TOK_LBRACKET) {
-        uint32_t line = p->cur.line;
-        advance_tok(p);
-        if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected array length integer");
-            goto done;
-        }
-        uint64_t alen = p->cur.int_lo;
-        advance_tok(p);
-        if (!is_ident(p, "x")) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'x' in array type");
-            goto done;
-        }
-        advance_tok(p);
-        PirType elem;
-        if (!parse_type(p, &elem)) {
-            goto done;
-        }
-        if (!expect_tok(p, TOK_RBRACKET, "']'")) {
-            goto done;
-        }
-        *out = pir_type_agg(intern_anon_array(p, alen, elem, line));
-        ok = true;
-        goto done;
-    }
     pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected type");
 done:
     p->type_depth--;
@@ -335,6 +345,7 @@ done:
 static bool parse_opcode_name(const char *s, PirOpcode *out) {
     static const struct { const char *name; PirOpcode op; } tbl[] = {
         { "const",           PIR_OP_CONST           },
+        { "copy",            PIR_OP_COPY            },
         { "addr",            PIR_OP_ADDR            },
         { "add",             PIR_OP_ADD             },
         { "sub",             PIR_OP_SUB             },
@@ -389,6 +400,7 @@ static bool parse_opcode_name(const char *s, PirOpcode *out) {
         { "fma",             PIR_OP_FMA             },
         { "floor",           PIR_OP_FLOOR           },
         { "ceil",            PIR_OP_CEIL            },
+        { "ftrunc",          PIR_OP_FTRUNC          },
         { "round",           PIR_OP_ROUND           },
         { "cmp_eq",          PIR_OP_CMP_EQ          },
         { "cmp_ne",          PIR_OP_CMP_NE          },
@@ -416,6 +428,8 @@ static bool parse_opcode_name(const char *s, PirOpcode *out) {
         { "zext",            PIR_OP_ZEXT            },
         { "sext",            PIR_OP_SEXT            },
         { "trunc",           PIR_OP_TRUNC           },
+        { "icvt_s",          PIR_OP_ICVT_S          },
+        { "icvt_u",          PIR_OP_ICVT_U          },
         { "fptosi",          PIR_OP_FPTOSI          },
         { "fptoui",          PIR_OP_FPTOUI          },
         { "sitofp",          PIR_OP_SITOFP          },
@@ -455,9 +469,6 @@ static bool parse_opcode_name(const char *s, PirOpcode *out) {
         { "call",            PIR_OP_CALL            },
         { "call_indirect",   PIR_OP_CALL_INDIRECT   },
         { "trap_if",         PIR_OP_TRAP_IF         },
-        { "assume",          PIR_OP_ASSUME          },
-        { "dbg_declare",     PIR_OP_DBG_DECLARE     },
-        { "dbg_value",       PIR_OP_DBG_VALUE       },
         { "jmp",             PIR_OP_JMP             },
         { "br",              PIR_OP_BR              },
         { "switch",          PIR_OP_SWITCH          },
@@ -512,12 +523,9 @@ static bool parse_sem_flag(const char *s, uint32_t *out) {
         { "unsafe",   PIR_FLAG_UNSAFE   },
         { "unsafe_s", PIR_FLAG_UNSAFE_S },
         { "unsafe_u", PIR_FLAG_UNSAFE_U },
-        { "mask",     PIR_FLAG_MASK     },
         { "fast",     PIR_FLAG_FAST     },
-        { "sat",      PIR_FLAG_SAT      },
         { "inbounds", PIR_FLAG_INBOUNDS },
         { "volatile", PIR_FLAG_VOLATILE },
-        { "weak",     PIR_FLAG_WEAK     },
         { "nounwind", PIR_FLAG_NOUNWIND },
         { "nonzero",  PIR_FLAG_NONZERO  }
     };
@@ -692,7 +700,7 @@ static bool parse_float_bits_after_scalar(Parser *p, PirScalarType sc,
 static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                           PirInstId inst_idx, int which_target, uint32_t op_idx,
                           bool allow_invoke_kw, bool allow_type_tag,
-                          PirOperand *out) {
+                          bool allow_call_attrs, PirOperand *out) {
     memset(out, 0, sizeof(*out));
     out->type = pir_type_scalar(PIR_SCALAR_VOID);
 
@@ -766,7 +774,7 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
     } else if (is_ident(p, "undef")) {
         out->kind = PIR_OPER_UNDEF;
         advance_tok(p);
-        if (p->cur.kind == TOK_LABEL && p->cur.attached) {
+        if (p->cur.kind == TOK_DOT_IDENT && p->cur.attached) {
             if (!parse_builtin_type_name(p->cur.text, &out->type)) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "invalid undef type '.%s'", p->cur.text);
                 return false;
@@ -805,12 +813,19 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         out->has_explicit_type = true;
         if (is_ident(p, "byval")) {
+            if (!allow_call_attrs) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "'byval' is only valid on call operands");
+                return false;
+            }
             advance_tok(p);
             if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
             out->call_abi = PIR_PARAM_BYVAL;
             if (!parse_type(p, &out->call_abi_type)) return false;
             if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
             out->type = pir_type_scalar(PIR_SCALAR_PTR);
+        } else if (is_ident(p, "retbuf")) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "'retbuf' is not valid on operands");
+            return false;
         } else {
             if (!parse_type(p, &out->type)) return false;
             if (out->kind == PIR_OPER_IMM_FLOAT) {
@@ -822,10 +837,28 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                                                               out->u.imm_float.has_f32_bits, out->type);
             }
         }
+        if (p->cur.kind == TOK_COLON) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate explicit type annotation");
+            return false;
+        }
     }
-    if (allow_type_tag) {
+    if (allow_call_attrs) {
         while (p->cur.kind == TOK_IDENT) {
-            if (strcmp(p->cur.text, "byval_size") == 0) {
+            if (strcmp(p->cur.text, "signext") == 0) {
+                if ((out->call_attrs & PIR_PATTR_SIGNEXT) != 0u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'signext' attribute");
+                    return false;
+                }
+                out->call_attrs |= PIR_PATTR_SIGNEXT;
+                advance_tok(p);
+            } else if (strcmp(p->cur.text, "zeroext") == 0) {
+                if ((out->call_attrs & PIR_PATTR_ZEROEXT) != 0u) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'zeroext' attribute");
+                    return false;
+                }
+                out->call_attrs |= PIR_PATTR_ZEROEXT;
+                advance_tok(p);
+            } else if (strcmp(p->cur.text, "byval_size") == 0) {
                 if (out->call_byval_size != 0u) {
                     pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'byval_size' attribute");
                     return false;
@@ -879,7 +912,7 @@ static bool parse_branch_target(Parser *p, PirFuncId func_idx, PirBlockId blk_id
                                 bool allow_invoke_kw, PirBranchTarget *out) {
     memset(out, 0, sizeof(*out));
     out->target = PIR_INVALID_ID;
-    if (p->cur.kind != TOK_LABEL) {
+    if (p->cur.kind != TOK_IDENT) {
         pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected block label");
         return false;
     }
@@ -893,7 +926,7 @@ static bool parse_branch_target(Parser *p, PirFuncId func_idx, PirBlockId blk_id
             do {
                 PirOperand arg;
                 if (!parse_operand(p, func_idx, blk_idx, inst_idx, which_target,
-                                   args.len, allow_invoke_kw, false, &arg)) {
+                                   args.len, allow_invoke_kw, false, false, &arg)) {
                     PIR_VEC_FREE(&args);
                     return false;
                 }
@@ -954,6 +987,7 @@ static PirType infer_result0_type(PirOpcode op, PirType ty) {
         case PIR_OP_CALL_INDIRECT:
             return pir_type_scalar(PIR_SCALAR_VOID); /* Filled in module post-pass */
         case PIR_OP_CONST:
+        case PIR_OP_COPY:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
@@ -975,6 +1009,7 @@ static PirType infer_result0_type(PirOpcode op, PirType ty) {
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_SELECT:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
         case PIR_OP_PTRTOINT:
@@ -990,7 +1025,7 @@ static PirType infer_result0_type(PirOpcode op, PirType ty) {
         case PIR_OP_JMP: case PIR_OP_BR: case PIR_OP_SWITCH:
         case PIR_OP_INVOKE: case PIR_OP_INVOKE_INDIRECT: case PIR_OP_RESUME:
         case PIR_OP_RET: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
-        case PIR_OP_TRAP_IF: case PIR_OP_ASSUME:
+        case PIR_OP_TRAP_IF:
         case PIR_OP_DBG_DECLARE: case PIR_OP_DBG_VALUE:
         case PIR_OP_TRAP: case PIR_OP_UNREACHABLE:
             return pir_type_scalar(PIR_SCALAR_VOID);
@@ -1101,13 +1136,125 @@ static bool parse_call_args(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         do {
             PirOperand arg;
             if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, ops->len,
-                               false, true, &arg)) {
+                               false, true, true, &arg)) {
                 return false;
             }
             PIR_VEC_PUSH(ops, arg);
         } while (match_tok(p, TOK_COMMA));
     }
     return expect_tok(p, TOK_RPAREN, "')'");
+}
+
+static bool parse_dbg_stmt(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
+                           uint32_t current_loc_idx, PirOpcode op) {
+    PirFunction *fn = &p->mod->funcs.data[func_idx];
+    uint32_t line = p->cur.line;
+    advance_tok(p); /* consume .dbg_declare or .dbg_value */
+
+    PirInst inst;
+    memset(&inst, 0, sizeof(inst));
+    inst.op                = op;
+    inst.ty                = pir_type_scalar(PIR_SCALAR_VOID);
+    inst.aux_type          = pir_type_scalar(PIR_SCALAR_VOID);
+    inst.results[0]        = PIR_INVALID_ID;
+    inst.results[1]        = PIR_INVALID_ID;
+    inst.sig_id            = PIR_INVALID_ID;
+    inst.targets[0].target = PIR_INVALID_ID;
+    inst.targets[1].target = PIR_INVALID_ID;
+    inst.dbg_var           = PIR_INVALID_ID;
+    inst.loc_idx           = current_loc_idx;
+    inst.src_line          = line;
+
+    PirInstId inst_idx = fn->insts.len;
+    if (!parse_dbg_ref(p, &inst.dbg_var)) return false;
+    if (!expect_tok(p, TOK_COMMA, "','")) return false;
+
+    PirOperand val;
+    if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false,
+                       op == PIR_OP_DBG_VALUE, false, &val)) {
+        return false;
+    }
+    if (op == PIR_OP_DBG_DECLARE) {
+        assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_PTR));
+    } else if (val.kind == PIR_OPER_IMM_INT || val.kind == PIR_OPER_UNDEF) {
+        if (val.type.kind == PIR_TYPE_SCALAR && val.type.u.scalar == PIR_SCALAR_VOID) {
+            assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_I64));
+        }
+    } else if (val.kind == PIR_OPER_IMM_FLOAT) {
+        if (val.type.kind == PIR_TYPE_SCALAR && val.type.u.scalar == PIR_SCALAR_VOID) {
+            assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_F64));
+        }
+    }
+
+    PIR_VEC(PirDbgExprOp) exprs = { NULL, 0u, 0u };
+    while (match_tok(p, TOK_COMMA)) {
+        PirDbgExprOp eo;
+        memset(&eo, 0, sizeof(eo));
+        if (is_ident(p, "deref")) {
+            eo.kind = PIR_DBG_EXPR_DEREF;
+            advance_tok(p);
+        } else if (is_ident(p, "plus_const")) {
+            eo.kind = PIR_DBG_EXPR_PLUS_CONST;
+            advance_tok(p);
+            if (p->cur.kind != TOK_INT || p->cur.int_hi != 0u) {
+                PIR_VEC_FREE(&exprs);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected integer offset after plus_const");
+                return false;
+            }
+            uint64_t mag = p->cur.int_lo;
+            if (p->cur.int_neg ? (mag > (uint64_t)INT64_MAX + 1u) : (mag > (uint64_t)INT64_MAX)) {
+                PIR_VEC_FREE(&exprs);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "plus_const offset out of signed 64-bit range");
+                return false;
+            }
+            eo.imm = p->cur.int_neg ? (int64_t)(UINT64_C(0) - mag) : (int64_t)mag;
+            advance_tok(p);
+        } else if (is_ident(p, "piece")) {
+            eo.kind = PIR_DBG_EXPR_PIECE;
+            advance_tok(p);
+            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
+                PIR_VEC_FREE(&exprs);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected unsigned byte offset in piece");
+                return false;
+            }
+            eo.imm = (int64_t)p->cur.int_lo;
+            advance_tok(p);
+            if (!expect_tok(p, TOK_COMMA, "','")) { PIR_VEC_FREE(&exprs); return false; }
+            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u || p->cur.int_lo > UINT32_MAX) {
+                PIR_VEC_FREE(&exprs);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected bit width in piece");
+                return false;
+            }
+            eo.bits = (uint32_t)p->cur.int_lo;
+            advance_tok(p);
+        } else {
+            PIR_VEC_FREE(&exprs);
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "expected debug expression op (deref, plus_const, piece)");
+            return false;
+        }
+        PIR_VEC_PUSH(&exprs, eo);
+    }
+
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        PIR_VEC_FREE(&exprs);
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "unexpected trailing token on debug binding");
+        return false;
+    }
+
+    inst.operand_count = 1u;
+    inst.operands = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirOperand, 1u);
+    inst.operands[0] = val;
+    if (exprs.len > 0u) {
+        inst.dbg_expr_count = exprs.len;
+        inst.dbg_expr = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgExprOp, exprs.len);
+        memcpy(inst.dbg_expr, exprs.data, exprs.len * sizeof(PirDbgExprOp));
+    }
+    PIR_VEC_FREE(&exprs);
+
+    PIR_VEC_PUSH(&fn->insts, inst);
+    PIR_VEC_PUSH(&fn->blocks.data[blk_idx].insts, inst_idx);
+    return true;
 }
 
 static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
@@ -1165,7 +1312,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
 
     /* Handle attached suffixes: `.op` for atomic_rmw, `.ptr` for alloca.ptr, `.type` otherwise. */
     if (op == PIR_OP_ATOMIC_RMW) {
-        if (p->cur.kind != TOK_LABEL || !p->cur.attached ||
+        if (p->cur.kind != TOK_DOT_IDENT || !p->cur.attached ||
             !parse_rmw_op(p->cur.text, &inst.rmw_op)) {
             pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected atomic_rmw sub-op (.add/.sub/.and/.or/.xor/.xchg)");
             PIR_VEC_FREE(&res_names);
@@ -1174,12 +1321,12 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         advance_tok(p);
     }
     bool had_type_suffix = false;
-    if (op == PIR_OP_ALLOCA && p->cur.kind == TOK_LABEL && p->cur.attached &&
+    if (op == PIR_OP_ALLOCA && p->cur.kind == TOK_DOT_IDENT && p->cur.attached &&
         strcmp(p->cur.text, "ptr") == 0) {
         inst.op = PIR_OP_ALLOCA_PTR;
         inst.ty = pir_type_scalar(PIR_SCALAR_PTR);
         advance_tok(p);
-    } else if (p->cur.kind == TOK_LABEL && p->cur.attached) {
+    } else if (p->cur.kind == TOK_DOT_IDENT && p->cur.attached) {
         if (!parse_builtin_type_name(p->cur.text, &inst.ty)) {
             pir_diag_error(p->diag, p->cur.line, p->cur.col, "invalid opcode type suffix '.%s'", p->cur.text);
             PIR_VEC_FREE(&res_names);
@@ -1190,10 +1337,6 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         if (!parse_opt_ptr_addrspace(p, &inst.ty)) {
             PIR_VEC_FREE(&res_names);
             return false;
-        }
-        /* Disambiguate `trunc.<F>` (IEEE-754 round-toward-zero) from `trunc.<I>` (int narrowing). */
-        if (inst.op == PIR_OP_TRUNC && pir_type_is_float(inst.ty)) {
-            inst.op = PIR_OP_FTRUNC;
         }
     }
     if (had_type_suffix) {
@@ -1223,6 +1366,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                 forbids_suffix = true;
                 break;
             case PIR_OP_CONST:
+            case PIR_OP_COPY:
             case PIR_OP_ADD:
             case PIR_OP_SUB:
             case PIR_OP_MUL:
@@ -1303,6 +1447,8 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             case PIR_OP_TRUNC:
             case PIR_OP_SEXT:
             case PIR_OP_ZEXT:
+            case PIR_OP_ICVT_S:
+            case PIR_OP_ICVT_U:
             case PIR_OP_FPTRUNC:
             case PIR_OP_FPEXT:
             case PIR_OP_SITOFP:
@@ -1336,7 +1482,6 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             case PIR_OP_TAILCALL:
             case PIR_OP_TAILCALL_INDIRECT:
             case PIR_OP_TRAP_IF:
-            case PIR_OP_ASSUME:
             case PIR_OP_DBG_DECLARE:
             case PIR_OP_DBG_VALUE:
                 forbids_suffix = true;
@@ -1375,7 +1520,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_ALLOCA_DYN: {
             inst.ty = pir_type_scalar(PIR_SCALAR_PTR);
             PirOperand sz;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &sz)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &sz)) goto fail;
             assign_literal_type(&sz, pir_type_scalar(PIR_SCALAR_I64));
             PIR_VEC_PUSH(&ops, sz);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1388,7 +1533,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_STACKRESTORE: {
             inst.ty = pir_type_scalar(PIR_SCALAR_PTR);
             PirOperand sp;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &sp)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &sp)) goto fail;
             assign_literal_type(&sp, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, sp);
             break;
@@ -1398,7 +1543,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             if (!parse_type(p, &inst.aux_type)) goto fail;
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             PirOperand base;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &base)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &base)) goto fail;
             assign_literal_type(&base, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, base);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1415,18 +1560,18 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             if (!parse_type(p, &inst.aux_type)) goto fail;
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             PirOperand base, idx;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &base)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &base)) goto fail;
             assign_literal_type(&base, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, base);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &idx)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &idx)) goto fail;
             assign_literal_type(&idx, pir_type_scalar(PIR_SCALAR_I64));
             PIR_VEC_PUSH(&ops, idx);
             break;
         }
         case PIR_OP_LOAD: {
             PirOperand ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1436,11 +1581,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_STORE: {
             PirOperand val, ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &val)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &val)) goto fail;
             assign_literal_type(&val, inst.ty);
             PIR_VEC_PUSH(&ops, val);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1452,17 +1597,17 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_MEMMOVE:
         case PIR_OP_MEMSET: {
             PirOperand a0, a1, a2;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &a0)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &a0)) goto fail;
             assign_literal_type(&a0, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, a0);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &a1)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &a1)) goto fail;
             assign_literal_type(&a1, inst.op == PIR_OP_MEMSET
                                      ? pir_type_scalar(PIR_SCALAR_I8)
                                      : pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, a1);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 2u, false, false, &a2)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 2u, false, false, false, &a2)) goto fail;
             assign_literal_type(&a2, pir_type_scalar(PIR_SCALAR_I64));
             PIR_VEC_PUSH(&ops, a2);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1472,7 +1617,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_ATOMIC_LOAD: {
             PirOperand ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
@@ -1486,11 +1631,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_ATOMIC_STORE: {
             PirOperand val, ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &val)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &val)) goto fail;
             assign_literal_type(&val, inst.ty);
             PIR_VEC_PUSH(&ops, val);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
@@ -1504,11 +1649,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_ATOMIC_RMW: {
             PirOperand ptr, val;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &val)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &val)) goto fail;
             assign_literal_type(&val, inst.ty);
             PIR_VEC_PUSH(&ops, val);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
@@ -1522,15 +1667,15 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_ATOMIC_CMPXCHG: {
             PirOperand ptr, exp_v, new_v;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &ptr)) goto fail;
             assign_literal_type(&ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ptr);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &exp_v)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &exp_v)) goto fail;
             assign_literal_type(&exp_v, inst.ty);
             PIR_VEC_PUSH(&ops, exp_v);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 2u, false, false, &new_v)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 2u, false, false, false, &new_v)) goto fail;
             assign_literal_type(&new_v, inst.ty);
             PIR_VEC_PUSH(&ops, new_v);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
@@ -1546,7 +1691,6 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             }
             advance_tok(p);
             if (!expect_tok(p, TOK_RBRACKET, "']'")) goto fail;
-            if (!parse_flags_brackets(p, &inst.flags)) goto fail;
             break;
         }
         case PIR_OP_FENCE: {
@@ -1563,18 +1707,18 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             if (!parse_type(p, &inst.aux_type)) goto fail;
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             PirOperand dst, ap;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &dst)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &dst)) goto fail;
             assign_literal_type(&dst, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, dst);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &ap)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &ap)) goto fail;
             assign_literal_type(&ap, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, ap);
             break;
         }
         case PIR_OP_EXTRACT: {
             PirOperand vec;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &vec)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &vec)) goto fail;
             assign_literal_type(&vec, inst.ty);
             PIR_VEC_PUSH(&ops, vec);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1588,11 +1732,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_INSERT: {
             PirOperand vec, sc;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &vec)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &vec)) goto fail;
             assign_literal_type(&vec, inst.ty);
             PIR_VEC_PUSH(&ops, vec);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &sc)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &sc)) goto fail;
             if (inst.ty.kind == PIR_TYPE_VECTOR) {
                 assign_literal_type(&sc, pir_type_scalar(pir_vec_elem_scalar(inst.ty.u.vec)));
             }
@@ -1608,11 +1752,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_SHUFFLE: {
             PirOperand v1, v2;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &v1)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &v1)) goto fail;
             assign_literal_type(&v1, inst.ty);
             PIR_VEC_PUSH(&ops, v1);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, &v2)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 1u, false, false, false, &v2)) goto fail;
             assign_literal_type(&v2, inst.ty);
             PIR_VEC_PUSH(&ops, v2);
             if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
@@ -1644,7 +1788,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected callee @symbol");
                 goto fail;
             }
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &callee)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &callee)) goto fail;
             PIR_VEC_PUSH(&ops, callee);
             if (match_tok(p, TOK_COLON)) {
                 if (p->cur.kind != TOK_GLOBAL) {
@@ -1670,97 +1814,30 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             advance_tok(p);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             PirOperand fn_ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &fn_ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &fn_ptr)) goto fail;
             assign_literal_type(&fn_ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, fn_ptr);
             if (!parse_call_args(p, func_idx, blk_idx, inst_idx, &ops)) goto fail;
             if (!parse_flags_brackets(p, &inst.flags)) goto fail;
             break;
         }
-        case PIR_OP_TRAP_IF:
-        case PIR_OP_ASSUME: {
+        case PIR_OP_TRAP_IF: {
             PirOperand cond;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &cond)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &cond)) goto fail;
             assign_literal_type(&cond, pir_type_scalar(PIR_SCALAR_I8));
             PIR_VEC_PUSH(&ops, cond);
             break;
         }
         case PIR_OP_DBG_DECLARE:
-        case PIR_OP_DBG_VALUE: {
-            if (!parse_dbg_ref(p, &inst.dbg_var)) goto fail;
-            if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            PirOperand val;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &val)) goto fail;
-            if (inst.op == PIR_OP_DBG_DECLARE) {
-                assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_PTR));
-            } else if (val.kind == PIR_OPER_IMM_INT || val.kind == PIR_OPER_UNDEF) {
-                if (val.type.kind == PIR_TYPE_SCALAR && val.type.u.scalar == PIR_SCALAR_VOID) {
-                    assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_I64));
-                }
-            } else if (val.kind == PIR_OPER_IMM_FLOAT) {
-                if (val.type.kind == PIR_TYPE_SCALAR && val.type.u.scalar == PIR_SCALAR_VOID) {
-                    assign_literal_type(&val, pir_type_scalar(PIR_SCALAR_F64));
-                }
-            }
-            PIR_VEC_PUSH(&ops, val);
-            PIR_VEC(PirDbgExprOp) exprs = { NULL, 0u, 0u };
-            while (match_tok(p, TOK_COMMA)) {
-                PirDbgExprOp eo;
-                memset(&eo, 0, sizeof(eo));
-                if (is_ident(p, "deref")) {
-                    eo.kind = PIR_DBG_EXPR_DEREF;
-                    advance_tok(p);
-                } else if (is_ident(p, "plus_const")) {
-                    eo.kind = PIR_DBG_EXPR_PLUS_CONST;
-                    advance_tok(p);
-                    if (p->cur.kind != TOK_INT || p->cur.int_hi != 0u) {
-                        PIR_VEC_FREE(&exprs);
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected integer offset after plus_const");
-                        goto fail;
-                    }
-                    eo.imm = p->cur.int_neg ? -(int64_t)p->cur.int_lo : (int64_t)p->cur.int_lo;
-                    advance_tok(p);
-                } else if (is_ident(p, "piece")) {
-                    eo.kind = PIR_DBG_EXPR_PIECE;
-                    advance_tok(p);
-                    if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
-                        PIR_VEC_FREE(&exprs);
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected unsigned byte offset in piece");
-                        goto fail;
-                    }
-                    eo.imm = (int64_t)p->cur.int_lo;
-                    advance_tok(p);
-                    if (!expect_tok(p, TOK_COMMA, "','")) { PIR_VEC_FREE(&exprs); goto fail; }
-                    if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u || p->cur.int_lo > UINT32_MAX) {
-                        PIR_VEC_FREE(&exprs);
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected bit width in piece");
-                        goto fail;
-                    }
-                    eo.bits = (uint32_t)p->cur.int_lo;
-                    advance_tok(p);
-                } else {
-                    PIR_VEC_FREE(&exprs);
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                   "expected debug expression op (deref, plus_const, piece)");
-                    goto fail;
-                }
-                PIR_VEC_PUSH(&exprs, eo);
-            }
-            if (exprs.len > 0u) {
-                inst.dbg_expr_count = exprs.len;
-                inst.dbg_expr = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgExprOp, exprs.len);
-                memcpy(inst.dbg_expr, exprs.data, exprs.len * sizeof(PirDbgExprOp));
-            }
-            PIR_VEC_FREE(&exprs);
+        case PIR_OP_DBG_VALUE:
             break;
-        }
         case PIR_OP_INVOKE: {
             PirOperand callee;
             if (p->cur.kind != TOK_GLOBAL) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected callee @symbol");
                 goto fail;
             }
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &callee)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &callee)) goto fail;
             PIR_VEC_PUSH(&ops, callee);
             if (match_tok(p, TOK_COLON)) {
                 if (p->cur.kind != TOK_GLOBAL) {
@@ -1772,12 +1849,14 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                 advance_tok(p);
             }
             if (!parse_call_args(p, func_idx, blk_idx, inst_idx, &ops)) goto fail;
+            if (!expect_tok(p, TOK_COMMA, "',' before 'then'")) goto fail;
             if (!is_ident(p, "then")) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'then' in invoke");
                 goto fail;
             }
             advance_tok(p);
             if (!parse_branch_target(p, func_idx, blk_idx, inst_idx, 0, true, &inst.targets[0])) goto fail;
+            if (!expect_tok(p, TOK_COMMA, "',' before 'unwind'")) goto fail;
             if (!is_ident(p, "unwind")) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'unwind' in invoke");
                 goto fail;
@@ -1796,16 +1875,18 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             advance_tok(p);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
             PirOperand fn_ptr;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &fn_ptr)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &fn_ptr)) goto fail;
             assign_literal_type(&fn_ptr, pir_type_scalar(PIR_SCALAR_PTR));
             PIR_VEC_PUSH(&ops, fn_ptr);
             if (!parse_call_args(p, func_idx, blk_idx, inst_idx, &ops)) goto fail;
+            if (!expect_tok(p, TOK_COMMA, "',' before 'then'")) goto fail;
             if (!is_ident(p, "then")) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'then' in invoke_indirect");
                 goto fail;
             }
             advance_tok(p);
             if (!parse_branch_target(p, func_idx, blk_idx, inst_idx, 0, true, &inst.targets[0])) goto fail;
+            if (!expect_tok(p, TOK_COMMA, "',' before 'unwind'")) goto fail;
             if (!is_ident(p, "unwind")) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'unwind' in invoke_indirect");
                 goto fail;
@@ -1820,7 +1901,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_BR: {
             PirOperand cond;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &cond)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &cond)) goto fail;
             assign_literal_type(&cond, pir_type_scalar(PIR_SCALAR_I8));
             PIR_VEC_PUSH(&ops, cond);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
@@ -1831,60 +1912,80 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_SWITCH: {
             PirOperand val;
-            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, &val)) goto fail;
+            if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, 0u, false, false, false, &val)) goto fail;
             assign_literal_type(&val, inst.ty);
             PIR_VEC_PUSH(&ops, val);
             if (!expect_tok(p, TOK_COMMA, "','")) goto fail;
-            if (!is_ident(p, "default")) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'default' in switch");
-                goto fail;
-            }
-            advance_tok(p);
             if (!parse_branch_target(p, func_idx, blk_idx, inst_idx, 0, false, &inst.targets[0])) goto fail;
-            if (!expect_tok(p, TOK_LBRACKET, "'['")) goto fail;
+            if (!expect_tok(p, TOK_NEWLINE, "newline after switch header")) goto fail;
             skip_newlines(p);
             PIR_VEC(PirSwitchCase) cases = {0};
-            while (p->cur.kind != TOK_RBRACKET && p->cur.kind != TOK_EOF) {
-                if (p->cur.kind != TOK_INT) {
-                    PIR_VEC_FREE(&cases);
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected switch case integer");
-                    goto fail;
-                }
+            while (!is_directive(p, "endswitch") && p->cur.kind != TOK_EOF) {
                 PirSwitchCase sc;
                 memset(&sc, 0, sizeof(sc));
-                sc.case_lo     = p->cur.int_lo;
-                sc.case_hi     = p->cur.int_hi;
-                sc.is_negative = p->cur.int_neg;
-                advance_tok(p);
-                if (match_tok(p, TOK_DOTDOT)) {
-                    if (p->cur.kind != TOK_INT || p->cur.int_hi != 0u) {
+                if (is_directive(p, "case")) {
+                    advance_tok(p);
+                    if (p->cur.kind != TOK_INT) {
                         PIR_VEC_FREE(&cases);
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                       "expected switch range upper bound integer after '..'");
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected integer after '.case'");
                         goto fail;
                     }
-                    sc.case_hi        = p->cur.int_lo;
-                    sc.hi_is_negative = p->cur.int_neg;
-                    sc.is_range       = true;
+                    sc.lo_lo           = p->cur.int_lo;
+                    sc.lo_hi           = p->cur.int_hi;
+                    sc.lo_neg          = p->cur.int_neg;
+                    sc.is_range        = false;
+                    sc.is_signed_range = false;
                     advance_tok(p);
+                } else if (is_directive(p, "range_s") || is_directive(p, "range_u")) {
+                    bool is_signed = (strcmp(p->cur.text, "range_s") == 0);
+                    advance_tok(p);
+                    if (p->cur.kind != TOK_INT) {
+                        PIR_VEC_FREE(&cases);
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected lower bound integer in switch range");
+                        goto fail;
+                    }
+                    sc.lo_lo  = p->cur.int_lo;
+                    sc.lo_hi  = p->cur.int_hi;
+                    sc.lo_neg = p->cur.int_neg;
+                    advance_tok(p);
+                    if (!expect_tok(p, TOK_COMMA, "','")) { PIR_VEC_FREE(&cases); goto fail; }
+                    if (p->cur.kind != TOK_INT) {
+                        PIR_VEC_FREE(&cases);
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected upper bound integer in switch range");
+                        goto fail;
+                    }
+                    sc.hi_lo           = p->cur.int_lo;
+                    sc.hi_hi           = p->cur.int_hi;
+                    sc.hi_neg          = p->cur.int_neg;
+                    sc.is_range        = true;
+                    sc.is_signed_range = is_signed;
+                    advance_tok(p);
+                } else {
+                    PIR_VEC_FREE(&cases);
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                                   "expected '.case', '.range_s', '.range_u', or '.endswitch' in switch");
+                    goto fail;
                 }
-                if (!expect_tok(p, TOK_ARROW, "'->'")) { PIR_VEC_FREE(&cases); goto fail; }
+                if (!expect_tok(p, TOK_COMMA, "','")) { PIR_VEC_FREE(&cases); goto fail; }
                 int which = 2 + (int)cases.len;
                 if (!parse_branch_target(p, func_idx, blk_idx, inst_idx, which, false, &sc.target)) {
                     PIR_VEC_FREE(&cases);
                     goto fail;
                 }
                 PIR_VEC_PUSH(&cases, sc);
-                skip_newlines(p);
-                if (match_tok(p, TOK_COMMA)) {
-                    skip_newlines(p);
-                } else if (p->cur.kind != TOK_RBRACKET) {
+                if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
                     PIR_VEC_FREE(&cases);
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected ',' or ']' in switch");
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after switch case");
                     goto fail;
                 }
+                skip_newlines(p);
             }
-            if (!expect_tok(p, TOK_RBRACKET, "']'")) { PIR_VEC_FREE(&cases); goto fail; }
+            if (!is_directive(p, "endswitch")) {
+                PIR_VEC_FREE(&cases);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.endswitch'");
+                goto fail;
+            }
+            advance_tok(p);
             if (cases.len > 0u) {
                 inst.switch_case_count = cases.len;
                 inst.switch_cases = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirSwitchCase, cases.len);
@@ -1895,11 +1996,11 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         }
         case PIR_OP_RET: {
             inst.ty = fn->ret_type;
-            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
                 uint32_t ri = 0u;
                 do {
                     PirOperand rv;
-                    if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, ri, false, false, &rv)) goto fail;
+                    if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, ri, false, false, false, &rv)) goto fail;
                     PirType exp_ty = (ri < pir_fn_ret_count(fn)) ? pir_fn_ret_type(fn, ri) : fn->ret_type;
                     assign_literal_type(&rv, exp_ty);
                     PIR_VEC_PUSH(&ops, rv);
@@ -1915,6 +2016,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             inst.ty = pir_type_scalar(PIR_SCALAR_PTR);
             /* fallthrough */
         case PIR_OP_CONST:
+        case PIR_OP_COPY:
         case PIR_OP_ADD: case PIR_OP_SUB: case PIR_OP_MUL:
         case PIR_OP_DIV_S: case PIR_OP_DIV_U: case PIR_OP_REM_S: case PIR_OP_REM_U:
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
@@ -1943,6 +2045,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE:
         case PIR_OP_SELECT:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: case PIR_OP_SITOFP: case PIR_OP_UITOFP:
         case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: case PIR_OP_BITCAST:
         case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
@@ -1950,12 +2053,19 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         case PIR_OP_PTR_ADD:
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_RESUME: {
+            bool is_cast_op = (inst.op == PIR_OP_SEXT || inst.op == PIR_OP_ZEXT ||
+                               inst.op == PIR_OP_TRUNC || inst.op == PIR_OP_ICVT_S ||
+                               inst.op == PIR_OP_ICVT_U || inst.op == PIR_OP_SITOFP ||
+                               inst.op == PIR_OP_UITOFP || inst.op == PIR_OP_FPTOSI ||
+                               inst.op == PIR_OP_FPTOUI || inst.op == PIR_OP_FPEXT ||
+                               inst.op == PIR_OP_FPTRUNC || inst.op == PIR_OP_INTTOPTR ||
+                               inst.op == PIR_OP_BITCAST);
             if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_LBRACKET &&
-                p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+                p->cur.kind != TOK_EOF) {
                 do {
                     PirOperand o;
                     if (!parse_operand(p, func_idx, blk_idx, inst_idx, -1, ops.len,
-                                       false, false, &o)) {
+                                       false, is_cast_op, false, &o)) {
                         goto fail;
                     }
                     PIR_VEC_PUSH(&ops, o);
@@ -1981,6 +2091,8 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                            inst.op == PIR_OP_RESUME || inst.op == PIR_OP_PTRTOINT ||
                            inst.op == PIR_OP_ADDRSPACECAST) {
                     expected = pir_type_scalar(PIR_SCALAR_PTR);
+                } else if (inst.op == PIR_OP_ICVT_S || inst.op == PIR_OP_ICVT_U) {
+                    expected = pir_type_scalar(PIR_SCALAR_VOID);
                 } else if (inst.op == PIR_OP_INTTOPTR ||
                            inst.op == PIR_OP_SITOFP || inst.op == PIR_OP_UITOFP) {
                     expected = pir_type_scalar(PIR_SCALAR_I64);
@@ -2039,7 +2151,7 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
     PIR_VEC_PUSH(&fn->insts, inst);
     PIR_VEC_PUSH(&fn->blocks.data[blk_idx].insts, inst_idx);
 
-    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
         pir_diag_error(p->diag, p->cur.line, p->cur.col, "unexpected trailing token on instruction");
         return false;
     }
@@ -2111,14 +2223,6 @@ static bool parse_param_list(Parser *p, bool require_names,
                         return false;
                     }
                     pd.attrs |= PIR_PATTR_NOALIAS;
-                    advance_tok(p);
-                } else if (strcmp(p->cur.text, "readonly") == 0) {
-                    if ((pd.attrs & PIR_PATTR_READONLY) != 0u) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'readonly' attribute");
-                        PIR_VEC_FREE(&params);
-                        return false;
-                    }
-                    pd.attrs |= PIR_PATTR_READONLY;
                     advance_tok(p);
                 } else if (strcmp(p->cur.text, "signext") == 0) {
                     if ((pd.attrs & PIR_PATTR_SIGNEXT) != 0u) {
@@ -2216,17 +2320,48 @@ static bool parse_param_list(Parser *p, bool require_names,
     return true;
 }
 
+static void parse_opt_linkage(Parser *p, PirLinkage *linkage_out, bool *is_weak_extern_out) {
+    *linkage_out        = PIR_LINK_INTERNAL;
+    *is_weak_extern_out = false;
+    if (is_ident(p, "export")) {
+        *linkage_out = PIR_LINK_EXPORT;
+        advance_tok(p);
+    } else if (is_ident(p, "hidden")) {
+        *linkage_out = PIR_LINK_HIDDEN;
+        advance_tok(p);
+    } else if (is_ident(p, "weak")) {
+        *linkage_out = PIR_LINK_WEAK;
+        advance_tok(p);
+        if (is_ident(p, "extern")) {
+            *linkage_out        = PIR_LINK_EXTERN;
+            *is_weak_extern_out = true;
+            advance_tok(p);
+        }
+    } else if (is_ident(p, "extern")) {
+        *linkage_out = PIR_LINK_EXTERN;
+        advance_tok(p);
+    }
+}
+
 static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
                                   uint32_t *attrs_out, const char **sec_out,
-                                  PirCabiRetInfo *cabi_ret_out) {
+                                  PirCabiRetInfo *cabi_ret_out, PirDbgId *dbg_out) {
     *cc_out    = PIR_CC_INTERNAL;
     *attrs_out = PIR_FATTR_NONE;
     if (sec_out) *sec_out = NULL;
     if (cabi_ret_out) memset(cabi_ret_out, 0, sizeof(*cabi_ret_out));
+    if (dbg_out) *dbg_out = PIR_INVALID_ID;
 
     bool saw_cc = false;
-    for (;;) {
-        if (is_ident(p, "cc")) {
+    while (match_tok(p, TOK_COMMA)) {
+        if (dbg_out && p->cur.kind == TOK_META && p->cur.text && strcmp(p->cur.text, "dbg") == 0) {
+            if (*dbg_out != PIR_INVALID_ID) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate '!dbg' attachment");
+                return false;
+            }
+            advance_tok(p);
+            if (!parse_dbg_ref(p, dbg_out)) return false;
+        } else if (is_ident(p, "cc")) {
             if (saw_cc) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'cc' clause");
                 return false;
@@ -2265,7 +2400,6 @@ static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
                 { "readonly",      PIR_FATTR_READONLY      },
                 { "signext",       PIR_FATTR_RET_SIGNEXT   },
                 { "zeroext",       PIR_FATTR_RET_ZEROEXT   },
-                { "cold",          PIR_FATTR_COLD          },
                 { "inline",        PIR_FATTR_INLINE        },
                 { "noinline",      PIR_FATTR_NOINLINE      },
                 { "naked",         PIR_FATTR_NAKED         },
@@ -2281,7 +2415,7 @@ static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
             if (matched_bit != 0u) {
                 if (*attrs_out & matched_bit) {
                     pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                   "duplicate function attribute '%s'", p->cur.text);
+                                   "duplicate procedure attribute '%s'", p->cur.text);
                     return false;
                 }
                 *attrs_out |= matched_bit;
@@ -2300,67 +2434,46 @@ static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
                 }
                 cabi_ret_out->kind = PIR_CABI_RET_SRET_RAX;
                 advance_tok(p);
-            } else if (cabi_ret_out && is_ident(p, "multi_ret")) {
-                if (cabi_ret_out->kind != PIR_CABI_RET_NONE) {
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate or conflicting return ABI attribute");
-                    return false;
-                }
-                advance_tok(p);
-                if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
-                cabi_ret_out->kind = PIR_CABI_RET_MULTI_REG;
-                cabi_ret_out->reg_count = 0u;
-                cabi_ret_out->has_reg_offsets = false;
-                uint32_t n_explicit_offs = 0u;
-                for (;;) {
-                    if (cabi_ret_out->reg_count >= 8u) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "too many registers in multi_ret");
-                        return false;
-                    }
-                    uint32_t ridx = cabi_ret_out->reg_count++;
-                    if (!parse_type(p, &cabi_ret_out->regs[ridx])) return false;
-                    if (is_ident(p, "offset")) {
-                        advance_tok(p);
-                        if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
-                            pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                           "expected non-negative integer offset in multi_ret");
-                            return false;
-                        }
-                        cabi_ret_out->reg_offsets[ridx] = p->cur.int_lo;
-                        advance_tok(p);
-                        n_explicit_offs++;
-                    }
-                    if (!expect_tok(p, TOK_COMMA, "','")) return false;
-                    if (is_ident(p, "size")) break;
-                }
-                if (n_explicit_offs > 0u) {
-                    if (n_explicit_offs != cabi_ret_out->reg_count) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                       "multi_ret must specify offset on all registers or none");
-                        return false;
-                    }
-                    cabi_ret_out->has_reg_offsets = true;
-                }
-                if (cabi_ret_out->reg_count < 2u) {
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "multi_ret requires at least 2 register types");
-                    return false;
-                }
-                if (!is_ident(p, "size")) {
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'size' in multi_ret");
-                    return false;
-                }
-                advance_tok(p);
-                if (!parse_u64_positive(p, &cabi_ret_out->agg_size, "multi_ret size")) return false;
-                if (!expect_tok(p, TOK_COMMA, "','")) return false;
-                if (!is_ident(p, "align")) {
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'align' in multi_ret");
-                    return false;
-                }
-                advance_tok(p);
-                if (!parse_u32_positive(p, &cabi_ret_out->agg_align, "multi_ret align")) return false;
-                if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
             } else {
-                break;
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "expected procedure attribute after ','");
+                return false;
             }
+        }
+    }
+    return true;
+}
+
+static bool parse_type_opts(Parser *p, uint32_t *min_align_out, bool *abi_memory_out) {
+    while (match_tok(p, TOK_COMMA)) {
+        if (is_ident(p, "align")) {
+            if (*min_align_out != 0u) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "duplicate 'align' in .type declaration");
+                return false;
+            }
+            advance_tok(p);
+            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                p->cur.int_lo == 0u || (p->cur.int_lo & (p->cur.int_lo - 1u)) != 0u ||
+                p->cur.int_lo > 4096u) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "expected power-of-two alignment in .type declaration");
+                return false;
+            }
+            *min_align_out = (uint32_t)p->cur.int_lo;
+            advance_tok(p);
+        } else if (is_ident(p, "memory")) {
+            if (*abi_memory_out) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "duplicate 'memory' in .type declaration");
+                return false;
+            }
+            *abi_memory_out = true;
+            advance_tok(p);
+        } else {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "expected 'align' or 'memory' after ',' in .type declaration");
+            return false;
         }
     }
     return true;
@@ -2368,14 +2481,14 @@ static bool parse_fn_cc_and_attrs(Parser *p, PirCallingConv *cc_out,
 
 static bool parse_type_decl(Parser *p) {
     uint32_t line = p->cur.line;
-    advance_tok(p); /* consume 'type' */
+    advance_tok(p); /* consume '.type' */
     if (p->cur.kind != TOK_GLOBAL) {
         pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @Type name");
         return false;
     }
     const char *name = p->cur.text;
     advance_tok(p);
-    if (!expect_tok(p, TOK_EQ, "'='")) return false;
+    if (!expect_tok(p, TOK_COMMA, "','")) return false;
 
     PirTypeId id = intern_named_agg(p, name, line);
     if (is_agg_defined(p, id)) {
@@ -2383,101 +2496,115 @@ static bool parse_type_decl(Parser *p) {
         return false;
     }
 
-    PirAggKind kind = PIR_AGG_STRUCT;
-    if (is_ident(p, "packed")) {
-        kind = PIR_AGG_PACKED_STRUCT;
-        advance_tok(p);
-    } else if (is_ident(p, "union")) {
-        kind = PIR_AGG_UNION;
-        advance_tok(p);
-    } else if (is_ident(p, "layout")) {
-        kind = PIR_AGG_LAYOUT;
-        advance_tok(p);
-    } else if (p->cur.kind == TOK_LBRACKET) {
-        kind = PIR_AGG_ARRAY;
-    }
+    uint32_t min_align = 0u;
+    bool abi_memory = false;
 
-    if (kind == PIR_AGG_ARRAY) {
-        advance_tok(p); /* '[' */
+    if (is_ident(p, "array")) {
+        advance_tok(p);
+        if (!expect_tok(p, TOK_COMMA, "','")) return false;
         if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
             pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected array length");
             return false;
         }
         uint64_t alen = p->cur.int_lo;
         advance_tok(p);
-        if (!is_ident(p, "x")) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'x' in array type");
-            return false;
-        }
-        advance_tok(p);
+        if (!expect_tok(p, TOK_COMMA, "','")) return false;
         PirType elem;
         if (!parse_type(p, &elem)) return false;
-        if (!expect_tok(p, TOK_RBRACKET, "']'")) return false;
-        PirAggDef *def = &p->mod->agg_types.data[id];
-        def->src_line  = line;
-        def->kind      = PIR_AGG_ARRAY;
-        def->elem_type = elem;
-        def->array_len = alen;
-    } else if (kind == PIR_AGG_LAYOUT) {
-        if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
+        if (!parse_type_opts(p, &min_align, &abi_memory)) return false;
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .type array declaration");
+            return false;
+        }
+        PirAggDef *def  = &p->mod->agg_types.data[id];
+        def->src_line   = line;
+        def->kind       = PIR_AGG_ARRAY;
+        def->elem_type  = elem;
+        def->array_len  = alen;
+        def->min_align  = min_align;
+        def->abi_memory = abi_memory;
+    } else if (is_ident(p, "layout")) {
+        advance_tok(p);
+        if (!expect_tok(p, TOK_COMMA, "','")) return false;
         if (!is_ident(p, "size")) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'size' in layout(...)");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'size' in .type layout");
             return false;
         }
         advance_tok(p);
         if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected unsigned byte size in layout(...)");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected unsigned byte size in .type layout");
             return false;
         }
         uint64_t lsize = p->cur.int_lo;
         advance_tok(p);
         if (!expect_tok(p, TOK_COMMA, "','")) return false;
         if (!is_ident(p, "align")) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'align' in layout(...)");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'align' in .type layout");
             return false;
         }
         advance_tok(p);
         if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
             p->cur.int_lo == 0u || (p->cur.int_lo & (p->cur.int_lo - 1u)) != 0u ||
             p->cur.int_lo > 4096u) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected power-of-two alignment in layout(...)");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected power-of-two alignment in .type layout");
             return false;
         }
-        uint32_t lalign = (uint32_t)p->cur.int_lo;
+        min_align = (uint32_t)p->cur.int_lo;
         advance_tok(p);
-        if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
-        if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+        if (match_tok(p, TOK_COMMA)) {
+            if (!is_ident(p, "memory")) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'memory' after ',' in .type layout");
+                return false;
+            }
+            abi_memory = true;
+            advance_tok(p);
+        }
+        if (!expect_tok(p, TOK_NEWLINE, "newline after .type layout header")) return false;
         skip_newlines(p);
         PIR_VEC(PirType)  fields  = {0};
         PIR_VEC(uint64_t) offsets = {0};
-        if (p->cur.kind != TOK_RBRACE) {
-            do {
-                skip_newlines(p);
-                if (p->cur.kind == TOK_RBRACE) break;
-                if (p->cur.kind != TOK_AT_INT) {
-                    pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                   "expected '@<offset>:' field entry in layout");
-                    PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
-                    return false;
-                }
-                uint64_t foff = p->cur.int_lo;
-                advance_tok(p);
-                if (!expect_tok(p, TOK_COLON, "':'")) {
-                    PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
-                    return false;
-                }
-                PirType ft;
-                if (!parse_type(p, &ft)) {
-                    PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
-                    return false;
-                }
-                PIR_VEC_PUSH(&fields, ft);
-                PIR_VEC_PUSH(&offsets, foff);
-                skip_newlines(p);
-            } while (match_tok(p, TOK_COMMA));
+        while (!is_directive(p, "endtype") && p->cur.kind != TOK_EOF) {
+            if (!is_directive(p, "at")) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "expected '.at' or '.endtype' in layout declaration");
+                PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+                return false;
+            }
+            advance_tok(p);
+            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "expected unsigned byte offset after '.at'");
+                PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+                return false;
+            }
+            uint64_t foff = p->cur.int_lo;
+            advance_tok(p);
+            if (!expect_tok(p, TOK_COMMA, "','")) {
+                PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+                return false;
+            }
+            PirType ft;
+            if (!parse_type(p, &ft)) {
+                PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+                return false;
+            }
+            PIR_VEC_PUSH(&fields, ft);
+            PIR_VEC_PUSH(&offsets, foff);
+            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .at field");
+                PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+                return false;
+            }
+            skip_newlines(p);
         }
-        skip_newlines(p);
-        if (!expect_tok(p, TOK_RBRACE, "'}'")) {
+        if (!is_directive(p, "endtype")) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.endtype'");
+            PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
+            return false;
+        }
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .endtype");
             PIR_VEC_FREE(&fields); PIR_VEC_FREE(&offsets);
             return false;
         }
@@ -2485,7 +2612,8 @@ static bool parse_type_decl(Parser *p) {
         def->src_line      = line;
         def->kind          = PIR_AGG_LAYOUT;
         def->explicit_size = lsize;
-        def->min_align     = lalign;
+        def->min_align     = min_align;
+        def->abi_memory    = abi_memory;
         def->field_count   = fields.len;
         if (fields.len > 0u) {
             def->fields        = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirType, fields.len);
@@ -2495,58 +2623,59 @@ static bool parse_type_decl(Parser *p) {
         }
         PIR_VEC_FREE(&fields);
         PIR_VEC_FREE(&offsets);
-    } else {
-        if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
+    } else if (is_ident(p, "struct") || is_ident(p, "packed") || is_ident(p, "union")) {
+        PirAggKind kind = is_ident(p, "packed") ? PIR_AGG_PACKED_STRUCT
+                        : is_ident(p, "union")  ? PIR_AGG_UNION
+                                                : PIR_AGG_STRUCT;
+        advance_tok(p);
+        if (!parse_type_opts(p, &min_align, &abi_memory)) return false;
+        if (!expect_tok(p, TOK_NEWLINE, "newline after .type header")) return false;
+        skip_newlines(p);
         PIR_VEC(PirType) fields = {0};
-        if (p->cur.kind != TOK_RBRACE) {
-            do {
-                PirType ft;
-                if (!parse_type(p, &ft)) { PIR_VEC_FREE(&fields); return false; }
-                PIR_VEC_PUSH(&fields, ft);
-            } while (match_tok(p, TOK_COMMA));
+        while (!is_directive(p, "endtype") && p->cur.kind != TOK_EOF) {
+            if (!is_directive(p, "field")) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "expected '.field' or '.endtype' in type declaration");
+                PIR_VEC_FREE(&fields);
+                return false;
+            }
+            advance_tok(p);
+            PirType ft;
+            if (!parse_type(p, &ft)) { PIR_VEC_FREE(&fields); return false; }
+            PIR_VEC_PUSH(&fields, ft);
+            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .field");
+                PIR_VEC_FREE(&fields);
+                return false;
+            }
+            skip_newlines(p);
         }
-        if (!expect_tok(p, TOK_RBRACE, "'}'")) { PIR_VEC_FREE(&fields); return false; }
-        PirAggDef *def = &p->mod->agg_types.data[id];
-        def->src_line    = line;
-        def->kind        = kind;
+        if (!is_directive(p, "endtype")) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.endtype'");
+            PIR_VEC_FREE(&fields);
+            return false;
+        }
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .endtype");
+            PIR_VEC_FREE(&fields);
+            return false;
+        }
+        PirAggDef *def  = &p->mod->agg_types.data[id];
+        def->src_line   = line;
+        def->kind       = kind;
+        def->min_align  = min_align;
+        def->abi_memory = abi_memory;
         def->field_count = fields.len;
         if (fields.len > 0u) {
             def->fields = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirType, fields.len);
             memcpy(def->fields, fields.data, fields.len * sizeof(PirType));
         }
         PIR_VEC_FREE(&fields);
-    }
-
-    while (match_tok(p, TOK_COMMA)) {
-        if (is_ident(p, "align")) {
-            if (p->mod->agg_types.data[id].min_align != 0u) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                               "duplicate 'align' in type declaration");
-                return false;
-            }
-            advance_tok(p);
-            if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
-                p->cur.int_lo == 0u || (p->cur.int_lo & (p->cur.int_lo - 1u)) != 0u ||
-                p->cur.int_lo > 4096u) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                               "expected power-of-two alignment in type declaration");
-                return false;
-            }
-            p->mod->agg_types.data[id].min_align = (uint32_t)p->cur.int_lo;
-            advance_tok(p);
-        } else if (is_ident(p, "memory")) {
-            if (p->mod->agg_types.data[id].abi_memory) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                               "duplicate 'memory' in type declaration");
-                return false;
-            }
-            p->mod->agg_types.data[id].abi_memory = true;
-            advance_tok(p);
-        } else {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                           "expected 'align' or 'memory' after ',' in type declaration");
-            return false;
-        }
+    } else {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                       "expected 'struct', 'packed', 'union', 'layout', or 'array' in .type");
+        return false;
     }
 
     mark_agg_defined(p, id);
@@ -2569,7 +2698,7 @@ static bool parse_ret_type_list(Parser *p, PirType *ret_type_out,
         if (!expect_tok(p, TOK_RPAREN, "')'")) { PIR_VEC_FREE(&rts); return false; }
         if (rts.len < 2u) {
             pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                           "multi-value return tuple requires at least 2 types (use '-> void' or '-> T')");
+                           "multi-value return tuple requires at least 2 types (use ': void' or ': T')");
             PIR_VEC_FREE(&rts);
             return false;
         }
@@ -2584,7 +2713,7 @@ static bool parse_ret_type_list(Parser *p, PirType *ret_type_out,
 
 static bool parse_sig_decl(Parser *p) {
     uint32_t line = p->cur.line;
-    advance_tok(p); /* consume 'sig' */
+    advance_tok(p); /* consume '.sig' */
     if (p->cur.kind != TOK_GLOBAL) {
         pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @Sig name");
         return false;
@@ -2594,79 +2723,45 @@ static bool parse_sig_decl(Parser *p) {
     sig.name     = p->cur.text;
     sig.src_line = line;
     advance_tok(p);
-    if (!expect_tok(p, TOK_EQ, "'='")) return false;
     if (!parse_param_list(p, false, &sig.params, &sig.param_count, &sig.is_variadic)) return false;
-    if (!expect_tok(p, TOK_ARROW, "'->'")) return false;
+    if (!expect_tok(p, TOK_COLON, "':'")) return false;
     if (!parse_ret_type_list(p, &sig.ret_type, &sig.ret_types, &sig.ret_count)) return false;
-    if (!parse_fn_cc_and_attrs(p, &sig.cc, &sig.attrs, NULL, &sig.cabi_ret)) return false;
+    if (!parse_fn_cc_and_attrs(p, &sig.cc, &sig.attrs, NULL, &sig.cabi_ret, NULL)) return false;
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .sig declaration");
+        return false;
+    }
     PIR_VEC_PUSH(&p->mod->sigs, sig);
     return true;
 }
 
-static bool parse_global_item_inner(Parser *p, PirType hint_ty, bool allow_typed_prefix,
-                                    PirGlobalItem *out) {
+typedef PIR_VEC(PirGlobalItem) PirGlobalItemVec;
+
+static bool parse_data_float_elem(Parser *p, PirScalarType sc, PirGlobalItem *out) {
     memset(out, 0, sizeof(*out));
-    if (p->cur.kind == TOK_STRING) {
-        out->kind  = PIR_GITEM_BYTES;
-        out->bytes = (const uint8_t *)p->cur.text;
-        out->len   = (uint64_t)p->cur.len;
-        advance_tok(p);
-        return true;
-    }
-    if (p->cur.kind == TOK_INT) {
-        out->kind    = PIR_GITEM_INT;
-        out->int_lo  = p->cur.int_lo;
-        out->int_hi  = p->cur.int_hi;
-        out->int_neg = p->cur.int_neg;
-        advance_tok(p);
-        return true;
-    }
-    if (is_ident(p, "null")) {
-        out->kind        = PIR_GITEM_INT;
-        out->item_scalar = allow_typed_prefix ? PIR_SCALAR_PTR : PIR_SCALAR_VOID;
-        advance_tok(p);
-        return true;
-    }
     if (is_ident(p, "f16") || is_ident(p, "f32") || is_ident(p, "f64")) {
-        PirScalarType sc = (p->cur.text[1] == '1') ? PIR_SCALAR_F16
-                         : (p->cur.text[1] == '3') ? PIR_SCALAR_F32 : PIR_SCALAR_F64;
+        PirScalarType psc = (p->cur.text[1] == '1') ? PIR_SCALAR_F16
+                          : (p->cur.text[1] == '3') ? PIR_SCALAR_F32 : PIR_SCALAR_F64;
+        if (psc != sc) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "float bit-pattern prefix '%s:' mismatches data directive", p->cur.text);
+            return false;
+        }
         advance_tok(p);
-        if (p->cur.kind == TOK_COLON && p->cur.attached) {
-            uint64_t fbits = 0u;
-            uint32_t f32b  = 0u;
-            double   fraw  = 0.0;
-            if (!parse_float_bits_after_scalar(p, sc, &fbits, &f32b, &fraw)) return false;
-            out->kind         = PIR_GITEM_FLOAT;
-            out->item_scalar  = sc;
-            out->float_bits   = fbits;
-            out->float32_bits = f32b;
-            out->has_f32_bits = (sc == PIR_SCALAR_F32);
-            return true;
-        }
-        if (!allow_typed_prefix) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "unexpected type prefix in global initializer");
+        if (p->cur.kind != TOK_COLON || !p->cur.attached) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "expected ':<hex_bits>' in float bit-pattern literal");
             return false;
         }
-        if (!parse_global_item_inner(p, pir_type_scalar(sc), false, out)) return false;
-        if (out->kind != PIR_GITEM_INT && out->kind != PIR_GITEM_FLOAT) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected numeric literal after float type");
-            return false;
-        }
-        out->item_scalar = sc;
-        return true;
-    }
-    if (allow_typed_prefix &&
-        (is_ident(p, "i8") || is_ident(p, "i16") || is_ident(p, "i32") ||
-         is_ident(p, "i64") || is_ident(p, "iptr"))) {
-        PirType st;
-        parse_builtin_type_name(p->cur.text, &st);
-        advance_tok(p);
-        if (!parse_global_item_inner(p, st, false, out)) return false;
-        if (out->kind != PIR_GITEM_INT) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected integer literal after integer type");
-            return false;
-        }
-        out->item_scalar = st.u.scalar;
+        uint64_t fbits = 0u;
+        uint32_t f32b  = 0u;
+        double   fraw  = 0.0;
+        if (!parse_float_bits_after_scalar(p, sc, &fbits, &f32b, &fraw)) return false;
+        out->kind         = PIR_GITEM_FLOAT;
+        out->item_scalar  = sc;
+        out->float_bits   = fbits;
+        out->float32_bits = f32b;
+        out->has_f32_bits = (sc == PIR_SCALAR_F32);
         return true;
     }
     if (p->cur.kind == TOK_FLOAT || is_ident(p, "nan") || is_ident(p, "inf")) {
@@ -2675,145 +2770,229 @@ static bool parse_global_item_inner(Parser *p, PirType hint_ty, bool allow_typed
         bool has_f32 = false;
         bool f32_ovf = false;
         if (p->cur.kind == TOK_FLOAT) {
-            v = p->cur.float_val;
-            vf = p->cur.float_val_f32;
+            v       = p->cur.float_val;
+            vf      = p->cur.float_val_f32;
             has_f32 = true;
             f32_ovf = p->cur.float_f32_overflow;
         } else if (strcmp(p->cur.text, "nan") == 0) {
-            v = (double)NAN;
-            vf = (float)NAN;
+            v       = (double)NAN;
+            vf      = (float)NAN;
             has_f32 = true;
         } else {
-            v = HUGE_VAL;
-            vf = HUGE_VALF;
+            v       = HUGE_VAL;
+            vf      = HUGE_VALF;
             has_f32 = true;
         }
         uint32_t f32b = 0u;
         memcpy(&f32b, &vf, sizeof(f32b));
         out->kind         = PIR_GITEM_FLOAT;
+        out->item_scalar  = sc;
         out->float32_bits = f32b;
         out->has_f32_bits = has_f32;
         out->f32_overflow = f32_ovf;
-        out->float_bits   = encode_float_bits_tok(v, vf, has_f32, hint_ty);
+        out->float_bits   = encode_float_bits_tok(v, vf, has_f32, pir_type_scalar(sc));
         advance_tok(p);
         return true;
     }
-    if (is_ident(p, "zeroinit")) {
-        out->kind = PIR_GITEM_ZERO;
-        advance_tok(p);
-        if (p->cur.kind == TOK_INT) {
-            if (p->cur.int_neg || p->cur.int_hi != 0u || p->cur.int_lo == 0u) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                               "zeroinit byte count must be a positive 64-bit integer");
-                return false;
-            }
-            out->len = p->cur.int_lo;
-            advance_tok(p);
-        }
-        return true;
-    }
-    if (is_ident(p, "rel32")) {
-        advance_tok(p);
-        if (p->cur.kind != TOK_GLOBAL) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @target symbol after 'rel32'");
-            return false;
-        }
-        out->kind     = PIR_GITEM_REL32;
-        out->sym_name = p->cur.text;
-        advance_tok(p);
-        if (p->cur.kind == TOK_PLUS) {
-            if (!parse_sym_offset(p, &out->sym_offset)) return false;
-        }
-        if (!expect_tok(p, TOK_MINUS, "'-' in rel32")) return false;
-        if (p->cur.kind != TOK_GLOBAL) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @base symbol after '-' in rel32");
-            return false;
-        }
-        out->rel_base = p->cur.text;
+    if (p->cur.kind == TOK_INT) {
+        out->kind        = PIR_GITEM_INT;
+        out->item_scalar = sc;
+        out->int_lo      = p->cur.int_lo;
+        out->int_hi      = p->cur.int_hi;
+        out->int_neg     = p->cur.int_neg;
         advance_tok(p);
         return true;
     }
-    if (is_ident(p, "ptr")) {
-        advance_tok(p);
-        if (is_ident(p, "null")) {
-            out->kind        = PIR_GITEM_INT;
-            out->item_scalar = PIR_SCALAR_PTR;
-            advance_tok(p);
-            return true;
-        }
-        if (p->cur.kind != TOK_GLOBAL) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @symbol after 'ptr' in relocation");
-            return false;
-        }
-        out->kind     = PIR_GITEM_RELOC;
-        out->sym_name = p->cur.text;
-        advance_tok(p);
-        if (!parse_sym_offset(p, &out->sym_offset)) return false;
-        return true;
-    }
-    if (p->cur.kind == TOK_GLOBAL) {
-        out->kind     = PIR_GITEM_RELOC;
-        out->sym_name = p->cur.text;
-        advance_tok(p);
-        if (!parse_sym_offset(p, &out->sym_offset)) return false;
-        return true;
-    }
-    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected global initializer item");
+    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected floating-point literal in data item");
     return false;
 }
 
-static bool parse_global_item(Parser *p, PirType hint_ty, PirGlobalItem *out) {
-    return parse_global_item_inner(p, hint_ty, true, out);
-}
+static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
+    if (p->cur.kind != TOK_DOT_IDENT || p->cur.attached || !p->cur.text) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected data item directive or '.enddata'");
+        return false;
+    }
+    const char *dir = p->cur.text;
+    advance_tok(p);
 
-typedef PIR_VEC(PirGlobalItem) PirGlobalItemVec;
-
-static bool parse_global_braced_items(Parser *p, PirType hint_ty, PirGlobalItemVec *items) {
-    advance_tok(p); /* '{' */
-    skip_newlines(p);
-    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+    if (strcmp(dir, "bytes") == 0) {
+        do {
+            PirGlobalItem it;
+            memset(&it, 0, sizeof(it));
+            if (p->cur.kind == TOK_STRING) {
+                it.kind  = PIR_GITEM_BYTES;
+                it.bytes = (const uint8_t *)p->cur.text;
+                it.len   = (uint64_t)p->cur.len;
+                advance_tok(p);
+            } else if (p->cur.kind == TOK_INT) {
+                it.kind    = PIR_GITEM_INT;
+                it.int_lo  = p->cur.int_lo;
+                it.int_hi  = p->cur.int_hi;
+                it.int_neg = p->cur.int_neg;
+                advance_tok(p);
+            } else {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected string or byte integer in .bytes");
+                return false;
+            }
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "ascii") == 0) {
+        do {
+            if (p->cur.kind != TOK_STRING) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected string literal in .ascii");
+                return false;
+            }
+            PirGlobalItem it;
+            memset(&it, 0, sizeof(it));
+            it.kind  = PIR_GITEM_BYTES;
+            it.bytes = (const uint8_t *)p->cur.text;
+            it.len   = (uint64_t)p->cur.len;
+            advance_tok(p);
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "i8") == 0 || strcmp(dir, "i16") == 0 || strcmp(dir, "i32") == 0 ||
+               strcmp(dir, "i64") == 0 || strcmp(dir, "i128") == 0 || strcmp(dir, "iptr") == 0) {
+        PirType st;
+        parse_builtin_type_name(dir, &st);
+        do {
+            if (p->cur.kind != TOK_INT) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected integer literal in .%s", dir);
+                return false;
+            }
+            PirGlobalItem it;
+            memset(&it, 0, sizeof(it));
+            it.kind        = PIR_GITEM_INT;
+            it.item_scalar = st.u.scalar;
+            it.int_lo      = p->cur.int_lo;
+            it.int_hi      = p->cur.int_hi;
+            it.int_neg     = p->cur.int_neg;
+            advance_tok(p);
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "f16") == 0 || strcmp(dir, "f32") == 0 || strcmp(dir, "f64") == 0) {
+        PirScalarType sc = (dir[1] == '1') ? PIR_SCALAR_F16
+                         : (dir[1] == '3') ? PIR_SCALAR_F32 : PIR_SCALAR_F64;
+        do {
+            PirGlobalItem it;
+            if (!parse_data_float_elem(p, sc, &it)) return false;
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "ptr") == 0) {
+        do {
+            PirGlobalItem it;
+            memset(&it, 0, sizeof(it));
+            if (is_ident(p, "null")) {
+                it.kind        = PIR_GITEM_INT;
+                it.item_scalar = PIR_SCALAR_PTR;
+                advance_tok(p);
+            } else if (p->cur.kind == TOK_INT) {
+                it.kind        = PIR_GITEM_INT;
+                it.item_scalar = PIR_SCALAR_PTR;
+                it.int_lo      = p->cur.int_lo;
+                it.int_hi      = p->cur.int_hi;
+                it.int_neg     = p->cur.int_neg;
+                advance_tok(p);
+            } else if (p->cur.kind == TOK_GLOBAL) {
+                it.kind     = PIR_GITEM_RELOC;
+                it.sym_name = p->cur.text;
+                advance_tok(p);
+                if (!parse_sym_offset(p, &it.sym_offset)) return false;
+            } else {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'null' or @symbol in .ptr");
+                return false;
+            }
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "rel32") == 0) {
+        do {
+            PirGlobalItem it;
+            memset(&it, 0, sizeof(it));
+            if (p->cur.kind != TOK_GLOBAL) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @target symbol in .rel32");
+                return false;
+            }
+            it.kind     = PIR_GITEM_REL32;
+            it.sym_name = p->cur.text;
+            advance_tok(p);
+            if (p->cur.kind == TOK_PLUS ||
+                (p->cur.kind == TOK_INT && p->cur.int_neg) ||
+                (p->cur.kind == TOK_MINUS && peek_tok(p)->kind == TOK_INT)) {
+                if (!parse_sym_offset(p, &it.sym_offset)) return false;
+            }
+            if (!expect_tok(p, TOK_MINUS, "'-' in .rel32")) return false;
+            if (p->cur.kind != TOK_GLOBAL) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @base symbol after '-' in .rel32");
+                return false;
+            }
+            it.rel_base = p->cur.text;
+            advance_tok(p);
+            PIR_VEC_PUSH(items, it);
+        } while (match_tok(p, TOK_COMMA));
+    } else if (strcmp(dir, "zero") == 0) {
         PirGlobalItem it;
-        if (!parse_global_item(p, hint_ty, &it)) return false;
-        PIR_VEC_PUSH(items, it);
-        skip_newlines(p);
-        if (match_tok(p, TOK_COMMA)) {
-            skip_newlines(p);
-        } else if (p->cur.kind != TOK_RBRACE) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected ',' or '}' in global initializer");
-            return false;
+        memset(&it, 0, sizeof(it));
+        it.kind = PIR_GITEM_ZERO;
+        if (p->cur.kind == TOK_INT) {
+            if (p->cur.int_neg || p->cur.int_hi != 0u || p->cur.int_lo == 0u) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               ".zero byte count must be a positive 64-bit integer");
+                return false;
+            }
+            it.len = p->cur.int_lo;
+            advance_tok(p);
         }
+        PIR_VEC_PUSH(items, it);
+    } else {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown data item directive '.%s'", dir);
+        return false;
     }
-    return expect_tok(p, TOK_RBRACE, "'}'");
-}
 
-static bool parse_global_typed_init(Parser *p, PirGlobal *g, PirGlobalItemVec *items) {
-    if (!match_tok(p, TOK_EQ)) return true;
-    if (is_ident(p, "zeroinit")) {
-        g->is_zeroinit = true;
-        advance_tok(p);
-        return true;
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "unexpected trailing token on data item");
+        return false;
     }
-    if (p->cur.kind == TOK_LBRACE) {
-        g->is_braced = true;
-        return parse_global_braced_items(p, g->type, items);
-    }
-    PirGlobalItem it;
-    if (!parse_global_item(p, g->type, &it)) return false;
-    PIR_VEC_PUSH(items, it);
     return true;
 }
 
-static bool parse_global_clauses(Parser *p, PirGlobal *g, bool allow_comma) {
-    for (;;) {
-        bool had_comma = allow_comma && match_tok(p, TOK_COMMA);
-        if (is_ident(p, "align")) {
-            if (g->align != 0u) {
+static bool parse_data_decl(Parser *p, PirGlobalSeg seg) {
+    uint32_t line = p->cur.line;
+    advance_tok(p); /* consume '.rodata' / '.data' / '.tls' */
+
+    PirGlobal g;
+    memset(&g, 0, sizeof(g));
+    g.src_line = line;
+    g.seg      = seg;
+    g.type     = pir_type_scalar(PIR_SCALAR_VOID);
+    g.dbg_id   = PIR_INVALID_ID;
+    parse_opt_linkage(p, &g.linkage, &g.is_weak_extern);
+
+    if (p->cur.kind != TOK_GLOBAL) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @global symbol name");
+        return false;
+    }
+    g.name = p->cur.text;
+    advance_tok(p);
+
+    bool saw_opt = false;
+    bool saw_addrspace = false;
+    while (match_tok(p, TOK_COMMA)) {
+        if (p->cur.kind == TOK_META && p->cur.text && strcmp(p->cur.text, "dbg") == 0) {
+            if (g.dbg_id != PIR_INVALID_ID) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate '!dbg' attachment");
+                return false;
+            }
+            advance_tok(p);
+            if (!parse_dbg_ref(p, &g.dbg_id)) return false;
+            saw_opt = true;
+        } else if (is_ident(p, "align")) {
+            if (g.align != 0u) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'align' clause");
                 return false;
             }
-            if (!parse_align_clause(p, &g->align)) return false;
+            if (!parse_align_clause(p, &g.align)) return false;
+            saw_opt = true;
         } else if (is_ident(p, "section")) {
-            if (g->section != NULL) {
+            if (g.section != NULL) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'section' clause");
                 return false;
             }
@@ -2822,315 +3001,343 @@ static bool parse_global_clauses(Parser *p, PirGlobal *g, bool allow_comma) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected valid section string");
                 return false;
             }
-            g->section = p->cur.text;
+            g.section = p->cur.text;
             advance_tok(p);
+            saw_opt = true;
         } else if (is_ident(p, "addrspace")) {
+            if (saw_addrspace) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate 'addrspace' clause");
+                return false;
+            }
             advance_tok(p);
-            if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
             if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
                 p->cur.int_lo > 65535u) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected address space 0..65535");
                 return false;
             }
-            g->addrspace = (uint16_t)p->cur.int_lo;
+            g.addrspace = (uint16_t)p->cur.int_lo;
+            saw_addrspace = true;
             advance_tok(p);
-            if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+            saw_opt = true;
+        } else if (!g.has_type && !saw_opt) {
+            if (!parse_type(p, &g.type)) return false;
+            g.has_type = true;
         } else {
-            if (had_comma) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'align', 'section', or 'addrspace' after ','");
-                return false;
-            }
-            return true;
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "expected 'align', 'addrspace', 'section', or '!dbg' after ','");
+            return false;
         }
     }
-}
 
-static bool parse_global_decl(Parser *p, PirLinkage linkage, bool is_weak_extern) {
-    uint32_t line = p->cur.line;
-    PirGlobal g;
-    memset(&g, 0, sizeof(g));
-    g.name           = p->cur.text;
-    g.src_line       = line;
-    g.linkage        = linkage;
-    g.is_weak_extern = is_weak_extern;
-    g.type           = pir_type_scalar(PIR_SCALAR_VOID);
-    g.dbg_id         = PIR_INVALID_ID;
-    advance_tok(p); /* @name */
-    if (!expect_tok(p, TOK_EQ, "'='")) return false;
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after data header");
+        return false;
+    }
 
-    if (is_ident(p, "alias")) {
-        advance_tok(p);
-        if (is_weak_extern || linkage == PIR_LINK_EXTERN) {
-            pir_diag_error(p->diag, line, 0u, "alias declaration cannot be extern");
-            return false;
-        }
-        if (p->cur.kind != TOK_GLOBAL) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected target @symbol after 'alias'");
-            return false;
-        }
-        PirAlias al;
-        al.name     = g.name;
-        al.target   = p->cur.text;
-        al.src_line = line;
-        al.linkage  = linkage;
-        advance_tok(p);
-        PIR_VEC_PUSH(&p->mod->aliases, al);
+    if (g.linkage == PIR_LINK_EXTERN) {
+        PIR_VEC_PUSH(&p->mod->globals, g);
         return true;
     }
 
-    if (is_ident(p, "data"))        g.seg = PIR_GSEG_RODATA;
-    else if (is_ident(p, "global")) g.seg = PIR_GSEG_DATA;
-    else if (is_ident(p, "tls"))    g.seg = PIR_GSEG_TLS;
-    else {
-        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'data', 'global', 'tls', or 'alias'");
+    skip_newlines(p);
+    PirGlobalItemVec items = {0};
+    while (!is_directive(p, "enddata") && p->cur.kind != TOK_EOF) {
+        if (!parse_data_item_line(p, &items)) {
+            PIR_VEC_FREE(&items);
+            return false;
+        }
+        skip_newlines(p);
+    }
+    if (!is_directive(p, "enddata")) {
+        PIR_VEC_FREE(&items);
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.enddata'");
         return false;
     }
     advance_tok(p);
-
-    if (!parse_global_clauses(p, &g, false)) return false;
-
-    PirGlobalItemVec items = {0};
-    if (p->cur.kind == TOK_LBRACE) {
-        g.is_braced = true;
-        if (!parse_global_braced_items(p, pir_type_scalar(PIR_SCALAR_F64), &items)) {
-            PIR_VEC_FREE(&items);
-            return false;
-        }
-    } else if (p->cur.kind == TOK_LBRACKET) {
-        /* Distinguish flattened LIR `global [<bytes>] = zeroinit` from HIR `[N x T]`. */
-        uint32_t bline = p->cur.line;
-        advance_tok(p);
-        if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u) {
-            PIR_VEC_FREE(&items);
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected array length integer");
-            return false;
-        }
-        uint64_t alen = p->cur.int_lo;
-        advance_tok(p);
-        if (match_tok(p, TOK_RBRACKET)) {
-            /* Flattened LIR byte-count zeroinit global: `[<bytes>] = zeroinit, align <n>` */
-            if (alen == 0u) {
-                PIR_VEC_FREE(&items);
-                pir_diag_error(p->diag, bline, 0u, "flattened zeroinit global size must be > 0");
-                return false;
-            }
-            g.has_type    = false;
-            g.is_zeroinit = true;
-            if (!expect_tok(p, TOK_EQ, "'='")) { PIR_VEC_FREE(&items); return false; }
-            if (!is_ident(p, "zeroinit")) {
-                PIR_VEC_FREE(&items);
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'zeroinit'");
-                return false;
-            }
-            advance_tok(p);
-            PirGlobalItem zi;
-            memset(&zi, 0, sizeof(zi));
-            zi.kind = PIR_GITEM_ZERO;
-            zi.len  = alen;
-            PIR_VEC_PUSH(&items, zi);
-        } else {
-            if (!is_ident(p, "x")) {
-                PIR_VEC_FREE(&items);
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 'x' or ']'");
-                return false;
-            }
-            advance_tok(p);
-            PirType elem;
-            if (!parse_type(p, &elem)) { PIR_VEC_FREE(&items); return false; }
-            if (!expect_tok(p, TOK_RBRACKET, "']'")) { PIR_VEC_FREE(&items); return false; }
-            g.has_type = true;
-            g.type = pir_type_agg(intern_anon_array(p, alen, elem, bline));
-            if (!parse_global_typed_init(p, &g, &items)) { PIR_VEC_FREE(&items); return false; }
-        }
-        if (!parse_global_clauses(p, &g, true)) { PIR_VEC_FREE(&items); return false; }
-    } else {
-        g.has_type = true;
-        if (!parse_type(p, &g.type)) { PIR_VEC_FREE(&items); return false; }
-        if (!parse_global_typed_init(p, &g, &items)) { PIR_VEC_FREE(&items); return false; }
-        if (!parse_global_clauses(p, &g, true)) { PIR_VEC_FREE(&items); return false; }
-    }
-
-    if (!parse_opt_dbg_attach(p, &g.dbg_id)) {
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
         PIR_VEC_FREE(&items);
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .enddata");
         return false;
     }
 
-    if (items.len > 0u) {
-        g.item_count = items.len;
-        g.items = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirGlobalItem, items.len);
-        memcpy(g.items, items.data, items.len * sizeof(PirGlobalItem));
+    if (g.has_type) {
+        if (items.len == 1u && items.data[0].kind == PIR_GITEM_ZERO && items.data[0].len == 0u) {
+            g.is_zeroinit = true;
+            g.is_braced   = false;
+        } else {
+            g.is_braced = (g.type.kind != PIR_TYPE_SCALAR);
+            if (items.len > 0u) {
+                g.item_count = items.len;
+                g.items = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirGlobalItem, items.len);
+                memcpy(g.items, items.data, items.len * sizeof(PirGlobalItem));
+            }
+        }
+    } else {
+        if (items.len == 1u && items.data[0].kind == PIR_GITEM_ZERO) {
+            g.is_zeroinit = true;
+            g.is_braced   = false;
+            g.flat_size   = items.data[0].len;
+            g.item_count  = 1u;
+            g.items       = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirGlobalItem, 1u);
+            g.items[0]    = items.data[0];
+        } else {
+            g.is_braced = true;
+            if (items.len > 0u) {
+                g.item_count = items.len;
+                g.items = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirGlobalItem, items.len);
+                memcpy(g.items, items.data, items.len * sizeof(PirGlobalItem));
+            }
+        }
     }
     PIR_VEC_FREE(&items);
     PIR_VEC_PUSH(&p->mod->globals, g);
     return true;
 }
 
-static bool parse_func_decl(Parser *p, PirLinkage linkage, bool is_weak_extern) {
+static bool parse_alias_decl(Parser *p) {
     uint32_t line = p->cur.line;
-    advance_tok(p); /* consume 'func' */
-    if (p->cur.kind != TOK_GLOBAL) {
-        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @function name");
+    advance_tok(p); /* consume '.alias' */
+    PirLinkage linkage = PIR_LINK_INTERNAL;
+    bool is_weak_extern = false;
+    parse_opt_linkage(p, &linkage, &is_weak_extern);
+    if (is_weak_extern || linkage == PIR_LINK_EXTERN) {
+        pir_diag_error(p->diag, line, 0u, "alias declaration cannot be extern");
         return false;
     }
+    if (p->cur.kind != TOK_GLOBAL) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected alias @symbol name");
+        return false;
+    }
+    PirAlias al;
+    al.name     = p->cur.text;
+    al.src_line = line;
+    al.linkage  = linkage;
+    advance_tok(p);
+    if (!expect_tok(p, TOK_COMMA, "','")) return false;
+    if (p->cur.kind != TOK_GLOBAL) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected target @symbol in .alias");
+        return false;
+    }
+    al.target = p->cur.text;
+    advance_tok(p);
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .alias directive");
+        return false;
+    }
+    PIR_VEC_PUSH(&p->mod->aliases, al);
+    return true;
+}
+
+static bool parse_proc_decl(Parser *p) {
+    uint32_t line = p->cur.line;
+    advance_tok(p); /* consume '.proc' */
 
     PirFunction fn;
     memset(&fn, 0, sizeof(fn));
-    fn.name           = p->cur.text;
-    fn.src_line       = line;
-    fn.linkage        = linkage;
-    fn.is_weak_extern = is_weak_extern;
-    fn.dbg_id         = PIR_INVALID_ID;
+    fn.src_line = line;
+    fn.dbg_id   = PIR_INVALID_ID;
+    parse_opt_linkage(p, &fn.linkage, &fn.is_weak_extern);
+
+    if (p->cur.kind != TOK_GLOBAL) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected @procedure name");
+        return false;
+    }
+    fn.name = p->cur.text;
     advance_tok(p);
 
-    bool is_extern = (linkage == PIR_LINK_EXTERN);
+    bool is_extern = (fn.linkage == PIR_LINK_EXTERN);
     if (!parse_param_list(p, !is_extern, &fn.params, &fn.param_count, &fn.is_variadic)) {
         return false;
     }
-    if (!expect_tok(p, TOK_ARROW, "'->'")) return false;
+    if (!expect_tok(p, TOK_COLON, "':'")) return false;
     if (!parse_ret_type_list(p, &fn.ret_type, &fn.ret_types, &fn.ret_count)) return false;
-    if (!parse_fn_cc_and_attrs(p, &fn.cc, &fn.attrs, &fn.section, &fn.cabi_ret)) return false;
-    if (!parse_opt_dbg_attach(p, &fn.dbg_id)) return false;
+    if (!parse_fn_cc_and_attrs(p, &fn.cc, &fn.attrs, &fn.section, &fn.cabi_ret, &fn.dbg_id)) return false;
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .proc header");
+        return false;
+    }
 
     PirFuncId func_idx = p->mod->funcs.len;
     PIR_VEC_PUSH(&p->mod->funcs, fn);
     PirFunction *f = &p->mod->funcs.data[func_idx];
 
-    if (match_tok(p, TOK_LBRACE)) {
-        f->is_defined = true;
-        if ((f->attrs & PIR_FATTR_NAKED) != 0u) {
-            skip_newlines(p);
-            if (!is_ident(p, "asm")) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                               "naked function body must contain a single 'asm \"...\"' directive");
-                return false;
-            }
-            advance_tok(p);
-            if (p->cur.kind != TOK_STRING || token_has_nul(&p->cur)) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected assembly string in naked function");
-                return false;
-            }
-            f->naked_asm = p->cur.text;
-            advance_tok(p);
-            skip_newlines(p);
-            if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
-            return true;
-        }
-        parser_reset_fn_tables(p);
-        /* Index 0 in locs is sentinel "no location". */
-        PirSourceLoc zero_loc = { 0u, 0u, 0u, PIR_INVALID_ID, PIR_INVALID_ID };
-        PIR_VEC_PUSH(&f->locs, zero_loc);
+    if (is_extern) {
+        return true;
+    }
 
-        /* Bind function parameters as ValueIds with def_block == PIR_INVALID_ID. */
-        for (uint32_t i = 0u; i < f->param_count; ++i) {
-            if (f->params[i].name) {
-                f->params[i].val_id = define_value(p, f, f->params[i].name, f->params[i].type,
-                                                   PIR_INVALID_ID, PIR_INVALID_ID, i, f->src_line);
-            }
+    f->is_defined = true;
+    skip_newlines(p);
+    if ((f->attrs & PIR_FATTR_NAKED) != 0u) {
+        if (!is_directive(p, "asm")) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "naked procedure body must contain a single '.asm \"...\"' directive");
+            return false;
         }
-
+        advance_tok(p);
+        if (p->cur.kind != TOK_STRING || token_has_nul(&p->cur)) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected assembly string in naked procedure");
+            return false;
+        }
+        f->naked_asm = p->cur.text;
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .asm in naked procedure");
+            return false;
+        }
         skip_newlines(p);
-        while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
-            if (p->cur.kind != TOK_LABEL) {
-                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected basic block label '.name:'");
-                return false;
-            }
-            const char *lbl = p->cur.text;
-            uint32_t bline  = p->cur.line;
-            if (!pir_symset_insert(&p->blk_syms, lbl)) {
-                pir_diag_error(p->diag, bline, 0u, "duplicate block label '.%s'", lbl);
-            }
-            PirBlock blk;
-            memset(&blk, 0, sizeof(blk));
-            blk.label    = lbl;
-            blk.src_line = bline;
-            PirBlockId blk_idx = f->blocks.len;
-            PIR_VEC_PUSH(&f->blocks, blk);
-            advance_tok(p);
+        if (!is_directive(p, "endproc")) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.endproc'");
+            return false;
+        }
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .endproc");
+            return false;
+        }
+        return true;
+    }
 
-            if (match_tok(p, TOK_LPAREN)) {
-                if (p->cur.kind != TOK_RPAREN) {
-                    do {
-                        if (p->cur.kind != TOK_LOCAL) {
-                            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected block param '%%name'");
-                            return false;
-                        }
-                        const char *pname = p->cur.text;
-                        uint32_t pline    = p->cur.line;
-                        advance_tok(p);
-                        if (!expect_tok(p, TOK_COLON, "':'")) return false;
-                        PirType pty;
-                        if (!parse_type(p, &pty)) return false;
-                        uint32_t pidx = f->blocks.data[blk_idx].params.len;
-                        PirValueId vid = define_value(p, f, pname, pty, blk_idx,
-                                                      PIR_INVALID_ID, pidx, pline);
-                        PIR_VEC_PUSH(&f->blocks.data[blk_idx].params, vid);
-                    } while (match_tok(p, TOK_COMMA));
-                }
-                if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
-            }
-            if (!expect_tok(p, TOK_COLON, "':'")) return false;
-            skip_newlines(p);
+    parser_reset_fn_tables(p);
+    /* Index 0 in locs is sentinel "no location". */
+    PirSourceLoc zero_loc = { 0u, 0u, 0u, PIR_INVALID_ID, PIR_INVALID_ID };
+    PIR_VEC_PUSH(&f->locs, zero_loc);
 
-            uint32_t cur_loc = 0u;
-            while (p->cur.kind != TOK_LABEL && p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
-                if (is_ident(p, "loc")) {
-                    advance_tok(p);
-                    if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
-                        p->cur.int_lo > UINT32_MAX) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit file id in loc");
+    /* Bind procedure parameters as ValueIds with def_block == PIR_INVALID_ID. */
+    for (uint32_t i = 0u; i < f->param_count; ++i) {
+        if (f->params[i].name) {
+            f->params[i].val_id = define_value(p, f, f->params[i].name, f->params[i].type,
+                                               PIR_INVALID_ID, PIR_INVALID_ID, i, f->src_line);
+        }
+    }
+
+    while (!is_directive(p, "endproc") && p->cur.kind != TOK_EOF) {
+        if (!is_block_label_start(p)) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected basic block label 'name:' or '.endproc'");
+            return false;
+        }
+        const char *lbl = p->cur.text;
+        uint32_t bline  = p->cur.line;
+        if (!pir_symset_insert(&p->blk_syms, lbl)) {
+            pir_diag_error(p->diag, bline, 0u, "duplicate block label '%s'", lbl);
+        }
+        PirBlock blk;
+        memset(&blk, 0, sizeof(blk));
+        blk.label    = lbl;
+        blk.src_line = bline;
+        PirBlockId blk_idx = f->blocks.len;
+        PIR_VEC_PUSH(&f->blocks, blk);
+        advance_tok(p);
+
+        if (match_tok(p, TOK_LPAREN)) {
+            if (p->cur.kind != TOK_RPAREN) {
+                do {
+                    if (p->cur.kind != TOK_LOCAL) {
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected block param '%%name'");
                         return false;
                     }
-                    PirSourceLoc loc;
-                    loc.file_id = (uint32_t)p->cur.int_lo;
+                    const char *pname = p->cur.text;
+                    uint32_t pline    = p->cur.line;
                     advance_tok(p);
-                    if (!expect_tok(p, TOK_COMMA, "','")) return false;
-                    if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
-                        p->cur.int_lo > UINT32_MAX) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit line in loc");
-                        return false;
-                    }
-                    loc.line = (uint32_t)p->cur.int_lo;
-                    advance_tok(p);
-                    if (!expect_tok(p, TOK_COMMA, "','")) return false;
-                    if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
-                        p->cur.int_lo > UINT32_MAX) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit col in loc");
-                        return false;
-                    }
-                    loc.col        = (uint32_t)p->cur.int_lo;
-                    loc.scope_id   = PIR_INVALID_ID;
-                    loc.inlined_at = PIR_INVALID_ID;
-                    advance_tok(p);
-                    while (match_tok(p, TOK_COMMA)) {
-                        if (is_ident(p, "scope")) {
-                            advance_tok(p);
-                            if (!parse_dbg_ref(p, &loc.scope_id)) return false;
-                        } else if (is_ident(p, "inlined_at")) {
-                            advance_tok(p);
-                            if (!parse_dbg_ref(p, &loc.inlined_at)) return false;
-                        } else {
-                            pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                           "expected 'scope' or 'inlined_at' in loc directive");
-                            return false;
-                        }
-                    }
-                    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
-                        pir_diag_error(p->diag, p->cur.line, p->cur.col,
-                                       "expected newline after loc directive");
-                        return false;
-                    }
-                    cur_loc = f->locs.len;
-                    PIR_VEC_PUSH(&f->locs, loc);
-                    skip_newlines(p);
-                    continue;
-                }
-                if (!parse_instruction(p, func_idx, blk_idx, cur_loc)) {
+                    if (!expect_tok(p, TOK_COLON, "':'")) return false;
+                    PirType pty;
+                    if (!parse_type(p, &pty)) return false;
+                    uint32_t pidx = f->blocks.data[blk_idx].params.len;
+                    PirValueId vid = define_value(p, f, pname, pty, blk_idx,
+                                                  PIR_INVALID_ID, pidx, pline);
+                    PIR_VEC_PUSH(&f->blocks.data[blk_idx].params, vid);
+                } while (match_tok(p, TOK_COMMA));
+            }
+            if (!expect_tok(p, TOK_RPAREN, "')'")) return false;
+        }
+        if (!expect_tok(p, TOK_COLON, "':'")) return false;
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after block label");
+            return false;
+        }
+        skip_newlines(p);
+
+        uint32_t cur_loc = 0u;
+        while (!is_block_label_start(p) && !is_directive(p, "endproc") && p->cur.kind != TOK_EOF) {
+            if (is_directive(p, "loc")) {
+                advance_tok(p);
+                if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                    p->cur.int_lo > UINT32_MAX) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit file id in .loc");
                     return false;
                 }
+                PirSourceLoc loc;
+                loc.file_id = (uint32_t)p->cur.int_lo;
+                advance_tok(p);
+                if (!expect_tok(p, TOK_COMMA, "','")) return false;
+                if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                    p->cur.int_lo > UINT32_MAX) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit line in .loc");
+                    return false;
+                }
+                loc.line = (uint32_t)p->cur.int_lo;
+                advance_tok(p);
+                if (!expect_tok(p, TOK_COMMA, "','")) return false;
+                if (p->cur.kind != TOK_INT || p->cur.int_neg || p->cur.int_hi != 0u ||
+                    p->cur.int_lo > UINT32_MAX) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected 32-bit col in .loc");
+                    return false;
+                }
+                loc.col        = (uint32_t)p->cur.int_lo;
+                loc.scope_id   = PIR_INVALID_ID;
+                loc.inlined_at = PIR_INVALID_ID;
+                advance_tok(p);
+                while (match_tok(p, TOK_COMMA)) {
+                    if (is_ident(p, "scope")) {
+                        advance_tok(p);
+                        if (!parse_dbg_ref(p, &loc.scope_id)) return false;
+                    } else if (is_ident(p, "inlined_at")) {
+                        advance_tok(p);
+                        if (!parse_dbg_ref(p, &loc.inlined_at)) return false;
+                    } else {
+                        pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                                       "expected 'scope' or 'inlined_at' in .loc directive");
+                        return false;
+                    }
+                }
+                if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                                   "expected newline after .loc directive");
+                    return false;
+                }
+                cur_loc = f->locs.len;
+                PIR_VEC_PUSH(&f->locs, loc);
                 skip_newlines(p);
+                continue;
             }
+            if (is_directive(p, "dbg_declare")) {
+                if (!parse_dbg_stmt(p, func_idx, blk_idx, cur_loc, PIR_OP_DBG_DECLARE)) return false;
+                skip_newlines(p);
+                continue;
+            }
+            if (is_directive(p, "dbg_value")) {
+                if (!parse_dbg_stmt(p, func_idx, blk_idx, cur_loc, PIR_OP_DBG_VALUE)) return false;
+                skip_newlines(p);
+                continue;
+            }
+            if (p->cur.kind == TOK_DOT_IDENT) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "unexpected directive '.%s' inside procedure", p->cur.text ? p->cur.text : "");
+                return false;
+            }
+            if (!parse_instruction(p, func_idx, blk_idx, cur_loc)) {
+                return false;
+            }
+            skip_newlines(p);
         }
-        if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
+    }
+    if (!is_directive(p, "endproc")) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.endproc'");
+        return false;
+    }
+    advance_tok(p);
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .endproc");
+        return false;
     }
     return true;
 }
@@ -3343,7 +3550,7 @@ static bool resolve_module(Parser *p) {
         }
         PirBlockId bid = PIR_INVALID_ID;
         if (!pir_symmap_get(&blk_map, pt->label, &bid)) {
-            pir_diag_error(p->diag, pt->line, 0u, "undefined block label '.%s'", pt->label);
+            pir_diag_error(p->diag, pt->line, 0u, "undefined block label '%s'", pt->label);
             continue;
         }
         PirInst *inst = &fn->insts.data[pt->inst_idx];
@@ -3677,7 +3884,7 @@ static bool resolve_module(Parser *p) {
     free(ht_head);
     free(ht_next);
 
-    /* 5b. Propagate non-zero ptr<N> address spaces through pointer-preserving ops. */
+    /* 5b. Propagate non-zero ptr(N) address spaces through pointer-preserving ops. */
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
         PirFunction *fn = &mod->funcs.data[fi];
         bool changed = true;
@@ -3699,6 +3906,21 @@ static bool resolve_module(Parser *p) {
                     inst->operands[0].type.u.scalar == PIR_SCALAR_PTR &&
                     inst->results[0] < fn->values.len) {
                     uint16_t as = inst->operands[0].type.addrspace;
+                    if (fn->values.data[inst->results[0]].type.addrspace != as) {
+                        fn->values.data[inst->results[0]].type.addrspace = as;
+                        changed = true;
+                    }
+                } else if (inst->op == PIR_OP_COPY &&
+                           inst->ty.kind == PIR_TYPE_SCALAR &&
+                           inst->ty.u.scalar == PIR_SCALAR_PTR &&
+                           inst->ty.addrspace == 0u &&
+                           inst->operand_count >= 1u &&
+                           inst->operands[0].type.kind == PIR_TYPE_SCALAR &&
+                           inst->operands[0].type.u.scalar == PIR_SCALAR_PTR &&
+                           inst->operands[0].type.addrspace != 0u &&
+                           inst->results[0] < fn->values.len) {
+                    uint16_t as = inst->operands[0].type.addrspace;
+                    inst->ty.addrspace = as;
                     if (fn->values.data[inst->results[0]].type.addrspace != as) {
                         fn->values.data[inst->results[0]].type.addrspace = as;
                         changed = true;
@@ -3751,24 +3973,23 @@ static bool parse_dbg_i64(Parser *p, int64_t *out) {
         pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected signed 64-bit integer in debug record");
         return false;
     }
-    *out = p->cur.int_neg ? -(int64_t)p->cur.int_lo : (int64_t)p->cur.int_lo;
+    uint64_t mag = p->cur.int_lo;
+    if (p->cur.int_neg ? (mag > (uint64_t)INT64_MAX + 1u) : (mag > (uint64_t)INT64_MAX)) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "signed 64-bit integer out of range in debug record");
+        return false;
+    }
+    *out = p->cur.int_neg ? (int64_t)(UINT64_C(0) - mag) : (int64_t)mag;
     advance_tok(p);
     return true;
 }
 
 static bool parse_dbg_decl(Parser *p) {
     uint32_t line = p->cur.line;
-    const char *id_name = p->cur.text;
-    advance_tok(p); /* !id */
-    if (!expect_tok(p, TOK_EQ, "'='")) return false;
-    if (p->cur.kind != TOK_IDENT || !p->cur.text) {
-        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected dbg_<kind> after '='");
-        return false;
-    }
+    const char *dir_name = p->cur.text;
     static const struct { const char *name; PirDbgKind kind; } kinds[] = {
         { "dbg_cu",        PIR_DBG_CU        },
         { "dbg_namespace", PIR_DBG_NAMESPACE },
-        { "dbg_func",      PIR_DBG_FUNC      },
+        { "dbg_proc",      PIR_DBG_FUNC      },
         { "dbg_scope",     PIR_DBG_SCOPE     },
         { "dbg_loc",       PIR_DBG_LOC       },
         { "dbg_base",      PIR_DBG_BASE      },
@@ -3777,18 +3998,25 @@ static bool parse_dbg_decl(Parser *p) {
         { "dbg_composite", PIR_DBG_COMPOSITE },
         { "dbg_enum",      PIR_DBG_ENUM      },
         { "dbg_subrange",  PIR_DBG_SUBRANGE  },
-        { "dbg_func_type", PIR_DBG_FUNC_TYPE },
+        { "dbg_proc_type", PIR_DBG_FUNC_TYPE },
         { "dbg_global",    PIR_DBG_GLOBAL    },
         { "dbg_var",       PIR_DBG_VAR       }
     };
     PirDbgKind kind = PIR_DBG_NONE;
     for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-        if (strcmp(p->cur.text, kinds[i].name) == 0) { kind = kinds[i].kind; break; }
+        if (strcmp(dir_name, kinds[i].name) == 0) { kind = kinds[i].kind; break; }
     }
     if (kind == PIR_DBG_NONE) {
-        pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown debug record kind '%s'", p->cur.text);
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown debug directive '.%s'", dir_name);
         return false;
     }
+    advance_tok(p);
+
+    if (p->cur.kind != TOK_META) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected metadata '!id' after '.%s'", dir_name);
+        return false;
+    }
+    const char *id_name = p->cur.text;
     advance_tok(p);
 
     PirDbgId id = intern_dbg_id(p, id_name, line);
@@ -3818,17 +4046,15 @@ static bool parse_dbg_decl(Parser *p) {
         case PIR_DBG_NONE: case PIR_DBG_CU: case PIR_DBG_BASE: case PIR_DBG_COMPOSITE: break;
     }
 
-    if (!expect_tok(p, TOK_LBRACE, "'{'")) return false;
-    skip_newlines(p);
-    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
+    while (match_tok(p, TOK_COMMA)) {
         if (p->cur.kind != TOK_IDENT || !p->cur.text) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected field name in debug record");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected field name in .%s", dir_name);
             return false;
         }
         const char *k = p->cur.text;
         uint32_t fline = p->cur.line;
         advance_tok(p);
-        if (!expect_tok(p, TOK_COLON, "':'")) return false;
+        if (!expect_tok(p, TOK_EQ, "'='")) return false;
 
         bool ok = false;
         if (kind == PIR_DBG_CU) {
@@ -3836,13 +4062,13 @@ static bool parse_dbg_decl(Parser *p) {
             else if (strcmp(k, "lang") == 0)     ok = parse_dbg_str(p, &rec.u.cu.lang);
             else if (strcmp(k, "dir") == 0)      ok = parse_dbg_str(p, &rec.u.cu.dir);
             else if (strcmp(k, "opt") == 0)      ok = parse_dbg_u32(p, &rec.u.cu.opt);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_cu", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_cu", k);
         } else if (kind == PIR_DBG_NAMESPACE) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.ns.name);
             else if (strcmp(k, "parent") == 0)   ok = parse_dbg_ref(p, &rec.u.ns.parent);
             else if (strcmp(k, "file") == 0)     ok = parse_dbg_u32(p, &rec.u.ns.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.ns.line);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_namespace", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_namespace", k);
         } else if (kind == PIR_DBG_FUNC) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.func.name);
             else if (strcmp(k, "link") == 0)     ok = parse_dbg_str(p, &rec.u.func.link);
@@ -3850,33 +4076,33 @@ static bool parse_dbg_decl(Parser *p) {
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.func.line);
             else if (strcmp(k, "type") == 0)     ok = parse_dbg_ref(p, &rec.u.func.type_id);
             else if (strcmp(k, "scope") == 0)    ok = parse_dbg_ref(p, &rec.u.func.scope);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_func", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_proc", k);
         } else if (kind == PIR_DBG_SCOPE) {
             if (strcmp(k, "parent") == 0)        ok = parse_dbg_ref(p, &rec.u.scope.parent);
             else if (strcmp(k, "file") == 0)     ok = parse_dbg_u32(p, &rec.u.scope.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.scope.line);
             else if (strcmp(k, "col") == 0)      ok = parse_dbg_u32(p, &rec.u.scope.col);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_scope", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_scope", k);
         } else if (kind == PIR_DBG_LOC) {
             if (strcmp(k, "file") == 0)          ok = parse_dbg_u32(p, &rec.u.loc.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.loc.line);
             else if (strcmp(k, "col") == 0)      ok = parse_dbg_u32(p, &rec.u.loc.col);
             else if (strcmp(k, "scope") == 0)    ok = parse_dbg_ref(p, &rec.u.loc.scope);
             else if (strcmp(k, "inlined_at") == 0) ok = parse_dbg_ref(p, &rec.u.loc.inlined_at);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_loc", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_loc", k);
         } else if (kind == PIR_DBG_BASE) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.base.name);
             else if (strcmp(k, "bits") == 0)     ok = parse_dbg_u32(p, &rec.u.base.bits);
             else if (strcmp(k, "enc") == 0) {
-                if (is_ident(p, "signed"))        { rec.u.base.enc = PIR_DBG_ENC_SIGNED; ok = true; advance_tok(p); }
-                else if (is_ident(p, "unsigned")) { rec.u.base.enc = PIR_DBG_ENC_UNSIGNED; ok = true; advance_tok(p); }
-                else if (is_ident(p, "float"))    { rec.u.base.enc = PIR_DBG_ENC_FLOAT; ok = true; advance_tok(p); }
-                else if (is_ident(p, "bool"))     { rec.u.base.enc = PIR_DBG_ENC_BOOL; ok = true; advance_tok(p); }
-                else if (is_ident(p, "char"))     { rec.u.base.enc = PIR_DBG_ENC_CHAR; ok = true; advance_tok(p); }
-                else if (is_ident(p, "utf"))      { rec.u.base.enc = PIR_DBG_ENC_UTF; ok = true; advance_tok(p); }
-                else if (is_ident(p, "address"))  { rec.u.base.enc = PIR_DBG_ENC_ADDRESS; ok = true; advance_tok(p); }
-                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown dbg_base encoding");
-            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_base", k);
+                if (is_ident(p, "signed"))          { rec.u.base.enc = PIR_DBG_ENC_SIGNED; ok = true; advance_tok(p); }
+                else if (is_ident(p, "unsigned"))   { rec.u.base.enc = PIR_DBG_ENC_UNSIGNED; ok = true; advance_tok(p); }
+                else if (is_ident(p, "float"))      { rec.u.base.enc = PIR_DBG_ENC_FLOAT; ok = true; advance_tok(p); }
+                else if (is_ident(p, "bool"))       { rec.u.base.enc = PIR_DBG_ENC_BOOL; ok = true; advance_tok(p); }
+                else if (is_ident(p, "char"))       { rec.u.base.enc = PIR_DBG_ENC_CHAR; ok = true; advance_tok(p); }
+                else if (is_ident(p, "utf"))        { rec.u.base.enc = PIR_DBG_ENC_UTF; ok = true; advance_tok(p); }
+                else if (is_ident(p, "address"))    { rec.u.base.enc = PIR_DBG_ENC_ADDRESS; ok = true; advance_tok(p); }
+                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown .dbg_base encoding");
+            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_base", k);
         } else if (kind == PIR_DBG_DERIVED) {
             if (strcmp(k, "kind") == 0) {
                 if (is_ident(p, "ptr"))           { rec.u.derived.dkind = PIR_DBG_DER_PTR; ok = true; advance_tok(p); }
@@ -3885,148 +4111,60 @@ static bool parse_dbg_decl(Parser *p) {
                 else if (is_ident(p, "volatile")) { rec.u.derived.dkind = PIR_DBG_DER_VOLATILE; ok = true; advance_tok(p); }
                 else if (is_ident(p, "restrict")) { rec.u.derived.dkind = PIR_DBG_DER_RESTRICT; ok = true; advance_tok(p); }
                 else if (is_ident(p, "typedef"))  { rec.u.derived.dkind = PIR_DBG_DER_TYPEDEF; ok = true; advance_tok(p); }
-                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown dbg_derived kind");
+                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown .dbg_derived kind");
             } else if (strcmp(k, "base") == 0) {
                 if (is_ident(p, "void")) { rec.u.derived.base = PIR_INVALID_ID; ok = true; advance_tok(p); }
                 else ok = parse_dbg_ref(p, &rec.u.derived.base);
             } else if (strcmp(k, "name") == 0)   ok = parse_dbg_str(p, &rec.u.derived.name);
             else if (strcmp(k, "bits") == 0)     ok = parse_dbg_u32(p, &rec.u.derived.bits);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_derived", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_derived", k);
         } else if (kind == PIR_DBG_ARRAY) {
             if (strcmp(k, "elem") == 0)          ok = parse_dbg_ref(p, &rec.u.array.elem);
             else if (strcmp(k, "len") == 0)      { ok = parse_dbg_u64(p, &rec.u.array.len); rec.u.array.has_len = ok; }
             else if (strcmp(k, "lower") == 0)    { ok = parse_dbg_i64(p, &rec.u.array.lower); rec.u.array.has_lower = ok; }
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_array", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_array", k);
         } else if (kind == PIR_DBG_COMPOSITE) {
             if (strcmp(k, "kind") == 0) {
                 if (is_ident(p, "struct"))       { rec.u.composite.ckind = PIR_DBG_COMP_STRUCT; ok = true; advance_tok(p); }
                 else if (is_ident(p, "union"))   { rec.u.composite.ckind = PIR_DBG_COMP_UNION; ok = true; advance_tok(p); }
                 else if (is_ident(p, "class"))   { rec.u.composite.ckind = PIR_DBG_COMP_CLASS; ok = true; advance_tok(p); }
                 else if (is_ident(p, "tuple"))   { rec.u.composite.ckind = PIR_DBG_COMP_TUPLE; ok = true; advance_tok(p); }
-                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown dbg_composite kind");
+                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown .dbg_composite kind");
             } else if (strcmp(k, "name") == 0)   ok = parse_dbg_str(p, &rec.u.composite.name);
             else if (strcmp(k, "bytes") == 0)    ok = parse_dbg_u64(p, &rec.u.composite.bytes);
             else if (strcmp(k, "align") == 0)    ok = parse_dbg_u32(p, &rec.u.composite.align);
             else if (strcmp(k, "file") == 0)     ok = parse_dbg_u32(p, &rec.u.composite.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.composite.line);
-            else if (strcmp(k, "members") == 0) {
-                if (!expect_tok(p, TOK_LBRACKET, "'['")) return false;
-                skip_newlines(p);
-                PIR_VEC(PirDbgMember) mv = { NULL, 0u, 0u };
-                ok = true;
-                while (p->cur.kind != TOK_RBRACKET && p->cur.kind != TOK_EOF) {
-                    if (!expect_tok(p, TOK_LBRACE, "'{'")) { ok = false; break; }
-                    PirDbgMember mb;
-                    memset(&mb, 0, sizeof(mb));
-                    mb.type_id = PIR_INVALID_ID;
-                    skip_newlines(p);
-                    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
-                        if (p->cur.kind != TOK_IDENT || !p->cur.text) { ok = false; pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected member field"); break; }
-                        const char *mk = p->cur.text;
-                        advance_tok(p);
-                        if (!expect_tok(p, TOK_COLON, "':'")) { ok = false; break; }
-                        if (strcmp(mk, "name") == 0)            ok = parse_dbg_str(p, &mb.name);
-                        else if (strcmp(mk, "type") == 0)       ok = parse_dbg_ref(p, &mb.type_id);
-                        else if (strcmp(mk, "offset") == 0)     ok = parse_dbg_u64(p, &mb.offset);
-                        else if (strcmp(mk, "bit_offset") == 0) { ok = parse_dbg_u32(p, &mb.bit_offset); mb.has_bitfield = true; }
-                        else if (strcmp(mk, "bit_size") == 0)   { ok = parse_dbg_u32(p, &mb.bit_size); mb.has_bitfield = true; }
-                        else { pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown member field '%s'", mk); ok = false; }
-                        if (!ok) break;
-                        skip_newlines(p);
-                        if (!match_tok(p, TOK_COMMA)) break;
-                        skip_newlines(p);
-                    }
-                    if (!ok || !expect_tok(p, TOK_RBRACE, "'}'")) { ok = false; break; }
-                    PIR_VEC_PUSH(&mv, mb);
-                    skip_newlines(p);
-                    if (!match_tok(p, TOK_COMMA)) break;
-                    skip_newlines(p);
-                }
-                if (ok && expect_tok(p, TOK_RBRACKET, "']'")) {
-                    if (mv.len > 0u) {
-                        rec.u.composite.member_count = mv.len;
-                        rec.u.composite.members = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgMember, mv.len);
-                        memcpy(rec.u.composite.members, mv.data, mv.len * sizeof(PirDbgMember));
-                    }
-                } else {
-                    ok = false;
-                }
-                PIR_VEC_FREE(&mv);
-            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_composite", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_composite", k);
         } else if (kind == PIR_DBG_ENUM) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.en.name);
             else if (strcmp(k, "base") == 0)     ok = parse_dbg_ref(p, &rec.u.en.base);
             else if (strcmp(k, "bytes") == 0)    ok = parse_dbg_u64(p, &rec.u.en.bytes);
             else if (strcmp(k, "file") == 0)     ok = parse_dbg_u32(p, &rec.u.en.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.en.line);
-            else if (strcmp(k, "variants") == 0) {
-                if (!expect_tok(p, TOK_LBRACKET, "'['")) return false;
-                skip_newlines(p);
-                PIR_VEC(PirDbgVariant) vv = { NULL, 0u, 0u };
-                ok = true;
-                while (p->cur.kind != TOK_RBRACKET && p->cur.kind != TOK_EOF) {
-                    if (!expect_tok(p, TOK_LBRACE, "'{'")) { ok = false; break; }
-                    PirDbgVariant vr;
-                    memset(&vr, 0, sizeof(vr));
-                    vr.type_id = PIR_INVALID_ID;
-                    skip_newlines(p);
-                    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF) {
-                        if (p->cur.kind != TOK_IDENT || !p->cur.text) { ok = false; pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected variant field"); break; }
-                        const char *vk = p->cur.text;
-                        advance_tok(p);
-                        if (!expect_tok(p, TOK_COLON, "':'")) { ok = false; break; }
-                        if (strcmp(vk, "name") == 0)        ok = parse_dbg_str(p, &vr.name);
-                        else if (strcmp(vk, "value") == 0)  ok = parse_dbg_i64(p, &vr.value);
-                        else if (strcmp(vk, "disc") == 0)   { ok = parse_dbg_i64(p, &vr.value); vr.is_tagged = true; }
-                        else if (strcmp(vk, "type") == 0)   { ok = parse_dbg_ref(p, &vr.type_id); vr.is_tagged = true; }
-                        else if (strcmp(vk, "offset") == 0) { ok = parse_dbg_u64(p, &vr.offset); vr.is_tagged = true; }
-                        else { pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown variant field '%s'", vk); ok = false; }
-                        if (!ok) break;
-                        skip_newlines(p);
-                        if (!match_tok(p, TOK_COMMA)) break;
-                        skip_newlines(p);
-                    }
-                    if (!ok || !expect_tok(p, TOK_RBRACE, "'}'")) { ok = false; break; }
-                    PIR_VEC_PUSH(&vv, vr);
-                    skip_newlines(p);
-                    if (!match_tok(p, TOK_COMMA)) break;
-                    skip_newlines(p);
-                }
-                if (ok && expect_tok(p, TOK_RBRACKET, "']'")) {
-                    if (vv.len > 0u) {
-                        rec.u.en.variant_count = vv.len;
-                        rec.u.en.variants = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgVariant, vv.len);
-                        memcpy(rec.u.en.variants, vv.data, vv.len * sizeof(PirDbgVariant));
-                    }
-                } else {
-                    ok = false;
-                }
-                PIR_VEC_FREE(&vv);
-            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_enum", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_enum", k);
         } else if (kind == PIR_DBG_SUBRANGE) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.subrange.name);
             else if (strcmp(k, "base") == 0)     ok = parse_dbg_ref(p, &rec.u.subrange.base);
             else if (strcmp(k, "lo") == 0)       ok = parse_dbg_i64(p, &rec.u.subrange.lo);
             else if (strcmp(k, "hi") == 0)       ok = parse_dbg_i64(p, &rec.u.subrange.hi);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_subrange", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_subrange", k);
         } else if (kind == PIR_DBG_FUNC_TYPE) {
             if (strcmp(k, "ret") == 0) {
                 if (is_ident(p, "void")) { rec.u.func_type.ret = PIR_INVALID_ID; ok = true; advance_tok(p); }
                 else ok = parse_dbg_ref(p, &rec.u.func_type.ret);
             } else if (strcmp(k, "params") == 0) {
-                if (!expect_tok(p, TOK_LBRACKET, "'['")) return false;
-                skip_newlines(p);
+                if (!expect_tok(p, TOK_LPAREN, "'('")) return false;
                 PIR_VEC(PirDbgId) pv = { NULL, 0u, 0u };
                 ok = true;
-                while (p->cur.kind != TOK_RBRACKET && p->cur.kind != TOK_EOF) {
-                    PirDbgId pid = PIR_INVALID_ID;
-                    if (!parse_dbg_ref(p, &pid)) { ok = false; break; }
-                    PIR_VEC_PUSH(&pv, pid);
-                    skip_newlines(p);
-                    if (!match_tok(p, TOK_COMMA)) break;
-                    skip_newlines(p);
+                if (p->cur.kind != TOK_RPAREN) {
+                    do {
+                        PirDbgId pid = PIR_INVALID_ID;
+                        if (!parse_dbg_ref(p, &pid)) { ok = false; break; }
+                        PIR_VEC_PUSH(&pv, pid);
+                    } while (match_tok(p, TOK_COMMA));
                 }
-                if (ok && expect_tok(p, TOK_RBRACKET, "']'")) {
+                if (ok && expect_tok(p, TOK_RPAREN, "')'")) {
                     if (pv.len > 0u) {
                         rec.u.func_type.param_count = pv.len;
                         rec.u.func_type.params = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgId, pv.len);
@@ -4036,14 +4174,14 @@ static bool parse_dbg_decl(Parser *p) {
                     ok = false;
                 }
                 PIR_VEC_FREE(&pv);
-            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_func_type", k);
+            } else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_proc_type", k);
         } else if (kind == PIR_DBG_GLOBAL) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.global.name);
             else if (strcmp(k, "type") == 0)     ok = parse_dbg_ref(p, &rec.u.global.type_id);
             else if (strcmp(k, "file") == 0)     ok = parse_dbg_u32(p, &rec.u.global.file);
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.global.line);
             else if (strcmp(k, "scope") == 0)    ok = parse_dbg_ref(p, &rec.u.global.scope);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_global", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_global", k);
         } else if (kind == PIR_DBG_VAR) {
             if (strcmp(k, "name") == 0)          ok = parse_dbg_str(p, &rec.u.var.name);
             else if (strcmp(k, "type") == 0)     ok = parse_dbg_ref(p, &rec.u.var.type_id);
@@ -4051,14 +4189,130 @@ static bool parse_dbg_decl(Parser *p) {
             else if (strcmp(k, "line") == 0)     ok = parse_dbg_u32(p, &rec.u.var.line);
             else if (strcmp(k, "scope") == 0)    ok = parse_dbg_ref(p, &rec.u.var.scope);
             else if (strcmp(k, "arg") == 0)      ok = parse_dbg_u32(p, &rec.u.var.arg);
-            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in dbg_var", k);
+            else pir_diag_error(p->diag, fline, 0u, "unknown field '%s' in .dbg_var", k);
         }
         if (!ok) return false;
-        skip_newlines(p);
-        if (!match_tok(p, TOK_COMMA)) break;
-        skip_newlines(p);
     }
-    if (!expect_tok(p, TOK_RBRACE, "'}'")) return false;
+
+    if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+        pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .%s directive", dir_name);
+        return false;
+    }
+
+    if (kind == PIR_DBG_COMPOSITE) {
+        skip_newlines(p);
+        PIR_VEC(PirDbgMember) mv = { NULL, 0u, 0u };
+        while (!is_directive(p, "enddbg") && p->cur.kind != TOK_EOF) {
+            if (!is_directive(p, "dbg_member")) {
+                PIR_VEC_FREE(&mv);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.dbg_member' or '.enddbg'");
+                return false;
+            }
+            advance_tok(p);
+            PirDbgMember mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.type_id = PIR_INVALID_ID;
+            do {
+                if (p->cur.kind != TOK_IDENT || !p->cur.text) {
+                    PIR_VEC_FREE(&mv);
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected member field name");
+                    return false;
+                }
+                const char *mk = p->cur.text;
+                advance_tok(p);
+                if (!expect_tok(p, TOK_EQ, "'='")) { PIR_VEC_FREE(&mv); return false; }
+                bool ok = false;
+                if (strcmp(mk, "name") == 0)            ok = parse_dbg_str(p, &mb.name);
+                else if (strcmp(mk, "type") == 0)       ok = parse_dbg_ref(p, &mb.type_id);
+                else if (strcmp(mk, "offset") == 0)     ok = parse_dbg_u64(p, &mb.offset);
+                else if (strcmp(mk, "bit_offset") == 0) { ok = parse_dbg_u32(p, &mb.bit_offset); mb.has_bitfield = true; }
+                else if (strcmp(mk, "bit_size") == 0)   { ok = parse_dbg_u32(p, &mb.bit_size); mb.has_bitfield = true; }
+                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown member field '%s'", mk);
+                if (!ok) { PIR_VEC_FREE(&mv); return false; }
+            } while (match_tok(p, TOK_COMMA));
+            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+                PIR_VEC_FREE(&mv);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .dbg_member");
+                return false;
+            }
+            PIR_VEC_PUSH(&mv, mb);
+            skip_newlines(p);
+        }
+        if (!is_directive(p, "enddbg")) {
+            PIR_VEC_FREE(&mv);
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.enddbg'");
+            return false;
+        }
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            PIR_VEC_FREE(&mv);
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .enddbg");
+            return false;
+        }
+        if (mv.len > 0u) {
+            rec.u.composite.member_count = mv.len;
+            rec.u.composite.members = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgMember, mv.len);
+            memcpy(rec.u.composite.members, mv.data, mv.len * sizeof(PirDbgMember));
+        }
+        PIR_VEC_FREE(&mv);
+    } else if (kind == PIR_DBG_ENUM) {
+        skip_newlines(p);
+        PIR_VEC(PirDbgVariant) vv = { NULL, 0u, 0u };
+        while (!is_directive(p, "enddbg") && p->cur.kind != TOK_EOF) {
+            if (!is_directive(p, "dbg_variant")) {
+                PIR_VEC_FREE(&vv);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.dbg_variant' or '.enddbg'");
+                return false;
+            }
+            advance_tok(p);
+            PirDbgVariant vr;
+            memset(&vr, 0, sizeof(vr));
+            vr.type_id = PIR_INVALID_ID;
+            do {
+                if (p->cur.kind != TOK_IDENT || !p->cur.text) {
+                    PIR_VEC_FREE(&vv);
+                    pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected variant field name");
+                    return false;
+                }
+                const char *vk = p->cur.text;
+                advance_tok(p);
+                if (!expect_tok(p, TOK_EQ, "'='")) { PIR_VEC_FREE(&vv); return false; }
+                bool ok = false;
+                if (strcmp(vk, "name") == 0)        ok = parse_dbg_str(p, &vr.name);
+                else if (strcmp(vk, "value") == 0)  ok = parse_dbg_i64(p, &vr.value);
+                else if (strcmp(vk, "disc") == 0)   { ok = parse_dbg_i64(p, &vr.value); vr.is_tagged = true; }
+                else if (strcmp(vk, "type") == 0)   { ok = parse_dbg_ref(p, &vr.type_id); vr.is_tagged = true; }
+                else if (strcmp(vk, "offset") == 0) { ok = parse_dbg_u64(p, &vr.offset); vr.is_tagged = true; }
+                else pir_diag_error(p->diag, p->cur.line, p->cur.col, "unknown variant field '%s'", vk);
+                if (!ok) { PIR_VEC_FREE(&vv); return false; }
+            } while (match_tok(p, TOK_COMMA));
+            if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+                PIR_VEC_FREE(&vv);
+                pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .dbg_variant");
+                return false;
+            }
+            PIR_VEC_PUSH(&vv, vr);
+            skip_newlines(p);
+        }
+        if (!is_directive(p, "enddbg")) {
+            PIR_VEC_FREE(&vv);
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected '.enddbg'");
+            return false;
+        }
+        advance_tok(p);
+        if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF) {
+            PIR_VEC_FREE(&vv);
+            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected newline after .enddbg");
+            return false;
+        }
+        if (vv.len > 0u) {
+            rec.u.en.variant_count = vv.len;
+            rec.u.en.variants = PIR_ARENA_NEW_ARRAY(&p->mod->arena, PirDbgVariant, vv.len);
+            memcpy(rec.u.en.variants, vv.data, vv.len * sizeof(PirDbgVariant));
+        }
+        PIR_VEC_FREE(&vv);
+    }
+
     p->mod->dbg_recs.data[id] = rec;
     return true;
 }
@@ -4074,8 +4328,8 @@ bool pir_parse_module(const char *src, size_t len, const char *filename,
     advance_tok(&p);
     skip_newlines(&p);
 
-    /* Optional leading `target "<triple>"`. */
-    if (is_ident(&p, "target")) {
+    /* Optional leading `.target "<triple>"`. */
+    if (is_directive(&p, "target")) {
         advance_tok(&p);
         if (p.cur.kind != TOK_STRING || token_has_nul(&p.cur)) {
             pir_diag_error(diag, p.cur.line, p.cur.col, "expected target triple string");
@@ -4083,11 +4337,15 @@ bool pir_parse_module(const char *src, size_t len, const char *filename,
         }
         mod->target_triple = p.cur.text;
         advance_tok(&p);
+        if (p.cur.kind != TOK_NEWLINE && p.cur.kind != TOK_EOF) {
+            pir_diag_error(diag, p.cur.line, p.cur.col, "expected newline after .target directive");
+            goto done;
+        }
         skip_newlines(&p);
     }
 
     while (p.cur.kind != TOK_EOF && !pir_diag_has_errors(diag)) {
-        if (is_ident(&p, "file")) {
+        if (is_directive(&p, "file")) {
             advance_tok(&p);
             if (p.cur.kind != TOK_INT || p.cur.int_neg || p.cur.int_hi != 0u ||
                 p.cur.int_lo > UINT32_MAX) {
@@ -4097,57 +4355,50 @@ bool pir_parse_module(const char *src, size_t len, const char *filename,
             PirFileDecl fd;
             fd.id = (uint32_t)p.cur.int_lo;
             advance_tok(&p);
+            if (!expect_tok(&p, TOK_COMMA, "','")) break;
             if (p.cur.kind != TOK_STRING || token_has_nul(&p.cur) || token_has_newline(&p.cur)) {
                 pir_diag_error(diag, p.cur.line, p.cur.col, "expected valid file path string");
                 break;
             }
             fd.path = p.cur.text;
             advance_tok(&p);
+            if (p.cur.kind != TOK_NEWLINE && p.cur.kind != TOK_EOF) {
+                pir_diag_error(diag, p.cur.line, p.cur.col, "expected newline after .file directive");
+                break;
+            }
             PIR_VEC_PUSH(&mod->files, fd);
-        } else if (is_ident(&p, "type")) {
+        } else if (is_directive(&p, "type")) {
             if (!parse_type_decl(&p)) break;
-        } else if (is_ident(&p, "sig")) {
+        } else if (is_directive(&p, "sig")) {
             if (!parse_sig_decl(&p)) break;
-        } else if (is_ident(&p, "asm")) {
+        } else if (is_directive(&p, "rodata")) {
+            if (!parse_data_decl(&p, PIR_GSEG_RODATA)) break;
+        } else if (is_directive(&p, "data")) {
+            if (!parse_data_decl(&p, PIR_GSEG_DATA)) break;
+        } else if (is_directive(&p, "tls")) {
+            if (!parse_data_decl(&p, PIR_GSEG_TLS)) break;
+        } else if (is_directive(&p, "alias")) {
+            if (!parse_alias_decl(&p)) break;
+        } else if (is_directive(&p, "asm")) {
             advance_tok(&p);
             if (p.cur.kind != TOK_STRING || token_has_nul(&p.cur)) {
-                pir_diag_error(diag, p.cur.line, p.cur.col, "expected assembly string after 'asm'");
+                pir_diag_error(diag, p.cur.line, p.cur.col, "expected assembly string after '.asm'");
                 break;
             }
             PIR_VEC_PUSH(&mod->module_asms, p.cur.text);
             advance_tok(&p);
-        } else if (p.cur.kind == TOK_META) {
-            if (!parse_dbg_decl(&p)) break;
-        } else {
-            PirLinkage linkage = PIR_LINK_INTERNAL;
-            bool is_weak_extern = false;
-            if (is_ident(&p, "export")) {
-                linkage = PIR_LINK_EXPORT;
-                advance_tok(&p);
-            } else if (is_ident(&p, "hidden")) {
-                linkage = PIR_LINK_HIDDEN;
-                advance_tok(&p);
-            } else if (is_ident(&p, "weak")) {
-                linkage = PIR_LINK_WEAK;
-                advance_tok(&p);
-                if (is_ident(&p, "extern")) {
-                    linkage = PIR_LINK_EXTERN;
-                    is_weak_extern = true;
-                    advance_tok(&p);
-                }
-            } else if (is_ident(&p, "extern")) {
-                linkage = PIR_LINK_EXTERN;
-                advance_tok(&p);
-            }
-
-            if (is_ident(&p, "func")) {
-                if (!parse_func_decl(&p, linkage, is_weak_extern)) break;
-            } else if (p.cur.kind == TOK_GLOBAL) {
-                if (!parse_global_decl(&p, linkage, is_weak_extern)) break;
-            } else {
-                pir_diag_error(diag, p.cur.line, p.cur.col, "unexpected top-level token");
+            if (p.cur.kind != TOK_NEWLINE && p.cur.kind != TOK_EOF) {
+                pir_diag_error(diag, p.cur.line, p.cur.col, "expected newline after .asm directive");
                 break;
             }
+        } else if (is_directive(&p, "proc")) {
+            if (!parse_proc_decl(&p)) break;
+        } else if (p.cur.kind == TOK_DOT_IDENT && !p.cur.attached &&
+                   p.cur.text && strncmp(p.cur.text, "dbg_", 4) == 0) {
+            if (!parse_dbg_decl(&p)) break;
+        } else {
+            pir_diag_error(diag, p.cur.line, p.cur.col, "unexpected top-level token");
+            break;
         }
         skip_newlines(&p);
     }

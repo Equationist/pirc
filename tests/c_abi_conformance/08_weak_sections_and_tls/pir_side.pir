@@ -1,43 +1,40 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-// 1. Custom Mach-O section entries (little-endian 0xCAFE0001 and 0xCAFE0002)
-export @pir_reg_1 = data align 8 section "__DATA,__pir_reg" {
-    0x01, 0x00, 0xFE, 0xCA, 0x00, 0x00, 0x00, 0x00
-}
+.rodata export @pir_reg_1, section "__DATA,__pir_reg", align 8
+    .bytes 1, 0, 254, 202, 0, 0, 0, 0
+.enddata
+.rodata export @pir_reg_2, section "__DATA,__pir_reg", align 8
+    .bytes 2, 0, 254, 202, 0, 0, 0, 0
+.enddata
+.tls @pir_tls_slot, i64, align 8
+    .i64 123
+.enddata
 
-export @pir_reg_2 = data align 8 section "__DATA,__pir_reg" {
-    0x02, 0x00, 0xFE, 0xCA, 0x00, 0x00, 0x00, 0x00
-}
-
-// 2. Darwin thread-local storage (__DATA,__thread_vars + __thread_data)
-@pir_tls_slot = tls i64 = 123, align 8
-
-// 3. Weak linkage functions
-weak func @weak_overridden_by_c() -> i32 cc "c" nounwind {
-.entry:
+.proc weak @weak_overridden_by_c () : i32, cc "c", nounwind
+entry:
     ret 11
-}
+.endproc
 
-weak func @weak_only_in_pir() -> i32 cc "c" nounwind {
-.entry:
+.proc weak @weak_only_in_pir () : i32, cc "c", nounwind
+entry:
     ret 33
-}
+.endproc
 
-weak func @weak_both_sides() -> i32 cc "c" nounwind {
-.entry:
+.proc weak @weak_both_sides () : i32, cc "c", nounwind
+entry:
     ret 55
-}
+.endproc
 
-export func @pir_tls_get() -> i64 cc "c" nounwind {
-.entry:
+.proc export @pir_tls_get () : i64, cc "c", nounwind
+entry:
     %p = addr @pir_tls_slot
     %v = load.i64 %p, align 8
     ret %v
-}
+.endproc
 
-export func @pir_tls_set(%v: i64) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_tls_set (%v: i64) : void, cc "c", nounwind
+entry:
     %p = addr @pir_tls_slot
     store.i64 %v, %p, align 8
     ret
-}
+.endproc

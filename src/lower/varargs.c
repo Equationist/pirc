@@ -199,7 +199,7 @@ static bool lower_va_arg_reg_save_diamond(PirModule *mod, const PirTargetSpec *t
     PirValueId rsa   = pir_lower_emit_load(mod, fn, reg_blk, rb, tptr, rsa_p, ptr_al, 0u, ln, lc, PIR_INVALID_ID);
     PirValueId boff  = cur_idx;
     if (ly->slot_shift > 0u) {
-        boff = pir_lower_emit_bin(mod, fn, reg_blk, rb, PIR_OP_SHL, work_ty, PIR_FLAG_MASK,
+        boff = pir_lower_emit_bin(mod, fn, reg_blk, rb, PIR_OP_SHL, work_ty, 0u,
                                   pir_op_val(boff, work_ty),
                                   pir_op_imm_i(ly->slot_shift, false, work_ty), ln, lc, PIR_INVALID_ID);
     }

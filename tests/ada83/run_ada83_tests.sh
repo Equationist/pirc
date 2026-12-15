@@ -565,7 +565,7 @@ run_adv_multi_sep_case() {
     if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O0 --emit-pir "$mdir/prio_9_8.ada" -o "$TMP/adv_prio.pir" 2>/dev/null &&
        grep -q "set_main_priority" "$TMP/adv_prio.pir" &&
        grep -q "task_set_priority" "$TMP/adv_prio.pir" &&
-       ! grep -E "(set_main_priority|task_set_priority).*(i32 5|i32 8|i32 9)" "$TMP/adv_prio.pir"; then
+       ! grep -E "(set_main_priority\((5|8|9)\)|task_set_priority\([^)]*,[[:space:]]*(5|8|9)\))" "$TMP/adv_prio.pir"; then
         PASS=$((PASS + 1))
     else
         echo "FAIL [adv_prio:9.8] illegal pragma Priority emitted in PIR!"

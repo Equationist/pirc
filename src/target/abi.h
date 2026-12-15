@@ -85,6 +85,9 @@ bool     pir_abi_walk_hfa(const PirModule *mod, const PirTargetSpec *target,
 void     pir_abi_set_hidden_sret_cabi(const PirTargetSpec *target, uint64_t size,
                                       uint32_t align, PirCabiRetInfo *out);
 
+/* True when the target's C ABI requires caller/callee signext/zeroext on scalar `sc`. */
+bool     pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc);
+
 /* Shared RISC-V ILP32D / LP64D hardware-FP struct flattening helper */
 bool     pir_abi_riscv_try_fp_struct(const PirModule *mod, const PirTargetSpec *target,
                                      PirType agg_ty, uint32_t max_int_bytes,

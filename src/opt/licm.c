@@ -1309,7 +1309,7 @@ static bool licm_try_iv_sr(PirModule *mod, PirFunction *fn, const PirTargetSpec 
 
             PirInst *mut_step = &fn->insts.data[iv_next_id];
             mut_step->op          = PIR_OP_SUB;
-            mut_step->flags       = PIR_FLAG_WRAP;
+            mut_step->flags       = PIR_FLAG_NONE;
             mut_step->operands[0] = pir_op_val(iv, iv_ty);
             mut_step->operands[1] = pir_op_imm_i(1u, false, iv_ty);
 

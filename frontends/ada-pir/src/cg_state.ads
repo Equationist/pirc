@@ -391,7 +391,7 @@ package Cg_State is
    type Saved_Range_Info is record
       Lo_Ptr       : Unbounded_String;
       Hi_Ptr       : Unbounded_String;
-      Ext_Pair_Sym : Unbounded_String; -- exported/imported [2 x Pir_Type] global symbol (cross-CU)
+      Ext_Pair_Sym : Unbounded_String; -- exported/imported array(2, Pir_Type) global symbol (cross-CU)
       Pir_Type     : Unbounded_String;
       Align        : Natural := 4;
       Is_Global    : Boolean := False;
@@ -408,7 +408,7 @@ package Cg_State is
    type Saved_Disc_Info is record
       Count       : Natural := 0;
       Ptrs        : Str_Vecs.Vector;
-      Ext_Arr_Sym : Unbounded_String; -- exported/imported [N x i64] global symbol (cross-CU)
+      Ext_Arr_Sym : Unbounded_String; -- exported/imported array(N, i64) global symbol (cross-CU)
       Pir_Types   : Str_Vecs.Vector;
       Aligns      : Nat_Vecs.Vector;
       Is_Global   : Boolean := False;
@@ -449,6 +449,9 @@ package Cg_State is
       E             : Pir_Emit.Emitter;
       Enable_Checks : Boolean := True;
       Emit_Main     : Boolean := True;
+      Emit_Debug    : Boolean := False;
+      Dbg_Counter   : Natural := 0;
+      Cur_Dbg_Scope : Unbounded_String;
       Lib_Dir       : Unbounded_String := To_Unbounded_String ("ADA__LIB");
 
       Types            : Type_Maps.Map;
@@ -531,7 +534,9 @@ package Cg_State is
      (Ctx           : in out Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
-      Emit_Main     : Boolean);
+      Emit_Main     : Boolean;
+      Emit_Debug    : Boolean := False;
+      Source_File   : String := "");
 
    -- Scoped temporary Var_Maps binding guard (restores shadowed outer bindings in LIFO order)
    type Saved_Var_Entry is record
@@ -547,6 +552,7 @@ package Cg_State is
    type Subp_State_Snapshot is record
       Cur_Subp_Key                : Unsigned_32 := 0;
       Cur_Subp_Node               : TREE := (0, 0, 0);
+      Cur_Dbg_Scope               : Unbounded_String;
       Cur_Ret_Type                : TREE := (0, 0, 0);
       Cur_Ret_Comp                : Boolean := False;
       Cur_Ret_Uncon               : Boolean := False;
@@ -680,7 +686,28 @@ package Cg_State is
    function Is_C_Interfaced (Subp_Id : TREE) return Boolean;
    procedure Scan_C_Export_Pragmas (Ctx : Context; Decl_List : TREE);
    function Get_C_Export_Name (Ctx : Context; Subp_Id : TREE) return String;
+   function C_Param_Ext_Attr (Ctx : Context; Param_Type : TREE) return String;
    function C_Ret_Ext_Attr (Ctx : Context; Ret_Type : TREE) return String;
+
+   -- Debug info emission helpers (active when Ctx.Emit_Debug is True)
+   function Get_Dbg_Type_Id (Ctx : Context; Ada_Type : TREE) return String;
+   function Begin_Dbg_Proc
+     (Ctx       : Context;
+      Ada_Name  : String;
+      Link_Sym  : String;
+      Node      : TREE;
+      Spec_Node : TREE;
+      Is_Func   : Boolean;
+      Ret_Comp  : Boolean;
+      Ret_Type  : TREE) return String;
+   procedure Emit_Dbg_Loc (Ctx : Context; Node : TREE);
+   procedure Emit_Dbg_Var
+     (Ctx         : Context;
+      Var_Id      : TREE;
+      Ada_Type    : TREE;
+      Slot_Or_Val : String;
+      Is_Addr     : Boolean;
+      Arg_Idx     : Natural := 0);
 
    -- Compute deterministic mangled PIR symbol name for a subprogram
    function Mangle_Subp_Name

@@ -1,29 +1,25 @@
-// MODE: HIR
-// TEST_CAPS_MINIMAL: true
-// EXPECT_RET: 62
-target "x86_64-unknown-linux-gnu"
+; MODE: HIR
+; TEST_CAPS_MINIMAL: true
+; EXPECT_RET: 62
+.target "x86_64-unknown-linux-gnu"
 
-func @classify(%k: i32) -> i32 nounwind {
-.entry:
-    // Sparse switch with negative keys -> tests has_switch=false binary-tree lowering
-    switch.i32 %k, default .def(1) [
-        -100 -> .hit(11),
-        -1   -> .hit(17),
-        0    -> .hit(3),
-        42   -> .hit(19),
-        1000 -> .hit(11)
-    ]
-
-.hit(%v: i32):
+.proc @classify (%k: i32) : i32, nounwind
+entry:
+    switch.i32 %k, def(1)
+        .case -100, hit(11)
+        .case -1, hit(17)
+        .case 0, hit(3)
+        .case 42, hit(19)
+        .case 1000, hit(11)
+    .endswitch
+hit (%v: i32):
     ret %v
-
-.def(%d: i32):
+def (%d: i32):
     ret %d
-}
+.endproc
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
-    // 11 + 17 + 3 + 19 + 11 + 1 = 62
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %r1 = call @classify(-100)
     %r2 = call @classify(-1)
     %r3 = call @classify(0)
@@ -36,4 +32,4 @@ export func @main() -> i32 cc "c" nounwind {
     %t1 = add.i32 %s1, %s2
     %res = add.i32 %t1, %s3
     ret %res
-}
+.endproc

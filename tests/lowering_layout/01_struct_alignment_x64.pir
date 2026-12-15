@@ -1,13 +1,23 @@
-// MODE: HIR
-// EXPECT_LAYOUT: @MixedA size=24 align=8 offsets=0,8,16,20
-// EXPECT_LAYOUT: @MixedB size=12 align=4 offsets=0,2,4,8
-target "x86_64-unknown-linux-gnu"
+; MODE: HIR
+; EXPECT_LAYOUT: @MixedA size=24 align=8 offsets=0,8,16,20
+; EXPECT_LAYOUT: @MixedB size=12 align=4 offsets=0,2,4,8
+.target "x86_64-unknown-linux-gnu"
 
-type @MixedA = { i8, i64, i8, i32 }
-type @MixedB = { i8, i16, i32, i8 }
+.type @MixedA, struct
+    .field i8
+    .field i64
+    .field i8
+    .field i32
+.endtype
+.type @MixedB, struct
+    .field i8
+    .field i16
+    .field i32
+    .field i8
+.endtype
 
-export func @probe_a() -> ptr {
-.entry:
+.proc export @probe_a () : ptr
+entry:
     %a = alloca @MixedA
     %a0 = field_ptr @MixedA, %a, 0
     %a1 = field_ptr @MixedA, %a, 1
@@ -18,10 +28,10 @@ export func @probe_a() -> ptr {
     store.i8 3, %a2, align 1
     store.i32 4, %a3, align 4
     ret %a3
-}
+.endproc
 
-export func @probe_b() -> ptr {
-.entry:
+.proc export @probe_b () : ptr
+entry:
     %b = alloca @MixedB
     %b0 = field_ptr @MixedB, %b, 0
     %b1 = field_ptr @MixedB, %b, 1
@@ -32,4 +42,4 @@ export func @probe_b() -> ptr {
     store.i32 3, %b2, align 4
     store.i8 4, %b3, align 1
     ret %b3
-}
+.endproc

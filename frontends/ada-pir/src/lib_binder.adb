@@ -2242,7 +2242,7 @@ package body Lib_Binder is
             declare
                Sym : constant String := Sym_Pfx & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (USet.Element (C)));
             begin
-               Pir_Emit.Add_Global_Decl (E, Sym, "export " & Sym & " = global i8 = 0, align 1");
+               Pir_Emit.Add_Global_Decl (E, Sym, Pir_Emit.Format_Data_Item ("export", Sym, "i8", ".i8 0", 1));
             end;
             USet.Next (C);
          end loop;
@@ -2274,34 +2274,34 @@ package body Lib_Binder is
 
       if Need_Master then
          Pir_Emit.Add_Extern_Func (E, "@__ada_global_master",
-           "extern func @__ada_global_master() -> ptr cc ""c"" nounwind");
+           ".proc extern @__ada_global_master () : ptr, cc ""c"", nounwind");
          Pir_Emit.Add_Extern_Func (E, "@__ada_master_activate",
-           "extern func @__ada_master_activate(%m: ptr) -> void cc ""c""");
+           ".proc extern @__ada_master_activate (%m: ptr) : void, cc ""c""");
          Pir_Emit.Add_Extern_Func (E, "@__ada_master_activate_group",
-           "extern func @__ada_master_activate_group(%m: ptr, %gid: i64) -> void cc ""c""");
+           ".proc extern @__ada_master_activate_group (%m: ptr, %gid: i64) : void, cc ""c""");
          Pir_Emit.Add_Extern_Func (E, "@__ada_master_leave",
-           "extern func @__ada_master_leave(%m: ptr) -> void cc ""c""");
+           ".proc extern @__ada_master_leave (%m: ptr) : void, cc ""c""");
       end if;
       if not Single_File then
          Pir_Emit.Add_Extern_Func (E, "@__ada_set_cmd_args",
-           "extern func @__ada_set_cmd_args(%argc: i32, %argv: ptr) -> void cc ""c""");
+           ".proc extern @__ada_set_cmd_args (%argc: i32 signext, %argv: ptr) : void, cc ""c""");
          Pir_Emit.Add_Extern_Func (E, "@__ada_cmd_get_exit_status",
-           "extern func @__ada_cmd_get_exit_status() -> i32 cc ""c""");
+           ".proc extern @__ada_cmd_get_exit_status () : i32, cc ""c"", signext");
       end if;
       Pir_Emit.Add_Extern_Func (E, "@__ada_unhandled_exception",
-        "extern func @__ada_unhandled_exception(%e: ptr) -> void cc ""c"" noreturn");
+        ".proc extern @__ada_unhandled_exception (%e: ptr) : void, cc ""c"", noreturn");
       if not Single_File then
          Pir_Emit.Add_Extern_Func (E, Main_Sym,
-           "extern func " & Main_Sym & "() -> void cc ""internal""");
+           ".proc extern " & Main_Sym & " () : void, cc ""internal""");
       end if;
 
       Emit_Elab_Globals (S.Gen_Units, "@ada_gelab__");
       Emit_Elab_Globals (S.Subp_Elab_Units, "@ada_selab__");
 
       if Single_File then
-         Pir_Emit.Begin_Func (E, Saved, "export func @main() -> i32 cc ""c""");
+         Pir_Emit.Begin_Func (E, Saved, ".proc export @main () : i32, cc ""c"", signext");
       else
-         Pir_Emit.Begin_Func (E, Saved, "export func @main(%argc: i32, %argv: ptr) -> i32 cc ""c""");
+         Pir_Emit.Begin_Func (E, Saved, ".proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc ""c"", signext");
          Pir_Emit.Emit_Inst (E, "call @__ada_set_cmd_args(%argc, %argv)");
       end if;
       if Need_Master then
@@ -2323,10 +2323,10 @@ package body Lib_Binder is
                Step_No := Step_No + 1;
                declare
                   Sym  : constant String := Elab_Sym (To_String (EN.Name), EN.Is_Body);
-                  NxtL : constant String := ".el_" & Pir_Emit.Img (Step_No);
+                  NxtL : constant String := "el_" & Pir_Emit.Img (Step_No);
                begin
-                  Pir_Emit.Add_Extern_Func (E, Sym, "extern func " & Sym & "() -> void cc ""internal""");
-                  Pir_Emit.Emit_Term (E, "invoke " & Sym & "() then " & NxtL & " unwind .unhandled(exn)");
+                  Pir_Emit.Add_Extern_Func (E, Sym, ".proc extern " & Sym & " () : void, cc ""internal""");
+                  Pir_Emit.Emit_Term (E, "invoke " & Sym & "(), then " & NxtL & ", unwind unhandled(exn)");
                   Pir_Emit.Emit_Label (E, NxtL);
                   -- LRM 9.3(2): for a bodyless library package spec declaring tasks, activate its group right after elab_spec!
                   if not EN.Is_Body and then not USet.Contains (S.Pkg_Bodies, EN.Name)
@@ -2334,12 +2334,12 @@ package body Lib_Binder is
                   then
                      Step_No := Step_No + 1;
                      declare
-                        GrpL : constant String := ".el_" & Pir_Emit.Img (Step_No);
+                        GrpL : constant String := "el_" & Pir_Emit.Img (Step_No);
                      begin
                         Pir_Emit.Emit_Term (E,
                           "invoke @__ada_master_activate_group(%__gm, " &
                           Pir_Emit.Img (Lib_Pkg_Task_Group_Id (To_String (EN.Name))) &
-                          ") then " & GrpL & " unwind .unhandled(exn)");
+                          "), then " & GrpL & ", unwind unhandled(exn)");
                         Pir_Emit.Emit_Label (E, GrpL);
                      end;
                   end if;
@@ -2349,11 +2349,11 @@ package body Lib_Binder is
       end loop;
 
       if Need_Master then
-         Pir_Emit.Emit_Term (E, "invoke @__ada_master_activate(%__gm) then .run_main unwind .unhandled(exn)");
-         Pir_Emit.Emit_Label (E, ".run_main");
+         Pir_Emit.Emit_Term (E, "invoke @__ada_master_activate(%__gm), then run_main, unwind unhandled(exn)");
+         Pir_Emit.Emit_Label (E, "run_main");
       end if;
-      Pir_Emit.Emit_Term (E, "invoke " & Main_Sym & "() then .done unwind .unhandled(exn)");
-      Pir_Emit.Emit_Label (E, ".done");
+      Pir_Emit.Emit_Term (E, "invoke " & Main_Sym & "(), then done, unwind unhandled(exn)");
+      Pir_Emit.Emit_Label (E, "done");
       if Need_Master then
          Pir_Emit.Emit_Inst (E, "call @__ada_master_leave(%__gm)");
       end if;
@@ -2363,7 +2363,7 @@ package body Lib_Binder is
          Pir_Emit.Emit_Inst (E, "%__rc = call @__ada_cmd_get_exit_status()");
          Pir_Emit.Emit_Term (E, "ret %__rc");
       end if;
-      Pir_Emit.Emit_Label (E, ".unhandled", "%exn: ptr");
+      Pir_Emit.Emit_Label (E, "unhandled", "%exn: ptr");
       Pir_Emit.Emit_Inst (E, "call @__ada_unhandled_exception(%exn)");
       Pir_Emit.Emit_Term (E, "unreachable");
       Pir_Emit.End_Func (E, Saved);

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Ummon Karpe
 // SPDX-License-Identifier: MIT
 
-//! `zig-pir`: Zig AIR -> PIR v0.3.0 HIR compiler driver.
+//! `zig-pir`: Zig AIR -> PIR v1.0.0 HIR compiler driver.
 //! Uses Zig's unmodified upstream frontend (`Compilation`/`Zcu`/`Sema`/`Air`)
 //! and emits portable PIR HIR for `pirc`.
 
@@ -305,7 +305,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
             std.debug.print(
                 \\Usage: zig-pir [options] <input.zig>
-                \\  --emit-pir             Emit PIR v0.3.0 HIR text (stdout or -o)
+                \\  --emit-pir             Emit PIR v1.0.0 HIR text (stdout or -o)
                 \\  --dump-air             Dump legalized Zig AIR to stderr
                 \\  --target=<triple>      PIR target triple (default: pirc host triple)
                 \\  --zig-mode=<mode>      Zig optimize mode (Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)
@@ -443,7 +443,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const pt: Zcu.PerThread = .{ .zcu = zcu, .tid = tid };
 
     // Initialize PIR module and collect exports.
-    var mod = pm.PirModule.init(gpa, arena, pt, canonical_triple);
+    const dbg_opt_level: u32 = switch (opts.zig_mode) {
+        .debug => 0,
+        .safe => 1,
+        .fast, .small => 2,
+    };
+    var mod = pm.PirModule.init(gpa, arena, pt, canonical_triple, opts.zig_mode == .debug, input_dir, dbg_opt_level);
     defer mod.deinit();
 
     try mod.collectExports();

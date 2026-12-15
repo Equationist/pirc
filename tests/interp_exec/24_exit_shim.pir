@@ -1,16 +1,16 @@
-// EXPECT_EXIT: 7
-target "x86_64-unknown-linux-gnu"
+; EXPECT_EXIT: 7
+.target "x86_64-unknown-linux-gnu"
 
-extern func @exit(%code: i32) -> void cc "c" noreturn
+.proc extern @exit (%code: i32) : void, cc "c", noreturn
 
-func @helper() -> void {
-.entry:
+.proc @helper () : void
+entry:
     call @exit(7)
     unreachable
-}
+.endproc
 
-export func @main() -> i32 {
-.entry:
+.proc export @main () : i32
+entry:
     call @helper()
     ret 0
-}
+.endproc

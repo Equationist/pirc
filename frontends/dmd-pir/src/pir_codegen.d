@@ -160,6 +160,12 @@ struct FuncCtx
     size_t curSwitchNumCases;
     int curSwitchDefLbl;
 
+    // Structured -g debug info state for current procedure
+    int curDbgSpId;
+    int lastLocFile;
+    int lastLocLine;
+    int lastLocCol;
+
     void reset(FuncDeclaration f)
     {
         fd = f;
@@ -183,6 +189,10 @@ struct FuncCtx
         curSwitchCaseLbls = null;
         curSwitchNumCases = 0;
         curSwitchDefLbl = -1;
+        curDbgSpId = -1;
+        lastLocFile = -1;
+        lastLocLine = -1;
+        lastLocCol = -1;
     }
 
     int freshReg()
@@ -306,6 +316,103 @@ struct PirCodegen
         hadError = false;
         dMainFunc = null;
         hasCMain = false;
+    }
+
+    void enableDebug(int optLevel, const(char)* firstFile)
+    {
+        mod.initDebug(optLevel, firstFile);
+    }
+
+    void resetLocTracking()
+    {
+        f.lastLocFile = -1;
+        f.lastLocLine = -1;
+        f.lastLocCol = -1;
+    }
+
+    void emitLocIfChanged(Loc loc)
+    {
+        if (!mod.emitDebug || f.curDbgSpId <= 0 || f.terminated)
+            return;
+        if (loc.linnum == 0)
+            return;
+        const(char)* fn = loc.filename;
+        if (!fn || fn[0] == 0)
+            return;
+        int fid = mod.internFile(fn);
+        int line = cast(int)loc.linnum;
+        int col = loc.charnum > 0 ? cast(int)loc.charnum : 1;
+        if (fid == f.lastLocFile && line == f.lastLocLine && col == f.lastLocCol)
+            return;
+        f.bodyBuf.putStr("    .loc ");
+        f.bodyBuf.putInt(cast(long)fid);
+        f.bodyBuf.putStr(", ");
+        f.bodyBuf.putInt(cast(long)line);
+        f.bodyBuf.putStr(", ");
+        f.bodyBuf.putInt(cast(long)col);
+        f.bodyBuf.putStr(", scope !sp");
+        f.bodyBuf.putInt(cast(long)f.curDbgSpId);
+        f.bodyBuf.putNl();
+        f.lastLocFile = fid;
+        f.lastLocLine = line;
+        f.lastLocCol = col;
+    }
+
+    void emitDbgDeclareVar(VarDeclaration vd, int slotReg, int argIdx1Based, bool inEntry)
+    {
+        if (!mod.emitDebug || f.curDbgSpId <= 0 || vd is null || vd.ident is null || slotReg <= 0)
+            return;
+        if (!inEntry && f.terminated)
+            return;
+        const(char)* vname = vd.ident.toChars();
+        if (!vname || vname[0] == 0)
+            return;
+        const(char)* fname = vd.loc.filename;
+        if ((!fname || fname[0] == 0) && f.fd)
+            fname = f.fd.loc.filename;
+        int fid = mod.internFile(fname ? fname : "<unknown>");
+        uint line = vd.loc.linnum > 0 ? vd.loc.linnum : (f.fd && f.fd.loc.linnum > 0 ? f.fd.loc.linnum : 1);
+        const(char)* tid = dbgTypeIdFor(vd.type);
+        if (!tid)
+            tid = "!t_ptr";
+        int vid = mod.nextDbgId;
+        mod.nextDbgId += 1;
+
+        mod.dbgBuf.putStr(".dbg_var !v");
+        mod.dbgBuf.putInt(cast(long)vid);
+        mod.dbgBuf.putStr(", name=");
+        mod.dbgBuf.putPirEscapedStr(vname);
+        mod.dbgBuf.putStr(", type=");
+        mod.dbgBuf.putStr(tid);
+        mod.dbgBuf.putStr(", file=");
+        mod.dbgBuf.putInt(cast(long)fid);
+        mod.dbgBuf.putStr(", line=");
+        mod.dbgBuf.putInt(cast(long)line);
+        mod.dbgBuf.putStr(", scope=!sp");
+        mod.dbgBuf.putInt(cast(long)f.curDbgSpId);
+        if (argIdx1Based > 0)
+        {
+            mod.dbgBuf.putStr(", arg=");
+            mod.dbgBuf.putInt(cast(long)argIdx1Based);
+        }
+        mod.dbgBuf.putNl();
+
+        if (inEntry)
+        {
+            f.entryBuf.putStr("    .dbg_declare !v");
+            f.entryBuf.putInt(cast(long)vid);
+            f.entryBuf.putStr(", ");
+            f.entryBuf.putReg(slotReg);
+            f.entryBuf.putNl();
+        }
+        else
+        {
+            f.bodyBuf.putStr("    .dbg_declare !v");
+            f.bodyBuf.putInt(cast(long)vid);
+            f.bodyBuf.putStr(", ");
+            f.bodyBuf.putReg(slotReg);
+            f.bodyBuf.putNl();
+        }
     }
 
     void reportError(Loc loc, const(char)* msg)
@@ -482,16 +589,16 @@ struct PirCodegen
         if (vd.storage_class & STC.extern_)
         {
             PirBuf eb;
-            eb.putStr("extern global @");
+            eb.putStr(".data extern @");
             eb.putStr(m);
-            eb.putStr(": ");
+            eb.putStr(", ");
             if (isAggValueType(vd.type))
             {
                 long sz = typeSize(vd.type);
                 if (sz < 1) sz = 1;
-                eb.putChar('[');
+                eb.putStr("array(");
                 eb.putInt(sz);
-                eb.putStr(" x i8]");
+                eb.putStr(", i8)");
             }
             else
             {
@@ -639,6 +746,7 @@ struct PirCodegen
     {
         auto tf = fd.type ? fd.type.isTypeFunction() : null;
         bool isC = isExternCFunc(fd);
+        bool useCC = funcUsesCCall(fd);
         bool retPtr = funcReturnsByPtr(fd);
         bool hasThis = funcHasHiddenThis(fd);
         bool first = true;
@@ -683,6 +791,15 @@ struct PirCodegen
                     const(char)* st = pirScalarType(pt);
                     if (strcmp(st, "void") == 0) st = "i64";
                     b.putStr(st);
+                    if (useCC)
+                    {
+                        const(char)* ext = cAbiExtAttr(pt);
+                        if (ext !is null)
+                        {
+                            b.putChar(' ');
+                            b.putStr(ext);
+                        }
+                    }
                 }
             }
             if (tf.parameterList.varargs == VarArg.variadic)
@@ -707,18 +824,34 @@ struct PirCodegen
         return pirScalarType(tf.next);
     }
 
+    const(char)* funcReturnExtAttr(FuncDeclaration fd)
+    {
+        if (!funcUsesCCall(fd))
+            return null;
+        auto tf = fd.type ? fd.type.isTypeFunction() : null;
+        if (!tf || !tf.next || tf.isRef || funcReturnsByPtr(fd) || isAggValueType(tf.next))
+            return null;
+        return cAbiExtAttr(tf.next);
+    }
+
     void emitFuncExtern(FuncDeclaration fd, const(char)* mangled)
     {
         if (mod.isDefined(mangled))
             return;
         PirBuf b;
-        b.putStr("extern func @");
+        b.putStr(".proc extern @");
         b.putStr(mangled);
-        b.putChar('(');
+        b.putStr(" (");
         emitFuncSignatureParams(b, fd, false);
-        b.putStr(") -> ");
+        b.putStr(") : ");
         b.putStr(funcReturnPirType(fd));
-        b.putStr(funcUsesCCall(fd) ? " cc \"c\"" : " cc \"internal\"");
+        b.putStr(funcUsesCCall(fd) ? ", cc \"c\"" : ", cc \"internal\"");
+        const(char)* retExt = funcReturnExtAttr(fd);
+        if (retExt !is null)
+        {
+            b.putStr(", ");
+            b.putStr(retExt);
+        }
         mod.addExternFunc(mangled, b.data);
         b.destroy();
     }
@@ -737,31 +870,36 @@ struct PirCodegen
         // Class name string
         const(char)* rawName = cd.ident ? cd.ident.toChars() : "Object";
         size_t rawLen = strlen(rawName);
-        mod.dataBuf.putStr("@__d_cname_");
+        mod.dataBuf.putStr(".rodata @__d_cname_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(" = data align 1 { ");
+        mod.dataBuf.putStr(", align 1\n    .bytes ");
         if (rawLen > 0)
         {
             mod.dataBuf.putPirEscapedBytes(cast(const(ubyte)*)rawName, rawLen);
-            mod.dataBuf.putStr(", ");
+            mod.dataBuf.putStr(", 0\n");
         }
-        mod.dataBuf.putStr("i8 0 }\n");
+        else
+        {
+            mod.dataBuf.putStr("0\n");
+        }
+        mod.dataBuf.putStr(".enddata\n");
 
         // Primary vtable:
         // - extern(D) classes (vtblOffset == 1): slot 0 = ClassInfo, slots 1.. = virtual methods
         // - extern(C++) classes (vtblOffset == 0): slots 0.. = virtual methods directly
         size_t vlen = cd.vtbl.length;
         int voff = cd.vtblOffset();
-        mod.dataBuf.putStr("@__d_vtbl_");
+        mod.dataBuf.putStr(".rodata @__d_vtbl_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(" = data align 8 { ");
+        mod.dataBuf.putStr(", align 8\n");
         if (voff > 0)
         {
-            mod.dataBuf.putStr("ptr @__d_ci_");
+            mod.dataBuf.putStr("    .ptr @__d_ci_");
             mod.dataBuf.putStr(cname);
+            mod.dataBuf.putNl();
             for (size_t i = 1; i < vlen; i++)
             {
-                mod.dataBuf.putStr(", ptr ");
+                mod.dataBuf.putStr("    .ptr ");
                 Dsymbol vs = cd.vtbl[i];
                 FuncDeclaration vfd = vs ? vs.isFuncDeclaration() : null;
                 if (vfd && vfd.fbody !is null)
@@ -776,19 +914,18 @@ struct PirCodegen
                 {
                     mod.dataBuf.putStr("null");
                 }
+                mod.dataBuf.putNl();
             }
         }
         else if (vlen == 0)
         {
-            mod.dataBuf.putStr("ptr null");
+            mod.dataBuf.putStr("    .ptr null\n");
         }
         else
         {
             for (size_t i = 0; i < vlen; i++)
             {
-                if (i > 0)
-                    mod.dataBuf.putStr(", ");
-                mod.dataBuf.putStr("ptr ");
+                mod.dataBuf.putStr("    .ptr ");
                 Dsymbol vs = cd.vtbl[i];
                 FuncDeclaration vfd = vs ? vs.isFuncDeclaration() : null;
                 if (vfd && vfd.fbody !is null)
@@ -803,9 +940,10 @@ struct PirCodegen
                 {
                     mod.dataBuf.putStr("null");
                 }
+                mod.dataBuf.putNl();
             }
         }
-        mod.dataBuf.putStr(" }\n");
+        mod.dataBuf.putStr(".enddata\n");
 
         // Interface vtables + thunks + PirInterface[] table
         size_t nIfaces = cd.vtblInterfaces ? cd.vtblInterfaces.length : 0;
@@ -834,17 +972,18 @@ struct PirCodegen
                 }
 
                 // Interface vtable: slot 0 = @__d_idesc_<cname>_<ii>
-                mod.dataBuf.putStr("@__d_ivtbl_");
+                mod.dataBuf.putStr(".rodata @__d_ivtbl_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
-                mod.dataBuf.putStr(" = data align 8 { ptr @__d_idesc_");
+                mod.dataBuf.putStr(", align 8\n    .ptr @__d_idesc_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
+                mod.dataBuf.putNl();
                 for (size_t mi = 1; mi < ivlen; mi++)
                 {
-                    mod.dataBuf.putStr(", ptr ");
+                    mod.dataBuf.putStr("    .ptr ");
                     FuncDeclaration mfd = bc.vtbl[mi];
                     if (mfd && mfd.fbody !is null)
                     {
@@ -859,40 +998,39 @@ struct PirCodegen
                     {
                         mod.dataBuf.putStr("null");
                     }
+                    mod.dataBuf.putNl();
                 }
-                mod.dataBuf.putStr(" }\n");
+                mod.dataBuf.putStr(".enddata\n");
 
                 // Individual PirInterface descriptor
-                mod.dataBuf.putStr("@__d_idesc_");
+                mod.dataBuf.putStr(".rodata @__d_idesc_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
-                mod.dataBuf.putStr(" = data align 8 { ptr @__d_ci_");
+                mod.dataBuf.putStr(", align 8\n    .ptr @__d_ci_");
                 mod.dataBuf.putStr(iname);
-                mod.dataBuf.putStr(", i64 ");
+                mod.dataBuf.putStr("\n    .i64 ");
                 mod.dataBuf.putInt(cast(long)ivlen);
-                mod.dataBuf.putStr(", ptr @__d_ivtbl_");
+                mod.dataBuf.putStr("\n    .ptr @__d_ivtbl_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
-                mod.dataBuf.putStr(", i64 ");
+                mod.dataBuf.putStr("\n    .i64 ");
                 mod.dataBuf.putInt(cast(long)bc.offset);
-                mod.dataBuf.putStr(" }\n");
+                mod.dataBuf.putStr("\n.enddata\n");
                 free(iname);
             }
 
             // Contiguous PirInterface[] array for PirClassInfo.interfaces
-            mod.dataBuf.putStr("@__d_ifaces_");
+            mod.dataBuf.putStr(".rodata @__d_ifaces_");
             mod.dataBuf.putStr(cname);
-            mod.dataBuf.putStr(" = data align 8 { ");
+            mod.dataBuf.putStr(", align 8\n");
             for (size_t ii = 0; ii < nIfaces; ii++)
             {
-                if (ii > 0)
-                    mod.dataBuf.putStr(", ");
                 BaseClass* bc = (*cd.vtblInterfaces)[ii];
                 char* iname = (bc && bc.sym) ? mangleClass(bc.sym) : null;
                 size_t ivlen = (bc && bc.vtbl.length > 0) ? bc.vtbl.length : 1;
-                mod.dataBuf.putStr("ptr ");
+                mod.dataBuf.putStr("    .ptr ");
                 if (iname)
                 {
                     mod.dataBuf.putStr("@__d_ci_");
@@ -903,23 +1041,25 @@ struct PirCodegen
                 {
                     mod.dataBuf.putStr("null");
                 }
-                mod.dataBuf.putStr(", i64 ");
+                mod.dataBuf.putStr("\n    .i64 ");
                 mod.dataBuf.putInt(cast(long)ivlen);
-                mod.dataBuf.putStr(", ptr @__d_ivtbl_");
+                mod.dataBuf.putStr("\n    .ptr @__d_ivtbl_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
-                mod.dataBuf.putStr(", i64 ");
+                mod.dataBuf.putStr("\n    .i64 ");
                 mod.dataBuf.putInt(bc ? cast(long)bc.offset : 0);
+                mod.dataBuf.putNl();
             }
-            mod.dataBuf.putStr(" }\n");
+            mod.dataBuf.putStr(".enddata\n");
         }
 
         // Instance initializer blob @__d_init_<cname>: primary vptr + interface vptrs + field defaults
-        mod.dataBuf.putStr("@__d_init_");
+        mod.dataBuf.putStr(".rodata @__d_init_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(" = data align 8 { ptr @__d_vtbl_");
+        mod.dataBuf.putStr(", align 8\n    .ptr @__d_vtbl_");
         mod.dataBuf.putStr(cname);
+        mod.dataBuf.putNl();
         long cursor = 8;
         // Write interface vptrs at their sorted offsets (if any)
         if (nIfaces > 0)
@@ -931,50 +1071,53 @@ struct PirCodegen
                     continue;
                 if (cast(long)bc.offset > cursor)
                 {
-                    mod.dataBuf.putStr(", zeroinit ");
+                    mod.dataBuf.putStr("    .zero ");
                     mod.dataBuf.putInt(cast(long)bc.offset - cursor);
+                    mod.dataBuf.putNl();
                 }
-                mod.dataBuf.putStr(", ptr @__d_ivtbl_");
+                mod.dataBuf.putStr("    .ptr @__d_ivtbl_");
                 mod.dataBuf.putStr(cname);
                 mod.dataBuf.putChar('_');
                 mod.dataBuf.putInt(cast(long)ii);
+                mod.dataBuf.putNl();
                 cursor = cast(long)bc.offset + 8;
             }
         }
         if (sz > cursor)
         {
-            mod.dataBuf.putStr(", zeroinit ");
+            mod.dataBuf.putStr("    .zero ");
             mod.dataBuf.putInt(sz - cursor);
+            mod.dataBuf.putNl();
         }
-        mod.dataBuf.putStr(" }\n");
+        mod.dataBuf.putStr(".enddata\n");
 
         // ClassInfo matching PirClassInfo in dmd_pir_rt.c
-        mod.dataBuf.putStr("@__d_ci_");
+        mod.dataBuf.putStr(".rodata @__d_ci_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(" = data align 8 { ptr null, ptr null, i64 ");
+        mod.dataBuf.putStr(", align 8\n    .ptr null, null\n    .i64 ");
         mod.dataBuf.putInt(sz);
-        mod.dataBuf.putStr(", ptr @__d_init_");
+        mod.dataBuf.putStr("\n    .ptr @__d_init_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(", i64 ");
+        mod.dataBuf.putStr("\n    .i64 ");
         mod.dataBuf.putInt(cast(long)rawLen);
-        mod.dataBuf.putStr(", ptr @__d_cname_");
+        mod.dataBuf.putStr("\n    .ptr @__d_cname_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(", i64 ");
+        mod.dataBuf.putStr("\n    .i64 ");
         mod.dataBuf.putInt(cast(long)vlen);
-        mod.dataBuf.putStr(", ptr @__d_vtbl_");
+        mod.dataBuf.putStr("\n    .ptr @__d_vtbl_");
         mod.dataBuf.putStr(cname);
-        mod.dataBuf.putStr(", i64 ");
+        mod.dataBuf.putStr("\n    .i64 ");
         mod.dataBuf.putInt(cast(long)nIfaces);
         if (nIfaces > 0)
         {
-            mod.dataBuf.putStr(", ptr @__d_ifaces_");
+            mod.dataBuf.putStr("\n    .ptr @__d_ifaces_");
             mod.dataBuf.putStr(cname);
         }
         else
         {
-            mod.dataBuf.putStr(", ptr null");
+            mod.dataBuf.putStr("\n    .ptr null");
         }
-        mod.dataBuf.putStr(", ptr ");
+        mod.dataBuf.putStr("\n    .ptr ");
         if (cd.baseClass)
         {
             char* bname = mangleClass(cd.baseClass);
@@ -986,7 +1129,7 @@ struct PirCodegen
         {
             mod.dataBuf.putStr("null");
         }
-        mod.dataBuf.putStr(" }\n");
+        mod.dataBuf.putStr("\n.enddata\n");
         free(cname);
     }
 
@@ -997,17 +1140,17 @@ struct PirCodegen
         const(char)* retTy = funcReturnPirType(target);
         char* tm = mangleFunc(target);
 
-        mod.funcBuf.putStr("func @__d_ithunk_");
+        mod.funcBuf.putStr(".proc @__d_ithunk_");
         mod.funcBuf.putStr(cname);
         mod.funcBuf.putChar('_');
         mod.funcBuf.putInt(cast(long)ifaceIdx);
         mod.funcBuf.putChar('_');
         mod.funcBuf.putInt(cast(long)slotIdx);
-        mod.funcBuf.putChar('(');
+        mod.funcBuf.putStr(" (");
         emitFuncSignatureParams(mod.funcBuf, target, true);
-        mod.funcBuf.putStr(") -> ");
+        mod.funcBuf.putStr(") : ");
         mod.funcBuf.putStr(retTy);
-        mod.funcBuf.putStr(" cc \"internal\" {\n.entry:\n");
+        mod.funcBuf.putStr(", cc \"internal\"\nentry:\n");
         mod.funcBuf.putStr("    %adj = ptr_add.i64 %this, ");
         mod.funcBuf.putInt(-cast(long)offset);
         mod.funcBuf.putNl();
@@ -1038,9 +1181,9 @@ struct PirCodegen
         }
         mod.funcBuf.putStr(")\n");
         if (isVoid)
-            mod.funcBuf.putStr("    ret\n}\n\n");
+            mod.funcBuf.putStr("    ret\n.endproc\n\n");
         else
-            mod.funcBuf.putStr("    ret %r\n}\n\n");
+            mod.funcBuf.putStr("    ret %r\n.endproc\n\n");
         free(tm);
     }
 
@@ -1057,16 +1200,16 @@ struct PirCodegen
         if (al < 1) al = 1;
 
         bool needsRuntimeInit = false;
-        mod.dataBuf.putChar('@');
+        mod.dataBuf.putStr(".data @");
         mod.dataBuf.putStr(m);
-        mod.dataBuf.putStr(" = global ");
+        mod.dataBuf.putStr(", ");
         if (isAggValueType(vd.type))
         {
-            mod.dataBuf.putChar('[');
+            mod.dataBuf.putStr("array(");
             mod.dataBuf.putInt(sz);
-            mod.dataBuf.putStr(" x i8] = zeroinit, align ");
+            mod.dataBuf.putStr(", i8), align ");
             mod.dataBuf.putInt(cast(long)al);
-            mod.dataBuf.putNl();
+            mod.dataBuf.putStr("\n    .zero\n.enddata\n");
             if (vd._init && !vd._init.isVoidInitializer())
                 needsRuntimeInit = true;
             else if (typeHasNonZeroInit(vd.type))
@@ -1077,11 +1220,12 @@ struct PirCodegen
             const(char)* st = pirScalarType(vd.type);
             if (strcmp(st, "void") == 0) st = "i64";
             mod.dataBuf.putStr(st);
+            mod.dataBuf.putStr(", align ");
+            mod.dataBuf.putInt(cast(long)al);
+            mod.dataBuf.putNl();
             if (isPointerLikeType(vd.type))
             {
-                mod.dataBuf.putStr(" = null, align ");
-                mod.dataBuf.putInt(cast(long)al);
-                mod.dataBuf.putNl();
+                mod.dataBuf.putStr("    .ptr null\n.enddata\n");
                 if (vd._init && !vd._init.isVoidInitializer())
                     needsRuntimeInit = true;
             }
@@ -1104,14 +1248,17 @@ struct PirCodegen
                     else
                         needsRuntimeInit = true;
                 }
-                mod.dataBuf.putStr(" = ");
-                if (hasConstF)
-                    mod.dataBuf.putDouble(fv);
+                if (isFloat32Type(vd.type))
+                {
+                    mod.dataBuf.putStr("    .f32 ");
+                    mod.dataBuf.putFloat32Bits(hasConstF ? cast(float)fv : 0.0f);
+                }
                 else
-                    mod.dataBuf.putStr("0.0");
-                mod.dataBuf.putStr(", align ");
-                mod.dataBuf.putInt(cast(long)al);
-                mod.dataBuf.putNl();
+                {
+                    mod.dataBuf.putStr("    .f64 ");
+                    mod.dataBuf.putFloat64Bits(hasConstF ? fv : 0.0);
+                }
+                mod.dataBuf.putStr("\n.enddata\n");
             }
             else
             {
@@ -1138,11 +1285,11 @@ struct PirCodegen
                         needsRuntimeInit = true;
                     }
                 }
-                mod.dataBuf.putStr(" = ");
+                mod.dataBuf.putStr("    .");
+                mod.dataBuf.putStr(st);
+                mod.dataBuf.putChar(' ');
                 mod.dataBuf.putInt(iv);
-                mod.dataBuf.putStr(", align ");
-                mod.dataBuf.putInt(cast(long)al);
-                mod.dataBuf.putNl();
+                mod.dataBuf.putStr("\n.enddata\n");
             }
         }
 
@@ -1175,9 +1322,9 @@ struct PirCodegen
         int r = f.freshReg();
         f.entryBuf.putStr("    ");
         f.entryBuf.putReg(r);
-        f.entryBuf.putStr(" = alloca [");
+        f.entryBuf.putStr(" = alloca array(");
         f.entryBuf.putInt(sz);
-        f.entryBuf.putStr(" x i8], align ");
+        f.entryBuf.putStr(", i8), align ");
         f.entryBuf.putInt(cast(long)al);
         f.entryBuf.putNl();
         return r;
@@ -1215,27 +1362,19 @@ struct PirCodegen
 
     int emitConstFloat(Type t, double val)
     {
-        bool is32 = isFloat32Type(t);
-        if (is32)
-        {
-            float fv = cast(float)val;
-            uint bits = *cast(uint*)&fv;
-            int bi = emitConstInt("i32", cast(long)cast(int)bits);
-            int r = f.freshReg();
-            f.bodyBuf.putStr("    ");
-            f.bodyBuf.putReg(r);
-            f.bodyBuf.putStr(" = bitcast.f32 ");
-            f.bodyBuf.putReg(bi);
-            f.bodyBuf.putNl();
-            return r;
-        }
-        ulong bits = *cast(ulong*)&val;
-        int bi = emitConstInt("i64", cast(long)bits);
         int r = f.freshReg();
         f.bodyBuf.putStr("    ");
         f.bodyBuf.putReg(r);
-        f.bodyBuf.putStr(" = bitcast.f64 ");
-        f.bodyBuf.putReg(bi);
+        if (isFloat32Type(t))
+        {
+            f.bodyBuf.putStr(" = const.f32 ");
+            f.bodyBuf.putFloat32Bits(cast(float)val);
+        }
+        else
+        {
+            f.bodyBuf.putStr(" = const.f64 ");
+            f.bodyBuf.putFloat64Bits(val);
+        }
         f.bodyBuf.putNl();
         return r;
     }
@@ -1276,7 +1415,7 @@ struct PirCodegen
             f.bodyBuf.putReg(idxReg);
             f.bodyBuf.putStr(", ");
             f.bodyBuf.putInt(elemSize);
-            f.bodyBuf.putStr(" [wrap]\n");
+            f.bodyBuf.putNl();
             offReg = sr;
         }
         int r = f.freshReg();
@@ -1707,22 +1846,13 @@ struct PirCodegen
             return r;
         }
 
-        // Int <-> Int width change
+        // Int <-> Int width change (native HIR icvt_s/icvt_u)
         if (isIntLikeType(dstType) && isIntLikeType(srcType))
         {
-            int sb = intBitWidth(srcType);
-            int db = intBitWidth(dstType);
             int r = f.freshReg();
             f.bodyBuf.putStr("    ");
             f.bodyBuf.putReg(r);
-            if (db < sb)
-            {
-                f.bodyBuf.putStr(" = trunc.");
-            }
-            else
-            {
-                f.bodyBuf.putStr(isSignedIntType(srcType) ? " = sext." : " = zext.");
-            }
+            f.bodyBuf.putStr(isSignedIntType(srcType) ? " = icvt_s." : " = icvt_u.");
             f.bodyBuf.putStr(dst);
             f.bodyBuf.putChar(' ');
             f.bodyBuf.putReg(val.reg);
@@ -1764,13 +1894,11 @@ struct PirCodegen
                 if (i > 0) f.bodyBuf.putStr(", ");
                 f.bodyBuf.putReg(argRegs[i]);
             }
-            f.bodyBuf.putStr(") then ");
+            f.bodyBuf.putStr("), then ");
             f.bodyBuf.putLbl(okLbl);
-            if (isVoid)
-                f.bodyBuf.putStr("()");
-            else
+            if (!isVoid)
                 f.bodyBuf.putStr("(ret)");
-            f.bodyBuf.putStr(" unwind ");
+            f.bodyBuf.putStr(", unwind ");
             f.bodyBuf.putLbl(ehLbl);
             f.bodyBuf.putStr("(exn)\n");
             f.bodyBuf.putLbl(okLbl);
@@ -1781,12 +1909,13 @@ struct PirCodegen
             else
             {
                 resReg = f.freshReg();
-                f.bodyBuf.putChar('(');
+                f.bodyBuf.putStr(" (");
                 f.bodyBuf.putReg(resReg);
                 f.bodyBuf.putStr(": ");
                 f.bodyBuf.putStr(retPirTy);
                 f.bodyBuf.putStr("):\n");
             }
+            resetLocTracking();
             return resReg;
         }
 
@@ -2080,7 +2209,7 @@ struct PirCodegen
                     int ea = emitPtrOffsetReg(dstAddr, iv, esz);
                     emitDefaultInitToAddr(ea, tsa.next);
                     int niv = f.freshReg();
-                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(niv); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(iv); f.bodyBuf.putStr(", 1 [wrap]\n");
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(niv); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(iv); f.bodyBuf.putStr(", 1\n");
                     f.bodyBuf.putStr("    store.i64 "); f.bodyBuf.putReg(niv); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(idxSlot); f.bodyBuf.putStr(", align 8\n");
                     f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lHead); f.bodyBuf.putNl();
                     f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
@@ -2184,7 +2313,7 @@ struct PirCodegen
                 int ptrReg = emitConstNull();
                 if (dim > 0)
                 {
-                    ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+                    ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
                     int[1] aargs;
                     aargs[0] = emitConstInt("i64", cast(long)dim * esz);
                     ptrReg = emitCallOrInvoke("_d_allocmemory", 0, -1, aargs.ptr, 1, "ptr");
@@ -2538,9 +2667,9 @@ struct PirCodegen
                 }
                 else
                 {
-                    int ci = emitConstInt("i64", iv);
                     int r = f.freshReg();
-                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r); f.bodyBuf.putStr(" = inttoptr.ptr "); f.bodyBuf.putReg(ci); f.bodyBuf.putNl();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r); f.bodyBuf.putStr(" = inttoptr.ptr ");
+                    f.bodyBuf.putInt(iv); f.bodyBuf.putStr(": i64\n");
                     res.reg = r;
                 }
                 return res;
@@ -2627,7 +2756,7 @@ struct PirCodegen
                 return res;
             }
             // Heap-allocated dynamic array literal
-            ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+            ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
             long allocSz = cast(long)n * esz;
             if (allocSz < 1) allocSz = 1;
             int szReg = emitConstInt("i64", allocSz);
@@ -2690,8 +2819,8 @@ struct PirCodegen
             long ksz = typeSize(kt);
             long vsz = typeSize(vt);
             int kkind = isSliceType(kt) ? 1 : 0;
-            ensureRt("_d_aa_new", "extern func @_d_aa_new(%ks: i64, %vs: i64, %kk: i32) -> ptr cc \"c\"");
-            ensureRt("_d_aa_get", "extern func @_d_aa_get(%aa: ptr, %k: ptr, %ks: i64, %vs: i64, %kk: i32) -> ptr cc \"c\"");
+            ensureRt("_d_aa_new", ".proc extern @_d_aa_new (%ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
+            ensureRt("_d_aa_get", ".proc extern @_d_aa_get (%aa: ptr, %k: ptr, %ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
             int[3] nargs;
             nargs[0] = emitConstInt("i64", ksz);
             nargs[1] = emitConstInt("i64", vsz);
@@ -2852,7 +2981,7 @@ struct PirCodegen
                 if (origCd)
                 {
                     enqueueClass(origCd);
-                    ensureRt("_d_newclass", "extern func @_d_newclass(%ci: ptr) -> ptr cc \"c\"");
+                    ensureRt("_d_newclass", ".proc extern @_d_newclass (%ci: ptr) : ptr, cc \"c\"");
                     char* cn = mangleClass(origCd);
                     int ciReg = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ciReg);
@@ -3013,7 +3142,7 @@ struct PirCodegen
                 PirVal sv = emitExpr(sle);
                 long sz = typeSize(sle.type);
                 if (sz < 1) sz = 1;
-                ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+                ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
                 int[1] aargs;
                 aargs[0] = emitConstInt("i64", sz);
                 int hp = emitCallOrInvoke("_d_allocmemory", 0, -1, aargs.ptr, 1, "ptr");
@@ -3070,7 +3199,7 @@ struct PirCodegen
             int hiReg = se.upr ? emitCoerce(emitExpr(se.upr), Type.tsize_t) : baseLen;
             int newLen = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(newLen);
-            f.bodyBuf.putStr(" = sub.i64 "); f.bodyBuf.putReg(hiReg); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(loReg); f.bodyBuf.putStr(" [wrap]\n");
+            f.bodyBuf.putStr(" = sub.i64 "); f.bodyBuf.putReg(hiReg); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(loReg); f.bodyBuf.putNl();
             int newPtr = emitPtrOffsetReg(basePtr, loReg, esz);
             res.reg = emitMakeSlice(newLen, newPtr);
             res.isAddr = true;
@@ -3164,9 +3293,9 @@ struct PirCodegen
                     bool srcIsIface = (srcCls.isInterfaceDeclaration() !is null);
                     const(char)* rtFn = srcIsIface ? "_d_interface_cast" : "_d_dynamic_cast";
                     if (srcIsIface)
-                        ensureRt("_d_interface_cast", "extern func @_d_interface_cast(%obj: ptr, %ci: ptr) -> ptr cc \"c\"");
+                        ensureRt("_d_interface_cast", ".proc extern @_d_interface_cast (%obj: ptr, %ci: ptr) : ptr, cc \"c\"");
                     else
-                        ensureRt("_d_dynamic_cast", "extern func @_d_dynamic_cast(%obj: ptr, %ci: ptr) -> ptr cc \"c\"");
+                        ensureRt("_d_dynamic_cast", ".proc extern @_d_dynamic_cast (%obj: ptr, %ci: ptr) : ptr, cc \"c\"");
                     char* cn = mangleClass(dstCls);
                     int ciReg = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ciReg);
@@ -3197,10 +3326,10 @@ struct PirCodegen
                 f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(sv.reg); f.bodyBuf.putStr(", align 8\n");
                 int bytes = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(bytes);
-                f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(olen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(srcEsz); f.bodyBuf.putStr(" [wrap]\n");
+                f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(olen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(srcEsz); f.bodyBuf.putNl();
                 int nlen = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nlen);
-                f.bodyBuf.putStr(" = div_u.i64 "); f.bodyBuf.putReg(bytes); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(dstEsz); f.bodyBuf.putStr(" [trap]\n");
+                f.bodyBuf.putStr(" = div_u.i64 "); f.bodyBuf.putReg(bytes); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(dstEsz); f.bodyBuf.putNl();
                 int ps = emitPtrOffset(sv.reg, 8);
                 int ptrR = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ptrR);
@@ -3358,7 +3487,8 @@ struct PirCodegen
                     {
                         sptr = srcV.reg;
                     }
-                    ensureRt("memcpy", "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"");
+                    int al = typeAlign(et);
+                    if (al < 1) al = 1;
                     int lCopy = f.freshLbl();
                     int lDone = f.freshLbl();
                     int nz = f.freshReg();
@@ -3368,10 +3498,26 @@ struct PirCodegen
                     f.bodyBuf.putLbl(lCopy); f.bodyBuf.putStr(":\n");
                     int nb = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nb);
-                    f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(dlen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putStr(" [wrap]\n");
-                    int[3] margs;
-                    margs[0] = dptr; margs[1] = sptr; margs[2] = nb;
-                    emitCallOrInvoke("memcpy", 0, -1, margs.ptr, 3, "ptr");
+                    f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(dlen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putNl();
+                    f.bodyBuf.putStr("    memcpy "); f.bodyBuf.putReg(dptr); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(sptr);
+                    f.bodyBuf.putStr(", "); f.bodyBuf.putReg(nb); f.bodyBuf.putStr(", align "); f.bodyBuf.putInt(cast(long)al); f.bodyBuf.putNl();
+                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDone); f.bodyBuf.putNl();
+                    f.bodyBuf.putLbl(lDone); f.bodyBuf.putStr(":\n");
+                    return dstS;
+                }
+                else if (esz == 1 && !isAggValueType(et) && !isFloatType(et) && !isPointerLikeType(et))
+                {
+                    // Native PIR memset for 1-byte element slice broadcast (`char[]`/`ubyte[]`/`byte[]`/`bool[]`)
+                    int bv = emitCoerce(srcV, Type.tuns8);
+                    int lFill = f.freshLbl();
+                    int lDone = f.freshLbl();
+                    int nz = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nz);
+                    f.bodyBuf.putStr(" = cmp_gt_u.i64 "); f.bodyBuf.putReg(dlen); f.bodyBuf.putStr(", 0\n");
+                    f.bodyBuf.putStr("    br "); f.bodyBuf.putReg(nz); f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lFill); f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lDone); f.bodyBuf.putNl();
+                    f.bodyBuf.putLbl(lFill); f.bodyBuf.putStr(":\n");
+                    f.bodyBuf.putStr("    memset "); f.bodyBuf.putReg(dptr); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(bv);
+                    f.bodyBuf.putStr(", "); f.bodyBuf.putReg(dlen); f.bodyBuf.putStr(", align 1\n");
                     f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDone); f.bodyBuf.putNl();
                     f.bodyBuf.putLbl(lDone); f.bodyBuf.putStr(":\n");
                     return dstS;
@@ -3396,7 +3542,7 @@ struct PirCodegen
                     int ep = emitPtrOffsetReg(dptr, ci, esz);
                     emitStoreToAddr(ep, srcV, et);
                     int ni = f.freshReg();
-                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ni); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(ci); f.bodyBuf.putStr(", 1 [wrap]\n");
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ni); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(ci); f.bodyBuf.putStr(", 1\n");
                     f.bodyBuf.putStr("    store.i64 "); f.bodyBuf.putReg(ni); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(iv); f.bodyBuf.putStr(", align 8\n");
                     f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lCond); f.bodyBuf.putNl();
                     f.bodyBuf.putLbl(lDone); f.bodyBuf.putStr(":\n");
@@ -3417,7 +3563,7 @@ struct PirCodegen
             Type et = elemTypeOf(cae.e1.type);
             long esz = typeSize(et);
             if (esz < 1) esz = 1;
-            ensureRt("_d_arrayappendcTX", "extern func @_d_arrayappendcTX(%es: i64, %arr: ptr, %n: i64) -> ptr cc \"c\"");
+            ensureRt("_d_arrayappendcTX", ".proc extern @_d_arrayappendcTX (%es: i64, %arr: ptr, %n: i64) : ptr, cc \"c\"");
             PirVal rv = emitExpr(cae.e2);
             if (isSliceType(cae.e2.type))
             {
@@ -3439,11 +3585,11 @@ struct PirCodegen
                 int dstOff = emitPtrOffsetReg(newPtr, oldLen, esz);
                 int nb = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nb);
-                f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(addLen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putStr(" [wrap]\n");
-                ensureRt("memcpy", "extern func @memcpy(%dst: ptr, %src: ptr, %n: i64) -> ptr cc \"c\"");
-                int[3] margs;
-                margs[0] = dstOff; margs[1] = srcPtr; margs[2] = nb;
-                emitCallOrInvoke("memcpy", 0, -1, margs.ptr, 3, "ptr");
+                f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(addLen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putNl();
+                int al = typeAlign(et);
+                if (al < 1) al = 1;
+                f.bodyBuf.putStr("    memcpy "); f.bodyBuf.putReg(dstOff); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(srcPtr);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(nb); f.bodyBuf.putStr(", align "); f.bodyBuf.putInt(cast(long)al); f.bodyBuf.putNl();
             }
             else
             {
@@ -3509,8 +3655,8 @@ struct PirCodegen
             int l2 = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l2); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(sl2); f.bodyBuf.putStr(", align 8\n");
             int tot = f.freshReg();
-            f.bodyBuf.putStr("    "); f.bodyBuf.putReg(tot); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(l1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(l2); f.bodyBuf.putStr(" [wrap]\n");
-            ensureRt("_d_arraycatnTX", "extern func @_d_arraycatnTX(%es: i64, %cnt: i64, %slices: ptr) -> ptr cc \"c\"");
+            f.bodyBuf.putStr("    "); f.bodyBuf.putReg(tot); f.bodyBuf.putStr(" = add.i64 "); f.bodyBuf.putReg(l1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(l2); f.bodyBuf.putNl();
+            ensureRt("_d_arraycatnTX", ".proc extern @_d_arraycatnTX (%es: i64, %cnt: i64, %slices: ptr) : ptr, cc \"c\"");
             int[3] cargs;
             cargs[0] = emitConstInt("i64", esz);
             cargs[1] = emitConstInt("i64", 2);
@@ -3552,7 +3698,7 @@ struct PirCodegen
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nr);
                 f.bodyBuf.putStr(isInc ? " = add." : " = sub.");
                 f.bodyBuf.putStr(pirScalarType(pe.e1.type));
-                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(oldv.reg); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(one); f.bodyBuf.putStr(" [wrap]\n");
+                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(oldv.reg); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(one); f.bodyBuf.putNl();
             }
             PirVal nv;
             nv.reg = nr; nv.type = pe.e1.type; nv.isAddr = false;
@@ -3579,7 +3725,7 @@ struct PirCodegen
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lOk);
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lFail); f.bodyBuf.putNl();
             f.bodyBuf.putLbl(lFail); f.bodyBuf.putStr(":\n");
-            ensureRt("_d_assertp", "extern func @_d_assertp(%file: ptr, %line: i32) -> void cc \"c\" noreturn");
+            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 signext) : void, cc \"c\", noreturn");
             const(char)* fn = ase.loc.filename ? ase.loc.filename : "<unknown>";
             int fid = mod.internCString(fn);
             int fr = f.freshReg();
@@ -3602,7 +3748,7 @@ struct PirCodegen
         if (auto te = e.isThrowExp())
         {
             PirVal obj = emitExpr(te.e1);
-            ensureRt("_d_throw", "extern func @_d_throw(%obj: ptr) -> void cc \"c\"");
+            ensureRt("_d_throw", ".proc extern @_d_throw (%obj: ptr) : void, cc \"c\"");
             int[1] targs;
             targs[0] = emitCoerce(obj, Type.tvoidptr);
             emitCallOrInvoke("_d_throw", 0, -1, targs.ptr, 1, "void");
@@ -3616,7 +3762,7 @@ struct PirCodegen
             Type kt = taa ? taa.index : Type.tint32;
             long ksz = typeSize(kt);
             int kkind = isSliceType(kt) ? 1 : 0;
-            ensureRt("_d_aa_del", "extern func @_d_aa_del(%aa: ptr, %k: ptr, %ks: i64, %kk: i32) -> i32 cc \"c\"");
+            ensureRt("_d_aa_del", ".proc extern @_d_aa_del (%aa: ptr, %k: ptr, %ks: i64, %kk: i32 signext) : i32, cc \"c\", signext");
             PirVal av = emitExpr(rme.e1);
             PirVal kv = emitExpr(rme.e2);
             int kaddr = kv.isAddr ? kv.reg : emitAllocaScalar(kt);
@@ -3734,7 +3880,7 @@ struct PirCodegen
                 }
                 long esz = typeSize(elemTypeOf(st));
                 if (esz < 1) esz = 1;
-                ensureRt("_d_arrayeq", "extern func @_d_arrayeq(%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) -> i32 cc \"c\"");
+                ensureRt("_d_arrayeq", ".proc extern @_d_arrayeq (%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\", signext");
                 int[5] eqargs;
                 eqargs[0] = emitConstInt("i64", esz);
                 eqargs[1] = p1; eqargs[2] = l1;
@@ -3752,7 +3898,7 @@ struct PirCodegen
             if (isAggValueType(lt) && isAggValueType(rt))
             {
                 long sz = typeSize(lt);
-                ensureRt("memcmp", "extern func @memcmp(%a: ptr, %b: ptr, %n: i64) -> i32 cc \"c\"");
+                ensureRt("memcmp", ".proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc \"c\", signext");
                 int[3] margs;
                 margs[0] = v1.reg;
                 margs[1] = v2.reg;
@@ -3823,7 +3969,7 @@ struct PirCodegen
                 int p1 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p1); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v1.reg, 8)); f.bodyBuf.putStr(", align 8\n");
                 int l2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l2); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(v2.reg); f.bodyBuf.putStr(", align 8\n");
                 int p2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p2); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v2.reg, 8)); f.bodyBuf.putStr(", align 8\n");
-                ensureRt("_d_arraycmp", "extern func @_d_arraycmp(%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) -> i32 cc \"c\"");
+                ensureRt("_d_arraycmp", ".proc extern @_d_arraycmp (%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\", signext");
                 int[5] cargs;
                 cargs[0] = emitConstInt("i64", esz);
                 cargs[1] = p1; cargs[2] = l1;
@@ -3895,7 +4041,7 @@ struct PirCodegen
                 int i2 = emitCoerce(v2, Type.tint64);
                 int diff = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(diff);
-                f.bodyBuf.putStr(" = sub.i64 "); f.bodyBuf.putReg(i1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(i2); f.bodyBuf.putStr(" [wrap]\n");
+                f.bodyBuf.putStr(" = sub.i64 "); f.bodyBuf.putReg(i1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(i2); f.bodyBuf.putNl();
                 // Note: DMD semantic already wraps `ptr - ptr` in `DivExp(..., stride)`!
                 res.reg = diff;
                 return res;
@@ -3939,7 +4085,7 @@ struct PirCodegen
 
         if (op == EXP.pow)
         {
-            ensureRt("pow", "extern func @pow(%x: f64, %y: f64) -> f64 cc \"c\"");
+            ensureRt("pow", ".proc extern @pow (%x: f64, %y: f64) : f64, cc \"c\"");
             int[2] pargs;
             pargs[0] = emitCoerce(v1, Type.tfloat64);
             pargs[1] = emitCoerce(v2, Type.tfloat64);
@@ -3952,7 +4098,7 @@ struct PirCodegen
         {
             if (op == EXP.mod)
             {
-                ensureRt("fmod", "extern func @fmod(%x: f64, %y: f64) -> f64 cc \"c\"");
+                ensureRt("fmod", ".proc extern @fmod (%x: f64, %y: f64) : f64, cc \"c\"");
                 int[2] fargs;
                 fargs[0] = emitCoerce(v1, Type.tfloat64);
                 fargs[1] = emitCoerce(v2, Type.tfloat64);
@@ -3970,9 +4116,6 @@ struct PirCodegen
         }
 
         bool uns = isUnsignedIntType(resType);
-        bool wrap = (op == EXP.add || op == EXP.min || op == EXP.mul);
-        bool trap = (op == EXP.div || op == EXP.mod);
-        bool mask = (op == EXP.leftShift || op == EXP.rightShift || op == EXP.unsignedRightShift);
         const(char)* iop = op == EXP.add ? "add." :
                            op == EXP.min ? "sub." :
                            op == EXP.mul ? "mul." :
@@ -3987,9 +4130,6 @@ struct PirCodegen
         int r = f.freshReg();
         f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r); f.bodyBuf.putStr(" = "); f.bodyBuf.putStr(iop);
         f.bodyBuf.putStr(st); f.bodyBuf.putChar(' '); f.bodyBuf.putReg(r1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(r2);
-        if (wrap) f.bodyBuf.putStr(" [wrap]");
-        else if (trap) f.bodyBuf.putStr(" [trap]");
-        else if (mask) f.bodyBuf.putStr(" [mask]");
         f.bodyBuf.putNl();
         return r;
     }
@@ -4061,6 +4201,210 @@ struct PirCodegen
         PirVal nv; nv.reg = nr; nv.type = lhsTy; nv.isAddr = false;
         emitStoreToAddr(addr, nv, lhsTy);
         return nv;
+    }
+
+    // ---------------------------------------------------------------------
+    // Core Library Intrinsics (`core.bitop`, `core.checkedint`, `core.math`)
+    // ---------------------------------------------------------------------
+
+    bool isFuncInCoreModule(FuncDeclaration fd, const(char)* modName)
+    {
+        if (!fd || !fd.ident)
+            return false;
+        Dsymbol p = fd.toParent();
+        if (!p)
+            return false;
+        Module m = p.isModule();
+        if (!m || !m.md || !m.md.id)
+            return false;
+        if (m.md.packages.length != 1)
+            return false;
+        const(char)* pkg = m.md.packages[0].toChars();
+        const(char)* mid = m.md.id.toChars();
+        return pkg !is null && mid !is null && strcmp(pkg, "core") == 0 && strcmp(mid, modName) == 0;
+    }
+
+    bool tryEmitCoreIntrinsic(CallExp ce, FuncDeclaration targetFd, ref PirVal outVal)
+    {
+        if (!targetFd || !targetFd.ident || !ce.arguments)
+            return false;
+        const(char)* fn = targetFd.ident.toChars();
+        size_t nArgs = ce.arguments.length;
+
+        // core.bitop.{bsf, bsr, popcnt, bswap, rol, ror}
+        if (isFuncInCoreModule(targetFd, "bitop"))
+        {
+            if (nArgs == 1 && (strcmp(fn, "bsf") == 0 || strcmp(fn, "bsr") == 0 ||
+                               strcmp(fn, "popcnt") == 0 || strcmp(fn, "bswap") == 0))
+            {
+                Expression a0 = (*ce.arguments)[0];
+                if (!a0 || !isIntLikeType(a0.type))
+                    return false;
+                int bits = intBitWidth(a0.type);
+                if (bits != 32 && bits != 64)
+                    return false;
+                Type opTy = (bits == 64) ? Type.tuns64 : Type.tuns32;
+                const(char)* st = (bits == 64) ? "i64" : "i32";
+                int xr = emitCoerce(emitExpr(a0), opTy);
+
+                if (strcmp(fn, "popcnt") == 0)
+                {
+                    int r = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                    f.bodyBuf.putStr(" = popcnt."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putNl();
+                    PirVal pv; pv.reg = r; pv.type = opTy; pv.isAddr = false;
+                    outVal.reg = emitCoerce(pv, ce.type);
+                    return true;
+                }
+                if (strcmp(fn, "bswap") == 0)
+                {
+                    int r = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                    f.bodyBuf.putStr(" = bswap."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putNl();
+                    PirVal pv; pv.reg = r; pv.type = opTy; pv.isAddr = false;
+                    outVal.reg = emitCoerce(pv, ce.type);
+                    return true;
+                }
+                if (strcmp(fn, "bsf") == 0)
+                {
+                    int c = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(c);
+                    f.bodyBuf.putStr(" = ctz."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putNl();
+                    int is0 = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(is0);
+                    f.bodyBuf.putStr(" = cmp_eq."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putStr(", 0\n");
+                    int r = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                    f.bodyBuf.putStr(" = select."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(is0); f.bodyBuf.putStr(", 0, "); f.bodyBuf.putReg(c); f.bodyBuf.putNl();
+                    PirVal pv; pv.reg = r; pv.type = opTy; pv.isAddr = false;
+                    outVal.reg = emitCoerce(pv, ce.type);
+                    return true;
+                }
+                if (strcmp(fn, "bsr") == 0)
+                {
+                    int c = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(c);
+                    f.bodyBuf.putStr(" = clz."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putNl();
+                    int idx = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(idx);
+                    f.bodyBuf.putStr(" = sub."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putInt(cast(long)(bits - 1));
+                    f.bodyBuf.putStr(", "); f.bodyBuf.putReg(c); f.bodyBuf.putNl();
+                    int is0 = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(is0);
+                    f.bodyBuf.putStr(" = cmp_eq."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putStr(", 0\n");
+                    int r = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                    f.bodyBuf.putStr(" = select."); f.bodyBuf.putStr(st);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(is0); f.bodyBuf.putStr(", 0, "); f.bodyBuf.putReg(idx); f.bodyBuf.putNl();
+                    PirVal pv; pv.reg = r; pv.type = opTy; pv.isAddr = false;
+                    outVal.reg = emitCoerce(pv, ce.type);
+                    return true;
+                }
+            }
+            if (nArgs == 2 && (strcmp(fn, "rol") == 0 || strcmp(fn, "ror") == 0))
+            {
+                Expression a0 = (*ce.arguments)[0];
+                Expression a1 = (*ce.arguments)[1];
+                if (!a0 || !a1 || !isIntLikeType(ce.type))
+                    return false;
+                int bits = intBitWidth(ce.type);
+                if (bits != 32 && bits != 64)
+                    return false;
+                Type opTy = (bits == 64) ? Type.tuns64 : Type.tuns32;
+                const(char)* st = (bits == 64) ? "i64" : "i32";
+                int vr = emitCoerce(emitExpr(a0), opTy);
+                int nr = emitCoerce(emitExpr(a1), opTy);
+                int r = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                f.bodyBuf.putStr(strcmp(fn, "rol") == 0 ? " = rotl." : " = rotr.");
+                f.bodyBuf.putStr(st);
+                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(vr);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(nr); f.bodyBuf.putNl();
+                PirVal pv; pv.reg = r; pv.type = opTy; pv.isAddr = false;
+                outVal.reg = emitCoerce(pv, ce.type);
+                return true;
+            }
+            return false;
+        }
+
+        // core.checkedint.{adds, addu, subs, subu, muls, mulu}
+        if (isFuncInCoreModule(targetFd, "checkedint"))
+        {
+            if (nArgs == 3 && isIntLikeType(ce.type))
+            {
+                const(char)* ovfOp = null;
+                if (strcmp(fn, "adds") == 0) ovfOp = "add_ovf_s.";
+                else if (strcmp(fn, "addu") == 0) ovfOp = "add_ovf_u.";
+                else if (strcmp(fn, "subs") == 0) ovfOp = "sub_ovf_s.";
+                else if (strcmp(fn, "subu") == 0) ovfOp = "sub_ovf_u.";
+                else if (strcmp(fn, "muls") == 0) ovfOp = "mul_ovf_s.";
+                else if (strcmp(fn, "mulu") == 0) ovfOp = "mul_ovf_u.";
+                if (!ovfOp)
+                    return false;
+                int bits = intBitWidth(ce.type);
+                if (bits != 32 && bits != 64)
+                    return false;
+                auto tf = targetFd.type ? targetFd.type.isTypeFunction() : null;
+                if (!tf || tf.parameterList.length < 3 || !tf.parameterList[2].isReference())
+                    return false;
+                const(char)* st = (bits == 64) ? "i64" : "i32";
+                int xr = emitCoerce(emitExpr((*ce.arguments)[0]), ce.type);
+                int yr = emitCoerce(emitExpr((*ce.arguments)[1]), ce.type);
+                int ovfPtr = emitLValue((*ce.arguments)[2]);
+                int resR = f.freshReg();
+                int ovfR = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(resR);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(ovfR);
+                f.bodyBuf.putStr(" = "); f.bodyBuf.putStr(ovfOp); f.bodyBuf.putStr(st);
+                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(yr); f.bodyBuf.putNl();
+                // Sticky overflow flag: overflow |= ovfR
+                int oldOvf = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(oldOvf);
+                f.bodyBuf.putStr(" = load.i8 "); f.bodyBuf.putReg(ovfPtr); f.bodyBuf.putStr(", align 1\n");
+                int newOvf = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(newOvf);
+                f.bodyBuf.putStr(" = or.i8 "); f.bodyBuf.putReg(oldOvf);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(ovfR); f.bodyBuf.putNl();
+                f.bodyBuf.putStr("    store.i8 "); f.bodyBuf.putReg(newOvf);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(ovfPtr); f.bodyBuf.putStr(", align 1\n");
+                outVal.reg = resR;
+                return true;
+            }
+            return false;
+        }
+
+        // core.math.{sqrt, fabs}
+        if (isFuncInCoreModule(targetFd, "math"))
+        {
+            if (nArgs == 1 && isFloatType(ce.type))
+            {
+                const(char)* mop = null;
+                if (strcmp(fn, "sqrt") == 0) mop = "fsqrt.";
+                else if (strcmp(fn, "fabs") == 0) mop = "fabs.";
+                if (!mop)
+                    return false;
+                const(char)* st = pirScalarType(ce.type);
+                int xr = emitCoerce(emitExpr((*ce.arguments)[0]), ce.type);
+                int r = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                f.bodyBuf.putStr(" = "); f.bodyBuf.putStr(mop); f.bodyBuf.putStr(st);
+                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(xr); f.bodyBuf.putNl();
+                outVal.reg = r;
+                return true;
+            }
+            return false;
+        }
+
+        return false;
     }
 
     // ---------------------------------------------------------------------
@@ -4139,6 +4483,13 @@ struct PirCodegen
         }
         if (isIndirect && ce.e1.type && isDelegateType(ce.e1.type))
             isDelegateCall = true;
+
+        // Direct calls to core.bitop / core.checkedint / core.math -> native PIR instructions
+        if (!isIndirect && !isVirtualCall && targetFd !is null)
+        {
+            if (tryEmitCoreIntrinsic(ce, targetFd, res))
+                return res;
+        }
 
         TypeFunction tf = null;
         if (targetFd && targetFd.type)
@@ -4315,6 +4666,15 @@ struct PirCodegen
                             pt = isSignedIntType(pt) ? Type.tint32 : Type.tuns32;
                     }
                     sb.putStr(pirScalarType(pt));
+                    if (useCC)
+                    {
+                        const(char)* pext = cAbiExtAttr(pt);
+                        if (pext !is null)
+                        {
+                            sb.putChar(' ');
+                            sb.putStr(pext);
+                        }
+                    }
                 }
             }
             if (isVarArg)
@@ -4322,9 +4682,18 @@ struct PirCodegen
                 if (!firstP) sb.putStr(", ");
                 sb.putStr("...");
             }
-            sb.putStr(") -> ");
+            sb.putStr(") : ");
             sb.putStr(retPirTy);
-            sb.putStr(useCC ? " cc \"c\"" : " cc \"internal\"");
+            sb.putStr(useCC ? ", cc \"c\"" : ", cc \"internal\"");
+            if (useCC && !retByRef && !retByPtr && !isAggValueType(ce.type))
+            {
+                const(char)* rext = cAbiExtAttr(ce.type);
+                if (rext !is null)
+                {
+                    sb.putStr(", ");
+                    sb.putStr(rext);
+                }
+            }
             int sigId = mod.internSig(sb.data);
             sb.destroy();
             rawRet = emitCallOrInvoke(null, sigId, fnPtrReg, argRegs.ptr, nArgRegs, retPirTy);
@@ -4377,7 +4746,7 @@ struct PirCodegen
                 return res;
             }
             enqueueClass(cd);
-            ensureRt("_d_newclass", "extern func @_d_newclass(%ci: ptr) -> ptr cc \"c\"");
+            ensureRt("_d_newclass", ".proc extern @_d_newclass (%ci: ptr) : ptr, cc \"c\"");
             char* cn = mangleClass(cd);
             int ciReg = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ciReg);
@@ -4447,7 +4816,7 @@ struct PirCodegen
             if (ksz < 1) ksz = 1;
             if (vsz < 1) vsz = 1;
             int kk = (taa && taa.index && isSliceType(taa.index)) ? 1 : 0;
-            ensureRt("_d_aa_new", "extern func @_d_aa_new(%ks: i64, %vs: i64, %kk: i32) -> ptr cc \"c\"");
+            ensureRt("_d_aa_new", ".proc extern @_d_aa_new (%ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
             int[3] aargs;
             aargs[0] = emitConstInt("i64", ksz);
             aargs[1] = emitConstInt("i64", vsz);
@@ -4467,8 +4836,8 @@ struct PirCodegen
                          : emitConstInt("i64", 0);
             int bytes = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(bytes);
-            f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(lenReg); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putStr(" [wrap]\n");
-            ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+            f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(lenReg); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putNl();
+            ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
             int[1] aargs;
             aargs[0] = bytes;
             int ptrR = emitCallOrInvoke("_d_allocmemory", 0, -1, aargs.ptr, 1, "ptr");
@@ -4480,7 +4849,7 @@ struct PirCodegen
         // Struct / scalar heap allocation: `new S(args...)` or `new int(5)`
         long sz = typeSize(nt);
         if (sz < 1) sz = 1;
-        ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+        ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
         int[1] aargs;
         aargs[0] = emitConstInt("i64", sz);
         int ptrR = emitCallOrInvoke("_d_allocmemory", 0, -1, aargs.ptr, 1, "ptr");
@@ -4653,6 +5022,7 @@ struct PirCodegen
                 addr = emitAllocaScalar(vd.type);
                 f.bindLocal(vd, addr, -1, false);
             }
+            emitDbgDeclareVar(vd, addr, 0, closureOff < 0);
 
             if (isRefLocal)
             {
@@ -4901,6 +5271,7 @@ struct PirCodegen
                 }
                 f.bodyBuf.putLbl(lbl); f.bodyBuf.putStr(":\n");
                 f.terminated = false;
+                resetLocTracking();
             }
             emitStmt(cs.statement);
             return;
@@ -4915,6 +5286,7 @@ struct PirCodegen
                 }
                 f.bodyBuf.putLbl(f.curSwitchDefLbl); f.bodyBuf.putStr(":\n");
                 f.terminated = false;
+                resetLocTracking();
             }
             emitStmt(ds.statement);
             return;
@@ -4928,6 +5300,7 @@ struct PirCodegen
             }
             f.bodyBuf.putLbl(lid); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             if (ls.statement)
             {
                 f.pendingLabelName = ls.ident;
@@ -4944,7 +5317,9 @@ struct PirCodegen
             int lDead = f.freshLbl();
             f.bodyBuf.putLbl(lDead); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
         }
+        emitLocIfChanged(s.loc);
         if (auto es = s.isExpStatement())
         {
             if (es.exp)
@@ -5065,6 +5440,7 @@ struct PirCodegen
 
             f.bodyBuf.putLbl(lThen); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             emitStmt(ifs.ifbody);
             bool thenTerm = f.terminated;
             if (!thenTerm)
@@ -5077,6 +5453,7 @@ struct PirCodegen
             {
                 f.bodyBuf.putLbl(lElse); f.bodyBuf.putStr(":\n");
                 f.terminated = false;
+                resetLocTracking();
                 emitStmt(ifs.elsebody);
                 elseTerm = f.terminated;
                 if (!elseTerm)
@@ -5093,6 +5470,7 @@ struct PirCodegen
             {
                 f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
                 f.terminated = false;
+                resetLocTracking();
             }
             return;
         }
@@ -5118,6 +5496,7 @@ struct PirCodegen
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             emitStmt(ws._body);
             if (!f.terminated)
             {
@@ -5127,6 +5506,7 @@ struct PirCodegen
             f.loopDepth -= 1;
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             return;
         }
         if (auto ds = s.isDoStatement())
@@ -5145,6 +5525,7 @@ struct PirCodegen
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             emitStmt(ds._body);
             if (!f.terminated)
             {
@@ -5154,6 +5535,7 @@ struct PirCodegen
             f.loopDepth -= 1;
             f.bodyBuf.putLbl(lCond); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             PirVal cv = emitExpr(ds.condition);
             int cb = emitCoerce(cv, Type.tbool);
             f.bodyBuf.putStr("    br "); f.bodyBuf.putReg(cb);
@@ -5162,6 +5544,7 @@ struct PirCodegen
 
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             return;
         }
         if (auto fs = s.isForStatement())
@@ -5198,6 +5581,7 @@ struct PirCodegen
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             emitStmt(fs._body);
             if (!f.terminated)
             {
@@ -5207,12 +5591,14 @@ struct PirCodegen
             f.loopDepth -= 1;
             f.bodyBuf.putLbl(lInc); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             if (fs.increment)
                 emitExpr(fs.increment);
             f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lCond); f.bodyBuf.putNl();
 
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
             f.terminated = false;
+            resetLocTracking();
             return;
         }
         if (auto sw = s.isSwitchStatement())
@@ -5355,7 +5741,7 @@ struct PirCodegen
         if (auto ts = s.isThrowStatement())
         {
             PirVal obj = emitExpr(ts.exp);
-            ensureRt("_d_throw", "extern func @_d_throw(%obj: ptr) -> void cc \"c\"");
+            ensureRt("_d_throw", ".proc extern @_d_throw (%obj: ptr) : void, cc \"c\"");
             int[1] targs;
             targs[0] = emitCoerce(obj, Type.tvoidptr);
             emitCallOrInvoke("_d_throw", 0, -1, targs.ptr, 1, "void");
@@ -5387,7 +5773,7 @@ struct PirCodegen
         }
         if (auto sds = s.isSwitchErrorStatement())
         {
-            ensureRt("_d_assertp", "extern func @_d_assertp(%file: ptr, %line: i32) -> void cc \"c\" noreturn");
+            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 signext) : void, cc \"c\", noreturn");
             const(char)* fn = sds.loc.filename ? sds.loc.filename : "<switch>";
             int fid = mod.internCString(fn);
             int fr = f.freshReg();
@@ -5413,12 +5799,117 @@ struct PirCodegen
         return -1;
     }
 
+    int findSwitchCaseIdx(CaseStatement cs, CaseStatement* cArr, size_t nc)
+    {
+        for (size_t i = 0; i < nc; i++)
+        {
+            if (cArr[i] is cs)
+                return cast(int)i;
+        }
+        return -1;
+    }
+
+    bool isEmptySwitchStmt(Statement s)
+    {
+        if (!s)
+            return true;
+        if (auto es = s.isExpStatement())
+            return es.exp is null;
+        if (auto ss = s.isScopeStatement())
+            return isEmptySwitchStmt(ss.statement);
+        if (auto cs = s.isCompoundStatement())
+        {
+            for (size_t i = 0; i < cs.statements.length; i++)
+            {
+                if (!isEmptySwitchStmt(cs.statements[i]))
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    CaseStatement firstCaseInStmt(Statement s)
+    {
+        if (!s)
+            return null;
+        if (auto cs = s.isCaseStatement())
+            return cs;
+        if (auto ss = s.isScopeStatement())
+            return firstCaseInStmt(ss.statement);
+        if (auto comp = s.isCompoundStatement())
+        {
+            for (size_t i = 0; i < comp.statements.length; i++)
+            {
+                Statement sub = comp.statements[i];
+                if (isEmptySwitchStmt(sub))
+                    continue;
+                return firstCaseInStmt(sub);
+            }
+        }
+        return null;
+    }
+
+    void collectSwitchFallthroughs(Statement s, CaseStatement* cArr, int* fallIdx, size_t nc)
+    {
+        if (!s)
+            return;
+        if (auto cs = s.isCaseStatement())
+        {
+            CaseStatement nxt = firstCaseInStmt(cs.statement);
+            if (nxt !is null)
+            {
+                int ci = findSwitchCaseIdx(cs, cArr, nc);
+                int ni = findSwitchCaseIdx(nxt, cArr, nc);
+                if (ci >= 0 && ni >= 0 && ci != ni)
+                    fallIdx[ci] = ni;
+            }
+            collectSwitchFallthroughs(cs.statement, cArr, fallIdx, nc);
+            return;
+        }
+        if (auto ss = s.isScopeStatement())
+        {
+            collectSwitchFallthroughs(ss.statement, cArr, fallIdx, nc);
+            return;
+        }
+        if (auto comp = s.isCompoundStatement())
+        {
+            size_t n = comp.statements.length;
+            for (size_t i = 0; i < n; i++)
+            {
+                Statement cur = comp.statements[i];
+                if (auto cs = cur ? cur.isCaseStatement() : null)
+                {
+                    if (isEmptySwitchStmt(cs.statement))
+                    {
+                        for (size_t j = i + 1; j < n; j++)
+                        {
+                            Statement nx = comp.statements[j];
+                            if (isEmptySwitchStmt(nx))
+                                continue;
+                            CaseStatement nxt = firstCaseInStmt(nx);
+                            if (nxt !is null)
+                            {
+                                int ci = findSwitchCaseIdx(cs, cArr, nc);
+                                int ni = findSwitchCaseIdx(nxt, cArr, nc);
+                                if (ci >= 0 && ni >= 0 && ci != ni)
+                                    fallIdx[ci] = ni;
+                            }
+                            break;
+                        }
+                    }
+                }
+                collectSwitchFallthroughs(cur, cArr, fallIdx, nc);
+            }
+        }
+    }
+
     void emitSwitchStmt(SwitchStatement sw)
     {
         Identifier myLbl = f.pendingLabelName;
         f.pendingLabelName = null;
         PirVal cv = emitExpr(sw.condition);
-        int c64 = emitCoerce(cv, Type.tint64);
+        Type condTy = sw.condition ? sw.condition.type : Type.tint64;
 
         size_t nc = sw.cases ? sw.cases.length : 0;
         CaseStatement* cArr = nc > 0 ? cast(CaseStatement*)malloc(nc * CaseStatement.sizeof) : null;
@@ -5431,21 +5922,255 @@ struct PirCodegen
         int lEnd = f.freshLbl();
         int lDef = sw.sdefault ? f.freshLbl() : lEnd;
 
-        // Emit dispatch chain (handles both constant and dynamic case expressions cleanly)
-        for (size_t i = 0; i < nc; i++)
+        // Check eligibility for native PIR `switch.<I>` with `.case` / `.range_s` / `.range_u`
+        bool canUseNativeSwitch = isIntLikeType(condTy) && !sw.hasVars;
+        if (canUseNativeSwitch)
         {
-            int lNext = f.freshLbl();
-            PirVal kv = emitExpr(cArr[i].exp);
-            int k64 = emitCoerce(kv, Type.tint64);
-            int eq = f.freshReg();
-            f.bodyBuf.putStr("    "); f.bodyBuf.putReg(eq);
-            f.bodyBuf.putStr(" = cmp_eq.i64 "); f.bodyBuf.putReg(c64); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(k64); f.bodyBuf.putNl();
-            f.bodyBuf.putStr("    br "); f.bodyBuf.putReg(eq);
-            f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lArr[i]);
-            f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lNext); f.bodyBuf.putNl();
-            f.bodyBuf.putLbl(lNext); f.bodyBuf.putStr(":\n");
+            for (size_t i = 0; i < nc; i++)
+            {
+                if (!cArr[i] || !cArr[i].exp || cArr[i].exp.isIntegerExp() is null)
+                {
+                    canUseNativeSwitch = false;
+                    break;
+                }
+            }
         }
-        f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDef); f.bodyBuf.putNl();
+
+        if (canUseNativeSwitch)
+        {
+            const(char)* swScalar = pirScalarType(condTy);
+            int swBits = intBitWidth(condTy);
+            bool isUns = isUnsignedIntType(condTy);
+            int cReg = emitCoerce(cv, condTy);
+
+            // Detect empty-case fallthrough chains (from CaseRangeStatement or stacked cases)
+            int* fallIdx = nc > 0 ? cast(int*)malloc(nc * int.sizeof) : null;
+            int* effLbl = nc > 0 ? cast(int*)malloc(nc * int.sizeof) : null;
+            ulong* uVals = nc > 0 ? cast(ulong*)malloc(nc * ulong.sizeof) : null;
+            long* sVals = nc > 0 ? cast(long*)malloc(nc * long.sizeof) : null;
+            int* armLbls = nc > 0 ? cast(int*)malloc(nc * int.sizeof) : null;
+
+            for (size_t i = 0; i < nc; i++)
+            {
+                fallIdx[i] = -1;
+                effLbl[i] = lArr[i];
+            }
+            if (nc > 1)
+            {
+                collectSwitchFallthroughs(sw._body, cArr, fallIdx, nc);
+                for (size_t i = 0; i < nc; i++)
+                {
+                    int cur = cast(int)i;
+                    int hops = 0;
+                    while (fallIdx[cur] >= 0 && hops < cast(int)nc)
+                    {
+                        cur = fallIdx[cur];
+                        hops += 1;
+                    }
+                    effLbl[i] = lArr[cur];
+                }
+            }
+
+            // Normalize case constants to target switch width and sort for range coalescing
+            for (size_t i = 0; i < nc; i++)
+            {
+                ulong uv = cast(ulong)cArr[i].exp.isIntegerExp().getInteger();
+                if (isUns)
+                {
+                    if (swBits == 8) uv = uv & 0xFFUL;
+                    else if (swBits == 16) uv = uv & 0xFFFFUL;
+                    else if (swBits == 32) uv = uv & 0xFFFFFFFFUL;
+                    uVals[i] = uv;
+                    sVals[i] = cast(long)uv;
+                }
+                else
+                {
+                    long sv = cast(long)uv;
+                    if (swBits == 8)
+                    {
+                        sv = sv & 0xFFL;
+                        if (sv >= 128L) sv -= 256L;
+                    }
+                    else if (swBits == 16)
+                    {
+                        sv = sv & 0xFFFFL;
+                        if (sv >= 32768L) sv -= 65536L;
+                    }
+                    else if (swBits == 32)
+                    {
+                        sv = sv & 0xFFFFFFFFL;
+                        if (sv >= 2147483648L) sv -= 4294967296L;
+                    }
+                    sVals[i] = sv;
+                    uVals[i] = uv;
+                }
+                armLbls[i] = effLbl[i];
+            }
+
+            // Deterministic insertion sort by case value
+            for (size_t i = 1; i < nc; i++)
+            {
+                ulong ku = uVals[i];
+                long ks = sVals[i];
+                int kl = armLbls[i];
+                size_t j = i;
+                while (j > 0)
+                {
+                    bool greater = isUns ? (uVals[j - 1] > ku) : (sVals[j - 1] > ks);
+                    if (!greater)
+                        break;
+                    uVals[j] = uVals[j - 1];
+                    sVals[j] = sVals[j - 1];
+                    armLbls[j] = armLbls[j - 1];
+                    j -= 1;
+                }
+                uVals[j] = ku;
+                sVals[j] = ks;
+                armLbls[j] = kl;
+            }
+
+            // Emit native PIR `switch.<I>` with `.case` and `.range_s`/`.range_u`
+            f.bodyBuf.putStr("    switch.");
+            f.bodyBuf.putStr(swScalar);
+            f.bodyBuf.putChar(' ');
+            f.bodyBuf.putReg(cReg);
+            f.bodyBuf.putStr(", ");
+            f.bodyBuf.putLbl(lDef);
+            f.bodyBuf.putNl();
+
+            size_t idx = 0;
+            while (idx < nc)
+            {
+                int tgt = armLbls[idx];
+                size_t endIdx = idx;
+                while (endIdx + 1 < nc)
+                {
+                    bool isDup = isUns ? (uVals[endIdx + 1] == uVals[endIdx]) : (sVals[endIdx + 1] == sVals[endIdx]);
+                    if (isDup)
+                    {
+                        endIdx += 1;
+                        continue;
+                    }
+                    if (armLbls[endIdx + 1] != tgt)
+                        break;
+                    bool contig = false;
+                    if (isUns)
+                        contig = (uVals[endIdx] < 0xFFFFFFFFFFFFFFFFUL && uVals[endIdx + 1] == uVals[endIdx] + 1UL);
+                    else
+                        contig = (sVals[endIdx] < 0x7FFFFFFFFFFFFFFFL && sVals[endIdx + 1] == sVals[endIdx] + 1L);
+                    if (!contig)
+                        break;
+                    endIdx += 1;
+                }
+                bool isRange = isUns ? (uVals[endIdx] > uVals[idx]) : (sVals[endIdx] > sVals[idx]);
+                if (isRange)
+                {
+                    if (isUns)
+                    {
+                        f.bodyBuf.putStr("        .range_u ");
+                        f.bodyBuf.putUInt(uVals[idx]);
+                        f.bodyBuf.putStr(", ");
+                        f.bodyBuf.putUInt(uVals[endIdx]);
+                    }
+                    else
+                    {
+                        f.bodyBuf.putStr("        .range_s ");
+                        f.bodyBuf.putInt(sVals[idx]);
+                        f.bodyBuf.putStr(", ");
+                        f.bodyBuf.putInt(sVals[endIdx]);
+                    }
+                    f.bodyBuf.putStr(", ");
+                    f.bodyBuf.putLbl(tgt);
+                    f.bodyBuf.putNl();
+                }
+                else
+                {
+                    f.bodyBuf.putStr("        .case ");
+                    if (isUns)
+                        f.bodyBuf.putUInt(uVals[idx]);
+                    else
+                        f.bodyBuf.putInt(sVals[idx]);
+                    f.bodyBuf.putStr(", ");
+                    f.bodyBuf.putLbl(tgt);
+                    f.bodyBuf.putNl();
+                }
+                idx = endIdx + 1;
+                // Skip any duplicate values immediately following
+                while (idx < nc)
+                {
+                    bool isDup = isUns ? (uVals[idx] == uVals[endIdx]) : (sVals[idx] == sVals[endIdx]);
+                    if (!isDup)
+                        break;
+                    idx += 1;
+                }
+            }
+            f.bodyBuf.putStr("    .endswitch\n");
+
+            if (fallIdx) free(fallIdx);
+            if (effLbl) free(effLbl);
+            if (uVals) free(uVals);
+            if (sVals) free(sVals);
+            if (armLbls) free(armLbls);
+        }
+        else if (isSliceType(condTy))
+        {
+            // String / slice switch fallback using `_d_arrayeq`
+            long esz = typeSize(elemTypeOf(condTy));
+            if (esz < 1) esz = 1;
+            int clen = f.freshReg();
+            f.bodyBuf.putStr("    "); f.bodyBuf.putReg(clen);
+            f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(cv.reg); f.bodyBuf.putStr(", align 8\n");
+            int cps = emitPtrOffset(cv.reg, 8);
+            int cptr = f.freshReg();
+            f.bodyBuf.putStr("    "); f.bodyBuf.putReg(cptr);
+            f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(cps); f.bodyBuf.putStr(", align 8\n");
+            ensureRt("_d_arrayeq", ".proc extern @_d_arrayeq (%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\", signext");
+            for (size_t i = 0; i < nc; i++)
+            {
+                int lNext = f.freshLbl();
+                PirVal kv = emitExpr(cArr[i].exp);
+                int ks = emitCoerce(kv, condTy);
+                int klen = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(klen);
+                f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(ks); f.bodyBuf.putStr(", align 8\n");
+                int kps = emitPtrOffset(ks, 8);
+                int kptr = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(kptr);
+                f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(kps); f.bodyBuf.putStr(", align 8\n");
+                int[5] eqargs;
+                eqargs[0] = emitConstInt("i64", esz);
+                eqargs[1] = cptr; eqargs[2] = clen;
+                eqargs[3] = kptr; eqargs[4] = klen;
+                int eq32 = emitCallOrInvoke("_d_arrayeq", 0, -1, eqargs.ptr, 5, "i32");
+                int eq = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(eq);
+                f.bodyBuf.putStr(" = cmp_ne.i32 "); f.bodyBuf.putReg(eq32); f.bodyBuf.putStr(", 0\n");
+                f.bodyBuf.putStr("    br "); f.bodyBuf.putReg(eq);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lArr[i]);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lNext); f.bodyBuf.putNl();
+                f.bodyBuf.putLbl(lNext); f.bodyBuf.putStr(":\n");
+            }
+            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDef); f.bodyBuf.putNl();
+        }
+        else
+        {
+            // Dynamic / non-constant case expression compare chain fallback
+            int c64 = emitCoerce(cv, Type.tint64);
+            for (size_t i = 0; i < nc; i++)
+            {
+                int lNext = f.freshLbl();
+                PirVal kv = emitExpr(cArr[i].exp);
+                int k64 = emitCoerce(kv, Type.tint64);
+                int eq = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(eq);
+                f.bodyBuf.putStr(" = cmp_eq.i64 "); f.bodyBuf.putReg(c64); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(k64); f.bodyBuf.putNl();
+                f.bodyBuf.putStr("    br "); f.bodyBuf.putReg(eq);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lArr[i]);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lNext); f.bodyBuf.putNl();
+                f.bodyBuf.putLbl(lNext); f.bodyBuf.putStr(":\n");
+            }
+            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDef); f.bodyBuf.putNl();
+        }
 
         // Save outer switch state
         CaseStatement* prevCases = f.curSwitchCases;
@@ -5481,6 +6206,7 @@ struct PirCodegen
 
         f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
         f.terminated = false;
+        resetLocTracking();
     }
 
     void emitTryCatchStmt(TryCatchStatement tcs)
@@ -5501,8 +6227,9 @@ struct PirCodegen
         // Unwind landing pad
         int exnReg = f.freshReg();
         f.bodyBuf.putLbl(lCatch);
-        f.bodyBuf.putChar('('); f.bodyBuf.putReg(exnReg); f.bodyBuf.putStr(": ptr):\n");
+        f.bodyBuf.putStr(" ("); f.bodyBuf.putReg(exnReg); f.bodyBuf.putStr(": ptr):\n");
         f.terminated = false;
+        resetLocTracking();
 
         if (tcs.catches)
         {
@@ -5519,7 +6246,7 @@ struct PirCodegen
                 {
                     ClassDeclaration cd = baseTypeOf(c.type).isTypeClass().sym;
                     enqueueClass(cd);
-                    ensureRt("_d_dynamic_cast", "extern func @_d_dynamic_cast(%obj: ptr, %ci: ptr) -> ptr cc \"c\"");
+                    ensureRt("_d_dynamic_cast", ".proc extern @_d_dynamic_cast (%obj: ptr, %ci: ptr) : ptr, cc \"c\"");
                     char* cn = mangleClass(cd);
                     int ciReg = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ciReg);
@@ -5601,6 +6328,7 @@ struct PirCodegen
         // Normal fallthrough path -> run finally then continue
         f.bodyBuf.putLbl(lNormal); f.bodyBuf.putStr(":\n");
         f.terminated = false;
+        resetLocTracking();
         emitStmt(tfs.finalbody);
         if (!f.terminated)
         {
@@ -5610,8 +6338,9 @@ struct PirCodegen
         // Exception unwind path -> run finally then resume!
         int exnReg = f.freshReg();
         f.bodyBuf.putLbl(lUnwind);
-        f.bodyBuf.putChar('('); f.bodyBuf.putReg(exnReg); f.bodyBuf.putStr(": ptr):\n");
+        f.bodyBuf.putStr(" ("); f.bodyBuf.putReg(exnReg); f.bodyBuf.putStr(": ptr):\n");
         f.terminated = false;
+        resetLocTracking();
         emitStmt(tfs.finalbody);
         if (!f.terminated)
         {
@@ -5651,19 +6380,68 @@ struct PirCodegen
         f.retByPtr = retPtr;
         f.retByRef = retRef;
 
-        // Bind `%__ret` and `%this` into virtual regs
+        // Emit structured `-g` debug records for this procedure (`.dbg_proc_type` + `.dbg_proc`)
+        if (mod.emitDebug)
+        {
+            const(char)* fname = fd.loc.filename ? fd.loc.filename : "<unknown>";
+            int fid = mod.internFile(fname);
+            uint line = fd.loc.linnum > 0 ? fd.loc.linnum : 1;
+            const(char)* srcName = fd.ident ? fd.ident.toChars() : mangled;
+            int ftId = mod.nextDbgId;
+            mod.nextDbgId += 1;
+            int spId = mod.nextDbgId;
+            mod.nextDbgId += 1;
+
+            mod.dbgBuf.putStr(".dbg_proc_type !ft");
+            mod.dbgBuf.putInt(cast(long)ftId);
+            mod.dbgBuf.putStr(", ret=");
+            const(char)* retDbg = (tf && tf.next && !isVoidType(tf.next)) ? dbgTypeIdFor(tf.next) : null;
+            mod.dbgBuf.putStr(retDbg ? retDbg : "void");
+            mod.dbgBuf.putStr(", params=(");
+            if (tf)
+            {
+                size_t nfp = tf.parameterList.length;
+                for (size_t i = 0; i < nfp; i++)
+                {
+                    if (i > 0) mod.dbgBuf.putStr(", ");
+                    Parameter fp = tf.parameterList[i];
+                    const(char)* ptDbg = (fp && fp.type) ? dbgTypeIdFor(fp.type) : null;
+                    mod.dbgBuf.putStr(ptDbg ? ptDbg : "!t_i64");
+                }
+            }
+            mod.dbgBuf.putStr(")\n");
+
+            mod.dbgBuf.putStr(".dbg_proc !sp");
+            mod.dbgBuf.putInt(cast(long)spId);
+            mod.dbgBuf.putStr(", name=");
+            mod.dbgBuf.putPirEscapedStr(srcName);
+            mod.dbgBuf.putStr(", link=");
+            mod.dbgBuf.putPirEscapedStr(mangled);
+            mod.dbgBuf.putStr(", file=");
+            mod.dbgBuf.putInt(cast(long)fid);
+            mod.dbgBuf.putStr(", line=");
+            mod.dbgBuf.putInt(cast(long)line);
+            mod.dbgBuf.putStr(", type=!ft");
+            mod.dbgBuf.putInt(cast(long)ftId);
+            mod.dbgBuf.putStr(", scope=!cu0\n");
+
+            f.curDbgSpId = spId;
+            emitLocIfChanged(fd.loc);
+        }
+
+        // Bind `%__ret` and `%this` into virtual regs via native `copy.ptr`
         if (retPtr)
         {
             int rr = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(rr);
-            f.bodyBuf.putStr(" = ptr_add.i64 %__ret, 0\n");
+            f.bodyBuf.putStr(" = copy.ptr %__ret\n");
             f.retSlotReg = rr;
         }
         if (hasThis)
         {
             int tr = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(tr);
-            f.bodyBuf.putStr(" = ptr_add.i64 %this, 0\n");
+            f.bodyBuf.putStr(" = copy.ptr %this\n");
             f.thisReg = tr;
         }
 
@@ -5681,7 +6459,7 @@ struct PirCodegen
             long csz = cl.totalSize < 8 ? 8 : cl.totalSize;
             if (fd.needsClosure())
             {
-                ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
+                ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
                 int[1] aargs;
                 aargs[0] = emitConstInt("i64", csz);
                 f.closureReg = emitCallOrInvoke("_d_allocmemory", 0, -1, aargs.ptr, 1, "ptr");
@@ -5731,6 +6509,7 @@ struct PirCodegen
                     f.bodyBuf.putStr("    store.ptr %p"); f.bodyBuf.putInt(cast(long)i);
                     f.bodyBuf.putStr(", "); f.bodyBuf.putReg(dst); f.bodyBuf.putStr(", align 8\n");
                     f.bindLocal(pv, coff >= 0 ? -1 : dst, coff, true);
+                    emitDbgDeclareVar(pv, dst, cast(int)(i + 1), coff < 0);
                 }
                 else if (isLazy || isAggValueType(pv.type))
                 {
@@ -5739,9 +6518,10 @@ struct PirCodegen
                     int dst = (coff >= 0) ? emitPtrOffset(f.closureReg, coff) : emitAllocaBytes(sz, al);
                     int src = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(src);
-                    f.bodyBuf.putStr(" = ptr_add.i64 %p"); f.bodyBuf.putInt(cast(long)i); f.bodyBuf.putStr(", 0\n");
+                    f.bodyBuf.putStr(" = copy.ptr %p"); f.bodyBuf.putInt(cast(long)i); f.bodyBuf.putNl();
                     emitMemcpyConst(dst, src, sz, al);
                     f.bindLocal(pv, coff >= 0 ? -1 : dst, coff, false);
+                    emitDbgDeclareVar(pv, dst, cast(int)(i + 1), coff < 0);
                 }
                 else
                 {
@@ -5755,6 +6535,7 @@ struct PirCodegen
                     f.bodyBuf.putStr(", "); f.bodyBuf.putReg(dst);
                     f.bodyBuf.putStr(", align "); f.bodyBuf.putInt(cast(long)al); f.bodyBuf.putNl();
                     f.bindLocal(pv, coff >= 0 ? -1 : dst, coff, false);
+                    emitDbgDeclareVar(pv, dst, cast(int)(i + 1), coff < 0);
                 }
             }
         }
@@ -5795,20 +6576,32 @@ struct PirCodegen
         bool isExportC = isC && fd.toParent() &&
                          (fd.toParent().isModule() !is null || fd.toParent().isNspace() !is null);
         if (isExportC)
-            mod.funcBuf.putStr("export func @");
+            mod.funcBuf.putStr(".proc export @");
         else
-            mod.funcBuf.putStr("func @");
+            mod.funcBuf.putStr(".proc @");
         mod.funcBuf.putStr(mangled);
-        mod.funcBuf.putChar('(');
+        mod.funcBuf.putStr(" (");
         emitFuncSignatureParams(mod.funcBuf, fd, true);
-        mod.funcBuf.putStr(") -> ");
+        mod.funcBuf.putStr(") : ");
         mod.funcBuf.putStr(retPirTy);
-        mod.funcBuf.putStr(useCC ? " cc \"c\" {\n.entry:\n" : " cc \"internal\" {\n.entry:\n");
+        mod.funcBuf.putStr(useCC ? ", cc \"c\"" : ", cc \"internal\"");
+        const(char)* retExt = funcReturnExtAttr(fd);
+        if (retExt !is null)
+        {
+            mod.funcBuf.putStr(", ");
+            mod.funcBuf.putStr(retExt);
+        }
+        if (f.curDbgSpId > 0)
+        {
+            mod.funcBuf.putStr(", !dbg !sp");
+            mod.funcBuf.putInt(cast(long)f.curDbgSpId);
+        }
+        mod.funcBuf.putStr("\nentry:\n");
         if (f.entryBuf.len > 0)
             mod.funcBuf.putBytes(f.entryBuf.data, f.entryBuf.len);
         if (f.bodyBuf.len > 0)
             mod.funcBuf.putBytes(f.bodyBuf.data, f.bodyBuf.len);
-        mod.funcBuf.putStr("}\n\n");
+        mod.funcBuf.putStr(".endproc\n\n");
         free(mangled);
     }
 
@@ -5844,12 +6637,12 @@ struct PirCodegen
 
         f.bodyBuf.putStr("    ret\n");
 
-        mod.funcBuf.putStr("func @__d_module_init() -> void cc \"internal\" {\n.entry:\n");
+        mod.funcBuf.putStr(".proc @__d_module_init () : void, cc \"internal\"\nentry:\n");
         if (f.entryBuf.len > 0)
             mod.funcBuf.putBytes(f.entryBuf.data, f.entryBuf.len);
         if (f.bodyBuf.len > 0)
             mod.funcBuf.putBytes(f.bodyBuf.data, f.bodyBuf.len);
-        mod.funcBuf.putStr("}\n\n");
+        mod.funcBuf.putStr(".endproc\n\n");
     }
 
     void emitMainWrapper()
@@ -5861,38 +6654,38 @@ struct PirCodegen
         bool takesArgs = (tf !is null && tf.parameterList.length >= 1);
         bool returnsInt = (tf !is null && tf.next !is null && !isVoidType(tf.next));
 
-        mod.funcBuf.putStr("export func @main(%argc: i32, %argv: ptr) -> i32 cc \"c\" {\n.entry:\n");
+        mod.funcBuf.putStr(".proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc \"c\", signext\nentry:\n");
         mod.funcBuf.putStr("    call @__d_module_init()\n");
         if (takesArgs)
         {
             // Build `string[] args` slice of length argc
-            ensureRt("_d_allocmemory", "extern func @_d_allocmemory(%sz: i64) -> ptr cc \"c\"");
-            ensureRt("strlen", "extern func @strlen(%s: ptr) -> i64 cc \"c\"");
-            mod.funcBuf.putStr("    %args_slot = alloca [16 x i8], align 8\n");
+            ensureRt("_d_allocmemory", ".proc extern @_d_allocmemory (%sz: i64) : ptr, cc \"c\"");
+            ensureRt("strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
+            mod.funcBuf.putStr("    %args_slot = alloca array(16, i8), align 8\n");
             mod.funcBuf.putStr("    %idx_slot = alloca i64, align 8\n");
             mod.funcBuf.putStr("    %argc64 = sext.i64 %argc\n");
-            mod.funcBuf.putStr("    %bytes = mul.i64 %argc64, 16 [wrap]\n");
+            mod.funcBuf.putStr("    %bytes = mul.i64 %argc64, 16\n");
             mod.funcBuf.putStr("    %arr = call @_d_allocmemory(%bytes)\n");
             mod.funcBuf.putStr("    store.i64 0, %idx_slot, align 8\n");
-            mod.funcBuf.putStr("    jmp .Lloop\n");
-            mod.funcBuf.putStr(".Lloop:\n");
+            mod.funcBuf.putStr("    jmp loop\n");
+            mod.funcBuf.putStr("loop:\n");
             mod.funcBuf.putStr("    %i = load.i64 %idx_slot, align 8\n");
             mod.funcBuf.putStr("    %cond = cmp_lt_s.i64 %i, %argc64\n");
-            mod.funcBuf.putStr("    br %cond, .Lbody, .Ldone\n");
-            mod.funcBuf.putStr(".Lbody:\n");
-            mod.funcBuf.putStr("    %off8 = mul.i64 %i, 8 [wrap]\n");
+            mod.funcBuf.putStr("    br %cond, body, done\n");
+            mod.funcBuf.putStr("body:\n");
+            mod.funcBuf.putStr("    %off8 = mul.i64 %i, 8\n");
             mod.funcBuf.putStr("    %ap = ptr_add.i64 %argv, %off8\n");
             mod.funcBuf.putStr("    %s = load.ptr %ap, align 8\n");
             mod.funcBuf.putStr("    %slen = call @strlen(%s)\n");
-            mod.funcBuf.putStr("    %off16 = mul.i64 %i, 16 [wrap]\n");
+            mod.funcBuf.putStr("    %off16 = mul.i64 %i, 16\n");
             mod.funcBuf.putStr("    %dst = ptr_add.i64 %arr, %off16\n");
             mod.funcBuf.putStr("    store.i64 %slen, %dst, align 8\n");
             mod.funcBuf.putStr("    %dstp = ptr_add.i64 %dst, 8\n");
             mod.funcBuf.putStr("    store.ptr %s, %dstp, align 8\n");
-            mod.funcBuf.putStr("    %ni = add.i64 %i, 1 [wrap]\n");
+            mod.funcBuf.putStr("    %ni = add.i64 %i, 1\n");
             mod.funcBuf.putStr("    store.i64 %ni, %idx_slot, align 8\n");
-            mod.funcBuf.putStr("    jmp .Lloop\n");
-            mod.funcBuf.putStr(".Ldone:\n");
+            mod.funcBuf.putStr("    jmp loop\n");
+            mod.funcBuf.putStr("done:\n");
             mod.funcBuf.putStr("    store.i64 %argc64, %args_slot, align 8\n");
             mod.funcBuf.putStr("    %asp = ptr_add.i64 %args_slot, 8\n");
             mod.funcBuf.putStr("    store.ptr %arr, %asp, align 8\n");
@@ -5920,7 +6713,7 @@ struct PirCodegen
                 mod.funcBuf.putStr("    ret 0\n");
             }
         }
-        mod.funcBuf.putStr("}\n\n");
+        mod.funcBuf.putStr(".endproc\n\n");
     }
 
     // ---------------------------------------------------------------------

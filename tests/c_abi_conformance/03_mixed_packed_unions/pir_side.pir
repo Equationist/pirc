@@ -1,22 +1,57 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @Mixed8     = { i32, f32 }
-type @Mixed16    = { i64, f64 }
-type @MixedPad24 = { i8, i64, i8, f32 }
-type @Packed9    = packed { i8, i64 }
-type @Pair32     = { i32, i32 }
-type @Pair64     = { i64, i64 }
-type @PairD      = { f64, f64 }
-type @Union8     = union { i64, f64, @Pair32 }
-type @Union16    = union { @Pair64, @PairD }
-type @Union24    = union { [3 x i64], [3 x f64] }
+.type @Mixed8, struct
+    .field i32
+    .field f32
+.endtype
+.type @Mixed16, struct
+    .field i64
+    .field f64
+.endtype
+.type @MixedPad24, struct
+    .field i8
+    .field i64
+    .field i8
+    .field f32
+.endtype
+.type @Packed9, packed
+    .field i8
+    .field i64
+.endtype
+.type @Pair32, struct
+    .field i32
+    .field i32
+.endtype
+.type @Pair64, struct
+    .field i64
+    .field i64
+.endtype
+.type @PairD, struct
+    .field f64
+    .field f64
+.endtype
+.type @Union8, union
+    .field i64
+    .field f64
+    .field @Pair32
+.endtype
+.type @Union16, union
+    .field @Pair64
+    .field @PairD
+.endtype
+.type @Union24, union
+    .field array(3, i64)
+    .field array(3, f64)
+.endtype
 
-extern func @c_rt_mixed16(%out: retbuf(@Mixed16), %x: byval(@Mixed16)) -> void cc "c" nounwind
-extern func @c_rt_packed9(%out: retbuf(@Packed9), %x: byval(@Packed9)) -> void cc "c" nounwind
-extern func @c_rt_union8_i2d(%out: retbuf(@Union8), %x: byval(@Union8)) -> void cc "c" nounwind
+.proc extern @c_rt_mixed16 (%out: retbuf(@Mixed16), %x: byval(@Mixed16)) : void, cc "c", nounwind
 
-export func @pir_rt_mixed8(%out: retbuf(@Mixed8), %x: byval(@Mixed8)) -> void cc "c" nounwind {
-.entry:
+.proc extern @c_rt_packed9 (%out: retbuf(@Packed9), %x: byval(@Packed9)) : void, cc "c", nounwind
+
+.proc extern @c_rt_union8_i2d (%out: retbuf(@Union8), %x: byval(@Union8)) : void, cc "c", nounwind
+
+.proc export @pir_rt_mixed8 (%out: retbuf(@Mixed8), %x: byval(@Mixed8)) : void, cc "c", nounwind
+entry:
     %pi = field_ptr @Mixed8, %x, 0
     %pf = field_ptr @Mixed8, %x, 1
     %vi = load.i32 %pi, align 4
@@ -28,10 +63,10 @@ export func @pir_rt_mixed8(%out: retbuf(@Mixed8), %x: byval(@Mixed8)) -> void cc
     store.i32 %ri, %oi, align 4
     store.f32 %rf, %of, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_mixed16(%out: retbuf(@Mixed16), %x: byval(@Mixed16)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_mixed16 (%out: retbuf(@Mixed16), %x: byval(@Mixed16)) : void, cc "c", nounwind
+entry:
     %pi = field_ptr @Mixed16, %x, 0
     %pd = field_ptr @Mixed16, %x, 1
     %vi = load.i64 %pi, align 8
@@ -43,10 +78,10 @@ export func @pir_rt_mixed16(%out: retbuf(@Mixed16), %x: byval(@Mixed16)) -> void
     store.i64 %ri, %oi, align 8
     store.f64 %rd, %od, align 8
     ret
-}
+.endproc
 
-export func @pir_rt_mixed_pad(%out: retbuf(@MixedPad24), %x: byval(@MixedPad24)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_mixed_pad (%out: retbuf(@MixedPad24), %x: byval(@MixedPad24)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @MixedPad24, %x, 0
     %p1 = field_ptr @MixedPad24, %x, 1
     %p2 = field_ptr @MixedPad24, %x, 2
@@ -68,10 +103,10 @@ export func @pir_rt_mixed_pad(%out: retbuf(@MixedPad24), %x: byval(@MixedPad24))
     store.i8 %r2, %o2, align 1
     store.f32 %r3, %o3, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_packed9(%out: retbuf(@Packed9), %x: byval(@Packed9)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_packed9 (%out: retbuf(@Packed9), %x: byval(@Packed9)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Packed9, %x, 0
     %p1 = field_ptr @Packed9, %x, 1
     %v0 = load.i8 %p0, align 1
@@ -83,10 +118,10 @@ export func @pir_rt_packed9(%out: retbuf(@Packed9), %x: byval(@Packed9)) -> void
     store.i8 %r0, %o0, align 1
     store.i64 %r1, %o1, align 1
     ret
-}
+.endproc
 
-export func @pir_rt_union8_d2i(%out: retbuf(@Union8), %x: byval(@Union8)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_union8_d2i (%out: retbuf(@Union8), %x: byval(@Union8)) : void, cc "c", nounwind
+entry:
     %pp = field_ptr @Union8, %x, 2
     %phi = field_ptr @Pair32, %pp, 1
     %hi32 = load.i32 %phi, align 4
@@ -94,10 +129,10 @@ export func @pir_rt_union8_d2i(%out: retbuf(@Union8), %x: byval(@Union8)) -> voi
     %oi = field_ptr @Union8, %out, 0
     store.i64 %hi64, %oi, align 8
     ret
-}
+.endproc
 
-export func @pir_rt_union16(%out: retbuf(@Union16), %x: byval(@Union16)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_union16 (%out: retbuf(@Union16), %x: byval(@Union16)) : void, cc "c", nounwind
+entry:
     %xp = field_ptr @Union16, %x, 0
     %p0 = field_ptr @Pair64, %xp, 0
     %p1 = field_ptr @Pair64, %xp, 1
@@ -111,15 +146,15 @@ export func @pir_rt_union16(%out: retbuf(@Union16), %x: byval(@Union16)) -> void
     store.i64 %r0, %o0, align 8
     store.i64 %r1, %o1, align 8
     ret
-}
+.endproc
 
-export func @pir_rt_union24(%out: retbuf(@Union24), %x: byval(@Union24)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_union24 (%out: retbuf(@Union24), %x: byval(@Union24)) : void, cc "c", nounwind
+entry:
     %xa = field_ptr @Union24, %x, 0
     %oa = field_ptr @Union24, %out, 0
     memcpy %oa, %xa, 24, align 8
-    %p0 = elem_ptr [3 x i64], %oa, 0
-    %p2 = elem_ptr [3 x i64], %oa, 2
+    %p0 = elem_ptr array(3, i64), %oa, 0
+    %p2 = elem_ptr array(3, i64), %oa, 2
     %v0 = load.i64 %p0, align 8
     %v2 = load.i64 %p2, align 8
     %r0 = add.i64 %v0, 1
@@ -127,10 +162,10 @@ export func @pir_rt_union24(%out: retbuf(@Union24), %x: byval(@Union24)) -> void
     store.i64 %r0, %p0, align 8
     store.i64 %r2, %p2, align 8
     ret
-}
+.endproc
 
-export func @pir_drive_c_mixed() -> i32 cc "c" nounwind {
-.entry:
+.proc export @pir_drive_c_mixed () : i32, cc "c", nounwind
+entry:
     %m = alloca @Mixed16
     %mo = alloca @Mixed16
     %mi = field_ptr @Mixed16, %m, 0
@@ -144,7 +179,6 @@ export func @pir_drive_c_mixed() -> i32 cc "c" nounwind {
     %rd = load.f64 %mod, align 8
     %c1 = cmp_eq.i64 %ri, 150
     %c2 = fcmp_oeq.f64 %rd, 4.0
-
     %p = alloca @Packed9
     %po = alloca @Packed9
     %pt = field_ptr @Packed9, %p, 0
@@ -158,7 +192,6 @@ export func @pir_drive_c_mixed() -> i32 cc "c" nounwind {
     %rv = load.i64 %pov, align 1
     %c3 = cmp_eq.i8 %rt, 4
     %c4 = cmp_eq.i64 %rv, 1200
-
     %u = alloca @Union8
     %uo = alloca @Union8
     %ui = field_ptr @Union8, %u, 0
@@ -167,11 +200,10 @@ export func @pir_drive_c_mixed() -> i32 cc "c" nounwind {
     %uod = field_ptr @Union8, %uo, 1
     %ud = load.f64 %uod, align 8
     %c5 = fcmp_oeq.f64 %ud, 12.5
-
     %k1 = and.i8 %c1, %c2
     %k2 = and.i8 %c3, %c4
     %k3 = and.i8 %k1, %k2
     %ok = and.i8 %k3, %c5
     %res = zext.i32 %ok
     ret %res
-}
+.endproc

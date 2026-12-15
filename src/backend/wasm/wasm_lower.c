@@ -1573,6 +1573,7 @@ static bool emit_lir_inst(WasmFuncCtx *fc, PirInstId iid) {
     const PirInst *inst = &fc->fn->insts.data[iid];
     switch (inst->op) {
         case PIR_OP_CONST:
+        case PIR_OP_COPY:
         case PIR_OP_ADDR:
             emit_operand(fc, &inst->operands[0], inst->ty);
             emit_store_result(fc, inst->results[0]);
@@ -1966,7 +1967,6 @@ static bool emit_lir_inst(WasmFuncCtx *fc, PirInstId iid) {
         }
 
         case PIR_OP_FENCE:
-        case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             return true;
@@ -2077,9 +2077,7 @@ static bool emit_lir_inst(WasmFuncCtx *fc, PirInstId iid) {
             emit_u32(fc, WASM_OP_LOCAL_SET, val_loc);
             for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
                 const PirSwitchCase *sc = &inst->switch_cases[c];
-                uint64_t lo = sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo;
-                if (bits == 8u)  lo &= 0xFFu;
-                if (bits == 16u) lo &= 0xFFFFu;
+                uint64_t lo = pir_switch_case_u64(sc, inst->ty);
                 emit_u32(fc, WASM_OP_LOCAL_GET, val_loc);
                 if (bits == 64u) {
                     emit_i64_const(fc, lo);
@@ -2147,6 +2145,8 @@ static bool emit_lir_inst(WasmFuncCtx *fc, PirInstId iid) {
         case PIR_OP_EXTRACT:
         case PIR_OP_INSERT:
         case PIR_OP_SHUFFLE:
+        case PIR_OP_ICVT_S:
+        case PIR_OP_ICVT_U:
         case PIR_OP_ALLOCA:
         case PIR_OP_FIELD_PTR:
         case PIR_OP_ELEM_PTR:

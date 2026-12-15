@@ -9,14 +9,14 @@ PIRC="${1:?usage: run_interp_tests.sh <pirc-bin>}"
 echo "[M2 gate] Running positive LIR interpreter tests in tests/interp_exec/*.pir..."
 for f in tests/interp_exec/*.pir; do
     caps=""
-    cap_val=$(sed -n 's|^// CAPS: ||p' "$f" | head -n 1)
+    cap_val=$(sed -n 's|^; CAPS: ||p' "$f" | head -n 1)
     if [ -n "$cap_val" ]; then caps="--caps=$cap_val"; fi
-    exp_exit=$(sed -n 's|^// EXPECT_EXIT: ||p' "$f" | head -n 1)
+    exp_exit=$(sed -n 's|^; EXPECT_EXIT: ||p' "$f" | head -n 1)
     if [ -z "$exp_exit" ]; then
-        exp_exit=$(sed -n 's|^// EXPECT_RET: ||p' "$f" | head -n 1)
+        exp_exit=$(sed -n 's|^; EXPECT_RET: ||p' "$f" | head -n 1)
     fi
     if [ -z "$exp_exit" ]; then exp_exit=0; fi
-    exp_out=$(sed -n 's|^// EXPECT_OUT: ||p' "$f" | head -n 1)
+    exp_out=$(sed -n 's|^; EXPECT_OUT: ||p' "$f" | head -n 1)
 
     echo "  EXEC $f"
     set +e
@@ -43,7 +43,7 @@ for f in tests/interp_sanitizer/*.pir; do
         exp_pat="pir-interp: trap:"
     else
         exp_rc=134
-        exp_pat=$(sed -n 's|^// EXPECT_SANITIZER_ERR: ||p' "$f" | head -n 1)
+        exp_pat=$(sed -n 's|^; EXPECT_SANITIZER_ERR: ||p' "$f" | head -n 1)
         if [ -z "$exp_pat" ]; then exp_pat="pir-interp: ub:"; fi
     fi
     echo "  SAN $f"
@@ -64,7 +64,7 @@ done
 
 echo "[M2 gate] Running negative UB/trap sanitizer tests in tests/interp_neg/*.pir..."
 for f in tests/interp_neg/*.pir; do
-    kind=$(sed -n 's|^// EXPECT_KIND: ||p' "$f" | head -n 1)
+    kind=$(sed -n 's|^; EXPECT_KIND: ||p' "$f" | head -n 1)
     if [ "$kind" = "trap" ]; then
         exp_rc=132
         exp_pat="pir-interp: trap:"

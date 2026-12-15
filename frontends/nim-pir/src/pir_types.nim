@@ -354,7 +354,33 @@ proc getOrEmitTypeInfo*(tc: TypeCache; rawType: PType): string =
     if bs != "null": baseSym = bs
 
   let nameSym = tc.w.internCStr(tname)
-  let baseField = if baseSym == "0": "zeroinit " & $tc.w.ptrBytes else: "ptr " & baseSym
+  let baseField = if baseSym == "0": "    .ptr null" else: "    .ptr " & baseSym
   tc.w.emitDeclOnce("nti_" & sym,
-    sym & " = data align 8 { " & baseField & ", ptr " & nameSym & " }")
+    ".rodata " & sym & ", align 8\n" &
+    baseField & "\n" &
+    "    .ptr " & nameSym & "\n" &
+    ".enddata")
   result = sym
+
+proc dbgTypeForLayout*(l: PirTypeLayout): string =
+  if l == nil or l.kind == ptkVoid: return "void"
+  case l.kind
+  of ptkBool: return "!t_bool"
+  of ptkChar: return "!t_char"
+  of ptkSInt:
+    case l.pirTy
+    of "i8":  return "!t_i8"
+    of "i16": return "!t_i16"
+    of "i32": return "!t_i32"
+    else:     return "!t_i64"
+  of ptkUInt, ptkSmallSet:
+    case l.pirTy
+    of "i8":  return "!t_u8"
+    of "i16": return "!t_u16"
+    of "i32": return "!t_u32"
+    else:     return "!t_u64"
+  of ptkFloat:
+    if l.pirTy == "f32": return "!t_f32"
+    else: return "!t_f64"
+  else:
+    return "!t_ptr"

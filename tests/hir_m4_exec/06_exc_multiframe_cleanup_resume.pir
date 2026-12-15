@@ -1,51 +1,47 @@
-// MODE: HIR
-// EXPECT_RET: 83
-target "aarch64-apple-darwin"
+; MODE: HIR
+; EXPECT_RET: 83
+.target "aarch64-apple-darwin"
 
-@g_cleanup = global i32 = 0, align 4
-@g_payload = global i32 = 50, align 4
+.data @g_cleanup, i32, align 4
+    .i32 0
+.enddata
+.data @g_payload, i32, align 4
+    .i32 50
+.enddata
 
-func @leaf_throw() -> i32 {
-.entry:
+.proc @leaf_throw () : i32
+entry:
     %p = addr @g_payload
     resume %p
-}
+.endproc
 
-func @middle_frame() -> i32 {
-.entry:
-    invoke @leaf_throw() then .ok(ret) unwind .cleanup(exn)
-
-.ok(%v: i32):
+.proc @middle_frame () : i32
+entry:
+    invoke @leaf_throw(), then ok(ret), unwind cleanup(exn)
+ok (%v: i32):
     ret %v
-
-.cleanup(%e: ptr):
-    // Run destructor/cleanup logic, then rethrow via resume
+cleanup (%e: ptr):
     %cp = addr @g_cleanup
     %cur = load.i32 %cp, align 4
     %next = add.i32 %cur, 1
     store.i32 %next, %cp, align 4
     resume %e
-}
+.endproc
 
-export func @main() -> i32 cc "c" {
-.entry:
-    invoke @middle_frame() then .unreachable_ok(ret) unwind .handle(exn)
-
-.unreachable_ok(%v: i32):
+.proc export @main () : i32, cc "c"
+entry:
+    invoke @middle_frame(), then unreachable_ok(ret), unwind handle(exn)
+unreachable_ok (%v: i32):
     trap
-
-.handle(%e: ptr):
+handle (%e: ptr):
     %cp = addr @g_cleanup
     %cleanups = load.i32 %cp, align 4
     %c_ok = cmp_eq.i32 %cleanups, 1
-    br %c_ok, .done(%e), .fail
-
-.done(%exn: ptr):
+    br %c_ok, done(%e), fail
+done (%exn: ptr):
     %val = load.i32 %exn, align 4
-    // 50 + 33 = 83
     %res = add.i32 %val, 33
     ret %res
-
-.fail:
+fail:
     trap
-}
+.endproc

@@ -1,7 +1,7 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-export func @int_and_ptr_cmps(%a: i32, %b: i32, %p: ptr, %q: ptr) -> i8 {
-.entry:
+.proc export @int_and_ptr_cmps (%a: i32, %b: i32, %p: ptr, %q: ptr) : i8
+entry:
     %c0 = cmp_eq.i32 %a, %b
     %c1 = cmp_ne.i32 %a, %b
     %c2 = cmp_lt_s.i32 %a, %b
@@ -34,4 +34,4 @@ export func @int_and_ptr_cmps(%a: i32, %b: i32, %p: ptr, %q: ptr) -> i8 {
     %z1 = and.i8 %y2, %y3
     %res = xor.i8 %z0, %z1
     ret %res
-}
+.endproc

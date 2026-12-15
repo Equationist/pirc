@@ -39,7 +39,7 @@ package body Cg_Expr_Tasking is
          Env_R := To_Unbounded_String (Emit_Parent_Frame_Ptr (Ctx, TI.Parent_Subp));
       end if;
       Add_Extern_Func (Ctx.E, To_String (TI.Body_Fn),
-        "extern func " & To_String (TI.Body_Fn) & "(%__sl: ptr, %__self: ptr) -> void cc ""c""");
+        ".proc extern " & To_String (TI.Body_Fn) & " (%__sl: ptr, %__self: ptr) : void, cc ""c""");
       Emit_Inst (Ctx.E, Fn_Ptr & " = addr " & To_String (TI.Body_Fn));
       declare
          NE_Arg : Unbounded_String := To_Unbounded_String (Img (TI.Num_Entries));
@@ -71,7 +71,7 @@ package body Cg_Expr_Tasking is
                declare
                   FSym : constant String := To_String (TI.Elab_Flag);
                begin
-                  Add_Global_Decl (Ctx.E, FSym, "extern " & FSym & " = global i8, align 1");
+                  Add_Global_Decl (Ctx.E, FSym, Format_Extern_Data (FSym, "i8", 1));
                   return Emit_Sym_Addr (Ctx, FSym, TI.Elab_Is_Display, "tfa");
                end;
             end if;
@@ -99,9 +99,9 @@ package body Cg_Expr_Tasking is
                      DV   : constant String := Next_Reg (Ctx.E, "tnev");
                   begin
                      if TI.Dyn_Entries_Exp then
-                        Add_Global_Decl (Ctx.E, DSym, "extern " & DSym & " = global i32, align 4");
+                        Add_Global_Decl (Ctx.E, DSym, Format_Extern_Data (DSym, "i32", 4));
                      else
-                        Add_Global_Decl (Ctx.E, DSym, DSym & " = global i32 = " & Img (TI.Num_Entries) & ", align 4");
+                        Add_Global_Decl (Ctx.E, DSym, Format_Data_Item ("", DSym, "i32", ".i32 " & Img (TI.Num_Entries), 4));
                      end if;
                      Emit_Inst (Ctx.E, DA & " = addr " & DSym);
                      Emit_Inst (Ctx.E, DV & " = load.i32 " & DA & ", align 4");
@@ -234,7 +234,7 @@ package body Cg_Expr_Tasking is
             BP : constant String := Next_Reg (Ctx.E, "eflbp");
             BV : constant String := Next_Reg (Ctx.E, "efbv");
          begin
-            Add_Type_Decl (Ctx.E, "type @__ada_ef_loc = { i64, i64, i32 }");
+            Add_Type_Decl (Ctx.E, Format_Agg_Type ("@__ada_ef_loc", "struct", "i64, i64, i32"));
             Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_ef_loc, " & To_String (Loc_Fam_P) & ", 2");
             Emit_Inst (Ctx.E, BV & " = load.i32 " & BP & ", align 4");
             Base_R := To_Unbounded_String (BV);
@@ -246,9 +246,9 @@ package body Cg_Expr_Tasking is
             BV   : constant String := Next_Reg (Ctx.E, "efbv");
          begin
             if EI.Fam_Exported then
-               Add_Global_Decl (Ctx.E, BSym, "extern " & BSym & " = global i32, align 4");
+               Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i32", 4));
             else
-               Add_Global_Decl (Ctx.E, BSym, BSym & " = global i32 = " & Img (EI.Base_Idx) & ", align 4");
+               Add_Global_Decl (Ctx.E, BSym, Format_Data_Item ("", BSym, "i32", ".i32 " & Img (EI.Base_Idx), 4));
             end if;
             Emit_Inst (Ctx.E, BA & " = addr " & BSym);
             Emit_Inst (Ctx.E, BV & " = load.i32 " & BA & ", align 4");
@@ -304,11 +304,11 @@ package body Cg_Expr_Tasking is
                         HV   : constant String := Next_Reg (Ctx.E, "efhv");
                      begin
                         if EI.Fam_Exported then
-                           Add_Global_Decl (Ctx.E, LSym, "extern " & LSym & " = global i64, align 8");
-                           Add_Global_Decl (Ctx.E, HSym, "extern " & HSym & " = global i64, align 8");
+                           Add_Global_Decl (Ctx.E, LSym, Format_Extern_Data (LSym, "i64", 8));
+                           Add_Global_Decl (Ctx.E, HSym, Format_Extern_Data (HSym, "i64", 8));
                         else
-                           Add_Global_Decl (Ctx.E, LSym, LSym & " = global i64 = 0, align 8");
-                           Add_Global_Decl (Ctx.E, HSym, HSym & " = global i64 = -1, align 8");
+                           Add_Global_Decl (Ctx.E, LSym, Format_Data_Item ("", LSym, "i64", ".i64 0", 8));
+                           Add_Global_Decl (Ctx.E, HSym, Format_Data_Item ("", HSym, "i64", ".i64 -1", 8));
                         end if;
                         Emit_Inst (Ctx.E, LA & " = addr " & LSym);
                         Emit_Inst (Ctx.E, LV & " = load.i64 " & LA & ", align 8");
@@ -376,7 +376,7 @@ package body Cg_Expr_Tasking is
          begin
             Emit_Inst (Ctx.E, Fl & " = sitofp.f64 " & To_String (V.Reg));
             Emit_Inst (Ctx.E, Sc & " = fmul.f64 " & Fl & ", " & Format_Float64 (Sm));
-            Emit_Inst (Ctx.E, Ns & " = fptosi.i64 " & Sc & " [sat]");
+            Emit_Inst (Ctx.E, Ns & " = fptosi.i64 " & Sc);
             return Ns;
          end;
       else

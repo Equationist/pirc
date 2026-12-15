@@ -778,6 +778,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
 
     switch ((int)inst->op) {
         case PIR_OP_CONST:
+        case PIR_OP_COPY:
         case PIR_OP_ADDR: {
             MVReg dst = c->val_vreg[inst->results[0]];
             const PirOperand *op = &inst->operands[0];
@@ -1664,7 +1665,6 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             break;
         }
 
-        case PIR_OP_ASSUME:
         case PIR_OP_DBG_DECLARE:
         case PIR_OP_DBG_VALUE:
             break;
@@ -1676,6 +1676,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
             break;
         }
 
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_TRAP_IF: case PIR_OP_TAILCALL: case PIR_OP_TAILCALL_INDIRECT:
         case PIR_OP_NEG: case PIR_OP_NOT: case PIR_OP_ABS:
         case PIR_OP_MIN_S: case PIR_OP_MIN_U: case PIR_OP_MAX_S: case PIR_OP_MAX_U:

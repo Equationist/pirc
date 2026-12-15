@@ -105,30 +105,36 @@ echo "  PASS: alias/musl/BSD/Windows/baremetal/caps metadata verified"
 
 # 3. Portable PIR HIR -> LIR -> Assembly across ALL canonical targets (-O0 and -O2)
 cat << 'EOF' > "$TMP/portable.pir"
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-type @Pair = { i32, i32 }
+.type @Pair, struct
+    .field i32
+    .field i32
+.endtype
 
-@g_seed = global i32 = 7, align 4
+.data @g_seed, i32, align 4
+    .i32 7
+.enddata
 
-func @helper(%a: i32, %b: i32) -> i32 cc "c" nounwind {
-.entry:
+.proc @helper (%a: i32, %b: i32) : i32, cc "c", nounwind
+entry:
     %sum = add.i32 %a, %b
     %prod = mul.i32 %sum, 3
     %cmp = cmp_gt_s.i32 %prod, 20
-    br %cmp, .big, .small
-.big:
+    br %cmp, big, small
+big:
     %r1 = sub.i32 %prod, 5
     ret %r1
-.small:
+small:
     %r2 = add.i32 %prod, 1
     ret %r2
-}
+.endproc
 
-export func @compute(%n: i32) -> i32 cc "c" nounwind {
-.entry:
+.proc export @compute (%n: i32) : i32, cc "c", nounwind
+entry:
     %p = alloca @Pair
-    %g = load.i32 @g_seed, align 4
+    %gp = addr @g_seed
+    %g = load.i32 %gp, align 4
     %f0 = field_ptr @Pair, %p, 0
     store.i32 %g, %f0, align 4
     %f1 = field_ptr @Pair, %p, 1
@@ -136,23 +142,23 @@ export func @compute(%n: i32) -> i32 cc "c" nounwind {
     %v0 = load.i32 %f0, align 4
     %v1 = load.i32 %f1, align 4
     %acc0 = call @helper(%v0, %v1)
-    switch.i32 %n, default .sw_def [
-        0 -> .sw0,
-        1 -> .sw1,
-        2 -> .sw2
-    ]
-.sw0:
+    switch.i32 %n, sw_def
+        .case 0, sw0
+        .case 1, sw1
+        .case 2, sw2
+    .endswitch
+sw0:
     ret %acc0
-.sw1:
+sw1:
     %a1 = add.i32 %acc0, 10
     ret %a1
-.sw2:
+sw2:
     %a2 = add.i32 %acc0, 20
     ret %a2
-.sw_def:
+sw_def:
     %ad = xor.i32 %acc0, 1
     ret %ad
-}
+.endproc
 EOF
 
 echo "[3/5] Compiling portable PIR across all targets from --list-targets (-O0 & -O2)..."
@@ -299,11 +305,19 @@ begin
 end;
 end.
 EOF
-  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-openbsd loongarch64-unknown-linux-gnu; do
+  for tgt in x86_64-unknown-linux-musl aarch64-unknown-netbsd x86_64-pc-windows-msvc riscv64-unknown-linux-gnu powerpc64le-unknown-linux-gnu loongarch64-unknown-linux-gnu; do
     if PIRC="$PIRC" "$ROOT/frontends/blaise-pir/bin/blaise-pir" --target="$tgt" -O2 -S "$TMP/fe.pas" -o "$TMP/fe.s" 2>"$TMP/err.txt" && [ -s "$TMP/fe.s" ]; then
       ok
     else
       fail "blaise-pir $tgt: $(head -n 3 "$TMP/err.txt")"
+    fi
+  done
+  # Blaise requires 64-bit little-endian: verify clean rejection of big-endian targets
+  for bad in s390x-unknown-linux-gnu sparc64-unknown-openbsd; do
+    if PIRC="$PIRC" "$ROOT/frontends/blaise-pir/bin/blaise-pir" --target="$bad" -S "$TMP/fe.pas" -o "$TMP/fe.s" >/dev/null 2>&1; then
+      fail "blaise-pir unexpectedly accepted unsupported arch '$bad'"
+    else
+      ok
     fi
   done
 fi

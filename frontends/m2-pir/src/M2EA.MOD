@@ -231,7 +231,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
           adjR := NewReg();
           EnsureOpenBlock;
           EStr("    "); EReg(adjR); EStr(" = sub.i32 "); EReg(idxR);
-          EStr(", "); EInt(low); EStr(" [wrap]"); ELn;
+          EStr(", "); EInt(low); ELn;
           y.mode := regMd; y.reg := adjR; y.typ := dbltyp;
         ELSE
           y.mode := regMd; y.reg := idxR; y.typ := dbltyp;
@@ -344,7 +344,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     skipLbl := NewLabel();
     rhsLbl := NewLabel();
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [wrap]"); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
     EStr("    store.i8 0, "); EReg(sp); EStr(", align 1"); ELn;
     EStr("    br "); EReg(c); EStr(", "); ELbl(rhsLbl); EStr(", "); ELbl(skipLbl); ELn;
     blockTerm := TRUE;
@@ -372,7 +372,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     skipLbl := NewLabel();
     rhsLbl := NewLabel();
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [wrap]"); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
     EStr("    store.i8 1, "); EReg(sp); EStr(", align 1"); ELn;
     EStr("    br "); EReg(c); EStr(", "); ELbl(skipLbl); EStr(", "); ELbl(rhsLbl); ELn;
     blockTerm := TRUE;
@@ -444,15 +444,15 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
         ok := NewReg();
         EStr("    "); EReg(ok); EStr(" = cmp_le_s.i32 "); EReg(r1); EStr(", "); EReg(r2); ELn;
         diff := NewReg();
-        EStr("    "); EReg(diff); EStr(" = sub.i32 "); EReg(r2); EStr(", "); EReg(r1); EStr(" [wrap]"); ELn;
+        EStr("    "); EReg(diff); EStr(" = sub.i32 "); EReg(r2); EStr(", "); EReg(r1); ELn;
         cnt := NewReg();
-        EStr("    "); EReg(cnt); EStr(" = add.i32 "); EReg(diff); EStr(", 1 [wrap]"); ELn;
+        EStr("    "); EReg(cnt); EStr(" = add.i32 "); EReg(diff); EStr(", 1"); ELn;
         m1 := NewReg();
-        EStr("    "); EReg(m1); EStr(" = shl.i32 1, "); EReg(cnt); EStr(" [mask]"); ELn;
+        EStr("    "); EReg(m1); EStr(" = shl.i32 1, "); EReg(cnt); ELn;
         m2 := NewReg();
-        EStr("    "); EReg(m2); EStr(" = sub.i32 "); EReg(m1); EStr(", 1 [wrap]"); ELn;
+        EStr("    "); EReg(m2); EStr(" = sub.i32 "); EReg(m1); EStr(", 1"); ELn;
         sh := NewReg();
-        EStr("    "); EReg(sh); EStr(" = shl.i32 "); EReg(m2); EStr(", "); EReg(r1); EStr(" [mask]"); ELn;
+        EStr("    "); EReg(sh); EStr(" = shl.i32 "); EReg(m2); EStr(", "); EReg(r1); ELn;
         m1 := NewReg();
         EStr("    "); EReg(m1); EStr(" = select.i32 "); EReg(ok); EStr(", "); EReg(sh); EStr(", 0"); ELn;
         res := NewReg();
@@ -513,7 +513,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     p := EmitAddr(x);
     slot := AllocFrame(PtrSize, PtrSize);
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [wrap]"); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
     EStr("    store.ptr "); EReg(p); EStr(", "); EReg(sp); EStr(", align "); EInt(PtrSize); ELn;
     wtab[wlev].slotOff := slot;
     wtab[wlev].recTyp := x.typ;
@@ -541,11 +541,11 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     EnsureOpenBlock;
     cy := LoadBool(y);
     sp := NewReg();
-    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [wrap]"); ELn;
+    EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
     EStr("    store.i8 "); EReg(cy); EStr(", "); EReg(sp); EStr(", align 1"); ELn;
     EmitLabelDef(skipLbl);
     sp2 := NewReg();
-    EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(slot); EStr(" [wrap]"); ELn;
+    EStr("    "); EReg(sp2); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
     res := NewReg();
     EStr("    "); EReg(res); EStr(" = load.i8 "); EReg(sp2); EStr(", align 1"); ELn;
     x.mode := regMd; x.reg := res; x.typ := booltyp;
@@ -992,7 +992,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
               EnsureOpenBlock;
               r := EmitCast(LoadVal(p), p.typ, dbltyp);
               r2 := NewReg();
-              EStr("    "); EReg(r2); EStr(" = shl.i32 "); EReg(r); EStr(", 16 [mask]"); ELn;
+              EStr("    "); EReg(r2); EStr(" = shl.i32 "); EReg(r); EStr(", 16"); ELn;
               r := LoadVal(x);
               dp := NewReg();
               EStr("    "); EReg(dp); EStr(" = zext.i32 "); EReg(r); ELn;

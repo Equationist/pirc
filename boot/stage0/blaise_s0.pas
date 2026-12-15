@@ -5129,7 +5129,7 @@ end;
 
 procedure EmitLabel(bid: Int32);
 begin
-  SbStr(CurBodyBuf, PChar('.L'));
+  SbStr(CurBodyBuf, PChar('L'));
   SbInt(CurBodyBuf, Int64(bid));
   SbChar(CurBodyBuf, 58); { ':' }
   SbNl(CurBodyBuf);
@@ -5178,9 +5178,9 @@ begin
     SigNames[SigCount] := PoolAdd(sigName);
     SigCount := SigCount + 1;
   end;
-  SbStr(SigsBuf, PChar('sig @'));
+  SbStr(SigsBuf, PChar('.sig @'));
   SbStr(SigsBuf, sigName);
-  SbStr(SigsBuf, PChar(' = '));
+  SbChar(SigsBuf, 32); { ' ' }
   SbStr(SigsBuf, sigBody);
   SbNl(SigsBuf);
   Result := sigName;
@@ -5217,17 +5217,17 @@ begin
   StrLits[StrLitCount].SymId := symId;
   StrLitCount := StrLitCount + 1;
 
-  SbStr(DataBuf, PChar('@__str_'));
-  SbInt(DataBuf, Int64(symId));
   if UseBlaiseRt = 1 then
   begin
-    SbStr(DataBuf, PChar(' = data align 8 { i64 '));
-    SbInt(DataBuf, slen);
-    SbStr(DataBuf, PChar(', i32 0, i32 -1, i64 '));
-    SbInt(DataBuf, slen);
+    SbStr(DataBuf, PChar('.rodata @__str_'));
+    SbInt(DataBuf, Int64(symId));
+    SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .i32 0, -1')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
     if slen > 0 then
     begin
-      SbStr(DataBuf, PChar(', "'));
+      SbStr(DataBuf, PChar('    .bytes "'));
       for k := 0 to slen - 1 do
       begin
         c := s[k];
@@ -5244,14 +5244,20 @@ begin
         else
           SbChar(DataBuf, c);
       end;
-      SbStr(DataBuf, PChar('", i8 0 }'));
+      SbStr(DataBuf, PChar('", 0')); SbNl(DataBuf);
     end
     else
-      SbStr(DataBuf, PChar(', i8 0 }'));
+    begin
+      SbStr(DataBuf, PChar('    .i8 0')); SbNl(DataBuf);
+    end;
+    SbStr(DataBuf, PChar('.enddata'));
   end
   else
   begin
-    SbStr(DataBuf, PChar(' = data align 1 { "'));
+    SbStr(DataBuf, PChar('.rodata @__str_'));
+    SbInt(DataBuf, Int64(symId));
+    SbStr(DataBuf, PChar(', align 1')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .bytes "'));
     for k := 0 to slen - 1 do
     begin
       c := s[k];
@@ -5268,7 +5274,8 @@ begin
       else
         SbChar(DataBuf, c);
     end;
-    SbStr(DataBuf, PChar('", 0 }'));
+    SbStr(DataBuf, PChar('", 0')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata'));
   end;
   SbNl(DataBuf);
   Result := symId;
@@ -5356,7 +5363,7 @@ begin
   { BlaiseRt string <-> PChar / Char conversions }
   if (UseBlaiseRt = 1) and (Types[dTy].Kind = TY_STR) and (Types[srcTy].Kind = TY_PTR) then
   begin
-    EnsureLibcExtern(PChar('_StringFromPChar'), PChar('extern func @_StringFromPChar(%p: ptr) -> ptr cc "c"'));
+    EnsureLibcExtern(PChar('_StringFromPChar'), PChar('.proc extern @_StringFromPChar (%p: ptr) : ptr, cc "c"'));
     r := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
     SbStr(CurBodyBuf, PChar(' = call @_StringFromPChar(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -5365,7 +5372,7 @@ begin
   end;
   if (UseBlaiseRt = 1) and (Types[dTy].Kind = TY_STR) and (Types[srcTy].Kind = TY_U8) then
   begin
-    EnsureLibcExtern(PChar('_Chr'), PChar('extern func @_Chr(%c: i32) -> ptr cc "c"'));
+    EnsureLibcExtern(PChar('_Chr'), PChar('.proc extern @_Chr (%c: i32) : ptr, cc "c"'));
     sb := FreshReg(); r := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sb);
     SbStr(CurBodyBuf, PChar(' = zext.i32 ')); SbReg(CurBodyBuf, v.Reg); SbNl(CurBodyBuf);
@@ -5376,7 +5383,7 @@ begin
   end;
   if (UseBlaiseRt = 1) and (Types[srcTy].Kind = TY_STR) and (Types[dTy].Kind = TY_U8) then
   begin
-    EnsureLibcExtern(PChar('_OrdAt'), PChar('extern func @_OrdAt(%s: ptr, %i: i64) -> i32 cc "c"'));
+    EnsureLibcExtern(PChar('_OrdAt'), PChar('.proc extern @_OrdAt (%s: ptr, %i: i64) : i32, cc "c"'));
     sb := FreshReg(); r := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sb);
     SbStr(CurBodyBuf, PChar(' = call @_OrdAt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
@@ -5462,7 +5469,6 @@ begin
     SbStr(CurBodyBuf, dstP);
     SbChar(CurBodyBuf, 32);
     SbReg(CurBodyBuf, v.Reg);
-    SbStr(CurBodyBuf, PChar(' [sat]'));
     SbNl(CurBodyBuf);
     Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
     Exit;
@@ -5588,7 +5594,7 @@ begin
   begin
     if Types[rt].Kind = TY_CLASS then
     begin
-      EnsureLibcExtern(PChar('_GetItab'), PChar('extern func @_GetItab(%o: ptr, %ti: ptr) -> ptr cc "c"'));
+      EnsureLibcExtern(PChar('_GetItab'), PChar('.proc extern @_GetItab (%o: ptr, %ti: ptr) : ptr, cc "c"'));
       tiR := FreshReg(); itabR := FreshReg();
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
       SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
@@ -5848,7 +5854,6 @@ begin
   SbReg(CurBodyBuf, baseReg);
   SbStr(CurBodyBuf, PChar(', '));
   SbInt(CurBodyBuf, offBytes);
-  SbStr(CurBodyBuf, PChar(' [wrap]'));
   SbNl(CurBodyBuf);
   Result := r;
 end;
@@ -6142,7 +6147,6 @@ begin
           SbReg(CurBodyBuf, idxReg);
           SbStr(CurBodyBuf, PChar(', '));
           SbInt(CurBodyBuf, Types[bt].ArrLo);
-          SbStr(CurBodyBuf, PChar(' [wrap]'));
           SbNl(CurBodyBuf);
           idxReg := adjReg;
         end;
@@ -6190,7 +6194,6 @@ begin
         SbReg(CurBodyBuf, idxReg);
         SbStr(CurBodyBuf, PChar(', '));
         SbInt(CurBodyBuf, elSz);
-        SbStr(CurBodyBuf, PChar(' [wrap]'));
         SbNl(CurBodyBuf);
       end;
       resReg := FreshReg();
@@ -6200,7 +6203,6 @@ begin
       SbReg(CurBodyBuf, bptr);
       SbStr(CurBodyBuf, PChar(', '));
       SbReg(CurBodyBuf, offReg);
-      SbStr(CurBodyBuf, PChar(' [wrap]'));
       SbNl(CurBodyBuf);
       Result.Reg := resReg;
       Result.TyId := elemTy;
@@ -6567,7 +6569,7 @@ var
 begin
   if UseBlaiseRt = 1 then
   begin
-    EnsureLibcExtern(PChar('_StringConcat'), PChar('extern func @_StringConcat(%a: ptr, %b: ptr) -> ptr cc "c"'));
+    EnsureLibcExtern(PChar('_StringConcat'), PChar('.proc extern @_StringConcat (%a: ptr, %b: ptr) : ptr, cc "c"'));
     r := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
     SbStr(CurBodyBuf, PChar(' = call @_StringConcat(')); SbReg(CurBodyBuf, a.Reg);
@@ -6575,9 +6577,9 @@ begin
     Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
     Exit;
   end;
-  EnsureLibcExtern(PChar('strlen'), PChar('extern func @strlen(%s: ptr) -> i64 cc "c"'));
-  EnsureLibcExtern(PChar('malloc'), PChar('extern func @malloc(%n: i64) -> ptr cc "c"'));
-  EnsureLibcExtern(PChar('memcpy'), PChar('extern func @memcpy(%d: ptr, %s: ptr, %n: i64) -> ptr cc "c"'));
+  EnsureLibcExtern(PChar('strlen'), PChar('.proc extern @strlen (%s: ptr) : i64, cc "c"'));
+  EnsureLibcExtern(PChar('malloc'), PChar('.proc extern @malloc (%n: i64) : ptr, cc "c"'));
+  EnsureLibcExtern(PChar('memcpy'), PChar('.proc extern @memcpy (%d: ptr, %s: ptr, %n: i64) : ptr, cc "c"'));
   la := FreshReg(); lb := FreshReg(); sum := FreshReg();
   tot := FreshReg(); buf := FreshReg(); p2 := FreshReg(); p3 := FreshReg();
 
@@ -6588,10 +6590,10 @@ begin
   SbStr(CurBodyBuf, PChar(' = call @strlen(')); SbReg(CurBodyBuf, b.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sum);
-  SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, la); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lb); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+  SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, la); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lb); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tot);
-  SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, sum); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+  SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, sum); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, buf);
   SbStr(CurBodyBuf, PChar(' = call @malloc(')); SbReg(CurBodyBuf, tot); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -6599,12 +6601,12 @@ begin
   SbStr(CurBodyBuf, PChar('    call @memcpy(')); SbReg(CurBodyBuf, buf); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, a.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, la); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, p2);
-  SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, buf); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, la); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+  SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, buf); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, la); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    call @memcpy(')); SbReg(CurBodyBuf, p2); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, b.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lb); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, p3);
-  SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, buf); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, sum); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+  SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, buf); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, sum); SbNl(CurBodyBuf);
 
   SbStr(CurBodyBuf, PChar('    store.i8 0, ')); SbReg(CurBodyBuf, p3); SbStr(CurBodyBuf, PChar(', align 1')); SbNl(CurBodyBuf);
 
@@ -6632,25 +6634,25 @@ begin
       tk := Types[ResolveType(v.TyId)].Kind;
       if tk = TY_BOOL then
       begin
-        EnsureLibcExtern(PChar('_SysWriteBool'), PChar('extern func @_SysWriteBool(%fd: i32, %b: i8) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_SysWriteBool'), PChar('.proc extern @_SysWriteBool (%fd: i32, %b: i8) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_SysWriteBool(')); SbInt(CurBodyBuf, Int64(fd));
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
       else if tk = TY_STR then
       begin
-        EnsureLibcExtern(PChar('_SysWriteStr'), PChar('extern func @_SysWriteStr(%fd: i32, %s: ptr) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_SysWriteStr'), PChar('.proc extern @_SysWriteStr (%fd: i32, %s: ptr) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_SysWriteStr(')); SbInt(CurBodyBuf, Int64(fd));
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
       else if tk = TY_F32 then
       begin
-        EnsureLibcExtern(PChar('_SysWriteSingle'), PChar('extern func @_SysWriteSingle(%fd: i32, %v: f32) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_SysWriteSingle'), PChar('.proc extern @_SysWriteSingle (%fd: i32, %v: f32) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_SysWriteSingle(')); SbInt(CurBodyBuf, Int64(fd));
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
       else if tk = TY_F64 then
       begin
-        EnsureLibcExtern(PChar('_SysWriteDouble'), PChar('extern func @_SysWriteDouble(%fd: i32, %v: f64) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_SysWriteDouble'), PChar('.proc extern @_SysWriteDouble (%fd: i32, %v: f64) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_SysWriteDouble(')); SbInt(CurBodyBuf, Int64(fd));
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
@@ -6660,14 +6662,14 @@ begin
         begin
           if IsSignedType(v.TyId) then
           begin
-            EnsureLibcExtern(PChar('_SysWriteInt64'), PChar('extern func @_SysWriteInt64(%fd: i32, %n: i64) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SysWriteInt64'), PChar('.proc extern @_SysWriteInt64 (%fd: i32, %n: i64) : void, cc "c"'));
             cv := EmitCoerce(v, TID_I64);
             SbStr(CurBodyBuf, PChar('    call @_SysWriteInt64(')); SbInt(CurBodyBuf, Int64(fd));
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
           end
           else
           begin
-            EnsureLibcExtern(PChar('_SysWriteUInt64'), PChar('extern func @_SysWriteUInt64(%fd: i32, %n: i64) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SysWriteUInt64'), PChar('.proc extern @_SysWriteUInt64 (%fd: i32, %n: i64) : void, cc "c"'));
             cv := EmitCoerce(v, TID_U64);
             SbStr(CurBodyBuf, PChar('    call @_SysWriteUInt64(')); SbInt(CurBodyBuf, Int64(fd));
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -6677,14 +6679,14 @@ begin
         begin
           if IsSignedType(v.TyId) or (TypeBits(v.TyId) < 32) then
           begin
-            EnsureLibcExtern(PChar('_SysWriteInt'), PChar('extern func @_SysWriteInt(%fd: i32, %n: i32) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SysWriteInt'), PChar('.proc extern @_SysWriteInt (%fd: i32, %n: i32) : void, cc "c"'));
             cv := EmitCoerce(v, TID_I32);
             SbStr(CurBodyBuf, PChar('    call @_SysWriteInt(')); SbInt(CurBodyBuf, Int64(fd));
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
           end
           else
           begin
-            EnsureLibcExtern(PChar('_SysWriteUInt64'), PChar('extern func @_SysWriteUInt64(%fd: i32, %n: i64) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SysWriteUInt64'), PChar('.proc extern @_SysWriteUInt64 (%fd: i32, %n: i64) : void, cc "c"'));
             cv := EmitCoerce(v, TID_U64);
             SbStr(CurBodyBuf, PChar('    call @_SysWriteUInt64(')); SbInt(CurBodyBuf, Int64(fd));
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -6695,14 +6697,14 @@ begin
     end;
     if newline then
     begin
-      EnsureLibcExtern(PChar('_SysWriteNewline'), PChar('extern func @_SysWriteNewline(%fd: i32) -> void cc "c"'));
+      EnsureLibcExtern(PChar('_SysWriteNewline'), PChar('.proc extern @_SysWriteNewline (%fd: i32) : void, cc "c"'));
       SbStr(CurBodyBuf, PChar('    call @_SysWriteNewline(')); SbInt(CurBodyBuf, Int64(fd)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
     end;
     Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
     Exit;
   end;
 
-  EnsureLibcExtern(PChar('printf'), PChar('extern func @printf(%fmt: ptr, ...) -> i32 cc "c"'));
+  EnsureLibcExtern(PChar('printf'), PChar('.proc extern @printf (%fmt: ptr, ...) : i32, cc "c"'));
   arg := firstArg;
   while arg >= 0 do
   begin
@@ -6779,7 +6781,7 @@ begin
 
   if newline then
   begin
-    EnsureLibcExtern(PChar('putchar'), PChar('extern func @putchar(%c: i32) -> i32 cc "c"'));
+    EnsureLibcExtern(PChar('putchar'), PChar('.proc extern @putchar (%c: i32) : i32, cc "c"'));
     SbStr(CurBodyBuf, PChar('    call @putchar(10)'));
     SbNl(CurBodyBuf);
   end;
@@ -6792,7 +6794,7 @@ var
   elSz: Int64;
   ev: TVal;
 begin
-  EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('extern func @_DynArraySetLength(%p: ptr, %n: i64, %sz: i32) -> ptr cc "c"'));
+  EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('.proc extern @_DynArraySetLength (%p: ptr, %n: i64, %sz: i32) : ptr, cc "c"'));
   elemTy := ResolveType(elemTy);
   elSz := Types[elemTy].Size;
   if elSz < 1 then elSz := 1;
@@ -6822,7 +6824,7 @@ var
   elSz, cnt, tot: Int64;
   lv: TVal;
 begin
-  EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('extern func @_DynArraySetLength(%p: ptr, %n: i64, %sz: i32) -> ptr cc "c"'));
+  EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('.proc extern @_DynArraySetLength (%p: ptr, %n: i64, %sz: i32) : ptr, cc "c"'));
   arrTy := ResolveType(arrTy);
   elemTy := ResolveType(Types[arrTy].ElemTy);
   elSz := Types[elemTy].Size;
@@ -7180,7 +7182,7 @@ begin
     SbChar(sigN, 95); { '_' }
     SbStr(sigN, argTypes[i]);
   end;
-  SbStr(sigB, PChar(') -> '));
+  SbStr(sigB, PChar(') : '));
   SbStr(sigN, PChar('_r_'));
   if aggRet = 1 then
   begin
@@ -7192,7 +7194,7 @@ begin
     SbStr(sigB, PirTypeName(retTy));
     SbStr(sigN, PirTypeName(retTy));
   end;
-  SbStr(sigB, PChar(' cc "c"'));
+  SbStr(sigB, PChar(', cc "c"'));
   sigNm := EnsureSig(sigN.Data, sigB.Data);
   sigNm := PoolAt(PoolAdd(sigNm));
   FreeMem(Pointer(sigN.Data));
@@ -7317,7 +7319,7 @@ var
   cnt, it, bufSlot, idx, t, r, r2: Int32;
   v, v2: TVal;
 begin
-  EnsureLibcExtern(PChar('_StringFormatN'), PChar('extern func @_StringFormatN(%f: ptr, %a: ptr, %n: i32) -> ptr cc "c"'));
+  EnsureLibcExtern(PChar('_StringFormatN'), PChar('.proc extern @_StringFormatN (%f: ptr, %a: ptr, %n: i32) : ptr, cc "c"'));
   v := EmitExpr(fmtExpr);
   if (argsExpr >= 0) and (Exprs[argsExpr].Kind = EK_BRACKET_LIT) then
   begin
@@ -7390,7 +7392,7 @@ begin
       fnIdx := FindClassMethodInChain(t, Exprs[callee].CanonOff, cnt);
       if OffEqStr(Exprs[callee].CanonOff, PChar('create')) or ((fnIdx >= 0) and (Funcs[fnIdx].IsCtor = 1)) then
       begin
-        EnsureLibcExtern(PChar('_ClassCreate'), PChar('extern func @_ClassCreate(%ti: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_ClassCreate'), PChar('.proc extern @_ClassCreate (%ti: ptr) : ptr, cc "c"'));
         tiR := FreshReg(); objR := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
         SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
@@ -7403,7 +7405,7 @@ begin
       end;
       if OffEqStr(Exprs[callee].CanonOff, PChar('createfmt')) and (fnIdx < 0) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_ClassCreate'), PChar('extern func @_ClassCreate(%ti: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_ClassCreate'), PChar('.proc extern @_ClassCreate (%ti: ptr) : ptr, cc "c"'));
         tiR := FreshReg(); objR := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
         SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
@@ -7440,7 +7442,7 @@ begin
       base := EmitExpr(Exprs[callee].A);
       if OffEqStr(Exprs[callee].CanonOff, PChar('free')) then
       begin
-        EnsureLibcExtern(PChar('_ClassFree'), PChar('extern func @_ClassFree(%o: ptr) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_ClassFree'), PChar('.proc extern @_ClassFree (%o: ptr) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_ClassFree(')); SbReg(CurBodyBuf, base.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
@@ -7564,7 +7566,7 @@ begin
       SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
       if arg3 >= 0 then
       begin
-        EnsureLibcExtern(PChar('_GetItab'), PChar('extern func @_GetItab(%o: ptr, %ti: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_GetItab'), PChar('.proc extern @_GetItab (%o: ptr, %ti: ptr) : ptr, cc "c"'));
         itabR := FreshReg(); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, itabR);
         SbStr(CurBodyBuf, PChar(' = call @_GetItab(')); SbReg(CurBodyBuf, v.Reg);
@@ -7578,7 +7580,7 @@ begin
         Result.Reg := r; Result.TyId := TID_BOOL; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
-      EnsureLibcExtern(PChar('_ImplementsInterface'), PChar('extern func @_ImplementsInterface(%o: ptr, %ti: ptr) -> i32 cc "c"'));
+      EnsureLibcExtern(PChar('_ImplementsInterface'), PChar('.proc extern @_ImplementsInterface (%o: ptr, %ti: ptr) : i32, cc "c"'));
       r := FreshReg(); r2 := FreshReg();
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
       SbStr(CurBodyBuf, PChar(' = call @_ImplementsInterface(')); SbReg(CurBodyBuf, v.Reg);
@@ -7600,7 +7602,7 @@ begin
     { Builtin OrdAt takes priority over FPC-compat helpers when targeting Blaise runtime }
     if (UseBlaiseRt = 1) and StrEq(nm, PChar('ordat')) and (firstArg >= 0) then
     begin
-      EnsureLibcExtern(PChar('_OrdAt'), PChar('extern func @_OrdAt(%s: ptr, %i: i64) -> i32 cc "c"'));
+      EnsureLibcExtern(PChar('_OrdAt'), PChar('.proc extern @_OrdAt (%s: ptr, %i: i64) : i32, cc "c"'));
       v := EmitExpr(firstArg); v2 := EmitCoerce(EmitExpr(Exprs[firstArg].Next), TID_I64); r := FreshReg();
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
       SbStr(CurBodyBuf, PChar(' = call @_OrdAt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -7637,7 +7639,7 @@ begin
         SbStr(CurBodyBuf, PirTypeName(lv.TyId));
         SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, cur.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, step.Reg);
-        SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+        SbNl(CurBodyBuf);
         v.Reg := r2; v.TyId := lv.TyId; v.IsAddr := 0; v.AlignOvr := 0;
         EmitStore(lv.Reg, lv.TyId, v, lv.AlignOvr);
         Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -7655,12 +7657,12 @@ begin
           v2 := EmitCoerce(EmitExpr(arg2), TID_I32);
           if isInc then
           begin
-            EnsureLibcExtern(PChar('_SetInclude'), PChar('extern func @_SetInclude(%s: ptr, %o: i32, %n: i32) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SetInclude'), PChar('.proc extern @_SetInclude (%s: ptr, %o: i32, %n: i32) : void, cc "c"'));
             SbStr(CurBodyBuf, PChar('    call @_SetInclude('));
           end
           else
           begin
-            EnsureLibcExtern(PChar('_SetExclude'), PChar('extern func @_SetExclude(%s: ptr, %o: i32, %n: i32) -> void cc "c"'));
+            EnsureLibcExtern(PChar('_SetExclude'), PChar('.proc extern @_SetExclude (%s: ptr, %o: i32, %n: i32) : void, cc "c"'));
             SbStr(CurBodyBuf, PChar('    call @_SetExclude('));
           end;
           SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
@@ -7672,7 +7674,7 @@ begin
           v2 := EmitCoerce(EmitExpr(arg2), TID_U64);
           r := FreshReg(); r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-          SbStr(CurBodyBuf, PChar(' = shl.i64 1, ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = shl.i64 1, ')); SbReg(CurBodyBuf, v2.Reg); SbNl(CurBodyBuf);
           if isInc then
           begin
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
@@ -7713,7 +7715,7 @@ begin
         begin
           if UseBlaiseRt = 1 then
           begin
-            EnsureLibcExtern(PChar('_OrdAt'), PChar('extern func @_OrdAt(%s: ptr, %i: i64) -> i32 cc "c"'));
+            EnsureLibcExtern(PChar('_OrdAt'), PChar('.proc extern @_OrdAt (%s: ptr, %i: i64) : i32, cc "c"'));
             r := FreshReg();
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
             SbStr(CurBodyBuf, PChar(' = call @_OrdAt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
@@ -7729,7 +7731,7 @@ begin
       begin
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_Chr'), PChar('extern func @_Chr(%n: i32) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_Chr'), PChar('.proc extern @_Chr (%n: i32) : ptr, cc "c"'));
           v := EmitCoerce(EmitExpr(firstArg), TID_I32);
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7788,13 +7790,13 @@ begin
             Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
             Exit;
           end;
-          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('extern func @_DynArrayLength(%p: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
           r := FreshReg(); r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
           SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
-          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
           Result.Reg := r2; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end;
@@ -7852,7 +7854,7 @@ begin
         end
         else if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('extern func @_DynArrayLength(%p: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7868,7 +7870,7 @@ begin
         end
         else if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_StringLength'), PChar('extern func @_StringLength(%s: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('_StringLength'), PChar('.proc extern @_StringLength (%s: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7878,7 +7880,7 @@ begin
         end
         else
         begin
-          EnsureLibcExtern(PChar('strlen'), PChar('extern func @strlen(%s: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('strlen'), PChar('.proc extern @strlen (%s: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7897,7 +7899,7 @@ begin
         cur := EmitLoad(lv.Reg, t, 8);
         if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('extern func @_DynArraySetLength(%p: ptr, %n: i64, %sz: i32) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('.proc extern @_DynArraySetLength (%p: ptr, %n: i64, %sz: i32) : ptr, cc "c"'));
           elemTy := ResolveType(Types[t].ElemTy);
           elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
           r := FreshReg();
@@ -7910,7 +7912,7 @@ begin
         end
         else
         begin
-          EnsureLibcExtern(PChar('_StringSetLength'), PChar('extern func @_StringSetLength(%s: ptr, %n: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_StringSetLength'), PChar('.proc extern @_StringSetLength (%s: ptr, %n: i64) : ptr, cc "c"'));
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
           SbStr(CurBodyBuf, PChar(' = call @_StringSetLength(')); SbReg(CurBodyBuf, cur.Reg);
@@ -7933,7 +7935,7 @@ begin
         r := FreshReg();
         if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayCopy'), PChar('extern func @_DynArrayCopy(%s: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_DynArrayCopy'), PChar('.proc extern @_DynArrayCopy (%s: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
           elemTy := ResolveType(Types[t].ElemTy);
           elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7944,7 +7946,7 @@ begin
           Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end;
-        EnsureLibcExtern(PChar('_StringCopy'), PChar('extern func @_StringCopy(%s: ptr, %f: i64, %c: i64) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_StringCopy'), PChar('.proc extern @_StringCopy (%s: ptr, %f: i64, %c: i64) : ptr, cc "c"'));
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         SbStr(CurBodyBuf, PChar(' = call @_StringCopy(')); SbReg(CurBodyBuf, v.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
@@ -7965,7 +7967,7 @@ begin
         r := FreshReg();
         if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayDelete'), PChar('extern func @_DynArrayDelete(%p: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_DynArrayDelete'), PChar('.proc extern @_DynArrayDelete (%p: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
           elemTy := ResolveType(Types[t].ElemTy);
           elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -7978,7 +7980,7 @@ begin
         end
         else
         begin
-          EnsureLibcExtern(PChar('_StringDelete'), PChar('extern func @_StringDelete(%s: ptr, %i: i64, %c: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_StringDelete'), PChar('.proc extern @_StringDelete (%s: ptr, %i: i64, %c: i64) : ptr, cc "c"'));
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
           SbStr(CurBodyBuf, PChar(' = call @_StringDelete(')); SbReg(CurBodyBuf, cur.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
@@ -8001,7 +8003,7 @@ begin
         v3 := EmitCoerce(EmitExpr(arg3), TID_I64);
         if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayInsert'), PChar('extern func @_DynArrayInsert(%p: ptr, %s: ptr, %i: i64, %sz: i32, %h: ptr) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_DynArrayInsert'), PChar('.proc extern @_DynArrayInsert (%p: ptr, %s: ptr, %i: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
           elemTy := ResolveType(Types[t].ElemTy);
           elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
           if Exprs[firstArg].Kind = EK_BRACKET_LIT then
@@ -8027,7 +8029,7 @@ begin
       { String & conversion builtins via blaise_pir_rt.c }
       if StrEq(nm, PChar('pos')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringPos'), PChar('extern func @_StringPos(%sub: ptr, %s: ptr) -> i64 cc "c"'));
+        EnsureLibcExtern(PChar('_StringPos'), PChar('.proc extern @_StringPos (%sub: ptr, %s: ptr) : i64, cc "c"'));
         v := EmitExpr(firstArg); v2 := EmitExpr(Exprs[firstArg].Next);
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -8036,7 +8038,7 @@ begin
       end;
       if StrEq(nm, PChar('posex')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringPosEx'), PChar('extern func @_StringPosEx(%sub: ptr, %s: ptr, %st: i64) -> i64 cc "c"'));
+        EnsureLibcExtern(PChar('_StringPosEx'), PChar('.proc extern @_StringPosEx (%sub: ptr, %s: ptr, %st: i64) : i64, cc "c"'));
         v := EmitExpr(firstArg); arg2 := Exprs[firstArg].Next; v2 := EmitExpr(arg2);
         v3 := EmitCoerce(EmitExpr(Exprs[arg2].Next), TID_I64);
         r := FreshReg();
@@ -8046,28 +8048,28 @@ begin
       end;
       if StrEq(nm, PChar('uppercase')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringUpperCase'), PChar('extern func @_StringUpperCase(%s: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_StringUpperCase'), PChar('.proc extern @_StringUpperCase (%s: ptr) : ptr, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringUpperCase(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('lowercase')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringLowerCase'), PChar('extern func @_StringLowerCase(%s: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_StringLowerCase'), PChar('.proc extern @_StringLowerCase (%s: ptr) : ptr, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringLowerCase(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('trim')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringTrim'), PChar('extern func @_StringTrim(%s: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_StringTrim'), PChar('.proc extern @_StringTrim (%s: ptr) : ptr, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringTrim(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('sametext')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringSameText'), PChar('extern func @_StringSameText(%a: ptr, %b: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_StringSameText'), PChar('.proc extern @_StringSameText (%a: ptr, %b: ptr) : i32, cc "c"'));
         v := EmitExpr(firstArg); v2 := EmitExpr(Exprs[firstArg].Next);
         r := FreshReg(); r2 := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringSameText(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -8076,14 +8078,14 @@ begin
       end;
       if StrEq(nm, PChar('comparetext')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringCompareText'), PChar('extern func @_StringCompareText(%a: ptr, %b: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_StringCompareText'), PChar('.proc extern @_StringCompareText (%a: ptr, %b: ptr) : i32, cc "c"'));
         v := EmitExpr(firstArg); v2 := EmitExpr(Exprs[firstArg].Next); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringCompareText(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('comparestr')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StringCompare'), PChar('extern func @_StringCompare(%a: ptr, %b: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_StringCompare'), PChar('.proc extern @_StringCompare (%a: ptr, %b: ptr) : i32, cc "c"'));
         v := EmitExpr(firstArg); v2 := EmitExpr(Exprs[firstArg].Next); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StringCompare(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
@@ -8094,13 +8096,13 @@ begin
         r := FreshReg();
         if (TypeBits(v.TyId) = 64) and (not IsSignedType(v.TyId)) then
         begin
-          EnsureLibcExtern(PChar('_UInt64ToStr'), PChar('extern func @_UInt64ToStr(%n: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_UInt64ToStr'), PChar('.proc extern @_UInt64ToStr (%n: i64) : ptr, cc "c"'));
           v := EmitCoerce(v, TID_U64);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_UInt64ToStr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end
         else
         begin
-          EnsureLibcExtern(PChar('_Int64ToStr'), PChar('extern func @_Int64ToStr(%n: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_Int64ToStr'), PChar('.proc extern @_Int64ToStr (%n: i64) : ptr, cc "c"'));
           v := EmitCoerce(v, TID_I64);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_Int64ToStr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end;
@@ -8108,53 +8110,53 @@ begin
       end;
       if StrEq(nm, PChar('strtoint')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StrToInt'), PChar('extern func @_StrToInt(%s: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_StrToInt'), PChar('.proc extern @_StrToInt (%s: ptr) : i32, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StrToInt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('strtoint64')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StrToInt64'), PChar('extern func @_StrToInt64(%s: ptr) -> i64 cc "c"'));
+        EnsureLibcExtern(PChar('_StrToInt64'), PChar('.proc extern @_StrToInt64 (%s: ptr) : i64, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StrToInt64(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('doubletostr')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_DoubleToStr'), PChar('extern func @_DoubleToStr(%v: f64) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_DoubleToStr'), PChar('.proc extern @_DoubleToStr (%v: f64) : ptr, cc "c"'));
         v := EmitCoerce(EmitExpr(firstArg), TID_F64); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_DoubleToStr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('singletostr')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_SingleToStr'), PChar('extern func @_SingleToStr(%v: f32) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_SingleToStr'), PChar('.proc extern @_SingleToStr (%v: f32) : ptr, cc "c"'));
         v := EmitCoerce(EmitExpr(firstArg), TID_F32); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_SingleToStr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('strtodouble')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_StrToDouble'), PChar('extern func @_StrToDouble(%s: ptr) -> f64 cc "c"'));
+        EnsureLibcExtern(PChar('_StrToDouble'), PChar('.proc extern @_StrToDouble (%s: ptr) : f64, cc "c"'));
         v := EmitExpr(firstArg); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_StrToDouble(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_F64; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('ordat')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_OrdAt'), PChar('extern func @_OrdAt(%s: ptr, %i: i64) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_OrdAt'), PChar('.proc extern @_OrdAt (%s: ptr, %i: i64) : i32, cc "c"'));
         v := EmitExpr(firstArg); v2 := EmitCoerce(EmitExpr(Exprs[firstArg].Next), TID_I64); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_OrdAt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
       end;
       if StrEq(nm, PChar('upcase')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('_UpCase'), PChar('extern func @_UpCase(%c: i32) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_UpCase'), PChar('.proc extern @_UpCase (%c: i32) : ptr, cc "c"'));
         v := EmitExpr(firstArg);
         if Types[ResolveType(v.TyId)].Kind = TY_STR then
         begin
-          EnsureLibcExtern(PChar('_OrdAt'), PChar('extern func @_OrdAt(%s: ptr, %i: i64) -> i32 cc "c"'));
+          EnsureLibcExtern(PChar('_OrdAt'), PChar('.proc extern @_OrdAt (%s: ptr, %i: i64) : i32, cc "c"'));
           r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = call @_OrdAt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
           v.Reg := r2; v.TyId := TID_I32;
@@ -8169,7 +8171,7 @@ begin
       { Math builtins }
       if StrEq(nm, PChar('sqrt')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('sqrt'), PChar('extern func @sqrt(%x: f64) -> f64 cc "c"'));
+        EnsureLibcExtern(PChar('sqrt'), PChar('.proc extern @sqrt (%x: f64) : f64, cc "c"'));
         v := EmitCoerce(EmitExpr(firstArg), TID_F64); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @sqrt(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_F64; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
@@ -8184,17 +8186,17 @@ begin
         v := EmitCoerce(EmitExpr(firstArg), TID_F64); r := FreshReg();
         if StrEq(nm, PChar('floor')) then
         begin
-          EnsureLibcExtern(PChar('floor'), PChar('extern func @floor(%x: f64) -> f64 cc "c"'));
+          EnsureLibcExtern(PChar('floor'), PChar('.proc extern @floor (%x: f64) : f64, cc "c"'));
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @floor('));
         end
         else if StrEq(nm, PChar('ceil')) then
         begin
-          EnsureLibcExtern(PChar('ceil'), PChar('extern func @ceil(%x: f64) -> f64 cc "c"'));
+          EnsureLibcExtern(PChar('ceil'), PChar('.proc extern @ceil (%x: f64) : f64, cc "c"'));
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @ceil('));
         end
         else
         begin
-          EnsureLibcExtern(PChar('round'), PChar('extern func @round(%x: f64) -> f64 cc "c"'));
+          EnsureLibcExtern(PChar('round'), PChar('.proc extern @round (%x: f64) : f64, cc "c"'));
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @round('));
         end;
         SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -8205,7 +8207,7 @@ begin
       { Halt / OS / File / Memory builtins }
       if StrEq(nm, PChar('halt')) then
       begin
-        EnsureLibcExtern(PChar('exit'), PChar('extern func @exit(%c: i32) -> void cc "c"'));
+        EnsureLibcExtern(PChar('exit'), PChar('.proc extern @exit (%c: i32) : void, cc "c"'));
         if firstArg >= 0 then
           v := EmitCoerce(EmitExpr(firstArg), TID_I32)
         else
@@ -8220,7 +8222,7 @@ begin
 
       if StrEq(nm, PChar('getmem')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('malloc'), PChar('extern func @malloc(%n: i64) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('malloc'), PChar('.proc extern @malloc (%n: i64) : ptr, cc "c"'));
         v := EmitCoerce(EmitExpr(firstArg), TID_I64);
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -8231,7 +8233,7 @@ begin
 
       if StrEq(nm, PChar('reallocmem')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('realloc'), PChar('extern func @realloc(%p: ptr, %n: i64) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('realloc'), PChar('.proc extern @realloc (%p: ptr, %n: i64) : ptr, cc "c"'));
         v := EmitExpr(firstArg);
         v2 := EmitCoerce(EmitExpr(Exprs[firstArg].Next), TID_I64);
         r := FreshReg();
@@ -8243,7 +8245,7 @@ begin
 
       if StrEq(nm, PChar('freemem')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('free'), PChar('extern func @free(%p: ptr) -> void cc "c"'));
+        EnsureLibcExtern(PChar('free'), PChar('.proc extern @free (%p: ptr) : void, cc "c"'));
         v := EmitExpr(firstArg);
         SbStr(CurBodyBuf, PChar('    call @free(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -8252,7 +8254,7 @@ begin
 
       if StrEq(nm, PChar('zeromem')) and (firstArg >= 0) then
       begin
-        EnsureLibcExtern(PChar('memset'), PChar('extern func @memset(%p: ptr, %v: i32, %n: i64) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('memset'), PChar('.proc extern @memset (%p: ptr, %v: i32, %n: i64) : ptr, cc "c"'));
         v := EmitExpr(firstArg);
         arg2 := Exprs[firstArg].Next;
         cur := EmitCoerce(EmitExpr(arg2), TID_I64);
@@ -8269,14 +8271,14 @@ begin
         v3 := EmitCoerce(EmitExpr(Exprs[arg2].Next), TID_I64);
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_BlaiseMove'), PChar('extern func @_BlaiseMove(%s: ptr, %d: ptr, %n: i64) -> void cc "c"'));
+          EnsureLibcExtern(PChar('_BlaiseMove'), PChar('.proc extern @_BlaiseMove (%s: ptr, %d: ptr, %n: i64) : void, cc "c"'));
           SbStr(CurBodyBuf, PChar('    call @_BlaiseMove(')); SbReg(CurBodyBuf, v.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end
         else
         begin
-          EnsureLibcExtern(PChar('memmove'), PChar('extern func @memmove(%d: ptr, %s: ptr, %n: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('memmove'), PChar('.proc extern @memmove (%d: ptr, %s: ptr, %n: i64) : ptr, cc "c"'));
           SbStr(CurBodyBuf, PChar('    call @memmove(')); SbReg(CurBodyBuf, v2.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -8291,14 +8293,14 @@ begin
         v3 := EmitCoerce(EmitExpr(Exprs[arg2].Next), TID_I32);
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_BlaiseFillByte'), PChar('extern func @_BlaiseFillByte(%d: ptr, %n: i64, %v: i32) -> void cc "c"'));
+          EnsureLibcExtern(PChar('_BlaiseFillByte'), PChar('.proc extern @_BlaiseFillByte (%d: ptr, %n: i64, %v: i32) : void, cc "c"'));
           SbStr(CurBodyBuf, PChar('    call @_BlaiseFillByte(')); SbReg(CurBodyBuf, v.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end
         else
         begin
-          EnsureLibcExtern(PChar('memset'), PChar('extern func @memset(%p: ptr, %v: i32, %n: i64) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('memset'), PChar('.proc extern @memset (%p: ptr, %v: i32, %n: i64) : ptr, cc "c"'));
           SbStr(CurBodyBuf, PChar('    call @memset(')); SbReg(CurBodyBuf, v.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -8310,7 +8312,7 @@ begin
       begin
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_ParamCount'), PChar('extern func @_ParamCount() -> i32 cc "c"'));
+          EnsureLibcExtern(PChar('_ParamCount'), PChar('.proc extern @_ParamCount () : i32, cc "c"'));
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_ParamCount()')); SbNl(CurBodyBuf);
           Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
@@ -8319,7 +8321,7 @@ begin
         ap := FreshReg(); ac := FreshReg(); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, ap); SbStr(CurBodyBuf, PChar(' = addr @__boot_argc')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, ac); SbStr(CurBodyBuf, PChar(' = load.i32 ')); SbReg(CurBodyBuf, ap); SbStr(CurBodyBuf, PChar(', align 4')); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = sub.i32 ')); SbReg(CurBodyBuf, ac); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = sub.i32 ')); SbReg(CurBodyBuf, ac); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
@@ -8328,7 +8330,7 @@ begin
       begin
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_ParamStr'), PChar('extern func @_ParamStr(%i: i32) -> ptr cc "c"'));
+          EnsureLibcExtern(PChar('_ParamStr'), PChar('.proc extern @_ParamStr (%i: i32) : ptr, cc "c"'));
           v := EmitCoerce(EmitExpr(firstArg), TID_I32); r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_ParamStr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
           Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
@@ -8338,93 +8340,93 @@ begin
         vp := FreshReg(); av := FreshReg(); r2 := FreshReg(); ep := FreshReg(); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, vp); SbStr(CurBodyBuf, PChar(' = addr @__boot_argv')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, av); SbStr(CurBodyBuf, PChar(' = load.ptr ')); SbReg(CurBodyBuf, vp); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 8 [wrap]')); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, ep); SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, av); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 8')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, ep); SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, av); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = load.ptr ')); SbReg(CurBodyBuf, ep); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
 
       if StrEq(nm, PChar('int64tostr')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_Int64ToStr'), PChar('extern func @_Int64ToStr(%n: i64) -> ptr cc "c"'), firstArg, TID_I64, TID_STR));
+        Exit(EmitRtCall1(PChar('_Int64ToStr'), PChar('.proc extern @_Int64ToStr (%n: i64) : ptr, cc "c"'), firstArg, TID_I64, TID_STR));
       if StrEq(nm, PChar('uint64tostr')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_UInt64ToStr'), PChar('extern func @_UInt64ToStr(%n: i64) -> ptr cc "c"'), firstArg, TID_U64, TID_STR));
+        Exit(EmitRtCall1(PChar('_UInt64ToStr'), PChar('.proc extern @_UInt64ToStr (%n: i64) : ptr, cc "c"'), firstArg, TID_U64, TID_STR));
       if StrEq(nm, PChar('readfile')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ReadFile'), PChar('extern func @_ReadFile(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ReadFile'), PChar('.proc extern @_ReadFile (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('writefile')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_WriteFile'), PChar('extern func @_WriteFile(%p: ptr, %c: ptr) -> void cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_VOID));
+        Exit(EmitRtCall2(PChar('_WriteFile'), PChar('.proc extern @_WriteFile (%p: ptr, %c: ptr) : void, cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_VOID));
       if StrEq(nm, PChar('appendfile')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_AppendFile'), PChar('extern func @_AppendFile(%p: ptr, %c: ptr) -> void cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_VOID));
+        Exit(EmitRtCall2(PChar('_AppendFile'), PChar('.proc extern @_AppendFile (%p: ptr, %c: ptr) : void, cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_VOID));
       if StrEq(nm, PChar('fileexists')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_FileExists'), PChar('extern func @_FileExists(%p: ptr) -> i32 cc "c"'), firstArg, TID_STR, TID_BOOL));
+        Exit(EmitRtCall1(PChar('_FileExists'), PChar('.proc extern @_FileExists (%p: ptr) : i32, cc "c"'), firstArg, TID_STR, TID_BOOL));
       if StrEq(nm, PChar('fileage')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_FileAge'), PChar('extern func @_FileAge(%p: ptr) -> i64 cc "c"'), firstArg, TID_STR, TID_I64));
+        Exit(EmitRtCall1(PChar('_FileAge'), PChar('.proc extern @_FileAge (%p: ptr) : i64, cc "c"'), firstArg, TID_STR, TID_I64));
       if StrEq(nm, PChar('deletefile')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_DeleteFile'), PChar('extern func @_DeleteFile(%p: ptr) -> void cc "c"'), firstArg, TID_STR, TID_VOID));
+        Exit(EmitRtCall1(PChar('_DeleteFile'), PChar('.proc extern @_DeleteFile (%p: ptr) : void, cc "c"'), firstArg, TID_STR, TID_VOID));
       if StrEq(nm, PChar('renamefile')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_RenameFile'), PChar('extern func @_RenameFile(%a: ptr, %b: ptr) -> i32 cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_BOOL));
+        Exit(EmitRtCall2(PChar('_RenameFile'), PChar('.proc extern @_RenameFile (%a: ptr, %b: ptr) : i32, cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_BOOL));
       if StrEq(nm, PChar('directoryexists')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_DirectoryExists'), PChar('extern func @_DirectoryExists(%p: ptr) -> i32 cc "c"'), firstArg, TID_STR, TID_BOOL));
+        Exit(EmitRtCall1(PChar('_DirectoryExists'), PChar('.proc extern @_DirectoryExists (%p: ptr) : i32, cc "c"'), firstArg, TID_STR, TID_BOOL));
       if StrEq(nm, PChar('forcedirectories')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ForceDirectories'), PChar('extern func @_ForceDirectories(%p: ptr) -> i32 cc "c"'), firstArg, TID_STR, TID_BOOL));
+        Exit(EmitRtCall1(PChar('_ForceDirectories'), PChar('.proc extern @_ForceDirectories (%p: ptr) : i32, cc "c"'), firstArg, TID_STR, TID_BOOL));
       if StrEq(nm, PChar('removedir')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_RemoveDir'), PChar('extern func @_RemoveDir(%p: ptr) -> void cc "c"'), firstArg, TID_STR, TID_VOID));
+        Exit(EmitRtCall1(PChar('_RemoveDir'), PChar('.proc extern @_RemoveDir (%p: ptr) : void, cc "c"'), firstArg, TID_STR, TID_VOID));
       if StrEq(nm, PChar('getcurrentdir')) then
-        Exit(EmitRtCall0(PChar('_GetCurrentDir'), PChar('extern func @_GetCurrentDir() -> ptr cc "c"'), TID_STR));
+        Exit(EmitRtCall0(PChar('_GetCurrentDir'), PChar('.proc extern @_GetCurrentDir () : ptr, cc "c"'), TID_STR));
       if StrEq(nm, PChar('setcurrentdir')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_SetCurrentDir'), PChar('extern func @_SetCurrentDir(%p: ptr) -> i32 cc "c"'), firstArg, TID_STR, TID_BOOL));
+        Exit(EmitRtCall1(PChar('_SetCurrentDir'), PChar('.proc extern @_SetCurrentDir (%p: ptr) : i32, cc "c"'), firstArg, TID_STR, TID_BOOL));
       if StrEq(nm, PChar('gettempdir')) then
-        Exit(EmitRtCall0(PChar('_GetTempDir'), PChar('extern func @_GetTempDir() -> ptr cc "c"'), TID_STR));
+        Exit(EmitRtCall0(PChar('_GetTempDir'), PChar('.proc extern @_GetTempDir () : ptr, cc "c"'), TID_STR));
       if StrEq(nm, PChar('gettempfilename')) then
-        Exit(EmitRtCall0(PChar('_GetTempFileName'), PChar('extern func @_GetTempFileName() -> ptr cc "c"'), TID_STR));
+        Exit(EmitRtCall0(PChar('_GetTempFileName'), PChar('.proc extern @_GetTempFileName () : ptr, cc "c"'), TID_STR));
       if StrEq(nm, PChar('listdir')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ListDir'), PChar('extern func @_ListDir(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ListDir'), PChar('.proc extern @_ListDir (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('readlink')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ReadLink'), PChar('extern func @_ReadLink(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ReadLink'), PChar('.proc extern @_ReadLink (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if (StrEq(nm, PChar('getenvvar')) or StrEq(nm, PChar('getenvironmentvariable'))) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_GetEnvVar'), PChar('extern func @_GetEnvVar(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_GetEnvVar'), PChar('.proc extern @_GetEnvVar (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('getprocessid')) then
-        Exit(EmitRtCall0(PChar('_GetProcessID'), PChar('extern func @_GetProcessID() -> i32 cc "c"'), TID_I32));
+        Exit(EmitRtCall0(PChar('_GetProcessID'), PChar('.proc extern @_GetProcessID () : i32, cc "c"'), TID_I32));
       if StrEq(nm, PChar('exec')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_Exec'), PChar('extern func @_Exec(%p: ptr) -> i32 cc "c"'), firstArg, TID_STR, TID_I32));
+        Exit(EmitRtCall1(PChar('_Exec'), PChar('.proc extern @_Exec (%p: ptr) : i32, cc "c"'), firstArg, TID_STR, TID_I32));
       if StrEq(nm, PChar('sleep')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_Sleep'), PChar('extern func @_Sleep(%ms: i32) -> void cc "c"'), firstArg, TID_I32, TID_VOID));
+        Exit(EmitRtCall1(PChar('_Sleep'), PChar('.proc extern @_Sleep (%ms: i32) : void, cc "c"'), firstArg, TID_I32, TID_VOID));
       if StrEq(nm, PChar('extractfilename')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ExtractFileName'), PChar('extern func @_ExtractFileName(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ExtractFileName'), PChar('.proc extern @_ExtractFileName (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('extractfilepath')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ExtractFilePath'), PChar('extern func @_ExtractFilePath(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ExtractFilePath'), PChar('.proc extern @_ExtractFilePath (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('extractfiledir')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ExtractFileDir'), PChar('extern func @_ExtractFileDir(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ExtractFileDir'), PChar('.proc extern @_ExtractFileDir (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('extractfileext')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ExtractFileExt'), PChar('extern func @_ExtractFileExt(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ExtractFileExt'), PChar('.proc extern @_ExtractFileExt (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('changefileext')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_ChangeFileExt'), PChar('extern func @_ChangeFileExt(%p: ptr, %e: ptr) -> ptr cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_STR));
+        Exit(EmitRtCall2(PChar('_ChangeFileExt'), PChar('.proc extern @_ChangeFileExt (%p: ptr, %e: ptr) : ptr, cc "c"'), firstArg, TID_STR, Exprs[firstArg].Next, TID_STR, TID_STR));
       if StrEq(nm, PChar('includetrailingpathdelimiter')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_IncludeTrailingPathDelimiter'), PChar('extern func @_IncludeTrailingPathDelimiter(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_IncludeTrailingPathDelimiter'), PChar('.proc extern @_IncludeTrailingPathDelimiter (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('excludetrailingpathdelimiter')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ExcludeTrailingPathDelimiter'), PChar('extern func @_ExcludeTrailingPathDelimiter(%p: ptr) -> ptr cc "c"'), firstArg, TID_STR, TID_STR));
+        Exit(EmitRtCall1(PChar('_ExcludeTrailingPathDelimiter'), PChar('.proc extern @_ExcludeTrailingPathDelimiter (%p: ptr) : ptr, cc "c"'), firstArg, TID_STR, TID_STR));
       if StrEq(nm, PChar('currentexceptionmessage')) then
-        Exit(EmitRtCall0(PChar('_CurrentExceptionMessage'), PChar('extern func @_CurrentExceptionMessage() -> ptr cc "c"'), TID_STR));
+        Exit(EmitRtCall0(PChar('_CurrentExceptionMessage'), PChar('.proc extern @_CurrentExceptionMessage () : ptr, cc "c"'), TID_STR));
       if StrEq(nm, PChar('processcreate')) then
-        Exit(EmitRtCall0(PChar('_ProcessCreate'), PChar('extern func @_ProcessCreate() -> ptr cc "c"'), TID_PTR_VOID));
+        Exit(EmitRtCall0(PChar('_ProcessCreate'), PChar('.proc extern @_ProcessCreate () : ptr, cc "c"'), TID_PTR_VOID));
       if StrEq(nm, PChar('processsetexe')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_ProcessSetExe'), PChar('extern func @_ProcessSetExe(%h: ptr, %e: ptr) -> void cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_VOID));
+        Exit(EmitRtCall2(PChar('_ProcessSetExe'), PChar('.proc extern @_ProcessSetExe (%h: ptr, %e: ptr) : void, cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_VOID));
       if StrEq(nm, PChar('processaddarg')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_ProcessAddArg'), PChar('extern func @_ProcessAddArg(%h: ptr, %a: ptr) -> void cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_VOID));
+        Exit(EmitRtCall2(PChar('_ProcessAddArg'), PChar('.proc extern @_ProcessAddArg (%h: ptr, %a: ptr) : void, cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_VOID));
       if StrEq(nm, PChar('processexecute')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessExecute'), PChar('extern func @_ProcessExecute(%h: ptr) -> void cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
+        Exit(EmitRtCall1(PChar('_ProcessExecute'), PChar('.proc extern @_ProcessExecute (%h: ptr) : void, cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
       if StrEq(nm, PChar('processrunning')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessRunning'), PChar('extern func @_ProcessRunning(%h: ptr) -> i32 cc "c"'), firstArg, TID_PTR_VOID, TID_BOOL));
+        Exit(EmitRtCall1(PChar('_ProcessRunning'), PChar('.proc extern @_ProcessRunning (%h: ptr) : i32, cc "c"'), firstArg, TID_PTR_VOID, TID_BOOL));
       if StrEq(nm, PChar('processreadoutput')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessReadOutput'), PChar('extern func @_ProcessReadOutput(%h: ptr) -> ptr cc "c"'), firstArg, TID_PTR_VOID, TID_STR));
+        Exit(EmitRtCall1(PChar('_ProcessReadOutput'), PChar('.proc extern @_ProcessReadOutput (%h: ptr) : ptr, cc "c"'), firstArg, TID_PTR_VOID, TID_STR));
       if StrEq(nm, PChar('processwaitonexit')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessWaitOnExit'), PChar('extern func @_ProcessWaitOnExit(%h: ptr) -> void cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
+        Exit(EmitRtCall1(PChar('_ProcessWaitOnExit'), PChar('.proc extern @_ProcessWaitOnExit (%h: ptr) : void, cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
       if StrEq(nm, PChar('processexitcode')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessExitCode'), PChar('extern func @_ProcessExitCode(%h: ptr) -> i32 cc "c"'), firstArg, TID_PTR_VOID, TID_I32));
+        Exit(EmitRtCall1(PChar('_ProcessExitCode'), PChar('.proc extern @_ProcessExitCode (%h: ptr) : i32, cc "c"'), firstArg, TID_PTR_VOID, TID_I32));
       if StrEq(nm, PChar('processfree')) and (firstArg >= 0) then
-        Exit(EmitRtCall1(PChar('_ProcessFree'), PChar('extern func @_ProcessFree(%h: ptr) -> void cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
+        Exit(EmitRtCall1(PChar('_ProcessFree'), PChar('.proc extern @_ProcessFree (%h: ptr) : void, cc "c"'), firstArg, TID_PTR_VOID, TID_VOID));
       if StrEq(nm, PChar('methodaddress')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
-        Exit(EmitRtCall2(PChar('_MethodAddress'), PChar('extern func @_MethodAddress(%o: ptr, %n: ptr) -> ptr cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_PTR_VOID));
+        Exit(EmitRtCall2(PChar('_MethodAddress'), PChar('.proc extern @_MethodAddress (%o: ptr, %n: ptr) : ptr, cc "c"'), firstArg, TID_PTR_VOID, Exprs[firstArg].Next, TID_STR, TID_PTR_VOID));
 
       if (StrEq(nm, PChar('succ')) or StrEq(nm, PChar('pred'))) and (firstArg >= 0) then
       begin
@@ -8433,7 +8435,7 @@ begin
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         if StrEq(nm, PChar('succ')) then SbStr(CurBodyBuf, PChar(' = add.')) else SbStr(CurBodyBuf, PChar(' = sub.'));
         SbStr(CurBodyBuf, PirTypeName(v.TyId)); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, v.Reg);
-        SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := v.TyId; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
@@ -8570,7 +8572,7 @@ begin
     EK_ANON_FN:
     begin
       { Heap-captured closure: [fnPtr, heapEnvPtr] where heapEnvPtr[k] points to heap-boxed copy of live local k }
-      EnsureLibcExtern(PChar('malloc'), PChar('extern func @malloc(%n: i64) -> ptr cc "c"'));
+      EnsureLibcExtern(PChar('malloc'), PChar('.proc extern @malloc (%n: i64) : ptr, cc "c"'));
       fnIdx := Int32(Exprs[eId].IVal);
       sIdx := SymCount - LocalSymBase;
       if sIdx < 1 then sIdx := 1;
@@ -8626,15 +8628,15 @@ begin
           { Bitmask for [lo..hi]: ((2 << (hi - lo)) - 1) << lo }
           r2 := FreshReg(); r3 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
-          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg); SbNl(CurBodyBuf);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3);
-          SbStr(CurBodyBuf, PChar(' = shl.i64 2, ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = shl.i64 2, ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
           r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
-          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, r3); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, r3); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
           r3 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3);
-          SbStr(CurBodyBuf, PChar(' = shl.i64 ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = shl.i64 ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg); SbNl(CurBodyBuf);
           r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
           SbStr(CurBodyBuf, PChar(' = or.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r3); SbNl(CurBodyBuf);
@@ -8645,7 +8647,7 @@ begin
           lv := EmitCoerce(EmitExpr(it), TID_I64);
           r2 := FreshReg(); r3 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
-          SbStr(CurBodyBuf, PChar(' = shl.i64 1, ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(' = shl.i64 1, ')); SbReg(CurBodyBuf, lv.Reg); SbNl(CurBodyBuf);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3);
           SbStr(CurBodyBuf, PChar(' = or.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
           r := r3;
@@ -8785,14 +8787,14 @@ begin
       SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
       if Types[t].Kind = TY_INTF then
       begin
-        EnsureLibcExtern(PChar('_ImplementsInterface'), PChar('extern func @_ImplementsInterface(%o: ptr, %ti: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_ImplementsInterface'), PChar('.proc extern @_ImplementsInterface (%o: ptr, %ti: ptr) : i32, cc "c"'));
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
         SbStr(CurBodyBuf, PChar(' = call @_ImplementsInterface(')); SbReg(CurBodyBuf, lv.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
       else
       begin
-        EnsureLibcExtern(PChar('_IsInstance'), PChar('extern func @_IsInstance(%o: ptr, %ti: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('_IsInstance'), PChar('.proc extern @_IsInstance (%o: ptr, %ti: ptr) : i32, cc "c"'));
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
         SbStr(CurBodyBuf, PChar(' = call @_IsInstance(')); SbReg(CurBodyBuf, lv.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -8888,7 +8890,7 @@ begin
         end;
         if OffEqStr(Exprs[eId].CanonOff, PChar('free')) then
         begin
-          EnsureLibcExtern(PChar('_ClassFree'), PChar('extern func @_ClassFree(%o: ptr) -> void cc "c"'));
+          EnsureLibcExtern(PChar('_ClassFree'), PChar('.proc extern @_ClassFree (%o: ptr) : void, cc "c"'));
           lv := EmitExpr(Exprs[eId].A);
           SbStr(CurBodyBuf, PChar('    call @_ClassFree(')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
           Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -9088,20 +9090,20 @@ begin
           if op = BOP_AND then
           begin
             SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, lv.Reg);
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(rhsBlk));
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(endBlk)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(rhsBlk));
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(endBlk)); SbNl(CurBodyBuf);
           end
           else
           begin
             SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, lv.Reg);
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(endBlk));
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(rhsBlk)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(endBlk));
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(rhsBlk)); SbNl(CurBodyBuf);
           end;
           EmitLabel(rhsBlk);
           rv := EmitCoerce(EmitExpr(Exprs[eId].B), TID_BOOL);
           SbStr(CurBodyBuf, PChar('    store.i8 ')); SbReg(CurBodyBuf, rv.Reg);
           SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, resSlot); SbStr(CurBodyBuf, PChar(', align 1')); SbNl(CurBodyBuf);
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endBlk)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endBlk)); SbNl(CurBodyBuf);
           EmitLabel(endBlk);
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -9187,7 +9189,7 @@ begin
         t := ResolveType(rv.TyId);
         if (Types[t].Kind = TY_SET) and (Types[t].SetBytes > 8) then
         begin
-          EnsureLibcExtern(PChar('_SetIn'), PChar('extern func @_SetIn(%s: ptr, %o: i32, %n: i32) -> i32 cc "c"'));
+          EnsureLibcExtern(PChar('_SetIn'), PChar('.proc extern @_SetIn (%s: ptr, %o: i32, %n: i32) : i32, cc "c"'));
           lc := EmitCoerce(lv, TID_I32);
           r := FreshReg(); r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
@@ -9202,7 +9204,7 @@ begin
         lc := EmitCoerce(lv, TID_U64);
         rc := EmitCoerce(rv, TID_U64);
         r := FreshReg(); r2 := FreshReg(); r3 := FreshReg();
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = shr.i64 ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = shr.i64 ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lc.Reg); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = and.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3); SbStr(CurBodyBuf, PChar(' = cmp_ne.i64 ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
         Result.Reg := r3; Result.TyId := TID_BOOL; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -9220,17 +9222,17 @@ begin
             setSlot := EmitAlloca(Int64(Types[t].SetBytes), 8);
             if op = BOP_ADD then
             begin
-              EnsureLibcExtern(PChar('_SetUnion'), PChar('extern func @_SetUnion(%d: ptr, %a: ptr, %b: ptr, %n: i32) -> void cc "c"'));
+              EnsureLibcExtern(PChar('_SetUnion'), PChar('.proc extern @_SetUnion (%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"'));
               SbStr(CurBodyBuf, PChar('    call @_SetUnion('));
             end
             else if op = BOP_MUL then
             begin
-              EnsureLibcExtern(PChar('_SetInter'), PChar('extern func @_SetInter(%d: ptr, %a: ptr, %b: ptr, %n: i32) -> void cc "c"'));
+              EnsureLibcExtern(PChar('_SetInter'), PChar('.proc extern @_SetInter (%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"'));
               SbStr(CurBodyBuf, PChar('    call @_SetInter('));
             end
             else
             begin
-              EnsureLibcExtern(PChar('_SetDiff'), PChar('extern func @_SetDiff(%d: ptr, %a: ptr, %b: ptr, %n: i32) -> void cc "c"'));
+              EnsureLibcExtern(PChar('_SetDiff'), PChar('.proc extern @_SetDiff (%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"'));
               SbStr(CurBodyBuf, PChar('    call @_SetDiff('));
             end;
             SbReg(CurBodyBuf, setSlot); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg);
@@ -9242,7 +9244,7 @@ begin
           r := FreshReg(); r2 := FreshReg();
           if (op = BOP_EQ) or (op = BOP_NE) then
           begin
-            EnsureLibcExtern(PChar('_SetEqual'), PChar('extern func @_SetEqual(%a: ptr, %b: ptr, %n: i32) -> i32 cc "c"'));
+            EnsureLibcExtern(PChar('_SetEqual'), PChar('.proc extern @_SetEqual (%a: ptr, %b: ptr, %n: i32) : i32, cc "c"'));
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
             SbStr(CurBodyBuf, PChar(' = call @_SetEqual(')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rv.Reg);
             SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -9252,7 +9254,7 @@ begin
           end
           else
           begin
-            EnsureLibcExtern(PChar('_SetSubset'), PChar('extern func @_SetSubset(%a: ptr, %b: ptr, %n: i32) -> i32 cc "c"'));
+            EnsureLibcExtern(PChar('_SetSubset'), PChar('.proc extern @_SetSubset (%a: ptr, %b: ptr, %n: i32) : i32, cc "c"'));
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
             SbStr(CurBodyBuf, PChar(' = call @_SetSubset('));
             if op = BOP_GE then begin SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg); end
@@ -9315,7 +9317,7 @@ begin
         t := ResolveType(lv.TyId);
         elTy := ResolveType(Types[t].ElemTy);
         elSz := Types[elTy].Size; if elSz < 1 then elSz := 1;
-        EnsureLibcExtern(PChar('_DynArrayConcat'), PChar('extern func @_DynArrayConcat(%a: ptr, %b: ptr, %sz: i32, %h: ptr) -> ptr cc "c"'));
+        EnsureLibcExtern(PChar('_DynArrayConcat'), PChar('.proc extern @_DynArrayConcat (%a: ptr, %b: ptr, %sz: i32, %h: ptr) : ptr, cc "c"'));
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         SbStr(CurBodyBuf, PChar(' = call @_DynArrayConcat(')); SbReg(CurBodyBuf, lv.Reg);
@@ -9351,7 +9353,7 @@ begin
           r2 := FreshReg(); r := FreshReg();
           if (op = BOP_EQ) or (op = BOP_NE) then
           begin
-            EnsureLibcExtern(PChar('_StringEquals'), PChar('extern func @_StringEquals(%a: ptr, %b: ptr) -> i32 cc "c"'));
+            EnsureLibcExtern(PChar('_StringEquals'), PChar('.proc extern @_StringEquals (%a: ptr, %b: ptr) : i32, cc "c"'));
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
             SbStr(CurBodyBuf, PChar(' = call @_StringEquals(')); SbReg(CurBodyBuf, lv.Reg);
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -9361,7 +9363,7 @@ begin
           end
           else
           begin
-            EnsureLibcExtern(PChar('_StringCompare'), PChar('extern func @_StringCompare(%a: ptr, %b: ptr) -> i32 cc "c"'));
+            EnsureLibcExtern(PChar('_StringCompare'), PChar('.proc extern @_StringCompare (%a: ptr, %b: ptr) : i32, cc "c"'));
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
             SbStr(CurBodyBuf, PChar(' = call @_StringCompare(')); SbReg(CurBodyBuf, lv.Reg);
             SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -9379,7 +9381,7 @@ begin
           Result.Reg := r; Result.TyId := TID_BOOL; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end;
-        EnsureLibcExtern(PChar('strcmp'), PChar('extern func @strcmp(%a: ptr, %b: ptr) -> i32 cc "c"'));
+        EnsureLibcExtern(PChar('strcmp'), PChar('.proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc "c"'));
         r2 := FreshReg(); r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
         SbStr(CurBodyBuf, PChar(' = call @strcmp(')); SbReg(CurBodyBuf, lv.Reg);
@@ -9421,13 +9423,13 @@ begin
           r := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
           SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, r2);
-          SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbNl(CurBodyBuf);
           r2 := r;
         end;
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, lv.Reg);
-        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := lv.TyId; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
@@ -9546,27 +9548,27 @@ begin
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
       SbStr(CurBodyBuf, PChar(' = '));
       case op of
-        BOP_ADD: begin SbStr(CurBodyBuf, PChar('add.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [wrap]')); end;
-        BOP_SUB: begin SbStr(CurBodyBuf, PChar('sub.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [wrap]')); end;
-        BOP_MUL: begin SbStr(CurBodyBuf, PChar('mul.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [wrap]')); end;
+        BOP_ADD: begin SbStr(CurBodyBuf, PChar('add.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
+        BOP_SUB: begin SbStr(CurBodyBuf, PChar('sub.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
+        BOP_MUL: begin SbStr(CurBodyBuf, PChar('mul.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
         BOP_DIV:
         begin
           if IsSignedType(ct) then SbStr(CurBodyBuf, PChar('div_s.')) else SbStr(CurBodyBuf, PChar('div_u.'));
-          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [trap]'));
+          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg);
         end;
         BOP_MOD:
         begin
           if IsSignedType(ct) then SbStr(CurBodyBuf, PChar('rem_s.')) else SbStr(CurBodyBuf, PChar('rem_u.'));
-          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [trap]'));
+          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg);
         end;
         BOP_AND: begin SbStr(CurBodyBuf, PChar('and.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
         BOP_OR:  begin SbStr(CurBodyBuf, PChar('or.'));  SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
         BOP_XOR: begin SbStr(CurBodyBuf, PChar('xor.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
-        BOP_SHL: begin SbStr(CurBodyBuf, PChar('shl.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); end;
+        BOP_SHL: begin SbStr(CurBodyBuf, PChar('shl.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
         BOP_SHR:
         begin
           if IsSignedType(ct) then SbStr(CurBodyBuf, PChar('sar.')) else SbStr(CurBodyBuf, PChar('shr.'));
-          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbStr(CurBodyBuf, PChar(' [mask]'));
+          SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg);
         end;
       else
         begin SbStr(CurBodyBuf, PChar('add.')); SbStr(CurBodyBuf, pt); SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); end;
@@ -9835,7 +9837,7 @@ begin
       { Jumbo set literal assignment: bs1 := [1, 70, 200] }
       if (Types[t].Kind = TY_SET) and (Types[t].SetBytes > 8) and (Exprs[Stmts[sId].E2].Kind = EK_BRACKET_LIT) then
       begin
-        EnsureLibcExtern(PChar('_SetInclude'), PChar('extern func @_SetInclude(%s: ptr, %o: i32, %n: i32) -> void cc "c"'));
+        EnsureLibcExtern(PChar('_SetInclude'), PChar('.proc extern @_SetInclude (%s: ptr, %o: i32, %n: i32) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    memset ')); SbReg(CurBodyBuf, lv.Reg);
         SbStr(CurBodyBuf, PChar(', 0, ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes));
         SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
@@ -9849,19 +9851,19 @@ begin
             curSlot := EmitAlloca(4, 4);
             EmitStore(curSlot, TID_I32, loV, 4);
             condB := FreshBlk(); bodyB := FreshBlk(); exitB := FreshBlk();
-            SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
             EmitLabel(condB);
             curV := EmitLoad(curSlot, TID_I32, 4);
             cmpReg := FreshReg();
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(' = cmp_le_s.i32 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, hiV.Reg); SbNl(CurBodyBuf);
-            SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
             EmitLabel(bodyB);
             SbStr(CurBodyBuf, PChar('    call @_SetInclude(')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
             stepReg := FreshReg();
-            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i32 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i32 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
             rv.Reg := stepReg; rv.TyId := TID_I32; rv.IsAddr := 0; rv.AlignOvr := 0;
             EmitStore(curSlot, TID_I32, rv, 4);
-            SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
             EmitLabel(exitB);
           end
           else
@@ -9899,14 +9901,14 @@ begin
       if Stmts[sId].S2 >= 0 then hasElse := 1;
 
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cond.Reg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(thenB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(thenB));
       if hasElse = 1 then
       begin
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(elseB));
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(elseB));
       end
       else
       begin
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(endB));
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(endB));
       end;
       SbNl(CurBodyBuf);
 
@@ -9915,7 +9917,7 @@ begin
       thenTerm := BlockTerm;
       if thenTerm = 0 then
       begin
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
       end;
 
       elseTerm := 0;
@@ -9926,7 +9928,7 @@ begin
         elseTerm := BlockTerm;
         if elseTerm = 0 then
         begin
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
         end;
       end;
 
@@ -9941,13 +9943,13 @@ begin
       condB := FreshBlk();
       bodyB := FreshBlk();
       exitB := FreshBlk();
-      SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
 
       EmitLabel(condB);
       cond := EmitCoerce(EmitExpr(Stmts[sId].E1), TID_BOOL);
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cond.Reg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB));
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
 
       if LoopDepth < MAX_LOOPS then
       begin
@@ -9959,7 +9961,7 @@ begin
       EmitStmt(Stmts[sId].S1);
       if BlockTerm = 0 then
       begin
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
       end;
       if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
 
@@ -9971,7 +9973,7 @@ begin
       bodyB := FreshBlk();
       condB := FreshBlk();
       exitB := FreshBlk();
-      SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(bodyB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(bodyB)); SbNl(CurBodyBuf);
 
       if LoopDepth < MAX_LOOPS then
       begin
@@ -9983,15 +9985,15 @@ begin
       EmitStmt(Stmts[sId].S1);
       if BlockTerm = 0 then
       begin
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
       end;
       if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
 
       EmitLabel(condB);
       cond := EmitCoerce(EmitExpr(Stmts[sId].E1), TID_BOOL);
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cond.Reg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB));
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbNl(CurBodyBuf);
 
       EmitLabel(exitB);
     end;
@@ -10011,7 +10013,7 @@ begin
       condB := FreshBlk();
       bodyB := FreshBlk();
       exitB := FreshBlk();
-      SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
 
       EmitLabel(condB);
       curV := EmitLoad(curSlot, TID_I64, 8);
@@ -10022,8 +10024,8 @@ begin
       else SbStr(CurBodyBuf, PChar(' = cmp_le_s.i64 '));
       SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, hiLoadV.Reg); SbNl(CurBodyBuf);
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB));
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
 
       if LoopDepth < MAX_LOOPS then
       begin
@@ -10043,14 +10045,14 @@ begin
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg);
       if isDown = 1 then SbStr(CurBodyBuf, PChar(' = sub.i64 '))
       else SbStr(CurBodyBuf, PChar(' = add.i64 '));
-      SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+      SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
       rv.Reg := stepReg; rv.TyId := TID_I64; rv.IsAddr := 0; rv.AlignOvr := 0;
       EmitStore(curSlot, TID_I64, rv, 8);
 
       EmitStmt(Stmts[sId].S1);
       if BlockTerm = 0 then
       begin
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
       end;
       if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
 
@@ -10068,22 +10070,22 @@ begin
         curSlot := EmitAlloca(8, 8);
         SbStr(CurBodyBuf, PChar('    store.i64 0, ')); SbReg(CurBodyBuf, curSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
         condB := FreshBlk(); bodyB := FreshBlk(); skipB := FreshBlk(); exitB := FreshBlk();
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
         EmitLabel(condB);
         curV := EmitLoad(curSlot, TID_I64, 8);
         cmpReg := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(' = cmp_lt_s.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', '));
         if Types[t].SetBytes > 8 then SbInt(CurBodyBuf, Int64(Types[t].SetBytes) * 8) else SbInt(CurBodyBuf, 64);
         SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(skipB)); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(skipB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
         EmitLabel(skipB);
         stepReg := FreshReg();
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
         rv.Reg := stepReg; rv.TyId := TID_I64; rv.IsAddr := 0; rv.AlignOvr := 0;
         EmitStore(curSlot, TID_I64, rv, 8);
         if Types[t].SetBytes > 8 then
         begin
-          EnsureLibcExtern(PChar('_SetIn'), PChar('extern func @_SetIn(%s: ptr, %o: i32, %n: i32) -> i32 cc "c"'));
+          EnsureLibcExtern(PChar('_SetIn'), PChar('.proc extern @_SetIn (%s: ptr, %o: i32, %n: i32) : i32, cc "c"'));
           pv := EmitCoerce(curV, TID_I32);
           r := FreshReg(); bitReg := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_SetIn(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, pv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -10092,17 +10094,17 @@ begin
         else
         begin
           r := FreshReg(); r2 := FreshReg(); bitReg := FreshReg();
-          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = shr.i64 ')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(' [mask]')); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = shr.i64 ')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, curV.Reg); SbNl(CurBodyBuf);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = and.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, bitReg); SbStr(CurBodyBuf, PChar(' = cmp_ne.i64 ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
         end;
-        SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, bitReg); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, bitReg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
         if LoopDepth < MAX_LOOPS then begin Loops[LoopDepth].BreakBlk := exitB; Loops[LoopDepth].ContBlk := condB; LoopDepth := LoopDepth + 1; end;
         EmitLabel(bodyB);
         lv := EmitLValue(varExpr);
         EmitStore(lv.Reg, lv.TyId, curV, lv.AlignOvr);
         EmitStmt(Stmts[sId].S1);
-        if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
+        if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
         if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
         EmitLabel(exitB);
         Exit;
@@ -10120,7 +10122,7 @@ begin
       begin
         baseV := EmitExpr(Stmts[sId].E1);
         elTy := ResolveType(Types[t].ElemTy);
-        EnsureLibcExtern(PChar('_DynArrayLength'), PChar('extern func @_DynArrayLength(%p: ptr) -> i64 cc "c"'));
+        EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
         cntReg := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       end
@@ -10130,13 +10132,13 @@ begin
         elTy := TID_U8;
         if UseBlaiseRt = 1 then
         begin
-          EnsureLibcExtern(PChar('_StringLength'), PChar('extern func @_StringLength(%s: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('_StringLength'), PChar('.proc extern @_StringLength (%s: ptr) : i64, cc "c"'));
           cntReg := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @_StringLength(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end
         else
         begin
-          EnsureLibcExtern(PChar('strlen'), PChar('extern func @strlen(%s: ptr) -> i64 cc "c"'));
+          EnsureLibcExtern(PChar('strlen'), PChar('.proc extern @strlen (%s: ptr) : i64, cc "c"'));
           cntReg := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @strlen(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         end;
@@ -10145,31 +10147,31 @@ begin
       curSlot := EmitAlloca(8, 8);
       SbStr(CurBodyBuf, PChar('    store.i64 0, ')); SbReg(CurBodyBuf, curSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
       condB := FreshBlk(); bodyB := FreshBlk(); exitB := FreshBlk();
-      SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
       EmitLabel(condB);
       curV := EmitLoad(curSlot, TID_I64, 8);
       cmpReg := FreshReg();
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(' = cmp_lt_s.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cntReg); SbNl(CurBodyBuf);
-      SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
       if LoopDepth < MAX_LOOPS then begin Loops[LoopDepth].BreakBlk := exitB; Loops[LoopDepth].ContBlk := condB; LoopDepth := LoopDepth + 1; end;
       EmitLabel(bodyB);
       if elSz = 1 then offReg := curV.Reg
       else
       begin
         offReg := FreshReg();
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, offReg); SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, offReg); SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbNl(CurBodyBuf);
       end;
       elPtr := FreshReg();
-      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, elPtr); SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, offReg); SbStr(CurBodyBuf, PChar(' [wrap]')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, elPtr); SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, offReg); SbNl(CurBodyBuf);
       pv := EmitLoad(elPtr, elTy, 0);
       lv := EmitLValue(varExpr);
       EmitStore(lv.Reg, lv.TyId, pv, lv.AlignOvr);
       stepReg := FreshReg();
-      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1 [wrap]')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
       rv.Reg := stepReg; rv.TyId := TID_I64; rv.IsAddr := 0; rv.AlignOvr := 0;
       EmitStore(curSlot, TID_I64, rv, 8);
       EmitStmt(Stmts[sId].S1);
-      if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
+      if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
       if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
       EmitLabel(exitB);
     end;
@@ -10180,9 +10182,9 @@ begin
       if Types[ResolveType(scrut.TyId)].Kind = TY_STR then
       begin
         if UseBlaiseRt = 1 then
-          EnsureLibcExtern(PChar('_StringEquals'), PChar('extern func @_StringEquals(%a: ptr, %b: ptr) -> i32 cc "c"'))
+          EnsureLibcExtern(PChar('_StringEquals'), PChar('.proc extern @_StringEquals (%a: ptr, %b: ptr) : i32, cc "c"'))
         else
-          EnsureLibcExtern(PChar('strcmp'), PChar('extern func @strcmp(%a: ptr, %b: ptr) -> i32 cc "c"'));
+          EnsureLibcExtern(PChar('strcmp'), PChar('.proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc "c"'));
         endB := FreshBlk();
         arm := Stmts[sId].S1;
         while arm >= 0 do
@@ -10212,8 +10214,8 @@ begin
               SbStr(CurBodyBuf, PChar(' = cmp_eq.i32 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
             end;
             SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, r2);
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB));
-            SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(chkNext)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB));
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(chkNext)); SbNl(CurBodyBuf);
             if CasePats[pat].Next >= 0 then EmitLabel(chkNext);
             pat := CasePats[pat].Next;
           end;
@@ -10221,7 +10223,7 @@ begin
           EmitStmt(CaseArms[arm].BodyStmt);
           if BlockTerm = 0 then
           begin
-            SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+            SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
           end;
           EmitLabel(nextB);
           arm := CaseArms[arm].Next;
@@ -10229,7 +10231,7 @@ begin
         if Stmts[sId].S2 >= 0 then EmitStmt(Stmts[sId].S2);
         if BlockTerm = 0 then
         begin
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
         end;
         EmitLabel(endB);
         Exit;
@@ -10249,9 +10251,8 @@ begin
       end;
 
       SbStr(CurBodyBuf, PChar('    switch.i64 ')); SbReg(CurBodyBuf, rv.Reg);
-      SbStr(CurBodyBuf, PChar(', default .L')); SbInt(CurBodyBuf, Int64(defB));
-      SbStr(CurBodyBuf, PChar(' [')); SbNl(CurBodyBuf);
-      firstEntry := True;
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(defB));
+      SbNl(CurBodyBuf);
       i := 0;
       arm := Stmts[sId].S1;
       while (arm >= 0) and (i < nArms) do
@@ -10259,32 +10260,28 @@ begin
         pat := CaseArms[arm].FirstPat;
         while pat >= 0 do
         begin
-          if not firstEntry then
-          begin
-            SbChar(CurBodyBuf, 44); SbNl(CurBodyBuf);
-          end;
           if CasePats[pat].HiExpr < 0 then
           begin
             cv := EvalConstInt(CasePats[pat].LoExpr);
-            SbStr(CurBodyBuf, PChar('        ')); SbInt(CurBodyBuf, cv);
-            SbStr(CurBodyBuf, PChar(' -> .L')); SbInt(CurBodyBuf, Int64(armBlks[i]));
+            SbStr(CurBodyBuf, PChar('        .case ')); SbInt(CurBodyBuf, cv);
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(armBlks[i]));
+            SbNl(CurBodyBuf);
           end
           else
           begin
             loC := EvalConstInt(CasePats[pat].LoExpr);
             hiC := EvalConstInt(CasePats[pat].HiExpr);
-            SbStr(CurBodyBuf, PChar('        ')); SbInt(CurBodyBuf, loC);
-            SbStr(CurBodyBuf, PChar('..')); SbInt(CurBodyBuf, hiC);
-            SbStr(CurBodyBuf, PChar(' -> .L')); SbInt(CurBodyBuf, Int64(armBlks[i]));
+            SbStr(CurBodyBuf, PChar('        .range_s ')); SbInt(CurBodyBuf, loC);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, hiC);
+            SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(armBlks[i]));
+            SbNl(CurBodyBuf);
           end;
-          firstEntry := False;
           pat := CasePats[pat].Next;
         end;
         i := i + 1;
         arm := CaseArms[arm].Next;
       end;
-      SbNl(CurBodyBuf);
-      SbStr(CurBodyBuf, PChar('    ]')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    .endswitch')); SbNl(CurBodyBuf);
 
       i := 0;
       arm := Stmts[sId].S1;
@@ -10294,7 +10291,7 @@ begin
         EmitStmt(CaseArms[arm].BodyStmt);
         if BlockTerm = 0 then
         begin
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
         end;
         i := i + 1;
         arm := CaseArms[arm].Next;
@@ -10304,7 +10301,7 @@ begin
       if Stmts[sId].S2 >= 0 then EmitStmt(Stmts[sId].S2);
       if BlockTerm = 0 then
       begin
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
       end;
       EmitLabel(endB);
     end;
@@ -10312,7 +10309,7 @@ begin
     SK_BREAK:
     begin
       if LoopDepth = 0 then FatalLine(Stmts[sId].Line, PChar('break outside loop'));
-      SbStr(CurBodyBuf, PChar('    jmp .L'));
+      SbStr(CurBodyBuf, PChar('    jmp L'));
       SbInt(CurBodyBuf, Int64(Loops[LoopDepth - 1].BreakBlk));
       SbNl(CurBodyBuf);
       BlockTerm := 1;
@@ -10321,7 +10318,7 @@ begin
     SK_CONTINUE:
     begin
       if LoopDepth = 0 then FatalLine(Stmts[sId].Line, PChar('continue outside loop'));
-      SbStr(CurBodyBuf, PChar('    jmp .L'));
+      SbStr(CurBodyBuf, PChar('    jmp L'));
       SbInt(CurBodyBuf, Int64(Loops[LoopDepth - 1].ContBlk));
       SbNl(CurBodyBuf);
       BlockTerm := 1;
@@ -10329,10 +10326,10 @@ begin
 
     SK_TRY_FIN:
     begin
-      EnsureLibcExtern(PChar('_PushExcFrame'), PChar('extern func @_PushExcFrame(%f: ptr) -> void cc "c"'));
-      EnsureLibcExtern(PChar('_PopExcFrame'), PChar('extern func @_PopExcFrame() -> void cc "c"'));
-      EnsureLibcExtern(PChar('__pir_setjmp'), PChar('extern func @__pir_setjmp(%buf: ptr) -> i32 cc "c" returns_twice'));
-      EnsureLibcExtern(PChar('_Reraise'), PChar('extern func @_Reraise(%o: ptr) -> void cc "c" noreturn'));
+      EnsureLibcExtern(PChar('_PushExcFrame'), PChar('.proc extern @_PushExcFrame (%f: ptr) : void, cc "c"'));
+      EnsureLibcExtern(PChar('_PopExcFrame'), PChar('.proc extern @_PopExcFrame () : void, cc "c"'));
+      EnsureLibcExtern(PChar('__pir_setjmp'), PChar('.proc extern @__pir_setjmp (%buf: ptr) : i32, cc "c", returns_twice'));
+      EnsureLibcExtern(PChar('_Reraise'), PChar('.proc extern @_Reraise (%o: ptr) : void, cc "c", noreturn'));
       curSlot := EmitAlloca(512, 16);
       hiSlot := EmitAlloca(4, 4);
       SbStr(CurBodyBuf, PChar('    store.i32 0, ')); SbReg(CurBodyBuf, hiSlot); SbStr(CurBodyBuf, PChar(', align 4')); SbNl(CurBodyBuf);
@@ -10344,8 +10341,8 @@ begin
       SbStr(CurBodyBuf, PChar(' = cmp_eq.i32 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
       bodyB := FreshBlk(); elseB := FreshBlk(); condB := FreshBlk(); exitB := FreshBlk(); endB := FreshBlk();
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB));
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(elseB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(elseB)); SbNl(CurBodyBuf);
 
       if TryDepth < 32 then begin TryFinStmts[TryDepth] := Stmts[sId].S2; TryDepth := TryDepth + 1; end;
       EmitLabel(bodyB);
@@ -10354,12 +10351,12 @@ begin
       if BlockTerm = 0 then
       begin
         SbStr(CurBodyBuf, PChar('    call @_PopExcFrame()')); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
       end;
 
       EmitLabel(elseB);
       SbStr(CurBodyBuf, PChar('    store.i32 1, ')); SbReg(CurBodyBuf, hiSlot); SbStr(CurBodyBuf, PChar(', align 4')); SbNl(CurBodyBuf);
-      SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
 
       EmitLabel(condB);
       EmitStmt(Stmts[sId].S2);
@@ -10370,8 +10367,8 @@ begin
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
         SbStr(CurBodyBuf, PChar(' = cmp_ne.i32 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, r2);
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(exitB));
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB));
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
 
         EmitLabel(exitB);
         pv := EmitLoad(EmitPtrOffset(curSlot, 384), TID_PTR_VOID, 8);
@@ -10385,11 +10382,11 @@ begin
 
     SK_TRY_EXC:
     begin
-      EnsureLibcExtern(PChar('_PushExcFrame'), PChar('extern func @_PushExcFrame(%f: ptr) -> void cc "c"'));
-      EnsureLibcExtern(PChar('_PopExcFrame'), PChar('extern func @_PopExcFrame() -> void cc "c"'));
-      EnsureLibcExtern(PChar('__pir_setjmp'), PChar('extern func @__pir_setjmp(%buf: ptr) -> i32 cc "c" returns_twice'));
-      EnsureLibcExtern(PChar('_Reraise'), PChar('extern func @_Reraise(%o: ptr) -> void cc "c" noreturn'));
-      EnsureLibcExtern(PChar('_IsInstance'), PChar('extern func @_IsInstance(%o: ptr, %ti: ptr) -> i32 cc "c"'));
+      EnsureLibcExtern(PChar('_PushExcFrame'), PChar('.proc extern @_PushExcFrame (%f: ptr) : void, cc "c"'));
+      EnsureLibcExtern(PChar('_PopExcFrame'), PChar('.proc extern @_PopExcFrame () : void, cc "c"'));
+      EnsureLibcExtern(PChar('__pir_setjmp'), PChar('.proc extern @__pir_setjmp (%buf: ptr) : i32, cc "c", returns_twice'));
+      EnsureLibcExtern(PChar('_Reraise'), PChar('.proc extern @_Reraise (%o: ptr) : void, cc "c", noreturn'));
+      EnsureLibcExtern(PChar('_IsInstance'), PChar('.proc extern @_IsInstance (%o: ptr, %ti: ptr) : i32, cc "c"'));
       curSlot := EmitAlloca(512, 16);
       SbStr(CurBodyBuf, PChar('    call @_PushExcFrame(')); SbReg(CurBodyBuf, curSlot); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
       r := FreshReg(); cmpReg := FreshReg();
@@ -10399,8 +10396,8 @@ begin
       SbStr(CurBodyBuf, PChar(' = cmp_eq.i32 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
       bodyB := FreshBlk(); elseB := FreshBlk(); endB := FreshBlk();
       SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg);
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(bodyB));
-      SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(elseB)); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB));
+      SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(elseB)); SbNl(CurBodyBuf);
 
       if TryDepth < 32 then begin TryFinStmts[TryDepth] := -1; TryDepth := TryDepth + 1; end;
       EmitLabel(bodyB);
@@ -10409,7 +10406,7 @@ begin
       if BlockTerm = 0 then
       begin
         SbStr(CurBodyBuf, PChar('    call @_PopExcFrame()')); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
       end;
 
       EmitLabel(elseB);
@@ -10431,8 +10428,8 @@ begin
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cmpReg);
         SbStr(CurBodyBuf, PChar(' = cmp_ne.i32 ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg);
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(condB));
-        SbStr(CurBodyBuf, PChar(', .L')); SbInt(CurBodyBuf, Int64(nextB)); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(condB));
+        SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(nextB)); SbNl(CurBodyBuf);
 
         EmitLabel(condB);
         i := SymCount;
@@ -10456,7 +10453,7 @@ begin
         SymCount := i;
         if BlockTerm = 0 then
         begin
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
         end;
         EmitLabel(nextB);
         arm := Stmts[arm].Next;
@@ -10467,7 +10464,7 @@ begin
         EmitStmt(Stmts[sId].E1);
         if BlockTerm = 0 then
         begin
-          SbStr(CurBodyBuf, PChar('    jmp .L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(endB)); SbNl(CurBodyBuf);
         end;
       end
       else
@@ -10485,7 +10482,7 @@ begin
     begin
       if Stmts[sId].E1 >= 0 then
       begin
-        EnsureLibcExtern(PChar('_Raise'), PChar('extern func @_Raise(%o: ptr) -> void cc "c" noreturn'));
+        EnsureLibcExtern(PChar('_Raise'), PChar('.proc extern @_Raise (%o: ptr) : void, cc "c", noreturn'));
         rv := EmitExpr(Stmts[sId].E1);
         SbStr(CurBodyBuf, PChar('    call @_Raise(')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    unreachable')); SbNl(CurBodyBuf);
@@ -10493,7 +10490,7 @@ begin
       end
       else
       begin
-        EnsureLibcExtern(PChar('_Reraise'), PChar('extern func @_Reraise(%o: ptr) -> void cc "c" noreturn'));
+        EnsureLibcExtern(PChar('_Reraise'), PChar('.proc extern @_Reraise (%o: ptr) : void, cc "c", noreturn'));
         if CurExcReg >= 0 then
         begin
           SbStr(CurBodyBuf, PChar('    call @_Reraise(')); SbReg(CurBodyBuf, CurExcReg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -10517,7 +10514,7 @@ begin
       end;
       if TryDepth > 0 then
       begin
-        EnsureLibcExtern(PChar('_PopExcFrame'), PChar('extern func @_PopExcFrame() -> void cc "c"'));
+        EnsureLibcExtern(PChar('_PopExcFrame'), PChar('.proc extern @_PopExcFrame () : void, cc "c"'));
         i := TryDepth;
         TryDepth := 0;
         for vIdx := i - 1 downto 0 do
@@ -10602,9 +10599,9 @@ begin
     if HasExtern(lname) then Continue;
     MarkExtern(lname);
 
-    SbStr(ExternsBuf, PChar('extern func @'));
+    SbStr(ExternsBuf, PChar('.proc extern @'));
     SbStr(ExternsBuf, lname);
-    SbChar(ExternsBuf, 40); { '(' }
+    SbStr(ExternsBuf, PChar(' ('));
     pidx := 0;
     p := Funcs[i].FirstParam;
     while p >= 0 do
@@ -10643,9 +10640,9 @@ begin
     end;
     if StrEq(lname, PChar('memset')) or StrEq(lname, PChar('memcpy')) or StrEq(lname, PChar('memmove')) then
       retTy := TID_PTR_VOID;
-    SbStr(ExternsBuf, PChar(') -> '));
+    SbStr(ExternsBuf, PChar(') : '));
     SbStr(ExternsBuf, PirTypeName(retTy));
-    SbStr(ExternsBuf, PChar(' cc "c"'));
+    SbStr(ExternsBuf, PChar(', cc "c"'));
     SbNl(ExternsBuf);
   end;
 end;
@@ -10673,65 +10670,88 @@ begin
           it := Exprs[it].Next;
         end;
       end;
+      SbStr(DataBuf, PChar('.rodata '));
       SbGlobalSym(DataBuf, i);
-      SbStr(DataBuf, PChar(' = data align '));
+      SbStr(DataBuf, PChar(', align '));
       SbInt(DataBuf, al);
-      SbStr(DataBuf, PChar(' { '));
-      firstIt := 1;
+      SbNl(DataBuf);
       it := Exprs[Globals[i].InitExpr].B;
       while it >= 0 do
       begin
-        if firstIt = 0 then SbStr(DataBuf, PChar(', '));
-        firstIt := 0;
         if Types[elTy].Kind = TY_STR then
         begin
           if Exprs[it].Kind = EK_STR then
           begin
             symId := InternStrLitN(Exprs[it].TextOff, Exprs[it].IVal);
-            SbStr(DataBuf, PChar('ptr @__str_')); SbInt(DataBuf, Int64(symId));
+            SbStr(DataBuf, PChar('    .ptr @__str_')); SbInt(DataBuf, Int64(symId));
             if UseBlaiseRt = 1 then SbStr(DataBuf, PChar(' + 24'));
+            SbNl(DataBuf);
           end
           else
-            SbStr(DataBuf, PChar('null'));
+          begin
+            SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+          end;
         end
         else
         begin
           v64 := EvalConstInt(it);
-          SbStr(DataBuf, PirTypeName(elTy)); SbChar(DataBuf, 32); SbInt(DataBuf, v64);
+          SbStr(DataBuf, PChar('    .'));
+          SbStr(DataBuf, PirTypeName(elTy));
+          SbChar(DataBuf, 32);
+          SbInt(DataBuf, v64);
+          SbNl(DataBuf);
         end;
         it := Exprs[it].Next;
       end;
-      SbStr(DataBuf, PChar(' }')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
       Continue;
     end;
+    SbStr(DataBuf, PChar('.data '));
     SbGlobalSym(DataBuf, i);
-    SbStr(DataBuf, PChar(' = global '));
     if IsAggType(t) then
     begin
       sz := Types[t].Size;
       if sz < 1 then sz := 1;
-      SbChar(DataBuf, 91); { '[' }
-      SbInt(DataBuf, sz);
-      SbStr(DataBuf, PChar(' x i8] = zeroinit, align '));
+      SbStr(DataBuf, PChar(', align '));
       SbInt(DataBuf, al);
+      SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .zero '));
+      SbInt(DataBuf, sz);
+      SbNl(DataBuf);
     end
     else if IsPtrLike(t) then
     begin
-      SbStr(DataBuf, PChar('ptr = null, align '));
+      SbStr(DataBuf, PChar(', ptr, align '));
       SbInt(DataBuf, al);
+      SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .ptr null'));
+      SbNl(DataBuf);
     end
     else if IsFloatType(t) then
     begin
+      SbStr(DataBuf, PChar(', '));
       SbStr(DataBuf, PirTypeName(t));
-      SbStr(DataBuf, PChar(' = 0.0, align '));
+      SbStr(DataBuf, PChar(', align '));
       SbInt(DataBuf, al);
+      SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .'));
+      SbStr(DataBuf, PirTypeName(t));
+      SbStr(DataBuf, PChar(' 0.0'));
+      SbNl(DataBuf);
     end
     else
     begin
+      SbStr(DataBuf, PChar(', '));
       SbStr(DataBuf, PirTypeName(t));
-      SbStr(DataBuf, PChar(' = 0, align '));
+      SbStr(DataBuf, PChar(', align '));
       SbInt(DataBuf, al);
+      SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .'));
+      SbStr(DataBuf, PirTypeName(t));
+      SbStr(DataBuf, PChar(' 0'));
+      SbNl(DataBuf);
     end;
+    SbStr(DataBuf, PChar('.enddata'));
     SbNl(DataBuf);
   end;
 end;
@@ -10777,9 +10797,9 @@ begin
 
   LocalSymBase := SymCount;
 
-  SbStr(FuncsBuf, PChar('func @'));
+  SbStr(FuncsBuf, PChar('.proc @'));
   SbStr(FuncsBuf, PoolAt(Funcs[fIdx].EmitNameOff));
-  SbChar(FuncsBuf, 40); { '(' }
+  SbStr(FuncsBuf, PChar(' ('));
   pidx := 0;
   if CurRetIsAgg = 1 then
   begin
@@ -10840,15 +10860,15 @@ begin
     p := Params[p].Next;
   end;
 
-  SbStr(FuncsBuf, PChar(') -> '));
+  SbStr(FuncsBuf, PChar(') : '));
   if CurRetIsAgg = 1 then SbStr(FuncsBuf, PChar('void'))
   else SbStr(FuncsBuf, PirTypeName(retTy));
   if UseBlaiseRt = 1 then
-    SbStr(FuncsBuf, PChar(' cc "c" {'))
+    SbStr(FuncsBuf, PChar(', cc "c"'))
   else
-    SbStr(FuncsBuf, PChar(' cc "internal" {'));
+    SbStr(FuncsBuf, PChar(', cc "internal"'));
   SbNl(FuncsBuf);
-  SbStr(FuncsBuf, PChar('.entry:')); SbNl(FuncsBuf);
+  SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
 
   { Implicit Result local for non-void functions }
   if Types[retTy].Kind <> TY_VOID then
@@ -10917,7 +10937,7 @@ begin
 
   SbStrN(FuncsBuf, CurAllocaBuf.Data, CurAllocaBuf.Len);
   SbStrN(FuncsBuf, CurBodyBuf.Data, CurBodyBuf.Len);
-  SbChar(FuncsBuf, 125); { rbrace }
+  SbStr(FuncsBuf, PChar('.endproc'));
   SbNl(FuncsBuf);
   SbNl(FuncsBuf);
 
@@ -10966,19 +10986,23 @@ begin
 
   if UseBlaiseRt = 1 then
   begin
-    EnsureLibcExtern(PChar('_SetArgs'), PChar('extern func @_SetArgs(%argc: i32, %argv: ptr) -> void cc "c"'));
-    EnsureLibcExtern(PChar('_BlaiseInit'), PChar('extern func @_BlaiseInit() -> void cc "c"'));
-    SbStr(FuncsBuf, PChar('export func @main(%__argc: i32, %__argv: ptr) -> i32 cc "c" {')); SbNl(FuncsBuf);
-    SbStr(FuncsBuf, PChar('.entry:')); SbNl(FuncsBuf);
+    EnsureLibcExtern(PChar('_SetArgs'), PChar('.proc extern @_SetArgs (%argc: i32, %argv: ptr) : void, cc "c"'));
+    EnsureLibcExtern(PChar('_BlaiseInit'), PChar('.proc extern @_BlaiseInit () : void, cc "c"'));
+    SbStr(FuncsBuf, PChar('.proc export @main (%__argc: i32, %__argv: ptr) : i32, cc "c"')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
     SbStr(FuncsBuf, PChar('    call @_SetArgs(%__argc, %__argv)')); SbNl(FuncsBuf);
     SbStr(FuncsBuf, PChar('    call @_BlaiseInit()')); SbNl(FuncsBuf);
   end
   else if UsesCliArgs = 1 then
   begin
-    SbStr(DataBuf, PChar('@__boot_argc = global i32 = 0, align 4')); SbNl(DataBuf);
-    SbStr(DataBuf, PChar('@__boot_argv = global ptr = null, align 8')); SbNl(DataBuf);
-    SbStr(FuncsBuf, PChar('export func @main(%__argc: i32, %__argv: ptr) -> i32 cc "c" {')); SbNl(FuncsBuf);
-    SbStr(FuncsBuf, PChar('.entry:')); SbNl(FuncsBuf);
+    SbStr(DataBuf, PChar('.data @__boot_argc, i32, align 4')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .i32 0')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.data @__boot_argv, ptr, align 8')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
+    SbStr(FuncsBuf, PChar('.proc export @main (%__argc: i32, %__argv: ptr) : i32, cc "c"')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
     acp := FreshReg(); avp := FreshReg();
     SbStr(FuncsBuf, PChar('    ')); SbReg(FuncsBuf, acp); SbStr(FuncsBuf, PChar(' = addr @__boot_argc')); SbNl(FuncsBuf);
     SbStr(FuncsBuf, PChar('    store.i32 %__argc, ')); SbReg(FuncsBuf, acp); SbStr(FuncsBuf, PChar(', align 4')); SbNl(FuncsBuf);
@@ -10987,13 +11011,13 @@ begin
   end
   else
   begin
-    SbStr(FuncsBuf, PChar('export func @main() -> i32 cc "c" {')); SbNl(FuncsBuf);
-    SbStr(FuncsBuf, PChar('.entry:')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('.proc export @main () : i32, cc "c"')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
   end;
 
   SbStrN(FuncsBuf, CurAllocaBuf.Data, CurAllocaBuf.Len);
   SbStrN(FuncsBuf, CurBodyBuf.Data, CurBodyBuf.Len);
-  SbChar(FuncsBuf, 125); { rbrace }
+  SbStr(FuncsBuf, PChar('.endproc'));
   SbNl(FuncsBuf);
 
   SymCount := LocalSymBase;
@@ -11007,10 +11031,10 @@ var
   cnameOff: Int32;
 begin
   if UseBlaiseRt = 0 then Exit;
-  EnsureLibcExtern(PChar('TObject_Destroy'), PChar('extern func @TObject_Destroy(%self: ptr) -> void cc "c"'));
-  EnsureLibcExtern(PChar('TObject_ToString'), PChar('extern func @TObject_ToString(%self: ptr) -> ptr cc "c"'));
-  EnsureLibcExtern(PChar('TObject_AfterConstruction'), PChar('extern func @TObject_AfterConstruction(%self: ptr) -> void cc "c"'));
-  EnsureLibcExtern(PChar('_AbstractMethodError'), PChar('extern func @_AbstractMethodError() -> void cc "c"'));
+  EnsureLibcExtern(PChar('TObject_Destroy'), PChar('.proc extern @TObject_Destroy (%self: ptr) : void, cc "c"'));
+  EnsureLibcExtern(PChar('TObject_ToString'), PChar('.proc extern @TObject_ToString (%self: ptr) : ptr, cc "c"'));
+  EnsureLibcExtern(PChar('TObject_AfterConstruction'), PChar('.proc extern @TObject_AfterConstruction (%self: ptr) : void, cc "c"'));
+  EnsureLibcExtern(PChar('_AbstractMethodError'), PChar('.proc extern @_AbstractMethodError () : void, cc "c"'));
 
   { Emit Interface TypeInfo structs }
   for i := 15 to TypeCount - 1 do
@@ -11019,9 +11043,11 @@ begin
     cnameOff := Types[i].RawNameOff;
     if cnameOff < 0 then cnameOff := Types[i].NameOff;
     cnameSym := InternStrLitN(cnameOff, -1);
-    SbStr(DataBuf, PChar('@typeinfo_')); SbInt(DataBuf, Int64(i));
-    SbStr(DataBuf, PChar(' = data align 8 { null, null, ptr @__str_'));
-    SbInt(DataBuf, Int64(cnameSym)); SbStr(DataBuf, PChar(' + 24 }')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.rodata @typeinfo_')); SbInt(DataBuf, Int64(i));
+    SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .ptr null, null, @__str_'));
+    SbInt(DataBuf, Int64(cnameSym)); SbStr(DataBuf, PChar(' + 24')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
   end;
 
   { Emit Class Itabs, ImplLists, VTables, and TypeInfo structs }
@@ -11039,9 +11065,9 @@ begin
       while imp >= 0 do
       begin
         it := ResolveType(IntfImpls[imp].IntfTy);
-        SbStr(DataBuf, PChar('@itab_')); SbInt(DataBuf, Int64(i));
+        SbStr(DataBuf, PChar('.rodata @itab_')); SbInt(DataBuf, Int64(i));
         SbChar(DataBuf, 95); SbInt(DataBuf, Int64(it));
-        SbStr(DataBuf, PChar(' = data align 8 { '));
+        SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
         { Collect interface chain from root interface down to it }
         d := 0; t := it;
         while (t >= 0) and (d < 32) do
@@ -11056,36 +11082,40 @@ begin
           vm := Types[chain[c]].FirstVM;
           while vm >= 0 do
           begin
-            if firstIt = 0 then SbStr(DataBuf, PChar(', '));
             firstIt := 0;
             fnIdx := FindClassMethodInChain(i, VMethods[vm].NameOff, -1);
             if (fnIdx >= 0) and (Funcs[fnIdx].BodyStmt >= 0) then
             begin
-              SbStr(DataBuf, PChar('ptr @')); SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+              SbStr(DataBuf, PChar('    .ptr @')); SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff)); SbNl(DataBuf);
             end
             else
-              SbStr(DataBuf, PChar('ptr @_AbstractMethodError'));
+            begin
+              SbStr(DataBuf, PChar('    .ptr @_AbstractMethodError')); SbNl(DataBuf);
+            end;
             vm := VMethods[vm].Next;
           end;
         end;
-        if firstIt = 1 then SbStr(DataBuf, PChar('null'));
-        SbStr(DataBuf, PChar(' }')); SbNl(DataBuf);
+        if firstIt = 1 then
+        begin
+          SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+        end;
+        SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
         imp := IntfImpls[imp].Next;
       end;
 
-      SbStr(DataBuf, PChar('@impllist_')); SbInt(DataBuf, Int64(i));
-      SbStr(DataBuf, PChar(' = data align 8 { '));
+      SbStr(DataBuf, PChar('.rodata @impllist_')); SbInt(DataBuf, Int64(i));
+      SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
       imp := Types[i].FirstImpl;
       while imp >= 0 do
       begin
         it := ResolveType(IntfImpls[imp].IntfTy);
-        SbStr(DataBuf, PChar('ptr @typeinfo_')); SbInt(DataBuf, Int64(it));
-        SbStr(DataBuf, PChar(', ptr @itab_')); SbInt(DataBuf, Int64(i));
-        SbChar(DataBuf, 95); SbInt(DataBuf, Int64(it));
-        SbStr(DataBuf, PChar(', '));
+        SbStr(DataBuf, PChar('    .ptr @typeinfo_')); SbInt(DataBuf, Int64(it));
+        SbStr(DataBuf, PChar(', @itab_')); SbInt(DataBuf, Int64(i));
+        SbChar(DataBuf, 95); SbInt(DataBuf, Int64(it)); SbNl(DataBuf);
         imp := IntfImpls[imp].Next;
       end;
-      SbStr(DataBuf, PChar('null, null }')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .ptr null, null')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
     end;
 
     { Build vtable slots by walking inheritance chain from TObject down to i }
@@ -11113,46 +11143,57 @@ begin
       end;
     end;
 
-    SbStr(DataBuf, PChar('@vtable_')); SbInt(DataBuf, Int64(i));
-    SbStr(DataBuf, PChar(' = data align 8 { ptr @typeinfo_')); SbInt(DataBuf, Int64(i));
+    SbStr(DataBuf, PChar('.rodata @vtable_')); SbInt(DataBuf, Int64(i));
+    SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .ptr @typeinfo_')); SbInt(DataBuf, Int64(i)); SbNl(DataBuf);
     for s := 1 to nSlots - 1 do
     begin
-      SbStr(DataBuf, PChar(', ptr @'));
+      SbStr(DataBuf, PChar('    .ptr @'));
       if slots[s] >= 0 then
         SbStr(DataBuf, PoolAt(Funcs[slots[s]].EmitNameOff))
       else if s = 1 then SbStr(DataBuf, PChar('TObject_Destroy'))
       else if s = 2 then SbStr(DataBuf, PChar('TObject_ToString'))
       else if s = 3 then SbStr(DataBuf, PChar('TObject_AfterConstruction'))
       else SbStr(DataBuf, PChar('_AbstractMethodError'));
+      SbNl(DataBuf);
     end;
-    SbStr(DataBuf, PChar(' }')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
 
     { TypeInfo: [0] ParentTI, [8] ImplList, [16] ClassNameStr, [24] PubMethods,
                 [32] TotalSize, [40] FieldCleanup, [48] VTable, [56] ClassAttrs, [64] MethodAttrs }
-    SbStr(DataBuf, PChar('@typeinfo_')); SbInt(DataBuf, Int64(i));
-    SbStr(DataBuf, PChar(' = data align 8 { '));
+    SbStr(DataBuf, PChar('.rodata @typeinfo_')); SbInt(DataBuf, Int64(i));
+    SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
     if (Types[i].ParentTy >= 0) and (Types[i].ParentTy <> i) then
     begin
-      SbStr(DataBuf, PChar('ptr @typeinfo_')); SbInt(DataBuf, Int64(Types[i].ParentTy));
+      SbStr(DataBuf, PChar('    .ptr @typeinfo_')); SbInt(DataBuf, Int64(Types[i].ParentTy)); SbNl(DataBuf);
     end
     else
-      SbStr(DataBuf, PChar('null'));
+    begin
+      SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+    end;
     if Types[i].FirstImpl >= 0 then
     begin
-      SbStr(DataBuf, PChar(', ptr @impllist_')); SbInt(DataBuf, Int64(i));
+      SbStr(DataBuf, PChar('    .ptr @impllist_')); SbInt(DataBuf, Int64(i)); SbNl(DataBuf);
     end
     else
-      SbStr(DataBuf, PChar(', null'));
-    SbStr(DataBuf, PChar(', ptr @__str_')); SbInt(DataBuf, Int64(cnameSym));
-    SbStr(DataBuf, PChar(' + 24, null, i64 ')); SbInt(DataBuf, Types[i].InstSize);
+    begin
+      SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+    end;
+    SbStr(DataBuf, PChar('    .ptr @__str_')); SbInt(DataBuf, Int64(cnameSym));
+    SbStr(DataBuf, PChar(' + 24')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, Types[i].InstSize); SbNl(DataBuf);
     if slots[1] >= 0 then
     begin
-      SbStr(DataBuf, PChar(', ptr @')); SbStr(DataBuf, PoolAt(Funcs[slots[1]].EmitNameOff));
+      SbStr(DataBuf, PChar('    .ptr @')); SbStr(DataBuf, PoolAt(Funcs[slots[1]].EmitNameOff)); SbNl(DataBuf);
     end
     else
-      SbStr(DataBuf, PChar(', null'));
-    SbStr(DataBuf, PChar(', ptr @vtable_')); SbInt(DataBuf, Int64(i));
-    SbStr(DataBuf, PChar(', null, null }')); SbNl(DataBuf);
+    begin
+      SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+    end;
+    SbStr(DataBuf, PChar('    .ptr @vtable_')); SbInt(DataBuf, Int64(i)); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('    .ptr null, null')); SbNl(DataBuf);
+    SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
   end;
 end;
 
@@ -11176,8 +11217,8 @@ begin
     EmitFunc(i);
   EmitMainFunc();
 
-  SbStr(hdr, PChar('// Generated by blaise_s0 -> PIR v1.0.0 HIR')); SbNl(hdr);
-  SbStr(hdr, PChar('target "'));
+  SbStr(hdr, PChar('; Generated by blaise_s0 (PIR v1.0.0 HIR)')); SbNl(hdr);
+  SbStr(hdr, PChar('.target "'));
   SbStr(hdr, TargetTriple);
   SbChar(hdr, 34); SbNl(hdr); SbNl(hdr);
 

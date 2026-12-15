@@ -10,13 +10,16 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
       curFrameSz : INTEGER;
 
   PROCEDURE SetTarget(triple: ARRAY OF CHAR);
+  PROCEDURE SetDebugInfo(on: BOOLEAN);
+  PROCEDURE SetSourceFile(path: ARRAY OF CHAR);
+  PROCEDURE DebugEnabled(): BOOLEAN;
 
   PROCEDURE InitM2LM;
   PROCEDURE NewReg(): LONGINT;
   PROCEDURE NewLabel(): INTEGER;
   PROCEDURE AllocFrame(sz, align: INTEGER): INTEGER;
 
-  (* String / char constant pool -> PIR data globals @.str_N *)
+  (* String / char constant pool -> PIR .rodata globals @__str_N *)
   PROCEDURE AllocString(s: INTEGER; VAR strId, length: INTEGER);
   PROCEDURE AllocChar(ch: CHAR; VAR strId: INTEGER);
 
@@ -39,6 +42,11 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
   PROCEDURE RecordLocalInit(idx: INTEGER);
   PROCEDURE GetLocalInitCount(): INTEGER;
   PROCEDURE GetLocalInit(i: INTEGER): INTEGER;
+
+  (* Debug info emission (-g) *)
+  PROCEDURE EmitLoc(line, col: INTEGER);
+  PROCEDURE EmitDbgVar(nameIdx: INTEGER; typ: StrPtr;
+                       argNo: INTEGER; slotReg: LONGINT);
 
   (* Low-level PIR emission to current function (entryBuf or funcBuf) *)
   PROCEDURE ECh(ch: CHAR);

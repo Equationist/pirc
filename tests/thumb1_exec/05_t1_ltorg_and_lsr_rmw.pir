@@ -1,14 +1,10 @@
-target "thumbv6m-none-eabi"
+.target "thumbv6m-none-eabi"
 
-// Regression test for:
-//   - B1: Thumb-1 fallthrough into raw .ltorg literal pool at inverted cond-branch backedge
-//   - B2: Counted-loop LSR miscompiling multi-use pointer IV (load + modify + store)
-
-func @ltorg_fallthrough_loop(%x: i32, %n: i32) -> i32 noinline nounwind {
-.entry:
+.proc @ltorg_fallthrough_loop (%x: i32, %n: i32) : i32, nounwind, noinline
+entry:
     %z = const.i32 0
-    jmp .loop(%z, %x)
-.loop(%i: i32, %acc: i32):
+    jmp loop(%z, %x)
+loop (%i: i32, %acc: i32):
     %k0 = const.i32 -570368512
     %a0 = xor.i32 %x, %k0
     %a1 = add.i32 %a0, 2
@@ -215,16 +211,16 @@ func @ltorg_fallthrough_loop(%x: i32, %n: i32) -> i32 noinline nounwind {
     %a202 = add.i32 %a201, 7
     %ni = add.i32 %i, 1
     %done = cmp_ge_s.i32 %ni, %n
-    br %done, .exit, .loop(%ni, %a202)
-.exit:
+    br %done, exit, loop(%ni, %a202)
+exit:
     ret %a202
-}
+.endproc
 
-func @lsr_rmw_all(%arr: ptr) -> i32 noinline nounwind {
-.entry:
+.proc @lsr_rmw_all (%arr: ptr) : i32, nounwind, noinline
+entry:
     %z = const.i32 0
-    jmp .loop(%z)
-.loop(%i: i32):
+    jmp loop(%z)
+loop (%i: i32):
     %off = shl.i32 %i, 2
     %p = ptr_add.i32 %arr, %off
     %v = load.i32 %p, align 4
@@ -232,20 +228,19 @@ func @lsr_rmw_all(%arr: ptr) -> i32 noinline nounwind {
     store.i32 %nv, %p, align 4
     %ni = add.i32 %i, 1
     %cond = cmp_lt_s.i32 %ni, 4
-    br %cond, .loop(%ni), .done
-.done:
+    br %cond, loop(%ni), done
+done:
     ret 0
-}
+.endproc
 
-export func @main() -> i32 {
-.entry:
+.proc export @main () : i32
+entry:
     %r1 = call @ltorg_fallthrough_loop(5: i32, 1: i32)
     %m1 = and.i32 %r1, 127
     %ok1 = cmp_eq.i32 %m1, 48
-    br %ok1, .check_lsr, .fail(1)
-
-.check_lsr:
-    %buf = alloca [4 x i32], align 4
+    br %ok1, check_lsr, fail(1)
+check_lsr:
+    %buf = alloca array(4, i32), align 4
     %p0 = ptr_add.i32 %buf, 0
     %p1 = ptr_add.i32 %buf, 4
     %p2 = ptr_add.i32 %buf, 8
@@ -263,11 +258,9 @@ export func @main() -> i32 {
     %s1 = add.i32 %v2, %v3
     %s = add.i32 %s0, %s1
     %ok2 = cmp_eq.i32 %s, 104
-    br %ok2, .ok, .fail(2)
-
-.ok:
+    br %ok2, ok, fail(2)
+ok:
     ret 0
-
-.fail(%code: i32):
+fail (%code: i32):
     ret %code
-}
+.endproc

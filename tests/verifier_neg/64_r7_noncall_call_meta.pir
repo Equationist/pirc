@@ -1,9 +1,11 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @S = { i64 }
+.type @S, struct
+    .field i64
+.endtype
 
-func @bad_meta(%p: ptr) -> i64 {
-.entry:
-    %v = add.i64 1, 2: byval(@S) [wrap]
+.proc @bad_meta (%p: ptr) : i64
+entry:
+    %v = add.i64 1, 2: byval(@S)
     ret %v
-}
+.endproc

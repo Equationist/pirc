@@ -141,7 +141,7 @@ static void print_usage(void)
 		"  --no-strip-unused      Keep all functions/globals\n"
 		"  --safe=<yes|no>        Enable/disable C3 safety checks (default: no)\n"
 		"  -D <feature>           Define C3 feature flag\n"
-		"  -g | --debug           Emit PIR file/loc debug directives\n"
+		"  -g | --debug           Emit structured PIR debug info (.dbg_*/.file/.loc)\n"
 		"  --pirc=<path>          Override pirc binary path (or $PIRC)\n"
 		"  -o <path>              Output file path\n"
 		"  -l<lib>                Extra link library\n");

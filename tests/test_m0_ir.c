@@ -9,14 +9,14 @@
 
 #include "ir/ir.h"
 
-/* M0 smoke test: construct an in-memory HIR module matching PIR v0.3.0
+/* M0 smoke test: construct an in-memory HIR module matching PIR v1.0.0
  * and exercise arena allocation, dense handles, and clean teardown (ASan/UBSan). */
 int main(void) {
     PirModule mod;
     pir_module_init(&mod);
     mod.target_triple = pir_arena_strdup(&mod.arena, "x86_64-unknown-linux-gnu");
 
-    /* type @Point = { i32, i32 } */
+    /* .type @Point, struct { .field i32; .field i32 } */
     PirAggDef pt;
     memset(&pt, 0, sizeof(pt));
     pt.name        = pir_arena_strdup(&mod.arena, "Point");
@@ -27,7 +27,7 @@ int main(void) {
     pt.fields[1]   = pir_type_scalar(PIR_SCALAR_I32);
     PIR_VEC_PUSH(&mod.agg_types, pt);
 
-    /* export func @add_i32(%a: i32, %b: i32) -> i32 cc "c" */
+    /* .proc export @add_i32 (%a: i32, %b: i32) : i32, cc "c", nounwind */
     PirFunction fn;
     memset(&fn, 0, sizeof(fn));
     fn.name        = pir_arena_strdup(&mod.arena, "add_i32");
@@ -56,7 +56,7 @@ int main(void) {
     PIR_VEC_PUSH(&fn.blocks.data[0].params, 0u);
     PIR_VEC_PUSH(&fn.blocks.data[0].params, 1u);
 
-    /* %sum = add.i32 %a, %b [wrap] */
+    /* %sum = add.i32 %a, %b */
     PirValueDef vsum = { pir_arena_strdup(&mod.arena, "sum"),
                          pir_type_scalar(PIR_SCALAR_I32), 0u, 0u, 0u };
     PIR_VEC_PUSH(&fn.values, vsum);
@@ -65,7 +65,7 @@ int main(void) {
     memset(&add_inst, 0, sizeof(add_inst));
     add_inst.op            = PIR_OP_ADD;
     add_inst.ty            = pir_type_scalar(PIR_SCALAR_I32);
-    add_inst.flags         = PIR_FLAG_WRAP;
+    add_inst.flags         = PIR_FLAG_NONE;
     add_inst.operand_count = 2u;
     add_inst.operands      = PIR_ARENA_NEW_ARRAY(&mod.arena, PirOperand, 2u);
     add_inst.operands[0].kind  = PIR_OPER_VAL;

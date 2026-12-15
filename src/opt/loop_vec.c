@@ -622,7 +622,7 @@ static PirOperand emit_vec_eff_base(PirModule *mod, PirFunction *fn, PirBlockId 
             rb = pir_op_val(lv_emit_un(mod, fn, bid, PIR_OP_SEXT, i64_ty, i64_ty, rb, "vr64", sline), i64_ty);
         }
         if (shift_amt > 0u) {
-            rb = pir_op_val(lv_emit_bin(mod, fn, bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_MASK,
+            rb = pir_op_val(lv_emit_bin(mod, fn, bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE,
                                         rb, pir_op_imm_i((uint64_t)shift_amt, false, i64_ty), "vrb", sline), i64_ty);
         }
         eff = pir_op_val(lv_emit_bin(mod, fn, bid, PIR_OP_PTR_ADD, i64_ty, bptr_ty, PIR_FLAG_NONE,
@@ -1237,7 +1237,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
             PirValueId elim_v = pir_fn_new_val(mod, fn, "vg_elim", iv_ty, guard_bid, PIR_INVALID_ID, 0u);
             PirInst i_elim = pir_make_inst(PIR_OP_ADD, iv_ty, sline, 0u);
-            i_elim.flags = PIR_FLAG_WRAP;
+            i_elim.flags = PIR_FLAG_NONE;
             i_elim.operands = pir_alloc_ops(mod, 2u);
             i_elim.operands[0] = limit_op;
             i_elim.operands[1] = pir_op_imm_i(1u, false, iv_ty);
@@ -1260,7 +1260,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
         PirValueId v_diff = pir_fn_new_val(mod, fn, "vg_diff", iv_ty, guard_bid, PIR_INVALID_ID, 0u);
         PirInst i_diff = pir_make_inst(PIR_OP_SUB, iv_ty, sline, 0u);
-        i_diff.flags = PIR_FLAG_WRAP;
+        i_diff.flags = PIR_FLAG_NONE;
         i_diff.operands = pir_alloc_ops(mod, 2u);
         i_diff.operands[0] = excl_limit;
         i_diff.operands[1] = iv_init;
@@ -1361,20 +1361,20 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 PirOperand r64 = pir_op_val(
                     lv_emit_un(mod, fn, guard_bid, PIR_OP_SEXT, i64_ty, i64_ty,
                                narrow_rows[ri].row_off, "vg_ro", sline), i64_ty);
-                PirValueId lo_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+                PirValueId lo_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                               r64, init64, "vg_rlo", sline);
                 if (narrow_rows[ri].min_d != 0) {
                     int64_t md = narrow_rows[ri].min_d;
-                    lo_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+                    lo_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                        pir_op_val(lo_v, i64_ty),
                                        pir_op_imm_i(md < 0 ? (uint64_t)(-md) : (uint64_t)md, md < 0, i64_ty),
                                        "vg_rld", sline);
                 }
-                PirValueId hi_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+                PirValueId hi_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                               r64, lim64, "vg_rhi", sline);
                 int64_t hd = narrow_rows[ri].max_d - 1;
                 if (hd != 0) {
-                    hi_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+                    hi_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                        pir_op_val(hi_v, i64_ty),
                                        pir_op_imm_i(hd < 0 ? (uint64_t)(-hd) : (uint64_t)hd, hd < 0, i64_ty),
                                        "vg_rhd", sline);
@@ -1408,13 +1408,13 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             }
             PirOperand sh_op = pir_op_imm_i((uint64_t)shift_amt, false, i64_ty);
             PirOperand len_bytes = (shift_amt > 0u)
-                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_MASK, diff64, sh_op, "vg_lb", sline), i64_ty)
+                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, diff64, sh_op, "vg_lb", sline), i64_ty)
                 : diff64;
             PirOperand init64 = (iv_ty.u.scalar == PIR_SCALAR_I32)
                 ? pir_op_val(lv_emit_un(mod, fn, guard_bid, is_signed ? PIR_OP_SEXT : PIR_OP_ZEXT, i64_ty, i64_ty, iv_init, "vg_i64", sline), i64_ty)
                 : iv_init;
             PirOperand init_bytes = (shift_amt > 0u)
-                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_MASK, init64, sh_op, "vg_ib", sline), i64_ty)
+                ? pir_op_val(lv_emit_bin(mod, fn, guard_bid, PIR_OP_SHL, i64_ty, i64_ty, PIR_FLAG_NONE, init64, sh_op, "vg_ib", sline), i64_ty)
                 : init64;
             for (uint32_t m = 0u; m < may_pair_cnt; ++m) {
                 PirOperand ea = emit_vec_eff_base(mod, fn, guard_bid, &may_pairs[m].a, elem_bytes, shift_amt, sline);
@@ -1423,8 +1423,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                 PirValueId pb_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, eb, init_bytes, "vg_pb", sline);
                 PirOperand ai = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_ai", sline), i64_ty);
                 PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pb_v, ptr0_ty), "vg_bi", sline), i64_ty);
-                PirValueId d1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_WRAP, ai, bi_op, "vg_d1", sline);
-                PirValueId d2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_WRAP, bi_op, ai, "vg_d2", sline);
+                PirValueId d1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_d1", sline);
+                PirValueId d2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_d2", sline);
                 PirValueId ok1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), len_bytes, "vg_a1", sline);
                 PirValueId ok2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_a2", sline);
                 PirValueId pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_aa", sline);
@@ -1451,7 +1451,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         /* Preheader: compute vlimit = excl_limit - (step - 1) and splat loop-invariant operands. */
         PirValueId vlimit = pir_fn_new_val(mod, fn, "vlim", iv_ty, vpre_bid, PIR_INVALID_ID, 0u);
         PirInst i_vlim = pir_make_inst(PIR_OP_SUB, iv_ty, sline, 0u);
-        i_vlim.flags = PIR_FLAG_WRAP;
+        i_vlim.flags = PIR_FLAG_NONE;
         i_vlim.operands = pir_alloc_ops(mod, 2u);
         i_vlim.operands[0] = excl_limit;
         i_vlim.operands[1] = pir_op_imm_i((uint64_t)(step - 1u), false, iv_ty);
@@ -1533,7 +1533,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         if (shift_amt > 0u) {
             voff = pir_fn_new_val(mod, fn, "voff", i64_ty, vbody_bid, PIR_INVALID_ID, 0u);
             PirInst i_off = pir_make_inst(PIR_OP_SHL, i64_ty, sline, 0u);
-            i_off.flags = PIR_FLAG_MASK;
+            i_off.flags = PIR_FLAG_NONE;
             i_off.operands = pir_alloc_ops(mod, 2u);
             i_off.operands[0] = pir_op_val(viv64, i64_ty);
             i_off.operands[1] = pir_op_imm_i((uint64_t)shift_amt, false, i64_ty);
@@ -1733,7 +1733,7 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         /* Advance viv += step and jump back to vhdr_bid. */
         PirValueId viv_next = pir_fn_new_val(mod, fn, "viv1", iv_ty, vbody_bid, PIR_INVALID_ID, 0u);
         PirInst i_step = pir_make_inst(PIR_OP_ADD, iv_ty, sline, 0u);
-        i_step.flags = PIR_FLAG_WRAP;
+        i_step.flags = PIR_FLAG_NONE;
         i_step.operands = pir_alloc_ops(mod, 2u);
         i_step.operands[0] = pir_op_val(viv, iv_ty);
         i_step.operands[1] = pir_op_imm_i((uint64_t)step, false, iv_ty);
@@ -2125,7 +2125,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         return false;
     }
     /* Reassociated integer ADD must wrap (never [unsafe_s]/[unsafe_u]); bitwise ops forbid [wrap]. */
-    red_flags = (red_op == PIR_OP_ADD)  ? PIR_FLAG_WRAP
+    red_flags = (red_op == PIR_OP_ADD)  ? PIR_FLAG_NONE
               : (red_op == PIR_OP_FADD) ? (orig_red_flags & PIR_FLAG_FAST)
               : PIR_FLAG_NONE;
 
@@ -2321,7 +2321,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                                            : (is_inclusive ? PIR_OP_CMP_LE_U : PIR_OP_CMP_LT_U),
                                        i64_ty, i8_ty, PIR_FLAG_NONE, iv0_64, lim_64, "rv_ord", sline);
 
-        PirValueId diff = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_WRAP,
+        PirValueId diff = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE,
                                       lim_64, iv0_64, "rv_diff", sline);
 
         PirValueId rem_cnt = diff;
@@ -2339,7 +2339,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                                 eff_signed ? PIR_OP_CMP_LT_S : PIR_OP_CMP_LT_U,
                                 i64_ty, i8_ty, PIR_FLAG_NONE,
                                 lim_64, pir_op_imm_i(max_val, false, i64_ty), "rv_max", sline);
-            rem_cnt = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+            rem_cnt = lv_emit_bin(mod, fn, guard_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                   pir_op_val(diff, i64_ty), pir_op_imm_i(1u, false, i64_ty), "rv_cnt", sline);
         }
 
@@ -2368,7 +2368,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         PirValueId nvec = lv_emit_bin(mod, fn, vpre_bid, PIR_OP_AND, i64_ty, i64_ty, PIR_FLAG_NONE,
                                       pir_op_val(rem_cnt, i64_ty), pir_op_imm_i(~((uint64_t)step - 1u), false, i64_ty),
                                       "rv_nvec", sline);
-        PirValueId vend = lv_emit_bin(mod, fn, vpre_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+        PirValueId vend = lv_emit_bin(mod, fn, vpre_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                       iv0_64, pir_op_val(nvec, i64_ty), "rv_end", sline);
 
         PirOperand id_sc;
@@ -2433,7 +2433,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
                 if (sh > 0u) {
                     boff = pir_fn_new_val(mod, fn, "rv_off", i64_ty, vbody_bid, PIR_INVALID_ID, 0u);
                     PirInst is = pir_make_inst(PIR_OP_SHL, i64_ty, orig.src_line, orig.loc_idx);
-                    is.flags = PIR_FLAG_MASK;
+                    is.flags = PIR_FLAG_NONE;
                     is.operands = pir_alloc_ops(mod, 2u);
                     is.operands[0] = pir_op_val(viv, i64_ty);
                     is.operands[1] = pir_op_imm_i(sh, false, i64_ty);
@@ -2545,7 +2545,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         /* Advance viv += step and jump back to vhdr */
         PirValueId viv1 = pir_fn_new_val(mod, fn, "rv_iv1", i64_ty, vbody_bid, PIR_INVALID_ID, 0u);
         PirInst i_st = pir_make_inst(PIR_OP_ADD, i64_ty, sline, 0u);
-        i_st.flags = PIR_FLAG_WRAP;
+        i_st.flags = PIR_FLAG_NONE;
         i_st.operands = pir_alloc_ops(mod, 2u);
         i_st.operands[0] = pir_op_val(viv, i64_ty);
         i_st.operands[1] = pir_op_imm_i((uint64_t)step, false, i64_ty);
@@ -2932,9 +2932,9 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
                                    pir_op_val(lb8, v8i8_ty), "sad_wb", sline);
 
         PirType vmask_ty = pir_type_vec(pir_vec_mask_type(v_i16_vt));
-        PirValueId vd = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_SUB, v8i16_ty, v8i16_ty, PIR_FLAG_WRAP,
+        PirValueId vd = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_SUB, v8i16_ty, v8i16_ty, PIR_FLAG_NONE,
                                     pir_op_val(wa, v8i16_ty), pir_op_val(wb, v8i16_ty), "sad_d", sline);
-        PirValueId vn = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_SUB, v8i16_ty, v8i16_ty, PIR_FLAG_WRAP,
+        PirValueId vn = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_SUB, v8i16_ty, v8i16_ty, PIR_FLAG_NONE,
                                     pir_op_val(vzero, v8i16_ty), pir_op_val(vd, v8i16_ty), "sad_n", sline);
         PirValueId vm = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_CMP_LT_S, v8i16_ty, vmask_ty, PIR_FLAG_NONE,
                                     pir_op_val(vd, v8i16_ty), pir_op_val(vzero, v8i16_ty), "sad_m", sline);
@@ -2947,9 +2947,9 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
         si.operand_count = 3u; si.results[0] = vs;
         pir_fn_append_inst(fn, &fn->blocks.data[vbody_bid].insts, si);
 
-        PirValueId vnacc = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_ADD, v8i16_ty, v8i16_ty, PIR_FLAG_WRAP,
+        PirValueId vnacc = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_ADD, v8i16_ty, v8i16_ty, PIR_FLAG_NONE,
                                        pir_op_val(vacc, v8i16_ty), pir_op_val(vs, v8i16_ty), "sad_na", sline);
-        PirValueId vniv  = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_WRAP,
+        PirValueId vniv  = lv_emit_bin(mod, fn, vbody_bid, PIR_OP_ADD, i64_ty, i64_ty, PIR_FLAG_NONE,
                                        pir_op_val(viv, i64_ty), pir_op_imm_i((uint64_t)sad_vf, false, i64_ty), "sad_ni", sline);
 
         PirInst bj = pir_make_inst(PIR_OP_JMP, void_ty, sline, 0u);
@@ -2981,7 +2981,7 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
             }
             sh.results[0] = shv;
             pir_fn_append_inst(fn, &fn->blocks.data[vexit_bid].insts, sh);
-            cur_v = lv_emit_bin(mod, fn, vexit_bid, PIR_OP_ADD, v8i16_ty, v8i16_ty, PIR_FLAG_WRAP,
+            cur_v = lv_emit_bin(mod, fn, vexit_bid, PIR_OP_ADD, v8i16_ty, v8i16_ty, PIR_FLAG_NONE,
                                 pir_op_val(cur_v, v8i16_ty), pir_op_val(shv, v8i16_ty), "sad_rd", sline);
         }
         PirValueId h16 = pir_fn_new_val(mod, fn, "sad_h16", i16_ty, vexit_bid, PIR_INVALID_ID, 0u);
@@ -2993,7 +2993,7 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
 
         PirValueId h32 = lv_emit_un(mod, fn, vexit_bid, PIR_OP_ZEXT, acc_ty, acc_ty,
                                     pir_op_val(h16, i16_ty), "sad_h32", sline);
-        PirValueId acc_mid = lv_emit_bin(mod, fn, vexit_bid, PIR_OP_ADD, acc_ty, acc_ty, PIR_FLAG_WRAP,
+        PirValueId acc_mid = lv_emit_bin(mod, fn, vexit_bid, PIR_OP_ADD, acc_ty, acc_ty, PIR_FLAG_NONE,
                                          acc_init, pir_op_val(h32, acc_ty), "sad_mid", sline);
 
         PirInst ej = pir_make_inst(PIR_OP_JMP, void_ty, sline, 0u);

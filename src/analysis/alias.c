@@ -162,7 +162,8 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             }
             return info;
         }
-        if ((ins->op == PIR_OP_ADDR || ins->op == PIR_OP_CONST) && ins->operand_count >= 1u) {
+        if ((ins->op == PIR_OP_ADDR || ins->op == PIR_OP_CONST || ins->op == PIR_OP_COPY) &&
+            ins->operand_count >= 1u) {
             op = ins->operands[0];
             continue;
         }

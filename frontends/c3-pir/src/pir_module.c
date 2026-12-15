@@ -109,23 +109,39 @@ static bool img_is_all_zero(const PirDataImage *img)
 	return true;
 }
 
-static void img_emit_braced_body(PirBuf *b, PirDataImage *img)
+static bool is_printable_ascii_run(const uint8_t *bytes, size_t pos, size_t limit, size_t *out_end)
+{
+	size_t run = pos;
+	while (run < limit && (run - pos) < 64 && bytes[run] >= 0x20 && bytes[run] < 0x7f)
+	{
+		run++;
+	}
+	if (run - pos >= 4)
+	{
+		*out_end = run;
+		return true;
+	}
+	return false;
+}
+
+static void img_emit_data_items(PirBuf *b, PirDataImage *img)
 {
 	if (img->reloc_len > 1)
 	{
 		qsort(img->relocs, img->reloc_len, sizeof(PirReloc), cmp_reloc);
 	}
-	pir_buf_append(b, "{ ");
-	size_t pos   = 0;
-	size_t ridx  = 0;
-	bool first   = true;
+	if (img->size == 0)
+	{
+		pir_buf_append(b, "    .zero 1\n");
+		return;
+	}
+	size_t pos  = 0;
+	size_t ridx = 0;
 	while (pos < img->size)
 	{
 		if (ridx < img->reloc_len && img->relocs[ridx].offset == pos)
 		{
-			if (!first) pir_buf_append(b, ", ");
-			first = false;
-			pir_buf_append(b, "ptr ");
+			pir_buf_append(b, "    .ptr ");
 			pir_emit_sym(b, img->relocs[ridx].sym);
 			if (img->relocs[ridx].addend > 0)
 			{
@@ -135,6 +151,7 @@ static void img_emit_braced_body(PirBuf *b, PirDataImage *img)
 			{
 				pir_buf_printf(b, " - %" PRIu64, 0ULL - (uint64_t)img->relocs[ridx].addend);
 			}
+			pir_buf_append_char(b, '\n');
 			pos += (size_t)img->ptr_bytes;
 			ridx++;
 			continue;
@@ -144,50 +161,45 @@ static void img_emit_braced_body(PirBuf *b, PirDataImage *img)
 		{
 			size_t z = pos;
 			while (z < limit && img->bytes[z] == 0) z++;
-			size_t zlen = z - pos;
-			if (!first) pir_buf_append(b, ", ");
-			first = false;
-			if (zlen >= 4)
+			if (z - pos >= 4)
 			{
-				pir_buf_printf(b, "zeroinit %zu", zlen);
+				pir_buf_printf(b, "    .zero %zu\n", z - pos);
 				pos = z;
-			}
-			else
-			{
-				pir_buf_append(b, "i8 0");
-				pos++;
+				continue;
 			}
 		}
-		else
+		size_t pend = pos;
+		if (is_printable_ascii_run(img->bytes, pos, limit, &pend))
 		{
-			/* Emit run of non-zero bytes (as quoted string if >= 4 printable, else i8) */
-			size_t run = pos;
-			while (run < limit && img->bytes[run] != 0 && (run - pos) < 64)
-			{
-				run++;
-			}
-			size_t rlen = run - pos;
-			if (rlen >= 4)
-			{
-				if (!first) pir_buf_append(b, ", ");
-				first = false;
-				pir_emit_quoted_bytes(b, img->bytes + pos, rlen);
-				pos = run;
-			}
-			else
-			{
-				if (!first) pir_buf_append(b, ", ");
-				first = false;
-				pir_buf_printf(b, "i8 %u", (unsigned)img->bytes[pos]);
-				pos++;
-			}
+			pir_buf_append(b, "    .bytes ");
+			pir_emit_quoted_bytes(b, img->bytes + pos, pend - pos);
+			pir_buf_append_char(b, '\n');
+			pos = pend;
+			continue;
 		}
+		/* Emit up to 16 raw bytes as a single `.i8 b0, b1, ...` directive */
+		pir_buf_append(b, "    .i8 ");
+		size_t emitted = 0;
+		while (pos < limit && emitted < 16)
+		{
+			if (emitted > 0)
+			{
+				if (img->bytes[pos] == 0)
+				{
+					size_t z = pos;
+					while (z < limit && img->bytes[z] == 0) z++;
+					if (z - pos >= 4) break;
+				}
+				size_t ptmp = pos;
+				if (is_printable_ascii_run(img->bytes, pos, limit, &ptmp)) break;
+				pir_buf_append(b, ", ");
+			}
+			pir_buf_printf(b, "%u", (unsigned)img->bytes[pos]);
+			pos++;
+			emitted++;
+		}
+		pir_buf_append_char(b, '\n');
 	}
-	if (img->size == 0)
-	{
-		pir_buf_append(b, "zeroinit 1");
-	}
-	pir_buf_append(b, " }");
 }
 
 /* =========================================================================
@@ -347,18 +359,21 @@ bool pir_can_static_init(Expr *expr)
 const char *pir_intern_string_global(PirContext *ctx, const uint8_t *bytes, size_t len, bool nul_term)
 {
 	const char *sym = pir_intern(str_printf("__c3_str_%d", ctx->next_str_id++));
+	pir_buf_append(&ctx->rodata_buf, ".rodata ");
 	pir_emit_sym(&ctx->rodata_buf, sym);
-	pir_buf_append(&ctx->rodata_buf, " = data align 1 { ");
+	pir_buf_append(&ctx->rodata_buf, ", align 1\n");
 	if (len > 0)
 	{
+		pir_buf_append(&ctx->rodata_buf, "    .bytes ");
 		pir_emit_quoted_bytes(&ctx->rodata_buf, bytes, len);
-		if (nul_term) pir_buf_append(&ctx->rodata_buf, ", i8 0");
+		if (nul_term) pir_buf_append(&ctx->rodata_buf, ", 0");
+		pir_buf_append_char(&ctx->rodata_buf, '\n');
 	}
 	else
 	{
-		pir_buf_append(&ctx->rodata_buf, "i8 0");
+		pir_buf_append(&ctx->rodata_buf, "    .i8 0\n");
 	}
-	pir_buf_append(&ctx->rodata_buf, " }\n");
+	pir_buf_append(&ctx->rodata_buf, ".enddata\n");
 	return sym;
 }
 
@@ -618,10 +633,11 @@ const char *pir_emit_const_data_blob(PirContext *ctx, Expr *expr, Type *type)
 	fill_const_expr(ctx, &img, 0, type, expr);
 
 	const char *sym = pir_intern(str_printf("__c3_blob_%d", ctx->next_anon_id++));
+	pir_buf_append(&ctx->rodata_buf, ".rodata ");
 	pir_emit_sym(&ctx->rodata_buf, sym);
-	pir_buf_printf(&ctx->rodata_buf, " = data align %zu ", align);
-	img_emit_braced_body(&ctx->rodata_buf, &img);
-	pir_buf_append_char(&ctx->rodata_buf, '\n');
+	pir_buf_printf(&ctx->rodata_buf, ", align %zu\n", align);
+	img_emit_data_items(&ctx->rodata_buf, &img);
+	pir_buf_append(&ctx->rodata_buf, ".enddata\n");
 	img_free(&img);
 	return sym;
 }
@@ -833,10 +849,11 @@ static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type
 				}
 			}
 			const char *bsym = pir_intern(str_printf("__c3_sl_%d", ctx->next_anon_id++));
+			pir_buf_append(&ctx->rodata_buf, ".rodata ");
 			pir_emit_sym(&ctx->rodata_buf, bsym);
-			pir_buf_printf(&ctx->rodata_buf, " = data align %zu ", eal);
-			img_emit_braced_body(&ctx->rodata_buf, &sub);
-			pir_buf_append_char(&ctx->rodata_buf, '\n');
+			pir_buf_printf(&ctx->rodata_buf, ", align %zu\n", eal);
+			img_emit_data_items(&ctx->rodata_buf, &sub);
+			pir_buf_append(&ctx->rodata_buf, ".enddata\n");
 			img_free(&sub);
 
 			img_add_reloc(img, off, bsym, 0);
@@ -1270,7 +1287,7 @@ void pir_emit_global_def(PirContext *ctx, Decl *var, const char *override_sym, b
 	bool is_exp   = !force_private && (var->is_export || var->visibility == VISIBLE_PUBLIC);
 	bool is_weak  = !force_private && var->is_weak;
 
-	const char *seg = is_tls ? "tls" : (is_const ? "data" : "global");
+	const char *seg = is_tls ? ".tls" : (is_const ? ".rodata" : ".data");
 	PirBuf *dst     = is_const ? &ctx->rodata_buf : &ctx->globals_buf;
 
 	bool has_static_init = var->var.init_expr && pir_can_static_init(var->var.init_expr);
@@ -1281,25 +1298,32 @@ void pir_emit_global_def(PirContext *ctx, Decl *var, const char *override_sym, b
 		fill_const_expr(ctx, &img, 0, vt, var->var.init_expr);
 	}
 
-	if (is_weak) pir_buf_append(dst, "weak ");
-	else if (is_exp) pir_buf_append(dst, "export ");
+	pir_buf_append(dst, seg);
+	if (is_weak) pir_buf_append(dst, " weak ");
+	else if (is_exp) pir_buf_append(dst, " export ");
+	else pir_buf_append_char(dst, ' ');
 	pir_emit_sym(dst, sym);
-	pir_buf_printf(dst, " = %s", seg);
+
+	bool zero_bss = (!is_const && img_is_all_zero(&img));
+	if (zero_bss)
+	{
+		pir_buf_printf(dst, ", array(%zu, i8)", sz);
+	}
 	if (var->attrs_resolved && var->attrs_resolved->section)
 	{
-		pir_buf_append(dst, " section ");
+		pir_buf_append(dst, ", section ");
 		pir_emit_quoted_bytes(dst, (const uint8_t *)var->attrs_resolved->section, strlen(var->attrs_resolved->section));
 	}
+	pir_buf_printf(dst, ", align %zu\n", align);
 
-	if (!is_const && img_is_all_zero(&img))
+	if (zero_bss)
 	{
-		pir_buf_printf(dst, " [%zu x i8] = zeroinit, align %zu\n", sz, align);
+		pir_buf_append(dst, "    .zero\n.enddata\n");
 	}
 	else
 	{
-		pir_buf_printf(dst, " align %zu ", align);
-		img_emit_braced_body(dst, &img);
-		pir_buf_append_char(dst, '\n');
+		img_emit_data_items(dst, &img);
+		pir_buf_append(dst, ".enddata\n");
 	}
 	img_free(&img);
 
@@ -1344,10 +1368,11 @@ static void emit_enum_assoc_tables(PirContext *ctx, Decl *enum_decl)
 			}
 		}
 
+		pir_buf_append(&ctx->rodata_buf, ".rodata ");
 		pir_emit_sym(&ctx->rodata_buf, sym);
-		pir_buf_printf(&ctx->rodata_buf, " = data align %zu ", eal);
-		img_emit_braced_body(&ctx->rodata_buf, &img);
-		pir_buf_append_char(&ctx->rodata_buf, '\n');
+		pir_buf_printf(&ctx->rodata_buf, ", align %zu\n", eal);
+		img_emit_data_items(&ctx->rodata_buf, &img);
+		pir_buf_append(&ctx->rodata_buf, ".enddata\n");
 		img_free(&img);
 	}
 }
@@ -1380,67 +1405,67 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 	int P  = ctx->ptr_bytes;
 	int PA = ctx->ptr_align;
 
-	/* @__c3_type_matches(%self_tid: ptr, %target_tid: ptr) -> i8 cc "c" */
+	/* @__c3_type_matches (%self_tid: ptr, %target_tid: ptr) : i8, cc "c", zeroext */
 	if (ctx->need_type_matches || vec_size(ctx->needed_dyn_funcs) > 0)
 	{
 		pir_buf_printf(&ctx->funcs_buf,
-			"func @__c3_type_matches(%%self_tid: ptr, %%target_tid: ptr) -> i8 cc \"c\" {\n"
-			".entry:\n"
+			".proc @__c3_type_matches (%%self_tid: ptr, %%target_tid: ptr) : i8, cc \"c\", zeroext\n"
+			"entry:\n"
 			"    %%null_s = cmp_eq.ptr %%self_tid, null\n"
 			"    %%null_t = cmp_eq.ptr %%target_tid, null\n"
 			"    %%either = or.i8 %%null_s, %%null_t\n"
-			"    br %%either, .ret_false, .loop(%%self_tid)\n"
-			".loop(%%cur: ptr):\n"
+			"    br %%either, ret_false, loop(%%self_tid)\n"
+			"loop (%%cur: ptr):\n"
 			"    %%is_null = cmp_eq.ptr %%cur, null\n"
-			"    br %%is_null, .ret_false, .check\n"
-			".check:\n"
+			"    br %%is_null, ret_false, check\n"
+			"check:\n"
 			"    %%eq = cmp_eq.ptr %%cur, %%target_tid\n"
-			"    br %%eq, .ret_true, .next\n"
-			".next:\n"
+			"    br %%eq, ret_true, next\n"
+			"next:\n"
 			"    %%p_ptr = ptr_add.%s %%cur, %d\n"
 			"    %%parent = load.ptr %%p_ptr, align %d\n"
-			"    jmp .loop(%%parent)\n"
-			".ret_true:\n"
+			"    jmp loop(%%parent)\n"
+			"ret_true:\n"
 			"    ret 1\n"
-			".ret_false:\n"
+			"ret_false:\n"
 			"    ret 0\n"
-			"}\n\n",
+			".endproc\n\n",
 			ctx->iptr_ty, P, PA);
 	}
 
-	/* @__c3_slice_eq(%a: byval(@__c3_slice), %b: byval(@__c3_slice), %elem_sz: iptr) -> i8 cc "c" */
+	/* @__c3_slice_eq (%a: byval(@__c3_slice), %b: byval(@__c3_slice), %elem_sz: iptr) : i8, cc "c", zeroext */
 	if (ctx->need_slice_eq)
 	{
 		char msig[128];
-		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) -> i32 cc \"c\"", ctx->iptr_ty);
+		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : i32, cc \"c\", signext", ctx->iptr_ty);
 		pir_ensure_extern_c_func(ctx, "memcmp", msig);
 		pir_buf_printf(&ctx->funcs_buf,
-			"func @__c3_slice_eq(%%a: byval(@__c3_slice), %%b: byval(@__c3_slice), %%esz: %s) -> i8 cc \"c\" {\n"
-			".entry:\n"
+			".proc @__c3_slice_eq (%%a: byval(@__c3_slice), %%b: byval(@__c3_slice), %%esz: %s) : i8, cc \"c\", zeroext\n"
+			"entry:\n"
 			"    %%al_p = ptr_add.%s %%a, %d\n"
 			"    %%bl_p = ptr_add.%s %%b, %d\n"
 			"    %%al = load.%s %%al_p, align %d\n"
 			"    %%bl = load.%s %%bl_p, align %d\n"
 			"    %%len_eq = cmp_eq.%s %%al, %%bl\n"
-			"    br %%len_eq, .chk_zero, .ret_false\n"
-			".chk_zero:\n"
+			"    br %%len_eq, chk_zero, ret_false\n"
+			"chk_zero:\n"
 			"    %%is_zero = cmp_eq.%s %%al, 0\n"
-			"    br %%is_zero, .ret_true, .chk_ptr\n"
-			".chk_ptr:\n"
+			"    br %%is_zero, ret_true, chk_ptr\n"
+			"chk_ptr:\n"
 			"    %%ap = load.ptr %%a, align %d\n"
 			"    %%bp = load.ptr %%b, align %d\n"
 			"    %%ptr_eq = cmp_eq.ptr %%ap, %%bp\n"
-			"    br %%ptr_eq, .ret_true, .do_cmp\n"
-			".do_cmp:\n"
+			"    br %%ptr_eq, ret_true, do_cmp\n"
+			"do_cmp:\n"
 			"    %%nbytes = mul.%s %%al, %%esz\n"
 			"    %%rc = call @memcmp(%%ap, %%bp, %%nbytes)\n"
 			"    %%ok = cmp_eq.i32 %%rc, 0\n"
 			"    ret %%ok\n"
-			".ret_true:\n"
+			"ret_true:\n"
 			"    ret 1\n"
-			".ret_false:\n"
+			"ret_false:\n"
 			"    ret 0\n"
-			"}\n\n",
+			".endproc\n\n",
 			ctx->iptr_ty,
 			ctx->iptr_ty, P, ctx->iptr_ty, P,
 			ctx->iptr_ty, PA, ctx->iptr_ty, PA,
@@ -1487,56 +1512,56 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			}
 		}
 
-		/* 1. Emit resolver: @__c3_resolve_*(%tid: ptr) -> ptr cc "c" */
-		pir_buf_append(&ctx->funcs_buf, "func ");
+		/* 1. Emit resolver: @__c3_resolve_* (%tid: ptr) : ptr, cc "c" */
+		pir_buf_append(&ctx->funcs_buf, ".proc ");
 		pir_emit_sym(&ctx->funcs_buf, resolve_name);
-		pir_buf_append(&ctx->funcs_buf, "(%tid: ptr) -> ptr cc \"c\" {\n.entry:\n"
+		pir_buf_append(&ctx->funcs_buf, " (%tid: ptr) : ptr, cc \"c\"\nentry:\n"
 		                                "    %is_null = cmp_eq.ptr %tid, null\n"
-		                                "    br %is_null, .not_found, .loop(%tid)\n"
-		                                ".loop(%cur: ptr):\n"
+		                                "    br %is_null, not_found, loop(%tid)\n"
+		                                "loop (%cur: ptr):\n"
 		                                "    %cnull = cmp_eq.ptr %cur, null\n"
-		                                "    br %cnull, .not_found, .c0\n");
+		                                "    br %cnull, not_found, c0\n");
 		int icount = vec_size(impls);
 		for (int i = 0; i < icount; i++)
 		{
 			Type *tt       = pir_method_target_type(impls[i]);
 			const char *ts = pir_typeid_sym(ctx, tt);
 			const char *fn = pir_decl_sym(ctx, impls[i]);
-			pir_buf_printf(&ctx->funcs_buf, ".c%d:\n    %%t%d = addr ", i, i);
+			pir_buf_printf(&ctx->funcs_buf, "c%d:\n    %%t%d = addr ", i, i);
 			pir_emit_sym(&ctx->funcs_buf, ts);
-			pir_buf_printf(&ctx->funcs_buf, "\n    %%eq%d = cmp_eq.ptr %%cur, %%t%d\n    br %%eq%d, .hit%d, .c%d\n"
-			                                ".hit%d:\n    %%f%d = addr ",
+			pir_buf_printf(&ctx->funcs_buf, "\n    %%eq%d = cmp_eq.ptr %%cur, %%t%d\n    br %%eq%d, hit%d, c%d\n"
+			                                "hit%d:\n    %%f%d = addr ",
 			               i, i, i, i, i + 1, i, i);
 			pir_emit_sym(&ctx->funcs_buf, fn);
 			pir_buf_printf(&ctx->funcs_buf, "\n    ret %%f%d\n", i);
 		}
 		pir_buf_printf(&ctx->funcs_buf,
-			".c%d:\n"
+			"c%d:\n"
 			"    %%pp = ptr_add.%s %%cur, %d\n"
 			"    %%parent = load.ptr %%pp, align %d\n"
-			"    jmp .loop(%%parent)\n"
-			".not_found:\n", icount, ctx->iptr_ty, P, PA);
+			"    jmp loop(%%parent)\n"
+			"not_found:\n", icount, ctx->iptr_ty, P, PA);
 		if (def_method)
 		{
 			pir_buf_append(&ctx->funcs_buf, "    %df = addr ");
 			pir_emit_sym(&ctx->funcs_buf, pir_decl_sym(ctx, def_method));
-			pir_buf_append(&ctx->funcs_buf, "\n    ret %df\n}\n\n");
+			pir_buf_append(&ctx->funcs_buf, "\n    ret %df\n.endproc\n\n");
 		}
 		else
 		{
-			pir_buf_append(&ctx->funcs_buf, "    ret null\n}\n\n");
+			pir_buf_append(&ctx->funcs_buf, "    ret null\n.endproc\n\n");
 		}
 
-		/* 2. Emit dispatcher: @__c3_dyn_*([%retbuf], %self: byval(@__c3_any), %p1, ...) */
+		/* 2. Emit dispatcher: @__c3_dyn_* ([%retbuf], %self: byval(@__c3_any), %p1, ...) */
 		Signature *sig = &dyn_fn->func_decl.signature;
 		Type *rtype    = pir_lower_type(typeget(sig->rtype));
 		bool ret_agg   = pir_type_is_aggregate(rtype) && !pir_type_is_zst(rtype);
 		bool ret_void  = pir_type_is_zst(rtype);
 		int pcount     = vec_size(sig->params);
 
-		pir_buf_append(&ctx->funcs_buf, "func ");
+		pir_buf_append(&ctx->funcs_buf, ".proc ");
 		pir_emit_sym(&ctx->funcs_buf, disp_name);
-		pir_buf_append_char(&ctx->funcs_buf, '(');
+		pir_buf_append(&ctx->funcs_buf, " (");
 		int pe = 0;
 		if (ret_agg)
 		{
@@ -1559,16 +1584,22 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s%s", i, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(ctx, pt));
 			}
 		}
-		pir_buf_append(&ctx->funcs_buf, ") -> ");
-		if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "void cc \"c\" {\n");
-		else pir_buf_printf(&ctx->funcs_buf, "%s cc \"c\"%s {\n", pir_scalar_type_str(ctx, rtype), pir_small_int_ext_attr(ctx, rtype));
+		pir_buf_append(&ctx->funcs_buf, ") : ");
+		if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "void, cc \"c\"\n");
+		else
+		{
+			const char *rext = pir_small_int_ext_name(rtype);
+			pir_buf_printf(&ctx->funcs_buf, "%s, cc \"c\"", pir_scalar_type_str(ctx, rtype));
+			if (rext) pir_buf_printf(&ctx->funcs_buf, ", %s", rext);
+			pir_buf_append_char(&ctx->funcs_buf, '\n');
+		}
 
 		pir_buf_printf(&ctx->funcs_buf,
-			".entry:\n"
+			"entry:\n"
 			"    %%self_ptr = load.ptr %%self, align %d\n"
 			"    %%tid_ptr = ptr_add.%s %%self, %d\n"
 			"    %%self_tid = load.ptr %%tid_ptr, align %d\n"
-			"    jmp .chk0\n",
+			"    jmp chk0\n",
 			PA, ctx->iptr_ty, P, PA);
 
 		int chk_idx = 0;
@@ -1582,7 +1613,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 				const char *fn = pir_decl_sym(ctx, impl);
 				int cur_chk    = chk_idx++;
 
-				pir_buf_printf(&ctx->funcs_buf, ".chk%d:\n    %%tt%d = addr ", cur_chk, cur_chk);
+				pir_buf_printf(&ctx->funcs_buf, "chk%d:\n    %%tt%d = addr ", cur_chk, cur_chk);
 				pir_emit_sym(&ctx->funcs_buf, ts);
 				if (pass == 0)
 				{
@@ -1592,7 +1623,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 				{
 					pir_buf_printf(&ctx->funcs_buf, "\n    %%m%d = call @__c3_type_matches(%%self_tid, %%tt%d)\n", cur_chk, cur_chk);
 				}
-				pir_buf_printf(&ctx->funcs_buf, "    br %%m%d, .call%d, .chk%d\n.call%d:\n",
+				pir_buf_printf(&ctx->funcs_buf, "    br %%m%d, call%d, chk%d\ncall%d:\n",
 				               cur_chk, cur_chk, cur_chk + 1, cur_chk);
 
 				Signature *msig = &impl->func_decl.signature;
@@ -1643,7 +1674,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			}
 		}
 
-		pir_buf_printf(&ctx->funcs_buf, ".chk%d:\n", chk_idx);
+		pir_buf_printf(&ctx->funcs_buf, "chk%d:\n", chk_idx);
 		if (def_method)
 		{
 			const char *fn = pir_decl_sym(ctx, def_method);
@@ -1669,7 +1700,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 		{
 			pir_buf_append(&ctx->funcs_buf, "    trap\n");
 		}
-		pir_buf_append(&ctx->funcs_buf, "}\n\n");
+		pir_buf_append(&ctx->funcs_buf, ".endproc\n\n");
 	}
 }
 
@@ -1701,8 +1732,8 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 	sort_priority_funcs(ctx->init_funcs);
 	sort_priority_funcs(ctx->fini_funcs);
 
-	/* @__c3_rt_inited = global i8 = 0, align 1 */
-	pir_buf_append(&ctx->globals_buf, "@__c3_rt_inited = global i8 = 0, align 1\n");
+	/* .data @__c3_rt_inited, i8, align 1 */
+	pir_buf_append(&ctx->globals_buf, ".data @__c3_rt_inited, i8, align 1\n    .i8 0\n.enddata\n");
 
 	/* Emit @__c3_init_globals() if any globals require runtime initialization */
 	if (vec_size(ctx->runtime_init_vars) > 0)
@@ -1731,10 +1762,10 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 		}
 		if (f.block_live) pir_buf_append(&f.body_buf, "    ret\n");
 
-		pir_buf_append(&ctx->funcs_buf, "func @__c3_init_globals() -> void cc \"c\" {\n.entry:\n");
+		pir_buf_append(&ctx->funcs_buf, ".proc @__c3_init_globals () : void, cc \"c\"\nentry:\n");
 		if (f.alloca_buf.len > 0) pir_buf_append_n(&ctx->funcs_buf, f.alloca_buf.data, f.alloca_buf.len);
 		if (f.body_buf.len > 0) pir_buf_append_n(&ctx->funcs_buf, f.body_buf.data, f.body_buf.len);
-		pir_buf_append(&ctx->funcs_buf, "}\n\n");
+		pir_buf_append(&ctx->funcs_buf, ".endproc\n\n");
 
 		pir_buf_free(&f.alloca_buf);
 		pir_buf_free(&f.body_buf);
@@ -1742,15 +1773,15 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 
 	/* Emit @__c3_init_runtime() */
 	pir_buf_append(&ctx->funcs_buf,
-		"func @__c3_init_runtime() -> void cc \"c\" {\n"
-		".entry:\n"
+		".proc @__c3_init_runtime () : void, cc \"c\"\n"
+		"entry:\n"
 		"    %ip = addr @__c3_rt_inited\n"
 		"    %iv = load.i8 %ip, align 1\n"
 		"    %done = cmp_ne.i8 %iv, 0\n"
-		"    br %done, .ret_early, .do_init\n"
-		".ret_early:\n"
+		"    br %done, ret_early, do_init\n"
+		"ret_early:\n"
 		"    ret\n"
-		".do_init:\n"
+		"do_init:\n"
 		"    store.i8 1, %ip, align 1\n");
 	if (vec_size(ctx->runtime_init_vars) > 0)
 	{
@@ -1762,11 +1793,11 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 		pir_emit_sym(&ctx->funcs_buf, pir_decl_sym(ctx, fn));
 		pir_buf_append(&ctx->funcs_buf, "()\n");
 	}
-	pir_buf_append(&ctx->funcs_buf, "    ret\n}\n\n");
+	pir_buf_append(&ctx->funcs_buf, "    ret\n.endproc\n\n");
 
 	/* Emit @__c3_fini_runtime() — runs @finalizer in reverse priority order (matching LLVM LIFO atexit) */
 	pir_buf_append(&ctx->funcs_buf,
-		"func @__c3_fini_runtime() -> void cc \"c\" {\n.entry:\n");
+		".proc @__c3_fini_runtime () : void, cc \"c\"\nentry:\n");
 	for (int i = vec_size(ctx->fini_funcs) - 1; i >= 0; i--)
 	{
 		Decl *fn = ctx->fini_funcs[i];
@@ -1774,7 +1805,7 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 		pir_emit_sym(&ctx->funcs_buf, pir_decl_sym(ctx, fn));
 		pir_buf_append(&ctx->funcs_buf, "()\n");
 	}
-	pir_buf_append(&ctx->funcs_buf, "    ret\n}\n\n");
+	pir_buf_append(&ctx->funcs_buf, "    ret\n.endproc\n\n");
 }
 
 /* =========================================================================
@@ -1815,6 +1846,7 @@ void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 	ctx->iptr_ty        = (ctx->ptr_bytes == 2) ? "i16" : (ctx->ptr_bytes == 4) ? "i32" : "i64";
 
 	pir_buf_init(&ctx->files_buf);
+	pir_buf_init(&ctx->dbg_buf);
 	pir_buf_init(&ctx->types_buf);
 	pir_buf_init(&ctx->sigs_buf);
 	pir_buf_init(&ctx->externs_buf);
@@ -1836,11 +1868,17 @@ void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 	htable_init(&ctx->emitted_enum_assoc, 1024);
 	htable_init(&ctx->file_ids, 256);
 	htable_init(&ctx->static_local_names, 1024);
+	htable_init(&ctx->dbg_base_types, 64);
+
+	if (ctx->emit_debug_loc)
+	{
+		pir_dbg_init_cu(ctx);
+	}
 
 	pir_emit_builtin_types(ctx);
 
 	/* TLS current fault slot */
-	pir_buf_printf(&ctx->globals_buf, "@__c3_current_fault = tls ptr = null, align %d\n", ctx->ptr_align);
+	pir_buf_printf(&ctx->globals_buf, ".tls @__c3_current_fault, ptr, align %d\n    .ptr null\n.enddata\n", ctx->ptr_align);
 
 	/* Pass 1: Pre-register all defined function & global symbols so externs don't duplicate */
 	for (int m = 0; m < module_count; m++)
@@ -1912,12 +1950,17 @@ void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 	/* Pass 5: Assemble final PIR v1.0.0 HIR module */
 	PirBuf *out = &g_pir_bridge.output;
 	pir_buf_clear(out);
-	pir_buf_printf(out, "// Generated by c3-pir (C3 %s -> PIR v1.0.0 HIR)\n", COMPILER_VERSION);
-	pir_buf_printf(out, "target \"%s\"\n", ctx->target_triple);
+	pir_buf_printf(out, "; Generated by c3-pir (C3 %s -> PIR v1.0.0 HIR)\n", COMPILER_VERSION);
+	pir_buf_printf(out, ".target \"%s\"\n", ctx->target_triple);
 	if (ctx->files_buf.len > 0)
 	{
 		pir_buf_append_char(out, '\n');
 		pir_buf_append_n(out, ctx->files_buf.data, ctx->files_buf.len);
+	}
+	if (ctx->dbg_buf.len > 0)
+	{
+		pir_buf_append_char(out, '\n');
+		pir_buf_append_n(out, ctx->dbg_buf.data, ctx->dbg_buf.len);
 	}
 	if (ctx->types_buf.len > 0)
 	{
@@ -1951,6 +1994,7 @@ void pir_emit_module_all(PirContext *ctx, Module **modules, int module_count)
 	}
 
 	pir_buf_free(&ctx->files_buf);
+	pir_buf_free(&ctx->dbg_buf);
 	pir_buf_free(&ctx->types_buf);
 	pir_buf_free(&ctx->sigs_buf);
 	pir_buf_free(&ctx->externs_buf);

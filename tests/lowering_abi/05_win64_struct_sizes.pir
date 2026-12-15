@@ -1,39 +1,70 @@
-// MODE: HIR
-// EXPECT_SIG: @win_s1 (i8) -> i32
-// EXPECT_SIG: @win_s2 (i16) -> i32
-// EXPECT_SIG: @win_s3 (ptr) -> i32
-// EXPECT_SIG: @win_s4 (i32) -> i32
-// EXPECT_SIG: @win_s6 (ptr) -> i32
-// EXPECT_SIG: @win_s8 (i64) -> i32
-// EXPECT_SIG: @win_s12 (ptr) -> i32
-// EXPECT_SIG: @win_s16 (ptr) -> i32
-// EXPECT_SIG: @win_ret16 (ptr, i64) -> void
-// EXPECT_LIR_FORBIDS: byval
-// EXPECT_LIR_FORBIDS: retbuf
-target "x86_64-pc-windows-msvc"
+; MODE: HIR
+; EXPECT_SIG: @win_s1 (i8) : i32
+; EXPECT_SIG: @win_s2 (i16) : i32
+; EXPECT_SIG: @win_s3 (ptr) : i32
+; EXPECT_SIG: @win_s4 (i32) : i32
+; EXPECT_SIG: @win_s6 (ptr) : i32
+; EXPECT_SIG: @win_s8 (i64) : i32
+; EXPECT_SIG: @win_s12 (ptr) : i32
+; EXPECT_SIG: @win_s16 (ptr) : i32
+; EXPECT_SIG: @win_ret16 (ptr, i64) : void
+; EXPECT_LIR_FORBIDS: byval
+; EXPECT_LIR_FORBIDS: retbuf
+.target "x86_64-pc-windows-msvc"
 
-// Win64 rule: ONLY power-of-two sizes <= 8 bytes (1, 2, 4, 8) pass directly in registers.
-type @S1  = { i8 }
-type @S2  = { i16 }
-type @S3  = { i8, i8, i8 }
-type @S4  = { i32 }
-type @S6  = { i16, i16, i16 }
-type @S8  = { i32, i32 }
-type @S12 = { i32, i32, i32 }
-type @S16 = { i64, i64 }
+.type @S1, struct
+    .field i8
+.endtype
+.type @S2, struct
+    .field i16
+.endtype
+.type @S3, struct
+    .field i8
+    .field i8
+    .field i8
+.endtype
+.type @S4, struct
+    .field i32
+.endtype
+.type @S6, struct
+    .field i16
+    .field i16
+    .field i16
+.endtype
+.type @S8, struct
+    .field i32
+    .field i32
+.endtype
+.type @S12, struct
+    .field i32
+    .field i32
+    .field i32
+.endtype
+.type @S16, struct
+    .field i64
+    .field i64
+.endtype
 
-extern func @win_s1(%p: byval(@S1)) -> i32 cc "c" nounwind
-extern func @win_s2(%p: byval(@S2)) -> i32 cc "c" nounwind
-extern func @win_s3(%p: byval(@S3)) -> i32 cc "c" nounwind
-extern func @win_s4(%p: byval(@S4)) -> i32 cc "c" nounwind
-extern func @win_s6(%p: byval(@S6)) -> i32 cc "c" nounwind
-extern func @win_s8(%p: byval(@S8)) -> i32 cc "c" nounwind
-extern func @win_s12(%p: byval(@S12)) -> i32 cc "c" nounwind
-extern func @win_s16(%p: byval(@S16)) -> i32 cc "c" nounwind
-extern func @win_ret16(%out: retbuf(@S16), %v: i64) -> void cc "c" nounwind
+.proc extern @win_s1 (%p: byval(@S1)) : i32, cc "c", nounwind
 
-export func @driver() -> i32 cc "c" nounwind {
-.entry:
+.proc extern @win_s2 (%p: byval(@S2)) : i32, cc "c", nounwind
+
+.proc extern @win_s3 (%p: byval(@S3)) : i32, cc "c", nounwind
+
+.proc extern @win_s4 (%p: byval(@S4)) : i32, cc "c", nounwind
+
+.proc extern @win_s6 (%p: byval(@S6)) : i32, cc "c", nounwind
+
+.proc extern @win_s8 (%p: byval(@S8)) : i32, cc "c", nounwind
+
+.proc extern @win_s12 (%p: byval(@S12)) : i32, cc "c", nounwind
+
+.proc extern @win_s16 (%p: byval(@S16)) : i32, cc "c", nounwind
+
+.proc extern @win_ret16 (%out: retbuf(@S16), %v: i64) : void, cc "c", nounwind
+
+.proc export @driver () : i32, cc "c", nounwind
+entry:
     %a1 = alloca @S1
     %a2 = alloca @S2
     %a3 = alloca @S3
@@ -50,7 +81,6 @@ export func @driver() -> i32 cc "c" nounwind {
     memset %a8, 0, 8, align 4
     memset %a12, 0, 12, align 4
     call @win_ret16(%a16, 7)
-
     %r1 = call @win_s1(%a1)
     %r2 = call @win_s2(%a2)
     %r3 = call @win_s3(%a3)
@@ -67,4 +97,4 @@ export func @driver() -> i32 cc "c" nounwind {
     %t2 = add.i32 %s3, %s4
     %res = add.i32 %t1, %t2
     ret %res
-}
+.endproc

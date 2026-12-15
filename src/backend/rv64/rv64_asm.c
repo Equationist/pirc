@@ -24,6 +24,10 @@ typedef struct {
     uint32_t         nblocks;
     uint32_t         cur_blk;
     bool             need_branch_relax;
+    bool             cfi_sp_emitted;
+    bool             cfi_ra_emitted;
+    bool             cfi_s0_saved;
+    bool             cfi_fp_emitted;
     uint32_t         local_lbl_seq;
 } Rv64AsmCtx;
 
@@ -168,6 +172,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                            : (ins->width == 4u) ? "sw" : "sd";
             fprintf(out, "\t%s %s, %" PRId64 "(%s)\n", mn,
                     gp_name(ins->ops[0].u.preg), ins->ops[2].u.imm, gp_name(ins->ops[1].u.preg));
+            if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
+                ctx->cfi_sp_emitted && !ctx->cfi_fp_emitted &&
+                pir_asm_obj_format(target) != PIR_OBJ_COFF &&
+                ins->width == 8u && ins->ops[1].u.preg == RV32_SP) {
+                if (!ctx->cfi_ra_emitted && ins->ops[0].u.preg == RV32_RA) {
+                    fprintf(out, "\t.cfi_offset ra, %" PRId64 "\n",
+                            ins->ops[2].u.imm - (int64_t)mf->local_frame_size);
+                    ctx->cfi_ra_emitted = true;
+                } else if (!ctx->cfi_s0_saved && ins->ops[0].u.preg == RV32_S0) {
+                    fprintf(out, "\t.cfi_offset s0, %" PRId64 "\n",
+                            ins->ops[2].u.imm - (int64_t)mf->local_frame_size);
+                    ctx->cfi_s0_saved = true;
+                }
+            }
             return;
         }
 
@@ -184,11 +202,31 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_ADD:
             fprintf(out, "\t%s %s, %s, %s\n", (ins->width == 4u) ? "addw" : "add",
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), gp_name(ins->ops[2].u.preg));
+            if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
+                pir_asm_obj_format(target) != PIR_OBJ_COFF) {
+                if (!ctx->cfi_sp_emitted && ins->ops[0].u.preg == RV32_SP && ins->ops[1].u.preg == RV32_SP) {
+                    fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", mf->local_frame_size);
+                    ctx->cfi_sp_emitted = true;
+                } else if (!ctx->cfi_fp_emitted && ins->ops[0].u.preg == RV32_S0 && ins->ops[1].u.preg == RV32_SP) {
+                    fputs("\t.cfi_def_cfa s0, 0\n", out);
+                    ctx->cfi_fp_emitted = true;
+                }
+            }
             return;
 
         case MI_RV32_ADDI:
             fprintf(out, "\t%s %s, %s, %" PRId64 "\n", (ins->width == 4u) ? "addiw" : "addi",
                     gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg), ins->ops[2].u.imm);
+            if (ctx->cur_blk == 0u && !mf->omit_fp && mf->local_frame_size > 0u &&
+                pir_asm_obj_format(target) != PIR_OBJ_COFF) {
+                if (!ctx->cfi_sp_emitted && ins->ops[0].u.preg == RV32_SP && ins->ops[1].u.preg == RV32_SP) {
+                    fprintf(out, "\t.cfi_def_cfa_offset %" PRIu64 "\n", mf->local_frame_size);
+                    ctx->cfi_sp_emitted = true;
+                } else if (!ctx->cfi_fp_emitted && ins->ops[0].u.preg == RV32_S0 && ins->ops[1].u.preg == RV32_SP) {
+                    fputs("\t.cfi_def_cfa s0, 0\n", out);
+                    ctx->cfi_fp_emitted = true;
+                }
+            }
             return;
 
         case MI_RV32_SUB:
@@ -1194,6 +1232,10 @@ static bool rv64_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     ctx->nblocks           = mf->blocks.len;
     ctx->cur_blk           = 0u;
     ctx->need_branch_relax = false;
+    ctx->cfi_sp_emitted    = false;
+    ctx->cfi_ra_emitted    = false;
+    ctx->cfi_s0_saved      = false;
+    ctx->cfi_fp_emitted    = false;
 
     uint32_t *blk_redir = NULL;
     bool     *blk_skip  = NULL;

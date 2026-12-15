@@ -75,7 +75,9 @@ package body Cg_State is
      (Ctx           : in out Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
-      Emit_Main     : Boolean)
+      Emit_Main     : Boolean;
+      Emit_Debug    : Boolean := False;
+      Source_File   : String := "")
    is
    begin
       if Ctx = null then
@@ -84,6 +86,16 @@ package body Cg_State is
       Pir_Emit.Init (Ctx.E, Target_Triple);
       Ctx.Enable_Checks := Enable_Checks;
       Ctx.Emit_Main     := Emit_Main;
+      Ctx.Emit_Debug    := Emit_Debug;
+      Ctx.Dbg_Counter   := 0;
+      Ctx.Cur_Dbg_Scope := Null_Unbounded_String;
+      if Emit_Debug then
+         Pir_Emit.Add_File_Decl
+           (Ctx.E, 0, A83_Strings.Sel_Str (Source_File'Length > 0, Source_File, "<ada>"));
+         Pir_Emit.Add_Dbg_Decl
+           (Ctx.E, "!cu0",
+            ".dbg_cu !cu0, producer=""ada-pir 1.0"", lang=""ada83"", dir=""."", opt=0");
+      end if;
    end Init_Context;
 
    function Subst_Tree (Ctx : Context; T : TREE) return TREE is
@@ -292,6 +304,7 @@ package body Cg_State is
    begin
       Snap.Cur_Subp_Key                := Ctx.Cur_Subp_Key;
       Snap.Cur_Subp_Node               := Ctx.Cur_Subp_Node;
+      Snap.Cur_Dbg_Scope               := Ctx.Cur_Dbg_Scope;
       Snap.Cur_Ret_Type                := Ctx.Cur_Ret_Type;
       Snap.Cur_Ret_Comp                := Ctx.Cur_Ret_Comp;
       Snap.Cur_Ret_Uncon               := Ctx.Cur_Ret_Uncon;
@@ -343,6 +356,7 @@ package body Cg_State is
    begin
       Ctx.Cur_Subp_Key                := Snap.Cur_Subp_Key;
       Ctx.Cur_Subp_Node               := Snap.Cur_Subp_Node;
+      Ctx.Cur_Dbg_Scope               := Snap.Cur_Dbg_Scope;
       Ctx.Cur_Ret_Type                := Snap.Cur_Ret_Type;
       Ctx.Cur_Ret_Comp                := Snap.Cur_Ret_Comp;
       Ctx.Cur_Ret_Uncon               := Snap.Cur_Ret_Uncon;
@@ -428,8 +442,8 @@ package body Cg_State is
       Nd : constant String := Next_Reg (Ctx.E, Pfx & "n");
       K  : constant String := Next_Reg (Ctx.E, Pfx & "k");
    begin
-      Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global i8 = 0, align 1");
-      Emit_Entry_Alloca (Ctx.E, Nd & " = alloca [4 x ptr], align 8");
+      Add_Global_Decl (Ctx.E, Sym, Format_Data_Item ("export", Sym, "i8", ".i8 0", 1));
+      Emit_Entry_Alloca (Ctx.E, Nd & " = alloca array(4, ptr), align 8");
       Emit_Inst (Ctx.E, K & " = addr " & Sym);
       Emit_Inst (Ctx.E, "call @__ada_display_push(" & Nd & ", " & K & ", " & Val_Ptr & ")");
    end Emit_Display_Push_Slot;
@@ -444,7 +458,7 @@ package body Cg_State is
       R   : constant String := Next_Reg (Ctx.E, Pfx & "p");
       Eff : constant Natural := Max_Nat (8, Byte_Size);
    begin
-      Add_Global_Decl (Ctx.E, Sym, "export " & Sym & " = global i8 = 0, align 1");
+      Add_Global_Decl (Ctx.E, Sym, Format_Data_Item ("export", Sym, "i8", ".i8 0", 1));
       Emit_Inst (Ctx.E, K & " = addr " & Sym);
       Emit_Inst (Ctx.E, R & " = call @__ada_display_alloc_push(" & K & ", " & Img (Eff) & ")");
       return R;
@@ -473,7 +487,7 @@ package body Cg_State is
    end Emit_Elem_Ptr;
 
    procedure Ensure_Runtime_Externs (Ctx : Context) is
-      Arr_Desc_Decl : Unbounded_String := To_Unbounded_String ("type @__ada_arr_desc = { ptr");
+      Arr_Desc_Fields : Unbounded_String := To_Unbounded_String ("ptr");
 
       procedure Ext_C
         (Name   : String;
@@ -481,38 +495,38 @@ package body Cg_State is
          Ret    : String := "void";
          Attrs  : String := "")
       is
-         Tail : constant String := A83_Strings.Sel_Str (Attrs'Length > 0, " " & Attrs, "");
+         Tail : constant String := A83_Strings.Sel_Str (Attrs'Length > 0, ", " & Attrs, "");
       begin
          Add_Extern_Func (Ctx.E, Name,
-           "extern func " & Name & "(" & Params & ") -> " & Ret & " cc ""c""" & Tail);
+           ".proc extern " & Name & " (" & Params & ") : " & Ret & ", cc ""c""" & Tail);
       end Ext_C;
    begin
       for D in 1 .. Max_Array_Dims loop
-         Append (Arr_Desc_Decl, ", i64, i64");
+         Append (Arr_Desc_Fields, ", i64, i64");
       end loop;
-      Append (Arr_Desc_Decl, ", i64 }");
-      Add_Type_Decl (Ctx.E, To_String (Arr_Desc_Decl));
-      Add_Type_Decl (Ctx.E, "type @__ada_bit_elem = { ptr, i64 }");
+      Append (Arr_Desc_Fields, ", i64");
+      Add_Type_Decl (Ctx.E, Format_Agg_Type ("@__ada_arr_desc", "struct", To_String (Arr_Desc_Fields)));
+      Add_Type_Decl (Ctx.E, Format_Agg_Type ("@__ada_bit_elem", "struct", "ptr, i64"));
       Ext_C ("@__ada_raise", "%tag: ptr", Attrs => "noreturn");
       Ext_C ("@__ada_unhandled_exception", "%tag: ptr", Attrs => "noreturn");
       Ext_C ("@__ada_clock_ns", Ret => "i64");
-      Ext_C ("@__ada_cal_time_of", "%y: i32, %m: i32, %d: i32, %s: i64", "i64");
+      Ext_C ("@__ada_cal_time_of", "%y: i32 signext, %m: i32 signext, %d: i32 signext, %s: i64", "i64");
       Ext_C ("@__ada_cal_split", "%t: i64, %y: ptr, %m: ptr, %d: ptr, %s: ptr");
-      Ext_C ("@__ada_cal_year", "%t: i64", "i32");
-      Ext_C ("@__ada_cal_month", "%t: i64", "i32");
-      Ext_C ("@__ada_cal_day", "%t: i64", "i32");
+      Ext_C ("@__ada_cal_year", "%t: i64", "i32", "signext");
+      Ext_C ("@__ada_cal_month", "%t: i64", "i32", "signext");
+      Ext_C ("@__ada_cal_day", "%t: i64", "i32", "signext");
       Ext_C ("@__ada_cal_seconds", "%t: i64", "i64");
-      Ext_C ("@__ada_cstr_len", "%s: ptr", "i32", "nounwind");
-      Ext_C ("@__ada_img_i64", "%v: i64, %buf: ptr", "i32", "nounwind");
-      Ext_C ("@__ada_img_char", "%c: i8 zeroext, %buf: ptr", "i32", "nounwind");
-      Ext_C ("@__ada_val_i64", "%p: ptr, %n: i32", "i64");
-      Ext_C ("@__ada_val_char", "%p: ptr, %n: i32", "i8 zeroext");
-      Ext_C ("@__ada_val_enum", "%p: ptr, %n: i32, %tbl: ptr, %cnt: i32", "i32");
-      Ext_C ("@__ada_ipow_i32", "%b: i32, %e: i32, %chk: i32", "i32");
-      Ext_C ("@__ada_ipow_i64", "%b: i64, %e: i32, %chk: i32", "i64");
-      Ext_C ("@__ada_fpow_f32", "%b: f32, %e: i32", "f32");
-      Ext_C ("@__ada_fpow_f64", "%b: f64, %e: i32", "f64");
-      Ext_C ("@__ada_f64_to_i64_round", "%x: f64, %lo: i64, %hi: i64, %chk: i32", "i64");
+      Ext_C ("@__ada_cstr_len", "%s: ptr", "i32", "nounwind, signext");
+      Ext_C ("@__ada_img_i64", "%v: i64, %buf: ptr", "i32", "nounwind, signext");
+      Ext_C ("@__ada_img_char", "%c: i8 zeroext, %buf: ptr", "i32", "nounwind, signext");
+      Ext_C ("@__ada_val_i64", "%p: ptr, %n: i32 signext", "i64");
+      Ext_C ("@__ada_val_char", "%p: ptr, %n: i32 signext", "i8", "zeroext");
+      Ext_C ("@__ada_val_enum", "%p: ptr, %n: i32 signext, %tbl: ptr, %cnt: i32 signext", "i32", "signext");
+      Ext_C ("@__ada_ipow_i32", "%b: i32 signext, %e: i32 signext, %chk: i32 signext", "i32", "signext");
+      Ext_C ("@__ada_ipow_i64", "%b: i64, %e: i32 signext, %chk: i32 signext", "i64");
+      Ext_C ("@__ada_fpow_f32", "%b: f32, %e: i32 signext", "f32");
+      Ext_C ("@__ada_fpow_f64", "%b: f64, %e: i32 signext", "f64");
+      Ext_C ("@__ada_f64_to_i64_round", "%x: f64, %lo: i64, %hi: i64, %chk: i32 signext", "i64");
       Ext_C ("@__ada_alloc", "%sz: i64", "ptr");
       Ext_C ("@__ada_alloc_aligned", "%sz: i64, %al: i64", "ptr");
       Ext_C ("@__ada_pool_alloc", "%up: ptr, %lim: i64, %sz: i64", "ptr");
@@ -522,88 +536,88 @@ package body Cg_State is
       Ext_C ("@__ada_ss_mark", Ret => "i64", Attrs => "nounwind");
       Ext_C ("@__ada_ss_alloc", "%sz: i64, %al: i64", "ptr");
       Ext_C ("@__ada_ss_release", "%mark: i64", Attrs => "nounwind");
-      Ext_C ("@__ada_int_width", "%lo: i64, %hi: i64", "i32", "nounwind");
-      Ext_C ("@__ada_enum_width", "%tbl: ptr, %cnt: i32, %lo: i64, %hi: i64", "i32", "nounwind");
-      Ext_C ("@__ada_fixed_mantissa", "%lo: i64, %hi: i64, %bs: f64, %ss: f64", "i32", "nounwind");
+      Ext_C ("@__ada_int_width", "%lo: i64, %hi: i64", "i32", "nounwind, signext");
+      Ext_C ("@__ada_enum_width", "%tbl: ptr, %cnt: i32 signext, %lo: i64, %hi: i64", "i32", "nounwind, signext");
+      Ext_C ("@__ada_fixed_mantissa", "%lo: i64, %hi: i64, %bs: f64, %ss: f64", "i32", "nounwind, signext");
       Ext_C ("@__ada_fixed_large_ticks", "%lo: i64, %hi: i64, %bs: f64, %ss: f64", "i64", "nounwind");
-      Ext_C ("@__ada_fixed_fore", "%lo: i64, %hi: i64, %bs: f64", "i32", "nounwind");
-      Ext_C ("@__ada_fixed_fore_rat", "%lo: i64, %hi: i64, %sn: i64, %sd: i64", "i32", "nounwind");
-      Ext_C ("@__ada_fixed_mul_i64", "%a: i64, %b: i64, %sn: i64, %sd: i64, %lo: i64, %hi: i64, %chk: i32", "i64");
-      Ext_C ("@__ada_fixed_div_i64", "%a: i64, %b: i64, %sn: i64, %sd: i64, %lo: i64, %hi: i64, %chk: i32", "i64");
-      Ext_C ("@__ada_fixed_mul_rat_i64", "%a: i64, %b: i64, %f1: i64, %f2: i64, %g1: i64, %g2: i64, %lo: i64, %hi: i64, %chk: i32", "i64");
-      Ext_C ("@__ada_fixed_div_rat_i64", "%a: i64, %b: i64, %f1: i64, %f2: i64, %g1: i64, %g2: i64, %lo: i64, %hi: i64, %chk: i32", "i64");
-      -- Chapter 14 I/O runtime (ada_io.c)
-      Ext_C ("@__ada_tio_create", "%f: ptr, %m: i32, %np: ptr, %nl: i32, %fp: ptr, %fl: i32");
-      Ext_C ("@__ada_tio_open", "%f: ptr, %m: i32, %np: ptr, %nl: i32, %fp: ptr, %fl: i32");
+      Ext_C ("@__ada_fixed_fore", "%lo: i64, %hi: i64, %bs: f64", "i32", "nounwind, signext");
+      Ext_C ("@__ada_fixed_fore_rat", "%lo: i64, %hi: i64, %sn: i64, %sd: i64", "i32", "nounwind, signext");
+      Ext_C ("@__ada_fixed_mul_i64", "%a: i64, %b: i64, %sn: i64, %sd: i64, %lo: i64, %hi: i64, %chk: i32 signext", "i64");
+      Ext_C ("@__ada_fixed_div_i64", "%a: i64, %b: i64, %sn: i64, %sd: i64, %lo: i64, %hi: i64, %chk: i32 signext", "i64");
+      Ext_C ("@__ada_fixed_mul_rat_i64", "%a: i64, %b: i64, %f1: i64, %f2: i64, %g1: i64, %g2: i64, %lo: i64, %hi: i64, %chk: i32 signext", "i64");
+      Ext_C ("@__ada_fixed_div_rat_i64", "%a: i64, %b: i64, %f1: i64, %f2: i64, %g1: i64, %g2: i64, %lo: i64, %hi: i64, %chk: i32 signext", "i64");
+      -- Chapter 14 I/O runtime (ada_rt_io.adb)
+      Ext_C ("@__ada_tio_create", "%f: ptr, %m: i32 signext, %np: ptr, %nl: i32 signext, %fp: ptr, %fl: i32 signext");
+      Ext_C ("@__ada_tio_open", "%f: ptr, %m: i32 signext, %np: ptr, %nl: i32 signext, %fp: ptr, %fl: i32 signext");
       Ext_C ("@__ada_tio_close", "%f: ptr");
       Ext_C ("@__ada_tio_delete", "%f: ptr");
       Ext_C ("@__ada_tio_reset", "%f: ptr");
-      Ext_C ("@__ada_tio_reset_mode", "%f: ptr, %m: i32");
-      Ext_C ("@__ada_tio_is_open", "%f: ptr", "i8 zeroext", "nounwind");
-      Ext_C ("@__ada_tio_mode", "%f: ptr", "i8 zeroext");
+      Ext_C ("@__ada_tio_reset_mode", "%f: ptr, %m: i32 signext");
+      Ext_C ("@__ada_tio_is_open", "%f: ptr", "i8", "nounwind, zeroext");
+      Ext_C ("@__ada_tio_mode", "%f: ptr", "i8", "zeroext");
       Ext_C ("@__ada_tio_name", "%f: ptr, %len: ptr", "ptr");
       Ext_C ("@__ada_tio_form", "%f: ptr, %len: ptr", "ptr");
-      Ext_C ("@__ada_tio_standard_input", Ret => "i32", Attrs => "nounwind");
-      Ext_C ("@__ada_tio_standard_output", Ret => "i32", Attrs => "nounwind");
-      Ext_C ("@__ada_tio_current_input", Ret => "i32", Attrs => "nounwind");
-      Ext_C ("@__ada_tio_current_output", Ret => "i32", Attrs => "nounwind");
+      Ext_C ("@__ada_tio_standard_input", Ret => "i32", Attrs => "nounwind, signext");
+      Ext_C ("@__ada_tio_standard_output", Ret => "i32", Attrs => "nounwind, signext");
+      Ext_C ("@__ada_tio_current_input", Ret => "i32", Attrs => "nounwind, signext");
+      Ext_C ("@__ada_tio_current_output", Ret => "i32", Attrs => "nounwind, signext");
       Ext_C ("@__ada_tio_set_input", "%f: ptr");
       Ext_C ("@__ada_tio_set_output", "%f: ptr");
-      Ext_C ("@__ada_tio_set_line_length", "%f: ptr, %to: i32");
-      Ext_C ("@__ada_tio_set_page_length", "%f: ptr, %to: i32");
-      Ext_C ("@__ada_tio_line_length", "%f: ptr", "i32");
-      Ext_C ("@__ada_tio_page_length", "%f: ptr", "i32");
-      Ext_C ("@__ada_tio_col", "%f: ptr", "i32");
-      Ext_C ("@__ada_tio_line", "%f: ptr", "i32");
-      Ext_C ("@__ada_tio_page", "%f: ptr", "i32");
-      Ext_C ("@__ada_tio_new_line", "%f: ptr, %sp: i32");
+      Ext_C ("@__ada_tio_set_line_length", "%f: ptr, %to: i32 signext");
+      Ext_C ("@__ada_tio_set_page_length", "%f: ptr, %to: i32 signext");
+      Ext_C ("@__ada_tio_line_length", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_tio_page_length", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_tio_col", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_tio_line", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_tio_page", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_tio_new_line", "%f: ptr, %sp: i32 signext");
       Ext_C ("@__ada_tio_new_page", "%f: ptr");
-      Ext_C ("@__ada_tio_skip_line", "%f: ptr, %sp: i32");
+      Ext_C ("@__ada_tio_skip_line", "%f: ptr, %sp: i32 signext");
       Ext_C ("@__ada_tio_skip_page", "%f: ptr");
-      Ext_C ("@__ada_tio_end_of_line", "%f: ptr", "i8 zeroext");
-      Ext_C ("@__ada_tio_end_of_page", "%f: ptr", "i8 zeroext");
-      Ext_C ("@__ada_tio_end_of_file", "%f: ptr", "i8 zeroext");
-      Ext_C ("@__ada_tio_set_col", "%f: ptr, %to: i32");
-      Ext_C ("@__ada_tio_set_line", "%f: ptr, %to: i32");
+      Ext_C ("@__ada_tio_end_of_line", "%f: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_tio_end_of_page", "%f: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_tio_end_of_file", "%f: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_tio_set_col", "%f: ptr, %to: i32 signext");
+      Ext_C ("@__ada_tio_set_line", "%f: ptr, %to: i32 signext");
       Ext_C ("@__ada_tio_put_char", "%f: ptr, %c: i8 zeroext");
-      Ext_C ("@__ada_tio_put_str", "%f: ptr, %p: ptr, %n: i32");
-      Ext_C ("@__ada_tio_put_line", "%f: ptr, %p: ptr, %n: i32");
-      Ext_C ("@__ada_tio_get_char", "%f: ptr", "i8 zeroext");
-      Ext_C ("@__ada_tio_get_str", "%f: ptr, %p: ptr, %n: i32");
-      Ext_C ("@__ada_tio_get_line", "%f: ptr, %p: ptr, %fi: i32, %n: i32, %lo: ptr");
-      Ext_C ("@__ada_tio_put_i64", "%f: ptr, %v: i64, %w: i32, %b: i32");
-      Ext_C ("@__ada_tio_put_i64_str", "%d: ptr, %n: i32, %v: i64, %b: i32");
-      Ext_C ("@__ada_tio_get_i64", "%f: ptr, %w: i32", "i64");
+      Ext_C ("@__ada_tio_put_str", "%f: ptr, %p: ptr, %n: i32 signext");
+      Ext_C ("@__ada_tio_put_line", "%f: ptr, %p: ptr, %n: i32 signext");
+      Ext_C ("@__ada_tio_get_char", "%f: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_tio_get_str", "%f: ptr, %p: ptr, %n: i32 signext");
+      Ext_C ("@__ada_tio_get_line", "%f: ptr, %p: ptr, %fi: i32 signext, %n: i32 signext, %lo: ptr");
+      Ext_C ("@__ada_tio_put_i64", "%f: ptr, %v: i64, %w: i32 signext, %b: i32 signext");
+      Ext_C ("@__ada_tio_put_i64_str", "%d: ptr, %n: i32 signext, %v: i64, %b: i32 signext");
+      Ext_C ("@__ada_tio_get_i64", "%f: ptr, %w: i32 signext", "i64");
       Ext_C ("@__ada_raise_data_error");
-      Ext_C ("@__ada_tio_get_i64_str", "%s: ptr, %fi: i32, %n: i32, %lo: ptr", "i64");
-      Ext_C ("@__ada_tio_put_f64", "%f: ptr, %v: f64, %fr: i32, %af: i32, %ex: i32");
-      Ext_C ("@__ada_tio_put_f64_str", "%d: ptr, %n: i32, %v: f64, %af: i32, %ex: i32");
-      Ext_C ("@__ada_tio_get_f64", "%f: ptr, %w: i32", "f64");
-      Ext_C ("@__ada_tio_get_f64_str", "%s: ptr, %fi: i32, %n: i32, %lo: ptr", "f64");
-      Ext_C ("@__ada_tio_put_fix64", "%f: ptr, %t: i64, %sn: i64, %sd: i64, %fo: i32, %af: i32, %ex: i32");
-      Ext_C ("@__ada_tio_put_fix64_str", "%d: ptr, %n: i32, %t: i64, %sn: i64, %sd: i64, %af: i32, %ex: i32");
-      Ext_C ("@__ada_tio_get_fix64", "%f: ptr, %w: i32, %sn: i64, %sd: i64, %lo: i64, %hi: i64", "i64");
-      Ext_C ("@__ada_tio_get_fix64_str", "%s: ptr, %fi: i32, %n: i32, %lo: ptr, %sn: i64, %sd: i64, %mn: i64, %mx: i64", "i64");
-      Ext_C ("@__ada_tio_put_enum", "%f: ptr, %lit: ptr, %w: i32, %lc: i32");
-      Ext_C ("@__ada_tio_put_enum_str", "%d: ptr, %n: i32, %lit: ptr, %lc: i32");
-      Ext_C ("@__ada_tio_get_enum", "%f: ptr, %tbl: ptr, %cnt: i32, %isch: i32", "i32");
-      Ext_C ("@__ada_tio_get_enum_str", "%s: ptr, %fi: i32, %n: i32, %tbl: ptr, %cnt: i32, %lo: ptr, %isch: i32", "i32");
-      Ext_C ("@__ada_bio_create", "%f: ptr, %k: i32, %m: i32, %np: ptr, %nl: i32, %fp: ptr, %fl: i32, %esz: i64");
-      Ext_C ("@__ada_bio_open", "%f: ptr, %k: i32, %m: i32, %np: ptr, %nl: i32, %fp: ptr, %fl: i32, %esz: i64");
+      Ext_C ("@__ada_tio_get_i64_str", "%s: ptr, %fi: i32 signext, %n: i32 signext, %lo: ptr", "i64");
+      Ext_C ("@__ada_tio_put_f64", "%f: ptr, %v: f64, %fr: i32 signext, %af: i32 signext, %ex: i32 signext");
+      Ext_C ("@__ada_tio_put_f64_str", "%d: ptr, %n: i32 signext, %v: f64, %af: i32 signext, %ex: i32 signext");
+      Ext_C ("@__ada_tio_get_f64", "%f: ptr, %w: i32 signext", "f64");
+      Ext_C ("@__ada_tio_get_f64_str", "%s: ptr, %fi: i32 signext, %n: i32 signext, %lo: ptr", "f64");
+      Ext_C ("@__ada_tio_put_fix64", "%f: ptr, %t: i64, %sn: i64, %sd: i64, %fo: i32 signext, %af: i32 signext, %ex: i32 signext");
+      Ext_C ("@__ada_tio_put_fix64_str", "%d: ptr, %n: i32 signext, %t: i64, %sn: i64, %sd: i64, %af: i32 signext, %ex: i32 signext");
+      Ext_C ("@__ada_tio_get_fix64", "%f: ptr, %w: i32 signext, %sn: i64, %sd: i64, %lo: i64, %hi: i64", "i64");
+      Ext_C ("@__ada_tio_get_fix64_str", "%s: ptr, %fi: i32 signext, %n: i32 signext, %lo: ptr, %sn: i64, %sd: i64, %mn: i64, %mx: i64", "i64");
+      Ext_C ("@__ada_tio_put_enum", "%f: ptr, %lit: ptr, %w: i32 signext, %lc: i32 signext");
+      Ext_C ("@__ada_tio_put_enum_str", "%d: ptr, %n: i32 signext, %lit: ptr, %lc: i32 signext");
+      Ext_C ("@__ada_tio_get_enum", "%f: ptr, %tbl: ptr, %cnt: i32 signext, %isch: i32 signext", "i32", "signext");
+      Ext_C ("@__ada_tio_get_enum_str", "%s: ptr, %fi: i32 signext, %n: i32 signext, %tbl: ptr, %cnt: i32 signext, %lo: ptr, %isch: i32 signext", "i32", "signext");
+      Ext_C ("@__ada_bio_create", "%f: ptr, %k: i32 signext, %m: i32 signext, %np: ptr, %nl: i32 signext, %fp: ptr, %fl: i32 signext, %esz: i64");
+      Ext_C ("@__ada_bio_open", "%f: ptr, %k: i32 signext, %m: i32 signext, %np: ptr, %nl: i32 signext, %fp: ptr, %fl: i32 signext, %esz: i64");
       Ext_C ("@__ada_seq_read", "%f: ptr, %it: ptr, %esz: i64");
       Ext_C ("@__ada_seq_write", "%f: ptr, %it: ptr, %esz: i64");
-      Ext_C ("@__ada_seq_read_framed_nd", "%f: ptr, %it: ptr, %nd: i32, %lens: ptr, %esz: i64");
-      Ext_C ("@__ada_seq_write_framed_nd", "%f: ptr, %it: ptr, %nd: i32, %lens: ptr, %esz: i64");
-      Ext_C ("@__ada_seq_eof", "%f: ptr", "i8 zeroext");
-      Ext_C ("@__ada_dir_read", "%f: ptr, %it: ptr, %esz: i64, %fr: i64, %hp: i32");
-      Ext_C ("@__ada_dir_write", "%f: ptr, %it: ptr, %esz: i64, %to: i64, %hp: i32");
-      Ext_C ("@__ada_llio_send", "%dev: i32, %dat: ptr", Attrs => "nounwind");
-      Ext_C ("@__ada_llio_recv", "%dev: i32, %dat: ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_seq_read_framed_nd", "%f: ptr, %it: ptr, %nd: i32 signext, %lens: ptr, %esz: i64");
+      Ext_C ("@__ada_seq_write_framed_nd", "%f: ptr, %it: ptr, %nd: i32 signext, %lens: ptr, %esz: i64");
+      Ext_C ("@__ada_seq_eof", "%f: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_dir_read", "%f: ptr, %it: ptr, %esz: i64, %fr: i64, %hp: i32 signext");
+      Ext_C ("@__ada_dir_write", "%f: ptr, %it: ptr, %esz: i64, %to: i64, %hp: i32 signext");
+      Ext_C ("@__ada_llio_send", "%dev: i32 signext, %dat: ptr", Attrs => "nounwind");
+      Ext_C ("@__ada_llio_recv", "%dev: i32 signext, %dat: ptr", Attrs => "nounwind");
       Ext_C ("@__ada_dir_set_index", "%f: ptr, %to: i64");
-      Ext_C ("@__ada_dir_index", "%f: ptr", "i32");
-      Ext_C ("@__ada_dir_size", "%f: ptr", "i32");
-      Ext_C ("@__ada_dir_eof", "%f: ptr", "i8 zeroext");
-      -- Chapter 9 Tasking Runtime (ada_task.c)
+      Ext_C ("@__ada_dir_index", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_dir_size", "%f: ptr", "i32", "signext");
+      Ext_C ("@__ada_dir_eof", "%f: ptr", "i8", "zeroext");
+      -- Chapter 9 Tasking Runtime (ada_rt_task.adb)
       Ext_C ("@__ada_global_master", Ret => "ptr", Attrs => "nounwind");
       Ext_C ("@__ada_task_self", Ret => "ptr", Attrs => "nounwind");
       Ext_C ("@__ada_master_enter", Ret => "ptr");
@@ -622,32 +636,32 @@ package body Cg_State is
       Ext_C ("@__ada_cal_add", "%t: i64, %d: i64", "i64");
       Ext_C ("@__ada_cal_sub_dur", "%t: i64, %d: i64", "i64");
       Ext_C ("@__ada_cal_sub_time", "%t1: i64, %t2: i64", "i64");
-      Ext_C ("@__ada_task_create", "%m: ptr, %fn: ptr, %env: ptr, %ne: i32", "ptr");
-      Ext_C ("@__ada_task_create_and_activate", "%m: ptr, %fn: ptr, %env: ptr, %ne: i32", "ptr");
+      Ext_C ("@__ada_task_create", "%m: ptr, %fn: ptr, %env: ptr, %ne: i32 signext", "ptr");
+      Ext_C ("@__ada_task_create_and_activate", "%m: ptr, %fn: ptr, %env: ptr, %ne: i32 signext", "ptr");
       Ext_C ("@__ada_task_set_elab_flag", "%t: ptr, %f: ptr");
       Ext_C ("@__ada_task_set_group", "%t: ptr, %gid: i64");
       Ext_C ("@__ada_master_activate_group", "%m: ptr, %gid: i64");
       Ext_C ("@__ada_task_activated", "%t: ptr", Attrs => "nounwind");
       Ext_C ("@__ada_task_activation_failed", "%t: ptr", Attrs => "nounwind");
       Ext_C ("@__ada_task_abort", "%t: ptr", Attrs => "nounwind");
-      Ext_C ("@__ada_task_abort_list", "%ts: ptr, %n: i32", Attrs => "nounwind");
+      Ext_C ("@__ada_task_abort_list", "%ts: ptr, %n: i32 signext", Attrs => "nounwind");
       Ext_C ("@__ada_check_abort", Attrs => "nounwind");
-      Ext_C ("@__ada_task_set_priority", "%t: ptr, %p: i32", Attrs => "nounwind");
-      Ext_C ("@__ada_set_main_priority", "%p: i32", Attrs => "nounwind");
+      Ext_C ("@__ada_task_set_priority", "%t: ptr, %p: i32 signext", Attrs => "nounwind");
+      Ext_C ("@__ada_set_main_priority", "%p: i32 signext", Attrs => "nounwind");
       Ext_C ("@__ada_get_active_master", Ret => "ptr", Attrs => "nounwind");
       Ext_C ("@__ada_set_active_master", "%m: ptr", "ptr", "nounwind");
       Ext_C ("@__ada_task_set_stack_size", "%t: ptr, %sz: i64", Attrs => "nounwind");
       Ext_C ("@__ada_task_completed", "%t: ptr", Attrs => "nounwind");
-      Ext_C ("@__ada_task_callable", "%t: ptr", "i8 zeroext", "nounwind");
-      Ext_C ("@__ada_task_terminated", "%t: ptr", "i8 zeroext", "nounwind");
-      Ext_C ("@__ada_entry_count", "%t: ptr, %ei: i32", "i32", "nounwind");
+      Ext_C ("@__ada_task_callable", "%t: ptr", "i8", "nounwind, zeroext");
+      Ext_C ("@__ada_task_terminated", "%t: ptr", "i8", "nounwind, zeroext");
+      Ext_C ("@__ada_entry_count", "%t: ptr, %ei: i32 signext", "i32", "nounwind, signext");
       Ext_C ("@__ada_delay", "%ns: i64", Attrs => "nounwind");
-      Ext_C ("@__ada_entry_call", "%t: ptr, %ei: i32, %pkt: ptr");
-      Ext_C ("@__ada_entry_call_cond", "%t: ptr, %ei: i32, %pkt: ptr", "i8 zeroext");
-      Ext_C ("@__ada_entry_call_timed", "%t: ptr, %ei: i32, %pkt: ptr, %ns: i64", "i8 zeroext");
-      Ext_C ("@__ada_accept_begin", "%t: ptr, %ei: i32, %pout: ptr", "ptr");
+      Ext_C ("@__ada_entry_call", "%t: ptr, %ei: i32 signext, %pkt: ptr");
+      Ext_C ("@__ada_entry_call_cond", "%t: ptr, %ei: i32 signext, %pkt: ptr", "i8", "zeroext");
+      Ext_C ("@__ada_entry_call_timed", "%t: ptr, %ei: i32 signext, %pkt: ptr, %ns: i64", "i8", "zeroext");
+      Ext_C ("@__ada_accept_begin", "%t: ptr, %ei: i32 signext, %pout: ptr", "ptr");
       Ext_C ("@__ada_accept_end", "%t: ptr, %c: ptr, %ex: ptr", Attrs => "nounwind");
-      Ext_C ("@__ada_select_wait", "%t: ptr, %na: i32, %ak: ptr, %ei: ptr, %dl: ptr, %he: i32, %po: ptr, %co: ptr", "i32");
+      Ext_C ("@__ada_select_wait", "%t: ptr, %na: i32 signext, %ak: ptr, %ei: ptr, %dl: ptr, %he: i32 signext, %po: ptr, %co: ptr", "i32", "signext");
    end Ensure_Runtime_Externs;
 
    procedure Register_Task_Spec
@@ -1001,7 +1015,7 @@ package body Cg_State is
                                  declare
                                     PSym : constant String := "@__ada_ep_" & Tree_Key_Str (EID) & To_String (Ctx.Gen_Inst_Tag);
                                  begin
-                                    Add_Type_Decl (Ctx.E, "type " & PSym & " = { " & To_String (Fields) & " }");
+                                    Add_Type_Decl (Ctx.E, Format_Agg_Type (PSym, "struct", To_String (Fields)));
                                     EI.Pkt_Type   := To_Unbounded_String (PSym);
                                     EI.Has_Params := True;
                                  end;
@@ -1085,15 +1099,14 @@ package body Cg_State is
    end Emit_Enclosing_Task_Self_By_Key;
 
    function Get_Arr_Desc_Type (Ctx : Context; NDims : Natural) return String is
-      ND   : constant Natural := Max_Nat (1, Min_Nat (NDims, Max_Array_Dims));
-      Name : constant String := "@__ada_arr_desc_" & Img (ND);
-      Decl : Unbounded_String := To_Unbounded_String ("type " & Name & " = { ptr");
+      ND     : constant Natural := Max_Nat (1, Min_Nat (NDims, Max_Array_Dims));
+      Name   : constant String := "@__ada_arr_desc_" & Img (ND);
+      Fields : Unbounded_String := To_Unbounded_String ("ptr");
    begin
       for I in 1 .. ND loop
-         Append (Decl, ", i64, i64");
+         Append (Fields, ", i64, i64");
       end loop;
-      Append (Decl, " }");
-      Add_Type_Decl (Ctx.E, To_String (Decl));
+      Add_Type_Decl (Ctx.E, Format_Agg_Type (Name, "struct", To_String (Fields)));
       return Name;
    end Get_Arr_Desc_Type;
 
@@ -1130,7 +1143,7 @@ package body Cg_State is
 
    procedure Ensure_Std_Exc_Extern (Ctx : Context; Sym : String) is
    begin
-      Add_Global_Decl (Ctx.E, Sym, "extern " & Sym & " = data i8, align 1");
+      Add_Global_Decl (Ctx.E, Sym, Format_Extern_Data (Sym, "i8", 1, Read_Only => True));
    end Ensure_Std_Exc_Extern;
 
    function Constraint_Error_Tag (Ctx : Context) return String is
@@ -1229,7 +1242,7 @@ package body Cg_State is
                   Sym   : constant String := "@__ada_exc_" & QName & "_" & Tree_Key_Str (Can) & To_String (Ctx.Gen_Inst_Tag);
                begin
                   Add_Data_Decl (Ctx.E, Sym,
-                    Sym & " = data align 1 { """ & Escape_Pir_String (Name) & "\0"" }");
+                    Format_Rodata_Bytes ("", Sym, """" & Escape_Pir_String (Name) & "\0""", 1));
                   U32_Str_Maps.Include (Ctx.Gen_Local_Exc_Tags, Key, To_Unbounded_String (Sym));
                   return Sym;
                end;
@@ -1253,7 +1266,7 @@ package body Cg_State is
          Sym   : constant String := "@__ada_exc_" & QName & "_" & Tree_Key_Str (Can);
       begin
          Add_Data_Decl (Ctx.E, Sym,
-           Sym & " = data align 1 { """ & Escape_Pir_String (Name) & "\0"" }");
+           Format_Rodata_Bytes ("", Sym, """" & Escape_Pir_String (Name) & "\0""", 1));
          U32_Str_Maps.Include (Ctx.Exc_Tags, Key, To_Unbounded_String (Sym));
          return Sym;
       end;
@@ -1499,7 +1512,7 @@ package body Cg_State is
                      else
                         V_Off := Align_Up (V_Off, V_Al);
                      end if;
-                     Add_Type_Decl (Ctx.E, "type " & VSym & " = { " & To_String (VF_Str) & " }");
+                     Add_Type_Decl (Ctx.E, Format_Agg_Type (VSym, "struct", To_String (VF_Str)));
                      if VCount > 0 then
                         Append (U_Fields, ", ");
                      end if;
@@ -1513,7 +1526,7 @@ package body Cg_State is
             Out_Keys := Res_Keys;
             if VCount > 0 then
                U_Max_Sz := Align_Up (U_Max_Sz, U_Max_Al);
-               Add_Type_Decl (Ctx.E, "type " & Union_Sym & " = union { " & To_String (U_Fields) & " }");
+               Add_Type_Decl (Ctx.E, Format_Agg_Type (Union_Sym, "union", To_String (U_Fields)));
                Out_Max_Sz := U_Max_Sz;
                Out_Max_Al := U_Max_Al;
             else
@@ -1577,7 +1590,7 @@ package body Cg_State is
       Info.Align := 8;
 
       if Is_Void_Tree (Base_Rec) or else KIND (Base_Rec) /= DN_RECORD then
-         Add_Type_Decl (Ctx.E, "type " & TName & " = { i64 }");
+         Add_Type_Decl (Ctx.E, Format_Agg_Type (TName, "struct", "i64"));
          Info.Byte_Size := 8;
          Info.Align := 8;
          if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
@@ -1747,7 +1760,7 @@ package body Cg_State is
                end if;
                -- P3-6.5: Honor explicit `for R'Size use N;` if larger than placed fields
                Max_End := Max_Nat (Max_End, Min_Bytes_From_SM_Size (Base_Rec));
-               -- Round Rep_Al up to a valid power-of-two alignment for PIR `type @T = { ... }, align N`
+               -- Round Rep_Al up to a valid power-of-two alignment for PIR `.type @T, struct, align N`
                declare
                   P2_Al : Natural := 1;
                begin
@@ -1758,11 +1771,10 @@ package body Cg_State is
                end;
                Offset := Align_Up (Max_End, Rep_Al);
                Max_Al := Rep_Al;
-               -- H12: Emit PIR v1.0.0 explicit-offset `layout(size S, align A) { @off: T, ... }`
+               -- H12: Emit PIR v1.0.0 explicit-offset `.type @T, layout, size S, align A`
                -- so C ABI lowering (ARM64 HFA, SysV x64 SSE/INT) classifies rep'd records accurately!
                declare
-                  LF_Buf   : Unbounded_String;
-                  First_LF : Boolean := True;
+                  LF_Buf : Unbounded_String;
 
                   procedure Append_LF (CID : TREE) is
                      Can_C : constant TREE := Canonical_Def (CID);
@@ -1784,11 +1796,7 @@ package body Cg_State is
                           and then FSz > 0
                           and then FE.Byte_Offset + FSz <= Offset
                         then
-                           if not First_LF then
-                              Append (LF_Buf, ", ");
-                           end if;
-                           First_LF := False;
-                           Append (LF_Buf, "@" & Img (FE.Byte_Offset) & ": " & FPT);
+                           Append (LF_Buf, "    .at " & Img (FE.Byte_Offset) & ", " & FPT & ASCII.LF);
                         end if;
                      end;
                   end Append_LF;
@@ -1798,12 +1806,11 @@ package body Cg_State is
                   Append_All_LF (D (SM_COMP_LIST, Base_Rec), Include_Discs => True);
                   if Length (LF_Buf) > 0 then
                      Add_Type_Decl (Ctx.E,
-                       "type " & TName & " = layout(size " & Img (Offset) & ", align " & Img (Max_Al) &
-                       ") { " & To_String (LF_Buf) & " }");
+                       ".type " & TName & ", layout, size " & Img (Offset) & ", align " & Img (Max_Al) &
+                       ASCII.LF & To_String (LF_Buf) & ".endtype");
                   else
                      Add_Type_Decl (Ctx.E,
-                       "type " & TName & " = { [" & Img (Offset) & " x i8] }" &
-                       A83_Strings.Sel_Str (Max_Al > 1, ", align " & Img (Max_Al), ""));
+                       Format_Agg_Type (TName, "struct", "array(" & Img (Offset) & ", i8)", Align => Max_Al));
                   end if;
                end;
                Info.Byte_Size := Offset;
@@ -1831,12 +1838,12 @@ package body Cg_State is
          Min_B : constant Natural := Align_Up (Min_Bytes_From_SM_Size (Base_Rec), Max_Al);
       begin
          if Min_B > Offset then
-            Append (Fields_S, ", [" & Img (Min_B - Offset) & " x i8]");
+            Append (Fields_S, ", array(" & Img (Min_B - Offset) & ", i8)");
             Offset := Min_B;
          end if;
       end;
 
-      Add_Type_Decl (Ctx.E, "type " & TName & " = { " & To_String (Fields_S) & " }");
+      Add_Type_Decl (Ctx.E, Format_Agg_Type (TName, "struct", To_String (Fields_S)));
       Info.Byte_Size := Offset;
       Info.Align := Max_Al;
       U32_Sets.Exclude (Ctx.In_Progress_Recs, Key);
@@ -2056,7 +2063,8 @@ package body Cg_State is
                               Tot_Bytes := Min_B;
                            else
                               Add_Type_Decl (Ctx.E,
-                                "type " & TName & " = { [" & Img (N_Elems) & " x " & E_Pir & "], [" & Img (Min_B - Tot_Bytes) & " x i8] }");
+                                Format_Agg_Type (TName, "struct",
+                                  "array(" & Img (N_Elems) & ", " & E_Pir & "), array(" & Img (Min_B - Tot_Bytes) & ", i8)"));
                               Tot_Bytes := Min_B;
                               Info.Pir_Type := To_Unbounded_String (TName);
                               Info.Byte_Size := Natural (Tot_Bytes);
@@ -2070,10 +2078,10 @@ package body Cg_State is
                      if Tot_Bytes <= 67_108_864 then
                         if Info.Is_Bit_Packed then
                            Add_Type_Decl (Ctx.E,
-                             "type " & TName & " = [" & Img (Tot_Bytes) & " x i8]");
+                             ".type " & TName & ", array, " & Img (Tot_Bytes) & ", i8");
                         else
                            Add_Type_Decl (Ctx.E,
-                             "type " & TName & " = [" & Img (N_Elems) & " x " & E_Pir & "]");
+                             ".type " & TName & ", array, " & Img (N_Elems) & ", " & E_Pir);
                         end if;
                         Info.Pir_Type := To_Unbounded_String (TName);
                         Info.Byte_Size := Natural (Tot_Bytes);
@@ -2297,19 +2305,276 @@ package body Cg_State is
       return "";
    end Get_C_Export_Name;
 
-   function C_Ret_Ext_Attr (Ctx : Context; Ret_Type : TREE) return String is
-      RTI : constant Type_Info := Get_Type_Info (Ctx, Ret_Type);
-      PT  : constant String := To_String (RTI.Pir_Type);
+   function C_Param_Ext_Attr (Ctx : Context; Param_Type : TREE) return String is
+      PTI : constant Type_Info := Get_Type_Info (Ctx, Param_Type);
+      PT  : constant String := To_String (PTI.Pir_Type);
    begin
-      if RTI.Kind = TK_Scalar and then (PT = "i8" or else PT = "i16") then
-         if Is_Unsigned_Scalar (Ret_Type, PT) then
+      if PTI.Kind = TK_Scalar and then (PT = "i8" or else PT = "i16" or else PT = "i32") then
+         if Is_Unsigned_Scalar (Param_Type, PT) then
             return " zeroext";
          else
             return " signext";
          end if;
       end if;
       return "";
+   end C_Param_Ext_Attr;
+
+   function C_Ret_Ext_Attr (Ctx : Context; Ret_Type : TREE) return String is
+      RTI : constant Type_Info := Get_Type_Info (Ctx, Ret_Type);
+      PT  : constant String := To_String (RTI.Pir_Type);
+   begin
+      if RTI.Kind = TK_Scalar and then (PT = "i8" or else PT = "i16" or else PT = "i32") then
+         if Is_Unsigned_Scalar (Ret_Type, PT) then
+            return ", zeroext";
+         else
+            return ", signext";
+         end if;
+      end if;
+      return "";
    end C_Ret_Ext_Attr;
+
+   function Ensure_Dbg_Base
+     (Ctx  : Context;
+      Id   : String;
+      Name : String;
+      Bits : Natural;
+      Enc  : String) return String
+   is
+   begin
+      Pir_Emit.Add_Dbg_Decl
+        (Ctx.E, Id,
+         ".dbg_base " & Id & ", name=""" & Escape_Pir_String (Name) &
+         """, bits=" & Img (Bits) & ", enc=" & Enc);
+      return Id;
+   end Ensure_Dbg_Base;
+
+   function Get_Dbg_Type_Id (Ctx : Context; Ada_Type : TREE) return String is
+      R : constant TREE := Subst_Resolve_Type (Ctx, Ada_Type);
+   begin
+      if Is_Void_Tree (R) then
+         return Ensure_Dbg_Base (Ctx, "!t_ptr", "Address", 64, "address");
+      end if;
+      declare
+         TI : constant Type_Info := Get_Type_Info (Ctx, R);
+         PT : constant String := To_String (TI.Pir_Type);
+      begin
+         if TI.Kind /= TK_Scalar or else PT = "ptr" then
+            return Ensure_Dbg_Base (Ctx, "!t_ptr", "Address", 64, "address");
+         elsif Is_Boolean_Type (R) then
+            return Ensure_Dbg_Base (Ctx, "!t_bool", "Boolean", 8, "bool");
+         elsif Is_Character_Type (R) then
+            return Ensure_Dbg_Base (Ctx, "!t_char", "Character", 8, "char");
+         elsif PT = "f32" then
+            return Ensure_Dbg_Base (Ctx, "!t_f32", "Float", 32, "float");
+         elsif PT = "f64" then
+            return Ensure_Dbg_Base (Ctx, "!t_f64", "Long_Float", 64, "float");
+         else
+            declare
+               Uns  : constant Boolean := Is_Unsigned_Scalar (R, PT);
+               Bits : Natural := 32;
+               BId  : Unbounded_String;
+            begin
+               if PT = "i8" then
+                  Bits := 8;
+               elsif PT = "i16" then
+                  Bits := 16;
+               elsif PT = "i64" then
+                  Bits := 64;
+               end if;
+               if Uns then
+                  BId := To_Unbounded_String
+                    (Ensure_Dbg_Base (Ctx, "!t_u" & Img (Bits), "u" & Img (Bits), Bits, "unsigned"));
+               else
+                  BId := To_Unbounded_String
+                    (Ensure_Dbg_Base (Ctx, "!t_i" & Img (Bits), "i" & Img (Bits), Bits, "signed"));
+               end if;
+               if Is_Discrete_Type (R) and then (KIND (R) = DN_INTEGER or else KIND (R) = DN_ENUMERATION) then
+                  declare
+                     St     : Boolean := False;
+                     Lo, Hi : Integer_64 := 0;
+                  begin
+                     Get_Discrete_Bounds (R, St, Lo, Hi);
+                     if St and then Lo <= Hi and then not Is_Void_Tree (D (SM_RANGE, R)) then
+                        declare
+                           SR_Id : constant String := "!t_sr_" & Tree_Key_Str (R);
+                           SN    : TREE := CONST_VOID;
+                           TName : Unbounded_String := To_Unbounded_String ("subtype_" & Tree_Key_Str (R));
+                        begin
+                           if KIND (R) in CLASS_NON_TASK then
+                              SN := D (XD_SOURCE_NAME, R);
+                              if not Is_Void_Tree (SN) and then Sym_Name (SN)'Length > 0 then
+                                 TName := To_Unbounded_String (Sym_Name (SN));
+                              end if;
+                           end if;
+                           Pir_Emit.Add_Dbg_Decl
+                             (Ctx.E, SR_Id,
+                              ".dbg_subrange " & SR_Id & ", name=""" & Escape_Pir_String (To_String (TName)) &
+                              """, base=" & To_String (BId) &
+                              ", lo=" & Img (Long_Integer (Lo)) &
+                              ", hi=" & Img (Long_Integer (Hi)));
+                           return SR_Id;
+                        end;
+                     end if;
+                  end;
+               end if;
+               return To_String (BId);
+            end;
+         end if;
+      end;
+   end Get_Dbg_Type_Id;
+
+   function Begin_Dbg_Proc
+     (Ctx       : Context;
+      Ada_Name  : String;
+      Link_Sym  : String;
+      Node      : TREE;
+      Spec_Node : TREE;
+      Is_Func   : Boolean;
+      Ret_Comp  : Boolean;
+      Ret_Type  : TREE) return String
+   is
+      N       : Natural;
+      FT_Id   : Unbounded_String;
+      SP_Id   : Unbounded_String;
+      Ret_Str : Unbounded_String := To_Unbounded_String ("void");
+      P_Buf   : Unbounded_String;
+      First_P : Boolean := True;
+      Line    : Natural := 1;
+      Col     : Natural := 1;
+      Valid   : Boolean := False;
+      Link_S  : Unbounded_String;
+   begin
+      if not Ctx.Emit_Debug then
+         Ctx.Cur_Dbg_Scope := Null_Unbounded_String;
+         return "";
+      end if;
+      N := Ctx.Dbg_Counter;
+      Ctx.Dbg_Counter := N + 1;
+      FT_Id := To_Unbounded_String ("!t_fn_" & Img (N));
+      SP_Id := To_Unbounded_String ("!sp_" & Img (N));
+      if Is_Func and then not Ret_Comp and then not Is_Void_Tree (Ret_Type) then
+         Ret_Str := To_Unbounded_String (Get_Dbg_Type_Id (Ctx, Ret_Type));
+      end if;
+      if not Is_Void_Tree (Spec_Node) and then not Is_Void_Tree (D (AS_PARAM_S, Spec_Node)) then
+         declare
+            PL : SEQ_TYPE := LIST (D (AS_PARAM_S, Spec_Node));
+            P  : TREE;
+         begin
+            while not IS_EMPTY (PL) loop
+               POP (PL, P);
+               declare
+                  NS  : SEQ_TYPE := LIST (D (AS_SOURCE_NAME_S, P));
+                  PID : TREE;
+               begin
+                  while not IS_EMPTY (NS) loop
+                     POP (NS, PID);
+                     declare
+                        DT : constant String := Get_Dbg_Type_Id (Ctx, Subst_Tree (Ctx, D (SM_OBJ_TYPE, PID)));
+                     begin
+                        if not First_P then
+                           Append (P_Buf, ", ");
+                        end if;
+                        First_P := False;
+                        Append (P_Buf, DT);
+                     end;
+                  end loop;
+               end;
+            end loop;
+         end;
+      end if;
+      Pir_Emit.Add_Dbg_Decl
+        (Ctx.E, To_String (FT_Id),
+         ".dbg_proc_type " & To_String (FT_Id) & ", ret=" & To_String (Ret_Str) &
+         ", params=(" & To_String (P_Buf) & ")");
+      Get_Source_Pos (Node, Line, Col, Valid);
+      if not Valid or else Line = 0 then
+         Line := 1;
+      end if;
+      if Link_Sym'Length > 0 and then Link_Sym (Link_Sym'First) = '@' then
+         Link_S := To_Unbounded_String (Link_Sym (Link_Sym'First + 1 .. Link_Sym'Last));
+      else
+         Link_S := To_Unbounded_String (Link_Sym);
+      end if;
+      Pir_Emit.Add_Dbg_Decl
+        (Ctx.E, To_String (SP_Id),
+         ".dbg_proc " & To_String (SP_Id) &
+         ", name=""" & Escape_Pir_String (Ada_Name) &
+         """, link=""" & Escape_Pir_String (To_String (Link_S)) &
+         """, file=0, line=" & Img (Line) &
+         ", type=" & To_String (FT_Id) & ", scope=!cu0");
+      Ctx.Cur_Dbg_Scope := SP_Id;
+      return ", !dbg " & To_String (SP_Id);
+   end Begin_Dbg_Proc;
+
+   procedure Emit_Dbg_Loc (Ctx : Context; Node : TREE) is
+      Line  : Natural := 0;
+      Col   : Natural := 1;
+      Valid : Boolean := False;
+   begin
+      if not Ctx.Emit_Debug or else Length (Ctx.Cur_Dbg_Scope) = 0 then
+         return;
+      end if;
+      Get_Source_Pos (Node, Line, Col, Valid);
+      if Valid and then Line > 0 then
+         Pir_Emit.Emit_Loc (Ctx.E, 0, Line, Col, To_String (Ctx.Cur_Dbg_Scope));
+      end if;
+   end Emit_Dbg_Loc;
+
+   procedure Emit_Dbg_Var
+     (Ctx         : Context;
+      Var_Id      : TREE;
+      Ada_Type    : TREE;
+      Slot_Or_Val : String;
+      Is_Addr     : Boolean;
+      Arg_Idx     : Natural := 0)
+   is
+      N     : Natural;
+      V_Id  : Unbounded_String;
+      Line  : Natural := 1;
+      Col   : Natural := 1;
+      Valid : Boolean := False;
+   begin
+      if not Ctx.Emit_Debug or else Length (Ctx.Cur_Dbg_Scope) = 0
+        or else Is_Void_Tree (Var_Id)
+        or else Slot_Or_Val'Length = 0
+      then
+         return;
+      end if;
+      if Slot_Or_Val (Slot_Or_Val'First) /= '%' then
+         return;
+      end if;
+      declare
+         VName : constant String := Sym_Name (Var_Id);
+      begin
+         if VName'Length = 0 then
+            return;
+         end if;
+         N := Ctx.Dbg_Counter;
+         Ctx.Dbg_Counter := N + 1;
+         V_Id := To_Unbounded_String ("!v_" & Img (N));
+         Get_Source_Pos (Var_Id, Line, Col, Valid);
+         if not Valid or else Line = 0 then
+            Line := 1;
+         end if;
+         declare
+            DTy      : constant String := Get_Dbg_Type_Id (Ctx, Ada_Type);
+            Arg_Part : constant String := A83_Strings.Sel_Str (Arg_Idx > 0, ", arg=" & Img (Arg_Idx), "");
+         begin
+            Pir_Emit.Add_Dbg_Decl
+              (Ctx.E, To_String (V_Id),
+               ".dbg_var " & To_String (V_Id) &
+               ", name=""" & Escape_Pir_String (VName) &
+               """, type=" & DTy &
+               ", file=0, line=" & Img (Line) &
+               ", scope=" & To_String (Ctx.Cur_Dbg_Scope) & Arg_Part);
+            if Is_Addr then
+               Emit_Entry_Alloca (Ctx.E, ".dbg_declare " & To_String (V_Id) & ", " & Slot_Or_Val);
+            else
+               Emit_Inst (Ctx.E, ".dbg_value " & To_String (V_Id) & ", " & Slot_Or_Val);
+            end if;
+         end;
+      end;
+   end Emit_Dbg_Var;
 
    function Mangle_Subp_Name
      (Ctx        : Context;
@@ -2553,16 +2818,16 @@ package body Cg_State is
          begin
             if Ret_Type'Length = 0 or else Ret_Type = "void" then
                Emit_Term (Ctx.E,
-                 "invoke " & Func_Sym & "(" & Args_Str & ") then " & Ok_Lbl &
-                 " unwind " & Hdl_Lbl & "(exn)");
+                 "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
+                 ", unwind " & Hdl_Lbl & "(exn)");
                Emit_Label (Ctx.E, Ok_Lbl);
             else
                declare
                   R : constant String := Next_Reg (Ctx.E, "rv");
                begin
                   Emit_Term (Ctx.E,
-                    "invoke " & Func_Sym & "(" & Args_Str & ") then " & Ok_Lbl &
-                    "(ret) unwind " & Hdl_Lbl & "(exn)");
+                    "invoke " & Func_Sym & "(" & Args_Str & "), then " & Ok_Lbl &
+                    "(ret), unwind " & Hdl_Lbl & "(exn)");
                   Emit_Label (Ctx.E, Ok_Lbl, R & ": " & Ret_Type);
                   Res_Reg := To_Unbounded_String (R);
                end;
@@ -2724,7 +2989,7 @@ package body Cg_State is
                               Add_P (PN, "ptr");
                            else
                               if Is_C_Interface then
-                                 Add_P (PN, To_String (TI.Pir_Type) & C_Ret_Ext_Attr (Ctx, PT));
+                                 Add_P (PN, To_String (TI.Pir_Type) & C_Param_Ext_Attr (Ctx, PT));
                               else
                                  Add_P (PN, To_String (TI.Pir_Type));
                               end if;
@@ -2780,13 +3045,13 @@ package body Cg_State is
          declare
             Sig_Tys : constant String :=
               "(" & Build_Param_Sig (Ctx, Info.Spec_Node, False, Info.Ret_Composite, Info.Ret_Type, False, Is_C_Interface => True)
-              & ") -> " & To_String (Ret) & To_String (Ret_Attr);
+              & ") : " & To_String (Ret) & To_String (Ret_Attr);
          begin
             Str_Str_Maps.Include (Ctx.C_Extern_Sigs, To_Unbounded_String (Sym), To_Unbounded_String (Sig_Tys));
          end;
       end if;
       Add_Extern_Func (Ctx.E, Sym,
-        "extern func " & Sym & "(" & Params & ") -> " & To_String (Ret) & " cc " & CC & To_String (Ret_Attr));
+        ".proc extern " & Sym & " (" & Params & ") : " & To_String (Ret) & ", cc " & CC & To_String (Ret_Attr));
    end Ensure_Extern_Subp;
 
    -- Centralized static-link chain walker: returns the frame pointer & Frame_Type of Target_Owner

@@ -1,3 +1,10 @@
-target "aarch64-apple-darwin"
-@g = global section ",__data" i32 = 1
-export func @main() -> i32 { .entry: ret 0 }
+.target "aarch64-apple-darwin"
+
+.data @g, i32, section ",__data"
+    .i32 1
+.enddata
+
+.proc export @main () : i32
+entry:
+    ret 0
+.endproc

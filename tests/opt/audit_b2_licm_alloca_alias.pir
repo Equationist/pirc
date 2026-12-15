@@ -1,60 +1,54 @@
-// MODE: LIR
-// OPT_LEVEL: -O2
-// EXPECT_RET: 0
-// EXPECT_IN_LOOP: load.i32
-// Regression (B2): LICM alloca escape analysis must stay aligned with
-// pir_alias_decompose so bitcast and >32-step ptr_add chains to the same
-// stack alloca never yield false PIR_ALIAS_NO.
+; MODE: LIR
+; OPT_LEVEL: -O2
+; EXPECT_RET: 0
+; EXPECT_IN_LOOP: load.i32
+; Regression (B2): LICM alloca escape analysis must stay aligned with
+; pir_alias_decompose so bitcast and >32-step ptr_add chains to the same
+; stack alloca never yield false PIR_ALIAS_NO.
 
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @bitcast_alias_loop(%n: i32) -> i32 noinline nounwind {
-.entry:
+.proc @bitcast_alias_loop (%n: i32) : i32, nounwind, noinline
+entry:
     %a = alloca.ptr 8, align 4
     store.i32 0, %a, align 4
     %bc = bitcast.ptr %a
-    jmp .loop(1, 0)
-
-.loop(%i: i32, %acc: i32):
+    jmp loop(1, 0)
+loop (%i: i32, %acc: i32):
     %done = cmp_gt_s.i32 %i, %n
-    br %done, .exit(%acc), .body
-
-.body:
+    br %done, exit(%acc), body
+body:
     store.i32 %i, %bc, align 4
     %v = load.i32 %a, align 4
-    %acc1 = add.i32 %acc, %v [wrap]
-    %i1 = add.i32 %i, 1 [wrap]
-    jmp .loop(%i1, %acc1)
-
-.exit(%res: i32):
+    %acc1 = add.i32 %acc, %v
+    %i1 = add.i32 %i, 1
+    jmp loop(%i1, %acc1)
+exit (%res: i32):
     ret %res
-}
+.endproc
 
-func @bitcast_int_roundtrip_loop(%n: i32) -> i32 noinline nounwind {
-.entry:
+.proc @bitcast_int_roundtrip_loop (%n: i32) : i32, nounwind, noinline
+entry:
     %a = alloca.ptr 8, align 4
     store.i32 0, %a, align 4
     %ai = bitcast.i64 %a
     %bc = bitcast.ptr %ai
-    jmp .loop(1, 0)
-
-.loop(%i: i32, %acc: i32):
+    jmp loop(1, 0)
+loop (%i: i32, %acc: i32):
     %done = cmp_gt_s.i32 %i, %n
-    br %done, .exit(%acc), .body
-
-.body:
+    br %done, exit(%acc), body
+body:
     store.i32 %i, %bc, align 4
     %v = load.i32 %a, align 4
-    %acc1 = add.i32 %acc, %v [wrap]
-    %i1 = add.i32 %i, 1 [wrap]
-    jmp .loop(%i1, %acc1)
-
-.exit(%res: i32):
+    %acc1 = add.i32 %acc, %v
+    %i1 = add.i32 %i, 1
+    jmp loop(%i1, %acc1)
+exit (%res: i32):
     ret %res
-}
+.endproc
 
-func @deep_gep_alias_loop(%n: i32, %z: i64) -> i32 noinline nounwind {
-.entry:
+.proc @deep_gep_alias_loop (%n: i32, %z: i64) : i32, nounwind, noinline
+entry:
     %a = alloca.ptr 8, align 4
     store.i32 0, %a, align 4
     %p01 = ptr_add.i64 %a, %z
@@ -90,25 +84,22 @@ func @deep_gep_alias_loop(%n: i32, %z: i64) -> i32 noinline nounwind {
     %p31 = ptr_add.i64 %p30, %z
     %p32 = ptr_add.i64 %p31, %z
     %p33 = ptr_add.i64 %p32, %z
-    jmp .loop(1, 0)
-
-.loop(%i: i32, %acc: i32):
+    jmp loop(1, 0)
+loop (%i: i32, %acc: i32):
     %done = cmp_gt_s.i32 %i, %n
-    br %done, .exit(%acc), .body
-
-.body:
+    br %done, exit(%acc), body
+body:
     store.i32 %i, %p33, align 4
     %v = load.i32 %a, align 4
-    %acc1 = add.i32 %acc, %v [wrap]
-    %i1 = add.i32 %i, 1 [wrap]
-    jmp .loop(%i1, %acc1)
-
-.exit(%res: i32):
+    %acc1 = add.i32 %acc, %v
+    %i1 = add.i32 %i, 1
+    jmp loop(%i1, %acc1)
+exit (%res: i32):
     ret %res
-}
+.endproc
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %r1 = call @bitcast_alias_loop(4)
     %r2 = call @bitcast_int_roundtrip_loop(4)
     %r3 = call @deep_gep_alias_loop(4, 0)
@@ -119,4 +110,4 @@ export func @main() -> i32 cc "c" nounwind {
     %all = and.i8 %a1, %ok3
     %ret = select.i32 %all, 0, 1
     ret %ret
-}
+.endproc

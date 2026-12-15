@@ -21,7 +21,58 @@ static bool target_eq(const PirBranchTarget *a, const PirBranchTarget *b) {
     return true;
 }
 
-static bool fold_const_terminators(PirFunction *fn) {
+static void switch_norm_u128(uint64_t lo, uint64_t hi, bool is_neg, uint32_t bits,
+                             uint64_t *out_lo, uint64_t *out_hi) {
+    if (is_neg) {
+        uint64_t nlo = ~lo + 1u;
+        uint64_t cy  = (nlo == 0u) ? 1u : 0u;
+        lo = nlo;
+        hi = ~hi + cy;
+    }
+    if (bits < 64u) {
+        lo &= pir_mask_bits(bits);
+        hi = 0u;
+    } else if (bits == 64u) {
+        hi = 0u;
+    }
+    *out_lo = lo;
+    *out_hi = hi;
+}
+
+static void switch_signed_key(uint64_t *lo, uint64_t *hi, uint32_t bits) {
+    if (bits == 128u) {
+        *hi ^= UINT64_C(1) << 63u;
+    } else if (bits > 0u && bits <= 64u) {
+        *lo ^= UINT64_C(1) << (bits - 1u);
+    }
+}
+
+static bool switch_u128_le(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+    return (a_hi < b_hi) || (a_hi == b_hi && a_lo <= b_lo);
+}
+
+static bool switch_case_matches(const PirSwitchCase *sc, uint64_t mv_lo, uint64_t mv_hi,
+                                uint32_t bits) {
+    uint64_t ulo_lo = 0u, ulo_hi = 0u;
+    switch_norm_u128(sc->lo_lo, sc->lo_hi, sc->lo_neg, bits, &ulo_lo, &ulo_hi);
+    if (!sc->is_range) {
+        return mv_lo == ulo_lo && mv_hi == ulo_hi;
+    }
+    uint64_t uhi_lo = 0u, uhi_hi = 0u;
+    switch_norm_u128(sc->hi_lo, sc->hi_hi, sc->hi_neg, bits, &uhi_lo, &uhi_hi);
+    if (sc->is_signed_range) {
+        uint64_t k_mv_lo = mv_lo, k_mv_hi = mv_hi;
+        switch_signed_key(&k_mv_lo, &k_mv_hi, bits);
+        switch_signed_key(&ulo_lo, &ulo_hi, bits);
+        switch_signed_key(&uhi_lo, &uhi_hi, bits);
+        return switch_u128_le(ulo_lo, ulo_hi, k_mv_lo, k_mv_hi) &&
+               switch_u128_le(k_mv_lo, k_mv_hi, uhi_lo, uhi_hi);
+    }
+    return switch_u128_le(ulo_lo, ulo_hi, mv_lo, mv_hi) &&
+           switch_u128_le(mv_lo, mv_hi, uhi_lo, uhi_hi);
+}
+
+static bool fold_const_terminators(PirFunction *fn, uint8_t ptr_bytes) {
     bool changed = false;
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         PirBlock *blk = &fn->blocks.data[b];
@@ -48,23 +99,17 @@ static bool fold_const_terminators(PirFunction *fn) {
                 changed = true;
             }
         } else if (term->op == PIR_OP_SWITCH) {
-            uint64_t cv = 0u;
-            if (pir_op_const_int(fn, term->operands[0], &cv)) {
-                uint32_t bits = pir_scalar_int_bits(term->ty);
-                uint64_t mask = bits > 0u ? pir_mask_bits(bits) : UINT64_MAX;
-                uint64_t mv   = cv & mask;
+            PirOperand imm;
+            if (pir_op_const_int_op(fn, term->operands[0], &imm)) {
+                uint32_t bits = pir_type_bits(term->ty, ptr_bytes);
+                if (bits == 0u) bits = 64u;
+                uint64_t mv_lo = 0u, mv_hi = 0u;
+                switch_norm_u128(imm.u.imm_int.lo, imm.u.imm_int.hi, imm.u.imm_int.is_negative,
+                                 bits, &mv_lo, &mv_hi);
                 PirBranchTarget chosen = term->targets[0];
                 for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
                     const PirSwitchCase *sc = &term->switch_cases[c];
-                    uint64_t ulo = (sc->is_negative ? (UINT64_C(0) - sc->case_lo) : sc->case_lo) & mask;
-                    bool matched = false;
-                    if (sc->is_range) {
-                        uint64_t uhi = (sc->hi_is_negative ? (UINT64_C(0) - sc->case_hi) : sc->case_hi) & mask;
-                        matched = (ulo <= uhi) ? (mv >= ulo && mv <= uhi) : (mv >= ulo || mv <= uhi);
-                    } else {
-                        matched = (mv == ulo);
-                    }
-                    if (matched) {
+                    if (switch_case_matches(sc, mv_lo, mv_hi, bits)) {
                         chosen = sc->target;
                         break;
                     }
@@ -959,7 +1004,8 @@ static bool match_direct_tail_block(const PirFunction *fn, const PirBlock *blk) 
 static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
     if (!fn->is_defined || fn->blocks.len == 0u || fn->is_variadic ||
         fn->linkage == PIR_LINK_WEAK ||
-        fn->cabi_ret.kind != PIR_CABI_RET_NONE || !fn->name || fn->param_count > 6u) {
+        fn->cabi_ret.kind != PIR_CABI_RET_NONE || pir_fn_ret_count(fn) > 1u ||
+        !fn->name || fn->param_count > 6u) {
         return false;
     }
     for (uint32_t k = 0u; k < fn->param_count; ++k) {
@@ -1094,7 +1140,7 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
 
             PirValueId nacc = pir_fn_new_val(mod, fn, "tco_a", fn->ret_type, b, PIR_INVALID_ID, 0u);
             PirInst ains = pir_make_inst(acc_op, fn->ret_type, call_copy.src_line, call_copy.loc_idx);
-            ains.flags         = PIR_FLAG_WRAP;
+            ains.flags         = PIR_FLAG_NONE;
             ains.operands      = pir_alloc_ops(mod, 2u);
             ains.operands[0]   = pir_op_val(acc_param, fn->ret_type);
             ains.operands[1]   = acc_other[b];
@@ -1142,7 +1188,7 @@ static bool eliminate_self_tail_calls(PirModule *mod, PirFunction *fn) {
             PirInst term_copy = fn->insts.data[tid];
             PirValueId fin = pir_fn_new_val(mod, fn, "tco_r", fn->ret_type, b, PIR_INVALID_ID, 0u);
             PirInst comb = pir_make_inst(acc_op, fn->ret_type, term_copy.src_line, term_copy.loc_idx);
-            comb.flags         = PIR_FLAG_WRAP;
+            comb.flags         = PIR_FLAG_NONE;
             comb.operands      = pir_alloc_ops(mod, 2u);
             comb.operands[0]   = term_copy.operands[0];
             comb.operands[1]   = pir_op_val(acc_param, fn->ret_type);
@@ -1174,27 +1220,20 @@ static bool simplify_hints_and_noreturn(PirModule *mod, PirFunction *fn) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *ins = &fn->insts.data[iid];
-            if ((ins->op == PIR_OP_TRAP_IF || ins->op == PIR_OP_ASSUME) &&
-                ins->operand_count == 1u) {
+            if (ins->op == PIR_OP_TRAP_IF && ins->operand_count == 1u) {
                 uint64_t cv = 0u;
                 if (pir_op_const_int(fn, ins->operands[0], &cv)) {
                     cv &= 0xFFu;
-                    if (ins->op == PIR_OP_TRAP_IF && cv == 0u) {
+                    if (cv == 0u) {
                         changed = true;
                         continue; /* trap_if 0 -> no-op */
                     }
-                    if (ins->op == PIR_OP_ASSUME && cv != 0u) {
-                        changed = true;
-                        continue; /* assume 1 -> no-op */
-                    }
-                    if (ins->op == PIR_OP_TRAP_IF && cv != 0u) {
-                        uint32_t ln = ins->src_line, lc = ins->loc_idx;
-                        blk->insts.len = out_n;
-                        PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
-                        pir_fn_append_inst(fn, &blk->insts, tr);
-                        changed = true;
-                        goto next_blk;
-                    }
+                    uint32_t ln = ins->src_line, lc = ins->loc_idx;
+                    blk->insts.len = out_n;
+                    PirInst tr = pir_make_inst(PIR_OP_TRAP, pir_type_scalar(PIR_SCALAR_VOID), ln, lc);
+                    pir_fn_append_inst(fn, &blk->insts, tr);
+                    changed = true;
+                    goto next_blk;
                 }
             }
             blk->insts.data[out_n++] = iid;
@@ -1577,7 +1616,7 @@ static bool fold_range_branch_chains(PirModule *mod, PirFunction *fn, const PirC
                 bool use_add = (lo_u > 4095u && neg_lo >= 1u && neg_lo <= 4095u);
                 PirValueId dv = pir_fn_new_val(mod, fn, "brng", t0, b, PIR_INVALID_ID, 0u);
                 PirInst di = pir_make_inst(use_add ? PIR_OP_ADD : PIR_OP_SUB, t0, sline, sloc);
-                di.flags         = PIR_FLAG_WRAP;
+                di.flags         = PIR_FLAG_NONE;
                 di.operand_count = 2u;
                 di.operands      = pir_alloc_ops(mod, 2u);
                 di.operands[0]   = cmp_lhs;
@@ -1623,7 +1662,7 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *
     }
     for (uint32_t iter = 0u; iter < 1024u; ++iter) {
         bool changed = false;
-        if (fold_const_terminators(fn)) changed = true;
+        if (fold_const_terminators(fn, target ? target->ptr_bytes : 8u)) changed = true;
 
         PirCfg cfg;
         pir_cfg_build(&cfg, fn);

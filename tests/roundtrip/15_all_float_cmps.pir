@@ -1,12 +1,12 @@
-target "x86_64-unknown-linux-gnu"
+.target "x86_64-unknown-linux-gnu"
 
-export func @float_ops(%a: f64, %b: f64) -> i8 {
-.entry:
-    %s  = fadd.f64 %a, 0x1.8p+1
-    %d  = fsub.f64 %s, 1e-5 [fast]
-    %m  = fmul.f64 %d, %b
-    %q  = fdiv.f64 %m, 2.5 [fast]
-    %n  = fneg.f64 %q
+.proc export @float_ops (%a: f64, %b: f64) : i8
+entry:
+    %s = fadd.f64 %a, 3.0
+    %d = fsub.f64 %s, 1.0000000000000001e-05 [fast]
+    %m = fmul.f64 %d, %b
+    %q = fdiv.f64 %m, 2.5 [fast]
+    %n = fneg.f64 %q
     %c0 = fcmp_oeq.f64 %n, inf
     %c1 = fcmp_one.f64 %n, -inf
     %c2 = fcmp_olt.f64 %n, %b
@@ -31,4 +31,4 @@ export func @float_ops(%a: f64, %b: f64) -> i8 {
     %u0 = or.i8 %t0, %t1
     %u1 = or.i8 %u0, %t2
     ret %u1
-}
+.endproc

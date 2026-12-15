@@ -50,7 +50,7 @@ static inline uint16_t pir_isel_eval_imm_u16(const PirOperand *op) {
  * ========================================================================= */
 
 typedef enum {
-    PIR_FPTOI_SAT = 0,    /* Default (flagless or [sat]): NaN->0, clamp to [sat_min, sat_max] */
+    PIR_FPTOI_SAT = 0,    /* Default (flagless): NaN->0, clamp to [sat_min, sat_max] */
     PIR_FPTOI_TRAP,       /* [trap]: trap on NaN or truncated value outside [min, max] */
     PIR_FPTOI_UNSAFE      /* [unsafe]: raw hardware conversion */
 } PirFptoiMode;
@@ -140,9 +140,6 @@ typedef struct {
 
 void     pir_isel_collect_call_sig(const PirModule *mod, const PirInst *inst,
                                    PirCallSigInfo *out);
-uint64_t pir_isel_compute_multi_ret_offsets(const PirCabiRetInfo *cr,
-                                            uint8_t ptr_bytes,
-                                            uint64_t out_offs[8]);
 
 /* =========================================================================
  * Per-Function Map Initialization (val_vreg, blk_map, RPO order, allocas)

@@ -177,11 +177,11 @@ Every `policy` key configures how `pirboot` lowers Core IL to PIR v1.0.0 — so 
 | :--- | :--- | :--- |
 | `case_sensitive` | **`true`**, `false` | Pascal-S, Ada, and SQL use `false` (lowercases identifiers, keywords, fields, types). C, Rust, Zig, Go, Python, and Modula-2 use `true`. |
 | `int_overflow` | **`Wrap`**, `Trap`, `Unsafe` | Pascal-S uses `Trap` → emits PIR `[trap_s]`/`[trap_u]` (checked overflow). Pick `Wrap` for Java/Go/C unsigned wrapping; pick `Unsafe` for C signed-overflow optimization (`[unsafe_s]`). You can still override individual operators with `AddWrap`/`AddTrap`. |
-| `int_div` | **`Trap`**, `Wrap`, `Unsafe` | `Trap` traps on `/ 0` and `INT_MIN / -1` (`[trap]`). Pick `Wrap` if `INT_MIN / -1` should wrap while `/ 0` still traps; `Unsafe` for UB-based optimization. |
-| `shift_oob` | **`Mask`**, `Trap`, `Unsafe` | `Mask` masks shift counts modulo bit-width (`[mask]`, matching Go/Java/hardware). Pick `Trap` for Zig/Rust debug-style checked shifts, or `Unsafe` for C shift semantics. |
+| `int_div` | **`Trap`**, `Wrap`, `Unsafe` | `Trap` uses PIR's default trapping on `/ 0` and `INT_MIN / -1` (no flag). Pick `Wrap` (`[wrap]`) if `INT_MIN / -1` should wrap while `/ 0` still traps; `Unsafe` (`[unsafe]`) for UB-based optimization. |
+| `shift_oob` | **`Mask`**, `Trap`, `Unsafe` | `Mask` uses PIR's default modulo-width shift masking (no flag, matching Go/Java/hardware). Pick `Trap` (`[trap]`) for Zig/Rust debug-style checked shifts, or `Unsafe` (`[unsafe]`) for C shift semantics. |
 | `default_cc` | **`Internal`**, `C` | `Internal` uses PIR's fast internal calling convention for ordinary routines (`Extern` still defaults to `C`). Pick `C` if every function in your language must follow the platform C ABI by default. |
 | `aggregate_pass` | **`ByValue`**, `ByRef` | Pascal-S passes records and arrays by value unless marked `var` (`ByRef` per parameter). |
-| `string_repr` | **`CStr`**, `Slice` | Pascal-S uses `CStr` (NUL-terminated `ptr`, simple & C-ABI-friendly). Pick `Slice` for Go/Rust/Zig/Hare fat strings (`{ ptr, iptr }`) with `.ptr`/`.len`, binary safety, and length-checked equality (`memcmp`). |
+| `string_repr` | **`CStr`**, `Slice` | Pascal-S uses `CStr` (NUL-terminated `ptr`, simple & C-ABI-friendly). Pick `Slice` for Go/Rust/Zig/Hare fat strings (`(ptr, iptr)` struct) with `.ptr`/`.len`, binary safety, and length-checked equality (`memcmp`). |
 | `array_base` | **`Zero`**, `Explicit` | Pascal-S & Ada use `Explicit` so `ArrayRange(T, lo, hi)` subtracts `lo` automatically on every `Index`. C/Rust/Go/Python use `Zero`. |
 | `implicit_widen` | **`true`**, `false` | `true` widens sub-32-bit integer arithmetic (`i8`/`i16`) to at least 32 bits (like C integer promotion / Pascal). Set `false` for strict fixed-width arithmetic (like Rust/Zig). |
 | `auto_deref_field` | `true`, **`false`** | `true` lets `p.field` automatically dereference a pointer `p: *Struct` (like Go, Rust, Zig, Blaise, Modula-2). Set `false` if your language strictly separates `s.field` from `p->field` (like C). |
@@ -299,9 +299,9 @@ types
 | `IPtr(Signed\|Unsigned)` | `iptr` (16/32/64-bit per target) | `isize`, `usize`, `intptr_t`, `ptrint` |
 | `Float(16\|32\|64)` | `f16`, `f32`, `f64` | `f16`/`half`, `f32`/`single`/`float`, `f64`/`double`/`real` |
 | `Ptr(T)` | `ptr` | `Ptr(Void)` (`void*`/`pointer`/`address`), `Ptr(Int(8, Unsigned))` (`pchar`/`cstr`) |
-| `String` | `ptr` (`CStr`) or `{ ptr, iptr }` (`Slice`) | `string`, `str` |
-| `Slice(T)` | `@__slice_<T>` (`{ ptr, iptr }`) | `[]u8`, `bytes` |
-| `TupleTy([T1, T2, ...])` | `@__tuple_N` (`{ T1, T2, ... }`) | `(i32, i32)` multi-value returns & pairs |
+| `String` | `ptr` (`CStr`) or `(ptr, iptr)` slice struct (`Slice`) | `string`, `str` |
+| `Slice(T)` | `@__slice_<T>` (struct: `ptr`, `iptr`) | `[]u8`, `bytes` |
+| `TupleTy([T1, T2, ...])` | `@__tuple_N` (struct: `T1`, `T2`, ...) | `(i32, i32)` multi-value returns & pairs |
 | `StructTy(fields, packed)` / `UnionTy(fields)` | `@__anon_s_N` / `@__anon_u_N` | Anonymous inline structs/unions & tagged-union ADTs |
 
 ---
@@ -424,7 +424,7 @@ compound =
 - **`Module([ ..decls, Func(name="main", ...) ])`:**
   - The root AST node returned by `start` **must** be `Module(decls)`.
   - `decls:section*` collects a list of sections (where `const`/`type`/`var` sections themselves return lists!). The universal splice `..decls` **recursively flattens** nested lists and **drops `None`/`NULL`** automatically.
-  - Pascal-S has no explicit `main` function — execution starts at the final `begin ... end.` block. So our template wraps `body` in an exported C-ABI `main() -> i32` function returning `0`.
+  - Pascal-S has no explicit `main` function — execution starts at the final `begin ... end.` block. So our template wraps `body` in an exported C-ABI `main` procedure returning `i32` (`0`).
   - *(For C-, Rust-, Go-, or Zig-style languages that write an explicit `fn main()`, your `program` rule is even simpler: `decls:top_decl* -> Module([..decls])`, marking `main` with `cc=C, linkage=Export` in `func_decl`!)*
 - **`(stmt sep ";" trailing)`:** Pascal uses `;` as a statement *separator* (not terminator), yet programmers frequently write a trailing `;` before `end`. Adding `trailing` allows both `begin a := 1; b := 2 end` and `begin a := 1; b := 2; end` cleanly!
 
@@ -538,12 +538,21 @@ Pass 3:  ArrayRange(ArrayRange(Int(32, Signed), 1, 3), 1, 2)   <-- fixed point!
 
 And here is the **real PIR v1.0.0** emitted for those declarations from `pascal_s_demo.pas`:
 
-```pir
-type @Point = { i32, i32 }
+```asm
+.type @Point, struct
+    .field i32
+    .field i32
+.endtype
 
-@g_i = global i32 = 0, align 4
-@g_v = global [5 x i32] = zeroinit, align 4
-@g_m = global [2 x [3 x i32]] = zeroinit, align 4
+.data @g_i, i32, align 4
+    .i32 0
+.enddata
+.data @g_v, array(5, i32), align 4
+    .zero
+.enddata
+.data @g_m, array(2, array(3, i32)), align 4
+    .zero
+.enddata
 ```
 
 #### Other declaration & type options for your own language
@@ -551,7 +560,7 @@ type @Point = { i32, i32 }
 - **0-based arrays, pointers, slices, tuples, inline structs/unions, and function pointers in `ty`:**
   ```pml
   | "[" n:expr "]" t:ty                         -> Array(t, n)               -- 0-based [N]T
-  | "[" "]" t:ty                                -> Slice(t)                  -- fat { ptr, iptr }
+  | "[" "]" t:ty                                -> Slice(t)                  -- fat (ptr, iptr) slice struct
   | "*" t:ty                                    -> Ptr(t)                    -- pointer *T
   | "(" a:ty "," bs:(ty sep+ ",") ")"           -> TupleTy([a, ..bs])        -- auto-named @__tuple_N
   | "struct" "{" fs:(field_decl sep ",") "}"    -> StructTy(fs, false)       -- inline @__anon_s_N
@@ -717,9 +726,9 @@ Look at what `@PascalFunc` builds for `function Fact(k: integer): integer`:
 
 Here is the **real PIR v1.0.0** `pirboot` emits for `Fact`:
 
-```pir
-func @Fact(%arg_0: i32) -> i32 cc "internal" {
-.entry:
+```asm
+.proc @Fact (%arg_0: i32) : i32, cc "internal"
+entry:
     %v0 = alloca i32, align 4
     %v1 = alloca i32, align 4
     store.i32 %arg_0, %v0, align 4
@@ -727,12 +736,12 @@ func @Fact(%arg_0: i32) -> i32 cc "internal" {
     %v2 = load.i32 %v0, align 4
     %v3 = const.i32 1
     %v4 = cmp_le_s.i32 %v2, %v3
-    br %v4, .L1, .L2
-.L1:
+    br %v4, L1, L2
+L1:
     %v5 = const.i32 1
     store.i32 %v5, %v1, align 4
-    jmp .L3
-.L2:
+    jmp L3
+L2:
     %v6 = load.i32 %v0, align 4
     %v7 = load.i32 %v0, align 4
     %v8 = const.i32 1
@@ -740,11 +749,11 @@ func @Fact(%arg_0: i32) -> i32 cc "internal" {
     %v10 = call @Fact(%v9)
     %v11 = mul.i32 %v6, %v10 [trap_s]
     store.i32 %v11, %v1, align 4
-    jmp .L3
-.L3:
+    jmp L3
+L3:
     %v12 = load.i32 %v1, align 4
     ret %v12
-}
+.endproc
 ```
 
 #### Other function options for your own language
@@ -752,7 +761,7 @@ func @Fact(%arg_0: i32) -> i32 cc "internal" {
 - **Explicit `return` & implicit final-expression return (Rust/Ruby/ML):** Emit `Func(...)` directly without `@PascalFunc`, mapping `"return" e:expr? ";"` → `Return(e ?? None)`. For expression-oriented bodies, a 1-line suffix list pattern turns the final expression into a return: `| @FnBody([..init, ExprStmt(last)]) -> Block([..init, Return(last)])`!
 - **Delphi/Blaise `result` return variable:** Emit `Let("result", ret, None)` instead of `Let(name, ret, None)` (see [`boot/blaise.pml`](../boot/blaise.pml)). Bare `Return(None)` inside a non-void function even loads `result` automatically!
 - **Methods on structs (`fn Vec2.dot(...)`):** Use `name=Qual(owner, meth)` (mangled as `Vec2__dot`) and prepend `Param("self", Ptr(Named(owner)), ByVal)` — inside methods, unqualified field names automatically resolve to `self.<field>`!
-- **First-class function pointers, non-capturing `Lambda`, and nested declarations:** Pass functions or `Lambda(params, ret, body, cc)` (with either a `Block` or single expression body) to `FuncTy(...)` parameters and call them with `Call(cb, args)`; `pirboot` automatically hoists lambdas (as well as any nested `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, or `ConstDecl` inside a `Block`) to module scope and emits deduplicated PIR `sig @__sig_N` + `call_indirect`!
+- **First-class function pointers, non-capturing `Lambda`, and nested declarations:** Pass functions or `Lambda(params, ret, body, cc)` (with either a `Block` or single expression body) to `FuncTy(...)` parameters and call them with `Call(cb, args)`; `pirboot` automatically hoists lambdas (as well as any nested `Func`, `TypeStruct`, `TypeUnion`, `TypeEnum`, `TypeAlias`, or `ConstDecl` inside a `Block`) to module scope and emits deduplicated PIR `.sig @__sig_N` + `call_indirect`!
 
 ---
 

@@ -14,7 +14,7 @@
 
 struct gen_pir_options {
 	const char *target_triple; /* e.g. "aarch64-apple-darwin" */
-	bool emit_debug_locs;      /* -g: emit PIR file/loc directives */
+	bool emit_debug_locs;      /* -g: emit PIR .file/.loc/.dbg_* debug metadata */
 	bool wrap_main;            /* wrap Hare `export fn main() void` in C `int main()` */
 	bool interp_mode;          /* invoke @init/@fini inside @main wrapper for pirc --interp */
 };

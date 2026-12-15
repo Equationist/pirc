@@ -1,13 +1,19 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @A = { i32, i32 }
-type @B = { i64, i64 }
+.type @A, struct
+    .field i32
+    .field i32
+.endtype
+.type @B, struct
+    .field i64
+    .field i64
+.endtype
 
-extern func @cal(%p: byval(@A)) -> i32 cc "c"
+.proc extern @cal (%p: byval(@A)) : i32, cc "c"
 
-func @f() -> i32 {
-.entry:
+.proc @f () : i32
+entry:
     %b = alloca @B
     %r = call @cal(%b: byval(@B))
     ret %r
-}
+.endproc

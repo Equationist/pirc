@@ -135,34 +135,34 @@ EOF
 
 # Shared PIR main() callers
 cat > "$TMP/main_std.pir" <<'EOF'
-extern func @fe_compute(%a: i32, %b: i32) -> i32 cc "c"
-export func @main() -> i32 cc "c" {
-.entry:
+.proc extern @fe_compute (%a: i32, %b: i32) : i32, cc "c"
+.proc export @main () : i32, cc "c"
+entry:
     %r = call @fe_compute(7, 5)
     ret %r
-}
+.endproc
 EOF
 
 cat > "$TMP/main_blaise.pir" <<'EOF'
-extern func @fe_mod_fe_compute(%a: i32, %b: i32) -> i32 cc "c"
-export func @TObject_Destroy(%self: ptr) -> void cc "c" {
-.entry:
+.proc extern @fe_mod_fe_compute (%a: i32, %b: i32) : i32, cc "c"
+.proc export @TObject_Destroy (%self: ptr) : void, cc "c"
+entry:
     ret
-}
-export func @TObject_ToString(%self: ptr) -> ptr cc "c" {
-.entry:
+.endproc
+.proc export @TObject_ToString (%self: ptr) : ptr, cc "c"
+entry:
     %z = const.ptr null
     ret %z
-}
-export func @TObject_AfterConstruction(%self: ptr) -> void cc "c" {
-.entry:
+.endproc
+.proc export @TObject_AfterConstruction (%self: ptr) : void, cc "c"
+entry:
     ret
-}
-export func @main() -> i32 cc "c" {
-.entry:
+.endproc
+.proc export @main () : i32, cc "c"
+entry:
     %r = call @fe_mod_fe_compute(7, 5)
     ret %r
-}
+.endproc
 EOF
 
 # ---------------------------------------------------------------------------

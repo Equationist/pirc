@@ -116,6 +116,7 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
 
     switch (ins->op) {
         case PIR_OP_CONST:
+        case PIR_OP_COPY:
         case PIR_OP_ADDR:
             if (pure_flags_ok) {
                 eff |= PIR_EFF_PURE_HOISTABLE;
@@ -148,6 +149,7 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
         case PIR_OP_FSQRT: case PIR_OP_FMA:
         case PIR_OP_FLOOR: case PIR_OP_CEIL: case PIR_OP_FTRUNC: case PIR_OP_ROUND:
         case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC:
+        case PIR_OP_ICVT_S: case PIR_OP_ICVT_U:
         case PIR_OP_SITOFP: case PIR_OP_UITOFP: case PIR_OP_FPEXT: case PIR_OP_FPTRUNC:
         case PIR_OP_BITCAST: case PIR_OP_PTRTOINT: case PIR_OP_INTTOPTR: case PIR_OP_ADDRSPACECAST:
         case PIR_OP_PTR_ADD: case PIR_OP_SPLAT: case PIR_OP_EXTRACT:
@@ -167,7 +169,7 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
             if ((ins->flags & PIR_FLAG_TRAP) != 0u) {
                 eff |= PIR_EFF_MAY_TRAP;
             } else if ((ins->flags & PIR_FLAG_UNSAFE) == 0u) {
-                /* Default (flagless) and [sat] saturate cleanly without trapping or UB. */
+                /* Default (flagless) saturates cleanly without trapping or UB. */
                 if (pure_flags_ok) eff |= PIR_EFF_PURE_HOISTABLE;
             }
             break;
@@ -284,7 +286,6 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
             break;
 
         case PIR_OP_TRAP_IF:
-        case PIR_OP_ASSUME:
             eff |= PIR_EFF_MAY_TRAP;
             break;
 
@@ -442,12 +443,12 @@ bool pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn) {
 }
 
 bool pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out) {
-    if (op.kind == PIR_OPER_VAL) {
+    for (uint32_t depth = 0u; depth < 16u && op.kind == PIR_OPER_VAL; ++depth) {
         if (!fn || op.u.val >= fn->values.len) return false;
         PirInstId did = fn->values.data[op.u.val].def_inst;
         if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
         const PirInst *d = &fn->insts.data[did];
-        if (d->op != PIR_OP_CONST || d->operand_count != 1u) return false;
+        if ((d->op != PIR_OP_CONST && d->op != PIR_OP_COPY) || d->operand_count != 1u) return false;
         op = d->operands[0];
     }
     if (op.kind != PIR_OPER_IMM_INT) return false;
@@ -481,7 +482,13 @@ void pir_init_materialize_inst(PirModule *mod, PirInst *dst, PirType ty, PirOper
     dst->align         = 0u;
     dst->operands      = pir_alloc_ops(mod, 1u);
     dst->operand_count = 1u;
-    if (ty.kind == PIR_TYPE_VECTOR) {
+    if (op.kind == PIR_OPER_VAL) {
+        dst->op          = PIR_OP_COPY;
+        dst->operands[0] = op;
+        pir_op_strip_call_meta(&dst->operands[0]);
+        dst->operands[0].has_explicit_type = false;
+        dst->operands[0].type = ty;
+    } else if (ty.kind == PIR_TYPE_VECTOR) {
         PirType ety = pir_type_scalar(pir_vec_elem_scalar(ty.u.vec));
         dst->op = PIR_OP_SPLAT;
         if (op.kind == PIR_OPER_UNDEF) {
@@ -575,7 +582,6 @@ void pir_inst_clear_spec_flags(PirInst *ins) {
     if ((ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB || ins->op == PIR_OP_MUL) &&
         (ins->flags & (PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U)) != 0u) {
         ins->flags &= ~(uint32_t)(PIR_FLAG_UNSAFE_S | PIR_FLAG_UNSAFE_U);
-        ins->flags |= PIR_FLAG_WRAP;
     }
     if (ins->op == PIR_OP_PTR_ADD) {
         ins->flags &= ~(uint32_t)PIR_FLAG_INBOUNDS;
@@ -588,10 +594,14 @@ bool pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op) {
     if (pir_op_const_int(fn, op, &cv)) {
         return (cv & 0xffu) <= 1u;
     }
-    if (op.kind == PIR_OPER_VAL && fn && op.u.val < fn->values.len) {
+    for (uint32_t depth = 0u; depth < 16u && op.kind == PIR_OPER_VAL && fn && op.u.val < fn->values.len; ++depth) {
         PirInstId did = fn->values.data[op.u.val].def_inst;
         if (did == PIR_INVALID_ID || did >= fn->insts.len) return false;
         const PirInst *d = &fn->insts.data[did];
+        if (d->op == PIR_OP_COPY && d->operand_count == 1u) {
+            op = d->operands[0];
+            continue;
+        }
         if ((d->op >= PIR_OP_CMP_EQ && d->op <= PIR_OP_CMP_GE_U) ||
             (d->op >= PIR_OP_FCMP_OEQ && d->op <= PIR_OP_FCMP_UGE)) {
             return d->ty.kind == PIR_TYPE_SCALAR;
@@ -600,6 +610,7 @@ bool pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op) {
             d->op == PIR_OP_ADD_CARRY || d->op == PIR_OP_SUB_BORROW) {
             return d->results[1] == op.u.val;
         }
+        return false;
     }
     return false;
 }
@@ -776,7 +787,8 @@ static PirInstId *build_alloca_roots_ex(const PirFunction *fn, bool *has_any_out
                 const PirBlock *blk = &fn->blocks.data[b];
                 for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                     const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                    if ((ins->op == PIR_OP_PTR_ADD || is_ptr_to_ptr_bitcast(ins)) &&
+                    if ((ins->op == PIR_OP_PTR_ADD || ins->op == PIR_OP_COPY ||
+                         is_ptr_to_ptr_bitcast(ins)) &&
                         ins->results[0] < nvals && root[ins->results[0]] == PIR_INVALID_ID &&
                         ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL &&
                         ins->operands[0].u.val < nvals &&
@@ -856,7 +868,8 @@ bool *pir_fn_find_nonescaping_allocas(const PirModule *mod, const PirFunction *f
                 ins->op == PIR_OP_LOAD) {
                 continue;
             }
-            if (ins->op == PIR_OP_PTR_ADD || is_ptr_to_ptr_bitcast(ins)) {
+            if (ins->op == PIR_OP_PTR_ADD || ins->op == PIR_OP_COPY ||
+                is_ptr_to_ptr_bitcast(ins)) {
                 if (ins->operand_count >= 2u && ins->operands[1].kind == PIR_OPER_VAL &&
                     ins->operands[1].u.val < nvals &&
                     root_a[ins->operands[1].u.val] != PIR_INVALID_ID) {
@@ -1145,7 +1158,7 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
                 if (qval != PIR_INVALID_ID) {
                     uint32_t ln = copy.src_line, lc = copy.loc_idx;
                     PirInst mul = pir_make_inst(PIR_OP_MUL, copy.ty, ln, lc);
-                    mul.flags         = PIR_FLAG_WRAP;
+                    mul.flags         = PIR_FLAG_NONE;
                     mul.operand_count = 2u;
                     mul.operands      = pir_alloc_ops(mod, 2u);
                     mul.operands[0]   = pir_op_val(qval, copy.ty);
@@ -1154,7 +1167,7 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
                     pir_fn_append_inst(fn, &out, mul);
 
                     PirInst sub = pir_make_inst(PIR_OP_SUB, copy.ty, ln, lc);
-                    sub.flags         = PIR_FLAG_WRAP;
+                    sub.flags         = PIR_FLAG_NONE;
                     sub.operand_count = 2u;
                     sub.operands      = pir_alloc_ops(mod, 2u);
                     sub.operands[0]   = copy.operands[0];

@@ -103,6 +103,21 @@ bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTarget
 /* Fail-fast diagnostic when a target asm emitter sees an unsupported MIR opcode. */
 void pir_asm_unexpected_op(const char *arch_name, MOpcode op);
 
+typedef enum {
+    PIR_CV_LOC_NONE = 0,
+    PIR_CV_LOC_FP_REL,
+    PIR_CV_LOC_REG
+} PirCvLocKind;
+
+typedef struct {
+    uint8_t      dwarf_expr[64];
+    uint8_t      dwarf_len;
+    PirCvLocKind cv_kind;
+    int32_t      cv_fp_off;
+    uint16_t     cv_reg;
+    bool         has_pieces;
+} PirResolvedVarLoc;
+
 /* Standard emitter base context (embed as first field of arch-specific ctx or use directly). */
 typedef struct {
     FILE                *out;
@@ -111,6 +126,8 @@ typedef struct {
     const char          *header_prefix;
     const char          *header_suffix;
     bool                 header_emit_text_sec;
+    PirResolvedVarLoc   *var_locs;
+    uint32_t             var_locs_len;
 } PirAsmBaseCtx;
 
 void pir_asm_std_emitter_setup(PirCodeEmitter *em, PirAsmBaseCtx *base,

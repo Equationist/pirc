@@ -52,7 +52,7 @@ EOF
 "$SLIMCC" --target=x86_64-pc-windows-msvc --emit-pir "$TMPD/t1_win64.c" -o "$TMPD/t1_win64.pir"
 check "1a. Win64 va_list HIR verify" "$PIRC" --verify-hir "$TMPD/t1_win64.pir"
 check "1b. Win64 local va_start passes slot addr (not load.ptr)" bash -c '
-  awk "/va_start/{print prev} {prev=\$0}" "'"$TMPD/t1_win64.pir"'" | grep -q "ptr_add\.i64 %loc_"
+  awk "/va_start/{print prev} {prev=\$0}" "'"$TMPD/t1_win64.pir"'" | grep -q "copy\.ptr %loc_"
 '
 
 cat > "$TMPD/t1_param.c" <<'EOF'
@@ -127,24 +127,18 @@ for tgt in s390x-unknown-linux-gnu powerpc-unknown-linux-gnu sparc64-unknown-lin
 done
 
 # ---------------------------------------------------------------------------
-# 3. 32-bit signext/zeroext on ppc64le, s390x, sparc64 (and NOT on rv64/mips64)
+# 3. Unconditional target-agnostic i32 signext/zeroext in PIR v1.0.0 HIR
 # ---------------------------------------------------------------------------
 cat > "$TMPD/t3_ext.c" <<'EOF'
 extern int ext(int a, unsigned int b);
 unsigned int caller(int x, unsigned int y) { return (unsigned int)ext(x, y); }
 EOF
-for tgt in powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-linux-gnu; do
+for tgt in powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu sparc64-unknown-linux-gnu riscv64-unknown-linux-gnu mips64-unknown-linux-gnu; do
   "$SLIMCC" --target="$tgt" --emit-pir "$TMPD/t3_ext.c" -o "$TMPD/t3_${tgt}.pir"
   check "3a. $tgt HIR verify" "$PIRC" --verify-hir "$TMPD/t3_${tgt}.pir"
-  check "3b. $tgt emits i32 signext/zeroext on decl & def" bash -c '
-    grep -q "extern func @ext(i32 signext, i32 zeroext) -> i32 cc \"c\" signext" "'"$TMPD/t3_${tgt}.pir"'" &&
-    grep -q "export func @caller(%p_0: i32 signext, %p_1: i32 zeroext) -> i32 cc \"c\" zeroext" "'"$TMPD/t3_${tgt}.pir"'"
-  '
-done
-for tgt in riscv64-unknown-linux-gnu mips64-unknown-linux-gnu; do
-  "$SLIMCC" --target="$tgt" --emit-pir "$TMPD/t3_ext.c" -o "$TMPD/t3_${tgt}.pir"
-  check "3c. $tgt omits i32 zeroext (ABI mandates sext32)" bash -c '
-    grep -q "extern func @ext(i32, i32) -> i32 cc \"c\"$" "'"$TMPD/t3_${tgt}.pir"'"
+  check "3b. $tgt emits unconditional i32 signext/zeroext on decl & def" bash -c '
+    grep -q "\.proc extern @ext (i32 signext, i32 zeroext) : i32, cc \"c\", signext" "'"$TMPD/t3_${tgt}.pir"'" &&
+    grep -q "\.proc export @caller (%p_0: i32 signext, %p_1: i32 zeroext) : i32, cc \"c\", zeroext" "'"$TMPD/t3_${tgt}.pir"'"
   '
 done
 
@@ -241,8 +235,8 @@ EOF
 check "8a. SPARC64 packed complex verify" "$PIRC" --verify-hir "$TMPD/t8_sparc64.pir"
 check "8b. SPARC64 packed complex uses align 1 on packed loads" bash -c '
   grep -q "load\.f64 .*, align 1" "'"$TMPD/t8_sparc64.pir"'" &&
-  ! awk "/func @f_cast/,/^}/" "'"$TMPD/t8_sparc64.pir"'" | grep -q "load\.f64.*align 8" &&
-  ! awk "/func @f_bool/,/^}/" "'"$TMPD/t8_sparc64.pir"'" | grep -q "load\.f64.*align 8"
+  ! awk "/\.proc .*@f_cast/,/^\.endproc/" "'"$TMPD/t8_sparc64.pir"'" | grep -q "load\.f64.*align 8" &&
+  ! awk "/\.proc .*@f_bool/,/^\.endproc/" "'"$TMPD/t8_sparc64.pir"'" | grep -q "load\.f64.*align 8"
 '
 
 cat > "$TMPD/t8_avr.c" <<'EOF'
@@ -296,7 +290,7 @@ EOF
 check "9a. __int128 bitfield & ckd_* HIR verify" "$PIRC" --verify-hir "$TMPD/t9_i128.pir"
 check "9b. __int128 bitfield & ckd_* interp exec" "$PIRC" --target=aarch64-apple-darwin --interp "$TMPD/t9_i128.pir"
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-  "$SLIMCC" -O2 "$TMPD/t9_i128.c" -o "$TMPD/t9_i128_bin"
+  "$SLIMCC" --pirc="$PIRC" -O2 "$TMPD/t9_i128.c" -o "$TMPD/t9_i128_bin"
   check "9c. __int128 bitfield & ckd_* native ARM64 exec" "$TMPD/t9_i128_bin"
 fi
 
@@ -309,7 +303,7 @@ int f(char c) { return c; }
 EOF
 for tgt in aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu; do
   "$SLIMCC" --target="$tgt" --emit-pir "$TMPD/t10_uchar.c" -o "$TMPD/t10_${tgt}.pir"
-  check "10a. $tgt unsigned plain char + zeroext" grep -q "func @f(%p_0: i8 zeroext)" "$TMPD/t10_${tgt}.pir"
+  check "10a. $tgt unsigned plain char + zeroext" grep -q "\.proc export @f (%p_0: i8 zeroext)" "$TMPD/t10_${tgt}.pir"
 done
 
 cat > "$TMPD/t10_schar.c" <<'EOF'
@@ -318,10 +312,10 @@ int f(char c) { return c; }
 EOF
 for tgt in aarch64-apple-darwin arm64-apple-macos x86_64-unknown-linux-gnu x86_64-pc-windows-msvc sparc64-unknown-linux-gnu; do
   "$SLIMCC" --target="$tgt" --emit-pir "$TMPD/t10_schar.c" -o "$TMPD/t10s_${tgt}.pir"
-  check "10b. $tgt signed plain char + signext" grep -q "func @f(%p_0: i8 signext)" "$TMPD/t10s_${tgt}.pir"
+  check "10b. $tgt signed plain char + signext" grep -q "\.proc export @f (%p_0: i8 signext)" "$TMPD/t10s_${tgt}.pir"
 done
 "$SLIMCC" --target=aarch64-unknown-linux-gnu -fsigned-char --emit-pir "$TMPD/t10_schar.c" -o "$TMPD/t10_override.pir"
-check "10c. -fsigned-char overrides target default" grep -q "func @f(%p_0: i8 signext)" "$TMPD/t10_override.pir"
+check "10c. -fsigned-char overrides target default" grep -q "\.proc export @f (%p_0: i8 signext)" "$TMPD/t10_override.pir"
 
 cat > "$TMPD/t10_macos.c" <<'EOF'
 extern int foo(void) __asm("_bar");
@@ -330,8 +324,8 @@ _BitInt(24) bi_id(_BitInt(24) x) { return x; }
 EOF
 "$SLIMCC" --target=arm64-apple-macos --emit-pir "$TMPD/t10_macos.c" -o "$TMPD/t10_macos.pir"
 check "10d. arm64-apple-macos __asm strips 1 leading _ & BitInt(24)->i32" bash -c '
-  grep -q "extern func @bar()" "'"$TMPD/t10_macos.pir"'" &&
-  grep -q "export func @bi_id(%p_0: i32) -> i32" "'"$TMPD/t10_macos.pir"'"
+  grep -q "\.proc extern @bar ()" "'"$TMPD/t10_macos.pir"'" &&
+  grep -q "\.proc export @bi_id (%p_0: i32) : i32, cc \"c\"$" "'"$TMPD/t10_macos.pir"'"
 '
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="

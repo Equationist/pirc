@@ -1,77 +1,77 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-sig @PingSig = (i32, i32) -> i32
+.sig @PingSig (i32, i32) : i32
 
-func @classify_i8(%c: i8) -> i32 noinline {
-.entry:
-    switch.i8 %c, default .def [
-        -20..-10 -> .b1,
-        -5..5 -> .b2,
-        6 -> .b3,
-        48..57 -> .b4,
-        100..120 -> .b5
-    ]
-.b1:
+.proc @classify_i8 (%c: i8) : i32, noinline
+entry:
+    switch.i8 %c, def
+        .range_s -20, -10, b1
+        .range_s -5, 5, b2
+        .case 6, b3
+        .range_u 48, 57, b4
+        .range_u 100, 120, b5
+    .endswitch
+b1:
     ret 1
-.b2:
+b2:
     ret 2
-.b3:
+b3:
     ret 3
-.b4:
+b4:
     ret 4
-.b5:
+b5:
     ret 5
-.def:
+def:
     ret 99
-}
+.endproc
 
-func @classify_i32(%v: i32) -> i32 noinline {
-.entry:
-    switch.i32 %v, default .def [
-        -1000..-500 -> .r1,
-        -3..3 -> .r2,
-        10..20 -> .r3,
-        100000..200000 -> .r4
-    ]
-.r1:
+.proc @classify_i32 (%v: i32) : i32, noinline
+entry:
+    switch.i32 %v, def
+        .range_s -1000, -500, r1
+        .range_s -3, 3, r2
+        .range_u 10, 20, r3
+        .range_u 100000, 200000, r4
+    .endswitch
+r1:
     ret 10
-.r2:
+r2:
     ret 20
-.r3:
+r3:
     ret 30
-.r4:
+r4:
     ret 40
-.def:
+def:
     ret 0
-}
+.endproc
 
-func @pong(%n: i32, %acc: i32) -> i32 noinline {
-.entry:
+.proc @pong (%n: i32, %acc: i32) : i32, noinline
+entry:
     %done = cmp_eq.i32 %n, 0
-    br %done, .ret_bb, .step_bb
-.ret_bb:
+    br %done, ret_bb, step_bb
+ret_bb:
     ret %acc
-.step_bb:
+step_bb:
     %n1 = sub.i32 %n, 1
     %a1 = add.i32 %acc, 2
     %fp = addr @ping
     tailcall_indirect @PingSig, %fp(%n1, %a1)
-}
+.endproc
 
-func @ping(%n: i32, %acc: i32) -> i32 noinline {
-.entry:
+.proc @ping (%n: i32, %acc: i32) : i32, noinline
+entry:
     %done = cmp_eq.i32 %n, 0
-    br %done, .ret_bb, .step_bb
-.ret_bb:
+    br %done, ret_bb, step_bb
+ret_bb:
     ret %acc
-.step_bb:
+step_bb:
     %n1 = sub.i32 %n, 1
     %a1 = add.i32 %acc, 3
     tailcall @pong(%n1, %a1)
-}
+.endproc
 
-func @check_dyn_align(%n: iptr) -> i32 noinline {
-.entry:
+.proc @check_dyn_align (%n: iptr) : i32, noinline
+entry:
     %sp = stacksave
     %p = alloca_dyn %n, align 64
     %pi = ptrtoint.iptr %p
@@ -84,23 +84,16 @@ func @check_dyn_align(%n: iptr) -> i32 noinline {
     %ok = and.i8 %aligned, %vok
     %res = zext.i32 %ok
     ret %res
-}
+.endproc
 
-export func @main() -> i32 cc "c" {
-.entry:
-    // 1. trap_if(0) and assume(1)
+.proc export @main () : i32, cc "c"
+entry:
     %zero = const.i8 0
-    %one  = const.i8 1
     trap_if %zero
-    assume %one
-
-    // 2. undef selected away cleanly
     %sel = select.i32 1, 42, undef
     %ok1 = cmp_eq.i32 %sel, 42
-    br %ok1, .s2, .fail1
-
-.s2:
-    // 3. switch ranges on i8 (negative, zero-crossing, discrete, ASCII digits, default)
+    br %ok1, s2, fail1
+s2:
     %c0 = call @classify_i8(-15)
     %c1 = call @classify_i8(-5)
     %c2 = call @classify_i8(0)
@@ -109,7 +102,6 @@ export func @main() -> i32 cc "c" {
     %c5 = call @classify_i8(53)
     %c6 = call @classify_i8(110)
     %c7 = call @classify_i8(-6)
-    // 1 + 2 + 2 + 2 + 3 + 4 + 5 + 99 = 118
     %t0 = add.i32 %c0, %c1
     %t1 = add.i32 %t0, %c2
     %t2 = add.i32 %t1, %c3
@@ -118,46 +110,37 @@ export func @main() -> i32 cc "c" {
     %t5 = add.i32 %t4, %c6
     %t6 = add.i32 %t5, %c7
     %ok2 = cmp_eq.i32 %t6, 118
-    br %ok2, .s3, .fail2
-
-.s3:
-    // 4. switch ranges on i32
+    br %ok2, s3, fail2
+s3:
     %d0 = call @classify_i32(-750)
     %d1 = call @classify_i32(-3)
     %d2 = call @classify_i32(15)
     %d3 = call @classify_i32(150000)
     %d4 = call @classify_i32(500)
-    // 10 + 20 + 30 + 40 + 0 = 100
     %u0 = add.i32 %d0, %d1
     %u1 = add.i32 %u0, %d2
     %u2 = add.i32 %u1, %d3
     %u3 = add.i32 %u2, %d4
     %ok3 = cmp_eq.i32 %u3, 100
-    br %ok3, .s4, .fail3
-
-.s4:
-    // 5. Mutual recursion via tailcall + tailcall_indirect
-    // 10 steps: 5 pings (+3) + 5 pongs (+2) = 25
+    br %ok3, s4, fail3
+s4:
     %tc = call @ping(10, 0)
     %ok4 = cmp_eq.i32 %tc, 25
-    br %ok4, .s5, .fail4
-
-.s5:
-    // 6. Over-aligned alloca_dyn (align 64)
+    br %ok4, s5, fail4
+s5:
     %da = call @check_dyn_align(32)
     %ok5 = cmp_eq.i32 %da, 1
-    br %ok5, .pass, .fail5
-
-.pass:
+    br %ok5, pass, fail5
+pass:
     ret 0
-.fail1:
+fail1:
     ret 1
-.fail2:
+fail2:
     ret 2
-.fail3:
+fail3:
     ret 3
-.fail4:
+fail4:
     ret 4
-.fail5:
+fail5:
     ret 5
-}
+.endproc

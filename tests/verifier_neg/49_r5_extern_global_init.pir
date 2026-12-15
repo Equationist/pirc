@@ -1,8 +1,10 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-extern @g = global i32 = 42, align 4
+.data extern @g, i32, align 4
+    .i32 42
+.enddata
 
-func @f() -> i32 {
-.entry:
+.proc @f () : i32
+entry:
     ret 0
-}
+.endproc

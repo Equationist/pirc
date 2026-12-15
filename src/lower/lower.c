@@ -213,6 +213,7 @@ void pir_op_strip_call_meta(PirOperand *op) {
     op->has_explicit_type   = false;
     op->call_abi            = PIR_PARAM_NORMAL;
     op->call_abi_type       = pir_type_scalar(PIR_SCALAR_VOID);
+    op->call_attrs          = 0u;
     op->call_byval_size     = 0u;
     op->call_byval_align    = 0u;
     op->call_stack_align    = 0u;
@@ -243,6 +244,7 @@ PirFuncId pir_ensure_verified_extern_func(PirModule *mod, const char *name,
     bool sig_ok = (!callee->is_variadic && callee->param_count == param_count &&
                    callee->cc == PIR_CC_C && callee->linkage != PIR_LINK_INTERNAL &&
                    callee->cabi_ret.kind == PIR_CABI_RET_NONE &&
+                   callee->ret_count <= 1u &&
                    pir_type_eq(callee->ret_type, ret_ty));
     for (uint32_t k = 0u; k < param_count && sig_ok; ++k) {
         if (callee->params[k].abi_kind != PIR_PARAM_NORMAL ||
@@ -528,28 +530,28 @@ void pir_lower_emit_schoolbook_mul_u(PirModule *mod, PirFunction *fn, PirBlockId
     PirOperand sq  = pir_op_imm_i(qbits, false, ty);
 
     PirValueId a0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, a, mq, ln, lc, PIR_INVALID_ID);
-    PirValueId a1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, a, sq, ln, lc, PIR_INVALID_ID);
+    PirValueId a1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, a, sq, ln, lc, PIR_INVALID_ID);
     PirValueId b0 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, b, mq, ln, lc, PIR_INVALID_ID);
-    PirValueId b1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, b, sq, ln, lc, PIR_INVALID_ID);
+    PirValueId b1 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, b, sq, ln, lc, PIR_INVALID_ID);
 
     PirValueId p00 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, ty, 0u, pir_op_val(a0, ty), pir_op_val(b0, ty), ln, lc, PIR_INVALID_ID);
     PirValueId p01 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, ty, 0u, pir_op_val(a0, ty), pir_op_val(b1, ty), ln, lc, PIR_INVALID_ID);
     PirValueId p10 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, ty, 0u, pir_op_val(a1, ty), pir_op_val(b0, ty), ln, lc, PIR_INVALID_ID);
     PirValueId p11 = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_MUL, ty, 0u, pir_op_val(a1, ty), pir_op_val(b1, ty), ln, lc, PIR_INVALID_ID);
 
-    PirValueId p00_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(p00, ty), sq, ln, lc, PIR_INVALID_ID);
+    PirValueId p00_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(p00, ty), sq, ln, lc, PIR_INVALID_ID);
     PirValueId p01_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(p01, ty), mq, ln, lc, PIR_INVALID_ID);
     PirValueId p10_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(p10, ty), mq, ln, lc, PIR_INVALID_ID);
     PirValueId mid0   = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(p00_hi, ty), pir_op_val(p01_lo, ty), ln, lc, PIR_INVALID_ID);
     PirValueId mid    = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(mid0, ty), pir_op_val(p10_lo, ty), ln, lc, PIR_INVALID_ID);
 
     PirValueId p00_lo = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_AND, ty, 0u, pir_op_val(p00, ty), mq, ln, lc, PIR_INVALID_ID);
-    PirValueId mid_sh = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, PIR_FLAG_MASK, pir_op_val(mid, ty), sq, ln, lc, PIR_INVALID_ID);
+    PirValueId mid_sh = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHL, ty, 0u, pir_op_val(mid, ty), sq, ln, lc, PIR_INVALID_ID);
     PirValueId lo_id  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_OR, ty, 0u, pir_op_val(p00_lo, ty), pir_op_val(mid_sh, ty), ln, lc, rlo_preset);
 
-    PirValueId p01_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(p01, ty), sq, ln, lc, PIR_INVALID_ID);
-    PirValueId p10_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(p10, ty), sq, ln, lc, PIR_INVALID_ID);
-    PirValueId mid_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, PIR_FLAG_MASK, pir_op_val(mid, ty), sq, ln, lc, PIR_INVALID_ID);
+    PirValueId p01_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(p01, ty), sq, ln, lc, PIR_INVALID_ID);
+    PirValueId p10_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(p10, ty), sq, ln, lc, PIR_INVALID_ID);
+    PirValueId mid_hi = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_SHR, ty, 0u, pir_op_val(mid, ty), sq, ln, lc, PIR_INVALID_ID);
     PirValueId h0     = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(p11, ty), pir_op_val(p01_hi, ty), ln, lc, PIR_INVALID_ID);
     PirValueId h1     = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(h0, ty), pir_op_val(p10_hi, ty), ln, lc, PIR_INVALID_ID);
     PirValueId hi_id  = pir_lower_emit_bin(mod, fn, blk, out, PIR_OP_ADD, ty, 0u, pir_op_val(h1, ty), pir_op_val(mid_hi, ty), ln, lc, rhi_preset);
@@ -652,11 +654,12 @@ static void pir_sanitize_dbg_insts(PirModule *mod) {
     }
 }
 
-static bool maybe_verify_hir(const PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
+static bool maybe_verify(const PirModule *mod, PirVerifyMode mode,
+                         const PirTargetSpec *target, PirDiag *diag) {
 #ifdef PIR_VERIFY_ALL
-    return pir_verify_module(mod, PIR_VERIFY_HIR, target, diag);
+    return pir_verify_module(mod, mode, target, diag);
 #else
-    (void)mod; (void)target; (void)diag;
+    (void)mod; (void)mode; (void)target; (void)diag;
     return true;
 #endif
 }
@@ -911,12 +914,38 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                 map_iptr_bt(pir_inst_target(ins, ti), ptr_int);
             }
         }
-        /* Fold any identity zext/sext/trunc created when iptr matched target width. */
+        /* Lower HIR-only icvt_s / icvt_u and fold identity zext/sext/trunc once iptr resolves. */
         for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
             PirInstIdVec out = {0};
             for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
                 PirInstId iid = fn->blocks.data[b].insts.data[j];
                 PirInst *ins = &fn->insts.data[iid];
+                if ((ins->op == PIR_OP_ICVT_S || ins->op == PIR_OP_ICVT_U) &&
+                    ins->operand_count == 1u) {
+                    PirType src_ty = ins->operands[0].type;
+                    if (ins->operands[0].kind == PIR_OPER_VAL &&
+                        ins->operands[0].u.val < fn->values.len) {
+                        src_ty = fn->values.data[ins->operands[0].u.val].type;
+                        ins->operands[0].type = src_ty;
+                    }
+                    uint32_t src_bits = pir_type_bits(src_ty, target->ptr_bytes);
+                    uint32_t dst_bits = pir_type_bits(ins->ty, target->ptr_bytes);
+                    if (src_bits < dst_bits) {
+                        ins->op = (ins->op == PIR_OP_ICVT_S) ? PIR_OP_SEXT : PIR_OP_ZEXT;
+                    } else if (src_bits > dst_bits) {
+                        ins->op = PIR_OP_TRUNC;
+                    } else {
+                        ins->operands[0].has_explicit_type = false;
+                        if (ins->operands[0].kind == PIR_OPER_VAL) {
+                            ins->op = PIR_OP_COPY;
+                        } else {
+                            ins->op = PIR_OP_CONST;
+                            ins->operands[0].type = ins->ty;
+                        }
+                    }
+                    PIR_VEC_PUSH(&out, iid);
+                    continue;
+                }
                 if ((ins->op == PIR_OP_ZEXT || ins->op == PIR_OP_SEXT || ins->op == PIR_OP_TRUNC) &&
                     ins->operand_count == 1u && pir_type_eq(ins->ty, ins->operands[0].type)) {
                     if (ins->operands[0].kind == PIR_OPER_VAL &&
@@ -928,6 +957,7 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                     if (ins->operands[0].kind == PIR_OPER_IMM_INT ||
                         ins->operands[0].kind == PIR_OPER_UNDEF) {
                         ins->op = PIR_OP_CONST;
+                        ins->operands[0].has_explicit_type = false;
                     }
                 }
                 PIR_VEC_PUSH(&out, iid);
@@ -978,7 +1008,6 @@ static bool multiret_type_is_native_lir(const PirTargetSpec *target, PirType t) 
         return false;
     }
     if (t.kind == PIR_TYPE_VECTOR) {
-        if (pir_vec_elem_scalar(t.u.vec) == PIR_SCALAR_F16) return false;
         return pir_vec_bits(t.u.vec) <= target->caps.max_simd_bits;
     }
     return false;
@@ -1071,11 +1100,13 @@ bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *di
     bool any_spilled = false;
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
         const PirFunction *f = &mod->funcs.data[i];
+        if (f->cc == PIR_CC_C) continue;
         plan_multiret_spill(mod, target, f->ret_type, f->ret_types, f->ret_count, &fn_plans[i]);
         if (fn_plans[i].spilled) any_spilled = true;
     }
     for (uint32_t i = 0u; i < mod->sigs.len; ++i) {
         const PirSigDef *s = &mod->sigs.data[i];
+        if (s->cc == PIR_CC_C) continue;
         plan_multiret_spill(mod, target, s->ret_type, s->ret_types, s->ret_count, &sig_plans[i]);
         if (sig_plans[i].spilled) any_spilled = true;
     }
@@ -1100,16 +1131,21 @@ bool pir_lower_multiret(PirModule *mod, const PirTargetSpec *target, PirDiag *di
                 PirInst copy  = fn->insts.data[iid];
                 const MultiRetPlan *mp = NULL;
                 if (copy.op == PIR_OP_CALL) {
-                    if (copy.sig_id < mod->sigs.len && sig_plans[copy.sig_id].spilled) {
-                        mp = &sig_plans[copy.sig_id];
+                    if (copy.sig_id < mod->sigs.len) {
+                        if (mod->sigs.data[copy.sig_id].cc != PIR_CC_C &&
+                            sig_plans[copy.sig_id].spilled) {
+                            mp = &sig_plans[copy.sig_id];
+                        }
                     } else if (copy.operands[0].kind == PIR_OPER_SYM &&
                                copy.operands[0].u.sym.is_func &&
                                copy.operands[0].u.sym.id < mod->funcs.len &&
+                               mod->funcs.data[copy.operands[0].u.sym.id].cc != PIR_CC_C &&
                                fn_plans[copy.operands[0].u.sym.id].spilled) {
                         mp = &fn_plans[copy.operands[0].u.sym.id];
                     }
                 } else if (copy.op == PIR_OP_CALL_INDIRECT &&
                            copy.sig_id < mod->sigs.len &&
+                           mod->sigs.data[copy.sig_id].cc != PIR_CC_C &&
                            sig_plans[copy.sig_id].spilled) {
                     mp = &sig_plans[copy.sig_id];
                 }
@@ -1492,56 +1528,57 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
     }
 
     if (!pir_lower_exceptions(mod, target, diag)) return false;
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_HIR, target, diag)) return false;
 
     if (!pir_lower_varargs(mod, target, diag))    return false;
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_HIR, target, diag)) return false;
 
     if (!pir_lower_cabi(mod, target, diag))       return false;
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_lower_aggregates(mod, target, diag)) return false;
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_lower_multiret(mod, target, diag))   return false;
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_lower_tailcalls(mod, target, diag))     return false;
-    if (!maybe_verify_hir(mod, target, diag))        return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_lower_universal_ops(mod, target, diag)) return false;
-    if (!maybe_verify_hir(mod, target, diag))        return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_f16(mod, target, diag))     return false;
     pir_sanitize_dbg_insts(mod);
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_i128(mod, target, diag))    return false;
     pir_sanitize_dbg_insts(mod);
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_simd(mod, target, diag))    return false;
     pir_sanitize_dbg_insts(mod);
-    if (!maybe_verify_hir(mod, target, diag))     return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 
     if (!pir_legalize_optional_ops(mod, target, diag)) return false;
 #ifdef PIR_VERIFY_ALL
-    if (!maybe_verify_hir(mod, target, diag))          return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 #endif
 
     if (!pir_legalize_soft_float(mod, target, diag))   return false;
     pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL
-    if (!maybe_verify_hir(mod, target, diag))          return false;
+    if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 #endif
 
     if (!pir_legalize_i64(mod, target, diag))          return false;
+    if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
     pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL
     if (target->caps.max_int_bits >= 32u || target->caps.max_int_bits == 0u) {
         if (!pir_verify_module(mod, PIR_VERIFY_LIR, target, diag)) return false;
     } else {
-        if (!maybe_verify_hir(mod, target, diag)) return false;
+        if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
     }
 #endif
 
@@ -1560,11 +1597,12 @@ bool pir_lower_module_ex(PirModule *mod, const PirTargetSpec *target, int opt_le
         }
         pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL
-        if (!maybe_verify_hir(mod, target, diag))      return false;
+        if (!maybe_verify(mod, PIR_VERIFY_MID, target, diag)) return false;
 #endif
     }
 
     if (!pir_legalize_i32(mod, target, diag))          return false;
+    if (!target->caps.has_trap_arith && !pir_legalize_optional_ops(mod, target, diag)) return false;
     pir_sanitize_dbg_insts(mod);
 #ifdef PIR_VERIFY_ALL
     if (!pir_verify_module(mod, PIR_VERIFY_LIR, target, diag)) return false;

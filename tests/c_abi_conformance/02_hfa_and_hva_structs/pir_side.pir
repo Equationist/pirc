@@ -1,23 +1,61 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @Hfa2F       = { f32, f32 }
-type @Hfa3F       = { f32, f32, f32 }
-type @Hfa4F       = { f32, f32, f32, f32 }
-type @Hfa2D       = { f64, f64 }
-type @Hfa4D       = { f64, f64, f64, f64 }
-type @NestedHfa4F = { @Hfa2F, @Hfa2F }
-type @NonHfa5F    = { [5 x f32] }
-type @Hva2V4F     = { v4f32, v4f32 }
-type @Hva4V4F     = { v4f32, v4f32, v4f32, v4f32 }
-type @NonHva5V4F  = { [5 x v4f32] }
+.type @Hfa2F, struct
+    .field f32
+    .field f32
+.endtype
+.type @Hfa3F, struct
+    .field f32
+    .field f32
+    .field f32
+.endtype
+.type @Hfa4F, struct
+    .field f32
+    .field f32
+    .field f32
+    .field f32
+.endtype
+.type @Hfa2D, struct
+    .field f64
+    .field f64
+.endtype
+.type @Hfa4D, struct
+    .field f64
+    .field f64
+    .field f64
+    .field f64
+.endtype
+.type @NestedHfa4F, struct
+    .field @Hfa2F
+    .field @Hfa2F
+.endtype
+.type @NonHfa5F, struct
+    .field array(5, f32)
+.endtype
+.type @Hva2V4F, struct
+    .field v4f32
+    .field v4f32
+.endtype
+.type @Hva4V4F, struct
+    .field v4f32
+    .field v4f32
+    .field v4f32
+    .field v4f32
+.endtype
+.type @NonHva5V4F, struct
+    .field array(5, v4f32)
+.endtype
 
-extern func @c_rt_hfa4f(%out: retbuf(@Hfa4F), %x: byval(@Hfa4F)) -> void cc "c" nounwind
-extern func @c_rt_non_hfa5f(%out: retbuf(@NonHfa5F), %x: byval(@NonHfa5F)) -> void cc "c" nounwind
-extern func @c_rt_hva2(%out: retbuf(@Hva2V4F), %x: byval(@Hva2V4F)) -> void cc "c" nounwind
-extern func @c_spill_hfa4f(%f0: f32, %f1: f32, %f2: f32, %f3: f32, %f4: f32, %f5: f32, %h: byval(@Hfa4F)) -> f32 cc "c" nounwind
+.proc extern @c_rt_hfa4f (%out: retbuf(@Hfa4F), %x: byval(@Hfa4F)) : void, cc "c", nounwind
 
-export func @pir_rt_hfa2f(%out: retbuf(@Hfa2F), %x: byval(@Hfa2F)) -> void cc "c" nounwind {
-.entry:
+.proc extern @c_rt_non_hfa5f (%out: retbuf(@NonHfa5F), %x: byval(@NonHfa5F)) : void, cc "c", nounwind
+
+.proc extern @c_rt_hva2 (%out: retbuf(@Hva2V4F), %x: byval(@Hva2V4F)) : void, cc "c", nounwind
+
+.proc extern @c_spill_hfa4f (%f0: f32, %f1: f32, %f2: f32, %f3: f32, %f4: f32, %f5: f32, %h: byval(@Hfa4F)) : f32, cc "c", nounwind
+
+.proc export @pir_rt_hfa2f (%out: retbuf(@Hfa2F), %x: byval(@Hfa2F)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hfa2F, %x, 0
     %p1 = field_ptr @Hfa2F, %x, 1
     %v0 = load.f32 %p0, align 4
@@ -29,10 +67,10 @@ export func @pir_rt_hfa2f(%out: retbuf(@Hfa2F), %x: byval(@Hfa2F)) -> void cc "c
     store.f32 %r0, %o0, align 4
     store.f32 %r1, %o1, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_hfa3f(%out: retbuf(@Hfa3F), %x: byval(@Hfa3F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hfa3f (%out: retbuf(@Hfa3F), %x: byval(@Hfa3F)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hfa3F, %x, 0
     %p1 = field_ptr @Hfa3F, %x, 1
     %p2 = field_ptr @Hfa3F, %x, 2
@@ -49,10 +87,10 @@ export func @pir_rt_hfa3f(%out: retbuf(@Hfa3F), %x: byval(@Hfa3F)) -> void cc "c
     store.f32 %r1, %o1, align 4
     store.f32 %r2, %o2, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_hfa4f(%out: retbuf(@Hfa4F), %x: byval(@Hfa4F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hfa4f (%out: retbuf(@Hfa4F), %x: byval(@Hfa4F)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hfa4F, %x, 0
     %p1 = field_ptr @Hfa4F, %x, 1
     %p2 = field_ptr @Hfa4F, %x, 2
@@ -74,10 +112,10 @@ export func @pir_rt_hfa4f(%out: retbuf(@Hfa4F), %x: byval(@Hfa4F)) -> void cc "c
     store.f32 %r2, %o2, align 4
     store.f32 %r3, %o3, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_hfa2d(%out: retbuf(@Hfa2D), %x: byval(@Hfa2D)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hfa2d (%out: retbuf(@Hfa2D), %x: byval(@Hfa2D)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hfa2D, %x, 0
     %p1 = field_ptr @Hfa2D, %x, 1
     %v0 = load.f64 %p0, align 8
@@ -89,10 +127,10 @@ export func @pir_rt_hfa2d(%out: retbuf(@Hfa2D), %x: byval(@Hfa2D)) -> void cc "c
     store.f64 %r0, %o0, align 8
     store.f64 %r1, %o1, align 8
     ret
-}
+.endproc
 
-export func @pir_rt_hfa4d(%out: retbuf(@Hfa4D), %x: byval(@Hfa4D)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hfa4d (%out: retbuf(@Hfa4D), %x: byval(@Hfa4D)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hfa4D, %x, 0
     %p1 = field_ptr @Hfa4D, %x, 1
     %p2 = field_ptr @Hfa4D, %x, 2
@@ -112,10 +150,10 @@ export func @pir_rt_hfa4d(%out: retbuf(@Hfa4D), %x: byval(@Hfa4D)) -> void cc "c
     store.f64 %v2, %o2, align 8
     store.f64 %r3, %o3, align 8
     ret
-}
+.endproc
 
-export func @pir_rt_nested_hfa4f(%out: retbuf(@NestedHfa4F), %x: byval(@NestedHfa4F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_nested_hfa4f (%out: retbuf(@NestedHfa4F), %x: byval(@NestedHfa4F)) : void, cc "c", nounwind
+entry:
     memcpy %out, %x, 16, align 4
     %lo = field_ptr @NestedHfa4F, %out, 0
     %hi = field_ptr @NestedHfa4F, %out, 1
@@ -128,15 +166,15 @@ export func @pir_rt_nested_hfa4f(%out: retbuf(@NestedHfa4F), %x: byval(@NestedHf
     store.f32 %ra, %loa, align 4
     store.f32 %rb, %hib, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_non_hfa5f(%out: retbuf(@NonHfa5F), %x: byval(@NonHfa5F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_non_hfa5f (%out: retbuf(@NonHfa5F), %x: byval(@NonHfa5F)) : void, cc "c", nounwind
+entry:
     %xa = field_ptr @NonHfa5F, %x, 0
     %oa = field_ptr @NonHfa5F, %out, 0
     memcpy %oa, %xa, 20, align 4
-    %p0 = elem_ptr [5 x f32], %oa, 0
-    %p4 = elem_ptr [5 x f32], %oa, 4
+    %p0 = elem_ptr array(5, f32), %oa, 0
+    %p4 = elem_ptr array(5, f32), %oa, 4
     %v0 = load.f32 %p0, align 4
     %v4 = load.f32 %p4, align 4
     %r0 = fadd.f32 %v0, 1.0
@@ -144,10 +182,10 @@ export func @pir_rt_non_hfa5f(%out: retbuf(@NonHfa5F), %x: byval(@NonHfa5F)) -> 
     store.f32 %r0, %p0, align 4
     store.f32 %r4, %p4, align 4
     ret
-}
+.endproc
 
-export func @pir_rt_hva2(%out: retbuf(@Hva2V4F), %x: byval(@Hva2V4F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hva2 (%out: retbuf(@Hva2V4F), %x: byval(@Hva2V4F)) : void, cc "c", nounwind
+entry:
     %p0 = field_ptr @Hva2V4F, %x, 0
     %p1 = field_ptr @Hva2V4F, %x, 1
     %v0 = load.v4f32 %p0, align 16
@@ -161,10 +199,10 @@ export func @pir_rt_hva2(%out: retbuf(@Hva2V4F), %x: byval(@Hva2V4F)) -> void cc
     store.v4f32 %r0, %o0, align 16
     store.v4f32 %r1, %o1, align 16
     ret
-}
+.endproc
 
-export func @pir_rt_hva4(%out: retbuf(@Hva4V4F), %x: byval(@Hva4V4F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_hva4 (%out: retbuf(@Hva4V4F), %x: byval(@Hva4V4F)) : void, cc "c", nounwind
+entry:
     memcpy %out, %x, 64, align 16
     %o0 = field_ptr @Hva4V4F, %out, 0
     %o3 = field_ptr @Hva4V4F, %out, 3
@@ -177,15 +215,15 @@ export func @pir_rt_hva4(%out: retbuf(@Hva4V4F), %x: byval(@Hva4V4F)) -> void cc
     store.v4f32 %r0, %o0, align 16
     store.v4f32 %r3, %o3, align 16
     ret
-}
+.endproc
 
-export func @pir_rt_non_hva5(%out: retbuf(@NonHva5V4F), %x: byval(@NonHva5V4F)) -> void cc "c" nounwind {
-.entry:
+.proc export @pir_rt_non_hva5 (%out: retbuf(@NonHva5V4F), %x: byval(@NonHva5V4F)) : void, cc "c", nounwind
+entry:
     %xa = field_ptr @NonHva5V4F, %x, 0
     %oa = field_ptr @NonHva5V4F, %out, 0
     memcpy %oa, %xa, 80, align 16
-    %p0 = elem_ptr [5 x v4f32], %oa, 0
-    %p4 = elem_ptr [5 x v4f32], %oa, 4
+    %p0 = elem_ptr array(5, v4f32), %oa, 0
+    %p4 = elem_ptr array(5, v4f32), %oa, 4
     %v0 = load.v4f32 %p0, align 16
     %v4 = load.v4f32 %p4, align 16
     %one = splat.v4f32 1.0
@@ -195,10 +233,10 @@ export func @pir_rt_non_hva5(%out: retbuf(@NonHva5V4F), %x: byval(@NonHva5V4F)) 
     store.v4f32 %r0, %p0, align 16
     store.v4f32 %r4, %p4, align 16
     ret
-}
+.endproc
 
-export func @pir_spill_hfa4f(%f0: f32, %f1: f32, %f2: f32, %f3: f32, %f4: f32, %f5: f32, %h: byval(@Hfa4F)) -> f32 cc "c" nounwind {
-.entry:
+.proc export @pir_spill_hfa4f (%f0: f32, %f1: f32, %f2: f32, %f3: f32, %f4: f32, %f5: f32, %h: byval(@Hfa4F)) : f32, cc "c", nounwind
+entry:
     %s0 = fadd.f32 %f0, %f1
     %s1 = fadd.f32 %f2, %f3
     %s2 = fadd.f32 %f4, %f5
@@ -217,11 +255,10 @@ export func @pir_spill_hfa4f(%f0: f32, %f1: f32, %f2: f32, %f3: f32, %f4: f32, %
     %hs = fadd.f32 %hs0, %hs1
     %res = fadd.f32 %sf, %hs
     ret %res
-}
+.endproc
 
-export func @pir_drive_c_hfa_hva() -> i32 cc "c" nounwind {
-.entry:
-    // Hfa4F -> C + spill
+.proc export @pir_drive_c_hfa_hva () : i32, cc "c", nounwind
+entry:
     %h4 = alloca @Hfa4F
     %h4o = alloca @Hfa4F
     %p0 = field_ptr @Hfa4F, %h4, 0
@@ -236,24 +273,19 @@ export func @pir_drive_c_hfa_hva() -> i32 cc "c" nounwind {
     %o3 = field_ptr @Hfa4F, %h4o, 3
     %v3 = load.f32 %o3, align 4
     %c1 = fcmp_oeq.f32 %v3, 44.0
-
     %sp = call @c_spill_hfa4f(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, %h4)
     %c2 = fcmp_oeq.f32 %sp, 121.0
-
-    // NonHfa5F -> C
     %h5 = alloca @NonHfa5F
     %h5o = alloca @NonHfa5F
     memset %h5, 0, 20, align 4
     %a5 = field_ptr @NonHfa5F, %h5, 0
-    %e5_4 = elem_ptr [5 x f32], %a5, 4
+    %e5_4 = elem_ptr array(5, f32), %a5, 4
     store.f32 5.0, %e5_4, align 4
     call @c_rt_non_hfa5f(%h5o, %h5)
     %oa5 = field_ptr @NonHfa5F, %h5o, 0
-    %oe5_4 = elem_ptr [5 x f32], %oa5, 4
+    %oe5_4 = elem_ptr array(5, f32), %oa5, 4
     %v5_4 = load.f32 %oe5_4, align 4
     %c3 = fcmp_oeq.f32 %v5_4, 10.0
-
-    // Hva2V4F -> C
     %hv = alloca @Hva2V4F, align 16
     %hvo = alloca @Hva2V4F, align 16
     %hv0 = field_ptr @Hva2V4F, %hv, 0
@@ -267,10 +299,9 @@ export func @pir_drive_c_hfa_hva() -> i32 cc "c" nounwind {
     %out_vb = load.v4f32 %hvo1, align 16
     %lane2 = extract.v4f32 %out_vb, 2
     %c4 = fcmp_oeq.f32 %lane2, 9.0
-
     %k1 = and.i8 %c1, %c2
     %k2 = and.i8 %c3, %c4
     %ok = and.i8 %k1, %k2
     %res = zext.i32 %ok
     ret %res
-}
+.endproc

@@ -1622,8 +1622,10 @@ package body Cg_Stmt is
       Sel    : constant Expr_Val := Emit_Expr (Ctx, D (AS_EXP, Stm));
       -- P6-W6.3: Always dispatch in canonical signed i64 so unsigned narrow selectors (U8/U16/U32)
       -- never alias negative choices (`when -1 =>` vs `255`) or emit out-of-width constants (`when 256 =>`)!
-      Sel64  : constant String :=
+      Sel64   : constant String :=
         Emit_Widen_To_I64 (Ctx, To_String (Sel.Reg), To_String (Sel.Pir_Type), Sel.Ada_Type);
+      Sel_Uns : constant Boolean :=
+        Is_Unsigned_Scalar (Subst_Resolve_Type (Ctx, Sel.Ada_Type), To_String (Sel.Pir_Type));
       Alts   : SEQ_TYPE := LIST (D (AS_ALTERNATIVE_S, Stm));
       Alt    : TREE;
       L_End  : constant String := Next_Label (Ctx.E, "cas_end");
@@ -1638,14 +1640,6 @@ package body Cg_Stmt is
       Sw_Cases : Unbounded_String;
       Has_Sw   : Boolean := False;
       Def_Arm  : TREE := CONST_VOID;
-
-      type Wide_Range is record
-         Lo  : Integer_64;
-         Hi  : Integer_64;
-         Lbl : Unbounded_String;
-      end record;
-      package WR_Vecs is new A83_Vectors (Natural, Wide_Range);
-      Wide_Ranges : WR_Vecs.Vector;
 
       procedure Resolve_Range_Attr_Static
         (RA  : TREE;
@@ -1714,9 +1708,8 @@ package body Cg_Stmt is
                      declare
                         V : constant Integer_64 := Eval_Int64 (Safe_SM_Value (D (AS_EXP, Ch)));
                      begin
-                        if Has_Sw then Append (Sw_Cases, ", "); end if;
                         Has_Sw := True;
-                        Append (Sw_Cases, Img (Long_Integer (V)) & " -> " & AL);
+                        Append (Sw_Cases, "        .case " & Img (Long_Integer (V)) & ", " & AL & ASCII.LF);
                      end;
                   elsif KIND (Ch) = DN_CHOICE_RANGE then
                      declare
@@ -1772,15 +1765,18 @@ package body Cg_Stmt is
                         elsif KIND (DR) = DN_RANGE_ATTRIBUTE then
                            Resolve_Range_Attr_Static (DR, St, Lo, Hi);
                         end if;
-                        if St then
-                           if Hi >= Lo and then Lo <= Integer_64'Last - 64 and then Hi <= Lo + 64 then
-                              for V in Lo .. Hi loop
-                                 if Has_Sw then Append (Sw_Cases, ", "); end if;
-                                 Has_Sw := True;
-                                 Append (Sw_Cases, Img (Long_Integer (V)) & " -> " & AL);
-                              end loop;
-                           elsif Hi >= Lo then
-                              WR_Vecs.Append (Wide_Ranges, (Lo => Lo, Hi => Hi, Lbl => To_Unbounded_String (AL)));
+                        if St and then Hi >= Lo then
+                           Has_Sw := True;
+                           if Hi = Lo then
+                              Append (Sw_Cases, "        .case " & Img (Long_Integer (Lo)) & ", " & AL & ASCII.LF);
+                           elsif Sel_Uns and then Lo >= 0 then
+                              Append (Sw_Cases,
+                                "        .range_u " & Img (Long_Integer (Lo)) & ", " &
+                                Img (Long_Integer (Hi)) & ", " & AL & ASCII.LF);
+                           else
+                              Append (Sw_Cases,
+                                "        .range_s " & Img (Long_Integer (Lo)) & ", " &
+                                Img (Long_Integer (Hi)) & ", " & AL & ASCII.LF);
                            end if;
                         end if;
                      end;
@@ -1795,8 +1791,9 @@ package body Cg_Stmt is
 
       if Has_Sw then
          Emit_Term (Ctx.E,
-           "switch.i64 " & Sel64 & ", default " & L_Def &
-           " [ " & To_String (Sw_Cases) & " ]");
+           "switch.i64 " & Sel64 & ", " & L_Def & ASCII.LF &
+           To_String (Sw_Cases) &
+           "    .endswitch");
       else
          Emit_Term (Ctx.E, "jmp " & L_Def);
       end if;
@@ -1814,21 +1811,6 @@ package body Cg_Stmt is
       end loop;
 
       Emit_Label (Ctx.E, L_Def);
-      for I in 0 .. WR_Vecs.Length (Wide_Ranges) - 1 loop
-         declare
-            WR   : constant Wide_Range := WR_Vecs.Element (Wide_Ranges, I);
-            C1   : constant String := Next_Reg (Ctx.E, "wc1");
-            C2   : constant String := Next_Reg (Ctx.E, "wc2");
-            InR  : constant String := Next_Reg (Ctx.E, "win");
-            Next : constant String := Next_Label (Ctx.E, "wnx");
-         begin
-            Emit_Inst (Ctx.E, C1 & " = cmp_ge_s.i64 " & Sel64 & ", " & Img (Long_Integer (WR.Lo)));
-            Emit_Inst (Ctx.E, C2 & " = cmp_le_s.i64 " & Sel64 & ", " & Img (Long_Integer (WR.Hi)));
-            Emit_Inst (Ctx.E, InR & " = and.i8 " & C1 & ", " & C2);
-            Emit_Term (Ctx.E, "br " & InR & ", " & To_String (WR.Lbl) & ", " & Next);
-            Emit_Label (Ctx.E, Next);
-         end;
-      end loop;
 
       if not Is_Void_Tree (Def_Arm) then
          Emit_Stm_List (Ctx, D (AS_STM_S, Def_Arm));
@@ -1936,9 +1918,10 @@ package body Cg_Stmt is
             VInfo           : Var_Info;
          begin
             Emit_Discrete_Range (Ctx, Rng_Node, PT, Lo_R, Hi_R);
-            -- Allocate loop variable in .entry (promotable to SSA register by mem2reg!)
+            -- Allocate loop variable in entry (promotable to SSA register by mem2reg!)
             Iter_Al := Max_Int (1, Int_Bits_Of_Pir (To_String (PT)) / 8);
             Emit_Entry_Alloca (Ctx.E, Var_Reg & " = alloca " & To_String (PT) & ", align " & Img (Iter_Al));
+            Emit_Dbg_Var (Ctx, Iter_Id, Ada_T, Var_Reg, Is_Addr => True);
             VInfo.Kind       := VK_Local_Alloca;
             VInfo.Pir_Name   := To_Unbounded_String (Var_Reg);
             VInfo.Pir_Type   := PT;
@@ -2649,7 +2632,7 @@ package body Cg_Stmt is
                Arr   : constant String := Next_Reg (Ctx.E, "abarr");
                Dummy : Unbounded_String;
             begin
-               Emit_Entry_Alloca (Ctx.E, Arr & " = alloca [" & Img (Cnt) & " x ptr], align 8");
+               Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Cnt) & ", ptr), align 8");
                for I in 0 .. Cnt - 1 loop
                   declare
                      EP : constant String := Next_Reg (Ctx.E, "abep");
@@ -2743,8 +2726,8 @@ package body Cg_Stmt is
                      TSym   : constant String := "@ada_rent_t__" & RQName;
                      ISym   : constant String := "@ada_rent_i__" & RQName;
                   begin
-                     Add_Global_Decl (Ctx.E, TSym, "extern " & TSym & " = global ptr, align 8");
-                     Add_Global_Decl (Ctx.E, ISym, "extern " & ISym & " = global i32, align 4");
+                     Add_Global_Decl (Ctx.E, TSym, Format_Extern_Data (TSym, "ptr", 8));
+                     Add_Global_Decl (Ctx.E, ISym, Format_Extern_Data (ISym, "i32", 4));
                      Renamed_Entry_Maps.Include (Ctx.Renamed_Entries, Tree_Key (PDef),
                        (Task_Sym      => To_Unbounded_String (TSym),
                         Idx_Sym       => To_Unbounded_String (ISym),
@@ -3277,9 +3260,9 @@ package body Cg_Stmt is
                L_Term   : constant String := Next_Label (Ctx.E, "sw_trm");
                Sw_Str   : Unbounded_String;
             begin
-               Emit_Entry_Alloca (Ctx.E, AK_Arr & " = alloca [" & Img (Alloc_N) & " x i32], align 4");
-               Emit_Entry_Alloca (Ctx.E, EI_Arr & " = alloca [" & Img (Alloc_N) & " x i32], align 4");
-               Emit_Entry_Alloca (Ctx.E, DL_Arr & " = alloca [" & Img (Alloc_N) & " x i64], align 8");
+               Emit_Entry_Alloca (Ctx.E, AK_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align 4");
+               Emit_Entry_Alloca (Ctx.E, EI_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align 4");
+               Emit_Entry_Alloca (Ctx.E, DL_Arr & " = alloca array(" & Img (Alloc_N) & ", i64), align 8");
                Emit_Entry_Alloca (Ctx.E, Pkt_Slot & " = alloca ptr, align 8");
                Emit_Entry_Alloca (Ctx.E, Cal_Slot & " = alloca ptr, align 8");
 
@@ -3362,14 +3345,14 @@ package body Cg_Stmt is
                  A83_Strings.Sel_Str (Has_Else, "1", "0") & ", " & Pkt_Slot & ", " & Cal_Slot,
                  "i32", Chosen);
 
-               Append (Sw_Str, "-2 -> " & L_Term);
+               Append (Sw_Str, "        .case -2, " & L_Term & ASCII.LF);
                if Has_Else then
-                  Append (Sw_Str, ", -1 -> " & L_Else);
+                  Append (Sw_Str, "        .case -1, " & L_Else & ASCII.LF);
                end if;
                for I in 0 .. NArm - 1 loop
-                  Append (Sw_Str, ", " & Img (I) & " -> " & To_String (Sel_Arm_Vecs.Element (Arms, I).Arm_Lbl));
+                  Append (Sw_Str, "        .case " & Img (I) & ", " & To_String (Sel_Arm_Vecs.Element (Arms, I).Arm_Lbl) & ASCII.LF);
                end loop;
-               Emit_Term (Ctx.E, "switch.i32 " & To_String (Chosen) & ", default " & L_End & " [ " & To_String (Sw_Str) & " ]");
+               Emit_Term (Ctx.E, "switch.i32 " & To_String (Chosen) & ", " & L_End & ASCII.LF & To_String (Sw_Str) & "    .endswitch");
 
                Emit_Label (Ctx.E, L_Term);
                if Length (Ctx.Cur_Task_Exit_Lbl) > 0 then
@@ -3434,6 +3417,9 @@ package body Cg_Stmt is
    procedure Emit_Stm (Ctx : Context; Stm : TREE) is
       K : constant NODE_NAME := KIND (Stm);
    begin
+      if K /= DN_LABELED and then K /= DN_NULL_STM and then K /= DN_STM_PRAGMA then
+         Emit_Dbg_Loc (Ctx, Stm);
+      end if;
       case K is
          when DN_NULL_STM | DN_STM_PRAGMA =>
             null;
@@ -3446,7 +3432,7 @@ package body Cg_Stmt is
                while not IS_EMPTY (LS) loop
                   POP (LS, LID);
                   declare
-                     Lbl : constant String := ".ada_lbl_" & Tree_Key_Str (LID) & To_String (Ctx.Gen_Inst_Tag);
+                     Lbl : constant String := "ada_lbl_" & Tree_Key_Str (LID) & To_String (Ctx.Gen_Inst_Tag);
                   begin
                      if not Is_Terminated (Ctx.E) then
                         Emit_Term (Ctx.E, "jmp " & Lbl);
@@ -3465,7 +3451,7 @@ package body Cg_Stmt is
                if I64_Maps.Contains (Ctx.Label_Cleanup_Depths, LK) then
                   Emit_Unwind_To (Ctx, Natural (I64_Maps.Element (Ctx.Label_Cleanup_Depths, LK)));
                end if;
-               Emit_Term (Ctx.E, "jmp .ada_lbl_" & Tree_Key_Str (LDef) & To_String (Ctx.Gen_Inst_Tag));
+               Emit_Term (Ctx.E, "jmp ada_lbl_" & Tree_Key_Str (LDef) & To_String (Ctx.Gen_Inst_Tag));
             end;
 
          when DN_ASSIGN =>

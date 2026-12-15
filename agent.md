@@ -28,7 +28,7 @@ Every `.c` and `.h` file in `src/` must adhere to these rules without exception:
 ## 3. Non-Negotiable Compiler Invariants
 
 1. **Verify-Every-Pass Rule:** In debug/sanitizer builds (`-DPIR_VERIFY_ALL=1`), every lowering and optimization pass must end with `verify_module(...)`. Never bypass verification or defer fixing broken SSA/dominance to a later pass.
-2. **Entry Block Invariant (`PIR.md` §7.1 #3):** `blocks[0]` (`.entry`) must have `param_count == 0` and zero predecessors. Function parameters are defined on `Function::params`, not as entry-block parameters.
+2. **Entry Block Invariant (`PIR.md` §7.1 #3):** `blocks[0]` (entry block, e.g. `entry:`) must have `param_count == 0` and zero predecessors. Procedure parameters are defined on `Function::params` (`.proc`), not as entry-block parameters.
 3. **Strictly Scalar/Vector SSA:** No SSA `ValueId` may ever hold a `TY_AGGREGATE` or `TY_VA_LIST`. Aggregates live in memory and cross C ABI boundaries via `byval(@T)` and `retbuf(@T)` only.
 4. **Semantic Honesty:**
    * Never delete or hoist reachable `trap`, `[volatile]` memory ops, or atomic operations/fences.
@@ -64,9 +64,9 @@ When assigned a milestone (e.g., `M1`, `M3`, `M6`):
 
 Watch closely for these specific compiler traps during implementation:
 
-* **Signedness on Overflow Flags:** `add`/`sub`/`mul` wrap identically for signed and unsigned (`[wrap]`), but `[trap_s]` vs `[trap_u]` and `[unsafe_s]` vs `[unsafe_u]` have completely different overflow conditions (`0x7fffffff + 1` vs `0xffffffff + 1`).
-* **`invoke` Dominance:** `invoke` has no `%res =` assignment; `ret` is only valid in the `then` edge arguments and `exn` only in the `unwind` edge arguments.
-* **Parallel Copy Cycles in RegAlloc:** Block arguments represent *simultaneous* assignment (`jmp .loop(%b, %a)` swaps `%a` and `%b`). Never emit sequential moves without cycle detection and a dedicated scratch register (`x16`/`v31` on ARM64; `r11`/`xmm15` on x64).
+* **Signedness on Overflow Flags:** `add`/`sub`/`mul` wrap identically for signed and unsigned by default (no flag), whereas `[trap_s]` vs `[trap_u]` and `[unsafe_s]` vs `[unsafe_u]` have completely different overflow conditions (`0x7fffffff + 1` vs `0xffffffff + 1`).
+* **`invoke` Dominance:** `invoke` has no `%res =` assignment; `ret` (or `ret.0`, `ret.1`, ...) is only valid in the `then` edge arguments and `exn` only in the `unwind` edge arguments.
+* **Parallel Copy Cycles in RegAlloc:** Block arguments represent *simultaneous* assignment (`jmp loop(%b, %a)` swaps `%a` and `%b`). Never emit sequential moves without cycle detection and a dedicated scratch register (`x16`/`v31` on ARM64; `r11`/`xmm15` on x64).
 * **Critical Edges:** Always run `edge_split` before register allocation so conditional branches (`br`, `switch`) targeting a block with parameters have a dedicated empty edge block to hold parallel copies.
 * **Darwin ARM64 (`aarch64-apple-darwin`) vs. Linux AAPCS64 Divergences:**
   * **`i128` register alignment:** Both require 16-byte alignment in memory, but **Linux AAPCS64** requires `i128` to start in an **even** register pair (`x0:x1`, `x2:x3`, `x4:x5`, `x6:x7`), skipping an odd register if necessary; **Darwin ARM64** does **not** require even-register alignment (`x1:x2` is valid).

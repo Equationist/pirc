@@ -1170,7 +1170,7 @@ package body Cg_Stmt_Generics is
             PSym : constant String := "@ada_ginst_pre__" & Qualified_Ada_Name (Gen_Id);
             PA   : constant String := Next_Reg (Ctx.E, "gipa");
          begin
-            Add_Global_Decl (Ctx.E, PSym, "extern " & PSym & " = global i8, align 1");
+            Add_Global_Decl (Ctx.E, PSym, Format_Extern_Data (PSym, "i8", 1));
             Emit_Inst (Ctx.E, PA & " = addr " & PSym);
             Emit_Inst (Ctx.E, "store.i8 1, " & PA & ", align 1");
          end;
@@ -1232,7 +1232,7 @@ package body Cg_Stmt_Generics is
                declare
                   S : constant String := "@ada_gelab__" & Qualified_Ada_Name (Gen_Id);
                begin
-                  Add_Global_Decl (Ctx.E, S, "extern " & S & " = global i8, align 1");
+                  Add_Global_Decl (Ctx.E, S, Format_Extern_Data (S, "i8", 1));
                   GSym_U := To_Unbounded_String (S);
                end;
             end if;
@@ -1275,7 +1275,7 @@ package body Cg_Stmt_Generics is
          end if;
          Handler_Vecs.Clear (Ctx.Handlers);
          Begin_Func (Ctx.E, Saved_Buf,
-           Link & "func " & To_String (SI.Pir_Name) & "(" & Params & ") -> " & To_String (Ret_U) & " cc ""internal""");
+           ".proc " & Link & To_String (SI.Pir_Name) & " (" & Params & ") : " & To_String (Ret_U) & ", cc ""internal""");
          Emit_Raise_Tag (Ctx, Program_Error_Tag (Ctx));
          End_Func (Ctx.E, Saved_Buf);
          Ctx.Handlers := Saved_Hdl;
@@ -1314,7 +1314,7 @@ package body Cg_Stmt_Generics is
                      if TI.Kind = TK_Unconstrained_Array
                        or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
                      then
-                        Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                        Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
                         VInfo.Kind        := VK_Dyn_Array;
                         VInfo.Desc_Global := To_Unbounded_String (GSym);
                         VInfo.Pir_Name    := To_Unbounded_String (GSym);
@@ -1322,7 +1322,7 @@ package body Cg_Stmt_Generics is
                         VInfo.NDims       := Max_Int (1, Min_Int (TI.NDims, Max_Array_Dims));
                      else
                         Add_Global_Decl (Ctx.E, GSym,
-                          "extern " & GSym & " = global " & To_String (TI.Pir_Type) & ", align " & Img (TI.Align));
+                          Format_Extern_Data (GSym, To_String (TI.Pir_Type), TI.Align));
                         VInfo.Kind     := VK_Global;
                         VInfo.Pir_Name := To_Unbounded_String (GSym);
                         VInfo.Pir_Type := TI.Pir_Type;
@@ -1354,7 +1354,7 @@ package body Cg_Stmt_Generics is
                         declare
                            GSym : constant String := "@ada_rnd__" & Exp_Name;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global @__ada_arr_desc, align 8");
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
                            VInfo.Kind        := VK_Dyn_Array;
                            VInfo.Has_Desc    := True;
                            VInfo.Desc_Global := To_Unbounded_String (GSym);
@@ -1366,7 +1366,7 @@ package body Cg_Stmt_Generics is
                         declare
                            GSym : constant String := "@ada_rnp__" & Exp_Name;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
                            VInfo.Kind     := VK_Global_Ptr;
                            VInfo.Pir_Name := To_Unbounded_String (GSym);
                            VInfo.Pir_Type := TI.Pir_Type;
@@ -1376,7 +1376,7 @@ package body Cg_Stmt_Generics is
                         declare
                            CSym : constant String := "@ada_rnc__" & Exp_Name;
                         begin
-                           Add_Global_Decl (Ctx.E, CSym, "extern " & CSym & " = global i8, align 1");
+                           Add_Global_Decl (Ctx.E, CSym, Format_Extern_Data (CSym, "i8", 1));
                            VInfo.Con_Global := To_Unbounded_String (CSym);
                         end;
                      end if;
@@ -1398,7 +1398,7 @@ package body Cg_Stmt_Generics is
                      Can_E : constant TREE := Canonical_Def (EID);
                      Sym_E : constant String := Gen_Body_Export_Sym (Exp_Pfx, Qualified_Ada_Name (Can_E), GBK_Exc);
                   begin
-                     Add_Data_Decl (Ctx.E, Sym_E, "extern " & Sym_E & " = data i8, align 1");
+                     Add_Data_Decl (Ctx.E, Sym_E, Format_Extern_Data (Sym_E, "i8", 1, Read_Only => True));
                      U32_Str_Maps.Include (Ctx.Gen_Local_Exc_Tags, Tree_Key (Can_E), To_Unbounded_String (Sym_E));
                   end;
                end loop;
@@ -1416,7 +1416,7 @@ package body Cg_Stmt_Generics is
                      VInfo  : Var_Info;
                   begin
                      Register_Ext_Gen_Task (Ctx, TS, Src, Exp_Pfx, Ext_Tasks);
-                     Add_Global_Decl (Ctx.E, GSym, "extern " & GSym & " = global ptr, align 8");
+                     Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
                      VInfo.Kind     := VK_Global;
                      VInfo.Pir_Name := To_Unbounded_String (GSym);
                      VInfo.Pir_Type := To_Unbounded_String ("ptr");
@@ -2007,7 +2007,7 @@ package body Cg_Stmt_Generics is
                begin
                   Pre_Register_Subp (Ctx, Inst_Id, Inst_Spec, Ctx.Cur_Subp_Key, Is_Subunit => True, Force_Remangle => True);
                   Ensure_Extern_Subp (Ctx, Inst_Id, Subp_Maps.Element (Ctx.Subps, Tree_Key (Inst_Id)));
-                  Add_Extern_Func (Ctx.E, Elab_S, "extern func " & Elab_S & "() -> void cc ""internal""");
+                  Add_Extern_Func (Ctx.E, Elab_S, ".proc extern " & Elab_S & " () : void, cc ""internal""");
                   Emit_Call_Or_Invoke (Ctx, Elab_S, "", "", Dummy);
                   GBody := CONST_VOID;
                end;
@@ -2144,7 +2144,7 @@ package body Cg_Stmt_Generics is
                      Pre_Reg_Nested_Items (Ctx, D (AS_DECL_S1, Inst_Spec), Force_Subunit_Extern => True, Use_Zero_Parent => True);
                      Pre_Reg_Nested_Items (Ctx, D (AS_DECL_S2, Inst_Spec), Force_Subunit_Extern => True, Use_Zero_Parent => True);
                   end if;
-                  Add_Extern_Func (Ctx.E, Elab_S, "extern func " & Elab_S & "() -> void cc ""internal""");
+                  Add_Extern_Func (Ctx.E, Elab_S, ".proc extern " & Elab_S & " () : void, cc ""internal""");
                   Emit_Call_Or_Invoke (Ctx, Elab_S, "", "", Dummy);
                   Bdy_Block := CONST_VOID;
                end;
@@ -2272,7 +2272,7 @@ package body Cg_Stmt_Generics is
                  Build_Param_Sig (Ctx, Inst_Spec, SI.Needs_SL, False, CONST_VOID, True);
             begin
                Begin_Func (Ctx.E, Saved_Buf,
-                 Link & "func " & To_String (SI.Pir_Name) & "(" & Params & ") -> void cc ""internal""");
+                 ".proc " & Link & To_String (SI.Pir_Name) & " (" & Params & ") : void, cc ""internal""");
                Emit_Term (Ctx.E, "ret");
                End_Func (Ctx.E, Saved_Buf);
             end;

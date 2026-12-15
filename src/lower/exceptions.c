@@ -780,7 +780,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
                                     exc_frame, &lpad_bt, ln, lc);
 
             memset(&cases[lpad_id - 1u], 0, sizeof(PirSwitchCase));
-            cases[lpad_id - 1u].case_lo       = (uint64_t)lpad_id;
+            cases[lpad_id - 1u].lo_lo         = (uint64_t)lpad_id;
             cases[lpad_id - 1u].target.target = lpad_blk;
         }
 

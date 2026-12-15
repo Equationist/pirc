@@ -1,10 +1,14 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-type @Arr2 = [2 x i32]
-@lead_z = global @Arr2 = { zeroinit, 42 }, align 4
+.type @Arr2, array, 2, i32
 
-export func @main() -> i32 cc "c" nounwind {
-.entry:
+.data @lead_z, @Arr2, align 4
+    .zero
+    .i32 42
+.enddata
+
+.proc export @main () : i32, cc "c", nounwind
+entry:
     %p0 = elem_ptr i32, @lead_z, 0
     %p1 = elem_ptr i32, @lead_z, 1
     %v0 = load.i32 %p0, align 4
@@ -18,4 +22,4 @@ export func @main() -> i32 cc "c" nounwind {
     %b = and.i8 %a, %okb
     %rc = select.i32 %b, 0, 1
     ret %rc
-}
+.endproc

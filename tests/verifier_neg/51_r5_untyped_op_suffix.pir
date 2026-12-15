@@ -1,7 +1,7 @@
-target "aarch64-apple-darwin"
+.target "aarch64-apple-darwin"
 
-func @f() -> i32 {
-.entry:
+.proc @f () : i32
+entry:
     fence.i128 [seq_cst]
     ret 0
-}
+.endproc

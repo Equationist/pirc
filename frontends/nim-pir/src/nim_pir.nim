@@ -35,7 +35,7 @@ Options:
   -d:<sym>, --define:<sym> Define compile-time symbol
   --nim-lib=<dir>     Override upstream Nim lib/ directory
   --pirc=<path>       Override pirc binary path (or set $PIRC)
-  -g, --debug         Emit PIR file/loc debug locations
+  -g, --debug         Emit PIR debug info (.dbg_*, .file, .loc)
   -o, --output <path> Output file path
   -l<lib>             Extra link library
   -h, --help          Show this help""")
@@ -164,7 +164,8 @@ proc main() =
       defineSymbol(conf.symbols, d)
   extccomp.initVars(conf)
 
-  let cg = newPirCodegen(graph, target, debugInfo, dumpAst)
+  let optNum = if optLevel == "-O2": 2 elif optLevel == "-O1": 1 else: 0
+  let cg = newPirCodegen(graph, target, debugInfo, dumpAst, optNum)
   registerPass(graph, semPass)
   registerPass(graph, makePirGenPass(cg))
   compileProject(graph)

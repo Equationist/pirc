@@ -214,6 +214,111 @@ bool pir_type_is_vec_or_arr(Type *t)
 	       t->type_kind == TYPE_SIMD_VECTOR || t->type_kind == TYPE_FLEXIBLE_ARRAY;
 }
 
+const char *pir_native_vec_str(Type *t)
+{
+	if (!pir_valid_type(t)) return NULL;
+	t = pir_lower_type(t);
+	if (t->type_kind != TYPE_VECTOR && t->type_kind != TYPE_SIMD_VECTOR) return NULL;
+	if (!pir_valid_type(t->array.base)) return NULL;
+	Type *et   = pir_lower_type(t->array.base);
+	size_t len = (size_t)t->array.len;
+	switch (et->type_kind)
+	{
+		case TYPE_BOOL:
+		case TYPE_I8:
+		case TYPE_U8:
+			if (len == 8)  return "v8i8";
+			if (len == 16) return "v16i8";
+			if (len == 32) return "v32i8";
+			if (len == 64) return "v64i8";
+			return NULL;
+		case TYPE_I16:
+		case TYPE_U16:
+			if (len == 4)  return "v4i16";
+			if (len == 8)  return "v8i16";
+			if (len == 16) return "v16i16";
+			if (len == 32) return "v32i16";
+			return NULL;
+		case TYPE_I32:
+		case TYPE_U32:
+			if (len == 2)  return "v2i32";
+			if (len == 4)  return "v4i32";
+			if (len == 8)  return "v8i32";
+			if (len == 16) return "v16i32";
+			return NULL;
+		case TYPE_I64:
+		case TYPE_U64:
+			if (len == 2) return "v2i64";
+			if (len == 4) return "v4i64";
+			if (len == 8) return "v8i64";
+			return NULL;
+		case TYPE_F32:
+			if (len == 2)  return "v2f32";
+			if (len == 4)  return "v4f32";
+			if (len == 8)  return "v8f32";
+			if (len == 16) return "v16f32";
+			return NULL;
+		case TYPE_F64:
+			if (len == 2) return "v2f64";
+			if (len == 4) return "v4f64";
+			if (len == 8) return "v8f64";
+			return NULL;
+		default:
+			return NULL;
+	}
+}
+
+bool pir_type_is_native_vec(Type *t)
+{
+	return pir_native_vec_str(t) != NULL;
+}
+
+const char *pir_vec_mask_str(Type *t)
+{
+	if (!pir_valid_type(t)) return NULL;
+	t = pir_lower_type(t);
+	if (!pir_type_is_native_vec(t)) return NULL;
+	Type *et   = pir_lower_type(t->array.base);
+	size_t len = (size_t)t->array.len;
+	if (et->type_kind == TYPE_F32)
+	{
+		if (len == 2)  return "v2i32";
+		if (len == 4)  return "v4i32";
+		if (len == 8)  return "v8i32";
+		if (len == 16) return "v16i32";
+	}
+	else if (et->type_kind == TYPE_F64)
+	{
+		if (len == 2) return "v2i64";
+		if (len == 4) return "v4i64";
+		if (len == 8) return "v8i64";
+	}
+	return pir_native_vec_str(t);
+}
+
+Type *pir_vec_mask_elem_type(Type *t)
+{
+	if (!pir_valid_type(t)) return type_int;
+	t = pir_lower_type(t);
+	if (!pir_type_is_native_vec(t)) return type_int;
+	Type *et = pir_lower_type(t->array.base);
+	switch (et->type_kind)
+	{
+		case TYPE_BOOL:
+		case TYPE_I8:
+		case TYPE_U8:  return type_ichar;
+		case TYPE_I16:
+		case TYPE_U16: return type_short;
+		case TYPE_I32:
+		case TYPE_U32:
+		case TYPE_F32: return type_int;
+		case TYPE_I64:
+		case TYPE_U64:
+		case TYPE_F64: return type_long;
+		default:       return type_int;
+	}
+}
+
 bool pir_type_is_any(Type *t)
 {
 	if (!pir_valid_type(t)) return false;
@@ -225,6 +330,7 @@ bool pir_type_is_aggregate(Type *t)
 {
 	if (!pir_valid_type(t)) return false;
 	t = pir_lower_type(t);
+	if (pir_type_is_native_vec(t)) return false;
 	switch (t->type_kind)
 	{
 		case TYPE_STRUCT:
@@ -277,6 +383,8 @@ const char *pir_scalar_type_str(PirContext *ctx, Type *t)
 	(void)ctx;
 	if (!pir_valid_type(t)) return "void";
 	t = pir_lower_type(t);
+	const char *nv = pir_native_vec_str(t);
+	if (nv) return nv;
 	switch (t->type_kind)
 	{
 		case TYPE_VOID: return "void";
@@ -544,7 +652,7 @@ Type *pir_method_target_type(Decl *m)
 }
 
 /* =========================================================================
- * Aggregate Type Emission (`type @... = layout(...)` / `[N x T]` / `union`)
+ * Aggregate Type Emission (`.type @..., layout|array|union` ... `.endtype`)
  * ========================================================================= */
 
 void pir_emit_builtin_types(PirContext *ctx)
@@ -552,10 +660,16 @@ void pir_emit_builtin_types(PirContext *ctx)
 	int P  = ctx->ptr_bytes;
 	int PA = ctx->ptr_align;
 	pir_buf_printf(&ctx->types_buf,
-	               "type @__c3_slice = layout(size %d, align %d) { @0: ptr, @%d: %s }\n",
+	               ".type @__c3_slice, layout, size %d, align %d\n"
+	               "    .at 0, ptr\n"
+	               "    .at %d, %s\n"
+	               ".endtype\n",
 	               P * 2, PA, P, ctx->iptr_ty);
 	pir_buf_printf(&ctx->types_buf,
-	               "type @__c3_any = layout(size %d, align %d) { @0: ptr, @%d: ptr }\n",
+	               ".type @__c3_any, layout, size %d, align %d\n"
+	               "    .at 0, ptr\n"
+	               "    .at %d, ptr\n"
+	               ".endtype\n",
 	               P * 2, PA, P);
 	/* c3type_info_t layout matching C3 introspection:
 	 *   0: kind (i8)
@@ -568,7 +682,16 @@ void pir_emit_builtin_types(PirContext *ctx)
 	 * 7*P: names (ptr -> array of @__c3_slice)
 	 */
 	pir_buf_printf(&ctx->types_buf,
-	               "type @__c3_type_info = layout(size %d, align %d) { @0: i8, @%d: ptr, @%d: ptr, @%d: %s, @%d: ptr, @%d: %s, @%d: ptr, @%d: ptr }\n",
+	               ".type @__c3_type_info, layout, size %d, align %d\n"
+	               "    .at 0, i8\n"
+	               "    .at %d, ptr\n"
+	               "    .at %d, ptr\n"
+	               "    .at %d, %s\n"
+	               "    .at %d, ptr\n"
+	               "    .at %d, %s\n"
+	               "    .at %d, ptr\n"
+	               "    .at %d, ptr\n"
+	               ".endtype\n",
 	               P * 8, PA, P, P * 2, P * 3, ctx->iptr_ty, P * 4, P * 5, ctx->iptr_ty, P * 6, P * 7);
 	htable_set(&ctx->emitted_types, (void *)pir_intern("__c3_slice"), (void *)1);
 	htable_set(&ctx->emitted_types, (void *)pir_intern("__c3_any"), (void *)1);
@@ -584,7 +707,9 @@ static const char *emit_array_type(PirContext *ctx, Type *elem_t, size_t len, si
 		if (!htable_get(&ctx->emitted_types, (void *)zname))
 		{
 			htable_set(&ctx->emitted_types, (void *)zname, (void *)1);
-			pir_buf_printf(&ctx->types_buf, "type @%s = layout(size 0, align %zu) {}\n",
+			pir_buf_printf(&ctx->types_buf,
+			               ".type @%s, layout, size 0, align %zu\n"
+			               ".endtype\n",
 			               zname, total_align ? total_align : 1);
 		}
 		return zname;
@@ -598,7 +723,7 @@ static const char *emit_array_type(PirContext *ctx, Type *elem_t, size_t len, si
 	if (!htable_get(&ctx->emitted_types, (void *)base_key))
 	{
 		htable_set(&ctx->emitted_types, (void *)base_key, (void *)1);
-		pir_buf_printf(&ctx->types_buf, "type @%s = [%zu x %s]\n", base_key, len, elem_ref);
+		pir_buf_printf(&ctx->types_buf, ".type @%s, array, %zu, %s\n", base_key, len, elem_ref);
 	}
 
 	if (total_size == elem_sz * len && total_align <= elem_al)
@@ -612,7 +737,10 @@ static const char *emit_array_type(PirContext *ctx, Type *elem_t, size_t len, si
 	if (!htable_get(&ctx->emitted_types, (void *)wrap_key))
 	{
 		htable_set(&ctx->emitted_types, (void *)wrap_key, (void *)1);
-		pir_buf_printf(&ctx->types_buf, "type @%s = layout(size %zu, align %zu) { @0: @%s }\n",
+		pir_buf_printf(&ctx->types_buf,
+		               ".type @%s, layout, size %zu, align %zu\n"
+		               "    .at 0, @%s\n"
+		               ".endtype\n",
 		               wrap_key, total_size, total_align, base_key);
 	}
 	return wrap_key;
@@ -653,7 +781,7 @@ const char *pir_agg_type_name(PirContext *ctx, Type *t)
 
 		if (sz == 0 || !d || !d->strukt.members || vec_size(d->strukt.members) == 0)
 		{
-			pir_buf_printf(&ctx->types_buf, "type @%s = layout(size %zu, align %zu) {}\n", tname, sz, align);
+			pir_buf_printf(&ctx->types_buf, ".type @%s, layout, size %zu, align %zu\n.endtype\n", tname, sz, align);
 			return tname;
 		}
 
@@ -686,49 +814,43 @@ const char *pir_agg_type_name(PirContext *ctx, Type *t)
 
 		if (valid_count == 0)
 		{
-			pir_buf_printf(&ctx->types_buf, "type @%s = layout(size %zu, align %zu) {}\n", tname, sz, align);
+			pir_buf_printf(&ctx->types_buf, ".type @%s, layout, size %zu, align %zu\n.endtype\n", tname, sz, align);
 		}
 		else if (t->type_kind == TYPE_UNION)
 		{
-			/* Check if PIR `union { ... }, align A` yields exact size `sz` */
+			/* Check if PIR `.type @T, union, align A` yields exact size `sz` */
 			size_t eff_al = align > max_mal ? align : max_mal;
 			size_t union_sz = (max_msz + eff_al - 1) & ~(eff_al - 1);
 			if (union_sz == sz)
 			{
-				pir_buf_printf(&ctx->types_buf, "type @%s = union { ", tname);
-				int emitted = 0;
+				pir_buf_printf(&ctx->types_buf, ".type @%s, union, align %zu\n", tname, align);
 				for (int i = 0; i < mcount; i++)
 				{
 					if (!mvalid[i]) continue;
-					if (emitted++) pir_buf_append(&ctx->types_buf, ", ");
-					pir_buf_append(&ctx->types_buf, mrefs[i]);
+					pir_buf_printf(&ctx->types_buf, "    .field %s\n", mrefs[i]);
 				}
-				pir_buf_printf(&ctx->types_buf, " }, align %zu\n", align);
+				pir_buf_append(&ctx->types_buf, ".endtype\n");
 			}
 			else
 			{
-				pir_buf_printf(&ctx->types_buf, "type @%s = layout(size %zu, align %zu) { ", tname, sz, align);
-				int emitted = 0;
+				pir_buf_printf(&ctx->types_buf, ".type @%s, layout, size %zu, align %zu\n", tname, sz, align);
 				for (int i = 0; i < mcount; i++)
 				{
 					if (!mvalid[i]) continue;
-					if (emitted++) pir_buf_append(&ctx->types_buf, ", ");
-					pir_buf_printf(&ctx->types_buf, "@0: %s", mrefs[i]);
+					pir_buf_printf(&ctx->types_buf, "    .at 0, %s\n", mrefs[i]);
 				}
-				pir_buf_append(&ctx->types_buf, " }\n");
+				pir_buf_append(&ctx->types_buf, ".endtype\n");
 			}
 		}
 		else
 		{
-			pir_buf_printf(&ctx->types_buf, "type @%s = layout(size %zu, align %zu) { ", tname, sz, align);
-			int emitted = 0;
+			pir_buf_printf(&ctx->types_buf, ".type @%s, layout, size %zu, align %zu\n", tname, sz, align);
 			for (int i = 0; i < mcount; i++)
 			{
 				if (!mvalid[i]) continue;
-				if (emitted++) pir_buf_append(&ctx->types_buf, ", ");
-				pir_buf_printf(&ctx->types_buf, "@%zu: %s", moffs[i], mrefs[i]);
+				pir_buf_printf(&ctx->types_buf, "    .at %zu, %s\n", moffs[i], mrefs[i]);
 			}
-			pir_buf_append(&ctx->types_buf, " }\n");
+			pir_buf_append(&ctx->types_buf, ".endtype\n");
 		}
 
 		free(mrefs);
@@ -754,35 +876,32 @@ const char *pir_type_ref(PirContext *ctx, Type *t)
  * Signatures & Extern Declarations
  * ========================================================================= */
 
-static bool pir_arch_needs_i32_ext(const PirContext *ctx)
+const char *pir_small_int_ext_name(Type *t)
 {
-	if (!ctx || !ctx->arch[0]) return false;
-	return strcmp(ctx->arch, "powerpc64le") == 0 ||
-	       strcmp(ctx->arch, "powerpc64") == 0 ||
-	       strcmp(ctx->arch, "s390x") == 0 ||
-	       strcmp(ctx->arch, "sparc64") == 0;
-}
-
-const char *pir_small_int_ext_attr(PirContext *ctx, Type *t)
-{
-	if (!pir_valid_type(t)) return "";
+	if (!pir_valid_type(t)) return NULL;
 	t = pir_lower_type(t);
 	switch (t->type_kind)
 	{
 		case TYPE_I8:
 		case TYPE_I16:
-			return " signext";
+		case TYPE_I32:
+			return "signext";
 		case TYPE_BOOL:
 		case TYPE_U8:
 		case TYPE_U16:
-			return " zeroext";
-		case TYPE_I32:
-			return pir_arch_needs_i32_ext(ctx) ? " signext" : "";
 		case TYPE_U32:
-			return pir_arch_needs_i32_ext(ctx) ? " zeroext" : "";
+			return "zeroext";
 		default:
-			return "";
+			return NULL;
 	}
+}
+
+const char *pir_small_int_ext_attr(PirContext *ctx, Type *t)
+{
+	(void)ctx;
+	const char *nm = pir_small_int_ext_name(t);
+	if (!nm) return "";
+	return (nm[0] == 's') ? " signext" : " zeroext";
 }
 
 static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **ptypes, int pcount, bool is_variadic, bool is_decl_params)
@@ -822,14 +941,16 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 		if (emitted > 0) pir_buf_append(b, ", ");
 		pir_buf_append(b, "...");
 	}
-	pir_buf_append(b, ") -> ");
+	pir_buf_append(b, ") : ");
 	if (ret_agg || pir_type_is_zst(rt))
 	{
-		pir_buf_append(b, "void cc \"c\"");
+		pir_buf_append(b, "void, cc \"c\"");
 	}
 	else
 	{
-		pir_buf_printf(b, "%s cc \"c\"%s", pir_scalar_type_str(ctx, rt), pir_small_int_ext_attr(ctx, rt));
+		const char *rext = pir_small_int_ext_name(rt);
+		pir_buf_printf(b, "%s, cc \"c\"", pir_scalar_type_str(ctx, rt));
+		if (rext) pir_buf_printf(b, ", %s", rext);
 	}
 }
 
@@ -847,7 +968,7 @@ const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param
 	}
 	const char *sname = pir_intern(str_printf("__pir_sig_%d", ctx->next_sig_id++));
 	htable_set(&ctx->emitted_sigs, (void *)key, (void *)sname);
-	pir_buf_printf(&ctx->sigs_buf, "sig @%s = %s\n", sname, body.data);
+	pir_buf_printf(&ctx->sigs_buf, ".sig @%s %s\n", sname, body.data);
 	pir_buf_free(&body);
 	return sname;
 }
@@ -879,9 +1000,9 @@ void pir_ensure_extern_c_func(PirContext *ctx, const char *name, const char *sig
 		return;
 	}
 	htable_set(&ctx->emitted_externs, (void *)sym, (void *)1);
-	pir_buf_append(&ctx->externs_buf, "extern func ");
+	pir_buf_append(&ctx->externs_buf, ".proc extern ");
 	pir_emit_sym(&ctx->externs_buf, sym);
-	pir_buf_printf(&ctx->externs_buf, "%s\n", sig_text);
+	pir_buf_printf(&ctx->externs_buf, " %s\n", sig_text);
 }
 
 void pir_ensure_extern_func(PirContext *ctx, Decl *fn)
@@ -909,9 +1030,9 @@ void pir_ensure_extern_func(PirContext *ctx, Decl *fn)
 	PirBuf sb;
 	pir_buf_init(&sb);
 	format_c_sig_body(ctx, &sb, rtype, ptys, pcount, is_var, true);
-	pir_buf_append(&ctx->externs_buf, "extern func ");
+	pir_buf_append(&ctx->externs_buf, ".proc extern ");
 	pir_emit_sym(&ctx->externs_buf, sym);
-	pir_buf_printf(&ctx->externs_buf, "%s\n", sb.data);
+	pir_buf_printf(&ctx->externs_buf, " %s\n", sb.data);
 	pir_buf_free(&sb);
 	free(ptys);
 }
@@ -929,10 +1050,9 @@ void pir_ensure_extern_global(PirContext *ctx, Decl *var)
 	htable_set(&ctx->emitted_externs, (void *)sym, (void *)1);
 	Type *vt = pir_decl_type(var);
 	const char *tref = pir_type_is_zst(vt) ? "i8" : pir_type_ref(ctx, vt);
-	pir_buf_append(&ctx->externs_buf, "extern ");
+	pir_buf_printf(&ctx->externs_buf, "%s extern ", var->var.is_threadlocal ? ".tls" : ".data");
 	pir_emit_sym(&ctx->externs_buf, sym);
-	pir_buf_printf(&ctx->externs_buf, " = %s %s",
-	               var->var.is_threadlocal ? "tls" : "global", tref);
+	pir_buf_printf(&ctx->externs_buf, ", %s", tref);
 	if (var->alignment > 0)
 	{
 		pir_buf_printf(&ctx->externs_buf, ", align %zu", round_pow2_align((size_t)var->alignment));
@@ -1041,35 +1161,35 @@ static void emit_single_typeid(PirContext *ctx, Type *t)
 			ev_syms[i] = pir_intern_string_global(ctx, (const uint8_t *)en, ev_lens[i], true);
 		}
 		names_sym = pir_intern(str_printf("%s__names", sym));
-		pir_buf_append(&ctx->rodata_buf, "");
+		pir_buf_append(&ctx->rodata_buf, ".rodata ");
 		pir_emit_sym(&ctx->rodata_buf, names_sym);
-		pir_buf_printf(&ctx->rodata_buf, " = data align %d { ", ctx->ptr_align);
+		pir_buf_printf(&ctx->rodata_buf, ", align %d\n", ctx->ptr_align);
 		for (int i = 0; i < val_count; i++)
 		{
-			if (i > 0) pir_buf_append(&ctx->rodata_buf, ", ");
-			pir_buf_append(&ctx->rodata_buf, "ptr ");
+			pir_buf_append(&ctx->rodata_buf, "    .ptr ");
 			pir_emit_sym(&ctx->rodata_buf, ev_syms[i]);
-			pir_buf_printf(&ctx->rodata_buf, ", %s %zu", ctx->iptr_ty, ev_lens[i]);
+			pir_buf_printf(&ctx->rodata_buf, "\n    .%s %zu\n", ctx->iptr_ty, ev_lens[i]);
 		}
-		pir_buf_append(&ctx->rodata_buf, " }\n");
+		pir_buf_append(&ctx->rodata_buf, ".enddata\n");
 		free(ev_syms);
 		free(ev_lens);
 	}
 
 	int pad_after_kind = ctx->ptr_bytes - 1;
+	pir_buf_append(&ctx->rodata_buf, ".rodata ");
 	pir_emit_sym(&ctx->rodata_buf, sym);
-	pir_buf_printf(&ctx->rodata_buf, " = data align %d { i8 %d, zeroinit %d, ptr ", ctx->ptr_align, kind, pad_after_kind);
+	pir_buf_printf(&ctx->rodata_buf, ", align %d\n    .i8 %d\n    .zero %d\n    .ptr ", ctx->ptr_align, kind, pad_after_kind);
 	if (parent_sym) pir_emit_sym(&ctx->rodata_buf, parent_sym);
 	else            pir_buf_append(&ctx->rodata_buf, "null");
-	pir_buf_printf(&ctx->rodata_buf, ", ptr null, %s %zu, ptr ", ctx->iptr_ty, sz);
+	pir_buf_printf(&ctx->rodata_buf, ", null\n    .%s %zu\n    .ptr ", ctx->iptr_ty, sz);
 	if (inner_sym) pir_emit_sym(&ctx->rodata_buf, inner_sym);
 	else           pir_buf_append(&ctx->rodata_buf, "null");
-	pir_buf_printf(&ctx->rodata_buf, ", %s %zu, ptr ", ctx->iptr_ty, len);
+	pir_buf_printf(&ctx->rodata_buf, "\n    .%s %zu\n    .ptr ", ctx->iptr_ty, len);
 	pir_emit_sym(&ctx->rodata_buf, name_sym);
-	pir_buf_append(&ctx->rodata_buf, ", ptr ");
+	pir_buf_append(&ctx->rodata_buf, ", ");
 	if (names_sym) pir_emit_sym(&ctx->rodata_buf, names_sym);
 	else           pir_buf_append(&ctx->rodata_buf, "null");
-	pir_buf_append(&ctx->rodata_buf, " }\n");
+	pir_buf_append(&ctx->rodata_buf, "\n.enddata\n");
 }
 
 void pir_emit_all_typeids_and_faults(PirContext *ctx)
@@ -1078,7 +1198,15 @@ void pir_emit_all_typeids_and_faults(PirContext *ctx)
 	const char *void_name = pir_intern_string_global(ctx, (const uint8_t *)"void", 4, true);
 	int pad = ctx->ptr_bytes - 1;
 	pir_buf_printf(&ctx->rodata_buf,
-	               "@__c3_typeid_void = data align %d { i8 0, zeroinit %d, ptr null, ptr null, %s 0, ptr null, %s 0, ptr @%s, ptr null }\n",
+	               ".rodata @__c3_typeid_void, align %d\n"
+	               "    .i8 0\n"
+	               "    .zero %d\n"
+	               "    .ptr null, null\n"
+	               "    .%s 0\n"
+	               "    .ptr null\n"
+	               "    .%s 0\n"
+	               "    .ptr @%s, null\n"
+	               ".enddata\n",
 	               ctx->ptr_align, pad, ctx->iptr_ty, ctx->iptr_ty, void_name);
 	htable_set(&ctx->emitted_typeids, (void *)pir_intern("__c3_typeid_void"), (void *)1);
 
@@ -1118,10 +1246,11 @@ void pir_emit_all_typeids_and_faults(PirContext *ctx)
 				const char *fname = (mod_name[last] != '\0')
 				                        ? str_printf("%s::%s", &mod_name[last], d->name ? d->name : "fault")
 				                        : (d->name ? d->name : "fault");
+				pir_buf_append(&ctx->rodata_buf, ".rodata ");
 				pir_emit_sym(&ctx->rodata_buf, fsym);
-				pir_buf_append(&ctx->rodata_buf, " = data align 1 { ");
+				pir_buf_append(&ctx->rodata_buf, ", align 1\n    .bytes ");
 				pir_emit_quoted_bytes(&ctx->rodata_buf, (const uint8_t *)fname, strlen(fname));
-				pir_buf_append(&ctx->rodata_buf, ", i8 0 }\n");
+				pir_buf_append(&ctx->rodata_buf, ", 0\n.enddata\n");
 			}
 		}
 	}
