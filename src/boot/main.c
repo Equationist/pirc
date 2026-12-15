@@ -48,6 +48,8 @@ static void print_usage(FILE *out) {
             "Usage: pirboot <spec.pml> <source> [<source2> ...] [options]\n"
             "Options:\n"
             "  -o <file>           Write PIR v1.0.0 HIR output to <file> (default: stdout)\n"
+            "  -I <dir>            Add preprocessor include search directory\n"
+            "  -D <name>[=<val>]   Predefine a preprocessor macro\n"
             "  --target=<triple>   Emit PIR target triple (e.g. aarch64-apple-darwin)\n"
             "  --dump-tokens       Dump lexed source tokens and exit\n"
             "  --dump-ast          Dump raw parsed AST (before rewrites) and exit\n"
@@ -61,6 +63,8 @@ int main(int argc, char **argv) {
     uint32_t n_src_paths = 0;
     const char *out_path = NULL;
     const char *target_triple = NULL;
+    PreprocOpts pp_opts;
+    memset(&pp_opts, 0, sizeof(pp_opts));
     bool dump_tokens = false;
     bool dump_ast = false;
     bool dump_ir = false;
@@ -71,6 +75,16 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) {
+            if (pp_opts.n_include_dirs < 32) pp_opts.include_dirs[pp_opts.n_include_dirs++] = argv[++i];
+            else i++;
+        } else if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2] != '\0') {
+            if (pp_opts.n_include_dirs < 32) pp_opts.include_dirs[pp_opts.n_include_dirs++] = argv[i] + 2;
+        } else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) {
+            if (pp_opts.n_defines < 64) pp_opts.defines[pp_opts.n_defines++] = argv[++i];
+            else i++;
+        } else if (strncmp(argv[i], "-D", 2) == 0 && argv[i][2] != '\0') {
+            if (pp_opts.n_defines < 64) pp_opts.defines[pp_opts.n_defines++] = argv[i] + 2;
         } else if (strncmp(argv[i], "--target=", 9) == 0) {
             target_triple = argv[i] + 9;
         } else if (strcmp(argv[i], "--dump-tokens") == 0) {
@@ -105,8 +119,17 @@ int main(int argc, char **argv) {
     }
 
     Node *ast = NULL;
+    TypeNameSet shared_types;
+    memset(&shared_types, 0, sizeof(shared_types));
+
     if (n_src_paths == 1) {
-        char *src = boot_read_file(src_paths[0], stderr);
+        char *raw_src = boot_read_file(src_paths[0], stderr);
+        if (!raw_src) {
+            pml_spec_destroy(&spec);
+            return 1;
+        }
+        char *src = boot_preprocess_source(&spec, raw_src, src_paths[0], &pp_opts, stderr);
+        free(raw_src);
         if (!src) {
             pml_spec_destroy(&spec);
             return 1;
@@ -130,7 +153,8 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-        ast = boot_parse_source(&spec, &ts, src_paths[0], stderr);
+        ast = boot_parse_source_with_types(&spec, &ts, src_paths[0], &shared_types, stderr);
+        free(shared_types.names);
         if (!ast) {
             pml_spec_destroy(&spec);
             return 1;
@@ -154,9 +178,18 @@ int main(int argc, char **argv) {
         uint32_t cap_decls = 0;
 
         for (uint32_t fi = 0; fi < n_src_paths; fi++) {
-            char *src = boot_read_file(src_paths[fi], stderr);
+            char *raw_src = boot_read_file(src_paths[fi], stderr);
+            if (!raw_src) {
+                free(all_decls);
+                free(shared_types.names);
+                pml_spec_destroy(&spec);
+                return 1;
+            }
+            char *src = boot_preprocess_source(&spec, raw_src, src_paths[fi], &pp_opts, stderr);
+            free(raw_src);
             if (!src) {
                 free(all_decls);
+                free(shared_types.names);
                 pml_spec_destroy(&spec);
                 return 1;
             }
@@ -165,6 +198,7 @@ int main(int argc, char **argv) {
             if (!boot_lex_source(&spec, src, src_paths[fi], &ts, stderr)) {
                 free(src);
                 free(all_decls);
+                free(shared_types.names);
                 pml_spec_destroy(&spec);
                 return 1;
             }
@@ -179,9 +213,10 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            Node *unit = boot_parse_source(&spec, &ts, src_paths[fi], stderr);
+            Node *unit = boot_parse_source_with_types(&spec, &ts, src_paths[fi], &shared_types, stderr);
             if (!unit) {
                 free(all_decls);
+                free(shared_types.names);
                 pml_spec_destroy(&spec);
                 return 1;
             }
@@ -192,6 +227,7 @@ int main(int argc, char **argv) {
             }
             if (!boot_rewrite_structural(&spec, &unit, stderr)) {
                 free(all_decls);
+                free(shared_types.names);
                 pml_spec_destroy(&spec);
                 return 1;
             }
@@ -215,6 +251,7 @@ int main(int argc, char **argv) {
                 all_decls[total_decls++] = unit;
             }
         }
+        free(shared_types.names);
         if (dump_tokens || dump_ast) {
             free(all_decls);
             pml_spec_destroy(&spec);

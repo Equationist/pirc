@@ -231,7 +231,7 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_TYPE_STRUCT,    "TypeStruct", 4, {"name", "fields", "packed", "base"} },
     { NODE_TYPE_UNION,     "TypeUnion",  2, {"name", "fields"} },
     { NODE_TYPE_ALIAS,     "TypeAlias",  2, {"name", "ty"} },
-    { NODE_TYPE_ENUM,      "TypeEnum",   2, {"name", "items"} },
+    { NODE_TYPE_ENUM,      "TypeEnum",   4, {"name", "items", "base", "scoped"} },
     { NODE_ENUM_ITEM,      "EnumItem",   2, {"name", "val"} },
     { NODE_FIELD_DECL,     "FieldDecl",  2, {"name", "ty"} },
     { NODE_GLOBAL,         "Global",     5, {"name", "ty", "init", "is_const", "linkage"} },
@@ -240,13 +240,17 @@ static const NodeSchema NODE_SCHEMAS[] = {
 
     { NODE_BLOCK,          "Block",      1, {"stmts"} },
     { NODE_LET,            "Let",        3, {"name", "ty", "init"} },
+    { NODE_STATIC_LET,     "StaticLet",  3, {"name", "ty", "init"} },
     { NODE_IF,             "If",         3, {"cond", "then", "else"} },
     { NODE_WHILE,          "While",      2, {"cond", "body"} },
     { NODE_LABELED,        "Labeled",    2, {"label", "stmt"} },
+    { NODE_LABEL,          "Label",      1, {"name"} },
+    { NODE_GOTO,           "Goto",       1, {"name"} },
     { NODE_SWITCH,         "Switch",     3, {"expr", "arms", "default"} },
     { NODE_CASE_ARM,       "CaseArm",    2, {"pats", "body"} },
     { NODE_CASE_VAL,       "CaseVal",    1, {"expr"} },
     { NODE_CASE_RANGE,     "CaseRange",  2, {"lo", "hi"} },
+    { NODE_FALLTHROUGH,    "Fallthrough",0, {NULL} },
     { NODE_ASSIGN,         "Assign",     2, {"lhs", "rhs"} },
     { NODE_EXPR_STMT,      "ExprStmt",   1, {"expr"} },
     { NODE_RETURN,         "Return",     1, {"expr"} },
@@ -279,6 +283,10 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_BITCAST,        "BitCast",    2, {"ty", "expr"} },
     { NODE_SIZEOF,         "SizeOf",     1, {"arg"} },
     { NODE_ALIGNOF,        "AlignOf",    1, {"arg"} },
+    { NODE_OFFSETOF,       "OffsetOf",   2, {"ty", "field"} },
+    { NODE_ASSIGN_EXPR,    "AssignExpr", 2, {"lhs", "rhs"} },
+    { NODE_COMPOUND_ASSIGN,"CompoundAssign", 3, {"op", "lhs", "rhs"} },
+    { NODE_STEP_EXPR,      "StepExpr",   2, {"op", "lhs"} },
     { NODE_QUAL,           "Qual",       2, {"prefix", "name"} },
     { NODE_IDENT,          "Ident",      1, {"name"} },
     { NODE_LIT_INT,        "LitInt",     1, {"val"} },
@@ -1035,6 +1043,7 @@ static bool is_builtin_rule(const char *name, BuiltinTokKind *out) {
     if (strcmp(name, "string_lit") == 0) { *out = BTOK_STRING_LIT; return true; }
     if (strcmp(name, "char_lit") == 0) { *out = BTOK_CHAR_LIT; return true; }
     if (strcmp(name, "type_keyword") == 0) { *out = BTOK_TYPE_KEYWORD; return true; }
+    if (strcmp(name, "type_name") == 0) { *out = BTOK_TYPE_NAME; return true; }
     if (strcmp(name, "INDENT") == 0) { *out = BTOK_INDENT; return true; }
     if (strcmp(name, "DEDENT") == 0) { *out = BTOK_DEDENT; return true; }
     if (strcmp(name, "NEWLINE") == 0) { *out = BTOK_NEWLINE; return true; }
@@ -1570,6 +1579,19 @@ static bool parse_policy_section(PmlParser *p) {
             pol->implicit_widen = is_ident(val, "true");
         } else if (strcmp(key->text, "auto_deref_field") == 0) {
             pol->auto_deref_field = is_ident(val, "true");
+        } else if (strcmp(key->text, "logical_ops") == 0) {
+            if (is_ident(val, "Truthy")) pol->logical_ops = LOG_TRUTHY;
+            else pol->logical_ops = LOG_STRICT_BOOL;
+        } else if (strcmp(key->text, "implicit_zero_arg_call") == 0) {
+            pol->implicit_zero_arg_call = is_ident(val, "true");
+        } else if (strcmp(key->text, "array_decay") == 0) {
+            pol->array_decay = is_ident(val, "true");
+        } else if (strcmp(key->text, "switch_break") == 0) {
+            pol->switch_break = is_ident(val, "true");
+        } else if (strcmp(key->text, "legacy_pascal_builtins") == 0) {
+            pol->legacy_pascal_builtins = is_ident(val, "true");
+        } else if (strcmp(key->text, "struct_tags_are_types") == 0) {
+            pol->struct_tags_are_types = is_ident(val, "true");
         } else {
             pml_error(p, key->line, key->col, "unknown policy key '%s'", key->text);
             return false;
@@ -1619,6 +1641,20 @@ static bool parse_lexer_section(PmlParser *p) {
             if (is_ident(v, "Indented")) lx->layout = LAYOUT_INDENTED;
             else if (is_ident(v, "Newlines")) lx->layout = LAYOUT_NEWLINES;
             else lx->layout = LAYOUT_FREE;
+        } else if (strcmp(key->text, "preprocess") == 0) {
+            const PmlTok *v = advance(p);
+            if (is_ident(v, "C")) lx->preprocess = PREPROC_C;
+            else if (is_ident(v, "Pascal")) lx->preprocess = PREPROC_PASCAL;
+            else lx->preprocess = PREPROC_NONE;
+        } else if (strcmp(key->text, "ignore_system_includes") == 0) {
+            const PmlTok *v = advance(p);
+            lx->ignore_system_includes = is_ident(v, "true");
+        } else if (strcmp(key->text, "octal_leading_zero") == 0) {
+            const PmlTok *v = advance(p);
+            lx->octal_leading_zero = is_ident(v, "true");
+        } else if (strcmp(key->text, "concat_adjacent_strings") == 0) {
+            const PmlTok *v = advance(p);
+            lx->concat_adjacent_strings = is_ident(v, "true");
         } else if (strcmp(key->text, "line_continue") == 0) {
             const PmlTok *v = advance(p);
             if (v->kind != PT_STR) {
@@ -2316,6 +2352,12 @@ bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE 
     spec->policy.array_base = ARR_BASE_ZERO;
     spec->policy.implicit_widen = true;
     spec->policy.auto_deref_field = false;
+    spec->policy.logical_ops = LOG_STRICT_BOOL;
+    spec->policy.implicit_zero_arg_call = true;
+    spec->policy.array_decay = false;
+    spec->policy.switch_break = false;
+    spec->policy.legacy_pascal_builtins = true;
+    spec->policy.struct_tags_are_types = true;
 
     spec->lexer.string_quote = '"';
     spec->lexer.string_escape = ESC_C;

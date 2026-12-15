@@ -178,7 +178,7 @@ static size_t re_match_prefix(const char *pat, const char *src) {
 /* Helpers for Integer Parsing & Keyword Lookup                              */
 /* ========================================================================= */
 
-static int64_t parse_int_literal(const char *s, size_t len) {
+static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_zero) {
     char buf[128];
     size_t j = 0;
     for (size_t i = 0; i < len && j + 1 < sizeof(buf); i++) {
@@ -227,6 +227,9 @@ static int64_t parse_int_literal(const char *s, size_t len) {
             return (int64_t)strtoull(buf, NULL, 10);
         }
     }
+    if (octal_leading_zero && buf[0] == '0' && j > 1 && buf[1] >= '0' && buf[1] <= '7') {
+        return (int64_t)strtoull(buf + 1, NULL, 8);
+    }
     return (int64_t)strtoull(buf, NULL, 10);
 }
 
@@ -244,6 +247,18 @@ static bool is_valid_char_lit(const char *s, size_t i, char q, EscapeMode mode) 
             int digits = 0;
             while (digits < 2 && isxdigit((unsigned char)s[k])) { k++; digits++; }
             return digits > 0 && s[k] == q;
+        }
+        if (s[i + 2] >= '0' && s[i + 2] <= '7') {
+            size_t k = i + 2;
+            int digits = 0;
+            while (digits < 3 && s[k] >= '0' && s[k] <= '7') { k++; digits++; }
+            return s[k] == q;
+        }
+        if (s[i + 2] == 'u') {
+            size_t k = i + 3;
+            int digits = 0;
+            while (digits < 4 && isxdigit((unsigned char)s[k])) { k++; digits++; }
+            return digits == 4 && s[k] == q;
         }
         return s[i + 3] == q;
     }
@@ -335,14 +350,49 @@ static bool scan_escaped_string(const char *s, size_t *pos, uint32_t *line, uint
                     case '\\': ch = '\\'; break;
                     case '"': ch = '"'; break;
                     case '\'': ch = '\''; break;
-                    case '0': ch = '\0'; break;
+                    case '?': ch = '?'; break;
+                    case '0': case '1': case '2': case '3':
+                    case '4': case '5': case '6': case '7': {
+                        unsigned val = (unsigned)(e - '0');
+                        for (int k = 0; k < 2 && s[i] >= '0' && s[i] <= '7'; k++) {
+                            val = val * 8u + (unsigned)(s[i++] - '0');
+                            (*col)++;
+                        }
+                        ch = (char)(val & 0xFFu);
+                        break;
+                    }
                     case 'x': {
                         unsigned val = 0;
                         for (int k = 0; k < 2 && isxdigit((unsigned char)s[i]); k++) {
                             char h = s[i++]; (*col)++;
-                            val = val * 16 + (unsigned)(isdigit((unsigned char)h) ? (h - '0') : (tolower((unsigned char)h) - 'a' + 10));
+                            val = val * 16u + (unsigned)(isdigit((unsigned char)h) ? (h - '0') : (tolower((unsigned char)h) - 'a' + 10));
                         }
-                        ch = (char)val;
+                        ch = (char)(val & 0xFFu);
+                        break;
+                    }
+                    case 'u': {
+                        unsigned cp = 0;
+                        int digits = 0;
+                        while (digits < 4 && isxdigit((unsigned char)s[i])) {
+                            char h = s[i++]; (*col)++;
+                            cp = cp * 16u + (unsigned)(isdigit((unsigned char)h) ? (h - '0') : (tolower((unsigned char)h) - 'a' + 10));
+                            digits++;
+                        }
+                        if (digits == 4) {
+                            if (len + 4 >= cap) { cap *= 2; buf = (char *)realloc(buf, cap); if (!buf) abort(); }
+                            if (cp < 0x80u) {
+                                buf[len++] = (char)cp;
+                            } else if (cp < 0x800u) {
+                                buf[len++] = (char)(0xC0u | (cp >> 6));
+                                buf[len++] = (char)(0x80u | (cp & 0x3Fu));
+                            } else {
+                                buf[len++] = (char)(0xE0u | (cp >> 12));
+                                buf[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                                buf[len++] = (char)(0x80u | (cp & 0x3Fu));
+                            }
+                            continue;
+                        }
+                        ch = 'u';
                         break;
                     }
                     default: ch = e; break;
@@ -730,7 +780,7 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             t.kind = TOK_INT;
             t.text = intern_n(&spec->intern, src + i, ilen);
             t.canon = t.text;
-            t.ival = parse_int_literal(src + i, ilen);
+            t.ival = parse_int_literal(src + i, ilen, lx->octal_leading_zero);
             t.line = tline; t.col = tcol;
             tokbuf_push(&tb, t);
             i += ilen; col += (uint32_t)ilen;
@@ -826,6 +876,43 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
                 tokbuf_push(&tb, dd);
             }
         }
+    }
+
+    /* Optional adjacent string literal concatenation (C/D/Python `"a" "b"` -> `"ab"`) */
+    if (lx->concat_adjacent_strings && tb.count > 1) {
+        uint32_t w = 0;
+        uint32_t r = 0;
+        while (r < tb.count) {
+            if (tb.data[r].kind == TOK_STRING && r + 1 < tb.count && tb.data[r + 1].kind == TOK_STRING) {
+                size_t total = 0;
+                uint32_t end = r;
+                while (end < tb.count && tb.data[end].kind == TOK_STRING) {
+                    total += (size_t)(tb.data[end].ival > 0 ? tb.data[end].ival : 0);
+                    end++;
+                }
+                char *merged = (char *)malloc(total + 1);
+                if (!merged) abort();
+                size_t off = 0;
+                for (uint32_t k = r; k < end; k++) {
+                    size_t kl = (size_t)(tb.data[k].ival > 0 ? tb.data[k].ival : 0);
+                    if (kl > 0 && tb.data[k].text) {
+                        memcpy(merged + off, tb.data[k].text, kl);
+                        off += kl;
+                    }
+                }
+                merged[off] = '\0';
+                Token mt = tb.data[r];
+                mt.text = intern_n(&spec->intern, merged, off);
+                mt.canon = mt.text;
+                mt.ival = (int64_t)off;
+                free(merged);
+                tb.data[w++] = mt;
+                r = end;
+            } else {
+                tb.data[w++] = tb.data[r++];
+            }
+        }
+        tb.count = w;
     }
 
     Token eof_t; memset(&eof_t, 0, sizeof(eof_t));

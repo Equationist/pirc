@@ -93,10 +93,16 @@ The `policy` section sets global language semantics as `key = Value` pairs:
 | `shift_oob` | `Mask`, `Trap`, `Unsafe` | `Mask` | Selects PIR flags on `BinOp(Shl\|Shr\|ShrU)`: default modulo-width masking (no flag), `[trap]`, or `[unsafe]`. |
 | `default_cc` | `Internal`, `C` | `Internal` | Default calling convention for `Func` and `FuncTy` when `cc` is omitted (`Extern` defaults to `C`). |
 | `aggregate_pass` | `ByValue`, `ByRef` | `ByValue` | Default aggregate parameter passing semantics. |
-| `string_repr` | `CStr`, `Slice`, `Pascal`, `Blaise` | `CStr` | `CStr`: NUL-terminated `ptr` (`strlen`/`strcmp`). `Slice`: fat `(ptr, iptr)` struct aggregate with `.ptr`/`.len`, `memcmp` comparison, and `%.*s` printing. |
+| `string_repr` | `CStr`, `Slice`, `Pascal`, `Blaise` | `CStr` | `CStr`: NUL-terminated `ptr` (`strlen`/`strcmp`). `Slice`: fat `(ptr, iptr)` struct aggregate with `.ptr`/`.len`, `memcmp` comparison, and `%.*s` printing. `Pascal`: 256-byte length-prefixed `ShortString` (`array(256, i8)`, byte 0 = length `0..255`, 1-based chars `s[1..len]`). |
 | `array_base` | `Zero`, `Explicit` | `Zero` | `Zero`: 0-based `Array(elem, len)`. `Explicit`: honors `ArrayRange(elem, lo, hi)` lower bounds on indexing (automatically subtracting `lo`). |
 | `implicit_widen` | `true`, `false` | `true` | When `true`, integer arithmetic on sub-32-bit types widens to at least 32 bits (`i32`/`u32`). |
 | `auto_deref_field` | `true`, `false` | `false` | When `true`, `Field(p, f)` on a `Ptr(Struct)` or `Ptr(Union)` automatically dereferences `p` before accessing field `f`. |
+| `logical_ops` | `StrictBool`, `Truthy` | `StrictBool` | `StrictBool`: `LogAnd`/`LogOr` short-circuit on `Bool` and fall back to bitwise ops on integers; `LogNot` complements non-`Bool` ints (Pascal/Modula-2 style). `Truthy`: `LogAnd`/`LogOr`/`LogNot` always coerce any scalar, pointer, or float operand to `Bool` (`!= 0`/`!= null`) with short-circuiting (C-like). |
+| `implicit_zero_arg_call` | `true`, `false` | `true` | When `true`, referencing a 0-parameter function identifier automatically calls it (Pascal/Modula-2/Oberon). When `false`, it evaluates to the function pointer value (C-like). |
+| `array_decay` | `true`, `false` | `false` | When `true`, fixed `Array(T, N)` values decay automatically to `Ptr(T)` in pointer coercions, pointer arithmetic, varargs calls, and truthiness tests (C-like). |
+| `switch_break` | `true`, `false` | `false` | When `true`, bare `Break(None)` inside a `Switch` exits the `Switch` instead of the enclosing loop, while `Continue(None)` still targets the enclosing loop (C/D/Go style). |
+| `legacy_pascal_builtins` | `true`, `false` | `true` | Gates built-in Pascal fallback calls (`writeln`, `write`, `inc`, `dec`, etc.) when no matching declaration exists. Set `false` for C-like specs to rely strictly on `Extern` and `Intrinsic`. |
+| `struct_tags_are_types` | `true`, `false` | `true` | Controls whether `TypeStruct`/`TypeUnion`/`TypeEnum` names automatically register as parse-time `type_name`s alongside `TypeAlias`. Set `false` for C where `struct Foo` lives in the tag namespace and only `typedef` (`TypeAlias`) introduces a bare `type_name`. |
 
 ---
 
@@ -106,22 +112,33 @@ The `lexer` section configures how `pirboot` scans source files into tokens:
 
 ```pml
 lexer
-  layout          = Free | Indented | Newlines
-  line_continue   = "\\"
-  line_comment    = "//"
-  block_comment   = "/*" .. "*/" [nested]
-  token lifetime  = /'[a-z][a-z0-9_]*/
-  token upper_id  = /[A-Z][A-Za-z0-9_]*/
-  ident           = /[A-Za-z_][A-Za-z0-9_]*/
-  int_lit         = /[0-9]+#[0-9A-Fa-f_]+#|0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9A-Fa-f_]*[Hh]|[0-9][0-9_]*/
-  float_lit       = /[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?/
-  string_lit      = '"' escape_c '"'
-  raw_string_lit  = '`' .. '`'
-  char_lit        = '\'' escape_c '\''
-  keywords        = "fn" "let" "if" "else" "while" "return"
+  layout                  = Free | Indented | Newlines
+  preprocess              = None | C | Pascal
+  ignore_system_includes  = false
+  octal_leading_zero      = false
+  concat_adjacent_strings = false
+  line_continue           = "\\"
+  line_comment            = "//"
+  block_comment           = "/*" .. "*/" [nested]
+  token lifetime          = /'[a-z][a-z0-9_]*/
+  token upper_id          = /[A-Z][A-Za-z0-9_]*/
+  ident                   = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit                 = /[0-9]+#[0-9A-Fa-f_]+#|0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9A-Fa-f_]*[Hh]|[0-9][0-9_]*/
+  float_lit               = /[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?/
+  string_lit              = '"' escape_c '"'
+  raw_string_lit          = '`' .. '`'
+  char_lit                = '\'' escape_c '\''
+  keywords                = "fn" "let" "if" "else" "while" "return"
 ```
 
-### 5.1. Layout Modes (`Free`, `Indented`, `Newlines`) & `line_continue`
+### 5.1. Declarative Preprocessing, Layout Modes & Lexer Flags
+
+* **`preprocess = None | C | Pascal` (default `None`):** Runs a strictly declarative source preprocessor before lexing:
+  * `C`: Supports `#include "..."` / `#include <...>` (searching relative to the current file and CLI `-I` paths), object-like and function-like `#define` (with `#` stringification, `##` token pasting, and hide-set recursion prevention), `#undef`, `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif` (with `defined(...)` and full integer constant expression evaluation), `#error`, `#pragma`/`#line`, `\` line continuations, and predefined `__PIRBOOT__`, `__LINE__`, `__FILE__` plus CLI `-D` macros.
+  * `Pascal`: Supports case-insensitive `{$I file}` / `{$INCLUDE file}`, `{$DEFINE NAME}`, `{$UNDEF NAME}`, `{$IFDEF NAME}` / `{$IFNDEF NAME}` / `{$ELSE}` / `{$ENDIF}`.
+* **`ignore_system_includes = true | false`:** When `true` under `preprocess = C`, missing `#include <...>` system headers (not found in `-I` directories) are skipped instead of failing.
+* **`octal_leading_zero = true | false`:** When `true`, integer literals beginning with `0` followed by octal digits (e.g., `0755`, `010`) parse in base 8 (C-style).
+* **`concat_adjacent_strings = true | false`:** When `true`, consecutive `TOK_STRING` tokens (`"hello " "world"`) are concatenated into one `TOK_STRING` preserving embedded `\0` bytes.
 
 * **`Free` (default):** All spaces, tabs, `\r`, and `\n` are skipped.
 * **`Indented`:** Tracks an indentation stack (tabs expand to 4 spaces). Blank lines and comment-only lines are ignored.
@@ -162,7 +179,7 @@ lexer
 ### 5.4. String and Character Literals
 
 * **`string_lit = <open> <escape_mode> <close>`:** Up to 8 string specs (including `raw_string_lit`) may be declared; longer opening delimiters are tried first (so `"""` matches before `"`).
-  * `escape_c`: Standard C escapes `\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v`, `\\`, `\"`, `\'`, `\0`, `\xHH`.
+  * `escape_c`: Standard C escapes `\n`, `\r`, `\t`, `\a`, `\b`, `\f`, `\v`, `\\`, `\"`, `\'`, `\?`, 1–3 digit octal `\0`..`\377`, hex `\xHH`, and Unicode `\uXXXX` (UTF-8 encoded).
   * `escape_pascal`: Doubled closing quote (`''` → `'`), plus adjacent Pascal `#NN` / `#$HH` character codes (e.g., `'hello'#10'world'`).
   * `escape_raw`: No escape processing; newlines are permitted verbatim.
 * **`raw_string_lit = <open> .. <close>`:** Shorthand for an `escape_raw` string spec supporting both single-char (`'` `` ` `` `'`) and multi-char (`"\"\"\"" .. "\"\"\""`) delimiters.
@@ -268,6 +285,7 @@ A single-arm rule may omit the leading `|`. Every `(rule_id, token_pos)` parse a
 | `string_lit` | `TOK_STRING` | `NODE_STR` (unescaped text, exact byte length in `ival`) |
 | `char_lit` | `TOK_CHAR` | `NODE_INT` (byte code `0..255`) |
 | `type_keyword` | `TOK_TYPE_KW` (or keyword in `types`) | Evaluated Core IL type node from `types` |
+| `type_name` | `TOK_IDENT` matching a previously declared `TypeAlias` (and `TypeStruct`/`TypeUnion`/`TypeEnum` when `struct_tags_are_types = true`) | `NODE_STR` (enables declarative C `typedef` disambiguation, with automatic backtrack rollback and epoch-tagged packrat memoization) |
 | `INDENT` | `TOK_INDENT` | `NODE_NONE` |
 | `DEDENT` | `TOK_DEDENT` | `NODE_NONE` |
 | `NEWLINE` | `TOK_NEWLINE` | `NODE_NONE` |
@@ -416,10 +434,10 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `TypeStruct` | `name`, `fields` (list of `FieldDecl`), `packed` (`bool`), `base` (optional) | Emits `.type @Name, struct` (or `packed`) ... `.endtype` with target-accurate C or packed layout; when `base` is provided, inherits all fields of the base struct as a layout-compatible prefix. |
 | `TypeUnion` | `name`, `fields` (list of `FieldDecl`) | Emits `.type @Name, union` ... `.endtype` (all fields at offset 0). |
 | `TypeAlias` | `name`, `ty` | Defines a named type alias (resolved via multi-pass fixed point for out-of-order chains). |
-| `TypeEnum` | `name`, `items` (list of `EnumItem`) | 32-bit signed enum type; defines each enumerator in global scope (auto-incrementing from `0` unless explicit `val`). |
+| `TypeEnum` | `name`, `items` (list of `EnumItem`), `base` (optional), `scoped` (optional bool) | Enum type (defaults to 32-bit signed `Int(32, Signed)`, or custom integer `base`); defines enumerators in global scope unless `scoped=true`. Both scoped and unscoped enums support qualified `EnumName.Item` (`Field`/`Qual`) access in runtime and constant expressions. |
 | `EnumItem` | `name`, `val` | Enumerator declaration (`val` may be `None` or a constant integer expression). |
-| `FieldDecl` | `name`, `ty` | Struct or union field declaration. |
-| `Global` | `name`, `ty`, `init`, `is_const`, `linkage` | Module global (`Private` prefixes `g_`; `Export`/`Extern` preserves exact symbol). Supports constant `LitInt`, `LitBool`, `LitFloat`, `LitStr`, `LitNull`, and constant `ArrayLit` initializers (others zero-initialized). |
+| `FieldDecl` | `name`, `ty` | Struct or union field declaration. An empty `""` or `None` name declares an **anonymous embedded** `struct`/`union` whose inner fields are transparently accessible on the enclosing aggregate (supporting C11 anonymous unions and overlapping Pascal variant records). |
+| `Global` | `name`, `ty`, `init`, `is_const`, `linkage` | Module global (`Private` prefixes `g_`; `Export`/`Extern` preserves exact symbol; `ty` may be `Infer` or unsized `Array(elem, Infer)`). Supports full recursive constant initializers: scalars, floats, strings, `StructLit`, `TupleLit`, nested `ArrayLit`, char arrays from `LitStr`, `SliceLit`, `STR_PASCAL`, function pointers, and `&global`/`&arr[k]`/`&obj.field` pointer relocations with constant offsets. |
 | `ConstDecl` | `name`, `ty`, `val` | Compile-time constant (`Infer` infers type from `val`); folded into constant expressions (`Array` bounds, `CaseVal`/`CaseRange`, `EnumItem`) and materialized inline as PIR `const`. |
 | `Asm` | `text` (`str`) | Module-level verbatim assembly emitted as PIR `.asm "..."`. |
 
@@ -430,13 +448,16 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | Constructor | Slots | Semantics & PIR Lowering |
 | :--- | :--- | :--- |
 | `Block` | `stmts` (list) | Introduces a lexical scope; runs any `Defer` statements registered in this block in LIFO order on normal exit. |
-| `Let` | `name`, `ty`, `init` | Local variable allocated via hoisted entry-block `alloca`. If `ty` is `Infer`, inferred from `init`. If `ty` is an explicit `Array` or `TupleTy`/`Struct` and `init` is `ArrayLit`/`TupleLit`, elements are coerced and stored directly into the slot. If `init` is `None`, zero-initialized (`memset` for aggregates, `0`/`0.0`/`null` for scalars). |
+| `Let` | `name`, `ty`, `init` | Local variable allocated via hoisted entry-block `alloca`. If `ty` is `Infer`, inferred from `init`; if `ty` is unsized `Array(elem, Infer)`, length is inferred from `ArrayLit` or `LitStr`. If `ty` is an explicit `Array` or `TupleTy`/`Struct` and `init` is `ArrayLit`/`TupleLit`, elements are coerced and stored directly into the slot. If `init` is `None`, zero-initialized (`memset` for aggregates, `0`/`0.0`/`null` for scalars). |
+| `StaticLet` | `name`, `ty`, `init` | Function-local persistent variable automatically hoisted to a uniquely mangled `Private` module-level `Global` with lexical-scope reference rewriting (C `static` locals / Pascal typed local `const`). |
 | `If` | `cond`, `then`, `else` | Coerces `cond` to `Bool`, emits `br` + merge block (`else` may be `Nop`/`None`). |
 | `While` | `cond`, `body` | Condition-tested loop with `Break`/`Continue` targets. |
 | `Labeled` | `label`, `stmt` | Attaches a label to a `While` loop (supports labeled `Break(lbl)` and `Continue(lbl)`) or any `Block`/statement (supports labeled `Break(lbl)`). |
-| `Switch` | `expr`, `arms` (list of `CaseArm`), `default` | Integer/enum scrutinees emit native PIR `switch.i64` supporting discrete values (`CaseVal`) and inclusive ranges (`CaseRange(lo, hi)`). String scrutinees emit chained `strcmp` comparisons. |
+| `Label` / `Goto` | `name` | Function-local unstructured jump target (`Label`) and transfer (`Goto`), automatically unwinding any active `Defer`s from inner scopes. |
+| `Switch` | `expr`, `arms` (list of `CaseArm`), `default` | Integer/enum scrutinees emit native PIR `switch.i64` supporting discrete values (`CaseVal`) and inclusive ranges (`CaseRange(lo, hi)`). String scrutinees emit chained `strcmp`/`memcmp` comparisons. When `policy switch_break = true`, bare `Break(None)` exits the `Switch`. |
 | `CaseArm` | `pats` (list), `body` | One branch of a `Switch`. |
 | `CaseVal` / `CaseRange` | `expr` / `lo`, `hi` | Constant value or inclusive `lo..hi` range pattern for `CaseArm`. |
+| `Fallthrough` | *(none)* | Inside a `Switch` `CaseArm`, jumps directly to the next arm (or `default` block). |
 | `Assign` | `lhs`, `rhs` | Evaluates `lhs` as an addressable lvalue and stores `rhs` (`memcpy` for aggregates, coerced `store` for scalars, honoring packed `align 1`). |
 | `ExprStmt` | `expr` | Evaluates `expr` for side effects and discards its value. |
 | `Return` | `expr` | Evaluates `expr` (or loads `result` if bare `Return(None)` inside a non-void function with a local `result` variable), runs all active `Defer`s in LIFO order, copies aggregate return to `%__ret` if needed, and emits `ret`. |
@@ -469,6 +490,10 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `VolatileLoad` | `ptr` | Emits PIR `load.<T> %ptr, align <n> [volatile]` for MMIO / volatile memory reads. |
 | `Cast` / `BitCast` | `ty`, `expr` | Numeric/pointer coercion (`sext`, `zext`, `trunc`, `fpext`, `fptrunc`, `sitofp`, `uitofp`, default-saturating `fptosi`/`fptoui`, `ptrtoint`, `inttoptr`) vs. zero-cost PIR `bitcast`. |
 | `SizeOf` / `AlignOf` | `arg` | Compile-time `i64` byte size or alignment of a type node, type identifier, or expression. |
+| `OffsetOf` | `ty`, `field` | Compile-time `i64` byte offset of `field` inside `ty` (including through anonymous embedded `struct`/`union` fields); usable in constant expressions. |
+| `AssignExpr` | `lhs`, `rhs` | Expression-valued assignment: evaluates `lhs` lvalue once, stores coerced `rhs`, and returns the stored value. |
+| `CompoundAssign` | `op` (tag), `lhs`, `rhs` | Single-evaluation compound assignment (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `ShrU`, including pointer `Add`/`Sub`): evaluates `lhs` address once, updates it in place, and returns the new value. |
+| `StepExpr` | `op` (tag), `lhs` | Single-evaluation increment/decrement expression (`PreInc`, `PostInc`, `PreDec`, `PostDec`) supporting integers, floats, and pointers (`elem_ptr`). |
 | `Qual` | `prefix`, `name` | Qualified symbol (`owner__name`) for methods and namespaced routines. |
 | `Ident` | `name` | Identifier lookup: local scopes (including implicit `self.<field>` inside methods when a `self: Ptr(Struct)` parameter is in scope), then global scope (constants, enums, globals, functions). |
 | `LitInt`, `LitFloat`, `LitStr`, `LitChar`, `LitBool`, `LitNull` | `val` (none for `LitNull`) | Scalar & string literals. |
@@ -487,7 +512,7 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `IPtr` | `sign` (`Signed`\|`Unsigned`) | Target pointer-width integer (PIR `iptr`) |
 | `Float` | `bits` (`16`\|`32`\|`64`) | IEEE 754 `f16`, `f32`, or `f64` |
 | `Ptr` | `elem` | Typed pointer (PIR `ptr`) |
-| `Array` | `elem`, `len` (const expr) | 0-based fixed array `array(len, elem)` |
+| `Array` | `elem`, `len` (const expr or `Infer`) | 0-based fixed array `array(len, elem)` (use `Infer` or `None` to infer length from an `ArrayLit` or `LitStr` initializer) |
 | `ArrayRange` | `elem`, `lo`, `hi` (const exprs) | Explicit-bound array `array(hi - lo + 1, elem)` with lower bound `lo` |
 | `Slice` | `elem` | Fat slice struct (`@__slice_<elem>` with fields `ptr`, `iptr`) |
 | `Named` | `name` | Lookup `SYM_TYPE` in scope |
@@ -523,8 +548,9 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 | `Len` | 1 | `i64` | Constant `arr_len` (`Array`), `.len` (`Slice`/`STR_SLICE`), or `@strlen` (`CStr`) |
 | `Low`, `High` | 1 | `i64` | Array lower/upper index bound or integer type min/max |
 | `Print`, `Println` | N | `void` | Typed `@printf` dispatch (plus `@putchar(10)` for `Println`) |
-| `Alloc` / `Free` | 1 | `ptr` / `void` | `@malloc` / `@free` |
-| `MemZero` / `MemCopy` | 2 / 3 | `void` | PIR `memset` / `memcpy` |
+| `Alloc` / `Realloc` / `Free` | 1 / 2 / 1 | `ptr` / `ptr` / `void` | `@malloc` / `@realloc` / `@free` |
+| `MemZero` / `MemCopy` / `MemMove` / `MemCmp` | 2 / 3 / 3 / 3 | `void` / `void` / `void` / `i32` | PIR `memset` / `memcpy` / `memmove` / `@memcmp` |
+| `Exit` | 1 | `void` | `@exit(code)` |
 | `IntToStr` / `FloatToStr` | 1 | `String` | `@malloc` + `@snprintf` (returns `CStr` or `STR_SLICE`) |
 | `StrToInt` / `StrToFloat` | 1 | `i64` / `f64` | `@strtol(..., 10)` / `@strtod` |
 | `ArgCount` / `ArgStr` | 0 / 1 | `i32` / `String` | Synthesizes `@__boot_argc`/`@__boot_argv` capture in `@main` |
@@ -537,6 +563,8 @@ Every `.pml` specification ultimately lowers source programs to the fixed, typed
 Usage: pirboot <spec.pml> <source> [<source2> ...] [options]
 Options:
   -o <file>           Write PIR v1.0.0 HIR output to <file> (default: stdout)
+  -I <dir>            Add preprocessor include search directory
+  -D <name>[=<val>]   Predefine a preprocessor macro
   --target=<triple>   Emit PIR target triple and set target pointer width (2, 4, or 8 bytes)
   --dump-tokens       Dump lexed source tokens and exit
   --dump-ast          Dump raw parsed AST (before rewrites) and exit
@@ -562,6 +590,8 @@ policy_sec    = "policy" { IDENT "=" IDENT } ;
 
 lexer_sec     = "lexer" { lexer_entry } ;
 lexer_entry   = "layout" "=" ( "Free" | "Indented" | "Newlines" )
+              | "preprocess" "=" ( "None" | "C" | "Pascal" )
+              | ( "ignore_system_includes" | "octal_leading_zero" | "concat_adjacent_strings" ) "=" ( "true" | "false" )
               | "line_continue" "=" STRING
               | "line_comment" "=" STRING
               | "block_comment" "=" STRING ".." STRING [ "nested" ]

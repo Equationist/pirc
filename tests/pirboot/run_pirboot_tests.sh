@@ -1234,6 +1234,756 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# I11. C-like language bootstrap suite:
+#   - policy: logical_ops=Truthy, implicit_zero_arg_call=false, array_decay=true,
+#             switch_break=true, legacy_pascal_builtins=false, struct_tags_are_types=false
+#   - lexer: preprocess=C (-I, -D, ignore_system_includes=true, #include, #define/#undef,
+#            function-like macros with # and ##, #if/#elif/#else/#endif, hide-set recursion),
+#            octal_leading_zero=true, octal/unicode escapes, concat_adjacent_strings=true
+#   - grammar: declarative `type_name` PEG atom for C typedef disambiguation ((T)x, T *p;)
+#   - Core IL: rich global initializers (StructLit, nested ArrayLit, fn ptrs, &global + offset,
+#              unsized arrays Array(T, Infer), char[] from LitStr), anonymous union/struct fields,
+#              OffsetOf, StaticLet, Label/Goto with Defer unwinding, Switch break + Fallthrough,
+#              AssignExpr, single-eval CompoundAssign & StepExpr, typed scoped TypeEnum,
+#              Realloc/MemMove/MemCmp intrinsics, Phase-2 typed rewrite on Let, i8->Bool normalization
+mkdir -p "$TMP_DIR/c_inc"
+cat > "$TMP_DIR/c_inc/defs.h" << 'EOF'
+#define BASE_VAL 100
+#define COMMENTED_VAL 42 /* trailing block comment */
+#define ADD2(a, b) ((a) + (b))
+#define STR(x) #x
+#define PASTE(a, b) a ## b
+#define SELF (SELF + 1)
+#if defined(EXTRA_FLAG) && (EXTRA_FLAG == 7) && (COMMENTED_VAL == 42)
+#define FEATURE_NUM 77
+#elif 0
+#define FEATURE_NUM 0
+#else
+#define FEATURE_NUM 11
+#endif
+typedef int MyInt;
+EOF
+
+cat > "$TMP_DIR/pml_c_like.pml" << 'EOF'
+language "c-like-suite"
+
+policy
+  case_sensitive         = true
+  int_overflow           = Wrap
+  int_div                = Trap
+  shift_oob              = Mask
+  default_cc             = Internal
+  aggregate_pass         = ByValue
+  string_repr            = CStr
+  array_base             = Zero
+  implicit_widen         = true
+  auto_deref_field       = true
+  logical_ops            = Truthy
+  implicit_zero_arg_call = false
+  array_decay            = true
+  switch_break           = true
+  legacy_pascal_builtins = false
+  struct_tags_are_types  = false
+
+lexer
+  layout                  = Free
+  preprocess              = C
+  ignore_system_includes  = true
+  octal_leading_zero      = true
+  concat_adjacent_strings = true
+  line_comment            = "//"
+  block_comment           = "/*" .. "*/"
+  ident                   = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit                 = /0[xX][0-9A-Fa-f]+[uUlL]*|[0-9]+[uUlL]*/
+  string_lit              = '"' escape_c '"'
+  char_lit                = '\'' escape_c '\''
+  keywords                = "typedef" "struct" "union" "enum" "static" "const"
+                            "if" "else" "while" "for" "switch" "case" "default"
+                            "break" "continue" "fallthrough" "goto" "return"
+                            "defer" "sizeof" "offsetof" "NULL" "scoped"
+                            "println" "realloc_i" "memmove_i" "memcmp_i" "free_i"
+
+types
+  | "void"  -> Void
+  | "bool"  -> Bool
+  | "char"  -> Int(8, Unsigned)
+  | "i8"    -> Int(8, Signed)
+  | "u8"    -> Int(8, Unsigned)
+  | "int"   -> Int(32, Signed)
+  | "i64"   -> Int(64, Signed)
+  | "f64"   -> Float(64)
+
+operators ty atom = ty_atom
+  | 10 postfix : "*" -> Ptr(lhs)
+
+operators expr atom = expr_atom
+  | 15 postfix : "++"                          -> StepExpr(PostInc, lhs)
+               | "--"                          -> StepExpr(PostDec, lhs)
+               | "(" args:(expr sep ",") ")"   -> Call(lhs, args)
+               | "->" f:ident                  -> Field(lhs, f)
+               | "."  f:ident                  -> Field(lhs, f)
+               | "[" i:expr "]"                -> Index(lhs, i)
+  | 14 prefix  : "(" t:ty ")"                  -> Cast(t, rhs)
+               | "++"                          -> StepExpr(PreInc, rhs)
+               | "--"                          -> StepExpr(PreDec, rhs)
+               | "-"                           -> UnOp(Neg, rhs)
+               | "!"                           -> UnOp(LogNot, rhs)
+               | "~"                           -> UnOp(BitNot, rhs)
+               | "*"                           -> Deref(rhs)
+               | "&"                           -> AddrOf(rhs)
+  | 12 left    : "*"                           -> BinOp(Mul, lhs, rhs)
+               | "/"                           -> BinOp(Div, lhs, rhs)
+               | "%"                           -> BinOp(Rem, lhs, rhs)
+  | 11 left    : "+"                           -> BinOp(Add, lhs, rhs)
+               | "-"                           -> BinOp(Sub, lhs, rhs)
+  |  9 left    : "<="                          -> BinOp(Le, lhs, rhs)
+               | ">="                          -> BinOp(Ge, lhs, rhs)
+               | "<"                           -> BinOp(Lt, lhs, rhs)
+               | ">"                           -> BinOp(Gt, lhs, rhs)
+  |  8 left    : "=="                          -> BinOp(Eq, lhs, rhs)
+               | "!="                          -> BinOp(Ne, lhs, rhs)
+  |  5 left    : "&&"                          -> BinOp(LogAnd, lhs, rhs)
+  |  4 left    : "||"                          -> BinOp(LogOr, lhs, rhs)
+  |  3 right   : "?" t:expr ":"                -> Ternary(lhs, t, rhs)
+  |  2 right   : "="                           -> AssignExpr(lhs, rhs)
+               | "+="                          -> CompoundAssign(Add, lhs, rhs)
+               | "-="                          -> CompoundAssign(Sub, lhs, rhs)
+
+grammar start = program
+
+program =
+  | ds:top_decl* EOF -> Module([..ds])
+
+ty_atom =
+  | "struct" name:ident -> Named(name)
+  | "union"  name:ident -> Named(name)
+  | "enum"   name:ident -> Named(name)
+  | t:type_keyword      -> t
+  | id:type_name        -> Named(id)
+
+top_decl =
+  | "typedef" "struct" name:ident "{" fs:field_decl* "}" alias:ident ";"
+    -> [ TypeStruct(name, fs, false, None), TypeAlias(alias, Named(name)) ]
+  | "typedef" ret:ty "(" "*" name:ident ")" "(" ps:(param_ty sep ",") ")" ";"
+    -> TypeAlias(name, FuncTy(ps, ret, Internal))
+  | "typedef" t:ty name:ident ";"
+    -> TypeAlias(name, t)
+  | "struct" name:ident "{" fs:field_decl* "}" ";"
+    -> TypeStruct(name, fs, false, None)
+  | "scoped" "enum" name:ident ":" base:ty "{" is:(enum_item sep "," trailing) "}" ";"
+    -> TypeEnum(name, is, base, true)
+  | "enum" name:ident "{" is:(enum_item sep "," trailing) "}" ";"
+    -> TypeEnum(name, is, None, false)
+  | "static"? "const"? ret:ty name:ident "(" ps:(param sep ",") ")" b:block
+    -> @FnDecl(name, ps, ret, b)
+  | "static"? c:"const"? t:ty name:ident "[" "]" "=" init:expr ";"
+    -> Global(name, Array(t, Infer), init, @IsConst(c), Private)
+  | "static"? c:"const"? t:ty name:ident "[" n:expr "]" "=" init:expr ";"
+    -> Global(name, Array(t, n), init, @IsConst(c), Private)
+  | "static"? c:"const"? t:ty name:ident "=" init:expr ";"
+    -> Global(name, t, init, @IsConst(c), Private)
+  | "static"? c:"const"? t:ty name:ident ";"
+    -> Global(name, t, None, @IsConst(c), Private)
+
+field_decl =
+  | "union" "{" fs:field_decl* "}" ";" -> FieldDecl("", UnionTy(fs))
+  | "struct" "{" fs:field_decl* "}" ";" -> FieldDecl("", StructTy(fs, false))
+  | t:ty name:ident ";" -> FieldDecl(name, t)
+
+enum_item =
+  | n:ident "=" v:expr -> EnumItem(n, v)
+  | n:ident            -> EnumItem(n, None)
+
+param_ty =
+  | t:ty ident? -> Param($p, t, ByVal)
+
+param =
+  | t:ty n:ident -> Param(n, t, ByVal)
+
+block =
+  | "{" ss:stmt* "}" -> Block(ss)
+
+stmt =
+  | b:block -> b
+  | "if" "(" c:expr ")" t:stmt "else" e:stmt -> If(c, t, e)
+  | "if" "(" c:expr ")" t:stmt -> If(c, t, Nop)
+  | "while" "(" c:expr ")" b:stmt -> While(c, b)
+  | "switch" "(" e:expr ")" "{" arms:case_arm* def:def_arm? "}" -> Switch(e, arms, def ?? Nop)
+  | "goto" lbl:ident ";" -> Goto(lbl)
+  | "break" ";" -> Break(None)
+  | "continue" ";" -> Continue(None)
+  | "fallthrough" ";" -> Fallthrough
+  | "defer" s:stmt -> Defer(s)
+  | "return" e:expr ";" -> Return(e)
+  | "return" ";" -> Return(None)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "static" t:ty n:ident "=" init:expr ";" -> StaticLet(n, t, init)
+  | "static" t:ty n:ident ";" -> StaticLet(n, t, None)
+  | t:ty n:ident "[" "]" "=" init:expr ";" -> Let(n, Array(t, Infer), init)
+  | t:ty n:ident "[" k:expr "]" "=" init:expr ";" -> Let(n, Array(t, k), init)
+  | t:ty n:ident "[" k:expr "]" ";" -> Let(n, Array(t, k), None)
+  | t:ty n:ident "=" init:expr ";" -> Let(n, t, init)
+  | t:ty n:ident ";" -> Let(n, t, None)
+  | lbl:ident ":" -> Label(lbl)
+  | e:expr ";" -> ExprStmt(e)
+
+case_arm =
+  | "case" v:expr ":" ss:case_stmt* -> CaseArm([CaseVal(v)], Block(ss))
+
+def_arm =
+  | "default" ":" ss:case_stmt* -> Block(ss)
+
+case_stmt =
+  | !"case" !"default" !"}" s:stmt -> s
+
+expr_atom =
+  | "sizeof" "(" t:ty ")" -> SizeOf(t)
+  | "sizeof" "(" e:expr ")" -> SizeOf(e)
+  | "offsetof" "(" t:ty "," f:ident ")" -> OffsetOf(t, f)
+  | "realloc_i" "(" p:expr "," n:expr ")" -> Intrinsic(Realloc, [p, n])
+  | "memmove_i" "(" d:expr "," s:expr "," n:expr ")" -> Intrinsic(MemMove, [d, s, n])
+  | "memcmp_i" "(" a:expr "," b:expr "," n:expr ")" -> Intrinsic(MemCmp, [a, b, n])
+  | "free_i" "(" p:expr ")" -> Intrinsic(Free, [p])
+  | "(" t:ty ")" "{" fs:(struct_init sep "," trailing) "}" -> StructLit(t, fs)
+  | "{" es:(expr sep "," trailing) "}" -> ArrayLit(es)
+  | "(" e:expr ")" -> e
+  | "NULL" -> LitNull
+  | c:char_lit -> LitChar(c)
+  | n:int_lit -> LitInt(n)
+  | s:string_lit -> LitStr(s)
+  | id:ident -> Ident(id)
+
+struct_init =
+  | "." f:ident "=" v:expr -> FieldInit(f, v)
+  | v:expr -> v
+
+rewrite
+  | @IsConst("const") -> true
+  | @IsConst(_)       -> false
+
+  | @FnDecl("main", ps, ret, body) -> Func("main", ps, ret, body, C, Export)
+  | @FnDecl(name, ps, ret, body)   -> Func(name, ps, ret, body, Internal, Private)
+
+  -- Verify Phase-2 typed rewrite fires on Let nodes
+  | Let(n, t, LitInt(777)) when t : Int(32, Signed) ->
+      Let(n, t, LitInt(888))
+EOF
+
+cat > "$TMP_DIR/pml_c_like.src" << 'EOF'
+#include <stdio.h>
+#include "defs.h"
+
+scoped enum Tok : u8 {
+    T_NONE = 0,
+    T_PLUS = 10,
+    T_MINUS = 20,
+};
+
+typedef struct Node {
+    int tag;
+    union {
+        int ival;
+        struct {
+            int lo;
+            int hi;
+        };
+    };
+} Node;
+
+typedef struct Kw {
+    char *name;
+    int code;
+} Kw;
+
+typedef int (*ZeroFn)();
+typedef int (*BinFn)(int, int);
+
+int zero_cb() { return 42; }
+int op_add(int a, int b) { return a + b; }
+int op_sub(int a, int b) { return a - b; }
+
+static const Kw kws[] = {
+    (Kw){ .name = "if", .code = 1 },
+    (Kw){ .name = "while", .code = 2 },
+};
+
+static const BinFn ops[] = { op_add, op_sub };
+static const char msg_global[] = "hello";
+static const int nums_global[] = { 10, 20, 30, 40 };
+static const int *ptr_elem2 = &nums_global[2];
+static const int *fwd_ptr = &later_global;
+static const int later_global = 314;
+static const Node g_node = (Node){ .tag = 5, .hi = 99 };
+
+int next_id() {
+    static int counter = 10;
+    counter += 1;
+    return counter;
+}
+
+int bump_calls = 0;
+int bump_idx() {
+    bump_calls += 1;
+    return 1;
+}
+
+int call_zero(ZeroFn f) {
+    return f();
+}
+
+int take_cstr_len(char *p) {
+    int n = 0;
+    while (*p++) {
+        n++;
+    }
+    return n;
+}
+
+int main() {
+    // 1. Preprocessor macros, #include, #if, #, ##, hide-set
+    int PASTE(var_, 1) = ADD2(BASE_VAL, FEATURE_NUM);
+    println(var_1);
+    println(STR(hello_macro));
+
+    // 2. Typedef disambiguation: MyInt cast + Node * pointer decl
+    MyInt mv = (MyInt)123;
+    Node local_n = (Node){ .tag = 3, .ival = 55 };
+    Node *np = &local_n;
+    println(mv + np->ival);
+
+    // 3. Truthy logical ops (NULL short-circuit + !ptr + i8->Bool normalization)
+    Node *null_p = NULL;
+    int safe1 = (null_p && null_p->ival) ? 1 : 0;
+    int safe2 = (!null_p && np && np->tag) ? 1 : 0;
+    i8 five = (i8)5;
+    bool b5 = (bool)five;
+    bool b1 = (bool)1;
+    println(safe1);
+    println(safe2);
+    println((b5 == b1) ? 1 : 0);
+
+    // 4. implicit_zero_arg_call = false (0-arg fn as value)
+    println(call_zero(zero_cb));
+
+    // 5. legacy_pascal_builtins = false (user fn ptr named `write`)
+    ZeroFn write = zero_cb;
+    println(write());
+
+    // 6. Rich global initializers & unsized arrays & anonymous union fields
+    println(memcmp_i(kws[0].name, "if", 3));
+    println(kws[1].code);
+    println(ops[0](20, 7));
+    println(ops[1](20, 7));
+    println(*ptr_elem2);
+    println(*fwd_ptr);
+    println(g_node.tag);
+    println(g_node.hi);
+    println(offsetof(Node, tag));
+    println(offsetof(Node, hi));
+
+    // 7. Array decay & unsized local array
+    char local_str[] = "abc" "def";
+    println(take_cstr_len(local_str));
+    println(take_cstr_len(local_str + 2));
+    println(take_cstr_len((char *)msg_global));
+
+    // 8. Octal literals & escapes + Unicode escape
+    int oct = 0755;
+    char esc_oct = '\101';
+    char esc_u = '\u0042';
+    println(oct);
+    println((int)esc_oct);
+    println((int)esc_u);
+
+    // 9. Switch break (inside while loop) + Fallthrough
+    int sw_sum = 0;
+    int k = 0;
+    while (k < 3) {
+        switch (k) {
+            case 0:
+                sw_sum += 1;
+                fallthrough;
+            case 1:
+                sw_sum += 10;
+                break;
+            default:
+                sw_sum += 100;
+                break;
+        }
+        k++;
+    }
+    println(sw_sum);
+
+    // 10. Single-eval AssignExpr, CompoundAssign, StepExpr (ints & ptrs)
+    int arr[] = { 1, 2, 3 };
+    int a = 0;
+    int b = 0;
+    a = b = 7;
+    arr[bump_idx()] += 10;
+    int pre = ++arr[0];
+    int post = arr[2]++;
+    int *ap = arr;
+    int first_el = *ap++;
+    int second_el = *ap;
+    println(a + b);
+    println(bump_calls);
+    println(arr[1]);
+    println(pre);
+    println(post);
+    println(arr[2]);
+    println(first_el);
+    println(second_el);
+
+    // 11. StaticLet persistent state
+    println(next_id());
+    println(next_id());
+
+    // 12. Label / Goto with Defer unwinding
+    int g_acc = 0;
+    {
+        defer { g_acc += 5; }
+        g_acc += 1;
+        goto done_lbl;
+        g_acc += 100;
+    }
+done_lbl:
+    println(g_acc);
+
+    // 13. Typed scoped enum (size 1, Tok.T_PLUS in switch)
+    println(sizeof(enum Tok));
+    enum Tok tk = Tok.T_PLUS;
+    switch (tk) {
+        case Tok.T_PLUS: println(101); break;
+        case Tok.T_MINUS: println(202); break;
+        default: println(0); break;
+    }
+
+    // 14. Realloc, MemMove (overlapping), MemCmp
+    char *buf = (char *)realloc_i(NULL, 16);
+    buf[0] = 'a'; buf[1] = 'b'; buf[2] = 'c'; buf[3] = 'd'; buf[4] = '\0';
+    memmove_i(buf + 1, buf, 3);
+    println((int)buf[1]);
+    println(memcmp_i(buf, "aabc", 4));
+    free_i(buf);
+
+    // 15. Phase-2 typed rewrite on Let
+    int magic = 777;
+    println(magic);
+
+    return 0;
+}
+EOF
+
+cat > "$TMP_DIR/pml_c_like.expected" << 'EOF'
+177
+hello_macro
+178
+0
+1
+1
+42
+42
+0
+2
+27
+13
+30
+314
+5
+99
+0
+8
+6
+4
+5
+493
+65
+66
+121
+14
+1
+12
+2
+3
+4
+2
+12
+11
+12
+6
+1
+101
+97
+0
+888
+EOF
+
+# Run pml_c_like_suite with -I and -D flags (determinism, verify-hir, -O0, -O2, --interp)
+if "$PIRBOOT" "$TMP_DIR/pml_c_like.pml" "$TMP_DIR/pml_c_like.src" -I "$TMP_DIR/c_inc" -D EXTRA_FLAG=7 --target="$TARGET" -o "$TMP_DIR/pml_c_like.pir" 2>"$TMP_DIR/pml_c_like.err" && \
+   "$PIRBOOT" "$TMP_DIR/pml_c_like.pml" "$TMP_DIR/pml_c_like.src" -I "$TMP_DIR/c_inc" -D EXTRA_FLAG=7 --target="$TARGET" -o "$TMP_DIR/pml_c_like_det.pir" && \
+   diff -u "$TMP_DIR/pml_c_like.pir" "$TMP_DIR/pml_c_like_det.pir" && \
+   "$PIRC" --verify-hir "$TMP_DIR/pml_c_like.pir" 2>"$TMP_DIR/pml_c_like_v.err" && \
+   "$PIRC" -O0 -c "$TMP_DIR/pml_c_like.pir" -o "$TMP_DIR/pml_c_like_o0.o" && \
+   cc "$TMP_DIR/pml_c_like_o0.o" -o "$TMP_DIR/pml_c_like_o0" -lm && \
+   "$TMP_DIR/pml_c_like_o0" > "$TMP_DIR/pml_c_like_o0.out" && \
+   "$PIRC" -O2 -c "$TMP_DIR/pml_c_like.pir" -o "$TMP_DIR/pml_c_like_o2.o" && \
+   cc "$TMP_DIR/pml_c_like_o2.o" -o "$TMP_DIR/pml_c_like_o2" -lm && \
+   "$TMP_DIR/pml_c_like_o2" > "$TMP_DIR/pml_c_like_o2.out" && \
+   "$PIRC" --interp -O2 "$TMP_DIR/pml_c_like.pir" > "$TMP_DIR/pml_c_like_interp.out" && \
+   diff -u "$TMP_DIR/pml_c_like.expected" "$TMP_DIR/pml_c_like_o0.out" && \
+   diff -u "$TMP_DIR/pml_c_like.expected" "$TMP_DIR/pml_c_like_o2.out" && \
+   diff -u "$TMP_DIR/pml_c_like.expected" "$TMP_DIR/pml_c_like_interp.out"; then
+    echo "  PASS [pml_c_like_suite]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [pml_c_like_suite]"
+    cat "$TMP_DIR/pml_c_like.err" "$TMP_DIR/pml_c_like_v.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
+# I12. Classic Pascal-like suite:
+#   - string_repr = Pascal (256-byte ShortString: Len, 1-based indexing, concat, cmp, switch, global, print)
+#   - preprocess = Pascal ({$I}, {$DEFINE}, {$IFDEF}/{$ELSE}/{$ENDIF})
+#   - overlapping variant records via anonymous embedded UnionTy + With accessing anonymous fields
+#   - classic Pascal label / goto + StaticLet typed local const
+cat > "$TMP_DIR/pas_helper.inc" << 'EOF'
+function AddOne(x: integer): integer;
+begin
+    AddOne := x + 1;
+end;
+EOF
+
+cat > "$TMP_DIR/pml_pascal_classic.pml" << 'EOF'
+language "pascal-classic"
+
+policy
+  case_sensitive   = false
+  string_repr      = Pascal
+  array_base       = Explicit
+  auto_deref_field = true
+
+lexer
+  layout        = Free
+  preprocess    = Pascal
+  line_comment  = "//"
+  block_comment = "{" .. "}"
+  block_comment = "(*" .. "*)"
+  ident         = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit       = /[0-9]+/
+  string_lit    = '\'' escape_pascal '\''
+  keywords      = "program" "type" "record" "case" "of" "var" "const" "static"
+                  "function" "procedure" "begin" "end" "if" "then" "else"
+                  "with" "do" "goto" "label" "sizeof" "length" "println"
+
+types
+  | "integer" -> Int(32, Signed)
+  | "u32"     -> Int(32, Unsigned)
+  | "char"    -> Int(8, Unsigned)
+  | "boolean" -> Bool
+  | "string"  -> String
+
+operators expr atom = expr_atom
+  | 11 postfix : "(" args:(expr sep ",") ")" -> Call(lhs, args)
+               | "." f:ident                 -> Field(lhs, f)
+               | "[" i:expr "]"              -> Index(lhs, i)
+  |  9 left    : "+" -> BinOp(Add, lhs, rhs)
+               | "-" -> BinOp(Sub, lhs, rhs)
+  |  7 non     : "=" -> BinOp(Eq, lhs, rhs)
+               | "<" -> BinOp(Lt, lhs, rhs)
+
+grammar start = prog
+
+prog =
+  | "program" ident ";" ds:decl* main:compound "." EOF
+    -> Module([
+         ..ds,
+         Func("main", [], Int(32, Signed), Block([main, Return(LitInt(0))]), C, Export)
+       ])
+
+ty =
+  | t:type_keyword -> t
+  | id:ident -> Named(id)
+
+decl =
+  | "type" ts:tdef+ -> ts
+  | "var" vs:gvar+ -> vs
+  | fn:fdef -> fn
+
+tdef =
+  | name:ident "=" "record" fs:fitem+ "end" ";" -> TypeStruct(name, fs, false, None)
+
+fitem =
+  | "case" tag:ident ":" t:ty "of" arms:varm+ -> [FieldDecl(tag, t), FieldDecl("", UnionTy(arms))]
+  | n:ident ":" t:ty ";" -> FieldDecl(n, t)
+
+varm =
+  | int_lit ":" "(" n:ident ":" t:ty ")" ";" -> FieldDecl(n, t)
+
+gvar =
+  | n:ident ":" t:ty "=" v:expr ";" -> Global(n, t, v, false, Private)
+  | n:ident ":" t:ty ";" -> Global(n, t, None, false, Private)
+
+fdef =
+  | "function" n:ident "(" ps:(param sep ";") ")" ":" ret:ty ";" ls:lvar* b:compound ";"
+    -> Func(n, ps, ret, Block([Let(n, ret, None), ..ls, b, Return(Ident(n))]), Internal, Private)
+
+param = n:ident ":" t:ty -> Param(n, t, ByVal)
+
+lvar =
+  | "static" n:ident ":" t:ty "=" v:expr ";" -> StaticLet(n, t, v)
+  | "var" n:ident ":" t:ty ";" -> Let(n, t, None)
+  | "label" int_lit ";" -> Nop
+
+compound = "begin" ss:(stmt sep ";" trailing) "end" -> Block(ss)
+
+stmt =
+  | b:compound -> b
+  | "with" e:expr "do" b:stmt -> With(e, b)
+  | "if" c:expr "then" t:stmt "else" e:stmt -> If(c, t, e)
+  | "if" c:expr "then" t:stmt -> If(c, t, Nop)
+  | "case" e:expr "of" arms:carm+ "else" d:stmt "end" -> Switch(e, arms, d)
+  | "goto" lbl:int_lit -> Goto(concat("L_", lbl))
+  | "println" "(" e:expr ")" -> ExprStmt(Intrinsic(Println, [e]))
+  | lbl:int_lit ":" s:stmt -> Block([Label(concat("L_", lbl)), s])
+  | lhs:expr ":=" rhs:expr -> Assign(lhs, rhs)
+  | e:expr -> ExprStmt(e)
+
+carm = v:expr ":" b:stmt ";" -> CaseArm([CaseVal(v)], b)
+
+expr_atom =
+  | "sizeof" "(" t:ty ")" -> SizeOf(t)
+  | "length" "(" e:expr ")" -> Intrinsic(Len, [e])
+  | "(" e:expr ")" -> e
+  | n:int_lit -> LitInt(n)
+  | s:string_lit -> LitStr(s)
+  | id:ident -> Ident(id)
+EOF
+
+cat > "$TMP_DIR/pml_pascal_classic.src" << 'EOF'
+program ClassicTest;
+
+{$DEFINE USE_EXTRA}
+(* {$DEFINE SHOULD_NOT_DEFINE} *)
+{$I pas_helper.inc}
+
+type
+  TVal = record
+    tag: integer;
+    case kind: integer of
+      0: (ival: integer);
+      1: (uval: u32);
+  end;
+
+var
+  greeting: string = 'Hi';
+  rec: TVal;
+
+function BumpStatic(x: integer): integer;
+  static acc: integer = 50;
+begin
+  acc := acc + x;
+  BumpStatic := acc;
+end;
+
+begin
+  println(greeting);
+  println(length(greeting));
+  greeting := greeting + '!';
+  println(greeting);
+  println(length(greeting));
+  println(greeting[1]);
+  if greeting = 'Hi!' then println(1) else println(0);
+  if 'Abc' < 'Abd' then println(1) else println(0);
+
+  case greeting of
+    'No': println(0);
+    'Hi!': println(77);
+  else
+    println(99)
+  end;
+
+  // Overlapping variant record: 4 + 4 + max(4,4) = 12 bytes
+  println(sizeof(TVal));
+  with rec do begin
+    tag := 1;
+    ival := 12345;
+  end;
+  println(rec.uval);
+
+  // Pascal preprocess + static local + classic label/goto
+  {$IFDEF USE_EXTRA}
+  println(AddOne(40));
+  {$ELSE}
+  println(0);
+  {$ENDIF}
+  {$IFDEF SHOULD_NOT_DEFINE}
+  println(999);
+  {$ELSE}
+  println(1);
+  {$ENDIF}
+  println(BumpStatic(5));
+  println(BumpStatic(7));
+
+  goto 99;
+  println(999);
+99:
+  println(100);
+end.
+EOF
+
+cat > "$TMP_DIR/pml_pascal_classic.expected" << 'EOF'
+Hi
+2
+Hi!
+3
+72
+1
+1
+77
+12
+12345
+41
+1
+55
+62
+100
+EOF
+
+check_pir_and_run "pml_pascal_classic_suite" "$TMP_DIR/pml_pascal_classic.pml" \
+    "$TMP_DIR/pml_pascal_classic.src" "$TMP_DIR/pml_pascal_classic.expected" 0 1
+
+# I13. Multi-file `type_name` propagation across compilation units + Intrinsic(Exit, [0])
+cat > "$TMP_DIR/c_multi_types.src" << 'EOF'
+typedef struct Pair {
+    int a;
+    int b;
+} Pair;
+typedef int Num;
+EOF
+cat > "$TMP_DIR/c_multi_main.src" << 'EOF'
+int main() {
+    Pair p = (Pair){ .a = (Num)15, .b = (Num)27 };
+    Pair *pp = &p;
+    println(pp->a + pp->b);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/c_multi.expected" << 'EOF'
+42
+EOF
+if "$PIRBOOT" "$TMP_DIR/pml_c_like.pml" "$TMP_DIR/c_multi_types.src" "$TMP_DIR/c_multi_main.src" \
+     --target="$TARGET" -o "$TMP_DIR/c_multi.pir" 2>"$TMP_DIR/c_multi.err" && \
+   "$PIRC" --verify-hir "$TMP_DIR/c_multi.pir" && \
+   "$PIRC" --interp -O2 "$TMP_DIR/c_multi.pir" > "$TMP_DIR/c_multi.out" && \
+   diff -u "$TMP_DIR/c_multi.expected" "$TMP_DIR/c_multi.out"; then
+    echo "  PASS [pml_multifile_typename]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [pml_multifile_typename]"
+    cat "$TMP_DIR/c_multi.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
 # J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"

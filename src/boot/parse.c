@@ -12,6 +12,7 @@
 
 typedef struct MemoSlot {
     uint64_t key;
+    uint32_t epoch;
     uint8_t state;      /* 0 = empty, 1 = ok, 2 = fail */
     uint32_t end_pos;
     Node *node;
@@ -27,7 +28,65 @@ typedef struct PegParser {
     uint32_t memo_count;
     uint32_t farthest_pos;
     const char *farthest_exp;
+    TypeNameSet *known_types;
+    uint32_t type_epoch;
 } PegParser;
+
+static const char *type_name_canon(const PegParser *p, const char *name) {
+    if (!name) return "";
+    if (p->spec->policy.case_sensitive) return intern_s(&p->spec->intern, name);
+    return intern_lower_n(&p->spec->intern, name, strlen(name));
+}
+
+static bool known_types_has(const PegParser *p, const char *canon) {
+    if (!p->known_types || !canon) return false;
+    for (uint32_t i = 0; i < p->known_types->count; i++) {
+        if (p->known_types->names[i] == canon || strcmp(p->known_types->names[i], canon) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void known_types_add(PegParser *p, const char *name) {
+    if (!p->known_types || !name || !name[0]) return;
+    const char *canon = type_name_canon(p, name);
+    if (known_types_has(p, canon)) return;
+    if (p->known_types->count >= p->known_types->cap) {
+        p->known_types->cap = p->known_types->cap ? p->known_types->cap * 2 : 64;
+        p->known_types->names = (const char **)realloc(
+            p->known_types->names, sizeof(const char *) * p->known_types->cap);
+        if (!p->known_types->names) abort();
+    }
+    p->known_types->names[p->known_types->count++] = canon;
+    p->type_epoch++;
+}
+
+static void known_types_rollback(PegParser *p, uint32_t saved_count) {
+    if (p->known_types && p->known_types->count != saved_count) {
+        p->known_types->count = saved_count;
+        p->type_epoch++;
+    }
+}
+
+static void register_types_from_node(PegParser *p, const Node *n) {
+    if (!n || !p->known_types) return;
+    if (n->kind == NODE_LIST) {
+        for (uint32_t i = 0; i < n->nkids; i++) {
+            register_types_from_node(p, n->kids[i]);
+        }
+        return;
+    }
+    if (n->kind == NODE_TYPE_ALIAS && n->nkids >= 1 && n->kids[0] && n->kids[0]->tag) {
+        known_types_add(p, n->kids[0]->tag);
+        return;
+    }
+    if (p->spec->policy.struct_tags_are_types &&
+        (n->kind == NODE_TYPE_STRUCT || n->kind == NODE_TYPE_UNION || n->kind == NODE_TYPE_ENUM) &&
+        n->nkids >= 1 && n->kids[0] && n->kids[0]->tag) {
+        known_types_add(p, n->kids[0]->tag);
+    }
+}
 
 static uint64_t memo_hash(uint64_t k) {
     k ^= k >> 33;
@@ -68,7 +127,9 @@ static MemoSlot *memo_lookup(const PegParser *p, uint64_t key) {
     uint32_t mask = p->memo_cap - 1;
     uint32_t idx = (uint32_t)(memo_hash(key) & mask);
     while (p->memo[idx].state != 0) {
-        if (p->memo[idx].key == key) return &p->memo[idx];
+        if (p->memo[idx].key == key) {
+            return (p->memo[idx].epoch == p->type_epoch) ? &p->memo[idx] : NULL;
+        }
         idx = (idx + 1) & mask;
     }
     return NULL;
@@ -83,6 +144,7 @@ static void memo_store(PegParser *p, uint64_t key, bool ok, uint32_t end_pos, No
     }
     if (p->memo[idx].state == 0) p->memo_count++;
     p->memo[idx].key = key;
+    p->memo[idx].epoch = p->type_epoch;
     p->memo[idx].state = ok ? 1 : 2;
     p->memo[idx].end_pos = end_pos;
     p->memo[idx].node = node;
@@ -184,6 +246,7 @@ static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node
 
     const GrammarRule *rule = &p->spec->rules[rule_id];
     const Token *st_tok = tok_at(p, start);
+    uint32_t saved_types = p->known_types ? p->known_types->count : 0;
     for (uint32_t a = 0; a < rule->narms; a++) {
         uint32_t cur = start;
         BindList binds;
@@ -197,11 +260,16 @@ static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node
                                   binds.items, binds.count,
                                   &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                   st_tok->line, st_tok->col);
-            memo_store(p, key, true, cur, res);
+            uint32_t before_reg = p->known_types ? p->known_types->count : 0;
+            register_types_from_node(p, res);
+            if (!p->known_types || p->known_types->count == before_reg) {
+                memo_store(p, key, true, cur, res);
+            }
             *pos = cur;
             *out_node = res;
             return true;
         }
+        known_types_rollback(p, saved_types);
     }
 
     memo_store(p, key, false, start, NULL);
@@ -233,6 +301,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
     bool got_lhs = false;
 
     /* 1. Try prefix operators */
+    uint32_t saved_op_types = p->known_types ? p->known_types->count : 0;
     for (uint32_t a = 0; a < ot->narms; a++) {
         if (ot->arms[a].assoc != OP_PREFIX) continue;
         uint32_t try_pos = start;
@@ -255,6 +324,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                 break;
             }
         }
+        known_types_rollback(p, saved_op_types);
     }
 
     /* 2. Otherwise parse atom rule */
@@ -280,11 +350,13 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
             if (arm->prec == forbid_prec) continue;
 
             uint32_t try_pos = cur;
+            uint32_t before_arm_types = p->known_types ? p->known_types->count : 0;
             const Token *op_tok = tok_at(p, try_pos);
             BindList binds;
             binds.count = 0;
             Node *ignored = NULL;
             if (!parse_peg(p, arm->expr, &try_pos, &binds, &ignored)) {
+                known_types_rollback(p, before_arm_types);
                 continue;
             }
 
@@ -304,6 +376,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                 int32_t rhs_min = (arm->assoc == OP_RIGHT) ? arm->prec : (arm->prec + 1);
                 Node *rhs = NULL;
                 if (!parse_op_expr(p, op_idx, rhs_min, &try_pos, &rhs)) {
+                    known_types_rollback(p, before_arm_types);
                     continue;
                 }
                 bind_set(&binds, intern_s(&p->spec->intern, "lhs"), lhs);
@@ -436,6 +509,17 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 note_fail(p, start, "type keyword");
             }
             break;
+        case BTOK_TYPE_NAME:
+            if (tok->kind == TOK_IDENT && known_types_has(p, tok->canon)) {
+                (*pos)++;
+                val = node_str(&p->spec->arena, tok->text);
+                val->line = tok->line;
+                val->col = tok->col;
+                ok = true;
+            } else {
+                note_fail(p, start, "type name");
+            }
+            break;
         case BTOK_INDENT:
             if (tok->kind == TOK_INDENT) { (*pos)++; val = node_new(&p->spec->arena, NODE_NONE, 0); ok = true; }
             else note_fail(p, start, "INDENT");
@@ -475,6 +559,7 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
     case PEG_SEQ: {
         uint32_t cur = start;
         uint32_t saved_binds = binds->count;
+        uint32_t saved_types = p->known_types ? p->known_types->count : 0;
         Node *last_nonlit = NULL;
         Node *last_any = NULL;
         ok = true;
@@ -494,11 +579,13 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
             val = last_nonlit ? last_nonlit : last_any;
         } else {
             binds->count = saved_binds;
+            known_types_rollback(p, saved_types);
             *pos = start;
         }
         break;
     }
     case PEG_CHOICE: {
+        uint32_t saved_types = p->known_types ? p->known_types->count : 0;
         for (uint32_t i = 0; i < e->nitems; i++) {
             uint32_t cur = start;
             uint32_t saved_binds = binds->count;
@@ -510,18 +597,21 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 break;
             }
             binds->count = saved_binds;
+            known_types_rollback(p, saved_types);
         }
         break;
     }
     case PEG_OPT: {
         uint32_t cur = start;
         uint32_t saved_binds = binds->count;
+        uint32_t saved_types = p->known_types ? p->known_types->count : 0;
         Node *sub = NULL;
         if (parse_peg(p, e->items[0], &cur, binds, &sub)) {
             *pos = cur;
             val = sub;
         } else {
             binds->count = saved_binds;
+            known_types_rollback(p, saved_types);
             val = NULL;
         }
         ok = true;
@@ -536,10 +626,12 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
         uint32_t cur = start;
         for (;;) {
             uint32_t before = cur;
+            uint32_t before_types = p->known_types ? p->known_types->count : 0;
             BindList sub_binds;
             sub_binds.count = 0;
             Node *sub = NULL;
             if (!parse_peg(p, e->items[0], &cur, &sub_binds, &sub)) {
+                known_types_rollback(p, before_types);
                 cur = before;
                 break;
             }
@@ -576,14 +668,19 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
         BindList sub_binds;
         sub_binds.count = 0;
         Node *first = NULL;
+        uint32_t before_first_types = p->known_types ? p->known_types->count : 0;
         if (parse_peg(p, e->items[0], &cur, &sub_binds, &first)) {
             list[count++] = first;
             for (;;) {
                 uint32_t after_sep = cur;
+                uint32_t before_step_types = p->known_types ? p->known_types->count : 0;
                 if (e->sep_expr) {
                     sub_binds.count = 0;
                     Node *sep_ign = NULL;
-                    if (!parse_peg(p, e->sep_expr, &after_sep, &sub_binds, &sep_ign)) break;
+                    if (!parse_peg(p, e->sep_expr, &after_sep, &sub_binds, &sep_ign)) {
+                        known_types_rollback(p, before_step_types);
+                        break;
+                    }
                     if (after_sep == cur) break;
                 } else {
                     const Token *dt = tok_at(p, cur);
@@ -594,6 +691,7 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 sub_binds.count = 0;
                 Node *nxt = NULL;
                 if (!parse_peg(p, e->items[0], &after_item, &sub_binds, &nxt)) {
+                    known_types_rollback(p, before_step_types);
                     if (e->allow_trailing_sep) {
                         cur = after_sep; /* consume trailing separator */
                     }
@@ -607,6 +705,8 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 }
                 list[count++] = nxt;
             }
+        } else {
+            known_types_rollback(p, before_first_types);
         }
         if (e->kind == PEG_SEP_PLUS && count == 0) {
             free(list);
@@ -624,22 +724,26 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
     }
     case PEG_AND: {
         uint32_t cur = start;
+        uint32_t saved_types = p->known_types ? p->known_types->count : 0;
         BindList sub_binds;
         sub_binds.count = 0;
         Node *sub = NULL;
         ok = parse_peg(p, e->items[0], &cur, &sub_binds, &sub);
+        known_types_rollback(p, saved_types);
         *pos = start;
         val = NULL;
         break;
     }
     case PEG_NOT: {
         uint32_t cur = start;
+        uint32_t saved_types = p->known_types ? p->known_types->count : 0;
         uint32_t saved_fpos = p->farthest_pos;
         const char *saved_fexp = p->farthest_exp;
         BindList sub_binds;
         sub_binds.count = 0;
         Node *sub = NULL;
         ok = !parse_peg(p, e->items[0], &cur, &sub_binds, &sub);
+        known_types_rollback(p, saved_types);
         p->farthest_pos = saved_fpos;
         p->farthest_exp = saved_fexp;
         *pos = start;
@@ -655,7 +759,8 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
     return ok;
 }
 
-Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err) {
+Node *boot_parse_source_with_types(PmlSpec *spec, const TokenStream *ts, const char *filename,
+                                   TypeNameSet *known_types, FILE *err) {
     if (!spec->start_rule) {
         fprintf(err, "%s: pml spec has no 'grammar start = <rule>'\n", filename);
         return NULL;
@@ -666,12 +771,16 @@ Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filena
         return NULL;
     }
 
+    TypeNameSet local_types;
+    memset(&local_types, 0, sizeof(local_types));
+
     PegParser p;
     memset(&p, 0, sizeof(p));
     p.spec = spec;
     p.ts = ts;
     p.filename = filename;
     p.err = err;
+    p.known_types = known_types ? known_types : &local_types;
     memo_init(&p, ts->ntoks * 4 + 1024);
 
     uint32_t pos = 0;
@@ -686,6 +795,7 @@ Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filena
                 p.farthest_exp ? ", expected " : "",
                 p.farthest_exp ? p.farthest_exp : "");
         free(p.memo);
+        free(local_types.names);
         return NULL;
     }
 
@@ -695,9 +805,15 @@ Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filena
         fprintf(err, "%s:%u:%u: parse error: unexpected trailing token '%s'\n",
                 filename, ft->line, ft->col, ft->text ? ft->text : "?");
         free(p.memo);
+        free(local_types.names);
         return NULL;
     }
 
     free(p.memo);
+    free(local_types.names);
     return root;
+}
+
+Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err) {
+    return boot_parse_source_with_types(spec, ts, filename, NULL, err);
 }

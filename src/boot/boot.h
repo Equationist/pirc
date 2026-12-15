@@ -106,6 +106,17 @@ typedef enum EscapeMode {
     ESC_RAW
 } EscapeMode;
 
+typedef enum LogicalOpsPolicy {
+    LOG_STRICT_BOOL = 0,
+    LOG_TRUTHY
+} LogicalOpsPolicy;
+
+typedef enum PreprocessMode {
+    PREPROC_NONE = 0,
+    PREPROC_C,
+    PREPROC_PASCAL
+} PreprocessMode;
+
 typedef struct Policy {
     bool case_sensitive;
     OverflowPolicy int_overflow;
@@ -117,6 +128,12 @@ typedef struct Policy {
     ArrayBasePolicy array_base;
     bool implicit_widen;
     bool auto_deref_field;
+    LogicalOpsPolicy logical_ops;
+    bool implicit_zero_arg_call;
+    bool array_decay;
+    bool switch_break;
+    bool legacy_pascal_builtins;
+    bool struct_tags_are_types;
 } Policy;
 
 typedef struct BlockCommentSpec {
@@ -139,6 +156,10 @@ typedef struct CustomTokenSpec {
 
 typedef struct LexerSpec {
     LayoutMode layout;
+    PreprocessMode preprocess;
+    bool ignore_system_includes;
+    bool octal_leading_zero;
+    bool concat_adjacent_strings;
     const char *line_continue;
     const char *line_comments[8];
     uint32_t n_line_comments;
@@ -188,7 +209,7 @@ typedef enum NodeKind {
     NODE_TYPE_STRUCT,   /* [0]=name, [1]=fields, [2]=packed, [3]=base(optional) */
     NODE_TYPE_UNION,    /* [0]=name, [1]=fields */
     NODE_TYPE_ALIAS,    /* [0]=name, [1]=ty */
-    NODE_TYPE_ENUM,     /* [0]=name, [1]=items */
+    NODE_TYPE_ENUM,     /* [0]=name, [1]=items, [2]=base(optional), [3]=scoped(optional bool) */
     NODE_ENUM_ITEM,     /* [0]=name, [1]=val */
     NODE_FIELD_DECL,    /* [0]=name, [1]=ty */
     NODE_GLOBAL,        /* [0]=name, [1]=ty, [2]=init, [3]=is_const, [4]=linkage */
@@ -198,13 +219,17 @@ typedef enum NodeKind {
     /* Statements */
     NODE_BLOCK,         /* [0]=stmts(list) */
     NODE_LET,           /* [0]=name, [1]=ty, [2]=init */
+    NODE_STATIC_LET,    /* [0]=name, [1]=ty, [2]=init */
     NODE_IF,            /* [0]=cond, [1]=then, [2]=else */
     NODE_WHILE,         /* [0]=cond, [1]=body */
     NODE_LABELED,       /* [0]=label(str), [1]=stmt */
+    NODE_LABEL,         /* [0]=name(str) */
+    NODE_GOTO,          /* [0]=name(str) */
     NODE_SWITCH,        /* [0]=expr, [1]=arms, [2]=default */
     NODE_CASE_ARM,      /* [0]=pats, [1]=body */
     NODE_CASE_VAL,      /* [0]=expr */
     NODE_CASE_RANGE,    /* [0]=lo, [1]=hi */
+    NODE_FALLTHROUGH,
     NODE_ASSIGN,        /* [0]=lhs, [1]=rhs */
     NODE_EXPR_STMT,     /* [0]=expr */
     NODE_RETURN,        /* [0]=expr */
@@ -238,6 +263,10 @@ typedef enum NodeKind {
     NODE_BITCAST,       /* [0]=ty, [1]=expr */
     NODE_SIZEOF,        /* [0]=ty_or_expr */
     NODE_ALIGNOF,       /* [0]=ty_or_expr */
+    NODE_OFFSETOF,      /* [0]=ty, [1]=field(str) */
+    NODE_ASSIGN_EXPR,   /* [0]=lhs, [1]=rhs */
+    NODE_COMPOUND_ASSIGN,/* [0]=op(tag), [1]=lhs, [2]=rhs */
+    NODE_STEP_EXPR,     /* [0]=op(tag: PreInc|PostInc|PreDec|PostDec), [1]=lhs */
     NODE_QUAL,          /* [0]=prefix, [1]=name */
     NODE_IDENT,         /* [0]=name */
     NODE_LIT_INT,       /* [0]=val */
@@ -316,6 +345,11 @@ typedef struct TypeField {
     uint64_t offset;
 } TypeField;
 
+typedef struct TypeEnumItem {
+    const char *name;
+    int64_t val;
+} TypeEnumItem;
+
 typedef struct TypeParam {
     const char *name;
     Type *ty;
@@ -328,11 +362,15 @@ struct Type {
     uint32_t bits;          /* 8, 16, 32, 64 for TY_INT / TY_FLOAT */
     bool is_signed;         /* For TY_INT / TY_IPTR */
     bool is_packed;         /* For TY_STRUCT */
+    bool is_unsized;        /* For TY_ARRAY with Infer/None length */
+    bool is_scoped;         /* For TY_ENUM */
     Type *elem;             /* For TY_PTR / TY_ARRAY / TY_SLICE */
     int64_t arr_lo;         /* Lower bound for TY_ARRAY (0 for normal arrays) */
     int64_t arr_len;        /* Element count for TY_ARRAY */
     int64_t enum_lo;        /* Minimum enumerator value for TY_ENUM */
     int64_t enum_hi;        /* Maximum enumerator value for TY_ENUM */
+    TypeEnumItem *enum_items;
+    uint32_t n_enum_items;
     TypeField *fields;
     uint32_t nfields;
     TypeParam *params;      /* For TY_FUNC */
@@ -373,6 +411,7 @@ typedef enum BuiltinTokKind {
     BTOK_STRING_LIT,
     BTOK_CHAR_LIT,
     BTOK_TYPE_KEYWORD,
+    BTOK_TYPE_NAME,
     BTOK_INDENT,
     BTOK_DEDENT,
     BTOK_NEWLINE,
@@ -701,12 +740,31 @@ bool pml_load_file(PmlSpec *spec, const char *path, FILE *err);
 bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE *err);
 void pml_spec_destroy(PmlSpec *spec);
 
+/* preproc.c */
+typedef struct PreprocOpts {
+    const char *include_dirs[32];
+    uint32_t n_include_dirs;
+    const char *defines[64];
+    uint32_t n_defines;
+} PreprocOpts;
+
+char *boot_preprocess_source(PmlSpec *spec, const char *src, const char *filename,
+                             const PreprocOpts *opts, FILE *err);
+
 /* lex.c */
 bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
                      TokenStream *out, FILE *err);
 
 /* parse.c */
+typedef struct TypeNameSet {
+    const char **names;
+    uint32_t count;
+    uint32_t cap;
+} TypeNameSet;
+
 Node *boot_parse_source(PmlSpec *spec, const TokenStream *ts, const char *filename, FILE *err);
+Node *boot_parse_source_with_types(PmlSpec *spec, const TokenStream *ts, const char *filename,
+                                   TypeNameSet *known_types, FILE *err);
 
 /* rewrite.c */
 typedef struct EnvBinding {
@@ -742,6 +800,21 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out);
 Type *sema_infer_expr(SemaCtx *sc, Node *expr);
 bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err);
 bool sema_check_module(SemaCtx *sc, Node *mod, FILE *err);
+typedef struct FieldStep {
+    Type *owner;
+    uint32_t field_idx;
+} FieldStep;
+
+typedef struct FieldPath {
+    FieldStep steps[16];
+    uint32_t depth;
+    Type *field_ty;
+    uint64_t byte_offset;
+    bool any_packed;
+} FieldPath;
+
+bool sema_find_field_path(SemaCtx *sc, Type *st, const char *name, FieldPath *out);
+Type *sema_resolve_unsized_array(SemaCtx *sc, Type *ty, const Node *init);
 Type *sema_make_ptr(SemaCtx *sc, Type *elem);
 Type *sema_make_array(SemaCtx *sc, Type *elem, int64_t lo, int64_t len);
 Type *sema_make_slice(SemaCtx *sc, Type *elem);

@@ -95,7 +95,7 @@ ENTRY_SRCS    := src/main.c src/ld/ld_main.c tests/test_m0_ir.c tests/test_m1_cf
 ALL_DEPS      := $(CORE_OBJS:.o=.d) $(CORE_SAN_OBJS:.o=.d) \
                  $(patsubst %.c,$(OBJ_DIR)/%.d,$(ENTRY_SRCS)) \
                  $(patsubst %.c,$(OBJ_SAN_DIR)/%.d,$(ENTRY_SRCS))
-BOOT_SRCS     := src/boot/main.c src/boot/pml_parse.c src/boot/lex.c src/boot/parse.c \
+BOOT_SRCS     := src/boot/main.c src/boot/pml_parse.c src/boot/preproc.c src/boot/lex.c src/boot/parse.c \
                  src/boot/rewrite.c src/boot/sema.c src/boot/pir_emit.c
 BOOT_HEADERS  := src/boot/boot.h
 BOOT_BIN      := $(BUILD_DIR)/pirboot
