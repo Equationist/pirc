@@ -1244,6 +1244,234 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
     free(alive);
 }
 
+/* Promote initialized internal .data globals that are never written and never escape
+ * (only reached by non-volatile loads and null/equality comparisons through addr/copy/
+ * ptr_add/select chains) to PIR_GSEG_RODATA so GVN can fold constant loads and alias
+ * analysis can treat them as immutable. */
+static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
+    uint32_t ng = mod->globals.len;
+    if (ng == 0u || mod->module_asms.len > 0u) return;
+
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm != NULL) {
+            return;
+        }
+    }
+
+    bool *cand = (bool *)calloc(ng, sizeof(bool));
+    if (!cand) abort();
+    uint32_t ncand = 0u;
+    for (uint32_t gi = 0u; gi < ng; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        if (g->linkage == PIR_LINK_INTERNAL && g->seg == PIR_GSEG_DATA &&
+            !g->is_zeroinit && !g->is_weak_extern && g->addrspace == 0u &&
+            g->section == NULL && g->item_count > 0u) {
+            bool has_reloc = false;
+            for (uint32_t k = 0u; k < g->item_count; ++k) {
+                if (g->items[k].kind == PIR_GITEM_RELOC ||
+                    g->items[k].kind == PIR_GITEM_REL32) {
+                    has_reloc = true;
+                    break;
+                }
+            }
+            if (!has_reloc) {
+                cand[gi] = true;
+                ncand++;
+            }
+        }
+    }
+    if (ncand == 0u) {
+        free(cand);
+        return;
+    }
+
+    /* Any global targeted by an alias or referenced in a global initializer escapes. */
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        const PirAlias *al = &mod->aliases.data[ai];
+        if (!al->target) continue;
+        uint32_t gi = pir_mod_find_global_by_name(mod, al->target, PIR_INVALID_ID, NULL);
+        if (gi < ng && cand[gi]) { cand[gi] = false; ncand--; }
+    }
+    for (uint32_t gi = 0u; gi < ng; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        for (uint32_t k = 0u; k < g->item_count; ++k) {
+            const PirGlobalItem *it = &g->items[k];
+            if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
+                if (it->sym_name) {
+                    uint32_t tg = pir_mod_find_global_by_name(mod, it->sym_name, PIR_INVALID_ID, NULL);
+                    if (tg < ng && cand[tg]) { cand[tg] = false; ncand--; }
+                }
+                if (it->kind == PIR_GITEM_REL32 && it->rel_base) {
+                    uint32_t tg = pir_mod_find_global_by_name(mod, it->rel_base, PIR_INVALID_ID, NULL);
+                    if (tg < ng && cand[tg]) { cand[tg] = false; ncand--; }
+                }
+            }
+        }
+    }
+    if (ncand == 0u) {
+        free(cand);
+        return;
+    }
+
+    /* Scan every defined function: track values derived from each candidate global's address. */
+    for (uint32_t fi = 0u; fi < mod->funcs.len && ncand > 0u; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined || fn->values.len == 0u) continue;
+        uint32_t nvals = fn->values.len;
+        /* Track per-value set of referenced candidate globals via a fixed-point pass:
+         * val_gid[v] == PIR_INVALID_ID (none), < ng (single global), or UINT32_MAX-1 (multi -> check).
+         * To handle select(c, @g1, @g2) cleanly without losing precision, run per-value bitset
+         * only for the small set of globals actually referenced in fn. */
+        uint32_t ref_gids[64];
+        uint32_t nref = 0u;
+
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
+                for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                    if (ins->operands[k].kind != PIR_OPER_SYM || ins->operands[k].u.sym.is_func) continue;
+                    uint32_t gi = pir_mod_find_global(mod, &ins->operands[k]);
+                    if (gi >= ng || !cand[gi]) continue;
+                    bool safe_direct = (ins->op == PIR_OP_ADDR && k == 0u) ||
+                                       (ins->op == PIR_OP_LOAD && k == 0u &&
+                                        (ins->flags & PIR_FLAG_VOLATILE) == 0u) ||
+                                       (ins->op == PIR_OP_CMP_EQ || ins->op == PIR_OP_CMP_NE);
+                    if (!safe_direct) {
+                        cand[gi] = false;
+                        ncand--;
+                        continue;
+                    }
+                    if (ins->op == PIR_OP_ADDR) {
+                        bool seen = false;
+                        for (uint32_t r = 0u; r < nref; ++r) {
+                            if (ref_gids[r] == gi) { seen = true; break; }
+                        }
+                        if (!seen) {
+                            if (nref < 64u) ref_gids[nref++] = gi;
+                            else { cand[gi] = false; ncand--; }
+                        }
+                    }
+                }
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        if (bt->args[k].kind == PIR_OPER_SYM && !bt->args[k].u.sym.is_func) {
+                            uint32_t gi = pir_mod_find_global(mod, &bt->args[k]);
+                            if (gi < ng && cand[gi]) { cand[gi] = false; ncand--; }
+                        }
+                    }
+                }
+            }
+        }
+        if (nref == 0u) continue;
+
+        uint64_t *val_mask = (uint64_t *)calloc(nvals, sizeof(uint64_t));
+        if (!val_mask) abort();
+        uint64_t escaped_mask = 0u;
+
+        /* Seed masks from PIR_OP_ADDR instructions. */
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_ADDR && ins->operand_count == 1u &&
+                    ins->results[0] < nvals &&
+                    ins->operands[0].kind == PIR_OPER_SYM && !ins->operands[0].u.sym.is_func) {
+                    uint32_t gi = pir_mod_find_global(mod, &ins->operands[0]);
+                    for (uint32_t r = 0u; r < nref; ++r) {
+                        if (ref_gids[r] == gi) {
+                            val_mask[ins->results[0]] |= (UINT64_C(1) << r);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Propagate derived pointer masks through copy / ptr_add / select until fixed point. */
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+                const PirBlock *blk = &fn->blocks.data[bi];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if (ins->results[0] >= nvals) continue;
+                    uint64_t add_m = 0u;
+                    if (ins->op == PIR_OP_COPY && ins->operand_count == 1u &&
+                        ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                        add_m = val_mask[ins->operands[0].u.val];
+                    } else if (ins->op == PIR_OP_PTR_ADD && ins->operand_count == 2u &&
+                               ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < nvals) {
+                        add_m = val_mask[ins->operands[0].u.val];
+                    } else if (ins->op == PIR_OP_SELECT && ins->operand_count == 3u) {
+                        if (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < nvals) {
+                            add_m |= val_mask[ins->operands[1].u.val];
+                        }
+                        if (ins->operands[2].kind == PIR_OPER_VAL && ins->operands[2].u.val < nvals) {
+                            add_m |= val_mask[ins->operands[2].u.val];
+                        }
+                    }
+                    if ((add_m & ~val_mask[ins->results[0]]) != 0u) {
+                        val_mask[ins->results[0]] |= add_m;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        /* Verify every use of a derived pointer is read-only / non-escaping. */
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
+                for (uint32_t k = 0u; k < ins->operand_count; ++k) {
+                    if (ins->operands[k].kind != PIR_OPER_VAL || ins->operands[k].u.val >= nvals) continue;
+                    uint64_t m = val_mask[ins->operands[k].u.val];
+                    if (m == 0u) continue;
+                    bool safe_use =
+                        (ins->op == PIR_OP_LOAD && k == 0u && (ins->flags & PIR_FLAG_VOLATILE) == 0u) ||
+                        (ins->op == PIR_OP_COPY && k == 0u) ||
+                        (ins->op == PIR_OP_PTR_ADD && k == 0u) ||
+                        (ins->op == PIR_OP_SELECT && (k == 1u || k == 2u)) ||
+                        (ins->op == PIR_OP_CMP_EQ || ins->op == PIR_OP_CMP_NE);
+                    if (!safe_use) {
+                        escaped_mask |= m;
+                    }
+                }
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        if (bt->args[k].kind == PIR_OPER_VAL && bt->args[k].u.val < nvals) {
+                            escaped_mask |= val_mask[bt->args[k].u.val];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint32_t r = 0u; r < nref; ++r) {
+            if ((escaped_mask & (UINT64_C(1) << r)) != 0u) {
+                uint32_t gi = ref_gids[r];
+                if (cand[gi]) { cand[gi] = false; ncand--; }
+            }
+        }
+        free(val_mask);
+    }
+
+    for (uint32_t gi = 0u; gi < ng; ++gi) {
+        if (cand[gi]) {
+            mod->globals.data[gi].seg = PIR_GSEG_RODATA;
+        }
+    }
+    free(cand);
+}
+
 static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
     if (!target) return;
     uint32_t max_b = target->caps.max_int_bits > 0u ? (uint32_t)target->caps.max_int_bits : 64u;
@@ -1428,6 +1656,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!verify_after_pass(mod, target, diag))             return false;
         if (!run_simplify_cfg(mod, target, diag, true))        return false;
         if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+        pir_opt_promote_readonly_internal_globals(mod);
         if (!run_gvn(mod, target, diag, true, o3))             return false;
         if (!run_target(mod, target, diag, pir_opt_licm))      return false;
         if (!run_target(mod, target, diag, pir_opt_dse))       return false;
@@ -1513,6 +1742,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
                 if (!run_simple(mod, target, diag, pir_opt_dce))      return false;
             }
         }
+        if (!run_target(mod, target, diag, pir_opt_iv_sr_late))       return false;
         if (!run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
         if (!run_target(mod, target, diag, pir_opt_fma_contract))     return false;
         if (!run_simple(mod, target, diag, pir_opt_dce))              return false;

@@ -25,6 +25,8 @@
 #define INLINE_MAX_BLOCKS_GENERAL     14u
 #define INLINE_MAX_INSTS_SINGLE_CALL  260u
 #define INLINE_MAX_BLOCKS_SINGLE_CALL 40u
+#define INLINE_MAX_INSTS_SINGLE_CONST  512u
+#define INLINE_MAX_BLOCKS_SINGLE_CONST 96u
 #define INLINE_MAX_CALLER_INSTS       6000u
 #define INLINE_MAX_ADDED_PER_CALLER   1800u
 #define INLINE_MAX_CALLER_TINY_HARD   24000u
@@ -45,9 +47,47 @@ static bool cfg_has_backedge(const PirCfg *cfg) {
     return false;
 }
 
-static bool call_has_const_int_arg(const PirFunction *caller, const PirInst *call_ins) {
+static bool op_is_rodata_global_ptr(const PirModule *mod, const PirFunction *caller,
+                                    PirOperand op) {
+    for (int depth = 0; depth < 8; ++depth) {
+        if (op.kind == PIR_OPER_SYM && !op.u.sym.is_func) {
+            uint32_t gid = pir_mod_find_global(mod, &op);
+            if (gid == PIR_INVALID_ID || gid >= mod->globals.len) return false;
+            const PirGlobal *g = &mod->globals.data[gid];
+            if (g->linkage == PIR_LINK_EXTERN || g->linkage == PIR_LINK_WEAK ||
+                g->addrspace != 0u) {
+                return false;
+            }
+            if (g->seg == PIR_GSEG_RODATA) return true;
+            /* An initialized internal .data global may become read-only after inlining. */
+            return g->linkage == PIR_LINK_INTERNAL && g->seg == PIR_GSEG_DATA &&
+                   !g->is_zeroinit && !g->section;
+        }
+        if (op.kind != PIR_OPER_VAL || op.u.val >= caller->values.len) return false;
+        PirInstId did = caller->values.data[op.u.val].def_inst;
+        if (did == PIR_INVALID_ID) return false;
+        const PirInst *d = &caller->insts.data[did];
+        if ((d->op == PIR_OP_ADDR || d->op == PIR_OP_COPY) && d->operand_count == 1u) {
+            op = d->operands[0];
+            continue;
+        }
+        if (d->op == PIR_OP_PTR_ADD && d->operand_count == 2u &&
+            pir_op_const_i64(caller, d->operands[1], NULL)) {
+            op = d->operands[0];
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool call_has_const_or_rodata_arg(const PirModule *mod, const PirFunction *caller,
+                                         const PirInst *call_ins) {
     for (uint32_t k = 1u; k < call_ins->operand_count; ++k) {
-        if (pir_op_const_int(caller, call_ins->operands[k], NULL)) return true;
+        if (pir_op_const_int(caller, call_ins->operands[k], NULL) ||
+            op_is_rodata_global_ptr(mod, caller, call_ins->operands[k])) {
+            return true;
+        }
     }
     return false;
 }
@@ -168,6 +208,7 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
                                  const PirCfg *ccfg, const PirTargetSpec *target,
                                  PirFuncId memcpy_cid,
                                  uint32_t total_calls_to_callee,
+                                 bool is_addr_taken,
                                  bool has_const_arg,
                                  uint32_t *out_inst_count, uint64_t *out_alloca_bytes,
                                  bool *out_has_call) {
@@ -190,8 +231,15 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     bool single_internal = (callee->linkage == PIR_LINK_INTERNAL && total_calls_to_callee == 1u);
     bool has_inline_attr = ((callee->attrs & PIR_FATTR_INLINE) != 0u);
     bool prefer_inline = single_internal || has_inline_attr;
-    uint32_t max_blocks = prefer_inline ? INLINE_MAX_BLOCKS_SINGLE_CALL : INLINE_MAX_BLOCKS_GENERAL;
-    uint32_t max_insts  = prefer_inline ? INLINE_MAX_INSTS_SINGLE_CALL  : INLINE_MAX_INSTS_GENERAL;
+    bool allow_large_single_const = (single_internal && !is_addr_taken && has_const_arg &&
+                                     (!target || target->caps.max_int_bits == 0u ||
+                                      target->caps.max_int_bits > 16u));
+    uint32_t max_blocks = allow_large_single_const ? INLINE_MAX_BLOCKS_SINGLE_CONST
+                        : prefer_inline            ? INLINE_MAX_BLOCKS_SINGLE_CALL
+                                                   : INLINE_MAX_BLOCKS_GENERAL;
+    uint32_t max_insts  = allow_large_single_const ? INLINE_MAX_INSTS_SINGLE_CONST
+                        : prefer_inline            ? INLINE_MAX_INSTS_SINGLE_CALL
+                                                   : INLINE_MAX_INSTS_GENERAL;
     if (ccfg->rpo_len > max_blocks) return false;
 
     uint64_t alloca_bytes = 0u;
@@ -905,12 +953,48 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
     uint32_t next_inl_loc_id = seed_next_inl_loc_id(mod);
     uint32_t nfuncs = mod->funcs.len;
 
-    /* Count direct calls and detect self-recursive functions across the module. */
-    uint32_t *call_counts = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
-    bool     *is_self_rec = (bool *)calloc(nfuncs, sizeof(bool));
-    bool     *inlined_mut = (bool *)calloc(nfuncs, sizeof(bool));
-    uint32_t *order       = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
-    if (!call_counts || !is_self_rec || !inlined_mut || !order) abort();
+    /* Count direct calls, detect self-recursion, and track address-taken functions. */
+    uint32_t *call_counts   = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    bool     *is_self_rec   = (bool *)calloc(nfuncs, sizeof(bool));
+    bool     *is_addr_taken = (bool *)calloc(nfuncs, sizeof(bool));
+    bool     *inlined_mut   = (bool *)calloc(nfuncs, sizeof(bool));
+    uint32_t *order         = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
+    if (!call_counts || !is_self_rec || !is_addr_taken || !inlined_mut || !order) abort();
+
+    for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+        const PirAlias *al = &mod->aliases.data[ai];
+        if (!al->target) continue;
+        const char *canon = pir_mod_resolve_alias_name(mod, al->target);
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            if (mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, canon) == 0) {
+                is_addr_taken[fi] = true;
+            }
+        }
+    }
+    for (uint32_t gi = 0u; gi < mod->globals.len; ++gi) {
+        const PirGlobal *g = &mod->globals.data[gi];
+        for (uint32_t k = 0u; k < g->item_count; ++k) {
+            const PirGlobalItem *it = &g->items[k];
+            if (it->kind == PIR_GITEM_RELOC || it->kind == PIR_GITEM_REL32) {
+                if (it->sym_name) {
+                    const char *canon = pir_mod_resolve_alias_name(mod, it->sym_name);
+                    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+                        if (mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, canon) == 0) {
+                            is_addr_taken[fi] = true;
+                        }
+                    }
+                }
+                if (it->kind == PIR_GITEM_REL32 && it->rel_base) {
+                    const char *canon = pir_mod_resolve_alias_name(mod, it->rel_base);
+                    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+                        if (mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, canon) == 0) {
+                            is_addr_taken[fi] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
@@ -919,11 +1003,30 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
             const PirBlock *blk = &fn->blocks.data[bi];
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-                if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u) {
+                bool is_direct_call = (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL ||
+                                       ins->op == PIR_OP_INVOKE);
+                if (is_direct_call && ins->operand_count >= 1u) {
                     uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
                     if (cid < nfuncs) {
                         call_counts[cid]++;
                         if (cid == fi) is_self_rec[fi] = true;
+                    }
+                }
+                uint32_t start_op = is_direct_call ? 1u : 0u;
+                for (uint32_t k = start_op; k < ins->operand_count; ++k) {
+                    if (ins->operands[k].kind == PIR_OPER_SYM && ins->operands[k].u.sym.is_func) {
+                        uint32_t cid = pir_mod_find_func(mod, &ins->operands[k]);
+                        if (cid < nfuncs) is_addr_taken[cid] = true;
+                    }
+                }
+                uint32_t nt = pir_inst_target_count(ins);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        if (bt->args[k].kind == PIR_OPER_SYM && bt->args[k].u.sym.is_func) {
+                            uint32_t cid = pir_mod_find_func(mod, &bt->args[k]);
+                            if (cid < nfuncs) is_addr_taken[cid] = true;
+                        }
                     }
                 }
             }
@@ -964,9 +1067,9 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 uint32_t callee_insts = 0u;
                 uint64_t callee_alloca_bytes = 0u;
                 bool callee_has_call = false;
-                bool has_const_arg = call_has_const_int_arg(caller, ins);
+                bool has_const_arg = call_has_const_or_rodata_arg(mod, caller, ins);
                 bool ok = is_callee_inlineable(mod, callee, &ccfg, target, memcpy_cid,
-                                               call_counts[cid],
+                                               call_counts[cid], is_addr_taken[cid],
                                                has_const_arg, &callee_insts,
                                                &callee_alloca_bytes, &callee_has_call);
                 if (ok && is_self_rec[fi] && callee_alloca_bytes > 0u) {
@@ -975,10 +1078,16 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 if (ok && added_alloca_bytes + callee_alloca_bytes > 8192u) {
                     ok = false;
                 }
-                /* Avoid pulling a looping helper (e.g. cold single-call normalize) into
-                 * a reused/inline helper, which would bloat the helper and block its own inlining. */
+                /* Avoid pulling a looping helper (e.g. cold normalize/shift) into
+                 * a reused/inline helper, which would bloat the helper and block its
+                 * own inlining — except when the callee is a single-caller internal
+                 * function specialized on a constant/rodata argument (zero duplication). */
+                bool single_const_spec = (callee->linkage == PIR_LINK_INTERNAL &&
+                                          call_counts[cid] == 1u && !is_addr_taken[cid] &&
+                                          has_const_arg);
                 if (ok && callee_insts > 24u &&
-                    (call_counts[fi] > 1u || (caller->attrs & PIR_FATTR_INLINE) != 0u) &&
+                    ((caller->attrs & PIR_FATTR_INLINE) != 0u ||
+                     (call_counts[fi] > 1u && !single_const_spec)) &&
                     cfg_has_backedge(&ccfg)) {
                     ok = false;
                 }
@@ -1024,6 +1133,7 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
 
     free(order);
     free(inlined_mut);
+    free(is_addr_taken);
     free(is_self_rec);
     free(call_counts);
 }

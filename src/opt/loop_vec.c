@@ -986,7 +986,15 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
     bool *is_vec_val    = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
     bool *is_inv_val    = (bool *)calloc(fn->values.len + 1u, sizeof(bool));
     PirOperand inv_load_ptrs[16];
+    uint32_t   inv_load_sizes[16];
     uint32_t   inv_load_cnt = 0u;
+    typedef struct {
+        MemAccessDesc store_desc;
+        PirOperand    inv_ptr;
+        uint32_t      inv_bytes;
+    } InvMayPair;
+    InvMayPair inv_may_pairs[16];
+    uint32_t   inv_may_cnt = 0u;
     if (!store_descs || !load_descs || !binfo || !in_body_val ||
         !is_addr_inst || !is_vec_val || !is_inv_val) abort();
 
@@ -1015,7 +1023,9 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop)) {
                 /* Loop-invariant load: hoist into guarded vpre_bid if disjoint from all loop stores. */
                 if (inv_load_cnt >= 16u) { legal = false; break; }
-                inv_load_ptrs[inv_load_cnt++] = pop;
+                inv_load_ptrs[inv_load_cnt]  = pop;
+                inv_load_sizes[inv_load_cnt] = eb;
+                inv_load_cnt++;
                 binfo[j].is_inv_hoist = true;
                 continue;
             }
@@ -1089,8 +1099,33 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
         for (uint32_t si = 0u; si < store_cnt; ++si) {
             if (classify_loop_pair(mod, fn, &store_descs[si], &inv_d,
                                    elem_bytes, target->ptr_bytes) != LV_ALIAS_NONE) {
-                legal = false;
-                break;
+                PirType ta = base_ptr_type_of(mod, fn, store_descs[si].base);
+                PirType tb = base_ptr_type_of(mod, fn, inv_load_ptrs[k]);
+                if (target->ptr_bytes != 8u || ta.addrspace != 0u || tb.addrspace != 0u) {
+                    legal = false;
+                    break;
+                }
+                bool dup = false;
+                for (uint32_t im = 0u; im < inv_may_cnt; ++im) {
+                    if (mem_desc_eq(&inv_may_pairs[im].store_desc, &store_descs[si]) &&
+                        op_same_base(inv_may_pairs[im].inv_ptr, inv_load_ptrs[k])) {
+                        if (inv_load_sizes[k] > inv_may_pairs[im].inv_bytes) {
+                            inv_may_pairs[im].inv_bytes = inv_load_sizes[k];
+                        }
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    if (inv_may_cnt >= 16u) {
+                        legal = false;
+                        break;
+                    }
+                    inv_may_pairs[inv_may_cnt].store_desc = store_descs[si];
+                    inv_may_pairs[inv_may_cnt].inv_ptr    = inv_load_ptrs[k];
+                    inv_may_pairs[inv_may_cnt].inv_bytes  = inv_load_sizes[k];
+                    inv_may_cnt++;
+                }
             }
         }
     }
@@ -1448,8 +1483,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
 
         /* Runtime non-overlap guard for may-alias pointer pairs:
          * [a, a+L) and [b, b+L) are disjoint (even across wrap) iff (a-b) >=_u L && (b-a) >=_u L
-         * (plus a == b for single-store exact same-index RMW). */
-        if (may_pair_cnt > 0u) {
+         * (plus a == b for single-store exact same-index RMW).
+         * For loop-invariant scalar loads [b, b+Lb) vs store range [a, a+L), strict disjointness
+         * is (a-b) >=_u Lb && (b-a) >=_u L. */
+        if (may_pair_cnt > 0u || inv_may_cnt > 0u) {
             PirType ptr0_ty = pir_type_scalar(PIR_SCALAR_PTR);
             PirOperand diff64 = pir_op_val(v_diff, iv_ty);
             if (iv_ty.u.scalar == PIR_SCALAR_I32) {
@@ -1487,6 +1524,20 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
                     pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_OR, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(pair_ok, i8_ty), pir_op_val(eq_v, i8_ty), "vg_ao", sline);
                 }
                 c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_oka", sline);
+            }
+            for (uint32_t im = 0u; im < inv_may_cnt; ++im) {
+                PirOperand ea = emit_vec_eff_base(mod, fn, guard_bid, &inv_may_pairs[im].store_desc, elem_bytes, shift_amt, sline);
+                PirValueId pa_v = lv_emit_bin(mod, fn, guard_bid, PIR_OP_PTR_ADD, i64_ty, ptr0_ty, PIR_FLAG_NONE, ea, init_bytes, "vg_isa", sline);
+                PirOperand ai = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, pir_op_val(pa_v, ptr0_ty), "vg_iai", sline), i64_ty);
+                PirOperand ip = lv_materialize_sym_base(mod, fn, guard_bid, inv_may_pairs[im].inv_ptr, ptr0_ty, sline);
+                PirOperand bi_op = pir_op_val(lv_emit_un(mod, fn, guard_bid, PIR_OP_PTRTOINT, i64_ty, i64_ty, ip, "vg_ibi", sline), i64_ty);
+                PirValueId d1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, ai, bi_op, "vg_id1", sline);
+                PirValueId d2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_SUB, i64_ty, i64_ty, PIR_FLAG_NONE, bi_op, ai, "vg_id2", sline);
+                PirOperand inv_len = pir_op_imm_i((uint64_t)inv_may_pairs[im].inv_bytes, false, i64_ty);
+                PirValueId ok1 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d1, i64_ty), inv_len, "vg_ia1", sline);
+                PirValueId ok2 = lv_emit_bin(mod, fn, guard_bid, PIR_OP_CMP_GE_U, i64_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(d2, i64_ty), len_bytes, "vg_ia2", sline);
+                PirValueId pair_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(ok1, i8_ty), pir_op_val(ok2, i8_ty), "vg_iaa", sline);
+                c_ok = lv_emit_bin(mod, fn, guard_bid, PIR_OP_AND, i8_ty, i8_ty, PIR_FLAG_NONE, pir_op_val(c_ok, i8_ty), pir_op_val(pair_ok, i8_ty), "vg_iok", sline);
             }
         }
 
