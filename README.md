@@ -20,6 +20,7 @@
   - `frontends/nim-pir/`: Zero-upstream-edits Nim 2.2 → PIR backend (`nim-pir`) linking directly against unmodified upstream Nim compiler sources.
   - `frontends/v-pir/`: Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking directly against unmodified upstream [`vlang/v`](https://github.com/vlang/v) compiler sources.
   - `frontends/m2-pir/`: MacMETH Modula-2 (PIM4) single-pass compiler refactored from MC68000 to emit PIR v1.0.0 HIR, with a zero-binary `pirboot` 3-stage self-hosting bootstrap.
+  - `frontends/oberon-pir/`: Project Oberon 2013 (Oberon-07) single-pass compiler (`ORS`/`ORB`/`ORG`/`ORP`) refactored from RISC-5 to emit PIR v1.0.0 HIR, with a **pure-PML** (`boot/oberon.pml`, zero Stage-0 compiler) self-hosting bootstrap and 0-byte fixpoint.
   - `frontends/dmd-pir/`: Zero-upstream-edits D2 (DMD v2.114.0) → PIR backend (`dmd-pir`) linking directly against unmodified upstream [`dlang/dmd`](https://github.com/dlang/dmd) frontend sources, with a zero-binary `pirboot` 3-stage self-hosting bootstrap and 0-byte fixpoint.
 
 ## Supported Targets
@@ -91,6 +92,10 @@ make test-blaise
 make m2-pir
 make test-m2
 
+# Bootstrap Project Oberon-07 (pure-PML pirboot bootstrap, zero Stage-0 compiler), build oberon-pir, verify fixpoint, and run tests
+make oberon-pir
+make test-oberon
+
 # Bootstrap DMD v2.114.0 (zero-binary pirboot bootstrap, zero upstream edits), build dmd-pir, verify fixpoint, and run D2 tests
 make dmd-pir
 make test-dmd
@@ -120,6 +125,7 @@ make test-v
 - `frontends/c3-pir/` — Zero-upstream-edits C3 → PIR backend (`c3-pir`) linking against unmodified upstream `c3c`
 - `frontends/v-pir/` — Zero-upstream-edits V 0.5.3 SSA → PIR backend (`v-pir`) linking against unmodified upstream `vlang/v`
 - `frontends/m2-pir/` — MacMETH Modula-2 (PIM4) → PIR compiler (`m2-pir`), stdlib, and C99 runtime
+- `frontends/oberon-pir/` — Project Oberon 2013 (Oberon-07) → PIR compiler (`oberon-pir`), stdlib, and C99 runtime
 - `frontends/dmd-pir/` — Zero-upstream-edits DMD v2.114.0 → PIR compiler bridge (`dmd-pir`), `pirboot` Stage-0 bootstrap (`boot/d.pml`), C99/PIR runtimes, and minimal druntime shim
 - `tests/` — Unit, round-trip, negative verifier, interpreter, lowering, optimization, C ABI conformance, bootstrap, Ada 83, and benchmark suites
 
@@ -130,3 +136,4 @@ This repository is licensed under the **MIT License** (see [`LICENSE`](./LICENSE
 - `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under **The Unlicense** (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
 - `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).
+- `frontends/oberon-pir/`: Refactored from the Project Oberon 2013 compiler (`or.zip`; Copyright (C)2013 Niklaus Wirth, Juerg Gutknecht, Paul Reed; see [`frontends/oberon-pir/LICENSE.ProjectOberon`](./frontends/oberon-pir/LICENSE.ProjectOberon)).

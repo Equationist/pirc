@@ -391,6 +391,12 @@ Type *sema_resolve_type_node(SemaCtx *sc, const Node *tn) {
         }
         return sc->ty_i32;
     }
+    case NODE_QUAL: {
+        const char *qnm = mangle_qual(sc, tn);
+        SymEntry *e = sema_lookup(sc, qnm);
+        if (e && e->kind == SYM_TYPE && e->ty) return e->ty;
+        return sc->ty_i32;
+    }
     case NODE_TY_FUNC: {
         Type *ft = type_new(sc->arena, TY_FUNC);
         Node *ps = (tn->nkids > 0) ? tn->kids[0] : NULL;
@@ -1044,7 +1050,11 @@ Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
         break;
     }
     default:
-        res = sc->ty_i32;
+        if (expr->kind >= NODE_TY_VOID && expr->kind <= NODE_TY_INFER) {
+            res = sema_resolve_type_node(sc, expr);
+        } else {
+            res = sc->ty_i32;
+        }
         break;
     }
 
@@ -1112,6 +1122,21 @@ bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err) {
         }
     }
 
+    /* Pass 1.25: Second pass on constants for forward/cross-module constant references */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (d && d->kind == NODE_CONST_DECL && d->nkids >= 3 && d->kids[0]) {
+            SymEntry *ce = sema_lookup_global(sc, d->kids[0]->tag);
+            if (ce && !ce->has_const_val) {
+                int64_t iv = 0;
+                if (sema_eval_const_int(sc, d->kids[2], &iv)) {
+                    ce->const_ival = iv;
+                    ce->has_const_val = true;
+                }
+            }
+        }
+    }
+
     /* Pass 1.5: Type aliases (multi-pass for out-of-order alias chains) */
     for (int pass = 0; pass < 4; pass++) {
         for (uint32_t i = 0; i < decls->nkids; i++) {
@@ -1123,30 +1148,46 @@ bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err) {
         }
     }
 
-    /* Pass 2: Populate struct/union fields */
-    for (uint32_t i = 0; i < decls->nkids; i++) {
-        Node *d = decls->kids[i];
-        if (!d) continue;
-        if ((d->kind == NODE_TYPE_STRUCT || d->kind == NODE_TYPE_UNION) && d->nkids >= 2 && d->kids[0]) {
-            SymEntry *se = sema_lookup_global(sc, d->kids[0]->tag);
-            if (!se || !se->ty) continue;
-            Type *st = se->ty;
-            Node *fl = d->kids[1];
-            if (fl && fl->kind == NODE_LIST && fl->nkids > 0) {
-                uint32_t nf = 0;
-                for (uint32_t k = 0; k < fl->nkids; k++) {
-                    if (fl->kids[k] && fl->kids[k]->kind == NODE_FIELD_DECL) nf++;
+    /* Pass 2: Populate struct/union fields (multi-pass for struct inheritance `base`) */
+    for (int spass = 0; spass < 4; spass++) {
+        for (uint32_t i = 0; i < decls->nkids; i++) {
+            Node *d = decls->kids[i];
+            if (!d) continue;
+            if ((d->kind == NODE_TYPE_STRUCT || d->kind == NODE_TYPE_UNION) && d->nkids >= 2 && d->kids[0]) {
+                SymEntry *se = sema_lookup_global(sc, d->kids[0]->tag);
+                if (!se || !se->ty) continue;
+                Type *st = se->ty;
+                Type *base_st = NULL;
+                if (d->kind == NODE_TYPE_STRUCT && d->nkids >= 4 && d->kids[3] && d->kids[3]->kind != NODE_NONE) {
+                    Type *bt = sema_resolve_type_node(sc, d->kids[3]);
+                    if (bt && bt->kind == TY_STRUCT) base_st = bt;
                 }
+                uint32_t base_nf = base_st ? base_st->nfields : 0;
+                Node *fl = d->kids[1];
+                uint32_t own_nf = 0;
+                if (fl && fl->kind == NODE_LIST) {
+                    for (uint32_t k = 0; k < fl->nkids; k++) {
+                        if (fl->kids[k] && fl->kids[k]->kind == NODE_FIELD_DECL) own_nf++;
+                    }
+                }
+                uint32_t nf = base_nf + own_nf;
                 st->nfields = nf;
                 st->fields = (TypeField *)boot_arena_alloc(sc->arena, sizeof(TypeField) * (nf ? nf : 1), _Alignof(TypeField));
                 uint32_t idx = 0;
-                for (uint32_t k = 0; k < fl->nkids; k++) {
-                    Node *f = fl->kids[k];
-                    if (f && f->kind == NODE_FIELD_DECL && f->nkids >= 2 && f->kids[0]) {
-                        st->fields[idx].name = f->kids[0]->tag;
-                        st->fields[idx].ty = sema_resolve_type_node(sc, f->kids[1]);
-                        st->fields[idx].index = idx;
-                        idx++;
+                for (uint32_t k = 0; k < base_nf; k++) {
+                    st->fields[idx] = base_st->fields[k];
+                    st->fields[idx].index = idx;
+                    idx++;
+                }
+                if (fl && fl->kind == NODE_LIST) {
+                    for (uint32_t k = 0; k < fl->nkids; k++) {
+                        Node *f = fl->kids[k];
+                        if (f && f->kind == NODE_FIELD_DECL && f->nkids >= 2 && f->kids[0]) {
+                            st->fields[idx].name = f->kids[0]->tag;
+                            st->fields[idx].ty = sema_resolve_type_node(sc, f->kids[1]);
+                            st->fields[idx].index = idx;
+                            idx++;
+                        }
                     }
                 }
             }

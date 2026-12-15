@@ -389,6 +389,90 @@ check_stage0_lang() {
 check_stage0_lang "blaise" "$ROOT/boot/blaise.pml" "$ROOT/boot/stage0/blaise_s0.pas" "$ROOT/tests/pirboot/blaise_s0_smoke.pas" 1
 check_stage0_lang "ada"    "$ROOT/boot/ada.pml"    "$ROOT/boot/stage0/ada_s0.adb"    "$ROOT/tests/pirboot/ada_s0_smoke.adb"    0
 
+# G2. Pure-PML Oberon-07 multi-module smoke test (Namespace, ImportAlias, TypeStruct base,
+#     2D char arrays, Slice params, SETs, Euclidean DIV/MOD, hex X chars)
+cat > "$TMP_DIR/or_helper.Mod" << 'EOF'
+MODULE OrHelper;
+  TYPE
+    Base* = POINTER TO BaseDesc;
+    BaseDesc* = RECORD x*: INTEGER END;
+    Sub* = POINTER TO SubDesc;
+    SubDesc* = RECORD (BaseDesc) y*: INTEGER END;
+    Name* = ARRAY 16 OF CHAR;
+  VAR
+    names*: ARRAY 3 OF Name;
+
+  PROCEDURE Copy*(src: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR);
+    VAR i: INTEGER;
+  BEGIN i := 0;
+    WHILE (i < LEN(src)) & (i < LEN(dst) - 1) & (src[i] # 0X) DO
+      dst[i] := src[i]; INC(i)
+    END;
+    dst[i] := 0X
+  END Copy;
+
+  PROCEDURE Sum*(b: Base): INTEGER;
+    VAR s: Sub;
+  BEGIN s := b(Sub);
+    RETURN s.x + s.y
+  END Sum;
+
+BEGIN
+  Copy("zero", names[0]);
+  Copy("one", names[1]);
+  Copy("two", names[2])
+END OrHelper.
+EOF
+cat > "$TMP_DIR/or_main.Mod" << 'EOF'
+MODULE ORPir;
+  IMPORT ORRT, H := OrHelper;
+  VAR s: H.Sub;
+      st: SET;
+      q, r: INTEGER;
+BEGIN
+  NEW(s); s.x := 17; s.y := 25;
+  st := {1..3, 5};
+  q := -7 DIV 3;
+  r := -7 MOD 3;
+  ORRT.WriteInt(H.Sum(s), 0); ORRT.WriteChar(" ");
+  ORRT.WriteInt(q, 0); ORRT.WriteChar(" ");
+  ORRT.WriteInt(r, 0); ORRT.WriteChar(" ");
+  IF (2 IN st) & ~(4 IN st) THEN ORRT.WriteInt(1, 0) ELSE ORRT.WriteInt(0, 0) END;
+  ORRT.WriteChar(" ");
+  ORRT.WriteStr(H.names[0]); ORRT.WriteChar(",");
+  ORRT.WriteStr(H.names[1]); ORRT.WriteChar(",");
+  ORRT.WriteStr(H.names[2]); ORRT.WriteChar(0AX)
+END ORPir.
+EOF
+cat > "$TMP_DIR/or_pure_pml.expected" << 'EOF'
+42 -3 2 1 zero,one,two
+EOF
+if ! "$PIRBOOT" "$ROOT/boot/oberon.pml" \
+        "$ROOT/frontends/oberon-pir/stdlib/ORRT.Mod" \
+        "$TMP_DIR/or_helper.Mod" "$TMP_DIR/or_main.Mod" \
+        --target="$TARGET" -o "$TMP_DIR/or_pure_pml.pir" 2>"$TMP_DIR/or_pure_pml.err" || \
+   ! "$PIRC" --verify-hir "$TMP_DIR/or_pure_pml.pir" 2>"$TMP_DIR/or_pure_pml_v.err"; then
+    echo "  FAIL [pure_pml_oberon07]: pirboot/verify failed"
+    cat "$TMP_DIR/or_pure_pml.err" "$TMP_DIR/or_pure_pml_v.err"
+    FAIL=$((FAIL + 1))
+else
+    cc -std=c99 -O2 -c "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" -o "$TMP_DIR/or_pir_rt.o"
+    "$PIRC" -O0 -c "$TMP_DIR/or_pure_pml.pir" -o "$TMP_DIR/or_pure_pml_o0.o"
+    cc "$TMP_DIR/or_pure_pml_o0.o" "$TMP_DIR/or_pir_rt.o" -o "$TMP_DIR/or_pure_pml_o0" -lm
+    "$TMP_DIR/or_pure_pml_o0" > "$TMP_DIR/or_pure_pml_o0.out"
+    "$PIRC" -O2 -c "$TMP_DIR/or_pure_pml.pir" -o "$TMP_DIR/or_pure_pml_o2.o"
+    cc "$TMP_DIR/or_pure_pml_o2.o" "$TMP_DIR/or_pir_rt.o" -o "$TMP_DIR/or_pure_pml_o2" -lm
+    "$TMP_DIR/or_pure_pml_o2" > "$TMP_DIR/or_pure_pml_o2.out"
+    if diff -u "$TMP_DIR/or_pure_pml.expected" "$TMP_DIR/or_pure_pml_o0.out" && \
+       diff -u "$TMP_DIR/or_pure_pml.expected" "$TMP_DIR/or_pure_pml_o2.out"; then
+        echo "  PASS [pure_pml_oberon07]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [pure_pml_oberon07]: output mismatch"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
 # H. Audit regressions:
 #    H1: Exceptions across function calls must run active defer blocks in LIFO order
 #        (both defers inside `try` and defers in intermediate callees).

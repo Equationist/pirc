@@ -623,6 +623,478 @@ bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err) {
 }
 
 /* ========================================================================= */
+/* Phase 1.5: Declarative Namespace / Module Mangling Pass                   */
+/* ========================================================================= */
+
+typedef struct NsAlias {
+    const char *alias;
+    const char *target;
+} NsAlias;
+
+typedef struct NsRename {
+    const char *orig;
+    const char *mangled;
+} NsRename;
+
+typedef struct NsCtx {
+    PmlSpec *spec;
+    const char *ns_name;
+    const char *cur_prefix;
+    const char **top_names;
+    uint32_t n_top;
+    uint32_t cap_top;
+    NsAlias *aliases;
+    uint32_t n_aliases;
+    const char *locals[512];
+    uint32_t n_locals;
+    NsRename nested[256];
+    uint32_t n_nested;
+    uint32_t nested_counter;
+} NsCtx;
+
+static const char *ns_mangle(PmlSpec *spec, const char *prefix, const char *name) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s__%s", prefix, name);
+    return intern_s(&spec->intern, buf);
+}
+
+static void ns_add_top(NsCtx *ctx, const char *name) {
+    if (!name || !name[0]) return;
+    if (ctx->n_top >= ctx->cap_top) {
+        ctx->cap_top = ctx->cap_top ? ctx->cap_top * 2 : 64;
+        ctx->top_names = (const char **)realloc(ctx->top_names, sizeof(const char *) * ctx->cap_top);
+        if (!ctx->top_names) abort();
+    }
+    ctx->top_names[ctx->n_top++] = name;
+}
+
+static bool ns_has_top(const NsCtx *ctx, const char *name) {
+    for (uint32_t i = 0; i < ctx->n_top; i++) {
+        if (ctx->top_names[i] == name || strcmp(ctx->top_names[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static bool ns_has_local(const NsCtx *ctx, const char *name) {
+    for (uint32_t i = 0; i < ctx->n_locals; i++) {
+        if (ctx->locals[i] == name || strcmp(ctx->locals[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static const char *ns_lookup_nested(const NsCtx *ctx, const char *name) {
+    for (int32_t i = (int32_t)ctx->n_nested - 1; i >= 0; i--) {
+        if (ctx->nested[i].orig == name || strcmp(ctx->nested[i].orig, name) == 0) {
+            return ctx->nested[i].mangled;
+        }
+    }
+    return NULL;
+}
+
+static const char *ns_lookup_alias(const NsCtx *ctx, const char *alias) {
+    for (uint32_t i = 0; i < ctx->n_aliases; i++) {
+        if (ctx->aliases[i].alias == alias || strcmp(ctx->aliases[i].alias, alias) == 0) {
+            return ctx->aliases[i].target;
+        }
+    }
+    return NULL;
+}
+
+static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level);
+
+static void ns_prescan_block_nested(NsCtx *ctx, Node *blk) {
+    if (!blk || (blk->kind != NODE_BLOCK && blk->kind != NODE_BLOCK_EXPR)) return;
+    Node *stmts = (blk->nkids > 0) ? blk->kids[0] : NULL;
+    if (!stmts || stmts->kind != NODE_LIST) return;
+    for (uint32_t i = 0; i < stmts->nkids; i++) {
+        Node *st = stmts->kids[i];
+        if (!st || st->nkids < 1 || !st->kids[0] || !st->kids[0]->tag) continue;
+        if (st->kind == NODE_FUNC || st->kind == NODE_TYPE_STRUCT ||
+            st->kind == NODE_TYPE_UNION || st->kind == NODE_TYPE_ENUM ||
+            st->kind == NODE_TYPE_ALIAS || st->kind == NODE_CONST_DECL) {
+            const char *orig = st->kids[0]->tag;
+            char pbuf[256];
+            snprintf(pbuf, sizeof(pbuf), "%s__n%u", ctx->cur_prefix, ctx->nested_counter++);
+            const char *mangled = ns_mangle(ctx->spec, pbuf, orig);
+            if (ctx->n_nested < 256) {
+                ctx->nested[ctx->n_nested].orig = orig;
+                ctx->nested[ctx->n_nested].mangled = mangled;
+                ctx->n_nested++;
+            }
+        }
+    }
+}
+
+static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
+    if (!n) return NULL;
+    BootArena *a = &ctx->spec->arena;
+
+    switch (n->kind) {
+    case NODE_FUNC: {
+        uint32_t saved_locals = ctx->n_locals;
+        uint32_t saved_nested = ctx->n_nested;
+        const char *saved_prefix = ctx->cur_prefix;
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_STR && n->kids[0]->tag) {
+            const char *orig = n->kids[0]->tag;
+            if (top_level) {
+                if (strcmp(orig, "main") != 0) {
+                    const char *m = ns_mangle(ctx->spec, ctx->ns_name, orig);
+                    n->kids[0] = node_str(a, m);
+                    ctx->cur_prefix = m;
+                }
+            } else {
+                const char *m = ns_lookup_nested(ctx, orig);
+                if (m) {
+                    n->kids[0] = node_str(a, m);
+                    ctx->cur_prefix = m;
+                }
+            }
+        }
+        /* Rewrite parameter types & push parameter names */
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->kind == NODE_LIST) {
+            Node *ps = n->kids[1];
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
+                    pr->kids[1] = ns_rewrite_node(ctx, pr->kids[1], false);
+                    if (pr->kids[0] && pr->kids[0]->tag && ctx->n_locals < 512) {
+                        ctx->locals[ctx->n_locals++] = pr->kids[0]->tag;
+                    }
+                }
+            }
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
+        }
+        if (n->nkids > 3 && n->kids[3]) {
+            ns_prescan_block_nested(ctx, n->kids[3]);
+            n->kids[3] = ns_rewrite_node(ctx, n->kids[3], false);
+        }
+        ctx->n_locals = saved_locals;
+        ctx->n_nested = saved_nested;
+        ctx->cur_prefix = saved_prefix;
+        return n;
+    }
+
+    case NODE_EXTERN: {
+        if (top_level && n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_STR && n->kids[0]->tag) {
+            n->kids[0] = node_str(a, ns_mangle(ctx->spec, ctx->ns_name, n->kids[0]->tag));
+        }
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
+        if (n->nkids > 3 && n->kids[3]) n->kids[3] = ns_rewrite_node(ctx, n->kids[3], false);
+        return n;
+    }
+
+    case NODE_GLOBAL:
+    case NODE_CONST_DECL:
+    case NODE_TYPE_ALIAS:
+    case NODE_TYPE_STRUCT:
+    case NODE_TYPE_UNION:
+    case NODE_TYPE_ENUM: {
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_STR && n->kids[0]->tag) {
+            const char *orig = n->kids[0]->tag;
+            if (top_level) {
+                n->kids[0] = node_str(a, ns_mangle(ctx->spec, ctx->ns_name, orig));
+            } else {
+                const char *m = ns_lookup_nested(ctx, orig);
+                if (m) n->kids[0] = node_str(a, m);
+            }
+        }
+        for (uint32_t i = 1; i < n->nkids; i++) {
+            if (n->kids[i]) n->kids[i] = ns_rewrite_node(ctx, n->kids[i], false);
+        }
+        return n;
+    }
+
+    case NODE_FIELD_DECL: {
+        /* Preserve field name [0]; rewrite field type [1] */
+        if (n->nkids > 1 && n->kids[1]) {
+            n->kids[1] = ns_rewrite_node(ctx, n->kids[1], false);
+        }
+        return n;
+    }
+
+    case NODE_BLOCK:
+    case NODE_BLOCK_EXPR: {
+        uint32_t saved_locals = ctx->n_locals;
+        uint32_t saved_nested = ctx->n_nested;
+        for (uint32_t i = 0; i < n->nkids; i++) {
+            if (n->kids[i]) n->kids[i] = ns_rewrite_node(ctx, n->kids[i], false);
+        }
+        ctx->n_locals = saved_locals;
+        ctx->n_nested = saved_nested;
+        return n;
+    }
+
+    case NODE_LET: {
+        if (n->nkids > 1 && n->kids[1]) n->kids[1] = ns_rewrite_node(ctx, n->kids[1], false);
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag && ctx->n_locals < 512) {
+            ctx->locals[ctx->n_locals++] = n->kids[0]->tag;
+        }
+        return n;
+    }
+
+    case NODE_IDENT: {
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+            const char *nm = n->kids[0]->tag;
+            const char *nested_m = ns_lookup_nested(ctx, nm);
+            if (nested_m) {
+                n->kids[0] = node_str(a, nested_m);
+            } else if (!ns_has_local(ctx, nm) && ns_has_top(ctx, nm)) {
+                n->kids[0] = node_str(a, ns_mangle(ctx->spec, ctx->ns_name, nm));
+            }
+        }
+        return n;
+    }
+
+    case NODE_TY_NAMED: {
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+            const char *nm = n->kids[0]->tag;
+            const char *nested_m = ns_lookup_nested(ctx, nm);
+            if (nested_m) {
+                n->kids[0] = node_str(a, nested_m);
+            } else if (ns_has_top(ctx, nm)) {
+                n->kids[0] = node_str(a, ns_mangle(ctx->spec, ctx->ns_name, nm));
+            }
+        }
+        return n;
+    }
+
+    case NODE_FIELD: {
+        if (n->nkids >= 2 && n->kids[0] && n->kids[0]->kind == NODE_IDENT &&
+            n->kids[0]->nkids > 0 && n->kids[0]->kids[0] && n->kids[0]->kids[0]->tag &&
+            n->kids[1] && n->kids[1]->tag) {
+            const char *base_nm = n->kids[0]->kids[0]->tag;
+            if (!ns_has_local(ctx, base_nm) && !ns_lookup_nested(ctx, base_nm)) {
+                const char *target = ns_lookup_alias(ctx, base_nm);
+                if (target && strcmp(target, "SYSTEM") != 0) {
+                    Node *id = node_new(a, NODE_IDENT, 1);
+                    id->line = n->line;
+                    id->col = n->col;
+                    id->kids[0] = node_str(a, ns_mangle(ctx->spec, target, n->kids[1]->tag));
+                    return id;
+                }
+            }
+        }
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = ns_rewrite_node(ctx, n->kids[0], false);
+        }
+        return n;
+    }
+
+    case NODE_QUAL: {
+        if (n->nkids >= 2 && n->kids[0] && n->kids[0]->tag && n->kids[1] && n->kids[1]->tag) {
+            const char *target = ns_lookup_alias(ctx, n->kids[0]->tag);
+            if (target) {
+                n->kids[0] = node_str(a, target);
+            }
+        }
+        return n;
+    }
+
+    case NODE_TY_FUNC: {
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_LIST) {
+            Node *ps = n->kids[0];
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
+                    pr->kids[1] = ns_rewrite_node(ctx, pr->kids[1], false);
+                } else {
+                    ps->kids[i] = ns_rewrite_node(ctx, pr, false);
+                }
+            }
+        }
+        if (n->nkids > 1 && n->kids[1]) {
+            n->kids[1] = ns_rewrite_node(ctx, n->kids[1], false);
+        }
+        return n;
+    }
+
+    case NODE_NONE:
+    case NODE_LIST:
+    case NODE_SUGAR:
+    case NODE_STR:
+    case NODE_INT:
+    case NODE_FLOAT:
+    case NODE_BOOL:
+    case NODE_TAG:
+    case NODE_MODULE:
+    case NODE_NAMESPACE:
+    case NODE_IMPORT_ALIAS:
+    case NODE_PARAM:
+    case NODE_ENUM_ITEM:
+    case NODE_ASM:
+    case NODE_IF:
+    case NODE_WHILE:
+    case NODE_LABELED:
+    case NODE_SWITCH:
+    case NODE_CASE_ARM:
+    case NODE_CASE_VAL:
+    case NODE_CASE_RANGE:
+    case NODE_ASSIGN:
+    case NODE_EXPR_STMT:
+    case NODE_RETURN:
+    case NODE_BREAK:
+    case NODE_CONTINUE:
+    case NODE_DEFER:
+    case NODE_TRY:
+    case NODE_THROW:
+    case NODE_TRAP:
+    case NODE_ASSERT:
+    case NODE_VOLATILE_STORE:
+    case NODE_NOP:
+    case NODE_BINOP:
+    case NODE_UNOP:
+    case NODE_TERNARY:
+    case NODE_LAMBDA:
+    case NODE_CALL:
+    case NODE_INTRINSIC:
+    case NODE_TUPLE_GET:
+    case NODE_INDEX:
+    case NODE_SLICE_EXPR:
+    case NODE_DEREF:
+    case NODE_ADDR_OF:
+    case NODE_VOLATILE_LOAD:
+    case NODE_CAST:
+    case NODE_BITCAST:
+    case NODE_SIZEOF:
+    case NODE_ALIGNOF:
+    case NODE_LIT_INT:
+    case NODE_LIT_FLOAT:
+    case NODE_LIT_STR:
+    case NODE_LIT_CHAR:
+    case NODE_LIT_BOOL:
+    case NODE_LIT_NULL:
+    case NODE_ARRAY_LIT:
+    case NODE_STRUCT_LIT:
+    case NODE_FIELD_INIT:
+    case NODE_TUPLE_LIT:
+    case NODE_SLICE_LIT:
+    case NODE_TY_VOID:
+    case NODE_TY_BOOL:
+    case NODE_TY_INT:
+    case NODE_TY_IPTR:
+    case NODE_TY_FLOAT:
+    case NODE_TY_PTR:
+    case NODE_TY_ARRAY:
+    case NODE_TY_ARRAY_RANGE:
+    case NODE_TY_SLICE:
+    case NODE_TY_STRING:
+    case NODE_TY_TUPLE:
+    case NODE_TY_STRUCT_ANON:
+    case NODE_TY_UNION_ANON:
+    case NODE_TY_TYPEOF:
+    case NODE_TY_INFER:
+    case NODE_KIND_COUNT:
+        for (uint32_t i = 0; i < n->nkids; i++) {
+            if (n->kids[i]) n->kids[i] = ns_rewrite_node(ctx, n->kids[i], false);
+        }
+        return n;
+    }
+    return n;
+}
+
+static Node *resolve_single_namespace(PmlSpec *spec, Node *ns) {
+    if (!ns || ns->kind != NODE_NAMESPACE || ns->nkids < 3) return ns;
+    const char *ns_name = (ns->kids[0] && ns->kids[0]->tag) ? ns->kids[0]->tag : "";
+    Node *imps = ns->kids[1];
+    Node *decls = ns->kids[2];
+    if (!decls || decls->kind != NODE_LIST) {
+        return node_new(&spec->arena, NODE_LIST, 0);
+    }
+
+    NsCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.spec = spec;
+    ctx.ns_name = ns_name;
+    ctx.cur_prefix = ns_name;
+
+    /* Collect import aliases */
+    if (imps && imps->kind == NODE_LIST && imps->nkids > 0) {
+        ctx.aliases = (NsAlias *)malloc(sizeof(NsAlias) * imps->nkids);
+        if (!ctx.aliases) abort();
+        for (uint32_t i = 0; i < imps->nkids; i++) {
+            Node *im = imps->kids[i];
+            if (im && im->kind == NODE_IMPORT_ALIAS && im->nkids >= 2 &&
+                im->kids[0] && im->kids[0]->tag && im->kids[1] && im->kids[1]->tag) {
+                ctx.aliases[ctx.n_aliases].alias = im->kids[0]->tag;
+                ctx.aliases[ctx.n_aliases].target = im->kids[1]->tag;
+                ctx.n_aliases++;
+            }
+        }
+    }
+
+    /* Collect all top-level declared names in this namespace */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        Node *d = decls->kids[i];
+        if (!d || d->nkids < 1 || !d->kids[0] || !d->kids[0]->tag) continue;
+        if (d->kind == NODE_FUNC || d->kind == NODE_EXTERN || d->kind == NODE_GLOBAL ||
+            d->kind == NODE_CONST_DECL || d->kind == NODE_TYPE_STRUCT ||
+            d->kind == NODE_TYPE_UNION || d->kind == NODE_TYPE_ALIAS ||
+            d->kind == NODE_TYPE_ENUM) {
+            if (d->kind == NODE_FUNC && strcmp(d->kids[0]->tag, "main") == 0) continue;
+            ns_add_top(&ctx, d->kids[0]->tag);
+        }
+    }
+
+    /* Rewrite each declaration in namespace */
+    for (uint32_t i = 0; i < decls->nkids; i++) {
+        if (decls->kids[i]) {
+            decls->kids[i] = ns_rewrite_node(&ctx, decls->kids[i], true);
+        }
+    }
+
+    free(ctx.top_names);
+    free(ctx.aliases);
+    return decls;
+}
+
+bool boot_resolve_namespaces(PmlSpec *spec, Node **root, FILE *err) {
+    (void)err;
+    if (!root || !*root) return true;
+    Node *r = *root;
+    if (r->kind == NODE_NAMESPACE) {
+        Node *decls = resolve_single_namespace(spec, r);
+        Node *mod = node_new(&spec->arena, NODE_MODULE, 1);
+        mod->line = r->line;
+        mod->col = r->col;
+        mod->kids[0] = decls;
+        *root = mod;
+        return true;
+    }
+    if (r->kind == NODE_MODULE && r->nkids > 0 && r->kids[0] && r->kids[0]->kind == NODE_LIST) {
+        Node *dl = r->kids[0];
+        bool has_ns = false;
+        for (uint32_t i = 0; i < dl->nkids; i++) {
+            if (dl->kids[i] && dl->kids[i]->kind == NODE_NAMESPACE) {
+                has_ns = true;
+                break;
+            }
+        }
+        if (!has_ns) return true;
+        NodeVec flat;
+        memset(&flat, 0, sizeof(flat));
+        for (uint32_t i = 0; i < dl->nkids; i++) {
+            Node *d = dl->kids[i];
+            if (d && d->kind == NODE_NAMESPACE) {
+                Node *resolved = resolve_single_namespace(spec, d);
+                splice_into(&flat, resolved);
+            } else {
+                splice_into(&flat, d);
+            }
+        }
+        Node *nl = node_new(&spec->arena, NODE_LIST, flat.count);
+        nl->line = dl->line;
+        nl->col = dl->col;
+        if (flat.count > 0) memcpy(nl->kids, flat.data, sizeof(Node *) * flat.count);
+        free(flat.data);
+        r->kids[0] = nl;
+    }
+    return true;
+}
+
+/* ========================================================================= */
 /* Phase 2: Type-Aware Rewriter (with SemaCtx scope tracking)                */
 /* ========================================================================= */
 

@@ -213,10 +213,12 @@ static const NodeSchema NODE_SCHEMAS[] = {
     { NODE_TAG,            "Tag",        0, {NULL} },
 
     { NODE_MODULE,         "Module",     1, {"decls"} },
+    { NODE_NAMESPACE,      "Namespace",  3, {"name", "imports", "decls"} },
+    { NODE_IMPORT_ALIAS,   "ImportAlias",2, {"alias", "target"} },
     { NODE_FUNC,           "Func",       6, {"name", "params", "ret", "body", "cc", "linkage"} },
     { NODE_EXTERN,         "Extern",     6, {"name", "link", "params", "ret", "cc", "varargs"} },
     { NODE_PARAM,          "Param",      3, {"name", "ty", "mode"} },
-    { NODE_TYPE_STRUCT,    "TypeStruct", 3, {"name", "fields", "packed"} },
+    { NODE_TYPE_STRUCT,    "TypeStruct", 4, {"name", "fields", "packed", "base"} },
     { NODE_TYPE_UNION,     "TypeUnion",  2, {"name", "fields"} },
     { NODE_TYPE_ALIAS,     "TypeAlias",  2, {"name", "ty"} },
     { NODE_TYPE_ENUM,      "TypeEnum",   2, {"name", "items"} },

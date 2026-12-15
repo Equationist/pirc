@@ -179,10 +179,12 @@ typedef enum NodeKind {
 
     /* Top-level declarations */
     NODE_MODULE,        /* [0]=decls(list) */
+    NODE_NAMESPACE,     /* [0]=name(str), [1]=imports(list), [2]=decls(list) */
+    NODE_IMPORT_ALIAS,  /* [0]=alias(str), [1]=target(str) */
     NODE_FUNC,          /* [0]=name, [1]=params, [2]=ret, [3]=body, [4]=cc, [5]=linkage */
     NODE_EXTERN,        /* [0]=name, [1]=link, [2]=params, [3]=ret, [4]=cc, [5]=varargs */
     NODE_PARAM,         /* [0]=name, [1]=ty, [2]=mode */
-    NODE_TYPE_STRUCT,   /* [0]=name, [1]=fields, [2]=packed */
+    NODE_TYPE_STRUCT,   /* [0]=name, [1]=fields, [2]=packed, [3]=base(optional) */
     NODE_TYPE_UNION,    /* [0]=name, [1]=fields */
     NODE_TYPE_ALIAS,    /* [0]=name, [1]=ty */
     NODE_TYPE_ENUM,     /* [0]=name, [1]=items */
@@ -707,6 +709,7 @@ Node *eval_tmpl(PmlSpec *spec, const Tmpl *t,
                 uint32_t line, uint32_t col);
 
 bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err);
+bool boot_resolve_namespaces(PmlSpec *spec, Node **root, FILE *err);
 bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err);
 bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err);
 bool boot_verify_no_sugar(const Node *root, FILE *err);

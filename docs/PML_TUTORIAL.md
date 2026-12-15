@@ -887,6 +887,7 @@ grade=2 ch1=80 ch8=83
   * [`boot/blaise.pml`](../boot/blaise.pml) — Blaise (Object Pascal) self-hosting bootstrapper
   * [`boot/ada.pml`](../boot/ada.pml) — Ada 83 bootstrapper (contextual `pragma Import`, `A(I)` call-vs-index disambiguation)
   * [`boot/m2.pml`](../boot/m2.pml) — Modula-2 (MacMETH PIM4) bootstrapper
+  * [`boot/oberon.pml`](../boot/oberon.pml) — Oberon-07 (Project Oberon 2013) pure-PML direct compiler bootstrapper (zero Stage-0 compiler)
 * **Feature-Showcase Specs in `tests/pirboot/`:**
   * [`tests/pirboot/indent_lang.pml`](../tests/pirboot/indent_lang.pml) — Indentation-sensitive Python-style syntax (`layout = Indented`) + `Defer`
   * [`tests/pirboot/pml_power.pml`](../tests/pirboot/pml_power.pml) — Modular `include`, multi-file sources, `string_repr = Slice`, `Try`/`Throw`, `FuncTy`/`call_indirect`, `BlockExpr`/`TypeOf`, `BitCast`, `Intrinsic`, and `is_type`

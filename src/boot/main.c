@@ -163,8 +163,9 @@ int main(int argc, char **argv) {
             return 0;
         }
 
-        /* Phase 1: Pure structural rewrites (fixed point) */
-        if (!boot_rewrite_structural(&spec, &ast, stderr)) {
+        /* Phase 1: Pure structural rewrites (fixed point) + namespace resolution */
+        if (!boot_rewrite_structural(&spec, &ast, stderr) ||
+            !boot_resolve_namespaces(&spec, &ast, stderr)) {
             pml_spec_destroy(&spec);
             return 1;
         }
@@ -211,7 +212,8 @@ int main(int argc, char **argv) {
                 node_dump(unit, stdout, 0);
                 continue;
             }
-            if (!boot_rewrite_structural(&spec, &unit, stderr)) {
+            if (!boot_rewrite_structural(&spec, &unit, stderr) ||
+                !boot_resolve_namespaces(&spec, &unit, stderr)) {
                 free(all_decls);
                 pml_spec_destroy(&spec);
                 return 1;
