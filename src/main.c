@@ -155,7 +155,7 @@ static void print_usage(void) {
             "  --use-external-as   Force external assembler for -c instead of direct emitter\n"
             "  -o <file>           Output file path for -S / --emit-asm / -c\n"
             "  --target=<triple>   Override target triple (also: --target <triple>)\n"
-            "  --caps=<profile>    Override backend caps (comma-separated: default|scalar|avx2|avx512|fma|bmi2|x86-64-v3|x86-64-v4|rvv|rvv256|rvv512|msa|vsx|vx|lsx|minimal)\n"
+            "  --caps=<profile>    Override backend caps (comma-separated: default|scalar|avx2|avx512|fma|bmi2|x86-64-v3|x86-64-v4|rvv|rvv256|rvv512|msa|vsx|vx|lsx|notraparith|minimal)\n"
             "  --unwind=<model>    Select exception unwind model (shadow_stack|table)\n"
             "  -O0 | -O1 | -O2 | -O3  Set LIR optimization level (default: -O0)\n");
 }
@@ -583,6 +583,9 @@ int main(int argc, char **argv) {
         mod.target_triple = pir_arena_strdup(&mod.arena, target_override);
     }
     const char *triple = mod.target_triple;
+    if (triple && strcmp(triple, "generic") == 0) {
+        triple = NULL;
+    }
     if (!triple && (do_emit_lir || do_interp || do_emit_asm || do_emit_obj ||
                     do_dump_layout || want_lir)) {
         triple = host_default_triple();
@@ -597,6 +600,11 @@ int main(int argc, char **argv) {
             if (strcmp(unwind_model, "shadow_stack") == 0) {
                 tspec.caps.unwind_model = PIR_UNWIND_SHADOW_STACK;
             } else if (strcmp(unwind_model, "table") == 0) {
+                if (do_interp) {
+                    fprintf(stderr, "pirc: '--interp' does not support '--unwind=table' (use '--unwind=shadow_stack')\n");
+                    rc = 1;
+                    goto cleanup;
+                }
                 if (tspec.arch != PIR_ARCH_ARM64 && tspec.arch != PIR_ARCH_X86_64) {
                     fprintf(stderr, "pirc: '--unwind=table' is supported on aarch64 and x86_64 targets\n");
                     rc = 1;
@@ -646,7 +654,9 @@ int main(int argc, char **argv) {
 
     if (do_emit_lir || do_interp || do_emit_asm || do_emit_obj) {
         if (!target_ptr) { rc = 1; goto cleanup; }
-        if (!mod.target_triple) mod.target_triple = pir_arena_strdup(&mod.arena, triple);
+        if (!mod.target_triple || strcmp(mod.target_triple, "generic") == 0) {
+            mod.target_triple = pir_arena_strdup(&mod.arena, triple);
+        }
         if (!pir_lower_module_ex(&mod, target_ptr, opt_level, &diag)) {
             rc = 1;
             goto cleanup;

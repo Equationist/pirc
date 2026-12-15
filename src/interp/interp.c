@@ -2306,6 +2306,12 @@ tail_enter:
                     for (uint32_t k = 0u; k < nargs; ++k) {
                         cargs[k] = eval_operand(it, &fr, &inst->operands[1u + k]);
                     }
+                    if (it->mod->funcs.data[cid].naked_asm != NULL) {
+                        free(cargs);
+                        pir_interp_fail(it, PIR_INTERP_ERR, "cannot interpret naked assembly function '@%s'",
+                                        it->mod->funcs.data[cid].name);
+                        break;
+                    }
                     if (!it->mod->funcs.data[cid].is_defined) {
                         exec_call_target(it, cid, inst->sig_id, cargs, NULL, nargs, out_rets, out_ret_cap);
                         free(cargs);
@@ -2781,7 +2787,10 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
                                 mfn->param_count == 1u &&
                                 mfn->params[0].type.kind == PIR_TYPE_SCALAR &&
                                 mfn->params[0].type.u.scalar == PIR_SCALAR_PTR);
-        if (main_hidden_ret) {
+        if (mfn->naked_asm != NULL) {
+            pir_interp_fail(&it, PIR_INTERP_ERR, "cannot interpret naked assembly function '@%s'",
+                            mfn->name);
+        } else if (main_hidden_ret) {
             uint64_t rbuf_sz = 16u;
             if (mfn->cabi_ret.agg_size > rbuf_sz) rbuf_sz = mfn->cabi_ret.agg_size;
             uint32_t rbuf_al = (target && target->ptr_bytes == 2u) ? 2u : 16u;

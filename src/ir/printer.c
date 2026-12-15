@@ -989,7 +989,6 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputs(", ", out);
             print_operand(mod, fn, &inst->operands[2], out);
             fprintf(out, " [%s, %s]", order_name(inst->order), order_name(inst->fail_order));
-            print_flags(inst->flags, out);
             break;
         case PIR_OP_FENCE:
             fprintf(out, " [%s]", order_name(inst->order));

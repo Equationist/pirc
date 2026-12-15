@@ -703,6 +703,7 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                           bool allow_call_attrs, PirOperand *out) {
     memset(out, 0, sizeof(*out));
     out->type = pir_type_scalar(PIR_SCALAR_VOID);
+    bool is_null_lit = false;
 
     if (p->cur.kind == TOK_LOCAL) {
         out->kind  = PIR_OPER_VAL;
@@ -735,9 +736,9 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
         advance_tok(p);
         if (!parse_sym_offset(p, &out->u.sym.offset)) return false;
     } else if (is_ident(p, "null")) {
-        out->kind              = PIR_OPER_IMM_INT;
-        out->type              = pir_type_scalar(PIR_SCALAR_PTR);
-        out->has_explicit_type = allow_type_tag;
+        out->kind   = PIR_OPER_IMM_INT;
+        out->type   = pir_type_scalar(PIR_SCALAR_PTR);
+        is_null_lit = true;
         advance_tok(p);
     } else if (is_ident(p, "f16") || is_ident(p, "f32") || is_ident(p, "f64")) {
         PirScalarType sc = (p->cur.text[1] == '1') ? PIR_SCALAR_F16
@@ -828,6 +829,12 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             return false;
         } else {
             if (!parse_type(p, &out->type)) return false;
+            if (is_null_lit &&
+                !(out->type.kind == PIR_TYPE_SCALAR && out->type.u.scalar == PIR_SCALAR_PTR)) {
+                pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                               "'null' explicit type annotation must be ptr or ptr(N)");
+                return false;
+            }
             if (out->kind == PIR_OPER_IMM_FLOAT) {
                 float f32v = 0.0f;
                 if (out->u.imm_float.has_f32_bits) {
@@ -841,6 +848,8 @@ static bool parse_operand(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
             pir_diag_error(p->diag, p->cur.line, p->cur.col, "duplicate explicit type annotation");
             return false;
         }
+    } else if (is_null_lit && allow_type_tag) {
+        out->has_explicit_type = true;
     }
     if (allow_call_attrs) {
         while (p->cur.kind == TOK_IDENT) {
@@ -1314,7 +1323,8 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
     if (op == PIR_OP_ATOMIC_RMW) {
         if (p->cur.kind != TOK_DOT_IDENT || !p->cur.attached ||
             !parse_rmw_op(p->cur.text, &inst.rmw_op)) {
-            pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected atomic_rmw sub-op (.add/.sub/.and/.or/.xor/.xchg)");
+            pir_diag_error(p->diag, p->cur.line, p->cur.col,
+                           "expected atomic_rmw sub-op (.add/.sub/.and/.or/.xor/.xchg/.nand/.min_s/.min_u/.max_s/.max_u)");
             PIR_VEC_FREE(&res_names);
             return false;
         }
@@ -2058,7 +2068,8 @@ static bool parse_instruction(Parser *p, PirFuncId func_idx, PirBlockId blk_idx,
                                inst.op == PIR_OP_ICVT_U || inst.op == PIR_OP_SITOFP ||
                                inst.op == PIR_OP_UITOFP || inst.op == PIR_OP_FPTOSI ||
                                inst.op == PIR_OP_FPTOUI || inst.op == PIR_OP_FPEXT ||
-                               inst.op == PIR_OP_FPTRUNC || inst.op == PIR_OP_INTTOPTR ||
+                               inst.op == PIR_OP_FPTRUNC || inst.op == PIR_OP_PTRTOINT ||
+                               inst.op == PIR_OP_INTTOPTR || inst.op == PIR_OP_ADDRSPACECAST ||
                                inst.op == PIR_OP_BITCAST);
             if (p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_LBRACKET &&
                 p->cur.kind != TOK_EOF) {
@@ -3364,19 +3375,39 @@ static void resolve_branch_arg_literals(PirFunction *fn, PirBranchTarget *bt) {
     }
 }
 
-static void resolve_sym_ops(PirOperand *ops, uint32_t count,
+static void resolve_sym_ops(const PirModule *mod, PirOperand *ops, uint32_t count,
                             const PirSymMap *glob_map, const PirSymMap *func_map) {
     for (uint32_t k = 0u; k < count; ++k) {
-        if (ops[k].kind != PIR_OPER_SYM || ops[k].u.sym.id != PIR_INVALID_ID || !ops[k].u.sym.name) {
+        if (ops[k].kind != PIR_OPER_SYM || !ops[k].u.sym.name) {
             continue;
         }
-        uint32_t id = 0u;
-        if (pir_symmap_get(glob_map, ops[k].u.sym.name, &id)) {
-            ops[k].u.sym.is_func = false;
-            ops[k].u.sym.id      = id;
-        } else if (pir_symmap_get(func_map, ops[k].u.sym.name, &id)) {
-            ops[k].u.sym.is_func = true;
-            ops[k].u.sym.id      = id;
+        if (ops[k].u.sym.id == PIR_INVALID_ID) {
+            uint32_t id = 0u;
+            if (pir_symmap_get(glob_map, ops[k].u.sym.name, &id)) {
+                ops[k].u.sym.is_func = false;
+                ops[k].u.sym.id      = id;
+            } else if (pir_symmap_get(func_map, ops[k].u.sym.name, &id)) {
+                ops[k].u.sym.is_func = true;
+                ops[k].u.sym.id      = id;
+            }
+        }
+        if (!ops[k].has_explicit_type) {
+            if (!ops[k].u.sym.is_func && ops[k].u.sym.id < mod->globals.len) {
+                uint16_t as = mod->globals.data[ops[k].u.sym.id].addrspace;
+                if (as != 0u) ops[k].type = pir_type_ptr_as(as);
+            } else if (ops[k].u.sym.id == PIR_INVALID_ID) {
+                for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
+                    if (strcmp(mod->aliases.data[ai].name, ops[k].u.sym.name) == 0) {
+                        uint32_t gid = 0u;
+                        if (pir_symmap_get(glob_map, mod->aliases.data[ai].target, &gid) &&
+                            gid < mod->globals.len) {
+                            uint16_t as = mod->globals.data[gid].addrspace;
+                            if (as != 0u) ops[k].type = pir_type_ptr_as(as);
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -3688,39 +3719,37 @@ static bool resolve_module(Parser *p) {
             }
 
             /* Resolve all remaining global/func symbol operand IDs for O(1) downstream lookups. */
-            resolve_sym_ops(inst->operands, inst->operand_count, &glob_map, &func_map);
+            resolve_sym_ops(mod, inst->operands, inst->operand_count, &glob_map, &func_map);
 
             /* Propagate global addrspace to addr @g results. */
             if (inst->op == PIR_OP_ADDR && inst->operand_count == 1u &&
-                inst->operands[0].kind == PIR_OPER_SYM && !inst->operands[0].u.sym.is_func &&
-                inst->operands[0].u.sym.id < mod->globals.len) {
-                uint16_t as = mod->globals.data[inst->operands[0].u.sym.id].addrspace;
-                if (as != 0u) {
-                    PirType pty = pir_type_ptr_as(as);
-                    inst->ty = pty;
-                    inst->operands[0].type = pty;
-                    if (inst->results[0] != PIR_INVALID_ID) {
-                        fn->values.data[inst->results[0]].type = pty;
-                    }
+                inst->operands[0].kind == PIR_OPER_SYM &&
+                inst->operands[0].type.kind == PIR_TYPE_SCALAR &&
+                inst->operands[0].type.u.scalar == PIR_SCALAR_PTR &&
+                inst->operands[0].type.addrspace != 0u) {
+                PirType pty = inst->operands[0].type;
+                inst->ty = pty;
+                if (inst->results[0] != PIR_INVALID_ID) {
+                    fn->values.data[inst->results[0]].type = pty;
                 }
             }
 
             /* Resolve branch target literal types & symbol operand IDs. */
             if (inst->op == PIR_OP_JMP) {
                 resolve_branch_arg_literals(fn, &inst->targets[0]);
-                resolve_sym_ops(inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
+                resolve_sym_ops(mod, inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
             } else if (inst->op == PIR_OP_BR || inst->op == PIR_OP_INVOKE ||
                        inst->op == PIR_OP_INVOKE_INDIRECT) {
                 resolve_branch_arg_literals(fn, &inst->targets[0]);
                 resolve_branch_arg_literals(fn, &inst->targets[1]);
-                resolve_sym_ops(inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
-                resolve_sym_ops(inst->targets[1].args, inst->targets[1].arg_count, &glob_map, &func_map);
+                resolve_sym_ops(mod, inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
+                resolve_sym_ops(mod, inst->targets[1].args, inst->targets[1].arg_count, &glob_map, &func_map);
             } else if (inst->op == PIR_OP_SWITCH) {
                 resolve_branch_arg_literals(fn, &inst->targets[0]);
-                resolve_sym_ops(inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
+                resolve_sym_ops(mod, inst->targets[0].args, inst->targets[0].arg_count, &glob_map, &func_map);
                 for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
                     resolve_branch_arg_literals(fn, &inst->switch_cases[c].target);
-                    resolve_sym_ops(inst->switch_cases[c].target.args,
+                    resolve_sym_ops(mod, inst->switch_cases[c].target.args,
                                     inst->switch_cases[c].target.arg_count, &glob_map, &func_map);
                 }
             }
@@ -4331,7 +4360,7 @@ bool pir_parse_module(const char *src, size_t len, const char *filename,
     /* Optional leading `.target "<triple>"`. */
     if (is_directive(&p, "target")) {
         advance_tok(&p);
-        if (p.cur.kind != TOK_STRING || token_has_nul(&p.cur)) {
+        if (p.cur.kind != TOK_STRING || token_has_nul(&p.cur) || token_has_newline(&p.cur)) {
             pir_diag_error(diag, p.cur.line, p.cur.col, "expected target triple string");
             goto done;
         }

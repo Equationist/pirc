@@ -108,10 +108,13 @@ Non-negative return values (`>= 0`) indicate success (or a valid fd / byte count
 .proc extern @__pir_os_fd_truncate (%fd: i32, %size: i64) : i32, cc "c"
 .proc extern @__pir_os_fd_flush (%fd: i32) : i32, cc "c"
 .proc extern @__pir_os_fd_isatty (%fd: i32) : i32, cc "c"
+.proc extern @__pir_os_path_exists (%path: ptr) : i32, cc "c"
+.proc extern @__pir_os_mkdir_p (%path: ptr) : i32, cc "c"
 .proc extern @__pir_os_path_unlink (%path: ptr) : i32, cc "c"
 .proc extern @__pir_os_temp_open (%out_path: ptr, %out_cap: i64) : i32, cc "c"
 .proc extern @__pir_os_getcwd (%out_buf: ptr, %out_cap: i64) : i32, cc "c"
 .proc extern @__pir_os_getenv (%name: ptr, %out_buf: ptr, %out_cap: i64) : i64, cc "c"
+.proc extern @__pir_os_spawn (%prog: ptr, %argv: ptr) : i32, cc "c"
 .proc extern @__pir_os_atexit (%fn: ptr) : i32, cc "c"
 .proc extern @__pir_os_exit (%code: i32) : void, cc "c", noreturn
 .proc extern @__pir_os_abort () : void, cc "c", noreturn
@@ -121,8 +124,12 @@ Non-negative return values (`>= 0`) indicate success (or a valid fd / byte count
 * `__pir_os_fd_open` returns a non-negative descriptor or a negative `PIR_ERR_*` code.
 * `__pir_os_fd_read` / `__pir_os_fd_write` return bytes transferred (`>= 0`, `0` on EOF for read) or negative `PIR_ERR_*`.
 * `__pir_os_fd_isatty` returns `1` if `%fd` refers to a terminal, `0` otherwise.
-* `__pir_os_temp_open` creates and opens a unique temporary file (`RDWR`), writing its NUL-terminated path into `%out_path` (up to `%out_cap` bytes) if non-null, and returns the open fd or negative `PIR_ERR_*`.
-* `__pir_os_getenv` writes the NUL-terminated value into `%out_buf` and returns its byte length (excluding NUL), `PIR_ERR_NOENT` if unset, or `PIR_ERR_RANGE` if `%out_cap` is too small.
+* `__pir_os_path_exists` returns `0` if `%path` does not exist (or is `null`/empty), `1` if it exists and is not a directory, or `2` if it is a directory.
+* `__pir_os_mkdir_p` recursively creates `%path` and any missing parent directories, returning `PIR_OK` (`0`) or negative `PIR_ERR_*`.
+* `__pir_os_temp_open` creates and opens a unique temporary file (`RDWR`), writes its NUL-terminated path into `%out_path` (which must be non-null with sufficient `%out_cap`, returning `PIR_ERR_INVAL` or `PIR_ERR_RANGE` otherwise), and returns the open fd or negative `PIR_ERR_*`.
+* `__pir_os_getcwd` writes the NUL-terminated current working directory into `%out_buf` (up to `%out_cap` bytes) and returns its byte length (excluding NUL) or negative `PIR_ERR_*` (`PIR_ERR_RANGE` if `%out_cap` is too small).
+* `__pir_os_getenv` returns the full byte length (excluding NUL) of `%name`'s value, or `PIR_ERR_NOENT` if unset; if `%out_buf` is non-null and `%out_cap > 0`, it copies up to `%out_cap - 1` bytes plus a NUL terminator (truncating if longer; pass `null`/`0` to query length).
+* `__pir_os_spawn` executes `%prog` with a NULL-terminated `ptr` array `%argv` (`const char *const *`), waits for completion, and returns the child exit status (`>= 0`, or `128 + sig` on POSIX signal termination) or negative `PIR_ERR_*`.
 
 ### 3.4 Threads, Synchronization & Dynamic TLS
 
@@ -154,9 +161,9 @@ Non-negative return values (`>= 0`) indicate success (or a valid fd / byte count
 .proc extern @__pir_os_tls_key_get (%key: ptr) : ptr, cc "c"
 ```
 
-* `__pir_os_mutex_trylock` returns `1` if acquired, `0` if already locked.
+* `__pir_os_mutex_trylock` returns `PIR_OK` (`0`) if acquired, or a negative `PIR_ERR_*` code (`PIR_ERR_GENERIC` if already locked, `PIR_ERR_INVAL` if `%mtx` is `null`).
 * `__pir_os_cond_timedwait_ns` waits up to `%rel_ns` relative nanoseconds; returns `PIR_OK` (`0`) on wakeup or `PIR_ERR_TIMEDOUT` (`-6`) on timeout.
-* `__pir_os_thread_spawn` starts `%fn(%arg)` (`.sig @ThrFn (ptr) : void, cc "c"`); `%stack_size <= 0` uses the OS default stack size; `%priority == 0` uses default priority.
+* `__pir_os_thread_spawn` starts `%fn(%arg)` (`.sig @ThrFn (ptr) : void, cc "c"`); `%stack_size <= 0` uses the OS default stack size; `%priority < 0` uses the OS default priority while non-negative values map onto the platform priority range (same convention for `__pir_os_thread_set_prio`).
 * `__pir_os_thread_prio_push` / `pop` support scoped priority ceiling / elevation protocols (returning an opaque `i64` token to restore on pop).
 
 ### 3.5 Faults & Stack Overflow Guards
@@ -173,7 +180,7 @@ Non-negative return values (`>= 0`) indicate success (or a valid fd / byte count
 
 ## 4. Platform Conformance Profiles
 
-* **Hosted POSIX (`pir_os_posix.c` — Linux, macOS, FreeBSD, OpenBSD):** Full implementation over POSIX APIs + `pthreads`.
-* **Hosted Windows (`pir_os_win32.c` — Win64 x86-64 / ARM64):** Full implementation over Win32 APIs (`HeapAlloc`, `CreateFileA`, `CRITICAL_SECTION`/`SRWLOCK`, `CONDITION_VARIABLE`, `CreateThread`, `TlsAlloc`, VEH stack guard).
-* **Freestanding / Bare-Metal (`pir_os_bare.c`):** Provides heap allocation (bump/arena), stdout/stderr UART output, monotonic cycle/tick clock, and deterministic single-threaded stubs; unsupported filesystem/thread calls return `PIR_ERR_GENERIC`.
+* **Hosted POSIX (`pir_os_posix.c` — Linux, macOS, FreeBSD, OpenBSD, NetBSD, DragonFly BSD):** Full implementation over POSIX APIs + `pthreads` (alternate-stack signal overflow guard supported on macOS and Linux for `aarch64`/`x86_64`).
+* **Hosted Windows (`pir_os_win32.c` — Win64 x86-64 / ARM64):** Full implementation over Win32/CRT APIs (`malloc`/`realloc`/`free`, `_open`/`_read`/`_write`, `CRITICAL_SECTION`, `CONDITION_VARIABLE`, `CreateThread`, `FlsAlloc`, `SetThreadStackGuarantee`).
+* **Freestanding / Bare-Metal (`pir_os_bare.c`):** Provides heap allocation (bump/arena), stdout/stderr UART output, and deterministic single-threaded stubs (clocks return `0`, mutex/cond ops succeed as no-ops, and unsupported filesystem/process/thread calls return `PIR_ERR_GENERIC`, `0`, or `PIR_ERR_NOENT`).
 * **LIR Interpreter (`pirc --interp`):** Provides deterministic host shims in `src/interp/runtime_shims.c` for differential testing of PAL-based runtimes.

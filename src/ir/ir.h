@@ -357,7 +357,7 @@ typedef enum {
     PIR_OP_FMA,
     PIR_OP_FLOOR,
     PIR_OP_CEIL,
-    PIR_OP_FTRUNC,            /* Parsed/printed as `trunc.<F>` (float round-toward-zero) */
+    PIR_OP_FTRUNC,            /* Float round-toward-zero: ftrunc.<F> */
     PIR_OP_ROUND,
 
     /* Integer comparisons */
