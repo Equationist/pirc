@@ -13,68 +13,8 @@
 
 /* =========================================================================
  * Mach-O 64-bit Relocatable Object Writer (macOS ARM64 & x86-64)
+ * Mach-O constants live in obj/obj_fmt.h.
  * ========================================================================= */
-
-#define MACHO_MAGIC_64               0xFEEDFACFu
-#define MACHO_CPU_TYPE_X86_64        0x01000007u
-#define MACHO_CPU_TYPE_ARM64         0x0100000Cu
-#define MACHO_CPU_SUBTYPE_X86_64_ALL 3u
-#define MACHO_CPU_SUBTYPE_ARM64_ALL  0u
-#define MACHO_MH_OBJECT              1u
-#define MACHO_MH_SUBSECTIONS_VIA_SYM 0x00002000u
-
-#define MACHO_LC_SYMTAB        0x02u
-#define MACHO_LC_DYSYMTAB      0x0Bu
-#define MACHO_LC_SEGMENT_64    0x19u
-#define MACHO_LC_BUILD_VERSION 0x32u
-
-#define MACHO_PLATFORM_MACOS   1u
-
-#define MACHO_S_REGULAR                0x00u
-#define MACHO_S_ZEROFILL               0x01u
-#define MACHO_S_CSTRING_LITERALS       0x02u
-#define MACHO_S_4BYTE_LITERALS         0x03u
-#define MACHO_S_8BYTE_LITERALS         0x04u
-#define MACHO_S_MOD_INIT_FUNC_PTRS     0x09u
-#define MACHO_S_MOD_TERM_FUNC_PTRS     0x0Au
-#define MACHO_S_COALESCED              0x0Bu
-#define MACHO_S_16BYTE_LITERALS        0x0Eu
-#define MACHO_S_THREAD_LOCAL_REGULAR   0x11u
-#define MACHO_S_THREAD_LOCAL_ZEROFILL  0x12u
-#define MACHO_S_THREAD_LOCAL_VARIABLES 0x13u
-#define MACHO_S_ATTR_PURE_INSTS        0x80000000u
-#define MACHO_S_ATTR_STRIP_STATIC_SYMS 0x20000000u
-#define MACHO_S_ATTR_NO_DEAD_STRIP     0x10000000u
-#define MACHO_S_ATTR_LIVE_SUPPORT      0x08000000u
-#define MACHO_S_ATTR_DEBUG             0x02000000u
-#define MACHO_S_ATTR_SOME_INSTS        0x00000400u
-
-#define MACHO_N_UNDF  0x00u
-#define MACHO_N_SECT  0x0Eu
-#define MACHO_N_EXT   0x01u
-#define MACHO_N_PEXT  0x10u
-#define MACHO_N_WEAK_REF 0x0040u
-#define MACHO_N_WEAK_DEF 0x0080u
-
-/* ARM64 Mach-O relocation types */
-#define ARM64_RELOC_UNSIGNED            0u
-#define ARM64_RELOC_SUBTRACTOR          1u
-#define ARM64_RELOC_BRANCH26            2u
-#define ARM64_RELOC_PAGE21              3u
-#define ARM64_RELOC_PAGEOFF12           4u
-#define ARM64_RELOC_GOT_LOAD_PAGE21     5u
-#define ARM64_RELOC_GOT_LOAD_PAGEOFF12  6u
-#define ARM64_RELOC_TLVP_LOAD_PAGE21    8u
-#define ARM64_RELOC_TLVP_LOAD_PAGEOFF12 9u
-#define ARM64_RELOC_ADDEND              10u
-
-/* x86-64 Mach-O relocation types */
-#define X86_64_RELOC_UNSIGNED    0u
-#define X86_64_RELOC_SIGNED      1u
-#define X86_64_RELOC_BRANCH      2u
-#define X86_64_RELOC_GOT_LOAD    3u
-#define X86_64_RELOC_SUBTRACTOR  5u
-#define X86_64_RELOC_TLV         9u
 
 static bool macho_copy_trimmed(char *dst, size_t cap, const char *s, size_t len) {
     while (len > 0u && (*s == ' ' || *s == '\t')) { s++; len--; }

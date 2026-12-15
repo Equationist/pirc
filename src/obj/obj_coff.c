@@ -13,42 +13,8 @@
 
 /* =========================================================================
  * PE/COFF Relocatable Object Writer (Windows x86-64 & ARM64)
+ * PE/COFF constants live in obj/obj_fmt.h.
  * ========================================================================= */
-
-#define COFF_MACHINE_AMD64  0x8664u
-#define COFF_MACHINE_ARM64  0xAA64u
-#define COFF_MAX_SECTIONS   0xFEFFu
-
-#define COFF_SCN_CNT_CODE               0x00000020u
-#define COFF_SCN_CNT_INITIALIZED_DATA   0x00000040u
-#define COFF_SCN_CNT_UNINITIALIZED_DATA 0x00000080u
-#define COFF_SCN_LNK_NRELOC_OVFL        0x01000000u
-#define COFF_SCN_MEM_EXECUTE            0x20000000u
-#define COFF_SCN_MEM_READ               0x40000000u
-#define COFF_SCN_MEM_WRITE              0x80000000u
-
-#define COFF_SYM_CLASS_EXTERNAL      2u
-#define COFF_SYM_CLASS_STATIC        3u
-#define COFF_SYM_CLASS_WEAK_EXTERNAL 105u
-#define COFF_SYM_ABSOLUTE            0xFFFFu
-#define COFF_WEAK_EXTERN_SEARCH_ALIAS 3u
-
-/* AMD64 COFF relocation types */
-#define IMAGE_REL_AMD64_ADDR64 0x0001u
-#define IMAGE_REL_AMD64_ADDR32 0x0002u
-#define IMAGE_REL_AMD64_REL32  0x0004u
-#define IMAGE_REL_AMD64_SECREL 0x000Bu
-
-/* ARM64 COFF relocation types */
-#define IMAGE_REL_ARM64_ADDR32         0x0001u
-#define IMAGE_REL_ARM64_BRANCH26       0x0003u
-#define IMAGE_REL_ARM64_PAGEBASE_REL21 0x0004u
-#define IMAGE_REL_ARM64_PAGEOFFSET_12A 0x0006u
-#define IMAGE_REL_ARM64_PAGEOFFSET_12L 0x0007u
-#define IMAGE_REL_ARM64_SECREL_LOW12A  0x0009u
-#define IMAGE_REL_ARM64_SECREL_HIGH12A 0x000Au
-#define IMAGE_REL_ARM64_ADDR64         0x000Eu
-#define IMAGE_REL_ARM64_REL32          0x0011u
 
 static uint32_t coff_str_add(PirByteBuf *st, const char *s) {
     if (st->len == 0u) pir_bb_u32_le(st, 4u); /* placeholder for 4-byte total size */
@@ -78,12 +44,7 @@ static void coff_emit_sym(PirByteBuf *symtab, PirByteBuf *strtab, const char *na
 }
 
 static uint64_t coff_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0u; i < n; ++i) {
-        h ^= (uint64_t)p[i];
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
+    return pir_fnv1a64_bytes(h, data, n);
 }
 
 static uint64_t coff_fnv1a_u32_le(uint64_t h, uint32_t v) {

@@ -18,6 +18,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 # Locate RV64-capable clang assembler/compiler
 RVCC="${PIRC_RV64_CC:-}"
 if [ -z "$RVCC" ]; then
@@ -30,16 +32,8 @@ if [ -z "$RVCC" ]; then
     done
 fi
 
-# Locate ld.lld for bare-metal RV64 ELF linking
-RVLD="${PIRC_RV64_LD:-}"
-if [ -z "$RVLD" ]; then
-    for cand in /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            RVLD="$cand"
-            break
-        fi
-    done
-fi
+# Locate linker (pirld / ld.lld) for bare-metal RV64 ELF linking
+RVLD="${PIRC_RV64_LD:-$(pir_find_ld || true)}"
 
 # Locate qemu-system-riscv64 (optional live execution)
 QEMU_RV64="${QEMU_RV64:-}"

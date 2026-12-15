@@ -1024,116 +1024,7 @@ bool pir_obj_emit_globals(PirObj *obj, const PirModule *mod, const PirTargetSpec
     return true;
 }
 
-/* ---- Shared Serialization & File I/O Helpers for ELF / Mach-O / COFF ---- */
-
-void pir_bb_reserve(PirByteBuf *b, size_t extra) {
-    size_t need = b->len + extra;
-    if (need <= b->cap) return;
-    size_t nc = b->cap ? b->cap * 2u : 512u;
-    while (nc < need) nc *= 2u;
-    uint8_t *nd = (uint8_t *)realloc(b->data, nc);
-    if (!nd) abort();
-    b->data = nd;
-    b->cap  = nc;
-}
-
-void pir_bb_append(PirByteBuf *b, const void *src, size_t n) {
-    if (n == 0u) return;
-    pir_bb_reserve(b, n);
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-}
-
-void pir_bb_zeros(PirByteBuf *b, size_t n) {
-    if (n == 0u) return;
-    pir_bb_reserve(b, n);
-    memset(b->data + b->len, 0, n);
-    b->len += n;
-}
-
-void pir_bb_u8(PirByteBuf *b, uint8_t v) {
-    pir_bb_append(b, &v, 1u);
-}
-
-void pir_bb_u16(PirByteBuf *b, uint16_t v, bool be) {
-    uint8_t p[2];
-    pir_buf_patch_u16(p, v, be);
-    pir_bb_append(b, p, 2u);
-}
-
-void pir_bb_u32(PirByteBuf *b, uint32_t v, bool be) {
-    uint8_t p[4];
-    pir_buf_patch_u32(p, v, be);
-    pir_bb_append(b, p, 4u);
-}
-
-void pir_bb_u64(PirByteBuf *b, uint64_t v, bool be) {
-    uint8_t p[8];
-    pir_buf_patch_u64(p, v, be);
-    pir_bb_append(b, p, 8u);
-}
-
-void pir_bb_u16_le(PirByteBuf *b, uint16_t v) { pir_bb_u16(b, v, false); }
-void pir_bb_u32_le(PirByteBuf *b, uint32_t v) { pir_bb_u32(b, v, false); }
-void pir_bb_u64_le(PirByteBuf *b, uint64_t v) { pir_bb_u64(b, v, false); }
-
-void pir_bb_align(PirByteBuf *b, size_t al) {
-    if (al <= 1u) return;
-    size_t rem = b->len & (al - 1u);
-    if (rem != 0u) pir_bb_zeros(b, al - rem);
-}
-
-void pir_bb_fixed16(PirByteBuf *b, const char *s) {
-    char tmp[16];
-    memset(tmp, 0, sizeof(tmp));
-    size_t n = strlen(s);
-    if (n > 16u) n = 16u;
-    memcpy(tmp, s, n);
-    pir_bb_append(b, tmp, 16u);
-}
-
-uint32_t pir_buf_read_u32(const uint8_t *src, bool be) {
-    if (be) {
-        return ((uint32_t)src[0] << 24u) | ((uint32_t)src[1] << 16u)
-             | ((uint32_t)src[2] << 8u)  | (uint32_t)src[3];
-    }
-    return (uint32_t)src[0] | ((uint32_t)src[1] << 8u)
-         | ((uint32_t)src[2] << 16u) | ((uint32_t)src[3] << 24u);
-}
-
-void pir_buf_patch_u16(uint8_t *dst, uint16_t v, bool be) {
-    if (be) {
-        dst[0] = (uint8_t)((v >> 8u) & 0xFFu);
-        dst[1] = (uint8_t)(v & 0xFFu);
-    } else {
-        dst[0] = (uint8_t)(v & 0xFFu);
-        dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
-    }
-}
-
-void pir_buf_patch_u32(uint8_t *dst, uint32_t v, bool be) {
-    if (be) {
-        dst[0] = (uint8_t)((v >> 24u) & 0xFFu);
-        dst[1] = (uint8_t)((v >> 16u) & 0xFFu);
-        dst[2] = (uint8_t)((v >> 8u) & 0xFFu);
-        dst[3] = (uint8_t)(v & 0xFFu);
-    } else {
-        dst[0] = (uint8_t)(v & 0xFFu);
-        dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
-        dst[2] = (uint8_t)((v >> 16u) & 0xFFu);
-        dst[3] = (uint8_t)((v >> 24u) & 0xFFu);
-    }
-}
-
-void pir_buf_patch_u64(uint8_t *dst, uint64_t v, bool be) {
-    if (be) {
-        pir_buf_patch_u32(dst,      (uint32_t)(v >> 32u), true);
-        pir_buf_patch_u32(dst + 4u, (uint32_t)(v & 0xFFFFFFFFu), true);
-    } else {
-        pir_buf_patch_u32(dst,      (uint32_t)(v & 0xFFFFFFFFu), false);
-        pir_buf_patch_u32(dst + 4u, (uint32_t)(v >> 32u), false);
-    }
-}
+/* ---- Shared Section Bounds / Patch Helpers for ELF / Mach-O / COFF ---- */
 
 bool pir_obj_sec_in_bounds(const PirObjSec *sec, const uint8_t *sec_data,
                            uint64_t off, uint64_t width) {
@@ -1266,14 +1157,6 @@ void pir_obj_free_section_clones(uint8_t **clones, uint32_t nsec) {
         free(clones[i]);
     }
     free(clones);
-}
-
-bool pir_obj_write_file(const char *path, const uint8_t *data, size_t len) {
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return false;
-    bool ok = (len == 0u || fwrite(data, 1u, len, fp) == len);
-    if (fclose(fp) != 0) ok = false;
-    return ok;
 }
 
 bool pir_obj_write(const PirObj *obj, const PirTargetSpec *target, const char *output_path) {

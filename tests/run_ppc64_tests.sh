@@ -20,6 +20,8 @@ cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 CLANG="${CLANG:-}"
 if [ -z "$CLANG" ]; then
     for cand in /usr/local/opt/llvm/bin/clang /opt/homebrew/opt/llvm/bin/clang clang; do
@@ -30,15 +32,7 @@ if [ -z "$CLANG" ]; then
     done
 fi
 
-LLD="${LLD:-}"
-if [ -z "$LLD" ]; then
-    for cand in /usr/local/opt/llvm@17/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            LLD="$cand"
-            break
-        fi
-    done
-fi
+LLD="${LLD:-$(pir_find_ld || true)}"
 
 QEMU="${QEMU_PPC64:-qemu-system-ppc64}"
 command -v "$QEMU" >/dev/null 2>&1 || QEMU=""

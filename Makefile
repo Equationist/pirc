@@ -26,7 +26,9 @@ LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c sr
 OPT_SRCS      := src/opt/opt.c src/opt/inline.c src/opt/simplify_cfg.c src/opt/mem2reg.c src/opt/gvn.c \
                  src/opt/licm.c src/opt/dse.c src/opt/dce.c src/opt/loop_vec.c src/opt/slp_vec.c
 INTERP_SRCS   := src/interp/interp.c src/interp/runtime_shims.c
-OBJ_SRCS      := src/obj/obj_buf.c src/obj/obj_elf.c src/obj/obj_macho.c src/obj/obj_coff.c
+OBJ_IO_SRCS   := src/obj/obj_io.c
+OBJ_SRCS      := $(OBJ_IO_SRCS) src/obj/obj_buf.c src/obj/obj_elf.c src/obj/obj_macho.c src/obj/obj_coff.c
+LD_SRCS       := src/ld/ld_core.c src/ld/ld_script.c src/ld/ld_elf.c src/ld/ld_elf_reloc.c src/ld/ld_macho.c src/ld/ld_pe.c
 BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c src/backend/asm_common.c src/backend/isel_common.c \
                  src/backend/arm64/arm64_isel.c src/backend/arm64/arm64_frame.c \
                  src/backend/arm64/arm64_asm.c src/backend/arm64/arm64_encode.c \
@@ -72,13 +74,13 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/i8051/i8051_asm.c src/backend/i8051/i8051_encode.c \
                  src/backend/wasm/wasm_lower.c src/backend/wasm/wasm_wat.c \
                  src/backend/wasm/wasm_bin.c
-CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(BACKEND_SRCS)
+CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(LD_SRCS) $(BACKEND_SRCS)
 HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/common/symset.h \
                  src/target/target.h src/target/abi.h \
                  src/analysis/cfg.h src/analysis/dom.h src/analysis/loops.h src/analysis/alias.h \
                  src/ir/ir.h src/ir/lexer.h src/ir/parser.h src/ir/printer.h src/ir/verify.h \
                  src/lower/lower.h src/opt/opt.h src/interp/interp.h \
-                 src/obj/obj.h \
+                 src/obj/obj_fmt.h src/obj/obj.h src/ld/ld.h \
                  src/backend/mir.h src/backend/backend.h src/backend/asm_common.h src/backend/isel_common.h \
                  src/backend/wasm/wasm_ir.h
 
@@ -87,7 +89,9 @@ OBJ_DIR       := $(BUILD_DIR)/obj
 OBJ_SAN_DIR   := $(BUILD_DIR)/obj_san
 CORE_OBJS     := $(patsubst %.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
 CORE_SAN_OBJS := $(patsubst %.c,$(OBJ_SAN_DIR)/%.o,$(CORE_SRCS))
-ENTRY_SRCS    := src/main.c tests/test_m0_ir.c tests/test_m1_cfg_dom.c
+LD_OBJS       := $(patsubst %.c,$(OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+LD_SAN_OBJS   := $(patsubst %.c,$(OBJ_SAN_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+ENTRY_SRCS    := src/main.c src/ld/ld_main.c tests/test_m0_ir.c tests/test_m1_cfg_dom.c
 ALL_DEPS      := $(CORE_OBJS:.o=.d) $(CORE_SAN_OBJS:.o=.d) \
                  $(patsubst %.c,$(OBJ_DIR)/%.d,$(ENTRY_SRCS)) \
                  $(patsubst %.c,$(OBJ_SAN_DIR)/%.d,$(ENTRY_SRCS))
@@ -96,6 +100,8 @@ BOOT_SRCS     := src/boot/main.c src/boot/pml_parse.c src/boot/lex.c src/boot/pa
 BOOT_HEADERS  := src/boot/boot.h
 BOOT_BIN      := $(BUILD_DIR)/pirboot
 BOOT_BIN_SAN  := $(BUILD_DIR)/pirboot-san
+LD_BIN        := $(BUILD_DIR)/pirld
+LD_BIN_SAN    := $(BUILD_DIR)/pirld-san
 BIN         := $(BUILD_DIR)/pirc
 BIN_SAN     := $(BUILD_DIR)/pirc-san
 TEST_M0     := $(BUILD_DIR)/test_m0_ir
@@ -103,12 +109,21 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite clean test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
+.PHONY: all suite clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
 
-all: $(BIN)
+all: $(BIN) $(LD_BIN)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
+
+$(LD_BIN): $(LD_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(LD_OBJS)
+
+$(LD_BIN_SAN): $(LD_SAN_OBJS) | $(BUILD_DIR)
+	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(LD_SAN_OBJS) $(SAN_FLAGS)
+
+pirld: $(LD_BIN)
+pirld-san: $(LD_BIN_SAN)
 
 $(OBJ_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -195,64 +210,64 @@ test-m7: $(BIN_SAN)
 test-m8: $(BIN_SAN)
 	sh tests/run_m8_tests.sh ./$(BIN_SAN)
 
-test-rv32: $(BIN_SAN)
+test-rv32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_rv32_tests.sh ./$(BIN_SAN)
 
-test-rv64: $(BIN_SAN)
+test-rv64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_rv64_tests.sh ./$(BIN_SAN)
 
-test-ppc32: $(BIN_SAN)
+test-ppc32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_ppc32_tests.sh ./$(BIN_SAN)
 
-test-avr: $(BIN_SAN)
+test-avr: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_avr_tests.sh ./$(BIN_SAN)
 
-test-thumb2: $(BIN_SAN)
+test-thumb2: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN_SAN)
 
-test-msp430: $(BIN_SAN)
+test-msp430: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_msp430_tests.sh ./$(BIN_SAN)
 
 test-m68k: $(BIN_SAN)
 	sh tests/run_m68k_tests.sh ./$(BIN_SAN)
 
-test-sparc32: $(BIN_SAN)
+test-sparc32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_sparc32_tests.sh ./$(BIN_SAN)
 
-test-sparc64: $(BIN_SAN)
+test-sparc64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_sparc64_tests.sh ./$(BIN_SAN)
 
-test-mips32: $(BIN_SAN)
+test-mips32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_mips32_tests.sh ./$(BIN_SAN)
 
-test-mips64: $(BIN_SAN)
+test-mips64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_mips64_tests.sh ./$(BIN_SAN)
 
-test-ppc64: $(BIN_SAN)
+test-ppc64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_ppc64_tests.sh ./$(BIN_SAN)
 
-test-s390x: $(BIN_SAN)
+test-s390x: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_s390x_tests.sh ./$(BIN_SAN)
 
-test-loongarch64: $(BIN_SAN)
+test-loongarch64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_loongarch64_tests.sh ./$(BIN_SAN)
 
-test-arm32: $(BIN_SAN)
+test-arm32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_arm32_tests.sh ./$(BIN_SAN)
 
-test-i386: $(BIN_SAN)
+test-i386: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_i386_tests.sh ./$(BIN_SAN)
 
 test-windows: $(BIN_SAN)
 	bash tests/run_windows_tests.sh ./$(BIN_SAN)
 
-test-freebsd: $(BIN_SAN)
+test-freebsd: $(BIN_SAN) $(LD_BIN)
 	bash tests/run_freebsd_tests.sh ./$(BIN_SAN)
 
-test-openbsd: $(BIN_SAN)
+test-openbsd: $(BIN_SAN) $(LD_BIN)
 	bash tests/run_openbsd_tests.sh ./$(BIN_SAN)
 
-test-thumb1: $(BIN_SAN)
+test-thumb1: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_thumb1_tests.sh ./$(BIN_SAN)
 
 test-xtensa: $(BIN_SAN)
@@ -273,13 +288,16 @@ test-wasm32: $(BIN_SAN)
 test-debug: $(BIN_SAN)
 	sh tests/run_debug_tests.sh ./$(BIN_SAN)
 
+test-ld: $(BIN_SAN) $(LD_BIN_SAN)
+	bash tests/run_ld_tests.sh ./$(BIN_SAN) ./$(LD_BIN_SAN)
+
 test-m0-san: $(TEST_M0_SAN)
 	./$(TEST_M0_SAN)
 
 test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
 
-SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug
+SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-ld
 SAN_ARCH_TARGETS := test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
 
 test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
@@ -288,7 +306,7 @@ test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
 test-san: $(BIN_SAN) $(SAN_CORE_TARGETS) $(SAN_ARCH_TARGETS)
 	./$(BIN_SAN) --version
 
-test: $(BIN) test-m0 test-m1
+test: $(BIN) $(LD_BIN) test-m0 test-m1
 	@echo "[M1 gate] Running release round-trip & negative verifier tests..."
 	@for f in tests/roundtrip/*.pir; do \
 		./$(BIN) --verify-hir --print "$$f" > $(BUILD_DIR)/rt1.pir || exit 1; \
@@ -314,6 +332,7 @@ test: $(BIN) test-m0 test-m1
 	sh tests/run_m6_tests.sh ./$(BIN)
 	PIRC=./$(BIN) bash tests/c_abi_conformance/run_c_abi.sh
 	sh tests/run_m8_tests.sh ./$(BIN)
+	bash tests/run_ld_tests.sh ./$(BIN) ./$(LD_BIN)
 	sh tests/run_rv32_tests.sh ./$(BIN)
 	sh tests/run_rv64_tests.sh ./$(BIN)
 	sh tests/run_ppc32_tests.sh ./$(BIN)
@@ -383,10 +402,10 @@ bench-ada: $(BIN)
 test-target-matrix: $(BIN)
 	bash tests/run_target_matrix.sh ./$(BIN)
 
-test-frontend-qemu-matrix: $(BIN)
+test-frontend-qemu-matrix: $(BIN) $(LD_BIN)
 	bash tests/run_frontend_qemu_matrix.sh ./$(BIN)
 
-test-direct-obj: $(BIN)
+test-direct-obj: $(BIN) $(LD_BIN)
 	bash tests/run_direct_obj_tests.sh ./$(BIN)
 
 # Zig -> PIR frontend (zero-upstream-edits AIR -> PIR backend)
@@ -471,7 +490,7 @@ test-pirboot: $(BIN_SAN) $(BOOT_BIN_SAN)
 	PIRC=./$(BIN_SAN) PIRBOOT=./$(BOOT_BIN_SAN) bash tests/pirboot/run_pirboot_tests.sh
 
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
-suite: $(BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir v-pir zig-pir m2-pir oberon-pir dmd-pir
+suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir v-pir zig-pir m2-pir oberon-pir dmd-pir
 
 clean:
 	rm -rf $(BUILD_DIR)

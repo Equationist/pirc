@@ -7,6 +7,8 @@ TARGET="armv7-unknown-eabihf"
 TMP_DIR="$(mktemp -d /tmp/pirc_arm32_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 ARM_CC="${PIRC_ARM32_CC:-}"
 if [ -z "$ARM_CC" ]; then
     for cand in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
@@ -16,15 +18,7 @@ if [ -z "$ARM_CC" ]; then
         fi
     done
 fi
-ARM_LD="${PIRC_ARM32_LD:-}"
-if [ -z "$ARM_LD" ]; then
-    for cand in /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
-            ARM_LD="$cand"
-            break
-        fi
-    done
-fi
+ARM_LD="${PIRC_ARM32_LD:-$(pir_find_ld || true)}"
 ARM_QEMU="${PIRC_ARM32_QEMU:-}"
 if [ -z "$ARM_QEMU" ]; then
     for cand in /opt/homebrew/bin/qemu-system-arm /usr/local/bin/qemu-system-arm qemu-system-arm; do

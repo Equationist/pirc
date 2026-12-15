@@ -7,7 +7,9 @@ TARGET="thumbv7em-none-eabihf"
 TMP_DIR="$(mktemp -d /tmp/pirc_thumb2_XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Locate LLVM clang + lld + qemu-system-arm
+. "$(dirname "$0")/lib/host_env.sh"
+
+# Locate clang + linker (pirld / ld.lld) + qemu-system-arm
 T2_CC="${PIRC_THUMB2_CC:-}"
 if [ -z "$T2_CC" ]; then
     for cand in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
@@ -17,15 +19,7 @@ if [ -z "$T2_CC" ]; then
         fi
     done
 fi
-T2_LD="${PIRC_THUMB2_LD:-}"
-if [ -z "$T2_LD" ]; then
-    for cand in /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
-            T2_LD="$cand"
-            break
-        fi
-    done
-fi
+T2_LD="${PIRC_THUMB2_LD:-$(pir_find_ld || true)}"
 T2_QEMU="${PIRC_THUMB2_QEMU:-}"
 if [ -z "$T2_QEMU" ]; then
     for cand in /opt/homebrew/bin/qemu-system-arm /usr/local/bin/qemu-system-arm qemu-system-arm; do

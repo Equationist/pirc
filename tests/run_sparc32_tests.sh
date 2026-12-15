@@ -42,8 +42,13 @@ if [ -z "$QEMU_SPARC" ]; then
     done
 fi
 
-SPARC32_LD="$TMP_DIR/sparc32_ld"
-cc -std=c99 -Wall -Wextra -Werror -O2 tests/sparc32_exec/sparc32_ld.c -o "$SPARC32_LD"
+. "$(dirname "$0")/lib/host_env.sh"
+
+SPARC32_LD="${PIRC_SPARC32_LD:-$(pir_find_ld || true)}"
+if [ -z "$SPARC32_LD" ]; then
+    SPARC32_LD="$TMP_DIR/sparc32_ld"
+    cc -std=c99 -Wall -Wextra -Werror -O2 tests/sparc32_exec/sparc32_ld.c -o "$SPARC32_LD"
+fi
 
 echo "[sparc32 gate] Clang: $CLANG  Linker: $SPARC32_LD  QEMU=${QEMU_SPARC:-none}"
 

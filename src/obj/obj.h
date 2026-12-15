@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "ir/ir.h"
+#include "obj/obj_fmt.h"
 
 /* =========================================================================
  * Architecture-Independent Relocatable Object Builder (ELF / Mach-O / COFF)
@@ -191,30 +192,6 @@ bool     pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, con
 bool     pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const char *output_path);
 
 /* Internal shared helpers for ELF / Mach-O / COFF writers and asm_common */
-typedef struct {
-    uint8_t *data;
-    size_t   len;
-    size_t   cap;
-} PirByteBuf;
-
-void     pir_bb_reserve(PirByteBuf *b, size_t extra);
-void     pir_bb_append(PirByteBuf *b, const void *src, size_t n);
-void     pir_bb_zeros(PirByteBuf *b, size_t n);
-void     pir_bb_u8(PirByteBuf *b, uint8_t v);
-void     pir_bb_u16(PirByteBuf *b, uint16_t v, bool be);
-void     pir_bb_u32(PirByteBuf *b, uint32_t v, bool be);
-void     pir_bb_u64(PirByteBuf *b, uint64_t v, bool be);
-void     pir_bb_u16_le(PirByteBuf *b, uint16_t v);
-void     pir_bb_u32_le(PirByteBuf *b, uint32_t v);
-void     pir_bb_u64_le(PirByteBuf *b, uint64_t v);
-void     pir_bb_align(PirByteBuf *b, size_t al);
-void     pir_bb_fixed16(PirByteBuf *b, const char *s);
-
-uint32_t pir_buf_read_u32(const uint8_t *src, bool be);
-void     pir_buf_patch_u16(uint8_t *dst, uint16_t v, bool be);
-void     pir_buf_patch_u32(uint8_t *dst, uint32_t v, bool be);
-void     pir_buf_patch_u64(uint8_t *dst, uint64_t v, bool be);
-
 bool     pir_obj_sec_in_bounds(const PirObjSec *sec, const uint8_t *sec_data,
                                uint64_t off, uint64_t width);
 bool     pir_obj_sec_read_u32(const PirObjSec *sec, const uint8_t *sec_data,
@@ -239,7 +216,6 @@ PirObjRel32Result pir_obj_resolve_rel32_sub(const PirObj *obj, uint32_t sec_idx,
 bool      pir_obj_has_sym_name(const PirObj *obj, const char *name);
 uint8_t **pir_obj_clone_sections(const PirObj *obj, const bool *override_nobits);
 void      pir_obj_free_section_clones(uint8_t **clones, uint32_t nsec);
-bool      pir_obj_write_file(const char *path, const uint8_t *data, size_t len);
 
 /* Returns true if sec equals pfx or starts with "<pfx>." */
 bool     pir_obj_sec_is_prefix(const char *sec, const char *pfx);

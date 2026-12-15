@@ -438,7 +438,7 @@ if [ "$PIR_HOST_OS" = "Darwin" ]; then
 else
     CLANG_X="$(pir_find_tool clang /usr/local/opt/llvm/bin/clang || true)"
 fi
-LLD_X="$(pir_find_tool /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld || true)"
+LLD_X="$(pir_find_ld || true)"
 if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
     echo "[direct-obj] Live QEMU / simulator direct-obj execution smoke suite..."
     SMOKE_PIR="tests/interp_exec/03_loop_sum.pir"
@@ -554,19 +554,17 @@ if [ -n "$CLANG_X" ] && [ -n "$LLD_X" ]; then
             "\"$PIR_TIMEOUT\" 15 qemu-system-arm -M microbit -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel \"\$elf\""
     fi
     if command -v qemu-system-sparc >/dev/null 2>&1; then
-        cc -std=c99 -Wall -Wextra -Werror -O2 tests/sparc32_exec/sparc32_ld.c -o "$TMP_DIR/sparc32_ld"
         "$CLANG_X" --target=sparc-unknown-elf -mcpu=v8 -c runtime/pir_rt_sparc32.S -o "$TMP_DIR/rt_s32_s.o"
         "$CLANG_X" --target=sparc-unknown-elf -mcpu=v8 -ffreestanding -fno-pic -fno-builtin -O2 -c runtime/pir_rt_sparc32.c -o "$TMP_DIR/rt_s32_c.o"
         run_live_smoke sparc32 sparc-unknown-elf \
-            "\"$TMP_DIR/sparc32_ld\" -o \"\$elf\" \"$TMP_DIR/rt_s32_s.o\" \"$TMP_DIR/rt_s32_c.o\" \"\$obj\"" \
+            "\"$LLD_X\" -o \"\$elf\" \"$TMP_DIR/rt_s32_s.o\" \"$TMP_DIR/rt_s32_c.o\" \"\$obj\"" \
             "\"$PIR_TIMEOUT\" 15 qemu-system-sparc -M leon3_generic -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
     if command -v qemu-system-s390x >/dev/null 2>&1; then
-        cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/s390x_exec/s390x_ld.c -o "$TMP_DIR/s390x_ld"
         "$CLANG_X" --target=s390x-unknown-linux-gnu -march=z13 -fno-pic -c runtime/pir_rt_s390x.S -o "$TMP_DIR/rt_z_s.o"
         "$CLANG_X" --target=s390x-unknown-linux-gnu -march=z13 -fno-pic -ffreestanding -fno-builtin -O2 -c runtime/pir_rt_s390x.c -o "$TMP_DIR/rt_z_c.o"
         run_live_smoke s390x s390x-unknown-elf \
-            "\"$TMP_DIR/s390x_ld\" -o \"\$elf\" \"$TMP_DIR/rt_z_s.o\" \"$TMP_DIR/rt_z_c.o\" \"\$obj\"" \
+            "\"$LLD_X\" -o \"\$elf\" \"$TMP_DIR/rt_z_s.o\" \"$TMP_DIR/rt_z_c.o\" \"\$obj\"" \
             "\"$PIR_TIMEOUT\" 15 qemu-system-s390x -M s390-ccw-virtio -cpu max -nographic -monitor none -no-reboot -kernel \"\$elf\""
     fi
 fi

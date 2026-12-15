@@ -20,6 +20,8 @@ cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 # Locate AVR-capable clang assembler/compiler
 AVRCC="${PIRC_AVR_CC:-}"
 if [ -z "$AVRCC" ]; then
@@ -32,16 +34,8 @@ if [ -z "$AVRCC" ]; then
     done
 fi
 
-# Locate ld.lld for bare-metal AVR ELF linking
-AVRLD="${PIRC_AVR_LD:-}"
-if [ -z "$AVRLD" ]; then
-    for cand in /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            AVRLD="$cand"
-            break
-        fi
-    done
-fi
+# Locate linker (pirld / ld.lld) for bare-metal AVR ELF linking
+AVRLD="${PIRC_AVR_LD:-$(pir_find_ld || true)}"
 
 # Locate qemu-system-avr (optional live execution)
 QEMU_AVR="${QEMU_AVR:-}"

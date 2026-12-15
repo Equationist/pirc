@@ -18,6 +18,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 # Locate i386-capable clang assembler/compiler
 I386CC="${PIRC_I386_CC:-}"
 if [ -z "$I386CC" ]; then
@@ -30,16 +32,8 @@ if [ -z "$I386CC" ]; then
     done
 fi
 
-# Locate ld.lld for bare-metal i386 ELF32 linking
-I386LD="${PIRC_I386_LD:-}"
-if [ -z "$I386LD" ]; then
-    for cand in /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            I386LD="$cand"
-            break
-        fi
-    done
-fi
+# Locate linker (pirld / ld.lld) for bare-metal i386 ELF32 linking
+I386LD="${PIRC_I386_LD:-$(pir_find_ld || true)}"
 
 # Locate qemu-system-i386 (optional live execution)
 QEMU_I386="${QEMU_I386:-}"

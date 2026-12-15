@@ -137,3 +137,32 @@ pir_gnat_largs() {
         fi
     fi
 }
+
+# pir_find_ld [repo_root]
+# Locates PIR's built-in universal linker (pirld) first, falling back to ld.lld.
+pir_find_ld() {
+    _fld_root="${1:-.}"
+    if [ -n "${PIRLD:-}" ] && [ -x "$PIRLD" ]; then
+        printf '%s\n' "$PIRLD"
+        return 0
+    fi
+    for _fld_cand in "$_fld_root/build/pirld" "./build/pirld" "$_fld_root/build/pirld-san" "./build/pirld-san" \
+                     pirld /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld \
+                     /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
+        case "$_fld_cand" in
+            /*|./*)
+                if [ -x "$_fld_cand" ]; then
+                    printf '%s\n' "$_fld_cand"
+                    return 0
+                fi
+                ;;
+            *)
+                if command -v "$_fld_cand" >/dev/null 2>&1; then
+                    command -v "$_fld_cand"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}

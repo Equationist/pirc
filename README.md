@@ -10,6 +10,7 @@
 - **SSA Optimizer (`-O0` / `-O1` / `-O2`):** CFG simplification, `mem2reg`, dominator-scoped GVN + constant folding, LICM, DSE, DCE, inlining, `[fast]` FMA contraction, and 128/256/512-bit SIMD loop + reduction auto-vectorization.
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2` and native codegen.
 - **Native & WebAssembly Backends:** 24 target architectures (64-bit, 32-bit, 8/16-bit MCUs, and WebAssembly `wasm32`) across bare-metal, Linux, macOS, Windows, and the BSDs, with instruction selection, linear-scan register allocation, frame layout, assembly/WAT emission (`-S`), and direct object/Wasm binary emission (`-c`).
+- **Built-in Universal Linker (`pirld` / `pirc link`):** Zero-dependency C99 multi-format linker supporting **ELF32 & ELF64** (all 23 native architectures, LE/BE, GNU `-T` linker scripts, `--gc-sections`, `--oformat=binary`, `.a` archives), **Mach-O 64-bit** (macOS ARM64 & x86-64 PIE executables, `.tbd` v4 & `.dylib` exports, chained fixups, built-in SHA-256 ad-hoc `LC_CODE_SIGNATURE`), and **PE32+ / COFF 64-bit** (Windows x86-64 & ARM64 `.exe`, `.lib` import libraries, `.idata`/`.reloc`/`.tls`).
 - **Frontends:**
   - `frontends/cc-pir/`: PIR HIR C frontend adapted from [`slimcc`](https://github.com/fuhsnn/slimcc) with 3-stage self-hosting bootstrap support.
   - `frontends/ada-pir/`: Ada 83 → DIANA → PIR frontend (`diana2pir` + pure-Ada runtime) using the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend in `frontends/diana/`.
@@ -57,8 +58,11 @@ Run `./build/pirc --list-targets` for the full list of canonical target triples 
 ## Quick Start
 
 ```sh
-# Build release binary (build/pirc)
+# Build release compiler & universal linker (build/pirc, build/pirld)
 make
+
+# Run dedicated universal linker gate (ELF32/64, Mach-O 64, PE32+, QEMU)
+make test-ld
 
 # Run full sanitizer test suite (ASan/UBSan + verify-every-pass)
 make test-san
@@ -115,7 +119,7 @@ make test-v
 - `docs/PAL.md` — Optional Platform Abstraction Layer (`__pir_os_*`) companion specification
 - `docs/PML.md` — Declarative PML (`pirboot`) language specification
 - `docs/PML_TUTORIAL.md` — Step-by-step Pascal-S tutorial for writing a `.pml` frontend
-- `src/` — `pirc` compiler (`common/`, `ir/`, `analysis/`, `target/`, `lower/`, `opt/`, `interp/`, `backend/`)
+- `src/` — `pirc` compiler & `pirld` universal linker (`common/`, `ir/`, `analysis/`, `target/`, `lower/`, `opt/`, `interp/`, `obj/`, `ld/`, `backend/`)
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`)
 - `frontends/cc-pir/` — C → PIR frontend (adapted from `slimcc`)
 - `frontends/ada-pir/` — Ada 83 → PIR frontend (`diana2pir`) and runtime

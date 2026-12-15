@@ -18,6 +18,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 MSP_CC="${PIRC_MSP430_CC:-}"
 if [ -z "$MSP_CC" ]; then
     for cand in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
@@ -29,15 +31,7 @@ if [ -z "$MSP_CC" ]; then
     done
 fi
 
-MSP_LD="${PIRC_MSP430_LD:-}"
-if [ -z "$MSP_LD" ]; then
-    for cand in /opt/homebrew/opt/lld/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            MSP_LD="$cand"
-            break
-        fi
-    done
-fi
+MSP_LD="${PIRC_MSP430_LD:-$(pir_find_ld || true)}"
 
 # Compile exact C99 MSP430 ELF32 CPU simulator
 SIM="$TMP_DIR/msp430_sim"

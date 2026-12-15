@@ -12,91 +12,8 @@
 /* =========================================================================
  * Universal ELF32 & ELF64 Relocatable Object Writer (LE & BE, REL & RELA)
  * Supports all 23 native PIR architectures across Linux / BSD / Bare-Metal.
+ * ELF constants and header writers live in obj/obj_fmt.h + obj/obj_io.c.
  * ========================================================================= */
-
-#define ELF_ET_REL          1u
-
-/* Standard ELF e_machine values */
-#define ELF_EM_SPARC        2u
-#define ELF_EM_386          3u
-#define ELF_EM_68K          4u
-#define ELF_EM_MIPS         8u
-#define ELF_EM_PPC          20u
-#define ELF_EM_PPC64        21u
-#define ELF_EM_S390         22u
-#define ELF_EM_ARM          40u
-#define ELF_EM_SPARCV9      43u
-#define ELF_EM_X86_64       62u
-#define ELF_EM_AVR          83u
-#define ELF_EM_XTENSA       94u
-#define ELF_EM_MSP430       105u
-#define ELF_EM_8051         165u
-#define ELF_EM_AARCH64      183u
-#define ELF_EM_MCHP_PIC     204u
-#define ELF_EM_RISCV        243u
-#define ELF_EM_LOONGARCH    258u
-
-#define ELF_SHT_NULL          0u
-#define ELF_SHT_PROGBITS      1u
-#define ELF_SHT_SYMTAB        2u
-#define ELF_SHT_STRTAB        3u
-#define ELF_SHT_RELA          4u
-#define ELF_SHT_NOBITS        8u
-#define ELF_SHT_REL           9u
-#define ELF_SHT_INIT_ARRAY    14u
-#define ELF_SHT_FINI_ARRAY    15u
-#define ELF_SHT_PREINIT_ARRAY 16u
-#define ELF_SHT_SYMTAB_SHNDX  18u
-
-#define ELF_SHN_UNDEF         0u
-#define ELF_SHN_LORESERVE     0xFF00u
-#define ELF_SHN_XINDEX        0xFFFFu
-
-#define ELF_SHF_WRITE       1u
-#define ELF_SHF_ALLOC       2u
-#define ELF_SHF_EXECINSTR   4u
-#define ELF_SHF_INFO_LINK   0x40u
-#define ELF_SHF_TLS         0x400u
-
-#define ELF_STB_LOCAL       0u
-#define ELF_STB_GLOBAL      1u
-#define ELF_STB_WEAK        2u
-
-#define ELF_STT_NOTYPE      0u
-#define ELF_STT_OBJECT      1u
-#define ELF_STT_FUNC        2u
-#define ELF_STT_SECTION     3u
-#define ELF_STT_TLS         6u
-
-#define ELF_STV_DEFAULT     0u
-#define ELF_STV_HIDDEN      2u
-
-/* AArch64 ELF relocations */
-#define R_AARCH64_ABS64                       257u
-#define R_AARCH64_ABS32                       258u
-#define R_AARCH64_PREL32                      261u
-#define R_AARCH64_ADR_PREL_PG_HI21            275u
-#define R_AARCH64_ADD_ABS_LO12_NC             277u
-#define R_AARCH64_JUMP26                      282u
-#define R_AARCH64_CALL26                      283u
-#define R_AARCH64_LDST32_ABS_LO12_NC          285u
-#define R_AARCH64_LDST64_ABS_LO12_NC          286u
-#define R_AARCH64_ADR_GOT_PAGE                311u
-#define R_AARCH64_LD64_GOT_LO12_NC            312u
-#define R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21   541u
-#define R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC 542u
-#define R_AARCH64_TLSLE_ADD_TPREL_HI12        549u
-#define R_AARCH64_TLSLE_ADD_TPREL_LO12_NC     551u
-
-/* x86-64 ELF relocations */
-#define R_X86_64_64             1u
-#define R_X86_64_PC32           2u
-#define R_X86_64_PLT32          4u
-#define R_X86_64_GOTPCREL       9u
-#define R_X86_64_32             10u
-#define R_X86_64_GOTTPOFF       22u
-#define R_X86_64_TPOFF32        23u
-#define R_X86_64_REX_GOTPCRELX  42u
 
 typedef struct {
     uint16_t e_machine;
@@ -285,10 +202,7 @@ static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
 }
 
 static uint32_t strtab_add(PirByteBuf *st, const char *s) {
-    if (st->len == 0u) pir_bb_u8(st, 0u);
-    uint32_t off = (uint32_t)st->len;
-    pir_bb_append(st, s, strlen(s) + 1u);
-    return off;
+    return pir_bb_strtab_add(st, s);
 }
 
 static uint32_t strtab_add_concat(PirByteBuf *st, const char *a, const char *b) {
@@ -297,36 +211,6 @@ static uint32_t strtab_add_concat(PirByteBuf *st, const char *a, const char *b) 
     pir_bb_append(st, a, strlen(a));
     pir_bb_append(st, b, strlen(b) + 1u);
     return off;
-}
-
-static void emit_shdr(PirByteBuf *out, bool is_64, bool be,
-                      uint32_t sh_name, uint32_t sh_type,
-                      uint64_t sh_flags, uint64_t sh_addr, uint64_t sh_offset,
-                      uint64_t sh_size, uint32_t sh_link, uint32_t sh_info,
-                      uint64_t sh_addralign, uint64_t sh_entsize) {
-    if (is_64) {
-        pir_bb_u32(out, sh_name, be);
-        pir_bb_u32(out, sh_type, be);
-        pir_bb_u64(out, sh_flags, be);
-        pir_bb_u64(out, sh_addr, be);
-        pir_bb_u64(out, sh_offset, be);
-        pir_bb_u64(out, sh_size, be);
-        pir_bb_u32(out, sh_link, be);
-        pir_bb_u32(out, sh_info, be);
-        pir_bb_u64(out, sh_addralign, be);
-        pir_bb_u64(out, sh_entsize, be);
-    } else {
-        pir_bb_u32(out, sh_name, be);
-        pir_bb_u32(out, sh_type, be);
-        pir_bb_u32(out, (uint32_t)sh_flags, be);
-        pir_bb_u32(out, (uint32_t)sh_addr, be);
-        pir_bb_u32(out, (uint32_t)sh_offset, be);
-        pir_bb_u32(out, (uint32_t)sh_size, be);
-        pir_bb_u32(out, sh_link, be);
-        pir_bb_u32(out, sh_info, be);
-        pir_bb_u32(out, (uint32_t)sh_addralign, be);
-        pir_bb_u32(out, (uint32_t)sh_entsize, be);
-    }
 }
 
 static void emit_elf_sym(PirByteBuf *out, PirByteBuf *shndx_out, bool is_64, bool be,
@@ -669,7 +553,6 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
 
         /* Assemble final ELF file buffer */
         uint16_t ehdr_sz = is_64 ? 64u : 52u;
-        uint16_t shdr_sz = is_64 ? 64u : 40u;
         pir_bb_zeros(&file, ehdr_sz); /* Reserve Elf_Ehdr */
 
         for (uint32_t i = 0u; i < nsec; ++i) {
@@ -715,7 +598,7 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
         /* Emit Section Header Table (with gABI extended numbering in shdr[0] when >= 0xFF00) */
         uint64_t sh0_size = (total_shdrs >= ELF_SHN_LORESERVE) ? (uint64_t)total_shdrs : 0u;
         uint32_t sh0_link = (shstrtab_shndx >= ELF_SHN_LORESERVE) ? shstrtab_shndx : 0u;
-        emit_shdr(&file, is_64, be, 0u, ELF_SHT_NULL, 0u, 0u, 0u, sh0_size, sh0_link, 0u, 0u, 0u);
+        pir_elf_emit_shdr(&file, is_64, be, 0u, ELF_SHT_NULL, 0u, 0u, 0u, sh0_size, sh0_link, 0u, 0u, 0u);
         for (uint32_t i = 0u; i < nsec; ++i) {
             const PirObjSec *s = &obj->secs[i];
             uint32_t sht = ELF_SHT_PROGBITS;
@@ -725,32 +608,32 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
             if (s->is_write) shf |= ELF_SHF_WRITE;
             if (s->is_exec)  shf |= ELF_SHF_EXECINSTR;
             if (s->is_tls)   shf |= ELF_SHF_TLS;
-            emit_shdr(&file, is_64, be, sec_name_off[i], sht, shf, 0u, sec_file_off[i], s->len,
-                      0u, 0u, (uint64_t)(s->align ? s->align : 1u), entsz);
+            pir_elf_emit_shdr(&file, is_64, be, sec_name_off[i], sht, shf, 0u, sec_file_off[i], s->len,
+                              0u, 0u, (uint64_t)(s->align ? s->align : 1u), entsz);
         }
         if (emit_note) {
-            emit_shdr(&file, is_64, be, note_name_off, ELF_SHT_PROGBITS, 0u, 0u,
-                      note_file_off, 0u, 0u, 0u, 1u, 0u);
+            pir_elf_emit_shdr(&file, is_64, be, note_name_off, ELF_SHT_PROGBITS, 0u, 0u,
+                              note_file_off, 0u, 0u, 0u, 1u, 0u);
         }
         uint32_t rel_sht   = (!is_64 && ai.use_rel) ? ELF_SHT_REL : ELF_SHT_RELA;
         uint64_t rel_entsz = is_64 ? 24u : (ai.use_rel ? 8u : 12u);
         for (uint32_t i = 0u; i < nsec; ++i) {
             if (rel_bufs[i].len > 0u) {
-                emit_shdr(&file, is_64, be, rel_name_off[i], rel_sht, ELF_SHF_INFO_LINK, 0u,
-                          rel_file_off[i], (uint64_t)rel_bufs[i].len,
-                          symtab_shndx, i + 1u, ptr_al, rel_entsz);
+                pir_elf_emit_shdr(&file, is_64, be, rel_name_off[i], rel_sht, ELF_SHF_INFO_LINK, 0u,
+                                  rel_file_off[i], (uint64_t)rel_bufs[i].len,
+                                  symtab_shndx, i + 1u, ptr_al, rel_entsz);
             }
         }
-        emit_shdr(&file, is_64, be, symtab_name_off, ELF_SHT_SYMTAB, 0u, 0u, symtab_file_off,
-                  (uint64_t)symtab.len, strtab_shndx, first_global, ptr_al, is_64 ? 24u : 16u);
+        pir_elf_emit_shdr(&file, is_64, be, symtab_name_off, ELF_SHT_SYMTAB, 0u, 0u, symtab_file_off,
+                          (uint64_t)symtab.len, strtab_shndx, first_global, ptr_al, is_64 ? 24u : 16u);
         if (need_symtab_shndx) {
-            emit_shdr(&file, is_64, be, symtab_xidx_name_off, ELF_SHT_SYMTAB_SHNDX, 0u, 0u,
-                      symtab_xidx_file_off, (uint64_t)symtab_shndx_bb.len, symtab_shndx, 0u, 4u, 4u);
+            pir_elf_emit_shdr(&file, is_64, be, symtab_xidx_name_off, ELF_SHT_SYMTAB_SHNDX, 0u, 0u,
+                              symtab_xidx_file_off, (uint64_t)symtab_shndx_bb.len, symtab_shndx, 0u, 4u, 4u);
         }
-        emit_shdr(&file, is_64, be, strtab_name_off, ELF_SHT_STRTAB, 0u, 0u, strtab_file_off,
-                  (uint64_t)strtab.len, 0u, 0u, 1u, 0u);
-        emit_shdr(&file, is_64, be, shstrtab_name_off, ELF_SHT_STRTAB, 0u, 0u, shstrtab_file_off,
-                  (uint64_t)shstrtab.len, 0u, 0u, 1u, 0u);
+        pir_elf_emit_shdr(&file, is_64, be, strtab_name_off, ELF_SHT_STRTAB, 0u, 0u, strtab_file_off,
+                          (uint64_t)strtab.len, 0u, 0u, 1u, 0u);
+        pir_elf_emit_shdr(&file, is_64, be, shstrtab_name_off, ELF_SHT_STRTAB, 0u, 0u, shstrtab_file_off,
+                          (uint64_t)shstrtab.len, 0u, 0u, 1u, 0u);
 
         /* Patch Elf_Ehdr at offset 0 */
         uint8_t osabi = (target->os == PIR_OS_FREEBSD)    ? 9u
@@ -759,35 +642,11 @@ bool pir_obj_write_elf(const PirObj *obj, const PirTargetSpec *target, const cha
                                                           : 0u;
         uint32_t eflags = obj->has_elf_flags ? obj->elf_flags : ai.e_flags;
         PirByteBuf hdr = { 0 };
-        uint8_t ident[16] = {
-            0x7Fu, 'E', 'L', 'F',
-            (uint8_t)(is_64 ? 2u : 1u), /* ELFCLASS64 / ELFCLASS32 */
-            (uint8_t)(be ? 2u : 1u),    /* ELFDATA2MSB / ELFDATA2LSB */
-            1u,                         /* EV_CURRENT */
-            osabi,                      /* EI_OSABI */
-            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
-        };
-        pir_bb_append(&hdr, ident, 16u);
-        pir_bb_u16(&hdr, ELF_ET_REL, be);
-        pir_bb_u16(&hdr, ai.e_machine, be);
-        pir_bb_u32(&hdr, 1u, be); /* EV_CURRENT */
-        if (is_64) {
-            pir_bb_u64(&hdr, 0u, be);    /* e_entry */
-            pir_bb_u64(&hdr, 0u, be);    /* e_phoff */
-            pir_bb_u64(&hdr, shoff, be); /* e_shoff */
-        } else {
-            pir_bb_u32(&hdr, 0u, be);              /* e_entry */
-            pir_bb_u32(&hdr, 0u, be);              /* e_phoff */
-            pir_bb_u32(&hdr, (uint32_t)shoff, be); /* e_shoff */
-        }
-        pir_bb_u32(&hdr, eflags, be);
-        pir_bb_u16(&hdr, ehdr_sz, be);
-        pir_bb_u16(&hdr, 0u, be); /* e_phentsize */
-        pir_bb_u16(&hdr, 0u, be); /* e_phnum */
-        pir_bb_u16(&hdr, shdr_sz, be);
-        pir_bb_u16(&hdr, (total_shdrs >= ELF_SHN_LORESERVE) ? 0u : (uint16_t)total_shdrs, be);
-        pir_bb_u16(&hdr, (shstrtab_shndx >= ELF_SHN_LORESERVE)
-                         ? (uint16_t)ELF_SHN_XINDEX : (uint16_t)shstrtab_shndx, be);
+        pir_elf_emit_ehdr(&hdr, is_64, be, osabi, ELF_ET_REL, ai.e_machine,
+                          0u, 0u, shoff, eflags, 0u,
+                          (total_shdrs >= ELF_SHN_LORESERVE) ? 0u : (uint16_t)total_shdrs,
+                          (shstrtab_shndx >= ELF_SHN_LORESERVE)
+                              ? (uint16_t)ELF_SHN_XINDEX : (uint16_t)shstrtab_shndx);
         memcpy(file.data, hdr.data, ehdr_sz);
         free(hdr.data);
 

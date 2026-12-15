@@ -20,6 +20,7 @@
 #include "ir/parser.h"
 #include "ir/printer.h"
 #include "ir/verify.h"
+#include "ld/ld.h"
 #include "lower/lower.h"
 #include "opt/opt.h"
 #include "target/target.h"
@@ -138,6 +139,7 @@ static const char *host_default_triple(void) {
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: pirc [options] <input.pir>\n"
+            "       pirc link [pirld-options] <inputs...> -o <output>\n"
             "  --version           Print version\n"
             "  --print-target-info Print canonical key=value metadata for --target (or host)\n"
             "  --list-targets      List all supported canonical Arch x OS target triples\n"
@@ -400,6 +402,10 @@ static void dump_module_layout(const PirModule *mod, const PirTargetSpec *target
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "link") == 0) {
+        return pir_ld_main_argv(argc - 1, argv + 1);
+    }
+
     bool do_version     = false;
     bool do_print_tinfo = false;
     bool do_list_tgts   = false;

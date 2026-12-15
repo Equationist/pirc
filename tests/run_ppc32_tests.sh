@@ -17,6 +17,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PASS=0
 FAIL=0
 
+. "$(dirname "$0")/lib/host_env.sh"
+
 # Locate PPC32-capable clang assembler/compiler
 PPCCC="${PIRC_PPC32_CC:-}"
 if [ -z "$PPCCC" ]; then
@@ -29,16 +31,8 @@ if [ -z "$PPCCC" ]; then
     done
 fi
 
-# Locate ld.lld for bare-metal PPC32 ELF linking
-PPCLD="${PIRC_PPC32_LD:-}"
-if [ -z "$PPCLD" ]; then
-    for cand in /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
-        if command -v "$cand" >/dev/null 2>&1; then
-            PPCLD="$cand"
-            break
-        fi
-    done
-fi
+# Locate linker (pirld / ld.lld) for bare-metal PPC32 ELF linking
+PPCLD="${PIRC_PPC32_LD:-$(pir_find_ld || true)}"
 
 # Locate qemu-system-ppc (optional live execution)
 QEMU_PPC="${QEMU_PPC:-}"

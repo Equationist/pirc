@@ -33,8 +33,13 @@ fi
 QEMU="${QEMU_S390X:-qemu-system-s390x}"
 command -v "$QEMU" >/dev/null 2>&1 || QEMU=""
 
-S390_LD="$TMP_DIR/s390x_ld"
-cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/s390x_exec/s390x_ld.c -o "$S390_LD"
+. "$(dirname "$0")/lib/host_env.sh"
+
+S390_LD="${PIRC_S390X_LD:-$(pir_find_ld || true)}"
+if [ -z "$S390_LD" ]; then
+    S390_LD="$TMP_DIR/s390x_ld"
+    cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/s390x_exec/s390x_ld.c -o "$S390_LD"
+fi
 
 echo "[s390x gate] Clang: $CLANG  Linker: $S390_LD  QEMU=${QEMU:-none}"
 

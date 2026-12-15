@@ -11,10 +11,8 @@ READELF="$(dirname "$CLANG")/llvm-readelf"
 OBJDUMP="$(dirname "$CLANG")/llvm-objdump"
 [ -x "$OBJDUMP" ] || OBJDUMP=llvm-objdump
 
-LLD=""
-for cand in /usr/local/opt/llvm@17/bin/ld.lld /opt/homebrew/opt/llvm/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld ld.lld; do
-    if command -v "$cand" >/dev/null 2>&1; then LLD="$cand"; break; fi
-done
+. "$(dirname "$0")/lib/host_env.sh"
+LLD="${LLD:-$(pir_find_ld || true)}"
 
 QEMU_RV64="$(command -v qemu-system-riscv64 || true)"
 QEMU_PPC64="$(command -v qemu-system-ppc64 || true)"

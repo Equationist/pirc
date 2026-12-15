@@ -24,14 +24,13 @@ trap 'rm -rf "$TMP"' EXIT
 PIR_TIMEOUT="$TMP/pir_run_timeout"
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror "$ROOT/tests/tools/pir_run_timeout.c" -o "$PIR_TIMEOUT"
 
+. "$ROOT/tests/lib/host_env.sh"
+
 CLANG=""
 for cand in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang; do
     if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then CLANG="$cand"; break; fi
 done
-LLD=""
-for cand in /opt/homebrew/opt/llvm/bin/ld.lld /opt/homebrew/opt/lld/bin/ld.lld /usr/local/opt/llvm/bin/ld.lld /usr/local/opt/llvm@17/bin/ld.lld ld.lld; do
-    if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then LLD="$cand"; break; fi
-done
+LLD="${LLD:-$(pir_find_ld "$ROOT" || true)}"
 
 find_qemu() {
     local name="$1"
@@ -168,12 +167,18 @@ EOF
 # ---------------------------------------------------------------------------
 # 2. Build tiny helper assemblers/linkers (s390x, sparc32, m68k, xtensa)
 # ---------------------------------------------------------------------------
-S390_LD="$TMP/s390x_ld"
-SPARC32_LD="$TMP/sparc32_ld"
+S390_LD="${LLD:-}"
+SPARC32_LD="${LLD:-}"
+if [ -z "$S390_LD" ]; then
+    S390_LD="$TMP/s390x_ld"
+    cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 "$ROOT/tests/s390x_exec/s390x_ld.c" -o "$S390_LD"
+fi
+if [ -z "$SPARC32_LD" ]; then
+    SPARC32_LD="$TMP/sparc32_ld"
+    cc -std=c99 -O2 "$ROOT/tests/sparc32_exec/sparc32_ld.c" -o "$SPARC32_LD"
+fi
 M68K_AS="$TMP/m68k_as"
 XT_ASLD="$TMP/xtensa_as_ld"
-cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 "$ROOT/tests/s390x_exec/s390x_ld.c" -o "$S390_LD"
-cc -std=c99 -O2 "$ROOT/tests/sparc32_exec/sparc32_ld.c" -o "$SPARC32_LD"
 cc -std=c99 -O2 "$ROOT/tests/m68k_exec/m68k_as.c" -o "$M68K_AS"
 cc -std=c99 -O2 "$ROOT/tests/xtensa_exec/xtensa_as_ld.c" -o "$XT_ASLD"
 
