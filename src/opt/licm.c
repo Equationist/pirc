@@ -114,13 +114,13 @@ static PirAliasResult licm_alias_query(const PirModule *mod, const PirFunction *
     return ar;
 }
 
-static bool licm_blk_has_call_or_stackrestore(const PirModule *mod, const PirFunction *fn,
-                                              PirBlockId b, uint32_t start_j) {
+static bool licm_blk_has_call_barrier_or_stackrestore(const PirModule *mod, const PirFunction *fn,
+                                                      PirBlockId b, uint32_t start_j) {
     const PirBlock *blk = &fn->blocks.data[b];
     for (uint32_t j = start_j; j < blk->insts.len; ++j) {
         const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
         if (ins->op == PIR_OP_STACKRESTORE ||
-            (pir_inst_effects(mod, fn, ins) & PIR_EFF_REAL_CALL) != 0u) {
+            (pir_inst_effects(mod, fn, ins) & (PIR_EFF_REAL_CALL | PIR_EFF_MEM_BARRIER)) != 0u) {
             return true;
         }
     }
@@ -130,7 +130,7 @@ static bool licm_blk_has_call_or_stackrestore(const PirModule *mod, const PirFun
 static bool licm_no_call_between_dom_and_loop(const PirModule *mod, const PirFunction *fn,
                                               const PirCfg *cfg, const PirLoop *lp,
                                               PirBlockId dom_blk, uint32_t dom_inst_idx) {
-    if (licm_blk_has_call_or_stackrestore(mod, fn, dom_blk, dom_inst_idx + 1u)) {
+    if (licm_blk_has_call_barrier_or_stackrestore(mod, fn, dom_blk, dom_inst_idx + 1u)) {
         return false;
     }
     uint32_t nb = fn->blocks.len;
@@ -155,7 +155,7 @@ static bool licm_no_call_between_dom_and_loop(const PirModule *mod, const PirFun
     bool safe = true;
     while (top > 0u && safe) {
         PirBlockId cur = stk[--top];
-        if (licm_blk_has_call_or_stackrestore(mod, fn, cur, 0u)) {
+        if (licm_blk_has_call_barrier_or_stackrestore(mod, fn, cur, 0u)) {
             safe = false;
             break;
         }

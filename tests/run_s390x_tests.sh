@@ -29,6 +29,10 @@ if [ -z "$CLANG" ]; then
         fi
     done
 fi
+if [ -z "$CLANG" ] || ! command -v "$CLANG" >/dev/null 2>&1; then
+    echo "ERROR: Clang is required for s390x tests (not found in PATH or Homebrew LLVM). Set CLANG=/path/to/clang to override." >&2
+    exit 1
+fi
 
 QEMU="${QEMU_S390X:-qemu-system-s390x}"
 command -v "$QEMU" >/dev/null 2>&1 || QEMU=""

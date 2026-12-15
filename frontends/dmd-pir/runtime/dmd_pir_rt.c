@@ -445,14 +445,20 @@ typedef struct {
     size_t       used;     /* live entries + tombstones */
     size_t       key_size;
     size_t       val_size;
-    int          key_kind; /* 0 = scalar/bytes, 1 = DSlice (string/array) */
+    int          key_kind; /* 0 = scalar/bytes, >0 = DSlice element size in bytes */
     PirAAHashFn  hash_fn;
     PirAAEqFn    eq_fn;
 } PirAA;
 
+static size_t aa_slice_byte_len(const DSlice *s, int key_kind) {
+    size_t elem_size = (size_t)key_kind;
+    if (s->length > SIZE_MAX / elem_size) _d_oom_error();
+    return s->length * elem_size;
+}
+
 static void aa_free_entry_kv(PirAAEntry *e, int key_kind) {
     if (e->key) {
-        if (key_kind == 1) {
+        if (key_kind > 0) {
             DSlice *ks = (DSlice *)e->key;
             free(ks->ptr);
         }
@@ -479,9 +485,9 @@ static uint64_t aa_hash_key_ex(const void *key, size_t key_size, int key_kind, P
         uint64_t h = hash_fn(key);
         return h ? h : 1;
     }
-    if (key_kind == 1) {
+    if (key_kind > 0) {
         const DSlice *s = (const DSlice *)key;
-        return aa_hash_bytes((const unsigned char *)s->ptr, s->length);
+        return aa_hash_bytes((const unsigned char *)s->ptr, aa_slice_byte_len(s, key_kind));
     }
     return aa_hash_bytes((const unsigned char *)key, key_size);
 }
@@ -490,12 +496,12 @@ static int aa_key_eq_ex(const void *a, const void *b, size_t key_size, int key_k
     if (eq_fn) {
         return eq_fn(a, b) != 0;
     }
-    if (key_kind == 1) {
+    if (key_kind > 0) {
         const DSlice *sa = (const DSlice *)a;
         const DSlice *sb = (const DSlice *)b;
         if (sa->length != sb->length) return 0;
         if (sa->length == 0) return 1;
-        return memcmp(sa->ptr, sb->ptr, sa->length) == 0;
+        return memcmp(sa->ptr, sb->ptr, aa_slice_byte_len(sa, key_kind)) == 0;
     }
     return memcmp(a, b, key_size) == 0;
 }
@@ -562,9 +568,9 @@ void *_d_aa_get_ex(void **aa_ptr, const void *key, size_t keySize, size_t valSiz
             dst->val = calloc(1, aa->val_size ? aa->val_size : 1);
             if (!dst->key || !dst->val) _d_oom_error();
             memcpy(dst->key, key, aa->key_size);
-            if (aa->key_kind == 1) {
+            if (aa->key_kind > 0) {
                 DSlice *ks = (DSlice *)dst->key;
-                ks->ptr = _d_arraydup(1, ks->ptr, ks->length);
+                ks->ptr = _d_arraydup((size_t)aa->key_kind, ks->ptr, ks->length);
             }
             dst->occupied = 1;
             aa->len++;

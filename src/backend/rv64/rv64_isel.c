@@ -4552,7 +4552,8 @@ static bool rv64_vreg_is_sext32_mir(const MFunc *mf, MVReg v, const uint8_t *vre
             switch ((unsigned)ins->op) {
                 case MI_RV32_SRLI: case MI_RV32_SRAI:
                     return (ins->width == 4u) ||
-                           (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm >= 33);
+                           ((ins->op == MI_RV32_SRAI || ins->aux_id == 0u) &&
+                            ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm >= 33);
                 case MI_RV32_ADD: case MI_RV32_ADDI: case MI_RV32_SUB: case MI_RV32_MUL:
                     return ins->width == 4u;
                 case MI_RV32_LD:

@@ -648,7 +648,13 @@ typedef struct NsEnumInfo {
 typedef struct NsRename {
     const char *orig;
     const char *mangled;
+    uint32_t seq;
 } NsRename;
+
+typedef struct NsLocal {
+    const char *name;
+    uint32_t seq;
+} NsLocal;
 
 typedef struct NsCtx {
     PmlSpec *spec;
@@ -662,11 +668,12 @@ typedef struct NsCtx {
     NsFrom *froms;
     uint32_t n_froms;
     uint32_t cap_froms;
-    const char *locals[512];
+    NsLocal locals[512];
     uint32_t n_locals;
     NsRename nested[256];
     uint32_t n_nested;
     uint32_t nested_counter;
+    uint32_t lex_seq;
 } NsCtx;
 
 static const char *ns_mangle(PmlSpec *spec, const char *prefix, const char *name) {
@@ -690,20 +697,33 @@ static bool ns_has_top(const NsCtx *ctx, const char *name) {
     return false;
 }
 
-static bool ns_has_local(const NsCtx *ctx, const char *name) {
-    for (uint32_t i = 0; i < ctx->n_locals; i++) {
-        if (match_exact_name(ctx->spec, ctx->locals[i], name)) return true;
-    }
-    return false;
+static void ns_push_local(NsCtx *ctx, const char *name) {
+    if (!name || !name[0] || ctx->n_locals >= 512) return;
+    ctx->locals[ctx->n_locals].name = name;
+    ctx->locals[ctx->n_locals].seq = ++ctx->lex_seq;
+    ctx->n_locals++;
 }
 
-static const char *ns_lookup_nested(const NsCtx *ctx, const char *name) {
+static uint32_t ns_local_seq(const NsCtx *ctx, const char *name) {
+    for (int32_t i = (int32_t)ctx->n_locals - 1; i >= 0; i--) {
+        if (match_exact_name(ctx->spec, ctx->locals[i].name, name)) return ctx->locals[i].seq;
+    }
+    return 0;
+}
+
+static const char *ns_lookup_nested_seq(const NsCtx *ctx, const char *name, uint32_t *out_seq) {
     for (int32_t i = (int32_t)ctx->n_nested - 1; i >= 0; i--) {
         if (match_exact_name(ctx->spec, ctx->nested[i].orig, name)) {
+            if (out_seq) *out_seq = ctx->nested[i].seq;
             return ctx->nested[i].mangled;
         }
     }
+    if (out_seq) *out_seq = 0;
     return NULL;
+}
+
+static const char *ns_lookup_nested(const NsCtx *ctx, const char *name) {
+    return ns_lookup_nested_seq(ctx, name, NULL);
 }
 
 static const char *ns_lookup_alias(const NsCtx *ctx, const char *alias) {
@@ -754,9 +774,11 @@ static void ns_prescan_block_nested(NsCtx *ctx, Node *blk) {
             if (ctx->n_nested < 256) {
                 ctx->nested[ctx->n_nested].orig = orig;
                 ctx->nested[ctx->n_nested].mangled = mangled;
+                ctx->nested[ctx->n_nested].seq = ++ctx->lex_seq;
                 ctx->n_nested++;
             }
-            if (st->kind == NODE_TYPE_ENUM && st->nkids > 1 && st->kids[1] &&
+            bool is_scoped = (st->kind == NODE_TYPE_ENUM && st->nkids > 3 && st->kids[3] && st->kids[3]->ival != 0);
+            if (st->kind == NODE_TYPE_ENUM && !is_scoped && st->nkids > 1 && st->kids[1] &&
                 st->kids[1]->kind == NODE_LIST) {
                 Node *items = st->kids[1];
                 for (uint32_t k = 0; k < items->nkids; k++) {
@@ -766,6 +788,7 @@ static void ns_prescan_block_nested(NsCtx *ctx, Node *blk) {
                         const char *eorig = it->kids[0]->tag;
                         ctx->nested[ctx->n_nested].orig = eorig;
                         ctx->nested[ctx->n_nested].mangled = ns_mangle(ctx->spec, pbuf, eorig);
+                        ctx->nested[ctx->n_nested].seq = ++ctx->lex_seq;
                         ctx->n_nested++;
                     }
                 }
@@ -806,8 +829,8 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
                 Node *pr = ps->kids[i];
                 if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
                     pr->kids[1] = ns_rewrite_node(ctx, pr->kids[1], false);
-                    if (pr->kids[0] && pr->kids[0]->tag && ctx->n_locals < 512) {
-                        ctx->locals[ctx->n_locals++] = pr->kids[0]->tag;
+                    if (pr->kids[0] && pr->kids[0]->tag) {
+                        ns_push_local(ctx, pr->kids[0]->tag);
                     }
                 }
             }
@@ -816,7 +839,6 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
             n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
         }
         if (n->nkids > 3 && n->kids[3]) {
-            ns_prescan_block_nested(ctx, n->kids[3]);
             n->kids[3] = ns_rewrite_node(ctx, n->kids[3], false);
         }
         ctx->n_locals = saved_locals;
@@ -902,9 +924,45 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
     case NODE_BLOCK_EXPR: {
         uint32_t saved_locals = ctx->n_locals;
         uint32_t saved_nested = ctx->n_nested;
+        ns_prescan_block_nested(ctx, n);
         for (uint32_t i = 0; i < n->nkids; i++) {
             if (n->kids[i]) n->kids[i] = ns_rewrite_node(ctx, n->kids[i], false);
         }
+        ctx->n_locals = saved_locals;
+        ctx->n_nested = saved_nested;
+        return n;
+    }
+
+    case NODE_TRY: {
+        if (n->nkids > 0 && n->kids[0]) n->kids[0] = ns_rewrite_node(ctx, n->kids[0], false);
+        uint32_t saved_locals = ctx->n_locals;
+        uint32_t saved_nested = ctx->n_nested;
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE && n->kids[1]->tag && n->kids[1]->tag[0]) {
+            ns_push_local(ctx, n->kids[1]->tag);
+        }
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
+        ctx->n_locals = saved_locals;
+        ctx->n_nested = saved_nested;
+        return n;
+    }
+
+    case NODE_LAMBDA: {
+        uint32_t saved_locals = ctx->n_locals;
+        uint32_t saved_nested = ctx->n_nested;
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_LIST) {
+            Node *ps = n->kids[0];
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2) {
+                    pr->kids[1] = ns_rewrite_node(ctx, pr->kids[1], false);
+                    if (pr->kids[0] && pr->kids[0]->tag) {
+                        ns_push_local(ctx, pr->kids[0]->tag);
+                    }
+                }
+            }
+        }
+        if (n->nkids > 1 && n->kids[1]) n->kids[1] = ns_rewrite_node(ctx, n->kids[1], false);
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
         ctx->n_locals = saved_locals;
         ctx->n_nested = saved_nested;
         return n;
@@ -914,8 +972,8 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
     case NODE_STATIC_LET: {
         if (n->nkids > 1 && n->kids[1]) n->kids[1] = ns_rewrite_node(ctx, n->kids[1], false);
         if (n->nkids > 2 && n->kids[2]) n->kids[2] = ns_rewrite_node(ctx, n->kids[2], false);
-        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag && ctx->n_locals < 512) {
-            ctx->locals[ctx->n_locals++] = n->kids[0]->tag;
+        if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+            ns_push_local(ctx, n->kids[0]->tag);
         }
         return n;
     }
@@ -928,11 +986,13 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
     case NODE_IDENT: {
         if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
             const char *nm = n->kids[0]->tag;
-            const char *nested_m = ns_lookup_nested(ctx, nm);
-            if (nested_m) {
+            uint32_t lseq = ns_local_seq(ctx, nm);
+            uint32_t nseq = 0;
+            const char *nested_m = ns_lookup_nested_seq(ctx, nm, &nseq);
+            if (nested_m && nseq > lseq) {
                 n->orig_name = nm;
                 n->kids[0] = node_str(a, nested_m);
-            } else if (!ns_has_local(ctx, nm)) {
+            } else if (lseq == 0) {
                 if (ns_has_top(ctx, nm)) {
                     n->orig_name = nm;
                     n->kids[0] = node_str(a, ns_mangle(ctx->spec, ctx->ns_name, nm));
@@ -971,7 +1031,7 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
             n->kids[0]->nkids > 0 && n->kids[0]->kids[0] && n->kids[0]->kids[0]->tag &&
             n->kids[1] && n->kids[1]->tag) {
             const char *base_nm = n->kids[0]->kids[0]->tag;
-            if (!ns_has_local(ctx, base_nm) && !ns_lookup_nested(ctx, base_nm)) {
+            if (ns_local_seq(ctx, base_nm) == 0 && !ns_lookup_nested(ctx, base_nm)) {
                 const char *target = ns_lookup_alias(ctx, base_nm);
                 if (target) {
                     Node *id = node_new(a, NODE_IDENT, 1);
@@ -1051,7 +1111,6 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
     case NODE_CONTINUE:
     case NODE_DEFER:
     case NODE_WITH:
-    case NODE_TRY:
     case NODE_THROW:
     case NODE_TRAP:
     case NODE_ASSERT:
@@ -1060,7 +1119,6 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
     case NODE_BINOP:
     case NODE_UNOP:
     case NODE_TERNARY:
-    case NODE_LAMBDA:
     case NODE_CALL:
     case NODE_INTRINSIC:
     case NODE_TUPLE_GET:
@@ -1116,6 +1174,7 @@ static void ns_collect_enums(const Node *ns, NsEnumInfo **enums, uint32_t *n_enu
     for (uint32_t i = 0; i < decls->nkids; i++) {
         const Node *d = decls->kids[i];
         if (!d || d->kind != NODE_TYPE_ENUM || d->nkids < 2 || !d->kids[0] || !d->kids[0]->tag) continue;
+        if (d->nkids > 3 && d->kids[3] && d->kids[3]->ival != 0) continue;
         const Node *items = d->kids[1];
         if (!items || items->kind != NODE_LIST || items->nkids == 0) continue;
         if (*n_enums >= *cap_enums) {
@@ -1197,7 +1256,8 @@ static Node *resolve_single_namespace(PmlSpec *spec, Node *ns,
             d->kind == NODE_TYPE_ENUM) {
             if (d->kind == NODE_FUNC && match_exact_name(spec, d->kids[0]->tag, "main")) continue;
             ns_add_top(&ctx, d->kids[0]->tag);
-            if (d->kind == NODE_TYPE_ENUM && d->nkids > 1 && d->kids[1] &&
+            bool is_scoped = (d->kind == NODE_TYPE_ENUM && d->nkids > 3 && d->kids[3] && d->kids[3]->ival != 0);
+            if (d->kind == NODE_TYPE_ENUM && !is_scoped && d->nkids > 1 && d->kids[1] &&
                 d->kids[1]->kind == NODE_LIST) {
                 Node *items = d->kids[1];
                 for (uint32_t k = 0; k < items->nkids; k++) {
@@ -1530,6 +1590,7 @@ typedef struct WithCtx {
     bool failed;
     WithFrame withs[64];
     uint32_t n_withs;
+    uint32_t with_floor;
     const char *locals[512];
     uint32_t n_locals;
     uint32_t with_counter;
@@ -1627,6 +1688,47 @@ static Node *with_walk(WithCtx *ctx, Node *n) {
         return n;
     }
 
+    case NODE_TRY: {
+        if (n->nkids > 0 && n->kids[0]) n->kids[0] = with_walk(ctx, n->kids[0]);
+        uint32_t saved_locals = ctx->n_locals;
+        sema_push_scope(ctx->sema);
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE && n->kids[1]->tag && n->kids[1]->tag[0]) {
+            sema_define(ctx->sema, n->kids[1]->tag, SYM_VAR, ctx->sema->ty_ptr_void);
+            if (ctx->n_locals < 512) ctx->locals[ctx->n_locals++] = n->kids[1]->tag;
+        }
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = with_walk(ctx, n->kids[2]);
+        sema_pop_scope(ctx->sema);
+        ctx->n_locals = saved_locals;
+        return n;
+    }
+
+    case NODE_LAMBDA: {
+        uint32_t saved_locals = ctx->n_locals;
+        uint32_t saved_withs = ctx->n_withs;
+        uint32_t saved_floor = ctx->with_floor;
+        ctx->with_floor = ctx->n_withs;
+        sema_push_scope(ctx->sema);
+        Node *params = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (params && params->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < params->nkids; i++) {
+                Node *pr = params->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 2 && pr->kids[0] && pr->kids[0]->tag) {
+                    Type *pt = sema_resolve_type_node(ctx->sema, pr->kids[1]);
+                    sema_define(ctx->sema, pr->kids[0]->tag, SYM_PARAM, pt);
+                    if (ctx->n_locals < 512) ctx->locals[ctx->n_locals++] = pr->kids[0]->tag;
+                }
+            }
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = with_walk(ctx, n->kids[2]);
+        }
+        sema_pop_scope(ctx->sema);
+        ctx->n_locals = saved_locals;
+        ctx->n_withs = saved_withs;
+        ctx->with_floor = saved_floor;
+        return n;
+    }
+
     case NODE_LET:
     case NODE_STATIC_LET: {
         if (n->nkids > 2 && n->kids[2]) {
@@ -1668,26 +1770,29 @@ static Node *with_walk(WithCtx *ctx, Node *n) {
             ctx->failed = true;
             return n;
         }
-        if (!rec_ty->name || !rec_ty->name[0]) {
-            fprintf(ctx->err, "pirboot:%u:%u: error: With expression requires named struct/record type\n",
-                    n->line, n->col);
-            ctx->failed = true;
-            return n;
-        }
         char wbuf[64];
         snprintf(wbuf, sizeof(wbuf), "__w%u", ctx->with_counter++);
         const char *wname = intern_s(&ctx->spec->intern, wbuf);
 
-        Node *tn_named = node_new(a, NODE_TY_NAMED, 1);
-        tn_named->kids[0] = node_str(a, rec_ty->name);
-        Node *tn_ptr = node_new(a, NODE_TY_PTR, 1);
-        tn_ptr->kids[0] = tn_named;
+        bool is_anon = (!rec_ty->name || !rec_ty->name[0] ||
+                        strncmp(rec_ty->name, "__anon_", 7) == 0 ||
+                        strncmp(rec_ty->name, "__tuple_", 8) == 0);
+        Node *let_ty = NULL;
+        if (is_anon) {
+            let_ty = node_new(a, NODE_TY_INFER, 0);
+        } else {
+            Node *tn_named = node_new(a, NODE_TY_NAMED, 1);
+            tn_named->kids[0] = node_str(a, rec_ty->name);
+            Node *tn_ptr = node_new(a, NODE_TY_PTR, 1);
+            tn_ptr->kids[0] = tn_named;
+            let_ty = tn_ptr;
+        }
 
         Node *let_w = node_new(a, NODE_LET, 3);
         let_w->line = n->line;
         let_w->col = n->col;
         let_w->kids[0] = node_str(a, wname);
-        let_w->kids[1] = tn_ptr;
+        let_w->kids[1] = let_ty;
         let_w->kids[2] = ptr_expr;
 
         if (ctx->n_withs >= 64) {
@@ -1722,10 +1827,10 @@ static Node *with_walk(WithCtx *ctx, Node *n) {
     }
 
     case NODE_IDENT: {
-        if (ctx->n_withs > 0 && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+        if (ctx->n_withs > ctx->with_floor && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
             const char *cand = n->orig_name ? n->orig_name : n->kids[0]->tag;
             const char *ccand = sema_canon(ctx->sema, cand);
-            for (int32_t wi = (int32_t)ctx->n_withs - 1; wi >= 0; wi--) {
+            for (int32_t wi = (int32_t)ctx->n_withs - 1; wi >= (int32_t)ctx->with_floor; wi--) {
                 const WithFrame *wf = &ctx->withs[wi];
                 bool shadowed = false;
                 for (uint32_t li = wf->local_floor; li < ctx->n_locals; li++) {
@@ -2340,13 +2445,43 @@ static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
         return n;
     }
 
-    for (uint32_t i = 0; i < n->nkids; i++) {
-        if (n->kids[i]) {
-            n->kids[i] = hoist_walk(ctx, n->kids[i], in_block);
+    if (n->kind == NODE_TRY) {
+        if (n->nkids > 0 && n->kids[0]) n->kids[0] = hoist_walk(ctx, n->kids[0], in_block);
+        uint32_t saved_statics = ctx->n_statics;
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE && n->kids[1]->tag && n->kids[1]->tag[0]) {
+            if (ctx->n_statics < 512) {
+                ctx->static_map[ctx->n_statics].local_name = n->kids[1]->tag;
+                ctx->static_map[ctx->n_statics].global_name = NULL;
+                ctx->n_statics++;
+            }
         }
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = hoist_walk(ctx, n->kids[2], in_block);
+        ctx->n_statics = saved_statics;
+        return n;
     }
 
     if (n->kind == NODE_LAMBDA) {
+        uint32_t saved_statics = ctx->n_statics;
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = hoist_walk(ctx, n->kids[0], false);
+            if (n->kids[0]->kind == NODE_LIST) {
+                for (uint32_t i = 0; i < n->kids[0]->nkids; i++) {
+                    Node *pr = n->kids[0]->kids[i];
+                    if (pr && pr->kind == NODE_PARAM && pr->nkids >= 1 && pr->kids[0] && pr->kids[0]->tag) {
+                        if (ctx->n_statics < 512) {
+                            ctx->static_map[ctx->n_statics].local_name = pr->kids[0]->tag;
+                            ctx->static_map[ctx->n_statics].global_name = NULL;
+                            ctx->n_statics++;
+                        }
+                    }
+                }
+            }
+        }
+        if (n->nkids > 1 && n->kids[1]) n->kids[1] = hoist_walk(ctx, n->kids[1], false);
+        if (n->nkids > 2 && n->kids[2]) n->kids[2] = hoist_walk(ctx, n->kids[2], false);
+        if (n->nkids > 3 && n->kids[3]) n->kids[3] = hoist_walk(ctx, n->kids[3], false);
+        ctx->n_statics = saved_statics;
+
         char lbuf[64];
         snprintf(lbuf, sizeof(lbuf), "__lambda_%u", ctx->lambda_counter++);
         const char *lname = intern_s(&ctx->spec->intern, lbuf);
@@ -2400,6 +2535,12 @@ static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
         ao->col = n->col;
         ao->kids[0] = id;
         return ao;
+    }
+
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i]) {
+            n->kids[i] = hoist_walk(ctx, n->kids[i], in_block);
+        }
     }
 
     return n;

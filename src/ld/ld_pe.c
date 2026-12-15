@@ -78,12 +78,11 @@ static char *coff_read_name8(const uint8_t name8[8], const uint8_t *strtab, size
         memcpy(num, name8 + 1u, 7u);
         num[7] = '\0';
         size_t off = (size_t)strtoull(num, NULL, 10);
-        if (strtab && off < strtab_sz) return pir_ld_strdup((const char *)(strtab + off));
+        if (strtab && off < strtab_sz) return pir_strtab_dup(strtab, strtab_sz, off);
     }
     if (!is_sec && pir_buf_read_u32(name8, false) == 0u) {
         uint32_t off = pir_buf_read_u32(name8 + 4u, false);
-        if (strtab && (size_t)off < strtab_sz) return pir_ld_strdup((const char *)(strtab + off));
-        return pir_ld_strdup("");
+        return pir_strtab_dup(strtab, strtab_sz, (size_t)off);
     }
     size_t n = 8u;
     while (n > 0u && name8[n - 1u] == 0u) n--;
@@ -124,17 +123,25 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
 
     const uint8_t *strtab = NULL;
     size_t strtab_sz = 0u;
-    if (sym_off > 0u && (size_t)sym_off + (size_t)nsyms * 18u + 4u <= len) {
-        size_t soff = (size_t)sym_off + (size_t)nsyms * 18u;
-        uint32_t ssz = pir_buf_read_u32(raw + soff, false);
-        if (soff + (size_t)ssz <= len) {
-            strtab    = raw + soff;
-            strtab_sz = (size_t)ssz;
+    uint64_t sym_bytes = 0u;
+    bool symtab_in_range = (sym_off > 0u) &&
+                           pir_mul_u64_ok((uint64_t)nsyms, 18u, &sym_bytes) &&
+                           pir_range_ok(len, (uint64_t)sym_off, sym_bytes);
+    if (symtab_in_range) {
+        uint64_t soff = (uint64_t)sym_off + sym_bytes;
+        if (pir_range_ok(len, soff, 4u)) {
+            uint32_t ssz = pir_buf_read_u32(raw + (size_t)soff, false);
+            if (pir_range_ok(len, soff, (uint64_t)ssz)) {
+                strtab    = raw + (size_t)soff;
+                strtab_sz = (size_t)ssz;
+            }
         }
     }
 
-    size_t sec_hdr_off = 20u + (size_t)opt_sz;
-    if (sec_hdr_off + (size_t)nsec * 40u > len) {
+    uint64_t sec_hdr_off = 20u + (uint64_t)opt_sz;
+    uint64_t sec_hdr_bytes = 0u;
+    if (!pir_mul_u64_ok((uint64_t)nsec, 40u, &sec_hdr_bytes) ||
+        !pir_range_ok(len, sec_hdr_off, sec_hdr_bytes)) {
         pir_ld_error(ctx, "'%s': COFF section headers exceed file size", obj->path);
         return false;
     }
@@ -144,7 +151,7 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
     if (!obj->secs) abort();
 
     for (uint32_t i = 0u; i < nsec; ++i) {
-        const uint8_t *sh = raw + sec_hdr_off + (size_t)i * 40u;
+        const uint8_t *sh = raw + (size_t)sec_hdr_off + (size_t)i * 40u;
         uint32_t raw_sz  = pir_buf_read_u32(sh + 16u, false);
         uint32_t raw_off = pir_buf_read_u32(sh + 20u, false);
         uint32_t rel_off = pir_buf_read_u32(sh + 24u, false);
@@ -174,7 +181,7 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         s->flags = fl;
 
         if ((fl & LD_SEC_NOBITS) == 0u && raw_sz > 0u && raw_off > 0u) {
-            if ((size_t)raw_off + raw_sz > len) {
+            if (!pir_range_ok(len, (uint64_t)raw_off, (uint64_t)raw_sz)) {
                 pir_ld_error(ctx, "'%s': section '%s' exceeds file size", obj->path, s->name);
                 return false;
             }
@@ -183,12 +190,21 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
 
         uint32_t nrel = nrel16;
         uint32_t rstart = 0u;
-        if ((chars & COFF_SCN_LNK_NRELOC_OVFL) != 0u && nrel16 == 0xFFFFu &&
-            (size_t)rel_off + 10u <= len) {
+        if ((chars & COFF_SCN_LNK_NRELOC_OVFL) != 0u && nrel16 == 0xFFFFu) {
+            if (!pir_range_ok(len, (uint64_t)rel_off, 10u)) {
+                pir_ld_error(ctx, "'%s': extended COFF relocation header out of bounds", obj->path);
+                return false;
+            }
             nrel   = pir_buf_read_u32(raw + rel_off, false);
             rstart = 1u;
         }
-        if (nrel > rstart && (size_t)rel_off + (size_t)nrel * 10u <= len) {
+        if (nrel > rstart) {
+            uint64_t rel_bytes = 0u;
+            if (!pir_mul_u64_ok((uint64_t)nrel, 10u, &rel_bytes) ||
+                !pir_range_ok(len, (uint64_t)rel_off, rel_bytes)) {
+                pir_ld_error(ctx, "'%s': COFF relocations for '%s' exceed file size", obj->path, s->name);
+                return false;
+            }
             for (uint32_t ri = rstart; ri < nrel; ++ri) {
                 const uint8_t *re = raw + rel_off + (size_t)ri * 10u;
                 PirLdReloc r;
@@ -203,7 +219,11 @@ bool pir_ld_pe_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
     }
 
     /* Parse COFF symbol table (keep 1-to-1 indexing with raw slots so relocation sym_idx works directly!) */
-    if (nsyms > 0u && sym_off > 0u && (size_t)sym_off + (size_t)nsyms * 18u <= len) {
+    if (nsyms > 0u) {
+        if (!symtab_in_range) {
+            pir_ld_error(ctx, "'%s': COFF symbol table exceeds file size", obj->path);
+            return false;
+        }
         obj->sym_len = nsyms;
         obj->syms    = (PirLdInSym *)calloc(nsyms, sizeof(PirLdInSym));
         if (!obj->syms) abort();
@@ -318,13 +338,42 @@ typedef struct {
     bool     need_stub;
 } PeImpEntry;
 
-static uint64_t pe_resolve_sym(PirLdCtx *ctx, const PirLdObj *o, uint32_t sym_idx,
-                               uint32_t *out_sec_num, uint64_t *out_sec_base,
-                               bool *out_is_imp_stub, uint32_t *out_gi, bool *ok) {
+static const PirLdGlobal *pe_follow_weak_alias(const PirLdCtx *ctx, const PirLdGlobal *g) {
+    const PirLdGlobal *cur = g;
+    for (unsigned hop = 0u; hop < 16u; ++hop) {
+        if (!cur || cur->state != LD_G_UNDEF || !cur->is_weak || cur->obj_idx >= ctx->obj_len) {
+            return (hop > 0u) ? cur : NULL;
+        }
+        const PirLdObj *o = &ctx->objs[cur->obj_idx];
+        if (cur->sym_idx >= o->sym_len || o->syms[cur->sym_idx].kind != LD_SYM_WEAK_ALIAS) {
+            return NULL;
+        }
+        uint32_t ali = o->syms[cur->sym_idx].alias_sym_idx;
+        if (ali >= o->sym_len || o->syms[ali].global_idx >= ctx->global_len) {
+            return NULL;
+        }
+        const PirLdGlobal *nxt = &ctx->globals[o->syms[ali].global_idx];
+        if (nxt == cur) return NULL;
+        cur = nxt;
+    }
+    return NULL;
+}
+
+static uint64_t pe_resolve_sym_depth(PirLdCtx *ctx, const PirLdObj *o, uint32_t sym_idx,
+                                     const uint32_t *pe_sec_num,
+                                     uint32_t *out_sec_num, uint64_t *out_sec_base,
+                                     bool *out_is_imp_stub, bool *out_is_abs,
+                                     uint32_t *out_gi, bool *ok, unsigned depth) {
     *out_sec_num     = 1u;
     *out_sec_base    = 0u;
     *out_is_imp_stub = false;
+    *out_is_abs      = false;
     *out_gi          = UINT32_MAX;
+    if (depth >= 16u) {
+        pir_ld_error(ctx, "'%s': cyclic COFF weak external alias", o->path);
+        *ok = false;
+        return 0u;
+    }
     if (sym_idx >= o->sym_len) {
         pir_ld_error(ctx, "'%s': invalid COFF symbol index %u", o->path, sym_idx);
         *ok = false;
@@ -332,11 +381,15 @@ static uint64_t pe_resolve_sym(PirLdCtx *ctx, const PirLdObj *o, uint32_t sym_id
     }
     const PirLdInSym *sy = &o->syms[sym_idx];
     if (sy->bind == LD_BIND_LOCAL) {
-        if (sy->kind == LD_SYM_ABS) return sy->value;
+        if (sy->kind == LD_SYM_ABS) {
+            *out_is_abs = true;
+            return sy->value;
+        }
         if (sy->sec_idx < o->sec_len && o->secs[sy->sec_idx].out_sec >= 0) {
             const PirLdInSec *s = &o->secs[sy->sec_idx];
-            *out_sec_num  = (uint32_t)s->out_sec + 1u;
-            *out_sec_base = ctx->out_secs[s->out_sec].vaddr;
+            int32_t os = s->out_sec;
+            *out_sec_num  = (pe_sec_num && pe_sec_num[os] > 0u) ? pe_sec_num[os] : 1u;
+            *out_sec_base = ctx->out_secs[os].vaddr;
             return s->vaddr + sy->value;
         }
         return sy->value;
@@ -348,17 +401,22 @@ static uint64_t pe_resolve_sym(PirLdCtx *ctx, const PirLdObj *o, uint32_t sym_id
             const PirLdObj *do_ = &ctx->objs[g->obj_idx];
             if (g->sec_idx < do_->sec_len && do_->secs[g->sec_idx].out_sec >= 0) {
                 int32_t os = do_->secs[g->sec_idx].out_sec;
-                *out_sec_num  = (uint32_t)os + 1u;
+                *out_sec_num  = (pe_sec_num && pe_sec_num[os] > 0u) ? pe_sec_num[os] : 1u;
                 *out_sec_base = ctx->out_secs[os].vaddr;
             }
             return g->value;
         }
         if (g->state == LD_G_COMMON && g->out_sec >= 0) {
-            *out_sec_num  = (uint32_t)g->out_sec + 1u;
-            *out_sec_base = ctx->out_secs[g->out_sec].vaddr;
+            int32_t os = g->out_sec;
+            *out_sec_num  = (pe_sec_num && pe_sec_num[os] > 0u) ? pe_sec_num[os] : 1u;
+            *out_sec_base = ctx->out_secs[os].vaddr;
             return g->value;
         }
-        if (g->state == LD_G_ABS || g->state == LD_G_LINKER) {
+        if (g->state == LD_G_ABS) {
+            *out_is_abs = true;
+            return g->value;
+        }
+        if (g->state == LD_G_LINKER) {
             return g->value;
         }
         if (g->state == LD_G_DYLIB) {
@@ -367,13 +425,31 @@ static uint64_t pe_resolve_sym(PirLdCtx *ctx, const PirLdObj *o, uint32_t sym_id
         }
     }
     if (sy->kind == LD_SYM_WEAK_ALIAS && sy->alias_sym_idx < o->sym_len) {
-        return pe_resolve_sym(ctx, o, sy->alias_sym_idx, out_sec_num, out_sec_base,
-                              out_is_imp_stub, out_gi, ok);
+        return pe_resolve_sym_depth(ctx, o, sy->alias_sym_idx, pe_sec_num,
+                                    out_sec_num, out_sec_base, out_is_imp_stub, out_is_abs,
+                                    out_gi, ok, depth + 1u);
     }
     if (sy->bind == LD_BIND_WEAK || ctx->allow_undef) return 0u;
     pir_ld_error(ctx, "undefined symbol '%s' referenced from '%s'", sy->name, o->path);
     *ok = false;
     return 0u;
+}
+
+static uint64_t pe_reloc_width(bool is_arm64, uint32_t rtype) {
+    if (!is_arm64) {
+        switch (rtype) {
+            case IMAGE_REL_AMD64_ABSOLUTE: return 0u;
+            case IMAGE_REL_AMD64_ADDR64:   return 8u;
+            case IMAGE_REL_AMD64_SECTION:  return 2u;
+            default:                       return 4u;
+        }
+    }
+    switch (rtype) {
+        case IMAGE_REL_ARM64_ABSOLUTE: return 0u;
+        case IMAGE_REL_ARM64_ADDR64:   return 8u;
+        case IMAGE_REL_ARM64_SECTION:  return 2u;
+        default:                       return 4u;
+    }
 }
 
 bool pir_ld_pe_link(PirLdCtx *ctx) {
@@ -382,26 +458,30 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     const uint64_t sec_align  = 0x1000u;
     const uint64_t file_align = 0x200u;
 
-    /* 1. Resolve COFF weak externals that have no strong definition */
+    /* 1. Resolve COFF weak externals that have no strong definition (deferring COMMON until placed) */
     for (uint32_t i = 0u; i < ctx->global_len; ++i) {
         PirLdGlobal *g = &ctx->globals[i];
-        if (g->state == LD_G_UNDEF && g->is_weak && g->obj_idx < ctx->obj_len) {
-            const PirLdObj *o = &ctx->objs[g->obj_idx];
-            if (g->sym_idx < o->sym_len && o->syms[g->sym_idx].kind == LD_SYM_WEAK_ALIAS) {
-                uint32_t ali = o->syms[g->sym_idx].alias_sym_idx;
-                if (ali < o->sym_len && o->syms[ali].global_idx < ctx->global_len) {
-                    const PirLdGlobal *ag = &ctx->globals[o->syms[ali].global_idx];
-                    if (ag->state != LD_G_UNDEF) {
-                        g->state   = ag->state;
-                        g->obj_idx = ag->obj_idx;
-                        g->sym_idx = ag->sym_idx;
-                        g->sec_idx = ag->sec_idx;
-                        g->value   = ag->value;
-                    }
-                }
-            }
+        if (g->state != LD_G_UNDEF || !g->is_weak || g->obj_idx >= ctx->obj_len) continue;
+        const PirLdGlobal *ag = pe_follow_weak_alias(ctx, g);
+        if (!ag || ag->state == LD_G_UNDEF || ag->state == LD_G_COMMON) continue;
+        g->state   = ag->state;
+        g->obj_idx = ag->obj_idx;
+        g->sym_idx = ag->sym_idx;
+        g->sec_idx = ag->sec_idx;
+        g->value   = ag->value;
+        if (ag->state == LD_G_DYLIB) {
+            g->dylib_idx      = ag->dylib_idx;
+            free(g->import_name);
+            g->import_name    = ag->import_name ? pir_ld_strdup(ag->import_name) : NULL;
+            g->import_hint    = ag->import_hint;
+            g->import_by_ord  = ag->import_by_ord;
+            g->import_is_data = ag->import_is_data;
+            g->is_func        = ag->is_func;
         }
     }
+
+    /* Run section garbage collection after weak external aliases are resolved */
+    pir_ld_gc_sections(ctx);
 
     /* 2. Collect input sections grouped into .text, .rdata, .data, .tls, .bss (sorted by $ suffix) */
     uint32_t o_text  = pir_ld_add_out_sec(ctx, ".text",  NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
@@ -454,13 +534,43 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         g->out_off = pir_ld_osec_append(&ctx->out_secs[o_bss], NULL, g->common_size, g->common_align, true);
     }
 
+    /* Resolve weak aliases targeting COMMON symbols to the target's placed .bss slot */
+    for (uint32_t i = 0u; i < ctx->global_len; ++i) {
+        PirLdGlobal *g = &ctx->globals[i];
+        if (g->state != LD_G_UNDEF || !g->is_weak || g->obj_idx >= ctx->obj_len) continue;
+        const PirLdGlobal *ag = pe_follow_weak_alias(ctx, g);
+        if (ag && ag->state == LD_G_COMMON && ag->out_sec >= 0) {
+            g->state   = LD_G_COMMON;
+            g->out_sec = ag->out_sec;
+            g->out_off = ag->out_off;
+        }
+    }
+
     /* Provide _tls_index in .data if .tls is non-empty or _tls_index is referenced */
-    bool has_tls = (ctx->out_secs[o_tls].len > 0u);
+    bool has_tls_data = (ctx->out_secs[o_tls].len > 0u);
+    bool has_tls      = has_tls_data;
     uint64_t tls_index_off = 0u;
     uint32_t tls_idx_gi = pir_ld_global_find(ctx, "_tls_index");
     if (has_tls || (tls_idx_gi != UINT32_MAX && ctx->globals[tls_idx_gi].state == LD_G_UNDEF)) {
         tls_index_off = pir_ld_osec_append(&ctx->out_secs[o_data], NULL, 4u, 4u, false);
         has_tls = true;
+    }
+
+    /* Mark any LD_G_DYLIB global referenced by a live relocation (e.g. same-obj weak alias to import) */
+    for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
+        const PirLdObj *o = &ctx->objs[oi];
+        for (uint32_t si = 0u; si < o->sec_len; ++si) {
+            const PirLdInSec *s = &o->secs[si];
+            if (s->out_sec < 0) continue;
+            for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
+                uint32_t sym_idx = s->relocs[ri].sym_idx;
+                if (sym_idx >= o->sym_len) continue;
+                uint32_t gi = o->syms[sym_idx].global_idx;
+                if (gi < ctx->global_len && ctx->globals[gi].state == LD_G_DYLIB) {
+                    ctx->globals[gi].referenced = true;
+                }
+            }
+        }
     }
 
     /* 3. Collect referenced DLL imports & reserve stubs in .text */
@@ -522,11 +632,17 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         PirLdOutSec *idos = &ctx->out_secs[o_idata];
         idos->vaddr = image_base + idata_rva;
 
-        /* Count unique used DLLs */
-        uint32_t used_dlls[64];
+        /* Build unique DLL list strictly from active imps[] (no empty IMAGE_IMPORT_DESCRIPTOR) */
+        uint32_t *used_dlls = (uint32_t *)malloc((size_t)(ctx->dylib_len ? ctx->dylib_len : 1u) * sizeof(uint32_t));
+        if (!used_dlls) abort();
         uint32_t ndlls = 0u;
-        for (uint32_t d = 0u; d < ctx->dylib_len && ndlls < 64u; ++d) {
-            if (ctx->dylibs[d].used) used_dlls[ndlls++] = d;
+        for (uint32_t d = 0u; d < ctx->dylib_len; ++d) {
+            for (uint32_t ii = 0u; ii < imp_len; ++ii) {
+                if (imps[ii].dylib_idx == d) {
+                    used_dlls[ndlls++] = d;
+                    break;
+                }
+            }
         }
 
         /* Layout inside .idata:
@@ -588,7 +704,16 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         (void)pir_ld_osec_append(idos, id.data, id.len, 8u, false);
         idata_sz = (uint32_t)id.len;
         free(id.data);
+        free(used_dlls);
         cur_rva += pir_align_up_u64(idos->len, sec_align);
+    }
+
+    /* Precompute 1-based PE section numbers for non-empty output sections (matches emitted table) */
+    uint32_t *pe_sec_num = (uint32_t *)calloc(ctx->out_sec_len + 2u, sizeof(uint32_t));
+    if (!pe_sec_num) abort();
+    uint32_t next_pe_sec = 1u;
+    for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
+        if (ctx->out_secs[i].len > 0u) pe_sec_num[i] = next_pe_sec++;
     }
 
     /* 5. Finalize all input section & global addresses, and emit import call stubs */
@@ -650,13 +775,13 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     uint32_t brel_len = 0u, brel_cap = 0u;
     bool ok = true;
 
-    /* Populate IMAGE_TLS_DIRECTORY64 and record its 3 internal VA pointers as base relocs */
+    /* Populate IMAGE_TLS_DIRECTORY64 and record internal VA pointers as base relocs */
     uint32_t tls_dir_rva = 0u;
     if (has_tls) {
         tls_dir_rva = (uint32_t)((ctx->out_secs[o_rdata].vaddr + tls_dir_off) - image_base);
         uint8_t *td = ctx->out_secs[o_rdata].buf + tls_dir_off;
-        uint64_t tls_start = ctx->out_secs[o_tls].vaddr;
-        uint64_t tls_end   = tls_start + ctx->out_secs[o_tls].len;
+        uint64_t tls_start  = has_tls_data ? ctx->out_secs[o_tls].vaddr : 0u;
+        uint64_t tls_end    = has_tls_data ? (tls_start + ctx->out_secs[o_tls].len) : 0u;
         uint64_t tls_idx_va = ctx->out_secs[o_data].vaddr + tls_index_off;
         pir_buf_patch_u64(td + 0u,  tls_start,  false);
         pir_buf_patch_u64(td + 8u,  tls_end,    false);
@@ -664,7 +789,8 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         pir_buf_patch_u64(td + 24u, 0u,         false); /* AddressOfCallBacks */
         pir_buf_patch_u32(td + 32u, 0u,         false); /* SizeOfZeroFill */
         pir_buf_patch_u32(td + 36u, 0u,         false); /* Characteristics */
-        for (uint64_t k = 0u; k < 3u; ++k) {
+        uint64_t first_rel = has_tls_data ? 0u : 2u;
+        for (uint64_t k = first_rel; k < 3u; ++k) {
             if (brel_len == brel_cap) {
                 brel_cap = brel_cap ? brel_cap * 2u : 32u;
                 baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
@@ -684,16 +810,19 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
 
             for (uint32_t ri = 0u; ri < ts->reloc_len; ++ri) {
                 const PirLdReloc *r = &ts->relocs[ri];
-                if (r->offset > ts->size) {
-                    pir_ld_error(ctx, "'%s': COFF reloc offset out of bounds", o->path);
+                uint64_t rwidth = pe_reloc_width(is_arm64, r->type);
+                if (!pir_ld_reloc_in_bounds(ctx, o, r->offset, rwidth, ts->size)) {
                     ok = false;
                     continue;
                 }
                 uint32_t sec_num = 1u;
                 uint64_t sec_base = 0u;
                 bool is_imp = false;
+                bool is_abs = false;
                 uint32_t gi = UINT32_MAX;
-                uint64_t S = pe_resolve_sym(ctx, o, r->sym_idx, &sec_num, &sec_base, &is_imp, &gi, &ok);
+                uint64_t S = pe_resolve_sym_depth(ctx, o, r->sym_idx, pe_sec_num,
+                                                  &sec_num, &sec_base, &is_imp, &is_abs,
+                                                  &gi, &ok, 0u);
                 uint64_t P = ts->vaddr + r->offset;
                 uint8_t *loc = os->buf + ts->out_off + r->offset;
                 (void)is_imp; (void)gi;
@@ -705,7 +834,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                         case IMAGE_REL_AMD64_ADDR64: {
                             uint64_t add = pir_buf_read_u64(loc, false);
                             pir_buf_patch_u64(loc, S + add, false);
-                            if (S != 0u) {
+                            if (S != 0u && !is_abs) {
                                 if (brel_len == brel_cap) {
                                     brel_cap = brel_cap ? brel_cap * 2u : 32u;
                                     baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
@@ -716,13 +845,17 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                             break;
                         }
                         case IMAGE_REL_AMD64_ADDR32: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)(S + add), false);
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = S + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
                             break;
                         }
                         case IMAGE_REL_AMD64_ADDR32NB: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((S - image_base) + add), false);
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = (S - image_base) + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
                             break;
                         }
                         case IMAGE_REL_AMD64_REL32:
@@ -733,7 +866,9 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                         case IMAGE_REL_AMD64_REL32_5: {
                             uint64_t extra = (uint64_t)(r->type - IMAGE_REL_AMD64_REL32);
                             int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + add - (int64_t)(P + 4u + extra)), false);
+                            int64_t diff = (int64_t)S + add - (int64_t)(P + 4u + extra);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         case IMAGE_REL_AMD64_SECTION:
@@ -756,7 +891,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                         case IMAGE_REL_ARM64_ADDR64: {
                             uint64_t add = pir_buf_read_u64(loc, false);
                             pir_buf_patch_u64(loc, S + add, false);
-                            if (S != 0u) {
+                            if (S != 0u && !is_abs) {
                                 if (brel_len == brel_cap) {
                                     brel_cap = brel_cap ? brel_cap * 2u : 32u;
                                     baserelocs = (uint64_t *)realloc(baserelocs, (size_t)brel_cap * sizeof(uint64_t));
@@ -767,29 +902,39 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                             break;
                         }
                         case IMAGE_REL_ARM64_ADDR32: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)(S + add), false);
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = S + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
                             break;
                         }
                         case IMAGE_REL_ARM64_ADDR32NB: {
-                            uint32_t add = pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((S - image_base) + add), false);
+                            int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            uint64_t val = (S - image_base) + (uint64_t)add;
+                            if (!pir_ld_check_urange(ctx, o, val, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)val, false);
                             break;
                         }
                         case IMAGE_REL_ARM64_REL32: {
                             int64_t add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + add - (int64_t)(P + 4u)), false);
+                            int64_t diff = (int64_t)S + add - (int64_t)(P + 4u);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         case IMAGE_REL_ARM64_BRANCH26: {
+                            int64_t diff_b = (int64_t)S - (int64_t)P;
+                            if (!pir_ld_check_srange(ctx, o, diff_b, 28u, 3u)) { ok = false; break; }
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            int64_t diff = ((int64_t)S - (int64_t)P) >> 2;
+                            int64_t diff = diff_b >> 2;
                             pir_buf_patch_u32(loc, (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu), false);
                             break;
                         }
                         case IMAGE_REL_ARM64_BRANCH19: {
+                            int64_t diff_b = (int64_t)S - (int64_t)P;
+                            if (!pir_ld_check_srange(ctx, o, diff_b, 21u, 3u)) { ok = false; break; }
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            int64_t diff = ((int64_t)S - (int64_t)P) >> 2;
+                            int64_t diff = diff_b >> 2;
                             pir_buf_patch_u32(loc, (insn & 0xFF00001Fu) | (((uint32_t)diff & 0x7FFFFu) << 5u), false);
                             break;
                         }
@@ -799,6 +944,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                             int64_t add = (old21 & 0x100000u) ? (int64_t)(int32_t)(old21 | 0xFFE00000u) : (int64_t)old21;
                             uint64_t target = (uint64_t)((int64_t)S + add);
                             int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+                            if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
                             uint32_t imm21 = (uint32_t)(d >> 12) & 0x1FFFFFu;
                             insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
                             pir_buf_patch_u32(loc, insn, false);
@@ -827,20 +973,24 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
                         }
                         case IMAGE_REL_ARM64_SECREL_LOW12A: {
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t imm12 = (uint32_t)((S - sec_base) & 0xFFFu);
+                            uint32_t add = (insn >> 10u) & 0xFFFu;
+                            uint32_t imm12 = (uint32_t)(((S - sec_base) + add) & 0xFFFu);
                             pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
                             break;
                         }
                         case IMAGE_REL_ARM64_SECREL_HIGH12A: {
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            uint32_t imm12 = (uint32_t)(((S - sec_base) >> 12u) & 0xFFFu);
+                            uint32_t add = ((insn >> 10u) & 0xFFFu) << 12u;
+                            uint32_t imm12 = (uint32_t)((((S - sec_base) + add) >> 12u) & 0xFFFu);
                             pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
                             break;
                         }
                         case IMAGE_REL_ARM64_SECREL_LOW12L: {
                             uint32_t insn = pir_buf_read_u32(loc, false);
                             unsigned shift = (insn >> 30u) & 3u;
-                            uint32_t imm12 = (uint32_t)(((S - sec_base) & 0xFFFu) >> shift);
+                            if (((insn >> 26u) & 1u) != 0u && ((insn >> 23u) & 1u) != 0u && shift == 0u) shift = 4u;
+                            uint32_t add = ((insn >> 10u) & 0xFFFu) << shift;
+                            uint32_t imm12 = (uint32_t)((((S - sec_base) + add) & 0xFFFu) >> shift);
                             pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
                             break;
                         }
@@ -857,6 +1007,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         }
     }
 
+    free(pe_sec_num);
     if (!ok) {
         free(imps);
         free(baserelocs);
@@ -919,9 +1070,10 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     }
 
     /* 9. Emit PE32+ Executable Image */
-    uint32_t active_secs[16];
+    uint32_t *active_secs = (uint32_t *)malloc((size_t)(ctx->out_sec_len ? ctx->out_sec_len : 1u) * sizeof(uint32_t));
+    if (!active_secs) abort();
     uint32_t nactive = 0u;
-    for (uint32_t i = 0u; i < ctx->out_sec_len && nactive < 16u; ++i) {
+    for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
         if (ctx->out_secs[i].len > 0u) active_secs[nactive++] = i;
     }
 
@@ -1035,6 +1187,7 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     ok = pir_obj_write_exec_file(ctx->output_path, out.data, out.len);
     if (!ok) pir_ld_error(ctx, "cannot write PE32+ executable '%s'", ctx->output_path);
 
+    free(active_secs);
     free(out.data);
     free(imps);
     free(baserelocs);

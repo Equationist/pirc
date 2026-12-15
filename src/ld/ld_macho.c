@@ -184,16 +184,20 @@ bool pir_ld_macho_load_tbd(PirLdCtx *ctx, const char *path, const uint8_t *raw, 
             /* Fall through to parse symbols on this line after '[' */
             t += 8u;
             tl -= 8u;
-        } else if (tl >= 13u && (memcmp(t, "objc-classes:", 13u) == 0 ||
-                                 memcmp(t, "weak-symbols:", 13u) == 0 ||
-                                 memcmp(t, "re-exports:", 11u) == 0)) {
-            if (memcmp(t, "weak-symbols:", 13u) == 0) {
-                in_symbols = true;
-                t += 13u; tl -= 13u;
-            } else {
-                in_symbols = false;
-                continue;
-            }
+        } else if (tl >= 13u && memcmp(t, "weak-symbols:", 13u) == 0) {
+            in_symbols = true;
+            t += 13u;
+            tl -= 13u;
+        } else if (tl >= 21u && memcmp(t, "thread-local-symbols:", 21u) == 0) {
+            in_symbols = true;
+            t += 21u;
+            tl -= 21u;
+        } else if ((tl >= 13u && memcmp(t, "objc-classes:", 13u) == 0) ||
+                   (tl >= 11u && memcmp(t, "objc-ivars:", 11u) == 0) ||
+                   (tl >= 14u && memcmp(t, "objc-eh-types:", 14u) == 0) ||
+                   (tl >= 11u && memcmp(t, "re-exports:", 11u) == 0)) {
+            in_symbols = false;
+            continue;
         }
         if (!in_symbols || !target_ok || cur_dylib == UINT32_MAX) continue;
 
@@ -241,27 +245,31 @@ static uint64_t read_uleb(const uint8_t *p, const uint8_t *end, const uint8_t **
 
 static void walk_export_trie(PirLdCtx *ctx, uint32_t dylib_idx,
                              const uint8_t *base, const uint8_t *end,
-                             size_t off, char *pfx, size_t pfx_len, size_t pfx_cap) {
-    if (off >= (size_t)(end - base)) return;
+                             size_t off, char *pfx, size_t pfx_len, size_t pfx_cap,
+                             unsigned depth) {
+    if (depth >= 64u || off >= (size_t)(end - base)) return;
     const uint8_t *p = base + off;
     uint64_t term_sz = read_uleb(p, end, &p);
+    if (term_sz > (uint64_t)(end - p)) return;
     if (term_sz > 0u) {
         pfx[pfx_len] = '\0';
         pir_ld_add_dylib_export(ctx, pfx, dylib_idx, 0u, false, false);
-        p += term_sz;
+        p += (size_t)term_sz;
     }
     if (p >= end) return;
     uint8_t nchildren = *p++;
     for (uint8_t i = 0u; i < nchildren && p < end; ++i) {
+        const void *nul = memchr(p, '\0', (size_t)(end - p));
+        if (!nul) return;
         const char *edge = (const char *)p;
-        size_t elen = 0u;
-        while (p + elen < end && p[elen] != 0u) elen++;
+        size_t elen = (size_t)((const uint8_t *)nul - p);
         p += elen + 1u;
+        if (p >= end) return;
         uint64_t child_off = read_uleb(p, end, &p);
         if (pfx_len + elen + 1u < pfx_cap) {
             memcpy(pfx + pfx_len, edge, elen);
             walk_export_trie(ctx, dylib_idx, base, end, (size_t)child_off,
-                             pfx, pfx_len + elen, pfx_cap);
+                             pfx, pfx_len + elen, pfx_cap, depth + 1u);
         }
     }
 }
@@ -269,20 +277,23 @@ static void walk_export_trie(PirLdCtx *ctx, uint32_t dylib_idx,
 bool pir_ld_macho_load_dylib(PirLdCtx *ctx, const char *path, const uint8_t *raw, size_t len) {
     if (len < 32u || pir_buf_read_u32(raw, false) != MACHO_MAGIC_64) return false;
     uint32_t ncmds = pir_buf_read_u32(raw + 16u, false);
-    const char *install_name = path;
+    char *install_name_dup = NULL;
     uint32_t cur_ver = 0x00010000u, cmp_ver = 0x00010000u;
     uint32_t trie_off = 0u, trie_sz = 0u;
 
     size_t pos = 32u;
-    for (uint32_t i = 0u; i < ncmds && pos + 8u <= len; ++i) {
+    for (uint32_t i = 0u; i < ncmds && pir_range_ok(len, (uint64_t)pos, 8u); ++i) {
         uint32_t cmd = pir_buf_read_u32(raw + pos, false);
         uint32_t sz  = pir_buf_read_u32(raw + pos + 4u, false);
-        if (sz < 8u || pos + sz > len) break;
+        if (sz < 8u || !pir_range_ok(len, (uint64_t)pos, (uint64_t)sz)) break;
         if (cmd == MACHO_LC_ID_DYLIB && sz >= 24u) {
             uint32_t noff = pir_buf_read_u32(raw + pos + 8u, false);
             cur_ver = pir_buf_read_u32(raw + pos + 16u, false);
             cmp_ver = pir_buf_read_u32(raw + pos + 20u, false);
-            if (noff < sz) install_name = (const char *)(raw + pos + noff);
+            if (noff < sz) {
+                free(install_name_dup);
+                install_name_dup = pir_strtab_dup(raw + pos, (size_t)sz, (size_t)noff);
+            }
         } else if (cmd == MACHO_LC_DYLD_EXPORTS_TRIE && sz >= 16u) {
             trie_off = pir_buf_read_u32(raw + pos + 8u, false);
             trie_sz  = pir_buf_read_u32(raw + pos + 12u, false);
@@ -293,10 +304,12 @@ bool pir_ld_macho_load_dylib(PirLdCtx *ctx, const char *path, const uint8_t *raw
         pos += sz;
     }
 
+    const char *install_name = (install_name_dup && install_name_dup[0]) ? install_name_dup : path;
     uint32_t didx = pir_ld_add_dylib(ctx, install_name, cur_ver, cmp_ver);
-    if (trie_sz > 0u && (size_t)trie_off + trie_sz <= len) {
+    free(install_name_dup);
+    if (trie_sz > 0u && pir_range_ok(len, (uint64_t)trie_off, (uint64_t)trie_sz)) {
         char buf[1024];
-        walk_export_trie(ctx, didx, raw + trie_off, raw + trie_off + trie_sz, 0u, buf, 0u, sizeof(buf));
+        walk_export_trie(ctx, didx, raw + trie_off, raw + trie_off + trie_sz, 0u, buf, 0u, sizeof(buf), 0u);
     }
     return true;
 }
@@ -337,14 +350,20 @@ bool pir_ld_macho_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
 
     uint32_t symoff = 0u, nsyms = 0u, stroff = 0u, strsize = 0u;
     size_t pos = 32u;
-    for (uint32_t ci = 0u; ci < ncmds && pos + 8u <= len; ++ci) {
+    for (uint32_t ci = 0u; ci < ncmds && pir_range_ok(len, (uint64_t)pos, 8u); ++ci) {
         uint32_t cmd = pir_buf_read_u32(raw + pos, false);
         uint32_t sz  = pir_buf_read_u32(raw + pos + 4u, false);
-        if (sz < 8u || pos + sz > len) break;
+        if (sz < 8u || !pir_range_ok(len, (uint64_t)pos, (uint64_t)sz)) break;
 
         if (cmd == MACHO_LC_SEGMENT_64 && sz >= 72u) {
+            if (obj->secs != NULL) {
+                pir_ld_error(ctx, "'%s': multiple LC_SEGMENT_64 commands in MH_OBJECT", obj->path);
+                return false;
+            }
             uint32_t nsects = pir_buf_read_u32(raw + pos + 64u, false);
-            if (72u + (size_t)nsects * 80u > sz) {
+            uint64_t sec_bytes = 0u;
+            if (!pir_mul_u64_ok((uint64_t)nsects, 80u, &sec_bytes) ||
+                !pir_range_ok((size_t)sz, 72u, sec_bytes)) {
                 pir_ld_error(ctx, "'%s': truncated LC_SEGMENT_64", obj->path);
                 return false;
             }
@@ -403,7 +422,7 @@ bool pir_ld_macho_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
                 s->flags = fl;
 
                 if ((fl & LD_SEC_NOBITS) == 0u && size > 0u) {
-                    if ((uint64_t)offset + size > len) {
+                    if (!pir_range_ok(len, (uint64_t)offset, size)) {
                         pir_ld_error(ctx, "'%s': section %s,%s exceeds file size", obj->path, segname, sectname);
                         return false;
                     }
@@ -412,7 +431,14 @@ bool pir_ld_macho_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
 
                 /* Parse Mach-O relocations (8 bytes each, stored in reverse or forward order;
                  * ARM64 ADDEND precedes its target reloc, SUBTRACTOR precedes UNSIGNED!) */
-                if (nreloc > 0u && (uint64_t)reloff + (uint64_t)nreloc * 8u <= len) {
+                if (nreloc > 0u) {
+                    uint64_t rel_bytes = 0u;
+                    if (!pir_mul_u64_ok((uint64_t)nreloc, 8u, &rel_bytes) ||
+                        !pir_range_ok(len, (uint64_t)reloff, rel_bytes)) {
+                        pir_ld_error(ctx, "'%s': relocations for %s,%s exceed file size",
+                                     obj->path, segname, sectname);
+                        return false;
+                    }
                     for (uint32_t ri = 0u; ri < nreloc; ++ri) {
                         const uint8_t *re = raw + reloff + (size_t)ri * 8u;
                         uint32_t r_addr = pir_buf_read_u32(re + 0u, false);
@@ -439,8 +465,14 @@ bool pir_ld_macho_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         pos += sz;
     }
 
-    if (nsyms > 0u && (uint64_t)symoff + (uint64_t)nsyms * 16u <= len &&
-        (uint64_t)stroff + strsize <= len) {
+    if (nsyms > 0u) {
+        uint64_t sym_bytes = 0u;
+        if (!pir_mul_u64_ok((uint64_t)nsyms, 16u, &sym_bytes) ||
+            !pir_range_ok(len, (uint64_t)symoff, sym_bytes) ||
+            !pir_range_ok(len, (uint64_t)stroff, (uint64_t)strsize)) {
+            pir_ld_error(ctx, "'%s': Mach-O symtab/strtab out of bounds", obj->path);
+            return false;
+        }
         obj->sym_len = nsyms;
         obj->syms    = (PirLdInSym *)calloc(nsyms, sizeof(PirLdInSym));
         if (!obj->syms) abort();
@@ -454,8 +486,7 @@ bool pir_ld_macho_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
             uint64_t n_value = pir_buf_read_u64(nl + 8u, false);
 
             PirLdInSym *sy = &obj->syms[k];
-            const char *nm = (n_strx < strsize) ? (const char *)(raw + stroff + n_strx) : "";
-            sy->name          = pir_ld_strdup(nm);
+            sy->name          = pir_strtab_dup(raw + stroff, (size_t)strsize, (size_t)n_strx);
             sy->sec_idx       = UINT32_MAX;
             sy->alias_sym_idx = UINT32_MAX;
             sy->global_idx    = UINT32_MAX;
@@ -553,7 +584,9 @@ static int cmp_fixup_vaddr(const void *a, const void *b) {
 }
 
 typedef struct {
-    uint32_t global_idx;
+    uint32_t obj_idx;
+    uint32_t sym_idx;
+    uint32_t global_idx; /* UINT32_MAX for local symbols */
     bool     is_tlv;
     bool     need_stub;
     uint32_t got_slot;
@@ -562,9 +595,15 @@ typedef struct {
 } MachoGotReq;
 
 static uint32_t macho_req_got(MachoGotReq **reqs, uint32_t *len, uint32_t *cap,
-                              uint32_t gi, bool is_tlv, bool need_stub) {
+                              uint32_t obj_idx, uint32_t sym_idx, uint32_t gi,
+                              bool is_tlv, bool need_stub) {
     for (uint32_t i = 0u; i < *len; ++i) {
-        if ((*reqs)[i].global_idx == gi && (*reqs)[i].is_tlv == is_tlv) {
+        const MachoGotReq *r = &(*reqs)[i];
+        if (r->is_tlv != is_tlv) continue;
+        bool match = (gi != UINT32_MAX)
+                     ? (r->global_idx == gi)
+                     : (r->global_idx == UINT32_MAX && r->obj_idx == obj_idx && r->sym_idx == sym_idx);
+        if (match) {
             if (need_stub) (*reqs)[i].need_stub = true;
             return i;
         }
@@ -576,6 +615,8 @@ static uint32_t macho_req_got(MachoGotReq **reqs, uint32_t *len, uint32_t *cap,
         *cap = nc;
     }
     uint32_t idx = (*len)++;
+    (*reqs)[idx].obj_idx    = obj_idx;
+    (*reqs)[idx].sym_idx    = sym_idx;
     (*reqs)[idx].global_idx = gi;
     (*reqs)[idx].is_tlv     = is_tlv;
     (*reqs)[idx].need_stub  = need_stub;
@@ -583,6 +624,59 @@ static uint32_t macho_req_got(MachoGotReq **reqs, uint32_t *len, uint32_t *cap,
     (*reqs)[idx].stub_slot  = UINT32_MAX;
     (*reqs)[idx].tlv_slot   = UINT32_MAX;
     return idx;
+}
+
+static uint32_t macho_find_got_slot(const MachoGotReq *reqs, uint32_t len,
+                                    uint32_t obj_idx, uint32_t sym_idx,
+                                    uint32_t gi, bool is_tlv) {
+    for (uint32_t i = 0u; i < len; ++i) {
+        const MachoGotReq *r = &reqs[i];
+        if (r->is_tlv != is_tlv) continue;
+        bool match = (gi != UINT32_MAX)
+                     ? (r->global_idx == gi)
+                     : (r->global_idx == UINT32_MAX && r->obj_idx == obj_idx && r->sym_idx == sym_idx);
+        if (match) return is_tlv ? r->tlv_slot : r->got_slot;
+    }
+    return UINT32_MAX;
+}
+
+static bool macho_insec_needs_fixup(const PirLdInSec *s, bool is_arm64) {
+    bool has_sub = false;
+    uint32_t uns_type = is_arm64 ? ARM64_RELOC_UNSIGNED : X86_64_RELOC_UNSIGNED;
+    for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
+        const PirLdReloc *r = &s->relocs[ri];
+        if (is_arm64 && r->type == ARM64_RELOC_ADDEND) continue;
+        if ((is_arm64 && r->type == ARM64_RELOC_SUBTRACTOR) ||
+            (!is_arm64 && r->type == X86_64_RELOC_SUBTRACTOR)) {
+            has_sub = true;
+            continue;
+        }
+        if (has_sub) {
+            has_sub = false;
+            continue;
+        }
+        if (r->type == uns_type && r->length == 3u) return true;
+    }
+    return false;
+}
+
+static bool macho_target_is_tls(const PirLdCtx *ctx, const PirLdObj *o, const PirLdReloc *r) {
+    if (!r->is_extern) {
+        return r->sym_idx >= 1u && r->sym_idx <= o->sec_len &&
+               (o->secs[r->sym_idx - 1u].flags & LD_SEC_TLS) != 0u;
+    }
+    if (r->sym_idx >= o->sym_len) return false;
+    const PirLdInSym *sy = &o->syms[r->sym_idx];
+    if (sy->bind == LD_BIND_LOCAL) {
+        return sy->sec_idx < o->sec_len && (o->secs[sy->sec_idx].flags & LD_SEC_TLS) != 0u;
+    }
+    if (sy->global_idx < ctx->global_len) {
+        const PirLdGlobal *g = &ctx->globals[sy->global_idx];
+        return g->state == LD_G_DEFINED && g->obj_idx < ctx->obj_len &&
+               g->sec_idx < ctx->objs[g->obj_idx].sec_len &&
+               (ctx->objs[g->obj_idx].secs[g->sec_idx].flags & LD_SEC_TLS) != 0u;
+    }
+    return false;
 }
 
 static uint32_t macho_get_or_add_outsec(PirLdCtx *ctx, const char *seg, const char *sec,
@@ -695,6 +789,8 @@ static const char *path_basename(const char *p) {
 }
 
 bool pir_ld_macho_link(PirLdCtx *ctx) {
+    pir_ld_gc_sections(ctx);
+
     bool is_arm64 = (ctx->macho_cputype == MACHO_CPU_TYPE_ARM64);
     uint64_t page_sz = is_arm64 ? UINT64_C(0x4000) : UINT64_C(0x1000);
     uint64_t text_base = UINT64_C(0x100000000);
@@ -721,27 +817,30 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                 const PirLdReloc *r = &s->relocs[ri];
                 if (!r->is_extern || r->sym_idx >= o->sym_len) continue;
                 const PirLdInSym *sy = &o->syms[r->sym_idx];
-                if (sy->global_idx == UINT32_MAX) continue;
-                const PirLdGlobal *g = &ctx->globals[sy->global_idx];
+                const PirLdGlobal *g = (sy->global_idx != UINT32_MAX) ? &ctx->globals[sy->global_idx] : NULL;
 
                 if (is_arm64) {
                     if (r->type == ARM64_RELOC_GOT_LOAD_PAGE21 || r->type == ARM64_RELOC_GOT_LOAD_PAGEOFF12 ||
                         r->type == ARM64_RELOC_POINTER_TO_GOT) {
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, false, false);
+                        (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, false, false);
                     } else if (r->type == ARM64_RELOC_TLVP_LOAD_PAGE21 || r->type == ARM64_RELOC_TLVP_LOAD_PAGEOFF12) {
                         has_tlv = true;
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, true, false);
-                    } else if (r->type == ARM64_RELOC_BRANCH26 && g->state == LD_G_DYLIB) {
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, false, true);
+                        if (g) {
+                            (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, true, false);
+                        }
+                    } else if (r->type == ARM64_RELOC_BRANCH26 && g && g->state == LD_G_DYLIB) {
+                        (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, false, true);
                     }
                 } else {
                     if (r->type == X86_64_RELOC_GOT_LOAD || r->type == X86_64_RELOC_GOT) {
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, false, false);
+                        (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, false, false);
                     } else if (r->type == X86_64_RELOC_TLV) {
                         has_tlv = true;
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, true, false);
-                    } else if (r->type == X86_64_RELOC_BRANCH && g->state == LD_G_DYLIB) {
-                        (void)macho_req_got(&reqs, &req_len, &req_cap, sy->global_idx, false, true);
+                        if (g) {
+                            (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, true, false);
+                        }
+                    } else if (r->type == X86_64_RELOC_BRANCH && g && g->state == LD_G_DYLIB) {
+                        (void)macho_req_got(&reqs, &req_len, &req_cap, oi, r->sym_idx, sy->global_idx, false, true);
                     }
                 }
             }
@@ -752,13 +851,19 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
     for (uint32_t i = 0u; i < req_len; ++i) {
         if (reqs[i].is_tlv) {
             reqs[i].tlv_slot = n_tlv_ptrs++;
-            ctx->globals[reqs[i].global_idx].tlv_slot = reqs[i].tlv_slot;
+            if (reqs[i].global_idx != UINT32_MAX) {
+                ctx->globals[reqs[i].global_idx].tlv_slot = reqs[i].tlv_slot;
+            }
         } else {
             reqs[i].got_slot = n_got++;
-            ctx->globals[reqs[i].global_idx].got_slot = reqs[i].got_slot;
+            if (reqs[i].global_idx != UINT32_MAX) {
+                ctx->globals[reqs[i].global_idx].got_slot = reqs[i].got_slot;
+            }
             if (reqs[i].need_stub) {
                 reqs[i].stub_slot = n_stubs++;
-                ctx->globals[reqs[i].global_idx].stub_slot = reqs[i].stub_slot;
+                if (reqs[i].global_idx != UINT32_MAX) {
+                    ctx->globals[reqs[i].global_idx].stub_slot = reqs[i].stub_slot;
+                }
             }
         }
     }
@@ -786,11 +891,19 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
             PirLdInSec *s = &o->secs[si];
             if (s->flags & LD_SEC_DISCARD) continue;
             const char *seg = (s->seg_name && s->seg_name[0]) ? s->seg_name : "__DATA";
+            uint32_t oflags = s->flags;
             /* Normalize __DATA_CONST for __mod_init_func / __mod_term_func */
             if (s->fmt_type == MACHO_S_MOD_INIT_FUNC_PTRS || s->fmt_type == MACHO_S_MOD_TERM_FUNC_PTRS) {
                 seg = "__DATA_CONST";
+                oflags |= LD_SEC_WRITE;
+            } else if (strcmp(seg, "__TEXT") == 0 && (s->flags & LD_SEC_EXEC) == 0u &&
+                       macho_insec_needs_fixup(s, is_arm64)) {
+                /* Non-exec __TEXT section with 64-bit pointer relocs (e.g. __TEXT,__const vtables)
+                 * must live in __DATA_CONST so dyld chained fixups can rebase/bind it. */
+                seg = "__DATA_CONST";
+                oflags |= LD_SEC_WRITE;
             }
-            uint32_t idx = macho_get_or_add_outsec(ctx, seg, s->name, s->flags, s->fmt_type, s->fmt_flags);
+            uint32_t idx = macho_get_or_add_outsec(ctx, seg, s->name, oflags, s->fmt_type, s->fmt_flags);
             PirLdOutSec *os = &ctx->out_secs[idx];
             bool nobits = (s->flags & LD_SEC_NOBITS) != 0u;
             uint64_t off = pir_ld_osec_append(os, nobits ? NULL : s->data, s->size, s->align, nobits);
@@ -827,33 +940,68 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
         (void)pir_ld_osec_append(&ctx->out_secs[o_tlv_ptrs], NULL, (uint64_t)n_tlv_ptrs * 8u, 8u, false);
     }
 
-    /* 3. Group output sections into segments:
+    /* 3. Group output sections into segments (dynamically sized, TLV strictly adjacent):
      *    seg 0: __PAGEZERO
      *    seg 1: __TEXT
      *    seg 2: __DATA_CONST (if non-empty)
-     *    seg 3: __DATA       (if non-empty)
+     *    seg 3: __DATA       (if non-empty: non-zerofill, __thread_data, __thread_bss, other zerofill)
      *    seg last: __LINKEDIT
      */
-    uint32_t text_secs[64], dconst_secs[64], data_secs[64];
+    size_t max_secs = ctx->out_sec_len ? (size_t)ctx->out_sec_len : 1u;
+    uint32_t *text_secs   = (uint32_t *)malloc(max_secs * sizeof(uint32_t));
+    uint32_t *dconst_secs = (uint32_t *)malloc(max_secs * sizeof(uint32_t));
+    uint32_t *data_secs   = (uint32_t *)malloc(max_secs * sizeof(uint32_t));
+    uint32_t *osec_nsect  = (uint32_t *)calloc(max_secs, sizeof(uint32_t));
+    if (!text_secs || !dconst_secs || !data_secs || !osec_nsect) abort();
     uint32_t n_text = 0u, n_dconst = 0u, n_data = 0u;
+
     for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
-        const PirLdOutSec *os = &ctx->out_secs[i];
+        PirLdOutSec *os = &ctx->out_secs[i];
         if (strcmp(os->seg_name, "__TEXT") == 0) {
-            if (n_text < 64u) text_secs[n_text++] = i;
+            text_secs[n_text++] = i;
         } else if (strcmp(os->seg_name, "__DATA_CONST") == 0) {
-            if (n_dconst < 64u) dconst_secs[n_dconst++] = i;
+            dconst_secs[n_dconst++] = i;
         } else {
-            /* Keep non-zerofill before zerofill inside __DATA */
-            if (!os->is_noload && n_data < 64u) data_secs[n_data++] = i;
+            /* Fold custom segment names into __DATA so section headers match parent segment */
+            if (strcmp(os->seg_name, "__DATA") != 0) {
+                free(os->seg_name);
+                os->seg_name = pir_ld_strdup("__DATA");
+            }
+            if (!os->is_noload && os->fmt_type != MACHO_S_THREAD_LOCAL_REGULAR) {
+                data_secs[n_data++] = i;
+            }
         }
     }
+    /* __thread_data MUST be the last non-zerofill section in __DATA */
     for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
         const PirLdOutSec *os = &ctx->out_secs[i];
-        if (strcmp(os->seg_name, "__TEXT") != 0 && strcmp(os->seg_name, "__DATA_CONST") != 0 &&
-            os->is_noload && n_data < 64u) {
+        if (strcmp(os->seg_name, "__DATA") == 0 && !os->is_noload &&
+            os->fmt_type == MACHO_S_THREAD_LOCAL_REGULAR) {
             data_secs[n_data++] = i;
         }
     }
+    /* __thread_bss MUST be the first zerofill section in __DATA (strictly adjacent to __thread_data) */
+    for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
+        const PirLdOutSec *os = &ctx->out_secs[i];
+        if (strcmp(os->seg_name, "__DATA") == 0 && os->is_noload &&
+            os->fmt_type == MACHO_S_THREAD_LOCAL_ZEROFILL) {
+            data_secs[n_data++] = i;
+        }
+    }
+    /* Remaining zerofill sections (__bss, __common, ...) */
+    for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
+        const PirLdOutSec *os = &ctx->out_secs[i];
+        if (strcmp(os->seg_name, "__DATA") == 0 && os->is_noload &&
+            os->fmt_type != MACHO_S_THREAD_LOCAL_ZEROFILL) {
+            data_secs[n_data++] = i;
+        }
+    }
+
+    /* Record 1-based Mach-O n_sect ordinals for LC_SYMTAB */
+    uint32_t cur_nsect = 1u;
+    for (uint32_t i = 0u; i < n_text; ++i)   osec_nsect[text_secs[i]]   = cur_nsect++;
+    for (uint32_t i = 0u; i < n_dconst; ++i) osec_nsect[dconst_secs[i]] = cur_nsect++;
+    for (uint32_t i = 0u; i < n_data; ++i)   osec_nsect[data_secs[i]]   = cur_nsect++;
 
     /* Count used dylibs and assign 1-based ordinals */
     uint8_t *dylib_ord = (uint8_t *)calloc(ctx->dylib_len + 1u, 1u);
@@ -981,22 +1129,39 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
 
     for (uint32_t i = 0u; i < req_len; ++i) {
         const MachoGotReq *rq = &reqs[i];
-        const PirLdGlobal *g  = &ctx->globals[rq->global_idx];
         uint64_t slot_va = rq->is_tlv
                            ? (ctx->out_secs[o_tlv_ptrs].vaddr + (uint64_t)rq->tlv_slot * 8u)
                            : (ctx->out_secs[o_got].vaddr + (uint64_t)rq->got_slot * 8u);
         MachoFixup fx;
         memset(&fx, 0, sizeof(fx));
         fx.vaddr = slot_va;
-        if (g->state == LD_G_DYLIB) {
-            uint8_t ord = (g->dylib_idx < ctx->dylib_len) ? dylib_ord[g->dylib_idx] : 1u;
-            fx.is_bind = true;
-            fx.imp_ord = macho_add_import(&imports, &imp_len, &imp_cap, g->name, ord, g->is_weak, 0);
-        } else if (g->state != LD_G_UNDEF) {
-            fx.is_bind   = false;
-            fx.target_va = g->value;
+        bool emit_fx = false;
+        if (rq->global_idx != UINT32_MAX) {
+            const PirLdGlobal *g = &ctx->globals[rq->global_idx];
+            if (g->state == LD_G_DYLIB) {
+                uint8_t ord = (g->dylib_idx < ctx->dylib_len) ? dylib_ord[g->dylib_idx] : 1u;
+                fx.is_bind = true;
+                fx.imp_ord = macho_add_import(&imports, &imp_len, &imp_cap, g->name, ord, g->is_weak, 0);
+                emit_fx = true;
+            } else if (g->state != LD_G_UNDEF) {
+                fx.is_bind   = false;
+                fx.target_va = g->value;
+                emit_fx = true;
+            }
+        } else if (rq->obj_idx < ctx->obj_len && rq->sym_idx < ctx->objs[rq->obj_idx].sym_len) {
+            const PirLdObj *lo = &ctx->objs[rq->obj_idx];
+            const PirLdInSym *lsy = &lo->syms[rq->sym_idx];
+            if (lsy->kind == LD_SYM_ABS) {
+                fx.is_bind   = false;
+                fx.target_va = lsy->value;
+                emit_fx = true;
+            } else if (lsy->sec_idx < lo->sec_len && lo->secs[lsy->sec_idx].out_sec >= 0) {
+                fx.is_bind   = false;
+                fx.target_va = lo->secs[lsy->sec_idx].vaddr + lsy->value;
+                emit_fx = true;
+            }
         }
-        if (g->state != LD_G_UNDEF) {
+        if (emit_fx) {
             macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
         }
 
@@ -1060,11 +1225,6 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
 
             for (uint32_t ri = 0u; ri < ts->reloc_len; ++ri) {
                 const PirLdReloc *r = &ts->relocs[ri];
-                if (r->offset > ts->size) {
-                    pir_ld_error(ctx, "'%s': Mach-O reloc out of bounds", o->path);
-                    ok = false;
-                    continue;
-                }
                 if (is_arm64 && r->type == ARM64_RELOC_ADDEND) {
                     /* Signed 24-bit addend in r->sym_idx */
                     uint32_t u24 = r->sym_idx & 0xFFFFFFu;
@@ -1078,6 +1238,17 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                     (void)macho_resolve_sym(ctx, o, r, r->sym_idx, r->is_extern != 0u,
                                             &sub_va, &dummy_dy, &dummy_gi, &ok);
                     has_subtractor = true;
+                    continue;
+                }
+
+                uint64_t rel_width = (r->length == 3u &&
+                                      (has_subtractor ||
+                                       (is_arm64 && r->type == ARM64_RELOC_UNSIGNED) ||
+                                       (!is_arm64 && r->type == X86_64_RELOC_UNSIGNED))) ? 8u : 4u;
+                if (!pir_ld_reloc_in_bounds(ctx, o, r->offset, rel_width, ts->size)) {
+                    has_pending_addend = false;
+                    has_subtractor = false;
+                    ok = false;
                     continue;
                 }
 
@@ -1104,6 +1275,8 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                     continue;
                 }
 
+                bool in_text_seg = (os->seg_name && strcmp(os->seg_name, "__TEXT") == 0);
+
                 if (is_arm64) {
                     switch (r->type) {
                         case ARM64_RELOC_UNSIGNED:
@@ -1116,6 +1289,11 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                 memset(&fx, 0, sizeof(fx));
                                 fx.vaddr = P;
                                 if (is_dylib && gi < ctx->global_len) {
+                                    if (in_text_seg) {
+                                        pir_ld_error(ctx, "'%s': 64-bit dylib bind in read-only __TEXT", o->path);
+                                        ok = false;
+                                        break;
+                                    }
                                     const PirLdGlobal *g = &ctx->globals[gi];
                                     uint8_t ord = (g->dylib_idx < ctx->dylib_len) ? dylib_ord[g->dylib_idx] : 1u;
                                     fx.is_bind = true;
@@ -1123,19 +1301,28 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                     fx.imp_ord = macho_add_import(&imports, &imp_len, &imp_cap,
                                                                   g->name, ord, g->is_weak, in_add);
                                     macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
-                                } else if ((ts->flags & LD_SEC_TLV_VARS) != 0u && S != 0u) {
+                                } else if ((ts->flags & LD_SEC_TLV_VARS) != 0u && S != 0u &&
+                                           macho_target_is_tls(ctx, o, r)) {
                                     /* __thread_vars[2] stores byte offset from start of __thread_data/__thread_bss */
                                     uint64_t tva = (uint64_t)((int64_t)S + in_add);
                                     pir_buf_patch_u64(loc, tva - tls_backing_va, false);
                                 } else if (S != 0u) {
-                                    fx.is_bind   = false;
-                                    fx.target_va = (uint64_t)((int64_t)S + in_add);
-                                    macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
+                                    uint64_t tva = (uint64_t)((int64_t)S + in_add);
+                                    if (in_text_seg) {
+                                        pir_buf_patch_u64(loc, tva, false);
+                                    } else {
+                                        fx.is_bind   = false;
+                                        fx.target_va = tva;
+                                        macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
+                                    }
                                 } else {
                                     pir_buf_patch_u64(loc, 0u, false);
                                 }
                             } else {
                                 int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false) + add;
+                                if (!r->is_extern && r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
+                                    in_add -= (int64_t)o->secs[r->sym_idx - 1u].src_vmaddr;
+                                }
                                 pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + in_add), false);
                             }
                             break;
@@ -1145,7 +1332,17 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                 target = ctx->out_secs[o_stubs].vaddr + (uint64_t)ctx->globals[gi].stub_slot * 12u;
                             }
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            int64_t diff = ((int64_t)target + add - (int64_t)P) >> 2;
+                            int64_t br_add = add;
+                            if (!r->is_extern && r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
+                                uint32_t raw26 = insn & 0x03FFFFFFu;
+                                int64_t s26 = (raw26 & 0x02000000u)
+                                              ? (int64_t)(int32_t)(raw26 | 0xFC000000u) : (int64_t)raw26;
+                                uint64_t orig_t = (uint64_t)((int64_t)(ts->src_vmaddr + r->offset) + (s26 * 4));
+                                br_add += (int64_t)(orig_t - o->secs[r->sym_idx - 1u].src_vmaddr);
+                            }
+                            int64_t diff_b = (int64_t)target + br_add - (int64_t)P;
+                            if (!pir_ld_check_srange(ctx, o, diff_b, 28u, 3u)) { ok = false; break; }
+                            int64_t diff = diff_b >> 2;
                             pir_buf_patch_u32(loc, (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu), false);
                             break;
                         }
@@ -1153,6 +1350,7 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                             uint64_t target = (uint64_t)((int64_t)S + add);
                             uint32_t insn = pir_buf_read_u32(loc, false);
                             int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+                            if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
                             uint32_t imm21 = (uint32_t)(d >> 12) & 0x1FFFFFu;
                             insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
                             pir_buf_patch_u32(loc, insn, false);
@@ -1181,18 +1379,19 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                             }
                             uint32_t insn = pir_buf_read_u32(loc, false);
                             int64_t d = (int64_t)(target & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+                            if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
                             uint32_t imm21 = (uint32_t)(d >> 12) & 0x1FFFFFu;
                             insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
                             pir_buf_patch_u32(loc, insn, false);
                             break;
                         }
                         case ARM64_RELOC_GOT_LOAD_PAGE21: {
-                            uint64_t slot_va = S;
-                            if (gi < ctx->global_len && ctx->globals[gi].got_slot != UINT32_MAX) {
-                                slot_va = ctx->out_secs[o_got].vaddr + (uint64_t)ctx->globals[gi].got_slot * 8u;
-                            }
+                            uint32_t gslot = macho_find_got_slot(reqs, req_len, oi, r->sym_idx, gi, false);
+                            uint64_t slot_va = (gslot != UINT32_MAX && o_got >= 0)
+                                               ? (ctx->out_secs[o_got].vaddr + (uint64_t)gslot * 8u) : S;
                             uint32_t insn = pir_buf_read_u32(loc, false);
                             int64_t d = (int64_t)(slot_va & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+                            if (!pir_ld_check_srange(ctx, o, d, 33u, 0xFFFu)) { ok = false; break; }
                             uint32_t imm21 = (uint32_t)(d >> 12) & 0x1FFFFFu;
                             insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
                             pir_buf_patch_u32(loc, insn, false);
@@ -1213,8 +1412,9 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                         }
                         case ARM64_RELOC_GOT_LOAD_PAGEOFF12: {
                             uint32_t insn = pir_buf_read_u32(loc, false);
-                            if (gi < ctx->global_len && ctx->globals[gi].got_slot != UINT32_MAX) {
-                                uint64_t slot_va = ctx->out_secs[o_got].vaddr + (uint64_t)ctx->globals[gi].got_slot * 8u;
+                            uint32_t gslot = macho_find_got_slot(reqs, req_len, oi, r->sym_idx, gi, false);
+                            if (gslot != UINT32_MAX && o_got >= 0) {
+                                uint64_t slot_va = ctx->out_secs[o_got].vaddr + (uint64_t)gslot * 8u;
                                 uint32_t imm12 = (uint32_t)((slot_va & 0xFFFu) >> 3u);
                                 pir_buf_patch_u32(loc, (insn & ~(0xFFFu << 10u)) | (imm12 << 10u), false);
                             } else {
@@ -1224,9 +1424,12 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                             break;
                         }
                         case ARM64_RELOC_POINTER_TO_GOT: {
-                            uint64_t slot_va = (gi < ctx->global_len && ctx->globals[gi].got_slot != UINT32_MAX)
-                                               ? (ctx->out_secs[o_got].vaddr + (uint64_t)ctx->globals[gi].got_slot * 8u) : S;
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)slot_va - (int64_t)P), false);
+                            uint32_t gslot = macho_find_got_slot(reqs, req_len, oi, r->sym_idx, gi, false);
+                            uint64_t slot_va = (gslot != UINT32_MAX && o_got >= 0)
+                                               ? (ctx->out_secs[o_got].vaddr + (uint64_t)gslot * 8u) : S;
+                            int64_t diff = (int64_t)slot_va - (int64_t)P;
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         default:
@@ -1247,6 +1450,11 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                 memset(&fx, 0, sizeof(fx));
                                 fx.vaddr = P;
                                 if (is_dylib && gi < ctx->global_len) {
+                                    if (in_text_seg) {
+                                        pir_ld_error(ctx, "'%s': 64-bit dylib bind in read-only __TEXT", o->path);
+                                        ok = false;
+                                        break;
+                                    }
                                     const PirLdGlobal *g = &ctx->globals[gi];
                                     uint8_t ord = (g->dylib_idx < ctx->dylib_len) ? dylib_ord[g->dylib_idx] : 1u;
                                     fx.is_bind = true;
@@ -1254,29 +1462,45 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                     fx.imp_ord = macho_add_import(&imports, &imp_len, &imp_cap,
                                                                   g->name, ord, g->is_weak, in_add);
                                     macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
-                                } else if ((ts->flags & LD_SEC_TLV_VARS) != 0u && S != 0u) {
+                                } else if ((ts->flags & LD_SEC_TLV_VARS) != 0u && S != 0u &&
+                                           macho_target_is_tls(ctx, o, r)) {
                                     /* __thread_vars[2] stores byte offset from start of __thread_data/__thread_bss */
                                     uint64_t tva = (uint64_t)((int64_t)S + in_add);
                                     pir_buf_patch_u64(loc, tva - tls_backing_va, false);
                                 } else if (S != 0u) {
-                                    fx.is_bind   = false;
-                                    fx.target_va = (uint64_t)((int64_t)S + in_add);
-                                    macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
+                                    uint64_t tva = (uint64_t)((int64_t)S + in_add);
+                                    if (in_text_seg) {
+                                        pir_buf_patch_u64(loc, tva, false);
+                                    } else {
+                                        fx.is_bind   = false;
+                                        fx.target_va = tva;
+                                        macho_add_fixup(&fixups, &fix_len, &fix_cap, &fx);
+                                    }
                                 } else {
                                     pir_buf_patch_u64(loc, 0u, false);
                                 }
                             } else {
                                 int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                                if (!r->is_extern && r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
+                                    in_add -= (int64_t)o->secs[r->sym_idx - 1u].src_vmaddr;
+                                }
                                 pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + in_add), false);
                             }
                             break;
                         case X86_64_RELOC_BRANCH: {
                             int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            if (!r->is_extern && r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
+                                uint64_t orig_p = ts->src_vmaddr + r->offset + 4u;
+                                uint64_t orig_t = (uint64_t)((int64_t)orig_p + in_add);
+                                in_add = (int64_t)(orig_t - o->secs[r->sym_idx - 1u].src_vmaddr);
+                            }
                             uint64_t target = S;
                             if (is_dylib && gi < ctx->global_len && ctx->globals[gi].stub_slot != UINT32_MAX) {
                                 target = ctx->out_secs[o_stubs].vaddr + (uint64_t)ctx->globals[gi].stub_slot * 6u;
                             }
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)target + in_add - (int64_t)(P + 4u)), false);
+                            int64_t diff = (int64_t)target + in_add - (int64_t)(P + 4u);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         case X86_64_RELOC_SIGNED:
@@ -1293,27 +1517,42 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                 uint64_t orig_t = (uint64_t)((int64_t)orig_p + in_add);
                                 in_add = (int64_t)(orig_t - o->secs[r->sym_idx - 1u].src_vmaddr);
                             }
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + in_add - (int64_t)(P + 4u + (uint64_t)extra)), false);
+                            int64_t diff = (int64_t)S + in_add - (int64_t)(P + 4u + (uint64_t)extra);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         case X86_64_RELOC_GOT_LOAD:
                         case X86_64_RELOC_GOT: {
                             int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
-                            uint64_t slot_va = (gi < ctx->global_len && ctx->globals[gi].got_slot != UINT32_MAX)
-                                               ? (ctx->out_secs[o_got].vaddr + (uint64_t)ctx->globals[gi].got_slot * 8u) : S;
-                            pir_buf_patch_u32(loc, (uint32_t)((int64_t)slot_va + in_add - (int64_t)(P + 4u)), false);
+                            uint32_t gslot = macho_find_got_slot(reqs, req_len, oi, r->sym_idx, gi, false);
+                            uint64_t slot_va;
+                            if (gslot != UINT32_MAX && o_got >= 0) {
+                                slot_va = ctx->out_secs[o_got].vaddr + (uint64_t)gslot * 8u;
+                            } else {
+                                if (r->type == X86_64_RELOC_GOT_LOAD && r->offset >= 2u && loc[-2] == 0x8Bu) {
+                                    loc[-2] = 0x8Du;
+                                }
+                                slot_va = S;
+                            }
+                            int64_t diff = (int64_t)slot_va + in_add - (int64_t)(P + 4u);
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         case X86_64_RELOC_TLV: {
                             int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            int64_t diff;
                             if (is_dylib && gi < ctx->global_len && ctx->globals[gi].tlv_slot != UINT32_MAX) {
                                 uint64_t target = ctx->out_secs[o_tlv_ptrs].vaddr + (uint64_t)ctx->globals[gi].tlv_slot * 8u;
-                                pir_buf_patch_u32(loc, (uint32_t)((int64_t)target + in_add - (int64_t)(P + 4u)), false);
+                                diff = (int64_t)target + in_add - (int64_t)(P + 4u);
                             } else {
                                 /* Relax `mov _tls@TLVP(%rip), %rD` (0x8B) -> `lea _tls(%rip), %rD` (0x8D) */
                                 if (r->offset >= 2u && loc[-2] == 0x8Bu) loc[-2] = 0x8Du;
-                                pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + in_add - (int64_t)(P + 4u)), false);
+                                diff = (int64_t)S + in_add - (int64_t)(P + 4u);
                             }
+                            if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
+                            pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;
                         }
                         default:
@@ -1492,13 +1731,25 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
     pir_buf_patch_u32(cf.data + 24u, 0u,          false); /* symbols_format */
     free(imp_syms.data);
 
-    /* 9. Build minimal LC_DYLD_EXPORTS_TRIE (exports __mh_execute_header & _main) */
+    /* 9. Build minimal LC_DYLD_EXPORTS_TRIE (exports resolved entry symbol) */
+    const char *exp_name = ctx->globals[egi].name;
     PirByteBuf trie = { 0 };
     pir_bb_u8(&trie, 0u); /* root terminal size = 0 */
-    pir_bb_u8(&trie, 1u); /* 1 child: "_main" or entry */
-    pir_bb_append(&trie, ename, strlen(ename) + 1u);
-    uint64_t child_pos = trie.len + 1u;
-    pir_bb_uleb128(&trie, child_pos);
+    pir_bb_u8(&trie, 1u); /* 1 child: resolved entry symbol (e.g. "_main") */
+    pir_bb_append(&trie, exp_name, strlen(exp_name) + 1u);
+    /* Solve exact ULEB128 byte length for child_pos = trie.len + uleb_size(child_pos) */
+    uint64_t base_pos = (uint64_t)trie.len;
+    uint64_t uleb_len = 1u;
+    for (;;) {
+        uint64_t cand = base_pos + uleb_len;
+        uint64_t need = 1u;
+        for (uint64_t tmp = cand >> 7u; tmp != 0u; tmp >>= 7u) need++;
+        if (need == uleb_len) {
+            pir_bb_uleb128(&trie, cand);
+            break;
+        }
+        uleb_len = need;
+    }
     PirByteBuf term = { 0 };
     pir_bb_uleb128(&term, 0u); /* flags = EXPORT_SYMBOL_FLAGS_KIND_REGULAR */
     pir_bb_uleb128(&term, entry_off);
@@ -1508,7 +1759,7 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
     pir_bb_align(&trie, 8u);
     free(term.data);
 
-    /* 10. Build minimal LC_SYMTAB (exported defined globals) */
+    /* 10. Build minimal LC_SYMTAB (exported defined globals with accurate 1-based n_sect) */
     PirByteBuf symtab = { 0 };
     PirByteBuf strtab = { 0 };
     pir_bb_u8(&strtab, 0u);
@@ -1516,10 +1767,15 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
     for (uint32_t i = 0u; i < ctx->global_len; ++i) {
         const PirLdGlobal *g = &ctx->globals[i];
         if (g->state != LD_G_DEFINED) continue;
+        if (g->obj_idx >= ctx->obj_len || g->sec_idx >= ctx->objs[g->obj_idx].sec_len) continue;
+        int32_t os_idx = ctx->objs[g->obj_idx].secs[g->sec_idx].out_sec;
+        if (os_idx < 0 || (uint32_t)os_idx >= ctx->out_sec_len) continue;
+        uint32_t nsect_ord = osec_nsect[os_idx];
+        uint8_t nsect = (nsect_ord > 0u && nsect_ord <= 255u) ? (uint8_t)nsect_ord : 1u;
         uint32_t sx = pir_bb_strtab_add(&strtab, g->name);
         pir_bb_u32_le(&symtab, sx);
         pir_bb_u8(&symtab, MACHO_N_SECT | MACHO_N_EXT);
-        pir_bb_u8(&symtab, 1u);
+        pir_bb_u8(&symtab, nsect);
         pir_bb_u16_le(&symtab, 0u);
         pir_bb_u64_le(&symtab, g->value);
         n_extdef++;
@@ -1736,5 +1992,9 @@ done:
     free(fixups);
     free(reqs);
     free(dylib_ord);
+    free(text_secs);
+    free(dconst_secs);
+    free(data_secs);
+    free(osec_nsect);
     return ok;
 }

@@ -2294,6 +2294,858 @@ EOF
 check_pir_and_run "audit_k6_long_mangled_names" "$TMP_DIR/audit_k6_long_ns.pml" \
     "$TMP_DIR/audit_k6_long_ns.src" "$TMP_DIR/audit_k6_long_ns.expected" 0 1
 
+# L1. Regression (3P-04, 3P-09, Boot #3): overflow policy, wrapping ops, wrapping div/rem, >64-bit guard
+cat > "$TMP_DIR/audit_l1_ovf_ok.src" << 'EOF'
+global g_wrap_add: i32 = (2147483647 as i32) +% (1 as i32);
+global g_ok_add: i32 = (100 as i32) + (23 as i32);
+fn main() -> i32 {
+    println(g_wrap_add);
+    println(g_ok_add);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l1_ovf_ok.expected" << 'EOF'
+-2147483648
+123
+EOF
+check_pir_and_run "audit_l1_const_wrap_op_under_trap" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_l1_ovf_ok.src" "$TMP_DIR/audit_l1_ovf_ok.expected" 0 1
+
+for ovf_case in \
+    "add:global g: i32 = (2147483647 as i32) + (1 as i32);" \
+    "sub:global g: i32 = ((-2147483647 as i32) - (1 as i32)) - (1 as i32);" \
+    "mul:global g: i32 = (100000 as i32) * (100000 as i32);" \
+    "neg:global g: i32 = -((-2147483647 as i32) - (1 as i32));" \
+    "div:global g: i32 = ((-2147483647 as i32) - (1 as i32)) / (-1 as i32);" \
+    "rem:global g: i32 = ((-2147483647 as i32) - (1 as i32)) % (-1 as i32);"
+do
+    cname="${ovf_case%%:*}"
+    cbody="${ovf_case#*:}"
+    cat > "$TMP_DIR/audit_l1_bad_${cname}.src" << EOF
+${cbody}
+fn main() -> i32 { return 0; }
+EOF
+    if "$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_l1_bad_${cname}.src" \
+         --target="$TARGET" -o "$TMP_DIR/audit_l1_bad_${cname}.pir" 2>"$TMP_DIR/audit_l1_bad_${cname}.err"; then
+        echo "  FAIL [audit_l1_trap_reject_${cname}]: expected trapping overflow to fail"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [audit_l1_trap_reject_${cname}]"
+        PASS=$((PASS + 1))
+    fi
+done
+
+# Wrapping div/rem policy (3P-09): INT_MIN / -1 == INT_MIN, INT_MIN % -1 == 0 without host UB
+awk '
+    /int_div[[:space:]]*=[[:space:]]*Trap/ { print "  int_div = Wrap"; next }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_l1_divwrap.pml"
+cat > "$TMP_DIR/audit_l1_divwrap.src" << 'EOF'
+global g_div32: i32 = ((-2147483647 as i32) - (1 as i32)) / (-1 as i32);
+global g_rem32: i32 = ((-2147483647 as i32) - (1 as i32)) % (-1 as i32);
+fn main() -> i32 {
+    println(g_div32, ",", g_rem32);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l1_divwrap.expected" << 'EOF'
+-2147483648,0
+EOF
+check_pir_and_run "audit_l1_div_rem_wrap_policy" "$TMP_DIR/audit_l1_divwrap.pml" \
+    "$TMP_DIR/audit_l1_divwrap.src" "$TMP_DIR/audit_l1_divwrap.expected" 0 1
+
+# >64-bit i128 constant folding guard (Boot #3): must not trigger UBSan shift >= 64
+cat > "$TMP_DIR/audit_l1_i128.pml" << 'EOF'
+language "i128-guard"
+policy
+  case_sensitive = true
+lexer
+  layout = Free
+  keywords = "global" "fn" "return" "as"
+types
+  | "i32"  -> Int(32, Signed)
+  | "i128" -> Int(128, Signed)
+  | "f64"  -> Float(64)
+operators expr atom = atom
+  | 12 postfix : "as" t:type_keyword -> Cast(t, lhs)
+grammar start = unit
+unit = ds:decl* -> Module(ds)
+decl =
+  | "global" n:ident ":" t:type_keyword "=" v:expr ";" -> Global(n, t, v, false)
+  | "fn" "main" "(" ")" "{" "return" "0" ";" "}" -> Func("main", [], Int(32, Signed), Block([Return(LitInt(0))]), C, Export)
+atom =
+  | "(" e:expr ")" -> e
+  | f:float_lit -> LitFloat(f)
+  | i:int_lit -> LitInt(i)
+EOF
+cat > "$TMP_DIR/audit_l1_i128.src" << 'EOF'
+global g: i128 = 1.5 as i128;
+fn main() { return 0; }
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_l1_i128.pml" "$TMP_DIR/audit_l1_i128.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l1_i128.pir" 2>"$TMP_DIR/audit_l1_i128.err"; then
+    echo "  FAIL [audit_l1_i128_guard]: expected >64-bit float-to-i128 constant fold to fail cleanly"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_l1_i128_guard]"
+    PASS=$((PASS + 1))
+fi
+
+# L2. Regression (3P-07, 3P-08, Boot #4): int->f32 double-rounding, bool(NaN), float/string ConstDecl
+cat > "$TMP_DIR/audit_l2_f32_nan.src" << 'EOF'
+global g_f32_cast: f32 = (18014399583223809 as i64) as f32;
+global g_f32_impl: f32 = 18014399583223809;
+global g_nan_bool: bool = (0.0 / 0.0) as bool;
+global g_zero_bool: bool = 0.0 as bool;
+global g_nz_bool: bool = (-0.5) as bool;
+fn main() -> i32 {
+    let x: i64 = 18014399583223809;
+    let l_f32: f32 = x as f32;
+    let z: f64 = 0.0;
+    let l_nan_bool: bool = (z / z) as bool;
+    println(bitcast(u32, g_f32_cast) == bitcast(u32, l_f32));
+    println(bitcast(u32, g_f32_impl) == bitcast(u32, l_f32));
+    println((g_f32_cast as f64) == 18014400656965632.0);
+    println(g_nan_bool, ",", l_nan_bool, ",", g_zero_bool, ",", g_nz_bool);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l2_f32_nan.expected" << 'EOF'
+True
+True
+True
+True,True,False,True
+EOF
+check_pir_and_run "audit_l2_int_to_f32_and_bool_nan" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_l2_f32_nan.src" "$TMP_DIR/audit_l2_f32_nan.expected" 0 1
+
+# Boot #4: float ConstDecl must not be accepted as integer constant (0)
+awk '
+    /^decl =$/ {
+        print
+        print "  | \"const\" name:ident \":\" t:ty \"=\" v:expr \";\" -> ConstDecl(name, t, v)"
+        next
+    }
+    /^  keywords       =/ { print; print "                   \"const\""; next }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_l2_const.pml"
+cat > "$TMP_DIR/audit_l2_const_bad.src" << 'EOF'
+const F_CONST: f64 = 3.5;
+global bad_i: i32 = F_CONST;
+fn main() -> i32 { return 0; }
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_l2_const.pml" "$TMP_DIR/audit_l2_const_bad.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l2_const_bad.pir" 2>"$TMP_DIR/audit_l2_const_bad.err"; then
+    echo "  FAIL [audit_l2_float_const_in_int_reject]: expected float ConstDecl in int global to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_l2_float_const_in_int_reject]"
+    PASS=$((PASS + 1))
+fi
+
+# L3. Regression (3P-05, 3P-06, Boot #17): recursive const ptr resolution & rejecting non-const global inits
+cat > "$TMP_DIR/audit_l3_const_ptr.src" << 'EOF'
+struct Pair { a: i32, b: i32 }
+struct Wrap { tag: i32, arr: [3]Pair }
+
+global pairs: [2]Pair = [Pair { a: 10, b: 20 }, Pair { a: 30, b: 42 }];
+global w: Wrap = Wrap { tag: 9, arr: [Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }, Pair { a: 77, b: 88 }] };
+global mat: [2][3]i32 = [[1, 2, 3], [4, 5, 66]];
+
+global p_pair1_b: *i32 = &pairs[1].b;
+global p_wrap_arr2_a: *i32 = &w.arr[2].a;
+global p_mat12: *i32 = &mat[1][2];
+global p_deref_chain: *i32 = &((&pairs[1]).*).b;
+
+fn main() -> i32 {
+    println(p_pair1_b.*, ",", p_wrap_arr2_a.*, ",", p_mat12.*, ",", p_deref_chain.*);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l3_const_ptr.expected" << 'EOF'
+42,77,66,42
+EOF
+check_pir_and_run "audit_l3_const_ptr_recursive" "$ROOT/tests/pirboot/pml_power.pml" \
+    "$TMP_DIR/audit_l3_const_ptr.src" "$TMP_DIR/audit_l3_const_ptr.expected" 0 1
+
+for bad_init in \
+    "ptr:fn gp() -> *i32 { return null; } global g: *i32 = gp();" \
+    "arr:fn ga() -> [2]i32 { return [1, 2]; } global g: [2]i32 = ga();" \
+    "slicelen:fn gl() -> i32 { return 3; } global a: [3]i32 = [1, 2, 3]; global g: []i32 = slice(i32, &a[0], gl());" \
+    "struct:struct S { x: i32 } fn gs() -> S { return S { x: 1 }; } global g: S = gs();"
+do
+    bname="${bad_init%%:*}"
+    bbody="${bad_init#*:}"
+    cat > "$TMP_DIR/audit_l3_bad_${bname}.src" << EOF
+${bbody}
+fn main() -> i32 { return 0; }
+EOF
+    if "$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_l3_bad_${bname}.src" \
+         --target="$TARGET" -o "$TMP_DIR/audit_l3_bad_${bname}.pir" 2>"$TMP_DIR/audit_l3_bad_${bname}.err"; then
+        echo "  FAIL [audit_l3_reject_nonconst_${bname}]: expected non-const global init to fail"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [audit_l3_reject_nonconst_${bname}]"
+        PASS=$((PASS + 1))
+    fi
+done
+
+# L4. Regression (Boot #1, Boot #2, Boot #12): non-32-bit enum coercion, u64 switch range, 32-bit libc ABI
+cat > "$TMP_DIR/audit_l4_enum_abi.pml" << 'EOF'
+language "enum-abi"
+policy
+  case_sensitive = true
+  int_overflow   = Wrap
+lexer
+  layout = Free
+  keywords = "enum" "fn" "let" "switch" "case" "default" "return" "println"
+             "alloc" "realloc" "free" "memcmp" "len" "int2str" "str2int" "as"
+types
+  | "i8"   -> Int(8, Signed)
+  | "u8"   -> Int(8, Unsigned)
+  | "i32"  -> Int(32, Signed)
+  | "i64"  -> Int(64, Signed)
+  | "u64"  -> Int(64, Unsigned)
+  | "ptr"  -> Ptr(Void)
+  | "str"  -> String
+operators expr atom = atom
+  | 12 postfix : "as" t:ty -> Cast(t, lhs)
+               | "." f:ident -> Field(lhs, f)
+  | 11 prefix  : "-" -> UnOp(Neg, rhs)
+  |  9 left    : "+" -> BinOp(Add, lhs, rhs)
+grammar start = unit
+unit = ds:decl* -> Module(ds)
+decl =
+  | "enum" n:ident ":" bt:ty "{" is:(eitem sep "," trailing) "}" -> TypeEnum(n, is, bt, true)
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+eitem = n:ident "=" v:expr -> EnumItem(n, v)
+ty =
+  | t:type_keyword -> t
+  | id:ident -> Named(id)
+stmt =
+  | "let" n:ident ":" t:ty "=" v:expr ";" -> Let(n, t, v)
+  | "switch" "(" e:expr ")" "{" arms:carm* def:("default" ":" stmt)? "}" -> Switch(e, arms, def ?? Nop)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+  | e:expr ";" -> ExprStmt(e)
+carm =
+  | "case" lo:expr ".." hi:expr ":" s:stmt -> CaseArm([CaseRange(lo, hi)], s)
+  | "case" v:expr ":" s:stmt -> CaseArm([CaseVal(v)], s)
+atom =
+  | "alloc" "(" n:expr ")" -> Intrinsic(Alloc, [n])
+  | "realloc" "(" p:expr "," n:expr ")" -> Intrinsic(Realloc, [p, n])
+  | "free" "(" p:expr ")" -> Intrinsic(Free, [p])
+  | "memcmp" "(" a:expr "," b:expr "," n:expr ")" -> Intrinsic(MemCmp, [a, b, n])
+  | "len" "(" s:expr ")" -> Intrinsic(Len, [s])
+  | "int2str" "(" v:expr ")" -> Intrinsic(IntToStr, [v])
+  | "str2int" "(" s:expr ")" -> Intrinsic(StrToInt, [s])
+  | "(" e:expr ")" -> e
+  | n:int_lit -> LitInt(n)
+  | s:string_lit -> LitStr(s)
+  | id:ident -> Ident(id)
+EOF
+cat > "$TMP_DIR/audit_l4_enum_abi.src" << 'EOF'
+enum Small : u8 { A = 1, B = 200 }
+enum Signed8 : i8 { NEG = -5, POS = 7 }
+enum Big : u64 { LO = 1, HI = 18446744073709551610 }
+
+fn main() {
+    let s: Small = Small.B;
+    let s64: i64 = s as i64;
+    let sn: Signed8 = Signed8.NEG;
+    let sn64: i64 = sn as i64;
+    let sp: ptr = s as ptr;
+    let sb: Small = sp as Small;
+    let b: Big = Big.HI;
+    println(s64);
+    println(sn64);
+    println(sb as i32);
+    switch (b) {
+        case 0..10: println(1);
+        case 9223372036854775808..18446744073709551615: println(99);
+        default: println(0);
+    }
+    switch (sn) {
+        case -5: println(55);
+        default: println(0);
+    }
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l4_enum_abi.expected" << 'EOF'
+200
+-5
+200
+99
+55
+EOF
+check_pir_and_run "audit_l4_enum_coercion_and_u64_switch" "$TMP_DIR/audit_l4_enum_abi.pml" \
+    "$TMP_DIR/audit_l4_enum_abi.src" "$TMP_DIR/audit_l4_enum_abi.expected" 0 1
+
+# Non-constant switch case must be rejected (Boot #12)
+cat > "$TMP_DIR/audit_l4_bad_switch.src" << 'EOF'
+fn main() {
+    let x: i32 = 1;
+    let k: i32 = 1;
+    switch (x) {
+        case k: println(1);
+        default: println(0);
+    }
+    return 0;
+}
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_l4_enum_abi.pml" "$TMP_DIR/audit_l4_bad_switch.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l4_bad_switch.pir" 2>"$TMP_DIR/audit_l4_bad_switch.err"; then
+    echo "  FAIL [audit_l4_nonconst_switch_reject]: expected non-constant switch case to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_l4_nonconst_switch_reject]"
+    PASS=$((PASS + 1))
+fi
+
+# 32-bit target libc extern ABI check (Boot #2): iptr for size_t & @strtoll instead of @strtol
+cat > "$TMP_DIR/audit_l4_abi32.src" << 'EOF'
+fn main() {
+    let p: ptr = alloc(16);
+    let p2: ptr = realloc(p, 32);
+    let c: i32 = memcmp(p2, p2, 4);
+    let n: i64 = len("hello");
+    let st: str = int2str(42);
+    let v: i64 = str2int("12345");
+    free(p2);
+    free(st as ptr);
+    println(c);
+    println(n + v);
+    return 0;
+}
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_l4_enum_abi.pml" "$TMP_DIR/audit_l4_abi32.src" \
+     --target=wasm32-unknown-unknown -o "$TMP_DIR/audit_l4_abi32.pir" 2>"$TMP_DIR/audit_l4_abi32.err" && \
+   "$PIRC" --verify-hir "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@malloc (%n: iptr)' "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@realloc (%p: ptr, %n: iptr)' "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@strlen (%s: ptr) : iptr' "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@memcmp (%a: ptr, %b: ptr, %n: iptr)' "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@snprintf (%b: ptr, %n: iptr' "$TMP_DIR/audit_l4_abi32.pir" && \
+   grep -q '@strtoll ' "$TMP_DIR/audit_l4_abi32.pir" && \
+   ! grep -q '@strtol ' "$TMP_DIR/audit_l4_abi32.pir"; then
+    echo "  PASS [audit_l4_32bit_libc_abi]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [audit_l4_32bit_libc_abi]"
+    cat "$TMP_DIR/audit_l4_abi32.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
+# L5. Regression (Boot #8): defer inside catch, outer defer not caught by inner catch, agg return before defer, fallthrough defer
+cat > "$TMP_DIR/audit_l5_defer_unwind.src" << 'EOF'
+struct Box { v: i32 }
+
+fn test_agg_return_before_defer() -> Box {
+    let b: Box = Box { v: 10 };
+    defer b.v = 999;
+    return b;
+}
+
+fn test_catch_defer() -> i32 {
+    try {
+        throw 1;
+    } catch ex {
+        defer println(202);
+        println(201);
+    }
+    return 0;
+}
+
+fn outer_helper() -> i32 {
+    defer throw 77;
+    try {
+        return 0;
+    } catch ex {
+        println(9999);
+    }
+    return 1;
+}
+
+fn test_outer_defer_escapes_inner_catch() -> i32 {
+    try {
+        outer_helper();
+    } catch ex {
+        println(303);
+    }
+    return 0;
+}
+
+fn test_defer_nested_try(early: bool) -> i32 {
+    defer try {
+        throw 1;
+    } catch ex_d {
+        println(404);
+    }
+    try {
+        if early {
+            return 0;
+        }
+        throw 2;
+    } catch ex_o {
+        println(505);
+    }
+    return 1;
+}
+
+fn main() -> i32 {
+    let r: Box = test_agg_return_before_defer();
+    println(r.v);
+    test_catch_defer();
+    test_outer_defer_escapes_inner_catch();
+    test_defer_nested_try(true);
+    test_defer_nested_try(false);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l5_defer_unwind.expected" << 'EOF'
+10
+201
+202
+303
+404
+505
+404
+EOF
+if "$PIRBOOT" "$ROOT/tests/pirboot/pml_power.pml" "$TMP_DIR/audit_l5_defer_unwind.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l5_defer_unwind.pir" 2>"$TMP_DIR/audit_l5_defer_unwind.err" && \
+   "$PIRC" --verify-hir "$TMP_DIR/audit_l5_defer_unwind.pir" && \
+   "$PIRC" -O0 -c "$TMP_DIR/audit_l5_defer_unwind.pir" -o "$TMP_DIR/audit_l5_defer_unwind_o0.o" && \
+   cc "$TMP_DIR/audit_l5_defer_unwind_o0.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/audit_l5_defer_unwind_o0" -lm && \
+   "$TMP_DIR/audit_l5_defer_unwind_o0" > "$TMP_DIR/audit_l5_defer_unwind_o0.out" && \
+   "$PIRC" -O2 -c "$TMP_DIR/audit_l5_defer_unwind.pir" -o "$TMP_DIR/audit_l5_defer_unwind_o2.o" && \
+   cc "$TMP_DIR/audit_l5_defer_unwind_o2.o" "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/audit_l5_defer_unwind_o2" -lm && \
+   "$TMP_DIR/audit_l5_defer_unwind_o2" > "$TMP_DIR/audit_l5_defer_unwind_o2.out" && \
+   "$PIRC" --interp -O2 "$TMP_DIR/audit_l5_defer_unwind.pir" > "$TMP_DIR/audit_l5_defer_unwind_interp.out" && \
+   diff -u "$TMP_DIR/audit_l5_defer_unwind.expected" "$TMP_DIR/audit_l5_defer_unwind_o0.out" && \
+   diff -u "$TMP_DIR/audit_l5_defer_unwind.expected" "$TMP_DIR/audit_l5_defer_unwind_o2.out" && \
+   diff -u "$TMP_DIR/audit_l5_defer_unwind.expected" "$TMP_DIR/audit_l5_defer_unwind_interp.out"; then
+    echo "  PASS [audit_l5_defer_catch_and_agg_return]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [audit_l5_defer_catch_and_agg_return]"
+    cat "$TMP_DIR/audit_l5_defer_unwind.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
+# Fallthrough defer test using pml_c_like.pml
+cat > "$TMP_DIR/audit_l5_ft_defer.src" << 'EOF'
+int main() {
+    int acc = 0;
+    switch (0) {
+        case 0:
+            defer { acc += 10; }
+            acc += 1;
+            fallthrough;
+        case 1:
+            acc += 100;
+            break;
+        default:
+            break;
+    }
+    println(acc);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l5_ft_defer.expected" << 'EOF'
+111
+EOF
+check_pir_and_run "audit_l5_fallthrough_runs_defer" "$TMP_DIR/pml_c_like.pml" \
+    "$TMP_DIR/audit_l5_ft_defer.src" "$TMP_DIR/audit_l5_ft_defer.expected" 0 1
+
+# L6. Regression (Boot #9, #13, #14): ternary array decay, packed auto-deref align, STR_PASCAL slice/len/str2int
+cat > "$TMP_DIR/audit_l6_ternary_decay.src" << 'EOF'
+int main() {
+    int a[] = { 10, 20 };
+    int b[] = { 30, 40, 50 };
+    int *p1 = 1 ? a : b;
+    int *p2 = 0 ? a : b;
+    println(p1[1]);
+    println(p2[2]);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l6_ternary_decay.expected" << 'EOF'
+20
+50
+EOF
+check_pir_and_run "audit_l6_ternary_array_decay" "$TMP_DIR/pml_c_like.pml" \
+    "$TMP_DIR/audit_l6_ternary_decay.src" "$TMP_DIR/audit_l6_ternary_decay.expected" 0 1
+
+# Packed struct auto-deref alignment (Boot #13)
+awk '
+    /^decl =$/ {
+        print
+        print "  | \"packed\" \"struct\" name:ident \"{\" fs:(field_decl sep (\",\" | \";\") trailing) \"}\" -> TypeStruct(name=name, fields=fs, packed=true)"
+        next
+    }
+    /^  keywords       =/ { print; print "                   \"packed\""; next }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_l6_packed.pml"
+cat > "$TMP_DIR/audit_l6_packed.src" << 'EOF'
+struct Target { x: i64, y: i64 }
+packed struct Holder { tag: u8, tp: *Target }
+fn main() -> i32 {
+    let t: Target = Target { x: 111, y: 222 };
+    let h: Holder = Holder { tag: 1 as u8, tp: &t };
+    println(h.tp.x, ",", h.tp.y);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l6_packed.expected" << 'EOF'
+111,222
+EOF
+check_pir_and_run "audit_l6_packed_autoderef_align" "$TMP_DIR/audit_l6_packed.pml" \
+    "$TMP_DIR/audit_l6_packed.src" "$TMP_DIR/audit_l6_packed.expected" 0 1
+if grep -q 'load.ptr .*, align 1' "$TMP_DIR/audit_l6_packed_autoderef_align.pir"; then
+    echo "  PASS [audit_l6_packed_autoderef_align_ir]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [audit_l6_packed_autoderef_align_ir]: expected align 1 on packed ptr load"
+    FAIL=$((FAIL + 1))
+fi
+
+# STR_PASCAL slice expr, TY_SLICE param coercion, IntToStr/StrToInt (Boot #14)
+awk '
+    /string_repr[[:space:]]*=[[:space:]]*Slice/ { print "  string_repr = Pascal"; next }
+    { print }
+' "$ROOT/tests/pirboot/pml_power.pml" > "$TMP_DIR/audit_l6_pascal_str.pml"
+cat > "$TMP_DIR/audit_l6_pascal_str.src" << 'EOF'
+fn sum_bytes(bs: []u8) -> i32 {
+    let i: i32 = 0;
+    let s: i32 = 0;
+    while i < (len(bs) as i32) {
+        s = s + (bs[i] as i32);
+        i = i + 1;
+    }
+    return s;
+}
+fn main() -> i32 {
+    let s: str = "ABCDE";
+    let sub: []u8 = s[1..4];
+    let num_s: str = int2str(1234);
+    let back: i64 = str2int(num_s);
+    println(len(s), ",", len(sub), ",", sum_bytes(sub), ",", sum_bytes(s), ",", back);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l6_pascal_str.expected" << 'EOF'
+5,3,201,335,1234
+EOF
+check_pir_and_run "audit_l6_pascal_str_slice_and_conv" "$TMP_DIR/audit_l6_pascal_str.pml" \
+    "$TMP_DIR/audit_l6_pascal_str.src" "$TMP_DIR/audit_l6_pascal_str.expected" 0 0
+
+# L7. Regression (Boot #10, #11): rewrite lexical scoping (ns inner-over-outer, try/lambda/scoped-enum, anon With)
+cat > "$TMP_DIR/audit_l7_scoping.pml" << 'EOF'
+language "rewrite-scope"
+policy
+  case_sensitive = true
+lexer
+  layout = Free
+  keywords = "ns" "fn" "let" "static" "const" "enum" "try" "catch" "throw"
+             "with" "return" "println" "anon" "lambda"
+types
+  | "i32" -> Int(32, Signed)
+  | "ptr" -> Ptr(Void)
+operators expr atom = atom
+  | 12 postfix : "(" args:(expr sep ",") ")" -> Call(lhs, args)
+               | "." f:ident -> Field(lhs, f)
+  |  9 left    : "+" -> BinOp(Add, lhs, rhs)
+grammar start = unit
+unit = ds:decl* -> Module(ds)
+decl =
+  | "ns" n:ident "{" ds:decl* "}" -> Namespace(n, [], ds)
+  | "enum" n:ident "{" is:(eitem sep "," trailing) "}" -> TypeEnum(n, is, Int(32, Signed), true)
+  | "const" n:ident "=" v:expr ";" -> ConstDecl(n, Int(32, Signed), v)
+  | "fn" "main" "(" ")" b:block -> Func("main", [], Int(32, Signed), b, C, Export)
+  | "fn" n:ident "(" ps:(param sep ",") ")" "->" rt:ty b:block -> Func(n, ps, rt, b, Internal, Private)
+eitem = n:ident "=" v:expr -> EnumItem(n, v)
+param = n:ident ":" t:ty -> Param(n, t, ByVal)
+ty =
+  | "anon" "{" fs:(fdecl sep "," trailing) "}" -> StructTy(fs, false)
+  | "fn" "(" ps:(ty sep ",") ")" "->" rt:ty -> FuncTy(ps, rt, Internal)
+  | t:type_keyword -> t
+  | id:ident -> Named(id)
+fdecl = n:ident ":" t:ty -> FieldDecl(n, t)
+block = "{" ss:stmt* "}" -> Block(ss)
+stmt =
+  | "const" n:ident "=" v:expr ";" -> ConstDecl(n, Int(32, Signed), v)
+  | "static" n:ident ":" t:ty "=" v:expr ";" -> StaticLet(n, t, v)
+  | "let" n:ident ":" t:ty "=" v:expr ";" -> Let(n, t, v)
+  | "let" n:ident "=" v:expr ";" -> Let(n, Infer, v)
+  | "try" b:block "catch" ex:ident cb:block -> Try(b, ex, cb)
+  | "throw" e:expr ";" -> Throw(e)
+  | "with" e:expr b:block -> With(e, b)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+  | b:block -> b
+  | lhs:expr "=" rhs:expr ";" -> Assign(lhs, rhs)
+  | e:expr ";" -> ExprStmt(e)
+atom =
+  | "lambda" "(" ps:(param sep ",") ")" "->" rt:ty b:block -> Lambda(ps, rt, b, Internal)
+  | "anon" "{" fs:(finit sep "," trailing) "}" -> StructLit(StructTy([FieldDecl("x", Int(32, Signed)), FieldDecl("y", Int(32, Signed))], false), fs)
+  | "(" e:expr ")" -> e
+  | n:int_lit -> LitInt(n)
+  | id:ident -> Ident(id)
+finit = n:ident ":" v:expr -> FieldInit(n, v)
+EOF
+cat > "$TMP_DIR/audit_l7_scoping.src" << 'EOF'
+ns M {
+    enum Tag { x = 99 }
+    const x = 10;
+
+    fn test_ns() -> i32 {
+        const y = 100;
+        let r = 0;
+        {
+            let y = 7;
+            r = y;
+        }
+        let f: fn(i32) -> i32 = lambda(x: i32) -> i32 { return x + 1; };
+        static s: i32 = 50;
+        let g: fn(i32) -> i32 = lambda(s: i32) -> i32 { return s + 2; };
+        let caught: i32 = 0;
+        try {
+            throw 0;
+        } catch s {
+            caught = 1;
+        }
+        return r + f(20) + g(30) + x + caught + Tag.x;
+    }
+
+    fn main() {
+        let a: anon { x: i32, y: i32 } = anon { x: 11, y: 22 };
+        let sum: i32 = 0;
+        with a {
+            let fn_shadow: fn(i32) -> i32 = lambda(x: i32) -> i32 { return x; };
+            let fn_const: fn(i32) -> i32 = lambda(z: i32) -> i32 { return x + z; };
+            sum = x + y + fn_shadow(5) + fn_const(5);
+        }
+        println(test_ns());
+        println(sum);
+        return 0;
+    }
+}
+EOF
+cat > "$TMP_DIR/audit_l7_scoping.expected" << 'EOF'
+170
+53
+EOF
+check_pir_and_run "audit_l7_rewrite_scoping_and_anon_with" "$TMP_DIR/audit_l7_scoping.pml" \
+    "$TMP_DIR/audit_l7_scoping.src" "$TMP_DIR/audit_l7_scoping.expected" 0 1
+
+# L8. Regression (3P-10, 3P-11, 3P-12, Boot #5, #6, #7): C & Pascal preprocessor fixes
+cat > "$TMP_DIR/audit_l8_preproc_c.src" << 'EOF'
+#define ID(x) x
+#define ON 1
+#define ADD(a, b) ((a) + (b))
+#define AFTER_COMMENT 77
+
+#if defined /* note */ (ON) && defined /* note */ ON && defined(__LINE__) && defined(__FILE__)
+#define D1 1
+#else
+#define D1 0
+#endif
+
+#ifdef __LINE__
+#define D2 1
+#else
+#define D2 0
+#endif
+
+#if '\x41' == 65 && '\101' == 65 && '\n' == 10
+#define D3 1
+#else
+#define D3 0
+#endif
+
+fn main() -> i32 {
+    let X: i32 = 20;
+#define X (1 + X)
+    let r_hide: i32 = ID(X);
+#undef X
+    let r_c1: i32 = ADD(10 /* ) */, 5);
+    let r_c2: i32 = ADD(10 /* , */, 6);
+    let r_ml: i32 = ADD(
+        19,
+        23
+    );
+    /* multiline
+       block comment */ let r_ac: i32 = AFTER_COMMENT;
+    println(r_hide, ",", r_c1, ",", r_c2, ",", r_ml, ",", r_ac, ",", D1, ",", D2, ",", D3);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/audit_l8_preproc_c.expected" << 'EOF'
+21,15,16,42,77,1,1,1
+EOF
+check_pir_and_run "audit_l8_preproc_c_hideset_comments_multiline" "$TMP_DIR/audit_k4_preproc.pml" \
+    "$TMP_DIR/audit_l8_preproc_c.src" "$TMP_DIR/audit_l8_preproc_c.expected" 0 1
+
+# Negative preprocessor #if tests: trailing token & unterminated char literal
+cat > "$TMP_DIR/audit_l8_bad_trail.src" << 'EOF'
+#if 1 2
+#endif
+fn main() -> i32 { return 0; }
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_k4_preproc.pml" "$TMP_DIR/audit_l8_bad_trail.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l8_bad_trail.pir" 2>"$TMP_DIR/audit_l8_bad_trail.err"; then
+    echo "  FAIL [audit_l8_preproc_if_trailing_reject]: expected '#if 1 2' to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_l8_preproc_if_trailing_reject]"
+    PASS=$((PASS + 1))
+fi
+
+cat > "$TMP_DIR/audit_l8_bad_char.src" << 'EOF'
+#if 'a == 97
+#endif
+fn main() -> i32 { return 0; }
+EOF
+if "$PIRBOOT" "$TMP_DIR/audit_k4_preproc.pml" "$TMP_DIR/audit_l8_bad_char.src" \
+     --target="$TARGET" -o "$TMP_DIR/audit_l8_bad_char.pir" 2>"$TMP_DIR/audit_l8_bad_char.err"; then
+    echo "  FAIL [audit_l8_preproc_if_bad_char_reject]: expected unterminated char in #if to fail"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [audit_l8_preproc_if_bad_char_reject]"
+    PASS=$((PASS + 1))
+fi
+
+# Pascal { ... } comment containing apostrophe must not swallow subsequent {$DEFINE}/{$IFDEF}
+cat > "$TMP_DIR/audit_l8_pascal_comment.src" << 'EOF'
+program CommentApos;
+{ don't break on apostrophes in Pascal comments! }
+{$DEFINE AFTER_APOS}
+begin
+{$IFDEF AFTER_APOS}
+  println(42);
+{$ELSE}
+  println(0);
+{$ENDIF}
+end.
+EOF
+cat > "$TMP_DIR/audit_l8_pascal_comment.expected" << 'EOF'
+42
+EOF
+check_pir_and_run "audit_l8_preproc_pascal_brace_comment" "$TMP_DIR/pml_pascal_classic.pml" \
+    "$TMP_DIR/audit_l8_pascal_comment.src" "$TMP_DIR/audit_l8_pascal_comment.expected" 0 1
+
+# L9. Regression (Group 5): bare-metal runtime vsnprintf/snprintf dynamic * width/precision and %s formatting
+cat > "$TMP_DIR/audit_l9_bare_printf.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Test pir_rt_vformat directly with a freestanding-style wrapper */
+static void test_putc(unsigned char c) { (void)c; }
+static void test_halt(int c) __attribute__((noreturn));
+static void test_halt(int c) { _Exit(c); }
+unsigned char __heap_start[64];
+unsigned char __heap_end[1];
+void __pir_longjmp(void *buf, int val) __attribute__((noreturn));
+void __pir_longjmp(void *buf, int val) { (void)buf; _Exit(val ? val : 1); }
+#define PIR_RT_PUTC(c) test_putc((unsigned char)(c))
+#define PIR_RT_EXIT(c) test_halt((int)(c))
+#define putchar   bare_putchar
+#define puts      bare_puts
+#define vsnprintf bare_vsnprintf
+#define snprintf  bare_snprintf
+#define printf    bare_printf
+#define exit      bare_exit
+#define abort     bare_abort
+#define malloc    bare_malloc
+#define calloc    bare_calloc
+#define realloc   bare_realloc
+#define free      bare_free
+#define memcpy    bare_memcpy
+#define memmove   bare_memmove
+#define memset    bare_memset
+#define memcmp    bare_memcmp
+#define strlen    bare_strlen
+#define strcmp    bare_strcmp
+#include "runtime/pir_rt_bare_common.h"
+#undef putchar
+#undef puts
+#undef vsnprintf
+#undef snprintf
+#undef printf
+#undef exit
+#undef abort
+#undef malloc
+#undef calloc
+#undef realloc
+#undef free
+#undef memcpy
+#undef memmove
+#undef memset
+#undef memcmp
+#undef strlen
+#undef strcmp
+
+static int check_eq(const char *got, const char *want, const char *label) {
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "FAIL %s: got '%s', want '%s'\n", label, got, want);
+        return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    char buf[64];
+    int fails = 0;
+    /* Non-NUL-terminated 3-byte slice printed via %.*s */
+    char *raw = (char *)malloc(3);
+    raw[0] = 'A'; raw[1] = 'B'; raw[2] = 'C';
+    bare_snprintf(buf, sizeof(buf), "[%.*s]", 3, raw);
+    fails += check_eq(buf, "[ABC]", "%.*s non-NUL");
+    free(raw);
+
+    bare_snprintf(buf, sizeof(buf), "[%.*s]", 2, "hello");
+    fails += check_eq(buf, "[he]", "%.*s trunc");
+
+    bare_snprintf(buf, sizeof(buf), "[%.3s]", "abcdef");
+    fails += check_eq(buf, "[abc]", "%.3s");
+
+    bare_snprintf(buf, sizeof(buf), "[%*s]", 5, "hi");
+    fails += check_eq(buf, "[   hi]", "%*s right");
+
+    bare_snprintf(buf, sizeof(buf), "[%*s]", -5, "hi");
+    fails += check_eq(buf, "[hi   ]", "%*s neg left");
+
+    bare_snprintf(buf, sizeof(buf), "[%-5.3s]", "abcdef");
+    fails += check_eq(buf, "[abc  ]", "%-5.3s");
+
+    bare_snprintf(buf, sizeof(buf), "[%*.*s]", 6, 3, "abcdef");
+    fails += check_eq(buf, "[   abc]", "%*.*s");
+
+    bare_snprintf(buf, sizeof(buf), "[%.*s]", -1, "hi");
+    fails += check_eq(buf, "[hi]", "%.*s neg prec");
+
+    bare_snprintf(buf, sizeof(buf), "[%*d]", 4, 7);
+    fails += check_eq(buf, "[   7]", "%*d");
+
+    return fails ? 1 : 0;
+}
+EOF
+if cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$ROOT" \
+     "$TMP_DIR/audit_l9_bare_printf.c" -o "$TMP_DIR/audit_l9_bare_printf" 2>"$TMP_DIR/audit_l9.err" && \
+   "$TMP_DIR/audit_l9_bare_printf" 2>>"$TMP_DIR/audit_l9.err"; then
+    echo "  PASS [audit_l9_bare_printf_width_prec]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [audit_l9_bare_printf_width_prec]"
+    cat "$TMP_DIR/audit_l9.err" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
 # J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"

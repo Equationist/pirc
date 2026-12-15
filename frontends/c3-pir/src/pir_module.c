@@ -650,7 +650,27 @@ static uint64_t const_init_int_val(ConstInitializer *val)
 	return 0;
 }
 
-static void bitstruct_set_bytes(uint8_t *bytes, int start_bit, int end_bit, bool reverse, uint64_t val)
+static void const_init_int128_val(ConstInitializer *val, uint64_t *lo, uint64_t *hi)
+{
+	*lo = 0;
+	*hi = 0;
+	if (!val || val->kind != CONST_INIT_VALUE || !val->init_value) return;
+	Expr *e = val->init_value;
+	if (e->expr_kind == EXPR_CONST && e->const_expr.const_kind == CONST_INTEGER)
+	{
+		*lo = e->const_expr.ixx.i.low;
+		*hi = e->const_expr.ixx.i.high;
+		return;
+	}
+	int64_t v = 0;
+	if (eval_const_i64(e, &v))
+	{
+		*lo = (uint64_t)v;
+		*hi = (v < 0) ? UINT64_MAX : 0;
+	}
+}
+
+static void bitstruct_set_bytes(uint8_t *bytes, int start_bit, int end_bit, bool reverse, uint64_t lo, uint64_t hi)
 {
 	int bit_size = end_bit - start_bit + 1;
 	for (int done = 0; done < bit_size;)
@@ -664,7 +684,20 @@ static void bitstruct_set_bytes(uint8_t *bytes, int start_bit, int end_bit, bool
 		int shift       = reverse ? (bit_size - done - step) : done;
 		uint32_t smask  = (1u << step) - 1u;
 		uint32_t bmask  = smask << bit_in_byte;
-		uint8_t chunk   = (uint8_t)((val >> shift) & smask);
+		uint64_t raw    = 0;
+		if (shift >= 64 && shift < 128)
+		{
+			raw = hi >> (shift - 64);
+		}
+		else if (shift >= 0 && shift < 64)
+		{
+			raw = lo >> shift;
+			if (shift + step > 64)
+			{
+				raw |= (hi << (64 - shift));
+			}
+		}
+		uint8_t chunk   = (uint8_t)(raw & smask);
 		bytes[byte_idx] = (uint8_t)((bytes[byte_idx] & ~((uint8_t)bmask)) | (chunk << bit_in_byte));
 		done += step;
 	}
@@ -700,7 +733,9 @@ static void fill_const_bitstruct(PirContext *ctx, PirDataImage *img, size_t off,
 				if (!mval || mval->kind == CONST_INIT_ZERO) continue;
 				int sb = 0, eb = 0;
 				pir_get_bitstruct_member_bits(d->strukt.members[i], &sb, &eb);
-				bitstruct_set_bytes(img->bytes + off, sb, eb, rv, const_init_int_val(mval));
+				uint64_t vlo = 0, vhi = 0;
+				const_init_int128_val(mval, &vlo, &vhi);
+				bitstruct_set_bytes(img->bytes + off, sb, eb, rv, vlo, vhi);
 			}
 		}
 		return;
@@ -722,15 +757,8 @@ static void fill_const_bitstruct(PirContext *ctx, PirDataImage *img, size_t off,
 				pir_get_bitstruct_member_bits(d->strukt.members[i], &sb, &eb);
 				int bs = eb - sb + 1;
 				if (bs <= 0) bs = 1;
-				uint64_t vlo = const_init_int_val(mval);
-				uint64_t vhi = 0;
-				if (mval->kind == CONST_INIT_VALUE && mval->init_value &&
-				    mval->init_value->expr_kind == EXPR_CONST &&
-				    mval->init_value->const_expr.const_kind == CONST_INTEGER)
-				{
-					vlo = mval->init_value->const_expr.ixx.i.low;
-					vhi = mval->init_value->const_expr.ixx.i.high;
-				}
+				uint64_t vlo = 0, vhi = 0;
+				const_init_int128_val(mval, &vlo, &vhi);
 				if (bs < 64)
 				{
 					vlo &= ((1ULL << bs) - 1ULL);
@@ -758,7 +786,7 @@ static void fill_const_bitstruct(PirContext *ctx, PirDataImage *img, size_t off,
 		}
 		else
 		{
-			lo = const_init_int_val(init);
+			const_init_int128_val(init, &lo, &hi);
 		}
 		if (pir_is_bitstruct_requires_byteswap(ctx, d))
 		{

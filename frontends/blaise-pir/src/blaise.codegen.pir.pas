@@ -900,7 +900,7 @@ begin
   if ST = 'ptr' then
     EmitI(Result + ' = cmp_ne.ptr ' + AVal + ', null')
   else if (ST = 'f32') or (ST = 'f64') then
-    EmitI(Result + ' = fcmp_one.' + ST + ' ' + AVal + ', 0.0')
+    EmitI(Result + ' = fcmp_une.' + ST + ' ' + AVal + ', 0.0')
   else
     EmitI(Result + ' = cmp_ne.' + ST + ' ' + AVal + ', 0');
 end;
@@ -4960,6 +4960,11 @@ begin
       Result := EmitCallVal('_Int64ToStr', '(%n: i64) : ptr, cc "c"', 'ptr', EmitExpr(A0))
     else if (A0.ResolvedType <> nil) and (A0.ResolvedType.Kind = tyUInt64) then
       Result := EmitCallVal('_UInt64ToStr', '(%n: i64) : ptr, cc "c"', 'ptr', EmitExpr(A0))
+    else if (A0.ResolvedType <> nil) and (A0.ResolvedType.Kind = tyUInt32) then
+    begin
+      V0 := CoerceIntWidth(EmitExpr(A0), PirScalarType(A0.ResolvedType), 'i64', True);
+      Result := EmitCallVal('_Int64ToStr', '(%n: i64) : ptr, cc "c"', 'ptr', V0);
+    end
     else
     begin
       V0 := CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger);

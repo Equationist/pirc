@@ -208,7 +208,7 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
         switch (pd->type.u.scalar) {
             case PIR_SCALAR_F32:
             case PIR_SCALAR_F64:
-                if (st->fp_used < 8u) {
+                if (!st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {

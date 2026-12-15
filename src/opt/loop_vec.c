@@ -1020,7 +1020,8 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
             int64_t delta = 0, narrow_delta = 0;
             bool narrow_shift = false;
             PirInstId pa_id, pa2_id, off1, off2, off3, off4, off5;
-            if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop)) {
+            if (ins->op == PIR_OP_LOAD && operand_outside_loop(fn, loop, pop) &&
+                !pir_op_is_tls_sym(mod, &pop)) {
                 /* Loop-invariant load: hoist into guarded vpre_bid if disjoint from all loop stores. */
                 if (inv_load_cnt >= 16u) { legal = false; break; }
                 inv_load_ptrs[inv_load_cnt]  = pop;
@@ -2564,7 +2565,7 @@ static bool try_vectorize_reduction_loop(PirModule *mod, PirFunction *fn,
         PIR_VEC_PUSH(&fn->blocks.data[vhdr_bid].params, viv);
         PirValueId va_cur[4] = { PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID, PIR_INVALID_ID };
         for (uint32_t u = 0u; u < unroll; ++u) {
-            va_cur[u] = pir_fn_new_val(mod, fn, "rv_a", acc_vty, vhdr_bid, PIR_INVALID_ID, 0u);
+            va_cur[u] = pir_fn_new_val(mod, fn, "rv_a", acc_vty, vhdr_bid, PIR_INVALID_ID, 1u + u);
             PIR_VEC_PUSH(&fn->blocks.data[vhdr_bid].params, va_cur[u]);
         }
 
@@ -2858,6 +2859,7 @@ static bool try_vectorize_u8_sad_loop(PirModule *mod, PirFunction *fn,
     int64_t init_i64 = 0, lim_i64 = 0;
     if (!op_is_imm_i64(fn, ep_term->targets[0].args[iv_idx], &init_i64) || init_i64 != 0) return false;
     if (!op_is_imm_i64(fn, hcmp->operands[1], &lim_i64)) return false;
+    if (lim_i64 < 0 || lim_i64 > 256) return false;
     int64_t trips = is_inclusive ? (lim_i64 + 1) : lim_i64;
     if (trips < 8 || trips > 256) return false;
     uint32_t sad_vf = 8u;

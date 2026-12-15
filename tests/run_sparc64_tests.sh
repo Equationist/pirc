@@ -33,6 +33,10 @@ if [ -z "$CLANG" ]; then
         fi
     done
 fi
+if [ -z "$CLANG" ] || ! command -v "$CLANG" >/dev/null 2>&1; then
+    echo "ERROR: Clang is required for SPARC64 tests (not found in PATH or Homebrew LLVM). Set CLANG=/path/to/clang to override." >&2
+    exit 1
+fi
 
 LLD="${LLD:-$(pir_find_ld || true)}"
 

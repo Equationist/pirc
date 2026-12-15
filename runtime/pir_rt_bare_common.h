@@ -1564,11 +1564,50 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
             fmt++;
         }
         if (left_align) pad = ' ';
-        while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt++ - '0'); }
+        if (*fmt == '*') {
+            fmt++;
+#ifdef PIR_RT_INT_IS_I32
+            int32_t wv = va_arg(ap, int32_t);
+            const uint32_t max_i = (uint32_t)((~(unsigned int)0u) >> 1u);
+            if (wv < 0) {
+                left_align = 1;
+                pad = ' ';
+                uint32_t mag = UINT32_C(0) - (uint32_t)wv;
+                width = (mag > max_i) ? (int)max_i : (int)mag;
+            } else {
+                width = ((uint32_t)wv > max_i) ? (int)max_i : (int)wv;
+            }
+#else
+            int wv = va_arg(ap, int);
+            if (wv < 0) {
+                left_align = 1;
+                pad = ' ';
+                unsigned int max_i = (~0u) >> 1u;
+                unsigned int mag = 0u - (unsigned int)wv;
+                width = (mag > max_i) ? (int)max_i : (int)mag;
+            } else {
+                width = wv;
+            }
+#endif
+        } else {
+            while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (*fmt++ - '0'); }
+        }
         if (*fmt == '.') {
             fmt++;
-            prec = 0;
-            while (*fmt >= '0' && *fmt <= '9') { prec = prec * 10 + (*fmt++ - '0'); }
+            if (*fmt == '*') {
+                fmt++;
+#ifdef PIR_RT_INT_IS_I32
+                int32_t pv = va_arg(ap, int32_t);
+                const uint32_t max_i = (uint32_t)((~(unsigned int)0u) >> 1u);
+                prec = (pv < 0) ? -1 : (((uint32_t)pv > max_i) ? (int)max_i : (int)pv);
+#else
+                int pv = va_arg(ap, int);
+                prec = (pv < 0) ? -1 : pv;
+#endif
+            } else {
+                prec = 0;
+                while (*fmt >= '0' && *fmt <= '9') { prec = prec * 10 + (*fmt++ - '0'); }
+            }
         }
 
         int longs = 0, is_h = 0, is_z = 0;
@@ -1647,7 +1686,21 @@ static pir_rt_int_t pir_rt_vformat(PirFmtOut *o, const char *fmt, va_list ap) {
             }
             case 's': {
                 const char *str = va_arg(ap, const char *);
-                pir_fo_puts(o, str);
+                if (!str) str = "(null)";
+                size_t slen = 0u;
+                if (prec >= 0) {
+                    while (slen < (size_t)prec && str[slen] != '\0') slen++;
+                } else {
+                    while (str[slen] != '\0') slen++;
+                }
+                int pad_len = (width > 0 && (size_t)width > slen) ? (int)((size_t)width - slen) : 0;
+                if (!left_align) {
+                    for (int i = 0; i < pad_len; ++i) pir_fo_putc(o, ' ');
+                }
+                for (size_t i = 0u; i < slen; ++i) pir_fo_putc(o, str[i]);
+                if (left_align) {
+                    for (int i = 0; i < pad_len; ++i) pir_fo_putc(o, ' ');
+                }
                 break;
             }
             case 'f':

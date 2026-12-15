@@ -1008,8 +1008,12 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                         ins->op = PIR_OP_TRUNC;
                     } else {
                         ins->operands[0].has_explicit_type = false;
-                        if (ins->operands[0].kind == PIR_OPER_VAL) {
+                        if (ins->operands[0].kind == PIR_OPER_VAL ||
+                            ins->ty.kind == PIR_TYPE_VECTOR) {
                             ins->op = PIR_OP_COPY;
+                            if (ins->operands[0].kind != PIR_OPER_VAL) {
+                                ins->operands[0].type = ins->ty;
+                            }
                         } else {
                             ins->op = PIR_OP_CONST;
                             ins->operands[0].type = ins->ty;
@@ -1028,7 +1032,7 @@ bool pir_lower_iptr(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) 
                     }
                     if (ins->operands[0].kind == PIR_OPER_IMM_INT ||
                         ins->operands[0].kind == PIR_OPER_UNDEF) {
-                        ins->op = PIR_OP_CONST;
+                        ins->op = (ins->ty.kind == PIR_TYPE_VECTOR) ? PIR_OP_COPY : PIR_OP_CONST;
                         ins->operands[0].has_explicit_type = false;
                     }
                 }

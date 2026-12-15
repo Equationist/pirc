@@ -70,34 +70,41 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
     if (e_shoff == 0u || e_shentsz < (is_64 ? 64u : 40u)) {
         return true; /* Empty object */
     }
-    if (e_shoff + e_shentsz > len) {
+    if (!pir_range_ok(len, e_shoff, (uint64_t)e_shentsz)) {
         pir_ld_error(ctx, "'%s': section header table out of bounds", obj->path);
         return false;
     }
     if (shnum == 0u) {
         const uint8_t *sh0 = raw + e_shoff;
-        shnum = (uint32_t)(is_64 ? pir_buf_read_u64(sh0 + 32u, be)
-                                 : (uint64_t)pir_buf_read_u32(sh0 + 20u, be));
+        uint64_t shnum64 = is_64 ? pir_buf_read_u64(sh0 + 32u, be)
+                                 : (uint64_t)pir_buf_read_u32(sh0 + 20u, be);
+        if (shnum64 > UINT32_MAX) {
+            pir_ld_error(ctx, "'%s': section count overflow", obj->path);
+            return false;
+        }
+        shnum = (uint32_t)shnum64;
     }
     if (shstrndx == ELF_SHN_XINDEX) {
         const uint8_t *sh0 = raw + e_shoff;
         shstrndx = pir_buf_read_u32(sh0 + (is_64 ? 40u : 24u), be);
     }
-    if (shnum == 0u || e_shoff + (uint64_t)shnum * e_shentsz > len) {
+    uint64_t sht_bytes = 0u;
+    if (shnum == 0u || !pir_mul_u64_ok((uint64_t)shnum, (uint64_t)e_shentsz, &sht_bytes) ||
+        !pir_range_ok(len, e_shoff, sht_bytes)) {
         pir_ld_error(ctx, "'%s': section headers exceed file size", obj->path);
         return false;
     }
 
     /* Locate shstrtab */
     const uint8_t *shstr = NULL;
-    uint64_t shstr_sz = 0u;
+    size_t shstr_sz = 0u;
     if (shstrndx < shnum) {
         const uint8_t *ss = raw + e_shoff + (uint64_t)shstrndx * e_shentsz;
         uint64_t off = is_64 ? pir_buf_read_u64(ss + 24u, be) : (uint64_t)pir_buf_read_u32(ss + 16u, be);
         uint64_t sz  = is_64 ? pir_buf_read_u64(ss + 32u, be) : (uint64_t)pir_buf_read_u32(ss + 20u, be);
-        if (off + sz <= len) {
+        if (pir_range_ok(len, off, sz)) {
             shstr    = raw + off;
-            shstr_sz = sz;
+            shstr_sz = (size_t)sz;
         }
     }
 
@@ -140,8 +147,7 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         rsh[i].sh_entsize = sentsz;
 
         PirLdInSec *s = &obj->secs[i];
-        const char *sname = (shstr && name_off < shstr_sz) ? (const char *)(shstr + name_off) : "";
-        s->name      = pir_ld_strdup(sname);
+        s->name      = pir_strtab_dup(shstr, shstr_sz, (size_t)name_off);
         s->size      = ssz;
         s->align     = salign > 0u ? salign : 1u;
         s->fmt_type  = stype;
@@ -160,7 +166,7 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         s->flags = fl;
 
         if (stype != ELF_SHT_NOBITS && stype != ELF_SHT_NULL && ssz > 0u) {
-            if (soff + ssz > len) {
+            if (!pir_range_ok(len, soff, ssz)) {
                 pir_ld_error(ctx, "'%s': section '%s' exceeds file size", obj->path, s->name);
                 free(rsh);
                 return false;
@@ -180,14 +186,29 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
     if (symtab_idx != 0u && strtab_idx < shnum) {
         const RawShdr *st = &rsh[symtab_idx];
         const RawShdr *sr = &rsh[strtab_idx];
-        uint64_t entsz = st->sh_entsize ? st->sh_entsize : (is_64 ? 24u : 16u);
-        uint32_t nsyms = (uint32_t)(st->sh_size / entsz);
-        const uint8_t *str_data = (sr->sh_offset + sr->sh_size <= len) ? (raw + sr->sh_offset) : NULL;
-        const uint8_t *xidx_data = (xindex_idx != 0u && rsh[xindex_idx].sh_offset + rsh[xindex_idx].sh_size <= len)
+        uint64_t min_sym_entsz = is_64 ? 24u : 16u;
+        uint64_t entsz = st->sh_entsize ? st->sh_entsize : min_sym_entsz;
+        if (entsz < min_sym_entsz || !pir_range_ok(len, st->sh_offset, st->sh_size)) {
+            pir_ld_error(ctx, "'%s': invalid SHT_SYMTAB bounds or entry size", obj->path);
+            free(rsh);
+            return false;
+        }
+        uint64_t nsyms64 = st->sh_size / entsz;
+        if (nsyms64 > UINT32_MAX) {
+            pir_ld_error(ctx, "'%s': symbol count overflow", obj->path);
+            free(rsh);
+            return false;
+        }
+        uint32_t nsyms = (uint32_t)nsyms64;
+        const uint8_t *str_data = pir_range_ok(len, sr->sh_offset, sr->sh_size)
+                                  ? (raw + sr->sh_offset) : NULL;
+        size_t str_sz = str_data ? (size_t)sr->sh_size : 0u;
+        const uint8_t *xidx_data = (xindex_idx != 0u &&
+                                    pir_range_ok(len, rsh[xindex_idx].sh_offset, rsh[xindex_idx].sh_size))
                                    ? (raw + rsh[xindex_idx].sh_offset) : NULL;
 
         obj->sym_len = nsyms;
-        obj->syms    = (PirLdInSym *)calloc(nsyms, sizeof(PirLdInSym));
+        obj->syms    = (PirLdInSym *)calloc(nsyms ? nsyms : 1u, sizeof(PirLdInSym));
         if (!obj->syms) abort();
 
         for (uint32_t k = 0u; k < nsyms; ++k) {
@@ -217,8 +238,7 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
             uint8_t type = st_info & 0xFu;
 
             PirLdInSym *sy = &obj->syms[k];
-            const char *nm = (str_data && st_name < sr->sh_size) ? (const char *)(str_data + st_name) : "";
-            sy->name          = pir_ld_strdup(nm);
+            sy->name          = pir_strtab_dup(str_data, str_sz, (size_t)st_name);
             sy->sec_idx       = UINT32_MAX;
             sy->value         = st_val;
             sy->size          = st_sz;
@@ -257,9 +277,13 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
         if (rs->sh_info >= shnum) continue;
         PirLdInSec *ts = &obj->secs[rs->sh_info];
         bool is_rela = (rs->sh_type == ELF_SHT_RELA);
-        uint64_t entsz = rs->sh_entsize ? rs->sh_entsize
-                       : (is_64 ? (is_rela ? 24u : 16u) : (is_rela ? 12u : 8u));
-        if (entsz == 0u || rs->sh_offset + rs->sh_size > len) continue;
+        uint64_t min_rel_entsz = is_64 ? (is_rela ? 24u : 16u) : (is_rela ? 12u : 8u);
+        uint64_t entsz = rs->sh_entsize ? rs->sh_entsize : min_rel_entsz;
+        if (entsz < min_rel_entsz || !pir_range_ok(len, rs->sh_offset, rs->sh_size)) {
+            pir_ld_error(ctx, "'%s': invalid relocation section bounds or entry size", obj->path);
+            free(rsh);
+            return false;
+        }
         uint64_t nrel = rs->sh_size / entsz;
 
         for (uint64_t ri = 0u; ri < nrel; ++ri) {
@@ -417,10 +441,18 @@ static bool is_startup_text(const char *name) {
            strncmp(name, ".text.startup", 13u) == 0;
 }
 
-static void elf_default_layout(PirLdCtx *ctx) {
+static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
     uint32_t o_text   = pir_ld_add_out_sec(ctx, ".text",   NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
     uint32_t o_rodata = pir_ld_add_out_sec(ctx, ".rodata", NULL, LD_SEC_ALLOC);
     uint32_t o_data   = pir_ld_add_out_sec(ctx, ".data",   NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+    int32_t  o_got    = -1;
+    if (got && got->len > 0u) {
+        uint64_t ptr_sz = ctx->is_64 ? 8u : 4u;
+        o_got = (int32_t)pir_ld_add_out_sec(ctx, ".got", NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+        got->out_sec = o_got;
+        got->out_off = pir_ld_osec_append(&ctx->out_secs[o_got], NULL,
+                                          (uint64_t)got->len * ptr_sz, ptr_sz, false);
+    }
     uint32_t o_tdata  = pir_ld_add_out_sec(ctx, ".tdata",  NULL, LD_SEC_ALLOC | LD_SEC_WRITE | LD_SEC_TLS);
     uint32_t o_tbss   = pir_ld_add_out_sec(ctx, ".tbss",   NULL, LD_SEC_ALLOC | LD_SEC_WRITE | LD_SEC_TLS | LD_SEC_NOBITS);
     uint32_t o_bss    = pir_ld_add_out_sec(ctx, ".bss",    NULL, LD_SEC_ALLOC | LD_SEC_WRITE | LD_SEC_NOBITS);
@@ -487,6 +519,9 @@ static void elf_default_layout(PirLdCtx *ctx) {
         os->has_lma   = true;
         cur_va += os->len;
     }
+    if (got && o_got >= 0) {
+        got->vaddr = ctx->out_secs[o_got].vaddr + got->out_off;
+    }
 
     /* Update input section VMAs */
     for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
@@ -545,8 +580,10 @@ static bool osec_append_collides(const PirLdCtx *ctx, int32_t ti, uint64_t add_l
 static uint32_t elf_append_new_out_sec(PirLdCtx *ctx, const char *name, uint32_t flags, uint64_t align) {
     uint64_t max_va = 0u, max_lma = 0u;
     uint32_t load_phdr = 0u;
+    bool has_prev_noload = false;
     for (uint32_t k = 0u; k < ctx->out_sec_len; ++k) {
         const PirLdOutSec *os = &ctx->out_secs[k];
+        if (os->is_noload) has_prev_noload = true;
         if (os->has_vaddr && os->vaddr + os->len > max_va) {
             max_va = os->vaddr + os->len;
         }
@@ -555,17 +592,25 @@ static uint32_t elf_append_new_out_sec(PirLdCtx *ctx, const char *name, uint32_t
             load_phdr = os->phdr_mask;
         }
     }
-    if (max_lma < max_va && (flags & LD_SEC_NOBITS) == 0u) {
-        /* Keep VMA == LMA for orphan PROGBITS placed after flat-mapped sections */
-        if (ctx->out_sec_len > 0u && ctx->out_secs[0].vaddr == ctx->out_secs[0].lma) {
-            max_lma = max_va;
-        }
+    bool flat_mapped = (ctx->out_sec_len > 0u && ctx->out_secs[0].vaddr == ctx->out_secs[0].lma);
+    uint64_t base_al = align ? align : 1u;
+    uint64_t va_al   = base_al;
+    /* If a PROGBITS section follows any NOLOAD section, it starts a new PT_LOAD;
+     * page-align VMA (and LMA when flat-mapped) so adjacent PT_LOAD segments never share a 4 KiB page. */
+    if (has_prev_noload && (flags & LD_SEC_NOBITS) == 0u && va_al < 0x1000u) {
+        va_al = 0x1000u;
     }
-    uint64_t al = align ? align : 1u;
+    uint64_t new_va = pir_align_up_u64(max_va, va_al);
+    uint64_t new_lma;
+    if ((flags & LD_SEC_NOBITS) == 0u && flat_mapped && max_lma <= new_va) {
+        new_lma = new_va;
+    } else {
+        new_lma = pir_align_up_u64(max_lma, base_al);
+    }
     uint32_t idx = pir_ld_add_out_sec(ctx, name, NULL, flags);
     PirLdOutSec *nos = &ctx->out_secs[idx];
-    nos->vaddr     = pir_align_up_u64(max_va, al);
-    nos->lma       = pir_align_up_u64(max_lma, al);
+    nos->vaddr     = new_va;
+    nos->lma       = new_lma;
     nos->has_vaddr = true;
     nos->has_lma   = true;
     nos->phdr_mask = load_phdr;
@@ -608,26 +653,25 @@ static void place_unmatched_and_got(PirLdCtx *ctx, ElfGotTable *gt) {
         }
     }
 
-    /* Synthesize GOT if needed */
-    if (gt->len > 0u) {
+    /* Synthesize GOT if needed and not already placed by default layout */
+    if (gt->len > 0u && gt->out_sec < 0) {
         uint64_t ptr_sz = ctx->is_64 ? 8u : 4u;
         uint64_t got_bytes = (uint64_t)gt->len * ptr_sz;
         int32_t di = pir_ld_find_out_sec(ctx, ".data");
         if (di < 0) di = pir_ld_find_out_sec(ctx, ".rodata");
         if (di < 0 && ctx->out_sec_len > 0u) di = 0;
-        if (di >= 0) {
+        if (di >= 0 && !ctx->out_secs[di].is_noload &&
+            !osec_append_collides(ctx, di, got_bytes, ptr_sz)) {
             PirLdOutSec *dos = &ctx->out_secs[di];
-            if (!dos->is_noload && !osec_append_collides(ctx, di, got_bytes, ptr_sz)) {
-                gt->out_sec = di;
-                gt->out_off = pir_ld_osec_append(dos, NULL, got_bytes, ptr_sz, false);
-                gt->vaddr   = dos->vaddr + gt->out_off;
-            } else {
-                uint32_t gi = elf_append_new_out_sec(ctx, ".got", LD_SEC_ALLOC | LD_SEC_WRITE, ptr_sz);
-                PirLdOutSec *gos = &ctx->out_secs[gi];
-                gt->out_sec = (int32_t)gi;
-                gt->out_off = pir_ld_osec_append(gos, NULL, got_bytes, ptr_sz, false);
-                gt->vaddr   = gos->vaddr + gt->out_off;
-            }
+            gt->out_sec = di;
+            gt->out_off = pir_ld_osec_append(dos, NULL, got_bytes, ptr_sz, false);
+            gt->vaddr   = dos->vaddr + gt->out_off;
+        } else {
+            uint32_t gi = elf_append_new_out_sec(ctx, ".got", LD_SEC_ALLOC | LD_SEC_WRITE, ptr_sz);
+            PirLdOutSec *gos = &ctx->out_secs[gi];
+            gt->out_sec = (int32_t)gi;
+            gt->out_off = pir_ld_osec_append(gos, NULL, got_bytes, ptr_sz, false);
+            gt->vaddr   = gos->vaddr + gt->out_off;
         }
     }
 }
@@ -676,25 +720,58 @@ static uint64_t ppc64_local_entry_offset(uint8_t st_other) {
     return TAB[(st_other >> 5u) & 7u];
 }
 
-static bool elf_compute_tls(const PirLdCtx *ctx, uint64_t *out_base,
-                            uint64_t *out_size, uint64_t *out_tp) {
+typedef struct {
+    bool     has_tls;
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint64_t align;
+    int32_t  first_sec;
+    int32_t  last_sec;
+} ElfTlsLayout;
+
+static ElfTlsLayout elf_tls_layout(const PirLdCtx *ctx) {
+    ElfTlsLayout tl;
+    memset(&tl, 0, sizeof(tl));
+    tl.first_sec = -1;
+    tl.last_sec  = -1;
+
     int32_t td = pir_ld_find_out_sec(ctx, ".tdata");
     int32_t tb = pir_ld_find_out_sec(ctx, ".tbss");
-    bool has_tls = (td >= 0 && ctx->out_secs[td].len > 0u) ||
-                   (tb >= 0 && ctx->out_secs[tb].len > 0u);
-    if (!has_tls) {
+    bool has_td = (td >= 0 && ctx->out_secs[td].len > 0u);
+    bool has_tb = (tb >= 0 && ctx->out_secs[tb].len > 0u);
+    if (!has_td && !has_tb) return tl;
+
+    tl.has_tls   = true;
+    tl.first_sec = has_td ? td : tb;
+    tl.last_sec  = has_tb ? tb : td;
+    tl.vaddr     = ctx->out_secs[tl.first_sec].vaddr;
+    tl.paddr     = ctx->out_secs[tl.first_sec].lma;
+    tl.filesz    = has_td ? ctx->out_secs[td].len : 0u;
+    uint64_t end = has_tb ? (ctx->out_secs[tb].vaddr + ctx->out_secs[tb].len)
+                          : (ctx->out_secs[td].vaddr + ctx->out_secs[td].len);
+    tl.memsz     = (end > tl.vaddr) ? (end - tl.vaddr) : tl.filesz;
+
+    uint64_t align = 1u;
+    if (has_td && ctx->out_secs[td].align > align) align = ctx->out_secs[td].align;
+    if (has_tb && ctx->out_secs[tb].align > align) align = ctx->out_secs[tb].align;
+    tl.align = align;
+    return tl;
+}
+
+static bool elf_compute_tls(const PirLdCtx *ctx, uint64_t *out_base,
+                            uint64_t *out_size, uint64_t *out_tp) {
+    ElfTlsLayout tl = elf_tls_layout(ctx);
+    if (!tl.has_tls) {
         *out_base = 0u;
         *out_size = 0u;
         *out_tp   = 0u;
         return false;
     }
-    uint64_t base  = (td >= 0) ? ctx->out_secs[td].vaddr : ctx->out_secs[tb].vaddr;
-    uint64_t end   = (tb >= 0) ? (ctx->out_secs[tb].vaddr + ctx->out_secs[tb].len)
-                               : (ctx->out_secs[td].vaddr + ctx->out_secs[td].len);
-    uint64_t align = 1u;
-    if (td >= 0 && ctx->out_secs[td].align > align) align = ctx->out_secs[td].align;
-    if (tb >= 0 && ctx->out_secs[tb].align > align) align = ctx->out_secs[tb].align;
-    uint64_t tsize = pir_align_up_u64(end - base, align);
+    uint64_t base  = tl.vaddr;
+    uint64_t align = tl.align;
+    uint64_t tsize = pir_align_up_u64(tl.memsz, align);
 
     *out_base = base;
     *out_size = tsize;
@@ -720,7 +797,7 @@ static bool elf_compute_tls(const PirLdCtx *ctx, uint64_t *out_base,
         case ELF_EM_SPARC:
         case ELF_EM_SPARCV9:
         case ELF_EM_68K:
-            *out_tp = pir_align_up_u64(base + tsize, align);
+            *out_tp = base + tsize;
             break;
         case ELF_EM_S390:
             /* Bare-metal s390x single-thread uses 0 TP if no _tls_tcb defined */
@@ -774,6 +851,7 @@ typedef struct {
     uint64_t align;
     int32_t  first_sec;
     int32_t  last_sec;
+    uint32_t script_bit;
 } ElfPhdrRec;
 
 static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
@@ -784,6 +862,7 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
 
     /* Build Program Headers */
     ElfPhdrRec phdrs[64];
+    memset(phdrs, 0, sizeof(phdrs));
     uint32_t nphdrs = 0u;
 
     if (ctx->script && pir_ld_script_has_phdrs(ctx->script)) {
@@ -792,8 +871,9 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
             uint32_t ptype = 0u, pflags = 0u;
             (void)pir_ld_script_get_phdr(ctx->script, pi, &ptype, &pflags);
             uint32_t bit = (pi < 32u) ? (1u << pi) : 0u;
+            if (bit == 0u) continue;
             uint64_t vmin = UINT64_MAX, pmin = UINT64_MAX;
-            uint64_t vmax = 0u, fmax = 0u;
+            uint64_t vmax = 0u, fmax = 0u, max_al = 1u;
             int32_t first = -1, last = -1;
             for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
                 const PirLdOutSec *os = &ctx->out_secs[i];
@@ -804,18 +884,20 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
                 if (os->lma   < pmin) pmin = os->lma;
                 if (os->vaddr + os->len > vmax) vmax = os->vaddr + os->len;
                 if (!os->is_noload && os->vaddr + os->len > fmax) fmax = os->vaddr + os->len;
+                if (os->align > max_al) max_al = os->align;
             }
             if (first < 0) continue;
             ElfPhdrRec *ph = &phdrs[nphdrs++];
-            ph->type      = ptype;
-            ph->flags     = pflags;
-            ph->vaddr     = vmin;
-            ph->paddr     = pmin;
-            ph->filesz    = (fmax > vmin) ? (fmax - vmin) : 0u;
-            ph->memsz     = (vmax > vmin) ? (vmax - vmin) : 0u;
-            ph->align     = (ptype == ELF_PT_TLS) ? 16u : 0x1000u;
-            ph->first_sec = first;
-            ph->last_sec  = last;
+            ph->type       = ptype;
+            ph->flags      = pflags;
+            ph->vaddr      = vmin;
+            ph->paddr      = pmin;
+            ph->filesz     = (fmax > vmin) ? (fmax - vmin) : 0u;
+            ph->memsz      = (vmax > vmin) ? (vmax - vmin) : 0u;
+            ph->align      = (ptype == ELF_PT_TLS) ? max_al : 0x1000u;
+            ph->first_sec  = first;
+            ph->last_sec   = last;
+            ph->script_bit = bit;
         }
     } else {
         /* Group contiguous output sections with matching (VMA - LMA) delta into PT_LOAD segments */
@@ -858,26 +940,19 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
             ph->last_sec  = (int32_t)j;
             i = j + 1u;
         }
-        /* Add PT_TLS if .tdata or .tbss has content */
-        int32_t td = pir_ld_find_out_sec(ctx, ".tdata");
-        int32_t tb = pir_ld_find_out_sec(ctx, ".tbss");
-        if ((td >= 0 && ctx->out_secs[td].len > 0u) || (tb >= 0 && ctx->out_secs[tb].len > 0u)) {
-            uint64_t vmin = (td >= 0 && ctx->out_secs[td].len > 0u) ? ctx->out_secs[td].vaddr : ctx->out_secs[tb].vaddr;
-            uint64_t pmin = (td >= 0 && ctx->out_secs[td].len > 0u) ? ctx->out_secs[td].lma   : ctx->out_secs[tb].lma;
-            uint64_t filesz = (td >= 0) ? ctx->out_secs[td].len : 0u;
-            uint64_t end    = (tb >= 0 && ctx->out_secs[tb].len > 0u)
-                              ? (ctx->out_secs[tb].vaddr + ctx->out_secs[tb].len)
-                              : (vmin + filesz);
+        /* Add PT_TLS using unified elf_tls_layout() */
+        ElfTlsLayout tl = elf_tls_layout(ctx);
+        if (tl.has_tls) {
             ElfPhdrRec *ph = &phdrs[nphdrs++];
             ph->type      = ELF_PT_TLS;
             ph->flags     = ELF_PF_R;
-            ph->vaddr     = vmin;
-            ph->paddr     = pmin;
-            ph->filesz    = filesz;
-            ph->memsz     = end - vmin;
-            ph->align     = 16u;
-            ph->first_sec = (td >= 0) ? td : tb;
-            ph->last_sec  = (tb >= 0) ? tb : td;
+            ph->vaddr     = tl.vaddr;
+            ph->paddr     = tl.paddr;
+            ph->filesz    = tl.filesz;
+            ph->memsz     = tl.memsz;
+            ph->align     = tl.align;
+            ph->first_sec = tl.first_sec;
+            ph->last_sec  = tl.last_sec;
         }
     }
 
@@ -902,7 +977,7 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
             PirLdOutSec *os = &ctx->out_secs[si];
             if (ctx->script && pir_ld_script_has_phdrs(ctx->script)) {
                 /* Only copy sections belonging to this PT_LOAD */
-                if ((os->phdr_mask & (1u << p)) == 0u) continue;
+                if ((os->phdr_mask & ph->script_bit) == 0u) continue;
             }
             uint64_t rel = os->vaddr - ph->vaddr;
             os->file_off = seg_off + rel;
@@ -989,7 +1064,7 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
             return false;
         }
     } else {
-        elf_default_layout(ctx);
+        elf_default_layout(ctx, &got);
     }
     place_unmatched_and_got(ctx, &got);
 
@@ -1038,24 +1113,29 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
     /* Populate synthesized GOT entries */
     bool ok = true;
     uint64_t ptr_sz = ctx->is_64 ? 8u : 4u;
-    for (uint32_t i = 0u; i < got.len; ++i) {
-        const ElfGotEntry *e = &got.items[i];
-        uint64_t S = 0u;
-        if (e->global_idx != UINT32_MAX) {
-            const PirLdGlobal *g = &ctx->globals[e->global_idx];
-            if (g->state != LD_G_UNDEF) {
-                S = g->value;
-            } else if (!g->is_weak && !ctx->allow_undef) {
-                pir_ld_error(ctx, "undefined symbol '%s' referenced via GOT", g->name);
-                ok = false;
+    if (got.len > 0u && (got.out_sec < 0 || !ctx->out_secs[got.out_sec].buf)) {
+        pir_ld_error(ctx, "failed to allocate GOT output section");
+        ok = false;
+    } else {
+        for (uint32_t i = 0u; i < got.len; ++i) {
+            const ElfGotEntry *e = &got.items[i];
+            uint64_t S = 0u;
+            if (e->global_idx != UINT32_MAX) {
+                const PirLdGlobal *g = &ctx->globals[e->global_idx];
+                if (g->state != LD_G_UNDEF) {
+                    S = g->value;
+                } else if (!g->is_weak && !ctx->allow_undef) {
+                    pir_ld_error(ctx, "undefined symbol '%s' referenced via GOT", g->name);
+                    ok = false;
+                }
+            } else {
+                S = elf_resolve_in_sym(ctx, &ctx->objs[e->obj_idx], e->sym_idx, NULL, &ok);
             }
-        } else {
-            S = elf_resolve_in_sym(ctx, &ctx->objs[e->obj_idx], e->sym_idx, NULL, &ok);
+            uint64_t val = e->is_tprel ? (uint64_t)((int64_t)S - (int64_t)tp) : S;
+            uint8_t *slot_ptr = ctx->out_secs[got.out_sec].buf + got.out_off + (uint64_t)i * ptr_sz;
+            if (ctx->is_64) pir_buf_patch_u64(slot_ptr, val, ctx->is_be);
+            else            pir_buf_patch_u32(slot_ptr, (uint32_t)val, ctx->is_be);
         }
-        uint64_t val = e->is_tprel ? (uint64_t)((int64_t)S - (int64_t)tp) : S;
-        uint8_t *slot_ptr = ctx->out_secs[got.out_sec].buf + got.out_off + (uint64_t)i * ptr_sz;
-        if (ctx->is_64) pir_buf_patch_u64(slot_ptr, val, ctx->is_be);
-        else            pir_buf_patch_u32(slot_ptr, (uint32_t)val, ctx->is_be);
     }
 
     /* Apply all relocations */
@@ -1106,6 +1186,11 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
                             found_hi = true;
                             break;
                         } else if (hr->type == 20u /* R_RISCV_GOT_HI20 */) {
+                            if (hr->sym_idx >= o->sym_len) {
+                                pir_ld_error(ctx, "'%s': R_RISCV_GOT_HI20 invalid symbol index %u", o->path, hr->sym_idx);
+                                ok = false;
+                                break;
+                            }
                             const PirLdInSym *hsy = &o->syms[hr->sym_idx];
                             uint32_t slot = got_get_or_add(&got, oi, hr->sym_idx, hsy->global_idx, false);
                             uint64_t hg = got.vaddr + (uint64_t)slot * ptr_sz;
@@ -1123,12 +1208,20 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
 
                 /* MIPS32 SHT_REL R_MIPS_HI16: combine implicit addend with paired R_MIPS_LO16 */
                 if (ctx->elf_machine == ELF_EM_MIPS && !r->has_addend && r->type == 5u) {
+                    if (!pir_ld_reloc_in_bounds(ctx, o, r->offset, 4u, ts->size)) {
+                        ok = false;
+                        continue;
+                    }
                     uint8_t *hi_loc = os->buf + ts->out_off + r->offset;
                     uint32_t hi_ins = pir_buf_read_u32(hi_loc, ctx->is_be);
                     int64_t ahl = (int64_t)((uint64_t)(hi_ins & 0xFFFFu) << 16u);
                     for (uint32_t li = ri + 1u; li < ts->reloc_len; ++li) {
                         const PirLdReloc *lr = &ts->relocs[li];
                         if (lr->type == 6u && lr->sym_idx == r->sym_idx) {
+                            if (!pir_ld_reloc_in_bounds(ctx, o, lr->offset, 4u, ts->size)) {
+                                ok = false;
+                                break;
+                            }
                             uint8_t *lo_loc = os->buf + ts->out_off + lr->offset;
                             uint32_t lo_ins = pir_buf_read_u32(lo_loc, ctx->is_be);
                             ahl += (int64_t)(int16_t)(lo_ins & 0xFFFFu);
@@ -1140,7 +1233,9 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
 
                 uint64_t dst_off = ts->out_off + r->offset;
                 uint8_t *loc     = os->buf + dst_off;
-                uint64_t loc_max = (os->len > dst_off) ? (os->len - dst_off) : 0u;
+                uint64_t sec_rem = ts->size - r->offset;
+                uint64_t out_rem = (os->len > dst_off) ? (os->len - dst_off) : 0u;
+                uint64_t loc_max = (sec_rem < out_rem) ? sec_rem : out_rem;
                 if (!pir_ld_elf_apply_reloc(ctx, o, ts, r, S, P, A, G, got_va, tp,
                                             gp_va, toc_va, tls_base, tls_size, loc, loc_max)) {
                     ok = false;

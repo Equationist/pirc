@@ -1299,9 +1299,16 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
                 MVReg prod = new_gp(c);
                 emit(c, minst_make_3(MI_RV32_MUL, 8u, loc,
                     mop_vreg_def(prod), mop_vreg_use(lhs), mop_vreg_use(rhs)));
-                emit_copy(c, rlo, prod, 8u, loc);
-                emit(c, minst_make_3(is_s ? MI_RV32_SRAI : MI_RV32_SRLI, 8u, loc,
-                    mop_vreg_def(rhi), mop_vreg_use(prod), mop_imm((int64_t)bits)));
+                if (inst->ty.u.scalar == PIR_SCALAR_I32) {
+                    MVReg lo32 = emit_sext_bits(c, prod, 32u, loc);
+                    emit_copy(c, rlo, lo32, 8u, loc);
+                    emit(c, minst_make_3(MI_RV32_SRAI, 8u, loc,
+                        mop_vreg_def(rhi), mop_vreg_use(prod), mop_imm(32)));
+                } else {
+                    emit_copy(c, rlo, prod, 8u, loc);
+                    emit(c, minst_make_3(is_s ? MI_RV32_SRAI : MI_RV32_SRLI, 8u, loc,
+                        mop_vreg_def(rhi), mop_vreg_use(prod), mop_imm((int64_t)bits)));
+                }
             }
             return;
         }
@@ -1359,14 +1366,14 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
             PirScalarType sc = inst->ty.u.scalar;
             uint32_t bits = pir_scalar_bits(sc, 8u);
             uint8_t opw = (sc == PIR_SCALAR_I64) ? 8u : 4u;
-            MVReg lhs = (inst->op == PIR_OP_SHR)
+            MVReg lhs = (inst->op == PIR_OP_SHR && sc != PIR_SCALAR_I32)
                         ? mat_norm_int(c, &inst->operands[0], inst->ty, false, loc)
                         : (inst->op == PIR_OP_SAR)
                         ? mat_norm_int(c, &inst->operands[0], inst->ty, true, loc)
                         : mat_op(c, &inst->operands[0], loc);
 
-            /* For 32-bit SHR on MIPS64, zero-extended lhs + 64-bit dsrl/dsrlv is exact; srl works too if bit 31 handled. */
-            if (sc != PIR_SCALAR_I64 && inst->op == PIR_OP_SHR) opw = 8u;
+            /* 32-bit shifts use native sll/srl/sra (opw=4u), which operate on bits 31..0
+             * and canonically sign-extend bit 31 to 64 bits. Narrower i8/i16 use 64-bit shifts. */
             if (sc == PIR_SCALAR_I8 || sc == PIR_SCALAR_I16)    opw = 8u;
 
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
@@ -1657,7 +1664,10 @@ static void isel_inst(Mips64ISelCtx *c, const PirInst *inst) {
         case PIR_OP_ALLOCA_DYN: {
             c->mf->has_alloca_dyn = true;
             MVReg dst = c->val_vreg[inst->results[0]];
-            MVReg sz  = mat_op(c, &inst->operands[0], loc);
+            uint8_t szw = mips64_mem_bytes(inst->operands[0].type);
+            MVReg sz  = (szw < 8u)
+                        ? mat_norm_int(c, &inst->operands[0], inst->operands[0].type, false, loc)
+                        : mat_op(c, &inst->operands[0], loc);
             uint32_t al = inst->align > 16u ? inst->align : 16u;
 
             MVReg sp_cur = new_gp(c), sp_sub = new_gp(c), sp_new = new_gp(c), mr = new_gp(c);

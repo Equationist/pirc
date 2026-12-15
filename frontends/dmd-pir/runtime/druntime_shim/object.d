@@ -557,11 +557,23 @@ size_t _d_arraysetlengthT(Tarr : T[], T)(return ref scope Tarr arr, size_t newle
     return arr.length;
 }
 
+private int _pir_aa_key_kind(K)() @safe pure nothrow @nogc
+{
+    static if (is(K == E[], E))
+        return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
+    else static if (is(K == const(E[]), E))
+        return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
+    else static if (is(K == immutable(E[]), E))
+        return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
+    else static if (is(K == inout(E[]), E))
+        return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
+    else
+        return 0;
+}
+
 void* _d_assocarrayliteralTX(K, V)(K[] keys, V[] vals) @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     void* aa = _d_aa_new(K.sizeof, V.sizeof, kk);
     for (size_t i = 0; i < keys.length; i++)
     {
@@ -585,9 +597,7 @@ private extern (C) int _pir_aa_eq_cb(K)(const(void)* a, const(void)* b) @trusted
 
 V* _d_aaGetY(K, V, T : V1[K1], K1, V1, K2)(auto ref scope T aa, auto ref K2 key, out bool found) @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     K k = cast(K)key;
     void* raw = *cast(void**)&aa;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
@@ -608,9 +618,7 @@ V* _d_aaGetY(K, V, T : V1[K1], K1, V1, K2)(auto ref scope T aa, auto ref K2 key,
 
 V* _d_aaGetRvalueX(K, V, K2)(inout V[K] aa, auto ref scope K2 key) @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     K k = cast(K)key;
     void* raw = *cast(void**)&aa;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
@@ -621,9 +629,7 @@ V* _d_aaGetRvalueX(K, V, K2)(inout V[K] aa, auto ref scope K2 key) @trusted
 
 V* _d_aaIn(T : V[K], K, V, K2)(inout T a, auto ref scope K2 key) @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     K k = cast(K)key;
     void* raw = *cast(void**)&a;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
@@ -634,9 +640,7 @@ V* _d_aaIn(T : V[K], K, V, K2)(inout T a, auto ref scope K2 key) @trusted
 
 bool _d_aaDel(T : V[K], K, V, K2)(T a, auto ref K2 key) @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     K k = cast(K)key;
     void* raw = *cast(void**)&a;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
@@ -647,9 +651,7 @@ bool _d_aaDel(T : V[K], K, V, K2)(T a, auto ref K2 key) @trusted
 
 V[K] _d_aaNew(K, V)() @trusted
 {
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     void* aa = _d_aa_new(K.sizeof, V.sizeof, kk);
     return *cast(V[K]*)&aa;
 }
@@ -713,9 +715,7 @@ void clear(T : V[K], K, V)(T aa) @trusted
 {
     void* raw = *cast(void**)&aa;
     if (!raw) return;
-    int kk = 0;
-    static if (is(K == string) || is(K : const(char)[]))
-        kk = 1;
+    int kk = _pir_aa_key_kind!K();
     size_t idx = 0;
     void* kp = null;
     void* vp = null;

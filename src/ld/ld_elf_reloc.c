@@ -26,6 +26,21 @@ static bool need_bytes(PirLdCtx *ctx, const PirLdObj *obj, uint64_t loc_max, uin
     return true;
 }
 
+/* Check value fits in signed OR unsigned `bits`-bit range: [-2^(bits-1), 2^bits - 1]. */
+static bool check_surange(PirLdCtx *ctx, const PirLdObj *obj, int64_t val, unsigned bits) {
+    if (bits > 0u && bits < 64u) {
+        int64_t min_v = -(int64_t)(UINT64_C(1) << (bits - 1u));
+        int64_t max_v = (int64_t)((UINT64_C(1) << bits) - 1u);
+        if (val < min_v || val > max_v) {
+            pir_ld_error(ctx, "'%s': relocation overflow: value %" PRId64
+                         " out of %u-bit signed/unsigned range",
+                         obj ? obj->path : "<unknown>", val, bits);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* ---- x86-64 (EM_X86_64 = 62) ---- */
 static bool reloc_x86_64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                          uint64_t S, uint64_t P, int64_t A, uint64_t G, uint64_t TP,
@@ -37,42 +52,72 @@ static bool reloc_x86_64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             pir_buf_patch_u64(loc, (uint64_t)((int64_t)S + A), false);
             return true;
         case R_X86_64_PC32:
-        case R_X86_64_PLT32:
+        case R_X86_64_PLT32: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A - (int64_t)P), false);
+            int64_t diff = (int64_t)S + A - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
+        }
         case R_X86_64_GOTPCREL:
         case R_X86_64_GOTPCRELX:
         case R_X86_64_REX_GOTPCRELX:
-        case R_X86_64_GOTTPOFF:
+        case R_X86_64_GOTTPOFF: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)G + A - (int64_t)P), false);
+            int64_t diff = (int64_t)G + A - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
-        case R_X86_64_32:
-        case R_X86_64_32S:
+        }
+        case R_X86_64_32: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A), false);
+            uint64_t val = (uint64_t)((int64_t)S + A);
+            if (!pir_ld_check_urange(ctx, obj, val, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)val, false);
             return true;
-        case R_X86_64_16:
+        }
+        case R_X86_64_32S: {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t val = (int64_t)S + A;
+            if (!pir_ld_check_srange(ctx, obj, val, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)val, false);
+            return true;
+        }
+        case R_X86_64_16: {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A), false);
+            uint64_t val = (uint64_t)((int64_t)S + A);
+            if (!pir_ld_check_urange(ctx, obj, val, 16u, 0u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)val, false);
             return true;
-        case R_X86_64_PC16:
+        }
+        case R_X86_64_PC16: {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A - (int64_t)P), false);
+            int64_t diff = (int64_t)S + A - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 16u, 0u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)diff, false);
             return true;
-        case R_X86_64_8:
+        }
+        case R_X86_64_8: {
             if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)((int64_t)S + A);
+            uint64_t val = (uint64_t)((int64_t)S + A);
+            if (!pir_ld_check_urange(ctx, obj, val, 8u, 0u)) return false;
+            loc[0] = (uint8_t)val;
             return true;
-        case R_X86_64_PC8:
+        }
+        case R_X86_64_PC8: {
             if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
-            loc[0] = (uint8_t)((int64_t)S + A - (int64_t)P);
+            int64_t diff = (int64_t)S + A - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 8u, 0u)) return false;
+            loc[0] = (uint8_t)diff;
             return true;
-        case R_X86_64_TPOFF32:
+        }
+        case R_X86_64_TPOFF32: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)S + A - (int64_t)TP), false);
+            int64_t diff = (int64_t)S + A - (int64_t)TP;
+            if (!pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
+        }
         case R_X86_64_PC64:
             if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
             pir_buf_patch_u64(loc, (uint64_t)((int64_t)S + A - (int64_t)P), false);
@@ -111,33 +156,49 @@ static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case R_AARCH64_ABS32:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            if (!check_surange(ctx, obj, (int64_t)SA, 32u)) return false;
             pir_buf_patch_u32(loc, (uint32_t)SA, false);
             return true;
         case R_AARCH64_ABS16:
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            if (!check_surange(ctx, obj, (int64_t)SA, 16u)) return false;
             pir_buf_patch_u16(loc, (uint16_t)SA, false);
             return true;
         case R_AARCH64_PREL64:
             if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
             pir_buf_patch_u64(loc, (uint64_t)((int64_t)SA - (int64_t)P), false);
             return true;
-        case R_AARCH64_PREL32:
+        case R_AARCH64_PREL32: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)SA - (int64_t)P), false);
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
-        case R_AARCH64_PREL16:
+        }
+        case R_AARCH64_PREL16: {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)SA - (int64_t)P), false);
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 16u, 0u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)diff, false);
             return true;
+        }
         case R_AARCH64_ADR_PREL_LO21: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 21u, 0u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm21 = (uint32_t)((int64_t)SA - (int64_t)P) & 0x1FFFFFu;
+            uint32_t imm21 = (uint32_t)diff & 0x1FFFFFu;
             insn = (insn & 0x9F00001Fu) | ((imm21 & 3u) << 29u) | (((imm21 >> 2u) & 0x7FFFFu) << 5u);
             pir_buf_patch_u32(loc, insn, false);
             return true;
         }
-        case R_AARCH64_ADR_PREL_PG_HI21:
+        case R_AARCH64_ADR_PREL_PG_HI21: {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t delta = (int64_t)(SA & ~UINT64_C(0xFFF)) - (int64_t)(P & ~UINT64_C(0xFFF));
+            if (!pir_ld_check_srange(ctx, obj, delta, 33u, 0xFFFu)) return false;
+            a64_patch_adrp(loc, SA, P);
+            return true;
+        }
         case R_AARCH64_ADR_PREL_PG_HI21_NC:
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             a64_patch_adrp(loc, SA, P);
@@ -166,16 +227,20 @@ static bool reloc_aarch64(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         case R_AARCH64_JUMP26:
         case R_AARCH64_CALL26: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff_b = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff_b, 28u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            int64_t diff = ((int64_t)SA - (int64_t)P) >> 2;
+            int64_t diff = diff_b >> 2;
             insn = (insn & 0xFC000000u) | ((uint32_t)diff & 0x03FFFFFFu);
             pir_buf_patch_u32(loc, insn, false);
             return true;
         }
         case R_AARCH64_CONDBR19: {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff_b = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff_b, 21u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            int64_t diff = ((int64_t)SA - (int64_t)P) >> 2;
+            int64_t diff = diff_b >> 2;
             insn = (insn & 0xFF00001Fu) | (((uint32_t)diff & 0x7FFFFu) << 5u);
             pir_buf_patch_u32(loc, insn, false);
             return true;
@@ -244,6 +309,7 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 1u:  /* R_RISCV_32 */
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            if (ctx->is_64 && !pir_ld_check_urange(ctx, obj, (uint64_t)SA, 32u, 0u)) return false;
             pir_buf_patch_u32(loc, (uint32_t)SA, false);
             return true;
         case 2u:  /* R_RISCV_64 */
@@ -252,8 +318,10 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 16u: /* R_RISCV_BRANCH */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 13u, 1u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t v = (uint32_t)(SA - (int64_t)P);
+            uint32_t v = (uint32_t)diff;
             insn = (insn & 0x01FFF07Fu)
                  | (((v >> 12u) & 1u) << 31u)
                  | (((v >> 5u) & 0x3Fu) << 25u)
@@ -264,8 +332,10 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         }
         case 17u: /* R_RISCV_JAL */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 21u, 1u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t v = (uint32_t)(SA - (int64_t)P);
+            uint32_t v = (uint32_t)diff;
             insn = (insn & 0x00000FFFu)
                  | (((v >> 20u) & 1u) << 31u)
                  | (((v >> 1u) & 0x3FFu) << 21u)
@@ -278,6 +348,7 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         case 19u: /* R_RISCV_CALL_PLT */ {
             if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
             int64_t diff = SA - (int64_t)P;
+            if (ctx->is_64 && !pir_ld_check_srange(ctx, obj, diff + 0x800, 32u, 0u)) return false;
             rv_patch_utype(loc, diff);
             rv_patch_itype(loc + 4u, diff);
             return true;
@@ -356,8 +427,10 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 44u: /* R_RISCV_RVC_BRANCH */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            int64_t diff = SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 9u, 1u)) return false;
             uint16_t insn = pir_buf_read_u16(loc, false);
-            uint32_t v = (uint32_t)(SA - (int64_t)P);
+            uint32_t v = (uint32_t)diff;
             insn = (uint16_t)((insn & 0xE383u)
                  | (((v >> 8u) & 1u) << 12u)
                  | (((v >> 3u) & 3u) << 10u)
@@ -369,8 +442,10 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         }
         case 45u: /* R_RISCV_RVC_JUMP */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            int64_t diff = SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 12u, 1u)) return false;
             uint16_t insn = pir_buf_read_u16(loc, false);
-            uint32_t v = (uint32_t)(SA - (int64_t)P);
+            uint32_t v = (uint32_t)diff;
             insn = (uint16_t)((insn & 0xE003u)
                  | (((v >> 11u) & 1u) << 12u)
                  | (((v >> 4u) & 1u) << 11u)
@@ -383,10 +458,13 @@ static bool reloc_riscv(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             pir_buf_patch_u16(loc, insn, false);
             return true;
         }
-        case 57u: /* R_RISCV_32_PCREL */
+        case 57u: /* R_RISCV_32_PCREL */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)(SA - (int64_t)P), false);
+            int64_t diff = SA - (int64_t)P;
+            if (ctx->is_64 && !pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
+        }
         default:
             pir_ld_error(ctx, "unsupported RISC-V reloc %u in '%s'", rtype, obj->path);
             return false;
@@ -413,6 +491,7 @@ static bool reloc_loongarch(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 1u:   /* R_LARCH_32 */
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            if (ctx->is_64 && !pir_ld_check_urange(ctx, obj, SA, 32u, 0u)) return false;
             pir_buf_patch_u32(loc, (uint32_t)SA, false);
             return true;
         case 2u:   /* R_LARCH_64 */
@@ -421,22 +500,28 @@ static bool reloc_loongarch(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 64u:  /* R_LARCH_B16 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 18u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm16 = (uint32_t)(((int64_t)SA - (int64_t)P) >> 2) & 0xFFFFu;
+            uint32_t imm16 = (uint32_t)(diff >> 2) & 0xFFFFu;
             pir_buf_patch_u32(loc, (insn & 0xFC0003FFu) | (imm16 << 10u), false);
             return true;
         }
         case 65u:  /* R_LARCH_B21 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 23u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm21 = (uint32_t)(((int64_t)SA - (int64_t)P) >> 2) & 0x1FFFFFu;
+            uint32_t imm21 = (uint32_t)(diff >> 2) & 0x1FFFFFu;
             pir_buf_patch_u32(loc, (insn & 0xFC0003E0u) | ((imm21 & 0xFFFFu) << 10u) | ((imm21 >> 16u) & 0x1Fu), false);
             return true;
         }
         case 66u:  /* R_LARCH_B26 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 28u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm26 = (uint32_t)(((int64_t)SA - (int64_t)P) >> 2) & 0x03FFFFFFu;
+            uint32_t imm26 = (uint32_t)(diff >> 2) & 0x03FFFFFFu;
             pir_buf_patch_u32(loc, (insn & 0xFC000000u) | ((imm26 & 0xFFFFu) << 10u) | ((imm26 >> 16u) & 0x3FFu), false);
             return true;
         }
@@ -467,35 +552,51 @@ static bool reloc_loongarch(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             pir_buf_patch_u32(loc, (insn & 0xFFC003FFu) | (((uint32_t)G & 0xFFFu) << 10u), false);
             return true;
         }
-        case 79u:  /* R_LARCH_TLS_LE_HI20 */
-        case 121u: /* R_LARCH_TLS_LE_HI20_R */ {
+        case 79u:  /* R_LARCH_TLS_LE_HI20 (paired with zero-extended ori: no +0x800) */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            uint64_t tp = (uint64_t)((int64_t)SA - (int64_t)TP);
+            uint64_t tpoff = (uint64_t)((int64_t)SA - (int64_t)TP);
             uint32_t insn = pir_buf_read_u32(loc, false);
-            pir_buf_patch_u32(loc, (insn & 0xFE00001Fu) | (((uint32_t)((tp + 0x800u) >> 12u) & 0xFFFFFu) << 5u), false);
+            pir_buf_patch_u32(loc, (insn & 0xFE00001Fu) | (((uint32_t)(tpoff >> 12u) & 0xFFFFFu) << 5u), false);
+            return true;
+        }
+        case 121u: /* R_LARCH_TLS_LE_HI20_R (paired with sign-extended addi/ld/st: +0x800) */ {
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            uint64_t tpoff = (uint64_t)((int64_t)SA - (int64_t)TP);
+            uint32_t insn = pir_buf_read_u32(loc, false);
+            pir_buf_patch_u32(loc, (insn & 0xFE00001Fu) | (((uint32_t)((tpoff + 0x800u) >> 12u) & 0xFFFFFu) << 5u), false);
             return true;
         }
         case 80u:  /* R_LARCH_TLS_LE_LO12 */
         case 123u: /* R_LARCH_TLS_LE_LO12_R */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            uint64_t tp = (uint64_t)((int64_t)SA - (int64_t)TP);
+            uint64_t tpoff = (uint64_t)((int64_t)SA - (int64_t)TP);
             uint32_t insn = pir_buf_read_u32(loc, false);
-            pir_buf_patch_u32(loc, (insn & 0xFFC003FFu) | (((uint32_t)tp & 0xFFFu) << 10u), false);
+            pir_buf_patch_u32(loc, (insn & 0xFFC003FFu) | (((uint32_t)tpoff & 0xFFFu) << 10u), false);
             return true;
         }
-        case 99u:  /* R_LARCH_32_PCREL */
+        case 99u:  /* R_LARCH_32_PCREL */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)SA - (int64_t)P), false);
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (ctx->is_64 && !pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, false);
             return true;
+        }
         case 103u: /* R_LARCH_PCREL20_S2 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 22u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, false);
-            uint32_t imm20 = (uint32_t)(((int64_t)SA - (int64_t)P) >> 2) & 0xFFFFFu;
+            uint32_t imm20 = (uint32_t)(diff >> 2) & 0xFFFFFu;
             pir_buf_patch_u32(loc, (insn & 0xFE00001Fu) | (imm20 << 5u), false);
             return true;
         }
         case 105u: /* R_LARCH_ADD6 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((loc[0] & 0xC0u) | (((uint8_t)(loc[0] + (uint8_t)SA)) & 0x3Fu));
+            return true;
         case 106u: /* R_LARCH_SUB6 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((loc[0] & 0xC0u) | (((uint8_t)(loc[0] - (uint8_t)SA)) & 0x3Fu));
             return true;
         case 47u:  /* R_LARCH_ADD8 */
             if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
@@ -619,6 +720,7 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
                 hw2 &= (uint16_t)~0x1000u;
                 diff = (int64_t)target + add - (int64_t)(P & ~UINT64_C(3));
             }
+            if (!pir_ld_check_srange(ctx, obj, diff, 25u, 1u)) return false;
             uint32_t u = (uint32_t)diff;
             uint32_t s_bit = (u >> 24u) & 1u;
             uint32_t i1    = (u >> 23u) & 1u;
@@ -641,9 +743,11 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
             int64_t diff = (int64_t)target + add - (int64_t)P;
             if (rtype == 28u && target_is_thumb && (insn & 0xFE000000u) == 0xEA000000u) {
                 /* BL -> BLX (imm) */
+                if (!pir_ld_check_srange(ctx, obj, diff, 26u, 1u)) return false;
                 uint32_t h = (uint32_t)((diff >> 1) & 1);
                 insn = 0xFA000000u | (h << 24u) | ((uint32_t)(diff >> 2) & 0x00FFFFFFu);
             } else {
+                if (!pir_ld_check_srange(ctx, obj, diff, 26u, 3u)) return false;
                 insn = (insn & 0xFF000000u) | ((uint32_t)(diff >> 2) & 0x00FFFFFFu);
             }
             pir_buf_patch_u32(loc, insn, false);
@@ -698,6 +802,7 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
             uint16_t hw = pir_buf_read_u16(loc, false);
             int64_t add = has_addend ? A : (sign_ext((uint32_t)(hw & 0x07FFu), 11u) * 2);
             int64_t diff = (int64_t)(S & ~UINT64_C(1)) + add - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 12u, 1u)) return false;
             hw = (uint16_t)((hw & 0xF800u) | ((uint16_t)((uint32_t)(diff >> 1)) & 0x07FFu));
             pir_buf_patch_u16(loc, hw, false);
             return true;
@@ -707,6 +812,7 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
             uint16_t hw = pir_buf_read_u16(loc, false);
             int64_t add = has_addend ? A : (sign_ext((uint32_t)(hw & 0x00FFu), 8u) * 2);
             int64_t diff = (int64_t)(S & ~UINT64_C(1)) + add - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 9u, 1u)) return false;
             hw = (uint16_t)((hw & 0xFF00u) | ((uint16_t)((uint32_t)(diff >> 1)) & 0x00FFu));
             pir_buf_patch_u16(loc, hw, false);
             return true;
@@ -751,24 +857,31 @@ static bool reloc_ppc(PirLdCtx *ctx, const PirLdObj *obj, bool is_64, bool be,
             return true;
         case 10u: /* R_PPC_REL24 / R_PPC64_REL24 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff_s = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff_s, 26u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, be);
-            uint32_t diff = (uint32_t)((int64_t)SA - (int64_t)P);
+            uint32_t diff = (uint32_t)diff_s;
             insn = (insn & 0xFC000003u) | (diff & 0x03FFFFFCu);
             pir_buf_patch_u32(loc, insn, be);
             return true;
         }
         case 11u: /* R_PPC_REL14 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff_s = (int64_t)SA - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff_s, 16u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, be);
-            uint32_t diff = (uint32_t)((int64_t)SA - (int64_t)P);
+            uint32_t diff = (uint32_t)diff_s;
             insn = (insn & 0xFFFF0003u) | (diff & 0x0000FFFCu);
             pir_buf_patch_u32(loc, insn, be);
             return true;
         }
-        case 26u: /* R_PPC_REL32 / R_PPC64_REL32 */
+        case 26u: /* R_PPC_REL32 / R_PPC64_REL32 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)SA - (int64_t)P), be);
+            int64_t diff_s = (int64_t)SA - (int64_t)P;
+            if (is_64 && !pir_ld_check_srange(ctx, obj, diff_s, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff_s, be);
             return true;
+        }
         case 38u: /* R_PPC64_ADDR64 */
             if (!is_64 || !need_bytes(ctx, obj, loc_max, 8u)) return false;
             pir_buf_patch_u64(loc, SA, be);
@@ -879,7 +992,9 @@ static bool reloc_mips(PirLdCtx *ctx, const PirLdObj *obj, bool be, bool has_add
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, be);
             int64_t add = has_addend ? A : ((int64_t)(int16_t)(insn & 0xFFFFu) * 4);
-            uint32_t v = (uint32_t)(((int64_t)S + add - (int64_t)P) >> 2) & 0xFFFFu;
+            int64_t diff = (int64_t)S + add - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 18u, 3u)) return false;
+            uint32_t v = (uint32_t)(diff >> 2) & 0xFFFFu;
             pir_buf_patch_u32(loc, (insn & 0xFFFF0000u) | v, be);
             return true;
         }
@@ -954,22 +1069,29 @@ static bool reloc_sparc(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             pir_buf_patch_u32(loc, (uint32_t)val, true);
             return true;
-        case 6u:  /* R_SPARC_DISP32 */
+        case 6u:  /* R_SPARC_DISP32 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
-            pir_buf_patch_u32(loc, (uint32_t)((int64_t)val - (int64_t)P), true);
+            int64_t diff = (int64_t)val - (int64_t)P;
+            if (ctx->is_64 && !pir_ld_check_srange(ctx, obj, diff, 32u, 0u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)diff, true);
             return true;
+        }
         case 7u:  /* R_SPARC_WDISP30 */
         case 18u: /* R_SPARC_WPLT30 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)val - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, ctx->is_64 ? 32u : 0u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, true);
-            uint32_t disp = (uint32_t)(((int64_t)val - (int64_t)P) >> 2);
+            uint32_t disp = (uint32_t)(diff >> 2);
             pir_buf_patch_u32(loc, (insn & 0xC0000000u) | (disp & 0x3FFFFFFFu), true);
             return true;
         }
         case 8u:  /* R_SPARC_WDISP22 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)val - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 24u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, true);
-            uint32_t disp = (uint32_t)(((int64_t)val - (int64_t)P) >> 2);
+            uint32_t disp = (uint32_t)(diff >> 2);
             pir_buf_patch_u32(loc, (insn & 0xFFC00000u) | (disp & 0x003FFFFFu), true);
             return true;
         }
@@ -1031,15 +1153,19 @@ static bool reloc_sparc(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
         }
         case 40u: /* R_SPARC_WDISP16 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)val - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 18u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, true);
-            uint32_t disp = (uint32_t)(((int64_t)val - (int64_t)P) >> 2);
-            pir_buf_patch_u32(loc, (insn & 0xFFCFBFFFu) | (((disp >> 14u) & 3u) << 20u) | (disp & 0x3FFFu), true);
+            uint32_t disp = (uint32_t)(diff >> 2);
+            pir_buf_patch_u32(loc, (insn & 0xFFCFC000u) | (((disp >> 14u) & 3u) << 20u) | (disp & 0x3FFFu), true);
             return true;
         }
         case 41u: /* R_SPARC_WDISP19 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            int64_t diff = (int64_t)val - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 21u, 3u)) return false;
             uint32_t insn = pir_buf_read_u32(loc, true);
-            uint32_t disp = (uint32_t)(((int64_t)val - (int64_t)P) >> 2);
+            uint32_t disp = (uint32_t)(diff >> 2);
             pir_buf_patch_u32(loc, (insn & 0xFFF80000u) | (disp & 0x0007FFFFu), true);
             return true;
         }
@@ -1119,18 +1245,18 @@ static bool reloc_s390x(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
             pir_buf_patch_u16(loc, (uint16_t)((int64_t)S + A - (int64_t)P), true);
             return true;
-        case 17u: /* R_390_PC16DBL */
+        case 17u: /* R_390_PC16DBL */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)(((int64_t)S + A - (int64_t)P) >> 1), true);
+            int64_t diff = (int64_t)S + A - (int64_t)P;
+            if (!pir_ld_check_srange(ctx, obj, diff, 17u, 1u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)(diff >> 1), true);
             return true;
+        }
         case 19u: /* R_390_PC32DBL */
         case 20u: /* R_390_PLT32DBL */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
             int64_t diff = (int64_t)S + A - (int64_t)P;
-            if ((diff & 1) != 0) {
-                pir_ld_error(ctx, "odd s390x PC32DBL diff %" PRId64 " in '%s'", diff, obj->path);
-                return false;
-            }
+            if (!pir_ld_check_srange(ctx, obj, diff, 33u, 1u)) return false;
             pir_buf_patch_u32(loc, (uint32_t)(diff >> 1), true);
             return true;
         }
@@ -1202,8 +1328,10 @@ static bool reloc_avr(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 3u: /* R_AVR_13_PCREL */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            int64_t diff = ((int64_t)SA - (int64_t)P) - 2;
+            if (!pir_ld_check_srange(ctx, obj, diff, 13u, 1u)) return false;
             uint16_t insn = pir_buf_read_u16(loc, false);
-            int64_t off = (((int64_t)SA - (int64_t)P) - 2) >> 1;
+            int64_t off = diff >> 1;
             pir_buf_patch_u16(loc, (uint16_t)((insn & 0xF000u) | ((uint16_t)off & 0x0FFFu)), false);
             return true;
         }
@@ -1274,8 +1402,10 @@ static bool reloc_msp430(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return true;
         case 2u: /* R_MSP430_10_PCREL */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            int64_t diff = ((int64_t)SA - (int64_t)P) - 2;
+            if (!pir_ld_check_srange(ctx, obj, diff, 11u, 1u)) return false;
             uint16_t insn = pir_buf_read_u16(loc, false);
-            int64_t off = (((int64_t)SA - (int64_t)P) - 2) >> 1;
+            int64_t off = diff >> 1;
             pir_buf_patch_u16(loc, (uint16_t)((insn & 0xFC00u) | ((uint16_t)off & 0x03FFu)), false);
             return true;
         }

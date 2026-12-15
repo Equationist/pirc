@@ -93,6 +93,30 @@ static void emit_x64_sp_adjust(MInstVec *out, bool is_sub, uint64_t bytes,
         mop_preg_defuse(X64_RSP), mop_preg_use(X64_SCRATCH_GP0)));
 }
 
+/* Compute reg = reg + signed_off in-place without clobbering any other register or flags. */
+static void emit_x64_add_off_inplace(MInstVec *out, MPReg reg, int64_t off, uint32_t loc) {
+    while (off != 0) {
+        int64_t chunk = (off > INT32_MAX) ? INT32_MAX
+                      : (off < INT32_MIN) ? INT32_MIN : off;
+        PIR_VEC_PUSH(out, minst_make_3(MI_X64_LEA, 8u, loc,
+            mop_preg_def(reg), mop_preg_use(reg), mop_imm(chunk)));
+        off -= chunk;
+    }
+}
+
+static void emit_x64_align_rsp(MInstVec *out, uint64_t align_req, uint32_t loc) {
+    int64_t mask = -(int64_t)align_req;
+    if (fits_i32(mask)) {
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_AND_RI, 8u, loc,
+            mop_preg_defuse(X64_RSP), mop_imm(mask)));
+    } else {
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_MOV_RI, 8u, loc,
+            mop_preg_def(X64_SCRATCH_GP0), mop_imm(mask)));
+        PIR_VEC_PUSH(out, minst_make_2(MI_X64_AND_RR, 8u, loc,
+            mop_preg_defuse(X64_RSP), mop_preg_use(X64_SCRATCH_GP0)));
+    }
+}
+
 static bool x64_kills_scratch(const MInst *ins) {
     switch ((unsigned)ins->op) {
         case MI_X64_JMP: case MI_X64_RET: case MI_X64_TAIL_JMP: case MI_X64_TAIL_JMP_IND:
@@ -154,7 +178,7 @@ static bool x64_gp_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t 
 
 static bool x64_xmm_dead_after_in_blk(const MInst *insts, uint32_t len, uint32_t pos, MPReg r) {
     if (!x64_is_fp_preg(r)) return false;
-    bool is_scr = (r == X64_SCRATCH_FP0 || r == X64_SCRATCH_FP1 || r == X64_SCRATCH_FP2);
+    bool is_scr = (r == X64_SCRATCH_FP1 || r == X64_SCRATCH_FP2);
     for (uint32_t k = pos + 1u; k < len; ++k) {
         const MInst *nx = &insts[k];
         if (nx->op == MI_NOP) continue;
@@ -463,7 +487,11 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
     int64_t cs_gp_off[8];
     int64_t cs_fp_off[16];
     int64_t vla_out_sp_off = 0;
+    int64_t aligned_base_off = 0;
     bool need_vla_out_realign = false;
+    bool need_stack_realign = (!omit_fp && max_slot_al > 16u);
+    uint64_t align_req = 16u;
+    uint64_t max_sp_drop = 0u;
     uint32_t out_al = (mf->max_out_args_align > 16u) ? mf->max_out_args_align : 16u;
     int probe_mode = 0;
     bool use_push_pop = false;
@@ -474,9 +502,10 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
         /* Lay out fixed negative offsets below rbp (rbp is 16-byte aligned after `push rbp; mov rbp, rsp`):
          *    - Callee-saved GP regs (8B each)
          *    - [Win64 only: callee-saved 128-bit XMM6..XMM15 (16B each, 16B aligned)]
+         *    - [When max_slot_al > 16 && has_alloca_dyn: saved aligned local base pointer (8B)]
          *    - [SysV variadic only: 176B register save area (6*8B GP + 8*16B XMM), 16B aligned]
-         *    - Local stack slots (alloca.ptr and spill slots), each naturally aligned
-         *    - Fixed outgoing stack argument area (when !has_alloca_dyn; min 32B shadow space on Win64)
+         *    - When max_slot_al <= 16: local stack slots & fixed outgoing args below rbp
+         *    - When max_slot_al > 16: local stack slots & fixed outgoing args at positive offsets from aligned RSP
          */
         uint64_t cur = 0u;
         for (uint32_t i = 0u; i < n_cs_gp; ++i) {
@@ -492,40 +521,116 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
         }
 
+        if (need_stack_realign && mf->has_alloca_dyn) {
+            cur = pir_frame_align_up_u64(cur, 8u);
+            cur += 8u;
+            aligned_base_off = -(int64_t)cur;
+        }
+
         if (is_sysv_va) {
             cur = pir_frame_align_up_u64(cur, 16u);
             cur += 176u; /* 48B GP (rdi,rsi,rdx,rcx,r8,r9) + 128B XMM (xmm0..xmm7) */
             mf->x64_reg_save_off = -(int64_t)cur;
         }
 
-        /* Assign small slots (scalars & spills, <= 64B) closest to rbp first for compact disp8 encoding. */
-        pir_frame_layout_slots_neg(mf, &cur, 0, 1u, 0u, 64u);
+        if (!need_stack_realign) {
+            /* Assign small slots (scalars & spills, <= 64B) closest to rbp first for compact disp8 encoding. */
+            pir_frame_layout_slots_neg(mf, &cur, 0, 1u, 0u, 64u);
 
-        need_vla_out_realign = (mf->has_alloca_dyn && mf->max_out_args_align > 16u);
-        if (need_vla_out_realign) {
-            cur += 8u;
-            cur = pir_frame_align_up_u64(cur, 8u);
-            vla_out_sp_off = -(int64_t)cur;
+            need_vla_out_realign = (mf->has_alloca_dyn && mf->max_out_args_align > 16u);
+            if (need_vla_out_realign) {
+                cur += 8u;
+                cur = pir_frame_align_up_u64(cur, 8u);
+                vla_out_sp_off = -(int64_t)cur;
+            }
+
+            if (is_win64 && mf->has_calls && mf->max_out_args_bytes < 32u) {
+                mf->max_out_args_bytes = 32u;
+            }
+
+            if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
+                cur = pir_frame_align_up_u64(cur, 16u);
+                cur += pir_frame_align_up_u64(mf->max_out_args_bytes, (uint64_t)out_al);
+            }
+
+            mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
+            probe_mode = is_darwin ? ((mf->local_frame_size >= 4096u) ? 1 : 0)
+                       : is_win64  ? ((mf->local_frame_size >= 4096u) ? 3 : 0)
+                                   : ((mf->local_frame_size >= 4096u) ? 2 : 0);
+            use_push_pop = (probe_mode == 0 && !mf->has_alloca_dyn && n_cs_gp > 0u);
+            sub_bytes = use_push_pop ? (mf->local_frame_size - push_bytes) : mf->local_frame_size;
+        } else {
+            align_req = max_slot_al;
+            if (!mf->has_alloca_dyn && (uint64_t)out_al > align_req) {
+                align_req = (uint64_t)out_al;
+            }
+            if ((align_req & (align_req - 1u)) != 0u) {
+                uint64_t p2 = 32u;
+                while (p2 < align_req && p2 < (UINT64_C(1) << 62u)) p2 <<= 1u;
+                align_req = p2;
+            }
+
+            /* Keep all align <= 16 slots (including all GP & XMM spill slots) at fixed
+             * negative rbp offsets so regalloc multi-operand spill reloads never need
+             * scratch registers or aligned_base_off indirection. */
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                    MStackSlot *sl = &mf->slots.data[i];
+                    if (sl->align > 16u) continue;
+                    uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                    if ((pass == 0u) != (sz <= 64u)) continue;
+                    uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                    cur = pir_frame_align_up_u64(cur + sz, al);
+                    sl->fp_offset = -(int64_t)cur;
+                }
+            }
+
+            need_vla_out_realign = (mf->has_alloca_dyn && mf->max_out_args_align > 16u);
+            if (need_vla_out_realign) {
+                cur = pir_frame_align_up_u64(cur, 8u);
+                cur += 8u;
+                vla_out_sp_off = -(int64_t)cur;
+            }
+
+            uint64_t rbp_fixed_size = pir_frame_align_up_u64(cur, 16u);
+
+            if (is_win64 && mf->has_calls && mf->max_out_args_bytes < 32u) {
+                mf->max_out_args_bytes = 32u;
+            }
+
+            uint64_t out_area_size = 0u;
+            if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
+                out_area_size = pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
+            }
+
+            /* Lay out only align > 16 slots at positive offsets from the aligned base. */
+            uint64_t slot_cur = out_area_size;
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                    MStackSlot *sl = &mf->slots.data[i];
+                    if (sl->align <= 16u) continue;
+                    uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                    if ((pass == 0u) != (sz <= 64u)) continue;
+                    uint64_t al = (uint64_t)sl->align;
+                    slot_cur = pir_frame_align_up_u64(slot_cur, al);
+                    sl->fp_offset = (int64_t)slot_cur;
+                    slot_cur += sz;
+                }
+            }
+            uint64_t aligned_region_size = pir_frame_align_up_u64(slot_cur, 16u);
+
+            mf->local_frame_size = rbp_fixed_size + aligned_region_size;
+            max_sp_drop = mf->local_frame_size + (align_req - 16u);
+            probe_mode = is_darwin ? ((max_sp_drop >= 4096u) ? 1 : 0)
+                       : is_win64  ? ((max_sp_drop >= 4096u) ? 3 : 0)
+                                   : ((max_sp_drop >= 4096u) ? 2 : 0);
+            use_push_pop = (probe_mode == 0 && !mf->has_alloca_dyn && n_cs_gp > 0u);
+            sub_bytes = use_push_pop ? (mf->local_frame_size - push_bytes) : mf->local_frame_size;
         }
-
-        if (is_win64 && mf->has_calls && mf->max_out_args_bytes < 32u) {
-            mf->max_out_args_bytes = 32u;
-        }
-
-        if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
-            cur = pir_frame_align_up_u64(cur, 16u);
-            cur += pir_frame_align_up_u64(mf->max_out_args_bytes, (uint64_t)out_al);
-        }
-
-        mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
-        probe_mode = is_darwin ? ((mf->local_frame_size >= 4096u) ? 1 : 0)
-                   : is_win64  ? ((mf->local_frame_size >= 4096u) ? 3 : 0)
-                               : ((mf->local_frame_size >= 4096u) ? 2 : 0);
-        use_push_pop = (probe_mode == 0 && !mf->has_alloca_dyn && n_cs_gp > 0u);
-        sub_bytes = use_push_pop ? (mf->local_frame_size - push_bytes) : mf->local_frame_size;
     }
 
     MPReg frame_base = omit_fp ? X64_RSP : X64_RBP;
+    bool slot_base_via_spill = (need_stack_realign && mf->has_alloca_dyn);
     int64_t inarg_base_off = omit_fp ? (8 + (int64_t)push_bytes) : 16;
 
     /* 3. Rewrite every block: prepend prologue in block 0, expand pseudo-ops, expand epilogue before RET. */
@@ -553,11 +658,24 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, minst_make_1(MI_X64_PUSH, 8u, ploc, mop_preg_use(cs_gp[i])));
                     }
                     emit_x64_sp_adjust(&out, true, sub_bytes, 0, win_chkstk_sym, ploc);
+                } else if (need_stack_realign && probe_mode != 0) {
+                    /* Probe down to worst-case aligned RSP, then step back before masking down. */
+                    emit_x64_sp_adjust(&out, true, max_sp_drop, probe_mode, win_chkstk_sym, ploc);
+                    emit_x64_sp_adjust(&out, false, align_req - 16u, 0, win_chkstk_sym, ploc);
                 } else {
                     /* Allocate local frame (with stack probing on macOS/Windows/Linux) */
                     emit_x64_sp_adjust(&out, true, mf->local_frame_size, probe_mode, win_chkstk_sym, ploc);
                 }
-                if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
+                if (need_stack_realign) {
+                    emit_x64_align_rsp(&out, align_req, ploc);
+                    if (slot_base_via_spill) {
+                        MInst gsp = minst_make(MI_X64_MOV_RSP, 8u, ploc);
+                        gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(X64_SCRATCH_GP0);
+                        PIR_VEC_PUSH(&out, gsp);
+                        emit_x64_mem(&out, false, X64_SCRATCH_GP0, X64_RBP, aligned_base_off,
+                                     8u, false, X64_SCRATCH_GP1, ploc);
+                    }
+                } else if (!mf->has_alloca_dyn && mf->max_out_args_align > 16u) {
                     /* Realign RSP down for >16B-aligned outgoing SysV stack arguments (e.g. _Alignas(32)). */
                     PIR_VEC_PUSH(&out, minst_make_2(MI_X64_AND_RI, 8u, ploc,
                         mop_preg_defuse(X64_RSP), mop_imm(-(int64_t)mf->max_out_args_align)));
@@ -627,7 +745,15 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                emit_x64_lea_off(&out, dst, frame_base, off, loc);
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    /* Load aligned base directly into dst to clobber zero scratch regs. */
+                    emit_x64_mem(&out, true, dst, X64_RBP, aligned_base_off, 8u, false, dst, loc);
+                    emit_x64_add_off_inplace(&out, dst, off, loc);
+                } else {
+                    MPReg base = is_al_slot ? X64_RSP : frame_base;
+                    emit_x64_lea_off(&out, dst, base, off, loc);
+                }
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {
@@ -635,10 +761,26 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                MPReg scratch = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
                 uint32_t o0 = out.len;
-                emit_x64_mem_ex(&out, true, dst, frame_base, off, ins.width, ins.is_signed,
-                                ins.aux_lane2, scratch, loc);
+                if (is_al_slot && slot_base_via_spill) {
+                    /* For GP loads, compute address directly in dst (clobbers zero scratch regs).
+                     * For FP/SIMD loads (e.g. 32B/64B vector spills), use r11 only (never r10). */
+                    MPReg base = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                    emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
+                    if (!fits_i32(off)) {
+                        emit_x64_add_off_inplace(&out, base, off, loc);
+                        off = 0;
+                    }
+                    o0 = out.len;
+                    emit_x64_mem_ex(&out, true, dst, base, off, ins.width, ins.is_signed,
+                                    ins.aux_lane2, base, loc);
+                } else {
+                    MPReg base = is_al_slot ? X64_RSP : frame_base;
+                    MPReg scratch = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                    emit_x64_mem_ex(&out, true, dst, base, off, ins.width, ins.is_signed,
+                                    ins.aux_lane2, scratch, loc);
+                }
                 if (ins.is_volatile) {
                     for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
                 }
@@ -648,20 +790,46 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
                 uint32_t o0 = out.len;
                 if (ins.ops[0].kind == MOP_IMM) {
-                    if (fits_i32(off)) {
+                    if (is_al_slot && slot_base_via_spill) {
+                        MPReg base = X64_SCRATCH_GP1;
+                        emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
+                        if (!fits_i32(off)) {
+                            emit_x64_add_off_inplace(&out, base, off, loc);
+                            off = 0;
+                        }
+                        o0 = out.len;
                         PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
-                            mop_imm(ins.ops[0].u.imm), mop_preg_use(frame_base), mop_imm(off)));
+                            mop_imm(ins.ops[0].u.imm), mop_preg_use(base), mop_imm(off)));
                     } else {
-                        emit_x64_lea_off(&out, X64_SCRATCH_GP0, frame_base, off, loc);
-                        PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
-                            mop_imm(ins.ops[0].u.imm), mop_preg_use(X64_SCRATCH_GP0), mop_imm(0)));
+                        MPReg base = is_al_slot ? X64_RSP : frame_base;
+                        if (fits_i32(off)) {
+                            PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
+                                mop_imm(ins.ops[0].u.imm), mop_preg_use(base), mop_imm(off)));
+                        } else {
+                            emit_x64_lea_off(&out, X64_SCRATCH_GP0, base, off, loc);
+                            PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
+                                mop_imm(ins.ops[0].u.imm), mop_preg_use(X64_SCRATCH_GP0), mop_imm(0)));
+                        }
                     }
                 } else {
                     MPReg src = ins.ops[0].u.preg;
-                    MPReg scratch = (src == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
-                    emit_x64_mem(&out, false, src, frame_base, off, ins.width, false, scratch, loc);
+                    if (is_al_slot && slot_base_via_spill) {
+                        MPReg base = (src == X64_SCRATCH_GP1) ? X64_SCRATCH_GP0 : X64_SCRATCH_GP1;
+                        emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
+                        if (!fits_i32(off)) {
+                            emit_x64_add_off_inplace(&out, base, off, loc);
+                            off = 0;
+                        }
+                        o0 = out.len;
+                        emit_x64_mem(&out, false, src, base, off, ins.width, false, base, loc);
+                    } else {
+                        MPReg base = is_al_slot ? X64_RSP : frame_base;
+                        MPReg scratch = (src == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
+                        emit_x64_mem(&out, false, src, base, off, ins.width, false, scratch, loc);
+                    }
                 }
                 if (ins.is_volatile) {
                     for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
@@ -671,15 +839,29 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
             if (ins.op == MI_X64_VFMADD213_RM && ins.op_count >= 4u && ins.ops[2].kind == MOP_SLOT) {
                 uint32_t sid = ins.ops[2].u.slot_id;
                 int64_t off = mf->slots.data[sid].fp_offset + ins.ops[3].u.imm;
-                if (fits_i32(off)) {
-                    ins.ops[2] = mop_preg_use(frame_base);
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    MPReg base = X64_SCRATCH_GP1;
+                    emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
+                    if (!fits_i32(off)) {
+                        emit_x64_add_off_inplace(&out, base, off, loc);
+                        off = 0;
+                    }
+                    ins.ops[2] = mop_preg_use(base);
                     ins.ops[3] = mop_imm(off);
                     PIR_VEC_PUSH(&out, ins);
                 } else {
-                    emit_x64_lea_off(&out, X64_SCRATCH_GP0, frame_base, off, loc);
-                    ins.ops[2] = mop_preg_use(X64_SCRATCH_GP0);
-                    ins.ops[3] = mop_imm(0);
-                    PIR_VEC_PUSH(&out, ins);
+                    MPReg base = is_al_slot ? X64_RSP : frame_base;
+                    if (fits_i32(off)) {
+                        ins.ops[2] = mop_preg_use(base);
+                        ins.ops[3] = mop_imm(off);
+                        PIR_VEC_PUSH(&out, ins);
+                    } else {
+                        emit_x64_lea_off(&out, X64_SCRATCH_GP0, base, off, loc);
+                        ins.ops[2] = mop_preg_use(X64_SCRATCH_GP0);
+                        ins.ops[3] = mop_imm(0);
+                        PIR_VEC_PUSH(&out, ins);
+                    }
                 }
                 continue;
             }
@@ -688,16 +870,31 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 ins.op_count >= 3u && ins.ops[1].kind == MOP_SLOT) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t off = mf->slots.data[sid].fp_offset + ins.ops[2].u.imm;
-                if (fits_i32(off)) {
-                    ins.ops[1] = mop_preg_use(frame_base);
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    MPReg base = (ins.ops[0].kind == MOP_PREG &&
+                                  ins.ops[0].u.preg == X64_SCRATCH_GP1)
+                                 ? X64_SCRATCH_GP0 : X64_SCRATCH_GP1;
+                    emit_x64_mem(&out, true, base, X64_RBP, aligned_base_off, 8u, false, base, loc);
+                    if (!fits_i32(off)) {
+                        emit_x64_add_off_inplace(&out, base, off, loc);
+                        off = 0;
+                    }
+                    ins.ops[1] = mop_preg_use(base);
                     ins.ops[2] = mop_imm(off);
                 } else {
-                    MPReg addr_scr = (ins.ops[0].kind == MOP_PREG &&
-                                      ins.ops[0].u.preg == X64_SCRATCH_GP0)
-                                     ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
-                    emit_x64_lea_off(&out, addr_scr, frame_base, off, loc);
-                    ins.ops[1] = mop_preg_use(addr_scr);
-                    ins.ops[2] = mop_imm(0);
+                    MPReg base = is_al_slot ? X64_RSP : frame_base;
+                    if (fits_i32(off)) {
+                        ins.ops[1] = mop_preg_use(base);
+                        ins.ops[2] = mop_imm(off);
+                    } else {
+                        MPReg addr_scr = (ins.ops[0].kind == MOP_PREG &&
+                                          ins.ops[0].u.preg == X64_SCRATCH_GP0)
+                                         ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
+                        emit_x64_lea_off(&out, addr_scr, base, off, loc);
+                        ins.ops[1] = mop_preg_use(addr_scr);
+                        ins.ops[2] = mop_imm(0);
+                    }
                 }
                 PIR_VEC_PUSH(&out, ins);
                 continue;
@@ -840,7 +1037,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                                  16u, false, X64_SCRATCH_GP0, loc);
                 }
                 if (use_push_pop) {
-                    if (mf->max_out_args_align > 16u) {
+                    if (mf->max_out_args_align > 16u || need_stack_realign) {
                         emit_x64_lea_off(&out, X64_RSP, X64_RBP, -(int64_t)push_bytes, loc);
                     } else {
                         emit_x64_sp_adjust(&out, false, sub_bytes, 0, win_chkstk_sym, loc);
@@ -854,7 +1051,7 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         emit_x64_mem(&out, true, cs_gp[i], X64_RBP, cs_gp_off[i],
                                      8u, false, X64_SCRATCH_GP0, loc);
                     }
-                    if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
+                    if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
                         MInst rst_sp = minst_make_1(MI_X64_MOV_RSP, 8u, loc, mop_preg_use(X64_RBP));
                         rst_sp.aux_id   = 1u;
                         PIR_VEC_PUSH(&out, rst_sp);

@@ -82,11 +82,9 @@ static inline uint32_t a64_reg_num(MPReg r) {
 #define X64_R15     X64_GP(15u)
 
 /* Dedicated x86-64 scratch registers (never allocated by regalloc).
- * r10, r11 are caller-saved; r15 is callee-saved (saved only if touched by 3-way spill). */
+ * r10, r11, xmm14, xmm15 are reserved scratches; r15 and xmm13 are allocatable. */
 #define X64_SCRATCH_GP0 X64_R10
 #define X64_SCRATCH_GP1 X64_R11
-#define X64_SCRATCH_GP2 X64_R15
-#define X64_SCRATCH_FP0 X64_XMM(13u)
 #define X64_SCRATCH_FP1 X64_XMM(14u)
 #define X64_SCRATCH_FP2 X64_XMM(15u)
 

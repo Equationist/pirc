@@ -275,6 +275,9 @@ typedef struct {
     char       **libs;           /* -l<name> */
     uint32_t     lib_len;
     uint32_t     lib_cap;
+    char       **wrap_syms;      /* --wrap=<sym> */
+    uint32_t     wrap_len;
+    uint32_t     wrap_cap;
     PirLdDllImportSpec *dll_imports;
     uint32_t     dll_import_len;
     uint32_t     dll_import_cap;
@@ -340,6 +343,12 @@ void pir_ld_error(PirLdCtx *ctx, const char *fmt, ...);
 char *pir_ld_strdup(const char *s);
 char *pir_ld_strndup(const char *s, size_t n);
 bool  pir_ld_glob_match(const char *pat, const char *str);
+bool  pir_ld_reloc_in_bounds(PirLdCtx *ctx, const PirLdObj *obj,
+                             uint64_t off, uint64_t width, uint64_t sec_size);
+bool  pir_ld_check_srange(PirLdCtx *ctx, const PirLdObj *obj,
+                          int64_t val, unsigned bits, uint64_t align_mask);
+bool  pir_ld_check_urange(PirLdCtx *ctx, const PirLdObj *obj,
+                          uint64_t val, unsigned bits, uint64_t align_mask);
 
 /* Global symbol table management */
 uint32_t     pir_ld_global_find(const PirLdCtx *ctx, const char *name);
@@ -392,6 +401,8 @@ bool pir_ld_pe_link(PirLdCtx *ctx);
 PirLdScript *pir_ld_script_parse(PirLdCtx *ctx, const char *path);
 void         pir_ld_script_destroy(PirLdScript *sc);
 bool         pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc);
+const char  *pir_ld_script_entry_name(const PirLdScript *sc);
+bool         pir_ld_script_sec_is_kept(const PirLdScript *sc, const char *sec_name);
 bool         pir_ld_script_has_phdrs(const PirLdScript *sc);
 uint32_t     pir_ld_script_phdr_count(const PirLdScript *sc);
 bool         pir_ld_script_get_phdr(const PirLdScript *sc, uint32_t idx,

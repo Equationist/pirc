@@ -1524,11 +1524,567 @@ ret_res:
     ret %res
 .endproc
 
+.proc @_mul64 (%a: i64, %b: i64) : i64, nounwind, noinline
+entry:
+    %p = mul.i64 %a, %b
+    ret %p
+.endproc
+
+.proc @_shr192_sticky (%w: ptr, %sh: i16) : void, nounwind, noinline
+entry:
+    %le0 = cmp_le_s.i16 %sh, 0
+    br %le0, done_ret, chk_big
+done_ret:
+    ret
+chk_big:
+    %big = cmp_ge_s.i16 %sh, 191
+    br %big, all_sticky(0, 0), loop8(%sh, 0)
+all_sticky (%ai: i16, %anz: i8):
+    %ad = cmp_ge_s.i16 %ai, 24
+    br %ad, all_done, all_step
+all_step:
+    %ap = ptr_add.i16 %w, %ai
+    %ab = load.i8 %ap, align 1
+    %anz1 = or.i8 %anz, %ab
+    %z8 = const.i8 0
+    store.i8 %z8, %ap, align 1
+    %ai1 = add.i16 %ai, 1
+    jmp all_sticky(%ai1, %anz1)
+all_done:
+    %isnz = cmp_ne.i8 %anz, 0
+    store.i8 %isnz, %w, align 1
+    ret
+loop8 (%s: i16, %st: i8):
+    %ge8 = cmp_ge_s.i16 %s, 8
+    br %ge8, step8_start, loop1(%s, %st)
+step8_start:
+    %w0 = load.i8 %w, align 1
+    %nz0 = cmp_ne.i8 %w0, 0
+    %st1 = or.i8 %st, %nz0
+    jmp step8_copy(0)
+step8_copy (%ci: i16):
+    %cd = cmp_ge_s.i16 %ci, 23
+    br %cd, step8_end, step8_mv
+step8_mv:
+    %cp = ptr_add.i16 %w, %ci
+    %ci1 = add.i16 %ci, 1
+    %np = ptr_add.i16 %w, %ci1
+    %nv = load.i8 %np, align 1
+    store.i8 %nv, %cp, align 1
+    jmp step8_copy(%ci1)
+step8_end:
+    %tp = ptr_add.i16 %w, 23
+    %z8_2 = const.i8 0
+    store.i8 %z8_2, %tp, align 1
+    %s1 = sub.i16 %s, 8
+    jmp loop8(%s1, %st1)
+loop1 (%rem: i16, %bst: i8):
+    %gt0 = cmp_gt_s.i16 %rem, 0
+    br %gt0, step1_start, finish
+step1_start:
+    %b0 = load.i8 %w, align 1
+    %lsb = and.i8 %b0, 1
+    %bst1 = or.i8 %bst, %lsb
+    jmp step1_loop(0)
+step1_loop (%bi: i16):
+    %bd = cmp_ge_s.i16 %bi, 23
+    br %bd, step1_end, step1_mv
+step1_mv:
+    %bp = ptr_add.i16 %w, %bi
+    %bi1 = add.i16 %bi, 1
+    %bnp = ptr_add.i16 %w, %bi1
+    %bv = load.i8 %bp, align 1
+    %bnv = load.i8 %bnp, align 1
+    %ba = shr.i8 %bv, 1
+    %bb = shl.i8 %bnv, 7
+    %brv = or.i8 %ba, %bb
+    store.i8 %brv, %bp, align 1
+    jmp step1_loop(%bi1)
+step1_end:
+    %btp = ptr_add.i16 %w, 23
+    %btv = load.i8 %btp, align 1
+    %btv1 = shr.i8 %btv, 1
+    store.i8 %btv1, %btp, align 1
+    %rem1 = sub.i16 %rem, 1
+    jmp loop1(%rem1, %bst1)
+finish:
+    %f0 = load.i8 %w, align 1
+    %r0 = or.i8 %f0, %bst
+    store.i8 %r0, %w, align 1
+    ret
+.endproc
+
+.proc @_shl192_n (%w: ptr, %n: i16) : void, nounwind, noinline
+entry:
+    jmp loop8(%n)
+loop8 (%s: i16):
+    %ge8 = cmp_ge_s.i16 %s, 8
+    br %ge8, step8_copy(23), loop1(%s)
+step8_copy (%ci: i16):
+    %cd = cmp_le_s.i16 %ci, 0
+    br %cd, step8_end, step8_mv
+step8_mv:
+    %cp = ptr_add.i16 %w, %ci
+    %ci1 = sub.i16 %ci, 1
+    %pp = ptr_add.i16 %w, %ci1
+    %pv = load.i8 %pp, align 1
+    store.i8 %pv, %cp, align 1
+    jmp step8_copy(%ci1)
+step8_end:
+    %z8 = const.i8 0
+    store.i8 %z8, %w, align 1
+    %s1 = sub.i16 %s, 8
+    jmp loop8(%s1)
+loop1 (%rem: i16):
+    %gt0 = cmp_gt_s.i16 %rem, 0
+    br %gt0, step1_loop(23), done
+step1_loop (%bi: i16):
+    %bd = cmp_le_s.i16 %bi, 0
+    br %bd, step1_end, step1_mv
+step1_mv:
+    %bp = ptr_add.i16 %w, %bi
+    %bi1 = sub.i16 %bi, 1
+    %bpp = ptr_add.i16 %w, %bi1
+    %bv = load.i8 %bp, align 1
+    %bpv = load.i8 %bpp, align 1
+    %ba = shl.i8 %bv, 1
+    %bb = shr.i8 %bpv, 7
+    %brv = or.i8 %ba, %bb
+    store.i8 %brv, %bp, align 1
+    jmp step1_loop(%bi1)
+step1_end:
+    %bv0 = load.i8 %w, align 1
+    %bv1 = shl.i8 %bv0, 1
+    store.i8 %bv1, %w, align 1
+    %rem1 = sub.i16 %rem, 1
+    jmp loop1(%rem1)
+done:
+    ret
+.endproc
+
+.proc @_norm52 (%ep: ptr, %mp: ptr) : void, nounwind, noinline
+entry:
+    %e0 = load.i16 %ep, align 2
+    %m0 = load.i64 %mp, align 2
+    %imp = const.i64 0x10000000000000
+    %ez = cmp_eq.i16 %e0, 0
+    br %ez, sub_init, norm_set
+norm_set:
+    %mn = or.i64 %m0, %imp
+    store.i64 %mn, %mp, align 2
+    ret
+sub_init:
+    %one = const.i16 1
+    store.i16 %one, %ep, align 2
+    jmp loop
+loop:
+    %ml = load.i64 %mp, align 2
+    %hi = and.i64 %ml, %imp
+    %done = cmp_ne.i64 %hi, 0
+    br %done, ret_blk, step
+step:
+    %m1 = shl.i64 %ml, 1
+    store.i64 %m1, %mp, align 2
+    %el = load.i16 %ep, align 2
+    %e1 = sub.i16 %el, 1
+    store.i16 %e1, %ep, align 2
+    jmp loop
+ret_blk:
+    ret
+.endproc
+
+.proc @_shr64_sticky (%vp: ptr, %sh: i16) : void, nounwind, noinline
+entry:
+    %big = cmp_ge_s.i16 %sh, 63
+    br %big, set_one, loop(%sh)
+set_one:
+    %v0 = load.i64 %vp, align 2
+    %nz = cmp_ne.i64 %v0, 0
+    %r1 = zext.i64 %nz
+    store.i64 %r1, %vp, align 2
+    ret
+loop (%s: i16):
+    %gt0 = cmp_gt_s.i16 %s, 0
+    br %gt0, step, done
+step:
+    %c = load.i64 %vp, align 2
+    %s1 = shr.i64 %c, 1
+    %b0 = and.i64 %c, 1
+    %cn = or.i64 %s1, %b0
+    store.i64 %cn, %vp, align 2
+    %sn = sub.i16 %s, 1
+    jmp loop(%sn)
+done:
+    ret
+.endproc
+
+.proc @_norm23 (%ep: ptr, %mp: ptr) : void, nounwind, noinline
+entry:
+    %e0 = load.i16 %ep, align 2
+    %m0 = load.i32 %mp, align 2
+    %imp = const.i32 0x800000
+    %ez = cmp_eq.i16 %e0, 0
+    br %ez, sub_init, norm_set
+norm_set:
+    %mn = or.i32 %m0, %imp
+    store.i32 %mn, %mp, align 2
+    ret
+sub_init:
+    %one = const.i16 1
+    store.i16 %one, %ep, align 2
+    jmp loop
+loop:
+    %ml = load.i32 %mp, align 2
+    %hi = and.i32 %ml, %imp
+    %done = cmp_ne.i32 %hi, 0
+    br %done, ret_blk, step
+step:
+    %m1 = shl.i32 %ml, 1
+    store.i32 %m1, %mp, align 2
+    %el = load.i16 %ep, align 2
+    %e1 = sub.i16 %el, 1
+    store.i16 %e1, %ep, align 2
+    jmp loop
+ret_blk:
+    ret
+.endproc
+
 .proc export @fma (%a: f64, %b: f64, %c: f64) : f64, cc "c", nounwind
 entry:
-    %p = fmul.f64 %a, %b
-    %r = fadd.f64 %p, %c
-    ret %r
+    %p = alloca array(24, i8), align 2
+    %p2 = ptr_add.i16 %p, 16
+    %p23 = ptr_add.i16 %p, 23
+    %cv = alloca array(24, i8), align 2
+    %cv1 = ptr_add.i16 %cv, 8
+    %cv2 = ptr_add.i16 %cv, 16
+    %ea_p = alloca i16, align 2
+    %eb_p = alloca i16, align 2
+    %ec_p = alloca i16, align 2
+    %ma_p = alloca i64, align 2
+    %mb_p = alloca i64, align 2
+    %mc_p = alloca i64, align 2
+    %au = bitcast.i64 %a
+    %bu = bitcast.i64 %b
+    %cu = bitcast.i64 %c
+    %sa64 = shr.i64 %au, 63
+    %sa = trunc.i8 %sa64
+    %sb64 = shr.i64 %bu, 63
+    %sb = trunc.i8 %sb64
+    %sc64 = shr.i64 %cu, 63
+    %sc = trunc.i8 %sc64
+    %sp = xor.i8 %sa, %sb
+    %ea_s = shr.i64 %au, 52
+    %ea_m = and.i64 %ea_s, 2047
+    %ea0 = trunc.i16 %ea_m
+    %eb_s = shr.i64 %bu, 52
+    %eb_m = and.i64 %eb_s, 2047
+    %eb0 = trunc.i16 %eb_m
+    %ec_s = shr.i64 %cu, 52
+    %ec_m = and.i64 %ec_s, 2047
+    %ec0 = trunc.i16 %ec_m
+    %mmask = const.i64 0xFFFFFFFFFFFFF
+    %ma0 = and.i64 %au, %mmask
+    %mb0 = and.i64 %bu, %mmask
+    %mc0 = and.i64 %cu, %mmask
+    store.i16 %ea0, %ea_p, align 2
+    store.i16 %eb0, %eb_p, align 2
+    store.i16 %ec0, %ec_p, align 2
+    store.i64 %ma0, %ma_p, align 2
+    store.i64 %mb0, %mb_p, align 2
+    store.i64 %mc0, %mc_p, align 2
+    %ea_inf = cmp_eq.i16 %ea0, 2047
+    %eb_inf = cmp_eq.i16 %eb0, 2047
+    %ec_inf = cmp_eq.i16 %ec0, 2047
+    %ma_nz = cmp_ne.i64 %ma0, 0
+    %mb_nz = cmp_ne.i64 %mb0, 0
+    %mc_nz = cmp_ne.i64 %mc0, 0
+    %a_nan = and.i8 %ea_inf, %ma_nz
+    %b_nan = and.i8 %eb_inf, %mb_nz
+    %c_nan = and.i8 %ec_inf, %mc_nz
+    %ab_nan = or.i8 %a_nan, %b_nan
+    %any_nan = or.i8 %ab_nan, %c_nan
+    br %any_nan, ret_qnan, chk_inf0
+ret_qnan:
+    %qnan_b = const.i64 0x7FF8000000000000
+    %qnan_f = bitcast.f64 %qnan_b
+    ret %qnan_f
+chk_inf0:
+    %ea_z = cmp_eq.i16 %ea0, 0
+    %eb_z = cmp_eq.i16 %eb0, 0
+    %ec_z = cmp_eq.i16 %ec0, 0
+    %ma_z = cmp_eq.i64 %ma0, 0
+    %mb_z = cmp_eq.i64 %mb0, 0
+    %mc_z = cmp_eq.i64 %mc0, 0
+    %a_zero = and.i8 %ea_z, %ma_z
+    %b_zero = and.i8 %eb_z, %mb_z
+    %c_zero = and.i8 %ec_z, %mc_z
+    %i0a = and.i8 %ea_inf, %b_zero
+    %i0b = and.i8 %eb_inf, %a_zero
+    %inf_x_0 = or.i8 %i0a, %i0b
+    br %inf_x_0, ret_qnan, chk_ab_inf
+chk_ab_inf:
+    %ab_inf = or.i8 %ea_inf, %eb_inf
+    br %ab_inf, handle_ab_inf, chk_c_inf
+handle_ab_inf:
+    %sdiff = cmp_ne.i8 %sp, %sc
+    %inf_cancel = and.i8 %ec_inf, %sdiff
+    br %inf_cancel, ret_qnan, ret_sp_inf
+ret_sp_inf:
+    %sp64 = zext.i64 %sp
+    %sp_s = shl.i64 %sp64, 63
+    %inf_b1 = const.i64 0x7FF0000000000000
+    %spi = or.i64 %sp_s, %inf_b1
+    %spif = bitcast.f64 %spi
+    ret %spif
+chk_c_inf:
+    br %ec_inf, ret_c, chk_ab_zero
+ret_c:
+    ret %c
+chk_ab_zero:
+    %ab_zero = or.i8 %a_zero, %b_zero
+    br %ab_zero, handle_ab_zero, do_norm_ab
+handle_ab_zero:
+    br %c_zero, ret_zero_sign, ret_c
+ret_zero_sign:
+    %sz = and.i8 %sp, %sc
+    %sz64 = zext.i64 %sz
+    %szs = shl.i64 %sz64, 63
+    %szf = bitcast.f64 %szs
+    ret %szf
+do_norm_ab:
+    call @_norm52(%ea_p, %ma_p)
+    call @_norm52(%eb_p, %mb_p)
+    %z64 = const.i64 0
+    %p1 = ptr_add.i16 %p, 8
+    store.i64 %z64, %p, align 2
+    store.i64 %z64, %p1, align 2
+    store.i64 %z64, %p2, align 2
+    jmp mul_i(0)
+mul_i (%mi: i16):
+    %mi_done = cmp_ge_s.i16 %mi, 7
+    br %mi_done, mul_done, mul_i_body
+mul_i_body:
+    %map = ptr_add.i16 %ma_p, %mi
+    %aib = load.i8 %map, align 1
+    %ai = zext.i16 %aib
+    jmp mul_j(0, 0)
+mul_j (%mj: i16, %mcar: i16):
+    %mj_done = cmp_ge_s.i16 %mj, 7
+    br %mj_done, mul_j_end, mul_j_body
+mul_j_body:
+    %mbp = ptr_add.i16 %mb_p, %mj
+    %bjb = load.i8 %mbp, align 1
+    %bj = zext.i16 %bjb
+    %ij0 = add.i16 %mi, %mj
+    %idx = add.i16 %ij0, 8
+    %pp = ptr_add.i16 %p, %idx
+    %pcur = load.i8 %pp, align 1
+    %pcur16 = zext.i16 %pcur
+    %abp = mul.i16 %ai, %bj
+    %s0 = add.i16 %abp, %pcur16
+    %s1 = add.i16 %s0, %mcar
+    %s1_lo = trunc.i8 %s1
+    store.i8 %s1_lo, %pp, align 1
+    %mcar1 = shr.i16 %s1, 8
+    %mj1 = add.i16 %mj, 1
+    jmp mul_j(%mj1, %mcar1)
+mul_j_end:
+    %cidx = add.i16 %mi, 15
+    %cp = ptr_add.i16 %p, %cidx
+    %mcar8 = trunc.i8 %mcar
+    store.i8 %mcar8, %cp, align 1
+    %mi1 = add.i16 %mi, 1
+    jmp mul_i(%mi1)
+mul_done:
+    %ea = load.i16 %ea_p, align 2
+    %eb = load.i16 %eb_p, align 2
+    %ep_a = sub.i16 %ea, 1023
+    %ep_b = sub.i16 %eb, 1023
+    %ep0 = add.i16 %ep_a, %ep_b
+    %p21p = ptr_add.i16 %p, 21
+    %p21v = load.i8 %p21p, align 1
+    %hi_bit = and.i8 %p21v, 2
+    %has41 = cmp_ne.i8 %hi_bit, 0
+    %ep_h = add.i16 %ep0, 1
+    %ep = select.i16 %has41, %ep_h, %ep0
+    %sh_p = select.i16 %has41, 20, 21
+    call @_shl192_n(%p, %sh_p)
+    br %c_zero, have_r(%ep, %sp), align_c
+align_c:
+    call @_norm52(%ec_p, %mc_p)
+    %ec = load.i16 %ec_p, align 2
+    %mc = load.i64 %mc_p, align 2
+    %ec_unb = sub.i16 %ec, 1023
+    store.i64 %z64, %cv, align 2
+    store.i64 %z64, %cv1, align 2
+    store.i64 %mc, %cv2, align 2
+    call @_shl192_n(%cv, 9)
+    %ep_ge = cmp_ge_s.i16 %ep, %ec_unb
+    br %ep_ge, shift_c, shift_p
+shift_c:
+    %diff_c = sub.i16 %ep, %ec_unb
+    call @_shr192_sticky(%cv, %diff_c)
+    jmp aligned(%ep)
+shift_p:
+    %diff_p = sub.i16 %ec_unb, %ep
+    call @_shr192_sticky(%p, %diff_p)
+    jmp aligned(%ec_unb)
+aligned (%er0: i16):
+    %same_s = cmp_eq.i8 %sp, %sc
+    br %same_s, add_loop(0, 0), cmp_loop(23)
+add_loop (%adi: i16, %acar: i16):
+    %adone = cmp_ge_s.i16 %adi, 24
+    br %adone, have_r(%er0, %sp), add_step
+add_step:
+    %ap = ptr_add.i16 %p, %adi
+    %ac = ptr_add.i16 %cv, %adi
+    %av = load.i8 %ap, align 1
+    %bv = load.i8 %ac, align 1
+    %av16 = zext.i16 %av
+    %bv16 = zext.i16 %bv
+    %sum0 = add.i16 %av16, %bv16
+    %sum1 = add.i16 %sum0, %acar
+    %sum8 = trunc.i8 %sum1
+    store.i8 %sum8, %ap, align 1
+    %acar1 = shr.i16 %sum1, 8
+    %adi1 = add.i16 %adi, 1
+    jmp add_loop(%adi1, %acar1)
+cmp_loop (%ci: i16):
+    %cdone = cmp_lt_s.i16 %ci, 0
+    br %cdone, ret_pos_zero, cmp_step
+cmp_step:
+    %cp_p = ptr_add.i16 %p, %ci
+    %cc_p = ptr_add.i16 %cv, %ci
+    %cpv = load.i8 %cp_p, align 1
+    %ccv = load.i8 %cc_p, align 1
+    %cne = cmp_ne.i8 %cpv, %ccv
+    br %cne, cmp_found, cmp_next
+cmp_next:
+    %ci1 = sub.i16 %ci, 1
+    jmp cmp_loop(%ci1)
+cmp_found:
+    %cgt = cmp_gt_u.i8 %cpv, %ccv
+    br %cgt, sub_p_c, sub_c_p
+ret_pos_zero:
+    %pz = const.f64 0.0
+    ret %pz
+sub_p_c:
+    jmp do_sub(%p, %cv, %sp)
+sub_c_p:
+    jmp do_sub(%cv, %p, %sc)
+do_sub (%hi: ptr, %lo: ptr, %sr_s: i8):
+    jmp sub_loop(0, 0)
+sub_loop (%si: i16, %sbor: i16):
+    %sdone = cmp_ge_s.i16 %si, 24
+    br %sdone, have_r(%er0, %sr_s), sub_step
+sub_step:
+    %shp = ptr_add.i16 %hi, %si
+    %slp = ptr_add.i16 %lo, %si
+    %sdp = ptr_add.i16 %p, %si
+    %shv = load.i8 %shp, align 1
+    %slv = load.i8 %slp, align 1
+    %sh16 = zext.i16 %shv
+    %sl16 = zext.i16 %slv
+    %d0 = sub.i16 %sh16, %sl16
+    %d1 = sub.i16 %d0, %sbor
+    %d8 = trunc.i8 %d1
+    store.i8 %d8, %sdp, align 1
+    %nb_b = cmp_lt_s.i16 %d1, 0
+    %sbor1 = zext.i16 %nb_b
+    %si1 = add.i16 %si, 1
+    jmp sub_loop(%si1, %sbor1)
+have_r (%er_w: i16, %sr: i8):
+    %b23_w = load.i8 %p23, align 1
+    %b23_z = cmp_eq.i8 %b23_w, 0
+    br %b23_z, shift_byte, chk_ovf(%er_w)
+shift_byte:
+    call @_shl192_n(%p, 8)
+    %er_w1 = sub.i16 %er_w, 8
+    jmp have_r(%er_w1, %sr)
+chk_ovf (%er_o: i16):
+    %b23_o = load.i8 %p23, align 1
+    %ov_m = and.i8 %b23_o, 192
+    %has_ov = cmp_ne.i8 %ov_m, 0
+    br %has_ov, shr1_ovf, norm_l(%er_o)
+shr1_ovf:
+    call @_shr192_sticky(%p, 1)
+    %ner_o = add.i16 %er_o, 1
+    jmp chk_ovf(%ner_o)
+norm_l (%er_l: i16):
+    %b23_l = load.i8 %p23, align 1
+    %t61 = and.i8 %b23_l, 32
+    %n_done = cmp_ne.i8 %t61, 0
+    br %n_done, chk_sub(%er_l), shl1_step
+shl1_step:
+    call @_shl192_n(%p, 1)
+    %ner_l = sub.i16 %er_l, 1
+    jmp norm_l(%ner_l)
+chk_sub (%er_f: i16):
+    %ebias0 = add.i16 %er_f, 1023
+    %is_sub = cmp_le_s.i16 %ebias0, 0
+    br %is_sub, do_sub_sh, do_round(%ebias0)
+do_sub_sh:
+    %sh_sub = sub.i16 1, %ebias0
+    call @_shr192_sticky(%p, %sh_sub)
+    jmp do_round(0)
+do_round (%ebias: i16):
+    jmp st_loop(0, 0)
+st_loop (%sti: i16, %st_acc: i8):
+    %st_done = cmp_ge_s.i16 %sti, 17
+    br %st_done, round_calc, st_step
+st_step:
+    %stp = ptr_add.i16 %p, %sti
+    %stb = load.i8 %stp, align 1
+    %st_acc1 = or.i8 %st_acc, %stb
+    %sti1 = add.i16 %sti, 1
+    jmp st_loop(%sti1, %st_acc1)
+round_calc:
+    %rr2 = load.i64 %p2, align 2
+    %sig0 = shr.i64 %rr2, 9
+    %p17 = ptr_add.i16 %p, 17
+    %b17 = load.i8 %p17, align 1
+    %g_bit = and.i8 %b17, 1
+    %g_nz = cmp_ne.i8 %g_bit, 0
+    %st_nz = cmp_ne.i8 %st_acc, 0
+    %sig_lsb64 = and.i64 %sig0, 1
+    %sig_odd = cmp_ne.i64 %sig_lsb64, 0
+    %st_or_odd = or.i8 %st_nz, %sig_odd
+    %rup = and.i8 %g_nz, %st_or_odd
+    br %rup, inc_sig, pack(%ebias, %sig0)
+inc_sig:
+    %sig1 = add.i64 %sig0, 1
+    %ebi_z = cmp_eq.i16 %ebias, 0
+    br %ebi_z, inc_sub, inc_norm
+inc_sub:
+    %imp_s = const.i64 0x10000000000000
+    %c_sub = cmp_eq.i64 %sig1, %imp_s
+    br %c_sub, pack(1, 0), pack(0, %sig1)
+inc_norm:
+    %b53 = const.i64 0x20000000000000
+    %c_norm = cmp_eq.i64 %sig1, %b53
+    br %c_norm, inc_carry, pack(%ebias, %sig1)
+inc_carry:
+    %sig2 = shr.i64 %sig1, 1
+    %eb1 = add.i16 %ebias, 1
+    jmp pack(%eb1, %sig2)
+pack (%ef: i16, %sigf: i64):
+    %sr64 = zext.i64 %sr
+    %sr_sh = shl.i64 %sr64, 63
+    %ovf_e = cmp_ge_s.i16 %ef, 2047
+    br %ovf_e, ret_ovf_inf, ret_norm
+ret_ovf_inf:
+    %inf_b2 = const.i64 0x7FF0000000000000
+    %ri = or.i64 %sr_sh, %inf_b2
+    %rif = bitcast.f64 %ri
+    ret %rif
+ret_norm:
+    %ef64 = zext.i64 %ef
+    %ef_s = shl.i64 %ef64, 52
+    %mf = and.i64 %sigf, %mmask
+    %r_se = or.i64 %sr_sh, %ef_s
+    %r_all = or.i64 %r_se, %mf
+    %res_f = bitcast.f64 %r_all
+    ret %res_f
 .endproc
 
 .proc export @truncf (%x: f32) : f32, cc "c", nounwind
@@ -1703,11 +2259,241 @@ entry:
 
 .proc export @fmaf (%a: f32, %b: f32, %c: f32) : f32, cc "c", nounwind
 entry:
-    %ad = fpext.f64 %a
-    %bd = fpext.f64 %b
-    %cd = fpext.f64 %c
-    %p = fmul.f64 %ad, %bd
-    %s = fadd.f64 %p, %cd
-    %r = fptrunc.f32 %s
-    ret %r
+    %ea_p = alloca i16, align 2
+    %eb_p = alloca i16, align 2
+    %ec_p = alloca i16, align 2
+    %ma_p = alloca i32, align 2
+    %mb_p = alloca i32, align 2
+    %mc_p = alloca i32, align 2
+    %pm_p = alloca i64, align 2
+    %cm_p = alloca i64, align 2
+    %au = bitcast.i32 %a
+    %bu = bitcast.i32 %b
+    %cu = bitcast.i32 %c
+    %sa32 = shr.i32 %au, 31
+    %sa = trunc.i8 %sa32
+    %sb32 = shr.i32 %bu, 31
+    %sb = trunc.i8 %sb32
+    %sc32 = shr.i32 %cu, 31
+    %sc = trunc.i8 %sc32
+    %sp = xor.i8 %sa, %sb
+    %ea_s = shr.i32 %au, 23
+    %ea_m = and.i32 %ea_s, 255
+    %ea0 = trunc.i16 %ea_m
+    %eb_s = shr.i32 %bu, 23
+    %eb_m = and.i32 %eb_s, 255
+    %eb0 = trunc.i16 %eb_m
+    %ec_s = shr.i32 %cu, 23
+    %ec_m = and.i32 %ec_s, 255
+    %ec0 = trunc.i16 %ec_m
+    %mmask = const.i32 0x7FFFFF
+    %ma0 = and.i32 %au, %mmask
+    %mb0 = and.i32 %bu, %mmask
+    %mc0 = and.i32 %cu, %mmask
+    store.i16 %ea0, %ea_p, align 2
+    store.i16 %eb0, %eb_p, align 2
+    store.i16 %ec0, %ec_p, align 2
+    store.i32 %ma0, %ma_p, align 2
+    store.i32 %mb0, %mb_p, align 2
+    store.i32 %mc0, %mc_p, align 2
+    %ea_inf = cmp_eq.i16 %ea0, 255
+    %eb_inf = cmp_eq.i16 %eb0, 255
+    %ec_inf = cmp_eq.i16 %ec0, 255
+    %ma_nz = cmp_ne.i32 %ma0, 0
+    %mb_nz = cmp_ne.i32 %mb0, 0
+    %mc_nz = cmp_ne.i32 %mc0, 0
+    %a_nan = and.i8 %ea_inf, %ma_nz
+    %b_nan = and.i8 %eb_inf, %mb_nz
+    %c_nan = and.i8 %ec_inf, %mc_nz
+    %ab_nan = or.i8 %a_nan, %b_nan
+    %any_nan = or.i8 %ab_nan, %c_nan
+    br %any_nan, ret_qnan, chk_inf0
+ret_qnan:
+    %qnan_b = const.i32 0x7FC00000
+    %qnan_f = bitcast.f32 %qnan_b
+    ret %qnan_f
+chk_inf0:
+    %ea_z = cmp_eq.i16 %ea0, 0
+    %eb_z = cmp_eq.i16 %eb0, 0
+    %ec_z = cmp_eq.i16 %ec0, 0
+    %ma_z = cmp_eq.i32 %ma0, 0
+    %mb_z = cmp_eq.i32 %mb0, 0
+    %mc_z = cmp_eq.i32 %mc0, 0
+    %a_zero = and.i8 %ea_z, %ma_z
+    %b_zero = and.i8 %eb_z, %mb_z
+    %c_zero = and.i8 %ec_z, %mc_z
+    %i0a = and.i8 %ea_inf, %b_zero
+    %i0b = and.i8 %eb_inf, %a_zero
+    %inf_x_0 = or.i8 %i0a, %i0b
+    br %inf_x_0, ret_qnan, chk_ab_inf
+chk_ab_inf:
+    %ab_inf = or.i8 %ea_inf, %eb_inf
+    br %ab_inf, handle_ab_inf, chk_c_inf
+handle_ab_inf:
+    %sdiff = cmp_ne.i8 %sp, %sc
+    %inf_cancel = and.i8 %ec_inf, %sdiff
+    br %inf_cancel, ret_qnan, ret_sp_inf
+ret_sp_inf:
+    %sp32 = zext.i32 %sp
+    %sp_s = shl.i32 %sp32, 31
+    %inf_b1 = const.i32 0x7F800000
+    %spi = or.i32 %sp_s, %inf_b1
+    %spif = bitcast.f32 %spi
+    ret %spif
+chk_c_inf:
+    br %ec_inf, ret_c, chk_ab_zero
+ret_c:
+    ret %c
+chk_ab_zero:
+    %ab_zero = or.i8 %a_zero, %b_zero
+    br %ab_zero, handle_ab_zero, do_norm_ab
+handle_ab_zero:
+    br %c_zero, ret_zero_sign, ret_c
+ret_zero_sign:
+    %sz = and.i8 %sp, %sc
+    %sz32 = zext.i32 %sz
+    %szs = shl.i32 %sz32, 31
+    %szf = bitcast.f32 %szs
+    ret %szf
+do_norm_ab:
+    call @_norm23(%ea_p, %ma_p)
+    call @_norm23(%eb_p, %mb_p)
+    %ea = load.i16 %ea_p, align 2
+    %eb = load.i16 %eb_p, align 2
+    %ma = load.i32 %ma_p, align 2
+    %mb = load.i32 %mb_p, align 2
+    %ma64 = zext.i64 %ma
+    %mb64 = zext.i64 %mb
+    %pm0 = call @_mul64(%ma64, %mb64)
+    %ep_a = sub.i16 %ea, 127
+    %ep_b = sub.i16 %eb, 127
+    %ep0 = add.i16 %ep_a, %ep_b
+    %b47 = const.i64 0x800000000000
+    %hi_bit = and.i64 %pm0, %b47
+    %has47 = cmp_ne.i64 %hi_bit, 0
+    %ep_h = add.i16 %ep0, 1
+    %pm_h = shl.i64 %pm0, 14
+    %pm_l = shl.i64 %pm0, 15
+    %ep = select.i16 %has47, %ep_h, %ep0
+    %pm = select.i64 %has47, %pm_h, %pm_l
+    store.i64 %pm, %pm_p, align 2
+    br %c_zero, have_r(%ep, %sp), align_c
+align_c:
+    call @_norm23(%ec_p, %mc_p)
+    %ec = load.i16 %ec_p, align 2
+    %mc = load.i32 %mc_p, align 2
+    %ec_unb = sub.i16 %ec, 127
+    %mc64 = zext.i64 %mc
+    %cm = shl.i64 %mc64, 38
+    store.i64 %cm, %cm_p, align 2
+    %ep_ge = cmp_ge_s.i16 %ep, %ec_unb
+    br %ep_ge, shift_c, shift_p
+shift_c:
+    %diff_c = sub.i16 %ep, %ec_unb
+    call @_shr64_sticky(%cm_p, %diff_c)
+    jmp aligned(%ep)
+shift_p:
+    %diff_p = sub.i16 %ec_unb, %ep
+    call @_shr64_sticky(%pm_p, %diff_p)
+    jmp aligned(%ec_unb)
+aligned (%er0: i16):
+    %pal = load.i64 %pm_p, align 2
+    %cal = load.i64 %cm_p, align 2
+    %same_s = cmp_eq.i8 %sp, %sc
+    br %same_s, do_add, cmp_eq_pc
+do_add:
+    %r_add = add.i64 %pal, %cal
+    store.i64 %r_add, %pm_p, align 2
+    jmp have_r(%er0, %sp)
+cmp_eq_pc:
+    %eq_pc = cmp_eq.i64 %pal, %cal
+    br %eq_pc, ret_pos_zero, cmp_gt_pc
+ret_pos_zero:
+    %pz = const.f32 0.0
+    ret %pz
+cmp_gt_pc:
+    %gt_pc = cmp_gt_u.i64 %pal, %cal
+    %d_pc = sub.i64 %pal, %cal
+    %d_cp = sub.i64 %cal, %pal
+    %r_sub = select.i64 %gt_pc, %d_pc, %d_cp
+    store.i64 %r_sub, %pm_p, align 2
+    %sr_sub = select.i8 %gt_pc, %sp, %sc
+    jmp have_r(%er0, %sr_sub)
+have_r (%er1: i16, %sr: i8):
+    %r1 = load.i64 %pm_p, align 2
+    %b62 = const.i64 0x4000000000000000
+    %t62 = and.i64 %r1, %b62
+    %has62 = cmp_ne.i64 %t62, 0
+    br %has62, renorm_ovf, norm_l(%er1)
+renorm_ovf:
+    call @_shr64_sticky(%pm_p, 1)
+    %er_ov = add.i16 %er1, 1
+    jmp chk_sub(%er_ov)
+norm_l (%er_l: i16):
+    %r_l = load.i64 %pm_p, align 2
+    %b61 = const.i64 0x2000000000000000
+    %t61 = and.i64 %r_l, %b61
+    %n_done = cmp_ne.i64 %t61, 0
+    br %n_done, chk_sub(%er_l), norm_step
+norm_step:
+    %r_ln = shl.i64 %r_l, 1
+    store.i64 %r_ln, %pm_p, align 2
+    %er_ln = sub.i16 %er_l, 1
+    jmp norm_l(%er_ln)
+chk_sub (%er_f: i16):
+    %ebias0 = add.i16 %er_f, 127
+    %is_sub = cmp_le_s.i16 %ebias0, 0
+    br %is_sub, sub_sh_chk, do_round(%ebias0)
+sub_sh_chk:
+    %sh_sub = sub.i16 1, %ebias0
+    call @_shr64_sticky(%pm_p, %sh_sub)
+    jmp do_round(0)
+do_round (%ebias: i16):
+    %rr = load.i64 %pm_p, align 2
+    %sig64 = shr.i64 %rr, 38
+    %sig0 = trunc.i32 %sig64
+    %rem_m = const.i64 0x3FFFFFFFFF
+    %rem = and.i64 %rr, %rem_m
+    %half = const.i64 0x2000000000
+    %gt_h = cmp_gt_u.i64 %rem, %half
+    %eq_h = cmp_eq.i64 %rem, %half
+    %s_lsb = and.i32 %sig0, 1
+    %s_odd = cmp_ne.i32 %s_lsb, 0
+    %tie = and.i8 %eq_h, %s_odd
+    %rup = or.i8 %gt_h, %tie
+    br %rup, inc_sig, pack(%ebias, %sig0)
+inc_sig:
+    %sig1 = add.i32 %sig0, 1
+    %ebi_z = cmp_eq.i16 %ebias, 0
+    br %ebi_z, inc_sub, inc_norm
+inc_sub:
+    %imp_s = const.i32 0x800000
+    %c_sub = cmp_eq.i32 %sig1, %imp_s
+    br %c_sub, pack(1, 0), pack(0, %sig1)
+inc_norm:
+    %b24 = const.i32 0x1000000
+    %c_norm = cmp_eq.i32 %sig1, %b24
+    br %c_norm, inc_carry, pack(%ebias, %sig1)
+inc_carry:
+    %sig2 = shr.i32 %sig1, 1
+    %eb1 = add.i16 %ebias, 1
+    jmp pack(%eb1, %sig2)
+pack (%ef: i16, %sigf: i32):
+    %sr32 = zext.i32 %sr
+    %sr_s = shl.i32 %sr32, 31
+    %ovf_e = cmp_ge_s.i16 %ef, 255
+    br %ovf_e, ret_ovf_inf, ret_norm
+ret_ovf_inf:
+    %inf_b2 = const.i32 0x7F800000
+    %ri = or.i32 %sr_s, %inf_b2
+    %rif = bitcast.f32 %ri
+    ret %rif
+ret_norm:
+    %ef32 = zext.i32 %ef
+    %ef_s = shl.i32 %ef32, 23
+    %mf = and.i32 %sigf, %mmask
+    %r_se = or.i32 %sr_s, %ef_s
+    %r_all = or.i32 %r_se, %mf
+    %res_f = bitcast.f32 %r_all
+    ret %res_f
 .endproc

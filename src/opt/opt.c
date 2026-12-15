@@ -1316,7 +1316,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
     /* Scan every defined function: track values derived from each candidate global's address. */
     for (uint32_t fi = 0u; fi < mod->funcs.len && ncand > 0u; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
-        if (!fn->is_defined || fn->values.len == 0u) continue;
+        if (!fn->is_defined) continue;
         uint32_t nvals = fn->values.len;
         /* Track per-value set of referenced candidate globals via a fixed-point pass:
          * val_gid[v] == PIR_INVALID_ID (none), < ng (single global), or UINT32_MAX-1 (multi -> check).
@@ -1366,7 +1366,7 @@ static void pir_opt_promote_readonly_internal_globals(PirModule *mod) {
                 }
             }
         }
-        if (nref == 0u) continue;
+        if (nref == 0u || nvals == 0u) continue;
 
         uint64_t *val_mask = (uint64_t *)calloc(nvals, sizeof(uint64_t));
         if (!val_mask) abort();

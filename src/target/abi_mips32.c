@@ -112,8 +112,9 @@ bool pir_abi_mips32_param(const PirModule *mod, const PirTargetSpec *target,
         }
         if (ty.u.scalar == PIR_SCALAR_F32 || ty.u.scalar == PIR_SCALAR_F64) {
             bool is_f64 = (ty.u.scalar == PIR_SCALAR_F64);
-            bool leading_fp = (st->fp_used == 0u && st->gp_used == 0u) ||
-                              (st->fp_used == 1u);
+            bool leading_fp = !st->is_va_anon &&
+                              ((st->fp_used == 0u && st->gp_used == 0u) ||
+                               (st->fp_used == 1u));
             if (is_f64) {
                 if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) st->gp_used++;
                 out->stack_align = 8u;

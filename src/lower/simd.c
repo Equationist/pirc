@@ -244,6 +244,25 @@ static void set_simd_sret_cabi(const PirTargetSpec *target, PirCallingConv cc,
     pir_abi_set_hidden_sret_cabi(target, vsz, val, cabi_ret);
 }
 
+static bool simd_ret_needs_cabi_sret(const PirTargetSpec *target, PirCallingConv cc,
+                                     PirType ret_ty) {
+    return cc == PIR_CC_C &&
+           ret_ty.kind == PIR_TYPE_VECTOR &&
+           pir_abi_ret_uses_hidden_sret(target, ret_ty);
+}
+
+static bool simd_call_is_c(const PirModule *mod, const PirInst *ins, uint32_t orig_funcs) {
+    if (ins->sig_id < mod->sigs.len) {
+        return mod->sigs.data[ins->sig_id].cc == PIR_CC_C;
+    }
+    if (ins->op == PIR_OP_CALL && ins->operand_count >= 1u &&
+        ins->operands[0].kind == PIR_OPER_SYM && ins->operands[0].u.sym.is_func &&
+        ins->operands[0].u.sym.id < orig_funcs) {
+        return mod->funcs.data[ins->operands[0].u.sym.id].cc == PIR_CC_C;
+    }
+    return false;
+}
+
 static PirValueId split_simd_signature(PirModule *mod, const PirTargetSpec *target,
                                        PirCallingConv cc, uint32_t *attrs_io,
                                        PirParamDecl **params_io, uint32_t *count_io,
@@ -253,7 +272,8 @@ static PirValueId split_simd_signature(PirModule *mod, const PirTargetSpec *targ
                                        uint16_t max_bits) {
     PirParamDecl *old_p = *params_io;
     uint32_t old_n      = *count_io;
-    bool ret_is_ov      = needs_split(*ret_ty_io, max_bits);
+    bool ret_is_ov      = needs_split(*ret_ty_io, max_bits) ||
+                          simd_ret_needs_cabi_sret(target, cc, *ret_ty_io);
     bool has_any        = ret_is_ov;
     for (uint32_t i = 0u; i < old_n && !has_any; ++i) {
         if (needs_split(old_p[i].type, max_bits)) { has_any = true; }
@@ -352,9 +372,11 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
     if (!fn->is_defined) return true;
     uint16_t max_bits = target->caps.max_simd_bits;
 
-    PirType orig_ret_ty = fn->ret_type;
-    bool ret_is_ov = needs_split(orig_ret_ty, max_bits);
-    bool has_oversized = ret_is_ov;
+    PirType orig_ret_ty    = fn->ret_type;
+    bool ret_is_split      = needs_split(orig_ret_ty, max_bits);
+    bool ret_is_cabi_sret  = !ret_is_split && simd_ret_needs_cabi_sret(target, fn->cc, orig_ret_ty);
+    bool ret_is_ov         = ret_is_split || ret_is_cabi_sret;
+    bool has_oversized     = ret_is_ov;
     for (uint32_t i = 0u; i < fn->param_count && !has_oversized; ++i) {
         if (needs_split(fn->params[i].type, max_bits)) has_oversized = true;
     }
@@ -364,6 +386,13 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
     for (uint32_t i = 0u; i < fn->insts.len && !has_oversized; ++i) {
         const PirInst *ins = &fn->insts.data[i];
         if (needs_split(ins->ty, max_bits)) {
+            has_oversized = true;
+            break;
+        }
+        if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT) &&
+            simd_ret_needs_cabi_sret(target,
+                                     simd_call_is_c(mod, ins, orig_funcs) ? PIR_CC_C : PIR_CC_INTERNAL,
+                                     ins->ty)) {
             has_oversized = true;
             break;
         }
@@ -434,7 +463,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
     }
 
     /* Expand function signature if any params or return are oversized vectors. */
-    bool ret_is_mret = ret_is_ov && simd_ret_uses_multiret(target, fn->cc, orig_ret_ty);
+    bool ret_is_mret = ret_is_split && simd_ret_uses_multiret(target, fn->cc, orig_ret_ty);
     PirValueId ret_out_val = split_simd_signature(mod, target, fn->cc, &fn->attrs,
                                                   &fn->params, &fn->param_count,
                                                   &fn->ret_type, &fn->ret_types, &fn->ret_count,
@@ -485,8 +514,14 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                 continue;
             }
 
-            /* Check if any operand or primary type needs splitting. */
-            bool op_split = needs_split(copy.ty, max_bits) || (copy.op == PIR_OP_RET && ret_is_ov);
+            /* Check if any operand or primary type needs splitting (or native C ABI sret). */
+            bool call_is_cabi_sret = (copy.op == PIR_OP_CALL || copy.op == PIR_OP_CALL_INDIRECT) &&
+                                     !needs_split(copy.ty, max_bits) &&
+                                     simd_ret_needs_cabi_sret(target,
+                                         simd_call_is_c(mod, &copy, orig_funcs) ? PIR_CC_C : PIR_CC_INTERNAL,
+                                         copy.ty);
+            bool op_split = needs_split(copy.ty, max_bits) || (copy.op == PIR_OP_RET && ret_is_ov) ||
+                            call_is_cabi_sret;
             for (uint32_t k = 0u; k < copy.operand_count && !op_split; ++k) {
                 PirOperand ao = copy.operands[k];
                 if ((ao.kind == PIR_OPER_VAL && ao.u.val < orig_vals && splits[ao.u.val].count > 0u) ||
@@ -844,6 +879,25 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                     if (!ok) break;
                 }
             } else if (copy.op == PIR_OP_RET && ret_is_ov) {
+                if (ret_is_cabi_sret) {
+                    if (copy.operand_count < 1u) {
+                        pir_diag_error(diag, ln, 0u, "missing vector operand in C ABI sret return");
+                        ok = false; break;
+                    }
+                    uint32_t vbytes = (uint32_t)(pir_vec_bits(orig_ret_ty.u.vec) / 8u);
+                    PirInst st = pir_make_inst(PIR_OP_STORE, orig_ret_ty, ln, lc);
+                    st.align = vbytes > 0u ? vbytes : 1u;
+                    st.operand_count = 2u; st.operands = pir_alloc_ops(mod, 2u);
+                    st.operands[0] = copy.operands[0];
+                    st.operands[1] = pir_op_val(ret_out_val, tptr);
+                    pir_fn_append_inst(fn, &new_insts, st);
+                    PirInst *slot = &fn->insts.data[iid];
+                    slot->ty            = tvoid;
+                    slot->operand_count = 0u;
+                    slot->operands      = NULL;
+                    PIR_VEC_PUSH(&new_insts, iid);
+                    continue;
+                }
                 SimdPieces sps;
                 if (copy.operand_count < 1u ||
                     !simd_operand_to_pieces(copy.operands[0], orig_ret_ty, splits, orig_vals, max_bits, &sps)) {
@@ -902,7 +956,7 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                 }
                 bool call_ret_mret = call_ret_ov &&
                                      simd_ret_uses_multiret(target, call_is_c ? PIR_CC_C : PIR_CC_INTERNAL, copy.ty);
-                bool call_ret_sret = call_ret_ov && !call_ret_mret;
+                bool call_ret_sret = (call_ret_ov && !call_ret_mret) || call_is_cabi_sret;
                 PirValueId ret_tmp = PIR_INVALID_ID;
                 if (call_ret_sret) {
                     uint64_t tbytes = pir_vec_bits(copy.ty.u.vec) / 8u;
@@ -992,6 +1046,14 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
                             ld.results[0]  = rsp->ids[p];
                             pir_fn_append_inst(fn, &new_insts, ld);
                         }
+                    } else if (call_is_cabi_sret && r0 != PIR_INVALID_ID) {
+                        uint32_t vbytes = (uint32_t)(pir_vec_bits(copy.ty.u.vec) / 8u);
+                        PirInst ld = pir_make_inst(PIR_OP_LOAD, copy.ty, ln, lc);
+                        ld.align = vbytes > 0u ? vbytes : 1u;
+                        ld.operand_count = 1u; ld.operands = pir_alloc_ops(mod, 1u);
+                        ld.operands[0] = pir_op_val(ret_tmp, tptr);
+                        ld.results[0]  = r0;
+                        pir_fn_append_inst(fn, &new_insts, ld);
                     }
                 }
             } else {
@@ -1046,7 +1108,8 @@ static bool legalize_simd_func(PirModule *mod, const PirTargetSpec *target, PirF
 }
 
 bool pir_legalize_simd(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
-    if (target->caps.max_simd_bits >= 512u) {
+    bool need_cabi_vec_sret = (target->arch == PIR_ARCH_RV64);
+    if (target->caps.max_simd_bits >= 512u && !need_cabi_vec_sret) {
         return true;
     }
     uint16_t max_bits   = target->caps.max_simd_bits;

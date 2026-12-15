@@ -430,6 +430,7 @@ pub const PirModule = struct {
             .int => ty.intInfo(self.zcu).bits,
             .@"enum" => ty.backingIntType(self.zcu).intInfo(self.zcu).bits,
             .error_set => self.zcu.errorSetBits(),
+            .vector => self.intBitWidth(ty.childType(self.zcu)),
             else => 0,
         };
     }

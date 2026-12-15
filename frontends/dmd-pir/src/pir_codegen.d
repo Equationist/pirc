@@ -3055,7 +3055,7 @@ struct PirCodegen
             Type vt = taa ? taa.next : Type.tint32;
             long ksz = typeSize(kt);
             long vsz = typeSize(vt);
-            int kkind = isSliceType(kt) ? 1 : 0;
+            int kkind = aaKeyKind(kt);
             ensureRt("_d_aa_new", ".proc extern @_d_aa_new (%ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
             ensureRt("_d_aa_get", ".proc extern @_d_aa_get (%aa: ptr, %k: ptr, %ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
             int[3] nargs;
@@ -4024,7 +4024,7 @@ struct PirCodegen
             auto taa = baseTypeOf(rme.e1.type).isTypeAArray();
             Type kt = taa ? taa.index : Type.tint32;
             long ksz = typeSize(kt);
-            int kkind = isSliceType(kt) ? 1 : 0;
+            int kkind = aaKeyKind(kt);
             ensureRt("_d_aa_del", ".proc extern @_d_aa_del (%aa: ptr, %k: ptr, %ks: i64, %kk: i32 signext) : i32, cc \"c\", signext");
             PirVal av = emitExpr(rme.e1);
             PirVal kv = emitExpr(rme.e2);
@@ -4087,6 +4087,7 @@ struct PirCodegen
         if (op == EXP.equal || op == EXP.notEqual || op == EXP.identity || op == EXP.notIdentity)
         {
             bool isNeg = (op == EXP.notEqual || op == EXP.notIdentity);
+            bool isIdent = (op == EXP.identity || op == EXP.notIdentity);
             PirVal v1 = emitExpr(be.e1);
             PirVal v2 = emitExpr(be.e2);
             Type lt = be.e1.type;
@@ -4188,12 +4189,31 @@ struct PirCodegen
                 return res;
             }
 
-            // Float equality
+            // Float equality & identity
             if (isFloatType(lt) || isFloatType(rt))
             {
                 Type ct = (isFloat32Type(lt) && isFloat32Type(rt)) ? Type.tfloat32 : Type.tfloat64;
                 int r1 = emitCoerce(v1, ct);
                 int r2 = emitCoerce(v2, ct);
+                if (isIdent)
+                {
+                    const(char)* ity = isFloat32Type(ct) ? "i32" : "i64";
+                    int b1 = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(b1);
+                    f.bodyBuf.putStr(" = bitcast."); f.bodyBuf.putStr(ity);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(r1); f.bodyBuf.putNl();
+                    int b2 = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(b2);
+                    f.bodyBuf.putStr(" = bitcast."); f.bodyBuf.putStr(ity);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(r2); f.bodyBuf.putNl();
+                    int r = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                    f.bodyBuf.putStr(isNeg ? " = cmp_ne." : " = cmp_eq.");
+                    f.bodyBuf.putStr(ity);
+                    f.bodyBuf.putChar(' '); f.bodyBuf.putReg(b1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(b2); f.bodyBuf.putNl();
+                    res.reg = r;
+                    return res;
+                }
                 int r = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
                 f.bodyBuf.putStr(isNeg ? " = fcmp_une." : " = fcmp_oeq.");
@@ -4749,6 +4769,33 @@ struct PirCodegen
             if (strcmp(fn, "va_arg") == 0 && ce.arguments && ce.arguments.length >= 1)
             {
                 int ap = emitLValue((*ce.arguments)[0]);
+                if (ce.arguments.length >= 2 && baseTypeOf(ce.type).ty == TY.Tvoid)
+                {
+                    Expression outArg = (*ce.arguments)[1];
+                    Type vt = outArg.type;
+                    int dst = emitLValue(outArg);
+                    if (isAggValueType(vt))
+                    {
+                        const(char)* cty = ensureCAggPirType(vt);
+                        f.bodyBuf.putStr("    va_arg_buf "); f.bodyBuf.putStr(cty);
+                        f.bodyBuf.putStr(", "); f.bodyBuf.putReg(dst);
+                        f.bodyBuf.putStr(", "); f.bodyBuf.putReg(ap); f.bodyBuf.putNl();
+                    }
+                    else
+                    {
+                        const(char)* st = pirScalarType(vt);
+                        int r = f.freshReg();
+                        f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                        f.bodyBuf.putStr(" = va_arg."); f.bodyBuf.putStr(st);
+                        f.bodyBuf.putChar(' '); f.bodyBuf.putReg(ap); f.bodyBuf.putNl();
+                        PirVal pv;
+                        pv.reg = r;
+                        pv.type = vt;
+                        pv.isAddr = false;
+                        emitStoreToAddr(dst, pv, vt);
+                    }
+                    return res;
+                }
                 if (isAggValueType(ce.type))
                 {
                     int slot = emitAllocaBytes(typeSize(ce.type), typeAlign(ce.type));
@@ -5227,7 +5274,7 @@ struct PirCodegen
             long vsz = (taa && taa.next) ? typeSize(taa.next) : 8;
             if (ksz < 1) ksz = 1;
             if (vsz < 1) vsz = 1;
-            int kk = (taa && taa.index && isSliceType(taa.index)) ? 1 : 0;
+            int kk = (taa && taa.index) ? aaKeyKind(taa.index) : 0;
             ensureRt("_d_aa_new", ".proc extern @_d_aa_new (%ks: i64, %vs: i64, %kk: i32 signext) : ptr, cc \"c\"");
             int[3] aargs;
             aargs[0] = emitConstInt("i64", ksz);

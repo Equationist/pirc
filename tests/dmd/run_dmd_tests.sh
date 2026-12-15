@@ -297,6 +297,15 @@ cross=70
 EOF
 )" "$ROOT/tests/dmd/17_cross_target.d"
 
+run_positive "19_aa_slice_float_is_vaarg" "$(cat <<'EOF'
+intSliceAA=1 100 200 0 1
+wideStrAA=11 22 33 44
+sarrAA=56 57
+floatIs=5 10 5
+va2=71
+EOF
+)" "$ROOT/tests/dmd/19_aa_slice_float_is_vaarg.d"
+
 run_negative_asm
 
 echo "[test-dmd] Summary: $PASS passed, $FAIL failed"

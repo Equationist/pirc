@@ -53,6 +53,9 @@ void     pir_buf_patch_u64(uint8_t *dst, uint64_t v, bool be);
 
 uint64_t pir_align_up_u64(uint64_t v, uint64_t align);
 uint32_t pir_log2_align_u32(uint32_t align);
+bool     pir_range_ok(size_t total, uint64_t off, uint64_t sz);
+bool     pir_mul_u64_ok(uint64_t a, uint64_t b, uint64_t *out);
+char    *pir_strtab_dup(const uint8_t *tab, size_t tab_len, size_t off);
 uint32_t pir_fnv1a32_str(const char *s);
 uint64_t pir_fnv1a64_bytes(uint64_t h, const void *data, size_t n);
 

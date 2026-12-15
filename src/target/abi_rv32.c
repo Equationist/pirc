@@ -99,7 +99,7 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->type.kind == PIR_TYPE_SCALAR) {
         switch (pd->type.u.scalar) {
             case PIR_SCALAR_F32:
-                if (st->fp_used < 8u) {
+                if (!st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {
@@ -108,14 +108,24 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
                 }
                 break;
             case PIR_SCALAR_F64:
-                if (st->fp_used < 8u) {
+                if (!st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {
-                    out->gp_used = 2u;
-                    if (st->gp_used >= 8u) out->stack_align = 8u;
-                    st->gp_used += 2u;
-                    if (st->gp_used > 8u) st->gp_used = 8u;
+                    if (st->is_va_anon) {
+                        if (st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+                            st->gp_used++;
+                        }
+                        out->stack_align = 8u;
+                        uint32_t avail = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
+                        out->gp_used = (avail >= 2u) ? 2u : avail;
+                        st->gp_used += out->gp_used;
+                    } else {
+                        out->gp_used = 2u;
+                        if (st->gp_used >= 8u) out->stack_align = 8u;
+                        st->gp_used += 2u;
+                        if (st->gp_used > 8u) st->gp_used = 8u;
+                    }
                 }
                 break;
             case PIR_SCALAR_I64:

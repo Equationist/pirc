@@ -120,6 +120,15 @@ bool isSliceType(Type t)
     return bt !is null && bt.ty == TY.Tarray;
 }
 
+int aaKeyKind(Type kt)
+{
+    if (kt is null || !isSliceType(kt))
+        return 0;
+    long esz = typeSize(elemTypeOf(kt));
+    if (esz < 1) esz = 1;
+    return cast(int)esz;
+}
+
 bool isStaticArrayType(Type t)
 {
     Type bt = baseTypeOf(t);

@@ -128,10 +128,13 @@ SymEntry *sema_define(SemaCtx *sc, const char *name, SymKind kind, Type *ty) {
     const char *cn = sema_canon(sc, name);
     for (uint32_t i = 0; i < s->nentries; i++) {
         if (s->entries[i].name == cn) {
-            s->entries[i].kind = kind;
-            s->entries[i].ty = ty;
-            s->entries[i].orig_name = name;
-            return &s->entries[i];
+            SymEntry *e = &s->entries[i];
+            memset(e, 0, sizeof(*e));
+            e->name = cn;
+            e->orig_name = name;
+            e->kind = kind;
+            e->ty = ty;
+            return e;
         }
     }
     if (s->nentries >= s->cap) {
@@ -704,10 +707,61 @@ static Type *sema_const_expr_type(SemaCtx *sc, const Node *n) {
     }
 }
 
+static bool sema_type_is_int_like(const Type *ty) {
+    return ty && (ty->kind == TY_INT || ty->kind == TY_IPTR || ty->kind == TY_ENUM || ty->kind == TY_BOOL);
+}
+
+static bool sema_int_width_foldable(const Type *ty, uint32_t ptr_bytes) {
+    if (!ty || ty->kind == TY_BOOL) return true;
+    if (ty->kind == TY_INT || ty->kind == TY_IPTR || ty->kind == TY_ENUM) {
+        uint32_t bits = sema_int_type_bits(ty, ptr_bytes);
+        return bits > 0 && bits <= 64;
+    }
+    return true;
+}
+
+static bool sema_int_binop_overflows(const char *op, uint32_t bits, bool is_s,
+                                     int64_t l, int64_t r, uint64_t ul, uint64_t ur) {
+    uint64_t mask = (bits == 64) ? UINT64_MAX : ((1ULL << bits) - 1ULL);
+    int64_t min_v = (bits == 64) ? INT64_MIN : -(1LL << (bits - 1u));
+    int64_t max_v = (bits == 64) ? INT64_MAX : ((1LL << (bits - 1u)) - 1LL);
+
+    if (strcmp(op, "Add") == 0 || strcmp(op, "AddTrap") == 0) {
+        if (is_s) {
+            if (r > 0 && l > max_v - r) return true;
+            if (r < 0 && l < min_v - r) return true;
+            return false;
+        }
+        return (ul > mask - ur);
+    }
+    if (strcmp(op, "Sub") == 0 || strcmp(op, "SubTrap") == 0) {
+        if (is_s) {
+            if (r < 0 && l > max_v + r) return true;
+            if (r > 0 && l < min_v + r) return true;
+            return false;
+        }
+        return (ul < ur);
+    }
+    if (strcmp(op, "Mul") == 0 || strcmp(op, "MulTrap") == 0) {
+        if (is_s) {
+            if (l == 0 || r == 0) return false;
+            bool neg = (l < 0) != (r < 0);
+            uint64_t al = (l < 0) ? (0ULL - (uint64_t)l) : (uint64_t)l;
+            uint64_t ar = (r < 0) ? (0ULL - (uint64_t)r) : (uint64_t)r;
+            uint64_t limit = neg ? (0ULL - (uint64_t)min_v) : (uint64_t)max_v;
+            return (al > limit / ar);
+        }
+        if (ul == 0 || ur == 0) return false;
+        return (ul > mask / ur);
+    }
+    return false;
+}
+
 static int64_t sema_float_to_int_sat(double fv, const Type *dst, uint32_t ptr_bytes) {
-    if (isnan(fv)) return 0;
     if (dst && dst->kind == TY_BOOL) return (fv != 0.0) ? 1 : 0;
+    if (isnan(fv)) return 0;
     uint32_t bits = sema_int_type_bits(dst, ptr_bytes);
+    if (bits == 0 || bits > 64) return 0;
     bool is_s = sema_int_type_signed(dst);
     if (is_s) {
         if (bits == 64) {
@@ -773,9 +827,16 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
     case NODE_IDENT:
         if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
             SymEntry *e = sema_lookup(sc, n->kids[0]->tag);
-            if (e && (e->kind == SYM_CONST || e->kind == SYM_ENUM_VAL) && e->has_const_val) {
-                *out = e->const_ival;
-                return true;
+            if (e && e->has_const_val) {
+                if (e->kind == SYM_ENUM_VAL) {
+                    *out = e->const_ival;
+                    return true;
+                }
+                if (e->kind == SYM_CONST && sema_type_is_int_like(e->ty) &&
+                    sema_int_width_foldable(e->ty, sc->ptr_bytes)) {
+                    *out = e->const_ival;
+                    return true;
+                }
             }
         }
         return false;
@@ -813,6 +874,8 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
         if (n->nkids < 2) return false;
         Type *dst = sema_resolve_type_node(sc, n->kids[0]);
         Type *src_ty = sema_const_expr_type(sc, n->kids[1]);
+        if (!dst || !sema_int_width_foldable(dst, sc->ptr_bytes)) return false;
+        if (src_ty && !sema_int_width_foldable(src_ty, sc->ptr_bytes)) return false;
         if (src_ty && src_ty->kind == TY_FLOAT) {
             double fv = 0.0;
             if (!sema_eval_const_float(sc, n->kids[1], &fv)) return false;
@@ -833,6 +896,7 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
         if (n->nkids < 2 || !n->kids[0] || !n->kids[0]->tag) return false;
         const char *op = n->kids[0]->tag;
         Type *rt = sema_const_expr_type(sc, n->kids[1]);
+        if (rt && !sema_int_width_foldable(rt, sc->ptr_bytes)) return false;
         if (strcmp(op, "LogNot") == 0) {
             if (sc->spec->policy.logical_ops == LOG_TRUTHY || (rt && rt->kind == TY_BOOL)) {
                 bool cv = false;
@@ -848,7 +912,14 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
         int64_t v = 0;
         if (!sema_eval_const_int(sc, n->kids[1], &v)) return false;
         if (strcmp(op, "Neg") == 0) {
-            *out = sema_trunc_int_to_type((int64_t)(0ULL - (uint64_t)v), rt, sc->ptr_bytes);
+            uint32_t bits = sema_int_type_bits(rt, sc->ptr_bytes);
+            if (bits == 0 || bits > 64) return false;
+            int64_t tv = sema_trunc_int_to_type(v, rt, sc->ptr_bytes);
+            if (sema_int_type_signed(rt) && sc->spec->policy.int_overflow == OVF_TRAP) {
+                int64_t min_v = (bits == 64) ? INT64_MIN : -(1LL << (bits - 1u));
+                if (tv == min_v) return false;
+            }
+            *out = sema_trunc_int_to_type((int64_t)(0ULL - (uint64_t)tv), rt, sc->ptr_bytes);
             return true;
         }
         if (strcmp(op, "Pos") == 0) {
@@ -906,11 +977,18 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
             return false;
         }
 
+        if (!sema_int_width_foldable(lt, sc->ptr_bytes) ||
+            !sema_int_width_foldable(rt, sc->ptr_bytes) ||
+            !sema_int_width_foldable(ct, sc->ptr_bytes)) {
+            return false;
+        }
+
         int64_t l_raw = 0, r_raw = 0;
         if (!sema_eval_const_int(sc, n->kids[1], &l_raw) ||
             !sema_eval_const_int(sc, n->kids[2], &r_raw)) return false;
 
         uint32_t bits = sema_int_type_bits(ct, sc->ptr_bytes);
+        if (bits == 0 || bits > 64) return false;
         bool is_s = sema_int_type_signed(ct);
         int64_t l = sema_trunc_int_to_type(l_raw, ct, sc->ptr_bytes);
         int64_t r = sema_trunc_int_to_type(r_raw, ct, sc->ptr_bytes);
@@ -918,22 +996,37 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
         uint64_t ur = sema_mask_u64(r, bits);
 
         if (strcmp(op, "Add") == 0 || strcmp(op, "AddWrap") == 0 || strcmp(op, "AddTrap") == 0) {
+            bool trap = (strcmp(op, "AddTrap") == 0) ||
+                        (strcmp(op, "Add") == 0 && sc->spec->policy.int_overflow == OVF_TRAP);
+            if (trap && sema_int_binop_overflows(op, bits, is_s, l, r, ul, ur)) return false;
             *out = sema_trunc_int_to_type((int64_t)(ul + ur), ct, sc->ptr_bytes);
             return true;
         }
         if (strcmp(op, "Sub") == 0 || strcmp(op, "SubWrap") == 0 || strcmp(op, "SubTrap") == 0) {
+            bool trap = (strcmp(op, "SubTrap") == 0) ||
+                        (strcmp(op, "Sub") == 0 && sc->spec->policy.int_overflow == OVF_TRAP);
+            if (trap && sema_int_binop_overflows(op, bits, is_s, l, r, ul, ur)) return false;
             *out = sema_trunc_int_to_type((int64_t)(ul - ur), ct, sc->ptr_bytes);
             return true;
         }
         if (strcmp(op, "Mul") == 0 || strcmp(op, "MulWrap") == 0 || strcmp(op, "MulTrap") == 0) {
+            bool trap = (strcmp(op, "MulTrap") == 0) ||
+                        (strcmp(op, "Mul") == 0 && sc->spec->policy.int_overflow == OVF_TRAP);
+            if (trap && sema_int_binop_overflows(op, bits, is_s, l, r, ul, ur)) return false;
             *out = sema_trunc_int_to_type((int64_t)(ul * ur), ct, sc->ptr_bytes);
             return true;
         }
         if (strcmp(op, "Div") == 0) {
             if (ur == 0) return false;
             if (is_s) {
-                int64_t min_v = (bits >= 64) ? INT64_MIN : -(1LL << (bits - 1u));
-                if (l == min_v && r == -1) return false;
+                int64_t min_v = (bits == 64) ? INT64_MIN : -(1LL << (bits - 1u));
+                if (l == min_v && r == -1) {
+                    if (sc->spec->policy.int_div == OVF_WRAP) {
+                        *out = min_v;
+                        return true;
+                    }
+                    return false;
+                }
                 *out = sema_trunc_int_to_type(l / r, ct, sc->ptr_bytes);
             } else {
                 *out = sema_trunc_int_to_type((int64_t)(ul / ur), ct, sc->ptr_bytes);
@@ -943,8 +1036,14 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
         if (strcmp(op, "Rem") == 0) {
             if (ur == 0) return false;
             if (is_s) {
-                int64_t min_v = (bits >= 64) ? INT64_MIN : -(1LL << (bits - 1u));
-                if (l == min_v && r == -1) return false;
+                int64_t min_v = (bits == 64) ? INT64_MIN : -(1LL << (bits - 1u));
+                if (l == min_v && r == -1) {
+                    if (sc->spec->policy.int_div == OVF_WRAP) {
+                        *out = 0;
+                        return true;
+                    }
+                    return false;
+                }
                 *out = sema_trunc_int_to_type(l % r, ct, sc->ptr_bytes);
             } else {
                 *out = sema_trunc_int_to_type((int64_t)(ul % ur), ct, sc->ptr_bytes);
@@ -1079,37 +1178,46 @@ bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out) {
     }
 }
 
-static double sema_int_to_double(int64_t iv, const Type *ty) {
-    if (ty && !sema_int_type_signed(ty)) {
-        return (double)(uint64_t)iv;
+static double sema_int_to_float_val(int64_t iv, const Type *ty, uint32_t target_bits) {
+    bool is_u = (ty && !sema_int_type_signed(ty));
+    if (target_bits == 32) {
+        float fv = is_u ? (float)(uint64_t)iv : (float)iv;
+        return (double)fv;
     }
-    return (double)iv;
+    return is_u ? (double)(uint64_t)iv : (double)iv;
 }
 
-bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
+bool sema_eval_const_float_as(SemaCtx *sc, const Node *n, uint32_t target_bits, double *out) {
     if (!n || n->kind == NODE_NONE) { *out = 0.0; return true; }
     switch ((int)n->kind) {
     case NODE_LIT_FLOAT:
-        if (n->nkids > 0 && n->kids[0]) { *out = n->kids[0]->fval; return true; }
+        if (n->nkids > 0 && n->kids[0]) {
+            double v = n->kids[0]->fval;
+            *out = (target_bits == 32) ? (double)(float)v : v;
+            return true;
+        }
         return false;
-    case NODE_FLOAT:
-        *out = n->fval;
+    case NODE_FLOAT: {
+        double v = n->fval;
+        *out = (target_bits == 32) ? (double)(float)v : v;
         return true;
+    }
     case NODE_IDENT:
         if (n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
             SymEntry *se = sema_lookup(sc, n->kids[0]->tag);
             if (se && se->kind == SYM_CONST && se->has_const_val && se->ty) {
                 if (se->ty->kind == TY_FLOAT) {
-                    *out = se->const_fval;
+                    double v = se->const_fval;
+                    *out = (target_bits == 32) ? (double)(float)v : v;
                     return true;
                 }
-                if (se->ty->kind == TY_INT || se->ty->kind == TY_IPTR || se->ty->kind == TY_ENUM || se->ty->kind == TY_BOOL) {
-                    *out = sema_int_to_double(se->const_ival, se->ty);
+                if (sema_type_is_int_like(se->ty) && sema_int_width_foldable(se->ty, sc->ptr_bytes)) {
+                    *out = sema_int_to_float_val(se->const_ival, se->ty, target_bits);
                     return true;
                 }
             }
             if (se && se->kind == SYM_ENUM_VAL && se->has_const_val) {
-                *out = (double)se->const_ival;
+                *out = sema_int_to_float_val(se->const_ival, se->ty, target_bits);
                 return true;
             }
         }
@@ -1121,16 +1229,19 @@ bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
         double v = 0.0;
         if (src_ty && src_ty->kind == TY_FLOAT) {
             if (!sema_eval_const_float(sc, n->kids[1], &v)) return false;
+            if (dst && dst->kind == TY_FLOAT && dst->bits == 32) v = (double)(float)v;
         } else {
             int64_t iv = 0;
             if (!sema_eval_const_int(sc, n->kids[1], &iv)) return false;
-            v = sema_int_to_double(iv, src_ty);
+            uint32_t conv_bits = (dst && dst->kind == TY_FLOAT) ? dst->bits : 64;
+            v = sema_int_to_float_val(iv, src_ty, conv_bits);
         }
-        if (dst && dst->kind == TY_FLOAT) {
-            if (dst->bits == 32) v = (double)(float)v;
-        } else if (dst && (dst->kind == TY_INT || dst->kind == TY_IPTR || dst->kind == TY_BOOL || dst->kind == TY_ENUM)) {
+        if (dst && sema_type_is_int_like(dst)) {
+            if (!sema_int_width_foldable(dst, sc->ptr_bytes)) return false;
             int64_t iv = sema_float_to_int_sat(v, dst, sc->ptr_bytes);
-            v = sema_int_to_double(iv, dst);
+            v = sema_int_to_float_val(iv, dst, target_bits);
+        } else if (target_bits == 32) {
+            v = (double)(float)v;
         }
         *out = v;
         return true;
@@ -1138,7 +1249,7 @@ bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
     case NODE_TERNARY: {
         bool c = false;
         if (n->nkids < 3 || !sema_eval_const_cond(sc, n->kids[0], &c)) return false;
-        return sema_eval_const_float(sc, c ? n->kids[1] : n->kids[2], out);
+        return sema_eval_const_float_as(sc, c ? n->kids[1] : n->kids[2], target_bits, out);
     }
     case NODE_UNOP: {
         if (n->nkids < 2 || !n->kids[0] || !n->kids[0]->tag) return false;
@@ -1147,19 +1258,20 @@ bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
         if (rt && rt->kind == TY_FLOAT) {
             double sub = 0.0;
             if (!sema_eval_const_float(sc, n->kids[1], &sub)) return false;
+            double v = 0.0;
             if (strcmp(op, "Neg") == 0) {
-                *out = (rt->bits == 32) ? (double)(-(float)sub) : -sub;
-                return true;
+                v = (rt->bits == 32) ? (double)(-(float)sub) : -sub;
+            } else if (strcmp(op, "Pos") == 0) {
+                v = (rt->bits == 32) ? (double)(float)sub : sub;
+            } else {
+                return false;
             }
-            if (strcmp(op, "Pos") == 0) {
-                *out = (rt->bits == 32) ? (double)(float)sub : sub;
-                return true;
-            }
-            return false;
+            *out = (target_bits == 32) ? (double)(float)v : v;
+            return true;
         }
         int64_t iv = 0;
         if (sema_eval_const_int(sc, n, &iv)) {
-            *out = sema_int_to_double(iv, sema_const_expr_type(sc, n));
+            *out = sema_int_to_float_val(iv, sema_const_expr_type(sc, n), target_bits);
             return true;
         }
         return false;
@@ -1173,52 +1285,47 @@ bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
         if (!ct || ct->kind != TY_FLOAT) {
             int64_t iv = 0;
             if (!sema_eval_const_int(sc, n, &iv)) return false;
-            *out = sema_int_to_double(iv, sema_const_expr_type(sc, n));
+            *out = sema_int_to_float_val(iv, sema_const_expr_type(sc, n), target_bits);
             return true;
         }
-        double lf = 0.0, rf = 0.0;
-        if (!sema_eval_const_float(sc, n->kids[1], &lf) ||
-            !sema_eval_const_float(sc, n->kids[2], &rf)) return false;
         bool is_f32 = (ct->bits == 32);
+        double lf = 0.0, rf = 0.0;
+        if (!sema_eval_const_float_as(sc, n->kids[1], ct->bits, &lf) ||
+            !sema_eval_const_float_as(sc, n->kids[2], ct->bits, &rf)) return false;
+        double v = 0.0;
         if (strcmp(op, "Add") == 0) {
-            *out = is_f32 ? (double)((float)lf + (float)rf) : (lf + rf);
-            return true;
+            v = is_f32 ? (double)((float)lf + (float)rf) : (lf + rf);
+        } else if (strcmp(op, "Sub") == 0) {
+            v = is_f32 ? (double)((float)lf - (float)rf) : (lf - rf);
+        } else if (strcmp(op, "Mul") == 0) {
+            v = is_f32 ? (double)((float)lf * (float)rf) : (lf * rf);
+        } else if (strcmp(op, "Div") == 0 || strcmp(op, "FDiv") == 0) {
+            v = is_f32 ? (double)((float)lf / (float)rf) : (lf / rf);
+        } else if (strcmp(op, "Rem") == 0) {
+            v = is_f32 ? (double)(float)fmod((double)(float)lf, (double)(float)rf) : fmod(lf, rf);
+        } else if (strcmp(op, "Min") == 0) {
+            v = is_f32 ? (double)fminf((float)lf, (float)rf) : fmin(lf, rf);
+        } else if (strcmp(op, "Max") == 0) {
+            v = is_f32 ? (double)fmaxf((float)lf, (float)rf) : fmax(lf, rf);
+        } else {
+            return false;
         }
-        if (strcmp(op, "Sub") == 0) {
-            *out = is_f32 ? (double)((float)lf - (float)rf) : (lf - rf);
-            return true;
-        }
-        if (strcmp(op, "Mul") == 0) {
-            *out = is_f32 ? (double)((float)lf * (float)rf) : (lf * rf);
-            return true;
-        }
-        if (strcmp(op, "Div") == 0 || strcmp(op, "FDiv") == 0) {
-            *out = is_f32 ? (double)((float)lf / (float)rf) : (lf / rf);
-            return true;
-        }
-        if (strcmp(op, "Rem") == 0) {
-            *out = is_f32 ? (double)(float)fmod((double)(float)lf, (double)(float)rf) : fmod(lf, rf);
-            return true;
-        }
-        if (strcmp(op, "Min") == 0) {
-            *out = is_f32 ? (double)fminf((float)lf, (float)rf) : fmin(lf, rf);
-            return true;
-        }
-        if (strcmp(op, "Max") == 0) {
-            *out = is_f32 ? (double)fmaxf((float)lf, (float)rf) : fmax(lf, rf);
-            return true;
-        }
-        return false;
+        *out = (target_bits == 32) ? (double)(float)v : v;
+        return true;
     }
     default: {
         int64_t iv = 0;
         if (sema_eval_const_int(sc, n, &iv)) {
-            *out = sema_int_to_double(iv, sema_const_expr_type(sc, n));
+            *out = sema_int_to_float_val(iv, sema_const_expr_type(sc, n), target_bits);
             return true;
         }
         return false;
     }
     }
+}
+
+bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out) {
+    return sema_eval_const_float_as(sc, n, 64, out);
 }
 
 Type *sema_common_arith_type(SemaCtx *sc, Type *a, Type *b) {
@@ -1495,6 +1602,10 @@ Type *sema_infer_expr(SemaCtx *sc, Node *expr) {
         if (expr->nkids > 0) (void)sema_infer_expr(sc, expr->kids[0]);
         Type *tt = (expr->nkids > 1) ? sema_infer_expr(sc, expr->kids[1]) : sc->ty_void;
         Type *et = (expr->nkids > 2) ? sema_infer_expr(sc, expr->kids[2]) : sc->ty_void;
+        if (sc->spec->policy.array_decay) {
+            if (tt && tt->kind == TY_ARRAY) tt = sema_make_ptr(sc, tt->elem);
+            if (et && et->kind == TY_ARRAY) et = sema_make_ptr(sc, et->elem);
+        }
         if (tt == et) res = tt;
         else if (tt->kind == TY_PTR && et->kind == TY_PTR) {
             res = (tt->elem && tt->elem->kind != TY_VOID) ? tt : et;
@@ -1816,8 +1927,7 @@ static bool sema_eval_const_decl(SemaCtx *sc, Node *d, bool update_type, bool al
     if (!ce->has_const_val || allow_reeval) {
         if (ct && ct->kind == TY_FLOAT) {
             double fv = 0.0;
-            if (sema_eval_const_float(sc, d->kids[2], &fv)) {
-                if (ct->bits == 32) fv = (double)(float)fv;
+            if (sema_eval_const_float_as(sc, d->kids[2], ct->bits, &fv)) {
                 if (!ce->has_const_val || ce->const_fval != fv) {
                     changed = true;
                 }
@@ -2204,6 +2314,7 @@ bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err) {
 }
 
 bool sema_check_module(SemaCtx *sc, Node *mod, FILE *err) {
-    /* Re-collect declarations in case typed rewrites added or transformed anything */
+    /* Re-initialize cleanly before re-collecting declarations so removed/rewritten decls leave no stale entries */
+    sema_init(sc, sc->spec, sc->ptr_bytes);
     return sema_collect_decls(sc, mod, err);
 }

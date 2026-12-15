@@ -1075,7 +1075,9 @@ static void isel_inst(Sparc64ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_ALLOCA_DYN: {
             c->mf->has_alloca_dyn = true;
             MVReg dst = c->val_vreg[inst->results[0]];
-            MVReg sz  = mat_op(c, &inst->operands[0], loc);
+            uint8_t szw = sp64_val_width(inst->operands[0].type);
+            MVReg sz  = (szw < 8u) ? mat_ext(c, &inst->operands[0], szw, false, loc)
+                                   : mat_op(c, &inst->operands[0], loc);
             emit(c, minst_make_3(MI_T2_ADJ_SP, 8u, loc,
                 mop_vreg_def(dst), mop_vreg_use(sz), mop_imm((int64_t)(inst->align > 16u ? inst->align : 16u))));
             break;

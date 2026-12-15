@@ -1903,7 +1903,10 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
             /* ELFv2 dynamic alloca: honor inst->align (> 16B), keep 32B header below dst,
              * and store backchain word at 0(nsp) BEFORE updating r1 = nsp. */
             is->mf->has_alloca_dyn = true;
-            MVReg sz = mat_op(is, &inst->operands[0], pir_type_scalar(PIR_SCALAR_I64));
+            PirType sz_ty = inst->operands[0].type;
+            uint8_t szw = type_width(sz_ty);
+            MVReg sz = (szw < 8u) ? mat_ext(is, &inst->operands[0], sz_ty, szw, false)
+                                  : mat_op(is, &inst->operands[0], pir_type_scalar(PIR_SCALAR_I64));
             uint64_t al = (inst->align > 16u) ? (uint64_t)inst->align : 16u;
 
             MVReg sp_old = new_gp(is, 8u);

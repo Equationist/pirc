@@ -2,10 +2,16 @@
 set -euo pipefail
 
 PIRC="${1:-./build/pirc}"
-CLANG=""
-for cand in /usr/local/opt/llvm/bin/clang /opt/homebrew/opt/llvm/bin/clang clang; do
-    if command -v "$cand" >/dev/null 2>&1; then CLANG="$cand"; break; fi
-done
+CLANG="${CLANG:-}"
+if [ -z "$CLANG" ]; then
+    for cand in /usr/local/opt/llvm/bin/clang /opt/homebrew/opt/llvm/bin/clang clang; do
+        if command -v "$cand" >/dev/null 2>&1; then CLANG="$cand"; break; fi
+    done
+fi
+if [ -z "$CLANG" ] || ! command -v "$CLANG" >/dev/null 2>&1; then
+    echo "ERROR: Clang is required for OpenBSD tests (not found in PATH or Homebrew LLVM). Set CLANG=/path/to/clang to override." >&2
+    exit 1
+fi
 READELF="$(dirname "$CLANG")/llvm-readelf"
 [ -x "$READELF" ] || READELF=llvm-readelf
 OBJDUMP="$(dirname "$CLANG")/llvm-objdump"

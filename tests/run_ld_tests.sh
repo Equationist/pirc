@@ -672,5 +672,1105 @@ for pspec in "${PE_SPECS[@]}"; do
     fi
 done
 
+# ---------------------------------------------------------------------------
+# 8. Targeted Regression Suite (ELF GOT/BSS/PHDRS/TLS/SPARC/LA, Scripts, Mach-O, PE, Fuzz/Bounds)
+# ---------------------------------------------------------------------------
+echo "[ld gate] 7. Targeted regression tests (layout, scripts, arch relocs, Mach-O, PE, malformed inputs)..."
+
+REG_TOOL="$TMP_DIR/ld_reg_tool"
+cat > "$TMP_DIR/ld_reg_tool.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint8_t *d; size_t len, cap; } Buf;
+static void b_res(Buf *b, size_t n) {
+    if (b->len + n <= b->cap) return;
+    size_t nc = b->cap ? b->cap * 2 : 512;
+    while (nc < b->len + n) nc *= 2;
+    b->d = (uint8_t *)realloc(b->d, nc);
+    if (!b->d) abort();
+    b->cap = nc;
+}
+static void b_app(Buf *b, const void *p, size_t n) {
+    b_res(b, n);
+    if (n) memcpy(b->d + b->len, p, n);
+    b->len += n;
+}
+static void b_z(Buf *b, size_t n) {
+    b_res(b, n);
+    if (n) memset(b->d + b->len, 0, n);
+    b->len += n;
+}
+static void b_u8(Buf *b, uint8_t v) { b_app(b, &v, 1); }
+static void b_u16(Buf *b, uint16_t v, int be) {
+    uint8_t p[2];
+    if (be) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+    else    { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+    b_app(b, p, 2);
+}
+static void b_u32(Buf *b, uint32_t v, int be) {
+    uint8_t p[4];
+    if (be) { p[0]=(uint8_t)(v>>24); p[1]=(uint8_t)(v>>16); p[2]=(uint8_t)(v>>8); p[3]=(uint8_t)v; }
+    else    { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
+    b_app(b, p, 4);
+}
+static void b_u64(Buf *b, uint64_t v, int be) {
+    if (be) { b_u32(b, (uint32_t)(v >> 32), 1); b_u32(b, (uint32_t)v, 1); }
+    else    { b_u32(b, (uint32_t)v, 0); b_u32(b, (uint32_t)(v >> 32), 0); }
+}
+static void b_fix(Buf *b, const char *s, size_t n) {
+    uint8_t tmp[32];
+    memset(tmp, 0, sizeof(tmp));
+    size_t l = strlen(s);
+    if (l > n) l = n;
+    memcpy(tmp, s, l);
+    b_app(b, tmp, n);
+}
+static uint32_t b_str(Buf *st, const char *s) {
+    if (st->len == 0) b_u8(st, 0);
+    uint32_t off = (uint32_t)st->len;
+    b_app(st, s, strlen(s) + 1);
+    return off;
+}
+static void write_file(const char *path, const uint8_t *d, size_t n) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp || (n && fwrite(d, 1, n, fp) != n) || fclose(fp) != 0) abort();
+}
+static uint8_t *read_file(const char *path, size_t *out_n) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *p = (uint8_t *)malloc((size_t)sz + 1);
+    if (!p) abort();
+    size_t nr = fread(p, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (nr != (size_t)sz) { free(p); return NULL; }
+    *out_n = (size_t)sz;
+    return p;
+}
+static uint16_t rd16(const uint8_t *p, int be) {
+    return be ? (uint16_t)(((uint16_t)p[0]<<8)|p[1]) : (uint16_t)(((uint16_t)p[1]<<8)|p[0]);
+}
+static uint32_t rd32(const uint8_t *p, int be) {
+    return be ? ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3]
+              : ((uint32_t)p[3]<<24)|((uint32_t)p[2]<<16)|((uint32_t)p[1]<<8)|p[0];
+}
+static uint64_t rd64(const uint8_t *p, int be) {
+    return be ? ((uint64_t)rd32(p,1)<<32)|rd32(p+4,1) : ((uint64_t)rd32(p+4,0)<<32)|rd32(p,0);
+}
+
+/* Emit a minimal ELF64 object with custom sections, symbols, and relocations */
+typedef struct {
+    const char *name; uint32_t type; uint64_t flags, align, size;
+    const uint8_t *data; uint32_t link, info; uint64_t entsize;
+} ElfSecSpec;
+typedef struct {
+    const char *name; uint8_t info, other; uint16_t shndx; uint64_t val, size;
+} ElfSymSpec;
+typedef struct {
+    uint64_t off; uint32_t sym, type; int64_t addend;
+} ElfRelaSpec;
+
+static void emit_elf64_obj(const char *path, int be, uint16_t em,
+                           const ElfSecSpec *secs, size_t nsecs,
+                           const ElfSymSpec *syms, size_t nsyms,
+                           const ElfRelaSpec *rels, size_t nrels, uint32_t rel_target_shndx,
+                           uint64_t override_sym_entsz, int omit_shstr_nul) {
+    Buf f = {0}, shstr = {0}, strtab = {0}, symbuf = {0}, relbuf = {0};
+    b_u8(&shstr, 0);
+    b_u8(&strtab, 0);
+    /* Null sym */
+    b_z(&symbuf, 24);
+    for (size_t i = 0; i < nsyms; ++i) {
+        uint32_t noff = syms[i].name[0] ? b_str(&strtab, syms[i].name) : 0;
+        b_u32(&symbuf, noff, be);
+        b_u8(&symbuf, syms[i].info);
+        b_u8(&symbuf, syms[i].other);
+        b_u16(&symbuf, syms[i].shndx, be);
+        b_u64(&symbuf, syms[i].val, be);
+        b_u64(&symbuf, syms[i].size, be);
+    }
+    for (size_t i = 0; i < nrels; ++i) {
+        b_u64(&relbuf, rels[i].off, be);
+        b_u64(&relbuf, ((uint64_t)rels[i].sym << 32) | rels[i].type, be);
+        b_u64(&relbuf, (uint64_t)rels[i].addend, be);
+    }
+
+    uint32_t *name_offs = (uint32_t *)calloc(nsecs + 5, sizeof(uint32_t));
+    for (size_t i = 0; i < nsecs; ++i) name_offs[i] = b_str(&shstr, secs[i].name);
+    uint32_t sym_name = b_str(&shstr, ".symtab");
+    uint32_t str_name = b_str(&shstr, ".strtab");
+    uint32_t rel_name = b_str(&shstr, ".rela.text");
+    uint32_t shs_name = b_str(&shstr, ".shstrtab");
+    if (omit_shstr_nul && shstr.len > 0) shstr.len--; /* strip trailing NUL */
+
+    b_z(&f, 64); /* ehdr placeholder */
+    uint64_t *sec_offs = (uint64_t *)calloc(nsecs + 5, sizeof(uint64_t));
+    for (size_t i = 0; i < nsecs; ++i) {
+        sec_offs[i] = f.len;
+        if (secs[i].type != 8 && secs[i].size > 0) {
+            if (secs[i].data) b_app(&f, secs[i].data, (size_t)secs[i].size);
+            else b_z(&f, (size_t)secs[i].size);
+        }
+    }
+    while (f.len & 7) b_u8(&f, 0);
+    uint64_t sym_off = f.len; b_app(&f, symbuf.d, symbuf.len);
+    uint64_t str_off = f.len; b_app(&f, strtab.d, strtab.len);
+    uint64_t rel_off = f.len; if (nrels) b_app(&f, relbuf.d, relbuf.len);
+    uint64_t shs_off = f.len; b_app(&f, shstr.d, shstr.len);
+    while (f.len & 7) b_u8(&f, 0);
+    uint64_t shoff = f.len;
+
+    uint32_t sym_shndx = (uint32_t)(1 + nsecs);
+    uint32_t str_shndx = sym_shndx + 1;
+    uint32_t rel_shndx = nrels ? (str_shndx + 1) : 0;
+    uint32_t shs_shndx = nrels ? (rel_shndx + 1) : (str_shndx + 1);
+    uint16_t shnum = (uint16_t)(shs_shndx + 1);
+
+    /* shdr 0: NULL */
+    b_z(&f, 64);
+    for (size_t i = 0; i < nsecs; ++i) {
+        b_u32(&f, name_offs[i], be); b_u32(&f, secs[i].type, be);
+        b_u64(&f, secs[i].flags, be); b_u64(&f, 0, be);
+        b_u64(&f, sec_offs[i], be); b_u64(&f, secs[i].size, be);
+        b_u32(&f, secs[i].link, be); b_u32(&f, secs[i].info, be);
+        b_u64(&f, secs[i].align ? secs[i].align : 1, be); b_u64(&f, secs[i].entsize, be);
+    }
+    /* .symtab */
+    b_u32(&f, sym_name, be); b_u32(&f, 2, be); b_u64(&f, 0, be); b_u64(&f, 0, be);
+    b_u64(&f, sym_off, be); b_u64(&f, symbuf.len, be); b_u32(&f, str_shndx, be); b_u32(&f, 1, be);
+    b_u64(&f, 8, be); b_u64(&f, override_sym_entsz ? override_sym_entsz : 24, be);
+    /* .strtab */
+    b_u32(&f, str_name, be); b_u32(&f, 3, be); b_u64(&f, 0, be); b_u64(&f, 0, be);
+    b_u64(&f, str_off, be); b_u64(&f, strtab.len, be); b_u32(&f, 0, be); b_u32(&f, 0, be);
+    b_u64(&f, 1, be); b_u64(&f, 0, be);
+    /* .rela */
+    if (nrels) {
+        b_u32(&f, rel_name, be); b_u32(&f, 4, be); b_u64(&f, 0, be); b_u64(&f, 0, be);
+        b_u64(&f, rel_off, be); b_u64(&f, relbuf.len, be); b_u32(&f, sym_shndx, be); b_u32(&f, rel_target_shndx, be);
+        b_u64(&f, 8, be); b_u64(&f, 24, be);
+    }
+    /* .shstrtab */
+    b_u32(&f, shs_name, be); b_u32(&f, 3, be); b_u64(&f, 0, be); b_u64(&f, 0, be);
+    b_u64(&f, shs_off, be); b_u64(&f, shstr.len, be); b_u32(&f, 0, be); b_u32(&f, 0, be);
+    b_u64(&f, 1, be); b_u64(&f, 0, be);
+
+    /* Patch ehdr */
+    Buf eh = {0};
+    uint8_t ident[16] = {0x7f,'E','L','F', 2, (uint8_t)(be ? 2 : 1), 1, 0};
+    b_app(&eh, ident, 16);
+    b_u16(&eh, 1, be); b_u16(&eh, em, be); b_u32(&eh, 1, be);
+    b_u64(&eh, 0, be); b_u64(&eh, 0, be); b_u64(&eh, shoff, be);
+    b_u32(&eh, 0, be); b_u16(&eh, 64, be); b_u16(&eh, 0, be); b_u16(&eh, 0, be);
+    b_u16(&eh, 64, be); b_u16(&eh, shnum, be); b_u16(&eh, (uint16_t)shs_shndx, be);
+    memcpy(f.d, eh.d, 64);
+
+    write_file(path, f.d, f.len);
+    free(eh.d); free(sec_offs); free(name_offs);
+    free(relbuf.d); free(symbuf.d); free(strtab.d); free(shstr.d); free(f.d);
+}
+
+static void emit_ar_hdr(Buf *b, const char *name, size_t sz) {
+    char hdr[61];
+    snprintf(hdr, sizeof(hdr), "%-16s0           0     0     100644  %-10zu`\n", name, sz);
+    b_app(b, hdr, 60);
+}
+
+/* Generate all regression fixture objects/archives */
+static int cmd_gen(const char *dir) {
+    char p[512];
+
+    /* 1. ELF64 x86_64 with GOTPCREL + .bss (tests GOT/.bss page overlap fix) */
+    {
+        uint8_t code[16] = { 0x48, 0x8b, 0x05, 0,0,0,0, 0xc3 };
+        uint8_t data[8]  = { 1,2,3,4,5,6,7,8 };
+        ElfSecSpec secs[3] = {
+            { ".text", 1, 6, 16, 16, code, 0, 0, 0 },
+            { ".data", 1, 3,  8,  8, data, 0, 0, 0 },
+            { ".bss",  8, 3, 16, 64, NULL, 0, 0, 0 },
+        };
+        ElfSymSpec syms[2] = {
+            { "_start", 0x12, 0, 1, 0, 16 },
+            { "gvar",   0x11, 0, 2, 0, 8  },
+        };
+        ElfRelaSpec rels[1] = { { 3, 2, 9 /* R_X86_64_GOTPCREL */, -4 } };
+        snprintf(p, sizeof(p), "%s/reg_got_bss.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 3, syms, 2, rels, 1, 1, 0, 0);
+    }
+
+    /* 2. ELF64 x86_64 with COMMON + .my_text_keep + .dead_sec + custom_entry */
+    {
+        uint8_t c_entry[8] = { 0x90, 0xc3, 0,0,0,0,0,0 };
+        uint8_t c_keep[4]  = { 0xde, 0xad, 0xbe, 0xef };
+        uint8_t c_dead[4]  = { 0xba, 0xad, 0xf0, 0x0d };
+        ElfSecSpec secs[3] = {
+            { ".text",         1, 6, 8, 8, c_entry, 0, 0, 0 },
+            { ".my_text_keep", 1, 6, 4, 4, c_keep,  0, 0, 0 },
+            { ".dead_sec",     1, 6, 4, 4, c_dead,  0, 0, 0 },
+        };
+        ElfSymSpec syms[2] = {
+            { "custom_entry", 0x12, 0, 1, 0, 8 },
+            { "big_common",   0x11, 0, 0xFFF2u /* SHN_COMMON */, 16, 64 },
+        };
+        snprintf(p, sizeof(p), "%s/reg_script.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 3, syms, 2, NULL, 0, 0, 0, 0);
+    }
+
+    /* 3. ELF64 x86_64 TLS with empty .tdata and align-32 .tbss */
+    {
+        uint8_t code[8] = { 0,0,0,0, 0xc3, 0,0,0 };
+        ElfSecSpec secs[3] = {
+            { ".text",  1, 6, 16, 8, code, 0, 0, 0 },
+            { ".tdata", 1, 0x403, 1, 0, NULL, 0, 0, 0 },
+            { ".tbss",  8, 0x403, 32, 12, NULL, 0, 0, 0 },
+        };
+        ElfSymSpec syms[2] = {
+            { "_start", 0x12, 0, 1, 0, 8 },
+            { "tls_v",  0x16, 0, 3, 0, 12 },
+        };
+        ElfRelaSpec rels[1] = { { 0, 2, 23 /* R_X86_64_TPOFF32 */, 0 } };
+        snprintf(p, sizeof(p), "%s/reg_tls.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 3, syms, 2, rels, 1, 1, 0, 0);
+    }
+
+    /* 4. SPARC64 WDISP16 (bit 14 set in original instruction must be preserved!) */
+    {
+        /* insn = 0x00C47FFF (bit 14 = 1, d16hi/d16lo garbage); target at +16 => disp = 4 */
+        uint8_t code[20] = {
+            0x00, 0xC4, 0x7F, 0xFF,
+            0x01, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+            0x81, 0xC3, 0xE0, 0x08
+        };
+        ElfSecSpec secs[1] = { { ".text", 1, 6, 4, 20, code, 0, 0, 0 } };
+        ElfSymSpec syms[2] = {
+            { "_start", 0x12, 0, 1, 0, 20 },
+            { "targ",   0x12, 0, 1, 16, 4 },
+        };
+        ElfRelaSpec rels[1] = { { 0, 2, 40 /* R_SPARC_WDISP16 */, 0 } };
+        snprintf(p, sizeof(p), "%s/reg_sparc_wdisp16.o", dir);
+        emit_elf64_obj(p, 1, 43 /* EM_SPARCV9 */, secs, 1, syms, 2, rels, 1, 1, 0, 0);
+    }
+
+    /* 5. LoongArch64 TLS_LE_HI20 (79) vs TLS_LE_HI20_R (121) + ADD6 (105) + SUB6 (106) */
+    {
+        uint8_t code[16] = { 0 };
+        code[8] = 0xC5; /* upper 2 bits = 0b11, low 6 bits = 5 */
+        code[9] = 0x82; /* upper 2 bits = 0b10, low 6 bits = 2 */
+        uint8_t tdata[0x900];
+        memset(tdata, 0, sizeof(tdata));
+        ElfSecSpec secs[2] = {
+            { ".text",  1, 6,     4, 16,    code,  0, 0, 0 },
+            { ".tdata", 1, 0x403, 8, 0x900, tdata, 0, 0, 0 },
+        };
+        ElfSymSpec syms[3] = {
+            { "_start", 0x12, 0, 1, 0, 16 },
+            { "tvar",   0x16, 0, 2, 0x880, 4 },
+            { "abs10",  0x10, 0, 0xFFF1u /* SHN_ABS */, 10, 0 },
+        };
+        ElfRelaSpec rels[4] = {
+            { 0, 2, 79  /* R_LARCH_TLS_LE_HI20:   0x880 >> 12 = 0 */, 0 },
+            { 4, 2, 121 /* R_LARCH_TLS_LE_HI20_R: (0x880+0x800)>>12 = 1 */, 0 },
+            { 8, 3, 105 /* R_LARCH_ADD6: (5+10)&63 = 15 => 0xCF */, 0 },
+            { 9, 3, 106 /* R_LARCH_SUB6: (2-10)&63 = 56 => 0xB8 */, 0 },
+        };
+        snprintf(p, sizeof(p), "%s/reg_larch.o", dir);
+        emit_elf64_obj(p, 0, 258 /* EM_LOONGARCH */, secs, 2, syms, 3, rels, 4, 1, 0, 0);
+    }
+
+    /* 5b. AArch64 AAELF64 ABS32/ABS16 with negative signed values (S=0, A=-4) */
+    {
+        uint8_t code[8] = { 0 };
+        ElfSecSpec secs[1] = { { ".text", 1, 6, 4, 8, code, 0, 0, 0 } };
+        ElfSymSpec syms[2] = {
+            { "_start",  0x12, 0, 1, 0, 8 },
+            { "abs_zero", 0x10, 0, 0xFFF1u /* SHN_ABS */, 0, 0 },
+        };
+        ElfRelaSpec rels[2] = {
+            { 0, 2, 258 /* R_AARCH64_ABS32 */, -4 },
+            { 4, 2, 259 /* R_AARCH64_ABS16 */, -4 },
+        };
+        snprintf(p, sizeof(p), "%s/reg_a64_sabs.o", dir);
+        emit_elf64_obj(p, 0, 183 /* EM_AARCH64 */, secs, 1, syms, 2, rels, 2, 1, 0, 0);
+    }
+
+    /* 6. Malformed ELF objects (sh_entsize=1, unterminated shstrtab, OOB reloc, AArch64 branch overflow) */
+    {
+        uint8_t code[4] = { 0xc3, 0, 0, 0 };
+        ElfSecSpec secs[1] = { { ".text", 1, 6, 4, 4, code, 0, 0, 0 } };
+        ElfSymSpec syms[1] = { { "_start", 0x12, 0, 1, 0, 4 } };
+        snprintf(p, sizeof(p), "%s/bad_entsz.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 1, syms, 1, NULL, 0, 0, 1 /* bad sym entsz */, 0);
+
+        snprintf(p, sizeof(p), "%s/bad_nonul.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 1, syms, 1, NULL, 0, 0, 0, 1 /* unterminated shstrtab */);
+
+        ElfRelaSpec oob_rel[1] = { { 2, 1, 2 /* R_X86_64_PC32: 4B at off 2 of 4B sec */, 0 } };
+        snprintf(p, sizeof(p), "%s/bad_reloc_oob.o", dir);
+        emit_elf64_obj(p, 0, 62, secs, 1, syms, 1, oob_rel, 1, 1, 0, 0);
+
+        /* AArch64 CALL26 overflow: abs symbol at 0x20000000 (>128MiB from 0x400000) */
+        uint8_t a64[4] = { 0x00, 0x00, 0x00, 0x94 }; /* bl 0 */
+        ElfSecSpec asecs[1] = { { ".text", 1, 6, 4, 4, a64, 0, 0, 0 } };
+        ElfSymSpec asyms[2] = {
+            { "_start", 0x12, 0, 1, 0, 4 },
+            { "far_fn", 0x10, 0, 0xFFF1u, 0x20000000ULL, 0 },
+        };
+        ElfRelaSpec arels[1] = { { 0, 2, 283 /* R_AARCH64_CALL26 */, 0 } };
+        snprintf(p, sizeof(p), "%s/bad_a64_ovf.o", dir);
+        emit_elf64_obj(p, 0, 183, asecs, 1, asyms, 2, arels, 1, 1, 0, 0);
+    }
+
+    /* 7. Malformed archives (BSD SYMDEF 32-bit overflow, /SYM64/ mul overflow, BSD #1/9999) */
+    {
+        Buf a = {0};
+        b_app(&a, "!<arch>\n", 8);
+        uint8_t symdef[12];
+        /* tab_bytes = 0xFFFFFFFC -> 4 + tab_bytes + 4 wraps to 4 in 32-bit! */
+        symdef[0]=0xFC; symdef[1]=0xFF; symdef[2]=0xFF; symdef[3]=0xFF;
+        memset(symdef + 4, 0, 8);
+        emit_ar_hdr(&a, "__.SYMDEF", sizeof(symdef));
+        b_app(&a, symdef, sizeof(symdef));
+        snprintf(p, sizeof(p), "%s/bad_ar_symdef.a", dir);
+        write_file(p, a.d, a.len);
+        free(a.d);
+
+        Buf a2 = {0};
+        b_app(&a2, "!<arch>\n", 8);
+        Buf s64 = {0};
+        b_u64(&s64, 0x2000000000000001ULL, 1); /* nsym * 8 wraps to 8! */
+        b_u64(&s64, 0, 1);
+        emit_ar_hdr(&a2, "/SYM64/", s64.len);
+        b_app(&a2, s64.d, s64.len);
+        snprintf(p, sizeof(p), "%s/bad_ar_sym64.a", dir);
+        write_file(p, a2.d, a2.len);
+        free(s64.d); free(a2.d);
+
+        Buf a3 = {0};
+        b_app(&a3, "!<arch>\n", 8);
+        emit_ar_hdr(&a3, "#1/9999", 8);
+        b_app(&a3, "12345678", 8);
+        snprintf(p, sizeof(p), "%s/bad_ar_bsd_ext.a", dir);
+        write_file(p, a3.d, a3.len);
+        free(a3.d);
+    }
+
+    /* 8. Malformed Mach-O dylib with cyclic export trie */
+    {
+        Buf d = {0};
+        b_u32(&d, 0xFEEDFACFu, 0); b_u32(&d, 0x0100000Cu, 0); b_u32(&d, 0, 0);
+        b_u32(&d, 6 /* MH_DYLIB */, 0); b_u32(&d, 1, 0); b_u32(&d, 16, 0);
+        b_u32(&d, 0, 0); b_u32(&d, 0, 0);
+        /* LC_DYLD_EXPORTS_TRIE at offset 48, size 6 */
+        b_u32(&d, 0x80000033u, 0); b_u32(&d, 16, 0); b_u32(&d, 48, 0); b_u32(&d, 6, 0);
+        /* Cyclic trie: root(term=0, 1 child, edge="a\0", child_off=0) */
+        uint8_t trie[6] = { 0, 1, 'a', 0, 0, 0 };
+        b_app(&d, trie, 6);
+        snprintf(p, sizeof(p), "%s/bad_cyclic.dylib", dir);
+        write_file(p, d.d, d.len);
+        free(d.d);
+    }
+
+    /* 9. Mach-O ARM64 object testing TLV adjacency, __TEXT,__const fixup, local GOT, -dead_strip, LC_SYMTAB n_sect */
+    {
+        /* Sections (7):
+         *   1: __TEXT,__text        (8B: ret; nop) + POINTER_TO_GOT reloc on local sym
+         *   2: __TEXT,__const       (8B: ptr to _main -> must move to __DATA_CONST!)
+         *   3: __DATA,__thread_data (8B)
+         *   4: __DATA,__data        (8B: deliberately between __thread_data & __thread_bss!)
+         *   5: __DATA,__thread_bss  (8B, ZEROFILL)
+         *   6: __DATA,__thread_vars (24B: [2] points to tls var in __thread_data)
+         *   7: __TEXT,__dead        (8B: unreachable -> must be stripped by -dead_strip!)
+         */
+        uint8_t s_text[8]  = { 0x00,0x00,0x00,0x90, 0,0,0,0 }; /* adrp x0, __const; ptr_to_got */
+        uint8_t s_const[8] = { 0 };
+        uint8_t s_tdata[8] = { 0x11,0x22,0x33,0x44, 0,0,0,0 };
+        uint8_t s_data[8]  = { 0x55,0x66,0x77,0x88, 0,0,0,0 };
+        uint8_t s_tvars[24]= { 0 };
+        uint8_t s_dead[8]  = { 0xc0,0x03,0x5f,0xd6, 0,0,0,0 };
+
+        Buf m = {0};
+        uint32_t nsects = 7;
+        uint32_t seg_sz = 72 + 80 * nsects;
+        uint32_t sym_cmd_sz = 24;
+        uint32_t cmds_sz = seg_sz + sym_cmd_sz;
+        uint32_t data_base = 32 + cmds_sz;
+        uint32_t off_text  = data_base;
+        uint32_t off_const = off_text + 8;
+        uint32_t off_tdata = off_const + 8;
+        uint32_t off_data  = off_tdata + 8;
+        uint32_t off_tvars = off_data + 8;
+        uint32_t off_dead  = off_tvars + 24;
+        uint32_t off_rel_text  = off_dead + 8;       /* 2 relocs (16B) */
+        uint32_t off_rel_const = off_rel_text + 16;  /* 1 reloc (8B) */
+        uint32_t off_rel_tvars = off_rel_const + 8;  /* 1 reloc (8B) */
+        uint32_t off_syms      = off_rel_tvars + 8;  /* 4 syms * 16B = 64B */
+        uint32_t off_strs      = off_syms + 64;
+
+        Buf st = {0};
+        uint32_t n_main  = b_str(&st, "_main");
+        uint32_t n_loc   = b_str(&st, "Lloc_data");
+        uint32_t n_gdata = b_str(&st, "_gdata");
+        uint32_t n_tvar  = b_str(&st, "_tvar_back");
+
+        /* mach_header_64 */
+        b_u32(&m, 0xFEEDFACFu, 0); b_u32(&m, 0x0100000Cu, 0); b_u32(&m, 0, 0);
+        b_u32(&m, 1 /* MH_OBJECT */, 0); b_u32(&m, 2, 0); b_u32(&m, cmds_sz, 0);
+        b_u32(&m, 0, 0); b_u32(&m, 0, 0);
+        /* LC_SEGMENT_64 */
+        b_u32(&m, 0x19, 0); b_u32(&m, seg_sz, 0); b_fix(&m, "", 16);
+        b_u64(&m, 0, 0); b_u64(&m, 72, 0); b_u64(&m, data_base, 0); b_u64(&m, 64, 0);
+        b_u32(&m, 7, 0); b_u32(&m, 7, 0); b_u32(&m, nsects, 0); b_u32(&m, 0, 0);
+        struct { const char *sec, *seg; uint64_t addr, sz; uint32_t off, al, roff, nr, fl; } scs[7] = {
+            { "__text",        "__TEXT", 0,  8, off_text,  2, off_rel_text,  2, 0x80000400u },
+            { "__const",       "__TEXT", 8,  8, off_const, 3, off_rel_const, 1, 0x00u },
+            { "__thread_data", "__DATA", 16, 8, off_tdata, 3, 0,             0, 0x11u },
+            { "__data",        "__DATA", 24, 8, off_data,  3, 0,             0, 0x00u },
+            { "__thread_bss",  "__DATA", 32, 8, 0,         3, 0,             0, 0x12u },
+            { "__thread_vars", "__DATA", 40,24, off_tvars, 3, off_rel_tvars, 1, 0x13u },
+            { "__dead",        "__TEXT", 64, 8, off_dead,  2, 0,             0, 0x80000400u },
+        };
+        for (int i = 0; i < 7; ++i) {
+            b_fix(&m, scs[i].sec, 16); b_fix(&m, scs[i].seg, 16);
+            b_u64(&m, scs[i].addr, 0); b_u64(&m, scs[i].sz, 0);
+            b_u32(&m, scs[i].off, 0);  b_u32(&m, scs[i].al, 0);
+            b_u32(&m, scs[i].roff, 0); b_u32(&m, scs[i].nr, 0);
+            b_u32(&m, scs[i].fl, 0);   b_u32(&m, 0, 0); b_u32(&m, 0, 0); b_u32(&m, 0, 0);
+        }
+        /* LC_SYMTAB */
+        b_u32(&m, 2, 0); b_u32(&m, 24, 0);
+        b_u32(&m, off_syms, 0); b_u32(&m, 4, 0); b_u32(&m, off_strs, 0); b_u32(&m, (uint32_t)st.len, 0);
+        /* Section payloads */
+        b_app(&m, s_text, 8); b_app(&m, s_const, 8); b_app(&m, s_tdata, 8);
+        b_app(&m, s_data, 8); b_app(&m, s_tvars, 24); b_app(&m, s_dead, 8);
+        /* Reloc 0 for __text: offset=0, sym=2 (1-based sec __const), pcrel=1, len=2, extern=0, type=3 (PAGE21) */
+        b_u32(&m, 0, 0); b_u32(&m, 2u | (1u<<24) | (2u<<25) | (0u<<27) | (3u<<28), 0);
+        /* Reloc 1 for __text: offset=4, sym=1 (Lloc_data, local!), pcrel=1, len=2(4B), extern=1, type=7 (POINTER_TO_GOT) */
+        b_u32(&m, 4, 0); b_u32(&m, 1u | (1u<<24) | (2u<<25) | (1u<<27) | (7u<<28), 0);
+        /* Reloc for __const: offset=0, sym=0 (_main), pcrel=0, len=3(8B), extern=1, type=0 (UNSIGNED) */
+        b_u32(&m, 0, 0); b_u32(&m, 0u | (3u<<25) | (1u<<27) | (0u<<28), 0);
+        /* Reloc for __thread_vars: offset=16, sym=3 (_tvar_back), pcrel=0, len=3(8B), extern=1, type=0 (UNSIGNED) */
+        b_u32(&m, 16, 0); b_u32(&m, 3u | (3u<<25) | (1u<<27) | (0u<<28), 0);
+        /* Symtab (4 nlist_64 entries) */
+        /* 0: _main (N_SECT|N_EXT, sect=1, val=0) */
+        b_u32(&m, n_main, 0); b_u8(&m, 0x0F); b_u8(&m, 1); b_u16(&m, 0, 0); b_u64(&m, 0, 0);
+        /* 1: Lloc_data (N_SECT local, sect=4 (__data), val=24) */
+        b_u32(&m, n_loc, 0);  b_u8(&m, 0x0E); b_u8(&m, 4); b_u16(&m, 0, 0); b_u64(&m, 24, 0);
+        /* 2: _gdata (N_SECT|N_EXT, sect=4 (__data), val=24) */
+        b_u32(&m, n_gdata, 0); b_u8(&m, 0x0F); b_u8(&m, 4); b_u16(&m, 0, 0); b_u64(&m, 24, 0);
+        /* 3: _tvar_back (N_SECT|N_EXT, sect=3 (__thread_data), val=16) */
+        b_u32(&m, n_tvar, 0); b_u8(&m, 0x0F); b_u8(&m, 3); b_u16(&m, 0, 0); b_u64(&m, 16, 0);
+        b_app(&m, st.d, st.len);
+        snprintf(p, sizeof(p), "%s/reg_macho.o", dir);
+        write_file(p, m.d, m.len);
+        free(st.d); free(m.d);
+    }
+
+    /* 10. PE/COFF AMD64 object: empty .rdata + .data section numbering + weak alias to import +
+     *     weak alias to COMMON + ABS symbol (no DIR64 basereloc) */
+    {
+        /* Sections: 1=.text (16B), 2=.data (16B)  -- NO .rdata, so .data is PE section #2! */
+        uint8_t s_text[16] = { 0xe8, 0,0,0,0, 0xc3, 0,0, 0,0,0,0, 0,0,0,0 };
+        /* [0..7]=ABS64, [8..9]=SECTION(.data), [12..15]=ADDR32NB(dvar) with in-place addend -4 */
+        uint8_t s_data[16] = { 0,0,0,0,0,0,0,0, 0,0,0,0, 0xFC,0xFF,0xFF,0xFF };
+        Buf c = {0};
+        uint32_t raw_text = 20 + 2 * 40;
+        uint32_t raw_data = raw_text + 16;
+        uint32_t rel_text = raw_data + 16; /* 2 relocs * 10B */
+        uint32_t rel_data = rel_text + 20; /* 3 relocs * 10B */
+        uint32_t sym_off  = rel_data + 30; /* 9 sym slots * 18B */
+        Buf st = {0};
+        b_u32(&st, 0, 0);
+        uint32_t o_exit = (uint32_t)st.len; b_app(&st, "ExitProcess", 12);
+        uint32_t o_wimp = (uint32_t)st.len; b_app(&st, "weak_exit_alias", 16);
+        uint32_t o_wcom = (uint32_t)st.len; b_app(&st, "weak_comm_alias", 16);
+        uint32_t o_comm = (uint32_t)st.len; b_app(&st, "real_comm_sym", 14);
+        uint32_t o_abs  = (uint32_t)st.len; b_app(&st, "abs_const_sym", 14);
+        uint32_t st_sz = (uint32_t)st.len;
+        memcpy(st.d, &st_sz, 4);
+
+        /* COFF header */
+        b_u16(&c, 0x8664, 0); b_u16(&c, 2, 0); b_u32(&c, 0, 0);
+        b_u32(&c, sym_off, 0); b_u32(&c, 9, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0);
+        /* Sec 1: .text */
+        b_fix(&c, ".text", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 16, 0); b_u32(&c, raw_text, 0); b_u32(&c, rel_text, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 2, 0); b_u16(&c, 0, 0); b_u32(&c, 0x60000020u, 0);
+        /* Sec 2: .data */
+        b_fix(&c, ".data", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 16, 0); b_u32(&c, raw_data, 0); b_u32(&c, rel_data, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 3, 0); b_u16(&c, 0, 0); b_u32(&c, 0xC0000040u, 0);
+        /* Payloads */
+        b_app(&c, s_text, 16); b_app(&c, s_data, 16);
+        /* Relocs .text: [0] REL32 weak_exit_alias (sym 2); [1] REL32 weak_comm_alias (sym 4) */
+        b_u32(&c, 1, 0); b_u32(&c, 2, 0); b_u16(&c, 4 /* REL32 */, 0);
+        b_u32(&c, 8, 0); b_u32(&c, 4, 0); b_u16(&c, 4 /* REL32 */, 0);
+        /* Relocs .data: [0] ADDR64 abs_const_sym (sym 7); [1] SECTION dvar (sym 8); [2] ADDR32NB dvar (sym 8) */
+        b_u32(&c, 0, 0);  b_u32(&c, 7, 0); b_u16(&c, 1  /* ADDR64 */, 0);
+        b_u32(&c, 8, 0);  b_u32(&c, 8, 0); b_u16(&c, 10 /* SECTION */, 0);
+        b_u32(&c, 12, 0); b_u32(&c, 8, 0); b_u16(&c, 3  /* ADDR32NB */, 0);
+        /* Syms (9 slots):
+         * 0: main (EXT, sec=1, val=0)
+         * 1: ExitProcess (EXT, sec=0, val=0 -> UNDEF)
+         * 2: weak_exit_alias (WEAK_EXTERNAL, naux=1)
+         * 3: aux -> tagIndex=1 (ExitProcess)
+         * 4: weak_comm_alias (WEAK_EXTERNAL, naux=1)
+         * 5: aux -> tagIndex=6 (real_comm_sym)
+         * 6: real_comm_sym (EXT, sec=0, val=32 -> COMMON 32B)
+         * 7: abs_const_sym (EXT, sec=-1 (0xFFFF), val=0x12345)
+         * 8: dvar (EXT, sec=2, val=0)
+         */
+        b_fix(&c, "main", 8); b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_u32(&c, 0, 0); b_u32(&c, o_exit, 0); b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_u32(&c, 0, 0); b_u32(&c, o_wimp, 0); b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 105); b_u8(&c, 1);
+        b_u32(&c, 1, 0); b_u32(&c, 3, 0); b_z(&c, 10);
+        b_u32(&c, 0, 0); b_u32(&c, o_wcom, 0); b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 105); b_u8(&c, 1);
+        b_u32(&c, 6, 0); b_u32(&c, 3, 0); b_z(&c, 10);
+        b_u32(&c, 0, 0); b_u32(&c, o_comm, 0); b_u32(&c, 32, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_u32(&c, 0, 0); b_u32(&c, o_abs, 0); b_u32(&c, 0x12345, 0); b_u16(&c, 0xFFFF, 0); b_u16(&c, 0, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_fix(&c, "dvar", 8); b_u32(&c, 0, 0); b_u16(&c, 2, 0); b_u16(&c, 0, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_app(&c, st.d, st.len);
+        snprintf(p, sizeof(p), "%s/reg_pe.obj", dir);
+        write_file(p, c.d, c.len);
+        free(st.d); free(c.d);
+    }
+
+    /* 11. PE/COFF cyclic weak externals (A -> B -> A) must fail cleanly */
+    {
+        uint8_t s_text[8] = { 0xe8, 0,0,0,0, 0xc3, 0,0 };
+        Buf c = {0};
+        uint32_t raw_text = 20 + 40;
+        uint32_t rel_text = raw_text + 8;
+        uint32_t sym_off  = rel_text + 10;
+        b_u16(&c, 0x8664, 0); b_u16(&c, 1, 0); b_u32(&c, 0, 0);
+        b_u32(&c, sym_off, 0); b_u32(&c, 5, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0);
+        b_fix(&c, ".text", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 8, 0); b_u32(&c, raw_text, 0); b_u32(&c, rel_text, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0, 0); b_u32(&c, 0x60000020u, 0);
+        b_app(&c, s_text, 8);
+        b_u32(&c, 1, 0); b_u32(&c, 1, 0); b_u16(&c, 4, 0); /* REL32 sym 1 (cycA) */
+        b_fix(&c, "main", 8); b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_fix(&c, "cycA", 8); b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 105); b_u8(&c, 1);
+        b_u32(&c, 3, 0); b_u32(&c, 3, 0); b_z(&c, 10);
+        b_fix(&c, "cycB", 8); b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u8(&c, 105); b_u8(&c, 1);
+        b_u32(&c, 1, 0); b_u32(&c, 3, 0); b_z(&c, 10);
+        b_u32(&c, 4, 0);
+        snprintf(p, sizeof(p), "%s/bad_pe_cycle.obj", dir);
+        write_file(p, c.d, c.len);
+        free(c.d);
+    }
+
+    /* 12. PE/COFF ARM64 SECREL_LOW12L on 128-bit SIMD ldr q0, [x0, #0x20] */
+    {
+        /* 0x3DC00800: size=0, V=1(bit26), opc1=1(bit23) => shift=4; imm12=2 (addend = 2<<4 = 0x20)
+         * target symbol at sec_off=0x30 => total = 0x50 => imm12 = 0x50 >> 4 = 5 => 0x3DC01400 */
+        uint8_t s_text[8] = { 0x00, 0x08, 0xC0, 0x3D, 0xC0, 0x03, 0x5F, 0xD6 };
+        uint8_t s_tls[64] = { 0 };
+        Buf c = {0};
+        uint32_t raw_text = 20 + 2 * 40;
+        uint32_t raw_tls  = raw_text + 8;
+        uint32_t rel_text = raw_tls + 64;
+        uint32_t sym_off  = rel_text + 10;
+        b_u16(&c, 0xAA64, 0); b_u16(&c, 2, 0); b_u32(&c, 0, 0);
+        b_u32(&c, sym_off, 0); b_u32(&c, 2, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0);
+        b_fix(&c, ".text", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 8, 0); b_u32(&c, raw_text, 0); b_u32(&c, rel_text, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0, 0); b_u32(&c, 0x60000020u, 0);
+        b_fix(&c, ".tls", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 64, 0); b_u32(&c, raw_tls, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u32(&c, 0xC0000040u, 0);
+        b_app(&c, s_text, 8); b_app(&c, s_tls, 64);
+        b_u32(&c, 0, 0); b_u32(&c, 1, 0); b_u16(&c, 0x000Bu /* SECREL_LOW12L */, 0);
+        b_fix(&c, "main", 8); b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_fix(&c, "tqvar", 8); b_u32(&c, 0x30, 0); b_u16(&c, 2, 0); b_u16(&c, 0, 0); b_u8(&c, 2); b_u8(&c, 0);
+        b_u32(&c, 4, 0);
+        snprintf(p, sizeof(p), "%s/reg_pe_a64_q.obj", dir);
+        write_file(p, c.d, c.len);
+        free(c.d);
+    }
+
+    /* 13. Two COFF objects with duplicate COMDAT section (second must be discarded) */
+    for (int k = 0; k < 2; ++k) {
+        uint8_t s_text[8] = { 0xc3,0,0,0,0,0,0,0 };
+        uint8_t s_comd[16] = { 0x90,0x90,0x90,0xc3 };
+        Buf c = {0};
+        uint32_t nsec = (k == 0) ? 2 : 1;
+        uint32_t raw0 = 20 + nsec * 40;
+        uint32_t sym_off = raw0 + ((k == 0) ? 24 : 16);
+        uint32_t nsym = (k == 0) ? 2 : 1;
+        b_u16(&c, 0x8664, 0); b_u16(&c, (uint16_t)nsec, 0); b_u32(&c, 0, 0);
+        b_u32(&c, sym_off, 0); b_u32(&c, nsym, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0);
+        if (k == 0) {
+            b_fix(&c, ".text", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+            b_u32(&c, 8, 0); b_u32(&c, raw0, 0); b_u32(&c, 0, 0);
+            b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u32(&c, 0x60000020u, 0);
+        }
+        b_fix(&c, ".text$c", 8); b_u32(&c, 0, 0); b_u32(&c, 0, 0);
+        b_u32(&c, 16, 0); b_u32(&c, raw0 + ((k == 0) ? 8 : 0), 0); b_u32(&c, 0, 0);
+        b_u32(&c, 0, 0); b_u16(&c, 0, 0); b_u16(&c, 0, 0); b_u32(&c, 0x60001020u /* COMDAT */, 0);
+        if (k == 0) b_app(&c, s_text, 8);
+        b_app(&c, s_comd, 16);
+        if (k == 0) {
+            b_fix(&c, "main", 8); b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+            b_fix(&c, "dupfn", 8); b_u32(&c, 0, 0); b_u16(&c, 2, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+        } else {
+            b_fix(&c, "dupfn", 8); b_u32(&c, 0, 0); b_u16(&c, 1, 0); b_u16(&c, 0x20, 0); b_u8(&c, 2); b_u8(&c, 0);
+        }
+        b_u32(&c, 4, 0);
+        snprintf(p, sizeof(p), "%s/reg_comdat_%d.obj", dir, k);
+        write_file(p, c.d, c.len);
+        free(c.d);
+    }
+
+    return 0;
+}
+
+static int chk_elf_no_page_overlap(const char *path) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 64) return 1;
+    uint64_t phoff = rd64(b + 32, 0);
+    uint16_t phent = rd16(b + 54, 0), phnum = rd16(b + 56, 0);
+    uint64_t lo[64], hi[64]; int n = 0;
+    for (int i = 0; i < phnum && n < 64; ++i) {
+        const uint8_t *ph = b + phoff + (size_t)i * phent;
+        if (rd32(ph, 0) != 1) continue; /* PT_LOAD */
+        uint64_t va = rd64(ph + 16, 0), ms = rd64(ph + 40, 0);
+        if (ms == 0) continue;
+        lo[n] = va & ~0xFFFULL;
+        hi[n] = (va + ms - 1) & ~0xFFFULL;
+        n++;
+    }
+    int rc = (n == 0) ? 1 : 0;
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            if (!(hi[i] < lo[j] || hi[j] < lo[i])) {
+                fprintf(stderr, "PT_LOAD page overlap: [0x%llx..0x%llx] vs [0x%llx..0x%llx]\n",
+                        (unsigned long long)lo[i], (unsigned long long)hi[i],
+                        (unsigned long long)lo[j], (unsigned long long)hi[j]);
+                rc = 1;
+            }
+        }
+    }
+    free(b); return rc;
+}
+
+static int chk_elf_bytes_at_sec(const char *path, int be, const char *sec_name,
+                                uint64_t off, uint32_t want_u32, int check_byte) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 64) return 1;
+    uint64_t shoff = rd64(b + 40, be);
+    uint16_t shent = rd16(b + 58, be), shnum = rd16(b + 60, be), shstr = rd16(b + 62, be);
+    const uint8_t *ss = b + shoff + (size_t)shstr * shent;
+    const char *stab = (const char *)(b + rd64(ss + 24, be));
+    int rc = 1;
+    for (int i = 0; i < shnum; ++i) {
+        const uint8_t *sh = b + shoff + (size_t)i * shent;
+        const char *nm = stab + rd32(sh, be);
+        if (strcmp(nm, sec_name) == 0) {
+            uint64_t foff = rd64(sh + 24, be);
+            uint64_t sz   = rd64(sh + 32, be);
+            if (check_byte == -1) {
+                /* Just check section exists and has non-zero size (or size == want_u32) */
+                rc = (sz == want_u32) ? 0 : 1;
+            } else if (check_byte) {
+                uint8_t got = b[foff + off];
+                if (got == (uint8_t)want_u32) rc = 0;
+                else fprintf(stderr, "%s+%llu: got 0x%02x want 0x%02x\n", sec_name, (unsigned long long)off, got, want_u32);
+            } else {
+                uint32_t got = rd32(b + foff + off, be);
+                if (got == want_u32) rc = 0;
+                else fprintf(stderr, "%s+%llu: got 0x%08x want 0x%08x\n", sec_name, (unsigned long long)off, got, want_u32);
+            }
+            break;
+        }
+    }
+    free(b); return rc;
+}
+
+static int chk_elf_tls(const char *path) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 64) return 1;
+    uint64_t phoff = rd64(b + 32, 0);
+    uint16_t phent = rd16(b + 54, 0), phnum = rd16(b + 56, 0);
+    int found = 0; uint64_t tls_al = 0, tls_ms = 0;
+    for (int i = 0; i < phnum; ++i) {
+        const uint8_t *ph = b + phoff + (size_t)i * phent;
+        if (rd32(ph, 0) == 7 /* PT_TLS */) {
+            found = 1;
+            tls_ms = rd64(ph + 40, 0);
+            tls_al = rd64(ph + 48, 0);
+        }
+    }
+    int rc = (found && tls_al == 32 && tls_ms == 12) ? 0 : 1;
+    if (rc) fprintf(stderr, "PT_TLS mismatch: found=%d al=%llu ms=%llu\n", found, (unsigned long long)tls_al, (unsigned long long)tls_ms);
+    free(b);
+    if (rc) return rc;
+    /* Also verify TPOFF32 = -32 (0xFFFFFFE0) at .text+0 */
+    return chk_elf_bytes_at_sec(path, 0, ".text", 0, 0xFFFFFFE0u, 0);
+}
+
+static int chk_macho_reg(const char *path) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 32) return 1;
+    uint32_t ncmds = rd32(b + 16, 0);
+    size_t pos = 32;
+    int tdata_idx = -1, tbss_idx = -1, saw_dead = 0, const_in_dconst = 0, has_got = 0;
+    int gdata_sect_ord = -1, sym_gdata_nsect = -1;
+    uint32_t symoff = 0, nsyms = 0, stroff = 0;
+    int sec_ord = 0;
+    for (uint32_t ci = 0; ci < ncmds && pos + 8 <= len; ++ci) {
+        uint32_t cmd = rd32(b + pos, 0), sz = rd32(b + pos + 4, 0);
+        if (cmd == 0x19) {
+            char seg[17]; memcpy(seg, b + pos + 8, 16); seg[16] = 0;
+            uint32_t ns = rd32(b + pos + 64, 0);
+            for (uint32_t si = 0; si < ns; ++si) {
+                sec_ord++;
+                const uint8_t *sh = b + pos + 72 + (size_t)si * 80;
+                char sn[17], sgn[17];
+                memcpy(sn, sh, 16); sn[16] = 0;
+                memcpy(sgn, sh + 16, 16); sgn[16] = 0;
+                if (strcmp(sn, "__dead") == 0) saw_dead = 1;
+                if (strcmp(sn, "__const") == 0 && strcmp(seg, "__DATA_CONST") == 0) const_in_dconst = 1;
+                if (strcmp(sn, "__got") == 0 && strcmp(seg, "__DATA_CONST") == 0) has_got = 1;
+                if (strcmp(sn, "__data") == 0 && strcmp(seg, "__DATA") == 0) gdata_sect_ord = sec_ord;
+                if (strcmp(sn, "__thread_data") == 0) tdata_idx = (int)si;
+                if (strcmp(sn, "__thread_bss") == 0)  tbss_idx  = (int)si;
+            }
+        } else if (cmd == 2) {
+            symoff = rd32(b + pos + 8, 0); nsyms = rd32(b + pos + 12, 0); stroff = rd32(b + pos + 16, 0);
+        }
+        pos += sz;
+    }
+    for (uint32_t k = 0; k < nsyms; ++k) {
+        const uint8_t *nl = b + symoff + (size_t)k * 16;
+        const char *nm = (const char *)(b + stroff + rd32(nl, 0));
+        if (strcmp(nm, "_gdata") == 0) sym_gdata_nsect = nl[5];
+    }
+    int rc = 0;
+    if (tdata_idx < 0 || tbss_idx != tdata_idx + 1) { fprintf(stderr, "TLV not adjacent: %d vs %d\n", tdata_idx, tbss_idx); rc = 1; }
+    if (saw_dead) { fprintf(stderr, "__dead not stripped\n"); rc = 1; }
+    if (!const_in_dconst) { fprintf(stderr, "__const not moved to __DATA_CONST\n"); rc = 1; }
+    if (!has_got) { fprintf(stderr, "local GOT missing\n"); rc = 1; }
+    if (gdata_sect_ord <= 1 || sym_gdata_nsect != gdata_sect_ord) {
+        fprintf(stderr, "LC_SYMTAB n_sect mismatch: got %d want %d\n", sym_gdata_nsect, gdata_sect_ord);
+        rc = 1;
+    }
+    free(b); return rc;
+}
+
+static int chk_pe_reg(const char *path) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 0x200) return 1;
+    uint32_t pe = rd32(b + 0x3c, 0);
+    uint16_t nsec = rd16(b + pe + 6, 0);
+    uint32_t baserel_rva = rd32(b + pe + 24 + 112 + 5 * 8, 0);
+    uint32_t imp_rva = rd32(b + pe + 24 + 112 + 1 * 8, 0);
+    uint32_t sh_off = pe + 24 + 240;
+    int rc = 0;
+    uint32_t data_foff = 0, data_rva = 0, idata_foff = 0, idata_rva = 0;
+    for (uint16_t i = 0; i < nsec; ++i) {
+        const uint8_t *sh = b + sh_off + (size_t)i * 40;
+        if (memcmp(sh, ".data\0\0\0", 8) == 0) { data_rva = rd32(sh + 12, 0); data_foff = rd32(sh + 20, 0); }
+        if (memcmp(sh, ".idata\0\0", 8) == 0) { idata_rva = rd32(sh + 12, 0); idata_foff = rd32(sh + 20, 0); }
+    }
+    if (data_foff == 0 || idata_foff == 0 || imp_rva == 0) { fprintf(stderr, "missing PE sections\n"); free(b); return 1; }
+    /* .data+0 must hold 0x12345 (abs symbol), .data+8 == section 2, .data+12 == data_rva - 4 (neg addend ADDR32NB) */
+    uint64_t abs_v = rd64(b + data_foff, 0);
+    uint16_t sec_n = rd16(b + data_foff + 8, 0);
+    uint32_t nb_v  = rd32(b + data_foff + 12, 0);
+    if (abs_v != 0x12345ULL) { fprintf(stderr, "ABS64 got 0x%llx\n", (unsigned long long)abs_v); rc = 1; }
+    if (baserel_rva != 0) { fprintf(stderr, "unexpected basereloc emitted for ABS symbol\n"); rc = 1; }
+    if (sec_n != 2) { fprintf(stderr, "IMAGE_REL_AMD64_SECTION got %u want 2\n", sec_n); rc = 1; }
+    if (nb_v != data_rva - 4u) { fprintf(stderr, "IMAGE_REL_AMD64_ADDR32NB(-4) got 0x%x want 0x%x\n", nb_v, data_rva - 4u); rc = 1; }
+    /* Exactly 1 import descriptor (KERNEL32.dll), NOT 2 (UNUSED.dll must be omitted!) */
+    uint32_t d0_name = rd32(b + idata_foff + 12, 0);
+    uint32_t d1_name = rd32(b + idata_foff + 20 + 12, 0);
+    if (d0_name == 0 || d1_name != 0) { fprintf(stderr, "unexpected import descriptors: d0=%u d1=%u\n", d0_name, d1_name); rc = 1; }
+    else {
+        const char *dn = (const char *)(b + idata_foff + (d0_name - idata_rva));
+        if (strcmp(dn, "KERNEL32.dll") != 0) { fprintf(stderr, "wrong DLL '%s'\n", dn); rc = 1; }
+    }
+    free(b); return rc;
+}
+
+static int chk_pe_text_u32(const char *path, uint32_t off, uint32_t want) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 0x200) return 1;
+    uint32_t pe = rd32(b + 0x3c, 0);
+    uint32_t sh_off = pe + 24 + 240;
+    uint32_t t_foff = rd32(b + sh_off + 20, 0);
+    uint32_t got = rd32(b + t_foff + off, 0);
+    int rc = (got == want) ? 0 : 1;
+    if (rc) fprintf(stderr, "PE .text+%u got 0x%08x want 0x%08x\n", off, got, want);
+    free(b); return rc;
+}
+
+static int chk_pe_text_vsz(const char *path, uint32_t want) {
+    size_t len = 0; uint8_t *b = read_file(path, &len);
+    if (!b || len < 0x200) return 1;
+    uint32_t pe = rd32(b + 0x3c, 0);
+    uint32_t sh_off = pe + 24 + 240;
+    uint32_t vsz = rd32(b + sh_off + 8, 0);
+    int rc = (vsz == want) ? 0 : 1;
+    if (rc) fprintf(stderr, "PE .text VirtualSize got %u want %u\n", vsz, want);
+    free(b); return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    if (strcmp(argv[1], "gen") == 0) return cmd_gen(argv[2]);
+    if (strcmp(argv[1], "elf-no-overlap") == 0) return chk_elf_no_page_overlap(argv[2]);
+    if (strcmp(argv[1], "elf-u32") == 0 && argc >= 7)
+        return chk_elf_bytes_at_sec(argv[2], atoi(argv[3]), argv[4], (uint64_t)strtoull(argv[5], NULL, 0), (uint32_t)strtoul(argv[6], NULL, 0), 0);
+    if (strcmp(argv[1], "elf-u8") == 0 && argc >= 7)
+        return chk_elf_bytes_at_sec(argv[2], atoi(argv[3]), argv[4], (uint64_t)strtoull(argv[5], NULL, 0), (uint32_t)strtoul(argv[6], NULL, 0), 1);
+    if (strcmp(argv[1], "elf-secsz") == 0 && argc >= 6)
+        return chk_elf_bytes_at_sec(argv[2], atoi(argv[3]), argv[4], 0, (uint32_t)strtoul(argv[5], NULL, 0), -1);
+    if (strcmp(argv[1], "elf-tls") == 0) return chk_elf_tls(argv[2]);
+    if (strcmp(argv[1], "macho-reg") == 0) return chk_macho_reg(argv[2]);
+    if (strcmp(argv[1], "pe-reg") == 0) return chk_pe_reg(argv[2]);
+    if (strcmp(argv[1], "pe-text-u32") == 0 && argc >= 5)
+        return chk_pe_text_u32(argv[2], (uint32_t)strtoul(argv[3], NULL, 0), (uint32_t)strtoul(argv[4], NULL, 0));
+    if (strcmp(argv[1], "pe-text-vsz") == 0 && argc >= 4)
+        return chk_pe_text_vsz(argv[2], (uint32_t)strtoul(argv[3], NULL, 0));
+    return 2;
+}
+EOF
+cc -std=c99 -O2 -Wall -Wextra -Werror "$TMP_DIR/ld_reg_tool.c" -o "$REG_TOOL"
+"$REG_TOOL" gen "$TMP_DIR"
+
+# 7a. ELF .got + .bss page-overlap check (default layout AND script layout)
+cat > "$TMP_DIR/got_bss.ld" << 'EOF'
+SECTIONS {
+    . = 0x400000;
+    .text : { *(.text) }
+    .data : { *(.data) }
+    .bss (NOLOAD) : { *(.bss) }
+}
+EOF
+if "$PIRLD" "$TMP_DIR/reg_got_bss.o" -o "$TMP_DIR/reg_got_def.elf" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-no-overlap "$TMP_DIR/reg_got_def.elf" 2>>"$TMP_DIR/err.txt" && \
+   "$PIRLD" -T "$TMP_DIR/got_bss.ld" "$TMP_DIR/reg_got_bss.o" -o "$TMP_DIR/reg_got_sc.elf" 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-no-overlap "$TMP_DIR/reg_got_sc.elf" 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "ELF .got + .bss page-overlap check failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7b. Linker script: ENTRY(), KEEP(*(*text_keep*)), *(COMMON) without NOLOAD, octal, ^ vs |, unary -
+cat > "$TMP_DIR/reg_script.ld" << 'EOF'
+ENTRY(custom_entry)
+SECTIONS {
+    . = 0x400000;
+    oct_val = 0100;
+    prec_val = 1 | 2 ^ 3;
+    neg_min = -0x8000000000000000;
+    .text : {
+        *(.text)
+        KEEP(*(*text_keep*))
+    }
+    .bss : {
+        *(COMMON)
+    }
+}
+EOF
+if "$PIRLD" -T "$TMP_DIR/reg_script.ld" --gc-sections "$TMP_DIR/reg_script.o" -o "$TMP_DIR/reg_script.elf" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-secsz "$TMP_DIR/reg_script.elf" 0 ".text" 12 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_script.elf" 0 ".text" 8 0xefbeadde 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "Linker script KEEP/COMMON/ENTRY/glob regression failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7c. Script PHDRS with empty leading PHDR
+cat > "$TMP_DIR/reg_phdrs.ld" << 'EOF'
+ENTRY(custom_entry)
+PHDRS {
+    unused PT_NULL;
+    text   PT_LOAD FLAGS(5);
+}
+SECTIONS {
+    .text 0x400000 : {
+        *(.text)
+        KEEP(*(*text_keep*))
+    } :text
+}
+EOF
+if "$PIRLD" -T "$TMP_DIR/reg_phdrs.ld" "$TMP_DIR/reg_script.o" -o "$TMP_DIR/reg_phdrs.elf" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_phdrs.elf" 0 ".text" 8 0xefbeadde 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "Script PHDRS with empty leading PHDR failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7d. Unified ELF TLS layout (empty .tdata + align-32 .tbss)
+if "$PIRLD" "$TMP_DIR/reg_tls.o" -o "$TMP_DIR/reg_tls.elf" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-tls "$TMP_DIR/reg_tls.elf" 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "Unified ELF TLS layout check failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7e. SPARC R_SPARC_WDISP16, LoongArch TLS_LE_HI20/HI20_R + ADD6/SUB6, & AAELF64 signed ABS32/ABS16
+if "$PIRLD" "$TMP_DIR/reg_sparc_wdisp16.o" -o "$TMP_DIR/reg_sparc.elf" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_sparc.elf" 1 ".text" 0 0x00C44004 2>>"$TMP_DIR/err.txt" && \
+   "$PIRLD" "$TMP_DIR/reg_larch.o" -o "$TMP_DIR/reg_larch.elf" 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_larch.elf" 0 ".text" 0 0x00000000 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_larch.elf" 0 ".text" 4 0x00000020 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u8  "$TMP_DIR/reg_larch.elf" 0 ".text" 8 0xCF 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u8  "$TMP_DIR/reg_larch.elf" 0 ".text" 9 0xB8 2>>"$TMP_DIR/err.txt" && \
+   "$PIRLD" "$TMP_DIR/reg_a64_sabs.o" -o "$TMP_DIR/reg_a64_sabs.elf" 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_a64_sabs.elf" 0 ".text" 0 0xFFFFFFFC 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" elf-u32 "$TMP_DIR/reg_a64_sabs.elf" 0 ".text" 4 0x0000FFFC 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "SPARC WDISP16 / LoongArch / AAELF64 ABS32 reloc regression failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7f. Mach-O TLV adjacency, __TEXT,__const -> __DATA_CONST, local GOT, LC_SYMTAB n_sect, -dead_strip, .tbd re-exports:
+cat > "$TMP_DIR/reg_test.tbd" << 'EOF'
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, x86_64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-macos, x86_64-macos ]
+    symbols: [ _printf ]
+    re-exports:
+      - '/usr/lib/system/libsystem_c.dylib'
+...
+EOF
+if "$PIRLD" -arch arm64 -dead_strip -e main "$TMP_DIR/reg_macho.o" "$TMP_DIR/reg_test.tbd" -o "$TMP_DIR/reg_macho.out" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" macho-reg "$TMP_DIR/reg_macho.out" 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "Mach-O TLV/GOT/const/n_sect/dead_strip regression failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7g. PE weak alias to import/COMMON, precomputed section numbers, ABS no basereloc, unused DLL omitted, ARM64 q-reg SECREL_LOW12L, COMDAT discard
+if "$PIRLD" /OUT:"$TMP_DIR/reg_pe.exe" /ENTRY:main \
+        --dll-import=KERNEL32.dll:ExitProcess --dll-import=UNUSED.dll:GhostSym \
+        "$TMP_DIR/reg_pe.obj" 2>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" pe-reg "$TMP_DIR/reg_pe.exe" 2>>"$TMP_DIR/err.txt" && \
+   "$PIRLD" /OUT:"$TMP_DIR/reg_pe_a64.exe" /ENTRY:main "$TMP_DIR/reg_pe_a64_q.obj" 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" pe-text-u32 "$TMP_DIR/reg_pe_a64.exe" 0 0x3DC01400 2>>"$TMP_DIR/err.txt" && \
+   "$PIRLD" /OUT:"$TMP_DIR/reg_comdat.exe" /ENTRY:main "$TMP_DIR/reg_comdat_0.obj" "$TMP_DIR/reg_comdat_1.obj" 2>>"$TMP_DIR/err.txt" && \
+   "$REG_TOOL" pe-text-vsz "$TMP_DIR/reg_comdat.exe" 24 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "PE weak-alias/secnum/ABS/ARM64-SECREL/COMDAT regression failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7h. Archive entry seeding (entry symbol _start lives only inside archive)
+rm -f "$TMP_DIR/reg_entry_only.a"
+ar rcS "$TMP_DIR/reg_entry_only.a" "$TMP_DIR/c_rv64.o" "$TMP_DIR/u_rv64.o" 2>/dev/null || \
+    ar rcs "$TMP_DIR/reg_entry_only.a" "$TMP_DIR/c_rv64.o" "$TMP_DIR/u_rv64.o"
+if "$PIRLD" "$TMP_DIR/reg_entry_only.a" -o "$TMP_DIR/reg_entry_only.elf" 2>"$TMP_DIR/err.txt" && \
+   "$CHK_BIN" elf "$TMP_DIR/reg_entry_only.elf" 2 1 243 2>>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "Archive entry seeding regression failed: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7i. Malformed/truncated object, archive, cyclic weak, cyclic export trie, and reloc overflow bounds checks under ASan/UBSan
+for bad in bad_entsz.o bad_reloc_oob.o bad_a64_ovf.o bad_ar_symdef.a bad_ar_sym64.a bad_ar_bsd_ext.a bad_cyclic.dylib bad_pe_cycle.obj; do
+    if "$PIRLD" "$TMP_DIR/$bad" -o "$TMP_DIR/bad_out.bin" 2>"$TMP_DIR/bad.err"; then
+        fail "expected failure on malformed input $bad, but pirld succeeded"
+    else
+        pass
+    fi
+done
+# Unterminated shstrtab must NOT crash/ASan-abort (should link cleanly with bounded pir_strtab_dup)
+if "$PIRLD" "$TMP_DIR/bad_nonul.o" -o "$TMP_DIR/bad_nonul.elf" 2>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "unterminated shstrtab object failed unexpectedly: $(cat "$TMP_DIR/err.txt")"
+fi
+
+# 7j. --wrap=<sym> redirects undefined refs to __wrap_<sym> and __real_<sym> to <sym>
+cat > "$TMP_DIR/wrap_caller.pir" << 'EOF'
+.target "x86_64-unknown-linux-gnu"
+.proc extern @callee () : i32, cc "c"
+.proc export @_start () : i32, cc "c"
+entry:
+    %r = call @callee()
+    ret %r
+.endproc
+EOF
+cat > "$TMP_DIR/wrap_real.pir" << 'EOF'
+.target "x86_64-unknown-linux-gnu"
+.proc export @callee () : i32, cc "c"
+entry:
+    ret 30
+.endproc
+EOF
+cat > "$TMP_DIR/wrap_impl.pir" << 'EOF'
+.target "x86_64-unknown-linux-gnu"
+.proc extern @__real_callee () : i32, cc "c"
+.proc export @__wrap_callee () : i32, cc "c"
+entry:
+    %v = call @__real_callee()
+    %r = add.i32 %v, 12
+    ret %r
+.endproc
+EOF
+if "$PIRC" --target=x86_64-unknown-linux-gnu -O2 --direct-obj -c "$TMP_DIR/wrap_caller.pir" -o "$TMP_DIR/wrap_caller.o" && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu -O2 --direct-obj -c "$TMP_DIR/wrap_real.pir"   -o "$TMP_DIR/wrap_real.o" && \
+   "$PIRC" --target=x86_64-unknown-linux-gnu -O2 --direct-obj -c "$TMP_DIR/wrap_impl.pir"   -o "$TMP_DIR/wrap_impl.o" && \
+   "$PIRLD" --wrap=callee "$TMP_DIR/wrap_caller.o" "$TMP_DIR/wrap_real.o" "$TMP_DIR/wrap_impl.o" -o "$TMP_DIR/wrap_test.elf" 2>"$TMP_DIR/err.txt"; then
+    pass
+else
+    fail "ELF --wrap=callee link failed: $(cat "$TMP_DIR/err.txt")"
+fi
+if [ "$PIR_HOST_OS" = "Darwin" ] && [ -n "$SDK_PATH" ]; then
+    cat > "$TMP_DIR/mac_wrap_caller.pir" << 'EOF'
+.target "aarch64-apple-darwin"
+.proc extern @callee () : i32, cc "c"
+.proc export @main () : i32, cc "c"
+entry:
+    %r = call @callee()
+    ret %r
+.endproc
+EOF
+    cat > "$TMP_DIR/mac_wrap_real.pir" << 'EOF'
+.target "aarch64-apple-darwin"
+.proc export @callee () : i32, cc "c"
+entry:
+    ret 30
+.endproc
+EOF
+    cat > "$TMP_DIR/mac_wrap_impl.pir" << 'EOF'
+.target "aarch64-apple-darwin"
+.proc extern @__real_callee () : i32, cc "c"
+.proc export @__wrap_callee () : i32, cc "c"
+entry:
+    %v = call @__real_callee()
+    %r = add.i32 %v, 12
+    ret %r
+.endproc
+EOF
+    if "$PIRC" --target=aarch64-apple-darwin -O2 --direct-obj -c "$TMP_DIR/mac_wrap_caller.pir" -o "$TMP_DIR/mac_wrap_caller.o" && \
+       "$PIRC" --target=aarch64-apple-darwin -O2 --direct-obj -c "$TMP_DIR/mac_wrap_real.pir"   -o "$TMP_DIR/mac_wrap_real.o" && \
+       "$PIRC" --target=aarch64-apple-darwin -O2 --direct-obj -c "$TMP_DIR/mac_wrap_impl.pir"   -o "$TMP_DIR/mac_wrap_impl.o" && \
+       "$PIRLD" -arch arm64 -syslibroot "$SDK_PATH" -lSystem --wrap=_callee \
+           "$TMP_DIR/mac_wrap_caller.o" "$TMP_DIR/mac_wrap_real.o" "$TMP_DIR/mac_wrap_impl.o" \
+           -o "$TMP_DIR/mac_wrap_test" 2>"$TMP_DIR/err.txt"; then
+        set +e
+        "$TMP_DIR/mac_wrap_test"
+        wrc=$?
+        set -e
+        if [ "$wrc" -eq 42 ]; then pass
+        else fail "Mach-O --wrap=_callee returned $wrc (expected 42)"; fi
+    else
+        fail "Mach-O --wrap=_callee link failed: $(cat "$TMP_DIR/err.txt")"
+    fi
+fi
+
 echo "=== PIR Universal Linker Gate: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

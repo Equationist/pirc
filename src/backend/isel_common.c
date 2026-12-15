@@ -1865,17 +1865,31 @@ static uint8_t vprop_eval_inst(const PirInst *ins, PirInstId iid,
         case PIR_OP_SHR:
             if (ins->operand_count >= 2u) {
                 uint8_t p0 = vprop_of_operand(&ins->operands[0], props, nv);
-                if (ins->operands[1].kind == PIR_OPER_IMM_INT) {
-                    uint64_t sh = pir_isel_eval_imm_u64(&ins->operands[1]);
-                    uint32_t bits = (uint32_t)w * 8u;
-                    if (sh < bits) {
-                        uint32_t rem = bits - (uint32_t)sh;
-                        if (rem <= 8u)       p |= (uint8_t)PIR_VPROP_ZEXT8;
-                        else if (rem <= 16u) p |= (uint8_t)PIR_VPROP_ZEXT16;
-                        else if (rem <= 32u) p |= (uint8_t)PIR_VPROP_ZEXT32;
+                if (native_32bit_sext && w == 4u) {
+                    p = (uint8_t)PIR_VPROP_SEXT32;
+                    if (ins->operands[1].kind == PIR_OPER_IMM_INT) {
+                        uint32_t sh = (uint32_t)(pir_isel_eval_imm_u64(&ins->operands[1]) & 31u);
+                        if (sh > 0u) {
+                            uint32_t rem = 32u - sh;
+                            p |= (uint8_t)PIR_VPROP_ZEXT32;
+                            if (rem <= 8u)       p |= (uint8_t)PIR_VPROP_ZEXT8;
+                            else if (rem <= 16u) p |= (uint8_t)PIR_VPROP_ZEXT16;
+                        }
                     }
+                    p |= (uint8_t)(p0 & (PIR_VPROP_ZEXT8 | PIR_VPROP_ZEXT16));
+                } else {
+                    if (ins->operands[1].kind == PIR_OPER_IMM_INT) {
+                        uint64_t sh = pir_isel_eval_imm_u64(&ins->operands[1]);
+                        uint32_t bits = (uint32_t)w * 8u;
+                        if (sh < bits) {
+                            uint32_t rem = bits - (uint32_t)sh;
+                            if (rem <= 8u)       p |= (uint8_t)PIR_VPROP_ZEXT8;
+                            else if (rem <= 16u) p |= (uint8_t)PIR_VPROP_ZEXT16;
+                            else if (rem <= 32u) p |= (uint8_t)PIR_VPROP_ZEXT32;
+                        }
+                    }
+                    p |= (uint8_t)(p0 & (PIR_VPROP_ZEXT8 | PIR_VPROP_ZEXT16 | PIR_VPROP_ZEXT32));
                 }
-                p |= (uint8_t)(p0 & (PIR_VPROP_ZEXT8 | PIR_VPROP_ZEXT16 | PIR_VPROP_ZEXT32));
                 p = vprop_close(p);
             }
             break;

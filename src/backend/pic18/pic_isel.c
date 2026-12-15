@@ -709,7 +709,7 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg sz  = mat_op(c, &inst->operands[0], loc);
             uint32_t al = (inst->align > 2u) ? inst->align : 2u;
-            if (al > 16u) al = 16u;
+            if (al > 32768u) al = 32768u;
             MVReg rounded = new_gp(c), mask_v = new_gp(c);
             emit(c, minst_make_3(MI_AVR_ADDI, 2u, loc,
                 mop_vreg_def(rounded), mop_vreg_use(sz), mop_imm((int64_t)(al - 1u))));

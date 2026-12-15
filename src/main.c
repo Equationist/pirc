@@ -277,6 +277,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
         return false;
     }
     if (pid == 0) {
+#if defined(__APPLE__)
         if (target && target->os == PIR_OS_MACOS &&
             (target->arch == PIR_ARCH_X86_64 || target->arch == PIR_ARCH_ARM64)) {
             const char *extra[2] = { "-arch",
@@ -284,6 +285,7 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             exec_asm_cc("cc", NULL, extra, 2u, asm_path, obj_path);
             _exit(127);
         }
+#endif
         if (target && is_native_host_target(target)) {
             const char *native_extra[1] = { NULL };
             size_t n_native = 0u;

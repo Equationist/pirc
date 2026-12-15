@@ -304,6 +304,7 @@ pub const FuncGen = struct {
 
     /// Mask unsigned or sign-extend signed non-power-of-two integer widths (`u1`, `u3`, `i5`, `u24`, ...).
     fn normalizeInt(self: *FuncGen, reg: []const u8, ty: Type) ![]const u8 {
+        if (ty.zigTypeTag(self.zcu) == .vector) return reg;
         const bits = self.mod.intBitWidth(ty);
         if (bits == 0) return reg;
         const sc = ScalarTy.intForBits(bits);
@@ -338,11 +339,13 @@ pub const FuncGen = struct {
     }
 
     fn coerceIntWidth(self: *FuncGen, reg: []const u8, src_ty: Type, dst_sc: ScalarTy) ![]const u8 {
-        const src_bits = self.mod.intBitWidth(src_ty);
-        const src_sc = ScalarTy.intForBits(@max(src_bits, 1));
+        const src_sc = switch (self.mod.classifyType(src_ty)) {
+            .scalar => |sc| sc,
+            else => ScalarTy.intForBits(@max(self.mod.intBitWidth(src_ty), 1)),
+        };
         if (src_sc == dst_sc) return reg;
-        const src_w = src_sc.bitWidth(self.mod.ptr_bits);
-        const dst_w = dst_sc.bitWidth(self.mod.ptr_bits);
+        const src_w = src_sc.vecElem().bitWidth(self.mod.ptr_bits);
+        const dst_w = dst_sc.vecElem().bitWidth(self.mod.ptr_bits);
         const r = try self.freshReg();
         if (dst_w > src_w) {
             const op = if (self.mod.isSignedInt(src_ty)) "sext" else "zext";
@@ -1242,6 +1245,43 @@ pub const FuncGen = struct {
         try self.storeValueToPtr(ep, .{ .reg = elem_reg }, elem_ty, self.mod.getAlignBytes(elem_ty));
     }
 
+    const VecBuilder = struct {
+        dst_ty: Type,
+        vec_sc: ?ScalarTy,
+        acc_or_slot: []const u8,
+        is_bool: bool,
+
+        fn init(fg: *FuncGen, dst_ty: Type) !VecBuilder {
+            const rep = fg.mod.classifyType(dst_ty);
+            if (rep == .scalar and rep.scalar.isVec()) {
+                return .{ .dst_ty = dst_ty, .vec_sc = rep.scalar, .acc_or_slot = "", .is_bool = false };
+            }
+            const elem_ty = dst_ty.childType(fg.zcu);
+            const is_bool = elem_ty.zigTypeTag(fg.zcu) == .bool;
+            const slot = try fg.emitEntryAlloca(dst_ty.abiSize(fg.zcu), fg.mod.getAlignBytes(dst_ty));
+            if (is_bool) try fg.emitZeroMem(slot, dst_ty.abiSize(fg.zcu), fg.mod.getAlignBytes(dst_ty));
+            return .{ .dst_ty = dst_ty, .vec_sc = null, .acc_or_slot = slot, .is_bool = is_bool };
+        }
+
+        fn setLane(self: *VecBuilder, fg: *FuncGen, lane: u64, elem_reg: []const u8) !void {
+            if (self.vec_sc) |sc| {
+                const next = try fg.freshReg();
+                if (lane == 0) {
+                    try fg.body.print("    {s} = splat.{s} {s}\n", .{ next, sc.name(), elem_reg });
+                } else {
+                    try fg.body.print("    {s} = insert.{s} {s}, {s}, {d}\n", .{ next, sc.name(), self.acc_or_slot, elem_reg, lane });
+                }
+                self.acc_or_slot = next;
+            } else {
+                try fg.storeAggVecLane(self.acc_or_slot, self.dst_ty, lane, elem_reg, self.is_bool);
+            }
+        }
+
+        fn finish(self: *const VecBuilder) Val {
+            return .{ .reg = self.acc_or_slot };
+        }
+    };
+
     const ArithKind = enum { add, sub, mul, div_float };
 
     fn emitBinArithReg(self: *FuncGen, lhs: []const u8, rhs: []const u8, ty: Type, sc: ScalarTy, kind: ArithKind, optimized: bool) ![]const u8 {
@@ -1317,21 +1357,18 @@ pub const FuncGen = struct {
         return .{ .reg = try self.normalizeInt(r, ty) };
     }
 
-    fn emitDivFloor(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
-        const sc = self.expectScalar(ty, "div_floor");
-        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
-        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+    fn emitDivFloorScalar(self: *FuncGen, lhs: []const u8, rhs: []const u8, ty: Type, sc: ScalarTy) ![]const u8 {
         if (sc.isFloat()) {
             const q = try self.freshReg();
             const r = try self.freshReg();
             try self.body.print("    {s} = fdiv.{s} {s}, {s}\n", .{ q, sc.name(), lhs, rhs });
             try self.body.print("    {s} = floor.{s} {s}\n", .{ r, sc.name(), q });
-            return .{ .reg = r };
+            return r;
         }
         if (!self.mod.isSignedInt(ty)) {
             const r = try self.freshReg();
             try self.body.print("    {s} = div_u.{s} {s}, {s}\n", .{ r, sc.name(), lhs, rhs });
-            return .{ .reg = try self.normalizeInt(r, ty) };
+            return try self.normalizeInt(r, ty);
         }
         // Signed floor division: q = lhs / rhs; r = lhs % rhs; if (r != 0 && (lhs ^ rhs) < 0) q - 1 else q
         const q = try self.freshReg();
@@ -1350,13 +1387,32 @@ pub const FuncGen = struct {
         try self.body.print("    {s} = and.i8 {s}, {s}\n", .{ adj, rem_nz, neg_sign });
         try self.body.print("    {s} = sub.{s} {s}, 1\n", .{ q_minus, sc.name(), q });
         try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), adj, q_minus, q });
-        return .{ .reg = try self.normalizeInt(res, ty) };
+        return try self.normalizeInt(res, ty);
     }
 
-    fn emitMod(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
-        const sc = self.expectScalar(ty, "mod");
+    fn emitDivFloor(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
         const lhs = (try self.resolveRef(bin.lhs)).expectReg();
         const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        if (ty.zigTypeTag(self.zcu) == .vector) {
+            const len = ty.vectorLen(self.zcu);
+            const elem_ty = ty.childType(self.zcu);
+            const elem_sc = self.expectScalar(elem_ty, "div_floor");
+            var vb = try VecBuilder.init(self, ty);
+            for (0..len) |lane| {
+                const l = try self.loadVecLane(lhs, ty, lane);
+                const r = try self.loadVecLane(rhs, ty, lane);
+                const res = try self.emitDivFloorScalar(l, r, elem_ty, elem_sc);
+                try vb.setLane(self, lane, res);
+            }
+            return vb.finish();
+        }
+        const sc = self.expectScalar(ty, "div_floor");
+        return .{ .reg = try self.emitDivFloorScalar(lhs, rhs, ty, sc) };
+    }
+
+    fn emitModScalar(self: *FuncGen, lhs: []const u8, rhs: []const u8, ty: Type, sc: ScalarTy) ![]const u8 {
         if (sc.isFloat()) {
             // mod(a, b) = rem(a, b); if (rem < 0) rem + b else rem
             const rval = (try self.callFloatMath2Reg(lhs, rhs, sc, "fmodf", "fmod")).expectReg();
@@ -1366,12 +1422,12 @@ pub const FuncGen = struct {
             try self.body.print("    {s} = fcmp_olt.{s} {s}, 0.0\n", .{ is_neg, sc.name(), rval });
             try self.body.print("    {s} = fadd.{s} {s}, {s}\n", .{ sum, sc.name(), rval, rhs });
             try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), is_neg, sum, rval });
-            return .{ .reg = res };
+            return res;
         }
         if (!self.mod.isSignedInt(ty)) {
             const r = try self.freshReg();
             try self.body.print("    {s} = rem_u.{s} {s}, {s}\n", .{ r, sc.name(), lhs, rhs });
-            return .{ .reg = try self.normalizeInt(r, ty) };
+            return try self.normalizeInt(r, ty);
         }
         // Signed Euclidean mod (rhs > 0): rem = lhs % rhs; if (rem < 0) rem + rhs else rem
         const rem = try self.freshReg();
@@ -1382,7 +1438,29 @@ pub const FuncGen = struct {
         try self.body.print("    {s} = cmp_lt_s.{s} {s}, 0\n", .{ is_neg, sc.name(), rem });
         try self.body.print("    {s} = add.{s} {s}, {s}\n", .{ sum, sc.name(), rem, rhs });
         try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), is_neg, sum, rem });
-        return .{ .reg = try self.normalizeInt(res, ty) };
+        return try self.normalizeInt(res, ty);
+    }
+
+    fn emitMod(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs = (try self.resolveRef(bin.rhs)).expectReg();
+        if (ty.zigTypeTag(self.zcu) == .vector) {
+            const len = ty.vectorLen(self.zcu);
+            const elem_ty = ty.childType(self.zcu);
+            const elem_sc = self.expectScalar(elem_ty, "mod");
+            var vb = try VecBuilder.init(self, ty);
+            for (0..len) |lane| {
+                const l = try self.loadVecLane(lhs, ty, lane);
+                const r = try self.loadVecLane(rhs, ty, lane);
+                const res = try self.emitModScalar(l, r, elem_ty, elem_sc);
+                try vb.setLane(self, lane, res);
+            }
+            return vb.finish();
+        }
+        const sc = self.expectScalar(ty, "mod");
+        return .{ .reg = try self.emitModScalar(lhs, rhs, ty, sc) };
     }
 
     const SatKind = enum { add, sub, mul };
@@ -1547,7 +1625,10 @@ pub const FuncGen = struct {
         const rhs = (try self.resolveRef(bin.rhs)).expectReg();
         if (rep == .scalar) {
             const sc = rep.scalar;
-            if (sc.isVec()) {
+            if (!sc.isVec()) {
+                return .{ .reg = try self.emitSatArithScalar(lhs, rhs, ty, kind) };
+            }
+            if (kind == .add or kind == .sub) {
                 const signed = self.mod.isSignedInt(ty);
                 const r = try self.freshReg();
                 const op = switch (kind) {
@@ -1558,29 +1639,25 @@ pub const FuncGen = struct {
                 try self.body.print("    {s} = {s}.{s} {s}, {s}\n", .{ r, op, sc.name(), lhs, rhs });
                 return .{ .reg = r };
             }
-            return .{ .reg = try self.emitSatArithScalar(lhs, rhs, ty, kind) };
         }
         self.requireVector(ty, "sat_arith");
         const len = ty.vectorLen(self.zcu);
         const elem_ty = ty.childType(self.zcu);
-        const slot = try self.emitEntryAlloca(ty.abiSize(self.zcu), self.mod.getAlignBytes(ty));
+        var vb = try VecBuilder.init(self, ty);
         for (0..len) |lane| {
             const l = try self.loadVecLane(lhs, ty, lane);
             const r = try self.loadVecLane(rhs, ty, lane);
             const res = try self.emitSatArithScalar(l, r, elem_ty, kind);
-            try self.storeAggVecLane(slot, ty, lane, res, false);
+            try vb.setLane(self, lane, res);
         }
-        return .{ .reg = slot };
+        return vb.finish();
     }
 
-    fn emitShlSat(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+    fn emitShlSatScalar(self: *FuncGen, lhs: []const u8, rhs_raw: []const u8, ty: Type, rhs_ty: Type) ![]const u8 {
         const sc = self.expectScalar(ty, "shl_sat");
         const bits = self.mod.intBitWidth(ty);
         const signed = self.mod.isSignedInt(ty);
-        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
-        const rhs_ty = self.air.typeOf(bin.rhs, self.ip);
         const rhs_sc = self.expectScalar(rhs_ty, "shl_sat");
-        const rhs_raw = (try self.resolveRef(bin.rhs)).expectReg();
 
         // Compare rhs_raw >= bits in a type at least as wide as rhs_sc (and >= i16 so bits <= 128 fits)
         // BEFORE coercing/truncating rhs to sc, so wide shift counts (e.g. u8 <<| u32) do not wrap!
@@ -1636,7 +1713,30 @@ pub const FuncGen = struct {
 
         const res = try self.freshReg();
         try self.body.print("    {s} = select.{s} {s}, {s}, {s}\n", .{ res, sc.name(), ovf, sat_val, shifted });
-        return .{ .reg = res };
+        return res;
+    }
+
+    fn emitShlSat(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), ty: Type) !Val {
+        const rep = self.mod.classifyType(ty);
+        if (rep == .none) return .none;
+        const lhs = (try self.resolveRef(bin.lhs)).expectReg();
+        const rhs_ty = self.air.typeOf(bin.rhs, self.ip);
+        const rhs_raw = (try self.resolveRef(bin.rhs)).expectReg();
+        if (ty.zigTypeTag(self.zcu) == .vector) {
+            const len = ty.vectorLen(self.zcu);
+            const elem_ty = ty.childType(self.zcu);
+            const rhs_is_vec = rhs_ty.zigTypeTag(self.zcu) == .vector;
+            const rhs_elem_ty = if (rhs_is_vec) rhs_ty.childType(self.zcu) else rhs_ty;
+            var vb = try VecBuilder.init(self, ty);
+            for (0..len) |lane| {
+                const l = try self.loadVecLane(lhs, ty, lane);
+                const r = if (rhs_is_vec) try self.loadVecLane(rhs_raw, rhs_ty, lane) else rhs_raw;
+                const res = try self.emitShlSatScalar(l, r, elem_ty, rhs_elem_ty);
+                try vb.setLane(self, lane, res);
+            }
+            return vb.finish();
+        }
+        return .{ .reg = try self.emitShlSatScalar(lhs, rhs_raw, ty, rhs_ty) };
     }
 
     fn emitOverflowOp(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), tuple_ty: Type, kind: enum { add, sub, mul }) !Val {
@@ -2002,13 +2102,12 @@ pub const FuncGen = struct {
         return .{ .reg = slot };
     }
 
-    fn emitBitCount(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, kind: enum { clz, ctz, popcnt }) !Val {
-        const src_ty = self.air.typeOf(operand, self.ip);
-        const src_sc = self.expectScalar(src_ty, "bit_count");
-        const dst_sc = self.expectScalar(dst_ty, "bit_count");
+    const BitCountKind = enum { clz, ctz, popcnt };
+
+    fn emitBitCountScalar(self: *FuncGen, v_in: []const u8, src_ty: Type, src_sc: ScalarTy, dst_ty: Type, dst_sc: ScalarTy, kind: BitCountKind) ![]const u8 {
         const bits = self.mod.intBitWidth(src_ty);
         const container_bits = src_sc.bitWidth(self.mod.ptr_bits);
-        var v = (try self.resolveRef(operand)).expectReg();
+        var v = v_in;
 
         // Ensure high padding bits are 0 for non-pow2 unsigned/signed widths.
         if (bits < container_bits) {
@@ -2026,7 +2125,7 @@ pub const FuncGen = struct {
                     break :blk s;
                 } else raw;
                 const coerced = try self.coerceIntScalar(adj, src_sc, dst_sc, false);
-                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+                return try self.normalizeInt(coerced, dst_ty);
             },
             .ctz => {
                 if (bits < container_bits) {
@@ -2042,14 +2141,38 @@ pub const FuncGen = struct {
                     try self.body.print("    {s} = ctz.{s} {s}\n", .{ raw, src_sc.name(), v });
                 }
                 const coerced = try self.coerceIntScalar(raw, src_sc, dst_sc, false);
-                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+                return try self.normalizeInt(coerced, dst_ty);
             },
             .popcnt => {
                 try self.body.print("    {s} = popcnt.{s} {s}\n", .{ raw, src_sc.name(), v });
                 const coerced = try self.coerceIntScalar(raw, src_sc, dst_sc, false);
-                return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+                return try self.normalizeInt(coerced, dst_ty);
             },
         }
+    }
+
+    fn emitBitCount(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, kind: BitCountKind) !Val {
+        const dst_rep = self.mod.classifyType(dst_ty);
+        if (dst_rep == .none) return .none;
+        const src_ty = self.air.typeOf(operand, self.ip);
+        const v = (try self.resolveRef(operand)).expectReg();
+        if (dst_ty.zigTypeTag(self.zcu) == .vector) {
+            const len = dst_ty.vectorLen(self.zcu);
+            const src_elem_ty = src_ty.childType(self.zcu);
+            const dst_elem_ty = dst_ty.childType(self.zcu);
+            const src_elem_sc = self.expectScalar(src_elem_ty, "bit_count");
+            const dst_elem_sc = self.expectScalar(dst_elem_ty, "bit_count");
+            var vb = try VecBuilder.init(self, dst_ty);
+            for (0..len) |lane| {
+                const lv = try self.loadVecLane(v, src_ty, lane);
+                const res = try self.emitBitCountScalar(lv, src_elem_ty, src_elem_sc, dst_elem_ty, dst_elem_sc, kind);
+                try vb.setLane(self, lane, res);
+            }
+            return vb.finish();
+        }
+        const src_sc = self.expectScalar(src_ty, "bit_count");
+        const dst_sc = self.expectScalar(dst_ty, "bit_count");
+        return .{ .reg = try self.emitBitCountScalar(v, src_ty, src_sc, dst_ty, dst_sc, kind) };
     }
 
     fn emitByteSwapScalar(self: *FuncGen, v: []const u8, ty: Type, sc: ScalarTy) ![]const u8 {
@@ -2730,16 +2853,41 @@ pub const FuncGen = struct {
         if (dst_rep == .none) return .none;
         const src_ty = self.air.typeOf(operand, self.ip);
         const src_rep = self.mod.classifyType(src_ty);
-        const dst_sc = self.expectScalar(dst_ty, "int_cast");
-        if (src_rep == .none) {
+        if (dst_rep == .scalar and src_rep == .none) {
+            const dst_sc = dst_rep.scalar;
             const r = try self.freshReg();
-            try self.body.print("    {s} = const.{s} 0\n", .{ r, dst_sc.name() });
+            if (dst_sc.isVec()) {
+                try self.body.print("    {s} = splat.{s} 0\n", .{ r, dst_sc.name() });
+            } else {
+                try self.body.print("    {s} = const.{s} 0\n", .{ r, dst_sc.name() });
+            }
             return .{ .reg = r };
         }
-        _ = self.expectScalar(src_ty, "int_cast");
-        const v = (try self.resolveRef(operand)).expectReg();
-        const coerced = try self.coerceIntWidth(v, src_ty, dst_sc);
-        return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+        if (dst_rep == .scalar and src_rep == .scalar) {
+            const v = (try self.resolveRef(operand)).expectReg();
+            const coerced = try self.coerceIntWidth(v, src_ty, dst_rep.scalar);
+            return .{ .reg = try self.normalizeInt(coerced, dst_ty) };
+        }
+        self.requireVector(dst_ty, "int_cast");
+        const len = dst_ty.vectorLen(self.zcu);
+        const src_elem_ty = src_ty.childType(self.zcu);
+        const dst_elem_ty = dst_ty.childType(self.zcu);
+        const dst_elem_sc = self.expectScalar(dst_elem_ty, "int_cast");
+        const v = if (src_rep == .none) "" else (try self.resolveRef(operand)).expectReg();
+        var vb = try VecBuilder.init(self, dst_ty);
+        for (0..len) |lane| {
+            const res = if (src_rep == .none) blk: {
+                const z = try self.freshReg();
+                try self.body.print("    {s} = const.{s} 0\n", .{ z, dst_elem_sc.name() });
+                break :blk z;
+            } else blk: {
+                const lv = try self.loadVecLane(v, src_ty, lane);
+                const coerced = try self.coerceIntWidth(lv, src_elem_ty, dst_elem_sc);
+                break :blk try self.normalizeInt(coerced, dst_elem_ty);
+            };
+            try vb.setLane(self, lane, res);
+        }
+        return vb.finish();
     }
 
     fn emitFpConv(self: *FuncGen, operand: Air.Inst.Ref, dst_ty: Type, op: []const u8) !Val {

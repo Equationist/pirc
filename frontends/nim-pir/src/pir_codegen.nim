@@ -66,7 +66,7 @@ type
     locals*: Table[int, LocalVar]        # symKey -> LocalVar
     blocks*: seq[BlockTarget]
     deferStack*: seq[seq[PNode]]
-    finallyStack*: seq[tuple[finNode: PNode, popExc: bool]]
+    finallyStack*: seq[tuple[finNode: PNode, popExc: bool, clearExc: bool]]
 
   PirPassCtx = ref object of TPassContext
     cg*: PirCodegen
@@ -246,6 +246,7 @@ proc emitRuntimeExterns(cg: PirCodegen) =
 .proc extern @__nim_str_mut_data (%s: ptr) : ptr, cc "c"
 .proc extern @__nim_str_cmp (%a: ptr, %b: ptr) : i32, cc "c", signext
 .proc extern @__nim_str_eq (%a: ptr, %b: ptr) : i8, cc "c", zeroext
+.proc extern @__nim_cstr_eq (%a: ptr, %b: ptr) : i8, cc "c", zeroext
 .proc extern @__nim_int_to_str (%out: ptr, %v: i64) : void, cc "c"
 .proc extern @__nim_uint_to_str (%out: ptr, %v: i64) : void, cc "c"
 .proc extern @__nim_float_to_str (%out: ptr, %v: f64) : void, cc "c"
@@ -286,6 +287,7 @@ proc emitRuntimeExterns(cg: PirCodegen) =
 .proc extern @__nim_exc_current () : ptr, cc "c"
 .proc extern @__nim_exc_is (%ti: ptr) : i8, cc "c", zeroext
 .proc extern @__nim_exc_msg (%out: ptr) : void, cc "c"
+.proc extern @__nim_exc_enter () : void, cc "c"
 .proc extern @__nim_exc_clear () : void, cc "c"
 """)
   for pre in ["@malloc", "@calloc", "@free",
@@ -1071,12 +1073,8 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
       cg.w.emitInst(c & " = and.i8 " & cf & ", " & ce)
       return PirVal(reg: c, typ: n.typ, layout: boolL)
     if mg == mEqCString:
-      let sa = cg.w.allocaBytes(16, 8)
-      let sb = cg.w.allocaBytes(16, 8)
-      cg.w.emitInst("call @__nim_str_from_cstr(" & sa & ", " & va.reg & ")")
-      cg.w.emitInst("call @__nim_str_from_cstr(" & sb & ", " & vb.reg & ")")
       let r = cg.w.fresh("%cse")
-      cg.w.emitInst(r & " = call @__nim_str_eq(" & sa & ", " & sb & ")")
+      cg.w.emitInst(r & " = call @__nim_cstr_eq(" & va.reg & ", " & vb.reg & ")")
       return PirVal(reg: r, typ: n.typ, layout: boolL)
     let cmpL = if va.layout.kind == ptkPtr or vb.layout.kind == ptkPtr:
                  PirTypeLayout(kind: ptkPtr, pirTy: "ptr", size: cg.w.ptrBytes, align: cg.w.ptrBytes)
@@ -1537,7 +1535,9 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
       cg.w.emitInst("memmove " & sl & ", " & lv.addrReg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
       cg.emitZeroSlot(lv.addrReg, lv.layout)
       return PirVal(reg: sl, typ: n.typ, layout: lv.layout)
-    return cg.emitLoadVal(lv.addrReg, lv.typ, lv.layout)
+    let v = cg.emitLoadVal(lv.addrReg, lv.typ, lv.layout)
+    cg.emitZeroSlot(lv.addrReg, lv.layout)
+    return v
 
   of mAddr:
     let lv = cg.emitLValue(n[1])
@@ -2812,7 +2812,7 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
     cg.w.emitTerm("br " & isExc & ", " & lExc & ", " & lTry)
 
     cg.w.emitLabel(lTry)
-    cg.finallyStack.add((finNode: finallyNode, popExc: true))
+    cg.finallyStack.add((finNode: finallyNode, popExc: true, clearExc: false))
     if hasRes:
       let tv = cg.emitExpr(n[0])
       if not cg.w.isTerminated(): cg.emitCopyVal(resSlot, tv, l)
@@ -2824,7 +2824,6 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
     cg.w.emitFallthrough(lFin)
 
     cg.w.emitLabel(lExc)
-    cg.finallyStack.add((finNode: finallyNode, popExc: false))
     if exceptBranches.len > 0:
       for eb in exceptBranches:
         let lHit = cg.w.fresh("exhit")
@@ -2852,6 +2851,7 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
             cg.w.emitLabel(lTryN)
           cg.w.emitTerm("jmp " & lNxt)
         cg.w.emitLabel(lHit)
+        cg.w.emitInst("call @__nim_exc_enter()")
         # Bind `as e` variable if present (handles both `except E as e:` and `except E1, E2 as e:`)
         for j in 0..<(eb.len - 1):
           if eb[j].kind == nkInfix and eb[j].len >= 3 and eb[j][2].kind == nkSym:
@@ -2864,11 +2864,13 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
             cg.w.emitInst("store.ptr " & curE & ", " & esl & ", align 8")
             cg.locals[symKey(esym)] = LocalVar(slot: esl, typ: esym.typ, layout: el)
             break
+        cg.finallyStack.add((finNode: finallyNode, popExc: false, clearExc: true))
         if hasRes:
           let ev = cg.emitExpr(eb[^1])
           if not cg.w.isTerminated(): cg.emitCopyVal(resSlot, ev, l)
         else:
           cg.emitStmt(eb[^1])
+        discard cg.finallyStack.pop()
         if not cg.w.isTerminated():
           cg.w.emitInst("call @__nim_exc_clear()")
         cg.w.emitFallthrough(lFin)
@@ -2879,7 +2881,6 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
     else:
       cg.w.emitInst("store.i8 1, " & caughtSlot & ", align 1")
       cg.w.emitTerm("jmp " & lFin)
-    discard cg.finallyStack.pop()
 
     cg.w.emitLabel(lFin)
     if finallyNode != nil:
@@ -2910,6 +2911,8 @@ proc runFinalliesDownTo(cg: PirCodegen; targetDepth: int) =
     cg.finallyStack = saved[0..<i]
     if f.popExc:
       cg.w.emitInst("call @__nim_exc_pop()")
+    if f.clearExc:
+      cg.w.emitInst("call @__nim_exc_clear()")
     if f.finNode != nil:
       cg.emitStmt(f.finNode)
     if cg.w.isTerminated():

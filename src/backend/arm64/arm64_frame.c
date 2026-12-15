@@ -44,6 +44,47 @@ static void emit_add_signed_off(MInstVec *out, MPReg dst, MPReg base, int64_t of
         mop_preg_def(dst), mop_preg_use(base), mop_preg_use(scratch)));
 }
 
+/* Compute reg = reg + signed_off in-place without clobbering any other register. */
+static void emit_add_signed_off_inplace(MInstVec *out, MPReg reg, int64_t off, uint32_t loc) {
+    if (off == 0) return;
+    MOpcode op = (off < 0) ? MI_A64_SUB_RI : MI_A64_ADD_RI;
+    uint64_t mag = (off < 0) ? (0u - (uint64_t)off) : (uint64_t)off;
+    while (mag > 0u) {
+        uint64_t chunk;
+        if (mag >= 4096u) {
+            chunk = ((mag >> 12u) > 0xFFFu) ? ((uint64_t)0xFFFu << 12u) : (mag & ~(uint64_t)0xFFFu);
+        } else {
+            chunk = mag;
+        }
+        PIR_VEC_PUSH(out, minst_make_3(op, 8u, loc,
+            mop_preg_def(reg), mop_preg_use(reg), mop_imm((int64_t)chunk)));
+        mag -= chunk;
+    }
+}
+
+/* Dynamically align SP down to align_req (power of two >= 32), leaving aligned SP in x16. */
+static void emit_arm64_align_sp(MInstVec *out, uint64_t align_req, uint32_t loc) {
+    MInst gsp = minst_make(MI_A64_MOV_SP, 8u, loc);
+    gsp.aux_id = 0u; gsp.op_count = 1u; gsp.ops[0] = mop_preg_def(A64_SCRATCH_GP1);
+    PIR_VEC_PUSH(out, gsp);
+
+    uint64_t mask = ~(align_req - 1u);
+    if (align_req >= 2u && (align_req & (align_req - 1u)) == 0u) {
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_AND_RI, 8u, loc,
+            mop_preg_def(A64_SCRATCH_GP1), mop_preg_use(A64_SCRATCH_GP1),
+            mop_imm((int64_t)mask)));
+    } else {
+        emit_mov_u64(out, A64_SCRATCH_GP2, mask, loc);
+        PIR_VEC_PUSH(out, minst_make_3(MI_A64_AND_RR, 8u, loc,
+            mop_preg_def(A64_SCRATCH_GP1), mop_preg_use(A64_SCRATCH_GP1),
+            mop_preg_use(A64_SCRATCH_GP2)));
+    }
+
+    MInst ssp = minst_make(MI_A64_MOV_SP, 8u, loc);
+    ssp.aux_id = 1u; ssp.op_count = 1u; ssp.ops[0] = mop_preg_use(A64_SCRATCH_GP1);
+    PIR_VEC_PUSH(out, ssp);
+}
+
 static bool fits_ldr_str_imm(int64_t off, uint8_t width) {
     if (off >= -256 && off <= 255) return true; /* ldur/stur */
     if (off >= 0 && width > 0u && (off % width) == 0 && (off / width) <= 4095) return true;
@@ -111,7 +152,9 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
                                 const MPReg *cs_fp, uint32_t n_cs_fp,
                                 const int64_t *cs_fp_off, uint32_t n_fp_pairs,
                                 int probe_mode, bool is_linux_va, bool is_win64_va,
-                                uint32_t ploc) {
+                                bool need_stack_realign, uint64_t align_req,
+                                uint64_t max_sp_drop, bool save_aligned_base,
+                                int64_t aligned_base_off, uint32_t ploc) {
     /* Win64 ARM64 variadic: reserve 64B GP home area directly below caller's stack args
      * so homed x0..x7 at [x29+16..79] are contiguous with caller stack args at [x29+80..]. */
     if (is_win64_va) {
@@ -132,7 +175,21 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
     PIR_VEC_PUSH(out, set_fp);
 
     /* Allocate local frame (with stack probing on macOS/Windows/Linux). */
-    emit_sp_adjust(out, true, mf->local_frame_size, probe_mode, ploc);
+    if (need_stack_realign) {
+        if (probe_mode != 0) {
+            emit_sp_adjust(out, true, max_sp_drop, probe_mode, ploc);
+            emit_sp_adjust(out, false, align_req - 16u, 0, ploc);
+        } else {
+            emit_sp_adjust(out, true, mf->local_frame_size, 0, ploc);
+        }
+        emit_arm64_align_sp(out, align_req, ploc);
+        if (save_aligned_base) {
+            emit_mem_at_base_off(out, false, A64_SCRATCH_GP1, A64_FP_REG, aligned_base_off,
+                                 8u, false, A64_SCRATCH_GP2, ploc);
+        }
+    } else {
+        emit_sp_adjust(out, true, mf->local_frame_size, probe_mode, ploc);
+    }
 
     /* Save callee-saved GP pairs right below x29 (always within stp range!). */
     for (uint32_t i = 0u; i < n_gp_pairs; ++i) {
@@ -211,12 +268,23 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
     }
 
+    uint64_t max_slot_al = 8u;
+    for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+        if (mf->slots.data[i].align > max_slot_al) max_slot_al = mf->slots.data[i].align;
+    }
+    bool need_stack_realign = (max_slot_al > 16u);
+    bool slot_base_via_spill = (need_stack_realign && mf->has_alloca_dyn);
+    uint64_t align_req = 16u;
+    uint64_t max_sp_drop = 0u;
+    int64_t aligned_base_off = 0;
+
     /* 2. Lay out fixed negative offsets below x29 (FP):
      *    - Callee-saved GP pairs (16B per pair, 8B per lone reg rounded to 16B)
      *    - Callee-saved FP pairs (16B per pair, 8B per lone reg rounded to 16B)
+     *    - [When max_slot_al > 16 && has_alloca_dyn: saved aligned local base pointer (8B, 16B padded)]
      *    - [Linux variadic only: 64B GR save + 128B VR save = 192B]
-     *    - Local slots (alloca.ptr and spill slots), each aligned cleanly!
-     *    - Fixed outgoing stack argument area (only when !has_alloca_dyn)
+     *    - When max_slot_al <= 16: local slots & fixed outgoing args below x29
+     *    - When max_slot_al > 16: local slots & fixed outgoing args at positive offsets from aligned SP
      */
     uint64_t cur = 0u;
 
@@ -234,6 +302,12 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         cs_fp_off[i] = -(int64_t)cur;
     }
 
+    if (slot_base_via_spill) {
+        cur = pir_frame_align_up_u64(cur, 8u);
+        cur += 8u;
+        aligned_base_off = -(int64_t)cur;
+    }
+
     if (is_linux_va) {
         cur = pir_frame_align_up_u64(cur, 16u);
         mf->linux_gr_top_off = -(int64_t)cur;
@@ -242,20 +316,72 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         cur += 128u; /* q0..q7 save area: [vr_top - 128 .. vr_top) */
     }
 
-    /* Assign small slots (scalars & spills, <= 64B) closest to x29 first so they stay
-     * within 1-instruction ldur/stur [-256, 255] range even alongside large local arrays. */
-    pir_frame_layout_slots_neg(mf, &cur, 0, 1u, 0u, 64u);
+    int probe_mode = 0;
+    if (!need_stack_realign) {
+        /* Assign small slots (scalars & spills, <= 64B) closest to x29 first so they stay
+         * within 1-instruction ldur/stur [-256, 255] range even alongside large local arrays. */
+        pir_frame_layout_slots_neg(mf, &cur, 0, 1u, 0u, 64u);
 
-    /* Reserve fixed outgoing call arg space below locals if no dynamic alloca. */
-    if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
-        cur = pir_frame_align_up_u64(cur, 16u);
-        cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
-    }
+        /* Reserve fixed outgoing call arg space below locals if no dynamic alloca. */
+        if (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u) {
+            cur = pir_frame_align_up_u64(cur, 16u);
+            cur += pir_frame_align_up_u64(mf->max_out_args_bytes, 16u);
+        }
 
-    mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
-    int probe_mode = is_darwin ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
+        mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
+        probe_mode = is_darwin ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
                    : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
                                : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
+    } else {
+        align_req = max_slot_al;
+        if ((align_req & (align_req - 1u)) != 0u) {
+            uint64_t p2 = 32u;
+            while (p2 < align_req && p2 < (UINT64_C(1) << 62u)) p2 <<= 1u;
+            align_req = p2;
+        }
+
+        /* Keep all align <= 16 slots (including all GP & NEON spill slots) at fixed
+         * negative x29 offsets so regalloc multi-operand spill reloads never need
+         * scratch registers or aligned_base_off indirection. */
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                MStackSlot *sl = &mf->slots.data[i];
+                if (sl->align > 16u) continue;
+                uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = sl->align > 0u ? (uint64_t)sl->align : 1u;
+                cur = pir_frame_align_up_u64(cur + sz, al);
+                sl->fp_offset = -(int64_t)cur;
+            }
+        }
+
+        uint64_t fp_fixed_size = pir_frame_align_up_u64(cur, 16u);
+        uint64_t out_area_size = (!mf->has_alloca_dyn && mf->max_out_args_bytes > 0u)
+                                 ? pir_frame_align_up_u64(mf->max_out_args_bytes, 16u)
+                                 : 0u;
+
+        /* Lay out only align > 16 slots at positive offsets from the aligned base. */
+        uint64_t slot_cur = out_area_size;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t i = 0u; i < mf->slots.len; ++i) {
+                MStackSlot *sl = &mf->slots.data[i];
+                if (sl->align <= 16u) continue;
+                uint64_t sz = sl->size > 0u ? sl->size : 1u;
+                if ((pass == 0u) != (sz <= 64u)) continue;
+                uint64_t al = (uint64_t)sl->align;
+                slot_cur = pir_frame_align_up_u64(slot_cur, al);
+                sl->fp_offset = (int64_t)slot_cur;
+                slot_cur += sz;
+            }
+        }
+        uint64_t aligned_region_size = pir_frame_align_up_u64(slot_cur, 16u);
+
+        mf->local_frame_size = fp_fixed_size + aligned_region_size;
+        max_sp_drop = mf->local_frame_size + (align_req - 16u);
+        probe_mode = is_darwin ? ((max_sp_drop >= 16384u) ? 1 : 0)
+                   : is_win64  ? ((max_sp_drop >= 4096u)  ? 3 : 0)
+                               : ((max_sp_drop >= 4096u)  ? 2 : 0);
+    }
 
     /* Pure zero-frame leaf omission: when a function has no debug metadata, no calls,
      * no callee-saved regs, no local stack slots, no dynamic alloca, is non-variadic,
@@ -293,7 +419,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
             uint32_t ploc = 0u;
             emit_arm64_prologue(&out, mf, cs_gp, n_cs_gp, cs_gp_off, n_gp_pairs,
                                 cs_fp, n_cs_fp, cs_fp_off, n_fp_pairs,
-                                probe_mode, is_linux_va, is_win64_va, ploc);
+                                probe_mode, is_linux_va, is_win64_va,
+                                need_stack_realign, align_req, max_sp_drop,
+                                slot_base_via_spill, aligned_base_off, ploc);
         }
 
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -318,8 +446,17 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                /* Compute into dst directly (scratch = dst is safe when dst != x29). */
-                emit_add_signed_off(&out, dst, A64_FP_REG, off, dst, loc);
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    /* Load aligned base directly into dst to clobber zero scratch regs. */
+                    emit_mem_at_base_off(&out, true, dst, A64_FP_REG, aligned_base_off,
+                                         8u, false, dst, loc);
+                    emit_add_signed_off_inplace(&out, dst, off, loc);
+                } else {
+                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
+                    /* Compute into dst directly (scratch = dst is safe when dst != base). */
+                    emit_add_signed_off(&out, dst, base, off, dst, loc);
+                }
                 continue;
             }
             if (ins.op == MI_LOAD_SLOT) {
@@ -327,17 +464,34 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                MPReg base = A64_FP_REG;
-                if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
-                    int64_t sp_off = (int64_t)mf->local_frame_size + off;
-                    if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
-                        base = A64_SP;
-                        off  = sp_off;
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    /* For GP loads, compute address directly in dst (clobbers zero scratch regs).
+                     * For FP loads from over-aligned allocas, use x16 only. */
+                    MPReg base_r = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
+                    emit_mem_at_base_off(&out, true, base_r, A64_FP_REG, aligned_base_off,
+                                         8u, false, base_r, loc);
+                    if (fits_ldr_str_imm(off, ins.width)) {
+                        emit_mem_at_base_off(&out, true, dst, base_r, off, ins.width,
+                                             ins.is_signed, base_r, loc);
+                    } else {
+                        emit_add_signed_off_inplace(&out, base_r, off, loc);
+                        emit_mem_at_base_off(&out, true, dst, base_r, 0, ins.width,
+                                             ins.is_signed, base_r, loc);
                     }
+                } else {
+                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
+                    if (!need_stack_realign && !mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                        int64_t sp_off = (int64_t)mf->local_frame_size + off;
+                        if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
+                            base = A64_SP;
+                            off  = sp_off;
+                        }
+                    }
+                    MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
+                    emit_mem_at_base_off(&out, true, dst, base, off, ins.width,
+                                         ins.is_signed, scratch, loc);
                 }
-                MPReg scratch = a64_is_fp_preg(dst) ? A64_SCRATCH_GP1 : dst;
-                emit_mem_at_base_off(&out, true, dst, base, off, ins.width,
-                                     ins.is_signed, scratch, loc);
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
@@ -345,17 +499,32 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
-                MPReg base = A64_FP_REG;
-                if (!mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
-                    int64_t sp_off = (int64_t)mf->local_frame_size + off;
-                    if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
-                        base = A64_SP;
-                        off  = sp_off;
+                bool is_al_slot = (need_stack_realign && mf->slots.data[sid].align > 16u);
+                if (is_al_slot && slot_base_via_spill) {
+                    MPReg base_r = (src == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
+                    emit_mem_at_base_off(&out, true, base_r, A64_FP_REG, aligned_base_off,
+                                         8u, false, base_r, loc);
+                    if (fits_ldr_str_imm(off, ins.width)) {
+                        emit_mem_at_base_off(&out, false, src, base_r, off, ins.width,
+                                             false, base_r, loc);
+                    } else {
+                        emit_add_signed_off_inplace(&out, base_r, off, loc);
+                        emit_mem_at_base_off(&out, false, src, base_r, 0, ins.width,
+                                             false, base_r, loc);
                     }
+                } else {
+                    MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
+                    if (!need_stack_realign && !mf->has_alloca_dyn && !fits_ldr_str_imm(off, ins.width)) {
+                        int64_t sp_off = (int64_t)mf->local_frame_size + off;
+                        if (sp_off >= 0 && fits_ldr_str_imm(sp_off, ins.width)) {
+                            base = A64_SP;
+                            off  = sp_off;
+                        }
+                    }
+                    MPReg scratch = (src == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
+                    emit_mem_at_base_off(&out, false, src, base, off, ins.width,
+                                         false, scratch, loc);
                 }
-                MPReg scratch = (src == A64_SCRATCH_GP1) ? A64_SCRATCH_GP2 : A64_SCRATCH_GP1;
-                emit_mem_at_base_off(&out, false, src, base, off, ins.width,
-                                     false, scratch, loc);
                 continue;
             }
             if (ins.op == MI_LOAD_INARG) {
@@ -467,7 +636,7 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                                              8u, false, A64_SCRATCH_GP1, loc);
                     }
                 }
-                if (mf->local_frame_size > 0u || mf->has_alloca_dyn) {
+                if (mf->local_frame_size > 0u || mf->has_alloca_dyn || need_stack_realign) {
                     MInst rst_sp = minst_make_1(MI_A64_MOV_SP, 8u, loc, mop_preg_use(A64_FP_REG));
                     rst_sp.aux_id   = 1u;
                     PIR_VEC_PUSH(&out, rst_sp);

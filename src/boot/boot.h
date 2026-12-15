@@ -801,6 +801,7 @@ void sema_compute_layout(SemaCtx *sc, Type *ty);
 int64_t sema_trunc_int_to_type(int64_t v, const Type *ty, uint32_t ptr_bytes);
 bool sema_eval_const_int(SemaCtx *sc, const Node *n, int64_t *out);
 bool sema_eval_const_float(SemaCtx *sc, const Node *n, double *out);
+bool sema_eval_const_float_as(SemaCtx *sc, const Node *n, uint32_t target_bits, double *out);
 Type *sema_infer_expr(SemaCtx *sc, Node *expr);
 bool sema_collect_decls(SemaCtx *sc, Node *mod, FILE *err);
 bool sema_check_module(SemaCtx *sc, Node *mod, FILE *err);

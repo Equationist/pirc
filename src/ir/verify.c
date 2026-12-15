@@ -1108,6 +1108,8 @@ static void check_operand_kind_and_type(Verifier *v, const PirFunction *fn,
     } else if (op->kind == PIR_OPER_SYM) {
         if (!is_ptr_type(expected)) {
             pir_diag_error(v->diag, line, 0u, "symbol operand requires ptr type in %s", ctx);
+        } else if (op->has_explicit_type && !pir_type_eq(op->type, expected)) {
+            pir_diag_error(v->diag, line, 0u, "symbol operand explicit type mismatch in %s", ctx);
         }
         if (!op->u.sym.name || !has_symbol(v, op->u.sym.name)) {
             pir_diag_error(v->diag, line, 0u, "undefined symbol '@%s' in %s",
@@ -1894,8 +1896,12 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_lir_type(v, inst->ty, inst->src_line, "ptrtoint");
             check_result_type(v, fn, inst, 0u, inst->ty, "ptrtoint");
             if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(v, fn, &inst->operands[0]),
-                                            inst->src_line, "ptrtoint");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], true,
+                                           inst->src_line, "ptrtoint", &src) &&
+                    !is_ptr_type(src)) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "ptrtoint src must be ptr");
+                }
             }
             break;
 
@@ -1927,8 +1933,12 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             }
             check_result_type(v, fn, inst, 0u, inst->ty, "addrspacecast");
             if (inst->operand_count == 1u) {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], ptr_op_expect(v, fn, &inst->operands[0]),
-                                            inst->src_line, "addrspacecast");
+                PirType src;
+                if (check_cast_src_operand(v, fn, &inst->operands[0], true,
+                                           inst->src_line, "addrspacecast", &src) &&
+                    !is_ptr_type(src)) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "addrspacecast src must be ptr");
+                }
             }
             break;
 
@@ -2777,6 +2787,12 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
         if ((fn->attrs & PIR_FATTR_NAKED) != 0u) {
             pir_diag_error(v->diag, fn->src_line, 0u, "extern function '@%s' cannot be naked", fn->name);
         }
+        if (fn->section != NULL) {
+            pir_diag_error(v->diag, fn->src_line, 0u, "extern function '@%s' cannot specify a section", fn->name);
+        }
+        if (fn->dbg_id != PIR_INVALID_ID) {
+            pir_diag_error(v->diag, fn->src_line, 0u, "extern function '@%s' cannot have !dbg metadata", fn->name);
+        }
         if (fn->is_defined) {
             pir_diag_error(v->diag, fn->src_line, 0u, "extern function '@%s' cannot have a body", fn->name);
         }
@@ -2852,6 +2868,14 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
                                "function '@%s' param %u has inconsistent def_block/def_inst",
                                fn->name, i);
             }
+            if ((fn->params[i].name != NULL) != (vd->name != NULL) ||
+                (fn->params[i].name != NULL && strcmp(fn->params[i].name, vd->name) != 0)) {
+                pir_diag_error(v->diag, fn->src_line, 0u,
+                               "function '@%s' param %u name '%%%s' mismatches value name '%%%s'",
+                               fn->name, i,
+                               fn->params[i].name ? fn->params[i].name : "?",
+                               vd->name ? vd->name : "?");
+            }
         }
     }
 
@@ -2895,9 +2919,10 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
                 pir_diag_error(v->diag, blk->src_line, 0u, "invalid block param value id");
             } else {
                 const PirValueDef *vd = &fn->values.data[bpv];
-                if (vd->def_block != b || vd->def_inst != PIR_INVALID_ID) {
+                if (vd->def_block != b || vd->def_inst != PIR_INVALID_ID ||
+                    vd->param_index != k) {
                     pir_diag_error(v->diag, blk->src_line, 0u,
-                                   "block param '%%%s' in '.%s' has inconsistent def_block/def_inst",
+                                   "block param '%%%s' in '.%s' has inconsistent def_block/def_inst/param_index",
                                    vd->name ? vd->name : "?", blk->label);
                 }
                 check_ssa_type(v, vd->type, blk->src_line, "block param");
@@ -3467,6 +3492,12 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         if (g->linkage == PIR_LINK_EXTERN) {
             if (g->item_count > 0u || g->is_zeroinit || g->is_braced) {
                 pir_diag_error(diag, g->src_line, 0u, "extern global '@%s' cannot have an initializer", g->name);
+            }
+            if (g->section != NULL) {
+                pir_diag_error(diag, g->src_line, 0u, "extern global '@%s' cannot specify a section", g->name);
+            }
+            if (g->dbg_id != PIR_INVALID_ID) {
+                pir_diag_error(diag, g->src_line, 0u, "extern global '@%s' cannot have !dbg metadata", g->name);
             }
         } else {
             if (!g->is_zeroinit && g->item_count == 0u) {

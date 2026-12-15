@@ -18,7 +18,7 @@ typedef enum {
 } SysvClass;
 
 typedef struct {
-    SysvClass cls[2];
+    SysvClass cls[8];
     uint32_t  f32_cnt[2];
     uint32_t  f64_cnt[2];
     bool      f32_hi[2];
@@ -28,7 +28,6 @@ typedef struct {
     PirType   v128_ty;
     bool      single_wide_vec;
     PirType   wide_vec_ty;
-    uint32_t  non_wide_leaves;
 } SysvAggWalk;
 
 static SysvClass merge_cls(SysvClass a, SysvClass b) {
@@ -42,7 +41,7 @@ static SysvClass merge_cls(SysvClass a, SysvClass b) {
 
 static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
                       PirType ty, uint64_t base_off, SysvAggWalk *w,
-                      uint16_t *seen_off) {
+                      uint64_t *seen_off) {
     if (w->unaligned) return;
     if (ty.kind == PIR_TYPE_SCALAR) {
         PirTypeLayout ly = pir_type_layout(mod, target, ty);
@@ -50,25 +49,29 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             w->unaligned = true;
             return;
         }
-        w->non_wide_leaves++;
         uint64_t eb = base_off / 8u;
         if (ty.u.scalar == PIR_SCALAR_I128) {
-            w->cls[0] = merge_cls(w->cls[0], EB_INT);
-            w->cls[1] = merge_cls(w->cls[1], EB_INT);
+            if (eb < 8u) w->cls[eb] = merge_cls(w->cls[eb], EB_INT);
+            if (eb + 1u < 8u) w->cls[eb + 1u] = merge_cls(w->cls[eb + 1u], EB_INT);
         } else if (ty.u.scalar == PIR_SCALAR_F32 ||
                    (ty.u.scalar == PIR_SCALAR_F16 && pir_target_cabi_f16_in_fp_reg(target))) {
-            if (eb < 2u) {
+            if (eb < 8u) {
                 w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
-                w->f32_cnt[eb]++;
-                if ((base_off % 8u) >= 4u) w->f32_hi[eb] = true;
+                if (eb < 2u) {
+                    w->f32_cnt[eb]++;
+                    if ((base_off % 8u) >= 4u) w->f32_hi[eb] = true;
+                }
             }
         } else if (ty.u.scalar == PIR_SCALAR_F64) {
-            if (eb < 2u) { w->cls[eb] = merge_cls(w->cls[eb], EB_SSE); w->f64_cnt[eb]++; }
+            if (eb < 8u) {
+                w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
+                if (eb < 2u) w->f64_cnt[eb]++;
+            }
         } else {
-            if (eb < 2u) w->cls[eb] = merge_cls(w->cls[eb], EB_INT);
+            if (eb < 8u) w->cls[eb] = merge_cls(w->cls[eb], EB_INT);
             if (ly.size > 0u) {
                 uint64_t end_eb = (base_off + ly.size - 1u) / 8u;
-                if (end_eb != eb && end_eb < 2u) w->cls[end_eb] = merge_cls(w->cls[end_eb], EB_INT);
+                if (end_eb != eb && end_eb < 8u) w->cls[end_eb] = merge_cls(w->cls[end_eb], EB_INT);
             }
         }
         return;
@@ -80,27 +83,28 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
             return;
         }
         uint16_t bits = pir_vec_bits(ty.u.vec);
+        uint64_t eb = base_off / 8u;
         if (bits == 256u || bits == 512u) {
-            if (base_off == 0u) {
+            if (base_off == 0u &&
+                (!w->single_wide_vec || bits > pir_vec_bits(w->wide_vec_ty.u.vec))) {
                 w->single_wide_vec = true;
                 w->wide_vec_ty     = ty;
-                w->cls[0] = merge_cls(w->cls[0], EB_SSE);
-                w->cls[1] = merge_cls(w->cls[1], EB_SSEUP);
-            } else {
-                w->non_wide_leaves++;
             }
-        } else if (bits == 128u && base_off == 0u) {
-            w->non_wide_leaves++;
-            w->single_v128 = true;
-            w->v128_ty     = ty;
-            w->cls[0] = merge_cls(w->cls[0], EB_SSE);
-            w->cls[1] = merge_cls(w->cls[1], EB_SSEUP);
+            uint64_t neb = (uint64_t)(bits / 64u);
+            for (uint64_t k = 0u; k < neb && eb + k < 8u; ++k) {
+                w->cls[eb + k] = merge_cls(w->cls[eb + k], (k == 0u) ? EB_SSE : EB_SSEUP);
+            }
+        } else if (bits == 128u) {
+            if (base_off == 0u) {
+                w->single_v128 = true;
+                w->v128_ty     = ty;
+            }
+            if (eb < 8u) w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
+            if (eb + 1u < 8u) w->cls[eb + 1u] = merge_cls(w->cls[eb + 1u], EB_SSEUP);
         } else {
-            w->non_wide_leaves++;
-            uint64_t eb = base_off / 8u;
-            if (eb < 2u) {
+            if (eb < 8u) {
                 w->cls[eb] = merge_cls(w->cls[eb], EB_SSE);
-                if (bits >= 64u) w->vec64[eb] = true;
+                if (eb < 2u && bits >= 64u) w->vec64[eb] = true;
             }
         }
         return;
@@ -110,8 +114,8 @@ static void walk_sysv(const PirModule *mod, const PirTargetSpec *target,
         w->unaligned = true;
         return;
     }
-    if (seen_off && base_off < 16u) {
-        uint16_t bit = (uint16_t)(1u << base_off);
+    if (seen_off && base_off < 64u) {
+        uint64_t bit = UINT64_C(1) << base_off;
         if ((seen_off[aid] & bit) != 0u) return;
         seen_off[aid] |= bit;
     }
@@ -190,10 +194,10 @@ static void sysv_scan_v256_align32(const PirModule *mod, PirType agg_ty,
 static void run_walk_sysv(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, SysvAggWalk *w) {
     uint32_t n = mod->agg_types.len;
-    uint16_t stack_seen[64];
-    uint16_t *seen = (n <= 64u) ? stack_seen : (uint16_t *)calloc(n, sizeof(uint16_t));
+    uint64_t stack_seen[64];
+    uint64_t *seen = (n <= 64u) ? stack_seen : (uint64_t *)calloc(n, sizeof(uint64_t));
     if (!seen) abort();
-    if (seen == stack_seen) memset(stack_seen, 0, n * sizeof(uint16_t));
+    if (seen == stack_seen) memset(stack_seen, 0, n * sizeof(uint64_t));
     memset(w, 0, sizeof(*w));
     walk_sysv(mod, target, agg_ty, 0u, w, seen);
     if (seen != stack_seen) free(seen);
@@ -217,8 +221,14 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
              (ly.size == 64u && target->caps.max_simd_bits >= 512u))) {
             SysvAggWalk w2;
             run_walk_sysv(mod, target, agg_ty, &w2);
-            if (!w2.unaligned && w2.single_wide_vec && w2.non_wide_leaves == 0u &&
-                pir_vec_bits(w2.wide_vec_ty.u.vec) == ly.size * 8u) {
+            uint32_t neb2 = (uint32_t)(ly.size / 8u);
+            bool all_sseup = (!w2.unaligned && w2.single_wide_vec &&
+                              pir_vec_bits(w2.wide_vec_ty.u.vec) == ly.size * 8u &&
+                              w2.cls[0] == EB_SSE);
+            for (uint32_t k = 1u; k < neb2 && all_sseup; ++k) {
+                if (w2.cls[k] != EB_SSEUP) all_sseup = false;
+            }
+            if (all_sseup) {
                 out->kind      = PIR_ABI_DIRECT;
                 out->reg_count = 1u;
                 out->regs[0]   = w2.wide_vec_ty;

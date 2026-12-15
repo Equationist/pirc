@@ -201,10 +201,12 @@ static bool slp_op_is_legal(const PirTargetSpec *target, const PirInst *ins,
            op == PIR_OP_SELECT;
 }
 
-static bool slp_is_commutative(PirOpcode op) {
+static bool slp_is_commutative(PirOpcode op, uint32_t flags) {
+    if (op == PIR_OP_FADD || op == PIR_OP_FMUL) {
+        return (flags & PIR_FLAG_FAST) != 0u;
+    }
     return op == PIR_OP_ADD || op == PIR_OP_MUL ||
-           op == PIR_OP_AND || op == PIR_OP_OR  || op == PIR_OP_XOR ||
-           op == PIR_OP_FADD || op == PIR_OP_FMUL;
+           op == PIR_OP_AND || op == PIR_OP_OR  || op == PIR_OP_XOR;
 }
 
 static uint32_t slp_vec_flags(PirOpcode op, uint32_t flags) {
@@ -465,7 +467,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
                     child_ops[oi][k] = ctx->fn->insts.data[lane_iids[k]].operands[oi];
                 }
             }
-            if (n->op_count == 2u && slp_is_commutative(n->op)) {
+            if (n->op_count == 2u && slp_is_commutative(n->op, n->flags)) {
                 /* If lane 0's rhs matches another lane's lhs (splat candidate), align it. */
                 for (uint32_t k = 1u; k < vf; ++k) {
                     if (!pir_operand_eq_exact(child_ops[1][k], child_ops[1][0]) &&

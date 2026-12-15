@@ -1211,6 +1211,7 @@ bool pir_legalize_f16(PirModule *mod, const PirTargetSpec *target, PirDiag *diag
                     PirValueId p_f32 = pir_fn_new_val(mod, fn, "f16p", tf32,
                                                       PIR_INVALID_ID, PIR_INVALID_ID, p);
                     fn->params[p].val_id = p_f32;
+                    fn->params[p].name   = fn->values.data[p_f32].name;
                     fn->values.data[orig_v].def_block   = 0u;
                     fn->values.data[orig_v].param_index = 0u;
                     emit_f32_carrier_to_i16(mod, fn, 0u, &entry_unpack, p_f32, orig_v,

@@ -1425,6 +1425,12 @@ static inline bool pir_is_pow2_u32(uint32_t v) {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
 
+static inline int64_t pir_trunc_ptr_offset(int64_t delta, uint32_t ptr_bytes) {
+    if (ptr_bytes == 2u) return (int64_t)(int16_t)(uint16_t)delta;
+    if (ptr_bytes == 4u) return (int64_t)(int32_t)(uint32_t)delta;
+    return delta;
+}
+
 static inline bool pir_global_is_all_zero(const PirGlobal *g) {
     if (g->is_zeroinit || g->item_count == 0u) {
         return true;

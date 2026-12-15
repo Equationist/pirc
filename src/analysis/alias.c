@@ -42,7 +42,8 @@ static uint64_t extract_var_stride(const PirFunction *fn, PirOperand off_op,
         }
         if (found) {
             uint64_t u = (uint64_t)c;
-            if (inbounds && (ins->flags & PIR_FLAG_UNSAFE_S) != 0u) {
+            if (inbounds && (ins->flags & PIR_FLAG_UNSAFE_S) != 0u &&
+                pir_type_bits(ins->ty, ptr_bytes) <= (uint32_t)ptr_bytes * 8u) {
                 return u;
             }
             /* On 64-bit targets, a 32-bit-or-narrower extended index times c <= 65536
@@ -104,11 +105,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                                 ? op.u.sym.id : PIR_INVALID_ID;
             info.global_name  = op.u.sym.name;
             info.all_inbounds = all_inbounds;
-            int64_t so = (ptr_bytes == 2u)
-                         ? (int64_t)(int16_t)(uint16_t)op.u.sym.offset
-                         : (ptr_bytes == 4u)
-                         ? (int64_t)(int32_t)(uint32_t)op.u.sym.offset
-                         : op.u.sym.offset;
+            int64_t so = pir_trunc_ptr_offset(op.u.sym.offset, (uint32_t)ptr_bytes);
             if ((so > 0 && info.offset > INT64_MAX - so) ||
                 (so < 0 && info.offset < INT64_MIN - so)) {
                 info.has_offset     = false;
@@ -121,9 +118,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
                 }
             }
             if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
-                info.offset = (ptr_bytes == 2u)
-                              ? (int64_t)(int16_t)(uint16_t)info.offset
-                              : (int64_t)(int32_t)(uint32_t)info.offset;
+                info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
             }
             return info;
         }
@@ -140,9 +135,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             info.kind         = (pi < fn->param_count && (fn->params[pi].attrs & PIR_PATTR_NOALIAS))
                                 ? PIR_PTR_PARAM_NOALIAS : PIR_PTR_PARAM;
             if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
-                info.offset = (ptr_bytes == 2u)
-                              ? (int64_t)(int16_t)(uint16_t)info.offset
-                              : (int64_t)(int32_t)(uint32_t)info.offset;
+                info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
             }
             return info;
         }
@@ -156,9 +149,7 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             info.obj_id       = vd->def_inst;
             info.all_inbounds = all_inbounds;
             if (ptr_bytes < 8u && !all_inbounds && info.has_offset) {
-                info.offset = (ptr_bytes == 2u)
-                              ? (int64_t)(int16_t)(uint16_t)info.offset
-                              : (int64_t)(int32_t)(uint32_t)info.offset;
+                info.offset = pir_trunc_ptr_offset(info.offset, (uint32_t)ptr_bytes);
             }
             return info;
         }
@@ -183,10 +174,12 @@ PirPtrInfo pir_alias_decompose(const PirFunction *fn, PirOperand op, uint8_t ptr
             }
             int64_t d = 0;
             if (pir_op_const_i64(fn, ins->operands[1], &d)) {
+                if (ptr_bytes < 8u) {
+                    d = pir_trunc_ptr_offset(d, (uint32_t)ptr_bytes);
+                }
                 if (ptr_bytes < 8u && !all_inbounds) {
-                    info.offset = (ptr_bytes == 2u)
-                                  ? (int64_t)(int16_t)((uint16_t)info.offset + (uint16_t)d)
-                                  : (int64_t)(int32_t)((uint32_t)info.offset + (uint32_t)d);
+                    info.offset = pir_trunc_ptr_offset(
+                        (int64_t)((uint64_t)info.offset + (uint64_t)d), (uint32_t)ptr_bytes);
                 } else if ((d > 0 && info.offset > INT64_MAX - d) ||
                            (d < 0 && info.offset < INT64_MIN - d)) {
                     info.has_offset     = false;
@@ -288,7 +281,7 @@ PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
 
     if (rel == PIR_BASE_SAME) {
         if (a.has_offset && b.has_offset) {
-            if (ptr_bytes == 2u && (!a.all_inbounds || !b.all_inbounds)) {
+            if (ptr_bytes == 2u) {
                 uint16_t oa = (uint16_t)a.offset;
                 uint16_t ob = (uint16_t)b.offset;
                 if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;
@@ -297,7 +290,7 @@ PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
                 if ((uint32_t)d1 >= sz1 && (uint32_t)d2 >= sz2) return PIR_ALIAS_NO;
                 return PIR_ALIAS_MAY;
             }
-            if (ptr_bytes == 4u && (!a.all_inbounds || !b.all_inbounds)) {
+            if (ptr_bytes == 4u) {
                 uint32_t oa = (uint32_t)a.offset;
                 uint32_t ob = (uint32_t)b.offset;
                 if (oa == ob && sz1 == sz2) return PIR_ALIAS_MUST;

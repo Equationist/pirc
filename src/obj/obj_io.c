@@ -15,10 +15,13 @@
 #include <unistd.h>
 
 void pir_bb_reserve(PirByteBuf *b, size_t extra) {
+    if (extra > SIZE_MAX - b->len) abort();
     size_t need = b->len + extra;
     if (need <= b->cap) return;
-    size_t nc = b->cap ? b->cap * 2u : 512u;
-    while (nc < need) nc *= 2u;
+    size_t nc = b->cap ? b->cap : 512u;
+    while (nc < need) {
+        nc = (nc > SIZE_MAX / 2u) ? need : (nc * 2u);
+    }
     uint8_t *nd = (uint8_t *)realloc(b->data, nc);
     if (!nd) abort();
     b->data = nd;
@@ -192,6 +195,34 @@ uint32_t pir_log2_align_u32(uint32_t align) {
         align >>= 1u;
         p++;
     }
+    return p;
+}
+
+bool pir_range_ok(size_t total, uint64_t off, uint64_t sz) {
+    return off <= (uint64_t)total && sz <= (uint64_t)total - off;
+}
+
+bool pir_mul_u64_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > UINT64_MAX / a) return false;
+    if (out) *out = a * b;
+    return true;
+}
+
+char *pir_strtab_dup(const uint8_t *tab, size_t tab_len, size_t off) {
+    if (!tab || off >= tab_len) {
+        char *empty = (char *)malloc(1u);
+        if (!empty) abort();
+        empty[0] = '\0';
+        return empty;
+    }
+    const uint8_t *start = tab + off;
+    size_t rem = tab_len - off;
+    const void *nul = memchr(start, '\0', rem);
+    size_t n = nul ? (size_t)((const uint8_t *)nul - start) : rem;
+    char *p = (char *)malloc(n + 1u);
+    if (!p) abort();
+    if (n > 0u) memcpy(p, start, n);
+    p[n] = '\0';
     return p;
 }
 

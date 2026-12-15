@@ -32,3 +32,7 @@ T va_arg(T)(ref va_list ap) @trusted
     T res;
     return res;
 }
+
+void va_arg(T)(ref va_list ap, ref T parmn) @trusted
+{
+}

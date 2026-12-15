@@ -2259,6 +2259,7 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
 
     /* 3. Compute static entry-block alloca.ptr offsets & shadow-stack usage */
     bool has_dyn_sp = false;
+    uint32_t max_static_align = 16u;
     if (fn->blocks.len > 0u) {
         const PirBlock *entry = &fn->blocks.data[0];
         for (uint32_t j = 0u; j < entry->insts.len; ++j) {
@@ -2267,6 +2268,7 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
             if (ins->op == PIR_OP_ALLOCA_PTR) {
                 uint32_t al = ins->align > 0u ? ins->align : 1u;
                 uint32_t sz = (uint32_t)(ins->imm_u64 > 0u ? ins->imm_u64 : 1u);
+                if (al > max_static_align) max_static_align = al;
                 fc.static_frame_size = align_up_u32(fc.static_frame_size, al);
                 fc.alloca_off[iid]   = fc.static_frame_size;
                 fc.static_frame_size += sz;
@@ -2286,7 +2288,7 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
         }
     }
     if (fc.static_frame_size > 0u) {
-        fc.static_frame_size = align_up_u32(fc.static_frame_size, 16u);
+        fc.static_frame_size = align_up_u32(fc.static_frame_size, max_static_align);
     }
     fc.uses_shadow_stack = (fc.static_frame_size > 0u || has_dyn_sp);
     if (fc.uses_shadow_stack) {
@@ -2317,6 +2319,10 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
             emit_u32(&fc, WASM_OP_LOCAL_GET, fc.saved_sp_local);
             emit_i32_const(&fc, (int32_t)fc.static_frame_size);
             emit_op(&fc, WASM_OP_I32_SUB);
+            if (max_static_align > 16u) {
+                emit_i32_const(&fc, (int32_t)(~(max_static_align - 1u)));
+                emit_op(&fc, WASM_OP_I32_AND);
+            }
             emit_u32(&fc, WASM_OP_LOCAL_TEE, fc.fp_local);
             emit_u32(&fc, WASM_OP_GLOBAL_SET, 0u);
         }

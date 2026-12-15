@@ -200,6 +200,7 @@ void __nim_str_substr(NimStr *out, const NimStr *s, int64_t first, int64_t last)
 const char *__nim_str_cstr(const NimStr *s);
 int32_t __nim_str_cmp(const NimStr *a, const NimStr *b);
 uint8_t __nim_str_eq(const NimStr *a, const NimStr *b);
+uint8_t __nim_cstr_eq(const char *a, const char *b);
 void __nim_int_to_str(NimStr *out, int64_t v);
 void __nim_uint_to_str(NimStr *out, uint64_t v);
 void __nim_float_to_str(NimStr *out, double v);
@@ -368,6 +369,12 @@ uint8_t __nim_str_eq(const NimStr *a, const NimStr *b) {
     if (la != lb) return 0u;
     if (la == 0) return 1u;
     return (memcmp(a->p->data, b->p->data, (size_t)la) == 0) ? 1u : 0u;
+}
+
+uint8_t __nim_cstr_eq(const char *a, const char *b) {
+    if (a == b) return 1u;
+    if (!a || !b) return 0u;
+    return strcmp(a, b) == 0 ? 1u : 0u;
 }
 
 void __nim_int_to_str(NimStr *out, int64_t v) {
@@ -667,7 +674,7 @@ uint8_t __nim_set_le(const uint8_t *a, const uint8_t *b, int64_t nbytes) {
 
 typedef struct NimExcFrame {
     struct NimExcFrame *prev;
-    uint64_t            align_pad;
+    uint64_t            handled_depth;
     union {
         jmp_buf  jb;
         uint64_t pad[752u / sizeof(uint64_t)];
@@ -677,8 +684,11 @@ typedef struct NimExcFrame {
 typedef char nim_exc_frame_size_check[(sizeof(NimExcFrame) <= 768u) ? 1 : -1];
 typedef char nim_exc_frame_jb_check[(sizeof(jmp_buf) <= 752u) ? 1 : -1];
 
-static NimExcFrame *g_exc_stack = NULL;
-static NimExcObj   *g_cur_exc   = NULL;
+static NimExcFrame *g_exc_stack     = NULL;
+static NimExcObj   *g_cur_exc       = NULL;
+static NimExcObj  **g_handled_stack = NULL;
+static size_t       g_handled_len   = 0;
+static size_t       g_handled_cap   = 0;
 
 void *__nim_exc_push(NimExcFrame *frame);
 void  __nim_exc_pop(void);
@@ -687,10 +697,12 @@ void  __nim_exc_reraise(void);
 NimExcObj *__nim_exc_current(void);
 uint8_t __nim_exc_is(const NimTypeInfo *target);
 void  __nim_exc_msg(NimStr *out);
+void  __nim_exc_enter(void);
 void  __nim_exc_clear(void);
 
 void *__nim_exc_push(NimExcFrame *frame) {
     frame->prev = g_exc_stack;
+    frame->handled_depth = (uint64_t)g_handled_len;
     g_exc_stack = frame;
     return (void *)&frame->jb_u.jb;
 }
@@ -706,6 +718,7 @@ void __nim_exc_raise(NimExcObj *exc) {
     if (g_exc_stack != NULL) {
         NimExcFrame *top = g_exc_stack;
         g_exc_stack = top->prev;
+        g_handled_len = (size_t)top->handled_depth;
         NIM_LONGJMP(top->jb_u.jb, 1);
     }
     const char *ename = (exc && exc->m_type && exc->m_type->name) ? exc->m_type->name : "Exception";
@@ -736,6 +749,20 @@ void __nim_exc_msg(NimStr *out) {
     }
 }
 
+void __nim_exc_enter(void) {
+    if (g_handled_len >= g_handled_cap) {
+        size_t ncap = g_handled_cap ? g_handled_cap * 2u : 16u;
+        NimExcObj **ns = (NimExcObj **)realloc(g_handled_stack, ncap * sizeof(NimExcObj *));
+        if (!ns) __nim_panic("out of memory");
+        g_handled_stack = ns;
+        g_handled_cap   = ncap;
+    }
+    g_handled_stack[g_handled_len++] = g_cur_exc;
+}
+
 void __nim_exc_clear(void) {
-    g_cur_exc = NULL;
+    if (g_handled_len > 0) {
+        g_handled_len--;
+    }
+    g_cur_exc = (g_handled_len > 0) ? g_handled_stack[g_handled_len - 1] : NULL;
 }

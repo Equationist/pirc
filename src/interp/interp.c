@@ -617,6 +617,16 @@ typedef struct {
 } StackSaveMark;
 
 typedef struct {
+    bool       has_out;
+    PirPtr     out;
+    PirPtr     jb;
+    PirBlockId blk;
+    uint32_t   j;
+    PirValueId res;
+    PirValueId res1;
+} SetjmpCheckpoint;
+
+typedef struct {
     const PirFunction      *fn;
     uint32_t                frame_id;
     PirVal                 *vals;
@@ -628,14 +638,7 @@ typedef struct {
     const PirVal           *varargs;
     const PirCallArgMeta   *vararg_meta;
     uint32_t                vararg_count;
-    bool                    has_setjmp;
-    bool                    setjmp_has_out;
-    PirPtr                  setjmp_out;
-    PirPtr                  setjmp_jb;
-    PirBlockId              setjmp_blk;
-    uint32_t                setjmp_j;
-    PirValueId              setjmp_res;
-    PirValueId              setjmp_res1;
+    PIR_VEC(SetjmpCheckpoint) setjmps;
 } CallFrame;
 
 static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand *op) {
@@ -673,11 +676,7 @@ static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand 
                     break;
                 }
             }
-            int64_t sym_off = (it->ptr_bytes == 2u)
-                              ? (int64_t)(int16_t)(uint16_t)op->u.sym.offset
-                              : (it->ptr_bytes == 4u)
-                              ? (int64_t)(int32_t)(uint32_t)op->u.sym.offset
-                              : op->u.sym.offset;
+            int64_t sym_off = pir_trunc_ptr_offset(op->u.sym.offset, (uint32_t)it->ptr_bytes);
             for (uint32_t i = 0u; i < mod->globals.len; ++i) {
                 if (strcmp(mod->globals.data[i].name, sname) == 0) {
                     v.ptr.alloc_id = it->global_allocs[i];
@@ -1336,7 +1335,33 @@ tail_enter:
     for (uint32_t i = 0u; i < fn->param_count; ++i) {
         if (fn->params[i].val_id < fn->values.len) {
             if (i < arg_count) {
-                fr.vals[fn->params[i].val_id] = args[i];
+                if (fn->params[i].abi_byval_size > 0u) {
+                    if (fn->params[i].abi_byval_size > PIR_MAX_ALLOC_SIZE) {
+                        pir_interp_fail(it, PIR_INTERP_ERR,
+                                        "byval_size %" PRIu64 " exceeds interpreter limit",
+                                        fn->params[i].abi_byval_size);
+                        break;
+                    }
+                    uint32_t bval_al = fn->params[i].abi_byval_align
+                                       ? fn->params[i].abi_byval_align : 8u;
+                    uint32_t copy_aid = pir_interp_alloc_new(it,
+                                                             (size_t)fn->params[i].abi_byval_size,
+                                                             bval_al, false, false, false, false);
+                    if (copy_aid == 0u) break;
+                    PIR_VEC_PUSH(&fr.stack_allocs, copy_aid);
+                    PirPtr dst_p = { copy_aid, 0 };
+                    if (!pir_interp_mem_copy(it, dst_p, args[i].ptr,
+                                             (size_t)fn->params[i].abi_byval_size, false)) {
+                        break;
+                    }
+                    PirVal bv;
+                    memset(&bv, 0, sizeof(bv));
+                    bv.ty  = fn->params[i].type;
+                    bv.ptr = dst_p;
+                    fr.vals[fn->params[i].val_id] = bv;
+                } else {
+                    fr.vals[fn->params[i].val_id] = args[i];
+                }
             } else {
                 fr.vals[fn->params[i].val_id].ty = fn->params[i].type;
             }
@@ -2026,6 +2051,9 @@ tail_enter:
                     PirVal offv = eval_operand(it, &fr, &inst->operands[1]);
                     unsigned obits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     int64_t delta = sext_u64(pir_val_get_u64(&offv), obits);
+                    if (obits > (unsigned)it->ptr_bytes * 8u) {
+                        delta = pir_trunc_ptr_offset(delta, (uint32_t)it->ptr_bytes);
+                    }
                     if ((base.ptr.alloc_id & 0x80000000u) != 0u) {
                         /* Never allow ptr_add on a stacksave token to forge another stacksave token. */
                         if (inst->flags & PIR_FLAG_INBOUNDS) {
@@ -2034,11 +2062,7 @@ tail_enter:
                         }
                         uint64_t raw = pir_interp_ptr_to_int(it, base.ptr) + (uint64_t)delta;
                         r0.ptr.alloc_id = 0u;
-                        r0.ptr.offset   = (it->ptr_bytes == 2u)
-                                          ? (int64_t)(int16_t)(uint16_t)raw
-                                          : (it->ptr_bytes == 4u)
-                                          ? (int64_t)(int32_t)(uint32_t)raw
-                                          : (int64_t)raw;
+                        r0.ptr.offset   = pir_trunc_ptr_offset((int64_t)raw, (uint32_t)it->ptr_bytes);
                         break;
                     }
                     int64_t next_off = (int64_t)((uint64_t)base.ptr.offset + (uint64_t)delta);
@@ -2242,17 +2266,18 @@ tail_enter:
                         !it->mod->funcs.data[cid].is_defined &&
                         strcmp(it->mod->funcs.data[cid].name, "__pir_setjmp") == 0 &&
                         nargs >= 1u) {
-                        fr.has_setjmp = true;
+                        SetjmpCheckpoint cp;
+                        memset(&cp, 0, sizeof(cp));
                         bool sj_sret = (inst->ty.kind == PIR_TYPE_SCALAR &&
                                         inst->ty.u.scalar == PIR_SCALAR_VOID && nargs == 2u);
-                        fr.setjmp_has_out = sj_sret;
+                        cp.has_out = sj_sret;
                         if (sj_sret) {
-                            fr.setjmp_out = cargs[0].ptr;
-                            fr.setjmp_jb  = cargs[1].ptr;
+                            cp.out = cargs[0].ptr;
+                            cp.jb  = cargs[1].ptr;
                             uint32_t z32 = 0u;
-                            pir_interp_mem_write(it, fr.setjmp_out, &z32, 4u, 1u);
+                            pir_interp_mem_write(it, cp.out, &z32, 4u, 1u);
                         } else {
-                            fr.setjmp_jb  = cargs[0].ptr;
+                            cp.jb  = cargs[0].ptr;
                             if (inst->results[0] != PIR_INVALID_ID) {
                                 pir_val_set_u64(&r0, fn->values.data[inst->results[0]].type, 0u);
                             }
@@ -2260,10 +2285,22 @@ tail_enter:
                                 pir_val_set_u64(&r1, fn->values.data[inst->results[1]].type, 0u);
                             }
                         }
-                        fr.setjmp_blk  = cur_blk;
-                        fr.setjmp_j    = j;
-                        fr.setjmp_res  = inst->results[0];
-                        fr.setjmp_res1 = inst->results[1];
+                        cp.blk  = cur_blk;
+                        cp.j    = j;
+                        cp.res  = inst->results[0];
+                        cp.res1 = inst->results[1];
+                        bool updated = false;
+                        for (uint32_t s = 0u; s < fr.setjmps.len; ++s) {
+                            if (fr.setjmps.data[s].jb.alloc_id == cp.jb.alloc_id &&
+                                fr.setjmps.data[s].jb.offset   == cp.jb.offset) {
+                                fr.setjmps.data[s] = cp;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) {
+                            PIR_VEC_PUSH(&fr.setjmps, cp);
+                        }
                     } else {
                         uint32_t got_rc = pir_inst_result_count(inst);
                         if (got_rc <= 1u) {
@@ -2417,25 +2454,28 @@ tail_enter:
             }
 
             if (it->unwinding) {
-                if (fr.has_setjmp &&
-                    fr.setjmp_jb.alloc_id == it->unwind_target_jb.alloc_id &&
-                    fr.setjmp_jb.offset   == it->unwind_target_jb.offset) {
-                    it->unwinding = false;
-                    if (fr.setjmp_has_out) {
-                        uint32_t one32 = 1u;
-                        if (interp_is_be(it)) bswap_inplace((uint8_t *)&one32, 4u);
-                        pir_interp_mem_write(it, fr.setjmp_out, &one32, 4u, 1u);
-                    } else if (fr.setjmp_res != PIR_INVALID_ID && fr.setjmp_res1 != PIR_INVALID_ID) {
-                        bool be = interp_is_be(it);
-                        PirType t0 = fn->values.data[fr.setjmp_res].type;
-                        PirType t1 = fn->values.data[fr.setjmp_res1].type;
-                        pir_val_set_u64(&fr.vals[fr.setjmp_res],  t0, be ? 0u : 1u);
-                        pir_val_set_u64(&fr.vals[fr.setjmp_res1], t1, be ? 1u : 0u);
-                    } else if (fr.setjmp_res != PIR_INVALID_ID) {
-                        pir_val_set_u64(&fr.vals[fr.setjmp_res], fn->values.data[fr.setjmp_res].type, 1u);
+                for (uint32_t s = 0u; s < fr.setjmps.len; ++s) {
+                    const SetjmpCheckpoint *cp = &fr.setjmps.data[s];
+                    if (cp->jb.alloc_id == it->unwind_target_jb.alloc_id &&
+                        cp->jb.offset   == it->unwind_target_jb.offset) {
+                        it->unwinding = false;
+                        if (cp->has_out) {
+                            uint32_t one32 = 1u;
+                            if (interp_is_be(it)) bswap_inplace((uint8_t *)&one32, 4u);
+                            pir_interp_mem_write(it, cp->out, &one32, 4u, 1u);
+                        } else if (cp->res != PIR_INVALID_ID && cp->res1 != PIR_INVALID_ID) {
+                            bool be = interp_is_be(it);
+                            PirType t0 = fn->values.data[cp->res].type;
+                            PirType t1 = fn->values.data[cp->res1].type;
+                            pir_val_set_u64(&fr.vals[cp->res],  t0, be ? 0u : 1u);
+                            pir_val_set_u64(&fr.vals[cp->res1], t1, be ? 1u : 0u);
+                        } else if (cp->res != PIR_INVALID_ID) {
+                            pir_val_set_u64(&fr.vals[cp->res], fn->values.data[cp->res].type, 1u);
+                        }
+                        cur_blk = cp->blk;
+                        start_j = cp->j + 1u;
+                        break;
                     }
-                    cur_blk = fr.setjmp_blk;
-                    start_j = fr.setjmp_j + 1u;
                 }
                 break;
             }
@@ -2459,6 +2499,7 @@ tail_enter:
     PIR_VEC_FREE(&fr.stack_allocs);
     PIR_VEC_FREE(&fr.dyn_stack_allocs);
     PIR_VEC_FREE(&fr.active_saves);
+    PIR_VEC_FREE(&fr.setjmps);
     free(fr.static_allocas);
     free(fr.vals);
     if (do_tail && it->status == PIR_INTERP_OK && !it->exited && !it->unwinding) {

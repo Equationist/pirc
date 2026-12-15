@@ -66,6 +66,7 @@ typedef struct {
     ScSecItemKind kind;
     char         *sym_name;     /* SITEM_ASSIGN */
     bool          provide_only; /* SITEM_ASSIGN */
+    bool          is_keep;      /* SITEM_INPUT_SEC wrapped in KEEP(...) */
     ScExpr       *expr;         /* SITEM_ASSIGN / SITEM_DOT_ADD */
     char        **patterns;     /* SITEM_INPUT_SEC */
     uint32_t      pat_len;
@@ -262,8 +263,25 @@ static void sc_next_mode(ScParser *p, bool allow_glob_ident) {
     if (c == '}') { p->cur.kind = TK_RBRACE; p->pos++; return; }
     if (c == '(') { p->cur.kind = TK_LPAREN; p->pos++; return; }
     if (c == ')') { p->cur.kind = TK_RPAREN; p->pos++; return; }
-    if (c == ':') { p->cur.kind = TK_COLON;  p->pos++; return; }
     if (c == ';') { p->cur.kind = TK_SEMI;   p->pos++; return; }
+
+    /* Glob pattern mode inside `*( ... )` */
+    if (allow_glob_ident) {
+        size_t start = p->pos;
+        while (p->pos < p->len) {
+            char ch = p->src[p->pos];
+            if (isspace((unsigned char)ch) || ch == ')' || ch == '(' ||
+                ch == '{' || ch == '}' || ch == ';') {
+                break;
+            }
+            p->pos++;
+        }
+        p->cur.kind = TK_IDENT;
+        p->cur.text = pir_ld_strndup(p->src + start, p->pos - start);
+        return;
+    }
+
+    if (c == ':') { p->cur.kind = TK_COLON;  p->pos++; return; }
     if (c == ',') { p->cur.kind = TK_COMMA;  p->pos++; return; }
     if (c == '=') { p->cur.kind = TK_EQ;     p->pos++; return; }
     if (c == '~') { p->cur.kind = TK_TILDE;  p->pos++; return; }
@@ -282,10 +300,10 @@ static void sc_next_mode(ScParser *p, bool allow_glob_ident) {
         p->cur.kind = TK_SHR; p->pos += 2u; return;
     }
     if (c == '>') { p->cur.kind = TK_GT; p->pos++; return; }
-    if (c == '*' && !allow_glob_ident) { p->cur.kind = TK_STAR;  p->pos++; return; }
+    if (c == '*') { p->cur.kind = TK_STAR;  p->pos++; return; }
     if (c == '/') { p->cur.kind = TK_SLASH; p->pos++; return; }
 
-    /* Numbers (hex / dec / oct + optional K/M/G) */
+    /* Numbers (hex / oct / dec + optional K/M/G) */
     if (isdigit((unsigned char)c)) {
         size_t start = p->pos;
         uint64_t val = 0u;
@@ -298,6 +316,12 @@ static void sc_next_mode(ScParser *p, bool allow_glob_ident) {
                            : (h >= 'a' && h <= 'f') ? (uint64_t)(h - 'a' + 10)
                                                     : (uint64_t)(h - 'A' + 10);
                 val = (val << 4u) | d;
+            }
+        } else if (c == '0' && p->pos + 1u < p->len &&
+                   p->src[p->pos + 1u] >= '0' && p->src[p->pos + 1u] <= '7') {
+            p->pos++;
+            while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '7') {
+                val = (val << 3u) | (uint64_t)(p->src[p->pos++] - '0');
             }
         } else {
             while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) {
@@ -312,22 +336,6 @@ static void sc_next_mode(ScParser *p, bool allow_glob_ident) {
         }
         p->cur.kind = TK_NUM;
         p->cur.num  = val;
-        p->cur.text = pir_ld_strndup(p->src + start, p->pos - start);
-        return;
-    }
-
-    /* Identifier or glob pattern */
-    if (allow_glob_ident) {
-        size_t start = p->pos;
-        while (p->pos < p->len) {
-            char ch = p->src[p->pos];
-            if (isspace((unsigned char)ch) || ch == ')' || ch == '(' ||
-                ch == '{' || ch == '}' || ch == ';') {
-                break;
-            }
-            p->pos++;
-        }
-        p->cur.kind = TK_IDENT;
         p->cur.text = pir_ld_strndup(p->src + start, p->pos - start);
         return;
     }
@@ -478,13 +486,23 @@ static ScExpr *parse_bitand(ScParser *p) {
     return e;
 }
 
-static ScExpr *parse_bitor(ScParser *p) {
+static ScExpr *parse_bitxor(ScParser *p) {
     ScExpr *e = parse_bitand(p);
-    while (p->cur.kind == TK_PIPE || p->cur.kind == TK_CARET) {
-        int op = (p->cur.kind == TK_PIPE) ? '|' : '^';
+    while (p->cur.kind == TK_CARET) {
         sc_next(p);
         ScExpr *b = new_expr(EXPR_BINARY);
-        b->op = op; b->lhs = e; b->rhs = parse_bitand(p);
+        b->op = '^'; b->lhs = e; b->rhs = parse_bitand(p);
+        e = b;
+    }
+    return e;
+}
+
+static ScExpr *parse_bitor(ScParser *p) {
+    ScExpr *e = parse_bitxor(p);
+    while (p->cur.kind == TK_PIPE) {
+        sc_next(p);
+        ScExpr *b = new_expr(EXPR_BINARY);
+        b->op = '|'; b->lhs = e; b->rhs = parse_bitxor(p);
         e = b;
     }
     return e;
@@ -593,47 +611,30 @@ static void parse_phdrs_block(ScParser *p, PirLdScript *sc) {
     (void)sc_expect(p, TK_RBRACE, "'}' after PHDRS");
 }
 
-static void parse_input_sec_spec(ScParser *p, ScStmt *st) {
+static void parse_input_sec_spec(ScParser *p, ScStmt *st, bool is_keep) {
     /* Expect `*` followed by `( pat1 pat2 ... )` */
     if (p->cur.kind == TK_STAR || sc_is_kw(p, "*")) sc_next(p);
-    if (!sc_expect(p, TK_LPAREN, "'(' in input section spec")) return;
+    if (p->cur.kind != TK_LPAREN) {
+        pir_ld_error(p->ctx, "%s:%u: expected '(' in input section spec", p->path, p->cur.line);
+        p->err = true;
+        return;
+    }
+    /* Lex tokens inside `*( ... )` in glob mode so patterns like `*text*` stay intact */
+    sc_next_mode(p, true);
 
     ScSecItem item;
     memset(&item, 0, sizeof(item));
-    item.kind = SITEM_INPUT_SEC;
+    item.kind    = SITEM_INPUT_SEC;
+    item.is_keep = is_keep;
 
-    /* Re-lex in glob mode while inside `*( ... )` */
-    /* First token was already lexed in normal mode; handle carefully by rewinding or parsing.
-     * Better: switch to glob-aware reading right after `(`. */
     while (!p->err && p->cur.kind != TK_RPAREN && p->cur.kind != TK_EOF) {
         if (p->cur.kind == TK_IDENT && p->cur.text) {
-            /* Check if immediately followed by `*` (e.g., `.text*` or `.text.*`) */
-            char buf[256];
-            snprintf(buf, sizeof(buf), "%s", p->cur.text);
-            while (p->pos < p->len && (p->src[p->pos] == '*' || p->src[p->pos] == '?' ||
-                                       p->src[p->pos] == '.' || isalnum((unsigned char)p->src[p->pos]) ||
-                                       p->src[p->pos] == '_' || p->src[p->pos] == '-')) {
-                size_t l = strlen(buf);
-                if (l + 1u < sizeof(buf)) {
-                    buf[l] = p->src[p->pos];
-                    buf[l + 1u] = '\0';
-                }
-                p->pos++;
-            }
             uint32_t pi = item.pat_len++;
             item.patterns = (char **)realloc(item.patterns, (size_t)item.pat_len * sizeof(char *));
             if (!item.patterns) abort();
-            item.patterns[pi] = pir_ld_strdup(buf);
-            sc_next(p);
-        } else if (p->cur.kind == TK_STAR) {
-            uint32_t pi = item.pat_len++;
-            item.patterns = (char **)realloc(item.patterns, (size_t)item.pat_len * sizeof(char *));
-            if (!item.patterns) abort();
-            item.patterns[pi] = pir_ld_strdup("*");
-            sc_next(p);
-        } else {
-            sc_next(p);
+            item.patterns[pi] = pir_ld_strdup(p->cur.text);
         }
+        sc_next_mode(p, true);
     }
     (void)sc_expect(p, TK_RPAREN, "')' in input section spec");
 
@@ -762,10 +763,10 @@ static void parse_sections_block(ScParser *p, PirLdScript *sc) {
             if (sc_is_kw(p, "KEEP")) {
                 sc_next(p);
                 (void)sc_expect(p, TK_LPAREN, "'(' after KEEP");
-                parse_input_sec_spec(p, &st);
+                parse_input_sec_spec(p, &st, true);
                 (void)sc_expect(p, TK_RPAREN, "')' after KEEP");
             } else if (p->cur.kind == TK_STAR) {
-                parse_input_sec_spec(p, &st);
+                parse_input_sec_spec(p, &st, false);
             } else if (sc_is_kw(p, "PROVIDE")) {
                 ScStmt tmp;
                 parse_provide_stmt(p, &tmp);
@@ -965,7 +966,7 @@ static uint64_t eval_expr(PirLdCtx *ctx, PirLdScript *sc, const ScExpr *e, uint6
         }
         case EXPR_UNARY: {
             uint64_t v = eval_expr(ctx, sc, e->lhs, dot);
-            if (e->op == '-') return (uint64_t)(-(int64_t)v);
+            if (e->op == '-') return 0u - v;
             if (e->op == '~') return ~v;
             return v;
         }
@@ -1027,7 +1028,7 @@ static bool place_commons_into(PirLdCtx *ctx, uint32_t osec_idx, uint64_t sec_va
         PirLdGlobal *g = &ctx->globals[i];
         if (g->state != LD_G_COMMON || g->out_sec >= 0) continue;
         uint64_t al = g->common_align > 0u ? g->common_align : 1u;
-        uint64_t off = pir_ld_osec_append(os, NULL, g->common_size, al, true);
+        uint64_t off = pir_ld_osec_append(os, NULL, g->common_size, al, os->is_noload);
         g->out_sec = (int32_t)osec_idx;
         g->out_off = off;
         g->value   = sec_vaddr + off;
@@ -1171,7 +1172,7 @@ bool pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc) {
             cur_lma_delta  = (int64_t)(sec_vma - sec_lma);
             have_lma_delta = true;
         } else if (lreg) {
-            sec_lma = pir_align_up_u64(lreg->cur_lma, req_align);
+            sec_lma = pir_align_up_u64(lreg->cur_lma, max_in_align);
         } else if (have_lma_delta && !vreg) {
             sec_lma = sec_vma - (uint64_t)cur_lma_delta;
         } else if (have_lma_delta && vreg && !lreg) {
@@ -1284,6 +1285,29 @@ bool pir_ld_script_layout(PirLdCtx *ctx, PirLdScript *sc) {
     }
 
     return true;
+}
+
+const char *pir_ld_script_entry_name(const PirLdScript *sc) {
+    return (sc && sc->entry_name && sc->entry_name[0]) ? sc->entry_name : NULL;
+}
+
+bool pir_ld_script_sec_is_kept(const PirLdScript *sc, const char *sec_name) {
+    if (!sc || !sec_name) return false;
+    for (uint32_t si = 0u; si < sc->stmt_len; ++si) {
+        const ScStmt *st = &sc->stmts[si];
+        if (st->kind != STMT_OUTSEC || st->is_discard) continue;
+        for (uint32_t ii = 0u; ii < st->item_len; ++ii) {
+            const ScSecItem *it = &st->items[ii];
+            if (it->kind != SITEM_INPUT_SEC || !it->is_keep) continue;
+            for (uint32_t p = 0u; p < it->pat_len; ++p) {
+                if (strcmp(it->patterns[p], "COMMON") != 0 &&
+                    pir_ld_glob_match(it->patterns[p], sec_name)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool pir_ld_script_has_phdrs(const PirLdScript *sc) {

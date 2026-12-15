@@ -77,7 +77,8 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
                 return false;
             }
-            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020) return false;
+            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020 ||
+                ((uint64_t)ins->ops[2].u.imm & 3u) != 0u) return false;
             nd->is_load = true;
             nd->lat = 3u;
             nd->has_mem_addr = true;
@@ -109,7 +110,8 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
                 return false;
             }
-            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020) return false;
+            if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020 ||
+                ((uint64_t)ins->ops[2].u.imm & 3u) != 0u) return false;
             nd->is_store = true;
             nd->lat = 1u;
             nd->has_mem_addr = true;

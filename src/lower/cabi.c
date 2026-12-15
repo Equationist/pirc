@@ -645,7 +645,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                 PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
                 if (vinfo.fp_used > 0u &&
                     vinfo.regs[0].kind == PIR_TYPE_SCALAR &&
-                    vinfo.regs[0].u.scalar == PIR_SCALAR_F32) {
+                    (vinfo.regs[0].u.scalar == PIR_SCALAR_F32 ||
+                     vinfo.regs[0].u.scalar == PIR_SCALAR_F16)) {
                     /* Darwin ARM64 passes all variadic args on 8B stack slots without promoting
                      * aggregate f32 members to f64; pack raw aggregate bytes into i64 words. */
                     uint32_t nw = (vly.size <= 8u) ? 1u : 2u;

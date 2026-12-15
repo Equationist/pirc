@@ -12,6 +12,7 @@
 #include "ld/ld.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,56 @@ bool pir_ld_glob_match(const char *pat, const char *str) {
     return *pat == '\0';
 }
 
+bool pir_ld_reloc_in_bounds(PirLdCtx *ctx, const PirLdObj *obj,
+                            uint64_t off, uint64_t width, uint64_t sec_size) {
+    if (off > sec_size || width > sec_size - off) {
+        pir_ld_error(ctx, "'%s': relocation at offset 0x%" PRIx64 " (width %" PRIu64
+                     ") out of section bounds (size %" PRIu64 ")",
+                     obj ? obj->path : "<unknown>", off, width, sec_size);
+        return false;
+    }
+    return true;
+}
+
+bool pir_ld_check_srange(PirLdCtx *ctx, const PirLdObj *obj,
+                         int64_t val, unsigned bits, uint64_t align_mask) {
+    if (align_mask != 0u && (((uint64_t)val & align_mask) != 0u)) {
+        pir_ld_error(ctx, "'%s': misaligned relocation value %" PRId64 " (mask 0x%" PRIx64 ")",
+                     obj ? obj->path : "<unknown>", val, align_mask);
+        return false;
+    }
+    if (bits > 0u && bits < 64u) {
+        int64_t min_v = -(int64_t)(UINT64_C(1) << (bits - 1u));
+        int64_t max_v = (int64_t)((UINT64_C(1) << (bits - 1u)) - 1u);
+        if (val < min_v || val > max_v) {
+            pir_ld_error(ctx, "'%s': relocation overflow: value %" PRId64
+                         " out of signed %u-bit range",
+                         obj ? obj->path : "<unknown>", val, bits);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pir_ld_check_urange(PirLdCtx *ctx, const PirLdObj *obj,
+                         uint64_t val, unsigned bits, uint64_t align_mask) {
+    if (align_mask != 0u && ((val & align_mask) != 0u)) {
+        pir_ld_error(ctx, "'%s': misaligned relocation value 0x%" PRIx64 " (mask 0x%" PRIx64 ")",
+                     obj ? obj->path : "<unknown>", val, align_mask);
+        return false;
+    }
+    if (bits > 0u && bits < 64u) {
+        uint64_t max_v = (UINT64_C(1) << bits) - 1u;
+        if (val > max_v) {
+            pir_ld_error(ctx, "'%s': relocation overflow: value 0x%" PRIx64
+                         " out of unsigned %u-bit range",
+                         obj ? obj->path : "<unknown>", val, bits);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void strvec_push(char ***arr, uint32_t *len, uint32_t *cap, const char *s) {
     if (*len == *cap) {
         uint32_t nc = *cap ? *cap * 2u : 8u;
@@ -126,6 +177,8 @@ void pir_ld_ctx_destroy(PirLdCtx *ctx) {
     free(ctx->lib_dirs);
     for (uint32_t i = 0u; i < ctx->lib_len; ++i) free(ctx->libs[i]);
     free(ctx->libs);
+    for (uint32_t i = 0u; i < ctx->wrap_len; ++i) free(ctx->wrap_syms[i]);
+    free(ctx->wrap_syms);
     for (uint32_t i = 0u; i < ctx->dll_import_len; ++i) {
         free(ctx->dll_imports[i].dll_name);
         free(ctx->dll_imports[i].sym_name);
@@ -367,8 +420,12 @@ int32_t pir_ld_find_out_sec(const PirLdCtx *ctx, const char *name) {
 
 void pir_ld_osec_reserve(PirLdOutSec *os, uint64_t need) {
     if (need <= os->cap) return;
-    uint64_t nc = os->cap ? os->cap * 2u : 4096u;
-    while (nc < need) nc *= 2u;
+    uint64_t max_cap = (uint64_t)SIZE_MAX;
+    if (need > max_cap) abort();
+    uint64_t nc = os->cap ? os->cap : 4096u;
+    while (nc < need) {
+        nc = (nc > max_cap / 2u) ? need : (nc * 2u);
+    }
     uint8_t *nb = (uint8_t *)realloc(os->buf, (size_t)nc);
     if (!nb) abort();
     os->buf = nb;
@@ -380,14 +437,15 @@ uint64_t pir_ld_osec_append(PirLdOutSec *os, const uint8_t *src, uint64_t n,
     if (align < 1u) align = 1u;
     if (align > os->align) os->align = align;
     uint64_t off  = pir_align_up_u64(os->len, align);
+    if (off < os->len || n > UINT64_MAX - off) abort();
     uint64_t pad  = off - os->len;
     uint64_t need = off + n;
-    if (!is_nobits && !os->is_noload) {
+    if (!os->is_noload) {
         pir_ld_osec_reserve(os, need);
         if (pad > 0u) memset(os->buf + os->len, 0, (size_t)pad);
         if (n > 0u) {
-            if (src) memcpy(os->buf + off, src, (size_t)n);
-            else     memset(os->buf + off, 0, (size_t)n);
+            if (!is_nobits && src) memcpy(os->buf + off, src, (size_t)n);
+            else                   memset(os->buf + off, 0, (size_t)n);
         }
     }
     os->len = need;
@@ -432,6 +490,48 @@ static bool is_coff_magic(const uint8_t *raw, size_t len) {
     uint16_t sig2 = pir_buf_read_u16(raw + 2u, false);
     if (sig1 == 0u && sig2 == 0xFFFFu) return true; /* COFF short import descriptor */
     return sig1 == COFF_MACHINE_AMD64 || sig1 == COFF_MACHINE_ARM64;
+}
+
+static const char *ld_resolve_wrap_undef(const PirLdCtx *ctx, const char *name, char **heap_out) {
+    *heap_out = NULL;
+    if (ctx->wrap_len == 0u || !name) return name;
+    bool macho_pfx = (ctx->fmt == LD_FMT_MACHO && name[0] == '_');
+    const char *base = macho_pfx ? (name + 1) : name;
+    for (uint32_t w = 0u; w < ctx->wrap_len; ++w) {
+        const char *ws = ctx->wrap_syms[w];
+        if (macho_pfx && ws[0] == '_') ws++;
+        if (strcmp(base, ws) == 0) {
+            size_t n = strlen(ws);
+            const char *pfx = macho_pfx ? "___wrap_" : "__wrap_";
+            size_t plen = macho_pfx ? 8u : 7u;
+            char *buf = (char *)malloc(plen + n + 1u);
+            if (!buf) abort();
+            memcpy(buf, pfx, plen);
+            memcpy(buf + plen, ws, n + 1u);
+            *heap_out = buf;
+            return buf;
+        }
+    }
+    if (strncmp(base, "__real_", 7u) == 0) {
+        const char *orig = base + 7;
+        for (uint32_t w = 0u; w < ctx->wrap_len; ++w) {
+            const char *ws = ctx->wrap_syms[w];
+            if (macho_pfx && ws[0] == '_') ws++;
+            if (strcmp(orig, ws) == 0) {
+                if (macho_pfx) {
+                    size_t n = strlen(ws);
+                    char *buf = (char *)malloc(1u + n + 1u);
+                    if (!buf) abort();
+                    buf[0] = '_';
+                    memcpy(buf + 1u, ws, n + 1u);
+                    *heap_out = buf;
+                    return buf;
+                }
+                return orig;
+            }
+        }
+    }
+    return name;
 }
 
 bool pir_ld_register_obj_symbols(PirLdCtx *ctx, uint32_t obj_idx) {
@@ -481,7 +581,12 @@ bool pir_ld_register_obj_symbols(PirLdCtx *ctx, uint32_t obj_idx) {
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
         PirLdInSym *sy = &obj->syms[i];
         if (sy->bind == LD_BIND_LOCAL || !sy->name || !sy->name[0]) continue;
-        uint32_t gi = pir_ld_global_get_or_add(ctx, sy->name);
+        char *wrap_buf = NULL;
+        const char *gname = (sy->kind == LD_SYM_UNDEF)
+                                ? ld_resolve_wrap_undef(ctx, sy->name, &wrap_buf)
+                                : sy->name;
+        uint32_t gi = pir_ld_global_get_or_add(ctx, gname);
+        free(wrap_buf);
         sy->global_idx = gi;
         PirLdGlobal *g = &ctx->globals[gi];
 
@@ -501,61 +606,66 @@ bool pir_ld_register_obj_symbols(PirLdCtx *ctx, uint32_t obj_idx) {
             continue;
         }
         if (sy->kind == LD_SYM_COMMON) {
-            if (g->state == LD_G_UNDEF) {
+            bool new_weak = (sy->bind == LD_BIND_WEAK);
+            if (g->state == LD_G_UNDEF || g->state == LD_G_DYLIB) {
+                free(g->import_name);
+                g->import_name  = NULL;
+                g->dylib_idx    = UINT32_MAX;
                 g->state        = LD_G_COMMON;
-                g->is_weak      = (sy->bind == LD_BIND_WEAK);
+                g->is_weak      = new_weak;
                 g->obj_idx      = obj_idx;
                 g->sym_idx      = i;
                 g->common_size  = sy->size;
                 g->common_align = sy->value > 0u ? sy->value : 1u;
             } else if (g->state == LD_G_COMMON) {
+                if (!new_weak) g->is_weak = false;
                 if (sy->size > g->common_size) g->common_size = sy->size;
                 if (sy->value > g->common_align) g->common_align = sy->value;
             }
             continue;
         }
-        if (sy->kind == LD_SYM_ABS) {
-            if (g->state == LD_G_UNDEF || g->state == LD_G_COMMON || g->is_weak) {
-                g->state   = LD_G_ABS;
-                g->is_weak = (sy->bind == LD_BIND_WEAK);
-                g->obj_idx = obj_idx;
-                g->sym_idx = i;
-                g->value   = sy->value;
-            }
-            continue;
-        }
-        if (sy->kind == LD_SYM_DEF) {
+        if (sy->kind == LD_SYM_ABS || sy->kind == LD_SYM_DEF) {
             bool new_weak = (sy->bind == LD_BIND_WEAK);
+            bool new_comdat = (sy->kind == LD_SYM_DEF && sy->sec_idx < obj->sec_len &&
+                               ((obj->secs[sy->sec_idx].flags & LD_SEC_COMDAT) != 0u));
             bool replace = false;
             if (g->state == LD_G_UNDEF || g->state == LD_G_COMMON || g->state == LD_G_DYLIB) {
                 replace = true;
-            } else if (g->state == LD_G_DEFINED) {
+            } else if (g->state == LD_G_DEFINED || g->state == LD_G_ABS) {
                 if (g->is_weak && !new_weak) {
                     replace = true;
                 } else if (!g->is_weak && !new_weak) {
-                    /* Allow identical COMDAT sections without duplicate error */
-                    bool is_comdat = (sy->sec_idx < obj->sec_len) &&
-                                     ((obj->secs[sy->sec_idx].flags & LD_SEC_COMDAT) != 0u);
-                    if (!is_comdat) {
+                    if (new_comdat) {
+                        if (!(g->state == LD_G_DEFINED && g->obj_idx == obj_idx && g->sec_idx == sy->sec_idx)) {
+                            obj->secs[sy->sec_idx].flags |= LD_SEC_DISCARD;
+                        }
+                    } else {
                         pir_ld_error(ctx, "duplicate definition of symbol '%s' in '%s' (first in '%s')",
                                      sy->name, obj->path,
                                      g->obj_idx < ctx->obj_len ? ctx->objs[g->obj_idx].path : "<linker>");
                         return false;
                     }
+                } else if (new_comdat) {
+                    if (!(g->state == LD_G_DEFINED && g->obj_idx == obj_idx && g->sec_idx == sy->sec_idx)) {
+                        obj->secs[sy->sec_idx].flags |= LD_SEC_DISCARD;
+                    }
                 }
             }
             if (replace) {
-                g->state     = LD_G_DEFINED;
-                g->is_weak   = new_weak;
-                g->is_func   = sy->is_func;
-                g->is_tls    = sy->is_tls;
-                g->is_thumb  = sy->is_thumb;
-                g->is_hidden = sy->is_hidden;
-                g->elf_other = sy->elf_other;
-                g->obj_idx   = obj_idx;
-                g->sym_idx   = i;
-                g->sec_idx   = sy->sec_idx;
-                g->value     = sy->value;
+                free(g->import_name);
+                g->import_name = NULL;
+                g->dylib_idx   = UINT32_MAX;
+                g->state       = (sy->kind == LD_SYM_ABS) ? LD_G_ABS : LD_G_DEFINED;
+                g->is_weak     = new_weak;
+                g->is_func     = (sy->kind == LD_SYM_DEF) ? sy->is_func : false;
+                g->is_tls      = (sy->kind == LD_SYM_DEF) ? sy->is_tls : false;
+                g->is_thumb    = (sy->kind == LD_SYM_DEF) ? sy->is_thumb : false;
+                g->is_hidden   = sy->is_hidden;
+                g->elf_other   = sy->elf_other;
+                g->obj_idx     = obj_idx;
+                g->sym_idx     = i;
+                g->sec_idx     = (sy->kind == LD_SYM_DEF) ? sy->sec_idx : UINT32_MAX;
+                g->value       = sy->value;
             }
         }
     }
@@ -639,9 +749,9 @@ static void ar_add_sym(PirLdArchive *ar, const char *name, uint32_t member_idx) 
     ar->syms[idx].member_idx = member_idx;
 }
 
-static uint32_t ar_find_member_by_offset(const PirLdArchive *ar, uint64_t hdr_off) {
-    for (uint32_t i = 0u; i < ar->member_len; ++i) {
-        if (ar->members[i].offset == hdr_off) return i;
+static uint32_t ar_find_member_by_hdr_off(const uint64_t *hdr_offs, uint32_t member_len, uint64_t hdr_off) {
+    for (uint32_t i = 0u; i < member_len; ++i) {
+        if (hdr_offs[i] == hdr_off) return i;
     }
     return UINT32_MAX;
 }
@@ -650,7 +760,11 @@ static uint64_t parse_ar_dec(const uint8_t *p, size_t n) {
     uint64_t v = 0u;
     for (size_t i = 0u; i < n; ++i) {
         if (p[i] == ' ' || p[i] == '\0') break;
-        if (p[i] >= '0' && p[i] <= '9') v = v * 10u + (uint64_t)(p[i] - '0');
+        if (p[i] >= '0' && p[i] <= '9') {
+            uint64_t d = (uint64_t)(p[i] - '0');
+            if (v > (UINT64_MAX - d) / 10u) return UINT64_MAX;
+            v = v * 10u + d;
+        }
     }
     return v;
 }
@@ -675,14 +789,17 @@ static bool load_archive(PirLdCtx *ctx, const char *path, uint8_t *raw, size_t r
     size_t symidx_len = 0u;
     int symidx_kind = 0; /* 1=GNU32, 2=GNU64, 3=BSD */
 
+    uint64_t *hdr_offs = NULL;
+    uint32_t  hdr_cap  = 0u;
+
     /* First pass: enumerate archive members and locate special tables */
     size_t pos = 8u;
-    while (pos + 60u <= raw_len) {
+    while (pir_range_ok(raw_len, (uint64_t)pos, 60u)) {
         const uint8_t *hdr = raw + pos;
         if (hdr[58] != '`' || hdr[59] != '\n') break;
         uint64_t msize = parse_ar_dec(hdr + 48u, 10u);
         size_t data_off = pos + 60u;
-        if (data_off + msize > raw_len) break;
+        if (!pir_range_ok(raw_len, (uint64_t)data_off, msize)) break;
 
         char namebuf[256];
         size_t nlen = 16u;
@@ -712,20 +829,23 @@ static bool load_archive(PirLdCtx *ctx, const char *path, uint8_t *raw, size_t r
             gnu_longnames_len = (size_t)msize;
         } else if (strncmp(namebuf, "#1/", 3u) == 0) {
             uint64_t ext_len = parse_ar_dec(hdr + 3u, nlen - 3u);
-            if (ext_len <= msize) {
-                size_t copy_n = (ext_len < sizeof(namebuf) - 1u) ? (size_t)ext_len : (sizeof(namebuf) - 1u);
-                memcpy(namebuf, raw + data_off, copy_n);
-                namebuf[copy_n] = '\0';
-                while (copy_n > 0u && namebuf[copy_n - 1u] == '\0') copy_n--;
-                actual_off = data_off + (size_t)ext_len;
-                actual_sz  = msize - ext_len;
-                if (strcmp(namebuf, "__.SYMDEF") == 0 ||
-                    strcmp(namebuf, "__.SYMDEF SORTED") == 0) {
-                    is_special  = true;
-                    symidx_data = raw + actual_off;
-                    symidx_len  = (size_t)actual_sz;
-                    symidx_kind = 3;
-                }
+            if (ext_len > msize) {
+                pir_ld_error(ctx, "'%s': corrupt BSD archive extended name length", path);
+                free(hdr_offs);
+                return false;
+            }
+            size_t copy_n = (ext_len < sizeof(namebuf) - 1u) ? (size_t)ext_len : (sizeof(namebuf) - 1u);
+            memcpy(namebuf, raw + data_off, copy_n);
+            namebuf[copy_n] = '\0';
+            while (copy_n > 0u && namebuf[copy_n - 1u] == '\0') copy_n--;
+            actual_off = data_off + (size_t)ext_len;
+            actual_sz  = msize - ext_len;
+            if (strcmp(namebuf, "__.SYMDEF") == 0 ||
+                strcmp(namebuf, "__.SYMDEF SORTED") == 0) {
+                is_special  = true;
+                symidx_data = raw + actual_off;
+                symidx_len  = (size_t)actual_sz;
+                symidx_kind = 3;
             }
         } else if (strcmp(namebuf, "__.SYMDEF") == 0 ||
                    strcmp(namebuf, "__.SYMDEF SORTED") == 0) {
@@ -750,80 +870,92 @@ static bool load_archive(PirLdCtx *ctx, const char *path, uint8_t *raw, size_t r
         }
 
         if (!is_special) {
-            /* Record member header offset in member.offset? Store header pos in name?
-             * Keep data offset via a small trick: store header pos first, adjust below, or
-             * store header pos separately. We'll map hdr_pos -> member_idx using an array! */
-            ar_add_member(ar, (uint64_t)pos, actual_sz, namebuf);
-            /* Stash actual_off - pos temporarily? Simpler: recompute actual_off on extract, or
-             * decode index right after enumerating with a parallel hdr_offs array. */
-            (void)actual_off;
+            if (ar->member_len == hdr_cap) {
+                uint32_t nc = hdr_cap ? hdr_cap * 2u : 16u;
+                uint64_t *nh = (uint64_t *)realloc(hdr_offs, (size_t)nc * sizeof(uint64_t));
+                if (!nh) abort();
+                hdr_offs = nh;
+                hdr_cap  = nc;
+            }
+            hdr_offs[ar->member_len] = (uint64_t)pos;
+            ar_add_member(ar, (uint64_t)actual_off, actual_sz, namebuf);
         }
 
         pos = data_off + (size_t)msize;
-        if ((pos & 1u) != 0u) pos++;
+        if ((pos & 1u) != 0u && pos < raw_len) pos++;
     }
 
-    /* Decode symbol index if present */
+    /* Decode symbol index if present (strictly bounds-checked, overflow-free) */
     if (symidx_kind == 1 && symidx_len >= 4u) {
         uint32_t nsym = pir_buf_read_u32(symidx_data, true);
-        size_t str_pos = 4u + (size_t)nsym * 4u;
-        if (str_pos <= symidx_len) {
-            const char *sp = (const char *)(symidx_data + str_pos);
-            const char *end = (const char *)(symidx_data + symidx_len);
-            for (uint32_t i = 0u; i < nsym && sp < end; ++i) {
+        uint64_t tbl_bytes = 0u;
+        if (pir_mul_u64_ok((uint64_t)nsym, 4u, &tbl_bytes) &&
+            pir_range_ok(symidx_len, 4u, tbl_bytes)) {
+            size_t str_pos = (size_t)(4u + tbl_bytes);
+            for (uint32_t i = 0u; i < nsym && str_pos < symidx_len; ++i) {
+                const void *nul = memchr(symidx_data + str_pos, '\0', symidx_len - str_pos);
+                if (!nul) break;
+                size_t slen = (size_t)((const uint8_t *)nul - (symidx_data + str_pos));
                 uint32_t moff = pir_buf_read_u32(symidx_data + 4u + (size_t)i * 4u, true);
-                uint32_t mi = ar_find_member_by_offset(ar, (uint64_t)moff);
-                if (mi != UINT32_MAX) ar_add_sym(ar, sp, mi);
-                sp += strlen(sp) + 1u;
+                uint32_t mi = ar_find_member_by_hdr_off(hdr_offs, ar->member_len, (uint64_t)moff);
+                if (mi != UINT32_MAX) {
+                    char *sn = pir_strtab_dup(symidx_data, symidx_len, str_pos);
+                    ar_add_sym(ar, sn, mi);
+                    free(sn);
+                }
+                str_pos += slen + 1u;
             }
         }
     } else if (symidx_kind == 2 && symidx_len >= 8u) {
         uint64_t nsym = pir_buf_read_u64(symidx_data, true);
-        size_t str_pos = 8u + (size_t)nsym * 8u;
-        if (str_pos <= symidx_len) {
-            const char *sp = (const char *)(symidx_data + str_pos);
-            const char *end = (const char *)(symidx_data + symidx_len);
-            for (uint64_t i = 0u; i < nsym && sp < end; ++i) {
+        uint64_t tbl_bytes = 0u;
+        if (pir_mul_u64_ok(nsym, 8u, &tbl_bytes) &&
+            pir_range_ok(symidx_len, 8u, tbl_bytes)) {
+            size_t str_pos = (size_t)(8u + tbl_bytes);
+            for (uint64_t i = 0u; i < nsym && str_pos < symidx_len; ++i) {
+                const void *nul = memchr(symidx_data + str_pos, '\0', symidx_len - str_pos);
+                if (!nul) break;
+                size_t slen = (size_t)((const uint8_t *)nul - (symidx_data + str_pos));
                 uint64_t moff = pir_buf_read_u64(symidx_data + 8u + (size_t)i * 8u, true);
-                uint32_t mi = ar_find_member_by_offset(ar, moff);
-                if (mi != UINT32_MAX) ar_add_sym(ar, sp, mi);
-                sp += strlen(sp) + 1u;
+                uint32_t mi = ar_find_member_by_hdr_off(hdr_offs, ar->member_len, moff);
+                if (mi != UINT32_MAX) {
+                    char *sn = pir_strtab_dup(symidx_data, symidx_len, str_pos);
+                    ar_add_sym(ar, sn, mi);
+                    free(sn);
+                }
+                str_pos += slen + 1u;
             }
         }
     } else if (symidx_kind == 3 && symidx_len >= 8u) {
         uint32_t tab_bytes = pir_buf_read_u32(symidx_data, false);
-        if (4u + tab_bytes + 4u <= symidx_len) {
-            uint32_t str_bytes = pir_buf_read_u32(symidx_data + 4u + tab_bytes, false);
-            size_t str_base = 8u + tab_bytes;
-            if (str_base + str_bytes <= symidx_len) {
+        if (pir_range_ok(symidx_len, 4u, (uint64_t)tab_bytes) &&
+            pir_range_ok(symidx_len, 4u + (uint64_t)tab_bytes, 4u)) {
+            uint32_t str_bytes = pir_buf_read_u32(symidx_data + 4u + (size_t)tab_bytes, false);
+            uint64_t str_base = 8u + (uint64_t)tab_bytes;
+            if (pir_range_ok(symidx_len, str_base, (uint64_t)str_bytes)) {
+                const uint8_t *strtab = symidx_data + (size_t)str_base;
                 uint32_t nsym = tab_bytes / 8u;
                 for (uint32_t i = 0u; i < nsym; ++i) {
                     uint32_t strx = pir_buf_read_u32(symidx_data + 4u + (size_t)i * 8u, false);
                     uint32_t moff = pir_buf_read_u32(symidx_data + 8u + (size_t)i * 8u, false);
                     if (strx < str_bytes) {
-                        const char *sn = (const char *)(symidx_data + str_base + strx);
-                        uint32_t mi = ar_find_member_by_offset(ar, (uint64_t)moff);
-                        if (mi != UINT32_MAX) ar_add_sym(ar, sn, mi);
+                        uint32_t mi = ar_find_member_by_hdr_off(hdr_offs, ar->member_len, (uint64_t)moff);
+                        if (mi != UINT32_MAX) {
+                            char *sn = pir_strtab_dup(strtab, (size_t)str_bytes, (size_t)strx);
+                            ar_add_sym(ar, sn, mi);
+                            free(sn);
+                        }
                     }
                 }
             }
         }
     }
-
-    /* Convert each member's stored header offset into actual payload offset */
-    for (uint32_t m = 0u; m < ar->member_len; ++m) {
-        size_t hpos = (size_t)ar->members[m].offset;
-        size_t doff = hpos + 60u;
-        if (memcmp(raw + hpos, "#1/", 3u) == 0) {
-            uint64_t ext_len = parse_ar_dec(raw + hpos + 3u, 13u);
-            doff += (size_t)ext_len;
-        }
-        ar->members[m].offset = (uint64_t)doff;
-    }
+    free(hdr_offs);
 
     /* If archive has no symbol index (e.g. `ar rcS`), synthesize one lazily by scanning members */
     if (ar->sym_len == 0u && ar->member_len > 0u) {
         for (uint32_t m = 0u; m < ar->member_len; ++m) {
+            if (!pir_range_ok(ar->raw_len, ar->members[m].offset, ar->members[m].size)) continue;
             uint8_t *mraw = ar->raw + ar->members[m].offset;
             size_t   mlen = (size_t)ar->members[m].size;
             PirLdFmt mfmt = LD_FMT_AUTO;
@@ -882,6 +1014,10 @@ static bool extract_archive_member(PirLdCtx *ctx, PirLdArchive *ar, uint32_t mi)
     PirLdArMember *m = &ar->members[mi];
     if (m->extracted) return true;
     m->extracted = true;
+    if (!pir_range_ok(ar->raw_len, m->offset, m->size)) {
+        pir_ld_error(ctx, "'%s(%s)': archive member out of bounds", ar->path, m->name);
+        return false;
+    }
     size_t plen = strlen(ar->path) + strlen(m->name) + 4u;
     char *mpath = (char *)malloc(plen);
     if (!mpath) abort();
@@ -1069,11 +1205,13 @@ static bool load_requested_libs(PirLdCtx *ctx) {
     return true;
 }
 
-static bool is_gc_root_section(const PirLdInSec *s) {
+static bool is_gc_root_section(const PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec *s) {
     if ((s->flags & LD_SEC_ALLOC) == 0u || (s->flags & LD_SEC_DISCARD)) return false;
-    if (s->flags & (LD_SEC_INIT_ARRAY | LD_SEC_FINI_ARRAY | LD_SEC_TLS)) return true;
+    if (s->flags & (LD_SEC_INIT_ARRAY | LD_SEC_FINI_ARRAY | LD_SEC_TLS | LD_SEC_TLV_VARS)) return true;
+    if (obj->fmt == LD_FMT_MACHO && ((s->fmt_flags & MACHO_S_ATTR_NO_DEAD_STRIP) != 0u)) return true;
     const char *n = s->name;
     if (!n) return false;
+    if (ctx->script && pir_ld_script_sec_is_kept(ctx->script, n)) return true;
     return strcmp(n, ".text.boot") == 0 ||
            strcmp(n, ".vectors") == 0 ||
            strcmp(n, ".isr_vector") == 0 ||
@@ -1127,23 +1265,52 @@ void pir_ld_gc_sections(PirLdCtx *ctx) {
     }                                                                                 \
 } while (0)
 
-    /* Seed entry symbol(s) */
-    const char *ename = ctx->entry_name ? ctx->entry_name : "_start";
-    uint32_t egi = pir_ld_global_find(ctx, ename);
-    if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
-        GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
+    /* Seed format-aware entry symbol(s) */
+    if (ctx->entry_name) {
+        uint32_t egi = pir_ld_global_find(ctx, ctx->entry_name);
+        if (egi == UINT32_MAX && ctx->fmt == LD_FMT_MACHO && ctx->entry_name[0] != '_') {
+            size_t elen = strlen(ctx->entry_name);
+            char *tmp = (char *)malloc(elen + 2u);
+            if (!tmp) abort();
+            tmp[0] = '_';
+            memcpy(tmp + 1u, ctx->entry_name, elen + 1u);
+            egi = pir_ld_global_find(ctx, tmp);
+            free(tmp);
+        }
+        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
+            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
+        }
+    } else if (ctx->fmt == LD_FMT_MACHO) {
+        uint32_t egi = pir_ld_global_find(ctx, "_main");
+        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
+            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
+        }
+    } else if (ctx->fmt == LD_FMT_PE) {
+        static const char *const PE_ENTRIES[] = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
+        for (size_t k = 0u; k < sizeof(PE_ENTRIES) / sizeof(PE_ENTRIES[0]); ++k) {
+            uint32_t egi = pir_ld_global_find(ctx, PE_ENTRIES[k]);
+            if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
+                GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
+                break;
+            }
+        }
     } else {
-        uint32_t mgi = pir_ld_global_find(ctx, "main");
-        if (mgi != UINT32_MAX && ctx->globals[mgi].state == LD_G_DEFINED) {
-            GC_MARK(ctx->globals[mgi].obj_idx, ctx->globals[mgi].sec_idx);
+        uint32_t egi = pir_ld_global_find(ctx, "_start");
+        if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
+            GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
+        } else {
+            uint32_t mgi = pir_ld_global_find(ctx, "main");
+            if (mgi != UINT32_MAX && ctx->globals[mgi].state == LD_G_DEFINED) {
+                GC_MARK(ctx->globals[mgi].obj_idx, ctx->globals[mgi].sec_idx);
+            }
         }
     }
 
-    /* Seed root sections (startup, vectors, init/fini arrays, TLS) */
+    /* Seed root sections (startup, vectors, init/fini arrays, TLS, KEEP(...)) */
     for (uint32_t oi = 0u; oi < ctx->obj_len; ++oi) {
         const PirLdObj *o = &ctx->objs[oi];
         for (uint32_t si = 0u; si < o->sec_len; ++si) {
-            if (is_gc_root_section(&o->secs[si])) {
+            if (is_gc_root_section(ctx, o, &o->secs[si])) {
                 GC_MARK(oi, si);
             }
         }
@@ -1158,7 +1325,19 @@ void pir_ld_gc_sections(PirLdCtx *ctx) {
             const PirLdObj *o = &ctx->objs[oi];
             const PirLdInSec *s = &o->secs[si];
             for (uint32_t ri = 0u; ri < s->reloc_len; ++ri) {
-                uint32_t sym_idx = s->relocs[ri].sym_idx;
+                const PirLdReloc *r = &s->relocs[ri];
+                if (o->fmt == LD_FMT_MACHO) {
+                    if (ctx->macho_cputype == MACHO_CPU_TYPE_ARM64 && r->type == ARM64_RELOC_ADDEND) {
+                        continue;
+                    }
+                    if (!r->is_extern) {
+                        if (r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
+                            GC_MARK(oi, r->sym_idx - 1u);
+                        }
+                        continue;
+                    }
+                }
+                uint32_t sym_idx = r->sym_idx;
                 if (sym_idx >= o->sym_len) continue;
                 const PirLdInSym *sy = &o->syms[sym_idx];
                 if (sy->global_idx != UINT32_MAX) {
@@ -1195,6 +1374,71 @@ void pir_ld_gc_sections(PirLdCtx *ctx) {
  * Top-Level Link Driver & CLI Argument Parser
  * ========================================================================= */
 
+static bool archive_has_sym(const PirLdCtx *ctx, const char *name) {
+    for (uint32_t ai = 0u; ai < ctx->archive_len; ++ai) {
+        const PirLdArchive *ar = &ctx->archives[ai];
+        for (uint32_t si = 0u; si < ar->sym_len; ++si) {
+            if (strcmp(ar->syms[si].name, name) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static void seed_entry_for_archives(PirLdCtx *ctx) {
+    if (ctx->archive_len == 0u) return;
+    if (ctx->entry_name) {
+        uint32_t gi = pir_ld_global_find(ctx, ctx->entry_name);
+        if (gi == UINT32_MAX || ctx->globals[gi].state == LD_G_UNDEF) {
+            if (archive_has_sym(ctx, ctx->entry_name)) {
+                gi = pir_ld_global_get_or_add(ctx, ctx->entry_name);
+                ctx->globals[gi].referenced = true;
+                return;
+            }
+            if ((ctx->fmt == LD_FMT_MACHO || ctx->fmt == LD_FMT_AUTO) && ctx->entry_name[0] != '_') {
+                size_t elen = strlen(ctx->entry_name);
+                char *tmp = (char *)malloc(elen + 2u);
+                if (!tmp) abort();
+                tmp[0] = '_';
+                memcpy(tmp + 1u, ctx->entry_name, elen + 1u);
+                if (archive_has_sym(ctx, tmp)) {
+                    uint32_t ugi = pir_ld_global_get_or_add(ctx, tmp);
+                    if (ctx->globals[ugi].state == LD_G_UNDEF) ctx->globals[ugi].referenced = true;
+                }
+                free(tmp);
+            }
+        }
+        return;
+    }
+
+    const char *cands[4];
+    size_t ncands = 0u;
+    if (ctx->fmt == LD_FMT_MACHO) {
+        cands[ncands++] = "_main";
+    } else if (ctx->fmt == LD_FMT_PE) {
+        cands[ncands++] = "mainCRTStartup";
+        cands[ncands++] = "main";
+        cands[ncands++] = "_start";
+        cands[ncands++] = "WinMainCRTStartup";
+    } else if (ctx->fmt == LD_FMT_ELF) {
+        cands[ncands++] = "_start";
+        cands[ncands++] = "main";
+    } else {
+        cands[ncands++] = "_start";
+        cands[ncands++] = "_main";
+        cands[ncands++] = "mainCRTStartup";
+        cands[ncands++] = "main";
+    }
+    for (size_t i = 0u; i < ncands; ++i) {
+        uint32_t gi = pir_ld_global_find(ctx, cands[i]);
+        if (gi != UINT32_MAX && ctx->globals[gi].state != LD_G_UNDEF) return;
+        if (archive_has_sym(ctx, cands[i])) {
+            gi = pir_ld_global_get_or_add(ctx, cands[i]);
+            ctx->globals[gi].referenced = true;
+            return;
+        }
+    }
+}
+
 bool pir_ld_run(PirLdCtx *ctx) {
     if (!ctx->output_path) {
         ctx->output_path = pir_ld_strdup("a.out");
@@ -1207,6 +1451,10 @@ bool pir_ld_run(PirLdCtx *ctx) {
     if (ctx->script_path) {
         ctx->script = pir_ld_script_parse(ctx, ctx->script_path);
         if (!ctx->script) return false;
+        if (!ctx->entry_name) {
+            const char *se = pir_ld_script_entry_name(ctx->script);
+            if (se) ctx->entry_name = pir_ld_strdup(se);
+        }
     }
 
     for (uint32_t i = 0u; i < ctx->input_len; ++i) {
@@ -1214,6 +1462,7 @@ bool pir_ld_run(PirLdCtx *ctx) {
     }
 
     if (!load_requested_libs(ctx)) return false;
+    seed_entry_for_archives(ctx);
     if (!pir_ld_resolve_archives(ctx)) return false;
     if (!pir_ld_resolve_dylib_symbols(ctx)) return false;
 
@@ -1388,6 +1637,12 @@ int pir_ld_main_argv(int argc, char **argv) {
             ctx.verbose = true;
         } else if (strcmp(arg, "--gc-sections") == 0 || strcmp(arg, "-dead_strip") == 0) {
             ctx.gc_sections = true;
+        } else if (strncmp(arg, "--wrap=", 7u) == 0) {
+            if (arg[7] == '\0') { pir_ld_error(&ctx, "'--wrap=' requires a symbol"); goto fail; }
+            strvec_push(&ctx.wrap_syms, &ctx.wrap_len, &ctx.wrap_cap, arg + 7);
+        } else if (strcmp(arg, "--wrap") == 0) {
+            if (i + 1 >= argc) { pir_ld_error(&ctx, "'--wrap' requires a symbol"); goto fail; }
+            strvec_push(&ctx.wrap_syms, &ctx.wrap_len, &ctx.wrap_cap, argv[++i]);
         } else if (strcmp(arg, "-static") == 0 || strcmp(arg, "-Bstatic") == 0 ||
                    strcmp(arg, "--no-relax") == 0 ||
                    strcmp(arg, "-nostdlib") == 0 || strcmp(arg, "-s") == 0 ||

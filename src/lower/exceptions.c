@@ -230,6 +230,16 @@ static void emit_catch_load_exn_jmp(PirModule *mod, const PirTargetSpec *target,
                               ln, lc);
 }
 
+static uint64_t exc_jmpbuf_bytes(const PirTargetSpec *target) {
+    if (target->arch == PIR_ARCH_AVR) return 32u;
+    if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
+        target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051) {
+        return 24u;
+    }
+    if (target->arch == PIR_ARCH_PPC64) return 656u;
+    return 384u;
+}
+
 static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *target,
                                           PirDiag *diag) {
     (void)diag;
@@ -262,12 +272,7 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
         PirValueId exc_frame = PIR_INVALID_ID;
         if (fn_needs_frame) {
             /* Prepend one frame slot { prev: ptr, exn: ptr, jmp_buf } to blocks[0]. */
-            uint64_t jb_sz = (target->arch == PIR_ARCH_AVR) ? 32u
-                           : (target->arch == PIR_ARCH_MSP430 ||
-                              target->arch == PIR_ARCH_PIC18 ||
-                              target->arch == PIR_ARCH_PIC16 ||
-                              target->arch == PIR_ARCH_I8051) ? 24u
-                           : (target->arch == PIR_ARCH_PPC64) ? 656u : 384u;
+            uint64_t jb_sz = exc_jmpbuf_bytes(target);
             uint32_t al_align = (target->arch == PIR_ARCH_AVR) ? 1u
                               : (target->arch == PIR_ARCH_MSP430 ||
                                  target->arch == PIR_ARCH_PIC18 ||
@@ -670,12 +675,13 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
         fn->blocks.data[0].insts        = entry_allocas;
         fn->blocks.data[body_blk].insts = body_insts;
 
-        /* Allocate 416-byte table exception frame in entry block 0:
-         * [0]=prev|1, [pb]=exn, [2*pb]=jmp_buf(384B), [2*pb+384]=lsda_ptr */
+        /* Allocate table exception frame in entry block 0:
+         * [0]=prev|1, [pb]=exn, [2*pb]=jmp_buf(jb_sz), [2*pb+jb_sz]=lsda_ptr */
         PirInstIdVec *eb = &fn->blocks.data[0].insts;
         uint32_t fline = fn->src_line;
+        uint64_t jb_sz = exc_jmpbuf_bytes(target);
         PirValueId exc_frame = pir_fn_emit_entry_alloca(mod, fn, "tw_frm",
-                                                        2u * (uint64_t)pb + 384u + (uint64_t)pb,
+                                                        2u * (uint64_t)pb + jb_sz + (uint64_t)pb,
                                                         16u, fline, 0u, eb);
 
         /* Collect landing-pad switch cases as we rewrite each throwing invoke. */
@@ -800,7 +806,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
         pir_lower_emit_store(mod, fn, eb, tptr, pir_op_val(i2p, tptr), exc_frame, pb, 0u, fline, 0u);
 
         PirValueId lsda_p = pir_emit_ptr_add_const(mod, fn, 0u, eb, exc_frame,
-                                                   2u * (uint64_t)pb + 384u, target, fline, 0u);
+                                                   2u * (uint64_t)pb + jb_sz, target, fline, 0u);
         PirValueId alsda  = exc_emit_addr(mod, fn, 0u, eb, lsda_name, fline, 0u);
         pir_lower_emit_store(mod, fn, eb, tptr, pir_op_val(alsda, tptr), lsda_p, pb, 0u, fline, 0u);
         pir_lower_emit_store(mod, fn, eb, tptr, pir_op_val(exc_frame, tptr), ah0, pb, 0u, fline, 0u);

@@ -4780,6 +4780,7 @@ static bool inst_may_write_mem_or_trap(const PirInst *ins) {
     }
     switch ((unsigned)ins->op) {
         case PIR_OP_STORE:
+        case PIR_OP_ATOMIC_LOAD:
         case PIR_OP_ATOMIC_STORE:
         case PIR_OP_ATOMIC_RMW:
         case PIR_OP_ATOMIC_CMPXCHG:
