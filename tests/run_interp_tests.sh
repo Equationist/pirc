@@ -5,6 +5,8 @@
 set -eu
 
 PIRC="${1:?usage: run_interp_tests.sh <pirc-bin>}"
+ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/pirc_interp_err.XXXXXX")"
+trap 'rm -f "$ERR_FILE"' EXIT
 
 echo "[M2 gate] Running positive LIR interpreter tests in tests/interp_exec/*.pir..."
 for f in tests/interp_exec/*.pir; do
@@ -20,12 +22,12 @@ for f in tests/interp_exec/*.pir; do
 
     echo "  EXEC $f"
     set +e
-    out=$("$PIRC" --interp $caps "$f" 2>/tmp/pirc_interp_err.txt)
+    out=$("$PIRC" --interp $caps "$f" 2>"$ERR_FILE")
     rc=$?
     set -e
     if [ "$rc" -ne "$exp_exit" ]; then
         echo "FAIL: $f exited with $rc (expected $exp_exit)"
-        cat /tmp/pirc_interp_err.txt
+        cat "$ERR_FILE"
         exit 1
     fi
     if [ -n "$exp_out" ] && [ "$out" != "$exp_out" ]; then
@@ -87,5 +89,4 @@ for f in tests/interp_neg/*.pir; do
         exit 1
     fi
 done
-rm -f /tmp/pirc_interp_err.txt
 echo "ALL M2 INTERPRETER TESTS PASSED"

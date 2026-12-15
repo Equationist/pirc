@@ -23,6 +23,19 @@ fi
 PASS=0
 FAIL=0
 
+if [ -n "${PIRC_TEST_JOBS:-}" ]; then
+    JOBS="$PIRC_TEST_JOBS"
+elif command -v sysctl >/dev/null 2>&1 && sysctl -n hw.ncpu >/dev/null 2>&1; then
+    JOBS="$(sysctl -n hw.ncpu)"
+elif command -v nproc >/dev/null 2>&1; then
+    JOBS="$(nproc)"
+else
+    JOBS=4
+fi
+case "$JOBS" in
+    ''|*[!0-9]*|0) JOBS=1 ;;
+esac
+
 RT_OBJ="$TMP_DIR/pir_rt.o"
 OS_OBJ="$TMP_DIR/pir_os_posix.o"
 if [ "$CAN_RUN_ARM64" -eq 1 ]; then
@@ -31,26 +44,29 @@ if [ "$CAN_RUN_ARM64" -eq 1 ]; then
     cc -std=c99 -O2 -c runtime/pir_os_posix.c -o "$OS_OBJ"
 fi
 
-run_native_suite() {
-    dir="$1"
+run_native_one() {
+    f="$1"
     link_rt="$2"
-    echo "[M6 gate] Native $A64_TARGET differential execution: $dir/*.pir..."
-    for f in "$dir"/*.pir; do
+    jdir="$3"
+    mkdir -p "$jdir"
+    {
         base="$(basename "$f" .pir)"
+        p=0
+        fl=0
         # Reference oracle: pirc --interp --target=$A64_TARGET
         set +e
-        "$BIN" --interp --target="$A64_TARGET" -O0 "$f" >"$TMP_DIR/ref.out" 2>"$TMP_DIR/ref.err"
+        "$BIN" --interp --target="$A64_TARGET" -O0 "$f" >"$jdir/ref.out" 2>"$jdir/ref.err"
         ref_rc=$?
         set -e
 
         for opt in -O0 -O2; do
-            asm="$TMP_DIR/${base}_${opt#-}.s"
-            exe="$TMP_DIR/${base}_${opt#-}"
+            asm="$jdir/${base}_${opt#-}.s"
+            exe="$jdir/${base}_${opt#-}"
 
-            if ! "$BIN" --target="$A64_TARGET" "$opt" -S "$f" -o "$asm" 2>"$TMP_DIR/cg.err"; then
+            if ! "$BIN" --target="$A64_TARGET" "$opt" -S "$f" -o "$asm" 2>"$jdir/cg.err"; then
                 echo "FAIL: codegen ($opt) failed on $f:"
-                cat "$TMP_DIR/cg.err"
-                FAIL=$((FAIL + 1))
+                cat "$jdir/cg.err"
+                fl=$((fl + 1))
                 continue
             fi
 
@@ -60,28 +76,79 @@ run_native_suite() {
                 link_cmd_extra="-lm"
             fi
 
-            if ! cc "$asm" $link_cmd_extra -o "$exe" 2>"$TMP_DIR/cc.err"; then
+            if ! cc "$asm" $link_cmd_extra -o "$exe" 2>"$jdir/cc.err"; then
                 echo "FAIL: cc assemble/link ($opt) failed on $f:"
-                cat "$TMP_DIR/cc.err"
-                FAIL=$((FAIL + 1))
+                cat "$jdir/cc.err"
+                fl=$((fl + 1))
                 continue
             fi
 
             set +e
-            "$exe" >"$TMP_DIR/nat.out" 2>"$TMP_DIR/nat.err"
+            "$exe" >"$jdir/nat.out" 2>"$jdir/nat.err"
             nat_rc=$?
             set -e
 
-            if [ "$nat_rc" -ne "$ref_rc" ] || ! cmp -s "$TMP_DIR/ref.out" "$TMP_DIR/nat.out"; then
+            if [ "$nat_rc" -ne "$ref_rc" ] || ! cmp -s "$jdir/ref.out" "$jdir/nat.out"; then
                 echo "FAIL: native vs interp mismatch ($opt) on $f (ref_rc=$ref_rc nat_rc=$nat_rc)"
-                echo "  ref_out: $(cat "$TMP_DIR/ref.out")"
-                echo "  nat_out: $(cat "$TMP_DIR/nat.out")"
-                FAIL=$((FAIL + 1))
+                echo "  ref_out: $(cat "$jdir/ref.out")"
+                echo "  nat_out: $(cat "$jdir/nat.out")"
+                fl=$((fl + 1))
             else
-                PASS=$((PASS + 1))
+                p=$((p + 1))
             fi
         done
+        echo "$p $fl" >"$jdir/res"
+    } >"$jdir/log" 2>&1
+}
+
+collect_m6_batch() {
+    prefix="$1"
+    start_i="$2"
+    end_i="$3"
+    i="$start_i"
+    while [ "$i" -le "$end_i" ]; do
+        jdir="$TMP_DIR/${prefix}_${i}"
+        [ -s "$jdir/log" ] && cat "$jdir/log"
+        if [ -r "$jdir/res" ]; then
+            read -r p fl <"$jdir/res"
+            PASS=$((PASS + p))
+            FAIL=$((FAIL + fl))
+        else
+            echo "FAIL: internal test runner error (missing result for ${prefix}_${i})"
+            FAIL=$((FAIL + 1))
+        fi
+        i=$((i + 1))
     done
+}
+
+run_native_suite() {
+    dir="$1"
+    link_rt="$2"
+    tag="$(basename "$dir")"
+    echo "[M6 gate] Native $A64_TARGET differential execution: $dir/*.pir (jobs=$JOBS)..."
+    idx=0
+    batch_start=1
+    running=0
+    for f in "$dir"/*.pir; do
+        idx=$((idx + 1))
+        if [ "$JOBS" -le 1 ]; then
+            run_native_one "$f" "$link_rt" "$TMP_DIR/${tag}_${idx}"
+            collect_m6_batch "$tag" "$idx" "$idx"
+        else
+            run_native_one "$f" "$link_rt" "$TMP_DIR/${tag}_${idx}" &
+            running=$((running + 1))
+            if [ "$running" -ge "$JOBS" ]; then
+                wait
+                collect_m6_batch "$tag" "$batch_start" "$idx"
+                batch_start=$((idx + 1))
+                running=0
+            fi
+        fi
+    done
+    if [ "$running" -gt 0 ]; then
+        wait
+        collect_m6_batch "$tag" "$batch_start" "$idx"
+    fi
 }
 
 if [ "$CAN_RUN_ARM64" -eq 1 ]; then

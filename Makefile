@@ -11,7 +11,11 @@ DBG       := -g
 CFLAGS    := $(STD) $(WARN) $(OPT) $(DBG) -Isrc
 LDFLAGS   := -lm
 
-SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DPIR_VERIFY_ALL=1
+SAN_OPT     ?= -O2
+SAN_FLAGS   := -fsanitize=address,undefined -fno-omit-frame-pointer $(SAN_OPT) -g -DPIR_VERIFY_ALL=1
+SAN_CFLAGS  := $(STD) $(WARN) $(SAN_FLAGS) -Isrc
+SAN_LDFLAGS := -fsanitize=address,undefined -g $(LDFLAGS)
+DEPFLAGS    := -MMD -MP
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
 TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c src/target/abi_pic.c src/target/abi_i8051.c src/target/abi_wasm32.c
@@ -78,7 +82,15 @@ HEADERS       := src/common/arena.h src/common/vec.h src/common/diag.h src/commo
                  src/backend/mir.h src/backend/backend.h src/backend/asm_common.h src/backend/isel_common.h \
                  src/backend/wasm/wasm_ir.h
 
-BUILD_DIR   := build
+BUILD_DIR     := build
+OBJ_DIR       := $(BUILD_DIR)/obj
+OBJ_SAN_DIR   := $(BUILD_DIR)/obj_san
+CORE_OBJS     := $(patsubst %.c,$(OBJ_DIR)/%.o,$(CORE_SRCS))
+CORE_SAN_OBJS := $(patsubst %.c,$(OBJ_SAN_DIR)/%.o,$(CORE_SRCS))
+ENTRY_SRCS    := src/main.c tests/test_m0_ir.c tests/test_m1_cfg_dom.c
+ALL_DEPS      := $(CORE_OBJS:.o=.d) $(CORE_SAN_OBJS:.o=.d) \
+                 $(patsubst %.c,$(OBJ_DIR)/%.d,$(ENTRY_SRCS)) \
+                 $(patsubst %.c,$(OBJ_SAN_DIR)/%.d,$(ENTRY_SRCS))
 BOOT_SRCS     := src/boot/main.c src/boot/pml_parse.c src/boot/lex.c src/boot/parse.c \
                  src/boot/rewrite.c src/boot/sema.c src/boot/pir_emit.c
 BOOT_HEADERS  := src/boot/boot.h
@@ -91,30 +103,40 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite clean test test-m0 test-m1 test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
+.PHONY: all suite clean test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
 
 all: $(BIN)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BIN): src/main.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ src/main.c $(CORE_SRCS) $(LDFLAGS)
+$(OBJ_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BIN_SAN): src/main.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ src/main.c $(CORE_SRCS) $(SAN_FLAGS)
+$(OBJ_SAN_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SAN_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(TEST_M0): tests/test_m0_ir.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ tests/test_m0_ir.c $(CORE_SRCS) $(LDFLAGS)
+$(BIN): $(OBJ_DIR)/src/main.o $(CORE_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(OBJ_DIR)/src/main.o $(CORE_OBJS) $(LDFLAGS)
 
-$(TEST_M0_SAN): tests/test_m0_ir.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ tests/test_m0_ir.c $(CORE_SRCS) $(SAN_FLAGS)
+$(BIN_SAN): $(OBJ_SAN_DIR)/src/main.o $(CORE_SAN_OBJS) | $(BUILD_DIR)
+	$(CC) -o $@ $(OBJ_SAN_DIR)/src/main.o $(CORE_SAN_OBJS) $(SAN_LDFLAGS)
 
-$(TEST_M1): tests/test_m1_cfg_dom.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ tests/test_m1_cfg_dom.c $(CORE_SRCS) $(LDFLAGS)
+$(TEST_M0): $(OBJ_DIR)/tests/test_m0_ir.o $(CORE_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(OBJ_DIR)/tests/test_m0_ir.o $(CORE_OBJS) $(LDFLAGS)
 
-$(TEST_M1_SAN): tests/test_m1_cfg_dom.c $(CORE_SRCS) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(STD) $(WARN) $(SAN_FLAGS) -Isrc -o $@ tests/test_m1_cfg_dom.c $(CORE_SRCS) $(SAN_FLAGS)
+$(TEST_M0_SAN): $(OBJ_SAN_DIR)/tests/test_m0_ir.o $(CORE_SAN_OBJS) | $(BUILD_DIR)
+	$(CC) -o $@ $(OBJ_SAN_DIR)/tests/test_m0_ir.o $(CORE_SAN_OBJS) $(SAN_LDFLAGS)
+
+$(TEST_M1): $(OBJ_DIR)/tests/test_m1_cfg_dom.o $(CORE_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(OBJ_DIR)/tests/test_m1_cfg_dom.o $(CORE_OBJS) $(LDFLAGS)
+
+$(TEST_M1_SAN): $(OBJ_SAN_DIR)/tests/test_m1_cfg_dom.o $(CORE_SAN_OBJS) | $(BUILD_DIR)
+	$(CC) -o $@ $(OBJ_SAN_DIR)/tests/test_m1_cfg_dom.o $(CORE_SAN_OBJS) $(SAN_LDFLAGS)
+
+-include $(ALL_DEPS)
 
 test-m0: $(TEST_M0)
 	./$(TEST_M0)
@@ -251,9 +273,19 @@ test-wasm32: $(BIN_SAN)
 test-debug: $(BIN_SAN)
 	sh tests/run_debug_tests.sh ./$(BIN_SAN)
 
-test-san: $(BIN_SAN) $(TEST_M0_SAN) $(TEST_M1_SAN) test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
+test-m0-san: $(TEST_M0_SAN)
 	./$(TEST_M0_SAN)
+
+test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
+
+SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug
+SAN_ARCH_TARGETS := test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
+
+test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
+	./$(BIN_SAN) --version
+
+test-san: $(BIN_SAN) $(SAN_CORE_TARGETS) $(SAN_ARCH_TARGETS)
 	./$(BIN_SAN) --version
 
 test: $(BIN) test-m0 test-m1
@@ -429,7 +461,7 @@ $(BOOT_BIN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
 	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) $(DBG) -Isrc -o $@ $(BOOT_SRCS)
 
 $(BOOT_BIN_SAN): $(BOOT_SRCS) $(BOOT_HEADERS) | $(BUILD_DIR)
-	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(BOOT_SRCS) $(SAN_FLAGS)
+	$(CC) -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(SAN_FLAGS) -Isrc -o $@ $(BOOT_SRCS) $(SAN_LDFLAGS)
 
 pirboot: $(BOOT_BIN)
 
