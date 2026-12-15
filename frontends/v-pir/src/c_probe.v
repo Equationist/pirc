@@ -266,6 +266,14 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 
 	headers := collect_c_probe_headers(a, vroot, target)
 	cc := os.getenv_opt('CC') or { 'cc' }
+	mut cc_err_limit_flag := ''
+	ver := os.exec([cc, '--version'])
+	ver_lower := ver.output.to_lower()
+	if ver_lower.contains('clang') {
+		cc_err_limit_flag = '-ferror-limit=0'
+	} else if ver_lower.contains('gcc') || ver_lower.contains('free software foundation') {
+		cc_err_limit_flag = '-fmax-errors=0'
+	}
 	probe_c := os.join_path(os.vtmp_dir(), 'vpir_cprobe_${os.getpid()}.c')
 	probe_bin := os.join_path(os.vtmp_dir(), 'vpir_cprobe_${os.getpid()}')
 	defer {
@@ -367,7 +375,10 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 		src.writeln('}')
 
 		os.write_file(probe_c, src.str()) or { return res }
-		mut cc_args := [cc, '-std=c11', '-w', '-ferror-limit=0']
+		mut cc_args := [cc, '-std=c11', '-w']
+		if cc_err_limit_flag.len > 0 {
+			cc_args << cc_err_limit_flag
+		}
 		if target.os == 'macos' {
 			if target.arch == 'amd64' {
 				cc_args << '-arch'

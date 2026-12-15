@@ -842,7 +842,8 @@ static void i386_emit_blocks(I386AsmCtx *ctx, const PirModule *mod, const MFunc 
             }
 
             /* 2. Memory-operand folding: mov tmp, dword ptr [base+disp]; <alu/cmp> dst, tmp. */
-            if (ins->op == MI_X64_MOV_RM && ins->width == 4u && j + 1u < blk->insts.len) {
+            if (ins->op == MI_X64_MOV_RM && ins->width == 4u && !ins->is_volatile &&
+                j + 1u < blk->insts.len) {
                 MPReg tmp = ins->ops[0].u.preg;
                 MPReg bas = ins->ops[1].u.preg;
                 int64_t disp = ins->ops[2].u.imm;

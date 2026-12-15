@@ -24,7 +24,7 @@ static inline void pir_msp430_irq_restore(uint16_t sr) {
 #define PIR_RT_EXIT(code)       __pir_msp430_exit((int16_t)(code))
 #define PIR_RT_LONGJMP_VAL_T    int16_t
 #define PIR_RT_INT_IS_I32       1
-#define PIR_RT_EXC_JB_BYTES     32u
+#define PIR_RT_EXC_JB_BYTES     24u
 #define PIR_RT_HEAP_ALIGN       2u
 #define PIR_RT_HEAP_HDR_SZ      2u
 #define PIR_RT_NEED_HI3         1

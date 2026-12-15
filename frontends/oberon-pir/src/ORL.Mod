@@ -75,7 +75,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
         b.curLen := 0
       END
     END ;
-    IF b.nChunks > 0 THEN
+    IF (b.nChunks > 0) & (b.curLen < ChunkSize) THEN
       b.chunks[b.nChunks - 1].data[b.curLen] := ch;
       INC(b.curLen)
     END
@@ -192,6 +192,8 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
   BEGIN lim := LEN(dst) - 1;
     IF v = 0 THEN
       IF pos < lim THEN dst[pos] := "0"; INC(pos) END
+    ELSIF v = -2147483647 - 1 THEN
+      AppendStr(dst, pos, "-2147483648")
     ELSE
       IF v < 0 THEN
         IF pos < lim THEN dst[pos] := "-"; INC(pos) END ;
@@ -212,18 +214,19 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
 
   PROCEDURE SetTarget*(triple: ARRAY OF CHAR);
   BEGIN CopyStr(triple, targetTriple);
-    IF StartsWith(triple, "i386") OR StartsWith(triple, "armv7") OR
-       StartsWith(triple, "thumb") OR StartsWith(triple, "riscv32") OR
-       StartsWith(triple, "powerpc-") OR StartsWith(triple, "mips-") OR
-       StartsWith(triple, "mipsel") OR StartsWith(triple, "sparc-") OR
-       StartsWith(triple, "m68k") OR StartsWith(triple, "xtensa") OR
-       StartsWith(triple, "wasm32") THEN
-      ORB.SetPtrSize(4)
+    IF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
+       StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR
+       StartsWith(triple, "riscv64") OR StartsWith(triple, "powerpc64") OR
+       StartsWith(triple, "ppc64") OR StartsWith(triple, "s390x") OR
+       StartsWith(triple, "loongarch64") OR StartsWith(triple, "sparc64") OR
+       StartsWith(triple, "sparcv9") OR StartsWith(triple, "mips64") THEN
+      ORB.SetPtrSize(8)
     ELSIF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
-          StartsWith(triple, "pic") OR StartsWith(triple, "i8051") THEN
+          StartsWith(triple, "pic") OR StartsWith(triple, "i8051") OR
+          StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") THEN
       ORB.SetPtrSize(2)
     ELSE
-      ORB.SetPtrSize(8)
+      ORB.SetPtrSize(4)
     END
   END SetTarget;
 
@@ -264,6 +267,9 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     IF ~found THEN
       IF nExts < MaxExts THEN
         CopyStr(name, extSyms[nExts]); INC(nExts)
+      ELSE
+        ORS.Mark("too many external symbols");
+        found := TRUE
       END
     END ;
     RETURN found
@@ -485,15 +491,18 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
       IF StrEq(sigDecls[i], s) THEN found := TRUE ELSE INC(i) END
     END ;
     IF ~found THEN
-      i := nSigs;
       IF nSigs < MaxSigs THEN
-        CopyStr(s, sigDecls[nSigs]); INC(nSigs)
-      END ;
-      BufStr(declBuf, ".sig @__sig_");
-      BufLong(declBuf, i);
-      BufCh(declBuf, " ");
-      BufStr(declBuf, s);
-      BufCh(declBuf, 0AX)
+        i := nSigs;
+        CopyStr(s, sigDecls[nSigs]); INC(nSigs);
+        BufStr(declBuf, ".sig @__sig_");
+        BufLong(declBuf, i);
+        BufCh(declBuf, " ");
+        BufStr(declBuf, s);
+        BufCh(declBuf, 0AX)
+      ELSE
+        ORS.Mark("too many procedure signatures");
+        i := 0
+      END
     END ;
     RETURN i
   END InternSig;

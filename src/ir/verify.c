@@ -128,6 +128,8 @@ typedef struct {
     PirDiag             *diag;
     PirSymSet            ref_syms;
     PirSymSet            tls_syms;
+    PirSymSet            func_syms;
+    PirSymMap            glob_idx;
     PirSymSet            elf_secs;
     PirSymSet            macho_zf_secs;
 } Verifier;
@@ -581,16 +583,9 @@ static PirType sym_ptr_type(const Verifier *v, const PirOperand *op) {
     if (!op->u.sym.is_func && op->u.sym.id < v->mod->globals.len) {
         return pir_type_ptr_as(v->mod->globals.data[op->u.sym.id].addrspace);
     }
-    for (uint32_t i = 0u; i < v->mod->aliases.len; ++i) {
-        if (strcmp(v->mod->aliases.data[i].name, op->u.sym.name) == 0) {
-            const char *tgt = v->mod->aliases.data[i].target;
-            for (uint32_t g = 0u; g < v->mod->globals.len; ++g) {
-                if (strcmp(v->mod->globals.data[g].name, tgt) == 0) {
-                    return pir_type_ptr_as(v->mod->globals.data[g].addrspace);
-                }
-            }
-            break;
-        }
+    uint32_t gid = 0u;
+    if (pir_symmap_get(&v->glob_idx, op->u.sym.name, &gid) && gid < v->mod->globals.len) {
+        return pir_type_ptr_as(v->mod->globals.data[gid].addrspace);
     }
     return pir_type_scalar(PIR_SCALAR_PTR);
 }
@@ -775,6 +770,7 @@ static void check_branch_target(Verifier *v, const PirFunction *fn, const PirIns
             pir_diag_error(v->diag, inst->src_line, 0u,
                            "call-site ABI metadata not allowed on branch argument");
         }
+        if (dst->params.data[k] >= fn->values.len) continue;
         PirType expected = fn->values.data[dst->params.data[k]].type;
         if (arg->kind == PIR_OPER_INVOKE_RET) {
             if (!allow_ret || rc == 0u) {
@@ -810,13 +806,14 @@ static void check_branch_target(Verifier *v, const PirFunction *fn, const PirIns
                                "'exn' placeholder only valid in invoke 'unwind' edge");
                 continue;
             }
-            if (!pir_type_eq(arg->type, expected)) {
+            PirType exn_ty = pir_type_scalar(PIR_SCALAR_PTR);
+            if (!pir_type_eq(expected, exn_ty) || !pir_type_eq(arg->type, exn_ty)) {
                 char b1[64], b2[64];
                 pir_diag_error(v->diag, inst->src_line, 0u,
-                               "block argument %u type mismatch for '.%s' (expected %s, got %s)",
+                               "block argument %u 'exn' type mismatch for '.%s' (expected %s, got %s)",
                                k, dst->label,
-                               type_str(v->mod, expected, b1, sizeof(b1)),
-                               type_str(v->mod, arg->type, b2, sizeof(b2)));
+                               type_str(v->mod, exn_ty, b1, sizeof(b1)),
+                               type_str(v->mod, expected, b2, sizeof(b2)));
             }
             continue;
         }
@@ -1184,6 +1181,129 @@ static bool check_cast_src_operand(Verifier *v, const PirFunction *fn,
     return false;
 }
 
+typedef struct {
+    const char         *name;
+    PirCallingConv      cc;
+    const PirParamDecl *params;
+    uint32_t            param_count;
+    bool                is_variadic;
+    PirType             ret_type;
+    const PirType      *ret_types;
+    uint32_t            ret_count;
+} ResolvedCallee;
+
+static bool resolve_call_callee(Verifier *v, const PirFunction *fn, const PirInst *inst,
+                                bool is_indirect, const char *opname, ResolvedCallee *out) {
+    if (is_indirect) {
+        if (inst->sig_id >= v->mod->sigs.len) {
+            pir_diag_error(v->diag, inst->src_line, 0u, "%s references unknown signature", opname);
+            return false;
+        }
+        if (inst->operand_count < 1u) {
+            pir_diag_error(v->diag, inst->src_line, 0u, "%s callee must be ptr", opname);
+        } else {
+            check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
+                                        inst->src_line, opname);
+        }
+        const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
+        out->name        = sig->name;
+        out->cc          = sig->cc;
+        out->params      = sig->params;
+        out->param_count = sig->param_count;
+        out->is_variadic = sig->is_variadic;
+        out->ret_type    = sig->ret_type;
+        out->ret_types   = sig->ret_types;
+        out->ret_count   = sig->ret_count;
+        return true;
+    }
+    if (inst->operand_count < 1u || inst->operands[0].kind != PIR_OPER_SYM ||
+        !inst->operands[0].u.sym.is_func ||
+        inst->operands[0].u.sym.id >= v->mod->funcs.len) {
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "%s target '@%s' is not a declared function", opname,
+                       (inst->operand_count >= 1u && inst->operands[0].kind == PIR_OPER_SYM &&
+                        inst->operands[0].u.sym.name) ? inst->operands[0].u.sym.name : "?");
+        return false;
+    }
+    if (inst->operands[0].u.sym.offset != 0) {
+        pir_diag_error(v->diag, inst->src_line, 0u, "%s target cannot have non-zero offset", opname);
+    }
+    const PirFunction *callee = &v->mod->funcs.data[inst->operands[0].u.sym.id];
+    if (inst->sig_id != PIR_INVALID_ID) {
+        if (inst->sig_id >= v->mod->sigs.len) {
+            pir_diag_error(v->diag, inst->src_line, 0u, "%s references unknown signature", opname);
+            return false;
+        }
+        const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
+        if (sig->cc != callee->cc) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "%s signature '@%s' calling convention mismatches '@%s'",
+                           opname, sig->name, callee->name);
+        }
+        out->name        = sig->name;
+        out->cc          = sig->cc;
+        out->params      = sig->params;
+        out->param_count = sig->param_count;
+        out->is_variadic = sig->is_variadic;
+        out->ret_type    = sig->ret_type;
+        out->ret_types   = sig->ret_types;
+        out->ret_count   = sig->ret_count;
+    } else {
+        out->name        = callee->name;
+        out->cc          = callee->cc;
+        out->params      = callee->params;
+        out->param_count = callee->param_count;
+        out->is_variadic = callee->is_variadic;
+        out->ret_type    = callee->ret_type;
+        out->ret_types   = callee->ret_types;
+        out->ret_count   = callee->ret_count;
+    }
+    return true;
+}
+
+static void check_call_results(Verifier *v, const PirFunction *fn, const PirInst *inst,
+                               const ResolvedCallee *rc_info, const char *opname) {
+    uint32_t rcnt   = pir_ret_list_count(rc_info->ret_type, rc_info->ret_count);
+    uint32_t got_rc = pir_inst_result_count(inst);
+    if (got_rc > 0u && got_rc != rcnt) {
+        if (rcnt == 0u) {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "cannot assign result of void %s '@%s'", opname, rc_info->name);
+        } else {
+            pir_diag_error(v->diag, inst->src_line, 0u,
+                           "%s '@%s' returns %u value(s), got %u result(s)",
+                           opname, rc_info->name, rcnt, got_rc);
+        }
+    } else {
+        for (uint32_t r = 0u; r < got_rc; ++r) {
+            PirType exp_rt = pir_ret_list_type(rc_info->ret_type, rc_info->ret_types, rcnt, r);
+            check_result_type(v, fn, inst, r, exp_rt, opname);
+        }
+    }
+}
+
+static void check_tailcall_compat(Verifier *v, const PirFunction *fn, const PirInst *inst,
+                                  const ResolvedCallee *rc_info, const char *opname) {
+    if (rc_info->cc != PIR_CC_INTERNAL || rc_info->is_variadic) {
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "%s requires non-variadic cc \"internal\" callee", opname);
+    }
+    uint32_t rcnt  = pir_ret_list_count(rc_info->ret_type, rc_info->ret_count);
+    uint32_t fn_rc = pir_fn_ret_count(fn);
+    if (rcnt != fn_rc) {
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "%s return arity (%u) does not match caller (%u)", opname, rcnt, fn_rc);
+    } else {
+        for (uint32_t r = 0u; r < fn_rc; ++r) {
+            if (!pir_type_eq(pir_ret_list_type(rc_info->ret_type, rc_info->ret_types, rcnt, r),
+                             pir_fn_ret_type(fn, r))) {
+                pir_diag_error(v->diag, inst->src_line, 0u,
+                               "%s return type %u mismatch with caller", opname, r);
+            }
+        }
+    }
+}
+
 static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst) {
     check_flags(v, inst);
     uint8_t ptr_bytes = v->target ? v->target->ptr_bytes : 8u;
@@ -1208,11 +1328,23 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                        inst->loc_idx);
     }
 
-    /* Check LIR-legality of any defined result types. */
+    /* Check result slot structural integrity and LIR-legality of defined result types. */
+    if (inst->results[0] == PIR_INVALID_ID && inst->results[1] != PIR_INVALID_ID) {
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "instruction has results[1] set without results[0]");
+    }
+    if (inst->result_count > 2u && !inst->extra_results) {
+        pir_diag_error(v->diag, inst->src_line, 0u,
+                       "instruction has result_count %u without extra_results array",
+                       inst->result_count);
+    }
     uint32_t nres = pir_inst_result_count(inst);
     for (uint32_t r = 0u; r < nres; ++r) {
         PirValueId rv = pir_inst_result(inst, r);
-        if (rv == PIR_INVALID_ID) continue;
+        if (rv == PIR_INVALID_ID) {
+            pir_diag_error(v->diag, inst->src_line, 0u, "instruction has missing result[%u] slot", r);
+            continue;
+        }
         if (rv >= fn->values.len) {
             pir_diag_error(v->diag, inst->src_line, 0u, "invalid result[%u] value id", r);
         } else {
@@ -1539,13 +1671,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "cmp requires integer or ptr type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "cmp");
-            if (inst->results[0] != PIR_INVALID_ID) {
+            {
                 PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
                                   ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
                                   : pir_type_scalar(PIR_SCALAR_I8);
-                if (!pir_type_eq(fn->values.data[inst->results[0]].type, exp_res)) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "cmp result type mismatch");
-                }
+                check_result_type(v, fn, inst, 0u, exp_res, "cmp");
             }
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "cmp");
@@ -1561,13 +1691,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "signed cmp requires integer type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "signed cmp");
-            if (inst->results[0] != PIR_INVALID_ID) {
+            {
                 PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
                                   ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
                                   : pir_type_scalar(PIR_SCALAR_I8);
-                if (!pir_type_eq(fn->values.data[inst->results[0]].type, exp_res)) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "signed cmp result type mismatch");
-                }
+                check_result_type(v, fn, inst, 0u, exp_res, "signed cmp");
             }
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "signed cmp");
@@ -1585,13 +1713,11 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                 pir_diag_error(v->diag, inst->src_line, 0u, "fcmp requires float type");
             }
             check_lir_type(v, inst->ty, inst->src_line, "fcmp");
-            if (inst->results[0] != PIR_INVALID_ID) {
+            {
                 PirType exp_res = (inst->ty.kind == PIR_TYPE_VECTOR)
                                   ? pir_type_vec(pir_vec_mask_type(inst->ty.u.vec))
                                   : pir_type_scalar(PIR_SCALAR_I8);
-                if (!pir_type_eq(fn->values.data[inst->results[0]].type, exp_res)) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "fcmp result type mismatch");
-                }
+                check_result_type(v, fn, inst, 0u, exp_res, "fcmp");
             }
             if (inst->operand_count == 2u) {
                 check_operand_kind_and_type(v, fn, &inst->operands[0], inst->ty, inst->src_line, "fcmp");
@@ -1970,7 +2096,8 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             check_result_type(v, fn, inst, 0u, pir_type_scalar(PIR_SCALAR_PTR), "alloca_dyn");
             if (inst->operand_count == 1u) {
                 if (!is_idx_int(v->target, inst->operands[0].type)) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "alloca_dyn size must be i32 or i64");
+                    pir_diag_error(v->diag, inst->src_line, 0u,
+                                   "alloca_dyn size must be a valid index integer");
                 } else {
                     check_lir_type(v, inst->operands[0].type, inst->src_line, "alloca_dyn");
                     check_operand_kind_and_type(v, fn, &inst->operands[0], inst->operands[0].type,
@@ -2309,101 +2436,15 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             }
             break;
 
-        case PIR_OP_CALL: {
-            if (inst->operand_count < 1u || inst->operands[0].kind != PIR_OPER_SYM ||
-                !inst->operands[0].u.sym.is_func ||
-                inst->operands[0].u.sym.id >= v->mod->funcs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "call target '@%s' is not a declared function",
-                               (inst->operand_count >= 1u && inst->operands[0].kind == PIR_OPER_SYM &&
-                                inst->operands[0].u.sym.name) ? inst->operands[0].u.sym.name : "?");
-                break;
-            }
-            if (inst->operands[0].u.sym.offset != 0) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "call target cannot have non-zero offset");
-            }
-            const PirFunction *callee = &v->mod->funcs.data[inst->operands[0].u.sym.id];
-            PirType rty; const PirType *rtypes; uint32_t rcnt;
-            if (inst->sig_id != PIR_INVALID_ID) {
-                if (inst->sig_id >= v->mod->sigs.len) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "call references unknown signature");
-                    break;
-                }
-                const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-                if (sig->cc != callee->cc) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "call signature '@%s' calling convention mismatches '@%s'",
-                                   sig->name, callee->name);
-                }
-                rty = sig->ret_type; rtypes = sig->ret_types; rcnt = pir_sig_ret_count(sig);
-                check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count,
-                                sig->is_variadic, 1u);
-            } else {
-                rty = callee->ret_type; rtypes = callee->ret_types; rcnt = pir_fn_ret_count(callee);
-                check_call_args(v, fn, inst, callee->name, callee->cc, callee->params, callee->param_count,
-                                callee->is_variadic, 1u);
-            }
-            uint32_t got_rc = pir_inst_result_count(inst);
-            if (got_rc > 0u && got_rc != rcnt) {
-                if (rcnt == 0u) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "cannot assign result of void call '@%s'", callee->name);
-                } else {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "call to '@%s' returns %u value(s), got %u result(s)",
-                                   callee->name, rcnt, got_rc);
-                }
-            } else {
-                for (uint32_t r = 0u; r < got_rc; ++r) {
-                    PirValueId rv = pir_inst_result(inst, r);
-                    if (rv < fn->values.len) {
-                        PirType exp_rt = pir_ret_list_type(rty, rtypes, rcnt, r);
-                        if (!pir_type_eq(fn->values.data[rv].type, exp_rt)) {
-                            pir_diag_error(v->diag, inst->src_line, 0u,
-                                           "call to '@%s' result %u type mismatch", callee->name, r);
-                        }
-                    }
-                }
-            }
-            break;
-        }
-
+        case PIR_OP_CALL:
         case PIR_OP_CALL_INDIRECT: {
-            if (inst->sig_id >= v->mod->sigs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "call_indirect references unknown signature");
-                break;
-            }
-            if (inst->operand_count < 1u) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "call_indirect function pointer must be ptr");
-            } else {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
-                                            inst->src_line, "call_indirect callee");
-            }
-            const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-            uint32_t rcnt = pir_sig_ret_count(sig);
-            uint32_t got_rc = pir_inst_result_count(inst);
-            if (got_rc > 0u && got_rc != rcnt) {
-                if (rcnt == 0u) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "cannot assign result of void call_indirect '@%s'", sig->name);
-                } else {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "call_indirect '@%s' returns %u value(s), got %u result(s)",
-                                   sig->name, rcnt, got_rc);
-                }
-            } else {
-                for (uint32_t r = 0u; r < got_rc; ++r) {
-                    PirValueId rv = pir_inst_result(inst, r);
-                    if (rv < fn->values.len) {
-                        PirType exp_rt = pir_sig_ret_type(sig, r);
-                        if (!pir_type_eq(fn->values.data[rv].type, exp_rt)) {
-                            pir_diag_error(v->diag, inst->src_line, 0u,
-                                           "call_indirect '@%s' result %u type mismatch", sig->name, r);
-                        }
-                    }
-                }
-            }
-            check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count, sig->is_variadic, 1u);
+            bool is_ind = (inst->op == PIR_OP_CALL_INDIRECT);
+            const char *opname = is_ind ? "call_indirect" : "call";
+            ResolvedCallee rc_info;
+            if (!resolve_call_callee(v, fn, inst, is_ind, opname, &rc_info)) break;
+            check_call_args(v, fn, inst, rc_info.name, rc_info.cc, rc_info.params,
+                            rc_info.param_count, rc_info.is_variadic, 1u);
+            check_call_results(v, fn, inst, &rc_info, opname);
             break;
         }
 
@@ -2437,132 +2478,65 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
                             pir_diag_error(v->diag, inst->src_line, 0u, "invalid value id in dbg_declare");
                         } else {
                             PirType vt = fn->values.data[op0->u.val].type;
-                            if (vt.kind != PIR_TYPE_SCALAR || vt.u.scalar != PIR_SCALAR_PTR) {
+                            if (!is_ptr_type(vt)) {
                                 pir_diag_error(v->diag, inst->src_line, 0u,
                                                "dbg_declare operand must have ptr type");
+                            } else {
+                                check_operand_kind_and_type(v, fn, op0, vt, inst->src_line, "dbg_declare");
                             }
                         }
-                    } else if (op0->kind != PIR_OPER_UNDEF && op0->kind != PIR_OPER_SYM) {
+                    } else if (op0->kind == PIR_OPER_SYM) {
+                        PirType st = sym_ptr_type(v, op0);
+                        check_operand_kind_and_type(v, fn, op0, st, inst->src_line, "dbg_declare");
+                    } else if (op0->kind == PIR_OPER_UNDEF) {
+                        if (op0->has_explicit_type && !is_ptr_type(op0->type)) {
+                            pir_diag_error(v->diag, inst->src_line, 0u,
+                                           "dbg_declare undef operand must have ptr type");
+                        }
+                    } else {
                         pir_diag_error(v->diag, inst->src_line, 0u,
                                        "dbg_declare operand must be a ptr value, @sym, or undef");
                     }
                 } else {
-                    if (op0->kind == PIR_OPER_VAL && op0->u.val >= fn->values.len) {
-                        pir_diag_error(v->diag, inst->src_line, 0u, "invalid value id in dbg_value");
-                    } else if (op0->kind != PIR_OPER_VAL && op0->kind != PIR_OPER_IMM_INT &&
-                               op0->kind != PIR_OPER_IMM_FLOAT && op0->kind != PIR_OPER_UNDEF &&
-                               op0->kind != PIR_OPER_SYM) {
+                    if (op0->kind == PIR_OPER_VAL) {
+                        if (op0->u.val >= fn->values.len) {
+                            pir_diag_error(v->diag, inst->src_line, 0u, "invalid value id in dbg_value");
+                        } else {
+                            PirType vt = fn->values.data[op0->u.val].type;
+                            check_ssa_type(v, vt, inst->src_line, "dbg_value");
+                            check_operand_kind_and_type(v, fn, op0, vt, inst->src_line, "dbg_value");
+                        }
+                    } else if (op0->kind == PIR_OPER_IMM_INT || op0->kind == PIR_OPER_IMM_FLOAT ||
+                               op0->kind == PIR_OPER_UNDEF) {
+                        if (check_ssa_type(v, op0->type, inst->src_line, "dbg_value")) {
+                            check_operand_kind_and_type(v, fn, op0, op0->type, inst->src_line, "dbg_value");
+                        }
+                    } else if (op0->kind == PIR_OPER_SYM) {
+                        PirType st = op0->has_explicit_type ? op0->type : sym_ptr_type(v, op0);
+                        if (check_ssa_type(v, st, inst->src_line, "dbg_value")) {
+                            check_operand_kind_and_type(v, fn, op0, st, inst->src_line, "dbg_value");
+                        }
+                    } else {
                         pir_diag_error(v->diag, inst->src_line, 0u,
                                        "dbg_value operand must be an SSA value, immediate, @sym, or undef");
                     }
                 }
-                if (op0->kind == PIR_OPER_UNDEF && op0->has_explicit_type &&
-                    (pir_type_is_void(op0->type) ||
-                     (op0->type.kind == PIR_TYPE_VECTOR && op0->type.u.vec == PIR_VEC_NONE))) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "undef cannot have void or invalid vector type in %s",
-                                   inst->op == PIR_OP_DBG_DECLARE ? "dbg_declare" : "dbg_value");
-                }
-                if (op0->kind == PIR_OPER_SYM &&
-                    (!op0->u.sym.name || !has_symbol(v, op0->u.sym.name))) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "undefined symbol '@%s' in %s",
-                                   op0->u.sym.name ? op0->u.sym.name : "?",
-                                   inst->op == PIR_OP_DBG_DECLARE ? "dbg_declare" : "dbg_value");
-                }
             }
             break;
 
-        case PIR_OP_TAILCALL: {
-            if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_tailcall) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support tailcall");
-            }
-            check_result_count(v, inst, 0u);
-            if (inst->operand_count < 1u || inst->operands[0].kind != PIR_OPER_SYM ||
-                !inst->operands[0].u.sym.is_func ||
-                inst->operands[0].u.sym.id >= v->mod->funcs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "tailcall target is not a declared function");
-                break;
-            }
-            if (inst->operands[0].u.sym.offset != 0) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "tailcall target cannot have non-zero offset");
-            }
-            const PirFunction *callee = &v->mod->funcs.data[inst->operands[0].u.sym.id];
-            PirCallingConv ccc; bool cvar; PirType rty; const PirType *rtypes; uint32_t rcnt;
-            if (inst->sig_id != PIR_INVALID_ID) {
-                if (inst->sig_id >= v->mod->sigs.len) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "tailcall references unknown signature");
-                    break;
-                }
-                const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-                if (sig->cc != callee->cc) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "tailcall signature '@%s' calling convention mismatches '@%s'",
-                                   sig->name, callee->name);
-                }
-                ccc = sig->cc; cvar = sig->is_variadic;
-                rty = sig->ret_type; rtypes = sig->ret_types; rcnt = pir_sig_ret_count(sig);
-                check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count,
-                                sig->is_variadic, 1u);
-            } else {
-                ccc = callee->cc; cvar = callee->is_variadic;
-                rty = callee->ret_type; rtypes = callee->ret_types; rcnt = pir_fn_ret_count(callee);
-                check_call_args(v, fn, inst, callee->name, callee->cc, callee->params, callee->param_count,
-                                callee->is_variadic, 1u);
-            }
-            if (ccc != PIR_CC_INTERNAL || cvar) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "tailcall requires non-variadic cc \"internal\" callee");
-            }
-            uint32_t fn_rc = pir_fn_ret_count(fn);
-            if (rcnt != fn_rc) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "tailcall return arity (%u) does not match caller (%u)", rcnt, fn_rc);
-            } else {
-                for (uint32_t r = 0u; r < fn_rc; ++r) {
-                    if (!pir_type_eq(pir_ret_list_type(rty, rtypes, rcnt, r), pir_fn_ret_type(fn, r))) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "tailcall return type %u mismatch with caller", r);
-                    }
-                }
-            }
-            break;
-        }
-
+        case PIR_OP_TAILCALL:
         case PIR_OP_TAILCALL_INDIRECT: {
+            bool is_ind = (inst->op == PIR_OP_TAILCALL_INDIRECT);
+            const char *opname = is_ind ? "tailcall_indirect" : "tailcall";
             if (v->mode == PIR_VERIFY_LIR && v->target && !v->target->caps.has_tailcall) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support tailcall_indirect");
+                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support %s", opname);
             }
             check_result_count(v, inst, 0u);
-            if (inst->sig_id >= v->mod->sigs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "tailcall_indirect references unknown signature");
-                break;
-            }
-            if (inst->operand_count < 1u) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "tailcall_indirect function pointer must be ptr");
-            } else {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
-                                            inst->src_line, "tailcall_indirect callee");
-            }
-            const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-            if (sig->cc != PIR_CC_INTERNAL || sig->is_variadic) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "tailcall_indirect requires non-variadic cc \"internal\" signature");
-            }
-            uint32_t rcnt = pir_sig_ret_count(sig);
-            uint32_t fn_rc = pir_fn_ret_count(fn);
-            if (rcnt != fn_rc) {
-                pir_diag_error(v->diag, inst->src_line, 0u,
-                               "tailcall_indirect return arity (%u) does not match caller (%u)", rcnt, fn_rc);
-            } else {
-                for (uint32_t r = 0u; r < fn_rc; ++r) {
-                    if (!pir_type_eq(pir_sig_ret_type(sig, r), pir_fn_ret_type(fn, r))) {
-                        pir_diag_error(v->diag, inst->src_line, 0u,
-                                       "tailcall_indirect return type %u mismatch with caller", r);
-                    }
-                }
-            }
-            check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count, sig->is_variadic, 1u);
+            ResolvedCallee rc_info;
+            if (!resolve_call_callee(v, fn, inst, is_ind, opname, &rc_info)) break;
+            check_tailcall_compat(v, fn, inst, &rc_info, opname);
+            check_call_args(v, fn, inst, rc_info.name, rc_info.cc, rc_info.params,
+                            rc_info.param_count, rc_info.is_variadic, 1u);
             break;
         }
 
@@ -2695,72 +2669,23 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             break;
         }
 
-        case PIR_OP_INVOKE: {
-            if (v->mode == PIR_VERIFY_LIR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids HIR-only 'invoke'");
-                break;
-            }
-            check_result_count(v, inst, 0u);
-            if (inst->operand_count < 1u || inst->operands[0].kind != PIR_OPER_SYM ||
-                !inst->operands[0].u.sym.is_func ||
-                inst->operands[0].u.sym.id >= v->mod->funcs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "invoke target is not a declared function");
-                break;
-            }
-            if (inst->operands[0].u.sym.offset != 0) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "invoke target cannot have non-zero offset");
-            }
-            const PirFunction *callee = &v->mod->funcs.data[inst->operands[0].u.sym.id];
-            if (inst->sig_id != PIR_INVALID_ID) {
-                if (inst->sig_id >= v->mod->sigs.len) {
-                    pir_diag_error(v->diag, inst->src_line, 0u, "invoke references unknown signature");
-                    break;
-                }
-                const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-                if (sig->cc != callee->cc) {
-                    pir_diag_error(v->diag, inst->src_line, 0u,
-                                   "invoke signature '@%s' calling convention mismatches '@%s'",
-                                   sig->name, callee->name);
-                }
-                check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count,
-                                sig->is_variadic, 1u);
-                check_branch_target(v, fn, inst, &inst->targets[0], true, false,
-                                    sig->ret_type, sig->ret_types, sig->ret_count);
-                check_branch_target(v, fn, inst, &inst->targets[1], false, true,
-                                    sig->ret_type, sig->ret_types, sig->ret_count);
-            } else {
-                check_call_args(v, fn, inst, callee->name, callee->cc, callee->params, callee->param_count,
-                                callee->is_variadic, 1u);
-                check_branch_target(v, fn, inst, &inst->targets[0], true, false,
-                                    callee->ret_type, callee->ret_types, callee->ret_count);
-                check_branch_target(v, fn, inst, &inst->targets[1], false, true,
-                                    callee->ret_type, callee->ret_types, callee->ret_count);
-            }
-            break;
-        }
-
+        case PIR_OP_INVOKE:
         case PIR_OP_INVOKE_INDIRECT: {
+            bool is_ind = (inst->op == PIR_OP_INVOKE_INDIRECT);
+            const char *opname = is_ind ? "invoke_indirect" : "invoke";
             if (v->mode == PIR_VERIFY_LIR) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids HIR-only 'invoke_indirect'");
+                pir_diag_error(v->diag, inst->src_line, 0u, "LIR forbids HIR-only '%s'", opname);
                 break;
             }
             check_result_count(v, inst, 0u);
-            if (inst->sig_id >= v->mod->sigs.len) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "invoke_indirect references unknown signature");
-                break;
-            }
-            if (inst->operand_count < 1u) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "invoke_indirect callee must be ptr");
-            } else {
-                check_operand_kind_and_type(v, fn, &inst->operands[0], pir_type_scalar(PIR_SCALAR_PTR),
-                                            inst->src_line, "invoke_indirect callee");
-            }
-            const PirSigDef *sig = &v->mod->sigs.data[inst->sig_id];
-            check_call_args(v, fn, inst, sig->name, sig->cc, sig->params, sig->param_count, sig->is_variadic, 1u);
+            ResolvedCallee rc_info;
+            if (!resolve_call_callee(v, fn, inst, is_ind, opname, &rc_info)) break;
+            check_call_args(v, fn, inst, rc_info.name, rc_info.cc, rc_info.params,
+                            rc_info.param_count, rc_info.is_variadic, 1u);
             check_branch_target(v, fn, inst, &inst->targets[0], true, false,
-                                sig->ret_type, sig->ret_types, sig->ret_count);
+                                rc_info.ret_type, rc_info.ret_types, rc_info.ret_count);
             check_branch_target(v, fn, inst, &inst->targets[1], false, true,
-                                sig->ret_type, sig->ret_types, sig->ret_count);
+                                rc_info.ret_type, rc_info.ret_types, rc_info.ret_count);
             break;
         }
 
@@ -2912,6 +2837,24 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
                        fn->blocks.data[0].label);
     }
 
+    /* Check function parameter ValueDef consistency. */
+    for (uint32_t i = 0u; i < fn->param_count; ++i) {
+        PirValueId pv = fn->params[i].val_id;
+        if (pv == PIR_INVALID_ID) continue;
+        if (pv >= fn->values.len) {
+            pir_diag_error(v->diag, fn->src_line, 0u,
+                           "function '@%s' param %u references invalid value id", fn->name, i);
+        } else {
+            const PirValueDef *vd = &fn->values.data[pv];
+            if ((vd->def_block != PIR_INVALID_ID && vd->def_block != 0u) ||
+                vd->def_inst != PIR_INVALID_ID) {
+                pir_diag_error(v->diag, fn->src_line, 0u,
+                               "function '@%s' param %u has inconsistent def_block/def_inst",
+                               fn->name, i);
+            }
+        }
+    }
+
     /* Check block label uniqueness, params, terminators, and record instruction positions. */
     uint32_t   *inst_pos = (uint32_t *)malloc((fn->insts.len + 1u) * sizeof(uint32_t));
     PirBlockId *inst_blk = (PirBlockId *)malloc((fn->insts.len + 1u) * sizeof(PirBlockId));
@@ -2947,10 +2890,17 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
             }
         }
         for (uint32_t k = 0u; k < blk->params.len; ++k) {
-            if (blk->params.data[k] >= fn->values.len) {
+            PirValueId bpv = blk->params.data[k];
+            if (bpv >= fn->values.len) {
                 pir_diag_error(v->diag, blk->src_line, 0u, "invalid block param value id");
             } else {
-                check_ssa_type(v, fn->values.data[blk->params.data[k]].type, blk->src_line, "block param");
+                const PirValueDef *vd = &fn->values.data[bpv];
+                if (vd->def_block != b || vd->def_inst != PIR_INVALID_ID) {
+                    pir_diag_error(v->diag, blk->src_line, 0u,
+                                   "block param '%%%s' in '.%s' has inconsistent def_block/def_inst",
+                                   vd->name ? vd->name : "?", blk->label);
+                }
+                check_ssa_type(v, vd->type, blk->src_line, "block param");
             }
         }
         if (blk->insts.len == 0u) {
@@ -2964,9 +2914,26 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
                 pir_diag_error(v->diag, blk->src_line, 0u, "invalid instruction id %u", iid);
                 continue;
             }
+            if (inst_pos[iid] != PIR_INVALID_ID) {
+                pir_diag_error(v->diag, blk->src_line, 0u,
+                               "instruction id %u placed more than once in '@%s'", iid, fn->name);
+                continue;
+            }
             inst_pos[iid] = j;
             inst_blk[iid] = b;
             const PirInst *inst = &fn->insts.data[iid];
+            uint32_t nres = pir_inst_result_count(inst);
+            for (uint32_t r = 0u; r < nres; ++r) {
+                PirValueId rv = pir_inst_result(inst, r);
+                if (rv != PIR_INVALID_ID && rv < fn->values.len) {
+                    const PirValueDef *vd = &fn->values.data[rv];
+                    if (vd->def_block != b || vd->def_inst != iid) {
+                        pir_diag_error(v->diag, inst->src_line, 0u,
+                                       "instruction result '%%%s' in '.%s' has inconsistent def_block/def_inst",
+                                       vd->name ? vd->name : "?", blk->label);
+                    }
+                }
+            }
             bool is_term = pir_op_is_terminator(inst->op);
             if (j + 1u < blk->insts.len && is_term) {
                 pir_diag_error(v->diag, inst->src_line, 0u,
@@ -3001,25 +2968,12 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
                     check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
                                               &inst->operands[k], inst->src_line);
                 }
-                if (inst->op == PIR_OP_JMP || inst->op == PIR_OP_BR ||
-                    inst->op == PIR_OP_INVOKE || inst->op == PIR_OP_INVOKE_INDIRECT ||
-                    inst->op == PIR_OP_SWITCH) {
-                    uint32_t nt = (inst->op == PIR_OP_BR || inst->op == PIR_OP_INVOKE ||
-                                   inst->op == PIR_OP_INVOKE_INDIRECT) ? 2u : 1u;
-                    for (uint32_t t = 0u; t < nt; ++t) {
-                        for (uint32_t k = 0u; k < inst->targets[t].arg_count; ++k) {
-                            check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
-                                                      &inst->targets[t].args[k], inst->src_line);
-                        }
-                    }
-                    if (inst->op == PIR_OP_SWITCH) {
-                        for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
-                            const PirBranchTarget *bt = &inst->switch_cases[c].target;
-                            for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-                                check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
-                                                          &bt->args[k], inst->src_line);
-                            }
-                        }
+                uint32_t nt = pir_inst_target_count(inst);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    const PirBranchTarget *bt = pir_inst_target_const(inst, ti);
+                    for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                        check_unreachable_operand(v, fn, b, j, inst_pos, inst_blk,
+                                                  &bt->args[k], inst->src_line);
                     }
                 }
             }
@@ -3031,25 +2985,12 @@ static void verify_function(Verifier *v, const PirFunction *fn) {
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk, &inst->operands[k], inst->src_line);
             }
-            if (inst->op == PIR_OP_JMP || inst->op == PIR_OP_BR ||
-                inst->op == PIR_OP_INVOKE || inst->op == PIR_OP_INVOKE_INDIRECT ||
-                inst->op == PIR_OP_SWITCH) {
-                uint32_t nt = (inst->op == PIR_OP_BR || inst->op == PIR_OP_INVOKE ||
-                               inst->op == PIR_OP_INVOKE_INDIRECT) ? 2u : 1u;
-                for (uint32_t t = 0u; t < nt; ++t) {
-                    for (uint32_t k = 0u; k < inst->targets[t].arg_count; ++k) {
-                        check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk,
-                                          &inst->targets[t].args[k], inst->src_line);
-                    }
-                }
-                if (inst->op == PIR_OP_SWITCH) {
-                    for (uint32_t c = 0u; c < inst->switch_case_count; ++c) {
-                        const PirBranchTarget *bt = &inst->switch_cases[c].target;
-                        for (uint32_t k = 0u; k < bt->arg_count; ++k) {
-                            check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk,
-                                              &bt->args[k], inst->src_line);
-                        }
-                    }
+            uint32_t nt = pir_inst_target_count(inst);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(inst, ti);
+                for (uint32_t k = 0u; k < bt->arg_count; ++k) {
+                    check_dom_operand(v, fn, &dom, b, j, inst_pos, inst_blk,
+                                      &bt->args[k], inst->src_line);
                 }
             }
         }
@@ -3174,19 +3115,16 @@ static void verify_scalar_global_item(Verifier *v, const PirGlobal *g, PirScalar
         }
     } else if (ik == PIR_GITEM_INT) {
         if (sk == PIR_SCALAR_PTR) {
-            if (gi->int_lo != 0u || gi->int_hi != 0u || gi->int_neg) {
+            if (gi->int_neg || gi->int_hi != 0u ||
+                (ptr_bytes < 8u && gi->int_lo > pir_ptr_int_mask(ptr_bytes))) {
                 pir_diag_error(v->diag, g->src_line, 0u,
-                               "only null literal '0' is valid for ptr global '@%s'", g->name);
+                               "pointer integer address out of %u-bit range in global '@%s'",
+                               (unsigned)ptr_bytes * 8u, g->name);
             }
         } else if (pir_scalar_is_float(sk)) {
             if (gi->int_hi != 0u) {
                 pir_diag_error(v->diag, g->src_line, 0u,
                                "128-bit integer initializer invalid for float global '@%s'", g->name);
-            } else if (gi->int_neg && gi->int_lo == 0u &&
-                       pir_target_section_is_nobits(v->target, g->section)) {
-                pir_diag_error(v->diag, g->src_line, 0u,
-                               "global '@%s' in nobits/zerofill section '%s' cannot have -0.0 float initializer",
-                               g->name, g->section);
             }
         } else if (pir_scalar_is_int(sk)) {
             uint32_t bits = pir_type_bits(pir_type_scalar(sk), ptr_bytes);
@@ -3319,6 +3257,18 @@ static void check_section_name(Verifier *v, const char *sec, uint32_t line) {
     }
 }
 
+static bool is_nobits_section(const Verifier *v, const char *sec) {
+    if (pir_target_section_is_nobits(v->target, sec)) return true;
+    if (v->target && v->target->os == PIR_OS_MACOS && sec) {
+        char key[40];
+        if (pir_target_macho_seg_sec_key(sec, key, sizeof(key)) &&
+            pir_symset_contains(&v->macho_zf_secs, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                        const PirTargetSpec *target, PirDiag *diag) {
     PirTargetSpec parsed_target;
@@ -3335,6 +3285,8 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     v.target = target;
     v.diag   = diag;
     pir_symset_init(&v.ref_syms, mod->globals.len + mod->funcs.len + mod->aliases.len + 1u);
+    pir_symset_init(&v.func_syms, mod->funcs.len + mod->aliases.len + 1u);
+    pir_symmap_init(&v.glob_idx, mod->globals.len + mod->aliases.len + 1u);
     pir_symset_init(&v.elf_secs, 16u);
     pir_symset_init(&v.macho_zf_secs, 8u);
     PIR_VEC(char *) macho_zf_bufs = {0};
@@ -3342,7 +3294,13 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         pir_symset_insert(&v.ref_syms, mod->aliases.data[i].name);
     }
     for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+        if (mod->globals.data[i].linkage != PIR_LINK_EXTERN) {
+            pir_symmap_put_if_absent(&v.glob_idx, mod->globals.data[i].name, i);
+        }
+    }
+    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
         pir_symset_insert(&v.ref_syms, mod->globals.data[i].name);
+        pir_symmap_put_if_absent(&v.glob_idx, mod->globals.data[i].name, i);
         if (mod->globals.data[i].seg == PIR_GSEG_TLS) {
             pir_symset_insert(&v.tls_syms, mod->globals.data[i].name);
         }
@@ -3364,14 +3322,24 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     }
     for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
         pir_symset_insert(&v.ref_syms, mod->funcs.data[i].name);
+        pir_symset_insert(&v.func_syms, mod->funcs.data[i].name);
         if (mod->funcs.data[i].section) {
             pir_symset_insert(&v.elf_secs, mod->funcs.data[i].section);
         }
     }
     for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
-        if (mod->aliases.data[i].target &&
-            pir_symset_contains(&v.tls_syms, mod->aliases.data[i].target)) {
-            pir_symset_insert(&v.tls_syms, mod->aliases.data[i].name);
+        const char *aname = mod->aliases.data[i].name;
+        const char *atgt  = mod->aliases.data[i].target;
+        if (!aname || !atgt) continue;
+        if (pir_symset_contains(&v.tls_syms, atgt)) {
+            pir_symset_insert(&v.tls_syms, aname);
+        }
+        if (pir_symset_contains(&v.func_syms, atgt)) {
+            pir_symset_insert(&v.func_syms, aname);
+        }
+        uint32_t gid = 0u;
+        if (pir_symmap_get(&v.glob_idx, atgt, &gid)) {
+            pir_symmap_put_if_absent(&v.glob_idx, aname, gid);
         }
     }
 
@@ -3422,6 +3390,9 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                 pir_diag_error(diag, a->src_line, 0u, "array element type cannot be void");
             } else if (a->elem_type.kind == PIR_TYPE_VECTOR && a->elem_type.u.vec == PIR_VEC_NONE) {
                 pir_diag_error(diag, a->src_line, 0u, "array element type cannot be invalid vector");
+            } else if (a->elem_type.kind == PIR_TYPE_NAMED_AGG &&
+                       a->elem_type.u.agg_id >= mod->agg_types.len) {
+                pir_diag_error(diag, a->src_line, 0u, "array element references unknown aggregate type");
             }
         } else {
             for (uint32_t f = 0u; f < a->field_count; ++f) {
@@ -3429,6 +3400,10 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     pir_diag_error(diag, a->src_line, 0u, "struct/union/layout field cannot have type void");
                 } else if (a->fields[f].kind == PIR_TYPE_VECTOR && a->fields[f].u.vec == PIR_VEC_NONE) {
                     pir_diag_error(diag, a->src_line, 0u, "struct/union/layout field cannot have invalid vector type");
+                } else if (a->fields[f].kind == PIR_TYPE_NAMED_AGG &&
+                           a->fields[f].u.agg_id >= mod->agg_types.len) {
+                    pir_diag_error(diag, a->src_line, 0u,
+                                   "struct/union/layout field %u references unknown aggregate type", f);
                 }
             }
         }
@@ -3504,15 +3479,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                     pir_diag_error(diag, g->src_line, 0u, "global '@%s' requires an initializer", g->name);
                 }
             }
-            bool is_nb = pir_target_section_is_nobits(target, g->section);
-            if (!is_nb && target && target->os == PIR_OS_MACOS && g->section) {
-                char key[40];
-                if (pir_target_macho_seg_sec_key(g->section, key, sizeof(key)) &&
-                    pir_symset_contains(&v.macho_zf_secs, key)) {
-                    is_nb = true;
-                }
-            }
-            if (is_nb && !pir_global_is_all_zero(g)) {
+            if (is_nobits_section(&v, g->section) && !pir_global_is_all_zero(g)) {
                 pir_diag_error(diag, g->src_line, 0u,
                                "global '@%s' in nobits/zerofill section '%s' cannot have non-zero initializer",
                                g->name, g->section);
@@ -3563,6 +3530,9 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                         }
                     }
                 }
+            } else if (g->type.kind == PIR_TYPE_NAMED_AGG && g->type.u.agg_id >= mod->agg_types.len) {
+                pir_diag_error(diag, g->src_line, 0u,
+                               "global '@%s' references unknown aggregate type", g->name);
             } else if (g->type.kind == PIR_TYPE_NAMED_AGG && g->type.u.agg_id < mod->agg_types.len) {
                 if (agg_acyclic[g->type.u.agg_id] &&
                     agg_contains_valist_rec(mod, g->type, vl_cache, 0u)) {
@@ -3663,15 +3633,11 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                                    "global '@%s' cannot take static address of tls global '@%s'",
                                    g->name, rname);
                 } else if (g->items[k].kind == PIR_GITEM_RELOC &&
-                           v.target && v.target->forbids_func_reloc_offset && g->items[k].sym_offset != 0) {
-                    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-                        if (mod->funcs.data[fi].name && strcmp(mod->funcs.data[fi].name, rname) == 0) {
-                            pir_diag_error(diag, g->src_line, 0u,
-                                           "global '@%s': AVR function pointer relocation '@%s' cannot have nonzero offset",
-                                           g->name, rname);
-                            break;
-                        }
-                    }
+                           v.target && v.target->forbids_func_reloc_offset && g->items[k].sym_offset != 0 &&
+                           pir_symset_contains(&v.func_syms, rname)) {
+                    pir_diag_error(diag, g->src_line, 0u,
+                                   "global '@%s': target forbids nonzero offset on function pointer relocation '@%s'",
+                                   g->name, rname);
                 }
                 if (g->items[k].kind == PIR_GITEM_REL32) {
                     const char *bname = g->items[k].rel_base;
@@ -3962,15 +3928,7 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
         check_unique_symbol(&v, fn->name, fn->src_line, &seen);
         check_elf_symbol_name(&v, fn->name, fn->linkage, fn->src_line);
         check_section_name(&v, fn->section, fn->src_line);
-        bool fn_nb = pir_target_section_is_nobits(target, fn->section);
-        if (!fn_nb && target && target->os == PIR_OS_MACOS && fn->section) {
-            char key[40];
-            if (pir_target_macho_seg_sec_key(fn->section, key, sizeof(key)) &&
-                pir_symset_contains(&v.macho_zf_secs, key)) {
-                fn_nb = true;
-            }
-        }
-        if (fn_nb) {
+        if (is_nobits_section(&v, fn->section)) {
             pir_diag_error(diag, fn->src_line, 0u,
                            "function '@%s' cannot be placed in nobits/zerofill section '%s'",
                            fn->name, fn->section);
@@ -3991,6 +3949,8 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
     }
     PIR_VEC_FREE(&macho_zf_bufs);
     pir_symset_destroy(&v.elf_secs);
+    pir_symmap_destroy(&v.glob_idx);
+    pir_symset_destroy(&v.func_syms);
     pir_symset_destroy(&v.tls_syms);
     pir_symset_destroy(&v.ref_syms);
     return !pir_diag_has_errors(diag);

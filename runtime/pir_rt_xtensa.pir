@@ -408,7 +408,7 @@ eq:
     ret 0
 .endproc
 
-.proc export @strlen (%s: ptr) : i64, cc "c", nounwind
+.proc export @strlen (%s: ptr) : i32, cc "c", nounwind
 entry:
     jmp loop(0)
 loop (%i: i32):
@@ -420,16 +420,18 @@ step:
     %ni = add.i32 %i, 1
     jmp loop(%ni)
 done:
-    %r64 = zext.i64 %i
-    ret %r64
+    ret %i
 .endproc
 
 .proc export @malloc (%sz: i32) : ptr, cc "c", nounwind
 entry:
-    %cp = addr @_heap_cur
-    %off = load.i32 %cp, align 4
     %zsz = cmp_eq.i32 %sz, 0
     %sz1 = select.i32 %zsz, 1, %sz
+    %too_big = cmp_gt_u.i32 %sz1, 262128
+    br %too_big, ret_null, chk_fit
+chk_fit:
+    %cp = addr @_heap_cur
+    %off = load.i32 %cp, align 4
     %a1 = add.i32 %sz1, 15
     %a2 = and.i32 %a1, -16
     %tot = add.i32 %a2, 16
@@ -450,7 +452,19 @@ alloc:
 
 .proc export @calloc (%n: i32, %sz: i32) : ptr, cc "c", nounwind
 entry:
-    %tot = mul.i32 %n, %sz
+    %nz_n = cmp_ne.i32 %n, 0
+    br %nz_n, chk_ovf, do_alloc(0)
+chk_ovf:
+    %max_sz = div_u.i32 262144, %n
+    %ovf = cmp_gt_u.i32 %sz, %max_sz
+    br %ovf, ret_null, do_mul
+ret_null:
+    %z = inttoptr.ptr 0
+    ret %z
+do_mul:
+    %prod = mul.i32 %n, %sz
+    jmp do_alloc(%prod)
+do_alloc (%tot: i32):
     %p = call @malloc(%tot)
     %pi = ptrtoint.i32 %p
     %nz = cmp_ne.i32 %pi, 0
@@ -603,15 +617,44 @@ do_neg:
     %nv = fneg.f64 %v0
     jmp chk_inf(%nv, 1)
 chk_inf (%v: f64, %n0: i32):
-    %big = const.f64 4000000000.0
-    %is_inf = fcmp_ogt.f64 %v, %big
-    br %is_inf, p_inf, do_num
+    %abits = bitcast.i64 %v
+    %infb = const.i64 9218868437227405312
+    %is_inf = cmp_eq.i64 %abits, %infb
+    br %is_inf, p_inf, chk_sci
 p_inf:
     %si = addr @_str_inf
     %ni = call @_print_str(%si)
     %ti = add.i32 %n0, %ni
     ret %ti
-do_num:
+chk_sci:
+    %k1e18 = const.f64 1e18
+    %big = fcmp_oge.f64 %v, %k1e18
+    br %big, sci16(%v, 0), do_num(%v, -1)
+sci16 (%vs16: f64, %se16: i32):
+    %k1e16 = const.f64 1e16
+    %g16 = fcmp_oge.f64 %vs16, %k1e16
+    br %g16, sci16_s, sci8(%vs16, %se16)
+sci16_s:
+    %vs16n = fdiv.f64 %vs16, %k1e16
+    %se16n = add.i32 %se16, 16
+    jmp sci16(%vs16n, %se16n)
+sci8 (%vs8: f64, %se8: i32):
+    %k1e8 = const.f64 1e8
+    %g8 = fcmp_oge.f64 %vs8, %k1e8
+    br %g8, sci8_s, sci1(%vs8, %se8)
+sci8_s:
+    %vs8n = fdiv.f64 %vs8, %k1e8
+    %se8n = add.i32 %se8, 8
+    jmp sci8(%vs8n, %se8n)
+sci1 (%vs1: f64, %se1: i32):
+    %k10 = const.f64 10.0
+    %g1 = fcmp_oge.f64 %vs1, %k10
+    br %g1, sci1_s, do_num(%vs1, %se1)
+sci1_s:
+    %vs1n = fdiv.f64 %vs1, %k10
+    %se1n = add.i32 %se1, 1
+    jmp sci1(%vs1n, %se1n)
+do_num (%vn: f64, %sci_e0: i32):
     %p_neg = cmp_lt_s.i32 %prec0, 0
     %p1 = select.i32 %p_neg, 6, %prec0
     %p_hi = cmp_gt_s.i32 %p1, 9
@@ -625,9 +668,12 @@ sbody:
     %si3 = add.i32 %si2, 1
     jmp sloop(%si3, %sc2)
 fmt (%iscale: i32):
-    %ipart0 = fptoui.i32 %v
+    %ipart0 = fptoui.i64 %vn
     %ip_f = uitofp.f64 %ipart0
-    %frac = fsub.f64 %v, %ip_f
+    %frac0 = fsub.f64 %vn, %ip_f
+    %zf = const.f64 0.0
+    %fneg = fcmp_olt.f64 %frac0, %zf
+    %frac = select.f64 %fneg, %zf, %frac0
     %sc_f = uitofp.f64 %iscale
     %fs = fmul.f64 %frac, %sc_f
     %half = const.f64 0.5
@@ -635,14 +681,21 @@ fmt (%iscale: i32):
     %fpart0 = fptoui.i32 %fs2
     %ovf = cmp_ge_u.i32 %fpart0, %iscale
     %fpart_ov = sub.i32 %fpart0, %iscale
-    %ipart_ov = add.i32 %ipart0, 1
-    %fpart = select.i32 %ovf, %fpart_ov, %fpart0
-    %ipart = select.i32 %ovf, %ipart_ov, %ipart0
-    %ip64 = zext.i64 %ipart
-    %n1 = call @_print_uint(%ip64, 10, 0)
+    %ipart_ov = add.i64 %ipart0, 1
+    %fpart1 = select.i32 %ovf, %fpart_ov, %fpart0
+    %ipart1 = select.i64 %ovf, %ipart_ov, %ipart0
+    %is_sci = cmp_ge_s.i32 %sci_e0, 0
+    %ip_ge10 = cmp_ge_u.i64 %ipart1, 10
+    %sci_ov = and.i8 %is_sci, %ip_ge10
+    %one64 = const.i64 1
+    %ipart = select.i64 %sci_ov, %one64, %ipart1
+    %fpart = select.i32 %sci_ov, 0, %fpart1
+    %sci_e1 = add.i32 %sci_e0, 1
+    %sci_e = select.i32 %sci_ov, %sci_e1, %sci_e0
+    %n1 = call @_print_uint(%ipart, 10, 0)
     %tot1 = add.i32 %n0, %n1
     %has_p = cmp_gt_s.i32 %prec, 0
-    br %has_p, do_frac, done(%tot1)
+    br %has_p, do_frac, chk_exp(%tot1)
 do_frac:
     call @_pir_xt_putc(46)
     %tot2 = add.i32 %tot1, 1
@@ -673,7 +726,24 @@ fpbody:
     jmp fprint(%pi2)
 frac_end:
     %tot3 = add.i32 %tot2, %prec
-    jmp done(%tot3)
+    jmp chk_exp(%tot3)
+chk_exp (%tot_e: i32):
+    br %is_sci, emit_exp, done(%tot_e)
+emit_exp:
+    call @_pir_xt_putc(101)
+    call @_pir_xt_putc(43)
+    %te2 = add.i32 %tot_e, 2
+    %lt10 = cmp_lt_s.i32 %sci_e, 10
+    br %lt10, exp_pad0, exp_num(%te2)
+exp_pad0:
+    call @_pir_xt_putc(48)
+    %te3 = add.i32 %te2, 1
+    jmp exp_num(%te3)
+exp_num (%te4: i32):
+    %se64 = zext.i64 %sci_e
+    %ne = call @_print_uint(%se64, 10, 0)
+    %te5 = add.i32 %te4, %ne
+    jmp done(%te5)
 done (%res: i32):
     ret %res
 .endproc
@@ -911,14 +981,23 @@ chk_inf:
     %bits = bitcast.i64 %x
     %infb = const.i64 9218868437227405312
     %is_inf = cmp_eq.i64 %bits, %infb
-    br %is_inf, ret_x, newton_init
+    br %is_inf, ret_x, chk_sub
 ret_nan:
     %nanv = const.f64 nan
     ret %nanv
 ret_x:
     ret %x
-newton_init:
-    %h0 = shr.i64 %bits, 1
+chk_sub:
+    %eb = shr.i64 %bits, 52
+    %is_sub = cmp_eq.i64 %eb, 0
+    br %is_sub, scale_sub, newton_init(%x, %bits)
+scale_sub:
+    %up54 = const.f64 0x1p+54
+    %xs = fmul.f64 %x, %up54
+    %bs = bitcast.i64 %xs
+    jmp newton_init(%xs, %bs)
+newton_init (%xw: f64, %bw: i64):
+    %h0 = shr.i64 %bw, 1
     %bias = const.i64 2303591209400008704
     %g0b = add.i64 %h0, %bias
     %g0 = bitcast.f64 %g0b
@@ -927,13 +1006,19 @@ nloop (%i: i32, %g: f64):
     %done = cmp_ge_s.i32 %i, 8
     br %done, ndone, nstep
 nstep:
-    %q = fdiv.f64 %x, %g
+    %q = fdiv.f64 %xw, %g
     %s = fadd.f64 %g, %q
     %hf = const.f64 0.5
     %gn = fmul.f64 %s, %hf
     %ni = add.i32 %i, 1
     jmp nloop(%ni, %gn)
 ndone:
+    br %is_sub, unscale_sub, ret_g
+unscale_sub:
+    %dn27 = const.f64 0x1p-27
+    %gr = fmul.f64 %g, %dn27
+    ret %gr
+ret_g:
     ret %g
 .endproc
 

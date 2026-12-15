@@ -54,6 +54,8 @@ type
     conf*: ConfigRef
     layouts*: Table[int, PirTypeLayout]     # PType.itemId hash -> layout
     typeInfos*: Table[int, string]          # PType.itemId hash -> @__nti_...
+    pirTypes*: Table[int, string]           # PType.itemId hash -> @__nty_...
+    visitingPirTypes*: Table[int, bool]
 
 proc alignUp*(v, a: int): int {.inline.} =
   if a <= 1: return v
@@ -69,7 +71,9 @@ proc newTypeCache*(w: PirWriter; conf: ConfigRef): TypeCache =
     w: w,
     conf: conf,
     layouts: initTable[int, PirTypeLayout](),
-    typeInfos: initTable[int, string]()
+    typeInfos: initTable[int, string](),
+    pirTypes: initTable[int, string](),
+    visitingPirTypes: initTable[int, bool]()
   )
 
 proc skipNimType*(t: PType): PType =
@@ -186,10 +190,11 @@ proc getLayout*(tc: TypeCache; rawType: PType): PirTypeLayout =
     res = PirTypeLayout(kind: ptkUInt, pirTy: ptrInt, size: ptrB, align: ptrB)
   of tyEnum:
     let sz = int(getSize(tc.conf, t))
+    let isNeg = toInt64(firstOrd(tc.conf, t)) < 0
     if sz <= 1:
-      res = PirTypeLayout(kind: ptkUInt, pirTy: "i8", size: 1, align: 1)
+      res = PirTypeLayout(kind: if isNeg: ptkSInt else: ptkUInt, pirTy: "i8", size: 1, align: 1, isSigned: isNeg)
     elif sz <= 2:
-      res = PirTypeLayout(kind: ptkUInt, pirTy: "i16", size: 2, align: 2)
+      res = PirTypeLayout(kind: if isNeg: ptkSInt else: ptkUInt, pirTy: "i16", size: 2, align: 2, isSigned: isNeg)
     elif sz <= 4:
       res = PirTypeLayout(kind: ptkSInt, pirTy: "i32", size: 4, align: 4, isSigned: true)
     else:
@@ -361,6 +366,70 @@ proc getOrEmitTypeInfo*(tc: TypeCache; rawType: PType): string =
     "    .ptr " & nameSym & "\n" &
     ".enddata")
   result = sym
+
+proc getOrEmitPirType*(tc: TypeCache; rawType: PType): string =
+  ## Emits a PIR `.type @__nty_...` layout declaration for an aggregate type (for retbuf/byval),
+  ## or returns the scalar PIR type name for non-aggregates.
+  let l = tc.getLayout(rawType)
+  if not l.isAgg:
+    return l.pirTy
+  let t = skipNimType(rawType)
+  let k = typeKey(t)
+  if k in tc.pirTypes:
+    return tc.pirTypes[k]
+  let sym = "@__nty_" & $abs(k)
+  if k in tc.visitingPirTypes:
+    return sym
+  tc.visitingPirTypes[k] = true
+  var decl = ""
+  let sz = max(1, l.size)
+  var al = 1
+  while al < max(1, l.align) and al < 4096:
+    al = al shl 1
+  case l.kind
+  of ptkStr, ptkSeq:
+    decl = ".type " & sym & ", layout, size 16, align 8\n" &
+           "    .at 0, i64\n" &
+           "    .at 8, ptr\n" &
+           ".endtype"
+  of ptkOpenArray:
+    decl = ".type " & sym & ", layout, size 16, align 8\n" &
+           "    .at 0, ptr\n" &
+           "    .at 8, i64\n" &
+           ".endtype"
+  of ptkClosure:
+    decl = ".type " & sym & ", layout, size 16, align 8\n" &
+           "    .at 0, ptr\n" &
+           "    .at 8, ptr\n" &
+           ".endtype"
+  of ptkArray:
+    if l.arrayLen > 0 and l.elemType != nil:
+      let elRef = tc.getOrEmitPirType(l.elemType)
+      decl = ".type " & sym & ", array, " & $l.arrayLen & ", " & elRef
+    else:
+      decl = ".type " & sym & ", layout, size " & $sz & ", align " & $al & "\n.endtype"
+  of ptkLargeSet:
+    decl = ".type " & sym & ", array, " & $sz & ", i8"
+  of ptkObject, ptkTuple:
+    decl = ".type " & sym & ", layout, size " & $sz & ", align " & $al & "\n"
+    if l.hasTypeHeader and tc.w.ptrBytes <= sz:
+      decl.add("    .at 0, ptr\n")
+    for f in l.fields:
+      let fl = tc.getLayout(f.typ)
+      if fl.kind == ptkVoid or f.size <= 0 or f.offset + f.size > sz:
+        continue
+      let fk = typeKey(skipNimType(f.typ))
+      if fk in tc.visitingPirTypes:
+        continue
+      let fRef = tc.getOrEmitPirType(f.typ)
+      decl.add("    .at " & $f.offset & ", " & fRef & "\n")
+    decl.add(".endtype")
+  else:
+    decl = ".type " & sym & ", layout, size " & $sz & ", align " & $al & "\n.endtype"
+  tc.visitingPirTypes.del(k)
+  tc.pirTypes[k] = sym
+  tc.w.emitDeclOnce("nty_" & sym, decl)
+  return sym
 
 proc dbgTypeForLayout*(l: PirTypeLayout): string =
   if l == nil or l.kind == ptkVoid: return "void"

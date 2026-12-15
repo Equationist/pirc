@@ -1119,26 +1119,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_VEC_ABI_COPY: {
-            unsigned r = fp_num(ins->ops[0].u.preg);
-            unsigned abi = ins->aux_id & 31u;
-            if (r != abi) {
-                if (ins->aux_width == 0u) fprintf(out, "\tvor %u, %u, %u\n", r, abi, abi);
-                else                      fprintf(out, "\tvor %u, %u, %u\n", abi, r, r);
-            }
-            return;
-        }
-
         default:
             pir_asm_unexpected_op("ppc64", ins->op);
     }
 }
 
 static uint32_t ppc64_max_inst_words(const MInst *ins) {
-    if (ins->op == MI_PPC_ATOMIC_CAS) return 26u;
+    if (ins->op == MI_PPC_ATOMIC_CAS) return 30u;
     if (ins->op == MI_PPC_ATOMIC_RMW) return 24u;
     if (ins->op == MI_PPC_SWITCH_TBL) return 22u;
-    if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) return 16u;
+    if (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_TO_GP) return 16u;
     if (ins->op == MI_PPC_LI || ins->op == MI_PPC_CALL_IND) return 5u;
     if (ins->op == MI_PPC_SETCC) return 3u;
     if (ins->op == MI_PPC_SYM_ADDR || ins->op == MI_PPC_TLS_ADDR ||

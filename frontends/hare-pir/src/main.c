@@ -311,6 +311,24 @@ append_macos_arch_flags(const struct pir_target_info *tinfo, char **argv, int *a
 	}
 }
 
+static void
+mkdir_p(const char *path)
+{
+	char tmp[PATH_MAX];
+	snprintf(tmp, sizeof(tmp), "%s", path);
+	size_t len = strlen(tmp);
+	if (len == 0) return;
+	if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+	for (char *p = tmp + 1; *p; ++p) {
+		if (*p == '/') {
+			*p = '\0';
+			mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+	mkdir(tmp, 0755);
+}
+
 static bool
 ensure_rt_object(const char *frontend_dir, const struct pir_target_info *tinfo,
                  char *out_obj, size_t out_sz)
@@ -318,7 +336,7 @@ ensure_rt_object(const char *frontend_dir, const struct pir_target_info *tinfo,
 	const char *target_triple = tinfo->triple;
 	char cache_dir[PATH_MAX];
 	snprintf(cache_dir, sizeof(cache_dir), "%s/build/rt_cache", frontend_dir);
-	mkdir(cache_dir, 0755);
+	mkdir_p(cache_dir);
 
 	char rt_src[PATH_MAX];
 	snprintf(rt_src, sizeof(rt_src), "%s/runtime/hare_pir_rt.c", frontend_dir);
@@ -639,13 +657,19 @@ main(int argc, char *argv[])
 		return EXIT_SUCCESS;
 	}
 
-	/* Write emitted PIR to a temporary file */
+	/* Write emitted PIR to a unique temporary directory */
+	char tmp_dir[] = "/tmp/hare_pir_XXXXXX";
+	if (!mkdtemp(tmp_dir)) {
+		fprintf(stderr, "hare-pir: unable to create temp dir: %s\n", strerror(errno));
+		return EXIT_ABNORMAL;
+	}
 	char tmp_pir[PATH_MAX];
-	snprintf(tmp_pir, sizeof(tmp_pir), "/tmp/hare_pir_%ld.pir", (long)getpid());
+	snprintf(tmp_pir, sizeof(tmp_pir), "%s/mod.pir", tmp_dir);
 	FILE *pf = fopen(tmp_pir, "w");
 	if (!pf) {
 		fprintf(stderr, "hare-pir: unable to create temp file '%s': %s\n",
 			tmp_pir, strerror(errno));
+		rmdir(tmp_dir);
 		return EXIT_ABNORMAL;
 	}
 	gen_pir(&unit, &itbl, &gopts, pf);
@@ -656,6 +680,7 @@ main(int argc, char *argv[])
 		if (!append_file_skip_target(pf, interp_rt)) {
 			fclose(pf);
 			unlink(tmp_pir);
+			rmdir(tmp_dir);
 			return EXIT_ABNORMAL;
 		}
 	}
@@ -666,6 +691,7 @@ main(int argc, char *argv[])
 		char *cmd[] = { pirc_path, "--verify-hir", tmp_pir, NULL };
 		rc = run_cmd(cmd);
 		unlink(tmp_pir);
+		rmdir(tmp_dir);
 		return rc;
 	}
 
@@ -673,6 +699,7 @@ main(int argc, char *argv[])
 		char *cmd[] = { pirc_path, "--interp", (char *)opt_level, tmp_pir, NULL };
 		rc = run_cmd(cmd);
 		unlink(tmp_pir);
+		rmdir(tmp_dir);
 		return rc;
 	}
 
@@ -685,6 +712,7 @@ main(int argc, char *argv[])
 		                tmp_pir, "-o", (char *)out_path, NULL };
 		rc = run_cmd(cmd);
 		unlink(tmp_pir);
+		rmdir(tmp_dir);
 		return rc;
 	}
 
@@ -694,12 +722,13 @@ main(int argc, char *argv[])
 		                tmp_pir, "-o", (char *)out_path, NULL };
 		rc = run_cmd(cmd);
 		unlink(tmp_pir);
+		rmdir(tmp_dir);
 		return rc;
 	}
 
 	/* OM_EXECUTABLE: compile PIR -> .o via pirc, then link with hare_pir_rt.o */
 	char tmp_obj[PATH_MAX];
-	snprintf(tmp_obj, sizeof(tmp_obj), "/tmp/hare_pir_%ld.o", (long)getpid());
+	snprintf(tmp_obj, sizeof(tmp_obj), "%s/mod.o", tmp_dir);
 	{
 		char *cmd[] = { pirc_path, tgt_flag, (char *)opt_level, "-c",
 		                tmp_pir, "-o", tmp_obj, NULL };
@@ -707,6 +736,7 @@ main(int argc, char *argv[])
 		unlink(tmp_pir);
 		if (rc != 0) {
 			unlink(tmp_obj);
+			rmdir(tmp_dir);
 			return rc;
 		}
 	}
@@ -715,6 +745,7 @@ main(int argc, char *argv[])
 	if (!no_rt) {
 		if (!ensure_rt_object(frontend_dir, &tinfo, rt_obj, sizeof(rt_obj))) {
 			unlink(tmp_obj);
+			rmdir(tmp_dir);
 			return 1;
 		}
 	}
@@ -745,5 +776,6 @@ main(int argc, char *argv[])
 	rc = run_cmd(largv);
 	free(largv);
 	unlink(tmp_obj);
+	rmdir(tmp_dir);
 	return rc;
 }

@@ -46,7 +46,9 @@ uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
                        ? (align < 2u ? 2u : (uint64_t)align)
                        : (align < 16u ? 16u : (uint64_t)align);
     if (it->next_addr > UINT64_MAX - a_align) {
-        pir_interp_fail(it, PIR_INTERP_ERR, "interpreter virtual address space exhausted");
+        if (!is_heap) {
+            pir_interp_fail(it, PIR_INTERP_ERR, "interpreter virtual address space exhausted");
+        }
         return 0u;
     }
     uint64_t base = align_up_u64(it->next_addr, a_align);
@@ -55,7 +57,9 @@ uint32_t pir_interp_alloc_new(PirInterp *it, size_t size, uint32_t align,
     if (span < (uint64_t)size || base > UINT64_MAX - span ||
         (it->ptr_bytes == 2u && base + span > UINT16_MAX) ||
         (it->ptr_bytes == 4u && base + span > UINT32_MAX)) {
-        pir_interp_fail(it, PIR_INTERP_ERR, "interpreter virtual address space exhausted");
+        if (!is_heap) {
+            pir_interp_fail(it, PIR_INTERP_ERR, "interpreter virtual address space exhausted");
+        }
         return 0u;
     }
     it->next_addr = base + span; /* Guard gap prevents cross-object aliasing */
@@ -1608,15 +1612,47 @@ tail_enter:
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
                     PirScalarType sc = inst->ty.u.scalar;
                     if (sc == PIR_SCALAR_F32) {
-                        float fa = (float)read_lane_f64(&a, 0u, sc);
-                        float fb = (float)read_lane_f64(&b, 0u, sc);
-                        float fc = (inst->op == PIR_OP_FMIN) ? fminf(fa, fb) : fmaxf(fa, fb);
-                        write_lane_f64(&r0, 0u, sc, (double)fc);
+                        uint32_t ba = (uint32_t)read_lane_u64(&a, 0u, 32u);
+                        uint32_t bb = (uint32_t)read_lane_u64(&b, 0u, 32u);
+                        float fa = 0.0f, fb = 0.0f;
+                        memcpy(&fa, &ba, 4u);
+                        memcpy(&fb, &bb, 4u);
+                        uint32_t bc = 0u;
+                        if (isnan(fa)) {
+                            bc = bb;
+                        } else if (isnan(fb)) {
+                            bc = ba;
+                        } else if (fa == 0.0f && fb == 0.0f) {
+                            bool sa = (ba >> 31u) != 0u;
+                            bool sb = (bb >> 31u) != 0u;
+                            bool neg = (inst->op == PIR_OP_FMIN) ? (sa || sb) : (sa && sb);
+                            bc = neg ? UINT32_C(0x80000000) : 0u;
+                        } else {
+                            bool pick_a = (inst->op == PIR_OP_FMIN) ? (fa < fb) : (fa > fb);
+                            bc = pick_a ? ba : bb;
+                        }
+                        write_lane_u64(&r0, 0u, 32u, bc);
                     } else {
-                        double da = read_lane_f64(&a, 0u, sc);
-                        double db = read_lane_f64(&b, 0u, sc);
-                        double dc = (inst->op == PIR_OP_FMIN) ? fmin(da, db) : fmax(da, db);
-                        write_lane_f64(&r0, 0u, sc, dc);
+                        uint64_t ba = read_lane_u64(&a, 0u, 64u);
+                        uint64_t bb = read_lane_u64(&b, 0u, 64u);
+                        double da = 0.0, db = 0.0;
+                        memcpy(&da, &ba, 8u);
+                        memcpy(&db, &bb, 8u);
+                        uint64_t bc = 0u;
+                        if (isnan(da)) {
+                            bc = bb;
+                        } else if (isnan(db)) {
+                            bc = ba;
+                        } else if (da == 0.0 && db == 0.0) {
+                            bool sa = (ba >> 63u) != 0u;
+                            bool sb = (bb >> 63u) != 0u;
+                            bool neg = (inst->op == PIR_OP_FMIN) ? (sa || sb) : (sa && sb);
+                            bc = neg ? UINT64_C(0x8000000000000000) : 0u;
+                        } else {
+                            bool pick_a = (inst->op == PIR_OP_FMIN) ? (da < db) : (da > db);
+                            bc = pick_a ? ba : bb;
+                        }
+                        write_lane_u64(&r0, 0u, 64u, bc);
                     }
                     break;
                 }
@@ -2029,9 +2065,21 @@ tail_enter:
                             }
                         }
                     } else if (it->ptr_bytes == 2u) {
-                        next_off = (int64_t)(int16_t)((uint16_t)base.ptr.offset + (uint16_t)delta);
+                        uint16_t u16 = (uint16_t)((uint16_t)base.ptr.offset + (uint16_t)delta);
+                        if (base.ptr.alloc_id != 0u && base.ptr.alloc_id < it->allocs.len &&
+                            (size_t)u16 <= it->allocs.data[base.ptr.alloc_id].size) {
+                            next_off = (int64_t)u16;
+                        } else {
+                            next_off = (int64_t)(int16_t)u16;
+                        }
                     } else if (it->ptr_bytes == 4u) {
-                        next_off = (int64_t)(int32_t)((uint32_t)base.ptr.offset + (uint32_t)delta);
+                        uint32_t u32 = (uint32_t)((uint32_t)base.ptr.offset + (uint32_t)delta);
+                        if (base.ptr.alloc_id != 0u && base.ptr.alloc_id < it->allocs.len &&
+                            (size_t)u32 <= it->allocs.data[base.ptr.alloc_id].size) {
+                            next_off = (int64_t)u32;
+                        } else {
+                            next_off = (int64_t)(int32_t)u32;
+                        }
                     }
                     r0.ptr.alloc_id = base.ptr.alloc_id;
                     r0.ptr.offset   = next_off;
@@ -2168,8 +2216,14 @@ tail_enter:
                     interp_exec_va_start(it, &fr, fn, inst);
                     break;
 
-                case PIR_OP_CALL: {
-                    PirFuncId cid = inst->operands[0].u.sym.id;
+                case PIR_OP_CALL:
+                case PIR_OP_CALL_INDIRECT: {
+                    PirFuncId cid = PIR_INVALID_ID;
+                    if (inst->op == PIR_OP_CALL) {
+                        cid = inst->operands[0].u.sym.id;
+                    } else if (!interp_resolve_indirect_callee(it, &fr, inst, "call_indirect", &cid)) {
+                        break;
+                    }
                     uint32_t nargs = inst->operand_count - 1u;
                     PirVal *cargs = nargs ? (PirVal *)malloc(nargs * sizeof(PirVal)) : NULL;
                     PirCallArgMeta *cmeta = nargs ? (PirCallArgMeta *)calloc(nargs, sizeof(PirCallArgMeta)) : NULL;
@@ -2183,7 +2237,8 @@ tail_enter:
                         cmeta[k].force_stack    = aop->call_force_stack;
                         cmeta[k].group_words    = aop->call_group_words;
                     }
-                    if (!it->mod->funcs.data[cid].is_defined &&
+                    if (inst->op == PIR_OP_CALL &&
+                        !it->mod->funcs.data[cid].is_defined &&
                         strcmp(it->mod->funcs.data[cid].name, "__pir_setjmp") == 0 &&
                         nargs >= 1u) {
                         fr.has_setjmp = true;
@@ -2209,50 +2264,6 @@ tail_enter:
                         fr.setjmp_res  = inst->results[0];
                         fr.setjmp_res1 = inst->results[1];
                     } else {
-                        uint32_t got_rc = pir_inst_result_count(inst);
-                        if (got_rc <= 1u) {
-                            exec_call_target(it, cid, inst->sig_id, cargs, cmeta, nargs, &r0, 1u);
-                        } else {
-                            PirVal stack_rets[8];
-                            PirVal *mrets = (got_rc <= 8u) ? stack_rets : (PirVal *)calloc(got_rc, sizeof(PirVal));
-                            if (!mrets) abort();
-                            if (got_rc <= 8u) memset(stack_rets, 0, got_rc * sizeof(PirVal));
-                            exec_call_target(it, cid, inst->sig_id, cargs, cmeta, nargs, mrets, got_rc);
-                            if (it->status == PIR_INTERP_OK && !it->exited && !it->unwinding) {
-                                r0 = mrets[0];
-                                r1 = mrets[1];
-                                for (uint32_t mr = 2u; mr < got_rc; ++mr) {
-                                    PirValueId rv = pir_inst_result(inst, mr);
-                                    if (rv != PIR_INVALID_ID) fr.vals[rv] = mrets[mr];
-                                }
-                            }
-                            if (mrets != stack_rets) free(mrets);
-                        }
-                    }
-                    free(cmeta);
-                    free(cargs);
-                    break;
-                }
-
-                case PIR_OP_CALL_INDIRECT: {
-                    PirFuncId cid = PIR_INVALID_ID;
-                    if (!interp_resolve_indirect_callee(it, &fr, inst, "call_indirect", &cid)) {
-                        break;
-                    }
-                    uint32_t nargs = inst->operand_count - 1u;
-                    PirVal *cargs = nargs ? (PirVal *)malloc(nargs * sizeof(PirVal)) : NULL;
-                    PirCallArgMeta *cmeta = nargs ? (PirCallArgMeta *)calloc(nargs, sizeof(PirCallArgMeta)) : NULL;
-                    if (nargs && (!cargs || !cmeta)) abort();
-                    for (uint32_t k = 0u; k < nargs; ++k) {
-                        const PirOperand *aop = &inst->operands[1u + k];
-                        cargs[k] = eval_operand(it, &fr, aop);
-                        cmeta[k].byval_size     = aop->call_byval_size;
-                        cmeta[k].byval_align    = aop->call_byval_align;
-                        cmeta[k].stack_align    = aop->call_stack_align;
-                        cmeta[k].force_stack    = aop->call_force_stack;
-                        cmeta[k].group_words    = aop->call_group_words;
-                    }
-                    {
                         uint32_t got_rc = pir_inst_result_count(inst);
                         if (got_rc <= 1u) {
                             exec_call_target(it, cid, inst->sig_id, cargs, cmeta, nargs, &r0, 1u);
@@ -2580,7 +2591,7 @@ static bool init_globals(PirInterp *it) {
                     }
                 } else if (gi->kind == PIR_GITEM_FLOAT && esz <= 8u) {
                     if (elem == PIR_SCALAR_F32) {
-                        uint32_t fb32 = (uint32_t)gi->float_bits;
+                        uint32_t fb32 = gi->has_f32_bits ? gi->float32_bits : (uint32_t)gi->float_bits;
                         memcpy(tmp, &fb32, 4u);
                         if (interp_is_be(it)) bswap_inplace(tmp, 4u);
                         pir_interp_mem_write(it, dst, tmp, 4u, 1u);
@@ -2621,7 +2632,7 @@ static bool init_globals(PirInterp *it) {
                 }
             } else if (gi->kind == PIR_GITEM_FLOAT) {
                 if (sz == 4u) {
-                    uint32_t fb32 = (uint32_t)gi->float_bits;
+                    uint32_t fb32 = gi->has_f32_bits ? gi->float32_bits : (uint32_t)gi->float_bits;
                     memcpy(tmp, &fb32, 4u);
                     if (interp_is_be(it)) bswap_inplace(tmp, 4u);
                     pir_interp_mem_write(it, base, tmp, 4u, 1u);

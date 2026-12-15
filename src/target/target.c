@@ -549,7 +549,11 @@ void pir_target_canonical_triple(const PirTargetSpec *spec, char *buf, size_t ca
     } else if (spec->os == PIR_OS_LINUX) {
         snprintf(buf, cap, "%s-unknown-linux-%s", an, abi);
     } else if (pir_os_is_bsd(spec->os)) {
-        snprintf(buf, cap, "%s-unknown-%s", an, pir_os_name(spec->os));
+        if (spec->arch == PIR_ARCH_ARM32 && !spec->caps.has_hw_fp) {
+            snprintf(buf, cap, "%s-unknown-%s-eabi", an, pir_os_name(spec->os));
+        } else {
+            snprintf(buf, cap, "%s-unknown-%s", an, pir_os_name(spec->os));
+        }
     } else if (spec->arch == PIR_ARCH_THUMB2 || spec->arch == PIR_ARCH_THUMB1) {
         snprintf(buf, cap, "%s-none-%s", an, abi);
     } else if (spec->arch == PIR_ARCH_ARM32) {
@@ -564,7 +568,7 @@ void pir_target_print_info(const PirTargetSpec *spec, FILE *out) {
     char canon[128];
     pir_target_canonical_triple(spec, canon, sizeof(canon));
     const PirArchDesc *d = find_arch_desc(spec->arch);
-    uint32_t ptr_align = (spec->arch == PIR_ARCH_AVR) ? 1u : (uint32_t)spec->ptr_bytes;
+    uint32_t ptr_align = pir_target_ptr_align(spec);
     uint32_t c_int_bytes = (spec->ptr_bytes == 2u) ? 2u : 4u;
     uint32_t c_long_bytes = (spec->ptr_bytes == 8u && spec->os != PIR_OS_WINDOWS) ? 8u : 4u;
     const char *sym_prefix = (spec->os == PIR_OS_MACOS) ? "_" : "";
@@ -775,6 +779,11 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
         p = comma + 1;
         if (!*p) return false; /* trailing comma */
     }
+    if (spec->caps.max_simd_bits == 0u) {
+        spec->caps.has_hw_vec_fma = false;
+    } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
+        spec->caps.has_hw_vec_fma = true;
+    }
     return true;
 }
 
@@ -960,6 +969,34 @@ const char *pir_target_validate_section(const PirTargetSpec *target, const char 
 
 bool pir_abi_is_pad_only_agg(const PirModule *mod, PirType ty) {
     return pir_agg_is_pad_only(mod, ty);
+}
+
+static bool pir_abi_is_forced_memory_rec(const PirModule *mod, PirType ty, uint8_t *seen) {
+    if (ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) return false;
+    uint32_t aid = ty.u.agg_id;
+    if (seen[aid]) return false;
+    seen[aid] = 1u;
+    const PirAggDef *agg = &mod->agg_types.data[aid];
+    if (agg->abi_memory) return true;
+    if (agg->kind == PIR_AGG_ARRAY) {
+        return pir_abi_is_forced_memory_rec(mod, agg->elem_type, seen);
+    }
+    for (uint32_t i = 0u; i < agg->field_count; ++i) {
+        if (pir_abi_is_forced_memory_rec(mod, agg->fields[i], seen)) return true;
+    }
+    return false;
+}
+
+bool pir_abi_is_forced_memory(const PirModule *mod, PirType ty) {
+    if (!mod || ty.kind != PIR_TYPE_NAMED_AGG || mod->agg_types.len == 0u) return false;
+    uint32_t n = mod->agg_types.len;
+    uint8_t stack_seen[64];
+    uint8_t *seen = (n <= 64u) ? stack_seen : (uint8_t *)calloc(n, sizeof(uint8_t));
+    if (!seen) abort();
+    if (seen == stack_seen) memset(stack_seen, 0, n * sizeof(uint8_t));
+    bool r = pir_abi_is_forced_memory_rec(mod, ty, seen);
+    if (seen != stack_seen) free(seen);
+    return r;
 }
 
 static uint32_t pir_abi_natural_align_rec(const PirModule *mod, const PirTargetSpec *target,
@@ -1151,6 +1188,81 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
             return 16u;
     }
     return 16u;
+}
+
+uint32_t pir_target_ptr_align(const PirTargetSpec *spec) {
+    if (!spec) return 8u;
+    if (spec->arch == PIR_ARCH_AVR) return 1u;
+    return spec->ptr_bytes > 0u ? (uint32_t)spec->ptr_bytes : 8u;
+}
+
+bool pir_target_has_native_tls(const PirTargetSpec *target) {
+    if (!target) return true;
+    switch (target->arch) {
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+            return false;
+        case PIR_ARCH_M68K:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+        case PIR_ARCH_XTENSA:
+            return target->os != PIR_OS_BAREMETAL;
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_WASM32:
+        case PIR_ARCH_UNKNOWN:
+            return true;
+    }
+    return true;
+}
+
+bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
+    if (!target) return true;
+    switch (target->arch) {
+        case PIR_ARCH_RV32:
+        case PIR_ARCH_RV64:
+        case PIR_ARCH_LOONGARCH64:
+        case PIR_ARCH_PPC32:
+        case PIR_ARCH_PPC64:
+        case PIR_ARCH_S390X:
+        case PIR_ARCH_I386:
+        case PIR_ARCH_SPARC32:
+        case PIR_ARCH_M68K:
+        case PIR_ARCH_XTENSA:
+        case PIR_ARCH_THUMB1:
+            return false;
+        case PIR_ARCH_X86_64:
+        case PIR_ARCH_ARM64:
+        case PIR_ARCH_SPARC64:
+        case PIR_ARCH_MIPS32:
+        case PIR_ARCH_MIPS64:
+        case PIR_ARCH_ARM32:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_AVR:
+        case PIR_ARCH_MSP430:
+        case PIR_ARCH_PIC18:
+        case PIR_ARCH_PIC16:
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_WASM32:
+        case PIR_ARCH_UNKNOWN:
+            return true;
+    }
+    return true;
 }
 
 uint32_t pir_i128_align(const PirTargetSpec *target) {
@@ -1524,7 +1636,7 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
         pd.abi_kind = PIR_PARAM_NORMAL;
         pd.type     = out->load_ty;
     }
-    PirAbiRegState st0 = { 0u, 0u, 0u };
+    PirAbiRegState st0 = { 0u, 0u, 0u, true, true };
     out->abi_valid = pir_abi_classify_param(mod, target, &pd, &st0, &out->abi);
 
     out->is_empty = is_buf &&
@@ -1631,8 +1743,9 @@ void pir_abi_plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
                 target->arch == PIR_ARCH_MIPS32) && !out->is_indirect) {
         /* 32-bit RISC-V ILP32D, SysV PPC32 & MIPS32 O32: 8B aligned variadic args align cursor to 8 bytes. */
         if (out->align >= 8u) out->mem_align = 8u;
-    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64) && !out->is_indirect) {
-        /* 64-bit RISC-V / LoongArch64 LP64D: 16B aligned variadic args (i128/v128) align cursor to 16 bytes. */
+    } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
+                target->arch == PIR_ARCH_SPARC64) && !out->is_indirect) {
+        /* 64-bit RISC-V / LoongArch64 LP64D & SPARC64: 16B aligned variadic args align cursor to 16 bytes. */
         if (out->align >= 16u) out->mem_align = 16u;
     } else if ((target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_MIPS64) && !out->is_indirect &&
                !is_buf && out->load_ty.kind == PIR_TYPE_VECTOR) {

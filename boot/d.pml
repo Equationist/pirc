@@ -206,7 +206,7 @@ stmt =
   | "while" "(" c:expr ")" b:stmt                                               -> While(c, b)
   | "do" b:stmt "while" "(" c:expr ")" ";"                                      -> @DoWhile(b, c)
   | "for" "(" init:for_init ";" cond:expr? ";" step:for_step? ")" b:stmt        -> @ForLoop(init, cond, step, b)
-  | "final"? "switch" "(" e:expr ")" "{" arms:case_arm* def:default_arm? "}"    -> Switch(e, arms, def ?? Nop)
+  | "final"? "switch" "(" e:expr ")" "{" arms:case_arm* def:default_arm? "}"    -> @Switch(e, arms, def ?? Nop)
   | "scope" "(" "exit" ")" s:stmt                                               -> Defer(s)
   | "return" e:expr ";"                                                         -> Return(e)
   | "return" ";"                                                                -> Return(None)
@@ -251,7 +251,7 @@ assign_stmt =
   | lhs:expr "--"            -> Assign(lhs, BinOp(Sub, lhs, LitInt(1)))
 
 case_arm =
-  | pats:case_label+ stmts:case_stmt* -> CaseArm([..pats], @StripBreak(stmts))
+  | pats:case_label+ stmts:case_stmt* -> CaseArm([..pats], Block(stmts))
 
 case_label =
   | "case" vs:(case_pat sep+ ",") ":" -> vs
@@ -261,7 +261,7 @@ case_pat =
   | v:expr                          -> CaseVal(v)
 
 default_arm =
-  | "default" ":" stmts:case_stmt* -> @StripBreak(stmts)
+  | "default" ":" stmts:case_stmt* -> Block(stmts)
 
 case_stmt =
   | !"case" !"default" !"}" s:stmt -> s
@@ -314,12 +314,42 @@ rewrite
   | @ForLoop(init, cond, None, body) ->
       Block([init, While(cond, body)])
   | @ForLoop(init, None, step, body) ->
-      Block([init, While(LitBool(true), Block([Defer(step), body]))])
+      Block([
+        init,
+        Let($first, Bool, LitBool(true)),
+        While(BlockExpr([
+                If(Ident($first),
+                   Assign(Ident($first), LitBool(false)),
+                   step)
+              ], LitBool(true)),
+              body)
+      ])
   | @ForLoop(init, cond, step, body) ->
-      Block([init, While(cond, Block([Defer(step), body]))])
+      Block([
+        init,
+        Let($first, Bool, LitBool(true)),
+        While(BlockExpr([
+                If(Ident($first),
+                   Assign(Ident($first), LitBool(false)),
+                   step)
+              ], cond),
+              body)
+      ])
 
-  | @StripBreak([..init, Break(None)]) -> Block(init)
-  | @StripBreak(stmts) -> Block(stmts)
+  | @Switch(e, arms, def) ->
+      Labeled($sw, Switch(e, @SwArms($sw, arms), @SwStmt($sw, def)))
+
+  | @SwArms(_, []) -> []
+  | @SwArms(lbl, [CaseArm(pats, body), ..rest]) ->
+      [ CaseArm(pats, @SwStmt(lbl, body)), ..@SwArms(lbl, rest) ]
+
+  | @SwList(_, []) -> []
+  | @SwList(lbl, [s, ..rest]) -> [ @SwStmt(lbl, s), ..@SwList(lbl, rest) ]
+
+  | @SwStmt(lbl, Break(None)) -> Break(lbl)
+  | @SwStmt(lbl, Block(stmts)) -> Block(@SwList(lbl, stmts))
+  | @SwStmt(lbl, If(c, t, e)) -> If(c, @SwStmt(lbl, t), @SwStmt(lbl, e))
+  | @SwStmt(_, other) -> other
 
   | Field(e, item) when e : Enum(_) -> Ident(item)
 

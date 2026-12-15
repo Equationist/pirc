@@ -216,7 +216,8 @@ set_elem =
   | e:expr                                           -> @SetSing(e)
 
 rewrite
-  -- ---- 1. Qualified types (SYSTEM.ADDRESS -> IPtr(Unsigned)) ----
+  -- ---- 1. Qualified types (SYSTEM.ADDRESS -> IPtr(Unsigned)) & pseudo-module SYSTEM ----
+  | ImportAlias(_, "SYSTEM") -> None
   | @QualType("SYSTEM", "ADDRESS") -> IPtr(Unsigned)
   | @QualType(m, id)               -> Qual(m, id)
 
@@ -382,19 +383,22 @@ rewrite
       Block([
         Let($cur, Int(32, Signed), lo),
         Let($hi, Int(32, Signed), hi),
-        While(BinOp(Le, Ident($cur), Ident($hi)),
+        Let($go, Bool, BinOp(Le, Ident($cur), Ident($hi))),
+        While(Ident($go),
               Block([
                 Assign(Ident(v), Ident($cur)),
-                Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1))),
+                If(BinOp(Eq, Ident($cur), Ident($hi)),
+                   Assign(Ident($go), LitBool(false)),
+                   Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1)))),
                 body
               ]))
       ])
 
   | @ForBy(v, lo, hi, step, body) ->
       Block([
-        Let($cur, Int(32, Signed), lo),
-        Let($hi, Int(32, Signed), hi),
-        Let($st, Int(32, Signed), step),
+        Let($cur, Int(64, Signed), lo),
+        Let($hi, Int(64, Signed), hi),
+        Let($st, Int(64, Signed), step),
         While(BinOp(LogOr,
                 BinOp(LogAnd, BinOp(Gt, Ident($st), LitInt(0)), BinOp(Le, Ident($cur), Ident($hi))),
                 BinOp(LogAnd, BinOp(Lt, Ident($st), LitInt(0)), BinOp(Ge, Ident($cur), Ident($hi)))),

@@ -40,6 +40,8 @@ typedef struct {
     uint32_t gp_used;
     uint32_t fp_used;
     uint32_t vec_used;
+    bool     is_variadic; /* Callee is variadic (e.g. AAPCS32 Base Standard for all params) */
+    bool     is_va_anon;  /* Current param is an anonymous variadic argument after '...' */
 } PirAbiRegState;
 
 /* Unified variadic argument plan derived directly from pir_abi_classify_param */
@@ -66,6 +68,7 @@ typedef struct {
 
 /* Shared aggregate/vector ABI helper queries */
 bool     pir_abi_is_pad_only_agg(const PirModule *mod, PirType ty);
+bool     pir_abi_is_forced_memory(const PirModule *mod, PirType ty);
 uint32_t pir_abi_natural_align(const PirModule *mod, const PirTargetSpec *target, PirType ty);
 void     pir_abi_vec_param_regs(const PirTargetSpec *target, PirVecType vt,
                                 uint32_t *out_gp, uint32_t *out_fp);

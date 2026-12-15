@@ -77,7 +77,8 @@ PirInstId pir_fn_append_inst(PirFunction *fn, PirInstIdVec *out_list, PirInst in
     for (uint32_t r = 0u; r < rc; ++r) {
         PirValueId rv = pir_inst_result(&inst, r);
         if (rv != PIR_INVALID_ID) {
-            fn->values.data[rv].def_inst = id;
+            fn->values.data[rv].def_inst    = id;
+            fn->values.data[rv].param_index = r;
         }
     }
     PIR_VEC_PUSH(&fn->insts, inst);
@@ -508,14 +509,85 @@ PirValueId pir_lower_ensure_val(PirModule *mod, PirFunction *fn, PirBlockId b,
     return pir_lower_emit_un(mod, fn, b, out, PIR_OP_CONST, ty, op, ln, lc, PIR_INVALID_ID);
 }
 
+PirType pir_lower_resolve_ptr_type(const PirModule *mod, const PirFunction *fn, PirOperand op) {
+    if (op.kind == PIR_OPER_VAL && fn && op.u.val < fn->values.len) {
+        PirType vt = fn->values.data[op.u.val].type;
+        if (vt.kind == PIR_TYPE_SCALAR && vt.u.scalar == PIR_SCALAR_PTR) return vt;
+    }
+    if (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR &&
+        op.type.addrspace != 0u) {
+        return op.type;
+    }
+    if (op.kind == PIR_OPER_SYM && !op.u.sym.is_func && mod && op.u.sym.id < mod->globals.len) {
+        uint16_t as = mod->globals.data[op.u.sym.id].addrspace;
+        if (as != 0u) return pir_type_ptr_as(as);
+    }
+    if (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR) {
+        return op.type;
+    }
+    return pir_type_scalar(PIR_SCALAR_PTR);
+}
+
 PirValueId pir_lower_ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
                                    PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc) {
     pir_op_strip_call_meta(&op);
     if (op.kind == PIR_OPER_VAL) return op.u.val;
-    PirType pty = (op.type.kind == PIR_TYPE_SCALAR && op.type.u.scalar == PIR_SCALAR_PTR)
-                  ? op.type : pir_type_scalar(PIR_SCALAR_PTR);
+    PirType pty = pir_lower_resolve_ptr_type(mod, fn, op);
     PirOpcode cop = (op.kind == PIR_OPER_SYM) ? PIR_OP_ADDR : PIR_OP_CONST;
+    op.type = pty;
     return pir_lower_emit_un(mod, fn, blk, out, cop, pty, op, ln, lc, PIR_INVALID_ID);
+}
+
+void pir_fp_to_int_bounds(PirScalarType dst_int, bool is_signed, bool is_f32,
+                          bool is_trap, PirFpToIntBounds *out) {
+    double dmin = 0.0, dmax_excl = 0.0;
+    uint64_t imin_u = 0u, imax_u = 0u;
+    if (is_signed) {
+        if (dst_int == PIR_SCALAR_I8) {
+            dmin = -128.0; dmax_excl = 128.0;
+            imin_u = (uint64_t)(int64_t)-128; imax_u = 127u;
+        } else if (dst_int == PIR_SCALAR_I16) {
+            dmin = -32768.0; dmax_excl = 32768.0;
+            imin_u = (uint64_t)(int64_t)-32768; imax_u = 32767u;
+        } else if (dst_int == PIR_SCALAR_I32) {
+            dmin = -2147483648.0; dmax_excl = 2147483648.0;
+            imin_u = (uint64_t)(int64_t)INT32_MIN; imax_u = (uint64_t)INT32_MAX;
+        } else {
+            dmin = -9223372036854775808.0; dmax_excl = 9223372036854775808.0;
+            imin_u = UINT64_C(0x8000000000000000); imax_u = UINT64_C(0x7FFFFFFFFFFFFFFF);
+        }
+    } else {
+        dmin = 0.0; imin_u = 0u;
+        if (dst_int == PIR_SCALAR_I8) {
+            dmax_excl = 256.0; imax_u = 255u;
+        } else if (dst_int == PIR_SCALAR_I16) {
+            dmax_excl = 65536.0; imax_u = 65535u;
+        } else if (dst_int == PIR_SCALAR_I32) {
+            dmax_excl = 4294967296.0; imax_u = UINT32_MAX;
+        } else {
+            dmax_excl = 18446744073709551616.0; imax_u = UINT64_MAX;
+        }
+    }
+    double dmin_m1 = dmin - 1.0;
+    bool use_le = is_trap && (is_f32 ? ((float)dmin_m1 < (float)dmin) : (dmin_m1 < dmin));
+    double dlo_cmp = use_le ? dmin_m1 : dmin;
+    uint64_t bmin = 0u, bmax = 0u;
+    if (is_f32) {
+        float fmin = (float)dlo_cmp, fmax = (float)dmax_excl;
+        uint32_t umin = 0u, umax = 0u;
+        memcpy(&umin, &fmin, 4u);
+        memcpy(&umax, &fmax, 4u);
+        bmin = (uint64_t)umin;
+        bmax = (uint64_t)umax;
+    } else {
+        memcpy(&bmin, &dlo_cmp, 8u);
+        memcpy(&bmax, &dmax_excl, 8u);
+    }
+    out->lo_bits = bmin;
+    out->hi_bits = bmax;
+    out->imin_u  = imin_u;
+    out->imax_u  = imax_u;
+    out->use_le  = use_le;
 }
 
 void pir_lower_emit_schoolbook_mul_u(PirModule *mod, PirFunction *fn, PirBlockId blk,
@@ -642,7 +714,7 @@ static void pir_sanitize_dbg_insts(PirModule *mod) {
                     if (v >= fn->values.len || !val_defined[v]) {
                         PirType ty = (ins->op == PIR_OP_DBG_DECLARE)
                                          ? pir_type_scalar(PIR_SCALAR_PTR)
-                                         : pir_type_scalar(PIR_SCALAR_I64);
+                                         : pir_type_scalar(PIR_SCALAR_I8);
                         memset(&ins->operands[0], 0, sizeof(ins->operands[0]));
                         ins->operands[0].kind = PIR_OPER_UNDEF;
                         ins->operands[0].type = ty;
@@ -1345,16 +1417,25 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
     uint32_t callee_param_count = 0u;
 
     if (ins->op == PIR_OP_TAILCALL) {
-        if (ins->operand_count < 1u || ins->operands[0].kind != PIR_OPER_SYM ||
-            ins->operands[0].u.sym.id >= mod->funcs.len) {
-            return false;
+        if (ins->sig_id < mod->sigs.len) {
+            const PirSigDef *csig = &mod->sigs.data[ins->sig_id];
+            callee_variadic    = csig->is_variadic;
+            callee_attrs       = csig->attrs;
+            callee_cabi_ret    = csig->cabi_ret;
+            callee_params      = csig->params;
+            callee_param_count = csig->param_count;
+        } else {
+            if (ins->operand_count < 1u || ins->operands[0].kind != PIR_OPER_SYM ||
+                ins->operands[0].u.sym.id >= mod->funcs.len) {
+                return false;
+            }
+            const PirFunction *cfn = &mod->funcs.data[ins->operands[0].u.sym.id];
+            callee_variadic    = cfn->is_variadic;
+            callee_attrs       = cfn->attrs;
+            callee_cabi_ret    = cfn->cabi_ret;
+            callee_params      = cfn->params;
+            callee_param_count = cfn->param_count;
         }
-        const PirFunction *cfn = &mod->funcs.data[ins->operands[0].u.sym.id];
-        callee_variadic    = cfn->is_variadic;
-        callee_attrs       = cfn->attrs;
-        callee_cabi_ret    = cfn->cabi_ret;
-        callee_params      = cfn->params;
-        callee_param_count = cfn->param_count;
     } else if (ins->op == PIR_OP_TAILCALL_INDIRECT) {
         if (ins->sig_id >= mod->sigs.len) {
             return false;
@@ -1400,8 +1481,20 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
             args_ok = false;
             break;
         }
+        uint32_t eff_al = op->call_stack_align;
+        if (k < callee_param_count && callee_params[k].abi_stack_align > eff_al) {
+            uint64_t mb = (uint64_t)(pir_type_bits(op->type, target->ptr_bytes) / 8u);
+            uint32_t nat_slot_al = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_MACOS)
+                                   ? (uint32_t)mb
+                                   : (uint32_t)((mb > 8u) ? mb : 8u);
+            if (callee_params[k].abi_stack_align > nat_slot_al) {
+                args_ok = false;
+                break;
+            }
+            eff_al = callee_params[k].abi_stack_align;
+        }
         out_tys[k]    = op->type;
-        out_aligns[k] = op->call_stack_align;
+        out_aligns[k] = eff_al;
     }
     if (!args_ok) {
         free(out_tys);

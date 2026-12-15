@@ -63,6 +63,7 @@ static void sb_printf(StrBuf *sb, const char *fmt, ...) {
 
 typedef struct StrLitEntry {
     const char *text;
+    size_t len;
     const char *sym;
 } StrLitEntry;
 
@@ -240,20 +241,22 @@ static const char *pir_scalar_type(const PirEmit *e, const Type *t) {
     return "ptr";
 }
 
-static void format_pir_type(PirEmit *e, const Type *t, char *out, size_t out_sz);
+static void format_pir_type_sb(PirEmit *e, const Type *t, StrBuf *sb);
 
 static const char *ensure_slice_type_for_elem(PirEmit *e, const Type *elem_ty) {
-    char elem_s[64];
-    format_pir_type(e, elem_ty, elem_s, sizeof(elem_s));
-    char clean[64];
-    size_t j = 0;
-    for (size_t i = 0; elem_s[i] && j + 1 < sizeof(clean); i++) {
-        clean[j++] = isalnum((unsigned char)elem_s[i]) ? elem_s[i] : '_';
+    StrBuf elem_s;
+    sb_init(&elem_s);
+    format_pir_type_sb(e, elem_ty, &elem_s);
+    StrBuf tname;
+    sb_init(&tname);
+    sb_printf(&tname, "__slice_");
+    for (size_t i = 0; i < elem_s.len; i++) {
+        char ch = elem_s.data[i];
+        sb_printf(&tname, "%c", isalnum((unsigned char)ch) ? ch : '_');
     }
-    clean[j] = '\0';
-    char tname[128];
-    snprintf(tname, sizeof(tname), "__slice_%s", clean);
-    const char *in = intern_s(&e->spec->intern, tname);
+    const char *in = intern_n(&e->spec->intern, tname.data, tname.len);
+    sb_free(&elem_s);
+    sb_free(&tname);
     for (uint32_t i = 0; i < e->n_emitted_slice_types; i++) {
         if (e->emitted_slice_types[i] == in) return in;
     }
@@ -299,9 +302,9 @@ static void ensure_anon_type_emitted(PirEmit *e, const Type *st) {
     const char *kind_kw = (st->kind == TY_UNION) ? "union" : (st->is_packed ? "packed" : "struct");
     sb_printf(&line, ".type @%s, %s\n", st->name, kind_kw);
     for (uint32_t k = 0; k < st->nfields; k++) {
-        char fs[128];
-        format_pir_type(e, st->fields[k].ty, fs, sizeof(fs));
-        sb_printf(&line, "    .field %s\n", fs);
+        sb_printf(&line, "    .field ");
+        format_pir_type_sb(e, st->fields[k].ty, &line);
+        sb_printf(&line, "\n");
     }
     sb_printf(&line, ".endtype\n");
     sb_printf(&e->types_buf, "%s", line.data);
@@ -347,59 +350,101 @@ static void format_pir_type_sb(PirEmit *e, const Type *t, StrBuf *sb) {
     }
 }
 
-static void format_pir_type(PirEmit *e, const Type *t, char *out, size_t out_sz) {
-    if (out_sz == 0) return;
-    StrBuf sb;
-    sb_init(&sb);
-    format_pir_type_sb(e, t, &sb);
-    size_t n = sb.len < out_sz - 1 ? sb.len : out_sz - 1;
-    if (n > 0) memcpy(out, sb.data, n);
-    out[n] = '\0';
-    sb_free(&sb);
+/* PIR `elem_ptr array(N, T), %base, %idx` strides by sizeof(T) rather than
+ * sizeof(array(N, T)). When indexing elements that are themselves arrays
+ * (e.g. 2D arrays), wrap the element type in array(1, <elem>) so PIR computes
+ * the full inner-array byte stride. */
+static void format_elem_ptr_type_sb(PirEmit *e, const Type *el, StrBuf *sb) {
+    if (el && el->kind == TY_ARRAY) {
+        sb_printf(sb, "array(1, ");
+        format_pir_type_sb(e, el, sb);
+        sb_printf(sb, ")");
+    } else {
+        format_pir_type_sb(e, el, sb);
+    }
+}
+
+static void emit_pir_params_and_ret(PirEmit *e, StrBuf *sb, const Type *ft,
+                                    bool is_c_abi, const char *param_prefix,
+                                    bool synth_main_args, bool define_in_sema) {
+    bool agg_ret = is_agg_type(ft->ret);
+    sb_printf(sb, "(");
+    uint32_t pidx = 0;
+    if (synth_main_args) {
+        sb_printf(sb, "%%__argc: i32%s, %%__argv: ptr", is_c_abi ? " signext" : "");
+        pidx = 2;
+    }
+    if (agg_ret) {
+        if (pidx++ > 0) sb_printf(sb, ", ");
+        if (param_prefix) sb_printf(sb, "%%__ret: ");
+        if (is_c_abi) {
+            sb_printf(sb, "retbuf(");
+            format_pir_type_sb(e, ft->ret, sb);
+            sb_printf(sb, ")");
+        } else {
+            sb_printf(sb, "ptr");
+        }
+    }
+    for (uint32_t k = 0; k < ft->nparams; k++) {
+        if (pidx++ > 0) sb_printf(sb, ", ");
+        const char *ipname = NULL;
+        if (param_prefix) {
+            char pname[64];
+            snprintf(pname, sizeof(pname), "%s%u", param_prefix, k);
+            ipname = intern_s(&e->spec->intern, pname);
+            sb_printf(sb, "%s: ", ipname);
+        }
+        Type *pty = ft->params[k].ty;
+        if (ft->params[k].by_ref) {
+            sb_printf(sb, "ptr");
+            if (define_in_sema) {
+                SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
+                pe->is_byref = true;
+                pe->pir_name = ipname;
+            }
+        } else if (is_agg_type(pty)) {
+            if (is_c_abi) {
+                sb_printf(sb, "byval(");
+                format_pir_type_sb(e, pty, sb);
+                sb_printf(sb, ")");
+            } else {
+                sb_printf(sb, "ptr");
+            }
+            if (define_in_sema) {
+                SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
+                pe->pir_name = ipname;
+            }
+        } else {
+            sb_printf(sb, "%s%s", pir_scalar_type(e, pty),
+                      is_c_abi ? cabi_param_ext_attr(pty) : "");
+            if (define_in_sema) {
+                /* Spill scalar param into entry-block alloca so it is assignable (e.g. Pascal params) */
+                sema_compute_layout(e->sema, pty);
+                const char *slot = fresh_reg(e);
+                const char *pt = pir_scalar_type(e, pty);
+                sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
+                          slot, pt, pty->align ? pty->align : 1);
+                sb_printf(&e->cur_body_buf, "    store.%s %s, %s, align %" PRIu64 "\n",
+                          pt, ipname, slot, pty->align ? pty->align : 1);
+                SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
+                pe->pir_name = slot;
+            }
+        }
+    }
+    if (ft->is_varargs) {
+        if (pidx > 0) sb_printf(sb, ", ");
+        sb_printf(sb, "...");
+    }
+    sb_printf(sb, ") : %s, cc \"%s\"%s",
+              agg_ret ? "void" : pir_scalar_type(e, ft->ret),
+              is_c_abi ? "c" : "internal",
+              (!agg_ret && is_c_abi) ? cabi_ret_ext_attr(ft->ret) : "");
 }
 
 static const char *ensure_pir_sig(PirEmit *e, const Type *ft) {
     StrBuf sb;
     sb_init(&sb);
-    bool agg_ret = is_agg_type(ft->ret);
-    bool is_c_abi = (ft->cc == CC_C);
-    sb_printf(&sb, "(");
-    uint32_t pidx = 0;
-    if (agg_ret) {
-        if (is_c_abi) {
-            char rts[128];
-            format_pir_type(e, ft->ret, rts, sizeof(rts));
-            sb_printf(&sb, "retbuf(%s)", rts);
-        } else {
-            sb_printf(&sb, "ptr");
-        }
-        pidx++;
-    }
-    for (uint32_t k = 0; k < ft->nparams; k++) {
-        if (pidx++ > 0) sb_printf(&sb, ", ");
-        if (ft->params[k].by_ref) {
-            sb_printf(&sb, "ptr");
-        } else if (is_agg_type(ft->params[k].ty)) {
-            if (is_c_abi) {
-                char pts[128];
-                format_pir_type(e, ft->params[k].ty, pts, sizeof(pts));
-                sb_printf(&sb, "byval(%s)", pts);
-            } else {
-                sb_printf(&sb, "ptr");
-            }
-        } else {
-            sb_printf(&sb, "%s%s", pir_scalar_type(e, ft->params[k].ty),
-                      is_c_abi ? cabi_param_ext_attr(ft->params[k].ty) : "");
-        }
-    }
-    if (ft->is_varargs) {
-        if (pidx > 0) sb_printf(&sb, ", ");
-        sb_printf(&sb, "...");
-    }
-    sb_printf(&sb, ") : %s, cc \"%s\"%s",
-              agg_ret ? "void" : pir_scalar_type(e, ft->ret),
-              is_c_abi ? "c" : "internal",
-              (!agg_ret && is_c_abi) ? cabi_ret_ext_attr(ft->ret) : "");
+    emit_pir_params_and_ret(e, &sb, ft, ft->cc == CC_C, NULL, false, false);
 
     for (uint32_t i = 0; i < e->n_sigs; i++) {
         if (strcmp(e->sigs[i].body, sb.data) == 0) {
@@ -448,10 +493,13 @@ static void ensure_libc_extern(PirEmit *e, const char *sym, const char *decl) {
     sb_printf(&e->externs_buf, "%s\n", decl);
 }
 
-static const char *intern_str_lit(PirEmit *e, const char *text) {
-    if (!text) text = "";
+static const char *intern_str_lit_n(PirEmit *e, const char *text, size_t len) {
+    if (!text) { text = ""; len = 0; }
     for (uint32_t i = 0; i < e->n_str_lits; i++) {
-        if (strcmp(e->str_lits[i].text, text) == 0) return e->str_lits[i].sym;
+        if (e->str_lits[i].len == len &&
+            (len == 0 || memcmp(e->str_lits[i].text, text, len) == 0)) {
+            return e->str_lits[i].sym;
+        }
     }
     if (e->n_str_lits >= e->cap_str_lits) {
         e->cap_str_lits = e->cap_str_lits ? e->cap_str_lits * 2 : 32;
@@ -461,13 +509,14 @@ static const char *intern_str_lit(PirEmit *e, const char *text) {
     char sym[32];
     snprintf(sym, sizeof(sym), "__str_%u", e->n_str_lits);
     const char *isym = intern_s(&e->spec->intern, sym);
-    e->str_lits[e->n_str_lits].text = intern_s(&e->spec->intern, text);
+    e->str_lits[e->n_str_lits].text = intern_n(&e->spec->intern, text, len);
+    e->str_lits[e->n_str_lits].len = len;
     e->str_lits[e->n_str_lits].sym = isym;
     e->n_str_lits++;
 
     sb_printf(&e->data_buf, ".rodata @%s, align 1\n    .bytes \"", isym);
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        unsigned char c = *p;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
         if (c == '\n') sb_printf(&e->data_buf, "\\n");
         else if (c == '\r') sb_printf(&e->data_buf, "\\r");
         else if (c == '\t') sb_printf(&e->data_buf, "\\t");
@@ -480,18 +529,54 @@ static const char *intern_str_lit(PirEmit *e, const char *text) {
     return isym;
 }
 
-static const char *mangle_node_name(PirEmit *e, const Node *n) {
-    if (!n) return "";
-    if (n->kind == NODE_STR) return n->tag ? n->tag : "";
-    if (n->kind == NODE_IDENT && n->nkids > 0 && n->kids[0]) return n->kids[0]->tag ? n->kids[0]->tag : "";
-    if (n->kind == NODE_QUAL && n->nkids >= 2 && n->kids[0] && n->kids[1]) {
-        const char *p = mangle_node_name(e, n->kids[0]);
-        const char *m = mangle_node_name(e, n->kids[1]);
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%s__%s", p, m);
-        return intern_s(&e->spec->intern, buf);
+static const char *intern_str_lit(PirEmit *e, const char *text) {
+    if (!text) return intern_str_lit_n(e, "", 0);
+    return intern_str_lit_n(e, text, strlen(text));
+}
+
+static void str_node_text_len(const Node *n, const char **out_s, size_t *out_len) {
+    const Node *sn = (n && n->kind == NODE_STR) ? n :
+                     (n && n->nkids > 0 && n->kids[0] ? n->kids[0] : NULL);
+    const char *s = (sn && sn->tag) ? sn->tag : "";
+    size_t len = (sn && sn->ival > 0) ? (size_t)sn->ival : strlen(s);
+    *out_s = s;
+    *out_len = len;
+}
+
+static Val emit_slice_pack(PirEmit *e, Type *slice_or_str_ty,
+                           const char *ptr_reg, const char *len_iptr_reg) {
+    const char *sn = (slice_or_str_ty->kind == TY_SLICE)
+                     ? ensure_slice_type(e, slice_or_str_ty)
+                     : ensure_slice_type_for_elem(e, e->sema->ty_u8);
+    const char *slot = fresh_reg(e);
+    const char *f0 = fresh_reg(e);
+    const char *f1 = fresh_reg(e);
+    sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
+    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
+    sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", ptr_reg, f0, e->sema->ptr_bytes);
+    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
+    sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", len_iptr_reg, f1, e->sema->ptr_bytes);
+    return (Val){ slot, slice_or_str_ty, true, 0 };
+}
+
+static void emit_slice_unpack(PirEmit *e, Val v, const char **out_ptr, const char **out_len_iptr) {
+    const char *sn = (v.ty && v.ty->kind == TY_SLICE)
+                     ? ensure_slice_type(e, v.ty)
+                     : ensure_slice_type_for_elem(e, e->sema->ty_u8);
+    if (out_ptr) {
+        const char *pp = fresh_reg(e);
+        const char *pr = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, v.reg);
+        sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", pr, pp, e->sema->ptr_bytes);
+        *out_ptr = pr;
     }
-    return "";
+    if (out_len_iptr) {
+        const char *lp = fresh_reg(e);
+        const char *lr = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", lp, sn, v.reg);
+        sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", lr, lp, e->sema->ptr_bytes);
+        *out_len_iptr = lr;
+    }
 }
 
 static bool ci_eq(const PirEmit *e, const char *a, const char *b) {
@@ -522,11 +607,24 @@ static Val emit_coerce(PirEmit *e, Val v, Type *dst) {
         return r;
     }
 
-    /* Bool <-> Int */
-    if (dst->kind == TY_BOOL && is_int_like(v.ty)) {
-        const char *r = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = cmp_ne.%s %s, 0\n", r, src_p, v.reg);
-        return (Val){ r, dst, false, 0 };
+    /* Any scalar -> Bool */
+    if (dst->kind == TY_BOOL) {
+        if (is_int_like(v.ty)) {
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = cmp_ne.%s %s, 0\n", r, src_p, v.reg);
+            return (Val){ r, dst, false, 0 };
+        }
+        if (v.ty->kind == TY_PTR || (v.ty->kind == TY_STRING && !is_str_slice_type(v.ty)) ||
+            v.ty->kind == TY_FUNC) {
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = cmp_ne.ptr %s, null\n", r, v.reg);
+            return (Val){ r, dst, false, 0 };
+        }
+        if (v.ty->kind == TY_FLOAT) {
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = fcmp_une.%s %s, 0.0\n", r, src_p, v.reg);
+            return (Val){ r, dst, false, 0 };
+        }
     }
 
     char cast_op[96];
@@ -586,14 +684,33 @@ static Val emit_coerce(PirEmit *e, Val v, Type *dst) {
     }
 
     /* Ptr <-> Int */
-    if ((v.ty->kind == TY_PTR || v.ty->kind == TY_STRING) && is_int_like(dst)) {
-        const char *r = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = ptrtoint.%s %s\n", r, dst_p, cast_op);
-        return (Val){ r, dst, false, 0 };
+    if ((v.ty->kind == TY_PTR || (v.ty->kind == TY_STRING && !is_str_slice_type(v.ty)) ||
+         v.ty->kind == TY_FUNC) && is_int_like(dst)) {
+        bool direct_ok = (dst->kind == TY_IPTR || dst->kind == TY_ENUM ||
+                          (dst->kind == TY_INT && (dst->bits == 32 || dst->bits == 64)));
+        if (direct_ok) {
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = ptrtoint.%s %s\n", r, dst_p, cast_op);
+            return (Val){ r, dst, false, 0 };
+        }
+        const char *ip = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = ptrtoint.iptr %s\n", ip, cast_op);
+        return emit_coerce(e, (Val){ ip, e->sema->ty_iptr_u, false, 0 }, dst);
     }
-    if (is_int_like(v.ty) && (dst->kind == TY_PTR || dst->kind == TY_STRING)) {
+    if (is_int_like(v.ty) &&
+        (dst->kind == TY_PTR || (dst->kind == TY_STRING && !is_str_slice_type(dst)) ||
+         dst->kind == TY_FUNC)) {
+        bool direct_ok = (v.ty->kind == TY_IPTR || v.ty->kind == TY_ENUM ||
+                          (v.ty->kind == TY_INT && (v.ty->bits == 32 || v.ty->bits == 64)));
+        if (direct_ok) {
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = inttoptr.ptr %s\n", r, cast_op);
+            return (Val){ r, dst, false, 0 };
+        }
+        Val ip = emit_coerce(e, v, (v.ty->kind == TY_BOOL || !v.ty->is_signed)
+                                   ? e->sema->ty_iptr_u : e->sema->ty_iptr_s);
         const char *r = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = inttoptr.ptr %s\n", r, cast_op);
+        sb_printf(&e->cur_body_buf, "    %s = inttoptr.ptr %s\n", r, ip.reg);
         return (Val){ r, dst, false, 0 };
     }
 
@@ -665,14 +782,7 @@ static void emit_store_to_addr_align(PirEmit *e, const char *ptr_reg, Type *dst_
         (rhs.ty->kind == TY_STRING || rhs.ty->kind == TY_SLICE)) {
         const char *src_p = rhs.reg;
         if (rhs.ty->kind == TY_SLICE || is_str_slice_type(rhs.ty)) {
-            const char *sn = (rhs.ty->kind == TY_SLICE)
-                             ? ensure_slice_type(e, rhs.ty)
-                             : ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *pp = fresh_reg(e);
-            const char *pr = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, rhs.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", pr, pp, e->sema->ptr_bytes);
-            src_p = pr;
+            emit_slice_unpack(e, rhs, &src_p, NULL);
         }
         ensure_libc_extern(e, "strncpy", ".proc extern @strncpy (%d: ptr, %s: ptr, %n: i64) : ptr, cc \"c\"");
         sb_printf(&e->cur_body_buf, "    call @strncpy(%s, %s, %" PRIu64 ")\n", ptr_reg, src_p, dst_ty->size);
@@ -704,20 +814,6 @@ static void emit_store_to_addr(PirEmit *e, const char *ptr_reg, Type *dst_ty, Va
     emit_store_to_addr_align(e, ptr_reg, dst_ty, rhs, 0);
 }
 
-/* PIR `elem_ptr array(N, T), %base, %idx` strides by sizeof(T) rather than
- * sizeof(array(N, T)). When indexing elements that are themselves arrays
- * (e.g. 2D arrays), wrap the element type in array(1, <elem>) so PIR computes
- * the full inner-array byte stride. */
-static void format_elem_ptr_type(PirEmit *e, Type *el, char *buf, size_t cap) {
-    char inner[128];
-    format_pir_type(e, el, inner, sizeof(inner));
-    if (el && el->kind == TY_ARRAY) {
-        snprintf(buf, cap, "array(1, %s)", inner);
-    } else {
-        snprintf(buf, cap, "%s", inner);
-    }
-}
-
 static Val emit_lvalue(PirEmit *e, Node *n) {
     if (!n) return (Val){ "null", e->sema->ty_ptr_void, true , 0 };
 
@@ -725,18 +821,12 @@ static Val emit_lvalue(PirEmit *e, Node *n) {
     case NODE_IDENT: {
         const char *nm = (n->nkids > 0 && n->kids[0]) ? n->kids[0]->tag : "";
         const char *cnm = sema_canon(e->sema, nm);
-        SymEntry *sym = NULL;
         /* 1. Local scopes first */
-        for (Scope *s = e->sema->cur_scope; s && s != e->sema->global_scope; s = s->parent) {
-            for (uint32_t i = 0; i < s->nentries; i++) {
-                if (s->entries[i].name == cnm) { sym = &s->entries[i]; break; }
-            }
-            if (sym) break;
-        }
+        SymEntry *sym = sema_lookup_local(e->sema, nm);
         /* 2. Implicit Self.field inside record methods (before globals) */
         if (!sym) {
-            SymEntry *self = sema_lookup(e->sema, "self");
-            if (self && self->ty && self->ty->kind == TY_PTR && self->ty->elem &&
+            SymEntry *self = sema_lookup_local(e->sema, "self");
+            if (self && self->kind == SYM_PARAM && self->ty && self->ty->kind == TY_PTR && self->ty->elem &&
                 (self->ty->elem->kind == TY_STRUCT || self->ty->elem->kind == TY_UNION)) {
                 Type *st = self->ty->elem;
                 for (uint32_t i = 0; i < st->nfields; i++) {
@@ -853,68 +943,72 @@ static Val emit_lvalue(PirEmit *e, Node *n) {
 
     case NODE_INDEX: {
         Type *bt_inf = sema_infer_expr(e->sema, n->kids[0]);
-        Val idx = emit_expr(e, n->kids[1]);
-        const char *idx64 = emit_idx_i64(e, idx);
 
         if (bt_inf && bt_inf->kind == TY_ARRAY) {
             Val base = emit_lvalue(e, n->kids[0]);
+            const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
             if (bt_inf->arr_lo != 0) {
                 const char *adj = fresh_reg(e);
                 sb_printf(&e->cur_body_buf, "    %s = sub.i64 %s, %" PRId64 "\n",
                           adj, idx64, bt_inf->arr_lo);
                 idx64 = adj;
             }
-            char et_s[160];
-            format_elem_ptr_type(e, bt_inf->elem, et_s, sizeof(et_s));
+            StrBuf et_s;
+            sb_init(&et_s);
+            format_elem_ptr_type_sb(e, bt_inf->elem, &et_s);
             const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s, base.reg, idx64);
-            return (Val){ r, bt_inf->elem, true , 0 };
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s.data, base.reg, idx64);
+            sb_free(&et_s);
+            return (Val){ r, bt_inf->elem, true, base.align };
         }
         if (bt_inf && bt_inf->kind == TY_PTR) {
             Val base = emit_expr(e, n->kids[0]);
+            const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
             Type *el = (bt_inf->elem && bt_inf->elem->kind != TY_VOID) ? bt_inf->elem : e->sema->ty_u8;
-            char et_s[160];
-            format_elem_ptr_type(e, el, et_s, sizeof(et_s));
+            StrBuf et_s;
+            sb_init(&et_s);
+            format_elem_ptr_type_sb(e, el, &et_s);
             const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s, base.reg, idx64);
-            return (Val){ r, el, true , 0 };
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s.data, base.reg, idx64);
+            sb_free(&et_s);
+            return (Val){ r, el, true, 0 };
         }
         if (bt_inf && bt_inf->kind == TY_SLICE) {
             Val base = emit_lvalue(e, n->kids[0]);
-            const char *sn = ensure_slice_type(e, bt_inf);
-            const char *pp = fresh_reg(e);
-            const char *ptr = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, base.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", ptr, pp, e->sema->ptr_bytes);
+            const char *ptr = NULL;
+            emit_slice_unpack(e, base, &ptr, NULL);
+            const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
             Type *el = bt_inf->elem ? bt_inf->elem : e->sema->ty_u8;
-            char et_s[160];
-            format_elem_ptr_type(e, el, et_s, sizeof(et_s));
+            StrBuf et_s;
+            sb_init(&et_s);
+            format_elem_ptr_type_sb(e, el, &et_s);
             const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s, ptr, idx64);
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s.data, ptr, idx64);
+            sb_free(&et_s);
             return (Val){ r, el, true, 0 };
         }
         if (bt_inf && bt_inf->kind == TY_STRING) {
             if (is_str_slice_type(bt_inf)) {
                 Val base = emit_lvalue(e, n->kids[0]);
-                const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-                const char *pp = fresh_reg(e);
-                const char *ptr = fresh_reg(e);
+                const char *ptr = NULL;
+                emit_slice_unpack(e, base, &ptr, NULL);
+                const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
                 const char *r = fresh_reg(e);
-                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, base.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", ptr, pp, e->sema->ptr_bytes);
                 sb_printf(&e->cur_body_buf, "    %s = elem_ptr i8, %s, %s\n", r, ptr, idx64);
                 return (Val){ r, e->sema->ty_u8, true, 0 };
             }
             Val base = emit_expr(e, n->kids[0]);
+            const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
             const char *r = fresh_reg(e);
             sb_printf(&e->cur_body_buf, "    %s = elem_ptr i8, %s, %s\n", r, base.reg, idx64);
-            return (Val){ r, e->sema->ty_u8, true , 0 };
+            return (Val){ r, e->sema->ty_u8, true, 0 };
         }
         /* Fallback for rvalue aggregate */
         Val base = emit_expr(e, n->kids[0]);
+        const char *idx64 = emit_idx_i64(e, emit_expr(e, n->kids[1]));
         const char *r = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "    %s = elem_ptr i8, %s, %s\n", r, base.reg, idx64);
-        return (Val){ r, e->sema->ty_u8, true , 0 };
+        return (Val){ r, e->sema->ty_u8, true, 0 };
     }
 
     default: {
@@ -922,11 +1016,13 @@ static Val emit_lvalue(PirEmit *e, Node *n) {
         Val rv = emit_expr(e, n);
         if (rv.is_addr) return rv;
         sema_compute_layout(e->sema, rv.ty);
-        char ts[128];
-        format_pir_type(e, rv.ty, ts, sizeof(ts));
+        StrBuf ts;
+        sb_init(&ts);
+        format_pir_type_sb(e, rv.ty, &ts);
         const char *slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  slot, ts, rv.ty->align ? rv.ty->align : 1);
+                  slot, ts.data, rv.ty->align ? rv.ty->align : 1);
+        sb_free(&ts);
         emit_store_to_addr(e, slot, rv.ty, rv);
         return (Val){ slot, rv.ty, true , 0 };
     }
@@ -937,19 +1033,9 @@ static Val emit_string_concat(PirEmit *e, Val a, Val b) {
     ensure_libc_extern(e, "malloc", ".proc extern @malloc (%n: i64) : ptr, cc \"c\"");
 
     if (is_str_slice_type(a.ty)) {
-        const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-        const char *ap_p = fresh_reg(e), *ap = fresh_reg(e);
-        const char *al_p = fresh_reg(e), *al = fresh_reg(e);
-        const char *bp_p = fresh_reg(e), *bp = fresh_reg(e);
-        const char *bl_p = fresh_reg(e), *bl = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", ap_p, sn, a.reg);
-        sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", ap, ap_p, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", al_p, sn, a.reg);
-        sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", al, al_p, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", bp_p, sn, b.reg);
-        sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", bp, bp_p, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", bl_p, sn, b.reg);
-        sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", bl, bl_p, e->sema->ptr_bytes);
+        const char *ap = NULL, *al = NULL, *bp = NULL, *bl = NULL;
+        emit_slice_unpack(e, a, &ap, &al);
+        emit_slice_unpack(e, b, &bp, &bl);
         Val la = emit_coerce(e, (Val){ al, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
         Val lb = emit_coerce(e, (Val){ bl, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
         const char *sum = fresh_reg(e), *tot = fresh_reg(e), *buf = fresh_reg(e);
@@ -962,15 +1048,8 @@ static Val emit_string_concat(PirEmit *e, Val a, Val b) {
         sb_printf(&e->cur_body_buf, "    memcpy %s, %s, %s, align 1\n", p2, bp, lb.reg);
         sb_printf(&e->cur_body_buf, "    %s = ptr_add.i64 %s, %s\n", p3, buf, sum);
         sb_printf(&e->cur_body_buf, "    store.i8 0, %s, align 1\n", p3);
-        const char *slot = fresh_reg(e);
-        sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-        const char *fp0 = fresh_reg(e), *fp1 = fresh_reg(e);
         Val sum_iptr = emit_coerce(e, (Val){ sum, e->sema->ty_i64, false, 0 }, e->sema->ty_iptr_s);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", fp0, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", buf, fp0, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", fp1, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", sum_iptr.reg, fp1, e->sema->ptr_bytes);
-        return (Val){ slot, e->sema->ty_string, true, 0 };
+        return emit_slice_pack(e, e->sema->ty_string, buf, sum_iptr.reg);
     }
 
     ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
@@ -1015,13 +1094,8 @@ static Val emit_builtin_write(PirEmit *e, Node *args, bool newline) {
                 sb_printf(&e->cur_body_buf, "    call @printf(%s, %s)\n", fp_reg, sel);
             } else if (v.ty->kind == TY_STRING) {
                 if (is_str_slice_type(v.ty)) {
-                    const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-                    const char *pp = fresh_reg(e), *ptr = fresh_reg(e);
-                    const char *lp = fresh_reg(e), *len = fresh_reg(e);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, v.reg);
-                    sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", ptr, pp, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", lp, sn, v.reg);
-                    sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", len, lp, e->sema->ptr_bytes);
+                    const char *ptr = NULL, *len = NULL;
+                    emit_slice_unpack(e, v, &ptr, &len);
                     Val len32 = emit_coerce(e, (Val){ len, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i32);
                     const char *fmt_s = intern_str_lit(e, "%.*s");
                     const char *fp_reg = fresh_reg(e);
@@ -1066,6 +1140,77 @@ static Val emit_builtin_write(PirEmit *e, Node *args, bool newline) {
         sb_printf(&e->cur_body_buf, "    call @putchar(10)\n");
     }
     return (Val){ "0", e->sema->ty_void, false , 0 };
+}
+
+static Val emit_low_high(PirEmit *e, Node *arg, bool is_lo) {
+    Type *t = NULL;
+    if (arg->kind >= NODE_TY_VOID && arg->kind <= NODE_TY_INFER) {
+        t = sema_resolve_type_node(e->sema, arg);
+    } else if (arg->kind == NODE_IDENT && arg->nkids > 0) {
+        SymEntry *te = sema_lookup(e->sema, arg->kids[0]->tag);
+        if (te) t = te->ty;
+    }
+    if (!t) t = sema_infer_expr(e->sema, arg);
+    int64_t val = 0;
+    Type *res_ty = e->sema->ty_i64;
+    if (t->kind == TY_ARRAY) {
+        val = is_lo ? t->arr_lo : (t->arr_lo + t->arr_len - 1);
+    } else if (t->kind == TY_BOOL) {
+        val = is_lo ? 0 : 1;
+    } else if (t->kind == TY_ENUM) {
+        val = is_lo ? t->enum_lo : t->enum_hi;
+    } else if (t->kind == TY_IPTR) {
+        if (t->is_signed) {
+            if (e->sema->ptr_bytes == 2)      val = is_lo ? -32768 : 32767;
+            else if (e->sema->ptr_bytes == 4) val = is_lo ? INT32_MIN : INT32_MAX;
+            else                              val = is_lo ? INT64_MIN : INT64_MAX;
+        } else {
+            if (is_lo) val = 0;
+            else if (e->sema->ptr_bytes == 2) val = 65535;
+            else if (e->sema->ptr_bytes == 4) val = 0xFFFFFFFFLL;
+            else { val = -1; res_ty = e->sema->ty_u64; }
+        }
+    } else if (t->kind == TY_INT) {
+        if (t->is_signed) {
+            if (t->bits == 8)       val = is_lo ? -128 : 127;
+            else if (t->bits == 16) val = is_lo ? -32768 : 32767;
+            else if (t->bits == 32) val = is_lo ? INT32_MIN : INT32_MAX;
+            else                    val = is_lo ? INT64_MIN : INT64_MAX;
+        } else {
+            if (is_lo) val = 0;
+            else if (t->bits == 8)  val = 255;
+            else if (t->bits == 16) val = 65535;
+            else if (t->bits == 32) val = 0xFFFFFFFFLL;
+            else { val = -1; res_ty = e->sema->ty_u64; }
+        }
+    }
+    const char *r = fresh_reg(e);
+    if (res_ty == e->sema->ty_u64) {
+        sb_printf(&e->cur_body_buf, "    %s = const.i64 %" PRIu64 "\n", r, (uint64_t)val);
+    } else {
+        sb_printf(&e->cur_body_buf, "    %s = const.i64 %" PRId64 "\n", r, val);
+    }
+    return (Val){ r, res_ty, false, 0 };
+}
+
+static Val emit_arg_str(PirEmit *e, Node *idx_node) {
+    Val idx = emit_coerce(e, emit_expr(e, idx_node), e->sema->ty_i64);
+    const char *vp = fresh_reg(e);
+    const char *av = fresh_reg(e);
+    const char *ep = fresh_reg(e);
+    const char *r = fresh_reg(e);
+    sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", vp);
+    sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", av, vp, e->sema->ptr_bytes);
+    sb_printf(&e->cur_body_buf, "    %s = elem_ptr ptr, %s, %s\n", ep, av, idx.reg);
+    sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", r, ep, e->sema->ptr_bytes);
+    if (is_str_slice_type(e->sema->ty_string)) {
+        ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
+        const char *slen = fresh_reg(e);
+        sb_printf(&e->cur_body_buf, "    %s = call @strlen(%s)\n", slen, r);
+        Val li = emit_coerce(e, (Val){ slen, e->sema->ty_i64, false, 0 }, e->sema->ty_iptr_s);
+        return emit_slice_pack(e, e->sema->ty_string, r, li.reg);
+    }
+    return (Val){ r, e->sema->ty_string, false, 0 };
 }
 
 static Val emit_call(PirEmit *e, Node *n) {
@@ -1174,36 +1319,7 @@ static Val emit_call(PirEmit *e, Node *n) {
                 return (Val){ r, e->sema->ty_i64, false , 0 };
             }
             if ((ci_eq(e, nm, "low") || ci_eq(e, nm, "high")) && nargs == 1) {
-                bool is_lo = ci_eq(e, nm, "low");
-                Node *arg = args->kids[0];
-                Type *t = NULL;
-                if (arg->kind >= NODE_TY_VOID && arg->kind <= NODE_TY_INFER) {
-                    t = sema_resolve_type_node(e->sema, arg);
-                } else if (arg->kind == NODE_IDENT && arg->nkids > 0) {
-                    SymEntry *te = sema_lookup(e->sema, arg->kids[0]->tag);
-                    if (te) t = te->ty;
-                }
-                if (!t) t = sema_infer_expr(e->sema, arg);
-                int64_t val = 0;
-                if (t->kind == TY_ARRAY) {
-                    val = is_lo ? t->arr_lo : (t->arr_lo + t->arr_len - 1);
-                } else if (t->kind == TY_INT) {
-                    if (t->is_signed) {
-                        if (t->bits == 8)  val = is_lo ? -128 : 127;
-                        else if (t->bits == 16) val = is_lo ? -32768 : 32767;
-                        else if (t->bits == 32) val = is_lo ? INT32_MIN : INT32_MAX;
-                        else val = is_lo ? INT64_MIN : INT64_MAX;
-                    } else {
-                        if (is_lo) val = 0;
-                        else if (t->bits == 8)  val = 255;
-                        else if (t->bits == 16) val = 65535;
-                        else if (t->bits == 32) val = 0xFFFFFFFFLL;
-                        else val = -1;
-                    }
-                }
-                const char *r = fresh_reg(e);
-                sb_printf(&e->cur_body_buf, "    %s = const.i64 %" PRId64 "\n", r, val);
-                return (Val){ r, e->sema->ty_i64, false , 0 };
+                return emit_low_high(e, args->kids[0], ci_eq(e, nm, "low"));
             }
             if (ci_eq(e, nm, "length") && nargs == 1) {
                 Type *t = sema_infer_expr(e->sema, args->kids[0]);
@@ -1212,21 +1328,18 @@ static Val emit_call(PirEmit *e, Node *n) {
                     sb_printf(&e->cur_body_buf, "    %s = const.i64 %" PRId64 "\n", r, t->arr_len);
                     return (Val){ r, e->sema->ty_i64, false , 0 };
                 }
+                if (t->kind == TY_SLICE || is_str_slice_type(t)) {
+                    Val lv = emit_lvalue(e, args->kids[0]);
+                    const char *lr = NULL;
+                    emit_slice_unpack(e, lv, NULL, &lr);
+                    return emit_coerce(e, (Val){ lr, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
+                }
                 if (t->kind == TY_STRING) {
                     ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
                     Val sv = emit_expr(e, args->kids[0]);
                     const char *r = fresh_reg(e);
                     sb_printf(&e->cur_body_buf, "    %s = call @strlen(%s)\n", r, sv.reg);
                     return (Val){ r, e->sema->ty_i64, false, 0 };
-                }
-                if (t->kind == TY_SLICE) {
-                    Val lv = emit_lvalue(e, args->kids[0]);
-                    const char *sn = ensure_slice_type(e, t);
-                    const char *lp = fresh_reg(e);
-                    const char *r = fresh_reg(e);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", lp, sn, lv.reg);
-                    sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", r, lp, e->sema->ptr_bytes);
-                    return emit_coerce(e, (Val){ r, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
                 }
             }
             if (ci_eq(e, nm, "getmem") && nargs == 1) {
@@ -1296,22 +1409,13 @@ static Val emit_call(PirEmit *e, Node *n) {
                 return (Val){ r, e->sema->ty_i32, false, 0 };
             }
             if (ci_eq(e, nm, "paramstr") && nargs == 1) {
-                Val idx = emit_coerce(e, emit_expr(e, args->kids[0]), e->sema->ty_i64);
-                const char *vp = fresh_reg(e);
-                const char *av = fresh_reg(e);
-                const char *ep = fresh_reg(e);
-                const char *r = fresh_reg(e);
-                sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", vp);
-                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", av, vp);
-                sb_printf(&e->cur_body_buf, "    %s = elem_ptr ptr, %s, %s\n", ep, av, idx.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", r, ep);
-                return (Val){ r, e->sema->ty_string, false, 0 };
+                return emit_arg_str(e, args->kids[0]);
             }
         }
     }
 
     /* Direct user / extern function call (including Qual(T, meth)) or Indirect call */
-    const char *fn_name = mangle_node_name(e, callee);
+    const char *fn_name = boot_mangle_name(e->spec, callee);
     SymEntry *fe = (fn_name && fn_name[0]) ? sema_lookup(e->sema, fn_name) : NULL;
     if (fe && fe->kind != SYM_FUNC &&
         !(fe->ty && (fe->ty->kind == TY_FUNC || (fe->ty->kind == TY_PTR && fe->ty->elem && fe->ty->elem->kind == TY_FUNC)))) {
@@ -1347,11 +1451,13 @@ static Val emit_call(PirEmit *e, Node *n) {
     const char *ret_slot = NULL;
     if (agg_ret) {
         sema_compute_layout(e->sema, ft->ret);
-        char rts[128];
-        format_pir_type(e, ft->ret, rts, sizeof(rts));
+        StrBuf rts;
+        sb_init(&rts);
+        format_pir_type_sb(e, ft->ret, &rts);
         ret_slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  ret_slot, rts, ft->ret->align ? ft->ret->align : 1);
+                  ret_slot, rts.data, ft->ret->align ? ft->ret->align : 1);
+        sb_free(&rts);
     }
 
     const char *arg_regs[64];
@@ -1363,9 +1469,12 @@ static Val emit_call(PirEmit *e, Node *n) {
     for (uint32_t i = 0; i < nargs && out_nargs < 64; i++) {
         if (i < ft->nparams) {
             Type *pty = ft->params[i].ty;
-            if (pty->kind == TY_SLICE) {
+            if (ft->params[i].by_ref) {
+                Val lv = emit_lvalue(e, args->kids[i]);
+                arg_regs[out_nargs++] = lv.reg;
+            } else if (pty->kind == TY_SLICE) {
                 Val av = emit_expr(e, args->kids[i]);
-                if (av.ty->kind == TY_SLICE) {
+                if (av.ty->kind == TY_SLICE || is_str_slice_type(av.ty)) {
                     const char *sn = ensure_slice_type(e, pty);
                     const char *tmp = fresh_reg(e);
                     sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", tmp, sn, e->sema->ptr_bytes);
@@ -1373,44 +1482,32 @@ static Val emit_call(PirEmit *e, Node *n) {
                               tmp, av.reg, (uint64_t)e->sema->ptr_bytes * 2u, e->sema->ptr_bytes);
                     arg_regs[out_nargs++] = tmp;
                 } else if (av.ty->kind == TY_ARRAY) {
-                    const char *sn = ensure_slice_type(e, pty);
-                    const char *tmp = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e), *lc = fresh_reg(e);
-                    sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", tmp, sn, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, tmp);
-                    sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", av.reg, f0, e->sema->ptr_bytes);
+                    const char *lc = fresh_reg(e);
                     sb_printf(&e->cur_body_buf, "    %s = const.iptr %" PRId64 "\n", lc, av.ty->arr_len);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, tmp);
-                    sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", lc, f1, e->sema->ptr_bytes);
-                    arg_regs[out_nargs++] = tmp;
+                    Val packed = emit_slice_pack(e, pty, av.reg, lc);
+                    arg_regs[out_nargs++] = packed.reg;
                 } else if (av.ty->kind == TY_STRING) {
                     ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
-                    const char *sn = ensure_slice_type(e, pty);
-                    const char *tmp = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
                     const char *slen = fresh_reg(e), *slen1 = fresh_reg(e);
                     sb_printf(&e->cur_body_buf, "    %s = call @strlen(%s)\n", slen, av.reg);
                     sb_printf(&e->cur_body_buf, "    %s = add.i64 %s, 1\n", slen1, slen);
                     Val li = emit_coerce(e, (Val){ slen1, e->sema->ty_i64, false, 0 }, e->sema->ty_iptr_s);
-                    sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", tmp, sn, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, tmp);
-                    sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", av.reg, f0, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, tmp);
-                    sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", li.reg, f1, e->sema->ptr_bytes);
-                    arg_regs[out_nargs++] = tmp;
+                    Val packed = emit_slice_pack(e, pty, av.reg, li.reg);
+                    arg_regs[out_nargs++] = packed.reg;
                 } else {
                     arg_regs[out_nargs++] = av.reg;
                 }
-            } else if (ft->params[i].by_ref) {
-                Val lv = emit_lvalue(e, args->kids[i]);
-                arg_regs[out_nargs++] = lv.reg;
             } else if (is_agg_type(pty)) {
                 Val av = emit_expr(e, args->kids[i]);
                 /* Make a by-value copy on stack for value semantics */
                 sema_compute_layout(e->sema, pty);
-                char pts[128];
-                format_pir_type(e, pty, pts, sizeof(pts));
+                StrBuf pts;
+                sb_init(&pts);
+                format_pir_type_sb(e, pty, &pts);
                 const char *tmp = fresh_reg(e);
                 sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                          tmp, pts, pty->align ? pty->align : 1);
+                          tmp, pts.data, pty->align ? pty->align : 1);
+                sb_free(&pts);
                 if (pty->size > 0) {
                     sb_printf(&e->cur_body_buf, "    memcpy %s, %s, %" PRIu64 ", align %" PRIu64 "\n",
                               tmp, av.reg, pty->size, pty->align ? pty->align : 1);
@@ -1571,6 +1668,10 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
     if ((strcmp(op, "Clz") == 0 || strcmp(op, "Ctz") == 0 || strcmp(op, "PopCnt") == 0 ||
          strcmp(op, "BSwap") == 0 || strcmp(op, "BitRev") == 0) && nargs == 1) {
         Val v = emit_expr(e, args->kids[0]);
+        if (strcmp(op, "BSwap") == 0 &&
+            (v.ty->kind == TY_BOOL || (v.ty->kind == TY_INT && v.ty->bits == 8))) {
+            return v;
+        }
         const char *r = fresh_reg(e);
         const char *pir_op = "popcnt";
         if (strcmp(op, "Clz") == 0) pir_op = "clz";
@@ -1598,14 +1699,9 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         }
         if (t->kind == TY_SLICE || is_str_slice_type(t)) {
             Val lv = emit_lvalue(e, args->kids[0]);
-            const char *sn = (t->kind == TY_SLICE)
-                             ? ensure_slice_type(e, t)
-                             : ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *lp = fresh_reg(e);
-            const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", lp, sn, lv.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", r, lp, e->sema->ptr_bytes);
-            return emit_coerce(e, (Val){ r, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
+            const char *lr = NULL;
+            emit_slice_unpack(e, lv, NULL, &lr);
+            return emit_coerce(e, (Val){ lr, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
         }
         if (t->kind == TY_STRING) {
             ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
@@ -1616,36 +1712,7 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         }
     }
     if ((strcmp(op, "Low") == 0 || strcmp(op, "High") == 0) && nargs == 1) {
-        bool is_lo = (strcmp(op, "Low") == 0);
-        Node *arg = args->kids[0];
-        Type *t = NULL;
-        if (arg->kind >= NODE_TY_VOID && arg->kind <= NODE_TY_INFER) {
-            t = sema_resolve_type_node(e->sema, arg);
-        } else if (arg->kind == NODE_IDENT && arg->nkids > 0) {
-            SymEntry *te = sema_lookup(e->sema, arg->kids[0]->tag);
-            if (te) t = te->ty;
-        }
-        if (!t) t = sema_infer_expr(e->sema, arg);
-        int64_t val = 0;
-        if (t->kind == TY_ARRAY) {
-            val = is_lo ? t->arr_lo : (t->arr_lo + t->arr_len - 1);
-        } else if (t->kind == TY_INT) {
-            if (t->is_signed) {
-                if (t->bits == 8) val = is_lo ? -128 : 127;
-                else if (t->bits == 16) val = is_lo ? -32768 : 32767;
-                else if (t->bits == 32) val = is_lo ? INT32_MIN : INT32_MAX;
-                else val = is_lo ? INT64_MIN : INT64_MAX;
-            } else {
-                if (is_lo) val = 0;
-                else if (t->bits == 8) val = 255;
-                else if (t->bits == 16) val = 65535;
-                else if (t->bits == 32) val = 0xFFFFFFFFLL;
-                else val = -1;
-            }
-        }
-        const char *r = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = const.i64 %" PRId64 "\n", r, val);
-        return (Val){ r, e->sema->ty_i64, false, 0 };
+        return emit_low_high(e, args->kids[0], strcmp(op, "Low") == 0);
     }
     if (strcmp(op, "Alloc") == 0 && nargs == 1) {
         ensure_libc_extern(e, "malloc", ".proc extern @malloc (%n: i64) : ptr, cc \"c\"");
@@ -1685,15 +1752,8 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         sb_printf(&e->cur_body_buf, "    %s = addr @%s\n", fp, fmt);
         sb_printf(&e->cur_body_buf, "    %s = call @snprintf(%s, 32, %s, %s)\n", nlen, buf, fp, v.reg);
         if (is_str_slice_type(e->sema->ty_string)) {
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
             Val li = emit_coerce(e, (Val){ nlen, e->sema->ty_i32, false, 0 }, e->sema->ty_iptr_s);
-            sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", buf, f0, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", li.reg, f1, e->sema->ptr_bytes);
-            return (Val){ slot, e->sema->ty_string, true, 0 };
+            return emit_slice_pack(e, e->sema->ty_string, buf, li.reg);
         }
         return (Val){ buf, e->sema->ty_string, false, 0 };
     }
@@ -1709,15 +1769,8 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         sb_printf(&e->cur_body_buf, "    %s = addr @%s\n", fp, fmt);
         sb_printf(&e->cur_body_buf, "    %s = call @snprintf(%s, 64, %s, %s)\n", nlen, buf, fp, v.reg);
         if (is_str_slice_type(e->sema->ty_string)) {
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
             Val li = emit_coerce(e, (Val){ nlen, e->sema->ty_i32, false, 0 }, e->sema->ty_iptr_s);
-            sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", buf, f0, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", li.reg, f1, e->sema->ptr_bytes);
-            return (Val){ slot, e->sema->ty_string, true, 0 };
+            return emit_slice_pack(e, e->sema->ty_string, buf, li.reg);
         }
         return (Val){ buf, e->sema->ty_string, false, 0 };
     }
@@ -1726,11 +1779,7 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         Val s = emit_expr(e, args->kids[0]);
         const char *sp = s.reg;
         if (is_str_slice_type(s.ty)) {
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *pp = fresh_reg(e), *pr = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, s.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", pr, pp, e->sema->ptr_bytes);
-            sp = pr;
+            emit_slice_unpack(e, s, &sp, NULL);
         }
         const char *r = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "    %s = call @strtol(%s, null, 10)\n", r, sp);
@@ -1741,11 +1790,7 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         Val s = emit_expr(e, args->kids[0]);
         const char *sp = s.reg;
         if (is_str_slice_type(s.ty)) {
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *pp = fresh_reg(e), *pr = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, sn, s.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", pr, pp, e->sema->ptr_bytes);
-            sp = pr;
+            emit_slice_unpack(e, s, &sp, NULL);
         }
         const char *r = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "    %s = call @strtod(%s, null)\n", r, sp);
@@ -1759,13 +1804,7 @@ static Val emit_intrinsic(PirEmit *e, Node *n) {
         return (Val){ r, e->sema->ty_i32, false, 0 };
     }
     if (strcmp(op, "ArgStr") == 0 && nargs == 1) {
-        Val idx = emit_coerce(e, emit_expr(e, args->kids[0]), e->sema->ty_i64);
-        const char *vp = fresh_reg(e), *av = fresh_reg(e), *ep = fresh_reg(e), *r = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", vp);
-        sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", av, vp);
-        sb_printf(&e->cur_body_buf, "    %s = elem_ptr ptr, %s, %s\n", ep, av, idx.reg);
-        sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align 8\n", r, ep);
-        return (Val){ r, e->sema->ty_string, false, 0 };
+        return emit_arg_str(e, args->kids[0]);
     }
 
     fprintf(e->err, "pirboot:%u:%u: error: unknown or invalid intrinsic '%s'\n", n->line, n->col, op);
@@ -1830,31 +1869,40 @@ static Val emit_expr(PirEmit *e, Node *n) {
     }
     case NODE_LIT_STR:
     case NODE_STR: {
-        const char *s = (n->kind == NODE_STR) ? n->tag :
-                        (n->nkids > 0 && n->kids[0] ? n->kids[0]->tag : "");
-        if (!s) s = "";
-        const char *sym = intern_str_lit(e, s);
+        const char *s = "";
+        size_t slen = 0;
+        str_node_text_len(n, &s, &slen);
+        const char *sym = intern_str_lit_n(e, s, slen);
         const char *r = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "    %s = addr @%s\n", r, sym);
         if (is_str_slice_type(e->sema->ty_string)) {
-            int64_t slen = (n->kind == NODE_STR && n->ival > 0) ? n->ival :
-                           (n->nkids > 0 && n->kids[0] && n->kids[0]->ival > 0 ? n->kids[0]->ival : (int64_t)strlen(s));
-            const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
             const char *lc = fresh_reg(e);
-            sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", r, f0, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = const.iptr %" PRId64 "\n", lc, slen);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-            sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", lc, f1, e->sema->ptr_bytes);
-            return (Val){ slot, e->sema->ty_string, true, 0 };
+            sb_printf(&e->cur_body_buf, "    %s = const.iptr %" PRIu64 "\n", lc, (uint64_t)slen);
+            return emit_slice_pack(e, e->sema->ty_string, r, lc);
         }
         return (Val){ r, e->sema->ty_string, false , 0 };
     }
     case NODE_IDENT: {
         const char *nm = (n->nkids > 0 && n->kids[0]) ? n->kids[0]->tag : "";
-        SymEntry *sym = sema_lookup(e->sema, nm);
+        const char *cnm = sema_canon(e->sema, nm);
+        /* 1. Local scopes first */
+        SymEntry *sym = sema_lookup_local(e->sema, nm);
+        /* 2. Implicit Self.field inside record methods (before globals) */
+        if (!sym) {
+            SymEntry *self = sema_lookup_local(e->sema, "self");
+            if (self && self->kind == SYM_PARAM && self->ty && self->ty->kind == TY_PTR && self->ty->elem &&
+                (self->ty->elem->kind == TY_STRUCT || self->ty->elem->kind == TY_UNION)) {
+                Type *st = self->ty->elem;
+                for (uint32_t i = 0; i < st->nfields; i++) {
+                    if (sema_canon(e->sema, st->fields[i].name) == cnm) {
+                        Val lv = emit_lvalue(e, n);
+                        return emit_load_from_addr_align(e, lv.reg, lv.ty, lv.align);
+                    }
+                }
+            }
+            /* 3. Global scope */
+            sym = sema_lookup_global(e->sema, nm);
+        }
         if (sym && (sym->kind == SYM_CONST || sym->kind == SYM_ENUM_VAL) && sym->has_const_val) {
             const char *r = fresh_reg(e);
             if (sym->ty->kind == TY_FLOAT) {
@@ -1863,18 +1911,13 @@ static Val emit_expr(PirEmit *e, Node *n) {
                 sb_printf(&e->cur_body_buf, "    %s = const.%s %s\n",
                           r, pir_scalar_type(e, sym->ty), fbuf);
             } else if (sym->ty->kind == TY_STRING && sym->const_sval) {
-                const char *ssym = intern_str_lit(e, sym->const_sval);
+                size_t slen = sym->const_slen;
+                const char *ssym = intern_str_lit_n(e, sym->const_sval, slen);
                 sb_printf(&e->cur_body_buf, "    %s = addr @%s\n", r, ssym);
                 if (is_str_slice_type(sym->ty)) {
-                    const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-                    const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e), *lc = fresh_reg(e);
-                    sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-                    sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", r, f0, e->sema->ptr_bytes);
-                    sb_printf(&e->cur_body_buf, "    %s = const.iptr %" PRId64 "\n", lc, (int64_t)strlen(sym->const_sval));
-                    sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-                    sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", lc, f1, e->sema->ptr_bytes);
-                    return (Val){ slot, sym->ty, true, 0 };
+                    const char *lc = fresh_reg(e);
+                    sb_printf(&e->cur_body_buf, "    %s = const.iptr %" PRIu64 "\n", lc, (uint64_t)slen);
+                    return emit_slice_pack(e, sym->ty, r, lc);
                 }
             } else {
                 sb_printf(&e->cur_body_buf, "    %s = const.%s %" PRId64 "\n",
@@ -1901,7 +1944,7 @@ static Val emit_expr(PirEmit *e, Node *n) {
             return (Val){ r, sym->ty, false, 0 };
         }
         Val lv = emit_lvalue(e, n);
-        return emit_load_from_addr(e, lv.reg, lv.ty);
+        return emit_load_from_addr_align(e, lv.reg, lv.ty, lv.align);
     }
     case NODE_FIELD:
     case NODE_TUPLE_GET:
@@ -1969,11 +2012,13 @@ static Val emit_expr(PirEmit *e, Node *n) {
         sema_compute_layout(e->sema, res_ty);
         const char *slot = NULL;
         if (res_ty && res_ty->kind != TY_VOID) {
-            char ts[128];
-            format_pir_type(e, res_ty, ts, sizeof(ts));
+            StrBuf ts;
+            sb_init(&ts);
+            format_pir_type_sb(e, res_ty, &ts);
             slot = fresh_reg(e);
             sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                      slot, ts, res_ty->align ? res_ty->align : 1);
+                      slot, ts.data, res_ty->align ? res_ty->align : 1);
+            sb_free(&ts);
         }
         Val cond = emit_coerce(e, emit_expr(e, n->kids[0]), e->sema->ty_bool);
         uint32_t then_b = fresh_blk(e);
@@ -2016,28 +2061,34 @@ static Val emit_expr(PirEmit *e, Node *n) {
         uint32_t nel = (elems && elems->kind == NODE_LIST) ? elems->nkids : 0;
         Type *at = sema_infer_expr(e->sema, n);
         sema_compute_layout(e->sema, at);
-        char ts[128], ets[160];
-        format_pir_type(e, at, ts, sizeof(ts));
-        format_elem_ptr_type(e, at->elem, ets, sizeof(ets));
+        StrBuf ts, ets;
+        sb_init(&ts);
+        sb_init(&ets);
+        format_pir_type_sb(e, at, &ts);
+        format_elem_ptr_type_sb(e, at->elem, &ets);
         const char *slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  slot, ts, at->align ? at->align : 1);
+                  slot, ts.data, at->align ? at->align : 1);
         for (uint32_t i = 0; i < nel; i++) {
             Val ev = emit_expr(e, elems->kids[i]);
             const char *ep = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %u\n", ep, ets, slot, i);
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %u\n", ep, ets.data, slot, i);
             emit_store_to_addr(e, ep, at->elem, ev);
         }
+        sb_free(&ts);
+        sb_free(&ets);
         return (Val){ slot, at, true, 0 };
     }
     case NODE_STRUCT_LIT: {
         Type *st = (n->nkids > 0) ? sema_resolve_type_node(e->sema, n->kids[0]) : e->sema->ty_i32;
         sema_compute_layout(e->sema, st);
-        char ts[128];
-        format_pir_type(e, st, ts, sizeof(ts));
+        StrBuf ts;
+        sb_init(&ts);
+        format_pir_type_sb(e, st, &ts);
         const char *slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  slot, ts, st->align ? st->align : 1);
+                  slot, ts.data, st->align ? st->align : 1);
+        sb_free(&ts);
         if (st->size > 0) {
             sb_printf(&e->cur_body_buf, "    memset %s, 0, %" PRIu64 ", align %" PRIu64 "\n",
                       slot, st->size, st->align ? st->align : 1);
@@ -2074,11 +2125,13 @@ static Val emit_expr(PirEmit *e, Node *n) {
         Type *tt = sema_infer_expr(e->sema, n);
         sema_compute_layout(e->sema, tt);
         ensure_anon_type_emitted(e, tt);
-        char ts[128];
-        format_pir_type(e, tt, ts, sizeof(ts));
+        StrBuf ts;
+        sb_init(&ts);
+        format_pir_type_sb(e, tt, &ts);
         const char *slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  slot, ts, tt->align ? tt->align : 1);
+                  slot, ts.data, tt->align ? tt->align : 1);
+        sb_free(&ts);
         for (uint32_t i = 0; i < nel && i < tt->nfields; i++) {
             Val ev = emit_expr(e, elems->kids[i]);
             const char *fp = fresh_reg(e);
@@ -2091,23 +2144,15 @@ static Val emit_expr(PirEmit *e, Node *n) {
     case NODE_SLICE_LIT: {
         Type *et = (n->nkids > 0) ? sema_resolve_type_node(e->sema, n->kids[0]) : e->sema->ty_u8;
         Type *st = sema_make_slice(e->sema, et);
-        const char *sn = ensure_slice_type(e, st);
         Val pv = emit_expr(e, n->kids[1]);
         Val lv = emit_coerce(e, emit_expr(e, n->kids[2]), e->sema->ty_iptr_s);
-        const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
-        sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", pv.reg, f0, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", lv.reg, f1, e->sema->ptr_bytes);
-        return (Val){ slot, st, true, 0 };
+        return emit_slice_pack(e, st, pv.reg, lv.reg);
     }
     case NODE_SLICE_EXPR: {
         Type *bt = sema_infer_expr(e->sema, n->kids[0]);
         Type *et = (bt && (bt->kind == TY_ARRAY || bt->kind == TY_SLICE || bt->kind == TY_PTR) && bt->elem)
                    ? bt->elem : e->sema->ty_u8;
         Type *st = sema_make_slice(e->sema, et);
-        const char *sn = ensure_slice_type(e, st);
 
         const char *base_ptr = NULL;
         const char *full_len_i64 = NULL;
@@ -2119,16 +2164,8 @@ static Val emit_expr(PirEmit *e, Node *n) {
             full_len_i64 = lc;
         } else if (bt && (bt->kind == TY_SLICE || is_str_slice_type(bt))) {
             Val bv = emit_lvalue(e, n->kids[0]);
-            const char *bsn = (bt->kind == TY_SLICE)
-                              ? ensure_slice_type(e, bt)
-                              : ensure_slice_type_for_elem(e, e->sema->ty_u8);
-            const char *pp = fresh_reg(e), *pr = fresh_reg(e);
-            const char *lp = fresh_reg(e), *lr = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", pp, bsn, bv.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", pr, pp, e->sema->ptr_bytes);
-            sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", lp, bsn, bv.reg);
-            sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", lr, lp, e->sema->ptr_bytes);
-            base_ptr = pr;
+            const char *lr = NULL;
+            emit_slice_unpack(e, bv, &base_ptr, &lr);
             full_len_i64 = emit_coerce(e, (Val){ lr, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64).reg;
         } else if (bt && bt->kind == TY_STRING) {
             ensure_libc_extern(e, "strlen", ".proc extern @strlen (%s: ptr) : i64, cc \"c\"");
@@ -2160,20 +2197,16 @@ static Val emit_expr(PirEmit *e, Node *n) {
             hi_reg = full_len_i64;
         }
 
-        char ets[160];
-        format_elem_ptr_type(e, et, ets, sizeof(ets));
+        StrBuf ets;
+        sb_init(&ets);
+        format_elem_ptr_type_sb(e, et, &ets);
         const char *new_ptr = fresh_reg(e);
         const char *new_len = fresh_reg(e);
-        sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", new_ptr, ets, base_ptr, lo_reg);
+        sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", new_ptr, ets.data, base_ptr, lo_reg);
+        sb_free(&ets);
         sb_printf(&e->cur_body_buf, "    %s = sub.i64 %s, %s\n", new_len, hi_reg, lo_reg);
         Val new_len_iptr = emit_coerce(e, (Val){ new_len, e->sema->ty_i64, false, 0 }, e->sema->ty_iptr_s);
-        const char *slot = fresh_reg(e), *f0 = fresh_reg(e), *f1 = fresh_reg(e);
-        sb_printf(&e->cur_alloca_buf, "    %s = alloca @%s, align %u\n", slot, sn, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", f0, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.ptr %s, %s, align %u\n", new_ptr, f0, e->sema->ptr_bytes);
-        sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", f1, sn, slot);
-        sb_printf(&e->cur_body_buf, "    store.iptr %s, %s, align %u\n", new_len_iptr.reg, f1, e->sema->ptr_bytes);
-        return (Val){ slot, st, true, 0 };
+        return emit_slice_pack(e, st, new_ptr, new_len_iptr.reg);
     }
     case NODE_INTRINSIC:
         return emit_intrinsic(e, n);
@@ -2216,6 +2249,9 @@ static Val emit_expr(PirEmit *e, Node *n) {
             const char *res_slot = fresh_reg(e);
             sb_printf(&e->cur_alloca_buf, "    %s = alloca i8, align 1\n", res_slot);
             Val lv = emit_coerce(e, emit_expr(e, n->kids[1]), e->sema->ty_bool);
+            if (e->block_terminated) {
+                return (Val){ "0", e->sema->ty_bool, false, 0 };
+            }
             sb_printf(&e->cur_body_buf, "    store.i8 %s, %s, align 1\n", lv.reg, res_slot);
             uint32_t rhs_blk = fresh_blk(e);
             uint32_t end_blk = fresh_blk(e);
@@ -2226,8 +2262,10 @@ static Val emit_expr(PirEmit *e, Node *n) {
             }
             emit_label(e, rhs_blk);
             Val rv = emit_coerce(e, emit_expr(e, n->kids[2]), e->sema->ty_bool);
-            sb_printf(&e->cur_body_buf, "    store.i8 %s, %s, align 1\n", rv.reg, res_slot);
-            sb_printf(&e->cur_body_buf, "    jmp L%u\n", end_blk);
+            if (!e->block_terminated) {
+                sb_printf(&e->cur_body_buf, "    store.i8 %s, %s, align 1\n", rv.reg, res_slot);
+                sb_printf(&e->cur_body_buf, "    jmp L%u\n", end_blk);
+            }
             emit_label(e, end_blk);
             const char *out_r = fresh_reg(e);
             sb_printf(&e->cur_body_buf, "    %s = load.i8 %s, align 1\n", out_r, res_slot);
@@ -2242,19 +2280,9 @@ static Val emit_expr(PirEmit *e, Node *n) {
             if (strcmp(op, "Add") == 0) return emit_string_concat(e, lv, rv);
             if (is_str_slice_type(lv.ty)) {
                 ensure_libc_extern(e, "memcmp", ".proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc \"c\", signext");
-                const char *sn = ensure_slice_type_for_elem(e, e->sema->ty_u8);
-                const char *ap_p = fresh_reg(e), *ap = fresh_reg(e);
-                const char *al_p = fresh_reg(e), *al = fresh_reg(e);
-                const char *bp_p = fresh_reg(e), *bp = fresh_reg(e);
-                const char *bl_p = fresh_reg(e), *bl = fresh_reg(e);
-                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", ap_p, sn, lv.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", ap, ap_p, e->sema->ptr_bytes);
-                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", al_p, sn, lv.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", al, al_p, e->sema->ptr_bytes);
-                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 0\n", bp_p, sn, rv.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.ptr %s, align %u\n", bp, bp_p, e->sema->ptr_bytes);
-                sb_printf(&e->cur_body_buf, "    %s = field_ptr @%s, %s, 1\n", bl_p, sn, rv.reg);
-                sb_printf(&e->cur_body_buf, "    %s = load.iptr %s, align %u\n", bl, bl_p, e->sema->ptr_bytes);
+                const char *ap = NULL, *al = NULL, *bp = NULL, *bl = NULL;
+                emit_slice_unpack(e, lv, &ap, &al);
+                emit_slice_unpack(e, rv, &bp, &bl);
                 Val al64 = emit_coerce(e, (Val){ al, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
                 Val bl64 = emit_coerce(e, (Val){ bl, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64);
                 const char *ml = fresh_reg(e), *mc = fresh_reg(e);
@@ -2289,7 +2317,7 @@ static Val emit_expr(PirEmit *e, Node *n) {
             return (Val){ r, e->sema->ty_bool, false , 0 };
         }
 
-        /* Pointer arithmetic: p + k, p - k */
+        /* Pointer arithmetic: p + k, p - k, k + p, p1 - p2 */
         if (lv.ty->kind == TY_PTR && is_int_like(rv.ty) &&
             (strcmp(op, "Add") == 0 || strcmp(op, "Sub") == 0)) {
             Val idx = emit_coerce(e, rv, e->sema->ty_i64);
@@ -2300,11 +2328,43 @@ static Val emit_expr(PirEmit *e, Node *n) {
                 idx_reg = neg;
             }
             Type *el = (lv.ty->elem && lv.ty->elem->kind != TY_VOID) ? lv.ty->elem : e->sema->ty_u8;
-            char et_s[160];
-            format_elem_ptr_type(e, el, et_s, sizeof(et_s));
+            StrBuf et_s;
+            sb_init(&et_s);
+            format_elem_ptr_type_sb(e, el, &et_s);
             const char *r = fresh_reg(e);
-            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s, lv.reg, idx_reg);
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s.data, lv.reg, idx_reg);
+            sb_free(&et_s);
             return (Val){ r, lv.ty, false , 0 };
+        }
+        if (is_int_like(lv.ty) && rv.ty->kind == TY_PTR && strcmp(op, "Add") == 0) {
+            Val idx = emit_coerce(e, lv, e->sema->ty_i64);
+            Type *el = (rv.ty->elem && rv.ty->elem->kind != TY_VOID) ? rv.ty->elem : e->sema->ty_u8;
+            StrBuf et_s;
+            sb_init(&et_s);
+            format_elem_ptr_type_sb(e, el, &et_s);
+            const char *r = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %s\n", r, et_s.data, rv.reg, idx.reg);
+            sb_free(&et_s);
+            return (Val){ r, rv.ty, false, 0 };
+        }
+        if (lv.ty->kind == TY_PTR && rv.ty->kind == TY_PTR && strcmp(op, "Sub") == 0) {
+            char lop[96], rop[96];
+            fmt_cast_op(lv.reg, "ptr", lop, sizeof(lop));
+            fmt_cast_op(rv.reg, "ptr", rop, sizeof(rop));
+            const char *li = fresh_reg(e);
+            const char *ri = fresh_reg(e);
+            const char *diff = fresh_reg(e);
+            sb_printf(&e->cur_body_buf, "    %s = ptrtoint.iptr %s\n", li, lop);
+            sb_printf(&e->cur_body_buf, "    %s = ptrtoint.iptr %s\n", ri, rop);
+            sb_printf(&e->cur_body_buf, "    %s = sub.iptr %s, %s\n", diff, li, ri);
+            Type *el = (lv.ty->elem && lv.ty->elem->kind != TY_VOID) ? lv.ty->elem : e->sema->ty_u8;
+            sema_compute_layout(e->sema, el);
+            if (el->size > 1) {
+                const char *q = fresh_reg(e);
+                sb_printf(&e->cur_body_buf, "    %s = div_s.iptr %s, %" PRIu64 "\n", q, diff, el->size);
+                diff = q;
+            }
+            return (Val){ diff, e->sema->ty_iptr_s, false, 0 };
         }
 
         /* Pointer comparisons */
@@ -2367,10 +2427,25 @@ static Val emit_expr(PirEmit *e, Node *n) {
 
         /* Floating-point arithmetic */
         if (ct->kind == TY_FLOAT) {
-            const char *fop = "fadd";
-            if (strcmp(op, "Sub") == 0) fop = "fsub";
+            if (strcmp(op, "Rem") == 0) {
+                ensure_libc_extern(e, "fmod", ".proc extern @fmod (%a: f64, %b: f64) : f64, cc \"c\"");
+                Val lf = emit_coerce(e, lc, e->sema->ty_f64);
+                Val rf = emit_coerce(e, rc, e->sema->ty_f64);
+                sb_printf(&e->cur_body_buf, "    %s = call @fmod(%s, %s)\n", r, lf.reg, rf.reg);
+                return emit_coerce(e, (Val){ r, e->sema->ty_f64, false, 0 }, ct);
+            }
+            const char *fop = NULL;
+            if (strcmp(op, "Add") == 0) fop = "fadd";
+            else if (strcmp(op, "Sub") == 0) fop = "fsub";
             else if (strcmp(op, "Mul") == 0) fop = "fmul";
             else if (strcmp(op, "Div") == 0) fop = "fdiv";
+            else if (strcmp(op, "Min") == 0) fop = "fmin";
+            else if (strcmp(op, "Max") == 0) fop = "fmax";
+            else {
+                fprintf(e->err, "pirboot:%u:%u: error: unsupported float binary op '%s'\n", n->line, n->col, op);
+                e->failed = true;
+                return (Val){ "0.0", ct, false, 0 };
+            }
             sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, fop, pt, lc.reg, rc.reg);
             return (Val){ r, ct, false , 0 };
         }
@@ -2421,6 +2496,10 @@ static Val emit_expr(PirEmit *e, Node *n) {
             sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "min_s" : "min_u", pt, lc.reg, rc.reg);
         } else if (strcmp(op, "Max") == 0) {
             sb_printf(&e->cur_body_buf, "    %s = %s.%s %s, %s\n", r, ct->is_signed ? "max_s" : "max_u", pt, lc.reg, rc.reg);
+        } else {
+            fprintf(e->err, "pirboot:%u:%u: error: unknown binary op '%s'\n", n->line, n->col, op);
+            e->failed = true;
+            return (Val){ "0", ct, false, 0 };
         }
         return (Val){ r, ct, false , 0 };
     }
@@ -2444,6 +2523,38 @@ static void emit_defers_down_to(PirEmit *e, uint32_t target_count) {
         emit_stmt(e, st);
     }
     e->ndefers = saved_ndefers;
+}
+
+static void emit_while(PirEmit *e, Node *cond_node, Node *body_node, const char *lbl, uint32_t line, uint32_t col) {
+    if (e->nloops >= 64) {
+        fprintf(e->err, "pirboot:%u:%u: error: loop nesting depth exceeded (max 64)\n", line, col);
+        e->failed = true;
+        return;
+    }
+    uint32_t cond_b = fresh_blk(e);
+    uint32_t body_b = fresh_blk(e);
+    uint32_t exit_b = fresh_blk(e);
+    sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
+
+    emit_label(e, cond_b);
+    Val cond = emit_coerce(e, emit_expr(e, cond_node), e->sema->ty_bool);
+    if (!e->block_terminated) {
+        sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", cond.reg, body_b, exit_b);
+    }
+
+    e->loops[e->nloops].label = lbl;
+    e->loops[e->nloops].is_loop = true;
+    e->loops[e->nloops].break_blk = exit_b;
+    e->loops[e->nloops].cont_blk = cond_b;
+    e->loops[e->nloops].defer_base = e->ndefers;
+    e->nloops++;
+
+    emit_label(e, body_b);
+    emit_stmt(e, body_node);
+    if (!e->block_terminated) sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
+    e->nloops--;
+
+    emit_label(e, exit_b);
 }
 
 static void emit_stmt(PirEmit *e, Node *n) {
@@ -2474,7 +2585,12 @@ static void emit_stmt(PirEmit *e, Node *n) {
     }
 
     case NODE_DEFER: {
-        if (n->nkids > 0 && n->kids[0] && e->ndefers < 128) {
+        if (n->nkids > 0 && n->kids[0]) {
+            if (e->ndefers >= 128) {
+                fprintf(e->err, "pirboot:%u:%u: error: defer stack overflow (max 128)\n", n->line, n->col);
+                e->failed = true;
+                return;
+            }
             e->defers[e->ndefers].stmt = n->kids[0];
             e->defers[e->ndefers].scope_depth = e->scope_depth;
             e->ndefers++;
@@ -2503,11 +2619,13 @@ static void emit_stmt(PirEmit *e, Node *n) {
 
         Type *vt = explicit_vt ? explicit_vt : ((has_init && iv.ty) ? iv.ty : e->sema->ty_i32);
         sema_compute_layout(e->sema, vt);
-        char ts[128];
-        format_pir_type(e, vt, ts, sizeof(ts));
+        StrBuf ts;
+        sb_init(&ts);
+        format_pir_type_sb(e, vt, &ts);
         const char *slot = fresh_reg(e);
         sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                  slot, ts, vt->align ? vt->align : 1);
+                  slot, ts.data, vt->align ? vt->align : 1);
+        sb_free(&ts);
 
         if (direct_arr) {
             if (vt->size > 0) {
@@ -2516,14 +2634,16 @@ static void emit_stmt(PirEmit *e, Node *n) {
             }
             Node *elems = (init->nkids > 0) ? init->kids[0] : NULL;
             uint32_t nel = (elems && elems->kind == NODE_LIST) ? elems->nkids : 0;
-            char ets[160];
-            format_elem_ptr_type(e, vt->elem, ets, sizeof(ets));
+            StrBuf ets;
+            sb_init(&ets);
+            format_elem_ptr_type_sb(e, vt->elem, &ets);
             for (uint32_t i = 0; i < nel && (int64_t)i < vt->arr_len; i++) {
                 Val ev = emit_expr(e, elems->kids[i]);
                 const char *ep = fresh_reg(e);
-                sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %u\n", ep, ets, slot, i);
+                sb_printf(&e->cur_body_buf, "    %s = elem_ptr %s, %s, %u\n", ep, ets.data, slot, i);
                 emit_store_to_addr(e, ep, vt->elem, ev);
             }
+            sb_free(&ets);
         } else if (direct_tup) {
             ensure_anon_type_emitted(e, vt);
             Node *elems = (init->nkids > 0) ? init->kids[0] : NULL;
@@ -2605,29 +2725,7 @@ static void emit_stmt(PirEmit *e, Node *n) {
     }
 
     case NODE_WHILE: {
-        uint32_t cond_b = fresh_blk(e);
-        uint32_t body_b = fresh_blk(e);
-        uint32_t exit_b = fresh_blk(e);
-        sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
-
-        emit_label(e, cond_b);
-        Val cond = emit_coerce(e, emit_expr(e, n->kids[0]), e->sema->ty_bool);
-        sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", cond.reg, body_b, exit_b);
-
-        if (e->nloops < 64) {
-            e->loops[e->nloops].label = NULL;
-            e->loops[e->nloops].is_loop = true;
-            e->loops[e->nloops].break_blk = exit_b;
-            e->loops[e->nloops].cont_blk = cond_b;
-            e->loops[e->nloops].defer_base = e->ndefers;
-            e->nloops++;
-        }
-        emit_label(e, body_b);
-        emit_stmt(e, n->kids[1]);
-        if (!e->block_terminated) sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
-        if (e->nloops > 0) e->nloops--;
-
-        emit_label(e, exit_b);
+        emit_while(e, n->kids[0], n->kids[1], NULL, n->line, n->col);
         break;
     }
 
@@ -2636,42 +2734,23 @@ static void emit_stmt(PirEmit *e, Node *n) {
         Node *body = (n->nkids > 1) ? n->kids[1] : NULL;
         if (!body) break;
         if (body->kind == NODE_WHILE) {
-            uint32_t cond_b = fresh_blk(e);
-            uint32_t body_b = fresh_blk(e);
-            uint32_t exit_b = fresh_blk(e);
-            sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
-
-            emit_label(e, cond_b);
-            Val cond = emit_coerce(e, emit_expr(e, body->kids[0]), e->sema->ty_bool);
-            sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", cond.reg, body_b, exit_b);
-
-            if (e->nloops < 64) {
-                e->loops[e->nloops].label = lbl;
-                e->loops[e->nloops].is_loop = true;
-                e->loops[e->nloops].break_blk = exit_b;
-                e->loops[e->nloops].cont_blk = cond_b;
-                e->loops[e->nloops].defer_base = e->ndefers;
-                e->nloops++;
-            }
-            emit_label(e, body_b);
-            emit_stmt(e, body->kids[1]);
-            if (!e->block_terminated) sb_printf(&e->cur_body_buf, "    jmp L%u\n", cond_b);
-            if (e->nloops > 0) e->nloops--;
-
-            emit_label(e, exit_b);
+            emit_while(e, body->kids[0], body->kids[1], lbl, n->line, n->col);
         } else {
-            uint32_t exit_b = fresh_blk(e);
-            if (e->nloops < 64) {
-                e->loops[e->nloops].label = lbl;
-                e->loops[e->nloops].is_loop = false;
-                e->loops[e->nloops].break_blk = exit_b;
-                e->loops[e->nloops].cont_blk = 0;
-                e->loops[e->nloops].defer_base = e->ndefers;
-                e->nloops++;
+            if (e->nloops >= 64) {
+                fprintf(e->err, "pirboot:%u:%u: error: label nesting depth exceeded (max 64)\n", n->line, n->col);
+                e->failed = true;
+                return;
             }
+            uint32_t exit_b = fresh_blk(e);
+            e->loops[e->nloops].label = lbl;
+            e->loops[e->nloops].is_loop = false;
+            e->loops[e->nloops].break_blk = exit_b;
+            e->loops[e->nloops].cont_blk = 0;
+            e->loops[e->nloops].defer_base = e->ndefers;
+            e->nloops++;
             emit_stmt(e, body);
             if (!e->block_terminated) sb_printf(&e->cur_body_buf, "    jmp L%u\n", exit_b);
-            if (e->nloops > 0) e->nloops--;
+            e->nloops--;
             emit_label(e, exit_b);
         }
         break;
@@ -2699,7 +2778,9 @@ static void emit_stmt(PirEmit *e, Node *n) {
         }
         LoopTarget lt = e->loops[found];
         emit_defers_down_to(e, lt.defer_base);
-        sb_printf(&e->cur_body_buf, "    jmp L%u\n", lt.break_blk);
+        if (!e->block_terminated) {
+            sb_printf(&e->cur_body_buf, "    jmp L%u\n", lt.break_blk);
+        }
         e->block_terminated = true;
         break;
     }
@@ -2727,23 +2808,28 @@ static void emit_stmt(PirEmit *e, Node *n) {
         }
         LoopTarget lt = e->loops[found];
         emit_defers_down_to(e, lt.defer_base);
-        sb_printf(&e->cur_body_buf, "    jmp L%u\n", lt.cont_blk);
+        if (!e->block_terminated) {
+            sb_printf(&e->cur_body_buf, "    jmp L%u\n", lt.cont_blk);
+        }
         e->block_terminated = true;
         break;
     }
 
     case NODE_TRY: {
+        if (e->ncatches >= 32) {
+            fprintf(e->err, "pirboot:%u:%u: error: try/catch nesting depth exceeded (max 32)\n", n->line, n->col);
+            e->failed = true;
+            return;
+        }
         uint32_t catch_b = fresh_blk(e);
         uint32_t end_b = fresh_blk(e);
         const char *exn_name = (n->nkids > 1 && n->kids[1] && n->kids[1]->kind != NODE_NONE && n->kids[1]->tag)
                                ? n->kids[1]->tag : NULL;
 
         uint32_t try_defer_base = e->ndefers;
-        if (e->ncatches < 32) {
-            e->catches[e->ncatches].catch_blk = catch_b;
-            e->catches[e->ncatches].defer_base = try_defer_base;
-            e->ncatches++;
-        }
+        e->catches[e->ncatches].catch_blk = catch_b;
+        e->catches[e->ncatches].defer_base = try_defer_base;
+        e->ncatches++;
         if (n->nkids > 0 && n->kids[0]) {
             emit_stmt(e, n->kids[0]);
         }
@@ -2753,7 +2839,7 @@ static void emit_stmt(PirEmit *e, Node *n) {
         e->ndefers = try_defer_base;
         bool try_term = e->block_terminated;
         if (!try_term) sb_printf(&e->cur_body_buf, "    jmp L%u\n", end_b);
-        if (e->ncatches > 0) e->ncatches--;
+        e->ncatches--;
 
         const char *exn_reg = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "L%u (%s: ptr):\n", catch_b, exn_reg);
@@ -2849,9 +2935,17 @@ static void emit_stmt(PirEmit *e, Node *n) {
         Node *def = (n->nkids > 2) ? n->kids[2] : NULL;
         uint32_t narms = (arms && arms->kind == NODE_LIST) ? arms->nkids : 0;
 
-        /* String case -> chained strcmp if-else; integer/enum -> native PIR switch */
+        /* String case -> chained strcmp/memcmp if-else; integer/enum -> native PIR switch */
         if (scrut.ty->kind == TY_STRING) {
-            ensure_libc_extern(e, "strcmp", ".proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc \"c\", signext");
+            bool is_slice_str = is_str_slice_type(scrut.ty);
+            const char *sp = NULL, *slen = NULL, *slen64 = NULL;
+            if (is_slice_str) {
+                ensure_libc_extern(e, "memcmp", ".proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc \"c\", signext");
+                emit_slice_unpack(e, scrut, &sp, &slen);
+                slen64 = emit_coerce(e, (Val){ slen, e->sema->ty_iptr_s, false, 0 }, e->sema->ty_i64).reg;
+            } else {
+                ensure_libc_extern(e, "strcmp", ".proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc \"c\", signext");
+            }
             uint32_t end_b = fresh_blk(e);
             for (uint32_t i = 0; i < narms; i++) {
                 Node *arm = arms->kids[i];
@@ -2864,12 +2958,32 @@ static void emit_stmt(PirEmit *e, Node *n) {
                         Node *pt = pats->kids[k];
                         if (pt && pt->kind == NODE_CASE_VAL && pt->nkids > 0) {
                             Val pv = emit_expr(e, pt->kids[0]);
-                            const char *c = fresh_reg(e);
-                            const char *eq = fresh_reg(e);
                             uint32_t chk_next = (k + 1 < pats->nkids) ? fresh_blk(e) : next_b;
-                            sb_printf(&e->cur_body_buf, "    %s = call @strcmp(%s, %s)\n", c, scrut.reg, pv.reg);
-                            sb_printf(&e->cur_body_buf, "    %s = cmp_eq.i32 %s, 0\n", eq, c);
-                            sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", eq, body_b, chk_next);
+                            if (is_slice_str) {
+                                const char *pp = NULL, *plen = NULL;
+                                emit_slice_unpack(e, pv, &pp, &plen);
+                                const char *leq = fresh_reg(e);
+                                uint32_t nz_b = fresh_blk(e);
+                                uint32_t cmp_b = fresh_blk(e);
+                                sb_printf(&e->cur_body_buf, "    %s = cmp_eq.iptr %s, %s\n", leq, slen, plen);
+                                sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", leq, nz_b, chk_next);
+                                emit_label(e, nz_b);
+                                const char *is_zero = fresh_reg(e);
+                                sb_printf(&e->cur_body_buf, "    %s = cmp_eq.iptr %s, 0\n", is_zero, slen);
+                                sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", is_zero, body_b, cmp_b);
+                                emit_label(e, cmp_b);
+                                const char *c = fresh_reg(e);
+                                const char *eq = fresh_reg(e);
+                                sb_printf(&e->cur_body_buf, "    %s = call @memcmp(%s, %s, %s)\n", c, sp, pp, slen64);
+                                sb_printf(&e->cur_body_buf, "    %s = cmp_eq.i32 %s, 0\n", eq, c);
+                                sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", eq, body_b, chk_next);
+                            } else {
+                                const char *c = fresh_reg(e);
+                                const char *eq = fresh_reg(e);
+                                sb_printf(&e->cur_body_buf, "    %s = call @strcmp(%s, %s)\n", c, scrut.reg, pv.reg);
+                                sb_printf(&e->cur_body_buf, "    %s = cmp_eq.i32 %s, 0\n", eq, c);
+                                sb_printf(&e->cur_body_buf, "    br %s, L%u, L%u\n", eq, body_b, chk_next);
+                            }
                             if (k + 1 < pats->nkids) emit_label(e, chk_next);
                         }
                     }
@@ -2890,11 +3004,12 @@ static void emit_stmt(PirEmit *e, Node *n) {
         Val sv = emit_coerce(e, scrut, e->sema->ty_i64);
         uint32_t def_b = fresh_blk(e);
         uint32_t end_b = fresh_blk(e);
-        uint32_t arm_blks[128];
-        for (uint32_t i = 0; i < narms && i < 128; i++) arm_blks[i] = fresh_blk(e);
+        uint32_t *arm_blks = (narms > 0) ? (uint32_t *)malloc(sizeof(uint32_t) * narms) : NULL;
+        if (narms > 0 && !arm_blks) abort();
+        for (uint32_t i = 0; i < narms; i++) arm_blks[i] = fresh_blk(e);
 
         sb_printf(&e->cur_body_buf, "    switch.i64 %s, L%u\n", sv.reg, def_b);
-        for (uint32_t i = 0; i < narms && i < 128; i++) {
+        for (uint32_t i = 0; i < narms; i++) {
             Node *arm = arms->kids[i];
             if (!arm || arm->kind != NODE_CASE_ARM) continue;
             Node *pats = arm->kids[0];
@@ -2910,7 +3025,8 @@ static void emit_stmt(PirEmit *e, Node *n) {
                 } else if (pt->kind == NODE_CASE_RANGE && pt->nkids >= 2) {
                     int64_t lo = 0, hi = 0;
                     if (sema_eval_const_int(e->sema, pt->kids[0], &lo) &&
-                        sema_eval_const_int(e->sema, pt->kids[1], &hi)) {
+                        sema_eval_const_int(e->sema, pt->kids[1], &hi) &&
+                        lo <= hi) {
                         sb_printf(&e->cur_body_buf, "        .range_s %" PRId64 ", %" PRId64 ", L%u\n",
                                   lo, hi, arm_blks[i]);
                     }
@@ -2919,13 +3035,14 @@ static void emit_stmt(PirEmit *e, Node *n) {
         }
         sb_printf(&e->cur_body_buf, "    .endswitch\n");
 
-        for (uint32_t i = 0; i < narms && i < 128; i++) {
+        for (uint32_t i = 0; i < narms; i++) {
             Node *arm = arms->kids[i];
             if (!arm || arm->kind != NODE_CASE_ARM) continue;
             emit_label(e, arm_blks[i]);
             emit_stmt(e, arm->kids[1]);
             if (!e->block_terminated) sb_printf(&e->cur_body_buf, "    jmp L%u\n", end_b);
         }
+        free(arm_blks);
 
         emit_label(e, def_b);
         if (def && def->kind != NODE_NOP && def->kind != NODE_NONE) {
@@ -2951,7 +3068,9 @@ static void emit_stmt(PirEmit *e, Node *n) {
                 emit_store_to_addr(e, fp, e->cur_ret_ty->fields[i].ty, ev);
             }
             emit_defers_down_to(e, 0);
-            sb_printf(&e->cur_body_buf, "    ret\n");
+            if (!e->block_terminated) {
+                sb_printf(&e->cur_body_buf, "    ret\n");
+            }
             e->block_terminated = true;
             break;
         }
@@ -2971,29 +3090,32 @@ static void emit_stmt(PirEmit *e, Node *n) {
             }
         }
         emit_defers_down_to(e, 0);
-        if (e->cur_ret_is_agg) {
-            if (has_val && e->cur_ret_ty->size > 0) {
-                sb_printf(&e->cur_body_buf, "    memcpy %s, %s, %" PRIu64 ", align %" PRIu64 "\n",
-                          e->cur_ret_buf_reg, rv.reg, e->cur_ret_ty->size,
-                          e->cur_ret_ty->align ? e->cur_ret_ty->align : 1);
-            }
-            sb_printf(&e->cur_body_buf, "    ret\n");
-        } else if (e->cur_ret_ty && e->cur_ret_ty->kind != TY_VOID) {
-            if (has_val) {
-                sb_printf(&e->cur_body_buf, "    ret %s\n", rv.reg);
-            } else {
-                const char *pt = pir_scalar_type(e, e->cur_ret_ty);
-                if (e->cur_ret_ty->kind == TY_PTR || e->cur_ret_ty->kind == TY_STRING) {
-                    sb_printf(&e->cur_body_buf, "    ret null\n");
-                } else if (e->cur_ret_ty->kind == TY_FLOAT) {
-                    sb_printf(&e->cur_body_buf, "    ret 0.0\n");
-                } else {
-                    (void)pt;
-                    sb_printf(&e->cur_body_buf, "    ret 0\n");
+        if (!e->block_terminated) {
+            if (e->cur_ret_is_agg) {
+                if (has_val && e->cur_ret_ty->size > 0) {
+                    sb_printf(&e->cur_body_buf, "    memcpy %s, %s, %" PRIu64 ", align %" PRIu64 "\n",
+                              e->cur_ret_buf_reg, rv.reg, e->cur_ret_ty->size,
+                              e->cur_ret_ty->align ? e->cur_ret_ty->align : 1);
                 }
+                sb_printf(&e->cur_body_buf, "    ret\n");
+            } else if (e->cur_ret_ty && e->cur_ret_ty->kind != TY_VOID) {
+                if (has_val) {
+                    sb_printf(&e->cur_body_buf, "    ret %s\n", rv.reg);
+                } else {
+                    const char *pt = pir_scalar_type(e, e->cur_ret_ty);
+                    if (e->cur_ret_ty->kind == TY_PTR || e->cur_ret_ty->kind == TY_STRING ||
+                        e->cur_ret_ty->kind == TY_FUNC) {
+                        sb_printf(&e->cur_body_buf, "    ret null\n");
+                    } else if (e->cur_ret_ty->kind == TY_FLOAT) {
+                        sb_printf(&e->cur_body_buf, "    ret 0.0\n");
+                    } else {
+                        (void)pt;
+                        sb_printf(&e->cur_body_buf, "    ret 0\n");
+                    }
+                }
+            } else {
+                sb_printf(&e->cur_body_buf, "    ret\n");
             }
-        } else {
-            sb_printf(&e->cur_body_buf, "    ret\n");
         }
         e->block_terminated = true;
         break;
@@ -3021,9 +3143,9 @@ static void emit_type_decls(PirEmit *e, Node *decls) {
             const char *kind_kw = (st->kind == TY_UNION) ? "union" : (st->is_packed ? "packed" : "struct");
             sb_printf(&line, ".type @%s, %s\n", st->name, kind_kw);
             for (uint32_t k = 0; k < st->nfields; k++) {
-                char fs[128];
-                format_pir_type(e, st->fields[k].ty, fs, sizeof(fs));
-                sb_printf(&line, "    .field %s\n", fs);
+                sb_printf(&line, "    .field ");
+                format_pir_type_sb(e, st->fields[k].ty, &line);
+                sb_printf(&line, "\n");
             }
             sb_printf(&line, ".endtype\n");
             sb_printf(&e->types_buf, "%s", line.data);
@@ -3056,8 +3178,10 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
                 ge->pir_name = intern_s(&e->spec->intern, gname);
             }
             sema_compute_layout(e->sema, ge->ty);
-            char ts[128];
-            format_pir_type(e, ge->ty, ts, sizeof(ts));
+            StrBuf ts_buf;
+            sb_init(&ts_buf);
+            format_pir_type_sb(e, ge->ty, &ts_buf);
+            const char *ts = ts_buf.data;
             uint64_t al = ge->ty->align ? ge->ty->align : 1;
             const char *seg_dir = ge->is_const ? ".rodata" : ".data";
             Node *init = (d->nkids > 2 && d->kids[2] && d->kids[2]->kind != NODE_NONE) ? d->kids[2] : NULL;
@@ -3091,9 +3215,10 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
                             sb_printf(&item_buf, "%s", fbuf);
                         } else if (ge->ty->elem->kind == TY_STRING && en &&
                                    (en->kind == NODE_LIT_STR || en->kind == NODE_STR)) {
-                            const char *st = (en->kind == NODE_STR) ? en->tag :
-                                             (en->nkids > 0 && en->kids[0] ? en->kids[0]->tag : "");
-                            const char *ss = intern_str_lit(e, st);
+                            const char *st = "";
+                            size_t slen = 0;
+                            str_node_text_len(en, &st, &slen);
+                            const char *ss = intern_str_lit_n(e, st, slen);
                             sb_printf(&item_buf, "@%s", ss);
                         } else if (ge->ty->elem->kind == TY_PTR || ge->ty->elem->kind == TY_STRING ||
                                    ge->ty->elem->kind == TY_FUNC) {
@@ -3113,14 +3238,23 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
                     sb_printf(&e->data_buf, "%s", item_buf.data);
                     sb_free(&item_buf);
                 }
+            } else if (ge->ty->kind == TY_STRING && is_str_slice_type(ge->ty) && init &&
+                       (init->kind == NODE_LIT_STR || init->kind == NODE_STR)) {
+                const char *st = "";
+                size_t slen = 0;
+                str_node_text_len(init, &st, &slen);
+                const char *ss = intern_str_lit_n(e, st, slen);
+                sb_printf(&e->data_buf, "%s %s@%s, %s, align %" PRIu64 "\n    .ptr @%s\n    .iptr %" PRIu64 "\n.enddata\n",
+                          seg_dir, link_kw, ge->pir_name, ts, al, ss, (uint64_t)slen);
             } else if (is_agg_type(ge->ty)) {
                 sb_printf(&e->data_buf, "%s %s@%s, %s, align %" PRIu64 "\n    .zero\n.enddata\n",
                           seg_dir, link_kw, ge->pir_name, ts, al);
             } else if (ge->ty->kind == TY_STRING && init &&
                        (init->kind == NODE_LIT_STR || init->kind == NODE_STR)) {
-                const char *st = (init->kind == NODE_STR) ? init->tag :
-                                 (init->nkids > 0 && init->kids[0] ? init->kids[0]->tag : "");
-                const char *ss = intern_str_lit(e, st);
+                const char *st = "";
+                size_t slen = 0;
+                str_node_text_len(init, &st, &slen);
+                const char *ss = intern_str_lit_n(e, st, slen);
                 sb_printf(&e->data_buf, "%s %s@%s, ptr, align %" PRIu64 "\n    .ptr @%s\n.enddata\n",
                           seg_dir, link_kw, ge->pir_name, al, ss);
             } else if (ge->ty->kind == TY_PTR || ge->ty->kind == TY_STRING || ge->ty->kind == TY_FUNC) {
@@ -3150,53 +3284,18 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
                 sb_printf(&e->data_buf, "%s %s@%s, %s, align %" PRIu64 "\n    .%s %" PRId64 "\n.enddata\n",
                           seg_dir, link_kw, ge->pir_name, ts, al, ts, init_v);
             }
+            sb_free(&ts_buf);
         } else if (d->kind == NODE_EXTERN && d->nkids >= 4 && d->kids[0]) {
-            const char *fname = mangle_node_name(e, d->kids[0]);
+            const char *fname = boot_mangle_name(e->spec, d->kids[0]);
             SymEntry *fe = sema_lookup_global(e->sema, fname);
             if (!fe || !fe->ty || fe->ty->kind != TY_FUNC) continue;
             if (has_extern_sym(e, fe->pir_name)) continue;
             mark_extern_sym(e, fe->pir_name);
 
             Type *ft = fe->ty;
-            bool agg_ret = is_agg_type(ft->ret);
-            bool is_c_abi = (ft->cc != CC_INTERNAL);
-            sb_printf(&e->externs_buf, ".proc extern @%s (", fe->pir_name);
-            uint32_t pidx = 0;
-            if (agg_ret) {
-                if (is_c_abi) {
-                    char rts[128];
-                    format_pir_type(e, ft->ret, rts, sizeof(rts));
-                    sb_printf(&e->externs_buf, "%%__ret: retbuf(%s)", rts);
-                } else {
-                    sb_printf(&e->externs_buf, "%%__ret: ptr");
-                }
-                pidx++;
-            }
-            for (uint32_t k = 0; k < ft->nparams; k++) {
-                if (pidx++ > 0) sb_printf(&e->externs_buf, ", ");
-                if (ft->params[k].by_ref) {
-                    sb_printf(&e->externs_buf, "%%p%u: ptr", k);
-                } else if (is_agg_type(ft->params[k].ty)) {
-                    if (is_c_abi) {
-                        char pts[128];
-                        format_pir_type(e, ft->params[k].ty, pts, sizeof(pts));
-                        sb_printf(&e->externs_buf, "%%p%u: byval(%s)", k, pts);
-                    } else {
-                        sb_printf(&e->externs_buf, "%%p%u: ptr", k);
-                    }
-                } else {
-                    sb_printf(&e->externs_buf, "%%p%u: %s%s", k, pir_scalar_type(e, ft->params[k].ty),
-                              is_c_abi ? cabi_param_ext_attr(ft->params[k].ty) : "");
-                }
-            }
-            if (ft->is_varargs) {
-                if (pidx > 0) sb_printf(&e->externs_buf, ", ");
-                sb_printf(&e->externs_buf, "...");
-            }
-            sb_printf(&e->externs_buf, ") : %s, cc \"%s\"%s\n",
-                      agg_ret ? "void" : pir_scalar_type(e, ft->ret),
-                      is_c_abi ? "c" : "internal",
-                      (!agg_ret && is_c_abi) ? cabi_ret_ext_attr(ft->ret) : "");
+            sb_printf(&e->externs_buf, ".proc extern @%s ", fe->pir_name);
+            emit_pir_params_and_ret(e, &e->externs_buf, ft, ft->cc != CC_INTERNAL, "%p", false, false);
+            sb_printf(&e->externs_buf, "\n");
         } else if (d->kind == NODE_ASM && d->nkids >= 1 && d->kids[0] && d->kids[0]->tag) {
             const char *txt = d->kids[0]->tag;
             sb_printf(&e->asms_buf, ".asm \"");
@@ -3215,7 +3314,7 @@ static void emit_globals_and_externs(PirEmit *e, Node *decls) {
 }
 
 static void emit_func(PirEmit *e, Node *fn) {
-    const char *fname = mangle_node_name(e, fn->kids[0]);
+    const char *fname = boot_mangle_name(e->spec, fn->kids[0]);
     SymEntry *fe = sema_lookup_global(e->sema, fname);
     if (!fe || !fe->ty || fe->ty->kind != TY_FUNC) return;
     Type *ft = fe->ty;
@@ -3245,64 +3344,9 @@ static void emit_func(PirEmit *e, Node *fn) {
 
     bool is_c_abi = (ft->cc == CC_C);
     bool synth_main_args = (e->uses_cli_args && strcmp(fe->pir_name, "main") == 0 && ft->nparams == 0);
-    sb_printf(&e->funcs_buf, ".proc %s@%s (", is_export ? "export " : "", fe->pir_name);
-    uint32_t pidx = 0;
-    if (synth_main_args) {
-        sb_printf(&e->funcs_buf, "%%__argc: i32%s, %%__argv: ptr",
-                  is_c_abi ? " signext" : "");
-        pidx = 2;
-    }
-    if (e->cur_ret_is_agg) {
-        if (is_c_abi) {
-            char rts[128];
-            format_pir_type(e, ft->ret, rts, sizeof(rts));
-            sb_printf(&e->funcs_buf, "%%__ret: retbuf(%s)", rts);
-        } else {
-            sb_printf(&e->funcs_buf, "%%__ret: ptr");
-        }
-        pidx++;
-    }
-    for (uint32_t k = 0; k < ft->nparams; k++) {
-        if (pidx++ > 0) sb_printf(&e->funcs_buf, ", ");
-        char pname[64];
-        snprintf(pname, sizeof(pname), "%%arg_%u", k);
-        const char *ipname = intern_s(&e->spec->intern, pname);
-        Type *pty = ft->params[k].ty;
-
-        if (ft->params[k].by_ref) {
-            sb_printf(&e->funcs_buf, "%s: ptr", ipname);
-            SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
-            pe->is_byref = true;
-            pe->pir_name = ipname;
-        } else if (is_agg_type(pty)) {
-            if (is_c_abi) {
-                char pts[128];
-                format_pir_type(e, pty, pts, sizeof(pts));
-                sb_printf(&e->funcs_buf, "%s: byval(%s)", ipname, pts);
-            } else {
-                sb_printf(&e->funcs_buf, "%s: ptr", ipname);
-            }
-            SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
-            pe->pir_name = ipname;
-        } else {
-            sb_printf(&e->funcs_buf, "%s: %s%s", ipname, pir_scalar_type(e, pty),
-                      is_c_abi ? cabi_param_ext_attr(pty) : "");
-            /* Spill scalar param into entry-block alloca so it is assignable (e.g. Pascal params) */
-            sema_compute_layout(e->sema, pty);
-            const char *slot = fresh_reg(e);
-            const char *pt = pir_scalar_type(e, pty);
-            sb_printf(&e->cur_alloca_buf, "    %s = alloca %s, align %" PRIu64 "\n",
-                      slot, pt, pty->align ? pty->align : 1);
-            sb_printf(&e->cur_body_buf, "    store.%s %s, %s, align %" PRIu64 "\n",
-                      pt, ipname, slot, pty->align ? pty->align : 1);
-            SymEntry *pe = sema_define(e->sema, ft->params[k].name, SYM_PARAM, pty);
-            pe->pir_name = slot;
-        }
-    }
-    sb_printf(&e->funcs_buf, ") : %s, cc \"%s\"%s\nentry:\n",
-              e->cur_ret_is_agg ? "void" : pir_scalar_type(e, ft->ret),
-              is_c_abi ? "c" : "internal",
-              (!e->cur_ret_is_agg && is_c_abi) ? cabi_ret_ext_attr(ft->ret) : "");
+    sb_printf(&e->funcs_buf, ".proc %s@%s ", is_export ? "export " : "", fe->pir_name);
+    emit_pir_params_and_ret(e, &e->funcs_buf, ft, is_c_abi, "%arg_", synth_main_args, true);
+    sb_printf(&e->funcs_buf, "\nentry:\n");
 
     if (synth_main_args) {
         const char *acp = fresh_reg(e);
@@ -3310,14 +3354,14 @@ static void emit_func(PirEmit *e, Node *fn) {
         sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argc\n", acp);
         sb_printf(&e->cur_body_buf, "    store.i32 %%__argc, %s, align 4\n", acp);
         sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", avp);
-        sb_printf(&e->cur_body_buf, "    store.ptr %%__argv, %s, align 8\n", avp);
+        sb_printf(&e->cur_body_buf, "    store.ptr %%__argv, %s, align %u\n", avp, e->sema->ptr_bytes);
     } else if (e->uses_cli_args && strcmp(fe->pir_name, "main") == 0 && ft->nparams >= 2) {
         const char *acp = fresh_reg(e);
         const char *avp = fresh_reg(e);
         sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argc\n", acp);
         sb_printf(&e->cur_body_buf, "    store.i32 %%arg_0, %s, align 4\n", acp);
         sb_printf(&e->cur_body_buf, "    %s = addr @__boot_argv\n", avp);
-        sb_printf(&e->cur_body_buf, "    store.ptr %%arg_1, %s, align 8\n", avp);
+        sb_printf(&e->cur_body_buf, "    store.ptr %%arg_1, %s, align %u\n", avp, e->sema->ptr_bytes);
     }
 
     if (fn->nkids > 3 && fn->kids[3]) {
@@ -3326,14 +3370,16 @@ static void emit_func(PirEmit *e, Node *fn) {
 
     if (!e->block_terminated) {
         emit_defers_down_to(e, 0);
-        if (e->cur_ret_is_agg || !ft->ret || ft->ret->kind == TY_VOID) {
-            sb_printf(&e->cur_body_buf, "    ret\n");
-        } else if (ft->ret->kind == TY_PTR || ft->ret->kind == TY_STRING) {
-            sb_printf(&e->cur_body_buf, "    ret null\n");
-        } else if (ft->ret->kind == TY_FLOAT) {
-            sb_printf(&e->cur_body_buf, "    ret 0.0\n");
-        } else {
-            sb_printf(&e->cur_body_buf, "    ret 0\n");
+        if (!e->block_terminated) {
+            if (e->cur_ret_is_agg || !ft->ret || ft->ret->kind == TY_VOID) {
+                sb_printf(&e->cur_body_buf, "    ret\n");
+            } else if (ft->ret->kind == TY_PTR || ft->ret->kind == TY_STRING || ft->ret->kind == TY_FUNC) {
+                sb_printf(&e->cur_body_buf, "    ret null\n");
+            } else if (ft->ret->kind == TY_FLOAT) {
+                sb_printf(&e->cur_body_buf, "    ret 0.0\n");
+            } else {
+                sb_printf(&e->cur_body_buf, "    ret 0\n");
+            }
         }
     }
 
@@ -3393,7 +3439,8 @@ bool boot_emit_pir(PmlSpec *spec, SemaCtx *sema, Node *mod,
 
     if (e.uses_cli_args) {
         sb_printf(&e.data_buf, ".data @__boot_argc, i32, align 4\n    .i32 0\n.enddata\n");
-        sb_printf(&e.data_buf, ".data @__boot_argv, ptr, align 8\n    .ptr null\n.enddata\n");
+        sb_printf(&e.data_buf, ".data @__boot_argv, ptr, align %u\n    .ptr null\n.enddata\n",
+                  e.sema->ptr_bytes);
     }
 
     Node *decls = mod->kids[0];

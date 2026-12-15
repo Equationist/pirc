@@ -237,18 +237,30 @@ uint16_t pir_float_to_f16_bits(float f)
 	{
 		if (exp < -10) return (uint16_t)sign;
 		mant |= 0x800000u;
-		uint32_t shift = (uint32_t)(14 - exp);
-		uint32_t half  = (mant >> shift) + ((mant >> (shift - 1)) & 1u);
+		uint32_t shift      = (uint32_t)(14 - exp);
+		uint32_t half       = mant >> shift;
+		uint32_t round_bit  = (mant >> (shift - 1)) & 1u;
+		uint32_t sticky     = (mant & ((1u << (shift - 1)) - 1u)) != 0;
+		if (round_bit && (sticky || (half & 1u))) half++;
 		return (uint16_t)(sign | half);
 	}
 	if (exp >= 31)
 	{
 		return (uint16_t)(sign | 0x7c00u);
 	}
-	uint32_t round_bit = (mant >> 12) & 1u;
-	uint32_t res = sign | ((uint32_t)exp << 10) | (mant >> 13);
-	res += round_bit;
-	return (uint16_t)res;
+	uint32_t half      = mant >> 13;
+	uint32_t rem       = mant & 0x1fffu;
+	if (rem > 0x1000u || (rem == 0x1000u && (half & 1u)))
+	{
+		half++;
+		if (half >= 0x400u)
+		{
+			half = 0;
+			exp++;
+			if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+		}
+	}
+	return (uint16_t)(sign | ((uint32_t)exp << 10) | half);
 }
 
 uint16_t pir_float_to_bf16_bits(float f)

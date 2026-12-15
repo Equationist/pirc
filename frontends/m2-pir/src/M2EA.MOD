@@ -1025,7 +1025,7 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
                 IF (li < LONG(lo)) OR (li > LONG(hi)) THEN err(60); i := 0
                 ELSE i := SHORT(li) END;
                 li := Pow2(i);
-                IF fctno = Excl THEN li := -1D - li END;
+                IF fctno = Excl THEN li := 65535D - li END;
                 r2 := NewReg();
                 IF fctno = Incl THEN
                   EStr("    "); EReg(r2); EStr(" = or.i16 "); EReg(r); EStr(", "); ELong(li); ELn;

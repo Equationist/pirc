@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "analysis/cfg.h"
+#include "analysis/dom.h"
 #include "ir/verify.h"
 #include "lower/lower.h"
 
@@ -627,7 +629,7 @@ bool pir_operand_eq_exact(PirOperand a, PirOperand b) {
                    a.u.imm_int.is_negative == b.u.imm_int.is_negative;
         case PIR_OPER_IMM_FLOAT:
             return pir_type_eq(a.type, b.type) &&
-                   a.u.imm_float.bits == b.u.imm_float.bits;
+                   pir_imm_float_bits(&a) == pir_imm_float_bits(&b);
         case PIR_OPER_SYM:
             return a.u.sym.is_func == b.u.sym.is_func &&
                    a.u.sym.offset == b.u.sym.offset &&
@@ -708,7 +710,42 @@ bool pir_eval_int_cmp_u64(PirOpcode op, uint64_t a, uint64_t b, uint32_t bits, u
     return false;
 }
 
-static bool ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v) {
+bool pir_cmp_const_range_bound(PirOpcode op, uint64_t cv, uint32_t bits,
+                               uint64_t *bound_out, bool *is_lo_out, bool *is_signed_out) {
+    if (bits == 0u || bits > 64u) return false;
+    uint64_t mask = pir_mask_bits(bits);
+    cv &= mask;
+    int64_t smin = (bits >= 64u) ? INT64_MIN : -(INT64_C(1) << (bits - 1u));
+    int64_t smax = (bits >= 64u) ? INT64_MAX : ((INT64_C(1) << (bits - 1u)) - 1);
+    int64_t scv  = pir_sext_bits(cv, bits);
+
+    if (op == PIR_OP_CMP_GE_S) {
+        *bound_out = cv; *is_lo_out = true; *is_signed_out = true;
+    } else if (op == PIR_OP_CMP_GT_S) {
+        if (scv >= smax) return false;
+        *bound_out = (cv + 1u) & mask; *is_lo_out = true; *is_signed_out = true;
+    } else if (op == PIR_OP_CMP_LE_S) {
+        *bound_out = cv; *is_lo_out = false; *is_signed_out = true;
+    } else if (op == PIR_OP_CMP_LT_S) {
+        if (scv <= smin) return false;
+        *bound_out = (cv - 1u) & mask; *is_lo_out = false; *is_signed_out = true;
+    } else if (op == PIR_OP_CMP_GE_U) {
+        *bound_out = cv; *is_lo_out = true; *is_signed_out = false;
+    } else if (op == PIR_OP_CMP_GT_U) {
+        if (cv >= mask) return false;
+        *bound_out = (cv + 1u) & mask; *is_lo_out = true; *is_signed_out = false;
+    } else if (op == PIR_OP_CMP_LE_U) {
+        *bound_out = cv; *is_lo_out = false; *is_signed_out = false;
+    } else if (op == PIR_OP_CMP_LT_U) {
+        if (cv == 0u) return false;
+        *bound_out = (cv - 1u) & mask; *is_lo_out = false; *is_signed_out = false;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool pir_ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v) {
     for (uint32_t i = 0u; i < n; ++i) {
         if (ops[i].kind == PIR_OPER_VAL && ops[i].u.val == v) return true;
     }
@@ -716,11 +753,11 @@ static bool ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v) {
 }
 
 bool pir_inst_uses_val(const PirInst *ins, PirValueId v) {
-    if (ops_contain_val(ins->operands, ins->operand_count, v)) return true;
+    if (pir_ops_contain_val(ins->operands, ins->operand_count, v)) return true;
     uint32_t nt = pir_inst_target_count(ins);
     for (uint32_t ti = 0u; ti < nt; ++ti) {
         const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
-        if (ops_contain_val(bt->args, bt->arg_count, v)) return true;
+        if (pir_ops_contain_val(bt->args, bt->arg_count, v)) return true;
     }
     return false;
 }
@@ -739,6 +776,7 @@ uint32_t *pir_fn_build_use_counts(const PirFunction *fn) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
             bump_use_ops(uc, nvals, ins->operands, ins->operand_count);
             uint32_t nt = pir_inst_target_count(ins);
             for (uint32_t ti = 0u; ti < nt; ++ti) {
@@ -748,6 +786,94 @@ uint32_t *pir_fn_build_use_counts(const PirFunction *fn) {
         }
     }
     return uc;
+}
+
+void pir_fn_sanitize_dbg_refs(PirFunction *fn) {
+    if (!fn || fn->blocks.len == 0u || fn->values.len == 0u) return;
+    bool has_dbg_val_ref = false;
+    for (uint32_t b = 0u; b < fn->blocks.len && !has_dbg_val_ref; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if ((ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) &&
+                ins->operand_count >= 1u && ins->operands[0].kind == PIR_OPER_VAL) {
+                has_dbg_val_ref = true;
+                break;
+            }
+        }
+    }
+    if (!has_dbg_val_ref) return;
+
+    PirCfg cfg;
+    PirDom dom;
+    pir_cfg_build(&cfg, fn);
+    pir_dom_build(&dom, &cfg);
+
+    uint32_t nvals = fn->values.len;
+    bool       *val_def = (bool *)calloc(nvals, sizeof(bool));
+    PirBlockId *def_blk = (PirBlockId *)malloc(nvals * sizeof(PirBlockId));
+    uint32_t   *def_pos = (uint32_t *)calloc(nvals, sizeof(uint32_t));
+    if (!val_def || !def_blk || !def_pos) abort();
+    for (uint32_t v = 0u; v < nvals; ++v) def_blk[v] = PIR_INVALID_ID;
+
+    for (uint32_t k = 0u; k < fn->param_count; ++k) {
+        PirValueId pv = fn->params[k].val_id;
+        if (pv < nvals) {
+            val_def[pv] = true;
+            def_blk[pv] = PIR_INVALID_ID;
+        }
+    }
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t k = 0u; k < blk->params.len; ++k) {
+            PirValueId pv = blk->params.data[k];
+            if (pv < nvals) {
+                val_def[pv] = true;
+                def_blk[pv] = b;
+                def_pos[pv] = 0u;
+            }
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            uint32_t rc = pir_inst_result_count(ins);
+            for (uint32_t r = 0u; r < rc; ++r) {
+                PirValueId rv = pir_inst_result(ins, r);
+                if (rv < nvals) {
+                    val_def[rv] = true;
+                    def_blk[rv] = b;
+                    def_pos[rv] = j + 1u;
+                }
+            }
+        }
+    }
+
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if ((ins->op != PIR_OP_DBG_DECLARE && ins->op != PIR_OP_DBG_VALUE) ||
+                ins->operand_count < 1u || ins->operands[0].kind != PIR_OPER_VAL) {
+                continue;
+            }
+            PirValueId v = ins->operands[0].u.val;
+            bool ok = (v < nvals && val_def[v]);
+            if (ok && def_blk[v] != PIR_INVALID_ID) {
+                if (def_blk[v] == b)      ok = (def_pos[v] <= j);
+                else if (cfg.reachable[b]) ok = cfg.reachable[def_blk[v]] &&
+                                                pir_dom_dominates(&dom, def_blk[v], b);
+            }
+            if (!ok) {
+                PirType ty = (v < nvals) ? fn->values.data[v].type : ins->operands[0].type;
+                pir_dbg_value_set_undef(ins, ty);
+            }
+        }
+    }
+
+    free(def_pos);
+    free(def_blk);
+    free(val_def);
+    pir_dom_destroy(&dom);
+    pir_cfg_destroy(&cfg);
 }
 
 static bool is_ptr_to_ptr_bitcast(const PirInst *ins) {
@@ -781,7 +907,7 @@ static PirInstId *build_alloca_roots_ex(const PirFunction *fn, bool *has_any_out
     }
     if (has_any) {
         bool changed = true;
-        while (changed) {
+        for (uint32_t round = 0u; changed && round < 32u; ++round) {
             changed = false;
             for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
                 const PirBlock *blk = &fn->blocks.data[b];
@@ -1044,17 +1170,20 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
                        ((fn->attrs & PIR_FATTR_NAKED) != 0u) ||
                        (fn->section != NULL) ||
                        (fn->name != NULL && strcmp(fn->name, "main") == 0);
-        if (!is_root && fn->name != NULL && fn->name[0] != '\0') {
-            for (uint32_t ai = 0u; ai < mod->module_asms.len && !is_root; ++ai) {
-                if (mod->module_asms.data[ai] && strstr(mod->module_asms.data[ai], fn->name) != NULL) {
-                    is_root = true;
+        if (!is_root && fn->name != NULL) {
+            const char *asm_name = pir_sym_is_raw(fn->name) ? (fn->name + 1) : fn->name;
+            if (asm_name[0] != '\0') {
+                for (uint32_t ai = 0u; ai < mod->module_asms.len && !is_root; ++ai) {
+                    if (mod->module_asms.data[ai] && strstr(mod->module_asms.data[ai], asm_name) != NULL) {
+                        is_root = true;
+                    }
                 }
-            }
-            for (uint32_t nfi = 0u; nfi < nfuncs && !is_root; ++nfi) {
-                const PirFunction *nf = &mod->funcs.data[nfi];
-                if (nf->is_defined && nf->naked_asm != NULL &&
-                    strstr(nf->naked_asm, fn->name) != NULL) {
-                    is_root = true;
+                for (uint32_t nfi = 0u; nfi < nfuncs && !is_root; ++nfi) {
+                    const PirFunction *nf = &mod->funcs.data[nfi];
+                    if (nf->is_defined && nf->naked_asm != NULL &&
+                        strstr(nf->naked_asm, asm_name) != NULL) {
+                        is_root = true;
+                    }
                 }
             }
         }
@@ -1107,6 +1236,7 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod) {
             fn->is_defined     = false;
             fn->linkage        = PIR_LINK_EXTERN;
             fn->is_weak_extern = false;
+            fn->dbg_id         = PIR_INVALID_ID;
         }
     }
 
@@ -1321,64 +1451,49 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
         if (!run_gvn(mod, target, diag, true, o3))                    return false;
         if (!run_simplify_cfg(mod, target, diag, true))               return false;
-        if (o3) {
-            /* Two rounds of small constant-trip full loop unrolling (inner then outer). */
-            for (int uround = 0; uround < 2; ++uround) {
-                bool any_unroll = false;
-                for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-                    if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                        if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target, 16u, 260u)) {
-                            any_unroll = true;
-                        }
-                    }
-                }
-                if (!any_unroll) break;
-                if (!verify_after_pass(mod, target, diag))             return false;
-                if (!run_simplify_cfg(mod, target, diag, true))        return false;
-                if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
-                if (!run_gvn(mod, target, diag, true, true))           return false;
-                if (!run_target(mod, target, diag, pir_opt_dse))       return false;
-                if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
-                if (uround == 0) {
-                    if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
-                        if (!run_target(mod, target, diag, pir_opt_licm))      return false;
-                        bool any_pvec = false;
-                        for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
-                            if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                                if (pir_opt_loop_vec_ex(mod, &mod->funcs.data[fi], target, true)) {
-                                    any_pvec = true;
-                                }
-                            }
-                        }
-                        if (any_pvec) {
-                            if (!verify_after_pass(mod, target, diag))         return false;
-                            if (!run_gvn(mod, target, diag, true, true))       return false;
-                            if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
-                        }
-                    }
-                    if (!run_simple(mod, target, diag, pir_opt_loop_rotate)) return false;
-                    if (!run_simplify_cfg(mod, target, diag, true))          return false;
-                    if (!run_gvn(mod, target, diag, true, true))             return false;
-                    if (!run_simplify_cfg(mod, target, diag, true))          return false;
-                }
-            }
-        } else {
-            /* Conservative 1-round small constant-trip unrolling at -O2 (<=8 trips, <=96 insts). */
+        /* Small constant-trip full loop unrolling: 2 rounds at -O3 (<=16 trips, <=260 insts),
+         * conservative 1 round at -O2 (<=8 trips, <=96 insts). */
+        int max_urounds     = o3 ? 2 : 1;
+        uint32_t max_utrips = o3 ? 16u : 8u;
+        uint32_t max_uinsts = o3 ? 260u : 96u;
+        for (int uround = 0; uround < max_urounds; ++uround) {
             bool any_unroll = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                 if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                    if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target, 8u, 96u)) {
+                    if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target,
+                                               max_utrips, max_uinsts)) {
                         any_unroll = true;
                     }
                 }
             }
-            if (any_unroll) {
-                if (!verify_after_pass(mod, target, diag))             return false;
-                if (!run_simplify_cfg(mod, target, diag, true))        return false;
-                if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
-                if (!run_gvn(mod, target, diag, true, false))          return false;
-                if (!run_target(mod, target, diag, pir_opt_dse))       return false;
-                if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
+            if (!any_unroll) break;
+            if (!verify_after_pass(mod, target, diag))             return false;
+            if (!run_simplify_cfg(mod, target, diag, true))        return false;
+            if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+            if (!run_gvn(mod, target, diag, true, o3))             return false;
+            if (!run_target(mod, target, diag, pir_opt_dse))       return false;
+            if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
+            if (o3 && uround == 0) {
+                if (target && target->ptr_bytes == 8u && target->caps.max_simd_bits >= 128u) {
+                    if (!run_target(mod, target, diag, pir_opt_licm))      return false;
+                    bool any_pvec = false;
+                    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+                        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+                            if (pir_opt_loop_vec_ex(mod, &mod->funcs.data[fi], target, true)) {
+                                any_pvec = true;
+                            }
+                        }
+                    }
+                    if (any_pvec) {
+                        if (!verify_after_pass(mod, target, diag))         return false;
+                        if (!run_gvn(mod, target, diag, true, true))       return false;
+                        if (!run_simple(mod, target, diag, pir_opt_dce))   return false;
+                    }
+                }
+                if (!run_simple(mod, target, diag, pir_opt_loop_rotate)) return false;
+                if (!run_simplify_cfg(mod, target, diag, true))          return false;
+                if (!run_gvn(mod, target, diag, true, true))             return false;
+                if (!run_simplify_cfg(mod, target, diag, true))          return false;
             }
         }
         if (!run_target(mod, target, diag, pir_opt_licm))             return false;
@@ -1386,7 +1501,10 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             bool any_slp = false;
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                 if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
-                    if (pir_opt_slp_vec(mod, &mod->funcs.data[fi], target)) any_slp = true;
+                    if (pir_opt_slp_vec(mod, &mod->funcs.data[fi], target)) {
+                        pir_fn_sanitize_dbg_refs(&mod->funcs.data[fi]);
+                        any_slp = true;
+                    }
                 }
             }
             if (any_slp) {

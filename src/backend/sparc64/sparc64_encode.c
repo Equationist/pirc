@@ -1564,9 +1564,9 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             switch ((unsigned)blk->insts.data[j].op) {
-                case MI_T2_ATOMIC_RMW:
-                case MI_T2_ATOMIC_CAS: total_words += 44u; break;
-                case MI_T2_FCVT_F2I:   total_words += 56u; break;
+                case MI_T2_ATOMIC_RMW: total_words += 44u; break;
+                case MI_T2_ATOMIC_CAS: total_words += 48u; break;
+                case MI_T2_FCVT_F2I:   total_words += 64u; break;
                 case MI_T2_FCVT_I2F:   total_words += 20u; break;
                 case MI_T2_LD:
                 case MI_T2_ST:
@@ -1588,6 +1588,19 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
     uint64_t fn_start = cur_pos(ctx);
+    uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
+    uint32_t ro_sec_snap = UINT32_MAX;
+    uint64_t ro_len_snap = 0u;
+    uint32_t ro_reloc_snap = 0u;
+    for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
+        if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
+            ro_sec_snap   = si;
+            ro_len_snap   = ctx->obj->secs[si].len;
+            ro_reloc_snap = ctx->obj->secs[si].reloc_len;
+            break;
+        }
+    }
+
     uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
                                            fn_start, 0u, sparc64_bind(fn->linkage), PIR_SYM_FUNC);
     uint32_t jt_base_sym = fn_sym;
@@ -1602,49 +1615,78 @@ static bool sparc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, 
     if (!blk_off) abort();
 
     bool ok = true;
-    for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
-        if (b > 0u && blk_skip && blk_skip[b]) continue;
-        blk_off[b] = cur_pos(ctx);
-        uint32_t next_live = UINT32_MAX;
-        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-            if (!blk_skip || !blk_skip[nb]) {
-                next_live = nb;
-                break;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            ctx->obj->secs[ctx->cur_sec].len       = fn_start;
+            ctx->obj->secs[ctx->cur_sec].reloc_len = cur_sec_reloc_snap;
+            if (ro_sec_snap != UINT32_MAX) {
+                ctx->obj->secs[ro_sec_snap].len       = ro_len_snap;
+                ctx->obj->secs[ro_sec_snap].reloc_len = ro_reloc_snap;
+            } else {
+                for (uint32_t si = 0u; si < ctx->obj->sec_len; ++si) {
+                    if (ctx->obj->secs[si].kind == PIR_SEC_RODATA) {
+                        ctx->obj->secs[si].len       = 0u;
+                        ctx->obj->secs[si].reloc_len = 0u;
+                        break;
+                    }
+                }
             }
+            ctx->pool_len          = 0u;
+            ctx->need_branch_relax = true;
         }
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (j + 1u == blk->insts.len && ins->op == MI_T2_B
-                && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
-            }
-            ok = encode_inst(ctx, mf, ins);
-        }
-    }
+        ctx->fix_len = 0u;
+        ok = true;
 
-    /* Resolve intra-function branches and .rodata jump-table entries */
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const Sp64Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
-        if (fx->kind == SP64_FIX_BA22) {
-            int64_t dw = ((int64_t)dst - (int64_t)fx->pos) / 4;
-            if (dw < -2097152 || dw > 2097151) {
-                ok = false;
-                break;
+        for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
+            if (b > 0u && blk_skip && blk_skip[b]) continue;
+            blk_off[b] = cur_pos(ctx);
+            uint32_t next_live = UINT32_MAX;
+            for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
+                if (!blk_skip || !blk_skip[nb]) {
+                    next_live = nb;
+                    break;
+                }
             }
-            patch_disp22(ctx, fx->pos, dst);
-        } else if (fx->kind == SP64_FIX_BP19) {
-            int64_t dw = ((int64_t)dst - (int64_t)fx->pos) / 4;
-            if (dw < -262144 || dw > 262143) {
-                ok = false;
-                break;
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (j + 1u == blk->insts.len && ins->op == MI_T2_B
+                    && redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                    continue;
+                }
+                ok = encode_inst(ctx, mf, ins);
             }
-            patch_disp19(ctx, fx->pos, dst);
-        } else if (fx->kind == SP64_FIX_JT_ABS64) {
-            int64_t add = (int64_t)(dst - fn_start);
-            pir_obj_add_reloc(ctx->obj, fx->sec_idx, fx->pos, jt_base_sym, PIR_REL_ABS64, add);
         }
+
+        /* Resolve intra-function branches and .rodata jump-table entries */
+        bool need_retry = false;
+        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+            const Sp64Fixup *fx = &ctx->fixups[fi];
+            uint64_t dst = blk_off[fx->target_b];
+            if (fx->kind == SP64_FIX_BA22) {
+                int64_t dw = ((int64_t)dst - (int64_t)fx->pos) / 4;
+                if (dw < -2097152 || dw > 2097151) {
+                    ok = false;
+                    break;
+                }
+                patch_disp22(ctx, fx->pos, dst);
+            } else if (fx->kind == SP64_FIX_BP19) {
+                int64_t dw = ((int64_t)dst - (int64_t)fx->pos) / 4;
+                if (dw < -262144 || dw > 262143) {
+                    if (!ctx->need_branch_relax && attempt == 0) {
+                        need_retry = true;
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                patch_disp19(ctx, fx->pos, dst);
+            } else if (fx->kind == SP64_FIX_JT_ABS64) {
+                int64_t add = (int64_t)(dst - fn_start);
+                pir_obj_add_reloc(ctx->obj, fx->sec_idx, fx->pos, jt_base_sym, PIR_REL_ABS64, add);
+            }
+        }
+        if (!need_retry) break;
     }
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);

@@ -489,28 +489,28 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 }
                 fprintf(out, "\tmove %s, $t7\n", d);
             } else {
-                /* Sub-word (1B/2B) little-endian RMW via 32-bit ll.w/sc.w (sc.w returns 1 on success!). */
+                /* Sub-word (1B/2B) little-endian RMW via 32-bit ll.w/sc.w (sc.w returns 1 on success!).
+                 * `d` is early-clobber pinned ($a0), disjoint from `p` ($a1), `v` ($a2), and scratches. */
                 uint32_t seq = ctx->local_lbl_seq++;
                 const char *t_al = gp_name(RV32_SCRATCH_GP0);
                 const char *t_sh = gp_name(RV32_SCRATCH_GP1);
                 const char *t_mk = gp_name(RV32_SCRATCH_GP2);
                 uint32_t raw_mask = (ins->width == 1u) ? 0xFFu : 0xFFFFu;
-                fprintf(out, "\taddi.d $sp, $sp, -16\n\tst.d $a5, $sp, 0\n");
                 fprintf(out, "\tli.d $t7, -4\n\tand %s, %s, $t7\n", t_al, p);
                 fprintf(out, "\tandi %s, %s, 3\n\tslli.d %s, %s, 3\n", t_sh, p, t_sh, t_sh);
                 fprintf(out, "\tli.d %s, %u\n\tsll.w %s, %s, %s\n", t_mk, raw_mask, t_mk, t_mk, t_sh);
                 fprintf(out, "\tdbar 0\n");
                 fprintf(out, "%srmw_%u:\n", lp, seq);
                 fprintf(out, "\tll.w $t7, %s, 0\n", t_al);
-                fprintf(out, "\tsrl.w $a5, $t7, %s\n", t_sh);
-                fprintf(out, "\tli.d $t8, %u\n\tand $a5, $a5, $t8\n", raw_mask);
+                fprintf(out, "\tsrl.w %s, $t7, %s\n", d, t_sh);
+                fprintf(out, "\tli.d $t8, %u\n\tand %s, %s, $t8\n", raw_mask, d, d);
                 switch (rop) {
                     case PIR_RMW_XCHG: fprintf(out, "\tmove $t8, %s\n", v); break;
-                    case PIR_RMW_ADD:  fprintf(out, "\tadd.w $t8, $a5, %s\n", v); break;
-                    case PIR_RMW_SUB:  fprintf(out, "\tsub.w $t8, $a5, %s\n", v); break;
-                    case PIR_RMW_AND:  fprintf(out, "\tand $t8, $a5, %s\n", v); break;
-                    case PIR_RMW_OR:   fprintf(out, "\tor $t8, $a5, %s\n", v); break;
-                    case PIR_RMW_XOR:  fprintf(out, "\txor $t8, $a5, %s\n", v); break;
+                    case PIR_RMW_ADD:  fprintf(out, "\tadd.w $t8, %s, %s\n", d, v); break;
+                    case PIR_RMW_SUB:  fprintf(out, "\tsub.w $t8, %s, %s\n", d, v); break;
+                    case PIR_RMW_AND:  fprintf(out, "\tand $t8, %s, %s\n", d, v); break;
+                    case PIR_RMW_OR:   fprintf(out, "\tor $t8, %s, %s\n", d, v); break;
+                    case PIR_RMW_XOR:  fprintf(out, "\txor $t8, %s, %s\n", d, v); break;
                     case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
                     case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
                 }
@@ -523,8 +523,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tandn $t7, $t7, %s\n\tor $t8, $t7, $t8\n", t_mk);
                 fprintf(out, "\tsc.w $t8, %s, 0\n", t_al);
                 fprintf(out, "\tbeqz $t8, %srmw_%u\n", lp, seq);
-                fprintf(out, "\tdbar 0\n\tmove %s, $a5\n", d);
-                fprintf(out, "\tld.d $a5, $sp, 0\n\taddi.d $sp, $sp, 16\n");
+                fprintf(out, "\tdbar 0\n");
             }
             return;
         }

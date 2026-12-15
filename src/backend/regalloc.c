@@ -2764,6 +2764,19 @@ static bool minst_clobbers_scratches(const MInst *mi, PirArch arch,
     }
 }
 
+static bool spill_cache_regs_overlap(PirArch arch, MPReg a, MPReg b) {
+    if (a == b) return true;
+    if (a >= 32u && b >= 32u) {
+        if (arch == PIR_ARCH_SPARC32 || arch == PIR_ARCH_SPARC64 || arch == PIR_ARCH_MIPS32) {
+            return (a & ~1u) == (b & ~1u);
+        }
+        if (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32) {
+            return (a & 15u) == (b & 15u);
+        }
+    }
+    return false;
+}
+
 static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                            const LiveInterval *v_ivs,
                            const uint8_t *remat_ok, const MInst *remat_inst,
@@ -2942,6 +2955,72 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
 
             if (t2_try_lower_2scratch(mf, desc, remat_ok, remat_inst, &ins, &out, &t2_tmp_slot)) {
                 continue;
+            }
+
+            /* Direct spill-reload / remat folding for MI_COPY dst_preg, spilled_vreg:
+             * Reload (or rematerialize) directly into dst_preg instead of staging through
+             * a scratch register and copying. Eliminates a copy on every architecture and
+             * prevents FP scratch clobbering of ABI arg registers (e.g. SPARC64 %f26 = arg 13). */
+            if (ins.op == MI_COPY && ins.op_count == 2u &&
+                ins.ops[0].kind == MOP_PREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
+                ins.ops[1].kind == MOP_VREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
+                MVReg v = ins.ops[1].u.vreg;
+                const MVRegInfo *vi = &mf->vregs.data[v];
+                if (vi->assigned_preg == MREG_NONE) {
+                    MPReg dst = ins.ops[0].u.preg;
+                    bool dst_is_fp = (dst >= 32u);
+                    bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
+                    if (dst_is_fp == v_is_fp) {
+                        bool dst_ok = v_is_fp
+                            ? (dst < 64u && (desc->valid_preg_mask & (UINT64_C(1) << dst)) != 0u)
+                            : is_preg_in_pool(desc->gp_pool, desc->gp_pool_len, dst);
+                        uint8_t load_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(mf, vi);
+                        bool width_ok = remat_ok[v]
+                            ? (v_is_fp ? (ins.width == remat_inst[v].width)
+                                       : (ins.width >= remat_inst[v].width))
+                            : (v_is_fp ? (ins.width == load_w)
+                                       : (ins.width >= load_w));
+                        if (dst_ok && width_ok) {
+                            if (remat_ok[v]) {
+                                MInst rm = remat_inst[v];
+                                rm.loc_idx = ins.loc_idx;
+                                rm.ops[0]  = mop_preg_def(dst);
+                                PIR_VEC_PUSH(&out, rm);
+                            } else {
+                                PIR_VEC_PUSH(&out, minst_make_2(MI_LOAD_SLOT, load_w, ins.loc_idx,
+                                    mop_preg_def(dst), mop_slot((uint32_t)vi->spill_slot)));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            /* Direct spill-store folding for MI_COPY spilled_vreg, src_preg:
+             * Store directly from src_preg into the spill slot without clobbering a scratch
+             * register (critical on SPARC64 callee entry when >= 14 FP params occupy %f26..%f30). */
+            if (ins.op == MI_COPY && ins.op_count == 2u &&
+                ins.ops[0].kind == MOP_VREG && ins.ops[0].is_def && !ins.ops[0].is_use &&
+                ins.ops[1].kind == MOP_PREG && ins.ops[1].is_use && !ins.ops[1].is_def) {
+                MVReg v = ins.ops[0].u.vreg;
+                const MVRegInfo *vi = &mf->vregs.data[v];
+                if (vi->assigned_preg == MREG_NONE && !remat_ok[v] && vi->spill_slot >= 0) {
+                    MPReg src = ins.ops[1].u.preg;
+                    bool src_is_fp = (src >= 32u);
+                    bool v_is_fp   = (vi->rclass == MREG_CLASS_FP);
+                    if (src_is_fp == v_is_fp) {
+                        bool src_ok = v_is_fp
+                            ? (src < 64u && (desc->valid_preg_mask & (UINT64_C(1) << src)) != 0u)
+                            : is_preg_in_pool(desc->gp_pool, desc->gp_pool_len, src);
+                        uint8_t store_w = v_is_fp ? vi->byte_size : vreg_spill_bytes(mf, vi);
+                        bool width_ok = v_is_fp ? (ins.width == store_w) : (ins.width >= store_w);
+                        if (src_ok && width_ok) {
+                            PIR_VEC_PUSH(&out, minst_make_2(MI_STORE_SLOT, store_w, ins.loc_idx,
+                                mop_preg_use(src), mop_slot((uint32_t)vi->spill_slot)));
+                            continue;
+                        }
+                    }
+                }
             }
 
             /* Collect unique spilled vregs in this instruction; duplicate vregs share one scratch. */
@@ -3145,7 +3224,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                                 *mi = minst_make_2(MI_COPY, mi->width, mi->loc_idx,
                                     mop_preg_def(dst), mop_preg_use(src));
                                 for (uint32_t u = 0u; u < 2u; ++u) {
-                                    if (sc[u].valid && sc[u].reg == dst) sc[u].valid = false;
+                                    if (sc[u].valid && spill_cache_regs_overlap(fw_arch, sc[u].reg, dst)) {
+                                        sc[u].valid = false;
+                                    }
                                 }
                                 hit = true;
                                 break;
@@ -3158,7 +3239,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                                               ((dst < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
                     for (uint32_t u = 0u; u < 2u; ++u) {
                         if (sc[u].valid &&
-                            (sc[u].reg == dst ||
+                            (spill_cache_regs_overlap(fw_arch, sc[u].reg, dst) ||
                              (!safe_ld &&
                               (sc[u].reg == GP_SCRATCH[0] || sc[u].reg == GP_SCRATCH[1] ||
                                sc[u].reg == GP_SCRATCH[2])))) {
@@ -3221,7 +3302,9 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     if (mi->ops[k].kind == MOP_PREG && mi->ops[k].is_def) {
                         MPReg dp = mi->ops[k].u.preg;
                         for (uint32_t u = 0u; u < 2u; ++u) {
-                            if (sc[u].valid && sc[u].reg == dp) sc[u].valid = false;
+                            if (sc[u].valid && spill_cache_regs_overlap(fw_arch, sc[u].reg, dp)) {
+                                sc[u].valid = false;
+                            }
                         }
                     }
                 }

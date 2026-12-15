@@ -610,6 +610,7 @@ static void i8051_promote_allocas(I8051ISelCtx *c) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) continue;
             if (ins->op == PIR_OP_PTR_ADD && ins->operands[0].kind == PIR_OPER_VAL &&
                 ins->operands[1].kind == PIR_OPER_IMM_INT && val_cand[ins->results[0]] >= 0) {
                 continue;
@@ -781,6 +782,7 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
             uint32_t nr = pir_inst_result_count(inst);
             for (uint32_t r = 0u; r < nr; ++r) {
                 PirValueId rv = pir_inst_result(inst, r);
@@ -1055,6 +1057,7 @@ static void i8051_analyze_fusion(I8051ISelCtx *c) {
             PirInstId iid = blk->insts.data[j];
             if (c->inst_fused[iid]) continue;
             const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
             const I8051SynthInfo *si = &c->inst_synth[iid];
             if (si->kind == I8051_SYNTH_PROMO_LOAD) {
                 /* no value operands */

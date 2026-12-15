@@ -472,7 +472,7 @@ static bool encode_inst(Rv64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_RV32_FMV_RR: {
-            if (ins->width == 16u) {
+            if (ins->width >= 16u) {
                 uint32_t vd = rv64_vnum(ins->ops[0].u.preg), vs = rv64_vnum(ins->ops[1].u.preg);
                 if (vd != vs) emit32(ctx, rv_vmv1r(vd, vs));
             } else {

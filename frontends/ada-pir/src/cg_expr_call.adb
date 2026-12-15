@@ -796,15 +796,15 @@ package body Cg_Expr_Call is
          declare
             RTI : constant Type_Info := Get_Type_Info (Ctx, SI.Ret_Type);
          begin
-            if not Is_C_ABI and then SI.Ret_Uncon_Arr then
+            if SI.Ret_Uncon_Arr then
                declare
-                  Tmp : constant String := Next_Reg (Ctx.E, "retdesc");
+                  Tmp : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_C_ABI, "cretdesc", "retdesc"));
                begin
                   Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ", align 8");
                   MS.Ret_Buf := To_Unbounded_String (Tmp);
                   Add_Call_Arg (MS, Tmp);
                end;
-            elsif not Is_C_ABI or else RTI.Kind = TK_Record then
+            elsif not Is_C_ABI or else RTI.Kind = TK_Record or else RTI.Kind = TK_Constrained_Array then
                declare
                   Tmp : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_C_ABI, "cretbuf", "retbuf"));
                begin
@@ -862,14 +862,7 @@ package body Cg_Expr_Call is
       end Emit_Subp_Call_Inst;
    begin
       if not SI.Is_Function or else SI.Ret_Composite then
-         if Is_C_ABI and then SI.Is_Function and then SI.Ret_Composite
-           and then Get_Type_Info (Ctx, SI.Ret_Type).Kind /= TK_Record
-         then
-            Emit_Subp_Call_Inst ("ptr");
-            MS.Ret_Buf := RV;
-         else
-            Emit_Subp_Call_Inst ("");
-         end if;
+         Emit_Subp_Call_Inst ("");
 
          -- Unified post-call checks & copy-backs
          Emit_Call_Copy_Backs (Ctx, MS);

@@ -48,6 +48,12 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
+        if (pir_abi_is_forced_memory(mod, pd->abi_type)) {
+            out->kind    = PIR_ABI_INDIRECT;
+            out->gp_used = 1u;
+            if (st->gp_used < 8u) st->gp_used++;
+            return true;
+        }
         uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
         uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
         if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 4u, avail_gp, avail_fp, out)) {
@@ -165,6 +171,11 @@ bool pir_abi_rv32_retbuf(const PirModule *mod, const PirTargetSpec *target,
     if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
+        return true;
+    }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
         return true;
     }
     /* Return registers on ILP32D: up to 2 GP (a0, a1) and/or 2 FP (fa0, fa1). */

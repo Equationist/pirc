@@ -3,6 +3,7 @@
 ; printf/putchar/exit) and native PIR memory intrinsics (memcpy/memset).
 
 .sig @__irt_cleanup_sig (ptr) : void, cc "c"
+.sig @__irt_dyn_hook_sig (ptr, i64, i32 signext) : void, cc "c"
 
 .rodata @__irt_fmt_i32, align 1
     .bytes "%d"
@@ -33,15 +34,15 @@
 
 .proc extern @free (%p: ptr) : void, cc "c"
 
-.proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc "c"
+.proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc "c", signext
 
-.proc extern @printf (%fmt: ptr, ...) : i32, cc "c"
+.proc extern @printf (%fmt: ptr, ...) : i32, cc "c", signext
 
-.proc extern @putchar (%c: i32) : i32, cc "c"
+.proc extern @putchar (%c: i32 signext) : i32, cc "c", signext
 
-.proc extern @exit (%code: i32) : void, cc "c", noreturn
+.proc extern @exit (%code: i32 signext) : void, cc "c", noreturn
 
-.proc export @_SetArgs (%argc: i32, %argv: ptr) : void, cc "c"
+.proc export @_SetArgs (%argc: i32 signext, %argv: ptr) : void, cc "c"
 entry:
     ret
 .endproc
@@ -51,7 +52,7 @@ entry:
     ret
 .endproc
 
-.proc export @_Halt (%code: i32) : void, cc "c", noreturn
+.proc export @_Halt (%code: i32 signext) : void, cc "c", noreturn
 entry:
     call @exit(%code)
     unreachable
@@ -69,41 +70,41 @@ entry:
     ret
 .endproc
 
-.proc export @_SysWriteNewline (%fd: i32) : void, cc "c"
+.proc export @_SysWriteNewline (%fd: i32 signext) : void, cc "c"
 entry:
     %r = call @putchar(10)
     ret
 .endproc
 
-.proc export @_SysWriteInt (%fd: i32, %n: i32) : void, cc "c"
+.proc export @_SysWriteInt (%fd: i32 signext, %n: i32 signext) : void, cc "c"
 entry:
     %f = addr @__irt_fmt_i32
     %r = call @printf(%f, %n)
     ret
 .endproc
 
-.proc export @_SysWriteInt64 (%fd: i32, %n: i64) : void, cc "c"
+.proc export @_SysWriteInt64 (%fd: i32 signext, %n: i64) : void, cc "c"
 entry:
     %f = addr @__irt_fmt_i64
     %r = call @printf(%f, %n)
     ret
 .endproc
 
-.proc export @_SysWriteUInt64 (%fd: i32, %n: i64) : void, cc "c"
+.proc export @_SysWriteUInt64 (%fd: i32 signext, %n: i64) : void, cc "c"
 entry:
     %f = addr @__irt_fmt_u64
     %r = call @printf(%f, %n)
     ret
 .endproc
 
-.proc export @_SysWriteDouble (%fd: i32, %v: f64) : void, cc "c"
+.proc export @_SysWriteDouble (%fd: i32 signext, %v: f64) : void, cc "c"
 entry:
     %f = addr @__irt_fmt_f64
     %r = call @printf(%f, %v)
     ret
 .endproc
 
-.proc export @_SysWriteSingle (%fd: i32, %v: f32) : void, cc "c"
+.proc export @_SysWriteSingle (%fd: i32 signext, %v: f32) : void, cc "c"
 entry:
     %d = fpext.f64 %v
     %f = addr @__irt_fmt_f64
@@ -111,7 +112,7 @@ entry:
     ret
 .endproc
 
-.proc export @_SysWriteBool (%fd: i32, %b: i8) : void, cc "c"
+.proc export @_SysWriteBool (%fd: i32 signext, %b: i8 zeroext) : void, cc "c"
 entry:
     %c = cmp_ne.i8 %b, 0
     br %c, t, f
@@ -125,7 +126,7 @@ f:
     ret
 .endproc
 
-.proc export @_SysWriteStr (%fd: i32, %s: ptr) : void, cc "c"
+.proc export @_SysWriteStr (%fd: i32 signext, %s: ptr) : void, cc "c"
 entry:
     %is_nil = cmp_eq.ptr %s, 0
     br %is_nil, done, ok
@@ -234,7 +235,7 @@ nul:
     ret %data
 .endproc
 
-.proc export @_StringEquals (%a: ptr, %b: ptr) : i32, cc "c"
+.proc export @_StringEquals (%a: ptr, %b: ptr) : i32, cc "c", signext
 entry:
     %same = cmp_eq.ptr %a, %b
     br %same, yes, len_chk
@@ -275,6 +276,9 @@ entry:
 ok:
     %rp = ptr_add.i64 %p, -12
     %rc = load.i32 %rp, align 4
+    %imm = cmp_lt_s.i32 %rc, 0
+    br %imm, done, inc
+inc:
     %nrc = add.i32 %rc, 1
     store.i32 %nrc, %rp, align 4
     jmp done
@@ -289,11 +293,26 @@ entry:
 ok:
     %rp = ptr_add.i64 %p, -12
     %rc = load.i32 %rp, align 4
+    %imm = cmp_lt_s.i32 %rc, 0
+    br %imm, done, dec
+dec:
     %nrc = sub.i32 %rc, 1
     store.i32 %nrc, %rp, align 4
     %z = cmp_eq.i32 %nrc, 0
     br %z, fr, done
 fr:
+    %hp = ptr_add.i64 %p, -24
+    %hk = load.ptr %hp, align 8
+    %lp = ptr_add.i64 %p, -8
+    %len = load.i64 %lp, align 8
+    %has_hk = cmp_ne.ptr %hk, 0
+    %has_len = cmp_gt_s.i64 %len, 0
+    %run_hk = and.i8 %has_hk, %has_len
+    br %run_hk, call_hk, do_free
+call_hk:
+    call_indirect @__irt_dyn_hook_sig, %hk(%p, %len, 0)
+    jmp do_free
+do_free:
     %base = ptr_add.i64 %p, -32
     call @free(%base)
     jmp done
@@ -301,14 +320,23 @@ done:
     ret
 .endproc
 
-.proc export @_DynArraySetLengthM (%old: ptr, %n: i64, %es: i32, %hk: ptr) : ptr, cc "c"
+.proc export @_DynArraySetLengthM (%old: ptr, %n: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"
 entry:
     %le0 = cmp_le_s.i64 %n, 0
-    br %le0, ret_nil, alloc
+    br %le0, ret_nil, chk_hk
 ret_nil:
     call @_DynArrayRelease(%old)
     ret 0
-alloc:
+chk_hk:
+    %hk_nil = cmp_eq.ptr %hk, 0
+    %old_nn = cmp_ne.ptr %old, 0
+    %inherit = and.i8 %hk_nil, %old_nn
+    br %inherit, load_hk, alloc(%hk)
+load_hk:
+    %ohp = ptr_add.i64 %old, -24
+    %ohk = load.ptr %ohp, align 8
+    jmp alloc(%ohk)
+alloc (%eff_hk: ptr):
     %es64 = sext.i64 %es
     %data_bytes = mul.i64 %n, %es64
     %tot = add.i64 %data_bytes, 32
@@ -316,7 +344,7 @@ alloc:
     memset %raw, 0, %tot, align 1
     %data = ptr_add.i64 %raw, 32 [inbounds]
     %hp = ptr_add.i64 %raw, 8 [inbounds]
-    store.ptr %hk, %hp, align 8
+    store.ptr %eff_hk, %hp, align 8
     %rp = ptr_add.i64 %raw, 20 [inbounds]
     store.i32 1, %rp, align 4
     %lp = ptr_add.i64 %raw, 24 [inbounds]
@@ -329,10 +357,135 @@ alloc:
 do_cp:
     %cb = mul.i64 %cp_n, %es64
     memcpy %data, %old, %cb, align 1
+    %has_hk = cmp_ne.ptr %eff_hk, 0
+    br %has_hk, retain_el, done
+retain_el:
+    call_indirect @__irt_dyn_hook_sig, %eff_hk(%data, %cp_n, 1)
     jmp done
 done:
     call @_DynArrayRelease(%old)
     ret %data
+.endproc
+
+.proc export @_DynElemsString (%data: ptr, %count: i64, %retain: i32 signext) : void, cc "c"
+entry:
+    jmp loop(0)
+loop (%i: i64):
+    %lt = cmp_lt_s.i64 %i, %count
+    br %lt, body(%i), done
+body (%j: i64):
+    %off = mul.i64 %j, 8
+    %ep = ptr_add.i64 %data, %off [inbounds]
+    %el = load.ptr %ep, align 8
+    %is_ret = cmp_ne.i32 %retain, 0
+    br %is_ret, do_ret(%j, %el), do_rel(%j, %el)
+do_ret (%jr: i64, %elr: ptr):
+    call @_StringAddRef(%elr)
+    %nj1 = add.i64 %jr, 1
+    jmp loop(%nj1)
+do_rel (%jd: i64, %eld: ptr):
+    call @_StringRelease(%eld)
+    %nj2 = add.i64 %jd, 1
+    jmp loop(%nj2)
+done:
+    ret
+.endproc
+
+.proc export @_DynElemsClass (%data: ptr, %count: i64, %retain: i32 signext) : void, cc "c"
+entry:
+    jmp loop(0)
+loop (%i: i64):
+    %lt = cmp_lt_s.i64 %i, %count
+    br %lt, body(%i), done
+body (%j: i64):
+    %off = mul.i64 %j, 8
+    %ep = ptr_add.i64 %data, %off [inbounds]
+    %el = load.ptr %ep, align 8
+    %is_ret = cmp_ne.i32 %retain, 0
+    br %is_ret, do_ret(%j, %el), do_rel(%j, %el)
+do_ret (%jr: i64, %elr: ptr):
+    call @_ClassAddRef(%elr)
+    %nj1 = add.i64 %jr, 1
+    jmp loop(%nj1)
+do_rel (%jd: i64, %eld: ptr):
+    call @_ClassRelease(%eld)
+    %nj2 = add.i64 %jd, 1
+    jmp loop(%nj2)
+done:
+    ret
+.endproc
+
+.proc export @_DynElemsDynArray (%data: ptr, %count: i64, %retain: i32 signext) : void, cc "c"
+entry:
+    jmp loop(0)
+loop (%i: i64):
+    %lt = cmp_lt_s.i64 %i, %count
+    br %lt, body(%i), done
+body (%j: i64):
+    %off = mul.i64 %j, 8
+    %ep = ptr_add.i64 %data, %off [inbounds]
+    %el = load.ptr %ep, align 8
+    %is_ret = cmp_ne.i32 %retain, 0
+    br %is_ret, do_ret(%j, %el), do_rel(%j, %el)
+do_ret (%jr: i64, %elr: ptr):
+    call @_DynArrayAddRef(%elr)
+    %nj1 = add.i64 %jr, 1
+    jmp loop(%nj1)
+do_rel (%jd: i64, %eld: ptr):
+    call @_DynArrayRelease(%eld)
+    %nj2 = add.i64 %jd, 1
+    jmp loop(%nj2)
+done:
+    ret
+.endproc
+
+.proc export @_DynElemsIntf (%data: ptr, %count: i64, %retain: i32 signext) : void, cc "c"
+entry:
+    jmp loop(0)
+loop (%i: i64):
+    %lt = cmp_lt_s.i64 %i, %count
+    br %lt, body(%i), done
+body (%j: i64):
+    %off = mul.i64 %j, 16
+    %ep = ptr_add.i64 %data, %off [inbounds]
+    %el = load.ptr %ep, align 8
+    %is_ret = cmp_ne.i32 %retain, 0
+    br %is_ret, do_ret(%j, %el), do_rel(%j, %el)
+do_ret (%jr: i64, %elr: ptr):
+    call @_ClassAddRef(%elr)
+    %nj1 = add.i64 %jr, 1
+    jmp loop(%nj1)
+do_rel (%jd: i64, %eld: ptr):
+    call @_ClassRelease(%eld)
+    %nj2 = add.i64 %jd, 1
+    jmp loop(%nj2)
+done:
+    ret
+.endproc
+
+.proc export @_DynElemsRefEnv (%data: ptr, %count: i64, %retain: i32 signext) : void, cc "c"
+entry:
+    jmp loop(0)
+loop (%i: i64):
+    %lt = cmp_lt_s.i64 %i, %count
+    br %lt, body(%i), done
+body (%j: i64):
+    %off = mul.i64 %j, 16
+    %ep0 = ptr_add.i64 %data, %off [inbounds]
+    %ep = ptr_add.i64 %ep0, 8 [inbounds]
+    %el = load.ptr %ep, align 8
+    %is_ret = cmp_ne.i32 %retain, 0
+    br %is_ret, do_ret(%j, %el), do_rel(%j, %el)
+do_ret (%jr: i64, %elr: ptr):
+    call @_ClassAddRef(%elr)
+    %nj1 = add.i64 %jr, 1
+    jmp loop(%nj1)
+do_rel (%jd: i64, %eld: ptr):
+    call @_ClassRelease(%eld)
+    %nj2 = add.i64 %jd, 1
+    jmp loop(%nj2)
+done:
+    ret
 .endproc
 
 .proc export @_ClassAlloc (%sz: i64, %cleanup: ptr) : ptr, cc "c"
@@ -427,7 +580,7 @@ entry:
     ret %cn
 .endproc
 
-.proc export @_IsInstance (%obj: ptr, %target: ptr) : i32, cc "c"
+.proc export @_IsInstance (%obj: ptr, %target: ptr) : i32, cc "c", signext
 entry:
     %n1 = cmp_eq.ptr %obj, 0
     br %n1, no, start
@@ -489,7 +642,7 @@ ret_nil:
     ret 0
 .endproc
 
-.proc export @_ImplementsInterface (%obj: ptr, %intf_ti: ptr) : i32, cc "c"
+.proc export @_ImplementsInterface (%obj: ptr, %intf_ti: ptr) : i32, cc "c", signext
 entry:
     %it = call @_GetItab(%obj, %intf_ti)
     %ok = cmp_ne.ptr %it, 0

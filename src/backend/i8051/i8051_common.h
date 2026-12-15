@@ -185,7 +185,7 @@ static inline uint32_t i8051_est_inst_bytes(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SAR:         return 48u;
         case MI_AVR_ATOMIC_LD:
         case MI_AVR_ATOMIC_ST:   return 28u;
-        case MI_AVR_ATOMIC_RMW:  return 68u;
+        case MI_AVR_ATOMIC_RMW:  return 72u;
         case MI_AVR_ATOMIC_CAS:  return 80u;
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;

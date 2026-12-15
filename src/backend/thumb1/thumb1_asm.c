@@ -397,7 +397,8 @@ static void emit_load(T1AsmCtx *ctx, MPReg dst, MPReg base, int64_t disp,
     }
 
     /* Fast SP-relative 1B/2B load into low dst: add dst, sp, #(disp&~3); ldrb/ldrh dst, [dst, #(disp&3)]. */
-    if (base == T2_SP && is_lo(dst) && width < 4u && disp >= 0 && disp <= 1023) {
+    if (base == T2_SP && is_lo(dst) && width < 4u && disp >= 0 && disp <= 1023 &&
+        (width != 2u || (disp & 1) == 0)) {
         int64_t aligned = disp & ~3;
         int64_t rem     = disp & 3;
         if (aligned == 0) {
@@ -526,7 +527,8 @@ static void emit_store(T1AsmCtx *ctx, MPReg src, MPReg base, int64_t disp, uint8
     if (adj_disp == 0 && is_lo(base)) {
         fprintf(out, "\t%s %s, [%s]\n", mn, gp_name(sv), gp_name(base));
         note_bytes(ctx, 2u);
-    } else if (base == T2_SP && width < 4u && adj_disp >= 0 && adj_disp <= 1023) {
+    } else if (base == T2_SP && width < 4u && adj_disp >= 0 && adj_disp <= 1023 &&
+               (width != 2u || (adj_disp & 1) == 0)) {
         int64_t aligned = adj_disp & ~3;
         int64_t rem     = adj_disp & 3;
         if (aligned == 0) fprintf(out, "\tmov %s, sp\n", gp_name(ea));

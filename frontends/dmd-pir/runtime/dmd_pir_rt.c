@@ -3,7 +3,9 @@
  *
  * Portable C99 runtime for dmd-pir (DMD v2.114.0 frontend -> PIR v1.0.0 HIR).
  */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -238,6 +240,110 @@ int _d_arraycmp(size_t elemSize, const void *a, size_t alen, const void *b, size
     return 0;
 }
 
+/*
+ * Typed element-wise lexicographic array comparison.
+ * kind:
+ *   0 = raw bytes / u8 (memcmp)
+ *   1 = i8, 2 = u16, 3 = i16, 4 = u32, 5 = i32,
+ *   6 = u64, 7 = i64, 8 = f32, 9 = f64
+ */
+int _d_arraycmp_typed(int kind, size_t elemSize, const void *a, size_t alen, const void *b, size_t blen) {
+    size_t n = alen < blen ? alen : blen;
+    if (n > 0 && a && b) {
+        switch (kind) {
+            case 1: {
+                const int8_t *pa = (const int8_t *)a;
+                const int8_t *pb = (const int8_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 2: {
+                const uint16_t *pa = (const uint16_t *)a;
+                const uint16_t *pb = (const uint16_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 3: {
+                const int16_t *pa = (const int16_t *)a;
+                const int16_t *pb = (const int16_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 4: {
+                const uint32_t *pa = (const uint32_t *)a;
+                const uint32_t *pb = (const uint32_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 5: {
+                const int32_t *pa = (const int32_t *)a;
+                const int32_t *pb = (const int32_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 6: {
+                const uint64_t *pa = (const uint64_t *)a;
+                const uint64_t *pb = (const uint64_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 7: {
+                const int64_t *pa = (const int64_t *)a;
+                const int64_t *pb = (const int64_t *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 8: {
+                const float *pa = (const float *)a;
+                const float *pb = (const float *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            case 9: {
+                const double *pa = (const double *)a;
+                const double *pb = (const double *)b;
+                for (size_t i = 0; i < n; i++) {
+                    if (pa[i] < pb[i]) return -1;
+                    if (pa[i] > pb[i]) return 1;
+                }
+                break;
+            }
+            default: {
+                int c = memcmp(a, b, n * elemSize);
+                if (c != 0) return c < 0 ? -1 : 1;
+                break;
+            }
+        }
+    }
+    if (alen < blen) return -1;
+    if (alen > blen) return 1;
+    return 0;
+}
+
 /* ========================================================================= */
 /* Class Allocation & Dynamic Cast (D Object / TypeInfo_Class Layout)        */
 /* ========================================================================= */
@@ -336,12 +442,28 @@ typedef struct {
     PirAAEntry  *entries;
     size_t       cap;
     size_t       len;
+    size_t       used;     /* live entries + tombstones */
     size_t       key_size;
     size_t       val_size;
     int          key_kind; /* 0 = scalar/bytes, 1 = DSlice (string/array) */
     PirAAHashFn  hash_fn;
     PirAAEqFn    eq_fn;
 } PirAA;
+
+static void aa_free_entry_kv(PirAAEntry *e, int key_kind) {
+    if (e->key) {
+        if (key_kind == 1) {
+            DSlice *ks = (DSlice *)e->key;
+            free(ks->ptr);
+        }
+        free(e->key);
+        e->key = NULL;
+    }
+    if (e->val) {
+        free(e->val);
+        e->val = NULL;
+    }
+}
 
 static uint64_t aa_hash_bytes(const unsigned char *p, size_t n) {
     uint64_t h = 14695981039346656037ULL;
@@ -391,7 +513,7 @@ void *_d_aa_new(size_t keySize, size_t valSize, int keyKind) {
 }
 
 static void aa_grow(PirAA *aa) {
-    size_t new_cap = aa->cap * 2;
+    size_t new_cap = (aa->len * 2 >= aa->cap) ? (aa->cap * 2) : aa->cap;
     PirAAEntry *ne = (PirAAEntry *)calloc(new_cap, sizeof(PirAAEntry));
     if (!ne) _d_oom_error();
     for (size_t i = 0; i < aa->cap; i++) {
@@ -399,11 +521,14 @@ static void aa_grow(PirAA *aa) {
             size_t idx = (size_t)(aa->entries[i].hash & (new_cap - 1));
             while (ne[idx].occupied == 1) idx = (idx + 1) & (new_cap - 1);
             ne[idx] = aa->entries[i];
+        } else if (aa->entries[i].occupied == 2) {
+            aa_free_entry_kv(&aa->entries[i], aa->key_kind);
         }
     }
     free(aa->entries);
     aa->entries = ne;
     aa->cap = new_cap;
+    aa->used = aa->len;
 }
 
 void *_d_aa_get_ex(void **aa_ptr, const void *key, size_t keySize, size_t valSize, int keyKind,
@@ -414,7 +539,7 @@ void *_d_aa_get_ex(void **aa_ptr, const void *key, size_t keySize, size_t valSiz
     PirAA *aa = (PirAA *)(*aa_ptr);
     if (hash_fn && !aa->hash_fn) aa->hash_fn = hash_fn;
     if (eq_fn && !aa->eq_fn) aa->eq_fn = eq_fn;
-    if ((aa->len + 1) * 2 >= aa->cap) {
+    if ((aa->used + 1) * 2 >= aa->cap) {
         aa_grow(aa);
     }
     PirAAHashFn hfn = hash_fn ? hash_fn : aa->hash_fn;
@@ -427,6 +552,11 @@ void *_d_aa_get_ex(void **aa_ptr, const void *key, size_t keySize, size_t valSiz
         if (e->occupied == 0) {
             size_t slot = (first_tomb < aa->cap) ? first_tomb : idx;
             PirAAEntry *dst = &aa->entries[slot];
+            if (dst->occupied == 2) {
+                aa_free_entry_kv(dst, aa->key_kind);
+            } else {
+                aa->used++;
+            }
             dst->hash = h;
             dst->key = malloc(aa->key_size ? aa->key_size : 1);
             dst->val = calloc(1, aa->val_size ? aa->val_size : 1);
@@ -591,21 +721,4 @@ void _d_switch_error(DSlice file, uint32_t line) {
 
 void _d_throw(void *obj) {
     __pir_unwind_resume(obj);
-}
-
-typedef int (*DMainWithArgs)(DSlice args);
-
-int _d_run_main_args(int argc, char **argv, DMainWithArgs fn) {
-    DSlice *arr = (DSlice *)calloc((size_t)(argc > 0 ? argc : 1), sizeof(DSlice));
-    if (!arr) _d_oom_error();
-    for (int i = 0; i < argc; i++) {
-        arr[i].ptr = argv[i];
-        arr[i].length = argv[i] ? strlen(argv[i]) : 0;
-    }
-    DSlice args;
-    args.length = (size_t)(argc > 0 ? argc : 0);
-    args.ptr = arr;
-    int rc = fn(args);
-    free(arr);
-    return rc;
 }

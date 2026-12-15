@@ -130,6 +130,39 @@ sqrt64=14142
 entier=-4 round=-4 abs=35
 short_cmp=ok"
 
+run_single_test "09_regressions" "$ROOT/tests/m2/09_regressions.mod" \
+"m2_1_excl15=ok
+ptr_casts=52,52,4660,4660,4660,4660
+ptr_fp=4660,4660
+f32_to_int=42,-17,123,65
+f64_to_int=-98765,321,200
+int_to_fp=-42,200,-1234,100000,15
+for_lmin=5 for_lmax=7 for_lspan=6 for_ldyn=2 for_small=8
+rng_pop=77
+runcmd=0,7"
+
+# M2-6: Verify unmatched (*$R=*) at depth 0 did not clobber rngchk (trap_if must remain in Idx)
+if grep -q "trap_if" "$TMP_DIR/09_regressions.pir"; then
+    echo "  PASS [09_regressions_rngchk] (unmatched (*\$R=*) kept range checks enabled)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [09_regressions_rngchk]: trap_if missing after unmatched (*\$R=*)"
+    FAIL=$((FAIL + 1))
+fi
+
+# M2-5: Verify -g debug emission passes --verify-hir and emits .loc after label definitions
+"$M2_PIR" -g --target="$TARGET" -I "$STD_SBM" -o "$TMP_DIR/09_dbg.pir" "$ROOT/tests/m2/09_regressions.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/09_dbg.pir" && awk '/^L[0-9]+:/{lbl=1; next} lbl && /\.loc /{ok=1; exit} lbl && !/^$/{lbl=0} END{exit !ok}' "$TMP_DIR/09_dbg.pir"; then
+    echo "  PASS [09_regressions_dbg_loc] (-g --verify-hir + .loc reset at EmitLabelDef)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [09_regressions_dbg_loc]"
+    FAIL=$((FAIL + 1))
+fi
+
+run_single_test "10_many_sigs" "$ROOT/tests/m2/10_many_sigs.mod" \
+"sigs=68"
+
 # Test 08: Separate compilation (DEFINITION + IMPLEMENTATION + opaque Handle + main)
 SEP_DIR="$TMP_DIR/sep08"
 mkdir -p "$SEP_DIR"
@@ -151,9 +184,9 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# Cross-target codegen smoke test (64-bit & 32-bit targets including m68k!)
+# Cross-target codegen smoke test (64-bit & 32-bit targets including aliases like i686 & m68k!)
 echo "[m2-pir] Verifying cross-target PIR emission & assembly generation..."
-for xtarget in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu i386-unknown-linux-gnu m68k-unknown-linux-gnu; do
+for xtarget in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu s390x-unknown-linux-gnu i386-unknown-linux-gnu i686-unknown-linux-gnu m68k-unknown-linux-gnu; do
     XDIR="$TMP_DIR/xt_${xtarget}"
     mkdir -p "$XDIR"
     "$M2_PIR" --target="$xtarget" --out-dir "$XDIR" "$M2_DIR/stdlib/M2RT.DEF"
@@ -164,6 +197,20 @@ for xtarget in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu i386-unknown-l
     echo "  PASS [cross-target $xtarget]"
     PASS=$((PASS + 1))
 done
+
+# M2-4: Verify i686 (32-bit alias) uses 4-byte pointers while s390x (64-bit) uses 8-byte pointers
+"$M2_PIR" --target="i686-unknown-linux-gnu" -I "$TMP_DIR/xt_i686-unknown-linux-gnu" -o "$TMP_DIR/xt_i686-unknown-linux-gnu/ptr.pir" "$ROOT/tests/m2/09_regressions.mod"
+"$PIRC" --verify-hir "$TMP_DIR/xt_i686-unknown-linux-gnu/ptr.pir"
+"$M2_PIR" --target="s390x-unknown-linux-gnu" -I "$TMP_DIR/xt_s390x-unknown-linux-gnu" -o "$TMP_DIR/xt_s390x-unknown-linux-gnu/ptr.pir" "$ROOT/tests/m2/09_regressions.mod"
+"$PIRC" --verify-hir "$TMP_DIR/xt_s390x-unknown-linux-gnu/ptr.pir"
+if grep -q "store.ptr .*, align 4" "$TMP_DIR/xt_i686-unknown-linux-gnu/ptr.pir" && \
+   grep -q "store.ptr .*, align 8" "$TMP_DIR/xt_s390x-unknown-linux-gnu/ptr.pir"; then
+    echo "  PASS [target_ptrsize] (i686=4B, s390x=8B)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [target_ptrsize]"
+    FAIL=$((FAIL + 1))
+fi
 
 echo "[m2-pir] Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

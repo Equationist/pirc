@@ -143,10 +143,8 @@ typedef struct {
     bool                 use_bra;      /* emit 1-word BRA ([-1024, +1023] words) */
     bool                 encode_err;
 
-    /* Intra-block FSR0 value tracking: FSR0 == fsr0_base + fsr0_disp. */
-    bool                 fsr0_valid;
-    MPReg                fsr0_base;
-    int16_t              fsr0_disp;
+    /* Intra-block FSR0 value tracking: FSR0 == fsr0.base + fsr0.disp. */
+    PicFsr0State         fsr0;
 
     /* Per-function block branch fixups */
     Pic18Fixup          *fixups;
@@ -177,11 +175,11 @@ static uint16_t rhi(MPReg r) {
 }
 
 static void fsr0_invalidate_all(Pic18EncCtx *ctx) {
-    ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_all(&ctx->fsr0);
 }
 
 static void fsr0_invalidate_reg(Pic18EncCtx *ctx, MPReg r) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == r) ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_reg(&ctx->fsr0, r);
 }
 
 static uint32_t redir_blk(const Pic18EncCtx *ctx, uint32_t b) {
@@ -554,32 +552,39 @@ static void emit_addi(Pic18EncCtx *ctx, MPReg d, MPReg s, uint16_t k, uint8_t w)
     }
 }
 
-/* Load FSR0 = base + disp (16-bit). */
-static void emit_load_fsr0(Pic18EncCtx *ctx, MPReg base, int16_t disp) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0_disp;
-        if (delta == 0) return;
-        if (delta == 1) {
-            emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
-            ctx->fsr0_disp = disp;
+/* Load FSR0 = base + disp (16-bit).
+ * When is_volatile or ctx->fsr0.was_volatile is set, never step FSR0 via
+ * MOVF POSTINC0/POSTDEC0, W because that performs a real hardware read! */
+static void emit_load_fsr0(Pic18EncCtx *ctx, MPReg base, int16_t disp, bool is_volatile) {
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0.disp;
+        if (delta == 0) {
+            if (is_volatile) ctx->fsr0.was_volatile = true;
             return;
         }
-        if (delta == -1) {
-            emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
-            ctx->fsr0_disp = disp;
-            return;
-        }
-        if (delta == 2) {
-            emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
-            emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
-            ctx->fsr0_disp = disp;
-            return;
-        }
-        if (delta == -2) {
-            emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
-            emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
-            ctx->fsr0_disp = disp;
-            return;
+        if (!is_volatile && !ctx->fsr0.was_volatile) {
+            if (delta == 1) {
+                emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == -1) {
+                emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == 2) {
+                emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
+                emit16(ctx, pic18_movf(PIC_SFR_POSTINC0, PIC_W));
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == -2) {
+                emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
+                emit16(ctx, pic18_movf(PIC_SFR_POSTDEC0, PIC_W));
+                ctx->fsr0.disp = disp;
+                return;
+            }
         }
     }
     uint16_t d = (uint16_t)disp;
@@ -603,12 +608,14 @@ static void emit_load_fsr0(Pic18EncCtx *ctx, MPReg base, int16_t disp) {
             emit16(ctx, pic18_movwf(PIC_SFR_FSR0H));
         }
     }
-    ctx->fsr0_valid = true;
-    ctx->fsr0_base  = base;
-    ctx->fsr0_disp  = disp;
+    ctx->fsr0.valid        = true;
+    ctx->fsr0.was_volatile = is_volatile;
+    ctx->fsr0.base         = base;
+    ctx->fsr0.disp         = disp;
 }
 
-static void emit_load(Pic18EncCtx *ctx, MPReg dst, MPReg base, int16_t disp, uint8_t w) {
+static void emit_load(Pic18EncCtx *ctx, MPReg dst, MPReg base, int16_t disp,
+                      uint8_t w, bool is_volatile) {
     /* Fast path: FSR1 (SP) or FSR2 (FP) with signed 8-bit disp uses INDF/PLUSW. */
     if ((base == PIC_SP || base == PIC_FP) &&
         disp >= -128 && disp <= (w == 1u ? 127 : 126)) {
@@ -639,8 +646,8 @@ static void emit_load(Pic18EncCtx *ctx, MPReg dst, MPReg base, int16_t disp, uin
         return;
     }
     /* Fast path: if FSR0 already tracks `base`, use PLUSW0 for offsets in [-128..+126]. */
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if ((rel < -2 || rel > 2) && rel >= -128 && rel <= (w == 1u ? 127 : 126)) {
             emit16(ctx, pic18_movlw((uint8_t)(int8_t)rel));
             emit16(ctx, pic18_movf(PIC_SFR_PLUSW0, PIC_W));
@@ -654,18 +661,19 @@ static void emit_load(Pic18EncCtx *ctx, MPReg dst, MPReg base, int16_t disp, uin
             return;
         }
     }
-    emit_load_fsr0(ctx, base, disp);
+    emit_load_fsr0(ctx, base, disp, is_volatile);
     if (w == 1u) {
         emit_movff(ctx, PIC_SFR_INDF0, rlo(dst));
     } else {
         emit_movff(ctx, PIC_SFR_POSTINC0, rlo(dst));
         emit_movff(ctx, PIC_SFR_INDF0, rhi(dst));
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
     fsr0_invalidate_reg(ctx, dst);
 }
 
-static void emit_store(Pic18EncCtx *ctx, MPReg src, MPReg base, int16_t disp, uint8_t w) {
+static void emit_store(Pic18EncCtx *ctx, MPReg src, MPReg base, int16_t disp,
+                       uint8_t w, bool is_volatile) {
     if ((base == PIC_SP || base == PIC_FP) &&
         disp >= -128 && disp <= (w == 1u ? 127 : 126)) {
         uint16_t pw   = (base == PIC_SP) ? PIC_SFR_PLUSW1 : PIC_SFR_PLUSW2;
@@ -686,8 +694,8 @@ static void emit_store(Pic18EncCtx *ctx, MPReg src, MPReg base, int16_t disp, ui
         }
         return;
     }
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if ((rel < -2 || rel > 2) && rel >= -128 && rel <= (w == 1u ? 127 : 126)) {
             emit16(ctx, pic18_movlw((uint8_t)(int8_t)rel));
             emit_movff(ctx, rlo(src), PIC_SFR_PLUSW0);
@@ -698,13 +706,13 @@ static void emit_store(Pic18EncCtx *ctx, MPReg src, MPReg base, int16_t disp, ui
             return;
         }
     }
-    emit_load_fsr0(ctx, base, disp);
+    emit_load_fsr0(ctx, base, disp, is_volatile);
     if (w == 1u) {
         emit_movff(ctx, rlo(src), PIC_SFR_INDF0);
     } else {
         emit_movff(ctx, rlo(src), PIC_SFR_POSTINC0);
         emit_movff(ctx, rhi(src), PIC_SFR_INDF0);
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
 }
 
@@ -1239,11 +1247,13 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_AVR_LD:
-            emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, (int16_t)ins->ops[2].u.imm, w);
+            emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                      (int16_t)ins->ops[2].u.imm, w, ins->is_volatile);
             return;
 
         case MI_AVR_ST:
-            emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, (int16_t)ins->ops[2].u.imm, w);
+            emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                       (int16_t)ins->ops[2].u.imm, w, ins->is_volatile);
             return;
 
         case MI_AVR_PUSH: {
@@ -1541,13 +1551,13 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_AVR_ATOMIC_LD:
             emit_irq_save_disable(ctx);
-            emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w, true);
             emit_irq_restore(ctx);
             return;
 
         case MI_AVR_ATOMIC_ST:
             emit_irq_save_disable(ctx);
-            emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w, true);
             emit_irq_restore(ctx);
             return;
 
@@ -1557,7 +1567,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg, val = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             /* Load old value into AT0:AT1. */
-            emit_load_fsr0(ctx, ptr, 0);
+            emit_load_fsr0(ctx, ptr, 0, true);
             if (w == 1u) {
                 emit_movff(ctx, PIC_SFR_INDF0, PIC_AT0);
             } else {
@@ -1670,7 +1680,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             /* Store AT2:AT3 back to *ptr and return old AT0:AT1 in d. */
             fsr0_invalidate_all(ctx);
-            emit_load_fsr0(ctx, ptr, 0);
+            emit_load_fsr0(ctx, ptr, 0, true);
             if (w == 1u) {
                 emit_movff(ctx, PIC_AT2, PIC_SFR_INDF0);
                 emit_movff(ctx, PIC_AT0, rlo(d));
@@ -1690,7 +1700,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit_irq_save_disable(ctx);
             MPReg d_old = ins->ops[0].u.preg, d_ok = ins->ops[1].u.preg;
             MPReg ptr = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
-            emit_load_fsr0(ctx, ptr, 0);
+            emit_load_fsr0(ctx, ptr, 0, true);
             uint64_t neq1 = 0u, neq2 = 0u;
             bool has_neq2 = false;
             if (w == 1u) {
@@ -1714,7 +1724,7 @@ static void encode_inst(Pic18EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 has_neq2 = true;
                 emit16(ctx, pic18_bra(0));
                 fsr0_invalidate_all(ctx);
-                emit_load_fsr0(ctx, ptr, 0);
+                emit_load_fsr0(ctx, ptr, 0, true);
                 emit_movff(ctx, rlo(des), PIC_SFR_POSTINC0);
                 emit_movff(ctx, rhi(des), PIC_SFR_INDF0);
             }
@@ -1887,27 +1897,23 @@ static bool pic18_emit_blocks_pass(Pic18EncCtx *ctx, const MFunc *mf,
                 continue;
             }
 
+#ifdef PIR_VERIFY_ALL
+            uint64_t enc_p0 = cur_pos(ctx);
+#endif
             encode_inst(ctx, mf, ins);
-
-            /* Maintain airtight FSR0 tracking: invalidate if ins modifies fsr0_base or FSR0. */
-            if (ins->op == MI_AVR_CALL || ins->op == MI_AVR_ICALL || ins->op == MI_AVR_SWITCH_TBL ||
-                ins->op == MI_AVR_JMP || ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z ||
-                ins->op == MI_AVR_BR_CMP || ins->op == MI_AVR_RET || ins->op == MI_AVR_TRAP) {
-                fsr0_invalidate_all(ctx);
-            } else if (ins->op == MI_AVR_PUSH || ins->op == MI_AVR_POP ||
-                       ins->op == MI_AVR_OUT_SP || ins->op == MI_AVR_ADJ_SP) {
-                fsr0_invalidate_reg(ctx, PIC_SP);
-                if (ins->op == MI_AVR_POP && ins->op_count >= 1u) {
-                    fsr0_invalidate_reg(ctx, ins->ops[0].u.preg);
-                }
-            } else if (ins->op != MI_AVR_LD && ins->op != MI_AVR_ST &&
-                       ins->op != MI_AVR_ATOMIC_LD && ins->op != MI_AVR_ATOMIC_ST) {
-                for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-                        fsr0_invalidate_reg(ctx, ins->ops[k].u.preg);
-                    }
+#ifdef PIR_VERIFY_ALL
+            if (!ctx->encode_err) {
+                uint64_t enc_words = (cur_pos(ctx) - enc_p0) / 2u;
+                uint32_t est_words = pic18_est_inst_words(ins);
+                if (enc_words > (uint64_t)est_words) {
+                    fprintf(stderr, "INTERNAL ERROR: pic18_est_inst_words undercount: op=%u actual=%llu est=%u\n",
+                            (unsigned)ins->op, (unsigned long long)enc_words, (unsigned)est_words);
+                    abort();
                 }
             }
+#endif
+
+            pic_fsr0_post_inst(&ctx->fsr0, ins);
         }
     }
     return !ctx->encode_err;
@@ -1984,7 +1990,7 @@ static bool pic18_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         ctx->obj->secs[ctx->cur_sec].reloc_len = sec_start_relocs;
         ctx->fix_len      = 0u;
         ctx->encode_err   = false;
-        ctx->fsr0_valid   = false;
+        fsr0_invalidate_all(ctx);
         ctx->use_short_br = (rlvl == 0u);
         ctx->use_bra      = (rlvl < 2u);
         memset(actual_blk_off, 0, ((size_t)nb + 1u) * sizeof(uint64_t));

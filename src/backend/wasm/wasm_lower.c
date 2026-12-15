@@ -2177,6 +2177,26 @@ static bool emit_block_body(WasmFuncCtx *fc, uint32_t bid) {
     return true;
 }
 
+static bool block_branches_to_self(const PirFunction *fn, uint32_t bid) {
+    if (bid >= fn->blocks.len) return false;
+    const PirBlock *blk = &fn->blocks.data[bid];
+    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+        if (ins->op == PIR_OP_JMP) {
+            if (ins->targets[0].target == bid) return true;
+        } else if (ins->op == PIR_OP_BR || ins->op == PIR_OP_INVOKE ||
+                   ins->op == PIR_OP_INVOKE_INDIRECT) {
+            if (ins->targets[0].target == bid || ins->targets[1].target == bid) return true;
+        } else if (ins->op == PIR_OP_SWITCH) {
+            if (ins->targets[0].target == bid) return true;
+            for (uint32_t k = 0u; k < ins->switch_case_count; ++k) {
+                if (ins->switch_cases[k].target.target == bid) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Recursively emit chunked binary-tree + leaf br_table dispatch over blocks [lo, hi).
  * Guarantees max Wasm control nesting depth <= 32 + ceil(log2(N / 32)) << 1000. */
 static bool emit_dispatch_range(WasmFuncCtx *fc, uint32_t lo, uint32_t hi) {
@@ -2309,7 +2329,9 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
             fc.fp_local = wf_alloc_local(&fc, WASM_VAL_I32);
         }
     }
-    if (fn->blocks.len > 1u) {
+    bool need_dispatch = (fn->blocks.len > 1u) ||
+                         (fn->blocks.len == 1u && block_branches_to_self(fn, 0u));
+    if (need_dispatch) {
         fc.pc_local = wf_alloc_local(&fc, WASM_VAL_I32);
     }
 
@@ -2338,7 +2360,7 @@ static bool lower_function(WasmLowerMod *lm, uint32_t fi, WasmFuncDef *wf) {
     bool ok = true;
     if (fn->blocks.len == 0u) {
         emit_op(&fc, WASM_OP_UNREACHABLE);
-    } else if (fn->blocks.len == 1u) {
+    } else if (!need_dispatch) {
         fc.dispatch_depth = 0u;
         ok = emit_block_body(&fc, 0u);
     } else {

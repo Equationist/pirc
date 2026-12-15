@@ -106,8 +106,14 @@ void *pir_arena_alloc_array(PirArena *arena, size_t count, size_t elem_size, siz
     return pir_arena_alloc_aligned(arena, count * elem_size, align);
 }
 
+typedef union {
+    void    *p;
+    uint64_t u;
+    double   d;
+} PirArenaMaxAlign;
+
 void *pir_arena_alloc(PirArena *arena, size_t size) {
-    return pir_arena_alloc_aligned(arena, size, sizeof(void *));
+    return pir_arena_alloc_aligned(arena, size, PIR_ALIGNOF(PirArenaMaxAlign));
 }
 
 char *pir_arena_strndup(PirArena *arena, const char *s, size_t len) {

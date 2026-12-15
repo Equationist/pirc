@@ -781,7 +781,16 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t ahi = gp_num(ins->ops[4].u.preg);
                 emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_ADD, 1u, alo, dlo, blo, 0u, 0u));
                 if (ins->ops[5].kind == MOP_IMM) {
-                    emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_ADC, 0u, ahi, dhi, 0u));
+                    uint32_t imm = (uint32_t)ins->ops[5].u.imm;
+                    uint32_t imm12 = 0u;
+                    if (arm32_encode_imm12(imm, &imm12)) {
+                        emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_ADC, 0u, ahi, dhi, imm12));
+                    } else {
+                        MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[1].u.preg);
+                        emit_li32(ctx, tmp, imm);
+                        emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_ADC, 0u, ahi, dhi,
+                                               gp_num(tmp), 0u, 0u));
+                    }
                 } else {
                     emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_ADC, 0u, ahi, dhi,
                                            gp_num(ins->ops[5].u.preg), 0u, 0u));
@@ -823,7 +832,16 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t ahi = gp_num(ins->ops[4].u.preg);
                 emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_SUB, 1u, alo, dlo, blo, 0u, 0u));
                 if (ins->ops[5].kind == MOP_IMM) {
-                    emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_SBC, 0u, ahi, dhi, 0u));
+                    uint32_t imm = (uint32_t)ins->ops[5].u.imm;
+                    uint32_t imm12 = 0u;
+                    if (arm32_encode_imm12(imm, &imm12)) {
+                        emit32(ctx, arm_dp_imm(ARM_CC_AL, ARM_DP_SBC, 0u, ahi, dhi, imm12));
+                    } else {
+                        MPReg tmp = pick_tmp(ins->ops[4].u.preg, ins->ops[1].u.preg);
+                        emit_li32(ctx, tmp, imm);
+                        emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_SBC, 0u, ahi, dhi,
+                                               gp_num(tmp), 0u, 0u));
+                    }
                 } else {
                     emit32(ctx, arm_dp_reg(ARM_CC_AL, ARM_DP_SBC, 0u, ahi, dhi,
                                            gp_num(ins->ops[5].u.preg), 0u, 0u));
@@ -887,9 +905,8 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
             MPReg lhs = ins->ops[2].u.preg, rhs = ins->ops[3].u.preg;
             if (dlo == dhi) {
-                MPReg tmp = T2_R12;
-                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R11;
-                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R10;
+                /* ARMv7-A smull/umull only requires RdLo != RdHi (may equal Rn/Rm). */
+                MPReg tmp = (dhi == T2_R12) ? T2_R11 : T2_R12;
                 emit32(ctx, arm_mull(ins->is_signed, gp_num(tmp), gp_num(dhi),
                                      gp_num(lhs), gp_num(rhs)));
             } else {
@@ -2023,7 +2040,7 @@ static bool arm32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
                 ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
                 MPReg rt = ins->ops[0].u.preg, rn = ins->ops[1].u.preg;
                 bool is_ld = (ins->op == MI_T2_LD);
-                if (rn != T2_SP && rn != T2_PC && rt != rn) {
+                if (rn != T2_SP && rn != T2_PC && rn != T2_R12 && rn != T2_R11 && rn != T2_R10 && rt != rn) {
                     int64_t lim = (ins->width == 2u || (is_ld && ins->width == 1u && ins->is_signed)) ? 255 : 4095;
                     for (uint32_t k = j + 1u; k < ninst && k <= j + 6u; ++k) {
                         if (skip[k]) continue;

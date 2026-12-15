@@ -1187,16 +1187,59 @@ static void sparc64_asm_rw_masks(const MInst *ins, uint64_t *out_rd, uint64_t *o
             if (ins->ops[k].is_def) wr |= bits;
         }
     }
+    /* Track implicit %g1..%g4 / %f28..%f31 / %sp / %fp / %o7 / %i7 usage across macros. */
     switch ((unsigned)ins->op) {
-        case MI_T2_ADJ_SP:     case MI_T2_ATOMIC_RMW: case MI_T2_ATOMIC_CAS:
-        case MI_T2_SWITCH_TBL: case MI_T2_LOAD_IMM_FP: case MI_VA_START:
+        case MI_T2_DIV:        case MI_T2_MUL_WIDE:   case MI_T2_ATOMIC_RMW:
+        case MI_T2_ATOMIC_CAS: case MI_T2_SWITCH_TBL: case MI_T2_LOAD_IMM_FP:
         case MI_T2_PUSH:       case MI_T2_SYM_ADDR:   case MI_T2_CMP_SELECT:
         case MI_T2_CMPI_SET:   case MI_T2_BCI:
             wr |= (UINT64_C(0xF) << 1u);
             break;
+        case MI_T2_LI: {
+            uint64_t val = (uint64_t)ins->ops[1].u.imm;
+            int64_t  sv  = (int64_t)val;
+            if (!(fits_simm13(sv) || val <= 0xFFFFFFFFu || (sv >= -0x80000000LL && sv < 0))) {
+                wr |= (UINT64_C(0xF) << 1u);
+            }
+            break;
+        }
+        case MI_T2_ADJ_SP:
+            rd |= (UINT64_C(1) << SPARC_SP);
+            wr |= (UINT64_C(1) << SPARC_SP) | (UINT64_C(0xF) << 1u);
+            break;
+        case MI_VA_START:
+            rd |= (UINT64_C(1) << SPARC_FP_REG);
+            wr |= (UINT64_C(0xF) << 1u);
+            break;
+        case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
+            rd |= (UINT64_C(1) << SPARC_FP_REG);
+            break;
         case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-            /* Clobbers %g1..%g4 and scratch FP pairs %f28..%f31. */
+            /* Uses [%fp+SPARC64_CONV_OFF] and clobbers %g1..%g4 and scratch FP pairs %f28..%f31. */
+            rd |= (UINT64_C(1) << SPARC_FP_REG);
             wr |= (UINT64_C(0xF) << 1u) | (UINT64_C(0xF) << 60u);
+            break;
+        case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
+        case MI_T2_SUB:  case MI_T2_MUL:
+            if (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM &&
+                !fits_simm13(ins->ops[2].u.imm)) {
+                wr |= (UINT64_C(0xF) << 1u);
+            }
+            break;
+        case MI_T2_LD: case MI_T2_ST: case MI_T2_VLD: case MI_T2_VST: {
+            bool unaligned = (ins->aux_width > 0u && ins->aux_width < ins->width);
+            bool bad_disp  = (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM &&
+                              !fits_simm13(ins->ops[2].u.imm));
+            if (unaligned || bad_disp) {
+                wr |= (UINT64_C(0xF) << 1u);
+            }
+            break;
+        }
+        case MI_T2_CALL: case MI_T2_CALL_IND:
+            wr |= (UINT64_C(0xF) << 1u) | (UINT64_C(1) << SPARC_O7);
+            break;
+        case MI_T2_RET:
+            rd |= (UINT64_C(1) << SPARC_I7) | (UINT64_C(1) << SPARC_FP_REG);
             break;
         default:
             break;
@@ -1558,9 +1601,9 @@ static bool sparc64_emit_function(PirCodeEmitter *em, const PirModule *mod, cons
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             switch ((unsigned)blk->insts.data[j].op) {
-                case MI_T2_ATOMIC_RMW:
-                case MI_T2_ATOMIC_CAS: total_words += 44u; break;
-                case MI_T2_FCVT_F2I:   total_words += 56u; break;
+                case MI_T2_ATOMIC_RMW: total_words += 44u; break;
+                case MI_T2_ATOMIC_CAS: total_words += 48u; break;
+                case MI_T2_FCVT_F2I:   total_words += 64u; break;
                 case MI_T2_FCVT_I2F:   total_words += 20u; break;
                 case MI_T2_LD:
                 case MI_T2_ST:

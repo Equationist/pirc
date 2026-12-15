@@ -960,6 +960,45 @@ static void img_write_float_val(PirDataImage *img, size_t off, Type *type, doubl
 	}
 }
 
+static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type *type, Expr *expr);
+
+static void fill_const_designated_path(PirContext *ctx, PirDataImage *img, size_t cur_off, Type *cur_t,
+                                       DesignatorElement **path, int step, int path_len, Expr *val)
+{
+	if (step >= path_len)
+	{
+		fill_const_expr(ctx, img, cur_off, cur_t, val);
+		return;
+	}
+	DesignatorElement *de = path[step];
+	if (de->kind == DESIGNATOR_FIELD && cur_t->decl && cur_t->decl->strukt.members)
+	{
+		Decl *m = cur_t->decl->strukt.members[de->index];
+		size_t next_off = cur_off + (cur_t->type_kind == TYPE_STRUCT ? (size_t)m->offset : 0);
+		fill_const_designated_path(ctx, img, next_off, pir_decl_type(m), path, step + 1, path_len, val);
+	}
+	else if (de->kind == DESIGNATOR_ARRAY && pir_type_is_vec_or_arr(cur_t))
+	{
+		Type *et = pir_lower_type(cur_t->array.base);
+		fill_const_designated_path(ctx, img, cur_off + (size_t)de->index * pir_type_size(et),
+		                           et, path, step + 1, path_len, val);
+	}
+	else if (de->kind == DESIGNATOR_RANGE && pir_type_is_vec_or_arr(cur_t))
+	{
+		Type *et   = pir_lower_type(cur_t->array.base);
+		size_t esz = pir_type_size(et);
+		for (ArrayIndex idx = de->index; idx <= de->index_end; idx++)
+		{
+			fill_const_designated_path(ctx, img, cur_off + (size_t)idx * esz,
+			                           et, path, step + 1, path_len, val);
+		}
+	}
+	else
+	{
+		fill_const_designated_path(ctx, img, cur_off, cur_t, path, step + 1, path_len, val);
+	}
+}
+
 static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type *type, Expr *expr)
 {
 	if (!expr) return;
@@ -977,9 +1016,14 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 					{
 						img_write_i128(img, off, ec->ixx.i.low, ec->ixx.i.high);
 					}
+					else if (type->type_kind == TYPE_BOOL)
+					{
+						uint64_t bval = (ec->ixx.i.low != 0 || ec->ixx.i.high != 0) ? 1 : 0;
+						img_write_u64_sized(img, off, bval, pir_type_size(type));
+					}
 					else if (pir_type_is_scalar_float(type))
 					{
-						double dv = type_is_unsigned(type) ? (double)int_to_u64(ec->ixx) : (double)int_to_i64(ec->ixx);
+						double dv = type_kind_is_unsigned(ec->ixx.type) ? (double)int_to_u64(ec->ixx) : (double)int_to_i64(ec->ixx);
 						img_write_float_val(img, off, type, dv);
 					}
 					else
@@ -994,8 +1038,37 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 					img_write_u64_sized(img, off, (uint64_t)ec->enum_val->enum_constant.inner_ordinal, pir_type_size(type));
 					return;
 				case CONST_FLOAT:
-					img_write_float_val(img, off, type, (double)ec->fxx.f);
+				{
+					double dv = (double)ec->fxx.f;
+					if (type->type_kind == TYPE_BOOL)
+					{
+						img_write_u64_sized(img, off, (dv != 0.0) ? 1 : 0, pir_type_size(type));
+					}
+					else if (type->type_kind == TYPE_I128 || type->type_kind == TYPE_U128)
+					{
+						if (type->type_kind == TYPE_U128)
+						{
+							__uint128_t u128 = (dv >= 0.0) ? (__uint128_t)dv : 0;
+							img_write_i128(img, off, (uint64_t)u128, (uint64_t)(u128 >> 64));
+						}
+						else
+						{
+							__int128_t s128 = (__int128_t)dv;
+							__uint128_t u128 = (__uint128_t)s128;
+							img_write_i128(img, off, (uint64_t)u128, (uint64_t)(u128 >> 64));
+						}
+					}
+					else if (pir_type_is_scalar_int(type))
+					{
+						uint64_t iv = type_is_unsigned(type) ? (uint64_t)dv : (uint64_t)(int64_t)dv;
+						img_write_u64_sized(img, off, iv, pir_type_size(type));
+					}
+					else
+					{
+						img_write_float_val(img, off, type, dv);
+					}
 					return;
+				}
 				case CONST_POINTER:
 					img_write_u64_sized(img, off, ec->ptr, (size_t)ctx->ptr_bytes);
 					return;
@@ -1138,28 +1211,9 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 			}
 			FOREACH(Expr *, d, expr->designated_init.list)
 			{
-				if (d->expr_kind != EXPR_DESIGNATOR) continue;
-				Type *cur_t   = type;
-				size_t cur_off = off;
-				FOREACH(DesignatorElement *, de, d->designator_expr.path)
-				{
-					if (de->kind == DESIGNATOR_FIELD && cur_t->decl && cur_t->decl->strukt.members)
-					{
-						Decl *m = cur_t->decl->strukt.members[de->index];
-						if (cur_t->type_kind == TYPE_STRUCT) cur_off += (size_t)m->offset;
-						cur_t = pir_decl_type(m);
-					}
-					else if (de->kind == DESIGNATOR_ARRAY && pir_type_is_vec_or_arr(cur_t))
-					{
-						Type *et = pir_lower_type(cur_t->array.base);
-						cur_off += (size_t)de->index * pir_type_size(et);
-						cur_t = et;
-					}
-				}
-				if (d->designator_expr.value)
-				{
-					fill_const_expr(ctx, img, cur_off, cur_t, d->designator_expr.value);
-				}
+				if (d->expr_kind != EXPR_DESIGNATOR || !d->designator_expr.value) continue;
+				DesignatorElement **path = d->designator_expr.path;
+				fill_const_designated_path(ctx, img, off, type, path, 0, (int)vec_size(path), d->designator_expr.value);
 			}
 			return;
 		}
@@ -1175,15 +1229,40 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 				}
 			}
 			return;
+		case EXPR_INT_TO_BOOL:
+		{
+			Expr *inner = expr->int_to_bool_expr.inner;
+			bool negate = expr->int_to_bool_expr.negate;
+			bool nz = false;
+			if (inner && inner->expr_kind == EXPR_CONST)
+			{
+				ExprConst *ec = &inner->const_expr;
+				if (ec->const_kind == CONST_INTEGER) nz = (ec->ixx.i.low != 0 || ec->ixx.i.high != 0);
+				else if (ec->const_kind == CONST_BOOL) nz = ec->b;
+				else if (ec->const_kind == CONST_FLOAT) nz = (ec->fxx.f != 0.0);
+				else if (ec->const_kind == CONST_POINTER) nz = (ec->ptr != 0);
+				else if (ec->const_kind == CONST_ENUM) nz = (ec->enum_val->enum_constant.inner_ordinal != 0);
+				else if (ec->const_kind == CONST_REF || ec->const_kind == CONST_FAULT || ec->const_kind == CONST_TYPEID) nz = true;
+			}
+			else
+			{
+				int64_t iv = 0;
+				if (inner && eval_const_i64(inner, &iv)) nz = (iv != 0);
+			}
+			if (negate) nz = !nz;
+			img_write_u64_sized(img, off, nz ? 1 : 0, pir_type_size(type));
+			return;
+		}
+		case EXPR_EXT_TRUNC:
+			fill_const_expr(ctx, img, off, type, expr->ext_trunc_expr.inner);
+			return;
 		case EXPR_VECTOR_FROM_ARRAY:
 		case EXPR_VECTOR_TO_ARRAY:
 		case EXPR_RECAST:
 		case EXPR_ADDR_CONVERSION:
 		case EXPR_RVALUE:
-		case EXPR_EXT_TRUNC:
 		case EXPR_INT_TO_FLOAT:
 		case EXPR_FLOAT_TO_INT:
-		case EXPR_INT_TO_BOOL:
 		case EXPR_INT_TO_PTR:
 		case EXPR_PTR_TO_INT:
 			if (pir_type_is_ptr_like(type))
@@ -1436,8 +1515,9 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 	/* @__c3_slice_eq (%a: byval(@__c3_slice), %b: byval(@__c3_slice), %elem_sz: iptr) : i8, cc "c", zeroext */
 	if (ctx->need_slice_eq)
 	{
+		const char *ci = pir_c_int_ty(ctx);
 		char msig[128];
-		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : i32, cc \"c\", signext", ctx->iptr_ty);
+		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", ctx->iptr_ty, ci);
 		pir_ensure_extern_c_func(ctx, "memcmp", msig);
 		pir_buf_printf(&ctx->funcs_buf,
 			".proc @__c3_slice_eq (%%a: byval(@__c3_slice), %%b: byval(@__c3_slice), %%esz: %s) : i8, cc \"c\", zeroext\n"
@@ -1459,7 +1539,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 			"do_cmp:\n"
 			"    %%nbytes = mul.%s %%al, %%esz\n"
 			"    %%rc = call @memcmp(%%ap, %%bp, %%nbytes)\n"
-			"    %%ok = cmp_eq.i32 %%rc, 0\n"
+			"    %%ok = cmp_eq.%s %%rc, 0\n"
 			"    ret %%ok\n"
 			"ret_true:\n"
 			"    ret 1\n"
@@ -1470,7 +1550,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 			ctx->iptr_ty, P, ctx->iptr_ty, P,
 			ctx->iptr_ty, PA, ctx->iptr_ty, PA,
 			ctx->iptr_ty, ctx->iptr_ty,
-			PA, PA, ctx->iptr_ty);
+			PA, PA, ctx->iptr_ty, ci);
 	}
 }
 
@@ -1524,6 +1604,10 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 		int icount = vec_size(impls);
 		for (int i = 0; i < icount; i++)
 		{
+			if (impls[i]->is_extern || !impls[i]->func_decl.body)
+			{
+				pir_ensure_extern_func(ctx, impls[i]);
+			}
 			Type *tt       = pir_method_target_type(impls[i]);
 			const char *ts = pir_typeid_sym(ctx, tt);
 			const char *fn = pir_decl_sym(ctx, impls[i]);
@@ -1543,6 +1627,10 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			"not_found:\n", icount, ctx->iptr_ty, P, PA);
 		if (def_method)
 		{
+			if (def_method->is_extern || !def_method->func_decl.body)
+			{
+				pir_ensure_extern_func(ctx, def_method);
+			}
 			pir_buf_append(&ctx->funcs_buf, "    %df = addr ");
 			pir_emit_sym(&ctx->funcs_buf, pir_decl_sym(ctx, def_method));
 			pir_buf_append(&ctx->funcs_buf, "\n    ret %df\n.endproc\n\n");
@@ -1769,6 +1857,7 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 
 		pir_buf_free(&f.alloca_buf);
 		pir_buf_free(&f.body_buf);
+		pir_free_locals(&f.locals);
 	}
 
 	/* Emit @__c3_init_runtime() */

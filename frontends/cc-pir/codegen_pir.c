@@ -206,7 +206,9 @@ static bool is_bare_pir_ident(const char *s) {
   return true;
 }
 
-static const char *get_raw_c_sym(Obj *var) {
+static const char *get_raw_c_sym(Obj *var, bool *out_is_raw) {
+  if (out_is_raw)
+    *out_is_raw = false;
   const char *raw = var->asm_name ? var->asm_name : var->name;
   if (!raw || !raw[0])
     return "";
@@ -214,19 +216,26 @@ static const char *get_raw_c_sym(Obj *var) {
     if (raw[0] == '\x01')
       raw++;
     /* On Mach-O (e.g. aarch64-apple-darwin / arm64-apple-macos), pirc prepends '_'
-     * automatically; macOS SDK __DARWIN_ALIAS macros emit __asm("_sym"). Strip 1 leading '_'. */
+     * automatically; macOS SDK __DARWIN_ALIAS macros emit __asm("_sym"). Strip 1 leading '_'.
+     * If an explicit __asm__("sym") has no leading '_' on a '_' prefix target, emit @raw"sym"
+     * so Mach-O does not prepend '_'. */
     bool has_us_prefix = pir_tinfo.loaded
         ? (pir_tinfo.sym_prefix[0] == '_')
         : (opt_pir_target && (strstr(opt_pir_target, "darwin") || strstr(opt_pir_target, "macos")));
-    if (has_us_prefix && raw[0] == '_')
-      raw++;
+    if (has_us_prefix) {
+      if (raw[0] == '_')
+        raw++;
+      else if (raw[0] != '\0' && out_is_raw)
+        *out_is_raw = true;
+    }
   }
   return raw;
 }
 
 static const char *pir_sym_name(Obj *var) {
-  const char *raw = get_raw_c_sym(var);
-  if (is_bare_pir_ident(raw)) {
+  bool is_raw = false;
+  const char *raw = get_raw_c_sym(var, &is_raw);
+  if (!is_raw && is_bare_pir_ident(raw)) {
     return raw;
   }
 
@@ -237,7 +246,9 @@ static const char *pir_sym_name(Obj *var) {
 
   SBuf sb;
   sb_init(&sb);
-  if (raw[0] == '.' && !var->asm_name) {
+  if (is_raw) {
+    sb_printf(&sb, "\x01%s", raw);
+  } else if (raw[0] == '.' && !var->asm_name) {
     /* Internal compiler label like .L..0 or .L.data.3 -> __pir_L_... */
     sb_printf(&sb, "__pir_");
     for (const char *p = raw; *p; p++) {
@@ -258,10 +269,13 @@ static const char *pir_sym_name(Obj *var) {
 }
 
 static void sb_emit_sym(SBuf *sb, const char *name) {
-  if (is_bare_pir_ident(name)) {
+  bool is_raw = (name && name[0] == '\x01');
+  if (is_raw)
+    name++;
+  if (!is_raw && is_bare_pir_ident(name)) {
     sb_printf(sb, "@%s", name);
   } else {
-    sb_printf(sb, "@\"");
+    sb_printf(sb, is_raw ? "@raw\"" : "@\"");
     for (const char *p = name; *p; p++) {
       unsigned char c = (unsigned char)*p;
       if (c == '"' || c == '\\')
@@ -574,7 +588,7 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
       sb_free(&sb);
       return res;
     }
-    if (sz > 64 || mcnt > 32)
+    if (sz > 64)
       return emit_opaque_agg_def(sz, elem_al, al, false);
 
     SBuf fields;
@@ -638,7 +652,7 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
       int64_t blen = (m->bit_offset + m->bit_width + 7) / 8;
       if (blen > max_msz) max_msz = blen;
       mcnt++;
-      if (sz > 64 || mcnt > 32) continue;
+      if (sz > 64) continue;
       if (blen == 1) sb_printf(&fields, "    .field i8\n");
       else           sb_printf(&fields, "    .field array(%" PRIi64 ", i8)\n", blen);
       continue;
@@ -650,7 +664,7 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
     if (ma > lay_al) ma = lay_al;
     if (ma > max_mal) max_mal = ma;
     mcnt++;
-    if (sz > 64 || mcnt > 32) continue;
+    if (sz > 64) continue;
     sb_printf(&fields, "    .field ");
     emit_pir_field_type_ref(&fields, m->ty, lay_al, depth);
     sb_printf(&fields, "\n");
@@ -664,7 +678,7 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
     sb_free(&sb);
     return res;
   }
-  if (sz > 64 || mcnt > 32) {
+  if (sz > 64) {
     sb_free(&fields);
     return emit_opaque_agg_def(sz, elem_al, al, false);
   }
@@ -2318,23 +2332,31 @@ static PirVal gen_funcall(Node *node) {
   }
 
   /* Promote narrow _BitInt arguments to i32 when required by Darwin ARM64 ABI
-   * or when passed as variadic arguments (where PIR carries no signext tag). */
+   * or to C `int` (i16 on 16-bit targets, i32 otherwise) when passed as variadic
+   * arguments (where PIR carries no signext tag). */
   {
+    int pir_int_bytes = (int)ty_int->size;
+    int va_min_bits = pir_int_bytes * 8;
+    const char *va_int_ty = (pir_int_bytes == 2) ? "i16" : "i32";
     int p_idx = 0;
     for (int i = 0; i < arg_cnt; i++) {
       if (arg_tys[i]->size <= 0 && is_agg_ty(arg_tys[i]))
         continue;
       bool is_va_extra = sig_fnty->is_variadic && p_idx >= fixed_cnt;
-      if (!is_mem_val_ty(arg_tys[i]) &&
-          (is_darwin_a64_bitint_i32_abi(arg_tys[i]) ||
-           (is_va_extra && arg_tys[i]->kind == TY_BITINT && arg_tys[i]->bit_cnt < 32)) &&
-          strcmp(arg_vals[i].ty, "i32") != 0) {
-        ensure_open_block();
-        int ext = new_tid();
-        sb_printf(&fc->body_sb, "    %%t%d = %s.i32 %%t%d\n", ext,
-                  arg_tys[i]->is_unsigned ? "zext" : "sext", arg_vals[i].id);
-        arg_vals[i].id = ext;
-        arg_vals[i].ty = "i32";
+      if (!is_mem_val_ty(arg_tys[i])) {
+        const char *promo_ty = NULL;
+        if (is_darwin_a64_bitint_i32_abi(arg_tys[i]))
+          promo_ty = "i32";
+        else if (is_va_extra && arg_tys[i]->kind == TY_BITINT && arg_tys[i]->bit_cnt < va_min_bits)
+          promo_ty = va_int_ty;
+        if (promo_ty && strcmp(arg_vals[i].ty, promo_ty) != 0) {
+          ensure_open_block();
+          int ext = new_tid();
+          sb_printf(&fc->body_sb, "    %%t%d = %s.%s %%t%d\n", ext,
+                    arg_tys[i]->is_unsigned ? "zext" : "sext", promo_ty, arg_vals[i].id);
+          arg_vals[i].id = ext;
+          arg_vals[i].ty = promo_ty;
+        }
       }
       p_idx++;
     }
@@ -4092,6 +4114,8 @@ static const char *dbg_get_type_id(Type *ty) {
   /* Peel CVR qualifiers one layer at a time (Q_ATOMIC is non-DWARF qualifier, ignored). */
   if (ty->qual & (Q_RESTRICT | Q_VOLATILE | Q_CONST)) {
     Type copy = *ty;
+    if (!copy.origin)
+      copy.origin = ty;
     if (ty->qual & Q_RESTRICT) {
       copy.qual &= ~Q_RESTRICT;
       const char *base_id = dbg_get_type_id(&copy);
@@ -4355,7 +4379,10 @@ void emit_text(Obj *fn) {
     sb_printf(&ctx.dbg_fn_sb, ".dbg_proc %s, name=", sp_id);
     sb_emit_escaped_str(&ctx.dbg_fn_sb, fn->name ? fn->name : "");
     sb_printf(&ctx.dbg_fn_sb, ", link=");
-    sb_emit_escaped_str(&ctx.dbg_fn_sb, pir_sym_name(fn));
+    const char *dbg_link = pir_sym_name(fn);
+    if (dbg_link && dbg_link[0] == '\x01')
+      dbg_link++;
+    sb_emit_escaped_str(&ctx.dbg_fn_sb, dbg_link);
     sb_printf(&ctx.dbg_fn_sb, ", file=%d, line=%d, type=%s, scope=!cu0\n",
               ctx.dbg_fn_fid, ctx.dbg_fn_line, fty_id);
   }

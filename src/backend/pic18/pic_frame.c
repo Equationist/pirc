@@ -233,9 +233,9 @@ static void pic_peephole_block(MBlock *blk) {
                 }
             }
 
-            /* Pattern 6: ADDI rT, SP/FP, k (or MOV rT, SP/FP); LD/ST ..., rT, disp with rT dead
+            /* Pattern 6: ADDI(w=2) rT, SP/FP, k (or MOV rT, SP/FP); LD/ST ..., rT, disp with rT dead
              * -> direct LD/ST ..., SP/FP, k+disp (uses PLUSW1 / MOVIW k[FSR1]!). */
-            if ((ins->op == MI_AVR_ADDI || ins->op == MI_AVR_MOV) &&
+            if (((ins->op == MI_AVR_ADDI && ins->width == 2u) || ins->op == MI_AVR_MOV) &&
                 (ins->ops[1].u.preg == PIC_SP || ins->ops[1].u.preg == PIC_FP) &&
                 (nxt->op == MI_AVR_LD || nxt->op == MI_AVR_ST)) {
                 MPReg rT   = ins->ops[0].u.preg;
@@ -394,7 +394,8 @@ bool pir_pic_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint8_t w = (ins.width == 1u) ? 1u : 2u;
                 MInst ld = minst_make_3(MI_AVR_LD, w, loc,
                     mop_preg_def(ins.ops[0].u.preg), mop_preg_use(frame_base), mop_imm(off));
-                ld.aux_width = w;
+                ld.aux_width   = w;
+                ld.is_volatile = ins.is_volatile;
                 PIR_VEC_PUSH(&out, ld);
                 continue;
             }
@@ -404,7 +405,8 @@ bool pir_pic_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint8_t w = (ins.width == 1u) ? 1u : 2u;
                 MInst st = minst_make_3(MI_AVR_ST, w, loc,
                     mop_preg_use(ins.ops[0].u.preg), mop_preg_use(frame_base), mop_imm(off));
-                st.aux_width = w;
+                st.aux_width   = w;
+                st.is_volatile = ins.is_volatile;
                 PIR_VEC_PUSH(&out, st);
                 continue;
             }

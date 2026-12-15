@@ -192,37 +192,47 @@ int32_t __pir_os_path_exists(const char *path) {
     return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
 }
 
+static int32_t pir_win_mkdir_one(const char *path) {
+    if (CreateDirectoryA(path, NULL)) return PIR_OK;
+    DWORD e = GetLastError();
+    if (e == ERROR_ALREADY_EXISTS) {
+        DWORD attr = GetFileAttributesA(path);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            return PIR_OK;
+        }
+        return PIR_ERR_EXIST;
+    }
+    return pir_map_winerr(e);
+}
+
 int32_t __pir_os_mkdir_p(const char *path) {
     if (!path || path[0] == '\0') return PIR_ERR_INVAL;
     size_t len = strlen(path);
     char *buf = (char *)malloc(len + 1u);
     if (!buf) return PIR_ERR_NOMEM;
     memcpy(buf, path, len + 1u);
-    for (size_t i = 1u; i < len; ++i) {
+    while (len > 1u && (buf[len - 1u] == '/' || buf[len - 1u] == '\\')) {
+        if (len == 3u && buf[1] == ':') break;
+        buf[--len] = '\0';
+    }
+    int32_t res = PIR_OK;
+    for (size_t i = 1u; i < len && res == PIR_OK; ++i) {
         if (buf[i] == '/' || buf[i] == '\\') {
             char saved = buf[i];
             buf[i] = '\0';
             if (!(i == 2u && buf[1] == ':')) {
-                if (!CreateDirectoryA(buf, NULL)) {
-                    DWORD e = GetLastError();
-                    if (e != ERROR_ALREADY_EXISTS) {
-                        free(buf);
-                        return pir_map_winerr(e);
-                    }
-                }
+                res = pir_win_mkdir_one(buf);
             }
             buf[i] = saved;
         }
     }
-    if (!CreateDirectoryA(buf, NULL)) {
-        DWORD e = GetLastError();
-        if (e != ERROR_ALREADY_EXISTS) {
-            free(buf);
-            return pir_map_winerr(e);
-        }
+    if (res == PIR_OK &&
+        !((len == 2u && buf[1] == ':') ||
+          (len == 3u && buf[1] == ':' && (buf[2] == '/' || buf[2] == '\\')))) {
+        res = pir_win_mkdir_one(buf);
     }
     free(buf);
-    return PIR_OK;
+    return res;
 }
 
 int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
@@ -243,10 +253,21 @@ int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
         }
         if (i > 0u) cmd[pos++] = ' ';
         cmd[pos++] = '"';
+        size_t bs = 0u;
         for (size_t j = 0u; j < alen; ++j) {
-            if (a[j] == '"') cmd[pos++] = '\\';
-            cmd[pos++] = a[j];
+            if (a[j] == '\\') {
+                bs++;
+            } else if (a[j] == '"') {
+                for (size_t k = 0u; k < bs * 2u + 1u; ++k) cmd[pos++] = '\\';
+                cmd[pos++] = '"';
+                bs = 0u;
+            } else {
+                for (size_t k = 0u; k < bs; ++k) cmd[pos++] = '\\';
+                bs = 0u;
+                cmd[pos++] = a[j];
+            }
         }
+        for (size_t k = 0u; k < bs * 2u; ++k) cmd[pos++] = '\\';
         cmd[pos++] = '"';
     }
     cmd[pos] = '\0';
@@ -263,11 +284,14 @@ int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if ((code & 0x80000000u) != 0u) {
+        return (int32_t)(128u + (code & 0x7Fu));
+    }
     return (int32_t)code;
 }
 
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) {
-    if (!out_path || out_cap < MAX_PATH) return PIR_ERR_INVAL;
+    if (!out_path || out_cap < 24) return PIR_ERR_INVAL;
     char dir[MAX_PATH];
     DWORD dlen = GetTempPathA(MAX_PATH, dir);
     if (dlen == 0 || dlen >= MAX_PATH) return PIR_ERR_GENERIC;
@@ -295,6 +319,7 @@ int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) {
     if (out_buf && out_cap > 0) {
         cap = (out_cap > (int64_t)UINT32_MAX) ? UINT32_MAX : (DWORD)out_cap;
     }
+    SetLastError(0);
     DWORD n = GetEnvironmentVariableA(name, cap ? out_buf : NULL, cap);
     if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return PIR_ERR_NOENT;
     if (cap == 0u) return (n > 0u) ? (int64_t)(n - 1u) : 0;

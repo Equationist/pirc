@@ -72,6 +72,11 @@ void pir_asm_emit_section_directive(FILE *out, const PirModule *mod, const PirTa
                                     const char *custom_sec, PirGlobalSeg seg,
                                     bool has_reloc, bool is_zero, bool is_func);
 
+/* Map an ELF-style custom section name (without ',') to Mach-O SEGMENT,section[,type].
+ * Returns true if matched; *out_type may be NULL for regular/default type. */
+bool pir_asm_map_elf_to_macho_sec(const char *name, bool is_exec, bool is_write, bool is_nobits,
+                                  const char **out_seg, const char **out_sec, const char **out_type);
+
 /* Emit DWARF .file directives, map PirFileId to 1-based DWARF index, and emit deduped .loc. */
 void     pir_asm_emit_dwarf_files(FILE *out, const PirModule *mod);
 uint32_t pir_asm_dwarf_file_num(const PirModule *mod, PirFileId fid);
@@ -116,6 +121,7 @@ typedef struct {
     int32_t      cv_fp_off;
     uint16_t     cv_reg;
     bool         has_pieces;
+    bool         cv_large_func;
 } PirResolvedVarLoc;
 
 /* Standard emitter base context (embed as first field of arch-specific ctx or use directly). */

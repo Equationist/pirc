@@ -1496,17 +1496,20 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             const char *mn_lo = NULL, *mn_hi = NULL;
-            bool is_xchg = false;
-            switch ((unsigned)rop) {
-                case PIR_RMW_XCHG: is_xchg = true; break;
-                case PIR_RMW_ADD:  mn_lo = "ADD";  mn_hi = "ADDC"; break;
-                case PIR_RMW_SUB:  mn_lo = "SUBB"; mn_hi = "SUBB"; break;
-                case PIR_RMW_AND:  mn_lo = "ANL";  mn_hi = "ANL";  break;
-                case PIR_RMW_OR:   mn_lo = "ORL";  mn_hi = "ORL";  break;
-                case PIR_RMW_XOR:  mn_lo = "XRL";  mn_hi = "XRL";  break;
-                default:
-                    ctx->asm_err = true;
-                    return;
+            bool is_xchg = false, is_nand = false, is_minmax = false;
+            bool is_signed = false, is_min = false;
+            switch (rop) {
+                case PIR_RMW_XCHG:  is_xchg = true; break;
+                case PIR_RMW_ADD:   mn_lo = "ADD";  mn_hi = "ADDC"; break;
+                case PIR_RMW_SUB:   mn_lo = "SUBB"; mn_hi = "SUBB"; break;
+                case PIR_RMW_AND:   mn_lo = "ANL";  mn_hi = "ANL";  break;
+                case PIR_RMW_OR:    mn_lo = "ORL";  mn_hi = "ORL";  break;
+                case PIR_RMW_XOR:   mn_lo = "XRL";  mn_hi = "XRL";  break;
+                case PIR_RMW_NAND:  mn_lo = "ANL";  mn_hi = "ANL";  is_nand = true; break;
+                case PIR_RMW_MIN_S: is_minmax = true; is_signed = true;  is_min = true;  break;
+                case PIR_RMW_MIN_U: is_minmax = true; is_signed = false; is_min = true;  break;
+                case PIR_RMW_MAX_S: is_minmax = true; is_signed = true;  is_min = false; break;
+                case PIR_RMW_MAX_U: is_minmax = true; is_signed = false; is_min = false; break;
             }
             state_reset_all(ctx);
             fprintf(out, "\tPUSH 0xA8\n\tCLR 0xAF\n");
@@ -1516,9 +1519,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tMOV %s, #0\n", reg_op(d, true));
                 if (is_xchg) {
                     fprintf(out, "\tMOV A, %s\n", reg_op(v, false));
+                } else if (is_minmax) {
+                    uint32_t seq = ctx->local_seq++;
+                    fprintf(out, "\tCLR C\n\tSUBB A, %s\n", reg_op(v, false));
+                    if (is_signed) {
+                        fprintf(out, "\tJNB 0xD2, %srmwnov_%u\n\tCPL 0xE7\n%srmwnov_%u:\n",
+                                lp, seq, lp, seq);
+                        fprintf(out, "\t%s 0xE7, %srmwold_%u\n",
+                                is_min ? "JB" : "JNB", lp, seq);
+                    } else {
+                        fprintf(out, "\t%s %srmwold_%u\n",
+                                is_min ? "JC" : "JNC", lp, seq);
+                    }
+                    fprintf(out, "\tMOV A, %s\n\tSJMP %srmwd_%u\n",
+                            reg_op(v, false), lp, seq);
+                    fprintf(out, "%srmwold_%u:\n\tMOV A, %s\n%srmwd_%u:\n",
+                            lp, seq, reg_op(d, false), lp, seq);
                 } else {
                     if (rop == PIR_RMW_SUB) fprintf(out, "\tCLR C\n");
                     fprintf(out, "\t%s A, %s\n", mn_lo, reg_op(v, false));
+                    if (is_nand) fprintf(out, "\tCPL A\n");
                 }
                 fprintf(out, "\tMOVX @DPTR, A\n\tPOP 0xA8\n");
                 state_reset_all(ctx);
@@ -1529,12 +1549,37 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             if (is_xchg) {
                 fprintf(out, "\tMOV 0x%02X, %s\n\tMOV 0x%02X, %s\n",
                         (unsigned)I8051_T0, reg_dir(v, false), (unsigned)I8051_T1, reg_dir(v, true));
+            } else if (is_minmax) {
+                uint32_t seq = ctx->local_seq++;
+                fprintf(out, "\tCLR C\n\tMOV A, %s\n\tSUBB A, %s\n",
+                        reg_op(d, false), reg_op(v, false));
+                fprintf(out, "\tMOV A, %s\n\tSUBB A, %s\n",
+                        reg_op(d, true), reg_op(v, true));
+                if (is_signed) {
+                    fprintf(out, "\tJNB 0xD2, %srmwnov_%u\n\tCPL 0xE7\n%srmwnov_%u:\n",
+                            lp, seq, lp, seq);
+                    fprintf(out, "\t%s 0xE7, %srmwold_%u\n",
+                            is_min ? "JB" : "JNB", lp, seq);
+                } else {
+                    fprintf(out, "\t%s %srmwold_%u\n",
+                            is_min ? "JC" : "JNC", lp, seq);
+                }
+                fprintf(out, "\tMOV 0x%02X, %s\n\tMOV 0x%02X, %s\n\tSJMP %srmwd_%u\n",
+                        (unsigned)I8051_T0, reg_dir(v, false),
+                        (unsigned)I8051_T1, reg_dir(v, true), lp, seq);
+                fprintf(out, "%srmwold_%u:\n\tMOV 0x%02X, %s\n\tMOV 0x%02X, %s\n%srmwd_%u:\n",
+                        lp, seq, (unsigned)I8051_T0, reg_dir(d, false),
+                        (unsigned)I8051_T1, reg_dir(d, true), lp, seq);
             } else {
                 if (rop == PIR_RMW_SUB) fprintf(out, "\tCLR C\n");
-                fprintf(out, "\tMOV A, %s\n\t%s A, %s\n\tMOV 0x%02X, A\n",
-                        reg_op(d, false), mn_lo, reg_op(v, false), (unsigned)I8051_T0);
-                fprintf(out, "\tMOV A, %s\n\t%s A, %s\n\tMOV 0x%02X, A\n",
-                        reg_op(d, true), mn_hi, reg_op(v, true), (unsigned)I8051_T1);
+                fprintf(out, "\tMOV A, %s\n\t%s A, %s\n",
+                        reg_op(d, false), mn_lo, reg_op(v, false));
+                if (is_nand) fprintf(out, "\tCPL A\n");
+                fprintf(out, "\tMOV 0x%02X, A\n", (unsigned)I8051_T0);
+                fprintf(out, "\tMOV A, %s\n\t%s A, %s\n",
+                        reg_op(d, true), mn_hi, reg_op(v, true));
+                if (is_nand) fprintf(out, "\tCPL A\n");
+                fprintf(out, "\tMOV 0x%02X, A\n", (unsigned)I8051_T1);
             }
             state_reset_all(ctx);
             emit_load_dptr(ctx, p, 0);

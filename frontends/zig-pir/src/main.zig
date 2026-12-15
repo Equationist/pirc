@@ -248,7 +248,7 @@ fn writeFileAll(io: Io, path: []const u8, data: []const u8) !void {
     try file.writeStreamingAll(io, data);
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main(init: std.process.Init.Minimal) !u8 {
     const root_gpa = std.heap.smp_allocator;
     var io_impl: Io.Threaded = .init(root_gpa, .{
         .stack_size = thread_stack_size,
@@ -282,7 +282,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             opts.run_interp = true;
         } else if (mem.eql(u8, arg, "-c")) {
             opts.compile_only = true;
-        } else if (mem.eql(u8, arg, "-O0") or mem.eql(u8, arg, "-O1") or mem.eql(u8, arg, "-O2")) {
+        } else if (mem.eql(u8, arg, "-O0") or mem.eql(u8, arg, "-O1") or mem.eql(u8, arg, "-O2") or mem.eql(u8, arg, "-O3")) {
             opts.opt_level = arg;
         } else if (mem.eql(u8, arg, "-o") and i + 1 < args.len) {
             i += 1;
@@ -311,7 +311,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 \\  --zig-mode=<mode>      Zig optimize mode (Debug|ReleaseSafe|ReleaseFast|ReleaseSmall)
                 \\  --zig-lib=<dir>        Path to upstream Zig lib/ directory
                 \\  --pirc=<path>          Path to pirc binary (or PIRC env var)
-                \\  -O0 | -O1 | -O2        pirc optimization level (default: -O0)
+                \\  -O0 | -O1 | -O2 | -O3  pirc optimization level (default: -O0)
                 \\  -S | --emit-asm        Emit target assembly via pirc
                 \\  -c                     Compile to native object file (.o) via pirc
                 \\  -o <file>              Output path
@@ -319,7 +319,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 \\  --interp               Execute emitted PIR via pirc --interp
                 \\
             , .{});
-            return;
+            return 0;
         } else if (!mem.startsWith(u8, arg, "-")) {
             opts.input_path = arg;
         } else {
@@ -432,7 +432,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         var stderr_w = Io.File.stderr().writer(io, &stderr_buf);
         try error_bundle.renderToWriter(.{}, &stderr_w.interface);
         try stderr_w.interface.flush();
-        std.process.exit(1);
+        return 1;
     }
 
     const zcu = comp.zcu orelse std.process.fatal("no ZCU produced", .{});
@@ -492,11 +492,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try stdout_w.interface.writeAll(pir_text);
             try stdout_w.interface.flush();
         }
-        return;
+        return 0;
     }
 
-    // Write temporary .pir file for pirc invocation.
-    const tmp_base = try std.fmt.allocPrint(arena, "{s}.zigpir.tmp", .{opts.output_path orelse std.fs.path.stem(input_base)});
+    // Write temporary .pir file with PID-unique filename so parallel builds do not collide
+    // and defers clean up on both success and error returns.
+    const pid = std.c.getpid();
+    const tmp_base = try std.fmt.allocPrint(arena, "{s}.zigpir.{d}.tmp", .{ opts.output_path orelse std.fs.path.stem(input_base), pid });
     const tmp_pir = try std.fmt.allocPrint(arena, "{s}.pir", .{tmp_base});
     try writeFileAll(io, tmp_pir, pir_text);
     defer Io.Dir.cwd().deleteFile(io, tmp_pir) catch {};
@@ -504,29 +506,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const target_arg = try std.fmt.allocPrint(arena, "--target={s}", .{canonical_triple});
 
     if (opts.verify_hir) {
-        const rc = try runSubprocess(io, &.{ pirc, "--verify-hir", tmp_pir });
-        if (rc != 0) std.process.exit(rc);
-        return;
+        return try runSubprocess(io, &.{ pirc, "--verify-hir", tmp_pir });
     }
 
     if (opts.run_interp) {
-        const rc = try runSubprocess(io, &.{ pirc, "--interp", opts.opt_level, tmp_pir });
-        if (rc != 0) std.process.exit(rc);
-        return;
+        return try runSubprocess(io, &.{ pirc, "--interp", opts.opt_level, tmp_pir });
     }
 
     if (opts.emit_asm) {
         const out_s = opts.output_path orelse try std.fmt.allocPrint(arena, "{s}.s", .{std.fs.path.stem(input_base)});
-        const rc = try runSubprocess(io, &.{ pirc, target_arg, opts.opt_level, "-S", tmp_pir, "-o", out_s });
-        if (rc != 0) std.process.exit(rc);
-        return;
+        return try runSubprocess(io, &.{ pirc, target_arg, opts.opt_level, "-S", tmp_pir, "-o", out_s });
     }
 
     if (opts.compile_only) {
         const out_o = opts.output_path orelse try std.fmt.allocPrint(arena, "{s}.o", .{std.fs.path.stem(input_base)});
-        const rc = try runSubprocess(io, &.{ pirc, target_arg, opts.opt_level, "-c", tmp_pir, "-o", out_o });
-        if (rc != 0) std.process.exit(rc);
-        return;
+        return try runSubprocess(io, &.{ pirc, target_arg, opts.opt_level, "-c", tmp_pir, "-o", out_o });
     }
 
     // Default: compile to native object via pirc and link executable via cc.
@@ -534,7 +528,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer Io.Dir.cwd().deleteFile(io, tmp_obj) catch {};
 
     const pirc_rc = try runSubprocess(io, &.{ pirc, target_arg, opts.opt_level, "-c", tmp_pir, "-o", tmp_obj });
-    if (pirc_rc != 0) std.process.exit(pirc_rc);
+    if (pirc_rc != 0) return pirc_rc;
 
     const out_exe = opts.output_path orelse "a.out";
     var link_argv: std.ArrayList([]const u8) = .empty;
@@ -549,6 +543,5 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try link_argv.appendSlice(gpa, &.{ tmp_obj, "-o", out_exe, "-lm" });
 
-    const link_rc = try runSubprocess(io, link_argv.items);
-    if (link_rc != 0) std.process.exit(link_rc);
+    return try runSubprocess(io, link_argv.items);
 }

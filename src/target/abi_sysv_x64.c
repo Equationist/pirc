@@ -210,9 +210,11 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
         out->fp_used   = 0u;
         return;
     }
+    bool forced_mem = pir_abi_is_forced_memory(mod, agg_ty);
     if (ly.size > 16u) {
-        if ((ly.size == 32u && target->caps.max_simd_bits >= 256u) ||
-            (ly.size == 64u && target->caps.max_simd_bits >= 512u)) {
+        if (!forced_mem &&
+            ((ly.size == 32u && target->caps.max_simd_bits >= 256u) ||
+             (ly.size == 64u && target->caps.max_simd_bits >= 512u))) {
             SysvAggWalk w2;
             run_walk_sysv(mod, target, agg_ty, &w2);
             if (!w2.unaligned && w2.single_wide_vec && w2.non_wide_leaves == 0u &&
@@ -239,6 +241,13 @@ static void classify_sysv_agg(const PirModule *mod, const PirTargetSpec *target,
         out->gp_used           = 0u;
         out->stack_byval_size  = ly.size;
         out->stack_byval_align = byval_al;
+        return;
+    }
+    if (forced_mem) {
+        out->kind              = PIR_ABI_INDIRECT;
+        out->gp_used           = 0u;
+        out->stack_byval_size  = ly.size;
+        out->stack_byval_align = ly.align;
         return;
     }
     SysvAggWalk w;

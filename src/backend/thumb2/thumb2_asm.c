@@ -51,7 +51,7 @@ static bool t2_is_lo(MPReg r) {
 static MPReg pick_tmp(MPReg avoid1, MPReg avoid2) {
     if (T2_R12 != avoid1 && T2_R12 != avoid2) return T2_R12;
     if (T2_R11 != avoid1 && T2_R11 != avoid2) return T2_R11;
-    return T2_R10;
+    abort();
 }
 
 static bool t2_is_mod_imm(uint32_t v) {

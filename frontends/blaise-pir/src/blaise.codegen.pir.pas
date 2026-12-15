@@ -188,6 +188,8 @@ type
     function  EmitAnonMethodExpr(AE: TAnonMethodExpr; const ADstPtr: string): string;
     function  EmitArrayLiteralExpr(AE: TArrayLiteralExpr; const ADstPtr: string): string;
     function  EmitBuiltinFuncExpr(AE: TFuncCallExpr; out AHandled: Boolean): string;
+    procedure EmitOpenArrayArg(AArgExpr: TASTExpr; AParamType: TTypeDesc;
+                               out APtrVal, AHiVal: string);
     function  EmitDirectCall(ADecl: TMethodDecl; const ASelfPtr, AEnvPtr, ASretPtr: string;
                              AArgs: TObjectList; AIsVirtual: Boolean = False;
                              AVSlot: Int = -1; AIntfItabPtr: string = '';
@@ -945,7 +947,7 @@ begin
   { String -> Byte/Int (e.g. PChar[i] := Chr(0)) }
   if (ASrcTy <> nil) and ASrcTy.IsString() and ((DT = 'i8') or (DT = 'i16') or (DT = 'i32') or (DT = 'i64')) then
   begin
-    Result := EmitCallVal('_OrdAt', '(%s: ptr, %i: i64) : i32, cc "c"', 'i32', AVal + ', 0');
+    Result := EmitCallVal('_OrdAt', '(%s: ptr, %i: i64) : i32, cc "c", signext', 'i32', AVal + ', 0');
     Exit(CoerceIntWidth(Result, 'i32', DT, IsUnsignedIntType(ADstTy)));
   end;
   { Ptr <-> Int }
@@ -1340,7 +1342,7 @@ begin
   HookNm := DynElemHookName(AElemType);
   if HookNm <> '' then
   begin
-    DeclRt(HookNm, '(%d: ptr, %n: i64, %r: i32) : void, cc "c"');
+    DeclRt(HookNm, '(%d: ptr, %n: i64, %r: i32 signext) : void, cc "c"');
     Result := FW.FreshTmp('hk');
     EmitI(Result + ' = addr ' + PirSym(HookNm));
   end
@@ -2870,7 +2872,7 @@ begin
       FCurDbgScope := SpId;
     end;
 
-    EmitCallVoid('_SetArgs', '(%argc: i32, %argv: ptr) : void, cc "c"', '%argc, %argv');
+    EmitCallVoid('_SetArgs', '(%argc: i32 signext, %argv: ptr) : void, cc "c"', '%argc, %argv');
     EmitCallVoid('_BlaiseInit', '() : void, cc "c"', '');
     if FDebugMode then
       EmitCallVoid('_LeakTrackerEnable', '() : void, cc "c"', '');
@@ -2894,13 +2896,14 @@ begin
     end;
 
     EmitL(FCurEpilogueLbl);
+    EmitScopeExitReleases();
     { Release program globals, then finalize units in reverse order }
     EmitGlobalReleases(AProg.Block);
     for I := FUnitFinis.Count - 1 downto 0 do
       EmitI('call ' + PirSym(FUnitFinis.Strings[I]) + '()');
     EmitI('ret 0');
 
-    MainHdr := '.proc export @main (%argc: i32, %argv: ptr) : i32, cc "c"';
+    MainHdr := '.proc export @main (%argc: i32 signext, %argv: ptr) : i32, cc "c", signext';
     if FCurDbgScope <> '' then
       MainHdr := MainHdr + ', !dbg ' + FCurDbgScope;
     FW.EmitFuncLine(MainHdr);
@@ -3553,7 +3556,8 @@ begin
           Result := SretBuf;
         end
         else
-          Result := EmitCallVal(Tmp, '(%self: ptr) : ' + PirScalarType(AE.ResolvedType) + ', cc "c"',
+          Result := EmitCallVal(Tmp, '(%self: ptr) : ' + PirScalarType(AE.ResolvedType) + ', cc "c"' +
+                                PirSmallIntRetExtAttr(AE.ResolvedType),
                                 PirScalarType(AE.ResolvedType), BasePtr);
       end;
     finally
@@ -3665,7 +3669,7 @@ begin
     ElemSz := PirTypeByteSize(TDynArrayTypeDesc(ResT).ElementType);
     HookArg := EmitDynElemHookArg(TDynArrayTypeDesc(ResT).ElementType);
     Result := EmitCallVal('_DynArrayConcat',
-                          '(%a: ptr, %b: ptr, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+                          '(%a: ptr, %b: ptr, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                           LVal + ', ' + RVal + ', ' + IntToStr(ElemSz) + ', ' + HookArg);
     Exit;
   end;
@@ -3705,13 +3709,13 @@ begin
       Exit(EmitCallVal('_StringConcat', '(%a: ptr, %b: ptr) : ptr, cc "c"', 'ptr', LVal + ', ' + RVal));
     if (AE.Op = boEQ) or (AE.Op = boNE) then
     begin
-      Tmp := EmitCallVal('_StringEquals', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32', LVal + ', ' + RVal);
+      Tmp := EmitCallVal('_StringEquals', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32', LVal + ', ' + RVal);
       Result := FW.FreshTmp('se');
       if AE.Op = boEQ then EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0')
       else EmitI(Result + ' = cmp_eq.i32 ' + Tmp + ', 0');
       Exit;
     end;
-    Tmp := EmitCallVal('_StringCompare', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32', LVal + ', ' + RVal);
+    Tmp := EmitCallVal('_StringCompare', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32', LVal + ', ' + RVal);
     Result := FW.FreshTmp('sc');
     case AE.Op of
       boLT: EmitI(Result + ' = cmp_lt_s.i32 ' + Tmp + ', 0');
@@ -3745,7 +3749,7 @@ begin
     begin
       BitShift := CoerceIntWidth(Tmp, RTyStr, 'i32', True);
       ElemSz := TSetTypeDesc(RT).RawByteSize();
-      Res := EmitCallVal('_SetIn', '(%s: ptr, %o: i32, %n: i32) : i32, cc "c"', 'i32',
+      Res := EmitCallVal('_SetIn', '(%s: ptr, %o: i32 signext, %n: i32 signext) : i32, cc "c", signext', 'i32',
                          RVal + ', ' + BitShift + ', ' + IntToStr(ElemSz));
       Mask := FW.FreshTmp('ib');
       EmitI(Mask + ' = cmp_ne.i32 ' + Res + ', 0');
@@ -3783,27 +3787,27 @@ begin
       boAdd:
         begin
           DstBuf := AllocSlot(ElemSz, 1, 'js');
-          EmitCallVoid('_SetUnion', '(%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"',
+          EmitCallVoid('_SetUnion', '(%d: ptr, %a: ptr, %b: ptr, %n: i32 signext) : void, cc "c"',
                        DstBuf + ', ' + LVal + ', ' + RVal + ', ' + IntToStr(ElemSz));
           Exit(DstBuf);
         end;
       boMul:
         begin
           DstBuf := AllocSlot(ElemSz, 1, 'js');
-          EmitCallVoid('_SetInter', '(%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"',
+          EmitCallVoid('_SetInter', '(%d: ptr, %a: ptr, %b: ptr, %n: i32 signext) : void, cc "c"',
                        DstBuf + ', ' + LVal + ', ' + RVal + ', ' + IntToStr(ElemSz));
           Exit(DstBuf);
         end;
       boSub:
         begin
           DstBuf := AllocSlot(ElemSz, 1, 'js');
-          EmitCallVoid('_SetDiff', '(%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"',
+          EmitCallVoid('_SetDiff', '(%d: ptr, %a: ptr, %b: ptr, %n: i32 signext) : void, cc "c"',
                        DstBuf + ', ' + LVal + ', ' + RVal + ', ' + IntToStr(ElemSz));
           Exit(DstBuf);
         end;
       boEQ, boNE:
         begin
-          Tmp := EmitCallVal('_SetEqual', '(%a: ptr, %b: ptr, %n: i32) : i32, cc "c"', 'i32',
+          Tmp := EmitCallVal('_SetEqual', '(%a: ptr, %b: ptr, %n: i32 signext) : i32, cc "c", signext', 'i32',
                              LVal + ', ' + RVal + ', ' + IntToStr(ElemSz));
           Result := FW.FreshTmp('je');
           if AE.Op = boEQ then EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0')
@@ -3812,7 +3816,7 @@ begin
         end;
       boLE:
         begin
-          Tmp := EmitCallVal('_SetSubset', '(%a: ptr, %b: ptr, %n: i32) : i32, cc "c"', 'i32',
+          Tmp := EmitCallVal('_SetSubset', '(%a: ptr, %b: ptr, %n: i32 signext) : i32, cc "c", signext', 'i32',
                              LVal + ', ' + RVal + ', ' + IntToStr(ElemSz));
           Result := FW.FreshTmp('jsu');
           EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
@@ -3820,7 +3824,7 @@ begin
         end;
       boGE:
         begin
-          Tmp := EmitCallVal('_SetSubset', '(%a: ptr, %b: ptr, %n: i32) : i32, cc "c"', 'i32',
+          Tmp := EmitCallVal('_SetSubset', '(%a: ptr, %b: ptr, %n: i32 signext) : i32, cc "c", signext', 'i32',
                              RVal + ', ' + LVal + ', ' + IntToStr(ElemSz));
           Result := FW.FreshTmp('jsu');
           EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
@@ -3963,6 +3967,14 @@ begin
         EmitI(Result + ' = sub.i64 ' + Tmp + ', ' + Res);
         if (ResT <> nil) and (PirScalarType(ResT) <> 'i64') then
           Result := CoerceIntWidth(Result, 'i64', PirScalarType(ResT), False);
+        Exit;
+      end;
+      { int + ptr -> swap operands so ptr is base and int is offset }
+      if (AE.Op = boAdd) and (not IsPtrScalarType(LT)) and IsPtrScalarType(RT) then
+      begin
+        Tmp := CoerceIntWidth(LVal, PirScalarType(LT), 'i64', IsUnsignedIntType(LT));
+        Result := FW.FreshTmp('pa');
+        EmitI(Result + ' = ptr_add.i64 ' + RVal + ', ' + Tmp);
         Exit;
       end;
       { ptr +/- int }
@@ -4296,66 +4308,7 @@ begin
       { Open-array parameter: pass (data_ptr, high_index) }
       if IsOAP then
       begin
-        ArgTy := ArgExpr.ResolvedType;
-        if (ArgExpr is TArrayLiteralExpr) then
-        begin
-          AL := TArrayLiteralExpr(ArgExpr);
-          if (PTy <> nil) and (PTy.Kind = tyOpenArray) then
-            ElemSz := PirTypeByteSize(TOpenArrayTypeDesc(PTy).ElementType)
-          else
-            ElemSz := 8;
-          if AL.Elements.Count = 0 then
-          begin
-            PtrVal := 'null';
-            HiVal := '-1';
-          end
-          else
-          begin
-            TmpBuf := AllocSlot(AL.Elements.Count * ElemSz, 8, 'oa');
-            for J := 0 to AL.Elements.Count - 1 do
-            begin
-              if J = 0 then EP := TmpBuf
-              else
-              begin
-                EP := FW.FreshTmp('oae');
-                EmitI(EP + ' = ptr_add.i64 ' + TmpBuf + ', ' + IntToStr(J * ElemSz) + ' [inbounds]');
-              end;
-              if (PTy <> nil) and (PTy.Kind = tyOpenArray) then
-                EmitExprInto(TASTExpr(AL.Elements.Items[J]), EP, TOpenArrayTypeDesc(PTy).ElementType)
-              else
-                EmitExprInto(TASTExpr(AL.Elements.Items[J]), EP, TASTExpr(AL.Elements.Items[J]).ResolvedType);
-            end;
-            PtrVal := TmpBuf;
-            HiVal := IntToStr(AL.Elements.Count - 1);
-          end;
-        end
-        else if (ArgTy <> nil) and (ArgTy.Kind = tyStaticArray) then
-        begin
-          SAT := TStaticArrayTypeDesc(ArgTy);
-          PtrVal := EmitLValueAddr(ArgExpr, ArgTy);
-          HiVal := IntToStr(SAT.HighBound - SAT.LowBound);
-        end
-        else if (ArgTy <> nil) and (ArgTy.Kind = tyDynArray) then
-        begin
-          PtrVal := EmitExpr(ArgExpr);
-          EVal := EmitCallVal('_DynArrayLength', '(%p: ptr) : i64, cc "c"', 'i64', PtrVal);
-          HiVal := FW.FreshTmp('hi');
-          EmitI(HiVal + ' = sub.i64 ' + EVal + ', 1');
-        end
-        else if (ArgTy <> nil) and (ArgTy.Kind = tyOpenArray) and (ArgExpr is TIdentExpr) then
-        begin
-          PtrVal := LoadScalar(VarAddr(TIdentExpr(ArgExpr).Name, False, ''), FSymTable.TypePointer);
-          Slot := FindLocal(TIdentExpr(ArgExpr).Name + '_high');
-          if Slot <> nil then
-            HiVal := LoadScalar(Slot.SlotReg, FSymTable.TypeInt64)
-          else
-            HiVal := '-1';
-        end
-        else
-        begin
-          PtrVal := EmitExpr(ArgExpr);
-          HiVal := '0';
-        end;
+        EmitOpenArrayArg(ArgExpr, PTy, PtrVal, HiVal);
         ArgsSB.Append(PtrVal + ', ' + HiVal);
         SigSB.Append('ptr, i64');
         KeySB.Append('oa_');
@@ -4520,11 +4473,83 @@ begin
   end;
 end;
 
+procedure TCodeGenPIR.EmitOpenArrayArg(AArgExpr: TASTExpr; AParamType: TTypeDesc;
+                                       out APtrVal, AHiVal: string);
+var
+  ArgTy: TTypeDesc;
+  AL: TArrayLiteralExpr;
+  SAT: TStaticArrayTypeDesc;
+  Slot: TLocalSlot;
+  ElemSz, J: Int;
+  TmpBuf, EP, EVal: string;
+begin
+  ArgTy := AArgExpr.ResolvedType;
+  if (AArgExpr is TArrayLiteralExpr) then
+  begin
+    AL := TArrayLiteralExpr(AArgExpr);
+    if (AParamType <> nil) and (AParamType.Kind = tyOpenArray) then
+      ElemSz := PirTypeByteSize(TOpenArrayTypeDesc(AParamType).ElementType)
+    else
+      ElemSz := 8;
+    if AL.Elements.Count = 0 then
+    begin
+      APtrVal := 'null';
+      AHiVal := '-1';
+    end
+    else
+    begin
+      TmpBuf := AllocSlot(AL.Elements.Count * ElemSz, 8, 'oa');
+      for J := 0 to AL.Elements.Count - 1 do
+      begin
+        if J = 0 then EP := TmpBuf
+        else
+        begin
+          EP := FW.FreshTmp('oae');
+          EmitI(EP + ' = ptr_add.i64 ' + TmpBuf + ', ' + IntToStr(J * ElemSz) + ' [inbounds]');
+        end;
+        if (AParamType <> nil) and (AParamType.Kind = tyOpenArray) then
+          EmitExprInto(TASTExpr(AL.Elements.Items[J]), EP, TOpenArrayTypeDesc(AParamType).ElementType)
+        else
+          EmitExprInto(TASTExpr(AL.Elements.Items[J]), EP, TASTExpr(AL.Elements.Items[J]).ResolvedType);
+      end;
+      APtrVal := TmpBuf;
+      AHiVal := IntToStr(AL.Elements.Count - 1);
+    end;
+  end
+  else if (ArgTy <> nil) and (ArgTy.Kind = tyStaticArray) then
+  begin
+    SAT := TStaticArrayTypeDesc(ArgTy);
+    APtrVal := EmitLValueAddr(AArgExpr, ArgTy);
+    AHiVal := IntToStr(SAT.HighBound - SAT.LowBound);
+  end
+  else if (ArgTy <> nil) and (ArgTy.Kind = tyDynArray) then
+  begin
+    APtrVal := EmitExpr(AArgExpr);
+    EVal := EmitCallVal('_DynArrayLength', '(%p: ptr) : i64, cc "c"', 'i64', APtrVal);
+    AHiVal := FW.FreshTmp('hi');
+    EmitI(AHiVal + ' = sub.i64 ' + EVal + ', 1');
+  end
+  else if (ArgTy <> nil) and (ArgTy.Kind = tyOpenArray) and (AArgExpr is TIdentExpr) then
+  begin
+    APtrVal := LoadScalar(VarAddr(TIdentExpr(AArgExpr).Name, False, ''), FSymTable.TypePointer);
+    Slot := FindLocal(TIdentExpr(AArgExpr).Name + '_high');
+    if Slot <> nil then
+      AHiVal := LoadScalar(Slot.SlotReg, FSymTable.TypeInt64)
+    else
+      AHiVal := '-1';
+  end
+  else
+  begin
+    APtrVal := EmitExpr(AArgExpr);
+    AHiVal := '0';
+  end;
+end;
+
 function TCodeGenPIR.EmitProcVarCall(const ACalleePtr: string; AProcType: TProceduralTypeDesc;
                                      const ASretPtr: string; AArgs: TObjectList): string;
 var
   IsFat, RetIsAgg, First: Boolean;
-  CodePtr, DataPtr, Slot8, SigName, SigBody, RetPirTy, Val, PtrVal: string;
+  CodePtr, DataPtr, Slot8, SigName, SigBody, RetPirTy, Val, PtrVal, HiVal: string;
   ArgsSB: TStringBuilder;
   I: Int;
   P: TProcParamInfo;
@@ -4575,7 +4600,12 @@ begin
         P := nil;
         if I < AProcType.Params.Count then
           P := TProcParamInfo(AProcType.Params.Items[I]);
-        if (P <> nil) and P.IsVarParam then
+        if (P <> nil) and (P.TypeDesc <> nil) and (P.TypeDesc.Kind = tyOpenArray) then
+        begin
+          EmitOpenArrayArg(ArgExpr, P.TypeDesc, PtrVal, HiVal);
+          ArgsSB.Append(PtrVal + ', ' + HiVal);
+        end
+        else if (P <> nil) and P.IsVarParam then
           ArgsSB.Append(EmitLValueAddr(ArgExpr, ArgTy))
         else if (P <> nil) and IsAggType(P.TypeDesc) then
         begin
@@ -4632,7 +4662,7 @@ begin
     EmitI(V0 + ' = addr ' + PirSym('typeinfo_' + CodegenMangle(AE.HasClassAttrClass)));
     V1 := FW.FreshTmp('c2');
     EmitI(V1 + ' = addr ' + PirSym('typeinfo_' + CodegenMangle(AE.HasClassAttrAttr)));
-    Result := EmitCallVal('_HasClassAttribute', '(%c: ptr, %a: ptr) : i8, cc "c"', 'i8', V0 + ', ' + V1);
+    Result := EmitCallVal('_HasClassAttribute', '(%c: ptr, %a: ptr) : i8, cc "c", zeroext', 'i8', V0 + ', ' + V1);
     Exit;
   end;
 
@@ -4825,14 +4855,14 @@ begin
   if IsBuiltinCall(AE, 'Chr') and (A0 <> nil) then
   begin
     V0 := CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger);
-    Result := EmitCallVal('_Chr', '(%n: i32) : ptr, cc "c"', 'ptr', V0);
+    Result := EmitCallVal('_Chr', '(%n: i32 signext) : ptr, cc "c"', 'ptr', V0);
     Exit;
   end;
 
   if IsBuiltinCall(AE, 'UpCase') and (A0 <> nil) then
   begin
     V0 := CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger);
-    Result := EmitCallVal('_UpCase', '(%n: i32) : ptr, cc "c"', 'ptr', V0);
+    Result := EmitCallVal('_UpCase', '(%n: i32 signext) : ptr, cc "c"', 'ptr', V0);
     Exit;
   end;
 
@@ -4933,7 +4963,7 @@ begin
     else
     begin
       V0 := CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger);
-      Result := EmitCallVal('_IntToStr', '(%n: i32) : ptr, cc "c"', 'ptr', V0);
+      Result := EmitCallVal('_IntToStr', '(%n: i32 signext) : ptr, cc "c"', 'ptr', V0);
     end;
     Exit;
   end;
@@ -4963,7 +4993,7 @@ begin
   end;
   if IsBuiltinCall(AE, 'StrToInt') and (A0 <> nil) then
   begin
-    Result := EmitCallVal('_StrToInt', '(%s: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Result := EmitCallVal('_StrToInt', '(%s: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := CoerceScalar(Result, FSymTable.TypeInteger, AE.ResolvedType);
     Exit;
   end;
@@ -4998,22 +5028,22 @@ begin
   end;
   if IsBuiltinCall(AE, 'SameText') and (A0 <> nil) and (A1 <> nil) then
   begin
-    Tmp := EmitCallVal('_StringSameText', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32',
+    Tmp := EmitCallVal('_StringSameText', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32',
                        EmitExpr(A0) + ', ' + EmitExpr(A1));
     Result := FW.FreshTmp('st');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
   end;
   if IsBuiltinCall(AE, 'CompareStr') and (A0 <> nil) and (A1 <> nil) then
-    Exit(CoerceScalar(EmitCallVal('_StringCompare', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32',
+    Exit(CoerceScalar(EmitCallVal('_StringCompare', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32',
                       EmitExpr(A0) + ', ' + EmitExpr(A1)), FSymTable.TypeInteger, AE.ResolvedType));
   if IsBuiltinCall(AE, 'CompareText') and (A0 <> nil) and (A1 <> nil) then
-    Exit(CoerceScalar(EmitCallVal('_StringCompareText', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32',
+    Exit(CoerceScalar(EmitCallVal('_StringCompareText', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32',
                       EmitExpr(A0) + ', ' + EmitExpr(A1)), FSymTable.TypeInteger, AE.ResolvedType));
   if IsBuiltinCall(AE, 'OrdAt') and (A0 <> nil) and (A1 <> nil) then
   begin
     V1 := CoerceScalar(EmitExpr(A1), A1.ResolvedType, FSymTable.TypeInt64);
-    Exit(CoerceScalar(EmitCallVal('_OrdAt', '(%s: ptr, %i: i64) : i32, cc "c"', 'i32',
+    Exit(CoerceScalar(EmitCallVal('_OrdAt', '(%s: ptr, %i: i64) : i32, cc "c", signext', 'i32',
                       EmitExpr(A0) + ', ' + V1), FSymTable.TypeInteger, AE.ResolvedType));
   end;
 
@@ -5029,7 +5059,7 @@ begin
       else V2 := EmitCallVal('_DynArrayLength', '(%p: ptr) : i64, cc "c"', 'i64', V0);
       ElemSz := PirTypeByteSize(TDynArrayTypeDesc(A0.ResolvedType).ElementType);
       HookArg := EmitDynElemHookArg(TDynArrayTypeDesc(A0.ResolvedType).ElementType);
-      Exit(EmitCallVal('_DynArrayCopy', '(%s: ptr, %i: i64, %c: i64, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+      Exit(EmitCallVal('_DynArrayCopy', '(%s: ptr, %i: i64, %c: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                        V0 + ', ' + V1 + ', ' + V2 + ', ' + IntToStr(ElemSz) + ', ' + HookArg));
     end
     else
@@ -5053,7 +5083,7 @@ begin
       AL := TArrayLiteralExpr(A1);
       Cnt := AL.Elements.Count;
       if Cnt = 0 then
-        Exit(EmitCallVal('_StringFormatN', '(%f: ptr, %a: ptr, %c: i32) : ptr, cc "c"', 'ptr',
+        Exit(EmitCallVal('_StringFormatN', '(%f: ptr, %a: ptr, %c: i32 signext) : ptr, cc "c"', 'ptr',
                          V0 + ', null, 0'));
       PairsBuf := AllocSlot(Cnt * 16, 8, 'fm');
       for I := 0 to Cnt - 1 do
@@ -5089,7 +5119,7 @@ begin
         EmitI(Tmp2 + ' = ptr_add.i64 ' + ElemPtr + ', 8 [inbounds]');
         EmitI('store.i64 ' + Tmp + ', ' + Tmp2 + ', align 8');
       end;
-      Exit(EmitCallVal('_StringFormatN', '(%f: ptr, %a: ptr, %c: i32) : ptr, cc "c"', 'ptr',
+      Exit(EmitCallVal('_StringFormatN', '(%f: ptr, %a: ptr, %c: i32 signext) : ptr, cc "c"', 'ptr',
                        V0 + ', ' + PairsBuf + ', ' + IntToStr(Cnt)));
     end;
   end;
@@ -5102,15 +5132,15 @@ begin
     Exit(EmitCallVal('_BlaiseReallocMem', '(%p: ptr, %sz: i64) : ptr, cc "c"', 'ptr',
                      EmitExpr(A0) + ', ' + CoerceScalar(EmitExpr(A1), A1.ResolvedType, FSymTable.TypeInt64)));
   if IsBuiltinCall(AE, 'ParamCount') then
-    Exit(CoerceScalar(EmitCallVal('_ParamCount', '() : i32, cc "c"', 'i32', ''),
+    Exit(CoerceScalar(EmitCallVal('_ParamCount', '() : i32, cc "c", signext', 'i32', ''),
                       FSymTable.TypeInteger, AE.ResolvedType));
   if IsBuiltinCall(AE, 'ParamStr') and (A0 <> nil) then
-    Exit(EmitCallVal('_ParamStr', '(%i: i32) : ptr, cc "c"', 'ptr',
+    Exit(EmitCallVal('_ParamStr', '(%i: i32 signext) : ptr, cc "c"', 'ptr',
                      CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger)));
   if IsBuiltinCall(AE, 'CurrentExceptionMessage') then
     Exit(EmitCallVal('_CurrentExceptionMessage', '() : ptr, cc "c"', 'ptr', ''));
   if IsBuiltinCall(AE, 'GetProcessID') then
-    Exit(CoerceScalar(EmitCallVal('_GetProcessID', '() : i32, cc "c"', 'i32', ''),
+    Exit(CoerceScalar(EmitCallVal('_GetProcessID', '() : i32, cc "c", signext', 'i32', ''),
                       FSymTable.TypeInteger, AE.ResolvedType));
   if IsBuiltinCall(AE, 'GetCurrentDir') then
     Exit(EmitCallVal('_GetCurrentDir', '() : ptr, cc "c"', 'ptr', ''));
@@ -5120,14 +5150,14 @@ begin
     Exit(EmitCallVal('_GetEnvVar', '(%n: ptr) : ptr, cc "c"', 'ptr', EmitExpr(A0)));
   if IsBuiltinCall(AE, 'FileExists') and (A0 <> nil) then
   begin
-    Tmp := EmitCallVal('_FileExists', '(%p: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Tmp := EmitCallVal('_FileExists', '(%p: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := FW.FreshTmp('fe');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
   end;
   if IsBuiltinCall(AE, 'DirectoryExists') and (A0 <> nil) then
   begin
-    Tmp := EmitCallVal('_DirectoryExists', '(%p: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Tmp := EmitCallVal('_DirectoryExists', '(%p: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := FW.FreshTmp('de');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
@@ -5138,7 +5168,7 @@ begin
     Exit(EmitCallVal('_FileAge', '(%p: ptr) : i64, cc "c"', 'i64', EmitExpr(A0)));
   if IsBuiltinCall(AE, 'ForceDirectories') and (A0 <> nil) then
   begin
-    Tmp := EmitCallVal('_ForceDirectories', '(%p: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Tmp := EmitCallVal('_ForceDirectories', '(%p: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := FW.FreshTmp('fd');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
@@ -5160,7 +5190,7 @@ begin
     Exit(EmitCallVal('_ExcludeTrailingPathDelimiter', '(%p: ptr) : ptr, cc "c"', 'ptr', EmitExpr(A0)));
   if IsBuiltinCall(AE, 'RenameFile') and (A0 <> nil) and (A1 <> nil) then
   begin
-    Tmp := EmitCallVal('_RenameFile', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32',
+    Tmp := EmitCallVal('_RenameFile', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32',
                        EmitExpr(A0) + ', ' + EmitExpr(A1));
     Result := FW.FreshTmp('rf');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
@@ -5168,13 +5198,13 @@ begin
   end;
   if IsBuiltinCall(AE, 'SetCurrentDir') and (A0 <> nil) then
   begin
-    Tmp := EmitCallVal('_SetCurrentDir', '(%p: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Tmp := EmitCallVal('_SetCurrentDir', '(%p: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := FW.FreshTmp('cd');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
   end;
   if IsBuiltinCall(AE, 'Exec') and (A0 <> nil) then
-    Exit(CoerceScalar(EmitCallVal('_Exec', '(%c: ptr) : i32, cc "c"', 'i32', EmitExpr(A0)),
+    Exit(CoerceScalar(EmitCallVal('_Exec', '(%c: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0)),
                       FSymTable.TypeInteger, AE.ResolvedType));
   if IsBuiltinCall(AE, 'ListDir') and (A0 <> nil) then
     Exit(EmitCallVal('_ListDir', '(%p: ptr) : ptr, cc "c"', 'ptr', EmitExpr(A0)));
@@ -5184,7 +5214,7 @@ begin
     Exit(EmitCallVal('_ProcessCreate', '() : ptr, cc "c"', 'ptr', ''));
   if IsBuiltinCall(AE, 'ProcessRunning') and (A0 <> nil) then
   begin
-    Tmp := EmitCallVal('_ProcessRunning', '(%h: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    Tmp := EmitCallVal('_ProcessRunning', '(%h: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Result := FW.FreshTmp('pr');
     EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
     Exit;
@@ -5192,7 +5222,7 @@ begin
   if IsBuiltinCall(AE, 'ProcessReadOutput') and (A0 <> nil) then
     Exit(EmitCallVal('_ProcessReadOutput', '(%h: ptr) : ptr, cc "c"', 'ptr', EmitExpr(A0)));
   if IsBuiltinCall(AE, 'ProcessExitCode') and (A0 <> nil) then
-    Exit(CoerceScalar(EmitCallVal('_ProcessExitCode', '(%h: ptr) : i32, cc "c"', 'i32', EmitExpr(A0)),
+    Exit(CoerceScalar(EmitCallVal('_ProcessExitCode', '(%h: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0)),
                       FSymTable.TypeInteger, AE.ResolvedType));
 
   { Typecasts: string(pchar), PChar(str), Pointer(x), Int32(x), Float64(x), TClass(x), ... }
@@ -5317,7 +5347,7 @@ begin
       EmitI(BasePtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(AE.ResolvedClassType, AE.ObjectName)));
     end;
     TIPtr := EmitExpr(TASTExpr(AE.Args.Items[0]));
-    Exit(EmitCallVal('_InheritsFrom', '(%c: ptr, %p: ptr) : i8, cc "c"', 'i8', BasePtr + ', ' + TIPtr));
+    Exit(EmitCallVal('_InheritsFrom', '(%c: ptr, %p: ptr) : i8, cc "c", zeroext', 'i8', BasePtr + ', ' + TIPtr));
   end;
 
   { Built-in ToString }
@@ -5517,7 +5547,7 @@ begin
     begin
       El := TASTExpr(AE.Elements.Items[I]);
       Tmp := CoerceIntWidth(EmitExpr(El), PirScalarType(El.ResolvedType), 'i32', IsUnsignedIntType(El.ResolvedType));
-      EmitCallVoid('_SetInclude', '(%s: ptr, %o: i32, %n: i32) : void, cc "c"',
+      EmitCallVoid('_SetInclude', '(%s: ptr, %o: i32 signext, %n: i32 signext) : void, cc "c"',
                    Dst + ', ' + Tmp + ', ' + IntToStr(ElemSz));
     end;
     Exit(Dst);
@@ -5531,7 +5561,7 @@ begin
     ElemSz := PirTypeByteSize(ElemTy);
     HookArg := EmitDynElemHookArg(ElemTy);
     ArrPtr := EmitCallVal('_DynArraySetLengthM',
-                          '(%p: ptr, %n: i64, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+                          '(%p: ptr, %n: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                           'null, ' + IntToStr(Cnt) + ', ' + IntToStr(ElemSz) + ', ' + HookArg);
     for I := 0 to Cnt - 1 do
     begin
@@ -5762,12 +5792,12 @@ begin
     begin
       EmitInterfaceMetadata(TInterfaceTypeDesc(ISE.ResolvedTargetType), True);
       EmitI(TIPtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(ISE.ResolvedTargetType, ISE.TypeName)));
-      Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', ObjPtr + ', ' + TIPtr);
+      Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', ObjPtr + ', ' + TIPtr);
     end
     else
     begin
       EmitI(TIPtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(ISE.ResolvedTargetType, ISE.TypeName)));
-      Res := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', ObjPtr + ', ' + TIPtr);
+      Res := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', ObjPtr + ', ' + TIPtr);
     end;
     Result := FW.FreshTmp('isb');
     EmitI(Result + ' = cmp_ne.i32 ' + Res + ', 0');
@@ -5790,7 +5820,7 @@ begin
       EmitInterfaceMetadata(TInterfaceTypeDesc(ASE.ResolvedType), True);
       TIPtr := FW.FreshTmp('ti');
       EmitI(TIPtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(ASE.ResolvedType, ASE.TypeName)));
-      Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', ObjPtr + ', ' + TIPtr);
+      Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', ObjPtr + ', ' + TIPtr);
       Cond := FW.FreshTmp('ok');
       EmitI(Cond + ' = cmp_ne.i32 ' + Res + ', 0');
       LOk := FW.FreshLabel('as_ok');
@@ -5819,7 +5849,7 @@ begin
       EmitI('br ' + Cond + ', ' + LOk + ', ' + LFail);
       FBlockTerminated := True;
       EmitL(LFail);
-      Res := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', ObjPtr + ', ' + TIPtr);
+      Res := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', ObjPtr + ', ' + TIPtr);
       Cond := FW.FreshTmp('ok');
       EmitI(Cond + ' = cmp_ne.i32 ' + Res + ', 0');
       EmitI('br ' + Cond + ', ' + LOk + ', ' + LDone);
@@ -5848,7 +5878,7 @@ begin
       EmitInterfaceMetadata(TInterfaceTypeDesc(SUP.ResolvedIntfType), True);
     TIPtr := FW.FreshTmp('ti');
     EmitI(TIPtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(SUP.ResolvedIntfType, SUP.IntfTypeName)));
-    Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', ObjPtr + ', ' + TIPtr);
+    Res := EmitCallVal('_ImplementsInterface', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', ObjPtr + ', ' + TIPtr);
     Cond := FW.FreshTmp('sup');
     EmitI(Cond + ' = cmp_ne.i32 ' + Res + ', 0');
     if SUP.OutVarName <> '' then
@@ -6428,11 +6458,11 @@ procedure TCodeGenPIR.EmitForInStmt(AStmt: TForInStmt);
 var
   BasePtr, LenSlot, IdxSlot, VarAddrReg, LCond, LBody, LStep, LEnd: string;
   IdxVal, LenVal, Cond, Off, ElemPtr, NextI, ElemVal, MaskVal, BitVal, InBit, Tmp: string;
-  ElemTy, CollTy: TTypeDesc;
+  ElemTy, CollTy, EnumTy: TTypeDesc;
   ElemSz: Int;
   LF: TLoopFrame;
   Slot: TLocalSlot;
-  EnumSlot, EnumPtr, MoveOk: string;
+  EnumSlot, EnumPtr, MoveOk, OldEnum: string;
   MoveDecl, CurrDecl, GetEDecl: TMethodDecl;
 begin
   if AStmt.Lowered <> nil then
@@ -6574,7 +6604,7 @@ begin
       if AStmt.SetIsJumbo then
       begin
         Tmp := CoerceIntWidth(IdxVal, 'i64', 'i32', True);
-        BitVal := EmitCallVal('_SetIn', '(%s: ptr, %o: i32, %n: i32) : i32, cc "c"', 'i32',
+        BitVal := EmitCallVal('_SetIn', '(%s: ptr, %o: i32 signext, %n: i32 signext) : i32, cc "c", signext', 'i32',
                               BasePtr + ', ' + Tmp + ', ' + IntToStr((AStmt.SetBitCount + 7) div 8));
         InBit := FW.FreshTmp('in');
         EmitI(InBit + ' = cmp_ne.i32 ' + BitVal + ', 0');
@@ -6625,8 +6655,24 @@ begin
   begin
     BasePtr := EmitExpr(AStmt.CollExpr);
     EnumPtr := EmitDirectCall(GetEDecl, BasePtr, '', '', nil, GetEDecl.VTableSlot >= 0, GetEDecl.VTableSlot);
-    EnumSlot := AllocSlot(8, 8, 'en');
+    Slot := nil;
+    if AStmt.EnumVarName <> '' then
+      Slot := FindLocal(AStmt.EnumVarName);
+    if Slot <> nil then
+      EnumSlot := Slot.SlotReg
+    else
+    begin
+      EnumTy := GetEDecl.ResolvedReturnType;
+      if ((EnumTy = nil) or (ArcScopeExitReleaseKind(EnumTy) = arkNone)) and (FSymTable <> nil) then
+        EnumTy := FSymTable.FindType('TObject');
+      Slot := AddLocal('__enum_' + IntToStr(FLocals.Count), EnumTy, False);
+      EnumSlot := Slot.SlotReg;
+      FEntryAllocas.Append('    store.ptr null, ' + EnumSlot + ', align 8' + #10);
+    end;
+    OldEnum := FW.FreshTmp('oe');
+    EmitI(OldEnum + ' = load.ptr ' + EnumSlot + ', align 8');
     EmitI('store.ptr ' + EnumPtr + ', ' + EnumSlot + ', align 8');
+    EmitCallVoid('_ClassRelease', '(%p: ptr) : void, cc "c"', OldEnum);
 
     LCond := FW.FreshLabel('fe_c');
     LBody := FW.FreshLabel('fe_b');
@@ -6675,6 +6721,7 @@ begin
     EmitL(LEnd);
     EnumPtr := FW.FreshTmp('ep');
     EmitI(EnumPtr + ' = load.ptr ' + EnumSlot + ', align 8');
+    EmitI('store.ptr null, ' + EnumSlot + ', align 8');
     EmitCallVoid('_ClassRelease', '(%p: ptr) : void, cc "c"', EnumPtr);
   end;
 end;
@@ -6858,7 +6905,7 @@ begin
       else if AStmt.IsStringCase then
       begin
         ValExpr := EmitExpr(VNode);
-        CmpVal := EmitCallVal('_StringEquals', '(%a: ptr, %b: ptr) : i32, cc "c"', 'i32', SelVal + ', ' + ValExpr);
+        CmpVal := EmitCallVal('_StringEquals', '(%a: ptr, %b: ptr) : i32, cc "c", signext', 'i32', SelVal + ', ' + ValExpr);
         Cond := FW.FreshTmp('eq');
         EmitI(Cond + ' = cmp_ne.i32 ' + CmpVal + ', 0');
       end
@@ -6906,12 +6953,12 @@ procedure TCodeGenPIR.EmitTryFinallyStmt(AStmt: TTryFinallyStmt);
 var
   FrameSlot, ExcFlagSlot, SJVal, Cond, LTry, LExn, LFin, LReraise, LEnd, FlgVal, CurExc: string;
 begin
-  FrameSlot := AllocSlot(512, 16, 'ef');
+  FrameSlot := AllocSlot(768, 16, 'ef');
   ExcFlagSlot := AllocSlot(4, 4, 'exf');
   EmitI('store.i32 0, ' + ExcFlagSlot + ', align 4');
 
   EmitCallVoid('_PushExcFrame', '(%f: ptr) : void, cc "c"', FrameSlot);
-  DeclRt('__pir_setjmp', '(%buf: ptr) : i32, cc "c", returns_twice');
+  DeclRt('__pir_setjmp', '(%buf: ptr) : i32, cc "c", returns_twice, signext');
   SJVal := FW.FreshTmp('sj');
   EmitI(SJVal + ' = call @__pir_setjmp(' + FrameSlot + ')');
   Cond := FW.FreshTmp('sjc');
@@ -6974,9 +7021,9 @@ var
   H: TExceptHandlerClause;
   Slot: TLocalSlot;
 begin
-  FrameSlot := AllocSlot(512, 16, 'ef');
+  FrameSlot := AllocSlot(768, 16, 'ef');
   EmitCallVoid('_PushExcFrame', '(%f: ptr) : void, cc "c"', FrameSlot);
-  DeclRt('__pir_setjmp', '(%buf: ptr) : i32, cc "c", returns_twice');
+  DeclRt('__pir_setjmp', '(%buf: ptr) : i32, cc "c", returns_twice, signext');
   SJVal := FW.FreshTmp('sj');
   EmitI(SJVal + ' = call @__pir_setjmp(' + FrameSlot + ')');
   Cond := FW.FreshTmp('sjc');
@@ -7014,7 +7061,7 @@ begin
       LNext  := FW.FreshLabel('on_n');
       TIPtr := FW.FreshTmp('ti');
       EmitI(TIPtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(H.ResolvedType, H.TypeName)));
-      IsM := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c"', 'i32', CurExc + ', ' + TIPtr);
+      IsM := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32', CurExc + ', ' + TIPtr);
       Cond := FW.FreshTmp('mc');
       EmitI(Cond + ' = cmp_ne.i32 ' + IsM + ', 0');
       EmitI('br ' + Cond + ', ' + LMatch + ', ' + LNext);
@@ -7171,24 +7218,24 @@ begin
     Ty := Arg.ResolvedType;
     Val := EmitExpr(Arg);
     if (Ty = nil) or Ty.IsString() then
-      EmitCallVoid('_SysWriteStr', '(%fd: i32, %s: ptr) : void, cc "c"', FdStr + ', ' + Val)
+      EmitCallVoid('_SysWriteStr', '(%fd: i32 signext, %s: ptr) : void, cc "c"', FdStr + ', ' + Val)
     else if Ty.Kind = tyBoolean then
-      EmitCallVoid('_SysWriteBool', '(%fd: i32, %b: i8) : void, cc "c"', FdStr + ', ' + CoerceToI8Bool(Val, Ty))
+      EmitCallVoid('_SysWriteBool', '(%fd: i32 signext, %b: i8 zeroext) : void, cc "c"', FdStr + ', ' + CoerceToI8Bool(Val, Ty))
     else if Ty.Kind = tySingle then
-      EmitCallVoid('_SysWriteSingle', '(%fd: i32, %v: f32) : void, cc "c"', FdStr + ', ' + Val)
+      EmitCallVoid('_SysWriteSingle', '(%fd: i32 signext, %v: f32) : void, cc "c"', FdStr + ', ' + Val)
     else if Ty.Kind = tyDouble then
-      EmitCallVoid('_SysWriteDouble', '(%fd: i32, %v: f64) : void, cc "c"', FdStr + ', ' + Val)
+      EmitCallVoid('_SysWriteDouble', '(%fd: i32 signext, %v: f64) : void, cc "c"', FdStr + ', ' + Val)
     else if Ty.Kind = tyUInt64 then
-      EmitCallVoid('_SysWriteUInt64', '(%fd: i32, %n: i64) : void, cc "c"', FdStr + ', ' + Val)
+      EmitCallVoid('_SysWriteUInt64', '(%fd: i32 signext, %n: i64) : void, cc "c"', FdStr + ', ' + Val)
     else if (Ty.Kind = tyInt64) or (Ty.Kind = tyUInt32) then
-      EmitCallVoid('_SysWriteInt64', '(%fd: i32, %n: i64) : void, cc "c"',
+      EmitCallVoid('_SysWriteInt64', '(%fd: i32 signext, %n: i64) : void, cc "c"',
                    FdStr + ', ' + CoerceIntWidth(Val, PirScalarType(Ty), 'i64', IsUnsignedIntType(Ty)))
     else
-      EmitCallVoid('_SysWriteInt', '(%fd: i32, %n: i32) : void, cc "c"',
+      EmitCallVoid('_SysWriteInt', '(%fd: i32 signext, %n: i32 signext) : void, cc "c"',
                    FdStr + ', ' + CoerceIntWidth(Val, PirScalarType(Ty), 'i32', IsUnsignedIntType(Ty)));
   end;
   if ANewline then
-    EmitCallVoid('_SysWriteNewline', '(%fd: i32) : void, cc "c"', FdStr);
+    EmitCallVoid('_SysWriteNewline', '(%fd: i32 signext) : void, cc "c"', FdStr);
 end;
 
 function TCodeGenPIR.EmitBuiltinProcStmt(ACall: TProcCall): Boolean;
@@ -7262,7 +7309,7 @@ begin
       ElemSz := PirTypeByteSize(TDynArrayTypeDesc(Ty).ElementType);
       HookArg := EmitDynElemHookArg(TDynArrayTypeDesc(Ty).ElementType);
       NewVal := EmitCallVal('_DynArraySetLengthM',
-                            '(%p: ptr, %n: i64, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+                            '(%p: ptr, %n: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                             OldVal + ', ' + StepVal + ', ' + IntToStr(ElemSz) + ', ' + HookArg);
     end;
     EmitI('store.ptr ' + NewVal + ', ' + Addr + ', align 8');
@@ -7284,7 +7331,7 @@ begin
     begin
       ElemSz := PirTypeByteSize(TDynArrayTypeDesc(Ty).ElementType);
       HookArg := EmitDynElemHookArg(TDynArrayTypeDesc(Ty).ElementType);
-      NewVal := EmitCallVal('_DynArrayDelete', '(%p: ptr, %i: i64, %c: i64, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+      NewVal := EmitCallVal('_DynArrayDelete', '(%p: ptr, %i: i64, %c: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                             OldVal + ', ' + StepVal + ', ' + Tmp + ', ' + IntToStr(ElemSz) + ', ' + HookArg);
     end;
     EmitI('store.ptr ' + NewVal + ', ' + Addr + ', align 8');
@@ -7301,7 +7348,7 @@ begin
     StepVal := CoerceScalar(EmitExpr(A2), A2.ResolvedType, FSymTable.TypeInt64);
     ElemSz := PirTypeByteSize(TDynArrayTypeDesc(Ty).ElementType);
     HookArg := EmitDynElemHookArg(TDynArrayTypeDesc(Ty).ElementType);
-    NewVal := EmitCallVal('_DynArrayInsert', '(%p: ptr, %s: ptr, %i: i64, %es: i32, %hk: ptr) : ptr, cc "c"', 'ptr',
+    NewVal := EmitCallVal('_DynArrayInsert', '(%p: ptr, %s: ptr, %i: i64, %es: i32 signext, %hk: ptr) : ptr, cc "c"', 'ptr',
                           OldVal + ', ' + Tmp + ', ' + StepVal + ', ' + IntToStr(ElemSz) + ', ' + HookArg);
     EmitI('store.ptr ' + NewVal + ', ' + Addr + ', align 8');
     Exit;
@@ -7327,10 +7374,10 @@ begin
       StepVal := CoerceIntWidth(OldVal, HookNm, 'i32', True);
       ElemSz := TSetTypeDesc(Ty).RawByteSize();
       if IsBuiltinCall(ACall, 'Include') then
-        EmitCallVoid('_SetInclude', '(%s: ptr, %o: i32, %n: i32) : void, cc "c"',
+        EmitCallVoid('_SetInclude', '(%s: ptr, %o: i32 signext, %n: i32 signext) : void, cc "c"',
                      Addr + ', ' + StepVal + ', ' + IntToStr(ElemSz))
       else
-        EmitCallVoid('_SetExclude', '(%s: ptr, %o: i32, %n: i32) : void, cc "c"',
+        EmitCallVoid('_SetExclude', '(%s: ptr, %o: i32 signext, %n: i32 signext) : void, cc "c"',
                      Addr + ', ' + StepVal + ', ' + IntToStr(ElemSz));
     end
     else
@@ -7367,14 +7414,14 @@ begin
   begin
     if A0 <> nil then StepVal := CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger)
     else StepVal := '0';
-    EmitCallVoid('_Halt', '(%c: i32) : void, cc "c", noreturn', StepVal);
+    EmitCallVoid('_Halt', '(%c: i32 signext) : void, cc "c", noreturn', StepVal);
     EmitI('unreachable');
     FBlockTerminated := True;
     Exit;
   end;
   if IsBuiltinCall(ACall, 'Sleep') and (A0 <> nil) then
   begin
-    EmitCallVoid('_Sleep', '(%ms: i32) : void, cc "c"',
+    EmitCallVoid('_Sleep', '(%ms: i32 signext) : void, cc "c"',
                  CoerceScalar(EmitExpr(A0), A0.ResolvedType, FSymTable.TypeInteger));
     Exit;
   end;
@@ -7387,7 +7434,7 @@ begin
   end;
   if IsBuiltinCall(ACall, 'FillByte') and (A0 <> nil) and (A1 <> nil) and (A2 <> nil) then
   begin
-    EmitCallVoid('_BlaiseFillByte', '(%d: ptr, %n: i64, %v: i32) : void, cc "c"',
+    EmitCallVoid('_BlaiseFillByte', '(%d: ptr, %n: i64, %v: i32 signext) : void, cc "c"',
                  EmitLValueAddr(A0, Ty) + ', ' +
                  CoerceScalar(EmitExpr(A1), A1.ResolvedType, FSymTable.TypeInt64) + ', ' +
                  CoerceScalar(EmitExpr(A2), A2.ResolvedType, FSymTable.TypeInteger));
@@ -7395,7 +7442,7 @@ begin
   end;
   if IsBuiltinCall(ACall, 'ZeroMem') and (A0 <> nil) and (A1 <> nil) then
   begin
-    EmitCallVoid('_BlaiseFillByte', '(%d: ptr, %n: i64, %v: i32) : void, cc "c"',
+    EmitCallVoid('_BlaiseFillByte', '(%d: ptr, %n: i64, %v: i32 signext) : void, cc "c"',
                  EmitExpr(A0) + ', ' +
                  CoerceScalar(EmitExpr(A1), A1.ResolvedType, FSymTable.TypeInt64) + ', 0');
     Exit;
@@ -7447,7 +7494,7 @@ begin
   end;
   if IsBuiltinCall(ACall, 'ForceDirectories') and (A0 <> nil) then
   begin
-    EmitCallVal('_ForceDirectories', '(%p: ptr) : i32, cc "c"', 'i32', EmitExpr(A0));
+    EmitCallVal('_ForceDirectories', '(%p: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0));
     Exit;
   end;
 

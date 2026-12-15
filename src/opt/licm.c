@@ -208,21 +208,9 @@ static bool licm_has_trap_flag(uint32_t flags) {
 }
 
 static PirInstId licm_insert_before_term(PirFunction *fn, PirBlockId blk_id, PirInst new_ins) {
-    PirInstId iid = pir_fn_append_inst(fn, NULL, new_ins);
-    PirInstIdVec *dst = &fn->blocks.data[blk_id].insts;
-    PIR_VEC_PUSH(dst, iid);
-    if (dst->len >= 2u) {
-        PirInstId term = dst->data[dst->len - 2u];
-        dst->data[dst->len - 2u] = iid;
-        dst->data[dst->len - 1u] = term;
-    }
-    const PirInst *ins = &fn->insts.data[iid];
-    uint32_t rc = pir_inst_result_count(ins);
-    for (uint32_t r = 0u; r < rc; ++r) {
-        PirValueId rv = pir_inst_result(ins, r);
-        if (rv != PIR_INVALID_ID) fn->values.data[rv].def_block = blk_id;
-    }
-    return iid;
+    uint32_t len = fn->blocks.data[blk_id].insts.len;
+    uint32_t pos = (len > 0u) ? (len - 1u) : 0u;
+    return pir_block_insert_inst_at(fn, blk_id, pos, new_ins);
 }
 
 static void licm_remove_inst_at(PirFunction *fn, PirBlockId blk_id, uint32_t pos) {
@@ -503,6 +491,7 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
 /* Clean up dead pure non-trapping instructions inside lp after pointer strength reduction
  * so Rule 4c immediately observes exact remaining uses of the integer IV. */
 static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, const PirLoop *lp) {
+    bool any_removed = false;
     bool progress = true;
     while (progress) {
         progress = false;
@@ -529,6 +518,7 @@ static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, 
                     }
                     if (rc > 0u && !any_used) {
                         licm_remove_inst_at(fn, b, j);
+                        any_removed = true;
                         progress = true;
                         continue;
                     }
@@ -537,6 +527,9 @@ static void licm_cleanup_dead_loop_insts(const PirModule *mod, PirFunction *fn, 
             }
         }
         free(uses);
+    }
+    if (any_removed) {
+        pir_fn_sanitize_dbg_refs(fn);
     }
 }
 
@@ -1820,12 +1813,10 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
                         for (uint32_t bi2 = 0u; bi2 < lp->blocks.len && exit_val_known; ++bi2) {
                             PirBlockId b2id = lp->blocks.data[bi2];
                             const PirBlock *b2 = &fn->blocks.data[b2id];
-                            bool after_st = (b2id != sb);
                             for (uint32_t k = 0u; k < b2->insts.len; ++k) {
                                 PirInstId ki = b2->insts.data[k];
-                                if (ki == st_id) { after_st = true; continue; }
-                                if ((after_st || sb != lp->header) &&
-                                    (pir_inst_effects(mod, fn, &fn->insts.data[ki]) &
+                                if (ki == st_id) continue;
+                                if ((pir_inst_effects(mod, fn, &fn->insts.data[ki]) &
                                      (PIR_EFF_MAY_TRAP | PIR_EFF_REAL_CALL)) != 0u) {
                                     exit_val_known = false;
                                     break;
@@ -1873,10 +1864,9 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
     return promoted;
 }
 
-/* Fold a loop-invariant offset into a pointer IV's initial value:
- * if pointer IV %p (init=%base, step=ptr_add(%p, C)) is ONLY used in the loop by its step
- * and by ptr_add(%p, %inv) with the exact same loop-invariant offset %inv, shift %p's init
- * to ptr_add(%base, %inv) and replace ptr_add(%p, %inv) with %p. */
+/* Sink pure preheader computations (and readonly loads when lp has no writes)
+ * whose uses are all dominated by lp's unique exit to reduce live-range pressure
+ * across the inner loop. */
 static bool licm_try_sink_past_inner_loop(const PirModule *mod, PirFunction *fn,
                                           const PirTargetSpec *target,
                                           const PirCfg *cfg, const PirDom *dom,
@@ -1958,6 +1948,7 @@ static bool licm_try_sink_past_inner_loop(const PirModule *mod, PirFunction *fn,
             const PirBlock *blk = &fn->blocks.data[b];
             for (uint32_t j = 0u; j < blk->insts.len && all_in_exit_dom; ++j) {
                 const PirInst *ui = &fn->insts.data[blk->insts.data[j]];
+                if (ui->op == PIR_OP_DBG_DECLARE || ui->op == PIR_OP_DBG_VALUE) continue;
                 if (pir_inst_uses_val(ui, rv)) {
                     has_use = true;
                     if ((b < lp->num_blocks && lp->in_loop[b]) || !pir_dom_dominates(dom, exit_b, b)) {
@@ -1980,12 +1971,13 @@ static bool licm_try_sink_past_inner_loop(const PirModule *mod, PirFunction *fn,
         fn->values.data[rv].def_block = exit_b;
         sank_any = true;
     }
+    if (sank_any) {
+        pir_fn_sanitize_dbg_refs(fn);
+    }
     return sank_any;
 }
 
-/* Strip redundant trunc.i8/i16 + zext.i32 on bounded unit-increment loop counters
- * (e.g. `for (uint8_t i = 0; i < 8; i++)` in CoreMark crcu16) so Rule 4c converts them
- * to countdown `subs; bne` loops. */
+/* Move an instruction out of a loop block into the preheader just before its terminator. */
 static void hoist_inst(PirFunction *fn, PirBlockId from_b, uint32_t idx, PirBlockId pre) {
     PirInstIdVec *src = &fn->blocks.data[from_b].insts;
     PirInstId iid = src->data[idx];

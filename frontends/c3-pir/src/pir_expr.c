@@ -169,7 +169,15 @@ static PirBitstructChunk pir_bitstruct_next_chunk(int sb, int bit_size, int done
 	};
 }
 
-static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, Type *result_type)
+static bool is_bitstruct_lvalue(Expr *e)
+{
+	return e && (e->expr_kind == EXPR_BITACCESS ||
+	             (e->expr_kind == EXPR_ACCESS_RESOLVED && e->access_resolved_expr.ref &&
+	              e->access_resolved_expr.ref->decl_kind == DECL_VAR &&
+	              e->access_resolved_expr.ref->var.kind == VARDECL_BITMEMBER));
+}
+
+static int resolve_bitstruct_base(PirFunc *f, Expr *parent_expr, Decl *member, Decl **out_bs_decl)
 {
 	Decl *parent_decl = struct_decl_from_type(parent_expr->type);
 	Decl *bs_decl     = find_bitstruct_decl(parent_expr->type);
@@ -178,13 +186,7 @@ static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, T
 	{
 		find_member_offset_rec(parent_decl, member, &bs_off, &bs_decl);
 	}
-	Type *ct = (bs_decl && bs_decl->strukt.container_type)
-	               ? pir_lower_type(bs_decl->strukt.container_type->type)
-	               : type_uint;
-	int sb = 0, eb = 0;
-	pir_get_bitstruct_member_bits(member, &sb, &eb);
-	int bit_size = eb - sb + 1;
-	if (bit_size <= 0) bit_size = 1;
+	if (out_bs_decl) *out_bs_decl = bs_decl;
 
 	PirVal pv = pir_val_void();
 	int base_ptr = 0;
@@ -198,7 +200,18 @@ static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, T
 		pir_emit_lvalue_addr(f, parent_expr, &pv);
 		base_ptr = pv.reg;
 	}
-	base_ptr = pir_emit_ptr_offset(f, base_ptr, bs_off);
+	return pir_emit_ptr_offset(f, base_ptr, bs_off);
+}
+
+static PirVal pir_emit_bitstruct_read_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, Type *result_type)
+{
+	Type *ct = (bs_decl && bs_decl->strukt.container_type)
+	               ? pir_lower_type(bs_decl->strukt.container_type->type)
+	               : type_uint;
+	int sb = 0, eb = 0;
+	pir_get_bitstruct_member_bits(member, &sb, &eb);
+	int bit_size = eb - sb + 1;
+	if (bit_size <= 0) bit_size = 1;
 
 	result_type = pir_lower_type(result_type);
 	if (ct->type_kind == TYPE_ARRAY)
@@ -269,6 +282,13 @@ static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, T
 		default:  break;
 	}
 	return pir_coerce_scalar(f, (PirVal){ .reg = extracted, .type = src_ct, .is_addr = false }, result_type);
+}
+
+static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, Type *result_type)
+{
+	Decl *bs_decl = NULL;
+	int base_ptr = resolve_bitstruct_base(f, parent_expr, member, &bs_decl);
+	return pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, result_type);
 }
 
 static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, PirVal rhs)
@@ -373,30 +393,55 @@ static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl,
 	pir_emit_store_scalar(f, updated, base_ptr, ct, 0);
 }
 
-static void emit_bitstruct_write(PirFunc *f, Expr *parent_expr, Decl *member, PirVal rhs)
+static void pir_emit_designated_store_path(PirFunc *f, int slot, int64_t cur_off, Type *cur_t,
+                                           Type *bit_parent_t, DesignatorElement **path, int step,
+                                           int path_len, PirVal mv)
 {
-	Decl *parent_decl = struct_decl_from_type(parent_expr->type);
-	Decl *bs_decl     = find_bitstruct_decl(parent_expr->type);
-	int64_t bs_off    = 0;
-	if (!bs_decl && parent_decl)
+	if (step >= path_len)
 	{
-		find_member_offset_rec(parent_decl, member, &bs_off, &bs_decl);
+		int fp = pir_emit_ptr_offset(f, slot, cur_off);
+		pir_store_value_to_slot(f, fp, cur_t, mv);
+		return;
 	}
-
-	PirVal pv = pir_val_void();
-	int base_ptr = 0;
-	if (parent_expr->type && pir_lower_type(parent_expr->type)->type_kind == TYPE_POINTER)
+	DesignatorElement *de = path[step];
+	if (de->kind == DESIGNATOR_FIELD)
 	{
-		pir_emit_expr(f, parent_expr, &pv);
-		base_ptr = pir_rvalue(f, pv).reg;
+		Decl *td = pir_unwrap_alias(bit_parent_t)->decl;
+		if (td && td->decl_kind == DECL_BITSTRUCT && td->strukt.members)
+		{
+			Decl *bit_member = td->strukt.members[de->index];
+			int base = pir_emit_ptr_offset(f, slot, cur_off);
+			pir_emit_bitstruct_store_at(f, base, td, bit_member, mv);
+			return;
+		}
+		if (cur_t->decl && cur_t->decl->strukt.members)
+		{
+			Decl *m = cur_t->decl->strukt.members[de->index];
+			int64_t next_off = cur_off + (cur_t->type_kind == TYPE_STRUCT ? (int64_t)m->offset : 0);
+			pir_emit_designated_store_path(f, slot, next_off, pir_decl_type(m), m->type,
+			                               path, step + 1, path_len, mv);
+			return;
+		}
 	}
-	else
+	else if (de->kind == DESIGNATOR_ARRAY && pir_type_is_vec_or_arr(cur_t))
 	{
-		pir_emit_lvalue_addr(f, parent_expr, &pv);
-		base_ptr = pv.reg;
+		Type *elt = pir_lower_type(cur_t->array.base);
+		int64_t next_off = cur_off + (int64_t)((size_t)de->index * pir_type_size(elt));
+		pir_emit_designated_store_path(f, slot, next_off, elt, elt, path, step + 1, path_len, mv);
+		return;
 	}
-	base_ptr = pir_emit_ptr_offset(f, base_ptr, bs_off);
-	pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, rhs);
+	else if (de->kind == DESIGNATOR_RANGE && pir_type_is_vec_or_arr(cur_t))
+	{
+		Type *elt  = pir_lower_type(cur_t->array.base);
+		size_t esz = pir_type_size(elt);
+		for (ArrayIndex idx = de->index; idx <= de->index_end; idx++)
+		{
+			int64_t next_off = cur_off + (int64_t)((size_t)idx * esz);
+			pir_emit_designated_store_path(f, slot, next_off, elt, elt, path, step + 1, path_len, mv);
+		}
+		return;
+	}
+	pir_emit_designated_store_path(f, slot, cur_off, cur_t, bit_parent_t, path, step + 1, path_len, mv);
 }
 
 /* =========================================================================
@@ -1019,22 +1064,22 @@ void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs,
 {
 	if (!lhs || !f->block_live) return;
 
-	/* Bitstruct field write */
-	if (lhs->expr_kind == EXPR_BITACCESS ||
-	    (lhs->expr_kind == EXPR_ACCESS_RESOLVED && lhs->access_resolved_expr.ref &&
-	     lhs->access_resolved_expr.ref->decl_kind == DECL_VAR &&
-	     lhs->access_resolved_expr.ref->var.kind == VARDECL_BITMEMBER))
+	/* Bitstruct field write (evaluates parent expression exactly once) */
+	if (is_bitstruct_lvalue(lhs))
 	{
-		Expr *parent = lhs->access_resolved_expr.parent;
-		Decl *member = lhs->access_resolved_expr.ref;
-		Type *mt     = pir_decl_type(member);
-		PirVal val   = rhs;
+		Expr *parent  = lhs->access_resolved_expr.parent;
+		Decl *member  = lhs->access_resolved_expr.ref;
+		Type *mt      = pir_decl_type(member);
+		Decl *bs_decl = NULL;
+		int base_ptr  = resolve_bitstruct_base(f, parent, member, &bs_decl);
+		if (!f->block_live) return;
+		PirVal val = rhs;
 		if (op != BINARYOP_ASSIGN)
 		{
-			PirVal cur = emit_bitstruct_read(f, parent, member, mt);
+			PirVal cur = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt);
 			val = emit_scalar_binop(f, compound_to_base_op(op), mt, cur, rhs);
 		}
-		emit_bitstruct_write(f, parent, member, val);
+		pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, val);
 		if (out) *out = val;
 		return;
 	}
@@ -2097,16 +2142,17 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			/* Aggregate equality (struct/any/union) */
 			if ((pir_type_is_aggregate(lt) || pir_type_is_aggregate(rt)) && (op == BINARYOP_EQ || op == BINARYOP_NE))
 			{
+				const char *ci = pir_c_int_ty(f->ctx);
 				char msig[128];
-				snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : i32, cc \"c\", signext", f->ctx->iptr_ty);
+				snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", f->ctx->iptr_ty, ci);
 				pir_ensure_extern_c_func(f->ctx, "memcmp", msig);
 				PirVal la = pir_to_addr(f, lv);
 				PirVal ra = pir_to_addr(f, rv);
 				int rc = pir_new_reg(f), cmp = pir_new_reg(f);
 				pir_buf_printf(&f->body_buf, "    %%v%d = call @memcmp(%%v%d, %%v%d, %zu)\n",
 				               rc, la.reg, ra.reg, pir_type_size(lt));
-				pir_buf_printf(&f->body_buf, "    %%v%d = %s.i32 %%v%d, 0\n",
-				               cmp, (op == BINARYOP_EQ) ? "cmp_eq" : "cmp_ne", rc);
+				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, 0\n",
+				               cmp, (op == BINARYOP_EQ) ? "cmp_eq" : "cmp_ne", ci, rc);
 				if (out) *out = (PirVal){ .reg = cmp, .type = type_bool, .is_addr = false };
 				return;
 			}
@@ -2279,12 +2325,27 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			UnaryOp op  = expr->unary_expr.operator;
 			Expr *inner = expr->unary_expr.expr;
-			PirVal addr = pir_val_void();
-			pir_emit_lvalue_addr(f, inner, &addr);
-			PirVal old_val = pir_rvalue(f, addr);
 			int one_r = pir_new_reg(f);
 			pir_buf_printf(&f->body_buf, "    %%v%d = const.i32 1\n", one_r);
 			PirVal one = { .reg = one_r, .type = type_int, .is_addr = false };
+			if (is_bitstruct_lvalue(inner))
+			{
+				Expr *parent  = inner->access_resolved_expr.parent;
+				Decl *member  = inner->access_resolved_expr.ref;
+				Type *mt      = pir_decl_type(member);
+				Decl *bs_decl = NULL;
+				int base_ptr  = resolve_bitstruct_base(f, parent, member, &bs_decl);
+				if (!f->block_live) return;
+				PirVal old_val = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt);
+				PirVal new_val = emit_scalar_binop(f, (op == UNARYOP_INC) ? BINARYOP_ADD : BINARYOP_SUB,
+				                                   mt, old_val, one);
+				pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, new_val);
+				if (out) *out = old_val;
+				return;
+			}
+			PirVal addr = pir_val_void();
+			pir_emit_lvalue_addr(f, inner, &addr);
+			PirVal old_val = pir_rvalue(f, addr);
 			pir_emit_lvalue_assign(f, inner, &addr, one,
 			                       (op == UNARYOP_INC) ? BINARYOP_ADD_ASSIGN : BINARYOP_SUB_ASSIGN, NULL);
 			if (out) *out = old_val;
@@ -2852,51 +2913,11 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			FOREACH(Expr *, d, expr->designated_init.list)
 			{
 				if (d->expr_kind != EXPR_DESIGNATOR || !d->designator_expr.value) continue;
-				Type *cur_t    = et;
-				int64_t cur_off = 0;
-				Decl *bit_member = NULL;
-				Type *bit_parent_t = expr->type;
-				FOREACH(DesignatorElement *, de, d->designator_expr.path)
-				{
-					if (de->kind == DESIGNATOR_FIELD)
-					{
-						Decl *td = pir_unwrap_alias(bit_parent_t)->decl;
-						if (td && td->decl_kind == DECL_BITSTRUCT && td->strukt.members)
-						{
-							bit_member = td->strukt.members[de->index];
-							cur_t = pir_decl_type(bit_member);
-							break;
-						}
-						if (cur_t->decl && cur_t->decl->strukt.members)
-						{
-							Decl *m = cur_t->decl->strukt.members[de->index];
-							if (cur_t->type_kind == TYPE_STRUCT) cur_off += (int64_t)m->offset;
-							cur_t = pir_decl_type(m);
-							bit_parent_t = m->type;
-						}
-					}
-					else if (de->kind == DESIGNATOR_ARRAY && pir_type_is_vec_or_arr(cur_t))
-					{
-						Type *elt = pir_lower_type(cur_t->array.base);
-						cur_off += (int64_t)((size_t)de->index * pir_type_size(elt));
-						cur_t = elt;
-						bit_parent_t = cur_t;
-					}
-				}
 				PirVal mv = pir_val_void();
 				pir_emit_expr(f, d->designator_expr.value, &mv);
-				if (bit_member)
-				{
-					/* Write bitfield directly into slot (handles scalar, uint128, and char[N] containers) */
-					Decl *bs_decl = pir_unwrap_alias(bit_parent_t)->decl;
-					int base = pir_emit_ptr_offset(f, slot, cur_off);
-					pir_emit_bitstruct_store_at(f, base, bs_decl, bit_member, mv);
-				}
-				else
-				{
-					int fp = pir_emit_ptr_offset(f, slot, cur_off);
-					pir_store_value_to_slot(f, fp, cur_t, mv);
-				}
+				if (!f->block_live) return;
+				DesignatorElement **path = d->designator_expr.path;
+				pir_emit_designated_store_path(f, slot, 0, et, expr->type, path, 0, (int)vec_size(path), mv);
 			}
 			PirVal res = { .reg = slot, .type = et, .is_addr = true };
 			if (out) *out = pir_type_is_aggregate(et) ? res : pir_rvalue(f, res);
@@ -3181,6 +3202,84 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			if (!f->block_live) return;
 			if (pir_type_is_zst(et)) { if (out) *out = pir_val_void(); return; }
 
+			/* Element-wise vector cast when at least one side is a non-native aggregate vector */
+			{
+				Type *st = pir_valid_type(iv.type) ? pir_lower_type(iv.type) : NULL;
+				bool dst_vec = pir_type_is_vec_or_arr(et) || pir_type_is_native_vec(et);
+				bool src_vec = st && (pir_type_is_vec_or_arr(st) || pir_type_is_native_vec(st));
+				if (expr->expr_kind != EXPR_RECAST && dst_vec && src_vec &&
+				    (pir_type_is_aggregate(et) || pir_type_is_aggregate(st)) &&
+				    et->array.len == st->array.len)
+				{
+					Type *se = pir_lower_type(st->array.base);
+					Type *de = pir_lower_type(et->array.base);
+					if (se != de)
+					{
+						size_t len = (size_t)et->array.len;
+						size_t s_esz = pir_type_size(se);
+						size_t d_esz = pir_type_size(de);
+						bool src_nvec = pir_type_is_native_vec(st);
+						bool dst_nvec = pir_type_is_native_vec(et);
+						PirVal src_v = src_nvec ? pir_rvalue(f, iv) : pir_to_addr(f, iv);
+						const char *svs = src_nvec ? pir_native_vec_str(st) : NULL;
+						const char *dvs = dst_nvec ? pir_native_vec_str(et) : NULL;
+						int dst_slot = dst_nvec ? 0 : pir_alloca_type(f, et, 0);
+						int acc_vec  = dst_nvec ? pir_emit_zero_val(f, et) : 0;
+						for (size_t i = 0; i < len; i++)
+						{
+							int lane_r = 0;
+							if (src_nvec)
+							{
+								lane_r = pir_new_reg(f);
+								pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n",
+								               lane_r, svs, src_v.reg, i);
+							}
+							else
+							{
+								int sp = pir_emit_ptr_offset(f, src_v.reg, (int64_t)(i * s_esz));
+								lane_r = pir_emit_load_scalar(f, sp, se, 0);
+							}
+							PirVal lv = { .reg = lane_r, .type = se, .is_addr = false };
+							PirVal cv;
+							if (de->type_kind == TYPE_BOOL && se->type_kind != TYPE_BOOL)
+							{
+								int b = pir_to_bool_i8(f, lv);
+								if (expr->expr_kind == EXPR_INT_TO_BOOL && expr->int_to_bool_expr.negate)
+								{
+									int inv = pir_new_reg(f);
+									pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i8 %%v%d, 0\n", inv, b);
+									b = inv;
+								}
+								cv = (PirVal){ .reg = b, .type = type_bool, .is_addr = false };
+							}
+							else
+							{
+								cv = pir_coerce_scalar(f, lv, de);
+							}
+							if (dst_nvec)
+							{
+								int next = pir_new_reg(f);
+								pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n",
+								               next, dvs, acc_vec, cv.reg, i);
+								acc_vec = next;
+							}
+							else
+							{
+								int dp = pir_emit_ptr_offset(f, dst_slot, (int64_t)(i * d_esz));
+								pir_emit_store_scalar(f, cv.reg, dp, de, 0);
+							}
+						}
+						if (out)
+						{
+							*out = dst_nvec
+								? (PirVal){ .reg = acc_vec, .type = et, .is_addr = false }
+								: (PirVal){ .reg = dst_slot, .type = et, .is_addr = true };
+						}
+						return;
+					}
+				}
+			}
+
 			if (pir_type_is_aggregate(et))
 			{
 				int slot = pir_alloca_type(f, et, 0);
@@ -3437,7 +3536,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				pir_emit_br(f, bad, l_fail, l_next);
 				pir_emit_label(f, l_next);
 			}
-			pir_emit_jmp(f, l_done);
+			if (f->block_live) pir_emit_jmp(f, l_done);
 
 			pir_emit_label(f, l_fail);
 			pir_buf_printf(&f->body_buf, "    store.i8 0, %%v%d, align 1\n", res_slot);

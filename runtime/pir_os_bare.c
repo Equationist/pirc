@@ -49,7 +49,9 @@ int64_t __pir_os_fd_read(int32_t fd, void *buf, int64_t len) {
 }
 
 int64_t __pir_os_fd_write(int32_t fd, const void *buf, int64_t len) {
-    if ((fd == PIR_FD_STDOUT || fd == PIR_FD_STDERR) && buf && len > 0) {
+    if (fd == PIR_FD_STDOUT || fd == PIR_FD_STDERR) {
+        if (len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
+        if (len == 0) return 0;
         const uint8_t *p = (const uint8_t *)buf;
         for (int64_t i = 0; i < len; ++i) {
             putchar((int)p[i]);
@@ -83,7 +85,7 @@ static int g_bare_dummy_lock = 0;
 void   *__pir_os_mutex_new(int32_t recursive) { (void)recursive; return &g_bare_dummy_lock; }
 void    __pir_os_mutex_free(void *mtx) { (void)mtx; }
 void    __pir_os_mutex_lock(void *mtx) { (void)mtx; }
-int32_t __pir_os_mutex_trylock(void *mtx) { (void)mtx; return PIR_OK; }
+int32_t __pir_os_mutex_trylock(void *mtx) { return mtx ? PIR_OK : PIR_ERR_INVAL; }
 void    __pir_os_mutex_unlock(void *mtx) { (void)mtx; }
 
 void   *__pir_os_cond_new(void) { return &g_bare_dummy_lock; }

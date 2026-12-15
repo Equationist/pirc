@@ -50,7 +50,7 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
                 case PIR_SCALAR_IPTR:
                 case PIR_SCALAR_PTR:
                     res.size  = target->ptr_bytes;
-                    res.align = target->ptr_bytes;
+                    res.align = pir_target_ptr_align(target);
                     break;
                 case PIR_SCALAR_VALIST:
                     res.size  = target->va_list_size;
@@ -876,16 +876,6 @@ static void flatten_agg_global(PirModule *mod, const PirTargetSpec *target, PirT
 
 bool pir_lower_aggregates(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     PirType ptr_int_ty = pir_type_scalar(pir_ptr_int_scalar(target->ptr_bytes));
-
-    /* Validate aggregate type layouts for 64-bit size overflow before lowering. */
-    for (uint32_t ti = 0u; ti < mod->agg_types.len; ++ti) {
-        PirTypeLayout ly = pir_type_layout(mod, target, pir_type_agg(ti));
-        if (ly.overflow) {
-            pir_diag_error(diag, mod->agg_types.data[ti].src_line, 0u,
-                           "aggregate type layout size overflow");
-            return false;
-        }
-    }
 
     /* 1. Lower aggregate/memory instructions in every defined function. */
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {

@@ -39,7 +39,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
         }
     }
 
-    PirAbiRegState st = { 0u, 0u, 0u };
+    PirAbiRegState st = { 0u, 0u, 0u, is_variadic, false };
     uint32_t start_p = 0u;
 
     if (param_count > 0u && params[0].abi_kind == PIR_PARAM_RETBUF) {
@@ -54,7 +54,7 @@ static bool build_plan(const PirModule *mod, const PirTargetSpec *target,
             if (rly.size == 0u || pir_abi_is_pad_only_agg(mod, params[0].abi_type)) {
                 plan->ret_info.kind      = PIR_ABI_DIRECT;
                 plan->ret_info.reg_count = 0u;
-            } else if (rly.size <= 4u) {
+            } else if (!pir_abi_is_forced_memory(mod, params[0].abi_type) && rly.size <= 4u) {
                 plan->ret_info.kind      = PIR_ABI_DIRECT;
                 plan->ret_info.reg_count = 1u;
                 plan->ret_info.gp_used   = 1u;
@@ -593,6 +593,8 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
     }
 
     PirAbiRegState va_st = plan->end_reg_state;
+    va_st.is_variadic = is_variadic;
+    va_st.is_va_anon  = true;
     for (uint32_t i = arg_start; i < inst->operand_count; ++i) {
         uint32_t pi = i - 1u;
         PirOperand arg = inst->operands[i];
@@ -629,7 +631,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
             vpd.abi_type = arg.call_abi_type;
             vpd.type     = tptr;
             PirAbiArgInfo vinfo;
-            PirAbiRegState darwin_va_st = { 0u, 0u, 0u };
+            PirAbiRegState darwin_va_st = { 0u, 0u, 0u, true, true };
             PirAbiRegState saved_va_st  = va_st;
             PirAbiRegState *va_st_ptr = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_MACOS)
                                         ? &darwin_va_st : &va_st;
@@ -698,8 +700,9 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                                   target->arch == PIR_ARCH_MIPS64 ||
                                   (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS))
                                  ? 0u : 16u;
+                uint32_t max_gp = (target->arch == PIR_ARCH_SPARC64) ? 6u : 8u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
-                                          8u, 16u, 8u, al_th, false);
+                                          8u, 16u, max_gp, al_th, false);
             } else if ((target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64) &&
                        vinfo.kind == PIR_ABI_INDIRECT && vinfo.stack_byval_size > 0u) {
                 /* MIPS64 N64 & PPC64 ELFv2 variadic byval args use uniform 8-byte slot homing
@@ -1177,9 +1180,13 @@ static void rewrite_defined_callee(PirModule *mod, const PirTargetSpec *target,
             new_p_idx += info->reg_count;
         } else if (old_params[i].abi_kind == PIR_PARAM_NORMAL && info->kind == PIR_ABI_INDIRECT) {
             PirTypeLayout ly = pir_type_layout(mod, target, old_params[i].type);
+            uint32_t ld_al = ly.align;
+            if (info->stack_byval_align > 0u && info->stack_byval_align < ld_al) {
+                ld_al = info->stack_byval_align;
+            }
             PirValueId loc_v = old_params[i].val_id;
             (void)pir_lower_emit_load(mod, fn, 0u, &prologue, old_params[i].type,
-                                      fn->params[new_p_idx].val_id, ly.align, 0u, ln, 0u, loc_v);
+                                      fn->params[new_p_idx].val_id, ld_al, 0u, ln, 0u, loc_v);
             new_p_idx++;
         } else {
             new_p_idx++;
@@ -1311,8 +1318,10 @@ static bool call_has_va_special(const PirTargetSpec *target, const PirInst *inst
             (op->type.kind == PIR_TYPE_SCALAR &&
              (op->type.u.scalar == PIR_SCALAR_I8 ||
               (op->type.u.scalar == PIR_SCALAR_I16 && target->ptr_bytes >= 4u) ||
+              op->type.u.scalar == PIR_SCALAR_I64 ||
               op->type.u.scalar == PIR_SCALAR_I128 ||
-              op->type.u.scalar == PIR_SCALAR_F32)) ||
+              op->type.u.scalar == PIR_SCALAR_F32 ||
+              op->type.u.scalar == PIR_SCALAR_F64)) ||
             op->type.kind == PIR_TYPE_VECTOR) {
             return true;
         }

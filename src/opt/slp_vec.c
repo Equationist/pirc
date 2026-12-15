@@ -35,7 +35,6 @@ typedef struct {
     PirValueId base_val;
     const char *sym_name;
     int64_t    offset;
-    uint32_t   addrspace;
 } SlpAddr;
 
 typedef enum {
@@ -77,17 +76,27 @@ typedef struct {
     uint32_t            *use_cnt;      /* PirValueId -> total uses in fn */
     SlpNode              nodes[SLP_MAX_NODES];
     uint32_t             nnodes;
-    bool                 used_pos[512]; /* Fast guard for block <= 512 insts (or dyn) */
     bool                *pos_in_tree;
     bool                *pos_replaced;
 } SlpCtx;
 
-static bool slp_vec_for_scalar(PirType ty, uint32_t *out_vf, uint32_t *out_eb, PirVecType *out_vt) {
+static inline bool slp_is_dbg_inst(const PirInst *ins) {
+    return ins->op == PIR_OP_DBG_VALUE || ins->op == PIR_OP_DBG_DECLARE;
+}
+
+static inline uint32_t clamp_vec_align(uint32_t align, uint32_t elem_bytes) {
+    return (align > 0u && align < elem_bytes) ? align : elem_bytes;
+}
+
+static bool slp_vec_for_scalar(const PirTargetSpec *target, PirType ty,
+                               uint32_t *out_vf, uint32_t *out_eb, PirVecType *out_vt) {
     if (ty.kind != PIR_TYPE_SCALAR) return false;
     if (ty.u.scalar == PIR_SCALAR_F64) {
         *out_vf = 2u; *out_eb = 8u; *out_vt = PIR_VEC_V2F64; return true;
     }
     if (ty.u.scalar == PIR_SCALAR_F32) {
+        /* Strict z13 s390x has no native v4f32 FP ops and scalarizes each op heavily. */
+        if (target && target->arch == PIR_ARCH_S390X) return false;
         *out_vf = 4u; *out_eb = 4u; *out_vt = PIR_VEC_V4F32; return true;
     }
     if (ty.u.scalar == PIR_SCALAR_I32) {
@@ -110,7 +119,10 @@ static bool slp_decompose_addr(const PirModule *mod, const PirFunction *fn,
     PirOperand cur = ptr;
     for (uint32_t hop = 0u; hop < 6u; ++hop) {
         if (cur.kind == PIR_OPER_SYM) {
-            if (pir_op_is_tls_sym(mod, &cur) || !cur.u.sym.name) return false;
+            if (pir_op_is_tls_sym(mod, &cur) || !cur.u.sym.name ||
+                pir_mod_global_addrspace(mod, &cur) != 0u) {
+                return false;
+            }
             int64_t so = cur.u.sym.offset;
             if ((so > 0 && off > INT64_MAX - so) || (so < 0 && off < INT64_MIN - so)) return false;
             out->valid    = true;
@@ -162,7 +174,7 @@ static bool slp_op_is_legal(const PirTargetSpec *target, const PirInst *ins,
                             PirType scalar_ty, PirVecType vt, bool is_mask_op) {
     uint32_t trap_flags = PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U;
     if ((ins->flags & trap_flags) != 0u) return false;
-    if (ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) return false;
+    if (pir_inst_result_count(ins) != 1u) return false;
 
     PirOpcode op = ins->op;
     if (is_mask_op) {
@@ -367,7 +379,7 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
             }
             if (lane_pos[k] < min_p) min_p = lane_pos[k];
             if (lane_pos[k] > max_p) max_p = lane_pos[k];
-            uint32_t al = (li->align > 0u && li->align < eb) ? li->align : eb;
+            uint32_t al = clamp_vec_align(li->align, eb);
             if (al < min_al) min_al = al;
         }
         if (all_ld && slp_mem_range_no_write_alias(ctx, min_p, max_p, ptrs, lane_pos, vf, eb)) {
@@ -592,6 +604,7 @@ static bool slp_compute_schedule_and_cost(SlpCtx *ctx, const int32_t *root_ids, 
             uint32_t in_uses = 0u;
             for (uint32_t p = n->pos[k] + 1u; p < ctx->ninst; ++p) {
                 const PirInst *u = &ctx->fn->insts.data[blk->insts.data[p]];
+                if (slp_is_dbg_inst(u)) continue;
                 uint32_t ucnt = 0u;
                 for (uint32_t oi = 0u; oi < u->operand_count; ++oi) {
                     if (u->operands[oi].kind == PIR_OPER_VAL && u->operands[oi].u.val == lv) {
@@ -714,17 +727,37 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
                              PirOperand store_ptr0, uint32_t store_align,
                              PirValueId red_dst_val, PirOpcode red_op, uint32_t red_flags) {
     PirValueId *val_remap = (PirValueId *)malloc(ctx->nvals * sizeof(PirValueId));
-    if (!val_remap) abort();
+    bool       *val_elim  = (bool *)calloc(ctx->nvals > 0u ? ctx->nvals : 1u, sizeof(bool));
+    if (!val_remap || !val_elim) abort();
     for (uint32_t v = 0u; v < ctx->nvals; ++v) val_remap[v] = PIR_INVALID_ID;
 
     PirInstIdVec out = {NULL, 0u, 0u};
     const PirBlock *blk = &ctx->fn->blocks.data[ctx->bid];
+    for (uint32_t p = 0u; p < ctx->ninst; ++p) {
+        if (!ctx->pos_in_tree[p] && !ctx->pos_replaced[p]) continue;
+        const PirInst *ins = &ctx->fn->insts.data[blk->insts.data[p]];
+        for (uint32_t r = 0u; r < pir_inst_result_count(ins); ++r) {
+            PirValueId rv = pir_inst_result(ins, r);
+            if (rv != PIR_INVALID_ID && rv < ctx->nvals &&
+                (is_store_seed || rv != red_dst_val)) {
+                val_elim[rv] = true;
+            }
+        }
+    }
     uint32_t sline = ctx->fn->insts.data[blk->insts.data[root_pos]].src_line;
     uint32_t sloc  = ctx->fn->insts.data[blk->insts.data[root_pos]].loc_idx;
 
     for (uint32_t p = 0u; p < ctx->ninst; ++p) {
         PirInstId iid = blk->insts.data[p];
         if (!ctx->pos_in_tree[p] && !ctx->pos_replaced[p]) {
+            PirInst *kept = &ctx->fn->insts.data[iid];
+            if (kept->op == PIR_OP_DBG_VALUE && kept->operand_count >= 1u &&
+                kept->operands[0].kind == PIR_OPER_VAL) {
+                PirValueId dv = kept->operands[0].u.val;
+                if (dv < ctx->nvals && val_elim[dv] && val_remap[dv] == PIR_INVALID_ID) {
+                    pir_dbg_value_set_undef(kept, ctx->fn->values.data[dv].type);
+                }
+            }
             PIR_VEC_PUSH(&out, iid);
         }
         /* Emit all SLP nodes scheduled at position `p`. */
@@ -795,7 +828,23 @@ static bool slp_commit_block(SlpCtx *ctx, const int32_t *root_ids, uint32_t nroo
 
     PIR_VEC_FREE(&ctx->fn->blocks.data[ctx->bid].insts);
     ctx->fn->blocks.data[ctx->bid].insts = out;
+    /* Downgrade any .dbg_value in other blocks referencing eliminated lanes/reduction adds. */
+    for (uint32_t b = 0u; b < ctx->fn->blocks.len; ++b) {
+        if (b == ctx->bid) continue;
+        const PirBlock *ob = &ctx->fn->blocks.data[b];
+        for (uint32_t j = 0u; j < ob->insts.len; ++j) {
+            PirInst *ins = &ctx->fn->insts.data[ob->insts.data[j]];
+            if (ins->op == PIR_OP_DBG_VALUE && ins->operand_count >= 1u &&
+                ins->operands[0].kind == PIR_OPER_VAL) {
+                PirValueId dv = ins->operands[0].u.val;
+                if (dv < ctx->nvals && val_elim[dv] && val_remap[dv] == PIR_INVALID_ID) {
+                    pir_dbg_value_set_undef(ins, ctx->fn->values.data[dv].type);
+                }
+            }
+        }
+    }
     pir_fn_apply_val_alias(ctx->fn, val_remap, ctx->nvals);
+    free(val_elim);
     free(val_remap);
     return true;
 }
@@ -811,7 +860,7 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
         }
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
-        if (!slp_vec_for_scalar(s0->ty, &vf, &eb, &vt)) continue;
+        if (!slp_vec_for_scalar(ctx->target, s0->ty, &vf, &eb, &vt)) continue;
 
         SlpAddr a0;
         if (!slp_decompose_addr(ctx->mod, ctx->fn, s0->operands[1], &a0)) continue;
@@ -824,7 +873,7 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
         svals[0] = s0->operands[0];
         sptrs[0] = s0->operands[1];
         uint32_t found_mask = 1u;
-        uint32_t min_al = (s0->align > 0u && s0->align < eb) ? s0->align : eb;
+        uint32_t min_al = clamp_vec_align(s0->align, eb);
 
         for (uint32_t p = 0u; p < ctx->ninst && found_mask != ((1u << vf) - 1u); ++p) {
             if (p == p0) continue;
@@ -849,7 +898,7 @@ static bool slp_try_store_seeds(SlpCtx *ctx) {
             svals[lane] = sp->operands[0];
             sptrs[lane] = sp->operands[1];
             found_mask |= (1u << lane);
-            uint32_t al = (sp->align > 0u && sp->align < eb) ? sp->align : eb;
+            uint32_t al = clamp_vec_align(sp->align, eb);
             if (al < min_al) min_al = al;
         }
         if (found_mask != ((1u << vf) - 1u)) continue;
@@ -959,7 +1008,7 @@ static bool slp_try_reduction_seeds(SlpCtx *ctx) {
 
         uint32_t vf = 0u, eb = 0u;
         PirVecType vt = PIR_VEC_NONE;
-        if (!slp_vec_for_scalar(ins->ty, &vf, &eb, &vt)) continue;
+        if (!slp_vec_for_scalar(ctx->target, ins->ty, &vf, &eb, &vt)) continue;
 
         PirOperand leaves[32];
         uint32_t   nleaves = 0u;
@@ -1025,7 +1074,11 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
     for (uint32_t iter = 0u; iter < 16u; ++iter) {
         const PirBlock *blk = &fn->blocks.data[bid];
         uint32_t ninst = blk->insts.len;
-        if (ninst < 4u || ninst > 1024u) break;
+        uint32_t real_ninst = 0u;
+        for (uint32_t p = 0u; p < ninst; ++p) {
+            if (!slp_is_dbg_inst(&fn->insts.data[blk->insts.data[p]])) real_ninst++;
+        }
+        if (real_ninst < 4u || real_ninst > 1024u) break;
 
         SlpCtx ctx;
         memset(&ctx, 0, sizeof(ctx));
@@ -1044,8 +1097,11 @@ static bool slp_optimize_block(PirModule *mod, PirFunction *fn, const PirTargetS
         for (uint32_t v = 0u; v < ctx.nvals; ++v) ctx.val_def_pos[v] = -1;
         for (uint32_t p = 0u; p < ninst; ++p) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[p]];
-            if (ins->results[0] != PIR_INVALID_ID && ins->results[0] < ctx.nvals) {
-                ctx.val_def_pos[ins->results[0]] = (int32_t)p;
+            for (uint32_t r = 0u; r < pir_inst_result_count(ins); ++r) {
+                PirValueId rv = pir_inst_result(ins, r);
+                if (rv != PIR_INVALID_ID && rv < ctx.nvals) {
+                    ctx.val_def_pos[rv] = (int32_t)p;
+                }
             }
         }
 

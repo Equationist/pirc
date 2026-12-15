@@ -147,8 +147,20 @@ void       pir_lower_emit_br_targets(PirModule *mod, PirFunction *fn, PirInstIdV
 PirValueId pir_lower_ensure_val(PirModule *mod, PirFunction *fn, PirBlockId b,
                                 PirInstIdVec *out, PirOperand op, PirType ty,
                                 uint32_t ln, uint32_t lc);
+PirType    pir_lower_resolve_ptr_type(const PirModule *mod, const PirFunction *fn, PirOperand op);
 PirValueId pir_lower_ptr_op_to_val(PirModule *mod, PirFunction *fn, PirBlockId blk,
                                    PirInstIdVec *out, PirOperand op, uint32_t ln, uint32_t lc);
+
+typedef struct {
+    uint64_t lo_bits;
+    uint64_t hi_bits;
+    uint64_t imin_u;
+    uint64_t imax_u;
+    bool     use_le;
+} PirFpToIntBounds;
+
+void       pir_fp_to_int_bounds(PirScalarType dst_int, bool is_signed, bool is_f32,
+                                bool is_trap, PirFpToIntBounds *out);
 void       pir_lower_emit_schoolbook_mul_u(PirModule *mod, PirFunction *fn, PirBlockId blk,
                                            PirInstIdVec *out, PirType ty, uint32_t bits,
                                            PirOperand a, PirOperand b,

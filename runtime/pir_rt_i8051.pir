@@ -700,6 +700,9 @@ done:
 entry:
     %z = cmp_eq.i16 %sz, 0
     %sz1 = select.i16 %z, 1, %sz
+    %too_big = cmp_gt_u.i16 %sz1, 4094
+    br %too_big, null_ret, chk_fit
+chk_fit:
     %a1 = add.i16 %sz1, 1
     %aln = and.i16 %a1, -2
     %cp = addr @_heap_cur
@@ -722,7 +725,19 @@ ok:
 
 .proc export @calloc (%n: i16, %sz: i16) : ptr, cc "c", nounwind
 entry:
-    %tot = mul.i16 %n, %sz
+    %nz_n = cmp_ne.i16 %n, 0
+    br %nz_n, chk_ovf, do_alloc(0)
+chk_ovf:
+    %max_sz = div_u.i16 4096, %n
+    %ovf = cmp_gt_u.i16 %sz, %max_sz
+    br %ovf, ret_null, do_mul
+ret_null:
+    %np = inttoptr.ptr 0
+    ret %np
+do_mul:
+    %prod = mul.i16 %n, %sz
+    jmp do_alloc(%prod)
+do_alloc (%tot: i16):
     %p = call @malloc(%tot)
     %pi = ptrtoint.i16 %p
     %is0 = cmp_eq.i16 %pi, 0
@@ -912,45 +927,88 @@ do_num (%n0: i16):
     jmp sloop(0, 1)
 sloop (%si2: i16, %sc: i32):
     %sdone = cmp_ge_s.i16 %si2, %prec
-    br %sdone, decode(%sc), sbody
+    br %sdone, decode(%sc, %exp, %frac, -1), sbody
 sbody:
     %sc2 = mul.i32 %sc, 10
     %si3 = add.i16 %si2, 1
     jmp sloop(%si3, %sc2)
-decode (%iscale: i32):
-    %is_z = cmp_eq.i16 %exp, 0
-    br %is_z, fmt(%iscale, 0, 0), non_zero
+decode (%iscale: i32, %dexp: i16, %dfrac: i64, %sci_e0: i16):
+    %is_z = cmp_eq.i16 %dexp, 0
+    br %is_z, fmt(%iscale, 0, 0, %sci_e0), non_zero
 non_zero:
-    %e = sub.i16 %exp, 1023
-    %ge32 = cmp_ge_s.i16 %e, 32
-    br %ge32, p_inf(%n0), has_e
+    %e = sub.i16 %dexp, 1023
+    %ge64 = cmp_ge_s.i16 %e, 64
+    br %ge64, do_sci, has_e
+do_sci:
+    %abs_mask = const.i64 9223372036854775807
+    %abits = and.i64 %bits, %abs_mask
+    %av = bitcast.f64 %abits
+    jmp sci16(%av, 0)
+sci16 (%vs16: f64, %se16: i16):
+    %k1e16 = const.f64 1e16
+    %g16 = fcmp_oge.f64 %vs16, %k1e16
+    br %g16, sci16_s, sci8(%vs16, %se16)
+sci16_s:
+    %vs16n = fdiv.f64 %vs16, %k1e16
+    %se16n = add.i16 %se16, 16
+    jmp sci16(%vs16n, %se16n)
+sci8 (%vs8: f64, %se8: i16):
+    %k1e8 = const.f64 1e8
+    %g8 = fcmp_oge.f64 %vs8, %k1e8
+    br %g8, sci8_s, sci1(%vs8, %se8)
+sci8_s:
+    %vs8n = fdiv.f64 %vs8, %k1e8
+    %se8n = add.i16 %se8, 8
+    jmp sci8(%vs8n, %se8n)
+sci1 (%vs1: f64, %se1: i16):
+    %k10 = const.f64 10.0
+    %g1 = fcmp_oge.f64 %vs1, %k10
+    br %g1, sci1_s, sci_done
+sci1_s:
+    %vs1n = fdiv.f64 %vs1, %k10
+    %se1n = add.i16 %se1, 1
+    jmp sci1(%vs1n, %se1n)
+sci_done:
+    %sbits = bitcast.i64 %vs1
+    %sexp64 = shr.i64 %sbits, 52
+    %sexpm = and.i64 %sexp64, 2047
+    %sexp = trunc.i16 %sexpm
+    %sfrac = and.i64 %sbits, %fmask
+    jmp decode(%iscale, %sexp, %sfrac, %se1)
 has_e:
     %imp = const.i64 4503599627370496
-    %mant = or.i64 %frac, %imp
+    %mant = or.i64 %dfrac, %imp
     %eneg = cmp_lt_s.i16 %e, 0
-    br %eneg, e_neg, e_pos
+    br %eneg, e_neg, chk_e52
+chk_e52:
+    %ge52 = cmp_ge_s.i16 %e, 52
+    br %ge52, e_hi, e_pos
+e_hi:
+    %sh_l = sub.i16 %e, 52
+    %shl64 = zext.i64 %sh_l
+    %ip64h = shl.i64 %mant, %shl64
+    jmp fmt(%iscale, %ip64h, 0, %sci_e0)
 e_pos:
     %sh_i = sub.i16 52, %e
     %shi64 = zext.i64 %sh_i
     %ip64p = shr.i64 %mant, %shi64
-    %ipp = trunc.i32 %ip64p
     %e64 = zext.i64 %e
     %msh = shl.i64 %mant, %e64
     %mf = and.i64 %msh, %fmask
     %fb64p = shr.i64 %mf, 20
     %fbp = trunc.i32 %fb64p
-    jmp fmt(%iscale, %ipp, %fbp)
+    jmp fmt(%iscale, %ip64p, %fbp, %sci_e0)
 e_neg:
     %sh_n = sub.i16 0, %e
     %too_s = cmp_gt_s.i16 %sh_n, 33
-    br %too_s, fmt(%iscale, 0, 0), e_neg_ok
+    br %too_s, fmt(%iscale, 0, 0, %sci_e0), e_neg_ok
 e_neg_ok:
     %sh_t = add.i16 %sh_n, 20
     %sht64 = zext.i64 %sh_t
     %fb64n = shr.i64 %mant, %sht64
     %fbn = trunc.i32 %fb64n
-    jmp fmt(%iscale, 0, %fbn)
-fmt (%isc: i32, %ipart0: i32, %fbin: i32):
+    jmp fmt(%iscale, 0, %fbn, %sci_e0)
+fmt (%isc: i32, %ipart0: i64, %fbin: i32, %fsci_e0: i16):
     %fb64 = zext.i64 %fbin
     %sc64 = zext.i64 %isc
     %prod = mul.i64 %fb64, %sc64
@@ -960,14 +1018,21 @@ fmt (%isc: i32, %ipart0: i32, %fbin: i32):
     %fpart0 = trunc.i32 %fp64
     %ovf = cmp_ge_u.i32 %fpart0, %isc
     %fpart_ov = sub.i32 %fpart0, %isc
-    %ipart_ov = add.i32 %ipart0, 1
-    %fpart = select.i32 %ovf, %fpart_ov, %fpart0
-    %ipart = select.i32 %ovf, %ipart_ov, %ipart0
-    %ip64 = zext.i64 %ipart
-    %n1 = call @_print_uint(%ip64, 10, 0, 0, 0)
+    %ipart_ov = add.i64 %ipart0, 1
+    %fpart1 = select.i32 %ovf, %fpart_ov, %fpart0
+    %ipart1 = select.i64 %ovf, %ipart_ov, %ipart0
+    %is_sci = cmp_ge_s.i16 %fsci_e0, 0
+    %ip_ge10 = cmp_ge_u.i64 %ipart1, 10
+    %sci_ov = and.i8 %is_sci, %ip_ge10
+    %one64 = const.i64 1
+    %ipart = select.i64 %sci_ov, %one64, %ipart1
+    %fpart = select.i32 %sci_ov, 0, %fpart1
+    %sci_e1 = add.i16 %fsci_e0, 1
+    %sci_e = select.i16 %sci_ov, %sci_e1, %fsci_e0
+    %n1 = call @_print_uint(%ipart, 10, 0, 0, 0)
     %tot1 = add.i16 %n0, %n1
     %has_p = cmp_gt_s.i16 %prec, 0
-    br %has_p, do_frac, done(%tot1)
+    br %has_p, do_frac, chk_exp(%tot1)
 do_frac:
     call @__pir_i8051_putc(46)
     %tot2 = add.i16 %tot1, 1
@@ -998,7 +1063,17 @@ fpbody:
     jmp fprint(%pi2)
 frac_end:
     %tot3 = add.i16 %tot2, %prec
-    jmp done(%tot3)
+    jmp chk_exp(%tot3)
+chk_exp (%tot_e: i16):
+    br %is_sci, emit_exp, done(%tot_e)
+emit_exp:
+    call @__pir_i8051_putc(101)
+    call @__pir_i8051_putc(43)
+    %se64 = zext.i64 %sci_e
+    %ne = call @_print_uint(%se64, 10, 0, 2, 1)
+    %te2 = add.i16 %tot_e, 2
+    %te3 = add.i16 %te2, %ne
+    jmp done(%te3)
 done (%res: i16):
     ret %res
 .endproc
@@ -1402,15 +1477,26 @@ chk_sp:
     %em = and.i64 %es, 2047
     %e16 = trunc.i16 %em
     %isp = cmp_eq.i16 %e16, 2047
-    br %isp, ret_x, init
-init:
-    %exp = sub.i16 %e16, 1023
+    br %isp, ret_x, chk_sub
+chk_sub:
+    %is_sub = cmp_eq.i16 %e16, 0
+    br %is_sub, scale_sub, init(%x, %u, %e16)
+scale_sub:
+    %up54 = const.f64 0x1p+54
+    %xs = fmul.f64 %x, %up54
+    %us = bitcast.i64 %xs
+    %ess = shr.i64 %us, 52
+    %ems = and.i64 %ess, 2047
+    %es16 = trunc.i16 %ems
+    jmp init(%xs, %us, %es16)
+init (%xw: f64, %uw: i64, %ew: i16):
+    %exp = sub.i16 %ew, 1023
     %eh = sar.i16 %exp, 1
     %ge = add.i16 %eh, 1023
     %ge64 = zext.i64 %ge
     %ges = shl.i64 %ge64, 52
     %fmk = const.i64 4503599627370495
-    %fm = and.i64 %u, %fmk
+    %fm = and.i64 %uw, %fmk
     %fmh = shr.i64 %fm, 1
     %g0 = or.i64 %ges, %fmh
     %gz = cmp_eq.i64 %g0, 0
@@ -1422,13 +1508,19 @@ loop (%i: i16, %g: f64):
     %done = cmp_ge_s.i16 %i, 8
     br %done, finish(%g), step
 step:
-    %q = fdiv.f64 %x, %g
+    %q = fdiv.f64 %xw, %g
     %s = fadd.f64 %g, %q
     %half = const.f64 0.5
     %gn = fmul.f64 %half, %s
     %i1 = add.i16 %i, 1
     jmp loop(%i1, %gn)
 finish (%res: f64):
+    br %is_sub, unscale_sub, ret_res
+unscale_sub:
+    %dn27 = const.f64 0x1p-27
+    %rs = fmul.f64 %res, %dn27
+    ret %rs
+ret_res:
     ret %res
 .endproc
 

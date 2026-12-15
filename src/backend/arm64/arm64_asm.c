@@ -286,6 +286,13 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 return;
             }
+            if ((ins->op == MI_A64_ADDS_RR || ins->op == MI_A64_SUBS_RR) &&
+                ins->aux_width != 0u) {
+                fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+                fprintf(out, "\t%s %s, %s, %s, lsl #%u\n", m, r0, r1, r2,
+                        (unsigned)ins->aux_width);
+                return;
+            }
             fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
             fprintf(out, "\t%s %s, %s, %s\n", m, r0, r1, r2);
             return;

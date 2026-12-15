@@ -222,6 +222,16 @@ int32_t __pir_os_path_exists(const char *path) {
     return S_ISDIR(st.st_mode) ? 2 : 1;
 }
 
+static int32_t pir_mkdir_one(const char *path) {
+    if (mkdir(path, 0755) == 0) return PIR_OK;
+    if (errno == EEXIST) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return PIR_OK;
+        return PIR_ERR_EXIST;
+    }
+    return pir_map_errno(errno);
+}
+
 int32_t __pir_os_mkdir_p(const char *path) {
     if (!path || path[0] == '\0') return PIR_ERR_INVAL;
     size_t len = strlen(path);
@@ -231,28 +241,25 @@ int32_t __pir_os_mkdir_p(const char *path) {
     while (len > 1u && buf[len - 1u] == '/') {
         buf[--len] = '\0';
     }
-    for (size_t i = 1u; i < len; ++i) {
+    int32_t res = PIR_OK;
+    for (size_t i = 1u; i < len && res == PIR_OK; ++i) {
         if (buf[i] == '/') {
             buf[i] = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-                int err = errno;
-                free(buf);
-                return pir_map_errno(err);
-            }
+            res = pir_mkdir_one(buf);
             buf[i] = '/';
         }
     }
-    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-        int err = errno;
-        free(buf);
-        return pir_map_errno(err);
+    if (res == PIR_OK) {
+        res = pir_mkdir_one(buf);
     }
     free(buf);
-    return PIR_OK;
+    return res;
 }
 
 int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
     if (!prog || prog[0] == '\0' || !argv) return PIR_ERR_INVAL;
+    fflush(stdout);
+    fflush(stderr);
     pid_t pid = fork();
     if (pid < 0) return pir_map_errno(errno);
     if (pid == 0) {
@@ -668,21 +675,21 @@ static void pir_stack_sig_handler(int sig, siginfo_t *si, void *uc) {
 
 void *__pir_os_stack_guard_install(void) {
     pir_cache_thread_stack_bounds();
+    g_pir_emerg_stk[0] = 0u;
     size_t alt_sz = 65536u;
 #ifdef SIGSTKSZ
     long sys_alt = (long)SIGSTKSZ;
     if (sys_alt > 0 && (size_t)sys_alt > alt_sz) alt_sz = (size_t)sys_alt;
 #endif
     void *alt_buf = malloc(alt_sz);
-    if (alt_buf) {
-        stack_t ss;
-        ss.ss_sp    = alt_buf;
-        ss.ss_size  = alt_sz;
-        ss.ss_flags = 0;
-        if (sigaltstack(&ss, NULL) != 0) {
-            free(alt_buf);
-            alt_buf = NULL;
-        }
+    if (!alt_buf) return NULL;
+    stack_t ss;
+    ss.ss_sp    = alt_buf;
+    ss.ss_size  = alt_sz;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) {
+        free(alt_buf);
+        return NULL;
     }
     int expected = 0;
     if (__atomic_compare_exchange_n(&g_pir_sig_installed, &expected, 1, 0,

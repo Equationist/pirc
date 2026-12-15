@@ -541,15 +541,17 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
             MInst *m1 = &blk->insts.data[nj];
             if (m1->is_call || m1->op == MI_RV32_RET || m1->op == MI_RV32_SWITCH_TBL ||
                 m1->op == MI_RV32_ATOMIC_RMW || m1->op == MI_RV32_ATOMIC_CAS) continue;
-            bool m1_uses_rd = false;
-            bool m1_defs_rd = false;
+            bool m1_uses_rd   = false;
+            bool m1_defs_rd   = false;
+            bool m1_defuse_rd = false;
             for (uint32_t k = 0u; k < m1->op_count; ++k) {
                 if (m1->ops[k].kind == MOP_PREG && m1->ops[k].u.preg == rd) {
                     if (m1->ops[k].is_use) m1_uses_rd = true;
                     if (m1->ops[k].is_def) m1_defs_rd = true;
+                    if (m1->ops[k].is_use && m1->ops[k].is_def) m1_defuse_rd = true;
                 }
             }
-            if (!m1_uses_rd) continue;
+            if (!m1_uses_rd || m1_defuse_rd) continue;
             /* Only forward if rd is dead after m1 (either redefined by m1, or overwritten before read in blk,
              * OR rd is a reserved scratch reg t4/t5/t6 which is never live across blocks). */
             bool rd_dead_after = m1_defs_rd ||

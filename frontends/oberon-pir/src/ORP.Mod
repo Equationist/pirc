@@ -52,10 +52,17 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
 
   PROCEDURE CheckIntOrAddr(VAR x: ORG.Item);
   BEGIN
-    IF ~(x.type.form IN {ORB.Int, ORB.Addr, ORB.Pointer}) THEN
+    IF ~(x.type.form IN {ORB.Int, ORB.Addr}) THEN
       ORS.Mark("not Integer or Address"); x.type := ORB.intType
     END
   END CheckIntOrAddr;
+
+  PROCEDURE CheckSysAddr(VAR x: ORG.Item);
+  BEGIN
+    IF ~(x.type.form IN {ORB.Int, ORB.Addr, ORB.Pointer}) THEN
+      ORS.Mark("not Integer or Address"); x.type := ORB.intType
+    END
+  END CheckSysAddr;
 
   PROCEDURE CheckReal(VAR x: ORG.Item);
   BEGIN
@@ -104,14 +111,14 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
   PROCEDURE TypeTest(VAR x: ORG.Item; T: ORB.Type; guard: BOOLEAN);
     VAR xt: ORB.Type;
   BEGIN xt := x.type;
-    IF (T.form = xt.form) & ((T.form = ORB.Pointer) OR (T.form = ORB.Record) & (x.mode = ORB.Par)) THEN
+    IF (T.form = xt.form) & ((T.form = ORB.Pointer) OR (T.form = ORB.Record) & ((x.mode = ORB.Par) OR x.deref)) THEN
       WHILE (xt # T) & (xt # NIL) DO xt := xt.base END ;
       IF xt # T THEN xt := x.type;
         IF xt.form = ORB.Pointer THEN
           IF IsExtension(xt.base, T.base) THEN ORG.TypeTest(x, T.base, FALSE, guard); x.type := T
           ELSE ORS.Mark("not an extension")
           END
-        ELSIF (xt.form = ORB.Record) & (x.mode = ORB.Par) THEN
+        ELSIF (xt.form = ORB.Record) & ((x.mode = ORB.Par) OR x.deref) THEN
           IF IsExtension(xt, T) THEN ORG.TypeTest(x, T, TRUE, guard); x.type := T
           ELSE ORS.Mark("not an extension")
           END
@@ -273,7 +280,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         IF x.type.form IN {ORB.Int, ORB.Set} THEN ORG.Shift(fct - 7, x, y); restyp := x.type
         ELSE ORS.Mark("bad type")
         END
-      ELSIF fct = 14 THEN (* SYSTEM.BIT *) CheckIntOrAddr(x); CheckInt(y); ORG.Bit(x, y)
+      ELSIF fct = 14 THEN (* SYSTEM.BIT *) CheckSysAddr(x); CheckInt(y); ORG.Bit(x, y)
       ELSIF fct = 16 THEN (* SYSTEM.VAL *)
         IF x.mode = ORB.Typ THEN
           restyp := x.type; ORG.SysVal(y, x.type); x := y
@@ -459,9 +466,9 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         END
       ELSIF pno = 6 THEN CheckReal(x); CheckInt(y); CheckReadOnly(x); ORG.Pack(x, y)
       ELSIF pno = 7 THEN CheckReal(x); CheckInt(y); CheckReadOnly(x); CheckReadOnly(y); ORG.Unpk(x, y)
-      ELSIF pno = 10 THEN CheckIntOrAddr(x); CheckReadOnly(y); ORG.Get(x, y)
-      ELSIF pno = 11 THEN CheckIntOrAddr(x); ORG.Put(x, y)
-      ELSIF pno = 12 THEN CheckIntOrAddr(x); CheckIntOrAddr(y); CheckInt(z); ORG.Copy(x, y, z)
+      ELSIF pno = 10 THEN CheckSysAddr(x); CheckReadOnly(y); ORG.Get(x, y)
+      ELSIF pno = 11 THEN CheckSysAddr(x); ORG.Put(x, y)
+      ELSIF pno = 12 THEN CheckSysAddr(x); CheckSysAddr(y); CheckInt(z); ORG.Copy(x, y, z)
       END
     ELSE ORS.Mark("wrong nof parameters")
     END
@@ -513,7 +520,8 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
                              VAR caseTab: ARRAY OF ORG.CaseRange;
                              VAR nCases: INTEGER);
       VAR lo, hi: LONGINT;
-        armLbl: INTEGER;
+        armLbl, i: INTEGER;
+        dup: BOOLEAN;
     BEGIN
       IF (sym # ORS.bar) & (sym # ORS.else) & (sym # ORS.end) THEN
         armLbl := ORL.NewLabel();
@@ -522,10 +530,21 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
           IF sym = ORS.upto THEN ORS.Get(sym); CaseLabel(caseForm, hi)
           ELSE hi := lo
           END ;
-          IF nCases < ORG.MaxCases THEN
-            caseTab[nCases].lo := lo; caseTab[nCases].hi := hi;
-            caseTab[nCases].lbl := armLbl; INC(nCases)
-          ELSE ORS.Mark("too many case labels")
+          IF hi < lo THEN
+            ORS.Mark("invalid case range")
+          ELSE
+            dup := FALSE; i := 0;
+            WHILE (~dup) & (i < nCases) DO
+              IF (lo <= caseTab[i].hi) & (hi >= caseTab[i].lo) THEN dup := TRUE END ;
+              INC(i)
+            END ;
+            IF dup THEN
+              ORS.Mark("duplicate case label")
+            ELSIF nCases < ORG.MaxCases THEN
+              caseTab[nCases].lo := lo; caseTab[nCases].hi := hi;
+              caseTab[nCases].lbl := armLbl; INC(nCases)
+            ELSE ORS.Mark("too many case labels")
+            END
           END ;
           IF sym = ORS.comma THEN ORS.Get(sym) END
         UNTIL (sym = ORS.colon) OR (sym >= ORS.semicolon);
@@ -641,7 +660,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
             ORG.ForInit(x, y, z, w.a, hiSlot, loopLbl, endLbl);
             StatSequence;
             Check(ORS.end, "no END");
-            ORG.ForStep(x, w.a, loopLbl, endLbl);
+            ORG.ForStep(x, w.a, hiSlot, loopLbl, endLbl);
             obj.rdo := FALSE
           ELSE ORS.Mark(":= expected")
           END
@@ -682,8 +701,12 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
             ORS.Get(sym); NumericCaseArm(x.type.form, endLbl, caseTab, nCases)
           END ;
           ORG.PlaceLabel(elseLbl);
-          IF sym = ORS.else THEN ORS.Get(sym); StatSequence END ;
-          ORG.EmitJump(endLbl);
+          IF sym = ORS.else THEN
+            ORS.Get(sym); StatSequence;
+            ORG.EmitJump(endLbl)
+          ELSE
+            ORG.EmitTrap(6)
+          END ;
           ORG.PlaceLabel(dispLbl);
           ORG.EmitSwitch(caseReg, nCases, caseTab, elseLbl);
           ORG.PlaceLabel(endLbl)

@@ -65,7 +65,7 @@ bool pir_abi_avr_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
-        if (ly.size <= 8u) {
+        if (!pir_abi_is_forced_memory(mod, pd->abi_type) && ly.size <= 8u) {
             pack_avr_words(ly.size, out);
             if (st->gp_used + out->gp_used <= 9u) {
                 st->gp_used += out->gp_used;
@@ -173,7 +173,7 @@ bool pir_abi_avr_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
-    if (ly.size <= 8u) {
+    if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 8u) {
         pack_avr_words(ly.size, out);
         return true;
     }

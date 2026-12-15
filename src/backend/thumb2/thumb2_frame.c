@@ -96,6 +96,8 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                      (ins->ops[1].u.sym.is_tls ||
                       ins->ops[1].u.sym.offset < -32768 || ins->ops[1].u.sym.offset > 32767)) ||
                     ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
+                    (mf->target->arch == PIR_ARCH_ARM32 &&
+                     (ins->op == MI_T2_LD_IDX || ins->op == MI_T2_ST_IDX)) ||
                     ins->op == MI_T2_VLD || ins->op == MI_T2_VST ||
                     ins->op == MI_LOAD_SLOT || ins->op == MI_STORE_SLOT ||
                     ins->op == MI_LOAD_INARG || ins->op == MI_STORE_OUTARG ||

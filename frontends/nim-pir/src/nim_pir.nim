@@ -29,7 +29,7 @@ Options:
   --interp            Execute via pirc --interp (where supported)
   -S, --emit-asm      Emit target assembly via pirc
   -c                  Emit native object file (.o) via pirc
-  -O0 | -O1 | -O2     pirc optimization level (default: -O0)
+  -O0 | -O1 | -O2 | -O3  pirc optimization level (default: -O0)
   --target=<triple>   PIR target triple (default: """ & defaultHostTriple() & """)
   -p:<dir>, --path:<dir>   Add module search directory
   -d:<sym>, --define:<sym> Define compile-time symbol
@@ -99,7 +99,7 @@ proc main() =
     elif a == "-S" or a == "--emit-asm": emitAsm = true
     elif a == "-c": compileObj = true
     elif a == "-g" or a == "--debug": debugInfo = true
-    elif a in ["-O0", "-O1", "-O2"]: optLevel = a
+    elif a in ["-O0", "-O1", "-O2", "-O3"]: optLevel = a
     elif a.startsWith("--target="): target = a[9..^1]
     elif a.startsWith("--nim-lib="): nimLibOverride = a[10..^1]
     elif a.startsWith("--pirc="): pircPath = a[7..^1]
@@ -164,7 +164,7 @@ proc main() =
       defineSymbol(conf.symbols, d)
   extccomp.initVars(conf)
 
-  let optNum = if optLevel == "-O2": 2 elif optLevel == "-O1": 1 else: 0
+  let optNum = if optLevel == "-O3": 3 elif optLevel == "-O2": 2 elif optLevel == "-O1": 1 else: 0
   let cg = newPirCodegen(graph, target, debugInfo, dumpAst, optNum)
   registerPass(graph, semPass)
   registerPass(graph, makePirGenPass(cg))
@@ -219,6 +219,7 @@ proc main() =
   removeFile(pirFile)
   if rc1 != 0: quit(rc1)
 
+  let cc = getEnv("CC", "cc")
   let rtSrc = frontendDir / "runtime" / "nim_pir_rt.c"
   let pirRtSrc = repoRoot / "runtime" / "pir_rt.c"
   let archFlag = if target.startsWith("x86_64-apple-darwin"): "-arch x86_64"
@@ -227,18 +228,27 @@ proc main() =
   let tag = if archFlag.len > 0: target.replace("-", "_") else: "host"
   let rtObj = tmpDir / ("nim_pir_rt_" & tag & ".o")
   let pirRtObj = tmpDir / ("pir_rt_" & tag & ".o")
+  let pidStr = $getCurrentProcessId()
 
   if not fileExists(rtObj) or fileNewer(rtSrc, rtObj):
-    let rcRt = runCmd("cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 " & archFlag &
-                      " -c " & quoteShell(rtSrc) & " -o " & quoteShell(rtObj))
-    if rcRt != 0: quit(rcRt)
+    let rtTmp = rtObj & "." & pidStr & ".tmp"
+    let rcRt = runCmd(quoteShell(cc) & " -std=c99 -D_XOPEN_SOURCE=700 -O2 " & archFlag &
+                      " -c " & quoteShell(rtSrc) & " -o " & quoteShell(rtTmp))
+    if rcRt != 0:
+      if fileExists(rtTmp): removeFile(rtTmp)
+      quit(rcRt)
+    moveFile(rtTmp, rtObj)
   if not fileExists(pirRtObj) or fileNewer(pirRtSrc, pirRtObj):
-    let rcPrt = runCmd("cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 " & archFlag &
-                       " -c " & quoteShell(pirRtSrc) & " -o " & quoteShell(pirRtObj))
-    if rcPrt != 0: quit(rcPrt)
+    let pirRtTmp = pirRtObj & "." & pidStr & ".tmp"
+    let rcPrt = runCmd(quoteShell(cc) & " -std=c99 -D_XOPEN_SOURCE=700 -O2 " & archFlag &
+                       " -c " & quoteShell(pirRtSrc) & " -o " & quoteShell(pirRtTmp))
+    if rcPrt != 0:
+      if fileExists(pirRtTmp): removeFile(pirRtTmp)
+      quit(rcPrt)
+    moveFile(pirRtTmp, pirRtObj)
 
   let binOut = if outPath.len > 0: outPath else: baseName
-  var linkCmd = "cc " & archFlag & " " & quoteShell(objFile) & " " &
+  var linkCmd = quoteShell(cc) & " " & archFlag & " " & quoteShell(objFile) & " " &
                 quoteShell(rtObj) & " " & quoteShell(pirRtObj) & " -lm"
   for lib in extraLibs:
     linkCmd.add(" " & quoteShell(lib))

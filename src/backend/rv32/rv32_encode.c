@@ -9,6 +9,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/rv32/rv32_internal.h"
 #include "obj/obj.h"
 
 #include <inttypes.h>
@@ -156,21 +157,11 @@ static void enc_bcc_info(MCond c, uint32_t *out_f3, bool *out_swap) {
     }
 }
 
-static bool rv32_enc_branch_needs_relax(const Rv32EncCtx *ctx, uint32_t tgt_blk) {
-    if (ctx->need_branch_relax || !ctx->blk_est_word ||
-        ctx->cur_blk >= ctx->nblocks || tgt_blk >= ctx->nblocks) {
-        return true;
-    }
-    uint64_t dist = (tgt_blk > ctx->cur_blk)
-        ? (ctx->blk_est_word[tgt_blk] - ctx->blk_est_word[ctx->cur_blk])
-        : (ctx->blk_est_word[ctx->cur_blk + 1u] - ctx->blk_est_word[tgt_blk]);
-    return dist > 750u;
-}
-
 static void enc_bcc_block(Rv32EncCtx *ctx, uint32_t rs1, uint32_t rs2, MCond cc, uint32_t tgt_blk) {
     uint32_t f3 = 0u;
     bool swap = false;
-    if (!rv32_enc_branch_needs_relax(ctx, tgt_blk)) {
+    if (!rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word,
+                                 ctx->cur_blk, tgt_blk, ctx->nblocks)) {
         enc_bcc_info(cc, &f3, &swap);
         uint32_t a = swap ? rs2 : rs1;
         uint32_t b = swap ? rs1 : rs2;
@@ -579,29 +570,6 @@ static bool rv32_obj_emit_header(PirCodeEmitter *em, const PirModule *mod, const
     Rv32EncCtx *ctx = (Rv32EncCtx *)em->ctx;
     (void)pir_obj_get_section(ctx->obj, PIR_SEC_TEXT, NULL);
     return true;
-}
-
-static uint32_t rv32_max_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return 0u;
-        case MI_RV32_ATOMIC_CAS:
-            return 24u;
-        case MI_RV32_ATOMIC_RMW:
-            return 20u;
-        case MI_RV32_SWITCH_TBL:
-            return 14u;
-        case MI_RV32_TLS_ADDR:
-        case MI_RV32_CALL:
-            return 3u;
-        case MI_RV32_LI:
-        case MI_RV32_SYM_ADDR:
-        case MI_RV32_LOAD_IMM_F64:
-        case MI_RV32_BCC:
-            return 2u;
-        default:
-            return 1u;
-    }
 }
 
 static bool rv32_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {

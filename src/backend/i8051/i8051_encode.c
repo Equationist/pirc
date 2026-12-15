@@ -237,6 +237,7 @@ static inline void enc_inc_dptr(I8051EncCtx *ctx)   { emit_u8(ctx, 0xA3u); }
 static inline void enc_clr_a(I8051EncCtx *ctx)      { emit_u8(ctx, 0xE4u); }
 static inline void enc_clr_c(I8051EncCtx *ctx)      { emit_u8(ctx, 0xC3u); }
 static inline void enc_cpl_c(I8051EncCtx *ctx)      { emit_u8(ctx, 0xB3u); }
+static inline void enc_cpl_a(I8051EncCtx *ctx)      { emit_u8(ctx, 0xF4u); }
 static inline void enc_movx_a_dptr(I8051EncCtx *ctx){ emit_u8(ctx, 0xE0u); }
 static inline void enc_movx_dptr_a(I8051EncCtx *ctx){ emit_u8(ctx, 0xF0u); }
 static inline void enc_jmp_a_dptr(I8051EncCtx *ctx) { emit_u8(ctx, 0x73u); }
@@ -2029,17 +2030,20 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             uint8_t alu_lo = 0u, alu_hi = 0u;
-            bool is_xchg = false;
-            switch ((unsigned)rop) {
-                case PIR_RMW_XCHG: is_xchg = true; break;
-                case PIR_RMW_ADD:  alu_lo = MCS51_ALU_ADD;  alu_hi = MCS51_ALU_ADDC; break;
-                case PIR_RMW_SUB:  alu_lo = MCS51_ALU_SUBB; alu_hi = MCS51_ALU_SUBB; break;
-                case PIR_RMW_AND:  alu_lo = MCS51_ALU_ANL;  alu_hi = MCS51_ALU_ANL;  break;
-                case PIR_RMW_OR:   alu_lo = MCS51_ALU_ORL;  alu_hi = MCS51_ALU_ORL;  break;
-                case PIR_RMW_XOR:  alu_lo = MCS51_ALU_XRL;  alu_hi = MCS51_ALU_XRL;  break;
-                default:
-                    ctx->encode_err = true;
-                    return false;
+            bool is_xchg = false, is_nand = false, is_minmax = false;
+            bool is_signed = false, is_min = false;
+            switch (rop) {
+                case PIR_RMW_XCHG:  is_xchg = true; break;
+                case PIR_RMW_ADD:   alu_lo = MCS51_ALU_ADD;  alu_hi = MCS51_ALU_ADDC; break;
+                case PIR_RMW_SUB:   alu_lo = MCS51_ALU_SUBB; alu_hi = MCS51_ALU_SUBB; break;
+                case PIR_RMW_AND:   alu_lo = MCS51_ALU_ANL;  alu_hi = MCS51_ALU_ANL;  break;
+                case PIR_RMW_OR:    alu_lo = MCS51_ALU_ORL;  alu_hi = MCS51_ALU_ORL;  break;
+                case PIR_RMW_XOR:   alu_lo = MCS51_ALU_XRL;  alu_hi = MCS51_ALU_XRL;  break;
+                case PIR_RMW_NAND:  alu_lo = MCS51_ALU_ANL;  alu_hi = MCS51_ALU_ANL;  is_nand = true; break;
+                case PIR_RMW_MIN_S: is_minmax = true; is_signed = true;  is_min = true;  break;
+                case PIR_RMW_MIN_U: is_minmax = true; is_signed = false; is_min = true;  break;
+                case PIR_RMW_MAX_S: is_minmax = true; is_signed = true;  is_min = false; break;
+                case PIR_RMW_MAX_U: is_minmax = true; is_signed = false; is_min = false; break;
             }
             state_reset_all(ctx);
             enc_push_dir(ctx, I8051_SFR_IE);
@@ -2051,9 +2055,28 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 enc_mov_reg_imm(ctx, d, true, 0u);
                 if (is_xchg) {
                     enc_mov_a_reg(ctx, v, false);
+                } else if (is_minmax) {
+                    enc_clr_c(ctx);
+                    enc_alu_a_reg(ctx, MCS51_ALU_SUBB, v, false);
+                    uint64_t j_old = 0u;
+                    if (is_signed) {
+                        emit_u8(ctx, MCS51_OP_JNB);
+                        emit_u8(ctx, I8051_BIT_OV);
+                        emit_u8(ctx, 0x02u);
+                        enc_cpl_bit(ctx, I8051_BIT_ACC7);
+                        j_old = enc_bit_rel8_fwd(ctx, is_min ? MCS51_OP_JB : MCS51_OP_JNB, I8051_BIT_ACC7);
+                    } else {
+                        j_old = enc_rel8_fwd(ctx, is_min ? MCS51_OP_JC : MCS51_OP_JNC);
+                    }
+                    enc_mov_a_reg(ctx, v, false);
+                    uint64_t sj_done = enc_rel8_fwd(ctx, MCS51_OP_SJMP);
+                    patch_rel8_here(ctx, j_old);
+                    enc_mov_a_reg(ctx, d, false);
+                    patch_rel8_here(ctx, sj_done);
                 } else {
                     if (rop == PIR_RMW_SUB) enc_clr_c(ctx);
                     enc_alu_a_reg(ctx, alu_lo, v, false);
+                    if (is_nand) enc_cpl_a(ctx);
                 }
                 enc_movx_dptr_a(ctx);
                 enc_pop_dir(ctx, I8051_SFR_IE);
@@ -2067,13 +2090,38 @@ static bool encode_inst(I8051EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (is_xchg) {
                 enc_mov_dir_dir(ctx, I8051_T0, reg_iram_addr(v, false));
                 enc_mov_dir_dir(ctx, I8051_T1, reg_iram_addr(v, true));
+            } else if (is_minmax) {
+                enc_clr_c(ctx);
+                enc_mov_a_reg(ctx, d, false);
+                enc_alu_a_reg(ctx, MCS51_ALU_SUBB, v, false);
+                enc_mov_a_reg(ctx, d, true);
+                enc_alu_a_reg(ctx, MCS51_ALU_SUBB, v, true);
+                uint64_t j_old = 0u;
+                if (is_signed) {
+                    emit_u8(ctx, MCS51_OP_JNB);
+                    emit_u8(ctx, I8051_BIT_OV);
+                    emit_u8(ctx, 0x02u);
+                    enc_cpl_bit(ctx, I8051_BIT_ACC7);
+                    j_old = enc_bit_rel8_fwd(ctx, is_min ? MCS51_OP_JB : MCS51_OP_JNB, I8051_BIT_ACC7);
+                } else {
+                    j_old = enc_rel8_fwd(ctx, is_min ? MCS51_OP_JC : MCS51_OP_JNC);
+                }
+                enc_mov_dir_dir(ctx, I8051_T0, reg_iram_addr(v, false));
+                enc_mov_dir_dir(ctx, I8051_T1, reg_iram_addr(v, true));
+                uint64_t sj_done = enc_rel8_fwd(ctx, MCS51_OP_SJMP);
+                patch_rel8_here(ctx, j_old);
+                enc_mov_dir_dir(ctx, I8051_T0, reg_iram_addr(d, false));
+                enc_mov_dir_dir(ctx, I8051_T1, reg_iram_addr(d, true));
+                patch_rel8_here(ctx, sj_done);
             } else {
                 if (rop == PIR_RMW_SUB) enc_clr_c(ctx);
                 enc_mov_a_reg(ctx, d, false);
                 enc_alu_a_reg(ctx, alu_lo, v, false);
+                if (is_nand) enc_cpl_a(ctx);
                 enc_mov_dir_a(ctx, I8051_T0);
                 enc_mov_a_reg(ctx, d, true);
                 enc_alu_a_reg(ctx, alu_hi, v, true);
+                if (is_nand) enc_cpl_a(ctx);
                 enc_mov_dir_a(ctx, I8051_T1);
             }
             state_reset_all(ctx);
@@ -2381,7 +2429,21 @@ static bool i8051_emit_blocks_pass(I8051EncCtx *ctx, const MFunc *mf,
                 }
             }
 
+#ifdef PIR_VERIFY_ALL
+            uint64_t enc_p0 = cur_pos(ctx);
+#endif
             (void)encode_inst(ctx, mf, ins);
+#ifdef PIR_VERIFY_ALL
+            if (!ctx->encode_err) {
+                uint64_t enc_bytes = cur_pos(ctx) - enc_p0;
+                uint32_t est_bytes = i8051_est_inst_bytes(mf, ins);
+                if (enc_bytes > (uint64_t)est_bytes) {
+                    fprintf(stderr, "INTERNAL ERROR: i8051_est_inst_bytes undercount: op=%u actual=%llu est=%u\n",
+                            (unsigned)ins->op, (unsigned long long)enc_bytes, (unsigned)est_bytes);
+                    abort();
+                }
+            }
+#endif
         }
     }
     return !ctx->encode_err;

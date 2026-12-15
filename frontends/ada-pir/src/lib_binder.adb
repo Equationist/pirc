@@ -2236,15 +2236,21 @@ package body Lib_Binder is
       Need_Master    : Boolean;
 
       procedure Emit_Elab_Globals (Set : USet.Set; Sym_Pfx : String) is
-         C : USet.Cursor := USet.First (Set);
+         Sorted : Str_Vecs.Vector;
+         C      : USet.Cursor := USet.First (Set);
       begin
          while USet.Has_Element (C) loop
+            Str_Vecs.Append (Sorted,
+              To_Unbounded_String (Sym_Pfx & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (USet.Element (C)))));
+            USet.Next (C);
+         end loop;
+         Sort_Str_Vec (Sorted);
+         for I in 0 .. Str_Vecs.Last_Index (Sorted) loop
             declare
-               Sym : constant String := Sym_Pfx & Ada_Sym_Util.Sanitize_Ada_Ident (To_String (USet.Element (C)));
+               Sym : constant String := To_String (Str_Vecs.Element (Sorted, Natural (I)));
             begin
                Pir_Emit.Add_Global_Decl (E, Sym, Pir_Emit.Format_Data_Item ("export", Sym, "i8", ".i8 0", 1));
             end;
-            USet.Next (C);
          end loop;
       end Emit_Elab_Globals;
 

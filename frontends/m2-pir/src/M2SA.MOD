@@ -282,8 +282,10 @@ IMPLEMENTATION MODULE M2SA; (* NW 17.8.83 / 23.3.85; HS 31.5.86 / 21.3.91 *)
           stack[index] := option; option := FALSE;
           IF index < MaxOptionLevel THEN INC(index) END;
         ELSIF ch = "=" THEN
-          IF index > 0 THEN DEC(index) END;
-          option := stack[index]
+          IF index > 0 THEN
+            DEC(index);
+            option := stack[index]
+          END
         ELSE
           Mark(230)
         END;

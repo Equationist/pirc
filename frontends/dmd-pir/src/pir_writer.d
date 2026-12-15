@@ -155,6 +155,36 @@ struct PirBuf
         putInt(cast(long)l);
     }
 
+    void putPirSym(const(char)* name)
+    {
+        putChar('@');
+        if (!name || name[0] == 0)
+        {
+            putStr("\"\"");
+            return;
+        }
+        bool simple = (name[0] >= 'a' && name[0] <= 'z') ||
+                      (name[0] >= 'A' && name[0] <= 'Z') ||
+                      name[0] == '_';
+        if (simple)
+        {
+            for (size_t i = 1; name[i] != 0; i++)
+            {
+                char c = name[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_'))
+                {
+                    simple = false;
+                    break;
+                }
+            }
+        }
+        if (simple)
+            putStr(name);
+        else
+            putPirEscapedStr(name);
+    }
+
     void putPirEscapedStr(const(char)* s)
     {
         if (!s)
@@ -233,18 +263,62 @@ struct StrSetEntry
     int id;
 }
 
+ulong strSetHashKey(const(char)* k, size_t klen)
+{
+    ulong h = 14695981039346656037UL;
+    const(ubyte)* p = cast(const(ubyte)*)k;
+    for (size_t i = 0; i < klen; i++)
+    {
+        h = h ^ cast(ulong)p[i];
+        h = h * 1099511628211UL;
+    }
+    return h;
+}
+
 struct StrSet
 {
     StrSetEntry* items;
     size_t len;
     size_t cap;
+    size_t* buckets; // stores (index + 1), 0 = empty
+    size_t bucketCap;
+
+    void rehash(size_t ncap)
+    {
+        size_t* nb = cast(size_t*)calloc(ncap, size_t.sizeof);
+        if (!nb)
+        {
+            fprintf(stderr, "dmd-pir: out of memory\n");
+            exit(1);
+        }
+        size_t mask = ncap - 1;
+        for (size_t i = 0; i < len; i++)
+        {
+            ulong h = strSetHashKey(items[i].key, items[i].keyLen);
+            size_t slot = cast(size_t)h & mask;
+            while (nb[slot] != 0)
+                slot = (slot + 1) & mask;
+            nb[slot] = i + 1;
+        }
+        if (buckets)
+            free(buckets);
+        buckets = nb;
+        bucketCap = ncap;
+    }
 
     int find(const(char)* k, size_t klen)
     {
-        for (size_t i = 0; i < len; i++)
+        if (len == 0 || bucketCap == 0)
+            return -1;
+        ulong h = strSetHashKey(k, klen);
+        size_t mask = bucketCap - 1;
+        size_t slot = cast(size_t)h & mask;
+        while (buckets[slot] != 0)
         {
-            if (items[i].keyLen == klen && memcmp(items[i].key, k, klen) == 0)
-                return cast(int)i;
+            size_t idx = buckets[slot] - 1;
+            if (items[idx].keyLen == klen && (klen == 0 || memcmp(items[idx].key, k, klen) == 0))
+                return cast(int)idx;
+            slot = (slot + 1) & mask;
         }
         return -1;
     }
@@ -272,8 +346,14 @@ struct StrSet
             items = cast(StrSetEntry*)realloc(items, ncap * StrSetEntry.sizeof);
             cap = ncap;
         }
+        if ((len + 1) * 2 >= bucketCap)
+        {
+            size_t nbcap = bucketCap < 128 ? 128 : bucketCap * 2;
+            rehash(nbcap);
+        }
         char* kc = cast(char*)malloc(klen + 1);
-        memcpy(kc, k, klen);
+        if (klen > 0 && k)
+            memcpy(kc, k, klen);
         kc[klen] = 0;
         char* dc = null;
         if (decl && dlen > 0)
@@ -282,12 +362,20 @@ struct StrSet
             memcpy(dc, decl, dlen);
             dc[dlen] = 0;
         }
-        items[len].key = kc;
-        items[len].keyLen = klen;
-        items[len].decl = dc;
-        items[len].declLen = dlen;
-        items[len].id = id;
+        size_t idx = len;
+        items[idx].key = kc;
+        items[idx].keyLen = klen;
+        items[idx].decl = dc;
+        items[idx].declLen = dlen;
+        items[idx].id = id;
         len += 1;
+
+        ulong h = strSetHashKey(kc, klen);
+        size_t mask = bucketCap - 1;
+        size_t slot = cast(size_t)h & mask;
+        while (buckets[slot] != 0)
+            slot = (slot + 1) & mask;
+        buckets[slot] = idx + 1;
         return id;
     }
 

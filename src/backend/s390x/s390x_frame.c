@@ -242,7 +242,7 @@ bool pir_s390x_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = (use_fp ? 160 : (int64_t)frame_sz + 160) + ins.ops[1].u.imm;
-                emit_slot_load(&out, dst, base_reg, off, ins.width, false, loc);
+                emit_slot_load(&out, dst, base_reg, off, ins.width, ins.is_signed, loc);
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = 160 + ins.ops[1].u.imm;

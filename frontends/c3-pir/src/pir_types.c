@@ -701,6 +701,7 @@ void pir_emit_builtin_types(PirContext *ctx)
 static const char *emit_array_type(PirContext *ctx, Type *elem_t, size_t len, size_t total_size, size_t total_align)
 {
 	elem_t = pir_lower_type(elem_t);
+	if (total_align > 4096) total_align = 4096;
 	if (pir_type_is_zst(elem_t) || len == 0 || total_size == 0)
 	{
 		const char *zname = pir_intern(str_printf("__pir_ty_zst_a%zu", total_align ? total_align : 1));
@@ -761,6 +762,7 @@ const char *pir_agg_type_name(PirContext *ctx, Type *t)
 		size_t len   = (t->type_kind == TYPE_FLEXIBLE_ARRAY) ? 0 : (size_t)t->array.len;
 		size_t sz    = pir_type_size(t);
 		size_t align = pir_type_align(t);
+		if (align > 4096) align = 4096;
 		const char *name = emit_array_type(ctx, t->array.base, len, sz, align);
 		htable_set(&ctx->type_names, t, (void *)name);
 		return name;
@@ -778,6 +780,7 @@ const char *pir_agg_type_name(PirContext *ctx, Type *t)
 
 		size_t sz    = pir_type_size(t);
 		size_t align = pir_type_align(t);
+		if (align > 4096) align = 4096;
 
 		if (sz == 0 || !d || !d->strukt.members || vec_size(d->strukt.members) == 0)
 		{

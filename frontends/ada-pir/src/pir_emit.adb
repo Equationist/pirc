@@ -21,6 +21,25 @@ package body Pir_Emit is
          return "";
       end if;
       J := At_Pos + 1;
+      if J + 3 <= S'Last and then S (J) = 'r' and then S (J + 1) = 'a'
+        and then S (J + 2) = 'w' and then S (J + 3) = '"'
+      then
+         J := J + 3;
+      end if;
+      if J <= S'Last and then S (J) = '"' then
+         J := J + 1;
+         while J <= S'Last loop
+            if S (J) = '\' and then J < S'Last then
+               J := J + 2;
+            elsif S (J) = '"' then
+               J := J + 1;
+               exit;
+            else
+               J := J + 1;
+            end if;
+         end loop;
+         return S (At_Pos .. J - 1);
+      end if;
       while J <= S'Last loop
          exit when S (J) = ',' or else S (J) = '(' or else S (J) = ' '
            or else S (J) = '=' or else S (J) = ASCII.LF or else S (J) = ASCII.CR;

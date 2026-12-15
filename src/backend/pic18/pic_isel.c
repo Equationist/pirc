@@ -268,37 +268,7 @@ static void emit_trap_if_cmp_rr(PicISelCtx *c, MVReg lhs, MVReg rhs, MCond cc, u
 }
 
 static void emit_branch_pcopy(PicISelCtx *c, const PirBranchTarget *bt, uint32_t loc) {
-    if (bt->arg_count == 0u) return;
-    const PirBlock *tblk = &c->fn->blocks.data[bt->target];
-    uint32_t n = bt->arg_count;
-    MPCopyEntry *ents = (MPCopyEntry *)calloc(n, sizeof(MPCopyEntry));
-    if (!ents) abort();
-    uint32_t cnt = 0u;
-    for (uint32_t i = 0u; i < n && i < tblk->params.len; ++i) {
-        MVReg dst = c->val_vreg[tblk->params.data[i]];
-        const PirOperand *aop = &bt->args[i];
-        ents[cnt].dst       = dst;
-        ents[cnt].rclass    = MREG_CLASS_GP;
-        ents[cnt].byte_size = 2u;
-        if (aop->kind == PIR_OPER_IMM_INT) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = (uint64_t)pir_isel_eval_imm_u16(aop);
-        } else if (aop->kind == PIR_OPER_UNDEF) {
-            ents[cnt].src_is_imm = true;
-            ents[cnt].imm_bits   = 0u;
-        } else {
-            ents[cnt].src_is_imm = false;
-            ents[cnt].src        = mat_op(c, aop, loc);
-        }
-        cnt++;
-    }
-    if (cnt > 0u) {
-        uint32_t pid = mfunc_add_pcopy(c->mf, ents, cnt);
-        MInst pc = minst_make(MI_PCOPY, 2u, loc);
-        pc.aux_id = pid;
-        emit(c, pc);
-    }
-    free(ents);
+    pir_isel_emit_branch_pcopy(c->mf, c->fn, c->cur_mblk, c->val_vreg, bt, loc, mat_op_cb, c);
 }
 
 /* Plan PIC 16-bit C ABI arguments (4 GP regs r0..r3, 2-byte aligned stack overflow). */
@@ -811,24 +781,28 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
             uint32_t slot = 0u;
             MVReg base = MVREG_NONE;
             int64_t disp = 0;
+            bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
             if (pic_resolve_addr(c, &inst->operands[0], &is_slot, &slot, &base, &disp)) {
                 if (is_slot) {
                     MInst ld = minst_make_3(MI_LOAD_SLOT, w, loc,
                         mop_vreg_def(dst), mop_slot(slot), mop_imm(disp));
-                    ld.aux_width = w;
+                    ld.aux_width   = w;
+                    ld.is_volatile = is_vol;
                     emit(c, ld);
                     return;
                 }
                 MInst ld = minst_make_3(MI_AVR_LD, w, loc,
                     mop_vreg_def(dst), mop_vreg_use(base), mop_imm(disp));
-                ld.aux_width = w;
+                ld.aux_width   = w;
+                ld.is_volatile = is_vol;
                 emit(c, ld);
                 return;
             }
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
             MInst ld = minst_make_3(MI_AVR_LD, w, loc,
                 mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0));
-            ld.aux_width = w;
+            ld.aux_width   = w;
+            ld.is_volatile = is_vol;
             emit(c, ld);
             return;
         }
@@ -840,24 +814,28 @@ static void pic_isel_inst(PicISelCtx *c, PirInstId iid) {
             uint32_t slot = 0u;
             MVReg base = MVREG_NONE;
             int64_t disp = 0;
+            bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
             if (pic_resolve_addr(c, &inst->operands[1], &is_slot, &slot, &base, &disp)) {
                 if (is_slot) {
                     MInst st = minst_make_3(MI_STORE_SLOT, w, loc,
                         mop_vreg_use(val), mop_slot(slot), mop_imm(disp));
-                    st.aux_width = w;
+                    st.aux_width   = w;
+                    st.is_volatile = is_vol;
                     emit(c, st);
                     return;
                 }
                 MInst st = minst_make_3(MI_AVR_ST, w, loc,
                     mop_vreg_use(val), mop_vreg_use(base), mop_imm(disp));
-                st.aux_width = w;
+                st.aux_width   = w;
+                st.is_volatile = is_vol;
                 emit(c, st);
                 return;
             }
             MVReg ptr = mat_op(c, &inst->operands[1], loc);
             MInst st = minst_make_3(MI_AVR_ST, w, loc,
                 mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0));
-            st.aux_width = w;
+            st.aux_width   = w;
+            st.is_volatile = is_vol;
             emit(c, st);
             return;
         }
@@ -1530,6 +1508,7 @@ bool pir_pic_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
             uint32_t nr = pir_inst_result_count(inst);
             for (uint32_t r = 0u; r < nr; ++r) {
                 PirValueId rv = pir_inst_result(inst, r);

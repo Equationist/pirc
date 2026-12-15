@@ -412,6 +412,82 @@ static inline uint64_t pir_ieee_fma64(uint64_t a, uint64_t b, uint64_t c) {
     return (sr << 63u) | ((uint64_t)exp_biased << 52u) | (sig & UINT64_C(0xFFFFFFFFFFFFF));
 }
 
+static inline uint32_t pir_ieee_sqrt32(uint32_t u) {
+    uint32_t au = u & UINT32_C(0x7FFFFFFF);
+    if (au == 0u) return u;
+    if (au > UINT32_C(0x7F800000) || (u >> 31u) != 0u) return UINT32_C(0x7FC00000);
+    if (au == UINT32_C(0x7F800000)) return u;
+    int exp = (int)(u >> 23u);
+    uint32_t sig = u & UINT32_C(0x007FFFFF);
+    if (exp == 0) {
+        exp = 1;
+        while ((sig & (UINT32_C(1) << 23u)) == 0u) { sig <<= 1u; exp--; }
+    } else {
+        sig |= (UINT32_C(1) << 23u);
+    }
+    uint32_t bsum = (uint32_t)(exp + 127);
+    if ((bsum & 1u) != 0u) sig <<= 1u;
+    uint32_t out_exp = bsum >> 1u;
+    uint32_t rem = sig << 1u;
+    uint32_t q = 0u, s = 0u;
+    for (uint32_t r = UINT32_C(1) << 24u; r != 0u; r >>= 1u) {
+        uint32_t t = s + r;
+        if (t <= rem) {
+            rem -= t;
+            q += r;
+            s = t + r;
+        }
+        rem <<= 1u;
+    }
+    uint32_t mant = q >> 1u;
+    if ((q & 1u) != 0u && (rem != 0u || (mant & 1u) != 0u)) {
+        mant++;
+        if (mant == (UINT32_C(1) << 24u)) {
+            mant >>= 1u;
+            out_exp++;
+        }
+    }
+    return (out_exp << 23u) | (mant & UINT32_C(0x007FFFFF));
+}
+
+static inline uint64_t pir_ieee_sqrt64(uint64_t u) {
+    uint64_t au = u & UINT64_C(0x7FFFFFFFFFFFFFFF);
+    if (au == 0u) return u;
+    if (au > UINT64_C(0x7FF0000000000000) || (u >> 63u) != 0u) return UINT64_C(0x7FF8000000000000);
+    if (au == UINT64_C(0x7FF0000000000000)) return u;
+    int exp = (int)(u >> 52u);
+    uint64_t sig = u & UINT64_C(0x000FFFFFFFFFFFFF);
+    if (exp == 0) {
+        exp = 1;
+        while ((sig & (UINT64_C(1) << 52u)) == 0u) { sig <<= 1u; exp--; }
+    } else {
+        sig |= (UINT64_C(1) << 52u);
+    }
+    uint32_t bsum = (uint32_t)(exp + 1023);
+    if ((bsum & 1u) != 0u) sig <<= 1u;
+    uint32_t out_exp = bsum >> 1u;
+    uint64_t rem = sig << 1u;
+    uint64_t q = 0u, s = 0u;
+    for (uint64_t r = UINT64_C(1) << 53u; r != 0u; r >>= 1u) {
+        uint64_t t = s + r;
+        if (t <= rem) {
+            rem -= t;
+            q += r;
+            s = t + r;
+        }
+        rem <<= 1u;
+    }
+    uint64_t mant = q >> 1u;
+    if ((q & 1u) != 0u && (rem != 0u || (mant & 1u) != 0u)) {
+        mant++;
+        if (mant == (UINT64_C(1) << 53u)) {
+            mant >>= 1u;
+            out_exp++;
+        }
+    }
+    return ((uint64_t)out_exp << 52u) | (mant & UINT64_C(0x000FFFFFFFFFFFFF));
+}
+
 #ifdef PIR_RT_SOFT_FLOAT
 
 /* Soft-float ABI: PIR lowers f64->i64 and f32->i32, so libm symbols take/return u64/u32. */
@@ -438,28 +514,7 @@ uint64_t ceil(uint64_t x)  { return pir_ieee_ceil64(x); }
 uint64_t round(uint64_t x) { return pir_ieee_round64(x); }
 
 #ifndef PIR_RT_HAS_SQRT
-uint64_t sqrt(uint64_t u) {
-    if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return u;
-    if ((u >> 63u) != 0u) return UINT64_C(0x7FF8000000000000);
-    uint64_t bexp = (u >> 52u) & 0x7FFu;
-    if (bexp == 0x7FFu) return u;
-    int subnormal = (bexp == 0u);
-    if (subnormal) {
-        /* Scale subnormal inputs into normal range by 2^54 (exact), then scale result by 2^-27. */
-        u = __muldf3(u, UINT64_C(0x4350000000000000));
-        bexp = (u >> 52u) & 0x7FFu;
-    }
-    int exp = (int)bexp - 1023;
-    uint64_t g = ((uint64_t)((exp / 2) + 1023) << 52u) | ((u & UINT64_C(0xFFFFFFFFFFFFF)) >> 1u);
-    if (g == 0u) g = UINT64_C(0x3FF0000000000000);
-    for (int i = 0; i < 8; ++i) {
-        uint64_t q = __divdf3(u, g);
-        uint64_t s = __adddf3(g, q);
-        g = __muldf3(UINT64_C(0x3FE0000000000000), s);
-    }
-    if (subnormal) g = __muldf3(g, UINT64_C(0x3E40000000000000));
-    return g;
-}
+uint64_t sqrt(uint64_t u) { return pir_ieee_sqrt64(u); }
 #endif
 
 uint64_t fma(uint64_t a, uint64_t b, uint64_t c) {
@@ -471,7 +526,7 @@ uint32_t floorf(uint32_t x) { return pir_ieee_floor32(x); }
 uint32_t ceilf(uint32_t x)  { return pir_ieee_ceil32(x); }
 uint32_t roundf(uint32_t x) { return pir_ieee_round32(x); }
 #ifndef PIR_RT_HAS_SQRT
-uint32_t sqrtf(uint32_t x)  { return __truncdfsf2(sqrt(__extendsfdf2(x))); }
+uint32_t sqrtf(uint32_t x)  { return pir_ieee_sqrt32(x); }
 #endif
 uint32_t fmaf(uint32_t a, uint32_t b, uint32_t c) {
     return pir_ieee_fma32(a, b, c);
@@ -526,26 +581,7 @@ double ceil(double x)  { return pir_rt_u64_to_f64(pir_ieee_ceil64(pir_rt_f64_to_
 double round(double x) { return pir_rt_u64_to_f64(pir_ieee_round64(pir_rt_f64_to_u64(x))); }
 
 #ifndef PIR_RT_HAS_SQRT
-double sqrt(double x) {
-    uint64_t u = pir_rt_f64_to_u64(x);
-    if ((u & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) return x;
-    if ((u >> 63u) != 0u) return pir_rt_u64_to_f64(UINT64_C(0x7FF8000000000000));
-    uint64_t bexp = (u >> 52u) & 0x7FFu;
-    if (bexp == 0x7FFu) return x;
-    int subnormal = (bexp == 0u);
-    if (subnormal) {
-        /* Scale subnormal inputs into normal range by 2^54 (exact), then scale result by 2^-27. */
-        x *= pir_rt_u64_to_f64(UINT64_C(0x4350000000000000));
-        u = pir_rt_f64_to_u64(x);
-        bexp = (u >> 52u) & 0x7FFu;
-    }
-    int exp = (int)bexp - 1023;
-    uint64_t seed_u = ((uint64_t)((exp / 2) + 1023) << 52u) | ((u & UINT64_C(0xFFFFFFFFFFFFF)) >> 1u);
-    double g = pir_rt_u64_to_f64(seed_u ? seed_u : UINT64_C(0x3FF0000000000000));
-    for (int i = 0; i < 8; ++i) g = 0.5 * (g + x / g);
-    if (subnormal) g *= pir_rt_u64_to_f64(UINT64_C(0x3E40000000000000));
-    return g;
-}
+double sqrt(double x) { return pir_rt_u64_to_f64(pir_ieee_sqrt64(pir_rt_f64_to_u64(x))); }
 #endif
 
 double fma(double a, double b, double c) {
@@ -557,7 +593,7 @@ float floorf(float x) { return pir_rt_u32_to_f32(pir_ieee_floor32(pir_rt_f32_to_
 float ceilf(float x)  { return pir_rt_u32_to_f32(pir_ieee_ceil32(pir_rt_f32_to_u32(x))); }
 float roundf(float x) { return pir_rt_u32_to_f32(pir_ieee_round32(pir_rt_f32_to_u32(x))); }
 #ifndef PIR_RT_HAS_SQRT
-float sqrtf(float x)  { return (float)sqrt((double)x); }
+float sqrtf(float x)  { return pir_rt_u32_to_f32(pir_ieee_sqrt32(pir_rt_f32_to_u32(x))); }
 #endif
 float fmaf(float a, float b, float c) {
     return pir_rt_u32_to_f32(pir_ieee_fma32(pir_rt_f32_to_u32(a), pir_rt_f32_to_u32(b), pir_rt_f32_to_u32(c)));

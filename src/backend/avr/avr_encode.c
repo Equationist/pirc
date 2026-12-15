@@ -1612,6 +1612,7 @@ static bool encode_inst(AvrEncCtx *ctx, const MFunc *mf, const MInst *ins) {
             enc_out(ctx, AVR_IO_RAMPZ, 0u);
             enc_elpm_z_inc(ctx, 0u);
             enc_elpm_z(ctx, 31u);
+            enc_out(ctx, AVR_IO_RAMPZ, 1u);
             enc_mov(ctx, 30u, 0u);
             enc_ijmp(ctx);
             return true;
@@ -1795,7 +1796,21 @@ static bool avr_emit_blocks_pass(AvrEncCtx *ctx, const MFunc *mf,
                 }
             }
 
+#ifdef PIR_VERIFY_ALL
+            uint64_t enc_p0 = cur_pos(ctx);
+#endif
             ok = encode_inst(ctx, mf, ins);
+#ifdef PIR_VERIFY_ALL
+            if (ok) {
+                uint64_t enc_words = (cur_pos(ctx) - enc_p0) / 2u;
+                uint32_t est_words = avr_estimate_inst_words(ins);
+                if (enc_words > (uint64_t)est_words) {
+                    fprintf(stderr, "INTERNAL ERROR: avr_estimate_inst_words undercount: op=%u actual=%llu est=%u\n",
+                            (unsigned)ins->op, (unsigned long long)enc_words, (unsigned)est_words);
+                    abort();
+                }
+            }
+#endif
         }
     }
     return ok;

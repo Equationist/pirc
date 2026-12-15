@@ -12,28 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char *read_entire_file(const char *path, FILE *err) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(err, "pirboot: cannot open '%s': %s\n", path, strerror(errno));
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) {
-        fclose(f);
-        fprintf(err, "pirboot: cannot read '%s'\n", path);
-        return NULL;
-    }
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) abort();
-    size_t nr = fread(buf, 1, (size_t)sz, f);
-    buf[nr] = '\0';
-    fclose(f);
-    return buf;
-}
-
 static uint32_t ptr_bytes_for_target(const char *triple) {
     if (!triple || !triple[0]) return 8;
     const char *dash = strchr(triple, '-');
@@ -120,6 +98,7 @@ int main(int argc, char **argv) {
     }
 
     PmlSpec spec;
+    memset(&spec, 0, sizeof(spec));
     if (!pml_load_file(&spec, pml_path, stderr)) {
         pml_spec_destroy(&spec);
         return 1;
@@ -127,7 +106,7 @@ int main(int argc, char **argv) {
 
     Node *ast = NULL;
     if (n_src_paths == 1) {
-        char *src = read_entire_file(src_paths[0], stderr);
+        char *src = boot_read_file(src_paths[0], stderr);
         if (!src) {
             pml_spec_destroy(&spec);
             return 1;
@@ -175,7 +154,7 @@ int main(int argc, char **argv) {
         uint32_t cap_decls = 0;
 
         for (uint32_t fi = 0; fi < n_src_paths; fi++) {
-            char *src = read_entire_file(src_paths[fi], stderr);
+            char *src = boot_read_file(src_paths[fi], stderr);
             if (!src) {
                 free(all_decls);
                 pml_spec_destroy(&spec);
@@ -227,6 +206,13 @@ int main(int argc, char **argv) {
                 for (uint32_t k = 0; k < dl->nkids; k++) {
                     all_decls[total_decls++] = dl->kids[k];
                 }
+            } else if (unit->kind != NODE_NONE) {
+                if (total_decls + 1 > cap_decls) {
+                    cap_decls = (total_decls + 1) * 2 + 16;
+                    all_decls = (Node **)realloc(all_decls, sizeof(Node *) * cap_decls);
+                    if (!all_decls) abort();
+                }
+                all_decls[total_decls++] = unit;
             }
         }
         if (dump_tokens || dump_ast) {

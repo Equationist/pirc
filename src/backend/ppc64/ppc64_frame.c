@@ -223,13 +223,9 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             if (ins->op == MI_NOP) continue;
-            bool is_vec_op = (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_ABI_COPY) ||
+            bool is_vec_op = (ins->op >= MI_VEC_LD && ins->op <= MI_VEC_TO_GP) ||
                              (ins->width == 16u);
             if (is_vec_op) mf->has_vec = true;
-            if (ins->op == MI_VEC_ABI_COPY && ins->aux_width == 1u &&
-                ins->aux_id >= 20u && ins->aux_id <= 31u) {
-                used_callee_vr_mask |= (1u << ins->aux_id);
-            }
             /* Detect any frame-lowering site that may materialize an address in PPC_SCRATCH_GP2 (r30)
              * (unaligned DS-form 8B disp, small <4B slot with 8B store, or large offset) so r30 is saved. */
             if (ins->op == MI_STORE_SLOT && ins->op_count >= 2u &&
@@ -573,7 +569,8 @@ bool pir_ppc64_frame_lower(MFunc *mf, PirDiag *diag) {
             }
             if (ins->op == MI_PPC_ADDI && ins->op_count >= 3u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
-                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
+                ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0 &&
+                ins->ops[1].u.preg != PPC_R0) {
                 if (ins->ops[0].u.preg == ins->ops[1].u.preg) {
                     ins->op = MI_NOP;
                 } else {

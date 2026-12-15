@@ -331,6 +331,8 @@ struct Type {
     Type *elem;             /* For TY_PTR / TY_ARRAY / TY_SLICE */
     int64_t arr_lo;         /* Lower bound for TY_ARRAY (0 for normal arrays) */
     int64_t arr_len;        /* Element count for TY_ARRAY */
+    int64_t enum_lo;        /* Minimum enumerator value for TY_ENUM */
+    int64_t enum_hi;        /* Maximum enumerator value for TY_ENUM */
     TypeField *fields;
     uint32_t nfields;
     TypeParam *params;      /* For TY_FUNC */
@@ -565,6 +567,7 @@ typedef struct PmlSpec {
     const char *start_rule;
     RewriteRule *rewrites;
     uint32_t nrewrites;
+    uint32_t gensym_counter;
 } PmlSpec;
 
 /* ========================================================================= */
@@ -625,6 +628,7 @@ typedef struct SymEntry {
     int64_t const_ival;
     double const_fval;
     const char *const_sval;
+    size_t const_slen;
     bool has_const_val;
     bool is_byref;
     bool is_const;
@@ -666,6 +670,9 @@ typedef struct SemaCtx {
     uint32_t n_anon_types;
     uint32_t cap_anon_types;
     uint32_t ptr_bytes;     /* 8 for 64-bit targets, 4 for 32-bit */
+    bool defer_layout;      /* Defer struct/union/array layout during decl collection */
+    bool types_ready;       /* True once TypeAlias/Struct/Union shells & initial layouts exist */
+    bool unresolved_array_bound; /* Set if an array bound failed to eval during type resolution */
     const char *cur_func_name;
     Type *cur_func_ret;
 } SemaCtx;
@@ -688,6 +695,8 @@ uint32_t node_min_slots(NodeKind k);
 void node_dump(const Node *n, FILE *out, int indent);
 
 /* pml_parse.c */
+char *boot_read_file(const char *path, FILE *err);
+const char *boot_mangle_name(PmlSpec *spec, const Node *n);
 bool pml_load_file(PmlSpec *spec, const char *path, FILE *err);
 bool pml_load_string(PmlSpec *spec, const char *src, const char *filename, FILE *err);
 void pml_spec_destroy(PmlSpec *spec);
@@ -725,6 +734,7 @@ Scope *sema_push_scope(SemaCtx *sc);
 void sema_pop_scope(SemaCtx *sc);
 SymEntry *sema_define(SemaCtx *sc, const char *name, SymKind kind, Type *ty);
 SymEntry *sema_lookup(const SemaCtx *sc, const char *name);
+SymEntry *sema_lookup_local(const SemaCtx *sc, const char *name);
 SymEntry *sema_lookup_global(const SemaCtx *sc, const char *name);
 Type *sema_resolve_type_node(SemaCtx *sc, const Node *tn);
 void sema_compute_layout(SemaCtx *sc, Type *ty);

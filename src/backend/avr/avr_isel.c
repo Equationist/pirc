@@ -2366,6 +2366,7 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg p_ptr = new_gp(c); c->mf->vregs.data[p_ptr].fixed_preg = AVR_R22R23;
             MVReg p_val = new_gp(c); c->mf->vregs.data[p_val].fixed_preg = AVR_R20R21;
             MPCopyEntry ents[2];
+            memset(ents, 0, sizeof(ents));
             ents[0].dst = p_ptr; ents[0].src_is_imm = false; ents[0].src = ptr; ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 2u;
             ents[1].dst = p_val; ents[1].src_is_imm = false; ents[1].src = val; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 2u;
             uint32_t pid = mfunc_add_pcopy(c->mf, ents, 2u);
@@ -2393,6 +2394,7 @@ static void isel_inst(AvrISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg p_exp = new_gp(c); c->mf->vregs.data[p_exp].fixed_preg = AVR_R18R19;
             MVReg p_des = new_gp(c); c->mf->vregs.data[p_des].fixed_preg = AVR_R14R15;
             MPCopyEntry ents[3];
+            memset(ents, 0, sizeof(ents));
             ents[0].dst = p_ptr; ents[0].src_is_imm = false; ents[0].src = ptr;   ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 2u;
             ents[1].dst = p_exp; ents[1].src_is_imm = false; ents[1].src = exp_v; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 2u;
             ents[2].dst = p_des; ents[2].src_is_imm = false; ents[2].src = des_v; ents[2].rclass = MREG_CLASS_GP; ents[2].byte_size = 2u;

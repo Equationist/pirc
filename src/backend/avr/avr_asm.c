@@ -1201,7 +1201,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\tadd r30, r26\n\tadc r31, r27\n");
             fprintf(out, "\tclr r0\n\tlsl r30\n\trol r31\n\trol r0\n");
             fprintf(out, "\tout 0x3b, r0\n");
-            fprintf(out, "\telpm r0, Z+\n\telpm r31, Z\n\tmov r30, r0\n\tijmp\n");
+            fprintf(out, "\telpm r0, Z+\n\telpm r31, Z\n\tout 0x3b, r1\n\tmov r30, r0\n\tijmp\n");
             return;
         }
 

@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "backend/asm_common.h"
+#include "backend/rv32/rv32_internal.h"
 
 typedef struct {
     PirAsmBaseCtx   base;
@@ -26,17 +27,6 @@ typedef struct {
     bool            need_branch_relax;
     PirConstPool    f64_pool;
 } Rv32AsmCtx;
-
-static bool rv32_branch_needs_relax(const Rv32AsmCtx *ctx, uint32_t tgt_blk) {
-    if (ctx->need_branch_relax || !ctx->blk_est_word ||
-        ctx->cur_blk >= ctx->nblocks || tgt_blk >= ctx->nblocks) {
-        return true;
-    }
-    uint64_t dist = (tgt_blk > ctx->cur_blk)
-        ? (ctx->blk_est_word[tgt_blk] - ctx->blk_est_word[ctx->cur_blk])
-        : (ctx->blk_est_word[ctx->cur_blk + 1u] - ctx->blk_est_word[tgt_blk]);
-    return dist > 750u;
-}
 
 static uint32_t redir_blk(const Rv32AsmCtx *ctx, uint32_t bid) {
     return ctx->blk_redir ? ctx->blk_redir[bid] : bid;
@@ -77,7 +67,8 @@ static void emit_bcc(Rv32AsmCtx *ctx, const MFunc *mf, MCond c,
     FILE *out = ctx->base.out;
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     bool swap = false;
-    if (rv32_branch_needs_relax(ctx, dst_blk)) {
+    if (rv32_branch_needs_relax(ctx->need_branch_relax, ctx->blk_est_word,
+                                ctx->cur_blk, dst_blk, ctx->nblocks)) {
         const char *inv = pir_asm_rv_bcc_mnem(pir_asm_invert_cond(c), &swap);
         const char *a = swap ? rs2 : rs1;
         const char *b = swap ? rs1 : rs2;
@@ -98,29 +89,6 @@ static void emit_mask_subword(FILE *out, const char *dst, const char *src, uint3
         fprintf(out, "\tandi %s, %s, 255\n", dst, src);
     } else {
         fprintf(out, "\tslli %s, %s, 16\n\tsrli %s, %s, 16\n", dst, src, dst, dst);
-    }
-}
-
-static uint32_t rv32_max_inst_words(const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return 0u;
-        case MI_RV32_ATOMIC_CAS:
-            return 24u;
-        case MI_RV32_ATOMIC_RMW:
-            return 20u;
-        case MI_RV32_SWITCH_TBL:
-            return 14u;
-        case MI_RV32_TLS_ADDR:
-        case MI_RV32_CALL:
-            return 3u;
-        case MI_RV32_LI:
-        case MI_RV32_SYM_ADDR:
-        case MI_RV32_LOAD_IMM_F64:
-        case MI_RV32_BCC:
-            return 2u;
-        default:
-            return 1u;
     }
 }
 

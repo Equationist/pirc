@@ -45,6 +45,11 @@ bool pir_abi_ppc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
+        return true;
+    }
 
     PirAbiHfaInfo hfa;
     if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, 0u, false, true, &hfa)) {
@@ -91,8 +96,10 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
             return true;
         }
 
+        bool forced_mem = pir_abi_is_forced_memory(mod, agg_ty);
+
         PirAbiHfaInfo hfa;
-        if (pir_abi_walk_hfa(mod, target, agg_ty, 8u, 0u, false, true, &hfa)) {
+        if (!forced_mem && pir_abi_walk_hfa(mod, target, agg_ty, 8u, 0u, false, true, &hfa)) {
             uint32_t nslots = (uint32_t)((ly.size + 7u) / 8u);
             uint32_t fp_rem = (st->fp_used < 13u) ? (13u - st->fp_used) : 0u;
             uint32_t fp_use = (hfa.count < fp_rem) ? hfa.count : fp_rem;
@@ -115,7 +122,7 @@ bool pir_abi_ppc64_param(const PirModule *mod, const PirTargetSpec *target,
             st->gp_used += 1u;
         }
 
-        if (ly.size <= 16u) {
+        if (!forced_mem && ly.size <= 16u) {
             uint32_t nslices = (ly.size <= 8u) ? 1u : 2u;
             out->kind            = PIR_ABI_DIRECT;
             out->has_reg_offsets = true;

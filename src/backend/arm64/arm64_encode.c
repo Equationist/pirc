@@ -221,7 +221,7 @@ static void enc_addsub_ext(A64EncCtx *ctx, uint32_t sf, bool is_sub, bool set_fl
               | (rn << 5u) | rd);
 }
 
-static void enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
+static bool enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
                             int64_t off, uint8_t width, bool is_signed) {
     uint32_t rt = a64_is_fp_preg(reg) ? fp_num(reg) : gp_num(reg);
     uint32_t rn = gp_num(base);
@@ -254,10 +254,12 @@ static void enc_ldr_str_imm(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
         emit32(ctx, (size << 30u) | 0x39000000u | (vbit << 26u) | (opc << 22u)
                   | (imm12 << 10u) | (rn << 5u) | rt);
     } else {
+        if (off < -256 || off > 255) return false;
         uint32_t imm9 = (uint32_t)(off & 0x1FF);
         emit32(ctx, (size << 30u) | 0x38000000u | (vbit << 26u) | (opc << 22u)
                   | (imm9 << 12u) | (rn << 5u) | rt);
     }
+    return true;
 }
 
 static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
@@ -286,7 +288,7 @@ static void enc_ldr_str_reg(A64EncCtx *ctx, bool is_load, MPReg reg, MPReg base,
               | (rm << 16u) | (option << 13u) | (sbit << 12u) | (rn << 5u) | rt);
 }
 
-static void enc_ldp_stp(A64EncCtx *ctx, bool is_load, MPReg r0, MPReg r1, MPReg base,
+static bool enc_ldp_stp(A64EncCtx *ctx, bool is_load, MPReg r0, MPReg r1, MPReg base,
                         int64_t off, uint8_t width, MAddrMode mode) {
     bool is_fp  = a64_is_fp_preg(r0);
     uint32_t rt  = is_fp ? fp_num(r0) : gp_num(r0);
@@ -297,13 +299,18 @@ static void enc_ldp_stp(A64EncCtx *ctx, bool is_load, MPReg r0, MPReg r1, MPReg 
                           : ((width > 4u) ? 2u : 0u);
     uint32_t scale = is_fp ? ((width == 4u) ? 2u : (width == 8u) ? 3u : 4u)
                            : ((width > 4u) ? 3u : 2u);
-    uint32_t imm7 = (uint32_t)((off >> scale) & 0x7F);
+    int64_t step = (int64_t)1 << scale;
+    if ((off % step) != 0) return false;
+    int64_t scaled = off / step;
+    if (scaled < -64 || scaled > 63) return false;
+    uint32_t imm7 = (uint32_t)scaled & 0x7Fu;
     uint32_t mode_bits = (mode == MADDR_POST_INDEX) ? 0x00800000u
                        : (mode == MADDR_PRE_INDEX)  ? 0x01800000u
                                                     : 0x01000000u;
     uint32_t lbit = is_load ? 1u : 0u;
     emit32(ctx, (opc << 30u) | 0x28000000u | (vbit << 26u) | mode_bits | (lbit << 22u)
               | (imm7 << 15u) | (rt2 << 10u) | (rn << 5u) | rt);
+    return true;
 }
 
 static void enc_b_block(A64EncCtx *ctx, uint32_t dst_blk) {
@@ -699,14 +706,12 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_A64_LDR:
-            enc_ldr_str_imm(ctx, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                            ins->ops[2].u.imm, ins->width, ins->is_signed);
-            return true;
+            return enc_ldr_str_imm(ctx, true, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                                   ins->ops[2].u.imm, ins->width, ins->is_signed);
 
         case MI_A64_STR:
-            enc_ldr_str_imm(ctx, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
-                            ins->ops[2].u.imm, ins->width, false);
-            return true;
+            return enc_ldr_str_imm(ctx, false, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                                   ins->ops[2].u.imm, ins->width, false);
 
         case MI_A64_LDR_REG:
         case MI_A64_STR_REG:
@@ -717,10 +722,9 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_LDP:
         case MI_A64_STP:
-            enc_ldp_stp(ctx, ins->op == MI_A64_LDP,
-                        ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg,
-                        ins->ops[3].u.imm, ins->width, ins->addr_mode);
-            return true;
+            return enc_ldp_stp(ctx, ins->op == MI_A64_LDP,
+                               ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg,
+                               ins->ops[3].u.imm, ins->width, ins->addr_mode);
 
         case MI_A64_SYM_ADDR: {
             uint32_t rd = gp_num(ins->ops[0].u.preg);

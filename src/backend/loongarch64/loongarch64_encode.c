@@ -558,12 +558,11 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 }
                 emit32(ctx, la_3r(0x00150000u, d, LA_T7, LA_ZERO));
             } else {
+                /* `d` is early-clobber pinned ($a0), disjoint from `p` ($a1), `v` ($a2), and scratches. */
                 uint32_t t_al = gp_num(RV32_SCRATCH_GP0);
                 uint32_t t_sh = gp_num(RV32_SCRATCH_GP1);
                 uint32_t t_mk = gp_num(RV32_SCRATCH_GP2);
                 uint32_t raw_mask = (ins->width == 1u) ? 0xFFu : 0xFFFFu;
-                emit32(ctx, la_2ri12(0x02C00000u, LA_SP, LA_SP, -16));
-                emit32(ctx, la_2ri12(0x29C00000u, LA_A5, LA_SP, 0));
                 enc_li_d(ctx, LA_T7, -4);
                 emit32(ctx, la_3r(0x00148000u, t_al, p, LA_T7));
                 emit32(ctx, la_2ri12(0x03400000u, t_sh, p, 3));
@@ -573,16 +572,16 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, 0x38720000u);
                 uint64_t lp_pos = cur_pos(ctx);
                 emit32(ctx, 0x20000000u | (t_al << 5u) | LA_T7); /* ll.w $t7, t_al, 0 */
-                emit32(ctx, la_3r(0x00178000u, LA_A5, LA_T7, t_sh));
+                emit32(ctx, la_3r(0x00178000u, d, LA_T7, t_sh));
                 enc_li_d(ctx, LA_T8, (int64_t)raw_mask);
-                emit32(ctx, la_3r(0x00148000u, LA_A5, LA_A5, LA_T8));
+                emit32(ctx, la_3r(0x00148000u, d, d, LA_T8));
                 switch ((unsigned)rop) {
                     case PIR_RMW_XCHG: emit32(ctx, la_3r(0x00150000u, LA_T8, v, LA_ZERO)); break;
-                    case PIR_RMW_ADD:  emit32(ctx, la_3r(0x00100000u, LA_T8, LA_A5, v)); break;
-                    case PIR_RMW_SUB:  emit32(ctx, la_3r(0x00110000u, LA_T8, LA_A5, v)); break;
-                    case PIR_RMW_AND:  emit32(ctx, la_3r(0x00148000u, LA_T8, LA_A5, v)); break;
-                    case PIR_RMW_OR:   emit32(ctx, la_3r(0x00150000u, LA_T8, LA_A5, v)); break;
-                    case PIR_RMW_XOR:  emit32(ctx, la_3r(0x00158000u, LA_T8, LA_A5, v)); break;
+                    case PIR_RMW_ADD:  emit32(ctx, la_3r(0x00100000u, LA_T8, d, v)); break;
+                    case PIR_RMW_SUB:  emit32(ctx, la_3r(0x00110000u, LA_T8, d, v)); break;
+                    case PIR_RMW_AND:  emit32(ctx, la_3r(0x00148000u, LA_T8, d, v)); break;
+                    case PIR_RMW_OR:   emit32(ctx, la_3r(0x00150000u, LA_T8, d, v)); break;
+                    case PIR_RMW_XOR:  emit32(ctx, la_3r(0x00158000u, LA_T8, d, v)); break;
                     default: break;
                 }
                 if (raw_mask == 0xFFu) emit32(ctx, la_2ri12(0x03400000u, LA_T8, LA_T8, 255));
@@ -593,9 +592,6 @@ static bool encode_inst(La64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, 0x21000000u | (t_al << 5u) | LA_T8);     /* sc.w $t8, t_al, 0 */
                 emit32(ctx, la_beqz(LA_T8, (int32_t)((int64_t)lp_pos - (int64_t)cur_pos(ctx))));
                 emit32(ctx, 0x38720000u);
-                emit32(ctx, la_3r(0x00150000u, d, LA_A5, LA_ZERO));
-                emit32(ctx, la_2ri12(0x28C00000u, LA_A5, LA_SP, 0));
-                emit32(ctx, la_2ri12(0x02C00000u, LA_SP, LA_SP, 16));
             }
             return true;
         }

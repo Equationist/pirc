@@ -2603,6 +2603,25 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
     c->inst_sr_ptr = (uint8_t *)calloc((size_t)ni + 1u, sizeof(uint8_t));
     if ((nb && !c->blk_sr) || !c->inst_sr_ptr) abort();
 
+    uint32_t *pred_cnt = nb ? (uint32_t *)calloc(nb, sizeof(uint32_t)) : NULL;
+    if (nb && !pred_cnt) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const PirBlock *blk = &fn->blocks.data[b];
+        if (blk->insts.len == 0u) continue;
+        const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+        uint32_t nt = (term->op == PIR_OP_BR || term->op == PIR_OP_INVOKE ||
+                       term->op == PIR_OP_INVOKE_INDIRECT) ? 2u
+                    : (term->op == PIR_OP_JMP || term->op == PIR_OP_SWITCH) ? 1u : 0u;
+        for (uint32_t t = 0u; t < nt; ++t) {
+            if (term->targets[t].target < nb) pred_cnt[term->targets[t].target]++;
+        }
+        for (uint32_t k = 0u; k < term->switch_case_count; ++k) {
+            if (term->switch_cases[k].target.target < nb) {
+                pred_cnt[term->switch_cases[k].target.target]++;
+            }
+        }
+    }
+
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         if (blk->insts.len < 2u || blk->params.len == 0u) continue;
@@ -2618,7 +2637,7 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
             if (tgt == b) {
                 back_side = side; back_blk = b; back_bt = &br->targets[side]; break;
             }
-            if (tgt < nb && br->targets[side].arg_count == 0u) {
+            if (tgt < nb && pred_cnt[tgt] == 1u && br->targets[side].arg_count == 0u) {
                 const PirBlock *tb = &fn->blocks.data[tgt];
                 if (tb->insts.len == 1u) {
                     const PirInst *tj = &fn->insts.data[tb->insts.data[0]];
@@ -2676,14 +2695,15 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
             bool all_zero = true;
             uint32_t ext_in = 0u;
             for (uint32_t ob = 0u; ob < nb && all_zero; ++ob) {
-                if (ob == back_blk) continue;
                 const PirBlock *oblk = &fn->blocks.data[ob];
                 for (uint32_t j = 0u; j < oblk->insts.len && all_zero; ++j) {
                     const PirInst *oi = &fn->insts.data[oblk->insts.data[j]];
-                    uint32_t nt = (oi->op == PIR_OP_BR) ? 2u
+                    uint32_t nt = (oi->op == PIR_OP_BR || oi->op == PIR_OP_INVOKE ||
+                                   oi->op == PIR_OP_INVOKE_INDIRECT) ? 2u
                                 : (oi->op == PIR_OP_JMP || oi->op == PIR_OP_SWITCH) ? 1u : 0u;
                     for (uint32_t t = 0u; t < nt; ++t) {
                         if (oi->targets[t].target == b) {
+                            if (&oi->targets[t] == back_bt) continue;
                             ext_in++;
                             uint32_t cv = 0u;
                             if (p >= oi->targets[t].arg_count ||
@@ -2783,20 +2803,15 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
         }
 
         uint32_t *shl_sr_uses = (uint32_t *)calloc(sr.num_ptrs + 1u, sizeof(uint32_t));
-        uint32_t *mul_sr_uses = (uint32_t *)calloc(sr.num_ptrs + 1u, sizeof(uint32_t));
-        if (!shl_sr_uses || !mul_sr_uses) abort();
+        if (!shl_sr_uses) abort();
         for (uint32_t k = 0u; k < sr.num_ptrs; ++k) {
             if (sr.ptrs[k].shl_iid != PIR_INVALID_ID) {
                 for (uint32_t m = 0u; m < sr.num_ptrs; ++m) {
                     if (sr.ptrs[m].shl_iid == sr.ptrs[k].shl_iid) shl_sr_uses[k]++;
                 }
             }
-            if (sr.ptrs[k].mul_iid != PIR_INVALID_ID) {
-                for (uint32_t m = 0u; m < sr.num_ptrs; ++m) {
-                    if (sr.ptrs[m].mul_iid == sr.ptrs[k].mul_iid) mul_sr_uses[k]++;
-                }
-            }
         }
+        /* Pass 1: register SR pointers, fuse direct-mem PTR_ADDs and dead SHLs. */
         for (uint32_t k = 0u; k < sr.num_ptrs; ++k) {
             PirInstId piid = sr.ptrs[k].ptr_iid;
             c->inst_sr_ptr[piid] = (uint8_t)(k + 1u);
@@ -2823,32 +2838,46 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
             PirInstId mi = sr.ptrs[k].mul_iid;
             if (si == PIR_INVALID_ID && mi == PIR_INVALID_ID) {
                 iv_sr_uses++;
-            } else if (si != PIR_INVALID_ID && mi == PIR_INVALID_ID) {
+            } else if (si != PIR_INVALID_ID) {
                 PirValueId sv = fn->insts.data[si].results[0];
                 if (sv != PIR_INVALID_ID && c->val_uses[sv] == shl_sr_uses[k] && !c->inst_fused[si]) {
                     c->inst_fused[si] = 1u;
-                    iv_sr_uses++;
-                }
-            } else if (mi != PIR_INVALID_ID) {
-                bool shl_gone = (si == PIR_INVALID_ID);
-                if (si != PIR_INVALID_ID) {
-                    PirValueId sv = fn->insts.data[si].results[0];
-                    if (sv != PIR_INVALID_ID && c->val_uses[sv] == shl_sr_uses[k]) {
-                        c->inst_fused[si] = 1u;
-                        shl_gone = true;
-                    }
-                }
-                if (shl_gone) {
-                    PirValueId mv = fn->insts.data[mi].results[0];
-                    if (mv != PIR_INVALID_ID && c->val_uses[mv] == mul_sr_uses[k] && !c->inst_fused[mi]) {
-                        c->inst_fused[mi] = 1u;
+                    if (mi == PIR_INVALID_ID) {
                         iv_sr_uses++;
                     }
                 }
             }
         }
+        /* Pass 2: fuse a shared mul(iv, inv) only when ALL of its users are eliminated by SR
+         * (counting each distinct fused shl user once, plus direct mul->ptr_add users). */
+        for (uint32_t k = 0u; k < sr.num_ptrs; ++k) {
+            PirInstId mi = sr.ptrs[k].mul_iid;
+            if (mi == PIR_INVALID_ID || c->inst_fused[mi]) continue;
+            PirValueId mv = fn->insts.data[mi].results[0];
+            if (mv == PIR_INVALID_ID) continue;
+            uint32_t dead_mul_uses = 0u;
+            for (uint32_t m = 0u; m < sr.num_ptrs; ++m) {
+                if (sr.ptrs[m].mul_iid != mi) continue;
+                PirInstId msi = sr.ptrs[m].shl_iid;
+                if (msi == PIR_INVALID_ID) {
+                    dead_mul_uses++;
+                } else if (c->inst_fused[msi]) {
+                    bool seen = false;
+                    for (uint32_t q = 0u; q < m; ++q) {
+                        if (sr.ptrs[q].mul_iid == mi && sr.ptrs[q].shl_iid == msi) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) dead_mul_uses++;
+                }
+            }
+            if (dead_mul_uses == c->val_uses[mv]) {
+                c->inst_fused[mi] = 1u;
+                iv_sr_uses++;
+            }
+        }
         free(shl_sr_uses);
-        free(mul_sr_uses);
 
         bool iv_dead = (c->val_uses[iv_val] == iv_sr_uses + 1u);
         if (iv_dead) {
@@ -2881,6 +2910,7 @@ static void i386_analyze_loop_sr(I386ISelCtx *c) {
             c->blk_sr[b] = sr;
         }
     }
+    free(pred_cnt);
 }
 
 static bool i386_ops_same_val_or_imm(const PirOperand *a, const PirOperand *b) {
@@ -3267,7 +3297,14 @@ bool pir_i386_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
         const PirBlock *pb = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < pb->insts.len && ctx.ok; ++j) {
             uint32_t ii = pb->insts.data[j];
-            select_inst(&ctx, b, ii, &fn->insts.data[ii]);
+            const PirInst *pi = &fn->insts.data[ii];
+            uint32_t m0 = out_mf->blocks.data[ctx.cur_mblk].insts.len;
+            select_inst(&ctx, b, ii, pi);
+            if ((pi->flags & PIR_FLAG_VOLATILE) != 0u ||
+                pi->op == PIR_OP_ATOMIC_LOAD || pi->op == PIR_OP_ATOMIC_STORE) {
+                MBlock *mb = &out_mf->blocks.data[ctx.cur_mblk];
+                for (uint32_t k = m0; k < mb->insts.len; ++k) mb->insts.data[k].is_volatile = true;
+            }
         }
     }
 

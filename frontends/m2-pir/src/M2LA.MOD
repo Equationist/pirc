@@ -243,17 +243,19 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   BEGIN
     CopyName(triple, targetTriple);
     IF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
-       StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") THEN
+       StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") OR
+       StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") THEN
       PtrSize := 2;
-    ELSIF StartsWith(triple, "i386") OR StartsWith(triple, "armv7") OR
-          StartsWith(triple, "thumb") OR StartsWith(triple, "riscv32") OR
-          StartsWith(triple, "powerpc-") OR StartsWith(triple, "mips-") OR
-          StartsWith(triple, "mipsel-") OR StartsWith(triple, "sparc-") OR
-          StartsWith(triple, "m68k") OR StartsWith(triple, "xtensa") OR
-          StartsWith(triple, "wasm32") THEN
-      PtrSize := 4;
-    ELSE
+    ELSIF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
+          StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR
+          StartsWith(triple, "riscv64") OR StartsWith(triple, "powerpc64") OR
+          StartsWith(triple, "ppc64") OR StartsWith(triple, "s390x") OR
+          StartsWith(triple, "loongarch64") OR StartsWith(triple, "sparc64") OR
+          StartsWith(triple, "sparcv9") OR StartsWith(triple, "mips64") OR
+          StartsWith(triple, "wasm64") THEN
       PtrSize := 8;
+    ELSE
+      PtrSize := 4;
     END;
   END SetTarget;
 
@@ -390,8 +392,11 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF nExts < MaxExts THEN
       CopyName(name, extSyms[nExts]);
       INC(nExts);
+      RETURN FALSE
+    ELSE
+      Mark(226);
+      RETURN TRUE
     END;
-    RETURN FALSE;
   END HasExt;
 
   PROCEDURE BufProcLinkName(VAR b: TextBuf; modObj, procObj: ObjPtr);
@@ -591,7 +596,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     FOR i := 0 TO nSigs - 1 DO
       IF StrEq(sigDecls[i], s) THEN RETURN i END;
     END;
-    i := nSigs;
+    i := nextSig;
+    INC(nextSig);
     IF nSigs < MaxSigs THEN
       CopyName(s, sigDecls[nSigs]);
       INC(nSigs);
@@ -938,6 +944,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       BufCh(funcBuf, ":");
       BufCh(funcBuf, 12C);
       blockTerm := FALSE;
+      lastLocLine := 0;
+      lastLocCol := 0;
     END;
   END EnsureOpenBlock;
 
@@ -953,6 +961,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufCh(funcBuf, ":");
     BufCh(funcBuf, 12C);
     blockTerm := FALSE;
+    lastLocLine := 0;
+    lastLocCol := 0;
   END EmitLabelDef;
 
   PROCEDURE EndFunc(hasRet: BOOLEAN; retTyp: StrPtr);

@@ -602,7 +602,639 @@ else
     fi
 fi
 
-# I. Verify PIR version was NOT bumped (must remain 1.0.0)
+# I. Pre-release hardening regression tests (Worker A4)
+
+# I1. Failed .pml open must not read uninitialized PmlSpec on cleanup
+set +e
+"$PIRBOOT" "$TMP_DIR/nonexistent_spec_999.pml" "$TMP_DIR/audit_wasm_ptr.src" \
+    -o "$TMP_DIR/nonexistent.pir" 2>"$TMP_DIR/reg_open.err"
+rc_open=$?
+set -e
+if [ "$rc_open" -ne 0 ] && grep -q "cannot open" "$TMP_DIR/reg_open.err"; then
+    echo "  PASS [reg_failed_pml_open]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [reg_failed_pml_open]: rc=$rc_open"
+    cat "$TMP_DIR/reg_open.err"
+    FAIL=$((FAIL + 1))
+fi
+
+# I2. parse_pat_ctor bounds check (>32 pattern args must error cleanly, no stack overflow)
+cat > "$TMP_DIR/reg_pat_overflow.pml" << 'EOF'
+language "pat-overflow"
+grammar start = prog
+prog = EOF -> Module([])
+rewrite
+  | @Big(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33) -> Nop
+EOF
+touch "$TMP_DIR/reg_pat_overflow.src"
+set +e
+"$PIRBOOT" "$TMP_DIR/reg_pat_overflow.pml" "$TMP_DIR/reg_pat_overflow.src" \
+    -o "$TMP_DIR/reg_pat_overflow.pir" 2>"$TMP_DIR/reg_pat_overflow.err"
+rc_pat=$?
+set -e
+if [ "$rc_pat" -ne 0 ] && grep -q "too many pattern arguments" "$TMP_DIR/reg_pat_overflow.err"; then
+    echo "  PASS [reg_pat_ctor_overflow]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [reg_pat_ctor_overflow]: rc=$rc_pat"
+    cat "$TMP_DIR/reg_pat_overflow.err"
+    FAIL=$((FAIL + 1))
+fi
+
+# I3. Struct layout deferred past TypeAlias + ConstDecl SizeOf
+cat > "$TMP_DIR/reg_struct_layout.pml" << 'EOF'
+language "struct-layout"
+lexer
+  layout   = Free
+  ident    = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit  = /[0-9]+/
+  keywords = "type" "struct" "const" "sizeof" "fn" "let" "return" "println" "i32" "i64"
+types
+  | "i32" -> Int(32, Signed)
+  | "i64" -> Int(64, Signed)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl =
+  | "type" n:ident "=" "[" k:int_lit "]" t:ty ";" -> TypeAlias(n, Array(t, k))
+  | "struct" n:ident "{" fs:fdecl* "}" -> TypeStruct(n, fs, false, None)
+  | "const" n:ident "=" "sizeof" "(" t:ty ")" ";" -> ConstDecl(n, Int(64, Signed), SizeOf(t))
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+fdecl = n:ident ":" t:ty ";" -> FieldDecl(n, t)
+ty =
+  | t:type_keyword -> t
+  | n:ident -> Named(n)
+stmt =
+  | "let" n:ident ":" t:ty ";" -> Let(n, t, None)
+  | a:ident "[" i:int_lit "]" "." f:ident "=" v:int_lit ";" -> Assign(Field(Index(Ident(a), LitInt(i)), f), LitInt(v))
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" v:int_lit ";" -> Return(LitInt(v))
+expr =
+  | a:ident "[" i:int_lit "]" "." f:ident -> Field(Index(Ident(a), LitInt(i)), f)
+  | n:ident -> Ident(n)
+EOF
+cat > "$TMP_DIR/reg_struct_layout.src" << 'EOF'
+type PairArr = [4]Pair;
+const PAIR_SZ = sizeof(Pair);
+const ARR_SZ = sizeof(PairArr);
+struct Pair { a: i32; b: i64; }
+fn main() {
+    let arr: PairArr;
+    arr[2].a = 11;
+    arr[2].b = 9876543210;
+    println(PAIR_SZ);
+    println(ARR_SZ);
+    println(arr[2].a);
+    println(arr[2].b);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_struct_layout.expected" << 'EOF'
+16
+64
+11
+9876543210
+EOF
+check_pir_and_run "reg_struct_layout_before_alias" "$TMP_DIR/reg_struct_layout.pml" \
+    "$TMP_DIR/reg_struct_layout.src" "$TMP_DIR/reg_struct_layout.expected" 0 1
+
+# I4. Coercions: ptr->bool, float->bool, ptr<->i8/i16/i128
+cat > "$TMP_DIR/reg_coercions.pml" << 'EOF'
+language "coercions"
+lexer
+  layout    = Free
+  ident     = /[A-Za-z_][A-Za-z0-9_]*/
+  float_lit = /[0-9]+\.[0-9]+/
+  int_lit   = /[0-9]+/
+  keywords  = "fn" "let" "if" "else" "return" "println" "null" "cast" "i32" "u8" "u16" "i128" "f64"
+types
+  | "i32"  -> Int(32, Signed)
+  | "u8"   -> Int(8, Unsigned)
+  | "u16"  -> Int(16, Unsigned)
+  | "i128" -> Int(128, Signed)
+  | "f64"  -> Float(64)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl = "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+ty =
+  | "*" t:ty -> Ptr(t)
+  | t:type_keyword -> t
+stmt =
+  | "let" n:ident ":" t:ty "=" e:expr ";" -> Let(n, t, e)
+  | "if" "(" c:expr ")" "{" t:stmt* "}" "else" "{" f:stmt* "}" -> If(c, Block(t), Block(f))
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+expr =
+  | "cast" "(" t:ty "," e:expr ")" -> Cast(t, e)
+  | "&" n:ident -> AddrOf(Ident(n))
+  | "null" -> LitNull
+  | f:float_lit -> LitFloat(f)
+  | i:int_lit -> LitInt(i)
+  | n:ident -> Ident(n)
+EOF
+cat > "$TMP_DIR/reg_coercions.src" << 'EOF'
+fn main() {
+    let x: i32 = 42;
+    let p: *i32 = &x;
+    let np: *i32 = null;
+    let f1: f64 = 0.25;
+    let f0: f64 = 0.0;
+    if (p) { println(1); } else { println(0); }
+    if (np) { println(1); } else { println(0); }
+    if (f1) { println(1); } else { println(0); }
+    if (f0) { println(1); } else { println(0); }
+    let b: u8 = cast(u8, cast(*i32, cast(u8, 7)));
+    let w: u16 = cast(u16, cast(*i32, cast(u16, 513)));
+    let q: i128 = cast(i128, cast(*i32, cast(i128, 1234)));
+    println(cast(i32, b));
+    println(cast(i32, w));
+    println(cast(i32, q));
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_coercions.expected" << 'EOF'
+1
+0
+1
+0
+7
+513
+1234
+EOF
+check_pir_and_run "reg_coerce_ptr_float_bool_int" "$TMP_DIR/reg_coercions.pml" \
+    "$TMP_DIR/reg_coercions.src" "$TMP_DIR/reg_coercions.expected" 0 1
+
+# I5. d.pml: for-loop break/continue/return step semantics & interior switch break
+cat > "$TMP_DIR/reg_d_ctrl.d" << 'EOF'
+extern (C) int printf(const(char)* fmt, ...);
+
+int g_step_count = 0;
+
+int bump(int x) {
+    g_step_count += 1;
+    return x + 1;
+}
+
+int early_ret() {
+    for (int i = 0; i < 10; i = bump(i)) {
+        if (i == 3) return i;
+    }
+    return -1;
+}
+
+int main() {
+    int brk_i = 0;
+    for (; brk_i < 10; brk_i++) {
+        if (brk_i == 5) break;
+    }
+    int cont_sum = 0;
+    for (int j = 0; j < 5; j++) {
+        if (j == 2) continue;
+        cont_sum += j;
+    }
+    int ret_v = early_ret();
+    int sw_acc = 0;
+    for (int k = 0; k < 4; k++) {
+        switch (k) {
+            case 0:
+                sw_acc += 1;
+                break;
+            case 1:
+                if (k == 1) break;
+                sw_acc += 100;
+                break;
+            case 2:
+                sw_acc += 20;
+                break;
+            default:
+                sw_acc += 300;
+                break;
+        }
+    }
+    printf("%d %d %d %d %d\n", brk_i, cont_sum, ret_v, g_step_count, sw_acc);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_d_ctrl.expected" << 'EOF'
+5 8 3 3 321
+EOF
+check_pir_and_run "reg_d_for_and_switch_break" "$ROOT/boot/d.pml" \
+    "$TMP_DIR/reg_d_ctrl.d" "$TMP_DIR/reg_d_ctrl.expected" 0 1
+
+# I6. Ada & Blaise for-loops at INT32_MAX / INT32_MIN (no trap under OVF_TRAP, no wrap/inf-loop)
+cat > "$TMP_DIR/reg_ada_for_bounds.adb" << 'EOF'
+procedure Main is
+   function C_Puts(S : String) return Integer;
+   pragma Import(C, C_Puts, "puts");
+   Cnt1 : Integer := 0;
+   Cnt2 : Integer := 0;
+   Last1 : Integer := 0;
+   Last2 : Integer := 0;
+   Rc : Integer := 0;
+begin
+   for I in 2147483646 .. 2147483647 loop
+      Cnt1 := Cnt1 + 1;
+      Last1 := I;
+   end loop;
+   for J in reverse -2147483648 .. -2147483647 loop
+      Cnt2 := Cnt2 + 1;
+      Last2 := J;
+   end loop;
+   if Cnt1 = 2 and Last1 = 2147483647 and Cnt2 = 2 and Last2 = -2147483648 then
+      Rc := C_Puts("OK");
+   end if;
+end Main;
+EOF
+cat > "$TMP_DIR/reg_ada_for_bounds.expected" << 'EOF'
+OK
+EOF
+check_pir_and_run "reg_ada_for_int_max_min" "$ROOT/boot/ada.pml" \
+    "$TMP_DIR/reg_ada_for_bounds.adb" "$TMP_DIR/reg_ada_for_bounds.expected" 0 1
+
+cat > "$TMP_DIR/reg_blaise_for_bounds.pas" << 'EOF'
+program RegForBounds;
+var
+  i, c1, c2: Int32;
+begin
+  c1 := 0;
+  for i := 2147483646 to 2147483647 do
+    c1 := c1 + 1;
+  c2 := 0;
+  for i := -2147483647 downto -2147483648 do
+    c2 := c2 + 1;
+  WriteLn(c1);
+  WriteLn(c2);
+end.
+EOF
+cat > "$TMP_DIR/reg_blaise_for_bounds.expected" << 'EOF'
+2
+2
+EOF
+check_pir_and_run "reg_blaise_for_int_max_min" "$ROOT/boot/blaise.pml" \
+    "$TMP_DIR/reg_blaise_for_bounds.pas" "$TMP_DIR/reg_blaise_for_bounds.expected" 0 1
+
+# I7. policy string_repr = Slice (global init, embedded NUL, switch, Slice(u8) arg, ArgStr) + D/d float exponents
+cat > "$TMP_DIR/reg_str_slice.pml" << 'EOF'
+language "str-slice-test"
+policy
+  case_sensitive = true
+  string_repr    = Slice
+lexer
+  layout     = Free
+  ident      = /[A-Za-z_][A-Za-z0-9_]*/
+  float_lit  = /[0-9][0-9_]*\.[0-9_]+([eEdD][+-]?[0-9]+)?/
+  int_lit    = /[0-9]+/
+  string_lit = '"' escape_c '"'
+  keywords   = "global" "fn" "let" "switch" "case" "default" "return" "println" "len" "argstr" "str" "u8" "i32" "f64"
+types
+  | "str" -> String
+  | "u8"  -> Int(8, Unsigned)
+  | "i32" -> Int(32, Signed)
+  | "f64" -> Float(64)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl =
+  | "global" n:ident ":" t:ty "=" e:expr ";" -> Global(n, t, e, false, Private)
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+  | "fn" n:ident "(" p:ident ":" t:ty ")" "->" r:ty "{" ss:stmt* "}" -> Func(n, [Param(p, t, ByVal)], r, Block(ss), Internal, Private)
+ty =
+  | "[" "]" t:ty -> Slice(t)
+  | t:type_keyword -> t
+stmt =
+  | "let" n:ident ":" t:ty "=" e:expr ";" -> Let(n, t, e)
+  | "switch" "(" e:expr ")" "{" arms:arm* "default" ":" d:stmt "}" -> Switch(e, arms, d)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+arm = "case" s:string_lit ":" b:stmt -> CaseArm([CaseVal(LitStr(s))], b)
+expr =
+  | "len" "(" e:expr ")" -> Intrinsic(Len, [e])
+  | "argstr" "(" e:expr ")" -> Intrinsic(ArgStr, [e])
+  | n:ident "(" a:expr ")" -> Call(Ident(n), [a])
+  | n:ident "[" i:int_lit "]" -> Index(Ident(n), LitInt(i))
+  | s:string_lit -> LitStr(s)
+  | f:float_lit -> LitFloat(f)
+  | i:int_lit -> LitInt(i)
+  | n:ident -> Ident(n)
+EOF
+cat > "$TMP_DIR/reg_str_slice.src" << 'EOF'
+global g_hello: str = "world";
+fn slice_len(s: []u8) -> i32 {
+    return len(s);
+}
+fn main() {
+    let nul_s: str = "a\x00b";
+    println(g_hello);
+    println(len(g_hello));
+    println(len(nul_s));
+    println(nul_s[2]);
+    println(slice_len(g_hello));
+    switch (g_hello) {
+        case "nope": println(0);
+        case "world": println(77);
+        default: println(99);
+    }
+    let a0: str = argstr(0);
+    let ok: i32 = len(a0);
+    println(1.5D2);
+    println(2.5d-1);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_str_slice.expected" << 'EOF'
+world
+5
+3
+98
+5
+77
+150
+0.25
+EOF
+check_pir_and_run "reg_str_slice_and_d_exp" "$TMP_DIR/reg_str_slice.pml" \
+    "$TMP_DIR/reg_str_slice.src" "$TMP_DIR/reg_str_slice.expected" 0 0
+
+# I8. Ptr - Ptr, Int + Ptr, ByRef Slice, Defer return double-terminator guard, Float Min/Max/Rem, BSwap i8, Const Shr
+cat > "$TMP_DIR/reg_misc_fixes.pml" << 'EOF'
+language "misc-fixes"
+lexer
+  layout   = Free
+  ident    = /[A-Za-z_][A-Za-z0-9_]*/
+  float_lit = /[0-9]+\.[0-9]+/
+  int_lit  = /[0-9]+/
+  keywords = "const" "enum" "fn" "ref" "let" "defer" "return" "println" "min" "max" "bswap" "low" "high" "slice" "i32" "u8" "i64" "f64" "bool"
+types
+  | "i32"  -> Int(32, Signed)
+  | "u8"   -> Int(8, Unsigned)
+  | "i64"  -> Int(64, Signed)
+  | "f64"  -> Float(64)
+  | "bool" -> Bool
+operators expr atom = expr_atom
+  | 12 left : "%" -> BinOp(Rem, lhs, rhs)
+  | 11 left : "+" -> BinOp(Add, lhs, rhs)
+            | "-" -> BinOp(Sub, lhs, rhs)
+  | 10 left : ">>" -> BinOp(Shr, lhs, rhs)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl =
+  | "enum" n:ident "{" is:(ident sep+ ",") "}" -> TypeEnum(n, @MkEnums(is))
+  | "const" n:ident "=" e:expr ";" -> ConstDecl(n, Int(64, Signed), e)
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+  | "fn" n:ident "(" ps:(param sep ",") ")" "->" r:ty "{" ss:stmt* "}" -> Func(n, ps, r, Block(ss), Internal, Private)
+param =
+  | "ref" n:ident ":" t:ty -> Param(n, t, ByRef)
+  | n:ident ":" t:ty -> Param(n, t, ByVal)
+ty =
+  | "[" k:int_lit "]" t:ty -> Array(t, k)
+  | "[" "]" t:ty -> Slice(t)
+  | "*" t:ty -> Ptr(t)
+  | t:type_keyword -> t
+  | n:ident -> Named(n)
+stmt =
+  | "let" n:ident ":" t:ty "=" e:expr ";" -> Let(n, t, e)
+  | "let" n:ident ":" t:ty ";" -> Let(n, t, None)
+  | "defer" "{" ss:stmt* "}" -> Defer(Block(ss))
+  | n:ident "=" e:expr ";" -> Assign(Ident(n), e)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+  | e:expr ";" -> ExprStmt(e)
+expr_atom =
+  | "min" "(" a:expr "," b:expr ")" -> BinOp(Min, a, b)
+  | "max" "(" a:expr "," b:expr ")" -> BinOp(Max, a, b)
+  | "bswap" "(" a:expr ")" -> Intrinsic(BSwap, [a])
+  | "low" "(" t:ty ")" -> Intrinsic(Low, [t])
+  | "high" "(" t:ty ")" -> Intrinsic(High, [t])
+  | "slice" "(" t:ty "," p:expr "," l:expr ")" -> SliceLit(t, p, l)
+  | "&" n:ident "[" i:int_lit "]" -> AddrOf(Index(Ident(n), LitInt(i)))
+  | "*" "(" e:expr ")" -> Deref(e)
+  | n:ident "(" as:(expr sep ",") ")" -> Call(Ident(n), as)
+  | n:ident "." f:ident -> Field(Ident(n), f)
+  | "-" i:int_lit -> UnOp(Neg, LitInt(i))
+  | f:float_lit -> LitFloat(f)
+  | i:int_lit -> LitInt(i)
+  | n:ident -> Ident(n)
+rewrite
+  | @MkEnums([]) -> []
+  | @MkEnums([x, ..xs]) -> [ EnumItem(x, None), ..@MkEnums(xs) ]
+EOF
+cat > "$TMP_DIR/reg_misc_fixes.src" << 'EOF'
+enum Color { Red, Green, Blue }
+const NEG_SHR = -8 >> 1;
+
+fn rebind_slice(ref s: []i32, p: *i32) -> i32 {
+    s = slice(i32, p, 9);
+    return 0;
+}
+
+fn defer_ret() -> i32 {
+    defer { return 42; }
+    return 1;
+}
+
+fn main() {
+    let a: [4]i32;
+    let p0: *i32 = &a[0];
+    let p3: *i32 = 3 + p0;
+    println(p3 - p0);
+    let sl: []i32 = slice(i32, p0, 2);
+    rebind_slice(sl, p3);
+    println(sl.len);
+    println(defer_ret());
+    println(min(3.5, 1.5));
+    println(max(3.5, 1.5));
+    println(7.5 % 2.0);
+    let b: u8 = 123;
+    println(bswap(b));
+    println(low(Color));
+    println(high(Color));
+    println(low(bool));
+    println(high(bool));
+    println(NEG_SHR);
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_misc_fixes.expected" << 'EOF'
+3
+9
+42
+1.5
+3.5
+1.5
+123
+0
+2
+0
+1
+-4
+EOF
+check_pir_and_run "reg_misc_fixes" "$TMP_DIR/reg_misc_fixes.pml" \
+    "$TMP_DIR/reg_misc_fixes.src" "$TMP_DIR/reg_misc_fixes.expected" 0 0
+
+# I9. TypeEnum referencing ConstDecl (earlier, later, SizeOf) + multi-hop SizeOf -> Array -> SizeOf
+cat > "$TMP_DIR/reg_sema_order.pml" << 'EOF'
+language "sema-order"
+lexer
+  layout   = Free
+  ident    = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit  = /[0-9]+/
+  keywords = "const" "enum" "struct" "sizeof" "low" "high" "fn" "return" "println" "u8" "u16" "i32" "i64"
+types
+  | "u8"  -> Int(8, Unsigned)
+  | "u16" -> Int(16, Unsigned)
+  | "i32" -> Int(32, Signed)
+  | "i64" -> Int(64, Signed)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl =
+  | "const" n:ident "=" e:expr ";" -> ConstDecl(n, Int(64, Signed), e)
+  | "enum" n:ident "{" is:(eitem sep+ ",") "}" -> TypeEnum(n, is)
+  | "struct" n:ident "{" fs:fdecl* "}" -> TypeStruct(n, fs, false, None)
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+eitem =
+  | n:ident "=" e:expr -> EnumItem(n, e)
+  | n:ident -> EnumItem(n, None)
+fdecl = n:ident ":" t:ty ";" -> FieldDecl(n, t)
+ty =
+  | "[" k:expr "]" t:ty -> Array(t, k)
+  | t:type_keyword -> t
+  | n:ident -> Named(n)
+stmt =
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+expr =
+  | "sizeof" "(" t:ty ")" -> SizeOf(t)
+  | "low" "(" t:ty ")" -> Intrinsic(Low, [t])
+  | "high" "(" t:ty ")" -> Intrinsic(High, [t])
+  | i:int_lit -> LitInt(i)
+  | n:ident -> Ident(n)
+EOF
+cat > "$TMP_DIR/reg_sema_order.src" << 'EOF'
+const BASE = 10;
+enum E { A = BASE, B }
+enum F { FX = LATE_BASE, FY }
+const LATE_BASE = 30;
+
+struct S1 { x: i64; }
+const SZ_S1 = sizeof(S1);
+struct S2 { buf: [SZ_S1]u8; }
+const SZ_S2 = sizeof(S2);
+struct S3 { arr: [SZ_S2]u16; }
+const SZ_S3 = sizeof(S3);
+
+enum SzEnum { SE0 = sizeof(S2), SE1 }
+
+fn main() {
+    println(A);
+    println(B);
+    println(low(E));
+    println(high(E));
+    println(FX);
+    println(FY);
+    println(low(F));
+    println(high(F));
+    println(SZ_S1);
+    println(SZ_S2);
+    println(SZ_S3);
+    println(sizeof(S2));
+    println(sizeof(S3));
+    println(SE0);
+    println(SE1);
+    println(low(SzEnum));
+    println(high(SzEnum));
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_sema_order.expected" << 'EOF'
+10
+11
+10
+11
+30
+31
+30
+31
+8
+8
+16
+8
+16
+8
+9
+8
+9
+EOF
+check_pir_and_run "reg_enum_const_and_multihop_sizeof" "$TMP_DIR/reg_sema_order.pml" \
+    "$TMP_DIR/reg_sema_order.src" "$TMP_DIR/reg_sema_order.expected" 0 1
+
+# I10. Empty STR_SLICE Switch must short-circuit zero-length before @memcmp (no memcmp(NULL, ptr, 0) UB)
+cat > "$TMP_DIR/reg_str_slice_empty_sw.pml" << 'EOF'
+language "str-slice-empty-sw"
+policy
+  case_sensitive = true
+  string_repr    = Slice
+lexer
+  layout     = Free
+  ident      = /[A-Za-z_][A-Za-z0-9_]*/
+  int_lit    = /[0-9]+/
+  string_lit = '"' escape_c '"'
+  keywords   = "global" "fn" "let" "switch" "case" "default" "return" "println" "str" "i32"
+types
+  | "str" -> String
+  | "i32" -> Int(32, Signed)
+grammar start = prog
+prog = ds:decl* EOF -> Module(ds)
+decl =
+  | "global" n:ident ":" t:ty ";" -> Global(n, t, None, false, Private)
+  | "fn" "main" "(" ")" "{" ss:stmt* "}" -> Func("main", [], Int(32, Signed), Block(ss), C, Export)
+ty = t:type_keyword -> t
+stmt =
+  | "let" n:ident ":" t:ty "=" e:expr ";" -> Let(n, t, e)
+  | "switch" "(" e:expr ")" "{" arms:arm* "default" ":" d:stmt "}" -> Switch(e, arms, d)
+  | "println" "(" e:expr ")" ";" -> ExprStmt(Intrinsic(Println, [e]))
+  | "return" e:expr ";" -> Return(e)
+arm = "case" s:string_lit ":" b:stmt -> CaseArm([CaseVal(LitStr(s))], b)
+expr =
+  | s:string_lit -> LitStr(s)
+  | i:int_lit -> LitInt(i)
+  | n:ident -> Ident(n)
+EOF
+cat > "$TMP_DIR/reg_str_slice_empty_sw.src" << 'EOF'
+global g_null_empty: str;
+fn main() {
+    switch (g_null_empty) {
+        case "nonempty": println(1);
+        case "": println(10);
+        default: println(99);
+    }
+    let lit_empty: str = "";
+    switch (lit_empty) {
+        case "": println(20);
+        default: println(99);
+    }
+    let hi: str = "hi";
+    switch (hi) {
+        case "": println(1);
+        case "hi": println(30);
+        default: println(99);
+    }
+    return 0;
+}
+EOF
+cat > "$TMP_DIR/reg_str_slice_empty_sw.expected" << 'EOF'
+10
+20
+30
+EOF
+check_pir_and_run "reg_str_slice_empty_switch" "$TMP_DIR/reg_str_slice_empty_sw.pml" \
+    "$TMP_DIR/reg_str_slice_empty_sw.src" "$TMP_DIR/reg_str_slice_empty_sw.expected" 0 1
+if grep -q "cmp_eq\.iptr .*, 0" "$TMP_DIR/reg_str_slice_empty_switch.pir"; then
+    echo "  PASS [reg_str_slice_empty_switch_pir_shortcircuit]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [reg_str_slice_empty_switch_pir_shortcircuit]: missing cmp_eq.iptr ..., 0 guard"
+    FAIL=$((FAIL + 1))
+fi
+
+# J. Verify PIR version was NOT bumped (must remain 1.0.0)
 if "$PIRC" --version | grep -q "1\.0\.0"; then
     echo "  PASS [pir_version_1_0_0]"
     PASS=$((PASS + 1))

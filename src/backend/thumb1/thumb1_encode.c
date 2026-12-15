@@ -812,7 +812,8 @@ static void emit_load(T1EncCtx *ctx, MPReg dst, MPReg base, int64_t disp,
         }
     }
 
-    if (base == T2_SP && is_lo(dst) && width < 4u && disp >= 0 && disp <= 1023) {
+    if (base == T2_SP && is_lo(dst) && width < 4u && disp >= 0 && disp <= 1023 &&
+        (width != 2u || (disp & 1) == 0)) {
         int64_t aligned = disp & ~(int64_t)3;
         int64_t rem     = disp & 3;
         if (aligned == 0) {
@@ -924,7 +925,8 @@ static void emit_store(T1EncCtx *ctx, MPReg src, MPReg base, int64_t disp, uint8
     int64_t adj_disp = (base == T2_SP) ? (disp + (int64_t)(n_push * 4u)) : disp;
     if (adj_disp == 0 && is_lo(base)) {
         emit_st_lo(ctx, sv, base, 0, width);
-    } else if (base == T2_SP && width < 4u && adj_disp >= 0 && adj_disp <= 1023) {
+    } else if (base == T2_SP && width < 4u && adj_disp >= 0 && adj_disp <= 1023 &&
+               (width != 2u || (adj_disp & 1) == 0)) {
         int64_t aligned = adj_disp & ~(int64_t)3;
         int64_t rem     = adj_disp & 3;
         if (aligned == 0) emit16(ctx, t1_mov_any(rnum(ea), 13u));

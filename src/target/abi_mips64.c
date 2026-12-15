@@ -113,7 +113,7 @@ bool pir_abi_mips64_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
-    if (ly.size > 16u) {
+    if (ly.size > 16u || pir_abi_is_forced_memory(mod, agg_ty)) {
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
         return true;
@@ -167,7 +167,7 @@ bool pir_abi_mips64_param(const PirModule *mod, const PirTargetSpec *target,
             out->pad_gp_before = 1u;
             st->gp_used += 1u;
         }
-        if (ly.size <= 16u) {
+        if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 16u) {
             uint32_t nslices = (ly.size <= 8u) ? 1u : 2u;
             Mips64AggWalk w;
             memset(&w, 0, sizeof(w));

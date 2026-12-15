@@ -1183,16 +1183,6 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_VEC_ABI_COPY: {
-            uint32_t r = fp_num(ins->ops[0].u.preg);
-            uint32_t abi = ins->aux_id & 31u;
-            if (r != abi) {
-                if (ins->aux_width == 0u) emit32(ctx, ppc_vx(r, abi, abi, 1156u));
-                else                      emit32(ctx, ppc_vx(abi, r, r, 1156u));
-            }
-            return true;
-        }
-
         default:
             return false;
     }
@@ -1233,10 +1223,10 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             MOpcode op = blk->insts.data[j].op;
-            if (op == MI_PPC_ATOMIC_CAS) total_words += 26u;
+            if (op == MI_PPC_ATOMIC_CAS) total_words += 30u;
             else if (op == MI_PPC_ATOMIC_RMW) total_words += 24u;
             else if (op == MI_PPC_SWITCH_TBL) total_words += 22u;
-            else if (op >= MI_VEC_LD && op <= MI_VEC_ABI_COPY) total_words += 16u;
+            else if (op >= MI_VEC_LD && op <= MI_VEC_TO_GP) total_words += 16u;
             else total_words += 5u;
         }
     }
@@ -1286,65 +1276,84 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
     emit32(ctx, ppc_d(14u, 2u, 2u, 0));  /* addi 2, 2, .TOC.-GEP@l */
     pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, g1, toc_sym, R_PPC64_REL16_LO, 4);
 
+    uint64_t body_start         = cur_pos(ctx);
+    uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
+
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
     if (!blk_off) abort();
 
     bool ok = true;
-    for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
-        if (blk_skip && blk_skip[b]) continue;
-        blk_off[b] = cur_pos(ctx);
-        uint32_t next_live = UINT32_MAX;
-        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-            if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            ctx->obj->secs[ctx->cur_sec].len       = body_start;
+            ctx->obj->secs[ctx->cur_sec].reloc_len = cur_sec_reloc_snap;
+            ctx->need_branch_relax                 = true;
         }
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_PPC_B && j + 1u == blk->insts.len &&
-                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
-            }
-            ok = encode_inst(ctx, mf, ins);
-        }
-    }
+        ctx->fix_len = 0u;
+        ok = true;
 
-    for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
-        const MJTable *jt = &mf->jtables.data[j];
-        pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
-        uint64_t jt_base = cur_pos(ctx);
-        char jn[64];
-        snprintf(jn, sizeof(jn), ".LJT_%u_%u", mf->fn_index, j);
-        pir_obj_define_sym(ctx->obj, jn, true, ctx->cur_sec, jt_base,
-                           (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-            uint64_t ep = cur_pos(ctx);
-            emit32(ctx, 0u);
-            add_fixup(ctx, PPC64_FIX_JT_ENTRY, ep, redir_blk(ctx, jt->targets[k]), jt_base);
+        for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
+            if (blk_skip && blk_skip[b]) continue;
+            blk_off[b] = cur_pos(ctx);
+            uint32_t next_live = UINT32_MAX;
+            for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
+                if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
+            }
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_PPC_B && j + 1u == blk->insts.len &&
+                    redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                    continue;
+                }
+                ok = encode_inst(ctx, mf, ins);
+            }
         }
-    }
 
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const Ppc64Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
-        if (fx->kind == PPC64_FIX_B24) {
-            int64_t delta = (int64_t)dst - (int64_t)fx->pos;
-            if (delta < -33554432 || delta > 33554428 || (delta & 3) != 0) {
-                ok = false;
-                break;
+        for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
+            uint64_t jt_base = cur_pos(ctx);
+            char jn[64];
+            snprintf(jn, sizeof(jn), ".LJT_%u_%u", mf->fn_index, j);
+            pir_obj_define_sym(ctx->obj, jn, true, ctx->cur_sec, jt_base,
+                               (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                uint64_t ep = cur_pos(ctx);
+                emit32(ctx, 0u);
+                add_fixup(ctx, PPC64_FIX_JT_ENTRY, ep, redir_blk(ctx, jt->targets[k]), jt_base);
             }
-            patch32(ctx, fx->pos, ppc_i((int32_t)delta, false));
-        } else if (fx->kind == PPC64_FIX_BC14) {
-            int64_t delta = (int64_t)dst - (int64_t)fx->pos;
-            if (delta < -32768 || delta > 32764 || (delta & 3) != 0) {
-                ok = false;
-                break;
-            }
-            uint32_t orig = read32(ctx, fx->pos);
-            patch32(ctx, fx->pos, (orig & 0xFFFF0003u) | ((uint32_t)(int32_t)delta & 0xFFFCu));
-        } else if (fx->kind == PPC64_FIX_JT_ENTRY) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
-            patch32(ctx, fx->pos, (uint32_t)delta);
         }
+
+        bool need_retry = false;
+        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+            const Ppc64Fixup *fx = &ctx->fixups[fi];
+            uint64_t dst = blk_off[fx->target_b];
+            if (fx->kind == PPC64_FIX_B24) {
+                int64_t delta = (int64_t)dst - (int64_t)fx->pos;
+                if (delta < -33554432 || delta > 33554428 || (delta & 3) != 0) {
+                    ok = false;
+                    break;
+                }
+                patch32(ctx, fx->pos, ppc_i((int32_t)delta, false));
+            } else if (fx->kind == PPC64_FIX_BC14) {
+                int64_t delta = (int64_t)dst - (int64_t)fx->pos;
+                if (delta < -32768 || delta > 32764 || (delta & 3) != 0) {
+                    if (!ctx->need_branch_relax && attempt == 0) {
+                        need_retry = true;
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                uint32_t orig = read32(ctx, fx->pos);
+                patch32(ctx, fx->pos, (orig & 0xFFFF0003u) | ((uint32_t)(int32_t)delta & 0xFFFCu));
+            } else if (fx->kind == PPC64_FIX_JT_ENTRY) {
+                int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
+                patch32(ctx, fx->pos, (uint32_t)delta);
+            }
+        }
+        if (!need_retry) break;
     }
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);

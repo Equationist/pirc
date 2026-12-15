@@ -311,10 +311,10 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
      *     -> keep `mov [base+off], r1` (swept later if dead), replace rest with `<comm_op> r1, r2`! */
     for (uint32_t j = 0u; j + 3u < len; ++j) {
         MInst *s0 = &insts[j], *m1 = &insts[j + 1u], *l2 = &insts[j + 2u], *a3 = &insts[j + 3u];
-        if (s0->op == MI_X64_MOV_MR && s0->width == 4u &&
+        if (s0->op == MI_X64_MOV_MR && s0->width == 4u && !s0->is_volatile &&
             s0->ops[1].kind == MOP_PREG && s0->ops[1].u.preg == base_reg && s0->ops[2].kind == MOP_IMM &&
             m1->op == MI_X64_MOV_RR &&
-            l2->op == MI_X64_MOV_RM && l2->width == 4u &&
+            l2->op == MI_X64_MOV_RM && l2->width == 4u && !l2->is_volatile &&
             l2->ops[1].kind == MOP_PREG && l2->ops[1].u.preg == base_reg && l2->ops[2].kind == MOP_IMM &&
             l2->ops[2].u.imm == s0->ops[2].u.imm &&
             i386_is_comm_alu_rr(a3->op)) {
@@ -360,6 +360,9 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
         if (m0->op == MI_X64_MOV_RR && i386_is_2addr_alu(m1->op) && m2->op == MI_X64_MOV_RR) {
             MPReg scr = m0->ops[0].u.preg;
             MPReg reg = m0->ops[1].u.preg;
+            bool cl_shift = (m1->op == MI_X64_SHL_CL || m1->op == MI_X64_SHR_CL ||
+                             m1->op == MI_X64_SAR_CL || m1->op == MI_X64_ROR_CL);
+            if (cl_shift && scr == X64_RCX) continue;
             if (scr != reg && m1->op_count >= 1u &&
                 m1->ops[0].kind == MOP_PREG && m1->ops[0].u.preg == scr &&
                 m2->ops[0].u.preg == reg && m2->ops[1].u.preg == scr &&
@@ -404,7 +407,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
         }
         /* mov scr, imm; mov [base+off], scr -> mov [base+off], imm (when scr dead after). */
         if (ins->op == MI_X64_MOV_RI && ins->aux_id == 0u &&
-            nx->op == MI_X64_MOV_MR && nx->width == 4u &&
+            nx->op == MI_X64_MOV_MR && nx->width == 4u && !nx->is_volatile &&
             nx->ops[0].u.preg == ins->ops[0].u.preg &&
             nx->ops[1].u.preg != ins->ops[0].u.preg &&
             i386_reg_dead_after_in_blk(insts, len, j + 1u, ins->ops[0].u.preg, edi_promoted)) {
@@ -442,7 +445,7 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
     for (uint32_t j = 0u; j < len; ++j) {
         MInst *ins = &insts[j];
         if (ins->op == MI_NOP) continue;
-        if (i386_is_barrier(ins)) { nstlf = 0u; continue; }
+        if (i386_is_barrier(ins) || ins->is_volatile) { nstlf = 0u; continue; }
 
         if ((ins->op == MI_X64_MOV_MR || ins->op == MI_X64_MOV_MI) && ins->width == 4u &&
             ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == base_reg &&
@@ -450,8 +453,9 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
             int64_t off = ins->ops[2].u.imm;
             MPReg   src = (ins->op == MI_X64_MOV_MR) ? ins->ops[0].u.preg : MREG_NONE;
             bool found = false;
-            for (uint32_t k = 0u; k < nstlf; ++k) {
-                if (stlf[k].off == off) {
+            for (uint32_t k = 0u; k < nstlf; ) {
+                int64_t diff = stlf[k].off - off;
+                if (diff == 0) {
                     /* Previous store to same spill slot was NEVER read -> DEAD STORE! */
                     if (!stlf[k].used_since_store && stlf[k].store_idx != UINT32_MAX) {
                         insts[stlf[k].store_idx].op = MI_NOP;
@@ -461,7 +465,12 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
                     stlf[k].store_idx        = j;
                     stlf[k].used_since_store = false;
                     found = true;
-                    break;
+                    ++k;
+                } else if (diff > -4 && diff < 4) {
+                    /* Partially overlapping 4-byte stack store invalidates this entry. */
+                    stlf[k] = stlf[--nstlf];
+                } else {
+                    ++k;
                 }
             }
             if (!found) {
@@ -510,9 +519,10 @@ static void i386_peephole_block(MBlock *blk, MPReg base_reg, bool has_frame_addr
                         mop_preg_def(dst), mop_preg_use(hit));
                 }
             } else {
-                /* Load from unknown slot: mark all matching offsets as read (not dead). */
+                /* Load from unknown or overlapping slot: mark all overlapping offsets as read (not dead). */
                 for (uint32_t k = 0u; k < nstlf; ++k) {
-                    if (stlf[k].off == off) stlf[k].used_since_store = true;
+                    int64_t diff = stlf[k].off - off;
+                    if (diff > -4 && diff < 4) stlf[k].used_since_store = true;
                 }
             }
         } else if (ins->op == MI_X64_MOV_RM || ins->op == MI_X64_MOVX_RM ||
@@ -574,7 +584,7 @@ static void i386_bypass_temp_spills(MBlock *blk, MPReg base_reg, bool has_frame_
     uint32_t base_bit = 1u << (x64_reg_num(base_reg) & 7u);
     for (uint32_t s = 0u; s + 2u < blk->insts.len; ++s) {
         MInst *st = &blk->insts.data[s];
-        if (st->op != MI_X64_MOV_MR || st->width != 4u) continue;
+        if (st->op != MI_X64_MOV_MR || st->width != 4u || st->is_volatile) continue;
         if (st->ops[1].kind != MOP_PREG || st->ops[1].u.preg != base_reg || st->ops[2].kind != MOP_IMM) continue;
         int64_t off   = st->ops[2].u.imm;
         MPReg   r_src = st->ops[0].u.preg;
@@ -583,7 +593,7 @@ static void i386_bypass_temp_spills(MBlock *blk, MPReg base_reg, bool has_frame_
         for (uint32_t l = s + 1u; l < blk->insts.len && l <= s + 6u; ++l) {
             MInst *ins = &blk->insts.data[l];
             if (ins->op == MI_NOP) continue;
-            if (i386_is_barrier(ins)) break;
+            if (i386_is_barrier(ins) || ins->is_volatile) break;
             if (ins->op == MI_X64_MOV_RM && ins->width == 4u &&
                 ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == base_reg &&
                 ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == off) {
@@ -608,9 +618,10 @@ static void i386_bypass_temp_spills(MBlock *blk, MPReg base_reg, bool has_frame_
                 }
             }
             if ((ins->op == MI_X64_MOV_MR || ins->op == MI_X64_MOV_MI || ins->op == MI_X64_MOVX_MR)) {
+                int64_t iw = (ins->width > 0u) ? (int64_t)ins->width : 4;
                 if (has_frame_addr || (ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == base_reg &&
                                        ins->ops[2].kind == MOP_IMM &&
-                                       ins->ops[2].u.imm > off - 4 && ins->ops[2].u.imm < off + 4)) {
+                                       ins->ops[2].u.imm + iw > off && ins->ops[2].u.imm < off + 4)) {
                     break;
                 }
             }
@@ -702,6 +713,7 @@ static void i386_cisc_fold_block(MBlock *blk, bool edi_promoted) {
     /* A. Spilled-counter RMW folding -> MI_X64_ALU_MI. */
     for (uint32_t j = 0u; j + 2u < len; ++j) {
         MInst *m0 = &insts[j], *m1 = &insts[j + 1u], *m2 = &insts[j + 2u];
+        if (m0->is_volatile || m2->is_volatile) continue;
         if (m0->op != MI_X64_MOV_RM || m0->width != 4u || m0->is_signed) continue;
         if (m2->op != MI_X64_MOV_MR || m2->width != 4u) continue;
         if (m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
@@ -750,7 +762,7 @@ static void i386_cisc_fold_block(MBlock *blk, bool edi_promoted) {
     for (uint32_t j = 0u; j + 1u < len; ++j) {
         MInst *ld = &insts[j];
         MInst *nx = &insts[j + 1u];
-        if (ld->op == MI_NOP || nx->op == MI_NOP) continue;
+        if (ld->op == MI_NOP || nx->op == MI_NOP || ld->is_volatile || nx->is_volatile) continue;
 
         if ((ld->op == MI_X64_MOV_RM || ld->op == MI_X64_MOV_RM_IDX) &&
             ld->width == 4u && !ld->is_signed && ld->ops[0].kind == MOP_PREG &&
@@ -851,6 +863,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
             MInst *a = &blk->insts.data[j];
             MInst *c = &blk->insts.data[j + 1u];
             if (a->op == MI_LOAD_SLOT && c->op == MI_STORE_SLOT &&
+                !a->is_volatile && !c->is_volatile &&
                 a->ops[0].kind == MOP_PREG && a->ops[0].u.preg == X64_RDI &&
                 c->ops[0].kind == MOP_PREG && c->ops[0].u.preg == X64_RDI &&
                 i386_reg_dead_after_in_blk(blk->insts.data, blk->insts.len, j + 1u, X64_RDI, false) &&
@@ -931,7 +944,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                     int64_t extra = (ins->op_count >= 3u) ? ins->ops[2].u.imm : 0;
                     bool is_fp = (ins->ops[0].kind == MOP_PREG && x64_is_fp_preg(ins->ops[0].u.preg));
                     if (sid < ns) {
-                        if (ins->width != 4u || extra != 0 || is_fp) elig[sid] = 0u;
+                        if (ins->width != 4u || extra != 0 || is_fp || ins->is_volatile) elig[sid] = 0u;
                         else s_w[sid] += bw;
                     }
                 } else if (ins->op == MI_STORE_SLOT && ins->op_count >= 2u && ins->ops[1].kind == MOP_SLOT) {
@@ -939,7 +952,8 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                     int64_t extra = (ins->op_count >= 3u) ? ins->ops[2].u.imm : 0;
                     bool is_fp = (ins->ops[0].kind == MOP_PREG && x64_is_fp_preg(ins->ops[0].u.preg));
                     if (sid < ns) {
-                        if (ins->width != 4u || extra != 0 || is_fp || ins->ops[0].kind != MOP_PREG) {
+                        if (ins->width != 4u || extra != 0 || is_fp || ins->is_volatile ||
+                            ins->ops[0].kind != MOP_PREG) {
                             elig[sid] = 0u;
                         } else {
                             s_writes[sid]++;
@@ -1152,18 +1166,26 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
+                uint32_t o0 = out.len;
                 emit_i386_mem(&out, true, dst, base_reg, off, ins.width, ins.is_signed, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
+                uint32_t o0 = out.len;
                 if (ins.ops[0].kind == MOP_IMM) {
                     PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
                         mop_imm(ins.ops[0].u.imm), mop_preg_use(base_reg), mop_imm(off)));
                 } else {
                     emit_i386_mem(&out, false, ins.ops[0].u.preg, base_reg, off, ins.width, false, loc);
+                }
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
                 }
                 continue;
             }
@@ -1291,7 +1313,7 @@ bool pir_i386_frame_lower(MFunc *mf, PirDiag *diag) {
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
                 MInst *ins = &blk->insts.data[j];
                 if ((ins->op == MI_X64_MOV_MR || ins->op == MI_X64_MOV_MI || ins->op == MI_X64_MOVX_MR) &&
-                    ins->width == 4u && ins->ops[1].kind == MOP_PREG &&
+                    ins->width == 4u && !ins->is_volatile && ins->ops[1].kind == MOP_PREG &&
                     ins->ops[1].u.preg == base_reg && ins->ops[2].kind == MOP_IMM) {
                     int64_t off = ins->ops[2].u.imm;
                     if (off >= 0 && (uint64_t)off < max_off &&

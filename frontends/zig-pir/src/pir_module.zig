@@ -189,6 +189,11 @@ pub const PirModule = struct {
     nav_export_name: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
     nav_export_linkage: std.AutoHashMapUnmanaged(InternPool.Nav.Index, std.lang.GlobalLinkage) = .empty,
     nav_export_section: std.AutoHashMapUnmanaged(InternPool.Nav.Index, []const u8) = .empty,
+    extra_nav_exports: std.ArrayList(struct {
+        nav_idx: InternPool.Nav.Index,
+        name: []const u8,
+        linkage: std.lang.GlobalLinkage,
+    }) = .empty,
 
     // Export map for UAVs (comptime values exported via @export).
     uav_exports: std.AutoHashMapUnmanaged(InternPool.Index, UavExportInfo) = .empty,
@@ -278,6 +283,7 @@ pub const PirModule = struct {
         self.nav_export_name.deinit(self.gpa);
         self.nav_export_linkage.deinit(self.gpa);
         self.nav_export_section.deinit(self.gpa);
+        self.extra_nav_exports.deinit(self.gpa);
         self.uav_exports.deinit(self.gpa);
         self.extra_uav_exports.deinit(self.gpa);
         self.nav_sym_names.deinit(self.gpa);
@@ -882,6 +888,15 @@ pub const PirModule = struct {
                     if (exp.opts.section.toSlice(self.ip)) |sec| {
                         try self.nav_export_section.put(self.gpa, nav_idx, try self.arena.dupe(u8, sec));
                     }
+                } else {
+                    const primary = self.nav_export_name.get(nav_idx).?;
+                    if (!std.mem.eql(u8, primary, exp_name)) {
+                        try self.extra_nav_exports.append(self.gpa, .{
+                            .nav_idx = nav_idx,
+                            .name = exp_name,
+                            .linkage = exp.opts.linkage,
+                        });
+                    }
                 }
                 try self.enqueueNav(nav_idx);
             },
@@ -1035,7 +1050,12 @@ pub const PirModule = struct {
             },
             .arr_elem => |ae| {
                 const base_ptr_ty = Value.fromInterned(ae.base).typeOf(self.zcu);
-                const elem_size = base_ptr_ty.childType(self.zcu).abiSize(self.zcu);
+                const pointee_ty = base_ptr_ty.childType(self.zcu);
+                const elem_ty = if (base_ptr_ty.ptrSize(self.zcu) == .one) switch (pointee_ty.zigTypeTag(self.zcu)) {
+                    .array, .vector => pointee_ty.childType(self.zcu),
+                    else => pointee_ty,
+                } else pointee_ty;
+                const elem_size = elem_ty.abiSize(self.zcu);
                 return self.resolveConstPtr(ae.base, offset + elem_size * ae.index);
             },
             .comptime_alloc, .comptime_field => .{ .int = offset },
@@ -1124,6 +1144,7 @@ pub const PirModule = struct {
                     16 => continue :storage .{ .f16 = @floatCast(v) },
                     32 => continue :storage .{ .f32 = @floatCast(v) },
                     64 => continue :storage .{ .f64 = @floatCast(v) },
+                    80 => continue :storage .{ .f80 = @floatCast(v) },
                     128 => try db.writeInt(u128, @bitCast(v), self.endian),
                     else => try db.writeZeros(abi_size),
                 },
@@ -1193,15 +1214,19 @@ pub const PirModule = struct {
                         defer self.gpa.free(bytes);
                         @memset(bytes, 0);
                         const len: usize = @intCast(vt.len);
+                        const num_bytes: usize = (len + 7) / 8;
                         for (0..len) |idx| {
-                            const bit_index = if (self.endian == .big) len - 1 - idx else idx;
                             const elem_ip = switch (agg.storage) {
                                 .bytes => unreachable,
                                 .elems => |elems| elems[idx],
                                 .repeated_elem => |elem| elem,
                             };
                             if (elem_ip == .bool_true) {
-                                bytes[bit_index / 8] |= @as(u8, 1) << @truncate(bit_index);
+                                const byte_idx: usize = if (self.endian == .big and num_bytes > 0)
+                                    (num_bytes - 1) - (idx / 8)
+                                else
+                                    idx / 8;
+                                bytes[byte_idx] |= @as(u8, 1) << @truncate(idx);
                             }
                         }
                         try db.writeBytes(bytes);
@@ -1420,8 +1445,16 @@ pub const PirModule = struct {
 
         try self.writeUavDecl(sym, self.uav_exports.get(val_ip), align_bytes, abi_size, &db);
         for (self.extra_uav_exports.items) |extra| {
-            if (extra.val_ip == val_ip) {
-                try self.writeUavDecl(extra.info.name, extra.info, align_bytes, abi_size, &db);
+            if (extra.val_ip == val_ip and !std.mem.eql(u8, extra.info.name, sym)) {
+                const lnk = switch (extra.info.linkage) {
+                    .weak => "weak ",
+                    else => "export ",
+                };
+                try self.globals_buf.print(".alias {s}", .{lnk});
+                try self.globals_buf.writeGlobalSym(extra.info.name);
+                try self.globals_buf.writeAll(", ");
+                try self.globals_buf.writeGlobalSym(sym);
+                try self.globals_buf.writeByte('\n');
             }
         }
     }
@@ -1445,6 +1478,9 @@ pub const PirModule = struct {
         }
         for (self.extra_uav_exports.items) |extra| {
             try defined_syms.put(self.gpa, extra.info.name, {});
+        }
+        for (self.extra_nav_exports.items) |extra| {
+            try defined_syms.put(self.gpa, extra.name, {});
         }
 
         var emitted_externs: std.StringHashMapUnmanaged(void) = .empty;
@@ -1597,6 +1633,26 @@ pub const PirModule = struct {
         if (self.funcs_buf.items().len > 0) {
             try out.writeByte('\n');
             try out.writeAll(self.funcs_buf.items());
+        }
+        if (self.extra_nav_exports.items.len > 0) {
+            var emitted_aliases: std.StringHashMapUnmanaged(void) = .empty;
+            defer emitted_aliases.deinit(self.gpa);
+            try out.writeByte('\n');
+            for (self.extra_nav_exports.items) |extra| {
+                if (emitted_aliases.contains(extra.name)) continue;
+                try emitted_aliases.put(self.gpa, extra.name, {});
+                const target_sym = try self.getNavSymbol(extra.nav_idx);
+                if (std.mem.eql(u8, extra.name, target_sym)) continue;
+                const lnk = switch (extra.linkage) {
+                    .weak => "weak ",
+                    else => "export ",
+                };
+                try out.print(".alias {s}", .{lnk});
+                try out.writeGlobalSym(extra.name);
+                try out.writeAll(", ");
+                try out.writeGlobalSym(target_sym);
+                try out.writeByte('\n');
+            }
         }
 
         return try out.list.toOwnedSlice(self.gpa);

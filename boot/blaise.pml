@@ -259,28 +259,34 @@ rewrite
       While(LitBool(true),
             Block([ ..stmts, If(cond, Break(None), Nop) ]))
 
-  -- for v := lo to hi do body (hygienic $cur/$hi so Continue never skips increment)
+  -- for v := lo to hi do body (hygienic $cur/$hi/$go; safe on Continue and at INT_MAX)
   | @ForTo(v, lo, hi, body) ->
       Block([
         Let($cur, Infer, lo),
         Let($hi, Infer, hi),
-        While(BinOp(Le, Ident($cur), Ident($hi)),
+        Let($go, Bool, BinOp(Le, Ident($cur), Ident($hi))),
+        While(Ident($go),
               Block([
                 Assign(Ident(v), Ident($cur)),
-                Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1))),
+                If(BinOp(Eq, Ident($cur), Ident($hi)),
+                   Assign(Ident($go), LitBool(false)),
+                   Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1)))),
                 body
               ]))
       ])
 
-  -- for v := hi downto lo do body
+  -- for v := hi downto lo do body (safe on Continue and at INT_MIN / 0)
   | @ForDownto(v, hi, lo, body) ->
       Block([
         Let($cur, Infer, hi),
         Let($lo, Infer, lo),
-        While(BinOp(Ge, Ident($cur), Ident($lo)),
+        Let($go, Bool, BinOp(Ge, Ident($cur), Ident($lo))),
+        While(Ident($go),
               Block([
                 Assign(Ident(v), Ident($cur)),
-                Assign(Ident($cur), BinOp(Sub, Ident($cur), LitInt(1))),
+                If(BinOp(Eq, Ident($cur), Ident($lo)),
+                   Assign(Ident($go), LitBool(false)),
+                   Assign(Ident($cur), BinOp(Sub, Ident($cur), LitInt(1)))),
                 body
               ]))
       ])

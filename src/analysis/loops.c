@@ -138,19 +138,9 @@ PirBlockId pir_loop_ensure_preheader(PirModule *mod, PirFunction *fn,
         PirBlock *pb = &fn->blocks.data[p];
         if (pb->insts.len == 0u) continue;
         PirInst *term = &fn->insts.data[pb->insts.data[pb->insts.len - 1u]];
-        if (term->op == PIR_OP_JMP || term->op == PIR_OP_BR ||
-            term->op == PIR_OP_INVOKE || term->op == PIR_OP_INVOKE_INDIRECT ||
-            term->op == PIR_OP_SWITCH) {
-            redirect_target(&term->targets[0], h, pre);
-            if (term->op == PIR_OP_BR || term->op == PIR_OP_INVOKE ||
-                term->op == PIR_OP_INVOKE_INDIRECT) {
-                redirect_target(&term->targets[1], h, pre);
-            }
-            if (term->op == PIR_OP_SWITCH) {
-                for (uint32_t c = 0u; c < term->switch_case_count; ++c) {
-                    redirect_target(&term->switch_cases[c].target, h, pre);
-                }
-            }
+        uint32_t nt = pir_inst_target_count(term);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            redirect_target(pir_inst_target(term, ti), h, pre);
         }
     }
 

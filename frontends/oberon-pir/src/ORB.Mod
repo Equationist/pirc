@@ -9,7 +9,7 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
      with which the symbol table (universe), and that of the pseudo-module SYSTEM are
      initialized. *)
 
-  CONST versionkey* = 2; maxTypTab = 256; maxMods = 64;
+  CONST versionkey* = 3; maxTypTab = 256; maxMods = 64;
     (* class values *)
     Head* = 0;
     Const* = 1; Var* = 2; Par* = 3; Fld* = 4; Typ* = 5;
@@ -201,8 +201,11 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
       fld, par, obj, mod: Object;
       t: Type;
       name, modname: ORS.Ident;
-  BEGIN Read(R, ref);
-    IF ref < 0 THEN T := typtab[-ref]  (* already read *)
+  BEGIN Files.ReadNum(R, ref);
+    IF ref < 0 THEN
+      IF (ref > -maxTypTab) & (typtab[-ref] # NIL) THEN T := typtab[-ref]  (* already read *)
+      ELSE ORS.Mark("invalid symbol file"); T := intType
+      END
     ELSE NEW(t); T := t;
       IF (ref > 0) & (ref < maxTypTab) THEN typtab[ref] := t END ;
       t.mno := thismod.lev; t.align := 1;
@@ -277,8 +280,13 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
           NEW(obj); obj.class := class; Files.ReadString(R, obj.name);
           InType(R, thismod, obj.type); obj.lev := -thismod.lev;
           IF class = Typ THEN
-            t := obj.type; t.typobj := obj; Read(R, k);  (* fixup pointer bases *)
-            WHILE k # 0 DO typtab[k].base := t; Read(R, k) END
+            t := obj.type; t.typobj := obj; Files.ReadNum(R, k);  (* fixup pointer bases *)
+            WHILE k # 0 DO
+              IF (k > 0) & (k < maxTypTab) & (typtab[k] # NIL) THEN typtab[k].base := t
+              ELSE ORS.Mark("invalid symbol file")
+              END ;
+              Files.ReadNum(R, k)
+            END
           ELSE
             IF class = Const THEN
               IF obj.type.form = Real THEN Files.ReadInt(R, obj.val)
@@ -327,10 +335,12 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
     END OutFields;
 
   BEGIN
-    IF t.ref > 0 THEN (* type was already output *) Write(R, -t.ref)
+    IF t.ref > 0 THEN (* type was already output *) Files.WriteNum(R, -t.ref)
     ELSE obj := t.typobj;
-      IF obj # NIL THEN Write(R, Ref); t.ref := Ref; INC(Ref)
-      ELSE (* anonymous *) Write(R, 0)
+      IF (obj # NIL) & (Ref < maxTypTab) THEN Files.WriteNum(R, Ref); t.ref := Ref; INC(Ref)
+      ELSE (* anonymous or table full *)
+        IF obj # NIL THEN ORS.Mark("too many exported types") END ;
+        Files.WriteNum(R, 0)
       END ;
       Write(R, t.form);
       IF t.form = Pointer THEN OutType(R, t.base)
@@ -386,12 +396,12 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
               WHILE obj0 # obj DO
                 IF (obj0.type # NIL) & (obj0.type.form = Pointer) &
                    (obj0.type.base = obj.type) & (obj0.type.ref > 0) THEN
-                  Write(R, obj0.type.ref)
+                  Files.WriteNum(R, obj0.type.ref)
                 END ;
                 obj0 := obj0.next
               END
             END ;
-            Write(R, 0)
+            Files.WriteNum(R, 0)
           ELSIF obj.class = Const THEN
             IF obj.type.form = Proc THEN Files.WriteNum(R, obj.exno)
             ELSIF obj.type.form = Real THEN Files.WriteInt(R, obj.val)

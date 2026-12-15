@@ -83,17 +83,6 @@ proc sanitizeIdent*(s: string): string =
   if result.len == 0 or result[0] in {'0'..'9'}:
     result = "_" & result
 
-proc pirSym*(s: string): string =
-  if s.len > 0 and s[0] == '@': return s
-  var bare = s.len > 0 and s[0] in {'a'..'z', 'A'..'Z', '_'}
-  if bare:
-    for i in 1..<s.len:
-      if s[i] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
-        bare = false
-        break
-  if bare: "@" & s
-  else: "@\"" & s & "\""
-
 proc pirEscapeBytes*(s: string): string =
   result = newStringOfCap(s.len + 2)
   result.add('"')
@@ -112,6 +101,17 @@ proc pirEscapeBytes*(s: string): string =
       else:
         result.add("\\x" & toHex(b, 2).toLowerAscii())
   result.add('"')
+
+proc pirSym*(s: string): string =
+  if s.len > 0 and s[0] == '@': return s
+  var bare = s.len > 0 and s[0] in {'a'..'z', 'A'..'Z', '_'}
+  if bare:
+    for i in 1..<s.len:
+      if s[i] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+        bare = false
+        break
+  if bare: "@" & s
+  else: "@" & pirEscapeBytes(s)
 
 proc fmtF32Hex*(v: float64): string =
   let f = float32(v)

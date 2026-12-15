@@ -343,7 +343,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_FMV_RR:
-            if (ins->width == 16u) {
+            if (ins->width >= 16u) {
                 uint32_t vd = rv64_vnum(ins->ops[0].u.preg), vs = rv64_vnum(ins->ops[1].u.preg);
                 if (vd != vs) fprintf(out, "\tvmv1r.v %s, %s\n", vec_name_raw(vd), vec_name_raw(vs));
             } else if (ins->ops[0].u.preg != ins->ops[1].u.preg) {

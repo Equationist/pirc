@@ -284,9 +284,16 @@ static bool sched_mem_disjoint(const SchedNode *nodes, uint32_t i, uint32_t j) {
         if ((nodes[k].def_mask & base_bit) != 0u) return false;
     }
     int64_t a0 = nodes[i].mem_off;
-    int64_t a1 = a0 + (int64_t)nodes[i].mem_w;
     int64_t b0 = nodes[j].mem_off;
-    int64_t b1 = b0 + (int64_t)nodes[j].mem_w;
+    int64_t aw = (int64_t)nodes[i].mem_w;
+    int64_t bw = (int64_t)nodes[j].mem_w;
+    if (a0 > INT64_MAX - 16 || a0 < INT64_MIN + 16 ||
+        b0 > INT64_MAX - 16 || b0 < INT64_MIN + 16 ||
+        a0 > INT64_MAX - aw || b0 > INT64_MAX - bw) {
+        return false;
+    }
+    int64_t a1 = a0 + aw;
+    int64_t b1 = b0 + bw;
     return (a1 <= b0) || (b1 <= a0);
 }
 

@@ -57,6 +57,9 @@ struct LabelBinding
 {
     Identifier ident;
     int lblId;
+    int scopeGen;
+    int finallyDepth;
+    bool defined;
 }
 
 struct ClosureVar
@@ -143,6 +146,7 @@ struct FuncCtx
     // Active break/continue/switch/EH stacks
     int[64] breakLbls;
     int[64] contLbls;
+    int[64] loopFinallyDepth;
     Identifier[64] loopNames;
     int loopDepth;
     Identifier pendingLabelName;
@@ -150,15 +154,20 @@ struct FuncCtx
     int[64] unwindLbls;
     int unwindDepth;
 
-    // Active finally statements for return/break/continue unwinding
+    // Active finally statements for return/break/continue/goto unwinding
     Statement[64] activeFinallies;
+    Statement[64] activeFinallyTryBodies;
     int finallyDepth;
+    int labelScopeGen;
+    int nextLabelScopeGen;
+    Statement curFinallyBody;
 
     // Active switch case labels
     CaseStatement* curSwitchCases;
     int* curSwitchCaseLbls;
     size_t curSwitchNumCases;
     int curSwitchDefLbl;
+    int curSwitchFinallyDepth;
 
     // Structured -g debug info state for current procedure
     int curDbgSpId;
@@ -185,10 +194,14 @@ struct FuncCtx
         loopDepth = 0;
         unwindDepth = 0;
         finallyDepth = 0;
+        labelScopeGen = 0;
+        nextLabelScopeGen = 0;
+        curFinallyBody = null;
         curSwitchCases = null;
         curSwitchCaseLbls = null;
         curSwitchNumCases = 0;
         curSwitchDefLbl = -1;
+        curSwitchFinallyDepth = 0;
         curDbgSpId = -1;
         lastLocFile = -1;
         lastLocLine = -1;
@@ -209,13 +222,21 @@ struct FuncCtx
         return l;
     }
 
-    int getOrCreateLabel(Identifier id)
+    LabelBinding* findLabelInScope(Identifier id, int gen)
     {
         for (size_t i = 0; i < nLabels; i++)
         {
-            if (labels[i].ident is id)
-                return labels[i].lblId;
+            if (labels[i].ident is id && labels[i].scopeGen == gen)
+                return &labels[i];
         }
+        return null;
+    }
+
+    int getOrCreateLabelInScope(Identifier id, int gen)
+    {
+        LabelBinding* ex = findLabelInScope(id, gen);
+        if (ex !is null)
+            return ex.lblId;
         if (nLabels >= capLabels)
         {
             size_t ncap = capLabels < 16 ? 16 : capLabels * 2;
@@ -225,8 +246,16 @@ struct FuncCtx
         int lid = freshLbl();
         labels[nLabels].ident = id;
         labels[nLabels].lblId = lid;
+        labels[nLabels].scopeGen = gen;
+        labels[nLabels].finallyDepth = 0;
+        labels[nLabels].defined = false;
         nLabels += 1;
         return lid;
+    }
+
+    int getOrCreateLabel(Identifier id)
+    {
+        return getOrCreateLabelInScope(id, labelScopeGen);
     }
 
     void bindLocal(VarDeclaration vd, int slotReg, int closureOff, bool isRef)
@@ -306,6 +335,10 @@ struct PirCodegen
     size_t closuresLen;
     size_t closuresCap;
 
+    StrSet cAggTypes;
+    StrSet cAggVisiting;
+    int nextCAggTypeId;
+
     FuncDeclaration dMainFunc;
     bool hasCMain;
 
@@ -314,8 +347,121 @@ struct PirCodegen
         abi.initFromTriple(triple);
         mod.init(triple);
         hadError = false;
+        nextCAggTypeId = 1;
         dMainFunc = null;
         hasCMain = false;
+    }
+
+    const(char)* ensureCAggPirType(Type t)
+    {
+        Type bt = baseTypeOf(t);
+        if (!bt || !isAggValueType(bt))
+            return pirScalarType(t);
+        if (isSliceType(bt))
+            return "@__d_slice";
+        if (isDelegateType(bt))
+        {
+            int dex = cAggTypes.findStr("__d_delegate");
+            if (dex >= 0)
+                return cAggTypes.items[dex].decl;
+            mod.typeBuf.putStr(".type @__d_delegate, struct\n    .field ptr\n    .field ptr\n.endtype\n");
+            cAggTypes.addStr("__d_delegate", "@__d_delegate", 0);
+            int idx = cAggTypes.findStr("__d_delegate");
+            return cAggTypes.items[idx].decl;
+        }
+        PirBuf keyBuf;
+        appendTypeKey(keyBuf, bt);
+        int ex = cAggTypes.find(keyBuf.data, keyBuf.len);
+        if (ex >= 0)
+        {
+            keyBuf.destroy();
+            return cAggTypes.items[ex].decl;
+        }
+        int id = nextCAggTypeId;
+        nextCAggTypeId += 1;
+        char[48] nameBuf;
+        snprintf(nameBuf.ptr, nameBuf.length, "@__d_cty_%d", id);
+        cAggTypes.add(keyBuf.data, keyBuf.len, nameBuf.ptr, strlen(nameBuf.ptr), id);
+        int addedIdx = cAggTypes.find(keyBuf.data, keyBuf.len);
+        const(char)* typeSym = cAggTypes.items[addedIdx].decl;
+        cAggVisiting.add(keyBuf.data, keyBuf.len, null, 0, 1);
+
+        long sz = typeSize(bt);
+        if (sz < 0) sz = 0;
+        int al = typeAlign(bt);
+        if (al < 1) al = 1;
+        int p2 = 1;
+        while (p2 < al && p2 < 4096)
+            p2 = p2 * 2;
+        al = p2;
+
+        PirBuf tb;
+        if (auto tsa = bt.isTypeSArray())
+        {
+            long dim = tsa.dim ? cast(long)tsa.dim.toInteger() : 0;
+            if (dim > 0 && tsa.next && !isVoidType(tsa.next) && typeSize(tsa.next) > 0)
+            {
+                const(char)* elemRef = ensureCAggPirType(tsa.next);
+                tb.putStr(".type "); tb.putStr(typeSym);
+                tb.putStr(", array, "); tb.putInt(dim);
+                tb.putStr(", "); tb.putStr(elemRef);
+                tb.putNl();
+            }
+            else
+            {
+                tb.putStr(".type "); tb.putStr(typeSym);
+                tb.putStr(", layout, size "); tb.putInt(sz);
+                tb.putStr(", align "); tb.putInt(cast(long)al);
+                tb.putStr("\n.endtype\n");
+            }
+        }
+        else if (isComplexType(bt))
+        {
+            const(char)* ft = (bt.ty == TY.Tcomplex32) ? "f32" : "f64";
+            long fsz = (bt.ty == TY.Tcomplex32) ? 4 : 8;
+            tb.putStr(".type "); tb.putStr(typeSym);
+            tb.putStr(", layout, size "); tb.putInt(fsz * 2);
+            tb.putStr(", align "); tb.putInt(fsz);
+            tb.putStr("\n    .at 0, "); tb.putStr(ft);
+            tb.putStr("\n    .at "); tb.putInt(fsz); tb.putStr(", "); tb.putStr(ft);
+            tb.putStr("\n.endtype\n");
+        }
+        else if (auto ts = bt.isTypeStruct())
+        {
+            tb.putStr(".type "); tb.putStr(typeSym);
+            tb.putStr(", layout, size "); tb.putInt(sz);
+            tb.putStr(", align "); tb.putInt(cast(long)al);
+            tb.putNl();
+            if (ts.sym)
+            {
+                for (size_t fi = 0; fi < ts.sym.fields.length; fi++)
+                {
+                    VarDeclaration fv = ts.sym.fields[fi];
+                    if (!fv || !fv.type || isVoidType(fv.type) || isVaListType(fv.type))
+                        continue;
+                    long foff = cast(long)fv.offset;
+                    long fsz = typeSize(fv.type);
+                    if (foff < 0 || fsz <= 0 || foff + fsz > sz)
+                        continue;
+                    const(char)* fref = ensureCAggPirType(fv.type);
+                    tb.putStr("    .at "); tb.putInt(foff);
+                    tb.putStr(", "); tb.putStr(fref);
+                    tb.putNl();
+                }
+            }
+            tb.putStr(".endtype\n");
+        }
+        else
+        {
+            tb.putStr(".type "); tb.putStr(typeSym);
+            tb.putStr(", layout, size "); tb.putInt(sz);
+            tb.putStr(", align "); tb.putInt(cast(long)al);
+            tb.putStr("\n.endtype\n");
+        }
+        mod.typeBuf.putBytes(tb.data, tb.len);
+        tb.destroy();
+        keyBuf.destroy();
+        return typeSym;
     }
 
     void enableDebug(int optLevel, const(char)* firstFile)
@@ -589,8 +735,8 @@ struct PirCodegen
         if (vd.storage_class & STC.extern_)
         {
             PirBuf eb;
-            eb.putStr(".data extern @");
-            eb.putStr(m);
+            eb.putStr(".data extern ");
+            eb.putPirSym(m);
             eb.putStr(", ");
             if (isAggValueType(vd.type))
             {
@@ -713,7 +859,7 @@ struct PirCodegen
             return false;
         if (tf.isRef)
             return false;
-        if (isExternCFunc(fd))
+        if (isVaListType(tf.next))
             return false;
         return isAggValueType(tf.next);
     }
@@ -753,7 +899,16 @@ struct PirCodegen
 
         if (retPtr)
         {
-            b.putStr(isDef ? "%__ret: ptr" : "%__ret: ptr");
+            if (isC && tf && tf.next)
+            {
+                b.putStr("%__ret: retbuf(");
+                b.putStr(ensureCAggPirType(tf.next));
+                b.putChar(')');
+            }
+            else
+            {
+                b.putStr("%__ret: ptr");
+            }
             first = false;
         }
         if (hasThis)
@@ -778,9 +933,19 @@ struct PirCodegen
                 {
                     b.putStr("ptr");
                 }
-                else if (isC && isSliceType(pt))
+                else if (isC && isVaListType(pt))
                 {
-                    b.putStr("byval(@__d_slice)");
+                    b.putStr("byval(va_list)");
+                }
+                else if (isVaListType(pt))
+                {
+                    b.putStr("ptr");
+                }
+                else if (isC && isAggValueType(pt))
+                {
+                    b.putStr("byval(");
+                    b.putStr(ensureCAggPirType(pt));
+                    b.putChar(')');
                 }
                 else if (isAggValueType(pt))
                 {
@@ -838,9 +1003,10 @@ struct PirCodegen
     {
         if (mod.isDefined(mangled))
             return;
+        auto tf = fd.type ? fd.type.isTypeFunction() : null;
         PirBuf b;
-        b.putStr(".proc extern @");
-        b.putStr(mangled);
+        b.putStr(".proc extern ");
+        b.putPirSym(mangled);
         b.putStr(" (");
         emitFuncSignatureParams(b, fd, false);
         b.putStr(") : ");
@@ -852,6 +1018,8 @@ struct PirCodegen
             b.putStr(", ");
             b.putStr(retExt);
         }
+        if (tf && tf.next && baseTypeOf(tf.next).ty == TY.Tnoreturn)
+            b.putStr(", noreturn");
         mod.addExternFunc(mangled, b.data);
         b.destroy();
     }
@@ -906,8 +1074,7 @@ struct PirCodegen
                 {
                     enqueueFunc(vfd);
                     char* vm = mangleFunc(vfd);
-                    mod.dataBuf.putChar('@');
-                    mod.dataBuf.putStr(vm);
+                    mod.dataBuf.putPirSym(vm);
                     free(vm);
                 }
                 else
@@ -932,8 +1099,7 @@ struct PirCodegen
                 {
                     enqueueFunc(vfd);
                     char* vm = mangleFunc(vfd);
-                    mod.dataBuf.putChar('@');
-                    mod.dataBuf.putStr(vm);
+                    mod.dataBuf.putPirSym(vm);
                     free(vm);
                 }
                 else
@@ -1064,8 +1230,30 @@ struct PirCodegen
         // Write interface vptrs at their sorted offsets (if any)
         if (nIfaces > 0)
         {
-            for (size_t ii = 0; ii < nIfaces; ii++)
+            size_t* order = cast(size_t*)malloc(nIfaces * size_t.sizeof);
+            for (size_t k = 0; k < nIfaces; k++)
+                order[k] = k;
+            // Stable insertion sort by bc.offset
+            for (size_t k = 1; k < nIfaces; k++)
             {
+                size_t curIdx = order[k];
+                BaseClass* curBc = (*cd.vtblInterfaces)[curIdx];
+                uint curOff = curBc ? curBc.offset : 0;
+                size_t j = k;
+                while (j > 0)
+                {
+                    BaseClass* prevBc = (*cd.vtblInterfaces)[order[j - 1]];
+                    uint prevOff = prevBc ? prevBc.offset : 0;
+                    if (prevOff <= curOff)
+                        break;
+                    order[j] = order[j - 1];
+                    j -= 1;
+                }
+                order[j] = curIdx;
+            }
+            for (size_t oi = 0; oi < nIfaces; oi++)
+            {
+                size_t ii = order[oi];
                 BaseClass* bc = (*cd.vtblInterfaces)[ii];
                 if (!bc || bc.offset < cast(uint)cursor || bc.offset + 8 > cast(uint)sz)
                     continue;
@@ -1082,6 +1270,7 @@ struct PirCodegen
                 mod.dataBuf.putNl();
                 cursor = cast(long)bc.offset + 8;
             }
+            free(order);
         }
         if (sz > cursor)
         {
@@ -1156,10 +1345,10 @@ struct PirCodegen
         mod.funcBuf.putNl();
         bool isVoid = (strcmp(retTy, "void") == 0);
         if (isVoid)
-            mod.funcBuf.putStr("    call @");
+            mod.funcBuf.putStr("    call ");
         else
-            mod.funcBuf.putStr("    %r = call @");
-        mod.funcBuf.putStr(tm);
+            mod.funcBuf.putStr("    %r = call ");
+        mod.funcBuf.putPirSym(tm);
         mod.funcBuf.putChar('(');
         bool first = true;
         if (retPtr)
@@ -1200,8 +1389,8 @@ struct PirCodegen
         if (al < 1) al = 1;
 
         bool needsRuntimeInit = false;
-        mod.dataBuf.putStr(".data @");
-        mod.dataBuf.putStr(m);
+        mod.dataBuf.putStr(".data ");
+        mod.dataBuf.putPirSym(m);
         mod.dataBuf.putStr(", ");
         if (isAggValueType(vd.type))
         {
@@ -1448,7 +1637,7 @@ struct PirCodegen
         if (sz <= 0)
             return;
         if (al < 1) al = 1;
-        f.bodyBuf.putStr("    memcpy ");
+        f.bodyBuf.putStr("    memmove ");
         f.bodyBuf.putReg(dstReg);
         f.bodyBuf.putStr(", ");
         f.bodyBuf.putReg(srcReg);
@@ -1536,8 +1725,20 @@ struct PirCodegen
 
     void emitStoreToAddr(int dstAddr, PirVal val, Type dstType)
     {
-        if (isVoidType(dstType))
+        if (f.terminated || isVoidType(dstType))
             return;
+        if (isVaListType(dstType))
+        {
+            if (val.isAddr && val.reg > 0 && val.reg != dstAddr)
+            {
+                f.bodyBuf.putStr("    va_copy ");
+                f.bodyBuf.putReg(dstAddr);
+                f.bodyBuf.putStr(", ");
+                f.bodyBuf.putReg(val.reg);
+                f.bodyBuf.putNl();
+            }
+            return;
+        }
         if (isAggValueType(dstType))
         {
             long sz = typeSize(dstType);
@@ -1659,6 +1860,14 @@ struct PirCodegen
             emitZeroMem(slot, 16, 8);
             return slot;
         }
+        if (isVaListType(dstType))
+        {
+            if (val.isAddr)
+                return val.reg;
+            int r = f.freshReg();
+            f.entryBuf.putStr("    "); f.entryBuf.putReg(r); f.entryBuf.putStr(" = alloca va_list, align 8\n");
+            return r;
+        }
         if (isAggValueType(dstType))
         {
             if (val.isAddr)
@@ -1722,7 +1931,7 @@ struct PirCodegen
                 int r = f.freshReg();
                 f.bodyBuf.putStr("    ");
                 f.bodyBuf.putReg(r);
-                f.bodyBuf.putStr(" = fcmp_one.");
+                f.bodyBuf.putStr(" = fcmp_une.");
                 f.bodyBuf.putStr(pirScalarType(srcType));
                 f.bodyBuf.putChar(' ');
                 f.bodyBuf.putReg(val.reg);
@@ -1867,6 +2076,12 @@ struct PirCodegen
     int emitCallOrInvoke(const(char)* calleeSym, int sigId, int fnPtrReg,
                          int* argRegs, size_t nArgs, const(char)* retPirTy)
     {
+        return emitCallOrInvokeEx(calleeSym, sigId, fnPtrReg, argRegs, null, nArgs, retPirTy);
+    }
+
+    int emitCallOrInvokeEx(const(char)* calleeSym, int sigId, int fnPtrReg,
+                           int* argRegs, const(char)** argAnns, size_t nArgs, const(char)* retPirTy)
+    {
         bool isVoid = (strcmp(retPirTy, "void") == 0);
         bool useInvoke = (f.unwindDepth > 0);
         int resReg = -1;
@@ -1877,8 +2092,8 @@ struct PirCodegen
             int ehLbl = f.unwindLbls[f.unwindDepth - 1];
             if (calleeSym !is null)
             {
-                f.bodyBuf.putStr("    invoke @");
-                f.bodyBuf.putStr(calleeSym);
+                f.bodyBuf.putStr("    invoke ");
+                f.bodyBuf.putPirSym(calleeSym);
                 f.bodyBuf.putChar('(');
             }
             else
@@ -1893,6 +2108,8 @@ struct PirCodegen
             {
                 if (i > 0) f.bodyBuf.putStr(", ");
                 f.bodyBuf.putReg(argRegs[i]);
+                if (argAnns !is null && argAnns[i] !is null)
+                    f.bodyBuf.putStr(argAnns[i]);
             }
             f.bodyBuf.putStr("), then ");
             f.bodyBuf.putLbl(okLbl);
@@ -1928,8 +2145,8 @@ struct PirCodegen
         }
         if (calleeSym !is null)
         {
-            f.bodyBuf.putStr("call @");
-            f.bodyBuf.putStr(calleeSym);
+            f.bodyBuf.putStr("call ");
+            f.bodyBuf.putPirSym(calleeSym);
             f.bodyBuf.putChar('(');
         }
         else
@@ -1944,6 +2161,8 @@ struct PirCodegen
         {
             if (i > 0) f.bodyBuf.putStr(", ");
             f.bodyBuf.putReg(argRegs[i]);
+            if (argAnns !is null && argAnns[i] !is null)
+                f.bodyBuf.putStr(argAnns[i]);
         }
         f.bodyBuf.putStr(")\n");
         return resReg;
@@ -1964,8 +2183,8 @@ struct PirCodegen
             int r = f.freshReg();
             f.bodyBuf.putStr("    ");
             f.bodyBuf.putReg(r);
-            f.bodyBuf.putStr(" = addr @");
-            f.bodyBuf.putStr(m);
+            f.bodyBuf.putStr(" = addr ");
+            f.bodyBuf.putPirSym(m);
             f.bodyBuf.putNl();
             free(m);
             return r;
@@ -2419,8 +2638,8 @@ struct PirCodegen
                 int r = f.freshReg();
                 f.bodyBuf.putStr("    ");
                 f.bodyBuf.putReg(r);
-                f.bodyBuf.putStr(" = addr @");
-                f.bodyBuf.putStr(m);
+                f.bodyBuf.putStr(" = addr ");
+                f.bodyBuf.putPirSym(m);
                 f.bodyBuf.putNl();
                 free(m);
                 return r;
@@ -2551,11 +2770,13 @@ struct PirCodegen
         if (auto ce = e.isCommaExp())
         {
             emitExpr(ce.e1);
+            if (f.terminated) return 0;
             return emitLValue(ce.e2);
         }
         if (auto cond = e.isCondExp())
         {
             PirVal cv = emitExpr(cond.econd);
+            if (f.terminated) return 0;
             int cb = emitCoerce(cv, Type.tbool);
             int resSlot = emitAllocaScalar(Type.tvoidptr);
             int lT = f.freshLbl();
@@ -2569,14 +2790,30 @@ struct PirCodegen
             f.bodyBuf.putLbl(lF);
             f.bodyBuf.putNl();
             f.bodyBuf.putLbl(lT); f.bodyBuf.putStr(":\n");
+            f.terminated = false;
             int a1 = emitLValue(cond.e1);
-            f.bodyBuf.putStr("    store.ptr "); f.bodyBuf.putReg(a1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(resSlot); f.bodyBuf.putStr(", align 8\n");
-            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
+            bool tTerm = f.terminated;
+            if (!tTerm)
+            {
+                f.bodyBuf.putStr("    store.ptr "); f.bodyBuf.putReg(a1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(resSlot); f.bodyBuf.putStr(", align 8\n");
+                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
+            }
             f.bodyBuf.putLbl(lF); f.bodyBuf.putStr(":\n");
+            f.terminated = false;
             int a2 = emitLValue(cond.e2);
-            f.bodyBuf.putStr("    store.ptr "); f.bodyBuf.putReg(a2); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(resSlot); f.bodyBuf.putStr(", align 8\n");
-            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
+            bool fTerm = f.terminated;
+            if (!fTerm)
+            {
+                f.bodyBuf.putStr("    store.ptr "); f.bodyBuf.putReg(a2); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(resSlot); f.bodyBuf.putStr(", align 8\n");
+                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
+            }
+            if (tTerm && fTerm)
+            {
+                f.terminated = true;
+                return 0;
+            }
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
+            f.terminated = false;
             int r = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(resSlot); f.bodyBuf.putStr(", align 8\n");
             return r;
@@ -2883,7 +3120,7 @@ struct PirCodegen
                 char* fm = mangleFunc(fe.fd);
                 int fnReg = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(fnReg);
-                f.bodyBuf.putStr(" = addr @"); f.bodyBuf.putStr(fm); f.bodyBuf.putNl();
+                f.bodyBuf.putStr(" = addr "); f.bodyBuf.putPirSym(fm); f.bodyBuf.putNl();
                 free(fm);
                 if (isDelegateType(e.type))
                 {
@@ -2942,7 +3179,7 @@ struct PirCodegen
                     char* fm = mangleFunc(dge.func);
                     fnReg = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(fnReg);
-                    f.bodyBuf.putStr(" = addr @"); f.bodyBuf.putStr(fm); f.bodyBuf.putNl();
+                    f.bodyBuf.putStr(" = addr "); f.bodyBuf.putPirSym(fm); f.bodyBuf.putNl();
                     free(fm);
                 }
             }
@@ -2961,7 +3198,7 @@ struct PirCodegen
                 char* fm = mangleFunc(fd);
                 baseAddr = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(baseAddr);
-                f.bodyBuf.putStr(" = addr @"); f.bodyBuf.putStr(fm); f.bodyBuf.putNl();
+                f.bodyBuf.putStr(" = addr "); f.bodyBuf.putPirSym(fm); f.bodyBuf.putNl();
                 free(fm);
             }
             res.reg = emitPtrOffset(baseAddr, cast(long)soe.offset);
@@ -3026,7 +3263,7 @@ struct PirCodegen
                 char* fm = mangleFunc(fd);
                 int r = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
-                f.bodyBuf.putStr(" = addr @"); f.bodyBuf.putStr(fm); f.bodyBuf.putNl();
+                f.bodyBuf.putStr(" = addr "); f.bodyBuf.putPirSym(fm); f.bodyBuf.putNl();
                 free(fm);
                 res.reg = r;
                 return res;
@@ -3279,7 +3516,7 @@ struct PirCodegen
             if (ce.lowering !is null)
                 return emitExpr(ce.lowering);
             PirVal sv = emitExpr(ce.e1);
-            if (isVoidType(ce.to))
+            if (f.terminated || isVoidType(ce.to))
                 return res;
             // Class / Interface dynamic cast
             if (isClassType(ce.to) && ce.e1.type && isClassType(ce.e1.type))
@@ -3354,6 +3591,8 @@ struct PirCodegen
             bool isAnd = (le.op == EXP.andAnd);
             int slot = emitAllocaScalar(Type.tbool);
             PirVal v1 = emitExpr(le.e1);
+            if (f.terminated)
+                return res;
             int b1 = emitCoerce(v1, Type.tbool);
             f.bodyBuf.putStr("    store.i8 "); f.bodyBuf.putReg(b1); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(slot); f.bodyBuf.putStr(", align 1\n");
             int lRhs = f.freshLbl();
@@ -3363,14 +3602,19 @@ struct PirCodegen
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(isAnd ? lEnd : lRhs);
             f.bodyBuf.putNl();
             f.bodyBuf.putLbl(lRhs); f.bodyBuf.putStr(":\n");
+            f.terminated = false;
             PirVal v2 = emitExpr(le.e2);
-            if (!isVoidType(le.e2.type))
+            if (!f.terminated)
             {
-                int b2 = emitCoerce(v2, Type.tbool);
-                f.bodyBuf.putStr("    store.i8 "); f.bodyBuf.putReg(b2); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(slot); f.bodyBuf.putStr(", align 1\n");
+                if (!isVoidType(le.e2.type))
+                {
+                    int b2 = emitCoerce(v2, Type.tbool);
+                    f.bodyBuf.putStr("    store.i8 "); f.bodyBuf.putReg(b2); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(slot); f.bodyBuf.putStr(", align 1\n");
+                }
+                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
             }
-            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
+            f.terminated = false;
             if (isVoidType(e.type))
                 return res;
             int r = f.freshReg();
@@ -3381,6 +3625,8 @@ struct PirCodegen
         if (auto cond = e.isCondExp())
         {
             PirVal cv = emitExpr(cond.econd);
+            if (f.terminated)
+                return res;
             int cb = emitCoerce(cv, Type.tbool);
             bool voidRes = isVoidType(e.type);
             int resSlot = voidRes ? -1
@@ -3397,7 +3643,8 @@ struct PirCodegen
             f.bodyBuf.putLbl(lT); f.bodyBuf.putStr(":\n");
             f.terminated = false;
             PirVal v1 = emitExpr(cond.e1);
-            if (!f.terminated)
+            bool tTerm = f.terminated;
+            if (!tTerm)
             {
                 if (!voidRes) emitStoreToAddr(resSlot, v1, e.type);
                 f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
@@ -3406,12 +3653,18 @@ struct PirCodegen
             f.bodyBuf.putLbl(lF); f.bodyBuf.putStr(":\n");
             f.terminated = false;
             PirVal v2 = emitExpr(cond.e2);
-            if (!f.terminated)
+            bool fTerm = f.terminated;
+            if (!fTerm)
             {
                 if (!voidRes) emitStoreToAddr(resSlot, v2, e.type);
                 f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
             }
 
+            if (tTerm && fTerm)
+            {
+                f.terminated = true;
+                return res;
+            }
             f.bodyBuf.putLbl(lEnd); f.bodyBuf.putStr(":\n");
             f.terminated = false;
             if (voidRes)
@@ -3421,6 +3674,8 @@ struct PirCodegen
         if (auto com = e.isCommaExp())
         {
             emitExpr(com.e1);
+            if (f.terminated)
+                return res;
             return emitExpr(com.e2);
         }
 
@@ -3499,7 +3754,7 @@ struct PirCodegen
                     int nb = f.freshReg();
                     f.bodyBuf.putStr("    "); f.bodyBuf.putReg(nb);
                     f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(dlen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putNl();
-                    f.bodyBuf.putStr("    memcpy "); f.bodyBuf.putReg(dptr); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(sptr);
+                    f.bodyBuf.putStr("    memmove "); f.bodyBuf.putReg(dptr); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(sptr);
                     f.bodyBuf.putStr(", "); f.bodyBuf.putReg(nb); f.bodyBuf.putStr(", align "); f.bodyBuf.putInt(cast(long)al); f.bodyBuf.putNl();
                     f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lDone); f.bodyBuf.putNl();
                     f.bodyBuf.putLbl(lDone); f.bodyBuf.putStr(":\n");
@@ -3550,7 +3805,11 @@ struct PirCodegen
                 }
             }
             int lhsAddr = emitLValue(ae.e1);
+            if (f.terminated)
+                return res;
             PirVal rhsVal = emitExpr(ae.e2);
+            if (f.terminated)
+                return res;
             emitStoreToAddr(lhsAddr, rhsVal, ae.e1.type);
             return emitLoadFromAddr(lhsAddr, e.type);
         }
@@ -3588,7 +3847,7 @@ struct PirCodegen
                 f.bodyBuf.putStr(" = mul.i64 "); f.bodyBuf.putReg(addLen); f.bodyBuf.putStr(", "); f.bodyBuf.putInt(esz); f.bodyBuf.putNl();
                 int al = typeAlign(et);
                 if (al < 1) al = 1;
-                f.bodyBuf.putStr("    memcpy "); f.bodyBuf.putReg(dstOff); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(srcPtr);
+                f.bodyBuf.putStr("    memmove "); f.bodyBuf.putReg(dstOff); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(srcPtr);
                 f.bodyBuf.putStr(", "); f.bodyBuf.putReg(nb); f.bodyBuf.putStr(", align "); f.bodyBuf.putInt(cast(long)al); f.bodyBuf.putNl();
             }
             else
@@ -3619,6 +3878,8 @@ struct PirCodegen
             // Put e1 as slice at slArr+0
             if (isSliceType(ce.e1.type))
                 emitMemcpyConst(slArr, v1.reg, 16, 8);
+            else if (baseTypeOf(ce.e1.type) && baseTypeOf(ce.e1.type).ty == TY.Tnull)
+                emitZeroMem(slArr, 16, 8);
             else if (isStaticArrayType(ce.e1.type))
             {
                 auto tsa = baseTypeOf(ce.e1.type).isTypeSArray();
@@ -3636,6 +3897,8 @@ struct PirCodegen
             int sl2 = emitPtrOffset(slArr, 16);
             if (isSliceType(ce.e2.type))
                 emitMemcpyConst(sl2, v2.reg, 16, 8);
+            else if (baseTypeOf(ce.e2.type) && baseTypeOf(ce.e2.type).ty == TY.Tnull)
+                emitZeroMem(sl2, 16, 8);
             else if (isStaticArrayType(ce.e2.type))
             {
                 auto tsa = baseTypeOf(ce.e2.type).isTypeSArray();
@@ -3725,7 +3988,7 @@ struct PirCodegen
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lOk);
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lFail); f.bodyBuf.putNl();
             f.bodyBuf.putLbl(lFail); f.bodyBuf.putStr(":\n");
-            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 signext) : void, cc \"c\", noreturn");
+            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 zeroext) : void, cc \"c\", noreturn");
             const(char)* fn = ase.loc.filename ? ase.loc.filename : "<unknown>";
             int fid = mod.internCString(fn);
             int fr = f.freshReg();
@@ -3961,20 +4224,61 @@ struct PirCodegen
             Type lt = be.e1.type;
             Type rt = be.e2.type;
 
-            if (isSliceType(lt) && isSliceType(rt))
+            if ((isSliceType(lt) || isStaticArrayType(lt)) && (isSliceType(rt) || isStaticArrayType(rt)))
             {
-                long esz = typeSize(elemTypeOf(lt));
+                Type et = elemTypeOf(lt);
+                long esz = typeSize(et);
                 if (esz < 1) esz = 1;
-                int l1 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l1); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(v1.reg); f.bodyBuf.putStr(", align 8\n");
-                int p1 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p1); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v1.reg, 8)); f.bodyBuf.putStr(", align 8\n");
-                int l2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l2); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(v2.reg); f.bodyBuf.putStr(", align 8\n");
-                int p2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p2); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v2.reg, 8)); f.bodyBuf.putStr(", align 8\n");
-                ensureRt("_d_arraycmp", ".proc extern @_d_arraycmp (%es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\", signext");
-                int[5] cargs;
-                cargs[0] = emitConstInt("i64", esz);
-                cargs[1] = p1; cargs[2] = l1;
-                cargs[3] = p2; cargs[4] = l2;
-                int c = emitCallOrInvoke("_d_arraycmp", 0, -1, cargs.ptr, 5, "i32");
+                int cmpKind = 0;
+                Type ebt = baseTypeOf(et);
+                if (ebt)
+                {
+                    if (ebt.ty == TY.Tint8) cmpKind = 1;
+                    else if (ebt.ty == TY.Tuns16 || ebt.ty == TY.Twchar) cmpKind = 2;
+                    else if (ebt.ty == TY.Tint16) cmpKind = 3;
+                    else if (ebt.ty == TY.Tuns32 || ebt.ty == TY.Tdchar) cmpKind = 4;
+                    else if (ebt.ty == TY.Tint32) cmpKind = 5;
+                    else if (ebt.ty == TY.Tuns64) cmpKind = 6;
+                    else if (ebt.ty == TY.Tint64) cmpKind = 7;
+                    else if (ebt.ty == TY.Tfloat32 || ebt.ty == TY.Timaginary32) cmpKind = 8;
+                    else if (ebt.ty == TY.Tfloat64 || ebt.ty == TY.Tfloat80 ||
+                             ebt.ty == TY.Timaginary64 || ebt.ty == TY.Timaginary80) cmpKind = 9;
+                }
+                int l1 = -1;
+                int p1 = -1;
+                if (isSliceType(lt))
+                {
+                    l1 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l1); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(v1.reg); f.bodyBuf.putStr(", align 8\n");
+                    p1 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p1); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v1.reg, 8)); f.bodyBuf.putStr(", align 8\n");
+                }
+                else
+                {
+                    auto tsa1 = baseTypeOf(lt).isTypeSArray();
+                    long dim1 = tsa1 && tsa1.dim ? cast(long)tsa1.dim.toInteger() : 0;
+                    l1 = emitConstInt("i64", dim1);
+                    p1 = v1.reg;
+                }
+                int l2 = -1;
+                int p2 = -1;
+                if (isSliceType(rt))
+                {
+                    l2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(l2); f.bodyBuf.putStr(" = load.i64 "); f.bodyBuf.putReg(v2.reg); f.bodyBuf.putStr(", align 8\n");
+                    p2 = f.freshReg(); f.bodyBuf.putStr("    "); f.bodyBuf.putReg(p2); f.bodyBuf.putStr(" = load.ptr "); f.bodyBuf.putReg(emitPtrOffset(v2.reg, 8)); f.bodyBuf.putStr(", align 8\n");
+                }
+                else
+                {
+                    auto tsa2 = baseTypeOf(rt).isTypeSArray();
+                    long dim2 = tsa2 && tsa2.dim ? cast(long)tsa2.dim.toInteger() : 0;
+                    l2 = emitConstInt("i64", dim2);
+                    p2 = v2.reg;
+                }
+                ensureRt("_d_arraycmp_typed", ".proc extern @_d_arraycmp_typed (%kind: i32 signext, %es: i64, %a: ptr, %al: i64, %b: ptr, %bl: i64) : i32, cc \"c\", signext");
+                int[6] cargs;
+                cargs[0] = emitConstInt("i32", cast(long)cmpKind);
+                cargs[1] = emitConstInt("i64", esz);
+                cargs[2] = p1; cargs[3] = l1;
+                cargs[4] = p2; cargs[5] = l2;
+                int c = emitCallOrInvoke("_d_arraycmp_typed", 0, -1, cargs.ptr, 6, "i32");
                 const(char)* cc = op == EXP.lessThan ? "cmp_lt_s.i32 " :
                                   op == EXP.lessOrEqual ? "cmp_le_s.i32 " :
                                   op == EXP.greaterThan ? "cmp_gt_s.i32 " : "cmp_ge_s.i32 ";
@@ -4418,7 +4722,7 @@ struct PirCodegen
         res.type = ce.type;
         res.isAddr = false;
 
-        // Special handling for C varargs intrinsics (`va_start` / `va_end`)
+        // Special handling for C varargs intrinsics (`va_start` / `va_end` / `va_copy` / `va_arg`)
         if (ce.f && ce.f.ident)
         {
             const(char)* fn = ce.f.ident.toChars();
@@ -4432,6 +4736,37 @@ struct PirCodegen
             {
                 int ap = emitLValue((*ce.arguments)[0]);
                 f.bodyBuf.putStr("    va_end "); f.bodyBuf.putReg(ap); f.bodyBuf.putNl();
+                return res;
+            }
+            if (strcmp(fn, "va_copy") == 0 && ce.arguments && ce.arguments.length >= 2)
+            {
+                int dst = emitLValue((*ce.arguments)[0]);
+                int src = emitLValue((*ce.arguments)[1]);
+                f.bodyBuf.putStr("    va_copy "); f.bodyBuf.putReg(dst);
+                f.bodyBuf.putStr(", "); f.bodyBuf.putReg(src); f.bodyBuf.putNl();
+                return res;
+            }
+            if (strcmp(fn, "va_arg") == 0 && ce.arguments && ce.arguments.length >= 1)
+            {
+                int ap = emitLValue((*ce.arguments)[0]);
+                if (isAggValueType(ce.type))
+                {
+                    int slot = emitAllocaBytes(typeSize(ce.type), typeAlign(ce.type));
+                    const(char)* cty = ensureCAggPirType(ce.type);
+                    f.bodyBuf.putStr("    va_arg_buf "); f.bodyBuf.putStr(cty);
+                    f.bodyBuf.putStr(", "); f.bodyBuf.putReg(slot);
+                    f.bodyBuf.putStr(", "); f.bodyBuf.putReg(ap); f.bodyBuf.putNl();
+                    res.reg = slot;
+                    res.isAddr = true;
+                    return res;
+                }
+                const(char)* st = pirScalarType(ce.type);
+                int r = f.freshReg();
+                f.bodyBuf.putStr("    "); f.bodyBuf.putReg(r);
+                f.bodyBuf.putStr(" = va_arg."); f.bodyBuf.putStr(st);
+                f.bodyBuf.putChar(' '); f.bodyBuf.putReg(ap); f.bodyBuf.putNl();
+                res.reg = r;
+                res.isAddr = false;
                 return res;
             }
         }
@@ -4448,6 +4783,8 @@ struct PirCodegen
         {
             if (auto dfd = dve.var ? dve.var.isFuncDeclaration() : null)
                 targetFd = dfd;
+            else
+                isIndirect = true;
             recvExp = dve.e1;
             if (targetFd && funcHasHiddenThis(targetFd))
                 isMethod = true;
@@ -4505,17 +4842,37 @@ struct PirCodegen
 
         bool isC = targetFd ? isExternCFunc(targetFd) : (tf !is null && tf.linkage == LINK.c);
         bool retByRef = (tf !is null && tf.isRef);
-        bool retByPtr = (!isC && !retByRef && isAggValueType(ce.type));
+        bool retByPtr = (!retByRef && !isVaListType(ce.type) && isAggValueType(ce.type));
         int retSlot = -1;
         if (retByPtr)
             retSlot = emitAllocaBytes(typeSize(ce.type), typeAlign(ce.type));
 
-        int[64] argRegs;
+        size_t nCallArgs = ce.arguments ? ce.arguments.length : 0;
+        size_t capArgs = nCallArgs + 4;
+        int[64] stackArgRegs;
+        const(char)*[64] stackArgAnns;
+        int* argRegs = stackArgRegs.ptr;
+        const(char)** argAnns = stackArgAnns.ptr;
+        bool heapArgs = false;
+        if (capArgs > 64)
+        {
+            argRegs = cast(int*)malloc(capArgs * int.sizeof);
+            argAnns = cast(const(char)**)calloc(capArgs, (const(char)*).sizeof);
+            heapArgs = true;
+        }
+        else
+        {
+            for (size_t ai = 0; ai < capArgs; ai++)
+                stackArgAnns[ai] = null;
+        }
         size_t nArgRegs = 0;
+        char*[16] allocAnns;
+        size_t nAllocAnns = 0;
 
         if (retByPtr)
         {
             argRegs[nArgRegs] = retSlot;
+            argAnns[nArgRegs] = null;
             nArgRegs += 1;
         }
 
@@ -4570,21 +4927,31 @@ struct PirCodegen
         }
 
         // Evaluate arguments
-        size_t nCallArgs = ce.arguments ? ce.arguments.length : 0;
         size_t nFormals = tf ? tf.parameterList.length : 0;
-        for (size_t i = 0; i < nCallArgs && nArgRegs < 64; i++)
+        bool isVarArgCall = (tf !is null && tf.parameterList.varargs == VarArg.variadic);
+        for (size_t i = 0; i < nCallArgs; i++)
         {
             Expression arg = (*ce.arguments)[i];
             Parameter formal = (tf && i < nFormals) ? tf.parameterList[i] : null;
             if (formal && formal.isReference())
             {
                 argRegs[nArgRegs] = emitLValue(arg);
+                argAnns[nArgRegs] = null;
                 nArgRegs += 1;
                 continue;
             }
             PirVal av = emitExpr(arg);
             Type pt = formal ? formal.type : arg.type;
-            if (isAggValueType(pt))
+            if (isVaListType(pt))
+            {
+                int srcAddr = emitCoerce(av, pt);
+                argRegs[nArgRegs] = srcAddr;
+                if (isC && isVarArgCall && !formal)
+                    argAnns[nArgRegs] = ": byval(va_list)";
+                else
+                    argAnns[nArgRegs] = null;
+            }
+            else if (isAggValueType(pt))
             {
                 int srcAddr = emitCoerce(av, pt);
                 // Copy into a fresh temp so callee mutations to by-value struct don't alias caller
@@ -4593,6 +4960,25 @@ struct PirCodegen
                 int tmp = emitAllocaBytes(sz, al);
                 emitMemcpyConst(tmp, srcAddr, sz, al);
                 argRegs[nArgRegs] = tmp;
+                if (isC && isVarArgCall && !formal)
+                {
+                    const(char)* cty = ensureCAggPirType(pt);
+                    PirBuf ab;
+                    ab.putStr(": byval(");
+                    ab.putStr(cty);
+                    ab.putChar(')');
+                    char* ann = dupBufStr(ab);
+                    argAnns[nArgRegs] = ann;
+                    if (nAllocAnns < 16)
+                    {
+                        allocAnns[nAllocAnns] = ann;
+                        nAllocAnns += 1;
+                    }
+                }
+                else
+                {
+                    argAnns[nArgRegs] = null;
+                }
             }
             else
             {
@@ -4604,6 +4990,7 @@ struct PirCodegen
                         pt = isSignedIntType(pt) ? Type.tint32 : Type.tuns32;
                 }
                 argRegs[nArgRegs] = emitCoerce(av, pt);
+                argAnns[nArgRegs] = null;
             }
             nArgRegs += 1;
         }
@@ -4633,7 +5020,16 @@ struct PirCodegen
             bool firstP = true;
             if (retByPtr)
             {
-                sb.putStr("ptr");
+                if (isC)
+                {
+                    sb.putStr("retbuf(");
+                    sb.putStr(ensureCAggPirType(ce.type));
+                    sb.putChar(')');
+                }
+                else
+                {
+                    sb.putStr("ptr");
+                }
                 firstP = false;
             }
             if (isVirtualCall || isDelegateCall)
@@ -4653,8 +5049,16 @@ struct PirCodegen
                 Type pt = formal ? formal.type : (*ce.arguments)[i].type;
                 if (formal && (formal.isReference() || (formal.storageClass & STC.lazy_)))
                     sb.putStr("ptr");
-                else if (isC && isSliceType(pt))
-                    sb.putStr("byval(@__d_slice)");
+                else if (isC && isVaListType(pt))
+                    sb.putStr("byval(va_list)");
+                else if (isVaListType(pt))
+                    sb.putStr("ptr");
+                else if (isC && isAggValueType(pt))
+                {
+                    sb.putStr("byval(");
+                    sb.putStr(ensureCAggPirType(pt));
+                    sb.putChar(')');
+                }
                 else if (isAggValueType(pt))
                     sb.putStr("ptr");
                 else
@@ -4696,14 +5100,22 @@ struct PirCodegen
             }
             int sigId = mod.internSig(sb.data);
             sb.destroy();
-            rawRet = emitCallOrInvoke(null, sigId, fnPtrReg, argRegs.ptr, nArgRegs, retPirTy);
+            rawRet = emitCallOrInvokeEx(null, sigId, fnPtrReg, argRegs, argAnns, nArgRegs, retPirTy);
         }
         else if (targetFd)
         {
             enqueueFunc(targetFd);
             char* m = mangleFunc(targetFd);
-            rawRet = emitCallOrInvoke(m, 0, -1, argRegs.ptr, nArgRegs, retPirTy);
+            rawRet = emitCallOrInvokeEx(m, 0, -1, argRegs, argAnns, nArgRegs, retPirTy);
             free(m);
+        }
+
+        for (size_t ai = 0; ai < nAllocAnns; ai++)
+            free(allocAnns[ai]);
+        if (heapArgs)
+        {
+            free(argRegs);
+            free(argAnns);
         }
 
         if (retByPtr)
@@ -5011,6 +5423,8 @@ struct PirCodegen
                 f.entryBuf.putStr("    "); f.entryBuf.putReg(r); f.entryBuf.putStr(" = alloca va_list, align 8\n");
                 addr = r;
                 f.bindLocal(vd, r, -1, false);
+                emitDbgDeclareVar(vd, addr, 0, true);
+                return;
             }
             else if (isAggValueType(vd.type))
             {
@@ -5079,6 +5493,94 @@ struct PirCodegen
         }
     }
 
+    bool stmtContainsLabel(Statement s, Identifier targetId)
+    {
+        if (!s || !targetId)
+            return false;
+        if (auto ls = s.isLabelStatement())
+        {
+            if (ls.ident is targetId)
+                return true;
+            return stmtContainsLabel(ls.statement, targetId);
+        }
+        if (auto cs = s.isCompoundStatement())
+        {
+            for (size_t i = 0; i < cs.statements.length; i++)
+                if (stmtContainsLabel(cs.statements[i], targetId))
+                    return true;
+            return false;
+        }
+        if (auto cds = s.isCompoundDeclarationStatement())
+        {
+            for (size_t i = 0; i < cds.statements.length; i++)
+                if (stmtContainsLabel(cds.statements[i], targetId))
+                    return true;
+            return false;
+        }
+        if (auto uls = s.isUnrolledLoopStatement())
+        {
+            for (size_t i = 0; i < uls.statements.length; i++)
+                if (stmtContainsLabel(uls.statements[i], targetId))
+                    return true;
+            return false;
+        }
+        if (auto ss = s.isScopeStatement())
+            return stmtContainsLabel(ss.statement, targetId);
+        if (auto ifs = s.isIfStatement())
+            return stmtContainsLabel(ifs.ifbody, targetId) || stmtContainsLabel(ifs.elsebody, targetId);
+        if (auto ws = s.isWhileStatement())
+            return stmtContainsLabel(ws._body, targetId);
+        if (auto ds = s.isDoStatement())
+            return stmtContainsLabel(ds._body, targetId);
+        if (auto fs = s.isForStatement())
+            return stmtContainsLabel(fs._init, targetId) || stmtContainsLabel(fs._body, targetId);
+        if (auto sw = s.isSwitchStatement())
+            return stmtContainsLabel(sw._body, targetId);
+        if (auto cs2 = s.isCaseStatement())
+            return stmtContainsLabel(cs2.statement, targetId);
+        if (auto ds2 = s.isDefaultStatement())
+            return stmtContainsLabel(ds2.statement, targetId);
+        if (auto tcs = s.isTryCatchStatement())
+        {
+            if (stmtContainsLabel(tcs._body, targetId))
+                return true;
+            if (tcs.catches)
+            {
+                for (size_t i = 0; i < tcs.catches.length; i++)
+                    if ((*tcs.catches)[i] && stmtContainsLabel((*tcs.catches)[i].handler, targetId))
+                        return true;
+            }
+            return false;
+        }
+        if (auto tfs = s.isTryFinallyStatement())
+            return stmtContainsLabel(tfs._body, targetId) || stmtContainsLabel(tfs.finalbody, targetId);
+        if (auto ws2 = s.isWithStatement())
+            return stmtContainsLabel(ws2._body, targetId);
+        if (auto ps = s.isPragmaStatement())
+            return stmtContainsLabel(ps._body, targetId);
+        if (auto ps2 = s.isPeelStatement())
+            return stmtContainsLabel(ps2.s, targetId);
+        if (auto fw = s.isForwardingStatement())
+            return stmtContainsLabel(fw.statement, targetId);
+        if (auto db = s.isDebugStatement())
+            return stmtContainsLabel(db.statement, targetId);
+        return false;
+    }
+
+    void emitScopedFinallyBody(Statement fin)
+    {
+        if (!fin)
+            return;
+        int prevGen = f.labelScopeGen;
+        Statement prevFinBody = f.curFinallyBody;
+        f.nextLabelScopeGen += 1;
+        f.labelScopeGen = f.nextLabelScopeGen;
+        f.curFinallyBody = fin;
+        emitStmt(fin);
+        f.labelScopeGen = prevGen;
+        f.curFinallyBody = prevFinBody;
+    }
+
     void runActiveFinallies(int downTo)
     {
         for (int i = f.finallyDepth - 1; i >= downTo; i--)
@@ -5088,7 +5590,7 @@ struct PirCodegen
             {
                 int savedDepth = f.finallyDepth;
                 f.finallyDepth = i;
-                emitStmt(fin);
+                emitScopedFinallyBody(fin);
                 f.finallyDepth = savedDepth;
                 if (f.terminated)
                     return;
@@ -5212,9 +5714,13 @@ struct PirCodegen
             {
                 int lEnd = f.freshLbl();
                 int lStep = f.freshLbl();
-                f.breakLbls[f.loopDepth] = lEnd;
-                f.contLbls[f.loopDepth] = lStep;
-                f.loopNames[f.loopDepth] = myLbl;
+                if (f.loopDepth < 64)
+                {
+                    f.breakLbls[f.loopDepth] = lEnd;
+                    f.contLbls[f.loopDepth] = lStep;
+                    f.loopFinallyDepth[f.loopDepth] = f.finallyDepth;
+                    f.loopNames[f.loopDepth] = myLbl;
+                }
                 f.loopDepth += 1;
                 for (size_t i = 0; i < uls.statements.length; i++)
                 {
@@ -5294,6 +5800,12 @@ struct PirCodegen
         if (auto ls = s.isLabelStatement())
         {
             int lid = f.getOrCreateLabel(ls.ident);
+            LabelBinding* lb = f.findLabelInScope(ls.ident, f.labelScopeGen);
+            if (lb !is null)
+            {
+                lb.finallyDepth = f.finallyDepth;
+                lb.defined = true;
+            }
             if (!f.terminated)
             {
                 f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lid); f.bodyBuf.putNl();
@@ -5489,9 +6001,13 @@ struct PirCodegen
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lBody);
             f.bodyBuf.putStr(", "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
 
-            f.breakLbls[f.loopDepth] = lEnd;
-            f.contLbls[f.loopDepth] = lCond;
-            f.loopNames[f.loopDepth] = myLbl;
+            if (f.loopDepth < 64)
+            {
+                f.breakLbls[f.loopDepth] = lEnd;
+                f.contLbls[f.loopDepth] = lCond;
+                f.loopFinallyDepth[f.loopDepth] = f.finallyDepth;
+                f.loopNames[f.loopDepth] = myLbl;
+            }
             f.loopDepth += 1;
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
@@ -5518,9 +6034,13 @@ struct PirCodegen
             int lEnd = f.freshLbl();
             f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lBody); f.bodyBuf.putNl();
 
-            f.breakLbls[f.loopDepth] = lEnd;
-            f.contLbls[f.loopDepth] = lCond;
-            f.loopNames[f.loopDepth] = myLbl;
+            if (f.loopDepth < 64)
+            {
+                f.breakLbls[f.loopDepth] = lEnd;
+                f.contLbls[f.loopDepth] = lCond;
+                f.loopFinallyDepth[f.loopDepth] = f.finallyDepth;
+                f.loopNames[f.loopDepth] = myLbl;
+            }
             f.loopDepth += 1;
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
@@ -5574,9 +6094,13 @@ struct PirCodegen
                 f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lBody); f.bodyBuf.putNl();
             }
 
-            f.breakLbls[f.loopDepth] = lEnd;
-            f.contLbls[f.loopDepth] = lInc;
-            f.loopNames[f.loopDepth] = myLbl;
+            if (f.loopDepth < 64)
+            {
+                f.breakLbls[f.loopDepth] = lEnd;
+                f.contLbls[f.loopDepth] = lInc;
+                f.loopFinallyDepth[f.loopDepth] = f.finallyDepth;
+                f.loopNames[f.loopDepth] = myLbl;
+            }
             f.loopDepth += 1;
 
             f.bodyBuf.putLbl(lBody); f.bodyBuf.putStr(":\n");
@@ -5606,35 +6130,6 @@ struct PirCodegen
             emitSwitchStmt(sw);
             return;
         }
-        if (auto cs = s.isCaseStatement())
-        {
-            int lbl = findSwitchCaseLbl(cs);
-            if (lbl > 0)
-            {
-                if (!f.terminated)
-                {
-                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lbl); f.bodyBuf.putNl();
-                }
-                f.bodyBuf.putLbl(lbl); f.bodyBuf.putStr(":\n");
-                f.terminated = false;
-            }
-            emitStmt(cs.statement);
-            return;
-        }
-        if (auto ds = s.isDefaultStatement())
-        {
-            if (f.curSwitchDefLbl > 0)
-            {
-                if (!f.terminated)
-                {
-                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(f.curSwitchDefLbl); f.bodyBuf.putNl();
-                }
-                f.bodyBuf.putLbl(f.curSwitchDefLbl); f.bodyBuf.putStr(":\n");
-                f.terminated = false;
-            }
-            emitStmt(ds.statement);
-            return;
-        }
         if (auto gcs = s.isGotoCaseStatement())
         {
             if (gcs.cs)
@@ -5642,8 +6137,13 @@ struct PirCodegen
                 int lbl = findSwitchCaseLbl(gcs.cs);
                 if (lbl > 0)
                 {
-                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lbl); f.bodyBuf.putNl();
-                    f.terminated = true;
+                    if (f.finallyDepth > f.curSwitchFinallyDepth)
+                        runActiveFinallies(f.curSwitchFinallyDepth);
+                    if (!f.terminated)
+                    {
+                        f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lbl); f.bodyBuf.putNl();
+                        f.terminated = true;
+                    }
                 }
             }
             return;
@@ -5652,90 +6152,121 @@ struct PirCodegen
         {
             if (f.curSwitchDefLbl > 0)
             {
-                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(f.curSwitchDefLbl); f.bodyBuf.putNl();
-                f.terminated = true;
+                if (f.finallyDepth > f.curSwitchFinallyDepth)
+                    runActiveFinallies(f.curSwitchFinallyDepth);
+                if (!f.terminated)
+                {
+                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(f.curSwitchDefLbl); f.bodyBuf.putNl();
+                    f.terminated = true;
+                }
             }
             return;
         }
         if (auto bs = s.isBreakStatement())
         {
-            int target = -1;
+            int targetIdx = -1;
+            int maxLoop = f.loopDepth < 64 ? f.loopDepth : 64;
             if (bs.ident)
             {
-                for (int i = f.loopDepth - 1; i >= 0; i--)
+                for (int i = maxLoop - 1; i >= 0; i--)
                 {
                     if (f.loopNames[i] is bs.ident)
                     {
-                        target = f.breakLbls[i];
+                        targetIdx = i;
                         break;
                     }
                 }
             }
-            if (target < 0 && f.loopDepth > 0)
-                target = f.breakLbls[f.loopDepth - 1];
-            if (target > 0)
+            if (targetIdx < 0 && maxLoop > 0)
+                targetIdx = maxLoop - 1;
+            if (targetIdx >= 0 && f.breakLbls[targetIdx] > 0)
             {
-                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(target); f.bodyBuf.putNl();
-                f.terminated = true;
+                int target = f.breakLbls[targetIdx];
+                int finTarget = f.loopFinallyDepth[targetIdx];
+                if (f.finallyDepth > finTarget)
+                    runActiveFinallies(finTarget);
+                if (!f.terminated)
+                {
+                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(target); f.bodyBuf.putNl();
+                    f.terminated = true;
+                }
             }
             return;
         }
         if (auto cs = s.isContinueStatement())
         {
-            int target = -1;
+            int targetIdx = -1;
+            int maxLoop = f.loopDepth < 64 ? f.loopDepth : 64;
             if (cs.ident)
             {
-                for (int i = f.loopDepth - 1; i >= 0; i--)
+                for (int i = maxLoop - 1; i >= 0; i--)
                 {
                     if (f.loopNames[i] is cs.ident && f.contLbls[i] > 0)
                     {
-                        target = f.contLbls[i];
+                        targetIdx = i;
                         break;
                     }
                 }
             }
-            if (target < 0)
+            if (targetIdx < 0)
             {
-                for (int i = f.loopDepth - 1; i >= 0; i--)
+                for (int i = maxLoop - 1; i >= 0; i--)
                 {
                     if (f.contLbls[i] > 0)
                     {
-                        target = f.contLbls[i];
+                        targetIdx = i;
                         break;
                     }
                 }
             }
-            if (target > 0)
+            if (targetIdx >= 0 && f.contLbls[targetIdx] > 0)
             {
-                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(target); f.bodyBuf.putNl();
-                f.terminated = true;
-            }
-            return;
-        }
-        if (auto ls = s.isLabelStatement())
-        {
-            int lid = f.getOrCreateLabel(ls.ident);
-            if (!f.terminated)
-            {
-                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lid); f.bodyBuf.putNl();
-            }
-            f.bodyBuf.putLbl(lid); f.bodyBuf.putStr(":\n");
-            f.terminated = false;
-            // Attach label name if immediately followed by a loop/switch
-            if (ls.statement)
-            {
-                int prevDepth = f.loopDepth;
-                emitStmt(ls.statement);
-                if (prevDepth < 64 && f.loopNames[prevDepth] is null)
-                    f.loopNames[prevDepth] = ls.ident;
+                int target = f.contLbls[targetIdx];
+                int finTarget = f.loopFinallyDepth[targetIdx];
+                if (f.finallyDepth > finTarget)
+                    runActiveFinallies(finTarget);
+                if (!f.terminated)
+                {
+                    f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(target); f.bodyBuf.putNl();
+                    f.terminated = true;
+                }
             }
             return;
         }
         if (auto gs = s.isGotoStatement())
         {
-            int lid = f.getOrCreateLabel(gs.ident);
-            f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lid); f.bodyBuf.putNl();
-            f.terminated = true;
+            int targetGen = 0;
+            if (f.labelScopeGen != 0 && f.curFinallyBody !is null && stmtContainsLabel(f.curFinallyBody, gs.ident))
+                targetGen = f.labelScopeGen;
+            int lid = f.getOrCreateLabelInScope(gs.ident, targetGen);
+            if (f.finallyDepth > 0 && targetGen == 0)
+            {
+                LabelBinding* lb = f.findLabelInScope(gs.ident, targetGen);
+                int finTarget = f.finallyDepth;
+                if (lb !is null && lb.defined)
+                {
+                    finTarget = lb.finallyDepth;
+                }
+                else
+                {
+                    finTarget = 0;
+                    for (int fi = f.finallyDepth - 1; fi >= 0; fi--)
+                    {
+                        if (stmtContainsLabel(f.activeFinallyTryBodies[fi], gs.ident))
+                        {
+                            finTarget = fi + 1;
+                            break;
+                        }
+                    }
+                }
+                if (f.finallyDepth > finTarget)
+                    runActiveFinallies(finTarget);
+            }
+            if (!f.terminated)
+            {
+                f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lid); f.bodyBuf.putNl();
+                f.terminated = true;
+            }
             return;
         }
         if (auto ts = s.isThrowStatement())
@@ -5759,21 +6290,9 @@ struct PirCodegen
             emitTryFinallyStmt(tfs);
             return;
         }
-        if (auto ws = s.isWithStatement())
-        {
-            if (ws.exp)
-                emitExpr(ws.exp);
-            emitStmt(ws._body);
-            return;
-        }
-        if (auto ps = s.isPragmaStatement())
-        {
-            emitStmt(ps._body);
-            return;
-        }
         if (auto sds = s.isSwitchErrorStatement())
         {
-            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 signext) : void, cc \"c\", noreturn");
+            ensureRt("_d_assertp", ".proc extern @_d_assertp (%file: ptr, %line: i32 zeroext) : void, cc \"c\", noreturn");
             const(char)* fn = sds.loc.filename ? sds.loc.filename : "<switch>";
             int fid = mod.internCString(fn);
             int fr = f.freshReg();
@@ -6155,12 +6674,13 @@ struct PirCodegen
         else
         {
             // Dynamic / non-constant case expression compare chain fallback
-            int c64 = emitCoerce(cv, Type.tint64);
+            Type swCmpTy = isUnsignedIntType(sw.condition.type) ? Type.tuns64 : Type.tint64;
+            int c64 = emitCoerce(cv, swCmpTy);
             for (size_t i = 0; i < nc; i++)
             {
                 int lNext = f.freshLbl();
                 PirVal kv = emitExpr(cArr[i].exp);
-                int k64 = emitCoerce(kv, Type.tint64);
+                int k64 = emitCoerce(kv, swCmpTy);
                 int eq = f.freshReg();
                 f.bodyBuf.putStr("    "); f.bodyBuf.putReg(eq);
                 f.bodyBuf.putStr(" = cmp_eq.i64 "); f.bodyBuf.putReg(c64); f.bodyBuf.putStr(", "); f.bodyBuf.putReg(k64); f.bodyBuf.putNl();
@@ -6177,15 +6697,21 @@ struct PirCodegen
         int* prevLbls = f.curSwitchCaseLbls;
         size_t prevNum = f.curSwitchNumCases;
         int prevDef = f.curSwitchDefLbl;
+        int prevSwFin = f.curSwitchFinallyDepth;
 
         f.curSwitchCases = cArr;
         f.curSwitchCaseLbls = lArr;
         f.curSwitchNumCases = nc;
         f.curSwitchDefLbl = lDef;
+        f.curSwitchFinallyDepth = f.finallyDepth;
 
-        f.breakLbls[f.loopDepth] = lEnd;
-        f.contLbls[f.loopDepth] = -1;
-        f.loopNames[f.loopDepth] = myLbl;
+        if (f.loopDepth < 64)
+        {
+            f.breakLbls[f.loopDepth] = lEnd;
+            f.contLbls[f.loopDepth] = -1;
+            f.loopFinallyDepth[f.loopDepth] = f.finallyDepth;
+            f.loopNames[f.loopDepth] = myLbl;
+        }
         f.loopDepth += 1;
 
         f.terminated = true; // body starts at first case/default label
@@ -6200,6 +6726,7 @@ struct PirCodegen
         f.curSwitchCaseLbls = prevLbls;
         f.curSwitchNumCases = prevNum;
         f.curSwitchDefLbl = prevDef;
+        f.curSwitchFinallyDepth = prevSwFin;
 
         if (cArr) free(cArr);
         if (lArr) free(lArr);
@@ -6309,10 +6836,15 @@ struct PirCodegen
         int lNormal = f.freshLbl();
         int lEnd = f.freshLbl();
 
-        // Register finally on both unwind stack (for exceptions) and activeFinallies (for returns)
-        f.unwindLbls[f.unwindDepth] = lUnwind;
+        // Register finally on both unwind stack (for exceptions) and activeFinallies (for returns/break/continue/goto)
+        if (f.unwindDepth < 64)
+            f.unwindLbls[f.unwindDepth] = lUnwind;
         f.unwindDepth += 1;
-        f.activeFinallies[f.finallyDepth] = tfs.finalbody;
+        if (f.finallyDepth < 64)
+        {
+            f.activeFinallies[f.finallyDepth] = tfs.finalbody;
+            f.activeFinallyTryBodies[f.finallyDepth] = tfs._body;
+        }
         f.finallyDepth += 1;
 
         emitStmt(tfs._body);
@@ -6329,7 +6861,7 @@ struct PirCodegen
         f.bodyBuf.putLbl(lNormal); f.bodyBuf.putStr(":\n");
         f.terminated = false;
         resetLocTracking();
-        emitStmt(tfs.finalbody);
+        emitScopedFinallyBody(tfs.finalbody);
         if (!f.terminated)
         {
             f.bodyBuf.putStr("    jmp "); f.bodyBuf.putLbl(lEnd); f.bodyBuf.putNl();
@@ -6341,7 +6873,7 @@ struct PirCodegen
         f.bodyBuf.putStr(" ("); f.bodyBuf.putReg(exnReg); f.bodyBuf.putStr(": ptr):\n");
         f.terminated = false;
         resetLocTracking();
-        emitStmt(tfs.finalbody);
+        emitScopedFinallyBody(tfs.finalbody);
         if (!f.terminated)
         {
             if (f.unwindDepth > 0)
@@ -6511,6 +7043,14 @@ struct PirCodegen
                     f.bindLocal(pv, coff >= 0 ? -1 : dst, coff, true);
                     emitDbgDeclareVar(pv, dst, cast(int)(i + 1), coff < 0);
                 }
+                else if (isVaListType(pv.type))
+                {
+                    int src = f.freshReg();
+                    f.bodyBuf.putStr("    "); f.bodyBuf.putReg(src);
+                    f.bodyBuf.putStr(" = copy.ptr %p"); f.bodyBuf.putInt(cast(long)i); f.bodyBuf.putNl();
+                    f.bindLocal(pv, src, -1, false);
+                    emitDbgDeclareVar(pv, src, cast(int)(i + 1), true);
+                }
                 else if (isLazy || isAggValueType(pv.type))
                 {
                     long sz = isLazy ? 16 : typeSize(pv.type);
@@ -6576,10 +7116,10 @@ struct PirCodegen
         bool isExportC = isC && fd.toParent() &&
                          (fd.toParent().isModule() !is null || fd.toParent().isNspace() !is null);
         if (isExportC)
-            mod.funcBuf.putStr(".proc export @");
+            mod.funcBuf.putStr(".proc export ");
         else
-            mod.funcBuf.putStr(".proc @");
-        mod.funcBuf.putStr(mangled);
+            mod.funcBuf.putStr(".proc ");
+        mod.funcBuf.putPirSym(mangled);
         mod.funcBuf.putStr(" (");
         emitFuncSignatureParams(mod.funcBuf, fd, true);
         mod.funcBuf.putStr(") : ");
@@ -6591,6 +7131,8 @@ struct PirCodegen
             mod.funcBuf.putStr(", ");
             mod.funcBuf.putStr(retExt);
         }
+        if (tf && tf.next && baseTypeOf(tf.next).ty == TY.Tnoreturn)
+            mod.funcBuf.putStr(", noreturn");
         if (f.curDbgSpId > 0)
         {
             mod.funcBuf.putStr(", !dbg !sp");
@@ -6620,7 +7162,7 @@ struct PirCodegen
             VarDeclaration vd = pendingInits[i].vd;
             int ga = f.freshReg();
             f.bodyBuf.putStr("    "); f.bodyBuf.putReg(ga);
-            f.bodyBuf.putStr(" = addr @"); f.bodyBuf.putStr(pendingInits[i].mangled); f.bodyBuf.putNl();
+            f.bodyBuf.putStr(" = addr "); f.bodyBuf.putPirSym(pendingInits[i].mangled); f.bodyBuf.putNl();
             if (vd._init && !vd._init.isVoidInitializer())
                 emitInitializerToAddr(ga, vd._init, vd.type);
             else
@@ -6631,7 +7173,7 @@ struct PirCodegen
         for (size_t i = 0; i < modCtorsLen; i++)
         {
             char* cm = mangleFunc(modCtors[i]);
-            f.bodyBuf.putStr("    call @"); f.bodyBuf.putStr(cm); f.bodyBuf.putStr("()\n");
+            f.bodyBuf.putStr("    call "); f.bodyBuf.putPirSym(cm); f.bodyBuf.putStr("()\n");
             free(cm);
         }
 

@@ -33,20 +33,12 @@
 
 #include "lower/lower.h"
 
-static bool s390x_single_fp_agg(const PirModule *mod, const PirTargetSpec *target,
-                                PirType ty, uint64_t expected_size, PirScalarType *out_fp) {
-    if (ty.kind == PIR_TYPE_SCALAR) {
-        if (ty.u.scalar == PIR_SCALAR_F32 && expected_size == 4u) {
-            *out_fp = PIR_SCALAR_F32;
-            return true;
-        }
-        if (ty.u.scalar == PIR_SCALAR_F64 && expected_size == 8u) {
-            *out_fp = PIR_SCALAR_F64;
-            return true;
-        }
-        return false;
+static bool s390x_single_leaf_agg(const PirModule *mod, const PirTargetSpec *target,
+                                  PirType ty, PirType *out_leaf) {
+    if (ty.kind != PIR_TYPE_NAMED_AGG) {
+        *out_leaf = ty;
+        return true;
     }
-    if (ty.kind == PIR_TYPE_VECTOR) return false;
     uint32_t aid = ty.u.agg_id;
     if (aid >= mod->agg_types.len) return false;
     const PirAggDef *agg = &mod->agg_types.data[aid];
@@ -62,38 +54,7 @@ static bool s390x_single_fp_agg(const PirModule *mod, const PirTargetSpec *targe
             single = agg->fields[i];
         }
         if (found != 1u) return false;
-        return s390x_single_fp_agg(mod, target, single, expected_size, out_fp);
-    }
-    return false;
-}
-
-static bool s390x_single_vec_agg(const PirModule *mod, const PirTargetSpec *target,
-                                 PirType ty, uint64_t expected_size, PirType *out_vec) {
-    if (ty.kind == PIR_TYPE_VECTOR) {
-        uint64_t vsz = (uint64_t)(pir_vec_bits(ty.u.vec) / 8u);
-        if (vsz == expected_size && (vsz == 8u || vsz == 16u)) {
-            *out_vec = ty;
-            return true;
-        }
-        return false;
-    }
-    if (ty.kind == PIR_TYPE_SCALAR) return false;
-    uint32_t aid = ty.u.agg_id;
-    if (aid >= mod->agg_types.len) return false;
-    const PirAggDef *agg = &mod->agg_types.data[aid];
-    if (agg->kind == PIR_AGG_STRUCT || agg->kind == PIR_AGG_PACKED_STRUCT ||
-        agg->kind == PIR_AGG_LAYOUT) {
-        uint32_t found = 0u;
-        PirType single = pir_type_scalar(PIR_SCALAR_VOID);
-        for (uint32_t i = 0u; i < agg->field_count; ++i) {
-            PirTypeLayout fl = pir_type_layout(mod, target, agg->fields[i]);
-            if (fl.size == 0u || pir_abi_is_pad_only_agg(mod, agg->fields[i])) continue;
-            found++;
-            if (found > 1u) return false;
-            single = agg->fields[i];
-        }
-        if (found != 1u) return false;
-        return s390x_single_vec_agg(mod, target, single, expected_size, out_vec);
+        return s390x_single_leaf_agg(mod, target, single, out_leaf);
     }
     return false;
 }
@@ -125,27 +86,36 @@ bool pir_abi_s390x_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
-        if (target->caps.max_simd_bits >= 128u && (ly.size == 8u || ly.size == 16u)) {
-            PirType vty;
-            if (s390x_single_vec_agg(mod, target, agg_ty, ly.size, &vty)) {
-                /* SystemZ z13 Vector ABI: single-vector struct (8B/16B) passes in %v24..%v31. */
-                out->kind      = PIR_ABI_DIRECT;
-                out->reg_count = 1u;
-                out->regs[0]   = vty;
-                if (st->vec_used < 8u) {
-                    out->vec_used = 1u;
-                    st->vec_used += 1u;
-                }
-                return true;
+        if (pir_abi_is_forced_memory(mod, agg_ty)) {
+            out->kind = PIR_ABI_INDIRECT;
+            if (st->gp_used < 5u) {
+                out->gp_used = 1u;
+                st->gp_used += 1u;
             }
+            return true;
+        }
+        PirType leaf;
+        bool has_single_leaf = s390x_single_leaf_agg(mod, target, agg_ty, &leaf);
+        if (has_single_leaf && target->caps.max_simd_bits >= 128u &&
+            (ly.size == 8u || ly.size == 16u) && leaf.kind == PIR_TYPE_VECTOR &&
+            (uint64_t)(pir_vec_bits(leaf.u.vec) / 8u) == ly.size) {
+            /* SystemZ z13 Vector ABI: single-vector struct (8B/16B) passes in %v24..%v31. */
+            out->kind      = PIR_ABI_DIRECT;
+            out->reg_count = 1u;
+            out->regs[0]   = leaf;
+            if (st->vec_used < 8u) {
+                out->vec_used = 1u;
+                st->vec_used += 1u;
+            }
+            return true;
         }
         if (ly.size == 1u || ly.size == 2u || ly.size == 4u || ly.size == 8u) {
-            PirScalarType fp_sc = PIR_SCALAR_VOID;
-            if ((ly.size == 4u || ly.size == 8u) &&
-                s390x_single_fp_agg(mod, target, agg_ty, ly.size, &fp_sc)) {
+            if (has_single_leaf && leaf.kind == PIR_TYPE_SCALAR &&
+                ((ly.size == 4u && leaf.u.scalar == PIR_SCALAR_F32) ||
+                 (ly.size == 8u && leaf.u.scalar == PIR_SCALAR_F64))) {
                 out->kind      = PIR_ABI_DIRECT;
                 out->reg_count = 1u;
-                out->regs[0]   = pir_type_scalar(fp_sc);
+                out->regs[0]   = leaf;
                 if (st->fp_used < 4u) {
                     out->fp_used = 1u;
                     st->fp_used += 1u;

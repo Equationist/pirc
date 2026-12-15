@@ -20,6 +20,11 @@ static void classify_aapcs64_agg(const PirModule *mod, const PirTargetSpec *targ
         out->fp_used   = 0u;
         return;
     }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
+        return;
+    }
 
     PirAbiHfaInfo hfa;
     if (pir_abi_walk_hfa(mod, target, agg_ty, 4u, 64u, true, false, &hfa)) {

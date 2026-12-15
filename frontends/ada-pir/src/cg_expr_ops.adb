@@ -344,15 +344,8 @@ package body Cg_Expr_Ops is
             R : constant String := Next_Reg (Ctx.E, "u");
          begin
             if PT = "f32" or else PT = "f64" then
-               declare
-                  Neg : constant String := Next_Reg (Ctx.E, "fn");
-                  Cnd : constant String := Next_Reg (Ctx.E, "fc");
-               begin
-                  Emit_Inst (Ctx.E, Neg & " = fneg." & PT & " " & To_String (V.Reg));
-                  Emit_Inst (Ctx.E, Cnd & " = fcmp_olt." & PT & " " & To_String (V.Reg) & ", 0.0");
-                  Emit_Inst (Ctx.E, R & " = select." & PT & " " & Cnd & ", " & Neg & ", " & To_String (V.Reg));
-                  Res.Reg := To_Unbounded_String (R);
-               end;
+               Emit_Inst (Ctx.E, R & " = fabs." & PT & " " & To_String (V.Reg));
+               Res.Reg := To_Unbounded_String (R);
             else
                declare
                   W_PT_U   : Unbounded_String := To_Unbounded_String (PT);

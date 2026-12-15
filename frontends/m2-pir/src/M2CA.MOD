@@ -3,7 +3,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   FROM M2DA IMPORT
        ObjPtr, StrPtr, ParPtr, ObjClass, StrForm,
-       PtrSize, TypeAlign,
+       PtrSize, TypeAlign, MinDouble,
        notyp, undftyp, booltyp, chartyp, inttyp, bitstyp, dbltyp,
        lwordtyp, realtyp, lrltyp, proctyp, stringtyp, addrtyp,
        bytetyp, wordtyp, mainmod;
@@ -562,7 +562,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
                     limSlot: INTEGER; limConst: LONGINT; isConstLim: BOOLEAN;
                     loopLbl, exitLbl: INTEGER);
     VAR step: LONGINT;
-        curR, limR, threshR, contR, nxtR, castR, dp: LONGINT;
+        curR, limR, inRngR, remR, fitsR, contR, nxtR, castR, dp: LONGINT;
         incLbl: INTEGER;
         al: INTEGER;
         vt: StrPtr;
@@ -573,23 +573,33 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     step := LongVal(e3);
     IF step = 0D THEN step := 1D END;
     EnsureOpenBlock;
-    (* Check in i32 whether another iteration fits before adding step *)
+    (* Check in i32 via unsigned remaining distance so MIN/MAX(LONGINT) never wraps *)
     vc := v;
     curR := LoadI32(vc);
     limR := LoadForLimit(limSlot, limConst, isConstLim);
-    threshR := NewReg();
+    inRngR := NewReg();
+    remR := NewReg();
+    fitsR := NewReg();
     contR := NewReg();
     IF step > 0D THEN
-      EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR);
+      EStr("    "); EReg(inRngR); EStr(" = cmp_le_s.i32 "); EReg(curR);
+      EStr(", "); EReg(limR); ELn;
+      EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(limR);
+      EStr(", "); EReg(curR); ELn;
+      EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
       EStr(", "); ELong(step); ELn;
-      EStr("    "); EReg(contR); EStr(" = cmp_le_s.i32 "); EReg(curR);
-      EStr(", "); EReg(threshR); ELn;
     ELSE
-      EStr("    "); EReg(threshR); EStr(" = sub.i32 "); EReg(limR);
-      EStr(", "); ELong(step); ELn;
-      EStr("    "); EReg(contR); EStr(" = cmp_ge_s.i32 "); EReg(curR);
-      EStr(", "); EReg(threshR); ELn;
+      EStr("    "); EReg(inRngR); EStr(" = cmp_ge_s.i32 "); EReg(curR);
+      EStr(", "); EReg(limR); ELn;
+      EStr("    "); EReg(remR); EStr(" = sub.i32 "); EReg(curR);
+      EStr(", "); EReg(limR); ELn;
+      EStr("    "); EReg(fitsR); EStr(" = cmp_ge_u.i32 "); EReg(remR);
+      EStr(", ");
+      IF step = MinDouble THEN EStr("2147483648") ELSE ELong(-step) END;
+      ELn;
     END;
+    EStr("    "); EReg(contR); EStr(" = and.i8 "); EReg(inRngR);
+    EStr(", "); EReg(fitsR); ELn;
     incLbl := NewLabel();
     EStr("    br "); EReg(contR); EStr(", "); ELbl(incLbl); EStr(", "); ELbl(exitLbl); ELn;
     blockTerm := TRUE;

@@ -13,6 +13,10 @@
  *   NimExcObj:                   { const NimTypeInfo *m_type; NimStr msg; ... }
  */
 
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include <inttypes.h>
 #include <math.h>
 #include <setjmp.h>
@@ -203,6 +207,13 @@ void __nim_bool_to_str(NimStr *out, uint8_t b);
 void __nim_char_to_str(NimStr *out, uint8_t ch);
 void __nim_echo_str(const NimStr *s);
 void __nim_echo_nl(void);
+FILE *__nim_get_stdin(void);
+FILE *__nim_get_stdout(void);
+FILE *__nim_get_stderr(void);
+void __nim_file_write_str(FILE *f, const NimStr *s);
+void __nim_file_write_nl(FILE *f);
+void __nim_file_flush(FILE *f);
+char *__nim_str_mut_data(NimStr *s);
 
 void __nim_str_new(NimStr *out, int64_t len) {
     if (len <= 0) {
@@ -242,12 +253,21 @@ void __nim_str_from_cstr(NimStr *out, const char *s) {
 }
 
 void __nim_str_copy(NimStr *dst, const NimStr *src) {
+    if (dst == src) return;
     if (!src || src->len <= 0 || src->p == NULL) {
         dst->len = 0;
         dst->p   = NULL;
         return;
     }
     __nim_str_from_buf(dst, src->p->data, src->len);
+}
+
+char *__nim_str_mut_data(NimStr *s) {
+    if (!s) return NULL;
+    if (s->len > 0 && s->p != NULL && (s->p->cap & NIM_STR_LITERAL_FLAG) != 0) {
+        str_ensure_mut(s, s->len);
+    }
+    return (s->p != NULL) ? s->p->data : NULL;
 }
 
 void __nim_str_set_len(NimStr *s, int64_t new_len) {
@@ -409,6 +429,36 @@ void __nim_echo_nl(void) {
     fflush(stdout);
 }
 
+FILE *__nim_get_stdin(void) {
+    return stdin;
+}
+
+FILE *__nim_get_stdout(void) {
+    return stdout;
+}
+
+FILE *__nim_get_stderr(void) {
+    return stderr;
+}
+
+void __nim_file_write_str(FILE *f, const NimStr *s) {
+    if (!f) f = stdout;
+    if (s && s->len > 0 && s->p != NULL) {
+        fwrite(s->p->data, 1u, (size_t)s->len, f);
+    }
+}
+
+void __nim_file_write_nl(FILE *f) {
+    if (!f) f = stdout;
+    fputc('\n', f);
+    fflush(f);
+}
+
+void __nim_file_flush(FILE *f) {
+    if (!f) f = stdout;
+    fflush(f);
+}
+
 void __nim_param_str(NimStr *out, int64_t idx) {
     if (idx >= 0 && idx < (int64_t)g_argc && g_argv != NULL) {
         __nim_str_from_cstr(out, g_argv[idx]);
@@ -484,15 +534,17 @@ void __nim_seq_set_len(NimSeq *s, int64_t new_len, int64_t elem_size) {
 }
 
 void __nim_seq_copy(NimSeq *dst, const NimSeq *src, int64_t elem_size) {
+    if (dst == src) return;
     if (!src || src->len <= 0 || src->p == NULL) {
         dst->len = 0;
         dst->p   = NULL;
         return;
     }
     if (elem_size < 1) elem_size = 1;
-    dst->p   = seq_alloc_payload(src->len, elem_size);
+    NimSeqPayload *np = seq_alloc_payload(src->len, elem_size);
+    memcpy(np->data, src->p->data, (size_t)src->len * (size_t)elem_size);
+    dst->p   = np;
     dst->len = src->len;
-    memcpy(dst->p->data, src->p->data, (size_t)src->len * (size_t)elem_size);
 }
 
 void __nim_seq_add(NimSeq *s, const void *elem, int64_t elem_size) {
@@ -615,11 +667,15 @@ uint8_t __nim_set_le(const uint8_t *a, const uint8_t *b, int64_t nbytes) {
 
 typedef struct NimExcFrame {
     struct NimExcFrame *prev;
+    uint64_t            align_pad;
     union {
         jmp_buf  jb;
-        uint64_t pad[656u / sizeof(uint64_t)];
+        uint64_t pad[752u / sizeof(uint64_t)];
     } jb_u;
 } NimExcFrame;
+
+typedef char nim_exc_frame_size_check[(sizeof(NimExcFrame) <= 768u) ? 1 : -1];
+typedef char nim_exc_frame_jb_check[(sizeof(jmp_buf) <= 752u) ? 1 : -1];
 
 static NimExcFrame *g_exc_stack = NULL;
 static NimExcObj   *g_cur_exc   = NULL;

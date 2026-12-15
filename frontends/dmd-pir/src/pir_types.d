@@ -169,9 +169,10 @@ bool isAggValueType(Type t)
 
 bool isVaListType(Type t)
 {
-    if (!t)
+    Type bt = baseTypeOf(t);
+    if (!bt)
         return false;
-    if (auto ts = t.isTypeStruct())
+    if (auto ts = bt.isTypeStruct())
     {
         if (ts.sym && ts.sym.ident)
         {

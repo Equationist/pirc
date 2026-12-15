@@ -42,13 +42,18 @@ static void splice_into(NodeVec *v, Node *n) {
     nodevec_push(v, n);
 }
 
-static Node *env_lookup(const EnvBinding *env, uint32_t nenv, const char *name) {
+static const EnvBinding *env_find(const EnvBinding *env, uint32_t nenv, const char *name) {
     for (uint32_t i = 0; i < nenv; i++) {
         if (env[i].name == name || strcmp(env[i].name, name) == 0) {
-            return env[i].val;
+            return &env[i];
         }
     }
     return NULL;
+}
+
+static Node *env_lookup(const EnvBinding *env, uint32_t nenv, const char *name) {
+    const EnvBinding *b = env_find(env, nenv, name);
+    return b ? b->val : NULL;
 }
 
 static const char *resolve_gensym(PmlSpec *spec, const char *base,
@@ -431,10 +436,10 @@ static bool rule_needs_sema(const RewriteRule *rule) {
 }
 
 static bool eval_cmp_guard(PmlSpec *spec, const TypeGuard *g, MatchEnv *me) {
-    Node *lhs = env_lookup(me->items, me->count, g->var_name);
-    if (!lhs) return false;
+    const EnvBinding *b = env_find(me->items, me->count, g->var_name);
+    if (!b) return false;
     MatchEnv snap = *me;
-    bool hit = pat_match(spec, g->cmp_pat, lhs, &snap);
+    bool hit = pat_match(spec, g->cmp_pat, b->val, &snap);
     if (g->kind == GUARD_EQ) {
         if (hit) { *me = snap; return true; }
         return false;
@@ -611,11 +616,10 @@ static Node *rewrite_structural_node(PmlSpec *spec, Node *n, uint32_t *gs_counte
 }
 
 bool boot_rewrite_structural(PmlSpec *spec, Node **root, FILE *err) {
-    uint32_t gs_counter = 0;
     const uint32_t max_iters = 512;
     for (uint32_t iter = 0; iter < max_iters; iter++) {
         bool changed = false;
-        *root = rewrite_structural_node(spec, *root, &gs_counter, &changed);
+        *root = rewrite_structural_node(spec, *root, &spec->gensym_counter, &changed);
         if (!changed) return true;
     }
     fprintf(err, "pirboot: structural rewrite did not reach fixed point after %u iterations\n", max_iters);
@@ -685,21 +689,21 @@ static void ns_add_top(NsCtx *ctx, const char *name) {
 
 static bool ns_has_top(const NsCtx *ctx, const char *name) {
     for (uint32_t i = 0; i < ctx->n_top; i++) {
-        if (ctx->top_names[i] == name || strcmp(ctx->top_names[i], name) == 0) return true;
+        if (match_exact_name(ctx->spec, ctx->top_names[i], name)) return true;
     }
     return false;
 }
 
 static bool ns_has_local(const NsCtx *ctx, const char *name) {
     for (uint32_t i = 0; i < ctx->n_locals; i++) {
-        if (ctx->locals[i] == name || strcmp(ctx->locals[i], name) == 0) return true;
+        if (match_exact_name(ctx->spec, ctx->locals[i], name)) return true;
     }
     return false;
 }
 
 static const char *ns_lookup_nested(const NsCtx *ctx, const char *name) {
     for (int32_t i = (int32_t)ctx->n_nested - 1; i >= 0; i--) {
-        if (ctx->nested[i].orig == name || strcmp(ctx->nested[i].orig, name) == 0) {
+        if (match_exact_name(ctx->spec, ctx->nested[i].orig, name)) {
             return ctx->nested[i].mangled;
         }
     }
@@ -708,7 +712,7 @@ static const char *ns_lookup_nested(const NsCtx *ctx, const char *name) {
 
 static const char *ns_lookup_alias(const NsCtx *ctx, const char *alias) {
     for (uint32_t i = 0; i < ctx->n_aliases; i++) {
-        if (ctx->aliases[i].alias == alias || strcmp(ctx->aliases[i].alias, alias) == 0) {
+        if (match_exact_name(ctx->spec, ctx->aliases[i].alias, alias)) {
             return ctx->aliases[i].target;
         }
     }
@@ -729,7 +733,7 @@ static void ns_add_from(NsCtx *ctx, const char *sym, const char *target) {
 
 static const char *ns_lookup_from(const NsCtx *ctx, const char *sym) {
     for (int32_t i = (int32_t)ctx->n_froms - 1; i >= 0; i--) {
-        if (ctx->froms[i].sym == sym || strcmp(ctx->froms[i].sym, sym) == 0) {
+        if (match_exact_name(ctx->spec, ctx->froms[i].sym, sym)) {
             return ctx->froms[i].target;
         }
     }
@@ -757,6 +761,20 @@ static void ns_prescan_block_nested(NsCtx *ctx, Node *blk) {
                 ctx->nested[ctx->n_nested].mangled = mangled;
                 ctx->n_nested++;
             }
+            if (st->kind == NODE_TYPE_ENUM && st->nkids > 1 && st->kids[1] &&
+                st->kids[1]->kind == NODE_LIST) {
+                Node *items = st->kids[1];
+                for (uint32_t k = 0; k < items->nkids; k++) {
+                    Node *it = items->kids[k];
+                    if (it && it->kind == NODE_ENUM_ITEM && it->nkids >= 1 &&
+                        it->kids[0] && it->kids[0]->tag && ctx->n_nested < 256) {
+                        const char *eorig = it->kids[0]->tag;
+                        ctx->nested[ctx->n_nested].orig = eorig;
+                        ctx->nested[ctx->n_nested].mangled = ns_mangle(ctx->spec, pbuf, eorig);
+                        ctx->n_nested++;
+                    }
+                }
+            }
         }
     }
 }
@@ -773,7 +791,7 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
         if (n->nkids > 0 && n->kids[0] && n->kids[0]->kind == NODE_STR && n->kids[0]->tag) {
             const char *orig = n->kids[0]->tag;
             if (top_level) {
-                if (strcmp(orig, "main") != 0) {
+                if (!match_exact_name(ctx->spec, orig, "main")) {
                     const char *m = ns_mangle(ctx->spec, ctx->ns_name, orig);
                     n->kids[0] = node_str(a, m);
                     ctx->cur_prefix = m;
@@ -948,7 +966,7 @@ static Node *ns_rewrite_node(NsCtx *ctx, Node *n, bool top_level) {
             const char *base_nm = n->kids[0]->kids[0]->tag;
             if (!ns_has_local(ctx, base_nm) && !ns_lookup_nested(ctx, base_nm)) {
                 const char *target = ns_lookup_alias(ctx, base_nm);
-                if (target && strcmp(target, "SYSTEM") != 0) {
+                if (target) {
                     Node *id = node_new(a, NODE_IDENT, 1);
                     id->line = n->line;
                     id->col = n->col;
@@ -1141,12 +1159,11 @@ static Node *resolve_single_namespace(PmlSpec *spec, Node *ns,
                        im->kids[0] && im->kids[0]->tag && im->kids[1] && im->kids[1]->tag) {
                 const char *target = im->kids[0]->tag;
                 const char *sym = im->kids[1]->tag;
-                if (strcmp(target, "SYSTEM") == 0) continue;
                 ns_add_from(&ctx, sym, target);
                 /* If importing an enum type, also bring its enumerators into unqualified scope */
                 for (uint32_t ei = 0; ei < n_enums; ei++) {
-                    if (strcmp(enums[ei].mod, target) == 0 &&
-                        strcmp(enums[ei].enum_name, sym) == 0) {
+                    if (match_exact_name(spec, enums[ei].mod, target) &&
+                        match_exact_name(spec, enums[ei].enum_name, sym)) {
                         for (uint32_t k = 0; k < enums[ei].n_items; k++) {
                             ns_add_from(&ctx, enums[ei].items[k], target);
                         }
@@ -1165,7 +1182,7 @@ static Node *resolve_single_namespace(PmlSpec *spec, Node *ns,
             d->kind == NODE_CONST_DECL || d->kind == NODE_TYPE_STRUCT ||
             d->kind == NODE_TYPE_UNION || d->kind == NODE_TYPE_ALIAS ||
             d->kind == NODE_TYPE_ENUM) {
-            if (d->kind == NODE_FUNC && strcmp(d->kids[0]->tag, "main") == 0) continue;
+            if (d->kind == NODE_FUNC && match_exact_name(spec, d->kids[0]->tag, "main")) continue;
             ns_add_top(&ctx, d->kids[0]->tag);
             if (d->kind == NODE_TYPE_ENUM && d->nkids > 1 && d->kids[1] &&
                 d->kids[1]->kind == NODE_LIST) {
@@ -1236,7 +1253,7 @@ bool boot_resolve_namespaces(PmlSpec *spec, Node **root, FILE *err) {
                     Node *prev = merged.data[k];
                     if (prev && prev->kind == NODE_NAMESPACE && prev->nkids >= 3 &&
                         prev->kids[0] && prev->kids[0]->tag &&
-                        strcmp(prev->kids[0]->tag, nm) == 0) {
+                        match_exact_name(spec, prev->kids[0]->tag, nm)) {
                         existing = prev;
                         break;
                     }
@@ -1461,11 +1478,10 @@ static Node *rewrite_typed_node(PmlSpec *spec, SemaCtx *sema, Node *n,
 
 bool boot_rewrite_typed(PmlSpec *spec, SemaCtx *sema, Node **root, FILE *err) {
     if (!has_typed_rules(spec)) return true;
-    uint32_t gs_counter = 10000;
     const uint32_t max_iters = 128;
     for (uint32_t iter = 0; iter < max_iters; iter++) {
         bool changed = false;
-        *root = rewrite_typed_node(spec, sema, *root, &gs_counter, &changed);
+        *root = rewrite_typed_node(spec, sema, *root, &spec->gensym_counter, &changed);
         if (!changed) return true;
         /* Run structural rewrites on any newly created sugar nodes */
         if (!boot_rewrite_structural(spec, root, err)) return false;
@@ -1650,16 +1666,20 @@ static Node *with_walk(WithCtx *ctx, Node *n) {
         let_w->kids[1] = tn_ptr;
         let_w->kids[2] = ptr_expr;
 
+        if (ctx->n_withs >= 64) {
+            fprintf(ctx->err, "pirboot:%u:%u: error: With nesting depth exceeded (max 64)\n",
+                    n->line, n->col);
+            ctx->failed = true;
+            return n;
+        }
         sema_push_scope(ctx->sema);
         sema_define(ctx->sema, wname, SYM_VAR, sema_make_ptr(ctx->sema, rec_ty));
-        if (ctx->n_withs < 64) {
-            ctx->withs[ctx->n_withs].ptr_var = wname;
-            ctx->withs[ctx->n_withs].rec_ty = rec_ty;
-            ctx->withs[ctx->n_withs].local_floor = ctx->n_locals;
-            ctx->n_withs++;
-        }
+        ctx->withs[ctx->n_withs].ptr_var = wname;
+        ctx->withs[ctx->n_withs].rec_ty = rec_ty;
+        ctx->withs[ctx->n_withs].local_floor = ctx->n_locals;
+        ctx->n_withs++;
         Node *body = with_walk(ctx, n->kids[1]);
-        if (ctx->n_withs > 0) ctx->n_withs--;
+        ctx->n_withs--;
         sema_pop_scope(ctx->sema);
 
         Node *stmts = node_new(a, NODE_LIST, 2);
@@ -1743,29 +1763,30 @@ typedef struct CapVar {
 
 static bool has_nested_func_rec(const Node *n) {
     if (!n) return false;
-    if (n->kind == NODE_FUNC) return true;
+    if (n->kind == NODE_FUNC || n->kind == NODE_LAMBDA) return true;
     for (uint32_t i = 0; i < n->nkids; i++) {
         if (has_nested_func_rec(n->kids[i])) return true;
     }
     return false;
 }
 
-static bool cap_is_shadowed(const char **shadows, uint32_t n_shadows, const char *name) {
+static bool cap_is_shadowed(PmlSpec *spec, const char **shadows, uint32_t n_shadows, const char *name) {
     for (uint32_t i = 0; i < n_shadows; i++) {
-        if (shadows[i] == name || strcmp(shadows[i], name) == 0) return true;
+        if (match_exact_name(spec, shadows[i], name)) return true;
     }
     return false;
 }
 
-static int32_t cap_find_var(const CapVar *vars, uint32_t n_vars, const char *name) {
+static int32_t cap_find_var(PmlSpec *spec, const CapVar *vars, uint32_t n_vars, const char *name) {
     for (uint32_t i = 0; i < n_vars; i++) {
-        if (vars[i].name == name || strcmp(vars[i].name, name) == 0) return (int32_t)i;
+        if (match_exact_name(spec, vars[i].name, name)) return (int32_t)i;
     }
     return -1;
 }
 
-static void cap_scan_rec(const Node *n, CapVar *vars, uint32_t n_vars,
-                         bool in_nested, const char **shadows, uint32_t n_shadows) {
+static void cap_scan_rec(PmlSpec *spec, const Node *n, CapVar *vars, uint32_t n_vars,
+                         bool in_nested, bool is_root_block,
+                         const char **shadows, uint32_t n_shadows) {
     if (!n) return;
     if (n->kind == NODE_FUNC) {
         uint32_t ns = n_shadows;
@@ -1779,7 +1800,36 @@ static void cap_scan_rec(const Node *n, CapVar *vars, uint32_t n_vars,
             }
         }
         if (n->nkids > 3 && n->kids[3]) {
-            cap_scan_rec(n->kids[3], vars, n_vars, true, shadows, ns);
+            cap_scan_rec(spec, n->kids[3], vars, n_vars, true, false, shadows, ns);
+        }
+        return;
+    }
+    if (n->kind == NODE_LAMBDA) {
+        uint32_t ns = n_shadows;
+        const Node *ps = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (ps && ps->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                const Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 1 && pr->kids[0] && pr->kids[0]->tag) {
+                    if (ns < 512) shadows[ns++] = pr->kids[0]->tag;
+                }
+            }
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            cap_scan_rec(spec, n->kids[2], vars, n_vars, true, false, shadows, ns);
+        }
+        return;
+    }
+    if (n->kind == NODE_TRY) {
+        if (n->nkids > 0 && n->kids[0]) {
+            cap_scan_rec(spec, n->kids[0], vars, n_vars, in_nested, false, shadows, n_shadows);
+        }
+        uint32_t ns = n_shadows;
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->tag && ns < 512) {
+            shadows[ns++] = n->kids[1]->tag;
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            cap_scan_rec(spec, n->kids[2], vars, n_vars, in_nested, false, shadows, ns);
         }
         return;
     }
@@ -1792,35 +1842,35 @@ static void cap_scan_rec(const Node *n, CapVar *vars, uint32_t n_vars,
                 if (!st) continue;
                 if (st->kind == NODE_LET) {
                     if (st->nkids > 2 && st->kids[2]) {
-                        cap_scan_rec(st->kids[2], vars, n_vars, in_nested, shadows, ns);
+                        cap_scan_rec(spec, st->kids[2], vars, n_vars, in_nested, false, shadows, ns);
                     }
-                    if (in_nested && st->nkids > 0 && st->kids[0] && st->kids[0]->tag && ns < 512) {
+                    if ((in_nested || !is_root_block) && st->nkids > 0 && st->kids[0] && st->kids[0]->tag && ns < 512) {
                         shadows[ns++] = st->kids[0]->tag;
                     }
                 } else {
-                    cap_scan_rec(st, vars, n_vars, in_nested, shadows, ns);
+                    cap_scan_rec(spec, st, vars, n_vars, in_nested, false, shadows, ns);
                 }
             }
         }
         if (n->kind == NODE_BLOCK_EXPR && n->nkids > 1 && n->kids[1]) {
-            cap_scan_rec(n->kids[1], vars, n_vars, in_nested, shadows, ns);
+            cap_scan_rec(spec, n->kids[1], vars, n_vars, in_nested, false, shadows, ns);
         }
         return;
     }
     if (n->kind == NODE_FIELD) {
-        if (n->nkids > 0) cap_scan_rec(n->kids[0], vars, n_vars, in_nested, shadows, n_shadows);
+        if (n->nkids > 0) cap_scan_rec(spec, n->kids[0], vars, n_vars, in_nested, false, shadows, n_shadows);
         return;
     }
     if (n->kind == NODE_IDENT && in_nested && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
         const char *nm = n->kids[0]->tag;
-        if (!cap_is_shadowed(shadows, n_shadows, nm)) {
-            int32_t idx = cap_find_var(vars, n_vars, nm);
+        if (!cap_is_shadowed(spec, shadows, n_shadows, nm)) {
+            int32_t idx = cap_find_var(spec, vars, n_vars, nm);
             if (idx >= 0) vars[idx].captured = true;
         }
         return;
     }
     for (uint32_t i = 0; i < n->nkids; i++) {
-        cap_scan_rec(n->kids[i], vars, n_vars, in_nested, shadows, n_shadows);
+        cap_scan_rec(spec, n->kids[i], vars, n_vars, in_nested, false, shadows, n_shadows);
     }
 }
 
@@ -1837,11 +1887,12 @@ static Node *cap_make_access(BootArena *a, const CapVar *cv, const char *disp_na
     return acc;
 }
 
-static Node *cap_rewrite_rec(BootArena *a, Node *n, const CapVar *vars, uint32_t n_vars,
+static Node *cap_rewrite_rec(PmlSpec *spec, Node *n, const CapVar *vars, uint32_t n_vars,
                              const char *disp_name, const char *fr_var,
                              bool in_nested, bool is_root_block,
                              const char **shadows, uint32_t n_shadows) {
     if (!n) return NULL;
+    BootArena *a = &spec->arena;
     if (n->kind == NODE_FUNC) {
         uint32_t ns = n_shadows;
         Node *ps = (n->nkids > 1) ? n->kids[1] : NULL;
@@ -1854,8 +1905,40 @@ static Node *cap_rewrite_rec(BootArena *a, Node *n, const CapVar *vars, uint32_t
             }
         }
         if (n->nkids > 3 && n->kids[3]) {
-            n->kids[3] = cap_rewrite_rec(a, n->kids[3], vars, n_vars, disp_name, fr_var,
+            n->kids[3] = cap_rewrite_rec(spec, n->kids[3], vars, n_vars, disp_name, fr_var,
                                          true, false, shadows, ns);
+        }
+        return n;
+    }
+    if (n->kind == NODE_LAMBDA) {
+        uint32_t ns = n_shadows;
+        Node *ps = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (ps && ps->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < ps->nkids; i++) {
+                Node *pr = ps->kids[i];
+                if (pr && pr->kind == NODE_PARAM && pr->nkids >= 1 && pr->kids[0] && pr->kids[0]->tag) {
+                    if (ns < 512) shadows[ns++] = pr->kids[0]->tag;
+                }
+            }
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = cap_rewrite_rec(spec, n->kids[2], vars, n_vars, disp_name, fr_var,
+                                         true, false, shadows, ns);
+        }
+        return n;
+    }
+    if (n->kind == NODE_TRY) {
+        if (n->nkids > 0 && n->kids[0]) {
+            n->kids[0] = cap_rewrite_rec(spec, n->kids[0], vars, n_vars, disp_name, fr_var,
+                                         in_nested, false, shadows, n_shadows);
+        }
+        uint32_t ns = n_shadows;
+        if (n->nkids > 1 && n->kids[1] && n->kids[1]->tag && ns < 512) {
+            shadows[ns++] = n->kids[1]->tag;
+        }
+        if (n->nkids > 2 && n->kids[2]) {
+            n->kids[2] = cap_rewrite_rec(spec, n->kids[2], vars, n_vars, disp_name, fr_var,
+                                         in_nested, false, shadows, ns);
         }
         return n;
     }
@@ -1869,17 +1952,17 @@ static Node *cap_rewrite_rec(BootArena *a, Node *n, const CapVar *vars, uint32_t
                 if (st->kind == NODE_LET && st->nkids >= 3 && st->kids[0] && st->kids[0]->tag) {
                     const char *lnm = st->kids[0]->tag;
                     if (st->kids[2]) {
-                        st->kids[2] = cap_rewrite_rec(a, st->kids[2], vars, n_vars, disp_name, fr_var,
+                        st->kids[2] = cap_rewrite_rec(spec, st->kids[2], vars, n_vars, disp_name, fr_var,
                                                       in_nested, false, shadows, ns);
                     }
                     if (!in_nested && is_root_block) {
-                        int32_t idx = cap_find_var(vars, n_vars, lnm);
+                        int32_t idx = cap_find_var(spec, vars, n_vars, lnm);
                         if (idx >= 0 && !vars[idx].is_param && vars[idx].captured) {
                             if (st->kids[2] && st->kids[2]->kind != NODE_NONE) {
                                 Node *asgn = node_new(a, NODE_ASSIGN, 2);
                                 asgn->line = st->line;
                                 asgn->col = st->col;
-                                asgn->kids[0] = make_field_of_var(a, fr_var, false, lnm, st->line, st->col);
+                                asgn->kids[0] = make_field_of_var(a, fr_var, false, vars[idx].name, st->line, st->col);
                                 asgn->kids[1] = st->kids[2];
                                 stmts->kids[i] = asgn;
                             } else {
@@ -1887,32 +1970,32 @@ static Node *cap_rewrite_rec(BootArena *a, Node *n, const CapVar *vars, uint32_t
                             }
                             continue;
                         }
-                    } else if (in_nested && ns < 512) {
+                    } else if ((in_nested || !is_root_block) && ns < 512) {
                         shadows[ns++] = lnm;
                     }
                 } else {
-                    stmts->kids[i] = cap_rewrite_rec(a, st, vars, n_vars, disp_name, fr_var,
+                    stmts->kids[i] = cap_rewrite_rec(spec, st, vars, n_vars, disp_name, fr_var,
                                                      in_nested, false, shadows, ns);
                 }
             }
         }
         if (n->kind == NODE_BLOCK_EXPR && n->nkids > 1 && n->kids[1]) {
-            n->kids[1] = cap_rewrite_rec(a, n->kids[1], vars, n_vars, disp_name, fr_var,
+            n->kids[1] = cap_rewrite_rec(spec, n->kids[1], vars, n_vars, disp_name, fr_var,
                                          in_nested, false, shadows, ns);
         }
         return n;
     }
     if (n->kind == NODE_FIELD) {
         if (n->nkids > 0 && n->kids[0]) {
-            n->kids[0] = cap_rewrite_rec(a, n->kids[0], vars, n_vars, disp_name, fr_var,
+            n->kids[0] = cap_rewrite_rec(spec, n->kids[0], vars, n_vars, disp_name, fr_var,
                                          in_nested, false, shadows, n_shadows);
         }
         return n;
     }
     if (n->kind == NODE_IDENT && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
         const char *nm = n->kids[0]->tag;
-        if (!cap_is_shadowed(shadows, n_shadows, nm)) {
-            int32_t idx = cap_find_var(vars, n_vars, nm);
+        if (!cap_is_shadowed(spec, shadows, n_shadows, nm)) {
+            int32_t idx = cap_find_var(spec, vars, n_vars, nm);
             if (idx >= 0 && vars[idx].captured) {
                 return cap_make_access(a, &vars[idx], disp_name, fr_var, in_nested, n->line, n->col);
             }
@@ -1921,7 +2004,7 @@ static Node *cap_rewrite_rec(BootArena *a, Node *n, const CapVar *vars, uint32_t
     }
     for (uint32_t i = 0; i < n->nkids; i++) {
         if (n->kids[i]) {
-            n->kids[i] = cap_rewrite_rec(a, n->kids[i], vars, n_vars, disp_name, fr_var,
+            n->kids[i] = cap_rewrite_rec(spec, n->kids[i], vars, n_vars, disp_name, fr_var,
                                          in_nested, false, shadows, n_shadows);
         }
     }
@@ -1964,7 +2047,7 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
         Node *st = stmts->kids[i];
         if (st && st->kind == NODE_LET && st->nkids >= 2 && st->kids[0] && st->kids[0]->tag &&
             st->kids[1] && st->kids[1]->kind != NODE_TY_INFER && st->kids[1]->kind != NODE_NONE) {
-            if (cap_find_var(vars, n_vars, st->kids[0]->tag) < 0) {
+            if (cap_find_var(ctx->spec, vars, n_vars, st->kids[0]->tag) < 0) {
                 vars[n_vars].name = st->kids[0]->tag;
                 vars[n_vars].ty_node = st->kids[1];
                 vars[n_vars].is_param = false;
@@ -1977,7 +2060,7 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
     if (n_vars == 0) return;
 
     const char *shadows[512];
-    cap_scan_rec(body, vars, n_vars, false, shadows, 0);
+    cap_scan_rec(ctx->spec, body, vars, n_vars, false, true, shadows, 0);
 
     uint32_t n_cap = 0;
     uint32_t n_cap_params = 0;
@@ -1990,7 +2073,8 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
     if (n_cap == 0) return;
 
     BootArena *a = &ctx->spec->arena;
-    const char *fn_name = (fn->kids[0] && fn->kids[0]->tag) ? fn->kids[0]->tag : "fn";
+    const char *fn_name = boot_mangle_name(ctx->spec, fn->kids[0]);
+    if (!fn_name || !fn_name[0]) fn_name = "fn";
     char fbuf[256], dbuf[256];
     snprintf(fbuf, sizeof(fbuf), "__frame_%s", fn_name);
     snprintf(dbuf, sizeof(dbuf), "__disp_%s", fn_name);
@@ -2026,22 +2110,23 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
     ts->kids[3] = node_new(a, NODE_NONE, 0);
     nodevec_push(&ctx->hoisted_types, ts);
 
-    /* 2. Synthesize Global(__disp_<fn>, Ptr(Named(__frame_<fn>)), LitNull, false) */
+    /* 2. Synthesize Global(__disp_<fn>, Ptr(Named(__frame_<fn>)), LitNull, false, Private) */
     Node *fnamed = node_new(a, NODE_TY_NAMED, 1);
     fnamed->kids[0] = node_str(a, frame_name);
     Node *fptr = node_new(a, NODE_TY_PTR, 1);
     fptr->kids[0] = fnamed;
-    Node *gdisp = node_new(a, NODE_GLOBAL, 4);
+    Node *gdisp = node_new(a, NODE_GLOBAL, 5);
     gdisp->line = fn->line;
     gdisp->col = fn->col;
     gdisp->kids[0] = node_str(a, disp_name);
     gdisp->kids[1] = fptr;
     gdisp->kids[2] = node_new(a, NODE_LIT_NULL, 0);
     gdisp->kids[3] = node_bool(a, false);
+    gdisp->kids[4] = node_tag(a, intern_s(&ctx->spec->intern, "Private"));
     nodevec_push(&ctx->hoisted_globals, gdisp);
 
     /* 3. Rewrite references in fn's body and all descendant nested functions */
-    fn->kids[3] = cap_rewrite_rec(a, body, vars, n_vars, disp_name, fr_var,
+    fn->kids[3] = cap_rewrite_rec(ctx->spec, body, vars, n_vars, disp_name, fr_var,
                                   false, true, shadows, 0);
 
     /* 4. Prepend frame setup + Defer display restore + param copies to fn's body */

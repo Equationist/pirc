@@ -26,6 +26,7 @@ type
     breakLbl*: string
     contLbl*: string   # empty for non-loop blocks
     resSlot*: string   # non-empty for block expressions
+    finallyDepth*: int
 
   ProcEntry = object
     sym*: PSym
@@ -165,9 +166,6 @@ proc isSystemLikeModule(m: PSym): bool =
     return true
   return false
 
-proc isImportcSym(s: PSym): bool {.inline.} =
-  s != nil and (sfImportc in s.flags or sfImportc in s.flags)
-
 proc extCSymName(s: PSym): string =
   if s == nil: return "anon"
   if s.loc.snippet.len > 0:
@@ -245,6 +243,7 @@ proc emitRuntimeExterns(cg: PirCodegen) =
 .proc extern @__nim_str_concat (%out: ptr, %a: ptr, %b: ptr) : void, cc "c"
 .proc extern @__nim_str_substr (%out: ptr, %s: ptr, %first: i64, %last: i64) : void, cc "c"
 .proc extern @__nim_str_cstr (%s: ptr) : ptr, cc "c"
+.proc extern @__nim_str_mut_data (%s: ptr) : ptr, cc "c"
 .proc extern @__nim_str_cmp (%a: ptr, %b: ptr) : i32, cc "c", signext
 .proc extern @__nim_str_eq (%a: ptr, %b: ptr) : i8, cc "c", zeroext
 .proc extern @__nim_int_to_str (%out: ptr, %v: i64) : void, cc "c"
@@ -254,6 +253,12 @@ proc emitRuntimeExterns(cg: PirCodegen) =
 .proc extern @__nim_char_to_str (%out: ptr, %ch: i8 zeroext) : void, cc "c"
 .proc extern @__nim_echo_str (%s: ptr) : void, cc "c"
 .proc extern @__nim_echo_nl () : void, cc "c"
+.proc extern @__nim_get_stdin () : ptr, cc "c"
+.proc extern @__nim_get_stdout () : ptr, cc "c"
+.proc extern @__nim_get_stderr () : ptr, cc "c"
+.proc extern @__nim_file_write_str (%f: ptr, %s: ptr) : void, cc "c"
+.proc extern @__nim_file_write_nl (%f: ptr) : void, cc "c"
+.proc extern @__nim_file_flush (%f: ptr) : void, cc "c"
 
 .proc extern @__nim_seq_new (%out: ptr, %len: i64, %esz: i64) : void, cc "c"
 .proc extern @__nim_seq_new_cap (%out: ptr, %cap: i64, %esz: i64) : void, cc "c"
@@ -315,17 +320,21 @@ proc typedCastOp(val, srcTy: string): string =
   return val & ": " & srcTy
 
 proc coerceScalar(cg: PirCodegen; val: string; fromL, toL: PirTypeLayout): string =
-  if fromL.pirTy == toL.pirTy: return val
   if toL.kind == ptkVoid: return val
   if toL.kind == ptkBool:
+    if fromL.kind == ptkBool: return val
     if fromL.kind == ptkPtr:
       let r = cg.w.fresh("%b")
       cg.w.emitInst(r & " = cmp_ne.ptr " & val & ", null")
       return r
-    if fromL.pirTy == "i8": return val
+    if fromL.kind == ptkFloat:
+      let r = cg.w.fresh("%b")
+      cg.w.emitInst(r & " = fcmp_une." & fromL.pirTy & " " & val & ", 0.0")
+      return r
     let r = cg.w.fresh("%b")
     cg.w.emitInst(r & " = cmp_ne." & fromL.pirTy & " " & val & ", 0")
     return r
+  if fromL.pirTy == toL.pirTy: return val
   if fromL.kind == ptkFloat and toL.kind == ptkFloat:
     let r = cg.w.fresh("%fc")
     let srcOp = typedCastOp(val, fromL.pirTy)
@@ -383,6 +392,8 @@ proc toBoolI1(cg: PirCodegen; v: PirVal): string =
   let r = cg.w.fresh("%cond")
   if v.layout.kind == ptkPtr:
     cg.w.emitInst(r & " = cmp_ne.ptr " & v.reg & ", null")
+  elif v.layout.kind == ptkFloat:
+    cg.w.emitInst(r & " = fcmp_une." & v.layout.pirTy & " " & v.reg & ", 0.0")
   else:
     cg.w.emitInst(r & " = cmp_ne." & v.layout.pirTy & " " & v.reg & ", 0")
   return r
@@ -425,9 +436,17 @@ proc emitCopyVal(cg: PirCodegen; dstPtr: string; src: PirVal; dstL: PirTypeLayou
   of ptkSeq:
     let el = cg.tc.getLayout(dstL.elemType)
     cg.w.emitInst("call @__nim_seq_copy(" & dstPtr & ", " & src.reg & ", " & $max(1, el.size) & ")")
+  of ptkClosure:
+    if src.layout.kind == ptkPtr:
+      let ep = cg.w.fresh("%cep")
+      cg.w.emitInst("store.ptr " & src.reg & ", " & dstPtr & ", align 8")
+      cg.w.emitInst(ep & " = ptr_add.i64 " & dstPtr & ", 8")
+      cg.w.emitInst("store.ptr null, " & ep & ", align 8")
+    elif src.reg != dstPtr:
+      cg.w.emitInst("memmove " & dstPtr & ", " & src.reg & ", 16, align 8")
   else:
     if src.reg != dstPtr:
-      cg.w.emitInst("memcpy " & dstPtr & ", " & src.reg & ", " & $max(1, dstL.size) & ", align " & $max(1, dstL.align))
+      cg.w.emitInst("memmove " & dstPtr & ", " & src.reg & ", " & $max(1, dstL.size) & ", align " & $max(1, dstL.align))
 
 proc emitStrLitVal(cg: PirCodegen; s: string; t: PType): PirVal =
   let l = PirTypeLayout(kind: ptkStr, pirTy: "ptr", size: 16, align: 8, isAgg: true)
@@ -483,6 +502,11 @@ proc declareImportcExtern(cg: PirCodegen; sym: PSym): string =
   var isVarargs = false
   if t != nil and t.kind == tyProc:
     if tfVarargs in t.flags: isVarargs = true
+    let retT = t.returnType
+    let rl = cg.tc.getLayout(retT)
+    if rl.isAgg:
+      let retRef = cg.tc.getOrEmitPirType(retT)
+      params.add("%sret: retbuf(" & retRef & ")")
     for i in 1..<t.len:
       let pt = t[i]
       let pl = cg.tc.getLayout(pt)
@@ -490,9 +514,7 @@ proc declareImportcExtern(cg: PirCodegen; sym: PSym): string =
       let ext = if pl.isAgg or pl.kind == ptkVoid: "" else: cabiExtAttr(pl)
       let pDecl = if ext.len > 0: "%p" & $i & ": " & pty & " " & ext else: "%p" & $i & ": " & pty
       params.add(pDecl)
-    let retT = t.returnType
-    let rl = cg.tc.getLayout(retT)
-    let rty = if rl.kind == ptkVoid: "void" elif rl.isAgg: "ptr" else: rl.pirTy
+    let rty = if rl.kind == ptkVoid or rl.isAgg: "void" else: rl.pirTy
     let retExt = if rl.kind == ptkVoid or rl.isAgg: "" else: cabiExtAttr(rl)
     let retExtStr = if retExt.len > 0: ", " & retExt else: ""
     let vaStr = if isVarargs: (if params.len > 0: ", ..." else: "...") else: ""
@@ -526,7 +548,7 @@ proc makeOpenArray(cg: PirCodegen; n: PNode; elemTyp: PType): PirVal =
       v = PirVal(reg: v.reg, typ: innerT, layout: innerL)
   case v.layout.kind
   of ptkOpenArray:
-    cg.w.emitInst("memcpy " & sl & ", " & v.reg & ", 16, align 8")
+    cg.w.emitInst("memmove " & sl & ", " & v.reg & ", 16, align 8")
   of ptkArray:
     cg.w.emitInst("store.ptr " & v.reg & ", " & sl & ", align 8")
     cg.w.emitInst("store.i64 " & $v.layout.arrayLen & ", " & pLen & ", align 8")
@@ -616,7 +638,7 @@ proc emitToStr(cg: PirCodegen; v: PirVal): PirVal =
     cg.w.emitInst("call @__nim_str_from_cstr(" & outSl & ", null)")
   return PirVal(reg: outSl, typ: nil, layout: strL)
 
-proc emitIndexAddr(cg: PirCodegen; baseNode, idxNode: PNode): tuple[addrReg: string, elemTyp: PType, elemL: PirTypeLayout] =
+proc emitIndexAddr(cg: PirCodegen; baseNode, idxNode: PNode; forMut = false): tuple[addrReg: string, elemTyp: PType, elemL: PirTypeLayout] =
   let iv = cg.emitExpr(idxNode)
   let i64 = cg.toI64(iv)
   var baseT = skipNimType(baseNode.typ)
@@ -647,9 +669,13 @@ proc emitIndexAddr(cg: PirCodegen; baseNode, idxNode: PNode): tuple[addrReg: str
     return (basePtr, nil, PirTypeLayout(kind: ptkSInt, pirTy: "i64", size: 8, align: 8, isSigned: true))
 
   if bl.kind == ptkStr:
-    let bv = cg.emitExpr(baseNode)
     dataPtr = cg.w.fresh("%sdp")
-    cg.w.emitInst(dataPtr & " = call @__nim_str_cstr(" & bv.reg & ")")
+    if forMut:
+      let blv = if isDerefPtr: cg.emitExpr(baseNode).reg else: cg.emitLValue(baseNode).addrReg
+      cg.w.emitInst(dataPtr & " = call @__nim_str_mut_data(" & blv & ")")
+    else:
+      let bv = cg.emitExpr(baseNode)
+      cg.w.emitInst(dataPtr & " = call @__nim_str_cstr(" & bv.reg & ")")
     let ep = cg.w.fresh("%sep")
     cg.w.emitInst(ep & " = ptr_add.i64 " & dataPtr & ", " & adjIdx)
     let chL = PirTypeLayout(kind: ptkChar, pirTy: "i8", size: 1, align: 1)
@@ -747,7 +773,7 @@ proc emitLValue(cg: PirCodegen; n: PNode): tuple[addrReg: string, typ: PType, la
     return (basePtr, n.typ, fl)
 
   of nkBracketExpr:
-    let res = cg.emitIndexAddr(n[0], n[1])
+    let res = cg.emitIndexAddr(n[0], n[1], forMut = true)
     let ft = if n.typ != nil: n.typ else: res.elemTyp
     let fl = if n.typ != nil: cg.tc.getLayout(n.typ) else: res.elemL
     return (res.addrReg, ft, fl)
@@ -936,12 +962,8 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
   of mAbsI:
     let va = cg.emitExpr(n[1])
     let a = cg.coerceScalar(va.reg, va.layout, resL)
-    let isNeg = cg.w.fresh("%an")
-    let negV  = cg.w.fresh("%ang")
-    let r     = cg.w.fresh("%abs")
-    cg.w.emitInst(isNeg & " = cmp_lt_s." & resL.pirTy & " " & a & ", 0")
-    cg.w.emitInst(negV & " = sub." & resL.pirTy & " 0, " & a)
-    cg.w.emitInst(r & " = select." & resL.pirTy & " " & isNeg & ", " & negV & ", " & a)
+    let r = cg.w.fresh("%abs")
+    cg.w.emitInst(r & " = abs." & resL.pirTy & " " & a)
     return PirVal(reg: r, typ: n.typ, layout: resL)
 
   of mNot:
@@ -1009,12 +1031,44 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     let va = cg.emitExpr(n[1])
     let vb = cg.emitExpr(n[2])
     if va.layout.kind == ptkClosure or vb.layout.kind == ptkClosure:
-      let fa = cg.w.fresh("%cf1")
-      let fb = cg.w.fresh("%cf2")
+      proc extractClosurePair(cg: PirCodegen; v: PirVal): tuple[fnReg, envReg: string] =
+        if v.layout.kind != ptkClosure:
+          return (v.reg, "null")
+        if v.reg == "null":
+          return ("null", "null")
+        let fnSl = cg.w.allocaBytes(8, 8)
+        let evSl = cg.w.allocaBytes(8, 8)
+        cg.w.emitInst("store.ptr null, " & fnSl & ", align 8")
+        cg.w.emitInst("store.ptr null, " & evSl & ", align 8")
+        let isN = cg.w.fresh("%cn")
+        let lNn = cg.w.fresh("cnn")
+        let lDn = cg.w.fresh("cdn")
+        cg.w.emitInst(isN & " = cmp_eq.ptr " & v.reg & ", null")
+        cg.w.emitTerm("br " & isN & ", " & lDn & ", " & lNn)
+        cg.w.emitLabel(lNn)
+        let fp = cg.w.fresh("%cfp")
+        let ep = cg.w.fresh("%cep")
+        let ev = cg.w.fresh("%cev")
+        cg.w.emitInst(fp & " = load.ptr " & v.reg & ", align 8")
+        cg.w.emitInst(ep & " = ptr_add.i64 " & v.reg & ", 8")
+        cg.w.emitInst(ev & " = load.ptr " & ep & ", align 8")
+        cg.w.emitInst("store.ptr " & fp & ", " & fnSl & ", align 8")
+        cg.w.emitInst("store.ptr " & ev & ", " & evSl & ", align 8")
+        cg.w.emitFallthrough(lDn)
+        cg.w.emitLabel(lDn)
+        let rFn = cg.w.fresh("%rfn")
+        let rEv = cg.w.fresh("%rev")
+        cg.w.emitInst(rFn & " = load.ptr " & fnSl & ", align 8")
+        cg.w.emitInst(rEv & " = load.ptr " & evSl & ", align 8")
+        return (rFn, rEv)
+      let pa = extractClosurePair(cg, va)
+      let pb = extractClosurePair(cg, vb)
+      let cf = cg.w.fresh("%ccf")
+      let ce = cg.w.fresh("%cce")
       let c  = cg.w.fresh("%cc")
-      cg.w.emitInst(fa & " = load.ptr " & va.reg & ", align 8")
-      cg.w.emitInst(fb & " = load.ptr " & vb.reg & ", align 8")
-      cg.w.emitInst(c & " = cmp_eq.ptr " & fa & ", " & fb)
+      cg.w.emitInst(cf & " = cmp_eq.ptr " & pa.fnReg & ", " & pb.fnReg)
+      cg.w.emitInst(ce & " = cmp_eq.ptr " & pa.envReg & ", " & pb.envReg)
+      cg.w.emitInst(c & " = and.i8 " & cf & ", " & ce)
       return PirVal(reg: c, typ: n.typ, layout: boolL)
     if mg == mEqCString:
       let sa = cg.w.allocaBytes(16, 8)
@@ -1313,13 +1367,20 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
       idx = adj
     if setV.layout.kind == ptkSmallSet:
       let pty = setV.layout.pirTy
-      let si = cg.coerceScalar(idx, i64L, setV.layout)
+      let bits = setV.layout.size * 8
+      let inB = cg.w.fresh("%sib")
+      let safeI = cg.w.fresh("%ssi")
+      cg.w.emitInst(inB & " = cmp_lt_u.i64 " & idx & ", " & $bits)
+      cg.w.emitInst(safeI & " = select.i64 " & inB & ", " & idx & ", 0")
+      let si = cg.coerceScalar(safeI, i64L, setV.layout)
       let sh = cg.w.fresh("%ssh")
       let m  = cg.w.fresh("%sm")
+      let c0 = cg.w.fresh("%sc0")
       let c  = cg.w.fresh("%sc")
       cg.w.emitInst(sh & " = shl." & pty & " 1, " & si)
       cg.w.emitInst(m & " = and." & pty & " " & setV.reg & ", " & sh)
-      cg.w.emitInst(c & " = cmp_ne." & pty & " " & m & ", 0")
+      cg.w.emitInst(c0 & " = cmp_ne." & pty & " " & m & ", 0")
+      cg.w.emitInst(c & " = and.i8 " & inB & ", " & c0)
       return PirVal(reg: c, typ: n.typ, layout: boolL)
     else:
       let r = cg.w.fresh("%lsin")
@@ -1337,10 +1398,17 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     if lv.layout.kind == ptkSmallSet:
       let cur = cg.emitLoadVal(lv.addrReg, lv.typ, lv.layout)
       let pty = lv.layout.pirTy
-      let si = cg.coerceScalar(idx, i64L, lv.layout)
+      let bits = lv.layout.size * 8
+      let inB = cg.w.fresh("%sib")
+      let safeI = cg.w.fresh("%ssi")
+      cg.w.emitInst(inB & " = cmp_lt_u.i64 " & idx & ", " & $bits)
+      cg.w.emitInst(safeI & " = select.i64 " & inB & ", " & idx & ", 0")
+      let si = cg.coerceScalar(safeI, i64L, lv.layout)
+      let bit0 = cg.w.fresh("%sb0")
       let bit = cg.w.fresh("%sb")
       let res = cg.w.fresh("%sr")
-      cg.w.emitInst(bit & " = shl." & pty & " 1, " & si)
+      cg.w.emitInst(bit0 & " = shl." & pty & " 1, " & si)
+      cg.w.emitInst(bit & " = select." & pty & " " & inB & ", " & bit0 & ", 0")
       if mg == mIncl:
         cg.w.emitInst(res & " = or." & pty & " " & cur.reg & ", " & bit)
       else:
@@ -1356,12 +1424,10 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
   of mCard:
     let setV = cg.emitExpr(n[1])
     if setV.layout.kind == ptkSmallSet:
-      let sl = cg.w.allocaBytes(8, 8)
-      let v64 = cg.coerceScalar(setV.reg, setV.layout, i64L)
-      cg.w.emitInst("store.i64 " & v64 & ", " & sl & ", align 8")
       let r = cg.w.fresh("%crd")
-      cg.w.emitInst(r & " = call @__nim_set_card(" & sl & ", " & $setV.layout.size & ")")
-      return PirVal(reg: cg.coerceScalar(r, i64L, resL), typ: n.typ, layout: resL)
+      cg.w.emitInst(r & " = popcnt." & setV.layout.pirTy & " " & setV.reg)
+      let rL = PirTypeLayout(kind: ptkUInt, pirTy: setV.layout.pirTy, size: setV.layout.size, align: setV.layout.align)
+      return PirVal(reg: cg.coerceScalar(r, rL, resL), typ: n.typ, layout: resL)
     else:
       let r = cg.w.fresh("%crd")
       cg.w.emitInst(r & " = call @__nim_set_card(" & setV.reg & ", " & $setV.layout.size & ")")
@@ -1424,9 +1490,9 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     let la = cg.emitLValue(n[1])
     let lb = cg.emitLValue(n[2])
     let tmp = cg.w.allocaBytes(max(1, la.layout.size), max(1, la.layout.align))
-    cg.w.emitInst("memcpy " & tmp & ", " & la.addrReg & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
-    cg.w.emitInst("memcpy " & la.addrReg & ", " & lb.addrReg & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
-    cg.w.emitInst("memcpy " & lb.addrReg & ", " & tmp & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
+    cg.w.emitInst("memmove " & tmp & ", " & la.addrReg & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
+    cg.w.emitInst("memmove " & la.addrReg & ", " & lb.addrReg & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
+    cg.w.emitInst("memmove " & lb.addrReg & ", " & tmp & ", " & $max(1, la.layout.size) & ", align " & $max(1, la.layout.align))
     return PirVal(reg: "0", typ: n.typ, layout: resL)
 
   of mMinI, mMaxI:
@@ -1434,14 +1500,16 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     let vb = cg.emitExpr(n[2])
     let a = cg.coerceScalar(va.reg, va.layout, resL)
     let b = cg.coerceScalar(vb.reg, vb.layout, resL)
-    let c = cg.w.fresh("%mc")
     let r = cg.w.fresh("%mm")
-    let op = if resL.kind == ptkFloat:
-               (if mg == mMinI: "fcmp_olt." else: "fcmp_ogt.")
-             elif resL.isSigned:
-               (if mg == mMinI: "cmp_lt_s." else: "cmp_gt_s.")
-             else:
-               (if mg == mMinI: "cmp_lt_u." else: "cmp_gt_u.")
+    if resL.kind != ptkFloat:
+      let op = if resL.isSigned:
+                 (if mg == mMinI: "min_s." else: "max_s.")
+               else:
+                 (if mg == mMinI: "min_u." else: "max_u.")
+      cg.w.emitInst(r & " = " & op & resL.pirTy & " " & a & ", " & b)
+      return PirVal(reg: r, typ: n.typ, layout: resL)
+    let c = cg.w.fresh("%mc")
+    let op = if mg == mMinI: "fcmp_olt." else: "fcmp_ogt."
     cg.w.emitInst(c & " = " & op & resL.pirTy & " " & a & ", " & b)
     cg.w.emitInst(r & " = select." & resL.pirTy & " " & c & ", " & a & ", " & b)
     return PirVal(reg: r, typ: n.typ, layout: resL)
@@ -1466,7 +1534,7 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     let lv = cg.emitLValue(n[1])
     if lv.layout.isAgg:
       let sl = cg.w.allocaBytes(max(1, lv.layout.size), max(1, lv.layout.align))
-      cg.w.emitInst("memcpy " & sl & ", " & lv.addrReg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
+      cg.w.emitInst("memmove " & sl & ", " & lv.addrReg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
       cg.emitZeroSlot(lv.addrReg, lv.layout)
       return PirVal(reg: sl, typ: n.typ, layout: lv.layout)
     return cg.emitLoadVal(lv.addrReg, lv.typ, lv.layout)
@@ -1524,13 +1592,17 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
         cg.w.emitInst(srcBase & " = load.ptr " & baseV.reg & ", align 8")
       else:
         srcBase = baseV.reg
+      var adjLo = lo
+      if baseV.layout.kind == ptkArray and baseV.layout.firstOrd != 0:
+        adjLo = cg.w.fresh("%salo")
+        cg.w.emitInst(adjLo & " = sub.i64 " & lo & ", " & $baseV.layout.firstOrd)
       let bOff = cg.w.fresh("%sbo")
       let srcP = cg.w.fresh("%ssp2")
       let nBytes = cg.w.fresh("%snb")
-      cg.w.emitInst(bOff & " = mul.i64 " & lo & ", " & $esz)
+      cg.w.emitInst(bOff & " = mul.i64 " & adjLo & ", " & $esz)
       cg.w.emitInst(srcP & " = ptr_add.i64 " & srcBase & ", " & bOff)
       cg.w.emitInst(nBytes & " = mul.i64 " & zero & ", " & $esz)
-      cg.w.emitInst("memcpy " & dstP & ", " & srcP & ", " & nBytes & ", align " & $max(1, el.align))
+      cg.w.emitInst("memmove " & dstP & ", " & srcP & ", " & nBytes & ", align " & $max(1, el.align))
       return PirVal(reg: sl, typ: n.typ, layout: resL)
     if resL.kind == ptkOpenArray:
       let el = cg.tc.getLayout(resL.elemType)
@@ -1546,6 +1618,10 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
       elif baseV.layout.kind == ptkOpenArray:
         srcBase = cg.w.fresh("%oasp")
         cg.w.emitInst(srcBase & " = load.ptr " & baseV.reg & ", align 8")
+      var adjLo = lo
+      if baseV.layout.kind == ptkArray and baseV.layout.firstOrd != 0:
+        adjLo = cg.w.fresh("%oalo")
+        cg.w.emitInst(adjLo & " = sub.i64 " & lo & ", " & $baseV.layout.firstOrd)
       let bOff = cg.w.fresh("%oabo")
       let dp = cg.w.fresh("%oadp")
       let diff = cg.w.fresh("%oadf")
@@ -1553,7 +1629,7 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
       let pos = cg.w.fresh("%oaps")
       let clen = cg.w.fresh("%oacl")
       let lp = cg.w.fresh("%oalp")
-      cg.w.emitInst(bOff & " = mul.i64 " & lo & ", " & $esz)
+      cg.w.emitInst(bOff & " = mul.i64 " & adjLo & ", " & $esz)
       cg.w.emitInst(dp & " = ptr_add.i64 " & srcBase & ", " & bOff)
       cg.w.emitInst(diff & " = sub.i64 " & hi & ", " & lo)
       cg.w.emitInst(cnt & " = add.i64 " & diff & ", 1")
@@ -1570,7 +1646,12 @@ proc emitMagicCall(cg: PirCodegen; sym: PSym; n: PNode): PirVal =
     cg.w.emitInst("call @__nim_quit(" & code & ")")
     return PirVal(reg: "0", typ: n.typ, layout: resL)
 
-  of mDestroy, mGCref, mGCunref, mTrace, mEnsureMove:
+  of mDestroy, mGCref, mGCunref, mTrace:
+    return PirVal(reg: "0", typ: n.typ, layout: resL)
+
+  of mEnsureMove:
+    if n.len >= 2:
+      return cg.emitExpr(n[1])
     return PirVal(reg: "0", typ: n.typ, layout: resL)
 
   of mDup:
@@ -1598,18 +1679,21 @@ proc emitRuntimeHookCall(cg: PirCodegen; sym: PSym; n: PNode): tuple[handled: bo
   let strL = PirTypeLayout(kind: ptkStr, pirTy: "ptr", size: 16, align: 8, isAgg: true)
   let i64L = PirTypeLayout(kind: ptkSInt, pirTy: "i64", size: 8, align: 8, isSigned: true)
 
-  if nm == "getCurrentException" or nm == "nimBorrowCurrentException":
+  let isSys = isSystemLikeModule(sym.owner)
+  let isCmdMod = isSys or (sym.owner != nil and sym.owner.name.s in ["cmdline", "os"])
+
+  if isSys and (nm == "getCurrentException" or nm == "nimBorrowCurrentException"):
     let r = cg.w.fresh("%ce")
     cg.w.emitInst(r & " = call @__nim_exc_current()")
     return (true, PirVal(reg: r, typ: n.typ, layout: resL))
   if nm == "abs" and n.len == 2 and resL.kind == ptkFloat and
-     (isSystemLikeModule(sym.owner) or toFilename(cg.graph.config, sym.info) == "system.nim"):
+     (isSys or toFilename(cg.graph.config, sym.info) == "system.nim"):
     let v = cg.emitExpr(n[1])
     let av = cg.coerceScalar(v.reg, v.layout, resL)
     let r = cg.w.fresh("%fabs")
     cg.w.emitInst(r & " = fabs." & resL.pirTy & " " & av)
     return (true, PirVal(reg: r, typ: n.typ, layout: resL))
-  if isSystemLikeModule(sym.owner):
+  if isSys:
     if nm in ["alloc", "allocImpl", "allocShared", "allocSharedImpl"]:
       let sz = cg.toI64(cg.emitExpr(n[1]))
       let r = cg.w.fresh("%al")
@@ -1669,28 +1753,28 @@ proc emitRuntimeHookCall(cg: PirCodegen; sym: PSym; n: PNode): tuple[handled: bo
       let outSl = cg.w.allocaBytes(16, 8)
       cg.w.emitInst("call @__nim_str_substr(" & outSl & ", " & sv.reg & ", " & lo & ", " & hi & ")")
       return (true, PirVal(reg: outSl, typ: n.typ, layout: strL))
-  if nm == "getCurrentExceptionMsg":
+  if isSys and nm == "getCurrentExceptionMsg":
     let sl = cg.w.allocaBytes(16, 8)
     cg.w.emitInst("call @__nim_exc_msg(" & sl & ")")
     return (true, PirVal(reg: sl, typ: n.typ, layout: strL))
-  if nm == "failedAssertImpl" or nm == "raiseAssert":
+  if isSys and (nm == "failedAssertImpl" or nm == "raiseAssert"):
     let sv = if n.len >= 2: cg.emitToStr(cg.emitExpr(n[1])) else: cg.emitStrLitVal("assertion failed", nil)
     cg.w.emitInst("call @__nim_assert_fail(" & sv.reg & ")")
     return (true, PirVal(reg: "0", typ: n.typ, layout: resL))
-  if nm == "quit":
+  if isSys and nm == "quit":
     let code = if n.len >= 2: cg.toI64(cg.emitExpr(n[1])) else: "0"
     cg.w.emitInst("call @__nim_quit(" & code & ")")
     return (true, PirVal(reg: "0", typ: n.typ, layout: resL))
-  if nm == "paramCount":
+  if isCmdMod and nm == "paramCount":
     let r = cg.w.fresh("%pc")
     cg.w.emitInst(r & " = call @__nim_param_count()")
     return (true, PirVal(reg: cg.coerceScalar(r, i64L, resL), typ: n.typ, layout: resL))
-  if nm == "paramStr":
+  if isCmdMod and nm == "paramStr":
     let idx = cg.toI64(cg.emitExpr(n[1]))
     let sl = cg.w.allocaBytes(16, 8)
     cg.w.emitInst("call @__nim_param_str(" & sl & ", " & idx & ")")
     return (true, PirVal(reg: sl, typ: n.typ, layout: strL))
-  if nm == "toOpenArray" and n.len >= 4:
+  if isSys and nm == "toOpenArray" and n.len >= 4:
     let baseV = cg.emitExpr(n[1])
     let lo = cg.toI64(cg.emitExpr(n[2]))
     let hi = cg.toI64(cg.emitExpr(n[3]))
@@ -1710,27 +1794,42 @@ proc emitRuntimeHookCall(cg: PirCodegen; sym: PSym; n: PNode): tuple[handled: bo
       cg.w.emitInst(srcBase & " = load.ptr " & baseV.reg & ", align 8")
     else:
       srcBase = baseV.reg
+    var adjLo = lo
+    if baseV.layout.kind == ptkArray and baseV.layout.firstOrd != 0:
+      adjLo = cg.w.fresh("%toalo")
+      cg.w.emitInst(adjLo & " = sub.i64 " & lo & ", " & $baseV.layout.firstOrd)
     let bo = cg.w.fresh("%toabo")
     let dp = cg.w.fresh("%toadp")
     let df = cg.w.fresh("%toadf")
     let ln = cg.w.fresh("%toaln")
+    let pos = cg.w.fresh("%toaps")
+    let clen = cg.w.fresh("%toacl")
     let lp = cg.w.fresh("%toalp")
-    cg.w.emitInst(bo & " = mul.i64 " & lo & ", " & $esz)
+    cg.w.emitInst(bo & " = mul.i64 " & adjLo & ", " & $esz)
     cg.w.emitInst(dp & " = ptr_add.i64 " & srcBase & ", " & bo)
     cg.w.emitInst(df & " = sub.i64 " & hi & ", " & lo)
     cg.w.emitInst(ln & " = add.i64 " & df & ", 1")
+    cg.w.emitInst(pos & " = cmp_gt_s.i64 " & ln & ", 0")
+    cg.w.emitInst(clen & " = select.i64 " & pos & ", " & ln & ", 0")
     cg.w.emitInst("store.ptr " & dp & ", " & sl & ", align 8")
     cg.w.emitInst(lp & " = ptr_add.i64 " & sl & ", 8")
-    cg.w.emitInst("store.i64 " & ln & ", " & lp & ", align 8")
+    cg.w.emitInst("store.i64 " & clen & ", " & lp & ", align 8")
     return (true, PirVal(reg: sl, typ: n.typ, layout: oaL))
-  if nm == "write" or nm == "writeLine":
-    # stdout.write / writeLine
-    let startIdx = if n.len >= 2 and cg.tc.getLayout(n[1].typ).kind == ptkPtr: 2 else: 1
+  if isSys and (nm == "write" or nm == "writeLine"):
+    var fileReg = "null"
+    var startIdx = 1
+    if n.len >= 2 and cg.tc.getLayout(n[1].typ).kind == ptkPtr:
+      fileReg = cg.emitExpr(n[1]).reg
+      startIdx = 2
     for i in startIdx..<n.len:
       let sv = cg.emitToStr(cg.emitExpr(n[i]))
-      cg.w.emitInst("call @__nim_echo_str(" & sv.reg & ")")
+      cg.w.emitInst("call @__nim_file_write_str(" & fileReg & ", " & sv.reg & ")")
     if nm == "writeLine":
-      cg.w.emitInst("call @__nim_echo_nl()")
+      cg.w.emitInst("call @__nim_file_write_nl(" & fileReg & ")")
+    return (true, PirVal(reg: "0", typ: n.typ, layout: resL))
+  if isSys and nm == "flushFile" and n.len >= 2:
+    let fileReg = cg.emitExpr(n[1]).reg
+    cg.w.emitInst("call @__nim_file_flush(" & fileReg & ")")
     return (true, PirVal(reg: "0", typ: n.typ, layout: resL))
   if nm == "$" and isSystemLikeModule(sym.owner) and n.len == 2:
     let v = cg.emitExpr(n[1])
@@ -1783,7 +1882,7 @@ proc emitRuntimeHookCall(cg: PirCodegen; sym: PSym; n: PNode): tuple[handled: bo
       let lv = cg.emitLValue(n[1])
       let rv = cg.emitExpr(n[2])
       if lv.layout.isAgg:
-        cg.w.emitInst("memcpy " & lv.addrReg & ", " & rv.reg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
+        cg.w.emitInst("memmove " & lv.addrReg & ", " & rv.reg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
       else:
         cg.emitCopyVal(lv.addrReg, rv, lv.layout)
     elif nm == "=dup" and n.len >= 2:
@@ -1841,7 +1940,7 @@ proc emitCall(cg: PirCodegen; n: PNode): PirVal =
 
     var argRegs: seq[string] = @[]
     var sretSlot = ""
-    let useSret = (not isImport) and resL.isAgg
+    let useSret = resL.isAgg
     if useSret:
       sretSlot = cg.w.allocaBytes(max(1, resL.size), max(1, resL.align))
       cg.emitZeroSlot(sretSlot, resL)
@@ -1939,7 +2038,10 @@ proc emitCall(cg: PirCodegen; n: PNode): PirVal =
   if useSret:
     sretSlot = cg.w.allocaBytes(max(1, resL.size), max(1, resL.align))
     cg.emitZeroSlot(sretSlot, resL)
-    sigParams.add("ptr")
+    if fnTyp != nil and fnTyp.kind == tyProc and fnTyp.callConv == ccCdecl:
+      sigParams.add("retbuf(" & cg.tc.getOrEmitPirType(n.typ) & ")")
+    else:
+      sigParams.add("ptr")
     argRegs.add(sretSlot)
 
   let paramCount = if fnTyp != nil and fnTyp.kind == tyProc: fnTyp.len - 1 else: 0
@@ -1960,9 +2062,17 @@ proc emitCall(cg: PirCodegen; n: PNode): PirVal =
     elif pL.isAgg:
       sigParams.add("ptr")
       let v = cg.emitExpr(argN)
-      let tmp = cg.w.allocaBytes(max(1, pL.size), max(1, pL.align))
-      cg.emitCopyVal(tmp, v, pL)
-      argRegs.add(tmp)
+      if pL.kind == ptkClosure and v.layout.kind == ptkPtr:
+        let tmp = cg.w.allocaBytes(16, 8)
+        let ep = cg.w.fresh("%cep")
+        cg.w.emitInst("store.ptr " & v.reg & ", " & tmp & ", align 8")
+        cg.w.emitInst(ep & " = ptr_add.i64 " & tmp & ", 8")
+        cg.w.emitInst("store.ptr null, " & ep & ", align 8")
+        argRegs.add(tmp)
+      else:
+        let tmp = cg.w.allocaBytes(max(1, pL.size), max(1, pL.align))
+        cg.emitCopyVal(tmp, v, pL)
+        argRegs.add(tmp)
     else:
       let ext = cabiExtAttr(pL)
       let pDecl = if ext.len > 0: pL.pirTy & " " & ext else: pL.pirTy
@@ -2079,6 +2189,12 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
 
   of nkSym:
     let s = n.sym
+    if sfImportc in s.flags and isSystemLikeModule(s.owner):
+      let cnm = extCSymName(s)
+      if cnm in ["stdin", "stdout", "stderr"]:
+        let r = cg.w.fresh("%std")
+        cg.w.emitInst(r & " = call @__nim_get_" & cnm & "()")
+        return PirVal(reg: r, typ: n.typ, layout: l)
     if s.kind == skEnumField:
       return PirVal(reg: $s.position, typ: n.typ, layout: l)
     if s.kind == skConst and s.ast != nil and s.ast.kind in nkLiterals + {nkNilLit}:
@@ -2148,9 +2264,15 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
   of nkCall, nkCommand, nkInfix, nkPrefix, nkPostfix, nkCallStrLit, nkHiddenCallConv:
     return cg.emitCall(n)
 
-  of nkDotExpr, nkCheckedFieldExpr, nkBracketExpr:
+  of nkDotExpr, nkCheckedFieldExpr:
     let lv = cg.emitLValue(n)
     return cg.emitLoadVal(lv.addrReg, lv.typ, lv.layout)
+
+  of nkBracketExpr:
+    let res = cg.emitIndexAddr(n[0], n[1], forMut = false)
+    let ft = if n.typ != nil: n.typ else: res.elemTyp
+    let fl = if n.typ != nil: cg.tc.getLayout(n.typ) else: res.elemL
+    return cg.emitLoadVal(res.addrReg, ft, fl)
 
   of nkDerefExpr, nkHiddenDeref:
     let pv = cg.emitExpr(n[0])
@@ -2194,13 +2316,6 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
       return PirVal(reg: r, typ: n.typ, layout: l)
     if not l.isAgg and not v.layout.isAgg:
       return PirVal(reg: cg.coerceScalar(v.reg, v.layout, l), typ: n.typ, layout: l)
-    if l.kind == ptkClosure and v.layout.kind == ptkPtr:
-      let sl = cg.w.allocaBytes(16, 8)
-      let ep = cg.w.fresh("%cep")
-      cg.w.emitInst("store.ptr " & v.reg & ", " & sl & ", align 8")
-      cg.w.emitInst(ep & " = ptr_add.i64 " & sl & ", 8")
-      cg.w.emitInst("store.ptr null, " & ep & ", align 8")
-      return PirVal(reg: sl, typ: n.typ, layout: l)
     return PirVal(reg: v.reg, typ: n.typ, layout: l)
 
   of nkCast:
@@ -2343,11 +2458,18 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
           if l.firstOrd != 0:
             adj = cg.w.fresh("%sra")
             cg.w.emitInst(adj & " = sub.i64 " & curI & ", " & $l.firstOrd)
-          let si = cg.coerceScalar(adj, i64L, l)
+          let bits = l.size * 8
+          let inB = cg.w.fresh("%srib")
+          let safeI = cg.w.fresh("%srsi")
+          cg.w.emitInst(inB & " = cmp_lt_u.i64 " & adj & ", " & $bits)
+          cg.w.emitInst(safeI & " = select.i64 " & inB & ", " & adj & ", 0")
+          let si = cg.coerceScalar(safeI, i64L, l)
+          let bt0 = cg.w.fresh("%srbt0")
           let bt = cg.w.fresh("%srbt")
           let ca = cg.w.fresh("%srca")
           let na = cg.w.fresh("%srna")
-          cg.w.emitInst(bt & " = shl." & pty & " 1, " & si)
+          cg.w.emitInst(bt0 & " = shl." & pty & " 1, " & si)
+          cg.w.emitInst(bt & " = select." & pty & " " & inB & ", " & bt0 & ", 0")
           cg.w.emitInst(ca & " = load." & pty & " " & slAcc & ", align " & $l.align)
           cg.w.emitInst(na & " = or." & pty & " " & ca & ", " & bt)
           cg.w.emitInst("store." & pty & " " & na & ", " & slAcc & ", align " & $l.align)
@@ -2364,10 +2486,17 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
             let adj = cg.w.fresh("%sa")
             cg.w.emitInst(adj & " = sub.i64 " & idx & ", " & $l.firstOrd)
             idx = adj
-          let si = cg.coerceScalar(idx, i64L, l)
+          let bits = l.size * 8
+          let inB = cg.w.fresh("%sib")
+          let safeI = cg.w.fresh("%ssi")
+          cg.w.emitInst(inB & " = cmp_lt_u.i64 " & idx & ", " & $bits)
+          cg.w.emitInst(safeI & " = select.i64 " & inB & ", " & idx & ", 0")
+          let si = cg.coerceScalar(safeI, i64L, l)
+          let bt0 = cg.w.fresh("%sbt0")
           let bt = cg.w.fresh("%sbt")
           let na = cg.w.fresh("%sna")
-          cg.w.emitInst(bt & " = shl." & pty & " 1, " & si)
+          cg.w.emitInst(bt0 & " = shl." & pty & " 1, " & si)
+          cg.w.emitInst(bt & " = select." & pty & " " & inB & ", " & bt0 & ", 0")
           cg.w.emitInst(na & " = or." & pty & " " & acc & ", " & bt)
           acc = na
       return PirVal(reg: acc, typ: n.typ, layout: l)
@@ -2411,6 +2540,9 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
       return PirVal(reg: sl, typ: n.typ, layout: l)
 
   of nkStmtListExpr:
+    if l.kind == ptkVoid:
+      for c in n: cg.emitStmt(c)
+      return PirVal(reg: "0", typ: n.typ, layout: l)
     for i in 0..<(n.len - 1): cg.emitStmt(n[i])
     return cg.emitExpr(n[^1])
 
@@ -2595,8 +2727,10 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
             let c1  = cg.w.fresh("%cr1")
             let c2  = cg.w.fresh("%cr2")
             let ok  = cg.w.fresh("%cro")
-            cg.w.emitInst(c1 & " = cmp_ge_s.i64 " & s64 & ", " & lo)
-            cg.w.emitInst(c2 & " = cmp_le_s.i64 " & s64 & ", " & hi)
+            let geOp = if scrut.layout.isSigned: "cmp_ge_s.i64 " else: "cmp_ge_u.i64 "
+            let leOp = if scrut.layout.isSigned: "cmp_le_s.i64 " else: "cmp_le_u.i64 "
+            cg.w.emitInst(c1 & " = " & geOp & s64 & ", " & lo)
+            cg.w.emitInst(c2 & " = " & leOp & s64 & ", " & hi)
             cg.w.emitInst(ok & " = and.i8 " & c1 & ", " & c2)
             cg.w.emitTerm("br " & ok & ", " & lHit & ", " & lTry)
           elif scrut.layout.kind == ptkStr:
@@ -2640,7 +2774,7 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
     if hasRes: cg.emitZeroSlot(resSlot, l)
     let lEnd = cg.w.fresh("blkend")
     let bsym = if n[0].kind == nkSym: n[0].sym else: nil
-    cg.blocks.add(BlockTarget(sym: bsym, breakLbl: lEnd, contLbl: "", resSlot: resSlot))
+    cg.blocks.add(BlockTarget(sym: bsym, breakLbl: lEnd, contLbl: "", resSlot: resSlot, finallyDepth: cg.finallyStack.len))
     if hasRes:
       let bv = cg.emitExpr(n[1])
       if not cg.w.isTerminated(): cg.emitCopyVal(resSlot, bv, l)
@@ -2663,7 +2797,7 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
       if n[i].kind == nkExceptBranch: exceptBranches.add(n[i])
       elif n[i].kind == nkFinally: finallyNode = n[i][0]
 
-    let frameSlot = cg.w.allocaBytes(672, 8)
+    let frameSlot = cg.w.allocaBytes(768, 16)
     let caughtSlot = cg.w.allocaBytes(1, 1)
     cg.w.emitInst("store.i8 0, " & caughtSlot & ", align 1")
     let jb = cg.w.fresh("%jb")
@@ -2718,16 +2852,18 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
             cg.w.emitLabel(lTryN)
           cg.w.emitTerm("jmp " & lNxt)
         cg.w.emitLabel(lHit)
-        # Bind `as e` variable if present
-        if eb.len >= 2 and eb[0].kind == nkInfix and eb[0].len >= 3 and eb[0][2].kind == nkSym:
-          let esym = eb[0][2].sym
-          let el = cg.tc.getLayout(esym.typ)
-          let esl = cg.w.allocaBytes(max(1, el.size), max(1, el.align))
-          cg.emitDbgLocalVar(esym, esl, el)
-          let curE = cg.w.fresh("%cure")
-          cg.w.emitInst(curE & " = call @__nim_exc_current()")
-          cg.w.emitInst("store.ptr " & curE & ", " & esl & ", align 8")
-          cg.locals[symKey(esym)] = LocalVar(slot: esl, typ: esym.typ, layout: el)
+        # Bind `as e` variable if present (handles both `except E as e:` and `except E1, E2 as e:`)
+        for j in 0..<(eb.len - 1):
+          if eb[j].kind == nkInfix and eb[j].len >= 3 and eb[j][2].kind == nkSym:
+            let esym = eb[j][2].sym
+            let el = cg.tc.getLayout(esym.typ)
+            let esl = cg.w.allocaBytes(max(1, el.size), max(1, el.align))
+            cg.emitDbgLocalVar(esym, esl, el)
+            let curE = cg.w.fresh("%cure")
+            cg.w.emitInst(curE & " = call @__nim_exc_current()")
+            cg.w.emitInst("store.ptr " & curE & ", " & esl & ", align 8")
+            cg.locals[symKey(esym)] = LocalVar(slot: esl, typ: esym.typ, layout: el)
+            break
         if hasRes:
           let ev = cg.emitExpr(eb[^1])
           if not cg.w.isTerminated(): cg.emitCopyVal(resSlot, ev, l)
@@ -2765,16 +2901,36 @@ proc emitExpr(cg: PirCodegen; n: PNode): PirVal =
   else:
     return PirVal(reg: "0", typ: n.typ, layout: l)
 
-proc runDefers(cg: PirCodegen) =
-  for i in countdown(cg.finallyStack.high, 0):
-    let f = cg.finallyStack[i]
+proc runFinalliesDownTo(cg: PirCodegen; targetDepth: int) =
+  if cg.finallyStack.len <= targetDepth: return
+  let saved = cg.finallyStack
+  var i = saved.high
+  while i >= targetDepth:
+    let f = saved[i]
+    cg.finallyStack = saved[0..<i]
     if f.popExc:
       cg.w.emitInst("call @__nim_exc_pop()")
     if f.finNode != nil:
       cg.emitStmt(f.finNode)
-  for i in countdown(cg.deferStack.high, 0):
-    for j in countdown(cg.deferStack[i].high, 0):
-      cg.emitStmt(cg.deferStack[i][j])
+    if cg.w.isTerminated():
+      break
+    dec i
+  cg.finallyStack = saved
+
+proc runDefers(cg: PirCodegen) =
+  cg.runFinalliesDownTo(0)
+  if cg.w.isTerminated(): return
+  let savedDefers = cg.deferStack
+  for i in countdown(savedDefers.high, 0):
+    for j in countdown(savedDefers[i].high, 0):
+      cg.deferStack = savedDefers[0..<i]
+      if j > 0:
+        cg.deferStack.add(savedDefers[i][0..<j])
+      cg.emitStmt(savedDefers[i][j])
+      if cg.w.isTerminated():
+        cg.deferStack = savedDefers
+        return
+  cg.deferStack = savedDefers
 
 proc emitVarDecl(cg: PirCodegen; sym: PSym; initNode: PNode; isGlobal: bool) =
   let l = cg.tc.getLayout(sym.typ)
@@ -2819,7 +2975,7 @@ proc emitStmt(cg: PirCodegen; n: PNode) =
       if sfExportc in sym.flags:
         cg.queueProc(sym)
 
-  of nkStmtList:
+  of nkStmtList, nkStmtListExpr:
     for c in n: cg.emitStmt(c)
 
   of nkPragmaBlock:
@@ -2872,7 +3028,7 @@ proc emitStmt(cg: PirCodegen; n: PNode) =
     let lv = cg.emitLValue(n[0])
     let rv = cg.emitExpr(n[1])
     if n.kind == nkSinkAsgn and lv.layout.isAgg:
-      cg.w.emitInst("memcpy " & lv.addrReg & ", " & rv.reg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
+      cg.w.emitInst("memmove " & lv.addrReg & ", " & rv.reg & ", " & $max(1, lv.layout.size) & ", align " & $max(1, lv.layout.align))
     else:
       cg.emitCopyVal(lv.addrReg, rv, lv.layout)
 
@@ -2890,7 +3046,7 @@ proc emitStmt(cg: PirCodegen; n: PNode) =
     let b1 = cg.toBoolI1(cv)
     cg.w.emitTerm("br " & b1 & ", " & lBdy & ", " & lEnd)
     cg.w.emitLabel(lBdy)
-    cg.blocks.add(BlockTarget(sym: nil, breakLbl: lEnd, contLbl: lHdr))
+    cg.blocks.add(BlockTarget(sym: nil, breakLbl: lEnd, contLbl: lHdr, finallyDepth: cg.finallyStack.len))
     cg.emitStmt(n[1])
     discard cg.blocks.pop()
     cg.w.emitFallthrough(lHdr)
@@ -2898,22 +3054,28 @@ proc emitStmt(cg: PirCodegen; n: PNode) =
 
   of nkBreakStmt:
     let targetSym = if n.len > 0 and n[0].kind == nkSym: n[0].sym else: nil
-    var lbl = ""
+    var foundIdx = -1
     for i in countdown(cg.blocks.high, 0):
       if targetSym == nil or cg.blocks[i].sym == targetSym:
-        lbl = cg.blocks[i].breakLbl
+        foundIdx = i
         break
-    if lbl.len > 0:
-      cg.w.emitTerm("jmp " & lbl)
+    if foundIdx >= 0:
+      let blk = cg.blocks[foundIdx]
+      cg.runFinalliesDownTo(blk.finallyDepth)
+      if not cg.w.isTerminated():
+        cg.w.emitTerm("jmp " & blk.breakLbl)
 
   of nkContinueStmt:
-    var lbl = ""
+    var foundIdx = -1
     for i in countdown(cg.blocks.high, 0):
       if cg.blocks[i].contLbl.len > 0:
-        lbl = cg.blocks[i].contLbl
+        foundIdx = i
         break
-    if lbl.len > 0:
-      cg.w.emitTerm("jmp " & lbl)
+    if foundIdx >= 0:
+      let blk = cg.blocks[foundIdx]
+      cg.runFinalliesDownTo(blk.finallyDepth)
+      if not cg.w.isTerminated():
+        cg.w.emitTerm("jmp " & blk.contLbl)
 
   of nkReturnStmt:
     if n.len > 0 and n[0].kind != nkEmpty:
@@ -2958,13 +3120,17 @@ proc emitProc(cg: PirCodegen; entry: ProcEntry) =
   let retT = if fnTyp != nil and fnTyp.kind == tyProc: fnTyp.returnType else: nil
   let retL = cg.tc.getLayout(retT)
   let isExportc = sfExportc in sym.flags
-  let useSret = (not isExportc) and retL.isAgg
+  let useSret = retL.isAgg
+  let useRetbuf = useSret and (isExportc or (fnTyp != nil and fnTyp.kind == tyProc and fnTyp.callConv == ccCdecl))
   let isClosure = fnTyp != nil and fnTyp.kind == tyProc and fnTyp.callConv == ccClosure
 
   var paramDecls: seq[string] = @[]
   var paramDbgTys: seq[string] = @[]
   if useSret:
-    paramDecls.add("%sret: ptr")
+    if useRetbuf:
+      paramDecls.add("%sret: retbuf(" & cg.tc.getOrEmitPirType(retT) & ")")
+    else:
+      paramDecls.add("%sret: ptr")
     paramDbgTys.add("!t_ptr")
 
   let paramCount = if fnTyp != nil and fnTyp.kind == tyProc: fnTyp.len - 1 else: 0

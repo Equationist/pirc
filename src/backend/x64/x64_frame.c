@@ -231,6 +231,7 @@ static void x64_cisc_fold_block(MBlock *blk) {
     /* A. Spilled-counter RMW folding -> MI_X64_ALU_MI. */
     for (uint32_t j = 0u; j + 2u < len; ++j) {
         MInst *m0 = &insts[j], *m1 = &insts[j + 1u], *m2 = &insts[j + 2u];
+        if (m0->is_volatile || m2->is_volatile) continue;
         if (m0->op != MI_X64_MOV_RM || (m0->width != 4u && m0->width != 8u) || m0->is_signed) continue;
         if (m2->op != MI_X64_MOV_MR || m2->width != m0->width) continue;
         if (m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
@@ -288,7 +289,7 @@ static void x64_cisc_fold_block(MBlock *blk) {
         if (j + 1u >= len) continue;
         MInst *ld = cur;
         MInst *nx = &insts[j + 1u];
-        if (ld->op == MI_NOP || nx->op == MI_NOP) continue;
+        if (ld->op == MI_NOP || nx->op == MI_NOP || ld->is_volatile || nx->is_volatile) continue;
 
         if ((ld->op == MI_X64_MOV_RM || ld->op == MI_X64_MOV_RM_IDX) &&
             (ld->width == 4u || ld->width == 8u) && !ld->is_signed &&
@@ -635,14 +636,19 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
                 MPReg scratch = x64_is_fp_preg(dst) ? X64_SCRATCH_GP1 : dst;
+                uint32_t o0 = out.len;
                 emit_x64_mem_ex(&out, true, dst, frame_base, off, ins.width, ins.is_signed,
                                 ins.aux_lane2, scratch, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
                 continue;
             }
             if (ins.op == MI_STORE_SLOT) {
                 uint32_t sid = ins.ops[1].u.slot_id;
                 int64_t extra = (ins.op_count >= 3u) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[sid].fp_offset + extra;
+                uint32_t o0 = out.len;
                 if (ins.ops[0].kind == MOP_IMM) {
                     if (fits_i32(off)) {
                         PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
@@ -652,11 +658,14 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                         PIR_VEC_PUSH(&out, minst_make_3(MI_X64_MOV_MI, ins.width, loc,
                             mop_imm(ins.ops[0].u.imm), mop_preg_use(X64_SCRATCH_GP0), mop_imm(0)));
                     }
-                    continue;
+                } else {
+                    MPReg src = ins.ops[0].u.preg;
+                    MPReg scratch = (src == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
+                    emit_x64_mem(&out, false, src, frame_base, off, ins.width, false, scratch, loc);
                 }
-                MPReg src = ins.ops[0].u.preg;
-                MPReg scratch = (src == X64_SCRATCH_GP0) ? X64_SCRATCH_GP1 : X64_SCRATCH_GP0;
-                emit_x64_mem(&out, false, src, frame_base, off, ins.width, false, scratch, loc);
+                if (ins.is_volatile) {
+                    for (uint32_t k = o0; k < out.len; ++k) out.data[k].is_volatile = true;
+                }
                 continue;
             }
             if (ins.op == MI_X64_VFMADD213_RM && ins.op_count >= 4u && ins.ops[2].kind == MOP_SLOT) {
@@ -808,7 +817,8 @@ bool pir_x64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_x64_mem(&out, false, tmp, ap_ptr, 16, 8u, false, tmp, loc);
                 continue;
             }
-            if ((ins.op == MI_X64_CALL || ins.op == MI_X64_CALL_IND) &&
+            if ((ins.op == MI_X64_CALL || ins.op == MI_X64_CALL_IND ||
+                 (is_darwin && ins.op == MI_X64_TLS_ADDR)) &&
                 mf->x64_uses_wide_vec && ins.aux_width == 0u) {
                 PIR_VEC_PUSH(&out, minst_make(MI_X64_VZEROUPPER, 0u, loc));
             }

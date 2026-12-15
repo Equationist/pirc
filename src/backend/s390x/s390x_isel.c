@@ -802,6 +802,7 @@ static void isel_inst(S390xISelCtx *c, PirInstId iid, const PirInst *inst) {
         }
 
         case PIR_OP_STACKRESTORE: {
+            c->mf->has_alloca_dyn = true;
             MVReg src = mat_op(c, &inst->operands[0], loc);
             emit_copy_v2p(c, S390_SP, src, 8u, loc);
             break;
@@ -2064,7 +2065,9 @@ bool pir_s390x_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 emit_copy_p2v(&c, pv, S390_ARG_GP[gp_idx], 8u, 0u);
             } else {
                 int64_t ioff = (int64_t)stack_off + (int64_t)(8u - pw);
-                emit(&c, minst_make_2(MI_LOAD_INARG, pw, 0u, mop_vreg_def(pv), mop_imm(ioff)));
+                MInst ld = minst_make_2(MI_LOAD_INARG, pw, 0u, mop_vreg_def(pv), mop_imm(ioff));
+                ld.is_signed = (pd->attrs & PIR_PATTR_SIGNEXT) != 0u;
+                emit(&c, ld);
                 stack_off += 8u;
             }
             gp_idx++;

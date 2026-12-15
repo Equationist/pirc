@@ -104,7 +104,7 @@ static inline uint32_t avr_estimate_inst_words(const MInst *ins) {
             return 10u;
         case MI_AVR_CALL:        return 2u;
         case MI_AVR_ICALL:       return 2u;
-        case MI_AVR_SWITCH_TBL:  return 22u;
+        case MI_AVR_SWITCH_TBL:  return 23u;
         case MI_AVR_RET:         return 1u;
         case MI_AVR_TRAP:        return 2u;
         default:                 return 8u;

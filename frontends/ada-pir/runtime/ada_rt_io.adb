@@ -240,6 +240,30 @@ package body Ada_Rt_Io is
    -- Initialization & Atexit Cleanup
    -- =========================================================================
 
+   procedure Io_Flush_Write_Nothrow (Slot : Integer) is
+      N     : Integer;
+      Off   : Long_Integer := 0;
+      Rem_B : Long_Integer;
+      W     : Long_Integer;
+   begin
+      N := G_Files (Slot).Wbuf_Len;
+      if N > 0 and then G_Files (Slot).Fd >= 0 then
+         Rem_B := Long_Integer (N);
+         while Rem_B > 0 loop
+            W := Pir_Os_Fd_Write
+              (G_Files (Slot).Fd,
+               Long_Integer (G_Files (Slot).Wbuf (0)'Address) + Off,
+               Rem_B);
+            if W <= 0 then
+               exit;
+            end if;
+            Off   := Off + W;
+            Rem_B := Rem_B - W;
+         end loop;
+         G_Files (Slot).Wbuf_Len := 0;
+      end if;
+   end Io_Flush_Write_Nothrow;
+
    procedure Cleanup_Temps is
       Rc : Integer;
    begin
@@ -249,16 +273,16 @@ package body Ada_Rt_Io is
       if Pir_Os_Mutex_Trylock (G_Io_Table_Mtx) /= 0 then
          return;
       end if;
-      -- Flush stdout buffer cleanly at exit
+      -- Flush stdout buffer cleanly at exit without raising out of C atexit()
       if Pir_Os_Mutex_Trylock (G_File_Mtx (2)) = 0 then
-         Io_Flush_Write (2);
+         Io_Flush_Write_Nothrow (2);
          Pir_Os_Mutex_Unlock (G_File_Mtx (2));
       end if;
       for I in Integer range 3 .. ADA_MAX_FILES - 1 loop
          if G_Files (I).Is_Open /= 0 and then G_Files (I).Is_Temp /= 0 then
             if Pir_Os_Mutex_Trylock (G_File_Mtx (I)) = 0 then
                if G_Files (I).Fd >= 0 then
-                  Io_Flush_Write (I);
+                  Io_Flush_Write_Nothrow (I);
                   Rc := Pir_Os_Fd_Close (G_Files (I).Fd);
                   G_Files (I).Fd := -1;
                end if;
@@ -2874,10 +2898,18 @@ package body Ada_Rt_Io is
    end Bio_Read_Into_Safe;
 
    procedure Bio_Write_Exact (Slot : Integer; Src : Long_Integer; Count : Long_Integer) is
+      Off   : Long_Integer := 0;
+      Rem_B : Long_Integer := Count;
+      W     : Long_Integer;
    begin
-      if Pir_Os_Fd_Write (G_Files (Slot).Fd, Src, Count) /= Count then
-         Io_Raise (EXC_DEVICE_ERROR);
-      end if;
+      while Rem_B > 0 loop
+         W := Pir_Os_Fd_Write (G_Files (Slot).Fd, Src + Off, Rem_B);
+         if W <= 0 then
+            Io_Raise (EXC_DEVICE_ERROR);
+         end if;
+         Off   := Off + W;
+         Rem_B := Rem_B - W;
+      end loop;
    end Bio_Write_Exact;
 
    procedure Bio_Read_Elem (Slot : Integer; Item : Long_Integer; Elem_Sz : Long_Integer) is

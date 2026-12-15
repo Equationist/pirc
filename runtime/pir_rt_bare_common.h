@@ -369,8 +369,46 @@ double __floatdidf(int64_t s) {
     return __floatundidf((uint64_t)s);
 }
 
-float __floatundisf(uint64_t u) { return (float)__floatundidf(u); }
-float __floatdisf(int64_t s)    { return (float)__floatdidf(s); }
+static float pir_u64_to_f32_exact(uint64_t u, uint32_t sign) {
+    union { uint32_t u; float f; } cvt;
+    if (u == 0u) {
+        cvt.u = sign << 31u;
+        return cvt.f;
+    }
+    uint32_t msb = 0u;
+    uint64_t t = u;
+    if (t >> 32u) { msb += 32u; t >>= 32u; }
+    if (t >> 16u) { msb += 16u; t >>= 16u; }
+    if (t >> 8u)  { msb += 8u;  t >>= 8u;  }
+    if (t >> 4u)  { msb += 4u;  t >>= 4u;  }
+    if (t >> 2u)  { msb += 2u;  t >>= 2u;  }
+    if (t >> 1u)  { msb += 1u; }
+    uint32_t exp = 127u + msb;
+    uint32_t mant;
+    if (msb <= 23u) {
+        mant = (uint32_t)(u << (23u - msb));
+    } else {
+        uint32_t sh = msb - 23u;
+        mant = (uint32_t)(u >> sh);
+        uint64_t rem = u & ((UINT64_C(1) << sh) - 1u);
+        uint64_t half = UINT64_C(1) << (sh - 1u);
+        if (rem > half || (rem == half && (mant & 1u) != 0u)) {
+            mant++;
+            if (mant == (UINT32_C(1) << 24u)) {
+                mant >>= 1u;
+                exp++;
+            }
+        }
+    }
+    cvt.u = (sign << 31u) | (exp << 23u) | (mant & UINT32_C(0x007FFFFF));
+    return cvt.f;
+}
+
+float __floatundisf(uint64_t u) { return pir_u64_to_f32_exact(u, 0u); }
+float __floatdisf(int64_t s) {
+    if (s < 0) return pir_u64_to_f32_exact(UINT64_C(0) - (uint64_t)s, 1u);
+    return pir_u64_to_f32_exact((uint64_t)s, 0u);
+}
 #endif /* PIR_RT_NEED_FLOATDIDF */
 
 /* Endian-aware 128-bit division/remainder (__pir_*ti3) */
@@ -1254,8 +1292,7 @@ void *malloc(size_t sz) {
     hdr->size = aligned_sz;
     hdr->next_free = NULL;
 #else
-    size_t *hdr = (size_t *)pir_heap_cur;
-    *hdr = sz;
+    memcpy(pir_heap_cur, &sz, sizeof(size_t));
 #endif
     void *res = pir_heap_cur + hdr_sz;
     pir_heap_cur += total;
@@ -1303,7 +1340,8 @@ void *realloc(void *p, size_t sz) {
     PirHeapHdr *h = (PirHeapHdr *)((uint8_t *)p - (size_t)PIR_RT_HEAP_HDR_SZ);
     size_t old_sz = h->size;
 #else
-    size_t old_sz = *((size_t *)((uint8_t *)p - (size_t)PIR_RT_HEAP_HDR_SZ));
+    size_t old_sz = 0u;
+    memcpy(&old_sz, (const uint8_t *)p - (size_t)PIR_RT_HEAP_HDR_SZ, sizeof(size_t));
 #endif
     if (sz <= old_sz) return p;
     void *np = malloc(sz);

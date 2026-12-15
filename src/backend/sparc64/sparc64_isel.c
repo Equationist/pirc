@@ -706,7 +706,11 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             bool fp = pir_isel_is_fp_type(op->type);
             uint8_t aw = sp64_val_width(op->type);
 
-            uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+            uint32_t sa = (op->call_stack_align >= 16u) ? op->call_stack_align
+                        : (!is_va_anon && pd && pd->abi_stack_align >= 16u) ? pd->abi_stack_align : 0u;
+            if (sa >= 16u && (p0_slot & 1u) != 0u) p0_slot++;
+
+            uint32_t gw = (op->call_group_words >= 2u) ? op->call_group_words
                         : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
             if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
                 uint8_t kw[4];
@@ -717,8 +721,19 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                 p0_slot = sp64_group_layout(p0_slot, gw, kw, gslots, gsubs);
                 for (uint32_t k = 0u; k < gw; ++k) {
                     const PirOperand *gop = &inst->operands[first_arg + i + k];
+                    bool gfp = pir_isel_is_fp_type(gop->type);
                     MVReg gv = mat_op(c, gop, loc);
-                    if (!pir_isel_is_fp_type(gop->type) && kw[k] == 4u && gslots[k] < 6u) {
+                    if (gfp && is_va_anon && gslots[k] < 6u) {
+                        MVReg gpr = new_gp(c);
+                        emit_fp_to_gp(c, gpr, gv, kw[k], loc);
+                        gv = gpr;
+                        if (kw[k] == 4u && gsubs[k] == 0u) {
+                            MVReg shv = new_gp(c);
+                            emit(c, minst_make_3(MI_T2_SHLI, 8u, loc,
+                                mop_vreg_def(shv), mop_vreg_use(gv), mop_imm(32)));
+                            gv = shv;
+                        }
+                    } else if (!gfp && kw[k] == 4u && gslots[k] < 6u) {
                         MVReg ev = new_gp(c);
                         if (gsubs[k] == 0u) {
                             emit(c, minst_make_3(MI_T2_SHLI, 8u, loc,
@@ -730,12 +745,32 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                     }
                     arg_vregs[i + k] = gv;
                 }
+                /* If two GP elements (or variadic FP->GP elements) share the same
+                 * 64-bit GP slot < 6, OR-merge them into one vreg so Pass 2 copies once. */
+                for (uint32_t k = 0u; k < gw; ++k) {
+                    if (arg_vregs[i + k] == MVREG_NONE) continue;
+                    bool gfp_k = pir_isel_is_fp_type(inst->operands[first_arg + i + k].type);
+                    if ((gfp_k && !is_va_anon) || gslots[k] >= 6u) continue;
+                    for (uint32_t m = k + 1u; m < gw; ++m) {
+                        if (arg_vregs[i + m] == MVREG_NONE) continue;
+                        bool gfp_m = pir_isel_is_fp_type(inst->operands[first_arg + i + m].type);
+                        if ((gfp_m && !is_va_anon) || gslots[m] != gslots[k]) continue;
+                        MVReg merged = new_gp(c);
+                        emit(c, minst_make_3(MI_T2_OR, 8u, loc,
+                            mop_vreg_def(merged),
+                            mop_vreg_use(arg_vregs[i + k]),
+                            mop_vreg_use(arg_vregs[i + m])));
+                        arg_vregs[i + k] = merged;
+                        arg_vregs[i + m] = MVREG_NONE;
+                    }
+                }
                 i += gw - 1u;
                 continue;
             }
             MVReg v = mat_op(c, op, loc);
             if (is_va_anon && fp) {
-                if (aw == 4u) {
+                bool raw_f32_byval = (aw == 4u && op->call_stack_align == 4u);
+                if (aw == 4u && !raw_f32_byval) {
                     MVReg f64r = new_fp(c, 8u);
                     MInst cv = minst_make_2(MI_T2_FCVT_F2F, 8u, loc, mop_vreg_def(f64r), mop_vreg_use(v));
                     cv.aux_width = 4u;
@@ -744,8 +779,16 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
                 }
                 if (p0_slot < 6u) {
                     MVReg gpr = new_gp(c);
-                    emit_fp_to_gp(c, gpr, v, 8u, loc);
-                    v = gpr;
+                    if (raw_f32_byval) {
+                        emit_fp_to_gp(c, gpr, v, 4u, loc);
+                        MVReg shv = new_gp(c);
+                        emit(c, minst_make_3(MI_T2_SHLI, 8u, loc,
+                            mop_vreg_def(shv), mop_vreg_use(gpr), mop_imm(32)));
+                        v = shv;
+                    } else {
+                        emit_fp_to_gp(c, gpr, v, 8u, loc);
+                        v = gpr;
+                    }
                 }
             } else if (!fp && aw < 8u) {
                 if (p0_slot >= 6u || (pd && (pd->attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u)) {
@@ -772,7 +815,11 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         bool fp = pir_isel_is_fp_type(op->type);
         uint8_t aw = sp64_val_width(op->type);
 
-        uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+        uint32_t sa = (op->call_stack_align >= 16u) ? op->call_stack_align
+                    : (!is_va_anon && pd && pd->abi_stack_align >= 16u) ? pd->abi_stack_align : 0u;
+        if (sa >= 16u && (slot & 1u) != 0u) slot++;
+
+        uint32_t gw = (op->call_group_words >= 2u) ? op->call_group_words
                     : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
         if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
             uint8_t kw[4];
@@ -783,7 +830,7 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             slot = sp64_group_layout(slot, gw, kw, gslots, gsubs);
             for (uint32_t k = 0u; k < gw; ++k) {
                 bool gfp = pir_isel_is_fp_type(inst->operands[first_arg + i + k].type);
-                uint32_t reg_lim = gfp ? 16u : 6u;
+                uint32_t reg_lim = (gfp && !is_va_anon) ? 16u : 6u;
                 if (gslots[k] >= reg_lim) {
                     uint64_t soff = (uint64_t)(gslots[k] - 6u) * 8u + gsubs[k];
                     emit(c, minst_make_2(MI_STORE_OUTARG, kw[k], loc,
@@ -797,9 +844,10 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
 
         if (is_va_anon && fp) {
+            bool raw_f32_byval = (aw == 4u && op->call_stack_align == 4u);
             if (slot >= 6u) {
                 uint64_t soff = (uint64_t)(slot - 6u) * 8u;
-                emit(c, minst_make_2(MI_STORE_OUTARG, 8u, loc,
+                emit(c, minst_make_2(MI_STORE_OUTARG, raw_f32_byval ? 4u : 8u, loc,
                     mop_vreg_use(arg_vregs[i]), mop_imm((int64_t)soff)));
                 if (soff + 8u > max_out) max_out = soff + 8u;
             }
@@ -841,7 +889,11 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
         bool fp = pir_isel_is_fp_type(op->type);
         uint8_t aw = sp64_val_width(op->type);
 
-        uint32_t gw = (!is_va_anon && op->call_group_words >= 2u) ? op->call_group_words
+        uint32_t sa = (op->call_stack_align >= 16u) ? op->call_stack_align
+                    : (!is_va_anon && pd && pd->abi_stack_align >= 16u) ? pd->abi_stack_align : 0u;
+        if (sa >= 16u && (slot & 1u) != 0u) slot++;
+
+        uint32_t gw = (op->call_group_words >= 2u) ? op->call_group_words
                     : (!is_va_anon && pd && pd->abi_group_words >= 2u) ? pd->abi_group_words : 0u;
         if (gw >= 2u && gw <= 4u && i + gw <= nargs) {
             uint8_t kw[4];
@@ -851,8 +903,9 @@ static void isel_call(Sparc64ISelCtx *c, const PirInst *inst, uint32_t loc) {
             }
             slot = sp64_group_layout(slot, gw, kw, gslots, gsubs);
             for (uint32_t k = 0u; k < gw; ++k) {
+                if (arg_vregs[i + k] == MVREG_NONE) continue;
                 bool gfp = pir_isel_is_fp_type(inst->operands[first_arg + i + k].type);
-                if (gfp) {
+                if (gfp && !is_va_anon) {
                     if (gslots[k] < 16u) {
                         MPReg fpreg = SPARC_F(gslots[k] * 2u + (gsubs[k] / 4u));
                         emit_copy_v2p(c, fpreg, arg_vregs[i + k], kw[k], loc);
@@ -2018,6 +2071,8 @@ bool pir_sparc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t
         const PirParamDecl *pd = &fn->params[i];
         bool fp = pir_isel_is_fp_type(pd->type);
         uint8_t pw = sp64_val_width(pd->type);
+
+        if (pd->abi_stack_align >= 16u && (slot & 1u) != 0u) slot++;
 
         if (pd->abi_group_words >= 2u && pd->abi_group_words <= 4u &&
             i + pd->abi_group_words <= fn->param_count) {

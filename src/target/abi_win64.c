@@ -18,6 +18,11 @@ static void classify_win64_agg(const PirModule *mod, const PirTargetSpec *target
         out->reg_count = 0u;
         return;
     }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
+        return;
+    }
     if (ly.size == 1u || ly.size == 2u || ly.size == 4u || ly.size == 8u) {
         PirScalarType sc = (ly.size == 1u) ? PIR_SCALAR_I8
                          : (ly.size == 2u) ? PIR_SCALAR_I16

@@ -76,12 +76,19 @@
 #define X86_64_RELOC_SUBTRACTOR  5u
 #define X86_64_RELOC_TLV         9u
 
-static void macho_copy_trimmed(char *dst, size_t cap, const char *s, size_t len) {
+static bool macho_copy_trimmed(char *dst, size_t cap, const char *s, size_t len) {
     while (len > 0u && (*s == ' ' || *s == '\t')) { s++; len--; }
     while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t')) { len--; }
-    if (len >= cap) len = cap - 1u;
+    if (len >= cap) {
+        if (cap > 0u) {
+            memcpy(dst, s, cap - 1u);
+            dst[cap - 1u] = '\0';
+        }
+        return false;
+    }
     memcpy(dst, s, len);
     dst[len] = '\0';
+    return true;
 }
 
 static bool macho_parse_sec_type(const char *t, uint32_t *out) {
@@ -107,7 +114,7 @@ static uint32_t macho_parse_sec_attrs(const char *a) {
         const char *bar = strchr(p, '+');
         size_t len = bar ? (size_t)(bar - p) : strlen(p);
         char tok[32];
-        macho_copy_trimmed(tok, sizeof(tok), p, len);
+        (void)macho_copy_trimmed(tok, sizeof(tok), p, len);
         if (strcmp(tok, "pure_instructions") == 0)      flags |= MACHO_S_ATTR_PURE_INSTS;
         else if (strcmp(tok, "some_instructions") == 0) flags |= MACHO_S_ATTR_SOME_INSTS;
         else if (strcmp(tok, "no_dead_strip") == 0)     flags |= MACHO_S_ATTR_NO_DEAD_STRIP;
@@ -120,7 +127,7 @@ static uint32_t macho_parse_sec_attrs(const char *a) {
     return flags;
 }
 
-static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint32_t *flags) {
+static bool macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint32_t *flags) {
     memset(seg, 0, 17u);
     memset(sec, 0, 17u);
     switch (s->kind) {
@@ -128,54 +135,60 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
             snprintf(seg, 17u, "__TEXT");
             snprintf(sec, 17u, "__text");
             *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS;
-            return;
+            return true;
         case PIR_SEC_RODATA:
             snprintf(seg, 17u, "__TEXT");
             snprintf(sec, 17u, "__const");
             *flags = MACHO_S_REGULAR;
-            return;
+            return true;
         case PIR_SEC_DATA:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__data");
             *flags = MACHO_S_REGULAR;
-            return;
+            return true;
         case PIR_SEC_BSS:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__bss");
             *flags = s->is_nobits ? MACHO_S_ZEROFILL : MACHO_S_REGULAR;
-            return;
+            return true;
         case PIR_SEC_TDATA:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__thread_data");
             *flags = MACHO_S_THREAD_LOCAL_REGULAR;
-            return;
+            return true;
         case PIR_SEC_TBSS:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__thread_bss");
             *flags = s->is_nobits ? MACHO_S_THREAD_LOCAL_ZEROFILL : MACHO_S_THREAD_LOCAL_REGULAR;
-            return;
+            return true;
         case PIR_SEC_TLV_VARS:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__thread_vars");
             *flags = MACHO_S_THREAD_LOCAL_VARIABLES;
-            return;
+            return true;
         case PIR_SEC_INIT_ARRAY:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__mod_init_func");
             *flags = MACHO_S_MOD_INIT_FUNC_PTRS;
-            return;
+            return true;
         case PIR_SEC_FINI_ARRAY:
             snprintf(seg, 17u, "__DATA");
             snprintf(sec, 17u, "__mod_term_func");
             *flags = MACHO_S_MOD_TERM_FUNC_PTRS;
-            return;
+            return true;
         case PIR_SEC_CUSTOM: {
             const char *c1 = strchr(s->name, ',');
             if (c1) {
-                macho_copy_trimmed(seg, 17u, s->name, (size_t)(c1 - s->name));
+                if (!macho_copy_trimmed(seg, 17u, s->name, (size_t)(c1 - s->name)) || seg[0] == '\0') {
+                    fprintf(stderr, "error: Mach-O segment name in '%s' is empty or exceeds 16 bytes\n", s->name);
+                    return false;
+                }
                 const char *p2 = c1 + 1;
                 const char *c2 = strchr(p2, ',');
-                macho_copy_trimmed(sec, 17u, p2, c2 ? (size_t)(c2 - p2) : strlen(p2));
+                if (!macho_copy_trimmed(sec, 17u, p2, c2 ? (size_t)(c2 - p2) : strlen(p2)) || sec[0] == '\0') {
+                    fprintf(stderr, "error: Mach-O section name in '%s' is empty or exceeds 16 bytes\n", s->name);
+                    return false;
+                }
                 uint32_t f_type = 0u;
                 bool has_explicit_type = false;
                 uint32_t f_attrs = 0u;
@@ -183,7 +196,7 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
                     const char *p3 = c2 + 1;
                     const char *c3 = strchr(p3, ',');
                     char type_buf[32];
-                    macho_copy_trimmed(type_buf, sizeof(type_buf), p3, c3 ? (size_t)(c3 - p3) : strlen(p3));
+                    (void)macho_copy_trimmed(type_buf, sizeof(type_buf), p3, c3 ? (size_t)(c3 - p3) : strlen(p3));
                     if (type_buf[0] != '\0') {
                         has_explicit_type = macho_parse_sec_type(type_buf, &f_type);
                         if (!has_explicit_type) f_attrs |= macho_parse_sec_attrs(type_buf);
@@ -195,7 +208,7 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
                 if (has_explicit_type) {
                     if (s->is_exec) f_attrs |= (MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS);
                     *flags = f_type | f_attrs;
-                    return;
+                    return true;
                 }
                 if (s->is_exec) {
                     *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS | f_attrs;
@@ -206,22 +219,33 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
                 } else {
                     *flags = MACHO_S_REGULAR | f_attrs;
                 }
-                return;
-            } else if (pir_obj_sec_is_prefix(s->name, ".init_array") ||
-                       pir_obj_sec_is_prefix(s->name, ".preinit_array")) {
-                snprintf(seg, 17u, "__DATA");
-                snprintf(sec, 17u, "__mod_init_func");
-                *flags = MACHO_S_MOD_INIT_FUNC_PTRS;
-                return;
-            } else if (pir_obj_sec_is_prefix(s->name, ".fini_array")) {
-                snprintf(seg, 17u, "__DATA");
-                snprintf(sec, 17u, "__mod_term_func");
-                *flags = MACHO_S_MOD_TERM_FUNC_PTRS;
-                return;
-            } else {
-                snprintf(seg, 17u, "%s", s->is_exec ? "__TEXT" : "__DATA");
-                snprintf(sec, 17u, "%s", s->name);
+                return true;
             }
+            const char *mseg = NULL, *msec = NULL, *mtype = NULL;
+            if (pir_asm_map_elf_to_macho_sec(s->name, s->is_exec, s->is_write, s->is_nobits,
+                                             &mseg, &msec, &mtype)) {
+                snprintf(seg, 17u, "%s", mseg);
+                snprintf(sec, 17u, "%s", msec);
+                if (mtype && strcmp(mtype, "mod_init_funcs") == 0) {
+                    *flags = MACHO_S_MOD_INIT_FUNC_PTRS;
+                } else if (mtype && strcmp(mtype, "mod_term_funcs") == 0) {
+                    *flags = MACHO_S_MOD_TERM_FUNC_PTRS;
+                } else if (mtype && strcmp(mtype, "zerofill") == 0) {
+                    *flags = MACHO_S_ZEROFILL;
+                } else if (s->is_exec || (mtype && strcmp(mtype, "regular,pure_instructions") == 0)) {
+                    *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS;
+                } else {
+                    *flags = MACHO_S_REGULAR;
+                }
+                return true;
+            }
+            size_t nlen = strlen(s->name);
+            if (nlen == 0u || nlen > 16u) {
+                fprintf(stderr, "error: Mach-O custom section name '%s' is empty or exceeds 16 bytes\n", s->name);
+                return false;
+            }
+            snprintf(seg, 17u, "%s", s->is_exec ? "__TEXT" : "__DATA");
+            snprintf(sec, 17u, "%s", s->name);
             if (s->is_exec) {
                 *flags = MACHO_S_REGULAR | MACHO_S_ATTR_PURE_INSTS | MACHO_S_ATTR_SOME_INSTS;
             } else if (s->is_tls) {
@@ -229,20 +253,22 @@ static void macho_sec_info(const PirObjSec *s, char seg[17], char sec[17], uint3
             } else {
                 *flags = s->is_nobits ? MACHO_S_ZEROFILL : MACHO_S_REGULAR;
             }
-            return;
+            return true;
         }
     }
     snprintf(seg, 17u, "__DATA");
     snprintf(sec, 17u, "__data");
     *flags = MACHO_S_REGULAR;
+    return true;
 }
 
-static bool macho_sec_is_zerofill(const PirObjSec *s) {
+static bool macho_sec_is_zerofill(const PirObjSec *s, bool *out_zf) {
     char seg[17], sec[17];
     uint32_t flags = 0u;
-    macho_sec_info(s, seg, sec, &flags);
+    if (!macho_sec_info(s, seg, sec, &flags)) return false;
     uint32_t stype = flags & 0xFFu;
-    return stype == MACHO_S_ZEROFILL || stype == MACHO_S_THREAD_LOCAL_ZEROFILL;
+    *out_zf = (stype == MACHO_S_ZEROFILL || stype == MACHO_S_THREAD_LOCAL_ZEROFILL);
+    return true;
 }
 
 static uint32_t macho_str_add(PirByteBuf *st, const char *name, bool raw_name) {
@@ -292,14 +318,18 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
     if (!sec_order || !old_to_new || !sec_vmaddr || !sec_p2al || !sec_zf) abort();
 
     uint32_t out_n = 0u;
+    bool reloc_ok = true;
     for (uint32_t oi = 0u; oi < nsec; ++oi) {
-        sec_zf[oi] = macho_sec_is_zerofill(&obj->secs[oi]);
+        if (!macho_sec_is_zerofill(&obj->secs[oi], &sec_zf[oi])) {
+            reloc_ok = false;
+            break;
+        }
         if (!sec_zf[oi]) {
             old_to_new[oi] = out_n;
             sec_order[out_n++] = oi;
         }
     }
-    for (uint32_t oi = 0u; oi < nsec; ++oi) {
+    for (uint32_t oi = 0u; oi < nsec && reloc_ok; ++oi) {
         if (sec_zf[oi]) {
             old_to_new[oi] = out_n;
             sec_order[out_n++] = oi;
@@ -310,7 +340,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
 
     uint64_t cur_vm = 0u;
     uint64_t max_file_al = 16u;
-    for (uint32_t ni = 0u; ni < nsec; ++ni) {
+    for (uint32_t ni = 0u; ni < nsec && reloc_ok; ++ni) {
         uint32_t oi = sec_order[ni];
         const PirObjSec *s = &obj->secs[oi];
         uint32_t al = s->align > 0u ? s->align : 1u;
@@ -318,8 +348,16 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         if (p2 > 30u) p2 = 30u;
         sec_p2al[oi] = p2;
         uint64_t mask = (UINT64_C(1) << p2) - 1u;
+        if (cur_vm > UINT64_MAX - mask) {
+            reloc_ok = false;
+            break;
+        }
         cur_vm = (cur_vm + mask) & ~mask;
         sec_vmaddr[oi] = cur_vm;
+        if (s->len > UINT64_MAX - cur_vm) {
+            reloc_ok = false;
+            break;
+        }
         cur_vm += s->len;
         if (!sec_zf[oi]) {
             uint64_t sec_al = UINT64_C(1) << p2;
@@ -341,9 +379,8 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
 
     uint32_t n_local = 0u, n_extdef = 0u, n_undef = 0u;
     uint32_t cur_sym = 0u;
-    bool reloc_ok = true;
 
-    for (uint32_t i = 0u; i < obj->sym_len; ++i) {
+    for (uint32_t i = 0u; i < obj->sym_len && reloc_ok; ++i) {
         const PirObjSym *sy = &obj->syms[i];
         if (!sy->is_defined || sy->bind != PIR_SYM_LOCAL) continue;
         if (sy->sec_idx >= nsec) {
@@ -590,7 +627,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
     PirByteBuf out  = { 0 };
     bool ok = false;
 
-    if (reloc_ok) {
+    if (reloc_ok && strtab.len <= UINT32_MAX) {
         /* Compute layout:
          *   mach_header_64 (32)
          *   LC_SEGMENT_64 (72 + 80 * nsec)
@@ -612,11 +649,20 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         uint64_t seg_fileoff = ((uint64_t)data_base + (max_file_al - 1u)) & ~(max_file_al - 1u);
         pir_bb_zeros(&body, (size_t)(seg_fileoff - (uint64_t)data_base));
 
-        for (uint32_t ni = 0u; ni < nsec; ++ni) {
+        bool layout_ok = true;
+        for (uint32_t ni = 0u; ni < nsec && layout_ok; ++ni) {
             uint32_t oi = sec_order[ni];
             const PirObjSec *s = &obj->secs[oi];
             if (!sec_zf[oi]) {
+                if (sec_vmaddr[oi] > UINT64_MAX - seg_fileoff) {
+                    layout_ok = false;
+                    break;
+                }
                 uint64_t target_off = seg_fileoff + sec_vmaddr[oi];
+                if (target_off > UINT32_MAX) {
+                    layout_ok = false;
+                    break;
+                }
                 uint64_t cur_off = (uint64_t)data_base + (uint64_t)body.len;
                 if (target_off > cur_off) {
                     pir_bb_zeros(&body, (size_t)(target_off - cur_off));
@@ -627,13 +673,22 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
         }
         uint64_t seg_filesize = ((uint64_t)data_base + (uint64_t)body.len) - seg_fileoff;
 
-        for (uint32_t ni = 0u; ni < nsec; ++ni) {
+        for (uint32_t ni = 0u; ni < nsec && layout_ok; ++ni) {
             uint32_t oi = sec_order[ni];
             if (rel_bufs[oi].len > 0u) {
+                if ((rel_bufs[oi].len / 8u) > UINT32_MAX) {
+                    layout_ok = false;
+                    break;
+                }
                 size_t abs_pos = (size_t)data_base + body.len;
                 size_t rem = abs_pos & 3u;
                 if (rem != 0u) pir_bb_zeros(&body, 4u - rem);
-                rel_fileoff[oi] = (uint32_t)((size_t)data_base + body.len);
+                uint64_t rpos = (uint64_t)data_base + (uint64_t)body.len;
+                if (rpos > UINT32_MAX) {
+                    layout_ok = false;
+                    break;
+                }
+                rel_fileoff[oi] = (uint32_t)rpos;
                 pir_bb_append(&body, rel_bufs[oi].data, rel_bufs[oi].len);
             }
         }
@@ -643,84 +698,90 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
             size_t rem = abs_pos & 7u;
             if (rem != 0u) pir_bb_zeros(&body, 8u - rem);
         }
-        uint32_t symoff = (uint32_t)((size_t)data_base + body.len);
+        uint64_t symoff64 = (uint64_t)data_base + (uint64_t)body.len;
+        if (symoff64 > UINT32_MAX) layout_ok = false;
+        uint32_t symoff = (uint32_t)symoff64;
         pir_bb_append(&body, symtab.data, symtab.len);
 
-        uint32_t stroff = (uint32_t)((size_t)data_base + body.len);
+        uint64_t stroff64 = (uint64_t)data_base + (uint64_t)body.len;
+        if (stroff64 > UINT32_MAX) layout_ok = false;
+        uint32_t stroff = (uint32_t)stroff64;
         pir_bb_append(&body, strtab.data, strtab.len);
 
-        /* Emit header + load commands */
-        pir_bb_u32_le(&out, MACHO_MAGIC_64);
-        pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64);
-        pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_SUBTYPE_ARM64_ALL : MACHO_CPU_SUBTYPE_X86_64_ALL);
-        pir_bb_u32_le(&out, MACHO_MH_OBJECT);
-        pir_bb_u32_le(&out, 4u); /* ncmds */
-        pir_bb_u32_le(&out, sizeofcmds);
-        pir_bb_u32_le(&out, MACHO_MH_SUBSECTIONS_VIA_SYM);
-        pir_bb_u32_le(&out, 0u); /* reserved */
+        if (layout_ok) {
+            /* Emit header + load commands */
+            pir_bb_u32_le(&out, MACHO_MAGIC_64);
+            pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_TYPE_ARM64 : MACHO_CPU_TYPE_X86_64);
+            pir_bb_u32_le(&out, is_arm64 ? MACHO_CPU_SUBTYPE_ARM64_ALL : MACHO_CPU_SUBTYPE_X86_64_ALL);
+            pir_bb_u32_le(&out, MACHO_MH_OBJECT);
+            pir_bb_u32_le(&out, 4u); /* ncmds */
+            pir_bb_u32_le(&out, sizeofcmds);
+            pir_bb_u32_le(&out, MACHO_MH_SUBSECTIONS_VIA_SYM);
+            pir_bb_u32_le(&out, 0u); /* reserved */
 
-        /* 1. LC_SEGMENT_64 */
-        pir_bb_u32_le(&out, MACHO_LC_SEGMENT_64);
-        pir_bb_u32_le(&out, seg_cmdsize);
-        pir_bb_fixed16(&out, ""); /* unnamed segment for MH_OBJECT */
-        pir_bb_u64_le(&out, 0u);  /* vmaddr */
-        pir_bb_u64_le(&out, vmsize);
-        pir_bb_u64_le(&out, seg_fileoff);
-        pir_bb_u64_le(&out, seg_filesize);
-        pir_bb_u32_le(&out, 7u); /* maxprot = rwx */
-        pir_bb_u32_le(&out, 7u); /* initprot = rwx */
-        pir_bb_u32_le(&out, nsec);
-        pir_bb_u32_le(&out, 0u); /* flags */
+            /* 1. LC_SEGMENT_64 */
+            pir_bb_u32_le(&out, MACHO_LC_SEGMENT_64);
+            pir_bb_u32_le(&out, seg_cmdsize);
+            pir_bb_fixed16(&out, ""); /* unnamed segment for MH_OBJECT */
+            pir_bb_u64_le(&out, 0u);  /* vmaddr */
+            pir_bb_u64_le(&out, vmsize);
+            pir_bb_u64_le(&out, seg_fileoff);
+            pir_bb_u64_le(&out, seg_filesize);
+            pir_bb_u32_le(&out, 7u); /* maxprot = rwx */
+            pir_bb_u32_le(&out, 7u); /* initprot = rwx */
+            pir_bb_u32_le(&out, nsec);
+            pir_bb_u32_le(&out, 0u); /* flags */
 
-        for (uint32_t ni = 0u; ni < nsec; ++ni) {
-            uint32_t oi = sec_order[ni];
-            const PirObjSec *s = &obj->secs[oi];
-            char seg[17], sec[17];
-            uint32_t flags = 0u;
-            macho_sec_info(s, seg, sec, &flags);
-            pir_bb_fixed16(&out, sec);
-            pir_bb_fixed16(&out, seg);
-            pir_bb_u64_le(&out, sec_vmaddr[oi]);
-            pir_bb_u64_le(&out, s->len);
-            pir_bb_u32_le(&out, sec_fileoff[oi]);
-            pir_bb_u32_le(&out, sec_p2al[oi]);
-            pir_bb_u32_le(&out, rel_fileoff[oi]);
-            pir_bb_u32_le(&out, (uint32_t)(rel_bufs[oi].len / 8u));
-            pir_bb_u32_le(&out, flags);
-            pir_bb_u32_le(&out, 0u); /* reserved1 */
-            pir_bb_u32_le(&out, 0u); /* reserved2 */
-            pir_bb_u32_le(&out, 0u); /* reserved3 */
+            for (uint32_t ni = 0u; ni < nsec; ++ni) {
+                uint32_t oi = sec_order[ni];
+                const PirObjSec *s = &obj->secs[oi];
+                char seg[17], sec[17];
+                uint32_t flags = 0u;
+                (void)macho_sec_info(s, seg, sec, &flags);
+                pir_bb_fixed16(&out, sec);
+                pir_bb_fixed16(&out, seg);
+                pir_bb_u64_le(&out, sec_vmaddr[oi]);
+                pir_bb_u64_le(&out, s->len);
+                pir_bb_u32_le(&out, sec_fileoff[oi]);
+                pir_bb_u32_le(&out, sec_p2al[oi]);
+                pir_bb_u32_le(&out, rel_fileoff[oi]);
+                pir_bb_u32_le(&out, (uint32_t)(rel_bufs[oi].len / 8u));
+                pir_bb_u32_le(&out, flags);
+                pir_bb_u32_le(&out, 0u); /* reserved1 */
+                pir_bb_u32_le(&out, 0u); /* reserved2 */
+                pir_bb_u32_le(&out, 0u); /* reserved3 */
+            }
+
+            /* 2. LC_BUILD_VERSION (macOS 14.0 minos, 14.0 sdk) */
+            pir_bb_u32_le(&out, MACHO_LC_BUILD_VERSION);
+            pir_bb_u32_le(&out, build_cmdsize);
+            pir_bb_u32_le(&out, MACHO_PLATFORM_MACOS);
+            pir_bb_u32_le(&out, 0x000E0000u); /* minos 14.0.0 */
+            pir_bb_u32_le(&out, 0x000E0000u); /* sdk 14.0.0 */
+            pir_bb_u32_le(&out, 0u);          /* ntools */
+
+            /* 3. LC_SYMTAB */
+            pir_bb_u32_le(&out, MACHO_LC_SYMTAB);
+            pir_bb_u32_le(&out, sym_cmdsize);
+            pir_bb_u32_le(&out, symoff);
+            pir_bb_u32_le(&out, n_local + n_extdef + n_undef);
+            pir_bb_u32_le(&out, stroff);
+            pir_bb_u32_le(&out, (uint32_t)strtab.len);
+
+            /* 4. LC_DYSYMTAB */
+            pir_bb_u32_le(&out, MACHO_LC_DYSYMTAB);
+            pir_bb_u32_le(&out, dysym_cmdsize);
+            pir_bb_u32_le(&out, 0u);                 /* ilocalsym */
+            pir_bb_u32_le(&out, n_local);            /* nlocalsym */
+            pir_bb_u32_le(&out, n_local);            /* iextdefsym */
+            pir_bb_u32_le(&out, n_extdef);           /* nextdefsym */
+            pir_bb_u32_le(&out, n_local + n_extdef); /* iundefsym */
+            pir_bb_u32_le(&out, n_undef);            /* nundefsym */
+            pir_bb_zeros(&out, 48u);                 /* remaining 12 uint32_t fields = 0 */
+
+            pir_bb_append(&out, body.data, body.len);
+            ok = pir_obj_write_file(output_path, out.data, out.len);
         }
-
-        /* 2. LC_BUILD_VERSION (macOS 14.0 minos, 14.0 sdk) */
-        pir_bb_u32_le(&out, MACHO_LC_BUILD_VERSION);
-        pir_bb_u32_le(&out, build_cmdsize);
-        pir_bb_u32_le(&out, MACHO_PLATFORM_MACOS);
-        pir_bb_u32_le(&out, 0x000E0000u); /* minos 14.0.0 */
-        pir_bb_u32_le(&out, 0x000E0000u); /* sdk 14.0.0 */
-        pir_bb_u32_le(&out, 0u);          /* ntools */
-
-        /* 3. LC_SYMTAB */
-        pir_bb_u32_le(&out, MACHO_LC_SYMTAB);
-        pir_bb_u32_le(&out, sym_cmdsize);
-        pir_bb_u32_le(&out, symoff);
-        pir_bb_u32_le(&out, n_local + n_extdef + n_undef);
-        pir_bb_u32_le(&out, stroff);
-        pir_bb_u32_le(&out, (uint32_t)strtab.len);
-
-        /* 4. LC_DYSYMTAB */
-        pir_bb_u32_le(&out, MACHO_LC_DYSYMTAB);
-        pir_bb_u32_le(&out, dysym_cmdsize);
-        pir_bb_u32_le(&out, 0u);                 /* ilocalsym */
-        pir_bb_u32_le(&out, n_local);            /* nlocalsym */
-        pir_bb_u32_le(&out, n_local);            /* iextdefsym */
-        pir_bb_u32_le(&out, n_extdef);           /* nextdefsym */
-        pir_bb_u32_le(&out, n_local + n_extdef); /* iundefsym */
-        pir_bb_u32_le(&out, n_undef);            /* nundefsym */
-        pir_bb_zeros(&out, 48u);                 /* remaining 12 uint32_t fields = 0 */
-
-        pir_bb_append(&out, body.data, body.len);
-        ok = pir_obj_write_file(output_path, out.data, out.len);
     }
 
     pir_obj_free_section_clones(sec_copies, nsec);

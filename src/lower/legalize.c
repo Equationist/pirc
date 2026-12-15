@@ -664,41 +664,18 @@ bool pir_legalize_optional_ops(PirModule *mod, const PirTargetSpec *target, PirD
                     bool s32 = (fty.kind == PIR_TYPE_SCALAR && fty.u.scalar == PIR_SCALAR_F32);
                     PirScalarType dsc = copy.ty.u.scalar;
                     bool is_s = (copy.op == PIR_OP_FPTOSI);
-                    double dmin = 0.0, dmax_excl = 0.0;
-                    if (is_s) {
-                        if (dsc == PIR_SCALAR_I8)       { dmin = -128.0; dmax_excl = 128.0; }
-                        else if (dsc == PIR_SCALAR_I16) { dmin = -32768.0; dmax_excl = 32768.0; }
-                        else if (dsc == PIR_SCALAR_I32) { dmin = -2147483648.0; dmax_excl = 2147483648.0; }
-                        else                            { dmin = -9223372036854775808.0; dmax_excl = 9223372036854775808.0; }
-                    } else {
-                        dmin = 0.0;
-                        if (dsc == PIR_SCALAR_I8)       { dmax_excl = 256.0; }
-                        else if (dsc == PIR_SCALAR_I16) { dmax_excl = 65536.0; }
-                        else if (dsc == PIR_SCALAR_I32) { dmax_excl = 4294967296.0; }
-                        else                            { dmax_excl = 18446744073709551616.0; }
-                    }
-                    double dmin_m1 = dmin - 1.0;
-                    bool use_ule = s32 ? ((float)dmin_m1 < (float)dmin) : (dmin_m1 < dmin);
-                    double dlo_cmp = use_ule ? dmin_m1 : dmin;
-                    uint64_t bmin = 0u, bmax = 0u;
-                    if (s32) {
-                        float fmin = (float)dlo_cmp, fmax = (float)dmax_excl;
-                        uint32_t umin = 0u, umax = 0u;
-                        memcpy(&umin, &fmin, 4u); memcpy(&umax, &fmax, 4u);
-                        bmin = (uint64_t)umin; bmax = (uint64_t)umax;
-                    } else {
-                        memcpy(&bmin, &dlo_cmp, 8u); memcpy(&bmax, &dmax_excl, 8u);
-                    }
+                    PirFpToIntBounds bnd;
+                    pir_fp_to_int_bounds(dsc, is_s, s32, true, &bnd);
                     PirOperand fop = copy.operands[0];
                     fop.has_explicit_type = false;
-                    PirOperand lo_op = pir_op_imm_f(bmin, fty);
-                    PirOperand hi_op = pir_op_imm_f(bmax, fty);
+                    PirOperand lo_op = pir_op_imm_f(bnd.lo_bits, fty);
+                    PirOperand hi_op = pir_op_imm_f(bnd.hi_bits, fty);
                     if (s32) {
-                        lo_op.u.imm_float.f32_bits = (uint32_t)bmin; lo_op.u.imm_float.has_f32_bits = true;
-                        hi_op.u.imm_float.f32_bits = (uint32_t)bmax; hi_op.u.imm_float.has_f32_bits = true;
+                        lo_op.u.imm_float.f32_bits = (uint32_t)bnd.lo_bits; lo_op.u.imm_float.has_f32_bits = true;
+                        hi_op.u.imm_float.f32_bits = (uint32_t)bnd.hi_bits; hi_op.u.imm_float.has_f32_bits = true;
                     }
                     PirValueId too_lo = pir_lower_emit_bin(mod, fn, b, &new_insts,
-                                                           use_ule ? PIR_OP_FCMP_ULE : PIR_OP_FCMP_ULT,
+                                                           bnd.use_le ? PIR_OP_FCMP_ULE : PIR_OP_FCMP_ULT,
                                                            fty, 0u, fop, lo_op, ln, lc, PIR_INVALID_ID);
                     PirValueId too_hi = pir_lower_emit_bin(mod, fn, b, &new_insts,
                                                            PIR_OP_FCMP_OGE,

@@ -243,6 +243,21 @@ static void m68k_hoist_loop_ptrs_to_aregs(MFunc *mf, const uint32_t *blk_w,
                         ext_preds[tgt]++;
                         u_pred[tgt] = b;
                     }
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dtgt = m68k_resolve_tramp(mf, jt->default_blk);
+                    if (dtgt < nb && dtgt != b) {
+                        ext_preds[dtgt]++;
+                        u_pred[dtgt] = b;
+                    }
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t tgt = m68k_resolve_tramp(mf, jt->targets[s]);
+                        if (tgt < nb && tgt != b) {
+                            ext_preds[tgt]++;
+                            u_pred[tgt] = b;
+                        }
+                    }
                 }
             }
         }
@@ -418,11 +433,22 @@ static bool m68k_blk_dominates(const MFunc *mf, uint32_t dom_b, uint32_t target_
             if (ins->op == MI_NOP) continue;
             if (ins->op == MI_T2_B || ins->op == MI_T2_RET || ins->op == MI_T2_TRAP ||
                 ins->op == MI_T2_SWITCH_TBL) ends_uncond = true;
-            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            for (uint8_t k = 0u; k < ins->op_count && !avoids; ++k) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = m68k_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t == target_b) { avoids = true; break; }
                     if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = m68k_resolve_tramp(mf, jt->default_blk);
+                    if (dt == target_b) { avoids = true; break; }
+                    if (dt < nb && !vis[dt]) { vis[dt] = 1u; stk[sp++] = dt; }
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = m68k_resolve_tramp(mf, jt->targets[s]);
+                        if (t == target_b) { avoids = true; break; }
+                        if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
+                    }
                 }
             }
             if (avoids) break;
@@ -458,6 +484,15 @@ static void m68k_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = m68k_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t < nb) pred_off[t + 1u]++;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = m68k_resolve_tramp(mf, jt->default_blk);
+                    if (dt < nb) pred_off[dt + 1u]++;
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = m68k_resolve_tramp(mf, jt->targets[s]);
+                        if (t < nb) pred_off[t + 1u]++;
+                    }
                 }
             }
         }
@@ -469,10 +504,11 @@ static void m68k_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
     for (uint32_t b = 0u; b < nb; ++b) pred_off[b + 1u] += pred_off[b];
     uint32_t total_edges = pred_off[nb];
     uint32_t *preds = total_edges ? (uint32_t *)malloc(total_edges * sizeof(uint32_t)) : NULL;
-    uint32_t *cur   = (uint32_t *)calloc(nb, sizeof(uint32_t));
-    uint8_t  *in_lp = (uint8_t *)malloc(nb);
-    uint32_t *stk   = (uint32_t *)malloc(nb * sizeof(uint32_t));
-    if ((total_edges && !preds) || !cur || !in_lp || !stk) abort();
+    uint32_t *cur        = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint8_t  *in_lp      = (uint8_t *)malloc(nb);
+    uint32_t *stk        = (uint32_t *)malloc(nb * sizeof(uint32_t));
+    uint32_t *seen_stamp = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    if ((total_edges && !preds) || !cur || !in_lp || !stk || !seen_stamp) abort();
     memcpy(cur, pred_off, nb * sizeof(uint32_t));
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
@@ -486,6 +522,15 @@ static void m68k_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = m68k_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t < nb) preds[cur[t]++] = b;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = m68k_resolve_tramp(mf, jt->default_blk);
+                    if (dt < nb) preds[cur[dt]++] = b;
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = m68k_resolve_tramp(mf, jt->targets[s]);
+                        if (t < nb) preds[cur[t]++] = b;
+                    }
                 }
             }
         }
@@ -508,12 +553,25 @@ static void m68k_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
         }
         if (live == 1u && only_b) continue;
 
+        uint32_t stamp = b + 1u;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                uint32_t ncand = 0u;
+                const MJTable *jt = NULL;
                 if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t hdr = m68k_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (hdr < nb && m68k_blk_dominates(mf, hdr, b)) {
+                    ncand = 1u;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    ncand = 1u + jt->num_entries;
+                }
+                for (uint32_t ci = 0u; ci < ncand; ++ci) {
+                    uint32_t raw_t = jt ? ((ci == 0u) ? jt->default_blk : jt->targets[ci - 1u])
+                                        : ins->ops[k].u.block_id;
+                    uint32_t hdr = m68k_resolve_tramp(mf, raw_t);
+                    if (hdr < nb && seen_stamp[hdr] != stamp && m68k_blk_dominates(mf, hdr, b)) {
+                        seen_stamp[hdr] = stamp;
                         /* Natural loop for backedge b -> hdr: backward DFS from b stopping at hdr. */
                         memset(in_lp, 0, nb);
                         in_lp[hdr] = 1u;
@@ -540,6 +598,7 @@ static void m68k_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
     free(cur);
     free(in_lp);
     free(stk);
+    free(seen_stamp);
 }
 
 bool pir_m68k_frame_lower(MFunc *mf, PirDiag *diag) {

@@ -14,8 +14,7 @@ static bool is_valist_type(PirType t) {
 }
 
 static uint32_t va_ptr_align(const PirTargetSpec *target) {
-    return (target->arch == PIR_ARCH_AVR) ? 1u
-         : (target->ptr_bytes > 0u ? (uint32_t)target->ptr_bytes : 8u);
+    return pir_target_ptr_align(target);
 }
 
 static void plan_va_arg(const PirModule *mod, const PirTargetSpec *target,

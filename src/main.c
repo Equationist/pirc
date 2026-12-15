@@ -185,7 +185,7 @@ static void exec_asm_cc(const char *cc, const char *triple,
         snprintf(target_flag, sizeof(target_flag), "--target=%s", triple);
         argv[n++] = target_flag;
     }
-    for (size_t i = 0u; i < n_extra && n + 6u < sizeof(argv) / sizeof(argv[0]); ++i) {
+    for (size_t i = 0u; i < n_extra && n + 7u < sizeof(argv) / sizeof(argv[0]); ++i) {
         if (extra[i]) argv[n++] = extra[i];
     }
     argv[n++] = "-x";
@@ -234,6 +234,39 @@ static const CrossAsmDesc CROSS_ASM_TABLE[] = {
       { "-mabi=lp64d", "-mlsx", "-fno-pic", NULL, NULL } },
 };
 
+static bool is_native_host_target(const PirTargetSpec *target) {
+    if (!target) return false;
+#if defined(__linux__) && defined(__aarch64__)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64;
+#elif defined(__linux__) && defined(__x86_64__)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64;
+#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64;
+#elif defined(__linux__) && defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_PPC64;
+#elif defined(__linux__) && defined(__s390x__)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_S390X;
+#elif defined(__linux__) && defined(__loongarch64)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_LOONGARCH64;
+#elif defined(__FreeBSD__) && defined(__aarch64__)
+    return target->os == PIR_OS_FREEBSD && target->arch == PIR_ARCH_ARM64;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    return target->os == PIR_OS_FREEBSD && target->arch == PIR_ARCH_X86_64;
+#elif defined(__OpenBSD__) && defined(__aarch64__)
+    return target->os == PIR_OS_OPENBSD && target->arch == PIR_ARCH_ARM64;
+#elif defined(__OpenBSD__) && defined(__x86_64__)
+    return target->os == PIR_OS_OPENBSD && target->arch == PIR_ARCH_X86_64;
+#elif defined(__NetBSD__) && defined(__aarch64__)
+    return target->os == PIR_OS_NETBSD && target->arch == PIR_ARCH_ARM64;
+#elif defined(__NetBSD__) && defined(__x86_64__)
+    return target->os == PIR_OS_NETBSD && target->arch == PIR_ARCH_X86_64;
+#elif defined(__DragonFly__) && defined(__x86_64__)
+    return target->os == PIR_OS_DRAGONFLY && target->arch == PIR_ARCH_X86_64;
+#else
+    return false;
+#endif
+}
+
 static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                             const PirTargetSpec *target) {
     pid_t pid = fork();
@@ -247,6 +280,23 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             const char *extra[2] = { "-arch",
                                      (target->arch == PIR_ARCH_X86_64) ? "x86_64" : "arm64" };
             exec_asm_cc("cc", NULL, extra, 2u, asm_path, obj_path);
+            _exit(127);
+        }
+        if (target && is_native_host_target(target)) {
+            const char *native_extra[1] = { NULL };
+            size_t n_native = 0u;
+            if (target->arch == PIR_ARCH_S390X) {
+                native_extra[0] = "-march=z13";
+                n_native = 1u;
+            } else if (target->arch == PIR_ARCH_LOONGARCH64) {
+                native_extra[0] = "-mlsx";
+                n_native = 1u;
+            } else if (target->arch == PIR_ARCH_PPC64) {
+                native_extra[0] = "-mcpu=pwr8";
+                n_native = 1u;
+            }
+            exec_asm_cc("cc", NULL, n_native > 0u ? native_extra : NULL,
+                        n_native, asm_path, obj_path);
             _exit(127);
         }
         if (target) {
@@ -298,27 +348,6 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 execlp(m68k_as, m68k_as, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
                 _exit(127);
             }
-#if defined(__linux__) && defined(__aarch64__)
-            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_ARM64) {
-                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
-                _exit(127);
-            }
-#elif defined(__linux__) && defined(__x86_64__)
-            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_X86_64) {
-                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
-                _exit(127);
-            }
-#elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
-            if (target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64) {
-                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
-                _exit(127);
-            }
-#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
-            if (pir_os_is_bsd(target->os)) {
-                exec_asm_cc("cc", NULL, NULL, 0u, asm_path, obj_path);
-                _exit(127);
-            }
-#endif
             if (target->os == PIR_OS_WINDOWS || pir_os_is_bsd(target->os) ||
                 target->os == PIR_OS_BAREMETAL) {
                 const char *cc = resolve_cross_cc(
@@ -505,10 +534,23 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (target_override) {
+    if (target_override && strcmp(target_override, "generic") != 0) {
         PirTargetSpec chk_spec;
         if (!pir_target_from_triple(target_override, &chk_spec)) {
             fprintf(stderr, "pirc: invalid or unsupported target triple '%s'\n", target_override);
+            return 1;
+        }
+    }
+
+    if (unwind_model) {
+        if (strcmp(unwind_model, "shadow_stack") != 0 &&
+            strcmp(unwind_model, "table") != 0) {
+            fprintf(stderr, "pirc: unknown unwind model '%s' (expected shadow_stack or table)\n",
+                    unwind_model);
+            return 1;
+        }
+        if (strcmp(unwind_model, "table") == 0 && do_interp) {
+            fprintf(stderr, "pirc: '--interp' does not support '--unwind=table' (use '--unwind=shadow_stack')\n");
             return 1;
         }
     }
@@ -599,30 +641,19 @@ int main(int argc, char **argv) {
         if (unwind_model) {
             if (strcmp(unwind_model, "shadow_stack") == 0) {
                 tspec.caps.unwind_model = PIR_UNWIND_SHADOW_STACK;
-            } else if (strcmp(unwind_model, "table") == 0) {
-                if (do_interp) {
-                    fprintf(stderr, "pirc: '--interp' does not support '--unwind=table' (use '--unwind=shadow_stack')\n");
-                    rc = 1;
-                    goto cleanup;
-                }
+            } else {
                 if (tspec.arch != PIR_ARCH_ARM64 && tspec.arch != PIR_ARCH_X86_64) {
                     fprintf(stderr, "pirc: '--unwind=table' is supported on aarch64 and x86_64 targets\n");
                     rc = 1;
                     goto cleanup;
                 }
                 tspec.caps.unwind_model = PIR_UNWIND_TABLE;
-            } else {
-                fprintf(stderr, "pirc: unknown unwind model '%s' (expected shadow_stack or table)\n",
-                        unwind_model);
-                rc = 1;
-                goto cleanup;
             }
         }
         target_ptr = &tspec;
     } else {
-        if (target_override || (do_print && triple)) {
-            fprintf(stderr, "pirc: invalid or unsupported target triple '%s'\n",
-                    triple ? triple : "(null)");
+        if (triple && (target_override || do_print)) {
+            fprintf(stderr, "pirc: invalid or unsupported target triple '%s'\n", triple);
             rc = 1;
             goto cleanup;
         }

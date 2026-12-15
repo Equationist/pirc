@@ -67,6 +67,11 @@ bool pir_abi_arm32_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
+        return true;
+    }
 
     PirType hfa_base = pir_type_scalar(PIR_SCALAR_VOID);
     uint32_t hfa_cnt = 0u;
@@ -96,6 +101,8 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                          const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+    /* AAPCS32 §6.5: variadic functions always use the Base Standard (no VFP arg regs). */
+    bool use_vfp = target->caps.has_hw_fp && !st->is_variadic;
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirType agg_ty = pd->abi_type;
@@ -105,11 +112,19 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
+        if (pir_abi_is_forced_memory(mod, agg_ty)) {
+            out->kind = PIR_ABI_INDIRECT;
+            if (st->gp_used < 4u) {
+                out->gp_used = 1u;
+                st->gp_used++;
+            }
+            return true;
+        }
 
-        /* Hard-float HFA (1..4 f32 or 1..4 f64) */
+        /* Hard-float non-variadic HFA (1..4 f32 or 1..4 f64) */
         PirType hfa_base = pir_type_scalar(PIR_SCALAR_VOID);
         uint32_t hfa_cnt = 0u;
-        if (arm32_detect_hfa(mod, target, agg_ty, &hfa_base, &hfa_cnt)) {
+        if (use_vfp && arm32_detect_hfa(mod, target, agg_ty, &hfa_base, &hfa_cnt)) {
             uint32_t slots_per = (hfa_base.u.scalar == PIR_SCALAR_F64) ? 2u : 1u;
             bool in_regs = arm32_alloc_vfp_slots(&st->fp_used, hfa_cnt * slots_per, slots_per);
             out->kind        = PIR_ABI_DIRECT;
@@ -191,7 +206,7 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                 out->kind      = PIR_ABI_DIRECT;
                 out->reg_count = 1u;
                 out->regs[0]   = ty;
-                if (target->caps.has_hw_fp) {
+                if (use_vfp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 1u, 1u)) {
                         out->fp_used = 1u;
                     } else {
@@ -208,7 +223,7 @@ bool pir_abi_arm32_param(const PirModule *mod, const PirTargetSpec *target,
                 out->reg_count   = 1u;
                 out->regs[0]     = ty;
                 out->stack_align = 8u;
-                if (target->caps.has_hw_fp) {
+                if (use_vfp) {
                     if (arm32_alloc_vfp_slots(&st->fp_used, 2u, 2u)) {
                         out->fp_used = 1u;
                     } else {

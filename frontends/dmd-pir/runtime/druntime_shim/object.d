@@ -665,7 +665,19 @@ bool _d_aaEqual(T : V[K], K, V)(T a, T b) @trusted
     void* ra = *cast(void**)&a;
     void* rb = *cast(void**)&b;
     if (ra is rb) return true;
-    if (_d_aa_len(ra) != _d_aa_len(rb)) return false;
+    size_t la = _d_aa_len(ra);
+    if (la != _d_aa_len(rb)) return false;
+    if (la == 0) return true;
+    size_t idx = 0;
+    void* kp = null;
+    void* vp = null;
+    while (_d_aa_iter(ra, &idx, &kp, &vp) != 0)
+    {
+        K k = *cast(K*)kp;
+        V* bp = _d_aaIn(b, k);
+        if (bp is null) return false;
+        if (*cast(V*)vp != *bp) return false;
+    }
     return true;
 }
 

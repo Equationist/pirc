@@ -32,18 +32,16 @@ typedef struct {
     uint32_t        local_seq;
     bool            use_short_br; /* func safely fits in +/-128-word Bcc range */
     bool            use_bra;      /* func safely fits in +/-1024-word BRA range */
-    /* Intra-block FSR0 value tracking: FSR0 == fsr0_base + fsr0_disp. */
-    bool            fsr0_valid;
-    MPReg           fsr0_base;
-    int16_t         fsr0_disp;
+    /* Intra-block FSR0 value tracking: FSR0 == fsr0.base + fsr0.disp. */
+    PicFsr0State    fsr0;
 } Pic18AsmCtx;
 
 static void fsr0_invalidate_all(Pic18AsmCtx *ctx) {
-    ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_all(&ctx->fsr0);
 }
 
 static void fsr0_invalidate_reg(Pic18AsmCtx *ctx, MPReg r) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == r) ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_reg(&ctx->fsr0, r);
 }
 
 static bool pic18_needs_sym_quote(const char *name) {
@@ -176,30 +174,38 @@ static void emit_addi(FILE *out, MPReg d, MPReg s, uint16_t k, uint8_t w) {
     }
 }
 
-/* Load FSR0 = base + disp (16-bit). */
-static void emit_load_fsr0(FILE *out, Pic18AsmCtx *ctx, MPReg base, int16_t disp) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0_disp;
-        if (delta == 0) return;
-        if (delta == 1) {
-            fputs("\tMOVF POSTINC0, W\n", out);
-            ctx->fsr0_disp = disp;
+/* Load FSR0 = base + disp (16-bit).
+ * When is_volatile or ctx->fsr0.was_volatile is set, never step FSR0 via
+ * MOVF POSTINC0/POSTDEC0, W because that performs a real hardware read! */
+static void emit_load_fsr0(FILE *out, Pic18AsmCtx *ctx, MPReg base, int16_t disp,
+                           bool is_volatile) {
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0.disp;
+        if (delta == 0) {
+            if (is_volatile) ctx->fsr0.was_volatile = true;
             return;
         }
-        if (delta == -1) {
-            fputs("\tMOVF POSTDEC0, W\n", out);
-            ctx->fsr0_disp = disp;
-            return;
-        }
-        if (delta == 2) {
-            fputs("\tMOVF POSTINC0, W\n\tMOVF POSTINC0, W\n", out);
-            ctx->fsr0_disp = disp;
-            return;
-        }
-        if (delta == -2) {
-            fputs("\tMOVF POSTDEC0, W\n\tMOVF POSTDEC0, W\n", out);
-            ctx->fsr0_disp = disp;
-            return;
+        if (!is_volatile && !ctx->fsr0.was_volatile) {
+            if (delta == 1) {
+                fputs("\tMOVF POSTINC0, W\n", out);
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == -1) {
+                fputs("\tMOVF POSTDEC0, W\n", out);
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == 2) {
+                fputs("\tMOVF POSTINC0, W\n\tMOVF POSTINC0, W\n", out);
+                ctx->fsr0.disp = disp;
+                return;
+            }
+            if (delta == -2) {
+                fputs("\tMOVF POSTDEC0, W\n\tMOVF POSTDEC0, W\n", out);
+                ctx->fsr0.disp = disp;
+                return;
+            }
         }
     }
     uint16_t d = (uint16_t)disp;
@@ -216,12 +222,14 @@ static void emit_load_fsr0(FILE *out, Pic18AsmCtx *ctx, MPReg base, int16_t disp
                     (unsigned)lo, rlo(base), (unsigned)hi, rhi(base));
         }
     }
-    ctx->fsr0_valid = true;
-    ctx->fsr0_base  = base;
-    ctx->fsr0_disp  = disp;
+    ctx->fsr0.valid        = true;
+    ctx->fsr0.was_volatile = is_volatile;
+    ctx->fsr0.base         = base;
+    ctx->fsr0.disp         = disp;
 }
 
-static void emit_load(FILE *out, Pic18AsmCtx *ctx, MPReg dst, MPReg base, int16_t disp, uint8_t w) {
+static void emit_load(FILE *out, Pic18AsmCtx *ctx, MPReg dst, MPReg base, int16_t disp,
+                      uint8_t w, bool is_volatile) {
     /* Fast path: FSR1 (SP) or FSR2 (FP) with signed 8-bit disp uses INDF/PLUSW! */
     if ((base == PIC_SP || base == PIC_FP) &&
         disp >= -128 && disp <= (w == 1u ? 127 : 126)) {
@@ -248,8 +256,8 @@ static void emit_load(FILE *out, Pic18AsmCtx *ctx, MPReg dst, MPReg base, int16_
     }
     /* Fast path: if FSR0 already tracks `base`, use PLUSW0 for offsets in [-128..+126]
      * when outside +/-2 of current FSR0 (keeps FSR0 hot across struct/array fields!). */
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if ((rel < -2 || rel > 2) && rel >= -128 && rel <= (w == 1u ? 127 : 126)) {
             fprintf(out, "\tMOVLW %u\n\tMOVF PLUSW0, W\n\tMOVWF %s\n",
                     (unsigned)(uint8_t)(int8_t)rel, rlo(dst));
@@ -261,17 +269,18 @@ static void emit_load(FILE *out, Pic18AsmCtx *ctx, MPReg dst, MPReg base, int16_
             return;
         }
     }
-    emit_load_fsr0(out, ctx, base, disp);
+    emit_load_fsr0(out, ctx, base, disp, is_volatile);
     if (w == 1u) {
         fprintf(out, "\tMOVFF INDF0, %s\n", rlo(dst));
     } else {
         fprintf(out, "\tMOVFF POSTINC0, %s\n\tMOVFF INDF0, %s\n", rlo(dst), rhi(dst));
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
     fsr0_invalidate_reg(ctx, dst);
 }
 
-static void emit_store(FILE *out, Pic18AsmCtx *ctx, MPReg src, MPReg base, int16_t disp, uint8_t w) {
+static void emit_store(FILE *out, Pic18AsmCtx *ctx, MPReg src, MPReg base, int16_t disp,
+                       uint8_t w, bool is_volatile) {
     if ((base == PIC_SP || base == PIC_FP) &&
         disp >= -128 && disp <= (w == 1u ? 127 : 126)) {
         const char *pw = (base == PIC_SP) ? "PLUSW1" : "PLUSW2";
@@ -291,8 +300,8 @@ static void emit_store(FILE *out, Pic18AsmCtx *ctx, MPReg src, MPReg base, int16
         }
         return;
     }
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if ((rel < -2 || rel > 2) && rel >= -128 && rel <= (w == 1u ? 127 : 126)) {
             fprintf(out, "\tMOVLW %u\n\tMOVFF %s, PLUSW0\n",
                     (unsigned)(uint8_t)(int8_t)rel, rlo(src));
@@ -303,12 +312,12 @@ static void emit_store(FILE *out, Pic18AsmCtx *ctx, MPReg src, MPReg base, int16
             return;
         }
     }
-    emit_load_fsr0(out, ctx, base, disp);
+    emit_load_fsr0(out, ctx, base, disp, is_volatile);
     if (w == 1u) {
         fprintf(out, "\tMOVFF %s, INDF0\n", rlo(src));
     } else {
         fprintf(out, "\tMOVFF %s, POSTINC0\n\tMOVFF %s, INDF0\n", rlo(src), rhi(src));
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
 }
 
@@ -736,11 +745,13 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
         }
 
         case MI_AVR_LD:
-            emit_load(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, (int16_t)ins->ops[2].u.imm, w);
+            emit_load(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                      (int16_t)ins->ops[2].u.imm, w, ins->is_volatile);
             return;
 
         case MI_AVR_ST:
-            emit_store(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, (int16_t)ins->ops[2].u.imm, w);
+            emit_store(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg,
+                       (int16_t)ins->ops[2].u.imm, w, ins->is_volatile);
             return;
 
         case MI_AVR_PUSH: {
@@ -978,13 +989,13 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
 
         case MI_AVR_ATOMIC_LD:
             emit_irq_save_disable(out);
-            emit_load(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_load(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w, true);
             emit_irq_restore(out);
             return;
 
         case MI_AVR_ATOMIC_ST:
             emit_irq_save_disable(out);
-            emit_store(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w);
+            emit_store(out, ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, w, true);
             emit_irq_restore(out);
             return;
 
@@ -994,7 +1005,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
             MPReg d = ins->ops[0].u.preg, ptr = ins->ops[1].u.preg, val = ins->ops[2].u.preg;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
             /* Load old value into AT0:AT1. */
-            emit_load_fsr0(out, ctx, ptr, 0);
+            emit_load_fsr0(out, ctx, ptr, 0, true);
             if (w == 1u) fprintf(out, "\tMOVFF INDF0, AT0\n");
             else         fprintf(out, "\tMOVFF POSTINC0, AT0\n\tMOVFF INDF0, AT1\n");
             /* Compute new value in AT2:AT3. */
@@ -1055,7 +1066,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
             }
             /* Store AT2:AT3 back to *ptr and return old AT0:AT1 in d. */
             fsr0_invalidate_all(ctx);
-            emit_load_fsr0(out, ctx, ptr, 0);
+            emit_load_fsr0(out, ctx, ptr, 0, true);
             if (w == 1u) {
                 fprintf(out, "\tMOVFF AT2, INDF0\n\tMOVFF AT0, %s\n", rlo(d));
             } else {
@@ -1074,7 +1085,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
             MPReg ptr = ins->ops[2].u.preg, exp = ins->ops[3].u.preg, des = ins->ops[4].u.preg;
             uint32_t neq = ctx->local_seq++;
             uint32_t end = ctx->local_seq++;
-            emit_load_fsr0(out, ctx, ptr, 0);
+            emit_load_fsr0(out, ctx, ptr, 0, true);
             if (w == 1u) {
                 fprintf(out, "\tMOVFF INDF0, %s\n\tCLRF %s\n", rlo(d_old), rhi(d_old));
                 fprintf(out, "\tMOVF %s, W\n\tCPFSEQ %s\n\tBRA %scas_%u\n", rlo(exp), rlo(d_old), lp, neq);
@@ -1084,7 +1095,7 @@ static void emit_inst(FILE *out, Pic18AsmCtx *ctx, const PirTargetSpec *target,
                 fprintf(out, "\tMOVF %s, W\n\tCPFSEQ %s\n\tBRA %scas_%u\n", rlo(exp), rlo(d_old), lp, neq);
                 fprintf(out, "\tMOVF %s, W\n\tCPFSEQ %s\n\tBRA %scas_%u\n", rhi(exp), rhi(d_old), lp, neq);
                 fsr0_invalidate_all(ctx);
-                emit_load_fsr0(out, ctx, ptr, 0);
+                emit_load_fsr0(out, ctx, ptr, 0, true);
                 fprintf(out, "\tMOVFF %s, POSTINC0\n\tMOVFF %s, INDF0\n", rlo(des), rhi(des));
             }
             fprintf(out, "\tMOVLW 1\n\tMOVWF %s\n\tCLRF %s\n\tBRA %scas_%u\n", rlo(d_ok), rhi(d_ok), lp, end);
@@ -1241,25 +1252,7 @@ static bool pic18_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
                 continue;
             }
             emit_inst(out, ctx, target, mf, ins, lp);
-            /* Maintain airtight FSR0 tracking: invalidate if ins modifies fsr0_base or FSR0. */
-            if (ins->op == MI_AVR_CALL || ins->op == MI_AVR_ICALL || ins->op == MI_AVR_SWITCH_TBL ||
-                ins->op == MI_AVR_JMP || ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z ||
-                ins->op == MI_AVR_BR_CMP || ins->op == MI_AVR_RET || ins->op == MI_AVR_TRAP) {
-                fsr0_invalidate_all(ctx);
-            } else if (ins->op == MI_AVR_PUSH || ins->op == MI_AVR_POP ||
-                       ins->op == MI_AVR_OUT_SP || ins->op == MI_AVR_ADJ_SP) {
-                fsr0_invalidate_reg(ctx, PIC_SP);
-                if (ins->op == MI_AVR_POP && ins->op_count >= 1u) {
-                    fsr0_invalidate_reg(ctx, ins->ops[0].u.preg);
-                }
-            } else if (ins->op != MI_AVR_LD && ins->op != MI_AVR_ST &&
-                       ins->op != MI_AVR_ATOMIC_LD && ins->op != MI_AVR_ATOMIC_ST) {
-                for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-                        fsr0_invalidate_reg(ctx, ins->ops[k].u.preg);
-                    }
-                }
-            }
+            pic_fsr0_post_inst(&ctx->fsr0, ins);
         }
     }
 

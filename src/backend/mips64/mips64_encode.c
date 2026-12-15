@@ -1217,74 +1217,91 @@ static bool mips64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, c
     ctx->blk_redir = blk_redir;
 
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
-    uint64_t fn_start = cur_pos(ctx);
+    uint64_t fn_start           = cur_pos(ctx);
+    uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;
     uint32_t fn_sym   = pir_obj_define_sym(ctx->obj, fn->name, false, ctx->cur_sec,
                                            fn_start, 0u, mips64_bind(fn->linkage), PIR_SYM_FUNC);
 
     uint64_t *blk_off = (uint64_t *)calloc(mf->blocks.len + 1u, sizeof(uint64_t));
     uint32_t *blk_sym = (uint32_t *)malloc((mf->blocks.len + 1u) * sizeof(uint32_t));
     if (!blk_off || !blk_sym) abort();
-    for (uint32_t b = 0u; b <= mf->blocks.len; ++b) blk_sym[b] = UINT32_MAX;
 
     bool ok = true;
-    for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
-        if (blk_skip && blk_skip[b]) continue;
-        blk_off[b] = cur_pos(ctx);
-        uint32_t next_live = UINT32_MAX;
-        for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
-            if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            ctx->obj->secs[ctx->cur_sec].len       = fn_start;
+            ctx->obj->secs[ctx->cur_sec].reloc_len = cur_sec_reloc_snap;
+            ctx->need_branch_relax                 = true;
         }
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_RV32_J && j + 1u == blk->insts.len &&
-                redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
-                continue;
-            }
-            ok = encode_inst(ctx, mf, ins);
-        }
-    }
+        for (uint32_t b = 0u; b <= mf->blocks.len; ++b) blk_sym[b] = UINT32_MAX;
+        ctx->fix_len = 0u;
+        ok = true;
 
-    for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
-        const MJTable *jt = &mf->jtables.data[j];
-        pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
-        uint64_t jt_base = cur_pos(ctx);
-        char jn[64];
-        snprintf(jn, sizeof(jn), ".LJT_%u_%u", mf->fn_index, j);
-        pir_obj_define_sym(ctx->obj, jn, true, ctx->cur_sec, jt_base,
-                           (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
-        for (uint32_t k = 0u; k < jt->num_entries; ++k) {
-            uint64_t ep = cur_pos(ctx);
-            emit32(ctx, 0u);
-            add_fixup(ctx, M64_FIX_JT_ENTRY, ep, redir_blk(ctx, jt->targets[k]), jt_base);
+        for (uint32_t b = 0u; b < mf->blocks.len && ok; ++b) {
+            if (blk_skip && blk_skip[b]) continue;
+            blk_off[b] = cur_pos(ctx);
+            uint32_t next_live = UINT32_MAX;
+            for (uint32_t nb = b + 1u; nb < mf->blocks.len; ++nb) {
+                if (!blk_skip || !blk_skip[nb]) { next_live = nb; break; }
+            }
+            const MBlock *blk = &mf->blocks.data[b];
+            for (uint32_t j = 0u; j < blk->insts.len && ok; ++j) {
+                const MInst *ins = &blk->insts.data[j];
+                if (ins->op == MI_RV32_J && j + 1u == blk->insts.len &&
+                    redir_blk(ctx, ins->ops[0].u.block_id) == next_live) {
+                    continue;
+                }
+                ok = encode_inst(ctx, mf, ins);
+            }
         }
-    }
 
-    for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
-        const M64Fixup *fx = &ctx->fixups[fi];
-        uint64_t dst = blk_off[fx->target_b];
-        if (fx->kind == M64_FIX_BR16) {
-            int64_t diff_bytes = (int64_t)dst - (int64_t)(fx->pos + 4u);
-            int64_t diff_words = diff_bytes >> 2;
-            if ((diff_bytes & 3) != 0 || diff_words < -32768 || diff_words > 32767) {
-                ok = false;
-                break;
+        for (uint32_t j = 0u; j < ctx->jt_count && ok; ++j) {
+            const MJTable *jt = &mf->jtables.data[j];
+            pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
+            uint64_t jt_base = cur_pos(ctx);
+            char jn[64];
+            snprintf(jn, sizeof(jn), ".LJT_%u_%u", mf->fn_index, j);
+            pir_obj_define_sym(ctx->obj, jn, true, ctx->cur_sec, jt_base,
+                               (uint64_t)jt->num_entries * 4u, PIR_SYM_LOCAL, PIR_SYM_OBJECT);
+            for (uint32_t k = 0u; k < jt->num_entries; ++k) {
+                uint64_t ep = cur_pos(ctx);
+                emit32(ctx, 0u);
+                add_fixup(ctx, M64_FIX_JT_ENTRY, ep, redir_blk(ctx, jt->targets[k]), jt_base);
             }
-            uint32_t orig = read32(ctx, fx->pos);
-            patch32(ctx, fx->pos, (orig & 0xFFFF0000u) | ((uint32_t)(int32_t)diff_words & 0xFFFFu));
-        } else if (fx->kind == M64_FIX_J26) {
-            /* Emit R_MIPS_26 against a local block symbol at dst (avoid preemptible fn_sym). */
-            if (blk_sym[fx->target_b] == UINT32_MAX) {
-                char bn[64];
-                snprintf(bn, sizeof(bn), ".LBB_%u_%u", mf->fn_index, fx->target_b);
-                blk_sym[fx->target_b] = pir_obj_define_sym(ctx->obj, bn, true, ctx->cur_sec,
-                                                           dst, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
-            }
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos, blk_sym[fx->target_b], R_MIPS_26, 0);
-        } else if (fx->kind == M64_FIX_JT_ENTRY) {
-            int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
-            patch32(ctx, fx->pos, (uint32_t)delta);
         }
+
+        bool need_retry = false;
+        for (uint32_t fi = 0u; fi < ctx->fix_len && ok; ++fi) {
+            const M64Fixup *fx = &ctx->fixups[fi];
+            uint64_t dst = blk_off[fx->target_b];
+            if (fx->kind == M64_FIX_BR16) {
+                int64_t diff_bytes = (int64_t)dst - (int64_t)(fx->pos + 4u);
+                int64_t diff_words = diff_bytes >> 2;
+                if ((diff_bytes & 3) != 0 || diff_words < -32768 || diff_words > 32767) {
+                    if (!ctx->need_branch_relax && attempt == 0) {
+                        need_retry = true;
+                        break;
+                    }
+                    ok = false;
+                    break;
+                }
+                uint32_t orig = read32(ctx, fx->pos);
+                patch32(ctx, fx->pos, (orig & 0xFFFF0000u) | ((uint32_t)(int32_t)diff_words & 0xFFFFu));
+            } else if (fx->kind == M64_FIX_J26) {
+                /* Emit R_MIPS_26 against a local block symbol at dst (avoid preemptible fn_sym). */
+                if (blk_sym[fx->target_b] == UINT32_MAX) {
+                    char bn[64];
+                    snprintf(bn, sizeof(bn), ".LBB_%u_%u", mf->fn_index, fx->target_b);
+                    blk_sym[fx->target_b] = pir_obj_define_sym(ctx->obj, bn, true, ctx->cur_sec,
+                                                               dst, 0u, PIR_SYM_LOCAL, PIR_SYM_NOTYPE);
+                }
+                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, fx->pos, blk_sym[fx->target_b], R_MIPS_26, 0);
+            } else if (fx->kind == M64_FIX_JT_ENTRY) {
+                int32_t delta = (int32_t)((int64_t)dst - (int64_t)fx->jt_base);
+                patch32(ctx, fx->pos, (uint32_t)delta);
+            }
+        }
+        if (!need_retry) break;
     }
 
     pir_obj_set_sym_size(ctx->obj, fn_sym, cur_pos(ctx) - fn_start);

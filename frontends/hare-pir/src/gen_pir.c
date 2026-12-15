@@ -592,6 +592,17 @@ emit_load(struct fn_ctx *fc, const struct type *t, const char *ptr_reg)
 }
 
 /* Store value `val` of type `t` into `dst_ptr`. */
+/* Copy an aggregate value between potentially aliasing pointers safely via memmove. */
+static void
+emit_agg_copy(struct fn_ctx *fc, const char *dst_ptr, const char *src_ptr, uint64_t size)
+{
+	if (size == 0 || strcmp(dst_ptr, src_ptr) == 0) {
+		return;
+	}
+	pir_buf_printf(&fc->body, "    memmove %s, %s, %" PRIu64 ", align 1\n",
+		dst_ptr, src_ptr, size);
+}
+
 static void
 emit_store(struct fn_ctx *fc, const struct type *t, const char *dst_ptr, struct pir_val val)
 {
@@ -607,10 +618,7 @@ emit_store(struct fn_ctx *fc, const struct type *t, const char *dst_ptr, struct 
 		return;
 	}
 	if (hare_type_is_agg(d)) {
-		if (d->size > 0 && strcmp(dst_ptr, val.text) != 0) {
-			pir_buf_printf(&fc->body, "    memcpy %s, %s, %" PRIu64 ", align 1\n",
-				dst_ptr, val.text, d->size);
-		}
+		emit_agg_copy(fc, dst_ptr, val.text, d->size);
 		return;
 	}
 	enum pir_vkind k = hare_scalar_vkind(d);
@@ -768,8 +776,10 @@ run_defers(struct fn_ctx *fc, struct scope_frame *sf)
 		struct defer_node *dn = sf->defers;
 		sf->defers = dn->next;
 		struct scope_frame *ds = push_scope(fc, dn->expr->defer.scope);
-		(void)ds;
 		gen_expr(fc, dn->expr->defer.deferred);
+		if (!fc->terminated) {
+			run_defers(fc, ds);
+		}
 		pop_scope(fc);
 		if (fc->terminated) {
 			break;
@@ -811,6 +821,11 @@ gen_lvalue_addr(struct fn_ctx *fc, const struct expression *expr,
 {
 	if (expr->type == EXPR_UNARITHM && expr->unarithm.op == UN_DEREF) {
 		struct pir_val pv = gen_expr(fc, expr->unarithm.operand);
+		if (fc->terminated) {
+			out_ptr[0] = '\0';
+			if (out_type) *out_type = expr->result;
+			return;
+		}
 		const struct type *pt = hare_canon_type(pv.type);
 		assert(pt->storage == STORAGE_POINTER);
 		snprintf(out_ptr, 96, "%s", pv.text);
@@ -845,6 +860,11 @@ gen_lvalue_addr(struct fn_ctx *fc, const struct expression *expr,
 	}
 	case ACCESS_INDEX: {
 		struct pir_val arr = gen_autoderef(fc, expr->access.array);
+		if (fc->terminated) {
+			out_ptr[0] = '\0';
+			if (out_type) *out_type = expr->result;
+			return;
+		}
 		const struct type *aty = hare_canon_type(arr.type);
 		bool check_bounds = !expr->access.bounds_checked;
 		char base_ptr[96], len_reg[96];
@@ -892,6 +912,11 @@ gen_lvalue_addr(struct fn_ctx *fc, const struct expression *expr,
 	case ACCESS_FIELD: {
 		const struct struct_field *f = expr->access.field;
 		struct pir_val st = gen_autoderef(fc, expr->access._struct);
+		if (fc->terminated) {
+			out_ptr[0] = '\0';
+			if (out_type) *out_type = f->type;
+			return;
+		}
 		emit_ptr_add_const(fc, st.text, f->offset, out_ptr);
 		if (out_type) *out_type = f->type;
 		return;
@@ -899,6 +924,11 @@ gen_lvalue_addr(struct fn_ctx *fc, const struct expression *expr,
 	case ACCESS_TUPLE: {
 		const struct type_tuple *tp = expr->access.tvalue;
 		struct pir_val tup = gen_autoderef(fc, expr->access.tuple);
+		if (fc->terminated) {
+			out_ptr[0] = '\0';
+			if (out_type) *out_type = tp->type;
+			return;
+		}
 		emit_ptr_add_const(fc, tup.text, tp->offset, out_ptr);
 		if (out_type) *out_type = tp->type;
 		return;
@@ -1136,6 +1166,13 @@ emit_subslice_info(struct fn_ctx *fc, const struct expression *expr,
 	char s_reg[96], e_reg[96], nl_reg[96], nc_reg[96];
 	if (expr->slice.start) {
 		struct pir_val sv = gen_expr(fc, expr->slice.start);
+		if (fc->terminated) {
+			if (out_start)  out_start[0] = '\0';
+			if (out_end)    out_end[0] = '\0';
+			if (out_newlen) out_newlen[0] = '\0';
+			if (out_newcap) out_newcap[0] = '\0';
+			return;
+		}
 		coerce_int(fc, sv.text, hare_scalar_vkind(sv.type), PK_I64, false, s_reg);
 		mask |= F_START;
 	} else {
@@ -1143,6 +1180,13 @@ emit_subslice_info(struct fn_ctx *fc, const struct expression *expr,
 	}
 	if (expr->slice.end) {
 		struct pir_val ev = gen_expr(fc, expr->slice.end);
+		if (fc->terminated) {
+			if (out_start)  out_start[0] = '\0';
+			if (out_end)    out_end[0] = '\0';
+			if (out_newlen) out_newlen[0] = '\0';
+			if (out_newcap) out_newcap[0] = '\0';
+			return;
+		}
 		coerce_int(fc, ev.text, hare_scalar_vkind(ev.type), PK_I64, false, e_reg);
 		mask |= F_END;
 	} else {
@@ -1466,6 +1510,21 @@ gen_expr_literal_into(struct fn_ctx *fc, const struct expression *expr, const ch
 		return;
 	}
 	case STORAGE_STRUCT: {
+		for (const struct struct_literal *f = lit->_struct; f; f = f->next) {
+			if (hare_type_is_zst(f->field->type)) {
+				continue;
+			}
+			char fp[96];
+			emit_ptr_add_const(fc, dst_ptr, f->field->offset, fp);
+			gen_expr_into(fc, f->value, fp);
+		}
+		return;
+	}
+	case STORAGE_UNION: {
+		if (d->size > 0) {
+			pir_buf_printf(&fc->body, "    memset %s, 0, %" PRIu64 ", align 1\n",
+				dst_ptr, d->size);
+		}
 		for (const struct struct_literal *f = lit->_struct; f; f = f->next) {
 			if (hare_type_is_zst(f->field->type)) {
 				continue;
@@ -1927,12 +1986,14 @@ gen_expr_alloc_into(struct fn_ctx *fc, const struct expression *expr, const char
 
 	if (kind == ALLOC_LEN || kind == ALLOC_CAP) {
 		struct pir_val cv = gen_expr(fc, expr->alloc.cap);
+		if (fc->terminated) return;
 		coerce_int(fc, cv.text, hare_scalar_vkind(cv.type), PK_I64, false, cap_reg);
 	}
 
 	const struct type *inittype = hare_canon_type(expr->alloc.init->result);
 	if (inittype->storage == STORAGE_SLICE) {
 		struct pir_val iv = gen_expr(fc, expr->alloc.init);
+		if (fc->terminated) return;
 		emit_load_slice(fc, iv.text, init_data, len_reg, NULL);
 	} else {
 		assert(inittype->storage == STORAGE_ARRAY && inittype->array.kind != ARR_UNBOUNDED);
@@ -1984,7 +2045,7 @@ gen_expr_alloc_into(struct fn_ctx *fc, const struct expression *expr, const char
 	pir_buf_printf(&fc->body, "    store.ptr %s, %s, align 8\n", newptr, data_slot);
 	if (inittype->storage == STORAGE_ARRAY) {
 		gen_expr_into(fc, expr->alloc.init, newptr);
-		if (kind == ALLOC_LEN) {
+		if (!fc->terminated && kind == ALLOC_LEN) {
 			if (inittype->array.length > 0) {
 				emit_repeat_last_elem(fc, newptr, len_reg, cap_reg, esz);
 			}
@@ -2081,31 +2142,55 @@ gen_expr_append_insert_into(struct fn_ctx *fc, const struct expression *expr, co
 		}
 	}
 
-	char newlen[96];
+	char newlen[96], no_ovf[96];
 	new_tmp(fc, newlen);
 	pir_buf_printf(&fc->body, "    %s = add.i64 %s, %s\n", newlen, prevlen, applen);
-	emit_store_slice(fc, slice.text, NULL, newlen, NULL);
+	new_tmp(fc, no_ovf);
+	pir_buf_printf(&fc->body, "    %s = cmp_ge_u.i64 %s, %s\n", no_ovf, newlen, prevlen);
 
 	const struct type *mtype = hare_canon_type(slice.type)->slice.members;
 	uint64_t esz = mtype->size;
-
-	char ok_i8[96];
-	new_tmp(fc, ok_i8);
-	if (expr->append.is_static) {
-		pir_buf_printf(&fc->body, "    %s = cmp_le_u.i64 %s, %s\n", ok_i8, newlen, cap);
-	} else {
-		ensure_rt_extern(fc->m, "rt.ensure");
-		pir_buf_printf(&fc->body, "    %s = call @\"rt.ensure\"(%s, %" PRIu64 ")\n",
-			ok_i8, slice.text, esz);
-	}
 
 	char lok[64], loom[64], lend[64];
 	new_lbl(fc, "appok", lok);
 	new_lbl(fc, "appoom", loom);
 	new_lbl(fc, "append", lend);
-	emit_br(fc, ok_i8, lok, loom);
+
+	char tmp_sl[96] = {0};
+	if (expr->append.is_static) {
+		char le_cap[96], ok_i8[96];
+		new_tmp(fc, le_cap);
+		pir_buf_printf(&fc->body, "    %s = cmp_le_u.i64 %s, %s\n", le_cap, newlen, cap);
+		new_tmp(fc, ok_i8);
+		pir_buf_printf(&fc->body, "    %s = and.i8 %s, %s\n", ok_i8, no_ovf, le_cap);
+		emit_br(fc, ok_i8, lok, loom);
+	} else {
+		/* Run rt.ensure on a temporary slice header so slice.length/data/cap remain
+		 * unmodified if newlen overflows or allocation fails (loom:). */
+		char ltry[64];
+		new_lbl(fc, "apptry", ltry);
+		emit_br(fc, no_ovf, ltry, loom);
+
+		emit_label(fc, ltry);
+		char orig_data[96], orig_cap[96], ok_i8[96];
+		emit_load_slice(fc, slice.text, orig_data, NULL, orig_cap);
+		alloc_slot(fc, slice.type, tmp_sl);
+		emit_store_slice(fc, tmp_sl, orig_data, newlen, orig_cap);
+		ensure_rt_extern(fc->m, "rt.ensure");
+		new_tmp(fc, ok_i8);
+		pir_buf_printf(&fc->body, "    %s = call @\"rt.ensure\"(%s, %" PRIu64 ")\n",
+			ok_i8, tmp_sl, esz);
+		emit_br(fc, ok_i8, lok, loom);
+	}
 
 	emit_label(fc, lok);
+	if (expr->append.is_static) {
+		emit_store_slice(fc, slice.text, NULL, newlen, NULL);
+	} else {
+		char new_data[96], new_cap[96];
+		emit_load_slice(fc, tmp_sl, new_data, NULL, new_cap);
+		emit_store_slice(fc, slice.text, new_data, newlen, new_cap);
+	}
 	char base[96], off[96], dst[96], nbyte[96];
 	emit_load_slice(fc, slice.text, base, NULL, NULL);
 	new_tmp(fc, off);
@@ -2180,6 +2265,7 @@ gen_expr_delete(struct fn_ctx *fc, const struct expression *expr)
 
 	if (dexpr->type == EXPR_SLICE) {
 		emit_subslice_info(fc, dexpr, len, cap, s_reg, e_reg, NULL, NULL);
+		if (fc->terminated) return;
 	} else {
 		char ok[96];
 		new_tmp(fc, ok);
@@ -2240,6 +2326,7 @@ gen_expr_assign_slice(struct fn_ctx *fc, const struct expression *expr)
 
 	char ostart[96], olen[96];
 	emit_subslice_info(fc, slex, oldlen, oldcap, ostart, NULL, olen, NULL);
+	if (fc->terminated) return;
 
 	const struct type *vt = hare_canon_type(expr->assign.value->result);
 	if (vt->storage == STORAGE_ARRAY && vt->array.kind == ARR_EXPANDABLE) {
@@ -2994,11 +3081,6 @@ gen_expr_for_into(struct fn_ctx *fc, const struct expression *expr, const char *
 					emit_store(fc, binding->object->type, cur_obj_slot, ev);
 				}
 			} else if (binding->unpack) {
-				const struct type *mtype = list_get_members(
-					hare_canon_type(binding->initializer->result));
-				if (mtype->storage == STORAGE_POINTER) {
-					mtype = list_get_members(hare_canon_type(mtype->pointer.referent));
-				}
 				if (cur_obj_slot[0] && elem_sz > 0) {
 					pir_buf_printf(&fc->body, "    memcpy %s, %s, %" PRIu64 ", align 1\n",
 						cur_obj_slot, cptr, elem_sz);
@@ -3235,6 +3317,7 @@ gen_expr_into(struct fn_ctx *fc, const struct expression *expr, const char *dst_
 		}
 		char s_reg[96], nl_reg[96], nc_reg[96];
 		emit_subslice_info(fc, expr, oldlen, oldcap, s_reg, NULL, nl_reg, nc_reg);
+		if (fc->terminated) return;
 		uint64_t esz = hare_canon_type(expr->result)->slice.members->size;
 		char off[96], newbase[96];
 		new_tmp(fc, off);
@@ -3332,6 +3415,7 @@ gen_expr(struct fn_ctx *fc, const struct expression *expr)
 			    (op->type == EXPR_UNARITHM && op->unarithm.op == UN_DEREF)) {
 				char addr[96];
 				gen_lvalue_addr(fc, op, addr, NULL);
+				if (fc->terminated) return PV_VOID;
 				return pv_ssa(expr->result, addr, false);
 			}
 			struct pir_val v = gen_expr(fc, op);
@@ -3761,6 +3845,22 @@ emit_data_items(struct mod_ctx *m, struct pir_buf *b,
 		emit_data_pad(b, &cursor, d->size);
 		return;
 	}
+	case STORAGE_UNION: {
+		const struct struct_literal *active = NULL;
+		for (const struct struct_literal *f = lit->_struct; f; f = f->next) {
+			if (f->field->type->size > 0) {
+				active = f;
+			}
+		}
+		uint64_t cursor = 0;
+		if (active) {
+			emit_data_pad(b, &cursor, active->field->offset);
+			emit_data_items(m, b, active->value);
+			cursor = active->field->offset + active->field->type->size;
+		}
+		emit_data_pad(b, &cursor, d->size);
+		return;
+	}
 	case STORAGE_TUPLE: {
 		uint64_t cursor = 0;
 		for (const struct tuple_literal *tp = lit->tuple; tp; tp = tp->next) {
@@ -4149,9 +4249,9 @@ gen_pir(const struct unit *unit,
 		}
 	}
 
-	/* 4. Emit hosted C `.proc export @main () : i32, cc "c"` wrapper if needed */
+	/* 4. Emit hosted C `.proc export @main () : i32, cc "c", signext` wrapper if needed */
 	if (m.has_wrapped_main) {
-		pir_buf_puts(&m.func_buf, ".proc export @main () : i32, cc \"c\"\nentry:\n");
+		pir_buf_puts(&m.func_buf, ".proc export @main () : i32, cc \"c\", signext\nentry:\n");
 		if (opts && opts->interp_mode) {
 			for (size_t i = 0; i < m.ninit_funcs; ++i) {
 				pir_buf_puts(&m.func_buf, "    call ");

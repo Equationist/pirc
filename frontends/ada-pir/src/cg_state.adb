@@ -2935,7 +2935,11 @@ package body Cg_State is
             declare
                RTI : constant Type_Info := Get_Type_Info (Ctx, Ret_Type);
             begin
-               if RTI.Kind = TK_Record then
+               if RTI.Kind = TK_Unconstrained_Array
+                 or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic)
+               then
+                  Add_P ("%__ret", "retbuf(" & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ")");
+               elsif RTI.Kind = TK_Record or else RTI.Kind = TK_Constrained_Array then
                   Add_P ("%__ret", "retbuf(" & To_String (RTI.Pir_Type) & ")");
                end if;
             end;
@@ -3020,21 +3024,7 @@ package body Cg_State is
       if not Info.Is_Function then
          Ret := To_Unbounded_String ("void");
       elsif Info.Ret_Composite then
-         if Is_C then
-            declare
-               RTI : constant Type_Info := Get_Type_Info (Ctx, Info.Ret_Type);
-            begin
-               if RTI.Kind = TK_Record then
-                  Ret := To_Unbounded_String ("void");
-               elsif RTI.Kind = TK_Scalar then
-                  Ret := RTI.Pir_Type;
-               else
-                  Ret := To_Unbounded_String ("ptr");
-               end if;
-            end;
-         else
-            Ret := To_Unbounded_String ("void");
-         end if;
+         Ret := To_Unbounded_String ("void");
       else
          Ret := Get_Type_Info (Ctx, Info.Ret_Type).Pir_Type;
          if Is_C then

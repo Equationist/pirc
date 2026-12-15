@@ -6,7 +6,7 @@
 .proc extern @malloc (i64) : ptr, cc "c"
 .proc extern @realloc (ptr, i64) : ptr, cc "c"
 .proc extern @free (ptr) : void, cc "c"
-.proc extern @memcmp (ptr, ptr, i64) : i32, cc "c"
+.proc extern @memcmp (ptr, ptr, i64) : i32, cc "c", signext
 .proc extern @abort () : void, cc "c"
 
 .proc export @"rt.abort" (%path: ptr, %line: i64, %col: i64, %msg: byval(@__hare_str)) : void, cc "c"
@@ -86,16 +86,32 @@ entry:
     br %ok0, ret_ok, grow_loop(%cap0)
 grow_loop (%cap: i64):
     %done = cmp_ge_u.i64 %cap, %len
-    br %done, do_realloc(%cap), step(%cap)
+    br %done, check_mul(%cap), step(%cap)
 step (%c: i64):
     %cz = cmp_eq.i64 %c, 0
-    %dbl = shl.i64 %c, 1
-    %nc = select.i64 %cz, %len, %dbl
-    jmp grow_loop(%nc)
-do_realloc (%newcap: i64):
-    %bytes = mul.i64 %newcap, %membsz
+    br %cz, set_to_len, double_cap(%c)
+set_to_len:
+    jmp grow_loop(%len)
+double_cap (%dc: i64):
+    %cap_ovf = cmp_gt_u.i64 %dc, 9223372036854775807
+    br %cap_ovf, abort_ovf, do_double(%dc)
+do_double (%dd: i64):
+    %dbl = shl.i64 %dd, 1
+    jmp grow_loop(%dbl)
+abort_ovf:
+    call @abort()
+    trap
+check_mul (%newcap: i64):
+    %mz = cmp_eq.i64 %membsz, 0
+    br %mz, free_empty(%newcap), check_div(%newcap)
+check_div (%mc: i64):
+    %maxcap = div_u.i64 18446744073709551615, %membsz
+    %mul_ovf = cmp_gt_u.i64 %mc, %maxcap
+    br %mul_ovf, ret_fail, do_realloc(%mc)
+do_realloc (%rcap: i64):
+    %bytes = mul.i64 %rcap, %membsz
     %bz = cmp_eq.i64 %bytes, 0
-    br %bz, free_empty(%newcap), call_realloc(%newcap, %bytes)
+    br %bz, free_empty(%rcap), call_realloc(%rcap, %bytes)
 free_empty (%fc: i64):
     %old0 = load.ptr %s, align 8
     call @free(%old0)

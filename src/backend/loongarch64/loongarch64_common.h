@@ -98,7 +98,7 @@ static inline uint32_t la64_max_inst_words(const MInst *ins) {
         case MI_RV32_FCVT_WU_F:
             return 32u;
         case MI_RV32_SWITCH_TBL:
-            return 12u;
+            return 14u;
         case MI_VEC_SHUFFLE: {
             int64_t lo = ins->ops[3].u.imm;
             int64_t hi = ins->ops[4].u.imm;

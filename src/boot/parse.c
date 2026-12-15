@@ -27,7 +27,6 @@ typedef struct PegParser {
     uint32_t memo_count;
     uint32_t farthest_pos;
     const char *farthest_exp;
-    uint32_t gensym_counter;
 } PegParser;
 
 static uint64_t memo_hash(uint64_t k) {
@@ -196,7 +195,7 @@ static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node
             uint32_t n_gs = 0;
             Node *res = eval_tmpl(p->spec, rule->arms[a].action,
                                   binds.items, binds.count,
-                                  &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                  &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                   st_tok->line, st_tok->col);
             memo_store(p, key, true, cur, res);
             *pos = cur;
@@ -212,16 +211,19 @@ static bool parse_rule_by_id(PegParser *p, uint32_t rule_id, uint32_t *pos, Node
 static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                           uint32_t *pos, Node **out_node) {
     uint32_t start = *pos;
-    uint32_t clamped_prec = (min_prec < 0) ? 0u : (min_prec > 63 ? 63u : (uint32_t)min_prec);
-    uint64_t key = ((uint64_t)(p->spec->nrules + 1u + op_idx * 64u + clamped_prec) << 32) | (uint64_t)start;
-    MemoSlot *ms = memo_lookup(p, key);
-    if (ms) {
-        if (ms->state == 1) {
-            *pos = ms->end_pos;
-            *out_node = ms->node;
-            return true;
+    bool can_memo = (min_prec >= 0 && min_prec < 1024);
+    uint64_t key = 0;
+    if (can_memo) {
+        key = ((uint64_t)(p->spec->nrules + 1u + op_idx * 1024u + (uint32_t)min_prec) << 32) | (uint64_t)start;
+        MemoSlot *ms = memo_lookup(p, key);
+        if (ms) {
+            if (ms->state == 1) {
+                *pos = ms->end_pos;
+                *out_node = ms->node;
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     const OpTable *ot = &p->spec->ops[op_idx];
@@ -246,7 +248,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                 uint32_t n_gs = 0;
                 lhs = eval_tmpl(p->spec, ot->arms[a].action,
                                 binds.items, binds.count,
-                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                 st_tok->line, st_tok->col);
                 cur = try_pos;
                 got_lhs = true;
@@ -261,7 +263,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
         if (atom_id < 0) atom_id = find_rule_id(p->spec, "atom");
         if (atom_id < 0) atom_id = find_rule_id(p->spec, "primary");
         if (atom_id < 0 || !parse_rule_by_id(p, (uint32_t)atom_id, &cur, &lhs)) {
-            memo_store(p, key, false, start, NULL);
+            if (can_memo) memo_store(p, key, false, start, NULL);
             return false;
         }
     }
@@ -293,7 +295,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                 uint32_t n_gs = 0;
                 lhs = eval_tmpl(p->spec, arm->action,
                                 binds.items, binds.count,
-                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                 op_tok->line, op_tok->col);
                 cur = try_pos;
                 matched = true;
@@ -311,7 +313,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
                 uint32_t n_gs = 0;
                 lhs = eval_tmpl(p->spec, arm->action,
                                 binds.items, binds.count,
-                                &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                 op_tok->line, op_tok->col);
                 cur = try_pos;
                 forbid_prec = (arm->assoc == OP_NON) ? arm->prec : -1;
@@ -322,7 +324,7 @@ static bool parse_op_expr(PegParser *p, uint32_t op_idx, int32_t min_prec,
         if (!matched) break;
     }
 
-    memo_store(p, key, true, cur, lhs);
+    if (can_memo) memo_store(p, key, true, cur, lhs);
     *pos = cur;
     *out_node = lhs;
     return true;
@@ -427,7 +429,7 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
                 const char *gs_v[8];
                 uint32_t n_gs = 0;
                 val = eval_tmpl(p->spec, p->spec->types[tok->type_idx].tmpl,
-                                NULL, 0, &p->gensym_counter, gs_k, gs_v, &n_gs,
+                                NULL, 0, &p->spec->gensym_counter, gs_k, gs_v, &n_gs,
                                 tok->line, tok->col);
                 ok = true;
             } else {
@@ -632,10 +634,14 @@ static bool parse_peg(PegParser *p, const PegExpr *e, uint32_t *pos,
     }
     case PEG_NOT: {
         uint32_t cur = start;
+        uint32_t saved_fpos = p->farthest_pos;
+        const char *saved_fexp = p->farthest_exp;
         BindList sub_binds;
         sub_binds.count = 0;
         Node *sub = NULL;
         ok = !parse_peg(p, e->items[0], &cur, &sub_binds, &sub);
+        p->farthest_pos = saved_fpos;
+        p->farthest_exp = saved_fexp;
         *pos = start;
         val = NULL;
         break;

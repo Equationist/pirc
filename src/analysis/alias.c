@@ -269,10 +269,10 @@ PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
     return PIR_BASE_UNKNOWN;
 }
 
-static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *fn,
-                                       PirOperand p1, uint32_t sz1,
-                                       PirOperand p2, uint32_t sz2,
-                                       uint8_t ptr_bytes) {
+PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
+                                   PirOperand p1, uint32_t sz1,
+                                   PirOperand p2, uint32_t sz2,
+                                   uint8_t ptr_bytes) {
     /* Exact same SSA value -> MUST alias if equal size. */
     if (p1.kind == PIR_OPER_VAL && p2.kind == PIR_OPER_VAL && p1.u.val == p2.u.val) {
         return (sz1 == sz2) ? PIR_ALIAS_MUST : PIR_ALIAS_MAY;
@@ -341,18 +341,4 @@ static PirAliasResult alias_query_impl(const PirModule *mod, const PirFunction *
     }
 
     return PIR_ALIAS_MAY;
-}
-
-PirAliasResult pir_alias_query(const PirFunction *fn,
-                               PirOperand p1, uint32_t sz1,
-                               PirOperand p2, uint32_t sz2,
-                               uint8_t ptr_bytes) {
-    return alias_query_impl(NULL, fn, p1, sz1, p2, sz2, ptr_bytes);
-}
-
-PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
-                                   PirOperand p1, uint32_t sz1,
-                                   PirOperand p2, uint32_t sz2,
-                                   uint8_t ptr_bytes) {
-    return alias_query_impl(mod, fn, p1, sz1, p2, sz2, ptr_bytes);
 }

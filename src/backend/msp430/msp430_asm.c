@@ -1002,56 +1002,7 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
     pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "@", msp_needs_sym_quote);
 
     /* Compute inter-block physical register liveness (backward fixed-point over CFG). */
-    uint16_t *blk_use = (uint16_t *)calloc((size_t)nb + 1u, sizeof(uint16_t));
-    uint16_t *blk_def = (uint16_t *)calloc((size_t)nb + 1u, sizeof(uint16_t));
-    uint16_t *blk_in  = (uint16_t *)calloc((size_t)nb + 1u, sizeof(uint16_t));
-    uint16_t *blk_out = (uint16_t *)calloc((size_t)nb + 1u, sizeof(uint16_t));
-    if (!blk_use || !blk_def || !blk_in || !blk_out) abort();
-    const uint16_t non_scratch_mask = (uint16_t)(0xFFFFu & ~((1u << MSP_R9) | (1u << MSP_R10) | (1u << MSP_R11)));
-    for (uint32_t b = 0u; b < nb; ++b) {
-        const MBlock *blk = &mf->blocks.data[b];
-        uint16_t u = 0u, d = 0u;
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            const MInst *ins = &blk->insts.data[j];
-            if (ins->op == MI_NOP) continue;
-            u |= (uint16_t)(msp_inst_reads(ins) & (uint16_t)~d);
-            d |= msp_inst_writes(ins);
-        }
-        blk_use[b] = u;
-        blk_def[b] = d;
-        blk_in[b]  = u;
-    }
-    bool live_changed = true;
-    while (live_changed) {
-        live_changed = false;
-        for (uint32_t b = nb; b-- > 0u; ) {
-            const MBlock *blk = &mf->blocks.data[b];
-            uint16_t out_m = 0u;
-            if (blk->succs.len > 0u) {
-                for (uint32_t si = 0u; si < blk->succs.len; ++si) {
-                    uint32_t sb = blk->succs.data[si];
-                    if (sb < nb) out_m |= blk_in[sb];
-                }
-            } else {
-                /* Conservative fallback if a non-terminating block has no recorded succs. */
-                bool ends_term = false;
-                for (uint32_t j = blk->insts.len; j-- > 0u; ) {
-                    MOpcode op = blk->insts.data[j].op;
-                    if (op == MI_NOP) continue;
-                    ends_term = (op == MI_AVR_RET || op == MI_AVR_TRAP);
-                    break;
-                }
-                if (!ends_term) out_m = non_scratch_mask;
-            }
-            out_m &= non_scratch_mask;
-            uint16_t in_m = (uint16_t)(blk_use[b] | (out_m & (uint16_t)~blk_def[b]));
-            if (out_m != blk_out[b] || in_m != blk_in[b]) {
-                blk_out[b] = out_m;
-                blk_in[b]  = in_m;
-                live_changed = true;
-            }
-        }
-    }
+    uint16_t *blk_out = msp_compute_blk_liveness(mf);
 
     PirDwarfLocState dloc;
     memset(&dloc, 0, sizeof(dloc));
@@ -1336,9 +1287,6 @@ static bool msp_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
 
     ctx->blk_redir = NULL;
     ctx->blk_off   = NULL;
-    free(blk_use);
-    free(blk_def);
-    free(blk_in);
     free(blk_out);
     free(blk_off);
     free(blk_redir);

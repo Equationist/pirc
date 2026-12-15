@@ -66,7 +66,7 @@ bool pir_abi_mips32_param(const PirModule *mod, const PirTargetSpec *target,
         st->fp_used = 2u;
 
         uint32_t nat_al = pir_abi_natural_align(mod, target, agg_ty);
-        if (ly.size <= 16u) {
+        if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 16u) {
             uint32_t nw = (uint32_t)((ly.size + 3u) / 4u);
             if (nat_al >= 8u) {
                 if (st->gp_used < 4u && (st->gp_used & 1u) != 0u) {

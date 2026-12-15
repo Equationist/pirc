@@ -462,9 +462,8 @@ static void isel_call(PpcISelCtx *c, const PirInst *inst, uint32_t loc) {
     uint32_t nargs = inst->operand_count - first_arg;
     MVReg   *arg_v = nargs ? (MVReg *)calloc(nargs, sizeof(MVReg)) : NULL;
     bool    *is_fp = nargs ? (bool *)calloc(nargs, sizeof(bool)) : NULL;
-    bool    *is_f32_va = nargs ? (bool *)calloc(nargs, sizeof(bool)) : NULL;
     uint8_t *arg_w = nargs ? (uint8_t *)calloc(nargs, sizeof(uint8_t)) : NULL;
-    if (nargs && (!arg_v || !is_fp || !is_f32_va || !arg_w)) abort();
+    if (nargs && (!arg_v || !is_fp || !arg_w)) abort();
 
     uint32_t fixed_n = cal_fn ? cal_fn->param_count : (cal_sig ? cal_sig->param_count : 0u);
 
@@ -473,9 +472,8 @@ static void isel_call(PpcISelCtx *c, const PirInst *inst, uint32_t loc) {
         arg_v[i] = mat_op(c, aop, loc);
         bool fp = (ppc_rclass(aop->type) == MREG_CLASS_FP);
         bool va_pos = is_variadic && i >= fixed_n;
-        is_fp[i]     = fp;
-        is_f32_va[i] = false;
-        arg_w[i]     = ppc_vreg_bytes(aop->type);
+        is_fp[i] = fp;
+        arg_w[i] = ppc_vreg_bytes(aop->type);
         /* For sub-word integer args, normalize appropriately (C vararg promotes to int). */
         if (!fp && aop->type.kind == PIR_TYPE_SCALAR &&
             (aop->type.u.scalar == PIR_SCALAR_I8 || aop->type.u.scalar == PIR_SCALAR_I16)) {
@@ -555,7 +553,6 @@ static void isel_call(PpcISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     free(arg_v);
     free(is_fp);
-    free(is_f32_va);
     free(arg_w);
     free(arg_preg);
     free(arg_soff);

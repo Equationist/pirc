@@ -11,6 +11,7 @@
 
 #include "backend/asm_common.h"
 #include "lower/lower.h"
+#include "target/target.h"
 
 static char *obj_strdup(const char *s) {
     size_t n = strlen(s);
@@ -463,12 +464,17 @@ void pir_obj_patch_u64_be(PirObj *obj, uint32_t sec_idx, uint64_t offset, uint64
 
 /* ---- Symbol table with open-addressed hash table ---- */
 
+static inline bool obj_eff_raw_name(const PirObj *obj, bool raw_name) {
+    return (obj->target && pir_asm_is_macho(obj->target)) ? raw_name : false;
+}
+
 static void sym_ht_rehash(PirObj *obj, uint32_t new_cap) {
     uint32_t *ht = (uint32_t *)calloc(new_cap, sizeof(uint32_t));
     if (!ht) abort();
     uint32_t mask = new_cap - 1u;
     for (uint32_t i = 0u; i < obj->sym_len; ++i) {
-        uint32_t slot = obj_hash_str(obj->syms[i].name, obj->syms[i].raw_name) & mask;
+        bool eff_raw = obj_eff_raw_name(obj, obj->syms[i].raw_name);
+        uint32_t slot = obj_hash_str(obj->syms[i].name, eff_raw) & mask;
         while (ht[slot] != 0u) slot = (slot + 1u) & mask;
         ht[slot] = i + 1u;
     }
@@ -482,12 +488,14 @@ static uint32_t obj_find_sym(const PirObj *obj, const char *name, bool raw_name)
         name++;
         raw_name = true;
     }
+    bool eff_raw = obj_eff_raw_name(obj, raw_name);
     if (obj->sym_ht_cap == 0u) return UINT32_MAX;
     uint32_t mask = obj->sym_ht_cap - 1u;
-    uint32_t slot = obj_hash_str(name, raw_name) & mask;
+    uint32_t slot = obj_hash_str(name, eff_raw) & mask;
     while (obj->sym_ht[slot] != 0u) {
         uint32_t idx = obj->sym_ht[slot] - 1u;
-        if (obj->syms[idx].raw_name == raw_name && strcmp(obj->syms[idx].name, name) == 0) {
+        if (obj_eff_raw_name(obj, obj->syms[idx].raw_name) == eff_raw &&
+            strcmp(obj->syms[idx].name, name) == 0) {
             return idx;
         }
         slot = (slot + 1u) & mask;
@@ -500,14 +508,16 @@ uint32_t pir_obj_find_or_add_sym(PirObj *obj, const char *name, bool raw_name) {
         name++;
         raw_name = true;
     }
+    bool eff_raw = obj_eff_raw_name(obj, raw_name);
     if (obj->sym_ht_cap == 0u || (obj->sym_len + 1u) * 2u >= obj->sym_ht_cap) {
         sym_ht_rehash(obj, obj->sym_ht_cap ? obj->sym_ht_cap * 2u : 64u);
     }
     uint32_t mask = obj->sym_ht_cap - 1u;
-    uint32_t slot = obj_hash_str(name, raw_name) & mask;
+    uint32_t slot = obj_hash_str(name, eff_raw) & mask;
     while (obj->sym_ht[slot] != 0u) {
         uint32_t idx = obj->sym_ht[slot] - 1u;
-        if (obj->syms[idx].raw_name == raw_name && strcmp(obj->syms[idx].name, name) == 0) {
+        if (obj_eff_raw_name(obj, obj->syms[idx].raw_name) == eff_raw &&
+            strcmp(obj->syms[idx].name, name) == 0) {
             return idx;
         }
         slot = (slot + 1u) & mask;
@@ -526,7 +536,7 @@ uint32_t pir_obj_find_or_add_sym(PirObj *obj, const char *name, bool raw_name) {
     sym->sec_idx  = UINT32_MAX;
     sym->bind     = PIR_SYM_GLOBAL; /* default for extern reference */
     sym->type     = PIR_SYM_NOTYPE;
-    sym->raw_name = raw_name;
+    sym->raw_name = eff_raw;
     obj->sym_ht[slot] = idx + 1u;
     return idx;
 }
@@ -670,25 +680,6 @@ bool pir_obj_mod_is_func_sym(const PirModule *mod, const char *name) {
     return false;
 }
 
-static bool obj_no_elf_tls(const PirTargetSpec *target) {
-    if (!target) return false;
-    if (target->arch == PIR_ARCH_AVR || target->arch == PIR_ARCH_MSP430 ||
-        target->arch == PIR_ARCH_PIC18 || target->arch == PIR_ARCH_PIC16 ||
-        target->arch == PIR_ARCH_I8051) {
-        return true;
-    }
-    if (target->os == PIR_OS_BAREMETAL &&
-        (target->arch == PIR_ARCH_M68K || target->arch == PIR_ARCH_SPARC32 ||
-         target->arch == PIR_ARCH_SPARC64 || target->arch == PIR_ARCH_MIPS32 ||
-         target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
-         target->arch == PIR_ARCH_S390X || target->arch == PIR_ARCH_LOONGARCH64 ||
-         target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-         target->arch == PIR_ARCH_XTENSA)) {
-        return true;
-    }
-    return false;
-}
-
 static void obj_emit_ptr_reloc(PirObj *obj, uint32_t sec_idx, const PirModule *mod,
                                const PirTargetSpec *target, const char *sym_name,
                                int64_t sym_offset) {
@@ -712,7 +703,12 @@ static void obj_emit_scalar_item(PirObj *obj, uint32_t sec_idx, const PirModule 
                                  const PirTargetSpec *target,
                                  PirScalarType sc, uint64_t sz, const PirGlobalItem *gi) {
     if (gi->kind == PIR_GITEM_INT) {
-        if (sc == PIR_SCALAR_F32) {
+        if (sc == PIR_SCALAR_F16) {
+            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
+            uint64_t db = 0u;
+            memcpy(&db, &dv, 8u);
+            pir_obj_emit_u16(obj, sec_idx, pir_f64_to_f16_bits(db));
+        } else if (sc == PIR_SCALAR_F32) {
             float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
             uint32_t fb = 0u;
             memcpy(&fb, &fv, 4u);
@@ -861,12 +857,32 @@ static uint32_t obj_select_global_section(PirObj *obj, const PirTargetSpec *targ
                                g->seg == PIR_GSEG_RODATA &&
                                pir_obj_sec_is_prefix(g->section, ".progmem"));
         bool is_w = !is_avr_progmem && ((g->seg != PIR_GSEG_RODATA) || has_reloc);
-        bool is_tls = (g->seg == PIR_GSEG_TLS) && !obj_no_elf_tls(target);
+        bool is_tls = (g->seg == PIR_GSEG_TLS) && pir_target_has_native_tls(target);
         bool is_nobits = all_zero && !has_reloc;
+        if (fmt == PIR_OBJ_MACHO && strchr(g->section, ',') == NULL) {
+            const char *mseg = NULL, *msec = NULL, *mtype = NULL;
+            if (pir_asm_map_elf_to_macho_sec(g->section, false, is_w, is_nobits, &mseg, &msec, &mtype)) {
+                if (strcmp(mseg, "__TEXT") == 0 && strcmp(msec, "__const") == 0) {
+                    return pir_obj_get_section(obj, PIR_SEC_RODATA, NULL);
+                }
+                if (strcmp(mseg, "__DATA_CONST") == 0 && strcmp(msec, "__const") == 0) {
+                    return pir_obj_get_custom_section(obj, "__DATA_CONST,__const", false, true, false, false);
+                }
+                if (strcmp(mseg, "__DATA") == 0 && strcmp(msec, "__bss") == 0) {
+                    return pir_obj_get_section(obj, PIR_SEC_BSS, NULL);
+                }
+                if (strcmp(mseg, "__DATA") == 0 && strcmp(msec, "__data") == 0) {
+                    return pir_obj_get_section(obj, PIR_SEC_DATA, NULL);
+                }
+                if (strcmp(mseg, "__TEXT") == 0 && strcmp(msec, "__text") == 0) {
+                    return pir_obj_get_section(obj, PIR_SEC_TEXT, NULL);
+                }
+            }
+        }
         return pir_obj_get_custom_section(obj, g->section, false, is_w, is_nobits, is_tls);
     }
     if (g->seg == PIR_GSEG_TLS) {
-        if (obj_no_elf_tls(target)) {
+        if (!pir_target_has_native_tls(target)) {
             return pir_obj_get_section(obj, all_zero ? PIR_SEC_BSS : PIR_SEC_DATA, NULL);
         }
         return pir_obj_get_section(obj, all_zero ? PIR_SEC_TBSS : PIR_SEC_TDATA, NULL);
@@ -876,7 +892,10 @@ static uint32_t obj_select_global_section(PirObj *obj, const PirTargetSpec *targ
             if (fmt == PIR_OBJ_ELF) {
                 return pir_obj_get_custom_section(obj, ".data.rel.ro", false, true, false, false);
             }
-            /* Mach-O & PE/COFF put const items containing pointer relocations into writable data */
+            if (fmt == PIR_OBJ_MACHO) {
+                return pir_obj_get_custom_section(obj, "__DATA_CONST,__const", false, true, false, false);
+            }
+            /* PE/COFF puts const items containing pointer relocations into writable data */
             return pir_obj_get_section(obj, PIR_SEC_DATA, NULL);
         }
         return pir_obj_get_section(obj, PIR_SEC_RODATA, NULL);
@@ -953,7 +972,7 @@ bool pir_obj_emit_globals(PirObj *obj, const PirModule *mod, const PirTargetSpec
         uint32_t sec = obj_select_global_section(obj, target, g, has_rel, all_zero);
         pir_obj_sec_align(obj, sec, al);
         uint64_t off = obj->secs[sec].len;
-        PirObjSymType stype = (g->seg == PIR_GSEG_TLS && !obj_no_elf_tls(target))
+        PirObjSymType stype = (g->seg == PIR_GSEG_TLS && pir_target_has_native_tls(target))
                               ? PIR_SYM_TLS : PIR_SYM_OBJECT;
         pir_obj_define_sym(obj, g->name, false, sec, off, sz, linkage_to_bind(g->linkage), stype);
         if (all_zero && obj->secs[sec].is_nobits) {
@@ -988,7 +1007,18 @@ bool pir_obj_emit_globals(PirObj *obj, const PirModule *mod, const PirTargetSpec
                 progress = true;
             }
         }
+        bool all_ok = true;
+        for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+            if (!resolved[i]) {
+                const PirAlias *al = &mod->aliases.data[i];
+                fprintf(stderr,
+                        "error: direct object emission cannot resolve alias '@%s' to undefined/extern target '@%s'\n",
+                        al->name ? al->name : "", al->target ? al->target : "");
+                all_ok = false;
+            }
+        }
         free(resolved);
+        if (!all_ok) return false;
     }
 
     return true;

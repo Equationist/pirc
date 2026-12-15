@@ -18,6 +18,47 @@
 #include <stdint.h>
 
 typedef struct {
+    bool    valid;
+    bool    was_volatile;
+    MPReg   base;
+    int16_t disp;
+} PicFsr0State;
+
+static inline void pic_fsr0_invalidate_all(PicFsr0State *st) {
+    st->valid        = false;
+    st->was_volatile = false;
+}
+
+static inline void pic_fsr0_invalidate_reg(PicFsr0State *st, MPReg r) {
+    if (st->valid && st->base == r) {
+        st->valid        = false;
+        st->was_volatile = false;
+    }
+}
+
+/* Maintain airtight FSR0 tracking: invalidate if ins modifies fsr0_base or FSR0. */
+static inline void pic_fsr0_post_inst(PicFsr0State *st, const MInst *ins) {
+    if (ins->op == MI_AVR_CALL || ins->op == MI_AVR_ICALL || ins->op == MI_AVR_SWITCH_TBL ||
+        ins->op == MI_AVR_JMP || ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z ||
+        ins->op == MI_AVR_BR_CMP || ins->op == MI_AVR_RET || ins->op == MI_AVR_TRAP) {
+        pic_fsr0_invalidate_all(st);
+    } else if (ins->op == MI_AVR_PUSH || ins->op == MI_AVR_POP ||
+               ins->op == MI_AVR_OUT_SP || ins->op == MI_AVR_ADJ_SP) {
+        pic_fsr0_invalidate_reg(st, PIC_SP);
+        if (ins->op == MI_AVR_POP && ins->op_count >= 1u) {
+            pic_fsr0_invalidate_reg(st, ins->ops[0].u.preg);
+        }
+    } else if (ins->op != MI_AVR_LD && ins->op != MI_AVR_ST &&
+               ins->op != MI_AVR_ATOMIC_LD && ins->op != MI_AVR_ATOMIC_ST) {
+        for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
+                pic_fsr0_invalidate_reg(st, ins->ops[k].u.preg);
+            }
+        }
+    }
+}
+
+typedef struct {
     uint32_t last_idx;
     uint32_t prev_idx;
     bool     skip_last_jmp;
@@ -96,8 +137,8 @@ static inline uint32_t pic18_est_inst_words(const MInst *ins) {
         case MI_AVR_IN_SP:
         case MI_AVR_OUT_SP:
         case MI_AVR_POP:
-        case MI_AVR_ZEXT8:
-        case MI_AVR_SEXT8:       return 4u;
+        case MI_AVR_ZEXT8:       return 4u;
+        case MI_AVR_SEXT8:
         case MI_AVR_PUSH:        return 5u;
         case MI_AVR_ICALL:
         case MI_AVR_ADJ_SP:      return 6u;
@@ -181,7 +222,7 @@ static inline uint32_t pic16_est_inst_words(const MFunc *mf, const MInst *ins) {
         case MI_AVR_SWITCH_TBL: {
             uint32_t jtid = ins->ops[1].u.jtable_id;
             uint32_t nent = (jtid < mf->jtables.len) ? mf->jtables.data[jtid].num_entries : 16u;
-            return 10u + nent;
+            return 10u + nent * 2u;
         }
         case MI_AVR_ATOMIC_RMW:  return 54u;
         case MI_AVR_ATOMIC_CAS:  return 46u;

@@ -80,10 +80,24 @@ static void pir_store_vec_elem(PirFunc *f, int base_ptr, Type *elem_t, size_t id
 	pir_emit_store_scalar(f, val_reg, ep, elem_t, pir_type_align(elem_t));
 }
 
+static int pir_emit_const_int(PirFunc *f, Type *t, int64_t val)
+{
+	int r = pir_new_reg(f);
+	if (pir_type_is_native_vec(t))
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = splat.%s %" PRId64 "\n", r, pir_native_vec_str(t), val);
+	}
+	else
+	{
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %" PRId64 "\n", r, pir_scalar_type_str(f->ctx, t), val);
+	}
+	return r;
+}
+
 static int pir_emit_scalar_unary_op(PirFunc *f, const char *op, Type *t, int a_reg)
 {
 	t = pir_lower_type(t);
-	if (op[0] == 'f' && (t->type_kind == TYPE_BF16 || t->type_kind == TYPE_F128))
+	if (t->type_kind == TYPE_BF16 || t->type_kind == TYPE_F128)
 	{
 		Type *wt = (t->type_kind == TYPE_BF16) ? type_float : type_double;
 		PirVal av = pir_coerce_scalar(f, (PirVal){ .reg = a_reg, .type = t, .is_addr = false }, wt);
@@ -98,7 +112,7 @@ static int pir_emit_scalar_unary_op(PirFunc *f, const char *op, Type *t, int a_r
 static int pir_emit_scalar_binary_op(PirFunc *f, const char *op, Type *t, int a_reg, int b_reg)
 {
 	t = pir_lower_type(t);
-	if (op[0] == 'f' && (t->type_kind == TYPE_BF16 || t->type_kind == TYPE_F128))
+	if (t->type_kind == TYPE_BF16 || t->type_kind == TYPE_F128)
 	{
 		Type *wt = (t->type_kind == TYPE_BF16) ? type_float : type_double;
 		PirVal av = pir_coerce_scalar(f, (PirVal){ .reg = a_reg, .type = t, .is_addr = false }, wt);
@@ -108,6 +122,24 @@ static int pir_emit_scalar_binary_op(PirFunc *f, const char *op, Type *t, int a_
 	}
 	int r = pir_new_reg(f);
 	pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, %%v%d\n", r, op, pir_scalar_type_str(f->ctx, t), a_reg, b_reg);
+	return r;
+}
+
+static int pir_emit_scalar_fma(PirFunc *f, Type *t, int a_reg, int b_reg, int c_reg)
+{
+	t = pir_lower_type(t);
+	if (t->type_kind == TYPE_BF16 || t->type_kind == TYPE_F128)
+	{
+		Type *wt = (t->type_kind == TYPE_BF16) ? type_float : type_double;
+		PirVal av = pir_coerce_scalar(f, (PirVal){ .reg = a_reg, .type = t, .is_addr = false }, wt);
+		PirVal bv = pir_coerce_scalar(f, (PirVal){ .reg = b_reg, .type = t, .is_addr = false }, wt);
+		PirVal cv = pir_coerce_scalar(f, (PirVal){ .reg = c_reg, .type = t, .is_addr = false }, wt);
+		int wr = pir_emit_scalar_fma(f, wt, av.reg, bv.reg, cv.reg);
+		return pir_coerce_scalar(f, (PirVal){ .reg = wr, .type = wt, .is_addr = false }, t).reg;
+	}
+	int r = pir_new_reg(f);
+	pir_buf_printf(&f->body_buf, "    %%v%d = fma.%s %%v%d, %%v%d, %%v%d\n",
+	               r, pir_scalar_type_str(f->ctx, t), a_reg, b_reg, c_reg);
 	return r;
 }
 
@@ -617,9 +649,7 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 						int va = pir_load_vec_elem(f, a.reg, et, i);
 						int vb = pir_load_vec_elem(f, b.reg, et, i);
 						int vc = pir_load_vec_elem(f, c.reg, et, i);
-						int r  = pir_new_reg(f);
-						pir_buf_printf(&f->body_buf, "    %%v%d = fma.%s %%v%d, %%v%d, %%v%d\n",
-						               r, pir_scalar_type_str(f->ctx, et), va, vb, vc);
+						int r  = pir_emit_scalar_fma(f, et, va, vb, vc);
 						pir_store_vec_elem(f, dst, et, i, r);
 					}
 					if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
@@ -629,9 +659,7 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 					PirVal a = pir_coerce_scalar(f, av[0], rt);
 					PirVal b = pir_coerce_scalar(f, av[1], rt);
 					PirVal c = pir_coerce_scalar(f, av[2], rt);
-					int r    = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = fma.%s %%v%d, %%v%d, %%v%d\n",
-					               r, pir_scalar_type_str(f->ctx, rt), a.reg, b.reg, c.reg);
+					int r    = pir_emit_scalar_fma(f, rt, a.reg, b.reg, c.reg);
 					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
 				}
 			}
@@ -729,15 +757,56 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 3)
 			{
+				if (pir_type_is_vec_or_arr(rt) && !pir_type_is_native_vec(rt))
+				{
+					Type *et = pir_lower_type(rt->array.base);
+					int dst  = pir_alloca_type(f, rt, 0);
+					PirVal a = pir_to_addr(f, av[0]);
+					PirVal b = pir_to_addr(f, av[1]);
+					PirVal s = pir_to_addr(f, av[2]);
+					const char *ets = pir_scalar_type_str(f->ctx, et);
+					int bits = (int)(pir_type_size(et) * 8);
+					for (size_t i = 0; i < (size_t)rt->array.len; i++)
+					{
+						int va = pir_load_vec_elem(f, a.reg, et, i);
+						int vb = pir_load_vec_elem(f, b.reg, et, i);
+						int vs = pir_load_vec_elem(f, s.reg, et, i);
+						int mask = pir_emit_const_int(f, et, bits - 1);
+						int sh = pir_new_reg(f), inv = pir_new_reg(f), zchk = pir_new_reg(f);
+						int bw = pir_emit_const_int(f, et, bits);
+						int p1 = pir_new_reg(f), p2 = pir_new_reg(f), comb = pir_new_reg(f), r = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %%v%d\n", sh, ets, vs, mask);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, 0\n", zchk, ets, sh);
+						pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, %%v%d\n", inv, ets, bw, sh);
+						if (bi == BUILTIN_FSHL)
+						{
+							pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %%v%d\n", p1, ets, va, sh);
+							pir_buf_printf(&f->body_buf, "    %%v%d = shr.%s %%v%d, %%v%d\n", p2, ets, vb, inv);
+							pir_buf_printf(&f->body_buf, "    %%v%d = or.%s %%v%d, %%v%d\n", comb, ets, p1, p2);
+							pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", r, ets, zchk, va, comb);
+						}
+						else
+						{
+							pir_buf_printf(&f->body_buf, "    %%v%d = shr.%s %%v%d, %%v%d\n", p1, ets, vb, sh);
+							pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %%v%d\n", p2, ets, va, inv);
+							pir_buf_printf(&f->body_buf, "    %%v%d = or.%s %%v%d, %%v%d\n", comb, ets, p1, p2);
+							pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", r, ets, zchk, vb, comb);
+						}
+						pir_store_vec_elem(f, dst, et, i, r);
+					}
+					if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
+					break;
+				}
 				PirVal a = pir_coerce_scalar(f, av[0], rt);
 				PirVal b = pir_coerce_scalar(f, av[1], rt);
 				PirVal s = pir_coerce_scalar(f, av[2], rt);
+				bool is_nvec = pir_type_is_native_vec(rt);
+				Type *et     = is_nvec ? pir_lower_type(rt->array.base) : rt;
 				const char *ts = pir_scalar_type_str(f->ctx, rt);
-				int bits = (int)(pir_type_size(rt) * 8);
-				int mask = pir_new_reg(f);
+				int bits = (int)(pir_type_size(et) * 8);
+				int mask = pir_emit_const_int(f, rt, bits - 1);
 				int sh   = pir_new_reg(f);
 				int inv  = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %d\n", mask, ts, bits - 1);
 				pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %%v%d\n", sh, ts, s.reg, mask);
 				int r = pir_new_reg(f);
 				if (a.reg == b.reg)
@@ -748,9 +817,16 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				else
 				{
 					int zchk = pir_new_reg(f);
-					int bw   = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, 0\n", zchk, ts, sh);
-					pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %d\n", bw, ts, bits);
+					int bw   = pir_emit_const_int(f, rt, bits);
+					if (is_nvec)
+					{
+						int zv = pir_emit_const_int(f, rt, 0);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, %%v%d\n", zchk, ts, sh, zv);
+					}
+					else
+					{
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, 0\n", zchk, ts, sh);
+					}
 					pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, %%v%d\n", inv, ts, bw, sh);
 					int p1 = pir_new_reg(f), p2 = pir_new_reg(f), comb = pir_new_reg(f);
 					if (bi == BUILTIN_FSHL)
@@ -803,12 +879,71 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (nargs >= 2)
 			{
+				bool is_nvec = pir_type_is_native_vec(rt);
+				bool is_aggv = pir_type_is_vec_or_arr(rt) && !is_nvec;
+				Type *et     = (is_nvec || is_aggv) ? pir_lower_type(rt->array.base) : rt;
+				bool is_s    = type_is_signed(et);
+				if (is_aggv || (is_nvec && bi == BUILTIN_SAT_MUL))
+				{
+					/* Scalarize non-native aggregate vectors and sat_mul on native vectors (mul_ovf is scalar-only) */
+					int dst  = pir_alloca_type(f, rt, 0);
+					PirVal a = pir_to_addr(f, av[0]);
+					PirVal b = pir_to_addr(f, av[1]);
+					const char *ets = pir_scalar_type_str(f->ctx, et);
+					int bits = (int)(pir_type_size(et) * 8);
+					for (size_t i = 0; i < (size_t)rt->array.len; i++)
+					{
+						int va = pir_load_vec_elem(f, a.reg, et, i);
+						int vb = pir_load_vec_elem(f, b.reg, et, i);
+						int lr = 0;
+						if (bi == BUILTIN_SAT_ADD || bi == BUILTIN_SAT_SUB)
+						{
+							const char *op = (bi == BUILTIN_SAT_ADD) ? (is_s ? "add_sat_s" : "add_sat_u")
+							                                         : (is_s ? "sub_sat_s" : "sub_sat_u");
+							lr = pir_emit_scalar_binary_op(f, op, et, va, vb);
+						}
+						else if (bi == BUILTIN_SAT_MUL)
+						{
+							lr = pir_emit_scalar_sat_mul(f, et, va, vb);
+						}
+						else
+						{
+							int sh_res = pir_emit_scalar_binary_op(f, "shl", et, va, vb);
+							int back   = pir_emit_scalar_binary_op(f, is_s ? "sar" : "shr", et, sh_res, vb);
+							int mismatch = pir_new_reg(f), big_sh = pir_new_reg(f), ovf = pir_new_reg(f);
+							int nonzero = pir_new_reg(f), real_ovf = pir_new_reg(f), sat_val = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, %%v%d\n", mismatch, ets, back, va);
+							pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ge_u.%s %%v%d, %d\n", big_sh, ets, vb, bits);
+							pir_buf_printf(&f->body_buf, "    %%v%d = or.i8 %%v%d, %%v%d\n", ovf, mismatch, big_sh);
+							pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n", nonzero, ets, va);
+							pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %%v%d\n", real_ovf, ovf, nonzero);
+							if (is_s)
+							{
+								int neg = pir_new_reg(f), one = pir_emit_const_int(f, et, 1);
+								int minv = pir_new_reg(f), maxv = pir_new_reg(f);
+								pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_s.%s %%v%d, 0\n", neg, ets, va);
+								pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %d\n", minv, ets, one, bits - 1);
+								pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, 1\n", maxv, ets, minv);
+								pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", sat_val, ets, neg, minv, maxv);
+							}
+							else
+							{
+								sat_val = pir_emit_const_int(f, et, -1);
+							}
+							lr = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", lr, ets, real_ovf, sat_val, sh_res);
+						}
+						pir_store_vec_elem(f, dst, et, i, lr);
+					}
+					PirVal resv = { .reg = dst, .type = rt, .is_addr = true };
+					if (out) *out = is_nvec ? pir_rvalue(f, resv) : resv;
+					break;
+				}
 				PirVal a = pir_coerce_scalar(f, av[0], rt);
 				PirVal b = pir_coerce_scalar(f, av[1], rt);
 				int r = 0;
 				if (bi == BUILTIN_SAT_ADD || bi == BUILTIN_SAT_SUB)
 				{
-					bool is_s = type_is_signed(rt);
 					const char *op = (bi == BUILTIN_SAT_ADD) ? (is_s ? "add_sat_s" : "add_sat_u")
 					                                         : (is_s ? "sub_sat_s" : "sub_sat_u");
 					r = pir_emit_scalar_binary_op(f, op, rt, a.reg, b.reg);
@@ -819,35 +954,60 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 				}
 				else
 				{
-					/* sat_shl */
+					/* sat_shl (scalar or native vector) */
 					const char *ts = pir_scalar_type_str(f->ctx, rt);
-					int bits = (int)(pir_type_size(rt) * 8);
+					const char *ms = is_nvec ? pir_vec_mask_str(rt) : "i8";
+					int bits = (int)(pir_type_size(et) * 8);
 					int sh_res = pir_emit_scalar_binary_op(f, "shl", rt, a.reg, b.reg);
-					int back   = pir_emit_scalar_binary_op(f, type_is_signed(rt) ? "sar" : "shr", rt, sh_res, b.reg);
+					int back   = pir_emit_scalar_binary_op(f, is_s ? "sar" : "shr", rt, sh_res, b.reg);
 					int mismatch = pir_new_reg(f);
 					int big_sh   = pir_new_reg(f);
 					int ovf      = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, %%v%d\n", mismatch, ts, back, a.reg);
-					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ge_u.%s %%v%d, %d\n", big_sh, ts, b.reg, bits);
-					pir_buf_printf(&f->body_buf, "    %%v%d = or.i8 %%v%d, %%v%d\n", ovf, mismatch, big_sh);
 					int nonzero  = pir_new_reg(f);
 					int real_ovf = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n", nonzero, ts, a.reg);
-					pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %%v%d\n", real_ovf, ovf, nonzero);
-					int sat_val  = pir_new_reg(f);
-					if (type_is_signed(rt))
+					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, %%v%d\n", mismatch, ts, back, a.reg);
+					if (is_nvec)
+					{
+						int bw = pir_emit_const_int(f, rt, bits);
+						int zv = pir_emit_const_int(f, rt, 0);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ge_u.%s %%v%d, %%v%d\n", big_sh, ts, b.reg, bw);
+						pir_buf_printf(&f->body_buf, "    %%v%d = or.%s %%v%d, %%v%d\n", ovf, ms, mismatch, big_sh);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, %%v%d\n", nonzero, ts, a.reg, zv);
+						pir_buf_printf(&f->body_buf, "    %%v%d = and.%s %%v%d, %%v%d\n", real_ovf, ms, ovf, nonzero);
+					}
+					else
+					{
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ge_u.%s %%v%d, %d\n", big_sh, ts, b.reg, bits);
+						pir_buf_printf(&f->body_buf, "    %%v%d = or.i8 %%v%d, %%v%d\n", ovf, mismatch, big_sh);
+						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.%s %%v%d, 0\n", nonzero, ts, a.reg);
+						pir_buf_printf(&f->body_buf, "    %%v%d = and.i8 %%v%d, %%v%d\n", real_ovf, ovf, nonzero);
+					}
+					int sat_val = 0;
+					if (is_s)
 					{
 						int neg  = pir_new_reg(f);
-						int one  = pir_new_reg(f), minv = pir_new_reg(f), maxv = pir_new_reg(f);
-						pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_s.%s %%v%d, 0\n", neg, ts, a.reg);
-						pir_buf_printf(&f->body_buf, "    %%v%d = const.%s 1\n", one, ts);
-						pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %d\n", minv, ts, one, bits - 1);
-						pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, 1\n", maxv, ts, minv);
+						int one  = pir_emit_const_int(f, rt, 1);
+						int minv = pir_new_reg(f), maxv = pir_new_reg(f);
+						if (is_nvec)
+						{
+							int zv  = pir_emit_const_int(f, rt, 0);
+							int sbv = pir_emit_const_int(f, rt, bits - 1);
+							pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_s.%s %%v%d, %%v%d\n", neg, ts, a.reg, zv);
+							pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %%v%d\n", minv, ts, one, sbv);
+							pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, %%v%d\n", maxv, ts, minv, one);
+						}
+						else
+						{
+							pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_s.%s %%v%d, 0\n", neg, ts, a.reg);
+							pir_buf_printf(&f->body_buf, "    %%v%d = shl.%s %%v%d, %d\n", minv, ts, one, bits - 1);
+							pir_buf_printf(&f->body_buf, "    %%v%d = sub.%s %%v%d, 1\n", maxv, ts, minv);
+						}
+						sat_val = pir_new_reg(f);
 						pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", sat_val, ts, neg, minv, maxv);
 					}
 					else
 					{
-						pir_buf_printf(&f->body_buf, "    %%v%d = const.%s -1\n", sat_val, ts);
+						sat_val = pir_emit_const_int(f, rt, -1);
 					}
 					r = pir_new_reg(f);
 					pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, %%v%d, %%v%d\n", r, ts, real_ovf, sat_val, sh_res);
@@ -863,22 +1023,113 @@ void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out)
 		case BUILTIN_EXACT_MOD:
 		case BUILTIN_EXACT_NEG:
 		{
+			bool is_nvec = pir_type_is_native_vec(rt);
+			bool is_aggv = pir_type_is_vec_or_arr(rt) && !is_nvec;
+			Type *et     = (is_nvec || is_aggv) ? pir_lower_type(rt->array.base) : rt;
+			bool is_s    = type_is_signed(et);
+			bool is_flt  = pir_type_is_scalar_float(et);
 			if (bi == BUILTIN_EXACT_NEG && nargs >= 1)
 			{
-				PirVal a = pir_coerce_scalar(f, av[0], rt);
-				int r = pir_emit_scalar_unary_op(f, pir_type_is_scalar_float(rt) ? "fneg" : "neg", rt, a.reg);
-				if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				const char *op = is_flt ? "fneg" : "neg";
+				if (is_aggv)
+				{
+					int dst  = pir_alloca_type(f, rt, 0);
+					PirVal a = pir_to_addr(f, av[0]);
+					for (size_t i = 0; i < (size_t)rt->array.len; i++)
+					{
+						int va = pir_load_vec_elem(f, a.reg, et, i);
+						int lr = pir_emit_scalar_unary_op(f, op, et, va);
+						pir_store_vec_elem(f, dst, et, i, lr);
+					}
+					if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
+				}
+				else
+				{
+					PirVal a = pir_coerce_scalar(f, av[0], rt);
+					int r = pir_emit_scalar_unary_op(f, op, rt, a.reg);
+					if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				}
 			}
 			else if (nargs >= 2)
 			{
-				PirVal a = pir_coerce_scalar(f, av[0], rt);
-				PirVal b = pir_coerce_scalar(f, av[1], rt);
-				bool is_s = type_is_signed(rt);
-				const char *op = (bi == BUILTIN_EXACT_ADD) ? "add" : (bi == BUILTIN_EXACT_SUB) ? "sub"
-				               : (bi == BUILTIN_EXACT_MUL) ? "mul" : (bi == BUILTIN_EXACT_DIV) ? (is_s ? "div_s" : "div_u")
-				                                           : (is_s ? "rem_s" : "rem_u");
-				int r = pir_emit_scalar_binary_op(f, op, rt, a.reg, b.reg);
-				if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+				if (bi == BUILTIN_EXACT_MOD && is_flt)
+				{
+					if (is_nvec)
+					{
+						const char *vs = pir_native_vec_str(rt);
+						PirVal a = pir_coerce_scalar(f, av[0], rt);
+						PirVal b = pir_coerce_scalar(f, av[1], rt);
+						int cur  = 0;
+						for (size_t i = 0; i < (size_t)rt->array.len; i++)
+						{
+							int va = pir_new_reg(f);
+							int vb = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", va, vs, a.reg, i);
+							pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", vb, vs, b.reg, i);
+							PirVal lr = pir_val_void();
+							emit_libm_binary(f, "fmod", "fmodf", et,
+							                 (PirVal){ .reg = va, .type = et, .is_addr = false },
+							                 (PirVal){ .reg = vb, .type = et, .is_addr = false },
+							                 &lr);
+							int nx = pir_new_reg(f);
+							if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, vs, lr.reg);
+							else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, vs, cur, lr.reg, i);
+							cur = nx;
+						}
+						if (out) *out = (PirVal){ .reg = cur, .type = rt, .is_addr = false };
+					}
+					else if (is_aggv)
+					{
+						int dst  = pir_alloca_type(f, rt, 0);
+						PirVal a = pir_to_addr(f, av[0]);
+						PirVal b = pir_to_addr(f, av[1]);
+						for (size_t i = 0; i < (size_t)rt->array.len; i++)
+						{
+							int va = pir_load_vec_elem(f, a.reg, et, i);
+							int vb = pir_load_vec_elem(f, b.reg, et, i);
+							PirVal lr = pir_val_void();
+							emit_libm_binary(f, "fmod", "fmodf", et,
+							                 (PirVal){ .reg = va, .type = et, .is_addr = false },
+							                 (PirVal){ .reg = vb, .type = et, .is_addr = false },
+							                 &lr);
+							pir_store_vec_elem(f, dst, et, i, lr.reg);
+						}
+						if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
+					}
+					else
+					{
+						emit_libm_binary(f, "fmod", "fmodf", rt, av[0], av[1], out);
+					}
+				}
+				else
+				{
+					const char *op = (bi == BUILTIN_EXACT_ADD) ? (is_flt ? "fadd" : "add")
+					               : (bi == BUILTIN_EXACT_SUB) ? (is_flt ? "fsub" : "sub")
+					               : (bi == BUILTIN_EXACT_MUL) ? (is_flt ? "fmul" : "mul")
+					               : (bi == BUILTIN_EXACT_DIV) ? (is_flt ? "fdiv" : (is_s ? "div_s" : "div_u"))
+					                                           : (is_s ? "rem_s" : "rem_u");
+					if (is_aggv)
+					{
+						int dst  = pir_alloca_type(f, rt, 0);
+						PirVal a = pir_to_addr(f, av[0]);
+						PirVal b = pir_to_addr(f, av[1]);
+						for (size_t i = 0; i < (size_t)rt->array.len; i++)
+						{
+							int va = pir_load_vec_elem(f, a.reg, et, i);
+							int vb = pir_load_vec_elem(f, b.reg, et, i);
+							int lr = pir_emit_scalar_binary_op(f, op, et, va, vb);
+							pir_store_vec_elem(f, dst, et, i, lr);
+						}
+						if (out) *out = (PirVal){ .reg = dst, .type = rt, .is_addr = true };
+					}
+					else
+					{
+						PirVal a = pir_coerce_scalar(f, av[0], rt);
+						PirVal b = pir_coerce_scalar(f, av[1], rt);
+						int r = pir_emit_scalar_binary_op(f, op, rt, a.reg, b.reg);
+						if (out) *out = (PirVal){ .reg = r, .type = rt, .is_addr = false };
+					}
+				}
 			}
 			break;
 		}

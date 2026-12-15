@@ -500,9 +500,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
             MPReg lhs = ins->ops[2].u.preg, rhs = ins->ops[3].u.preg;
             if (dlo == dhi) {
-                MPReg tmp = T2_R12;
-                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R11;
-                if (tmp == dhi || tmp == lhs || tmp == rhs) tmp = T2_R10;
+                /* ARMv7-A smull/umull only requires RdLo != RdHi (may equal Rn/Rm). */
+                MPReg tmp = (dhi == T2_R12) ? T2_R11 : T2_R12;
                 fprintf(out, "\t%s %s, %s, %s, %s\n",
                         ins->is_signed ? "smull" : "umull",
                         gp_name(tmp), gp_name(dhi), gp_name(lhs), gp_name(rhs));
@@ -1595,7 +1594,7 @@ static bool arm32_emit_function(PirCodeEmitter *em, const PirModule *mod, const 
                 ins->ops[2].kind == MOP_IMM && ins->ops[2].u.imm == 0) {
                 MPReg rt = ins->ops[0].u.preg, rn = ins->ops[1].u.preg;
                 bool is_ld = (ins->op == MI_T2_LD);
-                if (rn != T2_SP && rn != T2_PC && rt != rn) {
+                if (rn != T2_SP && rn != T2_PC && rn != T2_R12 && rn != T2_R11 && rn != T2_R10 && rt != rn) {
                     int64_t lim = (ins->width == 2u || (is_ld && ins->width == 1u && ins->is_signed)) ? 255 : 4095;
                     for (uint32_t k = j + 1u; k < ninst && k <= j + 6u; ++k) {
                         if (skip[k]) continue;

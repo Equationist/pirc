@@ -48,10 +48,11 @@ static void emit_add_off(MInstVec *out, MPReg dst, MPReg base, int64_t off, uint
 }
 
 static void emit_slot_mem(MInstVec *out, bool is_load, MPReg reg, MPReg base,
-                          int64_t off, uint8_t width, bool is_signed, uint32_t loc) {
+                          int64_t off, uint8_t width, bool is_signed, bool is_volatile, uint32_t loc) {
     MInst m = minst_make(is_load ? MI_RV32_LD : MI_RV32_ST,
                          (width > 0u && width <= 4u) ? width : 4u, loc);
-    m.is_signed = is_load ? is_signed : false;
+    m.is_signed   = is_load ? is_signed : false;
+    m.is_volatile = is_volatile;
     m.op_count  = 3u;
     m.ops[0] = is_load ? mop_preg_def(reg) : mop_preg_use(reg);
     m.ops[1] = mop_preg_use(base);
@@ -82,6 +83,7 @@ static void xt_layout_slots_pos(MFunc *mf, uint64_t *cur_off,
 }
 
 static bool xt_is_barrier(const MInst *ins) {
+    if (ins->is_volatile) return true;
     switch ((unsigned)ins->op) {
         case MI_RV32_J: case MI_RV32_BCC: case MI_RV32_CALL: case MI_RV32_CALL_IND:
         case MI_RV32_SWITCH_TBL: case MI_RV32_RET: case MI_RV32_UNIMP:
@@ -236,11 +238,22 @@ static bool xt_blk_dominates(const MFunc *mf, uint32_t dom_b, uint32_t target_b)
             if (ins->op == MI_NOP) continue;
             if (ins->op == MI_RV32_J || ins->op == MI_RV32_RET || ins->op == MI_RV32_UNIMP ||
                 ins->op == MI_RV32_SWITCH_TBL) ends_uncond = true;
-            for (uint8_t k = 0u; k < ins->op_count; ++k) {
+            for (uint8_t k = 0u; k < ins->op_count && !avoids; ++k) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = xt_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t == target_b) { avoids = true; break; }
                     if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = xt_resolve_tramp(mf, jt->default_blk);
+                    if (dt == target_b) { avoids = true; break; }
+                    if (dt < nb && !vis[dt]) { vis[dt] = 1u; stk[sp++] = dt; }
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = xt_resolve_tramp(mf, jt->targets[s]);
+                        if (t == target_b) { avoids = true; break; }
+                        if (t < nb && !vis[t]) { vis[t] = 1u; stk[sp++] = t; }
+                    }
                 }
             }
             if (avoids) break;
@@ -275,6 +288,15 @@ static void xt_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = xt_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t < nb) pred_off[t + 1u]++;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = xt_resolve_tramp(mf, jt->default_blk);
+                    if (dt < nb) pred_off[dt + 1u]++;
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = xt_resolve_tramp(mf, jt->targets[s]);
+                        if (t < nb) pred_off[t + 1u]++;
+                    }
                 }
             }
         }
@@ -286,10 +308,11 @@ static void xt_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
     for (uint32_t b = 0u; b < nb; ++b) pred_off[b + 1u] += pred_off[b];
     uint32_t te = pred_off[nb];
     uint32_t *preds = te ? (uint32_t *)malloc(te * sizeof(uint32_t)) : NULL;
-    uint32_t *cur   = (uint32_t *)calloc(nb, sizeof(uint32_t));
-    uint8_t  *in_lp = (uint8_t *)malloc(nb);
-    uint32_t *stk   = (uint32_t *)malloc(nb * sizeof(uint32_t));
-    if ((te && !preds) || !cur || !in_lp || !stk) abort();
+    uint32_t *cur        = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    uint8_t  *in_lp      = (uint8_t *)malloc(nb);
+    uint32_t *stk        = (uint32_t *)malloc(nb * sizeof(uint32_t));
+    uint32_t *seen_stamp = (uint32_t *)calloc(nb, sizeof(uint32_t));
+    if ((te && !preds) || !cur || !in_lp || !stk || !seen_stamp) abort();
     memcpy(cur, pred_off, nb * sizeof(uint32_t));
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
@@ -303,6 +326,15 @@ static void xt_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
                 if (ins->ops[k].kind == MOP_BLOCK) {
                     uint32_t t = xt_resolve_tramp(mf, ins->ops[k].u.block_id);
                     if (t < nb) preds[cur[t]++] = b;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    const MJTable *jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    uint32_t dt = xt_resolve_tramp(mf, jt->default_blk);
+                    if (dt < nb) preds[cur[dt]++] = b;
+                    for (uint32_t s = 0u; s < jt->num_entries; ++s) {
+                        uint32_t t = xt_resolve_tramp(mf, jt->targets[s]);
+                        if (t < nb) preds[cur[t]++] = b;
+                    }
                 }
             }
         }
@@ -314,12 +346,25 @@ static void xt_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
 
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
+        uint32_t stamp = b + 1u;
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const MInst *ins = &blk->insts.data[j];
             for (uint8_t k = 0u; k < ins->op_count; ++k) {
+                uint32_t ncand = 0u;
+                const MJTable *jt = NULL;
                 if (ins->ops[k].kind == MOP_BLOCK) {
-                    uint32_t hdr = xt_resolve_tramp(mf, ins->ops[k].u.block_id);
-                    if (hdr < nb && xt_blk_dominates(mf, hdr, b)) {
+                    ncand = 1u;
+                } else if (ins->ops[k].kind == MOP_JTABLE &&
+                           ins->ops[k].u.jtable_id < mf->jtables.len) {
+                    jt = &mf->jtables.data[ins->ops[k].u.jtable_id];
+                    ncand = 1u + jt->num_entries;
+                }
+                for (uint32_t ci = 0u; ci < ncand; ++ci) {
+                    uint32_t raw_t = jt ? ((ci == 0u) ? jt->default_blk : jt->targets[ci - 1u])
+                                        : ins->ops[k].u.block_id;
+                    uint32_t hdr = xt_resolve_tramp(mf, raw_t);
+                    if (hdr < nb && seen_stamp[hdr] != stamp && xt_blk_dominates(mf, hdr, b)) {
+                        seen_stamp[hdr] = stamp;
                         memset(in_lp, 0, nb);
                         in_lp[hdr] = 1u;
                         uint32_t sp = 0u;
@@ -340,7 +385,7 @@ static void xt_compute_blk_weights(const MFunc *mf, uint32_t *weights) {
         }
     }
 
-    free(pred_off); free(preds); free(cur); free(in_lp); free(stk);
+    free(pred_off); free(preds); free(cur); free(in_lp); free(stk); free(seen_stamp);
 }
 
 static void xt_peephole_and_schedule_block(MBlock *blk, MPReg frame_base) {
@@ -403,7 +448,7 @@ static void xt_peephole_and_schedule_block(MBlock *blk, MPReg frame_base) {
         MInst *ins = &insts[j];
         if (ins->op == MI_NOP) continue;
         if (xt_is_barrier(ins)) { nstlf = 0u; continue; }
-        if (ins->op == MI_RV32_ST && ins->width == 4u &&
+        if (ins->op == MI_RV32_ST && !ins->is_volatile && ins->width == 4u &&
             ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == frame_base &&
             ins->ops[2].kind == MOP_IMM) {
             int64_t off = ins->ops[2].u.imm;
@@ -425,7 +470,7 @@ static void xt_peephole_and_schedule_block(MBlock *blk, MPReg frame_base) {
             nstlf = 0u;
             continue;
         }
-        if (ins->op == MI_RV32_LD && ins->width == 4u &&
+        if (ins->op == MI_RV32_LD && !ins->is_volatile && ins->width == 4u &&
             ins->ops[1].kind == MOP_PREG && ins->ops[1].u.preg == frame_base &&
             ins->ops[2].kind == MOP_IMM) {
             int64_t off = ins->ops[2].u.imm;
@@ -487,6 +532,7 @@ static void xt_peephole_and_schedule_block(MBlock *blk, MPReg frame_base) {
 
     /* 4. Intra-block load-use hazard scheduler (eliminates 1-cycle load-use interlocks!). */
     for (uint32_t i = 0u; i + 1u < len; ++i) {
+        if (xt_is_barrier(&insts[i])) continue;
         MPReg ld_dst = MREG_NONE;
         if (!xt_is_load_latency(&insts[i], &ld_dst)) continue;
         uint32_t ld_bit = (1u << ((uint32_t)ld_dst & 15u));
@@ -581,7 +627,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
                     uint32_t sid = ins->ops[1].u.slot_id;
                     int64_t extra = (ins->op_count >= 3u && ins->ops[2].kind == MOP_IMM) ? ins->ops[2].u.imm : 0;
                     if (sid < ns) {
-                        if (ins->width != 4u || extra != 0) elig[sid] = 0u;
+                        if (ins->width != 4u || extra != 0 || ins->is_volatile) elig[sid] = 0u;
                         else s_w[sid] += bw;
                     }
                 }
@@ -693,21 +739,21 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
         if (b == 0u && need_frame) {
             emit_add_off(&out, XT_SP, XT_SP, -(int64_t)total_frame, 0u);
             if (use_fp) {
-                emit_slot_mem(&out, false, XT_FP, XT_SP, fp_off, 4u, false, 0u);
+                emit_slot_mem(&out, false, XT_FP, XT_SP, fp_off, 4u, false, false, 0u);
                 PIR_VEC_PUSH(&out, minst_make_2(MI_RV32_MV, 4u, 0u,
                     mop_preg_def(XT_FP), mop_preg_use(XT_SP)));
             }
             if (save_ra) {
-                emit_slot_mem(&out, false, XT_RA, frame_base, ra_off, 4u, false, 0u);
+                emit_slot_mem(&out, false, XT_RA, frame_base, ra_off, 4u, false, false, 0u);
             }
             for (uint32_t i = 0u; i < n_cs_gp; ++i) {
-                emit_slot_mem(&out, false, cs_gp[i], frame_base, cs_off[i], 4u, false, 0u);
+                emit_slot_mem(&out, false, cs_gp[i], frame_base, cs_off[i], 4u, false, false, 0u);
             }
             if (va_nregs > 0u) {
                 for (uint32_t k = 0u; k < va_nregs; ++k) {
                     MPReg reg = XT_A(2u + mf->va_fixed_gp + k);
                     int64_t off = (int64_t)va_save_off + (int64_t)(k * 4u);
-                    emit_slot_mem(&out, false, reg, frame_base, off, 4u, false, 0u);
+                    emit_slot_mem(&out, false, reg, frame_base, off, 4u, false, false, 0u);
                 }
             }
         }
@@ -727,12 +773,12 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
-                emit_slot_mem(&out, true, dst, frame_base, off, ins.width, ins.is_signed, loc);
+                emit_slot_mem(&out, true, dst, frame_base, off, ins.width, ins.is_signed, ins.is_volatile, loc);
             } else if (ins.op == MI_STORE_SLOT) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
                 int64_t off = mf->slots.data[ins.ops[1].u.slot_id].fp_offset + extra;
-                emit_slot_mem(&out, false, src, frame_base, off, ins.width, false, loc);
+                emit_slot_mem(&out, false, src, frame_base, off, ins.width, false, ins.is_volatile, loc);
             } else if (ins.op == MI_FRAME_ADDR) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t extra = (ins.op_count >= 3u && ins.ops[2].kind == MOP_IMM) ? ins.ops[2].u.imm : 0;
@@ -741,11 +787,11 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
             } else if (ins.op == MI_LOAD_INARG) {
                 MPReg dst = ins.ops[0].u.preg;
                 int64_t off = (int64_t)total_frame + ins.ops[1].u.imm;
-                emit_slot_mem(&out, true, dst, frame_base, off, ins.width, false, loc);
+                emit_slot_mem(&out, true, dst, frame_base, off, ins.width, false, false, loc);
             } else if (ins.op == MI_STORE_OUTARG) {
                 MPReg src = ins.ops[0].u.preg;
                 int64_t off = ins.ops[1].u.imm;
-                emit_slot_mem(&out, false, src, XT_SP, off, ins.width, false, loc);
+                emit_slot_mem(&out, false, src, XT_SP, off, ins.width, false, false, loc);
             } else if (ins.op == MI_CALL_ADJ_DOWN) {
                 if (mf->has_alloca_dyn) {
                     int64_t n = ins.ops[0].u.imm;
@@ -763,7 +809,7 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
                                  : ((int64_t)total_frame + (int64_t)mf->va_fixed_stack_bytes);
                 MPReg tmp = (ap == XT_SCRATCH_GP0) ? XT_SCRATCH_GP1 : XT_SCRATCH_GP0;
                 emit_add_off(&out, tmp, frame_base, va_off, loc);
-                emit_slot_mem(&out, false, tmp, ap, 0, 4u, false, loc);
+                emit_slot_mem(&out, false, tmp, ap, 0, 4u, false, false, loc);
             } else if (ins.op == MI_RV32_RET) {
                 if (need_frame) {
                     if (use_fp) {
@@ -772,13 +818,13 @@ bool pir_xtensa_frame_lower(MFunc *mf, PirDiag *diag) {
                             mop_preg_def(XT_SP), mop_preg_use(XT_FP)));
                     }
                     for (uint32_t i = n_cs_gp; i > 0u; --i) {
-                        emit_slot_mem(&out, true, cs_gp[i - 1u], XT_SP, cs_off[i - 1u], 4u, false, loc);
+                        emit_slot_mem(&out, true, cs_gp[i - 1u], XT_SP, cs_off[i - 1u], 4u, false, false, loc);
                     }
                     if (save_ra) {
-                        emit_slot_mem(&out, true, XT_RA, XT_SP, ra_off, 4u, false, loc);
+                        emit_slot_mem(&out, true, XT_RA, XT_SP, ra_off, 4u, false, false, loc);
                     }
                     if (use_fp) {
-                        emit_slot_mem(&out, true, XT_FP, XT_SP, fp_off, 4u, false, loc);
+                        emit_slot_mem(&out, true, XT_FP, XT_SP, fp_off, 4u, false, false, loc);
                     }
                     emit_add_off(&out, XT_SP, XT_SP, (int64_t)total_frame, loc);
                 }

@@ -11,6 +11,7 @@
 
 #include "analysis/cfg.h"
 #include "lower/lower.h"
+#include "target/target.h"
 
 /* =========================================================================
  * General PIR LIR Small-Function Inliner
@@ -53,6 +54,9 @@ static bool call_has_const_int_arg(const PirFunction *caller, const PirInst *cal
 
 static uint32_t inst_inline_cost(const PirFunction *callee, const PirInst *ins,
                                  const PirTargetSpec *target) {
+    if (ins->op == PIR_OP_DBG_DECLARE || ins->op == PIR_OP_DBG_VALUE) {
+        return 0u;
+    }
     if (!target || target->caps.max_int_bits == 0u || target->caps.max_int_bits > 16u) {
         return 1u;
     }
@@ -85,6 +89,8 @@ static uint32_t inst_inline_cost(const PirFunction *callee, const PirInst *ins,
 
 static PirFuncId inline_find_or_declare_memcpy(PirModule *mod, const PirTargetSpec *target) {
     if (!target || target->ptr_bytes < 4u) return PIR_INVALID_ID;
+    uint32_t max_bal = pir_target_max_native_alloca_align(target);
+    if (max_bal > 64u) max_bal = 64u;
     bool need_byval = false;
     for (uint32_t fi = 0u; fi < mod->funcs.len && !need_byval; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
@@ -95,7 +101,8 @@ static PirFuncId inline_find_or_declare_memcpy(PirModule *mod, const PirTargetSp
         for (uint32_t k = 0u; k < fn->param_count; ++k) {
             uint64_t bsz = fn->params[k].abi_byval_size;
             uint32_t bal = fn->params[k].abi_byval_align;
-            if (bsz > 0u && bsz <= 256u && bal <= 64u) {
+            uint32_t eff_bal = (bal == 0u) ? (uint32_t)target->ptr_bytes : bal;
+            if (bsz > 0u && bsz <= 256u && eff_bal <= max_bal) {
                 need_byval = true;
                 break;
             }
@@ -197,8 +204,11 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
         if (callee->params[k].abi_byval_size > 0u) {
             uint64_t bsz = callee->params[k].abi_byval_size;
             uint32_t bal = callee->params[k].abi_byval_align;
+            uint32_t max_bal = pir_target_max_native_alloca_align(target);
+            if (max_bal > 64u) max_bal = 64u;
+            uint32_t eff_bal = (bal == 0u) ? (uint32_t)ptr_bytes : bal;
             if (memcpy_cid == PIR_INVALID_ID || ptr_bytes < 4u || bsz > 256u ||
-                bal > 64u || (bal != 0u && (bal & (bal - 1u)) != 0u) ||
+                eff_bal > max_bal || (bal != 0u && (bal & (bal - 1u)) != 0u) ||
                 callee->params[k].type.kind != PIR_TYPE_SCALAR ||
                 callee->params[k].type.u.scalar != PIR_SCALAR_PTR ||
                 callee->params[k].type.addrspace != 0u ||
@@ -436,16 +446,30 @@ static PirBranchTarget clone_target(PirModule *mod, const PirBranchTarget *src,
     return dst;
 }
 
-static bool dbg_rec_name_exists(const PirModule *mod, const char *name) {
+static uint32_t seed_next_inl_loc_id(const PirModule *mod) {
+    uint32_t next_id = mod->dbg_recs.len;
     for (uint32_t i = 0u; i < mod->dbg_recs.len; ++i) {
-        const char *existing = mod->dbg_recs.data[i].id_name;
-        if (existing && strcmp(existing, name) == 0) return true;
+        const char *s = mod->dbg_recs.data[i].id_name;
+        if (!s || strncmp(s, "inl_loc_", 8u) != 0) continue;
+        const char *p = s + 8u;
+        if (*p < '0' || *p > '9') continue;
+        uint64_t val = 0u;
+        bool ok = true;
+        while (*p) {
+            if (*p < '0' || *p > '9') { ok = false; break; }
+            val = val * 10u + (uint64_t)(*p - '0');
+            if (val >= (uint64_t)UINT32_MAX - 1u) { ok = false; break; }
+            p++;
+        }
+        if (ok && (uint32_t)val >= next_id) {
+            next_id = (uint32_t)val + 1u;
+        }
     }
-    return false;
+    return next_id;
 }
 
 static PirDbgId clone_inlined_at_chain(PirModule *mod, PirDbgId orig_loc,
-                                       PirDbgId tail_inlined_at, uint32_t *loc_seq) {
+                                       PirDbgId tail_inlined_at, uint32_t *next_inl_loc_id) {
     PirDbgId chain[32];
     uint32_t depth = 0u;
     PirDbgId cur = orig_loc;
@@ -458,9 +482,7 @@ static PirDbgId clone_inlined_at_chain(PirModule *mod, PirDbgId orig_loc,
     for (uint32_t k = depth; k > 0u; --k) {
         PirDbgRec src = mod->dbg_recs.data[chain[k - 1u]];
         char name_buf[32];
-        do {
-            snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", (*loc_seq)++);
-        } while (dbg_rec_name_exists(mod, name_buf));
+        snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", (*next_inl_loc_id)++);
         src.id_name          = pir_arena_strdup(&mod->arena, name_buf);
         src.u.loc.inlined_at = parent;
         parent = mod->dbg_recs.len;
@@ -472,7 +494,8 @@ static PirDbgId clone_inlined_at_chain(PirModule *mod, PirDbgId orig_loc,
 static void inline_call_site(PirModule *mod, PirFunction *caller,
                              PirBlockId caller_bid, uint32_t call_pos,
                              const PirFunction *callee, const PirCfg *ccfg,
-                             PirFuncId memcpy_cid, uint8_t ptr_bytes) {
+                             PirFuncId memcpy_cid, uint8_t ptr_bytes,
+                             uint32_t *next_inl_loc_id) {
     PirInstId call_iid = caller->blocks.data[caller_bid].insts.data[call_pos];
     uint32_t ret_cnt   = pir_inst_result_count(&caller->insts.data[call_iid]);
     PirValueId *ret_vids = ret_cnt > 0u ? (PirValueId *)malloc(ret_cnt * sizeof(PirValueId)) : NULL;
@@ -500,11 +523,8 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
         PirDbgId cscope = (cloc->scope_id != PIR_INVALID_ID) ? cloc->scope_id : caller->dbg_id;
         if (cscope != PIR_INVALID_ID) {
             PirDbgId call_dloc = mod->dbg_recs.len;
-            uint32_t loc_seq = call_dloc;
             char name_buf[32];
-            do {
-                snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", loc_seq++);
-            } while (dbg_rec_name_exists(mod, name_buf));
+            snprintf(name_buf, sizeof(name_buf), "inl_loc_%u", (*next_inl_loc_id)++);
             PirDbgRec lr;
             memset(&lr, 0, sizeof(lr));
             lr.id_name          = pir_arena_strdup(&mod->arena, name_buf);
@@ -522,7 +542,7 @@ static void inline_call_site(PirModule *mod, PirFunction *caller,
             for (uint32_t li = 1u; li < callee_nlocs; ++li) {
                 PirSourceLoc nsl = callee->locs.data[li];
                 if (nsl.scope_id == PIR_INVALID_ID) nsl.scope_id = callee->dbg_id;
-                nsl.inlined_at = clone_inlined_at_chain(mod, nsl.inlined_at, call_dloc, &loc_seq);
+                nsl.inlined_at = clone_inlined_at_chain(mod, nsl.inlined_at, call_dloc, next_inl_loc_id);
                 loc_map[li] = caller->locs.len;
                 PIR_VEC_PUSH(&caller->locs, nsl);
             }
@@ -882,6 +902,7 @@ static uint32_t build_bottom_up_order(const PirModule *mod, uint32_t *order) {
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
     if (mod->funcs.len == 0u) return;
     PirFuncId memcpy_cid = inline_find_or_declare_memcpy(mod, target);
+    uint32_t next_inl_loc_id = seed_next_inl_loc_id(mod);
     uint32_t nfuncs = mod->funcs.len;
 
     /* Count direct calls and detect self-recursive functions across the module. */
@@ -983,7 +1004,8 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                             }
                         }
                     }
-                    inline_call_site(mod, caller, bi, j, callee, &ccfg, memcpy_cid, ptr_bytes);
+                    inline_call_site(mod, caller, bi, j, callee, &ccfg, memcpy_cid, ptr_bytes,
+                                     &next_inl_loc_id);
                     added_insts += callee_insts;
                     added_alloca_bytes += callee_alloca_bytes;
                     if (mut_rec) {

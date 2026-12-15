@@ -206,6 +206,11 @@ typedef struct PirContext {
 	bool need_c3_panic;
 } PirContext;
 
+static inline const char *pir_c_int_ty(const PirContext *ctx)
+{
+	return (ctx && ctx->c_int_bytes == 2) ? "i16" : "i32";
+}
+
 /* =========================================================================
  * Formatting / writer helpers (pir_writer.c)
  * ========================================================================= */
@@ -307,6 +312,8 @@ int pir_alloca_type(PirFunc *f, Type *t, size_t align_override);
 int pir_alloca_bytes(PirFunc *f, size_t bytes, size_t align);
 void pir_emit_zero_mem(PirFunc *f, int ptr_reg, size_t bytes, size_t align);
 void pir_emit_memcpy(PirFunc *f, int dst_reg, int src_reg, size_t bytes, size_t align);
+void pir_emit_memmove(PirFunc *f, int dst_reg, int src_reg, size_t bytes, size_t align);
+void pir_free_locals(HTable *locals);
 int pir_emit_ptr_offset(PirFunc *f, int base_reg, int64_t byte_offset);
 int pir_emit_ptr_add_reg(PirFunc *f, int base_reg, int byte_off_reg);
 int pir_emit_load_scalar(PirFunc *f, int ptr_reg, Type *t, size_t align_override);

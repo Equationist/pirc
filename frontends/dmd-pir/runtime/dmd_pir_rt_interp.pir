@@ -6,10 +6,10 @@
 
 .proc extern @calloc (%n: i64, %sz: i64) : ptr, cc "c"
 .proc extern @malloc (%sz: i64) : ptr, cc "c"
-.proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc "c"
-.proc extern @exit (%code: i32) : void, cc "c", noreturn
+.proc extern @memcmp (%a: ptr, %b: ptr, %n: i64) : i32, cc "c", signext
+.proc extern @exit (%code: i32 signext) : void, cc "c", noreturn
 
-.proc export @_d_oom_error () : void, cc "c"
+.proc export @_d_oom_error () : void, cc "c", noreturn
 entry:
     call @exit(1)
     unreachable
@@ -88,7 +88,7 @@ done:
     ret %p
 .endproc
 
-.proc export @_d_arrayeq (%elemSize: i64, %a: ptr, %alen: i64, %b: ptr, %blen: i64) : i32, cc "c"
+.proc export @_d_arrayeq (%elemSize: i64, %a: ptr, %alen: i64, %b: ptr, %blen: i64) : i32, cc "c", signext
 entry:
     %eq_len = cmp_eq.i64 %alen, %blen
     br %eq_len, check_zero, ret_false
@@ -159,22 +159,22 @@ ret_null:
     ret null
 .endproc
 
-.proc export @_d_assertp (%file: ptr, %line: i32) : void, cc "c"
+.proc export @_d_assertp (%file: ptr, %line: i32 zeroext) : void, cc "c", noreturn
 entry:
     trap
 .endproc
 
-.proc export @_d_assert (%file: byval(@__d_slice), %line: i32) : void, cc "c"
+.proc export @_d_assert (%file: byval(@__d_slice), %line: i32 zeroext) : void, cc "c", noreturn
 entry:
     trap
 .endproc
 
-.proc export @_d_arraybounds (%file: byval(@__d_slice), %line: i32) : void, cc "c"
+.proc export @_d_arraybounds (%file: byval(@__d_slice), %line: i32 zeroext) : void, cc "c", noreturn
 entry:
     trap
 .endproc
 
-.proc export @_d_switch_error (%file: byval(@__d_slice), %line: i32) : void, cc "c"
+.proc export @_d_switch_error (%file: byval(@__d_slice), %line: i32 zeroext) : void, cc "c", noreturn
 entry:
     trap
 .endproc

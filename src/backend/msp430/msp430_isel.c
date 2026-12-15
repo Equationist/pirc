@@ -1131,6 +1131,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
             uint32_t nr = pir_inst_result_count(inst);
             for (uint32_t r = 0u; r < nr; ++r) {
                 PirValueId rv = pir_inst_result(inst, r);
@@ -1422,6 +1423,7 @@ static void msp_analyze_fusion(MspISelCtx *c) {
             PirInstId iid = blk->insts.data[j];
             if (c->inst_fused[iid]) continue;
             const PirInst *inst = &fn->insts.data[iid];
+            if (inst->op == PIR_OP_DBG_DECLARE || inst->op == PIR_OP_DBG_VALUE) continue;
             const MspSynthInfo *si = &c->inst_synth[iid];
             if (si->kind == MSP_SYNTH_COPY || si->kind == MSP_SYNTH_SHLI ||
                 si->kind == MSP_SYNTH_ANDI || si->kind == MSP_SYNTH_PROMO_STORE) {
@@ -1658,9 +1660,10 @@ static void emit_call_inst(MspISelCtx *c, const PirInst *inst) {
     }
     MVReg ind_v = MVREG_NONE;
     if (is_ind) {
-        /* Pin indirect call target in r11 (caller-saved scratch, disjoint from r12..r15). */
+        /* Pin indirect call target in r9 (MSP_SCRATCH_GP2: disjoint from r12..r15,
+         * pcopy_cyc_gp = r11, and pcopy_slot_gp = r10; msp430_frame.c saves/restores r9). */
         ind_v = new_gp(c);
-        c->mf->vregs.data[ind_v].fixed_preg = MSP_R11;
+        c->mf->vregs.data[ind_v].fixed_preg = MSP_R9;
         memset(&reg_ents[nreg], 0, sizeof(MPCopyEntry));
         reg_ents[nreg].dst       = ind_v;
         reg_ents[nreg].src       = ind_target;

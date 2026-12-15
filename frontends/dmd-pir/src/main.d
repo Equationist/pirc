@@ -114,7 +114,7 @@ void printUsage()
     printf("  --interp           Execute via pirc --interp (pure-PIR runtime)\n");
     printf("  -S, --emit-asm     Emit target assembly via pirc\n");
     printf("  -c                 Emit object file via pirc\n");
-    printf("  -O0, -O1, -O2      Optimization level (default -O0)\n");
+    printf("  -O0, -O1, -O2, -O3 Optimization level (default -O0)\n");
     printf("  --target=<triple>  Target triple (e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu)\n");
     printf("  -I<dir>            Add module import search path\n");
     printf("  -J<dir>            Add string import (`import(\"file\")`) search path\n");
@@ -382,7 +382,8 @@ extern (C) int main(int argc, char** argv)
         {
             opts.noDruntime = true;
         }
-        else if (strcmp(a, "-O0") == 0 || strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0)
+        else if (strcmp(a, "-O0") == 0 || strcmp(a, "-O1") == 0 ||
+                 strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0)
         {
             opts.optFlag = a;
         }
@@ -638,7 +639,9 @@ extern (C) int main(int argc, char** argv)
     if (opts.debugInfo)
     {
         int optLvl = 0;
-        if (opts.optFlag && strcmp(opts.optFlag, "-O2") == 0)
+        if (opts.optFlag && strcmp(opts.optFlag, "-O3") == 0)
+            optLvl = 3;
+        else if (opts.optFlag && strcmp(opts.optFlag, "-O2") == 0)
             optLvl = 2;
         else if (opts.optFlag && strcmp(opts.optFlag, "-O1") == 0)
             optLvl = 1;
@@ -780,7 +783,7 @@ extern (C) int main(int argc, char** argv)
     size_t nl = 0;
     largs[nl++] = cc;
     largs[nl++] = "-std=c99";
-    largs[nl++] = "-D_POSIX_C_SOURCE=200809L";
+    largs[nl++] = "-D_XOPEN_SOURCE=700";
     largs[nl++] = tmpObjBuf.ptr;
     if (fileExists(rtC))
         largs[nl++] = rtC;

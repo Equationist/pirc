@@ -6,6 +6,7 @@
 #include "lower/lower.h"
 #include "analysis/cfg.h"
 #include "analysis/dom.h"
+#include "target/target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,7 +126,7 @@ static bool invoke_is_throwing(const PirModule *mod, const PirInst *ins) {
     return false;
 }
 
-static void exc_prepare_runtime(PirModule *mod, bool is_table,
+static void exc_prepare_runtime(PirModule *mod,
                                 PirFuncId *setjmp_out, PirFuncId *resume_out) {
     PirType tptr  = pir_type_scalar(PIR_SCALAR_PTR);
     PirType ti32  = pir_type_scalar(PIR_SCALAR_I32);
@@ -150,9 +151,7 @@ static void exc_prepare_runtime(PirModule *mod, bool is_table,
         ensure_exc_head_global(mod);
         PirType sj_p[1] = { tptr };
         *setjmp_out = pir_ensure_extern_func(mod, SETJMP_NAME, sj_p, 1u, ti32);
-        if (is_table) {
-            mod->funcs.data[*setjmp_out].attrs |= PIR_FATTR_RETURNS_TWICE;
-        }
+        mod->funcs.data[*setjmp_out].attrs |= PIR_FATTR_RETURNS_TWICE;
     }
     if (any_resume) {
         PirType rs_p[1] = { tptr };
@@ -221,10 +220,11 @@ static void emit_catch_load_exn_jmp(PirModule *mod, const PirTargetSpec *target,
                                     PirFunction *fn, PirBlockId blk, PirInstIdVec *out,
                                     PirValueId exc_frame, const PirBranchTarget *catch_bt,
                                     uint32_t ln, uint32_t lc) {
-    PirType tptr = pir_type_scalar(PIR_SCALAR_PTR);
-    uint32_t pb  = target->ptr_bytes;
+    PirType tptr    = pir_type_scalar(PIR_SCALAR_PTR);
+    uint32_t pb     = target->ptr_bytes;
+    uint32_t ptr_al = pir_target_ptr_align(target);
     PirValueId ep   = pir_emit_ptr_add_const(mod, fn, blk, out, exc_frame, pb, target, ln, lc);
-    PirValueId lexn = pir_lower_emit_load(mod, fn, blk, out, tptr, ep, pb, 0u, ln, lc, PIR_INVALID_ID);
+    PirValueId lexn = pir_lower_emit_load(mod, fn, blk, out, tptr, ep, ptr_al, 0u, ln, lc, PIR_INVALID_ID);
     pir_lower_emit_jmp_target(fn, out,
                               clone_target_replace(mod, catch_bt, PIR_OPER_INVOKE_EXN, lexn, tptr),
                               ln, lc);
@@ -237,11 +237,12 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
     PirType ti32   = pir_type_scalar(PIR_SCALAR_I32);
     PirType ti8    = pir_type_scalar(PIR_SCALAR_I8);
     PirType tvoid  = pir_type_scalar(PIR_SCALAR_VOID);
-    uint32_t pb    = target->ptr_bytes;
+    uint32_t pb     = target->ptr_bytes;
+    uint32_t ptr_al = pir_target_ptr_align(target);
 
     PirFuncId setjmp_id = PIR_INVALID_ID;
     PirFuncId resume_id = PIR_INVALID_ID;
-    exc_prepare_runtime(mod, false, &setjmp_id, &resume_id);
+    exc_prepare_runtime(mod, &setjmp_id, &resume_id);
 
     uint32_t orig_funcs = mod->funcs.len;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {
@@ -314,9 +315,9 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
 
             PirInstIdVec *cur = &fn->blocks.data[b].insts;
             PirValueId ah    = exc_emit_addr(mod, fn, b, cur, EXC_HEAD_NAME, ln, lc);
-            PirValueId lprev = pir_lower_emit_load(mod, fn, b, cur, tptr, ah, pb, 0u, ln, lc, PIR_INVALID_ID);
-            pir_lower_emit_store(mod, fn, cur, tptr, pir_op_val(lprev, tptr), exc_frame, pb, 0u, ln, lc);
-            pir_lower_emit_store(mod, fn, cur, tptr, pir_op_val(exc_frame, tptr), ah, pb, 0u, ln, lc);
+            PirValueId lprev = pir_lower_emit_load(mod, fn, b, cur, tptr, ah, ptr_al, 0u, ln, lc, PIR_INVALID_ID);
+            pir_lower_emit_store(mod, fn, cur, tptr, pir_op_val(lprev, tptr), exc_frame, ptr_al, 0u, ln, lc);
+            pir_lower_emit_store(mod, fn, cur, tptr, pir_op_val(exc_frame, tptr), ah, ptr_al, 0u, ln, lc);
             PirValueId jb = pir_emit_ptr_add_const(mod, fn, b, cur, exc_frame, 2u * pb, target, ln, lc);
 
             PirInst sj = pir_make_inst(PIR_OP_CALL, ti32, ln, lc);
@@ -343,7 +344,7 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
                 bind_invoke_call_results(mod, fn, call_blk, &call, ret_ty, ret_types, ret_cnt);
             }
             pir_fn_append_inst(fn, cb, call);
-            pir_lower_emit_store(mod, fn, cb, tptr, pir_op_val(lprev, tptr), ah, pb, 0u, ln, lc);
+            pir_lower_emit_store(mod, fn, cb, tptr, pir_op_val(lprev, tptr), ah, ptr_al, 0u, ln, lc);
             pir_lower_emit_jmp_target(fn, cb,
                                       clone_target_replace_rets(mod, &copy.targets[0],
                                                                 &call, ret_ty, ret_types, ret_cnt),
@@ -351,7 +352,7 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
 
             /* .exc_catch: pop frame, load frame.exn, jmp .catch(...) */
             PirInstIdVec *kb = &fn->blocks.data[catch_blk].insts;
-            pir_lower_emit_store(mod, fn, kb, tptr, pir_op_val(lprev, tptr), ah, pb, 0u, ln, lc);
+            pir_lower_emit_store(mod, fn, kb, tptr, pir_op_val(lprev, tptr), ah, ptr_al, 0u, ln, lc);
             emit_catch_load_exn_jmp(mod, target, fn, catch_blk, kb, exc_frame, &copy.targets[1], ln, lc);
         }
     }
@@ -593,7 +594,7 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
 
     PirFuncId setjmp_id = PIR_INVALID_ID;
     PirFuncId resume_id = PIR_INVALID_ID;
-    exc_prepare_runtime(mod, true, &setjmp_id, &resume_id);
+    exc_prepare_runtime(mod, &setjmp_id, &resume_id);
 
     uint32_t orig_funcs = mod->funcs.len;
     for (uint32_t fi = 0u; fi < orig_funcs; ++fi) {

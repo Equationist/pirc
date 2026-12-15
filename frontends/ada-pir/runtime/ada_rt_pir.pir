@@ -100,9 +100,9 @@
 
 .proc extern @__pir_unwind_resume (%exn: ptr) : void, cc "c", noreturn
 
-.proc extern @__pir_os_fd_write (%fd: i32, %buf: ptr, %len: i64) : i64, cc "c"
+.proc extern @__pir_os_fd_write (%fd: i32 signext, %buf: ptr, %len: i64) : i64, cc "c"
 
-.proc extern @__pir_os_exit (%code: i32) : void, cc "c", noreturn
+.proc extern @__pir_os_exit (%code: i32 signext) : void, cc "c", noreturn
 
 .proc extern @__pir_os_abort () : void, cc "c", noreturn
 
@@ -153,7 +153,7 @@ entry:
     ret
 .endproc
 
-.proc export @ada_pir_exc_tag (%id: i32) : i64, cc "c"
+.proc export @ada_pir_exc_tag (%id: i32 signext) : i64, cc "c"
 entry:
     %lo = cmp_lt_s.i32 %id, 0
     %hi = cmp_gt_s.i32 %id, 13
@@ -167,7 +167,7 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_raise_id (%id: i32) : void, cc "c", noreturn
+.proc export @ada_pir_raise_id (%id: i32 signext) : void, cc "c", noreturn
 entry:
     %a = call @ada_pir_exc_tag(%id)
     %p = inttoptr.ptr %a
@@ -182,21 +182,21 @@ entry:
     unreachable
 .endproc
 
-.proc export @ada_pir_atomic_load_i32 (%addr: i64) : i32, cc "c"
+.proc export @ada_pir_atomic_load_i32 (%addr: i64) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %v = atomic_load.i32 %p [acquire]
     ret %v
 .endproc
 
-.proc export @ada_pir_atomic_store_i32 (%addr: i64, %val: i32) : void, cc "c"
+.proc export @ada_pir_atomic_store_i32 (%addr: i64, %val: i32 signext) : void, cc "c"
 entry:
     %p = inttoptr.ptr %addr
     atomic_store.i32 %val, %p [release]
     ret
 .endproc
 
-.proc export @ada_pir_atomic_cas_i32 (%addr: i64, %exp: i32, %des: i32) : i32, cc "c"
+.proc export @ada_pir_atomic_cas_i32 (%addr: i64, %exp: i32 signext, %des: i32 signext) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %old, %ok = atomic_cmpxchg.i32 %p, %exp, %des [acq_rel, acquire]
@@ -204,7 +204,7 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_atomic_add_i32 (%addr: i64, %delta: i32) : i32, cc "c"
+.proc export @ada_pir_atomic_add_i32 (%addr: i64, %delta: i32 signext) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %old = atomic_rmw.add.i32 %p, %delta [acq_rel]
@@ -212,7 +212,7 @@ entry:
     ret %nv
 .endproc
 
-.proc export @ada_pir_atomic_sub_i32 (%addr: i64, %delta: i32) : i32, cc "c"
+.proc export @ada_pir_atomic_sub_i32 (%addr: i64, %delta: i32 signext) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %old = atomic_rmw.sub.i32 %p, %delta [acq_rel]
@@ -234,7 +234,7 @@ entry:
     ret
 .endproc
 
-.proc export @ada_pir_atomic_cas_i64 (%addr: i64, %exp: i64, %des: i64) : i32, cc "c"
+.proc export @ada_pir_atomic_cas_i64 (%addr: i64, %exp: i64, %des: i64) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %old, %ok = atomic_cmpxchg.i64 %p, %exp, %des [acq_rel, acquire]
@@ -265,7 +265,7 @@ entry:
     ret %nv
 .endproc
 
-.proc export @ada_pir_tls_get (%slot: i32) : i64, cc "c"
+.proc export @ada_pir_tls_get (%slot: i32 signext) : i64, cc "c"
 entry:
     %base = addr @__ada_tls_slots
     %idx = sext.i64 %slot
@@ -274,7 +274,7 @@ entry:
     ret %v
 .endproc
 
-.proc export @ada_pir_tls_set (%slot: i32, %val: i64) : void, cc "c"
+.proc export @ada_pir_tls_set (%slot: i32 signext, %val: i64) : void, cc "c"
 entry:
     %base = addr @__ada_tls_slots
     %idx = sext.i64 %slot
@@ -385,7 +385,7 @@ loop (%cur: ptr):
     %done1 = cmp_eq.ptr %cur, %saved
     %done2 = cmp_eq.ptr %cur, 0
     %done = or.i8 %done1, %done2
-    br %done, finish, step(%cur)
+    br %done, finish(%cur), step(%cur)
 step (%c: ptr):
     %fp = elem_ptr ptr, %c, 0
     %nxt = load.ptr %fp, align 8
@@ -396,13 +396,13 @@ step (%c: ptr):
 do_free (%cf: ptr, %nx: ptr):
     call @__pir_os_free(%cf)
     jmp loop(%nx)
-finish:
-    %si = ptrtoint.i64 %saved
+finish (%res: ptr):
+    %si = ptrtoint.i64 %res
     store.i64 %si, %ep, align 8
     ret
 .endproc
 
-.proc export @ada_pir_load_u8 (%addr: i64) : i32, cc "c"
+.proc export @ada_pir_load_u8 (%addr: i64) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %b = load.i8 %p, align 1
@@ -410,7 +410,7 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_store_u8 (%addr: i64, %val: i32) : void, cc "c"
+.proc export @ada_pir_store_u8 (%addr: i64, %val: i32 signext) : void, cc "c"
 entry:
     %p = inttoptr.ptr %addr
     %b = trunc.i8 %val
@@ -418,14 +418,14 @@ entry:
     ret
 .endproc
 
-.proc export @ada_pir_load_i32 (%addr: i64) : i32, cc "c"
+.proc export @ada_pir_load_i32 (%addr: i64) : i32, cc "c", signext
 entry:
     %p = inttoptr.ptr %addr
     %v = load.i32 %p, align 1
     ret %v
 .endproc
 
-.proc export @ada_pir_store_i32 (%addr: i64, %val: i32) : void, cc "c"
+.proc export @ada_pir_store_i32 (%addr: i64, %val: i32 signext) : void, cc "c"
 entry:
     %p = inttoptr.ptr %addr
     store.i32 %val, %p, align 1
@@ -459,7 +459,7 @@ done:
     ret
 .endproc
 
-.proc export @ada_pir_memset (%dst: i64, %byte_v: i32, %len: i64) : void, cc "c"
+.proc export @ada_pir_memset (%dst: i64, %byte_v: i32 signext, %len: i64) : void, cc "c"
 entry:
     %c = cmp_le_s.i64 %len, 0
     br %c, done, fill
@@ -484,21 +484,21 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_shl64 (%a: i64, %s: i32) : i64, cc "c"
+.proc export @ada_pir_shl64 (%a: i64, %s: i32 signext) : i64, cc "c"
 entry:
     %s64 = zext.i64 %s
     %r = shl.i64 %a, %s64
     ret %r
 .endproc
 
-.proc export @ada_pir_shr64 (%a: i64, %s: i32) : i64, cc "c"
+.proc export @ada_pir_shr64 (%a: i64, %s: i32 signext) : i64, cc "c"
 entry:
     %s64 = zext.i64 %s
     %r = shr.i64 %a, %s64
     ret %r
 .endproc
 
-.proc export @ada_pir_clz64 (%a: i64) : i32, cc "c"
+.proc export @ada_pir_clz64 (%a: i64) : i32, cc "c", signext
 entry:
     %c = clz.i64 %a
     %r = trunc.i32 %c
@@ -517,7 +517,7 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_f32_to_bits (%x: f32) : i32, cc "c"
+.proc export @ada_pir_f32_to_bits (%x: f32) : i32, cc "c", signext
 entry:
     %r = bitcast.i32 %x
     ret %r
@@ -535,14 +535,14 @@ entry:
     ret %r
 .endproc
 
-.proc export @ada_pir_u64_lt (%a: i64, %b: i64) : i32, cc "c"
+.proc export @ada_pir_u64_lt (%a: i64, %b: i64) : i32, cc "c", signext
 entry:
     %c = cmp_lt_u.i64 %a, %b
     %r = zext.i32 %c
     ret %r
 .endproc
 
-.proc export @ada_pir_u64_le (%a: i64, %b: i64) : i32, cc "c"
+.proc export @ada_pir_u64_le (%a: i64, %b: i64) : i32, cc "c", signext
 entry:
     %c = cmp_le_u.i64 %a, %b
     %r = zext.i32 %c
@@ -582,7 +582,7 @@ entry:
     ret
 .endproc
 
-.proc export @ada_pir_addsub_i128_range (%a: i64, %b: i64, %is_sub: i32, %lo: i64, %hi: i64, %out_p: ptr, %out_ok: ptr) : void, cc "c"
+.proc export @ada_pir_addsub_i128_range (%a: i64, %b: i64, %is_sub: i32 signext, %lo: i64, %hi: i64, %out_p: ptr, %out_ok: ptr) : void, cc "c"
 entry:
     %a128 = sext.i128 %a
     %b128 = sext.i128 %b
@@ -649,7 +649,7 @@ entry:
     ret
 .endproc
 
-.proc export @ada_pir_u128_ge (%alo: i64, %ahi: i64, %blo: i64, %bhi: i64) : i32, cc "c"
+.proc export @ada_pir_u128_ge (%alo: i64, %ahi: i64, %blo: i64, %bhi: i64) : i32, cc "c", signext
 entry:
     %gt_hi = cmp_gt_u.i64 %ahi, %bhi
     %eq_hi = cmp_eq.i64 %ahi, %bhi
@@ -669,7 +669,7 @@ entry:
     ret
 .endproc
 
-.proc export @__ada_set_cmd_args (%argc: i32, %argv: ptr) : void, cc "c"
+.proc export @__ada_set_cmd_args (%argc: i32 signext, %argv: ptr) : void, cc "c"
 entry:
     %pa = addr @__ada_argc
     store.i32 %argc, %pa, align 4
@@ -678,7 +678,7 @@ entry:
     ret
 .endproc
 
-.proc export @__ada_cmd_arg_count () : i32, cc "c"
+.proc export @__ada_cmd_arg_count () : i32, cc "c", signext
 entry:
     %pa = addr @__ada_argc
     %c = load.i32 %pa, align 4
@@ -688,7 +688,7 @@ entry:
     ret %res
 .endproc
 
-.proc export @__ada_cmd_arg_len (%idx: i32) : i32, cc "c"
+.proc export @__ada_cmd_arg_len (%idx: i32 signext) : i32, cc "c", signext
 entry:
     %pa = addr @__ada_argc
     %c = load.i32 %pa, align 4
@@ -722,7 +722,7 @@ zero:
     ret 0
 .endproc
 
-.proc export @__ada_cmd_arg_copy (%idx: i32, %buf: ptr, %max_len: i32) : i32, cc "c"
+.proc export @__ada_cmd_arg_copy (%idx: i32 signext, %buf: ptr, %max_len: i32 signext) : i32, cc "c", signext
 entry:
     %pa = addr @__ada_argc
     %c = load.i32 %pa, align 4
@@ -762,14 +762,14 @@ zero:
     ret 0
 .endproc
 
-.proc export @__ada_cmd_set_exit_status (%code: i32) : void, cc "c"
+.proc export @__ada_cmd_set_exit_status (%code: i32 signext) : void, cc "c"
 entry:
     %pe = addr @__ada_exit_status
     store.i32 %code, %pe, align 4
     ret
 .endproc
 
-.proc export @__ada_cmd_get_exit_status () : i32, cc "c"
+.proc export @__ada_cmd_get_exit_status () : i32, cc "c", signext
 entry:
     %pe = addr @__ada_exit_status
     %v = load.i32 %pe, align 4

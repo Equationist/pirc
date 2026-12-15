@@ -12,6 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #define M2_MAX_FILES 64
 
@@ -132,7 +135,17 @@ int16_t M2__M2RT__RunCmd(const char *cmd, int32_t cmd_high) {
     fflush(stderr);
     rc = system(ccmd);
     if (rc < 0) return -1;
-    return (int16_t)((rc >> 8) & 0xFF);
+#ifndef _WIN32
+    if (WIFEXITED(rc)) {
+        return (int16_t)WEXITSTATUS(rc);
+    }
+    if (WIFSIGNALED(rc)) {
+        return (int16_t)(128 + WTERMSIG(rc));
+    }
+    return -1;
+#else
+    return (int16_t)rc;
+#endif
 }
 
 void *M2__M2RT__Alloc(int32_t size) {

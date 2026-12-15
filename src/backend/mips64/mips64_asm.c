@@ -1452,6 +1452,17 @@ static bool mips64_is_ctrl_or_barrier(const MInst *ins) {
         case MI_RV32_ATOMIC_RMW:
         case MI_RV32_ATOMIC_CAS:
         case MI_RV32_UNIMP:
+        case MI_RV32_MOV_SP:
+        case MI_RV32_FCVT_F_WU:
+        case MI_RV32_FCVT_WU_F:
+        case MI_RV32_DIV:
+        case MI_RV32_DIVU:
+        case MI_RV32_REM:
+        case MI_RV32_REMU:
+        case MI_RV32_MULH:
+        case MI_RV32_MULHU:
+        case MI_T2_MUL_WIDE:
+        case MI_RV32_TLS_ADDR:
             return true;
         default:
             return false;

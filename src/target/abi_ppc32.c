@@ -59,7 +59,13 @@ bool pir_abi_ppc32_param(const PirModule *mod, const PirTargetSpec *target,
     memset(out, 0, sizeof(*out));
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
-        /* SysV PPC32 SVR4: ALL aggregate arguments pass indirectly by pointer. */
+        PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
+        if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, pd->abi_type)) {
+            out->kind      = PIR_ABI_DIRECT;
+            out->reg_count = 0u;
+            return true;
+        }
+        /* SysV PPC32 SVR4: ALL non-empty aggregate arguments pass indirectly by pointer. */
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
         if (st->gp_used < 8u) st->gp_used++;
@@ -155,12 +161,12 @@ bool pir_abi_ppc32_retbuf(const PirModule *mod, const PirTargetSpec *target,
                           PirType agg_ty, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirTypeLayout ly = pir_type_layout(mod, target, agg_ty);
-    if (ly.size == 0u) {
+    if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
         return true;
     }
-    if (ly.size <= 8u) {
+    if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 8u) {
         pack_ppc32_ret_words(ly.size, out);
         return true;
     }

@@ -380,18 +380,14 @@ static void emit_memset_inline(P64Isel *is, MVReg dst, MVReg byte_v, uint64_t sz
 static void emit_libcall_3(P64Isel *is, const char *name, MVReg a0, MVReg a1, MVReg a2) {
     is->mf->has_calls = true;
     if (is->mf->max_out_args_bytes < 64u) is->mf->max_out_args_bytes = 64u;
-    if (is->mf->has_alloca_dyn) {
-        emit(is, minst_make_1(MI_CALL_ADJ_DOWN, 8u, is->cur_loc, mop_imm(64)));
-    }
+    emit(is, minst_make_1(MI_CALL_ADJ_DOWN, 8u, is->cur_loc, mop_imm(64)));
     emit_copy_to_preg(is, PPC_R3, a0, 8u);
     emit_copy_to_preg(is, PPC_R4, a1, 8u);
     emit_copy_to_preg(is, PPC_R5, a2, 8u);
     MInst call = minst_make_1(MI_PPC_CALL, 8u, is->cur_loc, mop_sym(name, 0, true, false, false));
     call.is_call = true;
     emit(is, call);
-    if (is->mf->has_alloca_dyn) {
-        emit(is, minst_make_1(MI_CALL_ADJ_UP, 8u, is->cur_loc, mop_imm(64)));
-    }
+    emit(is, minst_make_1(MI_CALL_ADJ_UP, 8u, is->cur_loc, mop_imm(64)));
 }
 
 static void emit_int_cmp(P64Isel *is, MVReg lhs, MVReg rhs, uint8_t width, bool is_unsigned) {
@@ -1092,9 +1088,7 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         is->mf->max_out_args_bytes = out_bytes;
     }
 
-    if (is->mf->has_alloca_dyn) {
-        emit(is, minst_make_1(MI_CALL_ADJ_DOWN, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
-    }
+    emit(is, minst_make_1(MI_CALL_ADJ_DOWN, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
 
     /* Pass 2: store stack args and collect GP/FP/VR register args. */
     typedef struct { MPReg preg; MVReg vreg; uint8_t width; } RegArg;
@@ -1207,14 +1201,16 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         }
 
         if (pir_isel_is_fp_type(arg_ty[i])) {
+            bool is_va_arg = (is_vararg && i >= fixed_n);
             uint8_t fw = (arg_ty[i].u.scalar == PIR_SCALAR_F32) ? 4u : 8u;
+            uint8_t st_w = is_va_arg ? 8u : fw;
             MVReg fv = arg_v[i];
             bool put_in_fp = (fp_i < 13u);
             if (put_in_fp) {
                 reg_args[n_reg_args++] = (RegArg){ PPC_FP(1u + fp_i), fv, fw };
                 fp_i++;
             } else {
-                MInst st = minst_make_2(MI_STORE_OUTARG, fw, is->cur_loc,
+                MInst st = minst_make_2(MI_STORE_OUTARG, st_w, is->cur_loc,
                     mop_vreg_use(fv), mop_imm((int64_t)((uint64_t)slot * 8u)));
                 emit(is, st);
             }
@@ -1224,7 +1220,7 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
                     emit_uop(is, MI_PPC_FCTIWZ, gv, fv, 8u, 7u); /* mffprd */
                     reg_args[n_reg_args++] = (RegArg){ PPC_GP(3u + slot), gv, 8u };
                 } else if (put_in_fp) {
-                    emit(is, minst_make_2(MI_STORE_OUTARG, fw, is->cur_loc,
+                    emit(is, minst_make_2(MI_STORE_OUTARG, 8u, is->cur_loc,
                         mop_vreg_use(fv), mop_imm((int64_t)((uint64_t)slot * 8u))));
                 }
             }
@@ -1276,9 +1272,7 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
         emit(is, c);
     }
 
-    if (is->mf->has_alloca_dyn) {
-        emit(is, minst_make_1(MI_CALL_ADJ_UP, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
-    }
+    emit(is, minst_make_1(MI_CALL_ADJ_UP, 8u, is->cur_loc, mop_imm((int64_t)out_bytes)));
 
     uint32_t rc = pir_inst_result_count(inst);
     if (rc > 0u) {
@@ -1906,14 +1900,11 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
         }
 
         case PIR_OP_ALLOCA_DYN: {
+            /* ELFv2 dynamic alloca: honor inst->align (> 16B), keep 32B header below dst,
+             * and store backchain word at 0(nsp) BEFORE updating r1 = nsp. */
             is->mf->has_alloca_dyn = true;
             MVReg sz = mat_op(is, &inst->operands[0], pir_type_scalar(PIR_SCALAR_I64));
-            MVReg t1 = new_gp(is, 8u);
-            MVReg t2 = new_gp(is, 8u);
-            MVReg m16 = new_gp(is, 8u);
-            emit_ri(is, MI_PPC_ADDI, t1, sz, 15, 8u);
-            emit_li(is, m16, -16, 8u);
-            emit_rr(is, MI_PPC_AND, t2, t1, m16, 8u);
+            uint64_t al = (inst->align > 16u) ? (uint64_t)inst->align : 16u;
 
             MVReg sp_old = new_gp(is, 8u);
             MInst gsp = minst_make(MI_PPC_MOV_SP, 8u, is->cur_loc);
@@ -1923,15 +1914,34 @@ static bool lower_inst(P64Isel *is, uint32_t cur_blk, uint32_t inst_idx, const P
             MVReg bc = new_gp(is, 8u);
             emit_load_mem(is, bc, sp_old, 0, 8u, false, false);
 
+            /* sz_al = (sz + 15) & -16 */
+            MVReg sz_pad = new_gp(is, 8u);
+            MVReg m16    = new_gp(is, 8u);
+            MVReg sz_al  = new_gp(is, 8u);
+            emit_ri(is, MI_PPC_ADDI, sz_pad, sz, 15, 8u);
+            emit_li(is, m16, -16, 8u);
+            emit_rr(is, MI_PPC_AND, sz_al, sz_pad, m16, 8u);
+
+            /* raw_dst = sp_old - sz_al; align down to al so dst % al == 0, then nsp = dst - 32. */
+            MVReg raw_dst = (al > 16u) ? new_gp(is, 8u) : dst;
+            emit_rr(is, MI_PPC_SUB, raw_dst, sp_old, sz_al, 8u);
+
+            if (al > 16u) {
+                MVReg mal = new_gp(is, 8u);
+                emit_li(is, mal, -(int64_t)al, 8u);
+                emit_rr(is, MI_PPC_AND, dst, raw_dst, mal, 8u);
+            }
+
+            /* Reserve 32B ELFv2 header below dst (nsp is 16B-aligned since al >= 16). */
             MVReg sp_new = new_gp(is, 8u);
-            emit_rr(is, MI_PPC_SUB, sp_new, sp_old, t2, 8u);
+            emit_ri(is, MI_PPC_ADDI, sp_new, dst, -32, 8u);
+
+            /* Store backchain at 0(sp_new) BEFORE updating r1 = sp_new. */
+            emit_store_mem(is, bc, sp_new, 0, 8u, false);
 
             MInst ssp = minst_make(MI_PPC_MOV_SP, 8u, is->cur_loc);
             ssp.aux_id = 1u; ssp.op_count = 1u; ssp.ops[0] = mop_vreg_use(sp_new);
             emit(is, ssp);
-
-            emit_store_mem(is, bc, sp_new, 0, 8u, false);
-            emit_ri(is, MI_PPC_ADDI, dst, sp_new, 32, 8u);
             return true;
         }
 

@@ -235,7 +235,7 @@ bool pir_abi_sparc64_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
-        if (ly.size > 16u) {
+        if (ly.size > 16u || pir_abi_is_forced_memory(mod, pd->abi_type)) {
             out->kind    = PIR_ABI_INDIRECT;
             out->gp_used = 1u;
             st->gp_used += 1u;
@@ -306,7 +306,7 @@ bool pir_abi_sparc64_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
-    if (ly.size > 32u) {
+    if (ly.size > 32u || pir_abi_is_forced_memory(mod, agg_ty)) {
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
         return true;

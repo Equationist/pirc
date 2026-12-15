@@ -400,8 +400,8 @@ static void print_flags(uint32_t flags, FILE *out) {
     fputc(']', out);
 }
 
-static void print_operand(const PirModule *mod, const PirFunction *fn,
-                          const PirOperand *op, FILE *out) {
+static void print_operand_ex(const PirModule *mod, const PirFunction *fn,
+                             const PirOperand *op, bool allow_colon_type, FILE *out) {
     bool self_typed_bits = false;
     switch (op->kind) {
         case PIR_OPER_VAL:
@@ -443,7 +443,7 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
             }
             break;
     }
-    if (op->has_explicit_type && !self_typed_bits) {
+    if (allow_colon_type && op->has_explicit_type && !self_typed_bits) {
         fputs(": ", out);
         if (op->call_abi == PIR_PARAM_BYVAL) {
             fputs("byval(", out);
@@ -452,7 +452,7 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
         } else {
             pir_print_type(mod, op->type, out);
         }
-    } else if (!self_typed_bits &&
+    } else if (allow_colon_type && !self_typed_bits &&
                (op->call_attrs & (PIR_PATTR_SIGNEXT | PIR_PATTR_ZEROEXT)) != 0u &&
                op->call_abi != PIR_PARAM_BYVAL &&
                !(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID)) {
@@ -480,6 +480,16 @@ static void print_operand(const PirModule *mod, const PirFunction *fn,
     if (op->call_group_words > 0u) {
         fprintf(out, " group_words %u", (unsigned)op->call_group_words);
     }
+}
+
+static void print_operand(const PirModule *mod, const PirFunction *fn,
+                          const PirOperand *op, FILE *out) {
+    print_operand_ex(mod, fn, op, false, out);
+}
+
+static void print_operand_tagged(const PirModule *mod, const PirFunction *fn,
+                                 const PirOperand *op, FILE *out) {
+    print_operand_ex(mod, fn, op, true, out);
 }
 
 static void print_branch_target(const PirModule *mod, const PirFunction *fn,
@@ -922,11 +932,23 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_ALLOCA_PTR:
             fprintf(out, " %" PRIu64 ", align %u", inst->imm_u64, inst->align);
             break;
-        case PIR_OP_ALLOCA_DYN:
+        case PIR_OP_ALLOCA_DYN: {
             fputc(' ', out);
-            print_operand(mod, fn, &inst->operands[0], out);
+            const PirOperand *op = &inst->operands[0];
+            if (!op->has_explicit_type &&
+                (op->kind == PIR_OPER_IMM_INT || op->kind == PIR_OPER_IMM_FLOAT ||
+                 op->kind == PIR_OPER_UNDEF) &&
+                !(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID) &&
+                !(op->type.kind == PIR_TYPE_VECTOR && op->type.u.vec == PIR_VEC_NONE)) {
+                PirOperand op_copy = *op;
+                op_copy.has_explicit_type = true;
+                print_operand_tagged(mod, fn, &op_copy, out);
+            } else {
+                print_operand_tagged(mod, fn, op, out);
+            }
             fprintf(out, ", align %u", inst->align);
             break;
+        }
         case PIR_OP_FIELD_PTR:
             fputc(' ', out);
             pir_print_type(mod, inst->aux_type, out);
@@ -1038,7 +1060,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
-                print_operand(mod, fn, &inst->operands[k], out);
+                print_operand_tagged(mod, fn, &inst->operands[k], out);
             }
             fputc(')', out);
             print_flags(inst->flags, out);
@@ -1056,7 +1078,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
-                print_operand(mod, fn, &inst->operands[k], out);
+                print_operand_tagged(mod, fn, &inst->operands[k], out);
             }
             fputc(')', out);
             print_flags(inst->flags, out);
@@ -1070,7 +1092,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fprintf(out, " !%s, ",
                     inst->dbg_var < mod->dbg_recs.len ? mod->dbg_recs.data[inst->dbg_var].id_name : "?");
             if (inst->operand_count >= 1u) {
-                print_operand(mod, fn, &inst->operands[0], out);
+                print_operand_ex(mod, fn, &inst->operands[0], inst->op == PIR_OP_DBG_VALUE, out);
             }
             for (uint32_t k = 0u; k < inst->dbg_expr_count; ++k) {
                 const PirDbgExprOp *eo = &inst->dbg_expr[k];
@@ -1097,7 +1119,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
-                print_operand(mod, fn, &inst->operands[k], out);
+                print_operand_tagged(mod, fn, &inst->operands[k], out);
             }
             fputs("), then ", out);
             print_branch_target(mod, fn, &inst->targets[0], out);
@@ -1116,7 +1138,7 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
             fputc('(', out);
             for (uint32_t k = 1u; k < inst->operand_count; ++k) {
                 if (k > 1u) fputs(", ", out);
-                print_operand(mod, fn, &inst->operands[k], out);
+                print_operand_tagged(mod, fn, &inst->operands[k], out);
             }
             fputs("), then ", out);
             print_branch_target(mod, fn, &inst->targets[0], out);
@@ -1212,35 +1234,24 @@ static void print_inst(const PirModule *mod, const PirFunction *fn,
         case PIR_OP_PTR_ADD:
         case PIR_OP_VA_START: case PIR_OP_VA_ARG: case PIR_OP_VA_COPY: case PIR_OP_VA_END:
         case PIR_OP_RESUME: {
-            bool need_typed_imm =
-                (inst->op == PIR_OP_ZEXT || inst->op == PIR_OP_SEXT || inst->op == PIR_OP_TRUNC ||
-                 inst->op == PIR_OP_ICVT_S || inst->op == PIR_OP_ICVT_U ||
-                 inst->op == PIR_OP_FPTOSI || inst->op == PIR_OP_FPTOUI ||
-                 inst->op == PIR_OP_SITOFP || inst->op == PIR_OP_UITOFP ||
-                 inst->op == PIR_OP_FPEXT || inst->op == PIR_OP_FPTRUNC ||
-                 inst->op == PIR_OP_INTTOPTR || inst->op == PIR_OP_BITCAST);
-            bool need_typed_undef = need_typed_imm ||
-                (inst->op == PIR_OP_PTRTOINT || inst->op == PIR_OP_ADDRSPACECAST);
+            bool is_cast = pir_op_is_cast(inst->op);
             for (uint32_t k = 0u; k < inst->operand_count; ++k) {
                 fputs(k == 0u ? " " : ", ", out);
                 const PirOperand *op = &inst->operands[k];
                 bool force_ty = false;
-                if (!op->has_explicit_type &&
+                if (is_cast && !op->has_explicit_type &&
                     !(op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_VOID) &&
-                    !(op->type.kind == PIR_TYPE_VECTOR && op->type.u.vec == PIR_VEC_NONE)) {
-                    if (need_typed_imm &&
-                        (op->kind == PIR_OPER_IMM_INT || op->kind == PIR_OPER_IMM_FLOAT)) {
-                        force_ty = true;
-                    } else if (need_typed_undef && op->kind == PIR_OPER_UNDEF) {
-                        force_ty = true;
-                    }
+                    !(op->type.kind == PIR_TYPE_VECTOR && op->type.u.vec == PIR_VEC_NONE) &&
+                    (op->kind == PIR_OPER_IMM_INT || op->kind == PIR_OPER_IMM_FLOAT ||
+                     op->kind == PIR_OPER_UNDEF)) {
+                    force_ty = true;
                 }
                 if (force_ty) {
                     PirOperand op_copy = *op;
                     op_copy.has_explicit_type = true;
-                    print_operand(mod, fn, &op_copy, out);
+                    print_operand_tagged(mod, fn, &op_copy, out);
                 } else {
-                    print_operand(mod, fn, op, out);
+                    print_operand_ex(mod, fn, op, is_cast, out);
                 }
             }
             print_flags(inst->flags, out);

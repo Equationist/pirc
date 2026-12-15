@@ -413,36 +413,11 @@ bool pir_legalize_soft_float(PirModule *mod, const PirTargetSpec *target, PirDia
                     bool d64 = (dsc == PIR_SCALAR_I64);
                     PirType wty = d64 ? t64 : t32;
 
-                    /* Exact IEEE-754 bounds for [min, max_excl). For [trap], float-to-int truncates
-                     * toward zero before checking range, so values in (dmin - 1.0, dmin) are valid
-                     * whenever dmin - 1.0 is strictly less than dmin in the source float format. */
-                    double dmin = 0.0, dmax_excl = 0.0;
-                    uint64_t imin_u = 0u, imax_u = 0u;
-                    if (is_s) {
-                        if (dsc == PIR_SCALAR_I8)       { dmin = -128.0; dmax_excl = 128.0; imin_u = (uint64_t)(int64_t)-128; imax_u = 127u; }
-                        else if (dsc == PIR_SCALAR_I16) { dmin = -32768.0; dmax_excl = 32768.0; imin_u = (uint64_t)(int64_t)-32768; imax_u = 32767u; }
-                        else if (dsc == PIR_SCALAR_I32) { dmin = -2147483648.0; dmax_excl = 2147483648.0; imin_u = (uint64_t)(int64_t)INT32_MIN; imax_u = (uint64_t)INT32_MAX; }
-                        else                            { dmin = -9223372036854775808.0; dmax_excl = 9223372036854775808.0; imin_u = UINT64_C(0x8000000000000000); imax_u = UINT64_C(0x7FFFFFFFFFFFFFFF); }
-                    } else {
-                        dmin = 0.0; imin_u = 0u;
-                        if (dsc == PIR_SCALAR_I8)       { dmax_excl = 256.0; imax_u = 255u; }
-                        else if (dsc == PIR_SCALAR_I16) { dmax_excl = 65536.0; imax_u = 65535u; }
-                        else if (dsc == PIR_SCALAR_I32) { dmax_excl = 4294967296.0; imax_u = UINT32_MAX; }
-                        else                            { dmax_excl = 18446744073709551616.0; imax_u = UINT64_MAX; }
-                    }
-                    double dmin_m1 = dmin - 1.0;
-                    bool trap_use_le = is_trp && (s32 ? ((float)dmin_m1 < (float)dmin)
-                                                      : (dmin_m1 < dmin));
-                    double dlo_cmp = trap_use_le ? dmin_m1 : dmin;
-                    uint64_t bmin = 0u, bmax = 0u;
-                    if (s32) {
-                        float fmin = (float)dlo_cmp, fmax = (float)dmax_excl;
-                        uint32_t umin = 0u, umax = 0u;
-                        memcpy(&umin, &fmin, 4u); memcpy(&umax, &fmax, 4u);
-                        bmin = (uint64_t)umin; bmax = (uint64_t)umax;
-                    } else {
-                        memcpy(&bmin, &dlo_cmp, 8u); memcpy(&bmax, &dmax_excl, 8u);
-                    }
+                    PirFpToIntBounds bnd;
+                    pir_fp_to_int_bounds(dsc, is_s, s32, is_trp, &bnd);
+                    uint64_t imin_u = bnd.imin_u, imax_u = bnd.imax_u;
+                    uint64_t bmin = bnd.lo_bits, bmax = bnd.hi_bits;
+                    bool trap_use_le = bnd.use_le;
 
                     const char *cmp_fn = s32 ? "__pir_fcmp_sf" : "__pir_fcmp_df";
                     const char *fix_fn = d64
@@ -736,7 +711,7 @@ static PirFuncId build_f16_to_f32_helper(PirModule *mod) {
     PirBlockId b_norm = pir_fn_new_block(mod, fn, "exp_norm", 0u);
     PirBlockId b_retz = pir_fn_new_block(mod, fn, "ret_zero", 0u);
 
-    PirValueId ph = pir_fn_new_val(mod, fn, "h", t16, b_ent, PIR_INVALID_ID, 0u);
+    PirValueId ph = pir_fn_new_val(mod, fn, "h", t16, PIR_INVALID_ID, PIR_INVALID_ID, 0u);
     fn->params[0].val_id = ph;
     fn->params[0].name   = fn->values.data[ph].name;
     PirValueId sm = pir_fn_new_val(mod, fn, "sm", t32, b_sub, PIR_INVALID_ID, 0u);
@@ -843,7 +818,7 @@ static PirFuncId build_f32_to_f16_helper(PirModule *mod) {
     PirBlockId b_subm = pir_fn_new_block(mod, fn, "sub_math", 0u);
     PirBlockId b_norm = pir_fn_new_block(mod, fn, "norm", 0u);
 
-    PirValueId px = pir_fn_new_val(mod, fn, "x", tf32, b_ent, PIR_INVALID_ID, 0u);
+    PirValueId px = pir_fn_new_val(mod, fn, "x", tf32, PIR_INVALID_ID, PIR_INVALID_ID, 0u);
     fn->params[0].val_id = px;
     fn->params[0].name   = fn->values.data[px].name;
 
@@ -953,7 +928,7 @@ static PirFuncId build_f64_to_f16_helper(PirModule *mod, PirFuncId h_f32_to_f16)
     PirBlockId b_range = pir_fn_new_block(mod, fn, "range", 0u);
     PirBlockId b_call  = pir_fn_new_block(mod, fn, "call_h", 0u);
 
-    PirValueId px = pir_fn_new_val(mod, fn, "x", tf64, b_ent, PIR_INVALID_ID, 0u);
+    PirValueId px = pir_fn_new_val(mod, fn, "x", tf64, PIR_INVALID_ID, PIR_INVALID_ID, 0u);
     fn->params[0].val_id = px;
     fn->params[0].name   = fn->values.data[px].name;
 

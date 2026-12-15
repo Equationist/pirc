@@ -211,7 +211,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
     bool *non_esc = pir_fn_find_nonescaping_allocas(mod, fn, false, dse_ro_alloca_filter,
                                                     &rctx, &root_alloca);
 
-    /* Verify that every LOAD from a candidate alloca is dominated by its init_call. */
+    /* Verify that every LOAD from a candidate alloca is non-volatile and dominated by its init_call. */
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -221,6 +221,10 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
             if (op.kind != PIR_OPER_VAL || op.u.val >= nvals) continue;
             PirInstId a = root_alloca[op.u.val];
             if (a == PIR_INVALID_ID || !non_esc[a] || init_call[a] == PIR_INVALID_ID) continue;
+            if ((ins->flags & PIR_FLAG_VOLATILE) != 0u) {
+                non_esc[a] = false;
+                continue;
+            }
             PirBlockId ib = init_blk[a];
             if (ib == b) {
                 if (j <= init_pos[a]) non_esc[a] = false;
@@ -261,6 +265,7 @@ static void dse_promote_readonly_allocas(PirModule *mod, PirFunction *fn, const 
             blk->insts.len = out;
         }
         free(del_inst);
+        pir_fn_sanitize_dbg_refs(fn);
     }
 
     free(non_esc);

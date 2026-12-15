@@ -177,6 +177,17 @@ void pir_opt_dce(PirModule *mod, PirFunction *fn) {
                     const PirValueDef *vd = &fn->values.data[v];
                     bool is_fn_param = (vd->def_block == PIR_INVALID_ID);
                     bool def_alive   = is_fn_param || ctx.val_live[v];
+                    if (!def_alive && vd->def_inst != PIR_INVALID_ID &&
+                        vd->def_inst < fn->insts.len && ctx.inst_live[vd->def_inst]) {
+                        const PirInst *dins = &fn->insts.data[vd->def_inst];
+                        bool stripped_hi = ((dins->op == PIR_OP_MUL_WIDE_U || dins->op == PIR_OP_MUL_WIDE_S ||
+                                             dins->op == PIR_OP_ADD_OVF_S  || dins->op == PIR_OP_ADD_OVF_U  ||
+                                             dins->op == PIR_OP_SUB_OVF_S  || dins->op == PIR_OP_SUB_OVF_U  ||
+                                             dins->op == PIR_OP_MUL_OVF_S  || dins->op == PIR_OP_MUL_OVF_U) &&
+                                            dins->results[0] != PIR_INVALID_ID &&
+                                            dins->results[1] == v);
+                        if (!stripped_hi) def_alive = true;
+                    }
                     if (!def_alive) {
                         pir_dbg_value_set_undef(ins, vd->type);
                     }

@@ -593,8 +593,8 @@ static inline bool ppc32_is_copy_trampoline(const MBlock *blk, uint32_t *out_tar
 }
 
 static inline uint32_t ppc32_max_inst_words(const MInst *ins) {
-    if (ins->op == MI_PPC_ATOMIC_CAS) return 26u;
-    if (ins->op == MI_PPC_ATOMIC_RMW) return 24u;
+    if (ins->op == MI_PPC_ATOMIC_CAS) return 28u;
+    if (ins->op == MI_PPC_ATOMIC_RMW) return 28u;
     if (ins->op == MI_PPC_SWITCH_TBL) return 14u;
     if (ins->op == MI_PPC_SETCC || ins->op == MI_PPC_CALL_IND) return 3u;
     if (ins->op == MI_PPC_LI || ins->op == MI_PPC_SYM_ADDR ||

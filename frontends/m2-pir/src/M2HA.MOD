@@ -337,7 +337,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     VAR sf, df: StrForm;
         sb, db: StrPtr;
         sw, dw: INTEGER;
-        r, tmp: LONGINT;
+        r, tmp, tmp2: LONGINT;
         dty: ARRAY [0..15] OF CHAR;
         isSigned: BOOLEAN;
   BEGIN
@@ -360,13 +360,25 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       RETURN r
     END;
 
-    (* Pointer <-> Int *)
+    (* Pointer <-> Non-Pointer *)
     IF IsPtrLike(sb) & NOT IsPtrLike(db) THEN
       IF (df = Real) OR (df = LongReal) THEN
         tmp := NewReg();
         EStr("    "); EReg(tmp); EStr(" = ptrtoint.iptr "); EReg(reg); ELn;
+        tmp2 := NewReg();
+        IF df = Real THEN
+          EStr("    "); EReg(tmp2); EStr(" = icvt_u.i32 "); EReg(tmp); ELn;
+        ELSE
+          EStr("    "); EReg(tmp2); EStr(" = icvt_u.i64 "); EReg(tmp); ELn;
+        END;
         r := NewReg();
-        EStr("    "); EReg(r); EStr(" = bitcast."); EStr(dty); ECh(" "); EReg(tmp); ELn;
+        EStr("    "); EReg(r); EStr(" = bitcast."); EStr(dty); ECh(" "); EReg(tmp2); ELn;
+        RETURN r
+      ELSIF BitWidth(db) < 32 THEN
+        tmp := NewReg();
+        EStr("    "); EReg(tmp); EStr(" = ptrtoint.iptr "); EReg(reg); ELn;
+        r := NewReg();
+        EStr("    "); EReg(r); EStr(" = icvt_u."); EStr(dty); ECh(" "); EReg(tmp); ELn;
         RETURN r
       ELSE
         r := NewReg();
@@ -374,25 +386,63 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         RETURN r
       END;
     ELSIF NOT IsPtrLike(sb) & IsPtrLike(db) THEN
-      tmp := NewReg();
-      isSigned := (sf = Int) OR (sf = Double);
-      IF (srcTyp^.form = Range) & (srcTyp^.min >= 0) THEN isSigned := FALSE END;
-      IF isSigned THEN
-        EStr("    "); EReg(tmp); EStr(" = icvt_s.iptr "); EReg(reg); ELn;
+      IF (sf = Real) OR (sf = LongReal) THEN
+        tmp2 := NewReg();
+        IF sf = Real THEN
+          EStr("    "); EReg(tmp2); EStr(" = bitcast.i32 "); EReg(reg); ELn;
+        ELSE
+          EStr("    "); EReg(tmp2); EStr(" = bitcast.i64 "); EReg(reg); ELn;
+        END;
+        tmp := NewReg();
+        EStr("    "); EReg(tmp); EStr(" = icvt_u.iptr "); EReg(tmp2); ELn;
       ELSE
-        EStr("    "); EReg(tmp); EStr(" = icvt_u.iptr "); EReg(reg); ELn;
+        tmp := NewReg();
+        isSigned := (sf = Int) OR (sf = Double);
+        IF (srcTyp^.form = Range) & (srcTyp^.min >= 0) THEN isSigned := FALSE END;
+        IF isSigned THEN
+          EStr("    "); EReg(tmp); EStr(" = icvt_s.iptr "); EReg(reg); ELn;
+        ELSE
+          EStr("    "); EReg(tmp); EStr(" = icvt_u.iptr "); EReg(reg); ELn;
+        END;
       END;
       r := NewReg();
       EStr("    "); EReg(r); EStr(" = inttoptr.ptr "); EReg(tmp); ELn;
       RETURN r
     END;
 
-    (* Float <-> Int (bitwise for VAL) *)
-    IF ((sf = Real) & (BitWidth(db) = 32)) OR ((sf = LongReal) & (BitWidth(db) = 64)) OR
-       ((df = Real) & (BitWidth(sb) = 32)) OR ((df = LongReal) & (BitWidth(sb) = 64)) THEN
-      r := NewReg();
-      EStr("    "); EReg(r); EStr(" = bitcast."); EStr(dty); ECh(" "); EReg(reg); ELn;
-      RETURN r
+    (* Float <-> Int *)
+    IF (sf = Real) OR (sf = LongReal) THEN
+      IF ((sf = Real) & (BitWidth(db) = 32)) OR ((sf = LongReal) & (BitWidth(db) = 64)) THEN
+        r := NewReg();
+        EStr("    "); EReg(r); EStr(" = bitcast."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        RETURN r
+      ELSE
+        isSigned := (df = Int) OR (df = Double);
+        IF (dstTyp^.form = Range) & (dstTyp^.min >= 0) THEN isSigned := FALSE END;
+        r := NewReg();
+        IF isSigned THEN
+          EStr("    "); EReg(r); EStr(" = fptosi."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        ELSE
+          EStr("    "); EReg(r); EStr(" = fptoui."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        END;
+        RETURN r
+      END;
+    ELSIF (df = Real) OR (df = LongReal) THEN
+      IF ((df = Real) & (BitWidth(sb) = 32)) OR ((df = LongReal) & (BitWidth(sb) = 64)) THEN
+        r := NewReg();
+        EStr("    "); EReg(r); EStr(" = bitcast."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        RETURN r
+      ELSE
+        isSigned := (sf = Int) OR (sf = Double);
+        IF (srcTyp^.form = Range) & (srcTyp^.min >= 0) THEN isSigned := FALSE END;
+        r := NewReg();
+        IF isSigned THEN
+          EStr("    "); EReg(r); EStr(" = sitofp."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        ELSE
+          EStr("    "); EReg(r); EStr(" = uitofp."); EStr(dty); ECh(" "); EReg(reg); ELn;
+        END;
+        RETURN r
+      END;
     END;
 
     (* Int <-> Int *)

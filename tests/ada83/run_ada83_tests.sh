@@ -987,6 +987,230 @@ run_a83_support_lib_case() {
     echo "  PASS $name"
 }
 
+run_prerel_fixes_case() {
+    local name="49_prerel_fixes"
+    local rtpir="$ROOT/frontends/ada-pir/runtime/ada_rt_pir.pir"
+    local sdir="$ROOT/frontends/ada-pir/src"
+
+    # [ADA-1] Verify ada_rt_pir.pir HIR + RV64 LIR lowering + signext annotations on all cc "c" i32 params/returns
+    if "$PIRC" --verify-hir "$rtpir" 2>"$TMP/cc.err" &&
+       "$PIRC" --target=riscv64-unknown-linux-gnu --emit-lir "$rtpir" -o /dev/null 2>>"$TMP/cc.err" &&
+       ! grep -E '^\.proc .*cc "c".*(: i32[,\)]|\) : i32, cc "c"$)' "$rtpir" >/dev/null; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ADA-1] ada_rt_pir.pir signext/HIR/LIR verification failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [ADA-2, ADA-3, ADA-5, ADA-6] Run 49_prerel_fixes.ada + c_prerel_helper.c across all ADA_CFGS
+    for cfg in "${ADA_CFGS[@]}"; do
+        local tgt="${cfg%%:*}"
+        local opt="${cfg##*:}"
+        local cc_arch
+        cc_arch="$(ada_cc_arch_flags "$tgt")"
+        local cobj="$TMP/c_prerel_${tgt}.o"
+        local bin="$TMP/${name}_${tgt}_${opt#-}"
+        local out="$TMP/${name}_${tgt}_${opt#-}.out"
+        if ! cc -std=c99 -O2 $cc_arch -c "$TDIR/c_prerel_helper.c" -o "$cobj" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" "$TDIR/49_prerel_fixes.ada" "$cobj" -o "$bin" 2>"$TMP/cc.err"; then
+            echo "FAIL [$name $tgt $opt] compile/link failed:"
+            cat "$TMP/cc.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! run_ada_bin "$tgt" "$bin" >"$out" 2>"$TMP/run.err"; then
+            echo "FAIL [$name $tgt $opt] runtime crash:"
+            cat "$out" "$TMP/run.err"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! grep -qx "PREREL_49_OK" "$out"; then
+            echo "FAIL [$name $tgt $opt] unexpected output:"
+            cat "$out"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1))
+        fi
+    done
+
+    # [ADA-2 + ADA-5] Verify emitted PIR uses fabs.f32/fabs.f64 and retbuf(...) for non-record C exports
+    if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O0 --emit-pir "$TDIR/49_prerel_fixes.ada" -o "$TMP/prerel49.pir" 2>"$TMP/cc.err" &&
+       "$PIRC" --verify-hir "$TMP/prerel49.pir" 2>>"$TMP/cc.err" &&
+       grep -q "fabs\.f32" "$TMP/prerel49.pir" &&
+       grep -q "fabs\.f64" "$TMP/prerel49.pir" &&
+       grep -q "@prerel_make_vec4 (%__ret: retbuf(" "$TMP/prerel49.pir" &&
+       grep -q "@prerel_make_vec6 (%__ret: retbuf(" "$TMP/prerel49.pir" &&
+       grep -q "@prerel_make_tag (%__ret: retbuf(" "$TMP/prerel49.pir"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ADA-2/ADA-5] emitted PIR missing fabs.f32/fabs.f64 or retbuf(...) on C exports:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [ADA-4] Cleanup_Temps must flush safely without raising out of C atexit() on closed stdout
+    cat >"$TMP/ada4_atexit.ada" <<'EOF'
+with Text_IO; use Text_IO;
+procedure Ada4_Atexit is
+   function C_Close (Fd : Integer) return Integer;
+   pragma Import (C, C_Close, "close");
+   F  : File_Type;
+   Rc : Integer;
+begin
+   Create (F, Out_File, "");
+   Put (F, "temp_buffered");
+   Put ("stdout_buffered_no_newline");
+   Rc := C_Close (1);
+   if Rc /= 0 then
+      raise Program_Error;
+   end if;
+end Ada4_Atexit;
+EOF
+    if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 "$TMP/ada4_atexit.ada" -o "$TMP/ada4_atexit_bin" 2>"$TMP/cc.err" &&
+       "$TMP/ada4_atexit_bin" >/dev/null 2>"$TMP/ada4.err" &&
+       [ ! -s "$TMP/ada4.err" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ADA-4] Cleanup_Temps raised or failed during atexit() on closed stdout:"
+        cat "$TMP/cc.err" "$TMP/ada4.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [ADA-7] Pir_Emit.Extract_Sym_At handles quoted @"..." and @raw"..." symbols
+    local ldir7="$TMP/ada7_lib"
+    mkdir -p "$ldir7"
+    cat >"$TMP/test_ada7_pir_emit.adb" <<'EOF'
+with A83_OS;
+with A83_Strings; use A83_Strings;
+with Pir_Emit;
+with Text_IO; use Text_IO;
+procedure Test_Ada7_Pir_Emit is
+   E     : Pir_Emit.Emitter;
+   Saved : Pir_Emit.Func_Buffer;
+   Out_P : constant String := A83_OS.Argument (1);
+begin
+   Pir_Emit.Init (E, "generic");
+   Pir_Emit.Add_Type_Decl (E, ".type @""my, (type) = 1"", struct" & ASCII.LF & "    .field i32" & ASCII.LF & ".endtype");
+   Pir_Emit.Add_Type_Decl (E, ".type @""my, (type) = 1"", struct" & ASCII.LF & "    .field i32" & ASCII.LF & ".endtype");
+   Pir_Emit.Add_Extern_Func (E, "@""quoted, (sym) = 1""", ".proc extern @""quoted, (sym) = 1"" () : void, cc ""c""");
+   Pir_Emit.Add_Extern_Func (E, "@raw""raw, (sym)""", ".proc extern @raw""raw, (sym)"" () : void, cc ""c""");
+   Pir_Emit.Begin_Func (E, Saved, ".proc export @""quoted, (sym) = 1"" () : void, cc ""c""");
+   Pir_Emit.Emit_Term (E, "ret");
+   Pir_Emit.End_Func (E, Saved);
+   Pir_Emit.Begin_Func (E, Saved, ".proc export @raw""raw, (sym)"" () : void, cc ""c""");
+   Pir_Emit.Emit_Term (E, "ret");
+   Pir_Emit.End_Func (E, Saved);
+   Pir_Emit.Write_Module (E, Out_P);
+   Put_Line ("ADA7_OK");
+end Test_Ada7_Pir_Emit;
+EOF
+    if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_bits.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_bits.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_strings.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_strings.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_vectors.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_vectors.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_hash_sets.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_hash_sets.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_os.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/a83_os.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/pir_emit.ads" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$sdir/pir_emit.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" -c "$TMP/test_ada7_pir_emit.adb" 2>"$TMP/cc.err" &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir7" --bind test_ada7_pir_emit -o "$TMP/ada7_bin" 2>"$TMP/cc.err" &&
+       "$TMP/ada7_bin" "$TMP/ada7_out.pir" | grep -qx "ADA7_OK" &&
+       "$PIRC" --verify-hir "$TMP/ada7_out.pir" 2>"$TMP/cc.err" &&
+       [ "$(grep -c '\.type @"my, (type) = 1"' "$TMP/ada7_out.pir")" -eq 1 ] &&
+       ! grep -q '\.proc extern @"quoted' "$TMP/ada7_out.pir" &&
+       ! grep -q '\.proc extern @raw"raw' "$TMP/ada7_out.pir"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ADA-7] Extract_Sym_At quoted symbol handling failed:"
+        cat "$TMP/cc.err" "$TMP/ada7_out.pir" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # [ADA-8] Emit_Elab_Globals emits sorted, deterministic @ada_gelab__ and @ada_selab__ symbols
+    local ldir8="$TMP/ada8_lib"
+    mkdir -p "$ldir8"
+    for u in z a m b; do
+        cat >"$TMP/ada8_g_${u}.ads" <<EOF
+generic
+package Ada8_G_${u} is
+   function Val return Integer;
+end Ada8_G_${u};
+EOF
+        cat >"$TMP/ada8_g_${u}.adb" <<EOF
+package body Ada8_G_${u} is
+   function Val return Integer is
+   begin
+      return 1;
+   end Val;
+end Ada8_G_${u};
+EOF
+        cat >"$TMP/ada8_s_${u}.ads" <<EOF
+function Ada8_S_${u} return Integer;
+EOF
+        cat >"$TMP/ada8_s_${u}.adb" <<EOF
+function Ada8_S_${u} return Integer is
+begin
+   return 1;
+end Ada8_S_${u};
+EOF
+    done
+    cat >"$TMP/ada8_main.adb" <<'EOF'
+with Ada8_G_Z, Ada8_G_A, Ada8_G_M, Ada8_G_B;
+with Ada8_S_Z, Ada8_S_A, Ada8_S_M, Ada8_S_B;
+procedure Ada8_Main is
+   package IZ is new Ada8_G_Z;
+   package IA is new Ada8_G_A;
+   package IM is new Ada8_G_M;
+   package IB is new Ada8_G_B;
+   X : Integer := IZ.Val + IA.Val + IM.Val + IB.Val
+                + Ada8_S_Z + Ada8_S_A + Ada8_S_M + Ada8_S_B;
+begin
+   if X /= 8 then
+      raise Program_Error;
+   end if;
+end Ada8_Main;
+EOF
+    local ok8=1
+    for u in z a m b; do
+        if ! "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir8" -c "$TMP/ada8_g_${u}.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir8" -c "$TMP/ada8_g_${u}.adb" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir8" -c "$TMP/ada8_s_${u}.ads" 2>"$TMP/cc.err" ||
+           ! "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir8" -c "$TMP/ada8_s_${u}.adb" 2>"$TMP/cc.err"; then
+            ok8=0; break
+        fi
+    done
+    if [ "$ok8" -eq 1 ] &&
+       "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$ldir8" -c "$TMP/ada8_main.adb" 2>"$TMP/cc.err" &&
+       "${ADA83_BIND:-$ROOT/frontends/ada-pir/bin/ada83_bind}" --lib "$ldir8/ADA__LIB" --main ada8_main --target "$TARGET" --emit-pir "$TMP/ada8_bind.pir" 2>"$TMP/cc.err"; then
+        grep '^\.data export @ada_gelab__' "$TMP/ada8_bind.pir" | awk '{print $3}' >"$TMP/ada8_gsyms.txt"
+        grep '^\.data export @ada_selab__' "$TMP/ada8_bind.pir" | awk '{print $3}' >"$TMP/ada8_ssyms.txt"
+        LC_ALL=C sort "$TMP/ada8_gsyms.txt" >"$TMP/ada8_gsyms_sorted.txt"
+        LC_ALL=C sort "$TMP/ada8_ssyms.txt" >"$TMP/ada8_ssyms_sorted.txt"
+        if [ "$(wc -l < "$TMP/ada8_gsyms.txt")" -ge 4 ] &&
+           [ "$(wc -l < "$TMP/ada8_ssyms.txt")" -ge 4 ] &&
+           cmp -s "$TMP/ada8_gsyms.txt" "$TMP/ada8_gsyms_sorted.txt" &&
+           cmp -s "$TMP/ada8_ssyms.txt" "$TMP/ada8_ssyms_sorted.txt"; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [ADA-8] Emit_Elab_Globals symbols not sorted lexicographically:"
+            diff -u "$TMP/ada8_gsyms_sorted.txt" "$TMP/ada8_gsyms.txt" || true
+            diff -u "$TMP/ada8_ssyms_sorted.txt" "$TMP/ada8_ssyms.txt" || true
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        echo "FAIL [ADA-8] binder invocation failed:"
+        cat "$TMP/cc.err"
+        FAIL=$((FAIL + 1))
+    fi
+
+    echo "  PASS $name"
+}
+
 echo "=== Ada 83 -> DIANA -> PIR Conformance Suite (PIRC=$PIRC, WITH_GNAT=$WITH_GNAT) ==="
 run_case "01_exc"     "$TDIR/01_checked_arith_and_exceptions.ada"
 run_case "02_nested"  "$TDIR/02_nested_subprograms_static_link.ada"
@@ -1043,6 +1267,7 @@ run_adv_multi_sep_case
 run_r2_multi_and_driver_case
 run_audit_w2_multi_case
 run_a83_support_lib_case
+run_prerel_fixes_case
 
 NEG_OK=0
 NEG_FAIL_BEFORE=$FAIL

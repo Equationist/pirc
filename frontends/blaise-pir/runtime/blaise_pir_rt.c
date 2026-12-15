@@ -13,10 +13,11 @@
  *   - TypeInfo (72B):     [0] ParentTI, [8] ImplList, [16] ClassNameStr, [24] PubMethods,
  *                         [32] TotalSize:i64, [40] FieldCleanup, [48] VTable,
  *                         [56] ClassAttrs, [64] MethodAttrs
- *   - Exception frame:    512-byte stack buffer; [0..383] jmp_buf, [384] exc, [392] prev
+ *   - Exception frame:    768-byte stack buffer; [0..383] jmp_buf, [384] exc, [392] prev
+ *                         (on PPC64: [0..655] jmp_buf, [656] exc, [664] prev, matching pir_rt.c)
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include <ctype.h>
 #include <dirent.h>
@@ -476,10 +477,22 @@ double _StrToDouble(void *s) {
 }
 
 void *_FormatFloatSpec(double v, int32_t spec, int32_t prec) {
+    char sc;
+    switch (spec) {
+        case 'e': case 'E':
+        case 'f': case 'F':
+        case 'g': case 'G':
+        case 'a': case 'A':
+            sc = (char)spec;
+            break;
+        default:
+            sc = 'g';
+            break;
+    }
     char fmt[32];
     char buf[128];
-    if (prec >= 0) snprintf(fmt, sizeof(fmt), "%%.%d%c", (int)prec, (char)spec);
-    else           snprintf(fmt, sizeof(fmt), "%%%c", (char)spec);
+    if (prec >= 0) snprintf(fmt, sizeof(fmt), "%%.%d%c", (int)prec, sc);
+    else           snprintf(fmt, sizeof(fmt), "%%%c", sc);
     int len = snprintf(buf, sizeof(buf), fmt, v);
     if (len < 0) return _StringFromBuf("", 0);
     if ((size_t)len < sizeof(buf)) return _StringFromBuf(buf, (int64_t)len);
@@ -1239,11 +1252,24 @@ void _LeakTrackerResume(uint8_t prev) { (void)prev; }
 uint8_t _LeakTrackerIsEnabled(void) { return 0; }
 
 /* ------------------------------------------------------------------------- */
-/* Exceptions (portable jmp_buf at offset 0 of 512-byte BlaiseExcFrame)       */
+/* Exceptions (portable jmp_buf at offset 0 of 768-byte BlaiseExcFrame)       */
 /* ------------------------------------------------------------------------- */
 
+#if defined(__powerpc64__)
+#define EXC_OFS_OBJ   656
+#define EXC_OFS_PREV  664
+#else
 #define EXC_OFS_OBJ   384
 #define EXC_OFS_PREV  392
+#endif
+
+typedef char blaise_exc_jmpbuf_check[(sizeof(jmp_buf) <= EXC_OFS_OBJ) ? 1 : -1];
+
+#if defined(_WIN32)
+#define BLAISE_LONGJMP(jb, val) longjmp((jb), (val))
+#else
+#define BLAISE_LONGJMP(jb, val) _longjmp((jb), (val))
+#endif
 
 static __thread void *g_exc_top = NULL;
 static __thread void *g_current_exc = NULL;
@@ -1295,7 +1321,7 @@ void _Raise(void *obj) {
     void *frame = g_exc_top;
     g_exc_top = *(void **)((char *)frame + EXC_OFS_PREV);
     *(void **)((char *)frame + EXC_OFS_OBJ) = obj;
-    _longjmp(*(jmp_buf *)frame, 1);
+    BLAISE_LONGJMP(*(jmp_buf *)frame, 1);
 }
 
 void _Reraise(void *exc) {
@@ -1390,8 +1416,8 @@ void _SetCopy(void *dest, void *src, int32_t nbytes) {
 /* Math                                                                       */
 /* ------------------------------------------------------------------------- */
 
-int32_t _AbsInt(int32_t n)   { return n < 0 ? -n : n; }
-int64_t _AbsInt64(int64_t n) { return n < 0 ? -n : n; }
+int32_t _AbsInt(int32_t n)   { return n < 0 ? (int32_t)(-(uint32_t)n) : n; }
+int64_t _AbsInt64(int64_t n) { return n < 0 ? (int64_t)(-(uint64_t)n) : n; }
 double  _BlaiseSin(double x) { return sin(x); }
 double  _BlaiseCos(double x) { return cos(x); }
 double  _BlaiseTan(double x) { return tan(x); }
@@ -1756,6 +1782,10 @@ void _ProcessAddArg(void *h, void *arg) {
 void _ProcessExecute(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
     if (!p || !p->exe) return;
+    if (p->out_fd >= 0) {
+        close(p->out_fd);
+        p->out_fd = -1;
+    }
     int pfd[2];
     if (pipe(pfd) != 0) return;
     char **argv = (char **)malloc((p->argc + 2u) * sizeof(char *));

@@ -69,7 +69,7 @@ static inline bool is_lo(uint32_t r) { return r <= 7u; }
 static uint32_t pick_tmp_num(uint32_t avoid1, uint32_t avoid2) {
     if (12u != avoid1 && 12u != avoid2) return 12u;
     if (11u != avoid1 && 11u != avoid2) return 11u;
-    return 10u;
+    abort();
 }
 
 static uint32_t redir_blk(const T2EncCtx *ctx, uint32_t b) {

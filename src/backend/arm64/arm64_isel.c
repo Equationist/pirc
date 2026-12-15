@@ -436,7 +436,9 @@ static void emit_scalar_int_cmp_flags(ISelCtx *c, const PirInst *inst, uint32_t 
     /* Use CMP_RI whenever normalized rhs immediate fits ARM64 unsigned 12-bit [0, 4095]. */
     if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
         if (w == 8u || (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_I32)) {
-            if (!inst->operands[1].u.imm_int.is_negative && inst->operands[1].u.imm_int.lo <= 4095u) {
+            if (!inst->operands[1].u.imm_int.is_negative &&
+                inst->operands[1].u.imm_int.hi == 0u &&
+                inst->operands[1].u.imm_int.lo <= 4095u) {
                 emit(c, minst_make_2(MI_A64_CMP_RI, w, loc,
                     mop_vreg_use(lhs), mop_imm((int64_t)inst->operands[1].u.imm_int.lo)));
                 return;
@@ -1822,6 +1824,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             if ((inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
                 inst->operands[1].kind == PIR_OPER_IMM_INT &&
                 !inst->operands[1].u.imm_int.is_negative &&
+                inst->operands[1].u.imm_int.hi == 0u &&
                 inst->operands[1].u.imm_int.lo <= 4095u) {
                 MInst m = minst_make_3(inst->op == PIR_OP_ADD ? MI_A64_ADD_RI : MI_A64_SUB_RI, w, loc,
                     mop_vreg_def(dst0), mop_vreg_use(a), mop_imm((int64_t)inst->operands[1].u.imm_int.lo));
@@ -3488,6 +3491,15 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
             MVReg fn_ptr_v = is_ind ? mat_op(c, &inst->operands[0], loc) : MVREG_NONE;
             uint32_t nargs = (inst->operand_count > 1u) ? (inst->operand_count - 1u) : 0u;
             if (nargs > 0u) {
+                PirCallSigInfo csig;
+                pir_isel_collect_call_sig(c->mod, inst, &csig);
+                const PirParamDecl *cal_params = csig.params;
+                uint32_t cal_param_count       = csig.param_count;
+                if (is_ind && !cal_params && inst->sig_id < c->mod->sigs.len) {
+                    cal_params      = c->mod->sigs.data[inst->sig_id].params;
+                    cal_param_count = c->mod->sigs.data[inst->sig_id].param_count;
+                }
+
                 PirType  *arg_tys    = (PirType *)calloc(nargs, sizeof(PirType));
                 uint32_t *arg_aligns = (uint32_t *)calloc(nargs, sizeof(uint32_t));
                 bool     *arg_fstk   = (bool *)calloc(nargs, sizeof(bool));
@@ -3496,10 +3508,19 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 if (!arg_tys || !arg_aligns || !arg_fstk || !alocs || !avregs) abort();
 
                 for (uint32_t k = 0u; k < nargs; ++k) {
-                    arg_tys[k]    = inst->operands[1u + k].type;
-                    arg_aligns[k] = inst->operands[1u + k].call_stack_align;
-                    arg_fstk[k]   = inst->operands[1u + k].call_force_stack;
-                    avregs[k]     = mat_op(c, &inst->operands[1u + k], loc);
+                    const PirOperand *op = &inst->operands[1u + k];
+                    arg_tys[k] = op->type;
+                    if (cal_params && k < cal_param_count) {
+                        arg_aligns[k] = cal_params[k].abi_stack_align;
+                        arg_fstk[k]   = cal_params[k].abi_force_stack;
+                    }
+                    if (op->call_stack_align > arg_aligns[k]) {
+                        arg_aligns[k] = op->call_stack_align;
+                    }
+                    if (op->call_force_stack) {
+                        arg_fstk[k] = true;
+                    }
+                    avregs[k] = mat_op(c, op, loc);
                 }
                 uint64_t out_stack = 0u;
                 uint32_t gp_used = 0u, fp_used = 0u;

@@ -115,8 +115,8 @@ void pir_asm_emit_sym(FILE *out, const PirTargetSpec *target,
          * or colliding with target register/keyword names must be quoted for gas/LLVM-as. */
         unsigned char c0 = (unsigned char)name[0];
         if ((c0 >= '0' && c0 <= '9') || c0 == '$' ||
-            (!has_suffix && strcmp(name, ".") == 0) ||
-            (!has_suffix && arch_needs_quote && arch_needs_quote(name))) {
+            strcmp(name, ".") == 0 ||
+            (arch_needs_quote && arch_needs_quote(name))) {
             bare = false;
         }
     }
@@ -141,8 +141,8 @@ void pir_asm_emit_sym(FILE *out, const PirTargetSpec *target,
             fputc((int)c, out);
         }
     }
-    if (has_suffix) fputs(suffix, out);
     fputc('"', out);
+    if (has_suffix) fputs(suffix, out);
 }
 
 static bool elf_sec_needs_quote(const char *s) {
@@ -230,19 +230,7 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
                               target->arch == PIR_ARCH_THUMB1 ||
                               target->arch == PIR_ARCH_ARM32));
     const char *tp = is_arm ? "%" : "@";
-    bool no_elf_tls = (target && (target->arch == PIR_ARCH_AVR ||
-                                  target->arch == PIR_ARCH_MSP430 ||
-                                  target->arch == PIR_ARCH_PIC18 ||
-                                  target->arch == PIR_ARCH_PIC16 ||
-                                  target->arch == PIR_ARCH_I8051 ||
-                                  (target->arch == PIR_ARCH_M68K && target->os == PIR_OS_BAREMETAL) ||
-                                  ((target->arch == PIR_ARCH_SPARC32 || target->arch == PIR_ARCH_SPARC64 ||
-                                    target->arch == PIR_ARCH_MIPS32 || target->arch == PIR_ARCH_MIPS64 ||
-                                    target->arch == PIR_ARCH_PPC64 || target->arch == PIR_ARCH_S390X ||
-                                    target->arch == PIR_ARCH_LOONGARCH64) && target->os == PIR_OS_BAREMETAL) ||
-                                  ((target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
-                                    target->arch == PIR_ARCH_XTENSA) &&
-                                   target->os == PIR_OS_BAREMETAL)));
+    bool no_elf_tls = !pir_target_has_native_tls(target);
     if (!custom_sec || custom_sec[0] == '\0') {
         if (is_func) {
             fputs("\t.text\n", out);
@@ -326,6 +314,55 @@ static void emit_elf_section_directive(FILE *out, const PirModule *mod,
     fprintf(out, ",\"%s\",%s%s\n", flags, tp, eff_zero ? "nobits" : "progbits");
 }
 
+bool pir_asm_map_elf_to_macho_sec(const char *name, bool is_exec, bool is_write, bool is_nobits,
+                                  const char **out_seg, const char **out_sec, const char **out_type) {
+    if (!name || name[0] == '\0') return false;
+    if (pir_obj_sec_is_prefix(name, ".init_array") ||
+        pir_obj_sec_is_prefix(name, ".preinit_array")) {
+        *out_seg  = "__DATA";
+        *out_sec  = "__mod_init_func";
+        *out_type = "mod_init_funcs";
+        return true;
+    }
+    if (pir_obj_sec_is_prefix(name, ".fini_array")) {
+        *out_seg  = "__DATA";
+        *out_sec  = "__mod_term_func";
+        *out_type = "mod_term_funcs";
+        return true;
+    }
+    if (pir_obj_sec_is_prefix(name, ".data.rel.ro")) {
+        *out_seg  = "__DATA_CONST";
+        *out_sec  = "__const";
+        *out_type = NULL;
+        return true;
+    }
+    if (pir_obj_sec_is_prefix(name, ".rodata")) {
+        *out_seg  = is_write ? "__DATA_CONST" : "__TEXT";
+        *out_sec  = "__const";
+        *out_type = NULL;
+        return true;
+    }
+    if (is_exec || pir_obj_sec_is_prefix(name, ".text")) {
+        *out_seg  = "__TEXT";
+        *out_sec  = "__text";
+        *out_type = "regular,pure_instructions";
+        return true;
+    }
+    if (pir_obj_sec_is_prefix(name, ".bss") && is_nobits) {
+        *out_seg  = "__DATA";
+        *out_sec  = "__bss";
+        *out_type = "zerofill";
+        return true;
+    }
+    if (pir_obj_sec_is_prefix(name, ".data")) {
+        *out_seg  = "__DATA";
+        *out_sec  = "__data";
+        *out_type = NULL;
+        return true;
+    }
+    return false;
+}
+
 static void emit_macho_section_directive(FILE *out, const char *custom_sec, PirGlobalSeg seg,
                                          bool has_reloc, bool is_zero, bool is_func) {
     if (custom_sec && custom_sec[0] != '\0') {
@@ -343,17 +380,14 @@ static void emit_macho_section_directive(FILE *out, const char *custom_sec, PirG
             return;
         }
         /* Map ELF-style custom section names to valid Mach-O SEGMENT,section syntax. */
-        if (strncmp(custom_sec, ".init_array", 11u) == 0 ||
-            strncmp(custom_sec, ".preinit_array", 14u) == 0) {
-            fputs("\t.section __DATA,__mod_init_func,mod_init_funcs\n", out);
-        } else if (strncmp(custom_sec, ".fini_array", 11u) == 0) {
-            fputs("\t.section __DATA,__mod_term_func,mod_term_funcs\n", out);
-        } else if (strncmp(custom_sec, ".rodata", 7u) == 0) {
-            fprintf(out, "\t.section %s\n", has_reloc ? "__DATA_CONST,__const" : "__TEXT,__const");
-        } else if (strncmp(custom_sec, ".text", 5u) == 0) {
-            fputs("\t.section __TEXT,__text,regular,pure_instructions\n", out);
-        } else if (strncmp(custom_sec, ".bss", 4u) == 0 && is_zero) {
-            fputs("\t.section __DATA,__bss\n", out);
+        const char *mseg = NULL, *msec = NULL, *mtype = NULL;
+        bool is_write = (seg != PIR_GSEG_RODATA) || has_reloc;
+        if (pir_asm_map_elf_to_macho_sec(custom_sec, false, is_write, is_zero, &mseg, &msec, &mtype)) {
+            if (mtype != NULL && strcmp(mtype, "zerofill") != 0) {
+                fprintf(out, "\t.section %s,%s,%s\n", mseg, msec, mtype);
+            } else {
+                fprintf(out, "\t.section %s,%s\n", mseg, msec);
+            }
         } else {
             fputs("\t.section __DATA,__data\n", out);
         }
@@ -392,7 +426,7 @@ static void emit_coff_section_directive(FILE *out, const char *custom_sec, PirGl
             return;
         }
         if (strncmp(custom_sec, ".rodata", 7u) == 0 || strcmp(custom_sec, ".rdata") == 0) {
-            fputs(has_reloc ? "\t.section .rdata,\"dr\"\n" : "\t.section .rdata,\"dr\"\n", out);
+            fputs("\t.section .rdata,\"dr\"\n", out);
             return;
         }
         const char *flags = is_func ? "xr"
@@ -678,7 +712,13 @@ static void emit_scalar_gitem(FILE *out, const PirModule *mod, const PirTargetSp
                               PirScalarType sc, uint64_t sz, const PirGlobalItem *gi,
                               PirAsmNeedsQuoteFn arch_needs_quote) {
     if (gi->kind == PIR_GITEM_INT) {
-        if (sc == PIR_SCALAR_F32) {
+        if (sc == PIR_SCALAR_F16) {
+            double dv = gi->int_neg ? -(double)gi->int_lo : (double)gi->int_lo;
+            uint64_t db = 0u;
+            memcpy(&db, &dv, 8u);
+            uint16_t hb = pir_f64_to_f16_bits(db);
+            fprintf(out, "\t.short 0x%04x\n", (unsigned)hb);
+        } else if (sc == PIR_SCALAR_F32) {
             float fv = gi->int_neg ? -(float)gi->int_lo : (float)gi->int_lo;
             uint32_t fb = 0u;
             memcpy(&fb, &fv, 4u);
@@ -688,6 +728,18 @@ static void emit_scalar_gitem(FILE *out, const PirModule *mod, const PirTargetSp
             uint64_t db = 0u;
             memcpy(&db, &dv, 8u);
             fprintf(out, "\t.quad %" PRIu64 "\n", db);
+        } else if (sz == 16u) {
+            uint64_t lo = gi->int_lo;
+            uint64_t hi = gi->int_hi;
+            if (gi->int_neg) {
+                lo = UINT64_C(0) - lo;
+                hi = ~hi + (lo == 0u ? 1u : 0u);
+            }
+            if (target->is_big_endian) {
+                fprintf(out, "\t.quad %" PRIu64 "\n\t.quad %" PRIu64 "\n", hi, lo);
+            } else {
+                fprintf(out, "\t.quad %" PRIu64 "\n\t.quad %" PRIu64 "\n", lo, hi);
+            }
         } else {
             uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
             if (sz == 1u)      fprintf(out, "\t.byte %" PRIu64 "\n", x & 0xFFu);
@@ -696,8 +748,9 @@ static void emit_scalar_gitem(FILE *out, const PirModule *mod, const PirTargetSp
             else               fprintf(out, "\t.quad %" PRIu64 "\n", x);
         }
     } else if (gi->kind == PIR_GITEM_FLOAT) {
-        if (sz == 4u) fprintf(out, "\t.long %" PRIu64 "\n", gi->float_bits & 0xFFFFFFFFu);
-        else          fprintf(out, "\t.quad %" PRIu64 "\n", gi->float_bits);
+        if (sz == 2u)      fprintf(out, "\t.short 0x%04x\n", (unsigned)(gi->float_bits & 0xFFFFu));
+        else if (sz == 4u) fprintf(out, "\t.long %" PRIu64 "\n", gi->float_bits & 0xFFFFFFFFu);
+        else               fprintf(out, "\t.quad %" PRIu64 "\n", gi->float_bits);
     } else if (gi->kind == PIR_GITEM_RELOC) {
         emit_reloc_ptr(out, mod, target, gi, arch_needs_quote);
     } else if (gi->kind == PIR_GITEM_ZERO) {
@@ -1055,6 +1108,16 @@ static void pir_asm_resolve_func_dbg_vars(PirAsmBaseCtx *bctx, const PirModule *
                                           const PirTargetSpec *target, const MFunc *mf) {
     if (!bctx || !bctx->var_locs || !mf || mf->dbg_vars.len == 0u) return;
 
+    /* Conservatively bound emitted function byte size for CodeView 16-bit cbRange safety. */
+    uint64_t est_bytes = 0u;
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        est_bytes += (uint64_t)mf->blocks.data[b].insts.len * 32u;
+    }
+    for (uint32_t j = 0u; j < mf->jtables.len; ++j) {
+        est_bytes += (uint64_t)mf->jtables.data[j].num_entries * 4u + 16u;
+    }
+    bool cv_large_func = (est_bytes > 0xE000u);
+
     for (uint32_t i = 0u; i < mf->dbg_vars.len; ++i) {
         const MVarBinding *b = &mf->dbg_vars.data[i];
         if (b->dbg_var == PIR_INVALID_ID || b->dbg_var >= bctx->var_locs_len) continue;
@@ -1219,11 +1282,12 @@ static void pir_asm_resolve_func_dbg_vars(PirAsmBaseCtx *bctx, const PirModule *
             }
         } else if (dst->dwarf_len == 0u || (!is_param && !has_piece)) {
             memcpy(dst->dwarf_expr, tmp, tlen);
-            dst->dwarf_len  = (uint8_t)tlen;
-            dst->has_pieces = has_piece;
-            dst->cv_kind    = cv_kind;
-            dst->cv_fp_off  = cv_fp_off;
-            dst->cv_reg     = cv_reg;
+            dst->dwarf_len     = (uint8_t)tlen;
+            dst->has_pieces    = has_piece;
+            dst->cv_kind       = cv_kind;
+            dst->cv_fp_off     = cv_fp_off;
+            dst->cv_reg        = cv_reg;
+            dst->cv_large_func = cv_large_func;
         }
     }
 }
@@ -1297,7 +1361,8 @@ static void emit_dwarf_scope_vars(FILE *out, const PirModule *mod, const PirTarg
 }
 
 static void emit_dwarf_debug_info(FILE *out, const PirModule *mod, const PirTargetSpec *target,
-                                  const PirResolvedVarLoc *var_locs, uint32_t var_locs_len) {
+                                  const PirResolvedVarLoc *var_locs, uint32_t var_locs_len,
+                                  PirAsmNeedsQuoteFn needs_quote) {
     const char *lp = pir_asm_lbl_pfx(target);
     bool is_macho = pir_asm_is_macho(target);
     bool arm_prog = (target->arch == PIR_ARCH_THUMB2 || target->arch == PIR_ARCH_THUMB1 ||
@@ -1625,7 +1690,7 @@ static void emit_dwarf_debug_info(FILE *out, const PirModule *mod, const PirTarg
         if (target->ptr_bytes == 8u)      fputs("\t.quad ", out);
         else if (target->ptr_bytes == 4u) fputs("\t.long ", out);
         else                              fputs("\t.short ", out);
-        pir_asm_emit_sym(out, target, g->name, NULL, NULL);
+        pir_asm_emit_sym(out, target, g->name, NULL, needs_quote);
         fputc('\n', out);
     }
 
@@ -1690,6 +1755,25 @@ static uint32_t cv_builtin_type(const PirDbgRec *r) {
     return 0x0074u;
 }
 
+static size_t cv_numeric_leaf_bytes(uint64_t val) {
+    if (val < 0x8000u)      return 2u;
+    if (val <= 0xFFFFu)     return 4u;
+    if (val <= 0xFFFFFFFFu) return 6u;
+    return 10u;
+}
+
+static void emit_cv_numeric_leaf(FILE *out, uint64_t val) {
+    if (val < 0x8000u) {
+        fprintf(out, "\t.short %u\n", (unsigned)val);
+    } else if (val <= 0xFFFFu) {
+        fprintf(out, "\t.short 0x8002, %u\n", (unsigned)val); /* LF_USHORT */
+    } else if (val <= 0xFFFFFFFFu) {
+        fprintf(out, "\t.short 0x8004\n\t.long %" PRIu32 "\n", (uint32_t)val); /* LF_ULONG */
+    } else {
+        fprintf(out, "\t.short 0x800A\n\t.quad %" PRIu64 "\n", val); /* LF_UQUADWORD */
+    }
+}
+
 static void emit_cv_pad4(FILE *out, size_t nbytes) {
     size_t rem = (4u - (nbytes & 3u)) & 3u;
     for (size_t k = rem; k > 0u; --k) {
@@ -1740,15 +1824,17 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
         } else if (r->kind == PIR_DBG_COMPOSITE) {
             const char *nm = r->u.composite.name ? r->u.composite.name : "";
             size_t nlen = strlen(nm) + 1u;
+            size_t nsz  = cv_numeric_leaf_bytes(r->u.composite.bytes);
             uint16_t leaf = (r->u.composite.ckind == PIR_DBG_COMP_UNION) ? 0x1506u : 0x1505u;
-            size_t raw = (leaf == 0x1506u) ? (12u + nlen) : (20u + nlen);
+            size_t raw = (leaf == 0x1506u) ? (12u + nsz + nlen) : (20u + nsz + nlen);
             size_t padded = (raw + 3u) & ~(size_t)3u;
             fprintf(out, "\t.short %u, 0x%04x\n", (unsigned)(padded - 2u), (unsigned)leaf);
             if (leaf == 0x1506u) {
-                fprintf(out, "\t.short 0, 0x0080\n\t.long 0\n\t.short %u\n", (unsigned)r->u.composite.bytes);
+                fprintf(out, "\t.short 0, 0x0080\n\t.long 0\n");
             } else {
-                fprintf(out, "\t.short 0, 0x0080\n\t.long 0, 0, 0\n\t.short %u\n", (unsigned)r->u.composite.bytes);
+                fprintf(out, "\t.short 0, 0x0080\n\t.long 0, 0, 0\n");
             }
+            emit_cv_numeric_leaf(out, r->u.composite.bytes);
             fputs("\t.asciz ", out); pir_asm_emit_escaped_cstr(out, nm); fputc('\n', out);
             emit_cv_pad4(out, raw);
         } else if (r->kind == PIR_DBG_ENUM) {
@@ -1833,17 +1919,28 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
                 emit_cv_pad4(out, loc_raw);
                 if (var_locs && vi < var_locs_len) {
                     if (var_locs[vi].cv_kind == PIR_CV_LOC_FP_REL) {
-                        /* S_DEFRANGE_FRAMEPOINTER_REL (0x1142) */
-                        fprintf(out, "\t.short 14, 0x1142\n");
-                        fprintf(out, "\t.long %" PRId32 "\n", var_locs[vi].cv_fp_off);
-                        fprintf(out, "\t.secrel32 %sfunc_begin%u\n\t.secidx %sfunc_begin%u\n", lp, fi, lp, fi);
-                        fprintf(out, "\t.short %sfunc_end%u - %sfunc_begin%u\n", lp, fi, lp, fi);
+                        if (var_locs[vi].cv_large_func) {
+                            /* S_DEFRANGE_FRAMEPOINTER_REL_FULL_SCOPE (0x1144): no 16-bit cbRange limit */
+                            fprintf(out, "\t.short 6, 0x1144\n");
+                            fprintf(out, "\t.long %" PRId32 "\n", var_locs[vi].cv_fp_off);
+                        } else {
+                            /* S_DEFRANGE_FRAMEPOINTER_REL (0x1142) */
+                            fprintf(out, "\t.short 14, 0x1142\n");
+                            fprintf(out, "\t.long %" PRId32 "\n", var_locs[vi].cv_fp_off);
+                            fprintf(out, "\t.secrel32 %sfunc_begin%u\n\t.secidx %sfunc_begin%u\n", lp, fi, lp, fi);
+                            fprintf(out, "\t.short %sfunc_end%u - %sfunc_begin%u\n", lp, fi, lp, fi);
+                        }
                     } else if (var_locs[vi].cv_kind == PIR_CV_LOC_REG) {
                         /* S_DEFRANGE_REGISTER (0x1141) */
                         fprintf(out, "\t.short 14, 0x1141\n");
                         fprintf(out, "\t.short %u, 0\n", (unsigned)var_locs[vi].cv_reg);
                         fprintf(out, "\t.secrel32 %sfunc_begin%u\n\t.secidx %sfunc_begin%u\n", lp, fi, lp, fi);
-                        fprintf(out, "\t.short %sfunc_end%u - %sfunc_begin%u\n", lp, fi, lp, fi);
+                        if (var_locs[vi].cv_large_func) {
+                            /* Clamp cbRange to CV MaxDefRange (0xF000) to avoid 16-bit overflow. */
+                            fprintf(out, "\t.short 0xF000\n");
+                        } else {
+                            fprintf(out, "\t.short %sfunc_end%u - %sfunc_begin%u\n", lp, fi, lp, fi);
+                        }
                     }
                 }
             }
@@ -1857,7 +1954,8 @@ static void emit_codeview_debug_info(FILE *out, const PirModule *mod, const PirT
 }
 
 static bool pir_asm_emit_module_footer_ex(FILE *out, const PirModule *mod, const PirTargetSpec *target,
-                                          const PirResolvedVarLoc *var_locs, uint32_t var_locs_len) {
+                                          const PirResolvedVarLoc *var_locs, uint32_t var_locs_len,
+                                          PirAsmNeedsQuoteFn needs_quote) {
     PirObjFormat fmt = pir_asm_obj_format(target);
 
     if (fmt == PIR_OBJ_COFF) {
@@ -1868,7 +1966,7 @@ static bool pir_asm_emit_module_footer_ex(FILE *out, const PirModule *mod, const
     }
 
     if (mod->dbg_recs.len > 0u || (mod->files.len > 0u && fmt == PIR_OBJ_MACHO)) {
-        emit_dwarf_debug_info(out, mod, target, var_locs, var_locs_len);
+        emit_dwarf_debug_info(out, mod, target, var_locs, var_locs_len, needs_quote);
     }
 
     if (fmt == PIR_OBJ_MACHO) {
@@ -1883,7 +1981,7 @@ static bool pir_asm_emit_module_footer_ex(FILE *out, const PirModule *mod, const
 }
 
 bool pir_asm_emit_module_footer(FILE *out, const PirModule *mod, const PirTargetSpec *target) {
-    return pir_asm_emit_module_footer_ex(out, mod, target, NULL, 0u);
+    return pir_asm_emit_module_footer_ex(out, mod, target, NULL, 0u, NULL);
 }
 
 void pir_asm_unexpected_op(const char *arch_name, MOpcode op) {
@@ -1938,7 +2036,8 @@ bool pir_asm_std_emit_globals(PirCodeEmitter *em, const PirModule *mod,
 bool pir_asm_std_emit_footer(PirCodeEmitter *em, const PirModule *mod,
                              const PirTargetSpec *target) {
     PirAsmBaseCtx *ctx = (PirAsmBaseCtx *)em->ctx;
-    return pir_asm_emit_module_footer_ex(ctx->out, mod, target, ctx->var_locs, ctx->var_locs_len);
+    return pir_asm_emit_module_footer_ex(ctx->out, mod, target, ctx->var_locs, ctx->var_locs_len,
+                                         ctx->needs_quote);
 }
 
 void pir_asm_emit_blocks_tracked(FILE *out, const PirModule *mod, const PirTargetSpec *target,
@@ -2080,6 +2179,27 @@ static const PirBackendDesc *find_backend_desc(PirArch arch) {
     return NULL;
 }
 
+static bool pir_backend_lower_function(const PirBackendDesc *bd, const PirModule *mod,
+                                       const PirFunction *fn, uint32_t fi,
+                                       const PirTargetSpec *target, PirAsmBaseCtx *dbg_ctx,
+                                       MFunc *out_mf, PirDiag *diag) {
+    bool ok = bd->isel_func(mod, fn, fi, target, out_mf, diag);
+    if (ok) out_mf->has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
+#ifdef PIR_VERIFY_ALL
+    if (ok) ok = pir_mir_verify_pre_ra(out_mf, diag);
+#endif
+    if (ok) ok = pir_regalloc_run(out_mf, diag);
+#ifdef PIR_VERIFY_ALL
+    if (ok) ok = pir_mir_verify_post_ra(out_mf, diag);
+#endif
+    if (ok) ok = bd->frame_lower(out_mf, diag);
+    if (ok && dbg_ctx && dbg_ctx->var_locs && out_mf->dbg_vars.len > 0u) {
+        pir_asm_resolve_func_dbg_vars(dbg_ctx, mod, target, out_mf);
+    }
+    if (ok) pir_sched_run(out_mf);
+    return ok;
+}
+
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
     if (target->arch == PIR_ARCH_WASM32) {
@@ -2139,20 +2259,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
         }
 
         MFunc mf;
-        ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
-        if (ok) mf.has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
-#ifdef PIR_VERIFY_ALL
-        if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
-#endif
-        if (ok) ok = pir_regalloc_run(&mf, diag);
-#ifdef PIR_VERIFY_ALL
-        if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
-#endif
-        if (ok) ok = bd->frame_lower(&mf, diag);
-        if (ok && base_ctx && base_ctx->var_locs && mf.dbg_vars.len > 0u) {
-            pir_asm_resolve_func_dbg_vars(base_ctx, mod, target, &mf);
-        }
-        if (ok) pir_sched_run(&mf);
+        ok = pir_backend_lower_function(bd, mod, fn, fi, target, base_ctx, &mf, diag);
         if (ok) ok = em.emit_function(&em, mod, &mf);
         mfunc_destroy(&mf);
     }
@@ -2220,17 +2327,7 @@ bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
         if (!fn->is_defined) continue;
 
         MFunc mf;
-        ok = bd->isel_func(mod, fn, fi, target, &mf, diag);
-        if (ok) mf.has_returns_twice_call = pir_fn_has_returns_twice(mod, fn);
-#ifdef PIR_VERIFY_ALL
-        if (ok) ok = pir_mir_verify_pre_ra(&mf, diag);
-#endif
-        if (ok) ok = pir_regalloc_run(&mf, diag);
-#ifdef PIR_VERIFY_ALL
-        if (ok) ok = pir_mir_verify_post_ra(&mf, diag);
-#endif
-        if (ok) ok = bd->frame_lower(&mf, diag);
-        if (ok) pir_sched_run(&mf);
+        ok = pir_backend_lower_function(bd, mod, fn, fi, target, NULL, &mf, diag);
         if (ok) ok = em.emit_function(&em, mod, &mf);
         mfunc_destroy(&mf);
     }
@@ -2433,6 +2530,7 @@ const char *pir_asm_x86_ptr_qual(uint8_t width) {
     if (width == 4u)  return "dword ptr";
     if (width == 8u)  return "qword ptr";
     if (width == 32u) return "ymmword ptr";
+    if (width == 64u) return "zmmword ptr";
     return "xmmword ptr";
 }
 

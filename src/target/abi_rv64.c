@@ -24,8 +24,8 @@
  *   - Scalars:
  *       * i8/i16/i32/i64/ptr: 1 GP reg
  *       * f32/f64: 1 FP reg if fp_used < 8; else 1 GP reg (or 8B stack).
- *       * i128: 2 GP regs (aligned to even GP reg a0:a1..a6:a7 or 16B stack),
- *         returned in a0:a1.
+ *       * i128: 2 GP regs (consecutive for fixed params, even GP reg pair for
+ *         anonymous variadic args, or 16B-aligned stack), returned in a0:a1.
  */
 
 #include "target/abi.h"
@@ -151,6 +151,12 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
+        if (pir_abi_is_forced_memory(mod, pd->abi_type)) {
+            out->kind    = PIR_ABI_INDIRECT;
+            out->gp_used = 1u;
+            if (st->gp_used < 8u) st->gp_used++;
+            return true;
+        }
         uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
         uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
         if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 8u, avail_gp, avail_fp, out)) {
@@ -161,6 +167,10 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
         if (ly.size <= 16u) {
             uint32_t nregs = (ly.size <= 8u) ? 1u : 2u;
             if (ly.align >= 16u) {
+                if (st->is_va_anon && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+                    st->gp_used++;
+                    avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
+                }
                 out->stack_align = 16u;
             }
             out->kind      = PIR_ABI_DIRECT;
@@ -177,6 +187,9 @@ bool pir_abi_rv64_param(const PirModule *mod, const PirTargetSpec *target,
     }
 
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
+        if (st->is_va_anon && st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
+            st->gp_used++;
+        }
         out->kind        = PIR_ABI_DIRECT;
         out->reg_count   = 1u;
         out->regs[0]     = pd->type;
@@ -253,6 +266,11 @@ bool pir_abi_rv64_retbuf(const PirModule *mod, const PirTargetSpec *target,
     if (ly.size == 0u || pir_abi_is_pad_only_agg(mod, agg_ty)) {
         out->kind      = PIR_ABI_DIRECT;
         out->reg_count = 0u;
+        return true;
+    }
+    if (pir_abi_is_forced_memory(mod, agg_ty)) {
+        out->kind    = PIR_ABI_INDIRECT;
+        out->gp_used = 1u;
         return true;
     }
     /* Return registers on LP64D: up to 2 GP (a0, a1) and/or 2 FP (fa0, fa1). */

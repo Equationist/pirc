@@ -10,8 +10,60 @@
  */
 #include "pir-common.h"
 
+static const char *linux_multiarch_dir(void) {
+  const char *arch = (pir_tinfo.loaded && pir_tinfo.arch[0]) ? pir_tinfo.arch : NULL;
+  const char *t = opt_pir_target;
+
+  if (arch) {
+    if (strcmp(arch, "x86_64") == 0)      return "x86_64-linux-gnu";
+    if (strcmp(arch, "aarch64") == 0)     return "aarch64-linux-gnu";
+    if (strcmp(arch, "riscv64") == 0)     return "riscv64-linux-gnu";
+    if (strcmp(arch, "riscv32") == 0)     return "riscv32-linux-gnu";
+    if (strcmp(arch, "ppc64le") == 0)     return "powerpc64le-linux-gnu";
+    if (strcmp(arch, "ppc64") == 0)       return "powerpc64-linux-gnu";
+    if (strcmp(arch, "ppc32") == 0)       return "powerpc-linux-gnu";
+    if (strcmp(arch, "s390x") == 0)       return "s390x-linux-gnu";
+    if (strcmp(arch, "loongarch64") == 0) return "loongarch64-linux-gnu";
+    if (strcmp(arch, "mips64el") == 0)    return "mips64el-linux-gnuabi64";
+    if (strcmp(arch, "mips64") == 0)      return "mips64-linux-gnuabi64";
+    if (strcmp(arch, "mipsel") == 0)      return "mipsel-linux-gnu";
+    if (strcmp(arch, "mips") == 0)        return "mips-linux-gnu";
+    if (strcmp(arch, "i386") == 0 || strcmp(arch, "i686") == 0 || strcmp(arch, "x86") == 0)
+      return "i386-linux-gnu";
+    if (strcmp(arch, "arm") == 0 || strncmp(arch, "armv", 4) == 0 || strncmp(arch, "thumb", 5) == 0)
+      return (pir_tinfo.abi[0] && strstr(pir_tinfo.abi, "hf")) ? "arm-linux-gnueabihf" : "arm-linux-gnueabi";
+    if (strcmp(arch, "sparc64") == 0)     return "sparc64-linux-gnu";
+    if (strcmp(arch, "sparc") == 0 || strcmp(arch, "sparc32") == 0)
+      return "sparc-linux-gnu";
+    if (strcmp(arch, "m68k") == 0)        return "m68k-linux-gnu";
+    return format("%s-linux-gnu", arch);
+  }
+  if (t) {
+    if (strncmp(t, "x86_64", 6) == 0 || strncmp(t, "amd64", 5) == 0) return "x86_64-linux-gnu";
+    if (strncmp(t, "aarch64", 7) == 0 || strncmp(t, "arm64", 5) == 0) return "aarch64-linux-gnu";
+    if (strncmp(t, "riscv64", 7) == 0) return "riscv64-linux-gnu";
+    if (strncmp(t, "riscv32", 7) == 0) return "riscv32-linux-gnu";
+    if (strncmp(t, "powerpc64le", 11) == 0 || strncmp(t, "ppc64le", 7) == 0) return "powerpc64le-linux-gnu";
+    if (strncmp(t, "powerpc64", 9) == 0 || strncmp(t, "ppc64", 5) == 0) return "powerpc64-linux-gnu";
+    if (strncmp(t, "powerpc", 7) == 0 || strncmp(t, "ppc32", 5) == 0) return "powerpc-linux-gnu";
+    if (strncmp(t, "s390x", 5) == 0) return "s390x-linux-gnu";
+    if (strncmp(t, "loongarch64", 11) == 0) return "loongarch64-linux-gnu";
+    if (strncmp(t, "mips64el", 8) == 0) return "mips64el-linux-gnuabi64";
+    if (strncmp(t, "mips64", 6) == 0) return "mips64-linux-gnuabi64";
+    if (strncmp(t, "mipsel", 6) == 0) return "mipsel-linux-gnu";
+    if (strncmp(t, "mips", 4) == 0) return "mips-linux-gnu";
+    if (strncmp(t, "i386", 4) == 0 || strncmp(t, "i686", 4) == 0) return "i386-linux-gnu";
+    if (strncmp(t, "arm", 3) == 0 || strncmp(t, "thumb", 5) == 0)
+      return strstr(t, "hf") ? "arm-linux-gnueabihf" : "arm-linux-gnueabi";
+    if (strncmp(t, "sparc64", 7) == 0) return "sparc64-linux-gnu";
+    if (strncmp(t, "sparc", 5) == 0) return "sparc-linux-gnu";
+    if (strncmp(t, "m68k", 4) == 0) return "m68k-linux-gnu";
+  }
+  return is_x64_pir_target() ? "x86_64-linux-gnu" : "aarch64-linux-gnu";
+}
+
 void platform_init_driver(void) {
-  dumpmachine_str = is_x64_pir_target() ? "x86_64-linux-gnu" : "aarch64-linux-gnu";
+  dumpmachine_str = linux_multiarch_dir();
   default_as = resolve_pirc();
 }
 
@@ -30,7 +82,7 @@ void platform_stdinc_paths(StringArray *paths) {
     add_include_path(paths, format("%s/include", hdr_dir));
 
     const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
-    const char *multiarch = is_x64_pir_target() ? "x86_64-linux-gnu" : "aarch64-linux-gnu";
+    const char *multiarch = linux_multiarch_dir();
 
     char *p_local = format("%s/usr/local/include", root);
     if (file_exists(p_local))
@@ -57,7 +109,7 @@ void platform_stdinc_paths(StringArray *paths) {
 
 void platform_search_dirs(StringArray *paths) {
   const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
-  const char *multiarch = is_x64_pir_target() ? "x86_64-linux-gnu" : "aarch64-linux-gnu";
+  const char *multiarch = linux_multiarch_dir();
 
   char *cands[4];
   cands[0] = format("%s/usr/lib/%s", root, multiarch);

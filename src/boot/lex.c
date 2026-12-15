@@ -447,7 +447,13 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             at_line_start = false;
 
             if (spaces > indent_stack[indent_top]) {
-                if (indent_top + 1 < 128) indent_stack[++indent_top] = spaces;
+                if (indent_top + 1 >= 128) {
+                    fprintf(err, "%s:%u:%u: lex error: indentation nesting depth exceeded (max 127)\n",
+                            filename, line, col);
+                    free(tb.data);
+                    return false;
+                }
+                indent_stack[++indent_top] = spaces;
                 Token t; memset(&t, 0, sizeof(t));
                 t.kind = TOK_INDENT;
                 t.text = intern_s(&spec->intern, "<INDENT>");
@@ -693,12 +699,24 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             }
         }
         if (flen > 0) {
-            char *tmp = boot_arena_strndup(&spec->arena, src + i, flen);
+            char fstack[128];
+            char *clean = (flen + 1 <= sizeof(fstack)) ? fstack : (char *)malloc(flen + 1);
+            if (!clean) abort();
+            bool is_hex = (flen >= 2 && src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X'));
+            size_t cl = 0;
+            for (size_t k = 0; k < flen; k++) {
+                char c = src[i + k];
+                if (c == '_') continue;
+                if (!is_hex && (c == 'D' || c == 'd')) c = 'e';
+                clean[cl++] = c;
+            }
+            clean[cl] = '\0';
             Token t; memset(&t, 0, sizeof(t));
             t.kind = TOK_FLOAT;
             t.text = intern_n(&spec->intern, src + i, flen);
             t.canon = t.text;
-            t.fval = strtod(tmp, NULL);
+            t.fval = strtod(clean, NULL);
+            if (clean != fstack) free(clean);
             t.line = tline; t.col = tcol;
             tokbuf_push(&tb, t);
             i += flen; col += (uint32_t)flen;

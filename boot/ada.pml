@@ -293,28 +293,34 @@ rewrite
   | @ParamGroup([name, ..rest], t, mode) ->
       [ Param(name, t, mode), ..@ParamGroup(rest, t, mode) ]
 
-  -- Ada for I in lo .. hi loop (implicitly declares loop variable I)
+  -- Ada for I in lo .. hi loop (implicitly declares loop variable I; safe at INT_MAX)
   | @ForLoop(v, lo, hi, body) ->
       Block([
         Let($cur, Infer, lo),
         Let($hi, Infer, hi),
-        While(BinOp(Le, Ident($cur), Ident($hi)),
+        Let($go, Bool, BinOp(Le, Ident($cur), Ident($hi))),
+        While(Ident($go),
               Block([
                 Let(v, Infer, Ident($cur)),
-                Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1))),
+                If(BinOp(Eq, Ident($cur), Ident($hi)),
+                   Assign(Ident($go), LitBool(false)),
+                   Assign(Ident($cur), BinOp(Add, Ident($cur), LitInt(1)))),
                 body
               ]))
       ])
 
-  -- Ada for I in reverse lo .. hi loop
+  -- Ada for I in reverse lo .. hi loop (safe at INT_MIN)
   | @ForRev(v, lo, hi, body) ->
       Block([
         Let($cur, Infer, hi),
         Let($lo, Infer, lo),
-        While(BinOp(Ge, Ident($cur), Ident($lo)),
+        Let($go, Bool, BinOp(Ge, Ident($cur), Ident($lo))),
+        While(Ident($go),
               Block([
                 Let(v, Infer, Ident($cur)),
-                Assign(Ident($cur), BinOp(Sub, Ident($cur), LitInt(1))),
+                If(BinOp(Eq, Ident($cur), Ident($lo)),
+                   Assign(Ident($go), LitBool(false)),
+                   Assign(Ident($cur), BinOp(Sub, Ident($cur), LitInt(1)))),
                 body
               ]))
       ])

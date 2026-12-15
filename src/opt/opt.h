@@ -72,11 +72,14 @@ PirStdlibMemKind pir_call_stdlib_mem_kind(const PirModule *mod, const PirInst *i
 bool             pir_is_returns_twice_name(const char *name);
 bool       pir_call_is_returns_twice(const PirModule *mod, const PirInst *ins);
 bool       pir_fn_has_returns_twice(const PirModule *mod, const PirFunction *fn);
-PirAliasResult pir_alias_query_mod(const PirModule *mod, const PirFunction *fn,
-                                   PirOperand p1, uint32_t sz1,
-                                   PirOperand p2, uint32_t sz2,
-                                   uint8_t ptr_bytes);
 bool       pir_operand_is_proven_bool_i8(const PirFunction *fn, PirOperand op);
+static inline uint64_t pir_imm_float_bits(const PirOperand *op) {
+    if (op->type.kind == PIR_TYPE_SCALAR && op->type.u.scalar == PIR_SCALAR_F32) {
+        return op->u.imm_float.has_f32_bits ? (uint64_t)op->u.imm_float.f32_bits
+                                            : (op->u.imm_float.bits & UINT32_MAX);
+    }
+    return op->u.imm_float.bits;
+}
 bool       pir_operand_eq_exact(PirOperand a, PirOperand b);
 bool       pir_op_const_int_op(const PirFunction *fn, PirOperand op, PirOperand *imm_out);
 bool       pir_op_const_int(const PirFunction *fn, PirOperand op, uint64_t *out);
@@ -99,8 +102,12 @@ int64_t    pir_sext_bits(uint64_t v, uint32_t bits);
 bool       pir_cmp_invert(PirOpcode op, PirOpcode *out);
 bool       pir_cmp_swap(PirOpcode op, PirOpcode *out);
 bool       pir_eval_int_cmp_u64(PirOpcode op, uint64_t a, uint64_t b, uint32_t bits, uint64_t *out);
+bool       pir_cmp_const_range_bound(PirOpcode op, uint64_t cv, uint32_t bits,
+                                     uint64_t *bound_out, bool *is_lo_out, bool *is_signed_out);
+bool       pir_ops_contain_val(const PirOperand *ops, uint32_t n, PirValueId v);
 bool       pir_inst_uses_val(const PirInst *ins, PirValueId v);
 uint32_t  *pir_fn_build_use_counts(const PirFunction *fn);
+void       pir_fn_sanitize_dbg_refs(PirFunction *fn);
 PirInstId *pir_build_alloca_roots(const PirFunction *fn, bool *has_any_out);
 
 /* Optional per-instruction callback for pir_fn_find_nonescaping_allocas.

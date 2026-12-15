@@ -14,6 +14,7 @@
 
 #include "backend/asm_common.h"
 #include "backend/backend.h"
+#include "backend/xtensa/xtensa_common.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -650,56 +651,6 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
     }
 }
 
-static bool xt_is_rel_cond(MCond cc) {
-    switch (cc) {
-        case MCOND_EQ: case MCOND_NE:
-        case MCOND_LT: case MCOND_GE: case MCOND_GT: case MCOND_LE:
-        case MCOND_CC: case MCOND_CS: case MCOND_HI: case MCOND_LS:
-            return true;
-        case MCOND_MI: case MCOND_PL: case MCOND_VS: case MCOND_VC:
-        case MCOND_P:  case MCOND_NP:
-            return false;
-    }
-    return false;
-}
-
-static uint64_t xt_max_inst_bytes(const MFunc *mf, const MInst *ins) {
-    switch ((unsigned)ins->op) {
-        case MI_NOP:
-            return 0u;
-        case MI_RV32_SRLI:
-            return (ins->aux_id == 1u) ? 9u : 3u;
-        case MI_RV32_ADDI:
-        case MI_RV32_ANDI:
-        case MI_RV32_ORI:
-        case MI_RV32_XORI:
-        case MI_RV32_SLL:
-        case MI_RV32_SRL:
-        case MI_RV32_SRA:
-            return 6u;
-        case MI_RV32_ST:
-        case MI_RV32_BCC:
-            return 9u;
-        case MI_RV32_SLT:
-        case MI_RV32_SLTU:
-        case MI_RV32_SEQZ:
-        case MI_RV32_SNEZ:
-            return 12u;
-        case MI_RV32_LD:
-            return 15u;
-        case MI_RV32_ATOMIC_RMW:
-        case MI_RV32_ATOMIC_CAS:
-            return 21u;
-        case MI_RV32_SWITCH_TBL: {
-            uint32_t jtid = ins->ops[1].u.jtable_id;
-            uint64_t ne = (jtid < mf->jtables.len) ? (uint64_t)mf->jtables.data[jtid].num_entries : 0u;
-            return 30u + ne * 4u;
-        }
-        default:
-            return 3u;
-    }
-}
-
 static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFunc *mf) {
     XtAsmCtx *ctx = (XtAsmCtx *)em->ctx;
     FILE *out = ctx->base.out;
@@ -718,16 +669,7 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     /* Compute per-block conservative upper-bound byte offsets for per-branch direct eligibility. */
     uint64_t *blk_off = nb ? (uint64_t *)calloc((size_t)nb + 1u, sizeof(uint64_t)) : NULL;
     if (nb && !blk_off) abort();
-    uint64_t cur_off = 0u;
-    for (uint32_t b = 0u; b < nb; ++b) {
-        blk_off[b] = cur_off;
-        if (blk_skip[b]) continue;
-        const MBlock *blk = &mf->blocks.data[b];
-        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-            cur_off += xt_max_inst_bytes(mf, &blk->insts.data[j]);
-        }
-    }
-    if (blk_off) blk_off[nb] = cur_off;
+    uint64_t cur_off = xt_compute_blk_est(mf, blk_skip, true, blk_off);
 
     /* Buffer the entire function body while collecting backward .literal entries. */
     for (uint32_t b = 0u; b < nb; ++b) {
@@ -754,10 +696,8 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
                     MInst inv_bcc = *ins;
                     inv_bcc.ops[0] = mop_cond(inv_cc);
                     inv_bcc.ops[3] = mop_block(f_r);
-                    uint64_t tb_off = (f_r < nb) ? blk_off[f_r] : cur_off;
-                    uint64_t dist = (tb_off >= ins_off) ? (tb_off - ins_off) : (ins_off - tb_off);
-                    ctx->direct_bcc  = (dist + 12u <= 120u);
-                    ctx->direct_bccz = (dist + 12u <= 2000u);
+                    xt_branch_direct_flags(blk_off, nb, cur_off, ins_off, f_r,
+                                           &ctx->direct_bcc, &ctx->direct_bccz);
                     emit_inst(ctx, mf, &inv_bcc);
                     if (t_r != next_b) {
                         sb_printf(&ctx->body, "\tj %sF%u_B%u\n", lp, mf->fn_index, t_r);
@@ -768,19 +708,17 @@ static bool xt_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
 
             if (ins->op == MI_RV32_J && j + 1u == blk->insts.len) {
                 if (redir_blk(ctx, ins->ops[0].u.block_id) == next_b) {
-                    ins_off += xt_max_inst_bytes(mf, ins);
+                    ins_off += xt_max_inst_bytes(mf, ins, true);
                     continue;
                 }
             }
             if (ins->op == MI_RV32_BCC) {
                 uint32_t tb = redir_blk(ctx, ins->ops[3].u.block_id);
-                uint64_t tb_off = (tb < nb) ? blk_off[tb] : cur_off;
-                uint64_t dist = (tb_off >= ins_off) ? (tb_off - ins_off) : (ins_off - tb_off);
-                ctx->direct_bcc  = (dist + 12u <= 120u);
-                ctx->direct_bccz = (dist + 12u <= 2000u);
+                xt_branch_direct_flags(blk_off, nb, cur_off, ins_off, tb,
+                                       &ctx->direct_bcc, &ctx->direct_bccz);
             }
             emit_inst(ctx, mf, ins);
-            ins_off += xt_max_inst_bytes(mf, ins);
+            ins_off += xt_max_inst_bytes(mf, ins, true);
         }
     }
     free(blk_off);

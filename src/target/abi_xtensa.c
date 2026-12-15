@@ -34,7 +34,7 @@ bool pir_abi_xtensa_param(const PirModule *mod, const PirTargetSpec *target,
             out->reg_count = 0u;
             return true;
         }
-        if (ly.size > 16u) {
+        if (ly.size > 16u || pir_abi_is_forced_memory(mod, pd->abi_type)) {
             out->kind    = PIR_ABI_INDIRECT;
             out->gp_used = 1u;
             if (st->gp_used < 6u) st->gp_used++;
@@ -118,7 +118,7 @@ bool pir_abi_xtensa_retbuf(const PirModule *mod, const PirTargetSpec *target,
         out->reg_count = 0u;
         return true;
     }
-    if (ly.size <= 16u) {
+    if (!pir_abi_is_forced_memory(mod, agg_ty) && ly.size <= 16u) {
         uint32_t nw = (uint32_t)((ly.size + 3u) / 4u);
         if (nw == 0u) nw = 1u;
         if (nw > 4u)  nw = 4u;

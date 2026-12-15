@@ -49,7 +49,7 @@ static const char *resolve_sdkroot(void) {
 }
 
 void platform_init_driver(void) {
-  dumpmachine_str = "aarch64-apple-darwin";
+  dumpmachine_str = is_x64_pir_target() ? "x86_64-apple-darwin" : "aarch64-apple-darwin";
   default_as = resolve_pirc();
 }
 

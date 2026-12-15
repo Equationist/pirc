@@ -1281,12 +1281,11 @@ static void isel_call(XtISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     uint64_t out_bytes = xt_plan_args(nargs, arg_al, arg_fs, locs, NULL);
     uint64_t out_aligned = pir_frame_align_up_u64(out_bytes, 16u);
-    if (c->mf->has_alloca_dyn) {
-        if (out_aligned > 0u) {
-            emit(c, minst_make_1(MI_CALL_ADJ_DOWN, 4u, loc, mop_imm((int64_t)out_aligned)));
-        }
-    } else if (out_aligned > c->mf->max_out_args_bytes) {
+    if (out_aligned > c->mf->max_out_args_bytes) {
         c->mf->max_out_args_bytes = out_aligned;
+    }
+    if (out_aligned > 0u) {
+        emit(c, minst_make_1(MI_CALL_ADJ_DOWN, 4u, loc, mop_imm((int64_t)out_aligned)));
     }
 
     for (uint32_t i = 0u; i < nargs; ++i) {
@@ -1365,7 +1364,7 @@ static void isel_call(XtISelCtx *c, const PirInst *inst, uint32_t loc) {
         emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_preg_use(XT_A2)));
     }
 
-    if (c->mf->has_alloca_dyn && out_aligned > 0u) {
+    if (out_aligned > 0u) {
         emit(c, minst_make_1(MI_CALL_ADJ_UP, 4u, loc, mop_imm((int64_t)out_aligned)));
     }
 
@@ -1601,6 +1600,7 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
         }
 
         case PIR_OP_STACKRESTORE: {
+            c->mf->has_alloca_dyn = true;
             MVReg s = mat_op(c, &inst->operands[0], loc);
             emit(c, minst_make_2(MI_RV32_MOV_SP, 4u, loc, mop_preg_def(XT_SP), mop_vreg_use(s)));
             return;
@@ -1638,17 +1638,20 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_LOAD: {
             MVReg dst = c->val_vreg[inst->results[0]];
             uint8_t w = xt_val_width(inst->ty);
+            bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
             if (inst->align > 0u && inst->align < w && w > 1u) {
                 MVReg ptr = mat_op(c, &inst->operands[0], loc);
                 MVReg acc = new_gp(c);
                 MInst l0 = minst_make_3(MI_RV32_LD, 1u, loc, mop_vreg_def(acc), mop_vreg_use(ptr), mop_imm(0));
-                l0.is_signed = false;
+                l0.is_signed   = false;
+                l0.is_volatile = is_vol;
                 emit(c, l0);
                 for (uint8_t k = 1u; k < w; ++k) {
                     MVReg bk = new_gp(c);
                     MInst lk = minst_make_3(MI_RV32_LD, 1u, loc,
                         mop_vreg_def(bk), mop_vreg_use(ptr), mop_imm((int64_t)k));
-                    lk.is_signed = false;
+                    lk.is_signed   = false;
+                    lk.is_volatile = is_vol;
                     emit(c, lk);
 
                     MVReg sh = new_gp(c);
@@ -1672,14 +1675,16 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
                 if (slot != UINT32_MAX) {
                     MInst ld = minst_make_3(MI_LOAD_SLOT, w, loc,
                         mop_vreg_def(dst), mop_slot(slot), mop_imm(disp));
-                    ld.is_signed = is_s;
+                    ld.is_signed   = is_s;
+                    ld.is_volatile = is_vol;
                     emit(c, ld);
                     return;
                 }
                 MVReg ptr = mat_op(c, base_op, loc);
                 MInst ld = minst_make_3(MI_RV32_LD, w, loc,
                     mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(disp));
-                ld.is_signed = is_s;
+                ld.is_signed   = is_s;
+                ld.is_volatile = is_vol;
                 emit(c, ld);
             }
             return;
@@ -1688,6 +1693,7 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_STORE: {
             MVReg val = mat_op(c, &inst->operands[0], loc);
             uint8_t w = xt_val_width(inst->ty);
+            bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
             if (inst->align > 0u && inst->align < w && w > 1u) {
                 MVReg ptr = mat_op(c, &inst->operands[1], loc);
                 for (uint8_t k = 0u; k < w; ++k) {
@@ -1696,8 +1702,10 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
                         bk = new_gp(c);
                         emit_shi(c, MI_RV32_SRLI, bk, val, (int64_t)(k * 8u), loc);
                     }
-                    emit(c, minst_make_3(MI_RV32_ST, 1u, loc,
-                        mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)k)));
+                    MInst st = minst_make_3(MI_RV32_ST, 1u, loc,
+                        mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)k));
+                    st.is_volatile = is_vol;
+                    emit(c, st);
                 }
             } else {
                 uint32_t slot = UINT32_MAX;
@@ -1705,13 +1713,17 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
                 int64_t disp = 0;
                 xt_resolve_mem_addr(c, &inst->operands[1], w, &slot, &base_op, &disp);
                 if (slot != UINT32_MAX) {
-                    emit(c, minst_make_3(MI_STORE_SLOT, w, loc,
-                        mop_vreg_use(val), mop_slot(slot), mop_imm(disp)));
+                    MInst st = minst_make_3(MI_STORE_SLOT, w, loc,
+                        mop_vreg_use(val), mop_slot(slot), mop_imm(disp));
+                    st.is_volatile = is_vol;
+                    emit(c, st);
                     return;
                 }
                 MVReg ptr = mat_op(c, base_op, loc);
-                emit(c, minst_make_3(MI_RV32_ST, w, loc,
-                    mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(disp)));
+                MInst st = minst_make_3(MI_RV32_ST, w, loc,
+                    mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(disp));
+                st.is_volatile = is_vol;
+                emit(c, st);
             }
             return;
         }
@@ -2084,7 +2096,8 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
             MInst ld = minst_make_3(MI_RV32_LD, xt_val_width(inst->ty), loc,
                 mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0));
-            ld.is_signed = false;
+            ld.is_signed   = false;
+            ld.is_volatile = true;
             emit(c, ld);
             emit(c, minst_make(MI_RV32_FENCE, 4u, loc));
             return;
@@ -2094,8 +2107,10 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg val = mat_op(c, &inst->operands[0], loc);
             MVReg ptr = mat_op(c, &inst->operands[1], loc);
             emit(c, minst_make(MI_RV32_FENCE, 4u, loc));
-            emit(c, minst_make_3(MI_RV32_ST, xt_val_width(inst->ty), loc,
-                mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0)));
+            MInst st = minst_make_3(MI_RV32_ST, xt_val_width(inst->ty), loc,
+                mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0));
+            st.is_volatile = true;
+            emit(c, st);
             emit(c, minst_make(MI_RV32_FENCE, 4u, loc));
             return;
         }
@@ -2106,7 +2121,8 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg val = mat_op(c, &inst->operands[1], loc);
             MInst ar = minst_make_3(MI_RV32_ATOMIC_RMW, xt_val_width(inst->ty), loc,
                 mop_vreg_def_ec(dst), mop_vreg_use(ptr), mop_vreg_use(val));
-            ar.aux_id   = (uint32_t)inst->rmw_op;
+            ar.aux_id      = (uint32_t)inst->rmw_op;
+            ar.is_volatile = true;
             emit(c, ar);
             return;
         }
@@ -2132,6 +2148,7 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
             MInst pc = minst_make(MI_PCOPY, 4u, loc); pc.aux_id = pid; emit(c, pc);
 
             MInst ac = minst_make(MI_RV32_ATOMIC_CAS, w, loc);
+            ac.is_volatile = true;
             ac.op_count = 5u;
             ac.ops[0] = mop_vreg_def_ec(p_old);
             ac.ops[1] = mop_vreg_def_ec(p_ok);

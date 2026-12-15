@@ -32,18 +32,16 @@ typedef struct {
     uint32_t        local_seq;
     bool            use_bra;
     bool            asm_err;
-    /* Intra-block FSR0 value tracking: FSR0 == fsr0_base + fsr0_disp. */
-    bool            fsr0_valid;
-    MPReg           fsr0_base;
-    int16_t         fsr0_disp;
+    /* Intra-block FSR0 value tracking: FSR0 == fsr0.base + fsr0.disp. */
+    PicFsr0State    fsr0;
 } Pic16AsmCtx;
 
 static void fsr0_invalidate_all(Pic16AsmCtx *ctx) {
-    ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_all(&ctx->fsr0);
 }
 
 static void fsr0_invalidate_reg(Pic16AsmCtx *ctx, MPReg r) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == r) ctx->fsr0_valid = false;
+    pic_fsr0_invalidate_reg(&ctx->fsr0, r);
 }
 
 static bool pic16_needs_sym_quote(const char *name) {
@@ -191,12 +189,12 @@ static void emit_addi(FILE *out, MPReg d, MPReg s, uint16_t k, uint8_t w) {
 }
 
 static void emit_load_fsr0(FILE *out, Pic16AsmCtx *ctx, MPReg base, int16_t disp) {
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t delta = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if (delta == 0) return;
         if (delta >= -32 && delta <= 31) {
             fprintf(out, "\tADDFSR 0, %d\n", (int)delta);
-            ctx->fsr0_disp = disp;
+            ctx->fsr0.disp = disp;
             return;
         }
     }
@@ -215,9 +213,9 @@ static void emit_load_fsr0(FILE *out, Pic16AsmCtx *ctx, MPReg base, int16_t disp
                     (unsigned)lo, rlo(base), (unsigned)hi, rhi(base));
         }
     }
-    ctx->fsr0_valid = true;
-    ctx->fsr0_base  = base;
-    ctx->fsr0_disp  = disp;
+    ctx->fsr0.valid = true;
+    ctx->fsr0.base  = base;
+    ctx->fsr0.disp  = disp;
 }
 
 static void emit_load(FILE *out, Pic16AsmCtx *ctx, MPReg dst, MPReg base, int16_t disp, uint8_t w) {
@@ -231,8 +229,8 @@ static void emit_load(FILE *out, Pic16AsmCtx *ctx, MPReg dst, MPReg base, int16_
         return;
     }
     /* Fast path: if FSR0 already tracks `base`, use MOVIW rel[FSR0] directly (0-TCY addr setup)! */
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if (rel >= -32 && rel <= (w == 1u ? 31 : 30)) {
             fprintf(out, "\tMOVIW %d[FSR0]\n\tMOVWF %s\n", (int)rel, rlo(dst));
             if (w >= 2u) {
@@ -242,7 +240,7 @@ static void emit_load(FILE *out, Pic16AsmCtx *ctx, MPReg dst, MPReg base, int16_
             return;
         }
     }
-    /* If disp fits in -32..+30, load base into FSR0 (fsr0_disp=0) and use MOVIW disp[FSR0]!
+    /* If disp fits in -32..+30, load base into FSR0 (fsr0.disp=0) and use MOVIW disp[FSR0]!
      * Keeps FSR0 = base hot for all subsequent nearby accesses! */
     if (disp >= -32 && disp <= (w == 1u ? 31 : 30)) {
         emit_load_fsr0(out, ctx, base, 0);
@@ -259,7 +257,7 @@ static void emit_load(FILE *out, Pic16AsmCtx *ctx, MPReg dst, MPReg base, int16_
     } else {
         fprintf(out, "\tMOVIW FSR0++\n\tMOVWF %s\n\tMOVF INDF0, W\n\tMOVWF %s\n",
                 rlo(dst), rhi(dst));
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
     fsr0_invalidate_reg(ctx, dst);
 }
@@ -272,8 +270,8 @@ static void emit_store(FILE *out, Pic16AsmCtx *ctx, MPReg src, MPReg base, int16
         }
         return;
     }
-    if (ctx->fsr0_valid && ctx->fsr0_base == base) {
-        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0_disp;
+    if (ctx->fsr0.valid && ctx->fsr0.base == base) {
+        int32_t rel = (int32_t)disp - (int32_t)ctx->fsr0.disp;
         if (rel >= -32 && rel <= (w == 1u ? 31 : 30)) {
             fprintf(out, "\tMOVF %s, W\n\tMOVWI %d[FSR0]\n", rlo(src), (int)rel);
             if (w >= 2u) {
@@ -296,7 +294,7 @@ static void emit_store(FILE *out, Pic16AsmCtx *ctx, MPReg src, MPReg base, int16
     } else {
         fprintf(out, "\tMOVF %s, W\n\tMOVWI FSR0++\n\tMOVF %s, W\n\tMOVWF INDF0\n",
                 rlo(src), rhi(src));
-        ctx->fsr0_disp = (int16_t)(ctx->fsr0_disp + 1);
+        ctx->fsr0.disp = (int16_t)(ctx->fsr0.disp + 1);
     }
 }
 
@@ -1147,24 +1145,7 @@ static bool pic16_emit_func(PirCodeEmitter *em, const PirModule *mod, const MFun
                 continue;
             }
             emit_inst(out, ctx, target, mf, ins, lp);
-            if (ins->op == MI_AVR_CALL || ins->op == MI_AVR_ICALL || ins->op == MI_AVR_SWITCH_TBL ||
-                ins->op == MI_AVR_JMP || ins->op == MI_AVR_BR_NZ || ins->op == MI_AVR_BR_Z ||
-                ins->op == MI_AVR_BR_CMP || ins->op == MI_AVR_RET || ins->op == MI_AVR_TRAP) {
-                fsr0_invalidate_all(ctx);
-            } else if (ins->op == MI_AVR_PUSH || ins->op == MI_AVR_POP ||
-                       ins->op == MI_AVR_OUT_SP || ins->op == MI_AVR_ADJ_SP) {
-                fsr0_invalidate_reg(ctx, PIC_SP);
-                if (ins->op == MI_AVR_POP && ins->op_count >= 1u) {
-                    fsr0_invalidate_reg(ctx, ins->ops[0].u.preg);
-                }
-            } else if (ins->op != MI_AVR_LD && ins->op != MI_AVR_ST &&
-                       ins->op != MI_AVR_ATOMIC_LD && ins->op != MI_AVR_ATOMIC_ST) {
-                for (uint8_t k = 0u; k < ins->op_count; ++k) {
-                    if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def) {
-                        fsr0_invalidate_reg(ctx, ins->ops[k].u.preg);
-                    }
-                }
-            }
+            pic_fsr0_post_inst(&ctx->fsr0, ins);
         }
     }
 
