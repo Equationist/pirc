@@ -2842,6 +2842,9 @@ static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
     advance_tok(p);
 
     if (strcmp(dir, "bytes") == 0) {
+        uint32_t start = items->len;
+        bool has_str = false;
+        uint64_t total_len = 0u;
         do {
             PirGlobalItem it;
             memset(&it, 0, sizeof(it));
@@ -2849,6 +2852,8 @@ static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
                 it.kind  = PIR_GITEM_BYTES;
                 it.bytes = (const uint8_t *)p->cur.text;
                 it.len   = (uint64_t)p->cur.len;
+                has_str  = true;
+                total_len += it.len;
                 advance_tok(p);
             } else if (p->cur.kind == TOK_INT) {
                 if (p->cur.int_hi != 0u ||
@@ -2862,6 +2867,7 @@ static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
                 it.int_lo      = p->cur.int_lo;
                 it.int_hi      = p->cur.int_hi;
                 it.int_neg     = p->cur.int_neg;
+                total_len += 1u;
                 advance_tok(p);
             } else {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected string or byte integer in .bytes");
@@ -2869,7 +2875,33 @@ static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
             }
             PIR_VEC_PUSH(items, it);
         } while (match_tok(p, TOK_COMMA));
+        if (has_str && items->len > start + 1u) {
+            uint8_t *buf = (total_len > 0u)
+                           ? PIR_ARENA_NEW_ARRAY(&p->mod->arena, uint8_t, total_len)
+                           : PIR_ARENA_NEW_ARRAY(&p->mod->arena, uint8_t, 1u);
+            uint64_t pos = 0u;
+            for (uint32_t k = start; k < items->len; ++k) {
+                const PirGlobalItem *sub = &items->data[k];
+                if (sub->kind == PIR_GITEM_BYTES) {
+                    if (sub->len > 0u) {
+                        memcpy(buf + pos, sub->bytes, (size_t)sub->len);
+                        pos += sub->len;
+                    }
+                } else {
+                    buf[pos++] = (uint8_t)(sub->int_neg ? (UINT64_C(0) - sub->int_lo) : sub->int_lo);
+                }
+            }
+            PirGlobalItem merged;
+            memset(&merged, 0, sizeof(merged));
+            merged.kind  = PIR_GITEM_BYTES;
+            merged.bytes = buf;
+            merged.len   = total_len;
+            items->data[start] = merged;
+            items->len = start + 1u;
+        }
     } else if (strcmp(dir, "ascii") == 0) {
+        uint32_t start = items->len;
+        uint64_t total_len = 0u;
         do {
             if (p->cur.kind != TOK_STRING) {
                 pir_diag_error(p->diag, p->cur.line, p->cur.col, "expected string literal in .ascii");
@@ -2880,9 +2912,30 @@ static bool parse_data_item_line(Parser *p, PirGlobalItemVec *items) {
             it.kind  = PIR_GITEM_BYTES;
             it.bytes = (const uint8_t *)p->cur.text;
             it.len   = (uint64_t)p->cur.len;
+            total_len += it.len;
             advance_tok(p);
             PIR_VEC_PUSH(items, it);
         } while (match_tok(p, TOK_COMMA));
+        if (items->len > start + 1u) {
+            uint8_t *buf = (total_len > 0u)
+                           ? PIR_ARENA_NEW_ARRAY(&p->mod->arena, uint8_t, total_len)
+                           : PIR_ARENA_NEW_ARRAY(&p->mod->arena, uint8_t, 1u);
+            uint64_t pos = 0u;
+            for (uint32_t k = start; k < items->len; ++k) {
+                const PirGlobalItem *sub = &items->data[k];
+                if (sub->len > 0u) {
+                    memcpy(buf + pos, sub->bytes, (size_t)sub->len);
+                    pos += sub->len;
+                }
+            }
+            PirGlobalItem merged;
+            memset(&merged, 0, sizeof(merged));
+            merged.kind  = PIR_GITEM_BYTES;
+            merged.bytes = buf;
+            merged.len   = total_len;
+            items->data[start] = merged;
+            items->len = start + 1u;
+        }
     } else if (strcmp(dir, "i8") == 0 || strcmp(dir, "i16") == 0 || strcmp(dir, "i32") == 0 ||
                strcmp(dir, "i64") == 0 || strcmp(dir, "i128") == 0 || strcmp(dir, "iptr") == 0) {
         PirType st;

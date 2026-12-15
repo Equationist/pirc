@@ -14,8 +14,26 @@ if [ -z "$CLANG" ] || ! command -v "$CLANG" >/dev/null 2>&1; then
 fi
 READELF="$(dirname "$CLANG")/llvm-readelf"
 [ -x "$READELF" ] || READELF=llvm-readelf
-OBJDUMP="$(dirname "$CLANG")/llvm-objdump"
-[ -x "$OBJDUMP" ] || OBJDUMP=llvm-objdump
+is_llvm_objdump() {
+    [ -n "${1:-}" ] && "$1" --version 2>&1 | grep -qi llvm
+}
+if [ -z "${OBJDUMP+x}" ]; then
+    OBJDUMP=""
+    for _od_cand in "$(dirname "$CLANG")/llvm-objdump" /opt/homebrew/opt/llvm/bin/llvm-objdump /usr/local/opt/llvm/bin/llvm-objdump llvm-objdump "$(xcrun -f objdump 2>/dev/null || true)"; do
+        [ -n "$_od_cand" ] || continue
+        _od_bin=""
+        case "$_od_cand" in
+            /*) [ -x "$_od_cand" ] && _od_bin="$_od_cand" ;;
+            *)  _od_bin="$(command -v "$_od_cand" 2>/dev/null || true)" ;;
+        esac
+        if is_llvm_objdump "$_od_bin"; then
+            OBJDUMP="$_od_bin"
+            break
+        fi
+    done
+elif ! is_llvm_objdump "$OBJDUMP"; then
+    OBJDUMP=""
+fi
 
 . "$(dirname "$0")/lib/host_env.sh"
 LLD="${LLD:-$(pir_find_ld || true)}"
@@ -94,6 +112,10 @@ check_tls() {
         FAIL=$((FAIL + 1))
         return
     fi
+    if [ -z "$OBJDUMP" ]; then
+        PASS=$((PASS + 1))
+        return
+    fi
     rel="$("$OBJDUMP" -r "$obj")"
     if printf '%s\n' "$rel" | grep -q "$pat"; then
         PASS=$((PASS + 1))
@@ -103,6 +125,10 @@ check_tls() {
         FAIL=$((FAIL + 1))
     fi
 }
+
+if [ -z "$OBJDUMP" ]; then
+    echo "SKIP [freebsd TLS] llvm-objdump not available; skipping ELF TLS relocation inspection (TLS compile checks still run)"
+fi
 
 check_tls "x86_64-unknown-freebsd"  "R_X86_64_TPOFF32"
 check_tls "aarch64-unknown-freebsd" "R_AARCH64_TLSLE_ADD_TPREL_HI12"

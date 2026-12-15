@@ -16,11 +16,13 @@ X64_CC_FLAGS=""
 X64_RUN_PFX=""
 HAVE_AVX2=0
 if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
-    CAN_RUN_X64=1
     X64_TARGET="x86_64-apple-darwin"
     X64_CC_FLAGS="-arch x86_64"
-    X64_RUN_PFX="arch -x86_64"
-    HAVE_AVX2=1
+    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+        CAN_RUN_X64=1
+        X64_RUN_PFX="arch -x86_64"
+        HAVE_AVX2=1
+    fi
 elif [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "x86_64" ]; then
     CAN_RUN_X64=1
     X64_TARGET="x86_64-apple-darwin"

@@ -657,9 +657,16 @@ main(int argc, char *argv[])
 		return EXIT_SUCCESS;
 	}
 
-	/* Write emitted PIR to a unique temporary directory */
-	char tmp_dir[] = "/tmp/hare_pir_XXXXXX";
-	if (!mkdtemp(tmp_dir)) {
+	/* Write emitted PIR to a unique temporary directory under TMPDIR */
+	const char *td = getenv("TMPDIR");
+	if (!td || td[0] == '\0') td = "/tmp";
+	size_t dlen = strlen(td);
+	while (dlen > 1 && td[dlen - 1] == '/') dlen--;
+	char tmp_dir[PATH_MAX];
+	int tn = (dlen == 1 && td[0] == '/')
+	             ? snprintf(tmp_dir, sizeof(tmp_dir), "/hare_pir_XXXXXX")
+	             : snprintf(tmp_dir, sizeof(tmp_dir), "%.*s/hare_pir_XXXXXX", (int)dlen, td);
+	if (tn < 0 || (size_t)tn >= sizeof(tmp_dir) || !mkdtemp(tmp_dir)) {
 		fprintf(stderr, "hare-pir: unable to create temp dir: %s\n", strerror(errno));
 		return EXIT_ABNORMAL;
 	}

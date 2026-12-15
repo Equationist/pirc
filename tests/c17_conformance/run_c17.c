@@ -10,7 +10,9 @@
  *   - Class L (ltests/): Multi-TU compilation, linkage, TLS, atomics, & ABI interop
  */
 
-#define _POSIX_C_SOURCE 200809L
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -20,6 +22,7 @@
 #include <pthread.h>
 #include <regex.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +37,29 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void path_fmt(char *out, size_t out_sz, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, out_sz, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= out_sz) {
+        fprintf(stderr, "Path buffer overflow (need %d, cap %zu)\n", n, out_sz);
+        exit(2);
+    }
+}
+
+static bool needs_rosetta_x64(const char *target) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return strncmp(target, "x86_64", 6) == 0 && strstr(target, "apple-darwin") != NULL;
+#else
+    (void)target;
+    return false;
+#endif
+}
 
 typedef struct {
     char **items;
@@ -137,9 +163,9 @@ static void resolve_abs_path(const char *in, char *out, size_t out_sz) {
     }
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) != NULL) {
-        snprintf(out, out_sz, "%s/%s", cwd, in);
+        path_fmt(out, out_sz, "%s/%s", cwd, in);
     } else {
-        snprintf(out, out_sz, "%s", in);
+        path_fmt(out, out_sz, "%s", in);
     }
 }
 
@@ -160,7 +186,7 @@ static void remove_tree(const char *path) {
                 continue;
             }
             char child[PATH_MAX];
-            snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+            path_fmt(child, sizeof(child), "%s/%s", path, de->d_name);
             remove_tree(child);
         }
         closedir(d);
@@ -447,7 +473,7 @@ static void infer_section(const char *name, char *out, size_t out_sz) {
     char c0 = name[0];
     if ((c0 == 'a' || c0 == 'b' || c0 == 'c' || c0 == 'l') && isdigit((unsigned char)name[1])) {
         const char *p = name + 1;
-        char digits[32];
+        char digits[16];
         size_t dlen = 0;
         while (isdigit((unsigned char)*p) && dlen + 1 < sizeof(digits)) {
             digits[dlen++] = *p++;
@@ -581,7 +607,7 @@ static void discover_tests(
             }
             for (size_t i = 0; i < subdirs.len; i++) {
                 char entry[PATH_MAX];
-                snprintf(entry, sizeof(entry), "%s/%s", cdir, subdirs.items[i]);
+                path_fmt(entry, sizeof(entry), "%s/%s", cdir, subdirs.items[i]);
                 if (!dir_exists(entry)) continue;
 
                 StrVec srcs;
@@ -592,7 +618,7 @@ static void discover_tests(
                     while ((sde = readdir(sd)) != NULL) {
                         if (has_c_suffix(sde->d_name)) {
                             char sf[PATH_MAX];
-                            snprintf(sf, sizeof(sf), "%s/%s", entry, sde->d_name);
+                            path_fmt(sf, sizeof(sf), "%s/%s", entry, sde->d_name);
                             sv_push_dup(&srcs, sf);
                         }
                     }
@@ -905,7 +931,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
             const char *src = tc->files.items[idx];
             if (strstr(path_basename(src), "clang_tu") != NULL) continue;
             char pir_out[PATH_MAX];
-            snprintf(pir_out, sizeof(pir_out), "%s/tu_%zu.pir", work, idx);
+            path_fmt(pir_out, sizeof(pir_out), "%s/tu_%zu.pir", work, idx);
             StrVec cmd;
             sv_init(&cmd);
             build_compile_cmd(&cmd, cfg, cfg->compiler, opt, src, pir_out, tc->dir, &extra_cflags, "pir");
@@ -939,7 +965,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
     /* --- Class A: compile-only --- */
     if (tc->cls == 'a') {
         char obj[PATH_MAX];
-        snprintf(obj, sizeof(obj), "%s/%s.o", work, tc->id);
+        path_fmt(obj, sizeof(obj), "%s/%s.o", work, tc->id);
         StrVec cmd;
         sv_init(&cmd);
         build_compile_cmd(&cmd, cfg, cfg->compiler, opt, tc->files.items[0], obj, tc->dir, &extra_cflags, "obj");
@@ -960,7 +986,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
     /* --- Class B: compile-reject --- */
     if (tc->cls == 'b') {
         char obj[PATH_MAX];
-        snprintf(obj, sizeof(obj), "%s/%s.o", work, tc->id);
+        path_fmt(obj, sizeof(obj), "%s/%s.o", work, tc->id);
         StrVec cmd;
         sv_init(&cmd);
         build_compile_cmd(&cmd, cfg, cfg->compiler, opt, tc->files.items[0], obj, tc->dir, &extra_cflags, "obj");
@@ -999,7 +1025,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
     /* --- Class C: executable --- */
     if (tc->cls == 'c') {
         char obj[PATH_MAX];
-        snprintf(obj, sizeof(obj), "%s/%s.o", work, tc->id);
+        path_fmt(obj, sizeof(obj), "%s/%s.o", work, tc->id);
         StrVec cmd;
         sv_init(&cmd);
         build_compile_cmd(&cmd, cfg, cfg->compiler, opt, tc->files.items[0], obj, tc->dir, &extra_cflags, "obj");
@@ -1015,7 +1041,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
         cmd_result_free(&cr);
 
         char exe[PATH_MAX];
-        snprintf(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
+        path_fmt(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
         StrVec lcmd;
         sv_init(&lcmd);
         sv_push_dup(&lcmd, "cc");
@@ -1042,7 +1068,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
 
         StrVec rcmd;
         sv_init(&rcmd);
-        if (strcmp(arch, "x86_64") == 0) {
+        if (needs_rosetta_x64(cfg->target)) {
             sv_push_dup(&rcmd, "arch");
             sv_push_dup(&rcmd, "-x86_64");
         }
@@ -1107,7 +1133,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
         for (size_t idx = 0; idx < tc->files.len; idx++) {
             const char *src = tc->files.items[idx];
             char obj[PATH_MAX];
-            snprintf(obj, sizeof(obj), "%s/tu_%zu.o", work, idx);
+            path_fmt(obj, sizeof(obj), "%s/tu_%zu.o", work, idx);
             const char *tu_comp = (strstr(path_basename(src), "clang_tu") != NULL &&
                                    strcmp(cfg->compiler, "slimcc") == 0)
                                       ? "clang"
@@ -1131,7 +1157,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
         }
 
         char exe[PATH_MAX];
-        snprintf(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
+        path_fmt(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
         StrVec lcmd;
         sv_init(&lcmd);
         sv_push_dup(&lcmd, "cc");
@@ -1172,7 +1198,7 @@ static TestResult run_single_test(const TestCase *tc, const char *opt, const Run
 
         StrVec rcmd;
         sv_init(&rcmd);
-        if (strcmp(arch, "x86_64") == 0) {
+        if (needs_rosetta_x64(cfg->target)) {
             sv_push_dup(&rcmd, "arch");
             sv_push_dup(&rcmd, "-x86_64");
         }
@@ -1315,9 +1341,9 @@ static void detect_suite_dir(const char *argv0, char *suite_dir, size_t sz) {
         char d[PATH_MAX];
         path_dirname(rp, d, sizeof(d));
         char probe[PATH_MAX];
-        snprintf(probe, sizeof(probe), "%s/ctests", d);
+        path_fmt(probe, sizeof(probe), "%s/ctests", d);
         if (dir_exists(probe)) {
-            snprintf(suite_dir, sz, "%s", d);
+            path_fmt(suite_dir, sz, "%s", d);
             return;
         }
     }
@@ -1378,8 +1404,8 @@ int main(int argc, char **argv) {
     path_dirname(parent1, root_dir, sizeof(root_dir));
 
     snprintf(cfg.compiler, sizeof(cfg.compiler), "slimcc");
-    snprintf(cfg.slimcc, sizeof(cfg.slimcc), "%s/frontends/cc-pir/cc-pir", root_dir);
-    snprintf(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", root_dir);
+    path_fmt(cfg.slimcc, sizeof(cfg.slimcc), "%s/frontends/cc-pir/cc-pir", root_dir);
+    path_fmt(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", root_dir);
     /* Default target triple matches host OS and architecture. */
 #if defined(__APPLE__) && defined(__aarch64__)
     snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");

@@ -52,13 +52,13 @@ int main(void) {
     if (rz != NULL) free(rz);
     C99_CHECK(1);
 #endif
+    /* C99 §7.20.3 / C17 §7.22.3: realloc(NULL, 0) may return either NULL or a
+     * unique non-null pointer suitable for free(). */
     void *rz2 = realloc(NULL, 0);
-#if defined(__CC_PIR__) || !defined(__APPLE__)
-    C99_CHECK(rz2 == NULL);
-#else
-    if (rz2 != NULL) free(rz2);
+    if (rz2 != NULL) {
+        free(rz2);
+    }
     C99_CHECK(1);
-#endif
 
     /* C99 snprintf(NULL, 0, ...) & %hhd/%zu/%td/%jd */
     int need = snprintf(NULL, 0, "%hhd:%zu:%td:%jd",

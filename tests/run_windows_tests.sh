@@ -12,8 +12,26 @@ if [ -z "$WIN_CC" ]; then
         WIN_CC=clang
     fi
 fi
-OBJDUMP="$(dirname "$WIN_CC")/llvm-objdump"
-[ -x "$OBJDUMP" ] || OBJDUMP=llvm-objdump
+is_llvm_objdump() {
+    [ -n "${1:-}" ] && "$1" --version 2>&1 | grep -qi llvm
+}
+if [ -z "${OBJDUMP+x}" ]; then
+    OBJDUMP=""
+    for _od_cand in "$(dirname "$WIN_CC")/llvm-objdump" /opt/homebrew/opt/llvm/bin/llvm-objdump /usr/local/opt/llvm/bin/llvm-objdump llvm-objdump "$(xcrun -f objdump 2>/dev/null || true)"; do
+        [ -n "$_od_cand" ] || continue
+        _od_bin=""
+        case "$_od_cand" in
+            /*) [ -x "$_od_cand" ] && _od_bin="$_od_cand" ;;
+            *)  _od_bin="$(command -v "$_od_cand" 2>/dev/null || true)" ;;
+        esac
+        if is_llvm_objdump "$_od_bin"; then
+            OBJDUMP="$_od_bin"
+            break
+        fi
+    done
+elif ! is_llvm_objdump "$OBJDUMP"; then
+    OBJDUMP=""
+fi
 
 TMPDIR_W="$(mktemp -d "${TMPDIR:-/tmp}/pirc_win_XXXXXX")"
 trap 'rm -rf "$TMPDIR_W"' EXIT
@@ -252,19 +270,23 @@ entry:
 EOF
 
 PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=x86_64-pc-windows-msvc -O2 -c "$TMPDIR_W/tls_win.pir" -o "$TMPDIR_W/tls_x64.obj"
-if "$OBJDUMP" -r "$TMPDIR_W/tls_x64.obj" | grep -q "IMAGE_REL_AMD64_SECREL"; then
-    PASS=$((PASS + 1))
-else
-    echo "FAIL [x86_64-pc-windows-msvc] missing IMAGE_REL_AMD64_SECREL in TLS object"
-    FAIL=$((FAIL + 1))
-fi
-
 PIRC_WIN_CC="$WIN_CC" "$PIRC" --target=aarch64-pc-windows-msvc -O2 -c "$TMPDIR_W/tls_win.pir" -o "$TMPDIR_W/tls_a64.obj"
-if "$OBJDUMP" -r "$TMPDIR_W/tls_a64.obj" | grep -q "IMAGE_REL_ARM64_SECREL_HIGH12A"; then
-    PASS=$((PASS + 1))
+if [ -n "$OBJDUMP" ]; then
+    if "$OBJDUMP" -r "$TMPDIR_W/tls_x64.obj" | grep -q "IMAGE_REL_AMD64_SECREL"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [x86_64-pc-windows-msvc] missing IMAGE_REL_AMD64_SECREL in TLS object"
+        FAIL=$((FAIL + 1))
+    fi
+
+    if "$OBJDUMP" -r "$TMPDIR_W/tls_a64.obj" | grep -q "IMAGE_REL_ARM64_SECREL_HIGH12A"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [aarch64-pc-windows-msvc] missing IMAGE_REL_ARM64_SECREL_HIGH12A in TLS object"
+        FAIL=$((FAIL + 1))
+    fi
 else
-    echo "FAIL [aarch64-pc-windows-msvc] missing IMAGE_REL_ARM64_SECREL_HIGH12A in TLS object"
-    FAIL=$((FAIL + 1))
+    echo "SKIP [windows TLS] llvm-objdump not available; skipping COFF TLS relocation checks"
 fi
 
 # 5. Determinism check (x86_64 & aarch64 Windows)

@@ -1223,7 +1223,16 @@ void cleanup_exit(int status) {
 
 static char *create_tmpfile(void) {
   if (!tmp_folder) {
-    tmp_folder = mkdtemp(strdup("/tmp/slimcc-XXXXXX"));
+    const char *td = getenv("TMPDIR");
+    if (!td || td[0] == '\0')
+      td = "/tmp";
+    size_t dlen = strlen(td);
+    while (dlen > 1 && td[dlen - 1] == '/')
+      dlen--;
+    char *tmpl = (dlen == 1 && td[0] == '/')
+                     ? strdup("/slimcc-XXXXXX")
+                     : format("%.*s/slimcc-XXXXXX", (int)dlen, td);
+    tmp_folder = mkdtemp(tmpl);
     if (!tmp_folder)
       error("mkdtemp failed: %s", strerror(errno));
   }

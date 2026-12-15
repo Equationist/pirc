@@ -270,6 +270,22 @@ typedef struct {
 } WasmImportFunc;
 
 typedef struct {
+    const char *mod_name;       /* "env" */
+    const char *field_name;
+    WasmValType val_type;
+    bool        is_mutable;
+    uint32_t    global_idx;     /* Global Wasm global index (0..import_global_count-1) */
+} WasmImportGlobal;
+
+typedef struct {
+    const char *name;
+    WasmValType val_type;
+    bool        is_mutable;
+    int32_t     init_i32;
+    uint32_t    global_idx;     /* Global Wasm global index (import_global_count + def_idx) */
+} WasmGlobalDef;
+
+typedef struct {
     const char *name;
     uint32_t    type_idx;
     uint32_t    func_idx;       /* Global Wasm function index (import_count + def_idx) */
@@ -306,9 +322,18 @@ typedef struct {
     uint32_t        type_count;
     uint32_t        type_cap;
 
-    WasmImportFunc *imports;
-    uint32_t        import_count;
-    uint32_t        import_cap;
+    WasmImportFunc   *imports;
+    uint32_t          import_count;
+    uint32_t          import_cap;
+
+    WasmImportGlobal *import_globals;
+    uint32_t          import_global_count;
+    uint32_t          import_global_cap;
+
+    WasmGlobalDef    *globals;
+    uint32_t          global_count;
+    uint32_t          global_cap;
+    uint32_t          sp_global_idx;   /* Global index of $__stack_pointer */
 
     WasmFuncDef    *funcs;
     uint32_t        func_count;

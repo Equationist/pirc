@@ -779,16 +779,19 @@ static void emit_global_data_items(FILE *out, const PirModule *mod, const PirTar
         return;
     }
 
+    bool emitted_any = false;
     for (uint32_t k = 0u; k < g->item_count; ++k) {
         const PirGlobalItem *gi = &g->items[k];
         switch (gi->kind) {
             case PIR_GITEM_BYTES:
                 for (uint64_t bi = 0u; bi < gi->len; ++bi) {
                     fprintf(out, "\t.byte %u\n", (unsigned)gi->bytes[bi]);
+                    emitted_any = true;
                 }
                 break;
             case PIR_GITEM_ZERO:
                 fprintf(out, "\t.zero %" PRIu64 "\n", gi->len > 0u ? gi->len : 1u);
+                emitted_any = true;
                 break;
             case PIR_GITEM_INT: {
                 if (gi->item_scalar != PIR_SCALAR_VOID) {
@@ -798,6 +801,7 @@ static void emit_global_data_items(FILE *out, const PirModule *mod, const PirTar
                     uint8_t b = (uint8_t)(gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo);
                     fprintf(out, "\t.byte %u\n", (unsigned)b);
                 }
+                emitted_any = true;
                 break;
             }
             case PIR_GITEM_FLOAT:
@@ -807,9 +811,11 @@ static void emit_global_data_items(FILE *out, const PirModule *mod, const PirTar
                 } else {
                     fprintf(out, "\t.quad %" PRIu64 "\n", gi->float_bits);
                 }
+                emitted_any = true;
                 break;
             case PIR_GITEM_RELOC:
                 emit_reloc_ptr(out, mod, target, gi, arch_needs_quote);
+                emitted_any = true;
                 break;
             case PIR_GITEM_REL32:
                 fputs("\t.long ", out);
@@ -819,8 +825,12 @@ static void emit_global_data_items(FILE *out, const PirModule *mod, const PirTar
                 fputs(" - ", out);
                 pir_asm_emit_sym(out, target, gi->rel_base, NULL, arch_needs_quote);
                 fputc('\n', out);
+                emitted_any = true;
                 break;
         }
+    }
+    if (!emitted_any) {
+        fputs("\t.zero 1\n", out);
     }
 }
 

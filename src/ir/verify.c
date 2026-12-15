@@ -3231,6 +3231,110 @@ static void verify_agg_on_i8_string(uint64_t array_len, uint64_t byte_size,
     }
 }
 
+static uint64_t verify_layout_field_min_size(const PirModule *mod, const PirTargetSpec *target,
+                                             PirType ty, uint32_t depth) {
+    if (depth > 256u) return 0u;
+    if (target) {
+        PirTypeLayout ly = pir_type_layout(mod, target, ty);
+        return ly.overflow ? 0u : ly.size;
+    }
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        if (ty.u.scalar == PIR_SCALAR_VOID) return 0u;
+        if (ty.u.scalar == PIR_SCALAR_PTR || ty.u.scalar == PIR_SCALAR_IPTR ||
+            ty.u.scalar == PIR_SCALAR_VALIST) {
+            return 2u;
+        }
+        return (uint64_t)(pir_scalar_bits(ty.u.scalar, 2u) / 8u);
+    }
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        return (uint64_t)(pir_vec_bits(ty.u.vec) / 8u);
+    }
+    if (ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) return 0u;
+    const PirAggDef *ad = &mod->agg_types.data[ty.u.agg_id];
+    switch (ad->kind) {
+        case PIR_AGG_LAYOUT:
+            return ad->explicit_size;
+        case PIR_AGG_ARRAY: {
+            if (ad->array_len == 0u) return 0u;
+            uint64_t esz = verify_layout_field_min_size(mod, NULL, ad->elem_type, depth + 1u);
+            if (esz == 0u) return 0u;
+            return (esz > UINT64_MAX / ad->array_len) ? UINT64_MAX : (ad->array_len * esz);
+        }
+        case PIR_AGG_STRUCT:
+        case PIR_AGG_PACKED_STRUCT: {
+            uint64_t sum = 0u;
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                uint64_t fsz = verify_layout_field_min_size(mod, NULL, ad->fields[f], depth + 1u);
+                if (fsz > UINT64_MAX - sum) return UINT64_MAX;
+                sum += fsz;
+            }
+            return sum;
+        }
+        case PIR_AGG_UNION: {
+            uint64_t mx = 0u;
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                uint64_t fsz = verify_layout_field_min_size(mod, NULL, ad->fields[f], depth + 1u);
+                if (fsz > mx) mx = fsz;
+            }
+            return mx;
+        }
+    }
+    return 0u;
+}
+
+static bool agg_has_overlapping_layout_rec(const PirModule *mod, const PirTargetSpec *target,
+                                           PirType ty, uint32_t depth,
+                                           const char **out_layout_name) {
+    if (depth > 256u || ty.kind != PIR_TYPE_NAMED_AGG || ty.u.agg_id >= mod->agg_types.len) {
+        return false;
+    }
+    const PirAggDef *ad = &mod->agg_types.data[ty.u.agg_id];
+    switch (ad->kind) {
+        case PIR_AGG_ARRAY:
+            return ad->array_len > 0u &&
+                   agg_has_overlapping_layout_rec(mod, target, ad->elem_type, depth + 1u, out_layout_name);
+        case PIR_AGG_STRUCT:
+        case PIR_AGG_PACKED_STRUCT:
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                if (agg_has_overlapping_layout_rec(mod, target, ad->fields[f], depth + 1u, out_layout_name)) {
+                    return true;
+                }
+            }
+            return false;
+        case PIR_AGG_UNION:
+            if (ad->field_count > 0u &&
+                agg_has_overlapping_layout_rec(mod, target, ad->fields[0], depth + 1u, out_layout_name)) {
+                return true;
+            }
+            return false;
+        case PIR_AGG_LAYOUT: {
+            for (uint32_t i = 0u; i < ad->field_count; ++i) {
+                uint64_t off_i = ad->field_offsets ? ad->field_offsets[i] : 0u;
+                uint64_t sz_i  = verify_layout_field_min_size(mod, target, ad->fields[i], depth + 1u);
+                if (sz_i == 0u || sz_i > UINT64_MAX - off_i) continue;
+                uint64_t end_i = off_i + sz_i;
+                for (uint32_t j = i + 1u; j < ad->field_count; ++j) {
+                    uint64_t off_j = ad->field_offsets ? ad->field_offsets[j] : 0u;
+                    uint64_t sz_j  = verify_layout_field_min_size(mod, target, ad->fields[j], depth + 1u);
+                    if (sz_j == 0u || sz_j > UINT64_MAX - off_j) continue;
+                    uint64_t end_j = off_j + sz_j;
+                    if (off_i < end_j && off_j < end_i) {
+                        if (out_layout_name) *out_layout_name = ad->name ? ad->name : "anon";
+                        return true;
+                    }
+                }
+            }
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                if (agg_has_overlapping_layout_rec(mod, target, ad->fields[f], depth + 1u, out_layout_name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
 static uint32_t verify_agg_global_items(Verifier *v, const PirGlobal *g, PirType ty, int8_t *pad_cache) {
     VerifyAggCtx vc = { v, g };
     PirAggInitVisitor vis = {
@@ -3581,6 +3685,12 @@ bool pir_verify_module(const PirModule *mod, PirVerifyMode mode,
                             }
                         }
                     } else {
+                        const char *ov_name = NULL;
+                        if (agg_has_overlapping_layout_rec(mod, target, g->type, 0u, &ov_name)) {
+                            pir_diag_error(diag, g->src_line, 0u,
+                                           "aggregate global '@%s' has non-zero initializer for layout '@%s' with overlapping fields (use .zero or untyped data)",
+                                           g->name, ov_name ? ov_name : "anon");
+                        }
                         uint32_t idx = verify_agg_global_items(&v, g, g->type, pad_cache);
                         if (idx < g->item_count) {
                             pir_diag_error(diag, g->src_line, 0u,

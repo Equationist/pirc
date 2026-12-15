@@ -2521,6 +2521,41 @@ tail_enter:
  * Module Initialization & Entry Point
  * ========================================================================= */
 
+static void interp_encode_u64(uint8_t *buf, uint64_t val, size_t sz, bool be) {
+    for (size_t i = 0u; i < sz; ++i) {
+        size_t sh = be ? ((sz - 1u - i) * 8u) : (i * 8u);
+        buf[i] = (uint8_t)((val >> sh) & 0xFFu);
+    }
+}
+
+static bool interp_write_int_gitem(PirInterp *it, PirPtr dst, const PirGlobalItem *gi, size_t sz) {
+    uint8_t tmp[16];
+    bool be = interp_is_be(it);
+    if (sz == 16u) {
+        uint64_t lo = gi->int_lo;
+        uint64_t hi = gi->int_hi;
+        if (gi->int_neg) {
+            lo = UINT64_C(0) - lo;
+            hi = ~hi + (lo == 0u ? 1u : 0u);
+        }
+        if (be) {
+            interp_encode_u64(tmp, hi, 8u, true);
+            interp_encode_u64(tmp + 8u, lo, 8u, true);
+        } else {
+            interp_encode_u64(tmp, lo, 8u, false);
+            interp_encode_u64(tmp + 8u, hi, 8u, false);
+        }
+        return pir_interp_mem_write(it, dst, tmp, 16u, 1u);
+    }
+    if (sz > 0u && sz <= 8u) {
+        uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
+        interp_encode_u64(tmp, x, sz, be);
+        return pir_interp_mem_write(it, dst, tmp, sz, 1u);
+    }
+    pir_interp_fail(it, PIR_INTERP_ERR, "invalid scalar integer global size %zu", sz);
+    return false;
+}
+
 static size_t compute_global_size(const PirGlobal *g, uint8_t ptr_bytes) {
     if (g->has_type && (g->type.kind == PIR_TYPE_SCALAR || g->type.kind == PIR_TYPE_VECTOR)) {
         size_t sz = type_byte_size(g->type, ptr_bytes);
@@ -2647,13 +2682,8 @@ static bool init_globals(PirInterp *it) {
                     memcpy(tmp, &fb, sz);
                     if (interp_is_be(it)) bswap_inplace(tmp, sz);
                     pir_interp_mem_write(it, base, tmp, sz, 1u);
-                } else if (sz <= sizeof(x)) {
-                    memcpy(tmp, &x, sz);
-                    if (interp_is_be(it) && sz > 1u) bswap_inplace(tmp, sz);
-                    pir_interp_mem_write(it, base, tmp, sz, 1u);
                 } else {
-                    pir_interp_fail(it, PIR_INTERP_ERR, "invalid scalar integer global size %zu", sz);
-                    return false;
+                    if (!interp_write_int_gitem(it, base, gi, sz)) return false;
                 }
             } else if (gi->kind == PIR_GITEM_FLOAT) {
                 if (sz <= sizeof(tmp)) {
@@ -2707,11 +2737,7 @@ static bool init_globals(PirInterp *it) {
                             off += sz;
                         } else if (gi->item_scalar != PIR_SCALAR_VOID) {
                             size_t sz = pir_scalar_bits(gi->item_scalar, it->ptr_bytes) / 8u;
-                            uint64_t x = gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo;
-                            uint8_t tmp[8];
-                            memcpy(tmp, &x, sz);
-                            if (interp_is_be(it) && sz > 1u) bswap_inplace(tmp, sz);
-                            pir_interp_mem_write(it, dst, tmp, sz, 1u);
+                            if (!interp_write_int_gitem(it, dst, gi, sz)) return false;
                             off += sz;
                         } else {
                             uint8_t b = (uint8_t)(gi->int_neg ? (UINT64_C(0) - gi->int_lo) : gi->int_lo);
@@ -2775,6 +2801,29 @@ static bool init_globals(PirInterp *it) {
         }
     }
     return it->status == PIR_INTERP_OK;
+}
+
+static void pir_interp_run_atexit(PirInterp *it) {
+    if (it->running_atexit) return;
+    it->running_atexit = true;
+    bool orig_exited = it->exited;
+    uint32_t ran = 0u;
+    while (it->atexit_len > 0u && it->status == PIR_INTERP_OK && ran < 1024u) {
+        ++ran;
+        PirFuncId fid = it->atexit_fns[--it->atexit_len];
+        it->exited = false;
+        exec_function(it, fid, NULL, NULL, 0u, NULL, 0u);
+        if (it->unwinding && it->status == PIR_INTERP_OK) {
+            pir_interp_fail(it, PIR_INTERP_TRAP, "unhandled exception escaped atexit handler");
+            break;
+        }
+        if (it->exited) {
+            orig_exited = true;
+            break;
+        }
+    }
+    it->exited = orig_exited;
+    it->running_atexit = false;
 }
 
 PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target,
@@ -2873,6 +2922,9 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
                 }
             }
         }
+        if (it.status == PIR_INTERP_OK) {
+            pir_interp_run_atexit(&it);
+        }
     }
 
     if (it.status == PIR_INTERP_TRAP) {
@@ -2895,5 +2947,6 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
     PIR_VEC_FREE(&it.allocs);
     free(it.global_allocs);
     free(it.func_allocs);
+    free(it.atexit_fns);
     return it.status;
 }

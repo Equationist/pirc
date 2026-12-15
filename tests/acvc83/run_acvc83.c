@@ -6,7 +6,9 @@
  * for ada-pir + pirc.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -16,6 +18,7 @@
 #include <pthread.h>
 #include <regex.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +33,29 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void path_fmt(char *out, size_t out_sz, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, out_sz, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= out_sz) {
+        fprintf(stderr, "Path buffer overflow (need %d, cap %zu)\n", n, out_sz);
+        exit(2);
+    }
+}
+
+static bool needs_rosetta_x64(const char *target) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return strncmp(target, "x86_64", 6) == 0 && strstr(target, "apple-darwin") != NULL;
+#else
+    (void)target;
+    return false;
+#endif
+}
 
 /* ============================================================================
  * Utilities: dynamic string vectors, paths, file IO, process runner
@@ -160,9 +186,9 @@ static void resolve_abs_path(const char *in, char *out, size_t out_sz) {
     }
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) != NULL) {
-        snprintf(out, out_sz, "%s/%s", cwd, in);
+        path_fmt(out, out_sz, "%s/%s", cwd, in);
     } else {
-        snprintf(out, out_sz, "%s", in);
+        path_fmt(out, out_sz, "%s", in);
     }
 }
 
@@ -179,7 +205,7 @@ static void remove_tree(const char *path) {
         while ((de = readdir(d)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
             char child[PATH_MAX];
-            snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+            path_fmt(child, sizeof(child), "%s/%s", path, de->d_name);
             remove_tree(child);
         }
         closedir(d);
@@ -233,8 +259,8 @@ static bool copy_tree(const char *src, const char *dst) {
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char sp[PATH_MAX], dp[PATH_MAX];
-        snprintf(sp, sizeof(sp), "%s/%s", src, de->d_name);
-        snprintf(dp, sizeof(dp), "%s/%s", dst, de->d_name);
+        path_fmt(sp, sizeof(sp), "%s/%s", src, de->d_name);
+        path_fmt(dp, sizeof(dp), "%s/%s", dst, de->d_name);
         struct stat st;
         if (stat(sp, &st) != 0) {
             ok = false;
@@ -915,7 +941,7 @@ static void walk_acvc_dir(const char *dir, RawFileVec *out) {
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         char full[PATH_MAX];
-        snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        path_fmt(full, sizeof(full), "%s/%s", dir, de->d_name);
         struct stat st;
         if (stat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
@@ -1210,11 +1236,11 @@ static bool compile_unit_in_dir(
     }
 
     char bin_par[PATH_MAX], bin_err[PATH_MAX], bin_lib[PATH_MAX], bin_sem[PATH_MAX], bin_wl[PATH_MAX];
-    snprintf(bin_par, sizeof(bin_par), "%s/parphase", cfg->diana_bin);
-    snprintf(bin_err, sizeof(bin_err), "%s/errphase", cfg->diana_bin);
-    snprintf(bin_lib, sizeof(bin_lib), "%s/libphase", cfg->diana_bin);
-    snprintf(bin_sem, sizeof(bin_sem), "%s/semphase", cfg->diana_bin);
-    snprintf(bin_wl, sizeof(bin_wl), "%s/writelib", cfg->diana_bin);
+    path_fmt(bin_par, sizeof(bin_par), "%s/parphase", cfg->diana_bin);
+    path_fmt(bin_err, sizeof(bin_err), "%s/errphase", cfg->diana_bin);
+    path_fmt(bin_lib, sizeof(bin_lib), "%s/libphase", cfg->diana_bin);
+    path_fmt(bin_sem, sizeof(bin_sem), "%s/semphase", cfg->diana_bin);
+    path_fmt(bin_wl, sizeof(bin_wl), "%s/writelib", cfg->diana_bin);
 
     /* parphase */
     {
@@ -1497,9 +1523,9 @@ static bool build_support_library(
         {"checkfile", "support/checkfile.ada"},
     };
 
-    snprintf(sup_lib_out, sup_lib_sz, "%s/support_lib", base_tmp);
+    path_fmt(sup_lib_out, sup_lib_sz, "%s/support_lib", base_tmp);
     char sup_obj_dir[PATH_MAX];
-    snprintf(sup_obj_dir, sizeof(sup_obj_dir), "%s/support_objs", base_tmp);
+    path_fmt(sup_obj_dir, sizeof(sup_obj_dir), "%s/support_objs", base_tmp);
     (void)mkdir(sup_lib_out, 0755);
     (void)mkdir(sup_obj_dir, 0755);
     if (!copy_lib_image(cfg->rtl_img, sup_lib_out)) {
@@ -1518,7 +1544,7 @@ static bool build_support_library(
         if (!file_exists(fpath)) continue;
 
         char snap[PATH_MAX];
-        snprintf(snap, sizeof(snap), "%s/snap_%s", base_tmp, support_files[i].tag);
+        path_fmt(snap, sizeof(snap), "%s/snap_%s", base_tmp, support_files[i].tag);
         remove_tree(snap);
         (void)mkdir(snap, 0755);
         (void)copy_lib_image(sup_lib_out, snap);
@@ -1532,7 +1558,7 @@ static bool build_support_library(
         sv_init(&unit_objs);
 
         char sup_rec_obj[PATH_MAX];
-        snprintf(sup_rec_obj, sizeof(sup_rec_obj), "%s/%s.o", sup_obj_dir, utag);
+        path_fmt(sup_rec_obj, sizeof(sup_rec_obj), "%s/%s.o", sup_obj_dir, utag);
         bool ok = compile_unit_in_dir(
             cfg, sup_lib_out, src, src_len, utag, false, true, true, 15.0, false, sup_rec_obj,
             &seq, phase, sizeof(phase), detail, sizeof(detail), &unit_objs
@@ -1544,7 +1570,7 @@ static bool build_support_library(
         if (ok && unit_objs.len > 0) {
             for (size_t k = 0; k < unit_objs.len; k++) {
                 char dst_o[PATH_MAX];
-                snprintf(dst_o, sizeof(dst_o), "%s/%s", sup_obj_dir, path_basename(unit_objs.items[k]));
+                path_fmt(dst_o, sizeof(dst_o), "%s/%s", sup_obj_dir, path_basename(unit_objs.items[k]));
                 (void)copy_file_bytes(unit_objs.items[k], dst_o);
                 sv_push_dup(&saved_objs, dst_o);
             }
@@ -1561,7 +1587,7 @@ static bool build_support_library(
 
     if (saved_objs.len > 0) {
         char lib_a[PATH_MAX];
-        snprintf(lib_a, sizeof(lib_a), "%s/libacvc_sup.a", sup_obj_dir);
+        path_fmt(lib_a, sizeof(lib_a), "%s/libacvc_sup.a", sup_obj_dir);
         StrVec ar_cmd;
         sv_init(&ar_cmd);
         sv_push_dup(&ar_cmd, "ar");
@@ -1621,7 +1647,7 @@ static const char *paired_predecessor(const char *tid) {
 
 static void clean_producer_temps(const char *work) {
     char adalib[PATH_MAX];
-    snprintf(adalib, sizeof(adalib), "%s/ADA__LIB", work);
+    path_fmt(adalib, sizeof(adalib), "%s/ADA__LIB", work);
     remove_tree(adalib);
 
     DIR *d = opendir(work);
@@ -1635,7 +1661,7 @@ static void clean_producer_temps(const char *work) {
             has_ext_ci(n, ".ada") || has_ext_ci(n, ".tst") || has_ext_ci(n, ".dep") ||
             has_ext_ci(n, ".lib")) {
             char full[PATH_MAX];
-            snprintf(full, sizeof(full), "%s/%s", work, n);
+            path_fmt(full, sizeof(full), "%s/%s", work, n);
             remove_tree(full);
         }
     }
@@ -1731,15 +1757,17 @@ static void append_rt_link_args(StrVec *cmd, const AcvcCfg *cfg, const char *arc
                                 const StrVec *objs, const StrVec *sup_objs, const char *exe) {
     const char *rt_sfx = (strcmp(arch, "arm64") == 0) ? "arm64" : "x64";
     sv_push_dup(cmd, "cc");
-    sv_push_dup(cmd, "-arch");
-    sv_push_dup(cmd, arch);
+    if (strstr(cfg->target, "apple-darwin") != NULL) {
+        sv_push_dup(cmd, "-arch");
+        sv_push_dup(cmd, arch);
+    }
     for (size_t i = 0; i < objs->len; i++) sv_push_dup(cmd, objs->items[i]);
     for (size_t i = 0; i < sup_objs->len; i++) sv_push_dup(cmd, sup_objs->items[i]);
 
     static const char *const rt_names[5] = {"ada_rt", "ada_io", "ada_task", "pir_rt", "pir_os"};
     for (int i = 0; i < 5; i++) {
         char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%s/build/%s_%s.o", cfg->ada_front_dir, rt_names[i], rt_sfx);
+        path_fmt(p, sizeof(p), "%s/build/%s_%s.o", cfg->ada_front_dir, rt_names[i], rt_sfx);
         sv_push_dup(cmd, p);
     }
     sv_push_dup(cmd, "-lm");
@@ -1783,7 +1811,7 @@ static AcvcResult run_single_test(
         if (pred_id && tc->files.len > 0) {
             char pdir[PATH_MAX], ppath[PATH_MAX];
             path_dirname(tc->files.items[0], pdir, sizeof(pdir));
-            snprintf(ppath, sizeof(ppath), "%s/%s.ada", pdir, pred_id);
+            path_fmt(ppath, sizeof(ppath), "%s/%s.ada", pdir, pred_id);
             if (file_exists(ppath)) {
                 AcvcTest pred_tc;
                 memset(&pred_tc, 0, sizeof(pred_tc));
@@ -1862,7 +1890,7 @@ static AcvcResult run_single_test(
         char rec_obj_buf[PATH_MAX];
         const char *rec_obj = NULL;
         if (use_ada_binder) {
-            snprintf(rec_obj_buf, sizeof(rec_obj_buf), "%s/u%zu.o", work, idx);
+            path_fmt(rec_obj_buf, sizeof(rec_obj_buf), "%s/u%zu.o", work, idx);
             rec_obj = rec_obj_buf;
         }
 
@@ -1953,7 +1981,7 @@ static AcvcResult run_single_test(
             if (b_obj[0]) sv_push_dup(&objs, b_obj);
         }
         char exe[PATH_MAX];
-        snprintf(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
+        path_fmt(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
         StrVec lcmd;
         sv_init(&lcmd);
         append_rt_link_args(&lcmd, cfg, arch, &objs, sup_objs, exe);
@@ -1968,7 +1996,7 @@ static AcvcResult run_single_test(
 
         StrVec rcmd;
         sv_init(&rcmd);
-        if (strcmp(arch, "x86_64") == 0) {
+        if (needs_rosetta_x64(cfg->target)) {
             sv_push_dup(&rcmd, "arch");
             sv_push_dup(&rcmd, "-x86_64");
         }
@@ -2047,7 +2075,7 @@ static AcvcResult run_single_test(
     }
 
     char exe[PATH_MAX];
-    snprintf(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
+    path_fmt(exe, sizeof(exe), "%s/%s.bin", work, tc->id);
     {
         StrVec lcmd;
         sv_init(&lcmd);
@@ -2067,7 +2095,7 @@ static AcvcResult run_single_test(
     {
         StrVec rcmd;
         sv_init(&rcmd);
-        if (strcmp(arch, "x86_64") == 0) {
+        if (needs_rosetta_x64(cfg->target)) {
             sv_push_dup(&rcmd, "arch");
             sv_push_dup(&rcmd, "-x86_64");
         }
@@ -2076,7 +2104,7 @@ static AcvcResult run_single_test(
         sv_free(&rcmd);
 
         if (rr.rc == -9 && strcmp(rr.err, "TIMEOUT") == 0) {
-            char det[64];
+            char det[350];
             snprintf(det, sizeof(det), "timed out after %.1fs", cfg->timeout_s);
             cmd_result_free(&rr);
             res = make_acvc_res(tc, "FAIL", "timeout", det);
@@ -2276,9 +2304,9 @@ static void detect_acvc_dir(const char *argv0, char *out, size_t sz) {
         char d[PATH_MAX];
         path_dirname(rp, d, sizeof(d));
         char probe[PATH_MAX];
-        snprintf(probe, sizeof(probe), "%s/support", d);
+        path_fmt(probe, sizeof(probe), "%s/support", d);
         if (dir_exists(probe)) {
-            snprintf(out, sz, "%s", d);
+            path_fmt(out, sz, "%s", d);
             return;
         }
     }
@@ -2336,13 +2364,23 @@ int main(int argc, char **argv) {
     path_dirname(cfg.acvc_dir, parent1, sizeof(parent1));
     path_dirname(parent1, cfg.root_dir, sizeof(cfg.root_dir));
 
-    snprintf(cfg.ada_front_dir, sizeof(cfg.ada_front_dir), "%s/frontends/ada-pir", cfg.root_dir);
-    snprintf(cfg.diana_bin, sizeof(cfg.diana_bin), "%s/frontends/diana/bin", cfg.root_dir);
-    snprintf(cfg.diana2pir, sizeof(cfg.diana2pir), "%s/bin/diana2pir", cfg.ada_front_dir);
-    snprintf(cfg.ada83_bind, sizeof(cfg.ada83_bind), "%s/bin/ada83_bind", cfg.ada_front_dir);
-    snprintf(cfg.rtl_img, sizeof(cfg.rtl_img), "%s/build/rtl_lib", cfg.ada_front_dir);
-    snprintf(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", cfg.root_dir);
+    path_fmt(cfg.ada_front_dir, sizeof(cfg.ada_front_dir), "%s/frontends/ada-pir", cfg.root_dir);
+    path_fmt(cfg.diana_bin, sizeof(cfg.diana_bin), "%s/frontends/diana/bin", cfg.root_dir);
+    path_fmt(cfg.diana2pir, sizeof(cfg.diana2pir), "%s/bin/diana2pir", cfg.ada_front_dir);
+    path_fmt(cfg.ada83_bind, sizeof(cfg.ada83_bind), "%s/bin/ada83_bind", cfg.ada_front_dir);
+    path_fmt(cfg.rtl_img, sizeof(cfg.rtl_img), "%s/build/rtl_lib", cfg.ada_front_dir);
+    path_fmt(cfg.pirc, sizeof(cfg.pirc), "%s/build/pirc", cfg.root_dir);
+#if defined(__APPLE__) && defined(__aarch64__)
     snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");
+#elif defined(__APPLE__) && defined(__x86_64__)
+    snprintf(cfg.target, sizeof(cfg.target), "x86_64-apple-darwin");
+#elif defined(__linux__) && defined(__aarch64__)
+    snprintf(cfg.target, sizeof(cfg.target), "aarch64-unknown-linux-gnu");
+#elif defined(__linux__) && defined(__x86_64__)
+    snprintf(cfg.target, sizeof(cfg.target), "x86_64-unknown-linux-gnu");
+#else
+    snprintf(cfg.target, sizeof(cfg.target), "aarch64-apple-darwin");
+#endif
     snprintf(cfg.opt, sizeof(cfg.opt), "-O0");
     cfg.timeout_s = 12.0;
     cfg.verbose = false;

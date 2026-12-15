@@ -34,6 +34,16 @@ static void wat_write_str(FILE *out, const char *s) {
     fputc('"', out);
 }
 
+static void wat_write_comment_name(FILE *out, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; ++p) {
+        if (*p < 0x20u || *p > 0x7Eu || *p == ';' || *p == '(' || *p == ')') {
+            fputc('_', out);
+        } else {
+            fputc((int)*p, out);
+        }
+    }
+}
+
 static void wat_write_bytes(FILE *out, const uint8_t *bytes, uint32_t len) {
     fputc('"', out);
     for (uint32_t i = 0u; i < len; ++i) {
@@ -361,6 +371,20 @@ bool pir_wasm_write_wat(const WasmModule *wm, FILE *out) {
         wat_write_str(out, imp->field_name);
         fprintf(out, " (func (;%" PRIu32 ";) (type %" PRIu32 ")))\n", imp->func_idx, imp->type_idx);
     }
+    for (uint32_t i = 0u; i < wm->import_global_count; ++i) {
+        const WasmImportGlobal *ig = &wm->import_globals[i];
+        fputs("  (import ", out);
+        wat_write_str(out, ig->mod_name);
+        fputc(' ', out);
+        wat_write_str(out, ig->field_name);
+        if (ig->is_mutable) {
+            fprintf(out, " (global (;%" PRIu32 ";) (mut %s)))\n",
+                    ig->global_idx, valtype_str(ig->val_type));
+        } else {
+            fprintf(out, " (global (;%" PRIu32 ";) %s))\n",
+                    ig->global_idx, valtype_str(ig->val_type));
+        }
+    }
 
     /* Indirect call table */
     if (wm->table_func_count > 0u || wm->has_indirect_call) {
@@ -370,8 +394,19 @@ bool pir_wasm_write_wat(const WasmModule *wm, FILE *out) {
     /* Linear memory */
     fprintf(out, "  (memory (;0;) %" PRIu32 ")\n", wm->init_mem_pages);
 
-    /* Shadow stack pointer global 0 */
-    fprintf(out, "  (global (;0;) (mut i32) (i32.const %" PRIu32 "))\n", wm->stack_top);
+    /* Defined globals ($__stack_pointer and exported data addresses) */
+    for (uint32_t i = 0u; i < wm->global_count; ++i) {
+        const WasmGlobalDef *gd = &wm->globals[i];
+        fprintf(out, "  (global (;%" PRIu32 " ", gd->global_idx);
+        wat_write_comment_name(out, gd->name);
+        if (gd->is_mutable) {
+            fprintf(out, ";) (mut %s) (i32.const %" PRId32 "))\n",
+                    valtype_str(gd->val_type), gd->init_i32);
+        } else {
+            fprintf(out, ";) %s (i32.const %" PRId32 "))\n",
+                    valtype_str(gd->val_type), gd->init_i32);
+        }
+    }
 
     /* Exports */
     for (uint32_t i = 0u; i < wm->export_count; ++i) {
@@ -399,7 +434,9 @@ bool pir_wasm_write_wat(const WasmModule *wm, FILE *out) {
     for (uint32_t i = 0u; i < wm->func_count; ++i) {
         const WasmFuncDef *wf = &wm->funcs[i];
         const WasmTypeSig *t  = &wm->types[wf->type_idx];
-        fprintf(out, "  (func (;%" PRIu32 " %s;) (type %" PRIu32 ")", wf->func_idx, wf->name, wf->type_idx);
+        fprintf(out, "  (func (;%" PRIu32 " ", wf->func_idx);
+        wat_write_comment_name(out, wf->name);
+        fprintf(out, ";) (type %" PRIu32 ")", wf->type_idx);
         if (t->param_count > 0u) {
             fputs(" (param", out);
             for (uint32_t k = 0u; k < t->param_count; ++k) {

@@ -11,9 +11,14 @@
 
 #include <errno.h>
 #include <libgen.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 /* Symbols required by unmodified upstream c3c frontend library */
 bool debug_log = false;
@@ -402,9 +407,35 @@ int main(int argc, char *argv[])
 		return rc;
 	}
 
-	/* Write PIR to temporary file for pirc */
-	char tmp_pir[512];
-	snprintf(tmp_pir, sizeof(tmp_pir), "/tmp/c3_pir_%ld.pir", (long)getpid());
+	/* Write PIR to a unique temporary directory under TMPDIR */
+	char tmp_dir[PATH_MAX];
+	tmp_dir[0] = '\0';
+	char tmp_pir[PATH_MAX];
+	tmp_pir[0] = '\0';
+	{
+		const char *td = getenv("TMPDIR");
+		if (!td || td[0] == '\0') td = "/tmp";
+		size_t dlen = strlen(td);
+		while (dlen > 1 && td[dlen - 1] == '/') dlen--;
+		int tn = (dlen == 1 && td[0] == '/')
+		             ? snprintf(tmp_dir, sizeof(tmp_dir), "/c3_pir_XXXXXX")
+		             : snprintf(tmp_dir, sizeof(tmp_dir), "%.*s/c3_pir_XXXXXX", (int)dlen, td);
+		if (tn < 0 || (size_t)tn >= sizeof(tmp_dir) || !mkdtemp(tmp_dir))
+		{
+			fprintf(stderr, "c3-pir: cannot create temp dir: %s\n", strerror(errno));
+			tmp_dir[0] = '\0';
+			rc = 1;
+			goto done;
+		}
+		int pn = snprintf(tmp_pir, sizeof(tmp_pir), "%s/mod.pir", tmp_dir);
+		if (pn < 0 || (size_t)pn >= sizeof(tmp_pir))
+		{
+			fprintf(stderr, "c3-pir: temp PIR path too long\n");
+			tmp_pir[0] = '\0';
+			rc = 1;
+			goto done;
+		}
+	}
 	if (!write_file_all(tmp_pir, g_pir_bridge.output.data, g_pir_bridge.output.len))
 	{
 		rc = 1;
@@ -415,7 +446,6 @@ int main(int argc, char *argv[])
 	{
 		char *cmd[] = { resolved_pirc, "--verify-hir", tmp_pir, NULL };
 		rc = run_cmd(cmd);
-		unlink(tmp_pir);
 		goto done;
 	}
 
@@ -423,7 +453,6 @@ int main(int argc, char *argv[])
 	{
 		char *cmd[] = { resolved_pirc, "--interp", (char *)opt_level, tmp_pir, NULL };
 		rc = run_cmd(cmd);
-		unlink(tmp_pir);
 		goto done;
 	}
 
@@ -434,7 +463,6 @@ int main(int argc, char *argv[])
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 		char *cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-S", "-o", (char *)out_s, tmp_pir, NULL };
 		rc = run_cmd(cmd);
-		unlink(tmp_pir);
 		goto done;
 	}
 
@@ -445,21 +473,25 @@ int main(int argc, char *argv[])
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 		char *cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-c", "-o", (char *)out_o, tmp_pir, NULL };
 		rc = run_cmd(cmd);
-		unlink(tmp_pir);
 		goto done;
 	}
 
 	/* Native executable: pirc -S -> cc (with arch for macOS cross-compile) */
 	{
 		const char *out_bin = output_path ? output_path : "a.out";
-		char tmp_s[512];
-		snprintf(tmp_s, sizeof(tmp_s), "/tmp/c3_pir_%ld.s", (long)getpid());
+		char tmp_s[PATH_MAX];
+		int sn = snprintf(tmp_s, sizeof(tmp_s), "%s/mod.s", tmp_dir);
+		if (sn < 0 || (size_t)sn >= sizeof(tmp_s))
+		{
+			fprintf(stderr, "c3-pir: temp asm path too long\n");
+			rc = 1;
+			goto done;
+		}
 		char tgt_flag[128];
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 
 		char *pirc_cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-S", "-o", tmp_s, tmp_pir, NULL };
 		rc = run_cmd(pirc_cmd);
-		unlink(tmp_pir);
 		if (rc != 0)
 		{
 			unlink(tmp_s);
@@ -496,6 +528,8 @@ int main(int argc, char *argv[])
 	}
 
 done:
+	if (tmp_pir[0]) unlink(tmp_pir);
+	if (tmp_dir[0]) rmdir(tmp_dir);
 	pir_buf_free(&g_pir_bridge.output);
 	free(self_dir);
 	free(auto_stdlib);

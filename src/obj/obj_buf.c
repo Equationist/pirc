@@ -771,6 +771,7 @@ static void obj_emit_global_items(PirObj *obj, uint32_t sec_idx,
         obj_emit_scalar_item(obj, sec_idx, mod, target, g->type.u.scalar, ly.size, &g->items[0]);
         return;
     }
+    uint64_t start_len = obj->secs[sec_idx].len;
     for (uint32_t k = 0u; k < g->item_count; ++k) {
         const PirGlobalItem *gi = &g->items[k];
         switch (gi->kind) {
@@ -809,6 +810,9 @@ static void obj_emit_global_items(PirObj *obj, uint32_t sec_idx,
                 break;
             }
         }
+    }
+    if (obj->secs[sec_idx].len == start_len) {
+        pir_obj_emit_zeros(obj, sec_idx, 1u);
     }
 }
 

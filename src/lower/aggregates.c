@@ -513,6 +513,63 @@ static int cmp_agg_layout_init(const void *a, const void *b) {
     return (fa->field_idx < fb->field_idx) ? -1 : (fa->field_idx > fb->field_idx) ? 1 : 0;
 }
 
+/* Target-independent lower-bound byte size used when target == NULL (.target "generic")
+ * to decide whether an explicit `.zero N` item covers an entire aggregate or only a sub-field.
+ * Exact for aggregates containing no target-sized scalars (ptr/iptr/va_list); lower bound
+ * (using ptr_bytes = 2, align = 1) when target-sized scalars are present. */
+static uint64_t agg_min_byte_size_rec(const PirModule *mod, PirType ty, uint32_t depth) {
+    if (depth > 256u) return 0u;
+    if (ty.kind == PIR_TYPE_SCALAR) {
+        if (ty.u.scalar == PIR_SCALAR_VOID) return 0u;
+        if (ty.u.scalar == PIR_SCALAR_PTR || ty.u.scalar == PIR_SCALAR_IPTR ||
+            ty.u.scalar == PIR_SCALAR_VALIST) {
+            return 2u;
+        }
+        return (uint64_t)(pir_scalar_bits(ty.u.scalar, 2u) / 8u);
+    }
+    if (ty.kind == PIR_TYPE_VECTOR) {
+        return (uint64_t)(pir_vec_bits(ty.u.vec) / 8u);
+    }
+    if (ty.kind != PIR_TYPE_NAMED_AGG || !mod || ty.u.agg_id >= mod->agg_types.len) {
+        return 0u;
+    }
+    const PirAggDef *ad = &mod->agg_types.data[ty.u.agg_id];
+    switch (ad->kind) {
+        case PIR_AGG_LAYOUT:
+            return ad->explicit_size;
+        case PIR_AGG_ARRAY: {
+            if (ad->array_len == 0u) return 0u;
+            uint64_t esz = agg_min_byte_size_rec(mod, ad->elem_type, depth + 1u);
+            if (esz == 0u) return 0u;
+            if (esz > UINT64_MAX / ad->array_len) return UINT64_MAX;
+            return ad->array_len * esz;
+        }
+        case PIR_AGG_STRUCT:
+        case PIR_AGG_PACKED_STRUCT: {
+            uint64_t sum = 0u;
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                uint64_t fsz = agg_min_byte_size_rec(mod, ad->fields[f], depth + 1u);
+                if (fsz > UINT64_MAX - sum) return UINT64_MAX;
+                sum += fsz;
+            }
+            return sum;
+        }
+        case PIR_AGG_UNION: {
+            uint64_t mx = 0u;
+            for (uint32_t f = 0u; f < ad->field_count; ++f) {
+                uint64_t fsz = agg_min_byte_size_rec(mod, ad->fields[f], depth + 1u);
+                if (fsz > mx) mx = fsz;
+            }
+            return mx;
+        }
+    }
+    return 0u;
+}
+
+static uint64_t agg_min_byte_size(const PirModule *mod, PirType ty) {
+    return agg_min_byte_size_rec(mod, ty, 0u);
+}
+
 static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *target,
                                   PirType ty, const PirGlobalItem *items, uint32_t item_count,
                                   uint32_t *idx, int8_t *pad_cache,
@@ -547,7 +604,9 @@ static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *tar
                 if (target) {
                     consume_whole = (ly.overflow || zi->len >= ly.size);
                 } else {
-                    consume_whole = (depth > 0u || item_count == 1u);
+                    uint64_t min_sz = agg_min_byte_size(mod, ty);
+                    consume_whole = !(depth == 0u && item_count > 1u) &&
+                                    (min_sz == 0u || zi->len >= min_sz);
                 }
             } else {
                 consume_whole = !(depth == 0u && item_count > 1u);
@@ -693,18 +752,23 @@ static void pir_agg_init_walk_rec(const PirModule *mod, const PirTargetSpec *tar
         }
         case PIR_AGG_UNION:
             if (ad->field_count > 0u) {
-                if (*idx < item_count && items[*idx].kind == PIR_GITEM_RELOC) {
-                    bool has_ptr = false;
+                if (*idx < item_count && pir_gitem_is_ptr(&items[*idx])) {
+                    uint32_t ptr_f = PIR_INVALID_ID;
                     for (uint32_t f = 0u; f < ad->field_count; ++f) {
                         if (ad->fields[f].kind == PIR_TYPE_SCALAR &&
                             ad->fields[f].u.scalar == PIR_SCALAR_PTR) {
-                            has_ptr = true;
+                            ptr_f = f;
                             break;
                         }
                     }
-                    if (has_ptr) {
-                        const PirGlobalItem *ri = &items[(*idx)++];
-                        if (vis->on_union_reloc) vis->on_union_reloc(ri, ctx);
+                    if (ptr_f != PIR_INVALID_ID) {
+                        if (items[*idx].kind == PIR_GITEM_RELOC) {
+                            const PirGlobalItem *ri = &items[(*idx)++];
+                            if (vis->on_union_reloc) vis->on_union_reloc(ri, ctx);
+                        } else {
+                            pir_agg_init_walk_rec(mod, target, ad->fields[ptr_f],
+                                                  items, item_count, idx, pad_cache, vis, ctx, depth + 1u);
+                        }
                         if (vis->emit_implicit_zeros && target && vis->on_gap && ly.size > target->ptr_bytes) {
                             vis->on_gap(ly.size - target->ptr_bytes, ctx);
                         }

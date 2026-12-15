@@ -1431,6 +1431,11 @@ static inline int64_t pir_trunc_ptr_offset(int64_t delta, uint32_t ptr_bytes) {
     return delta;
 }
 
+static inline bool pir_gitem_is_ptr(const PirGlobalItem *it) {
+    return it->kind == PIR_GITEM_RELOC ||
+           (it->kind == PIR_GITEM_INT && it->item_scalar == PIR_SCALAR_PTR);
+}
+
 static inline bool pir_global_is_all_zero(const PirGlobal *g) {
     if (g->is_zeroinit || g->item_count == 0u) {
         return true;

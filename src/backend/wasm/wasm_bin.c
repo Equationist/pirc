@@ -302,15 +302,24 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
     }
 
     /* Section 2: Import */
-    if (wm->import_count > 0u) {
+    uint32_t total_imports = wm->import_count + wm->import_global_count;
+    if (total_imports > 0u) {
         sec.len = 0u;
-        bb_uleb32(&sec, wm->import_count);
+        bb_uleb32(&sec, total_imports);
         for (uint32_t i = 0u; i < wm->import_count; ++i) {
             const WasmImportFunc *imp = &wm->imports[i];
             bb_wasm_str(&sec, imp->mod_name);
             bb_wasm_str(&sec, imp->field_name);
             pir_bb_u8(&sec, 0x00u); /* func import */
             bb_uleb32(&sec, imp->type_idx);
+        }
+        for (uint32_t i = 0u; i < wm->import_global_count; ++i) {
+            const WasmImportGlobal *ig = &wm->import_globals[i];
+            bb_wasm_str(&sec, ig->mod_name);
+            bb_wasm_str(&sec, ig->field_name);
+            pir_bb_u8(&sec, 0x03u); /* global import */
+            pir_bb_u8(&sec, (uint8_t)ig->val_type);
+            pir_bb_u8(&sec, ig->is_mutable ? 0x01u : 0x00u);
         }
         bb_wasm_section(&out, 2u, &sec);
     }
@@ -344,15 +353,18 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
         bb_wasm_section(&out, 5u, &sec);
     }
 
-    /* Section 6: Global ($__stack_pointer) */
-    {
+    /* Section 6: Global ($__stack_pointer and exported data addresses) */
+    if (wm->global_count > 0u) {
         sec.len = 0u;
-        bb_uleb32(&sec, 1u);
-        pir_bb_u8(&sec, (uint8_t)WASM_VAL_I32);
-        pir_bb_u8(&sec, 0x01u); /* mutable */
-        pir_bb_u8(&sec, 0x41u); /* i32.const */
-        bb_sleb32(&sec, (int32_t)wm->stack_top);
-        pir_bb_u8(&sec, 0x0Bu); /* end */
+        bb_uleb32(&sec, wm->global_count);
+        for (uint32_t i = 0u; i < wm->global_count; ++i) {
+            const WasmGlobalDef *gd = &wm->globals[i];
+            pir_bb_u8(&sec, (uint8_t)gd->val_type);
+            pir_bb_u8(&sec, gd->is_mutable ? 0x01u : 0x00u);
+            pir_bb_u8(&sec, 0x41u); /* i32.const */
+            bb_sleb32(&sec, gd->init_i32);
+            pir_bb_u8(&sec, 0x0Bu); /* end */
+        }
         bb_wasm_section(&out, 6u, &sec);
     }
 

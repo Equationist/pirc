@@ -89,4 +89,27 @@ for f in tests/interp_neg/*.pir; do
         exit 1
     fi
 done
+
+echo "[M2 gate] Running PAL runtime shim interpreter regression tests in tests/pal_exec/*.pir..."
+for f in tests/pal_exec/*.pir; do
+    exp_exit=$(sed -n 's|^; EXPECT_RET: ||p' "$f" | head -n 1)
+    if [ -z "$exp_exit" ]; then exp_exit=0; fi
+    exp_out=$(sed -n 's|^; EXPECT_OUT: ||p' "$f" | head -n 1)
+    echo "  PAL $f"
+    set +e
+    out=$("$PIRC" --interp "$f" 2>"$ERR_FILE")
+    rc=$?
+    set -e
+    if [ "$rc" -ne "$exp_exit" ]; then
+        echo "FAIL: $f exited with $rc (expected $exp_exit)"
+        cat "$ERR_FILE"
+        exit 1
+    fi
+    if [ -n "$exp_out" ] && [ "$out" != "$exp_out" ]; then
+        echo "FAIL: $f stdout mismatch"
+        echo "  expected: '$exp_out'"
+        echo "  got:      '$out'"
+        exit 1
+    fi
+done
 echo "ALL M2 INTERPRETER TESTS PASSED"

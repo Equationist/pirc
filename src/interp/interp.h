@@ -80,6 +80,11 @@ typedef struct {
     bool                 unwinding;
     PirPtr               unwind_target_jb;
     PirPtr               unwind_exn;
+    /* Registered __pir_os_atexit callbacks (LIFO stack of PirFuncId) */
+    uint32_t            *atexit_fns;
+    uint32_t             atexit_len;
+    uint32_t             atexit_cap;
+    bool                 running_atexit;
 } PirInterp;
 
 /* Public entry point */

@@ -748,7 +748,8 @@ static void data_emit_item(DataEmitCtx *dc, const PirGlobalItem *it,
         return;
     }
 
-    bool can_append = (dc->cur_dir == dk && data_dir_coalescable(dk) && dc->cur_count < 8u);
+    bool can_append = (dc->cur_dir == dk && data_dir_coalescable(dk) && dc->cur_count < 8u &&
+                       it->kind != PIR_GITEM_BYTES);
     if (can_append) {
         fputs(", ", dc->out);
         dc->cur_count++;
@@ -801,7 +802,7 @@ static void data_emit_item(DataEmitCtx *dc, const PirGlobalItem *it,
             break;
     }
 
-    if (!data_dir_coalescable(dk)) {
+    if (!data_dir_coalescable(dk) || it->kind == PIR_GITEM_BYTES) {
         data_emit_flush(dc);
     }
 }

@@ -1722,10 +1722,17 @@ void *_ReadLink(void *path) {
 
 void *_GetTempFileName(void) {
     static unsigned long seq = 0;
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "/tmp/blaise_%ld_%lu.tmp",
-                     (long)getpid(), ++seq);
-    if (n <= 0) return NULL;
+    const char *td = getenv("TMPDIR");
+    if (!td || td[0] == '\0') td = "/tmp";
+    size_t dlen = strlen(td);
+    while (dlen > 1 && td[dlen - 1] == '/') dlen--;
+    char buf[4096];
+    int n = (dlen == 1 && td[0] == '/')
+                ? snprintf(buf, sizeof(buf), "/blaise_%ld_%lu.tmp",
+                           (long)getpid(), ++seq)
+                : snprintf(buf, sizeof(buf), "%.*s/blaise_%ld_%lu.tmp",
+                           (int)dlen, td, (long)getpid(), ++seq);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return NULL;
     return _StringFromBuf(buf, (int64_t)n);
 }
 

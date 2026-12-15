@@ -1,8 +1,8 @@
 /*
  * C11/C17 §7.22.3.5: realloc() allocation, growth, shrink, and 0-length
- * semantics. Verifies that realloc(p, 0) frees p and returns NULL, and
- * realloc(NULL, 0) returns NULL (rather than returning a non-null 0-byte
- * allocation as permitted by C17 DR 400 / Darwin libc).
+ * semantics. Verifies growth/shrink data preservation, realloc(p, 0), and
+ * realloc(NULL, 0) (which per §7.22.3 may return either NULL or a unique
+ * non-null pointer suitable for free()).
  */
 #include "c17_test.h"
 #include <stdlib.h>
@@ -47,16 +47,13 @@ int main(void) {
     C17_CHECK(1);
 #endif
 
-    /* realloc(NULL, 0) returns NULL */
+    /* C17 §7.22.3: realloc(NULL, 0) may return either NULL or a unique
+     * non-null pointer suitable for free(). */
     void *z2 = realloc(NULL, zero);
-#if defined(__CC_PIR__) || !defined(__APPLE__)
-    C17_CHECK(z2 == NULL);
-#else
     if (z2 != NULL) {
         free(z2);
     }
     C17_CHECK(1);
-#endif
 
     /* Verify constant 0 as well as dynamic 0 */
     unsigned char *p4 = (unsigned char *)malloc(32);

@@ -23,7 +23,35 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 PIR_TIMEOUT="$TMP_DIR/pir_run_timeout"
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror tests/tools/pir_run_timeout.c -o "$PIR_TIMEOUT"
 
-OBJDUMP="$(xcrun -f objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || command -v objdump 2>/dev/null || true)"
+is_llvm_objdump() {
+    [ -n "${1:-}" ] && "$1" --version 2>&1 | grep -qi llvm
+}
+
+OBJDUMP_USER_SET=0
+if [ -n "${OBJDUMP+x}" ]; then
+    OBJDUMP_USER_SET=1
+else
+    OBJDUMP="$(xcrun -f objdump 2>/dev/null || command -v llvm-objdump 2>/dev/null || command -v objdump 2>/dev/null || true)"
+fi
+
+if [ -z "${LLVM_OBJDUMP+x}" ]; then
+    LLVM_OBJDUMP=""
+    if [ "$OBJDUMP_USER_SET" -eq 1 ]; then
+        if is_llvm_objdump "$OBJDUMP"; then
+            LLVM_OBJDUMP="$OBJDUMP"
+        fi
+    else
+        for _od_cand in /usr/local/opt/llvm/bin/llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump llvm-objdump "$OBJDUMP"; do
+            _od_resolved="$(pir_find_tool "$_od_cand" 2>/dev/null || true)"
+            if is_llvm_objdump "$_od_resolved"; then
+                LLVM_OBJDUMP="$_od_resolved"
+                break
+            fi
+        done
+    fi
+elif ! is_llvm_objdump "$LLVM_OBJDUMP"; then
+    LLVM_OBJDUMP=""
+fi
 
 PASS=0
 FAIL=0
@@ -55,9 +83,16 @@ X64_CC_ARCH=""
 X64_TRIPLE=""
 X64_RUNNER=""
 if [ "$PIR_HOST_OS" = "Darwin" ]; then
-    X64_CC_ARCH="-arch x86_64"
-    X64_TRIPLE="x86_64-apple-darwin"
-    if [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then X64_RUNNER="arch -x86_64"; fi
+    if [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+        if pir_has_rosetta; then
+            X64_CC_ARCH="-arch x86_64"
+            X64_TRIPLE="x86_64-apple-darwin"
+            X64_RUNNER="arch -x86_64"
+        fi
+    else
+        X64_CC_ARCH="-arch x86_64"
+        X64_TRIPLE="x86_64-apple-darwin"
+    fi
 elif [ "$PIR_HOST_OS" = "Linux" ] && [ "$PIR_HOST_ARCH_NORM" = "x86_64" ]; then
     X64_TRIPLE="x86_64-unknown-linux-gnu"
 fi
@@ -192,7 +227,7 @@ if [ "$HAVE_X64" -eq 1 ]; then
             for opt in -O0 -O2; do
                 obj="$TMP_DIR/${cap}_${base}_${opt#-}.o"
                 if "$BIN" --target="$X64_TRIPLE" --caps="$cap" "$opt" --direct-obj -c "$f" -o "$obj" 2>"$TMP_DIR/cg.err"; then
-                    if [ -n "$OBJDUMP" ]; then
+                    if [ -n "$OBJDUMP" ] && "$OBJDUMP" --version >/dev/null 2>&1; then
                         if "$OBJDUMP" -d "$obj" 2>"$TMP_DIR/od.err" | grep -qiE '<unknown>|\(bad\)'; then
                             echo "FAIL [x86_64 $cap $opt] <unknown>/(bad) instruction in $f"
                             "$OBJDUMP" -d "$obj" | grep -iE -C 2 '<unknown>|\(bad\)'
@@ -273,7 +308,9 @@ done
 # 4. ALL 90 canonical target triples (all 24 architectures) direct -c verification
 echo "[direct-obj] All 90 canonical target triples (24 architectures) --direct-obj -c sweep..."
 READELF="$(pir_find_tool /usr/local/opt/llvm/bin/llvm-readelf /opt/homebrew/opt/llvm/bin/llvm-readelf llvm-readelf readelf || true)"
-LLVM_OBJDUMP="$(pir_find_tool /usr/local/opt/llvm/bin/llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump llvm-objdump || echo "$OBJDUMP")"
+if [ -z "$LLVM_OBJDUMP" ]; then
+    echo "[direct-obj] SKIP: llvm-objdump not available (OBJDUMP=${OBJDUMP:-none} is not LLVM); skipping LLVM cross-target disassembly checks (readelf checks still run)"
+fi
 
 ALL_TARGET_TESTS=(
     "tests/interp_exec/03_loop_sum.pir"

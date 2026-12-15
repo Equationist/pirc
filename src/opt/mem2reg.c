@@ -402,6 +402,221 @@ static uint64_t sroa_byte_mask(int64_t off, uint64_t len) {
     return m << (uint64_t)off;
 }
 
+/* Determine per-chunk load/store types for expanding a small memcpy/memmove of
+ * nbytes (multiple of 4, <= 64) into `nchunks = nbytes / step` chunks.
+ * Scans all instructions across the entire function for local allocas `da` and `sa`:
+ *   - Any overlapping `ptr` access requires that chunk to use the matching `ptr`
+ *     type (preserving pointer provenance and stacksave token identity), and
+ *     only when `step == ptr_bytes`, the access is aligned to a chunk boundary,
+ *     and no conflicting non-`ptr` (or different-addrspace) access overlaps the
+ *     same chunk; otherwise returns false so the memcpy/memmove is left intact.
+ *   - Tracks whether `sa` has any unknown write (escape, call, untracked ptr_add,
+ *     branch arg, or another memcpy writing to `sa`) and whether `da` has any
+ *     unknown read (escape, call, untracked ptr_add, branch arg, or another
+ *     memcpy reading from `da`). For any chunk without an observed `ptr` access,
+ *     integer/float scalarization is only permitted when
+ *     `(sa >= 0 && !sa_unk_write) || (da >= 0 && !da_unk_read)`; otherwise
+ *     returns false so pointer provenance tags cannot be stripped.
+ *   - Non-`ptr` chunks prefer f64/f32 when overlapping accesses are exclusively
+ *     that float type, else i64/i32. */
+static bool sroa_choose_memcpy_chunk_types(const PirModule *mod,
+                                           const PirFunction *fn,
+                                           PirInstId cur_iid,
+                                           const int32_t *val_alloc,
+                                           const int64_t *val_off,
+                                           uint32_t nvals,
+                                           uint8_t ptr_bytes,
+                                           int32_t da, int64_t dst_off,
+                                           int32_t sa, int64_t src_off,
+                                           uint64_t nbytes,
+                                           uint32_t step,
+                                           PirType out_tys[16]) {
+    uint32_t nchunks = (uint32_t)(nbytes / (uint64_t)step);
+    PirType fty = pir_type_scalar(step == 8u ? PIR_SCALAR_F64 : PIR_SCALAR_F32);
+    PirType ity = pir_type_scalar(step == 8u ? PIR_SCALAR_I64 : PIR_SCALAR_I32);
+    bool saw_ptr[16];
+    PirType ptr_ty_seen[16];
+    bool saw_flt[16];
+    bool saw_non_ptr[16];
+    bool saw_non_flt[16];
+    memset(saw_ptr, 0, sizeof(saw_ptr));
+    memset(ptr_ty_seen, 0, sizeof(ptr_ty_seen));
+    memset(saw_flt, 0, sizeof(saw_flt));
+    memset(saw_non_ptr, 0, sizeof(saw_non_ptr));
+    memset(saw_non_flt, 0, sizeof(saw_non_flt));
+
+    bool sa_unk_write = false;
+    bool da_unk_read  = false;
+
+    int32_t sides_a[2]   = { da, sa };
+    int64_t sides_off[2] = { dst_off, src_off };
+
+    for (uint32_t bb = 0u; bb < fn->blocks.len; ++bb) {
+        const PirBlock *blk = &fn->blocks.data[bb];
+        for (uint32_t k = 0u; k < blk->insts.len; ++k) {
+            PirInstId ni_iid = blk->insts.data[k];
+            const PirInst *ni = &fn->insts.data[ni_iid];
+
+            uint32_t nt = pir_inst_target_count(ni);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *bt = pir_inst_target_const(ni, ti);
+                for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
+                    if (bt->args[ai].kind == PIR_OPER_VAL && bt->args[ai].u.val < nvals) {
+                        int32_t oa = val_alloc[bt->args[ai].u.val];
+                        if (oa >= 0) {
+                            if (oa == sa) sa_unk_write = true;
+                            if (oa == da) da_unk_read  = true;
+                        }
+                    }
+                }
+            }
+
+            if (ni_iid == cur_iid) continue;
+
+            if (ni->op == PIR_OP_DBG_DECLARE || ni->op == PIR_OP_DBG_VALUE) {
+                continue;
+            }
+
+            if (ni->op == PIR_OP_PTR_ADD && ni->operand_count == 2u) {
+                if (ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals) {
+                    int32_t oa = val_alloc[ni->operands[0].u.val];
+                    if (oa >= 0 && (ni->results[0] >= nvals || val_alloc[ni->results[0]] != oa)) {
+                        if (oa == sa) sa_unk_write = true;
+                        if (oa == da) da_unk_read  = true;
+                    }
+                }
+                if (ni->operands[1].kind == PIR_OPER_VAL && ni->operands[1].u.val < nvals) {
+                    int32_t oa = val_alloc[ni->operands[1].u.val];
+                    if (oa >= 0) {
+                        if (oa == sa) sa_unk_write = true;
+                        if (oa == da) da_unk_read  = true;
+                    }
+                }
+                continue;
+            }
+
+            PirValueId pv = PIR_INVALID_ID;
+            if (ni->op == PIR_OP_LOAD && ni->operand_count >= 1u &&
+                ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals) {
+                pv = ni->operands[0].u.val;
+            } else if (ni->op == PIR_OP_STORE && ni->operand_count == 2u) {
+                if (ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals) {
+                    int32_t oa = val_alloc[ni->operands[0].u.val];
+                    if (oa >= 0) {
+                        if (oa == sa) sa_unk_write = true;
+                        if (oa == da) da_unk_read  = true;
+                    }
+                }
+                if (ni->operands[1].kind == PIR_OPER_VAL && ni->operands[1].u.val < nvals) {
+                    pv = ni->operands[1].u.val;
+                }
+            } else {
+                PirStdlibMemKind omk = pir_call_stdlib_mem_kind(mod, ni);
+                if ((omk == PIR_STDLIB_MEM_MEMCPY || omk == PIR_STDLIB_MEM_MEMMOVE) &&
+                    ni->operand_count == 4u &&
+                    (ni->result_count == 0u || ni->results[0] == PIR_INVALID_ID)) {
+                    if (ni->operands[1].kind == PIR_OPER_VAL && ni->operands[1].u.val < nvals) {
+                        int32_t oa = val_alloc[ni->operands[1].u.val];
+                        if (oa >= 0 && oa == sa) sa_unk_write = true;
+                    }
+                    if (ni->operands[2].kind == PIR_OPER_VAL && ni->operands[2].u.val < nvals) {
+                        int32_t oa = val_alloc[ni->operands[2].u.val];
+                        if (oa >= 0 && oa == da) da_unk_read = true;
+                    }
+                    for (uint32_t oi = 0u; oi < ni->operand_count; ++oi) {
+                        if (oi == 1u || oi == 2u) continue;
+                        if (ni->operands[oi].kind == PIR_OPER_VAL && ni->operands[oi].u.val < nvals) {
+                            int32_t oa = val_alloc[ni->operands[oi].u.val];
+                            if (oa >= 0) {
+                                if (oa == sa) sa_unk_write = true;
+                                if (oa == da) da_unk_read  = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t oi = 0u; oi < ni->operand_count; ++oi) {
+                        if (ni->operands[oi].kind == PIR_OPER_VAL && ni->operands[oi].u.val < nvals) {
+                            int32_t oa = val_alloc[ni->operands[oi].u.val];
+                            if (oa >= 0) {
+                                if (oa == sa) sa_unk_write = true;
+                                if (oa == da) da_unk_read  = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (pv == PIR_INVALID_ID) continue;
+            int32_t pa = val_alloc[pv];
+            if (pa < 0 || (pa != da && pa != sa)) continue;
+            uint32_t psz = sroa_type_bytes(ni->ty, ptr_bytes);
+            if (psz == 0u) continue;
+            int64_t poff = val_off[pv];
+            bool is_ptr = (ni->ty.kind == PIR_TYPE_SCALAR && ni->ty.u.scalar == PIR_SCALAR_PTR);
+
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                if (sides_a[side] < 0 || pa != sides_a[side]) continue;
+                int64_t base_off = sides_off[side];
+                if (poff > INT64_MAX - (int64_t)psz ||
+                    base_off > INT64_MAX - (int64_t)nbytes) {
+                    return false;
+                }
+                int64_t end_off  = base_off + (int64_t)nbytes;
+                if (poff + (int64_t)psz <= base_off || poff >= end_off) continue;
+
+                if (is_ptr) {
+                    if (step != (uint32_t)ptr_bytes || psz != step ||
+                        poff < base_off || poff + (int64_t)psz > end_off ||
+                        ((poff - base_off) % (int64_t)step) != 0) {
+                        return false;
+                    }
+                    uint32_t c = (uint32_t)((poff - base_off) / (int64_t)step);
+                    if (saw_ptr[c] && !pir_type_eq(ptr_ty_seen[c], ni->ty)) {
+                        return false;
+                    }
+                    saw_ptr[c]     = true;
+                    ptr_ty_seen[c] = ni->ty;
+                } else {
+                    int64_t lo = (poff > base_off) ? (poff - base_off) : 0;
+                    int64_t hi = (poff + (int64_t)psz < end_off)
+                                 ? (poff + (int64_t)psz - base_off)
+                                 : (int64_t)nbytes;
+                    uint32_t c0 = (uint32_t)(lo / (int64_t)step);
+                    uint32_t c1 = (uint32_t)((hi - 1) / (int64_t)step);
+                    for (uint32_t c = c0; c <= c1; ++c) {
+                        saw_non_ptr[c] = true;
+                        if (pir_type_eq(ni->ty, fty) &&
+                            poff == base_off + (int64_t)(c * step) &&
+                            psz == step) {
+                            saw_flt[c] = true;
+                        } else {
+                            saw_non_flt[c] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t c = 0u; c < nchunks; ++c) {
+        if (saw_ptr[c]) {
+            if (saw_non_ptr[c]) return false;
+            out_tys[c] = ptr_ty_seen[c];
+        } else {
+            if (!((sa >= 0 && !sa_unk_write) || (da >= 0 && !da_unk_read))) {
+                return false;
+            }
+            if (saw_flt[c] && !saw_non_flt[c]) {
+                out_tys[c] = fty;
+            } else {
+                out_tys[c] = ity;
+            }
+        }
+    }
+    return true;
+}
+
 /* Expand small constant-size memcpy/memmove involving local allocas into scalar
  * load/store sequences (all loads before all stores so memmove overlap is exact),
  * ONLY when every copied byte is provably initialized in-block (either written to
@@ -483,7 +698,6 @@ static void sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
 
     PirType ptr_ty = pir_type_scalar(PIR_SCALAR_PTR);
     PirType i64_ty = pir_type_scalar(PIR_SCALAR_I64);
-    PirType i32_ty = pir_type_scalar(PIR_SCALAR_I32);
 
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
         bool blk_has = false;
@@ -500,7 +714,7 @@ static void sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
         }
         if (!blk_has) continue;
 
-        for (int rep = 0; rep < 3; ++rep) {
+        for (int rep = 0; rep < 8; ++rep) {
             bool rep_changed = false;
             ninst = fn->blocks.data[b].insts.len;
             if (b == 0u) memset(written, 0, nallocas * sizeof(uint64_t));
@@ -576,43 +790,27 @@ static void sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                         }
                     }
                     if (safe_no_pad) {
-                        rep_changed = true;
-                        if (da >= 0) {
-                            written[da] |= sroa_byte_mask(val_off[copy.operands[1].u.val], nbytes);
+                        uint32_t step = ((nbytes % 8u) == 0u) ? 8u : 4u;
+                        PirType chunk_tys[16];
+                        int64_t dst_off = (da >= 0) ? val_off[copy.operands[1].u.val] : 0;
+                        int64_t src_off = (sa >= 0) ? val_off[copy.operands[2].u.val] : 0;
+                        if (!sroa_choose_memcpy_chunk_types(mod, fn, iid, val_alloc, val_off, nvals, ptr_bytes,
+                                                            da, dst_off, sa, src_off,
+                                                            nbytes, step, chunk_tys)) {
+                            PIR_VEC_PUSH(&out, iid);
+                            continue;
                         }
+                        rep_changed = true;
                         PirOperand dst_op = copy.operands[1];
                         PirOperand src_op = copy.operands[2];
                         pir_op_strip_call_meta(&dst_op);
                         pir_op_strip_call_meta(&src_op);
-                        uint32_t step = ((nbytes % 8u) == 0u) ? 8u : 4u;
-                        PirType cty = (step == 8u) ? i64_ty : i32_ty;
-                        /* Prefer float chunk type when the local dst/src alloca is accessed as f64/f32
-                         * in this block, avoiding redundant GPR<->FP bitcast moves after SROA. */
-                        if (da >= 0 || sa >= 0) {
-                            PirType fty = pir_type_scalar(step == 8u ? PIR_SCALAR_F64 : PIR_SCALAR_F32);
-                            bool saw_f = false, saw_other = false;
-                            for (uint32_t k = 0u; k < ninst && !saw_other; ++k) {
-                                const PirInst *ni = &fn->insts.data[fn->blocks.data[b].insts.data[k]];
-                                int32_t pa = -1;
-                                if (ni->op == PIR_OP_LOAD && ni->operand_count >= 1u &&
-                                    ni->operands[0].kind == PIR_OPER_VAL && ni->operands[0].u.val < nvals) {
-                                    pa = val_alloc[ni->operands[0].u.val];
-                                } else if (ni->op == PIR_OP_STORE && ni->operand_count == 2u &&
-                                           ni->operands[1].kind == PIR_OPER_VAL && ni->operands[1].u.val < nvals) {
-                                    pa = val_alloc[ni->operands[1].u.val];
-                                }
-                                if (pa >= 0 && (pa == da || pa == sa)) {
-                                    if (pir_type_eq(ni->ty, fty)) saw_f = true;
-                                    else saw_other = true;
-                                }
-                            }
-                            if (saw_f && !saw_other) cty = fty;
-                        }
                         uint32_t nchunks = (uint32_t)(nbytes / step);
                         PirValueId vals[16];
                         uint32_t sline = copy.src_line, sloc = copy.loc_idx;
 
                         for (uint32_t k = 0u; k < nchunks; ++k) {
+                            PirType cty = chunk_tys[k];
                             PirOperand sp = src_op;
                             if (k > 0u) {
                                 PirValueId pv = pir_fn_new_val(mod, fn, "mcp_s", ptr_ty, b, PIR_INVALID_ID, 0u);
@@ -636,6 +834,7 @@ static void sroa_expand_small_mem_copies(PirModule *mod, PirFunction *fn,
                             vals[k] = lv;
                         }
                         for (uint32_t k = 0u; k < nchunks; ++k) {
+                            PirType cty = chunk_tys[k];
                             PirOperand dp = dst_op;
                             if (k > 0u) {
                                 PirValueId pv = pir_fn_new_val(mod, fn, "mcp_d", ptr_ty, b, PIR_INVALID_ID, 0u);

@@ -533,6 +533,15 @@ static void flush_bf_span(SBuf *fields, int64_t *bf_s, int64_t *bf_e) {
   *bf_s = *bf_e = -1;
 }
 
+static bool is_sysv_x64_pir_target(void) {
+  if (!is_x64_pir_target())
+    return false;
+  if (pir_tinfo.loaded)
+    return strcmp(pir_tinfo.os, "windows") != 0;
+  return !opt_pir_target ||
+         (!strstr(opt_pir_target, "windows") && !strstr(opt_pir_target, "mingw"));
+}
+
 /* Build a PIR structural type `@T_N` reflecting C's `Type *ty` layout, size,
  * natural vs explicit alignment, and memory-class modifiers so `pirc`'s C-ABI
  * lowering classifies it accurately for every target architecture. */
@@ -544,9 +553,10 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
     al = max_al;
   int32_t nat_al = c_agg_member_natural_align_rec(ty, 0);
   int32_t elem_al = (al < nat_al) ? al : nat_al;
+  bool is_sysv_x64 = is_sysv_x64_pir_target();
 
   if (depth > 256 || (ty->qual & Q_ATOMIC) || ty->is_flexible)
-    return emit_opaque_agg_def(sz, (ty->qual & Q_ATOMIC) ? 1 : elem_al, al, true);
+    return emit_opaque_agg_def(sz, (ty->qual & Q_ATOMIC) ? 1 : elem_al, al, is_sysv_x64);
 
   if (is_complex(ty)) {
     const char *et = (ty->kind == TY_CFLOAT) ? "f32" : "f64";
@@ -613,7 +623,7 @@ static const char *get_pir_agg_type_name_rec(Type *ty, int32_t max_al, int depth
       if (m->ty->size <= 0)
         continue;
       flush_bf_span(&fields, &bf_s, &bf_e);
-      if (m->alt_align > 1 && (m->offset % m->alt_align) != 0)
+      if (is_sysv_x64 && m->alt_align > 1 && (m->offset % m->alt_align) != 0)
         force_mem = true;
       sb_printf(&fields, "    .at %" PRIi64 ", ", m->offset);
       emit_pir_field_type_ref(&fields, m->ty, 0, depth);

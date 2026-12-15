@@ -42,6 +42,26 @@ extern (C)
     int execvp(const(char)* file, const(char)** argv);
     int waitpid(int pid, int* status, int options);
     void _exit(int status);
+    char* mkdtemp(char* tmpl);
+    int rmdir(const(char)* path);
+}
+
+bool createTempDir(char* buf, size_t bufLen)
+{
+    const(char)* td = getenv("TMPDIR");
+    if (!td || td[0] == 0)
+        td = "/tmp";
+    size_t dlen = strlen(td);
+    while (dlen > 1 && td[dlen - 1] == '/')
+        dlen--;
+    int n;
+    if (dlen == 1 && td[0] == '/')
+        n = snprintf(buf, bufLen, "/dmd_pir_XXXXXX");
+    else
+        n = snprintf(buf, bufLen, "%.*s/dmd_pir_XXXXXX", cast(int)dlen, td);
+    if (n <= 0 || cast(size_t)n >= bufLen)
+        return false;
+    return mkdtemp(buf) !is null;
 }
 
 struct CliOptions
@@ -652,7 +672,9 @@ extern (C) int main(int argc, char** argv)
 
     // Determine PIR output path
     const(char)* pirOut = opts.outPath;
-    char[512] tmpPirBuf;
+    char[4096] tmpDirBuf;
+    tmpDirBuf[0] = 0;
+    char[4096] tmpPirBuf;
     bool usingTmpPir = false;
     if (opts.emitPir)
     {
@@ -661,13 +683,31 @@ extern (C) int main(int argc, char** argv)
     }
     else
     {
-        snprintf(tmpPirBuf.ptr, tmpPirBuf.length, "/tmp/dmd_pir_%d.pir", cast(int)getpid());
+        if (!createTempDir(tmpDirBuf.ptr, tmpDirBuf.length))
+        {
+            fprintf(stderr, "dmd-pir: cannot create temporary directory\n");
+            return 1;
+        }
+        int pn = snprintf(tmpPirBuf.ptr, tmpPirBuf.length, "%s/mod.pir", tmpDirBuf.ptr);
+        if (pn <= 0 || cast(size_t)pn >= tmpPirBuf.length)
+        {
+            rmdir(tmpDirBuf.ptr);
+            fprintf(stderr, "dmd-pir: temporary PIR path too long\n");
+            return 1;
+        }
         pirOut = tmpPirBuf.ptr;
         usingTmpPir = true;
     }
 
     if (!cg.mod.writeToFile(pirOut))
+    {
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
         return 1;
+    }
 
     if (opts.emitPir)
         return 0;
@@ -692,7 +732,11 @@ extern (C) int main(int argc, char** argv)
         vargs[2] = pirOut;
         vargs[3] = null;
         int rc = runProcess(vargs.ptr);
-        if (usingTmpPir) remove(pirOut);
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
         return rc;
     }
 
@@ -708,7 +752,11 @@ extern (C) int main(int argc, char** argv)
         iargs[2] = pirOut;
         iargs[3] = null;
         int rc = runProcess(iargs.ptr);
-        if (usingTmpPir) remove(pirOut);
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
         return rc;
     }
 
@@ -728,7 +776,11 @@ extern (C) int main(int argc, char** argv)
         sargs[6] = asmOut;
         sargs[7] = null;
         int rc = runProcess(sargs.ptr);
-        if (usingTmpPir) remove(pirOut);
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
         return rc;
     }
 
@@ -748,13 +800,27 @@ extern (C) int main(int argc, char** argv)
         cargs[6] = objOut;
         cargs[7] = null;
         int rc = runProcess(cargs.ptr);
-        if (usingTmpPir) remove(pirOut);
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
         return rc;
     }
 
     // Default: compile PIR -> .o and link with dmd_pir_rt.c + pir_rt.c into native executable
-    char[512] tmpObjBuf;
-    snprintf(tmpObjBuf.ptr, tmpObjBuf.length, "/tmp/dmd_pir_%d.o", cast(int)getpid());
+    char[4096] tmpObjBuf;
+    int on = snprintf(tmpObjBuf.ptr, tmpObjBuf.length, "%s/mod.o", tmpDirBuf.ptr);
+    if (on <= 0 || cast(size_t)on >= tmpObjBuf.length)
+    {
+        if (usingTmpPir)
+        {
+            remove(pirOut);
+            rmdir(tmpDirBuf.ptr);
+        }
+        fprintf(stderr, "dmd-pir: temporary object path too long\n");
+        return 1;
+    }
     char[128] tgtFlag;
     snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", opts.targetTriple);
 
@@ -770,7 +836,11 @@ extern (C) int main(int argc, char** argv)
     int rc = runProcess(pargs.ptr);
     if (usingTmpPir) remove(pirOut);
     if (rc != 0)
+    {
+        remove(tmpObjBuf.ptr);
+        if (tmpDirBuf[0] != 0) rmdir(tmpDirBuf.ptr);
         return rc;
+    }
 
     const(char)* cc = getenv("CC");
     if (!cc || cc[0] == 0)
@@ -798,5 +868,6 @@ extern (C) int main(int argc, char** argv)
 
     rc = runProcess(largs.ptr);
     remove(tmpObjBuf.ptr);
+    if (tmpDirBuf[0] != 0) rmdir(tmpDirBuf.ptr);
     return rc;
 }
