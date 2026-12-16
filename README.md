@@ -1,6 +1,6 @@
 # pirc — Portable Intermediate Representation (PIR) Compiler
 
-`pirc` is a zero-dependency C99 compiler, verifier, SSA optimizer, LIR interpreter/sanitizer, universal linker (`pirld`), and multi-target code generator for **PIR v1.0.0** ([`docs/PIR.md`](./docs/PIR.md)).
+`pirc` is an optimizing compiler backend and linker built around the **PIR** intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), bundled with a large variety of language front-ends and target architectures.
 
 ## Features
 
