@@ -47,7 +47,7 @@ make test-hare
 - `--interp` — Execute via `pirc --interp` (bundled with `runtime/hare_pir_rt_interp.pir`)
 - `-S | --emit-asm` — Emit target assembly via `pirc`
 - `-c` — Emit native object file (`.o`)
-- `-O0 | -O1 | -O2` — `pirc` optimization level
+- `-O0 | -O1 | -O2 | -O3` — `pirc` optimization level (default: `-O0`)
 - `--target=<triple>` — PIR target triple (default: host triple)
 - `--pirc=<path>` — Override `pirc` binary path (or set `$PIRC`)
 - `-g | --debug` — Emit PIR `.file`/`.loc` debug locations

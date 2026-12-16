@@ -92,7 +92,7 @@ begin
   WriteLn('  --interp               Execute via pirc --interp (with PIR interp runtime)');
   WriteLn('  -S, --emit-asm         Emit target assembly via pirc');
   WriteLn('  -c                     Emit native object file (.o)');
-  WriteLn('  -O0 | -O1 | -O2        Optimization level for pirc (default: -O0)');
+  WriteLn('  -O0 | -O1 | -O2 | -O3  Optimization level for pirc (default: -O0)');
   WriteLn('  --target=<triple>      PIR target triple (default: pirc host triple)');
   WriteLn('  --unit-path=<dir>      Add unit search directory (repeatable)');
   WriteLn('  -d, --define <sym>     Define conditional compilation symbol');
@@ -324,7 +324,7 @@ begin
         Mode := omEmitAsm
       else if Arg = '-c' then
         Mode := omEmitObj
-      else if (Arg = '-O0') or (Arg = '-O1') or (Arg = '-O2') then
+      else if (Arg = '-O0') or (Arg = '-O1') or (Arg = '-O2') or (Arg = '-O3') then
         OptLevel := Arg
       else if (Arg = '-g') or (Arg = '--debug') then
         DebugMode := True

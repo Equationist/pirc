@@ -44,7 +44,7 @@ make test-nim     # runs full differential test suite vs upstream nim c
   --interp              Run emitted PIR via pirc --interp
   -S, --emit-asm        Emit target assembly via pirc -S
   -c                    Compile to object file via pirc -c
-  -O0 | -O1 | -O2       Optimization level (default -O2)
+  -O0 | -O1 | -O2 | -O3 Optimization level (default: -O0)
   --target=<triple>     Target triple (default: host)
   -p:<dir>, --path:<d>  Add Nim module search path
   -d:<sym>[=<val>]      Define conditional compilation symbol

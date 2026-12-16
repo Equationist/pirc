@@ -47,7 +47,7 @@ make test-blaise
 - `--interp` — Execute via `pirc --interp` (bundled with `runtime/blaise_pir_rt_interp.pir`)
 - `-S | --emit-asm` — Emit target assembly via `pirc`
 - `-c` — Emit native object file (`.o`)
-- `-O0 | -O1 | -O2` — `pirc` optimization level
+- `-O0 | -O1 | -O2 | -O3` — `pirc` optimization level (default: `-O0`)
 - `--target=<triple>` — PIR target triple (default: `aarch64-apple-darwin`)
 - `--unit-path=<dir>` — Add unit search directory (repeatable; upstream stdlib is added automatically)
 - `-d | --define <sym>` — Define conditional-compilation symbol

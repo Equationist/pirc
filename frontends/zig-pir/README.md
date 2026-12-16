@@ -47,7 +47,7 @@ make test-zig
 - `--zig-mode=<Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` — Zig frontend optimization/safety mode
 - `--zig-lib=<dir>` — Override upstream Zig `lib/` directory (or set `ZIG_LIB_DIR`)
 - `--pirc=<path>` — Override `pirc` binary path (or set `PIRC`)
-- `-O0 | -O1 | -O2` — `pirc` LIR optimization level
+- `-O0 | -O1 | -O2 | -O3` — `pirc` LIR optimization level (default: `-O0`)
 - `-S | --emit-asm` — Emit target assembly via `pirc`
 - `-c` — Emit native object file (`.o`) via `pirc`
 - `--verify-hir` — Run `pirc --verify-hir` on emitted PIR

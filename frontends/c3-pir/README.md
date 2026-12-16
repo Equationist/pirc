@@ -46,7 +46,7 @@ make test-c3
 - `--interp` — Execute via `pirc --interp`
 - `-S | --emit-asm` — Emit target assembly via `pirc`
 - `-c` — Emit native object file (`.o`) via `pirc`
-- `-O0 | -O1 | -O2` — `pirc` optimization level
+- `-O0 | -O1 | -O2 | -O3` — `pirc` optimization level (default: `-O0`)
 - `--target=<triple>` — PIR target triple (default: `aarch64-apple-darwin`)
 - `--stdlib=<dir>` — Override C3 standard library directory (defaults to upstream `c3c/lib`)
 - `--no-stdlib` — Compile without loading the C3 standard library

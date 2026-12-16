@@ -44,6 +44,7 @@ make test-dmd
 ./frontends/dmd-pir/bin/dmd-pir --interp hello.d
 ./frontends/dmd-pir/bin/dmd-pir -S --target=x86_64-apple-darwin hello.d -o hello.s
 ./frontends/dmd-pir/bin/dmd-pir -O2 -Isrc main.d -o app
+./frontends/dmd-pir/bin/dmd-pir -O3 -Isrc main.d -o app   # supports -O0, -O1, -O2, -O3
 ```
 
 ## Architecture

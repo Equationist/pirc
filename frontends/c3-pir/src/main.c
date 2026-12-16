@@ -137,7 +137,7 @@ static void print_usage(void)
 		"  --interp               Execute emitted PIR via pirc --interp\n"
 		"  -S | --emit-asm        Emit target assembly via pirc\n"
 		"  -c                     Compile to native object file (.o) via pirc\n"
-		"  -O0 | -O1 | -O2        pirc optimization level (default: -O0)\n"
+		"  -O0 | -O1 | -O2 | -O3  pirc optimization level (default: -O0)\n"
 		"  --target=<triple>      PIR target triple (default: host)\n"
 		"  --stdlib=<dir>         Path to upstream C3 lib/ directory\n"
 		"  --no-stdlib            Compile without C3 standard library\n"
@@ -220,7 +220,8 @@ int main(int argc, char *argv[])
 		{
 			debug_loc = true;
 		}
-		else if (strcmp(arg, "-O0") == 0 || strcmp(arg, "-O1") == 0 || strcmp(arg, "-O2") == 0)
+		else if (strcmp(arg, "-O0") == 0 || strcmp(arg, "-O1") == 0 ||
+			 strcmp(arg, "-O2") == 0 || strcmp(arg, "-O3") == 0)
 		{
 			opt_level = arg;
 		}

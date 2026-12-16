@@ -60,7 +60,7 @@ usage(const char *argv0)
 		"  --interp               Execute via pirc --interp (with PIR interp runtime)\n"
 		"  -S, --emit-asm         Emit target assembly via pirc\n"
 		"  -c                     Emit native object file (.o)\n"
-		"  -O0 | -O1 | -O2        Optimization level for pirc (default: -O0)\n"
+		"  -O0 | -O1 | -O2 | -O3  Optimization level for pirc (default: -O0)\n"
 		"  --target=<triple>      PIR target triple (default: host triple)\n"
 		"  --pirc=<path>          Override pirc binary path (or set $PIRC)\n"
 		"  -g, --debug            Emit PIR .file/.loc/.dbg_* debug metadata\n"
@@ -464,7 +464,8 @@ main(int argc, char *argv[])
 			mode = OM_EMIT_ASM;
 		} else if (strcmp(arg, "-c") == 0) {
 			mode = OM_EMIT_OBJ;
-		} else if (strcmp(arg, "-O0") == 0 || strcmp(arg, "-O1") == 0 || strcmp(arg, "-O2") == 0) {
+		} else if (strcmp(arg, "-O0") == 0 || strcmp(arg, "-O1") == 0 ||
+			   strcmp(arg, "-O2") == 0 || strcmp(arg, "-O3") == 0) {
 			opt_level = arg;
 		} else if (strncmp(arg, "--target=", 9) == 0) {
 			target_triple = arg + 9;

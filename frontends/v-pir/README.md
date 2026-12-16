@@ -47,7 +47,7 @@ make test-v
 - `--interp` — Execute via `pirc --interp` (supported for freestanding `--no-builtin` modules)
 - `-S | --emit-asm` — Emit target assembly via `pirc`
 - `-c` — Emit native object file (`.o`) via `pirc`
-- `-O0 | -O1 | -O2` — `pirc` optimization level (default: `-O0`)
+- `-O0 | -O1 | -O2 | -O3` — `pirc` optimization level (default: `-O0`)
 - `-prod` — Run upstream V's `v.ssa.optimize` pass plus `pirc -O2`
 - `--target=<triple>` — PIR target triple (default: host triple)
 - `--vroot=<dir>` — Override upstream V root directory (or set `$VROOT`)
