@@ -4,20 +4,20 @@ PIRC is an optimizing compiler backend and linker built around the PIR intermedi
 
 ## Motivation
 
-Building a new language compiler shouldn't require re-implementing target calling conventions, ABI lowering, and machine code generation just to get fast native binaries. PIRC is designed so language implementers can focus on semantics and static analysis in a single portable front-end and let the backend handle target details.
+Building a new language compiler shouldn't require re-implementing target calling conventions, ABI lowering, and machine code generation just to get fast native binaries. PIRC is designed so language implementers can focus on semantics and static analysis in a single portable front-end and let an off-the-shelf backend handle target details.
 
-Existing compilation targets each leave a gap:
+None of the existing compilation target options met this gap:
 
-- **Transpiling to C** constrains the language semantics you can express cleanly due to C's undefined behavior, strict aliasing rules, and limited control over calling conventions or unwinding, and makes it hard to evolve toward a standalone end-to-end compiler.
+- **Transpiling to C** constrains the language semantics you can express cleanly due to C's undefined behavior, strict aliasing rules, and limited control over calling conventions or unwinding, and transpiling instead of emitting IR is less conducive to later evolving toward a standalone end-to-end compiler.
 - **LLVM** does not provide a truly portable IR; front-ends must still embed target-specific C ABI rules, calling conventions, and layout details directly into the IR they emit.
-- **WebAssembly** is portable, but does not provide the close-to-the-metal native compilation needed for systems and embedded targets.
+- **WebAssembly** is portable, but doesn't provide the close-to-the-metal native compilation needed for systems and embedded targets.
 - **Lightweight backends** (such as QBE) are simple to target, but leave significant optimization performance on the table and support only a limited set of architectures.
 
 Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 24 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
 
 ## Features
 
-- **Lean Codebase:** Roughly 50k lines of C for the IR, lowering pipeline, and SSA optimizer, and around 5k–6k lines for a typical target backend.
+- **Lean Codebase:** Roughly 50k lines of C for the IR, lowering pipeline, and SSA optimizer, and around 6k lines for a typical target backend.
 - **Strict C99, Zero External Dependencies:** Compiles cleanly with `-std=c99 -Wall -Wextra -Werror -Wswitch-enum -Wconversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes` using only the C99 standard library and minimal POSIX APIs.
 - **Two-Tier Progressive IR (`HIR` → `LIR`):** Single human-readable text format with strict HIR and LIR verifiers (`--verify-hir`, `--verify-lir`).
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind or PC-range unwind tables), `va_list`/varargs, platform C ABIs, aggregates, `i128`, `f16`/soft-float, and fixed-width SIMD.
@@ -75,6 +75,8 @@ Relative C benchmark performance across compilers (normalized to Clang = 100%):
 | 8 | PCC | 30% |
 | 9 | TCC | 24% |
 
+These were benchmarked on an independent (i.e. not specifically optimized for by PIRC) benchmark suite consisting of Embench-IOT and Polybench/C, on an x86_64 CPU. 
+
 ## Quick Start
 
 ```sh
@@ -108,7 +110,7 @@ make blaise-pir && make test-blaise
 
 - [`docs/PIR.md`](./docs/PIR.md) — PIR v1.0.0 specification
 - [`docs/PAL.md`](./docs/PAL.md) — Optional Platform Abstraction Layer (`__pir_os_*`) specification
-- [`docs/PML.md`](./docs/PML.md) — Declarative PML (`pirboot`) language specification
+- [`docs/PML.md`](./docs/PML.md) — Declarative PML (`pirboot`) language specification for bootstrapping without binary dependence
 - [`docs/PML_TUTORIAL.md`](./docs/PML_TUTORIAL.md) — Step-by-step Pascal-S tutorial for writing a `.pml` frontend
 - `src/` — PIRC compiler, `pirboot`, and `pirld` universal linker
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`) and target/PAL runtimes
@@ -118,9 +120,9 @@ make blaise-pir && make test-blaise
 
 ## AI Use
 
-This project was built with extensive assistance from AI coding agents; a compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
+This project was undergoing planning / design for years, but was finally built with extensive assistance from AI coding agents. A compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
 
-Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), PIRC does not have to be the only implementation. I plan to hand-write an alternative backend for PIR once I have finished designing my own programming language, and I encourage others to write their own PIR backends or optimizers as well if they'd like.
+Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), PIRC does not have to be the only implementation. Indeed, the author plans to hand-write an alternative backend for PIR after finishing the design of a new own programming language, and you are encouraged to write your own PIR backend or optimizer as well if that interests you!
 
 ## Licensing
 
