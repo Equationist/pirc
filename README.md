@@ -27,6 +27,8 @@ Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](
 
 ## Frontends
 
+Inclusion criteria: notable programming languages with C or self-hosting permissively licensed front-end implementations, with the exception of very high-complexity languages (i.e. C++ and Rust). Where necessary (Ada-83, Modula-2, Oberon-07, D, Blaise Pascal), a bootstrap was built to ensure no external dependencies other than a C compiler.
+
 ### Adapted Frontends
 
 All vendored frontends in this repository are permissively licensed under MIT/BSD-like terms (see [Licensing](#licensing)):
