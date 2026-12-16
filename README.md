@@ -1,10 +1,10 @@
-# pirc — Portable Intermediate Representation (PIR) Compiler
+# PIRC — Portable Intermediate Representation (PIR) Compiler
 
-`pirc` is an optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), bundled with a large variety of language front-ends and target architectures.
+PIRC is an optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), bundled with a large variety of language front-ends and target architectures.
 
 ## Motivation
 
-Building a new language compiler shouldn't require re-implementing target calling conventions, ABI lowering, and machine code generation just to get fast native binaries. `pirc` is designed so language implementors can focus on semantics and static analysis in a single portable front-end and let the backend handle target details.
+Building a new language compiler shouldn't require re-implementing target calling conventions, ABI lowering, and machine code generation just to get fast native binaries. PIRC is designed so language implementers can focus on semantics and static analysis in a single portable front-end and let the backend handle target details.
 
 Existing compilation targets each leave a gap:
 
@@ -13,10 +13,11 @@ Existing compilation targets each leave a gap:
 - **WebAssembly** is portable, but does not provide the close-to-the-metal native compilation needed for systems and embedded targets.
 - **Lightweight backends** (such as QBE) are simple to target, but leave significant optimization performance on the table and support only a limited set of architectures.
 
-Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementors a stable target: you can target PIR to bootstrap and ship across 24 architectures with `pirc` today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
+Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 24 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
 
 ## Features
 
+- **Lean Codebase:** Roughly 50k lines of C for the IR, lowering pipeline, and SSA optimizer, and around 5k–6k lines for a typical target backend.
 - **Strict C99, Zero External Dependencies:** Compiles cleanly with `-std=c99 -Wall -Wextra -Werror -Wswitch-enum -Wconversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes` using only the C99 standard library and minimal POSIX APIs.
 - **Two-Tier Progressive IR (`HIR` → `LIR`):** Single human-readable text format with strict HIR and LIR verifiers (`--verify-hir`, `--verify-lir`).
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind or PC-range unwind tables), `va_list`/varargs, platform C ABIs, aggregates, `i128`, `f16`/soft-float, and fixed-width SIMD.
@@ -49,7 +50,7 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 
 ## Supported Targets
 
-`pirc` supports 24 architectures across bare-metal (`elf`/`none`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
+PIRC supports 24 architectures across bare-metal (`elf`/`none`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
 
 - **64-bit:** `x86_64`, `aarch64` (ARM64), `riscv64`, `powerpc64le`, `sparc64`, `mips64` / `mips64el`, `loongarch64`, `s390x`
 - **32-bit:** `i386`, `armv7` (ARM32), `thumbv7em` / `thumbv7m` (Thumb-2), `riscv32`, `powerpc` (PPC32), `mips` / `mipsel` (MIPS32), `sparc` (SPARC32), `m68k`, `xtensa`
@@ -66,7 +67,7 @@ Relative C benchmark performance across compilers (normalized to Clang = 100%):
 |---:|---|---:|
 | 1 | Clang / LLVM | 100% |
 | 2 | GCC | 97% |
-| **3** | **cc-pir / pirc** | **80%** |
+| **3** | **cc-pir / PIRC** | **80%** |
 | 4 | cparser / libFirm | 54% |
 | 5 | c2mir | 43% |
 | 6 | cproc / QBE | 42% |
@@ -109,7 +110,7 @@ make blaise-pir && make test-blaise
 - [`docs/PAL.md`](./docs/PAL.md) — Optional Platform Abstraction Layer (`__pir_os_*`) specification
 - [`docs/PML.md`](./docs/PML.md) — Declarative PML (`pirboot`) language specification
 - [`docs/PML_TUTORIAL.md`](./docs/PML_TUTORIAL.md) — Step-by-step Pascal-S tutorial for writing a `.pml` frontend
-- `src/` — `pirc` compiler, `pirboot`, and `pirld` universal linker
+- `src/` — PIRC compiler, `pirboot`, and `pirld` universal linker
 - `runtime/` — Minimal native shadow-stack exception runtime (`pir_rt.c`) and target/PAL runtimes
 - `boot/` — Declarative PML bootstrap grammars and Stage-0 sources
 - `frontends/` — Language frontends and upstream compiler bridges
@@ -117,15 +118,15 @@ make blaise-pir && make test-blaise
 
 ## AI Use
 
-This project was built with extensive assistance from AI coding agents; a compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been too large to build otherwise. To maximize robustness and catch subtle bugs, `pirc` and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
+This project was built with extensive assistance from AI coding agents; a compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
 
-Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), `pirc` does not have to be the only implementation. I plan to hand-write an alternative backend for PIR once I have finished designing my own programming language, and I encourage others to write their own PIR backends or optimizers as well if they'd like.
+Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), PIRC does not have to be the only implementation. I plan to hand-write an alternative backend for PIR once I have finished designing my own programming language, and I encourage others to write their own PIR backends or optimizers as well if they'd like.
 
 ## Licensing
 
 This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). All vendored frontends are permissively licensed under MIT/BSD-like terms (or public domain), with original upstream copyright notices preserved:
 
-- `pirc` compiler, `pirboot`, `pirld`, runtime, frontends, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
+- PIRC compiler, `pirboot`, `pirld`, runtime, frontends, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
 - `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the MIT License (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under The Unlicense (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
 - `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).
