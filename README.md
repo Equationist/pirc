@@ -1,6 +1,19 @@
 # pirc — Portable Intermediate Representation (PIR) Compiler
 
-`pirc` is an optimizing compiler backend and linker built around the **PIR** intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), bundled with a large variety of language front-ends and target architectures.
+`pirc` is an optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), bundled with a large variety of language front-ends and target architectures.
+
+## Motivation
+
+Building a new language compiler shouldn't require re-implementing target calling conventions, ABI lowering, and machine code generation just to get fast native binaries. `pirc` is designed so language implementors can focus on semantics and static analysis in a single portable front-end and let the backend handle target details.
+
+Existing compilation targets each leave a gap:
+
+- **Transpiling to C** constrains the language semantics you can express cleanly due to C's undefined behavior, strict aliasing rules, and limited control over calling conventions or unwinding, and makes it hard to evolve toward a standalone end-to-end compiler.
+- **LLVM** does not provide a truly portable IR; front-ends must still embed target-specific C ABI rules, calling conventions, and layout details directly into the IR they emit.
+- **WebAssembly** is portable, but does not provide the close-to-the-metal native compilation needed for systems and embedded targets.
+- **Lightweight backends** (such as QBE) are simple to target, but leave significant optimization performance on the table and support only a limited set of architectures.
+
+Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementors a stable target: you can target PIR to bootstrap and ship across 24 architectures with `pirc` today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
 
 ## Features
 
@@ -9,7 +22,7 @@
 - **Progressive Target Lowering:** Lowers structured exceptions (shadow-stack TLS unwind or PC-range unwind tables), `va_list`/varargs, platform C ABIs, aggregates, `i128`, `f16`/soft-float, and fixed-width SIMD.
 - **SSA Optimizer (`-O0` / `-O1` / `-O2` / `-O3`):** CFG simplification, `mem2reg`, dominator-scoped GVN + constant folding, LICM, DSE, DCE, inlining, loop rotation, full and partial (`-O3`) loop unrolling, `[fast]` FMA contraction, SLP vectorization, and 128/256/512-bit SIMD loop + reduction auto-vectorization.
 - **Reference LIR Interpreter (`--interp`):** Provenance- and alignment-checking interpreter used as a differential oracle against `-O2`/`-O3` and native codegen.
-- **Direct Codegen & Universal Linker (`pirld` / `pirc link`):** Assembly/WAT emission (`-S`) and direct in-process object/Wasm emission (`-c`), paired with a built-in zero-dependency linker for **ELF32/ELF64**, **Mach-O 64-bit**, and **PE32+ / COFF 64-bit**.
+- **Direct Codegen & Universal Linker (`pirld` / `pirc link`):** Assembly/WAT emission (`-S`) and direct in-process object/Wasm emission (`-c`), paired with a built-in zero-dependency linker for ELF32/ELF64, Mach-O 64-bit, and PE32+ / COFF 64-bit.
 
 ## Frontends
 
@@ -36,7 +49,7 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 
 ## Supported Targets
 
-`pirc` supports **24 architectures** across bare-metal (`elf`/`none`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
+`pirc` supports 24 architectures across bare-metal (`elf`/`none`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
 
 - **64-bit:** `x86_64`, `aarch64` (ARM64), `riscv64`, `powerpc64le`, `sparc64`, `mips64` / `mips64el`, `loongarch64`, `s390x`
 - **32-bit:** `i386`, `armv7` (ARM32), `thumbv7em` / `thumbv7m` (Thumb-2), `riscv32`, `powerpc` (PPC32), `mips` / `mipsel` (MIPS32), `sparc` (SPARC32), `m68k`, `xtensa`
@@ -102,12 +115,18 @@ make blaise-pir && make test-blaise
 - `frontends/` — Language frontends and upstream compiler bridges
 - `tests/` — Unit, round-trip, verifier, interpreter, lowering, optimization, ABI conformance, bootstrap, frontend, and benchmark suites
 
+## AI Use
+
+This project was built with extensive assistance from AI coding agents; a compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been too large to build otherwise. To maximize robustness and catch subtle bugs, `pirc` and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
+
+Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), `pirc` does not have to be the only implementation. I plan to hand-write an alternative backend for PIR once I have finished designing my own programming language, and I encourage others to write their own PIR backends or optimizers as well if they'd like.
+
 ## Licensing
 
-This repository is licensed under the **MIT License** (see [`LICENSE`](./LICENSE)). All vendored frontends are permissively licensed under MIT/BSD-like terms (or public domain), with original upstream copyright notices preserved:
+This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). All vendored frontends are permissively licensed under MIT/BSD-like terms (or public domain), with original upstream copyright notices preserved:
 
 - `pirc` compiler, `pirboot`, `pirld`, runtime, frontends, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
-- `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the **MIT License** (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
-- `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under **The Unlicense** (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
+- `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the MIT License (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
+- `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under The Unlicense (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
 - `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).
 - `frontends/oberon-pir/`: Refactored from the Project Oberon 2013 compiler (`or.zip`; Copyright (C)2013 Niklaus Wirth, Juerg Gutknecht, Paul Reed; see [`frontends/oberon-pir/LICENSE.ProjectOberon`](./frontends/oberon-pir/LICENSE.ProjectOberon)).
