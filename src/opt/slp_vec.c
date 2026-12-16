@@ -335,8 +335,8 @@ static int32_t slp_build_node(SlpCtx *ctx, const PirOperand *ops, uint32_t vf,
 
     /* Check if all lanes are distinct values defined in this block. */
     bool all_local_insts = (depth < SLP_MAX_DEPTH);
-    PirInstId lane_iids[SLP_MAX_VF];
-    uint32_t  lane_pos[SLP_MAX_VF];
+    PirInstId lane_iids[SLP_MAX_VF] = { 0 };
+    uint32_t  lane_pos[SLP_MAX_VF] = { 0 };
     for (uint32_t k = 0u; k < vf && all_local_insts; ++k) {
         if (ops[k].kind != PIR_OPER_VAL || ops[k].u.val >= ctx->nvals) {
             all_local_insts = false;
