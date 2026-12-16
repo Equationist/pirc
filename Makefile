@@ -501,6 +501,7 @@ RELEASE_DIR     ?= $(BUILD_DIR)/release
 RELEASE_CLANG   ?= clang
 MUSL_VERSION    := 1.2.5
 MUSL_URL        := https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz
+MUSL_MIRROR_URL := https://deb.debian.org/debian/pool/main/m/musl/musl_$(MUSL_VERSION).orig.tar.gz
 MUSL_SHA256     := a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 MUSL_TARBALL    := $(RELEASE_DIR)/cache/musl-$(MUSL_VERSION).tar.gz
 MUSL_X64_DIR    := $(RELEASE_DIR)/musl-x86_64
@@ -522,7 +523,8 @@ $(MUSL_X64_STAMP):
 	mkdir -p "$(RELEASE_DIR)/cache" "$(MUSL_X64_DIR)"; \
 	if [ ! -f "$(MUSL_TARBALL)" ]; then \
 		echo "[release] Downloading musl $(MUSL_VERSION)..."; \
-		curl -fsSL "$(MUSL_URL)" -o "$(MUSL_TARBALL).tmp"; \
+		curl -fsSL --connect-timeout 15 --retry 2 "$(MUSL_URL)" -o "$(MUSL_TARBALL).tmp" || \
+			curl -fsSL --connect-timeout 15 --retry 2 "$(MUSL_MIRROR_URL)" -o "$(MUSL_TARBALL).tmp"; \
 		mv "$(MUSL_TARBALL).tmp" "$(MUSL_TARBALL)"; \
 	fi; \
 	if command -v sha256sum >/dev/null 2>&1; then \
