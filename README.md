@@ -53,7 +53,7 @@ Relative C benchmark performance across compilers (normalized to Clang = 100%):
 |---:|---|---:|
 | 1 | Clang | 100% |
 | 2 | GCC | 97% |
-| **3** | **cc-pir** | **80%** |
+| **3** | **cc-pir / pirc** | **80%** |
 | 4 | cparser / libFirm | 54% |
 | 5 | c2mir | 43% |
 | 6 | cproc / QBE | 42% |
