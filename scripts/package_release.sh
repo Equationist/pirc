@@ -1,0 +1,361 @@
+#!/bin/sh
+# Copyright (c) 2026 Ummon Karpe
+# SPDX-License-Identifier: MIT
+#
+# Build and package a standalone PIRC release tarball containing:
+#   bin/   : pirc, pirld, pirboot, cc-pir, ada-pir, m2-pir, oberon-pir
+#   lib/   : cc-pir headers, ada-pir DIANA/runtime/RTL, m2-pir & oberon-pir stdlibs
+#   runtime/, docs/, LICENSE, README.md
+#
+# Usage:
+#   scripts/package_release.sh <macos-arm64|linux-x64> <version> <release_dir>
+set -eu
+
+MODE="${1:?usage: package_release.sh <macos-arm64|linux-x64> <version> <release_dir>}"
+VERSION="${2:?missing version}"
+mkdir -p "${3:?missing release_dir}"
+RELEASE_DIR="$(cd "$3" && pwd)"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PIRC_HOST="$ROOT/build/pirc"
+PIRLD_HOST="$ROOT/build/pirld"
+PIRBOOT_HOST="$ROOT/build/pirboot"
+CLANG="${RELEASE_CLANG:-clang}"
+OPT="${OPT:--O2}"
+
+make_elf_archive() {
+    _out="$1"
+    shift
+    rm -f "$_out"
+    if command -v llvm-ar >/dev/null 2>&1; then
+        llvm-ar rcs "$_out" "$@"
+    elif [ "$(uname -s)" != "Darwin" ]; then
+        ar rcs "$_out" "$@"
+    else
+        ar rcS "$_out" "$@"
+    fi
+}
+
+stage_common_docs() {
+    _stage="$1"
+    mkdir -p "$_stage/bin" "$_stage/runtime" "$_stage/docs"
+    cp "$ROOT"/runtime/*.c "$ROOT"/runtime/*.h "$ROOT"/runtime/*.S \
+       "$ROOT"/runtime/*.inc "$ROOT"/runtime/*.pir "$ROOT"/runtime/*.ld "$_stage/runtime/"
+    cp "$ROOT"/docs/*.md "$_stage/docs/"
+    cp "$ROOT/LICENSE" "$ROOT/README.md" "$_stage/"
+}
+
+package_tarball_named() {
+    _pkg="$1"
+    _stage="$2"
+    _archive="$RELEASE_DIR/${_pkg}.tar.gz"
+    rm -f "$_archive"
+    COPYFILE_DISABLE=1 tar -czf "$_archive" -C "$RELEASE_DIR" "$_pkg"
+    rm -rf "$_stage"
+    echo "[release] Packaged $_archive"
+}
+
+package_core_tarball() {
+    _triple="$1"
+    _pirc="$2"
+    _pirld="$3"
+    _pirboot="$4"
+    _pkg="pirc-${VERSION}-${_triple}"
+    _stage="$RELEASE_DIR/$_pkg"
+    rm -rf "$_stage"
+    stage_common_docs "$_stage"
+    cp "$_pirc" "$_pirld" "$_pirboot" "$_stage/bin/"
+    chmod 755 "$_stage/bin/"*
+    package_tarball_named "$_pkg" "$_stage"
+}
+
+if [ "$MODE" = "macos-arm64" ]; then
+    TRIPLE="aarch64-apple-darwin"
+    SAFE_TRIPLE="aarch64_apple_darwin"
+    PKG="pirc-${VERSION}-full-${TRIPLE}"
+    STAGE="$RELEASE_DIR/$PKG"
+    rm -rf "$STAGE"
+    stage_common_docs "$STAGE"
+    mkdir -p "$STAGE/lib/cc-pir"
+    cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
+
+    HOST_OS="$(uname -s)"
+    HOST_ARCH="$(uname -m)"
+    if [ "$HOST_OS" != "Darwin" ] || [ "$HOST_ARCH" != "arm64" ]; then
+        echo "ERROR: release-macos-arm64 with bundled adapted frontends must run on Apple Silicon macOS (got $HOST_OS/$HOST_ARCH)" >&2
+        exit 1
+    fi
+
+    echo "[release] Building native macOS ARM64 core + adapted frontends..."
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir
+
+    # 1. Core backend-only tarball
+    package_core_tarball "$TRIPLE" "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST"
+
+    # Core + frontend binaries
+    cp "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST" \
+       "$ROOT/frontends/cc-pir/cc-pir" \
+       "$ROOT/frontends/ada-pir/ada-pir" \
+       "$ROOT/frontends/m2-pir/bin/m2-pir" \
+       "$ROOT/frontends/oberon-pir/bin/oberon-pir" \
+       "$STAGE/bin/"
+    chmod 755 "$STAGE/bin/"*
+
+    # ada-pir bundled toolchain + RTL image + prebuilt macOS ARM64 runtime objects
+    ADA_LIB="$STAGE/lib/ada-pir"
+    mkdir -p "$ADA_LIB/bin" "$ADA_LIB/runtime" "$ADA_LIB/rt/$SAFE_TRIPLE"
+    for p in errphase fixpre libphase loadgrmr parphase prettydi semphase writelib; do
+        cp "$ROOT/frontends/diana/bin/$p" "$ADA_LIB/bin/$p"
+    done
+    cp "$ROOT/frontends/ada-pir/bin/diana2pir" "$ROOT/frontends/ada-pir/bin/ada83_bind" "$ADA_LIB/bin/"
+    chmod 755 "$ADA_LIB/bin/"*
+    cp -R "$ROOT/frontends/ada-pir/build/rtl_lib" "$ADA_LIB/rtl_lib"
+    cp "$ROOT"/frontends/ada-pir/runtime/* "$ADA_LIB/runtime/"
+    # Build clean per-unit runtime objects matching ada-pir's unified rt/<triple> layout
+    ADA_RT="$ADA_LIB/rt/$SAFE_TRIPLE"
+    ADA_RT_WORK="$RELEASE_DIR/work-ada-rt-macos"
+    rm -rf "$ADA_RT_WORK"
+    mkdir -p "$ADA_RT_WORK"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_sys.ads"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_core.ads"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_core.adb" -o "$ADA_RT/ada_rt_core.o"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_flt.ads"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_flt.adb" -o "$ADA_RT/ada_rt_flt.o"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_io.ads"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_io.adb" -o "$ADA_RT/ada_rt_io.o"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_task.ads"
+    "$ROOT/frontends/ada-pir/ada-pir" --no-checks -O2 --pirc="$PIRC_HOST" --target="$TRIPLE" -L "$ADA_RT_WORK/lib" -c "$ROOT/frontends/ada-pir/runtime/ada_rt_task.adb" -o "$ADA_RT/ada_rt_task.o"
+    "$PIRC_HOST" --target="$TRIPLE" -O2 -c "$ROOT/frontends/ada-pir/runtime/ada_rt_pir.pir" -o "$ADA_RT/ada_rt_pir.o"
+    cp "$ROOT/frontends/ada-pir/build/pir_rt_arm64.o" "$ADA_RT/pir_rt.o"
+    cp "$ROOT/frontends/ada-pir/build/pir_os_arm64.o" "$ADA_RT/pir_os.o"
+    touch "$ADA_RT/.ready"
+    rm -rf "$ADA_RT_WORK"
+
+    # m2-pir stdlib (.SBM + libm2stdlib.a + runtime source)
+    mkdir -p "$STAGE/lib/m2-pir/sbm" "$STAGE/lib/m2-pir/runtime"
+    cp "$ROOT/frontends/m2-pir/build/stdlib/$TRIPLE/sbm/"*.SBM "$STAGE/lib/m2-pir/sbm/"
+    cp "$ROOT/frontends/m2-pir/build/stdlib/$TRIPLE/libm2stdlib.a" "$STAGE/lib/m2-pir/"
+    cp "$ROOT/frontends/m2-pir/runtime/m2_pir_rt.c" "$STAGE/lib/m2-pir/runtime/"
+
+    # oberon-pir stdlib (.smb + liboberonstdlib.a + runtime source)
+    mkdir -p "$STAGE/lib/oberon-pir/smb" "$STAGE/lib/oberon-pir/runtime"
+    cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/smb/"*.smb "$STAGE/lib/oberon-pir/smb/"
+    cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/liboberonstdlib.a" "$STAGE/lib/oberon-pir/"
+    cp "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
+
+    package_tarball_named "$PKG" "$STAGE"
+    exit 0
+fi
+
+if [ "$MODE" = "linux-x64" ]; then
+    PKG_TRIPLE="x86_64-unknown-linux-musl"
+    PIR_TRIPLE="x86_64-unknown-linux-gnu"
+    SAFE_PIR_TRIPLE="x86_64_unknown_linux_gnu"
+    PKG="pirc-${VERSION}-full-${PKG_TRIPLE}"
+    STAGE="$RELEASE_DIR/$PKG"
+    MUSL_SYS="$RELEASE_DIR/musl-x86_64/sysroot"
+    MUSL_INC="$MUSL_SYS/include"
+    MUSL_LIB="$MUSL_SYS/lib"
+    LX64_BIN="$RELEASE_DIR/bin-linux-x64"
+    WORK="$RELEASE_DIR/work-frontends-linux-x64"
+
+    rm -rf "$STAGE" "$WORK"
+    mkdir -p "$WORK"
+
+    # 1. Core backend-only tarball
+    package_core_tarball "$PKG_TRIPLE" "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot"
+
+    stage_common_docs "$STAGE"
+    mkdir -p "$STAGE/lib/cc-pir"
+    cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
+
+    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir) exist
+    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir are built for cross-emission..."
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir
+
+    # Copy static core + cc-pir binaries built by Makefile
+    cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" "$LX64_BIN/cc-pir" \
+       "$ROOT/frontends/ada-pir/ada-pir" \
+       "$STAGE/bin/"
+
+    # Helper wrapper that links x86_64 ELF objects statically against pinned musl via pirld
+    LINK_WRAP="$WORK/link_musl_x64.sh"
+    cat > "$LINK_WRAP" <<EOF
+#!/bin/sh
+set -eu
+out=""
+objs=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) shift; out="\$1" ;;
+        -lm|-lpthread|-lc|-arch)
+            if [ "\$1" = "-arch" ]; then shift; fi
+            ;;
+        -*) ;;
+        *) objs="\$objs \$1" ;;
+    esac
+    shift
+done
+# shellcheck disable=SC2086
+exec "$PIRLD_HOST" --format=elf -e _start \\
+    "$MUSL_LIB/crt1.o" "$MUSL_LIB/crti.o" \\
+    \$objs \\
+    "$MUSL_LIB/libc.a" "$MUSL_LIB/crtn.o" \\
+    -o "\$out"
+EOF
+    chmod 755 "$LINK_WRAP"
+
+    # ---- 1. Cross-build static Linux x86_64 m2-pir + stdlib ----
+    echo "[release] Cross-building static Linux x86_64 m2-pir + stdlib..."
+    M2_W="$WORK/m2"
+    mkdir -p "$M2_W/sbm" "$M2_W/pir" "$M2_W/obj" "$M2_W/std_sbm" "$M2_W/std_pir" "$M2_W/std_obj"
+    M2_HOST="$ROOT/frontends/m2-pir/bin/m2-pir"
+    M2_DIR="$ROOT/frontends/m2-pir"
+    M2_STD_DEFS="stdlib/M2RT.DEF stdlib/System.DEF stdlib/Storage.DEF stdlib/Terminal.DEF stdlib/InOut.DEF stdlib/RealInOut.DEF stdlib/FileSystem.DEF stdlib/FileUtil.DEF stdlib/Args.DEF"
+    M2_STD_MODS="stdlib/System.MOD stdlib/Storage.MOD stdlib/Terminal.MOD stdlib/InOut.MOD stdlib/RealInOut.MOD stdlib/FileSystem.MOD stdlib/FileUtil.MOD stdlib/Args.MOD"
+    M2_COMP_DEFS="src/M2DA.DEF src/M2SA.DEF src/M2TA.DEF src/M2LA.DEF src/M2RA.DEF src/M2HA.DEF src/M2EA.DEF src/M2CA.DEF"
+    M2_COMP_MODS="src/M2DA.MOD src/M2SA.MOD src/M2TA.MOD src/M2LA.MOD src/M2RA.MOD src/M2HA.MOD src/M2EA.MOD src/M2CA.MOD src/M2Pir.MOD"
+
+    ( cd "$M2_DIR" && \
+      for f in $M2_STD_DEFS $M2_COMP_DEFS; do
+          "$M2_HOST" --target="$PIR_TRIPLE" -I "$M2_W/sbm" --out-dir "$M2_W/sbm" "$f"
+      done && \
+      for f in $M2_STD_MODS $M2_COMP_MODS; do
+          base="$(basename "$f" .MOD)"
+          "$M2_HOST" --target="$PIR_TRIPLE" -I "$M2_W/sbm" -o "$M2_W/pir/$base.pir" "$f"
+          "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$M2_W/pir/$base.pir" -o "$M2_W/obj/$base.o"
+      done )
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$M2_DIR/runtime/m2_pir_rt.c" -o "$M2_W/m2_pir_rt_static.o"
+    "$LINK_WRAP" "$M2_W"/obj/*.o "$M2_W/m2_pir_rt_static.o" -o "$STAGE/bin/m2-pir"
+
+    # PIC m2_pir_rt.o for user programs linked with host cc (glibc or musl)
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$M2_DIR/runtime/m2_pir_rt.c" -o "$M2_W/m2_pir_rt_pic.o"
+    ( cd "$M2_DIR" && \
+      for f in $M2_STD_DEFS; do
+          "$M2_HOST" --target="$PIR_TRIPLE" -I "$M2_W/std_sbm" --out-dir "$M2_W/std_sbm" "$f"
+      done && \
+      for f in $M2_STD_MODS; do
+          base="$(basename "$f" .MOD)"
+          "$M2_HOST" --target="$PIR_TRIPLE" -I "$M2_W/std_sbm" -o "$M2_W/std_pir/$base.pir" "$f"
+          "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$M2_W/std_pir/$base.pir" -o "$M2_W/std_obj/$base.o"
+      done )
+    mkdir -p "$STAGE/lib/m2-pir/sbm" "$STAGE/lib/m2-pir/runtime"
+    cp "$M2_W/std_sbm/"*.SBM "$STAGE/lib/m2-pir/sbm/"
+    make_elf_archive "$STAGE/lib/m2-pir/libm2stdlib.a" "$M2_W"/std_obj/*.o "$M2_W/m2_pir_rt_pic.o"
+    cp "$M2_DIR/runtime/m2_pir_rt.c" "$STAGE/lib/m2-pir/runtime/"
+
+    # ---- 2. Cross-build static Linux x86_64 oberon-pir + stdlib ----
+    echo "[release] Cross-building static Linux x86_64 oberon-pir + stdlib..."
+    OR_W="$WORK/oberon"
+    mkdir -p "$OR_W/smb" "$OR_W/pir" "$OR_W/obj" "$OR_W/std_smb" "$OR_W/std_pir" "$OR_W/std_obj"
+    OR_HOST="$ROOT/frontends/oberon-pir/bin/oberon-pir"
+    OR_DIR="$ROOT/frontends/oberon-pir"
+    OR_STD_CODE="stdlib/Args.Mod stdlib/Files.Mod stdlib/Texts.Mod stdlib/Oberon.Mod stdlib/Out.Mod stdlib/In.Mod stdlib/Strings.Mod stdlib/Math.Mod"
+    OR_COMP_LIB="src/ORS.Mod src/ORB.Mod src/ORL.Mod src/ORG.Mod src/ORP.Mod"
+
+    ( cd "$OR_DIR" && \
+      "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/smb" --out-dir "$OR_W/smb" --sym-only stdlib/ORRT.Mod && \
+      for f in $OR_STD_CODE $OR_COMP_LIB; do
+          base="$(basename "$f" .Mod)"
+          "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/smb" --out-dir "$OR_W/smb" -o "$OR_W/pir/$base.pir" "$f"
+          "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$OR_W/pir/$base.pir" -o "$OR_W/obj/$base.o"
+      done && \
+      "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/smb" --out-dir "$OR_W/smb" --main -o "$OR_W/pir/ORPir.pir" src/ORPir.Mod && \
+      "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$OR_W/pir/ORPir.pir" -o "$OR_W/obj/ORPir.o" )
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$OR_DIR/runtime/or_pir_rt.c" -o "$OR_W/or_pir_rt_static.o"
+    "$LINK_WRAP" "$OR_W"/obj/*.o "$OR_W/or_pir_rt_static.o" -o "$STAGE/bin/oberon-pir"
+
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$OR_DIR/runtime/or_pir_rt.c" -o "$OR_W/or_pir_rt_pic.o"
+    ( cd "$OR_DIR" && \
+      "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/std_smb" --out-dir "$OR_W/std_smb" --sym-only stdlib/ORRT.Mod && \
+      for f in $OR_STD_CODE; do
+          base="$(basename "$f" .Mod)"
+          "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/std_smb" --out-dir "$OR_W/std_smb" -o "$OR_W/std_pir/$base.pir" "$f"
+          "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$OR_W/std_pir/$base.pir" -o "$OR_W/std_obj/$base.o"
+      done )
+    mkdir -p "$STAGE/lib/oberon-pir/smb" "$STAGE/lib/oberon-pir/runtime"
+    cp "$OR_W/std_smb/"*.smb "$STAGE/lib/oberon-pir/smb/"
+    make_elf_archive "$STAGE/lib/oberon-pir/liboberonstdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
+    cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
+
+    # ---- 3. Cross-build static Linux x86_64 ada-pir (10 Ada/DIANA tools + runtime) ----
+    echo "[release] Cross-building static Linux x86_64 ada-pir + DIANA tools..."
+    ADA_W="$WORK/ada"
+    ADA_RT_MUSL="$ADA_W/rt_musl"
+    ADA_OUT="$ADA_W/stage_x64"
+    mkdir -p "$ADA_RT_MUSL"
+    ADA_HOST="$ROOT/frontends/ada-pir/ada-pir"
+    ADA_SRC_RT="$ROOT/frontends/ada-pir/runtime"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_sys.ads"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_core.ads"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_core.adb" -o "$ADA_RT_MUSL/ada_rt_core.o"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_flt.ads"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_flt.adb" -o "$ADA_RT_MUSL/ada_rt_flt.o"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_io.ads"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_io.adb" -o "$ADA_RT_MUSL/ada_rt_io.o"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_task.ads"
+    "$ADA_HOST" --no-checks -O2 --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -L "$ADA_RT_MUSL/lib" -c "$ADA_SRC_RT/ada_rt_task.adb" -o "$ADA_RT_MUSL/ada_rt_task.o"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$ADA_SRC_RT/ada_rt_pir.pir" -o "$ADA_RT_MUSL/ada_rt_pir.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$ADA_RT_MUSL/pir_rt.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -c "$ROOT/runtime/pir_os_posix.c" -o "$ADA_RT_MUSL/pir_os.o"
+    cat > "$ADA_RT_MUSL/ti3_shim.c" <<'EOF'
+#include <stdint.h>
+typedef struct { uint64_t lo, hi; } U128;
+void __pir_divti3(U128 *, uint64_t, uint64_t, uint64_t, uint64_t);
+void __pir_udivti3(U128 *, uint64_t, uint64_t, uint64_t, uint64_t);
+void __pir_modti3(U128 *, uint64_t, uint64_t, uint64_t, uint64_t);
+void __pir_umodti3(U128 *, uint64_t, uint64_t, uint64_t, uint64_t);
+U128 __divti3(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)  { U128 r; __pir_divti3(&r, a0, a1, b0, b1);  return r; }
+U128 __udivti3(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { U128 r; __pir_udivti3(&r, a0, a1, b0, b1); return r; }
+U128 __modti3(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)  { U128 r; __pir_modti3(&r, a0, a1, b0, b1);  return r; }
+U128 __umodti3(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { U128 r; __pir_umodti3(&r, a0, a1, b0, b1); return r; }
+EOF
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
+        -c "$ADA_RT_MUSL/ti3_shim.c" -o "$ADA_RT_MUSL/ti3_shim.o"
+    ADA_LINK_WRAP="$WORK/link_ada_musl_x64.sh"
+    cat > "$ADA_LINK_WRAP" <<EOF
+#!/bin/sh
+set -eu
+exec "$LINK_WRAP" "\$@" "$ADA_RT_MUSL/ti3_shim.o"
+EOF
+    chmod 755 "$ADA_LINK_WRAP"
+
+    env TARGET="$PIR_TRIPLE" CC="$ADA_LINK_WRAP" ADA_RT_DIR="$ADA_RT_MUSL" PIRC="$PIRC_HOST" \
+        sh "$ROOT/frontends/ada-pir/build_selfhost.sh" "$ADA_OUT"
+
+    ADA_LIB="$STAGE/lib/ada-pir"
+    mkdir -p "$ADA_LIB/bin" "$ADA_LIB/runtime" "$ADA_LIB/rt/$SAFE_PIR_TRIPLE"
+    cp "$ADA_OUT/bin/"* "$ADA_LIB/bin/"
+    chmod 755 "$ADA_LIB/bin/"* "$STAGE/bin/"*
+    cp -R "$ROOT/frontends/ada-pir/build/rtl_lib" "$ADA_LIB/rtl_lib"
+    cp "$ADA_SRC_RT"/* "$ADA_LIB/runtime/"
+    # Ship only the 5 libc-independent Ada/PIR runtime objects; ada-pir compiles
+    # pir_rt.c + pir_os_posix.c on demand with host cc to match host glibc or musl ABI.
+    cp "$ADA_RT_MUSL/ada_rt_core.o" \
+       "$ADA_RT_MUSL/ada_rt_pir.o" \
+       "$ADA_RT_MUSL/ada_rt_flt.o" \
+       "$ADA_RT_MUSL/ada_rt_io.o" \
+       "$ADA_RT_MUSL/ada_rt_task.o" \
+       "$ADA_LIB/rt/$SAFE_PIR_TRIPLE/"
+    touch "$ADA_LIB/rt/$SAFE_PIR_TRIPLE/.ready"
+
+    rm -rf "$WORK"
+    package_tarball_named "$PKG" "$STAGE"
+    exit 0
+fi
+
+echo "ERROR: unknown release mode '$MODE' (expected macos-arm64 or linux-x64)" >&2
+exit 1

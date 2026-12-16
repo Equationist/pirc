@@ -513,10 +513,19 @@ LX64_BASE_FLAGS := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_
                    -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc
 LX64_C99_FLAGS  := -std=c99 $(LX64_BASE_FLAGS)
 LX64_C11_FLAGS  := -std=c11 $(LX64_BASE_FLAGS)
+LX64_CC_FLAGS   := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
+                   -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -DBOOTSTRAP_NO_LDOUBLE -Wno-switch $(OPT) -Ifrontends/cc-pir
 LX64_CORE_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CORE_SRCS))
 LX64_PIRC_OBJS  := $(LX64_OBJ_DIR)/src/main.o $(LX64_CORE_OBJS)
 LX64_LD_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
 LX64_BOOT_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(BOOT_SRCS))
+CC_PIR_LX64_SRCS := \
+	frontends/cc-pir/alloc.c frontends/cc-pir/bitint.c frontends/cc-pir/codegen_pir.c \
+	frontends/cc-pir/hashmap.c frontends/cc-pir/main.c frontends/cc-pir/parse.c \
+	frontends/cc-pir/platform/linux-pir.c frontends/cc-pir/preprocess.c \
+	frontends/cc-pir/strings.c frontends/cc-pir/tokenize.c frontends/cc-pir/type.c \
+	frontends/cc-pir/unicode.c
+LX64_CC_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CC_PIR_LX64_SRCS))
 
 $(MUSL_X64_STAMP):
 	@set -e; \
@@ -563,6 +572,10 @@ $(MUSL_X64_STAMP):
 
 release-musl-x64: $(MUSL_X64_STAMP)
 
+$(LX64_OBJ_DIR)/frontends/cc-pir/%.o: frontends/cc-pir/%.c | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	$(RELEASE_CLANG) $(LX64_CC_FLAGS) -c $< -o $@
+
 $(LX64_OBJ_DIR)/src/boot/%.o: src/boot/%.c | $(MUSL_X64_STAMP)
 	@mkdir -p $(dir $@)
 	$(RELEASE_CLANG) $(LX64_C11_FLAGS) -c $< -o $@
@@ -595,76 +608,22 @@ $(LX64_BIN_DIR)/pirboot: $(LX64_BOOT_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
 		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
 		-o $@
 
-define PACKAGE_RELEASE_TARBALL
-	@set -e; \
-	pkg="pirc-$(RELEASE_VERSION)-$(1)"; \
-	stage="$(RELEASE_DIR)/$$pkg"; \
-	archive="$(RELEASE_DIR)/$$pkg.tar.gz"; \
-	rm -rf "$$stage" "$$archive"; \
-	mkdir -p "$$stage/bin" "$$stage/runtime" "$$stage/docs"; \
-	cp "$(2)" "$(3)" "$(4)" "$$stage/bin/"; \
-	chmod 755 "$$stage/bin/pirc" "$$stage/bin/pirld" "$$stage/bin/pirboot"; \
-	cp runtime/*.c runtime/*.h runtime/*.S runtime/*.inc runtime/*.pir runtime/*.ld "$$stage/runtime/"; \
-	cp docs/*.md "$$stage/docs/"; \
-	cp LICENSE README.md "$$stage/"; \
-	COPYFILE_DISABLE=1 tar -czf "$$archive" -C "$(RELEASE_DIR)" "$$pkg"; \
-	rm -rf "$$stage"; \
-	echo "[release] Packaged $$archive"
-endef
+$(LX64_BIN_DIR)/cc-pir: $(LX64_CC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_CC_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
 
-release-linux-x64: $(LX64_BIN_DIR)/pirc $(LX64_BIN_DIR)/pirld $(LX64_BIN_DIR)/pirboot
-	$(call PACKAGE_RELEASE_TARBALL,x86_64-unknown-linux-musl,$(LX64_BIN_DIR)/pirc,$(LX64_BIN_DIR)/pirld,$(LX64_BIN_DIR)/pirboot)
+release-linux-x64: $(LX64_BIN_DIR)/pirc $(LX64_BIN_DIR)/pirld $(LX64_BIN_DIR)/pirboot $(LX64_BIN_DIR)/cc-pir
+	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(OPT)" MAKE="$(MAKE)" \
+		sh scripts/package_release.sh linux-x64 "$(RELEASE_VERSION)" "$(RELEASE_DIR)"
 	@$(MAKE) --no-print-directory release-checksums
 
-release-macos-arm64: $(LD_BIN)
-	@set -e; \
-	host_os="$$(uname -s)"; \
-	host_arch="$$(uname -m)"; \
-	if [ "$$host_os" = "Darwin" ] && [ "$$host_arch" = "arm64" ]; then \
-		$(MAKE) --no-print-directory $(BIN) $(LD_BIN) $(BOOT_BIN); \
-		pirc_bin="$(BIN)"; ld_bin="$(LD_BIN)"; boot_bin="$(BOOT_BIN)"; \
-	elif [ "$$host_os" = "Darwin" ]; then \
-		mbin="$(RELEASE_DIR)/bin-macos-arm64"; \
-		mkdir -p "$$mbin"; \
-		$(RELEASE_CLANG) -arch arm64 $(STD) $(WARN) $(OPT) -Isrc -o "$$mbin/pirc" src/main.c $(CORE_SRCS) $(LDFLAGS); \
-		$(RELEASE_CLANG) -arch arm64 $(STD) $(WARN) $(OPT) -Isrc -o "$$mbin/pirld" src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS); \
-		$(RELEASE_CLANG) -arch arm64 -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc -o "$$mbin/pirboot" $(BOOT_SRCS) $(LDFLAGS); \
-		pirc_bin="$$mbin/pirc"; ld_bin="$$mbin/pirld"; boot_bin="$$mbin/pirboot"; \
-	elif [ -n "$(MACOS_SDK)" ]; then \
-		mobj="$(RELEASE_DIR)/obj-macos-arm64"; mbin="$(RELEASE_DIR)/bin-macos-arm64"; \
-		rm -rf "$$mobj" "$$mbin"; mkdir -p "$$mobj" "$$mbin"; \
-		for f in src/main.c $(CORE_SRCS) src/ld/ld_main.c; do \
-			out="$$mobj/$$f.o"; mkdir -p "$$(dirname "$$out")"; \
-			$(RELEASE_CLANG) --target=aarch64-apple-darwin --sysroot="$(MACOS_SDK)" $(STD) $(WARN) $(OPT) -Isrc -c "$$f" -o "$$out"; \
-		done; \
-		for f in $(BOOT_SRCS); do \
-			out="$$mobj/$$f.o"; mkdir -p "$$(dirname "$$out")"; \
-			$(RELEASE_CLANG) --target=aarch64-apple-darwin --sysroot="$(MACOS_SDK)" -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc -c "$$f" -o "$$out"; \
-		done; \
-		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
-			$$(for f in src/main.c $(CORE_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirc"; \
-		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
-			$$(for f in src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirld"; \
-		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
-			$$(for f in $(BOOT_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirboot"; \
-		pirc_bin="$$mbin/pirc"; ld_bin="$$mbin/pirld"; boot_bin="$$mbin/pirboot"; \
-	else \
-		echo "ERROR: Building aarch64-apple-darwin on $$host_os requires MACOS_SDK=/path/to/MacOSX.sdk" >&2; \
-		exit 1; \
-	fi; \
-	pkg="pirc-$(RELEASE_VERSION)-aarch64-apple-darwin"; \
-	stage="$(RELEASE_DIR)/$$pkg"; \
-	archive="$(RELEASE_DIR)/$$pkg.tar.gz"; \
-	rm -rf "$$stage" "$$archive"; \
-	mkdir -p "$$stage/bin" "$$stage/runtime" "$$stage/docs"; \
-	cp "$$pirc_bin" "$$ld_bin" "$$boot_bin" "$$stage/bin/"; \
-	chmod 755 "$$stage/bin/pirc" "$$stage/bin/pirld" "$$stage/bin/pirboot"; \
-	cp runtime/*.c runtime/*.h runtime/*.S runtime/*.inc runtime/*.pir runtime/*.ld "$$stage/runtime/"; \
-	cp docs/*.md "$$stage/docs/"; \
-	cp LICENSE README.md "$$stage/"; \
-	COPYFILE_DISABLE=1 tar -czf "$$archive" -C "$(RELEASE_DIR)" "$$pkg"; \
-	rm -rf "$$stage"; \
-	echo "[release] Packaged $$archive"
+release-macos-arm64:
+	@RELEASE_CLANG="$(RELEASE_CLANG)" OPT="$(OPT)" MAKE="$(MAKE)" \
+		sh scripts/package_release.sh macos-arm64 "$(RELEASE_VERSION)" "$(RELEASE_DIR)"
 	@$(MAKE) --no-print-directory release-checksums
 
 release-checksums:
@@ -680,10 +639,10 @@ release-checksums:
 
 release: release-linux-x64
 	@set -e; \
-	if [ "$$(uname -s)" = "Darwin" ] || [ -n "$(MACOS_SDK)" ]; then \
+	if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
 		$(MAKE) --no-print-directory release-macos-arm64; \
 	else \
-		echo "[release] Skipping aarch64-apple-darwin on $$(uname -s) (pass MACOS_SDK=/path/to/MacOSX.sdk to cross-build macOS)"; \
+		echo "[release] Skipping aarch64-apple-darwin on $$(uname -s)/$$(uname -m) (build macOS release on Apple Silicon macOS)"; \
 	fi
 
 clean:

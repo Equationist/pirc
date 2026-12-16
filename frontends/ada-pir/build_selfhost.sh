@@ -87,6 +87,9 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 run_ada() {
+    if [ -n "${TARGET:-}" ]; then
+        set -- "--target=$TARGET" "$@"
+    fi
     if [ -n "$_rt_dir" ]; then
         env DIANA_BIN="$_d_bin" DIANA2PIR="$_d2p" ADA83_BIND="$_abind" \
             RTL_IMG="$_rtl_img" ADA_RT_DIR="$_rt_dir" PIRC="$PIRC" \

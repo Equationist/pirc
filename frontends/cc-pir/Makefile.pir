@@ -8,8 +8,8 @@ CC       ?= cc
 CFLAGS   ?= -O2 -g
 PIRFLAGS := -DBOOTSTRAP_NO_LDOUBLE -Wno-switch
 
-UNAME_S  := $(shell uname -s)
-ifeq ($(UNAME_S),Darwin)
+TARGET_OS ?= $(shell uname -s)
+ifeq ($(TARGET_OS),Darwin)
 PLAT_SRC := platform/macos-arm64-pir.c
 else
 PLAT_SRC := platform/linux-pir.c

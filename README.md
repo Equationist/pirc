@@ -31,7 +31,7 @@ Inclusion criteria: notable programming languages with C or self-hosting permiss
 
 ### Adapted Frontends
 
-All vendored frontends in this repository are permissively licensed under MIT/BSD-like terms (see [Licensing](#licensing)):
+All vendored frontends in this repository are permissively licensed under MIT/BSD-like terms (see [Licensing](#licensing)) and are bundled prebuilt in the `-full` release archives alongside the core backend (which is also available standalone):
 
 - **C** ([`frontends/cc-pir/`](./frontends/cc-pir/)) — Adapted from [`slimcc`](https://github.com/fuhsnn/slimcc), with 3-stage self-hosting bootstrap support.
 - **Ada 83** ([`frontends/ada-pir/`](./frontends/ada-pir/)) — Built on the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend (`frontends/diana/`), bootstrapped via `pirboot`.
@@ -40,7 +40,7 @@ All vendored frontends in this repository are permissively licensed under MIT/BS
 
 ### Bridges to Standard Upstream Frontends
 
-Each bridge links directly against unmodified upstream compiler sources (zero upstream edits):
+Each bridge links directly against unmodified upstream compiler sources (zero upstream edits) and must be built from source (not included in prebuilt release archives):
 
 - **Zig** ([`frontends/zig-pir/`](./frontends/zig-pir/)) — [`ziglang/zig`](https://github.com/ziglang/zig) (AIR → PIR)
 - **D (D2)** ([`frontends/dmd-pir/`](./frontends/dmd-pir/)) — [`dlang/dmd`](https://github.com/dlang/dmd) (with zero-binary `pirboot` bootstrap)

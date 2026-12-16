@@ -30,31 +30,64 @@ jobs:
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and package macOS ARM64 release
+      - name: Build and package macOS ARM64 releases (core + full)
         run: |
           make -j"$(sysctl -n hw.ncpu)" release-macos-arm64 RELEASE_VERSION="${{ steps.ver.outputs.version }}"
 
-      - name: Smoke-test packaged binaries
+      - name: Smoke-test core and full macOS ARM64 tarballs
         run: |
+          set -eu
           VER="${{ steps.ver.outputs.version }}"
-          mkdir -p /tmp/smoke
-          tar -xzf "build/release/pirc-${VER}-aarch64-apple-darwin.tar.gz" -C /tmp/smoke
-          PKG="/tmp/smoke/pirc-${VER}-aarch64-apple-darwin"
-          "$PKG/bin/pirc" --version
-          "$PKG/bin/pirld" --version
-          "$PKG/bin/pirboot" --help >/dev/null
+          rm -rf /tmp/smoke_core /tmp/smoke_full
+          mkdir -p /tmp/smoke_core /tmp/smoke_full
+
+          # 1. Core tarball
+          tar -xzf "build/release/pirc-${VER}-aarch64-apple-darwin.tar.gz" -C /tmp/smoke_core
+          CORE="/tmp/smoke_core/pirc-${VER}-aarch64-apple-darwin"
+          "$CORE/bin/pirc" --version
+          "$CORE/bin/pirld" --version
+          "$CORE/bin/pirboot" --help >/dev/null
           set +e
-          "$PKG/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
+          "$CORE/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
           rc=$?
           set -e
           test "$rc" -eq 42
-          "$PKG/bin/pirc" --target=aarch64-apple-darwin -O2 -c tests/interp_exec/01_const_and_arith.pir -o /tmp/smoke/test.o
 
-      - name: Upload macOS ARM64 tarball
+          # 2. Full tarball (read-only install + PATH invocation for all 4 adapted frontends)
+          tar -xzf "build/release/pirc-${VER}-full-aarch64-apple-darwin.tar.gz" -C /tmp/smoke_full
+          FULL="/tmp/smoke_full/pirc-${VER}-full-aarch64-apple-darwin"
+          chmod -R a-w "$FULL"
+          export PATH="$FULL/bin:$PATH"
+          cd /tmp/smoke_full
+
+          printf '#include <stdio.h>\nint main(void){printf("C_OK=%%d\\n",6*7);return 0;}\n' > hello.c
+          cc-pir -O3 hello.c -o hello_c
+          test "$(./hello_c)" = "C_OK=42"
+
+          printf 'with TEXT_IO; use TEXT_IO;\nprocedure HELLO is begin PUT_LINE("ADA_OK=42"); end HELLO;\n' > hello.ada
+          ada-pir -O2 hello.ada -o hello_ada
+          test "$(./hello_ada)" = "ADA_OK=42"
+
+          printf 'MODULE Hello;\nFROM InOut IMPORT WriteString, WriteInt, WriteLn;\nBEGIN WriteString("M2_OK="); WriteInt(42, 0); WriteLn END Hello.\n' > Hello.MOD
+          m2-pir -I "$FULL/lib/m2-pir/sbm" -o Hello.pir Hello.MOD
+          pirc -O2 -c Hello.pir -o Hello.o
+          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm
+          test "$(./hello_m2)" = "M2_OK=42"
+
+          printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
+          oberon-pir -I "$FULL/lib/oberon-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
+          pirc -O2 -c HelloOr.pir -o HelloOr.o
+          cc HelloOr.o "$FULL/lib/oberon-pir/liboberonstdlib.a" -o hello_or -lm
+          test "$(./hello_or)" = "OR_OK=42"
+
+          chmod -R u+w "$FULL"
+
+      - name: Upload macOS ARM64 tarballs
         uses: actions/upload-artifact@v4
         with:
           name: pirc-macos-arm64
-          path: build/release/pirc-*-aarch64-apple-darwin.tar.gz
+          path: |
+            build/release/pirc-*-aarch64-apple-darwin.tar.gz
           if-no-files-found: error
 
   build-linux-x64:
@@ -78,33 +111,72 @@ jobs:
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and package static Linux x86_64 release
+      - name: Build and package static Linux x86_64 releases (core + full)
         run: |
           make -j"$(nproc)" release-linux-x64 RELEASE_VERSION="${{ steps.ver.outputs.version }}"
 
-      - name: Smoke-test packaged static musl binaries
+      - name: Smoke-test core and full static musl Linux x86_64 tarballs
         run: |
+          set -eu
           VER="${{ steps.ver.outputs.version }}"
-          mkdir -p /tmp/smoke
-          tar -xzf "build/release/pirc-${VER}-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke
-          PKG="/tmp/smoke/pirc-${VER}-x86_64-unknown-linux-musl"
-          file "$PKG/bin/pirc" "$PKG/bin/pirld" "$PKG/bin/pirboot"
-          file "$PKG/bin/pirc" | grep -q "statically linked"
-          "$PKG/bin/pirc" --version
-          "$PKG/bin/pirld" --version
-          "$PKG/bin/pirboot" --help >/dev/null
+          rm -rf /tmp/smoke_core /tmp/smoke_full
+          mkdir -p /tmp/smoke_core /tmp/smoke_full
+
+          # 1. Core tarball
+          tar -xzf "build/release/pirc-${VER}-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke_core
+          CORE="/tmp/smoke_core/pirc-${VER}-x86_64-unknown-linux-musl"
+          file "$CORE/bin/pirc" "$CORE/bin/pirld" "$CORE/bin/pirboot"
+          file "$CORE/bin/pirc" | grep -q "statically linked"
+          "$CORE/bin/pirc" --version
+          "$CORE/bin/pirld" --version
+          "$CORE/bin/pirboot" --help >/dev/null
           set +e
-          "$PKG/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
+          "$CORE/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
           rc=$?
           set -e
           test "$rc" -eq 42
-          "$PKG/bin/pirc" --target=x86_64-unknown-linux-gnu -O2 -c tests/interp_exec/01_const_and_arith.pir -o /tmp/smoke/test.o
 
-      - name: Upload Linux x86_64 tarball
+          # 2. Full tarball (verify static binaries + read-only install + PATH invocation)
+          tar -xzf "build/release/pirc-${VER}-full-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke_full
+          FULL="/tmp/smoke_full/pirc-${VER}-full-x86_64-unknown-linux-musl"
+          file "$FULL/bin/cc-pir" "$FULL/bin/m2-pir" "$FULL/bin/oberon-pir" "$FULL/lib/ada-pir/bin/diana2pir"
+          file "$FULL/bin/cc-pir" | grep -q "statically linked"
+          file "$FULL/bin/m2-pir" | grep -q "statically linked"
+          file "$FULL/bin/oberon-pir" | grep -q "statically linked"
+          file "$FULL/lib/ada-pir/bin/diana2pir" | grep -q "statically linked"
+
+          chmod -R a-w "$FULL"
+          export PATH="$FULL/bin:$PATH"
+          cd /tmp/smoke_full
+
+          printf '#include <stdio.h>\nint main(void){printf("C_OK=%%d\\n",6*7);return 0;}\n' > hello.c
+          cc-pir -O3 hello.c -o hello_c
+          test "$(./hello_c)" = "C_OK=42"
+
+          printf 'with TEXT_IO; use TEXT_IO;\nprocedure HELLO is begin PUT_LINE("ADA_OK=42"); end HELLO;\n' > hello.ada
+          ada-pir -O2 hello.ada -o hello_ada
+          test "$(./hello_ada)" = "ADA_OK=42"
+
+          printf 'MODULE Hello;\nFROM InOut IMPORT WriteString, WriteInt, WriteLn;\nBEGIN WriteString("M2_OK="); WriteInt(42, 0); WriteLn END Hello.\n' > Hello.MOD
+          m2-pir -I "$FULL/lib/m2-pir/sbm" -o Hello.pir Hello.MOD
+          pirc -O2 -c Hello.pir -o Hello.o
+          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm
+          test "$(./hello_m2)" = "M2_OK=42"
+
+          printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
+          oberon-pir -I "$FULL/lib/oberon-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
+          pirc -O2 -c HelloOr.pir -o HelloOr.o
+          cc HelloOr.o "$FULL/lib/oberon-pir/liboberonstdlib.a" -o hello_or -lm
+          test "$(./hello_or)" = "OR_OK=42"
+
+          chmod -R u+w "$FULL"
+
+      - name: Upload Linux x86_64 tarballs
         uses: actions/upload-artifact@v4
         with:
           name: pirc-linux-x64
-          path: build/release/pirc-*-x86_64-unknown-linux-musl.tar.gz
+          path: |
+            build/release/pirc-*-x86_64-unknown-linux-musl.tar.gz
           if-no-files-found: error
 
   publish-release:

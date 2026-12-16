@@ -8,6 +8,34 @@
 #define CC_PIR_PLATFORM_COMMON_H
 
 #include "slimcc.h"
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+static char *resolve_self_dir(void) {
+  static char *cached;
+  if (cached)
+    return cached;
+  char buf[PATH_MAX];
+#ifdef __APPLE__
+  uint32_t sz = sizeof(buf);
+  if (_NSGetExecutablePath(buf, &sz) == 0) {
+    char resolved[PATH_MAX];
+    const char *p = realpath(buf, resolved) ? resolved : buf;
+    cached = strdup(dirname(strdup(p)));
+    return cached;
+  }
+#elif defined(__linux__)
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n > 0) {
+    buf[n] = '\0';
+    cached = strdup(dirname(strdup(buf)));
+    return cached;
+  }
+#endif
+  cached = strdup(dirname(strdup(argv0)));
+  return cached;
+}
 
 static const char *resolve_pirc(void) {
   if (opt_pirc && opt_pirc[0])
@@ -16,28 +44,30 @@ static const char *resolve_pirc(void) {
   if (env && env[0])
     return env;
 
-  /* Try ../../build/pirc relative to cc-pir binary */
-  char *dir = dirname(strdup(argv0));
-  char *cand = format("%s/../../build/pirc", dir);
+  /* Try sibling pirc (release tarball bin/) or ../../build/pirc (in-tree) */
+  char *dir = resolve_self_dir();
+  char *cand = format("%s/pirc", dir);
   if (file_exists(cand))
     return cand;
-  cand = format("%s/pirc", dir);
+  cand = format("%s/../../build/pirc", dir);
   if (file_exists(cand))
     return cand;
   return "pirc";
 }
 
 static char *resolve_slimcc_headers(void) {
-  char *hdr_dir = format("%s/slimcc_headers", dirname(strdup(argv0)));
-  if (!file_exists(hdr_dir)) {
-    if (file_exists("slimcc_headers"))
-      hdr_dir = "slimcc_headers";
-    else if (file_exists("frontends/cc-pir/slimcc_headers"))
-      hdr_dir = "frontends/cc-pir/slimcc_headers";
-    else
-      error("can't find built-in headers");
-  }
-  return hdr_dir;
+  char *dir = resolve_self_dir();
+  char *hdr_dir = format("%s/slimcc_headers", dir);
+  if (file_exists(hdr_dir))
+    return hdr_dir;
+  hdr_dir = format("%s/../lib/cc-pir/slimcc_headers", dir);
+  if (file_exists(hdr_dir))
+    return hdr_dir;
+  if (file_exists("slimcc_headers"))
+    return "slimcc_headers";
+  if (file_exists("frontends/cc-pir/slimcc_headers"))
+    return "frontends/cc-pir/slimcc_headers";
+  error("can't find built-in headers");
 }
 
 static const char *pir_effective_os(const char *host_default) {

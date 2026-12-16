@@ -1168,10 +1168,12 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     mainM := ModList^.next; (* mainmod *)
 
     (* 1. Target header & optional debug file/base descriptors *)
-    BufStr(topBuf, '.target "');
-    BufStr(topBuf, targetTriple);
-    BufStr(topBuf, '"');
-    BufCh(topBuf, 12C);
+    IF targetTriple[0] # 0C THEN
+      BufStr(topBuf, '.target "');
+      BufStr(topBuf, targetTriple);
+      BufStr(topBuf, '"');
+      BufCh(topBuf, 12C);
+    END;
     IF dbgEnabled THEN
       BufStr(topBuf, ".file 0, ");
       IF srcFile[0] # 0C THEN
@@ -1288,6 +1290,7 @@ BEGIN
   BufInit(dbgBuf);
   dbgEnabled := FALSE;
   srcFile[0] := 0C;
-  SetTarget("aarch64-apple-darwin");
+  targetTriple[0] := 0C;
+  PtrSize := 8;
   InitM2LM;
 END M2LA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

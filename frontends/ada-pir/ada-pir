@@ -19,12 +19,28 @@ while [ -L "$SCRIPT_PATH" ]; do
     esac
 done
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DIANA_BIN="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
-DIANA2PIR="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
-ADA83_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
-RTL_IMG="${RTL_IMG:-$SCRIPT_DIR/build/rtl_lib}"
-PIRC="${PIRC:-$ROOT/build/pirc}"
+if [ -d "$SCRIPT_DIR/../lib/ada-pir" ]; then
+    # Bundled standalone release layout: <prefix>/bin/ada-pir + <prefix>/lib/ada-pir/
+    ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+    ADA_LIB_ROOT="$ROOT/lib/ada-pir"
+    DIANA_BIN="${DIANA_BIN:-$ADA_LIB_ROOT/bin}"
+    DIANA2PIR="${DIANA2PIR:-$ADA_LIB_ROOT/bin/diana2pir}"
+    ADA83_BIND="${ADA83_BIND:-$ADA_LIB_ROOT/bin/ada83_bind}"
+    RTL_IMG="${RTL_IMG:-$ADA_LIB_ROOT/rtl_lib}"
+    ADA_RT_SRC_DIR="${ADA_RT_SRC_DIR:-$ADA_LIB_ROOT/runtime}"
+    ADA_RT_CACHE_ROOT="${ADA_RT_CACHE_ROOT:-$ADA_LIB_ROOT/rt}"
+    PIRC="${PIRC:-$SCRIPT_DIR/pirc}"
+else
+    # In-tree repository layout: frontends/ada-pir/ada-pir
+    ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+    DIANA_BIN="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
+    DIANA2PIR="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
+    ADA83_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
+    RTL_IMG="${RTL_IMG:-$SCRIPT_DIR/build/rtl_lib}"
+    ADA_RT_SRC_DIR="${ADA_RT_SRC_DIR:-$SCRIPT_DIR/runtime}"
+    ADA_RT_CACHE_ROOT="${ADA_RT_CACHE_ROOT:-$SCRIPT_DIR/build/rt_cache}"
+    PIRC="${PIRC:-$ROOT/build/pirc}"
+fi
 
 TARGET=""
 OPT="-O2"
@@ -213,6 +229,7 @@ init_work_lib() {
     cp "$RTL_IMG/ADA__LIB.CTL" "$dir/ADA__LIB.CTL"
     mkdir -p "$dir/ADA__LIB" "$dir/objs"
     cp -R "$RTL_IMG/ADA__LIB/." "$dir/ADA__LIB"
+    chmod -R u+w "$dir/PARSE.VM" "$dir/PARSE.BIN" "$dir/DIANA.BIN" "$dir/ADA__LIB.CTL" "$dir/ADA__LIB"
     touch "$dir/.ready"
 }
 
@@ -419,7 +436,7 @@ for idx in "${!SRCS[@]}"; do
     if ! (
         cd "$WORK"
         if [ -f ADA__LIB.TMP ]; then
-            mv ADA__LIB.TMP ADA__LIB.CTL
+            mv -f ADA__LIB.TMP ADA__LIB.CTL
         fi
         cp '$$$.TMP' WRITELIB.TMP
         run_phase writelib "$WORK/wlib.log" || exit 1
@@ -463,25 +480,55 @@ if [ -z "$OUTPUT" ]; then
     OUTPUT="a.out"
 fi
 
-if [ -n "${ADA_RT_DIR:-}" ]; then
-    RT_OBJS=(
-        "$ADA_RT_DIR/ada_rt_core.o"
-        "$ADA_RT_DIR/ada_rt_pir.o"
-        "$ADA_RT_DIR/ada_rt_flt.o"
-        "$ADA_RT_DIR/ada_rt_io.o"
-        "$ADA_RT_DIR/ada_rt_task.o"
-        "$ADA_RT_DIR/pir_rt.o"
-        "$ADA_RT_DIR/pir_os.o"
+link_with_rt_dir() {
+    local rt_dir="$1"
+    local pir_rt_o="$rt_dir/pir_rt.o"
+    local pir_os_o="$rt_dir/pir_os.o"
+    if [ ! -f "$pir_rt_o" ] || [ ! -f "$pir_os_o" ]; then
+        local c_cache="$rt_dir"
+        if [ ! -w "$c_cache" ]; then
+            c_cache="${TMPDIR:-/tmp}/ada_pir_rt_cache/$SAFE_TGT"
+            mkdir -p "$c_cache"
+        fi
+        pir_rt_o="$c_cache/pir_rt.o"
+        pir_os_o="$c_cache/pir_os.o"
+        if [ ! -f "$pir_rt_o" ] || [ ! -f "$pir_os_o" ]; then
+            if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+                if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
+                "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$pir_rt_o"
+                "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$pir_os_o"
+            else
+                "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$pir_rt_o"
+                "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$pir_os_o"
+            fi
+        fi
+    fi
+    local rt_objs=(
+        "$rt_dir/ada_rt_core.o"
+        "$rt_dir/ada_rt_pir.o"
+        "$rt_dir/ada_rt_flt.o"
+        "$rt_dir/ada_rt_io.o"
+        "$rt_dir/ada_rt_task.o"
+        "$pir_rt_o"
+        "$pir_os_o"
     )
     if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
         if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
         "${CC:-cc}" -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-            "${RT_OBJS[@]}" -lm -lpthread -o "$OUTPUT"
+            "${rt_objs[@]}" -lm -lpthread -o "$OUTPUT"
     else
         "${CC:-cc}" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-            "${RT_OBJS[@]}" -lm -lpthread -o "$OUTPUT"
+            "${rt_objs[@]}" -lm -lpthread -o "$OUTPUT"
     fi
-elif [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+}
+
+SAFE_TGT="$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9_' '_')"
+if [ -n "${ADA_RT_DIR:-}" ]; then
+    link_with_rt_dir "$ADA_RT_DIR"
+elif [ -f "$ADA_RT_CACHE_ROOT/$SAFE_TGT/.ready" ]; then
+    link_with_rt_dir "$ADA_RT_CACHE_ROOT/$SAFE_TGT"
+elif [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; } && \
+     [ -f "$SCRIPT_DIR/build/ada_rt_$([ "$PIRC_ARCH" = "aarch64" ] && echo arm64 || echo x64).o" ]; then
     if [ "$PIRC_ARCH" = "aarch64" ]; then
         CC_ARCH="arm64"; RT_SFX="arm64"
     else
@@ -492,33 +539,33 @@ elif [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH
         "$SCRIPT_DIR/build/ada_task_${RT_SFX}.o" "$SCRIPT_DIR/build/pir_rt_${RT_SFX}.o" \
         "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" -lm -lpthread -o "$OUTPUT"
 else
-    # Build & cache the pure-Ada 83 + PIR + PAL runtime on demand for non-macOS targets
-    SAFE_TGT="$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9_' '_')"
-    RT_DIR="$SCRIPT_DIR/build/rt_cache/$SAFE_TGT"
-    mkdir -p "$RT_DIR"
+    # Build & cache the pure-Ada 83 + PIR + PAL runtime on demand
+    RT_DIR="$ADA_RT_CACHE_ROOT/$SAFE_TGT"
+    if ! mkdir -p "$RT_DIR" 2>/dev/null || [ ! -w "$RT_DIR" ]; then
+        RT_DIR="${TMPDIR:-/tmp}/ada_pir_rt_cache/$SAFE_TGT"
+        mkdir -p "$RT_DIR"
+    fi
     if [ ! -f "$RT_DIR/.ready" ]; then
         rm -rf "$RT_DIR/lib"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_sys.ads"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_core.ads"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_core.adb" -o "$RT_DIR/ada_rt_core.o"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_flt.ads"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_flt.adb" -o "$RT_DIR/ada_rt_flt.o"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_io.ads"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_io.adb" -o "$RT_DIR/ada_rt_io.o"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_task.ads"
-        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$SCRIPT_DIR/runtime/ada_rt_task.adb" -o "$RT_DIR/ada_rt_task.o"
-        "$PIRC" --target="$TARGET" -O2 -c "$SCRIPT_DIR/runtime/ada_rt_pir.pir" -o "$RT_DIR/ada_rt_pir.o"
-        "${CC:-cc}" -std=c99 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
-        "${CC:-cc}" -std=c99 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_sys.ads"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_core.ads"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_core.adb" -o "$RT_DIR/ada_rt_core.o"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_flt.ads"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_flt.adb" -o "$RT_DIR/ada_rt_flt.o"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_io.ads"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_io.adb" -o "$RT_DIR/ada_rt_io.o"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_task.ads"
+        "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_task.adb" -o "$RT_DIR/ada_rt_task.o"
+        "$PIRC" --target="$TARGET" -O2 -c "$ADA_RT_SRC_DIR/ada_rt_pir.pir" -o "$RT_DIR/ada_rt_pir.o"
+        if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
+            if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
+            "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
+            "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
+        else
+            "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
+            "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
+        fi
         touch "$RT_DIR/.ready"
     fi
-    "${CC:-cc}" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-        "$RT_DIR/ada_rt_core.o" \
-        "$RT_DIR/ada_rt_pir.o" \
-        "$RT_DIR/ada_rt_flt.o" \
-        "$RT_DIR/ada_rt_io.o" \
-        "$RT_DIR/ada_rt_task.o" \
-        "$RT_DIR/pir_rt.o" \
-        "$RT_DIR/pir_os.o" \
-        -lm -lpthread -o "$OUTPUT"
+    link_with_rt_dir "$RT_DIR"
 fi
