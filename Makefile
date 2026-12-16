@@ -109,7 +109,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -491,6 +491,198 @@ test-pirboot: $(BIN_SAN) $(BOOT_BIN_SAN)
 
 # Build entire compiler suite (only Make, a bootstrap C compiler, linker/ar, and POSIX sh needed)
 suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir ada-pir blaise-pir hare-pir c3-pir nim-pir v-pir zig-pir m2-pir oberon-pir dmd-pir
+
+# Package prebuilt core toolchain tarballs + SHA256SUMS.txt for GitHub Releases.
+# - `make release` builds both aarch64-apple-darwin (on macOS, or on Linux with MACOS_SDK=...)
+#   and static x86_64-unknown-linux-musl (using SHA-256-pinned musl + pirld on macOS or Linux).
+# - Individual targets: `make release-macos-arm64`, `make release-linux-x64`.
+RELEASE_VERSION ?= 1.0.0
+RELEASE_DIR     ?= $(BUILD_DIR)/release
+RELEASE_CLANG   ?= clang
+MUSL_VERSION    := 1.2.5
+MUSL_URL        := https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz
+MUSL_SHA256     := a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+MUSL_TARBALL    := $(RELEASE_DIR)/cache/musl-$(MUSL_VERSION).tar.gz
+MUSL_X64_DIR    := $(RELEASE_DIR)/musl-x86_64
+MUSL_X64_STAMP  := $(MUSL_X64_DIR)/.built
+
+LX64_OBJ_DIR    := $(RELEASE_DIR)/obj-linux-x64
+LX64_BIN_DIR    := $(RELEASE_DIR)/bin-linux-x64
+LX64_BASE_FLAGS := --target=x86_64-unknown-linux-musl -nostdinc -isystem $(MUSL_X64_DIR)/sysroot/include \
+                   -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc
+LX64_C99_FLAGS  := -std=c99 $(LX64_BASE_FLAGS)
+LX64_C11_FLAGS  := -std=c11 $(LX64_BASE_FLAGS)
+LX64_CORE_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(CORE_SRCS))
+LX64_PIRC_OBJS  := $(LX64_OBJ_DIR)/src/main.o $(LX64_CORE_OBJS)
+LX64_LD_OBJS    := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS))
+LX64_BOOT_OBJS  := $(patsubst %.c,$(LX64_OBJ_DIR)/%.o,$(BOOT_SRCS))
+
+$(MUSL_X64_STAMP):
+	@set -e; \
+	mkdir -p "$(RELEASE_DIR)/cache" "$(MUSL_X64_DIR)"; \
+	if [ ! -f "$(MUSL_TARBALL)" ]; then \
+		echo "[release] Downloading musl $(MUSL_VERSION)..."; \
+		curl -fsSL "$(MUSL_URL)" -o "$(MUSL_TARBALL).tmp"; \
+		mv "$(MUSL_TARBALL).tmp" "$(MUSL_TARBALL)"; \
+	fi; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		actual="$$(sha256sum "$(MUSL_TARBALL)" | awk '{print $$1}')"; \
+	else \
+		actual="$$(shasum -a 256 "$(MUSL_TARBALL)" | awk '{print $$1}')"; \
+	fi; \
+	if [ "$$actual" != "$(MUSL_SHA256)" ]; then \
+		echo "ERROR: musl $(MUSL_VERSION) SHA-256 mismatch!" >&2; \
+		echo "  expected: $(MUSL_SHA256)" >&2; \
+		echo "  actual:   $$actual" >&2; \
+		rm -f "$(MUSL_TARBALL)"; \
+		exit 1; \
+	fi; \
+	echo "[release] Verified musl $(MUSL_VERSION) SHA-256 ($$actual)"; \
+	rm -rf "$(MUSL_X64_DIR)/src" "$(MUSL_X64_DIR)/sysroot"; \
+	mkdir -p "$(MUSL_X64_DIR)/src" "$(MUSL_X64_DIR)/sysroot"; \
+	tar -xzf "$(MUSL_TARBALL)" -C "$(MUSL_X64_DIR)/src"; \
+	abs_sysroot="$$(cd "$(MUSL_X64_DIR)/sysroot" && pwd)"; \
+	ncpu="$$( (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4) )"; \
+	( cd "$(MUSL_X64_DIR)/src/musl-$(MUSL_VERSION)" && \
+		./configure \
+			--target=x86_64-linux-musl \
+			--prefix="$$abs_sysroot" \
+			--disable-shared \
+			CC="$(RELEASE_CLANG) --target=x86_64-unknown-linux-musl -fno-stack-protector -mno-red-zone" \
+			LIBCC="" \
+			AR=ar RANLIB=true >/dev/null && \
+		$(MAKE) -j"$$ncpu" install-headers lib/crt1.o lib/crti.o lib/crtn.o >/dev/null && \
+		$(MAKE) -j"$$ncpu" lib/libc.a RANLIB=true >/dev/null 2>&1 || true; \
+		rm -f lib/libc.a && \
+		ar rcS lib/libc.a $$(find obj/src -name '*.lo' | sort) && \
+		mkdir -p "$$abs_sysroot/lib" && \
+		cp lib/libc.a lib/crt1.o lib/crti.o lib/crtn.o "$$abs_sysroot/lib/" ); \
+	touch "$@"
+
+release-musl-x64: $(MUSL_X64_STAMP)
+
+$(LX64_OBJ_DIR)/src/boot/%.o: src/boot/%.c | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	$(RELEASE_CLANG) $(LX64_C11_FLAGS) -c $< -o $@
+
+$(LX64_OBJ_DIR)/%.o: %.c | $(MUSL_X64_STAMP)
+	@mkdir -p $(dir $@)
+	$(RELEASE_CLANG) $(LX64_C99_FLAGS) -c $< -o $@
+
+$(LX64_BIN_DIR)/pirc: $(LX64_PIRC_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_PIRC_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+$(LX64_BIN_DIR)/pirld: $(LX64_LD_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_LD_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+$(LX64_BIN_DIR)/pirboot: $(LX64_BOOT_OBJS) $(LD_BIN) $(MUSL_X64_STAMP)
+	@mkdir -p $(LX64_BIN_DIR)
+	./$(LD_BIN) --format=elf -e _start \
+		$(MUSL_X64_DIR)/sysroot/lib/crt1.o $(MUSL_X64_DIR)/sysroot/lib/crti.o \
+		$(LX64_BOOT_OBJS) \
+		$(MUSL_X64_DIR)/sysroot/lib/libc.a $(MUSL_X64_DIR)/sysroot/lib/crtn.o \
+		-o $@
+
+define PACKAGE_RELEASE_TARBALL
+	@set -e; \
+	pkg="pirc-$(RELEASE_VERSION)-$(1)"; \
+	stage="$(RELEASE_DIR)/$$pkg"; \
+	archive="$(RELEASE_DIR)/$$pkg.tar.gz"; \
+	rm -rf "$$stage" "$$archive"; \
+	mkdir -p "$$stage/bin" "$$stage/runtime" "$$stage/docs"; \
+	cp "$(2)" "$(3)" "$(4)" "$$stage/bin/"; \
+	chmod 755 "$$stage/bin/pirc" "$$stage/bin/pirld" "$$stage/bin/pirboot"; \
+	cp runtime/*.c runtime/*.h runtime/*.S runtime/*.inc runtime/*.pir runtime/*.ld "$$stage/runtime/"; \
+	cp docs/*.md "$$stage/docs/"; \
+	cp LICENSE README.md "$$stage/"; \
+	COPYFILE_DISABLE=1 tar -czf "$$archive" -C "$(RELEASE_DIR)" "$$pkg"; \
+	rm -rf "$$stage"; \
+	echo "[release] Packaged $$archive"
+endef
+
+release-linux-x64: $(LX64_BIN_DIR)/pirc $(LX64_BIN_DIR)/pirld $(LX64_BIN_DIR)/pirboot
+	$(call PACKAGE_RELEASE_TARBALL,x86_64-unknown-linux-musl,$(LX64_BIN_DIR)/pirc,$(LX64_BIN_DIR)/pirld,$(LX64_BIN_DIR)/pirboot)
+	@$(MAKE) --no-print-directory release-checksums
+
+release-macos-arm64: $(LD_BIN)
+	@set -e; \
+	host_os="$$(uname -s)"; \
+	host_arch="$$(uname -m)"; \
+	if [ "$$host_os" = "Darwin" ] && [ "$$host_arch" = "arm64" ]; then \
+		$(MAKE) --no-print-directory $(BIN) $(LD_BIN) $(BOOT_BIN); \
+		pirc_bin="$(BIN)"; ld_bin="$(LD_BIN)"; boot_bin="$(BOOT_BIN)"; \
+	elif [ "$$host_os" = "Darwin" ]; then \
+		mbin="$(RELEASE_DIR)/bin-macos-arm64"; \
+		mkdir -p "$$mbin"; \
+		$(RELEASE_CLANG) -arch arm64 $(STD) $(WARN) $(OPT) -Isrc -o "$$mbin/pirc" src/main.c $(CORE_SRCS) $(LDFLAGS); \
+		$(RELEASE_CLANG) -arch arm64 $(STD) $(WARN) $(OPT) -Isrc -o "$$mbin/pirld" src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS); \
+		$(RELEASE_CLANG) -arch arm64 -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc -o "$$mbin/pirboot" $(BOOT_SRCS) $(LDFLAGS); \
+		pirc_bin="$$mbin/pirc"; ld_bin="$$mbin/pirld"; boot_bin="$$mbin/pirboot"; \
+	elif [ -n "$(MACOS_SDK)" ]; then \
+		mobj="$(RELEASE_DIR)/obj-macos-arm64"; mbin="$(RELEASE_DIR)/bin-macos-arm64"; \
+		rm -rf "$$mobj" "$$mbin"; mkdir -p "$$mobj" "$$mbin"; \
+		for f in src/main.c $(CORE_SRCS) src/ld/ld_main.c; do \
+			out="$$mobj/$$f.o"; mkdir -p "$$(dirname "$$out")"; \
+			$(RELEASE_CLANG) --target=aarch64-apple-darwin --sysroot="$(MACOS_SDK)" $(STD) $(WARN) $(OPT) -Isrc -c "$$f" -o "$$out"; \
+		done; \
+		for f in $(BOOT_SRCS); do \
+			out="$$mobj/$$f.o"; mkdir -p "$$(dirname "$$out")"; \
+			$(RELEASE_CLANG) --target=aarch64-apple-darwin --sysroot="$(MACOS_SDK)" -std=c11 -D_POSIX_C_SOURCE=200809L $(WARN) $(OPT) -Isrc -c "$$f" -o "$$out"; \
+		done; \
+		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
+			$$(for f in src/main.c $(CORE_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirc"; \
+		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
+			$$(for f in src/ld/ld_main.c $(LD_SRCS) $(OBJ_IO_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirld"; \
+		./$(LD_BIN) --format=macho -arch arm64 -syslibroot "$(MACOS_SDK)" \
+			$$(for f in $(BOOT_SRCS); do echo "$$mobj/$$f.o"; done) -lSystem -o "$$mbin/pirboot"; \
+		pirc_bin="$$mbin/pirc"; ld_bin="$$mbin/pirld"; boot_bin="$$mbin/pirboot"; \
+	else \
+		echo "ERROR: Building aarch64-apple-darwin on $$host_os requires MACOS_SDK=/path/to/MacOSX.sdk" >&2; \
+		exit 1; \
+	fi; \
+	pkg="pirc-$(RELEASE_VERSION)-aarch64-apple-darwin"; \
+	stage="$(RELEASE_DIR)/$$pkg"; \
+	archive="$(RELEASE_DIR)/$$pkg.tar.gz"; \
+	rm -rf "$$stage" "$$archive"; \
+	mkdir -p "$$stage/bin" "$$stage/runtime" "$$stage/docs"; \
+	cp "$$pirc_bin" "$$ld_bin" "$$boot_bin" "$$stage/bin/"; \
+	chmod 755 "$$stage/bin/pirc" "$$stage/bin/pirld" "$$stage/bin/pirboot"; \
+	cp runtime/*.c runtime/*.h runtime/*.S runtime/*.inc runtime/*.pir runtime/*.ld "$$stage/runtime/"; \
+	cp docs/*.md "$$stage/docs/"; \
+	cp LICENSE README.md "$$stage/"; \
+	COPYFILE_DISABLE=1 tar -czf "$$archive" -C "$(RELEASE_DIR)" "$$pkg"; \
+	rm -rf "$$stage"; \
+	echo "[release] Packaged $$archive"
+	@$(MAKE) --no-print-directory release-checksums
+
+release-checksums:
+	@set -e; \
+	if ls "$(RELEASE_DIR)"/pirc-$(RELEASE_VERSION)-*.tar.gz >/dev/null 2>&1; then \
+		if command -v sha256sum >/dev/null 2>&1; then \
+			(cd "$(RELEASE_DIR)" && sha256sum pirc-$(RELEASE_VERSION)-*.tar.gz > SHA256SUMS.txt); \
+		else \
+			(cd "$(RELEASE_DIR)" && shasum -a 256 pirc-$(RELEASE_VERSION)-*.tar.gz > SHA256SUMS.txt); \
+		fi; \
+		cat "$(RELEASE_DIR)/SHA256SUMS.txt"; \
+	fi
+
+release: release-linux-x64
+	@set -e; \
+	if [ "$$(uname -s)" = "Darwin" ] || [ -n "$(MACOS_SDK)" ]; then \
+		$(MAKE) --no-print-directory release-macos-arm64; \
+	else \
+		echo "[release] Skipping aarch64-apple-darwin on $$(uname -s) (pass MACOS_SDK=/path/to/MacOSX.sdk to cross-build macOS)"; \
+	fi
 
 clean:
 	rm -rf $(BUILD_DIR)

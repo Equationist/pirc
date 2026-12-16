@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g., 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS ARM64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package macOS ARM64 release
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" release-macos-arm64 RELEASE_VERSION="${{ steps.ver.outputs.version }}"
+
+      - name: Smoke-test packaged binaries
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p /tmp/smoke
+          tar -xzf "build/release/pirc-${VER}-aarch64-apple-darwin.tar.gz" -C /tmp/smoke
+          PKG="/tmp/smoke/pirc-${VER}-aarch64-apple-darwin"
+          "$PKG/bin/pirc" --version
+          "$PKG/bin/pirld" --version
+          "$PKG/bin/pirboot" --help >/dev/null
+          set +e
+          "$PKG/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
+          rc=$?
+          set -e
+          test "$rc" -eq 42
+          "$PKG/bin/pirc" --target=aarch64-apple-darwin -O2 -c tests/interp_exec/01_const_and_arith.pir -o /tmp/smoke/test.o
+
+      - name: Upload macOS ARM64 tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: pirc-macos-arm64
+          path: build/release/pirc-*-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Build Linux x86_64 (static musl)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure clang is installed
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and package static Linux x86_64 release
+        run: |
+          make -j"$(nproc)" release-linux-x64 RELEASE_VERSION="${{ steps.ver.outputs.version }}"
+
+      - name: Smoke-test packaged static musl binaries
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p /tmp/smoke
+          tar -xzf "build/release/pirc-${VER}-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke
+          PKG="/tmp/smoke/pirc-${VER}-x86_64-unknown-linux-musl"
+          file "$PKG/bin/pirc" "$PKG/bin/pirld" "$PKG/bin/pirboot"
+          file "$PKG/bin/pirc" | grep -q "statically linked"
+          "$PKG/bin/pirc" --version
+          "$PKG/bin/pirld" --version
+          "$PKG/bin/pirboot" --help >/dev/null
+          set +e
+          "$PKG/bin/pirc" --interp -O3 tests/interp_exec/01_const_and_arith.pir
+          rc=$?
+          set -e
+          test "$rc" -eq 42
+          "$PKG/bin/pirc" --target=x86_64-unknown-linux-gnu -O2 -c tests/interp_exec/01_const_and_arith.pir -o /tmp/smoke/test.o
+
+      - name: Upload Linux x86_64 tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: pirc-linux-x64
+          path: build/release/pirc-*-x86_64-unknown-linux-musl.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos-arm64, build-linux-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum pirc-*.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/pirc-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              dist/pirc-*.tar.gz dist/SHA256SUMS.txt \
+              --title "PIRC ${TAG}" \
+              --generate-notes
+          fi

@@ -433,6 +433,17 @@ static uint64_t elf_default_base_addr(const PirLdCtx *ctx) {
     }
 }
 
+static bool elf_should_map_phdrs(const PirLdCtx *ctx) {
+    if (!ctx || ctx->script || ctx->has_base_addr || ctx->oformat == LD_OFORMAT_BINARY) return false;
+    uint64_t base_va = elf_default_base_addr(ctx);
+    if (base_va < UINT64_C(0x10000)) return false;
+    if (ctx->elf_machine == ELF_EM_S390 || ctx->elf_machine == ELF_EM_SPARC ||
+        ctx->elf_machine == ELF_EM_XTENSA) {
+        return false;
+    }
+    return true;
+}
+
 static bool is_startup_text(const char *name) {
     return strcmp(name, ".vectors") == 0 ||
            strcmp(name, ".multiboot") == 0 ||
@@ -442,10 +453,15 @@ static bool is_startup_text(const char *name) {
 }
 
 static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
-    uint32_t o_text   = pir_ld_add_out_sec(ctx, ".text",   NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
-    uint32_t o_rodata = pir_ld_add_out_sec(ctx, ".rodata", NULL, LD_SEC_ALLOC);
-    uint32_t o_data   = pir_ld_add_out_sec(ctx, ".data",   NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
-    int32_t  o_got    = -1;
+    uint32_t o_init_fn = pir_ld_add_out_sec(ctx, ".init",          NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
+    uint32_t o_text    = pir_ld_add_out_sec(ctx, ".text",          NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
+    uint32_t o_fini_fn = pir_ld_add_out_sec(ctx, ".fini",          NULL, LD_SEC_ALLOC | LD_SEC_EXEC);
+    uint32_t o_rodata  = pir_ld_add_out_sec(ctx, ".rodata",        NULL, LD_SEC_ALLOC);
+    uint32_t o_preinit = pir_ld_add_out_sec(ctx, ".preinit_array", NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+    uint32_t o_init    = pir_ld_add_out_sec(ctx, ".init_array",    NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+    uint32_t o_fini    = pir_ld_add_out_sec(ctx, ".fini_array",    NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+    uint32_t o_data    = pir_ld_add_out_sec(ctx, ".data",          NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
+    int32_t  o_got     = -1;
     if (got && got->len > 0u) {
         uint64_t ptr_sz = ctx->is_64 ? 8u : 4u;
         o_got = (int32_t)pir_ld_add_out_sec(ctx, ".got", NULL, LD_SEC_ALLOC | LD_SEC_WRITE);
@@ -475,7 +491,15 @@ static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
                 } else if (s->flags & LD_SEC_NOBITS) {
                     dst = o_bss;
                 } else if (s->flags & LD_SEC_EXEC) {
-                    dst = o_text;
+                    if (strcmp(s->name, ".init") == 0) dst = o_init_fn;
+                    else if (strcmp(s->name, ".fini") == 0) dst = o_fini_fn;
+                    else dst = o_text;
+                } else if (strncmp(s->name, ".preinit_array", 14u) == 0) {
+                    dst = o_preinit;
+                } else if (strncmp(s->name, ".init_array", 11u) == 0) {
+                    dst = o_init;
+                } else if (strncmp(s->name, ".fini_array", 11u) == 0) {
+                    dst = o_fini;
                 } else if (s->flags & LD_SEC_WRITE) {
                     dst = o_data;
                 } else {
@@ -508,7 +532,7 @@ static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
         ctx->elf_machine == ELF_EM_8051 || ctx->elf_machine == ELF_EM_MCHP_PIC) {
         sec_align = 2u;
     }
-    uint64_t cur_va = base_va;
+    uint64_t cur_va = elf_should_map_phdrs(ctx) ? (base_va + UINT64_C(0x1000)) : base_va;
     for (uint32_t i = 0u; i < ctx->out_sec_len; ++i) {
         PirLdOutSec *os = &ctx->out_secs[i];
         uint64_t al = os->align > sec_align ? os->align : sec_align;
@@ -538,6 +562,12 @@ static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
     /* Provide standard & bare-metal linker symbols */
     uint64_t bss_start = ctx->out_secs[o_bss].vaddr;
     uint64_t bss_end   = pir_align_up_u64(bss_start + ctx->out_secs[o_bss].len, 16u);
+    pir_ld_define_linker_sym(ctx, "__preinit_array_start", ctx->out_secs[o_preinit].vaddr, true);
+    pir_ld_define_linker_sym(ctx, "__preinit_array_end",   ctx->out_secs[o_preinit].vaddr + ctx->out_secs[o_preinit].len, true);
+    pir_ld_define_linker_sym(ctx, "__init_array_start",    ctx->out_secs[o_init].vaddr, true);
+    pir_ld_define_linker_sym(ctx, "__init_array_end",      ctx->out_secs[o_init].vaddr + ctx->out_secs[o_init].len, true);
+    pir_ld_define_linker_sym(ctx, "__fini_array_start",    ctx->out_secs[o_fini].vaddr, true);
+    pir_ld_define_linker_sym(ctx, "__fini_array_end",      ctx->out_secs[o_fini].vaddr + ctx->out_secs[o_fini].len, true);
     pir_ld_define_linker_sym(ctx, "__tdata_start", ctx->out_secs[o_tdata].vaddr, true);
     pir_ld_define_linker_sym(ctx, "__tdata_end",   ctx->out_secs[o_tdata].vaddr + ctx->out_secs[o_tdata].len, true);
     pir_ld_define_linker_sym(ctx, "__tbss_start",  ctx->out_secs[o_tbss].vaddr, true);
@@ -900,9 +930,35 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
             ph->script_bit = bit;
         }
     } else {
+        int32_t phdr_rec_idx = -1;
+        int32_t hdr_load_idx = -1;
+        if (elf_should_map_phdrs(ctx)) {
+            uint64_t base_va = elf_default_base_addr(ctx);
+            phdr_rec_idx = (int32_t)nphdrs;
+            ElfPhdrRec *pph = &phdrs[nphdrs++];
+            pph->type      = ELF_PT_PHDR;
+            pph->flags     = ELF_PF_R;
+            pph->offset    = ehdr_sz;
+            pph->vaddr     = base_va + ehdr_sz;
+            pph->paddr     = base_va + ehdr_sz;
+            pph->align     = is_64 ? 8u : 4u;
+            pph->first_sec = -1;
+            pph->last_sec  = -1;
+
+            hdr_load_idx = (int32_t)nphdrs;
+            ElfPhdrRec *hl = &phdrs[nphdrs++];
+            hl->type       = ELF_PT_LOAD;
+            hl->flags      = ELF_PF_R;
+            hl->offset     = 0u;
+            hl->vaddr      = base_va;
+            hl->paddr      = base_va;
+            hl->align      = 0x1000u;
+            hl->first_sec  = -1;
+            hl->last_sec   = -1;
+        }
         /* Group contiguous output sections with matching (VMA - LMA) delta into PT_LOAD segments */
         uint32_t i = 0u;
-        while (i < ctx->out_sec_len && nphdrs < 62u) {
+        while (i < ctx->out_sec_len && nphdrs < 61u) {
             const PirLdOutSec *os0 = &ctx->out_secs[i];
             if (os0->len == 0u) { i++; continue; }
             int64_t delta = (int64_t)(os0->vaddr - os0->lma);
@@ -942,7 +998,7 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
         }
         /* Add PT_TLS using unified elf_tls_layout() */
         ElfTlsLayout tl = elf_tls_layout(ctx);
-        if (tl.has_tls) {
+        if (tl.has_tls && nphdrs < 63u) {
             ElfPhdrRec *ph = &phdrs[nphdrs++];
             ph->type      = ELF_PT_TLS;
             ph->flags     = ELF_PF_R;
@@ -954,6 +1010,21 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
             ph->first_sec = tl.first_sec;
             ph->last_sec  = tl.last_sec;
         }
+        if (phdr_rec_idx >= 0 && nphdrs < 64u) {
+            ElfPhdrRec *gs = &phdrs[nphdrs++];
+            gs->type       = ELF_PT_GNU_STACK;
+            gs->flags      = ELF_PF_R | ELF_PF_W;
+            gs->align      = 16u;
+            gs->first_sec  = -1;
+            gs->last_sec   = -1;
+        }
+        if (phdr_rec_idx >= 0) {
+            uint64_t ph_bytes = (uint64_t)nphdrs * phdr_sz;
+            phdrs[phdr_rec_idx].filesz = ph_bytes;
+            phdrs[phdr_rec_idx].memsz  = ph_bytes;
+            phdrs[hdr_load_idx].filesz = ehdr_sz + ph_bytes;
+            phdrs[hdr_load_idx].memsz  = ehdr_sz + ph_bytes;
+        }
     }
 
     /* Layout file offsets for PT_LOAD segments & sections */
@@ -963,7 +1034,7 @@ static bool elf_emit_executable(PirLdCtx *ctx, uint64_t entry_va) {
 
     for (uint32_t p = 0u; p < nphdrs; ++p) {
         ElfPhdrRec *ph = &phdrs[p];
-        if (ph->type != ELF_PT_LOAD) continue;
+        if (ph->type != ELF_PT_LOAD || ph->first_sec < 0) continue;
         /* Preserve (file_off % 4096) == (vaddr % 4096) for ELF loaders & QEMU */
         uint64_t cur = pir_align_up_u64((uint64_t)file.len, 0x1000u);
         uint64_t page_rem = ph->vaddr & 0xFFFu;
@@ -1124,7 +1195,7 @@ bool pir_ld_elf_link(PirLdCtx *ctx) {
                 const PirLdGlobal *g = &ctx->globals[e->global_idx];
                 if (g->state != LD_G_UNDEF) {
                     S = g->value;
-                } else if (!g->is_weak && !ctx->allow_undef) {
+                } else if (g->referenced && !g->is_weak && !ctx->allow_undef) {
                     pir_ld_error(ctx, "undefined symbol '%s' referenced via GOT", g->name);
                     ok = false;
                 }
