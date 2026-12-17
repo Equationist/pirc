@@ -1,0 +1,9 @@
+      PROGRAM MULTITU
+      COMMON /STATE/ SCALE, BIAS, CNT
+      DOUBLE PRECISION SCALE, BIAS, COMPUTE, R
+      INTEGER CNT
+      R = COMPUTE(5.0D0)
+      CALL BUMP(3)
+      WRITE(*, 100) R, CNT
+  100 FORMAT('multitu:', F6.1, I4)
+      END

@@ -14,6 +14,10 @@ a.out
 *.swp
 *~
 
+# Frontends: f77-pir build outputs
+/frontends/f77-pir/f77-pir
+/frontends/f77-pir/build/
+
 # Frontends: cc-pir build outputs
 /frontends/cc-pir/cc-pir
 /frontends/cc-pir/*.pir.o
