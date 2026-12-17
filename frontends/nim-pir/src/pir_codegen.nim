@@ -508,13 +508,18 @@ proc declareImportcExtern(cg: PirCodegen; sym: PSym): string =
     let rl = cg.tc.getLayout(retT)
     if rl.isAgg:
       let retRef = cg.tc.getOrEmitPirType(retT)
-      params.add("%sret: retbuf(" & retRef & ")")
+      params.add("%sret: retbuf(" & retRef & ") noalias")
     for i in 1..<t.len:
       let pt = t[i]
+      let ps = if t.n != nil and i < t.n.len and t.n[i].kind == nkSym: t.n[i].sym else: nil
       let pl = cg.tc.getLayout(pt)
       let pty = if pl.isAgg: "ptr" elif pl.kind == ptkVoid: "i64" else: pl.pirTy
       let ext = if pl.isAgg or pl.kind == ptkVoid: "" else: cabiExtAttr(pl)
-      let pDecl = if ext.len > 0: "%p" & $i & ": " & pty & " " & ext else: "%p" & $i & ": " & pty
+      var pDecl = "%p" & $i & ": " & pty
+      if pty == "ptr" and ps != nil and sfNoalias in ps.flags:
+        pDecl.add(" noalias")
+      if ext.len > 0:
+        pDecl.add(" " & ext)
       params.add(pDecl)
     let rty = if rl.kind == ptkVoid or rl.isAgg: "void" else: rl.pirTy
     let retExt = if rl.kind == ptkVoid or rl.isAgg: "" else: cabiExtAttr(rl)
@@ -2039,9 +2044,9 @@ proc emitCall(cg: PirCodegen; n: PNode): PirVal =
     sretSlot = cg.w.allocaBytes(max(1, resL.size), max(1, resL.align))
     cg.emitZeroSlot(sretSlot, resL)
     if fnTyp != nil and fnTyp.kind == tyProc and fnTyp.callConv == ccCdecl:
-      sigParams.add("retbuf(" & cg.tc.getOrEmitPirType(n.typ) & ")")
+      sigParams.add("retbuf(" & cg.tc.getOrEmitPirType(n.typ) & ") noalias")
     else:
-      sigParams.add("ptr")
+      sigParams.add("ptr noalias")
     argRegs.add(sretSlot)
 
   let paramCount = if fnTyp != nil and fnTyp.kind == tyProc: fnTyp.len - 1 else: 0
@@ -3131,9 +3136,9 @@ proc emitProc(cg: PirCodegen; entry: ProcEntry) =
   var paramDbgTys: seq[string] = @[]
   if useSret:
     if useRetbuf:
-      paramDecls.add("%sret: retbuf(" & cg.tc.getOrEmitPirType(retT) & ")")
+      paramDecls.add("%sret: retbuf(" & cg.tc.getOrEmitPirType(retT) & ") noalias")
     else:
-      paramDecls.add("%sret: ptr")
+      paramDecls.add("%sret: ptr noalias")
     paramDbgTys.add("!t_ptr")
 
   let paramCount = if fnTyp != nil and fnTyp.kind == tyProc: fnTyp.len - 1 else: 0
@@ -3147,7 +3152,11 @@ proc emitProc(cg: PirCodegen; entry: ProcEntry) =
     let isPtrParam = pt.kind == tyVar or pl.isAgg
     let pty = if isPtrParam: "ptr" elif pl.kind == ptkVoid: "i64" else: pl.pirTy
     let ext = if isPtrParam or pl.kind == ptkVoid: "" else: cabiExtAttr(pl)
-    let pDecl = if ext.len > 0: preg & ": " & pty & " " & ext else: preg & ": " & pty
+    var pDecl = preg & ": " & pty
+    if pty == "ptr" and ps != nil and sfNoalias in ps.flags:
+      pDecl.add(" noalias")
+    if ext.len > 0:
+      pDecl.add(" " & ext)
     paramDecls.add(pDecl)
     paramDbgTys.add(if isPtrParam: "!t_ptr" elif pl.kind == ptkVoid: "!t_i64" else: dbgTypeForLayout(pl))
     paramSyms.add(ps)

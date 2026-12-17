@@ -4325,7 +4325,7 @@ pub const FuncGen = struct {
             const tname = try self.mod.getOrRegisterCAbiType(ret_ty);
             try decl.writeAll("%ret_out: retbuf(");
             try decl.writeGlobalSym(tname);
-            try decl.writeByte(')');
+            try decl.writeAll(") noalias");
             first = false;
         }
         for (u.args, 0..) |aref, idx| {
@@ -4349,7 +4349,7 @@ pub const FuncGen = struct {
                     const tname = try self.mod.getOrRegisterCAbiType(aty);
                     try decl.print("%a{d}: byval(", .{idx});
                     try decl.writeGlobalSym(tname);
-                    try decl.writeByte(')');
+                    try decl.writeAll(") noalias");
                 },
             }
         }

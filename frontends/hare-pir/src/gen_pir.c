@@ -241,7 +241,7 @@ ensure_rt_extern(struct mod_ctx *m, const char *rt_name)
 	pir_buf_puts(&m->ext_buf, ".proc extern ");
 	pir_buf_sym(&m->ext_buf, rt_name);
 	if (strcmp(rt_name, "rt.abort") == 0) {
-		pir_buf_puts(&m->ext_buf, " (ptr, i64, i64, byval(@__hare_str)) : void, cc \"c\"\n");
+		pir_buf_puts(&m->ext_buf, " (ptr, i64, i64, byval(@__hare_str) noalias) : void, cc \"c\"\n");
 	} else if (strcmp(rt_name, "rt.abort_fixed") == 0) {
 		pir_buf_puts(&m->ext_buf, " (ptr, i64, i64, i64) : void, cc \"c\"\n");
 	} else if (strcmp(rt_name, "rt.ensure") == 0) {
@@ -257,7 +257,7 @@ ensure_rt_extern(struct mod_ctx *m, const char *rt_name)
 	} else if (strcmp(rt_name, "rt.memset") == 0) {
 		pir_buf_puts(&m->ext_buf, " (ptr, i8 zeroext, i64) : void, cc \"c\"\n");
 	} else if (strcmp(rt_name, "rt.strcmp") == 0) {
-		pir_buf_puts(&m->ext_buf, " (byval(@__hare_str), byval(@__hare_str)) : i8, cc \"c\", zeroext\n");
+		pir_buf_puts(&m->ext_buf, " (byval(@__hare_str) noalias, byval(@__hare_str) noalias) : i8, cc \"c\", zeroext\n");
 	} else {
 		abort();
 	}
@@ -3993,7 +3993,7 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 		const char *ret_agg = hare_type_is_valist(res_ty)
 			? pir_type_intern_valist_ret(&m->treg)
 			: pir_type_intern_agg(&m->treg, res_ty);
-		pir_buf_printf(out, "%%_retbuf: retbuf(@%s)", ret_agg);
+		pir_buf_printf(out, "%%_retbuf: retbuf(@%s) noalias", ret_agg);
 		first_p = false;
 	}
 
@@ -4018,7 +4018,7 @@ emit_func_decl(struct mod_ctx *m, const struct declaration *decl)
 			emit_dbg_local(&fc, obj, obj->type, pname, fn->body->loc, arg_idx, &fc.entry_allocs);
 		} else if (hare_type_is_agg(pt)) {
 			const char *an = pir_type_intern_agg(&m->treg, pt);
-			pir_buf_printf(out, "%s: byval(@%s)", pname, an);
+			pir_buf_printf(out, "%s: byval(@%s) noalias", pname, an);
 			bind_local(&fc, obj, obj->type, pname);
 			emit_dbg_local(&fc, obj, obj->type, pname, fn->body->loc, arg_idx, &fc.entry_allocs);
 		} else {

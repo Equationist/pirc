@@ -907,7 +907,40 @@ const char *pir_small_int_ext_attr(PirContext *ctx, Type *t)
 	return (nm[0] == 's') ? " signext" : " zeroext";
 }
 
-static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **ptypes, int pcount, bool is_variadic, bool is_decl_params)
+static bool pir_param_is_scalar_noalias(Decl *pd, Type *pt)
+{
+	if (!pd) return false;
+	pd = pir_decl_unwrap(pd);
+	if (!pd || pd->decl_kind != DECL_VAR || !pd->var.no_alias) return false;
+	pt = pir_lower_type(pt);
+	return !pir_type_is_aggregate(pt) && pir_type_is_ptr_like(pt);
+}
+
+void pir_emit_retbuf_param(PirContext *ctx, PirBuf *b, Type *ret_type, const char *name)
+{
+	Type *rt = pir_lower_type(ret_type);
+	if (name) pir_buf_printf(b, "%s: ", name);
+	pir_buf_printf(b, "retbuf(@%s) noalias", pir_agg_type_name(ctx, rt));
+}
+
+void pir_emit_param_decl(PirContext *ctx, PirBuf *b, Type *pt, Decl *pd, const char *name)
+{
+	pt = pir_lower_type(pt);
+	if (name) pir_buf_printf(b, "%s: ", name);
+	if (pir_type_is_aggregate(pt))
+	{
+		pir_buf_printf(b, "byval(@%s) noalias", pir_agg_type_name(ctx, pt));
+	}
+	else
+	{
+		const char *sc  = pir_scalar_type_str(ctx, pt);
+		const char *na  = pir_param_is_scalar_noalias(pd, pt) ? " noalias" : "";
+		const char *ext = pir_small_int_ext_attr(ctx, pt);
+		pir_buf_printf(b, "%s%s%s", sc, na, ext);
+	}
+}
+
+static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **ptypes, Decl **pdecls, int pcount, bool is_variadic, bool is_decl_params)
 {
 	Type *rt = pir_lower_type(rtype);
 	bool ret_agg = pir_type_is_aggregate(rt) && !pir_type_is_zst(rt);
@@ -916,27 +949,18 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 	int emitted = 0;
 	if (ret_agg)
 	{
-		if (is_decl_params) pir_buf_printf(b, "%%p_ret: retbuf(@%s)", pir_agg_type_name(ctx, rt));
-		else                pir_buf_printf(b, "retbuf(@%s)", pir_agg_type_name(ctx, rt));
+		pir_emit_retbuf_param(ctx, b, rt, is_decl_params ? "%p_ret" : NULL);
 		emitted++;
 	}
 	for (int i = 0; i < pcount; i++)
 	{
-		Type *pt = pir_lower_type(ptypes[i]);
+		Decl *pd = pdecls ? pdecls[i] : NULL;
+		Type *pt = pir_lower_type(ptypes ? ptypes[i] : pir_decl_type(pd));
 		if (pir_type_is_zst(pt)) continue;
 		if (emitted > 0) pir_buf_append(b, ", ");
-		if (pir_type_is_aggregate(pt))
-		{
-			if (is_decl_params) pir_buf_printf(b, "%%p%d: byval(@%s)", i, pir_agg_type_name(ctx, pt));
-			else                pir_buf_printf(b, "byval(@%s)", pir_agg_type_name(ctx, pt));
-		}
-		else
-		{
-			const char *sc  = pir_scalar_type_str(ctx, pt);
-			const char *ext = pir_small_int_ext_attr(ctx, pt);
-			if (is_decl_params) pir_buf_printf(b, "%%p%d: %s%s", i, sc, ext);
-			else                pir_buf_printf(b, "%s%s", sc, ext);
-		}
+		char pname[32];
+		if (is_decl_params) snprintf(pname, sizeof(pname), "%%p%d", i);
+		pir_emit_param_decl(ctx, b, pt, pd, is_decl_params ? pname : NULL);
 		emitted++;
 	}
 	if (is_variadic)
@@ -957,11 +981,11 @@ static void format_c_sig_body(PirContext *ctx, PirBuf *b, Type *rtype, Type **pt
 	}
 }
 
-const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param_types, int param_count, bool is_variadic)
+static const char *ensure_sig_body(PirContext *ctx, Type *rtype, Type **ptypes, Decl **pdecls, int pcount, bool is_variadic)
 {
 	PirBuf body;
 	pir_buf_init(&body);
-	format_c_sig_body(ctx, &body, rtype, param_types, param_count, is_variadic, false);
+	format_c_sig_body(ctx, &body, rtype, ptypes, pdecls, pcount, is_variadic, false);
 	const char *key = pir_intern(body.data);
 	const char *existing = (const char *)htable_get(&ctx->emitted_sigs, (void *)key);
 	if (existing)
@@ -976,23 +1000,21 @@ const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param
 	return sname;
 }
 
+const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param_types, int param_count, bool is_variadic)
+{
+	return ensure_sig_body(ctx, rtype, param_types, NULL, param_count, is_variadic);
+}
+
 const char *pir_ensure_sig(PirContext *ctx, Signature *sig, bool is_varargs_override)
 {
 	if (!sig)
 	{
-		return pir_ensure_sig_from_types(ctx, type_void, NULL, 0, is_varargs_override);
+		return ensure_sig_body(ctx, type_void, NULL, NULL, 0, is_varargs_override);
 	}
-	Type *rtype  = typeget(sig->rtype);
-	int pcount   = vec_size(sig->params);
-	Type **ptys  = pcount > 0 ? (Type **)calloc((size_t)pcount, sizeof(Type *)) : NULL;
-	for (int i = 0; i < pcount; i++)
-	{
-		ptys[i] = pir_decl_type(sig->params[i]);
-	}
+	Type *rtype = typeget(sig->rtype);
+	int pcount  = vec_size(sig->params);
 	bool is_var = is_varargs_override || (sig->variadic == VARIADIC_RAW);
-	const char *res = pir_ensure_sig_from_types(ctx, rtype, ptys, pcount, is_var);
-	free(ptys);
-	return res;
+	return ensure_sig_body(ctx, rtype, NULL, sig->params, pcount, is_var);
 }
 
 void pir_ensure_extern_c_func(PirContext *ctx, const char *name, const char *sig_text)
@@ -1023,21 +1045,15 @@ void pir_ensure_extern_func(PirContext *ctx, Decl *fn)
 	Signature *sig = &fn->func_decl.signature;
 	Type *rtype    = typeget(sig->rtype);
 	int pcount     = vec_size(sig->params);
-	Type **ptys    = pcount > 0 ? (Type **)calloc((size_t)pcount, sizeof(Type *)) : NULL;
-	for (int i = 0; i < pcount; i++)
-	{
-		ptys[i] = pir_decl_type(sig->params[i]);
-	}
-	bool is_var = (sig->variadic == VARIADIC_RAW);
+	bool is_var    = (sig->variadic == VARIADIC_RAW);
 
 	PirBuf sb;
 	pir_buf_init(&sb);
-	format_c_sig_body(ctx, &sb, rtype, ptys, pcount, is_var, true);
+	format_c_sig_body(ctx, &sb, rtype, NULL, sig->params, pcount, is_var, true);
 	pir_buf_append(&ctx->externs_buf, ".proc extern ");
 	pir_emit_sym(&ctx->externs_buf, sym);
 	pir_buf_printf(&ctx->externs_buf, " %s\n", sb.data);
 	pir_buf_free(&sb);
-	free(ptys);
 }
 
 void pir_ensure_extern_global(PirContext *ctx, Decl *var)

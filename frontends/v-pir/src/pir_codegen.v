@@ -535,7 +535,7 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, string, b
 	mut ret_ext := ''
 	if g.types.is_aggregate(f.typ) {
 		agg_ref := g.types.pir_type_ref(f.typ)
-		params << 'retbuf(${agg_ref})'
+		params << 'retbuf(${agg_ref}) noalias'
 		ret_spec = 'void'
 	} else if !g.types.is_void(f.typ) {
 		if g.fn_has_c_int_r[fid] {
@@ -553,7 +553,7 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, string, b
 		ptid := g.m.values[pid].typ
 		if g.types.is_aggregate(ptid) {
 			agg_ref := g.types.pir_type_ref(ptid)
-			params << 'byval(${agg_ref})'
+			params << 'byval(${agg_ref}) noalias'
 		} else {
 			mut pty := g.types.pir_scalar(ptid)
 			mut ext := g.types.pir_int_ext_attr(ptid, pty)
@@ -1198,16 +1198,16 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 	mut header_params := []string{}
 	if g.cur_has_retbuf {
 		agg_ref := g.types.pir_type_ref(f.typ)
-		header_params << '%sret: retbuf(${agg_ref})'
+		header_params << '%sret: retbuf(${agg_ref}) noalias'
 	}
 	for pid in f.params {
 		ptid := g.m.values[pid].typ
 		if g.types.is_aggregate(ptid) {
 			agg_ref := g.types.pir_type_ref(ptid)
 			if int(pid) in g.assigned_vals {
-				header_params << '%p_in_${int(pid)}: byval(${agg_ref})'
+				header_params << '%p_in_${int(pid)}: byval(${agg_ref}) noalias'
 			} else {
-				header_params << '${g.val_reg(int(pid))}: byval(${agg_ref})'
+				header_params << '${g.val_reg(int(pid))}: byval(${agg_ref}) noalias'
 			}
 			g.val_pir_type[int(pid)] = 'ptr'
 		} else {
@@ -2907,7 +2907,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 		mut sig_ret_ext := ''
 		if ret_is_agg {
 			agg_ref := g.types.pir_type_ref(instr.typ)
-			sig_params << 'retbuf(${agg_ref})'
+			sig_params << 'retbuf(${agg_ref}) noalias'
 			call_args << g.val_reg(vid)
 		} else if !ret_is_void {
 			sig_ret = g.types.pir_scalar(instr.typ)
@@ -2939,7 +2939,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 			}
 			if g.types.is_aggregate(atid) {
 				agg_ref := g.types.pir_type_ref(atid)
-				sig_params << 'byval(${agg_ref})'
+				sig_params << 'byval(${agg_ref}) noalias'
 				call_args << g.materialize_agg_ptr(arg_id, atid)!
 			} else {
 				pty := g.types.pir_scalar(atid)
@@ -2990,7 +2990,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	mut sret_slot := ''
 	if callee_ret_agg {
 		agg_ref := g.types.pir_type_ref(callee_fn.typ)
-		override_params << 'retbuf(${agg_ref})'
+		override_params << 'retbuf(${agg_ref}) noalias'
 		if ret_is_agg {
 			sret_slot = g.val_reg(vid)
 		} else {
@@ -3058,7 +3058,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 		}
 		if g.types.is_aggregate(ftid) {
 			agg_ref := g.types.pir_type_ref(ftid)
-			override_params << 'byval(${agg_ref})'
+			override_params << 'byval(${agg_ref}) noalias'
 			call_args << g.materialize_agg_ptr(arg_id, ftid)!
 		} else {
 			mut pty := g.types.pir_scalar(ftid)
@@ -3101,7 +3101,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 				ftid := g.m.values[callee_fn.params[arg_idx]].typ
 				if g.types.is_aggregate(ftid) {
 					agg_ref := g.types.pir_type_ref(ftid)
-					override_params << 'byval(${agg_ref})'
+					override_params << 'byval(${agg_ref}) noalias'
 					sz := g.m.type_size(ftid)
 					zsym := g.ensure_zero_buf(if sz > 0 { sz } else { 8 })
 					t := g.fresh_tmp()

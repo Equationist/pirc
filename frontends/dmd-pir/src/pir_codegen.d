@@ -903,11 +903,11 @@ struct PirCodegen
             {
                 b.putStr("%__ret: retbuf(");
                 b.putStr(ensureCAggPirType(tf.next));
-                b.putChar(')');
+                b.putStr(") noalias");
             }
             else
             {
-                b.putStr("%__ret: ptr");
+                b.putStr("%__ret: ptr noalias");
             }
             first = false;
         }
@@ -945,7 +945,7 @@ struct PirCodegen
                 {
                     b.putStr("byval(");
                     b.putStr(ensureCAggPirType(pt));
-                    b.putChar(')');
+                    b.putStr(") noalias");
                 }
                 else if (isAggValueType(pt))
                 {
@@ -5071,11 +5071,11 @@ struct PirCodegen
                 {
                     sb.putStr("retbuf(");
                     sb.putStr(ensureCAggPirType(ce.type));
-                    sb.putChar(')');
+                    sb.putStr(") noalias");
                 }
                 else
                 {
-                    sb.putStr("ptr");
+                    sb.putStr("ptr noalias");
                 }
                 firstP = false;
             }
@@ -5104,7 +5104,7 @@ struct PirCodegen
                 {
                     sb.putStr("byval(");
                     sb.putStr(ensureCAggPirType(pt));
-                    sb.putChar(')');
+                    sb.putStr(") noalias");
                 }
                 else if (isAggValueType(pt))
                     sb.putStr("ptr");

@@ -273,6 +273,8 @@ int pir_type_introspect_kind(Type *t);
 Type *pir_method_target_type(Decl *m);
 
 /* Signatures and extern declarations */
+void pir_emit_retbuf_param(PirContext *ctx, PirBuf *b, Type *ret_type, const char *name);
+void pir_emit_param_decl(PirContext *ctx, PirBuf *b, Type *pt, Decl *pd, const char *name);
 const char *pir_ensure_sig(PirContext *ctx, Signature *sig, bool is_varargs_override);
 const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param_types, int param_count, bool is_variadic);
 void pir_ensure_extern_func(PirContext *ctx, Decl *fn);

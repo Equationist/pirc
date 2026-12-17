@@ -763,7 +763,7 @@ static void format_pir_param_list(SBuf *sb, Type *fnty, Obj *oldstyle_args, bool
   Type *rty = abi_ret_type(fnty->return_ty);
   bool has_retbuf = is_mem_val_ty(rty) && rty->size > 0;
   if (has_retbuf) {
-    sb_printf(sb, "retbuf(@%s)", get_pir_agg_type_name(rty));
+    sb_printf(sb, "retbuf(@%s) noalias", get_pir_agg_type_name(rty));
     first = false;
   }
 
@@ -774,10 +774,13 @@ static void format_pir_param_list(SBuf *sb, Type *fnty, Obj *oldstyle_args, bool
     if (!first)
       sb_printf(sb, ", ");
     first = false;
-    if (is_mem_val_ty(p->ty))
-      sb_printf(sb, "byval(@%s)", get_pir_agg_type_name(use_old ? unqual(p->ty) : p->ty));
-    else
+    if (is_mem_val_ty(p->ty)) {
+      sb_printf(sb, "byval(@%s) noalias", get_pir_agg_type_name(use_old ? unqual(p->ty) : p->ty));
+    } else {
       sb_printf(sb, "%s%s", pir_abi_scalar_ty_name(p->ty), pir_int_ext_attr(p->ty));
+      if (!use_old && p->ty->kind == TY_PTR && (p->ty->qual & Q_RESTRICT))
+        sb_printf(sb, " noalias");
+    }
   }
   if (use_old ? is_x64_pir_target() : fnty->is_variadic) {
     if (!first)
@@ -4411,7 +4414,7 @@ void emit_text(Obj *fn) {
 
   bool first_p = true;
   if (ctx.has_retbuf) {
-    sb_printf(&hdr, "%%__retbuf: retbuf(@%s)", get_pir_agg_type_name(rty));
+    sb_printf(&hdr, "%%__retbuf: retbuf(@%s) noalias", get_pir_agg_type_name(rty));
     first_p = false;
   }
 
@@ -4425,9 +4428,9 @@ void emit_text(Obj *fn) {
       sb_printf(&hdr, ", ");
     first_p = false;
     if (li->is_byval_param) {
-      sb_printf(&hdr, "%%p_%d: byval(@%s)", li->slot_id, get_pir_agg_type_name(p->ty));
+      sb_printf(&hdr, "%%p_%d: byval(@%s) noalias", li->slot_id, get_pir_agg_type_name(p->ty));
     } else if (li->is_overaligned_byval) {
-      sb_printf(&hdr, "%%p_%d: byval(@%s)", li->slot_id, get_pir_agg_type_name(p->ty));
+      sb_printf(&hdr, "%%p_%d: byval(@%s) noalias", li->slot_id, get_pir_agg_type_name(p->ty));
       int32_t src_al = align_floor_pow2(abi_agg_align(p->ty));
       sb_printf(&ctx.entry_sb, "    memcpy %%loc_%d, %%p_%d, %" PRId64 ", align %d\n",
                 li->slot_id, li->slot_id, li->size, src_al);
@@ -4852,19 +4855,19 @@ int codegen(Obj *prog, FILE *out) {
 
   if (need_mulsc3 && !hashmap_get(&emitted_syms, "__mulsc3")) {
     const char *atn = get_pir_agg_type_name(ty_cfloat);
-    sb_printf(&ext_sb, ".proc extern @__mulsc3 (retbuf(@%s), f32, f32, f32, f32) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__mulsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\"\n", atn);
   }
   if (need_divsc3 && !hashmap_get(&emitted_syms, "__divsc3")) {
     const char *atn = get_pir_agg_type_name(ty_cfloat);
-    sb_printf(&ext_sb, ".proc extern @__divsc3 (retbuf(@%s), f32, f32, f32, f32) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__divsc3 (retbuf(@%s) noalias, f32, f32, f32, f32) : void, cc \"c\"\n", atn);
   }
   if (need_muldc3 && !hashmap_get(&emitted_syms, "__muldc3")) {
     const char *atn = get_pir_agg_type_name(ty_cdouble);
-    sb_printf(&ext_sb, ".proc extern @__muldc3 (retbuf(@%s), f64, f64, f64, f64) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__muldc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\"\n", atn);
   }
   if (need_divdc3 && !hashmap_get(&emitted_syms, "__divdc3")) {
     const char *atn = get_pir_agg_type_name(ty_cdouble);
-    sb_printf(&ext_sb, ".proc extern @__divdc3 (retbuf(@%s), f64, f64, f64, f64) : void, cc \"c\"\n", atn);
+    sb_printf(&ext_sb, ".proc extern @__divdc3 (retbuf(@%s) noalias, f64, f64, f64, f64) : void, cc \"c\"\n", atn);
   }
 
   if (need_atomic_lock_helpers) {

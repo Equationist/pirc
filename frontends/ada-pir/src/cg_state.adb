@@ -2938,13 +2938,13 @@ package body Cg_State is
                if RTI.Kind = TK_Unconstrained_Array
                  or else (RTI.Kind = TK_Constrained_Array and then RTI.Is_Dynamic)
                then
-                  Add_P ("%__ret", "retbuf(" & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ")");
+                  Add_P ("%__ret", "retbuf(" & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ") noalias");
                elsif RTI.Kind = TK_Record or else RTI.Kind = TK_Constrained_Array then
-                  Add_P ("%__ret", "retbuf(" & To_String (RTI.Pir_Type) & ")");
+                  Add_P ("%__ret", "retbuf(" & To_String (RTI.Pir_Type) & ") noalias");
                end if;
             end;
          else
-            Add_P ("%__ret", "ptr");
+            Add_P ("%__ret", "ptr noalias");
          end if;
       end if;
       if not Is_Void_Tree (Spec_Node) then
@@ -2982,7 +2982,7 @@ package body Cg_State is
                               end if;
                            elsif TI.Kind = TK_Record or else TI.Kind = TK_Constrained_Array then
                               if Is_C_Interface and then Mode = DN_IN and then TI.Kind = TK_Record then
-                                 Add_P (PN, "byval(" & To_String (TI.Pir_Type) & ")");
+                                 Add_P (PN, "byval(" & To_String (TI.Pir_Type) & ") noalias");
                               else
                                  Add_P (PN, "ptr");
                               end if;
@@ -2990,7 +2990,11 @@ package body Cg_State is
                                  Add_P (PN & "_con", "i8");
                               end if;
                            elsif Mode = DN_OUT or else Mode = DN_IN_OUT then
-                              Add_P (PN, "ptr");
+                              if not Is_C_Interface and then not Is_Task_Type (Subst_Resolve_Type (Ctx, PT)) then
+                                 Add_P (PN, "ptr noalias");
+                              else
+                                 Add_P (PN, "ptr");
+                              end if;
                            else
                               if Is_C_Interface then
                                  Add_P (PN, To_String (TI.Pir_Type) & C_Param_Ext_Attr (Ctx, PT));

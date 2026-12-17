@@ -803,9 +803,9 @@ pub const PirModule = struct {
                 const tname = try self.getOrRegisterCAbiType(ret_ty);
                 try out.writeAll("retbuf(");
                 try out.writeGlobalSym(tname);
-                try out.writeByte(')');
+                try out.writeAll(") noalias");
             } else {
-                try out.writeAll("ptr");
+                try out.writeAll("ptr noalias");
             }
             first = false;
         }
@@ -820,6 +820,13 @@ pub const PirModule = struct {
                 .none => unreachable,
                 .scalar => |s| {
                     try out.writeAll(s.name());
+                    if (s == .ptr) {
+                        if (std.math.cast(u5, p_idx)) |idx_u5| {
+                            if (fn_info.paramIsNoalias(idx_u5)) {
+                                try out.writeAll(" noalias");
+                            }
+                        }
+                    }
                     if (is_c) try self.writeSmallIntExtParamAttr(out, pty, s);
                 },
                 .aggregate => {
@@ -827,9 +834,9 @@ pub const PirModule = struct {
                         const tname = try self.getOrRegisterCAbiType(pty);
                         try out.writeAll("byval(");
                         try out.writeGlobalSym(tname);
-                        try out.writeByte(')');
+                        try out.writeAll(") noalias");
                     } else {
-                        try out.writeAll("ptr");
+                        try out.writeAll("ptr noalias");
                     }
                 },
             }

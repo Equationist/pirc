@@ -1540,7 +1540,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 			ctx->iptr_ty, P, PA);
 	}
 
-	/* @__c3_slice_eq (%a: byval(@__c3_slice), %b: byval(@__c3_slice), %elem_sz: iptr) : i8, cc "c", zeroext */
+	/* @__c3_slice_eq (%a: byval(@__c3_slice) noalias, %b: byval(@__c3_slice) noalias, %elem_sz: iptr) : i8, cc "c", zeroext */
 	if (ctx->need_slice_eq)
 	{
 		const char *ci = pir_c_int_ty(ctx);
@@ -1548,7 +1548,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", ctx->iptr_ty, ci);
 		pir_ensure_extern_c_func(ctx, "memcmp", msig);
 		pir_buf_printf(&ctx->funcs_buf,
-			".proc @__c3_slice_eq (%%a: byval(@__c3_slice), %%b: byval(@__c3_slice), %%esz: %s) : i8, cc \"c\", zeroext\n"
+			".proc @__c3_slice_eq (%%a: byval(@__c3_slice) noalias, %%b: byval(@__c3_slice) noalias, %%esz: %s) : i8, cc \"c\", zeroext\n"
 			"entry:\n"
 			"    %%al_p = ptr_add.%s %%a, %d\n"
 			"    %%bl_p = ptr_add.%s %%b, %d\n"
@@ -1668,7 +1668,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			pir_buf_append(&ctx->funcs_buf, "    ret null\n.endproc\n\n");
 		}
 
-		/* 2. Emit dispatcher: @__c3_dyn_* ([%retbuf], %self: byval(@__c3_any), %p1, ...) */
+		/* 2. Emit dispatcher: @__c3_dyn_* ([%retbuf], %self: byval(@__c3_any) noalias, %p1, ...) */
 		Signature *sig = &dyn_fn->func_decl.signature;
 		Type *rtype    = pir_lower_type(typeget(sig->rtype));
 		bool ret_agg   = pir_type_is_aggregate(rtype) && !pir_type_is_zst(rtype);
@@ -1681,24 +1681,20 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 		int pe = 0;
 		if (ret_agg)
 		{
-			pir_buf_printf(&ctx->funcs_buf, "%%retbuf: retbuf(@%s)", pir_agg_type_name(ctx, rtype));
+			pir_emit_retbuf_param(ctx, &ctx->funcs_buf, rtype, "%retbuf");
 			pe++;
 		}
 		if (pe++) pir_buf_append(&ctx->funcs_buf, ", ");
-		pir_buf_append(&ctx->funcs_buf, "%self: byval(@__c3_any)");
+		pir_emit_param_decl(ctx, &ctx->funcs_buf, type_any, NULL, "%self");
 		for (int i = 1; i < pcount; i++)
 		{
-			Type *pt = pir_decl_type(sig->params[i]);
+			Decl *pd = sig->params[i];
+			Type *pt = pir_decl_type(pd);
 			if (pir_type_is_zst(pt)) continue;
 			pir_buf_append(&ctx->funcs_buf, ", ");
-			if (pir_type_is_aggregate(pt))
-			{
-				pir_buf_printf(&ctx->funcs_buf, "%%p%d: byval(@%s)", i, pir_agg_type_name(ctx, pt));
-			}
-			else
-			{
-				pir_buf_printf(&ctx->funcs_buf, "%%p%d: %s%s", i, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(ctx, pt));
-			}
+			char pname[32];
+			snprintf(pname, sizeof(pname), "%%p%d", i);
+			pir_emit_param_decl(ctx, &ctx->funcs_buf, pt, pd, pname);
 		}
 		pir_buf_append(&ctx->funcs_buf, ") : ");
 		if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "void, cc \"c\"\n");

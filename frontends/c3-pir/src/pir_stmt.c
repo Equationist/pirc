@@ -2049,7 +2049,9 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 	if (is_retbuf)
 	{
 		f.retbuf_reg = pir_new_reg(&f);
-		pir_buf_printf(&hdr, "%%v%d: retbuf(@%s)", f.retbuf_reg, pir_agg_type_name(ctx, low_ret));
+		char rname[32];
+		snprintf(rname, sizeof(rname), "%%v%d", f.retbuf_reg);
+		pir_emit_retbuf_param(ctx, &hdr, low_ret, rname);
 		emitted_params++;
 	}
 
@@ -2067,14 +2069,9 @@ void pir_emit_function_def(PirContext *ctx, Decl *fn)
 		}
 		if (emitted_params > 0) pir_buf_append(&hdr, ", ");
 		int preg = pir_new_reg(&f);
-		if (pir_type_is_aggregate(pt))
-		{
-			pir_buf_printf(&hdr, "%%v%d: byval(@%s)", preg, pir_agg_type_name(ctx, pt));
-		}
-		else
-		{
-			pir_buf_printf(&hdr, "%%v%d: %s%s", preg, pir_scalar_type_str(ctx, pt), pir_small_int_ext_attr(ctx, pt));
-		}
+		char pname[32];
+		snprintf(pname, sizeof(pname), "%%v%d", preg);
+		pir_emit_param_decl(ctx, &hdr, pt, pd, pname);
 		emitted_params++;
 		dbg_arg_idx++;
 

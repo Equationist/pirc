@@ -579,7 +579,7 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 	pir_buf_putc(b, '(');
 	bool first = true;
 	if (has_retbuf) {
-		pir_buf_printf(b, "retbuf(@%s)", ret_agg);
+		pir_buf_printf(b, "retbuf(@%s) noalias", ret_agg);
 		first = false;
 	}
 
@@ -594,7 +594,7 @@ pir_format_func_sig_body(struct pir_type_reg *reg, struct pir_buf *b,
 			pir_buf_puts(b, "byval(va_list)");
 		} else if (hare_type_is_agg(pt)) {
 			const char *an = pir_type_intern_agg(reg, pt);
-			pir_buf_printf(b, "byval(@%s)", an);
+			pir_buf_printf(b, "byval(@%s) noalias", an);
 		} else {
 			pir_buf_puts(b, pir_vkind_str(hare_scalar_vkind(pt)));
 			const char *ext = hare_abi_ext_attr(pt);
