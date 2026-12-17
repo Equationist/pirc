@@ -1,0 +1,36 @@
+PROGRAM t06 CONTEXT VOID USE standard
+BEGIN
+    { Knuth's Man-or-Boy test: A(10) = -67 }
+    PROC a = (INT k_in, PROC INT x1, x2, x3, x4, x5) INT:
+    BEGIN
+        INT k := k_in;
+        PROC b = INT:
+        BEGIN
+            k -:= 1;
+            a(k, b, x1, x2, x3, x4)
+        END;
+        IF k <= 0 THEN x4 + x5 ELSE b FI
+    END;
+
+    PROC c1 = INT: 1;
+    PROC c0 = INT: 0;
+    PROC cm1 = INT: -1;
+
+    FOR n FROM 0 TO 10 DO
+        print_int(a(n, c1, cm1, cm1, c1, c0)); space
+    OD;
+    newline;
+
+    { Escaping closure returning a counter }
+    PROC make_adder = (INT base) PROC (INT) INT:
+    BEGIN
+        INT captured := base;
+        (INT delta) INT: (captured +:= delta; captured)
+    END;
+
+    PROC (INT) INT add10 = make_adder(10);
+    print_int(add10(5)); space;
+    print_int(add10(7)); space;
+    print_int(add10(3)); newline
+END
+FINISH

@@ -918,6 +918,12 @@ static void emit_store_to_addr_align(PirEmit *e, const char *ptr_reg, Type *dst_
     }
     if (is_agg_type(dst_ty)) {
         if (dst_ty->size > 0) {
+            if (dst_ty->kind == TY_SLICE && rhs.ty && rhs.ty->kind == TY_PTR &&
+                (!rhs.ty->elem || rhs.ty->elem->kind == TY_VOID)) {
+                sb_printf(&e->cur_body_buf, "    memset %s, 0, %" PRIu64 ", align %" PRIu64 "\n",
+                          ptr_reg, dst_ty->size, al);
+                return;
+            }
             uint64_t copy_sz = dst_ty->size;
             if (rhs.ty && is_agg_type(rhs.ty)) {
                 sema_compute_layout(e->sema, rhs.ty);

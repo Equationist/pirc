@@ -1,0 +1,19 @@
+DECS t10_mod CONTEXT VOID:
+
+INT counter := 100;
+
+PROC bump = (INT d) INT:
+BEGIN
+    counter +:= d;
+    counter
+END;
+
+PROC fib = (INT n) INT:
+    IF n <= 1 THEN n ELSE fib(n - 1) + fib(n - 2) FI;
+
+INT magic = 1337;
+
+SKIP
+
+KEEP counter, bump, fib, magic
+FINISH

@@ -1,0 +1,9 @@
+PROGRAM t10_use CONTEXT VOID USE standard, t10_mod
+BEGIN
+    print_int(magic); space;
+    print_int(counter); space;
+    print_int(bump(25)); space;
+    print_int(bump(15)); space;
+    print_int(fib(10)); newline
+END
+FINISH

@@ -1,0 +1,46 @@
+Crown Copyright, (c) 1985-1995 Defence Research Agency (DRA), Malvern, UK
+
+This directory contains sources adapted from the ELLA2000 Algol 68RS compiler
+(`ctrans`, https://github.com/NevilleDNZ/ella2000-mirror/tree/trunk/ctrans),
+originally developed by the Royal Signals and Radar Establishment (RSRE) /
+Defence Research Agency (DRA), Malvern, UK.
+
+Original DRA License Legend (preserved verbatim per clause (a)):
+
+    ************************************************************************
+    This Program is the property of the Secretary of State for Defence
+    (United Kingdom) acting through the Defence Research Agency (DRA). Use,
+    reproduction, production of amended versions and/or transfer of this
+    Program is permitted provided that:
+
+  (a)  this legend be preserved on any such reproduction and amended version,
+  (b)  any amended version of this Program be clearly marked to show the
+       nature of the amendment and of the name of the amending organisation,
+  and
+  (c)  any recipient of such reproduction or amended version accept the
+       conditions set out in this legend.
+
+                         Crown Copyright, (c)   1993
+
+                             All rights reserved.
+
+    The Secretary of State for Defence (United Kingdom) acting through his
+    Defence Research Agency (DRA) gives no warranty that any element of the
+    Software is suitable for any purpose and he shall not be liable for any
+    loss or damage including loss or damage resulting in injury or death
+    howsoever caused which results from the use of the Software, or any
+    developments adaptions modifications translations and enhancements
+    thereof.
+
+    The original authors may be contacted via email on ella@dra.hmg.gb or by
+    writing to ELLA Office, DRA, St Andrews Road, Malvern, Worcs WR14 3PS, UK.
+    ************************************************************************
+
+Amendment Notice (per clause (b)):
+  Amended by the PIRC project (2026) to integrate the RSRE Algol 68RS frontend
+  (`rscompiler.a68`) with a Portable Intermediate Representation (PIR v1.0.0)
+  backend (`a68_to_pir.c`), C99 runtime (`a68_pir_rt.c`), CLI driver
+  (`a68_driver.c`), and pure-PML self-hosting bootstrap (`boot/algol68.pml`).
+  New files written for PIRC (`a68_front.a68`, `a68_to_pir.{c,h}`,
+  `a68_driver.c`, `a68_pir_rt.c`, `Makefile`, `boot/algol68.pml`, and tests)
+  are licensed under the MIT License.

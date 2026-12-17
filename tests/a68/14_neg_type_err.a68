@@ -1,0 +1,6 @@
+PROGRAM t14_neg_type_err CONTEXT VOID
+BEGIN
+    INT x := "not an int";
+    SKIP
+END
+FINISH

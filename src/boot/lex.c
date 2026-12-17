@@ -182,7 +182,7 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
     char buf[128];
     size_t j = 0;
     for (size_t i = 0; i < len && j + 1 < sizeof(buf); i++) {
-        if (s[i] != '_') buf[j++] = s[i];
+        if (s[i] != '_' && s[i] != ' ') buf[j++] = s[i];
     }
     buf[j] = '\0';
     if (buf[0] == '$') {
@@ -199,6 +199,20 @@ static int64_t parse_int_literal(const char *s, size_t len, bool octal_leading_z
     }
     if (buf[0] == '%') {
         return (int64_t)strtoull(buf + 1, NULL, 2);
+    }
+    /* Algol 68 radix literal: 2r..., 4r..., 8r..., 16r... */
+    char *rpos = strchr(buf, 'r');
+    if (rpos && rpos > buf && rpos[1] != '\0') {
+        bool digits_before = true;
+        for (const char *p = buf; p < rpos; p++) {
+            if (!isdigit((unsigned char)*p)) { digits_before = false; break; }
+        }
+        if (digits_before) {
+            long base = strtol(buf, NULL, 10);
+            if (base == 2 || base == 4 || base == 8 || base == 16) {
+                return (int64_t)strtoull(rpos + 1, NULL, (int)base);
+            }
+        }
     }
     /* Ada based literal: base#digits# (e.g. 16#FF#, 2#1010#) */
     char *hash1 = strchr(buf, '#');
@@ -287,6 +301,24 @@ static int32_t find_type_keyword(const PmlSpec *spec, const char *canon) {
 static bool starts_with(const char *s, const char *prefix) {
     size_t len = strlen(prefix);
     return len > 0 && strncmp(s, prefix, len) == 0;
+}
+
+static bool match_comment_delim(const char *src, size_t pos, const char *delim) {
+    size_t dlen = strlen(delim);
+    if (dlen == 0 || strncmp(src + pos, delim, dlen) != 0) return false;
+    if (isalpha((unsigned char)delim[0])) {
+        bool up = isupper((unsigned char)delim[0]) != 0;
+        if (pos > 0 && isalpha((unsigned char)src[pos - 1]) &&
+            ((isupper((unsigned char)src[pos - 1]) != 0) == up)) {
+            return false;
+        }
+        bool end_up = isupper((unsigned char)delim[dlen - 1]) != 0;
+        if (isalpha((unsigned char)src[pos + dlen]) &&
+            ((isupper((unsigned char)src[pos + dlen]) != 0) == end_up)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* ========================================================================= */
@@ -573,15 +605,15 @@ bool boot_lex_source(PmlSpec *spec, const char *src, const char *filename,
             const BlockCommentSpec *bc = &lx->block_comments[c];
             size_t olen = strlen(bc->open);
             size_t clen = strlen(bc->close);
-            if (starts_with(src + i, bc->open)) {
+            if (match_comment_delim(src, i, bc->open)) {
                 uint32_t sline = line, scol = col;
                 i += olen; col += (uint32_t)olen;
                 int depth = 1;
                 while (src[i] && depth > 0) {
-                    if (bc->nested && starts_with(src + i, bc->open)) {
+                    if (bc->nested && match_comment_delim(src, i, bc->open)) {
                         depth++;
                         i += olen; col += (uint32_t)olen;
-                    } else if (starts_with(src + i, bc->close)) {
+                    } else if (match_comment_delim(src, i, bc->close)) {
                         depth--;
                         i += clen; col += (uint32_t)clen;
                     } else {

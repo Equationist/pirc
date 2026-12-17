@@ -1,0 +1,27 @@
+PROGRAM t09 CONTEXT VOID USE standard
+BEGIN
+    VECTOR[]CHAR h = "Hello", w = "World";
+    VECTOR[]CHAR hw = h + ", " + w + "!";
+    print_str(hw); newline;
+
+    VECTOR[]CHAR rep = 3 * "ab";
+    print_str(rep); space;
+    print_bool("abc" = "abc"); space;
+    print_bool("abc" /= "abd"); space;
+    print_bool("abc" < "abd"); space;
+    print_bool("abd" >= "abc"); newline;
+
+    FLEX VECTOR[0]CHAR buf := "";
+    "cd" PLUSTO buf;
+    "ab" PLUSTO buf;
+    print_str(buf); newline;
+
+    CHAR ch = REPR (ABS "A" + 2);
+    print_char(ch); space;
+    print_int(ABS ch); newline;
+
+    print_str(whole(42, 4)); print_char("|");
+    print_str(whole(-7, 0)); print_char("|");
+    print_str(fixed(3.14159, 0, 3)); newline
+END
+FINISH

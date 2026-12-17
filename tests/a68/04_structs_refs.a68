@@ -1,0 +1,34 @@
+PROGRAM t04 CONTEXT VOID USE standard
+BEGIN
+    MODE NODE = STRUCT(INT val, REF NODE left, right);
+    REF NODE nilnode = NIL;
+
+    PROC insert = (REF REF NODE root, INT v) VOID:
+    IF root IS nilnode THEN
+        root := HEAP NODE := (v, NIL, NIL)
+    ELIF v < val OF root THEN
+        insert(left OF root, v)
+    ELIF v > val OF root THEN
+        insert(right OF root, v)
+    FI;
+
+    PROC inorder = (REF NODE n) VOID:
+    IF n ISNT nilnode THEN
+        inorder(left OF n);
+        print_int(val OF n); space;
+        inorder(right OF n)
+    FI;
+
+    REF NODE tree := NIL;
+    VECTOR[7]INT keys := (50, 30, 70, 20, 40, 60, 80);
+    FOR i TO UPB keys DO insert(tree, keys[i]) OD;
+    inorder(tree); newline;
+
+    { Pointer identity IS / ISNT }
+    INT x := 10, y := 10;
+    REF INT rx = x, ry = y, rx2 = x;
+    print_bool(rx IS rx2); space;
+    print_bool(rx IS ry); space;
+    print_bool(rx ISNT ry); newline
+END
+FINISH

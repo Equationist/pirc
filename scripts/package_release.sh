@@ -87,7 +87,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     fi
 
     echo "[release] Building native macOS ARM64 core + adapted frontends..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir p5-pir
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir p5-pir a68-pir
 
     # 1. Core backend-only tarball
     package_core_tarball "$TRIPLE" "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST"
@@ -99,6 +99,7 @@ if [ "$MODE" = "macos-arm64" ]; then
        "$ROOT/frontends/m2-pir/bin/m2-pir" \
        "$ROOT/frontends/oberon-pir/bin/oberon-pir" \
        "$ROOT/frontends/p5-pir/bin/p5-pir" \
+       "$ROOT/frontends/a68-pir/bin/a68-pir" \
        "$STAGE/bin/"
     chmod 755 "$STAGE/bin/"*
 
@@ -152,6 +153,13 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp "$ROOT/frontends/p5-pir/build/runtime/$TRIPLE/libp5rt.a" "$STAGE/lib/p5-pir/"
     cp "$ROOT/frontends/p5-pir/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
 
+    # a68-pir stdlib (standard.a68m + liba68stdlib.a + liba68rt.a + runtime source)
+    mkdir -p "$STAGE/lib/a68-pir/stdlib" "$STAGE/lib/a68-pir/runtime"
+    cp "$ROOT/frontends/a68-pir/build/stdlib/$TRIPLE/standard.a68m" "$STAGE/lib/a68-pir/stdlib/"
+    cp "$ROOT/frontends/a68-pir/build/stdlib/$TRIPLE/liba68stdlib.a" "$STAGE/lib/a68-pir/"
+    cp "$ROOT/frontends/a68-pir/build/runtime/$TRIPLE/liba68rt.a" "$STAGE/lib/a68-pir/"
+    cp "$ROOT/frontends/a68-pir/runtime/a68_pir_rt.c" "$STAGE/lib/a68-pir/runtime/"
+
     package_tarball_named "$PKG" "$STAGE"
     exit 0
 fi
@@ -178,9 +186,9 @@ if [ "$MODE" = "linux-x64" ]; then
     mkdir -p "$STAGE/lib/cc-pir"
     cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
 
-    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir, p5-pir) exist
-    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir, p5-pir are built for cross-emission..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir p5-pir
+    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir, p5-pir, a68-pir) exist
+    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir, p5-pir, a68-pir are built for cross-emission..."
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir p5-pir a68-pir
 
     # Copy static core + cc-pir binaries built by Makefile
     cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" "$LX64_BIN/cc-pir" \
@@ -329,6 +337,37 @@ EOF
         -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_pic.o"
     make_elf_archive "$STAGE/lib/p5-pir/libp5rt.a" "$P5_W/p5_pir_rt_pic.o" "$P5_W/pir_rt_pic.o"
     cp "$P5_DIR/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
+
+    # ---- 2c. Cross-build static Linux x86_64 a68-pir + stdlib + liba68rt.a ----
+    echo "[release] Cross-building static Linux x86_64 a68-pir + stdlib + runtime..."
+    A68_W="$WORK/a68"
+    mkdir -p "$A68_W"
+    A68_DIR="$ROOT/frontends/a68-pir"
+    A68_HOST="$A68_DIR/bin/a68-pir"
+    "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$A68_W" "$A68_DIR/src/rscompiler.a68" -o "$A68_W/rscompiler.pir"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/rscompiler.pir" -o "$A68_W/rscompiler.o"
+    "$A68_HOST" --target="$PIR_TRIPLE" -I "$A68_W" "$A68_DIR/src/a68_pir.a68" -o "$A68_W/a68_pir.pir"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/a68_pir.pir" -o "$A68_W/a68_pir.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$A68_DIR/runtime/a68_pir_rt.c" -o "$A68_W/a68_pir_rt_static.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$A68_W/pir_rt_static.o"
+    "$LINK_WRAP" "$A68_W/rscompiler.o" "$A68_W/a68_pir.o" "$A68_W/a68_pir_rt_static.o" "$A68_W/pir_rt_static.o" -o "$STAGE/bin/a68-pir"
+
+    mkdir -p "$STAGE/lib/a68-pir/stdlib" "$STAGE/lib/a68-pir/runtime"
+    "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$STAGE/lib/a68-pir/stdlib" "$A68_DIR/stdlib/standard.a68" -o "$A68_W/standard.pir"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/standard.pir" -o "$A68_W/standard.o"
+    make_elf_archive "$STAGE/lib/a68-pir/liba68stdlib.a" "$A68_W/standard.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$A68_DIR/runtime/a68_pir_rt.c" -o "$A68_W/a68_pir_rt_pic.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$A68_W/pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/a68-pir/liba68rt.a" "$A68_W/a68_pir_rt_pic.o" "$A68_W/pir_rt_pic.o"
+    cp "$A68_DIR/runtime/a68_pir_rt.c" "$STAGE/lib/a68-pir/runtime/"
 
     # ---- 3. Cross-build static Linux x86_64 ada-pir (10 Ada/DIANA tools + runtime) ----
     echo "[release] Cross-building static Linux x86_64 ada-pir + DIANA tools..."

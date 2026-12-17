@@ -70,6 +70,10 @@ a.out
 /frontends/p5-pir/bin/
 /frontends/p5-pir/build/
 
+# Frontends: a68-pir build outputs
+/frontends/a68-pir/bin/
+/frontends/a68-pir/build/
+
 # Frontends: dmd-pir build outputs & fetched upstream DMD
 /frontends/dmd-pir/bin/
 /frontends/dmd-pir/build/

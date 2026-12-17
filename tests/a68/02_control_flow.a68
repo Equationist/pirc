@@ -1,0 +1,51 @@
+PROGRAM t02 CONTEXT VOID USE standard
+BEGIN
+    { IF / ELIF / ELSE / FI and brief form }
+    FOR i FROM -1 TO 2 DO
+        INT r = IF i < 0 THEN -10 ELIF i = 0 THEN 0 ELIF i = 1 THEN 10 ELSE 20 FI;
+        print_int(r); space
+    OD;
+    newline;
+
+    INT b = (3 > 2 | 42 | 99);
+    print_int(b); space;
+
+    { CASE / OUT / ESAC }
+    FOR k FROM 0 TO 4 DO
+        INT c = CASE k IN 100, 200, 300 OUT -1 ESAC;
+        print_int(c); space
+    OD;
+    newline;
+
+    { FOR / FROM / BY / TO / WHILE / DO / OD }
+    INT sum := 0;
+    FOR i FROM 10 BY -2 TO 2 WHILE i > 3 DO sum +:= i OD;
+    print_int(sum); space;
+
+    { FORALL over vector }
+    VECTOR[5]INT arr := (2, 4, 6, 8, 10);
+    INT prod := 0;
+    FORALL el IN arr DO prod +:= el OD;
+    print_int(prod); space;
+
+    { ANDTH / OREL short-circuiting }
+    INT hits := 0;
+    PROC bump = (BOOL res) BOOL: (hits +:= 1; res);
+    BOOL r1 = FALSE ANDTH bump(TRUE);
+    BOOL r2 = TRUE OREL bump(FALSE);
+    BOOL r3 = TRUE ANDTH bump(TRUE);
+    print_bool(r1); space; print_bool(r2); space; print_bool(r3); space;
+    print_int(hits); newline;
+
+    { EXIT completers & enquiry-clause declarations }
+    INT ex =
+        IF INT t = 7 * 6; t = 42 THEN
+            t + 1 EXIT
+        skip_lab:
+            999
+        ELSE
+            0
+        FI;
+    print_int(ex); newline
+END
+FINISH

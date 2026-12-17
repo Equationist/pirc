@@ -1,0 +1,82 @@
+DECS standard CONTEXT VOID:
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Algol 68RS Standard Prelude / Library for a68-pir.
+  Provides transput, string formatting, math intrinsics, and standard constants. }
+
+PROC (INT) VOID rt_print_int = ALIEN "__a68_print_int";
+PROC (REAL) VOID rt_print_real = ALIEN "__a68_print_real";
+PROC (BOOL) VOID rt_print_bool = ALIEN "__a68_print_bool";
+PROC (CHAR) VOID rt_print_char = ALIEN "__a68_print_char";
+PROC (VECTOR[]CHAR) VOID rt_print_str = ALIEN "__a68_print_str";
+PROC (BITS) VOID rt_print_bits = ALIEN "__a68_print_bits";
+PROC (REAL, REAL) VOID rt_print_compl = ALIEN "__a68_print_compl";
+PROC VOID rt_newline = ALIEN "__a68_print_newline";
+PROC VOID rt_space = ALIEN "__a68_print_space";
+
+PROC INT rt_read_int = ALIEN "__a68_read_int";
+PROC REAL rt_read_real = ALIEN "__a68_read_real";
+PROC CHAR rt_read_char = ALIEN "__a68_read_char";
+PROC BOOL rt_read_bool = ALIEN "__a68_read_bool";
+PROC VECTOR[]CHAR rt_read_line = ALIEN "__a68_read_line";
+
+PROC (INT, INT) VECTOR[]CHAR rt_whole = ALIEN "__a68_whole";
+PROC (REAL, INT, INT) VECTOR[]CHAR rt_fixed = ALIEN "__a68_fixed";
+PROC (REAL, INT, INT, INT) VECTOR[]CHAR rt_float = ALIEN "__a68_float";
+
+PROC (REAL) REAL rt_sin = ALIEN "__a68_sin";
+PROC (REAL) REAL rt_cos = ALIEN "__a68_cos";
+PROC (REAL) REAL rt_tan = ALIEN "__a68_tan";
+PROC (REAL) REAL rt_arcsin = ALIEN "__a68_arcsin";
+PROC (REAL) REAL rt_arccos = ALIEN "__a68_arccos";
+PROC (REAL) REAL rt_arctan = ALIEN "__a68_arctan";
+PROC (REAL) REAL rt_exp = ALIEN "__a68_exp";
+PROC (REAL) REAL rt_ln = ALIEN "__a68_ln";
+PROC (REAL) REAL rt_sqrt = ALIEN "__a68_sqrt";
+PROC REAL rt_random = ALIEN "__a68_random";
+
+PROC print_int = (INT v) VOID: rt_print_int(v);
+PROC print_real = (REAL v) VOID: rt_print_real(v);
+PROC print_bool = (BOOL v) VOID: rt_print_bool(v);
+PROC print_char = (CHAR c) VOID: rt_print_char(c);
+PROC print_str = (VECTOR[]CHAR s) VOID: rt_print_str(s);
+PROC print_bits = (BITS b) VOID: rt_print_bits(b);
+PROC print_compl = (COMPL z) VOID: rt_print_compl(RE z, IM z);
+PROC newline = VOID: rt_newline;
+PROC space = VOID: rt_space;
+
+PROC read_int = INT: rt_read_int;
+PROC read_real = REAL: rt_read_real;
+PROC read_char = CHAR: rt_read_char;
+PROC read_bool = BOOL: rt_read_bool;
+PROC read_line = VECTOR[]CHAR: rt_read_line;
+
+PROC whole = (INT v, INT width) VECTOR[]CHAR: rt_whole(v, width);
+PROC fixed = (REAL v, INT width, INT after) VECTOR[]CHAR: rt_fixed(v, width, after);
+PROC float = (REAL v, INT width, INT after, INT expw) VECTOR[]CHAR: rt_float(v, width, after, expw);
+
+PROC sin = (REAL x) REAL: rt_sin(x);
+PROC cos = (REAL x) REAL: rt_cos(x);
+PROC tan = (REAL x) REAL: rt_tan(x);
+PROC arcsin = (REAL x) REAL: rt_arcsin(x);
+PROC arccos = (REAL x) REAL: rt_arccos(x);
+PROC arctan = (REAL x) REAL: rt_arctan(x);
+PROC exp = (REAL x) REAL: rt_exp(x);
+PROC ln = (REAL x) REAL: rt_ln(x);
+PROC sqrt = (REAL x) REAL: rt_sqrt(x);
+PROC random = REAL: rt_random;
+
+REAL pi = 3.14159265358979323846;
+INT max_int = 9223372036854775807;
+REAL max_real = 1.7976931348623157e308;
+
+SKIP
+
+KEEP print_int, print_real, print_bool, print_char, print_str,
+     print_bits, print_compl, newline, space,
+     read_int, read_real, read_char, read_bool, read_line,
+     whole, fixed, float,
+     sin, cos, tan, arcsin, arccos, arctan, exp, ln, sqrt, random,
+     pi, max_int, max_real
+FINISH

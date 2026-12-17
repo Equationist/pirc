@@ -1,0 +1,33 @@
+PROGRAM t11 CONTEXT VOID USE standard
+BEGIN
+    { Local forward and backward GOTO }
+    BEGIN
+        INT acc := 0, i := 1;
+    loop:
+        IF i > 5 THEN GOTO done_local FI;
+        acc +:= i;
+        i +:= 1;
+        GOTO loop;
+    done_local:
+        print_int(acc); space
+    END;
+
+    { Non-local GOTO unwinding through nested PROC calls }
+    PROC search = (INT target) INT:
+    BEGIN
+        INT found := -1;
+        PROC level2 = (INT x) VOID:
+            IF x = target THEN found := x * 10; GOTO escaped FI;
+        PROC level1 = (INT n) VOID:
+            FOR k TO n DO level2(k) OD;
+
+        level1(20);
+        found := -999;
+    escaped:
+        found
+    END;
+
+    print_int(search(7)); space;
+    print_int(search(25)); newline
+END
+FINISH

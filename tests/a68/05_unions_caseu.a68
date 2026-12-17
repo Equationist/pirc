@@ -1,0 +1,42 @@
+PROGRAM t05 CONTEXT VOID USE standard
+BEGIN
+    MODE NUM = UNION(INT, REAL);
+    MODE VAL = UNION(INT, REAL, BOOL, VECTOR[]CHAR);
+
+    PROC describe = (VAL v) VOID:
+    CASE v IN
+    (INT n): (print_str("I:"); print_int(n)),
+    (BOOL b): (print_str("B:"); print_bool(b)),
+    (VECTOR[]CHAR s): (print_str("S:"); print_str(s))
+    OUT print_str("OTHER")
+    ESAC;
+
+    VAL v1 := 42;
+    VAL v2 := TRUE;
+    VAL v3 := "hi";
+    VAL v4 := 2.5;
+    describe(v1); space;
+    describe(v2); space;
+    describe(v3); space;
+    describe(v4); newline;
+
+    { Sub-union widening (uniteu) and sub-union conformity }
+    NUM n1 := 77;
+    VAL widened := n1;
+    CASE widened IN
+    (NUM nm):
+        CASE nm IN
+        (INT i): (print_str("SUB-I:"); print_int(i)),
+        (REAL r): (print_str("SUB-R:"); print_int(ENTIER r))
+        ESAC
+    OUT print_str("FAIL")
+    ESAC;
+    newline;
+
+    { BIOP 99 tag inspection }
+    OP (REF VAL) REF INT TAGOF = BIOP 99;
+    print_int(TAGOF v1); space;
+    print_int(TAGOF v2); space;
+    print_int(TAGOF v3); newline
+END
+FINISH

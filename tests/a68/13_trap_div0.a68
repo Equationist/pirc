@@ -1,0 +1,6 @@
+PROGRAM t13_trap_div0 CONTEXT VOID USE standard
+BEGIN
+    INT x := 10, z := 0;
+    print_int(x OVER z); newline
+END
+FINISH

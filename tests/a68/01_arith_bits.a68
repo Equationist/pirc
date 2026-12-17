@@ -1,0 +1,35 @@
+PROGRAM t01 CONTEXT VOID USE standard
+BEGIN
+    INT a := 17, b := 5;
+    print_int(a + b); space;
+    print_int(a - b); space;
+    print_int(a * b); space;
+    print_int(a OVER b); space;
+    print_int(a MOD b); space;
+    print_int((-17) MOD 5); space;
+    print_int(2 ** 10); newline;
+
+    INT x := 10;
+    x PLUSAB 5; x MINUSAB 3; x TIMESAB 4; x OVERAB 6; x MODAB 5;
+    print_int(x); space;
+    print_int(SIGN (-42)); space;
+    print_int(SIGN 0); space;
+    print_int(SIGN 99); space;
+    print_bool(ODD 7); space;
+    print_bool(ODD 8); space;
+    print_int(ABS (-123)); newline;
+
+    SHORT INT sa := SHORTEN 100, sb := SHORTEN 23;
+    print_int(LENG (sa + sb)); space;
+    print_int(LENG (sa OVER sb)); newline;
+
+    BITS u = 16r0f0f, v = 16r00ff;
+    print_int(ABS (u AND v)); space;
+    print_int(ABS (u OR v)); space;
+    print_int(ABS ((BIN 1 SHL 8) SHR 3)); space;
+    print_bool(v <= (u OR v)); space;
+    print_bool(u <= v); space;
+    print_bool(64 ELEM BIN 1); space;
+    print_bool(63 ELEM BIN 1); newline
+END
+FINISH

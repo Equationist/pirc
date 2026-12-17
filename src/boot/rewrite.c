@@ -1884,9 +1884,25 @@ typedef struct HoistCtx {
     NodeVec hoisted_funcs;
     uint32_t lambda_counter;
     uint32_t static_counter;
+    uint32_t nested_fn_counter;
+    const char *seen_fns[512];
+    uint32_t n_seen_fns;
     StaticBind static_map[512];
     uint32_t n_statics;
 } HoistCtx;
+
+static bool hoist_fn_seen(const HoistCtx *ctx, const char *name) {
+    for (uint32_t i = 0; i < ctx->n_seen_fns; i++) {
+        if (match_exact_name(ctx->spec, ctx->seen_fns[i], name)) return true;
+    }
+    return false;
+}
+
+static void hoist_fn_mark(HoistCtx *ctx, const char *name) {
+    if (ctx->n_seen_fns < 512) {
+        ctx->seen_fns[ctx->n_seen_fns++] = name;
+    }
+}
 
 static const char *hoist_lookup_static(const HoistCtx *ctx, const char *name) {
     for (int32_t i = (int32_t)ctx->n_statics - 1; i >= 0; i--) {
@@ -1979,6 +1995,7 @@ static void cap_scan_rec(PmlSpec *spec, const Node *n, CapVar *vars, uint32_t n_
     }
     if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
         uint32_t ns = n_shadows;
+        bool cap_scope = is_root_block || (!in_nested && has_nested_func_rec(n));
         const Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
         if (stmts && stmts->kind == NODE_LIST) {
             for (uint32_t i = 0; i < stmts->nkids; i++) {
@@ -1988,7 +2005,7 @@ static void cap_scan_rec(PmlSpec *spec, const Node *n, CapVar *vars, uint32_t n_
                     if (st->nkids > 2 && st->kids[2]) {
                         cap_scan_rec(spec, st->kids[2], vars, n_vars, in_nested, false, shadows, ns);
                     }
-                    if ((in_nested || !is_root_block) && st->nkids > 0 && st->kids[0] && st->kids[0]->tag && ns < 512) {
+                    if ((in_nested || !cap_scope) && st->nkids > 0 && st->kids[0] && st->kids[0]->tag && ns < 512) {
                         shadows[ns++] = st->kids[0]->tag;
                     }
                 } else {
@@ -2088,6 +2105,7 @@ static Node *cap_rewrite_rec(PmlSpec *spec, Node *n, const CapVar *vars, uint32_
     }
     if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
         uint32_t ns = n_shadows;
+        bool cap_scope = is_root_block || (!in_nested && has_nested_func_rec(n));
         Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
         if (stmts && stmts->kind == NODE_LIST) {
             for (uint32_t i = 0; i < stmts->nkids; i++) {
@@ -2099,7 +2117,7 @@ static Node *cap_rewrite_rec(PmlSpec *spec, Node *n, const CapVar *vars, uint32_
                         st->kids[2] = cap_rewrite_rec(spec, st->kids[2], vars, n_vars, disp_name, fr_var,
                                                       in_nested, false, shadows, ns);
                     }
-                    if (!in_nested && is_root_block) {
+                    if (!in_nested && cap_scope) {
                         int32_t idx = cap_find_var(spec, vars, n_vars, lnm);
                         if (idx >= 0 && !vars[idx].is_param && vars[idx].captured) {
                             if (st->kids[2] && st->kids[2]->kind != NODE_NONE) {
@@ -2114,7 +2132,7 @@ static Node *cap_rewrite_rec(PmlSpec *spec, Node *n, const CapVar *vars, uint32_
                             }
                             continue;
                         }
-                    } else if ((in_nested || !is_root_block) && ns < 512) {
+                    } else if ((in_nested || !cap_scope) && ns < 512) {
                         shadows[ns++] = lnm;
                     }
                 } else {
@@ -2155,6 +2173,38 @@ static Node *cap_rewrite_rec(PmlSpec *spec, Node *n, const CapVar *vars, uint32_
     return n;
 }
 
+static void cap_collect_lets_rec(PmlSpec *spec, Node *n, CapVar *vars, uint32_t *n_vars) {
+    if (!n || *n_vars >= 256) return;
+    if (n->kind == NODE_FUNC || n->kind == NODE_LAMBDA) return;
+    if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
+        if (!has_nested_func_rec(n)) return;
+        Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (stmts && stmts->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < stmts->nkids && *n_vars < 256; i++) {
+                Node *st = stmts->kids[i];
+                if (!st) continue;
+                if (st->kind == NODE_LET && st->nkids >= 2 && st->kids[0] && st->kids[0]->tag &&
+                    st->kids[1] && st->kids[1]->kind != NODE_TY_INFER && st->kids[1]->kind != NODE_NONE) {
+                    if (cap_find_var(spec, vars, *n_vars, st->kids[0]->tag) < 0) {
+                        vars[*n_vars].name = st->kids[0]->tag;
+                        vars[*n_vars].ty_node = st->kids[1];
+                        vars[*n_vars].is_param = false;
+                        vars[*n_vars].is_byref = false;
+                        vars[*n_vars].captured = false;
+                        (*n_vars)++;
+                    }
+                } else {
+                    cap_collect_lets_rec(spec, st, vars, n_vars);
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n->nkids && *n_vars < 256; i++) {
+        if (n->kids[i]) cap_collect_lets_rec(spec, n->kids[i], vars, n_vars);
+    }
+}
+
 static void capture_func_frame(HoistCtx *ctx, Node *fn) {
     if (!fn || fn->kind != NODE_FUNC || fn->nkids < 4 || !fn->kids[3]) return;
     if (!has_nested_func_rec(fn->kids[3])) return;
@@ -2185,22 +2235,8 @@ static void capture_func_frame(HoistCtx *ctx, Node *fn) {
         }
     }
 
-    /* Collect direct local Let declarations in fn's body block */
-    Node *stmts = body->kids[0];
-    for (uint32_t i = 0; i < stmts->nkids && n_vars < 256; i++) {
-        Node *st = stmts->kids[i];
-        if (st && st->kind == NODE_LET && st->nkids >= 2 && st->kids[0] && st->kids[0]->tag &&
-            st->kids[1] && st->kids[1]->kind != NODE_TY_INFER && st->kids[1]->kind != NODE_NONE) {
-            if (cap_find_var(ctx->spec, vars, n_vars, st->kids[0]->tag) < 0) {
-                vars[n_vars].name = st->kids[0]->tag;
-                vars[n_vars].ty_node = st->kids[1];
-                vars[n_vars].is_param = false;
-                vars[n_vars].is_byref = false;
-                vars[n_vars].captured = false;
-                n_vars++;
-            }
-        }
-    }
+    /* Collect local Let declarations in fn's body and inner blocks containing nested Funcs */
+    cap_collect_lets_rec(ctx->spec, body, vars, &n_vars);
     if (n_vars == 0) return;
 
     const char *shadows[512];
@@ -2389,6 +2425,32 @@ static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
         uint32_t saved_statics = ctx->n_statics;
         Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
         if (stmts && stmts->kind == NODE_LIST) {
+            /* Prescan direct nested Func declarations in this block and disambiguate
+               any that collide with an already-defined function name. */
+            for (uint32_t i = 0; i < stmts->nkids; i++) {
+                Node *st = stmts->kids[i];
+                if (st && st->kind == NODE_FUNC && st->nkids > 0 && st->kids[0] && st->kids[0]->tag) {
+                    const char *fnm = st->kids[0]->tag;
+                    if (hoist_fn_seen(ctx, fnm)) {
+                        const char *uniq = intern_fmt(&ctx->spec->intern, "__nested_%u_%s",
+                                                      ctx->nested_fn_counter++, fnm);
+                        st->kids[0] = node_str(a, uniq);
+                        hoist_fn_mark(ctx, uniq);
+                        if (ctx->n_statics < 512) {
+                            ctx->static_map[ctx->n_statics].local_name = fnm;
+                            ctx->static_map[ctx->n_statics].global_name = uniq;
+                            ctx->n_statics++;
+                        }
+                    } else {
+                        hoist_fn_mark(ctx, fnm);
+                        if (ctx->n_statics < 512) {
+                            ctx->static_map[ctx->n_statics].local_name = fnm;
+                            ctx->static_map[ctx->n_statics].global_name = NULL;
+                            ctx->n_statics++;
+                        }
+                    }
+                }
+            }
             for (uint32_t i = 0; i < stmts->nkids; i++) {
                 Node *st = stmts->kids[i];
                 if (!st) continue;
@@ -2546,6 +2608,86 @@ static Node *hoist_walk(HoistCtx *ctx, Node *n, bool in_block) {
     return n;
 }
 
+typedef struct LblRename {
+    const char *orig;
+    const char *uniq;
+} LblRename;
+
+static const char *lbl_lookup(PmlSpec *spec, const LblRename *stk, uint32_t n, const char *name) {
+    for (int32_t i = (int32_t)n - 1; i >= 0; i--) {
+        if (match_exact_name(spec, stk[i].orig, name)) return stk[i].uniq;
+    }
+    return NULL;
+}
+
+static bool func_has_dup_labels_rec(PmlSpec *spec, const Node *n, const char **seen, uint32_t *nseen) {
+    if (!n || n->kind == NODE_FUNC || n->kind == NODE_LAMBDA) return false;
+    if (n->kind == NODE_LABEL && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+        const char *nm = n->kids[0]->tag;
+        for (uint32_t i = 0; i < *nseen; i++) {
+            if (match_exact_name(spec, seen[i], nm)) return true;
+        }
+        if (*nseen < 256) seen[(*nseen)++] = nm;
+        return false;
+    }
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i] && func_has_dup_labels_rec(spec, n->kids[i], seen, nseen)) return true;
+    }
+    return false;
+}
+
+static void rename_block_labels_rec(PmlSpec *spec, Node *n, LblRename *stk, uint32_t nstk, uint32_t *ctr) {
+    if (!n || n->kind == NODE_FUNC || n->kind == NODE_LAMBDA) return;
+    if (n->kind == NODE_BLOCK || n->kind == NODE_BLOCK_EXPR) {
+        uint32_t saved = nstk;
+        Node *stmts = (n->nkids > 0) ? n->kids[0] : NULL;
+        if (stmts && stmts->kind == NODE_LIST) {
+            for (uint32_t i = 0; i < stmts->nkids; i++) {
+                Node *st = stmts->kids[i];
+                if (st && st->kind == NODE_LABEL && st->nkids > 0 && st->kids[0] && st->kids[0]->tag) {
+                    const char *orig = st->kids[0]->tag;
+                    const char *uniq = intern_fmt(&spec->intern, "__lbl_%u_%s", (*ctr)++, orig);
+                    if (nstk < 256) {
+                        stk[nstk].orig = orig;
+                        stk[nstk].uniq = uniq;
+                        nstk++;
+                    }
+                    st->kids[0] = node_str(&spec->arena, uniq);
+                }
+            }
+            for (uint32_t i = 0; i < stmts->nkids; i++) {
+                Node *st = stmts->kids[i];
+                if (st && st->kind != NODE_LABEL) {
+                    rename_block_labels_rec(spec, st, stk, nstk, ctr);
+                }
+            }
+        }
+        if (n->kind == NODE_BLOCK_EXPR && n->nkids > 1 && n->kids[1]) {
+            rename_block_labels_rec(spec, n->kids[1], stk, nstk, ctr);
+        }
+        (void)saved;
+        return;
+    }
+    if (n->kind == NODE_GOTO && n->nkids > 0 && n->kids[0] && n->kids[0]->tag) {
+        const char *u = lbl_lookup(spec, stk, nstk, n->kids[0]->tag);
+        if (u) n->kids[0] = node_str(&spec->arena, u);
+        return;
+    }
+    for (uint32_t i = 0; i < n->nkids; i++) {
+        if (n->kids[i]) rename_block_labels_rec(spec, n->kids[i], stk, nstk, ctr);
+    }
+}
+
+static void disambiguate_func_labels(PmlSpec *spec, Node *fn) {
+    if (!fn || fn->kind != NODE_FUNC || fn->nkids < 4 || !fn->kids[3]) return;
+    const char *seen[256];
+    uint32_t nseen = 0;
+    if (!func_has_dup_labels_rec(spec, fn->kids[3], seen, &nseen)) return;
+    LblRename stk[256];
+    uint32_t ctr = 0;
+    rename_block_labels_rec(spec, fn->kids[3], stk, 0, &ctr);
+}
+
 bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err) {
     (void)err;
     if (!root || !*root || (*root)->kind != NODE_MODULE) return true;
@@ -2560,6 +2702,9 @@ bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err) {
     Node *decls = mod->kids[0];
     for (uint32_t i = 0; i < decls->nkids; i++) {
         Node *d = decls->kids[i];
+        if (d && d->kind == NODE_FUNC && d->nkids > 0 && d->kids[0] && d->kids[0]->tag) {
+            hoist_fn_mark(&ctx, d->kids[0]->tag);
+        }
         if (d && d->kind == NODE_FUNC && d->nkids > 0 && d->kids[0] && d->kids[0]->tag &&
             strncmp(d->kids[0]->tag, "__lambda_", 9) == 0) {
             uint32_t idx = (uint32_t)strtoul(d->kids[0]->tag + 9, NULL, 10);
@@ -2575,7 +2720,13 @@ bool boot_hoist_nested(PmlSpec *spec, Node **root, FILE *err) {
     for (uint32_t i = 0; i < decls->nkids; i++) {
         if (decls->kids[i]) {
             decls->kids[i] = hoist_walk(&ctx, decls->kids[i], false);
+            if (decls->kids[i] && decls->kids[i]->kind == NODE_FUNC) {
+                disambiguate_func_labels(spec, decls->kids[i]);
+            }
         }
+    }
+    for (uint32_t i = 0; i < ctx.hoisted_funcs.count; i++) {
+        disambiguate_func_labels(spec, ctx.hoisted_funcs.data[i]);
     }
 
     if (ctx.hoisted_types.count > 0 || ctx.hoisted_globals.count > 0 || ctx.hoisted_funcs.count > 0) {

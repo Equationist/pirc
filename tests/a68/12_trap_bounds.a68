@@ -1,0 +1,7 @@
+PROGRAM t12_trap_bounds CONTEXT VOID USE standard
+BEGIN
+    VECTOR[3]INT a := (1, 2, 3);
+    INT idx := 5;
+    print_int(a[idx]); newline
+END
+FINISH

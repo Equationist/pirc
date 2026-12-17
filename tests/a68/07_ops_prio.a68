@@ -1,0 +1,18 @@
+PROGRAM t07 CONTEXT VOID USE standard
+BEGIN
+    MODE VEC2 = STRUCT(INT x, y);
+
+    OP + = (VEC2 a, b) VEC2: (x OF a + x OF b, y OF a + y OF b);
+    OP - = (VEC2 a) VEC2: (- x OF a, - y OF a);
+    OP * = (VEC2 a, b) INT: x OF a * x OF b + y OF a * y OF b;
+    PRIO SCALE = 7;
+    OP SCALE = (INT s, VEC2 v) VEC2: (s * x OF v, s * y OF v);
+
+    VEC2 p = (3, 4), q = (1, -2);
+    VEC2 r = p + (2 SCALE q);
+    VEC2 neg = -p;
+    print_int(x OF r); space; print_int(y OF r); space;
+    print_int(p * q); space;
+    print_int(x OF neg); space; print_int(y OF neg); newline
+END
+FINISH
