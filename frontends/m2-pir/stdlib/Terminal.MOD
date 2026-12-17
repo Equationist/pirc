@@ -43,6 +43,10 @@ IMPLEMENTATION MODULE Terminal;
     END;
     IF v < 0D THEN
       M2RT.WriteErrChar("-");
+      IF v = -2147483647D - 1D THEN
+        M2RT.WriteErrStr("2147483648");
+        RETURN;
+      END;
       v := -v;
     END;
     i := 0;
@@ -67,7 +71,7 @@ IMPLEMENTATION MODULE Terminal;
   PROCEDURE BusyRead(VAR ch: CHAR);
     VAR r: INTEGER;
   BEGIN
-    r := M2RT.ReadChar(ch);
+    r := M2RT.BusyReadChar(ch);
     IF r = 0 THEN ch := 0C END;
   END BusyRead;
 

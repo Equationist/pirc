@@ -165,37 +165,215 @@ oberon6=ok
 oberon8=ok"
 
 # Test 10: Unmatched CASE without ELSE traps at runtime (OBERON-5)
-T10_PIR="$TMP_DIR/10_case_trap.pir"
-T10_OBJ="$TMP_DIR/10_case_trap.o"
-T10_BIN="$TMP_DIR/10_case_trap"
-"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$T10_PIR" "$ROOT/tests/oberon/10_case_trap.Mod"
-"$PIRC" --verify-hir "$T10_PIR"
-"$PIRC" --target="$TARGET" -O2 -c "$T10_PIR" -o "$T10_OBJ"
-cc "$T10_OBJ" "$STD_LIB" -o "$T10_BIN" -lm
-if "$T10_BIN" >"$TMP_DIR/10_case_trap.out" 2>"$TMP_DIR/10_case_trap.err"; then
-    echo "  FAIL [10_case_trap]: expected runtime trap, exited 0"
-    FAIL=$((FAIL + 1))
-elif grep -q "trap 6" "$TMP_DIR/10_case_trap.err"; then
-    echo "  PASS [10_case_trap] (unmatched CASE traps with trap 6)"
+run_trap_test() {
+    local name="$1"
+    local src="$2"
+    local expect_pat="$3"
+    local desc="$4"
+
+    local pir="$TMP_DIR/${name}.pir"
+    local obj="$TMP_DIR/${name}.o"
+    local bin="$TMP_DIR/${name}"
+
+    "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$pir" "$src"
+    "$PIRC" --verify-hir "$pir"
+    "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj"
+    cc "$obj" "$STD_LIB" -o "$bin" -lm
+    if "$bin" >"$TMP_DIR/${name}.out" 2>"$TMP_DIR/${name}.err"; then
+        echo "  FAIL [$name]: expected runtime trap, exited 0"
+        FAIL=$((FAIL + 1))
+    elif grep -q "$expect_pat" "$TMP_DIR/${name}.err"; then
+        echo "  PASS [$name] ($desc)"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [$name]: unexpected stderr:"
+        cat "$TMP_DIR/${name}.err"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+run_trap_test "10_case_trap" "$ROOT/tests/oberon/10_case_trap.Mod" "trap 6" "unmatched CASE traps with trap 6"
+
+# Test 11: Comprehensive audit regressions (runtime / codegen / language / stdlib)
+run_single_test "11_audit_regressions" "$ROOT/tests/oberon/11_audit_regressions.Mod" \
+"guard_lval=ok
+nil_type=ok
+deref_rdo=ok
+zero_local=ok
+local_rec_arr=ok
+proc_names=ok
+orrt_trap=ok
+long_sig=ok
+const_fold=ok
+pack_clamp=ok
+sys_val=ok
+sys_putget=ok
+copy_self=ok
+for_order=ok
+nested_size=ok
+literals=ok
+strings_pos=ok
+texts_intmin=ok
+files_ops=ok"
+
+# Test 12: Runtime stdin tests (In.Line blank lines + In.Int overflow rejection)
+T12_PIR="$TMP_DIR/12_stdin_in.pir"
+T12_OBJ="$TMP_DIR/12_stdin_in.o"
+T12_BIN="$TMP_DIR/12_stdin_in"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$T12_PIR" "$ROOT/tests/oberon/12_stdin_in.Mod"
+"$PIRC" --verify-hir "$T12_PIR"
+"$PIRC" --target="$TARGET" -O2 -c "$T12_PIR" -o "$T12_OBJ"
+cc "$T12_OBJ" "$STD_LIB" -o "$T12_BIN" -lm
+
+printf 'a\n\nb\n' | "$T12_BIN" lines > "$TMP_DIR/12_lines.out"
+printf '%s\n' "1:[a]" "2:[]" "3:[b]" "count=3" > "$TMP_DIR/12_lines.exp"
+if diff -u "$TMP_DIR/12_lines.exp" "$TMP_DIR/12_lines.out"; then
+    echo "  PASS [12_stdin_in_lines] (In.Line preserves blank lines)"
     PASS=$((PASS + 1))
 else
-    echo "  FAIL [10_case_trap]: unexpected stderr:"
-    cat "$TMP_DIR/10_case_trap.err"
+    echo "  FAIL [12_stdin_in_lines]"
     FAIL=$((FAIL + 1))
 fi
 
-# Negative compile tests (OBERON-2 pointer AddOp; OBERON-5 reversed/duplicate/overlapping CASE)
+t12_ovf_pos="$(printf '3000000000\n' | "$T12_BIN" intovf)"
+t12_ovf_neg="$(printf -- '-3000000000\n' | "$T12_BIN" intovf)"
+t12_intmin="$(printf -- '-2147483648\n' | "$T12_BIN" intmin)"
+if [ "$t12_ovf_pos" = "ovf=rejected" ] && [ "$t12_ovf_neg" = "ovf=rejected" ] && [ "$t12_intmin" = "intmin=ok" ]; then
+    echo "  PASS [12_stdin_in_int] (In.Int rejects overflow, accepts INT_MIN)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [12_stdin_in_int]: pos='$t12_ovf_pos' neg='$t12_ovf_neg' min='$t12_intmin'"
+    FAIL=$((FAIL + 1))
+fi
+
+# Tests 13-14: Additional runtime trap regressions
+run_trap_test "13_div_neg_trap" "$ROOT/tests/oberon/13_div_neg_trap.Mod" "trap 8" "negative runtime divisor traps with trap 8"
+run_trap_test "14_empty_open_copy_trap" "$ROOT/tests/oberon/14_empty_open_copy_trap.Mod" "trap 3" "fixed := open of empty record overflow traps with trap 3"
+
+# Test 15: Separate compilation / .smb audit regressions
+SEP15_SRC="$ROOT/tests/oberon/15_audit_sep_mod"
+SEP15_DIR="$TMP_DIR/sep15"
+rm -rf "$SEP15_DIR"
+mkdir -p "$SEP15_DIR"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$SEP15_DIR" -o "$SEP15_DIR/SepA.pir" "$SEP15_SRC/SepA.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP15_DIR" --out-dir "$SEP15_DIR" -o "$SEP15_DIR/SepB.pir" "$SEP15_SRC/SepB.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP15_DIR" --out-dir "$SEP15_DIR" -o "$SEP15_DIR/SepC.pir" "$SEP15_SRC/SepC.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP15_DIR" --out-dir "$SEP15_DIR" -o "$SEP15_DIR/SepNoPollute.pir" "$SEP15_SRC/SepNoPollute.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$SEP15_DIR" -o "$SEP15_DIR/ModNameThirtyCharactersLong123.pir" "$SEP15_SRC/ModNameThirtyCharactersLong123.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP15_DIR" --no-sym --main -o "$SEP15_DIR/Main15.pir" "$SEP15_SRC/Main15.Mod"
+for m in SepA SepB SepC SepNoPollute ModNameThirtyCharactersLong123 Main15; do
+    "$PIRC" --verify-hir "$SEP15_DIR/${m}.pir"
+    "$PIRC" --target="$TARGET" -O0 -c "$SEP15_DIR/${m}.pir" -o "$SEP15_DIR/${m}_o0.o"
+    "$PIRC" --target="$TARGET" -O2 -c "$SEP15_DIR/${m}.pir" -o "$SEP15_DIR/${m}_o2.o"
+done
+cc "$SEP15_DIR/SepA_o0.o" "$SEP15_DIR/SepB_o0.o" "$SEP15_DIR/SepC_o0.o" \
+   "$SEP15_DIR/SepNoPollute_o0.o" "$SEP15_DIR/ModNameThirtyCharactersLong123_o0.o" \
+   "$SEP15_DIR/Main15_o0.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o0" -lm
+cc "$SEP15_DIR/SepA_o2.o" "$SEP15_DIR/SepB_o2.o" "$SEP15_DIR/SepC_o2.o" \
+   "$SEP15_DIR/SepNoPollute_o2.o" "$SEP15_DIR/ModNameThirtyCharactersLong123_o2.o" \
+   "$SEP15_DIR/Main15_o2.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o2" -lm
+"$SEP15_DIR/Main15_o0" > "$SEP15_DIR/Main15_o0.out"
+"$SEP15_DIR/Main15_o2" > "$SEP15_DIR/Main15_o2.out"
+printf '%s\n' \
+    "msg=hello" \
+    "alias=19" \
+    "nopollute=ok" \
+    "chain4=20" \
+    "anon_td=ok" \
+    "anon_var=55" \
+    "mod30=42" > "$SEP15_DIR/Main15.exp"
+if diff -u "$SEP15_DIR/Main15_o0.out" "$SEP15_DIR/Main15_o2.out" && diff -u "$SEP15_DIR/Main15.exp" "$SEP15_DIR/Main15_o2.out"; then
+    echo "  PASS [15_audit_sep_mod] (string CONST, alias, non-pollute, 4-mod chain, anon/opaque TD, anon VAR, 30-char mod)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [15_audit_sep_mod]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Portable timeout wrapper (macOS lacks GNU timeout)
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Test: Inconsistent .smb key mismatch is rejected cleanly
+KEY_DIR="$TMP_DIR/smb_key_mismatch"
+rm -rf "$KEY_DIR"
+mkdir -p "$KEY_DIR"
+cat > "$KEY_DIR/KeyA.Mod" <<'EOF'
+MODULE KeyA;
+  TYPE T* = RECORD a*: INTEGER END ;
+END KeyA.
+EOF
+cat > "$KEY_DIR/KeyB.Mod" <<'EOF'
+MODULE KeyB;
+  IMPORT KeyA;
+  TYPE U* = RECORD t*: KeyA.T END ;
+END KeyB.
+EOF
+cat > "$KEY_DIR/KeyMain.Mod" <<'EOF'
+MODULE KeyMain;
+  IMPORT KeyA, KeyB;
+  VAR u: KeyB.U;
+BEGIN u.t.a := 1
+END KeyMain.
+EOF
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$KEY_DIR" -o "$KEY_DIR/KeyA.pir" "$KEY_DIR/KeyA.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$KEY_DIR" --out-dir "$KEY_DIR" -o "$KEY_DIR/KeyB.pir" "$KEY_DIR/KeyB.Mod"
+# Change KeyA's exported interface so KeyA.smb gets a new key while KeyB.smb retains the old one
+cat > "$KEY_DIR/KeyA.Mod" <<'EOF'
+MODULE KeyA;
+  TYPE T* = RECORD a*, b*: INTEGER END ;
+END KeyA.
+EOF
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$KEY_DIR" -o "$KEY_DIR/KeyA.pir" "$KEY_DIR/KeyA.Mod"
+set +e
+run_with_timeout 5 "$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$KEY_DIR" --no-sym -o "$KEY_DIR/KeyMain.pir" "$KEY_DIR/KeyMain.Mod" >/dev/null 2>"$KEY_DIR/KeyMain.err"
+key_rc=$?
+set -e
+if [ "$key_rc" -ne 0 ] && [ "$key_rc" -lt 128 ] && [ "$key_rc" -ne 124 ] \
+   && grep -q "inconsistent import" "$KEY_DIR/KeyMain.err" \
+   && ! grep -q "oberon-pir runtime trap" "$KEY_DIR/KeyMain.err"; then
+    echo "  PASS [smb_key_mismatch] (inconsistent .smb key rejected cleanly)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [smb_key_mismatch]: rc=$key_rc"
+    cat "$KEY_DIR/KeyMain.err"
+    FAIL=$((FAIL + 1))
+fi
+
+# Negative compile tests (must reject cleanly: non-zero, no crash/signal, no internal runtime trap, no hang)
 check_compile_reject() {
     local name="$1"
     local code="$2"
     local src="$TMP_DIR/${name}.Mod"
     local pir="$TMP_DIR/${name}.pir"
+    local err="$TMP_DIR/${name}.err"
     printf '%s\n' "$code" > "$src"
-    if "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym -o "$pir" "$src" >/dev/null 2>"$TMP_DIR/${name}.err"; then
+    set +e
+    run_with_timeout 5 "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym -o "$pir" "$src" >/dev/null 2>"$err"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
         echo "  FAIL [$name]: expected compile error, succeeded"
         FAIL=$((FAIL + 1))
+    elif [ "$rc" -eq 124 ] || [ "$rc" -ge 128 ]; then
+        echo "  FAIL [$name]: compiler crashed or timed out (rc=$rc)"
+        cat "$err"
+        FAIL=$((FAIL + 1))
+    elif grep -q "oberon-pir runtime trap" "$err"; then
+        echo "  FAIL [$name]: compiler hit internal runtime trap:"
+        cat "$err"
+        FAIL=$((FAIL + 1))
     else
-        echo "  PASS [$name] (rejected as expected)"
+        echo "  PASS [$name] (rejected cleanly)"
         PASS=$((PASS + 1))
     fi
 }
@@ -232,6 +410,200 @@ check_compile_reject "neg_case_overlap" \
   VAR n: INTEGER;
 BEGIN n := 3; CASE n OF 1..5: n := 10 | 4..8: n := 20 ELSE n := 0 END
 END NegCaseOvl.'
+
+# Audit negative scanner / literal tests
+check_compile_reject "neg_lit_17digits" \
+'MODULE NegLit17;
+  CONST X = 10000000000000000;
+END NegLit17.'
+
+check_compile_reject "neg_hex_overflow" \
+'MODULE NegHexOvf;
+  CONST X = 100000000H;
+END NegHexOvf.'
+
+check_compile_reject "neg_char_overflow" \
+'MODULE NegCharOvf;
+  CONST C = 0FFFFFFFFX;
+END NegCharOvf.'
+
+check_compile_reject "neg_bad_hex_float" \
+'MODULE NegBadHexFloat;
+  CONST R = 1A.5;
+END NegBadHexFloat.'
+
+check_compile_reject "neg_real_overflow" \
+'MODULE NegRealOvf;
+  CONST R = 5.0E38;
+END NegRealOvf.'
+
+check_compile_reject "neg_unterm_str" \
+'MODULE NegUntermStr;
+  CONST S = "hello'
+
+check_compile_reject "neg_unclosed_set" \
+'MODULE NegUnclosedSet;
+  VAR s: SET;
+BEGIN s := {1'
+
+# Audit negative semantic / parser / type tests
+check_compile_reject "neg_proc_assign" \
+'MODULE NegProcAssign;
+  PROCEDURE P; BEGIN END P;
+  PROCEDURE Q; BEGIN END Q;
+BEGIN P := Q
+END NegProcAssign.'
+
+check_compile_reject "neg_var_rvalue" \
+'MODULE NegVarRval;
+  VAR a, b: INTEGER;
+  PROCEDURE Bump(VAR x: INTEGER); BEGIN INC(x) END Bump;
+BEGIN a := 1; b := 2; Bump(a + b)
+END NegVarRval.'
+
+check_compile_reject "neg_inc_rvalue" \
+'MODULE NegIncRval;
+  VAR a, b: INTEGER;
+BEGIN a := 1; b := 2; INC(a + b)
+END NegIncRval.'
+
+check_compile_reject "neg_ord_real" \
+'MODULE NegOrdReal;
+  VAR r: REAL; n: INTEGER;
+BEGIN r := 1.0; n := ORD(r)
+END NegOrdReal.'
+
+check_compile_reject "neg_unpk_byte" \
+'MODULE NegUnpkByte;
+  VAR r: REAL; b: BYTE;
+BEGIN r := 1.5; UNPK(r, b)
+END NegUnpkByte.'
+
+check_compile_reject "neg_sysget_rec" \
+'MODULE NegSysGetRec;
+  IMPORT SYSTEM;
+  TYPE R = RECORD a: INTEGER END;
+  VAR rec: R; adr: SYSTEM.ADDRESS;
+BEGIN adr := SYSTEM.ADR(rec); SYSTEM.GET(adr, rec)
+END NegSysGetRec.'
+
+check_compile_reject "neg_const_proc_alias" \
+'MODULE NegConstProc;
+  PROCEDURE Foo;
+    CONST Alias = Foo;
+  BEGIN
+  END Foo;
+END NegConstProc.'
+
+check_compile_reject "neg_case_rvalue_ptr" \
+'MODULE NegCaseRvalPtr;
+  TYPE
+    Base = POINTER TO BaseDesc;
+    BaseDesc = RECORD a: INTEGER END;
+    Ext = POINTER TO ExtDesc;
+    ExtDesc = RECORD (BaseDesc) b: INTEGER END;
+  PROCEDURE GetPtr(): Base;
+    VAR p: Base;
+  BEGIN NEW(p); RETURN p
+  END GetPtr;
+BEGIN
+  CASE GetPtr() OF
+    Ext:
+  END
+END NegCaseRvalPtr.'
+
+check_compile_reject "neg_is_non_type" \
+'MODULE NegIsNonType;
+  TYPE
+    R = RECORD a: INTEGER END;
+    P = POINTER TO R;
+  VAR p, q: P; b: BOOLEAN;
+BEGIN NEW(p); NEW(q); b := p IS q
+END NegIsNonType.'
+
+check_compile_reject "neg_inc_3args" \
+'MODULE NegInc3;
+  VAR x: INTEGER;
+BEGIN x := 0; INC(x, 1, 99)
+END NegInc3.'
+
+check_compile_reject "neg_case_missing_comma" \
+'MODULE NegCaseNoComma;
+  VAR n: INTEGER;
+BEGIN n := 1; CASE n OF 1 2: END
+END NegCaseNoComma.'
+
+check_compile_reject "neg_case_trailing_comma" \
+'MODULE NegCaseTrailComma;
+  VAR n: INTEGER;
+BEGIN n := 1; CASE n OF 1,: END
+END NegCaseTrailComma.'
+
+check_compile_reject "neg_len_type" \
+'MODULE NegLenType;
+  TYPE ArrType = ARRAY 4 OF INTEGER;
+  VAR n: INTEGER;
+BEGIN n := LEN(ArrType)
+END NegLenType.'
+
+check_compile_reject "neg_unary_plus_str" \
+'MODULE NegUnaryPlusStr;
+  CONST S = +"hi";
+END NegUnaryPlusStr.'
+
+check_compile_reject "neg_hex_str_to_char" \
+'MODULE NegHexStrChar;
+  VAR ch: CHAR;
+BEGIN ch := $4142$
+END NegHexStrChar.'
+
+check_compile_reject "neg_array_size_ovf" \
+'MODULE NegArrOvf;
+  VAR a: ARRAY 600000000 OF INTEGER;
+END NegArrOvf.'
+
+check_compile_reject "neg_dup_import_sys" \
+'MODULE NegDupSys;
+  IMPORT SYSTEM, SYSTEM;
+END NegDupSys.'
+
+# CLI negative tests
+CLI_DUMMY="$TMP_DIR/cli_dummy.Mod"
+cat > "$CLI_DUMMY" <<'EOF'
+MODULE CliDummy;
+END CliDummy.
+EOF
+
+check_cli_reject() {
+    local name="$1"
+    shift
+    local err="$TMP_DIR/${name}.err"
+    set +e
+    run_with_timeout 5 "$OR_PIR" "$@" >/dev/null 2>"$err"
+    local rc=$?
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$name]: expected CLI error, succeeded"
+        FAIL=$((FAIL + 1))
+    elif [ "$rc" -eq 124 ] || [ "$rc" -ge 128 ]; then
+        echo "  FAIL [$name]: CLI crashed or timed out (rc=$rc)"
+        cat "$err"
+        FAIL=$((FAIL + 1))
+    elif grep -q "oberon-pir runtime trap" "$err"; then
+        echo "  FAIL [$name]: CLI hit internal runtime trap:"
+        cat "$err"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [$name] (CLI rejected cleanly)"
+        PASS=$((PASS + 1))
+    fi
+}
+
+check_cli_reject "cli_target_generic" --target=generic --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_target_empty" --target= --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_trailing_o" "$CLI_DUMMY" -o
+check_cli_reject "cli_symonly_nosym" --sym-only --no-sym "$CLI_DUMMY"
+check_cli_reject "cli_two_inputs" --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY" "$CLI_DUMMY"
 
 # Test OBERON-8: > 128 exported types .smb symbol-file round-trip
 TREF_DIR="$TMP_DIR/many_types"
@@ -275,7 +647,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# Test OBERON-7: 64-bit arch allowlist (i686 -> PtrSize=4, x86_64 -> PtrSize=8)
+# Test OBERON-7 + Audit: Cross-target PtrSize allowlist (16/32/64-bit targets)
 PSZ_DIR="$TMP_DIR/ptrsize_check"
 mkdir -p "$PSZ_DIR"
 cat > "$PSZ_DIR/PtrSz.Mod" <<'EOF'
@@ -286,15 +658,48 @@ MODULE PtrSz;
   END GetSz;
 END PtrSz.
 EOF
-"$OR_PIR" --target="i686-unknown-linux-gnu" --no-sym -o "$PSZ_DIR/i686.pir" "$PSZ_DIR/PtrSz.Mod"
-"$OR_PIR" --target="x86_64-unknown-linux-gnu" --no-sym -o "$PSZ_DIR/x86_64.pir" "$PSZ_DIR/PtrSz.Mod"
-"$PIRC" --verify-hir "$PSZ_DIR/i686.pir"
-"$PIRC" --verify-hir "$PSZ_DIR/x86_64.pir"
-if grep -q "const.i32 4" "$PSZ_DIR/i686.pir" && grep -q "const.i32 8" "$PSZ_DIR/x86_64.pir"; then
-    echo "  PASS [ptrsize_allowlist] (i686=4, x86_64=8)"
+
+check_ptrsize() {
+    local tgt="$1"
+    local expect="$2"
+    local pir="$PSZ_DIR/${tgt}.pir"
+    "$OR_PIR" --target="$tgt" --no-sym -o "$pir" "$PSZ_DIR/PtrSz.Mod"
+    "$PIRC" --verify-hir "$pir"
+    if grep -q "const.i32 ${expect}" "$pir"; then
+        echo "  PASS [ptrsize $tgt] (PtrSize=$expect)"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [ptrsize $tgt]: expected const.i32 $expect"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+check_ptrsize "i686-unknown-linux-gnu" 4
+check_ptrsize "x86_64-unknown-linux-gnu" 8
+check_ptrsize "wasm64-unknown-wasi" 8
+check_ptrsize "z80-unknown-elf" 2
+check_ptrsize "stm8-unknown-elf" 2
+check_ptrsize "mos6502-unknown-elf" 2
+
+# Audit: 16-bit target open-array _len uses align 4 at offset 4 (not 2) & passes --verify-hir
+cat > "$PSZ_DIR/MspOpen.Mod" <<'EOF'
+MODULE MspOpen;
+  PROCEDURE Sum*(a: ARRAY OF INTEGER): INTEGER;
+  BEGIN RETURN LEN(a)
+  END Sum;
+END MspOpen.
+EOF
+MSP_PIR="$PSZ_DIR/msp430_open.pir"
+"$OR_PIR" --target="msp430-unknown-elf" --no-sym -o "$MSP_PIR" "$PSZ_DIR/MspOpen.Mod"
+"$PIRC" --verify-hir "$MSP_PIR"
+if grep -q "ptr_add\.iptr %fp, 4" "$MSP_PIR" \
+   && grep -q "store\.i32 %p0_len, .*, align 4" "$MSP_PIR" \
+   && ! grep -q "ptr_add\.iptr %fp, 2" "$MSP_PIR"; then
+    echo "  PASS [msp430_open_array_align] (_len at offset 4 with align 4, HIR verified)"
     PASS=$((PASS + 1))
 else
-    echo "  FAIL [ptrsize_allowlist]"
+    echo "  FAIL [msp430_open_array_align]: unexpected PIR:"
+    cat "$MSP_PIR"
     FAIL=$((FAIL + 1))
 fi
 

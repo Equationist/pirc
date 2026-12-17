@@ -1,0 +1,9 @@
+DEFINITION MODULE Helper;
+
+  TYPE Handle;
+
+  PROCEDURE Init(v: INTEGER): Handle;
+  PROCEDURE Get(h: Handle): INTEGER;
+  PROCEDURE Done(VAR h: Handle);
+
+END Helper.

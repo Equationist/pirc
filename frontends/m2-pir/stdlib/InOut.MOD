@@ -1,5 +1,6 @@
 IMPLEMENTATION MODULE InOut;
 
+  FROM SYSTEM IMPORT WORD, VAL;
   IMPORT M2RT;
 
   PROCEDURE Write(ch: CHAR);
@@ -29,26 +30,28 @@ IMPLEMENTATION MODULE InOut;
 
   PROCEDURE WriteCard(x, n: CARDINAL);
   BEGIN
-    M2RT.WriteCard(LONG(x), n);
+    M2RT.WriteCard(LONG(VAL(WORD, x)), n);
   END WriteCard;
 
   PROCEDURE WriteHex(x, n: CARDINAL);
   BEGIN
-    M2RT.WriteHex(LONG(x), n);
+    M2RT.WriteHex(LONG(VAL(WORD, x)), n);
   END WriteHex;
 
   PROCEDURE WriteOct(x, n: CARDINAL);
     VAR buf: ARRAY [0..15] OF CHAR;
-        i, k: INTEGER;
+        v, k: LONGINT;
+        i: INTEGER;
   BEGIN
+    v := LONG(VAL(WORD, x));
     i := 0;
     REPEAT
-      buf[i] := CHR(ORD("0") + (x MOD 8));
-      x := x DIV 8;
+      buf[i] := CHR(ORD("0") + SHORT(v MOD 8D));
+      v := v DIV 8D;
       INC(i);
-    UNTIL x = 0;
-    k := n - i;
-    WHILE k > 0 DO
+    UNTIL v = 0D;
+    k := LONG(VAL(WORD, n)) - LONG(i);
+    WHILE k > 0D DO
       M2RT.WriteChar(" ");
       DEC(k);
     END;
@@ -67,33 +70,53 @@ IMPLEMENTATION MODULE InOut;
     VAR v: LONGINT;
   BEGIN
     Done := M2RT.ReadInt(v) # 0;
-    IF Done THEN x := SHORT(v) END;
+    IF Done THEN
+      IF (v >= -32768D) & (v <= 32767D) THEN
+        x := SHORT(v);
+      ELSE
+        Done := FALSE;
+      END;
+    END;
   END ReadInt;
 
   PROCEDURE ReadCard(VAR x: CARDINAL);
     VAR v: LONGINT;
   BEGIN
     Done := M2RT.ReadInt(v) # 0;
-    IF Done THEN x := SHORT(v) END;
+    IF Done THEN
+      IF (v >= 0D) & (v <= 32767D) THEN
+        x := SHORT(v);
+      ELSE
+        Done := FALSE;
+      END;
+    END;
   END ReadCard;
 
   PROCEDURE ReadString(VAR s: ARRAY OF CHAR);
     VAR ch: CHAR;
-        i, hi: INTEGER;
+        i, hi: LONGINT;
+        ok: BOOLEAN;
   BEGIN
-    hi := HIGH(s);
-    i := 0;
+    hi := LONG(HIGH(s));
+    i := 0D;
     REPEAT
-      Done := M2RT.ReadChar(ch) # 0;
-    UNTIL (NOT Done) OR (ch > " ");
-    WHILE Done & (ch > " ") DO
+      ok := M2RT.ReadChar(ch) # 0;
+    UNTIL (NOT ok) OR (ch > " ");
+    IF NOT ok THEN
+      Done := FALSE;
+      termCH := 0C;
+      IF i <= hi THEN s[i] := 0C END;
+      RETURN;
+    END;
+    Done := TRUE;
+    WHILE ok & (ch > " ") DO
       IF i <= hi THEN
         s[i] := ch;
         INC(i);
       END;
-      Done := M2RT.ReadChar(ch) # 0;
+      ok := M2RT.ReadChar(ch) # 0;
     END;
-    termCH := ch;
+    IF ok THEN termCH := ch ELSE termCH := 0C END;
     IF i <= hi THEN s[i] := 0C END;
   END ReadString;
 

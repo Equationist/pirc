@@ -4,8 +4,8 @@ IMPLEMENTATION MODULE FileUtil;
   FROM FileSystem IMPORT File, Response, Lookup;
   IMPORT M2RT;
 
-  CONST MaxPaths = 32;
-        MaxPathLen = 255;
+  CONST MaxPaths = 24;
+        MaxPathLen = 1023;
 
   TYPE PathStr = ARRAY [0..MaxPathLen] OF CHAR;
 
@@ -14,40 +14,51 @@ IMPLEMENTATION MODULE FileUtil;
       outDir: PathStr;
 
   PROCEDURE CopyStr(src: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR);
-    VAR i, srchi, dsthi: INTEGER;
+    VAR i, hi1, hi2: LONGINT;
   BEGIN
-    srchi := HIGH(src);
-    dsthi := HIGH(dst);
-    i := 0;
-    WHILE (i <= srchi) & (i <= dsthi) & (src[i] # 0C) DO
+    hi1 := LONG(HIGH(src));
+    hi2 := LONG(HIGH(dst));
+    i := 0D;
+    WHILE (i <= hi1) & (i <= hi2) & (src[i] # 0C) DO
       dst[i] := src[i];
       INC(i);
     END;
-    IF i <= dsthi THEN dst[i] := 0C END;
+    IF i <= hi2 THEN dst[i] := 0C END;
   END CopyStr;
 
-  PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR);
-    VAR i, j, dhi, nhi, dsthi: INTEGER;
+  PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR): BOOLEAN;
+    VAR i, j, dhi, nhi, dsthi: LONGINT;
+        ok: BOOLEAN;
   BEGIN
-    dhi := HIGH(dir);
-    nhi := HIGH(name);
-    dsthi := HIGH(dst);
-    i := 0;
+    dhi := LONG(HIGH(dir));
+    nhi := LONG(HIGH(name));
+    dsthi := LONG(HIGH(dst));
+    ok := TRUE;
+    i := 0D;
     WHILE (i <= dhi) & (i < dsthi) & (dir[i] # 0C) DO
       dst[i] := dir[i];
       INC(i);
     END;
-    IF (i > 0) & (dst[i - 1] # "/") & (i < dsthi) THEN
-      dst[i] := "/";
-      INC(i);
+    IF (i <= dhi) & (dir[i] # 0C) THEN ok := FALSE END;
+    IF ok & (i > 0D) & (dst[i - 1D] # "/") THEN
+      IF i < dsthi THEN
+        dst[i] := "/";
+        INC(i);
+      ELSE
+        ok := FALSE;
+      END;
     END;
-    j := 0;
-    WHILE (j <= nhi) & (i < dsthi) & (name[j] # 0C) DO
-      dst[i] := name[j];
-      INC(i);
-      INC(j);
+    IF ok THEN
+      j := 0D;
+      WHILE (j <= nhi) & (i < dsthi) & (name[j] # 0C) DO
+        dst[i] := name[j];
+        INC(i);
+        INC(j);
+      END;
+      IF (j <= nhi) & (name[j] # 0C) THEN ok := FALSE END;
     END;
-    dst[i] := 0C;
+    IF i <= dsthi THEN dst[i] := 0C END;
+    RETURN ok;
   END JoinPath;
 
   PROCEDURE ClearSearchPaths;
@@ -70,9 +81,10 @@ IMPLEMENTATION MODULE FileUtil;
   END SetOutDir;
 
   PROCEDURE MakeOutPath(name: ARRAY OF CHAR; VAR full: ARRAY OF CHAR);
+    VAR joined: BOOLEAN;
   BEGIN
-    IF outDir[0] # 0C THEN
-      JoinPath(outDir, name, full);
+    IF (outDir[0] # 0C) & (name[0] # "/") THEN
+      joined := JoinPath(outDir, name, full);
     ELSE
       CopyStr(name, full);
     END;
@@ -93,17 +105,21 @@ IMPLEMENTATION MODULE FileUtil;
       ok := f.res = done;
       RETURN;
     END;
-    i := 0;
-    WHILE i < nPaths DO
-      JoinPath(paths[i], filename, cand);
-      IF M2RT.FileExists(cand) # 0 THEN
-        Lookup(f, cand, FALSE);
-        ok := f.res = done;
-        RETURN;
+    IF filename[0] # "/" THEN
+      i := 0;
+      WHILE i < nPaths DO
+        IF JoinPath(paths[i], filename, cand) THEN
+          IF M2RT.FileExists(cand) # 0 THEN
+            Lookup(f, cand, FALSE);
+            ok := f.res = done;
+            RETURN;
+          END;
+        END;
+        INC(i);
       END;
-      INC(i);
     END;
-    f.fd := -1;
+    f.fd := 0;
+    f.eof := FALSE;
     f.res := notdone;
     ok := FALSE;
   END ExtLookup;

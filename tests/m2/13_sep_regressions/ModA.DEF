@@ -1,0 +1,16 @@
+DEFINITION MODULE ModA;
+
+  TYPE
+    Color   = (Red, Green, Blue);
+    Idx     = [0..3];
+    Grid    = ARRAY Idx, Idx OF INTEGER;
+    CardPtr = POINTER TO CARDINAL;
+
+  CONST
+    Default = Red;
+
+  PROCEDURE MakeCardPtr(v: CARDINAL): CardPtr;
+  PROCEDURE BumpCard(VAR c: CARDINAL);
+  PROCEDURE SumGrid(VAR g: Grid): INTEGER;
+
+END ModA.

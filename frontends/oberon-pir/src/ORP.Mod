@@ -92,6 +92,12 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     IF x.rdo THEN ORS.Mark("read-only") END
   END CheckReadOnly;
 
+  PROCEDURE CheckVar(VAR x: ORG.Item);
+  BEGIN
+    IF ~(x.mode IN {ORB.Var, ORB.Par, ORG.RegI}) THEN ORS.Mark("not a variable") END ;
+    CheckReadOnly(x)
+  END CheckVar;
+
   PROCEDURE CheckExport(VAR expo: BOOLEAN);
   BEGIN
     IF sym = ORS.times THEN
@@ -124,7 +130,14 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
           END
         ELSE ORS.Mark("incompatible types")
         END
-      ELSIF ~guard THEN ORG.MakeConstItem(x, ORB.boolType, 1)
+      ELSIF ~guard THEN
+        IF x.type.form = ORB.Pointer THEN
+          ORG.TypeTest(x, T.base, FALSE, FALSE)
+        ELSE
+          ORG.MakeConstItem(x, ORB.boolType, 1)
+        END
+      ELSE
+        x.obj := NIL
       END
     ELSE ORS.Mark("type mismatch")
     END ;
@@ -214,22 +227,29 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF CompTypes(par.type, x.type, varpar) THEN
         IF ~varpar THEN ORG.ValueParam(x, par.type)
         ELSE
-          IF ~par.rdo THEN CheckReadOnly(x) END ;
+          IF ~par.rdo THEN CheckVar(x)
+          ELSIF ~(x.mode IN {ORB.Var, ORB.Par, ORG.RegI}) THEN ORS.Mark("not a variable")
+          END ;
           ORG.VarParam(x, par.type)
         END
       ELSIF (x.type.form = ORB.Array) & (par.type.form = ORB.Array) &
             (x.type.base = par.type.base) & (par.type.len < 0) THEN
-        IF ~par.rdo THEN CheckReadOnly(x) END ;
+        IF ~par.rdo THEN CheckVar(x)
+        ELSIF ~(x.mode IN {ORB.Var, ORB.Par, ORG.RegI}) THEN ORS.Mark("not a variable")
+        END ;
         ORG.OpenArrayParam(x)
       ELSIF (x.type.form = ORB.String) & varpar & par.rdo & (par.type.form = ORB.Array) &
             (par.type.base.form = ORB.Char) & (par.type.len < 0) THEN
         ORG.StringParam(x)
       ELSIF ~varpar & (par.type.form = ORB.Int) & (x.type.form = ORB.Int) THEN
         ORG.ValueParam(x, par.type) (* BYTE <-> INTEGER *)
-      ELSIF (x.type.form = ORB.String) & (x.b = 2) & (par.class = ORB.Var) & (par.type.form = ORB.Char) THEN
+      ELSIF (x.type.form = ORB.String) & (x.b = 2) & ~x.isHex & (par.class = ORB.Var) & (par.type.form = ORB.Char) THEN
         ORG.StrToChar(x); ORG.ValueParam(x, par.type)
       ELSIF (par.type.form = ORB.Array) & (par.type.base = ORB.byteType) &
             (par.type.len >= 0) & (par.type.size = x.type.size) THEN
+        IF ~par.rdo THEN CheckVar(x)
+        ELSIF ~(x.mode IN {ORB.Var, ORB.Par, ORG.RegI}) THEN ORS.Mark("not a variable")
+        END ;
         ORG.VarParam(x, par.type)
       ELSE ORS.Mark("incompatible parameters")
       END
@@ -269,20 +289,25 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       ELSIF fct = 2 THEN (* FLOOR *) CheckReal(x); ORG.Floor(x)
       ELSIF fct = 3 THEN (* FLT *) CheckInt(x); ORG.Float(x)
       ELSIF fct = 4 THEN (* ORD *)
-        IF x.type.form <= ORB.Proc THEN ORG.Ord(x)
-        ELSIF (x.type.form = ORB.String) & (x.b = 2) THEN ORG.StrToChar(x); ORG.Ord(x)
+        IF x.type.form IN {ORB.Char, ORB.Bool, ORB.Set} THEN ORG.Ord(x)
+        ELSIF (x.type.form = ORB.String) & (x.b = 2) & ~x.isHex THEN ORG.StrToChar(x); ORG.Ord(x)
         ELSE ORS.Mark("bad type")
         END
       ELSIF fct = 5 THEN (* CHR *) CheckInt(x); ORG.Chr(x)
       ELSIF fct = 6 THEN (* LEN *)
-        IF x.type.form = ORB.Array THEN ORG.Len(x) ELSE ORS.Mark("not an array") END
+        IF (x.type.form = ORB.Array) & (x.mode # ORB.Typ) THEN ORG.Len(x)
+        ELSE ORS.Mark("not an array")
+        END
       ELSIF fct IN {7, 8, 9} THEN (* LSL, ASR, ROR *) CheckInt(y);
-        IF x.type.form IN {ORB.Int, ORB.Set} THEN ORG.Shift(fct - 7, x, y); restyp := x.type
+        IF x.type.form IN {ORB.Int, ORB.Set} THEN
+          ORG.Shift(fct - 7, x, y);
+          IF x.type.form = ORB.Int THEN restyp := ORB.intType ELSE restyp := x.type END
         ELSE ORS.Mark("bad type")
         END
       ELSIF fct = 14 THEN (* SYSTEM.BIT *) CheckSysAddr(x); CheckInt(y); ORG.Bit(x, y)
       ELSIF fct = 16 THEN (* SYSTEM.VAL *)
         IF x.mode = ORB.Typ THEN
+          IF (y.type.form = ORB.String) & (y.b = 2) & ~y.isHex THEN ORG.StrToChar(y) END ;
           restyp := x.type; ORG.SysVal(y, x.type); x := y
         ELSE ORS.Mark("casting not allowed")
         END
@@ -313,9 +338,10 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF sym # ORS.rbrace THEN ORS.Mark("} missing") END ;
       ORG.MakeConstItem(x, ORB.setType, 0)
     ELSE element(x);
-      WHILE (sym < ORS.rparen) OR (sym > ORS.rbrace) DO
+      WHILE (sym = ORS.comma) OR (sym = ORS.plus) OR (sym = ORS.minus) OR
+            ((sym >= ORS.char) & (sym <= ORS.ident)) DO
         IF sym = ORS.comma THEN ORS.Get(sym)
-        ELSIF sym # ORS.rbrace THEN ORS.Mark("missing comma")
+        ELSE ORS.Mark("missing comma")
         END ;
         element(y); ORG.SetOp(ORS.plus, x, y)
       END
@@ -383,7 +409,8 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
   BEGIN
     IF sym = ORS.minus THEN ORS.Get(sym); term(x);
       IF x.type.form IN {ORB.Int, ORB.Real, ORB.Set} THEN ORG.Neg(x) ELSE CheckInt(x) END
-    ELSIF sym = ORS.plus THEN ORS.Get(sym); term(x)
+    ELSIF sym = ORS.plus THEN ORS.Get(sym); term(x);
+      IF ~(x.type.form IN {ORB.Int, ORB.Real, ORB.Set}) THEN CheckInt(x) END
     ELSE term(x)
     END ;
     WHILE (sym >= ORS.plus) & (sym <= ORS.or) DO
@@ -422,9 +449,9 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
             ((yf = ORB.String) OR (yf = ORB.Array) & (y.type.base.form = ORB.Char))
           OR (yf = ORB.Array) & (y.type.base.form = ORB.Char) & (xf = ORB.String) THEN
         ORG.StringRelation(rel, x, y)
-      ELSIF (xf = ORB.Char) & (yf = ORB.String) & (y.b = 2) THEN
+      ELSIF (xf = ORB.Char) & (yf = ORB.String) & (y.b = 2) & ~y.isHex THEN
         ORG.StrToChar(y); ORG.IntRelation(rel, x, y)
-      ELSIF (yf = ORB.Char) & (xf = ORB.String) & (x.b = 2) THEN
+      ELSIF (yf = ORB.Char) & (xf = ORB.String) & (x.b = 2) & ~x.isHex THEN
         ORG.StrToChar(x); ORG.IntRelation(rel, x, y)
       ELSIF (xf = ORB.Int) & (yf = ORB.Int) THEN ORG.IntRelation(rel, x, y) (* BYTE *)
       ELSE ORS.Mark("illegal comparison")
@@ -434,7 +461,14 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       ORS.Get(sym); CheckInt(x); SimpleExpression(y); CheckSet(y); ORG.In(x, y);
       x.type := ORB.boolType
     ELSIF sym = ORS.is THEN
-      ORS.Get(sym); qualident(obj); TypeTest(x, obj.type, FALSE);
+      ORS.Get(sym);
+      IF sym = ORS.ident THEN
+        qualident(obj);
+        IF obj.class = ORB.Typ THEN TypeTest(x, obj.type, FALSE)
+        ELSE ORS.Mark("type expected")
+        END
+      ELSE ORS.Mark("identifier expected")
+      END ;
       x.type := ORB.boolType
     END
   END expression0;
@@ -452,22 +486,34 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     ELSE y.type := ORB.noType
     END ;
     Check(ORS.rparen, "no )");
-    IF (npar = nap) OR (pno IN {0, 1}) THEN
+    IF (npar = nap) OR ((pno IN {0, 1}) & (nap = 2)) THEN
       IF pno IN {0, 1} THEN (* INC, DEC *)
-        CheckInt(x); CheckReadOnly(x);
+        CheckInt(x); CheckVar(x);
         IF y.type # ORB.noType THEN CheckInt(y) END ;
         ORG.Increment(pno, x, y)
       ELSIF pno IN {2, 3} THEN (* INCL, EXCL *)
-        CheckSet(x); CheckReadOnly(x); CheckInt(y); ORG.Include(pno - 2, x, y)
+        CheckSet(x); CheckVar(x); CheckInt(y); ORG.Include(pno - 2, x, y)
       ELSIF pno = 4 THEN CheckBool(x); ORG.Assert(x)
-      ELSIF pno = 5 THEN (* NEW *) CheckReadOnly(x);
+      ELSIF pno = 5 THEN (* NEW *) CheckVar(x);
         IF (x.type.form = ORB.Pointer) & (x.type.base.form = ORB.Record) THEN ORG.New(x)
         ELSE ORS.Mark("not a pointer to record")
         END
-      ELSIF pno = 6 THEN CheckReal(x); CheckInt(y); CheckReadOnly(x); ORG.Pack(x, y)
-      ELSIF pno = 7 THEN CheckReal(x); CheckInt(y); CheckReadOnly(x); CheckReadOnly(y); ORG.Unpk(x, y)
-      ELSIF pno = 10 THEN CheckSysAddr(x); CheckReadOnly(y); ORG.Get(x, y)
-      ELSIF pno = 11 THEN CheckSysAddr(x); ORG.Put(x, y)
+      ELSIF pno = 6 THEN CheckReal(x); CheckInt(y); CheckVar(x); ORG.Pack(x, y)
+      ELSIF pno = 7 THEN
+        CheckReal(x); CheckVar(x);
+        IF y.type # ORB.intType THEN ORS.Mark("not Integer"); y.type := ORB.intType END ;
+        CheckVar(y); ORG.Unpk(x, y)
+      ELSIF pno = 10 THEN
+        CheckSysAddr(x); CheckVar(y);
+        IF y.type.form IN {ORB.Byte .. ORB.Pointer, ORB.Proc, ORB.Addr} THEN ORG.Get(x, y)
+        ELSE ORS.Mark("bad type")
+        END
+      ELSIF pno = 11 THEN
+        CheckSysAddr(x);
+        IF (y.type.form = ORB.String) & (y.b = 2) & ~y.isHex THEN ORG.StrToChar(y) END ;
+        IF y.type.form IN {ORB.Byte .. ORB.Pointer, ORB.Proc, ORB.Addr} THEN ORG.Put(x, y)
+        ELSE ORS.Mark("bad type")
+        END
       ELSIF pno = 12 THEN CheckSysAddr(x); CheckSysAddr(y); CheckInt(z); ORG.Copy(x, y, z)
       END
     ELSE ORS.Mark("wrong nof parameters")
@@ -482,6 +528,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       thenLbl, elseLbl, endLbl, loopLbl, dispLbl: INTEGER;
       caseTab: ARRAY ORG.MaxCases OF ORG.CaseRange;
       nCases: INTEGER;
+      prevRdo, saved: BOOLEAN;
 
     PROCEDURE TypeCase(obj: ORB.Object; endLbl: INTEGER);
       VAR typobj: ORB.Object; cx: ORG.Item;
@@ -505,10 +552,12 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     END TypeCase;
 
     PROCEDURE CaseLabel(caseForm: INTEGER; VAR val: LONGINT);
-      VAR cx: ORG.Item;
+      VAR cx: ORG.Item; saved: BOOLEAN;
     BEGIN
+      ORG.SetConstMode(TRUE, saved);
       expression(cx);
-      IF (cx.type.form = ORB.String) & (cx.b = 2) THEN ORG.StrToChar(cx) END ;
+      ORG.SetConstMode(FALSE, saved);
+      IF (cx.type.form = ORB.String) & (cx.b = 2) & ~cx.isHex THEN ORG.StrToChar(cx) END ;
       IF cx.mode # ORB.Const THEN ORS.Mark("constant expected"); val := 0
       ELSIF (caseForm = ORB.Int) & (cx.type.form = ORB.Int) THEN val := cx.a
       ELSIF (caseForm = ORB.Char) & (cx.type.form = ORB.Char) THEN val := cx.a
@@ -521,7 +570,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
                              VAR nCases: INTEGER);
       VAR lo, hi: LONGINT;
         armLbl, i: INTEGER;
-        dup: BOOLEAN;
+        dup, more: BOOLEAN;
     BEGIN
       IF (sym # ORS.bar) & (sym # ORS.else) & (sym # ORS.end) THEN
         armLbl := ORL.NewLabel();
@@ -546,8 +595,17 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
             ELSE ORS.Mark("too many case labels")
             END
           END ;
-          IF sym = ORS.comma THEN ORS.Get(sym) END
-        UNTIL (sym = ORS.colon) OR (sym >= ORS.semicolon);
+          IF sym = ORS.comma THEN
+            ORS.Get(sym);
+            IF sym = ORS.colon THEN ORS.Mark("case label expected"); more := FALSE
+            ELSE more := TRUE
+            END
+          ELSIF (sym = ORS.plus) OR (sym = ORS.minus) OR
+                ((sym >= ORS.char) & (sym <= ORS.ident)) THEN
+            ORS.Mark("comma expected"); more := TRUE
+          ELSE more := FALSE
+          END
+        UNTIL ~more;
         Check(ORS.colon, ": expected");
         ORG.PlaceLabel(armLbl);
         StatSequence;
@@ -566,7 +624,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         IF x.mode = ORB.SProc THEN StandProc(obj.val)
         ELSE selector(x);
           IF sym = ORS.becomes THEN (* assignment *)
-            ORS.Get(sym); CheckReadOnly(x); expression(y);
+            ORS.Get(sym); CheckVar(x); expression(y);
             IF CompTypes(x.type, y.type, FALSE) THEN
               IF (x.type.form <= ORB.Pointer) OR (x.type.form = ORB.Proc) OR (x.type.form = ORB.Addr) THEN
                 ORG.Store(x, y)
@@ -579,7 +637,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
               ORG.CopyString(x, y)
             ELSIF (x.type.form = ORB.Int) & (y.type.form = ORB.Int) THEN
               ORG.Store(x, y) (* BYTE *)
-            ELSIF (x.type.form = ORB.Char) & (y.type.form = ORB.String) & (y.b = 2) THEN
+            ELSIF (x.type.form = ORB.Char) & (y.type.form = ORB.String) & (y.b = 2) & ~y.isHex THEN
               ORG.StrToChar(y); ORG.Store(x, y)
             ELSE ORS.Mark("illegal assignment")
             END
@@ -649,11 +707,18 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       ELSIF sym = ORS.for THEN
         ORS.Get(sym);
         IF sym = ORS.ident THEN
-          qualident(obj); ORG.MakeItem(x, obj, level); CheckInt(x); CheckReadOnly(x);
+          qualident(obj); ORG.MakeItem(x, obj, level); CheckInt(x); CheckVar(x);
           IF sym = ORS.becomes THEN
             ORS.Get(sym); expression(y); CheckInt(y);
-            Check(ORS.to, "no TO"); expression(z); CheckInt(z); obj.rdo := TRUE;
-            IF sym = ORS.by THEN ORS.Get(sym); expression(w); CheckConst(w); CheckInt(w)
+            IF y.mode IN {ORB.Var, ORB.Par, ORG.RegI} THEN rx := ORG.LoadVal(y) END ;
+            Check(ORS.to, "no TO"); expression(z); CheckInt(z);
+            prevRdo := obj.rdo; obj.rdo := TRUE;
+            IF sym = ORS.by THEN
+              ORS.Get(sym);
+              ORG.SetConstMode(TRUE, saved);
+              expression(w);
+              ORG.SetConstMode(FALSE, saved);
+              CheckConst(w); CheckInt(w)
             ELSE ORG.MakeConstItem(w, ORB.intType, 1)
             END ;
             Check(ORS.do, "no DO");
@@ -661,7 +726,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
             StatSequence;
             Check(ORS.end, "no END");
             ORG.ForStep(x, w.a, hiSlot, loopLbl, endLbl);
-            obj.rdo := FALSE
+            obj.rdo := prevRdo
           ELSE ORS.Mark(":= expected")
           END
         ELSE ORS.Mark("identifier expected")
@@ -669,7 +734,8 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       ELSIF sym = ORS.case THEN
         ORS.Get(sym);
         expression(x);
-        IF (x.obj # NIL) & ((x.type.form = ORB.Pointer) OR
+        IF (x.obj # NIL) & (x.mode IN {ORB.Var, ORB.Par}) &
+            ((x.type.form = ORB.Pointer) OR
             (x.type.form = ORB.Record) & (x.mode = ORB.Par)) THEN
           (* Type CASE *)
           obj := x.obj; orgtype := obj.type;
@@ -751,7 +817,11 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     ELSE ORS.Mark("missing OF"); typ.base := ORB.intType
     END ;
     typ.align := ORB.TypeAlign(typ.base);
-    typ.size := len * typ.base.size;
+    IF (len > 0) & (typ.base.size > 0) & (len > 2147483647 DIV typ.base.size) THEN
+      ORS.Mark("size overflow"); typ.size := 0
+    ELSE
+      typ.size := len * typ.base.size
+    END ;
     typ.form := ORB.Array; typ.len := len; type := typ
   END ArrayType;
 
@@ -759,7 +829,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     VAR obj, obj0, new, bot, base: ORB.Object;
       typ, tp: ORB.Type;
       offset, off, n, al, recAlign: LONGINT;
-  BEGIN NEW(typ); typ.form := ORB.NoTyp; typ.base := NIL; typ.mno := 0;
+  BEGIN NEW(typ); typ.form := ORB.NoTyp; typ.base := NIL; typ.mno := 0; typ.len := 0;
     typ.nofpar := 0; offset := 0; recAlign := 1; bot := NIL;
     IF sym = ORS.lparen THEN
       ORS.Get(sym); (* record extension *)
@@ -767,12 +837,13 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF sym = ORS.ident THEN
         qualident(base);
         IF base.class = ORB.Typ THEN
-          IF base.type.form = ORB.Record THEN typ.base := base.type
-          ELSE typ.base := ORB.intType; ORS.Mark("invalid extension")
-          END ;
-          typ.nofpar := typ.base.nofpar + 1;
-          bot := typ.base.dsc; offset := typ.base.size;
-          recAlign := ORB.TypeAlign(typ.base)
+          IF base.type.form = ORB.Record THEN
+            typ.base := base.type;
+            typ.nofpar := typ.base.nofpar + 1;
+            bot := typ.base.dsc; offset := typ.base.size;
+            recAlign := ORB.TypeAlign(typ.base)
+          ELSE ORS.Mark("invalid extension")
+          END
         ELSE ORS.Mark("type expected")
         END
       ELSE ORS.Mark("ident expected")
@@ -796,11 +867,23 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF (tp.form = ORB.Array) & (tp.len < 0) THEN ORS.Mark("dyn array not allowed") END ;
       al := ORB.TypeAlign(tp);
       IF al > recAlign THEN recAlign := al END ;
-      offset := ORB.AlignUp(offset, al);
-      offset := offset + n * tp.size; off := offset; obj0 := obj;
-      WHILE obj0 # bot DO
-        obj0.type := tp; obj0.lev := 0; off := off - tp.size;
-        obj0.val := off; obj0 := obj0.next
+      IF (al > 1) & (offset > 2147483647 - al + 1) THEN
+        ORS.Mark("size overflow")
+      ELSE
+        offset := ORB.AlignUp(offset, al)
+      END ;
+      IF (tp.size > 0) & (n > (2147483647 - offset) DIV tp.size) THEN
+        ORS.Mark("size overflow");
+        obj0 := obj;
+        WHILE obj0 # bot DO
+          obj0.type := tp; obj0.lev := 0; obj0.val := 0; obj0 := obj0.next
+        END
+      ELSE
+        offset := offset + n * tp.size; off := offset; obj0 := obj;
+        WHILE obj0 # bot DO
+          obj0.type := tp; obj0.lev := 0; off := off - tp.size;
+          obj0.val := off; obj0 := obj0.next
+        END
       END ;
       bot := obj;
       IF sym = ORS.semicolon THEN ORS.Get(sym)
@@ -809,7 +892,12 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
     END ;
     typ.form := ORB.Record; typ.dsc := bot;
     typ.align := recAlign;
-    typ.size := ORB.AlignUp(offset, recAlign);
+    IF (recAlign > 1) & (offset > 2147483647 - recAlign + 1) THEN
+      ORS.Mark("size overflow"); typ.size := 0
+    ELSE
+      typ.size := ORB.AlignUp(offset, recAlign)
+    END ;
+    IF typ.len = 0 THEN ORG.BuildTD(typ, dc) END ;
     type := typ
   END RecordType;
 
@@ -826,7 +914,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF (tp.form = ORB.Array) & (tp.len < 0) THEN
         adr := ORB.AlignUp(adr, ORB.PtrSize);
         obj.val := adr;
-        adr := adr + ORB.PtrSize + 4
+        adr := ORB.AlignUp(adr + ORB.PtrSize, 4) + 4
       ELSIF tp.form = ORB.Record THEN
         adr := ORB.AlignUp(adr, ORB.PtrSize);
         obj.val := adr;
@@ -940,8 +1028,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         END
       ELSE Type(type.base);
         IF type.base.form # ORB.Record THEN ORS.Mark("must point to record") END ;
-        CheckRecLevel(level);
-        IF type.base.len = 0 THEN ORG.BuildTD(type.base, dc) END
+        CheckRecLevel(level)
       END
     ELSIF sym = ORS.procedure THEN
       ORS.Get(sym); ORB.OpenScope;
@@ -967,9 +1054,11 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         ORS.CopyId(id); ORS.Get(sym); CheckExport(expo);
         IF sym = ORS.eql THEN ORS.Get(sym) ELSE ORS.Mark("= ?") END ;
         expression(x);
-        IF (x.type.form = ORB.String) & (x.b = 2) THEN ORG.StrToChar(x) END ;
+        IF (x.type.form = ORB.String) & (x.b = 2) & ~x.isHex THEN ORG.StrToChar(x) END ;
         ORB.NewObj(obj, id, ORB.Const); obj.expo := expo;
-        IF x.mode = ORB.Const THEN obj.val := x.a; obj.lev := x.b; obj.type := x.type
+        IF (x.mode = ORB.Const) & (x.type.form # ORB.Proc) THEN
+          obj.val := x.a; obj.lev := x.b; obj.type := x.type;
+          IF x.type.form = ORB.String THEN obj.exno := x.strIdx END
         ELSE ORS.Mark("expression not constant"); obj.type := ORB.intType
         END ;
         Check(ORS.semicolon, "; missing")
@@ -989,8 +1078,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
           WHILE ptbase # NIL DO
             IF obj.name = ptbase.name THEN ptbase.type.base := obj.type END ;
             ptbase := ptbase.next
-          END ;
-          IF (level = 0) & (tp.len = 0) THEN ORG.BuildTD(tp, dc) END
+          END
         END ;
         Check(ORS.semicolon, "; missing")
       END
@@ -999,7 +1087,6 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       ORS.Get(sym);
       WHILE sym = ORS.ident DO
         IdentList(ORB.Var, first); Type(tp);
-        IF (tp.form = ORB.Record) & (tp.len = 0) THEN ORG.BuildTD(tp, dc) END ;
         al := ORB.TypeAlign(tp);
         obj := first;
         WHILE obj # NIL DO
@@ -1054,7 +1141,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
       IF sym = ORS.return THEN
         ORS.Get(sym); expression(x);
         IF type.base = ORB.noType THEN ORS.Mark("this is not a function")
-        ELSIF (type.base.form = ORB.Char) & (x.type.form = ORB.String) & (x.b = 2) THEN
+        ELSIF (type.base.form = ORB.Char) & (x.type.form = ORB.String) & (x.b = 2) & ~x.isHex THEN
           ORG.StrToChar(x)
         ELSIF ~CompTypes(type.base, x.type, FALSE) &
               ~((type.base.form = ORB.Int) & (x.type.form = ORB.Int)) THEN

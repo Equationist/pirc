@@ -5,15 +5,15 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   FROM FileSystem IMPORT File, Response, Close, WriteBytes;
   FROM FileUtil IMPORT ExtLookup;
   FROM M2DA IMPORT ObjPtr, StrPtr, ParPtr, StrForm, ObjClass,
-                   PtrSize, notyp, TypeAlign;
+                   PtrSize, notyp, TypeAlign, MaxInt;
   FROM M2SA IMPORT Mark, IdBuf, curLine;
   IMPORT M2RT;
 
   CONST ChunkSize = 16384;
         MaxChunks = 128;
-        MaxExts   = 128;
+        MaxExts   = 1024;
         MaxSigs   = 64;
-        MaxLocIni = 64;
+        MaxLocIni = 256;
 
   TYPE Chunk = ARRAY [0..ChunkSize-1] OF CHAR;
        ChunkPtr = POINTER TO Chunk;
@@ -24,8 +24,10 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
                    curLen: INTEGER;
                  END;
 
-       NameStr = ARRAY [0..63] OF CHAR;
-       SigStr  = ARRAY [0..175] OF CHAR;
+       NameStr = ARRAY [0..255] OF CHAR;
+       NamePtr = POINTER TO NameStr;
+       SigStr  = ARRAY [0..1023] OF CHAR;
+       SigPtr  = POINTER TO SigStr;
 
   VAR targetTriple: ARRAY [0..63] OF CHAR;
       srcFile: ARRAY [0..255] OF CHAR;
@@ -34,9 +36,10 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       inEntry: BOOLEAN;
       nextStr: INTEGER;
       nextSig: INTEGER;
-      extSyms: ARRAY [0..MaxExts-1] OF NameStr;
+      extSyms: ARRAY [0..MaxExts-1] OF NamePtr;
       nExts: INTEGER;
-      sigDecls: ARRAY [0..MaxSigs-1] OF SigStr;
+      sigDecls: ARRAY [0..MaxSigs-1] OF SigPtr;
+      sigIds: ARRAY [0..MaxSigs-1] OF INTEGER;
       nSigs: INTEGER;
       localInits: ARRAY [0..MaxLocIni-1] OF INTEGER;
       nLocalInits: INTEGER;
@@ -242,9 +245,16 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   PROCEDURE SetTarget(triple: ARRAY OF CHAR);
   BEGIN
     CopyName(triple, targetTriple);
-    IF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
-       StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") OR
-       StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") THEN
+    IF (triple[0] = 0C) OR StrEq(triple, "generic") THEN
+      (* Keep current/default PtrSize *)
+    ELSIF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
+          StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") OR
+          StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") OR
+          StartsWith(triple, "z80") OR StartsWith(triple, "zilog80") OR
+          StartsWith(triple, "stm8") OR StartsWith(triple, "mos") OR
+          StartsWith(triple, "6502") OR StartsWith(triple, "65c02") OR
+          StartsWith(triple, "w65c02") OR StartsWith(triple, "65816") OR
+          StartsWith(triple, "w65816") OR StartsWith(triple, "65c816") THEN
       PtrSize := 2;
     ELSIF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
           StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR
@@ -254,7 +264,15 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
           StartsWith(triple, "sparcv9") OR StartsWith(triple, "mips64") OR
           StartsWith(triple, "wasm64") THEN
       PtrSize := 8;
-    ELSE
+    ELSIF StartsWith(triple, "i386") OR StartsWith(triple, "i486") OR
+          StartsWith(triple, "i586") OR StartsWith(triple, "i686") OR
+          StartsWith(triple, "x86") OR StartsWith(triple, "arm") OR
+          StartsWith(triple, "thumb") OR StartsWith(triple, "riscv32") OR
+          StartsWith(triple, "rv32") OR StartsWith(triple, "wasm32") OR
+          StartsWith(triple, "mips") OR StartsWith(triple, "powerpc") OR
+          StartsWith(triple, "ppc") OR StartsWith(triple, "sparc") OR
+          StartsWith(triple, "m68k") OR StartsWith(triple, "xtensa") OR
+          StartsWith(triple, "loongarch32") THEN
       PtrSize := 4;
     END;
   END SetTarget;
@@ -355,18 +373,24 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     VAR i, hi: INTEGER;
   BEGIN
     hi := HIGH(s); i := 0;
-    WHILE (i <= hi) & (s[i] # 0C) & (pos < 62) DO
+    WHILE (i <= hi) & (s[i] # 0C) & (pos < 254) DO
       dst[pos] := s[i]; INC(pos); INC(i);
     END;
     dst[pos] := 0C;
   END AppendStr;
 
-  PROCEDURE AppendSigStr(VAR dst: SigStr; VAR pos: INTEGER; s: ARRAY OF CHAR);
+  PROCEDURE AppendSigStr(VAR dst: SigStr; VAR pos: INTEGER;
+                         s: ARRAY OF CHAR; VAR truncated: BOOLEAN);
     VAR i, hi: INTEGER;
   BEGIN
     hi := HIGH(s); i := 0;
-    WHILE (i <= hi) & (s[i] # 0C) & (pos < 174) DO
-      dst[pos] := s[i]; INC(pos); INC(i);
+    WHILE (i <= hi) & (s[i] # 0C) DO
+      IF pos < 1022 THEN
+        dst[pos] := s[i]; INC(pos);
+      ELSE
+        truncated := TRUE;
+      END;
+      INC(i);
     END;
     dst[pos] := 0C;
   END AppendSigStr;
@@ -377,20 +401,41 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF idIdx <= 0 THEN RETURN END;
     l := ORD(IdBuf[idIdx]) - 1;
     i := idIdx + 1;
-    WHILE (l > 0) & (pos < 62) DO
+    WHILE (l > 0) & (pos < 254) DO
       dst[pos] := IdBuf[i]; INC(pos); INC(i); DEC(l);
     END;
     dst[pos] := 0C;
   END AppendId;
 
-  PROCEDURE HasExt(name: NameStr): BOOLEAN;
-    VAR i: INTEGER;
+  PROCEDURE HasExt(VAR name: NameStr): BOOLEAN;
+    VAR i, j: INTEGER;
+        eq: BOOLEAN;
+        p: NamePtr;
   BEGIN
     FOR i := 0 TO nExts - 1 DO
-      IF StrEq(extSyms[i], name) THEN RETURN TRUE END;
+      p := extSyms[i];
+      j := 0; eq := TRUE;
+      LOOP
+        IF (j > 255) OR (p^[j] = 0C) THEN
+          IF (j <= 255) & (name[j] # 0C) THEN eq := FALSE END;
+          EXIT
+        END;
+        IF name[j] # p^[j] THEN eq := FALSE; EXIT END;
+        INC(j);
+      END;
+      IF eq THEN RETURN TRUE END;
     END;
     IF nExts < MaxExts THEN
-      CopyName(name, extSyms[nExts]);
+      IF extSyms[nExts] = NIL THEN
+        extSyms[nExts] := VAL(NamePtr, M2RT.Alloc(256D));
+      END;
+      p := extSyms[nExts];
+      j := 0;
+      WHILE (j <= 254) & (name[j] # 0C) DO
+        p^[j] := name[j];
+        INC(j);
+      END;
+      p^[j] := 0C;
       INC(nExts);
       RETURN FALSE
     ELSE
@@ -404,8 +449,9 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufStr(b, "M2__");
     BufId(b, modObj^.name);
     BufStr(b, "__");
-    IF (procObj^.pd # NIL) & (procObj^.pd^.lev > 0) THEN
-      BufCh(b, "p");
+    IF (procObj^.pmod = 0) & (procObj^.pd # NIL) &
+       ((NOT procObj^.pd^.exp) OR (procObj^.pd^.lev > 0) OR procObj^.pd^.inLocalMod) THEN
+      BufStr(b, "0p");
       BufInt(b, procObj^.pd^.num);
       BufCh(b, "_");
     END;
@@ -556,56 +602,95 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   END EnsureRtFunc;
 
   PROCEDURE InternSig(firstPar: ParPtr; resTyp: StrPtr): INTEGER;
-    VAR s: SigStr; pos, i: INTEGER;
+    VAR s: SigStr; pos, i, j: INTEGER;
         p: ParPtr;
-        first: BOOLEAN;
+        first, truncated, eq: BOOLEAN;
+        sp: SigPtr;
         ty, ext: ARRAY [0..15] OF CHAR;
   BEGIN
     pos := 0;
-    AppendSigStr(s, pos, "(");
+    s[0] := 0C;
+    truncated := FALSE;
+    AppendSigStr(s, pos, "(", truncated);
     first := TRUE;
     p := firstPar;
     WHILE p # NIL DO
-      IF NOT first THEN AppendSigStr(s, pos, ", ") END;
+      IF NOT first THEN AppendSigStr(s, pos, ", ", truncated) END;
       first := FALSE;
       IF (p^.typ^.form = Array) & p^.typ^.dyn THEN
-        AppendSigStr(s, pos, "ptr, i32 signext");
+        AppendSigStr(s, pos, "ptr, i32 signext", truncated);
       ELSIF p^.varpar OR (p^.typ^.form = Array) OR (p^.typ^.form = Record) THEN
-        AppendSigStr(s, pos, "ptr");
+        AppendSigStr(s, pos, "ptr", truncated);
       ELSE
         PirTypeName(p^.typ, ty);
-        AppendSigStr(s, pos, ty);
+        AppendSigStr(s, pos, ty, truncated);
         PirExtAttr(p^.typ, ext);
         IF ext[0] # 0C THEN
-          AppendSigStr(s, pos, " ");
-          AppendSigStr(s, pos, ext);
+          AppendSigStr(s, pos, " ", truncated);
+          AppendSigStr(s, pos, ext, truncated);
         END;
       END;
       p := p^.next;
     END;
-    AppendSigStr(s, pos, ") : ");
+    AppendSigStr(s, pos, ") : ", truncated);
     PirTypeName(resTyp, ty);
-    AppendSigStr(s, pos, ty);
-    AppendSigStr(s, pos, ', cc "c"');
+    AppendSigStr(s, pos, ty, truncated);
+    AppendSigStr(s, pos, ', cc "c"', truncated);
     PirExtAttr(resTyp, ext);
     IF ext[0] # 0C THEN
-      AppendSigStr(s, pos, ", ");
-      AppendSigStr(s, pos, ext);
+      AppendSigStr(s, pos, ", ", truncated);
+      AppendSigStr(s, pos, ext, truncated);
     END;
 
-    FOR i := 0 TO nSigs - 1 DO
-      IF StrEq(sigDecls[i], s) THEN RETURN i END;
+    IF NOT truncated THEN
+      FOR i := 0 TO nSigs - 1 DO
+        sp := sigDecls[i];
+        j := 0; eq := TRUE;
+        LOOP
+          IF (j > 1023) OR (sp^[j] = 0C) THEN
+            IF (j <= 1023) & (s[j] # 0C) THEN eq := FALSE END;
+            EXIT
+          END;
+          IF s[j] # sp^[j] THEN eq := FALSE; EXIT END;
+          INC(j);
+        END;
+        IF eq THEN RETURN sigIds[i] END;
+      END;
     END;
     i := nextSig;
     INC(nextSig);
-    IF nSigs < MaxSigs THEN
-      CopyName(s, sigDecls[nSigs]);
+    IF (NOT truncated) & (nSigs < MaxSigs) THEN
+      IF sigDecls[nSigs] = NIL THEN
+        sigDecls[nSigs] := VAL(SigPtr, M2RT.Alloc(1024D));
+      END;
+      sp := sigDecls[nSigs];
+      j := 0;
+      WHILE (j <= 1022) & (s[j] # 0C) DO
+        sp^[j] := s[j];
+        INC(j);
+      END;
+      sp^[j] := 0C;
+      sigIds[nSigs] := i;
       INC(nSigs);
     END;
     BufStr(declBuf, ".sig @__sig_");
     BufInt(declBuf, i);
     BufCh(declBuf, " ");
-    BufStr(declBuf, s);
+    IF truncated THEN
+      BufCh(declBuf, "(");
+      BufParamList(declBuf, firstPar, FALSE, FALSE);
+      BufStr(declBuf, ") : ");
+      PirTypeName(resTyp, ty);
+      BufStr(declBuf, ty);
+      BufStr(declBuf, ', cc "c"');
+      PirExtAttr(resTyp, ext);
+      IF ext[0] # 0C THEN
+        BufStr(declBuf, ", ");
+        BufStr(declBuf, ext);
+      END;
+    ELSE
+      BufStr(declBuf, s);
+    END;
     BufCh(declBuf, 12C);
     RETURN i;
   END InternSig;
@@ -623,19 +708,31 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   PROCEDURE NewLabel(): INTEGER;
     VAR l: INTEGER;
   BEGIN
+    IF nextLbl >= 32766 THEN
+      Mark(226);
+      RETURN nextLbl
+    END;
     l := nextLbl;
     INC(nextLbl);
     RETURN l;
   END NewLabel;
 
   PROCEDURE AllocFrame(sz, align: INTEGER): INTEGER;
-    VAR off: INTEGER;
+    VAR off, endOff, a, s: LONGINT;
   BEGIN
     IF align < 1 THEN align := 1 END;
     IF sz < 1 THEN sz := 1 END;
-    off := ((curFrameSz + align - 1) DIV align) * align;
-    curFrameSz := off + sz;
-    RETURN off;
+    a := LONG(align);
+    s := LONG(sz);
+    off := ((curFrameSz + a - 1D) DIV a) * a;
+    endOff := off + s;
+    IF (off > LONG(MaxInt)) OR (endOff > LONG(MaxInt)) THEN
+      Mark(211);
+      IF curFrameSz < LONG(MaxInt) THEN curFrameSz := LONG(MaxInt) END;
+      RETURN 0
+    END;
+    curFrameSz := endOff;
+    RETURN SHORT(off);
   END AllocFrame;
 
   PROCEDURE EmitEscapedByte(VAR b: TextBuf; ch: CHAR);
@@ -781,7 +878,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF localIdx < 0 THEN
       BufStr(dbgBuf, '__init"');
     ELSE
-      BufStr(dbgBuf, "__locinit_");
+      BufStr(dbgBuf, "__0locinit_");
       BufInt(dbgBuf, localIdx);
       BufCh(dbgBuf, '"');
     END;
@@ -854,7 +951,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufReset(funcBuf);
     nextReg := 0;
     nextLbl := 1;
-    curFrameSz := PtrSize; (* offset 0 reserved for static link *)
+    curFrameSz := LONG(PtrSize); (* offset 0 reserved for static link *)
     blockTerm := FALSE;
     inFunc := TRUE;
     inEntry := FALSE;
@@ -867,7 +964,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
 
     BufStr(hdrBuf, ".proc ");
-    IF isExport & NOT isNested THEN
+    IF isExport & NOT isNested & ((procObj^.pd = NIL) OR NOT procObj^.pd^.inLocalMod) THEN
       BufStr(hdrBuf, "export ");
     END;
     BufProcSym(hdrBuf, modObj, procObj);
@@ -899,7 +996,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufReset(funcBuf);
     nextReg := 0;
     nextLbl := 1;
-    curFrameSz := PtrSize;
+    curFrameSz := LONG(PtrSize);
     blockTerm := FALSE;
     inFunc := TRUE;
     inEntry := FALSE;
@@ -918,7 +1015,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     ELSE
       BufStr(hdrBuf, ".proc @M2__");
       BufId(hdrBuf, modObj^.name);
-      BufStr(hdrBuf, "__locinit_");
+      BufStr(hdrBuf, "__0locinit_");
       BufInt(hdrBuf, localIdx);
       BufStr(hdrBuf, ' () : void, cc "internal"');
     END;
@@ -967,7 +1064,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
 
   PROCEDURE EndFunc(hasRet: BOOLEAN; retTyp: StrPtr);
     VAR rty: ARRAY [0..15] OF CHAR;
-        falign, fsz: INTEGER;
+        falign: INTEGER;
+        fa, fsz: LONGINT;
   BEGIN
     IF NOT inFunc THEN RETURN END;
     IF NOT blockTerm THEN
@@ -987,13 +1085,14 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     END;
     falign := PtrSize;
     IF falign < 8 THEN falign := 8 END;
-    fsz := ((curFrameSz + falign - 1) DIV falign) * falign;
-    IF fsz < falign THEN fsz := falign END;
+    fa := LONG(falign);
+    fsz := ((curFrameSz + fa - 1D) DIV fa) * fa;
+    IF fsz < fa THEN fsz := fa END;
 
     BufAppendBuf(codeBuf, hdrBuf);
     BufStr(codeBuf, "entry:"); BufCh(codeBuf, 12C);
     BufStr(codeBuf, "    %fp = alloca.ptr ");
-    BufInt(codeBuf, fsz);
+    BufLong(codeBuf, fsz);
     BufStr(codeBuf, ", align ");
     BufInt(codeBuf, falign);
     BufCh(codeBuf, 12C);
@@ -1021,6 +1120,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF nLocalInits < MaxLocIni THEN
       localInits[nLocalInits] := idx;
       INC(nLocalInits);
+    ELSE
+      Mark(226);
     END;
   END RecordLocalInit;
 
@@ -1147,7 +1248,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     blockTerm := FALSE;
     inFunc := FALSE;
     inEntry := FALSE;
-    curFrameSz := PtrSize;
+    curFrameSz := LONG(PtrSize);
   END InitM2LM;
 
   PROCEDURE OutPirFile(VAR outPath: ARRAY OF CHAR;
@@ -1157,7 +1258,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     VAR out: File;
         ok: BOOLEAN;
         mainM: ObjPtr;
-        gsz: INTEGER;
+        gsz: LONGINT;
   BEGIN
     ExtLookup(out, outPath, TRUE, ok);
     IF NOT ok THEN
@@ -1230,13 +1331,13 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     (* 4. Module global data block & init guard *)
     BufReset(topBuf);
     BufCh(topBuf, 12C);
-    gsz := datasize;
-    IF gsz < 8 THEN gsz := 8 END;
-    gsz := ((gsz + 7) DIV 8) * 8;
+    gsz := LONG(datasize);
+    IF gsz < 8D THEN gsz := 8D END;
+    gsz := ((gsz + 7D) DIV 8D) * 8D;
     BufStr(topBuf, ".data export ");
     BufModGlobalSym(topBuf, mainM);
     BufStr(topBuf, ", array(");
-    BufInt(topBuf, gsz);
+    BufLong(topBuf, gsz);
     BufStr(topBuf, ", i8), align 8");
     BufCh(topBuf, 12C);
     BufStr(topBuf, "    .zero");
@@ -1245,7 +1346,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufCh(topBuf, 12C);
     BufStr(topBuf, ".data @M2__");
     BufId(topBuf, mainM^.name);
-    BufStr(topBuf, "__inited, i8, align 1");
+    BufStr(topBuf, "__0inited, i8, align 1");
     BufCh(topBuf, 12C);
     BufStr(topBuf, "    .i8 0");
     BufCh(topBuf, 12C);
@@ -1279,6 +1380,16 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF out.res # done THEN Mark(223) END;
   END OutPirFile;
 
+  PROCEDURE InitTables;
+    VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO MaxExts - 1 DO extSyms[i] := NIL END;
+    FOR i := 0 TO MaxSigs - 1 DO
+      sigDecls[i] := NIL;
+      sigIds[i] := 0;
+    END;
+  END InitTables;
+
 BEGIN
   BufInit(declBuf);
   BufInit(dataBuf);
@@ -1288,6 +1399,7 @@ BEGIN
   BufInit(funcBuf);
   BufInit(topBuf);
   BufInit(dbgBuf);
+  InitTables;
   dbgEnabled := FALSE;
   srcFile[0] := 0C;
   targetTriple[0] := 0C;

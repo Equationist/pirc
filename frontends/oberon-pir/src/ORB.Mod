@@ -9,7 +9,9 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
      with which the symbol table (universe), and that of the pseudo-module SYSTEM are
      initialized. *)
 
-  CONST versionkey* = 3; maxTypTab = 256; maxMods = 64;
+  CONST versionkey* = 4; maxTypTab = 1024; maxMods = 64;
+    maxFileName = 40;  (* ORS.IdLen + 8 *)
+    maxStrPool = 16384; maxStrs = 512;
     (* class values *)
     Head* = 0;
     Const* = 1; Var* = 2; Par* = 3; Fld* = 4; Typ* = 5;
@@ -26,9 +28,9 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
     Type* = POINTER TO TypeDesc;
 
     ObjDesc* = RECORD
-      class*, exno*: BYTE;
+      class*: BYTE;
       expo*, rdo*: BOOLEAN;   (* exported / read-only *)
-      lev*: INTEGER;
+      exno*, lev*: INTEGER;
       next*, dsc*: Object;
       type*: Type;
       name*: ORS.Ident;
@@ -57,6 +59,9 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
     nofmod, Ref: INTEGER;
     typtab: ARRAY maxTypTab OF Type;
     modList: ARRAY maxMods OF Module;
+    strPool: ARRAY maxStrPool OF CHAR;
+    strOff, strLen: ARRAY maxStrs OF INTEGER;
+    strPoolTop, nofStrs: INTEGER;
 
   PROCEDURE SetPtrSize*(sz: LONGINT);
   BEGIN
@@ -105,6 +110,52 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
   PROCEDURE NofMods*(): INTEGER;
   BEGIN RETURN nofmod - 1
   END NofMods;
+
+  PROCEDURE SaveStr*(s: ARRAY OF CHAR; len: INTEGER): INTEGER;
+    VAR idx, i: INTEGER;
+  BEGIN
+    IF (len < 0) OR (len > LEN(s)) THEN idx := -1
+    ELSIF (nofStrs < maxStrs) & (strPoolTop + len <= maxStrPool) THEN
+      idx := nofStrs;
+      strOff[idx] := strPoolTop;
+      strLen[idx] := len;
+      i := 0;
+      WHILE i < len DO strPool[strPoolTop + i] := s[i]; INC(i) END ;
+      strPoolTop := strPoolTop + len;
+      INC(nofStrs)
+    ELSE idx := -1
+    END ;
+    RETURN idx
+  END SaveStr;
+
+  PROCEDURE GetStr*(idx: INTEGER; VAR s: ARRAY OF CHAR; VAR len: INTEGER);
+    VAR off, n, i: INTEGER;
+  BEGIN
+    IF (idx >= 0) & (idx < nofStrs) THEN
+      off := strOff[idx]; n := strLen[idx];
+      IF n > LEN(s) THEN n := LEN(s) END ;
+      i := 0;
+      WHILE i < n DO s[i] := strPool[off + i]; INC(i) END ;
+      len := n
+    ELSE len := 0
+    END
+  END GetStr;
+
+  PROCEDURE GetStrByte*(idx, pos: INTEGER): INTEGER;
+    VAR res: INTEGER;
+  BEGIN
+    IF (idx >= 0) & (idx < nofStrs) & (pos >= 0) & (pos < strLen[idx]) THEN
+      res := ORD(strPool[strOff[idx] + pos])
+    ELSE res := 0
+    END ;
+    RETURN res
+  END GetStrByte;
+
+  PROCEDURE ClearTypTab;
+    VAR i: INTEGER;
+  BEGIN
+    FOR i := Addr + 1 TO maxTypTab - 1 DO typtab[i] := NIL END
+  END ClearTypTab;
 
   PROCEDURE NewObj*(VAR obj: Object; id: ORS.Ident; class: INTEGER);
     VAR new, x: Object;
@@ -160,31 +211,58 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
 
   (* ------------------------------- Import --------------------------------- *)
 
-  PROCEDURE MakeFileName*(VAR FName: ORS.Ident; name, ext: ARRAY OF CHAR);
-    VAR i, j: INTEGER;
-  BEGIN i := 0; j := 0;
-    WHILE (i < ORS.IdLen - 5) & (i < LEN(name)) & (name[i] > 0X) DO
-      FName[i] := name[i]; INC(i)
-    END ;
-    WHILE (j < LEN(ext)) & (ext[j] # 0X) & (i < ORS.IdLen - 1) DO
-      FName[i] := ext[j]; INC(i); INC(j)
-    END ;
-    FName[i] := 0X
+  PROCEDURE MakeFileName*(VAR FName: ARRAY OF CHAR; name, ext: ARRAY OF CHAR);
+    VAR i, j, extLen, lim: INTEGER;
+  BEGIN i := 0; j := 0; extLen := 0;
+    WHILE (extLen < LEN(ext)) & (ext[extLen] # 0X) DO INC(extLen) END ;
+    lim := LEN(FName) - 1;
+    IF lim >= 0 THEN
+      WHILE (i < lim - extLen) & (i < LEN(name)) & (name[i] # 0X) DO
+        FName[i] := name[i]; INC(i)
+      END ;
+      WHILE (j < extLen) & (i < lim) DO
+        FName[i] := ext[j]; INC(i); INC(j)
+      END ;
+      FName[i] := 0X
+    END
   END MakeFileName;
 
   PROCEDURE ThisModule(name, orgname: ORS.Ident; non: BOOLEAN; key: LONGINT): Object;
-    VAR mod: Module; obj, obj1: Object;
-  BEGIN obj1 := topScope; obj := obj1.next;  (* search for module *)
-    WHILE (obj # NIL) & (obj.name # name) DO obj1 := obj; obj := obj1.next END ;
+    VAR mod: Module; obj, obj1: Object; dupAlias: BOOLEAN;
+  BEGIN dupAlias := FALSE;
+    IF name[0] # 0X THEN  (* check duplicate local alias *)
+      obj := topScope.next;
+      WHILE obj # NIL DO
+        IF obj.name = name THEN dupAlias := TRUE END ;
+        obj := obj.next
+      END
+    END ;
+    obj1 := topScope; obj := obj1.next;  (* search for module by orgname *)
+    WHILE (obj # NIL) & ~((obj.class = Mod) & (obj(Module).orgname = orgname)) DO
+      obj1 := obj; obj := obj1.next
+    END ;
     IF obj = NIL THEN  (* insert new module *)
+      IF dupAlias THEN ORS.Mark("mult def") END ;
       NEW(mod); mod.class := Mod; mod.rdo := FALSE;
       mod.name := name; mod.orgname := orgname; mod.val := key;
-      mod.lev := nofmod;
-      IF nofmod < maxMods THEN modList[nofmod] := mod END ;
-      INC(nofmod); mod.type := noType; mod.dsc := NIL; mod.next := NIL;
+      IF nofmod < maxMods THEN
+        mod.lev := nofmod; modList[nofmod] := mod; INC(nofmod)
+      ELSE
+        mod.lev := 0; ORS.Mark("too many imported modules")
+      END ;
+      mod.type := noType; mod.dsc := NIL; mod.next := NIL;
       obj1.next := mod; obj := mod
     ELSE (* module already present *)
-      IF non THEN ORS.Mark("invalid import order") END
+      IF (key # 0) & (obj.val # 0) & (obj.val # key) THEN
+        ORS.Mark("inconsistent import")
+      ELSIF (obj.val = 0) & (key # 0) THEN
+        obj.val := key
+      END ;
+      IF non THEN
+        IF dupAlias THEN ORS.Mark("mult def")
+        ELSE ORS.Mark("invalid import order")
+        END
+      END
     END ;
     RETURN obj
   END ThisModule;
@@ -200,14 +278,14 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
       ref, class, form, np, readonly: INTEGER;
       fld, par, obj, mod: Object;
       t: Type;
-      name, modname: ORS.Ident;
+      name, modname, empty: ORS.Ident;
   BEGIN Files.ReadNum(R, ref);
     IF ref < 0 THEN
       IF (ref > -maxTypTab) & (typtab[-ref] # NIL) THEN T := typtab[-ref]  (* already read *)
       ELSE ORS.Mark("invalid symbol file"); T := intType
       END
     ELSE NEW(t); T := t;
-      IF (ref > 0) & (ref < maxTypTab) THEN typtab[ref] := t END ;
+      IF (ref > Addr) & (ref < maxTypTab) THEN typtab[ref] := t END ;
       t.mno := thismod.lev; t.align := 1;
       Read(R, form); t.form := form;
       IF form = Pointer THEN
@@ -243,59 +321,96 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
       Files.ReadString(R, modname);
       IF modname[0] # 0X THEN  (* re-import *)
         Files.ReadInt(R, key); Files.ReadString(R, name);
-        mod := ThisModule(modname, modname, FALSE, key);
-        obj := mod.dsc;  (* search type *)
-        WHILE (obj # NIL) & (obj.name # name) DO obj := obj.next END ;
-        IF obj # NIL THEN T := obj.type
+        empty[0] := 0X;
+        mod := ThisModule(empty, modname, FALSE, key);
+        IF name[0] # 0X THEN
+          obj := mod.dsc;  (* search type *)
+          WHILE (obj # NIL) & (obj.name # name) DO obj := obj.next END ;
+          IF obj # NIL THEN T := obj.type
+          ELSE
+            NEW(obj); obj.name := name; obj.class := Typ;
+            obj.next := mod.dsc; mod.dsc := obj; obj.type := t;
+            t.mno := mod.lev; t.typobj := obj; T := t
+          END
         ELSE
-          NEW(obj); obj.name := name; obj.class := Typ;
-          obj.next := mod.dsc; mod.dsc := obj; obj.type := t;
-          t.mno := mod.lev; t.typobj := obj; T := t
+          t.mno := mod.lev; T := t
         END ;
-        IF (ref > 0) & (ref < maxTypTab) THEN typtab[ref] := T END
+        IF (ref > Addr) & (ref < maxTypTab) THEN typtab[ref] := T END
       END
     END
   END InType;
 
   PROCEDURE Import*(VAR modid, modid1: ORS.Ident);
-    VAR key: LONGINT; class, k: INTEGER;
-      obj: Object; t: Type;
-      thismod: Object;
-      modname, fname: ORS.Ident;
+    VAR key: LONGINT; class, k, slen, i: INTEGER;
+      b: BYTE;
+      obj, obj1, thismod: Object;
+      mod: Module;
+      t: Type;
+      modname: ORS.Ident;
+      fname: ARRAY maxFileName OF CHAR;
+      sbuf: ARRAY 256 OF CHAR;
       F: Files.File; R: Files.Rider;
-  BEGIN key := 0;
+  BEGIN key := 0; ClearTypTab;
     IF modid1 = "SYSTEM" THEN
-      thismod := ThisModule(modid, modid1, TRUE, key); DEC(nofmod);
-      IF (nofmod >= 1) & (nofmod < maxMods) THEN modList[nofmod] := NIL END ;
-      thismod.lev := 0; thismod.dsc := system; thismod.rdo := TRUE
+      obj1 := topScope; obj := obj1.next;
+      WHILE (obj # NIL) & (obj.name # modid) DO obj1 := obj; obj := obj1.next END ;
+      IF obj = NIL THEN
+        NEW(mod); mod.class := Mod; mod.rdo := TRUE;
+        mod.name := modid; mod.orgname := modid1; mod.val := 0;
+        mod.lev := 0; mod.type := noType; mod.dsc := system; mod.next := NIL;
+        obj1.next := mod
+      ELSE ORS.Mark("mult def")
+      END
     ELSE MakeFileName(fname, modid1, ".smb"); F := Files.Old(fname);
       IF F # NIL THEN
         Files.Set(R, F, 0); Files.ReadInt(R, key); Files.ReadInt(R, key);
         Files.ReadString(R, modname);
-        thismod := ThisModule(modid, modid1, TRUE, key); thismod.rdo := TRUE;
-        Read(R, class); (* version key *)
-        IF class # versionkey THEN ORS.Mark("wrong version") END ;
-        Read(R, class);
-        WHILE class # 0 DO
-          NEW(obj); obj.class := class; Files.ReadString(R, obj.name);
-          InType(R, thismod, obj.type); obj.lev := -thismod.lev;
-          IF class = Typ THEN
-            t := obj.type; t.typobj := obj; Files.ReadNum(R, k);  (* fixup pointer bases *)
-            WHILE k # 0 DO
-              IF (k > 0) & (k < maxTypTab) & (typtab[k] # NIL) THEN typtab[k].base := t
-              ELSE ORS.Mark("invalid symbol file")
-              END ;
-              Files.ReadNum(R, k)
-            END
-          ELSE
-            IF class = Const THEN
-              IF obj.type.form = Real THEN Files.ReadInt(R, obj.val)
-              ELSE Files.ReadNum(R, obj.val)
+        IF modname # modid1 THEN ORS.Mark("wrong module name")
+        ELSE
+          thismod := ThisModule(modid, modid1, TRUE, key);
+          Read(R, class); (* version key *)
+          IF class = versionkey THEN
+            IF ~thismod.rdo THEN
+              thismod.rdo := TRUE;
+              Read(R, class);
+              WHILE class # 0 DO
+                NEW(obj); obj.class := class; Files.ReadString(R, obj.name);
+                InType(R, thismod, obj.type); obj.lev := -thismod.lev;
+                IF class = Typ THEN
+                  t := obj.type;
+                  IF t.typobj = NIL THEN t.typobj := obj END ;
+                  Files.ReadNum(R, k);  (* fixup pointer bases *)
+                  WHILE k # 0 DO
+                    IF (k > Addr) & (k < maxTypTab) & (typtab[k] # NIL) THEN typtab[k].base := t
+                    ELSE ORS.Mark("invalid symbol file")
+                    END ;
+                    Files.ReadNum(R, k)
+                  END
+                ELSE
+                  IF class = Const THEN
+                    IF obj.type.form = Real THEN Files.ReadInt(R, obj.val)
+                    ELSIF obj.type.form = String THEN
+                      Files.ReadNum(R, slen);
+                      IF (slen < 0) OR (slen > 256) THEN
+                        ORS.Mark("invalid symbol file"); slen := 0
+                      END ;
+                      i := 0;
+                      WHILE i < slen DO
+                        Files.ReadByte(R, b); sbuf[i] := CHR(b); INC(i)
+                      END ;
+                      obj.exno := SaveStr(sbuf, slen);
+                      IF obj.exno < 0 THEN ORS.Mark("string pool overflow") END ;
+                      obj.val := -1; obj.lev := slen
+                    ELSE Files.ReadNum(R, obj.val)
+                    END
+                  ELSIF class = Var THEN Files.ReadNum(R, obj.val); obj.rdo := TRUE
+                  END
+                END ;
+                obj.next := thismod.dsc; thismod.dsc := obj; Read(R, class)
               END
-            ELSIF class = Var THEN Files.ReadNum(R, obj.val); obj.rdo := TRUE
             END
-          END ;
-          obj.next := thismod.dsc; thismod.dsc := obj; Read(R, class)
+          ELSE ORS.Mark("wrong version")
+          END
         END ;
         Files.Close(F)
       ELSE ORS.Mark("import not available")
@@ -310,7 +425,7 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
   END Write;
 
   PROCEDURE OutType(VAR R: Files.Rider; t: Type);
-    VAR obj, mod, fld, stopFld: Object;
+    VAR obj, mod, stopFld: Object;
 
     PROCEDURE OutPar(VAR R: Files.Rider; par: Object; n: INTEGER);
       VAR cl: INTEGER;
@@ -337,45 +452,51 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
   BEGIN
     IF t.ref > 0 THEN (* type was already output *) Files.WriteNum(R, -t.ref)
     ELSE obj := t.typobj;
-      IF (obj # NIL) & (Ref < maxTypTab) THEN Files.WriteNum(R, Ref); t.ref := Ref; INC(Ref)
-      ELSE (* anonymous or table full *)
-        IF obj # NIL THEN ORS.Mark("too many exported types") END ;
-        Files.WriteNum(R, 0)
-      END ;
-      Write(R, t.form);
-      IF t.form = Pointer THEN OutType(R, t.base)
-      ELSIF t.form = Array THEN
-        OutType(R, t.base); Files.WriteNum(R, t.len); Files.WriteNum(R, t.size)
-      ELSIF t.form = Record THEN
-        IF t.base # NIL THEN OutType(R, t.base); stopFld := t.base.dsc
-        ELSE OutType(R, noType); stopFld := NIL
+      IF ((obj # NIL) OR (t.form IN {Pointer, Record})) & (Ref >= maxTypTab) THEN
+        ORS.Mark("too many exported types"); Files.WriteNum(R, -Int)
+      ELSE
+        IF (obj # NIL) OR (t.form IN {Pointer, Record}) THEN
+          Files.WriteNum(R, Ref); t.ref := Ref; INC(Ref)
+        ELSE Files.WriteNum(R, 0)
         END ;
-        Files.WriteNum(R, t.len);    (* TD id *)
-        Files.WriteNum(R, t.nofpar); (* ext level *)
-        Files.WriteNum(R, t.size);
-        Files.WriteNum(R, t.align);
-        OutFields(R, t.dsc, stopFld);
-        Write(R, 0)
-      ELSIF t.form = Proc THEN
-        OutType(R, t.base); OutPar(R, t.dsc, t.nofpar); Write(R, 0)
-      END ;
-      IF (t.mno > 0) & (obj # NIL) THEN  (* re-export, output origin module & name *)
-        mod := FindModByNo(t.mno);
-        IF mod # NIL THEN
-          Files.WriteString(R, mod(Module).orgname);
-          Files.WriteInt(R, mod.val);
-          Files.WriteString(R, obj.name)
-        ELSE ORS.Mark("re-export not found"); Write(R, 0)
+        Write(R, t.form);
+        IF t.form = Pointer THEN OutType(R, t.base)
+        ELSIF t.form = Array THEN
+          OutType(R, t.base); Files.WriteNum(R, t.len); Files.WriteNum(R, t.size)
+        ELSIF t.form = Record THEN
+          IF t.base # NIL THEN OutType(R, t.base); stopFld := t.base.dsc
+          ELSE OutType(R, noType); stopFld := NIL
+          END ;
+          Files.WriteNum(R, t.len);    (* TD id *)
+          Files.WriteNum(R, t.nofpar); (* ext level *)
+          Files.WriteNum(R, t.size);
+          Files.WriteNum(R, t.align);
+          OutFields(R, t.dsc, stopFld);
+          Write(R, 0)
+        ELSIF t.form = Proc THEN
+          OutType(R, t.base); OutPar(R, t.dsc, t.nofpar); Write(R, 0)
+        END ;
+        IF (t.mno > 0) & ((obj # NIL) OR (t.form = Record)) THEN  (* re-export, output origin module & name *)
+          mod := FindModByNo(t.mno);
+          IF mod # NIL THEN
+            Files.WriteString(R, mod(Module).orgname);
+            Files.WriteInt(R, mod.val);
+            IF obj # NIL THEN Files.WriteString(R, obj.name)
+            ELSE Files.WriteString(R, "")
+            END
+          ELSE ORS.Mark("re-export not found"); Write(R, 0)
+          END
+        ELSE Write(R, 0)
         END
-      ELSE Write(R, 0)
       END
     END
   END OutType;
 
   PROCEDURE Export*(VAR modid: ORS.Ident; VAR newSF: BOOLEAN; VAR key: LONGINT);
     VAR x, sum: LONGINT;
+      k: INTEGER;
       obj, obj0: Object;
-      filename: ORS.Ident;
+      filename: ARRAY maxFileName OF CHAR;
       F: Files.File; R: Files.Rider;
   BEGIN Ref := Addr + 1; MakeFileName(filename, modid, ".smb");
     F := Files.New(filename);
@@ -405,6 +526,12 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
           ELSIF obj.class = Const THEN
             IF obj.type.form = Proc THEN Files.WriteNum(R, obj.exno)
             ELSIF obj.type.form = Real THEN Files.WriteInt(R, obj.val)
+            ELSIF obj.type.form = String THEN
+              Files.WriteNum(R, obj.lev);
+              k := 0;
+              WHILE k < obj.lev DO
+                Write(R, GetStrByte(obj.exno, k)); INC(k)
+              END
             ELSE Files.WriteNum(R, obj.val)
             END
           ELSIF obj.class = Var THEN Files.WriteNum(R, obj.val)
@@ -413,7 +540,6 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
         obj := obj.next
       END ;
       REPEAT Write(R, 0) UNTIL Files.Length(F) MOD 4 = 0;
-      FOR Ref := Addr + 1 TO maxTypTab - 1 DO typtab[Ref] := NIL END ;
       Files.Set(R, F, 0); sum := 0; Files.ReadInt(R, x);
       WHILE ~R.eof DO sum := sum + x; Files.ReadInt(R, x) END ;
       key := sum; newSF := TRUE;
@@ -425,8 +551,9 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
   PROCEDURE Init*;
     VAR i: INTEGER;
   BEGIN topScope := universe; nofmod := 1;
+    strPoolTop := 0; nofStrs := 0;
     FOR i := 0 TO maxMods - 1 DO modList[i] := NIL END ;
-    FOR i := Addr + 1 TO maxTypTab - 1 DO typtab[i] := NIL END
+    ClearTypTab
   END Init;
 
   PROCEDURE type(ref, form: INTEGER; size, align: LONGINT): Type;
@@ -446,7 +573,7 @@ MODULE ORB;   (* NW 25.6.2014 / 17.9.2018  in Oberon-07       *)
   END enter;
 
 BEGIN
-  PtrSize := 8;
+  PtrSize := 8; strPoolTop := 0; nofStrs := 0;
   byteType := type(Byte, Int, 1, 1);
   boolType := type(Bool, Bool, 1, 1);
   charType := type(Char, Char, 1, 1);

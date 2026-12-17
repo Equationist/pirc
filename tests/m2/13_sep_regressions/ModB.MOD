@@ -1,0 +1,9 @@
+IMPLEMENTATION MODULE ModB;
+  FROM ModA IMPORT Color;
+
+  PROCEDURE ColorOrd(c: Color): INTEGER;
+  BEGIN
+    RETURN ORD(c)
+  END ColorOrd;
+
+END ModB.

@@ -5,7 +5,7 @@ MODULE Files;
   IMPORT SYSTEM, ORRT;
 
   CONST MaxPaths = 32;
-        PathLen  = 256;
+        PathLen  = 1024;
 
   TYPE
     PathStr = ARRAY PathLen OF CHAR;
@@ -13,6 +13,7 @@ MODULE Files;
     FileDesc* = RECORD
       fd: INTEGER;
       len: INTEGER;
+      curPos: INTEGER;
       name: PathStr;
       isNew: BOOLEAN
     END ;
@@ -27,14 +28,17 @@ MODULE Files;
     searchPaths: ARRAY MaxPaths OF PathStr;
     nPaths: INTEGER;
     outDir: PathStr;
+    outDirInvalid: BOOLEAN;
 
-  PROCEDURE CopyStr(src: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR);
-    VAR i, lim: INTEGER;
+  PROCEDURE CopyStr(src: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR): BOOLEAN;
+    VAR i, lim: INTEGER; ok: BOOLEAN;
   BEGIN i := 0; lim := LEN(dst) - 1;
     WHILE (i < LEN(src)) & (i < lim) & (src[i] # 0X) DO
       dst[i] := src[i]; INC(i)
     END ;
-    IF lim >= 0 THEN dst[i] := 0X END
+    ok := (lim >= 0) & ((i >= LEN(src)) OR (src[i] = 0X));
+    IF lim >= 0 THEN dst[i] := 0X END ;
+    RETURN ok
   END CopyStr;
 
   PROCEDURE HasSlash(s: ARRAY OF CHAR): BOOLEAN;
@@ -47,20 +51,25 @@ MODULE Files;
     RETURN res
   END HasSlash;
 
-  PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR out: ARRAY OF CHAR);
-    VAR i, j, lim: INTEGER;
-  BEGIN i := 0; lim := LEN(out) - 1;
+  PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR out: ARRAY OF CHAR): BOOLEAN;
+    VAR i, j, lim: INTEGER; ok: BOOLEAN;
+  BEGIN i := 0; lim := LEN(out) - 1; ok := lim >= 0;
     WHILE (i < LEN(dir)) & (i < lim) & (dir[i] # 0X) DO
       out[i] := dir[i]; INC(i)
     END ;
-    IF (i > 0) & (out[i - 1] # "/") & (i < lim) THEN
-      out[i] := "/"; INC(i)
+    IF ok & (i < LEN(dir)) & (dir[i] # 0X) THEN ok := FALSE END ;
+    IF ok & (i > 0) & (out[i - 1] # "/") THEN
+      IF i < lim THEN out[i] := "/"; INC(i) ELSE ok := FALSE END
     END ;
     j := 0;
-    WHILE (j < LEN(name)) & (i < lim) & (name[j] # 0X) DO
+    WHILE ok & (j < LEN(name)) & (i < lim) & (name[j] # 0X) DO
       out[i] := name[j]; INC(i); INC(j)
     END ;
-    IF lim >= 0 THEN out[i] := 0X END
+    IF ok & (j < LEN(name)) & (name[j] # 0X) THEN ok := FALSE END ;
+    IF lim >= 0 THEN
+      IF ok THEN out[i] := 0X ELSE out[0] := 0X END
+    END ;
+    RETURN ok
   END JoinPath;
 
   PROCEDURE ClearSearchPaths*;
@@ -70,67 +79,83 @@ MODULE Files;
   PROCEDURE AddSearchPath*(dir: ARRAY OF CHAR);
   BEGIN
     IF nPaths < MaxPaths THEN
-      CopyStr(dir, searchPaths[nPaths]);
-      INC(nPaths)
+      IF CopyStr(dir, searchPaths[nPaths]) THEN
+        INC(nPaths)
+      END
     END
   END AddSearchPath;
 
   PROCEDURE SetOutDir*(dir: ARRAY OF CHAR);
-  BEGIN CopyStr(dir, outDir)
+  BEGIN
+    outDirInvalid := ~CopyStr(dir, outDir);
+    IF outDirInvalid THEN outDir[0] := 0X END
   END SetOutDir;
 
   PROCEDURE Old*(name: ARRAY OF CHAR): File;
-    VAR f: File; fd, i: INTEGER; full: PathStr;
+    VAR f: File; fd, i: INTEGER; full: PathStr; ok: BOOLEAN;
   BEGIN f := NIL; fd := -1;
     IF HasSlash(name) THEN
-      fd := ORRT.FileOpenRead(name);
-      CopyStr(name, full)
-    ELSE
-      IF outDir[0] # 0X THEN
-        JoinPath(outDir, name, full);
+      IF CopyStr(name, full) THEN
         fd := ORRT.FileOpenRead(full)
+      END
+    ELSE
+      IF (~outDirInvalid) & (outDir[0] # 0X) THEN
+        IF JoinPath(outDir, name, full) THEN
+          fd := ORRT.FileOpenRead(full)
+        END
       END ;
       i := 0;
       WHILE (fd < 0) & (i < nPaths) DO
-        JoinPath(searchPaths[i], name, full);
-        fd := ORRT.FileOpenRead(full);
+        IF JoinPath(searchPaths[i], name, full) THEN
+          fd := ORRT.FileOpenRead(full)
+        END ;
         INC(i)
       END ;
       IF fd < 0 THEN
-        CopyStr(name, full);
-        fd := ORRT.FileOpenRead(full)
+        IF CopyStr(name, full) THEN
+          fd := ORRT.FileOpenRead(full)
+        END
       END
     END ;
     IF fd >= 0 THEN
-      NEW(f); f.fd := fd; f.len := ORRT.FileLength(fd);
-      CopyStr(full, f.name); f.isNew := FALSE
+      NEW(f); f.fd := fd; f.curPos := 0; f.len := ORRT.FileLength(fd);
+      IF f.len < 0 THEN f.len := 0 END ;
+      ok := CopyStr(full, f.name); f.isNew := FALSE
     END ;
     RETURN f
   END Old;
 
   PROCEDURE New*(name: ARRAY OF CHAR): File;
-    VAR f: File; fd: INTEGER; full: PathStr;
-  BEGIN f := NIL;
-    IF (~HasSlash(name)) & (outDir[0] # 0X) THEN
-      JoinPath(outDir, name, full)
+    VAR f: File; fd: INTEGER; full: PathStr; ok: BOOLEAN;
+  BEGIN f := NIL; fd := -1; ok := FALSE;
+    IF ~HasSlash(name) THEN
+      IF ~outDirInvalid THEN
+        IF outDir[0] # 0X THEN
+          ok := JoinPath(outDir, name, full)
+        ELSE
+          ok := CopyStr(name, full)
+        END
+      END
     ELSE
-      CopyStr(name, full)
+      ok := CopyStr(name, full)
     END ;
-    fd := ORRT.FileOpenWrite(full);
+    IF ok THEN fd := ORRT.FileOpenWrite(full) END ;
     IF fd >= 0 THEN
-      NEW(f); f.fd := fd; f.len := 0;
-      CopyStr(full, f.name); f.isNew := TRUE
+      NEW(f); f.fd := fd; f.curPos := 0; f.len := 0;
+      ok := CopyStr(full, f.name); f.isNew := TRUE
     END ;
     RETURN f
   END New;
 
   PROCEDURE NewDirect*(name: ARRAY OF CHAR): File;
-    VAR f: File; fd: INTEGER;
-  BEGIN f := NIL;
-    fd := ORRT.FileOpenWrite(name);
+    VAR f: File; fd: INTEGER; full: PathStr; ok: BOOLEAN;
+  BEGIN f := NIL; fd := -1;
+    IF CopyStr(name, full) THEN
+      fd := ORRT.FileOpenWrite(full)
+    END ;
     IF fd >= 0 THEN
-      NEW(f); f.fd := fd; f.len := 0;
-      CopyStr(name, f.name); f.isNew := TRUE
+      NEW(f); f.fd := fd; f.curPos := 0; f.len := 0;
+      ok := CopyStr(full, f.name); f.isNew := TRUE
     END ;
     RETURN f
   END NewDirect;
@@ -151,7 +176,9 @@ MODULE Files;
   PROCEDURE Length*(f: File): INTEGER;
     VAR n: INTEGER;
   BEGIN n := 0;
-    IF (f # NIL) & (f.fd >= 0) THEN n := ORRT.FileLength(f.fd); f.len := n
+    IF (f # NIL) & (f.fd >= 0) THEN
+      n := ORRT.FileLength(f.fd);
+      IF n >= 0 THEN f.len := n ELSE n := f.len END
     ELSIF f # NIL THEN n := f.len
     END ;
     RETURN n
@@ -171,17 +198,26 @@ MODULE Files;
     IF pos < 0 THEN pos := 0 END ;
     r.pos := pos;
     IF (f # NIL) & (f.fd >= 0) THEN
-      rc := ORRT.FileSetPos(f.fd, pos)
+      rc := ORRT.FileSetPos(f.fd, pos);
+      IF rc = 0 THEN f.curPos := pos ELSE f.curPos := -1 END
     END
   END Set;
 
   PROCEDURE ReadByte*(VAR r: Rider; VAR x: BYTE);
-    VAR b: INTEGER;
+    VAR b, rc: INTEGER;
   BEGIN
     IF (r.f # NIL) & (r.f.fd >= 0) THEN
-      b := ORRT.FileReadByte(r.f.fd);
-      IF b < 0 THEN r.eof := TRUE; x := 0
-      ELSE x := b; INC(r.pos)
+      rc := 0;
+      IF r.f.curPos # r.pos THEN
+        rc := ORRT.FileSetPos(r.f.fd, r.pos);
+        IF rc = 0 THEN r.f.curPos := r.pos ELSE r.f.curPos := -1 END
+      END ;
+      IF rc = 0 THEN
+        b := ORRT.FileReadByte(r.f.fd);
+        IF b < 0 THEN r.eof := TRUE; x := 0
+        ELSE x := b; INC(r.pos); r.f.curPos := r.pos
+        END
+      ELSE r.eof := TRUE; x := 0
       END
     ELSE r.eof := TRUE; x := 0
     END
@@ -225,10 +261,23 @@ MODULE Files;
   PROCEDURE WriteByte*(VAR r: Rider; x: BYTE);
     VAR rc: INTEGER;
   BEGIN
-    IF (r.f # NIL) & (r.f.fd >= 0) THEN
-      rc := ORRT.FileWriteByte(r.f.fd, x);
-      INC(r.pos);
-      IF r.pos > r.f.len THEN r.f.len := r.pos END
+    IF (r.f = NIL) OR (r.f.fd < 0) THEN
+      r.res := 1
+    ELSE
+      rc := 0;
+      IF r.f.curPos # r.pos THEN
+        rc := ORRT.FileSetPos(r.f.fd, r.pos);
+        IF rc = 0 THEN r.f.curPos := r.pos ELSE r.f.curPos := -1 END
+      END ;
+      IF rc = 0 THEN
+        rc := ORRT.FileWriteByte(r.f.fd, x)
+      END ;
+      IF rc < 0 THEN
+        r.res := 1
+      ELSE
+        INC(r.pos); r.f.curPos := r.pos;
+        IF r.pos > r.f.len THEN r.f.len := r.pos END
+      END
     END
   END WriteByte;
 
@@ -253,20 +302,29 @@ MODULE Files;
   END WriteNum;
 
   PROCEDURE WriteString*(VAR r: Rider; x: ARRAY OF CHAR);
-    VAR i: INTEGER; ch: CHAR;
+    VAR i: INTEGER;
   BEGIN i := 0;
-    REPEAT ch := x[i]; Write(r, ch); INC(i) UNTIL (ch = 0X) OR (i >= LEN(x));
-    IF ch # 0X THEN Write(r, 0X) END
+    WHILE (i < LEN(x)) & (x[i] # 0X) DO Write(r, x[i]); INC(i) END ;
+    Write(r, 0X)
   END WriteString;
 
-  PROCEDURE WriteBuf*(f: File; addr: SYSTEM.ADDRESS; len: INTEGER);
-    VAR rc: INTEGER;
-  BEGIN
-    IF (f # NIL) & (f.fd >= 0) & (len > 0) THEN
+  PROCEDURE WriteBuf*(f: File; addr: SYSTEM.ADDRESS; len: INTEGER): BOOLEAN;
+    VAR rc: INTEGER; ok: BOOLEAN;
+  BEGIN ok := FALSE;
+    IF (f # NIL) & (f.fd >= 0) THEN
       rc := ORRT.FileWriteBuf(f.fd, addr, len);
-      INC(f.len, len)
-    END
+      IF rc = 0 THEN
+        IF f.curPos >= 0 THEN INC(f.curPos, len)
+        ELSE f.curPos := ORRT.FileGetPos(f.fd)
+        END ;
+        IF f.curPos > f.len THEN f.len := f.curPos END ;
+        ok := TRUE
+      ELSE
+        f.curPos := -1
+      END
+    END ;
+    RETURN ok
   END WriteBuf;
 
-BEGIN nPaths := 0; outDir[0] := 0X
+BEGIN nPaths := 0; outDir[0] := 0X; outDirInvalid := FALSE
 END Files.

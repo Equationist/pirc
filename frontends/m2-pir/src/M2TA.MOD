@@ -63,10 +63,19 @@ IMPLEMENTATION MODULE M2TA; (* NW 7.4.83; WH 10.1.86; HS 19.12.91 *)
         d := Diff(id, ob1^.name);
         IF d < 0 THEN ob0 := ob1; ob1 := ob0^.left
         ELSIF d > 0 THEN ob0 := ob1; ob1 := ob0^.right
+        ELSIF cl = Temp THEN
+          IF ob1^.class = Temp THEN Mark(100)
+          ELSE ob1^.exported := TRUE
+          END;
+          RETURN ob1
         ELSIF ob1^.class = Temp THEN (* export *)
-          ob1^.exported := TRUE;
+          ob1^.exported := TRUE; ob1^.next := NIL;
           topScope^.last^.next := ob1; topScope^.last := ob1; EXIT
-        ELSE (* double def *) Mark(100); EXIT
+        ELSE (* double def: detached dummy preserves existing BST symbol *)
+          Mark(100);
+          ALLOCATE(ob1, SIZE(Object));
+          ob1^.left := NIL; ob1^.right := NIL; ob1^.next := NIL;
+          ob1^.exported := FALSE; EXIT
         END
       ELSE (* insert new object *) ALLOCATE(ob1, SIZE(Object));
         IF d < 0 THEN ob0^.left := ob1 ELSE ob0^.right := ob1 END;
@@ -92,6 +101,8 @@ IMPLEMENTATION MODULE M2TA; (* NW 7.4.83; WH 10.1.86; HS 19.12.91 *)
       | Field:  offset := 0;
       | Proc:   ALLOCATE(pd, SIZE(PDesc)); firstParam := NIL; firstLocal := NIL;
                 pmod := 0;
+                pd^.forward := FALSE; pd^.exp := FALSE; pd^.inLocalMod := FALSE;
+                pd^.num := 0; pd^.lev := 0; pd^.adr := 0; pd^.size := 0;
       | Code:   firstArg := NIL; std := Halt;
       | Module: key := NIL; firstObj := NIL; root := NIL; modno := 0;
                 typ := notyp;
@@ -122,7 +133,7 @@ IMPLEMENTATION MODULE M2TA; (* NW 7.4.83; WH 10.1.86; HS 19.12.91 *)
   END NewStr;
 
   PROCEDURE NewImp(scope, obj: ObjPtr);
-    VAR ob0, ob1, ob1L, ob1R: ObjPtr; d: INTEGER;
+    VAR ob0, ob1, ob1L, ob1R, ob1N: ObjPtr; d: INTEGER;
   BEGIN ob0 := scope; ob1 := ob0^.right; d := 1;
     LOOP
       IF ob1 # NIL THEN
@@ -130,22 +141,27 @@ IMPLEMENTATION MODULE M2TA; (* NW 7.4.83; WH 10.1.86; HS 19.12.91 *)
         IF d < 0 THEN ob0 := ob1; ob1 := ob1^.left
         ELSIF d > 0 THEN ob0 := ob1; ob1 := ob1^.right
         ELSIF ob1^.class = Temp THEN (* export *)
-          ob1L := ob1^.left; ob1R := ob1^.right;
+          ob1L := ob1^.left; ob1R := ob1^.right; ob1N := ob1^.next;
           ob1^ := obj^; ob1^.exported := TRUE;
-          ob1^.left := ob1L; ob1^.right := ob1R; EXIT
-        ELSE Mark(100); EXIT
+          ob1^.left := ob1L; ob1^.right := ob1R; ob1^.next := ob1N; EXIT
+        ELSE Mark(100); RETURN
         END
       ELSE (* insert copy of imported object *)
         ALLOCATE(ob1, SIZE(Object)); ob1^ := obj^;
         IF d < 0 THEN ob0^.left := ob1 ELSE ob0^.right := ob1 END;
-        ob1^.left := NIL; ob1^.right := NIL; ob1^.exported := FALSE;
-        IF (obj^.class = Typ) & (obj^.typ^.form = Enum) THEN
-          ob0 := obj^.typ^.ConstLink;
-          WHILE ob0 # NIL DO
-            NewImp(scope, ob0); ob0 := ob0^.conval.prev
-          END
+        ob1^.left := NIL; ob1^.right := NIL; ob1^.next := NIL;
+        ob1^.exported := FALSE; EXIT
+      END
+    END;
+    IF (obj^.class = Typ) & (obj^.typ^.form = Enum) THEN
+      ob0 := obj^.typ^.ConstLink;
+      WHILE ob0 # NIL DO
+        NewImp(scope, ob0);
+        IF ob1^.exported THEN
+          ob1N := FindInScope(ob0^.name, scope^.right);
+          IF ob1N # NIL THEN ob1N^.exported := TRUE END
         END;
-        EXIT
+        ob0 := ob0^.conval.prev
       END
     END
   END NewImp;
@@ -170,13 +186,49 @@ IMPLEMENTATION MODULE M2TA; (* NW 7.4.83; WH 10.1.86; HS 19.12.91 *)
   BEGIN topScope := topScope^.left
   END CloseScope;
 
+  PROCEDURE FixStr(obj: ObjPtr; s: StrPtr);
+    VAR fld: ObjPtr;
+        par: ParPtr;
+  BEGIN
+    IF s = NIL THEN RETURN END;
+    CASE s^.form OF
+      Pointer:
+        IF (s^.PBaseTyp = undftyp) & (s^.BaseId # 0) &
+           (Diff(s^.BaseId, obj^.name) = 0) THEN
+          s^.PBaseTyp := obj^.typ
+        END
+    | Record:
+        fld := s^.firstFld;
+        WHILE fld # NIL DO
+          FixStr(obj, fld^.typ);
+          fld := fld^.next
+        END
+    | Array:
+        FixStr(obj, s^.ElemTyp)
+    | ProcTyp:
+        par := s^.firstPar;
+        WHILE par # NIL DO
+          FixStr(obj, par^.typ);
+          par := par^.next
+        END;
+        FixStr(obj, s^.resTyp)
+    ELSE
+    END
+  END FixStr;
+
   PROCEDURE CheckUDP(obj, node: ObjPtr);
+    VAR par: ParPtr;
   BEGIN
     IF node # NIL THEN
-      IF (node^.class = Typ) & (node^.typ^.form = Pointer) &
-         (node^.typ^.PBaseTyp = undftyp) &
-         (Diff(node^.typ^.BaseId, obj^.name) = 0) THEN
-        node^.typ^.PBaseTyp := obj^.typ
+      IF (node^.class = Typ) OR (node^.class = Var) THEN
+        FixStr(obj, node^.typ)
+      ELSIF node^.class = Proc THEN
+        par := node^.firstParam;
+        WHILE par # NIL DO
+          FixStr(obj, par^.typ);
+          par := par^.next
+        END;
+        FixStr(obj, node^.typ)
       END;
       CheckUDP(obj, node^.left); CheckUDP(obj, node^.right)
     END
@@ -241,6 +293,7 @@ BEGIN topScope := NIL; Scope := NIL;
   EnterTyp(lwordtyp, "LONGCARD",  LWord, 4);
   EnterTyp(addrtyp,  "ADDRESS",   Addr,  PtrSize);
   EnterProc('ADR',    Adr,    addrtyp);
+  EnterProc('SIZE',   Size,   inttyp);
   EnterProc('TSIZE',  Tsize,  inttyp);
   EnterProc('ASH',    XAsh,   inttyp);
   EnterProc('LSH',    XLsh,   inttyp);
@@ -255,8 +308,8 @@ BEGIN topScope := NIL; Scope := NIL;
 
   ALLOCATE(sysmod, SIZE(Object));
   WITH sysmod^ DO
-    name := Enter("SYSTEM"); class := Module; modno := 0; exported := FALSE;
-    left := NIL; right := NIL; next := NIL;
+    name := Enter("SYSTEM"); class := Module; modno := 0; typ := notyp;
+    exported := FALSE; left := NIL; right := NIL; next := NIL;
     firstObj := topScope^.right; root := topScope^.right;
     ALLOCATE(key, SIZE(Key))
   END;
@@ -300,6 +353,7 @@ BEGIN topScope := NIL; Scope := NIL;
   EnterProc('SIZE',   Size,   inttyp);
   EnterProc('TRUNC',  Trunc,  inttyp);
   EnterProc('TRUNCD', TruncD, dbltyp);
+  EnterProc('VAL',    Val,    inttyp);
 
   MarkHeap
 

@@ -42,7 +42,7 @@ DEFINITION MODULE M2DA; (* NW 23.3.85; WH 22.5.85 / 9.1.86  *)
                        END;
 
           PDesc      = RECORD
-                         forward, exp: BOOLEAN;
+                         forward, exp, inLocalMod: BOOLEAN;
                          num, lev, adr, size: INTEGER;
                        END;
 

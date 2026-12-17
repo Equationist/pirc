@@ -3,7 +3,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   FROM M2DA IMPORT
        ObjPtr, StrPtr, ParPtr, ObjClass, StrForm,
-       PtrSize, TypeAlign, MinDouble,
+       PtrSize, rngchk, TypeAlign, MinDouble,
        notyp, undftyp, booltyp, chartyp, inttyp, bitstyp, dbltyp,
        lwordtyp, realtyp, lrltyp, proctyp, stringtyp, addrtyp,
        bytetyp, wordtyp, mainmod;
@@ -24,7 +24,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
        ECh, EStr, EId, EInt, ELong, EReg, ELbl, ELn, EModInitSym;
 
   CONST MaxCallDepth = 32;
-        MaxCallArgs  = 32;
+        MaxCallArgs  = 128;
 
   TYPE CallFrame = RECORD
                      isIndirect: BOOLEAN;
@@ -49,106 +49,144 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     END;
   END SRTest;
 
-  PROCEDURE GenAssign(VAR x, y: Item);
-    VAR f, g: StrForm;
+  PROCEDURE CheckAssignCompat(dstTyp: StrPtr; VAR src: Item): BOOLEAN;
+    VAR dt: StrPtr;
+        f, g: StrForm;
         xp, yp: ParPtr;
-        s, sadr: INTEGER;
-        Min, Max: INTEGER;
-        xt: StrPtr;
   BEGIN
-    IF x.mode # varMd THEN err(134); RETURN END;
-    SRTest(y);
-    f := x.typ^.form;
-    g := y.typ^.form;
-    xt := x.typ;
-    IF f = Range THEN
-      Min := x.typ^.min; Max := x.typ^.max;
-      IF y.mode = conMd THEN
-        IF (LongVal(y) < LONG(Min)) OR (LongVal(y) > LONG(Max)) THEN
-          err(138)
-        END
-      ELSE
-        CheckRange(y, Min, Max);
+    SRTest(src);
+    IF (dstTyp = NIL) OR (src.typ = NIL) OR
+       (src.mode = typMd) OR (src.mode = codMd) OR
+       ((src.mode # procMd) & ((src.typ = notyp) OR (src.typ^.form = Undef))) THEN
+      err(133); RETURN FALSE
+    END;
+    dt := dstTyp;
+    WHILE dt^.form = Range DO dt := dt^.RBaseTyp END;
+    f := dt^.form;
+    g := src.typ^.form;
+
+    IF f = ProcTyp THEN
+      IF src.mode = procMd THEN
+        IF src.proc^.pd^.lev # 0 THEN err(127); RETURN FALSE
+        ELSIF dt^.resTyp # src.proc^.typ THEN err(128); RETURN FALSE
+        ELSE
+          xp := dt^.firstPar; yp := src.proc^.firstParam;
+          WHILE xp # NIL DO
+            IF yp # NIL THEN
+              IF (xp^.varpar # yp^.varpar) OR
+                 ((xp^.typ # yp^.typ) &
+                  ((xp^.typ^.form # Array) OR NOT xp^.typ^.dyn OR
+                   (yp^.typ^.form # Array) OR NOT yp^.typ^.dyn OR
+                   (xp^.typ^.ElemTyp # yp^.typ^.ElemTyp))) THEN
+                err(129); RETURN FALSE
+              END;
+              yp := yp^.next;
+            ELSE err(130); RETURN FALSE END;
+            xp := xp^.next;
+          END;
+          IF yp # NIL THEN err(131); RETURN FALSE END;
+        END;
+      ELSIF (dt # src.typ) & (g # Addr) THEN
+        err(133); RETURN FALSE
       END;
-      x.typ := x.typ^.RBaseTyp;
-      f := x.typ^.form;
+      RETURN TRUE
+    END;
+
+    IF src.mode = procMd THEN
+      err(133); RETURN FALSE
     END;
 
     CASE f OF
-      Undef:    err(133)
-    | Byte:     IF y.typ^.size = 1 THEN Move(y, x) ELSE err(133) END
-    | Bool:     IF g = Bool THEN Move(y, x) ELSE err(133) END
-    | Char:     IF (g = Char) OR (g = Byte) THEN Move(y, x) ELSE err(133) END
-    | Int:      IF g = Int THEN Move(y, x) ELSE err(133) END
-    | Enum:     IF x.typ = y.typ THEN Move(y, x) ELSE err(133) END
-    | Word:     IF y.typ^.size = 2 THEN Move(y, x) ELSE err(133) END
-    | LWord:    IF (g = LWord) OR (g = Double) OR (g = Int) THEN Move(y, x)
-                ELSE err(133) END
-    | Double:   IF (g = Double) OR (g = Int) THEN Move(y, x) ELSE err(133) END
-    | Real:     IF g = Real THEN Move(y, x) ELSE err(133) END
-    | LongReal: IF (g = LongReal) OR (g = Real) THEN Move(y, x) ELSE err(133) END
-    | Addr:     IF (g = Addr) OR (g = Pointer) OR (g = LWord) OR
-                   (g = Double) OR (g = Int) THEN
-                  Move(y, x)
-                ELSE err(133) END
-    | Pointer:  IF (x.typ = y.typ) OR (g = Addr) THEN Move(y, x) ELSE err(133) END
-    | Set:      IF x.typ = y.typ THEN Move(y, x) ELSE err(133) END
-    | Opaque:   IF (x.typ = y.typ) OR (g = Addr) THEN Move(y, x) ELSE err(133) END
-    | Record:   IF x.typ = y.typ THEN
-                  MoveBlock(y, x, x.typ^.size, FALSE)
-                ELSE err(133) END
-    | ProcTyp:  IF y.mode = procMd THEN
-                  IF y.proc^.pd^.lev # 0 THEN err(127)
-                  ELSIF x.typ^.resTyp # y.proc^.typ THEN err(128)
-                  ELSE
-                    xp := x.typ^.firstPar; yp := y.proc^.firstParam;
-                    WHILE xp # NIL DO
-                      IF yp # NIL THEN
-                        IF (xp^.varpar # yp^.varpar) OR
-                           ((xp^.typ # yp^.typ) &
-                            ((xp^.typ^.form # Array) OR NOT xp^.typ^.dyn OR
-                             (yp^.typ^.form # Array) OR NOT yp^.typ^.dyn OR
-                             (xp^.typ^.ElemTyp # yp^.typ^.ElemTyp))) THEN
-                          err(129)
-                        END;
-                        yp := yp^.next;
-                      ELSE err(130) END;
-                      xp := xp^.next;
-                    END;
-                    IF yp # NIL THEN err(131) END;
-                    Move(y, x);
-                  END;
-                ELSIF (x.typ = y.typ) OR (g = Addr) THEN Move(y, x)
-                ELSE err(133) END
-    | Array:    s := x.typ^.size;
-                IF (x.typ = y.typ) & NOT x.typ^.dyn THEN
-                  MoveBlock(y, x, s, FALSE)
-                ELSIF x.typ^.ElemTyp = chartyp THEN
-                  IF x.typ^.dyn THEN err(143) END;
-                  IF (x.typ^.IndexTyp # NIL) & (x.typ^.IndexTyp^.form = Range) THEN
-                    s := x.typ^.IndexTyp^.max - x.typ^.IndexTyp^.min + 1;
-                  END;
-                  IF g = String THEN
-                    IF y.val.D1 > s THEN err(146) END;
-                    MoveBlock(y, x, s, TRUE);
-                  ELSIF (g = Char) & (y.mode = conMd) THEN
-                    AllocChar(y.val.Ch, sadr);
-                    y.typ := stringtyp; y.val.D0 := sadr; y.val.D1 := 2;
-                    IF s < 2 THEN err(146) END;
-                    MoveBlock(y, x, s, TRUE);
-                  ELSE err(133) END;
-                ELSE err(133) END
-    ELSE err(133)
+      Undef:    err(133); RETURN FALSE
+    | Byte:     IF src.typ^.size # 1 THEN err(133); RETURN FALSE END
+    | Bool:     IF g # Bool THEN err(133); RETURN FALSE END
+    | Char:     IF (g # Char) & (g # Byte) THEN err(133); RETURN FALSE END
+    | Int:      IF g # Int THEN err(133); RETURN FALSE END
+    | Enum:     IF dt # src.typ THEN err(133); RETURN FALSE END
+    | Word:     IF src.typ^.size # 2 THEN err(133); RETURN FALSE END
+    | LWord:    IF (g # LWord) & (g # Double) & (g # Int) THEN err(133); RETURN FALSE END
+    | Double:   IF (g # Double) & (g # Int) THEN err(133); RETURN FALSE END
+    | Real:     IF g # Real THEN err(133); RETURN FALSE END
+    | LongReal: IF (g # LongReal) & (g # Real) THEN err(133); RETURN FALSE END
+    | Addr:     IF (g # Addr) & (g # Pointer) & (g # LWord) &
+                   (g # Double) & (g # Int) THEN
+                  err(133); RETURN FALSE
+                END
+    | Pointer:  IF (dt # src.typ) & (g # Addr) THEN err(133); RETURN FALSE END
+    | Set:      IF dt # src.typ THEN err(133); RETURN FALSE END
+    | Opaque:   IF (dt # src.typ) & (g # Addr) THEN err(133); RETURN FALSE END
+    ELSE        err(133); RETURN FALSE
     END;
-    x.typ := xt;
+
+    IF dstTyp^.form = Range THEN
+      IF src.mode = conMd THEN
+        IF (LongVal(src) < LONG(dstTyp^.min)) OR (LongVal(src) > LONG(dstTyp^.max)) THEN
+          err(138)
+        END
+      ELSE
+        CheckRange(src, dstTyp^.min, dstTyp^.max);
+      END;
+    END;
+    RETURN TRUE
+  END CheckAssignCompat;
+
+  PROCEDURE GenAssign(VAR x, y: Item);
+    VAR f, g: StrForm;
+        s, sadr: INTEGER;
+        xt, dt: StrPtr;
+  BEGIN
+    IF x.mode # varMd THEN err(134); RETURN END;
+    SRTest(y);
+    xt := x.typ;
+    dt := xt;
+    WHILE dt^.form = Range DO dt := dt^.RBaseTyp END;
+    f := dt^.form;
+    g := y.typ^.form;
+
+    IF f = Record THEN
+      IF (x.typ = y.typ) & (y.mode = varMd) THEN
+        MoveBlock(y, x, x.typ^.size, FALSE)
+      ELSE err(133) END
+    ELSIF f = Array THEN
+      s := x.typ^.size;
+      IF (x.typ = y.typ) & NOT x.typ^.dyn & (y.mode = varMd) THEN
+        MoveBlock(y, x, s, FALSE)
+      ELSIF x.typ^.ElemTyp = chartyp THEN
+        IF x.typ^.dyn THEN err(143) END;
+        IF (x.typ^.IndexTyp # NIL) & (x.typ^.IndexTyp^.form = Range) THEN
+          s := x.typ^.IndexTyp^.max - x.typ^.IndexTyp^.min + 1;
+        END;
+        IF g = String THEN
+          IF y.val.D1 - 1 > s THEN err(146) END;
+          MoveBlock(y, x, s, TRUE);
+        ELSIF (g = Char) & (y.mode = conMd) THEN
+          AllocChar(y.val.Ch, sadr);
+          y.typ := stringtyp; y.val.D0 := sadr; y.val.D1 := 2;
+          IF s < 1 THEN err(146) END;
+          MoveBlock(y, x, s, TRUE);
+        ELSE err(133) END;
+      ELSE err(133) END
+    ELSIF CheckAssignCompat(xt, y) THEN
+      IF ((f = Byte) OR (f = Word)) & ((g = Array) OR (g = Record)) THEN
+        IF y.mode = varMd THEN
+          MoveBlock(y, x, x.typ^.size, FALSE)
+        ELSE err(133) END
+      ELSE
+        x.typ := dt;
+        Move(y, x);
+        x.typ := xt;
+      END;
+    END;
   END GenAssign;
 
   (* ---- Control flow jump helpers ---- *)
 
   PROCEDURE GenFJ(VAR loc: INTEGER);
   BEGIN
-    IF loc = 0 THEN loc := NewLabel() END;
-    EmitJump(loc);
+    IF NOT blockTerm THEN
+      IF loc = 0 THEN loc := NewLabel() END;
+      EmitJump(loc);
+    END;
   END GenFJ;
 
   PROCEDURE GenCFJ(VAR x: Item; VAR loc: INTEGER);
@@ -184,16 +222,20 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   PROCEDURE PushArg(cid: INTEGER; r: LONGINT);
   BEGIN
-    IF (cid >= 0) & (cid < MaxCallDepth) & (callStack[cid].nArgs < MaxCallArgs) THEN
-      callStack[cid].args[callStack[cid].nArgs] := r;
-      INC(callStack[cid].nArgs);
+    IF (cid >= 0) & (cid < MaxCallDepth) THEN
+      IF callStack[cid].nArgs < MaxCallArgs THEN
+        callStack[cid].args[callStack[cid].nArgs] := r;
+        INC(callStack[cid].nArgs);
+      ELSE
+        err(226);
+      END;
     END;
   END PushArg;
 
   PROCEDURE PrepCall(VAR x: Item; VAR fp: ParPtr; VAR callId: INTEGER);
     VAR fnR: LONGINT;
   BEGIN
-    IF callTop >= MaxCallDepth THEN err(226); callId := 0; fp := NIL; RETURN END;
+    IF callTop >= MaxCallDepth THEN err(226); callId := -1; fp := NIL; RETURN END;
     callId := callTop;
     INC(callTop);
     callStack[callId].nArgs := 0;
@@ -202,7 +244,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       callStack[callId].procObj := x.proc;
       callStack[callId].fnTyp := NIL;
       fp := x.proc^.firstParam;
-    ELSIF (x.typ # NIL) & (x.typ^.form = ProcTyp) THEN
+    ELSIF (x.mode # typMd) & (x.mode # conMd) & (x.typ # NIL) & (x.typ^.form = ProcTyp) THEN
       fnR := LoadVal(x);
       callStack[callId].isIndirect := TRUE;
       callStack[callId].procObj := NIL;
@@ -219,22 +261,85 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
   END PrepCall;
 
   PROCEDURE PassOpenArray(VAR ap: Item; f: ParPtr; callId: INTEGER);
-    VAR ptrR, hiR: LONGINT;
-        hiVal, sadr, slot: INTEGER;
+    VAR ptrR, hiR, cntR, bytesR: LONGINT;
+        hiVal, sadr, slot, esz: INTEGER;
         tmp: Item;
   BEGIN
     EnsureOpenBlock;
-    IF (ap.typ^.form = Array) & ap.typ^.dyn THEN
-      ptrR := EmitAddr(ap);
-      hiR := GetHighI32(ap);
+    IF f^.varpar & (ap.mode # varMd) THEN
+      err(137);
+      ptrR := NewReg();
+      EStr("    "); EReg(ptrR); EStr(" = const.ptr null"); ELn;
+      hiR := NewReg();
+      EStr("    "); EReg(hiR); EStr(" = const.i32 0"); ELn;
       PushArg(callId, ptrR);
       PushArg(callId, hiR);
-    ELSIF (ap.typ^.form = Array) & (ap.typ^.ElemTyp = f^.typ^.ElemTyp) THEN
+      RETURN
+    END;
+    IF (ap.mode = typMd) OR (ap.mode = procMd) OR (ap.mode = codMd) THEN
+      err(133);
+      ptrR := NewReg();
+      EStr("    "); EReg(ptrR); EStr(" = const.ptr null"); ELn;
+      hiR := NewReg();
+      EStr("    "); EReg(hiR); EStr(" = const.i32 0"); ELn;
+      PushArg(callId, ptrR);
+      PushArg(callId, hiR);
+      RETURN
+    END;
+    IF (ap.typ^.form = Array) & ap.typ^.dyn THEN
+      IF ap.typ^.ElemTyp = f^.typ^.ElemTyp THEN
+        ptrR := EmitAddr(ap);
+        hiR := GetHighI32(ap);
+        PushArg(callId, ptrR);
+        PushArg(callId, hiR);
+      ELSIF f^.typ^.ElemTyp = bytetyp THEN
+        ptrR := EmitAddr(ap);
+        hiR := GetHighI32(ap);
+        esz := ap.typ^.ElemTyp^.size;
+        IF esz # 1 THEN
+          cntR := NewReg();
+          EStr("    "); EReg(cntR); EStr(" = add.i32 "); EReg(hiR); EStr(", 1"); ELn;
+          bytesR := NewReg();
+          EStr("    "); EReg(bytesR); EStr(" = mul.i32 "); EReg(cntR); EStr(", "); EInt(esz); ELn;
+          hiR := NewReg();
+          EStr("    "); EReg(hiR); EStr(" = sub.i32 "); EReg(bytesR); EStr(", 1"); ELn;
+        END;
+        PushArg(callId, ptrR);
+        PushArg(callId, hiR);
+      ELSIF (f^.typ^.ElemTyp = wordtyp) & (ap.typ^.ElemTyp^.size >= 2) &
+            (ap.typ^.ElemTyp^.size MOD 2 = 0) THEN
+        ptrR := EmitAddr(ap);
+        hiR := GetHighI32(ap);
+        esz := ap.typ^.ElemTyp^.size DIV 2;
+        IF esz # 1 THEN
+          cntR := NewReg();
+          EStr("    "); EReg(cntR); EStr(" = add.i32 "); EReg(hiR); EStr(", 1"); ELn;
+          bytesR := NewReg();
+          EStr("    "); EReg(bytesR); EStr(" = mul.i32 "); EReg(cntR); EStr(", "); EInt(esz); ELn;
+          hiR := NewReg();
+          EStr("    "); EReg(hiR); EStr(" = sub.i32 "); EReg(bytesR); EStr(", 1"); ELn;
+        END;
+        PushArg(callId, ptrR);
+        PushArg(callId, hiR);
+      ELSE
+        err(133);
+        ptrR := NewReg();
+        EStr("    "); EReg(ptrR); EStr(" = const.ptr null"); ELn;
+        hiR := NewReg();
+        EStr("    "); EReg(hiR); EStr(" = const.i32 0"); ELn;
+        PushArg(callId, ptrR);
+        PushArg(callId, hiR);
+      END;
+    ELSIF (ap.mode = varMd) & (ap.typ^.form = Array) & (ap.typ^.ElemTyp = f^.typ^.ElemTyp) THEN
       ptrR := EmitAddr(ap);
       IF (ap.typ^.IndexTyp # NIL) & (ap.typ^.IndexTyp^.form = Range) THEN
         hiVal := ap.typ^.IndexTyp^.max - ap.typ^.IndexTyp^.min;
       ELSIF (ap.typ^.IndexTyp # NIL) & (ap.typ^.IndexTyp^.form = Enum) THEN
         hiVal := ap.typ^.IndexTyp^.NofConst - 1;
+      ELSIF (ap.typ^.IndexTyp # NIL) & (ap.typ^.IndexTyp^.form = Char) THEN
+        hiVal := 255;
+      ELSIF (ap.typ^.IndexTyp # NIL) & (ap.typ^.IndexTyp^.form = Bool) THEN
+        hiVal := 1;
       ELSE
         hiVal := 0;
       END;
@@ -251,7 +356,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       EStr("    "); EReg(hiR); EStr(" = const.i32 "); EInt(hiVal); ELn;
       PushArg(callId, ptrR);
       PushArg(callId, hiR);
-    ELSIF ((f^.typ^.ElemTyp = chartyp) OR (f^.typ^.ElemTyp = bytetyp)) &
+    ELSIF (f^.typ^.ElemTyp = chartyp) &
           (ap.typ^.form = Char) & (ap.mode = conMd) THEN
       AllocChar(ap.val.Ch, sadr);
       ap.typ := stringtyp; ap.val.D0 := sadr; ap.val.D1 := 2;
@@ -272,6 +377,22 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       END;
       hiVal := ap.typ^.size - 1;
       IF hiVal < 0 THEN hiVal := 0 END;
+      hiR := NewReg();
+      EStr("    "); EReg(hiR); EStr(" = const.i32 "); EInt(hiVal); ELn;
+      PushArg(callId, ptrR);
+      PushArg(callId, hiR);
+    ELSIF (f^.typ^.ElemTyp = wordtyp) & (ap.typ^.form # String) &
+          (ap.typ^.size >= 2) & (ap.typ^.size MOD 2 = 0) THEN
+      (* ARRAY OF WORD accepts any variable or value of even size >= 2 *)
+      IF ap.mode = varMd THEN
+        ptrR := EmitAddr(ap);
+      ELSE
+        slot := AllocFrame(ap.typ^.size, TypeAlign(ap.typ));
+        SetLocVar(tmp, -1, slot, ap.typ, FALSE, FALSE);
+        Move(ap, tmp);
+        ptrR := EmitAddr(tmp);
+      END;
+      hiVal := (ap.typ^.size DIV 2) - 1;
       hiR := NewReg();
       EStr("    "); EReg(hiR); EStr(" = const.i32 "); EInt(hiVal); ELn;
       PushArg(callId, ptrR);
@@ -340,19 +461,25 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       END;
     ELSE
       (* Scalar value parameter *)
-      SRTest(ap);
-      IF ft^.form = Range THEN
-        IF ap.mode = conMd THEN
-          IF (LongVal(ap) < LONG(ft^.min)) OR (LongVal(ap) > LONG(ft^.max)) THEN
-            err(138)
-          END;
+      IF CheckAssignCompat(ft, ap) THEN
+        IF ((ft^.form = Byte) OR (ft^.form = Word)) &
+           ((ap.typ^.form = Array) OR (ap.typ^.form = Record)) THEN
+          slot := AllocFrame(ft^.size, TypeAlign(ft));
+          SetLocVar(tmp, -1, slot, ft, FALSE, FALSE);
+          MoveBlock(ap, tmp, ft^.size, FALSE);
+          r := LoadVal(tmp);
         ELSE
-          CheckRange(ap, ft^.min, ft^.max);
+          r := LoadVal(ap);
+          r := EmitCast(r, ap.typ, ft);
         END;
+        PushArg(callId, r);
+      ELSE
+        r := NewReg();
+        EnsureOpenBlock;
+        EStr("    "); EReg(r); EStr(" = const.i32 0"); ELn;
+        r := EmitCast(r, dbltyp, ft);
+        PushArg(callId, r);
       END;
-      r := LoadVal(ap);
-      r := EmitCast(r, ap.typ, ft);
-      PushArg(callId, r);
     END;
   END GenParam;
 
@@ -361,6 +488,10 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         hasSL: BOOLEAN;
         pObj: ObjPtr;
   BEGIN
+    IF callId < 0 THEN
+      SetConInt(x, 0D, notyp);
+      RETURN
+    END;
     IF callTop > 0 THEN DEC(callTop) END;
     IF callStack[callId].isIndirect THEN
       EmitIndirectCall(callStack[callId].fnReg,
@@ -385,22 +516,26 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   PROCEDURE GenResult(VAR x: Item; proc: ObjPtr);
     VAR rt: StrPtr;
+        slot: INTEGER;
+        tmp: Item;
   BEGIN
     IF (proc = NIL) OR (proc^.class # Proc) OR (proc^.typ = notyp) THEN
       err(139);
       RETURN
     END;
     rt := proc^.typ;
-    IF rt^.form = Range THEN
-      IF x.mode = conMd THEN
-        IF (LongVal(x) < LONG(rt^.min)) OR (LongVal(x) > LONG(rt^.max)) THEN
-          err(138)
-        END;
+    SRTest(x);
+    IF CheckAssignCompat(rt, x) THEN
+      IF ((rt^.form = Byte) OR (rt^.form = Word)) &
+         ((x.typ^.form = Array) OR (x.typ^.form = Record)) THEN
+        slot := AllocFrame(rt^.size, TypeAlign(rt));
+        SetLocVar(tmp, -1, slot, rt, FALSE, FALSE);
+        MoveBlock(x, tmp, rt^.size, FALSE);
+        EmitReturn(TRUE, tmp, rt);
       ELSE
-        CheckRange(x, rt^.min, rt^.max);
+        EmitReturn(TRUE, x, rt);
       END;
     END;
-    EmitReturn(TRUE, x, rt);
   END GenResult;
 
   PROCEDURE GenReturn(proc: ObjPtr);
@@ -447,15 +582,15 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       ELbl(elseLbl); ELn;
       FOR i := 0 TO n - 1 DO
         IF tab[i].high > tab[i].low THEN
-          IF isSigned OR (tab[i].low < 0) THEN
+          IF isSigned OR (tab[i].low < 0D) THEN
             EStr("        .range_s ");
           ELSE
             EStr("        .range_u ");
           END;
-          EInt(tab[i].low); EStr(", "); EInt(tab[i].high);
+          ELong(tab[i].low); EStr(", "); ELong(tab[i].high);
           EStr(", "); ELbl(tab[i].label); ELn;
         ELSE
-          EStr("        .case "); EInt(tab[i].low);
+          EStr("        .case "); ELong(tab[i].low);
           EStr(", "); ELbl(tab[i].label); ELn;
         END;
       END;
@@ -469,11 +604,16 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
 
   PROCEDURE GenFor1(v: Item; VAR e1: Item);
     VAR f: StrForm;
+        r: LONGINT;
   BEGIN
     SRTest(v);
     f := v.typ^.form;
     IF (f < Bool) OR ((f > Enum) & (f # Double)) THEN
       err(142);
+    END;
+    IF (e1.mode # conMd) & (e1.mode # typMd) & (e1.mode # procMd) &
+       (e1.mode # codMd) & (e1.typ # NIL) & SimpleT(e1) THEN
+      r := LoadVal(e1);
     END;
   END GenFor1;
 
@@ -489,8 +629,11 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       IF (e1.typ = inttyp) & (e1.mode = conMd) THEN SetConInt(e1, LongVal(e1), dbltyp) END;
       IF (e2.typ = inttyp) & (e2.mode = conMd) THEN SetConInt(e2, LongVal(e2), dbltyp) END;
     END;
-    IF w.typ = e1.typ THEN GenAssign(v, e1) ELSE err(133) END;
-    IF w.typ = e2.typ THEN
+    IF (w.typ = e1.typ) OR ((w.typ = dbltyp) & (e1.typ = inttyp)) THEN
+      GenAssign(v, e1)
+    ELSE err(133) END;
+    IF ((w.typ = e2.typ) OR ((w.typ = dbltyp) & (e2.typ = inttyp))) &
+       (e2.mode # typMd) & (e2.mode # procMd) & (e2.mode # codMd) THEN
       IF e2.mode = conMd THEN
         isConstLim := TRUE;
         limConst := LongVal(e2);
@@ -539,8 +682,12 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
   BEGIN
     SRTest(v); f := v.typ^.form;
     SRTest(e3);
-    step := LongVal(e3);
-    IF step = 0D THEN err(141); step := 1D END;
+    IF (e3.typ^.form # Int) & (e3.typ^.form # Double) THEN
+      err(117); step := 1D
+    ELSE
+      step := LongVal(e3);
+      IF step = 0D THEN err(141); step := 1D END;
+    END;
     loopLbl := NewLabel();
     exitLbl := NewLabel();
     bodyLbl := NewLabel();
@@ -566,7 +713,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         incLbl: INTEGER;
         al: INTEGER;
         vt: StrPtr;
-        vc: Item;
+        vc, nxtItem: Item;
   BEGIN
     vt := v.typ;
     WHILE vt^.form = Range DO vt := vt^.RBaseTyp END;
@@ -607,6 +754,12 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     nxtR := NewReg();
     EStr("    "); EReg(nxtR); EStr(" = add.i32 "); EReg(curR);
     EStr(", "); ELong(step); ELn;
+    IF rngchk & (v.typ^.form = Range) THEN
+      SetConInt(nxtItem, 0D, dbltyp);
+      nxtItem.mode := regMd;
+      nxtItem.reg := nxtR;
+      CheckRange(nxtItem, v.typ^.min, v.typ^.max);
+    END;
     castR := EmitCast(nxtR, dbltyp, vt);
     dp := EmitAddr(v);
     (* Store updated control variable *)
@@ -652,7 +805,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     BeginInitFunc(mainmod, -1);
     (* Guard against multiple initialization *)
     gp := NewReg();
-    EStr("    "); EReg(gp); EStr(" = addr @M2__"); EId(mainmod^.name); EStr("__inited"); ELn;
+    EStr("    "); EReg(gp); EStr(" = addr @M2__"); EId(mainmod^.name); EStr("__0inited"); ELn;
     fv := NewReg();
     EStr("    "); EReg(fv); EStr(" = load.i8 "); EReg(gp); EStr(", align 1"); ELn;
     cond := NewReg();
@@ -679,7 +832,7 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
     nLoc := GetLocalInitCount();
     FOR i := 0 TO nLoc - 1 DO
       EStr("    call @M2__"); EId(mainmod^.name);
-      EStr("__locinit_"); EInt(GetLocalInit(i)); EStr("()"); ELn;
+      EStr("__0locinit_"); EInt(GetLocalInit(i)); EStr("()"); ELn;
     END;
   END GenInitMainMod;
 

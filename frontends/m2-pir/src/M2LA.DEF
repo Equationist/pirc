@@ -7,7 +7,7 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
       nextLbl    : INTEGER;
       blockTerm  : BOOLEAN;
       inFunc     : BOOLEAN;
-      curFrameSz : INTEGER;
+      curFrameSz : LONGINT;
 
   PROCEDURE SetTarget(triple: ARRAY OF CHAR);
   PROCEDURE SetDebugInfo(on: BOOLEAN);

@@ -9,7 +9,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
                        MakeOutPath, ExtLookup;
   FROM Args IMPORT ArgCount, GetArg;
   FROM M2DA IMPORT
-       WordSize, MaxInt, PtrSize, Standard, rngchk, ovflchk, TypeAlign,
+       WordSize, MinInt, MaxInt, PtrSize, Standard, rngchk, ovflchk, TypeAlign,
        inttyp, cardtyp, realtyp, chartyp, bitstyp, dbltyp, notyp,
        stringtyp, lrltyp, undftyp, mainmod, sysmod,
        ObjPtr, StrPtr, ParPtr, ConstValue, StrForm, ObjClass;
@@ -50,7 +50,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
 
   CONST NL = 255;
         NofCases = 128;
-        LoopLevels = 16;
+        MaxProcLocInits = 64;
         EnumTypSize = 1;
         SetTypSize = WordSize DIV 8;
 
@@ -59,6 +59,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   VAR pno: INTEGER;
       mno: INTEGER;
       locModCnt: INTEGER;
+      procLocInitObj: ARRAY [0..MaxProcLocInits-1] OF ObjPtr;
+      nProcLocInits: INTEGER;
       isdef, isimp, ok: BOOLEAN;
       inFile, outFile: Str256;
       hasOutFile: BOOLEAN;
@@ -108,31 +110,43 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   PROCEDURE CaseLabelList(Ltyp: StrPtr; VAR n: INTEGER;
                           VAR tab: ARRAY OF LabelRange; armLbl: INTEGER);
     VAR x, y: Item; i: INTEGER; f: StrForm;
-  BEGIN f := Ltyp^.form;
-    IF f = Range THEN Ltyp := Ltyp^.RBaseTyp
-    ELSIF (f < Bool) OR ((f > Enum) & (f # Double)) THEN err(83)
-    END;
+        xt, yt: StrPtr;
+        lx, ly: LONGINT;
+  BEGIN
+    WHILE Ltyp^.form = Range DO Ltyp := Ltyp^.RBaseTyp END;
+    f := Ltyp^.form;
+    IF (f < Bool) OR ((f > Enum) & (f # Double)) THEN err(83) END;
     LOOP ConstExpression(x);
-      IF (Ltyp # dbltyp) OR (x.typ # inttyp) THEN CheckComp(Ltyp, x.typ) END;
+      xt := x.typ;
+      WHILE xt^.form = Range DO xt := xt^.RBaseTyp END;
+      IF (Ltyp # dbltyp) OR (xt # inttyp) THEN CheckComp(Ltyp, xt) END;
       IF sym = ellipsis THEN
         GetSym; ConstExpression(y);
-        IF (Ltyp # dbltyp) OR (y.typ # inttyp) THEN CheckComp(Ltyp, y.typ) END;
+        yt := y.typ;
+        WHILE yt^.form = Range DO yt := yt^.RBaseTyp END;
+        IF (Ltyp # dbltyp) OR (yt # inttyp) THEN CheckComp(Ltyp, yt) END;
         IF LongVal(x) > LongVal(y) THEN err(63); y := x END;
       ELSE y := x
       END;
-      IF ABS(LongVal(y)) > 32767D THEN err(138) END;
+      lx := LongVal(x); ly := LongVal(y);
+      IF Ltyp = inttyp THEN
+        IF (lx < LONG(MinInt)) OR (lx > LONG(MaxInt)) OR
+           (ly < LONG(MinInt)) OR (ly > LONG(MaxInt)) THEN
+          err(138)
+        END
+      END;
       i := n;
       IF i < NofCases THEN
         LOOP
           IF i = 0 THEN EXIT END;
-          IF tab[i - 1].low <= WordVal(y) THEN
-            IF tab[i - 1].high >= WordVal(x) THEN err(62) END;
+          IF tab[i - 1].low <= ly THEN
+            IF tab[i - 1].high >= lx THEN err(62) END;
             EXIT
           END;
           tab[i] := tab[i - 1]; DEC(i)
         END;
         WITH tab[i] DO
-          low := WordVal(x); high := WordVal(y); label := armLbl
+          low := lx; high := ly; label := armLbl
         END;
         INC(n)
       ELSE err(92)
@@ -146,7 +160,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
 
   PROCEDURE Subrange(VAR typ: StrPtr);
     VAR x, y: Item; f: StrForm;
-  BEGIN typ := NewStr(Range); ConstExpression(x); f := x.typ^.form;
+  BEGIN typ := NewStr(Range); ConstExpression(x);
+    WHILE x.typ^.form = Range DO x.typ := x.typ^.RBaseTyp END;
+    f := x.typ^.form;
     IF (f >= Bool) & (f <= Enum) THEN typ^.min := WordVal(x) ELSE err(82) END;
     CheckSym(ellipsis, 21); ConstExpression(y);
     CheckComp(x.typ, y.typ);
@@ -322,7 +338,12 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     IF sym = colon THEN
       GetSym; ptyp^.resTyp := undftyp;
       IF sym = ident THEN qualident(obj);
-        IF (obj # NIL) & (obj^.class = Typ) THEN ptyp^.resTyp := obj^.typ
+        IF (obj # NIL) & (obj^.class = Typ) THEN
+          IF (obj^.typ^.form = Array) OR (obj^.typ^.form = Record) THEN
+            err(81)
+          ELSE
+            ptyp^.resTyp := obj^.typ
+          END
         ELSE err(52)
         END
       ELSE err(10)
@@ -633,11 +654,25 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   END ImportList;
 
   PROCEDURE ExportList;
-    VAR obj: ObjPtr;
+    VAR obj, eobj, lob: ObjPtr;
   BEGIN
     LOOP
       IF sym = ident THEN
-        obj := NewObj(id, Temp); KeepId; GetSym
+        obj := FindInScope(id, topScope^.right);
+        IF (obj # NIL) & (obj^.class # Temp) THEN
+          obj^.exported := TRUE;
+          IF (obj^.class = Typ) & (obj^.typ^.form = Enum) THEN
+            eobj := obj^.typ^.ConstLink;
+            WHILE eobj # NIL DO
+              lob := FindInScope(eobj^.name, topScope^.right);
+              IF lob # NIL THEN lob^.exported := TRUE END;
+              eobj := eobj^.conval.prev
+            END
+          END
+        ELSE
+          obj := NewObj(id, Temp); KeepId
+        END;
+        GetSym
       ELSE err(10)
       END;
       IF sym = comma THEN GetSym
@@ -649,11 +684,11 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   END ExportList;
 
   PROCEDURE Block(ancestor: ObjPtr; qual: BOOLEAN; VAR adr: INTEGER);
-    VAR obj, last: ObjPtr; newtypdef: BOOLEAN;
-        id0: INTEGER; x: Item; typ: StrPtr;
-        loopLev: INTEGER;
-        exitLbls: ARRAY [1..LoopLevels] OF INTEGER;
-        myLocIdx: INTEGER;
+    VAR obj, last, eobj, locProc: ObjPtr; newtypdef: BOOLEAN;
+        id0: INTEGER; x, initItem: Item; typ: StrPtr;
+        curExitLbl: INTEGER;
+        myLocIdx, baseLocInit, k, initCid: INTEGER;
+        dummyFp: ParPtr;
 
     PROCEDURE ChangeAllRefs(opaS, newS: StrPtr);
       VAR mod: ObjPtr;
@@ -772,6 +807,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           WHILE par # par0 DO
             IF (par^.typ # typ0) &
                ((par^.typ^.form # Array) OR (typ0^.form # Array) OR
+                NOT par^.typ^.dyn OR NOT typ0^.dyn OR
                 (par^.typ^.ElemTyp # typ0^.ElemTyp)) THEN err(69)
             END;
             IF par^.varpar # isvar THEN err(68) END;
@@ -816,9 +852,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     PROCEDURE ProcedureDeclaration(VAR proc: ObjPtr);
       VAR padr: INTEGER; res: ObjPtr;
     BEGIN
-      proc := Find(id);
+      proc := FindInScope(id, topScope^.right);
       IF (proc # NIL) & (proc^.class = Proc) & (proc^.pmod = 0) &
-         (((proc^.pd^.adr = 0) & (curLev = 0) & isimp) OR
+         (((proc^.pd^.adr = 0) & (ancestor = mainmod) & (curLev = 0) & isimp) OR
           (proc^.pd^.forward & (proc^.pd^.lev = curLev))) THEN
         IF proc^.pd^.adr = 0 THEN proc^.pd^.exp := TRUE END;
         CheckSym(ident, 10);
@@ -833,7 +869,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
             END
           ELSIF proc^.typ # notyp THEN err(72)
           END
-        ELSIF proc^.firstParam # NIL THEN err(73)
+        ELSE
+          IF proc^.firstParam # NIL THEN err(73) END;
+          IF proc^.typ # notyp THEN err(72) END;
         END
       ELSE (* new procedure *)
         proc := NewObj(id, Proc); KeepId;
@@ -842,6 +880,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         END;
         WITH proc^.pd^ DO
           forward := FALSE; exp := FALSE;
+          inLocalMod := (ancestor # mainmod);
           lev := curLev; adr := 0; size := 0; INC(pno); num := pno;
         END;
         CheckSym(ident, 10);
@@ -850,7 +889,12 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           IF sym = colon THEN
             GetSym; proc^.typ := undftyp;
             IF sym = ident THEN qualident(res);
-              IF (res # NIL) & (res^.class = Typ) THEN proc^.typ := res^.typ
+              IF (res # NIL) & (res^.class = Typ) THEN
+                IF (res^.typ^.form = Array) OR (res^.typ^.form = Record) THEN
+                  err(81)
+                ELSE
+                  proc^.typ := res^.typ
+                END
               ELSE err(52)
               END
             ELSE err(10)
@@ -879,9 +923,12 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     END ProcedureDeclaration;
 
     PROCEDURE ModuleDeclaration(VAR mod: ObjPtr; VAR madr: INTEGER);
-      VAR prio: INTEGER; mqual: BOOLEAN; impmod: ObjPtr;
-    BEGIN mqual := FALSE; CheckSym(ident, 10);
-      mod := NewObj(id, Module); KeepId;
+      VAR prio, mid: INTEGER; mqual: BOOLEAN; impmod: ObjPtr;
+    BEGIN mqual := FALSE;
+      IF sym = ident THEN mid := id; KeepId; GetSym
+      ELSE err(10); mid := 0
+      END;
+      mod := NewObj(mid, Module);
       INC(mno); mod^.modno := mno; prio := curPrio; Priority;
       CheckSym(semicolon, 12); NewScope(Module);
       WHILE (sym = from) OR (sym = import) DO impmod := NIL;
@@ -905,7 +952,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
 
     PROCEDURE StatSeq;
       VAR sobj: ObjPtr; fpar: ParPtr; sx, sy: Item;
-          L0, L1, loopL, callId: INTEGER;
+          L0, L1, loopL, savedExit, callId: INTEGER;
 
       PROCEDURE CasePart;
         VAR cx: Item; n: INTEGER;
@@ -1020,18 +1067,18 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           END
         ELSIF sym = loop THEN
           GetSym;
-          IF loopLev < LoopLevels THEN INC(loopLev) END;
-          GenLoop1(loopL, exitLbls[loopLev]);
+          savedExit := curExitLbl;
+          GenLoop1(loopL, curExitLbl);
           StatSeq; CheckSym(end, 20);
-          GenLoop2(loopL, exitLbls[loopLev]);
-          IF loopLev > 0 THEN DEC(loopLev) END;
+          GenLoop2(loopL, curExitLbl);
+          curExitLbl := savedExit;
         ELSIF sym = for THEN
           GetSym; ForPart; CheckSym(end, 20)
         ELSIF sym = with THEN
           GetSym; sx.typ := NIL;
           IF sym = ident THEN
             qualident(sobj); selector(sx, sobj);
-            IF sx.typ^.form = Record THEN
+            IF (sx.mode = varMd) & (sx.typ^.form = Record) THEN
               NewScope(Typ); GenWith(sx, adr); topScope^.name := wlev;
               topScope^.right := sx.typ^.firstFld;
             ELSE err(57); sx.typ := NIL
@@ -1039,11 +1086,10 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           ELSE err(10)
           END;
           CheckSym(do, 25); StatSeq; CheckSym(end, 20);
-          IF sx.typ # NIL THEN CloseScope END;
-          GenWith2;
+          IF sx.typ # NIL THEN CloseScope; GenWith2 END;
         ELSIF sym = exit THEN
           GetSym;
-          IF loopLev > 0 THEN GenExit(exitLbls[loopLev]) ELSE err(39) END;
+          IF curExitLbl >= 0 THEN GenExit(curExitLbl) ELSE err(39) END;
         ELSIF sym = return THEN
           GetSym;
           IF sym < semicolon THEN
@@ -1083,6 +1129,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
     END CheckUDProc;
 
   BEGIN (* Block *)
+    baseLocInit := nProcLocInits;
     LOOP
       IF sym = const THEN
         GetSym;
@@ -1102,9 +1149,10 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         GetSym;
         WHILE sym = ident DO
           typ := undftyp; obj := NIL; newtypdef := TRUE;
-          IF isimp & (curLev = 0) THEN
-            obj := Find(id);
-            IF (obj # NIL) & (obj^.class = Typ) & (obj^.typ^.form = Opaque) THEN
+          IF isimp & (ancestor = mainmod) & (curLev = 0) THEN
+            obj := FindInScope(id, topScope^.right);
+            IF (obj # NIL) & (obj^.class = Typ) & (obj^.typ^.form = Opaque) &
+               (obj^.mod = mainmod) THEN
               newtypdef := FALSE
             END
           END;
@@ -1118,7 +1166,15 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           IF newtypdef THEN
             obj := NewObj(id0, Typ); obj^.typ := typ; obj^.mod := mainmod;
             IF typ^.strobj = NIL THEN typ^.strobj := obj END;
-          ELSIF typ^.size = PtrSize THEN ChangeAllRefs(obj^.typ, typ)
+            IF qual & obj^.exported & (typ^.form = Enum) THEN
+              eobj := typ^.ConstLink;
+              WHILE eobj # NIL DO
+                eobj^.exported := TRUE;
+                eobj := eobj^.conval.prev
+              END
+            END;
+          ELSIF (typ^.form = Pointer) OR (typ^.form = Addr) OR (typ^.form = ProcTyp) THEN
+            ChangeAllRefs(obj^.typ, typ)
           ELSE err(101)
           END;
           CheckUDP(obj, topScope^.right);
@@ -1161,8 +1217,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
       END
     END;
 
-    loopLev := 0;
+    curExitLbl := -1;
     myLocIdx := -1;
+    locProc := NIL;
     IF ancestor^.class = Module THEN
       CheckExports(topScope^.right);
       ancestor^.firstObj := topScope^.next; ancestor^.root := topScope^.right
@@ -1176,13 +1233,36 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
       IF ancestor^.class = Proc THEN
         BeginFunc(mainmod, ancestor, ancestor^.pd^.exp, ancestor^.pd^.lev > 0);
         EmitProcPrologue(ancestor, adr);
+        FOR k := baseLocInit TO nProcLocInits - 1 DO
+          SetConInt(initItem, 0D, notyp);
+          initItem.mode := procMd;
+          initItem.proc := procLocInitObj[k];
+          PrepCall(initItem, dummyFp, initCid);
+          GenCall(initItem, initCid);
+        END;
+        nProcLocInits := baseLocInit;
       ELSIF ancestor = mainmod THEN
         GenInitMainMod(ModList);
       ELSIF sym = begin THEN
-        myLocIdx := locModCnt;
-        INC(locModCnt);
-        BeginInitFunc(mainmod, myLocIdx);
-        RecordLocalInit(myLocIdx);
+        IF curLev = 0 THEN
+          myLocIdx := locModCnt;
+          INC(locModCnt);
+          BeginInitFunc(mainmod, myLocIdx);
+          RecordLocalInit(myLocIdx);
+        ELSE
+          NewScope(Proc);
+          locProc := NewObj(ancestor^.name, Proc);
+          locProc^.pmod := 0;
+          locProc^.typ := notyp;
+          locProc^.firstParam := NIL;
+          WITH locProc^.pd^ DO
+            forward := FALSE; exp := FALSE; inLocalMod := TRUE;
+            lev := curLev; adr := 1; size := 0; INC(pno); num := pno;
+          END;
+          CloseScope;
+          BeginFunc(mainmod, locProc, FALSE, TRUE);
+          INC(curLev);
+        END;
       END;
     END;
 
@@ -1198,6 +1278,15 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         EndFunc(FALSE, notyp);
       ELSIF myLocIdx >= 0 THEN
         EndFunc(FALSE, notyp);
+      ELSIF locProc # NIL THEN
+        EndFunc(FALSE, notyp);
+        DEC(curLev);
+        IF nProcLocInits < MaxProcLocInits THEN
+          procLocInitObj[nProcLocInits] := locProc;
+          INC(nProcLocInits);
+        ELSE
+          err(226);
+        END;
       END;
     END;
 
@@ -1238,7 +1327,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           ELSE importMod := NIL;
             WriteErrString("m2-pir: symbol file not found: ");
             WriteErrString(FName); WriteErrLn;
-            impok := FALSE
+            impok := FALSE;
+            scanerr := TRUE
           END
         END;
         GetSym
@@ -1249,6 +1339,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   BEGIN
     GetSym; isdef := FALSE; isimp := FALSE; impok := TRUE;
     locModCnt := 0;
+    nProcLocInits := 0;
     IF sym = definition THEN isdef := TRUE; GetSym
     ELSIF sym = implementation THEN isimp := TRUE; GetSym
     END;
@@ -1270,7 +1361,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           ELSE importMod := NIL;
             WriteErrString("m2-pir: own definition .SBM not found: ");
             WriteErrString(FName); WriteErrLn;
-            impok := FALSE
+            impok := FALSE;
+            scanerr := TRUE
           END
         ELSE
           adr := GlbVarStartAdr(); pno := 0;
@@ -1293,8 +1385,8 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         END;
         IF sym = export THEN
           GetSym; err(38);
-          WHILE sym # semicolon DO GetSym END;
-          GetSym
+          WHILE (sym # semicolon) & (sym # eof) DO GetSym END;
+          IF sym = semicolon THEN GetSym END
         END;
         IF impok THEN
           IF isdef THEN
@@ -1394,34 +1486,57 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
       n := GetArg(i, arg);
       IF StrEq(arg, "-o") THEN
         INC(i);
-        IF i < argc THEN
-          n := GetArg(i, outFile);
-          hasOutFile := TRUE;
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for -o"); WriteErrLn;
+          RETURN FALSE
         END;
+        n := GetArg(i, outFile);
+        hasOutFile := TRUE;
       ELSIF StrEq(arg, "-I") THEN
         INC(i);
-        IF i < argc THEN
-          n := GetArg(i, val);
-          AddSearchPath(val);
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for -I"); WriteErrLn;
+          RETURN FALSE
         END;
+        n := GetArg(i, val);
+        AddSearchPath(val);
       ELSIF HasPrefix(arg, "-I") & (arg[2] # 0C) THEN
         SubStr(arg, 2, val);
         AddSearchPath(val);
       ELSIF StrEq(arg, "--out-dir") THEN
         INC(i);
-        IF i < argc THEN
-          n := GetArg(i, val);
-          SetOutDir(val);
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for --out-dir"); WriteErrLn;
+          RETURN FALSE
         END;
+        n := GetArg(i, val);
+        SetOutDir(val);
+      ELSIF HasPrefix(arg, "--out-dir=") THEN
+        SubStr(arg, 10, val);
+        IF val[0] = 0C THEN
+          WriteErrString("m2-pir: empty value for --out-dir="); WriteErrLn;
+          RETURN FALSE
+        END;
+        SetOutDir(val);
       ELSIF HasPrefix(arg, "--target=") THEN
         SubStr(arg, 9, val);
+        IF val[0] = 0C THEN
+          WriteErrString("m2-pir: empty value for --target="); WriteErrLn;
+          RETURN FALSE
+        END;
         SetTarget(val);
       ELSIF StrEq(arg, "--target") THEN
         INC(i);
-        IF i < argc THEN
-          n := GetArg(i, val);
-          SetTarget(val);
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for --target"); WriteErrLn;
+          RETURN FALSE
         END;
+        n := GetArg(i, val);
+        IF val[0] = 0C THEN
+          WriteErrString("m2-pir: empty value for --target"); WriteErrLn;
+          RETURN FALSE
+        END;
+        SetTarget(val);
       ELSIF StrEq(arg, "--no-range-check") OR StrEq(arg, "-R") THEN
         rngchk := FALSE;
       ELSIF StrEq(arg, "--overflow-check") OR StrEq(arg, "-V") THEN
@@ -1439,6 +1554,11 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         WriteErrString(arg); WriteErrLn;
         RETURN FALSE
       ELSE
+        IF inFile[0] # 0C THEN
+          WriteErrString("m2-pir: multiple input files specified: ");
+          WriteErrString(arg); WriteErrLn;
+          RETURN FALSE
+        END;
         SubStr(arg, 0, inFile);
       END;
       INC(i);

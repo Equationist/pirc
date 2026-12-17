@@ -39,9 +39,10 @@ MODULE Strings;
   BEGIN plen := Length(pattern); slen := Length(s);
     IF pos < 0 THEN pos := 0 END ;
     res := -1;
-    IF plen = 0 THEN res := pos
+    IF plen = 0 THEN
+      IF pos <= slen THEN res := pos END
     ELSE i := pos;
-      WHILE (res < 0) & (i + plen <= slen) DO
+      WHILE (res < 0) & (i <= slen - plen) DO
         j := 0;
         WHILE (j < plen) & (s[i + j] = pattern[j]) DO INC(j) END ;
         IF j = plen THEN res := i ELSE INC(i) END

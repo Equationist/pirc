@@ -19,6 +19,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       reg*: LONGINT;
       rdo*: BOOLEAN;
       deref*: BOOLEAN;
+      isHex*: BOOLEAN;
+      strIdx*: INTEGER;
       obj*: ORB.Object;
       condSlot*: LONGINT;
       endLbl*: INTEGER
@@ -53,7 +55,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   BEGIN
     x.mode := ORB.Const; x.type := ORB.intType;
     x.a := 0; x.b := 0; x.r := 0; x.reg := 0;
-    x.rdo := FALSE; x.deref := FALSE; x.obj := NIL; x.condSlot := -1; x.endLbl := 0
+    x.rdo := FALSE; x.deref := FALSE; x.isHex := FALSE; x.strIdx := -1;
+    x.obj := NIL; x.condSlot := -1; x.endLbl := 0
   END ClearItem;
 
   PROCEDURE IsByteInt(t: ORB.Type): BOOLEAN;
@@ -63,6 +66,13 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   PROCEDURE SetCurLev*(lev: INTEGER);
   BEGIN curLev := lev
   END SetCurLev;
+
+  PROCEDURE SetConstMode*(on: BOOLEAN; VAR saved: BOOLEAN);
+  BEGIN
+    IF on THEN saved := inCode; inCode := FALSE
+    ELSE inCode := saved
+    END
+  END SetConstMode;
 
   PROCEDURE EmitTrap*(trapno: LONGINT);
   BEGIN
@@ -94,6 +104,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   BEGIN
     ORL.EnsureOpenBlock;
     IF x.r > 0 THEN (* local variable or parameter slot *)
+      ORL.EnsureFrame;
       IF x.a = 0 THEN
         r := ORL.NewReg();
         ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = copy.ptr %fp"); ORL.ELn
@@ -157,8 +168,6 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
         ORL.EReg(p); ORL.EStr(", "); ORL.ELong(x.a); ORL.ELn;
         p := p2
       END
-    ELSIF x.mode = Reg THEN
-      p := x.reg
     ELSE
       ORS.Mark("address error");
       p := ORL.NewReg();
@@ -195,9 +204,12 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
         IF x.a = 0 THEN
           ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = const.ptr null"); ORL.ELn
         ELSE
-          p := ORL.NewReg();
-          ORL.EStr("    "); ORL.EReg(p); ORL.EStr(" = const.iptr ");
+          bits := ORL.NewReg();
+          ORL.EStr("    "); ORL.EReg(bits); ORL.EStr(" = const.i32 ");
           ORL.ELong(x.a); ORL.ELn;
+          p := ORL.NewReg();
+          ORL.EStr("    "); ORL.EReg(p); ORL.EStr(" = icvt_u.iptr ");
+          ORL.EReg(bits); ORL.ELn;
           ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = inttoptr.ptr ");
           ORL.EReg(p); ORL.ELn
         END
@@ -209,9 +221,12 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
         ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = bitcast.f32 ");
         ORL.EReg(bits); ORL.ELn
       ELSIF x.type.form = ORB.Addr THEN
+        bits := ORL.NewReg();
+        ORL.EStr("    "); ORL.EReg(bits); ORL.EStr(" = const.i32 ");
+        ORL.ELong(x.a); ORL.ELn;
         r := ORL.NewReg();
-        ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = const.iptr ");
-        ORL.ELong(x.a); ORL.ELn
+        ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = icvt_u.iptr ");
+        ORL.EReg(bits); ORL.ELn
       ELSIF x.type.form IN {ORB.Bool, ORB.Char} THEN
         r := ORL.NewReg();
         ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = const.i8 ");
@@ -255,7 +270,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
     ELSE
       p := ORL.NewReg();
       ORL.EStr("    "); ORL.EReg(p); ORL.EStr(" = ptr_add.iptr %fp, ");
-      ORL.ELong(x.a + ORB.PtrSize); ORL.ELn;
+      ORL.ELong(ORB.AlignUp(x.a + ORB.PtrSize, 4)); ORL.ELn;
       r := ORL.NewReg();
       ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = load.i32 ");
       ORL.EReg(p); ORL.EStr(", align 4"); ORL.ELn
@@ -309,20 +324,30 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   BEGIN ClearItem(x); x.mode := ORB.Const; x.type := ORB.strType;
     x.a := ORL.AllocString(ORS.str, len);
     x.b := len;
+    x.isHex := ORS.isHexStr;
+    x.strIdx := ORB.SaveStr(ORS.str, len);
     IF len > 0 THEN x.r := ORD(ORS.str[0]) ELSE x.r := 0 END
   END MakeStringItem;
 
   PROCEDURE MakeItem*(VAR x: Item; y: ORB.Object; curlev: LONGINT);
+    VAR buf: ARRAY 256 OF CHAR;
+      slen: INTEGER;
   BEGIN ClearItem(x);
     x.mode := y.class; x.type := y.type; x.a := y.val; x.rdo := y.rdo; x.obj := y;
     IF y.class = ORB.Par THEN
       x.b := 0; x.r := y.lev
     ELSIF (y.class = ORB.Const) & (y.type.form = ORB.String) THEN
-      x.b := y.lev; x.r := 0
+      IF y.val < 0 THEN
+        ORB.GetStr(y.exno, buf, slen);
+        y.val := ORL.AllocString(buf, slen)
+      END ;
+      x.a := y.val; x.b := y.lev; x.strIdx := y.exno;
+      x.isHex := (x.b = 0) OR (x.b = 2) OR ((y.exno >= 0) & (ORB.GetStrByte(y.exno, x.b - 1) # 0));
+      IF (x.b > 0) & (y.exno >= 0) THEN x.r := ORB.GetStrByte(y.exno, 0) ELSE x.r := 0 END
     ELSE
       x.r := y.lev
     END ;
-    IF (y.lev > 0) & (y.lev # curlev) & (y.class # ORB.Const) THEN
+    IF (y.lev > 0) & (y.lev # curlev) & ~(y.class IN {ORB.Const, ORB.Typ}) THEN
       ORS.Mark("not accessible")
     END
   END MakeItem;
@@ -409,7 +434,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       EmitTrap(4);
       PlaceLabel(okLbl)
     END ;
-    x.mode := RegI; x.reg := r; x.a := 0; x.b := 0; x.deref := TRUE; x.obj := NIL
+    x.mode := RegI; x.reg := r; x.a := 0; x.b := 0; x.rdo := FALSE; x.deref := TRUE; x.obj := NIL
   END DeRef;
 
   PROCEDURE BuildTD*(T: ORB.Type; VAR dc: LONGINT);
@@ -425,9 +450,12 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   PROCEDURE TypeTest*(VAR x: Item; T: ORB.Type; varpar, isguard: BOOLEAN);
     VAR ptrR, tagP, tdR, slotP, ancR, wantR, eqR, isNil, resSlot, resR: LONGINT;
       nonNilLbl, doneLbl, okLbl, badLbl: INTEGER;
+      tmp: Item;
   BEGIN
     ORL.EnsureOpenBlock;
-    IF varpar THEN
+    IF isguard & ~check THEN
+      x.obj := NIL
+    ELSIF varpar THEN
       tdR := LoadRecTag(x);
       slotP := ORL.NewReg();
       IF T.nofpar > 0 THEN
@@ -444,26 +472,31 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       ORL.EStr("    "); ORL.EReg(eqR); ORL.EStr(" = cmp_eq.ptr ");
       ORL.EReg(ancR); ORL.EStr(", "); ORL.EReg(wantR); ORL.ELn;
       IF isguard THEN
-        IF check THEN
-          okLbl := ORL.NewLabel(); badLbl := ORL.NewLabel();
-          ORL.EStr("    br "); ORL.EReg(eqR); ORL.EStr(", ");
-          ORL.ELbl(okLbl); ORL.EStr(", "); ORL.ELbl(badLbl); ORL.ELn;
-          ORL.SetBlockTerm(TRUE);
-          PlaceLabel(badLbl); EmitTrap(2);
-          PlaceLabel(okLbl)
-        END
+        okLbl := ORL.NewLabel(); badLbl := ORL.NewLabel();
+        ORL.EStr("    br "); ORL.EReg(eqR); ORL.EStr(", ");
+        ORL.ELbl(okLbl); ORL.EStr(", "); ORL.ELbl(badLbl); ORL.ELn;
+        ORL.SetBlockTerm(TRUE);
+        PlaceLabel(badLbl); EmitTrap(2);
+        PlaceLabel(okLbl);
+        x.obj := NIL
       ELSE
-        x.mode := Reg; x.reg := eqR; x.deref := FALSE
+        x.mode := Reg; x.reg := eqR; x.deref := FALSE; x.obj := NIL
       END
     ELSE
       (* Pointer type test / guard *)
-      ptrR := LoadVal(x);
+      tmp := x;
+      ptrR := LoadVal(tmp);
       resSlot := ORL.AllocFrame(1, 1);
       resR := ORL.NewReg();
       ORL.EStr("    "); ORL.EReg(resR); ORL.EStr(" = ptr_add.iptr %fp, ");
       ORL.ELong(resSlot); ORL.ELn;
-      (* NIL belongs to every pointer type in Project Oberon *)
-      ORL.EStr("    store.i8 1, "); ORL.EReg(resR); ORL.EStr(", align 1"); ORL.ELn;
+      IF isguard THEN
+        (* NIL belongs to every pointer type for type guards in Project Oberon *)
+        ORL.EStr("    store.i8 1, "); ORL.EReg(resR); ORL.EStr(", align 1"); ORL.ELn
+      ELSE
+        (* NIL IS T and CASE NIL OF ... evaluate to FALSE *)
+        ORL.EStr("    store.i8 0, "); ORL.EReg(resR); ORL.EStr(", align 1"); ORL.ELn
+      END ;
       isNil := ORL.NewReg();
       ORL.EStr("    "); ORL.EReg(isNil); ORL.EStr(" = cmp_eq.ptr ");
       ORL.EReg(ptrR); ORL.EStr(", null"); ORL.ELn;
@@ -499,17 +532,15 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       ORL.EStr("    "); ORL.EReg(eqR); ORL.EStr(" = load.i8 ");
       ORL.EReg(resR); ORL.EStr(", align 1"); ORL.ELn;
       IF isguard THEN
-        IF check THEN
-          okLbl := ORL.NewLabel(); badLbl := ORL.NewLabel();
-          ORL.EStr("    br "); ORL.EReg(eqR); ORL.EStr(", ");
-          ORL.ELbl(okLbl); ORL.EStr(", "); ORL.ELbl(badLbl); ORL.ELn;
-          ORL.SetBlockTerm(TRUE);
-          PlaceLabel(badLbl); EmitTrap(2);
-          PlaceLabel(okLbl)
-        END ;
-        x.mode := Reg; x.reg := ptrR
+        okLbl := ORL.NewLabel(); badLbl := ORL.NewLabel();
+        ORL.EStr("    br "); ORL.EReg(eqR); ORL.EStr(", ");
+        ORL.ELbl(okLbl); ORL.EStr(", "); ORL.ELbl(badLbl); ORL.ELn;
+        ORL.SetBlockTerm(TRUE);
+        PlaceLabel(badLbl); EmitTrap(2);
+        PlaceLabel(okLbl);
+        x.obj := NIL
       ELSE
-        x.mode := Reg; x.reg := eqR; x.deref := FALSE
+        x.mode := Reg; x.reg := eqR; x.deref := FALSE; x.obj := NIL
       END
     END
   END TypeTest;
@@ -550,6 +581,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       PlaceLabel(rhsLbl);
       x.mode := Cond
     ELSIF x.a = 0 THEN
+      ORL.EnsureOpenBlock;
       x.condSlot := ORL.AllocFrame(1, 1);
       x.endLbl := ORL.NewLabel();
       rhsLbl := ORL.NewLabel();
@@ -608,6 +640,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       PlaceLabel(rhsLbl);
       x.mode := Cond
     ELSIF x.a # 0 THEN
+      ORL.EnsureOpenBlock;
       x.condSlot := ORL.AllocFrame(1, 1);
       x.endLbl := ORL.NewLabel();
       rhsLbl := ORL.NewLabel();
@@ -731,7 +764,9 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   END MulOp;
 
   PROCEDURE DivOp*(op: LONGINT; VAR x, y: Item);
-    VAR vx, vy, q0, r0, negR, adj, res: LONGINT;
+    VAR vx, vy, q0, r0, negR, adj, res, bad: LONGINT;
+      badLbl, okLbl: INTEGER;
+      yConst: BOOLEAN;
   BEGIN
     (* Oberon-07 DIV and MOD use Euclidean / floor division (divisor > 0) *)
     IF (x.mode = ORB.Const) & (y.mode = ORB.Const) THEN
@@ -740,9 +775,23 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       ELSE ORS.Mark("bad divisor")
       END ;
       x.type := ORB.intType
+    ELSIF (y.mode = ORB.Const) & (y.a <= 0) THEN
+      ORS.Mark("bad divisor");
+      x.mode := ORB.Const; x.a := 0; x.type := ORB.intType
     ELSE
-      IF (y.mode = ORB.Const) & (y.a <= 0) THEN ORS.Mark("bad divisor") END ;
+      yConst := y.mode = ORB.Const;
       vx := LoadVal(x); vy := LoadVal(y);
+      IF check & ~yConst THEN
+        bad := ORL.NewReg();
+        ORL.EStr("    "); ORL.EReg(bad); ORL.EStr(" = cmp_le_s.i32 ");
+        ORL.EReg(vy); ORL.EStr(", 0"); ORL.ELn;
+        badLbl := ORL.NewLabel(); okLbl := ORL.NewLabel();
+        ORL.EStr("    br "); ORL.EReg(bad); ORL.EStr(", ");
+        ORL.ELbl(badLbl); ORL.EStr(", "); ORL.ELbl(okLbl); ORL.ELn;
+        ORL.SetBlockTerm(TRUE);
+        PlaceLabel(badLbl); EmitTrap(8);
+        PlaceLabel(okLbl)
+      END ;
       r0 := ORL.NewReg();
       ORL.EStr("    "); ORL.EReg(r0); ORL.EStr(" = rem_s.i32 ");
       ORL.EReg(vx); ORL.EStr(", "); ORL.EReg(vy); ORL.ELn;
@@ -942,8 +991,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       isSigned, c: BOOLEAN;
   BEGIN
     IF (x.mode = ORB.Const) & (y.mode = ORB.Const) &
-       (x.type.form IN {ORB.Int, ORB.Char, ORB.Bool, ORB.Set}) &
-       (y.type.form IN {ORB.Int, ORB.Char, ORB.Bool, ORB.Set}) THEN
+       (x.type.form IN {ORB.Int, ORB.Char, ORB.Bool, ORB.Set, ORB.NilTyp, ORB.Addr}) &
+       (y.type.form IN {ORB.Int, ORB.Char, ORB.Bool, ORB.Set, ORB.NilTyp, ORB.Addr}) THEN
       IF op = ORS.eql THEN c := x.a = y.a
       ELSIF op = ORS.neq THEN c := x.a # y.a
       ELSIF op = ORS.lss THEN c := x.a < y.a
@@ -976,85 +1025,155 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
 
   PROCEDURE RealRelation*(op: INTEGER; VAR x, y: Item);
     VAR vx, vy, r: LONGINT;
+      rx, ry: REAL;
+      c: BOOLEAN;
   BEGIN
-    vx := LoadVal(x); vy := LoadVal(y);
-    r := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = ");
-    IF op = ORS.eql THEN ORL.EStr("fcmp_oeq.f32 ")
-    ELSIF op = ORS.neq THEN ORL.EStr("fcmp_une.f32 ")
-    ELSIF op = ORS.lss THEN ORL.EStr("fcmp_olt.f32 ")
-    ELSIF op = ORS.leq THEN ORL.EStr("fcmp_ole.f32 ")
-    ELSIF op = ORS.gtr THEN ORL.EStr("fcmp_ogt.f32 ")
-    ELSE ORL.EStr("fcmp_oge.f32 ")
-    END ;
-    ORL.EReg(vx); ORL.EStr(", "); ORL.EReg(vy); ORL.ELn;
-    x.mode := Reg; x.reg := r; x.type := ORB.boolType
+    IF (x.mode = ORB.Const) & (y.mode = ORB.Const) THEN
+      rx := SYSTEM.VAL(REAL, x.a); ry := SYSTEM.VAL(REAL, y.a);
+      IF op = ORS.eql THEN c := rx = ry
+      ELSIF op = ORS.neq THEN c := rx # ry
+      ELSIF op = ORS.lss THEN c := rx < ry
+      ELSIF op = ORS.leq THEN c := rx <= ry
+      ELSIF op = ORS.gtr THEN c := rx > ry
+      ELSE c := rx >= ry
+      END ;
+      IF c THEN x.a := 1 ELSE x.a := 0 END ;
+      x.type := ORB.boolType
+    ELSE
+      vx := LoadVal(x); vy := LoadVal(y);
+      r := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(r); ORL.EStr(" = ");
+      IF op = ORS.eql THEN ORL.EStr("fcmp_oeq.f32 ")
+      ELSIF op = ORS.neq THEN ORL.EStr("fcmp_une.f32 ")
+      ELSIF op = ORS.lss THEN ORL.EStr("fcmp_olt.f32 ")
+      ELSIF op = ORS.leq THEN ORL.EStr("fcmp_ole.f32 ")
+      ELSIF op = ORS.gtr THEN ORL.EStr("fcmp_ogt.f32 ")
+      ELSE ORL.EStr("fcmp_oge.f32 ")
+      END ;
+      ORL.EReg(vx); ORL.EStr(", "); ORL.EReg(vy); ORL.ELn;
+      x.mode := Reg; x.reg := r; x.type := ORB.boolType
+    END
   END RealRelation;
 
-  PROCEDURE StringRelation*(op: INTEGER; VAR x, y: Item);
-    VAR px, py, idxSlot, idxP, iR, iPtr, ax, ay, cx, cy, neqC, zeroC, doneC, iNext, resR: LONGINT;
-      loopLbl, stepLbl, endLbl: INTEGER;
-      c1Slot, c2Slot, c1P, c2P, r1, r2: LONGINT;
+  PROCEDURE EmitStrChar(baseP, iR, iPtr, bound, slot: LONGINT): LONGINT;
+    VAR cP, addr, chR, inB: LONGINT;
+      ldLbl, zrLbl, afLbl: INTEGER;
   BEGIN
-    px := EmitAddr(x); py := EmitAddr(y);
-    idxSlot := ORL.AllocFrame(4, 4);
-    c1Slot := ORL.AllocFrame(1, 1);
-    c2Slot := ORL.AllocFrame(1, 1);
-    idxP := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(idxP); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(idxSlot); ORL.ELn;
-    ORL.EStr("    store.i32 0, "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
+    cP := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(cP); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(slot); ORL.ELn;
+    IF bound >= 0 THEN
+      inB := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(inB); ORL.EStr(" = cmp_lt_s.i32 "); ORL.EReg(iR);
+      ORL.EStr(", "); ORL.ELong(bound); ORL.ELn;
+      ldLbl := ORL.NewLabel(); zrLbl := ORL.NewLabel(); afLbl := ORL.NewLabel();
+      ORL.EStr("    br "); ORL.EReg(inB); ORL.EStr(", ");
+      ORL.ELbl(ldLbl); ORL.EStr(", "); ORL.ELbl(zrLbl); ORL.ELn;
+      ORL.SetBlockTerm(TRUE);
+      PlaceLabel(ldLbl);
+      addr := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(addr); ORL.EStr(" = ptr_add.iptr "); ORL.EReg(baseP); ORL.EStr(", "); ORL.EReg(iPtr); ORL.ELn;
+      chR := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(chR); ORL.EStr(" = load.i8 "); ORL.EReg(addr); ORL.EStr(", align 1"); ORL.ELn;
+      ORL.EStr("    store.i8 "); ORL.EReg(chR); ORL.EStr(", "); ORL.EReg(cP); ORL.EStr(", align 1"); ORL.ELn;
+      EmitJump(afLbl);
+      PlaceLabel(zrLbl);
+      ORL.EStr("    store.i8 0, "); ORL.EReg(cP); ORL.EStr(", align 1"); ORL.ELn;
+      EmitJump(afLbl);
+      PlaceLabel(afLbl);
+      chR := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(chR); ORL.EStr(" = load.i8 "); ORL.EReg(cP); ORL.EStr(", align 1"); ORL.ELn
+    ELSE
+      addr := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(addr); ORL.EStr(" = ptr_add.iptr "); ORL.EReg(baseP); ORL.EStr(", "); ORL.EReg(iPtr); ORL.ELn;
+      chR := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(chR); ORL.EStr(" = load.i8 "); ORL.EReg(addr); ORL.EStr(", align 1"); ORL.ELn;
+      ORL.EStr("    store.i8 "); ORL.EReg(chR); ORL.EStr(", "); ORL.EReg(cP); ORL.EStr(", align 1"); ORL.ELn
+    END ;
+    RETURN chR
+  END EmitStrChar;
 
-    loopLbl := ORL.NewLabel(); stepLbl := ORL.NewLabel(); endLbl := ORL.NewLabel();
-    PlaceLabel(loopLbl);
-    idxP := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(idxP); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(idxSlot); ORL.ELn;
-    iR := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(iR); ORL.EStr(" = load.i32 "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
-    iPtr := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(iPtr); ORL.EStr(" = icvt_s.iptr "); ORL.EReg(iR); ORL.ELn;
-    ax := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(ax); ORL.EStr(" = ptr_add.iptr "); ORL.EReg(px); ORL.EStr(", "); ORL.EReg(iPtr); ORL.ELn;
-    ay := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(ay); ORL.EStr(" = ptr_add.iptr "); ORL.EReg(py); ORL.EStr(", "); ORL.EReg(iPtr); ORL.ELn;
-    cx := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(cx); ORL.EStr(" = load.i8 "); ORL.EReg(ax); ORL.EStr(", align 1"); ORL.ELn;
-    cy := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(cy); ORL.EStr(" = load.i8 "); ORL.EReg(ay); ORL.EStr(", align 1"); ORL.ELn;
-    c1P := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(c1P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c1Slot); ORL.ELn;
-    ORL.EStr("    store.i8 "); ORL.EReg(cx); ORL.EStr(", "); ORL.EReg(c1P); ORL.EStr(", align 1"); ORL.ELn;
-    c2P := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(c2P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c2Slot); ORL.ELn;
-    ORL.EStr("    store.i8 "); ORL.EReg(cy); ORL.EStr(", "); ORL.EReg(c2P); ORL.EStr(", align 1"); ORL.ELn;
-    neqC := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(neqC); ORL.EStr(" = cmp_ne.i8 "); ORL.EReg(cx); ORL.EStr(", "); ORL.EReg(cy); ORL.ELn;
-    zeroC := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(zeroC); ORL.EStr(" = cmp_eq.i8 "); ORL.EReg(cx); ORL.EStr(", 0"); ORL.ELn;
-    doneC := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(doneC); ORL.EStr(" = or.i8 "); ORL.EReg(neqC); ORL.EStr(", "); ORL.EReg(zeroC); ORL.ELn;
-    ORL.EStr("    br "); ORL.EReg(doneC); ORL.EStr(", "); ORL.ELbl(endLbl); ORL.EStr(", "); ORL.ELbl(stepLbl); ORL.ELn;
-    ORL.SetBlockTerm(TRUE);
+  PROCEDURE StringRelation*(op: INTEGER; VAR x, y: Item);
+    VAR px, py, idxSlot, idxP, iR, iPtr, cx, cy, neqC, zeroC, doneC, iNext, resR: LONGINT;
+      loopLbl, stepLbl, endLbl: INTEGER;
+      c1Slot, c2Slot, c1P, c2P, r1, r2, xBound, yBound: LONGINT;
+      k, bx, by: INTEGER;
+      c: BOOLEAN;
+  BEGIN
+    IF (x.mode = ORB.Const) & (y.mode = ORB.Const) &
+       (x.type.form = ORB.String) & (y.type.form = ORB.String) &
+       (x.strIdx >= 0) & (y.strIdx >= 0) THEN
+      k := 0;
+      IF k < x.b THEN bx := ORB.GetStrByte(x.strIdx, k) ELSE bx := 0 END ;
+      IF k < y.b THEN by := ORB.GetStrByte(y.strIdx, k) ELSE by := 0 END ;
+      WHILE (bx = by) & (bx # 0) DO
+        INC(k);
+        IF k < x.b THEN bx := ORB.GetStrByte(x.strIdx, k) ELSE bx := 0 END ;
+        IF k < y.b THEN by := ORB.GetStrByte(y.strIdx, k) ELSE by := 0 END
+      END ;
+      IF op = ORS.eql THEN c := bx = by
+      ELSIF op = ORS.neq THEN c := bx # by
+      ELSIF op = ORS.lss THEN c := bx < by
+      ELSIF op = ORS.leq THEN c := bx <= by
+      ELSIF op = ORS.gtr THEN c := bx > by
+      ELSE c := bx >= by
+      END ;
+      IF c THEN x.a := 1 ELSE x.a := 0 END ;
+      x.mode := ORB.Const; x.type := ORB.boolType
+    ELSE
+      IF (x.mode = ORB.Const) & (x.type.form = ORB.String) & x.isHex THEN xBound := x.b
+      ELSE xBound := -1
+      END ;
+      IF (y.mode = ORB.Const) & (y.type.form = ORB.String) & y.isHex THEN yBound := y.b
+      ELSE yBound := -1
+      END ;
+      px := EmitAddr(x); py := EmitAddr(y);
+      idxSlot := ORL.AllocFrame(4, 4);
+      c1Slot := ORL.AllocFrame(1, 1);
+      c2Slot := ORL.AllocFrame(1, 1);
+      idxP := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(idxP); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(idxSlot); ORL.ELn;
+      ORL.EStr("    store.i32 0, "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
 
-    PlaceLabel(stepLbl);
-    iNext := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(iNext); ORL.EStr(" = add.i32 "); ORL.EReg(iR); ORL.EStr(", 1"); ORL.ELn;
-    ORL.EStr("    store.i32 "); ORL.EReg(iNext); ORL.EStr(", "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
-    EmitJump(loopLbl);
+      loopLbl := ORL.NewLabel(); stepLbl := ORL.NewLabel(); endLbl := ORL.NewLabel();
+      PlaceLabel(loopLbl);
+      idxP := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(idxP); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(idxSlot); ORL.ELn;
+      iR := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(iR); ORL.EStr(" = load.i32 "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
+      iPtr := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(iPtr); ORL.EStr(" = icvt_s.iptr "); ORL.EReg(iR); ORL.ELn;
+      cx := EmitStrChar(px, iR, iPtr, xBound, c1Slot);
+      cy := EmitStrChar(py, iR, iPtr, yBound, c2Slot);
+      neqC := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(neqC); ORL.EStr(" = cmp_ne.i8 "); ORL.EReg(cx); ORL.EStr(", "); ORL.EReg(cy); ORL.ELn;
+      zeroC := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(zeroC); ORL.EStr(" = cmp_eq.i8 "); ORL.EReg(cx); ORL.EStr(", 0"); ORL.ELn;
+      doneC := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(doneC); ORL.EStr(" = or.i8 "); ORL.EReg(neqC); ORL.EStr(", "); ORL.EReg(zeroC); ORL.ELn;
+      ORL.EStr("    br "); ORL.EReg(doneC); ORL.EStr(", "); ORL.ELbl(endLbl); ORL.EStr(", "); ORL.ELbl(stepLbl); ORL.ELn;
+      ORL.SetBlockTerm(TRUE);
 
-    PlaceLabel(endLbl);
-    c1P := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(c1P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c1Slot); ORL.ELn;
-    r1 := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(r1); ORL.EStr(" = load.i8 "); ORL.EReg(c1P); ORL.EStr(", align 1"); ORL.ELn;
-    c2P := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(c2P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c2Slot); ORL.ELn;
-    r2 := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(r2); ORL.EStr(" = load.i8 "); ORL.EReg(c2P); ORL.EStr(", align 1"); ORL.ELn;
-    resR := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(resR); ORL.EStr(" = ");
-    EmitCmpOp(op, "i8", FALSE);
-    ORL.EStr(" "); ORL.EReg(r1); ORL.EStr(", "); ORL.EReg(r2); ORL.ELn;
-    x.mode := Reg; x.reg := resR; x.type := ORB.boolType
+      PlaceLabel(stepLbl);
+      iNext := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(iNext); ORL.EStr(" = add.i32 "); ORL.EReg(iR); ORL.EStr(", 1"); ORL.ELn;
+      ORL.EStr("    store.i32 "); ORL.EReg(iNext); ORL.EStr(", "); ORL.EReg(idxP); ORL.EStr(", align 4"); ORL.ELn;
+      EmitJump(loopLbl);
+
+      PlaceLabel(endLbl);
+      c1P := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(c1P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c1Slot); ORL.ELn;
+      r1 := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(r1); ORL.EStr(" = load.i8 "); ORL.EReg(c1P); ORL.EStr(", align 1"); ORL.ELn;
+      c2P := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(c2P); ORL.EStr(" = ptr_add.iptr %fp, "); ORL.ELong(c2Slot); ORL.ELn;
+      r2 := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(r2); ORL.EStr(" = load.i8 "); ORL.EReg(c2P); ORL.EStr(", align 1"); ORL.ELn;
+      resR := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(resR); ORL.EStr(" = ");
+      EmitCmpOp(op, "i8", FALSE);
+      ORL.EStr(" "); ORL.EReg(r1); ORL.EStr(", "); ORL.EReg(r2); ORL.ELn;
+      x.mode := Reg; x.reg := resR; x.type := ORB.boolType
+    END
   END StringRelation;
 
   (* ---- Assignments ---- *)
@@ -1094,37 +1213,30 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   END Store;
 
   PROCEDURE StoreStruct*(VAR x, y: Item);
-    VAR dp, sp, szR, lenR, bytesR, szPtr, oob: LONGINT;
+    VAR dp, sp, szR, lenR, lenPtr, szPtr, oob: LONGINT;
       badLbl, okLbl: INTEGER;
       al: LONGINT;
   BEGIN
     IF y.type.size # 0 THEN
       dp := EmitAddr(x); sp := EmitAddr(y);
       al := ORB.TypeAlign(x.type);
-      IF (x.type.form = ORB.Array) & (x.type.len > 0) THEN
+      IF (x.type.form = ORB.Array) & (x.type.len >= 0) THEN
         IF y.type.len >= 0 THEN
           IF x.type.size = y.type.size THEN
             szR := ORL.NewReg();
             ORL.EStr("    "); ORL.EReg(szR); ORL.EStr(" = const.iptr ");
             ORL.ELong(y.type.size); ORL.ELn;
-            ORL.EStr("    memcpy "); ORL.EReg(dp); ORL.EStr(", ");
+            ORL.EStr("    memmove "); ORL.EReg(dp); ORL.EStr(", ");
             ORL.EReg(sp); ORL.EStr(", "); ORL.EReg(szR);
             ORL.EStr(", align "); ORL.ELong(al); ORL.ELn
           ELSE ORS.Mark("different length/size")
           END
         ELSE (* y is open array *)
           lenR := LoadOpenLen(y);
-          bytesR := ORL.NewReg();
-          IF y.type.base.size # 1 THEN
-            ORL.EStr("    "); ORL.EReg(bytesR); ORL.EStr(" = mul.i32 ");
-            ORL.EReg(lenR); ORL.EStr(", "); ORL.ELong(y.type.base.size); ORL.ELn
-          ELSE
-            ORL.EStr("    "); ORL.EReg(bytesR); ORL.EStr(" = copy.i32 "); ORL.EReg(lenR); ORL.ELn
-          END ;
           IF check THEN
             oob := ORL.NewReg();
-            ORL.EStr("    "); ORL.EReg(oob); ORL.EStr(" = cmp_gt_s.i32 ");
-            ORL.EReg(bytesR); ORL.EStr(", "); ORL.ELong(x.type.size); ORL.ELn;
+            ORL.EStr("    "); ORL.EReg(oob); ORL.EStr(" = cmp_gt_u.i32 ");
+            ORL.EReg(lenR); ORL.EStr(", "); ORL.ELong(x.type.len); ORL.ELn;
             badLbl := ORL.NewLabel(); okLbl := ORL.NewLabel();
             ORL.EStr("    br "); ORL.EReg(oob); ORL.EStr(", ");
             ORL.ELbl(badLbl); ORL.EStr(", "); ORL.ELbl(okLbl); ORL.ELn;
@@ -1132,17 +1244,26 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
             PlaceLabel(badLbl); EmitTrap(3);
             PlaceLabel(okLbl)
           END ;
-          szPtr := ORL.NewReg();
-          ORL.EStr("    "); ORL.EReg(szPtr); ORL.EStr(" = icvt_s.iptr "); ORL.EReg(bytesR); ORL.ELn;
-          ORL.EStr("    memcpy "); ORL.EReg(dp); ORL.EStr(", ");
-          ORL.EReg(sp); ORL.EStr(", "); ORL.EReg(szPtr);
-          ORL.EStr(", align "); ORL.ELong(al); ORL.ELn
+          IF y.type.base.size # 0 THEN
+            lenPtr := ORL.NewReg();
+            ORL.EStr("    "); ORL.EReg(lenPtr); ORL.EStr(" = icvt_u.iptr "); ORL.EReg(lenR); ORL.ELn;
+            IF y.type.base.size # 1 THEN
+              szPtr := ORL.NewReg();
+              ORL.EStr("    "); ORL.EReg(szPtr); ORL.EStr(" = mul.iptr ");
+              ORL.EReg(lenPtr); ORL.EStr(", "); ORL.ELong(y.type.base.size); ORL.ELn
+            ELSE
+              szPtr := lenPtr
+            END ;
+            ORL.EStr("    memmove "); ORL.EReg(dp); ORL.EStr(", ");
+            ORL.EReg(sp); ORL.EStr(", "); ORL.EReg(szPtr);
+            ORL.EStr(", align "); ORL.ELong(al); ORL.ELn
+          END
         END
       ELSIF x.type.form = ORB.Record THEN
         szR := ORL.NewReg();
         ORL.EStr("    "); ORL.EReg(szR); ORL.EStr(" = const.iptr ");
         ORL.ELong(x.type.size); ORL.ELn;
-        ORL.EStr("    memcpy "); ORL.EReg(dp); ORL.EStr(", ");
+        ORL.EStr("    memmove "); ORL.EReg(dp); ORL.EStr(", ");
         ORL.EReg(sp); ORL.EStr(", "); ORL.EReg(szR);
         ORL.EStr(", align "); ORL.ELong(al); ORL.ELn
       ELSE ORS.Mark("inadmissible assignment")
@@ -1328,7 +1449,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
         ORL.EReg(resR); ORL.ELn;
         resR := extR
       END ;
-      x.mode := Reg; x.reg := resR
+      x.mode := Reg; x.reg := resR; x.obj := NIL; x.deref := FALSE; x.rdo := FALSE
     END
   END Call;
 
@@ -1498,7 +1619,7 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
         ORL.EReg(sp); ORL.EStr(", align "); ORL.ELong(ORB.PtrSize); ORL.ELn;
         sp2 := ORL.NewReg();
         ORL.EStr("    "); ORL.EReg(sp2); ORL.EStr(" = ptr_add.iptr %fp, ");
-        ORL.ELong(p.val + ORB.PtrSize); ORL.ELn;
+        ORL.ELong(ORB.AlignUp(p.val + ORB.PtrSize, 4)); ORL.ELn;
         ORL.EStr("    store.i32 %p"); ORL.ELong(idx); ORL.EStr("_len, ");
         ORL.EReg(sp2); ORL.EStr(", align 4"); ORL.ELn
       ELSIF p.type.form = ORB.Record THEN
@@ -1644,7 +1765,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   END New;
 
   PROCEDURE Pack*(VAR x, y: Item);
-    VAR px, vx, vy, bits, sh, rbits, rf, isZ, res: LONGINT;
+    VAR px, vx, vy, bits, sign, eraw, e0, gtMax, hiC, ltMin, vyC, exp: LONGINT;
+      mant, sh, norm, infBits, isUnder, isOver, tmp1, rbits, rf, isZ, res: LONGINT;
   BEGIN
     px := EmitAddr(x);
     vx := ORL.NewReg();
@@ -1654,10 +1776,38 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
     ORL.EStr("    "); ORL.EReg(isZ); ORL.EStr(" = fcmp_oeq.f32 "); ORL.EReg(vx); ORL.EStr(", 0.0"); ORL.ELn;
     bits := ORL.NewReg();
     ORL.EStr("    "); ORL.EReg(bits); ORL.EStr(" = bitcast.i32 "); ORL.EReg(vx); ORL.ELn;
+    sign := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(sign); ORL.EStr(" = and.i32 "); ORL.EReg(bits); ORL.EStr(", -2147483648"); ORL.ELn;
+    eraw := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(eraw); ORL.EStr(" = shr.i32 "); ORL.EReg(bits); ORL.EStr(", 23"); ORL.ELn;
+    e0 := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(e0); ORL.EStr(" = and.i32 "); ORL.EReg(eraw); ORL.EStr(", 255"); ORL.ELn;
+    gtMax := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(gtMax); ORL.EStr(" = cmp_gt_s.i32 "); ORL.EReg(vy); ORL.EStr(", 255"); ORL.ELn;
+    hiC := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(hiC); ORL.EStr(" = select.i32 "); ORL.EReg(gtMax); ORL.EStr(", 255, "); ORL.EReg(vy); ORL.ELn;
+    ltMin := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(ltMin); ORL.EStr(" = cmp_lt_s.i32 "); ORL.EReg(hiC); ORL.EStr(", -255"); ORL.ELn;
+    vyC := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(vyC); ORL.EStr(" = select.i32 "); ORL.EReg(ltMin); ORL.EStr(", -255, "); ORL.EReg(hiC); ORL.ELn;
+    exp := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(exp); ORL.EStr(" = add.i32 "); ORL.EReg(e0); ORL.EStr(", "); ORL.EReg(vyC); ORL.ELn;
+    mant := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(mant); ORL.EStr(" = and.i32 "); ORL.EReg(bits); ORL.EStr(", -2139095041"); ORL.ELn;
     sh := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(sh); ORL.EStr(" = shl.i32 "); ORL.EReg(vy); ORL.EStr(", 23"); ORL.ELn;
+    ORL.EStr("    "); ORL.EReg(sh); ORL.EStr(" = shl.i32 "); ORL.EReg(exp); ORL.EStr(", 23"); ORL.ELn;
+    norm := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(norm); ORL.EStr(" = or.i32 "); ORL.EReg(mant); ORL.EStr(", "); ORL.EReg(sh); ORL.ELn;
+    infBits := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(infBits); ORL.EStr(" = or.i32 "); ORL.EReg(sign); ORL.EStr(", 2139095040"); ORL.ELn;
+    isOver := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(isOver); ORL.EStr(" = cmp_ge_s.i32 "); ORL.EReg(exp); ORL.EStr(", 255"); ORL.ELn;
+    tmp1 := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(tmp1); ORL.EStr(" = select.i32 "); ORL.EReg(isOver); ORL.EStr(", "); ORL.EReg(infBits); ORL.EStr(", "); ORL.EReg(norm); ORL.ELn;
+    isUnder := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(isUnder); ORL.EStr(" = cmp_le_s.i32 "); ORL.EReg(exp); ORL.EStr(", 0"); ORL.ELn;
     rbits := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(rbits); ORL.EStr(" = add.i32 "); ORL.EReg(bits); ORL.EStr(", "); ORL.EReg(sh); ORL.ELn;
+    ORL.EStr("    "); ORL.EReg(rbits); ORL.EStr(" = select.i32 "); ORL.EReg(isUnder); ORL.EStr(", "); ORL.EReg(sign); ORL.EStr(", "); ORL.EReg(tmp1); ORL.ELn;
     rf := ORL.NewReg();
     ORL.EStr("    "); ORL.EReg(rf); ORL.EStr(" = bitcast.f32 "); ORL.EReg(rbits); ORL.ELn;
     res := ORL.NewReg();
@@ -1717,10 +1867,16 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   END ToPtr;
 
   PROCEDURE Get*(VAR x, y: Item);
-    VAR srcP: LONGINT; tmp: Item;
+    VAR srcP, v, b: LONGINT; tmp: Item;
   BEGIN
     srcP := ToPtr(x);
     ClearItem(tmp); tmp.mode := RegI; tmp.reg := srcP; tmp.type := y.type; tmp.a := 0;
+    IF y.type.form = ORB.Bool THEN
+      v := LoadVal(tmp);
+      b := ORL.NewReg();
+      ORL.EStr("    "); ORL.EReg(b); ORL.EStr(" = cmp_ne.i8 "); ORL.EReg(v); ORL.EStr(", 0"); ORL.ELn;
+      tmp.mode := Reg; tmp.reg := b
+    END ;
     Store(y, tmp)
   END Get;
 
@@ -1733,14 +1889,19 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
   END Put;
 
   PROCEDURE Copy*(VAR x, y, z: Item);
-    VAR sp, dp, cnt, bytes, bptr: LONGINT;
+    VAR sp, dp, cnt, pos, clamped, cptr, bptr: LONGINT;
   BEGIN
     sp := ToPtr(x); dp := ToPtr(y); cnt := LoadVal(z);
-    bytes := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(bytes); ORL.EStr(" = mul.i32 "); ORL.EReg(cnt); ORL.EStr(", 4"); ORL.ELn;
+    pos := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(pos); ORL.EStr(" = cmp_gt_s.i32 "); ORL.EReg(cnt); ORL.EStr(", 0"); ORL.ELn;
+    clamped := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(clamped); ORL.EStr(" = select.i32 ");
+    ORL.EReg(pos); ORL.EStr(", "); ORL.EReg(cnt); ORL.EStr(", 0"); ORL.ELn;
+    cptr := ORL.NewReg();
+    ORL.EStr("    "); ORL.EReg(cptr); ORL.EStr(" = icvt_u.iptr "); ORL.EReg(clamped); ORL.ELn;
     bptr := ORL.NewReg();
-    ORL.EStr("    "); ORL.EReg(bptr); ORL.EStr(" = icvt_s.iptr "); ORL.EReg(bytes); ORL.ELn;
-    ORL.EStr("    memcpy "); ORL.EReg(dp); ORL.EStr(", "); ORL.EReg(sp);
+    ORL.EStr("    "); ORL.EReg(bptr); ORL.EStr(" = mul.iptr "); ORL.EReg(cptr); ORL.EStr(", 4"); ORL.ELn;
+    ORL.EStr("    memmove "); ORL.EReg(dp); ORL.EStr(", "); ORL.EReg(sp);
     ORL.EStr(", "); ORL.EReg(bptr); ORL.EStr(", align 1"); ORL.ELn
   END Copy;
 
@@ -1871,7 +2032,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
       END ;
       ORL.EReg(vx); ORL.EStr(", "); ORL.EReg(vy); ORL.ELn;
       x.mode := Reg; x.reg := r
-    END
+    END ;
+    IF x.type.form = ORB.Int THEN x.type := ORB.intType END
   END Shift;
 
   PROCEDURE Bit*(VAR x, y: Item);
@@ -1913,7 +2075,8 @@ MODULE ORG; (* N.Wirth, 16.4.2016 / 17.9.2018  Oberon-07 code generator *)
     sf := x.type.form; df := dstTyp.form;
     IF (x.mode = ORB.Const) &
        (sf IN {ORB.Int, ORB.Real, ORB.Set, ORB.Char, ORB.Bool, ORB.Addr}) &
-       (df IN {ORB.Int, ORB.Real, ORB.Set, ORB.Char, ORB.Bool, ORB.Addr}) THEN
+       (df IN {ORB.Int, ORB.Real, ORB.Set, ORB.Char, ORB.Bool, ORB.Addr}) &
+       ~((df = ORB.Addr) & (sf # ORB.Addr) & (x.a < 0)) THEN
       IF IsByteInt(dstTyp) OR (df = ORB.Char) THEN
         x.a := x.a MOD 256
       ELSIF df = ORB.Bool THEN

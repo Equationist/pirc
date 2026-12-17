@@ -163,6 +163,453 @@ fi
 run_single_test "10_many_sigs" "$ROOT/tests/m2/10_many_sigs.mod" \
 "sigs=68"
 
+run_expect_fail() {
+    local name="$1"
+    local code="$2"
+    local src="$TMP_DIR/${name}.mod"
+    local pir="$TMP_DIR/${name}.pir"
+    local errf="$TMP_DIR/${name}.err"
+    printf '%s\n' "$code" > "$src"
+    rm -f "$pir"
+    local rc=0
+    perl -e 'alarm 5; exec @ARGV' "$M2_PIR" --target="$TARGET" -I "$STD_SBM" -o "$pir" "$src" >/dev/null 2>"$errf" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$name]: expected compile error, but succeeded"
+        FAIL=$((FAIL + 1))
+    elif [ "$rc" -ge 128 ]; then
+        echo "  FAIL [$name]: compiler crashed or timed out (exit $rc)"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [$name] (cleanly rejected, exit $rc)"
+        PASS=$((PASS + 1))
+    fi
+}
+
+run_cli_expect_fail() {
+    local name="$1"
+    shift
+    local rc=0
+    perl -e 'alarm 5; exec @ARGV' "$M2_PIR" "$@" >/dev/null 2>"$TMP_DIR/${name}.err" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$name]: expected CLI error, but succeeded"
+        FAIL=$((FAIL + 1))
+    elif [ "$rc" -ge 128 ]; then
+        echo "  FAIL [$name]: compiler crashed or timed out (exit $rc)"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [$name] (CLI rejected, exit $rc)"
+        PASS=$((PASS + 1))
+    fi
+}
+
+run_expect_trap() {
+    local name="$1"
+    local code="$2"
+    local src="$TMP_DIR/${name}.mod"
+    local pir="$TMP_DIR/${name}.pir"
+    printf '%s\n' "$code" > "$src"
+
+    if ! "$M2_PIR" --target="$TARGET" -I "$STD_SBM" -o "$pir" "$src" 2>"$TMP_DIR/${name}.err"; then
+        echo "  FAIL [$name]: m2-pir failed:"
+        cat "$TMP_DIR/${name}.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! "$PIRC" --verify-hir "$pir" 2>"$TMP_DIR/${name}_ver.err"; then
+        echo "  FAIL [$name]: pirc --verify-hir failed:"
+        cat "$TMP_DIR/${name}_ver.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+
+    for opt in O0 O2; do
+        local obj="$TMP_DIR/${name}_${opt}.o"
+        local bin="$TMP_DIR/${name}_${opt}"
+        "$PIRC" --target="$TARGET" -"$opt" -c "$pir" -o "$obj"
+        cc "$obj" "$STD_LIB" -o "$bin" -lm
+        local rc=0
+        bash -c '"$1" >/dev/null 2>&1' _ "$bin" 2>/dev/null || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            echo "  FAIL [$name -$opt]: expected runtime trap, but exited 0"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+    done
+    echo "  PASS [$name] (trapped at -O0 and -O2)"
+    PASS=$((PASS + 1))
+}
+
+run_single_test "11_audit_regressions" "$ROOT/tests/m2/11_audit_regressions.mod" \
+"sc_const=ok
+longcard=ok
+ulong_val=ok
+val_bool=ok
+shifts_msk=ok
+rec_word=ok
+self_copy=ok
+exact_str=ok
+case_ext=121
+open_arr=ok
+for_ord=18
+sets_in=ok
+proc_cmp=ok
+inc_dec2=ok
+cfold=ok
+udp_rec=141
+local_mod=ok
+sum16=136
+scanner=ok
+frame32k=42
+fs_util=ok"
+
+# Verify fake pragma (* price = qty*$R-discount *) kept range checks enabled
+if awk '/CheckedAfterFakePragma/{f=1} f && /trap_if/{ok=1; exit} f && /^$/{f=0} END{exit !ok}' "$TMP_DIR/11_audit_regressions.pir"; then
+    echo "  PASS [11_fake_pragma_rngchk] (trap_if preserved after (* price = qty*\$R-discount *))"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [11_fake_pragma_rngchk]: trap_if missing in CheckedAfterFakePragma"
+    FAIL=$((FAIL + 1))
+fi
+
+# Verify near-32KB frame (%fp = alloca.ptr 32768) did not overflow/shrink to 8 bytes
+if awk '/Near32KFrame/{f=1} f && /%fp = alloca\.ptr 32768/{ok=1; exit} f && /^$/{f=0} END{exit !ok}' "$TMP_DIR/11_audit_regressions.pir"; then
+    echo "  PASS [11_frame32k_alloca] (Near32KFrame emitted 32768-byte %fp)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [11_frame32k_alloca]: Near32KFrame %fp alloca wrong"
+    FAIL=$((FAIL + 1))
+fi
+
+# Runtime HALT(rc) with runtime variable rc := 42
+cat <<'EOF' > "$TMP_DIR/halt42.mod"
+MODULE Halt42;
+  VAR rc: INTEGER;
+BEGIN
+  rc := 42;
+  HALT(rc);
+END Halt42.
+EOF
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -o "$TMP_DIR/halt42.pir" "$TMP_DIR/halt42.mod"
+"$PIRC" --verify-hir "$TMP_DIR/halt42.pir"
+HALT_OK=1
+for opt in O0 O2; do
+    "$PIRC" --target="$TARGET" -"$opt" -c "$TMP_DIR/halt42.pir" -o "$TMP_DIR/halt42_${opt}.o"
+    cc "$TMP_DIR/halt42_${opt}.o" "$STD_LIB" -o "$TMP_DIR/halt42_${opt}" -lm
+    rc=0
+    "$TMP_DIR/halt42_${opt}" || rc=$?
+    if [ "$rc" -ne 42 ]; then
+        echo "  FAIL [11_halt42 -$opt]: expected exit 42, got $rc"
+        HALT_OK=0
+    fi
+done
+if [ "$HALT_OK" -eq 1 ]; then
+    echo "  PASS [11_halt42] (HALT(rc) exited 42 at -O0 and -O2)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 12: Stdin (InOut.ReadCard/ReadInt/ReadString) & Stderr (Terminal.WriteErrInt(MIN(LONGINT)))
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -o "$TMP_DIR/12_stdin_stderr.pir" "$ROOT/tests/m2/12_stdin_stderr.mod"
+"$PIRC" --verify-hir "$TMP_DIR/12_stdin_stderr.pir"
+printf '%s\n' "readcard=ok
+readint=ok
+readstr=ok" > "$TMP_DIR/12_stdin.exp"
+printf '%s' "-2147483648" > "$TMP_DIR/12_stderr.exp"
+IO_OK=1
+for opt in O0 O2; do
+    "$PIRC" --target="$TARGET" -"$opt" -c "$TMP_DIR/12_stdin_stderr.pir" -o "$TMP_DIR/12_${opt}.o"
+    cc "$TMP_DIR/12_${opt}.o" "$STD_LIB" -o "$TMP_DIR/12_${opt}" -lm
+    printf '%s' "-1 40000 65537 12345 40000 4294967296 99999999999999999999999999 -32768 foo bar" \
+        | "$TMP_DIR/12_${opt}" >"$TMP_DIR/12_${opt}.out" 2>"$TMP_DIR/12_${opt}.err"
+    if ! diff -u "$TMP_DIR/12_stdin.exp" "$TMP_DIR/12_${opt}.out" || \
+       ! diff -u "$TMP_DIR/12_stderr.exp" "$TMP_DIR/12_${opt}.err"; then
+        echo "  FAIL [12_stdin_stderr -$opt]"
+        IO_OK=0
+    fi
+done
+if [ "$IO_OK" -eq 1 ]; then
+    echo "  PASS [12_stdin_stderr] (ReadCard/ReadInt/ReadString + WriteErrInt at -O0/-O2)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Runtime trap tests
+run_expect_trap "trap_card_dec" \
+'(*$R+*)
+MODULE TrapCardDec;
+  VAR c: CARDINAL;
+BEGIN
+  c := 0;
+  DEC(c);
+END TrapCardDec.'
+
+run_expect_trap "trap_for_subrange" \
+'(*$R+*)
+MODULE TrapForSub;
+  TYPE Sub = [1..5];
+  VAR s: Sub;
+BEGIN
+  FOR s := 1 TO 100 DO END;
+END TrapForSub.'
+
+run_expect_trap "trap_param_subrange" \
+'(*$R+*)
+MODULE TrapParamSub;
+  TYPE Sub = [-10..10];
+  VAR x: INTEGER;
+  PROCEDURE P(v: Sub);
+  BEGIN
+  END P;
+BEGIN
+  x := 20;
+  P(x);
+END TrapParamSub.'
+
+run_expect_fail "neg_lcard_to_subrange" \
+'(*$R+*)
+MODULE NegLCardSub;
+  FROM SYSTEM IMPORT LONGCARD;
+  TYPE Sub = [-10..10];
+  PROCEDURE P(x: Sub);
+  BEGIN
+  END P;
+BEGIN
+  P(VAL(LONGCARD, -1D));
+END NegLCardSub.'
+
+# Test 13: Separate compilation / .SBM regressions (arena UAF, 2nd import + opaque ChangeAllRefs,
+# POINTER TO CARDINAL, enum CONST non-pollution, ARRAY Idx, Idx OF INTEGER OutExt dedup)
+SEP13_DIR="$TMP_DIR/sep13"
+mkdir -p "$SEP13_DIR"
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" --out-dir "$SEP13_DIR" "$ROOT/tests/m2/13_sep_regressions/ModA.DEF"
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -I "$SEP13_DIR" --out-dir "$SEP13_DIR" "$ROOT/tests/m2/13_sep_regressions/ModB.DEF"
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -I "$SEP13_DIR" --out-dir "$SEP13_DIR" "$ROOT/tests/m2/13_sep_regressions/Helper.DEF"
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -I "$SEP13_DIR" --out-dir "$SEP13_DIR" "$ROOT/tests/m2/13_sep_regressions/ModC.DEF"
+for m in ModA ModB Helper ModC Main13; do
+    "$M2_PIR" --target="$TARGET" -I "$STD_SBM" -I "$SEP13_DIR" -o "$SEP13_DIR/${m}.pir" "$ROOT/tests/m2/13_sep_regressions/${m}.MOD"
+    "$PIRC" --verify-hir "$SEP13_DIR/${m}.pir"
+done
+printf '%s\n' "color=2 card=105 grid=48 modc=41" > "$SEP13_DIR/Main13.exp"
+SEP13_OK=1
+for opt in O0 O2; do
+    for m in ModA ModB Helper ModC Main13; do
+        "$PIRC" --target="$TARGET" -"$opt" -c "$SEP13_DIR/${m}.pir" -o "$SEP13_DIR/${m}_${opt}.o"
+    done
+    cc "$SEP13_DIR/ModA_${opt}.o" "$SEP13_DIR/ModB_${opt}.o" "$SEP13_DIR/Helper_${opt}.o" \
+       "$SEP13_DIR/ModC_${opt}.o" "$SEP13_DIR/Main13_${opt}.o" "$STD_LIB" -o "$SEP13_DIR/Main13_${opt}" -lm
+    "$SEP13_DIR/Main13_${opt}" > "$SEP13_DIR/Main13_${opt}.out"
+    if ! diff -u "$SEP13_DIR/Main13.exp" "$SEP13_DIR/Main13_${opt}.out"; then
+        echo "  FAIL [13_sep_regressions -$opt]"
+        SEP13_OK=0
+    fi
+done
+if [ "$SEP13_OK" -eq 1 ]; then
+    echo "  PASS [13_sep_regressions] (UAF/2nd-import/opaque/CardPtr/EnumConst/OutExt at -O0/-O2)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Negative separate-compilation DEF/IMPL mismatch tests
+SEPNEG_DIR="$TMP_DIR/sep_neg"
+mkdir -p "$SEPNEG_DIR"
+
+run_sep_mismatch() {
+    local name="$1"
+    local modname="$2"
+    local defcode="$3"
+    local impcode="$4"
+    local ddir="$SEPNEG_DIR/$name"
+    mkdir -p "$ddir"
+    printf '%s\n' "$defcode" > "$ddir/${modname}.DEF"
+    printf '%s\n' "$impcode" > "$ddir/${modname}.MOD"
+    if ! "$M2_PIR" --target="$TARGET" -I "$STD_SBM" --out-dir "$ddir" "$ddir/${modname}.DEF" >/dev/null 2>"$ddir/def.err"; then
+        echo "  FAIL [$name]: DEF failed unexpectedly:"
+        cat "$ddir/def.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    local rc=0
+    perl -e 'alarm 5; exec @ARGV' "$M2_PIR" --target="$TARGET" -I "$STD_SBM" -I "$ddir" -o "$ddir/${modname}.pir" "$ddir/${modname}.MOD" >/dev/null 2>"$ddir/imp.err" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "  FAIL [$name]: expected DEF/IMPL mismatch error, but succeeded"
+        FAIL=$((FAIL + 1))
+    elif [ "$rc" -ge 128 ]; then
+        echo "  FAIL [$name]: compiler crashed or timed out (exit $rc)"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS [$name] (DEF/IMPL mismatch rejected, exit $rc)"
+        PASS=$((PASS + 1))
+    fi
+}
+
+run_sep_mismatch "sep_neg_arr_vs_open" "BadArr" \
+'DEFINITION MODULE BadArr;
+  TYPE A10 = ARRAY [0..9] OF INTEGER;
+  PROCEDURE F(x: A10);
+END BadArr.' \
+'IMPLEMENTATION MODULE BadArr;
+  PROCEDURE F(x: ARRAY OF INTEGER);
+  BEGIN END F;
+END BadArr.'
+
+run_sep_mismatch "sep_neg_func_vs_proc" "BadRet" \
+'DEFINITION MODULE BadRet;
+  PROCEDURE Get(): INTEGER;
+END BadRet.' \
+'IMPLEMENTATION MODULE BadRet;
+  PROCEDURE Get;
+  BEGIN END Get;
+END BadRet.'
+
+run_sep_mismatch "sep_neg_opaque_longreal" "BadOpq" \
+'DEFINITION MODULE BadOpq;
+  TYPE H;
+END BadOpq.' \
+'IMPLEMENTATION MODULE BadOpq;
+  TYPE H = LONGREAL;
+END BadOpq.'
+
+# Negative compile-error tests (must reject cleanly without crashing or hanging)
+run_expect_fail "neg_lit_2147483648" \
+'MODULE M; CONST X = 2147483648; BEGIN END M.'
+
+run_expect_fail "neg_lit_99999999999D" \
+'MODULE M; CONST X = 99999999999D; BEGIN END M.'
+
+run_expect_fail "neg_lit_40000000001B" \
+'MODULE M; CONST X = 40000000001B; BEGIN END M.'
+
+run_expect_fail "neg_lit_1e100" \
+'MODULE M; CONST X = 1.0E100; BEGIN END M.'
+
+run_expect_fail "neg_lit_1eplus" \
+'MODULE M; CONST X = 1.0E+; BEGIN END M.'
+
+run_expect_fail "neg_const_mindiv" \
+'MODULE M; CONST X = MIN(INTEGER) DIV (-1); BEGIN END M.'
+
+run_expect_fail "neg_const_addovf" \
+'MODULE M; CONST X = 30000 + 30000; BEGIN END M.'
+
+run_expect_fail "neg_const_absmin" \
+'MODULE M; CONST X = ABS(MIN(INTEGER)); BEGIN END M.'
+
+run_expect_fail "neg_dup_export" \
+'MODULE M;
+  MODULE Inner;
+    EXPORT X, X;
+    VAR X: INTEGER;
+  END Inner;
+BEGIN END M.'
+
+run_expect_fail "neg_mod_system" \
+'MODULE M; IMPORT SYSTEM; VAR x: INTEGER; BEGIN x := SYSTEM; END M.'
+
+run_expect_fail "neg_mod_inout" \
+'MODULE M; IMPORT InOut; VAR x: INTEGER; BEGIN x := InOut; END M.'
+
+run_expect_fail "neg_nested_cb" \
+'MODULE M;
+  PROCEDURE TakeCB(p: PROC); BEGIN END TakeCB;
+  PROCEDURE Outer;
+    PROCEDURE Nested; BEGIN END Nested;
+  BEGIN TakeCB(Nested) END Outer;
+BEGIN END M.'
+
+run_expect_fail "neg_void_arg" \
+'MODULE M;
+  PROCEDURE VoidProc; BEGIN END VoidProc;
+  PROCEDURE TakeInt(x: INTEGER); BEGIN END TakeInt;
+BEGIN TakeInt(VoidProc()); END M.'
+
+run_expect_fail "neg_rec_arg" \
+'MODULE M;
+  TYPE Rec = RECORD a: INTEGER END;
+  VAR r: Rec;
+  PROCEDURE TakeInt(x: INTEGER); BEGIN END TakeInt;
+BEGIN TakeInt(r); END M.'
+
+run_expect_fail "neg_type_arg" \
+'MODULE M;
+  PROCEDURE TakeInt(x: INTEGER); BEGIN END TakeInt;
+BEGIN TakeInt(INTEGER); END M.'
+
+run_expect_fail "neg_ret_rec" \
+'MODULE M;
+  TYPE Rec = RECORD a: INTEGER END;
+  PROCEDURE MakeRec(): Rec;
+    VAR r: Rec;
+  BEGIN RETURN r END MakeRec;
+BEGIN END M.'
+
+run_expect_fail "neg_mut_str" \
+'MODULE M;
+  PROCEDURE MutStr(VAR s: ARRAY OF CHAR); BEGIN END MutStr;
+BEGIN MutStr("hello"); END M.'
+
+run_expect_fail "neg_open_mismatch" \
+'MODULE M;
+  PROCEDURE TakeReal(a: ARRAY OF REAL); BEGIN END TakeReal;
+  PROCEDURE F(a: ARRAY OF INTEGER);
+  BEGIN TakeReal(a) END F;
+BEGIN END M.'
+
+run_expect_fail "neg_call_proctyp" \
+'MODULE M; BEGIN PROC; END M.'
+
+run_expect_fail "neg_deref_typ" \
+'MODULE M;
+  TYPE P = POINTER TO INTEGER;
+BEGIN P^ := 1; END M.'
+
+run_expect_fail "neg_adr_expr" \
+'MODULE M;
+  FROM SYSTEM IMPORT ADR, ADDRESS;
+  VAR i: INTEGER; a: ADDRESS;
+BEGIN a := ADR(i + 1); END M.'
+
+run_expect_fail "neg_adr_const" \
+'MODULE M;
+  FROM SYSTEM IMPORT ADR, ADDRESS;
+  VAR a: ADDRESS;
+BEGIN a := ADR(42); END M.'
+
+run_expect_fail "neg_with_type" \
+'MODULE M;
+  TYPE R = RECORD a: INTEGER END;
+BEGIN WITH R DO a := 1 END; END M.'
+
+run_expect_fail "neg_for_char_step" \
+'MODULE M;
+  VAR i: INTEGER;
+BEGIN FOR i := 1 TO 10 BY "A" DO END; END M.'
+
+run_expect_fail "neg_set_range" \
+'MODULE M;
+  VAR s: BITSET;
+BEGIN s := {100..5}; END M.'
+
+run_expect_fail "neg_val_rec4" \
+'MODULE M;
+  TYPE Rec4 = RECORD a, b: INTEGER END;
+  VAR r: Rec4; i: INTEGER;
+BEGIN i := VAL(INTEGER, r); END M.'
+
+run_expect_fail "neg_lsh_ptr" \
+'MODULE M;
+  FROM SYSTEM IMPORT LSH;
+  TYPE P = POINTER TO INTEGER;
+  VAR p: P;
+BEGIN p := LSH(p, 1); END M.'
+
+# CLI negative tests
+run_cli_expect_fail "neg_cli_trailing_o" -o
+run_cli_expect_fail "neg_cli_empty_target" --target= "$ROOT/tests/m2/01_arith_divmod.mod"
+run_cli_expect_fail "neg_cli_two_inputs" "$ROOT/tests/m2/01_arith_divmod.mod" "$ROOT/tests/m2/02_control_flow.mod"
+
 # Test 08: Separate compilation (DEFINITION + IMPLEMENTATION + opaque Handle + main)
 SEP_DIR="$TMP_DIR/sep08"
 mkdir -p "$SEP_DIR"
@@ -211,6 +658,31 @@ else
     echo "  FAIL [target_ptrsize]"
     FAIL=$((FAIL + 1))
 fi
+
+# Verify 16-bit pointer targets (z80, stm8, mos6502) emit 2-byte pointers & pass --verify-hir
+cat <<'EOF' > "$TMP_DIR/ptr16_check.mod"
+MODULE Ptr16Check;
+  FROM SYSTEM IMPORT ADDRESS, SIZE;
+  VAR p: ADDRESS;
+      sz: INTEGER;
+BEGIN
+  p := NIL;
+  sz := SIZE(ADDRESS);
+END Ptr16Check.
+EOF
+for xtarget16 in z80-unknown-elf stm8-unknown-elf mos6502-unknown-elf; do
+    P16_PIR="$TMP_DIR/ptr16_${xtarget16}.pir"
+    if "$M2_PIR" --target="$xtarget16" -o "$P16_PIR" "$TMP_DIR/ptr16_check.mod" && \
+       "$PIRC" --verify-hir "$P16_PIR" && \
+       grep -q "store.ptr .*, align 2" "$P16_PIR" && \
+       grep -q "const.i16 2" "$P16_PIR"; then
+        echo "  PASS [target_ptrsize_16 $xtarget16] (PtrSize=2, align 2, --verify-hir)"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [target_ptrsize_16 $xtarget16]"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 echo "[m2-pir] Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

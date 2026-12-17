@@ -5,7 +5,7 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
   FROM FileSystem IMPORT File, Response, Close,
     ReadChar, WriteChar, ReadWord, WriteWord;
   FROM FileUtil IMPORT ExtLookup;
-  FROM M2SA IMPORT IdBuf, id, Diff, Mark;
+  FROM M2SA IMPORT IdBuf, IdBufLeng, id, Diff, Mark;
   FROM M2DA IMPORT ObjClass, Object, ObjPtr, StrForm, Structure, StrPtr,
     Parameter, ParPtr, PDesc, Key, KeyPtr, undftyp, booltyp, chartyp, inttyp,
     cardtyp, dbltyp, lwordtyp, realtyp, lrltyp, stringtyp, bytetyp, wordtyp,
@@ -82,9 +82,27 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
   PROCEDURE ReadId;
     VAR i, L: INTEGER; ch: CHAR;
   BEGIN i := id;
-    ReadChar(f, ch); IdBuf[i] := ch; INC(i); L := ORD(ch) - 1;
+    ReadChar(f, ch);
+    L := ORD(ch) - 1;
+    IF f.eof OR (L < 0) THEN
+      err := TRUE; Mark(86);
+      IF i < IdBufLeng THEN IdBuf[i] := 1C END;
+      RETURN
+    END;
+    IF i + L + 1 >= IdBufLeng THEN
+      err := TRUE; Mark(91);
+      IF i < IdBufLeng THEN IdBuf[i] := 1C END;
+      RETURN
+    END;
+    IdBuf[i] := ch; INC(i);
     WHILE L > 0 DO
-      ReadChar(f, ch); IdBuf[i] := ch; INC(i); DEC(L)
+      ReadChar(f, ch);
+      IF f.eof THEN
+        err := TRUE; Mark(86);
+        IdBuf[id] := 1C;
+        RETURN
+      END;
+      IdBuf[i] := ch; INC(i); DEC(L)
     END;
     id := i
   END ReadId;
@@ -153,116 +171,158 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
         CurMod, FileType, block, m, p, s: INTEGER;
         newobj, obj: ObjPtr;
         newpar: ParPtr; newstr: StrPtr;
-        ch: CHAR; ok: BOOLEAN;
+        ch: CHAR; ok, alreadyLoaded: BOOLEAN;
         lo, hi: LONGINT;
         bt: StrPtr;
         k: INTEGER;
+
+    PROCEDURE ValidStr(idx: INTEGER): BOOLEAN;
+    BEGIN
+      RETURN ((idx >= 1) & (idx <= 15)) OR ((idx >= minS) & (idx < CurStr))
+    END ValidStr;
+
   BEGIN
     ExtLookup(f, filename, FALSE, ok);
     IF ok THEN ReadInt(f, FileType);
-      IF FileType = REFFILE THEN
+      IF (NOT f.eof) & (FileType = REFFILE) THEN
         Struct[1]  := undftyp;  Struct[2]  := booltyp;  Struct[3] := chartyp;
         Struct[4]  := inttyp;   Struct[5]  := cardtyp;  Struct[6] := dbltyp;
         Struct[7]  := realtyp;  Struct[8]  := lrltyp;   Struct[9] := bitstyp;
         Struct[10] := proctyp;  Struct[11] := stringtyp;
         Struct[12] := addrtyp;  Struct[13] := bytetyp;  Struct[14] := wordtyp;
         Struct[15] := lwordtyp;
-        CurMod := 0; CurStr := minS; err := FALSE;
+        CurMod := 0; CurStr := minS; err := FALSE; alreadyLoaded := FALSE;
+        Fields^.right := NIL; Fields^.next := NIL; Fields^.last := Fields;
+        Params^.next := NIL; lastPar := Params;
         MarkHeap;
         LOOP ReadInt(f, block);
+          IF f.eof THEN err := TRUE; Mark(86); EXIT END;
           IF block < CMP THEN block := block - OBJ;
-            IF block > module THEN err := TRUE; Mark(86); EXIT END;
+            IF (block < 0) OR (block > module) THEN err := TRUE; Mark(86); EXIT END;
             ALLOCATE(newobj, SIZE(Object)); m := 0;
             WITH newobj^ DO next := NIL;
               CASE block OF
-                var    : class := Var; ReadInt(f, s); typ := Struct[s];
-                         varpar := FALSE; vmod := GlbMod[0]^.right^.modno;
-                         ReadInt(f, vlev); ReadInt(f, vadr)
-              | const  : class := Const; ReadInt(f, s); typ := Struct[s];
-                         ReadInt(f, m);
-                         ReadChar(f, ch);
-                         conval.I := 0; conval.D := 0D; conval.R := 0.0;
-                         conval.X := FLOATD(0); conval.B := FALSE;
-                         conval.Ch := 0C; conval.S := {}; conval.prev := NIL;
-                         conval.D0 := 0; conval.D1 := 0; conval.D2 := 0; conval.D3 := 0;
-                         bt := typ;
-                         WHILE bt^.form = Range DO bt := bt^.RBaseTyp END;
-                         CASE ORD(ch) OF
-                           2: ReadChar(f, ch);
-                              conval.Ch := ch;
-                              conval.B := ch # 0C;
-                              conval.I := ORD(ch);
-                              conval.D := LONG(ORD(ch));
-                         | 3: ReadInt(f, k);
-                              conval.I := k;
-                              conval.D := LONG(k);
-                              conval.S := VAL(BITSET, k);
-                         | 5: lo := ReadLong(f);
-                              conval.D := lo;
-                              IF bt^.form = Real THEN
-                                conval.R := M2RT.BitsToReal(lo);
-                              END;
-                         | 9: hi := ReadLong(f);
-                              lo := ReadLong(f);
-                              conval.X := M2RT.BitsToLongReal(hi, lo);
-                         ELSE
-                           Mark(86);
-                         END;
-                         IF typ = cardtyp THEN typ := inttyp;
-                           IF conval.I < 0 THEN Mark(87) END
+                var    : class := Var; ReadInt(f, s);
+                         IF ValidStr(s) & (CurMod > 0) THEN
+                           typ := Struct[s];
+                           varpar := FALSE; vmod := GlbMod[0]^.right^.modno;
+                           ReadInt(f, vlev); ReadInt(f, vadr)
+                         ELSE err := TRUE; Mark(86)
                          END
-              | string : class := Const; ReadInt(f, s); typ := Struct[s];
-                         conval.D2 := id; ReadId;
-                         AllocString(conval.D2, conval.D0, conval.D1);
-              | type   : class := Typ; ReadInt(f, s); typ := Struct[s];
-                         IF typ^.strobj = NIL THEN typ^.strobj := newobj END;
-                         ReadInt(f, m); mod := GlbMod[m]^.right
+              | const  : class := Const; ReadInt(f, s); ReadInt(f, m);
+                         IF ValidStr(s) & (m >= 0) & (m < CurMod) THEN
+                           typ := Struct[s];
+                           ReadChar(f, ch);
+                           conval.I := 0; conval.D := 0D; conval.R := 0.0;
+                           conval.X := FLOATD(0); conval.B := FALSE;
+                           conval.Ch := 0C; conval.S := {}; conval.prev := NIL;
+                           conval.D0 := 0; conval.D1 := 0; conval.D2 := 0; conval.D3 := 0;
+                           bt := typ;
+                           WHILE bt^.form = Range DO bt := bt^.RBaseTyp END;
+                           CASE ORD(ch) OF
+                             2: ReadChar(f, ch);
+                                conval.Ch := ch;
+                                conval.B := ch # 0C;
+                                conval.I := ORD(ch);
+                                conval.D := LONG(ORD(ch));
+                           | 3: ReadInt(f, k);
+                                conval.I := k;
+                                conval.D := LONG(k);
+                                conval.S := VAL(BITSET, k);
+                           | 5: lo := ReadLong(f);
+                                conval.D := lo;
+                                IF bt^.form = Real THEN
+                                  conval.R := M2RT.BitsToReal(lo);
+                                END;
+                           | 9: hi := ReadLong(f);
+                                lo := ReadLong(f);
+                                conval.X := M2RT.BitsToLongReal(hi, lo);
+                           ELSE
+                             err := TRUE; Mark(86);
+                           END
+                         ELSE err := TRUE; Mark(86)
+                         END
+              | string : class := Const; ReadInt(f, s);
+                         IF ValidStr(s) & (CurMod > 0) THEN
+                           typ := Struct[s];
+                           conval.D2 := id; ReadId;
+                           IF NOT err THEN AllocString(conval.D2, conval.D0, conval.D1) END
+                         ELSE err := TRUE; Mark(86)
+                         END
+              | type   : class := Typ; ReadInt(f, s); ReadInt(f, m);
+                         IF ValidStr(s) & (m >= 0) & (m < CurMod) THEN
+                           typ := Struct[s];
+                           IF typ^.strobj = NIL THEN typ^.strobj := newobj END;
+                           mod := GlbMod[m]^.right
+                         ELSE err := TRUE; Mark(86)
+                         END
               | proc, func : class := Proc;
-                         IF block = func THEN ReadInt(f, s); typ := Struct[s]
-                         ELSE typ := notyp
-                         END;
-                         ALLOCATE(pd, SIZE(PDesc));
-                         ReadInt(f, pd^.num); ReadInt(f, pd^.lev);
-                         ReadInt(f, pd^.adr); ReadInt(f, pd^.size);
-                         pd^.forward := FALSE; pd^.exp := FALSE;
-                         firstLocal := NIL; firstParam := Params^.next;
-                         Params^.next := NIL; lastPar := Params;
-                         pmod := GlbMod[0]^.right^.modno
+                         IF CurMod > 0 THEN
+                           IF block = func THEN
+                             ReadInt(f, s);
+                             IF ValidStr(s) THEN typ := Struct[s]
+                             ELSE err := TRUE; Mark(86)
+                             END
+                           ELSE typ := notyp
+                           END;
+                           IF NOT err THEN
+                             ALLOCATE(pd, SIZE(PDesc));
+                             ReadInt(f, pd^.num); ReadInt(f, pd^.lev);
+                             ReadInt(f, pd^.adr); ReadInt(f, pd^.size);
+                             pd^.forward := FALSE; pd^.exp := TRUE;
+                             pd^.inLocalMod := FALSE;
+                             firstLocal := NIL; firstParam := Params^.next;
+                             Params^.next := NIL; lastPar := Params;
+                             pmod := GlbMod[0]^.right^.modno
+                           END
+                         ELSE err := TRUE; Mark(86)
+                         END
+              ELSE err := TRUE; Mark(86)
               END;
-              name := id; ReadId; exported := TRUE;
+              IF err THEN EXIT END;
+              name := id; ReadId;
+              IF err THEN EXIT END;
+              exported := TRUE;
               obj := Insert(GlbMod[m]^.right, newobj);
               IF obj = newobj THEN (* new object *)
                 GlbMod[m]^.last^.next := newobj; GlbMod[m]^.last := newobj;
-                IF (class = Const) & (typ^.form = Enum) THEN
+                IF (class = Const) & (typ^.form = Enum) & (typ^.strobj = NIL) THEN
                   conval.prev := typ^.ConstLink; typ^.ConstLink := newobj
                 END;
                 MarkHeap
               ELSE
-                IF obj^.class = Typ THEN Struct[s] := obj^.typ END;
+                IF (class = Typ) & (obj^.class = Typ) THEN Struct[s] := obj^.typ END;
                 Reset
               END
             END
           ELSIF block < STR THEN block := block - CMP;
-            IF block > field THEN err := TRUE; Mark(86); EXIT END;
+            IF (block < 0) OR (block > field) THEN err := TRUE; Mark(86); EXIT END;
             IF block = field THEN
+              ReadInt(f, s);
+              IF NOT ValidStr(s) THEN err := TRUE; Mark(86); EXIT END;
               ALLOCATE(newobj, SIZE(Object));
               WITH newobj^ DO
                 class := Field; next := NIL;
-                ReadInt(f, s); typ := Struct[s];
-                ReadInt(f, offset); name := id; ReadId;
-                newobj := Insert(Fields, newobj)
+                typ := Struct[s];
+                ReadInt(f, offset); name := id; ReadId
               END;
-              Fields^.last^.next := newobj; Fields^.last := newobj
+              IF err THEN EXIT END;
+              obj := Insert(Fields, newobj);
+              IF obj = newobj THEN
+                Fields^.last^.next := newobj; Fields^.last := newobj
+              END
             ELSE (* parameter *)
+              ReadInt(f, s);
+              IF NOT ValidStr(s) THEN err := TRUE; Mark(86); EXIT END;
               ALLOCATE(newpar, SIZE(Parameter));
               WITH newpar^ DO
-                next := NIL; ReadInt(f, s); typ := Struct[s];
+                name := 0; next := NIL; typ := Struct[s];
                 varpar := block = parref;
                 lastPar^.next := newpar; lastPar := newpar
               END
             END
           ELSIF block < CTL THEN block := block - STR;
-            IF block > opaque THEN err := TRUE; Mark(86); EXIT END;
+            IF (block < 0) OR (block > opaque) THEN err := TRUE; Mark(86); EXIT END;
             ALLOCATE(newstr, SIZE(Structure));
             WITH newstr^ DO
               strobj := NIL; ReadInt(f, size); ref := 0;
@@ -270,29 +330,41 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
                 enum    : form := Enum; ReadInt(f, NofConst);
                           ConstLink := NIL
               | range   : form := Range;
-                          ReadInt(f, s); RBaseTyp := Struct[s];
-                          ReadInt(f, min); ReadInt(f, max);
-                          IF RBaseTyp = cardtyp THEN RBaseTyp := inttyp;
-                            IF (min < 0) OR (max < 0) THEN Mark(87) END
-                          END
+                          ReadInt(f, s);
+                          IF ValidStr(s) THEN RBaseTyp := Struct[s]
+                          ELSE err := TRUE; Mark(86)
+                          END;
+                          ReadInt(f, min); ReadInt(f, max)
               | pointer : form := Pointer; PBaseTyp := NIL;
-                          BaseId := 0;
-                          MarkHeap
+                          BaseId := 0
               | set     : form := Set; ReadInt(f, s);
-                          SBaseTyp := Struct[s];
-                          IF SBaseTyp = cardtyp THEN SBaseTyp := inttyp END
+                          IF ValidStr(s) THEN SBaseTyp := Struct[s]
+                          ELSE err := TRUE; Mark(86)
+                          END
               | procTyp, funcTyp : form := ProcTyp;
                           IF block = funcTyp THEN
-                            ReadInt(f, s); resTyp := Struct[s]
+                            ReadInt(f, s);
+                            IF ValidStr(s) THEN resTyp := Struct[s]
+                            ELSE err := TRUE; Mark(86)
+                            END
                           ELSE resTyp := notyp
                           END;
                           firstPar := Params^.next;
                           Params^.next := NIL; lastPar := Params
               | array   : form := Array; ReadInt(f, s);
-                          ElemTyp := Struct[s]; dyn := FALSE;
-                          ReadInt(f, s); IndexTyp := Struct[s]
+                          IF ValidStr(s) THEN ElemTyp := Struct[s]
+                          ELSE err := TRUE; Mark(86)
+                          END;
+                          dyn := FALSE;
+                          ReadInt(f, s);
+                          IF ValidStr(s) THEN IndexTyp := Struct[s]
+                          ELSE err := TRUE; Mark(86)
+                          END
               | dynarr  : form := Array; ReadInt(f, s);
-                          ElemTyp := Struct[s]; dyn := TRUE;
+                          IF ValidStr(s) THEN ElemTyp := Struct[s]
+                          ELSE err := TRUE; Mark(86)
+                          END;
+                          dyn := TRUE;
                           IndexTyp := NIL
               | record  : form := Record;
                           firstFld := Fields^.right; Fields^.right := NIL;
@@ -300,29 +372,32 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
               | opaque  : form := Opaque
               END
             END;
+            IF err THEN EXIT END;
             IF CurStr > maxS THEN err := TRUE; Mark(98); EXIT END;
             Struct[CurStr] := newstr;
-            CurStr := CurStr + 1
+            CurStr := CurStr + 1;
+            MarkHeap
           ELSIF block < 0 THEN block := block - CTL;
             IF block = linkage THEN ReadInt(f, s); ReadInt(f, p);
-              IF Struct[p]^.PBaseTyp # NIL THEN
-                Reset
-              ELSE Struct[p]^.PBaseTyp := Struct[s];
-                IF Struct[p]^.PBaseTyp = cardtyp THEN
-                  Struct[p]^.PBaseTyp := inttyp
-                END;
-                MarkHeap
+              IF (NOT ValidStr(s)) OR (NOT ValidStr(p)) OR
+                 (Struct[p]^.form # Pointer) THEN
+                err := TRUE; Mark(86); EXIT
+              END;
+              IF Struct[p]^.PBaseTyp = NIL THEN
+                Struct[p]^.PBaseTyp := Struct[s]
               END
             ELSIF block = ModTag THEN ReadInt(f, m)
             ELSIF block = anchor THEN
               ALLOCATE(newobj, SIZE(Object));
               WITH newobj^ DO
-                class := Module; typ := NIL; left := NIL; right := NIL;
+                class := Module; typ := notyp; exported := FALSE;
+                left := NIL; right := NIL;
                 ALLOCATE(key, SIZE(Key));
                 ReadInt(f, key^.k0); ReadInt(f, key^.k1); ReadInt(f, key^.k2);
                 firstObj := NIL; root := NIL; name := id; ReadId
               END;
-              IF CurMod > maxM THEN Mark(96); EXIT END;
+              IF err THEN EXIT END;
+              IF CurMod > maxM THEN err := TRUE; Mark(96); EXIT END;
               ALLOCATE(GlbMod[CurMod], SIZE(Object));
               MarkHeap;
               WITH GlbMod[CurMod]^ DO
@@ -335,8 +410,8 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
                 IF obj # NIL THEN GlbMod[CurMod]^.right := obj;
                   IF (CurMod = 0) & (obj = mainmod) THEN
                     obj^.key^ := newobj^.key^
-                  ELSIF (CurMod = 0) & (obj^.firstObj # NIL) THEN
-                    CurMod := 1; EXIT
+                  ELSIF (CurMod = 0) & (obj^.root # NIL) THEN
+                    alreadyLoaded := TRUE; CurMod := 1; EXIT
                   END;
                   Reset
                 ELSE GlbMod[CurMod]^.right := newobj;
@@ -353,9 +428,24 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
           ELSE err := TRUE; Mark(86); EXIT
           END
         END;
-        IF NOT err & (CurMod # 0) THEN hdr := GlbMod[0];
-          hdr^.right^.root := hdr^.right^.right;
-          hdr^.right^.firstObj := hdr^.next
+        IF NOT err & (CurMod # 0) THEN
+          hdr := GlbMod[0];
+          IF NOT alreadyLoaded THEN
+            hdr^.right^.root := hdr^.right^.right;
+            m := 0;
+            WHILE m < CurMod DO
+              IF GlbMod[m]^.next # NIL THEN
+                IF GlbMod[m]^.right^.firstObj = NIL THEN
+                  GlbMod[m]^.right^.firstObj := GlbMod[m]^.next
+                ELSE
+                  obj := GlbMod[m]^.right^.firstObj;
+                  WHILE obj^.next # NIL DO obj := obj^.next END;
+                  obj^.next := GlbMod[m]^.next
+                END
+              END;
+              INC(m)
+            END
+          END
         ELSE hdr := NIL
         END
       ELSE Mark(86); hdr := NIL
@@ -445,9 +535,9 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
                     IF par^.typ^.ref = 0 THEN OutStr(par^.typ) END;
                     par := par^.next
                   END;
+                  IF (resTyp # notyp) & (resTyp^.ref = 0) THEN OutStr(resTyp) END;
                   OutPar(firstPar);
                   IF resTyp # notyp THEN
-                    IF resTyp^.ref = 0 THEN OutStr(resTyp) END;
                     WriteInt(RefFile, STR + funcTyp); WriteInt(RefFile, size);
                     WriteInt(RefFile, resTyp^.ref)
                   ELSE WriteInt(RefFile, STR + procTyp); WriteInt(RefFile, size)
@@ -466,7 +556,9 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
       | Opaque  : WriteInt(RefFile, STR + opaque); WriteInt(RefFile, size)
       ELSE
       END;
-      ref := CurStr; CurStr := CurStr + 1
+      IF CurStr > maxS THEN Mark(98); ref := 1
+      ELSE ref := CurStr; INC(CurStr)
+      END
     END
   END OutStr;
 
@@ -493,7 +585,7 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
                   END;
                   IF (resTyp # notyp) & (resTyp^.ref = 0) THEN OutExt(resTyp) END
       | Array   : IF ElemTyp^.ref = 0 THEN OutExt(ElemTyp) END;
-                  IF NOT dyn THEN OutExt(IndexTyp) END
+                  IF (NOT dyn) & (IndexTyp # NIL) & (IndexTyp^.ref = 0) THEN OutExt(IndexTyp) END
       | Record  : OutFlds(firstFld)
       ELSE
       END;
@@ -594,7 +686,7 @@ IMPLEMENTATION MODULE M2RA; (* JG 2.11.85 / NW 17.12.85 *)
                  END;
                  WriteInt(RefFile, typ^.ref);
                  WriteInt(RefFile, vlev); WriteInt(RefFile, vadr)
-      | Code, Temp:
+      | Code, Temp: RETURN
       END;
       WriteId(name)
     END

@@ -4,6 +4,7 @@ IMPLEMENTATION MODULE M2DA;  (* NW 20.5.84; WH 19.8.86; HS 21.3.91 *)
   FROM SYSTEM   IMPORT ADDRESS, VAL;
   FROM System   IMPORT Allocate;
   FROM Terminal IMPORT WriteErrString, WriteErrLn;
+  IMPORT M2RT;
 
   CONST HeapSize = 4194304D; (* 4 MB compiler arena *)
 
@@ -12,17 +13,20 @@ IMPLEMENTATION MODULE M2DA;  (* NW 20.5.84; WH 19.8.86; HS 21.3.91 *)
   PROCEDURE ALLOCATE(VAR a: ADDRESS; n: INTEGER);
     VAR sz: LONGINT;
   BEGIN
+    IF n < 0 THEN
+      WriteErrString("m2-pir: negative compiler heap allocation");
+      WriteErrLn;
+      M2RT.Halt(1)
+    END;
     (* Align every compiler allocation to 8 bytes for 64-bit targets *)
-    sz := LONG(n);
-    IF sz < 0D THEN sz := 0D END;
-    sz := ((sz + 7D) DIV 8D) * 8D;
-    a := current;
-    current := current + VAL(ADDRESS, sz);
-    IF current >= last THEN
+    sz := ((LONG(n) + 7D) DIV 8D) * 8D;
+    IF VAL(ADDRESS, sz) > last - current THEN
       WriteErrString("m2-pir: compiler heap exhausted");
       WriteErrLn;
-      HALT
-    END
+      M2RT.Halt(1)
+    END;
+    a := current;
+    current := current + VAL(ADDRESS, sz)
   END ALLOCATE;
 
   PROCEDURE ResetHeap(a: ADDRESS);
@@ -72,7 +76,7 @@ BEGIN
   IF base = NIL THEN
     WriteErrString("m2-pir: cannot allocate compiler heap");
     WriteErrLn;
-    HALT
+    M2RT.Halt(1)
   END;
   current := base;
   last := base + VAL(ADDRESS, HeapSize);

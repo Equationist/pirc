@@ -11,9 +11,10 @@ IMPLEMENTATION MODULE FileSystem;
       f.fd := M2RT.FileOpenRead(filename);
     END;
     f.eof := FALSE;
-    IF f.fd >= 0 THEN
+    IF f.fd > 0 THEN
       f.res := done;
     ELSE
+      f.fd := 0;
       f.res := notdone;
     END;
   END Lookup;
@@ -21,9 +22,9 @@ IMPLEMENTATION MODULE FileSystem;
   PROCEDURE Close(VAR f: File);
     VAR r: INTEGER;
   BEGIN
-    IF f.fd >= 0 THEN
+    IF f.fd > 0 THEN
       r := M2RT.FileClose(f.fd);
-      f.fd := -1;
+      f.fd := 0;
       IF r = 0 THEN f.res := done ELSE f.res := notdone END;
     ELSE
       f.res := notdone;
@@ -33,9 +34,9 @@ IMPLEMENTATION MODULE FileSystem;
   PROCEDURE Delete(VAR f: File);
     VAR r: INTEGER;
   BEGIN
-    IF f.fd >= 0 THEN
+    IF f.fd > 0 THEN
       r := M2RT.FileDelete(f.fd);
-      f.fd := -1;
+      f.fd := 0;
       IF r = 0 THEN f.res := done ELSE f.res := notdone END;
     ELSE
       f.res := notdone;
@@ -52,6 +53,7 @@ IMPLEMENTATION MODULE FileSystem;
       f.res := notdone;
     ELSE
       ch := CHR(b);
+      f.eof := FALSE;
       f.res := done;
     END;
   END ReadChar;
@@ -77,6 +79,7 @@ IMPLEMENTATION MODULE FileSystem;
       val := LONG(hi) * 256D + LONG(lo);
       IF val >= 32768D THEN val := val - 65536D END;
       w := VAL(WORD, SHORT(val));
+      f.eof := FALSE;
       f.res := done;
     END;
   END ReadWord;
@@ -113,7 +116,12 @@ IMPLEMENTATION MODULE FileSystem;
     VAR r: INTEGER;
   BEGIN
     r := M2RT.FileSetPos(f.fd, pos);
-    IF r = 0 THEN f.res := done ELSE f.res := notdone END;
+    IF r = 0 THEN
+      f.eof := FALSE;
+      f.res := done;
+    ELSE
+      f.res := notdone;
+    END;
   END SetPos;
 
 END FileSystem.

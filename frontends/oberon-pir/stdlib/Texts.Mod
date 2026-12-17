@@ -26,24 +26,22 @@ MODULE Texts;
       buf*: Buffer
     END ;
 
-  PROCEDURE Open*(T: Text; name: ARRAY OF CHAR);
-    VAR fd: INTEGER; f: Files.File;
-  BEGIN T.len := 0; T.f := NIL;
-    fd := ORRT.FileOpenRead(name);
-    IF fd >= 0 THEN
-      (* Re-open through Files so Rider works uniformly *)
-      fd := ORRT.FileClose(fd);
-      f := Files.Old(name);
-      IF f # NIL THEN T.f := f; T.len := Files.Length(f) END
-    END
-  END Open;
-
   PROCEDURE Close*(T: Text);
   BEGIN
     IF (T # NIL) & (T.f # NIL) THEN
       Files.Close(T.f); T.f := NIL
     END
   END Close;
+
+  PROCEDURE Open*(T: Text; name: ARRAY OF CHAR);
+    VAR f: Files.File;
+  BEGIN
+    IF T # NIL THEN
+      Close(T); T.len := 0;
+      f := Files.Old(name);
+      IF f # NIL THEN T.f := f; T.len := Files.Length(f) END
+    END
+  END Open;
 
   PROCEDURE OpenReader*(VAR R: Reader; T: Text; pos: INTEGER);
   BEGIN
@@ -75,7 +73,7 @@ MODULE Texts;
 
   PROCEDURE Write*(VAR W: Writer; ch: CHAR);
   BEGIN
-    IF W.buf.len < BufSize - 1 THEN
+    IF W.buf.len < BufSize THEN
       W.buf.data[W.buf.len] := ch; INC(W.buf.len)
     END
   END Write;
@@ -95,6 +93,7 @@ MODULE Texts;
       a: ARRAY 12 OF CHAR;
   BEGIN
     IF x = -2147483647 - 1 THEN
+      WHILE n > 11 DO Write(W, " "); DEC(n) END ;
       WriteString(W, "-2147483648")
     ELSE
       IF x < 0 THEN DEC(n); x0 := -x ELSE x0 := x END ;

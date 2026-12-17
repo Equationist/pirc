@@ -4,7 +4,7 @@ DEFINITION MODULE M2CA; (* HS 19.4.85 / 21.3.91; WH 9.5.85 / 27.6.85 *)
   FROM M2DA IMPORT ObjPtr, ParPtr;
   FROM M2HA IMPORT Item;
 
-  TYPE LabelRange = RECORD low, high: INTEGER; label: INTEGER END;
+  TYPE LabelRange = RECORD low, high: LONGINT; label: INTEGER END;
 
   VAR curPrio: INTEGER;
 
