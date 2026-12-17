@@ -188,7 +188,7 @@ fpdo: 5 2.50
 mentry: 21  7.0  3.0  2.0
 bsave: 10 35
 litref: 12  3.5 3 [XYZ]
-ld: 123 T F"
+ ld: 123 T F"
 
 run_single_test "16_audit_codegen" "$ROOT/tests/f77/16_audit_codegen.f" \
 "fcast: 1.50 0.84147
@@ -256,6 +256,19 @@ upd_unf: 10 10 T
 inq1: T T 150
 inq2:[FORMATTED][SEQUENTIAL][YES] T
 inq3: F F F F F"
+
+run_single_test "25_audit_nist_io" "$ROOT/tests/f77/25_audit_nist_io.f" \
+"freal0:  0  9
+freal_err: T T T T T
+negz:[ 0.0][+0.0][.0][ 0.][ 0.000E+00][  0.E+00]
+unf_ef:    0   12   10   12  670
+fmt_pos:    4  100  150    2  109
+form_err: T T
+ld1:[ ABCD ]
+ld2:[ -3 15.25 HELLO T]
+ld3:[ 2.5E-11 0 ]
+ldq:[ABCDEF UVWXYZ]
+ldc:  10  20  10  77  30"
 
 # Check pure computational Fortran inside pirc --interp (provenance & alignment UB oracle!)
 echo "  CHECK [15_interp_pure]: pirc --interp (-O0 vs -O2) provenance/alignment check..."

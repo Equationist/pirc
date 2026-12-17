@@ -796,8 +796,11 @@ typedef struct {
     int    is_std;
     int    is_scratch;
     int    is_unformatted;
+    int    form_known;
     int    is_direct;
     int    blank_zero;
+    int    at_endfile;
+    int    need_trunc;
     ftnint recl;
     ftnint nextrec;
     IoDir  last_op;
@@ -850,16 +853,41 @@ static F77Unit *alloc_unit_slot(ftnint unum) {
     return &g_units[g_unit_count++];
 }
 
+static int unit_flush_trunc(F77Unit *u) {
+    if (!u || !u->fp) return 0;
+    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    if (u->need_trunc && !u->is_std && !u->is_direct) {
+        off_t pos = ftello(u->fp);
+        if (pos >= 0) {
+            (void)fseeko(u->fp, pos, SEEK_SET);
+            if (ftruncate(fileno(u->fp), pos) != 0) return -1;
+            (void)fseeko(u->fp, pos, SEEK_SET);
+        }
+        u->need_trunc = 0;
+    }
+    return 0;
+}
+
+static void f77_flush_all_units(void) {
+    size_t i;
+    for (i = 0; i < g_unit_count; i++) {
+        if (g_units[i].is_open && g_units[i].fp && !g_units[i].is_std) {
+            (void)unit_flush_trunc(&g_units[i]);
+        }
+    }
+}
+
 static void init_units(void) {
     F77Unit *u;
     if (g_units_inited) return;
     g_units_inited = 1;
+    atexit(f77_flush_all_units);
     u = alloc_unit_slot(0);
-    if (u) { u->fp = stderr; u->is_open = 1; u->is_std = 1; }
+    if (u) { u->fp = stderr; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
     u = alloc_unit_slot(5);
-    if (u) { u->fp = stdin;  u->is_open = 1; u->is_std = 1; }
+    if (u) { u->fp = stdin;  u->is_open = 1; u->is_std = 1; u->form_known = 1; }
     u = alloc_unit_slot(6);
-    if (u) { u->fp = stdout; u->is_open = 1; u->is_std = 1; }
+    if (u) { u->fp = stdout; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
 }
 
 static F77Unit *find_unit(ftnint unum) {
@@ -911,7 +939,8 @@ static FILE *open_file_with_status(const char *fname, char status_ch, int unform
     }
 }
 
-static F77Unit *get_unit(ftnint unum, int unformatted) {
+/* form_mode: 0 = formatted, 1 = unformatted, -1 = form not yet known (e.g. ENDFILE) */
+static F77Unit *get_unit(ftnint unum, int form_mode) {
     F77Unit *u;
     char buf[64];
     int scratch = 0;
@@ -923,7 +952,7 @@ static F77Unit *get_unit(ftnint unum, int unformatted) {
     if (u) return u;
 
     snprintf(buf, sizeof(buf), "fort.%d", (int)unum);
-    fp = open_file_with_status(buf, 'U', unformatted, &scratch);
+    fp = open_file_with_status(buf, 'U', form_mode != 0, &scratch);
     if (!fp) return NULL;
 
     u = alloc_unit_slot(unum);
@@ -936,9 +965,12 @@ static F77Unit *get_unit(ftnint unum, int unformatted) {
     u->is_open = 1;
     u->is_std = 0;
     u->is_scratch = scratch;
-    u->is_unformatted = unformatted ? 1 : 0;
+    u->is_unformatted = (form_mode == 1) ? 1 : 0;
+    u->form_known = (form_mode >= 0) ? 1 : 0;
     u->is_direct = 0;
     u->blank_zero = 0;
+    u->at_endfile = 0;
+    u->need_trunc = 0;
     u->recl = 0;
     u->nextrec = 1;
     u->last_op = DIR_NONE;
@@ -946,11 +978,21 @@ static F77Unit *get_unit(ftnint unum, int unformatted) {
     return u;
 }
 
+static int unit_bind_form(F77Unit *u, int want_unformatted) {
+    if (!u) return 0;
+    if (!u->form_known) {
+        u->is_unformatted = want_unformatted ? 1 : 0;
+        u->form_known = 1;
+        return 1;
+    }
+    return (u->is_unformatted == (want_unformatted ? 1 : 0));
+}
+
 static void unit_sync_dir(F77Unit *u, IoDir next_dir) {
     if (!u || !u->fp) return;
     if (u->last_op != DIR_NONE && u->last_op != next_dir) {
         if (u->last_op == DIR_WRITE) {
-            fflush(u->fp);
+            (void)unit_flush_trunc(u);
         }
         (void)fseeko(u->fp, 0, SEEK_CUR);
     }
@@ -1025,7 +1067,9 @@ static struct {
     size_t   uf_rec_len;
     size_t   uf_rec_rem;
 
-    /* List-directed READ scanner state */
+    /* List-directed I/O state */
+    int      ld_last_was_char;
+    int      ld_after_val_no_comma;
     int      ld_slash;
     int      ld_rep_rem;
     int      ld_rep_is_null;
@@ -1063,6 +1107,9 @@ static void io_reset_session(void) {
 
 static ftnint io_fail(int code, int is_eof, const char *msg) {
     if (is_eof) {
+        if (g_io.unit && !g_io.unit->is_direct) {
+            g_io.unit->at_endfile = 1;
+        }
         g_io.err_code = -1;
         if (g_io.ciend) return -1;
         fprintf(stderr, "f77rt: end of file (%s)\n", msg ? msg : "EOF");
@@ -1300,9 +1347,39 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
         }
     }
     if (!has_digit) {
+        if (!allow_blank_zero) {
+            if (norm != nbuf) free(norm);
+            if (clean != sbuf) free(clean);
+            return 0;
+        }
+        /* In formatted real input (ANSI X3.9-1978 §13.5.9), a mantissa with no
+         * digits (only blanks, optional sign, and/or decimal point, optionally
+         * followed by a valid exponent like '.', '+', '+.E00', '.D+00', 'E+00')
+         * evaluates to 0.0. Validate any trailing exponent syntax strictly. */
+        if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd' ||
+            (has_dot && (*p == '+' || *p == '-'))) {
+            int exp_digits = 0;
+            if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd') p++;
+            if (*p == '+' || *p == '-') p++;
+            while (isdigit((unsigned char)*p)) {
+                p++;
+                exp_digits = 1;
+            }
+            if (!exp_digits) {
+                if (norm != nbuf) free(norm);
+                if (clean != sbuf) free(clean);
+                return 0;
+            }
+        }
+        if (*p != '\0') {
+            if (norm != nbuf) free(norm);
+            if (clean != sbuf) free(clean);
+            return 0;
+        }
         if (norm != nbuf) free(norm);
         if (clean != sbuf) free(clean);
-        return 0;
+        *out_val = 0.0;
+        return 1;
     }
 
     if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd' || *p == '+' || *p == '-') {
@@ -1450,6 +1527,11 @@ static void ld_consume_post_sep(void) {
     }
     if (g_io.line_pos < g_io.line_len && g_io.line_buf[g_io.line_pos] == ',') {
         g_io.line_pos++;
+        g_io.ld_after_val_no_comma = 0;
+    } else if (g_io.line_pos >= g_io.line_len) {
+        g_io.ld_after_val_no_comma = 1;
+    } else {
+        g_io.ld_after_val_no_comma = 0;
     }
 }
 
@@ -1458,7 +1540,7 @@ static int ld_parse_quoted_str(void) {
     if (!ld_str_reset()) return 0;
     for (;;) {
         if (g_io.line_pos >= g_io.line_len) {
-            if (!io_load_line()) break;
+            if (!io_load_line()) return 0;
             continue;
         }
         char c = g_io.line_buf[g_io.line_pos++];
@@ -1526,6 +1608,17 @@ static LdStatus ld_next_item(ftnint target_type) {
     }
 
     if (!ld_skip_ws_multiline()) return LD_EOF;
+
+    /* Per ANSI X3.9-1978 §13.6, end-of-record is equivalent to a blank, so a
+     * comma at the start of the next line after a blank/EOL-terminated value
+     * completes that single value separator rather than introducing a null. */
+    if (g_io.ld_after_val_no_comma) {
+        g_io.ld_after_val_no_comma = 0;
+        if (g_io.line_buf[g_io.line_pos] == ',') {
+            g_io.line_pos++;
+            if (!ld_skip_ws_multiline()) return LD_EOF;
+        }
+    }
 
     char c = g_io.line_buf[g_io.line_pos];
     if (c == '/') {
@@ -1604,7 +1697,10 @@ ftnint s_wsle(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 0);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed write");
     if (u->is_direct) return io_fail(105, 0, "list-directed write on direct-access unit");
+    if (!unit_bind_form(u, 0)) return io_fail(106, 0, "list-directed write on unformatted unit");
     unit_sync_dir(u, DIR_WRITE);
+    u->at_endfile = 0;
+    if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSLE;
     g_io.unit = u;
     g_io.fp = u->fp;
@@ -1629,6 +1725,7 @@ ftnint s_rsle(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 0);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed read");
     if (u->is_direct) return io_fail(105, 0, "list-directed read on direct-access unit");
+    if (!unit_bind_form(u, 0)) return io_fail(106, 0, "list-directed read on unformatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSLE;
     g_io.unit = u;
@@ -1695,6 +1792,7 @@ static void ld_write_item(const char *s, size_t slen, int need_space) {
         if (g_io.int_pos > 0 && (size_t)g_io.int_pos + total > (size_t)g_io.int_rlen) {
             ld_putc('\n');
             if (g_io.err_code != 0) return;
+            need_space = 1;
         }
     }
     if (need_space) ld_putc(' ');
@@ -1713,8 +1811,12 @@ ftnint do_lio(const ftnint *typep, const ftnint *nump, char *ptr, ftnlen len) {
     if (g_io.mode == IO_WSLE || g_io.mode == IO_WSLI) {
         for (i = 0; i < num && g_io.err_code == 0; i++) {
             char *p = ptr + (size_t)i * (size_t)len;
-            int need_sp = (type != 9) ? 1 : 0;
+            int is_char = (type == 9);
+            /* ANSI X3.9-1978 §13.6: each output record begins with a blank;
+             * items are separated by a blank except consecutive character values. */
+            int need_sp = g_io.first_item ? 1 : !(is_char && g_io.ld_last_was_char);
             g_io.first_item = 0;
+            g_io.ld_last_was_char = is_char;
             switch (type) {
                 case 2: {
                     shortint v; memcpy(&v, p, sizeof(v));
@@ -1742,25 +1844,31 @@ ftnint do_lio(const ftnint *typep, const ftnint *nump, char *ptr, ftnlen len) {
                 }
                 case 4: {
                     float v; memcpy(&v, p, sizeof(v));
-                    int n = snprintf(buf, sizeof(buf), "%.7g", (double)v);
+                    double dv = (v == 0.0f) ? 0.0 : (double)v;
+                    int n = snprintf(buf, sizeof(buf), "%.7G", dv);
                     ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 5: {
                     double v; memcpy(&v, p, sizeof(v));
-                    int n = snprintf(buf, sizeof(buf), "%.15g", v);
+                    if (v == 0.0) v = 0.0;
+                    int n = snprintf(buf, sizeof(buf), "%.15G", v);
                     ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 6: {
                     F77Complex v; memcpy(&v, p, sizeof(v));
-                    int n = snprintf(buf, sizeof(buf), "(%.7g,%.7g)", (double)v.r, (double)v.i);
+                    double vr = (v.r == 0.0f) ? 0.0 : (double)v.r;
+                    double vi = (v.i == 0.0f) ? 0.0 : (double)v.i;
+                    int n = snprintf(buf, sizeof(buf), "(%.7G,%.7G)", vr, vi);
                     ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 7: {
                     F77DComplex v; memcpy(&v, p, sizeof(v));
-                    int n = snprintf(buf, sizeof(buf), "(%.15g,%.15g)", v.r, v.i);
+                    double vr = (v.r == 0.0) ? 0.0 : v.r;
+                    double vi = (v.i == 0.0) ? 0.0 : v.i;
+                    int n = snprintf(buf, sizeof(buf), "(%.15G,%.15G)", vr, vi);
                     ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
@@ -1783,7 +1891,7 @@ ftnint do_lio(const ftnint *typep, const ftnint *nump, char *ptr, ftnlen len) {
                     break;
                 }
                 case 9:
-                    if (len > 0) ld_write_item(p, (size_t)len, 0);
+                    if (len > 0) ld_write_item(p, (size_t)len, need_sp);
                     break;
                 default:
                     break;
@@ -2311,6 +2419,24 @@ static void fmt_write_F(double v, int w, int d, int scale_k, int sign_plus) {
         out[needed] = '\0';
     }
 
+    /* ANSI X3.9-1978 §13.5.9: never emit a minus sign when the rounded
+     * external representation is zero (e.g. -0.0001 under F4.1 -> " 0.0"). */
+    if (out[0] == '-') {
+        int nonzero = 0;
+        int i;
+        for (i = 1; i < needed; i++) {
+            if (out[i] >= '1' && out[i] <= '9') { nonzero = 1; break; }
+        }
+        if (!nonzero) {
+            if (sign_plus) {
+                out[0] = '+';
+            } else {
+                memmove(out, out + 1, (size_t)needed);
+                needed--;
+            }
+        }
+    }
+
     /* Optional leading-zero omission per ANSI F77 if width is tight by 1 */
     const char *res = out;
     if (w > 0 && needed == w + 1) {
@@ -2357,11 +2483,13 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     int lead_frac_zeros = 0;
 
     if (av == 0.0) {
+        neg = 0;
         exp_val = 0;
         int_digits = 0;
         frac_digits = d;
         nsig = 0;
     } else if (nsig == 0) {
+        neg = 0;
         exp_val = 0;
         int_digits = 0;
         frac_digits = 0;
@@ -2537,7 +2665,10 @@ ftnint s_wsfe(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 0);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted write");
     if (u->is_direct) return io_fail(105, 0, "sequential formatted write on direct-access unit");
+    if (!unit_bind_form(u, 0)) return io_fail(106, 0, "formatted write on unformatted unit");
     unit_sync_dir(u, DIR_WRITE);
+    u->at_endfile = 0;
+    if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSFE;
     g_io.unit = u;
     g_io.fp = u->fp;
@@ -2566,6 +2697,7 @@ ftnint s_rsfe(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 0);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted read");
     if (u->is_direct) return io_fail(105, 0, "sequential formatted read on direct-access unit");
+    if (!unit_bind_form(u, 0)) return io_fail(106, 0, "formatted read on unformatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSFE;
     g_io.unit = u;
@@ -2889,7 +3021,10 @@ ftnint s_wsue(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 1);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted write");
     if (u->is_direct) return io_fail(105, 0, "sequential unformatted write on direct-access unit");
+    if (!unit_bind_form(u, 1)) return io_fail(106, 0, "unformatted write on formatted unit");
     unit_sync_dir(u, DIR_WRITE);
+    u->at_endfile = 0;
+    if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSUE;
     g_io.unit = u;
     g_io.fp = u->fp;
@@ -2919,6 +3054,7 @@ ftnint s_rsue(cilist *a) {
     F77Unit *u = get_unit(a->ciunit, 1);
     if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted read");
     if (u->is_direct) return io_fail(105, 0, "sequential unformatted read on direct-access unit");
+    if (!unit_bind_form(u, 1)) return io_fail(106, 0, "unformatted read on formatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSUE;
     g_io.unit = u;
@@ -3130,7 +3266,7 @@ ftnint f_open(olist *a) {
     u = find_unit(a->ounit);
     if (u) {
         if (!u->is_std && u->fp) {
-            if (u->last_op == DIR_WRITE) fflush(u->fp);
+            (void)unit_flush_trunc(u);
             fclose(u->fp);
         }
         memset(u, 0, sizeof(*u));
@@ -3152,8 +3288,11 @@ ftnint f_open(olist *a) {
     u->is_std = 0;
     u->is_scratch = is_scratch;
     u->is_unformatted = is_unformatted;
+    u->form_known = 1;
     u->is_direct = is_direct;
     u->blank_zero = blank_zero;
+    u->at_endfile = 0;
+    u->need_trunc = 0;
     u->recl = is_direct ? a->orl : 0;
     u->nextrec = 1;
     u->last_op = DIR_NONE;
@@ -3174,7 +3313,7 @@ ftnint f_clos(cllist *a) {
         snprintf(saved_fname, sizeof(saved_fname), "%s", u->fname);
         int was_scratch = u->is_scratch;
 
-        if (u->last_op == DIR_WRITE) fflush(u->fp);
+        (void)unit_flush_trunc(u);
         int rc = fclose(u->fp);
         if (del && !was_scratch && saved_fname[0]) {
             (void)remove(saved_fname);
@@ -3191,8 +3330,9 @@ ftnint f_rew(alist *a) {
     F77Unit *u = find_unit(a->aunit);
     if (!u || !u->fp) return 0;
     if (u->is_direct) return ctrl_fail(a->aerr, 131, "REWIND on direct-access unit");
-    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    if (unit_flush_trunc(u) != 0) return ctrl_fail(a->aerr, 139, "REWIND truncate failed");
     rewind(u->fp);
+    u->at_endfile = 0;
     u->last_op = DIR_NONE;
     return 0;
 }
@@ -3204,7 +3344,18 @@ ftnint f_back(alist *a) {
     if (!u || !u->fp) return 0;
     if (u->is_direct) return ctrl_fail(a->aerr, 133, "BACKSPACE on direct-access unit");
 
-    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    if (unit_flush_trunc(u) != 0) return ctrl_fail(a->aerr, 139, "BACKSPACE truncate failed");
+
+    /* ANSI X3.9-1978 §12.10.4: if positioned after the endfile record,
+     * BACKSPACE positions the file before the endfile record (after the last
+     * data record) without skipping over the last data record. */
+    if (u->at_endfile) {
+        u->at_endfile = 0;
+        clearerr(u->fp);
+        u->last_op = DIR_NONE;
+        return 0;
+    }
+
     off_t pos = ftello(u->fp);
     if (pos < 0) return ctrl_fail(a->aerr, 134, "BACKSPACE on non-seekable unit");
     if (pos == 0) {
@@ -3276,7 +3427,7 @@ ftnint f_back(alist *a) {
 ftnint f_end(alist *a) {
     init_units();
     if (a->aunit < 0) return ctrl_fail(a->aerr, 137, "negative unit in ENDFILE");
-    F77Unit *u = get_unit(a->aunit, 0);
+    F77Unit *u = get_unit(a->aunit, -1);
     if (!u || !u->fp) return ctrl_fail(a->aerr, 137, "ENDFILE unit open failed");
     if (u->is_direct) return ctrl_fail(a->aerr, 138, "ENDFILE on direct-access unit");
 
@@ -3289,6 +3440,8 @@ ftnint f_end(alist *a) {
         }
         (void)fseeko(u->fp, pos, SEEK_SET);
     }
+    u->need_trunc = 0;
+    u->at_endfile = 1;
     u->last_op = DIR_NONE;
     return 0;
 }
