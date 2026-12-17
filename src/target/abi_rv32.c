@@ -40,6 +40,9 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
                         const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out) {
     memset(out, 0, sizeof(*out));
     PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+    bool is_rv32e = (target->arch == PIR_ARCH_RV32EC);
+    uint32_t max_gp = is_rv32e ? 6u : 8u;
+    bool has_fp = target->caps.has_hw_fp;
 
     if (pd->abi_kind == PIR_PARAM_BYVAL) {
         PirTypeLayout ly = pir_type_layout(mod, target, pd->abi_type);
@@ -51,15 +54,17 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
         if (pir_abi_is_forced_memory(mod, pd->abi_type)) {
             out->kind    = PIR_ABI_INDIRECT;
             out->gp_used = 1u;
-            if (st->gp_used < 8u) st->gp_used++;
+            if (st->gp_used < max_gp) st->gp_used++;
             return true;
         }
-        uint32_t avail_gp = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
-        uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
-        if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 4u, avail_gp, avail_fp, out)) {
-            st->gp_used += out->gp_used;
-            st->fp_used += out->fp_used;
-            return true;
+        if (has_fp) {
+            uint32_t avail_gp = (st->gp_used < max_gp) ? (max_gp - st->gp_used) : 0u;
+            uint32_t avail_fp = (st->fp_used < 8u) ? (8u - st->fp_used) : 0u;
+            if (pir_abi_riscv_try_fp_struct(mod, target, pd->abi_type, 4u, avail_gp, avail_fp, out)) {
+                st->gp_used += out->gp_used;
+                st->fp_used += out->fp_used;
+                return true;
+            }
         }
         /* Integer calling convention fallback: <= 8 bytes in 1..2 i32 words, else indirect ptr. */
         if (ly.size <= 8u) {
@@ -70,25 +75,25 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
             for (uint32_t i = 0u; i < nregs; ++i) {
                 out->regs[i] = ti32;
             }
-            if (ly.align >= 8u && st->gp_used >= 8u) {
+            if (!is_rv32e && ly.align >= 8u && st->gp_used >= max_gp) {
                 out->stack_align = 8u;
             }
             st->gp_used += nregs;
-            if (st->gp_used > 8u) st->gp_used = 8u;
+            if (st->gp_used > max_gp) st->gp_used = max_gp;
             return true;
         }
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
-        if (st->gp_used < 8u) st->gp_used++;
+        if (st->gp_used < max_gp) st->gp_used++;
         return true;
     }
 
     /* Normal scalar/vector parameter */
     if (pd->type.kind == PIR_TYPE_SCALAR && pd->type.u.scalar == PIR_SCALAR_I128) {
-        /* 16B scalar (> 2*XLEN): passed indirectly by pointer on RV32. */
+        /* 16B scalar (> 2*XLEN): passed indirectly by pointer on RV32/RV32E. */
         out->kind    = PIR_ABI_INDIRECT;
         out->gp_used = 1u;
-        if (st->gp_used < 8u) st->gp_used++;
+        if (st->gp_used < max_gp) st->gp_used++;
         return true;
     }
 
@@ -99,40 +104,42 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
     if (pd->type.kind == PIR_TYPE_SCALAR) {
         switch (pd->type.u.scalar) {
             case PIR_SCALAR_F32:
-                if (!st->is_va_anon && st->fp_used < 8u) {
+                if (has_fp && !st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {
                     out->gp_used = 1u;
-                    if (st->gp_used < 8u) st->gp_used++;
+                    if (st->gp_used < max_gp) st->gp_used++;
                 }
                 break;
             case PIR_SCALAR_F64:
-                if (!st->is_va_anon && st->fp_used < 8u) {
+                if (has_fp && !st->is_va_anon && st->fp_used < 8u) {
                     out->fp_used = 1u;
                     st->fp_used++;
                 } else {
                     if (st->is_va_anon) {
-                        if (st->gp_used < 8u && (st->gp_used & 1u) != 0u) {
-                            st->gp_used++;
+                        if (!is_rv32e) {
+                            if (st->gp_used < max_gp && (st->gp_used & 1u) != 0u) {
+                                st->gp_used++;
+                            }
+                            out->stack_align = 8u;
                         }
-                        out->stack_align = 8u;
-                        uint32_t avail = (st->gp_used < 8u) ? (8u - st->gp_used) : 0u;
+                        uint32_t avail = (st->gp_used < max_gp) ? (max_gp - st->gp_used) : 0u;
                         out->gp_used = (avail >= 2u) ? 2u : avail;
                         st->gp_used += out->gp_used;
                     } else {
                         out->gp_used = 2u;
-                        if (st->gp_used >= 8u) out->stack_align = 8u;
+                        if (!is_rv32e && st->gp_used >= max_gp) out->stack_align = 8u;
                         st->gp_used += 2u;
-                        if (st->gp_used > 8u) st->gp_used = 8u;
+                        if (st->gp_used > max_gp) st->gp_used = max_gp;
                     }
                 }
                 break;
             case PIR_SCALAR_I64:
                 out->gp_used = 2u;
-                if (st->gp_used >= 8u) out->stack_align = 8u;
+                if (!is_rv32e && st->gp_used >= max_gp) out->stack_align = 8u;
                 st->gp_used += 2u;
-                if (st->gp_used > 8u) st->gp_used = 8u;
+                if (st->gp_used > max_gp) st->gp_used = max_gp;
                 break;
             case PIR_SCALAR_I8:
             case PIR_SCALAR_I16:
@@ -144,30 +151,32 @@ bool pir_abi_rv32_param(const PirModule *mod, const PirTargetSpec *target,
             case PIR_SCALAR_F16:
             case PIR_SCALAR_VALIST:
                 out->gp_used = 1u;
-                if (st->gp_used < 8u) st->gp_used++;
+                if (st->gp_used < max_gp) st->gp_used++;
                 break;
         }
         return true;
     }
 
     if (pd->type.kind == PIR_TYPE_VECTOR) {
-        /* On RV32 (max_simd_bits == 0), vectors > 8B are passed indirectly; <= 8B scalarized. */
+        /* On RV32/RV32E (max_simd_bits == 0), vectors > 8B are passed indirectly; <= 8B scalarized. */
         PirTypeLayout ly = pir_type_layout(mod, target, pd->type);
         if (ly.size > 8u) {
             out->kind      = PIR_ABI_INDIRECT;
             out->reg_count = 0u;
             out->gp_used   = 1u;
-            if (st->gp_used < 8u) st->gp_used++;
+            if (st->gp_used < max_gp) st->gp_used++;
             return true;
         }
         uint32_t gp = 0u, fp = 0u;
         pir_abi_vec_param_regs(target, pd->type.u.vec, &gp, &fp);
         out->gp_used = gp;
-        out->fp_used = fp;
+        out->fp_used = has_fp ? fp : 0u;
         st->gp_used += gp;
-        if (st->gp_used > 8u) st->gp_used = 8u;
-        st->fp_used += fp;
-        if (st->fp_used > 8u) st->fp_used = 8u;
+        if (st->gp_used > max_gp) st->gp_used = max_gp;
+        if (has_fp) {
+            st->fp_used += fp;
+            if (st->fp_used > 8u) st->fp_used = 8u;
+        }
         return true;
     }
 
@@ -189,7 +198,8 @@ bool pir_abi_rv32_retbuf(const PirModule *mod, const PirTargetSpec *target,
         return true;
     }
     /* Return registers on ILP32D: up to 2 GP (a0, a1) and/or 2 FP (fa0, fa1). */
-    if (pir_abi_riscv_try_fp_struct(mod, target, agg_ty, 4u, 2u, 2u, out)) {
+    if (target->caps.has_hw_fp &&
+        pir_abi_riscv_try_fp_struct(mod, target, agg_ty, 4u, 2u, 2u, out)) {
         return true;
     }
     if (ly.size <= 8u) {

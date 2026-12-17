@@ -247,10 +247,11 @@ static void emit_arm64_prologue(MInstVec *out, const MFunc *mf,
 
 bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
-    bool is_darwin   = (mf->target->os == PIR_OS_MACOS);
-    bool is_win64    = (mf->target->os == PIR_OS_WINDOWS);
-    bool is_linux_va = (mf->is_variadic && !is_darwin && !is_win64);
-    bool is_win64_va = (mf->is_variadic && is_win64);
+    bool is_darwin      = (mf->target->os == PIR_OS_MACOS);
+    bool is_win64       = pir_os_is_win_abi(mf->target->os);
+    bool use_win_chkstk = (mf->target->os == PIR_OS_WINDOWS);
+    bool is_linux_va    = (mf->is_variadic && !is_darwin && !is_win64);
+    bool is_win64_va    = (mf->is_variadic && is_win64);
 
     /* 1. Collect used callee-saved GP (x19..x28) and FP (d8..d15) registers. */
     MPReg cs_gp[16];
@@ -329,9 +330,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
         }
 
         mf->local_frame_size = pir_frame_align_up_u64(cur, 16u);
-        probe_mode = is_darwin ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
-                   : is_win64  ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
-                               : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
+        probe_mode = is_darwin      ? ((mf->local_frame_size >= 16384u) ? 1 : 0)
+                   : use_win_chkstk ? ((mf->local_frame_size >= 4096u)  ? 3 : 0)
+                                    : ((mf->local_frame_size >= 4096u)  ? 2 : 0);
     } else {
         align_req = max_slot_al;
         if ((align_req & (align_req - 1u)) != 0u) {
@@ -378,9 +379,9 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
 
         mf->local_frame_size = fp_fixed_size + aligned_region_size;
         max_sp_drop = mf->local_frame_size + (align_req - 16u);
-        probe_mode = is_darwin ? ((max_sp_drop >= 16384u) ? 1 : 0)
-                   : is_win64  ? ((max_sp_drop >= 4096u)  ? 3 : 0)
-                               : ((max_sp_drop >= 4096u)  ? 2 : 0);
+        probe_mode = is_darwin      ? ((max_sp_drop >= 16384u) ? 1 : 0)
+                   : use_win_chkstk ? ((max_sp_drop >= 4096u)  ? 3 : 0)
+                                    : ((max_sp_drop >= 4096u)  ? 2 : 0);
     }
 
     /* Pure zero-frame leaf omission: when a function has no debug metadata, no calls,

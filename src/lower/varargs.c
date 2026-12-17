@@ -22,7 +22,7 @@ static void plan_va_arg(const PirModule *mod, const PirTargetSpec *target,
     pir_abi_plan_va_arg(mod, target, arg_ty, is_buf, out);
     /* Win64 ARM64: >16B variadic byval aggregates (including HFA/HVA) pass indirectly
      * via hidden pointer in 1 GP slot, matching cabi.c:classify_va_byval_gp_only. */
-    if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
+    if (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os) &&
         is_buf && !out->is_empty && out->size > 16u && !out->is_indirect) {
         out->is_indirect = true;
         out->is_hfa      = false;
@@ -49,9 +49,11 @@ static void emit_va_arg_materialize(PirModule *mod, const PirTargetSpec *target,
 
     if (plan->is_buf) {
         PirValueId buf_src = src_ptr;
-        if (target->arch == PIR_ARCH_S390X && !plan->is_indirect && !plan->is_fp &&
+        if ((target->arch == PIR_ARCH_S390X ||
+             (target->arch == PIR_ARCH_PPC64 && target->is_big_endian)) &&
+            !plan->is_indirect && !plan->is_fp &&
             plan->size > 0u && plan->size < 8u) {
-            /* SystemZ s390x right-justifies direct 1/2/4B structs in 8-byte GP slots. */
+            /* SystemZ s390x and PPC64 ELFv2 BE right-justify direct 1..7B structs in 8-byte GP slots. */
             buf_src = pir_emit_ptr_add_const(mod, fn, dst_blk, out, src_ptr, 8u - plan->size, target, ln, lc);
         }
         pir_lower_emit_memop(mod, fn, out, PIR_OP_MEMCPY,
@@ -399,8 +401,8 @@ static bool lower_va_arg_sysv_agg(PirModule *mod, const PirTargetSpec *target,
 static bool lower_va_arg_reg_save(PirModule *mod, const PirTargetSpec *target,
                                   PirFunction *fn, PirBlockId b, uint32_t j,
                                   PirInstIdVec *head, const PirInst *inst) {
-    bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS);
-    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS);
+    bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(target->os));
+    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && !pir_os_is_win_abi(target->os));
     bool is_sysv_ppc32  = (target->arch == PIR_ARCH_PPC32);
 
     if (is_sysv_x64 && inst->op == PIR_OP_VA_ARG_BUF) {
@@ -571,8 +573,8 @@ static void rewrite_valist_param_decls(PirModule *mod, const PirTargetSpec *targ
 
 bool pir_lower_varargs(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
     (void)diag;
-    bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS);
-    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS);
+    bool is_sysv_x64    = (target->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(target->os));
+    bool is_aapcs64_lin = (target->arch == PIR_ARCH_ARM64  && target->os != PIR_OS_MACOS && !pir_os_is_win_abi(target->os));
     bool is_ptr_cursor  = !is_sysv_x64 && !is_aapcs64_lin &&
                           target->arch != PIR_ARCH_PPC32 && target->arch != PIR_ARCH_S390X;
     PirType tptr   = pir_type_scalar(PIR_SCALAR_PTR);

@@ -239,7 +239,7 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
             uint32_t core = (v <= 255u) ? 2u : (v >= 0xFFFFFF00u) ? 4u : 8u;
             return t1_is_lo(ins->ops[0].u.preg) ? core : (core + 6u);
         }
-        case MI_T2_SYM_ADDR: return 22u;
+        case MI_T2_SYM_ADDR: return 28u;
         case MI_T2_LD: case MI_T2_ST: {
             MPReg r = ins->ops[0].u.preg, b = ins->ops[1].u.preg;
             int64_t d = ins->ops[2].u.imm;
@@ -277,6 +277,7 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
         case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:
             return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg) &&
                     t1_is_lo(ins->ops[2].u.preg)) ? 4u : 18u;
+        case MI_T2_DIV: return 4u;
         case MI_T2_ADDI:
             return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg) &&
                     ins->ops[2].u.imm >= -7 && ins->ops[2].u.imm <= 7) ? 2u : 20u;

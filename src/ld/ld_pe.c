@@ -1047,9 +1047,13 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     }
 
     /* 8. Resolve Entry Point */
+    bool is_efi = (ctx->pe_subsystem >= PE_SUBSYSTEM_EFI_APPLICATION &&
+                   ctx->pe_subsystem <= PE_SUBSYSTEM_EFI_ROM);
     uint32_t entry_rva = (ctx->out_secs[o_text].len > 0u)
                          ? (uint32_t)(ctx->out_secs[o_text].vaddr - image_base) : (uint32_t)sec_align;
     static const char *const DEF_ENTRIES[] = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
+    static const char *const EFI_ENTRIES[] = { "efi_main", "EfiMain", "_start", "main" };
+    const char *const *def_entries = is_efi ? EFI_ENTRIES : DEF_ENTRIES;
     if (ctx->entry_name) {
         uint32_t egi = pir_ld_global_find(ctx, ctx->entry_name);
         if (egi == UINT32_MAX || ctx->globals[egi].state != LD_G_DEFINED) {
@@ -1060,8 +1064,8 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
         }
         entry_rva = (uint32_t)(ctx->globals[egi].value - image_base);
     } else {
-        for (size_t k = 0u; k < sizeof(DEF_ENTRIES) / sizeof(DEF_ENTRIES[0]); ++k) {
-            uint32_t egi = pir_ld_global_find(ctx, DEF_ENTRIES[k]);
+        for (size_t k = 0u; k < 4u; ++k) {
+            uint32_t egi = pir_ld_global_find(ctx, def_entries[k]);
             if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
                 entry_rva = (uint32_t)(ctx->globals[egi].value - image_base);
                 break;
@@ -1122,8 +1126,14 @@ bool pir_ld_pe_link(PirLdCtx *ctx) {
     pir_bb_u32_le(&out, hdr_sz);
     pir_bb_u32_le(&out, 0u); /* CheckSum */
     pir_bb_u16_le(&out, ctx->pe_subsystem);
-    uint16_t dll_chars = PE_DLLCHAR_NX_COMPAT | PE_DLLCHAR_TERMINAL_SERVER_AWARE |
-                         (reloc_sz > 0u ? (PE_DLLCHAR_DYNAMIC_BASE | PE_DLLCHAR_HIGH_ENTROPY_VA) : 0u);
+    uint16_t dll_chars;
+    if (is_efi) {
+        dll_chars = PE_DLLCHAR_NX_COMPAT | PE_DLLCHAR_DYNAMIC_BASE |
+                    (reloc_sz > 0u ? PE_DLLCHAR_HIGH_ENTROPY_VA : 0u);
+    } else {
+        dll_chars = PE_DLLCHAR_NX_COMPAT | PE_DLLCHAR_TERMINAL_SERVER_AWARE |
+                    (reloc_sz > 0u ? (PE_DLLCHAR_DYNAMIC_BASE | PE_DLLCHAR_HIGH_ENTROPY_VA) : 0u);
+    }
     pir_bb_u16_le(&out, dll_chars);
     pir_bb_u64_le(&out, UINT64_C(0x100000)); /* SizeOfStackReserve = 1 MiB */
     pir_bb_u64_le(&out, UINT64_C(0x1000));   /* SizeOfStackCommit  = 4 KiB */

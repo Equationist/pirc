@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: MIT
  *
- * Bare-metal PowerPC 64-bit Little-Endian (ELFv2 / POWER8) startup for QEMU pseries (x-vof=on),
+ * Bare-metal PowerPC 64-bit (ELFv2 LE & BE / POWER8) startup for QEMU pseries (x-vof=on),
  * H_PUT_TERM_CHAR serial output, H_RTAS instant exit, Program Exception (0x700) trap vector,
  * and 64-bit ELFv2 __pir_setjmp / __pir_longjmp.
  */
@@ -12,6 +12,7 @@
     .globl _start
     .type _start, @function
 _start:
+#ifdef __LITTLE_ENDIAN__
     /* Standard Linux PPC64LE FIXUP_ENDIAN:
      * Entered in BE mode by VOF: 0x48000008 branches +8 to BE->LE rfid trampoline.
      * In LE mode: 0x08000048 is a no-op trap (tdi 0,0,72) and falls through to b _le_entry. */
@@ -25,6 +26,7 @@ _start:
     .byte 0x39, 0x6b, 0x00, 0x10   /* addi r11, r11, 16 */
     .byte 0x7d, 0x7a, 0x03, 0xa6   /* mtsrr0 r11 */
     .byte 0x4c, 0x00, 0x00, 0x24   /* rfid */
+#endif
 
 _le_entry:
     /* Enable 64-bit mode (MSR.SF = 1ULL<<63), FP (0x2000), VSX (0x00800000), VEC (0x02000000) */
@@ -93,6 +95,7 @@ _le_entry:
 /* Exception trampoline copied verbatim to 0x700 (works regardless of LPCR.ILE!) */
     .p2align 2
 _pir_ppc64_exc_vec:
+#ifdef __LITTLE_ENDIAN__
     .byte 0x48, 0x00, 0x00, 0x08   /* BE: b .+8 ; LE: tdi 0,0,72 */
     b     1f
     .byte 0x7d, 0x60, 0x00, 0xa6   /* mfmsr r11 */
@@ -104,6 +107,7 @@ _pir_ppc64_exc_vec:
     .byte 0x7d, 0x7a, 0x03, 0xa6   /* mtsrr0 r11 */
     .byte 0x4c, 0x00, 0x00, 0x24   /* rfid */
 1:
+#endif
     lis   12, _pir_ppc64_trap@ha
     addi  12, 12, _pir_ppc64_trap@l
     mtctr 12
@@ -166,7 +170,11 @@ _pir_ppc64_halt:
     addi  14, 14, _pir_rtas_args@toc@l
     li    15, 0x2000
 1:
+#ifdef __LITTLE_ENDIAN__
     stwbrx 15, 0, 14
+#else
+    stw   15, 0(14)
+#endif
     li    3, 0
     ori   3, 3, 0xf000
     mr    4, 14

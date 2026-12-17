@@ -5,7 +5,9 @@
 @ fault trap handler, setjmp/longjmp, and EABI 64-bit divmod wrappers for QEMU -M microbit.
 
 	.syntax unified
+#if !defined(__ARM_ARCH) || __ARM_ARCH < 8
 	.arch armv6-m
+#endif
 	.thumb
 
 	.section .vectors, "a", %progbits

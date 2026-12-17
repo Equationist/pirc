@@ -47,4 +47,81 @@ int64_t       pir_switch_case_s64(const PirSwitchCase *sc, PirType ty);
 bool          pir_branch_target_equal(const PirBranchTarget *a, const PirBranchTarget *b);
 PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst *inst);
 
+/* ARM ISA sub-architecture feature predicates (derived from arm_isa & arch). */
+static inline PirArmIsa pir_arm_effective_isa(const PirTargetSpec *target) {
+    if (!target) return PIR_ARM_ISA_DEFAULT;
+    if (target->arm_isa != PIR_ARM_ISA_DEFAULT) return target->arm_isa;
+    if (target->arch == PIR_ARCH_ARM32)  return PIR_ARM_ISA_V7A;
+    if (target->arch == PIR_ARCH_THUMB2) return target->caps.has_hw_fp ? PIR_ARM_ISA_V7EM : PIR_ARM_ISA_V7M;
+    if (target->arch == PIR_ARCH_THUMB1) return PIR_ARM_ISA_V6M;
+    return PIR_ARM_ISA_DEFAULT;
+}
+
+static inline bool pir_arm_has_movw_movt(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V7A || isa == PIR_ARM_ISA_V7M || isa == PIR_ARM_ISA_V7EM ||
+           isa == PIR_ARM_ISA_V8M_MAIN || isa == PIR_ARM_ISA_V8M_BASE;
+}
+
+static inline bool pir_arm_has_mls(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V7A || isa == PIR_ARM_ISA_V7M ||
+           isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN;
+}
+
+static inline bool pir_arm_has_ubfx(const PirTargetSpec *target) {
+    return pir_arm_has_mls(target);
+}
+
+static inline bool pir_arm_has_rbit(const PirTargetSpec *target) {
+    return pir_arm_has_mls(target);
+}
+
+static inline bool pir_arm_has_usat(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A || isa == PIR_ARM_ISA_V7M ||
+           isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN;
+}
+
+static inline bool pir_arm_has_rev(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A || isa == PIR_ARM_ISA_V7M ||
+           isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN ||
+           isa == PIR_ARM_ISA_V6M || isa == PIR_ARM_ISA_V8M_BASE;
+}
+
+static inline bool pir_arm_has_sxt_uxt(const PirTargetSpec *target) {
+    return pir_arm_has_rev(target);
+}
+
+static inline bool pir_arm_has_ldrex(const PirTargetSpec *target) {
+    return pir_arm_has_usat(target);
+}
+
+static inline bool pir_arm_has_ldrex_subword(const PirTargetSpec *target) {
+    return pir_arm_has_mls(target);
+}
+
+static inline bool pir_arm_has_clz(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V5TE || isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A ||
+           isa == PIR_ARM_ISA_V7M || isa == PIR_ARM_ISA_V7EM || isa == PIR_ARM_ISA_V8M_MAIN;
+}
+
+static inline bool pir_arm_has_blx(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V5TE || isa == PIR_ARM_ISA_V6 || isa == PIR_ARM_ISA_V7A ||
+           isa == PIR_ARM_ISA_V6M || isa == PIR_ARM_ISA_V7M || isa == PIR_ARM_ISA_V7EM ||
+           isa == PIR_ARM_ISA_V8M_BASE || isa == PIR_ARM_ISA_V8M_MAIN;
+}
+
+static inline bool pir_arm_has_lda_stl(const PirTargetSpec *target) {
+    PirArmIsa isa = pir_arm_effective_isa(target);
+    return isa == PIR_ARM_ISA_V8M_MAIN || isa == PIR_ARM_ISA_V8M_BASE;
+}
+
+static inline bool pir_arm_has_unaligned(const PirTargetSpec *target) {
+    return pir_arm_has_mls(target);
+}
+
 #endif /* PIR_TARGET_TARGET_H */

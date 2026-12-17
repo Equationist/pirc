@@ -85,6 +85,10 @@ typedef enum {
     WASM_OP_I64_STORE8,
     WASM_OP_I64_STORE16,
     WASM_OP_I64_STORE32,
+    WASM_OP_MEMORY_SIZE,
+    WASM_OP_MEMORY_GROW,
+    WASM_OP_MEMORY_COPY,
+    WASM_OP_MEMORY_FILL,
 
     /* Constants */
     WASM_OP_I32_CONST,
@@ -248,7 +252,8 @@ typedef struct {
     WasmOp        op;
     WasmBlockType block_type;   /* For BLOCK / LOOP / IF */
     uint32_t      mem_align;    /* log2(alignment) for LOAD / STORE */
-    uint32_t      imm_u32;      /* index, offset, f32 bits, br depth, or br_table default */
+    uint64_t      mem_offset;   /* Byte offset for LOAD / STORE */
+    uint32_t      imm_u32;      /* index, f32 bits, br depth, or br_table default */
     int32_t       imm_i32;      /* i32.const */
     uint64_t      imm_u64;      /* i64.const (as u64) or f64 bits */
     uint32_t     *br_targets;   /* Owned by WasmModule arena/pool for BR_TABLE */
@@ -281,7 +286,7 @@ typedef struct {
     const char *name;
     WasmValType val_type;
     bool        is_mutable;
-    int32_t     init_i32;
+    int64_t     init_val;
     uint32_t    global_idx;     /* Global Wasm global index (import_global_count + def_idx) */
 } WasmGlobalDef;
 
@@ -311,13 +316,16 @@ typedef struct {
 } WasmExport;
 
 typedef struct {
-    uint32_t mem_offset;
+    uint64_t mem_offset;
     uint8_t *bytes;
     uint32_t len;
     uint32_t cap;
 } WasmDataSeg;
 
 typedef struct {
+    bool            is_mem64;        /* true for wasm64 (Memory64: i64 linear memory) */
+    bool            is_wasi;         /* true for WASI preview1 target */
+
     WasmTypeSig    *types;
     uint32_t        type_count;
     uint32_t        type_cap;
@@ -334,6 +342,7 @@ typedef struct {
     uint32_t          global_count;
     uint32_t          global_cap;
     uint32_t          sp_global_idx;   /* Global index of $__stack_pointer */
+    uint32_t          heap_global_idx; /* Global index of $__heap_ptr (UINT32_MAX if unused) */
 
     WasmFuncDef    *funcs;
     uint32_t        func_count;
@@ -353,9 +362,9 @@ typedef struct {
     uint32_t        data_seg_count;
     uint32_t        data_seg_cap;
 
-    uint32_t        init_mem_pages;  /* Initial 64 KiB pages for linear memory */
-    uint32_t        stack_top;       /* Initial value of $__stack_pointer (global 0) */
-    uint32_t        data_end;        /* End of static globals / rodata / bss */
+    uint64_t        init_mem_pages;  /* Initial 64 KiB pages for linear memory */
+    uint64_t        stack_top;       /* Initial value of $__stack_pointer (global 0) */
+    uint64_t        data_end;        /* End of static globals / rodata / bss */
 
     /* Heap-owned br_table target arrays freed on wasm_module_destroy */
     uint32_t      **br_pools;

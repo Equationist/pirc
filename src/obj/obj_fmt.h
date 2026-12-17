@@ -96,6 +96,14 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_EM_RISCV          243u
 #define ELF_EM_LOONGARCH      258u
 
+/* RISC-V ELF e_flags */
+#define EF_RISCV_RVC              0x0001u
+#define EF_RISCV_FLOAT_ABI_SOFT   0x0000u
+#define EF_RISCV_FLOAT_ABI_SINGLE 0x0002u
+#define EF_RISCV_FLOAT_ABI_DOUBLE 0x0004u
+#define EF_RISCV_FLOAT_ABI_QUAD   0x0006u
+#define EF_RISCV_RVE              0x0008u
+
 /* ELF Section Header types */
 #define ELF_SHT_NULL          0u
 #define ELF_SHT_PROGBITS      1u
@@ -389,8 +397,12 @@ void pir_elf_emit_shdr(PirByteBuf *out, bool is_64, bool be,
 #define PE_MAGIC_PE32PLUS                0x020Bu
 #define PE_FILE_EXECUTABLE_IMAGE         0x0002u
 #define PE_FILE_LARGE_ADDRESS_AWARE      0x0020u
-#define PE_SUBSYSTEM_WINDOWS_GUI         2u
-#define PE_SUBSYSTEM_WINDOWS_CUI         3u
+#define PE_SUBSYSTEM_WINDOWS_GUI             2u
+#define PE_SUBSYSTEM_WINDOWS_CUI             3u
+#define PE_SUBSYSTEM_EFI_APPLICATION         10u
+#define PE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER 11u
+#define PE_SUBSYSTEM_EFI_RUNTIME_DRIVER      12u
+#define PE_SUBSYSTEM_EFI_ROM                 13u
 #define PE_DLLCHAR_HIGH_ENTROPY_VA       0x0020u
 #define PE_DLLCHAR_DYNAMIC_BASE          0x0040u
 #define PE_DLLCHAR_NX_COMPAT             0x0100u

@@ -15,6 +15,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "obj/obj.h"
+#include "target/target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1629,6 +1630,11 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_ATOMIC_LD: {
             uint32_t rt = gnum(ins->ops[0].u.preg), rn = gnum(ins->ops[1].u.preg);
+            if (pir_arm_has_lda_stl(ctx->target)) {
+                uint16_t sub = (ins->width == 1u) ? 0x0F8Fu : (ins->width == 2u) ? 0x0F9Fu : 0x0FAFu;
+                emit32_t2(ctx, (uint16_t)(0xE8D0u | rn), (uint16_t)((rt << 12u) | sub));
+                return true;
+            }
             uint16_t op = (ins->width == 1u) ? 0xF890u : (ins->width == 2u) ? 0xF8B0u : 0xF8D0u;
             emit32_t2(ctx, (uint16_t)(op | rn), (uint16_t)(rt << 12u));
             emit32_t2(ctx, 0xF3BFu, 0x8F5Bu); /* dmb ish */
@@ -1637,6 +1643,11 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_ATOMIC_ST: {
             uint32_t rt = gnum(ins->ops[0].u.preg), rn = gnum(ins->ops[1].u.preg);
+            if (pir_arm_has_lda_stl(ctx->target)) {
+                uint16_t sub = (ins->width == 1u) ? 0x0F8Fu : (ins->width == 2u) ? 0x0F9Fu : 0x0FAFu;
+                emit32_t2(ctx, (uint16_t)(0xE8C0u | rn), (uint16_t)((rt << 12u) | sub));
+                return true;
+            }
             uint16_t op = (ins->width == 1u) ? 0xF880u : (ins->width == 2u) ? 0xF8A0u : 0xF8C0u;
             emit32_t2(ctx, 0xF3BFu, 0x8F5Bu); /* dmb ish */
             emit32_t2(ctx, (uint16_t)(op | rn), (uint16_t)(rt << 12u));

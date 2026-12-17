@@ -112,7 +112,7 @@ static void wat_write_block_type(FILE *out, WasmBlockType bt) {
 
 static void wat_write_mem_op(FILE *out, const char *mnem, const WasmInst *wi, uint32_t nat_log2) {
     fputs(mnem, out);
-    if (wi->imm_u32 > 0u) fprintf(out, " offset=%" PRIu32, wi->imm_u32);
+    if (wi->mem_offset > 0u) fprintf(out, " offset=%" PRIu64, wi->mem_offset);
     if (wi->mem_align != nat_log2) fprintf(out, " align=%" PRIu32, (uint32_t)(1u << wi->mem_align));
 }
 
@@ -193,6 +193,10 @@ static void wat_write_inst(FILE *out, const WasmInst *wi, uint32_t *indent) {
         case WASM_OP_I64_STORE8:   wat_write_mem_op(out, "i64.store8",   wi, 0u); fputc('\n', out); break;
         case WASM_OP_I64_STORE16:  wat_write_mem_op(out, "i64.store16",  wi, 1u); fputc('\n', out); break;
         case WASM_OP_I64_STORE32:  wat_write_mem_op(out, "i64.store32",  wi, 2u); fputc('\n', out); break;
+        case WASM_OP_MEMORY_SIZE:  fputs("memory.size\n", out); break;
+        case WASM_OP_MEMORY_GROW:  fputs("memory.grow\n", out); break;
+        case WASM_OP_MEMORY_COPY:  fputs("memory.copy\n", out); break;
+        case WASM_OP_MEMORY_FILL:  fputs("memory.fill\n", out); break;
 
         case WASM_OP_I32_CONST: fprintf(out, "i32.const %" PRId32 "\n", wi->imm_i32); break;
         case WASM_OP_I64_CONST: fprintf(out, "i64.const %" PRId64 "\n", (int64_t)wi->imm_u64); break;
@@ -392,19 +396,26 @@ bool pir_wasm_write_wat(const WasmModule *wm, FILE *out) {
     }
 
     /* Linear memory */
-    fprintf(out, "  (memory (;0;) %" PRIu32 ")\n", wm->init_mem_pages);
+    if (wm->is_mem64) {
+        fprintf(out, "  (memory (;0;) i64 %" PRIu64 ")\n", wm->init_mem_pages);
+    } else {
+        fprintf(out, "  (memory (;0;) %" PRIu64 ")\n", wm->init_mem_pages);
+    }
 
-    /* Defined globals ($__stack_pointer and exported data addresses) */
+    /* Defined globals ($__stack_pointer, $__heap_ptr, and exported data addresses) */
     for (uint32_t i = 0u; i < wm->global_count; ++i) {
         const WasmGlobalDef *gd = &wm->globals[i];
         fprintf(out, "  (global (;%" PRIu32 " ", gd->global_idx);
         wat_write_comment_name(out, gd->name);
         if (gd->is_mutable) {
-            fprintf(out, ";) (mut %s) (i32.const %" PRId32 "))\n",
-                    valtype_str(gd->val_type), gd->init_i32);
+            fprintf(out, ";) (mut %s) ", valtype_str(gd->val_type));
         } else {
-            fprintf(out, ";) %s (i32.const %" PRId32 "))\n",
-                    valtype_str(gd->val_type), gd->init_i32);
+            fprintf(out, ";) %s ", valtype_str(gd->val_type));
+        }
+        if (gd->val_type == WASM_VAL_I64) {
+            fprintf(out, "(i64.const %" PRId64 "))\n", gd->init_val);
+        } else {
+            fprintf(out, "(i32.const %" PRId32 "))\n", (int32_t)gd->init_val);
         }
     }
 
@@ -465,7 +476,11 @@ bool pir_wasm_write_wat(const WasmModule *wm, FILE *out) {
     /* Active data segments */
     for (uint32_t i = 0u; i < wm->data_seg_count; ++i) {
         const WasmDataSeg *seg = &wm->data_segs[i];
-        fprintf(out, "  (data (;%" PRIu32 ";) (i32.const %" PRIu32 ") ", i, seg->mem_offset);
+        if (wm->is_mem64) {
+            fprintf(out, "  (data (;%" PRIu32 ";) (i64.const %" PRIu64 ") ", i, seg->mem_offset);
+        } else {
+            fprintf(out, "  (data (;%" PRIu32 ";) (i32.const %" PRIu64 ") ", i, seg->mem_offset);
+        }
         wat_write_bytes(out, seg->bytes, seg->len);
         fputs(")\n", out);
     }

@@ -820,10 +820,10 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                                  const PirInst *inst) {
     PirVal ap = eval_operand(it, fr, &inst->operands[0]);
     bool is_sysv_x64 = (it->target && it->target->arch == PIR_ARCH_X86_64 &&
-                        it->target->os != PIR_OS_WINDOWS);
+                        !pir_os_is_win_abi(it->target->os));
     bool is_aapcs64_lin = (it->target && it->target->arch == PIR_ARCH_ARM64 &&
                            it->target->os != PIR_OS_MACOS &&
-                           it->target->os != PIR_OS_WINDOWS);
+                           !pir_os_is_win_abi(it->target->os));
     bool is_darwin_arm64 = (it->target && it->target->arch == PIR_ARCH_ARM64 &&
                             it->target->os == PIR_OS_MACOS);
     bool is_sysv_ppc32   = (it->target && it->target->arch == PIR_ARCH_PPC32);

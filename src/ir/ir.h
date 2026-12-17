@@ -796,6 +796,7 @@ typedef enum {
     PIR_ARCH_X86_64,
     PIR_ARCH_ARM64,
     PIR_ARCH_RV32,
+    PIR_ARCH_RV32EC,
     PIR_ARCH_RV64,
     PIR_ARCH_PPC32,
     PIR_ARCH_PPC64,
@@ -816,8 +817,26 @@ typedef enum {
     PIR_ARCH_PIC18,
     PIR_ARCH_PIC16,
     PIR_ARCH_I8051,
-    PIR_ARCH_WASM32
+    PIR_ARCH_WASM32,
+    PIR_ARCH_WASM64
 } PirArch;
+
+static inline bool pir_arch_is_wasm(PirArch a) {
+    return a == PIR_ARCH_WASM32 || a == PIR_ARCH_WASM64;
+}
+
+typedef enum {
+    PIR_ARM_ISA_DEFAULT = 0,
+    PIR_ARM_ISA_V4T,
+    PIR_ARM_ISA_V5TE,
+    PIR_ARM_ISA_V6,
+    PIR_ARM_ISA_V7A,
+    PIR_ARM_ISA_V6M,
+    PIR_ARM_ISA_V7M,
+    PIR_ARM_ISA_V7EM,
+    PIR_ARM_ISA_V8M_BASE,
+    PIR_ARM_ISA_V8M_MAIN
+} PirArmIsa;
 
 typedef enum {
     PIR_OS_UNKNOWN = 0,
@@ -828,8 +847,14 @@ typedef enum {
     PIR_OS_OPENBSD,
     PIR_OS_NETBSD,
     PIR_OS_DRAGONFLY,
-    PIR_OS_BAREMETAL
+    PIR_OS_BAREMETAL,
+    PIR_OS_UEFI,
+    PIR_OS_WASI
 } PirOs;
+
+static inline bool pir_arch_is_rv32(PirArch a) {
+    return a == PIR_ARCH_RV32 || a == PIR_ARCH_RV32EC;
+}
 
 static inline bool pir_os_is_bsd(PirOs os) {
     return os == PIR_OS_FREEBSD || os == PIR_OS_OPENBSD ||
@@ -838,6 +863,14 @@ static inline bool pir_os_is_bsd(PirOs os) {
 
 static inline bool pir_os_is_elf_unix(PirOs os) {
     return os == PIR_OS_LINUX || pir_os_is_bsd(os);
+}
+
+static inline bool pir_os_is_win_abi(PirOs os) {
+    return os == PIR_OS_WINDOWS || os == PIR_OS_UEFI;
+}
+
+static inline bool pir_os_is_coff(PirOs os) {
+    return os == PIR_OS_WINDOWS || os == PIR_OS_UEFI;
 }
 
 typedef enum {
@@ -873,6 +906,7 @@ typedef struct {
 typedef struct {
     const char    *triple;
     PirArch        arch;
+    PirArmIsa      arm_isa;
     PirOs          os;
     uint8_t        ptr_bytes;     /* 2, 4, or 8 */
     bool           is_big_endian;

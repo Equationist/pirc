@@ -3357,7 +3357,7 @@ static void check_unique_symbol(Verifier *v, const char *name, uint32_t line,
 }
 
 static void check_elf_symbol_name(Verifier *v, const char *name, PirLinkage linkage, uint32_t line) {
-    if (!v->target || v->target->os == PIR_OS_MACOS || v->target->os == PIR_OS_WINDOWS || !name) {
+    if (!v->target || v->target->os == PIR_OS_MACOS || pir_os_is_coff(v->target->os) || !name) {
         return;
     }
     if (pir_sym_is_raw(name)) name++;

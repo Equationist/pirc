@@ -114,7 +114,7 @@ bool pir_abi_aapcs64_param(const PirModule *mod, const PirTargetSpec *target,
             } else {
                 /* Linux AAPCS64 §6.8.2: 16B naturally-aligned composite in GP regs starts at even reg.
                  * Windows ARM64: 16B aligned (incl. _Alignas(16)) fixed composite starts at even reg. */
-                uint32_t gp_al = (target->os == PIR_OS_WINDOWS) ? agg_ly.align : nat_al;
+                uint32_t gp_al = pir_os_is_win_abi(target->os) ? agg_ly.align : nat_al;
                 if (target->os != PIR_OS_MACOS && gp_al >= 16u &&
                     (st->gp_used & 1u) != 0u && st->gp_used < 8u) {
                     out->pad_gp_before++;

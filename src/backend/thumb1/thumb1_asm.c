@@ -15,6 +15,7 @@
 #include "backend/asm_common.h"
 #include "backend/backend.h"
 #include "backend/thumb1/thumb1_common.h"
+#include "target/target.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -156,6 +157,16 @@ static void emit_li32_lo(T1AsmCtx *ctx, MPReg lo, uint32_t val) {
         fprintf(out, "\tmvns %s, %s\n", d, d);
         note_bytes(ctx, 4u);
         set_z_flag(ctx, lo, true);
+    } else if (pir_arm_has_movw_movt(ctx->base.target)) {
+        uint16_t l16 = (uint16_t)(val & 0xFFFFu);
+        uint16_t h16 = (uint16_t)((val >> 16u) & 0xFFFFu);
+        fprintf(out, "\tmovw %s, #%u\n", d, (unsigned)l16);
+        note_bytes(ctx, 4u);
+        if (h16 != 0u) {
+            fprintf(out, "\tmovt %s, #%u\n", d, (unsigned)h16);
+            note_bytes(ctx, 4u);
+        }
+        if (ctx->last_z_reg == lo) inv_flags(ctx);
     } else {
         fprintf(out, "\tldr %s, =0x%08" PRIx32 "\n", d, val);
         note_lit(ctx);
@@ -167,6 +178,19 @@ static void emit_li32_lo(T1AsmCtx *ctx, MPReg lo, uint32_t val) {
 static void emit_li32(T1AsmCtx *ctx, MPReg dst, uint32_t val) {
     if (is_lo(dst)) {
         emit_li32_lo(ctx, dst, val);
+        return;
+    }
+    if (pir_arm_has_movw_movt(ctx->base.target)) {
+        FILE *out = ctx->base.out;
+        const char *d = gp_name(dst);
+        uint16_t l16 = (uint16_t)(val & 0xFFFFu);
+        uint16_t h16 = (uint16_t)((val >> 16u) & 0xFFFFu);
+        fprintf(out, "\tmovw %s, #%u\n", d, (unsigned)l16);
+        note_bytes(ctx, 4u);
+        if (h16 != 0u) {
+            fprintf(out, "\tmovt %s, #%u\n", d, (unsigned)h16);
+            note_bytes(ctx, 4u);
+        }
         return;
     }
     bool need_push = false;
@@ -694,6 +718,9 @@ static void emit_branch_blk(T1AsmCtx *ctx, const MFunc *mf, uint32_t blk_id) {
     if (est_branch_dist(ctx, tb) <= 1700u) {
         fprintf(out, "\tb %sF%u_B%u\n", lp, mf->fn_index, tb);
         note_bytes(ctx, 2u);
+    } else if (pir_arm_has_movw_movt(ctx->base.target)) {
+        fprintf(out, "\tb.w %sF%u_B%u\n", lp, mf->fn_index, tb);
+        note_bytes(ctx, 4u);
     } else {
         bool np = false;
         MPReg t = pick_scratch_lo(ctx, 0u, &np);
@@ -887,6 +914,25 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg dst = ins->ops[0].u.preg;
             const char *sname = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
+            if (pir_arm_has_movw_movt(target)) {
+                const char *d = gp_name(dst);
+                int64_t inline_off = (off >= -32768 && off <= 32767) ? off : 0;
+                int64_t rem_off    = (off >= -32768 && off <= 32767) ? 0 : off;
+                fprintf(out, "\tmovw %s, :lower16:", d);
+                pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
+                if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+                else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
+                fputc('\n', out);
+                fprintf(out, "\tmovt %s, :upper16:", d);
+                pir_asm_emit_sym(out, target, sname, NULL, pir_asm_arm32_needs_sym_quote);
+                if (inline_off > 0) fprintf(out, "+%" PRId64, inline_off);
+                else if (inline_off < 0) fprintf(out, "%" PRId64, inline_off);
+                fputc('\n', out);
+                note_bytes(ctx, 8u);
+                if (rem_off != 0) emit_add_imm32(ctx, dst, dst, rem_off);
+                if (ctx->last_z_reg == dst) inv_flags(ctx);
+                return;
+            }
             bool np = false;
             MPReg lo = is_lo(dst) ? dst : pick_scratch_lo(ctx, reg_bit(dst), &np);
             if (!is_lo(dst) && np) emit_push_mask(ctx, reg_bit(lo));
@@ -1122,6 +1168,16 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit_binop_rr(ctx, "muls", false, true,
                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return;
+
+        case MI_T2_DIV: {
+            MPReg d = ins->ops[0].u.preg, a = ins->ops[1].u.preg, b = ins->ops[2].u.preg;
+            fprintf(out, "\t%s %s, %s, %s\n",
+                    ins->is_signed ? "sdiv" : "udiv",
+                    gp_name(d), gp_name(a), gp_name(b));
+            note_bytes(ctx, 4u);
+            if (ctx->last_z_reg == d) inv_flags(ctx);
+            return;
+        }
 
         case MI_T2_AND:
             emit_binop_rr(ctx, "ands", false, true,
@@ -1487,12 +1543,25 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_T2_ATOMIC_LD:
+            if (pir_arm_has_lda_stl(target)) {
+                const char *mn = (ins->width == 1u) ? "ldab" : (ins->width == 2u) ? "ldah" : "lda";
+                fprintf(out, "\t%s %s, [%s]\n", mn, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+                note_bytes(ctx, 4u);
+                if (ctx->last_z_reg == ins->ops[0].u.preg) inv_flags(ctx);
+                return;
+            }
             emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, ins->width, false);
             fprintf(out, "\tdmb sy\n");
             note_bytes(ctx, 4u);
             return;
 
         case MI_T2_ATOMIC_ST:
+            if (pir_arm_has_lda_stl(target)) {
+                const char *mn = (ins->width == 1u) ? "stlb" : (ins->width == 2u) ? "stlh" : "stl";
+                fprintf(out, "\t%s %s, [%s]\n", mn, gp_name(ins->ops[0].u.preg), gp_name(ins->ops[1].u.preg));
+                note_bytes(ctx, 4u);
+                return;
+            }
             fprintf(out, "\tdmb sy\n");
             note_bytes(ctx, 4u);
             emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, ins->width);
@@ -1589,6 +1658,16 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z: {
+            MPReg r = ins->ops[0].u.preg;
+            uint32_t tb = redir_blk(ctx, ins->ops[1].u.block_id);
+            if (pir_arm_has_movw_movt(target) && is_lo(r) &&
+                tb > ctx->cur_blk && est_branch_dist(ctx, tb) <= 100u) {
+                fprintf(out, "\t%s %s, %sF%u_B%u\n",
+                        (ins->op == MI_T2_BR_NZ) ? "cbnz" : "cbz",
+                        gp_name(r), lp, mf->fn_index, tb);
+                note_bytes(ctx, 2u);
+                return;
+            }
             MCond cc = MCOND_EQ;
             emit_cond_cmp(ctx, ins, &cc);
             emit_cond_branch_blk(ctx, mf, cc, ins->ops[1].u.block_id);
@@ -2525,5 +2604,9 @@ void pir_thumb1_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetS
     T1AsmCtx *ctx = (T1AsmCtx *)calloc(1u, sizeof(T1AsmCtx));
     if (!ctx) abort();
     pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_arm32_needs_sym_quote, t1_emit_function);
-    ctx->base.header_prefix = "@ Generated by pirc (ARM Cortex-M0 / ARMv6-M Thumb-1 soft-float)\n\t.syntax unified\n\t.arch armv6-m\n\t.thumb\n";
+    if (pir_arm_effective_isa(target) == PIR_ARM_ISA_V8M_BASE) {
+        ctx->base.header_prefix = "@ Generated by pirc (ARMv8-M Baseline Thumb soft-float)\n\t.syntax unified\n\t.arch armv8-m.base\n\t.thumb\n";
+    } else {
+        ctx->base.header_prefix = "@ Generated by pirc (ARM Cortex-M0 / ARMv6-M Thumb-1 soft-float)\n\t.syntax unified\n\t.arch armv6-m\n\t.thumb\n";
+    }
 }

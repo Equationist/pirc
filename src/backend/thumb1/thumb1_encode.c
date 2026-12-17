@@ -16,13 +16,16 @@
 #include "backend/backend.h"
 #include "backend/thumb1/thumb1_common.h"
 #include "obj/obj.h"
+#include "target/target.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* ARM ELF32 SHT_REL relocation types (R_ARM_ABS32 = 2 is emitted via PIR_REL_ABS32) */
-#define R_ARM_THM_CALL 10u
+#define R_ARM_THM_CALL        10u
+#define R_ARM_THM_MOVW_ABS_NC 47u
+#define R_ARM_THM_MOVT_ABS    48u
 
 typedef enum {
     T1_ALU_ADD = 0,
@@ -62,6 +65,8 @@ typedef struct {
 typedef enum {
     T1_FIX_B8 = 0,   /* 16-bit conditional branch b<cc> (delta in [-256, +254]) */
     T1_FIX_B11,      /* 16-bit unconditional branch b (delta in [-2048, +2046]) */
+    T1_FIX_B24,      /* 32-bit ARMv8-M Baseline unconditional branch b.w */
+    T1_FIX_CBZ,      /* 16-bit ARMv8-M Baseline forward cbz/cbnz (delta in [0, +126]) */
     T1_FIX_WORD_BLK, /* 32-bit word -> fn_base_sym + (blk_off[target_b] - fn_start) + 1 */
     T1_FIX_WORD_OFF, /* 32-bit word -> fn_base_sym + addend */
 } T1FixKind;
@@ -367,6 +372,51 @@ static void emit_bl_sym(T1EncCtx *ctx, uint32_t sym_idx) {
     pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, R_ARM_THM_CALL, 0);
 }
 
+/* ARMv8-M Baseline 32-bit T32 helpers (movw, movt, sdiv, udiv, b.w, cbz/cbnz, lda/stl) */
+static void emit_t32_movw(T1EncCtx *ctx, uint32_t rd, uint16_t imm16) {
+    uint16_t hw1 = (uint16_t)(0xF240u | (((imm16 >> 11u) & 1u) << 10u) | ((imm16 >> 12u) & 0xFu));
+    uint16_t hw2 = (uint16_t)((((imm16 >> 8u) & 7u) << 12u) | ((rd & 15u) << 8u) | (imm16 & 0xFFu));
+    emit32_t1(ctx, hw1, hw2);
+}
+
+static void emit_t32_movt(T1EncCtx *ctx, uint32_t rd, uint16_t imm16) {
+    uint16_t hw1 = (uint16_t)(0xF2C0u | (((imm16 >> 11u) & 1u) << 10u) | ((imm16 >> 12u) & 0xFu));
+    uint16_t hw2 = (uint16_t)((((imm16 >> 8u) & 7u) << 12u) | ((rd & 15u) << 8u) | (imm16 & 0xFFu));
+    emit32_t1(ctx, hw1, hw2);
+}
+
+static void make_t32_b_w(int32_t delta, uint16_t *hw1_out, uint16_t *hw2_out) {
+    uint32_t u = (uint32_t)delta;
+    uint32_t s  = (u >> 24u) & 1u;
+    uint32_t i1 = (u >> 23u) & 1u;
+    uint32_t i2 = (u >> 22u) & 1u;
+    uint32_t j1 = (~(i1 ^ s)) & 1u;
+    uint32_t j2 = (~(i2 ^ s)) & 1u;
+    *hw1_out = (uint16_t)(0xF000u | (s << 10u) | ((u >> 12u) & 0x3FFu));
+    *hw2_out = (uint16_t)(0x9000u | (j1 << 13u) | (j2 << 11u) | ((u >> 1u) & 0x7FFu));
+}
+
+static bool patch_b24(T1EncCtx *ctx, uint64_t br_pos, uint64_t tgt_pos) {
+    int64_t delta = (int64_t)tgt_pos - (int64_t)(br_pos + 4u);
+    if ((delta & 1) != 0 || delta < -16777216 || delta > 16777214) return false;
+    uint16_t hw1 = 0u, hw2 = 0u;
+    make_t32_b_w((int32_t)delta, &hw1, &hw2);
+    pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, br_pos,      hw1);
+    pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, br_pos + 2u, hw2);
+    return true;
+}
+
+static bool patch_cbz(T1EncCtx *ctx, uint64_t br_pos, uint64_t tgt_pos) {
+    int64_t delta = (int64_t)tgt_pos - (int64_t)(br_pos + 4u);
+    if ((delta & 1) != 0 || delta < 0 || delta > 126) return false;
+    const uint8_t *p = ctx->obj->secs[ctx->cur_sec].data + br_pos;
+    uint16_t orig = (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u));
+    uint32_t u = (uint32_t)delta;
+    uint16_t patched = (uint16_t)((orig & 0xFD07u) | (((u >> 6u) & 1u) << 9u) | (((u >> 1u) & 0x1Fu) << 3u));
+    pir_obj_patch_u16_le(ctx->obj, ctx->cur_sec, br_pos, patched);
+    return true;
+}
+
 /* =========================================================================
  * Fixup & Branch Patching Helpers
  * ========================================================================= */
@@ -615,6 +665,12 @@ static void emit_li32_lo(T1EncCtx *ctx, MPReg lo, uint32_t val) {
         emit16(ctx, t1_movs_imm(d, ~val));
         emit16(ctx, t1_mvns(d, d));
         set_z_flag(ctx, lo, true);
+    } else if (pir_arm_has_movw_movt(ctx->target)) {
+        uint16_t l16 = (uint16_t)(val & 0xFFFFu);
+        uint16_t h16 = (uint16_t)((val >> 16u) & 0xFFFFu);
+        emit_t32_movw(ctx, d, l16);
+        if (h16 != 0u) emit_t32_movt(ctx, d, h16);
+        if (ctx->last_z_reg == lo) inv_flags(ctx);
     } else {
         emit_ldr_lit_const(ctx, lo, val);
         if (ctx->last_z_reg == lo) inv_flags(ctx);
@@ -624,6 +680,14 @@ static void emit_li32_lo(T1EncCtx *ctx, MPReg lo, uint32_t val) {
 static void emit_li32(T1EncCtx *ctx, MPReg dst, uint32_t val) {
     if (is_lo(dst)) {
         emit_li32_lo(ctx, dst, val);
+        return;
+    }
+    if (pir_arm_has_movw_movt(ctx->target)) {
+        uint32_t d = rnum(dst);
+        uint16_t l16 = (uint16_t)(val & 0xFFFFu);
+        uint16_t h16 = (uint16_t)((val >> 16u) & 0xFFFFu);
+        emit_t32_movw(ctx, d, l16);
+        if (h16 != 0u) emit_t32_movt(ctx, d, h16);
         return;
     }
     bool need_push = false;
@@ -1065,6 +1129,10 @@ static void emit_branch_blk(T1EncCtx *ctx, uint32_t blk_id) {
         uint64_t pos = cur_pos(ctx);
         emit16(ctx, t1_b(0));
         add_fixup(ctx, T1_FIX_B11, ctx->cur_sec, pos, tb, 0);
+    } else if (pir_arm_has_movw_movt(ctx->target)) {
+        uint64_t pos = cur_pos(ctx);
+        emit32_t1(ctx, 0xF000u, 0x9000u);
+        add_fixup(ctx, T1_FIX_B24, ctx->cur_sec, pos, tb, 0);
     } else {
         bool np = false;
         MPReg t = pick_scratch_lo(ctx, 0u, &np);
@@ -1243,6 +1311,25 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             MPReg dst = ins->ops[0].u.preg;
             uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, ins->ops[1].u.sym.name, false);
             int64_t off  = ins->ops[1].u.sym.offset;
+            if (pir_arm_has_movw_movt(ctx->target)) {
+                uint32_t d = rnum(dst);
+                uint16_t imm_add = 0u;
+                int64_t  rem_off = 0;
+                if (off >= -32768 && off <= 32767) {
+                    imm_add = (uint16_t)(int16_t)off;
+                } else {
+                    rem_off = off;
+                }
+                uint64_t p_lo = cur_pos(ctx);
+                emit_t32_movw(ctx, d, imm_add);
+                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p_lo, sym, R_ARM_THM_MOVW_ABS_NC, 0);
+                uint64_t p_hi = cur_pos(ctx);
+                emit_t32_movt(ctx, d, imm_add);
+                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p_hi, sym, R_ARM_THM_MOVT_ABS, 0);
+                if (rem_off != 0) emit_add_imm32(ctx, dst, dst, rem_off);
+                if (ctx->last_z_reg == dst) inv_flags(ctx);
+                return true;
+            }
             bool np = false;
             MPReg lo = is_lo(dst) ? dst : pick_scratch_lo(ctx, reg_bit(dst), &np);
             if (!is_lo(dst) && np) emit_push_mask(ctx, reg_bit(lo));
@@ -1468,6 +1555,16 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             emit_binop_rr(ctx, T1_ALU_MUL, false, true,
                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
+
+        case MI_T2_DIV: {
+            uint32_t rd = rnum(ins->ops[0].u.preg);
+            uint32_t rn = rnum(ins->ops[1].u.preg);
+            uint32_t rm = rnum(ins->ops[2].u.preg);
+            uint16_t op = ins->is_signed ? 0xFB90u : 0xFBB0u;
+            emit32_t1(ctx, (uint16_t)(op | rn), (uint16_t)(0xF0F0u | (rd << 8u) | rm));
+            if (ctx->last_z_reg == ins->ops[0].u.preg) inv_flags(ctx);
+            return true;
+        }
 
         case MI_T2_AND:
             emit_binop_rr(ctx, T1_ALU_AND, false, true,
@@ -1806,11 +1903,24 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_T2_ATOMIC_LD:
+            if (pir_arm_has_lda_stl(ctx->target)) {
+                uint32_t rt = rnum(ins->ops[0].u.preg), rn = rnum(ins->ops[1].u.preg);
+                uint16_t sub = (ins->width == 1u) ? 0x0F8Fu : (ins->width == 2u) ? 0x0F9Fu : 0x0FAFu;
+                emit32_t1(ctx, (uint16_t)(0xE8D0u | rn), (uint16_t)((rt << 12u) | sub));
+                if (ctx->last_z_reg == ins->ops[0].u.preg) inv_flags(ctx);
+                return true;
+            }
             emit_load(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, ins->width, false);
             emit_dmb_sy(ctx);
             return true;
 
         case MI_T2_ATOMIC_ST:
+            if (pir_arm_has_lda_stl(ctx->target)) {
+                uint32_t rt = rnum(ins->ops[0].u.preg), rn = rnum(ins->ops[1].u.preg);
+                uint16_t sub = (ins->width == 1u) ? 0x0F8Fu : (ins->width == 2u) ? 0x0F9Fu : 0x0FAFu;
+                emit32_t1(ctx, (uint16_t)(0xE8C0u | rn), (uint16_t)((rt << 12u) | sub));
+                return true;
+            }
             emit_dmb_sy(ctx);
             emit_store(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, 0, ins->width);
             emit_dmb_sy(ctx);
@@ -1903,6 +2013,16 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_T2_BR_NZ:
         case MI_T2_BR_Z: {
+            MPReg r = ins->ops[0].u.preg;
+            uint32_t tb = redir_blk(ctx, ins->ops[1].u.block_id);
+            if (pir_arm_has_movw_movt(ctx->target) && ctx->relax_level == 0u && is_lo(r) &&
+                tb > ctx->cur_blk && est_branch_dist(ctx, tb) <= 100u) {
+                uint64_t pos = cur_pos(ctx);
+                uint16_t base = (ins->op == MI_T2_BR_NZ) ? 0xB900u : 0xB100u;
+                emit16(ctx, (uint16_t)(base | (rnum(r) & 7u)));
+                add_fixup(ctx, T1_FIX_CBZ, ctx->cur_sec, pos, tb, 0);
+                return true;
+            }
             MCond cc = MCOND_EQ;
             emit_cond_cmp(ctx, ins, &cc);
             emit_cond_branch_blk(ctx, cc, ins->ops[1].u.block_id);
@@ -2822,8 +2942,17 @@ static bool t1_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
                 if (!patch_b8(ctx, fx->pos, actual_blk_off[fx->target_b])) {
                     b8_fail = true;
                 }
+            } else if (fx->kind == T1_FIX_CBZ) {
+                if (!patch_cbz(ctx, fx->pos, actual_blk_off[fx->target_b])) {
+                    b8_fail = true;
+                }
             } else if (fx->kind == T1_FIX_B11) {
                 if (!patch_b11(ctx, fx->pos, actual_blk_off[fx->target_b])) {
+                    b11_fail = true;
+                }
+            } else if (fx->kind == T1_FIX_B24) {
+                if (!patch_b24(ctx, fx->pos, actual_blk_off[fx->target_b])) {
+                    ok = false;
                     b11_fail = true;
                 }
             }

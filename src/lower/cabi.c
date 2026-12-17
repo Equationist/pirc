@@ -435,6 +435,11 @@ static void pack_byval_arg(PirModule *mod, const PirTargetSpec *target,
     reg_bundle_info(mod, target, info, &reg_bytes, &max_al);
 
     bool has_gap = agg_has_padding(mod, target, agg_ty, false);
+    bool ppc64_be_rjust = (target->arch == PIR_ARCH_PPC64 && target->is_big_endian &&
+                           info->reg_count == 1u &&
+                           info->regs[0].kind == PIR_TYPE_SCALAR &&
+                           info->regs[0].u.scalar == PIR_SCALAR_I64 &&
+                           ly.size > 0u && ly.size < 8u);
     PirValueId load_base_v = PIR_INVALID_ID;
     uint32_t load_base_al = ly.align > 0u ? ly.align : 1u;
     if (ly.size < reg_bytes || ly.align < max_al || has_gap) {
@@ -448,12 +453,17 @@ static void pack_byval_arg(PirModule *mod, const PirTargetSpec *target,
                                  stg_sz, idx_ty, ln, lc);
         }
         uint64_t copy_sz = (ly.size < stg_sz) ? ly.size : stg_sz;
+        uint64_t dst_off = ppc64_be_rjust ? (8u - ly.size) : 0u;
         if (copy_sz > 0u) {
-            pir_lower_emit_memop(mod, fn, out, PIR_OP_MEMCPY, ly.align > 0u ? ly.align : 1u,
-                                 pir_op_val(stg_v, tptr), src_ptr, copy_sz, idx_ty, ln, lc);
+            PirValueId dst_p = (dst_off > 0u)
+                               ? pir_emit_ptr_add_const(mod, fn, blk, out, stg_v, dst_off, target, ln, lc)
+                               : stg_v;
+            uint32_t cp_al = clamp_field_align(stg_al, dst_off, ly.align > 0u ? ly.align : 1u);
+            pir_lower_emit_memop(mod, fn, out, PIR_OP_MEMCPY, cp_al,
+                                 pir_op_val(dst_p, tptr), src_ptr, copy_sz, idx_ty, ln, lc);
         }
         if (has_gap) {
-            emit_zero_implicit_gaps(mod, target, fn, blk, out, stg_v, agg_ty, 0u, idx_ty, ln, lc);
+            emit_zero_implicit_gaps(mod, target, fn, blk, out, stg_v, agg_ty, dst_off, idx_ty, ln, lc);
         }
         load_base_v  = stg_v;
         load_base_al = stg_al;
@@ -658,7 +668,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                     }
                 }
                 vinfo.stack_align = (vly.align > 8u) ? ((vly.align > 16u) ? 16u : vly.align) : 0u;
-            } else if (target->arch == PIR_ARCH_X86_64 && target->os != PIR_OS_WINDOWS &&
+            } else if (target->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(target->os) &&
                        vinfo.kind == PIR_ABI_DIRECT) {
                 PirTypeLayout vly = pir_type_layout(mod, target, vpd.abi_type);
                 if (vly.size > 16u) {
@@ -681,25 +691,28 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                         }
                     }
                 }
-            } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_THUMB2 ||
+            } else if ((target->arch == PIR_ARCH_RV32 || target->arch == PIR_ARCH_RV32EC ||
+                        target->arch == PIR_ARCH_THUMB2 ||
                         target->arch == PIR_ARCH_THUMB1 || target->arch == PIR_ARCH_ARM32) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
-                /* RV32 / AAPCS32 variadic byval: always passed in GP registers/stack (never FP regs). */
+                /* RV32 / RV32EC / AAPCS32 variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
-                bool is_arm32 = (target->arch != PIR_ARCH_RV32);
+                bool is_arm32 = !pir_arch_is_rv32(target->arch);
+                uint32_t max_gp = is_arm32 ? 4u : (target->arch == PIR_ARCH_RV32EC ? 6u : 8u);
+                uint32_t al_th  = (target->arch == PIR_ARCH_RV32EC) ? 0u : 8u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
-                                          4u, is_arm32 ? 16u : 8u, is_arm32 ? 4u : 8u,
-                                          8u, is_arm32);
+                                          4u, is_arm32 ? 16u : 8u, max_gp,
+                                          al_th, is_arm32);
             } else if ((target->arch == PIR_ARCH_RV64 || target->arch == PIR_ARCH_LOONGARCH64 ||
                         target->arch == PIR_ARCH_SPARC64 ||
                         target->arch == PIR_ARCH_MIPS64 || target->arch == PIR_ARCH_PPC64 ||
-                        (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS)) &&
+                        (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os))) &&
                        vinfo.kind == PIR_ABI_DIRECT && vinfo.reg_count > 0u) {
                 /* 64-bit LP64 / Win64 ARM64 variadic byval: always passed in GP registers/stack (never FP regs). */
                 va_st = saved_va_st;
                 uint32_t al_th = (target->arch == PIR_ARCH_PPC64 ||
                                   target->arch == PIR_ARCH_MIPS64 ||
-                                  (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS))
+                                  (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os)))
                                  ? 0u : 16u;
                 uint32_t max_gp = (target->arch == PIR_ARCH_SPARC64) ? 6u : 8u;
                 classify_va_byval_gp_only(mod, target, vpd.abi_type, &va_st, &vinfo,
@@ -710,7 +723,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                  * matching pir_abi_plan_va_arg, interp.c, and backend ISel. */
                 vinfo.stack_byval_align = 8u;
                 vinfo.pad_gp_before     = 0u;
-            } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS && target->os != PIR_OS_WINDOWS) {
+            } else if (target->arch == PIR_ARCH_ARM64 && target->os != PIR_OS_MACOS && !pir_os_is_win_abi(target->os)) {
                 emit_va_reg_pads(&new_ops, &vinfo, ti64);
             }
             arg.call_abi          = PIR_PARAM_NORMAL;
@@ -782,7 +795,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                 vpd.type     = arg.type;
                 PirAbiArgInfo vinfo;
                 bool sysv_va_v256 = (target->arch == PIR_ARCH_X86_64 &&
-                                     target->os != PIR_OS_WINDOWS &&
+                                     !pir_os_is_win_abi(target->os) &&
                                      arg.type.kind == PIR_TYPE_VECTOR &&
                                      pir_vec_bits(arg.type.u.vec) > 128u);
                 bool classified = false;
@@ -806,7 +819,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                         }
                     }
                 }
-                if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS &&
+                if (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os) &&
                     arg.type.kind == PIR_TYPE_VECTOR && pir_vec_bits(arg.type.u.vec) == 128u) {
                     /* Win64 ARM64 passes variadic 128-bit vectors across two consecutive 64-bit GP/stack slots. */
                     PirValueId slot_v = pir_fn_emit_entry_alloca(mod, fn, "w64va_v", 16u, 16u,
@@ -836,7 +849,7 @@ static bool rewrite_call_site(PirModule *mod, const PirTargetSpec *target,
                              pir_vec_bits(arg.type.u.vec) >= 128u)) {
                             arg.call_stack_align = 16u;
                         }
-                    } else if (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_WINDOWS) {
+                    } else if (target->arch == PIR_ARCH_ARM64 && pir_os_is_win_abi(target->os)) {
                         /* Win64 ARM64: flat 8B-aligned GP/stack homing for variadic args (no GP pads). */
                     } else {
                         emit_va_reg_pads(&new_ops, &vinfo, gp_pad);
@@ -1170,12 +1183,27 @@ static void rewrite_defined_callee(PirModule *mod, const PirTargetSpec *target,
             al_i.imm_u64 = sz; al_i.align = al; al_i.results[0] = loc_v;
             pir_fn_append_inst(fn, &prologue, al_i);
 
+            bool ppc64_be_rjust = (target->arch == PIR_ARCH_PPC64 && target->is_big_endian &&
+                                   info->reg_count == 1u &&
+                                   info->regs[0].kind == PIR_TYPE_SCALAR &&
+                                   info->regs[0].u.scalar == PIR_SCALAR_I64 &&
+                                   ly.size > 0u && ly.size < 8u);
             for (uint32_t k = 0u; k < info->reg_count; ++k) {
                 PirTypeLayout rl = pir_type_layout(mod, target, info->regs[k]);
                 uint64_t off = abi_reg_offset(mod, target, info, k);
                 PirValueId sp = pir_emit_ptr_add_const(mod, fn, 0u, &prologue, loc_v, off, target, ln, 0u);
+                PirValueId pv = fn->params[new_p_idx + k].val_id;
+                if (ppc64_be_rjust && k == 0u) {
+                    /* ELFv2 BE 1..7B struct arrives right-justified in i64; shift left so
+                     * bytes sit at [loc_v + 0 .. loc_v + ly.size - 1] in big-endian memory. */
+                    uint64_t sh_bits = (8u - ly.size) * 8u;
+                    pv = pir_lower_emit_bin(mod, fn, 0u, &prologue, PIR_OP_SHL, info->regs[k], 0u,
+                                            pir_op_val(pv, info->regs[k]),
+                                            pir_op_imm_i(sh_bits, false, info->regs[k]),
+                                            ln, 0u, PIR_INVALID_ID);
+                }
                 pir_lower_emit_store(mod, fn, &prologue, info->regs[k],
-                                     pir_op_val(fn->params[new_p_idx + k].val_id, info->regs[k]),
+                                     pir_op_val(pv, info->regs[k]),
                                      sp, clamp_field_align(al, off, rl.align), 0u, ln, 0u);
             }
             new_p_idx += info->reg_count;

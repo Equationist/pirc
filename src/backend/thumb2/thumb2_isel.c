@@ -191,7 +191,7 @@ static MVReg mat_op(T2ISelCtx *c, const PirOperand *op, uint32_t loc) {
 static bool t2_has_dsp(const PirTargetSpec *target) {
     return target && target->arch == PIR_ARCH_THUMB2 &&
            target->caps.has_hw_fp &&
-           target->triple && strstr(target->triple, "v7em") != NULL;
+           pir_arm_effective_isa(target) == PIR_ARM_ISA_V7EM;
 }
 
 static bool t2_isel_is_mod_imm(uint32_t v) {
@@ -419,7 +419,7 @@ static bool t2_eval_const_u32(const T2ISelCtx *c, const PirOperand *op, uint32_t
 static bool t2_match_ubfx(const T2ISelCtx *c, const PirInst *inst,
                           PirOperand *src_out, uint32_t *lsb_out, uint32_t *w_out,
                           PirInstId *shr_iid_out, PirInstId *trunc_iid_out) {
-    if ((c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32) || !c->val_def_inst) return false;
+    if (!pir_arm_has_ubfx(c->target) || !c->val_def_inst) return false;
     *shr_iid_out   = PIR_INVALID_ID;
     *trunc_iid_out = PIR_INVALID_ID;
     if (inst->op == PIR_OP_AND && t2_val_width(inst->ty) == 4u && inst->operand_count == 2u) {
@@ -545,7 +545,7 @@ static bool t2_match_usat(const T2ISelCtx *c, const PirInst *inst,
                           PirOperand *src_out, uint32_t *sat_out,
                           PirInstId *c1_out, PirInstId *s2_out,
                           PirInstId *c2_out, PirInstId *tr_out) {
-    if ((c->target->arch != PIR_ARCH_THUMB2 && c->target->arch != PIR_ARCH_ARM32) || !c->val_def_inst) return false;
+    if (!pir_arm_has_usat(c->target) || !c->val_def_inst) return false;
     PirValueId x1 = PIR_INVALID_ID, x2 = PIR_INVALID_ID;
     PirInstId c1_id = PIR_INVALID_ID, c2_id = PIR_INVALID_ID;
     PirOperand pass1, base_op;
@@ -1786,7 +1786,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 if (liid != PIR_INVALID_ID && c->val_uses[lv] == 1u) {
                     const PirInst *ld = &fn->insts.data[liid];
                     uint8_t lw = t2_val_width(ld->ty);
-                    bool t1_unaligned = (c->target->arch == PIR_ARCH_THUMB1 &&
+                    bool t1_unaligned = (!pir_arm_has_unaligned(c->target) &&
                                          ld->align > 0u && ld->align < lw && lw > 1u);
                     bool t1_keep_ldrh = (c->target->arch == PIR_ARCH_THUMB1 && lw == 2u &&
                                          t2_only_uses_low_bits(c, b, inst->results[0], 2u, 4u));
@@ -1939,7 +1939,7 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 uint8_t w  = t2_val_width(inst->ty);
                 bool is_s  = (!is_fp && inst->op == PIR_OP_LOAD && c->load_signed_ext[iid] != 0u);
                 bool fp_unaligned = (is_fp && inst->align > 0u && inst->align < 4u);
-                bool t1_unaligned = (!is_fp && c->target->arch == PIR_ARCH_THUMB1 &&
+                bool t1_unaligned = (!is_fp && !pir_arm_has_unaligned(c->target) &&
                                      inst->align > 0u && inst->align < w && w > 1u);
                 if (!fp_unaligned && !t1_unaligned) {
                     const PirOperand *pop = (inst->op == PIR_OP_LOAD) ? &inst->operands[0] : &inst->operands[1];
@@ -2089,9 +2089,9 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                 }
             }
 
-            /* MLA / MLS fusion (Thumb-2 & ARM32 only; ARMv6-M lacks mla/mls). */
+            /* MLA / MLS fusion (MLA on Thumb-2 & ARM32; MLS requires ARMv6T2/v7+). */
             if (c->target->arch != PIR_ARCH_THUMB1 &&
-                (inst->op == PIR_OP_ADD || inst->op == PIR_OP_SUB) &&
+                (inst->op == PIR_OP_ADD || (inst->op == PIR_OP_SUB && pir_arm_has_mls(c->target))) &&
                 !(inst->flags & (PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) &&
                 !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
                 uint32_t start_k = (inst->op == PIR_OP_ADD) ? 0u : 1u;
@@ -3193,8 +3193,16 @@ static bool t2_try_isel_const_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_
     if (is_rem) {
         MVReg dr = new_gp(c);
         emit_li(c, dr, d, loc);
-        emit(c, minst_make_4(MI_T2_MLS, 4u, loc,
-            mop_vreg_def(dst), mop_vreg_use(q), mop_vreg_use(dr), mop_vreg_use(a)));
+        if (pir_arm_has_mls(c->target)) {
+            emit(c, minst_make_4(MI_T2_MLS, 4u, loc,
+                mop_vreg_def(dst), mop_vreg_use(q), mop_vreg_use(dr), mop_vreg_use(a)));
+        } else {
+            MVReg prod = new_gp(c);
+            emit(c, minst_make_3(MI_T2_MUL, 4u, loc,
+                mop_vreg_def(prod), mop_vreg_use(q), mop_vreg_use(dr)));
+            emit(c, minst_make_3(MI_T2_SUB, 4u, loc,
+                mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(prod)));
+        }
     }
     return true;
 }
@@ -3206,9 +3214,9 @@ static void isel_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
     bool is_rem = (inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U);
     MVReg dst = c->val_vreg[inst->results[0]];
 
-    /* Thumb-1 only: reuse quotient/remainder from the immediately preceding __aeabi_{i,u}divmod
+    /* Soft-div targets: reuse quotient/remainder from the immediately preceding __aeabi_{i,u}divmod
      * in the same block when operands, signedness, width, and flags match! */
-    if (c->target->arch == PIR_ARCH_THUMB1 && !c->target->caps.has_hw_div &&
+    if (!c->target->caps.has_hw_div &&
         c->t1_dm_valid && c->t1_dm_mblk == c->cur_mblk &&
         c->t1_dm_is_s == is_s && c->t1_dm_w == w && c->t1_dm_flags == inst->flags &&
         inst->operands[0].kind == PIR_OPER_VAL && inst->operands[1].kind == PIR_OPER_VAL &&
@@ -3276,9 +3284,9 @@ static void isel_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         raw = (is_s && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
         emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(raw), mop_preg_use(is_rem ? T2_R1 : T2_R0)));
 
-        /* Thumb-1 only: if a companion rem/div with identical operands follows in this block,
+        /* Soft-div targets: if a companion rem/div with identical operands follows in this block,
          * capture both r0 (quotient) and r1 (remainder) from this single __aeabi_{i,u}divmod call! */
-        if (c->target->arch == PIR_ARCH_THUMB1 && !(is_s && (inst->flags & PIR_FLAG_WRAP)) &&
+        if (!(is_s && (inst->flags & PIR_FLAG_WRAP)) &&
             inst->operands[0].kind == PIR_OPER_VAL && inst->operands[1].kind == PIR_OPER_VAL) {
             PirOpcode want_op = is_s ? (is_rem ? PIR_OP_DIV_S : PIR_OP_REM_S)
                                      : (is_rem ? PIR_OP_DIV_U : PIR_OP_REM_U);
@@ -3325,7 +3333,7 @@ static void isel_div_rem(T2ISelCtx *c, const PirInst *inst, uint32_t loc) {
         raw = q;
         if (is_rem) {
             raw = (is_s && (inst->flags & PIR_FLAG_WRAP)) ? new_gp(c) : dst;
-            if (c->target->arch != PIR_ARCH_THUMB1) {
+            if (pir_arm_has_mls(c->target)) {
                 emit(c, minst_make_4(MI_T2_MLS, 4u, loc,
                     mop_vreg_def(raw), mop_vreg_use(q), mop_vreg_use(call_b), mop_vreg_use(a)));
             } else {
@@ -3481,13 +3489,50 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (is_fp) {
                 if (inst->align > 0u && inst->align < 4u) {
                     MVReg ptr = mat_op(c, &inst->operands[0], loc);
-                    /* ARMv7E-M vldr requires 4-byte alignment; use unaligned core ldr + vmov. */
                     MVReg lo = new_gp(c);
-                    emit(c, minst_make_3(MI_T2_LD, 4u, loc, mop_vreg_def(lo), mop_vreg_use(ptr), mop_imm(0)));
+                    if (pir_arm_has_unaligned(c->target)) {
+                        /* ARMv7E-M / ARMv7-A vldr requires 4-byte alignment; use unaligned core ldr + vmov. */
+                        emit(c, minst_make_3(MI_T2_LD, 4u, loc, mop_vreg_def(lo), mop_vreg_use(ptr), mop_imm(0)));
+                    } else {
+                        /* ARMv6 VFP: byte-assemble LE word safely without unaligned ldr. */
+                        MVReg acc = new_gp(c);
+                        MInst l0 = minst_make_3(MI_T2_LD, 1u, loc, mop_vreg_def(acc), mop_vreg_use(ptr), mop_imm(0));
+                        l0.is_signed = false;
+                        emit(c, l0);
+                        for (uint8_t k = 1u; k < 4u; ++k) {
+                            MVReg bk = new_gp(c);
+                            MInst lk = minst_make_3(MI_T2_LD, 1u, loc, mop_vreg_def(bk), mop_vreg_use(ptr), mop_imm((int64_t)k));
+                            lk.is_signed = false;
+                            emit(c, lk);
+                            MVReg sh = new_gp(c);
+                            emit(c, minst_make_3(MI_T2_SHLI, 4u, loc, mop_vreg_def(sh), mop_vreg_use(bk), mop_imm((int64_t)(k * 8u))));
+                            MVReg nxt = (k == 3u) ? lo : new_gp(c);
+                            emit(c, minst_make_3(MI_T2_OR, 4u, loc, mop_vreg_def(nxt), mop_vreg_use(acc), mop_vreg_use(sh)));
+                            acc = nxt;
+                        }
+                    }
                     if (w == 8u) {
                         MVReg hi = new_gp(c);
-                        emit(c, minst_make_3(MI_T2_LD, 4u, loc,
-                            mop_vreg_def(hi), mop_vreg_use(ptr), mop_imm(4)));
+                        if (pir_arm_has_unaligned(c->target)) {
+                            emit(c, minst_make_3(MI_T2_LD, 4u, loc,
+                                mop_vreg_def(hi), mop_vreg_use(ptr), mop_imm(4)));
+                        } else {
+                            MVReg acc = new_gp(c);
+                            MInst l0 = minst_make_3(MI_T2_LD, 1u, loc, mop_vreg_def(acc), mop_vreg_use(ptr), mop_imm(4));
+                            l0.is_signed = false;
+                            emit(c, l0);
+                            for (uint8_t k = 1u; k < 4u; ++k) {
+                                MVReg bk = new_gp(c);
+                                MInst lk = minst_make_3(MI_T2_LD, 1u, loc, mop_vreg_def(bk), mop_vreg_use(ptr), mop_imm((int64_t)(4u + k)));
+                                lk.is_signed = false;
+                                emit(c, lk);
+                                MVReg sh = new_gp(c);
+                                emit(c, minst_make_3(MI_T2_SHLI, 4u, loc, mop_vreg_def(sh), mop_vreg_use(bk), mop_imm((int64_t)(k * 8u))));
+                                MVReg nxt = (k == 3u) ? hi : new_gp(c);
+                                emit(c, minst_make_3(MI_T2_OR, 4u, loc, mop_vreg_def(nxt), mop_vreg_use(acc), mop_vreg_use(sh)));
+                                acc = nxt;
+                            }
+                        }
                         emit(c, minst_make_3(MI_T2_VMOV_G2D, 8u, loc,
                             mop_vreg_def(dst), mop_vreg_use(lo), mop_vreg_use(hi)));
                     } else {
@@ -3526,7 +3571,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 MVReg ptr = mat_op(c, &inst->operands[0], loc);
                 emit(c, minst_make_3(MI_T2_VLD, w, loc, mop_vreg_def(dst), mop_vreg_use(ptr), mop_imm(0)));
-            } else if (c->target->arch == PIR_ARCH_THUMB1 &&
+            } else if (!pir_arm_has_unaligned(c->target) &&
                        inst->align > 0u && inst->align < w && w > 1u) {
                 MVReg ptr = mat_op(c, &inst->operands[0], loc);
                 /* ARMv6-M (Cortex-M0) traps on unaligned ldr/ldrh: assemble LE bytes safely. */
@@ -3643,20 +3688,47 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (is_fp) {
                 if (inst->align > 0u && inst->align < 4u) {
                     MVReg ptr = mat_op(c, &inst->operands[1], loc);
-                    /* ARMv7E-M vstr requires 4-byte alignment; use vmov + unaligned core str. */
+                    /* ARMv7E-M / ARMv7-A vstr requires 4-byte alignment; ARMv6 splits to bytes. */
                     if (w == 8u) {
                         MVReg lo = new_gp(c), hi = new_gp(c);
                         emit(c, minst_make_3(MI_T2_VMOV_D2G, 8u, loc,
                             mop_vreg_def(lo), mop_vreg_def(hi), mop_vreg_use(val)));
-                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
-                            mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
-                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
-                            mop_vreg_use(hi), mop_vreg_use(ptr), mop_imm(4)));
+                        if (pir_arm_has_unaligned(c->target)) {
+                            emit(c, minst_make_3(MI_T2_ST, 4u, loc, mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
+                            emit(c, minst_make_3(MI_T2_ST, 4u, loc, mop_vreg_use(hi), mop_vreg_use(ptr), mop_imm(4)));
+                        } else {
+                            for (uint8_t k = 0u; k < 4u; ++k) {
+                                MVReg bk = lo;
+                                if (k > 0u) {
+                                    bk = new_gp(c);
+                                    emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(bk), mop_vreg_use(lo), mop_imm((int64_t)(k * 8u))));
+                                }
+                                emit(c, minst_make_3(MI_T2_ST, 1u, loc, mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)k)));
+                            }
+                            for (uint8_t k = 0u; k < 4u; ++k) {
+                                MVReg bk = hi;
+                                if (k > 0u) {
+                                    bk = new_gp(c);
+                                    emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(bk), mop_vreg_use(hi), mop_imm((int64_t)(k * 8u))));
+                                }
+                                emit(c, minst_make_3(MI_T2_ST, 1u, loc, mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)(4u + k))));
+                            }
+                        }
                     } else {
                         MVReg lo = new_gp(c);
                         emit(c, minst_make_2(MI_T2_VMOV_S2G, 4u, loc, mop_vreg_def(lo), mop_vreg_use(val)));
-                        emit(c, minst_make_3(MI_T2_ST, 4u, loc,
-                            mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
+                        if (pir_arm_has_unaligned(c->target)) {
+                            emit(c, minst_make_3(MI_T2_ST, 4u, loc, mop_vreg_use(lo), mop_vreg_use(ptr), mop_imm(0)));
+                        } else {
+                            for (uint8_t k = 0u; k < 4u; ++k) {
+                                MVReg bk = lo;
+                                if (k > 0u) {
+                                    bk = new_gp(c);
+                                    emit(c, minst_make_3(MI_T2_LSRI, 4u, loc, mop_vreg_def(bk), mop_vreg_use(lo), mop_imm((int64_t)(k * 8u))));
+                                }
+                                emit(c, minst_make_3(MI_T2_ST, 1u, loc, mop_vreg_use(bk), mop_vreg_use(ptr), mop_imm((int64_t)k)));
+                            }
+                        }
                     }
                     return;
                 }
@@ -3691,7 +3763,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 MVReg ptr = mat_op(c, &inst->operands[1], loc);
                 emit(c, minst_make_3(MI_T2_VST, w, loc, mop_vreg_use(val), mop_vreg_use(ptr), mop_imm(0)));
-            } else if (c->target->arch == PIR_ARCH_THUMB1 &&
+            } else if (!pir_arm_has_unaligned(c->target) &&
                        inst->align > 0u && inst->align < w && w > 1u) {
                 MVReg ptr = mat_op(c, &inst->operands[1], loc);
                 /* ARMv6-M (Cortex-M0) traps on unaligned str/strh: emit LE byte stores. */
@@ -4330,7 +4402,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_BITREV: {
             uint8_t w = t2_val_width(inst->ty);
-            if (w == 4u && c->target->arch != PIR_ARCH_THUMB1) {
+            if (w == 4u && pir_arm_has_rbit(c->target)) {
                 MVReg dst = c->val_vreg[inst->results[0]];
                 MVReg src = mat_op(c, &inst->operands[0], loc);
                 MInst b = minst_make_2(MI_T2_BITOP, 4u, loc,
@@ -4756,16 +4828,20 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
         case PIR_OP_ATOMIC_LOAD: {
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
-            emit(c, minst_make_2(MI_T2_ATOMIC_LD, t2_val_width(inst->ty), loc,
-                mop_vreg_def(dst), mop_vreg_use(ptr)));
+            MInst ld = minst_make_2(MI_T2_ATOMIC_LD, t2_val_width(inst->ty), loc,
+                mop_vreg_def(dst), mop_vreg_use(ptr));
+            ld.aux_id = (uint32_t)inst->order;
+            emit(c, ld);
             return;
         }
 
         case PIR_OP_ATOMIC_STORE: {
             MVReg val = mat_op(c, &inst->operands[0], loc);
             MVReg ptr = mat_op(c, &inst->operands[1], loc);
-            emit(c, minst_make_2(MI_T2_ATOMIC_ST, t2_val_width(inst->ty), loc,
-                mop_vreg_use(val), mop_vreg_use(ptr)));
+            MInst st = minst_make_2(MI_T2_ATOMIC_ST, t2_val_width(inst->ty), loc,
+                mop_vreg_use(val), mop_vreg_use(ptr));
+            st.aux_id = (uint32_t)inst->order;
+            emit(c, st);
             return;
         }
 

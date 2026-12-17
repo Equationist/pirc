@@ -351,10 +351,33 @@ for triple in "${ALL_TRIPLES[@]}"; do
             *-apple-darwin|*-pc-windows-*)
                 PASS=$((PASS + 1))
                 ;;
+            *-unknown-uefi)
+                # PE/COFF object: validate COFF header/sections via llvm-objdump (never readelf)
+                if [ -n "$LLVM_OBJDUMP" ]; then
+                    if ! "$LLVM_OBJDUMP" -h -r "$obj" >/dev/null 2>"$TMP_DIR/od.err"; then
+                        echo "FAIL [$triple] llvm-objdump rejected COFF $f:"
+                        cat "$TMP_DIR/od.err"
+                        FAIL=$((FAIL + 1))
+                        continue
+                    fi
+                fi
+                PASS=$((PASS + 1))
+                ;;
             wasm32-*)
                 if command -v node >/dev/null 2>&1; then
                     if ! node tests/wasm_run.mjs --validate-only "$obj" 2>"$TMP_DIR/wval.err"; then
                         echo "FAIL [$triple] WebAssembly.validate rejected $f:"
+                        cat "$TMP_DIR/wval.err"
+                        FAIL=$((FAIL + 1))
+                        continue
+                    fi
+                fi
+                PASS=$((PASS + 1))
+                ;;
+            wasm64-*)
+                if command -v node >/dev/null 2>&1; then
+                    if ! node --experimental-wasm-memory64 tests/wasm_run.mjs --validate-only --wasm64 "$obj" 2>"$TMP_DIR/wval.err"; then
+                        echo "FAIL [$triple] WebAssembly.validate (memory64) rejected $f:"
                         cat "$TMP_DIR/wval.err"
                         FAIL=$((FAIL + 1))
                         continue
@@ -377,7 +400,13 @@ for triple in "${ALL_TRIPLES[@]}"; do
                     od_extra=""
                     case "$triple" in
                         riscv64-*|riscv32-*) od_extra="--mattr=+m,+a,+f,+d" ;;
+                        riscv32ec-*)         od_extra="--mattr=+e,+c" ;;
                         armv7-*)             od_extra="--mattr=+v7,+vfp3,+hwdiv-arm" ;;
+                        armv6-*)             od_extra="--mattr=+v6,+vfp2" ;;
+                        armv5te-*)           od_extra="--mattr=+v5te" ;;
+                        armv4t-*)            od_extra="--mattr=+v4t" ;;
+                        thumbv8m.main-*)     od_extra="--triple=thumbv8m.main-none-eabihf --mattr=+fp-armv8d16" ;;
+                        thumbv8m.base-*)     od_extra="--triple=thumbv8m.base-none-eabi" ;;
                         thumbv7*)            od_extra="--mcpu=cortex-m7" ;;
                         thumbv6m-*)          od_extra="--mcpu=cortex-m0" ;;
                         s390x-*)             od_extra="--mcpu=z13" ;;

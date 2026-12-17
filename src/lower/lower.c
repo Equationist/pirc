@@ -1350,7 +1350,7 @@ static void tailcall_plan_stack_bytes(const PirTargetSpec *target,
                                       uint32_t count, uint64_t *out_bytes,
                                       uint32_t *out_max_align) {
     bool is_x64    = (target->arch == PIR_ARCH_X86_64);
-    bool is_win64  = is_x64 && (target->os == PIR_OS_WINDOWS);
+    bool is_win64  = is_x64 && pir_os_is_win_abi(target->os);
     bool is_darwin = (target->arch == PIR_ARCH_ARM64 && target->os == PIR_OS_MACOS);
     uint32_t gp = 0u, fp = 0u;
     uint64_t st_off = is_win64 ? 32u : 0u;
@@ -1512,7 +1512,7 @@ static bool tailcall_is_native_eligible(const PirModule *mod, const PirTargetSpe
     free(out_tys);
     free(out_aligns);
 
-    uint64_t base_stack = (target->arch == PIR_ARCH_X86_64 && target->os == PIR_OS_WINDOWS) ? 32u : 0u;
+    uint64_t base_stack = (target->arch == PIR_ARCH_X86_64 && pir_os_is_win_abi(target->os)) ? 32u : 0u;
     if (out_stack <= base_stack) {
         return true;
     }

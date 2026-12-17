@@ -34,6 +34,7 @@ __vectors:
 	.type _start, %function
 	.thumb_func
 _start:
+#ifdef __ARM_FP
 	@ Enable FPU CP10 & CP11 full access in CPACR (0xE000ED88)
 	movw r0, #:lower16:0xE000ED88
 	movt r0, #:upper16:0xE000ED88
@@ -42,6 +43,7 @@ _start:
 	str r1, [r0]
 	dsb
 	isb
+#endif
 
 	@ Copy .data from Flash (__data_load) to RAM (__data_start..__data_end)
 	movw r0, #:lower16:__data_start

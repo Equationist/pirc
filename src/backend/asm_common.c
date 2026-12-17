@@ -16,7 +16,7 @@
 
 PirObjFormat pir_asm_obj_format(const PirTargetSpec *target) {
     if (target->os == PIR_OS_MACOS)   return PIR_OBJ_MACHO;
-    if (target->os == PIR_OS_WINDOWS) return PIR_OBJ_COFF;
+    if (pir_os_is_coff(target->os))   return PIR_OBJ_COFF;
     return PIR_OBJ_ELF;
 }
 
@@ -410,7 +410,8 @@ static void emit_macho_section_directive(FILE *out, const char *custom_sec, PirG
     }
 }
 
-static void emit_coff_section_directive(FILE *out, const char *custom_sec, PirGlobalSeg seg,
+static void emit_coff_section_directive(FILE *out, const PirTargetSpec *target,
+                                        const char *custom_sec, PirGlobalSeg seg,
                                         bool has_reloc, bool is_zero, bool is_func) {
     if (custom_sec && custom_sec[0] != '\0') {
         if (strcmp(custom_sec, ".text") == 0) {
@@ -449,7 +450,11 @@ static void emit_coff_section_directive(FILE *out, const char *custom_sec, PirGl
             fputs(is_zero ? "\t.bss\n" : "\t.data\n", out);
             break;
         case PIR_GSEG_TLS:
-            fputs("\t.section .tls$,\"dw\"\n", out);
+            if (!pir_target_has_native_tls(target)) {
+                fputs(is_zero ? "\t.bss\n" : "\t.data\n", out);
+            } else {
+                fputs("\t.section .tls$,\"dw\"\n", out);
+            }
             break;
     }
 }
@@ -462,7 +467,7 @@ void pir_asm_emit_section_directive(FILE *out, const PirModule *mod, const PirTa
             emit_macho_section_directive(out, custom_sec, seg, has_reloc, is_zero, is_func);
             break;
         case PIR_OBJ_COFF:
-            emit_coff_section_directive(out, custom_sec, seg, has_reloc, is_zero, is_func);
+            emit_coff_section_directive(out, target, custom_sec, seg, has_reloc, is_zero, is_func);
             break;
         case PIR_OBJ_ELF:
             emit_elf_section_directive(out, mod, target, custom_sec, seg, has_reloc, is_zero, is_func);
@@ -2151,6 +2156,7 @@ static const PirBackendDesc PIR_BACKENDS[] = {
     { PIR_ARCH_X86_64,      pir_x64_isel_func,     pir_x64_frame_lower,     pir_x64_asm_emitter_init,         pir_x64_obj_emitter_init         },
     { PIR_ARCH_I386,        pir_i386_isel_func,    pir_i386_frame_lower,    pir_i386_asm_emitter_init,        pir_i386_obj_emitter_init        },
     { PIR_ARCH_RV32,        pir_rv32_isel_func,    pir_rv32_frame_lower,    pir_rv32_asm_emitter_init,        pir_rv32_obj_emitter_init        },
+    { PIR_ARCH_RV32EC,      pir_rv32_isel_func,    pir_rv32_frame_lower,    pir_rv32_asm_emitter_init,        pir_rv32_obj_emitter_init        },
     { PIR_ARCH_RV64,        pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_rv64_asm_emitter_init,        pir_rv64_obj_emitter_init        },
     { PIR_ARCH_LOONGARCH64, pir_rv64_isel_func,    pir_rv64_frame_lower,    pir_loongarch64_asm_emitter_init, pir_loongarch64_obj_emitter_init },
     { PIR_ARCH_PPC32,       pir_ppc32_isel_func,   pir_ppc32_frame_lower,   pir_ppc32_asm_emitter_init,       pir_ppc32_obj_emitter_init       },
@@ -2202,7 +2208,7 @@ static bool pir_backend_lower_function(const PirBackendDesc *bd, const PirModule
 
 bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
                           FILE *out, PirDiag *diag) {
-    if (target->arch == PIR_ARCH_WASM32) {
+    if (pir_arch_is_wasm(target->arch)) {
         return pir_wasm_emit_wat(mod, target, out, diag);
     }
     const PirBackendDesc *bd = find_backend_desc(target->arch);
@@ -2281,7 +2287,7 @@ bool pir_backend_emit_asm(const PirModule *mod, const PirTargetSpec *target,
 
 bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *target) {
     if (!mod || !target) return false;
-    if (target->arch == PIR_ARCH_WASM32) {
+    if (pir_arch_is_wasm(target->arch)) {
         if (mod->module_asms.len > 0u) return false;
         for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
             const PirFunction *fn = &mod->funcs.data[fi];
@@ -2303,7 +2309,7 @@ bool pir_backend_can_emit_obj_direct(const PirModule *mod, const PirTargetSpec *
 
 bool pir_backend_emit_obj(const PirModule *mod, const PirTargetSpec *target,
                           const char *output_path, PirDiag *diag) {
-    if (target->arch == PIR_ARCH_WASM32) {
+    if (pir_arch_is_wasm(target->arch)) {
         return pir_wasm_emit_wasm(mod, target, output_path, diag);
     }
     const PirBackendDesc *bd = find_backend_desc(target->arch);

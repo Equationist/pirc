@@ -126,7 +126,21 @@ static const char *host_default_triple(void) {
 #elif defined(__riscv) && (__riscv_xlen == 64)
     return "riscv64-unknown-linux-gnu";
 #elif defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+#if defined(__FreeBSD__)
+    return "powerpc64le-unknown-freebsd";
+#elif defined(__OpenBSD__)
+    return "powerpc64le-unknown-openbsd";
+#else
     return "powerpc64le-unknown-linux-gnu";
+#endif
+#elif defined(__powerpc64__) && defined(__BIG_ENDIAN__)
+#if defined(__FreeBSD__)
+    return "powerpc64-unknown-freebsd";
+#elif defined(__OpenBSD__)
+    return "powerpc64-unknown-openbsd";
+#else
+    return "powerpc64-unknown-linux-gnu";
+#endif
 #elif defined(__s390x__)
     return "s390x-unknown-linux-gnu";
 #elif defined(__loongarch64)
@@ -210,6 +224,8 @@ typedef struct {
 static const CrossAsmDesc CROSS_ASM_TABLE[] = {
     { PIR_ARCH_RV32,        "PIRC_RV32_CC",        NULL,
       { "-march=rv32imafd", "-mabi=ilp32d", NULL, NULL, NULL } },
+    { PIR_ARCH_RV32EC,      "PIRC_RV32EC_CC",      "riscv32-unknown-elf",
+      { "-march=rv32ec", "-mabi=ilp32e", NULL, NULL, NULL } },
     { PIR_ARCH_RV64,        "PIRC_RV64_CC",        NULL,
       { "-march=rv64imafd", "-mabi=lp64d", NULL, NULL, NULL } },
     { PIR_ARCH_PPC32,       "PIRC_PPC32_CC",       NULL,
@@ -218,8 +234,6 @@ static const CrossAsmDesc CROSS_ASM_TABLE[] = {
       { "-mmcu=atmega1280", NULL, NULL, NULL, NULL } },
     { PIR_ARCH_MSP430,      "PIRC_MSP430_CC",      "msp430-unknown-elf",
       { NULL, NULL, NULL, NULL, NULL } },
-    { PIR_ARCH_THUMB1,      "PIRC_THUMB1_CC",      "thumbv6m-none-eabi",
-      { "-mcpu=cortex-m0", "-mthumb", "-mfloat-abi=soft", NULL, NULL } },
     { PIR_ARCH_I386,        "PIRC_I386_CC",        NULL,
       { "-march=pentium4", NULL, NULL, NULL, NULL } },
     { PIR_ARCH_SPARC32,     "PIRC_SPARC32_CC",     NULL,
@@ -245,7 +259,17 @@ static bool is_native_host_target(const PirTargetSpec *target) {
 #elif defined(__linux__) && defined(__riscv) && (__riscv_xlen == 64)
     return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_RV64;
 #elif defined(__linux__) && defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
-    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_PPC64;
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_PPC64 && !target->is_big_endian;
+#elif defined(__linux__) && defined(__powerpc64__) && defined(__BIG_ENDIAN__)
+    return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_PPC64 && target->is_big_endian;
+#elif defined(__FreeBSD__) && defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+    return target->os == PIR_OS_FREEBSD && target->arch == PIR_ARCH_PPC64 && !target->is_big_endian;
+#elif defined(__FreeBSD__) && defined(__powerpc64__) && defined(__BIG_ENDIAN__)
+    return target->os == PIR_OS_FREEBSD && target->arch == PIR_ARCH_PPC64 && target->is_big_endian;
+#elif defined(__OpenBSD__) && defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+    return target->os == PIR_OS_OPENBSD && target->arch == PIR_ARCH_PPC64 && !target->is_big_endian;
+#elif defined(__OpenBSD__) && defined(__powerpc64__) && defined(__BIG_ENDIAN__)
+    return target->os == PIR_OS_OPENBSD && target->arch == PIR_ARCH_PPC64 && target->is_big_endian;
 #elif defined(__linux__) && defined(__s390x__)
     return target->os == PIR_OS_LINUX && target->arch == PIR_ARCH_S390X;
 #elif defined(__linux__) && defined(__loongarch64)
@@ -315,33 +339,74 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
             }
             if (target->arch == PIR_ARCH_PPC64) {
                 const char *cc = resolve_cross_cc("PIRC_PPC64_CC", "clang");
-                const char *tr = pir_os_is_bsd(target->os)
-                                 ? target->triple : "powerpc64le-unknown-linux-gnu";
+                const char *tr = target->is_big_endian
+                                 ? (pir_os_is_bsd(target->os) ? target->triple : "powerpc64-unknown-freebsd")
+                                 : (pir_os_is_bsd(target->os) ? target->triple : "powerpc64le-unknown-linux-gnu");
                 const char *extra[1] = { "-mcpu=pwr8" };
                 exec_asm_cc(cc, tr, extra, 1u, asm_path, obj_path);
                 _exit(127);
             }
+            if (target->arch == PIR_ARCH_THUMB1) {
+                const char *cc = resolve_cross_cc("PIRC_THUMB1_CC", "clang");
+                if (target->arm_isa == PIR_ARM_ISA_V8M_BASE) {
+                    const char *extra[3] = { "-march=armv8-m.base", "-mthumb", "-mfloat-abi=soft" };
+                    exec_asm_cc(cc, "thumbv8m.base-none-eabi", extra, 3u, asm_path, obj_path);
+                } else {
+                    const char *extra[3] = { "-mcpu=cortex-m0", "-mthumb", "-mfloat-abi=soft" };
+                    exec_asm_cc(cc, "thumbv6m-none-eabi", extra, 3u, asm_path, obj_path);
+                }
+                _exit(127);
+            }
             if (target->arch == PIR_ARCH_THUMB2) {
                 const char *cc = resolve_cross_cc("PIRC_THUMB2_CC", "clang");
-                const char *extra_hf[3] = { "-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard" };
-                const char *extra_sf[2] = { "-mcpu=cortex-m3", "-mfloat-abi=soft" };
-                exec_asm_cc(cc, target->triple,
-                            target->caps.has_hw_fp ? extra_hf : extra_sf,
-                            target->caps.has_hw_fp ? 3u : 2u, asm_path, obj_path);
+                if (target->arm_isa == PIR_ARM_ISA_V8M_MAIN) {
+                    const char *extra_hf[3] = { "-march=armv8-m.main", "-mfpu=fpv5-d16", "-mfloat-abi=hard" };
+                    const char *extra_sf[2] = { "-march=armv8-m.main", "-mfloat-abi=soft" };
+                    exec_asm_cc(cc,
+                                target->caps.has_hw_fp ? "thumbv8m.main-none-eabihf" : "thumbv8m.main-none-eabi",
+                                target->caps.has_hw_fp ? extra_hf : extra_sf,
+                                target->caps.has_hw_fp ? 3u : 2u, asm_path, obj_path);
+                } else {
+                    const char *extra_hf[3] = { "-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard" };
+                    const char *extra_sf[2] = { "-mcpu=cortex-m3", "-mfloat-abi=soft" };
+                    exec_asm_cc(cc, target->triple,
+                                target->caps.has_hw_fp ? extra_hf : extra_sf,
+                                target->caps.has_hw_fp ? 3u : 2u, asm_path, obj_path);
+                }
                 _exit(127);
             }
             if (target->arch == PIR_ARCH_ARM32) {
                 const char *cc = resolve_cross_cc("PIRC_ARM32_CC", "clang");
-                const char *extra_bsd[2] = { "-march=armv7-a", "-mfpu=vfpv3-d16" };
-                const char *extra_hf[3]  = { "-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard" };
-                const char *extra_sf[2]  = { "-march=armv7-a", "-mfloat-abi=soft" };
-                if (target->caps.has_hw_fp) {
-                    bool is_bsd = pir_os_is_bsd(target->os);
-                    exec_asm_cc(cc, target->triple,
-                                is_bsd ? extra_bsd : extra_hf, is_bsd ? 2u : 3u,
-                                asm_path, obj_path);
-                } else {
+                if (target->arm_isa == PIR_ARM_ISA_V4T) {
+                    const char *extra_sf[2] = { "-march=armv4t", "-mfloat-abi=soft" };
                     exec_asm_cc(cc, target->triple, extra_sf, 2u, asm_path, obj_path);
+                } else if (target->arm_isa == PIR_ARM_ISA_V5TE) {
+                    const char *extra_sf[2] = { "-march=armv5te", "-mfloat-abi=soft" };
+                    exec_asm_cc(cc, target->triple, extra_sf, 2u, asm_path, obj_path);
+                } else if (target->arm_isa == PIR_ARM_ISA_V6) {
+                    const char *extra_bsd[2] = { "-march=armv6", "-mfpu=vfp" };
+                    const char *extra_hf[3]  = { "-march=armv6", "-mfpu=vfp", "-mfloat-abi=hard" };
+                    const char *extra_sf[2]  = { "-march=armv6", "-mfloat-abi=soft" };
+                    if (target->caps.has_hw_fp) {
+                        bool is_bsd = pir_os_is_bsd(target->os);
+                        exec_asm_cc(cc, target->triple,
+                                    is_bsd ? extra_bsd : extra_hf, is_bsd ? 2u : 3u,
+                                    asm_path, obj_path);
+                    } else {
+                        exec_asm_cc(cc, target->triple, extra_sf, 2u, asm_path, obj_path);
+                    }
+                } else {
+                    const char *extra_bsd[2] = { "-march=armv7-a", "-mfpu=vfpv3-d16" };
+                    const char *extra_hf[3]  = { "-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard" };
+                    const char *extra_sf[2]  = { "-march=armv7-a", "-mfloat-abi=soft" };
+                    if (target->caps.has_hw_fp) {
+                        bool is_bsd = pir_os_is_bsd(target->os);
+                        exec_asm_cc(cc, target->triple,
+                                    is_bsd ? extra_bsd : extra_hf, is_bsd ? 2u : 3u,
+                                    asm_path, obj_path);
+                    } else {
+                        exec_asm_cc(cc, target->triple, extra_sf, 2u, asm_path, obj_path);
+                    }
                 }
                 _exit(127);
             }
@@ -352,11 +417,17 @@ static bool assemble_to_obj(const char *asm_path, const char *obj_path,
                 execlp(m68k_as, m68k_as, "-m68040", "-o", obj_path, asm_path, (char *)NULL);
                 _exit(127);
             }
-            if (target->os == PIR_OS_WINDOWS || pir_os_is_bsd(target->os) ||
+            if (pir_os_is_coff(target->os) || pir_os_is_bsd(target->os) ||
                 target->os == PIR_OS_BAREMETAL) {
                 const char *cc = resolve_cross_cc(
-                    target->os == PIR_OS_WINDOWS ? "PIRC_WIN_CC" : "PIRC_BSD_CC", "clang");
-                exec_asm_cc(cc, target->triple, NULL, 0u, asm_path, obj_path);
+                    pir_os_is_coff(target->os) ? "PIRC_WIN_CC" : "PIRC_BSD_CC", "clang");
+                const char *asm_triple = target->triple;
+                if (target->os == PIR_OS_UEFI) {
+                    asm_triple = (target->arch == PIR_ARCH_ARM64)
+                                 ? "aarch64-pc-windows-msvc"
+                                 : "x86_64-pc-windows-msvc";
+                }
+                exec_asm_cc(cc, asm_triple, NULL, 0u, asm_path, obj_path);
                 _exit(127);
             }
             if (target->triple) {

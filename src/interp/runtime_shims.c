@@ -25,7 +25,7 @@ static uint32_t shim_max_int_bits(const PirInterp *it);
 static uint32_t shim_printf_min_rem_args(const PirInterp *it, const char *p, bool in_spec) {
     uint32_t mib = shim_max_int_bits(it);
     bool soft_fp = (it->target && !it->target->caps.has_hw_fp);
-    bool long_is_64 = (it->ptr_bytes >= 8u && (!it->target || it->target->os != PIR_OS_WINDOWS));
+    bool long_is_64 = (it->ptr_bytes >= 8u && (!it->target || !pir_os_is_win_abi(it->target->os)));
     uint32_t need = 0u;
     while (*p != '\0') {
         if (!in_spec) {
@@ -309,7 +309,7 @@ static bool shim_printf(PirInterp *it, const PirVal *args, uint32_t arg_count, i
             return false;
         }
         const PirVal *av = &args[ai++];
-        bool long_is_64 = (it->ptr_bytes >= 8u && (!it->target || it->target->os != PIR_OS_WINDOWS));
+        bool long_is_64 = (it->ptr_bytes >= 8u && (!it->target || !pir_os_is_win_abi(it->target->os)));
         bool is_64 = (lmod == LEN_LL || lmod == LEN_J ||
                       (lmod == LEN_L && long_is_64) ||
                       ((lmod == LEN_Z || lmod == LEN_T) && it->ptr_bytes >= 8u));

@@ -40,6 +40,21 @@ static inline bool arm32_is_imm12(uint32_t v) {
     return arm32_encode_imm12(v, NULL);
 }
 
+static inline bool arm32_split_imm12_pair(uint32_t v, uint32_t *out_a, uint32_t *out_b) {
+    for (uint32_t sh = 0u; sh < 32u; sh += 2u) {
+        uint32_t mask = (sh <= 24u) ? (0xFFu << sh) : ((0xFFu << sh) | (0xFFu >> (32u - sh)));
+        uint32_t a = v & mask;
+        if (a == 0u || a == v) continue;
+        uint32_t b = v & ~a;
+        if (arm32_is_imm12(a) && arm32_is_imm12(b)) {
+            if (out_a) *out_a = a;
+            if (out_b) *out_b = b;
+            return true;
+        }
+    }
+    return false;
+}
+
 static inline bool arm32_is_cond_br(MOpcode op, uint8_t *out_tgt_idx) {
     switch ((unsigned)op) {
         case MI_T2_BC: case MI_T2_BCI: case MI_T2_FBC: case MI_T2_TST_BR:

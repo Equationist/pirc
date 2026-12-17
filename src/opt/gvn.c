@@ -796,6 +796,7 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
         case PIR_ARCH_I8051:
             return (is_add || is_sub || is_log || is_cmp) && bits <= 16u;
         case PIR_ARCH_RV32:
+        case PIR_ARCH_RV32EC:
         case PIR_ARCH_RV64:
         case PIR_ARCH_LOONGARCH64:
             if (is_add) return sv >= -2048 && sv <= 2047;
@@ -828,6 +829,7 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
             if (op == PIR_OP_XOR) return bits == 32u && (uint32_t)m == 0xFFFFFFFFu;
             return false;
         case PIR_ARCH_WASM32:
+        case PIR_ARCH_WASM64:
             return true;
         case PIR_ARCH_ARM64:
         case PIR_ARCH_UNKNOWN:
@@ -851,7 +853,8 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     PirArch arch = ctx->target ? ctx->target->arch : PIR_ARCH_UNKNOWN;
     bool is_x64   = (arch == PIR_ARCH_X86_64);
     bool is_i386  = (arch == PIR_ARCH_I386);
-    bool is_rv_la = (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64);
+    bool is_rv_la = (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV32EC ||
+                     arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64);
     bool is_t2    = (arch == PIR_ARCH_THUMB2);
     bool is_arm32 = (arch == PIR_ARCH_ARM32);
     bool is_t1    = (arch == PIR_ARCH_THUMB1);

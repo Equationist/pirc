@@ -61,6 +61,12 @@ bool pir_ld_elf_parse_obj(PirLdCtx *ctx, PirLdObj *obj) {
     } else if (ctx->elf_machine != e_machine || ctx->is_64 != is_64 || ctx->is_be != be) {
         pir_ld_error(ctx, "'%s': incompatible ELF architecture/class/endianness", obj->path);
         return false;
+    } else if (ctx->elf_machine == ELF_EM_RISCV) {
+        /* Merge RISC-V e_flags: OR EF_RISCV_RVC and preserve EF_RISCV_RVE/float ABI. */
+        ctx->elf_flags |= (e_flags & (EF_RISCV_RVC | EF_RISCV_RVE));
+        if ((ctx->elf_flags & 0x6u) == 0u && (e_flags & 0x6u) != 0u) {
+            ctx->elf_flags |= (e_flags & 0x6u);
+        }
     } else if (ctx->elf_flags == 0u && e_flags != 0u) {
         ctx->elf_flags = e_flags;
     }

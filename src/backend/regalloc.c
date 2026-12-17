@@ -83,6 +83,13 @@ static const MPReg RV32_GP_REGS[] = {
 };
 #define NUM_RV32_GP_REGS ((uint32_t)(sizeof(RV32_GP_REGS) / sizeof(RV32_GP_REGS[0])))
 
+static const MPReg RV32EC_GP_REGS[] = {
+    /* RV32E x0..x15: all 7 allocatable regs in RVC x8..x15 (t0..t2 reserved scratch, s0 FP) */
+    RV32_A0, RV32_A1, RV32_A2, RV32_A3, RV32_A4, RV32_A5,
+    RV32_S1
+};
+#define NUM_RV32EC_GP_REGS ((uint32_t)(sizeof(RV32EC_GP_REGS) / sizeof(RV32EC_GP_REGS[0])))
+
 static const MPReg RV32_FP_REGS[] = {
     /* Caller-saved first: fa0..fa7, ft0..ft8 (ft9..ft11 reserved scratch) */
     RV32_FP(10), RV32_FP(11), RV32_FP(12), RV32_FP(13),
@@ -516,6 +523,19 @@ static const ArchRegDesc DESC_RV32 = {
     4u, 0u, 8u
 };
 
+static const ArchRegDesc DESC_RV32EC = {
+    RV32EC_GP_REGS, NUM_RV32EC_GP_REGS, NULL, 0u,
+    REG_BIT(RV32_S1),
+    0u,
+    REG_BIT(RV32_RA) | REG_RANGE(RV32_T0, RV32_T2) | REG_RANGE(RV32_A0, RV32_A5),
+    REG_RANGE(0, 15),
+    { RV32_T0, RV32_T1, RV32_T2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    RV32_T1, RV32_T0, RV32_T2, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_SEXT32, MI_RV32_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    4u, 0u, 0u
+};
+
 static const ArchRegDesc DESC_RV64 = {
     RV32_GP_REGS, NUM_RV32_GP_REGS, RV32_FP_REGS, NUM_RV32_FP_REGS,
     REG_BIT(RV32_S1) | REG_RANGE(RV32_GP(18), RV32_GP(27)),
@@ -776,9 +796,10 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
     if (!target) return &DESC_ARM64;
     switch (target->arch) {
         case PIR_ARCH_ARM64:       return &DESC_ARM64;
-        case PIR_ARCH_X86_64:      return (target->os == PIR_OS_WINDOWS) ? &DESC_X64_WIN : &DESC_X64_SYSV;
+        case PIR_ARCH_X86_64:      return pir_os_is_win_abi(target->os) ? &DESC_X64_WIN : &DESC_X64_SYSV;
         case PIR_ARCH_I386:        return &DESC_I386;
         case PIR_ARCH_RV32:        return &DESC_RV32;
+        case PIR_ARCH_RV32EC:      return &DESC_RV32EC;
         case PIR_ARCH_RV64:        return &DESC_RV64;
         case PIR_ARCH_LOONGARCH64: return &DESC_LOONGARCH64;
         case PIR_ARCH_PPC32:       return &DESC_PPC32;
@@ -799,7 +820,8 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_PIC16:       return &DESC_PIC;
         case PIR_ARCH_I8051:       return &DESC_I8051;
         case PIR_ARCH_UNKNOWN:
-        case PIR_ARCH_WASM32:      return &DESC_ARM64;
+        case PIR_ARCH_WASM32:
+        case PIR_ARCH_WASM64:      return &DESC_ARM64;
     }
     return &DESC_ARM64;
 }
@@ -3195,7 +3217,7 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
         /* Unified intra-block spill-slot store-to-reload forwarding cache: eliminates
          * redundant spill reloads (and STLF stalls) on non-address-taken spill slots. */
         if (mf->target &&
-            mf->target->arch != PIR_ARCH_UNKNOWN && mf->target->arch != PIR_ARCH_WASM32) {
+            mf->target->arch != PIR_ARCH_UNKNOWN && !pir_arch_is_wasm(mf->target->arch)) {
             PirArch fw_arch = mf->target->arch;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
@@ -3469,7 +3491,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
      * MI_PCOPY dsts so they can be rematerialized cheaply if spilled (including as MI_PCOPY srcs). */
     PirArch ra_arch = mf->target ? mf->target->arch : PIR_ARCH_UNKNOWN;
     bool allow_frame_remat = (ra_arch != PIR_ARCH_UNKNOWN);
-    bool allow_rv_li_remat = (ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV64 ||
+    bool allow_rv_li_remat = (ra_arch == PIR_ARCH_RV32 || ra_arch == PIR_ARCH_RV32EC ||
+                              ra_arch == PIR_ARCH_RV64 ||
                               ra_arch == PIR_ARCH_LOONGARCH64 ||
                               ra_arch == PIR_ARCH_MIPS32 || ra_arch == PIR_ARCH_MIPS64 ||
                               ra_arch == PIR_ARCH_XTENSA);
@@ -3611,7 +3634,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
      * on all targets when returns_twice / setjmp / vfork / getcontext is absent to shrink
      * stack frames and keep slots within short-offset load/store ranges. */
     const ArchRegDesc *desc = get_arch_reg_desc(mf);
-    bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN && ra_arch != PIR_ARCH_WASM32) &&
+    bool reuse_spill_slots = (ra_arch != PIR_ARCH_UNKNOWN && !pir_arch_is_wasm(ra_arch)) &&
                              !mf->has_returns_twice_call &&
                              !(mf->pir_fn && (mf->pir_fn->attrs & PIR_FATTR_RETURNS_TWICE) != 0u);
     uint32_t *spill_slot_ids  = NULL;

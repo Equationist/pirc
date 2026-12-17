@@ -292,7 +292,7 @@ static void emit_store_mem(P64Isel *is, MVReg val, MVReg base, int64_t off,
         mop_vreg_use(val), mop_vreg_use(breg), mop_imm(doff)));
 }
 
-/* Assemble <8 little-endian bytes from [base + off .. base + off + nbytes) into a 64-bit GP vreg. */
+/* Assemble <8 bytes from [base + off .. base + off + nbytes) into a 64-bit GP vreg (BE left-justified, LE right-justified). */
 static MVReg emit_load_partial_word(P64Isel *is, MVReg base, uint64_t off, uint64_t nbytes) {
     MVReg wv = new_gp(is, 8u);
     if (nbytes >= 8u) {
@@ -300,12 +300,14 @@ static MVReg emit_load_partial_word(P64Isel *is, MVReg base, uint64_t off, uint6
         return wv;
     }
     emit_li(is, wv, 0, 8u);
+    bool be = is->target->is_big_endian;
     for (uint64_t bi = 0u; bi < nbytes; ++bi) {
         MVReg bv = new_gp(is, 8u);
         emit_load_mem(is, bv, base, (int64_t)(off + bi), 1u, false, false);
-        if (bi > 0u) {
+        uint64_t sh = be ? ((7u - bi) * 8u) : (bi * 8u);
+        if (sh > 0u) {
             MVReg sv = new_gp(is, 8u);
-            emit_ri(is, MI_PPC_SLWI, sv, bv, (int64_t)(bi * 8u), 8u);
+            emit_ri(is, MI_PPC_SLWI, sv, bv, (int64_t)sh, 8u);
             bv = sv;
         }
         MVReg nv = new_gp(is, 8u);
@@ -315,17 +317,19 @@ static MVReg emit_load_partial_word(P64Isel *is, MVReg base, uint64_t off, uint6
     return wv;
 }
 
-/* Store low `nbytes` (<=8) little-endian bytes of `val` into [base + off .. base + off + nbytes). */
+/* Store `nbytes` (<=8) bytes of `val` into [base + off .. base + off + nbytes) (BE from MSB, LE from LSB). */
 static void emit_store_partial_word(P64Isel *is, MVReg val, MVReg base, uint64_t off, uint64_t nbytes) {
     if (nbytes >= 8u) {
         emit_store_mem(is, val, base, (int64_t)off, 8u, false);
         return;
     }
+    bool be = is->target->is_big_endian;
     for (uint64_t bi = 0u; bi < nbytes; ++bi) {
         MVReg bv = val;
-        if (bi > 0u) {
+        uint64_t sh = be ? ((7u - bi) * 8u) : (bi * 8u);
+        if (sh > 0u) {
             MVReg sv = new_gp(is, 8u);
-            emit_ri(is, MI_PPC_SRWI, sv, val, (int64_t)(bi * 8u), 8u);
+            emit_ri(is, MI_PPC_SRWI, sv, val, (int64_t)sh, 8u);
             bv = sv;
         }
         emit_store_mem(is, bv, base, (int64_t)(off + bi), 1u, false);
@@ -1210,8 +1214,10 @@ static void emit_call(P64Isel *is, const PirInst *inst, bool is_indirect) {
                 reg_args[n_reg_args++] = (RegArg){ PPC_FP(1u + fp_i), fv, fw };
                 fp_i++;
             } else {
+                uint64_t st_off = (uint64_t)slot * 8u;
+                if (is->target->is_big_endian && st_w == 4u) st_off += 4u;
                 MInst st = minst_make_2(MI_STORE_OUTARG, st_w, is->cur_loc,
-                    mop_vreg_use(fv), mop_imm((int64_t)((uint64_t)slot * 8u)));
+                    mop_vreg_use(fv), mop_imm((int64_t)st_off));
                 emit(is, st);
             }
             if (is_vararg) {
@@ -2668,8 +2674,10 @@ bool pir_ppc64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t f
                 emit_copy_from_preg(&is, pv, PPC_FP(1u + fp_i), fw);
                 fp_i++;
             } else {
+                uint64_t ld_off = (uint64_t)slot * 8u;
+                if (is.target->is_big_endian && fw == 4u) ld_off += 4u;
                 emit(&is, minst_make_2(MI_LOAD_INARG, fw, 0u,
-                    mop_vreg_def(pv), mop_imm((int64_t)((uint64_t)slot * 8u))));
+                    mop_vreg_def(pv), mop_imm((int64_t)ld_off)));
             }
             slot++;
             pi++;

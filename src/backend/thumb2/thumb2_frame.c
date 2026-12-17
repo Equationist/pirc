@@ -22,6 +22,7 @@
 
 #include "backend/backend.h"
 #include "backend/isel_common.h"
+#include "target/target.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -87,9 +88,15 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     (ins->op == MI_T2_LOAD_IMM_FP && ins->width == 8u)) {
                     mf->used_callee_gp_mask |= (1u << 11u);
                 }
+                if (mf->target->arch == PIR_ARCH_ARM32 && !pir_arm_has_ldrex_subword(mf->target) &&
+                    (ins->op == MI_T2_ATOMIC_RMW || ins->op == MI_T2_ATOMIC_CAS)) {
+                    mf->used_callee_gp_mask |= (1u << 10u) | (1u << 11u);
+                }
                 if (ins->op == MI_T2_ATOMIC_RMW || ins->op == MI_T2_ATOMIC_CAS ||
-                    (ins->op == MI_T2_BITOP && ins->aux_id == 4u) ||
+                    ins->op == MI_T2_BITOP ||
                     ins->op == MI_T2_SWITCH_TBL || ins->op == MI_T2_MUL_WIDE ||
+                    (mf->target->arch == PIR_ARCH_ARM32 && !pir_arm_has_sxt_uxt(mf->target) &&
+                     (ins->op == MI_T2_MUL || ins->op == MI_T2_MLA)) ||
                     ins->op == MI_VA_START ||
                     (ins->op == MI_T2_SYM_ADDR && ins->op_count >= 2u &&
                      ins->ops[1].kind == MOP_SYM &&
@@ -396,9 +403,15 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                             mop_imm((int64_t)fp_first), mop_imm((int64_t)fp_cnt)));
                     }
                     if (need_lr) {
-                        /* Fast single-instruction return: pop {..., pc}! */
-                        uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
-                        PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
+                        if (mf->target->arm_isa == PIR_ARM_ISA_V4T) {
+                            /* ARMv4T pop {..., pc} does not interwork; use pop {..., lr}; bx lr. */
+                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));
+                            PIR_VEC_PUSH(&out, ins); /* emits bx lr */
+                        } else {
+                            /* Fast single-instruction return: pop {..., pc}! */
+                            uint32_t ret_mask = (gp_mask & ~(1u << 14u)) | (1u << 15u);
+                            PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)ret_mask)));
+                        }
                     } else {
                         if (gp_mask != 0u) {
                             PIR_VEC_PUSH(&out, minst_make_1(MI_T2_POP, 4u, loc, mop_imm((int64_t)gp_mask)));

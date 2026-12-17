@@ -1,14 +1,11 @@
 @ Copyright (c) 2026 Ummon Karpe
 @ SPDX-License-Identifier: MIT
 @
-@ Bare-metal ARMv7-A (A32 + VFPv3-D16) startup, exception vectors (VBAR),
-@ TPIDRURO Variant-I TLS init, ARM semihosting I/O & exit (svc #0x123456),
-@ and __pir_setjmp / __pir_longjmp for QEMU -M virt -cpu cortex-a15.
+@ Bare-metal ARM32 (ARMv4T / ARMv5TE / ARMv6 / ARMv7-A) startup, exception vectors,
+@ optional VFP + TPIDRURO TLS + MMU init, ARM semihosting I/O & exit (svc #0x123456),
+@ and __pir_setjmp / __pir_longjmp for QEMU (-M virt / -M versatilepb).
 
 	.syntax unified
-	.arch armv7-a
-	.arch_extension idiv
-	.fpu vfpv3-d16
 	.arm
 
 	.section .text.vectors, "ax", %progbits
@@ -32,19 +29,39 @@ _start:
 	@ Initialize 8-byte-aligned stack
 	ldr sp, =__stack_top
 
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
 	@ Install exception vector table via VBAR
 	ldr r0, =__arm32_vectors
 	mcr p15, 0, r0, c12, c0, 0
 	isb
+#else
+	@ Install exception vector stub at 0x00000000 (RAM on QEMU VersatilePB)
+	mov r0, #0
+	ldr r1, =__arm32_vec_stub
+	mov r2, #16
+0:
+	ldr r3, [r1], #4
+	str r3, [r0], #4
+	subs r2, r2, #1
+	bne 0b
+#endif
 
-	@ Enable VFPv3 (CPACR CP10/CP11 full access + FPEXC.EN)
+#ifdef __ARM_FP
+	@ Enable VFP (CPACR CP10/CP11 full access + FPEXC.EN)
 	mrc p15, 0, r0, c1, c0, 2
 	orr r0, r0, #(0xF << 20)
 	mcr p15, 0, r0, c1, c0, 2
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
 	isb
+#elif defined(__ARM_ARCH) && __ARM_ARCH == 6
+	mov r0, #0
+	mcr p15, 0, r0, c7, c5, 4
+#endif
 	mov r0, #0x40000000
 	vmsr fpexc, r0
+#endif
 
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
 	@ Clear .tbss (__tbss_start..__tbss_end)
 	ldr r0, =__tbss_start
 	ldr r1, =__tbss_end
@@ -55,6 +72,7 @@ _start:
 	strb r2, [r0], #1
 	b 1b
 2:
+#endif
 
 	@ Clear .bss (__bss_start..__bss_end)
 	ldr r0, =__bss_start
@@ -67,6 +85,7 @@ _start:
 	b 3b
 4:
 
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
 	@ Initialize Variant-I TLS thread pointer (TPIDRURO = &_tls_tcb)
 	ldr r0, =_tls_tcb
 	mcr p15, 0, r0, c13, c0, 3
@@ -92,6 +111,7 @@ _start:
 	orr r0, r0, #0x0001          @ set M (enable MMU)
 	mcr p15, 0, r0, c1, c0, 0
 	isb
+#endif
 
 	@ Call main(0, NULL)
 	mov r0, #0
@@ -101,6 +121,28 @@ _start:
 	bl __pir_arm32_exit
 5:
 	b 5b
+	.p2align 2
+	.ltorg
+#if !defined(__ARM_ARCH) || __ARM_ARCH < 7
+	.p2align 2
+__arm32_vec_stub:
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	ldr pc, [pc, #24]
+	.word _start
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+	.word __pir_arm32_trap
+#endif
 	.size _start, .-_start
 
 	.text
@@ -109,8 +151,8 @@ _start:
 	.type __pir_arm32_exit, %function
 __pir_arm32_exit:
 	sub sp, sp, #8
-	movw r2, #0x0026
-	movt r2, #0x0002
+	mov r2, #0x26
+	orr r2, r2, #0x00020000
 	str r2, [sp, #0]
 	str r0, [sp, #4]
 	mov r0, #0x20
@@ -127,6 +169,8 @@ __pir_arm32_trap:
 	ldr sp, =__stack_top
 	mov r0, #132
 	b __pir_arm32_exit
+	.p2align 2
+	.ltorg
 	.size __pir_arm32_trap, .-__pir_arm32_trap
 
 	.p2align 2
@@ -174,7 +218,47 @@ __pir_longjmp:
 	bx lr
 	.size __pir_longjmp, .-__pir_longjmp
 
+#if !defined(__ARM_ARCH) || __ARM_ARCH < 7
+	.p2align 2
+	.globl __aeabi_uldivmod
+	.type __aeabi_uldivmod, %function
+__aeabi_uldivmod:
+	push {r4, lr}
+	sub sp, sp, #24
+	add r4, sp, #8
+	str r4, [sp, #0]
+	bl __pir_arm_uldivmod_out
+	ldr r0, [sp, #8]
+	ldr r1, [sp, #12]
+	ldr r2, [sp, #16]
+	ldr r3, [sp, #20]
+	add sp, sp, #24
+	pop {r4, lr}
+	bx lr
+	.size __aeabi_uldivmod, .-__aeabi_uldivmod
+
+	.p2align 2
+	.globl __aeabi_ldivmod
+	.type __aeabi_ldivmod, %function
+__aeabi_ldivmod:
+	push {r4, lr}
+	sub sp, sp, #24
+	add r4, sp, #8
+	str r4, [sp, #0]
+	bl __pir_arm_ldivmod_out
+	ldr r0, [sp, #8]
+	ldr r1, [sp, #12]
+	ldr r2, [sp, #16]
+	ldr r3, [sp, #20]
+	add sp, sp, #24
+	pop {r4, lr}
+	bx lr
+	.size __aeabi_ldivmod, .-__aeabi_ldivmod
+
+	.bss
+#else
 	.bss
 	.p2align 14
 __arm32_ttb:
 	.space 16384
+#endif

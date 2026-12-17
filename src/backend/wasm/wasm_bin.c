@@ -22,6 +22,15 @@ static void bb_uleb32(PirByteBuf *b, uint32_t v) {
     } while (v != 0u);
 }
 
+static void bb_uleb64(PirByteBuf *b, uint64_t v) {
+    do {
+        uint8_t byte = (uint8_t)(v & 0x7Fu);
+        v >>= 7u;
+        if (v != 0u) byte |= 0x80u;
+        pir_bb_u8(b, byte);
+    } while (v != 0u);
+}
+
 static void bb_sleb32(PirByteBuf *b, int32_t v) {
     bool more = true;
     while (more) {
@@ -69,7 +78,16 @@ static void bb_wasm_section(PirByteBuf *out, uint8_t sec_id, const PirByteBuf *p
     if (payload->len > 0u) pir_bb_append(out, payload->data, payload->len);
 }
 
-static void encode_inst(PirByteBuf *b, const WasmInst *wi) {
+static void bb_memarg(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
+    bb_uleb32(b, wi->mem_align);
+    if (is_mem64) {
+        bb_uleb64(b, wi->mem_offset);
+    } else {
+        bb_uleb32(b, (uint32_t)wi->mem_offset);
+    }
+}
+
+static void encode_inst(PirByteBuf *b, const WasmInst *wi, bool is_mem64) {
     switch (wi->op) {
         case WASM_OP_UNREACHABLE: pir_bb_u8(b, 0x00u); break;
         case WASM_OP_NOP:         pir_bb_u8(b, 0x01u); break;
@@ -100,29 +118,33 @@ static void encode_inst(PirByteBuf *b, const WasmInst *wi) {
         case WASM_OP_GLOBAL_GET: pir_bb_u8(b, 0x23u); bb_uleb32(b, wi->imm_u32); break;
         case WASM_OP_GLOBAL_SET: pir_bb_u8(b, 0x24u); bb_uleb32(b, wi->imm_u32); break;
 
-        case WASM_OP_I32_LOAD:     pir_bb_u8(b, 0x28u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD:     pir_bb_u8(b, 0x29u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_F32_LOAD:     pir_bb_u8(b, 0x2Au); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_F64_LOAD:     pir_bb_u8(b, 0x2Bu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_LOAD8_S:  pir_bb_u8(b, 0x2Cu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_LOAD8_U:  pir_bb_u8(b, 0x2Du); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_LOAD16_S: pir_bb_u8(b, 0x2Eu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_LOAD16_U: pir_bb_u8(b, 0x2Fu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD8_S:  pir_bb_u8(b, 0x30u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD8_U:  pir_bb_u8(b, 0x31u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD16_S: pir_bb_u8(b, 0x32u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD16_U: pir_bb_u8(b, 0x33u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD32_S: pir_bb_u8(b, 0x34u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_LOAD32_U: pir_bb_u8(b, 0x35u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_STORE:    pir_bb_u8(b, 0x36u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_STORE:    pir_bb_u8(b, 0x37u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_F32_STORE:    pir_bb_u8(b, 0x38u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_F64_STORE:    pir_bb_u8(b, 0x39u); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_STORE8:   pir_bb_u8(b, 0x3Au); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I32_STORE16:  pir_bb_u8(b, 0x3Bu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_STORE8:   pir_bb_u8(b, 0x3Cu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_STORE16:  pir_bb_u8(b, 0x3Du); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
-        case WASM_OP_I64_STORE32:  pir_bb_u8(b, 0x3Eu); bb_uleb32(b, wi->mem_align); bb_uleb32(b, wi->imm_u32); break;
+        case WASM_OP_I32_LOAD:     pir_bb_u8(b, 0x28u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD:     pir_bb_u8(b, 0x29u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_F32_LOAD:     pir_bb_u8(b, 0x2Au); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_F64_LOAD:     pir_bb_u8(b, 0x2Bu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_LOAD8_S:  pir_bb_u8(b, 0x2Cu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_LOAD8_U:  pir_bb_u8(b, 0x2Du); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_LOAD16_S: pir_bb_u8(b, 0x2Eu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_LOAD16_U: pir_bb_u8(b, 0x2Fu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD8_S:  pir_bb_u8(b, 0x30u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD8_U:  pir_bb_u8(b, 0x31u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD16_S: pir_bb_u8(b, 0x32u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD16_U: pir_bb_u8(b, 0x33u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD32_S: pir_bb_u8(b, 0x34u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_LOAD32_U: pir_bb_u8(b, 0x35u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_STORE:    pir_bb_u8(b, 0x36u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_STORE:    pir_bb_u8(b, 0x37u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_F32_STORE:    pir_bb_u8(b, 0x38u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_F64_STORE:    pir_bb_u8(b, 0x39u); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_STORE8:   pir_bb_u8(b, 0x3Au); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I32_STORE16:  pir_bb_u8(b, 0x3Bu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_STORE8:   pir_bb_u8(b, 0x3Cu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_STORE16:  pir_bb_u8(b, 0x3Du); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_I64_STORE32:  pir_bb_u8(b, 0x3Eu); bb_memarg(b, wi, is_mem64); break;
+        case WASM_OP_MEMORY_SIZE:  pir_bb_u8(b, 0x3Fu); pir_bb_u8(b, 0x00u); break;
+        case WASM_OP_MEMORY_GROW:  pir_bb_u8(b, 0x40u); pir_bb_u8(b, 0x00u); break;
+        case WASM_OP_MEMORY_COPY:  pir_bb_u8(b, 0xFCu); bb_uleb32(b, 10u); pir_bb_u8(b, 0x00u); pir_bb_u8(b, 0x00u); break;
+        case WASM_OP_MEMORY_FILL:  pir_bb_u8(b, 0xFCu); bb_uleb32(b, 11u); pir_bb_u8(b, 0x00u); break;
 
         case WASM_OP_I32_CONST: pir_bb_u8(b, 0x41u); bb_sleb32(b, wi->imm_i32); break;
         case WASM_OP_I64_CONST: pir_bb_u8(b, 0x42u); bb_sleb64(b, (int64_t)wi->imm_u64); break;
@@ -348,12 +370,17 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
     {
         sec.len = 0u;
         bb_uleb32(&sec, 1u);
-        pir_bb_u8(&sec, 0x00u); /* min-only limit */
-        bb_uleb32(&sec, wm->init_mem_pages);
+        if (wm->is_mem64) {
+            pir_bb_u8(&sec, 0x04u); /* memory64, min-only limit */
+            bb_uleb64(&sec, wm->init_mem_pages);
+        } else {
+            pir_bb_u8(&sec, 0x00u); /* memory32, min-only limit */
+            bb_uleb32(&sec, (uint32_t)wm->init_mem_pages);
+        }
         bb_wasm_section(&out, 5u, &sec);
     }
 
-    /* Section 6: Global ($__stack_pointer and exported data addresses) */
+    /* Section 6: Global ($__stack_pointer, $__heap_ptr, and exported data addresses) */
     if (wm->global_count > 0u) {
         sec.len = 0u;
         bb_uleb32(&sec, wm->global_count);
@@ -361,8 +388,13 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
             const WasmGlobalDef *gd = &wm->globals[i];
             pir_bb_u8(&sec, (uint8_t)gd->val_type);
             pir_bb_u8(&sec, gd->is_mutable ? 0x01u : 0x00u);
-            pir_bb_u8(&sec, 0x41u); /* i32.const */
-            bb_sleb32(&sec, gd->init_i32);
+            if (gd->val_type == WASM_VAL_I64) {
+                pir_bb_u8(&sec, 0x42u); /* i64.const */
+                bb_sleb64(&sec, gd->init_val);
+            } else {
+                pir_bb_u8(&sec, 0x41u); /* i32.const */
+                bb_sleb32(&sec, (int32_t)gd->init_val);
+            }
             pir_bb_u8(&sec, 0x0Bu); /* end */
         }
         bb_wasm_section(&out, 6u, &sec);
@@ -423,7 +455,7 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
 
             /* Function bytecode + end */
             for (uint32_t k = 0u; k < wf->inst_count; ++k) {
-                encode_inst(&body, &wf->insts[k]);
+                encode_inst(&body, &wf->insts[k], wm->is_mem64);
             }
             pir_bb_u8(&body, 0x0Bu);
 
@@ -441,8 +473,13 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
         for (uint32_t i = 0u; i < wm->data_seg_count; ++i) {
             const WasmDataSeg *seg = &wm->data_segs[i];
             pir_bb_u8(&sec, 0x00u); /* active segment on memory 0 */
-            pir_bb_u8(&sec, 0x41u); /* i32.const offset */
-            bb_sleb32(&sec, (int32_t)seg->mem_offset);
+            if (wm->is_mem64) {
+                pir_bb_u8(&sec, 0x42u); /* i64.const offset */
+                bb_sleb64(&sec, (int64_t)seg->mem_offset);
+            } else {
+                pir_bb_u8(&sec, 0x41u); /* i32.const offset */
+                bb_sleb32(&sec, (int32_t)(uint32_t)seg->mem_offset);
+            }
             pir_bb_u8(&sec, 0x0Bu); /* end */
             bb_uleb32(&sec, seg->len);
             if (seg->len > 0u) pir_bb_append(&sec, seg->bytes, seg->len);
@@ -452,7 +489,8 @@ bool pir_wasm_write_bin(const WasmModule *wm, const char *output_path, PirDiag *
 
     bool ok = pir_obj_write_file(output_path, out.data, out.len);
     if (!ok) {
-        pir_diag_error(diag, 0u, 0u, "wasm32: failed to write '%s'", output_path);
+        pir_diag_error(diag, 0u, 0u, "%s: failed to write '%s'",
+                       wm->is_mem64 ? "wasm64" : "wasm32", output_path);
     }
     free(sec.data);
     free(out.data);

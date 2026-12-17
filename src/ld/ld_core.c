@@ -1205,6 +1205,56 @@ static bool load_requested_libs(PirLdCtx *ctx) {
     return true;
 }
 
+static bool pe_subsystem_is_efi(uint16_t subsys) {
+    return subsys >= PE_SUBSYSTEM_EFI_APPLICATION && subsys <= PE_SUBSYSTEM_EFI_ROM;
+}
+
+static bool ld_streq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool parse_pe_subsystem(const char *s, uint16_t *out) {
+    if (!s || !s[0]) return false;
+    char buf[64];
+    const char *comma = strchr(s, ',');
+    size_t len = comma ? (size_t)(comma - s) : strlen(s);
+    if (len == 0u || len >= sizeof(buf)) return false;
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+
+    if (ld_streq_ci(buf, "gui") || ld_streq_ci(buf, "windows")) {
+        *out = PE_SUBSYSTEM_WINDOWS_GUI;
+        return true;
+    }
+    if (ld_streq_ci(buf, "cui") || ld_streq_ci(buf, "console")) {
+        *out = PE_SUBSYSTEM_WINDOWS_CUI;
+        return true;
+    }
+    if (ld_streq_ci(buf, "efi_application") || ld_streq_ci(buf, "efi-application") ||
+        ld_streq_ci(buf, "efi_app") || ld_streq_ci(buf, "efi-app")) {
+        *out = PE_SUBSYSTEM_EFI_APPLICATION;
+        return true;
+    }
+    if (ld_streq_ci(buf, "efi_boot_service_driver") || ld_streq_ci(buf, "efi-boot-service-driver")) {
+        *out = PE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER;
+        return true;
+    }
+    if (ld_streq_ci(buf, "efi_runtime_driver") || ld_streq_ci(buf, "efi-runtime-driver")) {
+        *out = PE_SUBSYSTEM_EFI_RUNTIME_DRIVER;
+        return true;
+    }
+    if (ld_streq_ci(buf, "efi_rom") || ld_streq_ci(buf, "efi-rom")) {
+        *out = PE_SUBSYSTEM_EFI_ROM;
+        return true;
+    }
+    return false;
+}
+
 static bool is_gc_root_section(const PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec *s) {
     if ((s->flags & LD_SEC_ALLOC) == 0u || (s->flags & LD_SEC_DISCARD)) return false;
     if (s->flags & (LD_SEC_INIT_ARRAY | LD_SEC_FINI_ARRAY | LD_SEC_TLS | LD_SEC_TLV_VARS)) return true;
@@ -1286,9 +1336,11 @@ void pir_ld_gc_sections(PirLdCtx *ctx) {
             GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
         }
     } else if (ctx->fmt == LD_FMT_PE) {
-        static const char *const PE_ENTRIES[] = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
-        for (size_t k = 0u; k < sizeof(PE_ENTRIES) / sizeof(PE_ENTRIES[0]); ++k) {
-            uint32_t egi = pir_ld_global_find(ctx, PE_ENTRIES[k]);
+        static const char *const PE_ENTRIES[]  = { "mainCRTStartup", "main", "_start", "WinMainCRTStartup" };
+        static const char *const EFI_ENTRIES[] = { "efi_main", "EfiMain", "_start", "main" };
+        const char *const *entries = pe_subsystem_is_efi(ctx->pe_subsystem) ? EFI_ENTRIES : PE_ENTRIES;
+        for (size_t k = 0u; k < 4u; ++k) {
+            uint32_t egi = pir_ld_global_find(ctx, entries[k]);
             if (egi != UINT32_MAX && ctx->globals[egi].state == LD_G_DEFINED) {
                 GC_MARK(ctx->globals[egi].obj_idx, ctx->globals[egi].sec_idx);
                 break;
@@ -1410,15 +1462,22 @@ static void seed_entry_for_archives(PirLdCtx *ctx) {
         return;
     }
 
-    const char *cands[4];
+    const char *cands[6];
     size_t ncands = 0u;
     if (ctx->fmt == LD_FMT_MACHO) {
         cands[ncands++] = "_main";
-    } else if (ctx->fmt == LD_FMT_PE) {
-        cands[ncands++] = "mainCRTStartup";
-        cands[ncands++] = "main";
-        cands[ncands++] = "_start";
-        cands[ncands++] = "WinMainCRTStartup";
+    } else if (ctx->fmt == LD_FMT_PE || pe_subsystem_is_efi(ctx->pe_subsystem)) {
+        if (pe_subsystem_is_efi(ctx->pe_subsystem)) {
+            cands[ncands++] = "efi_main";
+            cands[ncands++] = "EfiMain";
+            cands[ncands++] = "_start";
+            cands[ncands++] = "main";
+        } else {
+            cands[ncands++] = "mainCRTStartup";
+            cands[ncands++] = "main";
+            cands[ncands++] = "_start";
+            cands[ncands++] = "WinMainCRTStartup";
+        }
     } else if (ctx->fmt == LD_FMT_ELF) {
         cands[ncands++] = "_start";
         cands[ncands++] = "main";
@@ -1605,14 +1664,21 @@ int pir_ld_main_argv(int argc, char **argv) {
             else { pir_ld_error(&ctx, "unknown format '%s'", f); goto fail; }
         } else if (strcmp(arg, "-subsystem") == 0 && i + 1 < argc) {
             const char *s = argv[++i];
-            if (strcmp(s, "gui") == 0 || strcmp(s, "windows") == 0) ctx.pe_subsystem = PE_SUBSYSTEM_WINDOWS_GUI;
-            else ctx.pe_subsystem = PE_SUBSYSTEM_WINDOWS_CUI;
+            if (!parse_pe_subsystem(s, &ctx.pe_subsystem)) {
+                pir_ld_error(&ctx, "unknown PE subsystem '%s'", s);
+                goto fail;
+            }
+        } else if (strncmp(arg, "-subsystem=", 11u) == 0 || strncmp(arg, "--subsystem=", 12u) == 0) {
+            const char *s = strchr(arg, '=') + 1;
+            if (!parse_pe_subsystem(s, &ctx.pe_subsystem)) {
+                pir_ld_error(&ctx, "unknown PE subsystem '%s'", s);
+                goto fail;
+            }
         } else if (strncmp(arg, "/SUBSYSTEM:", 11u) == 0 || strncmp(arg, "/subsystem:", 11u) == 0) {
             const char *s = arg + 11;
-            if (strncmp(s, "WINDOWS", 7u) == 0 || strncmp(s, "windows", 7u) == 0) {
-                ctx.pe_subsystem = PE_SUBSYSTEM_WINDOWS_GUI;
-            } else {
-                ctx.pe_subsystem = PE_SUBSYSTEM_WINDOWS_CUI;
+            if (!parse_pe_subsystem(s, &ctx.pe_subsystem)) {
+                pir_ld_error(&ctx, "unknown PE subsystem '%s'", s);
+                goto fail;
             }
         } else if (strncmp(arg, "--dll-import=", 13u) == 0) {
             const char *spec = arg + 13;

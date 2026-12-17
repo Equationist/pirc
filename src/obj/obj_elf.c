@@ -57,7 +57,14 @@ static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
         case PIR_ARCH_RV32:
             out->e_machine = ELF_EM_RISCV;
             out->is_64     = false;
-            out->e_flags   = 0x4u; /* EF_RISCV_FLOAT_ABI_DOUBLE */
+            out->e_flags   = EF_RISCV_FLOAT_ABI_DOUBLE;
+            out->r_abs32   = 1u;   /* R_RISCV_32 */
+            out->r_rel32   = 57u;  /* R_RISCV_32_PCREL */
+            return true;
+        case PIR_ARCH_RV32EC:
+            out->e_machine = ELF_EM_RISCV;
+            out->is_64     = false;
+            out->e_flags   = EF_RISCV_RVC | EF_RISCV_RVE;
             out->r_abs32   = 1u;   /* R_RISCV_32 */
             out->r_rel32   = 57u;  /* R_RISCV_32_PCREL */
             return true;

@@ -167,7 +167,7 @@ static void emit_sym_addr(ISelCtx *c, MVReg dst, const char *name, int64_t offse
     if (name && strncmp(name, "__pir_lsda_", 11) == 0) use_got = false;
 
     MVReg base = (offset != 0) ? new_gp(c, 8u) : dst;
-    if (is_tls) {
+    if (is_tls && pir_target_has_native_tls(c->target)) {
         if (c->target->os == PIR_OS_MACOS) {
             /* Darwin TLV thunk call returns thread variable address in x0 and clobbers caller-saved regs! */
             c->mf->has_calls = true;
@@ -1291,7 +1291,7 @@ static void plan_call_args(const PirTargetSpec *target,
                            ArgLoc *locs, uint64_t *out_stack_bytes,
                            uint32_t *out_gp_used, uint32_t *out_fp_used) {
     bool is_darwin = (target->os == PIR_OS_MACOS);
-    bool is_win64  = (target->os == PIR_OS_WINDOWS);
+    bool is_win64  = pir_os_is_win_abi(target->os);
     uint32_t gp = 0u, fp = 0u;
     uint64_t st_off = 0u;
 
@@ -1383,7 +1383,7 @@ static void emit_call_inst(ISelCtx *c, const PirInst *inst, uint32_t loc) {
 
     /* Native compiler-rt adapter for 5-arg (__out, alo, ahi, blo, bhi) __pir_*ti3 -> host __*ti3.
      * On Windows ARM64 (MSVC), compiler-rt __*ti3 helpers do not exist; use standard 5-arg PIR libcall. */
-    const char *host_ti3 = (c->target->os != PIR_OS_WINDOWS && !is_ind &&
+    const char *host_ti3 = (!pir_os_is_win_abi(c->target->os) && !is_ind &&
                             inst->operands[0].kind == PIR_OPER_SYM)
                            ? ti3_host_libcall(inst->operands[0].u.sym.name) : NULL;
     if (host_ti3 != NULL && nargs == 5u &&

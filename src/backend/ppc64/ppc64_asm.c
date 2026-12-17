@@ -417,13 +417,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tbne- %sARM_%u\n", lp, seq);
                 fputs("\tisync\n", out);
             } else {
-                /* Little-endian sub-word (1B/2B) atomic RMW via aligned-word lwarx/stwcx.
-                 * Bit shift = (ptr & offmask) * 8 (NO XOR because PPC64LE is Little-Endian!). */
+                /* Sub-word (1B/2B) atomic RMW via aligned-word lwarx/stwcx.
+                 * Bit shift = ((ptr & offmask) ^ offmask) * 8 on BE, (ptr & offmask) * 8 on LE. */
                 unsigned wmask   = (ins->width == 1u) ? 255u : 65535u;
                 unsigned offmask = (ins->width == 1u) ? 3u : 2u;
                 fprintf(out, "\tmr 0, %u\n", ptr);
                 fprintf(out, "\tclrrdi 11, 0, 2\n");
                 fprintf(out, "\tandi. 12, 0, %u\n", offmask);
+                if (target->is_big_endian) {
+                    fprintf(out, "\txori 12, 12, %u\n", offmask);
+                }
                 fprintf(out, "\tslwi 12, 12, 3\n");
                 fprintf(out, "%sARM_%u:\n", lp, seq);
                 fprintf(out, "\tlwarx %u, 0, 11\n", rd);
@@ -485,6 +488,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 fprintf(out, "\tmr 0, %u\n", ptr);
                 fprintf(out, "\tclrrdi 11, 0, 2\n");
                 fprintf(out, "\tandi. 12, 0, %u\n", offmask);
+                if (target->is_big_endian) {
+                    fprintf(out, "\txori 12, 12, %u\n", offmask);
+                }
                 fprintf(out, "\tslwi 12, 12, 3\n");
                 fprintf(out, "%sCAS_%u:\n", lp, seq);
                 fprintf(out, "\tlwarx %u, 0, 11\n", r_old);
@@ -654,7 +660,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         /* =================================================================
-         * POWER8 LE 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
+         * POWER8 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
          * ================================================================= */
         case MI_VEC_LD: {
             unsigned d = fp_num(ins->ops[0].u.preg);
@@ -676,7 +682,9 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     emit_li64(out, 0u, disp);
                     fprintf(out, "\tlxvd2x %u, %u, 0\n", vd, ra);
                 }
-                fprintf(out, "\txxswapd %u, %u\n", vd, vd);
+                if (!target->is_big_endian) {
+                    fprintf(out, "\txxswapd %u, %u\n", vd, vd);
+                }
             }
             return;
         }
@@ -686,8 +694,12 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned vs = 32u + s;
             unsigned ra = gp_num(ins->ops[1].u.preg);
             int64_t disp = ins->ops[2].u.imm;
-            fprintf(out, "\txxswapd 0, %u\n", vs);
             if (ins->width == 8u) {
+                if (target->is_big_endian) {
+                    fprintf(out, "\txxlor 0, %u, %u\n", vs, vs);
+                } else {
+                    fprintf(out, "\txxswapd 0, %u\n", vs);
+                }
                 if (disp >= -32768 && disp <= 32767) {
                     fprintf(out, "\tstfd 0, %" PRId64 "(%u)\n", disp, ra);
                 } else {
@@ -695,11 +707,16 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tstfdx 0, %u, 0\n", ra);
                 }
             } else {
+                unsigned st_src = vs;
+                if (!target->is_big_endian) {
+                    fprintf(out, "\txxswapd 0, %u\n", vs);
+                    st_src = 0u;
+                }
                 if (disp == 0) {
-                    fprintf(out, "\tstxvd2x 0, 0, %u\n", ra);
+                    fprintf(out, "\tstxvd2x %u, 0, %u\n", st_src, ra);
                 } else {
                     emit_li64(out, 0u, disp);
-                    fprintf(out, "\tstxvd2x 0, %u, 0\n", ra);
+                    fprintf(out, "\tstxvd2x %u, %u, 0\n", st_src, ra);
                 }
             }
             return;
@@ -747,37 +764,40 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned vs = 32u + s;
             unsigned lane = (unsigned)ins->ops[2].u.imm;
             uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            bool be = target->is_big_endian;
             if (ins->aux_id == 1u) {
                 unsigned fd = fp_num(ins->ops[0].u.preg);
                 if (eb == 8u) {
-                    fprintf(out, "\txxpermdi %u, %u, %u, %u\n", fd, vs, vs, (lane & 1u) ? 0u : 3u);
+                    unsigned dm = be ? ((lane & 1u) ? 3u : 0u) : ((lane & 1u) ? 0u : 3u);
+                    fprintf(out, "\txxpermdi %u, %u, %u, %u\n", fd, vs, vs, dm);
                 } else {
-                    unsigned be_w = 3u - (lane & 3u);
+                    unsigned be_w = be ? (lane & 3u) : (3u - (lane & 3u));
                     fprintf(out, "\tvspltw 0, %u, %u\n", s, be_w);
                     fprintf(out, "\txscvspdpn %u, 32\n", fd);
                 }
             } else {
                 unsigned rd = gp_num(ins->ops[0].u.preg);
                 if (eb == 8u) {
-                    if ((lane & 1u) != 0u) {
+                    bool in_dw0 = be ? ((lane & 1u) == 0u) : ((lane & 1u) != 0u);
+                    if (in_dw0) {
                         fprintf(out, "\tmfvsrd %u, %u\n", rd, vs);
                     } else {
                         fprintf(out, "\txxswapd 0, %u\n", vs);
                         fprintf(out, "\tmfvsrd %u, 0\n", rd);
                     }
                 } else if (eb == 4u) {
-                    unsigned be_w = 3u - (lane & 3u);
+                    unsigned be_w = be ? (lane & 3u) : (3u - (lane & 3u));
                     fprintf(out, "\tvspltw 0, %u, %u\n", s, be_w);
                     fprintf(out, "\tmfvsrwz %u, 32\n", rd);
                     if (ins->is_signed) fprintf(out, "\textsw %u, %u\n", rd, rd);
                 } else if (eb == 2u) {
-                    unsigned be_h = 7u - (lane & 7u);
+                    unsigned be_h = be ? (lane & 7u) : (7u - (lane & 7u));
                     fprintf(out, "\tvsplth 0, %u, %u\n", s, be_h);
                     fprintf(out, "\tmfvsrd %u, 32\n", rd);
                     if (ins->is_signed) fprintf(out, "\textsh %u, %u\n", rd, rd);
                     else                fprintf(out, "\trldicl %u, %u, 0, 48\n", rd, rd);
                 } else {
-                    unsigned be_b = 15u - (lane & 15u);
+                    unsigned be_b = be ? (lane & 15u) : (15u - (lane & 15u));
                     fprintf(out, "\tvspltb 0, %u, %u\n", s, be_b);
                     fprintf(out, "\tmfvsrd %u, 32\n", rd);
                     if (ins->is_signed) fprintf(out, "\textsb %u, %u\n", rd, rd);
@@ -794,6 +814,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned vs = 32u + s;
             unsigned lane = (unsigned)ins->ops[3].u.imm;
             uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            bool be = target->is_big_endian;
             if (eb == 8u) {
                 unsigned nv = 0u;
                 if (ins->aux_id == 1u) {
@@ -801,7 +822,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 } else {
                     fprintf(out, "\tmtvsrd 0, %u\n", gp_num(ins->ops[2].u.preg));
                 }
-                if ((lane & 1u) == 0u) {
+                bool put_dw0 = be ? ((lane & 1u) == 0u) : ((lane & 1u) != 0u);
+                if (!put_dw0) {
                     fprintf(out, "\txxpermdi %u, %u, %u, 0\n", vd, vs, nv);
                 } else {
                     fprintf(out, "\txxpermdi %u, %u, %u, 1\n", vd, nv, vs);
@@ -810,7 +832,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 unsigned fs = fp_num(ins->ops[2].u.preg);
                 fprintf(out, "\txscvdpspn 32, %u\n", fs);
                 fputs("\tvspltw 0, 0, 0\n", out);
-                switch (lane & 3u) {
+                unsigned le_w = be ? (3u - (lane & 3u)) : (lane & 3u);
+                switch (le_w) {
                     case 0u:
                         fprintf(out, "\txxmrglw 0, %u, 32\n", vs);
                         fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vs);
@@ -832,19 +855,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 unsigned rs = gp_num(ins->ops[2].u.preg);
                 unsigned byte_pos = (lane * (unsigned)eb) & 15u;
                 unsigned nbits = (unsigned)eb * 8u;
-                if (byte_pos < 8u) {
-                    unsigned bit_off = byte_pos * 8u;
-                    unsigned mb = 64u - bit_off - nbits;
+                bool in_dw0 = be ? (byte_pos < 8u) : (byte_pos >= 8u);
+                unsigned sh, mb;
+                if (be) {
+                    mb = (byte_pos & 7u) * 8u;
+                    sh = (64u - mb - nbits) & 63u;
+                } else {
+                    sh = (byte_pos & 7u) * 8u;
+                    mb = 64u - sh - nbits;
+                }
+                if (!in_dw0) {
                     fprintf(out, "\txxswapd 0, %u\n", vs);
                     fputs("\tmfvsrd 0, 0\n", out);
-                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, bit_off, mb);
+                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, sh, mb);
                     fputs("\tmtvsrd 0, 0\n", out);
                     fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vs);
                 } else {
-                    unsigned bit_off = (byte_pos - 8u) * 8u;
-                    unsigned mb = 64u - bit_off - nbits;
                     fprintf(out, "\tmfvsrd 0, %u\n", vs);
-                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, bit_off, mb);
+                    fprintf(out, "\trldimi 0, %u, %u, %u\n", rs, sh, mb);
                     fputs("\tmtvsrd 0, 0\n", out);
                     fprintf(out, "\txxpermdi %u, 0, %u, 1\n", vd, vs);
                 }
@@ -859,18 +887,29 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             uint64_t lo = (uint64_t)ins->ops[3].u.imm;
             uint64_t hi = (uint64_t)ins->ops[4].u.imm;
             uint64_t vm_dw0 = 0u, vm_dw1 = 0u;
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
-                uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
-                vm_dw0 |= (bh << (k * 8u));
-                vm_dw1 |= (bl << (k * 8u));
+            if (target->is_big_endian) {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    vm_dw0 |= (((lo >> (k * 8u)) & 0xFFu) << ((7u - k) * 8u));
+                    vm_dw1 |= (((hi >> (k * 8u)) & 0xFFu) << ((7u - k) * 8u));
+                }
+            } else {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
+                    uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
+                    vm_dw0 |= (bh << (k * 8u));
+                    vm_dw1 |= (bl << (k * 8u));
+                }
             }
             emit_li64(out, 0u, (int64_t)vm_dw0);
             fputs("\tmtvsrd 32, 0\n", out);
             emit_li64(out, 0u, (int64_t)vm_dw1);
             fputs("\tmtvsrd 0, 0\n", out);
             fputs("\txxpermdi 32, 32, 0, 0\n", out);
-            fprintf(out, "\tvperm %u, %u, %u, 0\n", d, b, a);
+            if (target->is_big_endian) {
+                fprintf(out, "\tvperm %u, %u, %u, 0\n", d, a, b);
+            } else {
+                fprintf(out, "\tvperm %u, %u, %u, 0\n", d, b, a);
+            }
             return;
         }
 
@@ -1060,13 +1099,14 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned s = fp_num(ins->ops[1].u.preg);
             unsigned vd = 32u + d;
             unsigned vs = 32u + s;
+            bool be = target->is_big_endian;
             switch ((PirVecCvtKind)ins->aux_id) {
-                case PIR_VCVT_SEXT_B2H:   fprintf(out, "\tvupklsb %u, %u\n", d, s); break;
-                case PIR_VCVT_SEXT_H2W:   fprintf(out, "\tvupklsh %u, %u\n", d, s); break;
-                case PIR_VCVT_SEXT_W2D:   fprintf(out, "\tvupklsw %u, %u\n", d, s); break;
-                case PIR_VCVT_ZEXT_B2H:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglb %u, 0, %u\n", d, s); break;
-                case PIR_VCVT_ZEXT_H2W:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglh %u, 0, %u\n", d, s); break;
-                case PIR_VCVT_ZEXT_W2D:   fprintf(out, "\tvxor 0, 0, 0\n\tvmrglw %u, 0, %u\n", d, s); break;
+                case PIR_VCVT_SEXT_B2H:   fprintf(out, "\t%s %u, %u\n", be ? "vupkhsb" : "vupklsb", d, s); break;
+                case PIR_VCVT_SEXT_H2W:   fprintf(out, "\t%s %u, %u\n", be ? "vupkhsh" : "vupklsh", d, s); break;
+                case PIR_VCVT_SEXT_W2D:   fprintf(out, "\t%s %u, %u\n", be ? "vupkhsw" : "vupklsw", d, s); break;
+                case PIR_VCVT_ZEXT_B2H:   fprintf(out, "\tvxor 0, 0, 0\n\t%s %u, 0, %u\n", be ? "vmrghb" : "vmrglb", d, s); break;
+                case PIR_VCVT_ZEXT_H2W:   fprintf(out, "\tvxor 0, 0, 0\n\t%s %u, 0, %u\n", be ? "vmrghh" : "vmrglh", d, s); break;
+                case PIR_VCVT_ZEXT_W2D:   fprintf(out, "\tvxor 0, 0, 0\n\t%s %u, 0, %u\n", be ? "vmrghw" : "vmrglw", d, s); break;
                 case PIR_VCVT_TRUNC_H2B:  fprintf(out, "\tvpkuhum %u, %u, %u\n", d, s, s); break;
                 case PIR_VCVT_TRUNC_W2H:  fprintf(out, "\tvpkuwum %u, %u, %u\n", d, s, s); break;
                 case PIR_VCVT_TRUNC_D2W:  fprintf(out, "\tvpkudum %u, %u, %u\n", d, s, s); break;
@@ -1079,7 +1119,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_FPTOSI_D2D: fprintf(out, "\txvcvdpsxds %u, %u\n", vd, vs); break;
                 case PIR_VCVT_FPTOUI_D2D: fprintf(out, "\txvcvdpuxds %u, %u\n", vd, vs); break;
                 case PIR_VCVT_FPEXT_S2D:
-                    fprintf(out, "\txxmrglw 0, %u, %u\n\txvcvspdp %u, 0\n", vs, vs, vd);
+                    fprintf(out, "\t%s 0, %u, %u\n\txvcvspdp %u, 0\n", be ? "xxmrghw" : "xxmrglw", vs, vs, vd);
                     break;
                 case PIR_VCVT_FPTRUNC_D2S:
                     fprintf(out, "\txvcvdpsp 0, %u\n\txxsldwi 32, 0, 0, 2\n\txxmrghw 0, 0, 32\n\txxpermdi %u, 0, 0, 0\n",
@@ -1096,8 +1136,13 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned rlo = gp_num(ins->ops[1].u.preg);
             if (ins->op_count >= 3u) {
                 unsigned rhi = gp_num(ins->ops[2].u.preg);
-                fprintf(out, "\tmtvsrd %u, %u\n", vd, rhi);
-                fprintf(out, "\tmtvsrd 0, %u\n", rlo);
+                if (target->is_big_endian) {
+                    fprintf(out, "\tmtvsrd %u, %u\n", vd, rlo);
+                    fprintf(out, "\tmtvsrd 0, %u\n", rhi);
+                } else {
+                    fprintf(out, "\tmtvsrd %u, %u\n", vd, rhi);
+                    fprintf(out, "\tmtvsrd 0, %u\n", rlo);
+                }
                 fprintf(out, "\txxpermdi %u, %u, 0, 0\n", vd, vd);
             } else {
                 fprintf(out, "\tmtvsrd 0, %u\n", rlo);
@@ -1110,7 +1155,8 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             unsigned rd = gp_num(ins->ops[0].u.preg);
             unsigned vs = 32u + fp_num(ins->ops[1].u.preg);
             unsigned widx = (unsigned)ins->ops[2].u.imm;
-            if ((widx & 1u) != 0u) {
+            bool in_dw0 = target->is_big_endian ? ((widx & 1u) == 0u) : ((widx & 1u) != 0u);
+            if (in_dw0) {
                 fprintf(out, "\tmfvsrd %u, %u\n", rd, vs);
             } else {
                 fprintf(out, "\txxswapd 0, %u\n", vs);

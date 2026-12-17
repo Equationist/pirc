@@ -36,6 +36,8 @@ INVALID_TRIPLES=(
   "s390x-unknown-freebsd"
   "x86_64-unknown-solaris"
   "aarch64-unknown-unknown"
+  "x86_64-unknown-wasi"
+  "wasm64-unknown-linux-gnu"
   "x86_64"
   "bogus-triple"
 )
@@ -86,6 +88,9 @@ check_info "cortex-m0"                   "triple=thumbv6m-none-eabi" "os=baremet
 check_info "avr"                         "triple=avr-unknown-elf" "os=baremetal" "ptr_bytes=2" "ptr_align=1" "c_int_bytes=2"
 check_info "i8051"                       "triple=i8051-unknown-elf" "os=baremetal" "ptr_bytes=2" "c_int_bytes=2"
 check_info "wasm32"                      "triple=wasm32-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=4" "endian=little"
+check_info "wasm32-wasi"                 "triple=wasm32-unknown-wasi" "os=wasi" "abi=wasip1" "obj_format=wasm" "pal=wasi" "ptr_bytes=4" "endian=little"
+check_info "wasm64"                      "triple=wasm64-unknown-unknown" "os=baremetal" "obj_format=wasm" "ptr_bytes=8" "va_list_size=8" "endian=little"
+check_info "wasm64-unknown-wasip1"       "triple=wasm64-unknown-wasi" "os=wasi" "abi=wasip1" "obj_format=wasm" "pal=wasi" "ptr_bytes=8" "va_list_size=8" "endian=little"
 if "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^max_simd_bits=256$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_fma=1$' && \
    "$PIRC" --target=x86_64-unknown-linux-gnu --caps=x86-64-v3 --print-target-info | grep -q '^has_hw_vec_fma=1$' && \

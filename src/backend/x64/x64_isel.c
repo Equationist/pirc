@@ -252,7 +252,7 @@ static void emit_sym_addr(X64ISelCtx *c, MVReg dst, const char *name, int64_t of
     if (name && strncmp(name, "__pir_lsda_", 11) == 0) use_got = false;
 
     MVReg base = (offset != 0) ? new_gp(c, 8u) : dst;
-    if (is_tls) {
+    if (is_tls && pir_target_has_native_tls(c->target)) {
         if (c->target->os == PIR_OS_MACOS) {
             /* Darwin x86-64 TLV thunk call: mov rdi, [rip+_sym@TLVP]; call [rdi] -> rax. */
             c->mf->has_calls = true;
@@ -1854,7 +1854,7 @@ static void plan_call_args_x64(const PirTargetSpec *target,
                                X64ArgLoc *locs, uint64_t *out_stack_bytes,
                                uint32_t *out_gp_used, uint32_t *out_fp_used) {
     (void)fixed_count;
-    bool is_win64 = (target && target->os == PIR_OS_WINDOWS);
+    bool is_win64 = (target && pir_os_is_win_abi(target->os));
     uint32_t gp = 0u, fp = 0u;
     uint64_t st_off = is_win64 ? 32u : 0u;
 
@@ -1959,7 +1959,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     /* Native compiler-rt adapter for __pir_*ti3 -> host __*ti3:
      * SysV AMD64 passes (alo, ahi, blo, bhi) in (rdi, rsi, rdx, rcx) and returns (lo=rax, hi=rdx).
      * On Windows x64, use the standard 5-arg PIR libcall (out_ptr, alo, ahi, blo, bhi). */
-    const char *host_ti3 = (c->target->os != PIR_OS_WINDOWS && !is_ind &&
+    const char *host_ti3 = (!pir_os_is_win_abi(c->target->os) && !is_ind &&
                             inst->operands[0].kind == PIR_OPER_SYM)
                            ? ti3_host_libcall(inst->operands[0].u.sym.name) : NULL;
     if (host_ti3 != NULL && nargs == 5u &&
@@ -2130,7 +2130,7 @@ static void emit_call_inst(X64ISelCtx *c, const PirInst *inst, uint32_t loc) {
     }
 
     /* 3. SysV AMD64 variadic rule: set al = count of XMM argument registers (0..8). */
-    if (is_variadic && c->target->os != PIR_OS_WINDOWS) {
+    if (is_variadic && !pir_os_is_win_abi(c->target->os)) {
         emit(c, minst_make_2(MI_X64_MOV_RI, 4u, loc, mop_preg_def(X64_RAX), mop_imm((int64_t)fp_used)));
     }
 

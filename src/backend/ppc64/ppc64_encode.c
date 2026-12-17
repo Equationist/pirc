@@ -216,13 +216,18 @@ static void enc_bc_block(Ppc64EncCtx *ctx, MCond c, uint32_t dst_blk) {
     }
 }
 
+static uint64_t reloc16_off(const Ppc64EncCtx *ctx) {
+    return ctx->target->is_big_endian ? 2u : 0u;
+}
+
 static void enc_toc_addr(Ppc64EncCtx *ctx, uint32_t rd, uint32_t sym) {
+    uint64_t roff = reloc16_off(ctx);
     uint64_t p0 = cur_pos(ctx);
     emit32(ctx, ppc_d(15u, rd, 2u, 0)); /* addis rd, 2, sym@toc@ha */
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, sym, R_PPC64_TOC16_HA, 0);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0 + roff, sym, R_PPC64_TOC16_HA, 0);
     uint64_t p1 = cur_pos(ctx);
     emit32(ctx, ppc_d(14u, rd, rd, 0)); /* addi rd, rd, sym@toc@l */
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1, sym, R_PPC64_TOC16_LO, 0);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1 + roff, sym, R_PPC64_TOC16_LO, 0);
 }
 
 static uint32_t enc_const_pool_sym(Ppc64EncCtx *ctx, uint64_t bits, uint8_t width) {
@@ -292,12 +297,13 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (target->os == PIR_OS_BAREMETAL) {
                 enc_toc_addr(ctx, rd, sym);
             } else {
+                uint64_t roff = reloc16_off(ctx);
                 uint64_t p0 = cur_pos(ctx);
                 emit32(ctx, ppc_d(15u, rd, 13u, 0));
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, sym, R_PPC64_TPREL16_HA, 0);
+                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0 + roff, sym, R_PPC64_TPREL16_HA, 0);
                 uint64_t p1 = cur_pos(ctx);
                 emit32(ctx, ppc_d(14u, rd, rd, 0));
-                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1, sym, R_PPC64_TPREL16_LO, 0);
+                pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1 + roff, sym, R_PPC64_TPREL16_LO, 0);
             }
             return true;
         }
@@ -527,6 +533,9 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, ppc_x(31u, ptr, 0u, ptr, 444u, 0u));
                 emit32(ctx, ppc_md(0u, 11u, 0u, 61u, 1u)); /* clrrdi 11, 0, 2 */
                 emit32(ctx, ppc_d(28u, 0u, 12u, (int32_t)offmask));
+                if (target->is_big_endian) {
+                    emit32(ctx, ppc_d(26u, 12u, 12u, (int32_t)offmask)); /* xori 12, 12, offmask */
+                }
                 emit32(ctx, ppc_m(21u, 12u, 12u, 3u, 0u, 28u)); /* slwi 12, 12, 3 */
                 uint64_t lp = cur_pos(ctx);
                 emit32(ctx, ppc_x(31u, rd, 0u, 11u, 20u, 0u)); /* lwarx rd, 0, 11 */
@@ -585,6 +594,9 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 emit32(ctx, ppc_x(31u, ptr, 0u, ptr, 444u, 0u));
                 emit32(ctx, ppc_md(0u, 11u, 0u, 61u, 1u));
                 emit32(ctx, ppc_d(28u, 0u, 12u, (int32_t)offmask));
+                if (target->is_big_endian) {
+                    emit32(ctx, ppc_d(26u, 12u, 12u, (int32_t)offmask)); /* xori 12, 12, offmask */
+                }
                 emit32(ctx, ppc_m(21u, 12u, 12u, 3u, 0u, 28u));
                 uint64_t lp = cur_pos(ctx);
                 emit32(ctx, ppc_x(31u, r_old, 0u, 11u, 20u, 0u));
@@ -626,12 +638,13 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t fd = fp_num(ins->ops[0].u.preg);
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
             uint32_t csym = enc_const_pool_sym(ctx, bits, ins->width == 4u ? 4u : 8u);
+            uint64_t roff = reloc16_off(ctx);
             uint64_t p0 = cur_pos(ctx);
             emit32(ctx, ppc_d(15u, 12u, 2u, 0));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0, csym, R_PPC64_TOC16_HA, 0);
+            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p0 + roff, csym, R_PPC64_TOC16_HA, 0);
             uint64_t p1 = cur_pos(ctx);
             emit32(ctx, ppc_d(ins->width == 4u ? 48u : 50u, fd, 12u, 0));
-            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1, csym, R_PPC64_TOC16_LO, 0);
+            pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, p1 + roff, csym, R_PPC64_TOC16_LO, 0);
             return true;
         }
 
@@ -724,7 +737,7 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_PPC_TRAP: emit32(ctx, 0x7FE00008u); return true;
 
         /* =================================================================
-         * POWER8 LE 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
+         * POWER8 128-bit VMX/VSX Vector SIMD Instructions (MI_VEC_*)
          * ================================================================= */
         case MI_VEC_LD: {
             uint32_t d = fp_num(ins->ops[0].u.preg);
@@ -746,7 +759,9 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     enc_li64(ctx, 0u, disp);
                     emit32(ctx, ppc_xx1(vd, ra, 0u, 844u)); /* lxvd2x vd, ra, 0 */
                 }
-                emit32(ctx, ppc_xxpermdi(vd, vd, vd, 2u)); /* xxswapd vd, vd */
+                if (!target->is_big_endian) {
+                    emit32(ctx, ppc_xxpermdi(vd, vd, vd, 2u)); /* xxswapd vd, vd */
+                }
             }
             return true;
         }
@@ -756,8 +771,12 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs = 32u + s;
             uint32_t ra = gp_num(ins->ops[1].u.preg);
             int64_t disp = ins->ops[2].u.imm;
-            emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
             if (ins->width == 8u) {
+                if (target->is_big_endian) {
+                    emit32(ctx, ppc_xx3(0u, vs, vs, 146u)); /* xxlor 0, vs, vs */
+                } else {
+                    emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+                }
                 if (disp >= -32768 && disp <= 32767) {
                     emit32(ctx, ppc_d(54u, 0u, ra, (int32_t)disp)); /* stfd 0, disp(ra) */
                 } else {
@@ -765,11 +784,16 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     emit32(ctx, ppc_x(31u, 0u, ra, 0u, 727u, 0u)); /* stfdx 0, ra, 0 */
                 }
             } else {
+                uint32_t st_src = vs;
+                if (!target->is_big_endian) {
+                    emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
+                    st_src = 0u;
+                }
                 if (disp == 0) {
-                    emit32(ctx, ppc_xx1(0u, 0u, ra, 972u)); /* stxvd2x 0, 0, ra */
+                    emit32(ctx, ppc_xx1(st_src, 0u, ra, 972u)); /* stxvd2x st_src, 0, ra */
                 } else {
                     enc_li64(ctx, 0u, disp);
-                    emit32(ctx, ppc_xx1(0u, ra, 0u, 972u)); /* stxvd2x 0, ra, 0 */
+                    emit32(ctx, ppc_xx1(st_src, ra, 0u, 972u)); /* stxvd2x st_src, ra, 0 */
                 }
             }
             return true;
@@ -817,37 +841,40 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs = 32u + s;
             uint32_t lane = (uint32_t)ins->ops[2].u.imm;
             uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            bool be = target->is_big_endian;
             if (ins->aux_id == 1u) {
                 uint32_t fd = fp_num(ins->ops[0].u.preg);
                 if (eb == 8u) {
-                    emit32(ctx, ppc_xxpermdi(fd, vs, vs, (lane & 1u) ? 0u : 3u));
+                    uint32_t dm = be ? ((lane & 1u) ? 3u : 0u) : ((lane & 1u) ? 0u : 3u);
+                    emit32(ctx, ppc_xxpermdi(fd, vs, vs, dm));
                 } else {
-                    uint32_t be_w = 3u - (lane & 3u);
+                    uint32_t be_w = be ? (lane & 3u) : (3u - (lane & 3u));
                     emit32(ctx, ppc_vx(0u, be_w, s, 652u)); /* vspltw 0, s, be_w */
                     emit32(ctx, ppc_xx2(fd, 32u, 331u)); /* xscvspdpn fd, 32 */
                 }
             } else {
                 uint32_t rd = gp_num(ins->ops[0].u.preg);
                 if (eb == 8u) {
-                    if ((lane & 1u) != 0u) {
+                    bool in_dw0 = be ? ((lane & 1u) == 0u) : ((lane & 1u) != 0u);
+                    if (in_dw0) {
                         emit32(ctx, ppc_xx1(vs, rd, 0u, 51u)); /* mfvsrd rd, vs */
                     } else {
                         emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
                         emit32(ctx, ppc_xx1(0u, rd, 0u, 51u)); /* mfvsrd rd, 0 */
                     }
                 } else if (eb == 4u) {
-                    uint32_t be_w = 3u - (lane & 3u);
+                    uint32_t be_w = be ? (lane & 3u) : (3u - (lane & 3u));
                     emit32(ctx, ppc_vx(0u, be_w, s, 652u)); /* vspltw 0, s, be_w */
                     emit32(ctx, ppc_xx1(32u, rd, 0u, 115u)); /* mfvsrwz rd, 32 */
                     if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 986u, 0u)); /* extsw */
                 } else if (eb == 2u) {
-                    uint32_t be_h = 7u - (lane & 7u);
+                    uint32_t be_h = be ? (lane & 7u) : (7u - (lane & 7u));
                     emit32(ctx, ppc_vx(0u, be_h, s, 588u)); /* vsplth 0, s, be_h */
                     emit32(ctx, ppc_xx1(32u, rd, 0u, 51u)); /* mfvsrd rd, 32 */
                     if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 922u, 0u)); /* extsh */
                     else                emit32(ctx, ppc_md(rd, rd, 0u, 48u, 0u)); /* rldicl rd, rd, 0, 48 */
                 } else {
-                    uint32_t be_b = 15u - (lane & 15u);
+                    uint32_t be_b = be ? (lane & 15u) : (15u - (lane & 15u));
                     emit32(ctx, ppc_vx(0u, be_b, s, 524u)); /* vspltb 0, s, be_b */
                     emit32(ctx, ppc_xx1(32u, rd, 0u, 51u)); /* mfvsrd rd, 32 */
                     if (ins->is_signed) emit32(ctx, ppc_x(31u, rd, rd, 0u, 954u, 0u)); /* extsb */
@@ -864,6 +891,7 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t vs = 32u + s;
             uint32_t lane = (uint32_t)ins->ops[3].u.imm;
             uint8_t eb = pir_isel_vec_arr_elem_bytes(ins->arr);
+            bool be = target->is_big_endian;
             if (eb == 8u) {
                 uint32_t nv = 0u;
                 if (ins->aux_id == 1u) {
@@ -871,13 +899,15 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 } else {
                     emit32(ctx, ppc_xx1(0u, gp_num(ins->ops[2].u.preg), 0u, 179u)); /* mtvsrd 0, rs */
                 }
-                if ((lane & 1u) == 0u) emit32(ctx, ppc_xxpermdi(vd, vs, nv, 0u));
-                else                   emit32(ctx, ppc_xxpermdi(vd, nv, vs, 1u));
+                bool put_dw0 = be ? ((lane & 1u) == 0u) : ((lane & 1u) != 0u);
+                if (!put_dw0) emit32(ctx, ppc_xxpermdi(vd, vs, nv, 0u));
+                else          emit32(ctx, ppc_xxpermdi(vd, nv, vs, 1u));
             } else if (ins->aux_id == 1u) {
                 uint32_t fs = fp_num(ins->ops[2].u.preg);
                 emit32(ctx, ppc_xx2(32u, fs, 267u)); /* xscvdpspn 32, fs */
                 emit32(ctx, ppc_vx(0u, 0u, 0u, 652u)); /* vspltw 0, 0, 0 */
-                switch (lane & 3u) {
+                uint32_t le_w = be ? (3u - (lane & 3u)) : (lane & 3u);
+                switch (le_w) {
                     case 0u:
                         emit32(ctx, ppc_xx3(0u, vs, 32u, 50u)); /* xxmrglw 0, vs, 32 */
                         emit32(ctx, ppc_xxpermdi(vd, vs, 0u, 0u));
@@ -899,19 +929,24 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 uint32_t rs = gp_num(ins->ops[2].u.preg);
                 uint32_t byte_pos = (lane * (uint32_t)eb) & 15u;
                 uint32_t nbits = (uint32_t)eb * 8u;
-                if (byte_pos < 8u) {
-                    uint32_t bit_off = byte_pos * 8u;
-                    uint32_t mb = 64u - bit_off - nbits;
+                bool in_dw0 = be ? (byte_pos < 8u) : (byte_pos >= 8u);
+                uint32_t sh, mb;
+                if (be) {
+                    mb = (byte_pos & 7u) * 8u;
+                    sh = (64u - mb - nbits) & 63u;
+                } else {
+                    sh = (byte_pos & 7u) * 8u;
+                    mb = 64u - sh - nbits;
+                }
+                if (!in_dw0) {
                     emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
                     emit32(ctx, ppc_xx1(0u, 0u, 0u, 51u)); /* mfvsrd 0, 0 */
-                    emit32(ctx, ppc_md(rs, 0u, bit_off, mb, 3u)); /* rldimi 0, rs, bit_off, mb */
+                    emit32(ctx, ppc_md(rs, 0u, sh, mb, 3u)); /* rldimi 0, rs, sh, mb */
                     emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
                     emit32(ctx, ppc_xxpermdi(vd, vs, 0u, 0u));
                 } else {
-                    uint32_t bit_off = (byte_pos - 8u) * 8u;
-                    uint32_t mb = 64u - bit_off - nbits;
                     emit32(ctx, ppc_xx1(vs, 0u, 0u, 51u)); /* mfvsrd 0, vs */
-                    emit32(ctx, ppc_md(rs, 0u, bit_off, mb, 3u)); /* rldimi 0, rs, bit_off, mb */
+                    emit32(ctx, ppc_md(rs, 0u, sh, mb, 3u)); /* rldimi 0, rs, sh, mb */
                     emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
                     emit32(ctx, ppc_xxpermdi(vd, 0u, vs, 1u));
                 }
@@ -926,18 +961,29 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint64_t lo = (uint64_t)ins->ops[3].u.imm;
             uint64_t hi = (uint64_t)ins->ops[4].u.imm;
             uint64_t vm_dw0 = 0u, vm_dw1 = 0u;
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
-                uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
-                vm_dw0 |= (bh << (k * 8u));
-                vm_dw1 |= (bl << (k * 8u));
+            if (target->is_big_endian) {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    vm_dw0 |= (((lo >> (k * 8u)) & 0xFFu) << ((7u - k) * 8u));
+                    vm_dw1 |= (((hi >> (k * 8u)) & 0xFFu) << ((7u - k) * 8u));
+                }
+            } else {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    uint64_t bh = 31u - ((hi >> (k * 8u)) & 31u);
+                    uint64_t bl = 31u - ((lo >> (k * 8u)) & 31u);
+                    vm_dw0 |= (bh << (k * 8u));
+                    vm_dw1 |= (bl << (k * 8u));
+                }
             }
             enc_li64(ctx, 0u, (int64_t)vm_dw0);
             emit32(ctx, ppc_xx1(32u, 0u, 0u, 179u)); /* mtvsrd 32, 0 */
             enc_li64(ctx, 0u, (int64_t)vm_dw1);
             emit32(ctx, ppc_xx1(0u, 0u, 0u, 179u)); /* mtvsrd 0, 0 */
             emit32(ctx, ppc_xxpermdi(32u, 32u, 0u, 0u));
-            emit32(ctx, ppc_va(d, b, a, 0u, 43u)); /* vperm d, b, a, 0 */
+            if (target->is_big_endian) {
+                emit32(ctx, ppc_va(d, a, b, 0u, 43u)); /* vperm d, a, b, 0 */
+            } else {
+                emit32(ctx, ppc_va(d, b, a, 0u, 43u)); /* vperm d, b, a, 0 */
+            }
             return true;
         }
 
@@ -1121,13 +1167,14 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t s = fp_num(ins->ops[1].u.preg);
             uint32_t vd = 32u + d;
             uint32_t vs = 32u + s;
+            bool be = target->is_big_endian;
             switch ((PirVecCvtKind)ins->aux_id) {
-                case PIR_VCVT_SEXT_B2H:   emit32(ctx, ppc_vx(d, 0u, s, 654u)); break;
-                case PIR_VCVT_SEXT_H2W:   emit32(ctx, ppc_vx(d, 0u, s, 718u)); break;
-                case PIR_VCVT_SEXT_W2D:   emit32(ctx, ppc_vx(d, 0u, s, 1742u)); break;
-                case PIR_VCVT_ZEXT_B2H:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 268u)); break;
-                case PIR_VCVT_ZEXT_H2W:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 332u)); break;
-                case PIR_VCVT_ZEXT_W2D:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, 396u)); break;
+                case PIR_VCVT_SEXT_B2H:   emit32(ctx, ppc_vx(d, 0u, s, be ? 526u : 654u)); break;
+                case PIR_VCVT_SEXT_H2W:   emit32(ctx, ppc_vx(d, 0u, s, be ? 590u : 718u)); break;
+                case PIR_VCVT_SEXT_W2D:   emit32(ctx, ppc_vx(d, 0u, s, be ? 1614u : 1742u)); break;
+                case PIR_VCVT_ZEXT_B2H:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, be ? 12u : 268u)); break;
+                case PIR_VCVT_ZEXT_H2W:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, be ? 76u : 332u)); break;
+                case PIR_VCVT_ZEXT_W2D:   emit32(ctx, ppc_vx(0u, 0u, 0u, 1220u)); emit32(ctx, ppc_vx(d, 0u, s, be ? 140u : 396u)); break;
                 case PIR_VCVT_TRUNC_H2B:  emit32(ctx, ppc_vx(d, s, s, 14u)); break;
                 case PIR_VCVT_TRUNC_W2H:  emit32(ctx, ppc_vx(d, s, s, 78u)); break;
                 case PIR_VCVT_TRUNC_D2W:  emit32(ctx, ppc_vx(d, s, s, 1102u)); break;
@@ -1140,7 +1187,7 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case PIR_VCVT_FPTOSI_D2D: emit32(ctx, ppc_xx2(vd, vs, 472u)); break;
                 case PIR_VCVT_FPTOUI_D2D: emit32(ctx, ppc_xx2(vd, vs, 456u)); break;
                 case PIR_VCVT_FPEXT_S2D:
-                    emit32(ctx, ppc_xx3(0u, vs, vs, 50u)); /* xxmrglw 0, vs, vs */
+                    emit32(ctx, ppc_xx3(0u, vs, vs, be ? 18u : 50u)); /* xxmrghw / xxmrglw 0, vs, vs */
                     emit32(ctx, ppc_xx2(vd, 0u, 457u)); /* xvcvspdp vd, 0 */
                     break;
                 case PIR_VCVT_FPTRUNC_D2S:
@@ -1160,8 +1207,13 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t rlo = gp_num(ins->ops[1].u.preg);
             if (ins->op_count >= 3u) {
                 uint32_t rhi = gp_num(ins->ops[2].u.preg);
-                emit32(ctx, ppc_xx1(vd, rhi, 0u, 179u)); /* mtvsrd vd, rhi */
-                emit32(ctx, ppc_xx1(0u, rlo, 0u, 179u)); /* mtvsrd 0, rlo */
+                if (target->is_big_endian) {
+                    emit32(ctx, ppc_xx1(vd, rlo, 0u, 179u)); /* mtvsrd vd, rlo */
+                    emit32(ctx, ppc_xx1(0u, rhi, 0u, 179u)); /* mtvsrd 0, rhi */
+                } else {
+                    emit32(ctx, ppc_xx1(vd, rhi, 0u, 179u)); /* mtvsrd vd, rhi */
+                    emit32(ctx, ppc_xx1(0u, rlo, 0u, 179u)); /* mtvsrd 0, rlo */
+                }
                 emit32(ctx, ppc_xxpermdi(vd, vd, 0u, 0u));
             } else {
                 emit32(ctx, ppc_xx1(0u, rlo, 0u, 179u)); /* mtvsrd 0, rlo */
@@ -1174,7 +1226,8 @@ static bool encode_inst(Ppc64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint32_t rd = gp_num(ins->ops[0].u.preg);
             uint32_t vs = 32u + fp_num(ins->ops[1].u.preg);
             uint32_t widx = (uint32_t)ins->ops[2].u.imm;
-            if ((widx & 1u) != 0u) {
+            bool in_dw0 = target->is_big_endian ? ((widx & 1u) == 0u) : ((widx & 1u) != 0u);
+            if (in_dw0) {
                 emit32(ctx, ppc_xx1(vs, rd, 0u, 51u)); /* mfvsrd rd, vs */
             } else {
                 emit32(ctx, ppc_xxpermdi(0u, vs, vs, 2u)); /* xxswapd 0, vs */
@@ -1269,12 +1322,13 @@ static bool ppc64_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, co
 
     /* ELFv2 Global Entry Point (GEP) -> Local Entry Point (LEP = GEP + 8) */
     uint32_t toc_sym = pir_obj_find_or_add_sym(ctx->obj, ".TOC.", true);
+    uint64_t roff = reloc16_off(ctx);
     uint64_t g0 = cur_pos(ctx);
     emit32(ctx, ppc_d(15u, 2u, 12u, 0)); /* addis 2, 12, .TOC.-GEP@ha */
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, g0, toc_sym, R_PPC64_REL16_HA, 0);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, g0 + roff, toc_sym, R_PPC64_REL16_HA, (int64_t)roff);
     uint64_t g1 = cur_pos(ctx);
     emit32(ctx, ppc_d(14u, 2u, 2u, 0));  /* addi 2, 2, .TOC.-GEP@l */
-    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, g1, toc_sym, R_PPC64_REL16_LO, 4);
+    pir_obj_add_elf_reloc(ctx->obj, ctx->cur_sec, g1 + roff, toc_sym, R_PPC64_REL16_LO, 4 + (int64_t)roff);
 
     uint64_t body_start         = cur_pos(ctx);
     uint32_t cur_sec_reloc_snap = ctx->obj->secs[ctx->cur_sec].reloc_len;

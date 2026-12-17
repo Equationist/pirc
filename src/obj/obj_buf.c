@@ -78,6 +78,7 @@ static uint32_t obj_default_text_align(const PirObj *obj) {
         case PIR_ARCH_PIC16:
         case PIR_ARCH_THUMB1:
         case PIR_ARCH_THUMB2:
+        case PIR_ARCH_RV32EC:
             return 2u;
         default:
             return 4u;
@@ -243,6 +244,16 @@ void pir_obj_sec_align(PirObj *obj, uint32_t sec_idx, uint32_t align) {
             s->data[s->len + i + 1u] = 0x20u;
             s->data[s->len + i + 2u] = 0x03u;
             s->data[s->len + i + 3u] = 0xD5u;
+        }
+        s->len += pad;
+    } else if (s->is_exec && obj->target &&
+               obj->target->arch == PIR_ARCH_RV32EC &&
+               (s->len & 1u) == 0u && (pad & 1u) == 0u) {
+        sec_reserve(s, pad);
+        for (uint64_t i = 0u; i < pad; i += 2u) {
+            /* RISC-V C.NOP = 0x0001 LE */
+            s->data[s->len + i + 0u] = 0x01u;
+            s->data[s->len + i + 1u] = 0x00u;
         }
         s->len += pad;
     } else if (s->is_exec && obj->target &&

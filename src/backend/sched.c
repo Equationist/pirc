@@ -188,11 +188,13 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
     return true;
 }
 
-static bool sched_analyze_rv(const MInst *ins, SchedNode *nd) {
+static bool sched_analyze_rv(const MInst *ins, PirArch arch, SchedNode *nd) {
     memset(nd, 0, sizeof(*nd));
     if (ins->is_call || ins->is_volatile) return false;
 
-    uint64_t scratch = (UINT64_C(1) << 29u) | (UINT64_C(1) << 30u) | (UINT64_C(1) << 31u);
+    uint64_t scratch = (arch == PIR_ARCH_RV32EC)
+                       ? ((UINT64_C(1) << 5u) | (UINT64_C(1) << 6u) | (UINT64_C(1) << 7u))
+                       : ((UINT64_C(1) << 29u) | (UINT64_C(1) << 30u) | (UINT64_C(1) << 31u));
 
     switch ((unsigned)ins->op) {
         case MI_RV32_LD: case MI_RV32_FLD:
@@ -403,7 +405,7 @@ void pir_sched_run(MFunc *mf) {
     if (!mf || !mf->target) return;
     PirArch arch = mf->target->arch;
     bool is_t2 = (arch == PIR_ARCH_THUMB2 || arch == PIR_ARCH_ARM32);
-    bool is_rv = (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV64);
+    bool is_rv = (arch == PIR_ARCH_RV32 || arch == PIR_ARCH_RV32EC || arch == PIR_ARCH_RV64);
     if (!is_t2 && !is_rv) return;
 
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
@@ -418,7 +420,7 @@ void pir_sched_run(MFunc *mf) {
             while (i + rlen < ninst && rlen < SCHED_MAX_REGION) {
                 const MInst *ins = &blk->insts.data[i + rlen];
                 bool ok = is_t2 ? sched_analyze_t2(ins, arch, &nodes[rlen])
-                                : sched_analyze_rv(ins, &nodes[rlen]);
+                                : sched_analyze_rv(ins, arch, &nodes[rlen]);
                 if (!ok) break;
                 rlen++;
             }

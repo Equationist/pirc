@@ -733,6 +733,7 @@ static bool reloc_arm32(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype, bool
             pir_buf_patch_u16(loc + 2u, hw2, false);
             return true;
         }
+        case 1u:  /* R_ARM_PC24 (ARMv4T/v5TE B / BL) */
         case 28u: /* R_ARM_CALL */
         case 29u: /* R_ARM_JUMP24 */ {
             if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
@@ -913,9 +914,17 @@ static bool reloc_ppc(PirLdCtx *ctx, const PirLdObj *obj, bool is_64, bool be,
             return true;
         case 69u: /* R_PPC_TPREL16 */
         case 70u: /* R_PPC_TPREL16_LO / R_PPC64_TPREL16_LO */
+        case 95u: /* R_PPC64_TPREL16_DS */
+        case 96u: /* R_PPC64_TPREL16_LO_DS */ {
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
-            pir_buf_patch_u16(loc, (uint16_t)((int64_t)SA - (int64_t)TP), be);
+            uint16_t v = (uint16_t)((int64_t)SA - (int64_t)TP);
+            if (rtype == 95u || rtype == 96u) {
+                uint16_t cur = pir_buf_read_u16(loc, be);
+                v = (uint16_t)((cur & 3u) | (v & 0xFFFCu));
+            }
+            pir_buf_patch_u16(loc, v, be);
             return true;
+        }
         case 71u: /* R_PPC_TPREL16_HI */
             if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
             pir_buf_patch_u16(loc, (uint16_t)(((uint64_t)((int64_t)SA - (int64_t)TP)) >> 16u), be);

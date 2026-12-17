@@ -1091,7 +1091,8 @@ static void rv32_analyze_fusion(Rv32ISelCtx *c) {
             }
 
             /* Same-block DIV + REM CSE: r = a - q * b (2 cycles vs 16 cycles on RV32M!). */
-            if (inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U) {
+            if (c->target->caps.has_hw_div && c->target->arch != PIR_ARCH_RV32EC &&
+                (inst->op == PIR_OP_REM_S || inst->op == PIR_OP_REM_U)) {
                 PirOpcode want_div = (inst->op == PIR_OP_REM_S) ? PIR_OP_DIV_S : PIR_OP_DIV_U;
                 uint32_t start = (j > 16u) ? (j - 16u) : 0u;
                 for (uint32_t k = j; k > start; --k) {
@@ -1252,8 +1253,86 @@ static void rv32_vreg_spec(PirType ty, MRegClass *out_rc, uint8_t *out_bytes) {
     *out_bytes = rv32_vreg_bytes(ty);
 }
 
+static void emit_rv32_libcall2(Rv32ISelCtx *c, const char *name,
+                               MVReg lhs, MVReg rhs, MVReg dst, uint32_t loc) {
+    c->mf->has_calls = true;
+    MVReg pa = new_gp(c); c->mf->vregs.data[pa].fixed_preg = RV32_A0;
+    MVReg pb = new_gp(c); c->mf->vregs.data[pb].fixed_preg = RV32_A1;
+    MPCopyEntry ents[2];
+    memset(ents, 0, sizeof(ents));
+    ents[0].dst = pa; ents[0].src = lhs; ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 4u;
+    ents[1].dst = pb; ents[1].src = rhs; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 4u;
+    uint32_t pid = mfunc_add_pcopy(c->mf, ents, 2u);
+    MInst pc = minst_make(MI_PCOPY, 4u, loc);
+    pc.aux_id = pid;
+    emit(c, pc);
+    MInst cl = minst_make_1(MI_RV32_CALL, 4u, loc, mop_sym(name, 0, true, false, false));
+    cl.is_call = true;
+    emit(c, cl);
+    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(dst), mop_preg_use(RV32_A0)));
+}
+
+static bool emit_rv32e_mul_const(Rv32ISelCtx *c, MVReg dst, MVReg x, uint32_t cv, uint32_t loc) {
+    if (cv == 0u) {
+        emit_li(c, dst, 0, loc);
+        return true;
+    }
+    if (cv == 1u) {
+        emit_copy(c, dst, x, 4u, loc);
+        return true;
+    }
+    if (cv == 0xFFFFFFFFu) {
+        emit(c, minst_make_3(MI_RV32_SUB, 4u, loc,
+            mop_vreg_def(dst), mop_preg_use(RV32_ZERO), mop_vreg_use(x)));
+        return true;
+    }
+    uint32_t k = 0u;
+    uint32_t neg_cv = 0u - cv;
+    if (rv32_is_pow2_bit(neg_cv, &k)) {
+        MVReg sh = new_gp(c);
+        emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(sh), mop_vreg_use(x), mop_imm((int64_t)k)));
+        emit(c, minst_make_3(MI_RV32_SUB, 4u, loc,
+            mop_vreg_def(dst), mop_preg_use(RV32_ZERO), mop_vreg_use(sh)));
+        return true;
+    }
+    uint32_t s = 0u;
+    uint32_t odd = cv;
+    while ((odd & 1u) == 0u) {
+        odd >>= 1u;
+        s++;
+    }
+    if (odd == 1u) {
+        emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(x), mop_imm((int64_t)s)));
+        return true;
+    }
+    if (rv32_is_pow2_bit(odd - 1u, &k) && k >= 1u && k <= 31u) {
+        MVReg t1 = new_gp(c);
+        MVReg t2 = (s == 0u) ? dst : new_gp(c);
+        emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(t1), mop_vreg_use(x), mop_imm((int64_t)k)));
+        emit(c, minst_make_3(MI_RV32_ADD, 4u, loc, mop_vreg_def(t2), mop_vreg_use(t1), mop_vreg_use(x)));
+        if (s > 0u) {
+            emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(t2), mop_imm((int64_t)s)));
+        }
+        return true;
+    }
+    if (odd != 0xFFFFFFFFu && rv32_is_pow2_bit(odd + 1u, &k) && k >= 2u && k <= 31u) {
+        MVReg t1 = new_gp(c);
+        MVReg t2 = (s == 0u) ? dst : new_gp(c);
+        emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(t1), mop_vreg_use(x), mop_imm((int64_t)k)));
+        emit(c, minst_make_3(MI_RV32_SUB, 4u, loc, mop_vreg_def(t2), mop_vreg_use(t1), mop_vreg_use(x)));
+        if (s > 0u) {
+            emit(c, minst_make_3(MI_RV32_SLLI, 4u, loc, mop_vreg_def(dst), mop_vreg_use(t2), mop_imm((int64_t)s)));
+        }
+        return true;
+    }
+    return false;
+}
+
 static void isel_call(Rv32ISelCtx *c, const PirInst *inst, uint32_t loc) {
     bool is_ind = (inst->op == PIR_OP_CALL_INDIRECT);
+    bool is_rv32e = (c->target->arch == PIR_ARCH_RV32EC);
+    uint32_t max_gp_args = is_rv32e ? 6u : 8u;
+    uint64_t stk_align = is_rv32e ? 4u : 16u;
 
     c->mf->has_calls = true;
 
@@ -1389,16 +1468,16 @@ static void isel_call(Rv32ISelCtx *c, const PirInst *inst, uint32_t loc) {
             bool force_stk = aop->call_force_stack ||
                              (callee_params && i < callee_param_count &&
                               callee_params[i].abi_force_stack);
-            if (arg_al >= 8u) {
-                if (is_va_arg && gp_idx < 8u && (gp_idx & 1u) != 0u) {
+            if (!is_rv32e && arg_al >= 8u) {
+                if (is_va_arg && gp_idx < max_gp_args && (gp_idx & 1u) != 0u) {
                     gp_idx++;
                 }
             }
-            if (gp_idx < 8u && !force_stk) {
+            if (gp_idx < max_gp_args && !force_stk) {
                 pl->in_reg = true;
                 pl->preg   = RV32_GP(10u + gp_idx++);
             } else {
-                uint64_t al = (arg_al > 4u) ? (uint64_t)arg_al : 4u;
+                uint64_t al = (!is_rv32e && arg_al > 4u) ? (uint64_t)arg_al : 4u;
                 stk_off = pir_frame_align_up_u64(stk_off, al);
                 pl->in_reg  = false;
                 pl->stk_off = stk_off;
@@ -1407,7 +1486,7 @@ static void isel_call(Rv32ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
     }
 
-    uint64_t call_out_bytes = pir_frame_align_up_u64(stk_off, 16u);
+    uint64_t call_out_bytes = pir_frame_align_up_u64(stk_off, stk_align);
     if (call_out_bytes > c->mf->max_out_args_bytes) {
         c->mf->max_out_args_bytes = call_out_bytes;
     }
@@ -1428,33 +1507,70 @@ static void isel_call(Rv32ISelCtx *c, const PirInst *inst, uint32_t loc) {
         }
     }
 
-    /* Move indirect callee pointer to t3 (caller-saved, never a0..a7!) before populating a0..a7. */
-    if (is_ind) {
-        emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(RV32_T3), mop_vreg_use(ind_target_v)));
-    }
-
-    /* Copy register arguments into a0..a7 and fa0..fa7. */
-    for (uint32_t i = 0u; i < nargs; ++i) {
-        const CallArgPlan *pl = &plans[i];
-        if (!pl->in_reg) continue;
-        emit(c, minst_make_2(MI_COPY, pl->is_f64_gp ? 4u : pl->width, loc,
-            mop_preg_def(pl->preg), mop_vreg_use(pl->vreg)));
-        if (pl->is_f64_gp && !pl->hi_on_stack) {
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(pl->preg_hi), mop_vreg_use(pl->vreg_hi)));
+    if (is_rv32e) {
+        /* On RV32EC (6 GP arg regs a0..a5, no t3), populate a0..a5 via MI_PCOPY and keep
+         * ind_target_v live into MI_RV32_CALL_IND (reloaded to t0 if spilled). */
+        MPCopyEntry ents[8];
+        memset(ents, 0, sizeof(ents));
+        uint32_t nents = 0u;
+        for (uint32_t i = 0u; i < nargs; ++i) {
+            const CallArgPlan *pl = &plans[i];
+            if (!pl->in_reg) continue;
+            MVReg dst_p = new_gp(c);
+            c->mf->vregs.data[dst_p].fixed_preg = pl->preg;
+            ents[nents].dst       = dst_p;
+            ents[nents].src       = pl->vreg;
+            ents[nents].rclass    = MREG_CLASS_GP;
+            ents[nents].byte_size = 4u;
+            nents++;
         }
-    }
-    free(plans);
+        if (nents > 0u) {
+            uint32_t pid = mfunc_add_pcopy(c->mf, ents, nents);
+            MInst pc = minst_make(MI_PCOPY, 4u, loc);
+            pc.aux_id = pid;
+            emit(c, pc);
+        }
+        free(plans);
 
-    /* Emit the call instruction. */
-    if (is_ind) {
-        MInst call = minst_make_1(MI_RV32_CALL_IND, 4u, loc, mop_preg_use(RV32_T3));
-        call.is_call  = true;
-        emit(c, call);
+        if (is_ind) {
+            MInst call = minst_make_1(MI_RV32_CALL_IND, 4u, loc, mop_vreg_use(ind_target_v));
+            call.is_call = true;
+            emit(c, call);
+        } else {
+            const PirFunction *cal = &c->mod->funcs.data[inst->operands[0].u.sym.id];
+            MInst call = minst_make_1(MI_RV32_CALL, 4u, loc, mop_sym(cal->name, 0, true, false, false));
+            call.is_call = true;
+            emit(c, call);
+        }
     } else {
-        const PirFunction *cal = &c->mod->funcs.data[inst->operands[0].u.sym.id];
-        MInst call = minst_make_1(MI_RV32_CALL, 4u, loc, mop_sym(cal->name, 0, true, false, false));
-        call.is_call  = true;
-        emit(c, call);
+        /* Move indirect callee pointer to t3 (caller-saved, never a0..a7!) before populating a0..a7. */
+        if (is_ind) {
+            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(RV32_T3), mop_vreg_use(ind_target_v)));
+        }
+
+        /* Copy register arguments into a0..a7 and fa0..fa7. */
+        for (uint32_t i = 0u; i < nargs; ++i) {
+            const CallArgPlan *pl = &plans[i];
+            if (!pl->in_reg) continue;
+            emit(c, minst_make_2(MI_COPY, pl->is_f64_gp ? 4u : pl->width, loc,
+                mop_preg_def(pl->preg), mop_vreg_use(pl->vreg)));
+            if (pl->is_f64_gp && !pl->hi_on_stack) {
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_preg_def(pl->preg_hi), mop_vreg_use(pl->vreg_hi)));
+            }
+        }
+        free(plans);
+
+        /* Emit the call instruction. */
+        if (is_ind) {
+            MInst call = minst_make_1(MI_RV32_CALL_IND, 4u, loc, mop_preg_use(RV32_T3));
+            call.is_call  = true;
+            emit(c, call);
+        } else {
+            const PirFunction *cal = &c->mod->funcs.data[inst->operands[0].u.sym.id];
+            MInst call = minst_make_1(MI_RV32_CALL, 4u, loc, mop_sym(cal->name, 0, true, false, false));
+            call.is_call  = true;
+            emit(c, call);
+        }
     }
 
     if (call_out_bytes > 0u) {
@@ -1581,8 +1697,30 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             PirScalarType sc = inst->ty.u.scalar;
             bool trap_s = (inst->flags & PIR_FLAG_TRAP_S) != 0u;
             bool trap_u = (inst->flags & PIR_FLAG_TRAP_U) != 0u;
+            bool is_rv32e = (c->target->arch == PIR_ARCH_RV32EC);
 
             if (!trap_s && !trap_u) {
+                if (is_rv32e) {
+                    uint32_t cv = 0u;
+                    if (rv32_eval_const_u32(c, &inst->operands[1], &cv)) {
+                        MVReg lhs = mat_op(c, &inst->operands[0], loc);
+                        if (emit_rv32e_mul_const(c, dst, lhs, cv, loc)) return;
+                        MVReg rhs = mat_op(c, &inst->operands[1], loc);
+                        emit_rv32_libcall2(c, "__mulsi3", lhs, rhs, dst, loc);
+                        return;
+                    }
+                    if (rv32_eval_const_u32(c, &inst->operands[0], &cv)) {
+                        MVReg rhs = mat_op(c, &inst->operands[1], loc);
+                        if (emit_rv32e_mul_const(c, dst, rhs, cv, loc)) return;
+                        MVReg lhs = mat_op(c, &inst->operands[0], loc);
+                        emit_rv32_libcall2(c, "__mulsi3", lhs, rhs, dst, loc);
+                        return;
+                    }
+                    MVReg lhs = mat_op(c, &inst->operands[0], loc);
+                    MVReg rhs = mat_op(c, &inst->operands[1], loc);
+                    emit_rv32_libcall2(c, "__mulsi3", lhs, rhs, dst, loc);
+                    return;
+                }
                 MVReg lhs = mat_op(c, &inst->operands[0], loc);
                 MVReg rhs = mat_op(c, &inst->operands[1], loc);
                 emit(c, minst_make_3(MI_RV32_MUL, 4u, loc,
@@ -1592,6 +1730,19 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
 
             MVReg lhs = normalize_op(c, &inst->operands[0], inst->ty, trap_s, loc);
             MVReg rhs = normalize_op(c, &inst->operands[1], inst->ty, trap_s, loc);
+
+            if (is_rv32e) {
+                if (sc != PIR_SCALAR_I8 && sc != PIR_SCALAR_I16) {
+                    pir_diag_error(c->diag, inst->src_line, 0u,
+                                   "RV32EC ISel: unexpected unlegalized 32-bit trapping mul");
+                    return;
+                }
+                emit_rv32_libcall2(c, "__mulsi3", lhs, rhs, dst, loc);
+                uint8_t bits = (sc == PIR_SCALAR_I8) ? 8u : 16u;
+                MVReg chk = trap_s ? emit_sext_sub(c, dst, bits, loc) : emit_zext_sub(c, dst, bits, loc);
+                emit_bcc_trap(c, MCOND_NE, dst, chk, loc);
+                return;
+            }
 
             emit(c, minst_make_3(MI_RV32_MUL, 4u, loc,
                 mop_vreg_def(dst), mop_vreg_use(lhs), mop_vreg_use(rhs)));
@@ -1669,6 +1820,12 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                         mop_vreg_def(both), mop_vreg_use(d1), mop_vreg_use(d2)));
                     emit_bcc_trap(c, MCOND_EQ, both, MVREG_NONE, loc);
                 }
+            }
+            if (!c->target->caps.has_hw_div) {
+                const char *hname = is_s ? (is_rem ? "__modsi3" : "__divsi3")
+                                         : (is_rem ? "__umodsi3" : "__udivsi3");
+                emit_rv32_libcall2(c, hname, lhs, rhs, dst, loc);
+                return;
             }
             MOpcode dop = is_s ? (is_rem ? MI_RV32_REM : MI_RV32_DIV)
                                : (is_rem ? MI_RV32_REMU : MI_RV32_DIVU);
@@ -2211,7 +2368,8 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             c->mf->has_alloca_dyn = true;
             MVReg dst = c->val_vreg[inst->results[0]];
             MVReg sz  = mat_op(c, &inst->operands[0], loc);
-            uint32_t al = inst->align > 16u ? inst->align : 16u;
+            uint32_t min_al = (c->target->arch == PIR_ARCH_RV32EC) ? 4u : 16u;
+            uint32_t al = inst->align > min_al ? inst->align : min_al;
 
             MVReg sp_cur = new_gp(c), sp_sub = new_gp(c), sp_new = new_gp(c);
             MInst gsp = minst_make(MI_RV32_MOV_SP, 4u, loc);
@@ -2369,14 +2527,26 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
             MVReg val = mat_op(c, &inst->operands[1], loc);
             uint8_t w = rv32_mem_bytes(inst->ty);
-            /* Pin operands to caller-saved GP regs (t0..t2) so they never spill into
-             * t4/t5/t6 which MI_RV32_ATOMIC_RMW uses internally for its LR/SC loop. */
-            MVReg p_old = new_gp(c); c->mf->vregs.data[p_old].fixed_preg = RV32_T0;
-            MVReg p_ptr = new_gp(c); c->mf->vregs.data[p_ptr].fixed_preg = RV32_T1;
-            MVReg p_val = new_gp(c); c->mf->vregs.data[p_val].fixed_preg = RV32_T2;
+            bool is_rv32e = (c->target->arch == PIR_ARCH_RV32EC);
+            /* Pin operands to distinct GP regs disjoint from internal scratches
+             * (RV32EC: a0..a2, internal t1/t2; RV32: t0..t2, internal t4..t6). */
+            MVReg p_old = new_gp(c); c->mf->vregs.data[p_old].fixed_preg = is_rv32e ? RV32_A0 : RV32_T0;
+            MVReg p_ptr = new_gp(c); c->mf->vregs.data[p_ptr].fixed_preg = is_rv32e ? RV32_A1 : RV32_T1;
+            MVReg p_val = new_gp(c); c->mf->vregs.data[p_val].fixed_preg = is_rv32e ? RV32_A2 : RV32_T2;
 
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_ptr), mop_vreg_use(ptr)));
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_val), mop_vreg_use(val)));
+            if (is_rv32e) {
+                MPCopyEntry ents[2];
+                memset(ents, 0, sizeof(ents));
+                ents[0].dst = p_ptr; ents[0].src = ptr; ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 4u;
+                ents[1].dst = p_val; ents[1].src = val; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 4u;
+                uint32_t pid = mfunc_add_pcopy(c->mf, ents, 2u);
+                MInst pc = minst_make(MI_PCOPY, 4u, loc);
+                pc.aux_id = pid;
+                emit(c, pc);
+            } else {
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_ptr), mop_vreg_use(ptr)));
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_val), mop_vreg_use(val)));
+            }
 
             MInst rmw = minst_make_3(MI_RV32_ATOMIC_RMW, w, loc,
                 mop_vreg_def_ec(p_old), mop_vreg_use(p_ptr), mop_vreg_use(p_val));
@@ -2395,17 +2565,30 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
             MVReg exp_v = mat_op(c, &inst->operands[1], loc);
             MVReg des_v = mat_op(c, &inst->operands[2], loc);
             uint8_t w   = rv32_mem_bytes(inst->ty);
-            /* Pin all 5 operands to distinct caller-saved GP regs (t0..t3, a0) so high
-             * register pressure can never exceed 3 spill scratches or clobber t4..t6. */
-            MVReg p_old = new_gp(c); c->mf->vregs.data[p_old].fixed_preg = RV32_T0;
-            MVReg p_ok  = new_gp(c); c->mf->vregs.data[p_ok].fixed_preg  = RV32_T1;
-            MVReg p_ptr = new_gp(c); c->mf->vregs.data[p_ptr].fixed_preg = RV32_T2;
-            MVReg p_exp = new_gp(c); c->mf->vregs.data[p_exp].fixed_preg = RV32_T3;
-            MVReg p_des = new_gp(c); c->mf->vregs.data[p_des].fixed_preg = RV32_A0;
+            bool is_rv32e = (c->target->arch == PIR_ARCH_RV32EC);
+            /* Pin all 5 operands to distinct GP regs disjoint from internal scratches
+             * (RV32EC: a0..a4, internal t1/t2; RV32: t0..t3, a0, internal t4..t6). */
+            MVReg p_old = new_gp(c); c->mf->vregs.data[p_old].fixed_preg = is_rv32e ? RV32_A0 : RV32_T0;
+            MVReg p_ok  = new_gp(c); c->mf->vregs.data[p_ok].fixed_preg  = is_rv32e ? RV32_A1 : RV32_T1;
+            MVReg p_ptr = new_gp(c); c->mf->vregs.data[p_ptr].fixed_preg = is_rv32e ? RV32_A2 : RV32_T2;
+            MVReg p_exp = new_gp(c); c->mf->vregs.data[p_exp].fixed_preg = is_rv32e ? RV32_A3 : RV32_T3;
+            MVReg p_des = new_gp(c); c->mf->vregs.data[p_des].fixed_preg = is_rv32e ? RV32_A4 : RV32_A0;
 
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_ptr), mop_vreg_use(ptr)));
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_exp), mop_vreg_use(exp_v)));
-            emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_des), mop_vreg_use(des_v)));
+            if (is_rv32e) {
+                MPCopyEntry ents[3];
+                memset(ents, 0, sizeof(ents));
+                ents[0].dst = p_ptr; ents[0].src = ptr;   ents[0].rclass = MREG_CLASS_GP; ents[0].byte_size = 4u;
+                ents[1].dst = p_exp; ents[1].src = exp_v; ents[1].rclass = MREG_CLASS_GP; ents[1].byte_size = 4u;
+                ents[2].dst = p_des; ents[2].src = des_v; ents[2].rclass = MREG_CLASS_GP; ents[2].byte_size = 4u;
+                uint32_t pid = mfunc_add_pcopy(c->mf, ents, 3u);
+                MInst pc = minst_make(MI_PCOPY, 4u, loc);
+                pc.aux_id = pid;
+                emit(c, pc);
+            } else {
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_ptr), mop_vreg_use(ptr)));
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_exp), mop_vreg_use(exp_v)));
+                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_des), mop_vreg_use(des_v)));
+            }
 
             MInst cas = minst_make(MI_RV32_ATOMIC_CAS, w, loc);
             cas.aux_id   = (uint32_t)inst->order;
@@ -2522,11 +2705,14 @@ static void isel_inst(Rv32ISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
                 uint32_t jt_id = pir_isel_build_jtable(c->mf, inst, &plan, def_b, cmblks);
                 free(cmblks);
-                MVReg p_val = new_gp(c);
-                c->mf->vregs.data[p_val].fixed_preg = RV32_T0;
-                emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(p_val), mop_vreg_use(val)));
+                MVReg sw_v = val;
+                if (c->target->arch != PIR_ARCH_RV32EC) {
+                    sw_v = new_gp(c);
+                    c->mf->vregs.data[sw_v].fixed_preg = RV32_T0;
+                    emit(c, minst_make_2(MI_COPY, 4u, loc, mop_vreg_def(sw_v), mop_vreg_use(val)));
+                }
                 emit(c, minst_make_3(MI_RV32_SWITCH_TBL, 4u, loc,
-                    mop_vreg_use(p_val), mop_jtable(jt_id), mop_block(def_b)));
+                    mop_vreg_use(sw_v), mop_jtable(jt_id), mop_block(def_b)));
                 mfunc_add_edge(c->mf, c->cur_mblk, def_b);
                 const MJTable *jt = &c->mf->jtables.data[jt_id];
                 for (uint32_t i = 0u; i < jt->num_entries; ++i) {
@@ -2648,6 +2834,26 @@ static const PirMirLsr32Ops RV32_LSR_OPS = {
     .bcc_rhs_op    = 2u,
 };
 
+static const PirMirLsr32Ops RV32EC_LSR_OPS = {
+    .op_j          = MI_RV32_J,
+    .op_bcc        = MI_RV32_BCC,
+    .op_bci        = MI_NOP,
+    .op_br_z       = MI_NOP,
+    .op_br_nz      = MI_NOP,
+    .op_switch_tbl = MI_RV32_SWITCH_TBL,
+    .op_li         = MI_RV32_LI,
+    .op_add        = MI_RV32_ADD,
+    .op_addi       = MI_RV32_ADDI,
+    .op_slli       = MI_RV32_SLLI,
+    .op_mul        = MI_NOP,
+    .op_seqz       = MI_RV32_SEQZ,
+    .op_cmpi_set   = MI_NOP,
+    .zero_preg     = RV32_ZERO,
+    .bcc_cond_op   = 0u,
+    .bcc_lhs_op    = 1u,
+    .bcc_rhs_op    = 2u,
+};
+
 /* =========================================================================
  * Public Entry Point
  * ========================================================================= */
@@ -2674,6 +2880,8 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
     rv32_analyze_fusion(&ctx);
 
     /* Emit prologue parameter copies in entry block. */
+    bool is_rv32e = (target->arch == PIR_ARCH_RV32EC);
+    uint32_t max_gp_args = is_rv32e ? 6u : 8u;
     if (nb > 0u) {
         ctx.cur_mblk = ctx.pir_to_mblk[0];
 
@@ -2755,14 +2963,14 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                     in_stk_off += 8u;
                 }
             } else {
-                if (gp_idx < 8u && !pd->abi_force_stack) {
+                if (gp_idx < max_gp_args && !pd->abi_force_stack) {
                     MPReg src_p = RV32_GP(10u + gp_idx++);
                     if (dst != MVREG_NONE) {
                         out_mf->vregs.data[dst].hint_preg = src_p;
                         emit(&ctx, minst_make_2(MI_COPY, 4u, 0u, mop_vreg_def(dst), mop_preg_use(src_p)));
                     }
                 } else {
-                    uint64_t al = (pd->abi_stack_align > 4u) ? (uint64_t)pd->abi_stack_align : 4u;
+                    uint64_t al = (!is_rv32e && pd->abi_stack_align > 4u) ? (uint64_t)pd->abi_stack_align : 4u;
                     in_stk_off = pir_frame_align_up_u64(in_stk_off, al);
                     if (dst != MVREG_NONE) {
                         emit(&ctx, minst_make_2(MI_LOAD_INARG, 4u, 0u,
@@ -2808,7 +3016,7 @@ bool pir_rv32_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn
                 vreg_u16[ctx.val_vreg[v]] = 1u;
             }
         }
-        pir_mir_opt_lsr32(out_mf, &RV32_LSR_OPS, vreg_u16, init_vregs);
+        pir_mir_opt_lsr32(out_mf, is_rv32e ? &RV32EC_LSR_OPS : &RV32_LSR_OPS, vreg_u16, init_vregs);
         free(vreg_u16);
     }
 

@@ -229,7 +229,7 @@ static bool simd_ret_uses_multiret(const PirTargetSpec *target, PirCallingConv c
                                    PirType orig_ret_ty) {
     return cc == PIR_CC_C &&
            target->arch == PIR_ARCH_X86_64 &&
-           target->os != PIR_OS_WINDOWS &&
+           !pir_os_is_win_abi(target->os) &&
            target->caps.max_simd_bits == 128u &&
            orig_ret_ty.kind == PIR_TYPE_VECTOR &&
            pir_vec_bits(orig_ret_ty.u.vec) == 256u;

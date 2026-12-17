@@ -109,7 +109,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -213,6 +213,9 @@ test-m8: $(BIN_SAN)
 test-rv32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_rv32_tests.sh ./$(BIN_SAN)
 
+test-rv32ec: $(BIN_SAN) $(LD_BIN)
+	sh tests/run_rv32ec_tests.sh ./$(BIN_SAN)
+
 test-rv64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_rv64_tests.sh ./$(BIN_SAN)
 
@@ -246,6 +249,9 @@ test-mips64: $(BIN_SAN) $(LD_BIN)
 test-ppc64: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_ppc64_tests.sh ./$(BIN_SAN)
 
+test-ppc64be: $(BIN_SAN) $(LD_BIN)
+	sh tests/run_ppc64be_tests.sh ./$(BIN_SAN)
+
 test-s390x: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_s390x_tests.sh ./$(BIN_SAN)
 
@@ -255,11 +261,17 @@ test-loongarch64: $(BIN_SAN) $(LD_BIN)
 test-arm32: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_arm32_tests.sh ./$(BIN_SAN)
 
+test-arm-variants: $(BIN_SAN) $(LD_BIN)
+	sh tests/run_arm_variants_tests.sh ./$(BIN_SAN)
+
 test-i386: $(BIN_SAN) $(LD_BIN)
 	sh tests/run_i386_tests.sh ./$(BIN_SAN)
 
 test-windows: $(BIN_SAN)
 	bash tests/run_windows_tests.sh ./$(BIN_SAN)
+
+test-uefi: $(BIN_SAN) $(LD_BIN_SAN)
+	bash tests/run_uefi_tests.sh ./$(BIN_SAN) ./$(LD_BIN_SAN)
 
 test-freebsd: $(BIN_SAN) $(LD_BIN)
 	bash tests/run_freebsd_tests.sh ./$(BIN_SAN)
@@ -285,6 +297,12 @@ test-i8051: $(BIN_SAN)
 test-wasm32: $(BIN_SAN)
 	sh tests/run_wasm32_tests.sh ./$(BIN_SAN)
 
+test-wasm64: $(BIN_SAN)
+	sh tests/run_wasm64_tests.sh ./$(BIN_SAN)
+
+test-wasi: $(BIN_SAN)
+	sh tests/run_wasi_tests.sh ./$(BIN_SAN)
+
 test-debug: $(BIN_SAN)
 	sh tests/run_debug_tests.sh ./$(BIN_SAN)
 
@@ -298,7 +316,7 @@ test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
 
 SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-ld
-SAN_ARCH_TARGETS := test-rv32 test-rv64 test-ppc32 test-ppc64 test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-windows test-freebsd test-openbsd
+SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd
 
 test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
 	./$(BIN_SAN) --version
@@ -334,9 +352,11 @@ test: $(BIN) $(LD_BIN) test-m0 test-m1
 	sh tests/run_m8_tests.sh ./$(BIN)
 	bash tests/run_ld_tests.sh ./$(BIN) ./$(LD_BIN)
 	sh tests/run_rv32_tests.sh ./$(BIN)
+	sh tests/run_rv32ec_tests.sh ./$(BIN)
 	sh tests/run_rv64_tests.sh ./$(BIN)
 	sh tests/run_ppc32_tests.sh ./$(BIN)
 	sh tests/run_ppc64_tests.sh ./$(BIN)
+	sh tests/run_ppc64be_tests.sh ./$(BIN)
 	sh tests/run_avr_tests.sh ./$(BIN)
 	sh tests/run_msp430_tests.sh ./$(BIN)
 	sh tests/run_m68k_tests.sh ./$(BIN)
@@ -348,8 +368,10 @@ test: $(BIN) $(LD_BIN) test-m0 test-m1
 	sh tests/run_loongarch64_tests.sh ./$(BIN)
 	sh tests/run_thumb2_tests.sh ./$(BIN)
 	sh tests/run_arm32_tests.sh ./$(BIN)
+	sh tests/run_arm_variants_tests.sh ./$(BIN)
 	sh tests/run_i386_tests.sh ./$(BIN)
 	bash tests/run_windows_tests.sh ./$(BIN)
+	bash tests/run_uefi_tests.sh ./$(BIN) ./$(LD_BIN)
 	bash tests/run_freebsd_tests.sh ./$(BIN)
 	bash tests/run_openbsd_tests.sh ./$(BIN)
 	sh tests/run_thumb1_tests.sh ./$(BIN)
@@ -357,7 +379,10 @@ test: $(BIN) $(LD_BIN) test-m0 test-m1
 	sh tests/run_pic18_tests.sh ./$(BIN)
 	sh tests/run_pic16_tests.sh ./$(BIN)
 	sh tests/run_i8051_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV64 + PPC32 + PPC64 + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + THUMB1 + ARM32 + I386 + XTENSA + PIC18 + PIC16 + I8051 + WINDOWS + FREEBSD + OPENBSD TESTS PASSED"
+	sh tests/run_wasm32_tests.sh ./$(BIN)
+	sh tests/run_wasm64_tests.sh ./$(BIN)
+	sh tests/run_wasi_tests.sh ./$(BIN)
+	@echo "ALL M0-M8 + RV32 + RV32EC + RV64 + PPC32 + PPC64 + PPC64BE + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + THUMB1 + ARM32 + ARM_VARIANTS + I386 + XTENSA + PIC18 + PIC16 + I8051 + WASM32 + WASM64 + WASI + WINDOWS + UEFI + FREEBSD + OPENBSD TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

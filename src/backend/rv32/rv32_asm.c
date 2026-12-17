@@ -97,6 +97,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
     FILE *out = ctx->base.out;
     const PirTargetSpec *target = ctx->base.target;
     const char *lp = pir_asm_lbl_pfx(target);
+    bool is_rv32e = (target->arch == PIR_ARCH_RV32EC);
 
     switch ((unsigned)ins->op) {
         case MI_NOP:
@@ -236,6 +237,25 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *val = gp_name(ins->ops[2].u.preg);
             uint32_t seq = ctx->local_seq++;
             PirRmwOp rop = (PirRmwOp)ins->aux_id;
+            if (is_rv32e) {
+                const char *ldm = (ins->width == 1u) ? "lbu" : (ins->width == 2u) ? "lhu" : "lw";
+                const char *stm = (ins->width == 1u) ? "sb"  : (ins->width == 2u) ? "sh"  : "sw";
+                fputs("\tcsrrci t1, mstatus, 8\n", out);
+                fprintf(out, "\t%s %s, 0(%s)\n", ldm, rd, ptr);
+                switch (rop) {
+                    case PIR_RMW_ADD:  fprintf(out, "\tadd t2, %s, %s\n", rd, val); break;
+                    case PIR_RMW_SUB:  fprintf(out, "\tsub t2, %s, %s\n", rd, val); break;
+                    case PIR_RMW_AND:  fprintf(out, "\tand t2, %s, %s\n", rd, val); break;
+                    case PIR_RMW_OR:   fprintf(out, "\tor t2, %s, %s\n",  rd, val); break;
+                    case PIR_RMW_XOR:  fprintf(out, "\txor t2, %s, %s\n", rd, val); break;
+                    case PIR_RMW_XCHG: fprintf(out, "\tmv t2, %s\n", val);          break;
+                    case PIR_RMW_NAND: case PIR_RMW_MIN_S: case PIR_RMW_MIN_U:
+                    case PIR_RMW_MAX_S: case PIR_RMW_MAX_U: break;
+                }
+                fprintf(out, "\t%s t2, 0(%s)\n", stm, ptr);
+                fputs("\tcsrw mstatus, t1\n", out);
+                return;
+            }
             if (ins->width == 4u) {
                 fprintf(out, "%sARM_%u:\n", lp, seq);
                 fprintf(out, "\tlr.w.aqrl %s, (%s)\n", rd, ptr);
@@ -294,6 +314,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *exp   = gp_name(ins->ops[3].u.preg);
             const char *des   = gp_name(ins->ops[4].u.preg);
             uint32_t seq = ctx->local_seq++;
+            if (is_rv32e) {
+                const char *ldm = (ins->width == 1u) ? "lbu" : (ins->width == 2u) ? "lhu" : "lw";
+                const char *stm = (ins->width == 1u) ? "sb"  : (ins->width == 2u) ? "sh"  : "sw";
+                const char *cmp_r = exp;
+                fputs("\tcsrrci t1, mstatus, 8\n", out);
+                fprintf(out, "\t%s %s, 0(%s)\n", ldm, r_old, ptr);
+                if (ins->width < 4u) {
+                    emit_mask_subword(out, "t2", exp, (ins->width == 1u) ? 0xFFu : 0xFFFFu);
+                    cmp_r = "t2";
+                }
+                fprintf(out, "\tli %s, 0\n", r_ok);
+                fprintf(out, "\tbne %s, %s, %sCASD_%u\n", r_old, cmp_r, lp, seq);
+                fprintf(out, "\t%s %s, 0(%s)\n", stm, des, ptr);
+                fprintf(out, "\tli %s, 1\n", r_ok);
+                fprintf(out, "%sCASD_%u:\n", lp, seq);
+                fputs("\tcsrw mstatus, t1\n", out);
+                return;
+            }
             if (ins->width == 4u) {
                 fprintf(out, "%sCAS_%u:\n", lp, seq);
                 fprintf(out, "\tlr.w.aqrl %s, (%s)\n", r_old, ptr);
@@ -459,24 +497,26 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const MJTable *jt = &mf->jtables.data[jt_id];
             const char *rv = gp_name(ins->ops[0].u.preg);
             uint32_t def_b = redir_blk(ctx, ins->ops[2].u.block_id);
+            const char *tmp1 = is_rv32e ? "t1" : "t5";
+            const char *tmp2 = is_rv32e ? "t2" : "t6";
             const char *idx_r = rv;
             if (jt->min_val != 0) {
-                idx_r = "t5";
+                idx_r = tmp1;
                 if (jt->min_val >= -2047 && jt->min_val <= 2048) {
-                    fprintf(out, "\taddi t5, %s, %" PRId64 "\n", rv, -jt->min_val);
+                    fprintf(out, "\taddi %s, %s, %" PRId64 "\n", tmp1, rv, -jt->min_val);
                 } else {
-                    fprintf(out, "\tli t6, %" PRId64 "\n", jt->min_val);
-                    fprintf(out, "\tsub t5, %s, t6\n", rv);
+                    fprintf(out, "\tli %s, %" PRId64 "\n", tmp2, jt->min_val);
+                    fprintf(out, "\tsub %s, %s, %s\n", tmp1, rv, tmp2);
                 }
             }
-            fprintf(out, "\tli t6, %u\n", jt->num_entries);
-            emit_bcc(ctx, mf, MCOND_CS, idx_r, "t6", def_b);
-            fprintf(out, "\tlla t6, %sJT%u_%u\n", lp, mf->fn_index, jt_id);
-            fprintf(out, "\tslli t5, %s, 2\n", idx_r);
-            fprintf(out, "\tadd t5, t6, t5\n");
-            fprintf(out, "\tlw t5, 0(t5)\n");
-            fprintf(out, "\tadd t5, t6, t5\n");
-            fprintf(out, "\tjr t5\n");
+            fprintf(out, "\tli %s, %u\n", tmp2, jt->num_entries);
+            emit_bcc(ctx, mf, MCOND_CS, idx_r, tmp2, def_b);
+            fprintf(out, "\tlla %s, %sJT%u_%u\n", tmp2, lp, mf->fn_index, jt_id);
+            fprintf(out, "\tslli %s, %s, 2\n", tmp1, idx_r);
+            fprintf(out, "\tadd %s, %s, %s\n", tmp1, tmp2, tmp1);
+            fprintf(out, "\tlw %s, 0(%s)\n", tmp1, tmp1);
+            fprintf(out, "\tadd %s, %s, %s\n", tmp1, tmp2, tmp1);
+            fprintf(out, "\tjr %s\n", tmp1);
             return;
         }
 
@@ -485,7 +525,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_RV32_UNIMP:
-            fputs("\tunimp\n", out);
+            fputs(is_rv32e ? "\tc.unimp\n" : "\tunimp\n", out);
             return;
 
         default:
@@ -521,7 +561,8 @@ static bool rv32_emit_function(PirCodeEmitter *em, const PirModule *mod, const M
     pir_asm_build_blk_redir(mf, MI_RV32_J, &blk_redir, &blk_skip);
     ctx->blk_redir = blk_redir;
 
-    pir_asm_emit_func_prologue(out, mod, target, mf, 2u, "@", pir_asm_rv_needs_sym_quote);
+    uint32_t align_p2 = (target && target->arch == PIR_ARCH_RV32EC) ? 1u : 2u;
+    pir_asm_emit_func_prologue(out, mod, target, mf, align_p2, "@", pir_asm_rv_needs_sym_quote);
     pir_asm_emit_blocks_tracked(out, mod, target, mf, blk_redir, blk_skip, MI_RV32_J, true,
                                 emit_inst, ctx, &ctx->cur_blk);
     pir_asm_emit_jtables(out, target, mf, blk_redir);
@@ -542,4 +583,7 @@ void pir_rv32_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpe
     if (!ctx) abort();
     pir_asm_std_emitter_setup(em, &ctx->base, out, target, pir_asm_rv_needs_sym_quote, rv32_emit_function);
     ctx->base.header_emit_text_sec = true;
+    if (target && target->arch == PIR_ARCH_RV32EC) {
+        ctx->base.header_prefix = "\t.attribute arch, \"rv32ec\"\n\t.option rvc\n\t.option norelax\n";
+    }
 }
