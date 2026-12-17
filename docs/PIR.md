@@ -27,7 +27,7 @@ PIR targets architectures satisfying:
 
 Both HIR and LIR share one parser and AST, separated by strict verification gates:
 
-1. **Frontend** emits HIR text (single-pass friendly; declarations may appear in any order).
+1. **Frontend** emits HIR text (single-pass friendly; declarations may appear in any order, and mutable locals can be emitted as entry-block `alloca` + `load`/`store` without frontend SSA construction — see §5.9.1).
 2. **HIR Verifier** validates syntax, types, dominance, and ABI invariants.
 3. **Middle-End** resolves `iptr`/`icvt_*`, runs target-specific HIR→LIR lowering and legalization passes, and runs target-independent LIR SSA optimizations (`-O1`–`-O3`).
 4. **LIR Verifier** rejects any remaining HIR-only types, attributes, or instructions and enforces the target's `PirBackendCaps`.
@@ -492,6 +492,58 @@ loop (%i: i32, %acc: f32):
 * `resume %exn_ptr` *(HIR only)* — Continues unwinding `%exn_ptr: ptr(0)` to the caller frame (frontends initiate an exception throw by calling `@__pir_unwind_resume(%exn_ptr)` or executing `resume %exn_ptr`; see §6.2).
 
 > **Invoke Result & Exception Binding:** `ret` (for single-return callees; `ret.0` is also accepted) or `ret.0`, `ret.1`, ... (for multi-return callees) may appear in `then ok(...)` arguments; `exn` (type `ptr(0)`) may appear in `unwind catch(...)` arguments.
+
+#### 5.9.1. Frontend Idiom: Mutable Locals Without SSA Construction (`alloca` → `mem2reg`)
+
+Although PIR is strictly in SSA form, **frontends do not need to compute dominance frontiers or place block arguments** for mutable source variables. Instead, frontends can follow the standard entry-block `alloca` idiom and let `pirc`'s middle-end `mem2reg` pass construct SSA automatically:
+
+1. **Hoist fixed `alloca`s to the entry block (`blocks[0]`):** Emit one fixed `alloca <Type>` (or `alloca.ptr`) in the entry block for each mutable local variable, and spill any assignable procedure parameters into entry-block `alloca`s. Entry-block placement trivially satisfies strict dominance across the entire procedure and is required for `mem2reg` / SROA promotion.
+2. **Use `load`/`store` for variables and fresh `%tmp` values for expressions:** Expression evaluation within a basic block naturally emits fresh single-assignment temporaries; variable reads and assignments emit `load.<T>` and `store.<T>` against the variable's `alloca` pointer. (Short-circuit expressions such as `&&`, `||`, or `?:` may either use an entry-block `alloca` or a single-argument block parameter on the join block.)
+3. **Keep promotable slots non-escaping, non-`[volatile]`, and type-uniform:** At `-O1` and above, `mem2reg` promotes every entry-block `alloca` whose address never escapes (i.e., is used only as the pointer operand of non-volatile `load.<T>`/`store.<T>` instructions of a consistent SSA type `<T>`, plus non-semantic `.dbg_declare`/`.dbg_value`) into pure SSA registers and block parameters, and converts `.dbg_declare` bindings into `.dbg_value` records. Non-escaping aggregate `alloca`s accessed at constant field/element offsets are split by SROA into individual scalar slots and promoted as well.
+4. **`-O0` and `returns_twice` behavior:** At `-O0`, `mem2reg` does not run, keeping locals in stack slots for straightforward source-level debugging. Procedures calling `returns_twice` functions (including shadow-stack `invoke` lowering) also keep stack slots in memory so abnormal control transfers cannot lose stores.
+
+**Example — Frontend HIR (zero block arguments) → `-O1` LIR (after `mem2reg`):**
+
+```asm
+; Frontend-emitted HIR: mutable locals %i_slot and %acc_slot via entry-block alloca
+.proc @sum_to (%n: i32) : i32, cc "internal", nounwind
+entry:
+    %i_slot   = alloca i32, align 4
+    %acc_slot = alloca i32, align 4
+    store.i32 0, %i_slot, align 4
+    store.i32 0, %acc_slot, align 4
+    jmp loop_hdr
+loop_hdr:
+    %i    = load.i32 %i_slot, align 4
+    %cond = cmp_lt_s.i32 %i, %n
+    br %cond, loop_body, done
+loop_body:
+    %acc  = load.i32 %acc_slot, align 4
+    %sum  = add.i32 %acc, %i
+    store.i32 %sum, %acc_slot, align 4
+    %next = add.i32 %i, 1
+    store.i32 %next, %i_slot, align 4
+    jmp loop_hdr
+done:
+    %res  = load.i32 %acc_slot, align 4
+    ret %res
+.endproc
+
+; After -O1 mem2reg: all allocas/loads/stores eliminated into SSA block parameters
+.proc @sum_to (%n: i32) : i32, cc "internal", nounwind
+entry:
+    jmp loop_hdr(0, 0)
+loop_hdr (%i: i32, %acc: i32):
+    %cond = cmp_lt_s.i32 %i, %n
+    br %cond, loop_body, done
+loop_body:
+    %sum  = add.i32 %acc, %i
+    %next = add.i32 %i, 1
+    jmp loop_hdr(%next, %sum)
+done:
+    ret %acc
+.endproc
+```
 
 ### 5.10. Variadic Arguments (HIR; `va_start` in LIR)
 
