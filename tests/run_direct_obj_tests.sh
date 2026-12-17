@@ -413,7 +413,7 @@ for triple in "${ALL_TRIPLES[@]}"; do
                         avr-*)               od_extra="--mcpu=atmega1280" ;;
                         mips64*)             od_extra="--mattr=+mips64r2" ;;
                         mips-*|mipsel-*)     od_extra="--mattr=+mips32r2" ;;
-                        m68k-*|xtensa-*|pic18-*|pic16-*|i8051-*|z80-*|mos6502-*|mos65c02-*|mos65816-*) od_extra="SKIP" ;;
+                        m68k-*|xtensa-*|pic18-*|pic16-*|i8051-*|z80-*|stm8-*|mos6502-*|mos65c02-*|mos65816-*) od_extra="SKIP" ;;
                     esac
                     if [ "$od_extra" != "SKIP" ]; then
                         if ! "$LLVM_OBJDUMP" -d -r $od_extra "$obj" >"$TMP_DIR/od.out" 2>"$TMP_DIR/od.err"; then
@@ -475,6 +475,7 @@ ELF_TRIPLES=(
     pic16-unknown-elf
     i8051-unknown-elf
     z80-unknown-elf
+    stm8-unknown-elf
     mos6502-unknown-elf
     mos65c02-unknown-elf
     mos65816-unknown-elf

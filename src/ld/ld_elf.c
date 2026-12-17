@@ -436,6 +436,7 @@ static uint64_t elf_default_base_addr(const PirLdCtx *ctx) {
         case ELF_EM_8051:
         case ELF_EM_MCHP_PIC:
         case ELF_EM_Z80:      return UINT64_C(0x0000);
+        case ELF_EM_STM8:     return UINT64_C(0x8000);
         default:
             return ctx->is_64 ? UINT64_C(0x00400000) : UINT64_C(0x00010000);
     }
@@ -538,7 +539,8 @@ static void elf_default_layout(PirLdCtx *ctx, ElfGotTable *got) {
     uint64_t sec_align = (ctx->elf_machine == ELF_EM_S390) ? 4096u : 16u;
     if (ctx->elf_machine == ELF_EM_AVR || ctx->elf_machine == ELF_EM_MSP430 ||
         ctx->elf_machine == ELF_EM_8051 || ctx->elf_machine == ELF_EM_MCHP_PIC ||
-        ctx->elf_machine == ELF_EM_Z80  || ctx->elf_machine == ELF_EM_MOS) {
+        ctx->elf_machine == ELF_EM_Z80  || ctx->elf_machine == ELF_EM_MOS ||
+        ctx->elf_machine == ELF_EM_STM8) {
         sec_align = 2u;
     }
     uint64_t cur_va = elf_should_map_phdrs(ctx) ? (base_va + UINT64_C(0x1000)) : base_va;

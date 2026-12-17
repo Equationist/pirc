@@ -885,6 +885,7 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
         case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
@@ -959,7 +960,7 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     bool is_m68k  = (arch == PIR_ARCH_M68K);
     bool is_xt    = (arch == PIR_ARCH_XTENSA);
     bool is_msp   = (arch == PIR_ARCH_MSP430 || arch == PIR_ARCH_I8051 || arch == PIR_ARCH_Z80 ||
-                     pir_arch_is_mos65(arch));
+                     arch == PIR_ARCH_STM8 || pir_arch_is_mos65(arch));
     bool is_avr   = (arch == PIR_ARCH_AVR || arch == PIR_ARCH_PIC18 || arch == PIR_ARCH_PIC16);
     if (ins->op == PIR_OP_INTTOPTR && ins->operand_count == 1u &&
         ins->operands[0].kind == PIR_OPER_VAL) {

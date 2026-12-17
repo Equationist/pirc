@@ -564,6 +564,38 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define Z80_REG_RAM_BASE  0xFF80u
 #define Z80_RT_TMP_ADDR   0xFF96u
 
+/* STMicroelectronics STM8 (16-bit Big-Endian Zero-Page register-pair ABI):
+ *   0..3   : r0..r3  = ZP 0x00..0x07 (caller-saved arg/ret #0..#3)
+ *   4..9   : r4..r9  = ZP 0x08..0x13 (callee-saved allocatable)
+ *   10     : r10     = ZP 0x14..0x15 (caller-saved allocatable)
+ *   11..12 : r11..12 = ZP 0x16..0x19 (caller-saved regalloc scratches GP0..GP1)
+ *   13     : r13     = ZP 0x1A..0x1B (callee-saved regalloc scratch GP2)
+ *   14     : sp      = hardware 16-bit SP register
+ *   15     : fp      = ZP 0x1C..0x1D (callee-saved frame pointer when use_fp)
+ *   ZP 0x1E..0x25    = emitter internal byte temporaries T0..T7
+ * Hardware execution workhorses (never allocated, always free across MIR insts): X, Y, A.
+ */
+#define STM8_GP(n)         ((MPReg)(n))
+#define STM8_R0            STM8_GP(0u)
+#define STM8_R1            STM8_GP(1u)
+#define STM8_R2            STM8_GP(2u)
+#define STM8_R3            STM8_GP(3u)
+#define STM8_R4            STM8_GP(4u)
+#define STM8_R5            STM8_GP(5u)
+#define STM8_R6            STM8_GP(6u)
+#define STM8_R7            STM8_GP(7u)
+#define STM8_R8            STM8_GP(8u)
+#define STM8_R9            STM8_GP(9u)
+#define STM8_R10           STM8_GP(10u)
+#define STM8_R11           STM8_GP(11u)
+#define STM8_R12           STM8_GP(12u)
+#define STM8_R13           STM8_GP(13u)
+#define STM8_SP            STM8_GP(14u)
+#define STM8_FP            STM8_GP(15u)
+#define STM8_SCRATCH_GP0   STM8_R11
+#define STM8_SCRATCH_GP1   STM8_R12
+#define STM8_SCRATCH_GP2   STM8_R13
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets
@@ -1223,6 +1255,7 @@ typedef enum {
     MI_AVR_SUB,
     MI_AVR_MUL,             /* 8x8->8 or 16x16->16 low product (restores r1=0) */
     MI_AVR_MUL_WIDE,        /* 16x16->32 (dst_lo, dst_hi, lhs, rhs; is_signed) */
+    MI_AVR_UDIV,            /* STM8 hardware div/rem (dst, lhs, rhs; aux_id=0 quot, 1 rem; width=1|2) */
     MI_AVR_ADD32,           /* 32-bit chained add (dlo, dhi, alo, ahi, blo, bhi) */
     MI_AVR_AND,
     MI_AVR_ANDI,

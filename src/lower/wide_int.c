@@ -147,7 +147,7 @@ static bool is_16bit_mcu(PirArch arch) {
     return arch == PIR_ARCH_AVR   || arch == PIR_ARCH_MSP430 ||
            arch == PIR_ARCH_PIC18 || arch == PIR_ARCH_PIC16  ||
            arch == PIR_ARCH_I8051 || arch == PIR_ARCH_Z80    ||
-           pir_arch_is_mos65(arch);
+           arch == PIR_ARCH_STM8  || pir_arch_is_mos65(arch);
 }
 
 static bool i64_needs_align8(PirArch arch) {

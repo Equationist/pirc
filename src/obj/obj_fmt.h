@@ -92,6 +92,7 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_EM_MSP430         105u
 #define ELF_EM_8051           165u
 #define ELF_EM_AARCH64        183u
+#define ELF_EM_STM8           186u
 #define ELF_EM_MCHP_PIC       204u
 #define ELF_EM_Z80            220u
 #define ELF_EM_RISCV          243u

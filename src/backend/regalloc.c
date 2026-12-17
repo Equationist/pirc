@@ -287,6 +287,14 @@ static const MPReg I8051_GP_REGS[] = {
 };
 #define NUM_I8051_GP_REGS ((uint32_t)(sizeof(I8051_GP_REGS) / sizeof(I8051_GP_REGS[0])))
 
+static const MPReg STM8_GP_REGS[] = {
+    /* STMicroelectronics STM8: caller-saved ZP r0..r3 + r10 first;
+     * callee-saved ZP r4..r9 (11 allocatable 16-bit zero-page pairs) */
+    STM8_R0, STM8_R1, STM8_R2, STM8_R3, STM8_R10,
+    STM8_R4, STM8_R5, STM8_R6, STM8_R7, STM8_R8, STM8_R9
+};
+#define NUM_STM8_GP_REGS ((uint32_t)(sizeof(STM8_GP_REGS) / sizeof(STM8_GP_REGS[0])))
+
 static const MPReg Z80_GP_REGS[] = {
     /* Zilog Z80: hardware DE (r0) and BC (r1) first, then caller-saved RAM r2..r3,
      * then callee-saved RAM r4..r9 (10 allocatable 16-bit pairs; HL/A/IY are free workhorses). */
@@ -820,6 +828,19 @@ static const ArchRegDesc DESC_Z80 = {
     2u, 2u, 0u
 };
 
+static const ArchRegDesc DESC_STM8 = {
+    STM8_GP_REGS, NUM_STM8_GP_REGS, NULL, 0u,
+    REG_RANGE(STM8_R4, STM8_R9) | REG_BIT(STM8_R13),
+    0u,
+    REG_RANGE(STM8_R0, STM8_R3) | REG_RANGE(STM8_R10, STM8_R12),
+    REG_RANGE(0, 15),
+    { STM8_SCRATCH_GP0, STM8_SCRATCH_GP1, STM8_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    STM8_SCRATCH_GP1, STM8_SCRATCH_GP0, STM8_SCRATCH_GP1, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, 0u
+};
+
 static const ArchRegDesc DESC_MOS65 = {
     MOS65_GP_REGS, NUM_MOS65_GP_REGS, NULL, 0u,
     REG_RANGE(MOS65_R4, MOS65_R9),
@@ -862,6 +883,7 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_PIC16:       return &DESC_PIC;
         case PIR_ARCH_I8051:       return &DESC_I8051;
         case PIR_ARCH_Z80:         return &DESC_Z80;
+        case PIR_ARCH_STM8:        return &DESC_STM8;
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    return &DESC_MOS65;
@@ -2823,7 +2845,7 @@ static bool minst_clobbers_scratches(const MInst *mi, PirArch arch,
         case MI_T2_SYM_ADDR: case MI_T2_BC: case MI_T2_BCI: case MI_T2_TST_BR:
         case MI_T2_ADJ_SP:
         case MI_AVR_LD: case MI_AVR_ST: case MI_AVR_LI: case MI_AVR_SYM_ADDR:
-        case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE:
+        case MI_AVR_ADDI: case MI_AVR_SUB: case MI_AVR_MUL: case MI_AVR_MUL_WIDE: case MI_AVR_UDIV:
         case MI_AVR_ANDI: case MI_AVR_ORI: case MI_AVR_XORI:
         case MI_AVR_SHL: case MI_AVR_SHR: case MI_AVR_SAR: case MI_AVR_ADJ_SP:
             return true;
@@ -3552,7 +3574,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
                                ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
                                ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80 ||
-                               pir_arch_is_mos65(ra_arch));
+                               ra_arch == PIR_ARCH_STM8  || pir_arch_is_mos65(ra_arch));
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {

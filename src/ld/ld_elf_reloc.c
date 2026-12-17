@@ -1603,6 +1603,47 @@ static bool reloc_i8051(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
     }
 }
 
+/* ---- STMicroelectronics STM8 (EM_STM8 = 186, Big-Endian) ---- */
+static bool reloc_stm8(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
+                       uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
+    uint64_t SA = (uint64_t)((int64_t)S + A);
+    switch (rtype) {
+        case 0u: /* R_STM8_NONE */
+            return true;
+        case 1u: /* R_STM8_8 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case 2u: /* R_STM8_16 (big-endian) */
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)SA, true);
+            return true;
+        case 3u: /* R_STM8_24 (big-endian) */
+            if (!need_bytes(ctx, obj, loc_max, 3u)) return false;
+            loc[0] = (uint8_t)((SA >> 16u) & 0xFFu);
+            loc[1] = (uint8_t)((SA >> 8u)  & 0xFFu);
+            loc[2] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case 4u: /* R_STM8_32 (big-endian) */
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)SA, true);
+            return true;
+        case 7u: /* R_STM8_PCREL8 */ {
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            int64_t rel = (int64_t)SA - (int64_t)(P + 1u);
+            if (rel < -128 || rel > 127) {
+                pir_ld_error(ctx, "STM8 PCREL8 out of range (%" PRId64 ") in '%s'", rel, obj->path);
+                return false;
+            }
+            loc[0] = (uint8_t)(int8_t)rel;
+            return true;
+        }
+        default:
+            pir_ld_error(ctx, "unsupported STM8 reloc %u in '%s'", rtype, obj->path);
+            return false;
+    }
+}
+
 /* ---- Zilog Z80 (EM_Z80 = 220) ---- */
 static bool reloc_z80(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
                       uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
@@ -1649,10 +1690,6 @@ static bool reloc_z80(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             return false;
     }
 }
-
-/* =========================================================================
- * Unified ELF Relocation Dispatch
- * ========================================================================= */
 
 /* ---- MOS 6502 / 65C02 / 65816 (EM_MOS = 6502) ---- */
 static bool reloc_mos65(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
@@ -1753,6 +1790,8 @@ bool pir_ld_elf_apply_reloc(PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec
             return reloc_pic(ctx, obj, r->type, S, A, loc, loc_max);
         case ELF_EM_8051:
             return reloc_i8051(ctx, obj, r->type, S, A, loc, loc_max);
+        case ELF_EM_STM8:
+            return reloc_stm8(ctx, obj, r->type, S, P, A, loc, loc_max);
         case ELF_EM_Z80:
             return reloc_z80(ctx, obj, r->type, S, P, A, loc, loc_max);
         case ELF_EM_MOS:

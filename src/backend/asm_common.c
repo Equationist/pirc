@@ -2177,6 +2177,7 @@ static const PirBackendDesc PIR_BACKENDS[] = {
     { PIR_ARCH_PIC16,       pir_pic_isel_func,     pir_pic_frame_lower,     pir_pic16_asm_emitter_init,       pir_pic16_obj_emitter_init       },
     { PIR_ARCH_I8051,       pir_i8051_isel_func,   pir_i8051_frame_lower,   pir_i8051_asm_emitter_init,       pir_i8051_obj_emitter_init       },
     { PIR_ARCH_Z80,         pir_z80_isel_func,     pir_z80_frame_lower,     pir_z80_asm_emitter_init,         pir_z80_obj_emitter_init         },
+    { PIR_ARCH_STM8,        pir_stm8_isel_func,    pir_stm8_frame_lower,    pir_stm8_asm_emitter_init,        pir_stm8_obj_emitter_init        },
     { PIR_ARCH_MOS6502,     pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos6502_asm_emitter_init,     pir_mos6502_obj_emitter_init     },
     { PIR_ARCH_MOS65C02,    pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos6502_asm_emitter_init,     pir_mos6502_obj_emitter_init     },
     { PIR_ARCH_MOS65816,    pir_mos65_isel_func,   pir_mos65_frame_lower,   pir_mos65816_asm_emitter_init,    pir_mos65816_obj_emitter_init    },

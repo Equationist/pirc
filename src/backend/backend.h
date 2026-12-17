@@ -207,6 +207,13 @@ void pir_mos6502_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTarg
 void pir_mos65816_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_mos65816_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
+/* STMicroelectronics STM8 (16-bit Big-Endian, Zero-Page pair ABI) backend passes */
+bool pir_stm8_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                        const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_stm8_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_stm8_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_stm8_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
 /* WebAssembly 32-bit (wasm32-unknown-unknown) WAT & binary module backend */
 bool pir_wasm_emit_wat(const PirModule *mod, const PirTargetSpec *target,
                        FILE *out, PirDiag *diag);

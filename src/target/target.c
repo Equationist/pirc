@@ -129,6 +129,9 @@ static const PirArchDesc ARCH_TABLE[] = {
     { PIR_ARCH_Z80,    OS_BARE,
       2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
       "z80", "runtime/pir_rt_z80.pir" },
+    { PIR_ARCH_STM8,   OS_BARE,
+      2u, 2u, 2u, 0u, 16u, true, true, true, false, false, false, true, false, true,
+      "stm8", "runtime/pir_rt_stm8.pir" },
     { PIR_ARCH_MOS6502,  OS_BARE,
       2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
       "mos6502", "runtime/pir_rt_mos65.pir" },
@@ -259,6 +262,9 @@ static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_
     if (strcmp(tok, "z80") == 0 || strcmp(tok, "zilog80") == 0 || strcmp(tok, "z80a") == 0) {
         *arch_out = PIR_ARCH_Z80; return true;
     }
+    if (strcmp(tok, "stm8") == 0 || strcmp(tok, "stm8s") == 0 || strcmp(tok, "stm8l") == 0) {
+        *arch_out = PIR_ARCH_STM8; return true;
+    }
     if (strcmp(tok, "mos6502") == 0 || strcmp(tok, "6502") == 0 || strcmp(tok, "mos") == 0) {
         *arch_out = PIR_ARCH_MOS6502; return true;
     }
@@ -366,7 +372,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||
          out->arch == PIR_ARCH_PIC18 || out->arch == PIR_ARCH_PIC16 ||
          out->arch == PIR_ARCH_I8051 || out->arch == PIR_ARCH_Z80 ||
-         pir_arch_is_mos65(out->arch) ||
+         out->arch == PIR_ARCH_STM8 || pir_arch_is_mos65(out->arch) ||
          out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
          out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
          (out->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(out->os)));
@@ -391,6 +397,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
         case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
@@ -1290,6 +1297,7 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_PIC16:       ops->param = pir_abi_pic_param;     ops->retbuf = pir_abi_pic_retbuf;     return true;
         case PIR_ARCH_I8051:       ops->param = pir_abi_i8051_param;   ops->retbuf = pir_abi_i8051_retbuf;   return true;
         case PIR_ARCH_Z80:         ops->param = pir_abi_z80_param;     ops->retbuf = pir_abi_z80_retbuf;     return true;
+        case PIR_ARCH_STM8:        ops->param = pir_abi_stm8_param;    ops->retbuf = pir_abi_stm8_retbuf;    return true;
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:    ops->param = pir_abi_mcu16_param;   ops->retbuf = pir_abi_mcu16_retbuf;   return true;
@@ -1341,6 +1349,7 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
         case PIR_ARCH_MSP430:
         case PIR_ARCH_I8051:
         case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816: return 2u;
@@ -1389,6 +1398,7 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
         case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
@@ -1456,6 +1466,7 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
         case PIR_ARCH_Z80:
+        case PIR_ARCH_STM8:
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
@@ -1472,7 +1483,8 @@ uint32_t pir_i128_align(const PirTargetSpec *target) {
     if (target->arch == PIR_ARCH_AVR) return 1u;
     if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
         target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051 ||
-        target->arch == PIR_ARCH_Z80    || pir_arch_is_mos65(target->arch)) {
+        target->arch == PIR_ARCH_Z80    || target->arch == PIR_ARCH_STM8 ||
+        pir_arch_is_mos65(target->arch)) {
         return 2u;
     }
     if (target->arch == PIR_ARCH_S390X) return 8u;
@@ -1994,6 +2006,7 @@ bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
             case PIR_ARCH_PIC16:
             case PIR_ARCH_I8051:
             case PIR_ARCH_Z80:
+            case PIR_ARCH_STM8:
             case PIR_ARCH_MOS6502:
             case PIR_ARCH_MOS65C02:
             case PIR_ARCH_MOS65816:
@@ -2253,6 +2266,14 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             break;
         case PIR_ARCH_Z80:
             /* Z80 indexed 16-bit jump table in .rodata (HL = table[idx*2]; JP (HL)). */
+            allow_unsigned = true;
+            allow_i64      = false;
+            max_span       = 128u;
+            mul            = 4u;
+            add            = 2u;
+            break;
+        case PIR_ARCH_STM8:
+            /* STM8 indexed 16-bit jump table in Flash .rodata (SLLW X; LDW X, (tbl, X); JP (X)). */
             allow_unsigned = true;
             allow_i64      = false;
             max_span       = 128u;

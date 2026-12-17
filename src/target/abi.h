@@ -212,6 +212,10 @@ bool pir_abi_z80_param(const PirModule *mod, const PirTargetSpec *target,
                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
 bool pir_abi_z80_retbuf(const PirModule *mod, const PirTargetSpec *target,
                         PirType agg_ty, PirAbiArgInfo *out);
+bool pir_abi_stm8_param(const PirModule *mod, const PirTargetSpec *target,
+                        const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);
+bool pir_abi_stm8_retbuf(const PirModule *mod, const PirTargetSpec *target,
+                         PirType agg_ty, PirAbiArgInfo *out);
 
 bool pir_abi_wasm32_param(const PirModule *mod, const PirTargetSpec *target,
                           const PirParamDecl *pd, PirAbiRegState *st, PirAbiArgInfo *out);

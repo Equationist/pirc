@@ -74,6 +74,7 @@ static uint32_t obj_default_text_align(const PirObj *obj) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_STM8:
             return 1u;
         case PIR_ARCH_AVR:
         case PIR_ARCH_MSP430:
