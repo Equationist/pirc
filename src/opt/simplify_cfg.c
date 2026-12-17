@@ -2510,7 +2510,7 @@ bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec
 }
 
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    return pir_opt_loop_unroll_ex(mod, fn, target, 16u, 260u);
+    return pir_opt_loop_unroll_ex(mod, fn, target, 24u, 260u);
 }
 
 /* =========================================================================

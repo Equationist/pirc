@@ -148,8 +148,9 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
      *    16-bit Thumb ldr/str [sp, #0..1020] and leaf functions with zero prologue/epilogue! */
     bool use_fp = mf->has_alloca_dyn || mf->is_variadic;
     if (mf->target->arch == PIR_ARCH_THUMB1 && (mf->used_callee_gp_mask & 0x0F00u) != 0u) {
-        /* Thumb-1 MI_T2_PUSH/POP uses r7 to stage high regs r8..r11. */
-        use_fp = true;
+        /* Thumb-1 MI_T2_PUSH/POP uses r7 to stage high regs r8..r11; ensure r7 is pushed/popped
+         * without forcing a frame pointer (r7 stays allocatable when !use_fp). */
+        mf->used_callee_gp_mask |= (1u << 7u);
     }
 
     /* 3. Assign offsets to all referenced local allocas & spill slots (small slots first!). */
@@ -220,9 +221,10 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
     bool is_t2 = (mf->target->arch == PIR_ARCH_THUMB2);
     bool is_t1 = (mf->target->arch == PIR_ARCH_THUMB1);
     bool can_reclaim_r7_lr = is_t2 || (mf->target->arch == PIR_ARCH_ARM32);
+    bool can_reclaim_r7    = can_reclaim_r7_lr || is_t1;
     bool need_lr = mf->has_calls || use_fp ||
                    (can_reclaim_r7_lr && (mf->used_callee_gp_mask & (1u << 14u)) != 0u);
-    uint32_t gp_mask = (mf->used_callee_gp_mask & (can_reclaim_r7_lr ? 0x0FF0u : 0x0F70u)) |
+    uint32_t gp_mask = (mf->used_callee_gp_mask & (can_reclaim_r7 ? 0x0FF0u : 0x0F70u)) |
                        (use_fp ? (1u << 7u) : 0u) |
                        (need_lr ? (1u << 14u) : 0u);
     uint64_t gp_pad_bytes = 0u;

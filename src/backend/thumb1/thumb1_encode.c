@@ -233,6 +233,12 @@ static uint16_t t1_add_rd_sp_imm8(uint32_t rd, uint32_t imm) {
 static uint16_t t1_rsbs_0(uint32_t rd, uint32_t rn) {
     return (uint16_t)(0x4240u | ((rn & 7u) << 3u) | (rd & 7u));
 }
+static uint16_t t1_adcs(uint32_t rdn, uint32_t rm) {
+    return (uint16_t)(0x4140u | ((rm & 7u) << 3u) | (rdn & 7u));
+}
+static uint16_t t1_sbcs(uint32_t rdn, uint32_t rm) {
+    return (uint16_t)(0x4180u | ((rm & 7u) << 3u) | (rdn & 7u));
+}
 
 /* 2-op Destructive ALU & Shifts */
 static uint16_t t1_alu2(T1AluOp op, uint32_t rdn, uint32_t rm) {
@@ -607,7 +613,8 @@ static void maybe_flush_ltorg(T1EncCtx *ctx, bool after_uncond) {
 
 static MPReg pick_scratch_lo_with_live(const T1EncCtx *ctx, uint32_t avoid_mask,
                                        uint32_t live_mask, bool *out_need_push) {
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    uint32_t lim = ctx->has_fixed_fp ? 7u : 8u;
+    for (uint32_t i = 0u; i < lim; ++i) {
         uint32_t bit = 1u << i;
         if ((avoid_mask & bit) != 0u) continue;
         if ((live_mask & bit) != 0u) continue;
@@ -615,7 +622,7 @@ static MPReg pick_scratch_lo_with_live(const T1EncCtx *ctx, uint32_t avoid_mask,
         *out_need_push = false;
         return T2_GP(i);
     }
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < lim; ++i) {
         if ((avoid_mask & (1u << i)) == 0u) {
             *out_need_push = true;
             return T2_GP(i);
@@ -1166,6 +1173,65 @@ static void emit_cond_cmp(T1EncCtx *ctx, const MInst *ins, MCond *out_cc) {
     switch ((unsigned)ins->op) {
         case MI_T2_BC: {
             *out_cc = ins->ops[2].u.cond;
+            if (ins->aux_id == 1u && ins->op_count == 6u) {
+                MPReg alo = ins->ops[0].u.preg;
+                MPReg ahi = ins->ops[4].u.preg;
+                uint32_t avoid_lo = reg_bit(alo) |
+                                    ((ins->ops[1].kind == MOP_PREG) ? reg_bit(ins->ops[1].u.preg) : 0u);
+                if (ins->ops[5].kind == MOP_IMM) {
+                    emit_t1_cmp_imm(ctx, ahi, (uint32_t)ins->ops[5].u.imm, avoid_lo);
+                } else {
+                    emit16(ctx, t1_cmp_rr(rnum(ahi), rnum(ins->ops[5].u.preg)));
+                }
+                uint64_t bne_pos = cur_pos(ctx);
+                emit16(ctx, t1_bcc(MCOND_NE, 0));
+                if (ins->ops[1].kind == MOP_IMM) {
+                    emit_t1_cmp_imm(ctx, alo, (uint32_t)ins->ops[1].u.imm, 0u);
+                } else {
+                    emit16(ctx, t1_cmp_rr(rnum(alo), rnum(ins->ops[1].u.preg)));
+                }
+                if (!patch_b8(ctx, bne_pos, cur_pos(ctx))) ctx->encode_err = true;
+                inv_flags(ctx);
+                return;
+            }
+            if (ins->aux_id == 2u && ins->op_count == 6u) {
+                MPReg alo = ins->ops[0].u.preg;
+                MPReg ahi = ins->ops[4].u.preg;
+                bool bhi_is_reg = (ins->ops[5].kind == MOP_PREG);
+                MPReg bhi = bhi_is_reg ? ins->ops[5].u.preg : MREG_NONE;
+                uint32_t avoid_hi = reg_bit(ahi) | (bhi_is_reg ? reg_bit(bhi) : 0u);
+                if (ins->ops[1].kind == MOP_IMM) {
+                    emit_t1_cmp_imm(ctx, alo, (uint32_t)ins->ops[1].u.imm, avoid_hi);
+                } else {
+                    emit16(ctx, t1_cmp_rr(rnum(alo), rnum(ins->ops[1].u.preg)));
+                }
+                uint32_t avoid = avoid_hi;
+                uint32_t save = 0u;
+                bool np1 = false;
+                MPReg t1 = pick_scratch_lo(ctx, avoid, &np1);
+                avoid |= reg_bit(t1);
+                if (np1) save |= reg_bit(t1);
+                MPReg t2;
+                if (bhi_is_reg && is_lo(bhi)) {
+                    t2 = bhi;
+                } else {
+                    bool np2 = false;
+                    t2 = pick_scratch_lo(ctx, avoid, &np2);
+                    avoid |= reg_bit(t2);
+                    if (np2) save |= reg_bit(t2);
+                }
+                if (save != 0u) emit_push_mask(ctx, save);
+                emit16(ctx, t1_mov_any(rnum(t1), rnum(ahi)));
+                if (!bhi_is_reg) {
+                    emit16(ctx, t1_movs_imm(rnum(t2), (uint32_t)ins->ops[5].u.imm));
+                } else if (t2 != bhi) {
+                    emit16(ctx, t1_mov_any(rnum(t2), rnum(bhi)));
+                }
+                emit16(ctx, t1_sbcs(rnum(t1), rnum(t2)));
+                if (save != 0u) emit_pop_mask(ctx, save);
+                inv_flags(ctx);
+                return;
+            }
             emit16(ctx, t1_cmp_rr(rnum(ins->ops[0].u.preg), rnum(ins->ops[1].u.preg)));
             inv_flags(ctx);
             return;
@@ -1500,17 +1566,117 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
 
         case MI_T2_ADD:
-            emit_binop_rr(ctx, T1_ALU_ADD, true, true,
+        case MI_T2_SUB: {
+            bool is_add = (ins->op == MI_T2_ADD);
+            if (ins->aux_id == 6u && ins->op_count == 6u) {
+                MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
+                MPReg alo = ins->ops[2].u.preg;
+                bool blo_is_reg = (ins->ops[3].kind == MOP_PREG);
+                MPReg blo = blo_is_reg ? ins->ops[3].u.preg : MREG_NONE;
+                MPReg ahi = ins->ops[4].u.preg;
+                bool bhi_is_reg = (ins->ops[5].kind == MOP_PREG);
+                MPReg bhi = bhi_is_reg ? ins->ops[5].u.preg : MREG_NONE;
+
+                uint32_t avoid1 = reg_bit(dlo) | reg_bit(dhi) | reg_bit(alo) | reg_bit(ahi) |
+                                  (blo_is_reg ? reg_bit(blo) : 0u) |
+                                  (bhi_is_reg ? reg_bit(bhi) : 0u);
+                uint32_t save1 = 0u;
+                MPReg ldlo = dlo, lalo = alo, lblo = blo;
+                if (!is_lo(dlo)) {
+                    bool np = false;
+                    ldlo = pick_scratch_lo(ctx, avoid1, &np);
+                    avoid1 |= reg_bit(ldlo);
+                    if (np) save1 |= reg_bit(ldlo);
+                }
+                if (!is_lo(alo)) {
+                    bool np = false;
+                    lalo = pick_scratch_lo(ctx, avoid1, &np);
+                    avoid1 |= reg_bit(lalo);
+                    if (np) save1 |= reg_bit(lalo);
+                }
+                if (blo_is_reg && !is_lo(blo)) {
+                    bool np = false;
+                    lblo = pick_scratch_lo(ctx, avoid1, &np);
+                    avoid1 |= reg_bit(lblo);
+                    if (np) save1 |= reg_bit(lblo);
+                }
+                if (save1 != 0u) emit_push_mask(ctx, save1);
+                if (!is_lo(alo)) emit16(ctx, t1_mov_any(rnum(lalo), rnum(alo)));
+                if (blo_is_reg && !is_lo(blo)) emit16(ctx, t1_mov_any(rnum(lblo), rnum(blo)));
+                if (!blo_is_reg) {
+                    uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+                    emit16(ctx, is_add ? t1_adds_imm3(rnum(ldlo), rnum(lalo), imm)
+                                       : t1_subs_imm3(rnum(ldlo), rnum(lalo), imm));
+                } else {
+                    emit16(ctx, is_add ? t1_adds_rrr(rnum(ldlo), rnum(lalo), rnum(lblo))
+                                       : t1_subs_rrr(rnum(ldlo), rnum(lalo), rnum(lblo)));
+                }
+                if (!is_lo(dlo)) emit16(ctx, t1_mov_any(rnum(dlo), rnum(ldlo)));
+                if (save1 != 0u) emit_pop_mask(ctx, save1);
+
+                if (bhi_is_reg && is_lo(dhi) && is_lo(ahi) && is_lo(bhi)) {
+                    if (dhi == ahi) {
+                        emit16(ctx, is_add ? t1_adcs(rnum(dhi), rnum(bhi))
+                                           : t1_sbcs(rnum(dhi), rnum(bhi)));
+                    } else if (is_add && dhi == bhi) {
+                        emit16(ctx, t1_adcs(rnum(dhi), rnum(ahi)));
+                    } else if (dhi != bhi) {
+                        emit16(ctx, t1_mov_any(rnum(dhi), rnum(ahi)));
+                        emit16(ctx, is_add ? t1_adcs(rnum(dhi), rnum(bhi))
+                                           : t1_sbcs(rnum(dhi), rnum(bhi)));
+                    } else {
+                        uint32_t avoid2 = reg_bit(dlo) | reg_bit(dhi) | reg_bit(ahi) | reg_bit(bhi);
+                        bool np = false;
+                        MPReg lb = pick_scratch_lo(ctx, avoid2, &np);
+                        if (np) emit_push_mask(ctx, reg_bit(lb));
+                        emit16(ctx, t1_mov_any(rnum(lb), rnum(bhi)));
+                        emit16(ctx, t1_mov_any(rnum(dhi), rnum(ahi)));
+                        emit16(ctx, is_add ? t1_adcs(rnum(dhi), rnum(lb))
+                                           : t1_sbcs(rnum(dhi), rnum(lb)));
+                        if (np) emit_pop_mask(ctx, reg_bit(lb));
+                    }
+                } else {
+                    uint32_t avoid2 = reg_bit(dlo) | reg_bit(dhi) | reg_bit(ahi) |
+                                      (bhi_is_reg ? reg_bit(bhi) : 0u);
+                    uint32_t save2 = 0u;
+                    MPReg ldhi = dhi;
+                    if (!is_lo(dhi)) {
+                        bool np = false;
+                        ldhi = pick_scratch_lo(ctx, avoid2, &np);
+                        avoid2 |= reg_bit(ldhi);
+                        if (np) save2 |= reg_bit(ldhi);
+                    }
+                    MPReg lbhi;
+                    if (bhi_is_reg && is_lo(bhi) && bhi != ldhi) {
+                        lbhi = bhi;
+                    } else {
+                        bool np = false;
+                        lbhi = pick_scratch_lo(ctx, avoid2, &np);
+                        avoid2 |= reg_bit(lbhi);
+                        if (np) save2 |= reg_bit(lbhi);
+                    }
+                    if (save2 != 0u) emit_push_mask(ctx, save2);
+                    if (!bhi_is_reg) {
+                        emit16(ctx, t1_movs_imm(rnum(lbhi), (uint32_t)ins->ops[5].u.imm));
+                    } else if (lbhi != bhi) {
+                        emit16(ctx, t1_mov_any(rnum(lbhi), rnum(bhi)));
+                    }
+                    if (ldhi != ahi) emit16(ctx, t1_mov_any(rnum(ldhi), rnum(ahi)));
+                    emit16(ctx, is_add ? t1_adcs(rnum(ldhi), rnum(lbhi))
+                                       : t1_sbcs(rnum(ldhi), rnum(lbhi)));
+                    if (!is_lo(dhi)) emit16(ctx, t1_mov_any(rnum(dhi), rnum(ldhi)));
+                    if (save2 != 0u) emit_pop_mask(ctx, save2);
+                }
+                inv_flags(ctx);
+                return true;
+            }
+            emit_binop_rr(ctx, is_add ? T1_ALU_ADD : T1_ALU_SUB, true, is_add,
                           ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
+        }
 
         case MI_T2_ADDI:
             emit_add_imm32(ctx, ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.imm);
-            return true;
-
-        case MI_T2_SUB:
-            emit_binop_rr(ctx, T1_ALU_SUB, true, false,
-                          ins->ops[0].u.preg, ins->ops[1].u.preg, ins->ops[2].u.preg);
             return true;
 
         case MI_T2_NEG: {
@@ -1764,21 +1930,40 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             bool np = false;
             MPReg ld = is_lo(d) ? d : pick_scratch_lo(ctx, reg_bit(a) | reg_bit(b), &np);
             if (!is_lo(d) && np) emit_push_mask(ctx, reg_bit(ld));
-            emit16(ctx, t1_cmp_rr(rnum(a), rnum(b)));
-            uint64_t bt_pos = cur_pos(ctx);
-            emit16(ctx, t1_bcc(cc, 0));
-            emit16(ctx, t1_movs_imm(rnum(ld), 0u));
-            uint64_t be_pos = cur_pos(ctx);
-            emit16(ctx, t1_b(0));
-            patch_b8(ctx, bt_pos, cur_pos(ctx));
-            emit16(ctx, t1_movs_imm(rnum(ld), 1u));
-            patch_b11(ctx, be_pos, cur_pos(ctx));
+            bool flags_match_ld = true;
+            if (cc == MCOND_CC || cc == MCOND_CS || cc == MCOND_HI || cc == MCOND_LS) {
+                bool swap_ab = (cc == MCOND_HI || cc == MCOND_LS);
+                bool want_borrow = (cc == MCOND_CC || cc == MCOND_HI);
+                emit16(ctx, t1_cmp_rr(rnum(swap_ab ? b : a), rnum(swap_ab ? a : b)));
+                emit16(ctx, t1_sbcs(rnum(ld), rnum(ld)));
+                emit16(ctx, want_borrow ? t1_rsbs_0(rnum(ld), rnum(ld)) : t1_adds_imm8(rnum(ld), 1u));
+            } else if (ld != a && ld != b) {
+                emit16(ctx, t1_movs_imm(rnum(ld), 1u));
+                emit16(ctx, t1_cmp_rr(rnum(a), rnum(b)));
+                uint64_t bt_pos = cur_pos(ctx);
+                emit16(ctx, t1_bcc(cc, 0));
+                emit16(ctx, t1_movs_imm(rnum(ld), 0u));
+                patch_b8(ctx, bt_pos, cur_pos(ctx));
+                flags_match_ld = false;
+            } else {
+                emit16(ctx, t1_cmp_rr(rnum(a), rnum(b)));
+                uint64_t bt_pos = cur_pos(ctx);
+                emit16(ctx, t1_bcc(cc, 0));
+                emit16(ctx, t1_movs_imm(rnum(ld), 0u));
+                uint64_t be_pos = cur_pos(ctx);
+                emit16(ctx, t1_b(0));
+                patch_b8(ctx, bt_pos, cur_pos(ctx));
+                emit16(ctx, t1_movs_imm(rnum(ld), 1u));
+                patch_b11(ctx, be_pos, cur_pos(ctx));
+            }
             if (!is_lo(d)) {
                 emit16(ctx, t1_mov_any(rnum(d), rnum(ld)));
                 if (np) emit_pop_mask(ctx, reg_bit(ld));
                 inv_flags(ctx);
-            } else {
+            } else if (flags_match_ld) {
                 set_z_flag(ctx, ld, true);
+            } else {
+                inv_flags(ctx);
             }
             return true;
         }
@@ -1791,21 +1976,49 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             bool np = false;
             MPReg ld = is_lo(d) ? d : pick_scratch_lo(ctx, reg_bit(a), &np);
             if (!is_lo(d) && np) emit_push_mask(ctx, reg_bit(ld));
-            emit_t1_cmp_imm(ctx, a, imm, reg_bit(ld));
-            uint64_t bt_pos = cur_pos(ctx);
-            emit16(ctx, t1_bcc(cc, 0));
-            emit16(ctx, t1_movs_imm(rnum(ld), 0u));
-            uint64_t be_pos = cur_pos(ctx);
-            emit16(ctx, t1_b(0));
-            patch_b8(ctx, bt_pos, cur_pos(ctx));
-            emit16(ctx, t1_movs_imm(rnum(ld), 1u));
-            patch_b11(ctx, be_pos, cur_pos(ctx));
+            bool flags_match_ld = true;
+            if (imm == 0u && is_lo(a) && (cc == MCOND_EQ || cc == MCOND_NE)) {
+                if (cc == MCOND_EQ && ld != a) {
+                    emit16(ctx, t1_rsbs_0(rnum(ld), rnum(a)));
+                    emit16(ctx, t1_adcs(rnum(ld), rnum(a)));
+                } else {
+                    emit16(ctx, t1_subs_imm3(rnum(ld), rnum(a), 1u));
+                    emit16(ctx, t1_sbcs(rnum(ld), rnum(ld)));
+                    emit16(ctx, (cc == MCOND_EQ) ? t1_rsbs_0(rnum(ld), rnum(ld))
+                                                 : t1_adds_imm8(rnum(ld), 1u));
+                }
+            } else if (cc == MCOND_CC || cc == MCOND_CS) {
+                emit_t1_cmp_imm(ctx, a, imm, reg_bit(ld));
+                emit16(ctx, t1_sbcs(rnum(ld), rnum(ld)));
+                emit16(ctx, (cc == MCOND_CC) ? t1_rsbs_0(rnum(ld), rnum(ld))
+                                             : t1_adds_imm8(rnum(ld), 1u));
+            } else if (ld != a) {
+                emit16(ctx, t1_movs_imm(rnum(ld), 1u));
+                emit_t1_cmp_imm(ctx, a, imm, reg_bit(ld));
+                uint64_t bt_pos = cur_pos(ctx);
+                emit16(ctx, t1_bcc(cc, 0));
+                emit16(ctx, t1_movs_imm(rnum(ld), 0u));
+                patch_b8(ctx, bt_pos, cur_pos(ctx));
+                flags_match_ld = false;
+            } else {
+                emit_t1_cmp_imm(ctx, a, imm, reg_bit(ld));
+                uint64_t bt_pos = cur_pos(ctx);
+                emit16(ctx, t1_bcc(cc, 0));
+                emit16(ctx, t1_movs_imm(rnum(ld), 0u));
+                uint64_t be_pos = cur_pos(ctx);
+                emit16(ctx, t1_b(0));
+                patch_b8(ctx, bt_pos, cur_pos(ctx));
+                emit16(ctx, t1_movs_imm(rnum(ld), 1u));
+                patch_b11(ctx, be_pos, cur_pos(ctx));
+            }
             if (!is_lo(d)) {
                 emit16(ctx, t1_mov_any(rnum(d), rnum(ld)));
                 if (np) emit_pop_mask(ctx, reg_bit(ld));
                 inv_flags(ctx);
-            } else {
+            } else if (flags_match_ld) {
                 set_z_flag(ctx, ld, true);
+            } else {
+                inv_flags(ctx);
             }
             return true;
         }
@@ -2341,10 +2554,13 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
             }
 
             /* 1. Dead pure instruction elimination */
-            if (t1_is_pure_def_op(ins->op) && ins->op_count >= 1u &&
+            if (t1_is_pure_def_op(ins->op) &&
+                !((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 6u) &&
+                ins->op_count >= 1u &&
                 ins->ops[0].kind == MOP_PREG && ins->ops[0].is_def) {
                 MPReg dr = ins->ops[0].u.preg;
-                if (dr != T2_SP && dr != T2_FP_REG && (live_after[j] & reg_bit(dr)) == 0u) {
+                if (dr != T2_SP && (!ctx->has_fixed_fp || dr != T2_FP_REG) &&
+                    (live_after[j] & reg_bit(dr)) == 0u) {
                     continue;
                 }
             }
@@ -2673,7 +2889,8 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                 }
 
                 /* 6d */
-                if ((ins->op == MI_T2_LD || ins->op == MI_T2_LI) && !is_lo(ins->ops[0].u.preg) &&
+                if ((ins->op == MI_T2_LD || ins->op == MI_T2_LI || ins->op == MI_T2_SYM_ADDR) &&
+                    !is_lo(ins->ops[0].u.preg) &&
                     (live_after[j + 1u] & reg_bit(ins->ops[0].u.preg)) == 0u &&
                     t1_can_subst_hi_use(nxt, ins->ops[0].u.preg)) {
                     MPReg hi = ins->ops[0].u.preg;

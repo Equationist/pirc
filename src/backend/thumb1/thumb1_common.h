@@ -172,7 +172,7 @@ static inline bool t1_check_fixed_fp(const MFunc *mf, uint32_t *out_saved_lo) {
         if (ins->op == MI_T2_PUSH) {
             uint32_t m = (uint32_t)ins->ops[0].u.imm;
             if ((m & 0x000Fu) != 0x000Fu) { /* ignore variadic r0..r3 push */
-                *out_saved_lo |= (m & 0x0070u); /* r4..r6 */
+                *out_saved_lo |= (m & 0x00F0u); /* r4..r7 */
             }
         }
     }
@@ -226,6 +226,9 @@ static inline bool t1_check_fixed_fp(const MFunc *mf, uint32_t *out_saved_lo) {
             return false;
         }
     }
+    if (saw_fp_init) {
+        *out_saved_lo &= ~0x0080u; /* r7 is FP, never a scratch */
+    }
     return saw_fp_init;
 }
 
@@ -239,7 +242,13 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
             uint32_t core = (v <= 255u) ? 2u : (v >= 0xFFFFFF00u) ? 4u : 8u;
             return t1_is_lo(ins->ops[0].u.preg) ? core : (core + 6u);
         }
-        case MI_T2_SYM_ADDR: return 28u;
+        case MI_T2_SYM_ADDR:
+            if (t1_is_lo(ins->ops[0].u.preg) && ins->op_count >= 2u &&
+                ins->ops[1].kind == MOP_SYM && !ins->ops[1].u.sym.is_tls &&
+                !ins->ops[1].u.sym.use_got && ins->ops[1].u.sym.offset == 0) {
+                return 6u; /* 2B ldr [pc,#imm] + 4B literal pool slot */
+            }
+            return 28u;
         case MI_T2_LD: case MI_T2_ST: {
             MPReg r = ins->ops[0].u.preg, b = ins->ops[1].u.preg;
             int64_t d = ins->ops[2].u.imm;
@@ -271,6 +280,7 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
             return 20u;
         }
         case MI_T2_ADD: case MI_T2_SUB:
+            if (ins->aux_id == 6u) return 32u;
             return (t1_is_lo(ins->ops[0].u.preg) && t1_is_lo(ins->ops[1].u.preg) &&
                     t1_is_lo(ins->ops[2].u.preg)) ? 2u : 16u;
         case MI_T2_MUL: case MI_T2_AND: case MI_T2_OR: case MI_T2_XOR:
@@ -291,7 +301,10 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
         case MI_T2_CMP_SET: case MI_T2_CMPI_SET: return 24u;
         case MI_T2_SELECT: case MI_T2_CMP_SELECT: return 24u;
         case MI_T2_B: return 14u;
-        case MI_T2_BC: case MI_T2_BCI: case MI_T2_BR_Z: case MI_T2_BR_NZ:
+        case MI_T2_BC:
+            if (ins->aux_id != 0u) return 36u;
+            return 28u;
+        case MI_T2_BCI: case MI_T2_BR_Z: case MI_T2_BR_NZ:
             return 28u;
         case MI_T2_TST_BR: return 30u;
         case MI_T2_CALL: return 4u;
@@ -311,6 +324,8 @@ static inline uint32_t t1_max_inst_bytes(bool has_fixed_fp, const MFunc *mf, con
 }
 
 static inline bool t1_can_subst_hi_use(const MInst *ins, MPReg hi) {
+    if ((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 6u) return false;
+    if (ins->op == MI_T2_BC && ins->aux_id != 0u) return false;
     switch ((unsigned)ins->op) {
         case MI_T2_MOV:
         case MI_T2_ADD: case MI_T2_SUB: case MI_T2_MUL:
@@ -338,8 +353,10 @@ static inline bool t1_can_subst_hi_use(const MInst *ins, MPReg hi) {
 }
 
 static inline bool t1_can_subst_hi_def(const MInst *ins, MPReg hi) {
+    if ((ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) && ins->aux_id == 6u) return false;
     switch ((unsigned)ins->op) {
         case MI_T2_LI: case MI_T2_MOV: case MI_T2_LD: case MI_T2_LD_IDX:
+        case MI_T2_SYM_ADDR:
         case MI_T2_ADD: case MI_T2_SUB: case MI_T2_MUL:
         case MI_T2_AND: case MI_T2_OR:  case MI_T2_XOR:
         case MI_T2_SHL: case MI_T2_LSR: case MI_T2_ASR:

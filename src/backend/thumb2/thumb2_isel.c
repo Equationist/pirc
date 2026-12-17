@@ -1799,8 +1799,8 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
         }
     }
 
-    /* Pass 2a.5 (Thumb-2 only): 64-bit ADD/SUB carry fusion (adds+adc / subs+sbc) BEFORE MLA/ALU fusion. */
-    if (is_t2) {
+    /* Pass 2a.5 (Thumb-2 & Thumb-1): 64-bit ADD/SUB carry fusion (adds+adc / subs+sbc) BEFORE MLA/ALU fusion. */
+    if (is_t2 || c->target->arch == PIR_ARCH_THUMB1) {
         for (uint32_t b = 0u; b < nb; ++b) {
             const PirBlock *blk = &fn->blocks.data[b];
             for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -1978,7 +1978,8 @@ static void t2_analyze_fusion(T2ISelCtx *c) {
                     c->val_uses[cv] == 1u && !c->inst_fused[ciid] && !c->is_fusion_root[ciid]) {
                     const PirInst *cmp = &fn->insts.data[ciid];
                     bool is_s64 = false;
-                    if (is_t2 && t2_match_cmp64_br(c, b, ciid, true, NULL, NULL, NULL, NULL, NULL, &is_s64)) {
+                    if ((is_t2 || c->target->arch == PIR_ARCH_THUMB1) &&
+                        t2_match_cmp64_br(c, b, ciid, true, NULL, NULL, NULL, NULL, NULL, &is_s64)) {
                         c->is_fusion_root[iid] = 1u;
                         c->i64_kind[iid]       = is_s64 ? 4u : 3u;
                     } else if (cmp->op >= PIR_OP_CMP_EQ && cmp->op <= PIR_OP_CMP_GE_U) {
@@ -3859,12 +3860,27 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
             bool is_add = (inst->op == PIR_OP_ADD);
 
             if (!trap_s && !trap_u) {
-                /* Fused 64-bit ADDC64 / SUBC64 (Thumb-2 only): adds+adc / subs+sbc */
+                /* Fused 64-bit ADDC64 / SUBC64 (Thumb-2 & Thumb-1): adds+adc / subs+sbc */
                 if (c->i64_kind && (c->i64_kind[iid] == 1u || c->i64_kind[iid] == 2u)) {
                     const PirInst *lo_ins = &c->fn->insts.data[c->i64_lo_inst[iid]];
                     MVReg dlo = c->val_vreg[lo_ins->results[0]];
                     MVReg alo = mat_op(c, &lo_ins->operands[0], loc);
-                    MVReg blo = mat_op(c, &lo_ins->operands[1], loc);
+                    MOperand blo_op;
+                    bool blo_is_imm = false;
+                    if (lo_ins->operands[1].kind == PIR_OPER_IMM_INT) {
+                        uint32_t imm = pir_isel_eval_imm_u32(&lo_ins->operands[1]);
+                        if (c->target->arch == PIR_ARCH_THUMB1) {
+                            blo_is_imm = (imm <= 7u);
+                        } else {
+                            blo_is_imm = t2_isel_is_mod_imm(imm);
+                        }
+                        if (blo_is_imm) {
+                            blo_op = mop_imm((int64_t)(int32_t)imm);
+                        }
+                    }
+                    if (!blo_is_imm) {
+                        blo_op = mop_vreg_use(mat_op(c, &lo_ins->operands[1], loc));
+                    }
                     MVReg ahi;
                     MOperand bhi_op;
                     if (c->i64_h0_inst[iid] != PIR_INVALID_ID) {
@@ -3881,7 +3897,7 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     m.ops[0]   = mop_vreg_def_ec(dlo);
                     m.ops[1]   = mop_vreg_def(dst);
                     m.ops[2]   = mop_vreg_use(alo);
-                    m.ops[3]   = mop_vreg_use(blo);
+                    m.ops[3]   = blo_op;
                     m.ops[4]   = mop_vreg_use(ahi);
                     m.ops[5]   = bhi_op;
                     emit(c, m);
@@ -5012,15 +5028,19 @@ static void isel_inst(T2ISelCtx *c, PirInstId iid, const PirInst *inst) {
                     bool is_s64 = false;
                     uint32_t cb = c->val_def_blk[inst->operands[0].u.val];
                     if (t2_match_cmp64_br(c, cb, ciid, false, &o_alo, &o_blo, &o_ahi, &o_bhi, &cc64, &is_s64)) {
-                        bool imm_rhs = (o_blo.kind == PIR_OPER_IMM_INT && o_bhi.kind == PIR_OPER_IMM_INT &&
-                                        t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_blo)) &&
-                                        t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_bhi)));
+                        bool is_t1 = (c->target->arch == PIR_ARCH_THUMB1);
+                        bool blo_imm = (o_blo.kind == PIR_OPER_IMM_INT &&
+                                        (is_t1 ? (pir_isel_eval_imm_u32(&o_blo) <= 255u)
+                                               : t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_blo))));
+                        bool bhi_imm = (o_bhi.kind == PIR_OPER_IMM_INT &&
+                                        (is_t1 ? (pir_isel_eval_imm_u32(&o_bhi) <= 255u)
+                                               : t2_isel_is_mod_imm(pir_isel_eval_imm_u32(&o_bhi))));
                         MVReg alo = mat_op(c, &o_alo, loc);
                         MVReg ahi = mat_op(c, &o_ahi, loc);
-                        MOperand op_blo = imm_rhs
+                        MOperand op_blo = blo_imm
                             ? mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&o_blo))
                             : mop_vreg_use(mat_op(c, &o_blo, loc));
-                        MOperand op_bhi = imm_rhs
+                        MOperand op_bhi = bhi_imm
                             ? mop_imm((int64_t)(int32_t)pir_isel_eval_imm_u32(&o_bhi))
                             : mop_vreg_use(mat_op(c, &o_bhi, loc));
                         MInst bc = minst_make(MI_T2_BC, 4u, loc);

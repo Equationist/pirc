@@ -940,12 +940,26 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_ADD: {
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 uint32_t dlo = gnum(ins->ops[0].u.preg), dhi = gnum(ins->ops[1].u.preg);
-                uint32_t alo = gnum(ins->ops[2].u.preg), blo = gnum(ins->ops[3].u.preg);
+                uint32_t alo = gnum(ins->ops[2].u.preg);
                 uint32_t ahi = gnum(ins->ops[4].u.preg);
-                if (is_lo(dlo) && is_lo(alo) && is_lo(blo)) {
-                    emit16(ctx, (uint16_t)(0x1800u | (blo << 6u) | (alo << 3u) | dlo));
+                if (ins->ops[3].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+                    if (is_lo(dlo) && is_lo(alo) && imm <= 7u) {
+                        emit16(ctx, (uint16_t)(0x1C00u | (imm << 6u) | (alo << 3u) | dlo));
+                    } else if (is_lo(dlo) && dlo == alo && imm <= 255u) {
+                        emit16(ctx, (uint16_t)(0x3000u | (dlo << 8u) | imm));
+                    } else {
+                        uint32_t imm12 = 0u;
+                        if (!t2_encode_mod_imm(imm, &imm12)) return false;
+                        enc_dp_mod_imm(ctx, 0x8u, 1u, alo, dlo, imm12);
+                    }
                 } else {
-                    enc_dp_shifted(ctx, 0x8u, 1u, alo, dlo, blo, 0u, 0u);
+                    uint32_t blo = gnum(ins->ops[3].u.preg);
+                    if (is_lo(dlo) && is_lo(alo) && is_lo(blo)) {
+                        emit16(ctx, (uint16_t)(0x1800u | (blo << 6u) | (alo << 3u) | dlo));
+                    } else {
+                        enc_dp_shifted(ctx, 0x8u, 1u, alo, dlo, blo, 0u, 0u);
+                    }
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     uint32_t imm12 = 0u;
@@ -986,12 +1000,26 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_SUB: {
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 uint32_t dlo = gnum(ins->ops[0].u.preg), dhi = gnum(ins->ops[1].u.preg);
-                uint32_t alo = gnum(ins->ops[2].u.preg), blo = gnum(ins->ops[3].u.preg);
+                uint32_t alo = gnum(ins->ops[2].u.preg);
                 uint32_t ahi = gnum(ins->ops[4].u.preg);
-                if (is_lo(dlo) && is_lo(alo) && is_lo(blo)) {
-                    emit16(ctx, (uint16_t)(0x1A00u | (blo << 6u) | (alo << 3u) | dlo));
+                if (ins->ops[3].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+                    if (is_lo(dlo) && is_lo(alo) && imm <= 7u) {
+                        emit16(ctx, (uint16_t)(0x1E00u | (imm << 6u) | (alo << 3u) | dlo));
+                    } else if (is_lo(dlo) && dlo == alo && imm <= 255u) {
+                        emit16(ctx, (uint16_t)(0x3800u | (dlo << 8u) | imm));
+                    } else {
+                        uint32_t imm12 = 0u;
+                        if (!t2_encode_mod_imm(imm, &imm12)) return false;
+                        enc_dp_mod_imm(ctx, 0xDu, 1u, alo, dlo, imm12);
+                    }
                 } else {
-                    enc_dp_shifted(ctx, 0xDu, 1u, alo, dlo, blo, 0u, 0u);
+                    uint32_t blo = gnum(ins->ops[3].u.preg);
+                    if (is_lo(dlo) && is_lo(alo) && is_lo(blo)) {
+                        emit16(ctx, (uint16_t)(0x1A00u | (blo << 6u) | (alo << 3u) | dlo));
+                    } else {
+                        enc_dp_shifted(ctx, 0xDu, 1u, alo, dlo, blo, 0u, 0u);
+                    }
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     uint32_t imm12 = 0u;

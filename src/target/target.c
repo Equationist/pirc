@@ -339,7 +339,9 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
                out->arch == PIR_ARCH_RV64 ||
                out->arch == PIR_ARCH_LOONGARCH64 ||
                out->arch == PIR_ARCH_RV32 ||
-               out->arch == PIR_ARCH_RV32EC) {
+               out->arch == PIR_ARCH_RV32EC ||
+               out->arch == PIR_ARCH_THUMB1 ||
+               out->arch == PIR_ARCH_THUMB2) {
         out->caps.max_ret_regs = 2u;
     } else {
         out->caps.max_ret_regs = 1u;

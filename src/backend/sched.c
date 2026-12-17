@@ -22,6 +22,7 @@
 typedef struct {
     uint64_t def_mask;
     uint64_t use_mask;
+    uint64_t addr_use_mask;
     int64_t  mem_off;
     MPReg    mem_base;
     uint8_t  mem_w;
@@ -58,16 +59,27 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
                 return false;
             }
             nd->is_load = true;
-            nd->lat = 3u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
             nd->has_mem_addr = true;
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
             nd->mem_w    = ins->width ? ins->width : 4u;
-            if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
+            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
+            if (arch == PIR_ARCH_THUMB2) {
+                if (nd->mem_off < -255 || nd->mem_off > 4095) nd->def_mask |= scratch;
+            } else {
+                if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
+            }
             break;
         case MI_T2_LD_IDX:
             nd->is_load = true;
-            nd->lat = 3u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
+            if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
+                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[1].u.preg, false);
+            }
+            if (ins->op_count >= 3u && ins->ops[2].kind == MOP_PREG) {
+                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[2].u.preg, false);
+            }
             if (arch == PIR_ARCH_ARM32 && ins->op_count >= 4u && ins->ops[3].kind == MOP_IMM &&
                 ins->ops[3].u.imm != 0 && (ins->width == 2u || (ins->width == 1u && ins->is_signed))) {
                 nd->def_mask |= scratch;
@@ -80,11 +92,12 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             if (ins->ops[2].u.imm < -1020 || ins->ops[2].u.imm > 1020 ||
                 ((uint64_t)ins->ops[2].u.imm & 3u) != 0u) return false;
             nd->is_load = true;
-            nd->lat = 3u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 3u;
             nd->has_mem_addr = true;
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
             nd->mem_w    = (ins->width == 8u) ? 8u : 4u;
+            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
             break;
         case MI_T2_ST:
             if (ins->op_count < 3u || ins->ops[1].kind != MOP_PREG || ins->ops[2].kind != MOP_IMM) {
@@ -96,11 +109,22 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
             nd->mem_w    = ins->width ? ins->width : 4u;
-            if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
+            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
+            if (arch == PIR_ARCH_THUMB2) {
+                if (nd->mem_off < -255 || nd->mem_off > 4095) nd->def_mask |= scratch;
+            } else {
+                if (nd->mem_off < -255 || nd->mem_off > 255) nd->def_mask |= scratch;
+            }
             break;
         case MI_T2_ST_IDX:
             nd->is_store = true;
             nd->lat = 1u;
+            if (ins->op_count >= 2u && ins->ops[1].kind == MOP_PREG) {
+                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[1].u.preg, false);
+            }
+            if (ins->op_count >= 3u && ins->ops[2].kind == MOP_PREG) {
+                nd->addr_use_mask |= sched_t2_reg_bit(ins->ops[2].u.preg, false);
+            }
             if (arch == PIR_ARCH_ARM32 && ins->op_count >= 4u && ins->ops[3].kind == MOP_IMM &&
                 ins->ops[3].u.imm != 0 && ins->width == 2u) {
                 nd->def_mask |= scratch;
@@ -118,38 +142,51 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
             nd->mem_w    = (ins->width == 8u) ? 8u : 4u;
+            nd->addr_use_mask = sched_t2_reg_bit(ins->ops[1].u.preg, false);
             break;
-        case MI_T2_MUL: case MI_T2_MLA: case MI_T2_MLS:
-            nd->lat = 3u;
+        case MI_T2_MUL:
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
+            break;
+        case MI_T2_MLA: case MI_T2_MLS:
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 3u;
             break;
         case MI_T2_MUL_WIDE:
-            nd->lat = 3u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 3u;
             if (ins->op_count >= 2u && ins->ops[0].u.preg == ins->ops[1].u.preg) {
                 nd->def_mask |= scratch;
             }
             break;
         case MI_T2_DIV:
-            nd->lat = 12u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 7u : 12u;
             break;
         case MI_T2_FDIV: case MI_T2_FSQRT:
-            nd->lat = 12u;
+            nd->lat = 14u;
             break;
         case MI_T2_FADD: case MI_T2_FSUB: case MI_T2_FMUL:
         case MI_T2_FNEG: case MI_T2_FABS: case MI_T2_VMOV_F:
         case MI_T2_VMOV_G2S: case MI_T2_VMOV_S2G:
-            nd->lat = 4u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 4u;
             break;
         case MI_T2_FCVT_F2F: case MI_T2_VMOV_G2D: case MI_T2_VMOV_D2G:
-            nd->lat = 4u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 4u;
             wide_fp = true;
             break;
         case MI_T2_FCVT_I2F: case MI_T2_FCVT_F2I:
-            nd->lat = 4u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 1u : 4u;
             nd->def_mask |= d15_mask;
             break;
         case MI_T2_LOAD_IMM_FP:
-            nd->lat = 4u;
+            nd->lat = (arch == PIR_ARCH_THUMB2) ? 2u : 4u;
             nd->def_mask |= scratch;
+            break;
+        case MI_T2_SYM_ADDR:
+            if (arch != PIR_ARCH_THUMB2 || ins->op_count < 2u ||
+                ins->ops[1].kind != MOP_SYM ||
+                ins->ops[1].u.sym.is_tls || ins->ops[1].u.sym.use_got) {
+                return false;
+            }
+            nd->lat = 1u;
+            if (ins->ops[1].u.sym.offset != 0) nd->def_mask |= scratch;
             break;
         case MI_T2_LI: case MI_T2_MOV:
         case MI_T2_NEG:
@@ -164,7 +201,14 @@ static bool sched_analyze_t2(const MInst *ins, PirArch arch, SchedNode *nd) {
             nd->lat = 1u;
             if (ins->aux_id != 0u) nd->def_mask |= scratch;
             break;
-        case MI_T2_ADDI: case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
+        case MI_T2_ADDI:
+            nd->lat = 1u;
+            if (arch != PIR_ARCH_THUMB2 || ins->op_count < 3u || ins->ops[2].kind != MOP_IMM ||
+                ins->ops[2].u.imm < -4095 || ins->ops[2].u.imm > 4095) {
+                nd->def_mask |= scratch;
+            }
+            break;
+        case MI_T2_ANDI: case MI_T2_ORI: case MI_T2_XORI:
         case MI_T2_CMPI_SET: case MI_T2_CMP_SELECT:
             nd->lat = 1u;
             nd->def_mask |= scratch;
@@ -202,7 +246,7 @@ static bool sched_analyze_rv(const MInst *ins, PirArch arch, SchedNode *nd) {
                 return false;
             }
             nd->is_load = true;
-            nd->lat = 3u;
+            nd->lat = (arch == PIR_ARCH_RV64) ? 3u : 2u;
             nd->has_mem_addr = true;
             nd->mem_base = ins->ops[1].u.preg;
             nd->mem_off  = ins->ops[2].u.imm;
@@ -240,6 +284,14 @@ static bool sched_analyze_rv(const MInst *ins, PirArch arch, SchedNode *nd) {
         case MI_RV32_FCVT_F_W: case MI_RV32_FCVT_F_WU:
         case MI_RV32_FCVT_W_F: case MI_RV32_FCVT_WU_F:
             nd->lat = 4u;
+            break;
+        case MI_RV32_SYM_ADDR:
+            if (ins->op_count < 2u || ins->ops[1].kind != MOP_SYM ||
+                ins->ops[1].u.sym.is_tls || ins->ops[1].u.sym.use_got) {
+                return false;
+            }
+            nd->lat = 1u;
+            if (ins->ops[1].u.sym.offset != 0) nd->def_mask |= scratch;
             break;
         case MI_RV32_LI: case MI_RV32_MV:
         case MI_RV32_ADD: case MI_RV32_SUB:
@@ -301,7 +353,7 @@ static bool sched_mem_disjoint(const SchedNode *nodes, uint32_t i, uint32_t j) {
     return (a1 <= b0) || (b1 <= a0);
 }
 
-static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n) {
+static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n, bool cluster_mem) {
     if (n < 3u) return;
 
     uint8_t  dep[SCHED_MAX_REGION][SCHED_MAX_REGION];
@@ -323,6 +375,10 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n) {
             uint8_t edge = 0u; /* stored as latency + 1 */
             if ((nodes[i].def_mask & nodes[j].use_mask) != 0u) {
                 uint8_t e = (uint8_t)(nodes[i].lat + 1u);
+                if (cluster_mem && nodes[i].is_load &&
+                    (nodes[i].def_mask & nodes[j].addr_use_mask) != 0u && e < 3u) {
+                    e = 3u; /* Cortex-M4 AGU load-use hazard: separate by >=1 op */
+                }
                 if (e > edge) edge = e;
             }
             if ((nodes[i].def_mask & nodes[j].def_mask) != 0u) {
@@ -357,20 +413,29 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n) {
     }
 
     uint32_t cur_cycle = 0u;
+    bool prev_was_mem = false;
     bool changed = false;
     for (uint32_t step = 0u; step < n; ++step) {
         uint32_t best = UINT32_MAX;
         bool     best_stall_free = false;
+        bool     best_mem_pair = false;
         for (uint32_t i = 0u; i < n; ++i) {
             if (scheduled[i] || rem_preds[i] != 0u) continue;
             bool sf = (ready_cycle[i] <= cur_cycle);
+            bool mp = (cluster_mem && prev_was_mem && sf &&
+                       (nodes[i].is_load || nodes[i].is_store));
             if (best == UINT32_MAX) {
                 best = i;
                 best_stall_free = sf;
+                best_mem_pair = mp;
                 continue;
             }
             if (sf != best_stall_free) {
-                if (sf) { best = i; best_stall_free = true; }
+                if (sf) { best = i; best_stall_free = true; best_mem_pair = mp; }
+                continue;
+            }
+            if (mp != best_mem_pair) {
+                if (mp) { best = i; best_mem_pair = true; }
                 continue;
             }
             if (!sf && ready_cycle[i] != ready_cycle[best]) {
@@ -385,6 +450,7 @@ static void sched_region(MInst *insts, const SchedNode *nodes, uint32_t n) {
         order[step] = best;
         if (best != step) changed = true;
         scheduled[best] = 1u;
+        prev_was_mem = (nodes[best].is_load || nodes[best].is_store);
         for (uint32_t j = best + 1u; j < n; ++j) {
             if (dep[best][j] != 0u) {
                 uint32_t avail = cur_cycle + (uint32_t)(dep[best][j] - 1u);
@@ -425,7 +491,7 @@ void pir_sched_run(MFunc *mf) {
                 rlen++;
             }
             if (rlen >= 3u) {
-                sched_region(&blk->insts.data[i], nodes, rlen);
+                sched_region(&blk->insts.data[i], nodes, rlen, arch == PIR_ARCH_THUMB2);
             }
             i += (rlen > 0u) ? rlen : 1u;
         }

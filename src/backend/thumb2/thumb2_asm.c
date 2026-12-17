@@ -607,12 +607,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_ADD: {
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
-                MPReg alo = ins->ops[2].u.preg, blo = ins->ops[3].u.preg;
+                MPReg alo = ins->ops[2].u.preg;
                 MPReg ahi = ins->ops[4].u.preg;
-                if (t2_is_lo(dlo) && t2_is_lo(alo) && t2_is_lo(blo)) {
-                    fprintf(out, "\tadds %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                if (ins->ops[3].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+                    if (t2_is_lo(dlo) && t2_is_lo(alo) && imm <= 7u) {
+                        fprintf(out, "\tadds %s, %s, #%u\n", gp_name(dlo), gp_name(alo), (unsigned)imm);
+                    } else if (t2_is_lo(dlo) && dlo == alo && imm <= 255u) {
+                        fprintf(out, "\tadds %s, #%u\n", gp_name(dlo), (unsigned)imm);
+                    } else {
+                        fprintf(out, "\tadds.w %s, %s, #%u\n", gp_name(dlo), gp_name(alo), (unsigned)imm);
+                    }
                 } else {
-                    fprintf(out, "\tadds.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    MPReg blo = ins->ops[3].u.preg;
+                    if (t2_is_lo(dlo) && t2_is_lo(alo) && t2_is_lo(blo)) {
+                        fprintf(out, "\tadds %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    } else {
+                        fprintf(out, "\tadds.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    }
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     fprintf(out, "\tadc %s, %s, #%u\n", gp_name(dhi), gp_name(ahi),
@@ -653,12 +665,24 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
         case MI_T2_SUB: {
             if (ins->aux_id == 6u && ins->op_count == 6u) {
                 MPReg dlo = ins->ops[0].u.preg, dhi = ins->ops[1].u.preg;
-                MPReg alo = ins->ops[2].u.preg, blo = ins->ops[3].u.preg;
+                MPReg alo = ins->ops[2].u.preg;
                 MPReg ahi = ins->ops[4].u.preg;
-                if (t2_is_lo(dlo) && t2_is_lo(alo) && t2_is_lo(blo)) {
-                    fprintf(out, "\tsubs %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                if (ins->ops[3].kind == MOP_IMM) {
+                    uint32_t imm = (uint32_t)ins->ops[3].u.imm;
+                    if (t2_is_lo(dlo) && t2_is_lo(alo) && imm <= 7u) {
+                        fprintf(out, "\tsubs %s, %s, #%u\n", gp_name(dlo), gp_name(alo), (unsigned)imm);
+                    } else if (t2_is_lo(dlo) && dlo == alo && imm <= 255u) {
+                        fprintf(out, "\tsubs %s, #%u\n", gp_name(dlo), (unsigned)imm);
+                    } else {
+                        fprintf(out, "\tsubs.w %s, %s, #%u\n", gp_name(dlo), gp_name(alo), (unsigned)imm);
+                    }
                 } else {
-                    fprintf(out, "\tsubs.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    MPReg blo = ins->ops[3].u.preg;
+                    if (t2_is_lo(dlo) && t2_is_lo(alo) && t2_is_lo(blo)) {
+                        fprintf(out, "\tsubs %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    } else {
+                        fprintf(out, "\tsubs.w %s, %s, %s\n", gp_name(dlo), gp_name(alo), gp_name(blo));
+                    }
                 }
                 if (ins->ops[5].kind == MOP_IMM) {
                     fprintf(out, "\tsbc %s, %s, #%u\n", gp_name(dhi), gp_name(ahi),
@@ -1641,6 +1665,34 @@ static bool t2_inst_preserves_flags_and_reg(const MInst *mid, MPReg dst) {
             if (mid->aux_id == 1u) return true; /* smmul never sets flags */
             MPReg d = mid->ops[0].u.preg, a = mid->ops[1].u.preg, b = mid->ops[2].u.preg;
             return !(t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b) && (d == a || d == b));
+        }
+        case MI_T2_MUL_WIDE:
+        case MI_T2_DIV:
+            return true;
+        case MI_T2_AND:
+        case MI_T2_OR:
+        case MI_T2_XOR: {
+            if (mid->aux_id != 0u && mid->aux_width > 0u) return true; /* 32-bit shifted op */
+            MPReg d = mid->ops[0].u.preg, a = mid->ops[1].u.preg, b = mid->ops[2].u.preg;
+            return !(t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b) && (d == a || d == b));
+        }
+        case MI_T2_ADD:
+        case MI_T2_SUB: {
+            if (mid->aux_id == 6u) return false; /* ADDC64/SUBC64 sets flags */
+            if ((mid->aux_id >= 1u && mid->aux_id <= 4u && mid->aux_width > 0u) ||
+                (mid->op == MI_T2_SUB && mid->aux_id == 7u && mid->aux_width > 0u)) {
+                return true; /* 32-bit shifted add.w/sub.w/rsb.w */
+            }
+            MPReg d = mid->ops[0].u.preg, a = mid->ops[1].u.preg, b = mid->ops[2].u.preg;
+            return !(t2_is_lo(d) && t2_is_lo(a) && t2_is_lo(b));
+        }
+        case MI_T2_ANDI:
+        case MI_T2_ORI:
+        case MI_T2_XORI: {
+            uint32_t imm = (uint32_t)mid->ops[2].u.imm;
+            if (t2_is_mod_imm(imm)) return true;
+            if (mid->op == MI_T2_ANDI && (imm == 0xFFu || imm == 0xFFFFu)) return true;
+            return false;
         }
         default:
             return false;

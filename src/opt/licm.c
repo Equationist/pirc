@@ -2266,7 +2266,15 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
             uint32_t leff    = loop_scan_effects(mod, fn, target, lp);
             bool has_barrier = (leff & PIR_EFF_MEM_BARRIER) != 0u;
             bool has_call    = (leff & PIR_EFF_REAL_CALL) != 0u;
-            uint32_t gp_pres = (has_call && target->arch == PIR_ARCH_THUMB2)
+            bool addr_hoist_arch = (target->arch == PIR_ARCH_THUMB2 ||
+                                    target->arch == PIR_ARCH_THUMB1 ||
+                                    target->arch == PIR_ARCH_RV32   ||
+                                    target->arch == PIR_ARCH_RV32EC);
+            uint32_t addr_hoist_lim = (target->arch == PIR_ARCH_RV32)   ? 10u
+                                    : (target->arch == PIR_ARCH_THUMB2) ? 7u
+                                    : (target->arch == PIR_ARCH_THUMB1) ? 4u
+                                    : 0u;
+            uint32_t gp_pres = (has_call && addr_hoist_arch)
                                ? licm_count_loop_gp_pressure(fn, lp) : 99u;
 
             bool loop_changed = true;
@@ -2294,7 +2302,7 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                                                      ins->operand_count == 2u &&
                                                      ins->operands[1].kind == PIR_OPER_IMM_INT);
                             bool skip_addr = (ins->op == PIR_OP_ADDR &&
-                                              !(target->arch == PIR_ARCH_THUMB2 && gp_pres < 7u));
+                                              !(addr_hoist_arch && gp_pres < addr_hoist_lim));
                             if (!(has_call && (ins->ty.kind == PIR_TYPE_VECTOR ||
                                                ins->op == PIR_OP_CONST ||
                                                skip_addr ||

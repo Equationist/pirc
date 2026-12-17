@@ -69,9 +69,14 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
     uint32_t max_gp    = is_rv32e ? 6u : 8u;
     uint64_t stk_align = is_rv32e ? 4u : 16u;
 
-    /* Collect callee-saved GP (s1; plus s2..s11 on RV32) and FP (fs0..fs11 on RV32) registers used. */
+    /* Collect callee-saved GP (s0 if frameless, s1; plus s2..s11 on RV32) and FP (fs0..fs11 on RV32) registers used. */
+    bool use_fp        = mf->has_alloca_dyn || mf->is_variadic;
+    bool s0_is_gp      = !use_fp && ((mf->used_callee_gp_mask & (1u << 8u)) != 0u);
     MPReg cs_gp[16];
     uint32_t n_cs_gp = 0u;
+    if (s0_is_gp) {
+        cs_gp[n_cs_gp++] = RV32_S0;
+    }
     if ((mf->used_callee_gp_mask & (1u << 9u)) != 0u) {
         cs_gp[n_cs_gp++] = RV32_S1;
     }
@@ -108,9 +113,8 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
                       mf->slots.len > 0u || n_cs_gp > 0u || n_cs_fp > 0u ||
                       mf->max_out_args_bytes > 0u;
     bool need_ra    = mf->has_calls;
-    bool use_fp     = mf->has_alloca_dyn || mf->is_variadic;
 
-    /* Assign negative offsets below caller sp; if !use_fp and total_frame > 2047, fall back to FP. */
+    /* Assign negative offsets below caller sp; if !use_fp && !s0_is_gp && total_frame > 2047, fall back to FP. */
     uint64_t cur_neg = 0u;
     uint64_t total_frame = 0u;
     int64_t ra_off = 0, s0_off = 0;
@@ -139,7 +143,7 @@ bool pir_rv32_frame_lower(MFunc *mf, PirDiag *diag) {
             pir_frame_layout_slots_neg(mf, &cur_neg, 0, 1u, (uint32_t)stk_align, 64u);
         }
         total_frame = need_frame ? pir_frame_align_up_u64(cur_neg + static_out, stk_align) : 0u;
-        if (!need_frame || use_fp || total_frame <= 2047u) break;
+        if (!need_frame || use_fp || s0_is_gp || total_frame <= 2047u) break;
         use_fp = true;
     }
     mf->local_frame_size = total_frame;
