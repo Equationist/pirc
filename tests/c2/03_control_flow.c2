@@ -1,0 +1,60 @@
+module ctrl_test;
+
+import stdio { printf }
+
+fn i32 next_val(i32* state) {
+    if (*state <= 0) return 0;
+    i32 v = *state;
+    *state -= 1;
+    return v;
+}
+
+fn i32 side_effect(i32* counter, i32 ret) {
+    *counter += 1;
+    return ret;
+}
+
+public fn i32 main() {
+    // if with declaration
+    i32 sum = 0;
+    if (i32 v = 7) {
+        sum += v;
+    }
+    if (i32 z = 0) {
+        sum += 100;
+    } else {
+        sum += 3;
+    }
+
+    // while with declaration
+    i32 st = 5;
+    while (i32 v = next_val(&st)) {
+        sum += v;
+    }
+
+    // labeled break & continue
+    i32 hits = 0;
+    outer: for (i32 i = 0; i < 6; i++) {
+        for (i32 j = 0; j < 6; j++) {
+            if (j == 2) continue outer;
+            if (i == 4 && j == 1) break outer;
+            hits += i * 10 + j;
+        }
+    }
+
+    // goto & label
+    i32 g = 0;
+    i32 k = 0;
+again:
+    g += k;
+    k++;
+    if (k < 5) goto again;
+
+    // short-circuit evaluation
+    i32 sc_count = 0;
+    bool r1 = (side_effect(&sc_count, 0) != 0) && (side_effect(&sc_count, 1) != 0);
+    bool r2 = (side_effect(&sc_count, 1) != 0) || (side_effect(&sc_count, 0) != 0);
+
+    printf("sum=%d hits=%d g=%d sc=%d,%d,%d\n", sum, hits, g, sc_count, r1 ? 1 : 0, r2 ? 1 : 0);
+    return 0;
+}

@@ -1,0 +1,509 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module c2_pir_main;
+
+import build_file;
+import build_target { BuildTarget, TargetKind }
+import c2recipe { Recipe }
+import compiler;
+import console;
+import constants { recipe_name }
+import diagnostics { Diags }
+import file_utils { path_exists, get_basename, get_extension }
+import pir_gen;
+import plugin_info;
+import source_mgr { SourceMgr }
+import string_buffer { StringBuf }
+import string_list { StringList }
+import string_pool { StringPool }
+import string_splitter { StringSplitter }
+import utils;
+
+import c_errno { errno }
+import stdio { FILE, fopen, fwrite, fclose, fprintf, stderr, stdout, snprintf }
+import stdlib { malloc, free, getenv, mkdtemp, exit, EXIT_FAILURE, EXIT_SUCCESS }
+import string { strcmp, strncmp, strlen, memset, strdup, strerror, strrchr }
+import unistd { fork, execvp, waitpid, unlink, rmdir, _exit, readlink, getcwd }
+
+fn void noop_start_target(void* arg, plugin_info.Info* info) {}
+fn void noop_plugin_fn(void* arg) {}
+
+fn char* find_self_dir(const char* argv0) {
+    char[4096] buf;
+    if (argv0 && argv0[0] == '/') {
+        snprintf(buf, countof(buf), "%s", argv0);
+    } else if (argv0 && strrchr(argv0, '/')) {
+        char[2048] cwd;
+        if (getcwd(cwd, sizeof(cwd))) {
+            snprintf(buf, countof(buf), "%s/%s", cwd, argv0);
+        } else {
+            snprintf(buf, countof(buf), "%s", argv0);
+        }
+    } else {
+        // Fallback: try /proc/self/exe on Linux, else "."
+        isize n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+        } else {
+            return strdup(".");
+        }
+    }
+    char* slash = strrchr(buf, '/');
+    if (slash) {
+        if (slash == buf) slash[1] = '\0';
+        else *slash = '\0';
+        return strdup(buf);
+    }
+    return strdup(".");
+}
+
+fn char* default_libdir(const char* self_dir) {
+    const char* env = getenv("C2_LIBDIR");
+    if (env && env[0] && path_exists(env)) return strdup(env);
+    char[4096] buf;
+    snprintf(buf, countof(buf), "%s/../build/upstream/c2compiler/libs", self_dir);
+    if (path_exists(buf)) return strdup(buf);
+    snprintf(buf, countof(buf), "frontends/c2-pir/build/upstream/c2compiler/libs");
+    if (path_exists(buf)) return strdup(buf);
+    return nil;
+}
+
+fn char* default_pirc_path(const char* self_dir) {
+    const char* env = getenv("PIRC");
+    if (env && env[0]) return strdup(env);
+    char[4096] buf;
+    snprintf(buf, countof(buf), "%s/../../../build/pirc", self_dir);
+    if (path_exists(buf)) return strdup(buf);
+    snprintf(buf, countof(buf), "build/pirc");
+    if (path_exists(buf)) return strdup(buf);
+    return strdup("pirc");
+}
+
+fn i32 run_cmd(char* const* argv) {
+    i32 pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "c2-pir: fork failed: %s\n", strerror(errno));
+        return 1;
+    }
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        fprintf(stderr, "c2-pir: failed to exec '%s': %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    i32 status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        fprintf(stderr, "c2-pir: waitpid failed: %s\n", strerror(errno));
+        return 1;
+    }
+    if ((status & 0x7f) == 0) return (status >> 8) & 0xff;
+    return 128 + (status & 0x7f);
+}
+
+fn bool write_file_all(const char* path, const char* data, usize len) {
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "c2-pir: cannot open '%s' for writing: %s\n", path, strerror(errno));
+        return false;
+    }
+    if (len > 0 && fwrite(data, 1, len, f) != len) {
+        fprintf(stderr, "c2-pir: failed writing '%s'\n", path);
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    return true;
+}
+
+fn void rm_rf_tmp(const char* tmp_dir, const char* target_name) {
+    if (!tmp_dir || !tmp_dir[0]) return;
+    char[4096] sub;
+    if (target_name && target_name[0]) {
+        snprintf(sub, countof(sub), "%s/%s", tmp_dir, target_name);
+        rmdir(sub);
+    }
+    rmdir(tmp_dir);
+}
+
+fn void print_usage() {
+    fprintf(stderr,
+        "Usage: c2-pir [options] <input.c2> [<input2.c2> ...]\n"
+        "  --emit-pir             Emit PIR v1.0.0 HIR text (stdout or -o)\n"
+        "  --verify-hir           Verify emitted PIR via pirc --verify-hir\n"
+        "  --interp               Execute emitted PIR via pirc --interp\n"
+        "  -S | --emit-asm        Emit target assembly via pirc\n"
+        "  -c                     Compile to native object file (.o) via pirc\n"
+        "  -O0 | -O1 | -O2 | -O3  pirc optimization level (default: -O0)\n"
+        "  --target=<triple>      PIR target triple (default: host)\n"
+        "  --libdir=<dir>         Path to C2 libs/ directory (or $C2_LIBDIR)\n"
+        "  --no-libc              Compile without automatic libc dependency\n"
+        "  --no-entry             Compile library/object without requiring main\n"
+        "  --strip-unused         Strip unused functions/globals (default: on)\n"
+        "  --no-strip-unused      Keep all functions/globals\n"
+        "  --asserts              Enable runtime assert() checks (default: on)\n"
+        "  --no-asserts           Disable runtime assert() checks\n"
+        "  --recipe=<target>      Compile a target from recipe.txt instead of files\n"
+        "  -D <feature>           Define C2 compile-time feature flag\n"
+        "  -g | --debug           Emit structured PIR debug info (.dbg_*/.file/.loc)\n"
+        "  --pirc=<path>          Override pirc binary path (or $PIRC)\n"
+        "  -o <path>              Output file path\n"
+        "  -l<lib>                Link C library (and load matching C2 lib if present)\n");
+}
+
+public fn i32 main(i32 argc, char** argv) {
+    const char* target_triple = nil;
+    const char* output_path = nil;
+    const char* libdir_opt = nil;
+    const char* pirc_path = nil;
+    const char* opt_level = "-O0";
+    const char* recipe_target = nil;
+    bool emit_pir = false;
+    bool emit_asm = false;
+    bool compile_only = false;
+    bool verify_hir = false;
+    bool run_interp = false;
+    bool no_libc = false;
+    bool no_entry = false;
+    bool strip_unused_opt = true;
+    bool enable_asserts = true;
+    bool debug_loc = false;
+    bool use_math = false;
+
+    const char*[256] inputs;
+    i32 input_count = 0;
+    const char*[64] features;
+    i32 feature_count = 0;
+    const char*[64] link_libs;
+    i32 link_lib_count = 0;
+
+    for (i32 i = 1; i < argc; i++) {
+        const char* arg = argv[i];
+        if (strcmp(arg, "--emit-pir") == 0) { emit_pir = true; continue; }
+        if (strcmp(arg, "-S") == 0 || strcmp(arg, "--emit-asm") == 0) { emit_asm = true; continue; }
+        if (strcmp(arg, "-c") == 0) { compile_only = true; continue; }
+        if (strcmp(arg, "--verify-hir") == 0) { verify_hir = true; continue; }
+        if (strcmp(arg, "--interp") == 0) { run_interp = true; continue; }
+        if (strcmp(arg, "--no-libc") == 0) { no_libc = true; continue; }
+        if (strcmp(arg, "--no-entry") == 0) { no_entry = true; continue; }
+        if (strcmp(arg, "--strip-unused") == 0) { strip_unused_opt = true; continue; }
+        if (strcmp(arg, "--no-strip-unused") == 0) { strip_unused_opt = false; continue; }
+        if (strcmp(arg, "--asserts") == 0) { enable_asserts = true; continue; }
+        if (strcmp(arg, "--no-asserts") == 0) { enable_asserts = false; continue; }
+        if (strcmp(arg, "-g") == 0 || strcmp(arg, "--debug") == 0) { debug_loc = true; continue; }
+        if (strcmp(arg, "-O0") == 0 || strcmp(arg, "-O1") == 0 ||
+            strcmp(arg, "-O2") == 0 || strcmp(arg, "-O3") == 0) { opt_level = arg; continue; }
+        if ((strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) && i + 1 < argc) { output_path = argv[++i]; continue; }
+        if (strncmp(arg, "--target=", 9) == 0) { target_triple = arg + 9; continue; }
+        if (strcmp(arg, "--target") == 0 && i + 1 < argc) { target_triple = argv[++i]; continue; }
+        if (strncmp(arg, "--libdir=", 9) == 0) { libdir_opt = arg + 9; continue; }
+        if (strcmp(arg, "--libdir") == 0 && i + 1 < argc) { libdir_opt = argv[++i]; continue; }
+        if (strncmp(arg, "--pirc=", 7) == 0) { pirc_path = arg + 7; continue; }
+        if (strcmp(arg, "--pirc") == 0 && i + 1 < argc) { pirc_path = argv[++i]; continue; }
+        if (strncmp(arg, "--recipe=", 9) == 0) { recipe_target = arg + 9; continue; }
+        if (strcmp(arg, "--recipe") == 0 && i + 1 < argc) { recipe_target = argv[++i]; continue; }
+        if (strcmp(arg, "-D") == 0 && i + 1 < argc) {
+            if (feature_count < 64) features[feature_count++] = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "-D", 2) == 0 && arg[2] != '\0') {
+            if (feature_count < 64) features[feature_count++] = arg + 2;
+            continue;
+        }
+        if (strcmp(arg, "-lm") == 0) {
+            use_math = true;
+            if (link_lib_count < 64) link_libs[link_lib_count++] = arg;
+            continue;
+        }
+        if (strncmp(arg, "-l", 2) == 0 && arg[2] != '\0') {
+            if (link_lib_count < 64) link_libs[link_lib_count++] = arg;
+            continue;
+        }
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            print_usage();
+            return 0;
+        }
+        if (arg[0] != '-') {
+            if (input_count < 256) inputs[input_count++] = arg;
+            continue;
+        }
+        fprintf(stderr, "c2-pir: unknown option '%s'\n", arg);
+        return 1;
+    }
+
+    if (input_count == 0 && !recipe_target) {
+        fprintf(stderr, "c2-pir: missing input .c2 file\n");
+        print_usage();
+        return 1;
+    }
+
+    char* self_dir = find_self_dir(argv[0]);
+    char* resolved_libdir = libdir_opt ? strdup(libdir_opt) : default_libdir(self_dir);
+    char* resolved_pirc = pirc_path ? strdup(pirc_path) : default_pirc_path(self_dir);
+
+    pir_gen.PirTargetInfo tinfo;
+    if (!pir_gen.query_target_info(resolved_pirc, target_triple, &tinfo)) {
+        fprintf(stderr, "c2-pir: unsupported or invalid target '%s'\n",
+                target_triple ? target_triple : "<host>");
+        free(self_dir);
+        free(resolved_libdir);
+        free(resolved_pirc);
+        return 1;
+    }
+    target_triple = tinfo.triple;
+
+    // Create a unique temporary directory under TMPDIR for compiler scratch + PIR/asm files
+    char[4096] tmp_dir;
+    tmp_dir[0] = '\0';
+    {
+        const char* td = getenv("TMPDIR");
+        if (!td || td[0] == '\0') td = "/tmp";
+        usize dlen = strlen(td);
+        while (dlen > 1 && td[dlen - 1] == '/') dlen--;
+        if (dlen == 1 && td[0] == '/') {
+            snprintf(tmp_dir, countof(tmp_dir), "/c2_pir_XXXXXX");
+        } else {
+            snprintf(tmp_dir, countof(tmp_dir), "%.*s/c2_pir_XXXXXX", (i32)dlen, td);
+        }
+        if (!mkdtemp(tmp_dir)) {
+            fprintf(stderr, "c2-pir: cannot create temp dir: %s\n", strerror(errno));
+            free(self_dir);
+            free(resolved_libdir);
+            free(resolved_pirc);
+            return 1;
+        }
+    }
+
+    // Configure PIR bridge global state
+    memset(&pir_gen.g_bridge, 0, sizeof(pir_gen.PirBridgeConfig));
+    pir_gen.g_bridge.target_triple = target_triple;
+    snprintf(pir_gen.g_bridge.arch, countof(pir_gen.g_bridge.arch), "%s", tinfo.arch);
+    snprintf(pir_gen.g_bridge.os, countof(pir_gen.g_bridge.os), "%s", tinfo.os);
+    pir_gen.g_bridge.emit_debug_loc = debug_loc;
+    pir_gen.g_bridge.interp_mode = run_interp;
+    pir_gen.g_bridge.strip_unused = strip_unused_opt;
+    pir_gen.g_bridge.enable_asserts = enable_asserts;
+    pir_gen.g_bridge.ptr_bytes = tinfo.ptr_bytes;
+    pir_gen.g_bridge.ptr_align = tinfo.ptr_align > 0 ? tinfo.ptr_align : tinfo.ptr_bytes;
+    pir_gen.g_bridge.c_int_bytes = tinfo.c_int_bytes > 0 ? tinfo.c_int_bytes : (tinfo.ptr_bytes == 2 ? 2 : 4);
+    pir_gen.g_bridge.is_big_endian = tinfo.is_big_endian;
+    pir_gen.g_bridge.output = StringBuf.create(16384, false, 0);
+
+    // Initialize upstream c2compiler frontend
+    console.init();
+    console.setQuiet(true);
+    console.setColor(false);
+
+    utils.PathInfo path_info = {}
+    StringPool* auxPool = StringPool.create(32 * 1024, 256);
+    SourceMgr* sm = SourceMgr.create(auxPool, false);
+    Diags* diags = Diags.create(sm, false, &path_info);
+    Recipe* recipe = Recipe.create(sm, auxPool, false);
+
+    StringList feat_list;
+    feat_list.init(auxPool);
+    for (i32 i = 0; i < feature_count; i++) {
+        feat_list.addStr(features[i]);
+    }
+
+    // Build synthetic build_file.Info so compiler outputs into tmp_dir and uses resolved_libdir
+    build_file.Info binfo = {}
+    binfo.pool = auxPool;
+    binfo.output_dir = auxPool.addStr(tmp_dir, true);
+    binfo.target = auxPool.addStr(pir_gen.target_info_to_c2_triple(&tinfo), true);
+    binfo.lib_dirs.init(auxPool);
+    binfo.lib_dirs_bin.init(auxPool);
+    binfo.plugin_dirs.init(auxPool);
+    if (resolved_libdir) {
+        StringSplitter split.init(resolved_libdir, ':');
+        while (split.next()) {
+            u32 pidx = auxPool.add(split.cur, split.len, true);
+            binfo.lib_dirs.add(pidx);
+        }
+    }
+
+    BuildTarget* target = nil;
+    const char* target_name = "c2_pir_mod";
+    i32 recipe_id = -1;
+
+    if (recipe_target) {
+        recipe_id = sm.loadFile(recipe_name, 0);
+        if (recipe_id == -1 || !recipe.parse(recipe_id)) {
+            fprintf(stderr, "c2-pir: failed to load/parse %s\n", recipe_name);
+            goto fail_cleanup;
+        }
+        for (u32 i = 0; i < recipe.numTargets(); i++) {
+            BuildTarget* t = recipe.getTarget(i);
+            const char* tn = auxPool.idx2str(t.getNameIdx());
+            if (strcmp(tn, recipe_target) == 0) {
+                target = t;
+                target_name = tn;
+                break;
+            }
+        }
+        if (!target) {
+            fprintf(stderr, "c2-pir: target '%s' not found in %s\n", recipe_target, recipe_name);
+            goto fail_cleanup;
+        }
+    } else {
+        const char* base = get_basename(inputs[0]);
+        const char* ext = get_extension(base);
+        u32 tlen = (u32)(ext - base);
+        u32 target_idx = tlen > 0 ? auxPool.add(base, tlen, true) : auxPool.addStr("c2_pir_mod", true);
+        target_name = auxPool.idx2str(target_idx);
+        TargetKind kind = (compile_only || no_entry) ? StaticLibrary : Executable;
+        target = recipe.addTarget(target_idx, 0, kind);
+        target.setBackEnd(C);
+        if (no_libc) target.setNoLibC();
+        if (!enable_asserts) target.disableAsserts();
+        if (use_math) target.addLib(auxPool.addStr("math", true), DynamicLibrary);
+        for (i32 i = 0; i < link_lib_count; i++) {
+            const char* lname = link_libs[i] + 2;
+            if (strcmp(lname, "m") == 0) continue;
+            if (strcmp(lname, "pthread") == 0 || strcmp(lname, "dl") == 0) {
+                target.addLib(auxPool.addStr(lname, true), DynamicLibrary);
+            }
+        }
+        for (i32 i = 0; i < input_count; i++) {
+            target.addFile(auxPool.addStr(inputs[i], true), 0);
+        }
+        target.disableWarnings();
+    }
+
+    compiler.Options comp_opts = {}
+    comp_opts.use_color = false;
+    comp_opts.libdir = resolved_libdir;
+    comp_opts.target_triple = pir_gen.target_info_to_c2_triple(&tinfo);
+
+    compiler.PluginHandler plugin_handler = {
+        .start_target = noop_start_target,
+        .after_parsing = noop_plugin_fn,
+        .after_analysis = noop_plugin_fn,
+        .end_target = noop_plugin_fn,
+        .arg = nil,
+    }
+
+    compiler.build(auxPool, sm, diags, &binfo, target, &comp_opts, &feat_list, &plugin_handler);
+
+    if (diags.getNumErrors() > 0 || !pir_gen.g_bridge.generated || pir_gen.g_bridge.had_error) {
+        if (diags.getNumErrors() == 0) {
+            fprintf(stderr, "c2-pir: PIR generation failed\n");
+        }
+        goto fail_cleanup;
+    }
+
+    // Handle output modes
+    i32 rc = 0;
+    const char* pir_data = pir_gen.g_bridge.output.str();
+    usize pir_len = (usize)pir_gen.g_bridge.output.size();
+
+    if (emit_pir) {
+        if (output_path) {
+            if (!write_file_all(output_path, pir_data, pir_len)) rc = 1;
+        } else if (pir_len > 0) {
+            fwrite(pir_data, 1, pir_len, stdout);
+        }
+        goto cleanup;
+    }
+
+    char[4096] tmp_pir;
+    snprintf(tmp_pir, countof(tmp_pir), "%s/mod.pir", tmp_dir);
+    if (!write_file_all(tmp_pir, pir_data, pir_len)) {
+        rc = 1;
+        goto cleanup;
+    }
+
+    if (verify_hir) {
+        char*[4] cmd = { resolved_pirc, (char*)"--verify-hir", tmp_pir, nil }
+        rc = run_cmd(cmd);
+        unlink(tmp_pir);
+        goto cleanup;
+    }
+
+    if (run_interp) {
+        char*[5] cmd = { resolved_pirc, (char*)"--interp", (char*)opt_level, tmp_pir, nil }
+        rc = run_cmd(cmd);
+        unlink(tmp_pir);
+        goto cleanup;
+    }
+
+    char[160] tgt_flag;
+    snprintf(tgt_flag, countof(tgt_flag), "--target=%s", target_triple);
+
+    if (emit_asm) {
+        const char* out_s = output_path ? output_path : "out.s";
+        char*[8] cmd = { resolved_pirc, tgt_flag, (char*)opt_level, (char*)"-S", (char*)"-o", (char*)out_s, tmp_pir, nil }
+        rc = run_cmd(cmd);
+        unlink(tmp_pir);
+        goto cleanup;
+    }
+
+    if (compile_only) {
+        const char* out_o = output_path ? output_path : "out.o";
+        char*[8] cmd = { resolved_pirc, tgt_flag, (char*)opt_level, (char*)"-c", (char*)"-o", (char*)out_o, tmp_pir, nil }
+        rc = run_cmd(cmd);
+        unlink(tmp_pir);
+        goto cleanup;
+    }
+
+    // Native executable: pirc -S -> cc
+    {
+        const char* out_bin = output_path ? output_path : "a.out";
+        char[4096] tmp_s;
+        snprintf(tmp_s, countof(tmp_s), "%s/mod.s", tmp_dir);
+        char*[8] pirc_cmd = { resolved_pirc, tgt_flag, (char*)opt_level, (char*)"-S", (char*)"-o", tmp_s, tmp_pir, nil }
+        rc = run_cmd(pirc_cmd);
+        if (rc != 0) {
+            unlink(tmp_s);
+            unlink(tmp_pir);
+            goto cleanup;
+        }
+
+        char*[128] cc_argv;
+        i32 cc_argc = 0;
+        cc_argv[cc_argc++] = (char*)"cc";
+        if (strcmp(tinfo.os, "macos") == 0) {
+            if (strcmp(tinfo.arch, "x86_64") == 0) {
+                cc_argv[cc_argc++] = (char*)"-arch";
+                cc_argv[cc_argc++] = (char*)"x86_64";
+            } else if (strcmp(tinfo.arch, "aarch64") == 0) {
+                cc_argv[cc_argc++] = (char*)"-arch";
+                cc_argv[cc_argc++] = (char*)"arm64";
+            }
+        }
+        cc_argv[cc_argc++] = tmp_s;
+        cc_argv[cc_argc++] = (char*)"-o";
+        cc_argv[cc_argc++] = (char*)out_bin;
+        cc_argv[cc_argc++] = (char*)"-lm";
+        for (i32 i = 0; i < link_lib_count; i++) {
+            if (strcmp(link_libs[i], "-lm") == 0) continue;
+            cc_argv[cc_argc++] = (char*)link_libs[i];
+        }
+        cc_argv[cc_argc] = nil;
+        rc = run_cmd(cc_argv);
+        unlink(tmp_s);
+        unlink(tmp_pir);
+    }
+
+cleanup:
+    if (recipe_id != -1) sm.clear(recipe_id);
+    binfo.lib_dirs.free();
+    binfo.lib_dirs_bin.free();
+    binfo.plugin_dirs.free();
+    feat_list.free();
+    recipe.free();
+    diags.free();
+    sm.free();
+    auxPool.free();
+    pir_gen.g_bridge.output.free();
+    rm_rf_tmp(tmp_dir, target_name);
+    free(self_dir);
+    free(resolved_libdir);
+    free(resolved_pirc);
+    return rc;
+
+fail_cleanup:
+    rc = 1;
+    goto cleanup;
+}

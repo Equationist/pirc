@@ -1,0 +1,23 @@
+module embed_libc_test;
+
+import stdio { printf }
+import stdlib { malloc, free }
+import string { pstrcpy, pstrcat, strcmp, strlen }
+
+const char[] Embedded @(embed="tests/c2/helper_mod.c2");
+
+public fn i32 main() {
+    char* buf = malloc(128);
+    assert(buf != nil);
+    pstrcpy(buf, 128, "hello");
+    pstrcat(buf, 128, " c2-pir");
+    i32 eq = strcmp(buf, "hello c2-pir");
+    usize slen = strlen(buf);
+    printf("libc: [%s] len=%d eq=%d\n", buf, slen, eq);
+    free(buf);
+
+    // Check embedded resource starts with "module helper_mod;"
+    bool ok = (Embedded[0] == 'm' && Embedded[1] == 'o' && Embedded[2] == 'd' && Embedded[6] == ' ');
+    printf("embed: len=%d ok=%d\n", countof(Embedded), ok ? 1 : 0);
+    return 0;
+}

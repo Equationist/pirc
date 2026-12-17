@@ -1,0 +1,682 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module pir_gen;
+
+import ast { * }
+import size_analyser;
+import string_buffer { StringBuf }
+
+import stdio { snprintf }
+import stdlib { calloc, free }
+import string { strcmp, strncmp }
+
+/* =========================================================================
+ * C2 Type Classification & Layout Queries
+ * ========================================================================= */
+
+fn QualType canon_qt(QualType qt) {
+    if (qt.isInvalid()) return qt;
+    return qt.getCanonicalType();
+}
+
+fn const Type* canon_type(QualType qt) {
+    if (qt.isInvalid()) return nil;
+    return qt.getCanonicalType().getTypeOrNil();
+}
+
+fn bool is_va_list_type(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t || t.getKind() != Struct) return false;
+    const StructType* st = (const StructType*)t;
+    const StructTypeDecl* std = st.getDecl();
+    const Decl* d = (const Decl*)std;
+    u32 cname = d.getCName();
+    if (cname && strcmp(ctx.astPool.idx2str(cname), "va_list") == 0) return true;
+    const Module* mod = d.getModule();
+    if (mod && strcmp(mod.getName(), "varargs") == 0 && d.getNameIdx()) {
+        if (strcmp(ctx.astPool.idx2str(d.getNameIdx()), "va_list") == 0) return true;
+    }
+    return false;
+}
+
+fn bool type_is_void(QualType qt) {
+    const Type* t = canon_type(qt);
+    return !t || t.getKind() == Void;
+}
+
+fn bool type_is_aggregate(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return false;
+    TypeKind k = t.getKind();
+    return k == Struct || k == Array;
+}
+
+fn bool type_is_ptr_like(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return false;
+    TypeKind k = t.getKind();
+    return k == Pointer || k == Function;
+}
+
+fn bool type_is_float(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t || t.getKind() != Builtin) return false;
+    const BuiltinType* bi = (const BuiltinType*)t;
+    return bi.isFloatingPoint();
+}
+
+fn bool type_is_f32(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t || t.getKind() != Builtin) return false;
+    const BuiltinType* bi = (const BuiltinType*)t;
+    return bi.getBaseKind() == Float32;
+}
+
+fn bool type_is_bool(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t || t.getKind() != Builtin) return false;
+    const BuiltinType* bi = (const BuiltinType*)t;
+    return bi.getBaseKind() == Bool;
+}
+
+fn bool type_is_scalar_int(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return false;
+    if (t.getKind() == Enum) return true;
+    if (t.getKind() == Builtin) {
+        const BuiltinType* bi = (const BuiltinType*)t;
+        return bi.isIntegerOrBool();
+    }
+    return false;
+}
+
+fn bool type_is_signed(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return false;
+    if (t.getKind() == Enum) {
+        const EnumType* et = (const EnumType*)t;
+        return type_is_signed(et.getDecl().getImplType());
+    }
+    if (t.getKind() == Builtin) {
+        const BuiltinType* bi = (const BuiltinType*)t;
+        return bi.isSigned();
+    }
+    return false;
+}
+
+fn BuiltinKind int_base_kind(QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return Int32;
+    if (t.getKind() == Enum) {
+        const EnumType* et = (const EnumType*)t;
+        return int_base_kind(et.getDecl().getImplType());
+    }
+    if (t.getKind() == Builtin) {
+        const BuiltinType* bi = (const BuiltinType*)t;
+        return bi.getBaseKind();
+    }
+    return Int32;
+}
+
+fn u32 round_pow2_align(u32 a) {
+    if (a <= 1) return 1;
+    u32 p = 1;
+    while (p < a && p < 4096) p <<= 1;
+    return p;
+}
+
+fn u32 PirContext.type_size(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return 0;
+    switch (t.getKind()) {
+    case Void:
+        return 0;
+    case Pointer:
+    case Function:
+        return (u32)ctx.ptr_bytes;
+    case Builtin:
+        const BuiltinType* bi = (const BuiltinType*)t;
+        switch (bi.getKind()) {
+        case ISize:
+        case USize:
+            return (u32)ctx.ptr_bytes;
+        default:
+            return bi.getAlignment();
+        }
+    case Enum:
+        const EnumType* et = (const EnumType*)t;
+        return ctx.type_size(et.getDecl().getImplType());
+    case Array:
+        const ArrayType* at = (const ArrayType*)t;
+        return at.getSize() * ctx.type_size(at.getElemType());
+    case Struct:
+        const StructType* st = (const StructType*)t;
+        return st.getDecl().getSize();
+    default:
+        return 0;
+    }
+}
+
+fn u32 PirContext.type_align(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return 1;
+    switch (t.getKind()) {
+    case Void:
+        return 1;
+    case Pointer:
+    case Function:
+        return round_pow2_align((u32)ctx.ptr_align);
+    case Builtin:
+        const BuiltinType* bi = (const BuiltinType*)t;
+        switch (bi.getKind()) {
+        case ISize:
+        case USize:
+            return round_pow2_align((u32)ctx.ptr_align);
+        default:
+            return round_pow2_align(bi.getAlignment());
+        }
+    case Enum:
+        const EnumType* et = (const EnumType*)t;
+        return ctx.type_align(et.getDecl().getImplType());
+    case Array:
+        const ArrayType* at = (const ArrayType*)t;
+        return ctx.type_align(at.getElemType());
+    case Struct:
+        const StructType* st = (const StructType*)t;
+        return round_pow2_align(st.getDecl().getAlignment());
+    default:
+        return 1;
+    }
+}
+
+fn bool PirContext.type_is_zst(PirContext* ctx, QualType qt) {
+    if (is_va_list_type(ctx, qt)) return false;
+    return type_is_void(qt) || ctx.type_size(qt) == 0;
+}
+
+fn const char* PirContext.scalar_type_str(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return "void";
+    switch (t.getKind()) {
+    case Void:
+        return "void";
+    case Pointer:
+    case Function:
+        return "ptr";
+    case Enum:
+        const EnumType* et = (const EnumType*)t;
+        return ctx.scalar_type_str(et.getDecl().getImplType());
+    case Builtin:
+        const BuiltinType* bi = (const BuiltinType*)t;
+        switch (bi.getKind()) {
+        case Bool:
+        case Char:
+        case Int8:
+        case UInt8:
+            return "i8";
+        case Int16:
+        case UInt16:
+            return "i16";
+        case Int32:
+        case UInt32:
+            return "i32";
+        case Int64:
+        case UInt64:
+            return "i64";
+        case Float32:
+            return "f32";
+        case Float64:
+            return "f64";
+        case ISize:
+        case USize:
+            return ctx.iptr_ty;
+        }
+        return "i32";
+    default:
+        return "ptr";
+    }
+}
+
+fn const char* PirContext.zero_scalar_lit(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return "0";
+    if (t.getKind() == Pointer || t.getKind() == Function) return "null";
+    if (t.getKind() == Builtin) {
+        const BuiltinType* bi = (const BuiltinType*)t;
+        if (bi.getBaseKind() == Float32) return "f32:0x00000000";
+        if (bi.getBaseKind() == Float64) return "f64:0x0000000000000000";
+    }
+    return "0";
+}
+
+fn const char* int_type_for_size(u32 sz) {
+    switch (sz) {
+    case 1: return "i8";
+    case 2: return "i16";
+    case 4: return "i32";
+    case 8: return "i64";
+    default: return "i8";
+    }
+}
+
+/* =========================================================================
+ * Symbol Naming
+ * ========================================================================= */
+
+fn bool is_c_errno_deref_cname(const char* cname, char* fn_out, usize fn_out_sz) {
+    // Matches "(*__error())" or "(*__errno_location())" or "(*__errno())"
+    if (!cname || cname[0] != '(' || cname[1] != '*') return false;
+    const char* start = cname + 2;
+    const char* end = start;
+    while (*end && is_ident_char(*end)) end++;
+    if (end == start) return false;
+    if (strcmp(end, "())") != 0) return false;
+    usize len = (usize)(end - start);
+    if (len + 1 > fn_out_sz) return false;
+    for (usize i = 0; i < len; i++) fn_out[i] = start[i];
+    fn_out[len] = '\0';
+    return true;
+}
+
+fn const char* PirContext.decl_sym(PirContext* ctx, const Decl* d) {
+    if (!d) return "_unknown";
+    void* cached = ctx.decl_names.get(d);
+    if (cached) return (const char*)cached;
+
+    if (d == ctx.mainFunc) {
+        const char* sym = ctx.intern("main");
+        ctx.decl_names.set(d, (void*)sym);
+        return sym;
+    }
+
+    StringBuf* b = StringBuf.create(64, false, 0);
+    const Module* mod = d.getModule();
+    u32 cname = d.getCName();
+
+    if (d.isExternal() && mod && mod.isForeign()) {
+        if (cname) {
+            b.add(ctx.astPool.idx2str(cname));
+            goto finish;
+        }
+        bool is_tf = false;
+        if (d.isFunction()) {
+            const FunctionDecl* fd = (const FunctionDecl*)d;
+            if (fd.isTypeFunc()) is_tf = true;
+        }
+        if (!is_tf && d.getNameIdx()) {
+            b.add(ctx.astPool.idx2str(d.getNameIdx()));
+            goto finish;
+        }
+    } else if (cname) {
+        b.add(ctx.astPool.idx2str(cname));
+        goto finish;
+    }
+
+    if (mod) {
+        b.add(mod.getName());
+        b.add1('_');
+    }
+    if (d.isFunction()) {
+        const FunctionDecl* fd = (const FunctionDecl*)d;
+        if (fd.hasPrefix()) {
+            b.add(ctx.astPool.idx2str(fd.getPrefixNameIdx()));
+            b.add1('_');
+        }
+    }
+    if (d.getNameIdx()) {
+        b.add(ctx.astPool.idx2str(d.getNameIdx()));
+    } else {
+        b.print("anon_%d", ctx.next_anon_id++);
+    }
+
+finish:
+    const char* sym = ctx.intern(b.str());
+    b.free();
+    ctx.decl_names.set(d, (void*)sym);
+    return sym;
+}
+
+/* =========================================================================
+ * Aggregate Type Emission (.type @Name, layout|union|array ...)
+ * ========================================================================= */
+
+fn const char* PirContext.emit_array_type(PirContext* ctx, QualType elem_qt, u32 len) {
+    u32 elem_sz = ctx.type_size(elem_qt);
+    u32 elem_al = ctx.type_align(elem_qt);
+    if (elem_al > 4096) elem_al = 4096;
+    if (elem_sz == 0 || len == 0) {
+        char[64] zbuf;
+        snprintf(zbuf, countof(zbuf), "__pir_ty_zst_a%d", elem_al ? elem_al : 1);
+        const char* zname = ctx.intern(zbuf);
+        if (!ctx.emitted_types.has(zname)) {
+            ctx.emitted_types.set(zname, (void*)(usize)1);
+            ctx.types_buf.print(".type @%s, layout, size 0, align %d\n.endtype\n",
+                                zname, elem_al ? elem_al : 1);
+        }
+        return zname;
+    }
+    const char* elem_ref = ctx.type_ref(elem_qt);
+    const char* elem_san = ctx.sanitize_ident(elem_ref);
+    StringBuf* kb = StringBuf.create(64, false, 0);
+    kb.print("__pir_ty_arr_%d_%s", len, elem_san);
+    const char* key = ctx.intern(kb.str());
+    kb.free();
+    if (!ctx.emitted_types.has(key)) {
+        ctx.emitted_types.set(key, (void*)(usize)1);
+        ctx.types_buf.print(".type @%s, array, %d, %s\n", key, len, elem_ref);
+    }
+    return key;
+}
+
+fn const char* PirContext.agg_type_name(PirContext* ctx, QualType qt) {
+    const Type* t = canon_type(qt);
+    if (!t) return "__pir_ty_empty";
+    void* cached = ctx.type_names.get(t);
+    if (cached) return (const char*)cached;
+
+    if (t.getKind() == Array) {
+        const ArrayType* at = (const ArrayType*)t;
+        const char* name = ctx.emit_array_type(at.getElemType(), at.getSize());
+        ctx.type_names.set(t, (void*)name);
+        return name;
+    }
+
+    if (t.getKind() == Struct) {
+        const StructType* st = (const StructType*)t;
+        StructTypeDecl* std = st.getDecl();
+        Decl* d = std.asDecl();
+
+        StringBuf* nb = StringBuf.create(64, false, 0);
+        if (d.getNameIdx()) {
+            const char* base_nm = ctx.sanitize_ident(ctx.decl_sym(d));
+            nb.print("__pir_ty_%s_%d", base_nm, ctx.next_anon_id++);
+        } else {
+            nb.print("__pir_ty_anon_%d", ctx.next_anon_id++);
+        }
+        const char* tname = ctx.intern(nb.str());
+        nb.free();
+
+        ctx.type_names.set(t, (void*)tname);
+        if (ctx.emitted_types.has(tname)) return tname;
+        ctx.emitted_types.set(tname, (void*)(usize)1);
+
+        u32 sz = std.getSize();
+        u32 align = round_pow2_align(std.getAlignment());
+        if (align > 4096) align = 4096;
+
+        u32 mcount = std.getNumMembers();
+        if (sz == 0 || mcount == 0) {
+            ctx.types_buf.print(".type @%s, layout, size %d, align %d\n.endtype\n", tname, sz, align);
+            return tname;
+        }
+
+        Decl** members = std.getMembers();
+        const StructLayout* layout = std.getLayout();
+
+        // Collect field refs & offsets (recursively emit nested aggregates BEFORE printing this .type)
+        const char** mrefs = calloc(mcount, sizeof(const char*));
+        u32* moffs = calloc(mcount, sizeof(u32));
+        bool* mvalid = calloc(mcount, sizeof(bool));
+        u32 max_msz = 0;
+        u32 max_mal = 1;
+        u32 valid_count = 0;
+
+        // Track last emitted bitfield storage unit to avoid duplicate overlapping .at entries
+        u32 last_bf_end = 0;
+        bool has_last_bf = false;
+
+        for (u32 i = 0; i < mcount; i++) {
+            Decl* m = members[i];
+            if (!m) continue;
+            const StructMemberLayout* ml = &layout.members[i];
+            if (ml.is_bitfield) {
+                if (ml.bitfield_width == 0) continue;
+                u32 off = std.isUnion() ? 0 : ml.offset;
+                u32 bit_end = (u32)ml.bitfield_offset + (u32)ml.bitfield_width;
+                u32 need_bytes = (bit_end + 7) / 8;
+                u32 unit_sz = ml.size;
+                if (unit_sz == 0 || off + unit_sz > sz) unit_sz = need_bytes;
+                if (unit_sz > 8) unit_sz = 8;
+                if (!std.isUnion() && has_last_bf && off < last_bf_end) {
+                    // Already covered by previous bitfield storage unit; cover any trailing bytes if packed
+                    if (off + need_bytes > last_bf_end && last_bf_end < sz) {
+                        mrefs[i] = "i8";
+                        moffs[i] = last_bf_end;
+                        mvalid[i] = true;
+                        valid_count++;
+                        last_bf_end++;
+                    }
+                    continue;
+                }
+                const char* bf_ty = (unit_sz == 8 && (off % 8 == 0) && off + 8 <= sz) ? "i64"
+                                  : (unit_sz == 4 && (off % 4 == 0) && off + 4 <= sz) ? "i32"
+                                  : (unit_sz == 2 && (off % 2 == 0) && off + 2 <= sz) ? "i16"
+                                  : "i8";
+                u32 covered = (bf_ty[1] == '6') ? 8 : (bf_ty[1] == '3') ? 4 : (bf_ty[1] == '1') ? 2 : 1;
+                if (off + covered <= sz) {
+                    mrefs[i] = bf_ty;
+                    moffs[i] = off;
+                    mvalid[i] = true;
+                    valid_count++;
+                    if (covered > max_msz) max_msz = covered;
+                    if (covered > max_mal) max_mal = covered;
+                    has_last_bf = true;
+                    last_bf_end = off + covered;
+                }
+                continue;
+            }
+            has_last_bf = false;
+            QualType mt = m.getType();
+            u32 msz = ctx.type_size(mt);
+            u32 mal = ctx.type_align(mt);
+            u32 off = std.isUnion() ? 0 : ml.offset;
+            if (msz == 0 || off > sz || msz > sz - off) continue;
+            mrefs[i] = ctx.type_ref(mt);
+            moffs[i] = off;
+            mvalid[i] = true;
+            valid_count++;
+            if (msz > max_msz) max_msz = msz;
+            if (mal > max_mal) max_mal = mal;
+        }
+
+        if (valid_count == 0) {
+            ctx.types_buf.print(".type @%s, layout, size %d, align %d\n.endtype\n", tname, sz, align);
+        } else if (std.isUnion()) {
+            u32 eff_al = align > max_mal ? align : max_mal;
+            u32 union_sz = (max_msz + eff_al - 1) & ~(eff_al - 1);
+            if (union_sz == sz) {
+                ctx.types_buf.print(".type @%s, union, align %d\n", tname, align);
+                for (u32 i = 0; i < mcount; i++) {
+                    if (!mvalid[i]) continue;
+                    ctx.types_buf.print("    .field %s\n", mrefs[i]);
+                }
+                ctx.types_buf.add(".endtype\n");
+            } else {
+                ctx.types_buf.print(".type @%s, layout, size %d, align %d\n", tname, sz, align);
+                for (u32 i = 0; i < mcount; i++) {
+                    if (!mvalid[i]) continue;
+                    ctx.types_buf.print("    .at 0, %s\n", mrefs[i]);
+                }
+                ctx.types_buf.add(".endtype\n");
+            }
+        } else {
+            ctx.types_buf.print(".type @%s, layout, size %d, align %d\n", tname, sz, align);
+            for (u32 i = 0; i < mcount; i++) {
+                if (!mvalid[i]) continue;
+                ctx.types_buf.print("    .at %d, %s\n", moffs[i], mrefs[i]);
+            }
+            ctx.types_buf.add(".endtype\n");
+        }
+
+        free(mrefs);
+        free(moffs);
+        free(mvalid);
+        return tname;
+    }
+
+    return "__pir_ty_empty";
+}
+
+fn const char* PirContext.type_ref(PirContext* ctx, QualType qt) {
+    if (is_va_list_type(ctx, qt)) return "va_list";
+    if (type_is_aggregate(qt)) {
+        StringBuf* b = StringBuf.create(64, false, 0);
+        b.print("@%s", ctx.agg_type_name(qt));
+        const char* res = ctx.intern(b.str());
+        b.free();
+        return res;
+    }
+    return ctx.scalar_type_str(qt);
+}
+
+/* =========================================================================
+ * C-ABI Signatures & Extern Declarations
+ * ========================================================================= */
+
+fn const char* small_int_ext_name(QualType qt) {
+    if (!type_is_scalar_int(qt)) return nil;
+    BuiltinKind bk = int_base_kind(qt);
+    switch (bk) {
+    case Int8:
+    case Int16:
+    case Int32:
+        return "signext";
+    case Bool:
+    case Char:
+    case UInt8:
+    case UInt16:
+    case UInt32:
+        return "zeroext";
+    default:
+        return nil;
+    }
+}
+
+fn void PirContext.emit_retbuf_param(PirContext* ctx, StringBuf* b, QualType ret_qt, const char* name) {
+    if (name) b.print("%s: ", name);
+    b.print("retbuf(@%s) noalias", ctx.agg_type_name(ret_qt));
+}
+
+fn void PirContext.emit_param_decl(PirContext* ctx, StringBuf* b, QualType pt, const char* name) {
+    if (name) b.print("%s: ", name);
+    if (is_va_list_type(ctx, pt)) {
+        b.add("byval(va_list)");
+        return;
+    }
+    if (type_is_aggregate(pt)) {
+        b.print("byval(@%s) noalias", ctx.agg_type_name(pt));
+        return;
+    }
+    const char* sc = ctx.scalar_type_str(pt);
+    const char* ext = small_int_ext_name(pt);
+    if (ext) {
+        b.print("%s %s", sc, ext);
+    } else {
+        b.add(sc);
+    }
+}
+
+fn void PirContext.format_func_sig(PirContext* ctx, StringBuf* b, const FunctionDecl* fd, bool is_decl_params) {
+    QualType rtype = fd.getRType();
+    bool ret_agg = type_is_aggregate(rtype) && !ctx.type_is_zst(rtype);
+
+    b.add1('(');
+    u32 emitted = 0;
+    if (ret_agg) {
+        ctx.emit_retbuf_param(b, rtype, is_decl_params ? "%p_ret" : nil);
+        emitted++;
+    }
+    u32 num_params = fd.getNumParams();
+    VarDecl** params = fd.getParams();
+    for (u32 i = 0; i < num_params; i++) {
+        QualType pt = params[i].asDecl().getType();
+        if (ctx.type_is_zst(pt)) continue;
+        if (emitted > 0) b.add(", ");
+        char[32] pname;
+        if (is_decl_params) snprintf(pname, countof(pname), "%%p%d", i);
+        ctx.emit_param_decl(b, pt, is_decl_params ? pname : nil);
+        emitted++;
+    }
+    if (fd.isVariadic()) {
+        if (emitted > 0) b.add(", ");
+        b.add("...");
+    }
+    b.add(") : ");
+    if (ret_agg || ctx.type_is_zst(rtype)) {
+        b.add("void, cc \"c\"");
+    } else {
+        const char* rext = small_int_ext_name(rtype);
+        b.print("%s, cc \"c\"", ctx.scalar_type_str(rtype));
+        if (rext) b.print(", %s", rext);
+    }
+}
+
+fn const char* PirContext.ensure_sig(PirContext* ctx, const FunctionDecl* fd) {
+    StringBuf* body = StringBuf.create(128, false, 0);
+    ctx.format_func_sig(body, fd, false);
+    const char* key = ctx.intern(body.str());
+    void* existing = ctx.emitted_sigs.get(key);
+    if (existing) {
+        body.free();
+        return (const char*)existing;
+    }
+    char[32] sbuf;
+    snprintf(sbuf, countof(sbuf), "__pir_sig_%d", ctx.next_sig_id++);
+    const char* sname = ctx.intern(sbuf);
+    ctx.emitted_sigs.set(key, (void*)sname);
+    ctx.sigs_buf.print(".sig @%s %s\n", sname, body.str());
+    body.free();
+    return sname;
+}
+
+fn void PirContext.ensure_extern_c_func(PirContext* ctx, const char* name, const char* sig_text) {
+    const char* sym = ctx.intern(name);
+    if (ctx.emitted_externs.has(sym) || ctx.defined_funcs.has(sym)) return;
+    ctx.emitted_externs.set(sym, (void*)(usize)1);
+    ctx.externs_buf.add(".proc extern ");
+    emit_sym(ctx.externs_buf, sym);
+    ctx.externs_buf.print(" %s\n", sig_text);
+}
+
+fn void PirContext.ensure_extern_func(PirContext* ctx, const FunctionDecl* fd) {
+    if (!fd || fd.isTemplate()) return;
+    const Decl* d = (const Decl*)fd;
+    const char* sym = ctx.decl_sym(d);
+    if (ctx.emitted_externs.has(sym) || ctx.defined_funcs.has(sym)) return;
+    ctx.emitted_externs.set(sym, (void*)(usize)1);
+
+    StringBuf* sb = StringBuf.create(128, false, 0);
+    ctx.format_func_sig(sb, fd, true);
+    ctx.externs_buf.add(".proc extern ");
+    emit_sym(ctx.externs_buf, sym);
+    ctx.externs_buf.print(" %s\n", sb.str());
+    sb.free();
+}
+
+fn void PirContext.ensure_extern_global(PirContext* ctx, const VarDecl* vd) {
+    if (!vd) return;
+    const Decl* d = (const Decl*)vd;
+    u32 cname = d.getCName();
+    if (cname) {
+        char[64] err_fn;
+        if (is_c_errno_deref_cname(ctx.astPool.idx2str(cname), err_fn, countof(err_fn))) {
+            ctx.ensure_extern_c_func(err_fn, "() : ptr, cc \"c\"");
+            return;
+        }
+    }
+    const char* sym = ctx.decl_sym(d);
+    if (ctx.emitted_externs.has(sym) || ctx.defined_globals.has(sym)) return;
+    ctx.emitted_externs.set(sym, (void*)(usize)1);
+
+    QualType qt = d.getType();
+    const char* tref = ctx.type_is_zst(qt) ? "i8" : ctx.type_ref(qt);
+    u32 align = ctx.type_align(qt);
+    ctx.externs_buf.print("%s extern ", vd.isTLocal() ? ".tls" : ".data");
+    emit_sym(ctx.externs_buf, sym);
+    ctx.externs_buf.print(", %s", tref);
+    if (align > 1) ctx.externs_buf.print(", align %d", align);
+    ctx.externs_buf.add1('\n');
+}

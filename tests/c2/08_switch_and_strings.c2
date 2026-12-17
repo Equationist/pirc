@@ -1,0 +1,59 @@
+module switch_test;
+
+import stdio { printf }
+
+fn i32 classify_num(i32 n) {
+    i32 res = 0;
+    switch (n) {
+    case 0:
+        res = 100;
+        break;
+    case 1, 2, 3:
+        res = 10;
+        fallthrough;
+    case 4:
+        res += 4;
+        break;
+    case 10 ... 20:
+        res = 200 + n;
+        break;
+    default:
+        res = -1;
+        break;
+    }
+    return res;
+}
+
+fn i32 classify_str(const char* s) {
+    switch (s) {
+    case nil:
+        return 0;
+    case "":
+        return 1;
+    case "alpha":
+        return 10;
+    case "beta", "gamma":
+        return 20;
+    case "delta":
+        return 30;
+    default:
+        return 99;
+    }
+}
+
+public fn i32 main() {
+    i32[7] nums = { 0, 2, 4, 10, 15, 20, 42 }
+    printf("nums:");
+    for (u32 i = 0; i < countof(nums); i++) {
+        printf(" %d", classify_num(nums[i]));
+    }
+    printf("\n");
+
+    const char*[7] strs = { nil, "", "alpha", "beta", "gamma", "delta", "other" }
+    printf("strs:");
+    for (u32 i = 0; i < countof(strs); i++) {
+        printf(" %d", classify_str(strs[i]));
+    }
+    printf("\n");
+    return 0;
+}

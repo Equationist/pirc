@@ -1,0 +1,20 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module compiler;
+
+import component { Component }
+import generator_utils;
+import pir_gen;
+
+fn void Compiler.generate(Compiler* c, const char* target_name, const char* output_dir) {
+    Component* mainComp = c.components.getLast();
+    generator_utils.mark_used(mainComp, &c.allmodules, !pir_gen.g_bridge.strip_unused);
+    pir_gen.generate(c.astPool,
+                     c.sm,
+                     &c.components,
+                     c.mainFunc,
+                     c.target.hasAsserts() && pir_gen.g_bridge.enable_asserts);
+}

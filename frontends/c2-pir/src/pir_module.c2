@@ -1,0 +1,972 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module pir_gen;
+
+import ast { * }
+import component { Component, ComponentList }
+import module_list { ModuleList }
+import source_mgr { SourceMgr }
+import string_buffer { StringBuf }
+import string_pool { StringPool }
+import value_type { Value }
+
+import stdio { fprintf, stderr, snprintf }
+import stdlib { malloc, calloc, realloc, free, qsort }
+import string { strcmp, strlen, memcpy, memset }
+
+/* =========================================================================
+ * Byte-exact Static Data Image + Relocations
+ * ========================================================================= */
+
+type PirReloc struct {
+    u32 offset;
+    const char* sym;
+    i64 addend;
+}
+
+type PirDataImage struct {
+    u8* bytes;
+    u32 size;
+    PirReloc* relocs;
+    u32 reloc_len;
+    u32 reloc_cap;
+    bool big_endian;
+    i32 ptr_bytes;
+}
+
+fn void PirDataImage.init(PirDataImage* img, u32 size, i32 ptr_bytes, bool big_endian) {
+    img.size = size;
+    img.bytes = size > 0 ? calloc(size, 1) : nil;
+    img.relocs = nil;
+    img.reloc_len = 0;
+    img.reloc_cap = 0;
+    img.big_endian = big_endian;
+    img.ptr_bytes = ptr_bytes;
+}
+
+fn void PirDataImage.free(PirDataImage* img) {
+    free(img.bytes);
+    free(img.relocs);
+    img.bytes = nil;
+    img.relocs = nil;
+}
+
+fn void PirDataImage.write_u64_sized(PirDataImage* img, u32 off, u64 val, u32 nbytes) {
+    if (!img.bytes || off + nbytes > img.size) return;
+    for (u32 i = 0; i < nbytes; i++) {
+        u32 idx = img.big_endian ? (off + nbytes - 1 - i) : (off + i);
+        img.bytes[idx] = (u8)((val >> (i * 8)) & 0xff);
+    }
+}
+
+fn void PirDataImage.write_bitfield(PirDataImage* img, u32 byte_off, u8 bit_off, u8 bit_width, u64 val) {
+    if (!img.bytes || bit_width == 0) return;
+    for (u32 b = 0; b < (u32)bit_width; b++) {
+        u32 total_bit = (u32)bit_off + b;
+        u32 cur_byte = byte_off + (total_bit / 8);
+        if (cur_byte >= img.size) break;
+        u32 bit_in_byte = img.big_endian ? (7 - (total_bit % 8)) : (total_bit % 8);
+        if ((val >> b) & 1) {
+            img.bytes[cur_byte] |= (u8)(1 << bit_in_byte);
+        } else {
+            img.bytes[cur_byte] &= (u8)~(1 << bit_in_byte);
+        }
+    }
+}
+
+fn void PirDataImage.add_reloc(PirDataImage* img, u32 off, const char* sym, i64 addend) {
+    if (!sym || off + (u32)img.ptr_bytes > img.size) return;
+    for (u32 i = 0; i < img.reloc_len; i++) {
+        if (img.relocs[i].offset == off) {
+            img.relocs[i].sym = sym;
+            img.relocs[i].addend = addend;
+            return;
+        }
+    }
+    if (img.reloc_len >= img.reloc_cap) {
+        u32 nc = img.reloc_cap ? img.reloc_cap * 2 : 8;
+        img.relocs = realloc(img.relocs, nc * sizeof(PirReloc));
+        img.reloc_cap = nc;
+    }
+    img.relocs[img.reloc_len].offset = off;
+    img.relocs[img.reloc_len].sym = sym;
+    img.relocs[img.reloc_len].addend = addend;
+    img.reloc_len++;
+}
+
+fn i32 cmp_reloc(const void* a, const void* b) {
+    const PirReloc* ra = (const PirReloc*)a;
+    const PirReloc* rb = (const PirReloc*)b;
+    if (ra.offset < rb.offset) return -1;
+    if (ra.offset > rb.offset) return 1;
+    return 0;
+}
+
+fn bool PirDataImage.is_all_zero(const PirDataImage* img) {
+    if (img.reloc_len > 0) return false;
+    for (u32 i = 0; i < img.size; i++) {
+        if (img.bytes[i] != 0) return false;
+    }
+    return true;
+}
+
+fn bool is_printable_run(const u8* bytes, u32 pos, u32 limit, u32* out_end) {
+    u32 run = pos;
+    while (run < limit && (run - pos) < 64 && bytes[run] >= 0x20 && bytes[run] < 0x7f) {
+        run++;
+    }
+    if (run - pos >= 4) {
+        *out_end = run;
+        return true;
+    }
+    return false;
+}
+
+fn void PirDataImage.emit_items(PirDataImage* img, StringBuf* b) {
+    if (img.reloc_len > 1) {
+        qsort(img.relocs, img.reloc_len, sizeof(PirReloc), cmp_reloc);
+    }
+    if (img.size == 0) {
+        b.add("    .zero 1\n");
+        return;
+    }
+    u32 pos = 0;
+    u32 ridx = 0;
+    while (pos < img.size) {
+        if (ridx < img.reloc_len && img.relocs[ridx].offset == pos) {
+            b.add("    .ptr ");
+            emit_sym(b, img.relocs[ridx].sym);
+            i64 addend = img.relocs[ridx].addend;
+            if (addend > 0) {
+                b.print(" + %d", addend);
+            } else if (addend < 0) {
+                b.print(" - %d", (u64)0 - (u64)addend);
+            }
+            b.add1('\n');
+            pos += (u32)img.ptr_bytes;
+            ridx++;
+            continue;
+        }
+        u32 limit = (ridx < img.reloc_len) ? img.relocs[ridx].offset : img.size;
+        if (img.bytes[pos] == 0) {
+            u32 z = pos;
+            while (z < limit && img.bytes[z] == 0) z++;
+            if (z - pos >= 4) {
+                b.print("    .zero %d\n", z - pos);
+                pos = z;
+                continue;
+            }
+        }
+        u32 pend = pos;
+        if (is_printable_run(img.bytes, pos, limit, &pend)) {
+            b.add("    .bytes ");
+            emit_quoted_bytes(b, img.bytes + pos, (usize)(pend - pos));
+            b.add1('\n');
+            pos = pend;
+            continue;
+        }
+        b.add("    .i8 ");
+        u32 emitted = 0;
+        while (pos < limit && emitted < 16) {
+            if (emitted > 0) {
+                if (img.bytes[pos] == 0) {
+                    u32 z = pos;
+                    while (z < limit && img.bytes[z] == 0) z++;
+                    if (z - pos >= 4) break;
+                }
+                u32 ptmp = pos;
+                if (is_printable_run(img.bytes, pos, limit, &ptmp)) break;
+                b.add(", ");
+            }
+            b.print("%d", (u32)img.bytes[pos]);
+            pos++;
+            emitted++;
+        }
+        b.add1('\n');
+    }
+}
+
+/* =========================================================================
+ * String Literal Interning
+ * ========================================================================= */
+
+fn const char* PirContext.intern_string_global(PirContext* ctx, const u8* bytes, u32 len, bool nul_term) {
+    char[32] sbuf;
+    snprintf(sbuf, countof(sbuf), "__c2_str_%d", ctx.next_str_id++);
+    const char* sym = ctx.intern(sbuf);
+
+    ctx.rodata_buf.add(".rodata ");
+    emit_sym(ctx.rodata_buf, sym);
+    ctx.rodata_buf.add(", align 1\n");
+    if (len > 0) {
+        ctx.rodata_buf.add("    .bytes ");
+        emit_quoted_bytes(ctx.rodata_buf, bytes, (usize)len);
+        ctx.rodata_buf.add1('\n');
+    }
+    if (nul_term) {
+        ctx.rodata_buf.add("    .i8 0\n");
+    } else if (len == 0) {
+        ctx.rodata_buf.add("    .zero 1\n");
+    }
+    ctx.rodata_buf.add(".enddata\n");
+    return sym;
+}
+
+/* =========================================================================
+ * Constant Address & Initializer Serializer
+ * ========================================================================= */
+
+fn const Expr* unwrap_const_expr(const Expr* e) {
+    while (e) {
+        switch (e.getKind()) {
+        case Paren:
+            e = ((const ParenExpr*)e).getInner();
+            continue;
+        case Alternate:
+            e = ((const AlternateExpr*)e).getGenerated();
+            continue;
+        case NamedArgument:
+            e = ((const NamedArgument*)e).getInner();
+            continue;
+        default:
+            return e;
+        }
+    }
+    return nil;
+}
+
+fn const char* PirContext.static_local_sym(PirContext* ctx, const VarDecl* vd) {
+    const Decl* d = (const Decl*)vd;
+    void* existing = ctx.static_local_names.get(d);
+    if (existing) return (const char*)existing;
+    StringBuf* b = StringBuf.create(64, false, 0);
+    const Module* mod = d.getModule();
+    b.print("__c2_sl_%s_%s_%d",
+            mod ? mod.getName() : "mod",
+            d.getNameIdx() ? ctx.astPool.idx2str(d.getNameIdx()) : "var",
+            ctx.next_anon_id++);
+    const char* sym = ctx.intern(b.str());
+    b.free();
+    ctx.static_local_names.set(d, (void*)sym);
+    return sym;
+}
+
+fn bool PirContext.eval_const_lvalue(PirContext* ctx, const Expr* e, const char** out_sym, i64* out_addend) {
+    e = unwrap_const_expr(e);
+    if (!e) return false;
+    switch (e.getKind()) {
+    case Identifier: {
+        const IdentifierExpr* id = (const IdentifierExpr*)e;
+        Decl* d = id.getDecl();
+        if (!d) return false;
+        if (d.isFunction()) {
+            FunctionDecl* fd = (FunctionDecl*)d;
+            if (!fd.getBody()) ctx.ensure_extern_func(fd);
+            *out_sym = ctx.decl_sym(d);
+            *out_addend = 0;
+            return true;
+        }
+        if (d.isVariable()) {
+            VarDecl* vd = (VarDecl*)d;
+            if (vd.isStatic()) {
+                *out_sym = ctx.static_local_sym(vd);
+                *out_addend = 0;
+                return true;
+            }
+            if (vd.isGlobal()) {
+                if (d.isExternal()) ctx.ensure_extern_global(vd);
+                *out_sym = ctx.decl_sym(d);
+                *out_addend = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+    case Member: {
+        const MemberExpr* m = (const MemberExpr*)e;
+        switch (m.getKind()) {
+        case Module:
+        case StaticTypeFunc: {
+            Decl* d = m.getFullDecl();
+            if (!d) return false;
+            if (d.isFunction()) {
+                FunctionDecl* fd = (FunctionDecl*)d;
+                if (!fd.getBody()) ctx.ensure_extern_func(fd);
+                *out_sym = ctx.decl_sym(d);
+                *out_addend = 0;
+                return true;
+            }
+            if (d.isVariable()) {
+                VarDecl* vd = (VarDecl*)d;
+                if (d.isExternal()) ctx.ensure_extern_global(vd);
+                *out_sym = ctx.decl_sym(d);
+                *out_addend = 0;
+                return true;
+            }
+            return false;
+        }
+        case StructMember: {
+            const char* bsym = nil;
+            i64 badd = 0;
+            QualType base_qt;
+            if (m.hasExpr()) {
+                Expr* be = m.getBaseExpr();
+                if (!ctx.eval_const_lvalue(be, &bsym, &badd)) return false;
+                base_qt = be.getType();
+            } else {
+                Decl* d0 = m.getDecl(0);
+                if (!d0 || !d0.isVariable()) return false;
+                VarDecl* vd0 = (VarDecl*)d0;
+                if (vd0.isStatic()) bsym = ctx.static_local_sym(vd0);
+                else if (vd0.isGlobal()) {
+                    if (d0.isExternal()) ctx.ensure_extern_global(vd0);
+                    bsym = ctx.decl_sym(d0);
+                } else return false;
+                base_qt = d0.getType();
+            }
+            const Type* bt = canon_type(base_qt);
+            if (!bt || bt.getKind() != Struct) return false;
+            const StructTypeDecl* std = ((const StructType*)bt).getDecl();
+            Decl* mem = m.getDecl(1);
+            if (!mem) return false;
+            u32 off = 0;
+            if (!std.findMember(mem.getNameIdx(), &off)) return false;
+            *out_sym = bsym;
+            *out_addend = badd + (i64)off;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+    case ArraySubscript: {
+        const ArraySubscriptExpr* ase = (const ArraySubscriptExpr*)e;
+        const char* bsym = nil;
+        i64 badd = 0;
+        if (!ctx.eval_const_addr(ase.getBase(), &bsym, &badd)) return false;
+        Expr* idx_e = ase.getIndex();
+        if (!idx_e || !idx_e.isCtv()) return false;
+        Value iv = ast.evalExpr(idx_e);
+        if (iv.isError()) return false;
+        i64 idx = iv.as_i64();
+        u32 esz = ctx.type_size(e.getType());
+        *out_sym = bsym;
+        *out_addend = badd + idx * (i64)esz;
+        return true;
+    }
+    case UnaryOperator: {
+        const UnaryOperator* u = (const UnaryOperator*)e;
+        if (u.getOpcode() == Deref) {
+            return ctx.eval_const_addr(u.getInner(), out_sym, out_addend);
+        }
+        return false;
+    }
+    case StringLiteral: {
+        const StringLiteral* sl = (const StringLiteral*)e;
+        const char* txt = ctx.astPool.idx2str(sl.getText());
+        *out_sym = ctx.intern_string_global((const u8*)txt, sl.getLength(), true);
+        *out_addend = 0;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+fn bool PirContext.eval_const_addr(PirContext* ctx, const Expr* e, const char** out_sym, i64* out_addend) {
+    e = unwrap_const_expr(e);
+    if (!e) return false;
+    switch (e.getKind()) {
+    case StringLiteral: {
+        const StringLiteral* sl = (const StringLiteral*)e;
+        const char* txt = ctx.astPool.idx2str(sl.getText());
+        *out_sym = ctx.intern_string_global((const u8*)txt, sl.getLength(), true);
+        *out_addend = 0;
+        return true;
+    }
+    case ImplicitCast: {
+        const ImplicitCastExpr* ic = (const ImplicitCastExpr*)e;
+        ImplicitCastKind k = ic.getKind();
+        if (k == ArrayToPointerDecay) {
+            return ctx.eval_const_lvalue(ic.getInner(), out_sym, out_addend);
+        }
+        if (k == BitCast || k == LValueToRValue || k == PointerToInteger || k == IntegralCast) {
+            return ctx.eval_const_addr(ic.getInner(), out_sym, out_addend);
+        }
+        return false;
+    }
+    case ExplicitCast: {
+        const ExplicitCastExpr* ec = (const ExplicitCastExpr*)e;
+        return ctx.eval_const_addr(ec.getInner(), out_sym, out_addend);
+    }
+    case UnaryOperator: {
+        const UnaryOperator* u = (const UnaryOperator*)e;
+        if (u.getOpcode() == AddrOf) {
+            return ctx.eval_const_lvalue(u.getInner(), out_sym, out_addend);
+        }
+        return false;
+    }
+    case Identifier: {
+        const IdentifierExpr* id = (const IdentifierExpr*)e;
+        Decl* d = id.getDecl();
+        if (!d) return false;
+        if (d.isFunction()) {
+            FunctionDecl* fd = (FunctionDecl*)d;
+            if (!fd.getBody()) ctx.ensure_extern_func(fd);
+            *out_sym = ctx.decl_sym(d);
+            *out_addend = 0;
+            return true;
+        }
+        if (d.isVariable() && canon_type(d.getType()) && canon_type(d.getType()).getKind() == Array) {
+            return ctx.eval_const_lvalue(e, out_sym, out_addend);
+        }
+        return false;
+    }
+    case Member: {
+        const MemberExpr* m = (const MemberExpr*)e;
+        if (m.getKind() == Module || m.getKind() == StaticTypeFunc) {
+            Decl* d = m.getFullDecl();
+            if (d && d.isFunction()) {
+                FunctionDecl* fd = (FunctionDecl*)d;
+                if (!fd.getBody()) ctx.ensure_extern_func(fd);
+                *out_sym = ctx.decl_sym(d);
+                *out_addend = 0;
+                return true;
+            }
+            if (d && d.isVariable() && canon_type(d.getType()) && canon_type(d.getType()).getKind() == Array) {
+                return ctx.eval_const_lvalue(e, out_sym, out_addend);
+            }
+        }
+        return false;
+    }
+    case BinaryOperator: {
+        const BinaryOperator* bo = (const BinaryOperator*)e;
+        BinaryOpcode op = bo.getOpcode();
+        if (op == Add || op == Subtract) {
+            const char* bsym = nil;
+            i64 badd = 0;
+            if (ctx.eval_const_addr(bo.getLHS(), &bsym, &badd) && bo.getRHS().isCtv()) {
+                Value rv = ast.evalExpr(bo.getRHS());
+                if (rv.isError()) return false;
+                i64 delta = rv.as_i64();
+                u32 esz = 1;
+                const Type* pt = canon_type(bo.getLHS().getType());
+                if (pt && pt.getKind() == Pointer) {
+                    esz = ctx.type_size(((const PointerType*)pt).getInner());
+                    if (esz == 0) esz = 1;
+                }
+                *out_sym = bsym;
+                *out_addend = (op == Add) ? (badd + delta * (i64)esz) : (badd - delta * (i64)esz);
+                return true;
+            }
+            if (op == Add && ctx.eval_const_addr(bo.getRHS(), &bsym, &badd) && bo.getLHS().isCtv()) {
+                Value lv = ast.evalExpr(bo.getLHS());
+                if (lv.isError()) return false;
+                i64 delta = lv.as_i64();
+                u32 esz = 1;
+                const Type* pt = canon_type(bo.getRHS().getType());
+                if (pt && pt.getKind() == Pointer) {
+                    esz = ctx.type_size(((const PointerType*)pt).getInner());
+                    if (esz == 0) esz = 1;
+                }
+                *out_sym = bsym;
+                *out_addend = badd + delta * (i64)esz;
+                return true;
+            }
+        }
+        return false;
+    }
+    case Builtin: {
+        const BuiltinExpr* b = (const BuiltinExpr*)e;
+        if (b.getKind() == ToContainer) {
+            const char* bsym = nil;
+            i64 badd = 0;
+            if (ctx.eval_const_addr(b.getToContainerPointer(), &bsym, &badd)) {
+                *out_sym = bsym;
+                *out_addend = badd - (i64)b.getValue();
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+fn void PirContext.fill_const_init(PirContext* ctx, PirDataImage* img, u32 off, QualType qt, const Expr* e) {
+    e = unwrap_const_expr(e);
+    if (!e) return;
+
+    const Type* t = canon_type(qt);
+    if (!t) return;
+
+    // Handle StringLiteral initializing char[] / u8[] array directly
+    if (e.getKind() == StringLiteral && t.getKind() == Array) {
+        const StringLiteral* sl = (const StringLiteral*)e;
+        const ArrayType* at = (const ArrayType*)t;
+        const char* txt = ctx.astPool.idx2str(sl.getText());
+        u32 slen = sl.getLength();
+        u32 arr_bytes = at.getSize() * ctx.type_size(at.getElemType());
+        u32 copy_len = slen < arr_bytes ? slen : arr_bytes;
+        if (img.bytes && off + copy_len <= img.size && copy_len > 0) {
+            memcpy(img.bytes + off, txt, copy_len);
+        }
+        return;
+    }
+
+    // Handle InitList
+    if (e.getKind() == InitList) {
+        InitListExpr* ile = (InitListExpr*)e;
+        u32 nvals = ile.getNumValues();
+        Expr** vals = ile.getValues();
+
+        if (t.getKind() == Array) {
+            const ArrayType* at = (const ArrayType*)t;
+            QualType elem_qt = at.getElemType();
+            u32 elem_sz = ctx.type_size(elem_qt);
+            u32 arr_len = at.getSize();
+            u32 cur_idx = 0;
+            for (u32 i = 0; i < nvals; i++) {
+                Expr* v = vals[i];
+                if (v.getKind() == ArrayDesignatedInit) {
+                    const ArrayDesignatedInitExpr* ad = (const ArrayDesignatedInitExpr*)v;
+                    u32 start = ad.getStart();
+                    u32 end = (ad.getKind() == Single) ? start : ad.getEnd();
+                    for (u32 k = start; k <= end && k < arr_len; k++) {
+                        ctx.fill_const_init(img, off + k * elem_sz, elem_qt, ad.getInit());
+                    }
+                    cur_idx = end + 1;
+                } else {
+                    if (cur_idx < arr_len) {
+                        ctx.fill_const_init(img, off + cur_idx * elem_sz, elem_qt, v);
+                    }
+                    cur_idx++;
+                }
+            }
+            return;
+        }
+
+        if (t.getKind() == Struct) {
+            StructTypeDecl* std = ((const StructType*)t).getDecl();
+            u32 mcount = std.getNumMembers();
+            Decl** members = std.getMembers();
+            const StructLayout* layout = std.getLayout();
+
+            u32 pos_idx = 0;
+            for (u32 i = 0; i < nvals; i++) {
+                Expr* v = vals[i];
+                if (v.getKind() == FieldDesignatedInit) {
+                    const FieldDesignatedInitExpr* fdi = (const FieldDesignatedInitExpr*)v;
+                    const FieldInitField* fif = fdi.getMemberInfo();
+                    if (!fif || !fif.decl) continue;
+                    if (fif.is_bitfield) {
+                        Value bv = ast.evalExpr(fdi.getInit());
+                        if (!bv.isError()) {
+                            img.write_bitfield(off + fif.offset, fif.bitfield_offset, fif.bitfield_width, bv.as_u64());
+                        }
+                    } else {
+                        ctx.fill_const_init(img, off + fif.offset, fif.decl.getType(), fdi.getInit());
+                    }
+                    pos_idx = fif.member_idx + 1;
+                } else {
+                    // Skip unnamed zero-width bitfields in positional init
+                    while (pos_idx < mcount) {
+                        const StructMemberLayout* ml = &layout.members[pos_idx];
+                        if (ml.is_bitfield && ml.bitfield_width == 0) {
+                            pos_idx++;
+                            continue;
+                        }
+                        if (ml.is_bitfield && !members[pos_idx].getNameIdx()) {
+                            pos_idx++;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pos_idx >= mcount) break;
+                    Decl* m = members[pos_idx];
+                    const StructMemberLayout* ml = &layout.members[pos_idx];
+                    if (ml.is_bitfield) {
+                        Value bv = ast.evalExpr(v);
+                        if (!bv.isError()) {
+                            img.write_bitfield(off + ml.offset, ml.bitfield_offset, ml.bitfield_width, bv.as_u64());
+                        }
+                    } else {
+                        ctx.fill_const_init(img, off + ml.offset, m.getType(), v);
+                    }
+                    pos_idx++;
+                    if (std.isUnion()) break;
+                }
+            }
+            return;
+        }
+    }
+
+    // Nil pointer
+    if (e.getKind() == Nil) return;
+
+    // Constant address / relocation (string literal ptr, &global, fn ptr, etc.)
+    const char* sym = nil;
+    i64 addend = 0;
+    if (ctx.eval_const_addr(e, &sym, &addend)) {
+        img.add_reloc(off, sym, addend);
+        return;
+    }
+
+    // Scalar compile-time value
+    Value val = ast.evalExpr(e);
+    if (val.isError()) {
+        // Try unwrapping implicit/explicit cast around a constant or sub-expr
+        if (e.getKind() == ImplicitCast) {
+            ctx.fill_const_init(img, off, qt, ((const ImplicitCastExpr*)e).getInner());
+            return;
+        }
+        if (e.getKind() == ExplicitCast) {
+            ctx.fill_const_init(img, off, qt, ((const ExplicitCastExpr*)e).getInner());
+            return;
+        }
+        return;
+    }
+
+    if (type_is_f32(qt)) {
+        f32 fv = val.toFloat32();
+        u32 bits = 0;
+        memcpy(&bits, &fv, 4);
+        img.write_u64_sized(off, (u64)bits, 4);
+    } else if (type_is_float(qt)) {
+        f64 dv = val.toFloat();
+        u64 bits = 0;
+        memcpy(&bits, &dv, 8);
+        img.write_u64_sized(off, bits, 8);
+    } else if (type_is_bool(qt)) {
+        img.write_u64_sized(off, val.as_bool() ? 1 : 0, 1);
+    } else {
+        u32 sz = ctx.type_size(qt);
+        if (sz > 8) sz = 8;
+        img.write_u64_sized(off, val.as_u64(), sz);
+    }
+}
+
+/* =========================================================================
+ * Global Variable Emission
+ * ========================================================================= */
+
+fn void PirContext.emit_global_def(PirContext* ctx, VarDecl* vd, const char* override_sym, bool force_private) {
+    Decl* d = vd.asDecl();
+    const char* sym = override_sym ? override_sym : ctx.decl_sym(d);
+    if (ctx.defined_globals.has(sym)) return;
+    ctx.defined_globals.set(sym, (void*)(usize)1);
+
+    QualType qt = d.getType();
+    u32 sz = ctx.type_size(qt);
+    u32 align = ctx.type_align(qt);
+    if (align > 4096) align = 4096;
+
+    PirDataImage img;
+    img.init(sz, ctx.ptr_bytes, ctx.is_big_endian);
+
+    Expr* ie = vd.getInit();
+    if (ie) {
+        ctx.fill_const_init(&img, 0, qt, ie);
+    }
+
+    bool is_tls = vd.isTLocal();
+    bool is_const = qt.isConst() && !qt.isVolatile() && !is_tls && img.reloc_len == 0;
+    // Also check if array element type is const
+    if (!is_const && !is_tls && img.reloc_len == 0 && canon_type(qt) && canon_type(qt).getKind() == Array) {
+        QualType cur = qt;
+        while (canon_type(cur) && canon_type(cur).getKind() == Array) {
+            cur = ((const ArrayType*)canon_type(cur)).getElemType();
+        }
+        if (cur.isConst() && !cur.isVolatile()) is_const = true;
+    }
+
+    const char* seg = is_tls ? ".tls" : (is_const ? ".rodata" : ".data");
+    StringBuf* out = is_const ? ctx.rodata_buf : ctx.globals_buf;
+
+    out.print("%s ", seg);
+    if (vd.hasAttrWeak()) {
+        out.add("weak ");
+    } else if (!force_private && d.isExported()) {
+        out.add("export ");
+    }
+    emit_sym(out, sym);
+    u32 sec_idx = d.getSection();
+    if (sec_idx) {
+        const char* sec = ctx.astPool.idx2str(sec_idx);
+        out.add(", section ");
+        emit_quoted_bytes(out, (const u8*)sec, strlen(sec));
+    }
+    out.print(", align %d\n", align ? align : 1);
+
+    if (img.is_all_zero()) {
+        out.print("    .zero %d\n", sz > 0 ? sz : 1);
+    } else {
+        img.emit_items(out);
+    }
+    out.add(".enddata\n");
+    img.free();
+}
+
+fn void PirContext.queue_template_instance(PirContext* ctx, FunctionDecl* inst) {
+    if (!inst) return;
+    const char* sym = ctx.decl_sym(inst.asDecl());
+    if (ctx.defined_funcs.has(sym)) return;
+    for (u32 i = 0; i < ctx.pending_tmpl_count; i++) {
+        if (ctx.pending_templates[i] == inst) return;
+    }
+    if (ctx.pending_tmpl_count >= ctx.pending_tmpl_cap) {
+        u32 nc = ctx.pending_tmpl_cap ? ctx.pending_tmpl_cap * 2 : 16;
+        ctx.pending_templates = realloc(ctx.pending_templates, nc * sizeof(FunctionDecl*));
+        ctx.pending_tmpl_cap = nc;
+    }
+    ctx.pending_templates[ctx.pending_tmpl_count++] = inst;
+}
+
+/* =========================================================================
+ * Module / Component Traversal
+ * ========================================================================= */
+
+fn void on_decl_pass1(void* arg, Decl* d) {
+    PirContext* ctx = (PirContext*)arg;
+    if (!d.isUsed()) return;
+    if (d.getKind() == Variable) {
+        VarDecl* vd = (VarDecl*)d;
+        if (!vd.isGlobal()) return;
+        if (d.isExternal() && d.getModule() && d.getModule().isForeign()) {
+            return; // emitted lazily on reference via ensure_extern_global
+        }
+        ctx.emit_global_def(vd, nil, false);
+    }
+}
+
+fn void on_ast_pass1(void* arg, AST* a) {
+    a.visitDecls(on_decl_pass1, arg);
+}
+
+fn void on_mod_pass1(void* arg, ast.Module* m) {
+    if (!m.isUsed()) return;
+    if (strcmp(m.getName(), "varargs") == 0) return;
+    m.visitASTs(on_ast_pass1, arg);
+}
+
+fn void on_func_pass2(void* arg, FunctionDecl* fd) {
+    PirContext* ctx = (PirContext*)arg;
+    Decl* d = fd.asDecl();
+    if (!d.isUsed()) return;
+    if (fd.isTemplate()) return;
+    if (!fd.getBody()) return;
+    if (d == ctx.mainFunc) ctx.has_main = true;
+
+    const char* sym = ctx.decl_sym(d);
+    if (ctx.defined_funcs.has(sym)) return;
+    ctx.defined_funcs.set(sym, (void*)(usize)1);
+
+    if (fd.hasAttrConstructor()) {
+        if (ctx.ctor_count >= ctx.ctor_cap) {
+            u32 nc = ctx.ctor_cap ? ctx.ctor_cap * 2 : 8;
+            ctx.ctor_funcs = realloc(ctx.ctor_funcs, nc * sizeof(FunctionDecl*));
+            ctx.ctor_cap = nc;
+        }
+        ctx.ctor_funcs[ctx.ctor_count++] = fd;
+    }
+    if (fd.hasAttrDestructor()) {
+        if (ctx.dtor_count >= ctx.dtor_cap) {
+            u32 nc = ctx.dtor_cap ? ctx.dtor_cap * 2 : 8;
+            ctx.dtor_funcs = realloc(ctx.dtor_funcs, nc * sizeof(FunctionDecl*));
+            ctx.dtor_cap = nc;
+        }
+        ctx.dtor_funcs[ctx.dtor_count++] = fd;
+    }
+
+    ctx.emit_function_def(fd);
+}
+
+fn void on_ast_pass2(void* arg, AST* a) {
+    a.visitFunctions(on_func_pass2, arg);
+}
+
+fn void on_mod_pass2(void* arg, ast.Module* m) {
+    if (!m.isUsed()) return;
+    if (strcmp(m.getName(), "varargs") == 0) return;
+    m.visitASTs(on_ast_pass2, arg);
+}
+
+/* =========================================================================
+ * Entry Point called by compiler_generate.c2
+ * ========================================================================= */
+
+public fn void generate(const StringPool* astPool,
+                        SourceMgr* sm,
+                        ComponentList* comps,
+                        const Decl* mainFunc,
+                        bool enable_asserts)
+{
+    PirContext ctx = {}
+    ctx.target_triple = g_bridge.target_triple ? g_bridge.target_triple : "aarch64-apple-darwin";
+    snprintf(ctx.arch, countof(ctx.arch), "%s", g_bridge.arch);
+    snprintf(ctx.os, countof(ctx.os), "%s", g_bridge.os);
+    ctx.emit_debug_loc = g_bridge.emit_debug_loc;
+    ctx.interp_mode = g_bridge.interp_mode;
+    ctx.enable_asserts = enable_asserts;
+    ctx.is_big_endian = g_bridge.is_big_endian;
+    ctx.ptr_bytes = g_bridge.ptr_bytes > 0 ? g_bridge.ptr_bytes : 8;
+    ctx.ptr_align = g_bridge.ptr_align > 0 ? g_bridge.ptr_align : ctx.ptr_bytes;
+    ctx.c_int_bytes = g_bridge.c_int_bytes > 0 ? g_bridge.c_int_bytes : 4;
+    ctx.iptr_ty = (ctx.ptr_bytes == 2) ? "i16" : (ctx.ptr_bytes == 4) ? "i32" : "i64";
+
+    ctx.astPool = astPool;
+    ctx.sm = sm;
+    ctx.mainFunc = mainFunc;
+
+    ctx.intern_pool = StringPool.create(64 * 1024, 4096);
+    ctx.files_buf = StringBuf.create(512, false, 0);
+    ctx.dbg_buf = StringBuf.create(1024, false, 0);
+    ctx.types_buf = StringBuf.create(4096, false, 0);
+    ctx.sigs_buf = StringBuf.create(2048, false, 0);
+    ctx.externs_buf = StringBuf.create(4096, false, 0);
+    ctx.rodata_buf = StringBuf.create(8192, false, 0);
+    ctx.globals_buf = StringBuf.create(8192, false, 0);
+    ctx.funcs_buf = StringBuf.create(32768, false, 0);
+
+    ctx.dbg_base_types.init(64);
+    ctx.decl_names.init(4096);
+    ctx.type_names.init(1024);
+    ctx.emitted_types.init(1024);
+    ctx.emitted_sigs.init(512);
+    ctx.emitted_externs.init(1024);
+    ctx.defined_funcs.init(2048);
+    ctx.defined_globals.init(2048);
+    ctx.string_globals.init(1024);
+    ctx.file_ids.init(64);
+    ctx.static_local_names.init(256);
+
+    // Pass 1: emit all used global variables across all components
+    for (u32 i = 0; i < comps.size(); i++) {
+        Component* c = comps.get(i);
+        c.visitModules(on_mod_pass1, &ctx);
+    }
+
+    // Pass 2: emit all used functions with bodies across all components
+    for (u32 i = 0; i < comps.size(); i++) {
+        Component* c = comps.get(i);
+        c.visitModules(on_mod_pass2, &ctx);
+    }
+
+    // Pass 3: drain any queued template function instantiations (transitive)
+    u32 tmpl_i = 0;
+    while (tmpl_i < ctx.pending_tmpl_count) {
+        FunctionDecl* inst = ctx.pending_templates[tmpl_i++];
+        const char* sym = ctx.decl_sym(inst.asDecl());
+        if (ctx.defined_funcs.has(sym)) continue;
+        ctx.defined_funcs.set(sym, (void*)(usize)1);
+        ctx.emit_function_def(inst);
+    }
+
+    // Pass 4: emit .init_array / .fini_array entries for @(constructor) / @(destructor)
+    if (!ctx.interp_mode) {
+        for (u32 i = 0; i < ctx.ctor_count; i++) {
+            const char* csym = ctx.decl_sym(ctx.ctor_funcs[i].asDecl());
+            ctx.globals_buf.print(".rodata @__c2_ctor_%d, section \".init_array\", align %d\n    .ptr ",
+                                  i, ctx.ptr_align);
+            emit_sym(ctx.globals_buf, csym);
+            ctx.globals_buf.add("\n.enddata\n");
+        }
+        if (ctx.dtor_count > 0) {
+            if (strcmp(ctx.os, "macos") == 0 || strcmp(ctx.os, "darwin") == 0) {
+                // Modern Darwin dyld (especially arm64) ignores __mod_term_func; register via atexit in .init_array
+                ctx.ensure_extern_c_func("atexit", "(%p0: ptr) : i32, cc \"c\", signext");
+                ctx.funcs_buf.add(".proc @__c2_register_dtors () : void, cc \"c\"\nentry:\n");
+                for (u32 i = 0; i < ctx.dtor_count; i++) {
+                    const char* dsym = ctx.decl_sym(ctx.dtor_funcs[i].asDecl());
+                    ctx.funcs_buf.print("    %%v%d = addr ", (i32)(i * 2 + 1));
+                    emit_sym(ctx.funcs_buf, dsym);
+                    ctx.funcs_buf.add1('\n');
+                    ctx.funcs_buf.print("    %%v%d = call @atexit(%%v%d)\n", (i32)(i * 2 + 2), (i32)(i * 2 + 1));
+                }
+                ctx.funcs_buf.add("    ret\n.endproc\n\n");
+                ctx.globals_buf.print(".rodata @__c2_dtor_reg, section \".init_array\", align %d\n    .ptr @__c2_register_dtors\n.enddata\n",
+                                      ctx.ptr_align);
+            } else {
+                for (u32 i = 0; i < ctx.dtor_count; i++) {
+                    const char* dsym = ctx.decl_sym(ctx.dtor_funcs[i].asDecl());
+                    ctx.globals_buf.print(".rodata @__c2_dtor_%d, section \".fini_array\", align %d\n    .ptr ",
+                                          i, ctx.ptr_align);
+                    emit_sym(ctx.globals_buf, dsym);
+                    ctx.globals_buf.add("\n.enddata\n");
+                }
+            }
+        }
+    }
+
+    // Assemble final PIR v1.0.0 module into g_bridge.output
+    StringBuf* out = g_bridge.output;
+    out.clear();
+    out.add("; Generated by c2-pir (C2 -> PIR v1.0.0 HIR)\n");
+    out.add(".target ");
+    emit_quoted_bytes(out, (const u8*)ctx.target_triple, strlen(ctx.target_triple));
+    out.add("\n\n");
+
+    if (ctx.files_buf.size() > 0) {
+        out.add2(ctx.files_buf.data(), ctx.files_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.dbg_buf.size() > 0) {
+        out.add2(ctx.dbg_buf.data(), ctx.dbg_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.types_buf.size() > 0) {
+        out.add2(ctx.types_buf.data(), ctx.types_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.sigs_buf.size() > 0) {
+        out.add2(ctx.sigs_buf.data(), ctx.sigs_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.externs_buf.size() > 0) {
+        out.add2(ctx.externs_buf.data(), ctx.externs_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.rodata_buf.size() > 0) {
+        out.add2(ctx.rodata_buf.data(), ctx.rodata_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.globals_buf.size() > 0) {
+        out.add2(ctx.globals_buf.data(), ctx.globals_buf.size());
+        out.add1('\n');
+    }
+    if (ctx.funcs_buf.size() > 0) {
+        out.add2(ctx.funcs_buf.data(), ctx.funcs_buf.size());
+    }
+
+    g_bridge.generated = true;
+    g_bridge.had_error = ctx.had_error;
+
+    // Cleanup
+    free(ctx.pending_templates);
+    free(ctx.ctor_funcs);
+    free(ctx.dtor_funcs);
+    ctx.dbg_base_types.free();
+    ctx.decl_names.free();
+    ctx.type_names.free();
+    ctx.emitted_types.free();
+    ctx.emitted_sigs.free();
+    ctx.emitted_externs.free();
+    ctx.defined_funcs.free();
+    ctx.defined_globals.free();
+    ctx.string_globals.free();
+    ctx.file_ids.free();
+    ctx.static_local_names.free();
+    ctx.files_buf.free();
+    ctx.dbg_buf.free();
+    ctx.types_buf.free();
+    ctx.sigs_buf.free();
+    ctx.externs_buf.free();
+    ctx.rodata_buf.free();
+    ctx.globals_buf.free();
+    ctx.funcs_buf.free();
+    ctx.intern_pool.free();
+}

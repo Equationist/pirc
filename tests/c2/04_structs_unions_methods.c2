@@ -1,0 +1,64 @@
+module structs_test;
+
+import stdio { printf }
+
+type Vec2 struct {
+    i32 x;
+    i32 y;
+}
+
+fn void Vec2.init(Vec2* v, i32 x, i32 y) {
+    v.x = x;
+    v.y = y;
+}
+
+fn i32 Vec2.dot(const Vec2* a, Vec2 b) {
+    return a.x * b.x + a.y * b.y;
+}
+
+fn Vec2 Vec2.add(Vec2 a, Vec2 b) {
+    Vec2 r = { a.x + b.x, a.y + b.y }
+    return r;
+}
+
+fn Vec2 Vec2.zero() {
+    return { 0, 0 }
+}
+
+type Packed struct @(packed) {
+    u8 tag;
+    u32 val;
+    u16 tail;
+}
+
+type Variant struct {
+    u8 kind;
+    union {
+        i32 ival;
+        f64 fval;
+        struct {
+            u16 lo;
+            u16 hi;
+        }
+    }
+}
+
+public fn i32 main() {
+    Vec2 a.init(3, 4);
+    Vec2 b = { .y = 5, .x = 2 }
+    Vec2 c = a.add(b);
+    Vec2* cp = &c;
+    Vec2 z = Vec2.zero();
+    i32 d1 = a.dot(b);
+    i32 d2 = cp.dot(a);
+    printf("vec: (%d,%d) dot=%d,%d z=(%d,%d)\n", c.x, c.y, d1, d2, z.x, z.y);
+
+    Packed p = { .tag = 7, .val = 0x12345678, .tail = 0xABCD }
+    printf("packed: sz=%d %d %x %x\n", sizeof(Packed), p.tag, p.val, p.tail);
+
+    Variant v = { .kind = 1, .lo = 0x1122, .hi = 0x3344 }
+    printf("variant: k=%d lo=%x hi=%x\n", v.kind, v.lo, v.hi);
+    v.fval = 2.5;
+    printf("variant f=%.1f\n", v.fval);
+    return 0;
+}

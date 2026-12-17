@@ -1,0 +1,40 @@
+module builtins_test;
+
+import stdio { printf }
+import builtin { clz, ctz, popcount, ffs, parity, clrsb, clz64, ctz64, popcount64, ffs64, parity64, clrsb64 }
+
+type Link struct {
+    i32 tag;
+}
+
+type Item struct {
+    i64 id;
+    Link link;
+    i32 payload;
+}
+
+fn void log_msg(const char* func @(auto_func), u32 line @(auto_line), const char* msg) {
+    printf("auto: %s:%d %s\n", func, line, msg);
+}
+
+public fn i32 main() {
+    Item it = { .id = 999, .link = { .tag = 7 }, .payload = 42 }
+    Link* lp = &it.link;
+    Item* back = to_container(Item, link, lp);
+    assert(back == &it);
+    assert(back.payload == 42);
+
+    printf("meta: sz=%d off=%d id=%d pay=%d\n",
+           sizeof(Item), offsetof(Item, link), back.id, back.payload);
+
+    u32 x32 = 0x00108000;
+    u64 x64 = 0x0001000000000080;
+    printf("b32: clz=%d ctz=%d pop=%d ffs=%d par=%d clrsb=%d\n",
+           clz(x32), ctz(x32), popcount(x32), ffs((i32)x32), parity(x32), clrsb(-16));
+    printf("b64: clz=%d ctz=%d pop=%d ffs=%d par=%d clrsb=%d\n",
+           clz64(x64), ctz64(x64), popcount64(x64), ffs64((i64)x64), parity64(x64), clrsb64(-16));
+    printf("ffs0: %d %d\n", ffs(0), ffs64(0));
+
+    log_msg("hello");
+    return 0;
+}

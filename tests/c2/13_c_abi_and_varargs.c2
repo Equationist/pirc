@@ -1,0 +1,55 @@
+module varargs_test;
+
+import stdio { printf, snprintf, vsnprintf }
+import c_errno { errno, EINVAL }
+
+fn i32 sum_va(i32 count, va_list ap) {
+    i32 total = 0;
+    for (i32 i = 0; i < count; i++) {
+        total += va_arg(ap, i32);
+    }
+    return total;
+}
+
+fn i32 sum_ints(i32 count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    i32 res = sum_va(count, ap);
+    va_end(ap);
+    return res;
+}
+
+fn i32 fmt_into(char* buf, usize cap, const char* fmt @(printf_format), ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    i32 n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+fn f64 sum_mixed(i32 n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    f64 total = 0.0;
+    for (i32 i = 0; i < n; i++) {
+        i32 k = va_arg(ap, i32);
+        f64 v = va_arg(ap, f64);
+        total += (f64)k * v;
+    }
+    va_end(ap);
+    return total;
+}
+
+public fn i32 main() {
+    i32 s = sum_ints(5, 10, 20, 30, 40, 50);
+    f64 m = sum_mixed(2, 3, 1.5, 4, 2.25);
+    char[64] buf;
+    i32 len = fmt_into(buf, countof(buf), "val=%d str=%s", 77, "ok");
+
+    errno = EINVAL;
+    i32 e = errno;
+    errno = 0;
+
+    printf("sum=%d mixed=%.2f fmt=[%s](%d) errno=%d\n", s, m, buf, len, e);
+    return 0;
+}

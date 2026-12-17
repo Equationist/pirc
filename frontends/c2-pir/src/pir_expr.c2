@@ -1,0 +1,1386 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module pir_gen;
+
+import ast { * }
+import string_buffer { StringBuf }
+import value_type { Value }
+
+import stdio { fprintf, stderr, snprintf }
+import stdlib { calloc, free }
+import string { strcmp, strncmp }
+
+/* =========================================================================
+ * Struct Member Lookup Helper (handles nested anonymous structs/unions)
+ * ========================================================================= */
+
+fn bool find_member_layout(const StructTypeDecl* std, u32 name_idx, u32* out_off, StructMemberLayout* out_ml, Decl** out_decl) {
+    u32 count = std.getNumMembers();
+    Decl** members = ((StructTypeDecl*)std).getMembers();
+    const StructLayout* layout = std.getLayout();
+
+    for (u32 i = 0; i < count; i++) {
+        Decl* d = members[i];
+        u32 mname = d.getNameIdx();
+        u32 moff = std.isUnion() ? 0 : layout.members[i].offset;
+
+        if (mname == name_idx) {
+            *out_off += moff;
+            *out_ml = layout.members[i];
+            if (std.isUnion()) out_ml.offset = 0;
+            *out_decl = d;
+            return true;
+        }
+        if (mname == 0 && d.isStructType()) {
+            const StructTypeDecl* sub = (const StructTypeDecl*)d;
+            u32 sub_off = *out_off + moff;
+            if (find_member_layout(sub, name_idx, &sub_off, out_ml, out_decl)) {
+                *out_off = sub_off;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* =========================================================================
+ * Member Base Helper (for both MemberExpr lvalues and TypeFunc calls)
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_decl_lvalue(PirFunc* f, Decl* d) {
+    PirVal v = {}
+    if (!d) return v;
+
+    if (d.isFunction()) {
+        FunctionDecl* fd = (FunctionDecl*)d;
+        if (!fd.getBody()) f.ctx.ensure_extern_func(fd);
+        const char* sym = f.ctx.decl_sym(d);
+        i32 r = f.new_reg();
+        f.body_buf.print("    %%v%d = addr ", r);
+        emit_sym(f.body_buf, sym);
+        f.body_buf.add1('\n');
+        v.reg = r;
+        v.qt = d.getType();
+        v.is_addr = false;
+        return v;
+    }
+
+    if (d.isVariable()) {
+        VarDecl* vd = (VarDecl*)d;
+        if (vd.isStatic()) {
+            PirLocalInfo* info = f.get_or_create_local(vd, 0);
+            i32 r = f.new_reg();
+            f.body_buf.print("    %%v%d = addr ", r);
+            emit_sym(f.body_buf, info.static_global_name);
+            f.body_buf.add1('\n');
+            v.reg = r;
+            v.qt = d.getType();
+            v.is_addr = true;
+            return v;
+        }
+        if (vd.isGlobal()) {
+            // External const scalar defines (like c_errno.EINVAL = 22) have no linker symbol; emit as constant
+            QualType vqt = d.getType();
+            if (d.isExternal() && vd.getInit() && vqt.isConst() && !vqt.isVolatile() && !vd.isAddrUsed() &&
+                (type_is_scalar_int(vqt) || type_is_float(vqt))) {
+                Value cv = ast.evalExpr(vd.getInit());
+                if (!cv.isError()) {
+                    v.qt = vqt;
+                    v.is_addr = false;
+                    if (type_is_bool(vqt)) {
+                        v.reg = f.emit_const_int("i8", cv.as_bool() ? 1 : 0);
+                    } else if (type_is_float(vqt)) {
+                        v.reg = f.new_reg();
+                        f.body_buf.print("    %%v%d = const.%s ", v.reg, f.ctx.scalar_type_str(vqt));
+                        emit_float_bits(f.body_buf, cv.toFloat(), type_is_f32(vqt));
+                        f.body_buf.add1('\n');
+                    } else {
+                        v.reg = f.emit_const_uint(f.ctx.scalar_type_str(vqt), cv.as_u64());
+                    }
+                    return v;
+                }
+            }
+            u32 cname = d.getCName();
+            if (cname) {
+                char[64] err_fn;
+                if (is_c_errno_deref_cname(f.ctx.astPool.idx2str(cname), err_fn, countof(err_fn))) {
+                    f.ctx.ensure_extern_c_func(err_fn, "() : ptr, cc \"c\"");
+                    i32 r = f.new_reg();
+                    f.body_buf.print("    %%v%d = call ", r);
+                    emit_sym(f.body_buf, err_fn);
+                    f.body_buf.add("()\n");
+                    v.reg = r;
+                    v.qt = d.getType();
+                    v.is_addr = true;
+                    return v;
+                }
+            }
+            if (d.isExternal() && d.getModule() && d.getModule().isForeign()) {
+                f.ctx.ensure_extern_global(vd);
+            } else {
+                // Ensure non-external global is defined (in case it wasn't reached in pass 1)
+                f.ctx.emit_global_def(vd, nil, false);
+            }
+            const char* sym = f.ctx.decl_sym(d);
+            i32 r = f.new_reg();
+            f.body_buf.print("    %%v%d = addr ", r);
+            emit_sym(f.body_buf, sym);
+            f.body_buf.add1('\n');
+            v.reg = r;
+            v.qt = d.getType();
+            v.is_addr = true;
+            return v;
+        }
+        // Local variable or parameter
+        PirLocalInfo* info = f.get_or_create_local(vd, 0);
+        v.reg = info.slot_reg;
+        v.qt = d.getType();
+        v.is_addr = true;
+        return v;
+    }
+
+    return v;
+}
+
+fn PirVal PirFunc.emit_member_base(PirFunc* f, const MemberExpr* m) {
+    if (m.hasExpr()) {
+        Expr* base = m.getBaseExpr();
+        if (base.isMember()) {
+            return f.emit_lvalue(base);
+        }
+        if (base.isLValue() || type_is_aggregate(base.getType())) {
+            return f.emit_lvalue(base);
+        }
+        return f.emit_expr(base);
+    }
+    Decl* d0 = m.getDecl(0);
+    if (!d0) return pir_val_void();
+    return f.emit_decl_lvalue(d0);
+}
+
+/* =========================================================================
+ * LValue Emission
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
+    e = unwrap_const_expr(e);
+    if (!e) return pir_val_void();
+
+    switch (e.getKind()) {
+    case Identifier: {
+        const IdentifierExpr* id = (const IdentifierExpr*)e;
+        return f.emit_decl_lvalue(id.getDecl());
+    }
+    case Member: {
+        const MemberExpr* m = (const MemberExpr*)e;
+        switch (m.getKind()) {
+        case Module:
+        case StaticTypeFunc:
+            return f.emit_decl_lvalue(m.getFullDecl());
+        case StructMember: {
+            PirVal base = f.emit_member_base(m);
+            QualType base_qt = base.qt;
+            i32 struct_ptr = base.reg;
+
+            const Type* bt = canon_type(base_qt);
+            if (bt && bt.getKind() == Pointer) {
+                if (base.is_addr) {
+                    struct_ptr = f.emit_load_scalar(base.reg, base_qt, false);
+                }
+                base_qt = ((const PointerType*)bt).getInner();
+                bt = canon_type(base_qt);
+            } else if (!base.is_addr) {
+                PirVal ba = f.to_addr(base);
+                struct_ptr = ba.reg;
+            }
+
+            if (!bt || bt.getKind() != Struct) {
+                PirVal err = {}
+                err.reg = struct_ptr;
+                err.qt = e.getType();
+                err.is_addr = true;
+                return err;
+            }
+
+            const StructTypeDecl* std = ((const StructType*)bt).getDecl();
+            Decl* mem_decl = m.getDecl(1);
+            u32 off = 0;
+            StructMemberLayout ml = {}
+            Decl* found_decl = nil;
+            if (mem_decl) {
+                find_member_layout(std, mem_decl.getNameIdx(), &off, &ml, &found_decl);
+            }
+
+            PirVal res = {}
+            res.reg = f.emit_ptr_offset(struct_ptr, (i64)off);
+            res.qt = found_decl ? found_decl.getType() : e.getType();
+            res.is_addr = true;
+            u32 nat_al = f.ctx.type_align(res.qt);
+            if (std.isPacked() || base.align_override == 1 || (nat_al > 1 && (off % nat_al) != 0)) {
+                res.align_override = 1;
+            }
+            if (ml.is_bitfield) {
+                res.is_bf = true;
+                res.bf_bit_off = ml.bitfield_offset;
+                res.bf_bit_width = ml.bitfield_width;
+                res.bf_signed = ml.bitfield_signed != 0;
+            }
+            return res;
+        }
+        default:
+            return f.to_addr(f.emit_expr(e));
+        }
+    }
+    case ArraySubscript: {
+        const ArraySubscriptExpr* ase = (const ArraySubscriptExpr*)e;
+        if (ase.getIndex().isBitOffset()) {
+            return f.emit_bit_offset(ase.getBase(), (const BitOffsetExpr*)ase.getIndex(), e.getType());
+        }
+        Expr* base_e = ase.getBase();
+        Expr* idx_e = ase.getIndex();
+
+        PirVal base_v;
+        const Type* bt = canon_type(base_e.getType());
+        if (bt && bt.getKind() == Array) {
+            base_v = f.emit_lvalue(base_e);
+        } else {
+            base_v = f.rvalue(f.emit_expr(base_e));
+        }
+
+        PirVal idx_v = f.rvalue(f.emit_expr(idx_e));
+        u32 esz = f.ctx.type_size(e.getType());
+
+        i32 off_reg = idx_v.reg;
+        u32 idx_sz = f.ctx.type_size(idx_v.qt);
+        if (idx_sz != (u32)f.ctx.ptr_bytes) {
+            off_reg = f.new_reg();
+            if (idx_sz < (u32)f.ctx.ptr_bytes) {
+                f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
+                                 off_reg, type_is_signed(idx_v.qt) ? "sext" : "zext",
+                                 f.ctx.iptr_ty, idx_v.reg);
+            } else {
+                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", off_reg, f.ctx.iptr_ty, idx_v.reg);
+            }
+        }
+        if (esz != 1) {
+            i32 scaled = f.new_reg();
+            f.body_buf.print("    %%v%d = mul.%s %%v%d, %d\n", scaled, f.ctx.iptr_ty, off_reg, esz);
+            off_reg = scaled;
+        }
+
+        PirVal res = {}
+        res.reg = f.emit_ptr_add_reg(base_v.reg, off_reg);
+        res.qt = e.getType();
+        res.is_addr = true;
+        return res;
+    }
+    case UnaryOperator: {
+        const UnaryOperator* u = (const UnaryOperator*)e;
+        if (u.getOpcode() == Deref) {
+            PirVal pv = f.rvalue(f.emit_expr(u.getInner()));
+            PirVal res = {}
+            res.reg = pv.reg;
+            res.qt = e.getType();
+            res.is_addr = true;
+            return res;
+        }
+        return f.to_addr(f.emit_expr(e));
+    }
+    case ImplicitCast: {
+        const ImplicitCastExpr* ic = (const ImplicitCastExpr*)e;
+        if (ic.getKind() == LValueToRValue || ic.getKind() == ArrayToPointerDecay || ic.getKind() == BitCast) {
+            return f.emit_lvalue(ic.getInner());
+        }
+        return f.to_addr(f.emit_expr(e));
+    }
+    case StringLiteral: {
+        PirVal sv = f.emit_expr(e);
+        sv.is_addr = true;
+        return sv;
+    }
+    default:
+        return f.to_addr(f.emit_expr(e));
+    }
+}
+
+/* =========================================================================
+ * BitOffset `a[high:low]` Lowering
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_bit_offset(PirFunc* f, const Expr* base, const BitOffsetExpr* bo, QualType res_qt) {
+    PirVal bv = f.rvalue(f.emit_expr(base));
+    QualType bqt = base.getType();
+    u32 bsz = f.ctx.type_size(bqt);
+    i32 max_bit = (i32)(bsz * 8) - 1;
+    i32 high_bit = bo.getHighBit();
+    i32 low_bit = bo.getLowBit();
+
+    if (low_bit == 0 && high_bit >= max_bit) {
+        return f.coerce_scalar(bv, res_qt);
+    }
+
+    // Widen base to i64 (unsigned) for clean shift & mask
+    i32 v64 = bv.reg;
+    if (bsz < 8) {
+        v64 = f.new_reg();
+        f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", v64, bv.reg);
+    }
+
+    i32 cur = v64;
+    if (low_bit >= 0 && high_bit >= 0) {
+        if (low_bit > 0) {
+            i32 t = f.new_reg();
+            f.body_buf.print("    %%v%d = shr.i64 %%v%d, %d\n", t, cur, low_bit);
+            cur = t;
+        }
+        if (high_bit < max_bit) {
+            u32 width = (u32)(high_bit - low_bit + 1);
+            u64 mask = (width >= 64) ? ~((u64)0) : (((u64)1 << width) - 1);
+            i32 t = f.new_reg();
+            f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", t, cur, mask);
+            cur = t;
+        }
+    } else {
+        // Dynamic high and/or low: ((v & ((2ULL << high) - 1)) >> low)
+        if (high_bit < max_bit) {
+            if (high_bit >= 0) {
+                u64 mask = ((u64)2 << (u32)high_bit) - 1;
+                i32 t = f.new_reg();
+                f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", t, cur, mask);
+                cur = t;
+            } else {
+                PirVal hv = f.rvalue(f.emit_expr(bo.getLHS()));
+                i32 h64 = hv.reg;
+                if (f.ctx.type_size(hv.qt) < 8) {
+                    h64 = f.new_reg();
+                    f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", h64, hv.reg);
+                }
+                i32 two = f.emit_const_uint("i64", 2);
+                i32 sh = f.new_reg();
+                f.body_buf.print("    %%v%d = shl.i64 %%v%d, %%v%d\n", sh, two, h64);
+                i32 mask_r = f.new_reg();
+                f.body_buf.print("    %%v%d = sub.i64 %%v%d, 1\n", mask_r, sh);
+                i32 t = f.new_reg();
+                f.body_buf.print("    %%v%d = and.i64 %%v%d, %%v%d\n", t, cur, mask_r);
+                cur = t;
+            }
+        }
+        if (low_bit != 0) {
+            if (low_bit > 0) {
+                i32 t = f.new_reg();
+                f.body_buf.print("    %%v%d = shr.i64 %%v%d, %d\n", t, cur, low_bit);
+                cur = t;
+            } else {
+                PirVal lv = f.rvalue(f.emit_expr(bo.getRHS()));
+                i32 l64 = lv.reg;
+                if (f.ctx.type_size(lv.qt) < 8) {
+                    l64 = f.new_reg();
+                    f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", l64, lv.reg);
+                }
+                i32 t = f.new_reg();
+                f.body_buf.print("    %%v%d = shr.i64 %%v%d, %%v%d\n", t, cur, l64);
+                cur = t;
+            }
+        }
+    }
+
+    PirVal res = {}
+    const char* rty = f.ctx.scalar_type_str(res_qt);
+    if (strcmp(rty, "i64") == 0) {
+        res.reg = cur;
+    } else {
+        res.reg = f.new_reg();
+        f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", res.reg, rty, cur);
+    }
+    res.qt = res_qt;
+    return res;
+}
+
+/* =========================================================================
+ * Binary Arithmetic / Bitwise / Comparison Core
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_arith_op(PirFunc* f, BinaryOpcode op, PirVal lv, PirVal rv, QualType res_qt) {
+    PirVal out = {}
+    out.qt = res_qt;
+
+    bool l_ptr = type_is_ptr_like(lv.qt);
+    bool r_ptr = type_is_ptr_like(rv.qt);
+
+    // Pointer arithmetic
+    if (l_ptr && !r_ptr && (op == Add || op == Subtract)) {
+        u32 esz = 1;
+        const Type* pt = canon_type(lv.qt);
+        if (pt && pt.getKind() == Pointer) {
+            esz = f.ctx.type_size(((const PointerType*)pt).getInner());
+            if (esz == 0) esz = 1;
+        }
+        i32 idx_r = rv.reg;
+        u32 rsz = f.ctx.type_size(rv.qt);
+        if (rsz != (u32)f.ctx.ptr_bytes) {
+            idx_r = f.new_reg();
+            if (rsz < (u32)f.ctx.ptr_bytes) {
+                f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
+                                 idx_r, type_is_signed(rv.qt) ? "sext" : "zext",
+                                 f.ctx.iptr_ty, rv.reg);
+            } else {
+                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", idx_r, f.ctx.iptr_ty, rv.reg);
+            }
+        }
+        if (op == Subtract) {
+            i32 neg = f.new_reg();
+            f.body_buf.print("    %%v%d = sub.%s 0, %%v%d\n", neg, f.ctx.iptr_ty, idx_r);
+            idx_r = neg;
+        }
+        if (esz != 1) {
+            i32 sc = f.new_reg();
+            f.body_buf.print("    %%v%d = mul.%s %%v%d, %d\n", sc, f.ctx.iptr_ty, idx_r, esz);
+            idx_r = sc;
+        }
+        out.reg = f.emit_ptr_add_reg(lv.reg, idx_r);
+        return out;
+    }
+
+    if (!l_ptr && r_ptr && op == Add) {
+        return f.emit_arith_op(Add, rv, lv, res_qt);
+    }
+
+    if (l_ptr && r_ptr && op == Subtract) {
+        u32 esz = 1;
+        const Type* pt = canon_type(lv.qt);
+        if (pt && pt.getKind() == Pointer) {
+            esz = f.ctx.type_size(((const PointerType*)pt).getInner());
+            if (esz == 0) esz = 1;
+        }
+        i32 p1 = f.new_reg();
+        i32 p2 = f.new_reg();
+        i32 diff = f.new_reg();
+        f.body_buf.print("    %%v%d = ptrtoint.%s %%v%d\n", p1, f.ctx.iptr_ty, lv.reg);
+        f.body_buf.print("    %%v%d = ptrtoint.%s %%v%d\n", p2, f.ctx.iptr_ty, rv.reg);
+        f.body_buf.print("    %%v%d = sub.%s %%v%d, %%v%d\n", diff, f.ctx.iptr_ty, p1, p2);
+        if (esz > 1) {
+            i32 q = f.new_reg();
+            f.body_buf.print("    %%v%d = div_s.%s %%v%d, %d\n", q, f.ctx.iptr_ty, diff, esz);
+            diff = q;
+        }
+        PirVal dv = {}
+        dv.reg = diff;
+        dv.qt = getBuiltinQT(ISize);
+        return f.coerce_scalar(dv, res_qt);
+    }
+
+    // Comparisons
+    if (op >= LessThan && op <= NotEqual) {
+        i32 r = f.new_reg();
+        if (l_ptr || r_ptr) {
+            const char* cop = "cmp_eq";
+            switch (op) {
+            case Equal:        cop = "cmp_eq"; break;
+            case NotEqual:     cop = "cmp_ne"; break;
+            case LessThan:     cop = "cmp_lt_u"; break;
+            case LessEqual:    cop = "cmp_le_u"; break;
+            case GreaterThan:  cop = "cmp_gt_u"; break;
+            case GreaterEqual: cop = "cmp_ge_u"; break;
+            default: break;
+            }
+            f.body_buf.print("    %%v%d = %s.ptr %%v%d, %%v%d\n", r, cop, lv.reg, rv.reg);
+        } else if (type_is_float(lv.qt) || type_is_float(rv.qt)) {
+            QualType cqt = (type_is_f32(lv.qt) && type_is_f32(rv.qt)) ? lv.qt : getBuiltinQT(Float64);
+            PirVal cl = f.coerce_scalar(lv, cqt);
+            PirVal cr = f.coerce_scalar(rv, cqt);
+            const char* cop = "fcmp_oeq";
+            switch (op) {
+            case Equal:        cop = "fcmp_oeq"; break;
+            case NotEqual:     cop = "fcmp_une"; break;
+            case LessThan:     cop = "fcmp_olt"; break;
+            case LessEqual:    cop = "fcmp_ole"; break;
+            case GreaterThan:  cop = "fcmp_ogt"; break;
+            case GreaterEqual: cop = "fcmp_oge"; break;
+            default: break;
+            }
+            f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n",
+                             r, cop, f.ctx.scalar_type_str(cqt), cl.reg, cr.reg);
+        } else {
+            // Integer comparison: widen to common width
+            u32 lsz = f.ctx.type_size(lv.qt);
+            u32 rsz = f.ctx.type_size(rv.qt);
+            QualType cqt = (lsz >= rsz) ? lv.qt : rv.qt;
+            // If equal width and either unsigned, use unsigned
+            if (lsz == rsz && !type_is_signed(rv.qt)) cqt = rv.qt;
+            PirVal cl = f.coerce_scalar(lv, cqt);
+            PirVal cr = f.coerce_scalar(rv, cqt);
+            bool is_s = type_is_signed(cqt);
+            const char* cop = "cmp_eq";
+            switch (op) {
+            case Equal:        cop = "cmp_eq"; break;
+            case NotEqual:     cop = "cmp_ne"; break;
+            case LessThan:     cop = is_s ? "cmp_lt_s" : "cmp_lt_u"; break;
+            case LessEqual:    cop = is_s ? "cmp_le_s" : "cmp_le_u"; break;
+            case GreaterThan:  cop = is_s ? "cmp_gt_s" : "cmp_gt_u"; break;
+            case GreaterEqual: cop = is_s ? "cmp_ge_s" : "cmp_ge_u"; break;
+            default: break;
+            }
+            f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n",
+                             r, cop, f.ctx.scalar_type_str(cqt), cl.reg, cr.reg);
+        }
+        out.reg = r;
+        out.qt = res_qt;
+        return out;
+    }
+
+    // Floating-point arithmetic
+    if (type_is_float(res_qt)) {
+        PirVal cl = f.coerce_scalar(lv, res_qt);
+        PirVal cr = f.coerce_scalar(rv, res_qt);
+        const char* fty = f.ctx.scalar_type_str(res_qt);
+        const char* ins = "fadd";
+        switch (op) {
+        case Add:      ins = "fadd"; break;
+        case Subtract: ins = "fsub"; break;
+        case Multiply: ins = "fmul"; break;
+        case Divide:   ins = "fdiv"; break;
+        default: break;
+        }
+        out.reg = f.new_reg();
+        f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n", out.reg, ins, fty, cl.reg, cr.reg);
+        return out;
+    }
+
+    // Integer arithmetic / bitwise / shifts
+    PirVal cl = f.coerce_scalar(lv, res_qt);
+    PirVal cr = f.coerce_scalar(rv, res_qt);
+    const char* ity = f.ctx.scalar_type_str(res_qt);
+    bool is_s = type_is_signed(res_qt);
+    const char* ins = "add";
+    switch (op) {
+    case Add:        ins = "add"; break;
+    case Subtract:   ins = "sub"; break;
+    case Multiply:   ins = "mul"; break;
+    case Divide:     ins = is_s ? "div_s" : "div_u"; break;
+    case Remainder:  ins = is_s ? "rem_s" : "rem_u"; break;
+    case And:        ins = "and"; break;
+    case Or:         ins = "or"; break;
+    case Xor:        ins = "xor"; break;
+    case ShiftLeft:  ins = "shl"; break;
+    case ShiftRight: ins = is_s ? "sar" : "shr"; break;
+    default: break;
+    }
+    out.reg = f.new_reg();
+    f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n", out.reg, ins, ity, cl.reg, cr.reg);
+    return out;
+}
+
+fn BinaryOpcode compound_to_base_op(BinaryOpcode op) {
+    switch (op) {
+    case MulAssign: return Multiply;
+    case DivAssign: return Divide;
+    case RemAssign: return Remainder;
+    case AddAssign: return Add;
+    case SubAssign: return Subtract;
+    case ShlAssign: return ShiftLeft;
+    case ShrAssign: return ShiftRight;
+    case AndAssign: return And;
+    case XorAssign: return Xor;
+    case OrAssign:  return Or;
+    default:        return Add;
+    }
+}
+
+/* =========================================================================
+ * Builtin Compiler Intrinsics (__builtin_clz, ctz, popcount, ffs, clrsb, parity, va_start, va_end)
+ * ========================================================================= */
+
+fn bool PirFunc.try_emit_compiler_builtin(PirFunc* f, const char* sym, const CallExpr* call, PirVal* out) {
+    u32 nargs = call.getNumArgs();
+    Expr** args = ((CallExpr*)call).getArgs();
+
+    if (strcmp(sym, "va_start") == 0) {
+        if (nargs >= 1) {
+            PirVal ap = f.emit_lvalue(args[0]);
+            f.body_buf.print("    va_start %%v%d\n", ap.reg);
+        }
+        *out = pir_val_void();
+        return true;
+    }
+    if (strcmp(sym, "va_end") == 0) {
+        if (nargs >= 1) {
+            PirVal ap = f.emit_lvalue(args[0]);
+            f.body_buf.print("    va_end %%v%d\n", ap.reg);
+        }
+        *out = pir_val_void();
+        return true;
+    }
+
+    if (strncmp(sym, "__builtin_", 10) != 0 || nargs != 1) return false;
+    const char* bn = sym + 10;
+
+    bool is64 = false;
+    const char* base_op = nil;
+    if (strcmp(bn, "clz") == 0) { base_op = "clz"; is64 = false; }
+    if (strcmp(bn, "clzl") == 0 || strcmp(bn, "clzll") == 0) { base_op = "clz"; is64 = true; }
+    if (strcmp(bn, "ctz") == 0) { base_op = "ctz"; is64 = false; }
+    if (strcmp(bn, "ctzl") == 0 || strcmp(bn, "ctzll") == 0) { base_op = "ctz"; is64 = true; }
+    if (strcmp(bn, "popcount") == 0) { base_op = "popcnt"; is64 = false; }
+    if (strcmp(bn, "popcountl") == 0 || strcmp(bn, "popcountll") == 0) { base_op = "popcnt"; is64 = true; }
+    if (strcmp(bn, "ffs") == 0) { base_op = "ffs"; is64 = false; }
+    if (strcmp(bn, "ffsl") == 0 || strcmp(bn, "ffsll") == 0) { base_op = "ffs"; is64 = true; }
+    if (strcmp(bn, "parity") == 0) { base_op = "parity"; is64 = false; }
+    if (strcmp(bn, "parityl") == 0 || strcmp(bn, "parityll") == 0) { base_op = "parity"; is64 = true; }
+    if (strcmp(bn, "clrsb") == 0) { base_op = "clrsb"; is64 = false; }
+    if (strcmp(bn, "clrsbl") == 0 || strcmp(bn, "clrsbll") == 0) { base_op = "clrsb"; is64 = true; }
+    if (!base_op) return false;
+
+    QualType arg_qt = is64 ? getBuiltinQT(UInt64) : getBuiltinQT(UInt32);
+    const char* ity = is64 ? "i64" : "i32";
+    u32 bits = is64 ? 64 : 32;
+
+    PirVal av = f.coerce_scalar(f.emit_expr(args[0]), arg_qt);
+    i32 res_r = 0;
+
+    if (strcmp(base_op, "clz") == 0 || strcmp(base_op, "ctz") == 0 || strcmp(base_op, "popcnt") == 0) {
+        i32 t = f.new_reg();
+        f.body_buf.print("    %%v%d = %s.%s %%v%d\n", t, base_op, ity, av.reg);
+        if (is64) {
+            res_r = f.new_reg();
+            f.body_buf.print("    %%v%d = trunc.i32 %%v%d\n", res_r, t);
+        } else {
+            res_r = t;
+        }
+    } else if (strcmp(base_op, "parity") == 0) {
+        i32 p = f.new_reg();
+        f.body_buf.print("    %%v%d = popcnt.%s %%v%d\n", p, ity, av.reg);
+        i32 p32 = p;
+        if (is64) {
+            p32 = f.new_reg();
+            f.body_buf.print("    %%v%d = trunc.i32 %%v%d\n", p32, p);
+        }
+        res_r = f.new_reg();
+        f.body_buf.print("    %%v%d = and.i32 %%v%d, 1\n", res_r, p32);
+    } else if (strcmp(base_op, "ffs") == 0) {
+        i32 is_z = f.new_reg();
+        f.body_buf.print("    %%v%d = cmp_eq.%s %%v%d, 0\n", is_z, ity, av.reg);
+        i32 tz = f.new_reg();
+        f.body_buf.print("    %%v%d = ctz.%s %%v%d\n", tz, ity, av.reg);
+        i32 tz32 = tz;
+        if (is64) {
+            tz32 = f.new_reg();
+            f.body_buf.print("    %%v%d = trunc.i32 %%v%d\n", tz32, tz);
+        }
+        i32 plus1 = f.new_reg();
+        f.body_buf.print("    %%v%d = add.i32 %%v%d, 1\n", plus1, tz32);
+        res_r = f.new_reg();
+        f.body_buf.print("    %%v%d = select.i32 %%v%d, 0, %%v%d\n", res_r, is_z, plus1);
+    } else {
+        // clrsb(x): mask = x >>s (bits-1); y = x ^ mask; y == 0 ? (bits-1) : clz(y) - 1
+        i32 mask = f.new_reg();
+        f.body_buf.print("    %%v%d = sar.%s %%v%d, %d\n", mask, ity, av.reg, bits - 1);
+        i32 y = f.new_reg();
+        f.body_buf.print("    %%v%d = xor.%s %%v%d, %%v%d\n", y, ity, av.reg, mask);
+        i32 is_z = f.new_reg();
+        f.body_buf.print("    %%v%d = cmp_eq.%s %%v%d, 0\n", is_z, ity, y);
+        i32 lz = f.new_reg();
+        f.body_buf.print("    %%v%d = clz.%s %%v%d\n", lz, ity, y);
+        i32 lz32 = lz;
+        if (is64) {
+            lz32 = f.new_reg();
+            f.body_buf.print("    %%v%d = trunc.i32 %%v%d\n", lz32, lz);
+        }
+        i32 m1 = f.new_reg();
+        f.body_buf.print("    %%v%d = sub.i32 %%v%d, 1\n", m1, lz32);
+        res_r = f.new_reg();
+        f.body_buf.print("    %%v%d = select.i32 %%v%d, %d, %%v%d\n", res_r, is_z, bits - 1, m1);
+    }
+
+    PirVal rv = {}
+    rv.reg = res_r;
+    rv.qt = getBuiltinQT(Int32);
+    *out = f.coerce_scalar(rv, ((const Expr*)call).getType());
+    return true;
+}
+
+/* =========================================================================
+ * Call Expression Lowering
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_call_expr(PirFunc* f, const CallExpr* call) {
+    Expr* func_e = call.getFunc();
+    FunctionDecl* direct_fd = nil;
+    FunctionDecl* proto_fd = nil;
+    i32 fn_ptr_reg = 0;
+
+    bool has_self = false;
+    PirVal self_val = pir_val_void();
+
+    if (call.isTemplateCall()) {
+        QualType fqt = func_e.getType();
+        FunctionType* ft = fqt.getFunctionTypeOrNil();
+        FunctionDecl* tmpl_fd = ft.getDecl();
+        u32 idx = call.getTemplateIdx();
+        ast.Module* cur_mod = f.decl.getInstanceModule();
+        if (!cur_mod) cur_mod = f.decl.asDecl().getModule();
+        FunctionDecl* inst = cur_mod.getInstance(tmpl_fd, idx);
+        if (inst) {
+            f.ctx.queue_template_instance(inst);
+            direct_fd = inst;
+            proto_fd = inst;
+        }
+    } else {
+        Expr* raw_fn = (Expr*)unwrap_const_expr(func_e);
+        if (raw_fn.isImplicitCast()) {
+            raw_fn = ((const ImplicitCastExpr*)raw_fn).getInner();
+        }
+        if (call.isTypeFunc()) {
+            MemberExpr* m = (MemberExpr*)raw_fn;
+            Decl* dest = m.getFullDecl();
+            if (dest && dest.isFunction()) {
+                direct_fd = (FunctionDecl*)dest;
+                proto_fd = direct_fd;
+            }
+            // Evaluate `self` with MemberConversion (None / Addr / Deref)
+            PirVal base = f.emit_member_base(m);
+            switch (m.getConversion()) {
+            case None:
+                if (type_is_aggregate(base.qt)) {
+                    self_val = f.to_addr(base);
+                } else {
+                    self_val = f.rvalue(base);
+                }
+                break;
+            case Addr:
+                PirVal ba = f.to_addr(base);
+                self_val.reg = ba.reg;
+                self_val.qt = proto_fd ? proto_fd.getParams()[0].asDecl().getType() : getBuiltinQT(USize);
+                self_val.is_addr = false;
+                break;
+            case Deref:
+                PirVal bp = f.rvalue(base);
+                QualType inner_qt = bp.qt;
+                const Type* bpt = canon_type(bp.qt);
+                if (bpt && bpt.getKind() == Pointer) inner_qt = ((const PointerType*)bpt).getInner();
+                PirVal deref_v = {}
+                deref_v.reg = bp.reg;
+                deref_v.qt = inner_qt;
+                deref_v.is_addr = true;
+                self_val = type_is_aggregate(inner_qt) ? deref_v : f.rvalue(deref_v);
+                break;
+            }
+            has_self = true;
+        } else {
+            // Check direct call vs indirect call through function pointer
+            if (raw_fn.getKind() == Identifier) {
+                Decl* d = ((const IdentifierExpr*)raw_fn).getDecl();
+                if (d && d.isFunction()) {
+                    direct_fd = (FunctionDecl*)d;
+                    proto_fd = direct_fd;
+                }
+            } else if (raw_fn.getKind() == Member) {
+                const MemberExpr* m = (const MemberExpr*)raw_fn;
+                if (m.getKind() == Module || m.getKind() == StaticTypeFunc) {
+                    Decl* d = m.getFullDecl();
+                    if (d && d.isFunction()) {
+                        direct_fd = (FunctionDecl*)d;
+                        proto_fd = direct_fd;
+                    }
+                }
+            }
+            if (!direct_fd) {
+                PirVal fv = f.rvalue(f.emit_expr(func_e));
+                fn_ptr_reg = fv.reg;
+                const Type* ct = canon_type(func_e.getType());
+                if (ct && ct.getKind() == Pointer) {
+                    ct = canon_type(((const PointerType*)ct).getInner());
+                }
+                if (ct && ct.getKind() == Function) {
+                    proto_fd = ((const FunctionType*)ct).getDecl();
+                }
+            }
+        }
+    }
+
+    // Intercept compiler builtins & varargs intrinsics
+    if (direct_fd) {
+        const char* dsym = f.ctx.decl_sym(direct_fd.asDecl());
+        PirVal bi_out = pir_val_void();
+        if (f.try_emit_compiler_builtin(dsym, call, &bi_out)) {
+            return bi_out;
+        }
+        if (!direct_fd.getBody()) {
+            f.ctx.ensure_extern_func(direct_fd);
+        }
+    }
+
+    u32 call_nargs = call.getNumArgs();
+    Expr** call_args = ((CallExpr*)call).getArgs();
+    u32 total_args = call_nargs + (has_self ? 1 : 0);
+
+    u32 fixed_params = proto_fd ? proto_fd.getNumParams() : total_args;
+    VarDecl** pdecls = proto_fd ? proto_fd.getParams() : nil;
+    bool is_variadic = proto_fd ? proto_fd.isVariadic() : false;
+    QualType ret_qt = proto_fd ? proto_fd.getRType() : ((const Expr*)call).getType();
+    bool is_retbuf = type_is_aggregate(ret_qt) && !f.ctx.type_is_zst(ret_qt);
+    bool is_void_ret = type_is_void(ret_qt) || f.ctx.type_is_zst(ret_qt);
+
+    i32* arg_regs = total_args > 0 ? calloc(total_args, sizeof(i32)) : nil;
+    QualType* arg_qts = total_args > 0 ? calloc(total_args, sizeof(QualType)) : nil;
+    bool* arg_skip = total_args > 0 ? calloc(total_args, sizeof(bool)) : nil;
+
+    for (u32 i = 0; i < total_args; i++) {
+        bool is_va = is_variadic && (i >= fixed_params);
+        QualType expected_qt;
+        PirVal av;
+
+        if (has_self && i == 0) {
+            av = self_val;
+            expected_qt = (pdecls && i < fixed_params) ? pdecls[i].asDecl().getType() : av.qt;
+        } else {
+            Expr* ae = call_args[has_self ? (i - 1) : i];
+            expected_qt = (pdecls && i < fixed_params) ? pdecls[i].asDecl().getType() : ae.getType();
+            if (is_va_list_type(f.ctx, expected_qt)) {
+                av = f.emit_lvalue(ae);
+                arg_regs[i] = av.reg;
+                arg_qts[i] = expected_qt;
+                continue;
+            }
+            if (ae.isInitList() && type_is_aggregate(expected_qt)) {
+                i32 slot = f.alloca_type(expected_qt);
+                f.emit_init_into_slot(slot, expected_qt, ae);
+                av.reg = slot;
+                av.qt = expected_qt;
+                av.is_addr = true;
+            } else {
+                av = f.emit_expr(ae);
+            }
+        }
+
+        if (f.ctx.type_is_zst(expected_qt)) {
+            arg_skip[i] = true;
+            continue;
+        }
+
+        if (is_va_list_type(f.ctx, expected_qt)) {
+            PirVal aa = f.to_addr(av);
+            arg_regs[i] = aa.reg;
+            arg_qts[i] = expected_qt;
+        } else if (type_is_aggregate(expected_qt)) {
+            PirVal aa = f.to_addr(av);
+            arg_regs[i] = aa.reg;
+            arg_qts[i] = expected_qt;
+        } else if (is_va) {
+            // C default argument promotions for variadic arguments
+            QualType promo_qt = av.qt;
+            if (type_is_f32(promo_qt)) {
+                promo_qt = getBuiltinQT(Float64);
+            } else if (type_is_scalar_int(promo_qt) && f.ctx.type_size(promo_qt) < 4) {
+                promo_qt = type_is_signed(promo_qt) ? getBuiltinQT(Int32) : getBuiltinQT(UInt32);
+            }
+            PirVal cv = f.coerce_scalar(av, promo_qt);
+            arg_regs[i] = cv.reg;
+            arg_qts[i] = promo_qt;
+        } else {
+            PirVal cv = f.coerce_scalar(av, expected_qt);
+            arg_regs[i] = cv.reg;
+            arg_qts[i] = expected_qt;
+        }
+    }
+
+    i32 retbuf_slot = 0;
+    if (is_retbuf) {
+        retbuf_slot = f.alloca_type(ret_qt);
+    }
+
+    i32 ret_reg = 0;
+    if (!is_retbuf && !is_void_ret) {
+        ret_reg = f.new_reg();
+        f.body_buf.print("    %%v%d = ", ret_reg);
+    } else {
+        f.body_buf.add("    ");
+    }
+
+    if (direct_fd) {
+        f.body_buf.add("call ");
+        emit_sym(f.body_buf, f.ctx.decl_sym(direct_fd.asDecl()));
+    } else {
+        const char* sig_name = f.ctx.ensure_sig(proto_fd);
+        f.body_buf.print("call_indirect @%s, %%v%d", sig_name, fn_ptr_reg);
+    }
+
+    f.body_buf.add1('(');
+    u32 emitted = 0;
+    if (is_retbuf) {
+        f.body_buf.print("%%v%d", retbuf_slot);
+        emitted++;
+    }
+    for (u32 i = 0; i < total_args; i++) {
+        if (arg_skip[i]) continue;
+        if (emitted > 0) f.body_buf.add(", ");
+        bool is_va = is_variadic && (i >= fixed_params);
+        if (is_va) {
+            if (is_va_list_type(f.ctx, arg_qts[i])) {
+                f.body_buf.print("%%v%d: byval(va_list)", arg_regs[i]);
+            } else if (type_is_aggregate(arg_qts[i])) {
+                f.body_buf.print("%%v%d: byval(@%s)", arg_regs[i], f.ctx.agg_type_name(arg_qts[i]));
+            } else {
+                f.body_buf.print("%%v%d: %s", arg_regs[i], f.ctx.scalar_type_str(arg_qts[i]));
+            }
+        } else {
+            f.body_buf.print("%%v%d", arg_regs[i]);
+        }
+        emitted++;
+    }
+    f.body_buf.add(")\n");
+
+    free(arg_regs);
+    free(arg_qts);
+    free(arg_skip);
+
+    if (direct_fd && direct_fd.hasAttrNoReturn()) {
+        f.body_buf.add("    unreachable\n");
+        f.block_live = false;
+    }
+
+    PirVal res = {}
+    if (is_retbuf) {
+        res.reg = retbuf_slot;
+        res.qt = ret_qt;
+        res.is_addr = true;
+    } else if (!is_void_ret) {
+        res.reg = ret_reg;
+        res.qt = ret_qt;
+        res.is_addr = false;
+    }
+    return res;
+}
+
+/* =========================================================================
+ * Main Expression Codegen Dispatch
+ * ========================================================================= */
+
+fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
+    if (!e || !f.block_live) return pir_val_void();
+
+    switch (e.getKind()) {
+    case Paren:
+        return f.emit_expr(((const ParenExpr*)e).getInner());
+    case Alternate:
+        return f.emit_expr(((const AlternateExpr*)e).getGenerated());
+    case NamedArgument:
+        return f.emit_expr(((const NamedArgument*)e).getInner());
+    case IntegerLiteral:
+    case CharLiteral:
+    case BooleanLiteral: {
+        Value v = ast.evalExpr(e);
+        QualType qt = e.getType();
+        PirVal res = {}
+        res.qt = qt;
+        if (type_is_bool(qt)) {
+            res.reg = f.emit_const_int("i8", v.as_bool() ? 1 : 0);
+        } else if (type_is_float(qt)) {
+            res.reg = f.new_reg();
+            f.body_buf.print("    %%v%d = const.%s ", res.reg, f.ctx.scalar_type_str(qt));
+            emit_float_bits(f.body_buf, v.toFloat(), type_is_f32(qt));
+            f.body_buf.add1('\n');
+        } else {
+            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(qt), v.as_u64());
+        }
+        return res;
+    }
+    case FloatLiteral: {
+        Value v = ast.evalExpr(e);
+        QualType qt = e.getType();
+        PirVal res = {}
+        res.reg = f.new_reg();
+        res.qt = qt;
+        f.body_buf.print("    %%v%d = const.%s ", res.reg, f.ctx.scalar_type_str(qt));
+        emit_float_bits(f.body_buf, v.toFloat(), type_is_f32(qt));
+        f.body_buf.add1('\n');
+        return res;
+    }
+    case StringLiteral: {
+        const StringLiteral* sl = (const StringLiteral*)e;
+        const char* txt = f.ctx.astPool.idx2str(sl.getText());
+        const char* sym = f.ctx.intern_string_global((const u8*)txt, sl.getLength(), true);
+        i32 r = f.new_reg();
+        f.body_buf.print("    %%v%d = addr ", r);
+        emit_sym(f.body_buf, sym);
+        f.body_buf.add1('\n');
+        PirVal res = {}
+        res.reg = r;
+        res.qt = e.getType();
+        res.is_addr = false;
+        return res;
+    }
+    case Nil: {
+        i32 r = f.new_reg();
+        f.body_buf.print("    %%v%d = const.ptr null\n", r);
+        PirVal res = {}
+        res.reg = r;
+        res.qt = e.getType();
+        return res;
+    }
+    case Identifier: {
+        const IdentifierExpr* id = (const IdentifierExpr*)e;
+        Decl* d = id.getDecl();
+        if (id.getKind() == EnumConstant || (d && d.isEnumConstant())) {
+            Value v = ast.evalExpr(e);
+            PirVal res = {}
+            res.qt = e.getType();
+            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(res.qt), v.as_u64());
+            return res;
+        }
+        return f.emit_decl_lvalue(d);
+    }
+    case Member: {
+        const MemberExpr* m = (const MemberExpr*)e;
+        if (m.getKind() == EnumConstant) {
+            Value v = ast.evalExpr(e);
+            PirVal res = {}
+            res.qt = e.getType();
+            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(res.qt), v.as_u64());
+            return res;
+        }
+        return f.emit_lvalue(e);
+    }
+    case ArraySubscript: {
+        const ArraySubscriptExpr* ase = (const ArraySubscriptExpr*)e;
+        if (ase.getIndex().isBitOffset()) {
+            return f.emit_bit_offset(ase.getBase(), (const BitOffsetExpr*)ase.getIndex(), e.getType());
+        }
+        return f.emit_lvalue(e);
+    }
+    case InitList: {
+        QualType qt = e.getType();
+        i32 slot = f.alloca_type(qt);
+        f.emit_init_into_slot(slot, qt, e);
+        PirVal res = {}
+        res.reg = slot;
+        res.qt = qt;
+        res.is_addr = true;
+        return res;
+    }
+    case ImplicitCast: {
+        const ImplicitCastExpr* ic = (const ImplicitCastExpr*)e;
+        switch (ic.getKind()) {
+        case ArrayToPointerDecay: {
+            PirVal lv = f.emit_lvalue(ic.getInner());
+            lv.qt = e.getType();
+            lv.is_addr = false;
+            return lv;
+        }
+        case LValueToRValue: {
+            PirVal lv = f.emit_lvalue(ic.getInner());
+            return f.rvalue(lv);
+        }
+        case PointerToBoolean: {
+            PirVal v = f.emit_expr(ic.getInner());
+            PirVal res = {}
+            res.reg = f.to_bool_i8(v);
+            res.qt = e.getType();
+            return res;
+        }
+        case PointerToInteger:
+        case IntegralCast:
+        case BitCast: {
+            PirVal v = f.emit_expr(ic.getInner());
+            return f.coerce_scalar(v, e.getType());
+        }
+        }
+        return f.emit_expr(ic.getInner());
+    }
+    case ExplicitCast: {
+        const ExplicitCastExpr* ec = (const ExplicitCastExpr*)e;
+        PirVal v = f.emit_expr(ec.getInner());
+        return f.coerce_scalar(v, e.getType());
+    }
+    case UnaryOperator: {
+        const UnaryOperator* u = (const UnaryOperator*)e;
+        UnaryOpcode op = u.getOpcode();
+        switch (op) {
+        case AddrOf: {
+            PirVal lv = f.emit_lvalue(u.getInner());
+            PirVal res = {}
+            res.reg = lv.reg;
+            res.qt = e.getType();
+            res.is_addr = false;
+            return res;
+        }
+        case Deref:
+            return f.emit_lvalue(e);
+        case Plus:
+            return f.rvalue(f.emit_expr(u.getInner()));
+        case Minus: {
+            PirVal v = f.coerce_scalar(f.emit_expr(u.getInner()), e.getType());
+            PirVal res = {}
+            res.qt = e.getType();
+            res.reg = f.new_reg();
+            if (type_is_float(res.qt)) {
+                f.body_buf.print("    %%v%d = fneg.%s %%v%d\n", res.reg, f.ctx.scalar_type_str(res.qt), v.reg);
+            } else {
+                f.body_buf.print("    %%v%d = sub.%s 0, %%v%d\n", res.reg, f.ctx.scalar_type_str(res.qt), v.reg);
+            }
+            return res;
+        }
+        case Not: {
+            PirVal v = f.coerce_scalar(f.emit_expr(u.getInner()), e.getType());
+            PirVal res = {}
+            res.qt = e.getType();
+            res.reg = f.new_reg();
+            f.body_buf.print("    %%v%d = xor.%s %%v%d, -1\n", res.reg, f.ctx.scalar_type_str(res.qt), v.reg);
+            return res;
+        }
+        case LNot: {
+            PirVal v = f.emit_expr(u.getInner());
+            i32 b = f.to_bool_i8(v);
+            i32 inv = f.new_reg();
+            f.body_buf.print("    %%v%d = xor.i8 %%v%d, 1\n", inv, b);
+            PirVal res = {}
+            res.reg = inv;
+            res.qt = e.getType();
+            return res;
+        }
+        case PostInc:
+        case PostDec:
+        case PreInc:
+        case PreDec: {
+            bool is_inc = (op == PostInc || op == PreInc);
+            bool is_post = (op == PostInc || op == PostDec);
+            PirVal lv = f.emit_lvalue(u.getInner());
+            PirVal old_v = f.rvalue(lv);
+            PirVal next_v = {}
+            next_v.qt = lv.qt;
+
+            if (type_is_ptr_like(lv.qt)) {
+                u32 esz = 1;
+                const Type* pt = canon_type(lv.qt);
+                if (pt && pt.getKind() == Pointer) {
+                    esz = f.ctx.type_size(((const PointerType*)pt).getInner());
+                    if (esz == 0) esz = 1;
+                }
+                i64 delta = is_inc ? (i64)esz : -(i64)esz;
+                next_v.reg = f.emit_ptr_offset(old_v.reg, delta);
+            } else if (type_is_float(lv.qt)) {
+                i32 one = f.new_reg();
+                const char* fty = f.ctx.scalar_type_str(lv.qt);
+                f.body_buf.print("    %%v%d = const.%s ", one, fty);
+                emit_float_bits(f.body_buf, 1.0, type_is_f32(lv.qt));
+                f.body_buf.add1('\n');
+                next_v.reg = f.new_reg();
+                f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n",
+                                 next_v.reg, is_inc ? "fadd" : "fsub", fty, old_v.reg, one);
+            } else {
+                next_v.reg = f.new_reg();
+                f.body_buf.print("    %%v%d = %s.%s %%v%d, 1\n",
+                                 next_v.reg, is_inc ? "add" : "sub", f.ctx.scalar_type_str(lv.qt), old_v.reg);
+            }
+
+            if (lv.is_bf) {
+                f.emit_store_bitfield(lv, next_v.reg, lv.qt);
+                if (!is_post) {
+                    next_v.reg = f.emit_load_bitfield(lv);
+                }
+            } else {
+                f.emit_store_scalar(next_v.reg, lv.reg, lv.qt, false, lv.align_override);
+            }
+            return is_post ? old_v : next_v;
+        }
+        }
+        return pir_val_void();
+    }
+    case BinaryOperator: {
+        const BinaryOperator* bo = (const BinaryOperator*)e;
+        BinaryOpcode op = bo.getOpcode();
+
+        // Short-circuit logical && and ||
+        if (op == LAnd || op == LOr) {
+            i32 res_slot = f.alloca_bytes(1, 1);
+            i32 rhs_lbl = f.new_lbl();
+            i32 short_lbl = f.new_lbl();
+            i32 join_lbl = f.new_lbl();
+
+            PirVal lv = f.emit_expr(bo.getLHS());
+            i32 lb = f.to_bool_i8(lv);
+            if (op == LAnd) {
+                f.emit_br(lb, rhs_lbl, short_lbl);
+            } else {
+                f.emit_br(lb, short_lbl, rhs_lbl);
+            }
+
+            f.emit_label(short_lbl);
+            i32 sval = f.emit_const_int("i8", op == LAnd ? 0 : 1);
+            f.body_buf.print("    store.i8 %%v%d, %%v%d, align 1\n", sval, res_slot);
+            f.emit_jmp(join_lbl);
+
+            f.emit_label(rhs_lbl);
+            PirVal rv = f.emit_expr(bo.getRHS());
+            i32 rb = f.to_bool_i8(rv);
+            f.body_buf.print("    store.i8 %%v%d, %%v%d, align 1\n", rb, res_slot);
+            f.emit_jmp(join_lbl);
+
+            f.emit_label(join_lbl);
+            i32 loaded = f.new_reg();
+            f.body_buf.print("    %%v%d = load.i8 %%v%d, align 1\n", loaded, res_slot);
+            PirVal res = {}
+            res.reg = loaded;
+            res.qt = e.getType();
+            return res;
+        }
+
+        // Plain assignment
+        if (op == Assign) {
+            PirVal lv = f.emit_lvalue(bo.getLHS());
+            Expr* rhs = bo.getRHS();
+            if (rhs.isInitList() || type_is_aggregate(lv.qt)) {
+                f.emit_init_into_slot(lv.reg, lv.qt, rhs, lv.align_override);
+                return lv;
+            }
+            PirVal rv = f.emit_expr(rhs);
+            PirVal cv = f.coerce_scalar(rv, lv.qt);
+            if (lv.is_bf) {
+                f.emit_store_bitfield(lv, cv.reg, lv.qt);
+                PirVal ret = {}
+                ret.reg = f.emit_load_bitfield(lv);
+                ret.qt = lv.qt;
+                return ret;
+            }
+            f.emit_store_scalar(cv.reg, lv.reg, lv.qt, false, lv.align_override);
+            return cv;
+        }
+
+        // Compound assignment (+=, -=, *=, etc.)
+        if (op > Assign) {
+            PirVal lv = f.emit_lvalue(bo.getLHS());
+            PirVal old_v = f.rvalue(lv);
+            PirVal rv = f.rvalue(f.emit_expr(bo.getRHS()));
+            BinaryOpcode bop = compound_to_base_op(op);
+
+            // Compute in wider/common type if RHS is wider or float (e.g. i32 += f64 or u8 += i32)
+            QualType calc_qt = lv.qt;
+            if (!type_is_ptr_like(lv.qt)) {
+                if (type_is_float(rv.qt) && !type_is_float(lv.qt)) {
+                    calc_qt = rv.qt;
+                } else if (type_is_float(lv.qt) && type_is_float(rv.qt) && f.ctx.type_size(rv.qt) > f.ctx.type_size(lv.qt)) {
+                    calc_qt = rv.qt;
+                } else if (type_is_scalar_int(lv.qt) && type_is_scalar_int(rv.qt) &&
+                           bop != ShiftLeft && bop != ShiftRight &&
+                           f.ctx.type_size(rv.qt) > f.ctx.type_size(lv.qt)) {
+                    calc_qt = rv.qt;
+                }
+            }
+
+            PirVal computed = f.emit_arith_op(bop, old_v, rv, calc_qt);
+            PirVal stored = f.coerce_scalar(computed, lv.qt);
+            if (lv.is_bf) {
+                f.emit_store_bitfield(lv, stored.reg, lv.qt);
+                PirVal ret = {}
+                ret.reg = f.emit_load_bitfield(lv);
+                ret.qt = lv.qt;
+                return ret;
+            }
+            f.emit_store_scalar(stored.reg, lv.reg, lv.qt, false, lv.align_override);
+            return stored;
+        }
+
+        // Regular binary operator
+        PirVal lv = f.rvalue(f.emit_expr(bo.getLHS()));
+        PirVal rv = f.rvalue(f.emit_expr(bo.getRHS()));
+        return f.emit_arith_op(op, lv, rv, e.getType());
+    }
+    case ConditionalOperator: {
+        const ConditionalOperator* co = (const ConditionalOperator*)e;
+        QualType rqt = e.getType();
+        bool is_v = type_is_void(rqt) || f.ctx.type_is_zst(rqt);
+        i32 slot = is_v ? 0 : f.alloca_type(rqt);
+
+        i32 then_lbl = f.new_lbl();
+        i32 else_lbl = f.new_lbl();
+        i32 join_lbl = f.new_lbl();
+
+        PirVal cv = f.emit_expr(co.getCond());
+        i32 b = f.to_bool_i8(cv);
+        f.emit_br(b, then_lbl, else_lbl);
+
+        f.emit_label(then_lbl);
+        if (is_v) {
+            f.emit_expr(co.getLHS());
+        } else {
+            f.emit_init_into_slot(slot, rqt, co.getLHS());
+        }
+        if (f.block_live) f.emit_jmp(join_lbl);
+
+        f.emit_label(else_lbl);
+        if (is_v) {
+            f.emit_expr(co.getRHS());
+        } else {
+            f.emit_init_into_slot(slot, rqt, co.getRHS());
+        }
+        if (f.block_live) f.emit_jmp(join_lbl);
+
+        f.emit_label(join_lbl);
+        if (is_v) return pir_val_void();
+        PirVal res = {}
+        res.reg = slot;
+        res.qt = rqt;
+        res.is_addr = true;
+        return type_is_aggregate(rqt) ? res : f.rvalue(res);
+    }
+    case Builtin: {
+        const BuiltinExpr* b = (const BuiltinExpr*)e;
+        switch (b.getKind()) {
+        case Sizeof:
+        case Countof:
+        case OffsetOf: {
+            PirVal res = {}
+            res.qt = e.getType();
+            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(res.qt), b.getValue());
+            return res;
+        }
+        case ToContainer: {
+            PirVal pv = f.rvalue(f.emit_expr(b.getToContainerPointer()));
+            PirVal res = {}
+            res.reg = f.emit_ptr_offset(pv.reg, -(i64)b.getValue());
+            res.qt = e.getType();
+            return res;
+        }
+        case VaArg: {
+            PirVal ap = f.emit_lvalue(b.getInner());
+            QualType dst_qt = b.getVaArgDestType();
+            if (dst_qt.isInvalid()) dst_qt = e.getType();
+            PirVal res = {}
+            res.qt = dst_qt;
+            if (type_is_aggregate(dst_qt)) {
+                i32 slot = f.alloca_type(dst_qt);
+                f.body_buf.print("    va_arg_buf @%s, %%v%d, %%v%d\n",
+                                 f.ctx.agg_type_name(dst_qt), slot, ap.reg);
+                res.reg = slot;
+                res.is_addr = true;
+                return res;
+            }
+            if (type_is_f32(dst_qt)) {
+                i32 d = f.new_reg();
+                f.body_buf.print("    %%v%d = va_arg.f64 %%v%d\n", d, ap.reg);
+                res.reg = f.new_reg();
+                f.body_buf.print("    %%v%d = fptrunc.f32 %%v%d\n", res.reg, d);
+                return res;
+            }
+            if (type_is_scalar_int(dst_qt) && f.ctx.type_size(dst_qt) < 4) {
+                i32 w = f.new_reg();
+                f.body_buf.print("    %%v%d = va_arg.i32 %%v%d\n", w, ap.reg);
+                res.reg = f.new_reg();
+                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", res.reg, f.ctx.scalar_type_str(dst_qt), w);
+                return res;
+            }
+            res.reg = f.new_reg();
+            f.body_buf.print("    %%v%d = va_arg.%s %%v%d\n", res.reg, f.ctx.scalar_type_str(dst_qt), ap.reg);
+            return res;
+        }
+        }
+        return pir_val_void();
+    }
+    case Call:
+        return f.emit_call_expr((const CallExpr*)e);
+    default:
+        return pir_val_void();
+    }
+}

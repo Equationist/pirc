@@ -1,0 +1,43 @@
+module globals_test;
+
+import stdio { printf }
+
+type Node struct {
+    i32 id;
+    const Node* next;
+}
+
+const Node N2 = { .id = 20, .next = nil }
+const Node N1 = { .id = 10, .next = &N2 }
+
+i32[4] g_data = { 5, 15, 25, 35 }
+i32* ptr_to2 = &g_data[2];
+
+tlocal i32 tls_counter = 100;
+i32 ctor_order = 0;
+
+fn void init_a() @(constructor) {
+    ctor_order = ctor_order * 10 + 1;
+}
+
+fn void init_b() @(constructor) {
+    ctor_order = ctor_order * 10 + 2;
+}
+
+fn void fini_a() @(destructor) {
+    printf("fini_ran\n");
+}
+
+fn i32 next_ticket() {
+    static i32 ticket = 50;
+    return ticket++;
+}
+
+public fn i32 main() {
+    i32 t1 = next_ticket();
+    i32 t2 = next_ticket();
+    tls_counter += 23;
+    printf("nodes=%d,%d ptr2=%d tls=%d tickets=%d,%d ctor=%d\n",
+           N1.id, N1.next.id, *ptr_to2, tls_counter, t1, t2, ctor_order);
+    return 0;
+}

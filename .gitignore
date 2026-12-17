@@ -66,6 +66,10 @@ a.out
 /frontends/dmd-pir/bin/
 /frontends/dmd-pir/build/
 
+# Frontends: fbc-pir build outputs & fetched upstream FreeBASIC
+/frontends/fbc-pir/bin/
+/frontends/fbc-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/

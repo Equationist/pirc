@@ -1,0 +1,27 @@
+module helper_mod;
+
+public type Counter struct {
+    i32 value;
+    i32 step;
+}
+
+public fn void Counter.init(Counter* c, i32 start, i32 step) {
+    c.value = start;
+    c.step = step;
+}
+
+public fn i32 Counter.next(Counter* c) {
+    i32 cur = c.value;
+    c.value += c.step;
+    return cur;
+}
+
+public fn i32 triple_i32(i32 v) {
+    return v * 3;
+}
+
+public fn f64 triple_f64(f64 v) {
+    return v * 3.0;
+}
+
+public const i32 Magic = 1234;

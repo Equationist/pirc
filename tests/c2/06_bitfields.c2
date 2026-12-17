@@ -1,0 +1,36 @@
+module bitfields_test;
+
+import stdio { printf }
+
+type Flags struct {
+    u32 a : 3;
+    i32 b : 5;
+    u32 : 0;
+    u32 c : 12;
+    i32 d : 4;
+}
+
+type PackedBits struct @(packed) {
+    u8 x : 3;
+    u16 y : 10;
+    u8 z : 3;
+}
+
+const Flags GlobalFlags = { .a = 5, .b = -12, .c = 0xABC, .d = -3 }
+
+public fn i32 main() {
+    printf("global: sz=%d a=%d b=%d c=%x d=%d\n",
+           sizeof(Flags), GlobalFlags.a, GlobalFlags.b, GlobalFlags.c, GlobalFlags.d);
+
+    Flags f = { .a = 2, .b = -5, .c = 100, .d = 7 }
+    f.a += 3;
+    f.b--;
+    f.c *= 2;
+    i32 old_d = f.d--;
+    printf("local: a=%d b=%d c=%d d=%d old_d=%d\n", f.a, f.b, f.c, f.d, old_d);
+
+    PackedBits pb = { .x = 6, .y = 777, .z = 5 }
+    pb.y += 100;
+    printf("packed: sz=%d x=%d y=%d z=%d\n", sizeof(PackedBits), pb.x, pb.y, pb.z);
+    return 0;
+}

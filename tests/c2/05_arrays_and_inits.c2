@@ -1,0 +1,50 @@
+module arrays_test;
+
+import stdio { printf }
+
+i32[+] incr_arr;
+incr_arr += 10;
+incr_arr += 20;
+incr_arr += 30;
+incr_arr += 40;
+
+const i32[8] Desig = { [1] = 11, [3 ... 5] = 35, [7] = 77 }
+
+public fn i32 main() {
+    i32 sum_incr = 0;
+    for (u32 i = 0; i < countof(incr_arr); i++) {
+        sum_incr += incr_arr[i];
+    }
+    printf("incr: n=%d sum=%d\n", countof(incr_arr), sum_incr);
+
+    printf("desig:");
+    for (u32 i = 0; i < countof(Desig); i++) {
+        printf(" %d", Desig[i]);
+    }
+    printf("\n");
+
+    i32[6] local_d = { [0 ... 2] = 7, [4] = 99 }
+    printf("local_d:");
+    for (u32 i = 0; i < countof(local_d); i++) {
+        printf(" %d", local_d[i]);
+    }
+    printf("\n");
+
+    i32[2][3] mat = { { 1, 2, 3 }, { 4, 5, 6 } }
+    i32 msum = 0;
+    for (i32 r = 0; r < 2; r++) {
+        for (i32 c = 0; c < 3; c++) {
+            msum += mat[r][c] * (r + 1);
+        }
+    }
+
+    // Pointer arithmetic & difference
+    i32* p0 = &local_d[0];
+    i32* p4 = p0 + 4;
+    isize diff = p4 - p0;
+    printf("mat=%d ptr=%d diff=%d\n", msum, *p4, diff);
+
+    char[12] greeting = "hello";
+    printf("str=%s len_arr=%d\n", greeting, countof(greeting));
+    return 0;
+}

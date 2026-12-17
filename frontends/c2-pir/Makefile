@@ -1,0 +1,257 @@
+# Copyright (c) 2026 Ummon Karpe
+# SPDX-License-Identifier: MIT
+
+# Makefile for c2-pir: Zero-upstream-edits C2 (c2lang/c2compiler) frontend -> PIR v1.0.0 HIR backend
+ROOT          := $(abspath ../..)
+PIRC          := $(ROOT)/build/pirc
+
+C2C_REPO      ?= https://github.com/c2lang/c2compiler.git
+C2C_COMMIT    ?= fd24270c49d83d4d7ab643bef487faca9e3966a7
+
+UPSTREAM_DIR  := build/upstream
+C2C_SRC       ?= $(abspath $(UPSTREAM_DIR)/c2compiler)
+C2C_BIN       := $(C2C_SRC)/output/c2c/c2c
+WORK_DIR      := build/work
+BIN           := bin/c2-pir
+
+BRIDGE_SRCS   := $(sort $(wildcard src/*.c2))
+
+# Unmodified upstream c2compiler frontend sources (excludes compiler/main.c2, compiler/compiler_generate.c2, generator/c/*, generator/ir/*, ir/*)
+C2_UPSTREAM_SRCS := \
+	common/attr_handler.c2 \
+	common/build_target.c2 \
+	common/component.c2 \
+	common/console.c2 \
+	common/diagnostics.c2 \
+	common/file_list.c2 \
+	common/file/file_buffer.c2 \
+	common/file/file_utils.c2 \
+	common/library_list.c2 \
+	common/linked_list.c2 \
+	common/module_list.c2 \
+	common/process_utils.c2 \
+	common/source_mgr.c2 \
+	common/string_list.c2 \
+	common/string_map.c2 \
+	common/string_splitter.c2 \
+	common/string_utils.c2 \
+	common/utf8.c2 \
+	common/utils.c2 \
+	common/warning_flags.c2 \
+	common/ast_builder.c2 \
+	common/build_file.c2 \
+	common/build_file_parser.c2 \
+	common/bit_array.c2 \
+	common/bit_utils.c2 \
+	common/c_prec.c2 \
+	common/c2_prec.c2 \
+	common/component_sorter.c2 \
+	common/index_list.c2 \
+	common/dsm_sorter.c2 \
+	common/manifest_writer.c2 \
+	common/target_info.c2 \
+	common/file/copy_file.c2 \
+	common/yaml/yaml_data.c2 \
+	common/yaml/yaml_dump.c2 \
+	common/yaml/yaml_iterator.c2 \
+	common/yaml/yaml_tokenizer.c2 \
+	common/yaml/yaml_parser.c2 \
+	ast_utils/attr.c2 \
+	ast_utils/attr_table.c2 \
+	ast_utils/color.c2 \
+	ast_utils/constants.c2 \
+	ast_utils/context.c2 \
+	ast_utils/number_radix.c2 \
+	ast_utils/src_loc.c2 \
+	ast_utils/string_buffer.c2 \
+	ast_utils/string_pool.c2 \
+	ast_utils/value_type.c2 \
+	ast/decl.c2 \
+	ast/alias_type_decl.c2 \
+	ast/array_value.c2 \
+	ast/decl_stmt.c2 \
+	ast/enum_constant_decl.c2 \
+	ast/enum_type_decl.c2 \
+	ast/function_decl.c2 \
+	ast/function_signature.c2 \
+	ast/function_type_decl.c2 \
+	ast/import_decl.c2 \
+	ast/static_assert.c2 \
+	ast/struct_type_decl.c2 \
+	ast/var_decl.c2 \
+	ast/var_decl_list.c2 \
+	ast/symbol_list.c2 \
+	ast/stmt.c2 \
+	ast/asm_stmt.c2 \
+	ast/assert_stmt.c2 \
+	ast/break_stmt.c2 \
+	ast/compound_stmt.c2 \
+	ast/continue_stmt.c2 \
+	ast/fallthrough_stmt.c2 \
+	ast/for_stmt.c2 \
+	ast/goto_stmt.c2 \
+	ast/if_stmt.c2 \
+	ast/label_stmt.c2 \
+	ast/return_stmt.c2 \
+	ast/switch_case.c2 \
+	ast/switch_stmt.c2 \
+	ast/while_stmt.c2 \
+	ast/expr.c2 \
+	ast/alternate_expr.c2 \
+	ast/array_designated_init_expr.c2 \
+	ast/array_subscript_expr.c2 \
+	ast/binary_operator.c2 \
+	ast/bitoffset_expr.c2 \
+	ast/boolean_literal.c2 \
+	ast/builtin_expr.c2 \
+	ast/call_expr.c2 \
+	ast/char_literal.c2 \
+	ast/conditional_operator.c2 \
+	ast/explicit_cast_expr.c2 \
+	ast/field_designated_init_expr.c2 \
+	ast/float_literal.c2 \
+	ast/identifier_expr.c2 \
+	ast/implicit_cast_expr.c2 \
+	ast/init_list_expr.c2 \
+	ast/integer_literal.c2 \
+	ast/member_expr.c2 \
+	ast/named_argument.c2 \
+	ast/nil_expr.c2 \
+	ast/paren_expr.c2 \
+	ast/range_expr.c2 \
+	ast/string_literal.c2 \
+	ast/type_expr.c2 \
+	ast/unary_operator.c2 \
+	ast/type.c2 \
+	ast/alias_type.c2 \
+	ast/array_type.c2 \
+	ast/builtin_type.c2 \
+	ast/enum_type.c2 \
+	ast/function_type.c2 \
+	ast/module_type.c2 \
+	ast/pointer_type.c2 \
+	ast/qualtype.c2 \
+	ast/struct_type.c2 \
+	ast/type_ref.c2 \
+	ast/void_type.c2 \
+	ast/array_value_list.c2 \
+	ast/ast.c2 \
+	ast/ast_evaluator.c2 \
+	ast/decl_list.c2 \
+	ast/expr_list.c2 \
+	ast/function_decl_list.c2 \
+	ast/import_decl_list.c2 \
+	ast/instance_table.c2 \
+	ast/instantiator.c2 \
+	ast/module.c2 \
+	ast/pointer_pool.c2 \
+	ast/static_assert_list.c2 \
+	ast/statistics.c2 \
+	ast/string_type_pool.c2 \
+	ast/symbol_table.c2 \
+	ast/utils.c2 \
+	parser/c2_parser.c2 \
+	parser/c2_parser_expr.c2 \
+	parser/c2_parser_stmt.c2 \
+	parser/c2_parser_switch.c2 \
+	parser/c2_parser_type.c2 \
+	parser/c2_tokenizer.c2 \
+	parser/case_list.c2 \
+	parser/keywords.c2 \
+	parser/stmt_list.c2 \
+	parser/token.c2 \
+	plugins/plugin_info.c2 \
+	analyser/conversion_checker.c2 \
+	analyser/conversion_checker_expr.c2 \
+	analyser/ctv_analyser.c2 \
+	analyser/incr_array_list.c2 \
+	analyser/init_checker.c2 \
+	analyser/levenshtein.c2 \
+	analyser/module_analyser.c2 \
+	analyser/module_analyser_binop.c2 \
+	analyser/module_analyser_builtin.c2 \
+	analyser/module_analyser_call.c2 \
+	analyser/module_analyser_expr.c2 \
+	analyser/module_analyser_enum_assoc.c2 \
+	analyser/module_analyser_function.c2 \
+	analyser/module_analyser_init.c2 \
+	analyser/module_analyser_member.c2 \
+	analyser/module_analyser_rewrite.c2 \
+	analyser/module_analyser_stmt.c2 \
+	analyser/module_analyser_struct.c2 \
+	analyser/module_analyser_switch.c2 \
+	analyser/module_analyser_type.c2 \
+	analyser/module_analyser_unaryop.c2 \
+	analyser/module_sorter.c2 \
+	analyser/struct_field_init_checker.c2 \
+	analyser/name_vector.c2 \
+	analyser/name_map.c2 \
+	analyser/label_vector.c2 \
+	analyser/printf_utils.c2 \
+	analyser/scope.c2 \
+	analyser/size_analyser.c2 \
+	analyser/struct_func_list.c2 \
+	analyser/unused_checker.c2 \
+	compiler/c2recipe.c2 \
+	compiler/c2recipe_parser.c2 \
+	compiler/compiler.c2 \
+	compiler/compiler_target.c2 \
+	compiler/compiler_libs.c2 \
+	compiler/compiler_analyse.c2 \
+	compiler/manifest.c2 \
+	compiler/plugin_mgr.c2 \
+	generator/ast_visitor.c2 \
+	generator/ast_visitor_expr.c2 \
+	generator/generator_utils.c2
+
+.PHONY: all clean distclean upstream upstream-c2c
+
+all: $(BIN)
+
+$(C2C_SRC)/compiler/compiler.c2:
+	@mkdir -p $(UPSTREAM_DIR)
+	@echo "[c2-pir] Cloning upstream c2compiler ($(C2C_COMMIT)) (read-only, not vendored)..."
+	@git init -q "$(C2C_SRC)"
+	@git -C "$(C2C_SRC)" remote add origin "$(C2C_REPO)"
+	@git -C "$(C2C_SRC)" fetch --depth 1 origin "$(C2C_COMMIT)"
+	@git -C "$(C2C_SRC)" checkout -q FETCH_HEAD
+
+upstream: $(C2C_SRC)/compiler/compiler.c2
+
+$(C2C_BIN): $(C2C_SRC)/compiler/compiler.c2
+	@echo "[c2-pir] Bootstrapping unmodified upstream c2c..."
+	@C2_LIBDIR="$(C2C_SRC)/libs" C2_PLUGINDIR="$(C2C_SRC)/output/plugins" \
+		$(MAKE) -C "$(C2C_SRC)" c2c
+
+upstream-c2c: $(C2C_BIN)
+
+$(WORK_DIR)/recipe.txt: Makefile $(BRIDGE_SRCS) $(C2C_SRC)/compiler/compiler.c2
+	@mkdir -p $(WORK_DIR)
+	@ln -sfn "$(C2C_SRC)" "$(WORK_DIR)/upstream"
+	@ln -sfn "$(C2C_SRC)/generator" "$(WORK_DIR)/generator"
+	@ln -sfn "$(abspath src)" "$(WORK_DIR)/bridge"
+	@{ \
+		echo 'executable c2-pir'; \
+		echo '    $$warnings no-unused'; \
+		echo '    $$use pthread dynamic'; \
+		echo '    $$use math dynamic'; \
+		echo '    $$use dl dynamic'; \
+		echo '    $$backend c'; \
+		for f in $(C2_UPSTREAM_SRCS); do echo "    upstream/$$f"; done; \
+		for f in $(BRIDGE_SRCS); do echo "    bridge/$${f#src/}"; done; \
+		echo 'end'; \
+	} > $@
+
+$(BIN): $(C2C_BIN) $(WORK_DIR)/recipe.txt $(BRIDGE_SRCS)
+	@mkdir -p bin
+	@echo "[c2-pir] Building $@ against unmodified upstream c2compiler frontend..."
+	@C2_LIBDIR="$(C2C_SRC)/libs" C2_PLUGINDIR="$(C2C_SRC)/output/plugins" \
+		"$(C2C_BIN)" -d "$(WORK_DIR)" --noplugins --quiet c2-pir
+	@cp "$(WORK_DIR)/output/c2-pir/c2-pir" "$@"
+	@chmod +x "$@"
+
+clean:
+	rm -rf bin $(WORK_DIR) build/test_out
+
+distclean: clean
+	rm -rf build

@@ -1,0 +1,29 @@
+module floats_test;
+
+import stdio { printf }
+import math { sqrt, floor, fabs, sin, cos }
+
+public fn i32 main() {
+    f32 a = 3.5;
+    f32 b = 2.25;
+    f32 sum = a + b;
+    f32 prod = a * b;
+    f32 diff = a - b;
+    f32 quot = a / b;
+    f32 neg = -a;
+    printf("f32: %.2f %.4f %.2f %.4f %.2f\n", sum, prod, diff, quot, neg);
+
+    f64 x = 16.0;
+    f64 y = sqrt(x) + floor(3.9) + fabs(-2.5);
+    f64 sc = sin(0.0) + cos(0.0);
+    printf("f64: %.2f %.2f\n", y, sc);
+
+    i32 si = (i32)(-7.8);
+    u32 ui = (u32)(42.9);
+    f64 back = (f64)si + (f64)ui;
+    printf("cast: %d %d %.1f\n", si, ui, back);
+
+    i32 cmp = (a < b ? 1 : 0) * 100 + (a > b ? 1 : 0) * 10 + (a == 3.5 ? 1 : 0);
+    printf("cmp: %d\n", cmp);
+    return 0;
+}

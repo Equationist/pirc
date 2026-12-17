@@ -1,0 +1,29 @@
+module enums_test;
+
+import stdio { printf }
+
+public type Color enum u8 (public const char* const name, public u32 rgb) {
+    Red   : { "red",   0xFF0000 },
+    Green : { "green", 0x00FF00 },
+    Blue  : { "blue",  0x0000FF },
+    Gold  : { "gold",  0xFFD700 },
+}
+
+fn bool Color.is_warm(Color c) {
+    return c == Color.Red || c == Color.Gold;
+}
+
+type Tag enum u8 { + }
+Tag += Alpha;
+Tag += Beta;
+Tag += Gamma;
+
+public fn i32 main() {
+    printf("count=%d min=%d max=%d\n", countof(Color), Color.min, Color.max);
+    for (Color c = Color.min; c <= Color.max; c++) {
+        printf("%d:%s:%x:warm=%d\n", c, c.name, c.rgb, c.is_warm() ? 1 : 0);
+    }
+    Tag t = Tag.Gamma;
+    printf("incr_enum: count=%d gamma=%d\n", countof(Tag), t);
+    return 0;
+}

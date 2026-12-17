@@ -1,0 +1,15 @@
+module multi_main;
+
+import stdio { printf }
+import helper_mod as hm;
+
+public fn i32 main() {
+    hm.Counter c.init(10, 5);
+    i32 a = c.next();
+    i32 b = c.next();
+    i32 d = c.next();
+    i32 t = hm.triple_i32(7);
+    f64 tf = hm.triple_f64(1.25);
+    printf("multi: %d,%d,%d triple=%d,%.2f magic=%d\n", a, b, d, t, tf, hm.Magic);
+    return 0;
+}

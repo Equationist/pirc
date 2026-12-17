@@ -1,0 +1,60 @@
+module arith_test;
+
+import stdio { printf }
+
+fn i32 bit_ops(u32 x, u32 hi, u32 lo) {
+    u32 a = x[15:8];
+    u32 b = x[7:0];
+    u32 c = x[hi:lo];
+    u32 d = x[31:24];
+    return (i32)(a + b + c + d);
+}
+
+public fn i32 main() {
+    i8 a = -12;
+    u8 b = 250;
+    i16 c = -1000;
+    u16 d = 40000;
+    i32 e = 123456;
+    u32 f = 0xDEADBEEF;
+    i64 g = -9876543210;
+    u64 h = 1000000000000;
+
+    i32 s = (i32)a + (i32)b + (i32)c + (i32)d + e;
+    i64 big = g + (i64)h;
+    printf("sum=%d big=%d\n", s, big);
+
+    i32 x = 10;
+    i32 y = x++;
+    i32 z = ++x;
+    x += 5;
+    x -= 3;
+    x *= 2;
+    x /= 4;
+    x %= 5;
+    printf("inc=%d,%d,%d\n", y, z, x);
+
+    u32 m = 0x12345678;
+    u32 r1 = (m >> 8) & 0xFF;
+    u32 r2 = (m << 4) ^ 0xF0F0F0F0;
+    i32 neg = -42;
+    i32 ashr = neg >> 2;
+    i32 bnot = ~0x0F;
+    printf("bits=%x,%x,%d,%d\n", r1, r2, ashr, bnot);
+
+    i32 bo = bit_ops(0xAABBCCDD, 23, 16);
+    u8 small = 0xF5;
+    u8 hi_nib = small[7:4];
+    u8 lo_nib = small[3:0];
+    printf("bitoff=%d,%d,%d\n", bo, hi_nib, lo_nib);
+
+    bool t = (e > 100) && (a < 0);
+    bool fl = (e < 0) || (b == 0);
+    i32 tern = t ? (fl ? 1 : 2) : 3;
+    printf("logic=%d,%d,%d\n", t ? 1 : 0, fl ? 1 : 0, tern);
+
+    u32 udiv = f / 17;
+    u32 urem = f % 17;
+    printf("udiv=%d,%d\n", udiv, urem);
+    return 0;
+}

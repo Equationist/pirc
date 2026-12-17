@@ -1,0 +1,756 @@
+/*
+ * Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ */
+
+module pir_gen;
+
+import ast { * }
+import source_mgr { SourceMgr, Location }
+import src_loc { SrcLoc }
+import string_buffer { StringBuf }
+import string_pool { StringPool }
+
+import c_errno { errno }
+import stdio { fprintf, stderr, snprintf }
+import stdlib { malloc, calloc, realloc, free, atoi }
+import string { strcmp, strncmp, strlen, memcpy, memset, strdup, strchr }
+import unistd { fork, execvp, pipe, dup2, read, close, waitpid, _exit, getcwd, STDOUT_FILENO, STDERR_FILENO }
+
+/* =========================================================================
+ * Target Info queried from `pirc --print-target-info`
+ * ========================================================================= */
+
+public type PirTargetInfo struct {
+    char[128] triple;
+    char[32] arch;
+    char[32] os;
+    char[32] abi;
+    char[16] obj_format;
+    char[16] pal;
+    i32 ptr_bytes;
+    i32 ptr_align;
+    i32 c_int_bytes;
+    bool is_big_endian;
+}
+
+public type PirBridgeConfig struct {
+    const char* target_triple;
+    char[32] arch;
+    char[32] os;
+    bool emit_debug_loc;
+    bool interp_mode;
+    bool strip_unused;
+    bool enable_asserts;
+    i32 ptr_bytes;
+    i32 ptr_align;
+    i32 c_int_bytes;
+    bool is_big_endian;
+    StringBuf* output;
+    bool generated;
+    bool had_error;
+}
+
+public PirBridgeConfig g_bridge;
+
+public fn bool query_target_info(const char* pirc_path, const char* req_triple, PirTargetInfo* out) {
+    memset(out, 0, sizeof(PirTargetInfo));
+    out.ptr_bytes = 8;
+    out.ptr_align = 8;
+    out.c_int_bytes = 4;
+
+    i32[2] fds;
+    if (pipe(fds) != 0) return false;
+
+    i32 pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[1]);
+
+        char[160] tgt_arg;
+        char*[4] argv;
+        i32 argc = 0;
+        argv[argc++] = (char*)pirc_path;
+        argv[argc++] = (char*)"--print-target-info";
+        if (req_triple && req_triple[0]) {
+            snprintf(tgt_arg, countof(tgt_arg), "--target=%s", req_triple);
+            argv[argc++] = tgt_arg;
+        }
+        argv[argc] = nil;
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(fds[1]);
+    char[4096] buf;
+    usize total = 0;
+    while (total + 1 < sizeof(buf)) {
+        isize n = read(fds[0], buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (usize)n;
+    }
+    buf[total] = '\0';
+    close(fds[0]);
+
+    i32 status = 0;
+    waitpid(pid, &status, 0);
+    if ((status & 0x7f) != 0 || ((status >> 8) & 0xff) != 0) {
+        return false;
+    }
+
+    // Parse key=value lines
+    char* p = buf;
+    while (*p) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* eq = strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            const char* key = p;
+            const char* val = eq + 1;
+            if (strcmp(key, "triple") == 0) {
+                snprintf(out.triple, countof(out.triple), "%s", val);
+            } else if (strcmp(key, "arch") == 0) {
+                snprintf(out.arch, countof(out.arch), "%s", val);
+            } else if (strcmp(key, "os") == 0) {
+                snprintf(out.os, countof(out.os), "%s", val);
+            } else if (strcmp(key, "abi") == 0) {
+                snprintf(out.abi, countof(out.abi), "%s", val);
+            } else if (strcmp(key, "obj_format") == 0) {
+                snprintf(out.obj_format, countof(out.obj_format), "%s", val);
+            } else if (strcmp(key, "pal") == 0) {
+                snprintf(out.pal, countof(out.pal), "%s", val);
+            } else if (strcmp(key, "ptr_bytes") == 0) {
+                out.ptr_bytes = atoi(val);
+            } else if (strcmp(key, "ptr_align") == 0) {
+                out.ptr_align = atoi(val);
+            } else if (strcmp(key, "c_int_bytes") == 0) {
+                out.c_int_bytes = atoi(val);
+            } else if (strcmp(key, "endian") == 0) {
+                out.is_big_endian = (strcmp(val, "big") == 0);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    return out.triple[0] != '\0';
+}
+
+// Map PIR target info to a 4-component triple accepted by upstream c2compiler's compiler_target.fromString
+public fn const char* target_info_to_c2_triple(const PirTargetInfo* info) {
+    if (strcmp(info.os, "macos") == 0 || strcmp(info.os, "darwin") == 0) {
+        if (strcmp(info.arch, "x86_64") == 0) return "x86_64-apple-darwin-macho";
+        return "arm64-apple-darwin-macho";
+    }
+    if (strcmp(info.os, "freebsd") == 0) {
+        return "x86_64-unknown-freebsd-bsd";
+    }
+    if (strcmp(info.os, "openbsd") == 0) {
+        return "x86_64-unknown-openbsd-bsd";
+    }
+    if (strcmp(info.arch, "riscv64") == 0) return "riscv64-unknown-linux-gnu";
+    if (strcmp(info.arch, "riscv32") == 0) return "riscv32-unknown-linux-rv32";
+    if (strcmp(info.arch, "aarch64") == 0 || strcmp(info.arch, "arm64") == 0) return "arm64-unknown-linux-gnu";
+    if (strcmp(info.arch, "x86_64") == 0 || strcmp(info.arch, "amd64") == 0) return "x86_64-unknown-linux-gnu";
+    if (strcmp(info.arch, "i386") == 0 || strcmp(info.arch, "i686") == 0) return "i686-unknown-linux-gnu";
+    if (strncmp(info.arch, "arm", 3) == 0 || strncmp(info.arch, "thumb", 5) == 0) return "arm-unknown-linux-gnueabi";
+    if (info.ptr_bytes == 4) return "riscv32-unknown-linux-rv32";
+    return "x86_64-unknown-linux-gnu";
+}
+
+/* =========================================================================
+ * Lightweight open-addressing hash maps (string-key and pointer-key)
+ * ========================================================================= */
+
+type StrEntry struct {
+    const char* key;
+    void* val;
+    u64 hash;
+}
+
+type StrMap struct {
+    StrEntry* entries;
+    u32 cap;
+    u32 count;
+}
+
+fn u64 fnv1a_str(const char* s) {
+    u64 h = 14695981039346656037;
+    while (*s) {
+        h ^= (u64)(u8)(*s++);
+        h *= 1099511628211;
+    }
+    return h ? h : 1;
+}
+
+fn void StrMap.init(StrMap* m, u32 initial_cap) {
+    u32 cap = 16;
+    while (cap < initial_cap) cap *= 2;
+    m.entries = calloc(cap, sizeof(StrEntry));
+    m.cap = cap;
+    m.count = 0;
+}
+
+fn void StrMap.free(StrMap* m) {
+    free(m.entries);
+    m.entries = nil;
+    m.cap = 0;
+    m.count = 0;
+}
+
+fn void StrMap.grow(StrMap* m) {
+    u32 new_cap = m.cap * 2;
+    StrEntry* ne = calloc(new_cap, sizeof(StrEntry));
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < m.cap; i++) {
+        if (!m.entries[i].key) continue;
+        u32 idx = (u32)(m.entries[i].hash & mask);
+        while (ne[idx].key) idx = (idx + 1) & mask;
+        ne[idx] = m.entries[i];
+    }
+    free(m.entries);
+    m.entries = ne;
+    m.cap = new_cap;
+}
+
+fn void* StrMap.get(const StrMap* m, const char* key) {
+    if (!key || m.cap == 0) return nil;
+    u64 h = fnv1a_str(key);
+    u32 mask = m.cap - 1;
+    u32 idx = (u32)(h & mask);
+    while (m.entries[idx].key) {
+        if (m.entries[idx].hash == h && strcmp(m.entries[idx].key, key) == 0) {
+            return m.entries[idx].val;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return nil;
+}
+
+fn bool StrMap.has(const StrMap* m, const char* key) {
+    return m.get(key) != nil;
+}
+
+fn void StrMap.set(StrMap* m, const char* key, void* val) {
+    if (!key) return;
+    if ((m.count + 1) * 10 >= m.cap * 7) m.grow();
+    u64 h = fnv1a_str(key);
+    u32 mask = m.cap - 1;
+    u32 idx = (u32)(h & mask);
+    while (m.entries[idx].key) {
+        if (m.entries[idx].hash == h && strcmp(m.entries[idx].key, key) == 0) {
+            m.entries[idx].val = val;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    m.entries[idx].key = key;
+    m.entries[idx].val = val;
+    m.entries[idx].hash = h;
+    m.count++;
+}
+
+type PtrEntry struct {
+    usize key;
+    void* val;
+}
+
+type PtrMap struct {
+    PtrEntry* entries;
+    u32 cap;
+    u32 count;
+}
+
+fn u64 hash_ptr(usize k) {
+    u64 x = (u64)k;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccd;
+    x ^= x >> 33;
+    return x ? x : 1;
+}
+
+fn void PtrMap.init(PtrMap* m, u32 initial_cap) {
+    u32 cap = 16;
+    while (cap < initial_cap) cap *= 2;
+    m.entries = calloc(cap, sizeof(PtrEntry));
+    m.cap = cap;
+    m.count = 0;
+}
+
+fn void PtrMap.free(PtrMap* m) {
+    free(m.entries);
+    m.entries = nil;
+    m.cap = 0;
+    m.count = 0;
+}
+
+fn void PtrMap.clear(PtrMap* m) {
+    if (m.entries && m.cap) memset(m.entries, 0, m.cap * sizeof(PtrEntry));
+    m.count = 0;
+}
+
+fn void PtrMap.grow(PtrMap* m) {
+    u32 new_cap = m.cap * 2;
+    PtrEntry* ne = calloc(new_cap, sizeof(PtrEntry));
+    u32 mask = new_cap - 1;
+    for (u32 i = 0; i < m.cap; i++) {
+        if (!m.entries[i].key) continue;
+        u32 idx = (u32)(hash_ptr(m.entries[i].key) & mask);
+        while (ne[idx].key) idx = (idx + 1) & mask;
+        ne[idx] = m.entries[i];
+    }
+    free(m.entries);
+    m.entries = ne;
+    m.cap = new_cap;
+}
+
+fn void* PtrMap.get(const PtrMap* m, const void* key) {
+    usize k = (usize)key;
+    if (!k || m.cap == 0) return nil;
+    u32 mask = m.cap - 1;
+    u32 idx = (u32)(hash_ptr(k) & mask);
+    while (m.entries[idx].key) {
+        if (m.entries[idx].key == k) return m.entries[idx].val;
+        idx = (idx + 1) & mask;
+    }
+    return nil;
+}
+
+fn void PtrMap.set(PtrMap* m, const void* key, void* val) {
+    usize k = (usize)key;
+    if (!k) return;
+    if ((m.count + 1) * 10 >= m.cap * 7) m.grow();
+    u32 mask = m.cap - 1;
+    u32 idx = (u32)(hash_ptr(k) & mask);
+    while (m.entries[idx].key) {
+        if (m.entries[idx].key == k) {
+            m.entries[idx].val = val;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    m.entries[idx].key = k;
+    m.entries[idx].val = val;
+    m.count++;
+}
+
+/* =========================================================================
+ * PIR Context & Function state structs
+ * ========================================================================= */
+
+type PirVal struct {
+    i32 reg;        // %v<reg> (0 = void/none)
+    QualType qt;    // C2 type of value (or pointed-to type if is_addr)
+    bool is_addr;   // true: %v<reg> is ptr to storage of `qt`; false: scalar SSA value
+    bool is_bf;     // true: bitfield lvalue
+    u8 bf_bit_off;
+    u8 bf_bit_width;
+    bool bf_signed;
+    u32 align_override; // non-zero for packed / unaligned lvalues
+}
+
+fn PirVal pir_val_void() {
+    PirVal v = {}
+    return v;
+}
+
+type PirLocalInfo struct {
+    const VarDecl* decl;
+    i32 slot_reg;
+    bool is_va_list;
+    const char* static_global_name;
+}
+
+type JumpTarget struct {
+    i32 break_lbl;
+    i32 continue_lbl;
+    u32 label_name; // 0 if unnamed
+}
+
+type GotoLabel struct {
+    u32 name_idx;
+    i32 lbl;
+}
+
+type PirFunc struct {
+    PirContext* ctx;
+    FunctionDecl* decl;
+    const char* sym_name;
+    QualType ret_qt;
+    bool ret_is_retbuf;
+    i32 retbuf_reg;
+
+    StringBuf* alloca_buf;
+    StringBuf* body_buf;
+
+    i32 next_reg;
+    i32 next_lbl;
+    bool block_live;
+
+    JumpTarget[64] scopes;
+    u32 num_scopes;
+
+    GotoLabel* goto_labels;
+    u32 goto_label_count;
+    u32 goto_label_cap;
+
+    // Debug loc state
+    const char* dbg_sp_name;
+    i32 dbg_file_id;
+    i32 dbg_line;
+    i32 last_dbg_file;
+    i32 last_dbg_line;
+    i32 last_dbg_col;
+
+    // Local variables (const VarDecl* -> PirLocalInfo*)
+    PtrMap locals;
+    PirLocalInfo** local_list;
+    u32 local_count;
+    u32 local_cap;
+}
+
+type PirContext struct {
+    const char* target_triple;
+    char[32] arch;
+    char[32] os;
+    bool emit_debug_loc;
+    bool interp_mode;
+    bool enable_asserts;
+    bool is_big_endian;
+    i32 ptr_bytes;
+    i32 ptr_align;
+    i32 c_int_bytes;
+    const char* iptr_ty;
+
+    const StringPool* astPool;
+    SourceMgr* sm;
+    const Decl* mainFunc;
+    bool has_main;
+    bool had_error;
+
+    StringPool* intern_pool;
+
+    StringBuf* files_buf;
+    StringBuf* dbg_buf;
+    StringBuf* types_buf;
+    StringBuf* sigs_buf;
+    StringBuf* externs_buf;
+    StringBuf* rodata_buf;
+    StringBuf* globals_buf;
+    StringBuf* funcs_buf;
+
+    i32 next_str_id;
+    i32 next_anon_id;
+    i32 next_sig_id;
+    i32 next_file_id;
+    i32 next_dbg_id;
+    bool dbg_cu_emitted;
+
+    StrMap dbg_base_types;
+    PtrMap decl_names;        // const Decl* -> const char*
+    PtrMap type_names;        // const Type* -> const char*
+    StrMap emitted_types;     // name -> (void*)1
+    StrMap emitted_sigs;      // sig_body -> sig_name
+    StrMap emitted_externs;   // sym -> (void*)1
+    StrMap defined_funcs;     // sym -> (void*)1
+    StrMap defined_globals;   // sym -> (void*)1
+    StrMap string_globals;    // key -> sym
+    StrMap file_ids;          // filename -> (void*)(usize)(fid + 1)
+    PtrMap static_local_names;// const Decl* -> const char*
+
+    FunctionDecl** pending_templates;
+    u32 pending_tmpl_count;
+    u32 pending_tmpl_cap;
+
+    FunctionDecl** ctor_funcs;
+    u32 ctor_count;
+    u32 ctor_cap;
+
+    FunctionDecl** dtor_funcs;
+    u32 dtor_count;
+    u32 dtor_cap;
+
+    bool need_strswitch;
+    bool need_c2_assert_fail;
+}
+
+/* =========================================================================
+ * Interning & PIR formatting helpers
+ * ========================================================================= */
+
+fn const char* PirContext.intern(PirContext* ctx, const char* s) {
+    if (!s) return "_anon";
+    u32 idx = ctx.intern_pool.addStr(s, true);
+    return ctx.intern_pool.idx2str(idx);
+}
+
+fn const char* PirContext.intern_n(PirContext* ctx, const char* s, u32 len) {
+    if (!s || len == 0) return "";
+    u32 idx = ctx.intern_pool.add(s, len, true);
+    return ctx.intern_pool.idx2str(idx);
+}
+
+fn bool is_ident_start(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+fn bool is_ident_char(char c) {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+fn bool is_bare_pir_ident(const char* s) {
+    if (!s || !s[0]) return false;
+    if (!is_ident_start(s[0])) return false;
+    for (u32 i = 1; s[i]; i++) {
+        if (!is_ident_char(s[i])) return false;
+    }
+    return true;
+}
+
+fn const char* PirContext.sanitize_ident(PirContext* ctx, const char* s) {
+    if (!s || !s[0]) return "_anon";
+    if (is_bare_pir_ident(s)) return ctx.intern(s);
+    StringBuf* b = StringBuf.create(64, false, 0);
+    if (!is_ident_start(s[0])) b.add1('_');
+    for (u32 i = 0; s[i]; i++) {
+        char c = s[i];
+        if (is_ident_char(c)) b.add1(c);
+        else if (c == '*') b.add1('p');
+        else if (c == '.' || c == ':') b.add("__");
+        else b.add1('_');
+    }
+    const char* res = ctx.intern(b.str());
+    b.free();
+    return res;
+}
+
+fn void emit_quoted_bytes(StringBuf* b, const u8* bytes, usize len) {
+    b.add1('"');
+    for (usize i = 0; i < len; i++) {
+        u8 c = bytes[i];
+        switch (c) {
+        case '\\': b.add("\\\\"); break;
+        case '"':  b.add("\\\""); break;
+        case '\n': b.add("\\n"); break;
+        case '\r': b.add("\\r"); break;
+        case '\t': b.add("\\t"); break;
+        case '\0': b.add("\\0"); break;
+        default:
+            if (c >= 0x20 && c < 0x7f) {
+                b.add1((char)c);
+            } else {
+                b.print("\\x%02x", (u32)c);
+            }
+            break;
+        }
+    }
+    b.add1('"');
+}
+
+fn void emit_sym(StringBuf* b, const char* sym) {
+    if (!sym || !sym[0]) {
+        b.add("@_anon");
+        return;
+    }
+    if (is_bare_pir_ident(sym)) {
+        b.add1('@');
+        b.add(sym);
+    } else {
+        b.add1('@');
+        emit_quoted_bytes(b, (const u8*)sym, strlen(sym));
+    }
+}
+
+fn void emit_float_bits(StringBuf* b, f64 val, bool is_f32) {
+    if (is_f32) {
+        f32 fv = (f32)val;
+        u32 bits = 0;
+        memcpy(&bits, &fv, 4);
+        b.print("f32:0x%08x", bits);
+    } else {
+        u64 bits = 0;
+        memcpy(&bits, &val, 8);
+        b.print("f64:0x%016x", bits);
+    }
+}
+
+/* =========================================================================
+ * Debug info (.file, .loc, .dbg_cu, .dbg_base, .dbg_subprogram, .dbg_var)
+ * ========================================================================= */
+
+fn i32 PirContext.register_file(PirContext* ctx, const char* filename) {
+    const char* path = (filename && filename[0]) ? filename : "<unknown>";
+    void* existing = ctx.file_ids.get(path);
+    if (existing) return (i32)((usize)existing - 1);
+    i32 fid = ctx.next_file_id++;
+    const char* key = ctx.intern(path);
+    ctx.file_ids.set(key, (void*)(usize)(fid + 1));
+    ctx.files_buf.print(".file %d, ", fid);
+    emit_quoted_bytes(ctx.files_buf, (const u8*)key, strlen(key));
+    ctx.files_buf.add1('\n');
+    return fid;
+}
+
+fn void PirContext.dbg_init_cu(PirContext* ctx) {
+    if (!ctx.emit_debug_loc || ctx.dbg_cu_emitted) return;
+    ctx.dbg_cu_emitted = true;
+    char[1024] cwd;
+    if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, countof(cwd), ".");
+    ctx.dbg_buf.add(".dbg_cu !cu0, producer=\"c2-pir\", lang=\"c2\", dir=");
+    emit_quoted_bytes(ctx.dbg_buf, (const u8*)cwd, strlen(cwd));
+    ctx.dbg_buf.add(", opt=0\n");
+}
+
+fn const char* PirContext.emit_dbg_base(PirContext* ctx, const char* id, const char* name, u32 bits, const char* enc) {
+    void* existing = ctx.dbg_base_types.get(id);
+    if (existing) return (const char*)existing;
+    char[64] ref_buf;
+    snprintf(ref_buf, countof(ref_buf), "!%s", id);
+    const char* key = ctx.intern(id);
+    const char* ref = ctx.intern(ref_buf);
+    ctx.dbg_base_types.set(key, (void*)ref);
+    ctx.dbg_buf.print(".dbg_base !%s, name=", key);
+    emit_quoted_bytes(ctx.dbg_buf, (const u8*)name, strlen(name));
+    ctx.dbg_buf.print(", bits=%d, enc=%s\n", bits ? bits : 8, enc);
+    return ref;
+}
+
+fn const char* PirContext.dbg_type_ref(PirContext* ctx, QualType qt) {
+    ctx.dbg_init_cu();
+    if (qt.isInvalid()) return ctx.emit_dbg_base("t_u8", "u8", 8, "unsigned");
+    QualType canon = qt.getCanonicalType();
+    const Type* t = canon.getTypeOrNil();
+    if (!t) return ctx.emit_dbg_base("t_u8", "u8", 8, "unsigned");
+    switch (t.getKind()) {
+    case Builtin:
+        const BuiltinType* bi = (const BuiltinType*)t;
+        switch (bi.getBaseKind()) {
+        case Bool:    return ctx.emit_dbg_base("t_bool", "bool", 8, "bool");
+        case Char:    return ctx.emit_dbg_base("t_char", "char", 8, "unsigned");
+        case Int8:    return ctx.emit_dbg_base("t_i8", "i8", 8, "signed");
+        case Int16:   return ctx.emit_dbg_base("t_i16", "i16", 16, "signed");
+        case Int32:   return ctx.emit_dbg_base("t_i32", "i32", 32, "signed");
+        case Int64:   return ctx.emit_dbg_base("t_i64", "i64", 64, "signed");
+        case UInt8:   return ctx.emit_dbg_base("t_u8", "u8", 8, "unsigned");
+        case UInt16:  return ctx.emit_dbg_base("t_u16", "u16", 16, "unsigned");
+        case UInt32:  return ctx.emit_dbg_base("t_u32", "u32", 32, "unsigned");
+        case UInt64:  return ctx.emit_dbg_base("t_u64", "u64", 64, "unsigned");
+        case Float32: return ctx.emit_dbg_base("t_f32", "f32", 32, "float");
+        case Float64: return ctx.emit_dbg_base("t_f64", "f64", 64, "float");
+        default:      return ctx.emit_dbg_base("t_i64", "i64", 64, "signed");
+        }
+    case Enum:
+        const EnumType* et = (const EnumType*)t;
+        return ctx.dbg_type_ref(et.getDecl().getImplType());
+    case Pointer:
+    case Function:
+        return ctx.emit_dbg_base("t_ptr", "ptr", (u32)(ctx.ptr_bytes * 8), "unsigned");
+    default:
+        u32 bits = ctx.type_size(qt) * 8;
+        if (bits == 0) bits = 8;
+        return ctx.emit_dbg_base("t_agg", "struct", bits, "unsigned");
+    }
+}
+
+fn const char* PirContext.dbg_emit_proc(PirContext* ctx, FunctionDecl* fd, const char* sym, i32* out_fid, i32* out_line) {
+    if (!ctx.emit_debug_loc) return nil;
+    ctx.dbg_init_cu();
+    SrcLoc sloc = fd.asDecl().getLoc();
+    i32 fid = 0;
+    i32 line = 1;
+    if (sloc && ctx.sm) {
+        Location loc = ctx.sm.locate(sloc);
+        if (loc.filename && loc.filename[0]) {
+            fid = ctx.register_file(loc.filename);
+            line = loc.line > 0 ? (i32)loc.line : 1;
+        }
+    }
+    if (fid == 0 && ctx.next_file_id == 0) fid = ctx.register_file("<unknown>");
+    if (out_fid) *out_fid = fid;
+    if (out_line) *out_line = line;
+
+    QualType rqt = fd.getRType();
+    const char* ret_ref = ctx.type_is_zst(rqt) ? "void" : ctx.dbg_type_ref(rqt);
+    u32 nparams = fd.getNumParams();
+    VarDecl** params = fd.getParams();
+    const char** prefs = nparams > 0 ? calloc(nparams, sizeof(const char*)) : nil;
+    u32 pvalid = 0;
+    for (u32 i = 0; i < nparams; i++) {
+        QualType pqt = params[i].asDecl().getType();
+        if (ctx.type_is_zst(pqt)) continue;
+        prefs[pvalid++] = ctx.dbg_type_ref(pqt);
+    }
+
+    i32 id = ctx.next_dbg_id++;
+    ctx.dbg_buf.print(".dbg_proc_type !ft_%d, ret=%s, params=(", id, ret_ref);
+    for (u32 i = 0; i < pvalid; i++) {
+        if (i > 0) ctx.dbg_buf.add(", ");
+        ctx.dbg_buf.add(prefs[i]);
+    }
+    ctx.dbg_buf.add(")\n");
+    free(prefs);
+
+    char[32] sp_buf;
+    snprintf(sp_buf, countof(sp_buf), "sp_%d", id);
+    const char* sp = ctx.intern(sp_buf);
+    const char* dname = fd.asDecl().getNameIdx() ? ctx.astPool.idx2str(fd.asDecl().getNameIdx()) : sym;
+    ctx.dbg_buf.print(".dbg_proc !%s, name=", sp);
+    emit_quoted_bytes(ctx.dbg_buf, (const u8*)dname, strlen(dname));
+    ctx.dbg_buf.add(", link=");
+    emit_quoted_bytes(ctx.dbg_buf, (const u8*)sym, strlen(sym));
+    ctx.dbg_buf.print(", file=%d, line=%d, type=!ft_%d, scope=!cu0\n", fid, line, id);
+    return sp;
+}
+
+fn void PirFunc.emit_loc(PirFunc* f, SrcLoc sloc) {
+    if (!f.ctx.emit_debug_loc || !f.block_live || !sloc || !f.ctx.sm) return;
+    Location loc = f.ctx.sm.locate(sloc);
+    if (!loc.filename || !loc.filename[0] || loc.line == 0) return;
+    i32 fid = f.ctx.register_file(loc.filename);
+    i32 line = (i32)loc.line;
+    i32 col = loc.column > 0 ? (i32)loc.column : 1;
+    if (fid == f.last_dbg_file && line == f.last_dbg_line && col == f.last_dbg_col) return;
+    f.last_dbg_file = fid;
+    f.last_dbg_line = line;
+    f.last_dbg_col = col;
+    if (f.dbg_sp_name) {
+        f.body_buf.print("    .loc %d, %d, %d, scope !%s\n", fid, line, col, f.dbg_sp_name);
+    } else {
+        f.body_buf.print("    .loc %d, %d, %d\n", fid, line, col);
+    }
+}
+
+fn void PirFunc.dbg_emit_var(PirFunc* f, const VarDecl* vd, i32 slot_reg, i32 arg_idx) {
+    if (!f.ctx.emit_debug_loc || !f.dbg_sp_name || !vd || slot_reg == 0) return;
+    const Decl* d = (const Decl*)vd;
+    if (!d.getNameIdx()) return;
+    const char* name = f.ctx.astPool.idx2str(d.getNameIdx());
+    if (!name || !name[0]) return;
+    i32 fid = f.dbg_file_id;
+    i32 line = f.dbg_line > 0 ? f.dbg_line : 1;
+    SrcLoc sloc = d.getLoc();
+    if (sloc && f.ctx.sm) {
+        Location loc = f.ctx.sm.locate(sloc);
+        if (loc.filename && loc.filename[0] && loc.line > 0) {
+            fid = f.ctx.register_file(loc.filename);
+            line = (i32)loc.line;
+        }
+    }
+    const char* tref = f.ctx.dbg_type_ref(d.getType());
+    i32 vid = f.ctx.next_dbg_id++;
+    f.ctx.dbg_buf.print(".dbg_var !v_%d, name=", vid);
+    emit_quoted_bytes(f.ctx.dbg_buf, (const u8*)name, strlen(name));
+    f.ctx.dbg_buf.print(", type=%s, file=%d, line=%d, scope=!%s", tref, fid, line, f.dbg_sp_name);
+    if (arg_idx > 0) {
+        f.ctx.dbg_buf.print(", arg=%d", arg_idx);
+    }
+    f.ctx.dbg_buf.add1('\n');
+    f.alloca_buf.print("    .dbg_declare !v_%d, %%v%d\n", vid, slot_reg);
+}

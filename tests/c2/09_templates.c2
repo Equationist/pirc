@@ -1,0 +1,36 @@
+module tmpl_test;
+
+import stdio { printf }
+
+fn X max_val(X a, X b) template X {
+    return a > b ? a : b;
+}
+
+fn void swap_val(X* a, X* b) template X {
+    X tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+type Pair struct {
+    i32 k;
+    i32 v;
+}
+
+public fn i32 main() {
+    i32 m1 = max_val<i32>(12, 34);
+    u64 m2 = max_val<u64>(5000000000, 123);
+    f64 m3 = max_val<f64>(1.5, 2.75);
+
+    i32 a = 10;
+    i32 b = 20;
+    swap_val<i32>(&a, &b);
+
+    Pair p1 = { 1, 100 }
+    Pair p2 = { 2, 200 }
+    swap_val<Pair>(&p1, &p2);
+
+    printf("max=%d,%d,%.2f swap=%d,%d pair=(%d,%d),(%d,%d)\n",
+           m1, m2, m3, a, b, p1.k, p1.v, p2.k, p2.v);
+    return 0;
+}
