@@ -4,6 +4,8 @@ BEGIN
     print_int(counter); space;
     print_int(bump(25)); space;
     print_int(bump(15)); space;
-    print_int(fib(10)); newline
+    print_int(fib(10)); space;
+    TEXT msg := "decs-ok";
+    FOR i FROM LWB msg TO UPB msg DO print_char(msg[i]) OD; newline
 END
 FINISH

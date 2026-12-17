@@ -13,7 +13,9 @@ PROC fib = (INT n) INT:
 
 INT magic = 1337;
 
+MODE TEXT = FLEX[1:0]CHAR;
+
 SKIP
 
-KEEP counter, bump, fib, magic
+KEEP counter, bump, fib, magic, TEXT
 FINISH

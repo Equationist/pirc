@@ -250,7 +250,7 @@ if "$A68_PIR" --target="$TARGET" --out-dir "$DECS_DIR" "$ROOT/tests/a68/10_decs_
    && "$PIRC" --target="$TARGET" -O2 -c "$DECS_DIR/t10_use.pir" -o "$DECS_DIR/t10_use.o" \
    && cc "$DECS_DIR/t10_mod.o" "$DECS_DIR/t10_use.o" "$STD_LIB" "$RT_LIB" -o "$DECS_DIR/t10" -lm; then
     "$DECS_DIR/t10" > "$DECS_DIR/t10.out"
-    printf '1337 100 125 140 55\n' > "$DECS_DIR/t10.exp"
+    printf '1337 100 125 140 55 decs-ok\n' > "$DECS_DIR/t10.exp"
     if diff -u "$DECS_DIR/t10.exp" "$DECS_DIR/t10.out"; then
         echo "  PASS [10_decs_separate] (DECS/KEEP/USE verified)"
         PASS=$((PASS + 1))
@@ -270,16 +270,32 @@ run_trap_test "12_trap_bounds" "$ROOT/tests/a68/12_trap_bounds.a68" "out of boun
 run_trap_test "13_trap_div0" "$ROOT/tests/a68/13_trap_div0.a68" "division by zero"
 run_neg_test "14_neg_type_err" "$ROOT/tests/a68/14_neg_type_err.a68"
 
+run_single_test "15_rows_select_forall" "$ROOT/tests/a68/15_rows_select_forall.a68" \
+"1 5 60 0 ok
+3 6 beta g
+42 99 T
+25 T abXd! 33 q s
+615 1 6
+44 11 1 3"
+
+run_single_test "16_straight_procs_long" "$ROOT/tests/a68/16_straight_procs_long.a68" \
+"6126 6010 3018
+1234 15
+T T 1000000
+12 2"
+
+run_neg_test "17_neg_cyclic_union" "$ROOT/tests/a68/17_neg_cyclic_union.a68"
+
 # Cross-target verification & codegen
-run_cross_test "15_cross_x86_64" "x86_64-unknown-linux-gnu" "$ROOT/tests/a68/06_procs_manorboy.a68"
-run_cross_test "16_cross_riscv64" "riscv64-unknown-linux-gnu" "$ROOT/tests/a68/06_procs_manorboy.a68"
+run_cross_test "18_cross_x86_64" "x86_64-unknown-linux-gnu" "$ROOT/tests/a68/06_procs_manorboy.a68"
+run_cross_test "19_cross_riscv64" "riscv64-unknown-linux-gnu" "$ROOT/tests/a68/06_procs_manorboy.a68"
 
 # Self-hosting 0-byte fixpoint verification
 if make -C "$A68_DIR" PIRC="$ROOT/build/pirc" fixpoint >/dev/null; then
-    echo "  PASS [17_selfhost_fixpoint] (0-byte Stage 3 == Stage 4)"
+    echo "  PASS [20_selfhost_fixpoint] (0-byte Stage 3 == Stage 4)"
     PASS=$((PASS + 1))
 else
-    echo "  FAIL [17_selfhost_fixpoint]"
+    echo "  FAIL [20_selfhost_fixpoint]"
     FAIL=$((FAIL + 1))
 fi
 

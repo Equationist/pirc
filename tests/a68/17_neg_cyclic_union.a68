@@ -1,0 +1,7 @@
+PROGRAM t17_neg_cyclic_union CONTEXT VOID
+BEGIN
+    MODE G = UNION(INT, G);
+    MODE GG = UNION(INT, UNION(INT, GG));
+    SKIP
+END
+FINISH

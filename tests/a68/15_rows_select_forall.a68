@@ -1,0 +1,80 @@
+PROGRAM t15_rows_select_forall CONTEXT VOID USE standard
+BEGIN
+    PROC print_chars = ([]CHAR s) VOID:
+        FOR i FROM LWB s TO UPB s DO print_char(s[i]) OD;
+
+    { 1. Default lower bound [u]T -> [1:u]T and empty [0]CHAR }
+    [5]INT d := (10, 20, 30, 40, 50);
+    [0]CHAR empty;
+    print_int(LWB d); space;
+    print_int(UPB d); space;
+    print_int(d[1] + d[5]); space;
+    print_int(UPB empty); space;
+    print_chars(empty + "ok"); newline;
+
+    { 2. Row-of-rows & row-of-flex-char single-level indexing }
+    [0:1][0:2]INT rr := ((1, 2, 3), (4, 5, 6));
+    MODE STR = FLEX[1:0]CHAR;
+    [3]STR words := ("alpha", "beta", "gamma");
+    print_int(rr[0][2]); space;
+    print_int(rr[1][2]); space;
+    print_chars(words[2]); space;
+    print_char(words[3][1]); newline;
+
+    { 3. REF rowing preserves identity and NIL }
+    INT scalar := 7;
+    REF [] INT rrow = scalar;
+    rrow[1] := 42;
+    print_int(scalar); space;
+    REF VECTOR[] INT rvec = scalar;
+    rvec[1] := 99;
+    print_int(scalar); space;
+    REF [] INT rnil = REF INT(NIL);
+    print_bool(rnil :=: REF [] INT(NIL)); newline;
+
+    { 4. Byte-strided op_select on 1D and 2D arrays of structs }
+    MODE PAIR = STRUCT(INT key, CHAR tag);
+    [4]PAIR ps := ((10, "a"), (20, "b"), (30, "c"), (40, "d"));
+    (key OF ps)[2] := 25;
+    (tag OF ps)[3] := "X";
+    print_int((key OF ps)[2]); space;
+    print_bool((tag OF ps) = "abXd"); space;
+    print_chars((tag OF ps) + "!"); space;
+
+    [2, 2]PAIR p2 := (((1, "p"), (2, "q")), ((3, "r"), (4, "s")));
+    (key OF p2)[2, 1] := 33;
+    print_int((key OF p2)[2, 1]); space;
+    print_char((tag OF p2)[1, 2]); space;
+    print_char((tag OF p2)[2, 2]); newline;
+
+    { 5. Multi-array FORALL (order-sensitive) and 2D FORALL }
+    [3]INT xs := (1, 2, 3);
+    [3]INT ys := (4, 5, 6);
+    INT acc := 0;
+    FORALL x IN xs, y IN ys DO acc +:= x * 100 + y OD;
+    print_int(acc); space;
+
+    [2, 3]INT src := ((1, 2, 3), (4, 5, 6));
+    [2, 3]INT dst;
+    FORALL r1 IN dst, r2 IN src DO r1 := r2 OD;
+    src[2, 3] := 99;
+    print_int(dst[1, 1]); space;
+    print_int(dst[2, 3]); newline;
+
+    { 6. op_deref deep-copy value semantics for rows and strided slices }
+    [3]INT row_a := (11, 22, 33);
+    [3]INT row_b := (44, 55, 66);
+    []INT saved = row_a;
+    row_a := row_b;
+    row_b := saved;
+    print_int(row_a[1]); space;
+    print_int(row_b[1]); space;
+
+    [2, 2]INT mat := ((1, 2), (3, 4));
+    []INT col = mat[, 1];
+    mat[1, 1] := 77;
+    mat[2, 1] := 88;
+    print_int(col[1]); space;
+    print_int(col[2]); newline
+END
+FINISH

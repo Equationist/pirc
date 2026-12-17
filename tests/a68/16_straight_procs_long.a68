@@ -1,0 +1,79 @@
+PROGRAM t16_straight_procs_long CONTEXT VOID USE standard
+BEGIN
+    { 1. STRAIGHT coercion, LWB/UPB, and indexing on struct, 2D array, vector }
+    MODE ITEM = UNION(INT, CHAR, BOOL, STRAIGHT ITEM);
+    PROC inspect = (STRAIGHT ITEM s) INT:
+    BEGIN
+        INT total := (UPB s - LWB s + 1) * 1000;
+        FOR i FROM LWB s TO UPB s DO
+            CASE s[i] IN
+                (INT n):           total +:= n,
+                (CHAR c):          total +:= ABS c,
+                (BOOL b):          total +:= (b | 1 | 0),
+                (STRAIGHT ITEM t): total +:= inspect(t)
+            ESAC
+        OD;
+        total
+    END;
+
+    STRUCT(INT a, CHAR b, [2]INT c, BOOL d) rec := (10, "A", (20, 30), TRUE);
+    [2, 2]INT m2 := ((1, 2), (3, 4));
+    VECTOR[3]INT v3 := (5, 6, 7);
+    print_int(inspect(rec)); space;
+    print_int(inspect(m2)); space;
+    print_int(inspect(v3)); newline;
+
+    { 2. Routine returning nested routine denotation directly }
+    PROC make_const = PROC INT: INT: 1234;
+    PROC INT fn = make_const;
+    PROC make_adder = (INT k) PROC (INT) INT: (INT x) INT: x + k;
+    print_int(fn); space;
+    print_int(make_adder(10)(5)); newline;
+
+    { 3. LONG vs SHORT REAL/INT precision and LENG/SHORTEN }
+    LONG REAL lr_one = LENG 1.0;
+    LONG REAL lr_eps = LENG 1.0e-12;
+    SHORT REAL sr_one = SHORTEN 1.0;
+    SHORT REAL sr_eps = SHORTEN 1.0e-12;
+    print_bool(lr_one + lr_eps > lr_one); space;
+    print_bool(sr_one + sr_eps = sr_one); space;
+    LONG INT li = LENG 1000000 * LENG 1000000;
+    print_int(SHORTEN(li OVER LENG 1000000)); newline;
+
+    { 4. Dead code after local GOTO and CASE with all-jumping branches }
+    INT x := 0;
+    IF TRUE THEN
+        x := 10;
+        GOTO after_if;
+        x := 999;
+        print_int(x)
+    FI;
+    x := 888;
+after_if:
+    CASE 2 IN
+        (x +:= 1; GOTO after_case; x := 777),
+        (x +:= 2; GOTO after_case; x := 666)
+    OUT
+        x +:= 3;
+        GOTO after_case
+    ESAC;
+    x := 555;
+after_case:
+    print_int(x); space;
+
+    { 5. Procedured GOTO (op_gotoproc) deferred thunk }
+    BEGIN
+        INT trace := 0;
+        PROC VOID jump_out = (TRUE | GOTO done);
+        trace := 1;
+        IF trace = 1 THEN
+            trace := 2;
+            jump_out;
+            trace := 999
+        FI;
+        trace := 888;
+    done:
+        print_int(trace); newline
+    END
+END
+FINISH

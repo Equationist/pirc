@@ -102,6 +102,7 @@ int8_t __a68f_buf_eq(int64_t a, int64_t b);
 void __a68f_buf_flush(int64_t bid);
 void __a68f_err(A68Vec msg);
 
+A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride);
 A68Vec __a68_str_concat(A68Vec a, A68Vec b);
 A68Vec __a68_str_concat_cc(uint8_t a, uint8_t b);
 A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b);
@@ -324,7 +325,7 @@ static const char *g_incdirs[A68F_MAX_INCDIRS];
 static int g_n_incdirs = 0;
 static bool g_stars[256];
 static bool g_check_bounds = true;
-static bool g_long_long = false;
+static bool g_long_long = true;
 static bool g_optbool = false;
 static int64_t g_line_no = 0;
 static int64_t g_error_count = 0;
@@ -378,7 +379,7 @@ int64_t __a68f_init(void) {
     g_out_dir = ".";
     g_target_triple = NULL;
     g_check_bounds = true;
-    g_long_long = false;
+    g_long_long = true;
     g_optbool = false;
 
     for (int32_t i = 1; i < g_argc; i++) {
@@ -971,6 +972,28 @@ void __a68f_finish(int64_t rc) {
 /* ========================================================================= */
 /* Algol 68 String / Vector / Formatting Runtime                             */
 /* ========================================================================= */
+
+A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
+    A68Vec r;
+    if (!data || len <= 0) {
+        r.ptr = NULL;
+        r.len = 0;
+        return r;
+    }
+    if (byte_stride == 1) {
+        r.ptr = (uint8_t *)(uintptr_t)data;
+        r.len = (intptr_t)len;
+        return r;
+    }
+    uint8_t *p = (uint8_t *)__a68_alloc(len + 1);
+    for (int64_t i = 0; i < len; i++) {
+        p[i] = data[i * byte_stride];
+    }
+    p[len] = 0;
+    r.ptr = p;
+    r.len = (intptr_t)len;
+    return r;
+}
 
 A68Vec __a68_str_concat(A68Vec a, A68Vec b) {
     intptr_t la = (a.ptr && a.len > 0) ? a.len : 0;

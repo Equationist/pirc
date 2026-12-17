@@ -2,9 +2,13 @@ DECS rscompiler CONTEXT VOID :
 
 { configinfo A68CONFIG "$Id: rscompiler.a68,v 34.2 1995/03/29 13:02:06 ella Exp $"; }
 { Amended by PIRC project (2026) per DRA license clause (b):
-  Selected standalone (*4) mode with raised identifier/routine limits
-  (startrd=2000, startlib=4000, startkmp=6000) and disabled ELLA-specific
-  configinfo A68CONFIG hook for PIR self-hosting. }
+  1. Selected standalone (*4) mode with raised identifier/routine limits
+     (startrd=2000, startlib=4000, startkmp=6000) and disabled ELLA-specific
+     configinfo A68CONFIG hook for PIR self-hosting.
+  2. Fixed infinite loop in flattenunion on cyclic union modes (e.g. MODE G = UNION(INT, G))
+     by unlinking the cyclic entry and returning nilml on cycle fault 121, and seeding done
+     with the root mode index.
+  3. Raised bracket nesting stack limit from 64 to 256. }
 
 
 COMMENT 
@@ -760,7 +764,7 @@ CO
 
     PROC (INT) VOID abort1;
 
-    VECTOR[64]INT brackets;
+    VECTOR[256]INT brackets;
     INT brind := 1;
     INT wrongord := 0, wrongcrd := 0, wronglevel;
 
@@ -3991,7 +3995,7 @@ BEGIN
                      bangtype := r
               ELIF r < rccrd
               THEN brackets[brind] := r + 4;
-                     IF brind < 64
+                     IF brind < 256
                      THEN brind +:= 1
                      ELSE abort(208)
                             CO too many brackets CO
@@ -4757,7 +4761,8 @@ END;
                                 (FORALL di IN done DO
                                    IF di = modeOFrm THEN
                                     faultp(121, mode  OF rm, 0,  NIL );
-                                    GOTO end
+                                    ( REF  REF  MODELIST  (rm)) := rest  OF  rm;
+                                    GOTO err
                                    FI
                                  OD;
                                  VECTOR[UPB done+1]INT new;
@@ -4777,7 +4782,9 @@ END;
                 ELSE  rm := rest  OF  rm
                 FI
            OD ;
-       end: modelist  OF  u
+       modelist  OF  u
+       EXIT
+       err: nilml
    END ;
 
 
@@ -8352,7 +8359,7 @@ out:  look := 2
                       substitute(faultmode, i, firstmode);
                       modeproc  OF  a := 0
                      ),
-               (REF UNN u): removedupl(flattenunion(u,()))
+               (REF UNN u): (VECTOR[1]INT d; d[1] := i; removedupl(flattenunion(u, d)))
            OUT SKIP
            ESAC
       OD;
