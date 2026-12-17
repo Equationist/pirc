@@ -87,7 +87,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     fi
 
     echo "[release] Building native macOS ARM64 core + adapted frontends..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir p5-pir
 
     # 1. Core backend-only tarball
     package_core_tarball "$TRIPLE" "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST"
@@ -98,6 +98,7 @@ if [ "$MODE" = "macos-arm64" ]; then
        "$ROOT/frontends/ada-pir/ada-pir" \
        "$ROOT/frontends/m2-pir/bin/m2-pir" \
        "$ROOT/frontends/oberon-pir/bin/oberon-pir" \
+       "$ROOT/frontends/p5-pir/bin/p5-pir" \
        "$STAGE/bin/"
     chmod 755 "$STAGE/bin/"*
 
@@ -143,6 +144,13 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/liboberonstdlib.a" "$STAGE/lib/oberon-pir/"
     cp "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
 
+    # p5-pir (bin/pcom + libp5rt.a + runtime source)
+    mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
+    cp "$ROOT/frontends/p5-pir/bin/pcom" "$STAGE/lib/p5-pir/bin/"
+    chmod 755 "$STAGE/lib/p5-pir/bin/pcom"
+    cp "$ROOT/frontends/p5-pir/build/runtime/$TRIPLE/libp5rt.a" "$STAGE/lib/p5-pir/"
+    cp "$ROOT/frontends/p5-pir/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
+
     package_tarball_named "$PKG" "$STAGE"
     exit 0
 fi
@@ -169,9 +177,9 @@ if [ "$MODE" = "linux-x64" ]; then
     mkdir -p "$STAGE/lib/cc-pir"
     cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
 
-    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir) exist
-    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir are built for cross-emission..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir
+    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir, p5-pir) exist
+    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir, p5-pir are built for cross-emission..."
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir p5-pir
 
     # Copy static core + cc-pir binaries built by Makefile
     cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" "$LX64_BIN/cc-pir" \
@@ -285,6 +293,41 @@ EOF
     cp "$OR_W/std_smb/"*.smb "$STAGE/lib/oberon-pir/smb/"
     make_elf_archive "$STAGE/lib/oberon-pir/liboberonstdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
     cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
+
+    # ---- 2b. Cross-build static Linux x86_64 p5-pir + pcom + libp5rt.a ----
+    echo "[release] Cross-building static Linux x86_64 p5-pir + pcom + runtime..."
+    P5_W="$WORK/p5"
+    mkdir -p "$P5_W"
+    P5_DIR="$ROOT/frontends/p5-pir"
+    P5_HOST="$P5_DIR/bin/p5-pir"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$P5_DIR/src/p5_driver.c" -o "$P5_W/p5_driver.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$P5_DIR/src/p5_to_pir.c" -o "$P5_W/p5_to_pir.o"
+    "$LINK_WRAP" "$P5_W/p5_driver.o" "$P5_W/p5_to_pir.o" -o "$STAGE/bin/p5-pir"
+
+    "$P5_HOST" --target="$PIR_TRIPLE" -o "$P5_W/pcom.pir" "$P5_DIR/build/stage2/pcom_pp.pas"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$P5_W/pcom.pir" -o "$P5_W/pcom.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$P5_DIR/runtime/p5_pir_rt.c" -o "$P5_W/p5_pir_rt_static.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_static.o"
+    mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
+    "$LINK_WRAP" "$P5_W/pcom.o" "$P5_W/p5_pir_rt_static.o" "$P5_W/pir_rt_static.o" -o "$STAGE/lib/p5-pir/bin/pcom"
+    chmod 755 "$STAGE/lib/p5-pir/bin/pcom"
+
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$P5_DIR/runtime/p5_pir_rt.c" -o "$P5_W/p5_pir_rt_pic.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/p5-pir/libp5rt.a" "$P5_W/p5_pir_rt_pic.o" "$P5_W/pir_rt_pic.o"
+    cp "$P5_DIR/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
 
     # ---- 3. Cross-build static Linux x86_64 ada-pir (10 Ada/DIANA tools + runtime) ----
     echo "[release] Cross-building static Linux x86_64 ada-pir + DIANA tools..."

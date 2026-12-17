@@ -66,6 +66,10 @@ a.out
 /frontends/oberon-pir/bin/
 /frontends/oberon-pir/build/
 
+# Frontends: p5-pir build outputs
+/frontends/p5-pir/bin/
+/frontends/p5-pir/build/
+
 # Frontends: dmd-pir build outputs & fetched upstream DMD
 /frontends/dmd-pir/bin/
 /frontends/dmd-pir/build/

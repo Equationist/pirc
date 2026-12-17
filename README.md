@@ -38,6 +38,7 @@ All vendored frontends in this repository are permissively licensed under MIT/BS
 - **Ada 83** ([`frontends/ada-pir/`](./frontends/ada-pir/)) — Built on the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend (`frontends/diana/`), bootstrapped via `pirboot`.
 - **Modula-2 (PIM4)** ([`frontends/m2-pir/`](./frontends/m2-pir/)) — Refactored from ETH Zurich's MacMETH Modula-2 V3.3 compiler, with a pure-PML self-hosting bootstrap.
 - **Oberon-07** ([`frontends/oberon-pir/`](./frontends/oberon-pir/)) — Refactored from Niklaus Wirth's Project Oberon 2013 compiler, with a pure-PML self-hosting bootstrap.
+- **Pascal (ISO 7185)** ([`frontends/p5-pir/`](./frontends/p5-pir/)) — Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 / ISO 7185), with a pure-PML self-hosting bootstrap.
 
 ### Bridges to Standard Upstream Frontends
 
@@ -103,6 +104,7 @@ make f77-pir    && make test-f77
 make ada-pir    && make test-ada
 make m2-pir     && make test-m2
 make oberon-pir && make test-oberon
+make p5-pir     && make test-p5
 make zig-pir    && make test-zig
 make dmd-pir    && make test-dmd
 make nim-pir    && make test-nim
@@ -142,3 +144,4 @@ This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). 
 - `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under The Unlicense (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
 - `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).
 - `frontends/oberon-pir/`: Refactored from the Project Oberon 2013 compiler (`or.zip`; Copyright (C)2013 Niklaus Wirth, Juerg Gutknecht, Paul Reed; see [`frontends/oberon-pir/LICENSE.ProjectOberon`](./frontends/oberon-pir/LICENSE.ProjectOberon)).
+- `frontends/p5-pir/`: Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 public domain + Copyright (c) 2020 Scott A. Franco, BSD 2-Clause License; see [`frontends/p5-pir/LICENSE.Pascal-P5`](./frontends/p5-pir/LICENSE.Pascal-P5)).
