@@ -32,31 +32,33 @@ const
   SEEK_SET = 0;
   SEEK_END = 2;
 
-  MAX_STR_POOL  = 16777216;
-  MAX_TYPES     = 16384;
-  MAX_FIELDS    = 32768;
-  MAX_EXPRS     = 1048576;
-  MAX_STMTS     = 524288;
-  MAX_CASE_ARMS = 32768;
-  MAX_CASE_PATS = 65536;
-  MAX_PARAMS    = 32768;
-  MAX_LOCALS    = 65536;
-  MAX_FUNCS     = 16384;
-  MAX_GLOBALS   = 8192;
-  MAX_CONSTS    = 32768;
-  MAX_SYMS      = 32768;
-  MAX_STRLITS   = 32768;
-  MAX_EXTERNS   = 1024;
+  MAX_STR_POOL  = 67108864;
+  MAX_TYPES     = 65536;
+  MAX_FIELDS    = 131072;
+  MAX_EXPRS     = 4194304;
+  MAX_STMTS     = 2097152;
+  MAX_CASE_ARMS = 65536;
+  MAX_CASE_PATS = 131072;
+  MAX_PARAMS    = 131072;
+  MAX_LOCALS    = 262144;
+  MAX_FUNCS     = 65536;
+  MAX_GLOBALS   = 32768;
+  MAX_CONSTS    = 131072;
+  MAX_SYMS      = 131072;
+  MAX_STRLITS   = 131072;
+  MAX_EXTERNS   = 4096;
   MAX_LOOPS     = 64;
-  MAX_UNITS     = 128;
-  MAX_UPATHS    = 32;
-  MAX_DEFINES   = 64;
-  MAX_PROPS     = 4096;
-  MAX_VMETHODS  = 8192;
-  MAX_IMPLS     = 1024;
-  MAX_SIGS      = 512;
+  MAX_UNITS     = 512;
+  MAX_UPATHS    = 64;
+  MAX_IPATHS    = 64;
+  MAX_DEFINES   = 256;
+  MAX_PROPS     = 16384;
+  MAX_VMETHODS  = 65536;
+  MAX_IMPLS     = 4096;
+  MAX_SIGS      = 2048;
   MAX_GENERICS  = 256;
   MAX_SPEC_INST = 512;
+  HASH_BUCKETS  = 65536;
 
   { Token kinds }
   TK_EOF        = 0;
@@ -88,6 +90,8 @@ const
   TK_GT         = 30;
   TK_GE         = 31;
   TK_ARROW      = 32;
+  TK_SYMDIF     = 33;
+  TK_STARSTAR   = 34;
   { Keywords (strictly reserved words; directives are contextual) }
   TK_PROGRAM    = 40;
   TK_USES       = 41;
@@ -148,6 +152,12 @@ const
   TK_AS         = 100;
   TK_WITH       = 101;
   TK_THREADVAR  = 102;
+  TK_OBJECT     = 103;
+  TK_LABEL      = 104;
+  TK_GOTO       = 105;
+  TK_FILE       = 106;
+  TK_BITPACKED  = 107;
+  TK_OTHERWISE  = 108;
 
   { Type kinds }
   TY_VOID       = 0;
@@ -176,6 +186,12 @@ const
   TY_FUNCPTR    = 23; { plain function pointer (8B ptr) }
   TY_METHPTR    = 24; { method pointer of object (16B: [0] fn, [8] self) }
   TY_CLOSURE    = 25; { reference to function/proc (16B: [0] fn, [8] env) }
+  TY_SHORTSTR   = 26; { ShortString / string[N]: inline [N+1 x i8], byte 0 = len }
+  TY_SUBRANGE   = 27; { ordinal subrange lo..hi (backed by int scalar, bounds in ArrLo/ArrLen) }
+  TY_OBJECT     = 28; { Turbo Pascal value-type object with optional parent & methods }
+  TY_CLASSREF   = 29; { class of T (8B pointer to VMT) }
+  TY_FILE       = 30; { 64-byte opaque File / Text handle record }
+  TY_USTR       = 31; { UnicodeString / WideString (8B ptr to u16 chars with 24B header) }
 
   { Builtin type IDs }
   TID_VOID      = 0;
@@ -194,6 +210,15 @@ const
   TID_PCHAR     = 13;
   TID_STR       = 14;
   TID_TOBJECT   = 15;
+  TID_SHORTSTR  = 18; { ShortString (256B: len + 255 chars) }
+  TID_USTR      = 19; { UnicodeString / WideString }
+  TID_FILE      = 20; { untyped File (64B) }
+  TID_TEXT      = 21; { Text / TextFile (64B) }
+  TID_SET64     = 22; { small set (<=64 bits, i64) }
+  TID_SET256    = 23; { jumbo set (256 bits, 32B) }
+  TID_FUNCPTR   = 24; { generic function pointer (8B) }
+  TID_METHPTR   = 25; { generic method pointer (16B) }
+  TID_CHAR      = 26; { Pascal Char / AnsiChar (1B unsigned, distinct from Byte for '+' concat) }
 
   { Expr kinds }
   EK_INT        = 1;
@@ -216,6 +241,7 @@ const
   EK_INHERITED  = 18; { inherited [Meth(args)] }
   EK_ANON_FN    = 19; { anonymous function/closure -> FuncIdx in IVal }
   EK_PAREN_LIT  = 20; { (e1, e2, ...) typed const array initializer }
+  EK_REC_LIT    = 21; { (f1: v1; f2: v2) typed const record initializer }
 
   { Unary ops }
   UOP_NEG       = 1;
@@ -241,6 +267,8 @@ const
   BOP_GT        = 16;
   BOP_GE        = 17;
   BOP_IN        = 18;
+  BOP_SYMDIF    = 19;
+  BOP_STARSTAR  = 20;
 
   { Stmt kinds }
   SK_NOP        = 0;
@@ -262,6 +290,8 @@ const
   SK_FORIN      = 16; { NameOff = loop var, E1 = container expr, S1 = body }
   SK_WITH       = 17; { E1 = target expr, S1 = body }
   SK_VAR_DECL   = 18; { NameOff = var name, Flag = type id (-1 if infer), E1 = init expr (-1 if none) }
+  SK_LABEL      = 19; { NameOff = label name }
+  SK_GOTO       = 20; { NameOff = label name }
 
   { Symbol kinds }
   SYMK_LOCAL    = 1;
@@ -295,6 +325,8 @@ type
     NameOff: Int32;   { canonical lowercase }
     TyId: Int32;
     Offset: Int64;
+    UnionId: Int32;   { >0 if inside a variant record union }
+    ArmId: Int32;     { variant arm id within UnionId }
     Next: Int32;      { -1 if end }
   end;
   PField = ^TField;
@@ -362,6 +394,10 @@ type
     Size: Int64;
     Align: Int64;
     LayoutDone: Int32;
+    UnitIdx: Int32;
+    IsPrivate: Int32;
+    OwnerFunc: Int32;
+    HashNext: Int32;
   end;
   PType = ^TType;
 
@@ -418,6 +454,7 @@ type
   TLocal = record
     NameOff: Int32;
     TyId: Int32;
+    AliasOff: Int32;  { >=0 for `absolute otherVar` }
     Next: Int32;
   end;
   PLocal = ^TLocal;
@@ -449,14 +486,24 @@ type
     HasEnv: Int32;    { 1 if nested proc or closure taking hidden env ptr }
     ParentFunc: Int32;{ enclosing TFunc index for nested proc/closure, -1 if top-level }
     VSlot: Int32;     { resolved vtable slot if virtual/override, -1 otherwise }
+    OpKind: Int32;    { >0 for global FPC operator overload (1=assign, 2=add, 3=sub, ...) }
+    UnitIdx: Int32;
+    IsPrivate: Int32;
+    OwnerFunc: Int32;
+    HashNext: Int32;
   end;
   PFunc = ^TFunc;
 
   TGlobal = record
     NameOff: Int32;
     TyId: Int32;
-    InitExpr: Int32;  { -1 if zero-init, or EK_PAREN_LIT for typed const array }
+    InitExpr: Int32;  { -1 if zero-init, or EK_PAREN_LIT / EK_REC_LIT }
     IsConst: Int32;
+    AliasOff: Int32;  { >=0 for `absolute otherVar` }
+    UnitIdx: Int32;
+    IsPrivate: Int32;
+    OwnerFunc: Int32;
+    HashNext: Int32;
   end;
   PGlobal = ^TGlobal;
 
@@ -464,12 +511,16 @@ type
     NameOff: Int32;
     TyId: Int32;      { -1 if inferred }
     ExprId: Int32;
-    ValKind: Int32;   { 0=int, 1=bool, 2=str, 3=float, 4=global-backed array }
+    ValKind: Int32;   { 0=int, 1=bool, 2=str, 3=float, 4=global-backed array/record }
     IVal: Int64;
     StrOff: Int32;
     StrLen: Int32;
     GlobalIdx: Int32; { for ValKind=4 }
     Resolved: Int32;
+    UnitIdx: Int32;
+    IsPrivate: Int32;
+    OwnerFunc: Int32;
+    HashNext: Int32;
   end;
   PConst = ^TConst;
 
@@ -537,6 +588,12 @@ var
   TargetTriple: PChar;
   CurFileName: PChar;
   UseBlaiseRt: Int32;
+  UseFpcRt: Int32;
+  CurShortStrMode: Int32;
+  CurUnitIdx: Int32;
+  CurEmitUnitIdx: Int32;
+  ForceUnitIdx: Int32;
+  NextUnionId: Int32;
 
   StrPool: PChar;
   StrPoolLen: Int64;
@@ -584,23 +641,34 @@ var
 
   StrLits: PStrLit;
   StrLitCount: Int32;
-  ExternNames: array[0..1023] of Int32;
+  ExternNames: array[0..4095] of Int32;
   ExternCount: Int32;
-  SigNames: array[0..511] of Int32;
+  SigNames: array[0..2047] of Int32;
   SigCount: Int32;
 
   { Unit loader & preprocessor state }
-  UnitPaths: array[0..31] of PChar;
+  UnitPaths: array[0..63] of PChar;
   UnitPathCount: Int32;
-  Defines: array[0..63] of Int32;
+  IncludePaths: array[0..63] of PChar;
+  IncludePathCount: Int32;
+  Defines: array[0..255] of Int32;
   DefineCount: Int32;
-  UnitNames: array[0..127] of Int32;
-  UnitState: array[0..127] of Int32; { 1=loading, 2=loaded }
-  UnitInitStmts: array[0..127] of Int32;
-  UnitFiniStmts: array[0..127] of Int32;
+  UnitNames: array[0..511] of Int32;
+  UnitState: array[0..511] of Int32; { 1=loading, 2=loaded }
+  UnitInitStmts: array[0..511] of Int32;
+  UnitFiniStmts: array[0..511] of Int32;
   UnitCount: Int32;
+  UnitUsesFrom: array[0..16383] of Int16;
+  UnitUsesTo: array[0..16383] of Int16;
+  UnitUsesCount: Int32;
   InUnitInterface: Int32;
   CurParseFunc: Int32;
+  LexIncludeDepth: Int32;
+  LexCondDepth: Int32;
+  LexActive: Boolean;
+  LexCondActive: array[0..63] of Boolean;
+  LexCondParent: array[0..63] of Boolean;
+  LexCondTaken: array[0..63] of Boolean;
 
   { Generics & deferred anonymous functions state }
   Generics: PGenericDef;
@@ -642,6 +710,9 @@ var
   LoopDepth: Int32;
   TryFinStmts: array[0..31] of Int32;
   TryDepth: Int32;
+  WithSlot: array[0..15] of Int32;
+  WithTy: array[0..15] of Int32;
+  WithCount: Int32;
 
   { Closure capture metadata table }
   CapFunc: array[0..1023] of Int32;
@@ -989,6 +1060,15 @@ begin
   if StrEq(canon, PChar('break'))          then Exit(TK_BREAK);
   if StrEq(canon, PChar('continue'))       then Exit(TK_CONTINUE);
   if StrEq(canon, PChar('exit'))           then Exit(TK_EXIT);
+  if UseFpcRt = 1 then
+  begin
+    if StrEq(canon, PChar('object'))       then Exit(TK_OBJECT);
+    if StrEq(canon, PChar('label'))        then Exit(TK_LABEL);
+    if StrEq(canon, PChar('goto'))         then Exit(TK_GOTO);
+    if StrEq(canon, PChar('file'))         then Exit(TK_FILE);
+    if StrEq(canon, PChar('bitpacked'))    then Exit(TK_BITPACKED);
+    if StrEq(canon, PChar('otherwise'))    then Exit(TK_OTHERWISE);
+  end;
   Result := TK_IDENT;
 end;
 
@@ -1036,25 +1116,303 @@ begin
   end;
 end;
 
-procedure LexSource(src: PChar; len: Int64);
+{ Preprocessor expression evaluator for FPC $if / $elseif directives }
 var
-  pos, start, dstart, astart: Int64;
-  line, depth, sline, condDepth: Int32;
+  PpBuf: PChar;
+  PpLen: Int64;
+  PpPos: Int64;
+
+procedure PpSkipWs;
+begin
+  while (PpPos < PpLen) and ((PpBuf[PpPos] = 32) or (PpBuf[PpPos] = 9) or (PpBuf[PpPos] = 10) or (PpBuf[PpPos] = 13)) do
+    PpPos := PpPos + 1;
+end;
+
+function PpEvalPrimary: Int64;
+var
+  st: Int64;
+  idOff, argOff: Int32;
+  v: Int64;
+begin
+  PpSkipWs();
+  if PpPos >= PpLen then Exit(0);
+  if PpBuf[PpPos] = 40 then { '(' }
+  begin
+    PpPos := PpPos + 1;
+    v := PpEvalOr();
+    PpSkipWs();
+    if (PpPos < PpLen) and (PpBuf[PpPos] = 41) then PpPos := PpPos + 1;
+    Exit(v);
+  end;
+  if PpBuf[PpPos] = 45 then { '-' }
+  begin
+    PpPos := PpPos + 1;
+    Exit(-PpEvalPrimary());
+  end;
+  if PpBuf[PpPos] = 43 then { '+' }
+  begin
+    PpPos := PpPos + 1;
+    Exit(PpEvalPrimary());
+  end;
+  if IsDigit(PpBuf[PpPos]) then
+  begin
+    v := 0;
+    while (PpPos < PpLen) and IsDigit(PpBuf[PpPos]) do
+    begin
+      v := v * 10 + Int64(PpBuf[PpPos] - 48);
+      PpPos := PpPos + 1;
+    end;
+    Exit(v);
+  end;
+  if (PpBuf[PpPos] = 36) and (PpPos + 1 < PpLen) and IsHexDigit(PpBuf[PpPos + 1]) then
+  begin
+    PpPos := PpPos + 1;
+    v := 0;
+    while (PpPos < PpLen) and IsHexDigit(PpBuf[PpPos]) do
+    begin
+      v := v * 16 + Int64(HexVal(PpBuf[PpPos]));
+      PpPos := PpPos + 1;
+    end;
+    Exit(v);
+  end;
+  if IsAlpha(PpBuf[PpPos]) then
+  begin
+    st := PpPos;
+    while (PpPos < PpLen) and (IsAlpha(PpBuf[PpPos]) or IsDigit(PpBuf[PpPos])) do
+      PpPos := PpPos + 1;
+    idOff := PoolAddLowerN(PpBuf + st, PpPos - st);
+    if OffEqStr(idOff, PChar('not')) then
+    begin
+      if PpEvalPrimary() = 0 then Exit(1) else Exit(0);
+    end;
+    if OffEqStr(idOff, PChar('true')) then Exit(1);
+    if OffEqStr(idOff, PChar('false')) then Exit(0);
+    if OffEqStr(idOff, PChar('fpc_fullversion')) then Exit(30204);
+    if OffEqStr(idOff, PChar('fpc_version')) then Exit(3);
+    if OffEqStr(idOff, PChar('fpc_release')) then Exit(2);
+    if OffEqStr(idOff, PChar('fpc_patch')) then Exit(4);
+    if OffEqStr(idOff, PChar('defined')) or OffEqStr(idOff, PChar('undefined')) or
+       OffEqStr(idOff, PChar('declared')) or OffEqStr(idOff, PChar('sizeof')) then
+    begin
+      PpSkipWs();
+      if (PpPos < PpLen) and (PpBuf[PpPos] = 40) then PpPos := PpPos + 1;
+      PpSkipWs();
+      st := PpPos;
+      while (PpPos < PpLen) and (IsAlpha(PpBuf[PpPos]) or IsDigit(PpBuf[PpPos]) or (PpBuf[PpPos] = 46)) do
+        PpPos := PpPos + 1;
+      argOff := PoolAddLowerN(PpBuf + st, PpPos - st);
+      PpSkipWs();
+      if (PpPos < PpLen) and (PpBuf[PpPos] = 41) then PpPos := PpPos + 1;
+      if OffEqStr(idOff, PChar('defined')) then
+      begin
+        if IsDefined(PoolAt(argOff)) then Exit(1) else Exit(0);
+      end;
+      if OffEqStr(idOff, PChar('undefined')) then
+      begin
+        if IsDefined(PoolAt(argOff)) then Exit(0) else Exit(1);
+      end;
+      if OffEqStr(idOff, PChar('sizeof')) then
+      begin
+        if OffEqStr(argOff, PChar('pointer')) or OffEqStr(argOff, PChar('pint')) or
+           OffEqStr(argOff, PChar('puint')) or OffEqStr(argOff, PChar('aint')) or
+           OffEqStr(argOff, PChar('aword')) or OffEqStr(argOff, PChar('ptrint')) or
+           OffEqStr(argOff, PChar('ptruint')) or OffEqStr(argOff, PChar('int64')) or
+           OffEqStr(argOff, PChar('qword')) or OffEqStr(argOff, PChar('sizeint')) then Exit(8);
+        if OffEqStr(argOff, PChar('longint')) or OffEqStr(argOff, PChar('integer')) or
+           OffEqStr(argOff, PChar('dword')) or OffEqStr(argOff, PChar('cardinal')) then Exit(4);
+        if OffEqStr(argOff, PChar('word')) or OffEqStr(argOff, PChar('smallint')) then Exit(2);
+        if OffEqStr(argOff, PChar('byte')) or OffEqStr(argOff, PChar('shortint')) or
+           OffEqStr(argOff, PChar('char')) or OffEqStr(argOff, PChar('boolean')) then Exit(1);
+        Exit(8);
+      end;
+      { declared(sym): treat known builtins as declared }
+      if IsDefined(PoolAt(argOff)) then Exit(1);
+      Exit(0);
+    end;
+    { Bare identifier in $if: check if defined }
+    if IsDefined(PoolAt(idOff)) then Exit(1);
+    Exit(0);
+  end;
+  PpPos := PpPos + 1;
+  Result := 0;
+end;
+
+function PpEvalCmp: Int64;
+var
+  lhs, rhs: Int64;
   c, c2: Byte;
+begin
+  lhs := PpEvalPrimary();
+  PpSkipWs();
+  if PpPos >= PpLen then Exit(lhs);
+  c := PpBuf[PpPos];
+  c2 := 0;
+  if PpPos + 1 < PpLen then c2 := PpBuf[PpPos + 1];
+  if (c = 60) and (c2 = 62) then begin PpPos := PpPos + 2; rhs := PpEvalPrimary(); if lhs <> rhs then Exit(1) else Exit(0); end;
+  if (c = 60) and (c2 = 61) then begin PpPos := PpPos + 2; rhs := PpEvalPrimary(); if lhs <= rhs then Exit(1) else Exit(0); end;
+  if (c = 62) and (c2 = 61) then begin PpPos := PpPos + 2; rhs := PpEvalPrimary(); if lhs >= rhs then Exit(1) else Exit(0); end;
+  if c = 61 then begin PpPos := PpPos + 1; rhs := PpEvalPrimary(); if lhs = rhs then Exit(1) else Exit(0); end;
+  if c = 60 then begin PpPos := PpPos + 1; rhs := PpEvalPrimary(); if lhs < rhs then Exit(1) else Exit(0); end;
+  if c = 62 then begin PpPos := PpPos + 1; rhs := PpEvalPrimary(); if lhs > rhs then Exit(1) else Exit(0); end;
+  Result := lhs;
+end;
+
+function PpEvalAnd: Int64;
+var
+  lhs, rhs, saved: Int64;
+  idOff: Int32;
+begin
+  lhs := PpEvalCmp();
+  while True do
+  begin
+    PpSkipWs();
+    saved := PpPos;
+    if (PpPos < PpLen) and IsAlpha(PpBuf[PpPos]) then
+    begin
+      while (PpPos < PpLen) and (IsAlpha(PpBuf[PpPos]) or IsDigit(PpBuf[PpPos])) do PpPos := PpPos + 1;
+      idOff := PoolAddLowerN(PpBuf + saved, PpPos - saved);
+      if OffEqStr(idOff, PChar('and')) then
+      begin
+        rhs := PpEvalCmp();
+        if (lhs <> 0) and (rhs <> 0) then lhs := 1 else lhs := 0;
+        Continue;
+      end;
+      PpPos := saved;
+    end;
+    Break;
+  end;
+  Result := lhs;
+end;
+
+function PpEvalOr: Int64;
+var
+  lhs, rhs, saved: Int64;
+  idOff: Int32;
+begin
+  lhs := PpEvalAnd();
+  while True do
+  begin
+    PpSkipWs();
+    saved := PpPos;
+    if (PpPos < PpLen) and IsAlpha(PpBuf[PpPos]) then
+    begin
+      while (PpPos < PpLen) and (IsAlpha(PpBuf[PpPos]) or IsDigit(PpBuf[PpPos])) do PpPos := PpPos + 1;
+      idOff := PoolAddLowerN(PpBuf + saved, PpPos - saved);
+      if OffEqStr(idOff, PChar('or')) then
+      begin
+        rhs := PpEvalAnd();
+        if (lhs <> 0) or (rhs <> 0) then lhs := 1 else lhs := 0;
+        Continue;
+      end;
+      if OffEqStr(idOff, PChar('xor')) then
+      begin
+        rhs := PpEvalAnd();
+        if ((lhs <> 0) and (rhs = 0)) or ((lhs = 0) and (rhs <> 0)) then lhs := 1 else lhs := 0;
+        Continue;
+      end;
+      PpPos := saved;
+    end;
+    Break;
+  end;
+  Result := lhs;
+end;
+
+function EvalPreprocExpr(buf: PChar; len: Int64): Boolean;
+begin
+  PpBuf := buf;
+  PpLen := len;
+  PpPos := 0;
+  Result := PpEvalOr() <> 0;
+end;
+
+function LocateIncludeFile(incName: PChar; curFile: PChar): PChar;
+var
+  sb: TStrBuf;
+  fp: Pointer;
+  res, curDir: PChar;
+  i, n: Int64;
+begin
+  SbInit(sb);
+  { 1. Direct path if exists }
+  fp := c_fopen(incName, PChar('rb'));
+  if fp <> nil then
+  begin
+    c_fclose(fp);
+    res := PoolAt(PoolAdd(incName));
+    FreeMem(Pointer(sb.Data));
+    Exit(res);
+  end;
+  { 2. Relative to current file's directory }
+  if curFile <> nil then
+  begin
+    n := c_strlen(curFile);
+    curDir := nil;
+    for i := n - 1 downto 0 do
+    begin
+      if (curFile[i] = 47) or (curFile[i] = 92) then
+      begin
+        curDir := PoolAt(PoolAddN(curFile, i));
+        Break;
+      end;
+    end;
+    if curDir <> nil then
+    begin
+      SbReset(sb); SbStr(sb, curDir); SbChar(sb, 47); SbStr(sb, incName);
+      fp := c_fopen(sb.Data, PChar('rb'));
+      if fp <> nil then
+      begin
+        c_fclose(fp);
+        res := PoolAt(PoolAddN(sb.Data, sb.Len));
+        FreeMem(Pointer(sb.Data));
+        Exit(res);
+      end;
+    end;
+  end;
+  { 3. IncludePaths (-Fi) }
+  for i := 0 to Int64(IncludePathCount) - 1 do
+  begin
+    SbReset(sb); SbStr(sb, IncludePaths[i]); SbChar(sb, 47); SbStr(sb, incName);
+    fp := c_fopen(sb.Data, PChar('rb'));
+    if fp <> nil then
+    begin
+      c_fclose(fp);
+      res := PoolAt(PoolAddN(sb.Data, sb.Len));
+      FreeMem(Pointer(sb.Data));
+      Exit(res);
+    end;
+  end;
+  { 4. UnitPaths (-Fu / --unit-path) }
+  for i := 0 to Int64(UnitPathCount) - 1 do
+  begin
+    SbReset(sb); SbStr(sb, UnitPaths[i]); SbChar(sb, 47); SbStr(sb, incName);
+    fp := c_fopen(sb.Data, PChar('rb'));
+    if fp <> nil then
+    begin
+      c_fclose(fp);
+      res := PoolAt(PoolAddN(sb.Data, sb.Len));
+      FreeMem(Pointer(sb.Data));
+      Exit(res);
+    end;
+  end;
+  FreeMem(Pointer(sb.Data));
+  Result := nil;
+end;
+
+procedure LexSourceChunk(src: PChar; len: Int64);
+var
+  pos, start, dstart, astart, exprStart, exprEnd, fsize, nread: Int64;
+  line, sline, kw: Int32;
+  c, c2, ch: Byte;
   uval: UInt64;
   isBig: Int32;
-  tOff, cOff, dOff, aOff: Int32;
+  tOff, cOff, dOff, aOff, incNameOff: Int32;
   sbuf: TStrBuf;
-  isFloat, active, parentAct: Boolean;
-  condActive: array[0..31] of Boolean;
-  condParent: array[0..31] of Boolean;
-  condTaken: array[0..31] of Boolean;
+  isFloat, parentAct, condRes: Boolean;
+  incPath, incBuf, savedFile: PChar;
+  fp: Pointer;
 begin
   pos := 0;
   line := 1;
-  TokCount := 0;
-  condDepth := 0;
-  active := True;
   SbInit(sbuf);
 
   while pos < len do
@@ -1083,7 +1441,7 @@ begin
       Continue;
     end;
 
-    { Compiler directive or nested block comment braces }
+    { Compiler directive or block comment braces }
     if c = 123 then
     begin
       if (pos + 1 < len) and (src[pos + 1] = 36) then
@@ -1093,61 +1451,190 @@ begin
         dstart := pos;
         while (pos < len) and (IsAlpha(src[pos]) or IsDigit(src[pos])) do pos := pos + 1;
         dOff := PoolAddLowerN(src + dstart, pos - dstart);
+        { Handle single-letter switch like $H+ / $H- / $I+ / $I- immediately followed by + or - }
+        if (pos - dstart = 1) and (pos < len) and ((src[pos] = 43) or (src[pos] = 45)) then
+        begin
+          ch := src[pos];
+          while (pos < len) and (src[pos] <> 125) do
+          begin
+            if src[pos] = 10 then line := line + 1;
+            pos := pos + 1;
+          end;
+          if pos < len then pos := pos + 1;
+          if LexActive and (UseFpcRt = 1) and OffEqStr(dOff, PChar('h')) then
+          begin
+            if ch = 43 then CurShortStrMode := 0 else CurShortStrMode := 1;
+          end;
+          Continue;
+        end;
         while (pos < len) and ((src[pos] = 32) or (src[pos] = 9)) do pos := pos + 1;
+        exprStart := pos;
         astart := pos;
-        while (pos < len) and (IsAlpha(src[pos]) or IsDigit(src[pos])) do pos := pos + 1;
+        while (pos < len) and (IsAlpha(src[pos]) or IsDigit(src[pos]) or (src[pos] = 46) or (src[pos] = 47) or (src[pos] = 45) or (src[pos] = 37)) do
+          pos := pos + 1;
         aOff := PoolAddLowerN(src + astart, pos - astart);
+        incNameOff := PoolAddN(src + astart, pos - astart);
         while (pos < len) and (src[pos] <> 125) do
         begin
           if src[pos] = 10 then line := line + 1;
           pos := pos + 1;
         end;
+        exprEnd := pos;
         if pos < len then pos := pos + 1;
 
         if OffEqStr(dOff, PChar('ifdef')) then
         begin
-          if condDepth < 32 then
+          if LexCondDepth < 64 then
           begin
-            condParent[condDepth] := active;
-            condActive[condDepth] := active and IsDefined(PoolAt(aOff));
-            condTaken[condDepth] := condActive[condDepth];
-            active := condActive[condDepth];
-            condDepth := condDepth + 1;
+            LexCondParent[LexCondDepth] := LexActive;
+            LexCondActive[LexCondDepth] := LexActive and IsDefined(PoolAt(aOff));
+            LexCondTaken[LexCondDepth] := LexCondActive[LexCondDepth];
+            LexActive := LexCondActive[LexCondDepth];
+            LexCondDepth := LexCondDepth + 1;
           end;
         end
         else if OffEqStr(dOff, PChar('ifndef')) then
         begin
-          if condDepth < 32 then
+          if LexCondDepth < 64 then
           begin
-            condParent[condDepth] := active;
-            condActive[condDepth] := active and (not IsDefined(PoolAt(aOff)));
-            condTaken[condDepth] := condActive[condDepth];
-            active := condActive[condDepth];
-            condDepth := condDepth + 1;
+            LexCondParent[LexCondDepth] := LexActive;
+            LexCondActive[LexCondDepth] := LexActive and (not IsDefined(PoolAt(aOff)));
+            LexCondTaken[LexCondDepth] := LexCondActive[LexCondDepth];
+            LexActive := LexCondActive[LexCondDepth];
+            LexCondDepth := LexCondDepth + 1;
           end;
         end
-        else if OffEqStr(dOff, PChar('else')) then
+        else if OffEqStr(dOff, PChar('if')) then
         begin
-          if condDepth > 0 then
+          if LexCondDepth < 64 then
           begin
-            parentAct := condParent[condDepth - 1];
-            condActive[condDepth - 1] := parentAct and (not condTaken[condDepth - 1]);
-            condTaken[condDepth - 1] := True;
-            active := condActive[condDepth - 1];
+            LexCondParent[LexCondDepth] := LexActive;
+            if LexActive then condRes := EvalPreprocExpr(src + exprStart, exprEnd - exprStart)
+            else condRes := False;
+            LexCondActive[LexCondDepth] := LexActive and condRes;
+            LexCondTaken[LexCondDepth] := LexCondActive[LexCondDepth];
+            LexActive := LexCondActive[LexCondDepth];
+            LexCondDepth := LexCondDepth + 1;
           end;
         end
-        else if OffEqStr(dOff, PChar('endif')) then
+        else if OffEqStr(dOff, PChar('ifopt')) then
         begin
-          if condDepth > 0 then
+          if LexCondDepth < 64 then
           begin
-            condDepth := condDepth - 1;
-            active := condParent[condDepth];
+            LexCondParent[LexCondDepth] := LexActive;
+            condRes := False;
+            if (exprEnd - exprStart >= 2) and ((src[exprStart] = 72) or (src[exprStart] = 104)) then
+            begin
+              if src[exprStart + 1] = 43 then condRes := (CurShortStrMode = 0)
+              else condRes := (CurShortStrMode = 1);
+            end;
+            LexCondActive[LexCondDepth] := LexActive and condRes;
+            LexCondTaken[LexCondDepth] := LexCondActive[LexCondDepth];
+            LexActive := LexCondActive[LexCondDepth];
+            LexCondDepth := LexCondDepth + 1;
           end;
         end
-        else if active and OffEqStr(dOff, PChar('define')) then
+        else if OffEqStr(dOff, PChar('elseif')) then
+        begin
+          if LexCondDepth > 0 then
+          begin
+            parentAct := LexCondParent[LexCondDepth - 1];
+            if parentAct and (not LexCondTaken[LexCondDepth - 1]) then
+            begin
+              condRes := EvalPreprocExpr(src + exprStart, exprEnd - exprStart);
+              LexCondActive[LexCondDepth - 1] := condRes;
+              if condRes then LexCondTaken[LexCondDepth - 1] := True;
+            end
+            else
+              LexCondActive[LexCondDepth - 1] := False;
+            LexActive := LexCondActive[LexCondDepth - 1];
+          end;
+        end
+        else if OffEqStr(dOff, PChar('else')) or OffEqStr(dOff, PChar('elsec')) then
+        begin
+          if LexCondDepth > 0 then
+          begin
+            parentAct := LexCondParent[LexCondDepth - 1];
+            LexCondActive[LexCondDepth - 1] := parentAct and (not LexCondTaken[LexCondDepth - 1]);
+            LexCondTaken[LexCondDepth - 1] := True;
+            LexActive := LexCondActive[LexCondDepth - 1];
+          end;
+        end
+        else if OffEqStr(dOff, PChar('endif')) or OffEqStr(dOff, PChar('endc')) then
+        begin
+          if LexCondDepth > 0 then
+          begin
+            LexCondDepth := LexCondDepth - 1;
+            LexActive := LexCondParent[LexCondDepth];
+          end;
+        end
+        else if LexActive and OffEqStr(dOff, PChar('define')) then
           AddDefine(PoolAt(aOff))
-        else if active and OffEqStr(dOff, PChar('undef')) then
-          RemoveDefine(PoolAt(aOff));
+        else if LexActive and OffEqStr(dOff, PChar('undef')) then
+          RemoveDefine(PoolAt(aOff))
+        else if LexActive and (UseFpcRt = 1) and OffEqStr(dOff, PChar('mode')) then
+        begin
+          if OffEqStr(aOff, PChar('delphi')) then CurShortStrMode := 0
+          else if OffEqStr(aOff, PChar('objfpc')) or OffEqStr(aOff, PChar('fpc')) or OffEqStr(aOff, PChar('tp')) then
+            CurShortStrMode := 1;
+        end
+        else if LexActive and (UseFpcRt = 1) and (OffEqStr(dOff, PChar('i')) or OffEqStr(dOff, PChar('include'))) then
+        begin
+          if OffEqStr(aOff, PChar('%date%')) then
+          begin
+            tOff := PoolAdd(PChar('2026/01/01'));
+            PushTok(TK_STR, line, tOff, tOff, 10, 0);
+          end
+          else if OffEqStr(aOff, PChar('%time%')) then
+          begin
+            tOff := PoolAdd(PChar('00:00:00'));
+            PushTok(TK_STR, line, tOff, tOff, 8, 0);
+          end
+          else if OffEqStr(aOff, PChar('%fpcversion%')) then
+          begin
+            tOff := PoolAdd(PChar('3.2.4'));
+            PushTok(TK_STR, line, tOff, tOff, 5, 0);
+          end
+          else if OffEqStr(aOff, PChar('%fpctargetcpu%')) then
+          begin
+            if IsDefined(PChar('x86_64')) then begin tOff := PoolAdd(PChar('x86_64')); PushTok(TK_STR, line, tOff, tOff, 6, 0); end
+            else begin tOff := PoolAdd(PChar('aarch64')); PushTok(TK_STR, line, tOff, tOff, 7, 0); end;
+          end
+          else if OffEqStr(aOff, PChar('%fpctargetos%')) or OffEqStr(aOff, PChar('%fpctarget%')) then
+          begin
+            if IsDefined(PChar('darwin')) then begin tOff := PoolAdd(PChar('darwin')); PushTok(TK_STR, line, tOff, tOff, 6, 0); end
+            else begin tOff := PoolAdd(PChar('linux')); PushTok(TK_STR, line, tOff, tOff, 5, 0); end;
+          end
+          else if (exprEnd > exprStart) and (LexIncludeDepth < 16) then
+          begin
+            incPath := LocateIncludeFile(PoolAt(incNameOff), CurFileName);
+            if incPath = nil then
+              incPath := LocateIncludeFile(PoolAt(aOff), CurFileName);
+            if incPath <> nil then
+            begin
+              fp := c_fopen(incPath, PChar('rb'));
+              if fp <> nil then
+              begin
+                c_fseek(fp, 0, SEEK_END);
+                fsize := c_ftell(fp);
+                c_fseek(fp, 0, SEEK_SET);
+                if fsize < 0 then fsize := 0;
+                incBuf := PChar(GetMem(fsize + 1));
+                nread := 0;
+                if fsize > 0 then nread := c_fread(Pointer(incBuf), 1, fsize, fp);
+                incBuf[nread] := 0;
+                c_fclose(fp);
+                savedFile := CurFileName;
+                CurFileName := incPath;
+                LexIncludeDepth := LexIncludeDepth + 1;
+                LexSourceChunk(incBuf, nread);
+                LexIncludeDepth := LexIncludeDepth - 1;
+                CurFileName := savedFile;
+                FreeMem(Pointer(incBuf));
+              end;
+            end;
+          end;
+        end;
         Continue;
       end;
 
@@ -1183,7 +1670,7 @@ begin
     end;
 
     { Skip inactive conditional compilation branch }
-    if not active then
+    if not LexActive then
     begin
       if c = 39 then
       begin
@@ -1208,12 +1695,13 @@ begin
       Continue;
     end;
 
-    { String literal '...' and/or #nn / #$hh char code runs }
+    { String literal '...' and/or #nn / #$hh / ^X char code runs }
     if (c = 39) or (c = 35) then
     begin
       sline := line;
       SbReset(sbuf);
-      while (pos < len) and ((src[pos] = 39) or (src[pos] = 35)) do
+      while (pos < len) and ((src[pos] = 39) or (src[pos] = 35) or
+            ((UseFpcRt = 1) and (src[pos] = 94) and (pos + 1 < len) and IsAlpha(src[pos + 1]) and (sbuf.Len > 0))) do
       begin
         if src[pos] = 39 then
         begin
@@ -1236,6 +1724,14 @@ begin
             pos := pos + 1;
           end;
         end
+        else if src[pos] = 94 then
+        begin
+          pos := pos + 1;
+          ch := src[pos];
+          if (ch >= 97) and (ch <= 122) then ch := ch - 32;
+          SbChar(sbuf, ch - 64);
+          pos := pos + 1;
+        end
         else
         begin
           pos := pos + 1; { skip '#' }
@@ -1257,11 +1753,44 @@ begin
               pos := pos + 1;
             end;
           end;
-          SbUtf8(sbuf, uval);
+          if UseFpcRt = 1 then
+            SbChar(sbuf, Byte(uval and 255))
+          else
+            SbUtf8(sbuf, uval);
         end;
       end;
       tOff := PoolAddN(sbuf.Data, sbuf.Len);
       PushTok(TK_STR, sline, tOff, tOff, sbuf.Len, 0);
+      Continue;
+    end;
+
+    { Binary %... and Octal &... integer literals in FPC mode }
+    if (UseFpcRt = 1) and (c = 37) and (pos + 1 < len) and ((src[pos + 1] = 48) or (src[pos + 1] = 49)) then
+    begin
+      pos := pos + 1;
+      uval := 0;
+      while (pos < len) and ((src[pos] = 48) or (src[pos] = 49) or (src[pos] = 95)) do
+      begin
+        if src[pos] <> 95 then uval := uval * 2 + UInt64(src[pos] - 48);
+        pos := pos + 1;
+      end;
+      isBig := 0;
+      if uval > UInt64(9223372036854775807) then isBig := 1;
+      PushTok(TK_INT, line, -1, -1, Int64(uval), isBig);
+      Continue;
+    end;
+    if (UseFpcRt = 1) and (c = 38) and (pos + 1 < len) and (src[pos + 1] >= 48) and (src[pos + 1] <= 55) then
+    begin
+      pos := pos + 1;
+      uval := 0;
+      while (pos < len) and (src[pos] >= 48) and (src[pos] <= 55) do
+      begin
+        uval := uval * 8 + UInt64(src[pos] - 48);
+        pos := pos + 1;
+      end;
+      isBig := 0;
+      if uval > UInt64(9223372036854775807) then isBig := 1;
+      PushTok(TK_INT, line, -1, -1, Int64(uval), isBig);
       Continue;
     end;
 
@@ -1365,7 +1894,16 @@ begin
         pos := pos + 1;
       tOff := PoolAddN(src + start, pos - start);
       cOff := PoolAddLowerN(src + start, pos - start);
-      PushTok(LookupKeyword(PoolAt(cOff)), line, tOff, cOff, 0, 0);
+      kw := LookupKeyword(PoolAt(cOff));
+      { In FPC $H- mode, bare `string` not followed by `[` means ShortString }
+      if (UseFpcRt = 1) and (CurShortStrMode = 1) and (kw = TK_IDENT) and OffEqStr(cOff, PChar('string')) then
+      begin
+        dstart := pos;
+        while (dstart < len) and ((src[dstart] = 32) or (src[dstart] = 9)) do dstart := dstart + 1;
+        if (dstart >= len) or (src[dstart] <> 91) then
+          cOff := PoolAdd(PChar('shortstring'));
+      end;
+      PushTok(kw, line, tOff, cOff, 0, 0);
       Continue;
     end;
 
@@ -1373,12 +1911,16 @@ begin
     c2 := 0;
     if pos + 1 < len then c2 := src[pos + 1];
 
-    if (c = 58) and (c2 = 61) then begin PushTok(TK_ASSIGN, line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
-    if (c = 46) and (c2 = 46) then begin PushTok(TK_DOTDOT, line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
-    if (c = 60) and (c2 = 62) then begin PushTok(TK_NE,     line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
-    if (c = 60) and (c2 = 61) then begin PushTok(TK_LE,     line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
-    if (c = 62) and (c2 = 61) then begin PushTok(TK_GE,     line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
-    if (c = 45) and (c2 = 62) then begin PushTok(TK_ARROW,  line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 58) and (c2 = 61) then begin PushTok(TK_ASSIGN,   line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 46) and (c2 = 46) then begin PushTok(TK_DOTDOT,   line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 60) and (c2 = 62) then begin PushTok(TK_NE,       line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 60) and (c2 = 61) then begin PushTok(TK_LE,       line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 62) and (c2 = 61) then begin PushTok(TK_GE,       line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (UseFpcRt = 1) and (c = 60) and (c2 = 60) then begin PushTok(TK_SHL, line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (UseFpcRt = 1) and (c = 62) and (c2 = 62) then begin PushTok(TK_SHR, line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 62) and (c2 = 60) then begin PushTok(TK_SYMDIF,   line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 42) and (c2 = 42) then begin PushTok(TK_STARSTAR, line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
+    if (c = 45) and (c2 = 62) then begin PushTok(TK_ARROW,    line, -1, -1, 0, 0); pos := pos + 2; Continue; end;
 
     { Single-char punctuators/operators }
     pos := pos + 1;
@@ -1405,8 +1947,18 @@ begin
     end;
   end;
 
-  PushTok(TK_EOF, line, -1, -1, 0, 0);
   FreeMem(Pointer(sbuf.Data));
+end;
+
+procedure LexSource(src: PChar; len: Int64);
+begin
+  TokCount := 0;
+  LexCondDepth := 0;
+  LexActive := True;
+  LexIncludeDepth := 0;
+  if UseFpcRt = 1 then CurShortStrMode := 1 else CurShortStrMode := 0;
+  LexSourceChunk(src, len);
+  PushTok(TK_EOF, 0, -1, -1, 0, 0);
 end;
 
 { ========================================================================= }
@@ -1448,6 +2000,9 @@ begin
   Types[id].Size := 0;
   Types[id].Align := 1;
   Types[id].LayoutDone := 0;
+  Types[id].UnitIdx := CurUnitIdx;
+  Types[id].IsPrivate := 1 - InUnitInterface;
+  Types[id].OwnerFunc := CurParseFunc;
   Result := id;
 end;
 
@@ -1566,8 +2121,69 @@ begin
   Types[id].InstSize := 8;
   Types[id].VTableCount := 4;
   Types[id].Size := 8; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_SHORTSTR = 18: ShortString (256 bytes: len + 255 chars) }
+  id := NewType(TY_SHORTSTR);
+  Types[id].NameOff := PoolAdd(PChar('shortstring'));
+  Types[id].ElemTy := 255;
+  Types[id].Size := 256; Types[id].Align := 1; Types[id].LayoutDone := 1;
+  { TID_USTR = 19: UnicodeString / WideString }
+  id := NewType(TY_USTR);
+  Types[id].NameOff := PoolAdd(PChar('unicodestring'));
+  Types[id].Size := 8; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_FILE = 20: untyped File (64B) }
+  id := NewType(TY_FILE);
+  Types[id].NameOff := PoolAdd(PChar('file'));
+  Types[id].ElemTy := 0;
+  Types[id].Size := 64; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_TEXT = 21: Text / TextFile (64B) }
+  id := NewType(TY_FILE);
+  Types[id].NameOff := PoolAdd(PChar('text'));
+  Types[id].ElemTy := 1;
+  Types[id].Size := 64; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_SET64 = 22: small set (<=64 bits) }
+  id := NewType(TY_SET);
+  Types[id].NameOff := PoolAdd(PChar('__set64'));
+  Types[id].ElemTy := TID_U8;
+  Types[id].SetBytes := 8;
+  Types[id].Size := 8; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_SET256 = 23: jumbo set (256 bits) }
+  id := NewType(TY_SET);
+  Types[id].NameOff := PoolAdd(PChar('__set256'));
+  Types[id].ElemTy := TID_U8;
+  Types[id].SetBytes := 32;
+  Types[id].Size := 32; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_FUNCPTR = 24: generic function pointer (8B) }
+  id := NewType(TY_FUNCPTR);
+  Types[id].NameOff := PoolAdd(PChar('__funcptr'));
+  Types[id].ElemTy := TID_VOID;
+  Types[id].Size := 8; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_METHPTR = 25: generic method pointer (16B) }
+  id := NewType(TY_METHPTR);
+  Types[id].NameOff := PoolAdd(PChar('__methptr'));
+  Types[id].ElemTy := TID_VOID;
+  Types[id].Size := 16; Types[id].Align := 8; Types[id].LayoutDone := 1;
+  { TID_CHAR = 26: Char / AnsiChar }
+  id := NewType(TY_U8);
+  Types[id].NameOff := PoolAdd(PChar('char'));
+  Types[id].Size := 1; Types[id].Align := 1; Types[id].LayoutDone := 1;
   { Implicit System constants }
-  AddBuiltinIntConst(PChar('maxint'), TID_I64, 9223372036854775807);
+  if UseFpcRt = 1 then
+  begin
+    AddBuiltinIntConst(PChar('maxint'), TID_I32, 2147483647);
+    AddBuiltinIntConst(PChar('maxlongint'), TID_I32, 2147483647);
+    AddBuiltinIntConst(PChar('maxsmallint'), TID_I16, 32767);
+    AddBuiltinIntConst(PChar('maxint64'), TID_I64, 9223372036854775807);
+    AddBuiltinIntConst(PChar('fpc_fullversion'), TID_I32, 30204);
+    AddBuiltinIntConst(PChar('fpc_version'), TID_I32, 3);
+    AddBuiltinIntConst(PChar('fpc_release'), TID_I32, 2);
+    AddBuiltinIntConst(PChar('fpc_patch'), TID_I32, 4);
+    AddBuiltinIntConst(PChar('fmclosed'), TID_I32, 0);
+    AddBuiltinIntConst(PChar('fminput'), TID_I32, 1);
+    AddBuiltinIntConst(PChar('fmoutput'), TID_I32, 2);
+    AddBuiltinIntConst(PChar('fminout'), TID_I32, 3);
+  end
+  else
+    AddBuiltinIntConst(PChar('maxint'), TID_I64, 9223372036854775807);
   AddBuiltinIntConst(PChar('stdout'), TID_I32, 1);
   AddBuiltinIntConst(PChar('stderr'), TID_I32, 2);
   AddBuiltinIntConst(PChar('vtinteger'), TID_I32, 0);
@@ -1604,8 +2220,21 @@ end;
 function LookupBuiltinType(canon: PChar): Int32;
 begin
   if StrEq(canon, PChar('boolean'))  then Exit(TID_BOOL);
-  if StrEq(canon, PChar('char'))     then Exit(TID_U8);
-  if StrEq(canon, PChar('ansichar')) then Exit(TID_U8);
+  if StrEq(canon, PChar('boolean8')) then Exit(TID_BOOL);
+  if StrEq(canon, PChar('bytebool')) then Exit(TID_U8);
+  if StrEq(canon, PChar('boolean16')) then Exit(TID_U16);
+  if StrEq(canon, PChar('wordbool')) then Exit(TID_U16);
+  if StrEq(canon, PChar('boolean32')) then Exit(TID_U32);
+  if StrEq(canon, PChar('longbool')) then Exit(TID_U32);
+  if StrEq(canon, PChar('boolean64')) then Exit(TID_U64);
+  if StrEq(canon, PChar('qwordbool')) then Exit(TID_U64);
+  if StrEq(canon, PChar('char')) or StrEq(canon, PChar('ansichar')) then
+  begin
+    if UseFpcRt = 1 then Exit(TID_CHAR) else Exit(TID_U8);
+  end;
+  if StrEq(canon, PChar('widechar')) then Exit(TID_U16);
+  if StrEq(canon, PChar('unicodechar')) then Exit(TID_U16);
+  if StrEq(canon, PChar('ucs4char')) then Exit(TID_U32);
   if StrEq(canon, PChar('byte'))     then Exit(TID_U8);
   if StrEq(canon, PChar('uint8'))    then Exit(TID_U8);
   if StrEq(canon, PChar('int8'))     then Exit(TID_I8);
@@ -1621,26 +2250,51 @@ begin
   if StrEq(canon, PChar('cardinal')) then Exit(TID_U32);
   if StrEq(canon, PChar('longword')) then Exit(TID_U32);
   if StrEq(canon, PChar('dword'))    then Exit(TID_U32);
+  if StrEq(canon, PChar('ulong'))    then Exit(TID_U32);
   if StrEq(canon, PChar('int64'))    then Exit(TID_I64);
   if StrEq(canon, PChar('int'))      then Exit(TID_I64);
   if StrEq(canon, PChar('nativeint')) then Exit(TID_I64);
   if StrEq(canon, PChar('ptrint'))   then Exit(TID_I64);
+  if StrEq(canon, PChar('sizeint'))  then Exit(TID_I64);
+  if StrEq(canon, PChar('valsint'))  then Exit(TID_I64);
+  if StrEq(canon, PChar('comp'))     then Exit(TID_I64);
+  if StrEq(canon, PChar('currency')) then Exit(TID_I64);
+  if StrEq(canon, PChar('s64currency')) then Exit(TID_I64);
   if StrEq(canon, PChar('uint64'))   then Exit(TID_U64);
   if StrEq(canon, PChar('uint'))     then Exit(TID_U64);
   if StrEq(canon, PChar('nativeuint')) then Exit(TID_U64);
   if StrEq(canon, PChar('qword'))    then Exit(TID_U64);
   if StrEq(canon, PChar('ptruint'))  then Exit(TID_U64);
+  if StrEq(canon, PChar('sizeuint')) then Exit(TID_U64);
+  if StrEq(canon, PChar('valuint'))  then Exit(TID_U64);
   if StrEq(canon, PChar('float32'))  then Exit(TID_F32);
   if StrEq(canon, PChar('single'))   then Exit(TID_F32);
+  if StrEq(canon, PChar('s32real'))  then Exit(TID_F32);
   if StrEq(canon, PChar('float64'))  then Exit(TID_F64);
   if StrEq(canon, PChar('float'))    then Exit(TID_F64);
   if StrEq(canon, PChar('double'))   then Exit(TID_F64);
+  if StrEq(canon, PChar('s64real'))  then Exit(TID_F64);
   if StrEq(canon, PChar('real'))     then Exit(TID_F64);
+  if StrEq(canon, PChar('extended')) then Exit(TID_F64);
+  if StrEq(canon, PChar('valreal'))  then Exit(TID_F64);
   if StrEq(canon, PChar('pointer'))  then Exit(TID_PTR_VOID);
+  if StrEq(canon, PChar('void_pointer')) then Exit(TID_PTR_VOID);
   if StrEq(canon, PChar('tclass'))   then Exit(TID_PTR_VOID);
   if StrEq(canon, PChar('pchar'))    then Exit(TID_PCHAR);
+  if StrEq(canon, PChar('pansichar')) then Exit(TID_PCHAR);
+  if StrEq(canon, PChar('char_pointer')) then Exit(TID_PCHAR);
+  if StrEq(canon, PChar('widechar_pointer')) then Exit(TID_PTR_VOID);
+  if StrEq(canon, PChar('pbyte'))    then Exit(TID_PCHAR);
   if StrEq(canon, PChar('string'))   then Exit(TID_STR);
   if StrEq(canon, PChar('ansistring')) then Exit(TID_STR);
+  if StrEq(canon, PChar('rawbytestring')) then Exit(TID_STR);
+  if StrEq(canon, PChar('utf8string')) then Exit(TID_STR);
+  if StrEq(canon, PChar('shortstring')) then Exit(TID_SHORTSTR);
+  if StrEq(canon, PChar('unicodestring')) then Exit(TID_USTR);
+  if StrEq(canon, PChar('widestring')) then Exit(TID_USTR);
+  if StrEq(canon, PChar('file'))     then Exit(TID_FILE);
+  if StrEq(canon, PChar('text'))     then Exit(TID_TEXT);
+  if StrEq(canon, PChar('textfile')) then Exit(TID_TEXT);
   if StrEq(canon, PChar('tobject'))  then Exit(TID_TOBJECT);
   Result := -1;
 end;
@@ -2018,6 +2672,11 @@ begin
           while True do
           begin
             arg := ParseExprPrec(1);
+          if Match(TK_COLON) then
+          begin
+            ParseExprPrec(1);
+            if Match(TK_COLON) then ParseExprPrec(1);
+          end;
             if firstArg < 0 then firstArg := arg else Exprs[lastArg].Next := arg;
             lastArg := arg;
             if not Match(TK_COMMA) then Break;
@@ -2210,6 +2869,11 @@ begin
         while True do
         begin
           arg := ParseExprPrec(1);
+          if Match(TK_COLON) then
+          begin
+            ParseExprPrec(1);
+            if Match(TK_COLON) then ParseExprPrec(1);
+          end;
           if firstArg < 0 then firstArg := arg
           else Exprs[lastArg].Next := arg;
           lastArg := arg;
@@ -2290,6 +2954,7 @@ begin
     op := 0;
     prec := 0;
     case CurKind() of
+      TK_STARSTAR: begin op := BOP_STARSTAR; prec := 10; end;
       TK_STAR:  begin op := BOP_MUL;  prec := 9; end;
       TK_SLASH: begin op := BOP_FDIV; prec := 9; end;
       TK_DIV:   begin op := BOP_DIV;  prec := 9; end;
@@ -2301,6 +2966,7 @@ begin
       TK_MINUS: begin op := BOP_SUB;  prec := 8; end;
       TK_OR:    begin op := BOP_OR;   prec := 8; end;
       TK_XOR:   begin op := BOP_XOR;  prec := 8; end;
+      TK_SYMDIF: begin op := BOP_SYMDIF; prec := 8; end;
       TK_EQ:    begin op := BOP_EQ;   prec := 7; end;
       TK_NE:    begin op := BOP_NE;   prec := 7; end;
       TK_LT:    begin op := BOP_LT;   prec := 7; end;
@@ -2333,12 +2999,194 @@ end;
 
 { Type expression parser }
 
+procedure ParseRecordBodyInto(tyId: Int32; curUnionId, curArmId: Int32);
+var
+  nNames, fNameOff, fTyId, fId, i, uId, aId, isVirt, isOvr, isAbs, isStat, isOvl: Int32;
+  names: array[0..255] of Int32;
+begin
+  while (CurKind() <> TK_END) and (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do
+  begin
+    SkipAttributes();
+    if Match(TK_SEMI) then Continue;
+    if (CurKind() = TK_END) or (CurKind() = TK_RPAREN) then Break;
+    if MatchIdent(PChar('strict')) then
+    begin
+      MatchIdent(PChar('private')); MatchIdent(PChar('protected'));
+      Continue;
+    end;
+    if MatchIdent(PChar('private')) or MatchIdent(PChar('public')) or
+       MatchIdent(PChar('protected')) or MatchIdent(PChar('published')) then Continue;
+
+    { Variant record part: case [tag:] TagType of val1, val2: (fields...); ... }
+    if Match(TK_CASE) then
+    begin
+      if (CurKind() = TK_IDENT) and (PeekKind(1) = TK_COLON) then
+      begin
+        fNameOff := ExpectIdent();
+        Advance(); { ':' }
+        fTyId := ParseTypeExpr();
+        if FieldCount >= MAX_FIELDS then Fatal(PChar('too many record fields'));
+        fId := FieldCount; FieldCount := FieldCount + 1;
+        Fields[fId].NameOff := fNameOff;
+        Fields[fId].TyId := fTyId;
+        Fields[fId].Offset := 0;
+        Fields[fId].UnionId := curUnionId;
+        Fields[fId].ArmId := curArmId;
+        Fields[fId].Next := -1;
+        if Types[tyId].FirstField < 0 then Types[tyId].FirstField := fId
+        else Fields[Types[tyId].LastField].Next := fId;
+        Types[tyId].LastField := fId;
+      end
+      else
+        ParseTypeExpr();
+      Expect(TK_OF, PChar('expected ''of'' in variant record'));
+      NextUnionId := NextUnionId + 1;
+      uId := NextUnionId;
+      aId := 0;
+      while (CurKind() <> TK_END) and (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do
+      begin
+        if Match(TK_SEMI) then Continue;
+        if (CurKind() = TK_END) or (CurKind() = TK_RPAREN) then Break;
+        while True do
+        begin
+          ParseExpr();
+          if Match(TK_DOTDOT) then ParseExpr();
+          if not Match(TK_COMMA) then Break;
+        end;
+        Expect(TK_COLON, PChar('expected '':'' in variant arm'));
+        Expect(TK_LPAREN, PChar('expected ''('' in variant arm'));
+        aId := aId + 1;
+        ParseRecordBodyInto(tyId, uId, aId);
+        Expect(TK_RPAREN, PChar('expected '')'' in variant arm'));
+        Match(TK_SEMI);
+      end;
+      Break;
+    end;
+
+    { class operator / class function / class procedure inside record/object }
+    if Match(TK_CLASS) then
+    begin
+      if MatchIdent(PChar('operator')) then
+      begin
+        if CurKind() = TK_IDENT then Advance() else Advance();
+        SkipParamList();
+        Expect(TK_COLON, PChar('expected '':'' in operator header'));
+        ParseTypeExpr();
+        Expect(TK_SEMI, PChar('expected '';'' in operator header'));
+        Continue;
+      end;
+    end;
+
+    { Method header declarations inside record/object }
+    if Match(TK_FUNCTION) then
+    begin
+      ExpectIdent();
+      SkipParamList();
+      Expect(TK_COLON, PChar('expected '':'' in method header'));
+      ParseTypeExpr();
+      Expect(TK_SEMI, PChar('expected '';'' in method header'));
+      isVirt := 0; isOvr := 0; isAbs := 0; isStat := 0; isOvl := 0;
+      ParseMethodHeaderDirectives(isVirt, isOvr, isAbs, isStat, isOvl);
+      Continue;
+    end;
+    if Match(TK_PROCEDURE) or Match(TK_CONSTRUCTOR) or Match(TK_DESTRUCTOR) then
+    begin
+      ExpectIdent();
+      SkipParamList();
+      Expect(TK_SEMI, PChar('expected '';'' in method header'));
+      isVirt := 0; isOvr := 0; isAbs := 0; isStat := 0; isOvl := 0;
+      ParseMethodHeaderDirectives(isVirt, isOvr, isAbs, isStat, isOvl);
+      Continue;
+    end;
+
+    { Property inside record/object }
+    if Match(TK_PROPERTY) then
+    begin
+      if PropCount >= MAX_PROPS then Fatal(PChar('too many properties'));
+      fId := PropCount; PropCount := PropCount + 1;
+      Props[fId].NameOff := ExpectIdent();
+      Props[fId].IdxTyId := -1;
+      Props[fId].ReadOff := -1;
+      Props[fId].WriteOff := -1;
+      Props[fId].IsDefault := 0;
+      Props[fId].Next := -1;
+      if Match(TK_LBRACK) then
+      begin
+        ExpectIdent();
+        while Match(TK_COMMA) do ExpectIdent();
+        Expect(TK_COLON, PChar('expected '':'' in indexed property'));
+        Props[fId].IdxTyId := ParseTypeExpr();
+        Expect(TK_RBRACK, PChar('expected '']'' in indexed property'));
+      end;
+      Expect(TK_COLON, PChar('expected '':'' in property'));
+      Props[fId].TyId := ParseTypeExpr();
+      while (CurKind() <> TK_SEMI) and (CurKind() <> TK_EOF) do
+      begin
+        if MatchIdent(PChar('read')) then Props[fId].ReadOff := ExpectIdent()
+        else if MatchIdent(PChar('write')) then Props[fId].WriteOff := ExpectIdent()
+        else if MatchIdent(PChar('default')) then
+        begin
+          Props[fId].IsDefault := 1;
+          if CurKind() <> TK_SEMI then ParseExpr();
+        end
+        else Advance();
+      end;
+      Expect(TK_SEMI, PChar('expected '';'' after property'));
+      if MatchIdent(PChar('default')) then
+      begin
+        Props[fId].IsDefault := 1;
+        Expect(TK_SEMI, PChar('expected '';'' after default'));
+      end;
+      if Types[tyId].FirstProp < 0 then Types[tyId].FirstProp := fId
+      else Props[Types[tyId].LastProp].Next := fId;
+      Types[tyId].LastProp := fId;
+      Continue;
+    end;
+
+    nNames := 0;
+    while True do
+    begin
+      fNameOff := ExpectIdent();
+      if nNames < 256 then
+      begin
+        names[nNames] := fNameOff;
+        nNames := nNames + 1;
+      end;
+      if not Match(TK_COMMA) then Break;
+    end;
+    Expect(TK_COLON, PChar('expected '':'' in record field'));
+    fTyId := ParseTypeExpr();
+    if (CurKind() <> TK_END) and (CurKind() <> TK_RPAREN) then
+      Expect(TK_SEMI, PChar('expected '';'' after record field'));
+
+    for i := 0 to nNames - 1 do
+    begin
+      if FieldCount >= MAX_FIELDS then Fatal(PChar('too many record fields'));
+      fId := FieldCount;
+      FieldCount := FieldCount + 1;
+      Fields[fId].NameOff := names[i];
+      Fields[fId].TyId := fTyId;
+      Fields[fId].Offset := 0;
+      Fields[fId].UnionId := curUnionId;
+      Fields[fId].ArmId := curArmId;
+      Fields[fId].Next := -1;
+      if Types[tyId].FirstField < 0 then Types[tyId].FirstField := fId
+      else Fields[Types[tyId].LastField].Next := fId;
+      Types[tyId].LastField := fId;
+    end;
+  end;
+end;
+
 function ParseTypeExpr: Int32;
 var
-  id, loE, hiE, elemT, nameOff, b, gIdx, ac, isRef, isFunc, byRef, nNames, i, pId, pTy: Int32;
+  id, loE, hiE, elemT, nameOff, b, gIdx, ac, isRef, isFunc, byRef, nNames, i, pId, pTy, isPacked, nDims, di, savedPos: Int32;
   gArgs: array[0..3] of Int32;
   pNames: array[0..31] of Int32;
+  dimLo: array[0..7] of Int32;
+  dimHi: array[0..7] of Int32;
+  dimTy: array[0..7] of Int32;
 begin
+  Match(TK_TYPE);
   if Match(TK_CARET) then
   begin
     elemT := ParseTypeExpr();
@@ -2346,6 +3194,39 @@ begin
     Types[id].ElemTy := elemT;
     Types[id].Size := 8;
     Types[id].Align := 8;
+    Result := id;
+    Exit;
+  end;
+
+  isPacked := 0;
+  if Match(TK_PACKED) or Match(TK_BITPACKED) then
+    isPacked := 1;
+
+  if Match(TK_FILE) then
+  begin
+    if Match(TK_OF) then ParseTypeExpr();
+    Result := TID_FILE;
+    Exit;
+  end;
+
+  if Match(TK_CLASS) then
+  begin
+    Expect(TK_OF, PChar('expected ''of'' after class in type expression'));
+    elemT := ParseTypeExpr();
+    id := NewType(TY_CLASSREF);
+    Types[id].ElemTy := elemT;
+    Types[id].Size := 8;
+    Types[id].Align := 8;
+    Result := id;
+    Exit;
+  end;
+
+  if Match(TK_RECORD) then
+  begin
+    id := NewType(TY_RECORD);
+    Types[id].IsPacked := isPacked;
+    ParseRecordBodyInto(id, 0, 0);
+    Expect(TK_END, PChar('expected ''end'' in inline record'));
     Result := id;
     Exit;
   end;
@@ -2385,7 +3266,7 @@ begin
         while True do
         begin
           byRef := 0;
-          if Match(TK_VAR) or Match(TK_OUT) then byRef := 1
+          if Match(TK_VAR) or Match(TK_OUT) or MatchIdent(PChar('constref')) then byRef := 1
           else Match(TK_CONST);
           nNames := 0;
           while True do
@@ -2410,6 +3291,7 @@ begin
             Types[id].ParamCount := Types[id].ParamCount + 1;
           end;
           if not Match(TK_SEMI) then Break;
+          if CurKind() = TK_RPAREN then Break;
         end;
       end;
       Expect(TK_RPAREN, PChar('expected '')'' in procedural type'));
@@ -2421,8 +3303,34 @@ begin
     end;
     if (isRef = 0) and Match(TK_OF) then
     begin
-      MatchIdent(PChar('object'));
+      if not Match(TK_OBJECT) then MatchIdent(PChar('object'));
       Types[id].Kind := TY_METHPTR;
+    end
+    else if (isRef = 0) and Match(TK_IS) then
+    begin
+      MatchIdent(PChar('nested'));
+      Types[id].Kind := TY_CLOSURE;
+    end;
+    while True do
+    begin
+      if CurKind() = TK_SEMI then
+      begin
+        if (PeekKind(1) = TK_IDENT) and
+           (OffEqStr(Tokens[TokPos + 1].CanonOff, PChar('cdecl')) or
+            OffEqStr(Tokens[TokPos + 1].CanonOff, PChar('stdcall')) or
+            OffEqStr(Tokens[TokPos + 1].CanonOff, PChar('register')) or
+            OffEqStr(Tokens[TokPos + 1].CanonOff, PChar('pascal')) or
+            OffEqStr(Tokens[TokPos + 1].CanonOff, PChar('noreturn'))) then
+        begin
+          Advance(); Advance();
+          Continue;
+        end;
+      end
+      else if MatchIdent(PChar('cdecl')) or MatchIdent(PChar('stdcall')) or
+              MatchIdent(PChar('register')) or MatchIdent(PChar('pascal')) or
+              MatchIdent(PChar('noreturn')) then
+        Continue;
+      Break;
     end;
     if (Types[id].Kind = TY_CLOSURE) or (Types[id].Kind = TY_METHPTR) then
     begin
@@ -2440,17 +3348,48 @@ begin
   begin
     if Match(TK_LBRACK) then
     begin
-      loE := ParseExpr();
-      Expect(TK_DOTDOT, PChar('expected ''..'' in array bounds'));
-      hiE := ParseExpr();
+      nDims := 0;
+      while True do
+      begin
+        loE := ParseExpr();
+        hiE := -1;
+        pTy := -1;
+        if Match(TK_DOTDOT) then
+          hiE := ParseExpr()
+        else if Exprs[loE].Kind = EK_IDENT then
+        begin
+          b := LookupBuiltinType(PoolAt(Exprs[loE].CanonOff));
+          if b >= 0 then pTy := b
+          else
+          begin
+            pTy := NewType(TY_ALIAS_REF);
+            Types[pTy].NameOff := Exprs[loE].CanonOff;
+          end;
+          loE := -1;
+        end;
+        if nDims < 8 then
+        begin
+          dimLo[nDims] := loE;
+          dimHi[nDims] := hiE;
+          dimTy[nDims] := pTy;
+          nDims := nDims + 1;
+        end;
+        if not Match(TK_COMMA) then Break;
+      end;
       Expect(TK_RBRACK, PChar('expected '']'' in array type'));
       Expect(TK_OF, PChar('expected ''of'' in array type'));
       elemT := ParseTypeExpr();
-      id := NewType(TY_ARRAY);
-      Types[id].ElemTy := elemT;
-      Types[id].LoExpr := loE;
-      Types[id].HiExpr := hiE;
-      Result := id;
+      for di := nDims - 1 downto 0 do
+      begin
+        id := NewType(TY_ARRAY);
+        Types[id].ElemTy := elemT;
+        Types[id].LoExpr := dimLo[di];
+        Types[id].HiExpr := dimHi[di];
+        Types[id].ParentTy := dimTy[di];
+        Types[id].IsPacked := isPacked;
+        elemT := id;
+      end;
+      Result := elemT;
       Exit;
     end
     else
@@ -2460,7 +3399,7 @@ begin
         elemT := TID_PTR_VOID
       else
         elemT := ParseTypeExpr();
-      if UseBlaiseRt = 1 then
+      if (UseBlaiseRt = 1) or (UseFpcRt = 1) then
       begin
         id := NewType(TY_DYNARR);
         Types[id].ElemTy := elemT;
@@ -2479,7 +3418,69 @@ begin
     end;
   end;
 
+  if Match(TK_LPAREN) then
+  begin
+    id := NewType(TY_ENUM);
+    Types[id].Size := 4; Types[id].Align := 4; Types[id].LayoutDone := 1;
+    pId := -1;
+    while (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do
+    begin
+      nameOff := ExpectIdent();
+      loE := -1;
+      if Match(TK_EQ) or Match(TK_ASSIGN) then loE := ParseExpr();
+      if ConstCount >= MAX_CONSTS then Fatal(PChar('too many constants'));
+      ac := ConstCount; ConstCount := ConstCount + 1;
+      Consts[ac].NameOff := nameOff;
+      Consts[ac].TyId := id;
+      Consts[ac].ExprId := loE;
+      Consts[ac].ValKind := 0;
+      Consts[ac].IVal := Int64(pId);
+      Consts[ac].StrOff := -1;
+      Consts[ac].StrLen := 0;
+      Consts[ac].GlobalIdx := -1;
+      Consts[ac].Resolved := 0;
+      Consts[ac].UnitIdx := CurUnitIdx;
+      Consts[ac].IsPrivate := 1 - InUnitInterface;
+      pId := ac;
+      if not Match(TK_COMMA) then Break;
+    end;
+    Expect(TK_RPAREN, PChar('expected '')'' in inline enum'));
+    Result := id;
+    Exit;
+  end;
+
+  if (CurKind() = TK_INT) or (CurKind() = TK_MINUS) or (CurKind() = TK_PLUS) or (CurKind() = TK_STR) or
+     ((CurKind() = TK_IDENT) and ((PeekKind(1) = TK_DOTDOT) or (PeekKind(1) = TK_LPAREN) or
+      (PeekKind(1) = TK_PLUS) or (PeekKind(1) = TK_MINUS))) then
+  begin
+    savedPos := TokPos;
+    loE := ParseExprPrec(8);
+    if Match(TK_DOTDOT) then
+    begin
+      hiE := ParseExprPrec(8);
+      id := NewType(TY_SUBRANGE);
+      Types[id].LoExpr := loE;
+      Types[id].HiExpr := hiE;
+      Types[id].ElemTy := TID_I32;
+      Result := id;
+      Exit;
+    end;
+    TokPos := savedPos;
+  end;
+
   nameOff := ExpectIdent();
+  if (OffEqStr(nameOff, PChar('string')) or OffEqStr(nameOff, PChar('shortstring'))) and Match(TK_LBRACK) then
+  begin
+    hiE := ParseExpr();
+    Expect(TK_RBRACK, PChar('expected '']'' in string[N]'));
+    id := NewType(TY_SHORTSTR);
+    Types[id].HiExpr := hiE;
+    Types[id].ElemTy := 255;
+    Types[id].Size := 256;
+    Types[id].Align := 1;
+    Result := id;
+    Exit;
+  end;
   while Match(TK_DOT) do
     nameOff := ExpectIdent();
 
@@ -2513,6 +3514,18 @@ begin
   begin
     Result := b;
     Exit;
+  end;
+
+  { Check local types declared inside current function first }
+  if CurParseFunc >= 0 then
+  begin
+    for id := TypeCount - 1 downto 15 do
+    begin
+      if (Types[id].OwnerFunc = CurParseFunc) and (Types[id].NameOff >= 0) and
+         OffEq(Types[id].NameOff, nameOff) and
+         ((Types[id].Kind <> TY_ALIAS_REF) or (Types[id].ElemTy >= 0)) then
+        Exit(id);
+    end;
   end;
 
   id := NewType(TY_ALIAS_REF);
@@ -2722,7 +3735,14 @@ begin
   begin
     s := NewStmt(SK_RAISE, line);
     if (CurKind() <> TK_SEMI) and (CurKind() <> TK_END) and (CurKind() <> TK_ELSE) and (CurKind() <> TK_EXCEPT) and (CurKind() <> TK_FINALLY) then
+    begin
       Stmts[s].E1 := ParseExpr();
+      if MatchIdent(PChar('at')) then
+      begin
+        ParseExpr();
+        if Match(TK_COMMA) then ParseExpr();
+      end;
+    end;
     Result := s;
     Exit;
   end;
@@ -2730,11 +3750,58 @@ begin
   if Match(TK_WITH) then
   begin
     e1 := ParseExpr();
-    Expect(TK_DO, PChar('expected ''do'' in with'));
-    body := ParseStmt();
     s := NewStmt(SK_WITH, line);
     Stmts[s].E1 := e1;
-    Stmts[s].S1 := body;
+    arm := s;
+    while Match(TK_COMMA) do
+    begin
+      e2 := ParseExpr();
+      pat := NewStmt(SK_WITH, line);
+      Stmts[pat].E1 := e2;
+      Stmts[arm].S1 := pat;
+      arm := pat;
+    end;
+    Expect(TK_DO, PChar('expected ''do'' in with'));
+    body := ParseStmt();
+    Stmts[arm].S1 := body;
+    Result := s;
+    Exit;
+  end;
+
+  if Match(TK_GOTO) then
+  begin
+    s := NewStmt(SK_GOTO, line);
+    if CurKind() = TK_INT then
+    begin
+      Stmts[s].NameOff := PoolAdd(PChar('__lbl'));
+      Stmts[s].Flag := Int32(Tokens[TokPos].IVal);
+      Advance();
+    end
+    else
+    begin
+      Stmts[s].NameOff := ExpectIdent();
+      Stmts[s].Flag := -1;
+    end;
+    Result := s;
+    Exit;
+  end;
+
+  if (UseFpcRt = 1) and ((CurKind() = TK_IDENT) or (CurKind() = TK_INT)) and (PeekKind(1) = TK_COLON) then
+  begin
+    s := NewStmt(SK_LABEL, line);
+    if CurKind() = TK_INT then
+    begin
+      Stmts[s].NameOff := PoolAdd(PChar('__lbl'));
+      Stmts[s].Flag := Int32(Tokens[TokPos].IVal);
+      Advance();
+    end
+    else
+    begin
+      Stmts[s].NameOff := ExpectIdent();
+      Stmts[s].Flag := -1;
+    end;
+    Advance(); { ':' }
+    Stmts[s].S1 := ParseStmt();
     Result := s;
     Exit;
   end;
@@ -2745,7 +3812,7 @@ begin
     Expect(TK_OF, PChar('expected ''of'' in case'));
     firstArm := -1;
     lastArm := -1;
-    while (CurKind() <> TK_END) and (CurKind() <> TK_ELSE) and (CurKind() <> TK_EOF) do
+    while (CurKind() <> TK_END) and (CurKind() <> TK_ELSE) and (CurKind() <> TK_OTHERWISE) and (CurKind() <> TK_EOF) do
     begin
       if Match(TK_SEMI) then Continue;
       firstPat := -1;
@@ -2768,7 +3835,7 @@ begin
         if not Match(TK_COMMA) then Break;
       end;
       Expect(TK_COLON, PChar('expected '':'' in case arm'));
-      if (CurKind() = TK_SEMI) or (CurKind() = TK_END) or (CurKind() = TK_ELSE) then
+      if (CurKind() = TK_SEMI) or (CurKind() = TK_END) or (CurKind() = TK_ELSE) or (CurKind() = TK_OTHERWISE) then
         body := NewStmt(SK_NOP, CurLine())
       else
         body := ParseStmt();
@@ -2784,7 +3851,7 @@ begin
       lastArm := arm;
     end;
     elseS := -1;
-    if Match(TK_ELSE) then
+    if Match(TK_ELSE) or Match(TK_OTHERWISE) then
       elseS := ParseStmtList(TK_END, TK_EOF);
     Expect(TK_END, PChar('expected ''end'' in case'));
     s := NewStmt(SK_CASE, line);
@@ -2868,7 +3935,15 @@ begin
     else if MatchIdent(PChar('inline')) then begin Match(TK_SEMI); any := True; end
     else if MatchIdent(PChar('cdecl')) then begin Match(TK_SEMI); any := True; end
     else if MatchIdent(PChar('stdcall')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('register')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('pascal')) then begin Match(TK_SEMI); any := True; end
     else if MatchIdent(PChar('noreturn')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('nostackframe')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('compilerproc')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('platform')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('unimplemented')) then begin Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('dynamic')) then begin isVirt := 1; Match(TK_SEMI); any := True; end
+    else if MatchIdent(PChar('final')) then begin Match(TK_SEMI); any := True; end
     else if MatchIdent(PChar('deprecated')) then
     begin
       if CurKind() = TK_STR then Advance();
@@ -2882,7 +3957,7 @@ end;
 procedure ParseParamListInto(var firstP, lastP, pCount: Int32);
 var
   byRef, nNames, tyId, defE, i, pId: Int32;
-  names: array[0..63] of Int32;
+  names: array[0..255] of Int32;
 begin
   if not Match(TK_LPAREN) then Exit;
   if CurKind() <> TK_RPAREN then
@@ -2890,19 +3965,22 @@ begin
     while True do
     begin
       byRef := 0;
-      if Match(TK_VAR) or Match(TK_OUT) then byRef := 1
+      if Match(TK_VAR) or Match(TK_OUT) or MatchIdent(PChar('constref')) then byRef := 1
       else Match(TK_CONST);
       nNames := 0;
       while True do
       begin
-        if nNames < 64 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
+        if nNames < 256 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
         else ExpectIdent();
         if not Match(TK_COMMA) then Break;
       end;
       if Match(TK_COLON) then
         tyId := ParseTypeExpr()
       else
+      begin
         tyId := TID_PTR_VOID;
+        byRef := 1;
+      end;
       defE := -1;
       if Match(TK_EQ) then
         defE := ParseExpr();
@@ -2940,7 +4018,7 @@ end;
 procedure ParseTypeSection;
 var
   nameOff, rawOff, tyId, isPacked, fNameOff, fTyId, fId, i, nNames, itemOff, valE: Int32;
-  names: array[0..63] of Int32;
+  names: array[0..255] of Int32;
   cId, prevVal, gIdx, pCnt, tStart, blkDepth, mKind, isStat, isVirt, isOvr, isAbs, isOvl: Int32;
   vmId, pId, prId, pFirst, pLast, pNum, retT, baseOff, impId, fSlot, gStartTok: Int32;
   isVis, isClassMeth: Boolean;
@@ -2949,6 +4027,10 @@ begin
   begin
     SkipAttributes();
     if CurKind() <> TK_IDENT then Break;
+    if (UseFpcRt = 1) and (CurIdentIs(PChar('operator')) or CurIdentIs(PChar('private')) or
+       CurIdentIs(PChar('public')) or CurIdentIs(PChar('protected')) or
+       CurIdentIs(PChar('published')) or CurIdentIs(PChar('strict'))) then Break;
+    if (PeekKind(1) <> TK_EQ) and (PeekKind(1) <> TK_LT) then Break;
     gStartTok := TokPos;
     nameOff := ExpectIdentRaw(rawOff);
 
@@ -3028,9 +4110,24 @@ begin
 
     Expect(TK_EQ, PChar('expected ''='' in type definition'));
 
-    { Class declaration: T = class; or T = class(Parent, Intf1, ...) ... end; }
+    { Class declaration: T = class; or T = class of Base; or T = class(Parent, Intf1, ...) ... end; }
     if Match(TK_CLASS) then
     begin
+      { Metaclass: T = class of TBase; }
+      if Match(TK_OF) then
+      begin
+        fTyId := ParseTypeExpr();
+        Expect(TK_SEMI, PChar('expected '';'' after class of'));
+        tyId := NewType(TY_CLASSREF);
+        Types[tyId].NameOff := nameOff;
+        Types[tyId].RawNameOff := rawOff;
+        Types[tyId].ElemTy := fTyId;
+        Types[tyId].Size := 8; Types[tyId].Align := 8;
+        Types[tyId].UnitIdx := CurUnitIdx;
+        Types[tyId].IsPrivate := 1 - InUnitInterface;
+        Continue;
+      end;
+
       { Forward class declaration: T = class; }
       if Match(TK_SEMI) then
       begin
@@ -3061,6 +4158,10 @@ begin
       Types[tyId].RawNameOff := rawOff;
       Types[tyId].ParentTy := TID_TOBJECT;
       Types[tyId].Size := 8; Types[tyId].Align := 8;
+
+      { Optional abstract/sealed modifier }
+      MatchIdent(PChar('abstract'));
+      MatchIdent(PChar('sealed'));
 
       { Optional (Parent, Intf1, Intf2) }
       if Match(TK_LPAREN) then
@@ -3106,6 +4207,11 @@ begin
                  MatchIdent(PChar('protected')) or MatchIdent(PChar('published'));
         if isVis then Continue;
 
+        { Nested type / const / var blocks inside class }
+        if Match(TK_TYPE) then begin ParseTypeSection(); Continue; end;
+        if Match(TK_CONST) then begin ParseConstSection(); Continue; end;
+        if Match(TK_VAR) then Continue;
+
         { static var / class var }
         isStat := 0;
         if CurIdentIs(PChar('static')) or (CurKind() = TK_CLASS) then
@@ -3116,7 +4222,7 @@ begin
             nNames := 0;
             while True do
             begin
-              if nNames < 64 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
+              if nNames < 256 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
               else ExpectIdent();
               if not Match(TK_COMMA) then Break;
             end;
@@ -3130,6 +4236,9 @@ begin
               Globals[GlobalCount].TyId := fTyId;
               Globals[GlobalCount].InitExpr := -1;
               Globals[GlobalCount].IsConst := 0;
+              Globals[GlobalCount].AliasOff := -1;
+              Globals[GlobalCount].UnitIdx := CurUnitIdx;
+              Globals[GlobalCount].IsPrivate := 0;
               GlobalCount := GlobalCount + 1;
             end;
             Continue;
@@ -3233,7 +4342,7 @@ begin
         while True do
         begin
           fNameOff := ExpectIdent();
-          if nNames < 64 then begin names[nNames] := fNameOff; nNames := nNames + 1; end;
+          if nNames < 256 then begin names[nNames] := fNameOff; nNames := nNames + 1; end;
           if not Match(TK_COMMA) then Break;
         end;
         Expect(TK_COLON, PChar('expected '':'' in class field'));
@@ -3365,88 +4474,37 @@ begin
       Continue;
     end;
 
-    { Record or packed record }
+    { Record, packed/bitpacked record, or Turbo Pascal object }
     isPacked := 0;
-    if Match(TK_PACKED) then isPacked := 1;
+    if Match(TK_PACKED) or Match(TK_BITPACKED) then isPacked := 1;
+    if Match(TK_OBJECT) then
+    begin
+      tyId := NewType(TY_OBJECT);
+      Types[tyId].NameOff := nameOff;
+      Types[tyId].RawNameOff := rawOff;
+      Types[tyId].IsPacked := isPacked;
+      Types[tyId].UnitIdx := CurUnitIdx;
+      Types[tyId].IsPrivate := 1 - InUnitInterface;
+      if Match(TK_LPAREN) then
+      begin
+        Types[tyId].ParentTy := ParseTypeExpr();
+        Expect(TK_RPAREN, PChar('expected '')'' after object parent'));
+        if Match(TK_SEMI) then Continue;
+      end;
+      ParseRecordBodyInto(tyId, 0, 0);
+      Expect(TK_END, PChar('expected ''end'' in object'));
+      Expect(TK_SEMI, PChar('expected '';'' after object'));
+      Continue;
+    end;
     if Match(TK_RECORD) then
     begin
       tyId := NewType(TY_RECORD);
       Types[tyId].NameOff := nameOff;
       Types[tyId].RawNameOff := rawOff;
       Types[tyId].IsPacked := isPacked;
-
-      while (CurKind() <> TK_END) and (CurKind() <> TK_EOF) do
-      begin
-        SkipAttributes();
-        if Match(TK_SEMI) then Continue;
-        if CurKind() = TK_END then Break;
-        if MatchIdent(PChar('private')) or MatchIdent(PChar('public')) then Continue;
-
-        { class operator Add/Equal/Negative(...) inside record }
-        if Match(TK_CLASS) then
-        begin
-          if MatchIdent(PChar('operator')) then
-          begin
-            ExpectIdent();
-            SkipParamList();
-            Expect(TK_COLON, PChar('expected '':'' in operator header'));
-            ParseTypeExpr();
-            Expect(TK_SEMI, PChar('expected '';'' in operator header'));
-            Continue;
-          end;
-        end;
-
-        { Skip method header declarations inside record }
-        if Match(TK_FUNCTION) then
-        begin
-          ExpectIdent();
-          SkipParamList();
-          Expect(TK_COLON, PChar('expected '':'' in method header'));
-          ParseTypeExpr();
-          Expect(TK_SEMI, PChar('expected '';'' in method header'));
-          isVirt := 0; isOvr := 0; isAbs := 0; isStat := 0; isOvl := 0;
-          ParseMethodHeaderDirectives(isVirt, isOvr, isAbs, isStat, isOvl);
-          Continue;
-        end;
-        if Match(TK_PROCEDURE) or Match(TK_CONSTRUCTOR) then
-        begin
-          ExpectIdent();
-          SkipParamList();
-          Expect(TK_SEMI, PChar('expected '';'' in method header'));
-          isVirt := 0; isOvr := 0; isAbs := 0; isStat := 0; isOvl := 0;
-          ParseMethodHeaderDirectives(isVirt, isOvr, isAbs, isStat, isOvl);
-          Continue;
-        end;
-
-        nNames := 0;
-        while True do
-        begin
-          fNameOff := ExpectIdent();
-          if nNames < 64 then
-          begin
-            names[nNames] := fNameOff;
-            nNames := nNames + 1;
-          end;
-          if not Match(TK_COMMA) then Break;
-        end;
-        Expect(TK_COLON, PChar('expected '':'' in record field'));
-        fTyId := ParseTypeExpr();
-        Expect(TK_SEMI, PChar('expected '';'' after record field'));
-
-        for i := 0 to nNames - 1 do
-        begin
-          if FieldCount >= MAX_FIELDS then Fatal(PChar('too many record fields'));
-          fId := FieldCount;
-          FieldCount := FieldCount + 1;
-          Fields[fId].NameOff := names[i];
-          Fields[fId].TyId := fTyId;
-          Fields[fId].Offset := 0;
-          Fields[fId].Next := -1;
-          if Types[tyId].FirstField < 0 then Types[tyId].FirstField := fId
-          else Fields[Types[tyId].LastField].Next := fId;
-          Types[tyId].LastField := fId;
-        end;
-      end;
+      Types[tyId].UnitIdx := CurUnitIdx;
+      Types[tyId].IsPrivate := 1 - InUnitInterface;
+      ParseRecordBodyInto(tyId, 0, 0);
       Expect(TK_END, PChar('expected ''end'' in record'));
       Expect(TK_SEMI, PChar('expected '';'' after record'));
       Continue;
@@ -3466,7 +4524,7 @@ begin
       begin
         itemOff := ExpectIdent();
         valE := -1;
-        if Match(TK_EQ) then
+        if Match(TK_EQ) or Match(TK_ASSIGN) then
           valE := ParseExpr();
         if ConstCount >= MAX_CONSTS then Fatal(PChar('too many constants'));
         cId := ConstCount;
@@ -3480,6 +4538,8 @@ begin
         Consts[cId].StrLen := 0;
         Consts[cId].GlobalIdx := -1;
         Consts[cId].Resolved := 0;
+        Consts[cId].UnitIdx := CurUnitIdx;
+        Consts[cId].IsPrivate := 1 - InUnitInterface;
         prevVal := cId;
         if not Match(TK_COMMA) then Break;
       end;
@@ -3498,11 +4558,97 @@ begin
   end;
 end;
 
+procedure SkipHintDirectives;
+begin
+  while True do
+  begin
+    if MatchIdent(PChar('deprecated')) then
+    begin
+      if CurKind() = TK_STR then Advance();
+    end
+    else if MatchIdent(PChar('platform')) or MatchIdent(PChar('experimental')) or
+            MatchIdent(PChar('unimplemented')) or MatchIdent(PChar('library')) then
+      Continue
+    else
+      Break;
+  end;
+end;
+
+function ParseConstInitExpr: Int32;
+var
+  firstItem, lastItem, item, eId, fName, valE, savedPos: Int32;
+begin
+  if Match(TK_LPAREN) then
+  begin
+    { Check if record literal: (field1: val1; field2: val2) }
+    if (CurKind() = TK_IDENT) and (PeekKind(1) = TK_COLON) then
+    begin
+      firstItem := -1; lastItem := -1;
+      while (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do
+      begin
+        fName := ExpectIdent();
+        Expect(TK_COLON, PChar('expected '':'' in record const'));
+        valE := ParseConstInitExpr();
+        item := NewExpr(EK_FIELD, CurLine());
+        Exprs[item].CanonOff := fName;
+        Exprs[item].A := valE;
+        if firstItem < 0 then firstItem := item else Exprs[lastItem].Next := item;
+        lastItem := item;
+        if not Match(TK_SEMI) then Break;
+        if CurKind() = TK_RPAREN then Break;
+      end;
+      Expect(TK_RPAREN, PChar('expected '')'' in record const'));
+      eId := NewExpr(EK_REC_LIT, CurLine());
+      Exprs[eId].B := firstItem;
+      Exit(eId);
+    end;
+    { Check if empty () or multi-item (a, b, ...) or nested ((...)) }
+    if CurKind() = TK_RPAREN then
+    begin
+      Advance();
+      eId := NewExpr(EK_PAREN_LIT, CurLine());
+      Exprs[eId].B := -1;
+      Exit(eId);
+    end;
+    savedPos := TokPos;
+    item := ParseConstInitExpr();
+    if Match(TK_COMMA) then
+    begin
+      firstItem := item; lastItem := item;
+      while (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do
+      begin
+        item := ParseConstInitExpr();
+        Exprs[lastItem].Next := item;
+        lastItem := item;
+        if not Match(TK_COMMA) then Break;
+        if CurKind() = TK_RPAREN then Break;
+      end;
+      Expect(TK_RPAREN, PChar('expected '')'' in const array'));
+      eId := NewExpr(EK_PAREN_LIT, CurLine());
+      Exprs[eId].B := firstItem;
+      Exit(eId);
+    end;
+    if (Exprs[item].Kind = EK_REC_LIT) or (Exprs[item].Kind = EK_PAREN_LIT) then
+    begin
+      Expect(TK_RPAREN, PChar('expected '')'' in const list'));
+      eId := NewExpr(EK_PAREN_LIT, CurLine());
+      Exprs[eId].B := item;
+      Exit(eId);
+    end;
+    { Single parenthesized expression (e) — rewind and parse as full expression (e.g. (1 + 2) * 3) }
+    TokPos := savedPos - 1;
+    Exit(ParseExpr());
+  end;
+  Result := ParseExpr();
+end;
+
 procedure ParseConstSection;
 var
-  nameOff, tyId, eId, cId, firstItem, lastItem, item, gIdx: Int32;
+  nameOff, tyId, eId, cId, gIdx: Int32;
 begin
-  while CurKind() = TK_IDENT do
+  while (CurKind() = TK_IDENT) and (not ((UseFpcRt = 1) and (CurIdentIs(PChar('operator')) or
+        CurIdentIs(PChar('private')) or CurIdentIs(PChar('public')) or
+        CurIdentIs(PChar('protected')) or CurIdentIs(PChar('published')) or CurIdentIs(PChar('strict'))))) do
   begin
     nameOff := ExpectIdent();
     tyId := -1;
@@ -3510,48 +4656,46 @@ begin
       tyId := ParseTypeExpr();
     Expect(TK_EQ, PChar('expected ''='' in const declaration'));
 
-    { Typed constant array initializer: const ARR: array[0..4] of Int32 = (2, 3, 5, 7, 11); }
-    if (tyId >= 0) and (Types[tyId].Kind = TY_ARRAY) and Match(TK_LPAREN) then
+    if tyId >= 0 then
     begin
-      firstItem := -1; lastItem := -1;
-      if CurKind() <> TK_RPAREN then
+      eId := ParseConstInitExpr();
+      SkipHintDirectives();
+      Expect(TK_SEMI, PChar('expected '';'' after typed const'));
+      if (Exprs[eId].Kind = EK_PAREN_LIT) or (Exprs[eId].Kind = EK_REC_LIT) or (UseFpcRt = 1) then
       begin
-        while True do
-        begin
-          item := ParseExpr();
-          if firstItem < 0 then firstItem := item else Exprs[lastItem].Next := item;
-          lastItem := item;
-          if not Match(TK_COMMA) then Break;
-        end;
+        if GlobalCount >= MAX_GLOBALS then Fatal(PChar('too many globals'));
+        gIdx := GlobalCount; GlobalCount := GlobalCount + 1;
+        Globals[gIdx].NameOff := nameOff;
+        Globals[gIdx].TyId := tyId;
+        Globals[gIdx].InitExpr := eId;
+        if UseFpcRt = 1 then Globals[gIdx].IsConst := 0 else Globals[gIdx].IsConst := 1;
+        Globals[gIdx].AliasOff := -1;
+        Globals[gIdx].UnitIdx := CurUnitIdx;
+        Globals[gIdx].IsPrivate := 1 - InUnitInterface;
+
+        if ConstCount >= MAX_CONSTS then Fatal(PChar('too many constants'));
+        cId := ConstCount; ConstCount := ConstCount + 1;
+        Consts[cId].NameOff := nameOff;
+        Consts[cId].TyId := tyId;
+        Consts[cId].ExprId := eId;
+        Consts[cId].ValKind := 4;
+        Consts[cId].IVal := 0;
+        Consts[cId].StrOff := -1;
+        Consts[cId].StrLen := 0;
+        Consts[cId].GlobalIdx := gIdx;
+        Consts[cId].Resolved := 1;
+        Consts[cId].UnitIdx := CurUnitIdx;
+        Consts[cId].IsPrivate := 1 - InUnitInterface;
+        Continue;
       end;
-      Expect(TK_RPAREN, PChar('expected '')'' in const array initializer'));
-      Expect(TK_SEMI, PChar('expected '';'' after const array'));
-      eId := NewExpr(EK_PAREN_LIT, CurLine());
-      Exprs[eId].B := firstItem;
-
-      if GlobalCount >= MAX_GLOBALS then Fatal(PChar('too many globals'));
-      gIdx := GlobalCount; GlobalCount := GlobalCount + 1;
-      Globals[gIdx].NameOff := nameOff;
-      Globals[gIdx].TyId := tyId;
-      Globals[gIdx].InitExpr := eId;
-      Globals[gIdx].IsConst := 1;
-
-      if ConstCount >= MAX_CONSTS then Fatal(PChar('too many constants'));
-      cId := ConstCount; ConstCount := ConstCount + 1;
-      Consts[cId].NameOff := nameOff;
-      Consts[cId].TyId := tyId;
-      Consts[cId].ExprId := eId;
-      Consts[cId].ValKind := 4;
-      Consts[cId].IVal := 0;
-      Consts[cId].StrOff := -1;
-      Consts[cId].StrLen := 0;
-      Consts[cId].GlobalIdx := gIdx;
-      Consts[cId].Resolved := 1;
-      Continue;
+    end
+    else
+    begin
+      eId := ParseExpr();
+      SkipHintDirectives();
+      Expect(TK_SEMI, PChar('expected '';'' after const declaration'));
     end;
 
-    eId := ParseExpr();
-    Expect(TK_SEMI, PChar('expected '';'' after const declaration'));
     if ConstCount >= MAX_CONSTS then Fatal(PChar('too many constants'));
     cId := ConstCount;
     ConstCount := ConstCount + 1;
@@ -3564,20 +4708,22 @@ begin
     Consts[cId].StrLen := 0;
     Consts[cId].GlobalIdx := -1;
     Consts[cId].Resolved := 0;
+    Consts[cId].UnitIdx := CurUnitIdx;
+    Consts[cId].IsPrivate := 1 - InUnitInterface;
   end;
 end;
 
 procedure ParseGlobalVarSection;
 var
-  names: array[0..63] of Int32;
-  nNames, tyId, i, initE: Int32;
+  names: array[0..255] of Int32;
+  nNames, tyId, i, initE, aliasOff: Int32;
 begin
-  while CurKind() = TK_IDENT do
+  while (CurKind() = TK_IDENT) and (not ((UseFpcRt = 1) and CurIdentIs(PChar('operator')))) do
   begin
     nNames := 0;
     while True do
     begin
-      if nNames < 64 then
+      if nNames < 256 then
       begin
         names[nNames] := ExpectIdent();
         nNames := nNames + 1;
@@ -3589,8 +4735,30 @@ begin
     Expect(TK_COLON, PChar('expected '':'' in var declaration'));
     tyId := ParseTypeExpr();
     initE := -1;
-    if Match(TK_EQ) then initE := ParseExpr();
+    aliasOff := -1;
+    if MatchIdent(PChar('absolute')) then
+      aliasOff := ExpectIdent()
+    else if Match(TK_EQ) then
+      initE := ParseConstInitExpr();
+    SkipHintDirectives();
     Expect(TK_SEMI, PChar('expected '';'' after var declaration'));
+    { Optional FPC external/cvar/public var directives }
+    while True do
+    begin
+      if MatchIdent(PChar('cvar')) then Match(TK_SEMI)
+      else if MatchIdent(PChar('external')) then
+      begin
+        if CurKind() = TK_STR then Advance();
+        if MatchIdent(PChar('name')) and (CurKind() = TK_STR) then Advance();
+        Match(TK_SEMI);
+      end
+      else if MatchIdent(PChar('public')) then
+      begin
+        if MatchIdent(PChar('name')) and (CurKind() = TK_STR) then Advance();
+        Match(TK_SEMI);
+      end
+      else Break;
+    end;
     for i := 0 to nNames - 1 do
     begin
       if GlobalCount >= MAX_GLOBALS then Fatal(PChar('too many globals'));
@@ -3598,9 +4766,22 @@ begin
       Globals[GlobalCount].TyId := tyId;
       Globals[GlobalCount].InitExpr := initE;
       Globals[GlobalCount].IsConst := 0;
+      Globals[GlobalCount].AliasOff := aliasOff;
+      Globals[GlobalCount].UnitIdx := CurUnitIdx;
+      Globals[GlobalCount].IsPrivate := 1 - InUnitInterface;
       GlobalCount := GlobalCount + 1;
     end;
   end;
+end;
+
+procedure SkipLabelSection;
+begin
+  while (CurKind() = TK_IDENT) or (CurKind() = TK_INT) do
+  begin
+    Advance();
+    if not Match(TK_COMMA) then Break;
+  end;
+  Expect(TK_SEMI, PChar('expected '';'' after label'));
 end;
 
 { Skip a routine body (including nested var/const/type/proc/begin..end;) into GenToks }
@@ -3635,23 +4816,57 @@ begin
   end;
 end;
 
-{ rKind: 0=proc, 1=func, 2=ctor, 3=dtor, 4=static proc, 5=static func, 6=class operator }
+{ rKind: 0=proc, 1=func, 2=ctor, 3=dtor, 4=static proc, 5=static func, 6=class operator, 7=global operator }
 procedure ParseRoutineDef(rKind: Int32; startTok: Int32);
 var
   fIdx, ownerOff, nameOff, fullNameOff, byRef, nNames, tyId, i, pId, lId, gIdx, tStart, mSlot, pCnt, itemOff: Int32;
-  names: array[0..63] of Int32;
-  existing, savedParseFunc, isVirt, isOvr, isAbs, isStat, isOvl, isFwd, isExt, isVar, defE: Int32;
+  names: array[0..255] of Int32;
+  existing, savedParseFunc, isVirt, isOvr, isAbs, isStat, isOvl, isFwd, isExt, isVar, defE, opKind, aliasOff: Int32;
   pFirst, pLast, pNum, linkOff, nestedStart, dupCnt: Int32;
   tmp: array[0..31] of Byte;
   n: Int32;
   isFunc: Boolean;
 begin
-  isFunc := (rKind = 1) or (rKind = 5) or (rKind = 6);
+  isFunc := (rKind = 1) or (rKind = 5) or (rKind = 6) or (rKind = 7);
   isStat := 0;
-  if (rKind = 4) or (rKind = 5) or (rKind = 6) then isStat := 1;
+  if (rKind = 4) or (rKind = 5) or (rKind = 6) or (rKind = 8) then isStat := 1;
 
   ownerOff := -1;
-  nameOff := ExpectIdent();
+  opKind := 0;
+  if rKind = 7 then
+  begin
+    { Global FPC operator overload: operator := / + / - / * / div / mod / / / = / <> / < / <= / > / >= / and / or / xor / shl / shr / not }
+    case CurKind() of
+      TK_ASSIGN: begin opKind := 1;  nameOff := PoolAdd(PChar('__op_assign')); Advance(); end;
+      TK_PLUS:   begin opKind := 2;  nameOff := PoolAdd(PChar('__op_add'));    Advance(); end;
+      TK_MINUS:  begin opKind := 3;  nameOff := PoolAdd(PChar('__op_sub'));    Advance(); end;
+      TK_STAR:   begin opKind := 4;  nameOff := PoolAdd(PChar('__op_mul'));    Advance(); end;
+      TK_DIV:    begin opKind := 5;  nameOff := PoolAdd(PChar('__op_div'));    Advance(); end;
+      TK_MOD:    begin opKind := 6;  nameOff := PoolAdd(PChar('__op_mod'));    Advance(); end;
+      TK_SLASH:  begin opKind := 7;  nameOff := PoolAdd(PChar('__op_fdiv'));   Advance(); end;
+      TK_EQ:     begin opKind := 8;  nameOff := PoolAdd(PChar('__op_eq'));     Advance(); end;
+      TK_NE:     begin opKind := 9;  nameOff := PoolAdd(PChar('__op_ne'));     Advance(); end;
+      TK_LT:     begin opKind := 10; nameOff := PoolAdd(PChar('__op_lt'));     Advance(); end;
+      TK_LE:     begin opKind := 11; nameOff := PoolAdd(PChar('__op_le'));     Advance(); end;
+      TK_GT:     begin opKind := 12; nameOff := PoolAdd(PChar('__op_gt'));     Advance(); end;
+      TK_GE:     begin opKind := 13; nameOff := PoolAdd(PChar('__op_ge'));     Advance(); end;
+      TK_AND:    begin opKind := 14; nameOff := PoolAdd(PChar('__op_and'));    Advance(); end;
+      TK_OR:     begin opKind := 15; nameOff := PoolAdd(PChar('__op_or'));     Advance(); end;
+      TK_XOR:    begin opKind := 16; nameOff := PoolAdd(PChar('__op_xor'));    Advance(); end;
+      TK_SHL:    begin opKind := 17; nameOff := PoolAdd(PChar('__op_shl'));    Advance(); end;
+      TK_SHR:    begin opKind := 18; nameOff := PoolAdd(PChar('__op_shr'));    Advance(); end;
+      TK_NOT:    begin opKind := 19; nameOff := PoolAdd(PChar('__op_not'));    Advance(); end;
+      TK_IN:     begin opKind := 20; nameOff := PoolAdd(PChar('__op_in'));     Advance(); end;
+      TK_STARSTAR: begin opKind := 21; nameOff := PoolAdd(PChar('__op_pow')); Advance(); end;
+      TK_SYMDIF: begin opKind := 22; nameOff := PoolAdd(PChar('__op_symdif')); Advance(); end;
+    else
+      nameOff := ExpectIdent();
+      opKind := 99;
+    end;
+    isOvl := 1;
+  end
+  else
+    nameOff := ExpectIdent();
 
   { Generic method or generic free function? }
   if CurKind() = TK_LT then
@@ -3702,6 +4917,12 @@ begin
   begin
     ownerOff := nameOff;
     nameOff := ExpectIdent();
+    { Nested class method: TOuter.TInner.Meth }
+    while Match(TK_DOT) do
+    begin
+      ownerOff := nameOff;
+      nameOff := ExpectIdent();
+    end;
     { Generic method on non-generic class (rare): skip <R> }
     if Match(TK_LT) then
     begin
@@ -3718,13 +4939,18 @@ begin
 
   { Parse parameter list first so we can match overloaded forward declarations by arity }
   pFirst := -1; pLast := -1; pNum := 0;
-  if (ownerOff >= 0) and (isStat = 0) then
+  if (ownerOff >= 0) and ((isStat = 0) or ((UseFpcRt = 1) and ((rKind = 4) or (rKind = 5) or (rKind = 8)))) then
   begin
-    tyId := NewType(TY_ALIAS_REF);
-    Types[tyId].NameOff := ownerOff;
-    { Note: for records Self is ^Rec; for classes Self is TClass (which is already a ptr).
-      We fix up in ResolveAllDecls once we know whether ownerOff is TY_RECORD or TY_CLASS! }
-    tyId := MakePtrType(tyId);
+    if isStat = 1 then
+      tyId := TID_PTR_VOID
+    else
+    begin
+      tyId := NewType(TY_ALIAS_REF);
+      Types[tyId].NameOff := ownerOff;
+      { Note: for records/objects Self is ^Rec; for classes Self is TClass (which is already a ptr).
+        We fix up in ResolveAllDecls once we know whether ownerOff is TY_RECORD or TY_CLASS! }
+      tyId := MakePtrType(tyId);
+    end;
     if ParamCount2 >= MAX_PARAMS then Fatal(PChar('too many params'));
     pId := ParamCount2; ParamCount2 := ParamCount2 + 1;
     Params[pId].NameOff := PoolAdd(PChar('self'));
@@ -3778,7 +5004,32 @@ begin
     else if MatchIdent(PChar('inline')) then begin Match(TK_SEMI); end
     else if MatchIdent(PChar('cdecl')) then begin Match(TK_SEMI); end
     else if MatchIdent(PChar('stdcall')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('register')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('pascal')) then begin Match(TK_SEMI); end
     else if MatchIdent(PChar('noreturn')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('nostackframe')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('compilerproc')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('platform')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('unimplemented')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('final')) then begin Match(TK_SEMI); end
+    else if MatchIdent(PChar('public')) then
+    begin
+      if MatchIdent(PChar('name')) and (CurKind() = TK_STR) then Advance();
+      Match(TK_SEMI);
+    end
+    else if MatchIdent(PChar('alias')) then
+    begin
+      if Match(TK_COLON) then
+      begin
+        if Match(TK_LBRACK) then
+        begin
+          while (CurKind() <> TK_RBRACK) and (CurKind() <> TK_EOF) do Advance();
+          Match(TK_RBRACK);
+        end
+        else if CurKind() = TK_STR then Advance();
+      end;
+      Match(TK_SEMI);
+    end
     else if MatchIdent(PChar('deprecated')) then
     begin
       if CurKind() = TK_STR then Advance();
@@ -3865,7 +5116,7 @@ begin
   Funcs[fIdx].IsExtern := isExt;
   Funcs[fIdx].IsVarargs := isVar;
   Funcs[fIdx].IsForward := isFwd;
-  if rKind = 2 then Funcs[fIdx].IsCtor := 1 else Funcs[fIdx].IsCtor := 0;
+  if (rKind = 2) or (rKind = 8) then Funcs[fIdx].IsCtor := 1 else Funcs[fIdx].IsCtor := 0;
   if rKind = 3 then Funcs[fIdx].IsDtor := 1 else Funcs[fIdx].IsDtor := 0;
   Funcs[fIdx].IsStatic := isStat;
   Funcs[fIdx].IsVirtual := isVirt;
@@ -3884,16 +5135,25 @@ begin
     Funcs[fIdx].ParentFunc := -1;
   end;
   Funcs[fIdx].VSlot := -1;
+  Funcs[fIdx].OpKind := opKind;
+  Funcs[fIdx].UnitIdx := CurUnitIdx;
+  if existing < 0 then
+  begin
+    if ownerOff >= 0 then Funcs[fIdx].IsPrivate := 0
+    else Funcs[fIdx].IsPrivate := 1 - InUnitInterface;
+  end;
 
   if (isExt = 1) or (isFwd = 1) or (isAbs = 1) then Exit;
 
-  { Optional local type / var / const / nested routines }
+  { Optional local label / type / var / const / nested routines }
   savedParseFunc := CurParseFunc;
   CurParseFunc := fIdx;
   while (CurKind() = TK_VAR) or (CurKind() = TK_CONST) or (CurKind() = TK_TYPE) or
-        (CurKind() = TK_PROCEDURE) or (CurKind() = TK_FUNCTION) do
+        (CurKind() = TK_LABEL) or (CurKind() = TK_PROCEDURE) or (CurKind() = TK_FUNCTION) do
   begin
-    if Match(TK_TYPE) then
+    if Match(TK_LABEL) then
+      SkipLabelSection()
+    else if Match(TK_TYPE) then
       ParseTypeSection()
     else if Match(TK_CONST) then
       ParseConstSection()
@@ -3914,7 +5174,7 @@ begin
         nNames := 0;
         while True do
         begin
-          if nNames < 64 then
+          if nNames < 256 then
           begin
             names[nNames] := ExpectIdent();
             nNames := nNames + 1;
@@ -3925,7 +5185,11 @@ begin
         end;
         Expect(TK_COLON, PChar('expected '':'' in local var'));
         tyId := ParseTypeExpr();
-        if Match(TK_EQ) then ParseExpr();
+        aliasOff := -1;
+        if MatchIdent(PChar('absolute')) then
+          aliasOff := ExpectIdent()
+        else if Match(TK_EQ) then
+          ParseConstInitExpr();
         Expect(TK_SEMI, PChar('expected '';'' after local var'));
         for i := 0 to nNames - 1 do
         begin
@@ -3934,6 +5198,7 @@ begin
           LocalCount := LocalCount + 1;
           Locals[lId].NameOff := names[i];
           Locals[lId].TyId := tyId;
+          Locals[lId].AliasOff := aliasOff;
           Locals[lId].Next := -1;
           if Funcs[fIdx].FirstLocal < 0 then Funcs[fIdx].FirstLocal := lId
           else Locals[Funcs[fIdx].LastLocal].Next := lId;
@@ -3953,7 +5218,7 @@ procedure ParseDeferredAnons;
 var
   idx, fnIdx, savedCount, savedPos, savedCap, savedPF, k, i, nNames, tyId, lId: Int32;
   savedToks: PToken;
-  names: array[0..63] of Int32;
+  names: array[0..255] of Int32;
 begin
   idx := 0;
   while idx < DefAnonCount do
@@ -3991,7 +5256,7 @@ begin
           nNames := 0;
           while True do
           begin
-            if nNames < 64 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
+            if nNames < 256 then begin names[nNames] := ExpectIdent(); nNames := nNames + 1; end
             else ExpectIdent();
             if not Match(TK_COMMA) then Break;
           end;
@@ -4153,6 +5418,28 @@ begin
   Result := -1;
 end;
 
+procedure AddUnitUse(fromU, toU: Int32);
+var
+  i: Int32;
+begin
+  if (fromU < 0) or (toU < 0) or (UnitUsesCount >= 16384) then Exit;
+  for i := 0 to UnitUsesCount - 1 do
+    if (UnitUsesFrom[i] = fromU) and (UnitUsesTo[i] = toU) then Exit;
+  UnitUsesFrom[UnitUsesCount] := Int16(fromU);
+  UnitUsesTo[UnitUsesCount] := Int16(toU);
+  UnitUsesCount := UnitUsesCount + 1;
+end;
+
+function UnitUses(fromU, toU: Int32): Boolean;
+var
+  i: Int32;
+begin
+  if (fromU = toU) or (toU = 0) then Exit(True);
+  for i := 0 to UnitUsesCount - 1 do
+    if (UnitUsesFrom[i] = fromU) and (UnitUsesTo[i] = toU) then Exit(True);
+  Result := False;
+end;
+
 function LocateUnitFile(rawOff, canonOff: Int32): PChar;
 var
   i: Int32;
@@ -4163,34 +5450,22 @@ begin
   SbInit(sb);
   for i := 0 to UnitPathCount - 1 do
   begin
-    { Try exact case first, then lowercase }
-    SbReset(sb);
-    SbStr(sb, UnitPaths[i]);
-    SbChar(sb, 47); { '/' }
-    SbStr(sb, PoolAt(rawOff));
-    SbStr(sb, PChar('.pas'));
+    { Try exact case .pas, lowercase .pas, exact case .pp, lowercase .pp }
+    SbReset(sb); SbStr(sb, UnitPaths[i]); SbChar(sb, 47); SbStr(sb, PoolAt(rawOff)); SbStr(sb, PChar('.pas'));
     fp := c_fopen(sb.Data, PChar('rb'));
-    if fp <> nil then
-    begin
-      c_fclose(fp);
-      res := PoolAt(PoolAddN(sb.Data, sb.Len));
-      FreeMem(Pointer(sb.Data));
-      Exit(res);
-    end;
+    if fp <> nil then begin c_fclose(fp); res := PoolAt(PoolAddN(sb.Data, sb.Len)); FreeMem(Pointer(sb.Data)); Exit(res); end;
 
-    SbReset(sb);
-    SbStr(sb, UnitPaths[i]);
-    SbChar(sb, 47);
-    SbStr(sb, PoolAt(canonOff));
-    SbStr(sb, PChar('.pas'));
+    SbReset(sb); SbStr(sb, UnitPaths[i]); SbChar(sb, 47); SbStr(sb, PoolAt(canonOff)); SbStr(sb, PChar('.pas'));
     fp := c_fopen(sb.Data, PChar('rb'));
-    if fp <> nil then
-    begin
-      c_fclose(fp);
-      res := PoolAt(PoolAddN(sb.Data, sb.Len));
-      FreeMem(Pointer(sb.Data));
-      Exit(res);
-    end;
+    if fp <> nil then begin c_fclose(fp); res := PoolAt(PoolAddN(sb.Data, sb.Len)); FreeMem(Pointer(sb.Data)); Exit(res); end;
+
+    SbReset(sb); SbStr(sb, UnitPaths[i]); SbChar(sb, 47); SbStr(sb, PoolAt(rawOff)); SbStr(sb, PChar('.pp'));
+    fp := c_fopen(sb.Data, PChar('rb'));
+    if fp <> nil then begin c_fclose(fp); res := PoolAt(PoolAddN(sb.Data, sb.Len)); FreeMem(Pointer(sb.Data)); Exit(res); end;
+
+    SbReset(sb); SbStr(sb, UnitPaths[i]); SbChar(sb, 47); SbStr(sb, PoolAt(canonOff)); SbStr(sb, PChar('.pp'));
+    fp := c_fopen(sb.Data, PChar('rb'));
+    if fp <> nil then begin c_fclose(fp); res := PoolAt(PoolAddN(sb.Data, sb.Len)); FreeMem(Pointer(sb.Data)); Exit(res); end;
   end;
   FreeMem(Pointer(sb.Data));
   Result := nil;
@@ -4202,11 +5477,11 @@ var
   fsize, nread: Int64;
   srcBuf: PChar;
   savedToks: PToken;
-  savedCount, savedPos, savedCap, savedIface, savedPF: Int32;
+  savedCount, savedPos, savedCap, savedIface, savedPF, savedUIdx: Int32;
   savedFile: PChar;
   uRaw, uCanon, uIdx, nUses, i, rStart, rKind, initS, finiS, dummyRaw: Int32;
-  useCanon: array[0..63] of Int32;
-  useRaw: array[0..63] of Int32;
+  useCanon: array[0..255] of Int32;
+  useRaw: array[0..255] of Int32;
   uPath: PChar;
 begin
   fp := c_fopen(filePath, PChar('rb'));
@@ -4224,7 +5499,7 @@ begin
   c_fclose(fp);
 
   savedToks := Tokens; savedCount := TokCount; savedPos := TokPos; savedCap := TokCap;
-  savedIface := InUnitInterface; savedFile := CurFileName; savedPF := CurParseFunc;
+  savedIface := InUnitInterface; savedFile := CurFileName; savedPF := CurParseFunc; savedUIdx := CurUnitIdx;
 
   CurFileName := filePath;
   CurParseFunc := -1;
@@ -4250,6 +5525,7 @@ begin
       UnitFiniStmts[uIdx] := -1;
     end;
     UnitState[uIdx] := 1;
+    CurUnitIdx := uIdx;
 
     Expect(TK_INTERFACE, PChar('expected ''interface'' in unit'));
     InUnitInterface := 1;
@@ -4258,13 +5534,14 @@ begin
       nUses := 0;
       while True do
       begin
-        if nUses < 64 then
+        if nUses < 256 then
         begin
           useCanon[nUses] := ParseDottedName(useRaw[nUses]);
           nUses := nUses + 1;
         end
         else
           ParseDottedName(dummyRaw);
+        if Match(TK_IN) and (CurKind() = TK_STR) then Advance();
         if not Match(TK_COMMA) then Break;
       end;
       Expect(TK_SEMI, PChar('expected '';'' after interface uses'));
@@ -4276,6 +5553,7 @@ begin
           if uPath <> nil then
             LoadAndParseFile(uPath, False);
         end;
+        AddUnitUse(uIdx, FindUnitIndex(useCanon[i]));
       end;
     end;
 
@@ -4286,8 +5564,10 @@ begin
       if Match(TK_TYPE) then ParseTypeSection()
       else if Match(TK_CONST) then ParseConstSection()
       else if Match(TK_VAR) or Match(TK_THREADVAR) then ParseGlobalVarSection()
+      else if Match(TK_LABEL) then SkipLabelSection()
       else if CurKind() = TK_FUNCTION then begin rStart := TokPos; Advance(); ParseRoutineDef(1, rStart); end
       else if CurKind() = TK_PROCEDURE then begin rStart := TokPos; Advance(); ParseRoutineDef(0, rStart); end
+      else if CurIdentIs(PChar('operator')) then begin rStart := TokPos; Advance(); ParseRoutineDef(7, rStart); end
       else FatalLine(CurLine(), PChar('unexpected declaration in unit interface'));
     end;
 
@@ -4298,13 +5578,14 @@ begin
       nUses := 0;
       while True do
       begin
-        if nUses < 64 then
+        if nUses < 256 then
         begin
           useCanon[nUses] := ParseDottedName(useRaw[nUses]);
           nUses := nUses + 1;
         end
         else
           ParseDottedName(dummyRaw);
+        if Match(TK_IN) and (CurKind() = TK_STR) then Advance();
         if not Match(TK_COMMA) then Break;
       end;
       Expect(TK_SEMI, PChar('expected '';'' after implementation uses'));
@@ -4316,25 +5597,30 @@ begin
           if uPath <> nil then
             LoadAndParseFile(uPath, False);
         end;
+        AddUnitUse(uIdx, FindUnitIndex(useCanon[i]));
       end;
     end;
 
     { Implementation declarations }
-    while (CurKind() <> TK_INIT) and (CurKind() <> TK_FINI) and (CurKind() <> TK_END) and (CurKind() <> TK_EOF) do
+    while (CurKind() <> TK_INIT) and (CurKind() <> TK_FINI) and (CurKind() <> TK_BEGIN) and (CurKind() <> TK_END) and (CurKind() <> TK_EOF) do
     begin
       SkipAttributes();
       if Match(TK_TYPE) then ParseTypeSection()
       else if Match(TK_CONST) then ParseConstSection()
       else if Match(TK_VAR) or Match(TK_THREADVAR) then ParseGlobalVarSection()
+      else if Match(TK_LABEL) then SkipLabelSection()
       else if CurKind() = TK_FUNCTION then begin rStart := TokPos; Advance(); ParseRoutineDef(1, rStart); end
       else if CurKind() = TK_PROCEDURE then begin rStart := TokPos; Advance(); ParseRoutineDef(0, rStart); end
       else if CurKind() = TK_CONSTRUCTOR then begin rStart := TokPos; Advance(); ParseRoutineDef(2, rStart); end
       else if CurKind() = TK_DESTRUCTOR then begin rStart := TokPos; Advance(); ParseRoutineDef(3, rStart); end
+      else if CurIdentIs(PChar('operator')) then begin rStart := TokPos; Advance(); ParseRoutineDef(7, rStart); end
       else if CurIdentIs(PChar('static')) or (CurKind() = TK_CLASS) then
       begin
         rStart := TokPos; Advance();
         if MatchIdent(PChar('operator')) then rKind := 6
         else if Match(TK_FUNCTION) then rKind := 5
+        else if Match(TK_CONSTRUCTOR) then rKind := 8
+        else if Match(TK_DESTRUCTOR) then rKind := 4
         else begin Expect(TK_PROCEDURE, PChar('expected function/procedure/operator after static/class')); rKind := 4; end;
         ParseRoutineDef(rKind, rStart);
       end
@@ -4342,7 +5628,7 @@ begin
     end;
 
     initS := -1; finiS := -1;
-    if Match(TK_INIT) then
+    if Match(TK_INIT) or Match(TK_BEGIN) then
       initS := ParseStmtList(TK_FINI, TK_END);
     if Match(TK_FINI) then
       finiS := ParseStmtList(TK_END, TK_EOF);
@@ -4355,22 +5641,32 @@ begin
   else
   begin
     InUnitInterface := 0;
-    Expect(TK_PROGRAM, PChar('expected ''program'' or ''unit'''));
-    ParseDottedName(dummyRaw);
-    Expect(TK_SEMI, PChar('expected '';'' after program name'));
+    CurUnitIdx := -1;
+    uIdx := -1;
+    if Match(TK_PROGRAM) then
+    begin
+      ParseDottedName(dummyRaw);
+      if Match(TK_LPAREN) then
+      begin
+        while (CurKind() <> TK_RPAREN) and (CurKind() <> TK_EOF) do Advance();
+        Expect(TK_RPAREN, PChar('expected '')'' after program params'));
+      end;
+      Expect(TK_SEMI, PChar('expected '';'' after program name'));
+    end;
 
     if Match(TK_USES) then
     begin
       nUses := 0;
       while True do
       begin
-        if nUses < 64 then
+        if nUses < 256 then
         begin
           useCanon[nUses] := ParseDottedName(useRaw[nUses]);
           nUses := nUses + 1;
         end
         else
           ParseDottedName(dummyRaw);
+        if Match(TK_IN) and (CurKind() = TK_STR) then Advance();
         if not Match(TK_COMMA) then Break;
       end;
       Expect(TK_SEMI, PChar('expected '';'' after uses'));
@@ -4382,6 +5678,7 @@ begin
           if uPath <> nil then
             LoadAndParseFile(uPath, False);
         end;
+        AddUnitUse(uIdx, FindUnitIndex(useCanon[i]));
       end;
     end;
 
@@ -4391,15 +5688,19 @@ begin
       if Match(TK_TYPE) then ParseTypeSection()
       else if Match(TK_CONST) then ParseConstSection()
       else if Match(TK_VAR) or Match(TK_THREADVAR) then ParseGlobalVarSection()
+      else if Match(TK_LABEL) then SkipLabelSection()
       else if CurKind() = TK_FUNCTION then begin rStart := TokPos; Advance(); ParseRoutineDef(1, rStart); end
       else if CurKind() = TK_PROCEDURE then begin rStart := TokPos; Advance(); ParseRoutineDef(0, rStart); end
       else if CurKind() = TK_CONSTRUCTOR then begin rStart := TokPos; Advance(); ParseRoutineDef(2, rStart); end
       else if CurKind() = TK_DESTRUCTOR then begin rStart := TokPos; Advance(); ParseRoutineDef(3, rStart); end
+      else if CurIdentIs(PChar('operator')) then begin rStart := TokPos; Advance(); ParseRoutineDef(7, rStart); end
       else if CurIdentIs(PChar('static')) or (CurKind() = TK_CLASS) then
       begin
         rStart := TokPos; Advance();
         if MatchIdent(PChar('operator')) then rKind := 6
         else if Match(TK_FUNCTION) then rKind := 5
+        else if Match(TK_CONSTRUCTOR) then rKind := 8
+        else if Match(TK_DESTRUCTOR) then rKind := 4
         else begin Expect(TK_PROCEDURE, PChar('expected function/procedure/operator after static/class')); rKind := 4; end;
         ParseRoutineDef(rKind, rStart);
       end
@@ -4412,7 +5713,7 @@ begin
 
   FreeMem(Pointer(Tokens));
   Tokens := savedToks; TokCount := savedCount; TokPos := savedPos; TokCap := savedCap;
-  InUnitInterface := savedIface; CurFileName := savedFile; CurParseFunc := savedPF;
+  InUnitInterface := savedIface; CurFileName := savedFile; CurParseFunc := savedPF; CurUnitIdx := savedUIdx;
 end;
 
 { ========================================================================= }
@@ -4461,51 +5762,97 @@ end;
 
 function LookupConst(canonOff: Int32): Int32;
 var
-  i: Int32;
+  i, pubIdx, anyIdx: Int32;
 begin
+  pubIdx := -1; anyIdx := -1;
   for i := 0 to ConstCount - 1 do
   begin
-    if OffEq(Consts[i].NameOff, canonOff) then Exit(i);
+    if OffEq(Consts[i].NameOff, canonOff) then
+    begin
+      if ForceUnitIdx >= 0 then
+      begin
+        if Consts[i].UnitIdx = ForceUnitIdx then Exit(i);
+        Continue;
+      end;
+      if (CurEmitUnitIdx >= 0) and (Consts[i].UnitIdx = CurEmitUnitIdx) then Exit(i);
+      if (pubIdx < 0) and (Consts[i].IsPrivate = 0) then pubIdx := i;
+      if anyIdx < 0 then anyIdx := i;
+    end;
   end;
-  Result := -1;
+  if pubIdx >= 0 then Exit(pubIdx);
+  if (CurEmitUnitIdx >= 0) or (ForceUnitIdx >= 0) then Exit(-1);
+  Result := anyIdx;
 end;
 
 function LookupFunc(canonOff: Int32): Int32;
 var
-  i: Int32;
+  i, pubIdx, anyIdx: Int32;
 begin
+  pubIdx := -1; anyIdx := -1;
   for i := 0 to FuncCount - 1 do
   begin
-    if OffEq(Funcs[i].NameOff, canonOff) then Exit(i);
+    if OffEq(Funcs[i].NameOff, canonOff) then
+    begin
+      if ForceUnitIdx >= 0 then
+      begin
+        if Funcs[i].UnitIdx = ForceUnitIdx then Exit(i);
+        Continue;
+      end;
+      if (CurEmitUnitIdx >= 0) and (Funcs[i].UnitIdx = CurEmitUnitIdx) then Exit(i);
+      if (pubIdx < 0) and (Funcs[i].IsPrivate = 0) then pubIdx := i;
+      if anyIdx < 0 then anyIdx := i;
+    end;
   end;
-  Result := -1;
+  if pubIdx >= 0 then Exit(pubIdx);
+  if ForceUnitIdx >= 0 then Exit(-1);
+  Result := anyIdx;
 end;
 
 function LookupGlobal(canonOff: Int32): Int32;
 var
-  i: Int32;
+  i, pubIdx, anyIdx: Int32;
 begin
+  pubIdx := -1; anyIdx := -1;
   for i := 0 to GlobalCount - 1 do
   begin
-    if OffEq(Globals[i].NameOff, canonOff) then Exit(i);
+    if OffEq(Globals[i].NameOff, canonOff) then
+    begin
+      if ForceUnitIdx >= 0 then
+      begin
+        if Globals[i].UnitIdx = ForceUnitIdx then Exit(i);
+        Continue;
+      end;
+      if (CurEmitUnitIdx >= 0) and (Globals[i].UnitIdx = CurEmitUnitIdx) then Exit(i);
+      if (pubIdx < 0) and (Globals[i].IsPrivate = 0) then pubIdx := i;
+      if anyIdx < 0 then anyIdx := i;
+    end;
   end;
-  Result := -1;
+  if pubIdx >= 0 then Exit(pubIdx);
+  if (CurEmitUnitIdx >= 0) or (ForceUnitIdx >= 0) then Exit(-1);
+  Result := anyIdx;
 end;
 
 function LookupTypeByName(canonOff: Int32): Int32;
 var
-  b, i: Int32;
+  b, i, pubIdx, anyIdx: Int32;
 begin
   b := LookupBuiltinType(PoolAt(canonOff));
   if b >= 0 then Exit(b);
+  pubIdx := -1; anyIdx := -1;
   for i := 15 to TypeCount - 1 do
   begin
     if (Types[i].NameOff >= 0) and OffEq(Types[i].NameOff, canonOff) then
     begin
       if (Types[i].Kind <> TY_ALIAS_REF) or (Types[i].ElemTy >= 0) then
-        Exit(ResolveType(i));
+      begin
+        if (CurEmitUnitIdx >= 0) and (Types[i].UnitIdx = CurEmitUnitIdx) then Exit(ResolveType(i));
+        if (pubIdx < 0) and (Types[i].IsPrivate = 0) then pubIdx := i;
+        if anyIdx < 0 then anyIdx := i;
+      end;
     end;
   end;
+  if pubIdx >= 0 then Exit(ResolveType(pubIdx));
+  if anyIdx >= 0 then Exit(ResolveType(anyIdx));
   Result := -1;
 end;
 
@@ -4560,7 +5907,17 @@ begin
     begin
       et := ResolveType(Types[t].ElemTy);
       Types[t].ElemTy := et;
-      if Types[et].Kind = TY_U8 then
+      ComputeLayout(et);
+      cnt := 0;
+      if Types[et].Kind = TY_U8 then cnt := 256
+      else if Types[et].Kind = TY_SUBRANGE then cnt := Types[et].ArrLo + Types[et].ArrLen
+      else if Types[et].Kind = TY_ENUM then
+      begin
+        { Find max enum value }
+        for f := 0 to ConstCount - 1 do
+          if (Consts[f].TyId = et) and (Consts[f].IVal + 1 > cnt) then cnt := Consts[f].IVal + 1;
+      end;
+      if cnt > 64 then
       begin
         Types[t].SetBytes := 32;
         Types[t].Size := 32;
@@ -4572,6 +5929,46 @@ begin
         Types[t].Size := 8;
         Types[t].Align := 8;
       end;
+    end;
+    TY_SHORTSTR:
+    begin
+      if Types[t].HiExpr >= 0 then
+      begin
+        hi := EvalConstInt(Types[t].HiExpr);
+        if hi < 1 then hi := 1;
+        if hi > 255 then hi := 255;
+        Types[t].ElemTy := Int32(hi);
+      end
+      else if Types[t].ElemTy <= 0 then
+        Types[t].ElemTy := 255;
+      Types[t].Size := Int64(Types[t].ElemTy) + 1;
+      Types[t].Align := 1;
+    end;
+    TY_SUBRANGE:
+    begin
+      lo := EvalConstInt(Types[t].LoExpr);
+      hi := EvalConstInt(Types[t].HiExpr);
+      cnt := hi - lo + 1;
+      if cnt < 0 then cnt := 0;
+      Types[t].ArrLo := lo;
+      Types[t].ArrLen := cnt;
+      if (lo >= 0) and (hi <= 255) then begin Types[t].ElemTy := TID_U8; Types[t].Size := 1; Types[t].Align := 1; end
+      else if (lo >= -128) and (hi <= 127) then begin Types[t].ElemTy := TID_I8; Types[t].Size := 1; Types[t].Align := 1; end
+      else if (lo >= 0) and (hi <= 65535) then begin Types[t].ElemTy := TID_U16; Types[t].Size := 2; Types[t].Align := 2; end
+      else if (lo >= -32768) and (hi <= 32767) then begin Types[t].ElemTy := TID_I16; Types[t].Size := 2; Types[t].Align := 2; end
+      else if (lo >= -2147483648) and (hi <= 2147483647) then begin Types[t].ElemTy := TID_I32; Types[t].Size := 4; Types[t].Align := 4; end
+      else begin Types[t].ElemTy := TID_I64; Types[t].Size := 8; Types[t].Align := 8; end;
+    end;
+    TY_CLASSREF, TY_USTR:
+    begin
+      if Types[t].Kind = TY_CLASSREF then Types[t].ElemTy := ResolveType(Types[t].ElemTy);
+      Types[t].Size := 8;
+      Types[t].Align := 8;
+    end;
+    TY_FILE:
+    begin
+      Types[t].Size := 64;
+      Types[t].Align := 8;
     end;
     TY_INTF:
     begin
@@ -4640,8 +6037,35 @@ begin
       et := ResolveType(Types[t].ElemTy);
       Types[t].ElemTy := et;
       ComputeLayout(et);
-      lo := EvalConstInt(Types[t].LoExpr);
-      hi := EvalConstInt(Types[t].HiExpr);
+      if (Types[t].LoExpr < 0) and (Types[t].ParentTy >= 0) then
+      begin
+        fTy := ResolveType(Types[t].ParentTy);
+        ComputeLayout(fTy);
+        if Types[fTy].Kind = TY_BOOL then begin lo := 0; hi := 1; end
+        else if Types[fTy].Kind = TY_U8 then begin lo := 0; hi := 255; end
+        else if Types[fTy].Kind = TY_I8 then begin lo := -128; hi := 127; end
+        else if Types[fTy].Kind = TY_SUBRANGE then begin lo := Types[fTy].ArrLo; hi := Types[fTy].ArrLo + Types[fTy].ArrLen - 1; end
+        else if Types[fTy].Kind = TY_ENUM then
+        begin
+          lo := 9223372036854775807; hi := -1;
+          for f := 0 to ConstCount - 1 do
+          begin
+            if Consts[f].TyId = fTy then
+            begin
+              ResolveConst(f);
+              if Consts[f].IVal < lo then lo := Consts[f].IVal;
+              if Consts[f].IVal > hi then hi := Consts[f].IVal;
+            end;
+          end;
+          if hi < lo then begin lo := 0; hi := 0; end;
+        end
+        else begin lo := 0; hi := 0; end;
+      end
+      else
+      begin
+        lo := EvalConstInt(Types[t].LoExpr);
+        hi := EvalConstInt(Types[t].HiExpr);
+      end;
       cnt := hi - lo + 1;
       if cnt < 0 then cnt := 0;
       Types[t].ArrLo := lo;
@@ -4650,26 +6074,60 @@ begin
       Types[t].Align := Types[et].Align;
       if Types[t].Align < 1 then Types[t].Align := 1;
     end;
-    TY_RECORD:
+    TY_RECORD, TY_OBJECT:
     begin
       off := 0;
       maxAl := 1;
+      if (Types[t].Kind = TY_OBJECT) and (Types[t].ParentTy >= 0) then
+      begin
+        et := ResolveType(Types[t].ParentTy);
+        Types[t].ParentTy := et;
+        if et <> t then
+        begin
+          ComputeLayout(et);
+          off := Types[et].Size;
+          maxAl := Types[et].Align;
+        end;
+      end;
+      { Variant record union tracking }
+      lo := 0; { curUnionId }
+      hi := 0; { curArmId }
+      cnt := 0; { unionStartOff }
+      sz := 0;  { maxUnionEnd }
       f := Types[t].FirstField;
       while f >= 0 do
       begin
+        if Int64(Fields[f].UnionId) <> lo then
+        begin
+          if lo > 0 then
+          begin
+            if off > sz then sz := off;
+            off := sz;
+          end;
+          lo := Int64(Fields[f].UnionId);
+          hi := Int64(Fields[f].ArmId);
+          cnt := off;
+          sz := off;
+        end
+        else if (lo > 0) and (Int64(Fields[f].ArmId) <> hi) then
+        begin
+          if off > sz then sz := off;
+          hi := Int64(Fields[f].ArmId);
+          off := cnt;
+        end;
         fTy := ResolveType(Fields[f].TyId);
         Fields[f].TyId := fTy;
         ComputeLayout(fTy);
-        sz := Types[fTy].Size;
         al := Types[fTy].Align;
         if al < 1 then al := 1;
         if Types[t].IsPacked = 1 then al := 1;
         off := AlignUp(off, al);
         Fields[f].Offset := off;
-        off := off + sz;
+        off := off + Types[fTy].Size;
         if al > maxAl then maxAl := al;
         f := Fields[f].Next;
       end;
+      if (lo > 0) and (sz > off) then off := sz;
       if Types[t].IsPacked = 1 then maxAl := 1;
       Types[t].Size := AlignUp(off, maxAl);
       Types[t].Align := maxAl;
@@ -4680,9 +6138,48 @@ begin
   Result := Types[t].Size;
 end;
 
+function IsSetConstExpr(eId: Int32): Boolean;
+var
+  cId, op, k: Int32;
+  aRes, bRes: Boolean;
+begin
+  if eId < 0 then Exit(False);
+  k := Exprs[eId].Kind;
+  if k = EK_BRACKET_LIT then Exit(True);
+  if k = EK_BINOP then
+  begin
+    op := Exprs[eId].Op;
+    if (op = BOP_ADD) or (op = BOP_SUB) or (op = BOP_MUL) or (op = BOP_SYMDIF) then
+    begin
+      aRes := IsSetConstExpr(Exprs[eId].A);
+      if aRes then Exit(True);
+      bRes := IsSetConstExpr(Exprs[eId].B);
+      Exit(bRes);
+    end;
+    Exit(False);
+  end;
+  if (k = EK_IDENT) or (k = EK_FIELD) then
+  begin
+    cId := LookupConst(Exprs[eId].CanonOff);
+    if cId >= 0 then
+    begin
+      if Consts[cId].Resolved = 0 then ResolveConst(cId);
+      if Consts[cId].ValKind = 5 then Exit(True);
+      if (Consts[cId].ValKind = 4) and (Consts[cId].TyId >= 0) and
+         (Types[ResolveType(Consts[cId].TyId)].Kind = TY_SET) then Exit(True);
+    end;
+    Exit(False);
+  end;
+  Result := False;
+end;
+
 procedure ResolveConst(cId: Int32);
 var
-  eId, prevId: Int32;
+  eId, prevId, i, gIdx: Int32;
+  bits: array[0..31] of Byte;
+  isJumbo: Boolean;
+  v64: Int64;
+  sb: TStrBuf;
 begin
   if (cId < 0) or (Consts[cId].Resolved = 1) then Exit;
   Consts[cId].Resolved := 1;
@@ -4724,6 +6221,62 @@ begin
     if Consts[cId].TyId < 0 then Consts[cId].TyId := TID_BOOL;
     Exit;
   end;
+  if IsSetConstExpr(eId) then
+  begin
+    for i := 0 to 31 do bits[i] := 0;
+    EvalConstSetBits(eId, PChar(@bits[0]));
+    isJumbo := False;
+    for i := 8 to 31 do
+      if bits[i] <> 0 then isJumbo := True;
+    if (Consts[cId].TyId >= 0) and (Types[ResolveType(Consts[cId].TyId)].Kind = TY_SET) and
+       (Types[ResolveType(Consts[cId].TyId)].SetBytes > 8) then
+      isJumbo := True;
+    if isJumbo then
+    begin
+      if GlobalCount < MAX_GLOBALS then
+      begin
+        SbInit(sb);
+        SbStr(sb, PChar('__setconst_')); SbInt(sb, Int64(cId));
+        gIdx := GlobalCount; GlobalCount := GlobalCount + 1;
+        Globals[gIdx].NameOff := PoolAddN(sb.Data, sb.Len);
+        FreeMem(Pointer(sb.Data));
+        if Consts[cId].TyId >= 0 then Globals[gIdx].TyId := ResolveType(Consts[cId].TyId)
+        else Globals[gIdx].TyId := TID_SET256;
+        Globals[gIdx].InitExpr := eId;
+        Globals[gIdx].IsConst := 1;
+        Globals[gIdx].AliasOff := -1;
+        Globals[gIdx].UnitIdx := Consts[cId].UnitIdx;
+        Globals[gIdx].IsPrivate := 1;
+        Consts[cId].ValKind := 4;
+        Consts[cId].GlobalIdx := gIdx;
+        Consts[cId].TyId := Globals[gIdx].TyId;
+      end;
+      Exit;
+    end;
+    v64 := 0;
+    for i := 7 downto 0 do
+      v64 := (v64 shl 8) or Int64(bits[i]);
+    Consts[cId].ValKind := 5;
+    Consts[cId].IVal := v64;
+    if Consts[cId].TyId < 0 then Consts[cId].TyId := TID_SET64
+    else Consts[cId].TyId := ResolveType(Consts[cId].TyId);
+    Exit;
+  end;
+  if (Exprs[eId].Kind = EK_IDENT) or (Exprs[eId].Kind = EK_FIELD) or
+     ((Exprs[eId].Kind = EK_BINOP) and (Exprs[eId].Op = BOP_ADD)) then
+  begin
+    SbInit(sb);
+    if EvalConstStr(eId, sb) then
+    begin
+      Consts[cId].ValKind := 2;
+      Consts[cId].StrOff := PoolAddN(sb.Data, sb.Len);
+      Consts[cId].StrLen := Int32(sb.Len);
+      FreeMem(Pointer(sb.Data));
+      if Consts[cId].TyId < 0 then Consts[cId].TyId := TID_STR;
+      Exit;
+    end;
+    FreeMem(Pointer(sb.Data));
+  end;
   Consts[cId].ValKind := 0;
   Consts[cId].IVal := EvalConstInt(eId);
   if Consts[cId].TyId < 0 then
@@ -4757,9 +6310,23 @@ begin
       if cId >= 0 then
       begin
         ResolveConst(Int32(cId));
+        if (Consts[Int32(cId)].ValKind = 2) and (Consts[Int32(cId)].StrOff >= 0) and (Consts[Int32(cId)].StrLen > 0) then
+          Exit(Int64(Byte(PoolAt(Consts[Int32(cId)].StrOff)[0])));
         Exit(Consts[Int32(cId)].IVal);
       end;
       FatalLineSym(Exprs[eId].Line, PChar('non-constant identifier in const expr'), PoolAt(Exprs[eId].CanonOff));
+    end;
+    EK_FIELD:
+    begin
+      cId := Int64(LookupConst(Exprs[eId].CanonOff));
+      if cId >= 0 then
+      begin
+        ResolveConst(Int32(cId));
+        if (Consts[Int32(cId)].ValKind = 2) and (Consts[Int32(cId)].StrOff >= 0) and (Consts[Int32(cId)].StrLen > 0) then
+          Exit(Int64(Byte(PoolAt(Consts[Int32(cId)].StrOff)[0])));
+        Exit(Consts[Int32(cId)].IVal);
+      end;
+      Exit(0);
     end;
     EK_UNOP:
     begin
@@ -4796,11 +6363,83 @@ begin
       begin
         if OffEqStr(Exprs[a].CanonOff, PChar('ord')) then
           Exit(EvalConstInt(b));
+        if OffEqStr(Exprs[a].CanonOff, PChar('succ')) then
+          Exit(EvalConstInt(b) + 1);
+        if OffEqStr(Exprs[a].CanonOff, PChar('pred')) then
+          Exit(EvalConstInt(b) - 1);
+        if OffEqStr(Exprs[a].CanonOff, PChar('length')) and (Exprs[b].Kind = EK_STR) then
+          Exit(Exprs[b].IVal);
         if OffEqStr(Exprs[a].CanonOff, PChar('sizeof')) and (Exprs[b].Kind = EK_IDENT) then
         begin
           tyId := Int64(LookupTypeByName(Exprs[b].CanonOff));
           if tyId >= 0 then Exit(ComputeLayout(Int32(tyId)));
         end;
+        if (OffEqStr(Exprs[a].CanonOff, PChar('low')) or OffEqStr(Exprs[a].CanonOff, PChar('high'))) and
+           (Exprs[b].Kind = EK_IDENT) then
+        begin
+          tyId := Int64(LookupTypeByName(Exprs[b].CanonOff));
+          if tyId >= 0 then
+          begin
+            tyId := Int64(ResolveType(Int32(tyId)));
+            ComputeLayout(Int32(tyId));
+            if OffEqStr(Exprs[a].CanonOff, PChar('low')) then
+            begin
+              case Types[Int32(tyId)].Kind of
+                TY_BOOL, TY_U8, TY_U16, TY_U32, TY_U64: Exit(0);
+                TY_I8:  Exit(-128);
+                TY_I16: Exit(-32768);
+                TY_I32: Exit(-2147483648);
+                TY_I64: Exit(-9223372036854775807 - 1);
+                TY_SUBRANGE, TY_ARRAY: Exit(Types[Int32(tyId)].ArrLo);
+                TY_ENUM:
+                begin
+                  lv := 9223372036854775807;
+                  for cId := 0 to Int64(ConstCount) - 1 do
+                    if Consts[Int32(cId)].TyId = Int32(tyId) then
+                    begin
+                      ResolveConst(Int32(cId));
+                      if Consts[Int32(cId)].IVal < lv then lv := Consts[Int32(cId)].IVal;
+                    end;
+                  if lv = 9223372036854775807 then lv := 0;
+                  Exit(lv);
+                end;
+              else Exit(0);
+              end;
+            end
+            else
+            begin
+              case Types[Int32(tyId)].Kind of
+                TY_BOOL: Exit(1);
+                TY_U8:   Exit(255);
+                TY_I8:   Exit(127);
+                TY_U16:  Exit(65535);
+                TY_I16:  Exit(32767);
+                TY_U32:  Exit(4294967295);
+                TY_I32:  Exit(2147483647);
+                TY_I64:  Exit(9223372036854775807);
+                TY_U64:  Exit(-1);
+                TY_SUBRANGE, TY_ARRAY: Exit(Types[Int32(tyId)].ArrLo + Types[Int32(tyId)].ArrLen - 1);
+                TY_ENUM:
+                begin
+                  rv := -1;
+                  for cId := 0 to Int64(ConstCount) - 1 do
+                    if Consts[Int32(cId)].TyId = Int32(tyId) then
+                    begin
+                      ResolveConst(Int32(cId));
+                      if Consts[Int32(cId)].IVal > rv then rv := Consts[Int32(cId)].IVal;
+                    end;
+                  if rv < 0 then rv := 0;
+                  Exit(rv);
+                end;
+              else Exit(0);
+              end;
+            end;
+          end;
+        end;
+        { Type cast in const expr: e.g. longint(-1), byte(5), ptrint(0) }
+        tyId := Int64(LookupTypeByName(Exprs[a].CanonOff));
+        if tyId >= 0 then
+          Exit(EvalConstInt(b));
       end;
       Exit(0);
     end;
@@ -4810,7 +6449,7 @@ begin
   Result := 0;
 end;
 
-function FindParentVSlot(clsTy, nameOff: Int32): Int32;
+function FindParentVSlot(clsTy, nameOff, paramCnt: Int32): Int32;
 var
   t, vm: Int32;
 begin
@@ -4820,7 +6459,8 @@ begin
     vm := Types[t].FirstVM;
     while vm >= 0 do
     begin
-      if (VMethods[vm].SlotIdx >= 0) and OffEq(VMethods[vm].NameOff, nameOff) then
+      if (VMethods[vm].SlotIdx >= 0) and OffEq(VMethods[vm].NameOff, nameOff) and
+         ((paramCnt < 0) or (VMethods[vm].ParamCount = paramCnt)) then
         Exit(VMethods[vm].SlotIdx);
       vm := VMethods[vm].Next;
     end;
@@ -4832,23 +6472,25 @@ end;
 
 function AssignClassVSlots(clsTy: Int32): Int32;
 var
-  t, pCnt, vm, pSlot, fnIdx, mName, i, vp, fp, wantParams: Int32;
+  t, pCnt, vm, pSlot, fnIdx, mName, i, vp, fp, wantParams, baseSlot: Int32;
 begin
+  if UseFpcRt = 1 then baseSlot := 9 else baseSlot := 4;
   t := ResolveType(clsTy);
-  if t = TID_TOBJECT then Exit(4);
-  if Types[t].Kind <> TY_CLASS then Exit(4);
-  if Types[t].VTableCount > 4 then Exit(Types[t].VTableCount);
+  if (UseFpcRt = 0) and (t = TID_TOBJECT) then Exit(baseSlot);
+  if Types[t].Kind <> TY_CLASS then Exit(baseSlot);
+  if Types[t].VTableCount > baseSlot then Exit(Types[t].VTableCount);
   if (Types[t].ParentTy >= 0) and (Types[t].ParentTy <> t) then
     pCnt := AssignClassVSlots(Types[t].ParentTy)
   else
-    pCnt := 4;
+    pCnt := baseSlot;
 
   vm := Types[t].FirstVM;
   while vm >= 0 do
   begin
     { Link implementing TFunc if any (prefer exact arity match for overloads) }
     mName := PoolJoin2(Types[t].NameOff, PChar('__'), VMethods[vm].NameOff);
-    wantParams := VMethods[vm].ParamCount + (1 - VMethods[vm].IsStatic);
+    if UseFpcRt = 1 then wantParams := VMethods[vm].ParamCount + 1
+    else wantParams := VMethods[vm].ParamCount + (1 - VMethods[vm].IsStatic);
     fnIdx := -1;
     for i := 0 to FuncCount - 1 do
     begin
@@ -4868,7 +6510,7 @@ begin
     begin
       vp := VMethods[vm].FirstParam;
       fp := Funcs[fnIdx].FirstParam;
-      if (Funcs[fnIdx].IsStatic = 0) and (fp >= 0) then fp := Params[fp].Next;
+      if ((Funcs[fnIdx].IsStatic = 0) or (UseFpcRt = 1)) and (fp >= 0) then fp := Params[fp].Next;
       while (vp >= 0) and (fp >= 0) do
       begin
         if (Params[fp].DefExpr < 0) and (Params[vp].DefExpr >= 0) then
@@ -4878,17 +6520,23 @@ begin
       end;
     end;
 
-    if VMethods[vm].IsStatic = 0 then
+    if (VMethods[vm].IsStatic = 0) or (UseFpcRt = 1) then
     begin
       if OffEqStr(VMethods[vm].NameOff, PChar('destroy')) then
-        VMethods[vm].SlotIdx := 1
+      begin
+        if UseFpcRt = 1 then VMethods[vm].SlotIdx := 6 else VMethods[vm].SlotIdx := 1;
+      end
       else if OffEqStr(VMethods[vm].NameOff, PChar('tostring')) then
-        VMethods[vm].SlotIdx := 2
+      begin
+        if UseFpcRt = 1 then VMethods[vm].SlotIdx := 7 else VMethods[vm].SlotIdx := 2;
+      end
       else if OffEqStr(VMethods[vm].NameOff, PChar('afterconstruction')) then
-        VMethods[vm].SlotIdx := 3
+      begin
+        if UseFpcRt = 1 then VMethods[vm].SlotIdx := 8 else VMethods[vm].SlotIdx := 3;
+      end
       else
       begin
-        pSlot := FindParentVSlot(t, VMethods[vm].NameOff);
+        pSlot := FindParentVSlot(t, VMethods[vm].NameOff, VMethods[vm].ParamCount);
         if pSlot >= 0 then
           VMethods[vm].SlotIdx := pSlot
         else if (VMethods[vm].IsVirtual = 1) or (VMethods[vm].IsOverride = 1) or (VMethods[vm].IsAbstract = 1) then
@@ -4935,6 +6583,46 @@ begin
   for i := 0 to ConstCount - 1 do
     ResolveConst(i);
 
+  { FPC uses PACKENUM 1: size enums by their min/max ordinal value }
+  if UseFpcRt = 1 then
+  begin
+    for i := 0 to TypeCount - 1 do
+    begin
+      if Types[i].Kind = TY_ENUM then
+      begin
+        Types[i].ArrLo := 0;
+        Types[i].ArrLen := 0;
+      end;
+    end;
+    for i := 0 to ConstCount - 1 do
+    begin
+      p := Consts[i].TyId;
+      if (p >= 0) and (Types[p].Kind = TY_ENUM) then
+      begin
+        if Consts[i].IVal < Types[p].ArrLo then Types[p].ArrLo := Consts[i].IVal;
+        if Consts[i].IVal > Types[p].ArrLen then Types[p].ArrLen := Consts[i].IVal;
+      end;
+    end;
+    for i := 0 to TypeCount - 1 do
+    begin
+      if Types[i].Kind = TY_ENUM then
+      begin
+        if (Types[i].ArrLo >= 0) and (Types[i].ArrLen <= 255) then
+        begin
+          Types[i].Size := 1; Types[i].Align := 1;
+        end
+        else if (Types[i].ArrLo >= 0) and (Types[i].ArrLen <= 65535) then
+        begin
+          Types[i].Size := 2; Types[i].Align := 2;
+        end
+        else
+        begin
+          Types[i].Size := 4; Types[i].Align := 4;
+        end;
+      end;
+    end;
+  end;
+
   { Resolve all types & compute layouts }
   for i := 0 to TypeCount - 1 do
   begin
@@ -4953,6 +6641,16 @@ begin
         IntfImpls[imp].IntfTy := ResolveType(IntfImpls[imp].IntfTy);
         imp := IntfImpls[imp].Next;
       end;
+      pr := Types[i].FirstProp;
+      while pr >= 0 do
+      begin
+        Props[pr].TyId := ResolveType(Props[pr].TyId);
+        if Props[pr].IdxTyId >= 0 then Props[pr].IdxTyId := ResolveType(Props[pr].IdxTyId);
+        pr := Props[pr].Next;
+      end;
+    end
+    else if (Types[i].Kind = TY_RECORD) or (Types[i].Kind = TY_OBJECT) then
+    begin
       pr := Types[i].FirstProp;
       while pr >= 0 do
       begin
@@ -5041,27 +6739,33 @@ begin
   t := ResolveType(tyId);
   k := Types[t].Kind;
   if k = TY_SET then Exit(Types[t].SetBytes > 8);
-  Result := (k = TY_RECORD) or (k = TY_ARRAY) or (k = TY_SLICE) or
-            (k = TY_INTF) or (k = TY_METHPTR) or (k = TY_CLOSURE);
+  Result := (k = TY_RECORD) or (k = TY_OBJECT) or (k = TY_ARRAY) or (k = TY_SLICE) or
+            (k = TY_INTF) or (k = TY_METHPTR) or (k = TY_CLOSURE) or
+            (k = TY_SHORTSTR) or (k = TY_FILE);
 end;
 
 function IsIntLike(tyId: Int32): Boolean;
 var
-  k: Int32;
+  t, k: Int32;
 begin
-  k := Types[ResolveType(tyId)].Kind;
+  t := ResolveType(tyId);
+  k := Types[t].Kind;
+  if k = TY_SUBRANGE then Exit(True);
   Result := (k = TY_BOOL) or (k = TY_I8) or (k = TY_U8) or
             (k = TY_I16) or (k = TY_U16) or (k = TY_I32) or (k = TY_U32) or
             (k = TY_I64) or (k = TY_U64) or (k = TY_ENUM) or
-            ((k = TY_SET) and (Types[ResolveType(tyId)].SetBytes <= 8));
+            ((k = TY_SET) and (Types[t].SetBytes <= 8));
 end;
 
 function IsSignedType(tyId: Int32): Boolean;
 var
-  k: Int32;
+  t, k: Int32;
 begin
-  k := Types[ResolveType(tyId)].Kind;
-  Result := (k = TY_I8) or (k = TY_I16) or (k = TY_I32) or (k = TY_I64) or (k = TY_ENUM);
+  t := ResolveType(tyId);
+  k := Types[t].Kind;
+  if k = TY_SUBRANGE then Exit(IsSignedType(Types[t].ElemTy));
+  if k = TY_ENUM then Exit(Types[t].Size >= 4);
+  Result := (k = TY_I8) or (k = TY_I16) or (k = TY_I32) or (k = TY_I64);
 end;
 
 function IsFloatType(tyId: Int32): Boolean;
@@ -5077,16 +6781,27 @@ var
   k: Int32;
 begin
   k := Types[ResolveType(tyId)].Kind;
-  Result := (k = TY_PTR) or (k = TY_STR) or (k = TY_CLASS) or (k = TY_DYNARR) or (k = TY_FUNCPTR);
+  Result := (k = TY_PTR) or (k = TY_STR) or (k = TY_USTR) or (k = TY_CLASS) or
+            (k = TY_CLASSREF) or (k = TY_DYNARR) or (k = TY_FUNCPTR);
 end;
 
 function TypeBits(tyId: Int32): Int32;
+var
+  t: Int32;
 begin
-  case Types[ResolveType(tyId)].Kind of
+  t := ResolveType(tyId);
+  if Types[t].Kind = TY_SUBRANGE then Exit(TypeBits(Types[t].ElemTy));
+  case Types[t].Kind of
     TY_BOOL, TY_I8, TY_U8:   Exit(8);
     TY_I16, TY_U16:          Exit(16);
-    TY_I32, TY_U32, TY_ENUM, TY_F32: Exit(32);
-    TY_I64, TY_U64, TY_F64, TY_PTR, TY_STR, TY_CLASS, TY_DYNARR, TY_FUNCPTR, TY_SET: Exit(64);
+    TY_I32, TY_U32, TY_F32:  Exit(32);
+    TY_ENUM:
+    begin
+      if Types[t].Size <= 1 then Exit(8)
+      else if Types[t].Size <= 2 then Exit(16)
+      else Exit(32);
+    end;
+    TY_I64, TY_U64, TY_F64, TY_PTR, TY_STR, TY_USTR, TY_CLASS, TY_CLASSREF, TY_DYNARR, TY_FUNCPTR, TY_SET: Exit(64);
   else
     Exit(64);
   end;
@@ -5097,11 +6812,18 @@ var
   t: Int32;
 begin
   t := ResolveType(tyId);
+  if Types[t].Kind = TY_SUBRANGE then Exit(PirTypeName(Types[t].ElemTy));
   case Types[t].Kind of
     TY_VOID:                 Exit(PChar('void'));
     TY_BOOL, TY_I8, TY_U8:   Exit(PChar('i8'));
     TY_I16, TY_U16:          Exit(PChar('i16'));
-    TY_I32, TY_U32, TY_ENUM: Exit(PChar('i32'));
+    TY_I32, TY_U32:          Exit(PChar('i32'));
+    TY_ENUM:
+    begin
+      if Types[t].Size <= 1 then Exit(PChar('i8'))
+      else if Types[t].Size <= 2 then Exit(PChar('i16'))
+      else Exit(PChar('i32'));
+    end;
     TY_I64, TY_U64:          Exit(PChar('i64'));
     TY_F32:                  Exit(PChar('f32'));
     TY_F64:                  Exit(PChar('f64'));
@@ -5217,14 +6939,24 @@ begin
   StrLits[StrLitCount].SymId := symId;
   StrLitCount := StrLitCount + 1;
 
-  if UseBlaiseRt = 1 then
+  if (UseBlaiseRt = 1) or (UseFpcRt = 1) then
   begin
     SbStr(DataBuf, PChar('.rodata @__str_'));
     SbInt(DataBuf, Int64(symId));
     SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
-    SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
-    SbStr(DataBuf, PChar('    .i32 0, -1')); SbNl(DataBuf);
-    SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
+    if UseFpcRt = 1 then
+    begin
+      { FpcStrHdr: codepage=65001:i16, elemsize=1:i16, pad=0:i32, refcnt=-1:i64, len:i64 }
+      SbStr(DataBuf, PChar('    .i16 65001, 1')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .i32 0')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .i64 -1, ')); SbInt(DataBuf, slen); SbNl(DataBuf);
+    end
+    else
+    begin
+      SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .i32 0, -1')); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, slen); SbNl(DataBuf);
+    end;
     if slen > 0 then
     begin
       SbStr(DataBuf, PChar('    .bytes "'));
@@ -5290,11 +7022,19 @@ function EmitStrLitVal(strOff: Int32; slen: Int64): TVal;
 var
   symId, r, r2: Int32;
 begin
+  if (UseFpcRt = 1) and (slen = 0) then
+  begin
+    r := FreshReg();
+    SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+    SbStr(CurBodyBuf, PChar(' = const.ptr null')); SbNl(CurBodyBuf);
+    Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
+    Exit;
+  end;
   symId := InternStrLitN(strOff, slen);
   r := FreshReg();
   SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
   SbStr(CurBodyBuf, PChar(' = addr @__str_')); SbInt(CurBodyBuf, Int64(symId)); SbNl(CurBodyBuf);
-  if UseBlaiseRt = 1 then
+  if (UseBlaiseRt = 1) or (UseFpcRt = 1) then
   begin
     r2 := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
@@ -5321,6 +7061,84 @@ begin
   Result := r;
 end;
 
+function LookupGlobalOp(opK, nParams, t1, t2, retHint: Int32): Int32;
+var
+  i, p1, p2, pt1, pt2, rt, best, bestScore, sc: Int32;
+begin
+  best := -1; bestScore := -1;
+  for i := 0 to FuncCount - 1 do
+  begin
+    if (Funcs[i].OpKind = opK) and (Funcs[i].ParamCount = nParams) and (Funcs[i].BodyStmt >= 0) then
+    begin
+      rt := ResolveType(Funcs[i].RetTy);
+      if (retHint >= 0) and (rt <> retHint) then
+      begin
+        if not (IsIntLike(rt) and IsIntLike(retHint)) then Continue;
+      end;
+      p1 := Funcs[i].FirstParam;
+      if p1 < 0 then Continue;
+      pt1 := ResolveType(Params[p1].TyId);
+      sc := 0;
+      if pt1 = t1 then sc := sc + 20
+      else if IsIntLike(pt1) and IsIntLike(t1) then
+      begin
+        sc := sc + 5;
+        if IsSignedType(pt1) = IsSignedType(t1) then sc := sc + 5;
+      end
+      else if (Types[pt1].Kind = TY_RECORD) and (Types[t1].Kind = TY_RECORD) then Continue
+      else if (Types[pt1].Kind = TY_RECORD) and IsIntLike(t1) then sc := sc + 2
+      else Continue;
+      if nParams = 2 then
+      begin
+        p2 := Params[p1].Next;
+        if p2 < 0 then Continue;
+        pt2 := ResolveType(Params[p2].TyId);
+        if pt2 = t2 then sc := sc + 20
+        else if IsIntLike(pt2) and IsIntLike(t2) then sc := sc + 5
+        else if (Types[pt2].Kind = TY_RECORD) and IsIntLike(t2) then sc := sc + 2
+        else Continue;
+      end;
+      if (retHint >= 0) and (rt = retHint) then sc := sc + 15;
+      if sc > bestScore then begin bestScore := sc; best := i; end;
+    end;
+  end;
+  Result := best;
+end;
+
+function EmitOrdinalExpr(eId, dstTy: Int32): TVal;
+var
+  cId, r: Int32;
+  v: TVal;
+begin
+  if (Exprs[eId].Kind = EK_STR) and (Exprs[eId].IVal = 1) then
+  begin
+    r := FreshReg();
+    SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+    SbStr(CurBodyBuf, PChar(' = const.i8 '));
+    SbInt(CurBodyBuf, Int64(Byte(PoolAt(Exprs[eId].TextOff)[0]))); SbNl(CurBodyBuf);
+    v.Reg := r; v.TyId := TID_U8; v.IsAddr := 0; v.AlignOvr := 0;
+    Exit(EmitCoerce(v, dstTy));
+  end;
+  if Exprs[eId].Kind = EK_IDENT then
+  begin
+    cId := LookupConst(Exprs[eId].CanonOff);
+    if (cId >= 0) and (Consts[cId].ValKind = 2) and (Consts[cId].StrLen = 1) and
+       (LookupLocalSym(Exprs[eId].CanonOff) < 0) then
+    begin
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = const.i8 '));
+      SbInt(CurBodyBuf, Int64(Byte(PoolAt(Consts[cId].StrOff)[0]))); SbNl(CurBodyBuf);
+      v.Reg := r; v.TyId := TID_U8; v.IsAddr := 0; v.AlignOvr := 0;
+      Exit(EmitCoerce(v, dstTy));
+    end;
+  end;
+  v := EmitExpr(eId);
+  if (Types[ResolveType(v.TyId)].Kind = TY_STR) or (Types[ResolveType(v.TyId)].Kind = TY_SHORTSTR) then
+    v := EmitCoerce(v, TID_U8);
+  Result := EmitCoerce(v, dstTy);
+end;
+
 function EmitCoerce(v: TVal; dstTy: Int32): TVal;
 var
   srcTy, dTy, r, sb, db: Int32;
@@ -5328,7 +7146,191 @@ var
 begin
   srcTy := ResolveType(v.TyId);
   dTy := ResolveType(dstTy);
-  if (srcTy = dTy) or IsAggType(srcTy) or IsAggType(dTy) then
+  if srcTy = dTy then
+  begin
+    Result := v;
+    Result.TyId := dTy;
+    Exit;
+  end;
+
+  { FPC ShortString <-> AnsiString / Char / PChar conversions (before IsAggType early exit!) }
+  if UseFpcRt = 1 then
+  begin
+    if (Types[srcTy].Kind = TY_SHORTSTR) and (Types[dTy].Kind = TY_STR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_to_ansi'), PChar('.proc extern @fpc_pir_sstr_to_ansi (%s: ptr) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_sstr_to_ansi(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_SHORTSTR) and (Types[dTy].Kind = TY_PTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_to_ansi'), PChar('.proc extern @fpc_pir_sstr_to_ansi (%s: ptr) : ptr, cc "c"'));
+      EnsureLibcExtern(PChar('fpc_pir_ansi_pchar'), PChar('.proc extern @fpc_pir_ansi_pchar (%s: ptr) : ptr, cc "c"'));
+      sb := FreshReg(); r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sb);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_sstr_to_ansi(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_pchar(')); SbReg(CurBodyBuf, sb); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_SHORTSTR) and (Types[dTy].Kind = TY_SHORTSTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_assign'), PChar('.proc extern @fpc_pir_sstr_assign (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      r := EmitAlloca(Types[dTy].Size, 1);
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_assign(')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[dTy].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := 1;
+      Exit;
+    end;
+    if (Types[dTy].Kind = TY_SHORTSTR) and (Types[srcTy].Kind = TY_STR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_ansi'), PChar('.proc extern @fpc_pir_sstr_from_ansi (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      r := EmitAlloca(Types[dTy].Size, 1);
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_ansi(')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[dTy].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := 1;
+      Exit;
+    end;
+    if (Types[dTy].Kind = TY_SHORTSTR) and (Types[srcTy].Kind = TY_PTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_cstr'), PChar('.proc extern @fpc_pir_sstr_from_cstr (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      r := EmitAlloca(Types[dTy].Size, 1);
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_cstr(')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[dTy].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := 1;
+      Exit;
+    end;
+    if (Types[dTy].Kind = TY_SHORTSTR) and (Types[srcTy].Kind = TY_U8) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_char'), PChar('.proc extern @fpc_pir_sstr_from_char (%d: ptr, %m: i64, %c: i8) : void, cc "c"'));
+      r := EmitAlloca(Types[dTy].Size, 1);
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_char(')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[dTy].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := 1;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_SHORTSTR) and (Types[dTy].Kind = TY_U8) then
+    begin
+      sb := FreshReg(); r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sb);
+      SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 1 [inbounds]')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = load.i8 ')); SbReg(CurBodyBuf, sb); SbStr(CurBodyBuf, PChar(', align 1')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[dTy].Kind = TY_STR) and (Types[srcTy].Kind = TY_PTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ansi_from_cstr'), PChar('.proc extern @fpc_pir_ansi_from_cstr (%p: ptr) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_from_cstr(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_STR) and (Types[dTy].Kind = TY_PTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ansi_pchar'), PChar('.proc extern @fpc_pir_ansi_pchar (%s: ptr) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_pchar(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[dTy].Kind = TY_STR) and (Types[srcTy].Kind = TY_U8) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ansi_from_char'), PChar('.proc extern @fpc_pir_ansi_from_char (%c: i8) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_from_char(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_STR) and (Types[dTy].Kind = TY_U8) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ansi_pchar'), PChar('.proc extern @fpc_pir_ansi_pchar (%s: ptr) : ptr, cc "c"'));
+      sb := FreshReg(); r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, sb);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_pchar(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = load.i8 ')); SbReg(CurBodyBuf, sb); SbStr(CurBodyBuf, PChar(', align 1')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_STR) and (Types[dTy].Kind = TY_USTR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ustr_from_ansi'), PChar('.proc extern @fpc_pir_ustr_from_ansi (%s: ptr) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ustr_from_ansi(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+    if (Types[srcTy].Kind = TY_USTR) and (Types[dTy].Kind = TY_STR) then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_ustr_to_ansi'), PChar('.proc extern @fpc_pir_ustr_to_ansi (%s: ptr) : ptr, cc "c"'));
+      r := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ustr_to_ansi(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+      Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+      Exit;
+    end;
+  end;
+
+  if (UseFpcRt = 1) and ((Types[srcTy].Kind = TY_RECORD) <> (Types[dTy].Kind = TY_RECORD)) then
+  begin
+    sb := LookupGlobalOp(1, 1, srcTy, -1, dTy);
+    if sb >= 0 then
+    begin
+      db := ResolveType(Params[Funcs[sb].FirstParam].TyId);
+      if IsAggType(dTy) then
+      begin
+        r := EmitAlloca(Types[dTy].Size, Types[dTy].Align);
+        if not IsAggType(srcTy) then v := EmitCoerce(v, db);
+        SbStr(CurBodyBuf, PChar('    call @')); SbStr(CurBodyBuf, PoolAt(Funcs[sb].EmitNameOff));
+        SbChar(CurBodyBuf, 40); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbChar(CurBodyBuf, 41); SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := Types[dTy].Align;
+        Exit;
+      end
+      else
+      begin
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = call @')); SbStr(CurBodyBuf, PoolAt(Funcs[sb].EmitNameOff));
+        SbChar(CurBodyBuf, 40); SbReg(CurBodyBuf, v.Reg); SbChar(CurBodyBuf, 41); SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := ResolveType(Funcs[sb].RetTy); Result.IsAddr := 0; Result.AlignOvr := 0;
+        if Result.TyId <> dTy then Result := EmitCoerce(Result, dTy);
+        Exit;
+      end;
+    end;
+  end;
+
+  if IsAggType(dTy) and (not IsAggType(srcTy)) then
+  begin
+    sb := Int32(Types[dTy].Size);
+    if Int32(Types[srcTy].Size) > sb then sb := Int32(Types[srcTy].Size);
+    if sb < 8 then sb := 8;
+    r := EmitAlloca(Int64(sb), 8);
+    SbStr(CurBodyBuf, PChar('    store.')); SbStr(CurBodyBuf, PirTypeName(srcTy));
+    SbChar(CurBodyBuf, 32); SbReg(CurBodyBuf, v.Reg);
+    SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r);
+    SbStr(CurBodyBuf, PChar(', align 1')); SbNl(CurBodyBuf);
+    Result.Reg := r; Result.TyId := dTy; Result.IsAddr := 1; Result.AlignOvr := 8;
+    Exit;
+  end;
+  if IsAggType(srcTy) and (not IsAggType(dTy)) then
+  begin
+    Exit(EmitLoad(v.Reg, dTy, 1));
+  end;
+  if IsAggType(srcTy) or IsAggType(dTy) then
   begin
     Result := v;
     Result.TyId := dTy;
@@ -5551,6 +7553,14 @@ var
   al: Int64;
 begin
   t := ResolveType(tyId);
+  if Types[t].Kind = TY_VOID then
+  begin
+    Result.Reg := ptrReg;
+    Result.TyId := TID_PTR_VOID;
+    Result.IsAddr := 0;
+    Result.AlignOvr := 0;
+    Exit;
+  end;
   if IsAggType(t) then
   begin
     Result.Reg := ptrReg;
@@ -5622,9 +7632,63 @@ begin
     SbStr(CurBodyBuf, PChar('    store.ptr null, ')); SbReg(CurBodyBuf, p8); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
     Exit;
   end;
+  if Types[t].Kind = TY_SHORTSTR then
+  begin
+    if Types[rt].Kind = TY_SHORTSTR then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_assign'), PChar('.proc extern @fpc_pir_sstr_assign (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_assign(')); SbReg(CurBodyBuf, ptrReg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rhs.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end
+    else if Types[rt].Kind = TY_STR then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_ansi'), PChar('.proc extern @fpc_pir_sstr_from_ansi (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_ansi(')); SbReg(CurBodyBuf, ptrReg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rhs.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end
+    else if Types[rt].Kind = TY_PTR then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_cstr'), PChar('.proc extern @fpc_pir_sstr_from_cstr (%d: ptr, %m: i64, %s: ptr) : void, cc "c"'));
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_cstr(')); SbReg(CurBodyBuf, ptrReg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rhs.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end
+    else
+    begin
+      c := EmitCoerce(rhs, TID_U8);
+      EnsureLibcExtern(PChar('fpc_pir_sstr_from_char'), PChar('.proc extern @fpc_pir_sstr_from_char (%d: ptr, %m: i64, %c: i8) : void, cc "c"'));
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_from_char(')); SbReg(CurBodyBuf, ptrReg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].ElemTy));
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, c.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end;
+    Exit;
+  end;
   if IsAggType(t) then
   begin
+    if rhs.IsAddr = 0 then
+    begin
+      if (UseFpcRt = 1) and (Types[t].Kind = TY_RECORD) then
+        rhs := EmitCoerce(rhs, t);
+    end;
     sz := Types[t].Size;
+    if rhs.IsAddr = 0 then
+    begin
+      if sz > 0 then
+      begin
+        SbStr(CurBodyBuf, PChar('    memset ')); SbReg(CurBodyBuf, ptrReg);
+        SbStr(CurBodyBuf, PChar(', 0, ')); SbInt(CurBodyBuf, sz);
+        SbStr(CurBodyBuf, PChar(', align ')); SbInt(CurBodyBuf, al); SbNl(CurBodyBuf);
+      end;
+      if (Types[t].Kind = TY_SET) and IsIntLike(rhs.TyId) and (sz >= 8) then
+      begin
+        c := EmitCoerce(rhs, TID_U64);
+        SbStr(CurBodyBuf, PChar('    store.i64 ')); SbReg(CurBodyBuf, c.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, ptrReg); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+      end;
+      Exit;
+    end;
     if sz > 0 then
     begin
       SbStr(CurBodyBuf, PChar('    memcpy '));
@@ -5667,7 +7731,7 @@ var
   t, f: Int32;
 begin
   t := ResolveType(recTy);
-  if Types[t].Kind = TY_CLASS then
+  if (Types[t].Kind = TY_CLASS) or (Types[t].Kind = TY_OBJECT) then
   begin
     while t >= 0 do
     begin
@@ -5744,21 +7808,19 @@ begin
       if OffEq(Funcs[i].NameOff, mName) and (Funcs[i].IsForward = 0) then
       begin
         if argCnt < 0 then Exit(i);
-        if Funcs[i].IsStatic = 1 then userParams := Funcs[i].ParamCount
+        if (Funcs[i].IsStatic = 1) and (UseFpcRt = 0) then userParams := Funcs[i].ParamCount
         else userParams := Funcs[i].ParamCount - 1;
         minArgs := 0;
         p := Funcs[i].FirstParam;
-        if (Funcs[i].IsStatic = 0) and (p >= 0) then p := Params[p].Next;
+        if ((Funcs[i].IsStatic = 0) or (UseFpcRt = 1)) and (p >= 0) then p := Params[p].Next;
         while p >= 0 do
         begin
           if Params[p].DefExpr < 0 then minArgs := minArgs + 1;
           p := Params[p].Next;
         end;
         if (argCnt >= minArgs) and (argCnt <= userParams) then Exit(i);
-        if best < 0 then best := i;
       end;
     end;
-    if best >= 0 then Exit(best);
     if Types[t].ParentTy = t then Break;
     t := Types[t].ParentTy;
   end;
@@ -5789,10 +7851,11 @@ begin
   Result := -1;
 end;
 
-function FindParentLocalSlot(nameOff: Int32; var outTy: Int32): Int32;
+function FindParentLocalSlotD(nameOff: Int32; var outTy: Int32; var outDepth: Int32): Int32;
 var
-  pf, p, l, idx, i: Int32;
+  pf, p, l, idx, i, depth: Int32;
 begin
+  outDepth := 0;
   if CurFuncIdx < 0 then Exit(-1);
   { 1. Check recorded closure captures first }
   for i := 0 to CapCount - 1 do
@@ -5800,35 +7863,71 @@ begin
     if (CapFunc[i] = CurFuncIdx) and OffEq(CapName[i], nameOff) then
     begin
       outTy := ResolveType(CapTy[i]);
+      outDepth := 0;
       Exit(CapSlot[i]);
     end;
   end;
-  if Funcs[CurFuncIdx].ParentFunc < 0 then Exit(-1);
   pf := Funcs[CurFuncIdx].ParentFunc;
-  idx := 0;
-  p := Funcs[pf].FirstParam;
-  while p >= 0 do
+  depth := 0;
+  while (pf >= 0) and (depth < 16) do
   begin
-    if OffEq(Params[p].NameOff, nameOff) then
+    { Slot 0 of each env frame holds the parent env pointer; locals/params start at slot 1 }
+    idx := 1;
+    p := Funcs[pf].FirstParam;
+    while p >= 0 do
     begin
-      outTy := ResolveType(Params[p].TyId);
-      Exit(idx);
+      if OffEq(Params[p].NameOff, nameOff) then
+      begin
+        outTy := ResolveType(Params[p].TyId);
+        outDepth := depth;
+        Exit(idx);
+      end;
+      idx := idx + 1;
+      p := Params[p].Next;
     end;
-    idx := idx + 1;
-    p := Params[p].Next;
-  end;
-  l := Funcs[pf].FirstLocal;
-  while l >= 0 do
-  begin
-    if OffEq(Locals[l].NameOff, nameOff) then
+    l := Funcs[pf].FirstLocal;
+    while l >= 0 do
     begin
-      outTy := ResolveType(Locals[l].TyId);
-      Exit(idx);
+      if OffEq(Locals[l].NameOff, nameOff) then
+      begin
+        outTy := ResolveType(Locals[l].TyId);
+        outDepth := depth;
+        Exit(idx);
+      end;
+      idx := idx + 1;
+      l := Locals[l].Next;
     end;
-    idx := idx + 1;
-    l := Locals[l].Next;
+    if Types[ResolveType(Funcs[pf].RetTy)].Kind <> TY_VOID then
+    begin
+      if OffEqStr(nameOff, PChar('result')) or
+         ((UseFpcRt = 1) and (Funcs[pf].MethOff >= 0) and OffEq(nameOff, Funcs[pf].MethOff)) then
+      begin
+        outTy := ResolveType(Funcs[pf].RetTy);
+        outDepth := depth;
+        Exit(idx);
+      end;
+    end;
+    pf := Funcs[pf].ParentFunc;
+    depth := depth + 1;
   end;
   Result := -1;
+end;
+
+function EmitEnvAtDepth(depth: Int32): Int32;
+var
+  reg, d: Int32;
+begin
+  reg := CurEnvReg;
+  for d := 0 to depth - 1 do
+    reg := EmitLoad(reg, TID_PTR_VOID, 8).Reg;
+  Result := reg;
+end;
+
+function FindParentLocalSlot(nameOff: Int32; var outTy: Int32): Int32;
+var
+  d: Int32;
+begin
+  Result := FindParentLocalSlotD(nameOff, outTy, d);
 end;
 
 function FuncHasChildren(fIdx: Int32): Boolean;
@@ -5883,8 +7982,19 @@ end;
 
 procedure SbGlobalSym(var sb: TStrBuf; gIdx: Int32);
 var
-  j, dup: Int32;
+  j, dup, hops, tgt, savedU: Int32;
 begin
+  hops := 0;
+  while (gIdx >= 0) and (Globals[gIdx].AliasOff >= 0) and (hops < 8) do
+  begin
+    savedU := CurEmitUnitIdx;
+    CurEmitUnitIdx := Globals[gIdx].UnitIdx;
+    tgt := LookupGlobal(Globals[gIdx].AliasOff);
+    CurEmitUnitIdx := savedU;
+    if (tgt < 0) or (tgt = gIdx) then Break;
+    gIdx := tgt;
+    hops := hops + 1;
+  end;
   dup := 0;
   for j := 0 to gIdx - 1 do
   begin
@@ -5903,6 +8013,72 @@ begin
   end;
 end;
 
+function FindClassMethodInChainArgs(clsTy, methOff, argCnt, firstArg: Int32): Int32;
+var
+  t, mName, fnIdx: Int32;
+begin
+  if (argCnt < 0) or (firstArg < 0) then
+    Exit(FindClassMethodInChain(clsTy, methOff, argCnt));
+  t := ResolveType(clsTy);
+  while t >= 0 do
+  begin
+    mName := PoolJoin2(Types[t].NameOff, PChar('__'), methOff);
+    fnIdx := LookupFuncOverload(mName, argCnt + 1, firstArg);
+    if (fnIdx >= 0) and (argCnt + 1 <= Funcs[fnIdx].ParamCount) then Exit(fnIdx);
+    if UseFpcRt = 0 then
+    begin
+      fnIdx := LookupFuncOverload(mName, argCnt, firstArg);
+      if (fnIdx >= 0) and (Funcs[fnIdx].IsStatic = 1) and (argCnt <= Funcs[fnIdx].ParamCount) then Exit(fnIdx);
+    end;
+    if Types[t].ParentTy = t then Break;
+    t := Types[t].ParentTy;
+  end;
+  Result := FindClassMethodInChain(clsTy, methOff, argCnt);
+end;
+
+function FindClassStaticVar(clsTy, nameOff: Int32): Int32;
+var
+  t, gIdx: Int32;
+begin
+  t := ResolveType(clsTy);
+  while t >= 0 do
+  begin
+    gIdx := LookupGlobal(PoolJoin2(Types[t].NameOff, PChar('__'), nameOff));
+    if gIdx >= 0 then Exit(gIdx);
+    if (Types[t].ParentTy < 0) or (Types[t].ParentTy = t) then Break;
+    t := ResolveType(Types[t].ParentTy);
+  end;
+  Result := -1;
+end;
+
+function IsValueIdent(canonOff: Int32): Boolean;
+var
+  pTy, w, wt: Int32;
+begin
+  w := WithCount - 1;
+  while w >= 0 do
+  begin
+    wt := WithTy[w];
+    if (FindRecordField(wt, canonOff) >= 0) or (FindClassProp(wt, canonOff) >= 0) or
+       (FindClassStaticVar(wt, canonOff) >= 0) then Exit(True);
+    w := w - 1;
+  end;
+  if LookupLocalSym(canonOff) >= 0 then Exit(True);
+  if CurEnvReg >= 0 then
+  begin
+    pTy := TID_I32;
+    if FindParentLocalSlot(canonOff, pTy) >= 0 then Exit(True);
+  end;
+  if CurOwnerTy >= 0 then
+  begin
+    if FindRecordField(CurOwnerTy, canonOff) >= 0 then Exit(True);
+    if FindClassProp(CurOwnerTy, canonOff) >= 0 then Exit(True);
+    if FindClassStaticVar(CurOwnerTy, canonOff) >= 0 then Exit(True);
+  end;
+  if LookupGlobal(canonOff) >= 0 then Exit(True);
+  Result := False;
+end;
+
 function EmitLValue(eId: Int32): TVal;
 var
   sIdx, gIdx, fIdx, cId, pIdx, pTy, r, bt, bptr, elemTy, idxReg, adjReg, offReg, resReg, statName: Int32;
@@ -5912,6 +8088,50 @@ begin
   case Exprs[eId].Kind of
     EK_IDENT:
     begin
+      { 0. Active `with` scopes (innermost first) }
+      pTy := WithCount - 1;
+      while pTy >= 0 do
+      begin
+        bt := WithTy[pTy];
+        fIdx := FindRecordField(bt, Exprs[eId].CanonOff);
+        if fIdx >= 0 then
+        begin
+          loaded := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+          r := EmitPtrOffset(loaded.Reg, Fields[fIdx].Offset);
+          Result.Reg := r;
+          Result.TyId := Fields[fIdx].TyId;
+          Result.IsAddr := 1;
+          if Types[bt].IsPacked = 1 then Result.AlignOvr := 1
+          else Result.AlignOvr := 0;
+          Exit;
+        end;
+        pIdx := FindClassProp(bt, Exprs[eId].CanonOff);
+        if (pIdx >= 0) and (Props[pIdx].ReadOff >= 0) then
+        begin
+          fIdx := FindRecordField(bt, Props[pIdx].ReadOff);
+          if fIdx >= 0 then
+          begin
+            loaded := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+            r := EmitPtrOffset(loaded.Reg, Fields[fIdx].Offset);
+            Result.Reg := r;
+            Result.TyId := Fields[fIdx].TyId;
+            Result.IsAddr := 1;
+            Result.AlignOvr := 0;
+            Exit;
+          end;
+        end;
+        gIdx := FindClassStaticVar(bt, Exprs[eId].CanonOff);
+        if gIdx >= 0 then
+        begin
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = addr ')); SbGlobalSym(CurBodyBuf, gIdx); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := Globals[gIdx].TyId; Result.IsAddr := 1; Result.AlignOvr := 0;
+          Exit;
+        end;
+        pTy := pTy - 1;
+      end;
+
       { 1. Local/param scope }
       sIdx := LookupLocalSym(Exprs[eId].CanonOff);
       if sIdx >= 0 then
@@ -5927,10 +8147,11 @@ begin
       if CurEnvReg >= 0 then
       begin
         pTy := TID_I32;
-        pIdx := FindParentLocalSlot(Exprs[eId].CanonOff, pTy);
+        fIdx := 0;
+        pIdx := FindParentLocalSlotD(Exprs[eId].CanonOff, pTy, fIdx);
         if pIdx >= 0 then
         begin
-          r := EmitPtrOffset(CurEnvReg, Int64(pIdx) * 8);
+          r := EmitPtrOffset(EmitEnvAtDepth(fIdx), Int64(pIdx) * 8);
           loaded := EmitLoad(r, MakePtrType(pTy), 8);
           Result.Reg := loaded.Reg;
           Result.TyId := pTy;
@@ -5958,9 +8179,27 @@ begin
           else Result.AlignOvr := 0;
           Exit;
         end;
-        { Static var of current class }
-        statName := PoolJoin2(Types[CurOwnerTy].NameOff, PChar('__'), Exprs[eId].CanonOff);
-        gIdx := LookupGlobal(statName);
+        { Implicit Self property backed by a field }
+        pIdx := FindClassProp(CurOwnerTy, Exprs[eId].CanonOff);
+        if (pIdx >= 0) and (Props[pIdx].ReadOff >= 0) then
+        begin
+          fIdx := FindRecordField(CurOwnerTy, Props[pIdx].ReadOff);
+          if fIdx >= 0 then
+          begin
+            if Types[CurOwnerTy].Kind = TY_CLASS then
+              loaded := EmitLoad(CurSelfReg, CurOwnerTy, 8)
+            else
+              loaded := EmitLoad(CurSelfReg, MakePtrType(CurOwnerTy), 8);
+            r := EmitPtrOffset(loaded.Reg, Fields[fIdx].Offset);
+            Result.Reg := r;
+            Result.TyId := Fields[fIdx].TyId;
+            Result.IsAddr := 1;
+            Result.AlignOvr := 0;
+            Exit;
+          end;
+        end;
+        { Static var of current class or ancestor class }
+        gIdx := FindClassStaticVar(CurOwnerTy, Exprs[eId].CanonOff);
         if gIdx >= 0 then
         begin
           r := FreshReg();
@@ -6021,13 +8260,12 @@ begin
     EK_FIELD:
     begin
       { Static class var: TAnimal.AliveCount or UnitName.GlobalVar }
-      if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+      if (Exprs[Exprs[eId].A].Kind = EK_IDENT) and (not IsValueIdent(Exprs[Exprs[eId].A].CanonOff)) then
       begin
         bt := LookupTypeByName(Exprs[Exprs[eId].A].CanonOff);
         if (bt >= 0) and (Types[bt].Kind = TY_CLASS) then
         begin
-          statName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[eId].CanonOff);
-          gIdx := LookupGlobal(statName);
+          gIdx := FindClassStaticVar(bt, Exprs[eId].CanonOff);
           if gIdx >= 0 then
           begin
             r := FreshReg();
@@ -6037,9 +8275,12 @@ begin
             Exit;
           end;
         end;
-        if FindUnitIndex(Exprs[Exprs[eId].A].CanonOff) >= 0 then
+        pIdx := FindUnitIndex(Exprs[Exprs[eId].A].CanonOff);
+        if pIdx >= 0 then
         begin
+          ForceUnitIdx := pIdx;
           gIdx := LookupGlobal(Exprs[eId].CanonOff);
+          ForceUnitIdx := -1;
           if gIdx >= 0 then
           begin
             r := FreshReg();
@@ -6077,6 +8318,26 @@ begin
             Result.AlignOvr := 0;
             Exit;
           end;
+          { Property backed by a getter method (e.g. returning ShortString or record) }
+          rv := EmitExpr(eId);
+          if rv.IsAddr = 1 then Exit(rv);
+          bt := ResolveType(rv.TyId);
+          r := EmitAlloca(Types[bt].Size, Types[bt].Align);
+          EmitStore(r, bt, rv, 0);
+          Result.Reg := r; Result.TyId := bt; Result.IsAddr := 1; Result.AlignOvr := 0;
+          Exit;
+        end;
+        { Zero-arg method returning ShortString/record/array (e.g. sym.realname[1]) }
+        if (FindVirtualSlot(bt, Exprs[eId].CanonOff, fIdx) >= 0) or
+           (FindClassMethodInChain(bt, Exprs[eId].CanonOff, 0) >= 0) then
+        begin
+          rv := EmitExpr(eId);
+          if rv.IsAddr = 1 then Exit(rv);
+          bt := ResolveType(rv.TyId);
+          r := EmitAlloca(Types[bt].Size, Types[bt].Align);
+          EmitStore(r, bt, rv, 0);
+          Result.Reg := r; Result.TyId := bt; Result.IsAddr := 1; Result.AlignOvr := 0;
+          Exit;
         end;
         FatalLineSym(Exprs[eId].Line, PChar('unknown class field'), PoolAt(Exprs[eId].CanonOff));
       end;
@@ -6111,7 +8372,7 @@ begin
         end;
         Exit;
       end;
-      if Types[bt].Kind = TY_RECORD then
+      if (Types[bt].Kind = TY_RECORD) or (Types[bt].Kind = TY_OBJECT) then
       begin
         fIdx := FindRecordField(bt, Exprs[eId].CanonOff);
         if fIdx >= 0 then
@@ -6123,18 +8384,48 @@ begin
           else Result.AlignOvr := al;
           Exit;
         end;
+        pIdx := FindClassProp(bt, Exprs[eId].CanonOff);
+        if (pIdx >= 0) and (Props[pIdx].ReadOff >= 0) then
+        begin
+          fIdx := FindRecordField(bt, Props[pIdx].ReadOff);
+          if fIdx >= 0 then
+          begin
+            Result.Reg := EmitPtrOffset(bptr, Fields[fIdx].Offset);
+            Result.TyId := Fields[fIdx].TyId;
+            Result.IsAddr := 1;
+            if Types[bt].IsPacked = 1 then Result.AlignOvr := 1
+            else Result.AlignOvr := al;
+            Exit;
+          end;
+        end;
       end;
       FatalLineSym(Exprs[eId].Line, PChar('unknown field'), PoolAt(Exprs[eId].CanonOff));
     end;
 
     EK_INDEX:
     begin
+      { Class indexed property or default property returns an rvalue (possibly record sret) }
+      bt := InferExprType(Exprs[eId].A);
+      if (Types[bt].Kind = TY_CLASS) and (FindClassDefaultProp(bt) >= 0) then
+      begin
+        pIdx := FindClassDefaultProp(bt);
+        if (Props[pIdx].ReadOff >= 0) and (FindClassMethodInChain(bt, Props[pIdx].ReadOff, 1) >= 0) then
+        begin
+          rv := EmitExpr(eId);
+          if rv.IsAddr = 1 then Exit(rv);
+          bt := ResolveType(rv.TyId);
+          r := EmitAlloca(Types[bt].Size, Types[bt].Align);
+          EmitStore(r, bt, rv, 0);
+          Result.Reg := r; Result.TyId := bt; Result.IsAddr := 1; Result.AlignOvr := 0;
+          Exit;
+        end;
+      end;
+
       { Evaluate index first, coerce to i64 }
-      idxV := EmitCoerce(EmitExpr(Exprs[eId].B), TID_I64);
+      idxV := EmitOrdinalExpr(Exprs[eId].B, TID_I64);
       idxReg := idxV.Reg;
 
-      { Check if base is an array/slice/dynarray lvalue or pointer/string expression }
-      bt := InferExprType(Exprs[eId].A);
+      { Check if base is an array/slice/dynarray/shortstr/pointer/string expression }
       if Types[bt].Kind = TY_ARRAY then
       begin
         base := EmitLValue(Exprs[eId].A);
@@ -6151,6 +8442,12 @@ begin
           idxReg := adjReg;
         end;
         elemTy := ResolveType(Types[bt].ElemTy);
+        bptr := base.Reg;
+      end
+      else if Types[bt].Kind = TY_SHORTSTR then
+      begin
+        base := EmitLValue(Exprs[eId].A);
+        if UseFpcRt = 1 then elemTy := TID_CHAR else elemTy := TID_U8;
         bptr := base.Reg;
       end
       else if Types[bt].Kind = TY_DYNARR then
@@ -6175,9 +8472,22 @@ begin
       end
       else
       begin
-        { TY_STR or fallback }
+        { TY_STR / TY_USTR (1-based in FPC mode, 0-based in Blaise mode) }
         base := EmitExpr(Exprs[eId].A);
-        elemTy := TID_U8;
+        if Types[bt].Kind = TY_USTR then elemTy := TID_U16
+        else if UseFpcRt = 1 then elemTy := TID_CHAR
+        else elemTy := TID_U8;
+        if UseFpcRt = 1 then
+        begin
+          adjReg := FreshReg();
+          SbStr(CurBodyBuf, PChar('    '));
+          SbReg(CurBodyBuf, adjReg);
+          SbStr(CurBodyBuf, PChar(' = sub.i64 '));
+          SbReg(CurBodyBuf, idxReg);
+          SbStr(CurBodyBuf, PChar(', 1'));
+          SbNl(CurBodyBuf);
+          idxReg := adjReg;
+        end;
         bptr := base.Reg;
       end;
 
@@ -6208,6 +8518,59 @@ begin
       Result.TyId := elemTy;
       Result.IsAddr := 1;
       Result.AlignOvr := 0;
+      Exit;
+    end;
+
+    EK_CALL:
+    begin
+      { FPC unaligned(lvalue) as lvalue }
+      if (Exprs[eId].A >= 0) and (Exprs[Exprs[eId].A].Kind = EK_IDENT) and
+         OffEqStr(Exprs[Exprs[eId].A].CanonOff, PChar('unaligned')) and (Exprs[eId].B >= 0) then
+      begin
+        Result := EmitLValue(Exprs[eId].B);
+        Result.AlignOvr := 1;
+        Exit;
+      end;
+      { Pascal variable typecast as lvalue: T(lvalue) -> address of lvalue as type T }
+      if (Exprs[eId].A >= 0) and (Exprs[Exprs[eId].A].Kind = EK_IDENT) and
+         (not IsValueIdent(Exprs[Exprs[eId].A].CanonOff)) and
+         (Exprs[eId].B >= 0) and (Exprs[Exprs[eId].B].Next < 0) then
+      begin
+        bt := LookupTypeByName(Exprs[Exprs[eId].A].CanonOff);
+        if bt >= 0 then
+        begin
+          bt := ResolveType(bt);
+          pIdx := Exprs[eId].B;
+          if ((Exprs[pIdx].Kind = EK_IDENT) and IsValueIdent(Exprs[pIdx].CanonOff)) or
+             (Exprs[pIdx].Kind = EK_FIELD) or (Exprs[pIdx].Kind = EK_INDEX) or (Exprs[pIdx].Kind = EK_DEREF) then
+          begin
+            elemTy := ResolveType(InferExprType(pIdx));
+            if not (((Types[bt].Kind = TY_STR) and (Types[elemTy].Kind = TY_SHORTSTR)) or
+                    ((Types[bt].Kind = TY_SHORTSTR) and (Types[elemTy].Kind = TY_STR)) or
+                    ((Types[bt].Kind = TY_USTR) and (Types[elemTy].Kind = TY_STR)) or
+                    ((Types[bt].Kind = TY_STR) and (Types[elemTy].Kind = TY_USTR))) then
+            begin
+              base := EmitLValue(pIdx);
+              Result.Reg := base.Reg;
+              Result.TyId := bt;
+              Result.IsAddr := 1;
+              Result.AlignOvr := base.AlignOvr;
+              Exit;
+            end;
+          end;
+        end;
+      end;
+      rv := EmitExpr(eId);
+      if rv.IsAddr = 1 then Exit(rv);
+      bt := ResolveType(rv.TyId);
+      if Types[bt].Size > 0 then
+      begin
+        r := EmitAlloca(Types[bt].Size, Types[bt].Align);
+        EmitStore(r, bt, rv, 0);
+        Result.Reg := r; Result.TyId := bt; Result.IsAddr := 1; Result.AlignOvr := 0;
+        Exit;
+      end;
+      Result := rv;
       Exit;
     end;
   else
@@ -6264,6 +8627,22 @@ begin
     end;
     EK_IDENT:
     begin
+      pIdx := WithCount - 1;
+      while pIdx >= 0 do
+      begin
+        t := WithTy[pIdx];
+        fIdx := FindRecordField(t, Exprs[eId].CanonOff);
+        if fIdx >= 0 then Exit(ResolveType(Fields[fIdx].TyId));
+        prIdx := FindClassProp(t, Exprs[eId].CanonOff);
+        if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
+        gIdx := FindClassStaticVar(t, Exprs[eId].CanonOff);
+        if gIdx >= 0 then Exit(ResolveType(Globals[gIdx].TyId));
+        fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, 0);
+        if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+        if (Types[t].Kind = TY_CLASS) and (FindVirtualSlot(t, Exprs[eId].CanonOff, vmOut) >= 0) then
+          Exit(ResolveType(VMethods[vmOut].RetTy));
+        pIdx := pIdx - 1;
+      end;
       sIdx := LookupLocalSym(Exprs[eId].CanonOff);
       if sIdx >= 0 then Exit(ResolveType(Syms[sIdx].TyId));
       if CurEnvReg >= 0 then
@@ -6277,10 +8656,12 @@ begin
         if fIdx >= 0 then Exit(ResolveType(Fields[fIdx].TyId));
         prIdx := FindClassProp(CurOwnerTy, Exprs[eId].CanonOff);
         if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
-        gIdx := LookupGlobal(PoolJoin2(Types[CurOwnerTy].NameOff, PChar('__'), Exprs[eId].CanonOff));
+        gIdx := FindClassStaticVar(CurOwnerTy, Exprs[eId].CanonOff);
         if gIdx >= 0 then Exit(ResolveType(Globals[gIdx].TyId));
         fnIdx := FindClassMethodInChain(CurOwnerTy, Exprs[eId].CanonOff, 0);
         if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+        if (Types[CurOwnerTy].Kind = TY_CLASS) and (FindVirtualSlot(CurOwnerTy, Exprs[eId].CanonOff, vmOut) >= 0) then
+          Exit(ResolveType(VMethods[vmOut].RetTy));
       end;
       cId := LookupConst(Exprs[eId].CanonOff);
       if cId >= 0 then Exit(ResolveType(Consts[cId].TyId));
@@ -6301,16 +8682,34 @@ begin
     end;
     EK_ADDROF:
     begin
+      a := Exprs[eId].A;
+      if (a >= 0) and (Exprs[a].Kind = EK_IDENT) and (not IsValueIdent(Exprs[a].CanonOff)) then
+      begin
+        if (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) and
+           (FindClassMethodInChain(CurOwnerTy, Exprs[a].CanonOff, -1) >= 0) then
+          Exit(TID_METHPTR);
+        if LookupFunc(Exprs[a].CanonOff) >= 0 then
+          Exit(TID_FUNCPTR);
+      end;
+      if (a >= 0) and (Exprs[a].Kind = EK_FIELD) then
+      begin
+        if (Exprs[Exprs[a].A].Kind = EK_IDENT) and (not IsValueIdent(Exprs[Exprs[a].A].CanonOff)) and
+           (FindUnitIndex(Exprs[Exprs[a].A].CanonOff) >= 0) then
+          Exit(TID_FUNCPTR);
+        bt := InferExprType(Exprs[a].A);
+        if (Types[bt].Kind = TY_CLASS) and (FindClassMethodInChain(bt, Exprs[a].CanonOff, -1) >= 0) then
+          Exit(TID_METHPTR);
+      end;
       Exit(MakePtrType(InferExprType(Exprs[eId].A)));
     end;
     EK_FIELD:
     begin
-      if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+      if (Exprs[Exprs[eId].A].Kind = EK_IDENT) and (not IsValueIdent(Exprs[Exprs[eId].A].CanonOff)) then
       begin
         t := LookupTypeByName(Exprs[Exprs[eId].A].CanonOff);
         if (t >= 0) and (Types[t].Kind = TY_CLASS) then
         begin
-          gIdx := LookupGlobal(PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[eId].CanonOff));
+          gIdx := FindClassStaticVar(t, Exprs[eId].CanonOff);
           if gIdx >= 0 then Exit(ResolveType(Globals[gIdx].TyId));
           if OffEqStr(Exprs[eId].CanonOff, PChar('create')) then Exit(t);
           fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, -1);
@@ -6352,6 +8751,22 @@ begin
           if Funcs[fnIdx].IsCtor = 1 then Exit(bt);
           Exit(ResolveType(Funcs[fnIdx].RetTy));
         end;
+        if FindVirtualSlot(bt, Exprs[eId].CanonOff, vmOut) >= 0 then
+          Exit(ResolveType(VMethods[vmOut].RetTy));
+      end;
+      if Types[bt].Kind = TY_CLASSREF then
+      begin
+        t := ResolveType(Types[bt].ElemTy);
+        if t < 0 then t := TID_TOBJECT;
+        if OffEqStr(Exprs[eId].CanonOff, PChar('create')) then Exit(t);
+        if FindVirtualSlot(t, Exprs[eId].CanonOff, vmOut) >= 0 then
+          Exit(ResolveType(VMethods[vmOut].RetTy));
+        fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, -1);
+        if fnIdx >= 0 then
+        begin
+          if Funcs[fnIdx].IsCtor = 1 then Exit(t);
+          Exit(ResolveType(Funcs[fnIdx].RetTy));
+        end;
       end;
       if Types[bt].Kind = TY_INTF then
       begin
@@ -6360,20 +8775,81 @@ begin
         prIdx := FindClassProp(bt, Exprs[eId].CanonOff);
         if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
       end;
-      if Types[bt].Kind = TY_RECORD then
+      if (Types[bt].Kind = TY_RECORD) or (Types[bt].Kind = TY_OBJECT) then
       begin
         fIdx := FindRecordField(bt, Exprs[eId].CanonOff);
         if fIdx >= 0 then Exit(ResolveType(Fields[fIdx].TyId));
-        fnIdx := LookupFunc(PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[eId].CanonOff));
-        if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+        prIdx := FindClassProp(bt, Exprs[eId].CanonOff);
+        if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
+        t := bt;
+        while t >= 0 do
+        begin
+          fnIdx := LookupFunc(PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[eId].CanonOff));
+          if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+          if (Types[t].Kind <> TY_OBJECT) or (Types[t].ParentTy = t) then Break;
+          t := Types[t].ParentTy;
+        end;
       end;
       Exit(TID_I32);
     end;
     EK_INDEX:
     begin
+      { 2-index default indexed property: obj[i, j] }
+      if Exprs[Exprs[eId].A].Kind = EK_INDEX then
+      begin
+        t := InferExprType(Exprs[Exprs[eId].A].A);
+        if (Types[t].Kind = TY_CLASS) or (Types[t].Kind = TY_INTF) then
+        begin
+          prIdx := FindClassDefaultProp(t);
+          if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
+        end;
+      end;
+      { Active `with` indexed property: Items[I] }
+      if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+      begin
+        pIdx := WithCount - 1;
+        while pIdx >= 0 do
+        begin
+          t := WithTy[pIdx];
+          if Types[t].Kind = TY_CLASS then
+          begin
+            if FindRecordField(t, Exprs[Exprs[eId].A].CanonOff) < 0 then
+            begin
+              prIdx := FindClassProp(t, Exprs[Exprs[eId].A].CanonOff);
+              if (prIdx >= 0) and (Props[prIdx].IdxTyId >= 0) then Exit(ResolveType(Props[prIdx].TyId));
+            end;
+          end;
+          pIdx := pIdx - 1;
+        end;
+      end;
+      { Implicit Self indexed property: Items[I] }
+      if (Exprs[Exprs[eId].A].Kind = EK_IDENT) and (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) then
+      begin
+        if (LookupLocalSym(Exprs[Exprs[eId].A].CanonOff) < 0) and
+           (FindRecordField(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff) < 0) then
+        begin
+          prIdx := FindClassProp(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff);
+          if (prIdx >= 0) and (Props[prIdx].IdxTyId >= 0) then Exit(ResolveType(Props[prIdx].TyId));
+        end;
+      end;
+      { Indexed property access like Lines.Strings[I] }
+      if Exprs[Exprs[eId].A].Kind = EK_FIELD then
+      begin
+        t := InferExprType(Exprs[Exprs[eId].A].A);
+        if (Types[t].Kind = TY_CLASS) or (Types[t].Kind = TY_INTF) then
+        begin
+          prIdx := FindClassProp(t, Exprs[Exprs[eId].A].CanonOff);
+          if (prIdx >= 0) and (Props[prIdx].IdxTyId >= 0) then Exit(ResolveType(Props[prIdx].TyId));
+        end;
+      end;
       bt := InferExprType(Exprs[eId].A);
       if (Types[bt].Kind = TY_ARRAY) or (Types[bt].Kind = TY_SLICE) or (Types[bt].Kind = TY_DYNARR) then
         Exit(ResolveType(Types[bt].ElemTy));
+      if (Types[bt].Kind = TY_SHORTSTR) or (Types[bt].Kind = TY_STR) then
+      begin
+        if UseFpcRt = 1 then Exit(TID_CHAR) else Exit(TID_U8);
+      end;
+      if Types[bt].Kind = TY_USTR then Exit(TID_U16);
       if Types[bt].Kind = TY_PTR then
       begin
         t := ResolveType(Types[bt].ElemTy);
@@ -6384,16 +8860,6 @@ begin
       begin
         prIdx := FindClassDefaultProp(bt);
         if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
-      end;
-      { Indexed property access like Lines.Strings[I] }
-      if Exprs[Exprs[eId].A].Kind = EK_FIELD then
-      begin
-        t := InferExprType(Exprs[Exprs[eId].A].A);
-        if (Types[t].Kind = TY_CLASS) or (Types[t].Kind = TY_INTF) then
-        begin
-          prIdx := FindClassProp(t, Exprs[Exprs[eId].A].CanonOff);
-          if prIdx >= 0 then Exit(ResolveType(Props[prIdx].TyId));
-        end;
       end;
       Exit(TID_U8);
     end;
@@ -6420,9 +8886,12 @@ begin
           if Types[a].Kind = TY_SET then Exit(a);
           if Types[a].Kind = TY_DYNARR then Exit(a);
           if (Types[a].Kind = TY_STR) and (Exprs[eId].Op = BOP_ADD) then Exit(TID_STR);
+          if (UseFpcRt = 1) and (Exprs[eId].Op = BOP_ADD) and
+             ((a = TID_CHAR) or (b = TID_CHAR) or (Types[a].Kind = TY_SHORTSTR) or (Types[b].Kind = TY_SHORTSTR) or (Types[b].Kind = TY_STR)) then
+            Exit(TID_STR);
           if (Types[a].Kind = TY_PTR) and ((Exprs[eId].Op = BOP_ADD) or (Exprs[eId].Op = BOP_SUB)) then Exit(a);
           if ((Exprs[eId].Op = BOP_AND) or (Exprs[eId].Op = BOP_OR)) and
-             (Types[a].Kind = TY_BOOL) and (Types[b].Kind = TY_BOOL) then Exit(TID_BOOL);
+             ((Types[a].Kind = TY_BOOL) or (Types[b].Kind = TY_BOOL)) then Exit(TID_BOOL);
           Exit(CommonArithType(a, b));
         end;
       end;
@@ -6490,7 +8959,9 @@ begin
            OffEqStr(Exprs[a].CanonOff, PChar('strtodouble')) then Exit(TID_F64);
         if OffEqStr(Exprs[a].CanonOff, PChar('chr')) then
         begin
-          if UseBlaiseRt = 1 then Exit(TID_STR) else Exit(TID_U8);
+          if UseBlaiseRt = 1 then Exit(TID_STR)
+          else if UseFpcRt = 1 then Exit(TID_CHAR)
+          else Exit(TID_U8);
         end;
         if OffEqStr(Exprs[a].CanonOff, PChar('getmem')) or
            OffEqStr(Exprs[a].CanonOff, PChar('reallocmem')) or
@@ -6537,12 +9008,24 @@ begin
            OffEqStr(Exprs[a].CanonOff, PChar('expandfilename')) then Exit(TID_STR);
         if OffEqStr(Exprs[a].CanonOff, PChar('abs')) and (Exprs[eId].B >= 0) then
           Exit(InferExprType(Exprs[eId].B));
+        pIdx := WithCount - 1;
+        while pIdx >= 0 do
+        begin
+          t := WithTy[pIdx];
+          fnIdx := FindClassMethodInChain(t, Exprs[a].CanonOff, -1);
+          if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+          if (Types[t].Kind = TY_CLASS) and (FindVirtualSlot(t, Exprs[a].CanonOff, vmOut) >= 0) then
+            Exit(ResolveType(VMethods[vmOut].RetTy));
+          pIdx := pIdx - 1;
+        end;
         fnIdx := LookupFunc(Exprs[a].CanonOff);
         if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
         if CurOwnerTy >= 0 then
         begin
           fnIdx := FindClassMethodInChain(CurOwnerTy, Exprs[a].CanonOff, -1);
           if fnIdx >= 0 then Exit(ResolveType(Funcs[fnIdx].RetTy));
+          if (Types[CurOwnerTy].Kind = TY_CLASS) and (FindVirtualSlot(CurOwnerTy, Exprs[a].CanonOff, vmOut) >= 0) then
+            Exit(ResolveType(VMethods[vmOut].RetTy));
         end;
       end
       else if (a >= 0) and (Exprs[a].Kind = EK_FIELD) then
@@ -6567,6 +9050,18 @@ function EmitStrConcat(a, b: TVal): TVal;
 var
   la, lb, sum, tot, buf, p2, p3, r: Int32;
 begin
+  if UseFpcRt = 1 then
+  begin
+    a := EmitCoerce(a, TID_STR);
+    b := EmitCoerce(b, TID_STR);
+    EnsureLibcExtern(PChar('fpc_pir_ansi_concat'), PChar('.proc extern @fpc_pir_ansi_concat (%a: ptr, %b: ptr) : ptr, cc "c"'));
+    r := FreshReg();
+    SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+    SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_concat(')); SbReg(CurBodyBuf, a.Reg);
+    SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, b.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
+    Exit;
+  end;
   if UseBlaiseRt = 1 then
   begin
     EnsureLibcExtern(PChar('_StringConcat'), PChar('.proc extern @_StringConcat (%a: ptr, %b: ptr) : ptr, cc "c"'));
@@ -6615,10 +9110,103 @@ end;
 
 function EmitWrite(firstArg: Int32; newline: Boolean): TVal;
 var
-  arg, fmtSym, fp, tp, fs, sel, ts, fsp, fd: Int32;
-  v, cv: TVal;
+  arg, fmtSym, fp, tp, fs, sel, ts, fsp, fd, bt: Int32;
+  v, cv, fv: TVal;
   tk: Int32;
+  hasFile: Boolean;
 begin
+  if UseFpcRt = 1 then
+  begin
+    hasFile := False;
+    arg := firstArg;
+    fv.Reg := 0;
+    if arg >= 0 then
+    begin
+      bt := InferExprType(arg);
+      if (Types[bt].Kind = TY_FILE) or
+         ((Types[bt].Kind = TY_RECORD) and (OffEqStr(Types[bt].NameOff, PChar('text')) or OffEqStr(Types[bt].NameOff, PChar('textfile')))) then
+      begin
+        fv := EmitLValue(arg);
+        hasFile := True;
+        arg := Exprs[arg].Next;
+      end;
+    end;
+    if not hasFile then
+    begin
+      fv.Reg := FreshReg();
+      SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, fv.Reg);
+      SbStr(CurBodyBuf, PChar(' = const.ptr null')); SbNl(CurBodyBuf);
+    end;
+    while arg >= 0 do
+    begin
+      v := EmitExpr(arg);
+      tk := Types[ResolveType(v.TyId)].Kind;
+      if tk = TY_BOOL then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_bool'), PChar('.proc extern @fpc_pir_write_bool (%f: ptr, %b: i32, %w: i32) : void, cc "c"'));
+        cv := EmitCoerce(v, TID_I32);
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_bool(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+      end
+      else if tk = TY_SHORTSTR then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_sstr'), PChar('.proc extern @fpc_pir_write_sstr (%f: ptr, %s: ptr, %w: i32) : void, cc "c"'));
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_sstr(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+      end
+      else if tk = TY_STR then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_ansi'), PChar('.proc extern @fpc_pir_write_ansi (%f: ptr, %s: ptr, %w: i32) : void, cc "c"'));
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_ansi(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+      end
+      else if (tk = TY_PTR) and (Types[ResolveType(v.TyId)].ElemTy = TID_U8) then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_cstr'), PChar('.proc extern @fpc_pir_write_cstr (%f: ptr, %s: ptr, %w: i32) : void, cc "c"'));
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_cstr(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+      end
+      else if IsFloatType(v.TyId) then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_float'), PChar('.proc extern @fpc_pir_write_float (%f: ptr, %v: f64, %w: i32, %p: i32) : void, cc "c"'));
+        cv := EmitCoerce(v, TID_F64);
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_float(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(', 0, -1)')); SbNl(CurBodyBuf);
+      end
+      else if (tk = TY_U8) and (OffEqStr(Types[ResolveType(v.TyId)].NameOff, PChar('char')) or OffEqStr(Types[ResolveType(v.TyId)].NameOff, PChar('ansichar'))) then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_write_char'), PChar('.proc extern @fpc_pir_write_char (%f: ptr, %c: i8, %w: i32) : void, cc "c"'));
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_char(')); SbReg(CurBodyBuf, fv.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+      end
+      else if IsIntLike(v.TyId) then
+      begin
+        if IsSignedType(v.TyId) then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_write_int'), PChar('.proc extern @fpc_pir_write_int (%f: ptr, %v: i64, %w: i32) : void, cc "c"'));
+          cv := EmitCoerce(v, TID_I64);
+          SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_int(')); SbReg(CurBodyBuf, fv.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+        end
+        else
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_write_uint'), PChar('.proc extern @fpc_pir_write_uint (%f: ptr, %v: i64, %w: i32) : void, cc "c"'));
+          cv := EmitCoerce(v, TID_U64);
+          SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_uint(')); SbReg(CurBodyBuf, fv.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, cv.Reg); SbStr(CurBodyBuf, PChar(', 0)')); SbNl(CurBodyBuf);
+        end;
+      end;
+      arg := Exprs[arg].Next;
+    end;
+    if newline then
+    begin
+      EnsureLibcExtern(PChar('fpc_pir_write_nl'), PChar('.proc extern @fpc_pir_write_nl (%f: ptr) : void, cc "c"'));
+      SbStr(CurBodyBuf, PChar('    call @fpc_pir_write_nl(')); SbReg(CurBodyBuf, fv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end;
+    Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+    Exit;
+  end;
+
   if UseBlaiseRt = 1 then
   begin
     fd := 1;
@@ -6788,10 +9376,49 @@ begin
   Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
 end;
 
+function EmitBracketLitAsJumboSet(eId, setTy: Int32): TVal;
+var
+  slot, it: Int32;
+  v, v2: TVal;
+  setBytes: Int64;
+begin
+  setTy := ResolveType(setTy);
+  setBytes := Int64(Types[setTy].SetBytes);
+  if setBytes < 8 then setBytes := 32;
+  EnsureLibcExtern(PChar('_SetInclude'), PChar('.proc extern @_SetInclude (%s: ptr, %o: i32, %n: i32) : void, cc "c"'));
+  slot := EmitAlloca(setBytes, 8);
+  SbStr(CurBodyBuf, PChar('    memset ')); SbReg(CurBodyBuf, slot);
+  SbStr(CurBodyBuf, PChar(', 0, ')); SbInt(CurBodyBuf, setBytes);
+  SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+  it := Exprs[eId].B;
+  while it >= 0 do
+  begin
+    if Exprs[it].Kind = EK_RANGE then
+    begin
+      EnsureLibcExtern(PChar('_SetIncludeRange'), PChar('.proc extern @_SetIncludeRange (%s: ptr, %lo: i32, %hi: i32, %n: i32) : void, cc "c"'));
+      v := EmitOrdinalExpr(Exprs[it].A, TID_I32);
+      v2 := EmitOrdinalExpr(Exprs[it].B, TID_I32);
+      SbStr(CurBodyBuf, PChar('    call @_SetIncludeRange(')); SbReg(CurBodyBuf, slot);
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg);
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, setBytes); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end
+    else
+    begin
+      v := EmitOrdinalExpr(it, TID_I32);
+      SbStr(CurBodyBuf, PChar('    call @_SetInclude(')); SbReg(CurBodyBuf, slot);
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg);
+      SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, setBytes); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+    end;
+    it := Exprs[it].Next;
+  end;
+  Result.Reg := slot; Result.TyId := setTy; Result.IsAddr := 1; Result.AlignOvr := 8;
+end;
+
 function EmitBracketLitAsDynArr(eId, elemTy: Int32): TVal;
 var
   it, cnt, daReg, elReg, idx: Int32;
-  elSz: Int64;
+  elSz, vHi: Int64;
   ev: TVal;
 begin
   EnsureLibcExtern(PChar('_DynArraySetLength'), PChar('.proc extern @_DynArraySetLength (%p: ptr, %n: i64, %sz: i32) : ptr, cc "c"'));
@@ -6851,11 +9478,12 @@ var
   i, p, minArgs, best, bestScore, score, arg, aTy, pTy, anc: Int32;
 begin
   best := -1;
-  bestScore := -1;
+  bestScore := -10000;
   for i := 0 to FuncCount - 1 do
   begin
     if OffEq(Funcs[i].NameOff, canonOff) and ((Funcs[i].IsForward = 0) or (Funcs[i].IsExtern = 1)) then
     begin
+      if (ForceUnitIdx >= 0) and (Funcs[i].UnitIdx <> ForceUnitIdx) then Continue;
       if argCnt < 0 then Exit(i);
       minArgs := 0;
       p := Funcs[i].FirstParam;
@@ -6868,11 +9496,23 @@ begin
       begin
         score := 10;
         if argCnt = Funcs[i].ParamCount then score := score + 5;
-        if Funcs[i].ParentFunc = CurFuncIdx then score := score + 20;
+        if Funcs[i].ParentFunc >= 0 then
+        begin
+          if i = CurFuncIdx then score := score + 60
+          else if Funcs[i].ParentFunc = CurFuncIdx then score := score + 55
+          else if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].ParentFunc >= 0) and
+                  (Funcs[i].ParentFunc = Funcs[CurFuncIdx].ParentFunc) then score := score + 50
+          else score := score - 100;
+        end;
+        if (ForceUnitIdx >= 0) and (Funcs[i].UnitIdx = ForceUnitIdx) then score := score + 100
+        else if (CurEmitUnitIdx >= 0) and (Funcs[i].UnitIdx = CurEmitUnitIdx) then score := score + 40
+        else if (CurEmitUnitIdx >= 0) and (Funcs[i].IsPrivate = 1) then score := score - 50
+        else if (CurEmitUnitIdx >= 0) and (Funcs[i].UnitIdx >= 0) and UnitUses(CurEmitUnitIdx, Funcs[i].UnitIdx) then score := score + 25
+        else if (CurEmitUnitIdx >= 0) and (Funcs[i].UnitIdx >= 0) then score := score - 35;
         if firstArg >= 0 then
         begin
           p := Funcs[i].FirstParam;
-          if (Funcs[i].OwnerOff >= 0) and (Funcs[i].IsStatic = 0) and (p >= 0) then
+          if (Funcs[i].OwnerOff >= 0) and ((Funcs[i].IsStatic = 0) or (UseFpcRt = 1)) and (p >= 0) then
             p := Params[p].Next;
           arg := firstArg;
           while (arg >= 0) and (p >= 0) do
@@ -6937,7 +9577,21 @@ begin
     if Funcs[fnIdx].ParentFunc = CurFuncIdx then
       argRegs[outCount] := CurEnvPtrReg
     else
-      argRegs[outCount] := CurEnvReg;
+    begin
+      { Walk static link chain from CurFuncIdx.ParentFunc to Funcs[fnIdx].ParentFunc }
+      i := 0;
+      p := -1;
+      if CurFuncIdx >= 0 then p := Funcs[CurFuncIdx].ParentFunc;
+      while (p >= 0) and (p <> Funcs[fnIdx].ParentFunc) and (i < 16) do
+      begin
+        p := Funcs[p].ParentFunc;
+        i := i + 1;
+      end;
+      if (p = Funcs[fnIdx].ParentFunc) and (CurEnvReg >= 0) then
+        argRegs[outCount] := EmitEnvAtDepth(i)
+      else
+        argRegs[outCount] := CurEnvReg;
+    end;
     outCount := outCount + 1;
   end;
 
@@ -6959,6 +9613,11 @@ begin
       begin
         lv := EmitLValue(arg);
         argRegs[outCount] := lv.Reg;
+      end
+      else if (Types[pty].Kind = TY_SET) and (Types[pty].SetBytes > 8) and (Exprs[arg].Kind = EK_BRACKET_LIT) then
+      begin
+        av := EmitBracketLitAsJumboSet(arg, pty);
+        argRegs[outCount] := av.Reg;
       end
       else if (Types[pty].Kind = TY_DYNARR) and (Exprs[arg].Kind = EK_BRACKET_LIT) then
       begin
@@ -7058,6 +9717,45 @@ begin
   begin
     Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
   end;
+end;
+
+function FindVirtualSlotArgs(clsTy, methOff, argCnt: Int32; var vmOut: Int32): Int32;
+var
+  t, vm, p, minArgs: Int32;
+begin
+  t := ResolveType(clsTy);
+  while t >= 0 do
+  begin
+    vm := Types[t].FirstVM;
+    while vm >= 0 do
+    begin
+      if (VMethods[vm].SlotIdx >= 0) and OffEq(VMethods[vm].NameOff, methOff) then
+      begin
+        if argCnt < 0 then
+        begin
+          vmOut := vm;
+          Exit(VMethods[vm].SlotIdx);
+        end;
+        minArgs := 0;
+        p := VMethods[vm].FirstParam;
+        while p >= 0 do
+        begin
+          if Params[p].DefExpr < 0 then minArgs := minArgs + 1;
+          p := Params[p].Next;
+        end;
+        if (argCnt >= minArgs) and (argCnt <= VMethods[vm].ParamCount) then
+        begin
+          vmOut := vm;
+          Exit(VMethods[vm].SlotIdx);
+        end;
+      end;
+      vm := VMethods[vm].Next;
+    end;
+    if Types[t].ParentTy = t then Break;
+    t := Types[t].ParentTy;
+  end;
+  vmOut := -1;
+  Result := -1;
 end;
 
 function FindVirtualSlot(clsTy, methOff: Int32; var vmOut: Int32): Int32;
@@ -7319,8 +10017,16 @@ var
   cnt, it, bufSlot, idx, t, r, r2: Int32;
   v, v2: TVal;
 begin
-  EnsureLibcExtern(PChar('_StringFormatN'), PChar('.proc extern @_StringFormatN (%f: ptr, %a: ptr, %n: i32) : ptr, cc "c"'));
-  v := EmitExpr(fmtExpr);
+  if UseFpcRt = 1 then
+  begin
+    EnsureLibcExtern(PChar('fpc_pir_format'), PChar('.proc extern @fpc_pir_format (%f: ptr, %a: ptr, %n: i32) : ptr, cc "c"'));
+    v := EmitCoerce(EmitExpr(fmtExpr), TID_STR);
+  end
+  else
+  begin
+    EnsureLibcExtern(PChar('_StringFormatN'), PChar('.proc extern @_StringFormatN (%f: ptr, %a: ptr, %n: i32) : ptr, cc "c"'));
+    v := EmitExpr(fmtExpr);
+  end;
   if (argsExpr >= 0) and (Exprs[argsExpr].Kind = EK_BRACKET_LIT) then
   begin
     cnt := 0;
@@ -7336,8 +10042,9 @@ begin
       t := ResolveType(v2.TyId);
       r := EmitPtrOffset(bufSlot, Int64(idx) * 16);
       r2 := EmitPtrOffset(bufSlot, Int64(idx) * 16 + 8);
-      if Types[t].Kind = TY_STR then
+      if (Types[t].Kind = TY_STR) or (Types[t].Kind = TY_SHORTSTR) then
       begin
+        v2 := EmitCoerce(v2, TID_STR);
         SbStr(CurBodyBuf, PChar('    store.i64 1, ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
         SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
       end
@@ -7358,7 +10065,11 @@ begin
     end;
     r := FreshReg();
     SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-    SbStr(CurBodyBuf, PChar(' = call @_StringFormatN(')); SbReg(CurBodyBuf, v.Reg);
+    if UseFpcRt = 1 then
+      SbStr(CurBodyBuf, PChar(' = call @fpc_pir_format('))
+    else
+      SbStr(CurBodyBuf, PChar(' = call @_StringFormatN('));
+    SbReg(CurBodyBuf, v.Reg);
     SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, bufSlot);
     SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(cnt)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
     Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -7369,9 +10080,9 @@ end;
 
 function EmitCall(eId: Int32): TVal;
 var
-  callee, firstArg, arg2, arg3, t, fnIdx, r, r2, r3, ap, ac, vp, av, ep, mName, bt, cnt, it, idx, bufSlot, elemTy, vSlot, vmOut, tiR, objR, vtR, fnPtrR, itabR, p8: Int32;
+  callee, firstArg, arg2, arg3, t, et, fnIdx, r, r2, r3, ap, ac, vp, av, ep, mName, bt, cnt, it, idx, bufSlot, elemTy, vSlot, vmOut, tiR, objR, vtR, fnPtrR, itabR, p8: Int32;
   nm: PChar;
-  v, v2, v3, lv, cur, step, base: TVal;
+  v, v2, v3, lv, lv2, cur, step, base: TVal;
   val64, elSz: Int64;
   isLo, isInc: Boolean;
 begin
@@ -7384,20 +10095,32 @@ begin
   while it >= 0 do begin cnt := cnt + 1; it := Exprs[it].Next; end;
 
   { Class constructor / static method / Unit-qualified call }
-  if (callee >= 0) and (Exprs[callee].Kind = EK_FIELD) and (Exprs[Exprs[callee].A].Kind = EK_IDENT) then
+  if (callee >= 0) and (Exprs[callee].Kind = EK_FIELD) and (Exprs[Exprs[callee].A].Kind = EK_IDENT) and
+     (not IsValueIdent(Exprs[Exprs[callee].A].CanonOff)) then
   begin
     t := LookupTypeByName(Exprs[Exprs[callee].A].CanonOff);
     if (t >= 0) and (Types[t].Kind = TY_CLASS) then
     begin
-      fnIdx := FindClassMethodInChain(t, Exprs[callee].CanonOff, cnt);
+      fnIdx := FindClassMethodInChainArgs(t, Exprs[callee].CanonOff, cnt, firstArg);
       if OffEqStr(Exprs[callee].CanonOff, PChar('create')) or ((fnIdx >= 0) and (Funcs[fnIdx].IsCtor = 1)) then
       begin
-        EnsureLibcExtern(PChar('_ClassCreate'), PChar('.proc extern @_ClassCreate (%ti: ptr) : ptr, cc "c"'));
         tiR := FreshReg(); objR := FreshReg();
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
-        SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, objR);
-        SbStr(CurBodyBuf, PChar(' = call @_ClassCreate(')); SbReg(CurBodyBuf, tiR); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        if UseFpcRt = 1 then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_obj_alloc'), PChar('.proc extern @fpc_pir_obj_alloc (%vmt: ptr) : ptr, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
+          SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, objR);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_obj_alloc(')); SbReg(CurBodyBuf, tiR); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        end
+        else
+        begin
+          EnsureLibcExtern(PChar('_ClassCreate'), PChar('.proc extern @_ClassCreate (%ti: ptr) : ptr, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, tiR);
+          SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, objR);
+          SbStr(CurBodyBuf, PChar(' = call @_ClassCreate(')); SbReg(CurBodyBuf, tiR); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        end;
         if fnIdx >= 0 then
           EmitDirectFuncCall(fnIdx, firstArg, True, objR);
         Result.Reg := objR; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
@@ -7423,13 +10146,35 @@ begin
         Exit;
       end;
       if fnIdx >= 0 then
+      begin
+        if (UseFpcRt = 1) and (Funcs[fnIdx].IsStatic = 1) then
+        begin
+          vtR := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, vtR);
+          SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+          Exit(EmitDirectFuncCall(fnIdx, firstArg, True, vtR));
+        end;
         Exit(EmitDirectFuncCall(fnIdx, firstArg, False, 0));
+      end;
     end;
-    if FindUnitIndex(Exprs[Exprs[callee].A].CanonOff) >= 0 then
+    t := FindUnitIndex(Exprs[Exprs[callee].A].CanonOff);
+    if t >= 0 then
     begin
+      ForceUnitIdx := t;
       fnIdx := LookupFuncOverload(Exprs[callee].CanonOff, cnt, firstArg);
+      ForceUnitIdx := -1;
       if fnIdx >= 0 then
         Exit(EmitDirectFuncCall(fnIdx, firstArg, False, 0));
+      { Unit-qualified intrinsic (e.g. System.Str, System.Inc, System.WriteLn) or typecast (System.LongInt(x)) }
+      ForceUnitIdx := t;
+      et := LookupGlobal(Exprs[callee].CanonOff);
+      ForceUnitIdx := -1;
+      if et < 0 then
+      begin
+        ap := NewExpr(EK_IDENT, Exprs[callee].Line);
+        Exprs[ap].CanonOff := Exprs[callee].CanonOff;
+        callee := ap;
+      end;
     end;
   end;
 
@@ -7440,20 +10185,20 @@ begin
     if Types[bt].Kind = TY_CLASS then
     begin
       base := EmitExpr(Exprs[callee].A);
-      if OffEqStr(Exprs[callee].CanonOff, PChar('free')) then
+      if (UseFpcRt = 0) and OffEqStr(Exprs[callee].CanonOff, PChar('free')) then
       begin
         EnsureLibcExtern(PChar('_ClassFree'), PChar('.proc extern @_ClassFree (%o: ptr) : void, cc "c"'));
         SbStr(CurBodyBuf, PChar('    call @_ClassFree(')); SbReg(CurBodyBuf, base.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
         Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
-      if OffEqStr(Exprs[callee].CanonOff, PChar('classname')) then
+      if (UseFpcRt = 0) and OffEqStr(Exprs[callee].CanonOff, PChar('classname')) then
       begin
         vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
         tiR := EmitLoad(vtR, TID_PTR_VOID, 8).Reg;
         Exit(EmitLoad(EmitPtrOffset(tiR, 16), TID_STR, 8));
       end;
-      if OffEqStr(Exprs[callee].CanonOff, PChar('tostring')) then
+      if (UseFpcRt = 0) and OffEqStr(Exprs[callee].CanonOff, PChar('tostring')) then
       begin
         vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
         fnPtrR := EmitLoad(EmitPtrOffset(vtR, 16), TID_PTR_VOID, 8).Reg;
@@ -7461,21 +10206,30 @@ begin
       end;
       { Check virtual dispatch first }
       vmOut := -1;
-      vSlot := FindVirtualSlot(bt, Exprs[callee].CanonOff, vmOut);
+      vSlot := FindVirtualSlotArgs(bt, Exprs[callee].CanonOff, cnt, vmOut);
       if vSlot >= 0 then
       begin
         vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
         fnPtrR := EmitLoad(EmitPtrOffset(vtR, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
         Exit(EmitIndirectCall(fnPtrR, base.Reg, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
       end;
-      fnIdx := FindClassMethodInChain(bt, Exprs[callee].CanonOff, cnt);
+      fnIdx := FindClassMethodInChainArgs(bt, Exprs[callee].CanonOff, cnt, firstArg);
       if fnIdx >= 0 then
       begin
         if Funcs[fnIdx].IsStatic = 1 then
+        begin
+          if UseFpcRt = 1 then
+          begin
+            vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+            Exit(EmitDirectFuncCall(fnIdx, firstArg, True, vtR));
+          end;
           Exit(EmitDirectFuncCall(fnIdx, firstArg, False, 0));
+        end;
         Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
       end;
-      FatalLineSym(Exprs[eId].Line, PChar('undefined class method'), PoolAt(Exprs[callee].CanonOff));
+      if (FindRecordField(bt, Exprs[callee].CanonOff) < 0) and
+         (FindClassProp(bt, Exprs[callee].CanonOff) < 0) then
+        FatalLineSym(Exprs[eId].Line, PChar('undefined class method'), PoolAt(Exprs[callee].CanonOff));
     end
     else if Types[bt].Kind = TY_INTF then
     begin
@@ -7491,10 +10245,52 @@ begin
       end;
       FatalLineSym(Exprs[eId].Line, PChar('undefined interface method'), PoolAt(Exprs[callee].CanonOff));
     end
-    else if Types[bt].Kind = TY_RECORD then
+    else if (Types[bt].Kind = TY_CLASSREF) then
     begin
-      mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[callee].CanonOff);
-      fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+      base := EmitExpr(Exprs[callee].A); { VMT pointer }
+      t := ResolveType(Types[bt].ElemTy);
+      if t < 0 then t := TID_TOBJECT;
+      fnIdx := FindClassMethodInChainArgs(t, Exprs[callee].CanonOff, cnt, firstArg);
+      if OffEqStr(Exprs[callee].CanonOff, PChar('create')) or ((fnIdx >= 0) and (Funcs[fnIdx].IsCtor = 1)) then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_obj_alloc'), PChar('.proc extern @fpc_pir_obj_alloc (%vmt: ptr) : ptr, cc "c"'));
+        objR := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, objR);
+        SbStr(CurBodyBuf, PChar(' = call @fpc_pir_obj_alloc(')); SbReg(CurBodyBuf, base.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        vmOut := -1;
+        vSlot := FindVirtualSlotArgs(t, Exprs[callee].CanonOff, cnt, vmOut);
+        if vSlot >= 0 then
+        begin
+          fnPtrR := EmitLoad(EmitPtrOffset(base.Reg, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
+          EmitIndirectCall(fnPtrR, objR, True, TID_VOID, VMethods[vmOut].FirstParam, firstArg);
+        end
+        else if fnIdx >= 0 then
+          EmitDirectFuncCall(fnIdx, firstArg, True, objR);
+        Result.Reg := objR; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
+        Exit;
+      end;
+      vmOut := -1;
+      vSlot := FindVirtualSlot(t, Exprs[callee].CanonOff, vmOut);
+      if vSlot >= 0 then
+      begin
+        fnPtrR := EmitLoad(EmitPtrOffset(base.Reg, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
+        Exit(EmitIndirectCall(fnPtrR, base.Reg, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
+      end;
+      if fnIdx >= 0 then
+        Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
+    end
+    else if (Types[bt].Kind = TY_RECORD) or (Types[bt].Kind = TY_OBJECT) then
+    begin
+      t := bt;
+      fnIdx := -1;
+      while t >= 0 do
+      begin
+        mName := PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[callee].CanonOff);
+        fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+        if fnIdx >= 0 then Break;
+        if (Types[t].Kind <> TY_OBJECT) or (Types[t].ParentTy = t) then Break;
+        t := Types[t].ParentTy;
+      end;
       if fnIdx >= 0 then
       begin
         lv := EmitLValue(Exprs[callee].A);
@@ -7502,11 +10298,19 @@ begin
       end;
     end
     else if (Types[bt].Kind = TY_PTR) and (Types[bt].ElemTy >= 0) and
-            (Types[ResolveType(Types[bt].ElemTy)].Kind = TY_RECORD) then
+            ((Types[ResolveType(Types[bt].ElemTy)].Kind = TY_RECORD) or
+             (Types[ResolveType(Types[bt].ElemTy)].Kind = TY_OBJECT)) then
     begin
       t := ResolveType(Types[bt].ElemTy);
-      mName := PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[callee].CanonOff);
-      fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+      fnIdx := -1;
+      while t >= 0 do
+      begin
+        mName := PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[callee].CanonOff);
+        fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+        if fnIdx >= 0 then Break;
+        if (Types[t].Kind <> TY_OBJECT) or (Types[t].ParentTy = t) then Break;
+        t := Types[t].ParentTy;
+      end;
       if fnIdx >= 0 then
       begin
         base := EmitExpr(Exprs[callee].A);
@@ -7524,9 +10328,7 @@ begin
   begin
     if Exprs[callee].Kind <> EK_IDENT then
       isLo := True
-    else if (LookupLocalSym(Exprs[callee].CanonOff) >= 0) or (LookupGlobal(Exprs[callee].CanonOff) >= 0) then
-      isLo := True
-    else if (CurOwnerTy >= 0) and (FindRecordField(CurOwnerTy, Exprs[callee].CanonOff) >= 0) then
+    else if IsValueIdent(Exprs[callee].CanonOff) then
       isLo := True;
   end;
   if isLo then
@@ -7595,6 +10397,8 @@ begin
     t := LookupTypeByName(Exprs[callee].CanonOff);
     if (t >= 0) and (firstArg >= 0) and (Exprs[firstArg].Next < 0) then
     begin
+      if IsIntLike(t) and (Exprs[firstArg].Kind = EK_STR) and (Exprs[firstArg].IVal = 1) then
+        Exit(EmitOrdinalExpr(firstArg, t));
       v := EmitExpr(firstArg);
       Exit(EmitCoerce(v, t));
     end;
@@ -7609,12 +10413,510 @@ begin
       Result.Reg := r; Result.TyId := TID_I32; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
     end;
 
+    { Active `with` scope method call (innermost first) }
+    idx := WithCount - 1;
+    while idx >= 0 do
+    begin
+      bt := WithTy[idx];
+      if Types[bt].Kind = TY_CLASS then
+      begin
+        vmOut := -1;
+        vSlot := FindVirtualSlotArgs(bt, Exprs[callee].CanonOff, cnt, vmOut);
+        if vSlot >= 0 then
+        begin
+          base := EmitLoad(WithSlot[idx], TID_PTR_VOID, 8);
+          vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+          fnPtrR := EmitLoad(EmitPtrOffset(vtR, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
+          Exit(EmitIndirectCall(fnPtrR, base.Reg, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
+        end;
+        fnIdx := FindClassMethodInChainArgs(bt, Exprs[callee].CanonOff, cnt, firstArg);
+        if fnIdx >= 0 then
+        begin
+          base := EmitLoad(WithSlot[idx], TID_PTR_VOID, 8);
+          if Funcs[fnIdx].IsStatic = 1 then
+          begin
+            if UseFpcRt = 1 then
+            begin
+              vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+              Exit(EmitDirectFuncCall(fnIdx, firstArg, True, vtR));
+            end;
+            Exit(EmitDirectFuncCall(fnIdx, firstArg, False, 0));
+          end;
+          Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
+        end;
+      end
+      else if (Types[bt].Kind = TY_RECORD) or (Types[bt].Kind = TY_OBJECT) then
+      begin
+        t := bt;
+        fnIdx := -1;
+        while t >= 0 do
+        begin
+          mName := PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[callee].CanonOff);
+          fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+          if fnIdx >= 0 then Break;
+          if (Types[t].Kind <> TY_OBJECT) or (Types[t].ParentTy = t) then Break;
+          t := Types[t].ParentTy;
+        end;
+        if fnIdx >= 0 then
+        begin
+          base := EmitLoad(WithSlot[idx], TID_PTR_VOID, 8);
+          Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
+        end;
+      end;
+      idx := idx - 1;
+    end;
+
+    { Implicit Self.Meth(...) inside class/record/object method (including virtual & abstract!) }
+    if (CurOwnerTy >= 0) and (CurSelfReg >= 0) then
+    begin
+      if Types[CurOwnerTy].Kind = TY_CLASS then
+      begin
+        vmOut := -1;
+        vSlot := FindVirtualSlotArgs(CurOwnerTy, Exprs[callee].CanonOff, cnt, vmOut);
+        if vSlot >= 0 then
+        begin
+          base := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+          if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 1) then
+            vtR := base.Reg
+          else
+            vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+          fnPtrR := EmitLoad(EmitPtrOffset(vtR, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
+          if VMethods[vmOut].IsStatic = 1 then
+            Exit(EmitIndirectCall(fnPtrR, vtR, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
+          Exit(EmitIndirectCall(fnPtrR, base.Reg, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
+        end;
+        fnIdx := FindClassMethodInChainArgs(CurOwnerTy, Exprs[callee].CanonOff, cnt, firstArg);
+        if fnIdx >= 0 then
+        begin
+          base := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+          if Funcs[fnIdx].IsStatic = 1 then
+          begin
+            if UseFpcRt = 1 then
+            begin
+              if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 1) then
+                vtR := base.Reg
+              else
+                vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+              Exit(EmitDirectFuncCall(fnIdx, firstArg, True, vtR));
+            end;
+            Exit(EmitDirectFuncCall(fnIdx, firstArg, False, 0));
+          end;
+          Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
+        end;
+      end
+      else if (Types[CurOwnerTy].Kind = TY_RECORD) or (Types[CurOwnerTy].Kind = TY_OBJECT) then
+      begin
+        t := CurOwnerTy;
+        fnIdx := -1;
+        while t >= 0 do
+        begin
+          mName := PoolJoin2(Types[t].NameOff, PChar('__'), Exprs[callee].CanonOff);
+          fnIdx := LookupFuncOverload(mName, cnt + 1, firstArg);
+          if fnIdx >= 0 then Break;
+          if (Types[t].Kind <> TY_OBJECT) or (Types[t].ParentTy = t) then Break;
+          t := Types[t].ParentTy;
+        end;
+        if fnIdx >= 0 then
+        begin
+          base := EmitLoad(CurSelfReg, MakePtrType(CurOwnerTy), 8);
+          Exit(EmitDirectFuncCall(fnIdx, firstArg, True, base.Reg));
+        end;
+      end;
+    end;
+
+    { FPC Format(fmt, [...]) intrinsic: handles open array of const }
+    if (UseFpcRt = 1) and StrEq(nm, PChar('format')) and (firstArg >= 0) and
+       (Exprs[firstArg].Next >= 0) and (Exprs[Exprs[firstArg].Next].Kind = EK_BRACKET_LIT) then
+      Exit(EmitFormatCall(firstArg, Exprs[firstArg].Next));
+
     { Builtins (checked if no user function with same name) }
     fnIdx := LookupFuncOverload(Exprs[callee].CanonOff, cnt, firstArg);
     if fnIdx < 0 then
     begin
+      if StrEq(nm, PChar('str')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
+      begin
+        v := EmitExpr(firstArg);
+        arg2 := Exprs[firstArg].Next;
+        lv := EmitLValue(arg2);
+        if Types[ResolveType(lv.TyId)].Kind = TY_SHORTSTR then
+        begin
+          if IsFloatType(v.TyId) then
+          begin
+            v2 := EmitCoerce(v, TID_F64);
+            EnsureLibcExtern(PChar('fpc_pir_str_float_sstr'), PChar('.proc extern @fpc_pir_str_float_sstr (%v: f64, %w: i32, %p: i32, %d: ptr, %m: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_str_float_sstr(')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', 0, -1, ')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[ResolveType(lv.TyId)].ElemTy));
+            SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else if IsSignedType(v.TyId) then
+          begin
+            v2 := EmitCoerce(v, TID_I64);
+            EnsureLibcExtern(PChar('fpc_pir_str_int_sstr'), PChar('.proc extern @fpc_pir_str_int_sstr (%v: i64, %w: i32, %d: ptr, %m: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_str_int_sstr(')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', 0, ')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[ResolveType(lv.TyId)].ElemTy));
+            SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            v2 := EmitCoerce(v, TID_U64);
+            EnsureLibcExtern(PChar('fpc_pir_str_uint_sstr'), PChar('.proc extern @fpc_pir_str_uint_sstr (%v: i64, %w: i32, %d: ptr, %m: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_str_uint_sstr(')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', 0, ')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[ResolveType(lv.TyId)].ElemTy));
+            SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
+        end
+        else
+        begin
+          if IsFloatType(v.TyId) then
+          begin
+            v2 := EmitCoerce(v, TID_F64);
+            EnsureLibcExtern(PChar('fpc_pir_float_to_str'), PChar('.proc extern @fpc_pir_float_to_str (%v: f64) : ptr, cc "c"'));
+            r := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_float_to_str(')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else if IsSignedType(v.TyId) then
+          begin
+            v2 := EmitCoerce(v, TID_I64);
+            EnsureLibcExtern(PChar('fpc_pir_int_to_str'), PChar('.proc extern @fpc_pir_int_to_str (%v: i64) : ptr, cc "c"'));
+            r := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_int_to_str(')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            v2 := EmitCoerce(v, TID_U64);
+            EnsureLibcExtern(PChar('fpc_pir_uint_to_str'), PChar('.proc extern @fpc_pir_uint_to_str (%v: i64) : ptr, cc "c"'));
+            r := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_uint_to_str(')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
+          v3.Reg := r; v3.TyId := TID_STR; v3.IsAddr := 0; v3.AlignOvr := 0;
+          EmitStore(lv.Reg, lv.TyId, v3, lv.AlignOvr);
+        end;
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('val')) and (firstArg >= 0) and (Exprs[firstArg].Next >= 0) then
+      begin
+        v := EmitCoerce(EmitExpr(firstArg), TID_PCHAR);
+        arg2 := Exprs[firstArg].Next;
+        lv := EmitLValue(arg2);
+        arg3 := Exprs[arg2].Next;
+        if arg3 >= 0 then lv2 := EmitLValue(arg3)
+        else begin lv2.Reg := EmitAlloca(4, 4); lv2.TyId := TID_I32; lv2.IsAddr := 1; lv2.AlignOvr := 4; end;
+        if IsFloatType(lv.TyId) then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_val_float'), PChar('.proc extern @fpc_pir_val_float (%s: ptr, %c: ptr) : f64, cc "c"'));
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_val_float(')); SbReg(CurBodyBuf, v.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          v2.Reg := r; v2.TyId := TID_F64; v2.IsAddr := 0; v2.AlignOvr := 0;
+        end
+        else
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_val_int'), PChar('.proc extern @fpc_pir_val_int (%s: ptr, %c: ptr) : i64, cc "c"'));
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_val_int(')); SbReg(CurBodyBuf, v.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          v2.Reg := r; v2.TyId := TID_I64; v2.IsAddr := 0; v2.AlignOvr := 0;
+        end;
+        EmitStore(lv.Reg, lv.TyId, v2, lv.AlignOvr);
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('unaligned')) and (firstArg >= 0) then
+        Exit(EmitExpr(firstArg));
+
+      if StrEq(nm, PChar('format')) and (firstArg >= 0) then
+        Exit(EmitFormatCall(firstArg, Exprs[firstArg].Next));
+
+      if StrEq(nm, PChar('initialize')) or StrEq(nm, PChar('finalize')) then
+      begin
+        if StrEq(nm, PChar('initialize')) and (firstArg >= 0) then
+        begin
+          lv := EmitLValue(firstArg);
+          ZeroInitSlot(lv.Reg, lv.TyId);
+        end;
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('get_frame')) or StrEq(nm, PChar('get_caller_addr')) or StrEq(nm, PChar('get_caller_frame')) then
+      begin
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = const.ptr null')); SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := TID_PTR_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('concat')) and (firstArg >= 0) then
+      begin
+        v := EmitCoerce(EmitExpr(firstArg), TID_STR);
+        arg2 := Exprs[firstArg].Next;
+        while arg2 >= 0 do
+        begin
+          v2 := EmitCoerce(EmitExpr(arg2), TID_STR);
+          v := EmitStrConcat(v, v2);
+          arg2 := Exprs[arg2].Next;
+        end;
+        Exit(v);
+      end;
+
+      if StrEq(nm, PChar('new')) and (firstArg >= 0) then
+      begin
+        arg2 := Exprs[firstArg].Next;
+        { Turbo Pascal function form: p := New(PType, Ctor(args)) or New(PType) }
+        if (Exprs[firstArg].Kind = EK_IDENT) and (LookupLocalSym(Exprs[firstArg].CanonOff) < 0) and
+           (LookupGlobal(Exprs[firstArg].CanonOff) < 0) and (LookupTypeByName(Exprs[firstArg].CanonOff) >= 0) then
+        begin
+          t := LookupTypeByName(Exprs[firstArg].CanonOff);
+          if (Types[t].Kind = TY_PTR) and (Types[t].ElemTy >= 0) then
+          begin
+            et := ResolveType(Types[t].ElemTy);
+            ComputeLayout(et);
+            elSz := Types[et].Size;
+            if elSz < 8 then elSz := 8;
+          end
+          else begin et := t; elSz := 8; end;
+          EnsureLibcExtern(PChar('fpc_pir_allocmem'), PChar('.proc extern @fpc_pir_allocmem (%sz: i64) : ptr, cc "c"'));
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_allocmem(')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          if arg2 >= 0 then
+          begin
+            if Exprs[arg2].Kind = EK_CALL then
+            begin
+              ac := 0; it := Exprs[arg2].B;
+              while it >= 0 do begin ac := ac + 1; it := Exprs[it].Next; end;
+              fnIdx := -1; bt := et;
+              while bt >= 0 do
+              begin
+                mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[Exprs[arg2].A].CanonOff);
+                fnIdx := LookupFuncOverload(mName, ac + 1, Exprs[arg2].B);
+                if fnIdx >= 0 then Break;
+                if (Types[bt].Kind <> TY_OBJECT) or (Types[bt].ParentTy = bt) then Break;
+                bt := Types[bt].ParentTy;
+              end;
+              if fnIdx >= 0 then EmitDirectFuncCall(fnIdx, Exprs[arg2].B, True, r);
+            end
+            else if Exprs[arg2].Kind = EK_IDENT then
+            begin
+              fnIdx := -1; bt := et;
+              while bt >= 0 do
+              begin
+                mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[arg2].CanonOff);
+                fnIdx := LookupFuncOverload(mName, 1, -1);
+                if fnIdx >= 0 then Break;
+                if (Types[bt].Kind <> TY_OBJECT) or (Types[bt].ParentTy = bt) then Break;
+                bt := Types[bt].ParentTy;
+              end;
+              if fnIdx >= 0 then EmitDirectFuncCall(fnIdx, -1, True, r);
+            end;
+          end;
+          Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+        end;
+        { Procedure form: New(p) or New(p, Init(...)) }
+        lv := EmitLValue(firstArg);
+        t := ResolveType(lv.TyId);
+        if (Types[t].Kind = TY_PTR) and (Types[t].ElemTy >= 0) then
+        begin
+          et := ResolveType(Types[t].ElemTy);
+          ComputeLayout(et);
+          elSz := Types[et].Size;
+          if elSz < 8 then elSz := 8;
+        end
+        else begin et := TID_I32; elSz := 8; end;
+        EnsureLibcExtern(PChar('fpc_pir_allocmem'), PChar('.proc extern @fpc_pir_allocmem (%sz: i64) : ptr, cc "c"'));
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = call @fpc_pir_allocmem(')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        v.Reg := r; v.TyId := lv.TyId; v.IsAddr := 0; v.AlignOvr := 0;
+        EmitStore(lv.Reg, lv.TyId, v, lv.AlignOvr);
+        if arg2 >= 0 then
+        begin
+          if Exprs[arg2].Kind = EK_CALL then
+          begin
+            ac := 0; it := Exprs[arg2].B;
+            while it >= 0 do begin ac := ac + 1; it := Exprs[it].Next; end;
+            fnIdx := -1; bt := et;
+            while bt >= 0 do
+            begin
+              mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[Exprs[arg2].A].CanonOff);
+              fnIdx := LookupFuncOverload(mName, ac + 1, Exprs[arg2].B);
+              if fnIdx >= 0 then Break;
+              if (Types[bt].Kind <> TY_OBJECT) or (Types[bt].ParentTy = bt) then Break;
+              bt := Types[bt].ParentTy;
+            end;
+            if fnIdx >= 0 then EmitDirectFuncCall(fnIdx, Exprs[arg2].B, True, r);
+          end
+          else if Exprs[arg2].Kind = EK_IDENT then
+          begin
+            fnIdx := -1; bt := et;
+            while bt >= 0 do
+            begin
+              mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[arg2].CanonOff);
+              fnIdx := LookupFuncOverload(mName, 1, -1);
+              if fnIdx >= 0 then Break;
+              if (Types[bt].Kind <> TY_OBJECT) or (Types[bt].ParentTy = bt) then Break;
+              bt := Types[bt].ParentTy;
+            end;
+            if fnIdx >= 0 then EmitDirectFuncCall(fnIdx, -1, True, r);
+          end;
+        end;
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('dispose')) and (firstArg >= 0) then
+      begin
+        v := EmitExpr(firstArg);
+        arg2 := Exprs[firstArg].Next;
+        if (arg2 >= 0) and (Types[ResolveType(v.TyId)].Kind = TY_PTR) and (Types[ResolveType(v.TyId)].ElemTy >= 0) then
+        begin
+          et := ResolveType(Types[ResolveType(v.TyId)].ElemTy);
+          if Exprs[arg2].Kind = EK_IDENT then
+          begin
+            fnIdx := -1; bt := et;
+            while bt >= 0 do
+            begin
+              mName := PoolJoin2(Types[bt].NameOff, PChar('__'), Exprs[arg2].CanonOff);
+              fnIdx := LookupFuncOverload(mName, 1, -1);
+              if fnIdx >= 0 then Break;
+              if (Types[bt].Kind <> TY_OBJECT) or (Types[bt].ParentTy = bt) then Break;
+              bt := Types[bt].ParentTy;
+            end;
+            if fnIdx >= 0 then EmitDirectFuncCall(fnIdx, -1, True, v.Reg);
+          end;
+        end;
+        EnsureLibcExtern(PChar('fpc_pir_freemem'), PChar('.proc extern @fpc_pir_freemem (%p: ptr) : void, cc "c"'));
+        SbStr(CurBodyBuf, PChar('    call @fpc_pir_freemem(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('assert')) or StrEq(nm, PChar('prefetch')) then
+      begin
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('bitsizeof')) and (firstArg >= 0) then
+      begin
+        if Exprs[firstArg].Kind = EK_IDENT then
+        begin
+          t := LookupTypeByName(Exprs[firstArg].CanonOff);
+          if t < 0 then t := InferExprType(firstArg);
+        end
+        else t := InferExprType(firstArg);
+        ComputeLayout(t);
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = const.i64 ')); SbInt(CurBodyBuf, Types[t].Size * 8); SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('addr')) and (firstArg >= 0) then
+      begin
+        lv := EmitLValue(firstArg);
+        Result.Reg := lv.Reg; Result.TyId := MakePtrType(lv.TyId); Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('default')) and (firstArg >= 0) then
+      begin
+        t := -1;
+        if Exprs[firstArg].Kind = EK_IDENT then t := LookupTypeByName(Exprs[firstArg].CanonOff);
+        if t < 0 then t := TID_I32;
+        ComputeLayout(t);
+        if IsAggType(t) then
+        begin
+          bufSlot := EmitAlloca(Types[t].Size, Types[t].Align);
+          ZeroInitSlot(bufSlot, t);
+          Result.Reg := bufSlot; Result.TyId := t; Result.IsAddr := 1; Result.AlignOvr := Types[t].Align; Exit;
+        end;
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        if IsPtrLike(t) then SbStr(CurBodyBuf, PChar(' = const.ptr null'))
+        else if IsFloatType(t) then begin SbStr(CurBodyBuf, PChar(' = const.')); SbStr(CurBodyBuf, PirTypeName(t)); SbStr(CurBodyBuf, PChar(' 0.0')); end
+        else begin SbStr(CurBodyBuf, PChar(' = const.')); SbStr(CurBodyBuf, PirTypeName(t)); SbStr(CurBodyBuf, PChar(' 0')); end;
+        SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
+      if StrEq(nm, PChar('lo')) and (firstArg >= 0) then
+      begin
+        v := EmitCoerce(EmitExpr(firstArg), TID_U64);
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = and.i64 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 255')); SbNl(CurBodyBuf);
+        v2.Reg := r; v2.TyId := TID_U64; v2.IsAddr := 0; v2.AlignOvr := 0;
+        Exit(EmitCoerce(v2, TID_U8));
+      end;
+
+      if StrEq(nm, PChar('hi')) and (firstArg >= 0) then
+      begin
+        v := EmitCoerce(EmitExpr(firstArg), TID_U64);
+        r := FreshReg(); r2 := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = shr.i64 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 8')); SbNl(CurBodyBuf);
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+        SbStr(CurBodyBuf, PChar(' = and.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 255')); SbNl(CurBodyBuf);
+        v2.Reg := r2; v2.TyId := TID_U64; v2.IsAddr := 0; v2.AlignOvr := 0;
+        Exit(EmitCoerce(v2, TID_U8));
+      end;
+
+      if StrEq(nm, PChar('sqr')) and (firstArg >= 0) then
+      begin
+        v := EmitExpr(firstArg);
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        if IsFloatType(v.TyId) then begin v := EmitCoerce(v, TID_F64); SbStr(CurBodyBuf, PChar(' = fmul.f64 ')); end
+        else begin v := EmitCoerce(v, TID_I64); SbStr(CurBodyBuf, PChar(' = mul.i64 ')); end;
+        SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v.Reg); SbNl(CurBodyBuf);
+        Result.Reg := r; Result.TyId := v.TyId; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
+
       if StrEq(nm, PChar('writeln')) then Exit(EmitWrite(firstArg, True));
       if StrEq(nm, PChar('write'))   then Exit(EmitWrite(firstArg, False));
+
+      if StrEq(nm, PChar('readln')) or StrEq(nm, PChar('read')) then
+      begin
+        EnsureLibcExtern(PChar('fpc_pir_readln_ansi'), PChar('.proc extern @fpc_pir_readln_ansi (%f: ptr) : ptr, cc "c"'));
+        it := firstArg;
+        if it >= 0 then
+        begin
+          bt := InferExprType(it);
+          if (Types[bt].Kind = TY_FILE) or
+             ((Types[bt].Kind = TY_RECORD) and (OffEqStr(Types[bt].NameOff, PChar('text')) or OffEqStr(Types[bt].NameOff, PChar('textfile')))) then
+          begin
+            lv2 := EmitLValue(it);
+            it := Exprs[it].Next;
+          end
+          else
+          begin
+            lv2.Reg := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, lv2.Reg);
+            SbStr(CurBodyBuf, PChar(' = const.ptr null')); SbNl(CurBodyBuf);
+          end;
+        end
+        else
+        begin
+          lv2.Reg := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, lv2.Reg);
+          SbStr(CurBodyBuf, PChar(' = const.ptr null')); SbNl(CurBodyBuf);
+        end;
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = call @fpc_pir_readln_ansi(')); SbReg(CurBodyBuf, lv2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        if it >= 0 then
+        begin
+          lv := EmitLValue(it);
+          v.Reg := r; v.TyId := TID_STR; v.IsAddr := 0; v.AlignOvr := 0;
+          EmitStore(lv.Reg, lv.TyId, v, lv.AlignOvr);
+        end;
+        Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+      end;
 
       if (StrEq(nm, PChar('inc')) or StrEq(nm, PChar('dec'))) and (firstArg >= 0) then
       begin
@@ -7622,6 +10924,49 @@ begin
         lv := EmitLValue(firstArg);
         cur := EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr);
         arg2 := Exprs[firstArg].Next;
+        t := ResolveType(lv.TyId);
+        if IsPtrLike(t) then
+        begin
+          if arg2 >= 0 then
+            step := EmitCoerce(EmitExpr(arg2), TID_I64)
+          else
+          begin
+            r := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = const.i64 1')); SbNl(CurBodyBuf);
+            step.Reg := r; step.TyId := TID_I64; step.IsAddr := 0; step.AlignOvr := 0;
+          end;
+          elSz := 1;
+          if (Types[t].Kind = TY_PTR) and (Types[t].ElemTy >= 0) then
+          begin
+            et := ResolveType(Types[t].ElemTy);
+            if Types[et].Size > 1 then elSz := Types[et].Size;
+          end;
+          r := step.Reg;
+          if elSz > 1 then
+          begin
+            r2 := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+            SbStr(CurBodyBuf, PChar(' = mul.i64 ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbNl(CurBodyBuf);
+            r := r2;
+          end;
+          if not isInc then
+          begin
+            r2 := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+            SbStr(CurBodyBuf, PChar(' = neg.i64 ')); SbReg(CurBodyBuf, r); SbNl(CurBodyBuf);
+            r := r2;
+          end;
+          r2 := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+          SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, cur.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r); SbNl(CurBodyBuf);
+          v.Reg := r2; v.TyId := lv.TyId; v.IsAddr := 0; v.AlignOvr := 0;
+          EmitStore(lv.Reg, lv.TyId, v, lv.AlignOvr);
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
         if arg2 >= 0 then
           step := EmitCoerce(EmitExpr(arg2), lv.TyId)
         else
@@ -7710,6 +11055,8 @@ begin
 
       if StrEq(nm, PChar('ord')) and (firstArg >= 0) then
       begin
+        if (UseFpcRt = 1) or ((Exprs[firstArg].Kind = EK_STR) and (Exprs[firstArg].IVal = 1)) then
+          Exit(EmitOrdinalExpr(firstArg, TID_I64));
         v := EmitExpr(firstArg);
         if Types[ResolveType(v.TyId)].Kind = TY_STR then
         begin
@@ -7781,6 +11128,23 @@ begin
           t := LookupTypeByName(Exprs[firstArg].CanonOff);
         if t < 0 then t := InferExprType(firstArg);
         t := ResolveType(t);
+        if Types[t].Kind = TY_SLICE then
+        begin
+          if isLo then
+          begin
+            r := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = const.i64 0')); SbNl(CurBodyBuf);
+            Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+            Exit;
+          end;
+          lv := EmitLValue(firstArg);
+          r := EmitLoad(EmitPtrOffset(lv.Reg, 8), TID_I64, 8).Reg;
+          r2 := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+          SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
+          Result.Reg := r2; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
         if Types[t].Kind = TY_DYNARR then
         begin
           if isLo then
@@ -7790,8 +11154,17 @@ begin
             Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
             Exit;
           end;
-          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
+          if UseFpcRt = 1 then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_dynarr_high'), PChar('.proc extern @fpc_pir_dynarr_high (%p: ptr) : i64, cc "c"'));
+            r2 := FreshReg();
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_dynarr_high(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+            Result.Reg := r2; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+            Exit;
+          end;
+          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
           r := FreshReg(); r2 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
           SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -7805,6 +11178,31 @@ begin
         begin
           if isLo then val64 := Types[t].ArrLo
           else val64 := Types[t].ArrLo + Types[t].ArrLen - 1;
+        end
+        else if Types[t].Kind = TY_SHORTSTR then
+        begin
+          if isLo then val64 := 0 else val64 := Int64(Types[t].ElemTy);
+        end
+        else if Types[t].Kind = TY_SUBRANGE then
+        begin
+          if isLo then val64 := Types[t].ArrLo else val64 := Types[t].ArrLo + Types[t].ArrLen - 1;
+        end
+        else if Types[t].Kind = TY_BOOL then
+        begin
+          if isLo then val64 := 0 else val64 := 1;
+        end
+        else if Types[t].Kind = TY_ENUM then
+        begin
+          if isLo then val64 := 9223372036854775807 else val64 := -9223372036854775807;
+          for idx := 0 to ConstCount - 1 do
+          begin
+            if Consts[idx].TyId = t then
+            begin
+              if isLo and (Consts[idx].IVal < val64) then val64 := Consts[idx].IVal;
+              if (not isLo) and (Consts[idx].IVal > val64) then val64 := Consts[idx].IVal;
+            end;
+          end;
+          if (val64 = 9223372036854775807) or (val64 = -9223372036854775807) then val64 := 0;
         end
         else if Types[t].Kind = TY_I8 then
         begin
@@ -7833,11 +11231,17 @@ begin
         else if Types[t].Kind = TY_I64 then
         begin
           if isLo then val64 := (-9223372036854775807) - 1 else val64 := 9223372036854775807;
+        end
+        else if Types[t].Kind = TY_U64 then
+        begin
+          if isLo then val64 := 0 else val64 := -1;
         end;
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         SbStr(CurBodyBuf, PChar(' = const.i64 ')); SbInt(CurBodyBuf, val64); SbNl(CurBodyBuf);
-        Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+        Result.Reg := r;
+        if Types[t].Kind = TY_U64 then Result.TyId := TID_U64 else Result.TyId := TID_I64;
+        Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
 
@@ -7852,13 +11256,28 @@ begin
           Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end
+        else if Types[t].Kind = TY_SHORTSTR then
+        begin
+          v := EmitExpr(firstArg);
+          cur := EmitLoad(v.Reg, TID_U8, 1);
+          Exit(EmitCoerce(cur, TID_I64));
+        end
         else if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
           v := EmitExpr(firstArg);
           r := FreshReg();
-          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-          SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          if UseFpcRt = 1 then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_dynarr_len'), PChar('.proc extern @fpc_pir_dynarr_len (%p: ptr) : i64, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_dynarr_len(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
           Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end
@@ -7867,6 +11286,26 @@ begin
           lv := EmitLValue(firstArg);
           r := EmitPtrOffset(lv.Reg, 8);
           Exit(EmitLoad(r, TID_I64, 8));
+        end
+        else if Types[t].Kind = TY_USTR then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_ustr_len'), PChar('.proc extern @fpc_pir_ustr_len (%s: ptr) : i64, cc "c"'));
+          v := EmitExpr(firstArg);
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ustr_len(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end
+        else if UseFpcRt = 1 then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_ansi_len'), PChar('.proc extern @fpc_pir_ansi_len (%s: ptr) : i64, cc "c"'));
+          v := EmitExpr(firstArg);
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_len(')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
         end
         else if UseBlaiseRt = 1 then
         begin
@@ -7896,6 +11335,37 @@ begin
         arg2 := Exprs[firstArg].Next;
         v2 := EmitCoerce(EmitExpr(arg2), TID_I64);
         t := ResolveType(lv.TyId);
+        if UseFpcRt = 1 then
+        begin
+          if Types[t].Kind = TY_SHORTSTR then
+          begin
+            cur := EmitCoerce(v2, TID_U8);
+            EmitStore(lv.Reg, TID_U8, cur, 1);
+          end
+          else if Types[t].Kind = TY_DYNARR then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_dynarr_setlength'), PChar('.proc extern @fpc_pir_dynarr_setlength (%p: ptr, %n: i64, %sz: i64) : void, cc "c"'));
+            elemTy := ResolveType(Types[t].ElemTy);
+            elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_dynarr_setlength(')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else if Types[t].Kind = TY_USTR then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_ustr_setlength'), PChar('.proc extern @fpc_pir_ustr_setlength (%p: ptr, %n: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_ustr_setlength(')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_ansi_setlength'), PChar('.proc extern @fpc_pir_ansi_setlength (%p: ptr, %n: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_ansi_setlength(')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
         cur := EmitLoad(lv.Reg, t, 8);
         if Types[t].Kind = TY_DYNARR then
         begin
@@ -7928,22 +11398,64 @@ begin
       begin
         v := EmitExpr(firstArg);
         arg2 := Exprs[firstArg].Next;
-        v2 := EmitCoerce(EmitExpr(arg2), TID_I64);
-        arg3 := Exprs[arg2].Next;
-        v3 := EmitCoerce(EmitExpr(arg3), TID_I64);
+        if arg2 >= 0 then
+        begin
+          v2 := EmitCoerce(EmitExpr(arg2), TID_I64);
+          arg3 := Exprs[arg2].Next;
+        end
+        else
+        begin
+          r2 := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+          SbStr(CurBodyBuf, PChar(' = const.i64 0')); SbNl(CurBodyBuf);
+          v2.Reg := r2; v2.TyId := TID_I64; v2.IsAddr := 0; v2.AlignOvr := 0;
+          arg3 := -1;
+        end;
+        if arg3 >= 0 then
+          v3 := EmitCoerce(EmitExpr(arg3), TID_I64)
+        else
+        begin
+          r2 := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+          SbStr(CurBodyBuf, PChar(' = const.i64 2147483647')); SbNl(CurBodyBuf);
+          v3.Reg := r2; v3.TyId := TID_I64; v3.IsAddr := 0; v3.AlignOvr := 0;
+        end;
         t := ResolveType(v.TyId);
         r := FreshReg();
         if Types[t].Kind = TY_DYNARR then
         begin
-          EnsureLibcExtern(PChar('_DynArrayCopy'), PChar('.proc extern @_DynArrayCopy (%s: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
           elemTy := ResolveType(Types[t].ElemTy);
           elSz := Types[elemTy].Size; if elSz < 1 then elSz := 1;
-          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-          SbStr(CurBodyBuf, PChar(' = call @_DynArrayCopy(')); SbReg(CurBodyBuf, v.Reg);
-          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
-          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg);
-          SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(', null)')); SbNl(CurBodyBuf);
+          if UseFpcRt = 1 then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_dynarr_copy'), PChar('.proc extern @fpc_pir_dynarr_copy (%s: ptr, %i: i64, %c: i64, %sz: i64) : ptr, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @fpc_pir_dynarr_copy(')); SbReg(CurBodyBuf, v.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            EnsureLibcExtern(PChar('_DynArrayCopy'), PChar('.proc extern @_DynArrayCopy (%s: ptr, %i: i64, %c: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+            SbStr(CurBodyBuf, PChar(' = call @_DynArrayCopy(')); SbReg(CurBodyBuf, v.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(', null)')); SbNl(CurBodyBuf);
+          end;
           Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
+        if UseFpcRt = 1 then
+        begin
+          v := EmitCoerce(v, TID_STR);
+          EnsureLibcExtern(PChar('fpc_pir_ansi_copy'), PChar('.proc extern @fpc_pir_ansi_copy (%s: ptr, %f: i64, %c: i64) : ptr, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_copy(')); SbReg(CurBodyBuf, v.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+          SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := TID_STR; Result.IsAddr := 0; Result.AlignOvr := 0;
           Exit;
         end;
         EnsureLibcExtern(PChar('_StringCopy'), PChar('.proc extern @_StringCopy (%s: ptr, %f: i64, %c: i64) : ptr, cc "c"'));
@@ -7963,6 +11475,25 @@ begin
         arg3 := Exprs[arg2].Next;
         v3 := EmitCoerce(EmitExpr(arg3), TID_I64);
         t := ResolveType(lv.TyId);
+        if UseFpcRt = 1 then
+        begin
+          if Types[t].Kind = TY_SHORTSTR then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_sstr_delete'), PChar('.proc extern @fpc_pir_sstr_delete (%s: ptr, %i: i64, %c: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_delete(')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_ansi_delete'), PChar('.proc extern @fpc_pir_ansi_delete (%p: ptr, %i: i64, %c: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_ansi_delete(')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v2.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
         cur := EmitLoad(lv.Reg, t, 8);
         r := FreshReg();
         if Types[t].Kind = TY_DYNARR then
@@ -7999,8 +11530,30 @@ begin
         arg3 := Exprs[arg2].Next;
         lv := EmitLValue(arg2);
         t := ResolveType(lv.TyId);
-        cur := EmitLoad(lv.Reg, t, 8);
         v3 := EmitCoerce(EmitExpr(arg3), TID_I64);
+        if UseFpcRt = 1 then
+        begin
+          if Types[t].Kind = TY_SHORTSTR then
+          begin
+            v := EmitCoerce(EmitExpr(firstArg), t);
+            EnsureLibcExtern(PChar('fpc_pir_sstr_insert'), PChar('.proc extern @fpc_pir_sstr_insert (%ins: ptr, %dst: ptr, %m: i64, %idx: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_sstr_insert(')); SbReg(CurBodyBuf, v.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].ElemTy));
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            v := EmitCoerce(EmitExpr(firstArg), TID_STR);
+            EnsureLibcExtern(PChar('fpc_pir_ansi_insert'), PChar('.proc extern @fpc_pir_ansi_insert (%ins: ptr, %pdst: ptr, %idx: i64) : void, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    call @fpc_pir_ansi_insert(')); SbReg(CurBodyBuf, v.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lv.Reg);
+            SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, v3.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
+        cur := EmitLoad(lv.Reg, t, 8);
         if Types[t].Kind = TY_DYNARR then
         begin
           EnsureLibcExtern(PChar('_DynArrayInsert'), PChar('.proc extern @_DynArrayInsert (%p: ptr, %s: ptr, %i: i64, %sz: i32, %h: ptr) : ptr, cc "c"'));
@@ -8430,7 +11983,10 @@ begin
 
       if (StrEq(nm, PChar('succ')) or StrEq(nm, PChar('pred'))) and (firstArg >= 0) then
       begin
-        v := EmitExpr(firstArg);
+        if (Exprs[firstArg].Kind = EK_STR) and (Exprs[firstArg].IVal = 1) then
+          v := EmitOrdinalExpr(firstArg, TID_U8)
+        else
+          v := EmitExpr(firstArg);
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
         if StrEq(nm, PChar('succ')) then SbStr(CurBodyBuf, PChar(' = add.')) else SbStr(CurBodyBuf, PChar(' = sub.'));
@@ -8483,7 +12039,7 @@ begin
       { Implicit Self method call inside a record/class method }
       if CurOwnerTy >= 0 then
       begin
-        fnIdx := FindClassMethodInChain(CurOwnerTy, Exprs[callee].CanonOff, cnt);
+        fnIdx := FindClassMethodInChainArgs(CurOwnerTy, Exprs[callee].CanonOff, cnt, firstArg);
         if fnIdx >= 0 then
         begin
           if Funcs[fnIdx].IsStatic = 1 then
@@ -8491,11 +12047,16 @@ begin
           if Types[CurOwnerTy].Kind = TY_CLASS then
           begin
             base := EmitLoad(CurSelfReg, CurOwnerTy, 8);
-            vSlot := FindVirtualSlot(CurOwnerTy, Exprs[callee].CanonOff, vmOut);
+            vSlot := FindVirtualSlotArgs(CurOwnerTy, Exprs[callee].CanonOff, cnt, vmOut);
             if (vSlot >= 0) and (Funcs[fnIdx].IsCtor = 0) then
             begin
-              vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
+              if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 1) then
+                vtR := base.Reg
+              else
+                vtR := EmitLoad(base.Reg, TID_PTR_VOID, 8).Reg;
               fnPtrR := EmitLoad(EmitPtrOffset(vtR, Int64(vSlot) * 8), TID_PTR_VOID, 8).Reg;
+              if VMethods[vmOut].IsStatic = 1 then
+                Exit(EmitIndirectCall(fnPtrR, vtR, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
               Exit(EmitIndirectCall(fnPtrR, base.Reg, True, VMethods[vmOut].RetTy, VMethods[vmOut].FirstParam, firstArg));
             end;
           end
@@ -8521,7 +12082,7 @@ var
   v, lv, rv, lc, rc: TVal;
   pt, cop, fop, opName: PChar;
   ltPeek, rtPeek, mName: Int32;
-  elSz: Int64;
+  elSz, vHi: Int64;
 begin
   case Exprs[eId].Kind of
     EK_INT:
@@ -8623,8 +12184,8 @@ begin
       begin
         if Exprs[it].Kind = EK_RANGE then
         begin
-          lv := EmitCoerce(EmitExpr(Exprs[it].A), TID_I64);
-          rv := EmitCoerce(EmitExpr(Exprs[it].B), TID_I64);
+          lv := EmitOrdinalExpr(Exprs[it].A, TID_I64);
+          rv := EmitOrdinalExpr(Exprs[it].B, TID_I64);
           { Bitmask for [lo..hi]: ((2 << (hi - lo)) - 1) << lo }
           r2 := FreshReg(); r3 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
@@ -8644,7 +12205,7 @@ begin
         end
         else
         begin
-          lv := EmitCoerce(EmitExpr(it), TID_I64);
+          lv := EmitOrdinalExpr(it, TID_I64);
           r2 := FreshReg(); r3 := FreshReg();
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
           SbStr(CurBodyBuf, PChar(' = shl.i64 1, ')); SbReg(CurBodyBuf, lv.Reg); SbNl(CurBodyBuf);
@@ -8660,6 +12221,74 @@ begin
 
     EK_IDENT:
     begin
+      { 0. Active `with` scopes (innermost first) }
+      pTy := WithCount - 1;
+      while pTy >= 0 do
+      begin
+        t := WithTy[pTy];
+        fIdx := FindRecordField(t, Exprs[eId].CanonOff);
+        if fIdx >= 0 then
+        begin
+          lv := EmitLValue(eId);
+          Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
+        end;
+        sIdx := FindClassProp(t, Exprs[eId].CanonOff);
+        if (sIdx >= 0) and (Props[sIdx].ReadOff >= 0) then
+        begin
+          lv := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+          fIdx := FindRecordField(t, Props[sIdx].ReadOff);
+          if fIdx >= 0 then
+            Exit(EmitLoad(EmitPtrOffset(lv.Reg, Fields[fIdx].Offset), Fields[fIdx].TyId, 0));
+          if Types[t].Kind = TY_CLASS then
+          begin
+            r2 := -1;
+            gIdx := FindVirtualSlot(t, Props[sIdx].ReadOff, r2);
+            if gIdx >= 0 then
+            begin
+              r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+              r3 := EmitLoad(EmitPtrOffset(r, Int64(gIdx) * 8), TID_PTR_VOID, 8).Reg;
+              Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+            end;
+          end;
+          fnIdx := FindClassMethodInChain(t, Props[sIdx].ReadOff, 0);
+          if fnIdx >= 0 then Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+        end;
+        gIdx := FindClassStaticVar(t, Exprs[eId].CanonOff);
+        if gIdx >= 0 then
+        begin
+          lv := EmitLValue(eId);
+          Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
+        end;
+        if Types[t].Kind = TY_CLASS then
+        begin
+          r2 := -1;
+          sIdx := FindVirtualSlot(t, Exprs[eId].CanonOff, r2);
+          if sIdx >= 0 then
+          begin
+            lv := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+            r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+            r3 := EmitLoad(EmitPtrOffset(r, Int64(sIdx) * 8), TID_PTR_VOID, 8).Reg;
+            Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+          end;
+        end;
+        fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, 0);
+        if fnIdx >= 0 then
+        begin
+          lv := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+          if Funcs[fnIdx].IsStatic = 1 then
+          begin
+            if UseFpcRt = 1 then
+            begin
+              r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+              Exit(EmitDirectFuncCall(fnIdx, -1, True, r));
+            end;
+            Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
+          end;
+          Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+        end;
+        pTy := pTy - 1;
+      end;
+
       { 1. Local/param first }
       sIdx := LookupLocalSym(Exprs[eId].CanonOff);
       if sIdx >= 0 then
@@ -8708,7 +12337,7 @@ begin
             Exit(EmitLoad(EmitPtrOffset(r2, 16), TID_STR, 8));
           end;
         end;
-        gIdx := LookupGlobal(PoolJoin2(Types[CurOwnerTy].NameOff, PChar('__'), Exprs[eId].CanonOff));
+        gIdx := FindClassStaticVar(CurOwnerTy, Exprs[eId].CanonOff);
         if gIdx >= 0 then
         begin
           lv := EmitLValue(eId);
@@ -8754,24 +12383,82 @@ begin
         Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
       end;
 
-      { 5. Zero-arg function call without () }
-      fnIdx := LookupFuncOverload(Exprs[eId].CanonOff, 0, -1);
-      if fnIdx >= 0 then
-        Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
-
-      { 6. Zero-arg implicit Self method without () }
+      { 5. Zero-arg implicit Self method without () (shadows global functions!) }
       if CurOwnerTy >= 0 then
       begin
+        if Types[CurOwnerTy].Kind = TY_CLASS then
+        begin
+          r2 := -1;
+          sIdx := FindVirtualSlot(CurOwnerTy, Exprs[eId].CanonOff, r2);
+          if sIdx >= 0 then
+          begin
+            lv := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+            if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 1) then
+              r := lv.Reg
+            else
+              r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+            r3 := EmitLoad(EmitPtrOffset(r, Int64(sIdx) * 8), TID_PTR_VOID, 8).Reg;
+            if VMethods[r2].IsStatic = 1 then
+              Exit(EmitIndirectCall(r3, r, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+            Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+          end;
+        end;
         fnIdx := FindClassMethodInChain(CurOwnerTy, Exprs[eId].CanonOff, 0);
         if fnIdx >= 0 then
         begin
           if Funcs[fnIdx].IsStatic = 1 then
+          begin
+            if UseFpcRt = 1 then
+            begin
+              lv := EmitLoad(CurSelfReg, TID_PTR_VOID, 8);
+              if (CurFuncIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 0) then
+                r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg
+              else
+                r := lv.Reg;
+              Exit(EmitDirectFuncCall(fnIdx, -1, True, r));
+            end;
             Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
+          end;
           if Types[CurOwnerTy].Kind = TY_CLASS then
             lv := EmitLoad(CurSelfReg, CurOwnerTy, 8)
           else
             lv := EmitLoad(CurSelfReg, MakePtrType(CurOwnerTy), 8);
           Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+        end;
+      end;
+
+      { 6. Zero-arg function call without () }
+      fnIdx := LookupFuncOverload(Exprs[eId].CanonOff, 0, -1);
+      if fnIdx >= 0 then
+        Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
+
+      { 7. Class identifier as metaclass value (TClass / VMT pointer) or zero-arg builtin }
+      if UseFpcRt = 1 then
+      begin
+        if OffEqStr(Exprs[eId].CanonOff, PChar('writeln')) then
+          Exit(EmitWrite(-1, True));
+        if OffEqStr(Exprs[eId].CanonOff, PChar('readln')) then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_readln_ansi'), PChar('.proc extern @fpc_pir_readln_ansi (%f: ptr) : ptr, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    call @fpc_pir_readln_ansi(null)')); SbNl(CurBodyBuf);
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
+        if OffEqStr(Exprs[eId].CanonOff, PChar('halt')) then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_halt'), PChar('.proc extern @fpc_pir_halt (%c: i32) : void, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    call @fpc_pir_halt(0)')); SbNl(CurBodyBuf);
+          Result.Reg := 0; Result.TyId := TID_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
+        t := LookupTypeByName(Exprs[eId].CanonOff);
+        if (t >= 0) and (Types[t].Kind = TY_CLASS) then
+        begin
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := TID_PTR_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
         end;
       end;
 
@@ -8784,7 +12471,14 @@ begin
       t := ResolveType(Exprs[eId].B);
       r := FreshReg(); r2 := FreshReg(); r3 := FreshReg();
       SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-      SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+      if UseFpcRt = 1 then
+      begin
+        SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+      end
+      else
+      begin
+        SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+      end;
       if Types[t].Kind = TY_INTF then
       begin
         EnsureLibcExtern(PChar('_ImplementsInterface'), PChar('.proc extern @_ImplementsInterface (%o: ptr, %ti: ptr) : i32, cc "c"'));
@@ -8842,7 +12536,19 @@ begin
           if fnIdx >= 0 then
           begin
             lv := EmitLoad(CurSelfReg, CurOwnerTy, 8);
-            Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+            { Forward all parameters after Self from current method }
+            r2 := -1; r3 := -1;
+            sIdx := Funcs[CurFuncIdx].FirstParam;
+            if (sIdx >= 0) and (Funcs[CurFuncIdx].IsStatic = 0) then sIdx := Params[sIdx].Next;
+            while sIdx >= 0 do
+            begin
+              it := NewExpr(EK_IDENT, Exprs[eId].Line);
+              Exprs[it].CanonOff := Params[sIdx].NameOff;
+              if r2 < 0 then r2 := it else Exprs[r3].Next := it;
+              r3 := it;
+              sIdx := Params[sIdx].Next;
+            end;
+            Exit(EmitDirectFuncCall(fnIdx, r2, True, lv.Reg));
           end;
         end;
       end;
@@ -8852,14 +12558,68 @@ begin
 
     EK_FIELD:
     begin
-      { Class property getter / ClassName / zero-arg method / static var / Unit.Const }
-      if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+      { Class constructor / static method / Unit-qualified const/func/var }
+      if (Exprs[Exprs[eId].A].Kind = EK_IDENT) and (not IsValueIdent(Exprs[Exprs[eId].A].CanonOff)) then
       begin
-        if FindUnitIndex(Exprs[Exprs[eId].A].CanonOff) >= 0 then
+        t := LookupTypeByName(Exprs[Exprs[eId].A].CanonOff);
+        if (t >= 0) and (Types[t].Kind = TY_CLASS) then
         begin
+          gIdx := FindClassStaticVar(t, Exprs[eId].CanonOff);
+          if gIdx >= 0 then
+          begin
+            lv := EmitLValue(eId);
+            Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
+          end;
+          fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, 0);
+          if OffEqStr(Exprs[eId].CanonOff, PChar('create')) or ((fnIdx >= 0) and (Funcs[fnIdx].IsCtor = 1)) then
+          begin
+            r := FreshReg(); r2 := FreshReg();
+            if UseFpcRt = 1 then
+            begin
+              EnsureLibcExtern(PChar('fpc_pir_obj_alloc'), PChar('.proc extern @fpc_pir_obj_alloc (%vmt: ptr) : ptr, cc "c"'));
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+              SbStr(CurBodyBuf, PChar(' = call @fpc_pir_obj_alloc(')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+            end
+            else
+            begin
+              EnsureLibcExtern(PChar('_ClassCreate'), PChar('.proc extern @_ClassCreate (%ti: ptr) : ptr, cc "c"'));
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+              SbStr(CurBodyBuf, PChar(' = call @_ClassCreate(')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+            end;
+            if fnIdx >= 0 then
+              EmitDirectFuncCall(fnIdx, -1, True, r2);
+            Result.Reg := r2; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
+            Exit;
+          end;
+          if fnIdx >= 0 then
+          begin
+            if (UseFpcRt = 1) and (Funcs[fnIdx].IsStatic = 1) then
+            begin
+              r := FreshReg();
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+              Exit(EmitDirectFuncCall(fnIdx, -1, True, r));
+            end;
+            Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
+          end;
+        end;
+        sIdx := FindUnitIndex(Exprs[Exprs[eId].A].CanonOff);
+        if sIdx >= 0 then
+        begin
+          ForceUnitIdx := sIdx;
           cId := LookupConst(Exprs[eId].CanonOff);
+          ForceUnitIdx := -1;
           if cId >= 0 then
           begin
+            if Consts[cId].ValKind = 4 then
+            begin
+              lv := EmitLValue(eId);
+              Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
+            end;
             if Consts[cId].ValKind = 2 then
               Exit(EmitStrLitVal(Consts[cId].StrOff, Int64(Consts[cId].StrLen)));
             r := FreshReg(); t := ResolveType(Consts[cId].TyId);
@@ -8869,26 +12629,73 @@ begin
             Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
             Exit;
           end;
+          ForceUnitIdx := sIdx;
+          gIdx := LookupGlobal(Exprs[eId].CanonOff);
+          ForceUnitIdx := -1;
+          if gIdx >= 0 then
+          begin
+            lv := EmitLValue(eId);
+            Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
+          end;
+          ForceUnitIdx := sIdx;
+          fnIdx := LookupFuncOverload(Exprs[eId].CanonOff, 0, -1);
+          ForceUnitIdx := -1;
+          if fnIdx >= 0 then
+            Exit(EmitDirectFuncCall(fnIdx, -1, False, 0));
         end;
       end;
       t := InferExprType(Exprs[eId].A);
+      if Types[t].Kind = TY_CLASSREF then
+      begin
+        lv := EmitExpr(Exprs[eId].A);
+        pTy := ResolveType(Types[t].ElemTy);
+        if pTy < 0 then pTy := TID_TOBJECT;
+        fnIdx := FindClassMethodInChain(pTy, Exprs[eId].CanonOff, 0);
+        if OffEqStr(Exprs[eId].CanonOff, PChar('create')) or ((fnIdx >= 0) and (Funcs[fnIdx].IsCtor = 1)) then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_obj_alloc'), PChar('.proc extern @fpc_pir_obj_alloc (%vmt: ptr) : ptr, cc "c"'));
+          r := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(' = call @fpc_pir_obj_alloc(')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          r2 := -1;
+          sIdx := FindVirtualSlot(pTy, Exprs[eId].CanonOff, r2);
+          if sIdx >= 0 then
+          begin
+            r3 := EmitLoad(EmitPtrOffset(lv.Reg, Int64(sIdx) * 8), TID_PTR_VOID, 8).Reg;
+            EmitIndirectCall(r3, r, True, TID_VOID, VMethods[r2].FirstParam, -1);
+          end
+          else if fnIdx >= 0 then
+            EmitDirectFuncCall(fnIdx, -1, True, r);
+          Result.Reg := r; Result.TyId := pTy; Result.IsAddr := 0; Result.AlignOvr := 0;
+          Exit;
+        end;
+        r2 := -1;
+        sIdx := FindVirtualSlot(pTy, Exprs[eId].CanonOff, r2);
+        if sIdx >= 0 then
+        begin
+          r3 := EmitLoad(EmitPtrOffset(lv.Reg, Int64(sIdx) * 8), TID_PTR_VOID, 8).Reg;
+          Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+        end;
+        if fnIdx >= 0 then
+          Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+      end;
       if Types[t].Kind = TY_CLASS then
       begin
-        if OffEqStr(Exprs[eId].CanonOff, PChar('classname')) then
+        if (UseFpcRt = 0) and OffEqStr(Exprs[eId].CanonOff, PChar('classname')) then
         begin
           lv := EmitExpr(Exprs[eId].A);
           r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
           r2 := EmitLoad(r, TID_PTR_VOID, 8).Reg;
           Exit(EmitLoad(EmitPtrOffset(r2, 16), TID_STR, 8));
         end;
-        if OffEqStr(Exprs[eId].CanonOff, PChar('tostring')) then
+        if (UseFpcRt = 0) and OffEqStr(Exprs[eId].CanonOff, PChar('tostring')) then
         begin
           lv := EmitExpr(Exprs[eId].A);
           r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
           r2 := EmitLoad(EmitPtrOffset(r, 16), TID_PTR_VOID, 8).Reg;
           Exit(EmitIndirectCall(r2, lv.Reg, True, TID_STR, -1, -1));
         end;
-        if OffEqStr(Exprs[eId].CanonOff, PChar('free')) then
+        if (UseFpcRt = 0) and OffEqStr(Exprs[eId].CanonOff, PChar('free')) then
         begin
           EnsureLibcExtern(PChar('_ClassFree'), PChar('.proc extern @_ClassFree (%o: ptr) : void, cc "c"'));
           lv := EmitExpr(Exprs[eId].A);
@@ -8903,6 +12710,14 @@ begin
           fIdx := FindRecordField(t, Props[sIdx].ReadOff);
           if fIdx >= 0 then
             Exit(EmitLoad(EmitPtrOffset(lv.Reg, Fields[fIdx].Offset), Fields[fIdx].TyId, 0));
+          r2 := -1;
+          gIdx := FindVirtualSlot(t, Props[sIdx].ReadOff, r2);
+          if gIdx >= 0 then
+          begin
+            r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+            r3 := EmitLoad(EmitPtrOffset(r, Int64(gIdx) * 8), TID_PTR_VOID, 8).Reg;
+            Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+          end;
           fnIdx := FindClassMethodInChain(t, Props[sIdx].ReadOff, 0);
           if fnIdx >= 0 then Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
         end;
@@ -8913,10 +12728,24 @@ begin
           lv := EmitExpr(Exprs[eId].A);
           Exit(EmitLoad(EmitPtrOffset(lv.Reg, Fields[fIdx].Offset), Fields[fIdx].TyId, 0));
         end;
+        r2 := -1;
+        sIdx := FindVirtualSlot(t, Exprs[eId].CanonOff, r2);
+        if sIdx >= 0 then
+        begin
+          lv := EmitExpr(Exprs[eId].A);
+          r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+          r3 := EmitLoad(EmitPtrOffset(r, Int64(sIdx) * 8), TID_PTR_VOID, 8).Reg;
+          Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, -1));
+        end;
         fnIdx := FindClassMethodInChain(t, Exprs[eId].CanonOff, 0);
         if fnIdx >= 0 then
         begin
           lv := EmitExpr(Exprs[eId].A);
+          if (UseFpcRt = 1) and (Funcs[fnIdx].IsStatic = 1) then
+          begin
+            r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+            Exit(EmitDirectFuncCall(fnIdx, -1, True, r));
+          end;
           Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
         end;
       end;
@@ -8932,12 +12761,144 @@ begin
           Exit(EmitIndirectCall(r3, r, True, VMethods[fIdx].RetTy, VMethods[fIdx].FirstParam, -1));
         end;
       end;
+      if (Types[t].Kind = TY_RECORD) or (Types[t].Kind = TY_OBJECT) then
+      begin
+        sIdx := FindClassProp(t, Exprs[eId].CanonOff);
+        if (sIdx >= 0) and (Props[sIdx].ReadOff >= 0) then
+        begin
+          lv := EmitLValue(Exprs[eId].A);
+          fIdx := FindRecordField(t, Props[sIdx].ReadOff);
+          if fIdx >= 0 then
+            Exit(EmitLoad(EmitPtrOffset(lv.Reg, Fields[fIdx].Offset), Fields[fIdx].TyId, 0));
+          pTy := t; fnIdx := -1;
+          while pTy >= 0 do
+          begin
+            fnIdx := LookupFuncOverload(PoolJoin2(Types[pTy].NameOff, PChar('__'), Props[sIdx].ReadOff), 1, -1);
+            if fnIdx >= 0 then Break;
+            if (Types[pTy].Kind <> TY_OBJECT) or (Types[pTy].ParentTy = pTy) then Break;
+            pTy := Types[pTy].ParentTy;
+          end;
+          if fnIdx >= 0 then Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+        end;
+        if FindRecordField(t, Exprs[eId].CanonOff) < 0 then
+        begin
+          pTy := t; fnIdx := -1;
+          while pTy >= 0 do
+          begin
+            fnIdx := LookupFuncOverload(PoolJoin2(Types[pTy].NameOff, PChar('__'), Exprs[eId].CanonOff), 1, -1);
+            if fnIdx >= 0 then Break;
+            if (Types[pTy].Kind <> TY_OBJECT) or (Types[pTy].ParentTy = pTy) then Break;
+            pTy := Types[pTy].ParentTy;
+          end;
+          if fnIdx >= 0 then
+          begin
+            lv := EmitLValue(Exprs[eId].A);
+            Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+          end;
+        end;
+      end;
+      if (Types[t].Kind = TY_PTR) and (Types[t].ElemTy >= 0) then
+      begin
+        pTy := ResolveType(Types[t].ElemTy);
+        if ((Types[pTy].Kind = TY_RECORD) or (Types[pTy].Kind = TY_OBJECT)) and
+           (FindRecordField(pTy, Exprs[eId].CanonOff) < 0) then
+        begin
+          fnIdx := -1;
+          while pTy >= 0 do
+          begin
+            fnIdx := LookupFuncOverload(PoolJoin2(Types[pTy].NameOff, PChar('__'), Exprs[eId].CanonOff), 1, -1);
+            if fnIdx >= 0 then Break;
+            if (Types[pTy].Kind <> TY_OBJECT) or (Types[pTy].ParentTy = pTy) then Break;
+            pTy := Types[pTy].ParentTy;
+          end;
+          if fnIdx >= 0 then
+          begin
+            lv := EmitExpr(Exprs[eId].A);
+            Exit(EmitDirectFuncCall(fnIdx, -1, True, lv.Reg));
+          end;
+        end;
+      end;
       lv := EmitLValue(eId);
       Exit(EmitLoad(lv.Reg, lv.TyId, lv.AlignOvr));
     end;
 
     EK_INDEX:
     begin
+      { 2-index default indexed property read: bitmap[i, j] }
+      if Exprs[Exprs[eId].A].Kind = EK_INDEX then
+      begin
+        t := InferExprType(Exprs[Exprs[eId].A].A);
+        if Types[t].Kind = TY_CLASS then
+        begin
+          sIdx := FindClassDefaultProp(t);
+          if (sIdx >= 0) and (Props[sIdx].ReadOff >= 0) then
+          begin
+            fnIdx := FindClassMethodInChain(t, Props[sIdx].ReadOff, 2);
+            if fnIdx >= 0 then
+            begin
+              lv := EmitExpr(Exprs[Exprs[eId].A].A);
+              Exprs[Exprs[Exprs[eId].A].B].Next := Exprs[eId].B;
+              Exprs[Exprs[eId].B].Next := -1;
+              v := EmitDirectFuncCall(fnIdx, Exprs[Exprs[eId].A].B, True, lv.Reg);
+              Exprs[Exprs[Exprs[eId].A].B].Next := -1;
+              Exit(v);
+            end;
+          end;
+        end;
+      end;
+      { Active `with` indexed property read: Items[I] }
+      if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+      begin
+        pTy := WithCount - 1;
+        while pTy >= 0 do
+        begin
+          t := WithTy[pTy];
+          if (Types[t].Kind = TY_CLASS) and (FindRecordField(t, Exprs[Exprs[eId].A].CanonOff) < 0) then
+          begin
+            sIdx := FindClassProp(t, Exprs[Exprs[eId].A].CanonOff);
+            if (sIdx >= 0) and (Props[sIdx].IdxTyId >= 0) and (Props[sIdx].ReadOff >= 0) then
+            begin
+              lv := EmitLoad(WithSlot[pTy], TID_PTR_VOID, 8);
+              r2 := -1;
+              gIdx := FindVirtualSlot(t, Props[sIdx].ReadOff, r2);
+              if gIdx >= 0 then
+              begin
+                r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+                r3 := EmitLoad(EmitPtrOffset(r, Int64(gIdx) * 8), TID_PTR_VOID, 8).Reg;
+                Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, Exprs[eId].B));
+              end;
+              fnIdx := FindClassMethodInChain(t, Props[sIdx].ReadOff, 1);
+              if fnIdx >= 0 then
+                Exit(EmitDirectFuncCall(fnIdx, Exprs[eId].B, True, lv.Reg));
+            end;
+          end;
+          pTy := pTy - 1;
+        end;
+      end;
+      { Implicit Self indexed property read: Items[I] }
+      if (Exprs[Exprs[eId].A].Kind = EK_IDENT) and (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) then
+      begin
+        if (LookupLocalSym(Exprs[Exprs[eId].A].CanonOff) < 0) and
+           (FindRecordField(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff) < 0) then
+        begin
+          sIdx := FindClassProp(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff);
+          if (sIdx >= 0) and (Props[sIdx].IdxTyId >= 0) and (Props[sIdx].ReadOff >= 0) then
+          begin
+            lv := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+            r2 := -1;
+            gIdx := FindVirtualSlot(CurOwnerTy, Props[sIdx].ReadOff, r2);
+            if gIdx >= 0 then
+            begin
+              r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+              r3 := EmitLoad(EmitPtrOffset(r, Int64(gIdx) * 8), TID_PTR_VOID, 8).Reg;
+              Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, Exprs[eId].B));
+            end;
+            fnIdx := FindClassMethodInChain(CurOwnerTy, Props[sIdx].ReadOff, 1);
+            if fnIdx >= 0 then
+              Exit(EmitDirectFuncCall(fnIdx, Exprs[eId].B, True, lv.Reg));
+          end;
+        end;
+      end;
       { Indexed property read: Lines.Strings[I] }
       if Exprs[Exprs[eId].A].Kind = EK_FIELD then
       begin
@@ -8945,9 +12906,17 @@ begin
         if Types[t].Kind = TY_CLASS then
         begin
           sIdx := FindClassProp(t, Exprs[Exprs[eId].A].CanonOff);
-          if (sIdx >= 0) and (Props[sIdx].ReadOff >= 0) then
+          if (sIdx >= 0) and (Props[sIdx].IdxTyId >= 0) and (Props[sIdx].ReadOff >= 0) then
           begin
             lv := EmitExpr(Exprs[Exprs[eId].A].A);
+            r2 := -1;
+            gIdx := FindVirtualSlot(t, Props[sIdx].ReadOff, r2);
+            if gIdx >= 0 then
+            begin
+              r := EmitLoad(lv.Reg, TID_PTR_VOID, 8).Reg;
+              r3 := EmitLoad(EmitPtrOffset(r, Int64(gIdx) * 8), TID_PTR_VOID, 8).Reg;
+              Exit(EmitIndirectCall(r3, lv.Reg, True, VMethods[r2].RetTy, VMethods[r2].FirstParam, Exprs[eId].B));
+            end;
             fnIdx := FindClassMethodInChain(t, Props[sIdx].ReadOff, 1);
             if fnIdx >= 0 then
               Exit(EmitDirectFuncCall(fnIdx, Exprs[eId].B, True, lv.Reg));
@@ -8979,28 +12948,71 @@ begin
 
     EK_ADDROF:
     begin
-      { @FreeFunc -> function pointer }
+      { @ImplicitSelfMethod or @FreeFunc -> method/function pointer }
       if Exprs[Exprs[eId].A].Kind = EK_IDENT then
       begin
-        if LookupLocalSym(Exprs[Exprs[eId].A].CanonOff) < 0 then
+        if (LookupLocalSym(Exprs[Exprs[eId].A].CanonOff) < 0) and
+           ((CurOwnerTy < 0) or (FindRecordField(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff) < 0)) then
         begin
-          fnIdx := LookupFunc(Exprs[Exprs[eId].A].CanonOff);
-          if fnIdx >= 0 then
+          if (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) then
           begin
-            r := FreshReg();
-            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-            SbStr(CurBodyBuf, PChar(' = addr @'));
-            if Funcs[fnIdx].IsExtern = 1 then SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].LinkOff))
-            else SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
-            SbNl(CurBodyBuf);
-            Result.Reg := r; Result.TyId := TID_PTR_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
-            Exit;
+            fnIdx := FindClassMethodInChain(CurOwnerTy, Exprs[Exprs[eId].A].CanonOff, -1);
+            if fnIdx >= 0 then
+            begin
+              lv := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+              r := FreshReg();
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @')); SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].EmitNameOff)); SbNl(CurBodyBuf);
+              resSlot := EmitAlloca(16, 8);
+              SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, resSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+              r2 := EmitPtrOffset(resSlot, 8);
+              SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+              Result.Reg := resSlot; Result.TyId := TID_PTR_VOID; Result.IsAddr := 1; Result.AlignOvr := 8;
+              Exit;
+            end;
+          end;
+          if LookupGlobal(Exprs[Exprs[eId].A].CanonOff) < 0 then
+          begin
+            fnIdx := LookupFunc(Exprs[Exprs[eId].A].CanonOff);
+            if fnIdx >= 0 then
+            begin
+              r := FreshReg();
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @'));
+              if Funcs[fnIdx].IsExtern = 1 then SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].LinkOff))
+              else SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+              SbNl(CurBodyBuf);
+              Result.Reg := r; Result.TyId := TID_PTR_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+              Exit;
+            end;
           end;
         end;
       end;
-      { @obj.Method -> 16B method pointer [fnPtr, obj] }
+      { @Unit.FreeFunc or @obj.Method }
       if Exprs[Exprs[eId].A].Kind = EK_FIELD then
       begin
+        if (Exprs[Exprs[Exprs[eId].A].A].Kind = EK_IDENT) and
+           (not IsValueIdent(Exprs[Exprs[Exprs[eId].A].A].CanonOff)) then
+        begin
+          sIdx := FindUnitIndex(Exprs[Exprs[Exprs[eId].A].A].CanonOff);
+          if sIdx >= 0 then
+          begin
+            ForceUnitIdx := sIdx;
+            fnIdx := LookupFunc(Exprs[Exprs[eId].A].CanonOff);
+            ForceUnitIdx := -1;
+            if fnIdx >= 0 then
+            begin
+              r := FreshReg();
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = addr @'));
+              if Funcs[fnIdx].IsExtern = 1 then SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].LinkOff))
+              else SbStr(CurBodyBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+              SbNl(CurBodyBuf);
+              Result.Reg := r; Result.TyId := TID_PTR_VOID; Result.IsAddr := 0; Result.AlignOvr := 0;
+              Exit;
+            end;
+          end;
+        end;
         t := InferExprType(Exprs[Exprs[eId].A].A);
         if Types[t].Kind = TY_CLASS then
         begin
@@ -9035,12 +13047,14 @@ begin
       r := FreshReg();
       if Exprs[eId].Op = UOP_NEG then
       begin
-        { Record operator Negative }
+        { Record operator Negative (class operator or global FPC operator -) }
         t := ResolveType(v.TyId);
         if Types[t].Kind = TY_RECORD then
         begin
           mName := PoolJoin2(Types[t].NameOff, PChar('__op_negative'), PoolAdd(PChar('')));
           fnIdx := LookupFunc(mName);
+          if (fnIdx < 0) and (UseFpcRt = 1) then
+            fnIdx := LookupGlobalOp(3, 1, t, -1, -1);
           if fnIdx >= 0 then
             Exit(EmitDirectFuncCall(fnIdx, Exprs[eId].A, False, 0));
         end;
@@ -9079,7 +13093,7 @@ begin
       begin
         ltPeek := ResolveType(InferExprType(Exprs[eId].A));
         rtPeek := ResolveType(InferExprType(Exprs[eId].B));
-        if (Types[ltPeek].Kind = TY_BOOL) and (Types[rtPeek].Kind = TY_BOOL) then
+        if (Types[ltPeek].Kind = TY_BOOL) or (Types[rtPeek].Kind = TY_BOOL) then
         begin
           resSlot := EmitAlloca(1, 1);
           lv := EmitCoerce(EmitExpr(Exprs[eId].A), TID_BOOL);
@@ -9116,7 +13130,7 @@ begin
       { Inline `x in [a, b, c..d]` membership test }
       if (op = BOP_IN) and (Exprs[Exprs[eId].B].Kind = EK_BRACKET_LIT) then
       begin
-        lv := EmitCoerce(EmitExpr(Exprs[eId].A), TID_I64);
+        lv := EmitOrdinalExpr(Exprs[eId].A, TID_I64);
         r := FreshReg();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = const.i8 0')); SbNl(CurBodyBuf);
         it := Exprs[Exprs[eId].B].B;
@@ -9124,8 +13138,8 @@ begin
         begin
           if Exprs[it].Kind = EK_RANGE then
           begin
-            lc := EmitCoerce(EmitExpr(Exprs[it].A), TID_I64);
-            rc := EmitCoerce(EmitExpr(Exprs[it].B), TID_I64);
+            lc := EmitOrdinalExpr(Exprs[it].A, TID_I64);
+            rc := EmitOrdinalExpr(Exprs[it].B, TID_I64);
             r2 := FreshReg(); r3 := FreshReg();
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = cmp_ge_s.i64 ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, lc.Reg); SbNl(CurBodyBuf);
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3); SbStr(CurBodyBuf, PChar(' = cmp_le_s.i64 ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbNl(CurBodyBuf);
@@ -9137,7 +13151,7 @@ begin
           end
           else
           begin
-            rc := EmitCoerce(EmitExpr(it), TID_I64);
+            rc := EmitOrdinalExpr(it, TID_I64);
             r2 := FreshReg(); r3 := FreshReg();
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(' = cmp_eq.i64 ')); SbReg(CurBodyBuf, lv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbNl(CurBodyBuf);
             SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r3); SbStr(CurBodyBuf, PChar(' = or.i8 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
@@ -9149,27 +13163,75 @@ begin
         Exit;
       end;
 
-      { Record overloaded binary operators: class operator Add/Subtract/Multiply/Equal/... }
+      { Record overloaded binary operators: class operator or global FPC operator }
       ltPeek := ResolveType(InferExprType(Exprs[eId].A));
-      if Types[ltPeek].Kind = TY_RECORD then
+      rtPeek := ResolveType(InferExprType(Exprs[eId].B));
+      if (Types[ltPeek].Kind = TY_RECORD) or ((UseFpcRt = 1) and (Types[rtPeek].Kind = TY_RECORD)) then
       begin
-        case op of
-          BOP_ADD: opName := PChar('__op_add');
-          BOP_SUB: opName := PChar('__op_subtract');
-          BOP_MUL: opName := PChar('__op_multiply');
-          BOP_DIV: opName := PChar('__op_intdivide');
-          BOP_FDIV: opName := PChar('__op_divide');
-          BOP_EQ:  opName := PChar('__op_equal');
-          BOP_NE:  opName := PChar('__op_notequal');
-          BOP_LT:  opName := PChar('__op_lessthan');
-          BOP_LE:  opName := PChar('__op_lessthanorequal');
-          BOP_GT:  opName := PChar('__op_greaterthan');
-          BOP_GE:  opName := PChar('__op_greaterthanorequal');
-        else
-          opName := PChar('__op_add');
+        if Types[ltPeek].Kind = TY_RECORD then
+        begin
+          case op of
+            BOP_ADD: opName := PChar('__op_add');
+            BOP_SUB: opName := PChar('__op_subtract');
+            BOP_MUL: opName := PChar('__op_multiply');
+            BOP_DIV: opName := PChar('__op_intdivide');
+            BOP_FDIV: opName := PChar('__op_divide');
+            BOP_EQ:  opName := PChar('__op_equal');
+            BOP_NE:  opName := PChar('__op_notequal');
+            BOP_LT:  opName := PChar('__op_lessthan');
+            BOP_LE:  opName := PChar('__op_lessthanorequal');
+            BOP_GT:  opName := PChar('__op_greaterthan');
+            BOP_GE:  opName := PChar('__op_greaterthanorequal');
+          else
+            opName := PChar('__op_add');
+          end;
+          mName := PoolJoin2(Types[ltPeek].NameOff, opName, PoolAdd(PChar('')));
+          fnIdx := LookupFunc(mName);
+        end
+        else fnIdx := -1;
+        if (fnIdx < 0) and (UseFpcRt = 1) then
+        begin
+          case op of
+            BOP_ADD:  sIdx := 2;
+            BOP_SUB:  sIdx := 3;
+            BOP_MUL:  sIdx := 4;
+            BOP_DIV:  sIdx := 5;
+            BOP_MOD:  sIdx := 6;
+            BOP_FDIV: sIdx := 7;
+            BOP_EQ:   sIdx := 8;
+            BOP_NE:   sIdx := 9;
+            BOP_LT:   sIdx := 10;
+            BOP_LE:   sIdx := 11;
+            BOP_GT:   sIdx := 12;
+            BOP_GE:   sIdx := 13;
+            BOP_AND:  sIdx := 14;
+            BOP_OR:   sIdx := 15;
+            BOP_XOR:  sIdx := 16;
+            BOP_SHL:  sIdx := 17;
+            BOP_SHR:  sIdx := 18;
+          else sIdx := 0;
+          end;
+          if sIdx > 0 then
+          begin
+            fnIdx := LookupGlobalOp(sIdx, 2, ltPeek, rtPeek, -1);
+            if (fnIdx < 0) and (op = BOP_NE) then
+            begin
+              fnIdx := LookupGlobalOp(8, 2, ltPeek, rtPeek, -1);
+              if fnIdx >= 0 then
+              begin
+                Exprs[Exprs[eId].A].Next := Exprs[eId].B;
+                Exprs[Exprs[eId].B].Next := -1;
+                v := EmitDirectFuncCall(fnIdx, Exprs[eId].A, False, 0);
+                Exprs[Exprs[eId].A].Next := -1;
+                r := FreshReg();
+                SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+                SbStr(CurBodyBuf, PChar(' = cmp_eq.i8 ')); SbReg(CurBodyBuf, v.Reg); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
+                Result.Reg := r; Result.TyId := TID_BOOL; Result.IsAddr := 0; Result.AlignOvr := 0;
+                Exit;
+              end;
+            end;
+          end;
         end;
-        mName := PoolJoin2(Types[ltPeek].NameOff, opName, PoolAdd(PChar('')));
-        fnIdx := LookupFunc(mName);
         if fnIdx >= 0 then
         begin
           Exprs[Exprs[eId].A].Next := Exprs[eId].B;
@@ -9180,8 +13242,16 @@ begin
         end;
       end;
 
-      lv := EmitExpr(Exprs[eId].A);
-      rv := EmitExpr(Exprs[eId].B);
+      if (Types[rtPeek].Kind = TY_SET) and (Types[rtPeek].SetBytes > 8) and
+         (Exprs[Exprs[eId].A].Kind = EK_BRACKET_LIT) then
+        lv := EmitBracketLitAsJumboSet(Exprs[eId].A, rtPeek)
+      else
+        lv := EmitExpr(Exprs[eId].A);
+      if (Types[ltPeek].Kind = TY_SET) and (Types[ltPeek].SetBytes > 8) and
+         (Exprs[Exprs[eId].B].Kind = EK_BRACKET_LIT) then
+        rv := EmitBracketLitAsJumboSet(Exprs[eId].B, ltPeek)
+      else
+        rv := EmitExpr(Exprs[eId].B);
 
       { Set membership: x in s }
       if op = BOP_IN then
@@ -9211,13 +13281,54 @@ begin
         Exit;
       end;
 
-      { Set binary operations: +, *, -, =, <>, <=, >= }
-      if Types[ResolveType(lv.TyId)].Kind = TY_SET then
+      { Set binary operations: +, *, -, ><, =, <>, <=, >= }
+      if ((Types[ResolveType(lv.TyId)].Kind = TY_SET) or (Types[ResolveType(rv.TyId)].Kind = TY_SET) or
+          ((Exprs[Exprs[eId].A].Kind = EK_BRACKET_LIT) and (Types[ResolveType(rv.TyId)].Kind <> TY_DYNARR)) or
+          ((Exprs[Exprs[eId].B].Kind = EK_BRACKET_LIT) and (Types[ResolveType(lv.TyId)].Kind <> TY_DYNARR))) and
+         ((op = BOP_ADD) or (op = BOP_MUL) or (op = BOP_SUB) or (op = BOP_SYMDIF) or
+          (op = BOP_EQ) or (op = BOP_NE) or (op = BOP_LE) or (op = BOP_GE)) then
       begin
-        t := ResolveType(lv.TyId);
-        if Types[t].SetBytes > 8 then
+        if (Types[ResolveType(lv.TyId)].Kind = TY_SET) and (Types[ResolveType(lv.TyId)].SetBytes > 8) then
+          t := ResolveType(lv.TyId)
+        else if (Types[ResolveType(rv.TyId)].Kind = TY_SET) and (Types[ResolveType(rv.TyId)].SetBytes > 8) then
+          t := ResolveType(rv.TyId)
+        else if Types[ResolveType(lv.TyId)].Kind = TY_SET then
+          t := ResolveType(lv.TyId)
+        else if Types[ResolveType(rv.TyId)].Kind = TY_SET then
+          t := ResolveType(rv.TyId)
+        else
+          t := TID_U64;
+        if (Types[t].Kind = TY_SET) and (Types[t].SetBytes > 8) then
         begin
-          if (op = BOP_ADD) or (op = BOP_MUL) or (op = BOP_SUB) then
+          if lv.IsAddr = 0 then
+          begin
+            resSlot := EmitAlloca(Int64(Types[t].SetBytes), 8);
+            SbStr(CurBodyBuf, PChar('    memset ')); SbReg(CurBodyBuf, resSlot);
+            SbStr(CurBodyBuf, PChar(', 0, ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes));
+            SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+            if IsIntLike(lv.TyId) then
+            begin
+              lc := EmitCoerce(lv, TID_U64);
+              SbStr(CurBodyBuf, PChar('    store.i64 ')); SbReg(CurBodyBuf, lc.Reg);
+              SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, resSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+            end;
+            lv.Reg := resSlot; lv.TyId := t; lv.IsAddr := 1; lv.AlignOvr := 8;
+          end;
+          if rv.IsAddr = 0 then
+          begin
+            resSlot := EmitAlloca(Int64(Types[t].SetBytes), 8);
+            SbStr(CurBodyBuf, PChar('    memset ')); SbReg(CurBodyBuf, resSlot);
+            SbStr(CurBodyBuf, PChar(', 0, ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes));
+            SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+            if IsIntLike(rv.TyId) then
+            begin
+              rc := EmitCoerce(rv, TID_U64);
+              SbStr(CurBodyBuf, PChar('    store.i64 ')); SbReg(CurBodyBuf, rc.Reg);
+              SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, resSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+            end;
+            rv.Reg := resSlot; rv.TyId := t; rv.IsAddr := 1; rv.AlignOvr := 8;
+          end;
+          if (op = BOP_ADD) or (op = BOP_MUL) or (op = BOP_SUB) or (op = BOP_SYMDIF) then
           begin
             setSlot := EmitAlloca(Int64(Types[t].SetBytes), 8);
             if op = BOP_ADD then
@@ -9229,6 +13340,11 @@ begin
             begin
               EnsureLibcExtern(PChar('_SetInter'), PChar('.proc extern @_SetInter (%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"'));
               SbStr(CurBodyBuf, PChar('    call @_SetInter('));
+            end
+            else if op = BOP_SYMDIF then
+            begin
+              EnsureLibcExtern(PChar('_SetSymDiff'), PChar('.proc extern @_SetSymDiff (%d: ptr, %a: ptr, %b: ptr, %n: i32) : void, cc "c"'));
+              SbStr(CurBodyBuf, PChar('    call @_SetSymDiff('));
             end
             else
             begin
@@ -9279,6 +13395,11 @@ begin
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = and.i64 ')); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbNl(CurBodyBuf);
           Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
         end;
+        if op = BOP_SYMDIF then
+        begin
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = xor.i64 ')); SbReg(CurBodyBuf, lc.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbNl(CurBodyBuf);
+          Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0; Exit;
+        end;
         if op = BOP_SUB then
         begin
           r2 := FreshReg();
@@ -9325,6 +13446,52 @@ begin
         SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbStr(CurBodyBuf, PChar(', null)')); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := t; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
+      end;
+
+      { Char / ShortString <-> AnsiString coercions in + and comparisons }
+      if UseFpcRt = 1 then
+      begin
+        if ((Types[ResolveType(lv.TyId)].Kind = TY_STR) or (Types[ResolveType(lv.TyId)].Kind = TY_SHORTSTR) or
+            (Types[ResolveType(rv.TyId)].Kind = TY_STR) or (Types[ResolveType(rv.TyId)].Kind = TY_SHORTSTR) or
+            ((op = BOP_ADD) and (ResolveType(lv.TyId) = TID_CHAR) and (ResolveType(rv.TyId) = TID_CHAR))) then
+        begin
+          if op = BOP_ADD then
+          begin
+            lv := EmitCoerce(lv, TID_STR);
+            rv := EmitCoerce(rv, TID_STR);
+            Exit(EmitStrConcat(lv, rv));
+          end;
+          if (op = BOP_EQ) or (op = BOP_NE) or (op = BOP_LT) or
+             (op = BOP_LE) or (op = BOP_GT) or (op = BOP_GE) then
+          begin
+            if (Types[ResolveType(lv.TyId)].Kind = TY_U8) and (Exprs[Exprs[eId].B].Kind = EK_STR) and (Exprs[Exprs[eId].B].IVal = 1) then
+              rv := EmitCoerce(rv, TID_U8)
+            else if (Types[ResolveType(rv.TyId)].Kind = TY_U8) and (Exprs[Exprs[eId].A].Kind = EK_STR) and (Exprs[Exprs[eId].A].IVal = 1) then
+              lv := EmitCoerce(lv, TID_U8)
+            else
+            begin
+              lv := EmitCoerce(lv, TID_STR);
+              rv := EmitCoerce(rv, TID_STR);
+              EnsureLibcExtern(PChar('fpc_pir_ansi_cmp'), PChar('.proc extern @fpc_pir_ansi_cmp (%a: ptr, %b: ptr) : i32, cc "c"'));
+              r2 := FreshReg(); r := FreshReg();
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+              SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_cmp(')); SbReg(CurBodyBuf, lv.Reg);
+              SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              case op of
+                BOP_EQ: SbStr(CurBodyBuf, PChar(' = cmp_eq.i32 '));
+                BOP_NE: SbStr(CurBodyBuf, PChar(' = cmp_ne.i32 '));
+                BOP_LT: SbStr(CurBodyBuf, PChar(' = cmp_lt_s.i32 '));
+                BOP_LE: SbStr(CurBodyBuf, PChar(' = cmp_le_s.i32 '));
+                BOP_GT: SbStr(CurBodyBuf, PChar(' = cmp_gt_s.i32 '));
+                BOP_GE: SbStr(CurBodyBuf, PChar(' = cmp_ge_s.i32 '));
+              end;
+              SbReg(CurBodyBuf, r2); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
+              Result.Reg := r; Result.TyId := TID_BOOL; Result.IsAddr := 0; Result.AlignOvr := 0;
+              Exit;
+            end;
+          end;
+        end;
       end;
 
       { Char <-> String coercions in + and comparisons }
@@ -9431,6 +13598,33 @@ begin
         SbStr(CurBodyBuf, PChar(' = ptr_add.i64 ')); SbReg(CurBodyBuf, lv.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r2); SbNl(CurBodyBuf);
         Result.Reg := r; Result.TyId := lv.TyId; Result.IsAddr := 0; Result.AlignOvr := 0;
+        Exit;
+      end;
+
+      { Pointer difference p1 - p2 }
+      if IsPtrLike(lv.TyId) and IsPtrLike(rv.TyId) and (op = BOP_SUB) then
+      begin
+        lc := EmitCoerce(lv, TID_I64);
+        rc := EmitCoerce(rv, TID_I64);
+        r := FreshReg();
+        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+        SbStr(CurBodyBuf, PChar(' = sub.i64 ')); SbReg(CurBodyBuf, lc.Reg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, rc.Reg); SbNl(CurBodyBuf);
+        elSz := 1;
+        if (Types[ResolveType(lv.TyId)].Kind = TY_PTR) and (Types[ResolveType(lv.TyId)].ElemTy >= 0) then
+        begin
+          elTy := ResolveType(Types[ResolveType(lv.TyId)].ElemTy);
+          if Types[elTy].Size > 1 then elSz := Types[elTy].Size;
+        end;
+        if elSz > 1 then
+        begin
+          r2 := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+          SbStr(CurBodyBuf, PChar(' = sdiv.i64 ')); SbReg(CurBodyBuf, r);
+          SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbNl(CurBodyBuf);
+          r := r2;
+        end;
+        Result.Reg := r; Result.TyId := TID_I64; Result.IsAddr := 0; Result.AlignOvr := 0;
         Exit;
       end;
 
@@ -9615,6 +13809,7 @@ begin
   begin
     if hasVal then
     begin
+      rv := EmitCoerce(rv, CurRetTy);
       sz := Types[CurRetTy].Size;
       al := Types[CurRetTy].Align;
       if al < 1 then al := 1;
@@ -9666,10 +13861,11 @@ var
   lv, rv, cond, scrut, loV, hiV, pv, curV, hiLoadV, baseV: TVal;
   armBlks: array[0..127] of Int32;
   firstEntry: Boolean;
-  cv, loC, hiC, elSz: Int64;
+  cv, loC, hiC, elSz, vHi: Int64;
   varExpr: Int32;
 begin
-  if (sId < 0) or (BlockTerm = 1) then Exit;
+  if sId < 0 then Exit;
+  if (BlockTerm = 1) and (Stmts[sId].Kind <> SK_LABEL) and (Stmts[sId].Kind <> SK_BLOCK) then Exit;
 
   case Stmts[sId].Kind of
     SK_NOP: Exit;
@@ -9677,7 +13873,7 @@ begin
     SK_BLOCK:
     begin
       cur := Stmts[sId].S1;
-      while (cur >= 0) and (BlockTerm = 0) do
+      while cur >= 0 do
       begin
         EmitStmt(cur);
         cur := Stmts[cur].Next;
@@ -9739,10 +13935,31 @@ begin
 
     SK_ASSIGN:
     begin
-      { Class property setter: obj.Prop := rhs }
+      { Class/record/object property setter: obj.Prop := rhs }
       if Exprs[Stmts[sId].E1].Kind = EK_FIELD then
       begin
         t := InferExprType(Exprs[Stmts[sId].E1].A);
+        if (Types[t].Kind = TY_RECORD) or (Types[t].Kind = TY_OBJECT) then
+        begin
+          vIdx := FindClassProp(t, Exprs[Stmts[sId].E1].CanonOff);
+          if (vIdx >= 0) and (Props[vIdx].WriteOff >= 0) then
+          begin
+            baseV := EmitLValue(Exprs[Stmts[sId].E1].A);
+            r := FindRecordField(t, Props[vIdx].WriteOff);
+            if r >= 0 then
+            begin
+              rv := EmitExpr(Stmts[sId].E2);
+              EmitStore(EmitPtrOffset(baseV.Reg, Fields[r].Offset), Fields[r].TyId, rv, 0);
+              Exit;
+            end;
+            r2 := LookupFuncOverload(PoolJoin2(Types[t].NameOff, PChar('__'), Props[vIdx].WriteOff), 2, Stmts[sId].E2);
+            if r2 >= 0 then
+            begin
+              EmitDirectFuncCall(r2, Stmts[sId].E2, True, baseV.Reg);
+              Exit;
+            end;
+          end;
+        end;
         if Types[t].Kind = TY_CLASS then
         begin
           vIdx := FindClassProp(t, Exprs[Stmts[sId].E1].CanonOff);
@@ -9765,12 +13982,42 @@ begin
           end;
         end;
       end;
+      { Active `with` property setter: Prop := val }
+      firstEntry := False;
+      if Exprs[Stmts[sId].E1].Kind = EK_IDENT then
+      begin
+        i := WithCount - 1;
+        while i >= 0 do
+        begin
+          t := WithTy[i];
+          if FindRecordField(t, Exprs[Stmts[sId].E1].CanonOff) >= 0 then begin firstEntry := True; Break; end;
+          vIdx := FindClassProp(t, Exprs[Stmts[sId].E1].CanonOff);
+          if (vIdx >= 0) and (Props[vIdx].IdxTyId < 0) and (Props[vIdx].WriteOff >= 0) then
+          begin
+            baseV := EmitLoad(WithSlot[i], TID_PTR_VOID, 8);
+            r := FindRecordField(t, Props[vIdx].WriteOff);
+            if r >= 0 then
+            begin
+              rv := EmitExpr(Stmts[sId].E2);
+              EmitStore(EmitPtrOffset(baseV.Reg, Fields[r].Offset), Fields[r].TyId, rv, 0);
+              Exit;
+            end;
+            r2 := FindClassMethodInChain(t, Props[vIdx].WriteOff, 1);
+            if r2 >= 0 then
+            begin
+              EmitDirectFuncCall(r2, Stmts[sId].E2, True, baseV.Reg);
+              Exit;
+            end;
+          end;
+          i := i - 1;
+        end;
+      end;
       { Implicit Self property setter inside class method }
-      if (Exprs[Stmts[sId].E1].Kind = EK_IDENT) and (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) and
+      if (not firstEntry) and (Exprs[Stmts[sId].E1].Kind = EK_IDENT) and (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) and
          (LookupLocalSym(Exprs[Stmts[sId].E1].CanonOff) < 0) and (FindRecordField(CurOwnerTy, Exprs[Stmts[sId].E1].CanonOff) < 0) then
       begin
         vIdx := FindClassProp(CurOwnerTy, Exprs[Stmts[sId].E1].CanonOff);
-        if (vIdx >= 0) and (Props[vIdx].WriteOff >= 0) then
+        if (vIdx >= 0) and (Props[vIdx].IdxTyId < 0) and (Props[vIdx].WriteOff >= 0) then
         begin
           baseV := EmitLoad(CurSelfReg, CurOwnerTy, 8);
           r := FindRecordField(CurOwnerTy, Props[vIdx].WriteOff);
@@ -9788,9 +14035,79 @@ begin
           end;
         end;
       end;
-      { Indexed property setter: obj.Strings[I] := val or obj[I] := val }
+      { Indexed property setter: obj[i, j] := val or Items[I] := val or obj.Strings[I] := val or obj[I] := val }
       if Exprs[Stmts[sId].E1].Kind = EK_INDEX then
       begin
+        if Exprs[Exprs[Stmts[sId].E1].A].Kind = EK_INDEX then
+        begin
+          t := InferExprType(Exprs[Exprs[Stmts[sId].E1].A].A);
+          if Types[t].Kind = TY_CLASS then
+          begin
+            vIdx := FindClassDefaultProp(t);
+            if (vIdx >= 0) and (Props[vIdx].WriteOff >= 0) then
+            begin
+              r2 := FindClassMethodInChain(t, Props[vIdx].WriteOff, 3);
+              if r2 >= 0 then
+              begin
+                baseV := EmitExpr(Exprs[Exprs[Stmts[sId].E1].A].A);
+                Exprs[Exprs[Exprs[Stmts[sId].E1].A].B].Next := Exprs[Stmts[sId].E1].B;
+                Exprs[Exprs[Stmts[sId].E1].B].Next := Stmts[sId].E2;
+                Exprs[Stmts[sId].E2].Next := -1;
+                EmitDirectFuncCall(r2, Exprs[Exprs[Stmts[sId].E1].A].B, True, baseV.Reg);
+                Exprs[Exprs[Exprs[Stmts[sId].E1].A].B].Next := -1;
+                Exprs[Exprs[Stmts[sId].E1].B].Next := -1;
+                Exit;
+              end;
+            end;
+          end;
+        end;
+        if Exprs[Exprs[Stmts[sId].E1].A].Kind = EK_IDENT then
+        begin
+          i := WithCount - 1;
+          while i >= 0 do
+          begin
+            t := WithTy[i];
+            if (Types[t].Kind = TY_CLASS) and (FindRecordField(t, Exprs[Exprs[Stmts[sId].E1].A].CanonOff) < 0) then
+            begin
+              vIdx := FindClassProp(t, Exprs[Exprs[Stmts[sId].E1].A].CanonOff);
+              if (vIdx >= 0) and (Props[vIdx].WriteOff >= 0) then
+              begin
+                r2 := FindClassMethodInChain(t, Props[vIdx].WriteOff, 2);
+                if r2 >= 0 then
+                begin
+                  baseV := EmitLoad(WithSlot[i], TID_PTR_VOID, 8);
+                  Exprs[Exprs[Stmts[sId].E1].B].Next := Stmts[sId].E2;
+                  Exprs[Stmts[sId].E2].Next := -1;
+                  EmitDirectFuncCall(r2, Exprs[Stmts[sId].E1].B, True, baseV.Reg);
+                  Exprs[Exprs[Stmts[sId].E1].B].Next := -1;
+                  Exit;
+                end;
+              end;
+            end;
+            i := i - 1;
+          end;
+        end;
+        if (Exprs[Exprs[Stmts[sId].E1].A].Kind = EK_IDENT) and (CurOwnerTy >= 0) and (Types[CurOwnerTy].Kind = TY_CLASS) then
+        begin
+          if (LookupLocalSym(Exprs[Exprs[Stmts[sId].E1].A].CanonOff) < 0) and
+             (FindRecordField(CurOwnerTy, Exprs[Exprs[Stmts[sId].E1].A].CanonOff) < 0) then
+          begin
+            vIdx := FindClassProp(CurOwnerTy, Exprs[Exprs[Stmts[sId].E1].A].CanonOff);
+            if (vIdx >= 0) and (Props[vIdx].WriteOff >= 0) then
+            begin
+              r2 := FindClassMethodInChain(CurOwnerTy, Props[vIdx].WriteOff, 2);
+              if r2 >= 0 then
+              begin
+                baseV := EmitLoad(CurSelfReg, CurOwnerTy, 8);
+                Exprs[Exprs[Stmts[sId].E1].B].Next := Stmts[sId].E2;
+                Exprs[Stmts[sId].E2].Next := -1;
+                EmitDirectFuncCall(r2, Exprs[Stmts[sId].E1].B, True, baseV.Reg);
+                Exprs[Exprs[Stmts[sId].E1].B].Next := -1;
+                Exit;
+              end;
+            end;
+          end;
+        end;
         if Exprs[Exprs[Stmts[sId].E1].A].Kind = EK_FIELD then
         begin
           t := InferExprType(Exprs[Exprs[Stmts[sId].E1].A].A);
@@ -9889,7 +14206,16 @@ begin
     end;
 
     SK_EXPR:
-      EmitExpr(Stmts[sId].E1);
+    begin
+      if (Stmts[sId].E1 >= 0) and (Exprs[Stmts[sId].E1].Kind = EK_IDENT) and
+         OffEqStr(Exprs[Stmts[sId].E1].CanonOff, PChar('fail')) then
+      begin
+        rv.Reg := 0; rv.TyId := TID_VOID; rv.IsAddr := 0; rv.AlignOvr := 0;
+        EmitReturnVal(False, rv);
+      end
+      else
+        EmitExpr(Stmts[sId].E1);
+    end;
 
     SK_IF:
     begin
@@ -10001,8 +14327,8 @@ begin
     SK_FOR:
     begin
       isDown := Stmts[sId].Flag;
-      loV := EmitCoerce(EmitExpr(Stmts[sId].E1), TID_I64);
-      hiV := EmitCoerce(EmitExpr(Stmts[sId].E2), TID_I64);
+      loV := EmitOrdinalExpr(Stmts[sId].E1, TID_I64);
+      hiV := EmitOrdinalExpr(Stmts[sId].E2, TID_I64);
 
       { Hygienic temp slots for current counter and bound }
       curSlot := EmitAlloca(8, 8);
@@ -10061,9 +14387,110 @@ begin
 
     SK_FORIN:
     begin
-      t := ResolveType(InferExprType(Stmts[sId].E1));
       varExpr := NewExpr(EK_IDENT, Stmts[sId].Line);
       Exprs[varExpr].CanonOff := Stmts[sId].NameOff;
+      { for x in EnumOrSubrangeType do }
+      if (Exprs[Stmts[sId].E1].Kind = EK_IDENT) and (not IsValueIdent(Exprs[Stmts[sId].E1].CanonOff)) then
+      begin
+        t := LookupTypeByName(Exprs[Stmts[sId].E1].CanonOff);
+        if (t >= 0) and ((Types[t].Kind = TY_SUBRANGE) or (Types[t].Kind = TY_ENUM) or (Types[t].Kind = TY_BOOL) or (Types[t].Kind = TY_U8)) then
+        begin
+          if Types[t].Kind = TY_SUBRANGE then
+          begin
+            vHi := Types[t].ArrLo;
+            elSz := Types[t].ArrLo + Types[t].ArrLen - 1;
+          end
+          else if Types[t].Kind = TY_BOOL then
+          begin
+            vHi := 0; elSz := 1;
+          end
+          else if Types[t].Kind = TY_U8 then
+          begin
+            vHi := 0; elSz := 255;
+          end
+          else
+          begin
+            vHi := 9223372036854775807; elSz := -9223372036854775807;
+            for r := 0 to ConstCount - 1 do
+            begin
+              if Consts[r].TyId = t then
+              begin
+                if Consts[r].IVal < vHi then vHi := Consts[r].IVal;
+                if Consts[r].IVal > elSz then elSz := Consts[r].IVal;
+              end;
+            end;
+            if elSz < vHi then begin vHi := 0; elSz := -1; end;
+          end;
+          curSlot := EmitAlloca(8, 8);
+          SbStr(CurBodyBuf, PChar('    store.i64 ')); SbInt(CurBodyBuf, vHi); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, curSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+          condB := FreshBlk(); bodyB := FreshBlk(); exitB := FreshBlk();
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+          EmitLabel(condB);
+          curV := EmitLoad(curSlot, TID_I64, 8);
+          cmpReg := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(' = cmp_le_s.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, elSz); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, cmpReg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+          if LoopDepth < MAX_LOOPS then begin Loops[LoopDepth].BreakBlk := exitB; Loops[LoopDepth].ContBlk := condB; LoopDepth := LoopDepth + 1; end;
+          EmitLabel(bodyB);
+          lv := EmitLValue(varExpr);
+          EmitStore(lv.Reg, lv.TyId, curV, lv.AlignOvr);
+          stepReg := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, stepReg); SbStr(CurBodyBuf, PChar(' = add.i64 ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(', 1')); SbNl(CurBodyBuf);
+          rv.Reg := stepReg; rv.TyId := TID_I64; rv.IsAddr := 0; rv.AlignOvr := 0;
+          EmitStore(curSlot, TID_I64, rv, 8);
+          EmitStmt(Stmts[sId].S1);
+          if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
+          if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
+          EmitLabel(exitB);
+          Exit;
+        end;
+      end;
+      t := ResolveType(InferExprType(Stmts[sId].E1));
+      { Class enumerator: GetEnumerator / MoveNext / Current }
+      if Types[t].Kind = TY_CLASS then
+      begin
+        r := FindClassMethodInChain(t, PoolAdd(PChar('getenumerator')), 0);
+        if r >= 0 then
+        begin
+          baseV := EmitExpr(Stmts[sId].E1);
+          curV := EmitDirectFuncCall(r, -1, True, baseV.Reg);
+          elTy := ResolveType(curV.TyId);
+          r2 := FindClassMethodInChain(elTy, PoolAdd(PChar('movenext')), 0);
+          condB := FreshBlk(); bodyB := FreshBlk(); exitB := FreshBlk();
+          SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf);
+          EmitLabel(condB);
+          if r2 >= 0 then
+          begin
+            pv := EmitCoerce(EmitDirectFuncCall(r2, -1, True, curV.Reg), TID_BOOL);
+            SbStr(CurBodyBuf, PChar('    br ')); SbReg(CurBodyBuf, pv.Reg); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(bodyB)); SbStr(CurBodyBuf, PChar(', L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(exitB)); SbNl(CurBodyBuf);
+          end;
+          if LoopDepth < MAX_LOOPS then begin Loops[LoopDepth].BreakBlk := exitB; Loops[LoopDepth].ContBlk := condB; LoopDepth := LoopDepth + 1; end;
+          EmitLabel(bodyB);
+          vIdx := FindClassProp(elTy, PoolAdd(PChar('current')));
+          if (vIdx >= 0) and (Props[vIdx].ReadOff >= 0) then
+          begin
+            r := FindRecordField(elTy, Props[vIdx].ReadOff);
+            if r >= 0 then
+              pv := EmitLoad(EmitPtrOffset(curV.Reg, Fields[r].Offset), Fields[r].TyId, 0)
+            else
+            begin
+              r := FindClassMethodInChain(elTy, Props[vIdx].ReadOff, 0);
+              if r >= 0 then pv := EmitDirectFuncCall(r, -1, True, curV.Reg);
+            end;
+            lv := EmitLValue(varExpr);
+            EmitStore(lv.Reg, lv.TyId, pv, lv.AlignOvr);
+          end;
+          EmitStmt(Stmts[sId].S1);
+          if BlockTerm = 0 then begin SbStr(CurBodyBuf, PChar('    jmp L')); SbInt(CurBodyBuf, Int64(condB)); SbNl(CurBodyBuf); end;
+          if LoopDepth > 0 then LoopDepth := LoopDepth - 1;
+          EmitLabel(exitB);
+          Exit;
+        end;
+      end;
       if Types[t].Kind = TY_SET then
       begin
         baseV := EmitExpr(Stmts[sId].E1);
@@ -10085,10 +14512,18 @@ begin
         EmitStore(curSlot, TID_I64, rv, 8);
         if Types[t].SetBytes > 8 then
         begin
-          EnsureLibcExtern(PChar('_SetIn'), PChar('.proc extern @_SetIn (%s: ptr, %o: i32, %n: i32) : i32, cc "c"'));
-          pv := EmitCoerce(curV, TID_I32);
           r := FreshReg(); bitReg := FreshReg();
-          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_SetIn(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, pv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          if UseFpcRt = 1 then
+          begin
+            EnsureLibcExtern(PChar('fpc_pir_set_in'), PChar('.proc extern @fpc_pir_set_in (%s: ptr, %e: i64) : i32, cc "c"'));
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @fpc_pir_set_in(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, curV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end
+          else
+          begin
+            EnsureLibcExtern(PChar('_SetIn'), PChar('.proc extern @_SetIn (%s: ptr, %o: i32, %n: i32) : i32, cc "c"'));
+            pv := EmitCoerce(curV, TID_I32);
+            SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(' = call @_SetIn(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, pv.Reg); SbStr(CurBodyBuf, PChar(', ')); SbInt(CurBodyBuf, Int64(Types[t].SetBytes)); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+          end;
           SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, bitReg); SbStr(CurBodyBuf, PChar(' = cmp_ne.i32 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
         end
         else
@@ -10122,15 +14557,30 @@ begin
       begin
         baseV := EmitExpr(Stmts[sId].E1);
         elTy := ResolveType(Types[t].ElemTy);
-        EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
         cntReg := FreshReg();
-        SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        if UseFpcRt = 1 then
+        begin
+          EnsureLibcExtern(PChar('fpc_pir_dynarr_len'), PChar('.proc extern @fpc_pir_dynarr_len (%p: ptr) : i64, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @fpc_pir_dynarr_len(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        end
+        else
+        begin
+          EnsureLibcExtern(PChar('_DynArrayLength'), PChar('.proc extern @_DynArrayLength (%p: ptr) : i64, cc "c"'));
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @_DynArrayLength(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        end;
       end
       else
       begin
         baseV := EmitExpr(Stmts[sId].E1);
         elTy := TID_U8;
-        if UseBlaiseRt = 1 then
+        if UseFpcRt = 1 then
+        begin
+          baseV := EmitCoerce(baseV, TID_STR);
+          EnsureLibcExtern(PChar('fpc_pir_ansi_len'), PChar('.proc extern @fpc_pir_ansi_len (%s: ptr) : i64, cc "c"'));
+          cntReg := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, cntReg); SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_len(')); SbReg(CurBodyBuf, baseV.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+        end
+        else if UseBlaiseRt = 1 then
         begin
           EnsureLibcExtern(PChar('_StringLength'), PChar('.proc extern @_StringLength (%s: ptr) : i64, cc "c"'));
           cntReg := FreshReg();
@@ -10179,9 +14629,14 @@ begin
     SK_CASE:
     begin
       scrut := EmitExpr(Stmts[sId].E1);
-      if Types[ResolveType(scrut.TyId)].Kind = TY_STR then
+      if (Types[ResolveType(scrut.TyId)].Kind = TY_STR) or (Types[ResolveType(scrut.TyId)].Kind = TY_SHORTSTR) then
       begin
-        if UseBlaiseRt = 1 then
+        if UseFpcRt = 1 then
+        begin
+          scrut := EmitCoerce(scrut, TID_STR);
+          EnsureLibcExtern(PChar('fpc_pir_ansi_cmp'), PChar('.proc extern @fpc_pir_ansi_cmp (%a: ptr, %b: ptr) : i32, cc "c"'));
+        end
+        else if UseBlaiseRt = 1 then
           EnsureLibcExtern(PChar('_StringEquals'), PChar('.proc extern @_StringEquals (%a: ptr, %b: ptr) : i32, cc "c"'))
         else
           EnsureLibcExtern(PChar('strcmp'), PChar('.proc extern @strcmp (%a: ptr, %b: ptr) : i32, cc "c"'));
@@ -10197,7 +14652,16 @@ begin
             pv := EmitExpr(CasePats[pat].LoExpr);
             r := FreshReg(); r2 := FreshReg();
             if CasePats[pat].Next >= 0 then chkNext := FreshBlk() else chkNext := nextB;
-            if UseBlaiseRt = 1 then
+            if UseFpcRt = 1 then
+            begin
+              pv := EmitCoerce(pv, TID_STR);
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
+              SbStr(CurBodyBuf, PChar(' = call @fpc_pir_ansi_cmp(')); SbReg(CurBodyBuf, scrut.Reg);
+              SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, pv.Reg); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
+              SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
+              SbStr(CurBodyBuf, PChar(' = cmp_eq.i32 ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(', 0')); SbNl(CurBodyBuf);
+            end
+            else if UseBlaiseRt = 1 then
             begin
               SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
               SbStr(CurBodyBuf, PChar(' = call @_StringEquals(')); SbReg(CurBodyBuf, scrut.Reg);
@@ -10421,7 +14885,14 @@ begin
         r := FreshReg(); r2 := FreshReg(); cmpReg := FreshReg();
         condB := FreshBlk(); nextB := FreshBlk();
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r);
-        SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+        if UseFpcRt = 1 then
+        begin
+          SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+        end
+        else
+        begin
+          SbStr(CurBodyBuf, PChar(' = addr @typeinfo_')); SbInt(CurBodyBuf, Int64(t)); SbNl(CurBodyBuf);
+        end;
         SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, r2);
         SbStr(CurBodyBuf, PChar(' = call @_IsInstance(')); SbReg(CurBodyBuf, pv.Reg);
         SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, r); SbStr(CurBodyBuf, PChar(')')); SbNl(CurBodyBuf);
@@ -10502,6 +14973,63 @@ begin
         SbStr(CurBodyBuf, PChar('    unreachable')); SbNl(CurBodyBuf);
         BlockTerm := 1;
       end;
+    end;
+
+    SK_WITH:
+    begin
+      t := ResolveType(InferExprType(Stmts[sId].E1));
+      if Types[t].Kind = TY_CLASS then
+        rv := EmitExpr(Stmts[sId].E1)
+      else if (Exprs[Stmts[sId].E1].Kind = EK_IDENT) or (Exprs[Stmts[sId].E1].Kind = EK_FIELD) or
+              (Exprs[Stmts[sId].E1].Kind = EK_INDEX) or (Exprs[Stmts[sId].E1].Kind = EK_DEREF) then
+        rv := EmitLValue(Stmts[sId].E1)
+      else
+        rv := EmitExpr(Stmts[sId].E1);
+      t := ResolveType(rv.TyId);
+      if (Types[t].Kind = TY_PTR) and (Types[t].ElemTy >= 0) then
+        t := ResolveType(Types[t].ElemTy);
+      slot := EmitAlloca(8, 8);
+      SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, rv.Reg);
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, slot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+      if WithCount < 16 then
+      begin
+        WithSlot[WithCount] := slot;
+        WithTy[WithCount] := t;
+        WithCount := WithCount + 1;
+        EmitStmt(Stmts[sId].S1);
+        WithCount := WithCount - 1;
+      end
+      else
+        EmitStmt(Stmts[sId].S1);
+    end;
+
+    SK_LABEL:
+    begin
+      if BlockTerm = 0 then
+      begin
+        SbStr(CurBodyBuf, PChar('    jmp L_u_'));
+        SbInt(CurBodyBuf, Int64(CurFuncIdx)); SbChar(CurBodyBuf, 95);
+        if Stmts[sId].Flag >= 0 then SbInt(CurBodyBuf, Int64(Stmts[sId].Flag))
+        else SbStr(CurBodyBuf, PoolAt(Stmts[sId].NameOff));
+        SbNl(CurBodyBuf);
+      end;
+      SbStr(CurBodyBuf, PChar('L_u_'));
+      SbInt(CurBodyBuf, Int64(CurFuncIdx)); SbChar(CurBodyBuf, 95);
+      if Stmts[sId].Flag >= 0 then SbInt(CurBodyBuf, Int64(Stmts[sId].Flag))
+      else SbStr(CurBodyBuf, PoolAt(Stmts[sId].NameOff));
+      SbChar(CurBodyBuf, 58); SbNl(CurBodyBuf);
+      BlockTerm := 0;
+      EmitStmt(Stmts[sId].S1);
+    end;
+
+    SK_GOTO:
+    begin
+      SbStr(CurBodyBuf, PChar('    jmp L_u_'));
+      SbInt(CurBodyBuf, Int64(CurFuncIdx)); SbChar(CurBodyBuf, 95);
+      if Stmts[sId].Flag >= 0 then SbInt(CurBodyBuf, Int64(Stmts[sId].Flag))
+      else SbStr(CurBodyBuf, PoolAt(Stmts[sId].NameOff));
+      SbNl(CurBodyBuf);
+      BlockTerm := 1;
     end;
 
     SK_EXIT:
@@ -10647,16 +15175,570 @@ begin
   end;
 end;
 
+function EvalConstStr(eId: Int32; var sb: TStrBuf): Boolean;
+var
+  cId, a: Int32;
+  v64: Int64;
+begin
+  if eId < 0 then Exit(False);
+  case Exprs[eId].Kind of
+    EK_STR:
+    begin
+      if (Exprs[eId].TextOff >= 0) and (Exprs[eId].IVal > 0) then
+        SbStrN(sb, PoolAt(Exprs[eId].TextOff), Exprs[eId].IVal);
+      Exit(True);
+    end;
+    EK_IDENT:
+    begin
+      cId := LookupConst(Exprs[eId].CanonOff);
+      if cId >= 0 then
+      begin
+        ResolveConst(cId);
+        if Consts[cId].ValKind = 2 then
+        begin
+          if (Consts[cId].StrOff >= 0) and (Consts[cId].StrLen > 0) then
+            SbStrN(sb, PoolAt(Consts[cId].StrOff), Int64(Consts[cId].StrLen));
+          Exit(True);
+        end;
+      end;
+      Exit(False);
+    end;
+    EK_FIELD:
+    begin
+      cId := LookupConst(Exprs[eId].CanonOff);
+      if cId >= 0 then
+      begin
+        ResolveConst(cId);
+        if Consts[cId].ValKind = 2 then
+        begin
+          if (Consts[cId].StrOff >= 0) and (Consts[cId].StrLen > 0) then
+            SbStrN(sb, PoolAt(Consts[cId].StrOff), Int64(Consts[cId].StrLen));
+          Exit(True);
+        end;
+      end;
+      Exit(False);
+    end;
+    EK_BINOP:
+    begin
+      if Exprs[eId].Op = BOP_ADD then
+      begin
+        if EvalConstStr(Exprs[eId].A, sb) then
+        begin
+          EvalConstStr(Exprs[eId].B, sb);
+          Exit(True);
+        end;
+      end;
+      Exit(False);
+    end;
+    EK_CALL:
+    begin
+      a := Exprs[eId].A;
+      if (a >= 0) and (Exprs[a].Kind = EK_IDENT) and (Exprs[eId].B >= 0) then
+      begin
+        if OffEqStr(Exprs[a].CanonOff, PChar('chr')) then
+        begin
+          v64 := EvalConstInt(Exprs[eId].B);
+          SbChar(sb, Byte(v64 and 255));
+          Exit(True);
+        end;
+        if OffEqStr(Exprs[a].CanonOff, PChar('pchar')) or OffEqStr(Exprs[a].CanonOff, PChar('pansichar')) or
+           OffEqStr(Exprs[a].CanonOff, PChar('ansistring')) or OffEqStr(Exprs[a].CanonOff, PChar('shortstring')) then
+          Exit(EvalConstStr(Exprs[eId].B, sb));
+      end;
+      Exit(False);
+    end;
+  end;
+  Result := False;
+end;
+
+procedure PreInternConstExpr(tyId, eId: Int32);
+var
+  t, elTy, it, f, off: Int32;
+  sb: TStrBuf;
+begin
+  if (eId < 0) or (tyId < 0) then Exit;
+  t := ResolveType(tyId);
+  case Types[t].Kind of
+    TY_ARRAY:
+    begin
+      elTy := ResolveType(Types[t].ElemTy);
+      if Exprs[eId].Kind = EK_PAREN_LIT then
+      begin
+        it := Exprs[eId].B;
+        while it >= 0 do
+        begin
+          PreInternConstExpr(elTy, it);
+          it := Exprs[it].Next;
+        end;
+      end;
+    end;
+    TY_RECORD, TY_OBJECT:
+    begin
+      if Exprs[eId].Kind = EK_REC_LIT then
+      begin
+        it := Exprs[eId].B;
+        while it >= 0 do
+        begin
+          f := FindRecordField(t, Exprs[it].CanonOff);
+          if f >= 0 then PreInternConstExpr(Fields[f].TyId, Exprs[it].A);
+          it := Exprs[it].Next;
+        end;
+      end;
+    end;
+    TY_STR, TY_PTR:
+    begin
+      SbInit(sb);
+      if EvalConstStr(eId, sb) then
+      begin
+        if (sb.Len > 0) or (Types[t].Kind = TY_PTR) then
+        begin
+          off := PoolAddN(sb.Data, sb.Len);
+          InternStrLitN(off, sb.Len);
+        end;
+      end;
+      FreeMem(Pointer(sb.Data));
+    end;
+  end;
+end;
+
+procedure EvalConstSetBits(eId: Int32; bits: PChar);
+var
+  it, cId, i: Int32;
+  lo, hi, v: Int64;
+  subB: array[0..31] of Byte;
+begin
+  if eId < 0 then Exit;
+  case Exprs[eId].Kind of
+    EK_BRACKET_LIT:
+    begin
+      it := Exprs[eId].B;
+      while it >= 0 do
+      begin
+        if Exprs[it].Kind = EK_RANGE then
+        begin
+          lo := EvalConstInt(Exprs[it].A);
+          hi := EvalConstInt(Exprs[it].B);
+          if lo < 0 then lo := 0;
+          if hi > 255 then hi := 255;
+          v := lo;
+          while v <= hi do
+          begin
+            bits[v shr 3] := bits[v shr 3] or Byte(1 shl (v and 7));
+            v := v + 1;
+          end;
+        end
+        else
+        begin
+          v := EvalConstInt(it);
+          if (v >= 0) and (v <= 255) then
+            bits[v shr 3] := bits[v shr 3] or Byte(1 shl (v and 7));
+        end;
+        it := Exprs[it].Next;
+      end;
+    end;
+    EK_BINOP:
+    begin
+      if Exprs[eId].Op = BOP_ADD then
+      begin
+        EvalConstSetBits(Exprs[eId].A, bits);
+        EvalConstSetBits(Exprs[eId].B, bits);
+      end
+      else if Exprs[eId].Op = BOP_SUB then
+      begin
+        EvalConstSetBits(Exprs[eId].A, bits);
+        for i := 0 to 31 do subB[i] := 0;
+        EvalConstSetBits(Exprs[eId].B, PChar(@subB[0]));
+        for i := 0 to 31 do bits[i] := bits[i] and (not subB[i]);
+      end
+      else if Exprs[eId].Op = BOP_MUL then
+      begin
+        EvalConstSetBits(Exprs[eId].A, bits);
+        for i := 0 to 31 do subB[i] := 0;
+        EvalConstSetBits(Exprs[eId].B, PChar(@subB[0]));
+        for i := 0 to 31 do bits[i] := bits[i] and subB[i];
+      end
+      else if Exprs[eId].Op = BOP_SYMDIF then
+      begin
+        EvalConstSetBits(Exprs[eId].A, bits);
+        for i := 0 to 31 do subB[i] := 0;
+        EvalConstSetBits(Exprs[eId].B, PChar(@subB[0]));
+        for i := 0 to 31 do bits[i] := bits[i] xor subB[i];
+      end;
+    end;
+    EK_IDENT, EK_FIELD:
+    begin
+      cId := LookupConst(Exprs[eId].CanonOff);
+      if (cId >= 0) and (Consts[cId].ExprId >= 0) then
+        EvalConstSetBits(Consts[cId].ExprId, bits);
+    end;
+  end;
+end;
+
+procedure EmitEscapedBytes(var sb: TStrBuf; s: PChar; slen: Int64);
+var
+  k: Int64;
+  c: Byte;
+  hex: array[0..7] of Byte;
+begin
+  for k := 0 to slen - 1 do
+  begin
+    c := s[k];
+    if c = 10 then SbStr(sb, PChar('\n'))
+    else if c = 13 then SbStr(sb, PChar('\r'))
+    else if c = 9 then SbStr(sb, PChar('\t'))
+    else if c = 92 then SbStr(sb, PChar('\\'))
+    else if c = 34 then SbStr(sb, PChar('\"'))
+    else if (c < 32) or (c >= 127) then
+    begin
+      c_snprintf(PChar(@hex[0]), 8, PChar('\x%02x'), Int32(c));
+      SbStr(sb, PChar(@hex[0]));
+    end
+    else
+      SbChar(sb, c);
+  end;
+end;
+
+procedure EmitStaticConstData(tyId, eId: Int32);
+var
+  t, elTy, it, f, bestF, bestItem, symId, off, fnIdx, gIdx, cId, clsTy, i, j: Int32;
+  sz, curOff, minOff, emitted, v64, maxL, cpLen, w64: Int64;
+  bits: array[0..31] of Byte;
+  sb: TStrBuf;
+  ok: Boolean;
+begin
+  t := ResolveType(tyId);
+  ComputeLayout(t);
+  sz := Types[t].Size;
+  if sz < 1 then Exit;
+  if eId < 0 then
+  begin
+    SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz); SbNl(DataBuf);
+    Exit;
+  end;
+
+  case Types[t].Kind of
+    TY_SHORTSTR:
+    begin
+      maxL := Int64(Types[t].ElemTy);
+      if maxL < 1 then maxL := 255;
+      SbInit(sb);
+      ok := EvalConstStr(eId, sb);
+      if ok then
+      begin
+        cpLen := sb.Len;
+        if cpLen > maxL then cpLen := maxL;
+        SbStr(DataBuf, PChar('    .i8 ')); SbInt(DataBuf, cpLen); SbNl(DataBuf);
+        if cpLen > 0 then
+        begin
+          SbStr(DataBuf, PChar('    .bytes "'));
+          EmitEscapedBytes(DataBuf, sb.Data, cpLen);
+          SbChar(DataBuf, 34); SbNl(DataBuf);
+        end;
+        if maxL > cpLen then
+        begin
+          SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, maxL - cpLen); SbNl(DataBuf);
+        end;
+      end
+      else
+      begin
+        SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz); SbNl(DataBuf);
+      end;
+      FreeMem(Pointer(sb.Data));
+      Exit;
+    end;
+
+    TY_ARRAY:
+    begin
+      elTy := ResolveType(Types[t].ElemTy);
+      ComputeLayout(elTy);
+      if Exprs[eId].Kind = EK_PAREN_LIT then
+      begin
+        emitted := 0;
+        it := Exprs[eId].B;
+        while (it >= 0) and (emitted < Types[t].ArrLen) do
+        begin
+          EmitStaticConstData(elTy, it);
+          emitted := emitted + 1;
+          it := Exprs[it].Next;
+        end;
+        if emitted < Types[t].ArrLen then
+        begin
+          SbStr(DataBuf, PChar('    .zero '));
+          SbInt(DataBuf, (Types[t].ArrLen - emitted) * Types[elTy].Size);
+          SbNl(DataBuf);
+        end;
+        Exit;
+      end;
+      if (Types[elTy].Kind = TY_U8) then
+      begin
+        SbInit(sb);
+        ok := EvalConstStr(eId, sb);
+        if ok then
+        begin
+          cpLen := sb.Len;
+          if cpLen > sz then cpLen := sz;
+          if cpLen > 0 then
+          begin
+            SbStr(DataBuf, PChar('    .bytes "'));
+            EmitEscapedBytes(DataBuf, sb.Data, cpLen);
+            SbChar(DataBuf, 34); SbNl(DataBuf);
+          end;
+          if sz > cpLen then
+          begin
+            SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz - cpLen); SbNl(DataBuf);
+          end;
+          FreeMem(Pointer(sb.Data));
+          Exit;
+        end;
+        FreeMem(Pointer(sb.Data));
+      end;
+      SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz); SbNl(DataBuf);
+      Exit;
+    end;
+
+    TY_RECORD, TY_OBJECT:
+    begin
+      if Exprs[eId].Kind = EK_REC_LIT then
+      begin
+        curOff := 0;
+        while curOff < sz do
+        begin
+          { Find specified field with smallest Offset >= curOff }
+          bestF := -1; bestItem := -1; minOff := sz + 1;
+          it := Exprs[eId].B;
+          while it >= 0 do
+          begin
+            f := FindRecordField(t, Exprs[it].CanonOff);
+            if (f >= 0) and (Fields[f].Offset >= curOff) and (Fields[f].Offset < minOff) then
+            begin
+              minOff := Fields[f].Offset;
+              bestF := f;
+              bestItem := it;
+            end;
+            it := Exprs[it].Next;
+          end;
+          if bestF < 0 then Break;
+          if minOff > curOff then
+          begin
+            SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, minOff - curOff); SbNl(DataBuf);
+            curOff := minOff;
+          end;
+          elTy := ResolveType(Fields[bestF].TyId);
+          ComputeLayout(elTy);
+          EmitStaticConstData(elTy, Exprs[bestItem].A);
+          curOff := curOff + Types[elTy].Size;
+        end;
+        if curOff < sz then
+        begin
+          SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz - curOff); SbNl(DataBuf);
+        end;
+        Exit;
+      end;
+      SbStr(DataBuf, PChar('    .zero ')); SbInt(DataBuf, sz); SbNl(DataBuf);
+      Exit;
+    end;
+
+    TY_SET:
+    begin
+      for i := 0 to 31 do bits[i] := 0;
+      EvalConstSetBits(eId, PChar(@bits[0]));
+      if Types[t].SetBytes <= 8 then
+      begin
+        w64 := 0;
+        for j := 7 downto 0 do w64 := (w64 shl 8) or Int64(bits[j]);
+        SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, w64); SbNl(DataBuf);
+      end
+      else
+      begin
+        for i := 0 to (Types[t].SetBytes div 8) - 1 do
+        begin
+          w64 := 0;
+          for j := 7 downto 0 do w64 := (w64 shl 8) or Int64(bits[i * 8 + j]);
+          SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, w64); SbNl(DataBuf);
+        end;
+      end;
+      Exit;
+    end;
+
+    TY_STR, TY_PTR, TY_FUNCPTR, TY_CLASSREF, TY_CLASS, TY_DYNARR:
+    begin
+      if Exprs[eId].Kind = EK_NIL then
+      begin
+        SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+        Exit;
+      end;
+      if (Types[t].Kind = TY_STR) or (Types[t].Kind = TY_PTR) then
+      begin
+        SbInit(sb);
+        ok := EvalConstStr(eId, sb);
+        if ok then
+        begin
+          if (sb.Len = 0) and (Types[t].Kind = TY_STR) then
+          begin
+            SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+          end
+          else
+          begin
+            off := PoolAddN(sb.Data, sb.Len);
+            symId := InternStrLitN(off, sb.Len);
+            SbStr(DataBuf, PChar('    .ptr @__str_')); SbInt(DataBuf, Int64(symId));
+            if (UseBlaiseRt = 1) or (UseFpcRt = 1) then SbStr(DataBuf, PChar(' + 24'));
+            SbNl(DataBuf);
+          end;
+          FreeMem(Pointer(sb.Data));
+          Exit;
+        end;
+        FreeMem(Pointer(sb.Data));
+      end;
+      if Exprs[eId].Kind = EK_ADDROF then
+      begin
+        if Exprs[Exprs[eId].A].Kind = EK_FIELD then
+        begin
+          if Exprs[Exprs[Exprs[eId].A].A].Kind = EK_IDENT then
+          begin
+            clsTy := LookupTypeByName(Exprs[Exprs[Exprs[eId].A].A].CanonOff);
+            if (clsTy >= 0) and ((Types[clsTy].Kind = TY_CLASS) or (Types[clsTy].Kind = TY_RECORD) or (Types[clsTy].Kind = TY_OBJECT)) then
+            begin
+              fnIdx := FindClassMethodInChain(clsTy, Exprs[Exprs[eId].A].CanonOff, -1);
+              if fnIdx >= 0 then
+              begin
+                SbStr(DataBuf, PChar('    .ptr @'));
+                if Funcs[fnIdx].IsExtern = 1 then SbStr(DataBuf, PoolAt(Funcs[fnIdx].LinkOff))
+                else SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+                SbNl(DataBuf);
+                Exit;
+              end;
+            end;
+            fnIdx := FindUnitIndex(Exprs[Exprs[Exprs[eId].A].A].CanonOff);
+            if fnIdx >= 0 then
+            begin
+              ForceUnitIdx := fnIdx;
+              gIdx := LookupGlobal(Exprs[Exprs[eId].A].CanonOff);
+              ForceUnitIdx := -1;
+              if gIdx >= 0 then
+              begin
+                SbStr(DataBuf, PChar('    .ptr ')); SbGlobalSym(DataBuf, gIdx); SbNl(DataBuf);
+                Exit;
+              end;
+              ForceUnitIdx := fnIdx;
+              fnIdx := LookupFunc(Exprs[Exprs[eId].A].CanonOff);
+              ForceUnitIdx := -1;
+              if fnIdx >= 0 then
+              begin
+                SbStr(DataBuf, PChar('    .ptr @'));
+                if Funcs[fnIdx].IsExtern = 1 then SbStr(DataBuf, PoolAt(Funcs[fnIdx].LinkOff))
+                else SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+                SbNl(DataBuf);
+                Exit;
+              end;
+            end;
+          end;
+        end;
+        if Exprs[Exprs[eId].A].Kind = EK_IDENT then
+        begin
+          gIdx := LookupGlobal(Exprs[Exprs[eId].A].CanonOff);
+          if gIdx >= 0 then
+          begin
+            SbStr(DataBuf, PChar('    .ptr ')); SbGlobalSym(DataBuf, gIdx); SbNl(DataBuf);
+            Exit;
+          end;
+          fnIdx := LookupFunc(Exprs[Exprs[eId].A].CanonOff);
+          if fnIdx >= 0 then
+          begin
+            SbStr(DataBuf, PChar('    .ptr @'));
+            if Funcs[fnIdx].IsExtern = 1 then SbStr(DataBuf, PoolAt(Funcs[fnIdx].LinkOff))
+            else SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+            SbNl(DataBuf);
+            Exit;
+          end;
+        end;
+      end;
+      if Exprs[eId].Kind = EK_IDENT then
+      begin
+        clsTy := LookupTypeByName(Exprs[eId].CanonOff);
+        if (clsTy >= 0) and (Types[clsTy].Kind = TY_CLASS) then
+        begin
+          SbStr(DataBuf, PChar('    .ptr @vtable_')); SbInt(DataBuf, Int64(clsTy)); SbNl(DataBuf);
+          Exit;
+        end;
+        fnIdx := LookupFunc(Exprs[eId].CanonOff);
+        if fnIdx >= 0 then
+        begin
+          SbStr(DataBuf, PChar('    .ptr @'));
+          if Funcs[fnIdx].IsExtern = 1 then SbStr(DataBuf, PoolAt(Funcs[fnIdx].LinkOff))
+          else SbStr(DataBuf, PoolAt(Funcs[fnIdx].EmitNameOff));
+          SbNl(DataBuf);
+          Exit;
+        end;
+      end;
+      if (Exprs[eId].Kind = EK_CALL) and (Exprs[eId].B >= 0) and (Exprs[Exprs[eId].B].Next < 0) then
+      begin
+        EmitStaticConstData(t, Exprs[eId].B);
+        Exit;
+      end;
+      SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+      Exit;
+    end;
+
+    TY_F32, TY_F64:
+    begin
+      if Exprs[eId].Kind = EK_FLOAT then
+      begin
+        SbStr(DataBuf, PChar('    .')); SbStr(DataBuf, PirTypeName(t));
+        SbChar(DataBuf, 32); SbStr(DataBuf, PoolAt(Exprs[eId].TextOff)); SbNl(DataBuf);
+      end
+      else
+      begin
+        v64 := EvalConstInt(eId);
+        SbStr(DataBuf, PChar('    .')); SbStr(DataBuf, PirTypeName(t));
+        SbChar(DataBuf, 32); SbInt(DataBuf, v64); SbStr(DataBuf, PChar('.0')); SbNl(DataBuf);
+      end;
+      Exit;
+    end;
+  end;
+
+  { Scalar integer / boolean / enum / subrange }
+  v64 := EvalConstInt(eId);
+  SbStr(DataBuf, PChar('    .')); SbStr(DataBuf, PirTypeName(t));
+  SbChar(DataBuf, 32); SbInt(DataBuf, v64); SbNl(DataBuf);
+end;
+
 procedure EmitGlobalVars;
 var
-  i, t, elTy, it, symId, firstIt: Int32;
+  i, t, elTy, it, symId: Int32;
   al, sz, v64: Int64;
 begin
   for i := 0 to GlobalCount - 1 do
   begin
+    if Globals[i].AliasOff >= 0 then
+    begin
+      CurEmitUnitIdx := Globals[i].UnitIdx;
+      symId := LookupGlobal(Globals[i].AliasOff);
+      CurEmitUnitIdx := -1;
+      if (symId >= 0) and (symId <> i) then Continue;
+    end;
     t := ResolveType(Globals[i].TyId);
     al := Types[t].Align;
     if al < 1 then al := 1;
+    if (UseFpcRt = 1) and (Globals[i].InitExpr >= 0) then
+    begin
+      CurEmitUnitIdx := Globals[i].UnitIdx;
+      PreInternConstExpr(t, Globals[i].InitExpr);
+      SbStr(DataBuf, PChar('.data '));
+      SbGlobalSym(DataBuf, i);
+      if not IsAggType(t) then
+      begin
+        SbStr(DataBuf, PChar(', '));
+        SbStr(DataBuf, PirTypeName(t));
+      end;
+      SbStr(DataBuf, PChar(', align '));
+      SbInt(DataBuf, al);
+      SbNl(DataBuf);
+      EmitStaticConstData(t, Globals[i].InitExpr);
+      SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
+      CurEmitUnitIdx := -1;
+      Continue;
+    end;
     if (Globals[i].InitExpr >= 0) and (Types[t].Kind = TY_ARRAY) and (Exprs[Globals[i].InitExpr].Kind = EK_PAREN_LIT) then
     begin
       elTy := ResolveType(Types[t].ElemTy);
@@ -10784,6 +15866,7 @@ begin
   CurExcReg := -1;
   CurEnvReg := -1;
   CurEnvPtrReg := -1;
+  WithCount := 0;
   if Funcs[fIdx].OwnerOff >= 0 then
     CurOwnerTy := LookupTypeByName(Funcs[fIdx].OwnerOff)
   else if Funcs[fIdx].ParentFunc >= 0 then
@@ -10821,9 +15904,10 @@ begin
     if (CurOwnerTy >= 0) and (Funcs[fIdx].OwnerOff < 0) then
     begin
       pty := TID_PTR_VOID;
-      pSlot := FindParentLocalSlot(PoolAdd(PChar('self')), pty);
+      envIdx := 0;
+      pSlot := FindParentLocalSlotD(PoolAdd(PChar('self')), pty, envIdx);
       if pSlot >= 0 then
-        CurSelfReg := EmitLoad(EmitPtrOffset(CurEnvReg, Int64(pSlot) * 8), TID_PTR_VOID, 8).Reg;
+        CurSelfReg := EmitLoad(EmitPtrOffset(EmitEnvAtDepth(envIdx), Int64(pSlot) * 8), TID_PTR_VOID, 8).Reg;
     end;
   end;
 
@@ -10852,7 +15936,8 @@ begin
       SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, slot);
       SbStr(CurBodyBuf, PChar(', align ')); SbInt(CurBodyBuf, al); SbNl(CurBodyBuf);
       PushLocalSym(Params[p].NameOff, SYMK_PARAM, pty, slot, 0);
-      if (argIdx = 0) and (CurOwnerTy >= 0) and (Funcs[fIdx].IsStatic = 0) then
+      if (argIdx = 0) and (CurOwnerTy >= 0) and (Funcs[fIdx].OwnerOff >= 0) and
+         ((Funcs[fIdx].IsStatic = 0) or (UseFpcRt = 1)) then
         CurSelfReg := slot;
     end;
     pidx := pidx + 1;
@@ -10863,12 +15948,13 @@ begin
   SbStr(FuncsBuf, PChar(') : '));
   if CurRetIsAgg = 1 then SbStr(FuncsBuf, PChar('void'))
   else SbStr(FuncsBuf, PirTypeName(retTy));
-  if UseBlaiseRt = 1 then
+  if (UseBlaiseRt = 1) or (UseFpcRt = 1) then
     SbStr(FuncsBuf, PChar(', cc "c"'))
   else
     SbStr(FuncsBuf, PChar(', cc "internal"'));
   SbNl(FuncsBuf);
   SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
+  CurEmitUnitIdx := Funcs[fIdx].UnitIdx;
 
   { Implicit Result local for non-void functions }
   if Types[retTy].Kind <> TY_VOID then
@@ -10876,6 +15962,8 @@ begin
     slot := EmitAlloca(Types[retTy].Size, Types[retTy].Align);
     ZeroInitSlot(slot, retTy);
     PushLocalSym(PoolAdd(PChar('result')), SYMK_LOCAL, retTy, slot, 0);
+    if (UseFpcRt = 1) and (Funcs[fIdx].MethOff >= 0) then
+      PushLocalSym(Funcs[fIdx].MethOff, SYMK_LOCAL, retTy, slot, 0);
   end;
 
   { Local variables }
@@ -10883,9 +15971,35 @@ begin
   while l >= 0 do
   begin
     lty := ResolveType(Locals[l].TyId);
-    slot := EmitAlloca(Types[lty].Size, Types[lty].Align);
-    ZeroInitSlot(slot, lty);
-    PushLocalSym(Locals[l].NameOff, SYMK_LOCAL, lty, slot, 0);
+    if Locals[l].AliasOff >= 0 then
+    begin
+      pSlot := LookupLocalSym(Locals[l].AliasOff);
+      if pSlot >= 0 then
+        PushLocalSym(Locals[l].NameOff, SYMK_LOCAL, lty, Syms[pSlot].SlotReg, 0)
+      else
+      begin
+        pSlot := LookupGlobal(Locals[l].AliasOff);
+        if pSlot >= 0 then
+        begin
+          slot := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, slot);
+          SbStr(CurBodyBuf, PChar(' = addr ')); SbGlobalSym(CurBodyBuf, pSlot); SbNl(CurBodyBuf);
+          PushLocalSym(Locals[l].NameOff, SYMK_LOCAL, lty, slot, 0);
+        end
+        else
+        begin
+          slot := EmitAlloca(Types[lty].Size, Types[lty].Align);
+          ZeroInitSlot(slot, lty);
+          PushLocalSym(Locals[l].NameOff, SYMK_LOCAL, lty, slot, 0);
+        end;
+      end;
+    end
+    else
+    begin
+      slot := EmitAlloca(Types[lty].Size, Types[lty].Align);
+      ZeroInitSlot(slot, lty);
+      PushLocalSym(Locals[l].NameOff, SYMK_LOCAL, lty, slot, 0);
+    end;
     l := Locals[l].Next;
   end;
 
@@ -10893,12 +16007,22 @@ begin
   hasKids := FuncHasChildren(fIdx);
   if hasKids then
   begin
-    envCnt := Funcs[fIdx].ParamCount;
+    envCnt := Funcs[fIdx].ParamCount + 2;
     l := Funcs[fIdx].FirstLocal;
     while l >= 0 do begin envCnt := envCnt + 1; l := Locals[l].Next; end;
-    if envCnt < 1 then envCnt := 1;
+    if envCnt < 2 then envCnt := 2;
     CurEnvPtrReg := EmitAlloca(Int64(envCnt) * 8, 8);
-    envIdx := 0;
+    { Slot 0: parent static link pointer }
+    if CurEnvReg >= 0 then
+    begin
+      SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, CurEnvReg);
+      SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, CurEnvPtrReg); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+    end
+    else
+    begin
+      SbStr(CurBodyBuf, PChar('    store.ptr null, ')); SbReg(CurBodyBuf, CurEnvPtrReg); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+    end;
+    envIdx := 1;
     p := Funcs[fIdx].FirstParam;
     while p >= 0 do
     begin
@@ -10925,6 +16049,16 @@ begin
       envIdx := envIdx + 1;
       l := Locals[l].Next;
     end;
+    if Types[retTy].Kind <> TY_VOID then
+    begin
+      pSlot := LookupLocalSym(PoolAdd(PChar('result')));
+      if pSlot >= 0 then
+      begin
+        eSlot := EmitPtrOffset(CurEnvPtrReg, Int64(envIdx) * 8);
+        SbStr(CurBodyBuf, PChar('    store.ptr ')); SbReg(CurBodyBuf, Syms[pSlot].SlotReg);
+        SbStr(CurBodyBuf, PChar(', ')); SbReg(CurBodyBuf, eSlot); SbStr(CurBodyBuf, PChar(', align 8')); SbNl(CurBodyBuf);
+      end;
+    end;
   end;
 
   EmitStmt(Funcs[fIdx].BodyStmt);
@@ -10946,7 +16080,7 @@ end;
 
 procedure EmitMainFunc;
 var
-  acp, avp, u: Int32;
+  acp, avp, u, f, ot: Int32;
 begin
   NextReg := 0;
   NextBlk := 1;
@@ -10962,29 +16096,64 @@ begin
   SbReset(CurAllocaBuf);
   SbReset(CurBodyBuf);
 
+  { Run class constructors in FPC mode before unit initializations }
+  if UseFpcRt = 1 then
+  begin
+    for f := 0 to FuncCount - 1 do
+    begin
+      if (Funcs[f].IsCtor = 1) and (Funcs[f].IsStatic = 1) and (Funcs[f].OwnerOff >= 0) and (Funcs[f].BodyStmt >= 0) then
+      begin
+        ot := LookupTypeByName(Funcs[f].OwnerOff);
+        if (ot >= 0) and (Types[ot].Kind = TY_CLASS) then
+        begin
+          acp := FreshReg();
+          SbStr(CurBodyBuf, PChar('    ')); SbReg(CurBodyBuf, acp);
+          SbStr(CurBodyBuf, PChar(' = addr @vtable_')); SbInt(CurBodyBuf, Int64(ot)); SbNl(CurBodyBuf);
+          SbStr(CurBodyBuf, PChar('    call @')); SbStr(CurBodyBuf, PoolAt(Funcs[f].EmitNameOff));
+          SbChar(CurBodyBuf, 40); SbReg(CurBodyBuf, acp); SbChar(CurBodyBuf, 41); SbNl(CurBodyBuf);
+        end;
+      end;
+    end;
+  end;
+
   { Run unit initializations in load order }
   for u := 0 to UnitCount - 1 do
   begin
     if UnitInitStmts[u] >= 0 then
+    begin
+      CurEmitUnitIdx := u;
       EmitStmt(UnitInitStmts[u]);
+    end;
   end;
 
   { Emit body first to discover if main uses ParamCount/ParamStr too }
+  CurEmitUnitIdx := -1;
   EmitStmt(MainBodyStmt);
 
   { Run unit finalizations in reverse load order }
   for u := UnitCount - 1 downto 0 do
   begin
     if (BlockTerm = 0) and (UnitFiniStmts[u] >= 0) then
+    begin
+      CurEmitUnitIdx := u;
       EmitStmt(UnitFiniStmts[u]);
+    end;
   end;
+  CurEmitUnitIdx := -1;
 
   if BlockTerm = 0 then
   begin
     SbStr(CurBodyBuf, PChar('    ret 0')); SbNl(CurBodyBuf);
   end;
 
-  if UseBlaiseRt = 1 then
+  if UseFpcRt = 1 then
+  begin
+    EnsureLibcExtern(PChar('fpc_pir_set_args'), PChar('.proc extern @fpc_pir_set_args (%argc: i32, %argv: ptr) : void, cc "c"'));
+    SbStr(FuncsBuf, PChar('.proc export @main (%__argc: i32, %__argv: ptr) : i32, cc "c"')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('entry:')); SbNl(FuncsBuf);
+    SbStr(FuncsBuf, PChar('    call @fpc_pir_set_args(%__argc, %__argv)')); SbNl(FuncsBuf);
+  end
+  else if UseBlaiseRt = 1 then
   begin
     EnsureLibcExtern(PChar('_SetArgs'), PChar('.proc extern @_SetArgs (%argc: i32, %argv: ptr) : void, cc "c"'));
     EnsureLibcExtern(PChar('_BlaiseInit'), PChar('.proc extern @_BlaiseInit () : void, cc "c"'));
@@ -11025,16 +16194,23 @@ end;
 
 procedure EmitClassAndIntfRTTI;
 var
-  i, t, c, d, s, vm, imp, it, fnIdx, cnameSym, firstIt, nSlots: Int32;
+  i, t, c, d, s, vm, imp, it, fnIdx, cnameSym, firstIt, nSlots, baseSlot: Int32;
   chain: array[0..31] of Int32;
-  slots: array[0..255] of Int32;
+  slots: array[0..511] of Int32;
   cnameOff: Int32;
 begin
-  if UseBlaiseRt = 0 then Exit;
-  EnsureLibcExtern(PChar('TObject_Destroy'), PChar('.proc extern @TObject_Destroy (%self: ptr) : void, cc "c"'));
-  EnsureLibcExtern(PChar('TObject_ToString'), PChar('.proc extern @TObject_ToString (%self: ptr) : ptr, cc "c"'));
-  EnsureLibcExtern(PChar('TObject_AfterConstruction'), PChar('.proc extern @TObject_AfterConstruction (%self: ptr) : void, cc "c"'));
-  EnsureLibcExtern(PChar('_AbstractMethodError'), PChar('.proc extern @_AbstractMethodError () : void, cc "c"'));
+  if (UseBlaiseRt = 0) and (UseFpcRt = 0) then Exit;
+  if UseBlaiseRt = 1 then
+  begin
+    EnsureLibcExtern(PChar('TObject_Destroy'), PChar('.proc extern @TObject_Destroy (%self: ptr) : void, cc "c"'));
+    EnsureLibcExtern(PChar('TObject_ToString'), PChar('.proc extern @TObject_ToString (%self: ptr) : ptr, cc "c"'));
+    EnsureLibcExtern(PChar('TObject_AfterConstruction'), PChar('.proc extern @TObject_AfterConstruction (%self: ptr) : void, cc "c"'));
+    EnsureLibcExtern(PChar('_AbstractMethodError'), PChar('.proc extern @_AbstractMethodError () : void, cc "c"'));
+  end
+  else
+  begin
+    EnsureLibcExtern(PChar('fpc_pir_halt'), PChar('.proc extern @fpc_pir_halt (%c: i32) : void, cc "c"'));
+  end;
 
   { Emit Interface TypeInfo structs }
   for i := 15 to TypeCount - 1 do
@@ -11119,9 +16295,10 @@ begin
     end;
 
     { Build vtable slots by walking inheritance chain from TObject down to i }
+    if UseFpcRt = 1 then baseSlot := 9 else baseSlot := 4;
     nSlots := Types[i].VTableCount;
-    if nSlots < 4 then nSlots := 4;
-    if nSlots > 256 then nSlots := 256;
+    if nSlots < baseSlot then nSlots := baseSlot;
+    if nSlots > 512 then nSlots := 512;
     for s := 0 to nSlots - 1 do slots[s] := -1;
 
     d := 0; t := i;
@@ -11145,6 +16322,45 @@ begin
 
     SbStr(DataBuf, PChar('.rodata @vtable_')); SbInt(DataBuf, Int64(i));
     SbStr(DataBuf, PChar(', align 8')); SbNl(DataBuf);
+    if UseFpcRt = 1 then
+    begin
+      { FPC VMT header: [0] InstSize, [8] -InstSize, [16] ParentVMT, [24] ClassNameCstr, [32] ImplList, [40] RTTI }
+      SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, Types[i].InstSize); SbNl(DataBuf);
+      SbStr(DataBuf, PChar('    .i64 ')); SbInt(DataBuf, -Types[i].InstSize); SbNl(DataBuf);
+      if (Types[i].ParentTy >= 0) and (Types[i].ParentTy <> i) then
+      begin
+        SbStr(DataBuf, PChar('    .ptr @vtable_')); SbInt(DataBuf, Int64(Types[i].ParentTy)); SbNl(DataBuf);
+      end
+      else
+      begin
+        SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+      end;
+      SbStr(DataBuf, PChar('    .ptr @__str_')); SbInt(DataBuf, Int64(cnameSym));
+      SbStr(DataBuf, PChar(' + 24')); SbNl(DataBuf);
+      if Types[i].FirstImpl >= 0 then
+      begin
+        SbStr(DataBuf, PChar('    .ptr @impllist_')); SbInt(DataBuf, Int64(i)); SbNl(DataBuf);
+      end
+      else
+      begin
+        SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+      end;
+      SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+      for s := 6 to nSlots - 1 do
+      begin
+        if slots[s] >= 0 then
+        begin
+          SbStr(DataBuf, PChar('    .ptr @'));
+          SbStr(DataBuf, PoolAt(Funcs[slots[s]].EmitNameOff)); SbNl(DataBuf);
+        end
+        else
+        begin
+          SbStr(DataBuf, PChar('    .ptr null')); SbNl(DataBuf);
+        end;
+      end;
+      SbStr(DataBuf, PChar('.enddata')); SbNl(DataBuf);
+      Continue;
+    end;
     SbStr(DataBuf, PChar('    .ptr @typeinfo_')); SbInt(DataBuf, Int64(i)); SbNl(DataBuf);
     for s := 1 to nSlots - 1 do
     begin
@@ -11302,6 +16518,16 @@ begin
   end;
 end;
 
+procedure AddIncludePath(p: PChar);
+begin
+  if (p = nil) or (p[0] = 0) then Exit;
+  if IncludePathCount < MAX_IPATHS then
+  begin
+    IncludePaths[IncludePathCount] := p;
+    IncludePathCount := IncludePathCount + 1;
+  end;
+end;
+
 function DirNameOf(p: PChar): PChar;
 var
   n, i: Int64;
@@ -11329,9 +16555,16 @@ begin
   TargetTriple := PChar('aarch64-apple-darwin');
   CurFileName := nil;
   UseBlaiseRt := 0;
+  UseFpcRt := 0;
+  CurShortStrMode := 0;
+  CurUnitIdx := -1;
+  CurEmitUnitIdx := -1;
+  ForceUnitIdx := -1;
+  NextUnionId := 0;
   inPath := nil;
   outPath := nil;
   UnitPathCount := 0;
+  IncludePathCount := 0;
   DefineCount := 0;
 
   { Allocate compiler pools early so CLI -d can intern defines into StrPool }
@@ -11399,6 +16632,10 @@ begin
     end
     else if StartsWith(PChar(arg), PChar('--unit-path=')) then
       AddUnitPath(PChar(arg) + 12)
+    else if StartsWith(PChar(arg), PChar('-Fu')) and (c_strlen(PChar(arg)) > 3) then
+      AddUnitPath(PChar(arg) + 3)
+    else if StartsWith(PChar(arg), PChar('-Fi')) and (c_strlen(PChar(arg)) > 3) then
+      AddIncludePath(PChar(arg) + 3)
     else if StartsWith(PChar(arg), PChar('-I')) and (c_strlen(PChar(arg)) > 2) then
       AddUnitPath(PChar(arg) + 2)
     else if (arg = '-d') or (arg = '--define') then
@@ -11407,10 +16644,12 @@ begin
       if argi > argc then Fatal(PChar('missing symbol after -d'));
       AddDefine(PChar(ParamStr(argi)));
     end
-    else if StartsWith(PChar(arg), PChar('-d')) and (c_strlen(PChar(arg)) > 2) then
+    else if (StartsWith(PChar(arg), PChar('-d')) or StartsWith(PChar(arg), PChar('-D'))) and (c_strlen(PChar(arg)) > 2) then
       AddDefine(PChar(arg) + 2)
     else if (arg = '--blaise-rt') or (arg = '--rt') then
       UseBlaiseRt := 1
+    else if arg = '--fpc-rt' then
+      UseFpcRt := 1
     else if inPath = nil then
       inPath := PChar(arg)
     else
@@ -11420,20 +16659,37 @@ begin
 
   if inPath = nil then
   begin
-    c_fprintf(ErrFp, PChar('usage: blaise_s0 <input.pas> [-o <out.pir>] [--target=<triple>] [--unit-path=<dir>] [-d <sym>] [--blaise-rt]%c'), 10);
+    c_fprintf(ErrFp, PChar('usage: blaise_s0 <input.pas> [-o <out.pir>] [--target=<triple>] [--unit-path=<dir>] [-Fu<dir>] [-Fi<dir>] [-d <sym>] [--blaise-rt|--fpc-rt]%c'), 10);
     c_exit(1);
   end;
 
   { Predefine standard target OS/CPU symbols }
-  AddDefine(PChar('blaise'));
+  if UseFpcRt = 1 then
+  begin
+    AddDefine(PChar('fpc'));
+    AddDefine(PChar('ver3'));
+    AddDefine(PChar('ver3_2'));
+    AddDefine(PChar('ver3_2_4'));
+    AddDefine(PChar('fpc_little_endian'));
+    AddDefine(PChar('endian_little'));
+    AddDefine(PChar('fpc_has_type_double'));
+    AddDefine(PChar('fpc_has_type_single'));
+    AddDefine(PChar('fpc_has_ansistring'));
+    AddDefine(PChar('fpc_has_unicodestring'));
+    AddDefine(PChar('fpc_objfpc'));
+    AddDefine(PChar('fpc_has_cvar'));
+  end
+  else
+    AddDefine(PChar('blaise'));
   AddDefine(PChar('pir'));
   if ContainsStr(TargetTriple, PChar('darwin')) then
   begin
-    AddDefine(PChar('darwin')); AddDefine(PChar('macos')); AddDefine(PChar('posix')); AddDefine(PChar('unix'));
+    AddDefine(PChar('darwin')); AddDefine(PChar('bsd')); AddDefine(PChar('posix')); AddDefine(PChar('unix')); AddDefine(PChar('hasunix'));
+    if UseFpcRt = 0 then AddDefine(PChar('macos'));
   end
   else if ContainsStr(TargetTriple, PChar('freebsd')) then
   begin
-    AddDefine(PChar('freebsd')); AddDefine(PChar('posix')); AddDefine(PChar('unix'));
+    AddDefine(PChar('freebsd')); AddDefine(PChar('bsd')); AddDefine(PChar('posix')); AddDefine(PChar('unix')); AddDefine(PChar('hasunix'));
   end
   else if ContainsStr(TargetTriple, PChar('windows')) then
   begin
@@ -11441,15 +16697,15 @@ begin
   end
   else
   begin
-    AddDefine(PChar('linux')); AddDefine(PChar('posix')); AddDefine(PChar('unix'));
+    AddDefine(PChar('linux')); AddDefine(PChar('posix')); AddDefine(PChar('unix')); AddDefine(PChar('hasunix'));
   end;
   if ContainsStr(TargetTriple, PChar('aarch64')) or ContainsStr(TargetTriple, PChar('arm64')) then
   begin
-    AddDefine(PChar('arm64')); AddDefine(PChar('aarch64')); AddDefine(PChar('cpu64'));
+    AddDefine(PChar('arm64')); AddDefine(PChar('aarch64')); AddDefine(PChar('cpuaarch64')); AddDefine(PChar('cpu64'));
   end
   else if ContainsStr(TargetTriple, PChar('x86_64')) then
   begin
-    AddDefine(PChar('x86_64')); AddDefine(PChar('amd64')); AddDefine(PChar('cpu64'));
+    AddDefine(PChar('x86_64')); AddDefine(PChar('cpux86_64')); AddDefine(PChar('amd64')); AddDefine(PChar('cpu64'));
   end;
 
   AddUnitPath(DirNameOf(inPath));
@@ -11483,6 +16739,12 @@ begin
   MainBodyStmt := -1;
 
   InitBuiltinTypes();
+  if UseFpcRt = 1 then
+  begin
+    outPath := outPath; { keep var live }
+    if LocateUnitFile(PoolAdd(PChar('system')), PoolAdd(PChar('system'))) <> nil then
+      LoadAndParseFile(LocateUnitFile(PoolAdd(PChar('system')), PoolAdd(PChar('system'))), False);
+  end;
   LoadAndParseFile(inPath, True);
   InstantiateAllGenerics();
   ResolveAllDecls();

@@ -52,6 +52,7 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 - **Hare** ([`frontends/hare-pir/`](./frontends/hare-pir/)) — [`harec`](https://git.sr.ht/~sircmpwn/harec) (zero QBE)
 - **V** ([`frontends/v-pir/`](./frontends/v-pir/)) — [`vlang/v`](https://github.com/vlang/v) (SSA → PIR)
 - **Blaise (Object Pascal)** ([`frontends/blaise-pir/`](./frontends/blaise-pir/)) — [`graemeg/blaise`](https://github.com/graemeg/blaise) (`ICodeGen` → PIR)
+- **FreePascal (`fpc`)** ([`frontends/fpc-pir/`](./frontends/fpc-pir/)) — [`freepascal.org/fpc/source`](https://gitlab.com/freepascal.org/fpc/source) (zero-binary `pirboot` bootstrap, `pass_2` → PIR)
 - **FreeBASIC (`fbc`)** ([`frontends/fbc-pir/`](./frontends/fbc-pir/)) — [`freebasic/fbc`](https://github.com/freebasic/fbc) (`IR_VTBL` → PIR)
 
 ## Supported Targets
@@ -113,6 +114,7 @@ make c3-pir     && make test-c3
 make hare-pir   && make test-hare
 make v-pir      && make test-v
 make blaise-pir && make test-blaise
+make fpc-pir    && make test-fpc
 make fbc-pir    && make test-fbc
 ```
 

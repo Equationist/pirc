@@ -78,6 +78,10 @@ a.out
 /frontends/fbc-pir/bin/
 /frontends/fbc-pir/build/
 
+# Frontends: fpc-pir build outputs & fetched upstream FPC
+/frontends/fpc-pir/bin/
+/frontends/fpc-pir/build/
+
 # Frontends: diana (vendored) build outputs
 /frontends/diana/bin/
 /frontends/diana/obj/
