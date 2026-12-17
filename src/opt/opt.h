@@ -20,6 +20,8 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 
 /* Individual LIR optimization passes */
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
+void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3);
+void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,

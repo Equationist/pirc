@@ -1109,7 +1109,7 @@ static bool a64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             }
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
             emit_inst(ctx, mf, ins);
-            if (b == 0u && emit_cfi && !cfi_fp_emitted &&
+            if (emit_cfi && !cfi_fp_emitted &&
                 ins->op == MI_A64_MOV_SP && ins->aux_id == 0u &&
                 ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
                 ins->ops[0].u.preg == A64_FP_REG) {

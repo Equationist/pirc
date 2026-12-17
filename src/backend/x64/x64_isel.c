@@ -1571,6 +1571,107 @@ static void emit_scalar_div_rem(X64ISelCtx *c, const PirInst *inst, MVReg dst, u
     emit_scalar_div_rem_regs(c, inst->op, inst->ty, inst->flags, a, b, dst, loc);
 }
 
+static MCond emit_scalar_ovf_core(X64ISelCtx *c, PirOpcode op, PirType ty,
+                                  const PirOperand *a_op, const PirOperand *b_op,
+                                  MVReg dst_val, MVReg dst_ovf, uint32_t loc, bool emit_setcc) {
+    bool is_signed = (op == PIR_OP_ADD_OVF_S || op == PIR_OP_SUB_OVF_S || op == PIR_OP_MUL_OVF_S);
+    uint32_t bits  = pir_scalar_bits(ty.u.scalar, 8u);
+    uint8_t w      = pir_type_vreg_bytes(ty);
+
+    if (bits < 32u) {
+        MVReg a_raw = mat_op(c, a_op, loc);
+        MVReg b_raw = mat_op(c, b_op, loc);
+        MVReg a = normalize_int(c, a_raw, ty, is_signed, loc);
+        MVReg b = normalize_int(c, b_raw, ty, is_signed, loc);
+        emit_copy(c, dst_val, a, 4u, loc);
+        MOpcode alu = (op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U) ? MI_X64_ADD_RR
+                    : (op == PIR_OP_SUB_OVF_S || op == PIR_OP_SUB_OVF_U) ? MI_X64_SUB_RR
+                                                                         : MI_X64_IMUL_RR;
+        emit(c, minst_make_2(alu, 4u, loc, mop_vreg_defuse(dst_val), mop_vreg_use(b)));
+        MVReg trunc_back = normalize_int(c, dst_val, ty, is_signed, loc);
+        emit(c, minst_make_2(MI_X64_CMP_RR, 4u, loc, mop_vreg_use(dst_val), mop_vreg_use(trunc_back)));
+        if (emit_setcc) {
+            emit(c, minst_make_2(MI_X64_SETCC, 4u, loc, mop_vreg_def(dst_ovf), mop_cond(MCOND_NE)));
+        }
+        return MCOND_NE;
+    }
+
+    if (op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U ||
+        op == PIR_OP_SUB_OVF_S || op == PIR_OP_SUB_OVF_U) {
+        bool is_add = (op == PIR_OP_ADD_OVF_S || op == PIR_OP_ADD_OVF_U);
+        const PirOperand *lhs_op = a_op;
+        const PirOperand *rhs_op = b_op;
+        if (is_add && lhs_op->kind == PIR_OPER_IMM_INT && rhs_op->kind != PIR_OPER_IMM_INT) {
+            lhs_op = b_op;
+            rhs_op = a_op;
+        }
+        MVReg a_raw = mat_op(c, lhs_op, loc);
+        emit_copy(c, dst_val, a_raw, w, loc);
+        if (rhs_op->kind == PIR_OPER_IMM_INT) {
+            uint64_t imm = pir_isel_eval_imm_u64(rhs_op);
+            if (fits_simm32(imm, w)) {
+                int64_t simm = sign_ext_imm(imm, w);
+                emit(c, minst_make_2(is_add ? MI_X64_ADD_RI : MI_X64_SUB_RI, w, loc,
+                    mop_vreg_defuse(dst_val), mop_imm(simm)));
+            } else {
+                MVReg b_raw = mat_op(c, rhs_op, loc);
+                emit(c, minst_make_2(is_add ? MI_X64_ADD_RR : MI_X64_SUB_RR, w, loc,
+                    mop_vreg_defuse(dst_val), mop_vreg_use(b_raw)));
+            }
+        } else {
+            MVReg b_raw = mat_op(c, rhs_op, loc);
+            emit(c, minst_make_2(is_add ? MI_X64_ADD_RR : MI_X64_SUB_RR, w, loc,
+                mop_vreg_defuse(dst_val), mop_vreg_use(b_raw)));
+        }
+        /* Signed overflow -> OF (MCOND_VS); unsigned carry/borrow -> CF (MCOND_CC) */
+        MCond ov_cc = is_signed ? MCOND_VS : MCOND_CC;
+        if (emit_setcc) {
+            MInst sc = minst_make(MI_X64_SETCC, 4u, loc);
+            sc.op_count = 2u; sc.ops[0] = mop_vreg_def(dst_ovf);
+            sc.ops[1] = mop_cond(ov_cc);
+            emit(c, sc);
+        }
+        return ov_cc;
+    }
+
+    if (op == PIR_OP_MUL_OVF_S) {
+        const PirOperand *lhs_op = a_op;
+        const PirOperand *rhs_op = b_op;
+        if (lhs_op->kind == PIR_OPER_IMM_INT && rhs_op->kind != PIR_OPER_IMM_INT) {
+            lhs_op = b_op;
+            rhs_op = a_op;
+        }
+        MVReg a_raw = mat_op(c, lhs_op, loc);
+        if (rhs_op->kind == PIR_OPER_IMM_INT && fits_simm32(pir_isel_eval_imm_u64(rhs_op), w)) {
+            int64_t simm = sign_ext_imm(pir_isel_eval_imm_u64(rhs_op), w);
+            emit(c, minst_make_3(MI_X64_IMUL_RRI, w, loc,
+                mop_vreg_def(dst_val), mop_vreg_use(a_raw), mop_imm(simm)));
+        } else {
+            MVReg b_raw = mat_op(c, rhs_op, loc);
+            emit_copy(c, dst_val, a_raw, w, loc);
+            emit(c, minst_make_2(MI_X64_IMUL_RR, w, loc, mop_vreg_defuse(dst_val), mop_vreg_use(b_raw)));
+        }
+        if (emit_setcc) {
+            emit(c, minst_make_2(MI_X64_SETCC, 4u, loc, mop_vreg_def(dst_ovf), mop_cond(MCOND_VS)));
+        }
+        return MCOND_VS;
+    }
+
+    /* MUL_OVF_U: 1-op unsigned mul sets OF=CF=1 iff upper half (rdx) != 0!
+     * Copy RAX -> dst_val BEFORE seto/jo (mov preserves OF/CF) so a dead dst_ovf
+     * allocated to RAX cannot clobber the low product! */
+    MVReg a_raw = mat_op(c, a_op, loc);
+    MVReg b_raw = mat_op(c, b_op, loc);
+    emit(c, minst_make_2(MI_COPY, w, loc, mop_preg_def(X64_RAX), mop_vreg_use(a_raw)));
+    emit(c, minst_make_3(MI_X64_MUL_1, w, loc,
+        mop_vreg_use(b_raw), mop_preg_defuse(X64_RAX), mop_preg_def(X64_RDX)));
+    emit(c, minst_make_2(MI_COPY, w, loc, mop_vreg_def(dst_val), mop_preg_use(X64_RAX)));
+    if (emit_setcc) {
+        emit(c, minst_make_2(MI_X64_SETCC, 4u, loc, mop_vreg_def(dst_ovf), mop_cond(MCOND_VS)));
+    }
+    return MCOND_VS;
+}
+
 static void emit_scalar_ovf(X64ISelCtx *c, PirOpcode op, PirType ty,
                             MVReg a_raw, MVReg b_raw,
                             MVReg dst_val, MVReg dst_ovf, uint32_t loc) {
@@ -1600,7 +1701,6 @@ static void emit_scalar_ovf(X64ISelCtx *c, PirOpcode op, PirType ty,
             mop_vreg_defuse(dst_val), mop_vreg_use(b_raw)));
         MInst sc = minst_make(MI_X64_SETCC, 4u, loc);
         sc.op_count = 2u; sc.ops[0] = mop_vreg_def(dst_ovf);
-        /* Signed overflow -> OF (MCOND_VS); unsigned carry/borrow -> CF (MCOND_CC) */
         sc.ops[1] = mop_cond(is_signed ? MCOND_VS : MCOND_CC);
         emit(c, sc);
         return;
@@ -1613,9 +1713,6 @@ static void emit_scalar_ovf(X64ISelCtx *c, PirOpcode op, PirType ty,
         return;
     }
 
-    /* MUL_OVF_U: 1-op unsigned mul sets OF=CF=1 iff upper half (rdx) != 0!
-     * Copy RAX -> dst_val BEFORE seto dst_ovf (mov preserves OF/CF) so a dead dst_ovf
-     * allocated to RAX cannot clobber the low product! */
     emit(c, minst_make_2(MI_COPY, w, loc, mop_preg_def(X64_RAX), mop_vreg_use(a_raw)));
     emit(c, minst_make_3(MI_X64_MUL_1, w, loc,
         mop_vreg_use(b_raw), mop_preg_defuse(X64_RAX), mop_preg_def(X64_RDX)));
@@ -2744,9 +2841,8 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
         case PIR_OP_ADD_OVF_S: case PIR_OP_ADD_OVF_U:
         case PIR_OP_SUB_OVF_S: case PIR_OP_SUB_OVF_U:
         case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U: {
-            MVReg a = mat_op(c, &inst->operands[0], loc);
-            MVReg b = mat_op(c, &inst->operands[1], loc);
-            emit_scalar_ovf(c, inst->op, inst->ty, a, b, dst0, dst1, loc);
+            (void)emit_scalar_ovf_core(c, inst->op, inst->ty,
+                &inst->operands[0], &inst->operands[1], dst0, dst1, loc, true);
             return true;
         }
 
@@ -4450,6 +4546,15 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                         emit(c, minst_make_2(MI_X64_JCC, 4u, loc,
                             mop_cond(int_cmp_to_cond(ci->op)), mop_block(true_mblk)));
                         fused = true;
+                    } else if (ci->op >= PIR_OP_ADD_OVF_S && ci->op <= PIR_OP_MUL_OVF_U) {
+                        MVReg dv = (ci->results[0] != PIR_INVALID_ID)
+                                   ? c->val_vreg[ci->results[0]]
+                                   : new_gp(c, pir_type_vreg_bytes(ci->ty));
+                        MCond ov_cond = emit_scalar_ovf_core(c, ci->op, ci->ty,
+                            &ci->operands[0], &ci->operands[1], dv, 0u, loc, false);
+                        emit(c, minst_make_2(MI_X64_JCC, 4u, loc,
+                            mop_cond(ov_cond), mop_block(true_mblk)));
+                        fused = true;
                     } else if (ci->op >= PIR_OP_FCMP_OEQ && ci->op <= PIR_OP_FCMP_UGE) {
                         MCond fc_cond;
                         bool swap = false;
@@ -5003,7 +5108,9 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                         bool dswap;
                         if ((prev->op >= PIR_OP_CMP_EQ && prev->op <= PIR_OP_CMP_GE_U) ||
                             (prev->op >= PIR_OP_FCMP_OEQ && prev->op <= PIR_OP_FCMP_UGE &&
-                             x64_fcmp_single(prev->op, &dummy, &dswap))) {
+                             x64_fcmp_single(prev->op, &dummy, &dswap)) ||
+                            (prev->op >= PIR_OP_ADD_OVF_S && prev->op <= PIR_OP_MUL_OVF_U &&
+                             cv == prev->results[1] && j > 0u && blk->insts.data[j - 1u] == vd->def_inst)) {
                             c->inst_fused[vd->def_inst] = true;
                             cmp_emit_pos[vd->def_inst]  = j;
                             is_fusion_root[iid] = true;

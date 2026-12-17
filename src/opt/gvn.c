@@ -835,6 +835,10 @@ static bool fits_target_imm_for_op(const PirTargetSpec *target, PirOpcode op,
 
     switch (arch) {
         case PIR_ARCH_X86_64:
+            if (is_add || is_sub || op == PIR_OP_MUL || op == PIR_OP_MUL_OVF_S || is_log || is_cmp) {
+                return bits <= 32u || ((int64_t)m >= INT32_MIN && (int64_t)m <= INT32_MAX);
+            }
+            return false;
         case PIR_ARCH_I386:
             if (op == PIR_OP_ADD || op == PIR_OP_SUB || op == PIR_OP_MUL || is_log || is_cmp) {
                 return bits <= 32u || ((int64_t)m >= INT32_MIN && (int64_t)m <= INT32_MAX);
@@ -1027,6 +1031,7 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
     bool is_cmp = (ins->op >= PIR_OP_CMP_EQ && ins->op <= PIR_OP_CMP_GE_U);
     bool is_arith_imm = (ins->op == PIR_OP_ADD || ins->op == PIR_OP_SUB ||
                          ((is_x64 || is_i386 || is_ppc || is_s390x) && ins->op == PIR_OP_MUL) ||
+                         (is_x64 && ins->op == PIR_OP_MUL_OVF_S) ||
                          ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
                          ins->op == PIR_OP_SUB_OVF_S || ins->op == PIR_OP_SUB_OVF_U ||
                          ins->op == PIR_OP_AND || ins->op == PIR_OP_OR || ins->op == PIR_OP_XOR ||
@@ -1085,6 +1090,7 @@ static void propagate_int_imms(GvnCtx *ctx, PirInst *ins) {
                fits_target_imm_for_op(ctx->target, ins->op, ca, bits)) {
         if (ins->op == PIR_OP_ADD || ins->op == PIR_OP_MUL ||
             ins->op == PIR_OP_ADD_OVF_S || ins->op == PIR_OP_ADD_OVF_U ||
+            ins->op == PIR_OP_MUL_OVF_S ||
             ins->op == PIR_OP_AND || ins->op == PIR_OP_OR  || ins->op == PIR_OP_XOR) {
             ins->operands[0] = ins->operands[1];
             ins->operands[1] = make_canon_imm(ca, bits, ins->ty);

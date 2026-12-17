@@ -1296,7 +1296,7 @@ static bool x64_emit_function(PirCodeEmitter *em, const PirModule *mod, const MF
             }
             pir_asm_emit_dwarf_loc(out, mod, fn, &loc_st, ins->loc_idx);
             emit_inst(ctx, mf, ins);
-            if (b == 0u && emit_cfi) {
+            if (emit_cfi) {
                 if (!cfi_push_emitted && ins->op == MI_X64_PUSH &&
                     ins->op_count >= 1u && ins->ops[0].kind == MOP_PREG &&
                     ins->ops[0].u.preg == X64_RBP) {

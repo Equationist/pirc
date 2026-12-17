@@ -85,6 +85,418 @@ static void emit_sp_adj(MInstVec *out, int64_t delta, uint32_t loc) {
     emit_add_off(out, RV32_SP, RV32_SP, delta, RV32_SCRATCH_GP1, loc);
 }
 
+/* =========================================================================
+ * Fast-Path Leaf Shrink-Wrapping (RV64 & LoongArch64)
+ * =========================================================================
+ * Same block-layout transformation as ARM64/x86_64 for SP-based frames:
+ *   block 0: entry check (using caller-saved arg regs directly) -> bcc 1 / 2
+ *   block 1: cloned early-return block (NO epilogue, pure `ret`)
+ *   block 2: prologue + deferred callee-saved arg copies -> j (slow_orig + 2)
+ *   blocks 3..N+1: original blocks 1..N-1 (with full epilogues preserved)
+ */
+#define RV64_SW_MPREG_NONE ((MPReg)0xFFu)
+#define RV64_SW_MAX_B0     24u
+#define RV64_SW_MAX_EARLY  8u
+#define RV64_SW_MAX_COPIES 10u
+
+static bool rv64_sw_is_cs_gp(MPReg p) {
+    if (rv32_is_fp_preg(p)) return false;
+    return p == RV32_S1 || (p >= RV32_GP(18u) && p <= RV32_GP(27u));
+}
+
+static bool rv64_sw_is_cs_fp(MPReg p) {
+    if (!rv32_is_fp_preg(p)) return false;
+    uint32_t r = rv32_reg_num(p);
+    return (r >= 8u && r <= 9u) || (r >= 18u && r <= 27u);
+}
+
+static bool rv64_sw_is_safe_arg_gp(MPReg p) {
+    if (rv32_is_fp_preg(p)) return false;
+    return (p >= RV32_T0 && p <= RV32_T2) || (p >= RV32_A0 && p <= RV32_A7) || p == RV32_T3;
+}
+
+static bool rv64_sw_check_gp_reg(MPReg p, bool is_def) {
+    if (p == RV32_ZERO) return !is_def;
+    if (p == RV32_RA || p == RV32_SP || p == RV32_GP_REG || p == RV32_TP || p == RV32_S0 ||
+        p == RV32_SCRATCH_GP0 || p == RV32_SCRATCH_GP1 || p == RV32_SCRATCH_GP2) {
+        return false;
+    }
+    return true;
+}
+
+static bool rv64_sw_inst_allowed(const MInst *ins, bool allow_branch) {
+    if (ins->is_call || ins->is_volatile) return false;
+    if (ins->width >= 16u || ins->arr != MARR_NONE) return false;
+    switch ((unsigned)ins->op) {
+        case MI_NOP:
+        case MI_COPY:
+        case MI_RV32_LI:
+        case MI_RV32_MV:
+        case MI_RV32_LD:
+        case MI_RV32_FLD:
+        case MI_RV32_ADD:
+        case MI_RV32_ADDI:
+        case MI_RV32_SUB:
+        case MI_RV32_AND:
+        case MI_RV32_ANDI:
+        case MI_RV32_OR:
+        case MI_RV32_ORI:
+        case MI_RV32_XOR:
+        case MI_RV32_XORI:
+        case MI_RV32_SLL:
+        case MI_RV32_SLLI:
+        case MI_RV32_SRL:
+        case MI_RV32_SRLI:
+        case MI_RV32_SRA:
+        case MI_RV32_SRAI:
+        case MI_RV32_SLT:
+        case MI_RV32_SLTI:
+        case MI_RV32_SLTU:
+        case MI_RV32_SLTIU:
+        case MI_RV32_SEQZ:
+        case MI_RV32_SNEZ:
+        case MI_RV32_FMV_RR:
+            return true;
+        case MI_RV32_BCC:
+            return allow_branch;
+        default:
+            return false;
+    }
+}
+
+/* Prove that `reg` is unconditionally overwritten before any read on entry to `blk_id`. */
+static bool rv64_sw_reg_dead_on_entry(const MFunc *mf, uint32_t blk_id, MPReg reg) {
+    for (uint32_t hop = 0u; hop < 2u; ++hop) {
+        if (blk_id >= mf->blocks.len) return false;
+        const MBlock *blk = &mf->blocks.data[blk_id];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            if (ins->op == MI_NOP) continue;
+            if (ins->op == MI_RV32_J && ins->op_count == 1u && ins->ops[0].kind == MOP_BLOCK) {
+                blk_id = ins->ops[0].u.block_id;
+                goto next_hop;
+            }
+            if (ins->is_call || ins->op == MI_RV32_CALL || ins->op == MI_RV32_CALL_IND ||
+                ins->op == MI_RV32_TLS_ADDR || ins->op == MI_RV32_RET ||
+                ins->op == MI_RV32_BCC || ins->op == MI_RV32_SWITCH_TBL) {
+                return false;
+            }
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use &&
+                    ins->ops[k].u.preg == reg) {
+                    return false;
+                }
+            }
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_def &&
+                    ins->ops[k].u.preg == reg) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    next_hop:;
+    }
+    return false;
+}
+
+static bool rv64_sw_check_early_insts(const MBlock *blk, uint32_t count,
+                                      const MPReg cs_map[32], uint32_t *clobbered_gp) {
+    for (uint32_t j = 0u; j < count; ++j) {
+        const MInst *ins = &blk->insts.data[j];
+        if (!rv64_sw_inst_allowed(ins, false)) return false;
+
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            const MOperand *op = &ins->ops[k];
+            if (op->kind != MOP_PREG || !op->is_use) continue;
+            MPReg p = op->u.preg;
+            if (rv32_is_fp_preg(p)) {
+                if (rv64_sw_is_cs_fp(p)) return false;
+                continue;
+            }
+            if (!rv64_sw_check_gp_reg(p, false)) return false;
+            if (rv64_sw_is_cs_gp(p)) {
+                uint32_t r = rv32_reg_num(p);
+                if (cs_map[r] == RV64_SW_MPREG_NONE) return false;
+                uint32_t sr = rv32_reg_num(cs_map[r]);
+                if ((*clobbered_gp & (1u << sr)) != 0u) return false;
+            }
+        }
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            const MOperand *op = &ins->ops[k];
+            if (op->kind != MOP_PREG || !op->is_def) continue;
+            MPReg p = op->u.preg;
+            if (rv32_is_fp_preg(p)) {
+                if (rv64_sw_is_cs_fp(p)) return false;
+                continue;
+            }
+            if (rv64_sw_is_cs_gp(p) || !rv64_sw_check_gp_reg(p, true)) return false;
+            uint32_t r = rv32_reg_num(p);
+            if (r < 32u) *clobbered_gp |= (1u << r);
+        }
+    }
+    return true;
+}
+
+static bool rv64_sw_check_early_blk(const MFunc *mf, uint32_t cand_id,
+                                    const MPReg cs_map[32], uint32_t *out_hop2) {
+    *out_hop2 = UINT32_MAX;
+    const MBlock *eb = &mf->blocks.data[cand_id];
+    uint32_t elen = eb->insts.len;
+    if (elen == 0u || elen > RV64_SW_MAX_EARLY) return false;
+
+    uint32_t clobbered_gp = 0u;
+    const MInst *last = &eb->insts.data[elen - 1u];
+    if (last->op == MI_RV32_RET) {
+        return rv64_sw_check_early_insts(eb, elen - 1u, cs_map, &clobbered_gp);
+    }
+    if (last->op == MI_RV32_J && last->op_count == 1u && last->ops[0].kind == MOP_BLOCK) {
+        uint32_t nxt = last->ops[0].u.block_id;
+        if (nxt == 0u || nxt == cand_id || nxt >= mf->blocks.len) return false;
+        const MBlock *eb2 = &mf->blocks.data[nxt];
+        uint32_t elen2 = eb2->insts.len;
+        if (elen2 == 0u || (elen - 1u) + elen2 > RV64_SW_MAX_EARLY) return false;
+        if (eb2->insts.data[elen2 - 1u].op != MI_RV32_RET) return false;
+        if (!rv64_sw_check_early_insts(eb, elen - 1u, cs_map, &clobbered_gp)) return false;
+        if (!rv64_sw_check_early_insts(eb2, elen2 - 1u, cs_map, &clobbered_gp)) return false;
+        *out_hop2 = nxt;
+        return true;
+    }
+    return false;
+}
+
+static void rv64_sw_rewrite_inst(MInst *ins, const MPReg cs_map[32], MPReg li_retarget) {
+    for (uint32_t k = 0u; k < ins->op_count; ++k) {
+        if (ins->ops[k].kind == MOP_PREG && ins->ops[k].is_use) {
+            MPReg p = ins->ops[k].u.preg;
+            if (li_retarget != RV64_SW_MPREG_NONE && p == li_retarget) {
+                ins->ops[k].u.preg = RV32_SCRATCH_GP0;
+            } else if (rv64_sw_is_cs_gp(p)) {
+                MPReg mapped = cs_map[rv32_reg_num(p)];
+                if (mapped != RV64_SW_MPREG_NONE) {
+                    ins->ops[k].u.preg = mapped;
+                }
+            }
+        }
+    }
+}
+
+static bool rv64_try_shrink_wrap(MFunc *mf, bool need_frame, bool use_fp, bool has_dbg,
+                                 uint64_t total_frame) {
+    if (!need_frame || use_fp || has_dbg || mf->dbg_vars.len > 0u ||
+        mf->is_variadic || mf->has_alloca_dyn || mf->has_returns_twice_call ||
+        total_frame == 0u || total_frame > 2047u || mf->blocks.len < 2u) {
+        return false;
+    }
+
+    /* Block 0 must have no incoming edges from any block or jump table. */
+    for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const MInst *ins = &blk->insts.data[j];
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id == 0u) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
+        const MJTable *tbl = &mf->jtables.data[jt];
+        for (uint32_t k = 0u; k < tbl->num_entries; ++k) {
+            if (tbl->targets[k] == 0u) return false;
+        }
+    }
+
+    const MBlock *b0 = &mf->blocks.data[0];
+    uint32_t len0 = b0->insts.len;
+    if (len0 < 2u || len0 > RV64_SW_MAX_B0) return false;
+
+    const MInst *br_c = &b0->insts.data[len0 - 2u];
+    const MInst *br_u = &b0->insts.data[len0 - 1u];
+    if (br_c->op != MI_RV32_BCC || br_c->op_count != 4u || br_c->ops[3].kind != MOP_BLOCK ||
+        br_u->op != MI_RV32_J || br_u->op_count != 1u || br_u->ops[0].kind != MOP_BLOCK) {
+        return false;
+    }
+    uint32_t t_blk = br_c->ops[3].u.block_id;
+    uint32_t f_blk = br_u->ops[0].u.block_id;
+    if (t_blk == 0u || f_blk == 0u || t_blk == f_blk ||
+        t_blk >= mf->blocks.len || f_blk >= mf->blocks.len) {
+        return false;
+    }
+
+    MPReg cs_map[32];
+    for (uint32_t r = 0u; r < 32u; ++r) cs_map[r] = RV64_SW_MPREG_NONE;
+    bool     is_def_copy[RV64_SW_MAX_B0];
+    memset(is_def_copy, 0, sizeof(is_def_copy));
+    MInst    def_copies[RV64_SW_MAX_COPIES];
+    uint32_t n_def_copies = 0u;
+    uint32_t written_gp = 0u;
+    uint32_t src_gp     = 0u;
+    MPReg    li_retarget = RV64_SW_MPREG_NONE;
+
+    for (uint32_t j = 0u; j + 1u < len0; ++j) {
+        const MInst *ins = &b0->insts.data[j];
+        bool is_last_br = (j + 2u == len0);
+        if (!rv64_sw_inst_allowed(ins, is_last_br)) return false;
+
+        if (!is_last_br && (ins->op == MI_COPY || ins->op == MI_RV32_MV) &&
+            ins->op_count == 2u && ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG &&
+            rv64_sw_is_cs_gp(ins->ops[0].u.preg)) {
+            MPReg d = ins->ops[0].u.preg;
+            MPReg s = ins->ops[1].u.preg;
+            uint32_t dn = rv32_reg_num(d);
+            uint32_t sn = rv32_reg_num(s);
+            if (!rv64_sw_is_safe_arg_gp(s) || cs_map[dn] != RV64_SW_MPREG_NONE ||
+                (written_gp & (1u << sn)) != 0u || n_def_copies >= RV64_SW_MAX_COPIES) {
+                return false;
+            }
+            cs_map[dn]     = s;
+            is_def_copy[j] = true;
+            src_gp        |= (1u << sn);
+            def_copies[n_def_copies++] = *ins;
+            continue;
+        }
+
+        /* Allow a colliding `li aX, imm` immediately before `bcc` (e.g. `mv s1, a0; li a0, 1; bge a0, s1`)
+         * by retargeting it to RV32_SCRATCH_GP0 if `aX` is provably dead on both branch targets. */
+        if (len0 >= 3u && j + 3u == len0 && ins->op == MI_RV32_LI && ins->op_count == 2u &&
+            ins->ops[0].kind == MOP_PREG && rv64_sw_is_safe_arg_gp(ins->ops[0].u.preg)) {
+            MPReg lr = ins->ops[0].u.preg;
+            uint32_t rn = rv32_reg_num(lr);
+            if ((src_gp & (1u << rn)) != 0u && (written_gp & (1u << rn)) == 0u &&
+                li_retarget == RV64_SW_MPREG_NONE &&
+                rv64_sw_reg_dead_on_entry(mf, t_blk, lr) &&
+                rv64_sw_reg_dead_on_entry(mf, f_blk, lr)) {
+                li_retarget = lr;
+                continue;
+            }
+        }
+
+        for (uint32_t k = 0u; k < ins->op_count; ++k) {
+            const MOperand *op = &ins->ops[k];
+            if (op->kind != MOP_PREG) continue;
+            MPReg p = op->u.preg;
+            if (rv32_is_fp_preg(p)) {
+                if (rv64_sw_is_cs_fp(p)) return false;
+                continue;
+            }
+            if (!rv64_sw_check_gp_reg(p, op->is_def)) return false;
+            uint32_t r = rv32_reg_num(p);
+            if (op->is_def) {
+                if (rv64_sw_is_cs_gp(p)) return false;
+                if (r < 32u && (src_gp & (1u << r)) != 0u) return false;
+                if (r < 32u) written_gp |= (1u << r);
+            }
+            if (op->is_use && rv64_sw_is_cs_gp(p)) {
+                if (cs_map[r] == RV64_SW_MPREG_NONE) return false;
+            }
+        }
+    }
+    if ((written_gp & src_gp) != 0u) return false;
+
+    uint32_t early_orig = 0u, slow_orig = 0u, early_hop2 = UINT32_MAX;
+    bool early_is_true = false;
+    if (rv64_sw_check_early_blk(mf, t_blk, cs_map, &early_hop2)) {
+        early_orig    = t_blk;
+        slow_orig     = f_blk;
+        early_is_true = true;
+    } else if (rv64_sw_check_early_blk(mf, f_blk, cs_map, &early_hop2)) {
+        early_orig    = f_blk;
+        slow_orig     = t_blk;
+        early_is_true = false;
+    } else {
+        return false;
+    }
+
+    MInstVec b0_new = {0};
+    for (uint32_t j = 0u; j + 2u < len0; ++j) {
+        if (is_def_copy[j]) continue;
+        MInst mi = b0->insts.data[j];
+        if (li_retarget != RV64_SW_MPREG_NONE && j + 3u == len0 && mi.op == MI_RV32_LI) {
+            mi.ops[0].u.preg = RV32_SCRATCH_GP0;
+        } else {
+            rv64_sw_rewrite_inst(&mi, cs_map, RV64_SW_MPREG_NONE);
+        }
+        PIR_VEC_PUSH(&b0_new, mi);
+    }
+    MInst new_brc = *br_c;
+    rv64_sw_rewrite_inst(&new_brc, cs_map, li_retarget);
+    new_brc.ops[3].u.block_id = early_is_true ? 1u : 2u;
+    PIR_VEC_PUSH(&b0_new, new_brc);
+    MInst new_bru = *br_u;
+    new_bru.ops[0].u.block_id = early_is_true ? 2u : 1u;
+    PIR_VEC_PUSH(&b0_new, new_bru);
+
+    MInstVec early_insts = {0};
+    const MBlock *eb = &mf->blocks.data[early_orig];
+    if (early_hop2 == UINT32_MAX) {
+        for (uint32_t j = 0u; j < eb->insts.len; ++j) {
+            MInst mi = eb->insts.data[j];
+            rv64_sw_rewrite_inst(&mi, cs_map, RV64_SW_MPREG_NONE);
+            PIR_VEC_PUSH(&early_insts, mi);
+        }
+    } else {
+        for (uint32_t j = 0u; j + 1u < eb->insts.len; ++j) {
+            MInst mi = eb->insts.data[j];
+            rv64_sw_rewrite_inst(&mi, cs_map, RV64_SW_MPREG_NONE);
+            PIR_VEC_PUSH(&early_insts, mi);
+        }
+        const MBlock *eb2 = &mf->blocks.data[early_hop2];
+        for (uint32_t j = 0u; j < eb2->insts.len; ++j) {
+            MInst mi = eb2->insts.data[j];
+            rv64_sw_rewrite_inst(&mi, cs_map, RV64_SW_MPREG_NONE);
+            PIR_VEC_PUSH(&early_insts, mi);
+        }
+    }
+
+    MInstVec prol_insts = {0};
+    for (uint32_t c = 0u; c < n_def_copies; ++c) {
+        PIR_VEC_PUSH(&prol_insts, def_copies[c]);
+    }
+    PIR_VEC_PUSH(&prol_insts, minst_make_1(MI_RV32_J, 8u, 0u, mop_block(slow_orig + 2u)));
+
+    uint32_t old_n = mf->blocks.len;
+    MBlock zblk;
+    memset(&zblk, 0, sizeof(zblk));
+    PIR_VEC_PUSH(&mf->blocks, zblk);
+    PIR_VEC_PUSH(&mf->blocks, zblk);
+    memmove(&mf->blocks.data[3], &mf->blocks.data[1], (size_t)(old_n - 1u) * sizeof(MBlock));
+
+    PIR_VEC_FREE(&mf->blocks.data[0].insts);
+    mf->blocks.data[0].insts = b0_new;
+
+    memset(&mf->blocks.data[1], 0, sizeof(MBlock));
+    mf->blocks.data[1].id    = 1u;
+    mf->blocks.data[1].label = "sw_early_ret";
+    mf->blocks.data[1].insts = early_insts;
+
+    memset(&mf->blocks.data[2], 0, sizeof(MBlock));
+    mf->blocks.data[2].id    = 2u;
+    mf->blocks.data[2].label = "sw_prologue";
+    mf->blocks.data[2].insts = prol_insts;
+
+    for (uint32_t b = 3u; b < mf->blocks.len; ++b) {
+        MBlock *blk = &mf->blocks.data[b];
+        blk->id = b;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            MInst *ins = &blk->insts.data[j];
+            for (uint32_t k = 0u; k < ins->op_count; ++k) {
+                if (ins->ops[k].kind == MOP_BLOCK && ins->ops[k].u.block_id >= 1u) {
+                    ins->ops[k].u.block_id += 2u;
+                }
+            }
+        }
+    }
+    for (uint32_t jt = 0u; jt < mf->jtables.len; ++jt) {
+        MJTable *tbl = &mf->jtables.data[jt];
+        for (uint32_t k = 0u; k < tbl->num_entries; ++k) {
+            if (tbl->targets[k] >= 1u) tbl->targets[k] += 2u;
+        }
+    }
+    return true;
+}
+
 bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     (void)diag;
     if (mf->blocks.len == 0u) return true;
@@ -151,11 +563,15 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
     MPReg   frame_base = (need_frame && use_fp) ? RV32_FP_REG : RV32_SP;
     int64_t frame_bias = (need_frame && !use_fp) ? (int64_t)total_frame : 0;
 
+    bool shrink_wrapped = rv64_try_shrink_wrap(mf, need_frame, use_fp, has_dbg, total_frame);
+    uint32_t prologue_blk  = shrink_wrapped ? 2u : 0u;
+    uint32_t early_ret_blk = shrink_wrapped ? 1u : UINT32_MAX;
+
     for (uint32_t b = 0u; b < mf->blocks.len; ++b) {
         MBlock *blk = &mf->blocks.data[b];
         MInstVec out = {0};
 
-        if (b == 0u && need_frame) {
+        if (b == prologue_blk && need_frame) {
             emit_sp_adj(&out, -(int64_t)total_frame, 0u);
             if (use_fp) {
                 if (need_ra) {
@@ -272,7 +688,7 @@ bool pir_rv64_frame_lower(MFunc *mf, PirDiag *diag) {
                 emit_add_off(&out, tmp, RV32_FP_REG, va_off, tmp, loc);
                 emit_mem_at_off(&out, false, tmp, ap, 0, 8u, false, RV32_SCRATCH_GP2, loc);
             } else if (ins.op == MI_RV32_RET) {
-                if (need_frame) {
+                if (need_frame && b != early_ret_blk) {
                     for (uint32_t i = 0u; i < n_cs_fp; ++i) {
                         emit_mem_at_off(&out, true, cs_fp[i], frame_base, frame_bias + cs_fp_off[i],
                                         8u, true, RV32_SCRATCH_GP1, loc);

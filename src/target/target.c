@@ -57,7 +57,7 @@ static const PirArchDesc ARCH_TABLE[] = {
 
     /* Unix / Workstation 64-bit */
     { PIR_ARCH_RV64,   OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, false, false, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 0u, 64u, false, false, true, false, true, false, true, true, true,
       "riscv64", "runtime/pir_rt_rv64.c" },
     { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
       8u, 8u, 8u, 128u, 64u, false, true, true, false, false, false, true, true, true,
@@ -69,7 +69,7 @@ static const PirArchDesc ARCH_TABLE[] = {
       8u, 8u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
       "mips64", "runtime/pir_rt_mips64.c" },
     { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, false, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, false, true, true, false, true, false, true, true, true,
       "loongarch64", "runtime/pir_rt_loongarch64.c" },
     { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
       8u, 32u, 8u, 128u, 64u, true, true, true, false, false, false, true, true, true,

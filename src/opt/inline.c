@@ -947,19 +947,147 @@ static uint32_t build_bottom_up_order(const PirModule *mod, uint32_t *order) {
     return order_len;
 }
 
-void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
-    if (mod->funcs.len == 0u) return;
-    PirFuncId memcpy_cid = inline_find_or_declare_memcpy(mod, target);
-    uint32_t next_inl_loc_id = seed_next_inl_loc_id(mod);
-    uint32_t nfuncs = mod->funcs.len;
+static void snapshot_func_for_self_inline(const PirFunction *src, PirFunction *dst) {
+    *dst = *src;
+    dst->blocks.data = NULL; dst->blocks.len = 0u; dst->blocks.cap = 0u;
+    dst->insts.data  = NULL; dst->insts.len  = 0u; dst->insts.cap  = 0u;
+    dst->values.data = NULL; dst->values.len = 0u; dst->values.cap = 0u;
 
-    /* Count direct calls, detect self-recursion, and track address-taken functions. */
-    uint32_t *call_counts   = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
-    bool     *is_self_rec   = (bool *)calloc(nfuncs, sizeof(bool));
-    bool     *is_addr_taken = (bool *)calloc(nfuncs, sizeof(bool));
-    bool     *inlined_mut   = (bool *)calloc(nfuncs, sizeof(bool));
-    uint32_t *order         = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
-    if (!call_counts || !is_self_rec || !is_addr_taken || !inlined_mut || !order) abort();
+    if (src->blocks.len > 0u) {
+        dst->blocks.data = (PirBlock *)malloc(src->blocks.len * sizeof(PirBlock));
+        if (!dst->blocks.data) abort();
+        dst->blocks.len = src->blocks.len;
+        dst->blocks.cap = src->blocks.len;
+        for (uint32_t b = 0u; b < src->blocks.len; ++b) {
+            PirBlock *db = &dst->blocks.data[b];
+            const PirBlock *sb = &src->blocks.data[b];
+            *db = *sb;
+            db->params.data = NULL; db->params.len = 0u; db->params.cap = 0u;
+            db->insts.data  = NULL; db->insts.len  = 0u; db->insts.cap  = 0u;
+            if (sb->params.len > 0u) {
+                db->params.data = (PirValueId *)malloc(sb->params.len * sizeof(PirValueId));
+                if (!db->params.data) abort();
+                memcpy(db->params.data, sb->params.data, sb->params.len * sizeof(PirValueId));
+                db->params.len = sb->params.len;
+                db->params.cap = sb->params.len;
+            }
+            if (sb->insts.len > 0u) {
+                db->insts.data = (PirInstId *)malloc(sb->insts.len * sizeof(PirInstId));
+                if (!db->insts.data) abort();
+                memcpy(db->insts.data, sb->insts.data, sb->insts.len * sizeof(PirInstId));
+                db->insts.len = sb->insts.len;
+                db->insts.cap = sb->insts.len;
+            }
+        }
+    }
+    if (src->insts.len > 0u) {
+        dst->insts.data = (PirInst *)malloc(src->insts.len * sizeof(PirInst));
+        if (!dst->insts.data) abort();
+        memcpy(dst->insts.data, src->insts.data, src->insts.len * sizeof(PirInst));
+        dst->insts.len = src->insts.len;
+        dst->insts.cap = src->insts.len;
+    }
+    if (src->values.len > 0u) {
+        dst->values.data = (PirValueDef *)malloc(src->values.len * sizeof(PirValueDef));
+        if (!dst->values.data) abort();
+        memcpy(dst->values.data, src->values.data, src->values.len * sizeof(PirValueDef));
+        dst->values.len = src->values.len;
+        dst->values.cap = src->values.len;
+    }
+}
+
+static void free_func_snapshot(PirFunction *snap) {
+    for (uint32_t b = 0u; b < snap->blocks.len; ++b) {
+        free(snap->blocks.data[b].params.data);
+        free(snap->blocks.data[b].insts.data);
+    }
+    free(snap->blocks.data);
+    free(snap->insts.data);
+    free(snap->values.data);
+}
+
+static void self_inline_tiny_o3(PirModule *mod, const PirTargetSpec *target,
+                                PirFuncId fi, PirFuncId memcpy_cid,
+                                uint32_t *next_inl_loc_id) {
+    PirFunction *fn = &mod->funcs.data[fi];
+    if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL ||
+        fn->linkage == PIR_LINK_WEAK || fn->is_variadic ||
+        (fn->attrs & PIR_FATTR_NOINLINE) != 0u) {
+        return;
+    }
+    uint8_t ptr_bytes = target ? target->ptr_bytes : 8u;
+
+    /* At -O3, allow up to 2 rounds of bounded self-inlining for tiny non-alloca recursive functions. */
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        if (fn->insts.len > 60u || fn->blocks.len > 20u) break;
+
+        PirFunction snap;
+        snapshot_func_for_self_inline(fn, &snap);
+        PirCfg scfg;
+        pir_cfg_build(&scfg, &snap);
+
+        uint32_t snap_insts = 0u;
+        uint64_t snap_alloca_bytes = 0u;
+        bool snap_has_call = false;
+        bool ok = is_callee_inlineable(mod, &snap, &scfg, target, memcpy_cid,
+                                       2u, true, false, &snap_insts,
+                                       &snap_alloca_bytes, &snap_has_call);
+        bool has_loop = cfg_has_backedge(&scfg);
+        uint32_t self_calls = 0u;
+        if (ok && snap_alloca_bytes == 0u) {
+            for (uint32_t ri = 0u; ri < scfg.rpo_len; ++ri) {
+                const PirBlock *sb = &snap.blocks.data[scfg.rpo[ri]];
+                for (uint32_t j = 0u; j < sb->insts.len; ++j) {
+                    const PirInst *sins = &snap.insts.data[sb->insts.data[j]];
+                    if (sins->op == PIR_OP_CALL && sins->operand_count >= 1u &&
+                        sins->unwind_lpad_id == 0u &&
+                        pir_mod_find_func(mod, &sins->operands[0]) == fi &&
+                        call_site_matches_callee(mod, &snap, sins, &snap, ptr_bytes)) {
+                        self_calls++;
+                    }
+                }
+            }
+        }
+        bool eligible = ok && snap_alloca_bytes == 0u && self_calls >= 1u &&
+            (has_loop
+                ? (round == 0u && self_calls == 1u && snap_insts <= 20u && scfg.rpo_len <= 8u)
+                : (round == 0u ? (self_calls <= 3u && snap_insts <= 28u && scfg.rpo_len <= 10u)
+                               : (self_calls <= 4u && snap_insts <= 56u && scfg.rpo_len <= 20u)));
+        if (!eligible) {
+            pir_cfg_destroy(&scfg);
+            free_func_snapshot(&snap);
+            break;
+        }
+
+        uint32_t orig_ninsts = fn->insts.len;
+        bool did_any = false;
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            for (uint32_t j = 0u; j < fn->blocks.data[bi].insts.len; ++j) {
+                PirInstId iid = fn->blocks.data[bi].insts.data[j];
+                if (iid >= orig_ninsts) continue;
+                const PirInst *ins = &fn->insts.data[iid];
+                if (ins->op != PIR_OP_CALL || ins->operand_count < 1u || ins->unwind_lpad_id > 0u) {
+                    continue;
+                }
+                if (pir_mod_find_func(mod, &ins->operands[0]) != fi) continue;
+                if (!call_site_matches_callee(mod, fn, ins, &snap, ptr_bytes)) continue;
+
+                inline_call_site(mod, fn, bi, j, &snap, &scfg, memcpy_cid, ptr_bytes,
+                                 next_inl_loc_id);
+                did_any = true;
+                break;
+            }
+        }
+        pir_cfg_destroy(&scfg);
+        free_func_snapshot(&snap);
+        if (!did_any) break;
+    }
+}
+
+static bool *build_addr_taken_map(const PirModule *mod) {
+    uint32_t nfuncs = mod->funcs.len;
+    bool *is_addr_taken = (bool *)calloc(nfuncs, sizeof(bool));
+    if (!is_addr_taken) abort();
 
     for (uint32_t ai = 0u; ai < mod->aliases.len; ++ai) {
         const PirAlias *al = &mod->aliases.data[ai];
@@ -995,7 +1123,6 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
             }
         }
     }
-
     for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
         const PirFunction *fn = &mod->funcs.data[fi];
         if (!fn->is_defined) continue;
@@ -1005,13 +1132,6 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                 const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
                 bool is_direct_call = (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL ||
                                        ins->op == PIR_OP_INVOKE);
-                if (is_direct_call && ins->operand_count >= 1u) {
-                    uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
-                    if (cid < nfuncs) {
-                        call_counts[cid]++;
-                        if (cid == fi) is_self_rec[fi] = true;
-                    }
-                }
                 uint32_t start_op = is_direct_call ? 1u : 0u;
                 for (uint32_t k = start_op; k < ins->operand_count; ++k) {
                     if (ins->operands[k].kind == PIR_OPER_SYM && ins->operands[k].u.sym.is_func) {
@@ -1027,6 +1147,70 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
                             uint32_t cid = pir_mod_find_func(mod, &bt->args[k]);
                             if (cid < nfuncs) is_addr_taken[cid] = true;
                         }
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        if (fn->section != NULL || fn->naked_asm != NULL ||
+            (fn->attrs & PIR_FATTR_NAKED) != 0u ||
+            (fn->name != NULL && strcmp(fn->name, "main") == 0)) {
+            is_addr_taken[fi] = true;
+            continue;
+        }
+        if (fn->name != NULL) {
+            const char *asm_name = pir_sym_is_raw(fn->name) ? (fn->name + 1) : fn->name;
+            if (asm_name[0] != '\0') {
+                for (uint32_t ai = 0u; ai < mod->module_asms.len && !is_addr_taken[fi]; ++ai) {
+                    if (mod->module_asms.data[ai] &&
+                        strstr(mod->module_asms.data[ai], asm_name) != NULL) {
+                        is_addr_taken[fi] = true;
+                    }
+                }
+                for (uint32_t nfi = 0u; nfi < nfuncs && !is_addr_taken[fi]; ++nfi) {
+                    const PirFunction *nf = &mod->funcs.data[nfi];
+                    if (nf->is_defined && nf->naked_asm != NULL &&
+                        strstr(nf->naked_asm, asm_name) != NULL) {
+                        is_addr_taken[fi] = true;
+                    }
+                }
+            }
+        }
+    }
+    return is_addr_taken;
+}
+
+void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
+    if (mod->funcs.len == 0u) return;
+    PirFuncId memcpy_cid = inline_find_or_declare_memcpy(mod, target);
+    uint32_t next_inl_loc_id = seed_next_inl_loc_id(mod);
+    uint32_t nfuncs = mod->funcs.len;
+
+    /* Count direct calls, detect self-recursion, and track address-taken functions. */
+    uint32_t *call_counts   = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+    bool     *is_self_rec   = (bool *)calloc(nfuncs, sizeof(bool));
+    bool     *is_addr_taken = build_addr_taken_map(mod);
+    bool     *inlined_mut   = (bool *)calloc(nfuncs, sizeof(bool));
+    uint32_t *order         = (uint32_t *)malloc(nfuncs * sizeof(uint32_t));
+    if (!call_counts || !is_self_rec || !is_addr_taken || !inlined_mut || !order) abort();
+
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+            const PirBlock *blk = &fn->blocks.data[bi];
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                bool is_direct_call = (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL ||
+                                       ins->op == PIR_OP_INVOKE);
+                if (is_direct_call && ins->operand_count >= 1u) {
+                    uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
+                    if (cid < nfuncs) {
+                        call_counts[cid]++;
+                        if (cid == fi) is_self_rec[fi] = true;
                     }
                 }
             }
@@ -1131,9 +1315,380 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
         }
     }
 
+    if (o3) {
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            if (is_self_rec[fi]) {
+                self_inline_tiny_o3(mod, target, fi, memcpy_cid, &next_inl_loc_id);
+            }
+        }
+    }
+
     free(order);
     free(inlined_mut);
     free(is_addr_taken);
     free(is_self_rec);
     free(call_counts);
+}
+
+void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
+    pir_opt_inline_ex(mod, target, false);
+}
+
+/* =========================================================================
+ * IPA Dead-Parameter & Invariant Constant-Argument Elimination
+ * =========================================================================
+ * For non-address-taken PIR_LINK_INTERNAL functions (all call sites visible):
+ *  - Drops unused scalar/ptr parameters (e.g. unused static links %__sl) from
+ *    both the function signature and all direct CALL/TAILCALL sites.
+ *  - Replaces any scalar integer parameter whose non-recursive call sites all
+ *    pass the same integer constant (and whose self-recursive call sites pass
+ *    either that constant or the parameter unchanged) with a PIR_OP_CONST in
+ *    the entry block, then drops the parameter.
+ */
+/* Collapse block parameters whose incoming edges all pass either the block param
+ * itself or a single entry-defined / function-parameter value `root_v`, removing
+ * the redundant block parameter immediately so IPA sees direct parameter uses. */
+static void collapse_entry_invariant_block_params(PirFunction *fn) {
+    if (!fn->is_defined || fn->blocks.len == 0u) return;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t b = 1u; b < fn->blocks.len; ++b) {
+            PirBlock *blk = &fn->blocks.data[b];
+            if (blk->params.len == 0u) continue;
+            uint32_t np = blk->params.len;
+            PirValueId *repl = (PirValueId *)malloc(np * sizeof(PirValueId));
+            if (!repl) abort();
+            uint32_t nrepl = 0u;
+            for (uint32_t pi = 0u; pi < np; ++pi) {
+                PirValueId bp = blk->params.data[pi];
+                PirValueId root_v = PIR_INVALID_ID;
+                bool ok = true;
+                for (uint32_t sb = 0u; sb < fn->blocks.len && ok; ++sb) {
+                    const PirBlock *sblk = &fn->blocks.data[sb];
+                    if (sblk->insts.len == 0u) continue;
+                    const PirInst *term = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
+                    uint32_t nt = pir_inst_target_count(term);
+                    for (uint32_t ti = 0u; ti < nt; ++ti) {
+                        const PirBranchTarget *bt = pir_inst_target_const(term, ti);
+                        if (bt->target != b) continue;
+                        if (pi >= bt->arg_count || bt->args[pi].kind != PIR_OPER_VAL) {
+                            ok = false;
+                            break;
+                        }
+                        PirValueId av = bt->args[pi].u.val;
+                        if (av == bp) continue;
+                        if (root_v == PIR_INVALID_ID) root_v = av;
+                        else if (root_v != av) { ok = false; break; }
+                    }
+                }
+                bool root_is_entry_or_param = false;
+                if (ok && root_v != PIR_INVALID_ID && root_v < fn->values.len) {
+                    const PirValueDef *rvd = &fn->values.data[root_v];
+                    if (rvd->def_block == PIR_INVALID_ID && rvd->def_inst == PIR_INVALID_ID &&
+                        rvd->param_index < fn->param_count &&
+                        fn->params[rvd->param_index].val_id == root_v) {
+                        root_is_entry_or_param = true;
+                    } else if (rvd->def_block == 0u && rvd->def_inst < fn->insts.len) {
+                        root_is_entry_or_param = true;
+                    }
+                }
+                if (root_is_entry_or_param) {
+                    repl[pi] = root_v;
+                    nrepl++;
+                } else {
+                    repl[pi] = PIR_INVALID_ID;
+                }
+            }
+            if (nrepl > 0u) {
+                PirValueId *alias = (PirValueId *)malloc(fn->values.len * sizeof(PirValueId));
+                if (!alias) abort();
+                for (uint32_t v = 0u; v < fn->values.len; ++v) alias[v] = PIR_INVALID_ID;
+                uint32_t out_p = 0u;
+                for (uint32_t pi = 0u; pi < np; ++pi) {
+                    PirValueId bp = blk->params.data[pi];
+                    if (repl[pi] != PIR_INVALID_ID) {
+                        alias[bp] = repl[pi];
+                        fn->values.data[bp].def_block   = PIR_INVALID_ID;
+                        fn->values.data[bp].def_inst    = PIR_INVALID_ID;
+                        fn->values.data[bp].param_index = 0u;
+                    } else {
+                        blk->params.data[out_p] = bp;
+                        fn->values.data[bp].param_index = out_p;
+                        out_p++;
+                    }
+                }
+                blk->params.len = out_p;
+
+                /* Compact branch target arguments for all edges targeting b. */
+                for (uint32_t sb = 0u; sb < fn->blocks.len; ++sb) {
+                    const PirBlock *sblk = &fn->blocks.data[sb];
+                    if (sblk->insts.len == 0u) continue;
+                    PirInst *term = &fn->insts.data[sblk->insts.data[sblk->insts.len - 1u]];
+                    uint32_t nt = pir_inst_target_count(term);
+                    for (uint32_t ti = 0u; ti < nt; ++ti) {
+                        PirBranchTarget *bt = pir_inst_target(term, ti);
+                        if (bt->target != b || bt->arg_count != np) continue;
+                        uint32_t oa = 0u;
+                        for (uint32_t pi = 0u; pi < np; ++pi) {
+                            if (repl[pi] == PIR_INVALID_ID) {
+                                bt->args[oa++] = bt->args[pi];
+                            }
+                        }
+                        bt->arg_count = oa;
+                    }
+                }
+                pir_fn_apply_val_alias(fn, alias, fn->values.len);
+                free(alias);
+                changed = true;
+            }
+            free(repl);
+        }
+    }
+}
+
+void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
+    (void)target;
+    if (!mod || mod->funcs.len == 0u) return;
+    uint32_t nfuncs = mod->funcs.len;
+    bool *is_addr_taken = build_addr_taken_map(mod);
+
+    for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+        PirFunction *fn = &mod->funcs.data[fi];
+        if (fn->is_defined && fn->blocks.len > 0u && fn->naked_asm == NULL) {
+            collapse_entry_invariant_block_params(fn);
+        }
+    }
+
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        bool any_changed = false;
+
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL ||
+                fn->linkage != PIR_LINK_INTERNAL || fn->is_variadic ||
+                fn->dbg_id != PIR_INVALID_ID ||
+                (fn->attrs & PIR_FATTR_NOINLINE) != 0u ||
+                fn->param_count == 0u || is_addr_taken[fi]) {
+                continue;
+            }
+            /* Skip functions with special ABI-lowered parameter layouts (byval, sret,
+             * forced stack spill, multi-word AVR groups, or custom stack alignments). */
+            if (fn->cabi_ret.kind != PIR_CABI_RET_NONE) continue;
+            uint32_t np = fn->param_count;
+            bool abi_ok = true;
+            for (uint32_t k = 0u; k < np; ++k) {
+                const PirParamDecl *pd = &fn->params[k];
+                if (pd->abi_kind != PIR_PARAM_NORMAL || pd->abi_byval_size != 0u ||
+                    pd->abi_stack_align != 0u || pd->abi_force_stack || pd->abi_group_words > 1u) {
+                    abi_ok = false;
+                    break;
+                }
+            }
+            if (!abi_ok) continue;
+
+            /* Count non-debug uses of each parameter inside fn, excluding pure self-recursive
+             * pass-throughs at the same parameter position (which disappear when the param drops). */
+            uint32_t *uses = pir_fn_build_use_counts(fn);
+            uint32_t *self_pass_uses = (uint32_t *)calloc(np, sizeof(uint32_t));
+            bool *param_dead    = (bool *)calloc(np, sizeof(bool));
+            bool *param_can_c   = (bool *)calloc(np, sizeof(bool));
+            bool *param_has_c   = (bool *)calloc(np, sizeof(bool));
+            uint64_t *param_cval = (uint64_t *)calloc(np, sizeof(uint64_t));
+            bool *param_no_drop = (bool *)calloc(np, sizeof(bool));
+            if (!self_pass_uses || !param_dead || !param_can_c || !param_has_c ||
+                !param_cval || !param_no_drop) {
+                abort();
+            }
+
+            for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+                const PirBlock *blk = &fn->blocks.data[bi];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if ((ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) &&
+                        ins->operand_count == 1u + np &&
+                        pir_mod_find_func(mod, &ins->operands[0]) == fi) {
+                        for (uint32_t k = 0u; k < np; ++k) {
+                            if (ins->operands[1u + k].kind == PIR_OPER_VAL &&
+                                ins->operands[1u + k].u.val == fn->params[k].val_id) {
+                                self_pass_uses[k]++;
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < np; ++k) {
+                PirValueId pv = fn->params[k].val_id;
+                param_dead[k] = (pv < fn->values.len && uses[pv] <= self_pass_uses[k]);
+                uint32_t pbits = pir_scalar_int_bits(fn->params[k].type);
+                param_can_c[k] = (!param_dead[k] && pbits > 0u && pbits <= 64u);
+            }
+            free(self_pass_uses);
+            free(uses);
+
+            /* Scan every direct call site across the module to validate safety and constant args. */
+            uint32_t total_calls    = 0u;
+            uint32_t non_self_calls = 0u;
+            bool sites_ok = true;
+            for (uint32_t ci = 0u; ci < nfuncs && sites_ok; ++ci) {
+                const PirFunction *caller = &mod->funcs.data[ci];
+                if (!caller->is_defined) continue;
+                for (uint32_t bi = 0u; bi < caller->blocks.len && sites_ok; ++bi) {
+                    const PirBlock *blk = &caller->blocks.data[bi];
+                    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                        const PirInst *ins = &caller->insts.data[blk->insts.data[j]];
+                        if (ins->op != PIR_OP_CALL && ins->op != PIR_OP_TAILCALL &&
+                            ins->op != PIR_OP_INVOKE) {
+                            continue;
+                        }
+                        if (ins->operand_count < 1u) continue;
+                        if (pir_mod_find_func(mod, &ins->operands[0]) != fi) continue;
+                        if (ins->op == PIR_OP_INVOKE || ins->sig_id != PIR_INVALID_ID ||
+                            ins->operand_count != 1u + np) {
+                            sites_ok = false;
+                            break;
+                        }
+                        total_calls++;
+                        if (ci != fi) non_self_calls++;
+
+                        for (uint32_t k = 0u; k < np; ++k) {
+                            const PirOperand *arg = &ins->operands[1u + k];
+                            if (arg->call_abi != PIR_PARAM_NORMAL || arg->call_byval_size != 0u ||
+                                arg->call_stack_align != 0u || arg->call_force_stack ||
+                                arg->call_group_words > 1u || pir_op_is_tls_sym(mod, arg)) {
+                                param_no_drop[k] = true;
+                                param_can_c[k]   = false;
+                                continue;
+                            }
+                            if (!param_can_c[k]) continue;
+                            uint32_t pbits = pir_scalar_int_bits(fn->params[k].type);
+                            uint64_t raw = 0u;
+                            if (pir_op_const_int(caller, *arg, &raw)) {
+                                uint64_t masked = raw & pir_mask_bits(pbits);
+                                if (!param_has_c[k]) {
+                                    param_has_c[k] = true;
+                                    param_cval[k]  = masked;
+                                } else if (param_cval[k] != masked) {
+                                    param_can_c[k] = false;
+                                }
+                            } else if (ci == fi && arg->kind == PIR_OPER_VAL &&
+                                       arg->u.val == fn->params[k].val_id) {
+                                /* Self-recursive pass-through preserves invariance. */
+                            } else {
+                                param_can_c[k] = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (sites_ok && total_calls > 0u) {
+                bool *drop = (bool *)calloc(np, sizeof(bool));
+                if (!drop) abort();
+                uint32_t drop_cnt = 0u;
+                for (uint32_t k = 0u; k < np; ++k) {
+                    if (param_no_drop[k]) continue;
+                    bool do_const = (non_self_calls > 0u && param_can_c[k] && param_has_c[k]);
+                    if (param_dead[k] || do_const) {
+                        drop[k] = true;
+                        drop_cnt++;
+                    }
+                }
+
+                if (drop_cnt > 0u) {
+                    /* Materialize constant params at the start of entry block 0;
+                     * undef any DBG_VALUE referencing dropped dead params. */
+                    uint32_t ins_pos = 0u;
+                    for (uint32_t k = 0u; k < np; ++k) {
+                        if (!drop[k]) continue;
+                        PirValueId pv = fn->params[k].val_id;
+                        if (param_dead[k]) {
+                            for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+                                const PirBlock *blk = &fn->blocks.data[bi];
+                                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                                    PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                                    if (ins->op == PIR_OP_DBG_VALUE && ins->operand_count >= 1u &&
+                                        ins->operands[0].kind == PIR_OPER_VAL &&
+                                        ins->operands[0].u.val == pv) {
+                                        pir_dbg_value_set_undef(ins, fn->params[k].type);
+                                    }
+                                }
+                            }
+                            if (pv < fn->values.len) {
+                                fn->values.data[pv].def_block   = PIR_INVALID_ID;
+                                fn->values.data[pv].def_inst    = PIR_INVALID_ID;
+                                fn->values.data[pv].param_index = 0u;
+                            }
+                        } else {
+                            PirType pty = fn->params[k].type;
+                            uint32_t pbits = pir_scalar_int_bits(pty);
+                            int64_t sval = pir_sext_bits(param_cval[k], pbits);
+                            PirOperand imm = (sval < 0)
+                                ? pir_op_imm_i((uint64_t)(UINT64_C(0) - (uint64_t)sval), true, pty)
+                                : pir_op_imm_i((uint64_t)sval, false, pty);
+                            PirInst ci_inst = pir_make_inst(PIR_OP_CONST, pty, fn->src_line, 0u);
+                            ci_inst.operand_count = 1u;
+                            ci_inst.operands      = pir_alloc_ops(mod, 1u);
+                            ci_inst.operands[0]   = imm;
+                            ci_inst.results[0]    = pv;
+                            pir_block_insert_inst_at(fn, 0u, ins_pos++, ci_inst);
+                            if (pv < fn->values.len) {
+                                fn->values.data[pv].param_index = 0u;
+                            }
+                        }
+                    }
+
+                    /* Compact fn->params[]. */
+                    uint32_t new_np = 0u;
+                    for (uint32_t k = 0u; k < np; ++k) {
+                        if (!drop[k]) {
+                            fn->params[new_np] = fn->params[k];
+                            PirValueId pv = fn->params[new_np].val_id;
+                            if (pv < fn->values.len) {
+                                fn->values.data[pv].param_index = new_np;
+                            }
+                            new_np++;
+                        }
+                    }
+                    fn->param_count = new_np;
+
+                    /* Compact operands at all direct call sites to fi. */
+                    for (uint32_t ci = 0u; ci < nfuncs; ++ci) {
+                        PirFunction *caller = &mod->funcs.data[ci];
+                        if (!caller->is_defined) continue;
+                        for (uint32_t bi = 0u; bi < caller->blocks.len; ++bi) {
+                            const PirBlock *blk = &caller->blocks.data[bi];
+                            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                                PirInst *ins = &caller->insts.data[blk->insts.data[j]];
+                                if ((ins->op != PIR_OP_CALL && ins->op != PIR_OP_TAILCALL) ||
+                                    ins->operand_count != 1u + np) {
+                                    continue;
+                                }
+                                if (pir_mod_find_func(mod, &ins->operands[0]) != fi) continue;
+                                uint32_t out_k = 1u;
+                                for (uint32_t k = 0u; k < np; ++k) {
+                                    if (!drop[k]) {
+                                        ins->operands[out_k++] = ins->operands[1u + k];
+                                    }
+                                }
+                                ins->operand_count = out_k;
+                            }
+                        }
+                    }
+                    any_changed = true;
+                }
+                free(drop);
+            }
+
+            free(param_no_drop);
+            free(param_cval);
+            free(param_has_c);
+            free(param_can_c);
+            free(param_dead);
+        }
+
+        if (!any_changed) break;
+    }
+
+    free(is_addr_taken);
 }
