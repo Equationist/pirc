@@ -598,6 +598,28 @@ static bool reloc_loongarch(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
             if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
             loc[0] = (uint8_t)((loc[0] & 0xC0u) | (((uint8_t)(loc[0] - (uint8_t)SA)) & 0x3Fu));
             return true;
+        case 109u: /* R_LARCH_64_PCREL */ {
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            pir_buf_patch_u64(loc, (uint64_t)((int64_t)SA - (int64_t)P), false);
+            return true;
+        }
+        case 110u: /* R_LARCH_CALL36 (pcaddu18i + jirl 38-bit PC-relative call pair) */ {
+            if (!need_bytes(ctx, obj, loc_max, 8u)) return false;
+            int64_t diff = (int64_t)SA - (int64_t)P;
+            if (diff > INT64_MAX - INT64_C(0x20000)) {
+                pir_ld_error(ctx, "LoongArch CALL36 relocation overflow in '%s'", obj->path);
+                return false;
+            }
+            int64_t adj = diff + INT64_C(0x20000);
+            if (!pir_ld_check_srange(ctx, obj, adj, 38u, 3u)) return false;
+            uint32_t hi20  = (uint32_t)((uint64_t)adj >> 18u) & 0xFFFFFu;
+            uint32_t lo16  = (uint32_t)((uint64_t)diff >> 2u) & 0xFFFFu;
+            uint32_t insn0 = pir_buf_read_u32(loc, false);
+            uint32_t insn1 = pir_buf_read_u32(loc + 4u, false);
+            pir_buf_patch_u32(loc,      (insn0 & 0xFE00001Fu) | (hi20 << 5u),  false);
+            pir_buf_patch_u32(loc + 4u, (insn1 & 0xFC0003FFu) | (lo16 << 10u), false);
+            return true;
+        }
         case 47u:  /* R_LARCH_ADD8 */
             if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
             loc[0] = (uint8_t)(loc[0] + (uint8_t)SA);
