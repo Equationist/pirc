@@ -328,7 +328,7 @@ startproc(Extsym *progname, int Class)
 	if(Class == CLMAIN) {
 		puthead(CNULL, CLMAIN);
 		if (progname)
-		    strcpy (main_alias, progname->cextname);
+		    snprintf(main_alias, sizeof(main_alias), "%s", progname->cextname);
 	} else {
 		if (progname) {
 			/* Construct an empty subroutine with this name */
@@ -1191,7 +1191,7 @@ mktmpn(int nelt, register int type, expptr lengp)
 		}
 	else if (type > TYCHAR || type < TYADDR) {
 		erri("mktmpn: unexpected type %d", type);
-		exit(1);
+		done(1);
 		}
 /*
  * if a temporary of appropriate shape is on the templist,

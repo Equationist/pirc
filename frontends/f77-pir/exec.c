@@ -21,6 +21,8 @@ other tortious action, arising out of or in connection with the
 use or performance of this software.
 ****************************************************************/
 
+#include <limits.h>
+#include <stdint.h>
 #include "defs.h"
 #include "p1defs.h"
 #include "names.h"
@@ -379,9 +381,9 @@ excall(Namep name, struct Listblock *args, int nstars, struct Labelblock **label
 	if (p->tag == TERROR)
 		return;
 
-/* Subroutines and their identifiers acquire the type INT */
+/* Subroutines and their identifiers acquire the type TYLONG (i32) */
 
-	p->exprblock.vtype = p->exprblock.leftp->headblock.vtype = TYINT;
+	p->exprblock.vtype = p->exprblock.leftp->headblock.vtype = TYLONG;
 
 /* Handle the alternate return mechanism */
 
@@ -456,9 +458,34 @@ exstop(int stop, register expptr p)
 #define NEGSTEP	2
 
 
-/* exdo -- generate DO loop code.  In the case of a variable increment,
-   positive increment tests are placed above the body, negative increment
-   tests are placed below (see   enddo()   ) */
+ static expptr
+mkqcon(Llong val)
+{
+	Constp p = mkconst(TYQUAD);
+	p->Const.cq = val;
+	return (expptr)p;
+}
+
+ static Llong
+const_int_val(expptr e)
+{
+	if (e->headblock.vtype == TYQUAD)
+		return e->constblock.Const.cq;
+	return (Llong)e->constblock.Const.ci;
+}
+
+ static void
+free_ctl_expr(expptr e)
+{
+	if (!e)
+		return;
+	if (e->tag == TADDR && e->addrblock.istemp)
+		frtemp((Addrp)e);
+	else
+		frexpr(e);
+}
+
+/* exdo -- generate DO loop code. */
 
  void
 #ifdef KR_headers
@@ -496,6 +523,12 @@ exdo(int range, Namep loopname, chainp spec)
 
 	np = (Namep)spec->datap;
 	ctlstack->donamep = NULL;
+	ctlstack->doinit = NULL;
+	ctlstack->domax = NULL;
+	ctlstack->dostep = NULL;
+	ctlstack->dotrip = NULL;
+	ctlstack->dok = NULL;
+	ctlstack->dotrip_fast = 0;
 	if (!np) { /* do while */
 		ctlstack->dowhile = 1;
 #if 0
@@ -583,21 +616,15 @@ exdo(int range, Namep loopname, chainp spec)
 /* Now all of the local specification fields are set, but their types are
    not yet consistent */
 
-/* Declare the loop initialization value, casting it properly and declaring a
-   register if need be */
+/* Declare the loop initialization value, casting it properly and saving
+   into a temp if non-constant so it is evaluated once */
 
-	ctlstack->doinit = 0;
-	if (ISCONST (DOINIT) || !onetripflag)
-/* putx added 6-29-89 (mwm), not sure if fixtype is required, but I doubt it
-   since mkconv is called just before */
-		doinit = putx (mkconv (dotype, DOINIT));
-	else  {
-	    if (onetripflag)
-	   	ctlstack->doinit = doinit = (expptr) mktmp0(dotype, ENULL);
-	    else
-		doinit = (expptr) mktmp(dotype, ENULL);
-	    puteq (cpexpr (doinit), DOINIT);
-	} /* else */
+	if (ISCONST(DOINIT))
+		ctlstack->doinit = doinit = mkconv(dotype, DOINIT);
+	else {
+		ctlstack->doinit = doinit = (expptr) mktmp0(dotype, ENULL);
+		puteq (cpexpr (doinit), DOINIT);
+	}
 
 /* Declare the loop ending value, casting it to the type of the index
    variable */
@@ -627,50 +654,179 @@ exdo(int range, Namep loopname, chainp spec)
 		puteq (cpexpr (ctlstack -> dostep), DOINCR);
 	}
 
-/* All data is now properly typed and in the   ctlstack,   except for the
-   initial value.  Assignments of temps have been generated already */
+	if (!onetripflag && ISCONST(ctlstack->domax) && ISCONST(doinit)
+		&& ctlstack->dostepsign != VARSTEP) {
+		if (ISINT(dotype)) {
+			Llong v1 = const_int_val(doinit);
+			Llong v2 = const_int_val(ctlstack->domax);
+			if ((incsign > 0 && v1 > v2) || (incsign < 0 && v1 < v2))
+				warn("DO range never executed");
+		} else {
+			expptr tester = mkexpr(OPMINUS, cpexpr(doinit),
+				cpexpr(ctlstack->domax));
+			if (incsign == conssgn(tester))
+				warn("DO range never executed");
+			frexpr(tester);
+		}
+	}
 
-	switch (ctlstack -> dostepsign) {
-	    case VARSTEP:
-		test = mkexpr (OPQUEST, mkexpr (OPLT,
-			cpexpr (ctlstack -> dostep), ICON(0)),
-			mkexpr (OPCOLON,
-			    mkexpr (OPGE, cpexpr((expptr)dovarp),
-				    cpexpr (ctlstack -> domax)),
-			    mkexpr (OPLE, cpexpr((expptr)dovarp),
-				    cpexpr (ctlstack -> domax))));
-		break;
-	    case POSSTEP:
-	        test = mkexpr (OPLE, cpexpr((expptr)dovarp),
-			cpexpr (ctlstack -> domax));
-	        break;
-	    case NEGSTEP:
-	        test = mkexpr (OPGE, cpexpr((expptr)dovarp),
-			cpexpr (ctlstack -> domax));
-	        break;
-	    default:
-	        erri ("exdo:  bad dostepsign '%d'", ctlstack -> dostepsign);
-	        break;
-	} /* switch (ctlstack -> dostepsign) */
+/* Fast vectorizable path for canonical unit-stride i32 DO loops (e.g. DO I = 1, N):
+   uses a single upward i32 trip counter k = 0 .. trip-1 so pirc auto-vectorizes
+   while avoiding INT32_MAX wraparound. */
 
-	if (onetripflag)
-	    test = mkexpr (OPOR, test,
-		    mkexpr (OPEQ, cpexpr((expptr)dovarp), cpexpr (doinit)));
-	init = mkexpr (OPASSIGN, cpexpr((expptr)dovarp),
-			ctlstack->doinit ? cpexpr(doinit) : doinit);
-	inc = mkexpr (OPPLUSEQ, (expptr)dovarp, cpexpr (ctlstack -> dostep));
+	if (dotype == TYLONG && !onetripflag && ctlstack->dostepsign == POSSTEP
+	 && ISICON(ctlstack->dostep) && ctlstack->dostep->constblock.Const.ci == 1
+	 && ISICON(doinit) && doinit->constblock.Const.ci >= 1) {
+		ftnint m1 = doinit->constblock.Const.ci;
+		if (ISICON(ctlstack->domax)) {
+			ftnint m2 = ctlstack->domax->constblock.Const.ci;
+			ftnint tc = (m2 >= m1) ? (m2 - (m1 - 1)) : 0;
+			ctlstack->dotrip = ICON(tc);
+		} else {
+			expptr diff = (m1 == 1)
+				? cpexpr(ctlstack->domax)
+				: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1 - 1));
+			expptr tc_expr = mkexpr(OPQUEST,
+				mkexpr(OPGE, cpexpr(ctlstack->domax), ICON(m1)),
+				mkexpr(OPCOLON, diff, ICON(0)));
+			ctlstack->dotrip = (expptr)mktmp0(TYLONG, ENULL);
+			puteq(cpexpr(ctlstack->dotrip), tc_expr);
+		}
+		puteq(cpexpr((expptr)dovarp), ICON(m1));
+		ctlstack->dok = (expptr)mktmp0(TYLONG, ENULL);
+		init = mkexpr(OPASSIGN, cpexpr(ctlstack->dok), ICON(0));
+		test = mkexpr(OPLT, cpexpr(ctlstack->dok), cpexpr(ctlstack->dotrip));
+		inc  = mkexpr(OPPLUSEQ, cpexpr(ctlstack->dok), ICON(1));
+		ctlstack->dotrip_fast = 1;
+		p1_for(init, test, inc);
+		puteq((expptr)dovarp, mkexpr(OPPLUS, cpexpr(ctlstack->dok), ICON(m1)));
+		return;
+	}
 
-	if (!onetripflag && ISCONST (ctlstack -> domax) && ISCONST (doinit)
-		&& ctlstack -> dostepsign != VARSTEP) {
-	    expptr tester;
+/* General trip-count path (64-bit upward trip counter): overflow-free across
+   INT_MAX/INT_MIN, arbitrary steps, variable steps, -onetrip, and REAL/DOUBLE DO loops. */
 
-	    tester = mkexpr (OPMINUS, cpexpr (doinit),
-		    cpexpr (ctlstack -> domax));
-	    if (incsign == conssgn (tester))
-		warn ("DO range never executed");
-	    frexpr (tester);
-	} /* if !onetripflag && */
+	if (ISINT(dotype) && ISCONST(doinit) && ISCONST(ctlstack->domax)
+	 && ISCONST(ctlstack->dostep)) {
+		Llong m1 = const_int_val(doinit);
+		Llong m2 = const_int_val(ctlstack->domax);
+		Llong m3 = const_int_val(ctlstack->dostep);
+		Llong tc = 0;
+		if (m3 > 0 && m2 >= m1) {
+			ULlong diff = (ULlong)m2 - (ULlong)m1;
+			ULlong q = diff / (ULlong)m3;
+			tc = (q < (ULlong)LLONG_MAX) ? (Llong)(q + 1ULL) : LLONG_MAX;
+		} else if (m3 < 0 && m1 >= m2) {
+			ULlong diff = (ULlong)m1 - (ULlong)m2;
+			ULlong step = (ULlong)(-(m3 + 1)) + 1ULL;
+			ULlong q = diff / step;
+			tc = (q < (ULlong)LLONG_MAX) ? (Llong)(q + 1ULL) : LLONG_MAX;
+		}
+		if (onetripflag && tc < 1)
+			tc = 1;
+		ctlstack->dotrip = mkqcon(tc);
+	} else if (ISINT(dotype)) {
+		expptr m1q = (dotype == TYQUAD) ? cpexpr(doinit) : mkconv(TYQUAD, cpexpr(doinit));
+		expptr m2q = (dotype == TYQUAD) ? cpexpr(ctlstack->domax) : mkconv(TYQUAD, cpexpr(ctlstack->domax));
+		expptr m3q = (dotype == TYQUAD) ? cpexpr(ctlstack->dostep) : mkconv(TYQUAD, cpexpr(ctlstack->dostep));
+		expptr tc_expr;
+		if (ctlstack->dostepsign == POSSTEP) {
+			tc_expr = mkexpr(OPQUEST,
+				mkexpr(OPGE, cpexpr(m2q), cpexpr(m1q)),
+				mkexpr(OPCOLON,
+					mkexpr(OPPLUS,
+						mkexpr(OPSLASH, mkexpr(OPMINUS, m2q, m1q), m3q),
+						mkqcon(1)),
+					mkqcon(0)));
+		} else if (ctlstack->dostepsign == NEGSTEP) {
+			if (dotype == TYQUAD && ISCONST(ctlstack->dostep)
+			 && ctlstack->dostep->constblock.Const.cq == LLONG_MIN) {
+				frexpr(m3q);
+				tc_expr = mkexpr(OPQUEST,
+					mkexpr(OPGE, cpexpr(m1q), cpexpr(m2q)),
+					mkexpr(OPCOLON,
+						mkexpr(OPQUEST,
+							mkexpr(OPAND,
+								mkexpr(OPAND,
+									mkexpr(OPGE, cpexpr(m1q), mkqcon(0)),
+									mkexpr(OPLT, cpexpr(m2q), mkqcon(0))),
+								mkexpr(OPGE, m1q, mkexpr(OPMINUS, m2q, mkqcon(LLONG_MIN)))),
+							mkexpr(OPCOLON, mkqcon(2), mkqcon(1))),
+						mkqcon(0)));
+			} else {
+				tc_expr = mkexpr(OPQUEST,
+					mkexpr(OPGE, cpexpr(m1q), cpexpr(m2q)),
+					mkexpr(OPCOLON,
+						mkexpr(OPPLUS,
+							mkexpr(OPSLASH, mkexpr(OPMINUS, m1q, m2q),
+								mkexpr(OPNEG, m3q, ENULL)),
+							mkqcon(1)),
+						mkqcon(0)));
+			}
+		} else {
+			expptr pos_tc = mkexpr(OPQUEST,
+				mkexpr(OPGE, cpexpr(m2q), cpexpr(m1q)),
+				mkexpr(OPCOLON,
+					mkexpr(OPPLUS,
+						mkexpr(OPSLASH, mkexpr(OPMINUS, cpexpr(m2q), cpexpr(m1q)), cpexpr(m3q)),
+						mkqcon(1)),
+					mkqcon(0)));
+			expptr neg_tc = mkexpr(OPQUEST,
+				mkexpr(OPGE, cpexpr(m1q), cpexpr(m2q)),
+				mkexpr(OPCOLON,
+					mkexpr(OPPLUS,
+						mkexpr(OPSLASH, mkexpr(OPMINUS, m1q, m2q),
+							mkexpr(OPNEG, cpexpr(m3q), ENULL)),
+						mkqcon(1)),
+					mkqcon(0)));
+			tc_expr = mkexpr(OPQUEST,
+				mkexpr(OPGT, cpexpr(m3q), mkqcon(0)),
+				mkexpr(OPCOLON, pos_tc,
+					mkexpr(OPQUEST,
+						mkexpr(OPLT, m3q, mkqcon(0)),
+						mkexpr(OPCOLON, neg_tc, mkqcon(0)))));
+		}
+		ctlstack->dotrip = (expptr)mktmp0(TYQUAD, ENULL);
+		puteq(cpexpr(ctlstack->dotrip), tc_expr);
+		if (onetripflag)
+			puteq(cpexpr(ctlstack->dotrip),
+				mkexpr(OPQUEST,
+					mkexpr(OPLT, cpexpr(ctlstack->dotrip), mkqcon(1)),
+					mkexpr(OPCOLON, mkqcon(1), cpexpr(ctlstack->dotrip))));
+	} else {
+		/* REAL / DOUBLE PRECISION DO loop: MAX(INT((m2 - m1 + m3) / m3), 0) */
+		expptr f_tmp = (expptr)mktmp0(dotype, ENULL);
+		expptr raw_f = mkexpr(OPSLASH,
+			mkexpr(OPPLUS,
+				mkexpr(OPMINUS, cpexpr(ctlstack->domax), cpexpr(doinit)),
+				cpexpr(ctlstack->dostep)),
+			cpexpr(ctlstack->dostep));
+		expptr tc_expr;
+		if (ctlstack->dostepsign == VARSTEP)
+			raw_f = mkexpr(OPQUEST,
+				mkexpr(OPNE, cpexpr(ctlstack->dostep), mkconv(dotype, ICON(0))),
+				mkexpr(OPCOLON, raw_f, mkconv(dotype, ICON(0))));
+		puteq(cpexpr(f_tmp), raw_f);
+		tc_expr = mkexpr(OPQUEST,
+			mkexpr(OPGE, cpexpr(f_tmp), mkconv(dotype, ICON(1))),
+			mkexpr(OPCOLON, mkconv(TYQUAD, cpexpr(f_tmp)), mkqcon(0)));
+		ctlstack->dotrip = (expptr)mktmp0(TYQUAD, ENULL);
+		puteq(cpexpr(ctlstack->dotrip), tc_expr);
+		frtemp((Addrp)f_tmp);
+		if (onetripflag)
+			puteq(cpexpr(ctlstack->dotrip),
+				mkexpr(OPQUEST,
+					mkexpr(OPLT, cpexpr(ctlstack->dotrip), mkqcon(1)),
+					mkexpr(OPCOLON, mkqcon(1), cpexpr(ctlstack->dotrip))));
+	}
 
+	puteq(cpexpr((expptr)dovarp), cpexpr(doinit));
+	ctlstack->dok = (expptr)mktmp0(TYQUAD, ENULL);
+	init = mkexpr(OPASSIGN, cpexpr(ctlstack->dok), mkqcon(0));
+	test = mkexpr(OPLT, cpexpr(ctlstack->dok), cpexpr(ctlstack->dotrip));
+	inc  = mkexpr(OPCOMMA,
+		mkexpr(OPPLUSEQ, (expptr)dovarp, cpexpr(ctlstack->dostep)),
+		mkexpr(OPPLUSEQ, cpexpr(ctlstack->dok), mkqcon(1)));
 	p1_for (init, test, inc);
 }
 
@@ -721,7 +877,6 @@ enddo(int here)
 	Namep np;			/* name of the current DO index */
 	Addrp ap;
 	register int i;
-	register expptr e;
 
 /* Many DO's can end at the same statement, so keep looping over all
    nested indicies */
@@ -731,6 +886,18 @@ enddo(int here)
 		if(np = ctlstack->donamep)
 			{
 			p1for_end ();
+
+			if (ctlstack->dotrip_fast) {
+				ftnint m1 = ctlstack->doinit->constblock.Const.ci;
+				expptr final_val;
+				if (ISICON(ctlstack->dotrip)) {
+					uint32_t fv = (uint32_t)m1 + (uint32_t)ctlstack->dotrip->constblock.Const.ci;
+					final_val = ICON((ftnint)(int32_t)fv);
+				} else {
+					final_val = mkexpr(OPPLUS, ICON(m1), cpexpr(ctlstack->dotrip));
+				}
+				puteq((expptr)mkplace(np), final_val);
+			}
 
 /* Now we're done with all of the tests, and the loop has terminated.
    Store the index value back in long-term memory */
@@ -743,18 +910,11 @@ enddo(int here)
 			ctlstack->donamep->vdovar = NO;
 			/* ctlstack->dostep and ctlstack->domax can be zero */
 			/* with sufficiently bizarre (erroneous) syntax */
-			if (e = ctlstack->dostep)
-				if (e->tag == TADDR && e->addrblock.istemp)
-					frtemp((Addrp)e);
-				else
-					frexpr(e);
-			if (e = ctlstack->domax)
-				if (e->tag == TADDR && e->addrblock.istemp)
-					frtemp((Addrp)e);
-				else
-					frexpr(e);
-			if (e = ctlstack->doinit)
-				frtemp((Addrp)e);
+			free_ctl_expr(ctlstack->dostep);
+			free_ctl_expr(ctlstack->domax);
+			free_ctl_expr(ctlstack->doinit);
+			free_ctl_expr(ctlstack->dotrip);
+			free_ctl_expr(ctlstack->dok);
 			}
 		else if (ctlstack->dowhile)
 			p1for_end ();

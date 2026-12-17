@@ -1,0 +1,134 @@
+      BLOCK DATA UALNBD
+      COMMON /UALN/ UI, UD
+      INTEGER UI
+      DOUBLE PRECISION UD
+      DATA UI /7/, UD /3.25D0/
+      END
+
+      PROGRAM AUDIT_DATA_ENTRY
+      COMMON /UALN/ UI, UD
+      INTEGER UI
+      DOUBLE PRECISION UD
+
+      REAL MF1, RF
+      DOUBLE PRECISION MF2
+      COMPLEX CP, CQ, Z1, Z2
+      DOUBLE COMPLEX DP, DQ, DZ1, DZ2
+      INTEGER*1 A1
+      INTEGER*2 B2
+      INTEGER*4 C4
+      INTEGER EA(2), EB(2), EC, I
+      INTEGER L, L_FMT, VERY_LONG_ASSIGNED_FMT_NAME1
+      REAL RFV, RFVD
+      INTEGER RIV, RIVD
+      DOUBLE PRECISION LONGD, UVAL
+      LOGICAL OKF1, OKF2, OKLD
+
+      PARAMETER (CP = (1, 2), CQ = (1.5, 2.5))
+      PARAMETER (DP = (3.0D0, 4.0D0), DQ = (2.5D0, -1.5D0))
+
+      EQUIVALENCE (EA, EB)
+      EQUIVALENCE (RFV, RIV), (RFVD, RIVD)
+
+      DATA Z1 /CP/, Z2 /-CQ/
+      DATA DZ1 /DP/, DZ2 /-DQ/
+      DATA A1 /300/, B2 /70000/, C4 /-123456/
+      DATA (EA(I), I = 2, 1), EC /42/
+      DATA RFVD /7.038531E-26/
+
+C     1. Multitype REAL ENTRY + single-entry REAL FUNCTION
+      WRITE(*, 100) MF1(2.0), MF2(2.0D0), RF(1.5)
+  100 FORMAT('entry:', F5.1, F5.1, F6.2)
+
+C     2. DATA with COMPLEX / DOUBLE COMPLEX PARAMETER & unary minus
+      WRITE(*, 101) REAL(Z1), AIMAG(Z1), REAL(Z2), AIMAG(Z2),
+     $              DBLE(DZ1), DIMAG(DZ1), DBLE(DZ2), DIMAG(DZ2)
+  101 FORMAT('cdata:', 8F5.1)
+
+C     3. DATA integer width truncation (INTEGER*1 / *2 / *4)
+      WRITE(*, 102) A1, B2, C4
+  102 FORMAT('trunc:', I4, I6, I9)
+
+C     4. EQUIVALENCE + zero-trip implied-DO DATA
+      EB(1) = 7
+      WRITE(*, 103) EA(1), EC
+  103 FORMAT('eqvdo:', I2, I3)
+
+C     5. Unaligned COMMON (INTEGER followed by DOUBLE PRECISION)
+      UVAL = UD
+      UD = UVAL
+      WRITE(*, 104) UI, UVAL
+  104 FORMAT('ualn:', I2, F6.2)
+
+C     6. ASSIGN forward FORMAT + GOTO L + L_FMT collision + 28-char name
+      L_FMT = 999
+      WRITE(6, 500) 1
+      ASSIGN 500 TO L
+      WRITE(6, L) 2
+      ASSIGN 500 TO VERY_LONG_ASSIGNED_FMT_NAME1
+      WRITE(6, VERY_LONG_ASSIGNED_FMT_NAME1) 3
+      ASSIGN 520 TO L
+      GOTO L
+      L_FMT = -1
+  520 CONTINUE
+      WRITE(*, 105) L_FMT
+  105 FORMAT('lfmt:', I4)
+  500 FORMAT('asg:', I2)
+
+C     7. Procedure with > 65 CHARACTER args (> 130 ABI params)
+      CALL MANYCHR(
+     $ 'A1','02','03','04','05','06','07','08','09','10',
+     $ '11','12','13','14','15','16','17','18','19','20',
+     $ '21','22','23','24','25','26','27','28','29','30',
+     $ '31','32','M3','34','35','36','37','38','39','40',
+     $ '41','42','43','44','45','46','47','48','49','50',
+     $ '51','52','53','54','55','56','57','58','59','60',
+     $ '61','62','63','64','65','Z9')
+
+C     8. Double-rounding float literal & >160-char DOUBLE PRECISION lit
+      RFV = 7.038531E-26
+      OKF1 = (RIV .EQ. 363742205)
+      OKF2 = (RIVD .EQ. 363742205)
+      LONGD = 1.00000000000000000000000000000000000000000000000000
+     $000000000000000000000000000000000000000000000000000000000000
+     $000000000000000000000000000000000000000000000000000000000000
+     $D+20
+      OKLD = (LONGD .EQ. 1.0D20)
+      WRITE(*, 106) OKF1, OKF2, OKLD
+  106 FORMAT('flit:', 3L2)
+      END
+
+      REAL FUNCTION MF1(X)
+      REAL X
+      DOUBLE PRECISION Y, MF2
+      MF1 = X + 1.0
+      RETURN
+      ENTRY MF2(Y)
+      MF2 = Y * 2.0D0
+      RETURN
+      END
+
+      REAL FUNCTION RF(X)
+      REAL X
+      RF = X * 2.5
+      END
+
+      SUBROUTINE MANYCHR(
+     $ C01,C02,C03,C04,C05,C06,C07,C08,C09,C10,
+     $ C11,C12,C13,C14,C15,C16,C17,C18,C19,C20,
+     $ C21,C22,C23,C24,C25,C26,C27,C28,C29,C30,
+     $ C31,C32,C33,C34,C35,C36,C37,C38,C39,C40,
+     $ C41,C42,C43,C44,C45,C46,C47,C48,C49,C50,
+     $ C51,C52,C53,C54,C55,C56,C57,C58,C59,C60,
+     $ C61,C62,C63,C64,C65,C66)
+      CHARACTER*2
+     $ C01,C02,C03,C04,C05,C06,C07,C08,C09,C10,
+     $ C11,C12,C13,C14,C15,C16,C17,C18,C19,C20,
+     $ C21,C22,C23,C24,C25,C26,C27,C28,C29,C30,
+     $ C31,C32,C33,C34,C35,C36,C37,C38,C39,C40,
+     $ C41,C42,C43,C44,C45,C46,C47,C48,C49,C50,
+     $ C51,C52,C53,C54,C55,C56,C57,C58,C59,C60,
+     $ C61,C62,C63,C64,C65,C66
+      WRITE(*, 200) C01 // C33 // C66
+  200 FORMAT('manych:', A6)
+      END

@@ -41,7 +41,7 @@ chainp used_builtins = CHNULL;	/* List of builtins used by this function.
 chainp assigned_fmts = CHNULL;	/* assigned formats */
 chainp allargs;			/* union of args in all entry points */
 chainp earlylabs;		/* labels seen before enddcl() */
-char main_alias[52];		/* PROGRAM name, if any is given */
+char main_alias[64];		/* PROGRAM name, if any is given */
 int tab_size = 4;
 
 

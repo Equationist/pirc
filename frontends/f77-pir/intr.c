@@ -673,17 +673,29 @@ intrcall(Namep np, struct Listblock *argsp, int nargs)
 		if (op == OPBITSH) {
 			ep = (expptr)argsp->listp->nextp->datap;
 			if (ISCONST(ep)) {
-				if ((k = ep->constblock.Const.ci) < 0) {
-					q = (expptr)argsp->listp->datap;
+				int bits = typesize[((expptr)argsp->listp->datap)->headblock.vtype] * 8;
+				q = (expptr)argsp->listp->datap;
+				k = ep->constblock.Const.ci;
+				if (k < 0) {
 					if (ISCONST(q)) {
+						if (k <= -bits) {
+							int rty = q->headblock.vtype;
+							frexpr((expptr)argsp);
+							return mkconv(rty, ICON(0));
+						}
 						ep->constblock.Const.ci = -k;
 						op = OPRSHIFT;
 						goto intrbool2;
 						}
 					}
-				else {
+				else if (k < bits) {
 					op = OPLSHIFT;
 					goto intrbool2;
+					}
+				else if (ISCONST(q) || q->tag == TNAME || q->tag == TADDR) {
+					int rty = q->headblock.vtype;
+					frexpr((expptr)argsp);
+					return mkconv(rty, ICON(0));
 					}
 				}
 			}

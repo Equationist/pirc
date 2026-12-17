@@ -1288,9 +1288,10 @@ case 95:
 { dataval(yypt[-2].yyv.expval, yypt[-0].yyv.expval); } break;
 case 97:
 /* #line	589	"/home/dmg/h/f2c/gram.in" */
-{ if( yypt[-1].yyv.ival==OPMINUS && ISCONST(yypt[-0].yyv.expval) )
-			consnegop((Constp)yypt[-0].yyv.expval);
-		  yyval.expval = yypt[-0].yyv.expval;
+{ expptr v = unwrap_const_addr(yypt[-0].yyv.expval);
+		  if( yypt[-1].yyv.ival==OPMINUS && ISCONST(v) )
+			consnegop((Constp)v);
+		  yyval.expval = v;
 		} break;
 case 101:
 /* #line	601	"/home/dmg/h/f2c/gram.in" */

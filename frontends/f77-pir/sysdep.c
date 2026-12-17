@@ -23,20 +23,26 @@ use or performance of this software.
 #ifdef _WIN32
 #include <windows.h>	/* for GetVolumeInformation */
 #endif
+#include <errno.h>
+#ifndef MSDOS
+#include <sys/wait.h>
+#endif
 #include "defs.h"
 #include "usignal.h"
 
 char binread[] = "rb", textread[] = "r";
 char binwrite[] = "wb", textwrite[] = "w";
-char *c_functions	= "c_functions";
-char *coutput		= "c_output";
-char *initfname		= "raw_data";
-char *initbname		= "raw_data.b";
-char *blkdfname		= "block_data";
-char *p1_file		= "p1_file";
-char *p1_bakfile	= "p1_file.BAK";
-char *sortfname		= "init_file";
-char *proto_fname	= "proto_file";
+char *c_functions	= NULL;
+char *coutput		= NULL;
+char *initfname		= NULL;
+char *initbname		= NULL;
+char *blkdfname		= NULL;
+char *p1_file		= NULL;
+char *p1_bakfile	= NULL;
+char *sortfname		= NULL;
+char *proto_fname	= NULL;
+static int tmp_names_ready = 0;
+static char *created_tmpdir = NULL;
 
 char link_msg[]	= "on Microsoft Windows system, link with libf2c.lib;\n\
 	on Linux or Unix systems, link with .../path/to/libf2c.a -lm\n\
@@ -96,13 +102,24 @@ Un_link_all(int cdelete)
 #endif
 {
 	if (!debugflag) {
-		unlink(c_functions);
-		if (pir_decls_fname)
-			unlink(pir_decls_fname);
-		unlink(initfname);
-		unlink(p1_file);
-		unlink(sortfname);
-		unlink(blkdfname);
+		if (tmp_names_ready) {
+			if (c_functions)
+				unlink(c_functions);
+			if (pir_decls_fname)
+				unlink(pir_decls_fname);
+			if (initfname)
+				unlink(initfname);
+			if (initbname)
+				unlink(initbname);
+			if (p1_file)
+				unlink(p1_file);
+			if (p1_bakfile)
+				unlink(p1_bakfile);
+			if (sortfname)
+				unlink(sortfname);
+			if (blkdfname)
+				unlink(blkdfname);
+			}
 		if (cdelete && coutput)
 			unlink(coutput);
 		}
@@ -119,8 +136,8 @@ extern int rmdir(const char*);
 rmtdir(Void)
 {
 	char *s;
-	if (*(s = tmpdir)) {
-		tmpdir = "";
+	if ((s = created_tmpdir) != NULL && *s) {
+		created_tmpdir = NULL;
 		rmdir(s);
 		}
 	}
@@ -129,7 +146,7 @@ rmtdir(Void)
  static void
 alloc_names(Void)
 {
-	int k = strlen(tmpdir) + 24;
+	int k = strlen(tmpdir) + 32;
 	c_functions = (char *)ckalloc(8*k);
 	initfname = c_functions + k;
 	initbname = initfname + k;
@@ -138,6 +155,21 @@ alloc_names(Void)
 	p1_bakfile = p1_file + k;
 	sortfname = p1_bakfile + k;
 	pir_decls_fname = sortfname + k;
+	}
+
+ static void
+assign_debug_names(Void)
+{
+	c_functions	= "c_functions";
+	initfname	= "raw_data";
+	initbname	= "raw_data.b";
+	blkdfname	= "block_data";
+	p1_file		= "p1_file";
+	p1_bakfile	= "p1_file.BAK";
+	sortfname	= "init_file";
+	proto_fname	= "proto_file";
+	pir_decls_fname	= "pir_decls";
+	tmp_names_ready	= 1;
 	}
 
  void
@@ -189,55 +221,44 @@ set_tmp_names(Void)
 #else /*!MSDOS*/
 	long pid;
 
-#define L_TDNAME 20
-#ifdef NO_MKDTEMP
-#ifdef NO_MKSTEMP
-#undef  L_TDNAME
-#define L_TDNAME L_tmpnam
-#endif
-#endif
-	static char tdbuf[L_TDNAME];
-
-	if (debugflag == 1)
+	if (debugflag == 1) {
+		assign_debug_names();
+		fprintf(diagfile, "%s %s %s %s %s %s %s\n", c_functions,
+			initfname, blkdfname, p1_file, p1_bakfile, sortfname,
+			pir_decls_fname);
 		return;
+		}
 	pid = getpid();
-	if (!*tmpdir) {
-#ifdef NO_TEMPDIR
-		tmpdir = "/tmp";
-#else
-#ifdef NO_MKDTEMP
-#ifdef NO_MKSTEMP
-		if (!(tmpdir = tmpnam(tdbuf))) {
-			fprintf(stderr, "tmpnam failed (for -T)\n");
-			exit(1);
-			}
-#else
-		int f;
-		strcpy(tdbuf, "/tmp/f2ctd_XXXXXX");
-		f = mkstemp(tdbuf);
-		if (f >= 0) {
-			close(f);
-			remove(tmpdir = tdbuf);
-			}
+	{
+		const char *base_dir = (*tmpdir) ? tmpdir : "/tmp";
+		size_t blen = strlen(base_dir);
+		char *tmpl;
+		while (blen > 1 && base_dir[blen - 1] == '/')
+			blen--;
+		tmpl = (char *)ckalloc((int)(blen + 16));
+		if (blen == 1 && base_dir[0] == '/')
+			strcpy(tmpl, "/f2ctd_XXXXXX");
 		else {
-			fprintf(stderr, "mkstemp failed (for -T)\n");
+			memcpy(tmpl, base_dir, blen);
+			strcpy(tmpl + blen, "/f2ctd_XXXXXX");
+			}
+#ifdef NO_MKDTEMP
+		if (mkdir(tmpl, 0700)) {
+			fprintf(stderr, "mkdir failed (for -T %s)\n", base_dir);
 			exit(1);
 			}
-#endif /*NO_MKSTEMP*/
-		if (mkdir(tdbuf,0700)) {
-			fprintf(stderr, "mkdir failed (for -T)\n");
+#else
+		if (!mkdtemp(tmpl)) {
+			fprintf(stderr, "mkdtemp failed (for -T %s)\n", base_dir);
 			exit(1);
 			}
-#else /*!NO_MKDTEMP*/
-		strcpy(tdbuf, "/tmp/f2ctd_XXXXXX");
-		if (!(tmpdir = mkdtemp(tdbuf))) {
-			fprintf(stderr, "mkdtemp failed (for -T)\n");
-			exit(1);
-			}
-#endif /*NO_MKDTEMP*/
+#endif
+		created_tmpdir = tmpl;
+		tmpdir = created_tmpdir;
+#ifndef NO_TEMPDIR
 		if (!debugflag)
 			atexit(rmtdir);
-#endif /*NO_TEMPDIR*/
+#endif
 		}
 	alloc_names();
 	sprintf(c_functions, "%s/f2c%ld_func", tmpdir, pid);
@@ -249,9 +270,11 @@ set_tmp_names(Void)
 	sprintf(pir_decls_fname, "%s/f2c%ld_pird", tmpdir, pid);
 #endif /*MSDOS*/
 	sprintf(initbname, "%s.b", initfname);
+	tmp_names_ready = 1;
 	if (debugflag)
-		fprintf(diagfile, "%s %s %s %s %s %s\n", c_functions,
-			initfname, blkdfname, p1_file, p1_bakfile, sortfname);
+		fprintf(diagfile, "%s %s %s %s %s %s %s\n", c_functions,
+			initfname, blkdfname, p1_file, p1_bakfile, sortfname,
+			pir_decls_fname);
 	}
 
  char *
@@ -299,7 +322,13 @@ killed(int sig)
 #endif
 	signal(SIGTERM, SIG_IGN);
 	Un_link_all(1);
+#ifndef MSDOS
+	if (!debugflag && created_tmpdir && *created_tmpdir)
+		rmdir(created_tmpdir);
+	_exit(126);
+#else
 	exit(126);
+#endif
 	}
 
  static void
@@ -429,9 +458,17 @@ dofork(char *fname)
 	if (pid == -1)
 		Fatal("bad fork");
 	while((w = wait(&status)) != pid)
-		if (w == -1)
+		if (w == -1) {
+			if (errno == EINTR)
+				continue;
 			Fatal("bad wait code");
-	retcode |= status >> 8;
+		}
+	if (WIFEXITED(status))
+		retcode |= WEXITSTATUS(status);
+	else if (WIFSIGNALED(status))
+		retcode |= 128 + WTERMSIG(status);
+	else
+		retcode |= 1;
 #endif
 	return 0;
 	}

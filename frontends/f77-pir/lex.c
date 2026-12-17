@@ -1060,7 +1060,7 @@ adjtoklen(int newlen)
 	if (token = (char *)realloc(token, maxtoklen))
 		return;
 	fprintf(stderr, "adjtoklen: realloc(%d) failure!\n", maxtoklen);
-	exit(2);
+	done(2);
 	}
 
 /* crunch -- deletes all space characters, folds the backslash chars and
@@ -1672,7 +1672,7 @@ store_comment(char *str)
 		return;
 		}
 	len = strlen(str) + 1;
-	if (cbnext + len > cblast) {
+	if (!cbnext || (cblast - cbnext) < len) {
 		ncb = 0;
 		if (cbcur) {
 			cbcur->last = cbnext;

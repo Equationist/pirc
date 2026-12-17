@@ -59,18 +59,18 @@ cds(char *s, char *z0)
 		db = Alloc(dblen);
 		}
 
-	while((c = *s++) == '0');
-	if (c == '-')
-		{ sign = 1; c = *s++; }
-	else if (c == '+')
-		c = *s++;
-	k = strlen(s) + 2;
+	k = (int)strlen(s) + 2;
 	if (k >= dblen) {
 		do dblen <<= 1;
 			while(k >= dblen);
 		free(db);
 		db = Alloc(dblen);
 		}
+	while((c = *s++) == '0');
+	if (c == '-')
+		{ sign = 1; c = *s++; }
+	else if (c == '+')
+		c = *s++;
 	if (etype[(unsigned char)c] >= 2)
 		while(c == '0') c = *s++;
 	tz = 0;

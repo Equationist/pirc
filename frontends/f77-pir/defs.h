@@ -72,7 +72,7 @@ extern long headoffset;		/* Since the header block requires data we
 				   block (at the top of the assembly file)
 				   here */
 
-extern char main_alias[];	/* name given to PROGRAM psuedo-op */
+extern char main_alias[64];	/* name given to PROGRAM psuedo-op */
 extern char *token;
 extern int maxtoklen, toklen;
 extern long err_lineno, lineno;
@@ -224,13 +224,16 @@ struct Ctlframe
 	unsigned ctltype:8;
 	unsigned dostepsign:8;	/* 0 - variable, 1 - pos, 2 - neg */
 	unsigned dowhile:1;
+	unsigned dotrip_fast:1;	/* 1 if fast vectorizable i32 trip loop */
 	int ctlabels[4];	/* Control labels, defined below */
 	int dolabel;		/* label marking end of this DO loop */
 	Namep donamep;		/* DO index variable */
-	expptr doinit;		/* for use with -onetrip */
+	expptr doinit;		/* initial value (const or temp) */
 	expptr domax;		/* constant or temp variable holding MAX
 				   loop value; or expr of while(expr) */
 	expptr dostep;		/* expression */
+	expptr dotrip;		/* trip count (const or temp) */
+	expptr dok;		/* trip counter temp */
 	Namep loopname;
 	};
 #define endlabel ctlabels[0]
@@ -935,7 +938,6 @@ void	list_init_data Argdcl((FILE **, char *, FILE *));
 void	listargs Argdcl((FILEP, struct Entrypoint*, int, chainp));
 char*	lit_name Argdcl((struct Literal*));
 int	log_2 Argdcl((long));
-char*	lower_string Argdcl((char*, char*));
 int	main Argdcl((int, char**));
 expptr	make_int_expr Argdcl((expptr));
 void	make_param Argdcl((struct Paramblock*, tagptr));
@@ -1055,6 +1057,7 @@ tagptr	suboffset Argdcl((struct Primblock*));
 int	type_fixup Argdcl((Argtypes*, Atype*, int));
 void	unamstring Argdcl((Addrp, char*));
 void	unclassifiable(Void);
+expptr	unwrap_const_addr Argdcl((expptr));
 void	vardcl Argdcl((Namep));
 void	warn Argdcl((char*));
 void	warn1 Argdcl((const char*, const char*));

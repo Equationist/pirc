@@ -55,6 +55,7 @@ const char *pir_ret_ty Argdcl((int, int));
 int pir_type_align Argdcl((int));
 long pir_var_byte_size Argdcl((Namep));
 void pir_emit_escaped_bytes Argdcl((FILE *, const char *, long));
+void pir_emit_int_data_item Argdcl((FILE *, int, long long));
 void pir_emit_float_lit Argdcl((FILE *, int, const char *, double));
 void pir_mark_global_emitted Argdcl((const char *));
 int pir_is_global_emitted Argdcl((const char *));

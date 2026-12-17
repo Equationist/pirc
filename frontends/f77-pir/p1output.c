@@ -71,12 +71,21 @@ p1_comment(char *str)
 					|| pointer > ustr && pointer[-1] == '/'))
 			*pointer = '+';
 	/* trim trailing white space */
+	while (pointer > ustr) {
+		--pointer;
 #ifdef isascii
-	while(--pointer >= ustr && (!isascii(*pointer) || isspace(*pointer)));
+		if (isascii(*pointer) && !isspace(*pointer)) {
+			++pointer;
+			break;
+		}
 #else
-	while(--pointer >= ustr && isspace(*pointer));
+		if (!isspace(*pointer)) {
+			++pointer;
+			break;
+		}
 #endif
-	pointer[1] = 0;
+	}
+	*pointer = 0;
 	p1puts (P1_COMMENT, str);
 } /* p1_comment */
 
@@ -182,7 +191,7 @@ p1_const(register Constp cp)
 	    break;
 #ifndef NO_LONG_LONG
 	case TYQUAD:
-	    fprintf(pass1_file, "%d: %d %llx\n", P1_CONST, type, c->cq);
+	    fprintf(pass1_file, "%d: %d %llx\n", P1_CONST, type, c->ucq);
 	    break;
 #endif
 	case TYREAL:

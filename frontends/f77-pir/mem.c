@@ -121,7 +121,7 @@ mem(int n, int round)
 	if (s >= mem_last) {
 		if (n > MEMBSIZE)  {
 			fprintf(stderr, "mem(%d) failure!\n", n);
-			exit(1);
+			done(1);
 			}
 		if (!(b = curmemblock->next)) {
 			b = (memblock *)Alloc(sizeof(memblock));

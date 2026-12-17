@@ -1229,11 +1229,17 @@ is_negatable(Constp Const)
 	        retval = Const -> Const.ci >= -BIGGEST_SHORT;
 	        break;
 	    case TYLONG:
+	        retval = Const -> Const.ci >= -2147483647L;
+	        break;
 #ifdef TYQUAD
 	    case TYQUAD:
+#ifndef NO_LONG_LONG
+	        retval = Const -> Const.cq >= -0x7fffffffffffffffLL;
+#else
+	        retval = Const -> Const.ci >= -2147483647L;
 #endif
-	        retval = Const -> Const.ci >= -BIGGEST_LONG;
 	        break;
+#endif
 	    case TYREAL:
 	    case TYDREAL:
 	    case TYCOMPLEX:
@@ -1380,13 +1386,13 @@ mkintqcon(int n, char *s)
 		sum += t;
 		}
 	p = mkconst(tyint);
-	if (sum > LONG_MAX) {
+	if (sum > 0x7fffffffLL) {
 		if (allow_i8c) {
 			p->vtype = TYQUAD;
 			p->Const.cq = sum;
 			}
 		else {
-			p->Const.ci = LONG_MAX;
+			p->Const.ci = 0x7fffffffL;
 			if (!warned)
 				int_trunc(n0,s0);
 			}

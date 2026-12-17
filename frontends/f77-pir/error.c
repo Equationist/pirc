@@ -32,8 +32,8 @@ warni(s, t)
 warni(char *s, int t)
 #endif
 {
-	char buf[100];
-	sprintf(buf,s,t);
+	char buf[256];
+	snprintf(buf, sizeof(buf), s, t);
 	warn(buf);
 	}
 
@@ -46,8 +46,8 @@ warn1(s, t)
 warn1(const char *s, const char *t)
 #endif
 {
-	char buff[100];
-	sprintf(buff, s, t);
+	char buff[256];
+	snprintf(buff, sizeof(buff), s, t);
 	warn(buff);
 }
 
@@ -79,8 +79,8 @@ errstr(s, t)
 errstr(const char *s, const char *t)
 #endif
 {
-	char buff[100];
-	sprintf(buff, s, t);
+	char buff[256];
+	snprintf(buff, sizeof(buff), s, t);
 	err(buff);
 }
 
@@ -94,8 +94,8 @@ erri(s, t)
 erri(char *s, int t)
 #endif
 {
-	char buff[100];
-	sprintf(buff, s, t);
+	char buff[256];
+	snprintf(buff, sizeof(buff), s, t);
 	err(buff);
 }
 
@@ -108,8 +108,8 @@ errl(s, t)
 errl(char *s, long t)
 #endif
 {
-	char buff[100];
-	sprintf(buff, s, t);
+	char buff[256];
+	snprintf(buff, sizeof(buff), s, t);
 	err(buff);
 }
 
@@ -157,11 +157,11 @@ dclerr(s, v)
 dclerr(const char *s, Namep v)
 #endif
 {
-	char buff[100];
+	char buff[256];
 
 	if(v)
 	{
-		sprintf(buff, "Declaration error for %s: %s", v->fvarname, s);
+		snprintf(buff, sizeof(buff), "Declaration error for %s: %s", v->fvarname, s);
 		err(buff);
 	}
 	else
@@ -178,10 +178,10 @@ execerr(s, n)
 execerr(char *s, char *n)
 #endif
 {
-	char buf1[100], buf2[100];
+	char buf1[256], buf2[256];
 
-	sprintf(buf1, "Execution error %s", s);
-	sprintf(buf2, buf1, n);
+	snprintf(buf1, sizeof(buf1), "Execution error %s", s);
+	snprintf(buf2, sizeof(buf2), buf1, n);
 	err(buf2);
 }
 
@@ -212,8 +212,8 @@ fatalstr(t, s)
 fatalstr(char *t, char *s)
 #endif
 {
-	char buff[100];
-	sprintf(buff, t, s);
+	char buff[256];
+	snprintf(buff, sizeof(buff), t, s);
 	Fatal(buff);
 }
 
@@ -227,8 +227,8 @@ fatali(t, d)
 fatali(char *t, int d)
 #endif
 {
-	char buff[100];
-	sprintf(buff, t, d);
+	char buff[256];
+	snprintf(buff, sizeof(buff), t, d);
 	Fatal(buff);
 }
 
@@ -243,8 +243,8 @@ badthing(thing, r, t)
 badthing(char *thing, char *r, int t)
 #endif
 {
-	char buff[50];
-	sprintf(buff, "Impossible %s %d in routine %s", thing, t, r);
+	char buff[256];
+	snprintf(buff, sizeof(buff), "Impossible %s %d in routine %s", thing, t, r);
 	Fatal(buff);
 }
 
@@ -313,9 +313,9 @@ many(s, c, n)
 many(char *s, char c, int n)
 #endif
 {
-	char buff[250];
+	char buff[256];
 
-	sprintf(buff,
+	snprintf(buff, sizeof(buff),
 	    "Too many %s.\nTable limit now %d.\nTry rerunning with the -N%c%d option.\n",
 	    s, n, c, 2*n);
 	Fatal(buff);

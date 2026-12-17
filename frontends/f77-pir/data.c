@@ -28,6 +28,19 @@ use or performance of this software.
 static char datafmt[] = "%s\t%09ld\t%d";
 static char *cur_varname;
 
+ expptr
+unwrap_const_addr(expptr p)
+{
+	if (p && p->tag == TADDR && p->addrblock.uname_tag == UNAM_CONST) {
+		field vstg1 = p->addrblock.user.kludge.vstg1;
+		frexpr(p->addrblock.memoffset);
+		p->addrblock.memoffset = ENULL;
+		p->tag = TCONST;
+		p->constblock.vstg = vstg1;
+		}
+	return p;
+}
+
 /* another initializer, called from parser */
  void
 #ifdef KR_headers
@@ -57,17 +70,10 @@ dataval(register expptr repp, register expptr valp)
 	}
 	frexpr(repp);
 
+	valp = unwrap_const_addr(valp);
 	if( ! ISCONST(valp) ) {
-		if (valp->tag == TADDR
-		 && valp->addrblock.uname_tag == UNAM_CONST) {
-			/* kludge */
-			frexpr(valp->addrblock.memoffset);
-			valp->tag = TCONST;
-			}
-		else {
-			err("non-constant initializer");
-			goto ret;
-			}
+		err("non-constant initializer");
+		goto ret;
 		}
 
 	if(toomanyinit) goto ret;

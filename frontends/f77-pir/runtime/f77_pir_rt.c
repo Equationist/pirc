@@ -11,15 +11,21 @@
  *   - Complex & math intrinsics (c_div, z_div, c_abs, z_abs, c_*, z_*, r_*, d_*, i_*, h_*)
  *   - Bit intrinsics (lbit_bits, lbit_shift, lbit_cshift, qbit_*)
  *   - Fortran 77 I/O: list-directed, formatted (FORMAT engine), internal files,
- *     sequential unformatted, OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE.
+ *     sequential & direct-access I/O, OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef int32_t ftnint;
 typedef int32_t ftnlen;
@@ -142,8 +148,8 @@ int s_paus(const char *s, ftnlen n) {
 
 ftnint s_rnge(const char *varn, ftnint offset, const char *procn, ftnint line) {
     fprintf(stderr, "Subscript out of range on file line %d, procedure %s.\n"
-                    "Attempt to access element %d of variable %s.\n",
-            (int)line, procn ? procn : "?", (int)offset + 1, varn ? varn : "?");
+                    "Attempt to access element %lld of variable %s.\n",
+            (int)line, procn ? procn : "?", (long long)offset + 1LL, varn ? varn : "?");
     fflush(stderr);
     exit(1);
 }
@@ -171,27 +177,35 @@ void s_cat(char *lp, char *rpp[], const ftnint rnp[], const ftnint *np, ftnlen l
     char *dst = lp;
     ftnlen rem = ll;
     ftnint i;
+    uintptr_t lp_lo, lp_hi;
 
     if (ll <= 0) return;
 
-    /* Check for potential overlap between lp and any source */
+    lp_lo = (uintptr_t)lp;
+    lp_hi = lp_lo + (uintptr_t)(size_t)ll;
+
+    /* Check for potential overlap between lp and any source using uintptr_t */
     for (i = 0; i < n; i++) {
         const char *sp = rpp[i];
         ftnlen sl = rnp[i];
-        if (sp && sl > 0 && !(sp + sl <= lp || lp + ll <= sp)) {
-            tmp = (char *)malloc((size_t)ll);
-            if (!tmp) {
-                fprintf(stderr, "f77rt: out of memory in s_cat\n");
-                exit(1);
+        if (sp && sl > 0) {
+            uintptr_t sp_lo = (uintptr_t)sp;
+            uintptr_t sp_hi = sp_lo + (uintptr_t)(size_t)sl;
+            if (!(sp_hi <= lp_lo || lp_hi <= sp_lo)) {
+                tmp = (char *)malloc((size_t)ll);
+                if (!tmp) {
+                    fprintf(stderr, "f77rt: out of memory in s_cat\n");
+                    exit(1);
+                }
+                dst = tmp;
+                break;
             }
-            dst = tmp;
-            break;
         }
     }
 
     for (i = 0; i < n && rem > 0; i++) {
         ftnlen sl = rnp[i];
-        if (sl <= 0) continue;
+        if (sl <= 0 || !rpp[i]) continue;
         if (sl > rem) sl = rem;
         memcpy(dst, rpp[i], (size_t)sl);
         dst += sl;
@@ -258,23 +272,23 @@ shortint hl_lt(const char *a, const char *b, ftnlen la, ftnlen lb) { return (sho
  * ========================================================================= */
 
 ftnint pow_ii(const ftnint *ap, const ftnint *bp) {
-    ftnint x = *ap;
+    ftnint a = *ap;
     ftnint n = *bp;
-    ftnint pow = 1;
-    uint32_t u;
+    uint32_t x, p = 1u, u;
     if (n <= 0) {
-        if (n == 0 || x == 1) return 1;
-        if (x != -1) return 0;
+        if (n == 0 || a == 1) return 1;
+        if (a != -1) return 0;
         return (n & 1) ? -1 : 1;
     }
+    x = (uint32_t)a;
     u = (uint32_t)n;
     for (;;) {
-        if (u & 1u) pow *= x;
+        if (u & 1u) p *= x;
         u >>= 1u;
         if (!u) break;
         x *= x;
     }
-    return pow;
+    return (ftnint)p;
 }
 
 shortint pow_hh(const shortint *ap, const shortint *bp) {
@@ -283,29 +297,29 @@ shortint pow_hh(const shortint *ap, const shortint *bp) {
 }
 
 longint pow_qq(const longint *ap, const longint *bp) {
-    longint x = *ap;
+    longint a = *ap;
     longint n = *bp;
-    longint pow = 1;
-    uint64_t u;
+    uint64_t x, p = 1u, u;
     if (n <= 0) {
-        if (n == 0 || x == 1) return 1;
-        if (x != -1) return 0;
+        if (n == 0 || a == 1) return 1;
+        if (a != -1) return 0;
         return (n & 1) ? -1 : 1;
     }
+    x = (uint64_t)a;
     u = (uint64_t)n;
     for (;;) {
-        if (u & 1u) pow *= x;
+        if (u & 1u) p *= x;
         u >>= 1u;
         if (!u) break;
         x *= x;
     }
-    return pow;
+    return (longint)p;
 }
 
 double pow_di(const double *ap, const ftnint *bp) {
     double x = *ap;
     ftnint n = *bp;
-    double pow = 1.0;
+    double p = 1.0;
     uint32_t u;
     if (n == 0) return 1.0;
     if (n < 0) {
@@ -315,12 +329,12 @@ double pow_di(const double *ap, const ftnint *bp) {
         u = (uint32_t)n;
     }
     for (;;) {
-        if (u & 1u) pow *= x;
+        if (u & 1u) p *= x;
         u >>= 1u;
         if (!u) break;
         x *= x;
     }
-    return pow;
+    return p;
 }
 
 double pow_ri(const float *ap, const ftnint *bp) {
@@ -336,21 +350,71 @@ double pow_dd(const double *ap, const double *bp) {
  * Complex & Double Complex Arithmetic & Math
  * ========================================================================= */
 
+static double log_hypot(double x, double y) {
+    double ax = fabs(x), ay = fabs(y);
+    double hi, lo, r;
+    if (isnan(ax) || isnan(ay)) {
+        if (isinf(ax) || isinf(ay)) return INFINITY;
+        return NAN;
+    }
+    if (isinf(ax) || isinf(ay)) return INFINITY;
+    if (ax < ay) { hi = ay; lo = ax; }
+    else         { hi = ax; lo = ay; }
+    if (hi == 0.0) return -INFINITY;
+    if (hi >= 0.5 && hi <= 1.5) {
+        double d = (hi - 1.0) * (hi + 1.0) + lo * lo;
+        return 0.5 * log1p(d);
+    }
+    r = lo / hi;
+    return log(hi) + 0.5 * log1p(r * r);
+}
+
 void z_div(F77DComplex *c, const F77DComplex *a, const F77DComplex *b) {
-    double ratio, den;
-    double abr = fabs(b->r), abi = fabs(b->i);
     double ar = a->r, ai = a->i, br = b->r, bi = b->i;
+    double abr = fabs(br), abi = fabs(bi);
+    double amax = fmax(fabs(ar), fabs(ai));
+    double bmax = fmax(abr, abi);
+    int ea = 0, eb = 0;
+    double ratio, den, cr, ci;
+
+    if (bmax == 0.0) {
+        c->r = ar / 0.0;
+        c->i = ai / 0.0;
+        return;
+    }
+
+    if (isfinite(ar) && isfinite(ai) && amax > 0.0) {
+        (void)frexp(amax, &ea);
+        ar = ldexp(ar, -ea);
+        ai = ldexp(ai, -ea);
+    }
+    if (isfinite(br) && isfinite(bi)) {
+        (void)frexp(bmax, &eb);
+        br = ldexp(br, -eb);
+        bi = ldexp(bi, -eb);
+        abr = fabs(br);
+        abi = fabs(bi);
+    }
+
     if (abr <= abi) {
         ratio = br / bi;
         den = bi * (1.0 + ratio * ratio);
-        c->r = (ar * ratio + ai) / den;
-        c->i = (ai * ratio - ar) / den;
+        cr = (ar * ratio + ai) / den;
+        ci = (ai * ratio - ar) / den;
     } else {
         ratio = bi / br;
         den = br * (1.0 + ratio * ratio);
-        c->r = (ar + ai * ratio) / den;
-        c->i = (ai - ar * ratio) / den;
+        cr = (ar + ai * ratio) / den;
+        ci = (ai - ar * ratio) / den;
     }
+
+    if (ea != eb) {
+        int shift = ea - eb;
+        cr = ldexp(cr, shift);
+        ci = ldexp(ci, shift);
+    }
+    c->r = cr;
+    c->i = ci;
 }
 
 void c_div(F77Complex *c, const F77Complex *a, const F77Complex *b) {
@@ -401,10 +465,37 @@ void pow_ci(F77Complex *p, const F77Complex *a, const ftnint *bp) {
 }
 
 void pow_zz(F77DComplex *r, const F77DComplex *a, const F77DComplex *b) {
-    double logr = log(hypot(a->r, a->i));
-    double logi = atan2(a->i, a->r);
-    double x = exp(logr * b->r - logi * b->i);
-    double y = logr * b->i + logi * b->r;
+    double ar = a->r, ai = a->i, br = b->r, bi = b->i;
+    double logr, logi, x, y;
+    if (br == 0.0 && bi == 0.0) {
+        r->r = 1.0;
+        r->i = 0.0;
+        return;
+    }
+    if (ar == 0.0 && ai == 0.0) {
+        if (br > 0.0) {
+            r->r = 0.0;
+            r->i = 0.0;
+        } else {
+            r->r = NAN;
+            r->i = NAN;
+        }
+        return;
+    }
+    logr = log_hypot(ar, ai);
+    logi = atan2(ai, ar);
+    x = exp(logr * br - logi * bi);
+    y = logr * bi + logi * br;
+    if (x == 0.0) {
+        r->r = 0.0;
+        r->i = 0.0;
+        return;
+    }
+    if (y == 0.0) {
+        r->r = x;
+        r->i = 0.0;
+        return;
+    }
     r->r = x * cos(y);
     r->i = x * sin(y);
 }
@@ -418,17 +509,39 @@ double r_imag(const F77Complex *z)  { return (double)z->i; }
 double d_imag(const F77DComplex *z) { return z->i; }
 
 void z_sqrt(F77DComplex *r, const F77DComplex *z) {
-    double mag = hypot(z->r, z->i);
     double zr = z->r, zi = z->i;
-    if (mag == 0.0) {
-        r->r = r->i = 0.0;
-    } else if (zr > 0.0) {
-        r->r = sqrt(0.5 * (mag + zr));
-        r->i = zi / (2.0 * r->r);
+    double scale = 1.0;
+    double mag, t;
+
+    if (isinf(zi)) {
+        r->r = INFINITY;
+        r->i = zi;
+        return;
+    }
+    if (zr == 0.0 && zi == 0.0) {
+        r->r = 0.0;
+        r->i = copysign(0.0, zi);
+        return;
+    }
+    if (zr <= 0.0 && zi == 0.0) {
+        r->r = 0.0;
+        r->i = copysign(sqrt(-zr), zi);
+        return;
+    }
+    if (fmax(fabs(zr), fabs(zi)) > 1e300) {
+        zr *= 0.25;
+        zi *= 0.25;
+        scale = 2.0;
+    }
+    mag = hypot(zr, zi);
+    t = sqrt(0.5 * mag + 0.5 * fabs(zr));
+    if (zr >= 0.0) {
+        r->r = scale * t;
+        r->i = scale * (zi / (2.0 * t));
     } else {
-        r->i = sqrt(0.5 * (mag - zr));
-        if (zi < 0.0) r->i = -r->i;
-        r->r = zi / (2.0 * r->i);
+        double im = copysign(t, zi);
+        r->r = scale * (fabs(zi) / (2.0 * t));
+        r->i = scale * im;
     }
 }
 
@@ -439,8 +552,13 @@ void c_sqrt(F77Complex *r, const F77Complex *z) {
 }
 
 void z_exp(F77DComplex *r, const F77DComplex *z) {
-    double expx = exp(z->r);
-    double zi = z->i;
+    double zr = z->r, zi = z->i;
+    double expx = exp(zr);
+    if (zi == 0.0) {
+        r->r = expx;
+        r->i = 0.0;
+        return;
+    }
     r->r = expx * cos(zi);
     r->i = expx * sin(zi);
 }
@@ -453,7 +571,7 @@ void c_exp(F77Complex *r, const F77Complex *z) {
 
 void z_log(F77DComplex *r, const F77DComplex *z) {
     double zr = z->r, zi = z->i;
-    r->r = log(hypot(zr, zi));
+    r->r = log_hypot(zr, zi);
     r->i = atan2(zi, zr);
 }
 
@@ -465,6 +583,11 @@ void c_log(F77Complex *r, const F77Complex *z) {
 
 void z_sin(F77DComplex *r, const F77DComplex *z) {
     double zr = z->r, zi = z->i;
+    if (zr == 0.0) {
+        r->r = 0.0;
+        r->i = sinh(zi);
+        return;
+    }
     r->r = sin(zr) * cosh(zi);
     r->i = cos(zr) * sinh(zi);
 }
@@ -477,6 +600,11 @@ void c_sin(F77Complex *r, const F77Complex *z) {
 
 void z_cos(F77DComplex *r, const F77DComplex *z) {
     double zr = z->r, zi = z->i;
+    if (zr == 0.0) {
+        r->r = cosh(zi);
+        r->i = 0.0;
+        return;
+    }
     r->r = cos(zr) * cosh(zi);
     r->i = -sin(zr) * sinh(zi);
 }
@@ -491,24 +619,52 @@ void c_cos(F77Complex *r, const F77Complex *z) {
  * Scalar Numeric Intrinsics
  * ========================================================================= */
 
-double r_int(const float *x)  { return trunc((double)(*x)); }
-double d_int(const double *x) { return trunc(*x); }
+static ftnint clamp_nint32(double v) {
+    double r = round(v);
+    if (isnan(r)) return 0;
+    if (r >= (double)INT32_MAX) return INT32_MAX;
+    if (r <= (double)INT32_MIN) return INT32_MIN;
+    return (ftnint)r;
+}
+
+static shortint clamp_nint16(double v) {
+    double r = round(v);
+    if (isnan(r)) return 0;
+    if (r >= (double)INT16_MAX) return INT16_MAX;
+    if (r <= (double)INT16_MIN) return INT16_MIN;
+    return (shortint)r;
+}
+
+double r_int(const float *x)   { return trunc((double)(*x)); }
+double d_int(const double *x)  { return trunc(*x); }
 double r_nint(const float *x)  { return round((double)(*x)); }
 double d_nint(const double *x) { return round(*x); }
-ftnint i_nint(const float *x)  { return (ftnint)round((double)(*x)); }
-ftnint i_dnnt(const double *x) { return (ftnint)round(*x); }
-shortint h_nint(const float *x)  { return (shortint)round((double)(*x)); }
-shortint h_dnnt(const double *x) { return (shortint)round(*x); }
+ftnint i_nint(const float *x)    { return clamp_nint32((double)(*x)); }
+ftnint i_dnnt(const double *x)   { return clamp_nint32(*x); }
+shortint h_nint(const float *x)  { return clamp_nint16((double)(*x)); }
+shortint h_dnnt(const double *x) { return clamp_nint16(*x); }
 
-double r_abs(const float *x)   { return fabs((double)(*x)); }
-double d_abs(const double *x)  { return fabs(*x); }
-ftnint i_abs(const ftnint *x)  { return (*x >= 0) ? *x : -(*x); }
-shortint h_abs(const shortint *x) { return (shortint)((*x >= 0) ? *x : -(*x)); }
+double r_abs(const float *x)  { return fabs((double)(*x)); }
+double d_abs(const double *x) { return fabs(*x); }
+ftnint i_abs(const ftnint *x) {
+    uint32_t u = (uint32_t)(*x);
+    return (*x >= 0) ? *x : (ftnint)(0u - u);
+}
+shortint h_abs(const shortint *x) {
+    uint16_t u = (uint16_t)(*x);
+    return (*x >= 0) ? *x : (shortint)(0u - (unsigned)u);
+}
 
 double r_mod(const float *x, const float *y)   { return fmod((double)(*x), (double)(*y)); }
 double d_mod(const double *x, const double *y) { return fmod(*x, *y); }
-ftnint i_mod(const ftnint *x, const ftnint *y) { return (*x) % (*y); }
-shortint h_mod(const shortint *x, const shortint *y) { return (shortint)((*x) % (*y)); }
+ftnint i_mod(const ftnint *x, const ftnint *y) {
+    if (*y == -1) return 0;
+    return (*x) % (*y);
+}
+shortint h_mod(const shortint *x, const shortint *y) {
+    if (*y == -1) return 0;
+    return (shortint)((int)(*x) % (int)(*y));
+}
 
 double r_sign(const float *a, const float *b) {
     double x = fabs((double)(*a));
@@ -519,18 +675,22 @@ double d_sign(const double *a, const double *b) {
     return (*b >= 0.0) ? x : -x;
 }
 ftnint i_sign(const ftnint *a, const ftnint *b) {
-    ftnint x = (*a >= 0) ? *a : -(*a);
-    return (*b >= 0) ? x : -x;
+    uint32_t mag = (*a >= 0) ? (uint32_t)(*a) : (0u - (uint32_t)(*a));
+    return (*b >= 0) ? (ftnint)mag : (ftnint)(0u - mag);
 }
 shortint h_sign(const shortint *a, const shortint *b) {
-    shortint x = (shortint)((*a >= 0) ? *a : -(*a));
-    return (shortint)((*b >= 0) ? x : -x);
+    uint16_t mag = (*a >= 0) ? (uint16_t)(*a) : (uint16_t)(0u - (unsigned)(uint16_t)(*a));
+    return (*b >= 0) ? (shortint)mag : (shortint)(0u - (unsigned)mag);
 }
 
 double r_dim(const float *a, const float *b)   { return (*a > *b) ? (double)(*a - *b) : 0.0; }
 double d_dim(const double *a, const double *b) { return (*a > *b) ? (*a - *b) : 0.0; }
-ftnint i_dim(const ftnint *a, const ftnint *b) { return (*a > *b) ? (*a - *b) : 0; }
-shortint h_dim(const shortint *a, const shortint *b) { return (shortint)((*a > *b) ? (*a - *b) : 0); }
+ftnint i_dim(const ftnint *a, const ftnint *b) {
+    return (*a > *b) ? (ftnint)((uint32_t)(*a) - (uint32_t)(*b)) : 0;
+}
+shortint h_dim(const shortint *a, const shortint *b) {
+    return (*a > *b) ? (shortint)((uint16_t)(*a) - (uint16_t)(*b)) : 0;
+}
 
 double d_prod(const float *x, const float *y) { return (double)(*x) * (double)(*y); }
 double r_lg10(const float *x)  { return log10((double)(*x)); }
@@ -579,7 +739,8 @@ ftnint lbit_shift(ftnint a, ftnint b) {
 }
 
 ftnint lbit_cshift(ftnint a, ftnint b, ftnint len) {
-    if (len <= 0 || len > 32) return a;
+    if (len < 0) len = 32;
+    if (len == 0 || len > 32) return a;
     uint32_t mask = (len == 32) ? 0xffffffffu : ((1u << (uint32_t)len) - 1u);
     uint32_t ua = (uint32_t)a;
     uint32_t part = ua & mask;
@@ -605,7 +766,8 @@ longint qbit_shift(longint a, ftnint b) {
 }
 
 longint qbit_cshift(longint a, ftnint b, ftnint len) {
-    if (len <= 0 || len > 64) return a;
+    if (len < 0) len = 64;
+    if (len == 0 || len > 64) return a;
     uint64_t mask = (len == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << (uint32_t)len) - 1u);
     uint64_t ua = (uint64_t)a;
     uint64_t part = ua & mask;
@@ -621,98 +783,36 @@ longint qbit_cshift(longint a, ftnint b, ftnint len) {
  * Fortran 77 I/O Subsystem
  * ========================================================================= */
 
-#define MAX_UNITS 100
+typedef enum {
+    DIR_NONE  = 0,
+    DIR_READ  = 1,
+    DIR_WRITE = 2
+} IoDir;
 
 typedef struct {
-    FILE *fp;
-    int is_open;
-    int is_scratch;
-    int is_unformatted;
-    int is_direct;
+    ftnint unit_num;
+    FILE  *fp;
+    int    is_open;
+    int    is_std;
+    int    is_scratch;
+    int    is_unformatted;
+    int    is_direct;
+    int    blank_zero;
     ftnint recl;
-    char fname[512];
+    ftnint nextrec;
+    IoDir  last_op;
+    char   fname[512];
 } F77Unit;
 
-static F77Unit g_units[MAX_UNITS];
-static int g_units_inited = 0;
+static F77Unit *g_units = NULL;
+static size_t   g_unit_count = 0;
+static size_t   g_unit_cap = 0;
+static int      g_units_inited = 0;
 
-static void init_units(void) {
-    if (g_units_inited) return;
-    g_units_inited = 1;
-    g_units[0].fp = stderr; g_units[0].is_open = 1;
-    g_units[5].fp = stdin;  g_units[5].is_open = 1;
-    g_units[6].fp = stdout; g_units[6].is_open = 1;
+static char fopt_first_char(const char *p) {
+    if (!p) return '\0';
+    return (char)toupper((unsigned char)p[0]);
 }
-
-static F77Unit *get_unit(ftnint u) {
-    init_units();
-    if (u < 0 || u >= MAX_UNITS) return NULL;
-    if (!g_units[u].is_open) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "fort.%d", (int)u);
-        g_units[u].fp = fopen(buf, "w+");
-        if (g_units[u].fp) {
-            g_units[u].is_open = 1;
-            snprintf(g_units[u].fname, sizeof(g_units[u].fname), "%s", buf);
-        }
-    }
-    return &g_units[u];
-}
-
-/* Current I/O session state */
-typedef enum {
-    IO_NONE = 0,
-    IO_WSLE, IO_RSLE,
-    IO_WSFE, IO_RSFE,
-    IO_WSFI, IO_RSFI,
-    IO_WSLI, IO_RSLI,
-    IO_WSUE, IO_RSUE
-} IoMode;
-
-typedef struct {
-    const char *start;
-    int repeat;
-    int remaining;
-} FmtGroup;
-
-static struct {
-    IoMode mode;
-    FILE *fp;
-    ftnflag cierr;
-    ftnflag ciend;
-    int err_code;
-    int first_item;
-
-    /* Internal file buffer */
-    char *int_buf;
-    ftnint int_rlen;
-    ftnint int_rnum;
-    ftnint int_cur_rec;
-    ftnint int_pos;
-
-    /* Current formatted input line */
-    char line_buf[4096];
-    size_t line_len;
-    size_t line_pos;
-    int line_loaded;
-
-    /* Unformatted write staging buffer */
-    unsigned char *uf_buf;
-    size_t uf_len;
-    size_t uf_cap;
-    uint32_t uf_rec_rem;
-
-    /* FORMAT parser state */
-    const char *fmt_str;
-    const char *fmt_ptr;
-    FmtGroup groups[16];
-    int grp_depth;
-    int item_rep_rem;
-    char cur_desc;
-    int cur_w;
-    int cur_d;
-    int cur_m;
-} g_io;
 
 static void trim_fstr(char *dst, size_t dcap, const char *src, ftnlen len) {
     ftnlen k = len;
@@ -723,40 +823,342 @@ static void trim_fstr(char *dst, size_t dcap, const char *src, ftnlen len) {
     dst[k] = '\0';
 }
 
-/* Output helpers for both external FILE* and internal char* buffer */
-static void io_putc(char c) {
-    if (g_io.mode == IO_WSFI || g_io.mode == IO_WSLI) {
-        if (c == '\n') {
-            while (g_io.int_pos < g_io.int_rlen && g_io.int_cur_rec < g_io.int_rnum) {
-                g_io.int_buf[g_io.int_cur_rec * g_io.int_rlen + g_io.int_pos] = ' ';
-                g_io.int_pos++;
-            }
-            g_io.int_cur_rec++;
-            g_io.int_pos = 0;
-        } else if (g_io.int_cur_rec < g_io.int_rnum && g_io.int_pos < g_io.int_rlen) {
-            g_io.int_buf[g_io.int_cur_rec * g_io.int_rlen + g_io.int_pos] = c;
-            g_io.int_pos++;
+static F77Unit *alloc_unit_slot(ftnint unum) {
+    size_t i;
+    if (unum < 0) return NULL;
+    for (i = 0; i < g_unit_count; i++) {
+        if (g_units[i].is_open && g_units[i].unit_num == unum) {
+            return &g_units[i];
         }
-    } else if (g_io.fp) {
-        fputc((unsigned char)c, g_io.fp);
+    }
+    for (i = 0; i < g_unit_count; i++) {
+        if (!g_units[i].is_open) {
+            memset(&g_units[i], 0, sizeof(g_units[i]));
+            g_units[i].unit_num = unum;
+            return &g_units[i];
+        }
+    }
+    if (g_unit_count == g_unit_cap) {
+        size_t ncap = g_unit_cap ? g_unit_cap * 2 : 32;
+        F77Unit *nu = (F77Unit *)realloc(g_units, ncap * sizeof(F77Unit));
+        if (!nu) return NULL;
+        g_units = nu;
+        g_unit_cap = ncap;
+    }
+    memset(&g_units[g_unit_count], 0, sizeof(F77Unit));
+    g_units[g_unit_count].unit_num = unum;
+    return &g_units[g_unit_count++];
+}
+
+static void init_units(void) {
+    F77Unit *u;
+    if (g_units_inited) return;
+    g_units_inited = 1;
+    u = alloc_unit_slot(0);
+    if (u) { u->fp = stderr; u->is_open = 1; u->is_std = 1; }
+    u = alloc_unit_slot(5);
+    if (u) { u->fp = stdin;  u->is_open = 1; u->is_std = 1; }
+    u = alloc_unit_slot(6);
+    if (u) { u->fp = stdout; u->is_open = 1; u->is_std = 1; }
+}
+
+static F77Unit *find_unit(ftnint unum) {
+    size_t i;
+    init_units();
+    if (unum < 0) return NULL;
+    for (i = 0; i < g_unit_count; i++) {
+        if (g_units[i].is_open && g_units[i].unit_num == unum) {
+            return &g_units[i];
+        }
+    }
+    return NULL;
+}
+
+static FILE *open_file_with_status(const char *fname, char status_ch, int unformatted, int *out_scratch) {
+    const char *m_rw = unformatted ? "r+b" : "r+";
+    const char *m_ro = unformatted ? "rb"  : "r";
+    const char *m_wr = unformatted ? "w+b" : "w+";
+    FILE *fp = NULL;
+    *out_scratch = 0;
+
+    switch (status_ch) {
+        case 'S':
+            *out_scratch = 1;
+            return tmpfile();
+        case 'O':
+            fp = fopen(fname, m_rw);
+            if (!fp) fp = fopen(fname, m_ro);
+            return fp;
+        case 'N': {
+            struct stat st;
+            if (stat(fname, &st) == 0) return NULL;
+            return fopen(fname, m_wr);
+        }
+        case 'R':
+            return fopen(fname, m_wr);
+        case 'U':
+        case '\0':
+        default:
+            fp = fopen(fname, m_rw);
+            if (!fp) {
+                if (errno == ENOENT) {
+                    fp = fopen(fname, m_wr);
+                } else {
+                    fp = fopen(fname, m_ro);
+                }
+            }
+            return fp;
     }
 }
 
-static void io_puts_n(const char *s, size_t n) {
-    size_t i;
-    for (i = 0; i < n; i++) io_putc(s[i]);
+static F77Unit *get_unit(ftnint unum, int unformatted) {
+    F77Unit *u;
+    char buf[64];
+    int scratch = 0;
+    FILE *fp;
+
+    init_units();
+    if (unum < 0) return NULL;
+    u = find_unit(unum);
+    if (u) return u;
+
+    snprintf(buf, sizeof(buf), "fort.%d", (int)unum);
+    fp = open_file_with_status(buf, 'U', unformatted, &scratch);
+    if (!fp) return NULL;
+
+    u = alloc_unit_slot(unum);
+    if (!u) {
+        fclose(fp);
+        return NULL;
+    }
+    u->unit_num = unum;
+    u->fp = fp;
+    u->is_open = 1;
+    u->is_std = 0;
+    u->is_scratch = scratch;
+    u->is_unformatted = unformatted ? 1 : 0;
+    u->is_direct = 0;
+    u->blank_zero = 0;
+    u->recl = 0;
+    u->nextrec = 1;
+    u->last_op = DIR_NONE;
+    snprintf(u->fname, sizeof(u->fname), "%s", buf);
+    return u;
 }
 
-static void io_puts(const char *s) {
-    io_puts_n(s, strlen(s));
+static void unit_sync_dir(F77Unit *u, IoDir next_dir) {
+    if (!u || !u->fp) return;
+    if (u->last_op != DIR_NONE && u->last_op != next_dir) {
+        if (u->last_op == DIR_WRITE) {
+            fflush(u->fp);
+        }
+        (void)fseeko(u->fp, 0, SEEK_CUR);
+    }
+    u->last_op = next_dir;
+}
+
+static ftnint ctrl_fail(ftnflag errflag, int code, const char *msg) {
+    if (errflag) return code;
+    fprintf(stderr, "f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
+    fflush(stderr);
+    exit(1);
+}
+
+/* Current I/O session state */
+typedef enum {
+    IO_NONE = 0,
+    IO_WSLE, IO_RSLE,
+    IO_WSFE, IO_RSFE,
+    IO_WDFE, IO_RDFE,
+    IO_WSFI, IO_RSFI,
+    IO_WSLI, IO_RSLI,
+    IO_WSUE, IO_RSUE,
+    IO_WDUE, IO_RDUE
+} IoMode;
+
+#define MAX_FMT_GROUPS 64
+
+typedef struct {
+    const char *start;
+    int repeat;
+    int remaining;
+} FmtGroup;
+
+static struct {
+    IoMode   mode;
+    F77Unit *unit;
+    FILE    *fp;
+    ftnflag  cierr;
+    ftnflag  ciend;
+    ftnint   err_code;
+    int      first_item;
+
+    /* Direct-access tracking */
+    size_t   direct_recl;
+    ftnint   direct_rec;
+
+    /* Internal file buffer */
+    char    *int_buf;
+    ftnint   int_rlen;
+    ftnint   int_rnum;
+    ftnint   int_cur_rec;
+    ftnint   int_pos;
+
+    /* Dynamically grown input line buffer */
+    char    *line_buf;
+    size_t   line_cap;
+    size_t   line_len;
+    size_t   line_pos;
+    int      line_loaded;
+
+    /* Dynamically grown formatted output line buffer (supports T/TL/TR) */
+    char    *out_buf;
+    size_t   out_cap;
+    size_t   out_len;
+    size_t   out_pos;
+    int      suppress_nl;
+
+    /* Unformatted staging / record tracking */
+    unsigned char *uf_buf;
+    size_t   uf_len;
+    size_t   uf_cap;
+    size_t   uf_rec_len;
+    size_t   uf_rec_rem;
+
+    /* List-directed READ scanner state */
+    int      ld_slash;
+    int      ld_rep_rem;
+    int      ld_rep_is_null;
+    int      ld_rep_is_complex;
+    double   ld_rep_re;
+    double   ld_rep_im;
+    char    *ld_str;
+    size_t   ld_str_len;
+    size_t   ld_str_cap;
+
+    /* FORMAT parser state */
+    const char *fmt_str;
+    const char *fmt_ptr;
+    const char *fmt_revert_ptr;
+    FmtGroup groups[MAX_FMT_GROUPS];
+    int      grp_depth;
+    int      item_rep_rem;
+    char     cur_desc;
+    int      cur_w;
+    int      cur_d;
+    int      cur_m;
+    int      cur_e;
+    int      scale_k;
+    int      blank_zero;
+    int      sign_plus;
+} g_io;
+
+static void io_reset_session(void) {
+    free(g_io.uf_buf);
+    free(g_io.line_buf);
+    free(g_io.out_buf);
+    free(g_io.ld_str);
+    memset(&g_io, 0, sizeof(g_io));
+}
+
+static ftnint io_fail(int code, int is_eof, const char *msg) {
+    if (is_eof) {
+        g_io.err_code = -1;
+        if (g_io.ciend) return -1;
+        fprintf(stderr, "f77rt: end of file (%s)\n", msg ? msg : "EOF");
+        fflush(stderr);
+        exit(1);
+    }
+    if (code <= 0) code = 1;
+    g_io.err_code = code;
+    if (g_io.cierr) return code;
+    fprintf(stderr, "f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
+    fflush(stderr);
+    exit(1);
+}
+
+static int ensure_char_buf(char **bufp, size_t *capp, size_t need) {
+    if (need <= *capp) return 1;
+    size_t ncap = *capp ? *capp * 2 : 256;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) return 0;
+        ncap *= 2;
+    }
+    char *nb = (char *)realloc(*bufp, ncap);
+    if (!nb) return 0;
+    *bufp = nb;
+    *capp = ncap;
+    return 1;
+}
+
+/* Buffered output helpers for formatted WRITE (supports T/TL/TR) */
+static void fmt_out_putc(char c) {
+    if (g_io.err_code != 0) return;
+    if (!ensure_char_buf(&g_io.out_buf, &g_io.out_cap, g_io.out_pos + 1)) {
+        (void)io_fail(121, 0, "out of memory in formatted write");
+        return;
+    }
+    if (g_io.out_pos > g_io.out_len) {
+        memset(g_io.out_buf + g_io.out_len, ' ', g_io.out_pos - g_io.out_len);
+    }
+    g_io.out_buf[g_io.out_pos++] = c;
+    if (g_io.out_pos > g_io.out_len) g_io.out_len = g_io.out_pos;
+}
+
+static void fmt_out_puts_n(const char *s, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) fmt_out_putc(s[i]);
+}
+
+/* Direct output helpers for list-directed WRITE (external & internal) */
+static void ld_putc(char c) {
+    if (g_io.err_code != 0) return;
+    if (g_io.mode == IO_WSLI) {
+        if (c == '\n') {
+            if (g_io.int_cur_rec < g_io.int_rnum) {
+                size_t off = (size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen;
+                while (g_io.int_pos < g_io.int_rlen) {
+                    g_io.int_buf[off + (size_t)g_io.int_pos++] = ' ';
+                }
+            }
+            g_io.int_cur_rec++;
+            g_io.int_pos = 0;
+            return;
+        }
+        if (g_io.int_pos >= g_io.int_rlen) {
+            g_io.int_cur_rec++;
+            g_io.int_pos = 0;
+        }
+        if (g_io.int_cur_rec >= g_io.int_rnum) {
+            (void)io_fail(144, 0, "internal list-directed write overflow");
+            return;
+        }
+        g_io.int_buf[(size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen + (size_t)g_io.int_pos] = c;
+        g_io.int_pos++;
+    } else if (g_io.fp) {
+        if (fputc((unsigned char)c, g_io.fp) == EOF) {
+            (void)io_fail(145, 0, "list-directed write failed");
+        }
+    }
+}
+
+static void ld_puts_n(const char *s, size_t n) {
+    size_t i;
+    for (i = 0; i < n && g_io.err_code == 0; i++) ld_putc(s[i]);
 }
 
 static int io_load_line(void) {
     if (g_io.mode == IO_RSFI || g_io.mode == IO_RSLI) {
         if (g_io.int_cur_rec >= g_io.int_rnum) return 0;
         size_t n = (size_t)g_io.int_rlen;
-        if (n >= sizeof(g_io.line_buf)) n = sizeof(g_io.line_buf) - 1;
-        memcpy(g_io.line_buf, g_io.int_buf + g_io.int_cur_rec * g_io.int_rlen, n);
+        if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, n + 1)) {
+            (void)io_fail(121, 0, "out of memory reading internal line");
+            return 0;
+        }
+        if (n > 0) {
+            size_t off = (size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen;
+            memcpy(g_io.line_buf, g_io.int_buf + off, n);
+        }
         g_io.line_buf[n] = '\0';
         g_io.line_len = n;
         g_io.line_pos = 0;
@@ -764,12 +1166,50 @@ static int io_load_line(void) {
         g_io.line_loaded = 1;
         return 1;
     }
+    if (g_io.mode == IO_RDFE) {
+        size_t n = g_io.direct_recl;
+        if (!g_io.fp) return 0;
+        if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, n + 1)) {
+            (void)io_fail(121, 0, "out of memory reading direct record");
+            return 0;
+        }
+        size_t got = fread(g_io.line_buf, 1, n, g_io.fp);
+        if (got < n) return 0;
+        g_io.line_buf[n] = '\0';
+        g_io.line_len = n;
+        g_io.line_pos = 0;
+        g_io.line_loaded = 1;
+        g_io.direct_rec++;
+        if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec;
+        return 1;
+    }
     if (!g_io.fp) return 0;
-    if (!fgets(g_io.line_buf, (int)sizeof(g_io.line_buf), g_io.fp))
+    if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, 256)) {
+        (void)io_fail(121, 0, "out of memory reading line");
         return 0;
-    g_io.line_len = strlen(g_io.line_buf);
+    }
+    g_io.line_len = 0;
+    for (;;) {
+        size_t avail = g_io.line_cap - g_io.line_len;
+        if (avail < 2) {
+            if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, g_io.line_cap * 2)) {
+                (void)io_fail(121, 0, "out of memory reading line");
+                return 0;
+            }
+            avail = g_io.line_cap - g_io.line_len;
+        }
+        int chunk = (avail > (size_t)INT_MAX) ? INT_MAX : (int)avail;
+        if (!fgets(g_io.line_buf + g_io.line_len, chunk, g_io.fp)) {
+            if (g_io.line_len == 0) return 0;
+            break;
+        }
+        size_t got = strlen(g_io.line_buf + g_io.line_len);
+        g_io.line_len += got;
+        if (got == 0 || g_io.line_buf[g_io.line_len - 1] == '\n') break;
+    }
     while (g_io.line_len > 0 &&
-           (g_io.line_buf[g_io.line_len - 1] == '\n' || g_io.line_buf[g_io.line_len - 1] == '\r')) {
+           (g_io.line_buf[g_io.line_len - 1] == '\n' ||
+            g_io.line_buf[g_io.line_len - 1] == '\r')) {
         g_io.line_buf[--g_io.line_len] = '\0';
     }
     g_io.line_pos = 0;
@@ -777,129 +1217,488 @@ static int io_load_line(void) {
     return 1;
 }
 
-static int io_read_token(char *tok, size_t cap) {
-    size_t k = 0;
-    for (;;) {
-        if (!g_io.line_loaded || g_io.line_pos >= g_io.line_len) {
-            if (!io_load_line()) return 0;
-        }
-        while (g_io.line_pos < g_io.line_len &&
-               (isspace((unsigned char)g_io.line_buf[g_io.line_pos]) ||
-                g_io.line_buf[g_io.line_pos] == ',')) {
-            g_io.line_pos++;
-        }
-        if (g_io.line_pos < g_io.line_len) break;
+/* Shared Fortran LOGICAL parser for LOGICAL*1 / *2 / *4 (list-directed & formatted) */
+static int parse_f_logical(const char *s, int *out_val) {
+    while (*s && (*s == ' ' || *s == '\t')) s++;
+    if (*s == '.') s++;
+    if (*s == 'T' || *s == 't') { *out_val = 1; return 1; }
+    if (*s == 'F' || *s == 'f') { *out_val = 0; return 1; }
+    return 0;
+}
+
+/* Shared strict Fortran real parser supporting D/d/E/e, sign-only exponents,
+ * BN/BZ blank handling, implied decimal d, and scale factor kP. */
+static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
+                              int implied_d, int scale_k, int allow_blank_zero,
+                              double *out_val) {
+    char sbuf[128];
+    char *clean = sbuf;
+    size_t ccap = sizeof(sbuf);
+    size_t clen = 0;
+    size_t i = 0;
+    int seen_nonblank = 0;
+
+    if (raw_len + 32 > ccap) {
+        ccap = raw_len + 32;
+        clean = (char *)malloc(ccap);
+        if (!clean) return 0;
     }
-    /* Quoted string token */
-    if (g_io.line_buf[g_io.line_pos] == '\'' || g_io.line_buf[g_io.line_pos] == '"') {
-        char q = g_io.line_buf[g_io.line_pos++];
-        while (g_io.line_pos < g_io.line_len) {
-            char c = g_io.line_buf[g_io.line_pos++];
-            if (c == q) {
-                if (g_io.line_pos < g_io.line_len && g_io.line_buf[g_io.line_pos] == q) {
-                    g_io.line_pos++;
-                } else {
-                    break;
-                }
+
+    for (i = 0; i < raw_len; i++) {
+        char c = raw[i];
+        if (c == ' ' || c == '\t') {
+            if (blank_zero && seen_nonblank) {
+                clean[clen++] = '0';
             }
-            if (k + 1 < cap) tok[k++] = c;
+        } else {
+            seen_nonblank = 1;
+            clean[clen++] = c;
         }
-        tok[k] = '\0';
-        return 1;
     }
-    while (g_io.line_pos < g_io.line_len &&
-           !isspace((unsigned char)g_io.line_buf[g_io.line_pos]) &&
-           g_io.line_buf[g_io.line_pos] != ',') {
-        char c = g_io.line_buf[g_io.line_pos++];
-        if (k + 1 < cap) tok[k++] = c;
+    clean[clen] = '\0';
+
+    if (clen == 0) {
+        if (clean != sbuf) free(clean);
+        if (allow_blank_zero) {
+            *out_val = 0.0;
+            return 1;
+        }
+        return 0;
     }
-    tok[k] = '\0';
+
+    /* Parse mantissa and exponent into normalized C double string */
+    char nbuf[160];
+    char *norm = nbuf;
+    size_t ncap = sizeof(nbuf);
+    size_t nlen = 0;
+    if (clen + 48 > ncap) {
+        ncap = clen + 48;
+        norm = (char *)malloc(ncap);
+        if (!norm) {
+            if (clean != sbuf) free(clean);
+            return 0;
+        }
+    }
+
+    const char *p = clean;
+    int has_dot = 0;
+    int has_digit = 0;
+    int has_exp = 0;
+    long exp_val = 0;
+
+    if (*p == '+' || *p == '-') norm[nlen++] = *p++;
+    while (isdigit((unsigned char)*p)) {
+        norm[nlen++] = *p++;
+        has_digit = 1;
+    }
+    if (*p == '.') {
+        has_dot = 1;
+        norm[nlen++] = *p++;
+        while (isdigit((unsigned char)*p)) {
+            norm[nlen++] = *p++;
+            has_digit = 1;
+        }
+    }
+    if (!has_digit) {
+        if (norm != nbuf) free(norm);
+        if (clean != sbuf) free(clean);
+        return 0;
+    }
+
+    if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd' || *p == '+' || *p == '-') {
+        int exp_sign = 1;
+        int exp_digits = 0;
+        has_exp = 1;
+        if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd') p++;
+        if (*p == '+') p++;
+        else if (*p == '-') { exp_sign = -1; p++; }
+        while (isdigit((unsigned char)*p)) {
+            if (exp_val < 100000L) exp_val = exp_val * 10L + (*p - '0');
+            p++;
+            exp_digits = 1;
+        }
+        if (!exp_digits) {
+            if (norm != nbuf) free(norm);
+            if (clean != sbuf) free(clean);
+            return 0;
+        }
+        exp_val *= exp_sign;
+    }
+
+    if (*p != '\0') {
+        if (norm != nbuf) free(norm);
+        if (clean != sbuf) free(clean);
+        return 0;
+    }
+
+    if (!has_dot && implied_d != 0) exp_val -= (long)implied_d;
+    if (!has_exp && scale_k != 0)   exp_val -= (long)scale_k;
+
+    if (exp_val != 0) {
+        int w = snprintf(norm + nlen, ncap - nlen, "e%ld", exp_val);
+        if (w > 0) nlen += (size_t)w;
+    } else {
+        norm[nlen] = '\0';
+    }
+
+    char *endp = NULL;
+    double val = strtod(norm, &endp);
+    int ok = (endp != norm && *endp == '\0');
+    if (norm != nbuf) free(norm);
+    if (clean != sbuf) free(clean);
+    if (!ok) return 0;
+    *out_val = val;
     return 1;
 }
 
-static double parse_f_double(const char *s) {
-    char buf[128];
-    size_t i = 0;
-    while (*s && i + 1 < sizeof(buf)) {
-        char c = *s++;
-        if (c == 'd' || c == 'D') c = 'e';
-        buf[i++] = c;
+static int parse_f_int_field(const char *raw, size_t raw_len, int blank_zero,
+                             int allow_blank_zero, long long *out_val) {
+    char sbuf[128];
+    char *clean = sbuf;
+    size_t ccap = sizeof(sbuf);
+    size_t clen = 0;
+    size_t i;
+    int seen_nonblank = 0;
+
+    if (raw_len + 2 > ccap) {
+        ccap = raw_len + 2;
+        clean = (char *)malloc(ccap);
+        if (!clean) return 0;
     }
-    buf[i] = '\0';
-    return strtod(buf, NULL);
+    for (i = 0; i < raw_len; i++) {
+        char c = raw[i];
+        if (c == ' ' || c == '\t') {
+            if (blank_zero && seen_nonblank) clean[clen++] = '0';
+        } else {
+            seen_nonblank = 1;
+            clean[clen++] = c;
+        }
+    }
+    clean[clen] = '\0';
+
+    if (clen == 0) {
+        if (clean != sbuf) free(clean);
+        if (allow_blank_zero) { *out_val = 0; return 1; }
+        return 0;
+    }
+
+    const char *p = clean;
+    if (*p == '+' || *p == '-') p++;
+    if (!isdigit((unsigned char)*p)) {
+        if (clean != sbuf) free(clean);
+        return 0;
+    }
+    while (isdigit((unsigned char)*p)) p++;
+    if (*p != '\0') {
+        if (clean != sbuf) free(clean);
+        return 0;
+    }
+
+    errno = 0;
+    char *endp = NULL;
+    long long v = strtoll(clean, &endp, 10);
+    int ok = (endp != clean && *endp == '\0' && errno != ERANGE);
+    if (clean != sbuf) free(clean);
+    if (!ok) return 0;
+    *out_val = v;
+    return 1;
 }
 
 /* =========================================================================
  * List-Directed I/O (s_wsle / s_rsle / s_wsli / s_rsli / do_lio / e_*)
  * ========================================================================= */
 
+typedef enum {
+    LD_EOF   = 0,
+    LD_VALUE = 1,
+    LD_NULL  = 2,
+    LD_SLASH = 3,
+    LD_ERR   = -1
+} LdStatus;
+
+static int ld_str_reset(void) {
+    if (!ensure_char_buf(&g_io.ld_str, &g_io.ld_str_cap, 64)) return 0;
+    g_io.ld_str_len = 0;
+    g_io.ld_str[0] = '\0';
+    return 1;
+}
+
+static int ld_str_push(char c) {
+    if (!ensure_char_buf(&g_io.ld_str, &g_io.ld_str_cap, g_io.ld_str_len + 2)) return 0;
+    g_io.ld_str[g_io.ld_str_len++] = c;
+    g_io.ld_str[g_io.ld_str_len] = '\0';
+    return 1;
+}
+
+static int ld_skip_ws_multiline(void) {
+    for (;;) {
+        if (!g_io.line_loaded || g_io.line_pos >= g_io.line_len) {
+            if (!io_load_line()) return 0;
+        }
+        while (g_io.line_pos < g_io.line_len &&
+               (g_io.line_buf[g_io.line_pos] == ' ' || g_io.line_buf[g_io.line_pos] == '\t')) {
+            g_io.line_pos++;
+        }
+        if (g_io.line_pos < g_io.line_len) return 1;
+    }
+}
+
+static void ld_consume_post_sep(void) {
+    while (g_io.line_pos < g_io.line_len &&
+           (g_io.line_buf[g_io.line_pos] == ' ' || g_io.line_buf[g_io.line_pos] == '\t')) {
+        g_io.line_pos++;
+    }
+    if (g_io.line_pos < g_io.line_len && g_io.line_buf[g_io.line_pos] == ',') {
+        g_io.line_pos++;
+    }
+}
+
+static int ld_parse_quoted_str(void) {
+    char q = g_io.line_buf[g_io.line_pos++];
+    if (!ld_str_reset()) return 0;
+    for (;;) {
+        if (g_io.line_pos >= g_io.line_len) {
+            if (!io_load_line()) break;
+            continue;
+        }
+        char c = g_io.line_buf[g_io.line_pos++];
+        if (c == q) {
+            if (g_io.line_pos < g_io.line_len && g_io.line_buf[g_io.line_pos] == q) {
+                g_io.line_pos++;
+                if (!ld_str_push(q)) return 0;
+            } else {
+                break;
+            }
+        } else {
+            if (!ld_str_push(c)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int ld_parse_complex(double *out_re, double *out_im) {
+    char num[128];
+    size_t k;
+
+    /* Consume '(' */
+    g_io.line_pos++;
+    if (!ld_skip_ws_multiline()) return 0;
+
+    k = 0;
+    while (g_io.line_pos < g_io.line_len) {
+        char c = g_io.line_buf[g_io.line_pos];
+        if (c == ',' || c == ')' || c == ' ' || c == '\t') break;
+        if (k + 1 >= sizeof(num)) return 0;
+        num[k++] = c;
+        g_io.line_pos++;
+    }
+    num[k] = '\0';
+    if (!parse_f_real_field(num, k, 0, 0, 0, 0, out_re)) return 0;
+
+    if (!ld_skip_ws_multiline()) return 0;
+    if (g_io.line_buf[g_io.line_pos] != ',') return 0;
+    g_io.line_pos++;
+
+    if (!ld_skip_ws_multiline()) return 0;
+    k = 0;
+    while (g_io.line_pos < g_io.line_len) {
+        char c = g_io.line_buf[g_io.line_pos];
+        if (c == ')' || c == ' ' || c == '\t' || c == ',') break;
+        if (k + 1 >= sizeof(num)) return 0;
+        num[k++] = c;
+        g_io.line_pos++;
+    }
+    num[k] = '\0';
+    if (!parse_f_real_field(num, k, 0, 0, 0, 0, out_im)) return 0;
+
+    if (!ld_skip_ws_multiline()) return 0;
+    if (g_io.line_buf[g_io.line_pos] != ')') return 0;
+    g_io.line_pos++;
+    return 1;
+}
+
+static LdStatus ld_next_item(ftnint target_type) {
+    if (g_io.ld_slash) return LD_SLASH;
+
+    if (g_io.ld_rep_rem > 0) {
+        g_io.ld_rep_rem--;
+        return g_io.ld_rep_is_null ? LD_NULL : LD_VALUE;
+    }
+
+    if (!ld_skip_ws_multiline()) return LD_EOF;
+
+    char c = g_io.line_buf[g_io.line_pos];
+    if (c == '/') {
+        g_io.ld_slash = 1;
+        g_io.line_pos++;
+        return LD_SLASH;
+    }
+    if (c == ',') {
+        g_io.line_pos++;
+        return LD_NULL;
+    }
+
+    /* Check for repeat count: <positive digits>* */
+    int rep = 1;
+    if (isdigit((unsigned char)c)) {
+        size_t p = g_io.line_pos;
+        long rv = 0;
+        while (p < g_io.line_len && isdigit((unsigned char)g_io.line_buf[p])) {
+            if (rv < 100000000L) rv = rv * 10L + (g_io.line_buf[p] - '0');
+            p++;
+        }
+        if (p < g_io.line_len && g_io.line_buf[p] == '*') {
+            if (rv <= 0) return LD_ERR;
+            rep = (int)rv;
+            g_io.line_pos = p + 1;
+            /* Check for null repeat: r* followed by separator or end-of-line */
+            if (g_io.line_pos >= g_io.line_len ||
+                g_io.line_buf[g_io.line_pos] == ' ' ||
+                g_io.line_buf[g_io.line_pos] == '\t' ||
+                g_io.line_buf[g_io.line_pos] == ',' ||
+                g_io.line_buf[g_io.line_pos] == '/') {
+                ld_consume_post_sep();
+                g_io.ld_rep_is_null = 1;
+                g_io.ld_rep_is_complex = 0;
+                g_io.ld_rep_rem = rep - 1;
+                return LD_NULL;
+            }
+            c = g_io.line_buf[g_io.line_pos];
+        }
+    }
+
+    g_io.ld_rep_is_null = 0;
+    g_io.ld_rep_is_complex = 0;
+
+    if ((target_type == 6 || target_type == 7) && c == '(') {
+        if (!ld_parse_complex(&g_io.ld_rep_re, &g_io.ld_rep_im)) return LD_ERR;
+        ld_consume_post_sep();
+        g_io.ld_rep_is_complex = 1;
+        g_io.ld_rep_rem = rep - 1;
+        return LD_VALUE;
+    }
+
+    if (c == '\'' || c == '"') {
+        if (!ld_parse_quoted_str()) return LD_ERR;
+        ld_consume_post_sep();
+        g_io.ld_rep_rem = rep - 1;
+        return LD_VALUE;
+    }
+
+    if (!ld_str_reset()) return LD_ERR;
+    while (g_io.line_pos < g_io.line_len) {
+        char ch = g_io.line_buf[g_io.line_pos];
+        if (ch == ' ' || ch == '\t' || ch == ',' || ch == '/') break;
+        if (!ld_str_push(ch)) return LD_ERR;
+        g_io.line_pos++;
+    }
+    ld_consume_post_sep();
+    g_io.ld_rep_rem = rep - 1;
+    return LD_VALUE;
+}
+
 ftnint s_wsle(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_WSLE;
-    g_io.fp = u ? u->fp : stdout;
+    io_reset_session();
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
+    F77Unit *u = get_unit(a->ciunit, 0);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed write");
+    if (u->is_direct) return io_fail(105, 0, "list-directed write on direct-access unit");
+    unit_sync_dir(u, DIR_WRITE);
+    g_io.mode = IO_WSLE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
     g_io.first_item = 1;
     return 0;
 }
 
 ftnint e_wsle(void) {
-    io_putc('\n');
-    if (g_io.fp) fflush(g_io.fp);
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    if (g_io.err_code == 0) {
+        ld_putc('\n');
+        if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_rsle(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_RSLE;
-    g_io.fp = u ? u->fp : stdin;
+    io_reset_session();
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
+    F77Unit *u = get_unit(a->ciunit, 0);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed read");
+    if (u->is_direct) return io_fail(105, 0, "list-directed read on direct-access unit");
+    unit_sync_dir(u, DIR_READ);
+    g_io.mode = IO_RSLE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
     return 0;
 }
 
 ftnint e_rsle(void) {
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_wsli(icilist *a) {
-    memset(&g_io, 0, sizeof(g_io));
+    io_reset_session();
+    g_io.cierr = a->icierr;
+    g_io.ciend = a->iciend;
+    if (!a->iciunit || a->icirlen < 0 || a->icirnum < 0) {
+        return io_fail(153, 0, "invalid internal file in list-directed write");
+    }
     g_io.mode = IO_WSLI;
     g_io.int_buf = a->iciunit;
     g_io.int_rlen = a->icirlen;
     g_io.int_rnum = a->icirnum > 0 ? a->icirnum : 1;
-    g_io.cierr = a->icierr;
-    g_io.ciend = a->iciend;
     g_io.first_item = 1;
     return 0;
 }
 
 ftnint e_wsli(void) {
-    while (g_io.int_pos < g_io.int_rlen && g_io.int_cur_rec < g_io.int_rnum) {
-        g_io.int_buf[g_io.int_cur_rec * g_io.int_rlen + g_io.int_pos++] = ' ';
+    if (g_io.err_code == 0 && g_io.int_cur_rec < g_io.int_rnum) {
+        size_t off = (size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen;
+        while (g_io.int_pos < g_io.int_rlen) {
+            g_io.int_buf[off + (size_t)g_io.int_pos++] = ' ';
+        }
     }
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_rsli(icilist *a) {
-    memset(&g_io, 0, sizeof(g_io));
+    io_reset_session();
+    g_io.cierr = a->icierr;
+    g_io.ciend = a->iciend;
+    if (!a->iciunit || a->icirlen < 0 || a->icirnum < 0) {
+        return io_fail(153, 0, "invalid internal file in list-directed read");
+    }
     g_io.mode = IO_RSLI;
     g_io.int_buf = a->iciunit;
     g_io.int_rlen = a->icirlen;
     g_io.int_rnum = a->icirnum > 0 ? a->icirnum : 1;
-    g_io.cierr = a->icierr;
-    g_io.ciend = a->iciend;
     return 0;
 }
 
 ftnint e_rsli(void) {
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
+}
+
+static void ld_write_item(const char *s, size_t slen, int need_space) {
+    if (g_io.mode == IO_WSLI && g_io.int_rlen > 0) {
+        size_t total = slen + (need_space ? 1u : 0u);
+        if (g_io.int_pos > 0 && (size_t)g_io.int_pos + total > (size_t)g_io.int_rlen) {
+            ld_putc('\n');
+            if (g_io.err_code != 0) return;
+        }
+    }
+    if (need_space) ld_putc(' ');
+    ld_puts_n(s, slen);
 }
 
 ftnint do_lio(const ftnint *typep, const ftnint *nump, char *ptr, ftnlen len) {
@@ -908,125 +1707,284 @@ ftnint do_lio(const ftnint *typep, const ftnint *nump, char *ptr, ftnlen len) {
     ftnint i;
     char buf[128];
 
+    if (g_io.err_code != 0) return g_io.err_code;
+    if (num <= 0) return 0;
+
     if (g_io.mode == IO_WSLE || g_io.mode == IO_WSLI) {
-        for (i = 0; i < num; i++) {
+        for (i = 0; i < num && g_io.err_code == 0; i++) {
             char *p = ptr + (size_t)i * (size_t)len;
-            if (!g_io.first_item && type != 9) io_putc(' ');
-            if (g_io.first_item && type != 9) io_putc(' ');
+            int need_sp = (type != 9) ? 1 : 0;
             g_io.first_item = 0;
             switch (type) {
                 case 2: {
                     shortint v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%d", (int)v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%d", (int)v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 3: {
                     ftnint v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%d", (int)v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%d", (int)v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 11: {
                     integer1 v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%d", (int)v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%d", (int)v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 14: {
                     longint v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%lld", (long long)v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%lld", (long long)v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 4: {
                     float v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%.7g", (double)v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%.7g", (double)v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 5: {
                     double v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "%.15g", v);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "%.15g", v);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 6: {
                     F77Complex v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "(%.7g,%.7g)", (double)v.r, (double)v.i);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "(%.7g,%.7g)", (double)v.r, (double)v.i);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 7: {
                     F77DComplex v; memcpy(&v, p, sizeof(v));
-                    snprintf(buf, sizeof(buf), "(%.15g,%.15g)", v.r, v.i);
-                    io_puts(buf);
+                    int n = snprintf(buf, sizeof(buf), "(%.15g,%.15g)", v.r, v.i);
+                    ld_write_item(buf, (size_t)n, need_sp);
                     break;
                 }
                 case 8: {
                     ftnint v; memcpy(&v, p, sizeof(v));
-                    io_putc(v ? 'T' : 'F');
+                    char ch = v ? 'T' : 'F';
+                    ld_write_item(&ch, 1, need_sp);
                     break;
                 }
                 case 12: {
                     integer1 v; memcpy(&v, p, sizeof(v));
-                    io_putc(v ? 'T' : 'F');
+                    char ch = v ? 'T' : 'F';
+                    ld_write_item(&ch, 1, need_sp);
                     break;
                 }
                 case 13: {
                     shortint v; memcpy(&v, p, sizeof(v));
-                    io_putc(v ? 'T' : 'F');
+                    char ch = v ? 'T' : 'F';
+                    ld_write_item(&ch, 1, need_sp);
                     break;
                 }
                 case 9:
-                    io_puts_n(p, (size_t)len);
+                    if (len > 0) ld_write_item(p, (size_t)len, 0);
                     break;
                 default:
                     break;
             }
         }
-        return 0;
+        return g_io.err_code;
     }
 
     /* List-directed READ */
     for (i = 0; i < num; i++) {
         char *p = ptr + (size_t)i * (size_t)len;
-        if (!io_read_token(buf, sizeof(buf))) {
-            g_io.err_code = -1;
-            return g_io.ciend ? -1 : 0;
-        }
+        LdStatus st = ld_next_item(type);
+        if (st == LD_SLASH) return 0;
+        if (st == LD_NULL) continue; /* leave target unchanged */
+        if (st == LD_EOF) return io_fail(0, 1, "EOF in list-directed read");
+        if (st == LD_ERR) return io_fail(140, 0, "syntax error in list-directed read");
+
         switch (type) {
-            case 2:  { shortint v = (shortint)strtol(buf, NULL, 10); memcpy(p, &v, sizeof(v)); break; }
-            case 3:  { ftnint v = (ftnint)strtol(buf, NULL, 10); memcpy(p, &v, sizeof(v)); break; }
-            case 11: { integer1 v = (integer1)strtol(buf, NULL, 10); memcpy(p, &v, sizeof(v)); break; }
-            case 14: { longint v = (longint)strtoll(buf, NULL, 10); memcpy(p, &v, sizeof(v)); break; }
-            case 4:  { float v = (float)parse_f_double(buf); memcpy(p, &v, sizeof(v)); break; }
-            case 5:  { double v = parse_f_double(buf); memcpy(p, &v, sizeof(v)); break; }
-            case 6:  {
-                float r = 0.0f, im = 0.0f;
-                sscanf(buf, "(%f,%f)", &r, &im);
-                F77Complex v = { r, im }; memcpy(p, &v, sizeof(v));
+            case 2:
+            case 3:
+            case 11:
+            case 14: {
+                long long iv = 0;
+                if (g_io.ld_rep_is_complex ||
+                    !parse_f_int_field(g_io.ld_str, g_io.ld_str_len, 0, 0, &iv)) {
+                    return io_fail(140, 0, "invalid integer in list-directed read");
+                }
+                if (type == 2)       { shortint v = (shortint)iv; memcpy(p, &v, sizeof(v)); }
+                else if (type == 3)  { ftnint v = (ftnint)iv;     memcpy(p, &v, sizeof(v)); }
+                else if (type == 11) { integer1 v = (integer1)iv; memcpy(p, &v, sizeof(v)); }
+                else                 { longint v = (longint)iv;   memcpy(p, &v, sizeof(v)); }
                 break;
             }
-            case 7:  {
-                double r = 0.0, im = 0.0;
-                sscanf(buf, "(%lf,%lf)", &r, &im);
-                F77DComplex v = { r, im }; memcpy(p, &v, sizeof(v));
+            case 4:
+            case 5: {
+                double dv = 0.0;
+                if (g_io.ld_rep_is_complex ||
+                    !parse_f_real_field(g_io.ld_str, g_io.ld_str_len, 0, 0, 0, 0, &dv)) {
+                    return io_fail(141, 0, "invalid real in list-directed read");
+                }
+                if (type == 4) { float v = (float)dv; memcpy(p, &v, sizeof(v)); }
+                else           { memcpy(p, &dv, sizeof(dv)); }
                 break;
             }
-            case 8:  { ftnint v = (buf[0] == 'T' || buf[0] == 't' || (buf[0] == '.' && (buf[1] == 'T' || buf[1] == 't'))) ? 1 : 0; memcpy(p, &v, sizeof(v)); break; }
-            case 12: { integer1 v = (buf[0] == 'T' || buf[0] == 't') ? 1 : 0; memcpy(p, &v, sizeof(v)); break; }
-            case 13: { shortint v = (buf[0] == 'T' || buf[0] == 't') ? 1 : 0; memcpy(p, &v, sizeof(v)); break; }
-            case 9:  s_copy(p, buf, len, (ftnlen)strlen(buf)); break;
-            default: break;
+            case 6: {
+                if (!g_io.ld_rep_is_complex) {
+                    return io_fail(142, 0, "invalid complex in list-directed read");
+                }
+                F77Complex v = { (float)g_io.ld_rep_re, (float)g_io.ld_rep_im };
+                memcpy(p, &v, sizeof(v));
+                break;
+            }
+            case 7: {
+                if (!g_io.ld_rep_is_complex) {
+                    return io_fail(142, 0, "invalid double complex in list-directed read");
+                }
+                F77DComplex v = { g_io.ld_rep_re, g_io.ld_rep_im };
+                memcpy(p, &v, sizeof(v));
+                break;
+            }
+            case 8:
+            case 12:
+            case 13: {
+                int lv = 0;
+                if (g_io.ld_rep_is_complex || !parse_f_logical(g_io.ld_str, &lv)) {
+                    return io_fail(143, 0, "invalid logical in list-directed read");
+                }
+                if (type == 8)       { ftnint v = (ftnint)lv;     memcpy(p, &v, sizeof(v)); }
+                else if (type == 12) { integer1 v = (integer1)lv; memcpy(p, &v, sizeof(v)); }
+                else                 { shortint v = (shortint)lv; memcpy(p, &v, sizeof(v)); }
+                break;
+            }
+            case 9:
+                s_copy(p, g_io.ld_str ? g_io.ld_str : "", len, (ftnlen)g_io.ld_str_len);
+                break;
+            default:
+                break;
         }
     }
     return 0;
 }
 
 /* =========================================================================
- * Formatted I/O Engine (FORMAT strings: I, F, E, D, G, A, L, X, T, /, '...', nH)
+ * Formatted I/O Engine (ANSI F77 FORMAT: I, F, E, D, G, A, L, X, T/TL/TR,
+ *                       kP, BN/BZ, S/SP/SS, /, :, $, '...', nH, reversion)
  * ========================================================================= */
+
+static ftnint fmt_end_record(int is_write, int suppress_nl) {
+    if (g_io.err_code != 0) return g_io.err_code;
+    if (is_write) {
+        if (g_io.mode == IO_WSFI) {
+            if (g_io.int_cur_rec >= g_io.int_rnum) {
+                return io_fail(150, 0, "internal formatted write past end of array");
+            }
+            if (g_io.out_len > (size_t)g_io.int_rlen) {
+                return io_fail(151, 0, "internal formatted write exceeds record length");
+            }
+            size_t off = (size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen;
+            if (g_io.out_len > 0) {
+                memcpy(g_io.int_buf + off, g_io.out_buf, g_io.out_len);
+            }
+            if (g_io.out_len < (size_t)g_io.int_rlen) {
+                memset(g_io.int_buf + off + g_io.out_len, ' ',
+                       (size_t)g_io.int_rlen - g_io.out_len);
+            }
+            g_io.int_cur_rec++;
+        } else if (g_io.mode == IO_WDFE) {
+            if (g_io.out_len > g_io.direct_recl) {
+                return io_fail(116, 0, "formatted direct write exceeds RECL");
+            }
+            if (g_io.out_len > 0 &&
+                fwrite(g_io.out_buf, 1, g_io.out_len, g_io.fp) != g_io.out_len) {
+                return io_fail(116, 0, "formatted direct write failed");
+            }
+            size_t pad = g_io.direct_recl - g_io.out_len;
+            while (pad-- > 0) {
+                if (fputc(' ', g_io.fp) == EOF) {
+                    return io_fail(116, 0, "formatted direct write pad failed");
+                }
+            }
+            g_io.direct_rec++;
+            if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec;
+        } else if (g_io.fp) {
+            if (g_io.out_len > 0 &&
+                fwrite(g_io.out_buf, 1, g_io.out_len, g_io.fp) != g_io.out_len) {
+                return io_fail(154, 0, "formatted write failed");
+            }
+            if (!suppress_nl && fputc('\n', g_io.fp) == EOF) {
+                return io_fail(154, 0, "formatted write newline failed");
+            }
+        }
+        g_io.out_pos = 0;
+        g_io.out_len = 0;
+        return 0;
+    }
+
+    /* Formatted READ: load next record */
+    if (!io_load_line()) {
+        if (g_io.mode == IO_RDFE) {
+            return io_fail(117, 0, "formatted direct read failed");
+        }
+        return io_fail(0, 1, "EOF during formatted read");
+    }
+    return 0;
+}
+
+static void fmt_prescan_revert(const char *start_after_outer) {
+    const char *p = start_after_outer;
+    const char *last_l1 = NULL;
+    int depth = 0;
+
+    while (*p) {
+        if (*p == '\002' || *p == '\'' || *p == '"') {
+            char q = *p++;
+            while (*p) {
+                if (*p == q) {
+                    if (q != '\002' && p[1] == q) p += 2;
+                    else { p++; break; }
+                } else {
+                    p++;
+                }
+            }
+            continue;
+        }
+        if (*p == ')') {
+            if (depth == 0) break;
+            depth--;
+            p++;
+            continue;
+        }
+        if (isdigit((unsigned char)*p)) {
+            const char *num_start = p;
+            int n = 0;
+            while (isdigit((unsigned char)*p)) {
+                if (n < 100000000) n = n * 10 + (*p - '0');
+                p++;
+            }
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == 'H' || *p == 'h') {
+                p++;
+                while (n-- > 0 && *p) p++;
+                continue;
+            }
+            if (*p == '(') {
+                if (depth == 0) last_l1 = num_start;
+                depth++;
+                p++;
+                continue;
+            }
+            continue;
+        }
+        if (*p == '(') {
+            if (depth == 0) last_l1 = p;
+            depth++;
+            p++;
+            continue;
+        }
+        p++;
+    }
+    g_io.fmt_revert_ptr = last_l1 ? last_l1 : start_after_outer;
+}
 
 static void fmt_init_str(const char *fmt) {
     g_io.fmt_str = fmt ? fmt : "()";
@@ -1037,31 +1995,43 @@ static void fmt_init_str(const char *fmt) {
     g_io.cur_w = 0;
     g_io.cur_d = 0;
     g_io.cur_m = -1;
+    g_io.cur_e = -1;
+    g_io.scale_k = 0;
+    g_io.sign_plus = 0;
+    g_io.suppress_nl = 0;
     while (*g_io.fmt_ptr && *g_io.fmt_ptr != '(') g_io.fmt_ptr++;
     if (*g_io.fmt_ptr == '(') g_io.fmt_ptr++;
+    fmt_prescan_revert(g_io.fmt_ptr);
 }
 
 static int fmt_parse_int(const char **pp) {
     int v = 0, any = 0;
-    while (isspace((unsigned char)**pp)) (*pp)++;
+    while (**pp == ' ' || **pp == '\t') (*pp)++;
     while (isdigit((unsigned char)**pp)) {
-        v = v * 10 + (**pp - '0');
+        if (v < 100000000) v = v * 10 + (**pp - '0');
         (*pp)++;
         any = 1;
     }
     return any ? v : -1;
 }
 
-/* Advance FORMAT string, emitting non-data edit descriptors ('...', X, /, H).
- * Returns 1 if a data edit descriptor (I/F/E/D/G/A/L) is ready, 0 if end of format. */
-static int fmt_next_data_desc(int is_write) {
-    if (g_io.item_rep_rem > 0) {
+/* Unified FORMAT scanner.
+ * trailing_only == 0: advance to next data edit descriptor (returns 1=ready, 0=end, -1=err/eof).
+ * trailing_only == 1: process trailing non-data descriptors until ':', data descriptor, or end. */
+static int fmt_advance(int is_write, int trailing_only) {
+    if (g_io.err_code != 0) return -1;
+
+    if (trailing_only) {
+        if (g_io.item_rep_rem > 0) return 0;
+    } else if (g_io.item_rep_rem > 0) {
         g_io.item_rep_rem--;
         return 1;
     }
 
     for (;;) {
         const char *p = g_io.fmt_ptr;
+        const char *p_tok;
+        int sign = 0;
         int rep;
         char c;
 
@@ -1084,9 +2054,20 @@ static int fmt_next_data_desc(int is_write) {
                 g_io.fmt_ptr = p;
                 continue;
             }
-            /* End of outer FORMAT */
             g_io.fmt_ptr = p;
             return 0;
+        }
+
+        if (*p == ':') {
+            g_io.fmt_ptr = p + 1;
+            if (trailing_only) return 0;
+            continue;
+        }
+
+        if (*p == '$') {
+            g_io.suppress_nl = 1;
+            g_io.fmt_ptr = p + 1;
+            continue;
         }
 
         if (*p == '\002' || *p == '\'' || *p == '"') {
@@ -1094,14 +2075,14 @@ static int fmt_next_data_desc(int is_write) {
             while (*p) {
                 if (*p == q) {
                     if (q != '\002' && p[1] == q) {
-                        if (is_write) io_putc(q);
+                        if (is_write) fmt_out_putc(q);
                         p += 2;
                     } else {
                         p++;
                         break;
                     }
                 } else {
-                    if (is_write) io_putc(*p);
+                    if (is_write) fmt_out_putc(*p);
                     p++;
                 }
             }
@@ -1110,74 +2091,102 @@ static int fmt_next_data_desc(int is_write) {
         }
 
         if (*p == '/') {
-            if (is_write) io_putc('\n');
-            else io_load_line();
+            if (fmt_end_record(is_write, 0) != 0) return -1;
             g_io.fmt_ptr = p + 1;
             continue;
         }
 
-        if (*p == ':') {
-            g_io.fmt_ptr = p + 1;
-            continue;
-        }
+        p_tok = p;
+        if (*p == '+') { sign = 1; p++; }
+        else if (*p == '-') { sign = -1; p++; }
 
         rep = fmt_parse_int(&p);
-        while (isspace((unsigned char)*p)) p++;
+        while (*p == ' ' || *p == '\t') p++;
         if (!*p) { g_io.fmt_ptr = p; return 0; }
 
-        if (*p == '(') {
+        if (*p == '(' && sign == 0) {
             p++;
-            if (g_io.grp_depth < 16) {
-                g_io.groups[g_io.grp_depth].start = p;
-                g_io.groups[g_io.grp_depth].repeat = (rep > 0) ? rep : 1;
-                g_io.groups[g_io.grp_depth].remaining = (rep > 0) ? rep : 1;
-                g_io.grp_depth++;
+            if (g_io.grp_depth >= MAX_FMT_GROUPS) {
+                (void)io_fail(152, 0, "FORMAT parenthesis nesting too deep");
+                return -1;
             }
+            g_io.groups[g_io.grp_depth].start = p;
+            g_io.groups[g_io.grp_depth].repeat = (rep > 0) ? rep : 1;
+            g_io.groups[g_io.grp_depth].remaining = (rep > 0) ? rep : 1;
+            g_io.grp_depth++;
             g_io.fmt_ptr = p;
             continue;
         }
 
         c = (char)toupper((unsigned char)*p++);
-        if (c == 'H') {
+        if (c == 'P') {
+            int k = (rep >= 0) ? rep : 0;
+            if (sign < 0) k = -k;
+            g_io.scale_k = k;
+            g_io.fmt_ptr = p;
+            continue;
+        }
+        if (c == 'H' && sign == 0) {
             int n = (rep > 0) ? rep : 0;
             while (n-- > 0 && *p) {
-                if (is_write) io_putc(*p);
+                if (is_write) fmt_out_putc(*p);
                 p++;
             }
             g_io.fmt_ptr = p;
             continue;
         }
-        if (c == 'X') {
+        if (c == 'X' && sign == 0) {
             int n = (rep > 0) ? rep : 1;
-            if (is_write) {
-                while (n-- > 0) io_putc(' ');
+            if (is_write) g_io.out_pos += (size_t)n;
+            else          g_io.line_pos += (size_t)n;
+            g_io.fmt_ptr = p;
+            continue;
+        }
+        if (c == 'T' && sign == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            char c2 = (char)toupper((unsigned char)*p);
+            if (c2 == 'L') {
+                p++;
+                int n = fmt_parse_int(&p);
+                if (n < 0) n = 0;
+                if (is_write) g_io.out_pos  = (g_io.out_pos  > (size_t)n) ? (g_io.out_pos  - (size_t)n) : 0;
+                else          g_io.line_pos = (g_io.line_pos > (size_t)n) ? (g_io.line_pos - (size_t)n) : 0;
+            } else if (c2 == 'R') {
+                p++;
+                int n = fmt_parse_int(&p);
+                if (n < 0) n = 0;
+                if (is_write) g_io.out_pos  += (size_t)n;
+                else          g_io.line_pos += (size_t)n;
             } else {
-                g_io.line_pos += (size_t)n;
+                int col = fmt_parse_int(&p);
+                size_t pos = (col > 0) ? (size_t)(col - 1) : 0;
+                if (is_write) g_io.out_pos  = pos;
+                else          g_io.line_pos = pos;
             }
             g_io.fmt_ptr = p;
             continue;
         }
-        if (c == 'P') {
-            /* Scale factor nP: accept and ignore for basic formatting */
+        if (c == 'S' && sign == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            char c2 = (char)toupper((unsigned char)*p);
+            if (c2 == 'P')      { g_io.sign_plus = 1; p++; }
+            else if (c2 == 'S') { g_io.sign_plus = 0; p++; }
+            else                { g_io.sign_plus = 0; }
             g_io.fmt_ptr = p;
             continue;
         }
-        if (c == 'T') {
-            int col = fmt_parse_int(&p);
-            if (!is_write && col > 0) g_io.line_pos = (size_t)(col - 1);
+        if (c == 'B' && sign == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            char c2 = (char)toupper((unsigned char)*p);
+            if (c2 == 'N')      { g_io.blank_zero = 0; p++; }
+            else if (c2 == 'Z') { g_io.blank_zero = 1; p++; }
             g_io.fmt_ptr = p;
             continue;
         }
-        if (c == 'S' || c == 'B') {
-            if (*p && isalpha((unsigned char)*p)) p++;
-            g_io.fmt_ptr = p;
-            continue;
-        }
-        if (c == '/') {
+        if (c == '/' && sign == 0) {
             int n = (rep > 0) ? rep : 1;
             while (n-- > 0) {
-                if (is_write) io_putc('\n');
-                else io_load_line();
+                if (fmt_end_record(is_write, 0) != 0) return -1;
             }
             g_io.fmt_ptr = p;
             continue;
@@ -1185,8 +2194,12 @@ static int fmt_next_data_desc(int is_write) {
 
         /* Data edit descriptor: I, F, E, D, G, A, L */
         if (c == 'I' || c == 'F' || c == 'E' || c == 'D' || c == 'G' || c == 'A' || c == 'L') {
+            if (trailing_only) {
+                g_io.fmt_ptr = p_tok;
+                return 0;
+            }
             int w = fmt_parse_int(&p);
-            int d = 0, m = -1;
+            int d = 0, m = -1, e = -1;
             if (*p == '.') {
                 p++;
                 d = fmt_parse_int(&p);
@@ -1195,12 +2208,13 @@ static int fmt_next_data_desc(int is_write) {
             }
             if ((c == 'E' || c == 'D' || c == 'G') && (*p == 'E' || *p == 'e')) {
                 p++;
-                (void)fmt_parse_int(&p);
+                e = fmt_parse_int(&p);
             }
             g_io.cur_desc = c;
             g_io.cur_w = (w > 0) ? w : 0;
             g_io.cur_d = d;
             g_io.cur_m = m;
+            g_io.cur_e = e;
             g_io.item_rep_rem = (rep > 1) ? (rep - 1) : 0;
             g_io.fmt_ptr = p;
             return 1;
@@ -1210,132 +2224,494 @@ static int fmt_next_data_desc(int is_write) {
     }
 }
 
-static void fmt_flush_trailing_literals(void) {
-    /* Emit any trailing string literals/slashes before closing ')' */
-    for (;;) {
-        const char *p = g_io.fmt_ptr;
-        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
-        if (!*p || *p == ')') break;
-        if (*p == ':') break;
-        if (*p == '\002' || *p == '\'' || *p == '"') {
-            char q = *p++;
-            while (*p) {
-                if (*p == q) {
-                    if (q != '\002' && p[1] == q) { io_putc(q); p += 2; }
-                    else { p++; break; }
-                } else {
-                    io_putc(*p++);
-                }
-            }
-            g_io.fmt_ptr = p;
-            continue;
+/* Numeric formatting helpers for formatted WRITE */
+static void emit_numeric_field(const char *s, int w) {
+    size_t slen = strlen(s);
+    if (w > 0) {
+        if (slen > (size_t)w) {
+            int k;
+            for (k = 0; k < w; k++) fmt_out_putc('*');
+            return;
         }
-        if (*p == '/') {
-            io_putc('\n');
-            g_io.fmt_ptr = p + 1;
-            continue;
-        }
-        {
-            const char *p0 = p;
-            int rep = fmt_parse_int(&p);
-            if (*p == 'H' || *p == 'h') {
-                p++;
-                while (rep-- > 0 && *p) io_putc(*p++);
-                g_io.fmt_ptr = p;
-                continue;
-            }
-            if (*p == 'X' || *p == 'x') {
-                int n = rep > 0 ? rep : 1;
-                p++;
-                while (n-- > 0) io_putc(' ');
-                g_io.fmt_ptr = p;
-                continue;
-            }
-            g_io.fmt_ptr = p0;
-            break;
+        int pad = w - (int)slen;
+        while (pad-- > 0) fmt_out_putc(' ');
+    }
+    fmt_out_puts_n(s, slen);
+}
+
+static void emit_stars(int w) {
+    int k;
+    if (w <= 0) w = 1;
+    for (k = 0; k < w; k++) fmt_out_putc('*');
+}
+
+static void fmt_write_int(long long v, int w, int m, int sign_plus) {
+    char dbuf[32];
+    char sbuf[128];
+    char *out = sbuf;
+    size_t ocap = sizeof(sbuf);
+    int neg = (v < 0);
+    unsigned long long mag = neg ? (0ULL - (unsigned long long)v) : (unsigned long long)v;
+    int dlen;
+
+    if (m == 0 && mag == 0) {
+        emit_numeric_field("", w);
+        return;
+    }
+    dlen = snprintf(dbuf, sizeof(dbuf), "%llu", mag);
+    int zpad = (m > dlen) ? (m - dlen) : 0;
+    int has_sign = (neg || sign_plus) ? 1 : 0;
+    size_t total = (size_t)(has_sign + zpad + dlen);
+    if (total + 1 > ocap) {
+        ocap = total + 1;
+        out = (char *)malloc(ocap);
+        if (!out) { emit_stars(w); return; }
+    }
+    size_t pos = 0;
+    if (neg) out[pos++] = '-';
+    else if (sign_plus) out[pos++] = '+';
+    while (zpad-- > 0) out[pos++] = '0';
+    memcpy(out + pos, dbuf, (size_t)dlen);
+    pos += (size_t)dlen;
+    out[pos] = '\0';
+
+    emit_numeric_field(out, w);
+    if (out != sbuf) free(out);
+}
+
+static void fmt_write_nonfinite(double v, int w, int sign_plus) {
+    if (isnan(v)) emit_numeric_field("NaN", w);
+    else if (v < 0.0) emit_numeric_field("-Inf", w);
+    else emit_numeric_field(sign_plus ? "+Inf" : "Inf", w);
+}
+
+static void fmt_write_F(double v, int w, int d, int scale_k, int sign_plus) {
+    char sbuf[512];
+    char *out = sbuf;
+    size_t ocap = sizeof(sbuf);
+    int needed;
+
+    if (!isfinite(v)) { fmt_write_nonfinite(v, w, sign_plus); return; }
+    if (scale_k != 0) v *= pow(10.0, (double)scale_k);
+    if (!isfinite(v)) { fmt_write_nonfinite(v, w, sign_plus); return; }
+    if (v == 0.0) v = 0.0; /* normalize -0.0 */
+    if (d < 0) d = 0;
+
+    const char *spec = sign_plus ? "%+.*f" : "%.*f";
+    needed = snprintf(out, ocap, spec, d, v);
+    if (needed < 0) { emit_stars(w); return; }
+    if ((size_t)needed + 2 > ocap) {
+        ocap = (size_t)needed + 4;
+        out = (char *)malloc(ocap);
+        if (!out) { emit_stars(w); return; }
+        needed = snprintf(out, ocap, spec, d, v);
+    }
+    if (d == 0) {
+        out[needed++] = '.';
+        out[needed] = '\0';
+    }
+
+    /* Optional leading-zero omission per ANSI F77 if width is tight by 1 */
+    const char *res = out;
+    if (w > 0 && needed == w + 1) {
+        if (out[0] == '0' && out[1] == '.') {
+            res = out + 1;
+        } else if ((out[0] == '-' || out[0] == '+') && out[1] == '0' && out[2] == '.') {
+            out[1] = out[0];
+            res = out + 1;
         }
     }
+    emit_numeric_field(res, w);
+    if (out != sbuf) free(out);
+}
+
+static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
+                         int sign_plus, char exp_ch) {
+    char tbuf[256];
+    char *tmp = tbuf;
+    char obuf[512];
+    char *out = obuf;
+    size_t ocap = sizeof(obuf);
+    int neg, k = scale_k, nsig, exp_val = 0;
+
+    if (!isfinite(v)) { fmt_write_nonfinite(v, w, sign_plus); return; }
+    if (d < 0) d = 0;
+
+    neg = (v < 0.0);
+    double av = fabs(v);
+
+    if (k == 0)      nsig = d;
+    else if (k > 0)  nsig = d + 1;
+    else             nsig = d + k;
+
+    if ((k > 0 && k >= d + 2) || (k < 0 && nsig <= 0)) {
+        emit_stars(w);
+        return;
+    }
+
+    /* Build exponent string and mantissa */
+    char digs_stack[256];
+    char *digs = digs_stack;
+    int frac_digits = 0;
+    int int_digits = 0;
+    int lead_frac_zeros = 0;
+
+    if (av == 0.0) {
+        exp_val = 0;
+        int_digits = 0;
+        frac_digits = d;
+        nsig = 0;
+    } else if (nsig == 0) {
+        exp_val = 0;
+        int_digits = 0;
+        frac_digits = 0;
+    } else {
+        size_t tneed = (size_t)nsig + 32;
+        if (tneed > sizeof(tbuf)) {
+            tmp = (char *)malloc(tneed);
+            if (!tmp) { emit_stars(w); return; }
+        }
+        if ((size_t)nsig + 2 > sizeof(digs_stack)) {
+            digs = (char *)malloc((size_t)nsig + 2);
+            if (!digs) {
+                if (tmp != tbuf) free(tmp);
+                emit_stars(w);
+                return;
+            }
+        }
+        snprintf(tmp, (tmp == tbuf) ? sizeof(tbuf) : tneed, "%.*e", nsig - 1, av);
+        char *ep = strchr(tmp, 'e');
+        if (!ep) ep = strchr(tmp, 'E');
+        int e0 = ep ? atoi(ep + 1) : 0;
+        int di = 0;
+        const char *q = tmp;
+        while (*q && q != ep && di < nsig) {
+            if (isdigit((unsigned char)*q)) digs[di++] = *q;
+            q++;
+        }
+        while (di < nsig) digs[di++] = '0';
+        digs[di] = '\0';
+
+        if (k == 0) {
+            exp_val = e0 + 1;
+            int_digits = 0;
+            frac_digits = d;
+        } else if (k > 0) {
+            exp_val = e0 - (k - 1);
+            int_digits = k;
+            frac_digits = d - k + 1;
+        } else {
+            exp_val = e0 + 1 - k;
+            int_digits = 0;
+            lead_frac_zeros = -k;
+            frac_digits = d + k;
+        }
+    }
+
+    /* Format exponent part */
+    char ebuf[32];
+    int abs_e = (exp_val < 0) ? -exp_val : exp_val;
+    char esgn = (exp_val < 0) ? '-' : '+';
+    if (ew > 0) {
+        int en = snprintf(ebuf, sizeof(ebuf), "%c%c%0*d", exp_ch, esgn, ew, abs_e);
+        if (en < 0 || en > ew + 2) {
+            if (digs != digs_stack) free(digs);
+            if (tmp != tbuf) free(tmp);
+            emit_stars(w);
+            return;
+        }
+    } else if (abs_e < 100) {
+        snprintf(ebuf, sizeof(ebuf), "%c%c%02d", exp_ch, esgn, abs_e);
+    } else if (abs_e < 1000) {
+        snprintf(ebuf, sizeof(ebuf), "%c%03d", esgn, abs_e);
+    } else {
+        if (digs != digs_stack) free(digs);
+        if (tmp != tbuf) free(tmp);
+        emit_stars(w);
+        return;
+    }
+
+    size_t elen = strlen(ebuf);
+    size_t oneed = (size_t)(int_digits + lead_frac_zeros + frac_digits) + elen + 8;
+    if (oneed > ocap) {
+        ocap = oneed;
+        out = (char *)malloc(ocap);
+        if (!out) {
+            if (digs != digs_stack) free(digs);
+            if (tmp != tbuf) free(tmp);
+            emit_stars(w);
+            return;
+        }
+    }
+
+    size_t pos = 0;
+    if (neg) out[pos++] = '-';
+    else if (sign_plus) out[pos++] = '+';
+
+    if (int_digits == 0) {
+        out[pos++] = '0';
+        out[pos++] = '.';
+        if (av == 0.0) {
+            int j;
+            for (j = 0; j < frac_digits; j++) out[pos++] = '0';
+        } else {
+            int j;
+            for (j = 0; j < lead_frac_zeros; j++) out[pos++] = '0';
+            if (frac_digits > 0) {
+                memcpy(out + pos, digs, (size_t)frac_digits);
+                pos += (size_t)frac_digits;
+            }
+        }
+    } else {
+        memcpy(out + pos, digs, (size_t)int_digits);
+        pos += (size_t)int_digits;
+        out[pos++] = '.';
+        if (frac_digits > 0) {
+            memcpy(out + pos, digs + int_digits, (size_t)frac_digits);
+            pos += (size_t)frac_digits;
+        }
+    }
+    memcpy(out + pos, ebuf, elen);
+    pos += elen;
+    out[pos] = '\0';
+
+    /* Optional leading-zero omission when int_digits == 0 and width is tight by 1 */
+    const char *res = out;
+    if (w > 0 && int_digits == 0 && (int)pos == w + 1) {
+        if (out[0] == '0' && out[1] == '.') {
+            res = out + 1;
+        } else if ((out[0] == '-' || out[0] == '+') && out[1] == '0' && out[2] == '.') {
+            out[1] = out[0];
+            res = out + 1;
+        }
+    }
+    emit_numeric_field(res, w);
+
+    if (out != obuf) free(out);
+    if (digs != digs_stack) free(digs);
+    if (tmp != tbuf) free(tmp);
+}
+
+static void fmt_write_G(double v, int w, int d, int ew, int scale_k, int sign_plus) {
+    if (!isfinite(v)) { fmt_write_nonfinite(v, w, sign_plus); return; }
+    if (d <= 0) {
+        fmt_write_ED(v, w, d, ew, scale_k, sign_plus, 'E');
+        return;
+    }
+    double av = fabs(v);
+    if (av > 0.0) {
+        char tbuf[256];
+        char *tmp = tbuf;
+        size_t tneed = (size_t)d + 32;
+        if (tneed > sizeof(tbuf)) {
+            tmp = (char *)malloc(tneed);
+            if (!tmp) { emit_stars(w); return; }
+        }
+        snprintf(tmp, (tmp == tbuf) ? sizeof(tbuf) : tneed, "%.*e", d - 1, av);
+        char *ep = strchr(tmp, 'e');
+        if (!ep) ep = strchr(tmp, 'E');
+        int e0 = ep ? atoi(ep + 1) : 0;
+        if (tmp != tbuf) free(tmp);
+
+        int mag_n = e0 + 1;
+        if (mag_n >= 0 && mag_n <= d) {
+            int n_trail = (ew > 0) ? (ew + 2) : 4;
+            int fw = (w > 0) ? (w - n_trail) : 0;
+            int fd = d - mag_n;
+            if (w > 0 && fw <= 0) {
+                emit_stars(w);
+                return;
+            }
+            fmt_write_F(v, fw, fd, 0, sign_plus);
+            while (n_trail-- > 0) fmt_out_putc(' ');
+            return;
+        }
+    }
+    fmt_write_ED(v, w, d, ew, scale_k, sign_plus, 'E');
 }
 
 ftnint s_wsfe(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_WSFE;
-    g_io.fp = u ? u->fp : stdout;
+    io_reset_session();
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
+    F77Unit *u = get_unit(a->ciunit, 0);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted write");
+    if (u->is_direct) return io_fail(105, 0, "sequential formatted write on direct-access unit");
+    unit_sync_dir(u, DIR_WRITE);
+    g_io.mode = IO_WSFE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.blank_zero = u->blank_zero;
     fmt_init_str(a->cifmt);
     return 0;
 }
 
 ftnint e_wsfe(void) {
-    fmt_flush_trailing_literals();
-    io_putc('\n');
-    if (g_io.fp) fflush(g_io.fp);
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(1, 1);
+        if (g_io.err_code == 0) {
+            (void)fmt_end_record(1, g_io.suppress_nl);
+            if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+        }
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_rsfe(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_RSFE;
-    g_io.fp = u ? u->fp : stdin;
+    io_reset_session();
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
+    F77Unit *u = get_unit(a->ciunit, 0);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted read");
+    if (u->is_direct) return io_fail(105, 0, "sequential formatted read on direct-access unit");
+    unit_sync_dir(u, DIR_READ);
+    g_io.mode = IO_RSFE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.blank_zero = u->blank_zero;
     fmt_init_str(a->cifmt);
     if (!io_load_line()) {
-        g_io.err_code = -1;
-        return a->ciend ? -1 : 0;
+        return io_fail(0, 1, "EOF in formatted read");
     }
     return 0;
 }
 
 ftnint e_rsfe(void) {
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(0, 1);
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
+}
+
+ftnint s_wdfe(cilist *a) {
+    io_reset_session();
+    g_io.cierr = a->cierr;
+    g_io.ciend = a->ciend;
+    F77Unit *u = find_unit(a->ciunit);
+    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
+        return io_fail(110, 0, "formatted direct write requires OPEN(ACCESS='DIRECT', FORM='FORMATTED', RECL=...)");
+    }
+    if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in formatted direct write");
+    unit_sync_dir(u, DIR_WRITE);
+    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
+    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+        return io_fail(112, 0, "seek failed in formatted direct write");
+    }
+    g_io.mode = IO_WDFE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.direct_recl = (size_t)u->recl;
+    g_io.direct_rec = a->cirec;
+    g_io.blank_zero = u->blank_zero;
+    fmt_init_str(a->cifmt);
+    return 0;
+}
+
+ftnint e_wdfe(void) {
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(1, 1);
+        if (g_io.err_code == 0) {
+            (void)fmt_end_record(1, 0);
+            if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+        }
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
+}
+
+ftnint s_rdfe(cilist *a) {
+    io_reset_session();
+    g_io.cierr = a->cierr;
+    g_io.ciend = a->ciend;
+    F77Unit *u = find_unit(a->ciunit);
+    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
+        return io_fail(110, 0, "formatted direct read requires OPEN(ACCESS='DIRECT', FORM='FORMATTED', RECL=...)");
+    }
+    if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in formatted direct read");
+    unit_sync_dir(u, DIR_READ);
+    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
+    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+        return io_fail(112, 0, "seek failed in formatted direct read");
+    }
+    g_io.mode = IO_RDFE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.direct_recl = (size_t)u->recl;
+    g_io.direct_rec = a->cirec;
+    g_io.blank_zero = u->blank_zero;
+    fmt_init_str(a->cifmt);
+    if (!io_load_line()) {
+        return io_fail(117, 0, "formatted direct read failed");
+    }
+    return 0;
+}
+
+ftnint e_rdfe(void) {
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(0, 1);
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_wsfi(icilist *a) {
-    memset(&g_io, 0, sizeof(g_io));
+    io_reset_session();
+    g_io.cierr = a->icierr;
+    g_io.ciend = a->iciend;
+    if (!a->iciunit || a->icirlen < 0 || a->icirnum < 0) {
+        return io_fail(153, 0, "invalid internal file in formatted write");
+    }
     g_io.mode = IO_WSFI;
     g_io.int_buf = a->iciunit;
     g_io.int_rlen = a->icirlen;
     g_io.int_rnum = a->icirnum > 0 ? a->icirnum : 1;
-    g_io.cierr = a->icierr;
-    g_io.ciend = a->iciend;
     fmt_init_str(a->icifmt);
     return 0;
 }
 
 ftnint e_wsfi(void) {
-    fmt_flush_trailing_literals();
-    while (g_io.int_pos < g_io.int_rlen && g_io.int_cur_rec < g_io.int_rnum) {
-        g_io.int_buf[g_io.int_cur_rec * g_io.int_rlen + g_io.int_pos++] = ' ';
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(1, 1);
+        if (g_io.err_code == 0) {
+            (void)fmt_end_record(1, 0);
+        }
     }
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_rsfi(icilist *a) {
-    memset(&g_io, 0, sizeof(g_io));
+    io_reset_session();
+    g_io.cierr = a->icierr;
+    g_io.ciend = a->iciend;
+    if (!a->iciunit || a->icirlen < 0 || a->icirnum < 0) {
+        return io_fail(153, 0, "invalid internal file in formatted read");
+    }
     g_io.mode = IO_RSFI;
     g_io.int_buf = a->iciunit;
     g_io.int_rlen = a->icirlen;
     g_io.int_rnum = a->icirnum > 0 ? a->icirnum : 1;
-    g_io.cierr = a->icierr;
-    g_io.ciend = a->iciend;
     fmt_init_str(a->icifmt);
     if (!io_load_line()) {
-        g_io.err_code = -1;
-        return a->iciend ? -1 : 0;
+        return io_fail(0, 1, "EOF in internal formatted read");
     }
     return 0;
 }
 
 ftnint e_rsfi(void) {
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    if (g_io.err_code == 0) {
+        (void)fmt_advance(0, 1);
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 static long long load_int_bytes(const char *p, ftnlen len) {
@@ -1365,118 +2741,136 @@ static void store_fp_bytes(char *p, ftnlen len, double val) {
 ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
     ftnint num = *nump;
     ftnint i;
-    int is_write = (g_io.mode == IO_WSFE || g_io.mode == IO_WSFI);
-    char buf[256];
+    int is_write = (g_io.mode == IO_WSFE || g_io.mode == IO_WSFI || g_io.mode == IO_WDFE);
+
+    if (g_io.err_code != 0) return g_io.err_code;
+    if (num <= 0) return 0;
 
     for (i = 0; i < num; i++) {
         char *p = ptr + (size_t)i * (size_t)len;
-        if (!fmt_next_data_desc(is_write)) {
-            /* Format reversion: start new record and restart format */
-            if (is_write) io_putc('\n');
-            else if (!io_load_line()) { g_io.err_code = -1; return g_io.ciend ? -1 : 0; }
-            fmt_init_str(g_io.fmt_str);
-            if (!fmt_next_data_desc(is_write)) break;
+        int adv = fmt_advance(is_write, 0);
+        if (adv < 0) return g_io.err_code;
+        if (adv == 0) {
+            /* Format reversion (ANSI F77 §13.3): preserve scale_k, blank_zero, sign_plus */
+            if (fmt_end_record(is_write, 0) != 0) return g_io.err_code;
+            g_io.fmt_ptr = g_io.fmt_revert_ptr;
+            g_io.grp_depth = 0;
+            g_io.item_rep_rem = 0;
+            adv = fmt_advance(is_write, 0);
+            if (adv < 0) return g_io.err_code;
+            if (adv == 0) {
+                return io_fail(155, 0, "FORMAT has no repeatable data edit descriptor");
+            }
         }
 
         if (is_write) {
             int w = g_io.cur_w;
             int d = g_io.cur_d;
             switch (g_io.cur_desc) {
-                case 'I': {
-                    long long v = load_int_bytes(p, len);
-                    if (g_io.cur_m >= 0) {
-                        if (w > 0) snprintf(buf, sizeof(buf), "%*.*lld", w, g_io.cur_m, v);
-                        else       snprintf(buf, sizeof(buf), "%.*lld", g_io.cur_m, v);
-                    } else if (w > 0) {
-                        snprintf(buf, sizeof(buf), "%*lld", w, v);
-                    } else {
-                        snprintf(buf, sizeof(buf), "%lld", v);
-                    }
-                    io_puts(buf);
+                case 'I':
+                    fmt_write_int(load_int_bytes(p, len), w, g_io.cur_m, g_io.sign_plus);
                     break;
-                }
-                case 'F': {
-                    double v = load_fp_bytes(p, len);
-                    if (w > 0) snprintf(buf, sizeof(buf), "%*.*f", w, d, v);
-                    else       snprintf(buf, sizeof(buf), "%.*f", d, v);
-                    io_puts(buf);
+                case 'F':
+                    fmt_write_F(load_fp_bytes(p, len), w, d, g_io.scale_k, g_io.sign_plus);
                     break;
-                }
                 case 'E':
-                case 'D': {
-                    double v = load_fp_bytes(p, len);
-                    if (w > 0) snprintf(buf, sizeof(buf), "%*.*E", w, d, v);
-                    else       snprintf(buf, sizeof(buf), "%.*E", d, v);
-                    if (g_io.cur_desc == 'D') {
-                        char *ep = strchr(buf, 'E');
-                        if (ep) *ep = 'D';
-                    }
-                    io_puts(buf);
+                case 'D':
+                    fmt_write_ED(load_fp_bytes(p, len), w, d, g_io.cur_e,
+                                 g_io.scale_k, g_io.sign_plus, g_io.cur_desc);
                     break;
-                }
-                case 'G': {
-                    double v = load_fp_bytes(p, len);
-                    if (w > 0) snprintf(buf, sizeof(buf), "%*.*G", w, d > 0 ? d : 6, v);
-                    else       snprintf(buf, sizeof(buf), "%.*G", d > 0 ? d : 6, v);
-                    io_puts(buf);
+                case 'G':
+                    fmt_write_G(load_fp_bytes(p, len), w, d, g_io.cur_e,
+                                g_io.scale_k, g_io.sign_plus);
                     break;
-                }
-                case 'A': {
+                case 'A':
                     if (w <= 0) {
-                        io_puts_n(p, (size_t)len);
+                        if (len > 0) fmt_out_puts_n(p, (size_t)len);
                     } else if (w <= len) {
-                        io_puts_n(p, (size_t)w);
+                        fmt_out_puts_n(p, (size_t)w);
                     } else {
                         int pad = w - (int)len;
-                        while (pad-- > 0) io_putc(' ');
-                        io_puts_n(p, (size_t)len);
+                        while (pad-- > 0) fmt_out_putc(' ');
+                        if (len > 0) fmt_out_puts_n(p, (size_t)len);
                     }
                     break;
-                }
                 case 'L': {
                     long long v = load_int_bytes(p, len);
                     int pad = (w > 1) ? (w - 1) : 0;
-                    while (pad-- > 0) io_putc(' ');
-                    io_putc(v ? 'T' : 'F');
+                    while (pad-- > 0) fmt_out_putc(' ');
+                    fmt_out_putc(v ? 'T' : 'F');
                     break;
                 }
                 default:
                     break;
             }
+            if (g_io.err_code != 0) return g_io.err_code;
         } else {
             /* Formatted READ */
             int w = g_io.cur_w;
-            char field[256];
-            size_t flen = 0;
-
-            if (w <= 0) w = (g_io.cur_desc == 'A') ? (int)len : 16;
-            if (w >= (int)sizeof(field)) w = (int)sizeof(field) - 1;
-            while ((int)flen < w && g_io.line_pos < g_io.line_len) {
-                field[flen++] = g_io.line_buf[g_io.line_pos++];
+            if (g_io.cur_desc == 'A') {
+                size_t field_w = (w > 0) ? (size_t)w : (len > 0 ? (size_t)len : 0u);
+                size_t start_pos = g_io.line_pos;
+                size_t dst_len = (len > 0) ? (size_t)len : 0u;
+                size_t take_from = (field_w > dst_len) ? (field_w - dst_len) : 0u;
+                size_t take_len  = (field_w > dst_len) ? dst_len : field_w;
+                size_t k;
+                for (k = 0; k < take_len; k++) {
+                    size_t idx = start_pos + take_from + k;
+                    p[k] = (idx < g_io.line_len) ? g_io.line_buf[idx] : ' ';
+                }
+                if (take_len < dst_len) {
+                    memset(p + take_len, ' ', dst_len - take_len);
+                }
+                g_io.line_pos = start_pos + field_w;
+                continue;
             }
-            field[flen] = '\0';
+
+            if (w <= 0) w = 16;
+            size_t field_w = (size_t)w;
+            char fstack[256];
+            char *field = fstack;
+            if (field_w + 1 > sizeof(fstack)) {
+                field = (char *)malloc(field_w + 1);
+                if (!field) return io_fail(121, 0, "out of memory in formatted read");
+            }
+            size_t k;
+            for (k = 0; k < field_w; k++) {
+                field[k] = (g_io.line_pos < g_io.line_len) ? g_io.line_buf[g_io.line_pos] : ' ';
+                g_io.line_pos++;
+            }
+            field[field_w] = '\0';
 
             switch (g_io.cur_desc) {
-                case 'I':
-                    store_int_bytes(p, len, strtoll(field, NULL, 10));
+                case 'I': {
+                    long long iv = 0;
+                    int ok = parse_f_int_field(field, field_w, g_io.blank_zero, 1, &iv);
+                    if (field != fstack) free(field);
+                    if (!ok) return io_fail(160, 0, "invalid formatted integer input");
+                    store_int_bytes(p, len, iv);
                     break;
+                }
                 case 'F':
                 case 'E':
                 case 'D':
-                case 'G':
-                    store_fp_bytes(p, len, parse_f_double(field));
+                case 'G': {
+                    double dv = 0.0;
+                    int ok = parse_f_real_field(field, field_w, g_io.blank_zero,
+                                                g_io.cur_d, g_io.scale_k, 1, &dv);
+                    if (field != fstack) free(field);
+                    if (!ok) return io_fail(161, 0, "invalid formatted real input");
+                    store_fp_bytes(p, len, dv);
                     break;
-                case 'A':
-                    s_copy(p, field, len, (ftnlen)flen);
-                    break;
+                }
                 case 'L': {
-                    const char *q = field;
-                    while (*q && isspace((unsigned char)*q)) q++;
-                    if (*q == '.') q++;
-                    store_int_bytes(p, len, (*q == 'T' || *q == 't') ? 1 : 0);
+                    int lv = 0;
+                    int ok = parse_f_logical(field, &lv);
+                    if (field != fstack) free(field);
+                    if (!ok) return io_fail(162, 0, "invalid formatted logical input");
+                    store_int_bytes(p, len, lv);
                     break;
                 }
                 default:
+                    if (field != fstack) free(field);
                     break;
             }
         }
@@ -1485,81 +2879,212 @@ ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
 }
 
 /* =========================================================================
- * Unformatted Sequential I/O (s_wsue / s_rsue / do_uio / e_wsue / e_rsue)
+ * Unformatted I/O (Sequential: s_wsue/s_rsue, Direct: s_wdue/s_rdue, do_uio)
  * ========================================================================= */
 
 ftnint s_wsue(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_WSUE;
-    g_io.fp = u ? u->fp : NULL;
+    io_reset_session();
     g_io.cierr = a->cierr;
+    g_io.ciend = a->ciend;
+    F77Unit *u = get_unit(a->ciunit, 1);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted write");
+    if (u->is_direct) return io_fail(105, 0, "sequential unformatted write on direct-access unit");
+    unit_sync_dir(u, DIR_WRITE);
+    g_io.mode = IO_WSUE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
     return 0;
 }
 
 ftnint e_wsue(void) {
-    if (g_io.fp) {
+    if (g_io.err_code == 0 && g_io.fp) {
         uint32_t rlen = (uint32_t)g_io.uf_len;
-        fwrite(&rlen, sizeof(rlen), 1, g_io.fp);
-        if (g_io.uf_len > 0) fwrite(g_io.uf_buf, 1, g_io.uf_len, g_io.fp);
-        fwrite(&rlen, sizeof(rlen), 1, g_io.fp);
-        fflush(g_io.fp);
+        if (fwrite(&rlen, sizeof(rlen), 1, g_io.fp) != 1 ||
+            (g_io.uf_len > 0 && fwrite(g_io.uf_buf, 1, g_io.uf_len, g_io.fp) != g_io.uf_len) ||
+            fwrite(&rlen, sizeof(rlen), 1, g_io.fp) != 1) {
+            (void)io_fail(124, 0, "unformatted sequential write failed");
+        } else if (g_io.unit && g_io.unit->last_op == DIR_WRITE) {
+            fflush(g_io.fp);
+        }
     }
-    free(g_io.uf_buf);
-    g_io.uf_buf = NULL;
-    g_io.uf_len = g_io.uf_cap = 0;
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint s_rsue(cilist *a) {
-    F77Unit *u = get_unit(a->ciunit);
-    uint32_t rlen = 0;
-    memset(&g_io, 0, sizeof(g_io));
-    g_io.mode = IO_RSUE;
-    g_io.fp = u ? u->fp : NULL;
+    io_reset_session();
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
-    if (!g_io.fp || fread(&rlen, sizeof(rlen), 1, g_io.fp) != 1) {
-        g_io.err_code = -1;
-        return a->ciend ? -1 : 0;
+    F77Unit *u = get_unit(a->ciunit, 1);
+    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted read");
+    if (u->is_direct) return io_fail(105, 0, "sequential unformatted read on direct-access unit");
+    unit_sync_dir(u, DIR_READ);
+    g_io.mode = IO_RSUE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    uint32_t rlen = 0;
+    if (fread(&rlen, sizeof(rlen), 1, u->fp) != 1) {
+        return io_fail(125, !ferror(u->fp), "EOF reading unformatted record");
     }
-    g_io.uf_rec_rem = rlen;
+    g_io.uf_rec_len = (size_t)rlen;
+    g_io.uf_rec_rem = (size_t)rlen;
     return 0;
 }
 
 ftnint e_rsue(void) {
-    if (g_io.fp) {
+    if (g_io.err_code == 0 && g_io.fp) {
         uint32_t trail = 0;
-        if (g_io.uf_rec_rem > 0) fseek(g_io.fp, (long)g_io.uf_rec_rem, SEEK_CUR);
-        (void)fread(&trail, sizeof(trail), 1, g_io.fp);
+        if (g_io.uf_rec_rem > 0) {
+            if (fseeko(g_io.fp, (off_t)g_io.uf_rec_rem, SEEK_CUR) != 0) {
+                (void)io_fail(126, 0, "seek past unread unformatted bytes failed");
+            }
+        }
+        if (g_io.err_code == 0) {
+            if (fread(&trail, sizeof(trail), 1, g_io.fp) != 1 ||
+                (size_t)trail != g_io.uf_rec_len) {
+                (void)io_fail(127, 0, "corrupt unformatted record trailer");
+            }
+        }
     }
-    g_io.mode = IO_NONE;
-    return g_io.err_code;
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
+}
+
+ftnint s_wdue(cilist *a) {
+    io_reset_session();
+    g_io.cierr = a->cierr;
+    g_io.ciend = a->ciend;
+    F77Unit *u = find_unit(a->ciunit);
+    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
+        return io_fail(110, 0, "unformatted direct write requires OPEN(ACCESS='DIRECT', FORM='UNFORMATTED', RECL=...)");
+    }
+    if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in unformatted direct write");
+    unit_sync_dir(u, DIR_WRITE);
+    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
+    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+        return io_fail(112, 0, "seek failed in unformatted direct write");
+    }
+    g_io.mode = IO_WDUE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.direct_recl = (size_t)u->recl;
+    g_io.direct_rec = a->cirec;
+    return 0;
+}
+
+ftnint e_wdue(void) {
+    if (g_io.err_code == 0 && g_io.fp) {
+        if (g_io.uf_len > 0 &&
+            fwrite(g_io.uf_buf, 1, g_io.uf_len, g_io.fp) != g_io.uf_len) {
+            (void)io_fail(113, 0, "unformatted direct write failed");
+        }
+        if (g_io.err_code == 0 && g_io.uf_len < g_io.direct_recl) {
+            unsigned char zeros[256];
+            size_t rem = g_io.direct_recl - g_io.uf_len;
+            memset(zeros, 0, sizeof(zeros));
+            while (rem > 0) {
+                size_t chunk = (rem < sizeof(zeros)) ? rem : sizeof(zeros);
+                if (fwrite(zeros, 1, chunk, g_io.fp) != chunk) {
+                    (void)io_fail(113, 0, "unformatted direct write pad failed");
+                    break;
+                }
+                rem -= chunk;
+            }
+        }
+        if (g_io.err_code == 0) {
+            if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec + 1;
+            if (g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+        }
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
+}
+
+ftnint s_rdue(cilist *a) {
+    io_reset_session();
+    g_io.cierr = a->cierr;
+    g_io.ciend = a->ciend;
+    F77Unit *u = find_unit(a->ciunit);
+    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
+        return io_fail(110, 0, "unformatted direct read requires OPEN(ACCESS='DIRECT', FORM='UNFORMATTED', RECL=...)");
+    }
+    if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in unformatted direct read");
+    unit_sync_dir(u, DIR_READ);
+    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
+    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+        return io_fail(112, 0, "seek failed in unformatted direct read");
+    }
+    g_io.mode = IO_RDUE;
+    g_io.unit = u;
+    g_io.fp = u->fp;
+    g_io.direct_recl = (size_t)u->recl;
+    g_io.direct_rec = a->cirec;
+    g_io.uf_rec_len = (size_t)u->recl;
+    g_io.uf_rec_rem = (size_t)u->recl;
+    return 0;
+}
+
+ftnint e_rdue(void) {
+    if (g_io.err_code == 0 && g_io.unit) {
+        g_io.unit->nextrec = g_io.direct_rec + 1;
+    }
+    ftnint rc = g_io.err_code;
+    io_reset_session();
+    return rc;
 }
 
 ftnint do_uio(const ftnint *nump, char *ptr, ftnlen len) {
-    size_t nbytes = (size_t)(*nump) * (size_t)len;
-    if (g_io.mode == IO_WSUE) {
-        if (g_io.uf_len + nbytes > g_io.uf_cap) {
-            size_t ncap = g_io.uf_cap ? g_io.uf_cap * 2 : 256;
-            while (ncap < g_io.uf_len + nbytes) ncap *= 2;
-            g_io.uf_buf = (unsigned char *)realloc(g_io.uf_buf, ncap);
+    if (g_io.err_code != 0) return g_io.err_code;
+    if (!nump || *nump <= 0 || len <= 0) return 0;
+
+    size_t cnt = (size_t)(*nump);
+    size_t sz = (size_t)len;
+    if (cnt > SIZE_MAX / sz) {
+        return io_fail(120, 0, "unformatted I/O size overflow");
+    }
+    size_t nbytes = cnt * sz;
+
+    if (g_io.mode == IO_WSUE || g_io.mode == IO_WDUE) {
+        if (nbytes > SIZE_MAX - g_io.uf_len) {
+            return io_fail(120, 0, "unformatted write buffer overflow");
+        }
+        size_t need = g_io.uf_len + nbytes;
+        if (g_io.mode == IO_WDUE && need > g_io.direct_recl) {
+            return io_fail(113, 0, "unformatted direct write exceeds RECL");
+        }
+        if (g_io.mode == IO_WSUE && need > (size_t)UINT32_MAX) {
+            return io_fail(120, 0, "unformatted sequential record exceeds 4GB");
+        }
+        if (need > g_io.uf_cap) {
+            size_t ncap = g_io.uf_cap ? g_io.uf_cap : 256;
+            while (ncap < need) {
+                if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+                ncap *= 2;
+            }
+            unsigned char *nb = (unsigned char *)realloc(g_io.uf_buf, ncap);
+            if (!nb) return io_fail(121, 0, "out of memory in unformatted write");
+            g_io.uf_buf = nb;
             g_io.uf_cap = ncap;
         }
         memcpy(g_io.uf_buf + g_io.uf_len, ptr, nbytes);
-        g_io.uf_len += nbytes;
+        g_io.uf_len = need;
         return 0;
     }
-    if (g_io.mode == IO_RSUE && g_io.fp) {
-        size_t rd = (nbytes <= g_io.uf_rec_rem) ? nbytes : g_io.uf_rec_rem;
-        if (rd > 0) {
-            if (fread(ptr, 1, rd, g_io.fp) != rd) {
-                g_io.err_code = -1;
-                return g_io.ciend ? -1 : 0;
-            }
-            g_io.uf_rec_rem -= (uint32_t)rd;
+
+    if ((g_io.mode == IO_RSUE || g_io.mode == IO_RDUE) && g_io.fp) {
+        if (nbytes > g_io.uf_rec_rem) {
+            return io_fail(122, 0, "unformatted read exceeds record length");
         }
+        if (fread(ptr, 1, nbytes, g_io.fp) != nbytes) {
+            if (g_io.mode == IO_RDUE) {
+                return io_fail(115, 0, "unformatted direct read failed");
+            }
+            return io_fail(123, feof(g_io.fp), "unformatted sequential read failed");
+        }
+        g_io.uf_rec_rem -= nbytes;
     }
     return 0;
 }
@@ -1570,103 +3095,272 @@ ftnint do_uio(const ftnint *nump, char *ptr, ftnlen len) {
 
 ftnint f_open(olist *a) {
     char fname[512];
-    char status[32];
-    char form[32];
-    const char *mode = "w+";
+    char sta_ch, acc_ch, fm_ch, blnk_ch;
+    int is_direct, is_unformatted, blank_zero, is_scratch = 0;
+    FILE *fp;
     F77Unit *u;
 
     init_units();
-    if (a->ounit < 0 || a->ounit >= MAX_UNITS) return a->oerr ? 1 : 0;
-    u = &g_units[a->ounit];
-    if (u->is_open && u->fp && u->fp != stdin && u->fp != stdout && u->fp != stderr) {
-        fclose(u->fp);
+    if (a->ounit < 0) return ctrl_fail(a->oerr, 100, "negative unit in OPEN");
+
+    sta_ch  = fopt_first_char(a->osta);
+    acc_ch  = fopt_first_char(a->oacc);
+    fm_ch   = fopt_first_char(a->ofm);
+    blnk_ch = fopt_first_char(a->oblnk);
+
+    is_direct = (acc_ch == 'D');
+    if (is_direct && a->orl <= 0) {
+        return ctrl_fail(a->oerr, 102, "OPEN(ACCESS='DIRECT') requires positive RECL=");
     }
-    memset(u, 0, sizeof(*u));
+    if (fm_ch == 'U')      is_unformatted = 1;
+    else if (fm_ch == 'F') is_unformatted = 0;
+    else                   is_unformatted = is_direct ? 1 : 0;
 
-    trim_fstr(status, sizeof(status), a->osta, a->osta ? (ftnlen)strlen(a->osta) : 0);
-    trim_fstr(form, sizeof(form), a->ofm, a->ofm ? (ftnlen)strlen(a->ofm) : 0);
-    if (form[0] && (form[0] == 'u' || form[0] == 'U')) u->is_unformatted = 1;
+    blank_zero = (blnk_ch == 'Z');
 
-    if (status[0] && (status[0] == 's' || status[0] == 'S')) {
-        u->fp = tmpfile();
-        u->is_scratch = 1;
-        u->is_open = (u->fp != NULL);
-        return u->is_open ? 0 : (a->oerr ? 1 : 0);
-    }
-
-    if (a->ofnm && a->ofnmlen > 0) {
+    if (sta_ch == 'S') {
+        fname[0] = '\0';
+    } else if (a->ofnm && a->ofnmlen > 0) {
         trim_fstr(fname, sizeof(fname), a->ofnm, a->ofnmlen);
     } else {
         snprintf(fname, sizeof(fname), "fort.%d", (int)a->ounit);
     }
 
-    if (status[0] == 'o' || status[0] == 'O') {
-        mode = u->is_unformatted ? "r+b" : "r+";
-        u->fp = fopen(fname, mode);
-        if (!u->fp) u->fp = fopen(fname, u->is_unformatted ? "rb" : "r");
-    } else {
-        mode = u->is_unformatted ? "w+b" : "w+";
-        u->fp = fopen(fname, mode);
+    /* Close existing connection on this unit if open */
+    u = find_unit(a->ounit);
+    if (u) {
+        if (!u->is_std && u->fp) {
+            if (u->last_op == DIR_WRITE) fflush(u->fp);
+            fclose(u->fp);
+        }
+        memset(u, 0, sizeof(*u));
     }
-    if (!u->fp) return a->oerr ? 1 : 0;
+
+    fp = open_file_with_status(fname, sta_ch ? sta_ch : 'U', is_unformatted, &is_scratch);
+    if (!fp) {
+        return ctrl_fail(a->oerr, 101, "OPEN failed");
+    }
+
+    u = alloc_unit_slot(a->ounit);
+    if (!u) {
+        fclose(fp);
+        return ctrl_fail(a->oerr, 121, "out of memory allocating unit");
+    }
+    u->unit_num = a->ounit;
+    u->fp = fp;
     u->is_open = 1;
-    snprintf(u->fname, sizeof(u->fname), "%s", fname);
+    u->is_std = 0;
+    u->is_scratch = is_scratch;
+    u->is_unformatted = is_unformatted;
+    u->is_direct = is_direct;
+    u->blank_zero = blank_zero;
+    u->recl = is_direct ? a->orl : 0;
+    u->nextrec = 1;
+    u->last_op = DIR_NONE;
+    if (!is_scratch) {
+        snprintf(u->fname, sizeof(u->fname), "%s", fname);
+    }
     return 0;
 }
 
 ftnint f_clos(cllist *a) {
     init_units();
-    if (a->cunit < 0 || a->cunit >= MAX_UNITS) return 0;
-    F77Unit *u = &g_units[a->cunit];
-    if (u->is_open && u->fp && u->fp != stdin && u->fp != stdout && u->fp != stderr) {
-        fclose(u->fp);
-        if (a->csta && (a->csta[0] == 'd' || a->csta[0] == 'D') && u->fname[0]) {
-            remove(u->fname);
+    if (a->cunit < 0) return ctrl_fail(a->cerr, 170, "negative unit in CLOSE");
+    F77Unit *u = find_unit(a->cunit);
+    if (!u) return 0;
+    if (!u->is_std && u->fp) {
+        int del = (fopt_first_char(a->csta) == 'D');
+        char saved_fname[512];
+        snprintf(saved_fname, sizeof(saved_fname), "%s", u->fname);
+        int was_scratch = u->is_scratch;
+
+        if (u->last_op == DIR_WRITE) fflush(u->fp);
+        int rc = fclose(u->fp);
+        if (del && !was_scratch && saved_fname[0]) {
+            (void)remove(saved_fname);
         }
-        u->fp = NULL;
-        u->is_open = 0;
+        memset(u, 0, sizeof(*u));
+        if (rc != 0) return ctrl_fail(a->cerr, 171, "CLOSE failed");
     }
     return 0;
 }
 
 ftnint f_rew(alist *a) {
     init_units();
-    if (a->aunit >= 0 && a->aunit < MAX_UNITS && g_units[a->aunit].is_open && g_units[a->aunit].fp) {
-        rewind(g_units[a->aunit].fp);
-    }
+    if (a->aunit < 0) return ctrl_fail(a->aerr, 130, "negative unit in REWIND");
+    F77Unit *u = find_unit(a->aunit);
+    if (!u || !u->fp) return 0;
+    if (u->is_direct) return ctrl_fail(a->aerr, 131, "REWIND on direct-access unit");
+    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    rewind(u->fp);
+    u->last_op = DIR_NONE;
     return 0;
 }
 
 ftnint f_back(alist *a) {
-    (void)a;
+    init_units();
+    if (a->aunit < 0) return ctrl_fail(a->aerr, 132, "negative unit in BACKSPACE");
+    F77Unit *u = find_unit(a->aunit);
+    if (!u || !u->fp) return 0;
+    if (u->is_direct) return ctrl_fail(a->aerr, 133, "BACKSPACE on direct-access unit");
+
+    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    off_t pos = ftello(u->fp);
+    if (pos < 0) return ctrl_fail(a->aerr, 134, "BACKSPACE on non-seekable unit");
+    if (pos == 0) {
+        u->last_op = DIR_NONE;
+        return 0;
+    }
+
+    if (u->is_unformatted) {
+        uint32_t rlen = 0;
+        if (pos < 8) return ctrl_fail(a->aerr, 135, "corrupt unformatted file in BACKSPACE");
+        if (fseeko(u->fp, pos - 4, SEEK_SET) != 0 ||
+            fread(&rlen, sizeof(rlen), 1, u->fp) != 1) {
+            return ctrl_fail(a->aerr, 135, "BACKSPACE failed reading unformatted trailer");
+        }
+        off_t total = (off_t)rlen + 8;
+        if (total > pos) return ctrl_fail(a->aerr, 135, "corrupt record length in BACKSPACE");
+        if (fseeko(u->fp, pos - total, SEEK_SET) != 0) {
+            return ctrl_fail(a->aerr, 135, "BACKSPACE seek failed");
+        }
+        u->last_op = DIR_NONE;
+        return 0;
+    }
+
+    /* Formatted sequential BACKSPACE */
+    off_t cur = pos - 1;
+    unsigned char ch = 0;
+    if (fseeko(u->fp, cur, SEEK_SET) != 0 || fread(&ch, 1, 1, u->fp) != 1) {
+        return ctrl_fail(a->aerr, 136, "BACKSPACE read failed");
+    }
+    if (ch == '\n') {
+        cur--;
+        if (cur >= 0) {
+            if (fseeko(u->fp, cur, SEEK_SET) != 0 || fread(&ch, 1, 1, u->fp) != 1) {
+                return ctrl_fail(a->aerr, 136, "BACKSPACE read failed");
+            }
+            if (ch == '\r') cur--;
+        }
+    }
+
+    off_t target = 0;
+    while (cur >= 0) {
+        unsigned char chunk[256];
+        off_t start = (cur >= (off_t)sizeof(chunk) - 1) ? (cur - (off_t)sizeof(chunk) + 1) : 0;
+        size_t clen = (size_t)(cur - start + 1);
+        if (fseeko(u->fp, start, SEEK_SET) != 0 || fread(chunk, 1, clen, u->fp) != clen) {
+            return ctrl_fail(a->aerr, 136, "BACKSPACE scan failed");
+        }
+        size_t j = clen;
+        int found = 0;
+        while (j > 0) {
+            j--;
+            if (chunk[j] == '\n') {
+                target = start + (off_t)j + 1;
+                found = 1;
+                break;
+            }
+        }
+        if (found) break;
+        cur = start - 1;
+    }
+
+    if (fseeko(u->fp, target, SEEK_SET) != 0) {
+        return ctrl_fail(a->aerr, 136, "BACKSPACE seek failed");
+    }
+    u->last_op = DIR_NONE;
     return 0;
 }
 
 ftnint f_end(alist *a) {
     init_units();
-    if (a->aunit >= 0 && a->aunit < MAX_UNITS && g_units[a->aunit].is_open && g_units[a->aunit].fp) {
-        fflush(g_units[a->aunit].fp);
+    if (a->aunit < 0) return ctrl_fail(a->aerr, 137, "negative unit in ENDFILE");
+    F77Unit *u = get_unit(a->aunit, 0);
+    if (!u || !u->fp) return ctrl_fail(a->aerr, 137, "ENDFILE unit open failed");
+    if (u->is_direct) return ctrl_fail(a->aerr, 138, "ENDFILE on direct-access unit");
+
+    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    off_t pos = ftello(u->fp);
+    if (pos >= 0) {
+        (void)fseeko(u->fp, pos, SEEK_SET);
+        if (ftruncate(fileno(u->fp), pos) != 0) {
+            return ctrl_fail(a->aerr, 139, "ENDFILE truncate failed");
+        }
+        (void)fseeko(u->fp, pos, SEEK_SET);
     }
+    u->last_op = DIR_NONE;
     return 0;
+}
+
+static void inq_set_str(char *dst, ftnlen dlen, const char *val) {
+    if (dst && dlen > 0 && val) {
+        s_copy(dst, val, dlen, (ftnlen)strlen(val));
+    }
+}
+
+static void inq_fill_unit_props(inlist *a, const F77Unit *u, int file_exists) {
+    if (u) {
+        if (a->innum)   *a->innum = u->unit_num;
+        if (a->innamed) *a->innamed = (!u->is_scratch && u->fname[0] != '\0') ? 1 : 0;
+        if (!u->is_scratch && u->fname[0]) inq_set_str(a->inname, a->innamlen, u->fname);
+        inq_set_str(a->inacc,   a->inacclen,  u->is_direct ? "DIRECT" : "SEQUENTIAL");
+        inq_set_str(a->inseq,   a->inseqlen,  u->is_direct ? "NO" : "YES");
+        inq_set_str(a->indir,   a->indirlen,  u->is_direct ? "YES" : "NO");
+        inq_set_str(a->infmt,   a->infmtlen,  u->is_unformatted ? "UNFORMATTED" : "FORMATTED");
+        inq_set_str(a->inform,  (ftnlen)a->informlen, u->is_unformatted ? "NO" : "YES");
+        inq_set_str(a->inunf,   a->inunflen,  u->is_unformatted ? "YES" : "NO");
+        if (a->inrecl) *a->inrecl = u->is_direct ? u->recl : 0;
+        if (a->innrec) *a->innrec = u->is_direct ? u->nextrec : 0;
+        inq_set_str(a->inblank, a->inblanklen,
+                    u->is_unformatted ? "UNDEFINED" : (u->blank_zero ? "ZERO" : "NULL"));
+    } else {
+        const char *unk = file_exists ? "YES" : "UNKNOWN";
+        inq_set_str(a->inacc,   a->inacclen,  "UNDEFINED");
+        inq_set_str(a->inseq,   a->inseqlen,  unk);
+        inq_set_str(a->indir,   a->indirlen,  unk);
+        inq_set_str(a->infmt,   a->infmtlen,  "UNDEFINED");
+        inq_set_str(a->inform,  (ftnlen)a->informlen, unk);
+        inq_set_str(a->inunf,   a->inunflen,  unk);
+        inq_set_str(a->inblank, a->inblanklen, "UNDEFINED");
+    }
 }
 
 ftnint f_inqu(inlist *a) {
     init_units();
     if (a->infile && a->infilen > 0) {
         char fname[512];
-        FILE *f;
+        struct stat st;
+        int exists;
+        F77Unit *found = NULL;
+        size_t i;
+
         trim_fstr(fname, sizeof(fname), a->infile, a->infilen);
-        f = fopen(fname, "r");
-        if (a->inex) *a->inex = (f != NULL) ? 1 : 0;
-        if (f) fclose(f);
-        if (a->inopen) *a->inopen = 0;
-    } else if (a->inunit >= 0 && a->inunit < MAX_UNITS) {
-        F77Unit *u = &g_units[a->inunit];
-        if (a->inex) *a->inex = 1;
-        if (a->inopen) *a->inopen = u->is_open ? 1 : 0;
-        if (a->innamed) *a->innamed = u->fname[0] ? 1 : 0;
-        if (a->inname && a->innamlen > 0)
-            s_copy(a->inname, u->fname, a->innamlen, (ftnlen)strlen(u->fname));
+        exists = (stat(fname, &st) == 0);
+        for (i = 0; i < g_unit_count; i++) {
+            if (g_units[i].is_open && !g_units[i].is_scratch &&
+                g_units[i].fname[0] && strcmp(g_units[i].fname, fname) == 0) {
+                found = &g_units[i];
+                break;
+            }
+        }
+        if (a->inex)    *a->inex    = (exists || found != NULL) ? 1 : 0;
+        if (a->inopen)  *a->inopen  = (found != NULL) ? 1 : 0;
+        if (a->innamed) *a->innamed = 1;
+        inq_set_str(a->inname, a->innamlen, fname);
+        if (!found && a->innum) *a->innum = -1;
+        inq_fill_unit_props(a, found, exists);
+    } else if (a->inunit < 0) {
+        if (a->inex)    *a->inex    = 0;
+        if (a->inopen)  *a->inopen  = 0;
+        if (a->innamed) *a->innamed = 0;
+        inq_fill_unit_props(a, NULL, 0);
+    } else {
+        F77Unit *u = find_unit(a->inunit);
+        if (a->inex)   *a->inex   = 1;
+        if (a->inopen) *a->inopen = (u != NULL) ? 1 : 0;
+        if (!u && a->innamed) *a->innamed = 0;
+        inq_fill_unit_props(a, u, 0);
     }
     return 0;
 }

@@ -68,6 +68,8 @@ extern double atof();
 #include "parse.h"
 #include <math.h>	     /* For atof */
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 
 #define MAX_INPUT_SIZE 1000
 
@@ -91,7 +93,7 @@ typedef int boolean;
 static char *this_program = "";
 
 static int arg_parse Argdcl((char*, arg_info*));
-static char *lower_string Argdcl((char*, char*));
+static char *lower_string Argdcl((char*, size_t, const char*));
 static int match Argdcl((char*, char*, arg_info*, boolean));
 static int put_one_arg Argdcl((int, char*, char**, char*, char*));
 extern int badargs;
@@ -301,7 +303,7 @@ match_table(register char *norm_input, arg_info *table, int entries, boolean use
 
 /* FUNCTION BODY */
 
-    (void) lower_string (low_input, norm_input);
+    (void) lower_string (low_input, sizeof(low_input), norm_input);
 
     for (i = 0; i < entries; i++) {
 	int this_length = match(norm_input, low_input, &table[i], use_prefix);
@@ -369,8 +371,8 @@ match(char *norm_input, char *low_input, arg_info *entry, boolean use_prefix)
 
     if (arg_flags (*entry) & P_CASE_INSENSITIVE) {
 	input = low_input;
-	prefix = lower_string (low_prefix, norm_prefix);
-	string = lower_string (low_string, norm_string);
+	prefix = lower_string (low_prefix, sizeof(low_prefix), norm_prefix);
+	string = lower_string (low_string, sizeof(low_string), norm_string);
     } else {
 	input = norm_input;
 	prefix = norm_prefix;
@@ -399,23 +401,18 @@ match(char *norm_input, char *low_input, arg_info *entry, boolean use_prefix)
 
 
  static char *
-#ifdef KR_headers
-lower_string(dest, src)
-	char *dest;
-	char *src;
-#else
-lower_string(char *dest, char *src)
-#endif
+lower_string(char *dest, size_t dest_size, const char *src)
 {
-    char *result = dest;
-    register int c;
+    size_t i;
 
-    if (dest == NULL || src == NULL)
-	result = NULL;
-    else
-	while (*dest++ = (c = *src++) >= 'A' && c <= 'Z' ? tolower(c) : c);
-
-    return result;
+    if (dest == NULL || src == NULL || dest_size == 0)
+	return NULL;
+    for (i = 0; i + 1 < dest_size && src[i] != '\0'; i++) {
+	unsigned char c = (unsigned char)src[i];
+	dest[i] = (c >= 'A' && c <= 'Z') ? (char)tolower(c) : (char)c;
+    }
+    dest[i] = '\0';
+    return dest;
 } /* lower_string */
 
 
@@ -473,58 +470,80 @@ put_one_arg(int type, char *str, char **store, char *prefix, char *string)
     long L;
 
     if (store) {
+	if (str == NULL || *str == '\0') {
+	    fprintf(stderr, "%s: Missing argument after '%s%s'\n",
+		    this_program, prefix, string);
+	    badargs++;
+	    return 0;
+	}
 	switch (type) {
 	    case P_STRING:
 	    case P_FILE:
 	    case P_OLD_FILE:
 	    case P_NEW_FILE:
-		if (str == NULL) {
-			fprintf(stderr, "%s: Missing argument after '%s%s'\n",
-				this_program, prefix, string);
-			length = 0;
-			badargs++;
-			}
-		else
-			length = strlen(*store = str);
+		length = strlen(*store = str);
 		break;
 	    case P_CHAR:
 		*((char *) store) = *str;
 		length = 1;
 		break;
 	    case P_SHORT:
-		L = atol(str);
-		*(short *)store = (short) L;
-		if (L != *(short *)store) {
-		    fprintf(stderr,
-	"%s%s parameter '%ld' is not a SHORT INT (truncating to %d)\n",
-			    prefix, string, L, *(short *)store);
-		    badargs++;
-		    }
-		length = strlen (str);
-		break;
 	    case P_INT:
-		L = atol(str);
-		*(int *)store = (int)L;
-		if (L != *(int *)store) {
+	    case P_LONG: {
+		char *endp = NULL;
+		errno = 0;
+		L = strtol(str, &endp, 10);
+		if (endp == str || *endp != '\0' || errno == ERANGE) {
 		    fprintf(stderr,
-	"%s%s parameter '%ld' is not an INT (truncating to %d)\n",
-			    prefix, string, L, *(int *)store);
+			"%s: Invalid numeric argument '%s' for '%s%s'\n",
+			this_program, str, prefix, string);
 		    badargs++;
+		    length = strlen (str);
+		    break;
+		}
+		if (type == P_SHORT) {
+		    if (L < SHRT_MIN || L > SHRT_MAX) {
+			fprintf(stderr,
+	"%s%s parameter '%ld' is not a SHORT INT\n",
+				prefix, string, L);
+			badargs++;
+		    } else {
+			*(short *)store = (short)L;
 		    }
+		} else if (type == P_INT) {
+		    if (L < INT_MIN || L > INT_MAX) {
+			fprintf(stderr,
+	"%s%s parameter '%ld' is not an INT\n",
+				prefix, string, L);
+			badargs++;
+		    } else {
+			*(int *)store = (int)L;
+		    }
+		} else {
+		    *(long *)store = L;
+		}
 		length = strlen (str);
 		break;
-	    case P_LONG:
-		*(long *)store = atol(str);
-		length = strlen (str);
-		break;
+	    }
 	    case P_FLOAT:
-		*((float *) store) = (float) atof(str);
+	    case P_DOUBLE: {
+		char *endp = NULL;
+		double d;
+		errno = 0;
+		d = strtod(str, &endp);
+		if (endp == str || *endp != '\0' || errno == ERANGE) {
+		    fprintf(stderr,
+			"%s: Invalid numeric argument '%s' for '%s%s'\n",
+			this_program, str, prefix, string);
+		    badargs++;
+		} else if (type == P_FLOAT) {
+		    *((float *) store) = (float) d;
+		} else {
+		    *((double *) store) = d;
+		}
 		length = strlen (str);
 		break;
-	    case P_DOUBLE:
-		*((double *) store) = (double) atof(str);
-		length = strlen (str);
-		break;
+	    }
 	    default:
 		fprintf (stderr, "put_one_arg:  bad type '%d'\n", type);
 		badargs++;

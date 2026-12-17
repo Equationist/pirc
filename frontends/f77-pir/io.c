@@ -33,7 +33,7 @@ use or performance of this software.
 #include "names.h"
 #include "iob.h"
 
-extern int byterev, inqmask;
+extern int byterev, inqmask, useauto;
 
 static void dofclose Argdcl((void));
 static void dofinquire Argdcl((void));
@@ -661,7 +661,7 @@ doio(chainp list)
 		ioroutine[0] = 'e';
 		if (skiplab)
 			jumplab = 0;
-		putiocall( call0(TYINT, ioroutine) );
+		putiocall( call0(TYLONG, ioroutine) );
 	}
 }
 
@@ -810,16 +810,16 @@ putio(expptr nelt, register expptr addr)
 	nelt = fixtype( mkconv(tyioint,nelt) );
 	if(ioformatted == LISTDIRECTED) {
 		expptr mc = mkconv(tyioint, ICON(typeconv[type]));
-		q = c	? call4(TYINT, "do_lio", mc, nelt, addr, (expptr)c)
-			: call3(TYINT, "do_lio", mc, nelt, addr);
+		q = c	? call4(TYLONG, "do_lio", mc, nelt, addr, (expptr)c)
+			: call3(TYLONG, "do_lio", mc, nelt, addr);
 		}
 	else {
 		char *s = (char*)(ioformatted==FORMATTED ? "do_fio"
 			: !byterev ? "do_uio"
 			: ONEOF(type, M(TYCHAR)|M(TYINT1)|M(TYLOGICAL1))
 			? "do_ucio" : "do_unio");
-		q = c	? call3(TYINT, s, nelt, addr, (expptr)c)
-			: call2(TYINT, s, nelt, addr);
+		q = c	? call3(TYLONG, s, nelt, addr, (expptr)c)
+			: call2(TYLONG, s, nelt, addr);
 		}
 	iocalladdr = TYCHAR;
 	putiocall(q);
@@ -1039,7 +1039,8 @@ startrw(Void)
 			vardcl(np);
 			if(np->vdim)
 			{
-				if( ! ONEOF(np->vstg, MSKSTATIC) )
+				if( ! ONEOF(np->vstg, MSKSTATIC)
+				 || (useauto && !saveall && np->vstg == STGBSS && !np->vsave) )
 					statstruct = NO;
 				fmtp = mkscalar(np);
 				goto endfmt;
@@ -1145,6 +1146,8 @@ endfmt:
 	ioset(TYIOINT, XERR, ICON(errbit));
 	if(iostmt == IOREAD)
 		ioset(TYIOINT, (intfile ? XIEND : XEND), ICON(endbit) );
+	else if (!statstruct)
+		ioset(TYIOINT, (intfile ? XIEND : XEND), ICON(0) );
 
 	if(intfile)
 	{
@@ -1157,6 +1160,8 @@ endfmt:
 
 	if(recp)
 		ioset(TYIOINT, /* intfile ? XIREC : */ XREC, (expptr) recp);
+	else if (!statstruct && !intfile)
+		ioset(TYIOINT, XREC, ICON(0));
 
 	if(varfmt)
 		ioseta( intfile ? XIFMT : XFMT , fmtp);
@@ -1171,7 +1176,7 @@ endfmt:
 	ioroutine[5] = "ei"[intfile];
 	ioroutine[6] = '\0';
 
-	putiocall( call1(TYINT, ioroutine, cpexpr((expptr)ioblkp) ));
+	putiocall( call1(TYLONG, ioroutine, cpexpr((expptr)ioblkp) ));
 
 	if(statstruct)
 	{
@@ -1213,7 +1218,7 @@ dofopen(Void)
 	iosetc(XFORMATTED, V(IOSFORM));
 	iosetc(XBLANK, V(IOSBLANK));
 
-	putiocall( call1(TYINT, "f_open", cpexpr((expptr)ioblkp) ));
+	putiocall( call1(TYLONG, "f_open", cpexpr((expptr)ioblkp) ));
 }
 
 
@@ -1226,7 +1231,7 @@ dofclose(Void)
 	{
 		ioset(TYIOINT, XUNIT, cpexpr(p) );
 		iosetc(XCLSTATUS, V(IOSSTATUS));
-		putiocall( call1(TYINT, "f_clos", cpexpr((expptr)ioblkp)) );
+		putiocall( call1(TYLONG, "f_clos", cpexpr((expptr)ioblkp)) );
 	}
 	else
 		err("bad unit in close statement");
@@ -1261,7 +1266,7 @@ dofinquire(Void)
 	iosetip(IOSNEXTREC, XNEXTREC);
 	iosetlc(IOSBLANK, XQBLANK, XQBLANKLEN);
 
-	putiocall( call1(TYINT,  "f_inqu", cpexpr((expptr)ioblkp) ));
+	putiocall( call1(TYLONG,  "f_inqu", cpexpr((expptr)ioblkp) ));
 }
 
 
@@ -1279,7 +1284,7 @@ dofmove(char *subname)
 	if( (p = V(IOSUNIT)) && ISINT(p->headblock.vtype) )
 	{
 		ioset(TYIOINT, XUNIT, cpexpr(p) );
-		putiocall( call1(TYINT, subname, cpexpr((expptr)ioblkp) ));
+		putiocall( call1(TYLONG, subname, cpexpr((expptr)ioblkp) ));
 	}
 	else
 		err("bad unit in I/O motion statement");

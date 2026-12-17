@@ -96,7 +96,6 @@ putif(register expptr p, int else_if_p)
 				k = ei_last - ei_first;
 				n = k + 100;
 				ei_next = mem(n,0);
-				ei_last = ei_first + n;
 				if (k)
 					memcpy(ei_next, ei_first, k);
 				ei_first =  ei_next;
@@ -1057,7 +1056,7 @@ putchcmp(register expptr p)
 		lp->headblock.vtype = rp->headblock.vtype = TYCHAR;
 		}
 	else {
-		lp = call2(TYINT,"s_cmp", lp, rp);
+		lp = call2(TYLONG,"s_cmp", lp, rp);
 		rp = ICON(0);
 		}
 	p->exprblock.leftp = lp;
@@ -1924,11 +1923,13 @@ foldminmax(int op, int type, chainp p)
 	  case TYREAL:
 	  case TYDREAL:
 		c1 = (Constp)p->datap;
-		d = ISINT(c1->vtype) ? (double)c1->Const.ci
-			: c1->vstg ? atof(c1->Const.cds[0]) : c1->Const.cd[0];
 		dstg = 0;
 		if (ISINT(c1->vtype))
+#ifndef NO_LONG_LONG
+			d = (c1->vtype == TYQUAD) ? (double)c1->Const.cq : (double)c1->Const.ci;
+#else
 			d = (double)c1->Const.ci;
+#endif
 		else if (dstg = c1->vstg)
 			d = atof(s = c1->Const.cds[0]);
 		else
@@ -1937,7 +1938,11 @@ foldminmax(int op, int type, chainp p)
 			c1 = (Constp)p->datap;
 			d1stg = 0;
 			if (ISINT(c1->vtype))
+#ifndef NO_LONG_LONG
+				d1 = (c1->vtype == TYQUAD) ? (double)c1->Const.cq : (double)c1->Const.ci;
+#else
 				d1 = (double)c1->Const.ci;
+#endif
 			else if (d1stg = c1->vstg)
 				d1 = atof(s1 = c1->Const.cds[0]);
 			else
@@ -1958,6 +1963,25 @@ foldminmax(int op, int type, chainp p)
 		else
 			c->Const.cd[0] = d;
 		break;
+#ifndef NO_LONG_LONG
+	  case TYQUAD: {
+		Llong q, q1;
+		c1 = (Constp)p->datap;
+		q = (c1->vtype == TYQUAD) ? c1->Const.cq : (Llong)c1->Const.ci;
+		while ((p = p->nextp) != NULL) {
+			c1 = (Constp)p->datap;
+			q1 = (c1->vtype == TYQUAD) ? c1->Const.cq : (Llong)c1->Const.ci;
+			if (op == OPMIN) {
+				if (q > q1)
+					q = q1;
+				}
+			else if (q < q1)
+				q = q1;
+			}
+		c->Const.cq = q;
+		break;
+		}
+#endif
 	  default:
 		i = ((Constp)p->datap)->Const.ci;
 		while(p = p->nextp) {
@@ -2136,7 +2160,6 @@ putwhile(expptr p)
 		k = wh_last - wh_first;
 		n = k + 100;
 		wh_next = mem(n,0);
-		wh_last = wh_first + n;
 		if (k)
 			memcpy(wh_next, wh_first, k);
 		wh_first =  wh_next;

@@ -73,8 +73,6 @@ int maxlablist = MAXLABLIST;
 int extcomm, ext1comm, useauto = YES;
 int can_include = YES;	/* so we can disable includes for netlib */
 
-static char *def_i2 = "";
-
 static int useshortints = NO;	/* YES => tyint = TYSHORT */
 static int uselongints = NO;	/* YES => tyint = TYLONG */
 int uselonglong = NO;		/* YES => tyint = TYLONG; adjust typesizes for 64-bit ints */
@@ -95,7 +93,9 @@ char *file_name, *filename0, *parens;
 int Castargs = 1;
 static int Castargs1;
 static int typedefs = 0;
-int chars_per_wd, gflag, protostatus;
+int chars_per_wd = 4, gflag, protostatus;
+static int target_flag_seen = 0;
+int retcode = 0;
 int infertypes = 1;
 char used_rets[TYSUBR+1];
 extern char *tmpdir;
@@ -252,60 +252,46 @@ set_externs(Void)
 
 /* Adjust the global flags according to the command line parameters */
 
-
-    if (uselonglong) {
-	if (useshortints)
-		err("Can't use -I8 with -I2");
-	if (uselongints)
-		err("Can't use -I8 with -I4");
-	if (!tyioint)
-		err("Can't use -I8 with -i2");
-	if (chars_per_wd)
-		err("Can't use -I8 with -W");
-	typesize[TYADDR] = typesize[TYLONG] = typesize[TYDREAL] = typesize[TYCOMPLEX] = typesize[TYLOGICAL] = 8;
-	typesize[TYSHORT] = typesize[TYREAL] = typesize[TYLOGICAL2] = 4;
-	typesize[TYQUAD] = typesize[TYDCOMPLEX] = 16;
-	typesize[TYCILIST] = 40;
-	typesize[TYICILIST] = 48;
-	typesize[TYOLIST] = 72;
-	typesize[TYCLLIST] = 24;
-	typesize[TYALIST] = 16;
-	typesize[TYINLIST] = 208;
+    if (keepsubs) {
+	fprintf(diagfile, "Error: -s is not supported by f77-pir\n");
+	exit(1);
 	}
-    else if (chars_per_wd > 0) {
-	typesize[TYADDR] = typesize[TYLONG] = typesize[TYREAL] =
-		typesize[TYLOGICAL] = chars_per_wd;
-	typesize[TYINT1] = typesize[TYLOGICAL1] = 1;
-	typesize[TYDREAL] = typesize[TYCOMPLEX] = chars_per_wd << 1;
-	typesize[TYDCOMPLEX] = chars_per_wd << 2;
-	typesize[TYSHORT] = typesize[TYLOGICAL2] = chars_per_wd >> 1;
-	typesize[TYCILIST] = 5*chars_per_wd;
-	typesize[TYICILIST] = 6*chars_per_wd;
-	typesize[TYOLIST] = 9*chars_per_wd;
-	typesize[TYCLLIST] = 3*chars_per_wd;
-	typesize[TYALIST] = 2*chars_per_wd;
-	typesize[TYINLIST] = 26*chars_per_wd;
+    if (uselonglong) {
+	fprintf(diagfile, "Error: -I8 is not supported by f77-pir\n");
+	exit(1);
+	}
+    if (!tyioint) {
+	fprintf(diagfile, "Error: -i2 is not supported by f77-pir\n");
+	exit(1);
+	}
+    if (chars_per_wd != 4) {
+	fprintf(diagfile, "Error: -W%d is not supported by f77-pir (only 4-byte words are supported)\n",
+		chars_per_wd);
+	exit(1);
+	}
+
+    if (maxhash < 1 || maxext < 1 || maxequiv < 1 || maxstno < 1
+     || maxctl < 1 || maxliterals < 1 || maxcontin < 1 || maxlablist < 1) {
+	fprintf(diagfile, "Error: table size limit (-N*) must be >= 1\n");
+	exit(1);
+	}
+    if (maxregvar < 0) {
+	fprintf(diagfile, "Error: -O parameter must be >= 0\n");
+	exit(1);
 	}
 
     if (wordalign)
 	typealign[TYDREAL] = typealign[TYDCOMPLEX] = typealign[TYREAL];
-    if (!tyioint) {
-	tyioint = TYSHORT;
-	szleng = typesize[TYSHORT];
-	def_i2 = "#define f2c_i2 1\n";
-	inqmask = M(TYSHORT)|M(TYLOGICAL2);
-	goto checklong;
-	}
-    else
-	szleng = typesize[TYLONG];
+    szleng = typesize[TYLONG];
     if (useshortints) {
 	/* inqmask = M(TYLONG); */
 	/* used to disallow LOGICAL in INQUIRE under -I2 */
- checklong:
 	protorettypes[TYLOGICAL] = "shortlogical";
 	casttypes[TYLOGICAL] = "K_fp";
-	if (uselongints)
+	if (uselongints) {
 		err ("Can't use both long and short ints");
+		exit(1);
+		}
 	else {
 		tyint = tylogical = TYSHORT;
 		tylog = TYLOGICAL2;
@@ -378,6 +364,7 @@ I_args(int argc, char **a)
 			break;
 		if (strncmp(s, "--target=", 9) == 0) {
 			pir_target_triple = s + 9;
+			target_flag_seen = 1;
 			}
 		else if (strcmp(s, "--no-noalias") == 0) {
 			pir_use_noalias = 0;
@@ -411,6 +398,7 @@ omit_non_f(Void)
 		fprintf(diagfile, "\"%s\" does not have a Fortran 77 extension (.f/.F/.f77/.for)\n", s);
 		}
 	if (i != k) {
+		retcode = 1;
 		fflush(diagfile);
 		if (!i)
 			exit(1);
@@ -445,23 +433,45 @@ show_help(char *progname)
 	       progname);
 	}
 
- int retcode = 0;
-
  static char *
 pir_default_outname(const char *src)
 {
 	const char *base = strrchr(src, '/');
 	const char *dot;
+	size_t dirlen = (outbuf && *outbuf) ? strlen(outbuf) : 0;
 	size_t len;
 	char *res;
 
 	base = base ? base + 1 : src;
 	dot = strrchr(base, '.');
 	len = dot ? (size_t)(dot - base) : strlen(base);
-	res = (char *)ckalloc((int)(len + 5));
-	memcpy(res, base, len);
-	memcpy(res + len, ".pir", 5);
+	res = (char *)ckalloc((int)(dirlen + len + 5));
+	if (dirlen)
+		memcpy(res, outbuf, dirlen);
+	memcpy(res + dirlen, base, len);
+	memcpy(res + dirlen + len, ".pir", 5);
 	return res;
+}
+
+ static int
+validate_target_triple(const char *t)
+{
+	const unsigned char *p = (const unsigned char *)t;
+	if (!p || !*p) {
+		fprintf(diagfile, "Error: --target requires a non-empty target triple\n");
+		return 0;
+		}
+	if (*p == '=') {
+		fprintf(diagfile, "Error: invalid target triple '%s' (use --target=<triple> or -target <triple>)\n", t);
+		return 0;
+		}
+	for (; *p; ++p) {
+		if (*p < 0x20 || *p == 0x7f || *p == '"' || *p == '\\') {
+			fprintf(diagfile, "Error: invalid character in target triple\n");
+			return 0;
+			}
+		}
+	return 1;
 }
 
  int
@@ -484,6 +494,10 @@ main(int argc, char **argv)
 		ftn_files, Max_ftn_files);
 	if (badargs)
 		return 1;
+	if (target_flag_seen || pir_target_triple != NULL) {
+		if (!validate_target_triple(pir_target_triple))
+			return 1;
+		}
 	if (help) {
 		show_help(argv[0]);
 		return 0;
@@ -493,15 +507,16 @@ main(int argc, char **argv)
 		return 0;
 		}
 	intr_omit = no_cd | no_i90;
-	if (keepsubs && checksubs) {
-		warn("-C suppresses -s\n");
-		keepsubs = 0;
-		}
 	Castargs = Castargs1 = 1;
 	dfltproc = dflt1proc;
 
 	outbuf_adjust();
 	set_externs();
+	if (pir_output_path && *pir_output_path && ftn_files[0] && ftn_files[1]) {
+		fprintf(diagfile, "Error: cannot specify -o with multiple input files\n");
+		fflush(diagfile);
+		return 1;
+		}
 	fileinit();
 	omit_non_f();
 
@@ -509,6 +524,8 @@ main(int argc, char **argv)
 		if (dofork(ftn_files[k]))
 			break;
 	filename0 = file_name = ftn_files[current_ftn_file = k];
+	if (!file_name)
+		file_name = "";
 
 	set_tmp_names();
 	sigcatch(0);
@@ -517,29 +534,8 @@ main(int argc, char **argv)
 	pir_decls_file = opf(pir_decls_fname, textwrite);
 	pass1_file = opf(p1_file, binwrite);
 	initkey();
-	if (pir_output_path && *pir_output_path) {
-		coutput = pir_output_path;
-		if (strcmp(coutput, "-") == 0) {
-			c_output = stdout;
-			coutput = 0;
-		} else if (!(c_output = fopen(coutput, textwrite))) {
-			char *bad = coutput;
-			coutput = 0;
-			fatalstr("can't open %.86s", bad);
-		}
-		if (!file_name) file_name = "";
-	} else if (file_name && *file_name) {
-		coutput = pir_default_outname(file_name);
-		if (!(c_output = fopen(coutput, textwrite))) {
-			char *bad = coutput;
-			coutput = 0;
-			fatalstr("can't open %.86s", bad);
-		}
-	} else {
-		file_name = "";
-		c_output = stdout;
-		coutput = 0;
-	}
+	c_output = NULL;
+	coutput = NULL;
 
 	if(inilex( copys(file_name) ))
 		done(1);
@@ -555,13 +551,41 @@ main(int argc, char **argv)
 		done(1);
 	}
 
+	if (parstate != OUTSIDE) {
+		err("missing final END statement");
+		nerr = 1;
+		goto C_skipped;
+	}
+
 	if (nerr || skipC)
 		goto C_skipped;
 
-	fclose(c_file);
-	c_file = NULL;
-	fclose(pir_decls_file);
-	pir_decls_file = NULL;
+	clf(&c_file, "c_file", 1);
+	clf(&pir_decls_file, "pir_decls_file", 1);
+
+	if (pir_output_path && *pir_output_path) {
+		if (strcmp(pir_output_path, "-") == 0) {
+			c_output = stdout;
+			coutput = NULL;
+		} else {
+			coutput = pir_output_path;
+			if (!(c_output = fopen(coutput, textwrite))) {
+				char *bad = coutput;
+				coutput = NULL;
+				fatalstr("can't open %.86s", bad);
+			}
+		}
+	} else if (filename0 && *filename0) {
+		coutput = pir_default_outname(filename0);
+		if (!(c_output = fopen(coutput, textwrite))) {
+			char *bad = coutput;
+			coutput = NULL;
+			fatalstr("can't open %.86s", bad);
+		}
+	} else {
+		c_output = stdout;
+		coutput = NULL;
+	}
 
 	/* Emit final PIR v1.0.0 module */
 	pir_emit_module_header(c_output);
@@ -587,16 +611,9 @@ main(int argc, char **argv)
 	if (*main_alias)
 		pir_emit_main_alias(c_output, main_alias);
 
-	if (c_output != stdout)
-		fclose(c_output);
+	clf(&c_output, coutput ? coutput : "stdout", 0);
 
  C_skipped:
-	if(parstate != OUTSIDE)
-		{
-		warn("missing final end statement");
-		endproc();
-		nerr = 1;
-		}
 	done(nerr ? 1 : 0);
 	/* NOT REACHED */ return 0;
 }
@@ -630,17 +647,31 @@ clf(p, what, quit)
 clf(FILEP *p, char *what, int quit)
 #endif
 {
-	if(p!=NULL && *p!=NULL && *p!=stdout)
-	{
-		if(ferror(*p)) {
-			fprintf(stderr, "I/O error on %s\n", what);
-			if (quit)
-				done(3);
-			retcode = 3;
+	if (p != NULL && *p != NULL) {
+		if (*p == stdout) {
+			if (fflush(stdout) != 0 || ferror(stdout)) {
+				fprintf(stderr, "I/O error on %s\n", what);
+				*p = NULL;
+				if (quit)
+					done(3);
+				retcode = 3;
+				return;
+				}
+		} else {
+			int err_seen = ferror(*p);
+			if (fclose(*p) != 0)
+				err_seen = 1;
+			*p = NULL;
+			if (err_seen) {
+				fprintf(stderr, "I/O error on %s\n", what);
+				if (quit)
+					done(3);
+				retcode = 3;
+				return;
+				}
 			}
-		fclose(*p);
-	}
-	*p = NULL;
+		*p = NULL;
+		}
 }
 
 
@@ -653,6 +684,7 @@ done(int k)
 #endif
 {
 	clf(&initfile, "initfile", 0);
+	clf(&blkdfile, "blkdfile", 0);
 	clf(&c_file, "c_file", 0);
 	clf(&pir_decls_file, "pir_decls_file", 0);
 	clf(&pass1_file, "pass1_file", 0);

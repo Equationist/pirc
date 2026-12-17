@@ -16,6 +16,7 @@
 #include "pir_emit.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +28,8 @@ extern int forcedouble;
 extern int useauto;
 extern int saveall;
 extern int tyioint;
+extern int wordalign;
+extern int hsize;
 extern int typeconv[];
 extern chainp assigned_fmts;
 extern chainp new_vars;
@@ -44,8 +47,24 @@ char *pir_output_path = NULL;
 int pir_use_noalias = 1;
 
 FILE *pir_decls_file = NULL;
-char *pir_decls_fname = NULL;
+char *pir_decls_fname = "pir_decls";
 int pir_proc_seq = 0;
+
+static char *xstrdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (!p) Fatal("pir: out of memory");
+    memcpy(p, s, n);
+    return p;
+}
+
+static long long const_int_val(Constp cp) {
+#if defined(TYQUAD) && !defined(NO_LONG_LONG)
+    if (cp->vtype == TYQUAD)
+        return (long long)cp->Const.cq;
+#endif
+    return (long long)cp->Const.ci;
+}
 
 /* =========================================================================
  * Pass 1 helper predicates & utilities (replacing small bits of output.c)
@@ -84,7 +103,9 @@ char *dtos(double x) {
 
 void addrlit(Addrp ap) {
     struct Literal *litp, *lastlit;
-    if (!ap || ap->vstg != STGMEMNO) return;
+    if (!ap || ap->uname_tag != UNAM_CONST || ap->memno == BAD_MEMNO ||
+        (ap->vstg != STGMEMNO && ap->vstg != STGCONST))
+        return;
     lastlit = litpool + nliterals;
     for (litp = litpool; litp < lastlit; ++litp) {
         if (litp->litnum == ap->memno) {
@@ -118,7 +139,9 @@ const char *pir_scalar_ty(int ftype) {
         case TYLOGICAL2:
             return "i16";
         case TYLONG:
+            return uselonglong ? "i64" : "i32";
         case TYLOGICAL:
+            if (tylog == TYLOGICAL2) return "i16";
             return uselonglong ? "i64" : "i32";
 #ifdef TYQUAD
         case TYQUAD:
@@ -176,12 +199,52 @@ static int pir_is_fp_ty(const char *t) {
     return strcmp(t, "f32") == 0 || strcmp(t, "f64") == 0;
 }
 
+static int pir_is_signext_ty(const char *t) {
+    return strcmp(t, "i8") == 0 || strcmp(t, "i16") == 0 || strcmp(t, "i32") == 0;
+}
+
 static int pir_int_bits(const char *t) {
     if (strcmp(t, "i8") == 0) return 8;
     if (strcmp(t, "i16") == 0) return 16;
     if (strcmp(t, "i32") == 0) return 32;
     if (strcmp(t, "i64") == 0) return 64;
     return 0; /* iptr or non-int */
+}
+
+static int pir_ptr_align(void) {
+    char arch[32];
+    size_t i = 0;
+    if (!pir_target_triple || !*pir_target_triple)
+        return (int)sizeof(void *) >= 8 ? 8 : 4;
+    while (pir_target_triple[i] && pir_target_triple[i] != '-' && i + 1 < sizeof(arch)) {
+        arch[i] = (char)tolower((unsigned char)pir_target_triple[i]);
+        i++;
+    }
+    arch[i] = '\0';
+    if (strcmp(arch, "generic") == 0)
+        return (int)sizeof(void *) >= 8 ? 8 : 4;
+    if (strcmp(arch, "avr") == 0)
+        return 1;
+    if (strcmp(arch, "msp430") == 0 ||
+        strncmp(arch, "pic16", 5) == 0 || strncmp(arch, "pic18", 5) == 0 ||
+        strcmp(arch, "i8051") == 0 || strcmp(arch, "mcs51") == 0 || strcmp(arch, "8051") == 0 ||
+        strncmp(arch, "z80", 3) == 0 || strcmp(arch, "zilog80") == 0 ||
+        strncmp(arch, "stm8", 4) == 0 || strncmp(arch, "mos", 3) == 0 ||
+        strcmp(arch, "6502") == 0 || strncmp(arch, "65c02", 5) == 0 ||
+        strcmp(arch, "w65c02") == 0 || strcmp(arch, "65816") == 0 ||
+        strcmp(arch, "w65816") == 0 || strcmp(arch, "65c816") == 0)
+        return 2;
+    if (strcmp(arch, "i386") == 0 || strcmp(arch, "i486") == 0 ||
+        strcmp(arch, "i586") == 0 || strcmp(arch, "i686") == 0 || strcmp(arch, "x86") == 0 ||
+        strncmp(arch, "riscv32", 7) == 0 || strncmp(arch, "rv32", 4) == 0 ||
+        strcmp(arch, "powerpc") == 0 || strcmp(arch, "ppc") == 0 || strcmp(arch, "ppc32") == 0 ||
+        strcmp(arch, "sparc") == 0 || strcmp(arch, "sparcv8") == 0 || strcmp(arch, "sparc32") == 0 ||
+        strcmp(arch, "mips") == 0 || strcmp(arch, "mipsel") == 0 ||
+        strcmp(arch, "m68k") == 0 || strcmp(arch, "xtensa") == 0 ||
+        strcmp(arch, "arm") == 0 || strncmp(arch, "armv", 4) == 0 ||
+        strncmp(arch, "thumb", 5) == 0 || strcmp(arch, "wasm32") == 0)
+        return 4;
+    return 8;
 }
 
 int pir_type_align(int ftype) {
@@ -194,7 +257,9 @@ int pir_type_align(int ftype) {
         case TYLOGICAL2:
             return 2;
         case TYLONG:
+            return uselonglong ? 8 : 4;
         case TYLOGICAL:
+            if (tylog == TYLOGICAL2) return 2;
             return uselonglong ? 8 : 4;
 #ifdef TYQUAD
         case TYQUAD:
@@ -206,6 +271,8 @@ int pir_type_align(int ftype) {
         case TYDREAL:
         case TYDCOMPLEX:
             return 8;
+        case TYADDR:
+            return pir_ptr_align();
         default:
             return 8;
     }
@@ -215,34 +282,99 @@ static int pir_scalar_align(const char *t) {
     if (strcmp(t, "i8") == 0) return 1;
     if (strcmp(t, "i16") == 0) return 2;
     if (strcmp(t, "i32") == 0 || strcmp(t, "f32") == 0) return 4;
+    if (strcmp(t, "ptr") == 0) return pir_ptr_align();
     return 8;
 }
 
+static int pir_gcd_pow2(int nat, long off) {
+    int al = nat;
+    unsigned long uoff = (off < 0) ? (unsigned long)(-(off + 1)) + 1UL : (unsigned long)off;
+    while (al > 1 && (uoff & (unsigned long)(al - 1)) != 0)
+        al >>= 1;
+    return al;
+}
+
+static int pir_mem_align(expptr e, const char *ty) {
+    int al = pir_scalar_align(ty);
+    if (wordalign && al > 4)
+        al = 4;
+    if (!e) return al;
+
+    while (e->tag == TEXPR &&
+           (e->exprblock.opcode == OPWHATSIN ||
+            e->exprblock.opcode == OPIDENTITY ||
+            e->exprblock.opcode == OPADDR)) {
+        e = e->exprblock.leftp;
+        if (!e) return al;
+    }
+
+    if (e->tag == TNAME) {
+        Namep np = (Namep)e;
+        if (np->vstg == STGCOMMON || np->vstg == STGEQUIV)
+            al = pir_gcd_pow2(al, (long)np->voffset);
+    } else if (e->tag == TADDR) {
+        Addrp ap = &e->addrblock;
+        if (ap->vstg == STGCOMMON || ap->vstg == STGEQUIV) {
+            long base_off = (ap->uname_tag == UNAM_NAME && ap->user.name)
+                          ? (long)ap->user.name->voffset : 0;
+            if (ap->memoffset) {
+                if (ISICON(ap->memoffset)) {
+                    long moff = (long)const_int_val(&ap->memoffset->constblock);
+                    long tot = ap->skip_offset ? (base_off + moff) : moff;
+                    al = pir_gcd_pow2(al, tot);
+                } else if (ap->uname_tag == UNAM_NAME && ap->user.name) {
+                    al = pir_gcd_pow2(al, base_off);
+                } else {
+                    al = 1;
+                }
+            } else {
+                al = pir_gcd_pow2(al, base_off);
+            }
+        } else if (ap->memoffset && ISICON(ap->memoffset)) {
+            long moff = (long)const_int_val(&ap->memoffset->constblock);
+            if (moff != 0)
+                al = pir_gcd_pow2(al, moff);
+        }
+        if (ap->Field && ap->Field[0] == 'i')
+            al = pir_gcd_pow2(al, typesize[(int)ap->vtype]);
+    }
+    return al;
+}
+
 long pir_var_byte_size(Namep var) {
-    long elem;
-    long nelt = 1;
+    int64_t elem;
+    int64_t nelt = 1;
     struct Dimblock *dp;
     int i;
 
     if (var->vtype == TYCHAR) {
-        elem = (var->vleng && ISICON(var->vleng)) ? var->vleng->constblock.Const.ci : 1;
+        elem = (var->vleng && ISICON(var->vleng))
+             ? (int64_t)const_int_val(&var->vleng->constblock) : 1;
     } else {
         elem = typesize[(int)var->vtype];
         if (elem <= 0) elem = 4;
     }
+    if (elem < 1) elem = 1;
     if ((dp = var->vdim) != NULL) {
         for (i = 0; i < dp->ndim; i++) {
             expptr ds = dp->dims[i].dimsize;
             if (ds && ISCONST(ds)) {
+                int64_t d = 1;
                 if (ISINT(ds->constblock.vtype))
-                    nelt *= ds->constblock.Const.ci;
+                    d = (int64_t)const_int_val(&ds->constblock);
                 else if (ISREAL(ds->constblock.vtype))
-                    nelt *= (long)ds->constblock.Const.cd[0];
+                    d = (int64_t)ds->constblock.Const.cd[0];
+                if (d > 0 && nelt > INT64_MAX / d)
+                    Fatal("pir_emit: array byte size overflow");
+                if (d >= 0)
+                    nelt *= d;
             }
         }
     }
     if (nelt < 1) nelt = 1;
-    return elem * nelt;
+    if (elem > INT64_MAX / nelt || elem * nelt > (int64_t)LONG_MAX)
+        Fatal("pir_emit: variable byte size overflow");
+    return (long)(elem * nelt);
 }
 
 void pir_emit_escaped_bytes(FILE *out, const char *s, long len) {
@@ -268,31 +400,94 @@ void pir_emit_escaped_bytes(FILE *out, const char *s, long len) {
     fputc('"', out);
 }
 
-static double parse_fortran_float(const char *s) {
-    char buf[160];
-    size_t i = 0;
-    if (!s) return 0.0;
-    while (*s && i + 1 < sizeof(buf)) {
-        char c = *s++;
-        if (c == 'd' || c == 'D') c = 'e';
-        buf[i++] = c;
+void pir_emit_int_data_item(FILE *out, int ftype, long long val) {
+    switch (ftype) {
+        case TYINT1:
+        case TYLOGICAL1:
+            fprintf(out, "    .i8 %d\n", (int)(int8_t)val);
+            break;
+        case TYSHORT:
+        case TYLOGICAL2:
+            fprintf(out, "    .i16 %d\n", (int)(int16_t)val);
+            break;
+        case TYLONG:
+            if (uselonglong)
+                fprintf(out, "    .i64 %lld\n", val);
+            else
+                fprintf(out, "    .i32 %ld\n", (long)(int32_t)val);
+            break;
+        case TYLOGICAL:
+            if (tylog == TYLOGICAL2)
+                fprintf(out, "    .i16 %d\n", (int)(int16_t)val);
+            else if (uselonglong)
+                fprintf(out, "    .i64 %lld\n", val);
+            else
+                fprintf(out, "    .i32 %ld\n", (long)(int32_t)val);
+            break;
+#ifdef TYQUAD
+        case TYQUAD:
+            fprintf(out, "    .i64 %lld\n", val);
+            break;
+#endif
+        default:
+            fprintf(out, "    .i32 %ld\n", (long)(int32_t)val);
+            break;
     }
-    buf[i] = '\0';
-    return strtod(buf, NULL);
+}
+
+static char *normalize_fortran_float(const char *s, char *stack_buf, size_t stack_cap) {
+    size_t len = strlen(s);
+    char *buf = (len + 1 <= stack_cap) ? stack_buf : (char *)malloc(len + 1);
+    size_t i;
+    if (!buf) Fatal("pir: out of memory");
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        buf[i] = (c == 'd' || c == 'D') ? 'e' : c;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+static float parse_fortran_float_f32(const char *s) {
+    char stack_buf[160];
+    char *buf;
+    float fv;
+    if (!s) return 0.0f;
+    buf = normalize_fortran_float(s, stack_buf, sizeof(stack_buf));
+    fv = strtof(buf, NULL);
+    if (buf != stack_buf) free(buf);
+    return fv;
+}
+
+static double parse_fortran_float_f64(const char *s) {
+    char stack_buf[160];
+    char *buf;
+    double dv;
+    if (!s) return 0.0;
+    buf = normalize_fortran_float(s, stack_buf, sizeof(stack_buf));
+    dv = strtod(buf, NULL);
+    if (buf != stack_buf) free(buf);
+    return dv;
+}
+
+static void format_float_lit(char *buf, size_t cap, int ftype, const char *str_val, double dval) {
+    if (ftype == TYREAL) {
+        float fv = str_val ? parse_fortran_float_f32(str_val) : (float)dval;
+        uint32_t bits = 0;
+        memcpy(&bits, &fv, sizeof(bits));
+        snprintf(buf, cap, "f32:0x%08x", (unsigned)bits);
+    } else {
+        double dv = str_val ? parse_fortran_float_f64(str_val) : dval;
+        uint64_t bits = 0;
+        memcpy(&bits, &dv, sizeof(bits));
+        snprintf(buf, cap, "f64:0x%016llx", (unsigned long long)bits);
+    }
 }
 
 void pir_emit_float_lit(FILE *out, int ftype, const char *str_val, double dval) {
-    double v = str_val ? parse_fortran_float(str_val) : dval;
-    if (ftype == TYREAL) {
-        float fv = (float)v;
-        uint32_t bits = 0;
-        memcpy(&bits, &fv, sizeof(bits));
-        fprintf(out, "f32:0x%08x", (unsigned)bits);
-    } else {
-        uint64_t bits = 0;
-        memcpy(&bits, &v, sizeof(bits));
-        fprintf(out, "f64:0x%016llx", (unsigned long long)bits);
-    }
+    char buf[48];
+    format_float_lit(buf, sizeof(buf), ftype, str_val, dval);
+    fputs(buf, out);
 }
 
 void pir_format_proc_sym(char *buf, size_t cap, const char *name) {
@@ -328,7 +523,7 @@ static void strset_add(StrSet *set, const char *s) {
         set->items = ni;
         set->cap = ncap;
     }
-    set->items[set->len++] = strdup(s);
+    set->items[set->len++] = xstrdup(s);
 }
 
 void pir_mark_global_emitted(const char *name) {
@@ -339,14 +534,30 @@ int pir_is_global_emitted(const char *name) {
     return strset_has(&g_emitted_globals, name);
 }
 
-/* Function / signature registry */
-#define MAX_SIG_PARAMS 128
+/* Dynamic list of parameter type strings */
+typedef struct StrList {
+    const char **items;
+    int len;
+    int cap;
+} StrList;
 
+static void strlist_push(StrList *list, const char *s) {
+    if (list->len == list->cap) {
+        int nc = list->cap ? list->cap * 2 : 16;
+        const char **ni = (const char **)realloc(list->items, (size_t)nc * sizeof(const char *));
+        if (!ni) Fatal("pir: out of memory");
+        list->items = ni;
+        list->cap = nc;
+    }
+    list->items[list->len++] = s;
+}
+
+/* Function / signature registry */
 typedef struct PirFuncSig {
     char *name;
     char ret_ty[16];
     int nparams;
-    char param_tys[MAX_SIG_PARAMS][16];
+    char **param_tys;
     int is_readonly;
 } PirFuncSig;
 
@@ -358,6 +569,17 @@ static size_t g_extern_len = 0, g_extern_cap = 0;
 
 static PirFuncSig *g_sigs = NULL;
 static size_t g_sigs_len = 0, g_sigs_cap = 0;
+
+static char **copy_param_tys(int nparams, const char **ptys) {
+    char **arr;
+    int i;
+    if (nparams <= 0) return NULL;
+    arr = (char **)malloc((size_t)nparams * sizeof(char *));
+    if (!arr) Fatal("pir: out of memory");
+    for (i = 0; i < nparams; i++)
+        arr[i] = xstrdup(ptys[i]);
+    return arr;
+}
 
 static int sig_equals(const PirFuncSig *a, const char *ret_ty, int nparams, const char **ptys) {
     int i;
@@ -388,7 +610,6 @@ static PirFuncSig *find_extern_proc(const char *name) {
 
 static void record_defined_proc(const char *name, const char *ret_ty, int nparams, const char **ptys) {
     PirFuncSig *slot;
-    int i;
     if (find_defined_proc(name)) return;
     if (g_defined_len == g_defined_cap) {
         size_t nc = g_defined_cap ? g_defined_cap * 2 : 32;
@@ -398,34 +619,97 @@ static void record_defined_proc(const char *name, const char *ret_ty, int nparam
     }
     slot = &g_defined_procs[g_defined_len++];
     memset(slot, 0, sizeof(*slot));
-    slot->name = strdup(name);
+    slot->name = xstrdup(name);
     snprintf(slot->ret_ty, sizeof(slot->ret_ty), "%s", ret_ty);
-    slot->nparams = nparams < MAX_SIG_PARAMS ? nparams : MAX_SIG_PARAMS;
-    for (i = 0; i < slot->nparams; i++)
-        snprintf(slot->param_tys[i], sizeof(slot->param_tys[i]), "%s", ptys[i]);
+    slot->nparams = nparams;
+    slot->param_tys = copy_param_tys(nparams, ptys);
 }
 
-static int is_readonly_libm(const char *name) {
-    static const char *const pure_fns[] = {
+/* C libm by-value functions that accept double (f64) parameters */
+static int is_libm_double_arg_fn(const char *name) {
+    static const char *const libm_fns[] = {
         "sqrt", "exp", "log", "log10", "sin", "cos", "tan",
         "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
-        "pow_ii", "pow_ri", "pow_di", "pow_dd",
+        NULL
+    };
+    int i;
+    for (i = 0; libm_fns[i]; i++) {
+        if (strcmp(name, libm_fns[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Strictly pure runtime helpers that never touch errno or observable memory */
+static int is_strictly_readonly_rt(const char *name) {
+    static const char *const pure_fns[] = {
+        "pow_ii", "pow_ri", "pow_di",
         "r_int", "d_int", "r_nint", "d_nint", "i_nint", "i_dnnt",
-        "h_nint", "h_dnnt", "r_mod", "d_mod", "r_sign", "d_sign",
-        "i_sign", "h_sign", "r_dim", "d_dim", "i_dim", "h_dim",
-        "d_prod", "r_lg10", "d_lg10", "c_abs", "z_abs",
+        "h_nint", "h_dnnt", "r_abs",
+        "r_sign", "d_sign", "i_sign", "h_sign",
+        "r_dim", "d_dim", "i_dim", "h_dim",
+        "d_prod", "r_imag", "d_imag",
         "i_len", "h_len", "i_indx", "h_indx", "s_cmp",
         "l_ge", "l_gt", "l_le", "l_lt", "hl_ge", "hl_gt", "hl_le", "hl_lt",
-        "r_sin", "d_sin", "r_cos", "d_cos", "r_tan", "d_tan",
+        NULL
+    };
+    int i;
+    for (i = 0; pure_fns[i]; i++) {
+        if (strcmp(name, pure_fns[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_known_runtime_fn(const char *name) {
+    static const char *const rt_fns[] = {
+        "s_wsfe", "e_wsfe", "s_rsfe", "e_rsfe",
+        "s_wsle", "e_wsle", "s_rsle", "e_rsle",
+        "s_wsue", "e_wsue", "s_rsue", "e_rsue",
+        "s_wsfi", "e_wsfi", "s_rsfi", "e_rsfi",
+        "s_wsli", "e_wsli", "s_rsli", "e_rsli",
+        "s_wsne", "s_rsne",
+        "s_wdue", "e_wdue", "s_rdue", "e_rdue",
+        "s_wdfe", "e_wdfe", "s_rdfe", "e_rdfe",
+        "do_fio", "do_lio", "do_uio",
+        "f_open", "f_clos", "f_rew", "f_back", "f_end", "f_inqu",
+        "s_stop", "s_paus", "s_rnge", "s_copy", "s_cat",
+        "c_div", "z_div", "c_abs", "z_abs", "c_sqrt", "z_sqrt",
+        "c_exp", "z_exp", "c_log", "z_log", "c_sin", "z_sin", "c_cos", "z_cos",
+        "r_cnjg", "d_cnjg",
+        "pow_dd", "pow_ci", "pow_zi", "pow_zz",
+        "r_mod", "d_mod", "r_lg10", "d_lg10",
         "r_sqrt", "d_sqrt", "r_exp", "d_exp", "r_log", "d_log",
+        "r_sin", "d_sin", "r_cos", "d_cos", "r_tan", "d_tan",
         "r_asin", "d_asin", "r_acos", "d_acos", "r_atan", "d_atan",
         "r_atn2", "d_atn2", "r_sinh", "d_sinh", "r_cosh", "d_cosh",
         "r_tanh", "d_tanh",
         NULL
     };
     int i;
-    for (i = 0; pure_fns[i]; i++) {
-        if (strcmp(name, pure_fns[i]) == 0) return 1;
+    if (is_libm_double_arg_fn(name) || is_strictly_readonly_rt(name))
+        return 1;
+    for (i = 0; rt_fns[i]; i++) {
+        if (strcmp(name, rt_fns[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Returns arity (1 or 2) if `name` is a TYREAL runtime wrapper that returns f64, else 0. */
+static int real_builtin_wrapper_arity(const char *name) {
+    static const char *const arity1[] = {
+        "r_int", "r_nint", "r_abs", "c_abs", "r_imag", "r_lg10",
+        "r_sqrt", "r_exp", "r_log", "r_sin", "r_cos", "r_tan",
+        "r_asin", "r_acos", "r_atan", "r_sinh", "r_cosh", "r_tanh",
+        "r_absp", "r_frac", NULL
+    };
+    static const char *const arity2[] = {
+        "r_mod", "r_sign", "r_dim", "r_atn2", "r_make", "r_scal", NULL
+    };
+    int i;
+    for (i = 0; arity1[i]; i++) {
+        if (strcmp(name, arity1[i]) == 0) return 1;
+    }
+    for (i = 0; arity2[i]; i++) {
+        if (strcmp(name, arity2[i]) == 0) return 2;
     }
     return 0;
 }
@@ -448,19 +732,34 @@ static const char *intern_sig(const char *ret_ty, int nparams, const char **ptys
     memset(slot, 0, sizeof(*slot));
     snprintf(buf, sizeof(buf), "__f77_sig_%zu", g_sigs_len);
     g_sigs_len++;
-    slot->name = strdup(buf);
+    slot->name = xstrdup(buf);
     snprintf(slot->ret_ty, sizeof(slot->ret_ty), "%s", ret_ty);
-    slot->nparams = nparams < MAX_SIG_PARAMS ? nparams : MAX_SIG_PARAMS;
-    for (i = 0; i < (size_t)slot->nparams; i++)
-        snprintf(slot->param_tys[i], sizeof(slot->param_tys[i]), "%s", ptys[i]);
+    slot->nparams = nparams;
+    slot->param_tys = copy_param_tys(nparams, ptys);
     return slot->name;
+}
+
+static void add_extern_proc_entry(const char *name, const char *ret_ty, int nparams, const char **ptys) {
+    PirFuncSig *ext;
+    if (g_extern_len == g_extern_cap) {
+        size_t nc = g_extern_cap ? g_extern_cap * 2 : 64;
+        g_extern_procs = (PirFuncSig *)realloc(g_extern_procs, nc * sizeof(PirFuncSig));
+        if (!g_extern_procs) Fatal("pir: out of memory");
+        g_extern_cap = nc;
+    }
+    ext = &g_extern_procs[g_extern_len++];
+    memset(ext, 0, sizeof(*ext));
+    ext->name = xstrdup(name);
+    snprintf(ext->ret_ty, sizeof(ext->ret_ty), "%s", ret_ty);
+    ext->nparams = nparams;
+    ext->param_tys = copy_param_tys(nparams, ptys);
+    ext->is_readonly = is_strictly_readonly_rt(name);
 }
 
 /* Record an extern reference; returns a `: @Sig` override name if needed, else NULL. */
 static const char *record_call_target(const char *name, const char *ret_ty, int nparams, const char **ptys) {
     PirFuncSig *def = find_defined_proc(name);
     PirFuncSig *ext;
-    int i;
 
     if (def) {
         if (sig_equals(def, ret_ty, nparams, ptys))
@@ -470,32 +769,56 @@ static const char *record_call_target(const char *name, const char *ret_ty, int 
 
     ext = find_extern_proc(name);
     if (ext) {
+        if (!is_known_runtime_fn(name))
+            return intern_sig(ret_ty, nparams, ptys);
         if (sig_equals(ext, ret_ty, nparams, ptys))
             return NULL;
         return intern_sig(ret_ty, nparams, ptys);
     }
 
-    if (g_extern_len == g_extern_cap) {
-        size_t nc = g_extern_cap ? g_extern_cap * 2 : 64;
-        g_extern_procs = (PirFuncSig *)realloc(g_extern_procs, nc * sizeof(PirFuncSig));
-        if (!g_extern_procs) Fatal("pir: out of memory");
-        g_extern_cap = nc;
-    }
-    ext = &g_extern_procs[g_extern_len++];
-    memset(ext, 0, sizeof(*ext));
-    ext->name = strdup(name);
-    snprintf(ext->ret_ty, sizeof(ext->ret_ty), "%s", ret_ty);
-    ext->nparams = nparams < MAX_SIG_PARAMS ? nparams : MAX_SIG_PARAMS;
-    for (i = 0; i < ext->nparams; i++)
-        snprintf(ext->param_tys[i], sizeof(ext->param_tys[i]), "%s", ptys[i]);
-    ext->is_readonly = is_readonly_libm(name);
+    add_extern_proc_entry(name, ret_ty, nparams, ptys);
+    if (!is_known_runtime_fn(name))
+        return intern_sig(ret_ty, nparams, ptys);
     return NULL;
 }
 
 /* Ensure an external procedure symbol (e.g. passed as function pointer) is declared */
 static void ensure_extern_proc_sym(const char *name, int ftype) {
     if (find_defined_proc(name) || find_extern_proc(name)) return;
-    record_call_target(name, pir_ret_ty(ftype, 0), 0, NULL);
+    add_extern_proc_entry(name, pir_ret_ty(ftype, 0), 0, NULL);
+}
+
+/* Under -R (!forcedouble), wrap f64-returning runtime builtins (r_*, c_abs, r_imag)
+ * in a small internal thunk returning f32 when passed as an actual procedure argument. */
+static const char *ensure_real_builtin_thunk(const char *name, int arity) {
+    static char tsym[96];
+    const char *ptys[2] = {"ptr", "ptr"};
+    const char *sig_override;
+    snprintf(tsym, sizeof(tsym), "__f77_f32thunk_%s", name);
+    if (!pir_is_global_emitted(tsym)) {
+        pir_mark_global_emitted(tsym);
+        sig_override = record_call_target(name, "f64", arity, ptys);
+        if (arity == 2) {
+            fprintf(pir_decls_file, ".proc @%s (%%a0: ptr, %%a1: ptr) : f32, cc \"c\", nounwind\n", tsym);
+            fprintf(pir_decls_file, "entry:\n");
+            if (sig_override)
+                fprintf(pir_decls_file, "    %%d = call @%s : @%s (%%a0, %%a1) [nounwind]\n", name, sig_override);
+            else
+                fprintf(pir_decls_file, "    %%d = call @%s (%%a0, %%a1) [nounwind]\n", name);
+        } else {
+            fprintf(pir_decls_file, ".proc @%s (%%a0: ptr) : f32, cc \"c\", nounwind\n", tsym);
+            fprintf(pir_decls_file, "entry:\n");
+            if (sig_override)
+                fprintf(pir_decls_file, "    %%d = call @%s : @%s (%%a0) [nounwind]\n", name, sig_override);
+            else
+                fprintf(pir_decls_file, "    %%d = call @%s (%%a0) [nounwind]\n", name);
+        }
+        fprintf(pir_decls_file, "    %%f = fptrunc.f32 %%d\n");
+        fprintf(pir_decls_file, "    ret %%f\n");
+        fprintf(pir_decls_file, ".endproc\n\n");
+        record_defined_proc(tsym, "f32", arity, ptys);
+    }
+    return tsym;
 }
 
 /* String literal interning */
@@ -696,31 +1019,29 @@ void pir_emit_literals(FILE *out) {
     for (litp = litpool; litp < lastlit; ++litp) {
         char *lname;
         int t = litp->littype;
+        int align;
         if (litp->lituse <= 0) continue;
         lname = lit_name(litp);
         if (pir_is_global_emitted(lname)) continue;
         pir_mark_global_emitted(lname);
 
-        fprintf(out, ".rodata @%s, align %d\n", lname, pir_type_align(t));
+        align = pir_type_align(t);
+        if (t == TYCHAR && halign && hsize > align && (hsize & (hsize - 1)) == 0)
+            align = hsize;
+
+        fprintf(out, ".rodata @%s, align %d\n", lname, align);
         switch (t) {
             case TYINT1:
             case TYLOGICAL1:
-                fprintf(out, "    .i8 %ld\n", (long)litp->litval.litival);
-                break;
             case TYSHORT:
             case TYLOGICAL2:
-                fprintf(out, "    .i16 %ld\n", (long)litp->litval.litival);
-                break;
             case TYLONG:
             case TYLOGICAL:
-                if (uselonglong)
-                    fprintf(out, "    .i64 %ld\n", (long)litp->litval.litival);
-                else
-                    fprintf(out, "    .i32 %ld\n", (long)litp->litval.litival);
+                pir_emit_int_data_item(out, t, (long long)litp->litval.litival);
                 break;
-#ifdef TYQUAD
+#if defined(TYQUAD) && !defined(NO_LONG_LONG)
             case TYQUAD:
-                fprintf(out, "    .i64 %lld\n", (long long)litp->litval.litival2[0]);
+                pir_emit_int_data_item(out, t, (long long)litp->litval.litqval);
                 break;
 #endif
             case TYREAL:
@@ -747,11 +1068,31 @@ void pir_emit_literals(FILE *out) {
                 pir_emit_float_lit(out, TYDREAL, litp->cds[1], litp->litval.litdval[1]);
                 fprintf(out, "\n");
                 break;
-            case TYCHAR:
+            case TYCHAR: {
+                long len = (long)litp->litval.litival2[0];
+                long blanks = (long)litp->litval.litival2[1];
+                if (len < 0) len = 0;
+                if (blanks < 0) blanks = 0;
                 fprintf(out, "    .bytes ");
-                pir_emit_escaped_bytes(out, litp->cds[0] ? litp->cds[0] : "", (long)litp->litval.litival);
+                if (len + blanks > 0) {
+                    char *buf = (char *)malloc((size_t)(len + blanks));
+                    if (!buf) Fatal("pir: out of memory");
+                    if (len > 0) {
+                        if (litp->cds[0])
+                            memcpy(buf, litp->cds[0], (size_t)len);
+                        else
+                            memset(buf, ' ', (size_t)len);
+                    }
+                    if (blanks > 0)
+                        memset(buf + len, ' ', (size_t)blanks);
+                    pir_emit_escaped_bytes(out, buf, len + blanks);
+                    free(buf);
+                } else {
+                    fprintf(out, "0");
+                }
                 fprintf(out, "\n");
                 break;
+            }
             default:
                 fprintf(out, "    .zero 4\n");
                 break;
@@ -769,9 +1110,11 @@ void pir_emit_externs(FILE *out) {
         fprintf(out, ".sig @%s (", s->name);
         for (j = 0; j < s->nparams; j++) {
             if (j) fprintf(out, ", ");
-            fprintf(out, "%s", s->param_tys[j]);
+            fprintf(out, "%s%s", s->param_tys[j],
+                    pir_is_signext_ty(s->param_tys[j]) ? " signext" : "");
         }
-        fprintf(out, ") : %s, cc \"c\", nounwind\n", s->ret_ty);
+        fprintf(out, ") : %s, cc \"c\"%s, nounwind\n",
+                s->ret_ty, pir_is_signext_ty(s->ret_ty) ? ", signext" : "");
     }
     if (g_sigs_len) fprintf(out, "\n");
 
@@ -781,17 +1124,20 @@ void pir_emit_externs(FILE *out) {
         fprintf(out, ".proc extern @%s (", e->name);
         for (j = 0; j < e->nparams; j++) {
             if (j) fprintf(out, ", ");
-            fprintf(out, "%s", e->param_tys[j]);
+            fprintf(out, "%s%s", e->param_tys[j],
+                    pir_is_signext_ty(e->param_tys[j]) ? " signext" : "");
         }
-        fprintf(out, ") : %s, cc \"c\", nounwind%s\n",
-                e->ret_ty, e->is_readonly ? ", readonly" : "");
+        fprintf(out, ") : %s, cc \"c\"%s, nounwind%s\n",
+                e->ret_ty,
+                pir_is_signext_ty(e->ret_ty) ? ", signext" : "",
+                e->is_readonly ? ", readonly" : "");
     }
     if (g_extern_len) fprintf(out, "\n");
 }
 
 void pir_emit_main_alias(FILE *out, const char *alias) {
     if (!alias || !*alias) return;
-    fprintf(out, ".proc export @%s () : i32, cc \"c\", nounwind\n", alias);
+    fprintf(out, ".proc export @%s () : i32, cc \"c\", signext, nounwind\n", alias);
     fprintf(out, "entry:\n");
     fprintf(out, "    %%r = call @MAIN__ () [nounwind]\n");
     fprintf(out, "    ret 0\n");
@@ -803,14 +1149,16 @@ void pir_emit_main_alias(FILE *out, const char *alias) {
  * ========================================================================= */
 
 typedef enum PirLocalKind {
-    LOC_PARAM_SCALAR,    /* SSA ptr noalias param %a_<name> */
-    LOC_PARAM_ARRAY,     /* alloca ptr %pa_<name> initialized from %a_<name> */
-    LOC_PARAM_PROC,      /* SSA ptr param %a_<name> */
-    LOC_PARAM_VAL,       /* SSA scalar param %l_<name> (ftnlen, n__) */
-    LOC_ALLOCA_SCALAR,   /* alloca <T> %v_<name> */
-    LOC_ALLOCA_BYTES,    /* alloca.ptr <N>, align <A> %v_<name> */
-    LOC_ALLOCA_STRUCT,   /* alloca @<Struct> %v_<name> */
-    LOC_STATIC_GLOBAL    /* module-private .data/@rodata @<gsym> */
+    LOC_PARAM_SCALAR,        /* SSA ptr noalias param %a_<name> */
+    LOC_PARAM_ARRAY,         /* alloca ptr %pa_<name> initialized from %a_<name> */
+    LOC_PARAM_PROC,          /* SSA ptr param %a_<name> */
+    LOC_PARAM_VAL,           /* SSA scalar param %l_<name> (ftnlen, n__) */
+    LOC_ALLOCA_SCALAR,       /* alloca <T> %v_<name> */
+    LOC_ALLOCA_BYTES,        /* alloca.ptr <N>, align <A> %v_<name> */
+    LOC_ALLOCA_STRUCT,       /* alloca @<Struct> %v_<name> */
+    LOC_STATIC_GLOBAL,       /* module-private .data/@rodata @<gsym> */
+    LOC_ASSIGNED_FMT,        /* stack alloca ptr %fmt_<fvarname> */
+    LOC_ASSIGNED_FMT_STATIC  /* static .data @__f77_p<seq>_fmtvar_<fvarname> */
 } PirLocalKind;
 
 typedef struct PirLocal {
@@ -818,7 +1166,7 @@ typedef struct PirLocal {
     Namep np;            /* optional Namep */
     PirLocalKind kind;
     int ftype;
-    char pir_ref[128];   /* "%a_x", "%pa_x", "%v_x", or "@__f77_p1_x" */
+    char pir_ref[128];   /* "%a_x", "%pa_x", "%v_x", "%fmt_x", or "@__f77_p1_x" */
     char struct_ty[32];  /* for LOC_ALLOCA_STRUCT / static IO block */
     char pir_ty[16];     /* for LOC_PARAM_VAL / LOC_ALLOCA_SCALAR */
 } PirLocal;
@@ -860,8 +1208,9 @@ static struct {
     size_t locals_len;
     size_t locals_cap;
 
-    PirCtrlFrame ctrl[256];
+    PirCtrlFrame *ctrl;
     int ctrl_top;
+    int ctrl_cap;
 
     /* Prolog conditional block stack (for multi-entry array arg adjustment) */
     int prolog_if_end;
@@ -883,6 +1232,20 @@ static void proc_reset(FILE *out) {
     P.prolog_if_end = -1;
 }
 
+static PirCtrlFrame *ctrl_push(void) {
+    PirCtrlFrame *f;
+    if (P.ctrl_top == P.ctrl_cap) {
+        int nc = P.ctrl_cap ? P.ctrl_cap * 2 : 64;
+        PirCtrlFrame *nf = (PirCtrlFrame *)realloc(P.ctrl, (size_t)nc * sizeof(PirCtrlFrame));
+        if (!nf) Fatal("pir: out of memory");
+        P.ctrl = nf;
+        P.ctrl_cap = nc;
+    }
+    f = &P.ctrl[P.ctrl_top++];
+    memset(f, 0, sizeof(*f));
+    return f;
+}
+
 static void add_local(const PirLocal *loc) {
     if (P.locals_len == P.locals_cap) {
         size_t nc = P.locals_cap ? P.locals_cap * 2 : 64;
@@ -893,15 +1256,22 @@ static void add_local(const PirLocal *loc) {
     P.locals[P.locals_len++] = *loc;
 }
 
+static int is_assigned_fmt_kind(PirLocalKind k) {
+    return k == LOC_ASSIGNED_FMT || k == LOC_ASSIGNED_FMT_STATIC;
+}
+
 static PirLocal *find_local_by_np(Namep np) {
     size_t i;
     if (!np) return NULL;
     for (i = 0; i < P.locals_len; i++) {
-        if (P.locals[i].np == np) return &P.locals[i];
+        if (!is_assigned_fmt_kind(P.locals[i].kind) && P.locals[i].np == np)
+            return &P.locals[i];
     }
     if (np->cvarname) {
         for (i = 0; i < P.locals_len; i++) {
-            if (strcmp(P.locals[i].name, np->cvarname) == 0) return &P.locals[i];
+            if (!is_assigned_fmt_kind(P.locals[i].kind) &&
+                strcmp(P.locals[i].name, np->cvarname) == 0)
+                return &P.locals[i];
         }
     }
     return NULL;
@@ -911,9 +1281,38 @@ static PirLocal *find_local_by_name(const char *name) {
     size_t i;
     if (!name) return NULL;
     for (i = 0; i < P.locals_len; i++) {
-        if (strcmp(P.locals[i].name, name) == 0) return &P.locals[i];
+        if (!is_assigned_fmt_kind(P.locals[i].kind) &&
+            strcmp(P.locals[i].name, name) == 0)
+            return &P.locals[i];
     }
     return NULL;
+}
+
+static PirLocal *find_assigned_fmt_by_name(const char *name) {
+    size_t i;
+    if (!name) return NULL;
+    for (i = 0; i < P.locals_len; i++) {
+        if (is_assigned_fmt_kind(P.locals[i].kind) &&
+            strcmp(P.locals[i].name, name) == 0)
+            return &P.locals[i];
+    }
+    return NULL;
+}
+
+static PirLocal *find_assigned_fmt_addr(Addrp ap) {
+    const char *id;
+    size_t len;
+    if (!ap || ap->vtype != TYCHAR) return NULL;
+    if (ap->uname_tag == UNAM_IDENT)
+        id = ap->user.ident;
+    else if (ap->uname_tag == UNAM_CHARP)
+        id = ap->user.Charp;
+    else
+        return NULL;
+    if (!id) return NULL;
+    len = strlen(id);
+    if (len <= 4 || strcmp(id + len - 4, "_fmt") != 0) return NULL;
+    return find_assigned_fmt_by_name(id);
 }
 
 static int new_tmp_id(void) { return P.next_tmp++; }
@@ -964,21 +1363,36 @@ static void emit_open_internal_lbl(int id) {
  * Type Conversions & Boolean Coercion in PIR
  * ========================================================================= */
 
+/* Format a cast instruction operand, appending `: <ty>` only when not already typed. */
+static void emit_cast_operand(PirVal v, char *buf, size_t cap) {
+    if (v.text[0] == '%' || v.text[0] == '@' ||
+        strcmp(v.text, "null") == 0 ||
+        strncmp(v.text, "f16:", 4) == 0 ||
+        strncmp(v.text, "f32:", 4) == 0 ||
+        strncmp(v.text, "f64:", 4) == 0) {
+        snprintf(buf, cap, "%s", v.text);
+    } else {
+        snprintf(buf, cap, "%s: %s", v.text, v.ty);
+    }
+}
+
 static PirVal emit_cast(PirVal v, const char *dst_ty) {
     PirVal r;
+    char op_buf[160];
     if (strcmp(v.ty, dst_ty) == 0) return v;
     if (strcmp(dst_ty, "void") == 0) return make_val("", "void");
     ensure_block_open();
+    emit_cast_operand(v, op_buf, sizeof(op_buf));
 
     /* ptr <-> int */
     if (strcmp(v.ty, "ptr") == 0 && pir_is_int_ty(dst_ty)) {
         r = new_tmp_val(dst_ty);
         if (strcmp(dst_ty, "i8") == 0 || strcmp(dst_ty, "i16") == 0) {
             PirVal ip = new_tmp_val("iptr");
-            fprintf(P.out, "    %s = ptrtoint.iptr %s\n", ip.text, v.text);
+            fprintf(P.out, "    %s = ptrtoint.iptr %s\n", ip.text, op_buf);
             fprintf(P.out, "    %s = icvt_s.%s %s\n", r.text, dst_ty, ip.text);
         } else {
-            fprintf(P.out, "    %s = ptrtoint.%s %s\n", r.text, dst_ty, v.text);
+            fprintf(P.out, "    %s = ptrtoint.%s %s\n", r.text, dst_ty, op_buf);
         }
         return r;
     }
@@ -987,10 +1401,10 @@ static PirVal emit_cast(PirVal v, const char *dst_ty) {
         r = new_tmp_val("ptr");
         if (strcmp(v.ty, "i8") == 0 || strcmp(v.ty, "i16") == 0) {
             PirVal ip = new_tmp_val("iptr");
-            fprintf(P.out, "    %s = icvt_s.iptr %s\n", ip.text, v.text);
+            fprintf(P.out, "    %s = icvt_s.iptr %s\n", ip.text, op_buf);
             fprintf(P.out, "    %s = inttoptr.ptr %s\n", r.text, ip.text);
         } else {
-            fprintf(P.out, "    %s = inttoptr.ptr %s\n", r.text, v.text);
+            fprintf(P.out, "    %s = inttoptr.ptr %s\n", r.text, op_buf);
         }
         return r;
     }
@@ -1002,20 +1416,11 @@ static PirVal emit_cast(PirVal v, const char *dst_ty) {
         r = new_tmp_val(dst_ty);
         if (sb == 0 || db == 0) {
             /* Involves iptr: use portable icvt_s */
-            if (v.text[0] != '%')
-                fprintf(P.out, "    %s = icvt_s.%s %s: %s\n", r.text, dst_ty, v.text, v.ty);
-            else
-                fprintf(P.out, "    %s = icvt_s.%s %s\n", r.text, dst_ty, v.text);
+            fprintf(P.out, "    %s = icvt_s.%s %s\n", r.text, dst_ty, op_buf);
         } else if (db > sb) {
-            if (v.text[0] != '%')
-                fprintf(P.out, "    %s = sext.%s %s: %s\n", r.text, dst_ty, v.text, v.ty);
-            else
-                fprintf(P.out, "    %s = sext.%s %s\n", r.text, dst_ty, v.text);
+            fprintf(P.out, "    %s = sext.%s %s\n", r.text, dst_ty, op_buf);
         } else {
-            if (v.text[0] != '%')
-                fprintf(P.out, "    %s = trunc.%s %s: %s\n", r.text, dst_ty, v.text, v.ty);
-            else
-                fprintf(P.out, "    %s = trunc.%s %s\n", r.text, dst_ty, v.text);
+            fprintf(P.out, "    %s = trunc.%s %s\n", r.text, dst_ty, op_buf);
         }
         return r;
     }
@@ -1023,37 +1428,24 @@ static PirVal emit_cast(PirVal v, const char *dst_ty) {
     /* int -> fp */
     if (pir_is_int_ty(v.ty) && pir_is_fp_ty(dst_ty)) {
         r = new_tmp_val(dst_ty);
-        if (v.text[0] != '%')
-            fprintf(P.out, "    %s = sitofp.%s %s: %s\n", r.text, dst_ty, v.text, v.ty);
-        else
-            fprintf(P.out, "    %s = sitofp.%s %s\n", r.text, dst_ty, v.text);
+        fprintf(P.out, "    %s = sitofp.%s %s\n", r.text, dst_ty, op_buf);
         return r;
     }
 
     /* fp -> int */
     if (pir_is_fp_ty(v.ty) && pir_is_int_ty(dst_ty)) {
         r = new_tmp_val(dst_ty);
-        if (v.text[0] != '%')
-            fprintf(P.out, "    %s = fptosi.%s %s: %s\n", r.text, dst_ty, v.text, v.ty);
-        else
-            fprintf(P.out, "    %s = fptosi.%s %s\n", r.text, dst_ty, v.text);
+        fprintf(P.out, "    %s = fptosi.%s %s\n", r.text, dst_ty, op_buf);
         return r;
     }
 
     /* fp <-> fp */
     if (pir_is_fp_ty(v.ty) && pir_is_fp_ty(dst_ty)) {
         r = new_tmp_val(dst_ty);
-        if (strcmp(dst_ty, "f64") == 0) {
-            if (v.text[0] != '%')
-                fprintf(P.out, "    %s = fpext.f64 %s: %s\n", r.text, v.text, v.ty);
-            else
-                fprintf(P.out, "    %s = fpext.f64 %s\n", r.text, v.text);
-        } else {
-            if (v.text[0] != '%')
-                fprintf(P.out, "    %s = fptrunc.f32 %s: %s\n", r.text, v.text, v.ty);
-            else
-                fprintf(P.out, "    %s = fptrunc.f32 %s\n", r.text, v.text);
-        }
+        if (strcmp(dst_ty, "f64") == 0)
+            fprintf(P.out, "    %s = fpext.f64 %s\n", r.text, op_buf);
+        else
+            fprintf(P.out, "    %s = fptrunc.f32 %s\n", r.text, op_buf);
         return r;
     }
 
@@ -1079,13 +1471,15 @@ static PirVal emit_to_bool_i8(PirVal v) {
 }
 
 static PirVal emit_bool_to_int(PirVal b, const char *dst_ty) {
+    char op_buf[160];
     if (strcmp(dst_ty, "i8") == 0) return b;
     PirVal r = new_tmp_val(dst_ty);
+    emit_cast_operand(b, op_buf, sizeof(op_buf));
     ensure_block_open();
     if (strcmp(dst_ty, "iptr") == 0)
-        fprintf(P.out, "    %s = icvt_u.iptr %s\n", r.text, b.text);
+        fprintf(P.out, "    %s = icvt_u.iptr %s\n", r.text, op_buf);
     else
-        fprintf(P.out, "    %s = zext.%s %s\n", r.text, dst_ty, b.text);
+        fprintf(P.out, "    %s = zext.%s %s\n", r.text, dst_ty, op_buf);
     return r;
 }
 
@@ -1107,7 +1501,8 @@ static PirVal emit_local_addr(PirLocal *loc, int *out_is_val_param) {
             return make_val(loc->pir_ref, "ptr");
         case LOC_PARAM_ARRAY:
             r = new_tmp_val("ptr");
-            fprintf(P.out, "    %s = load.ptr %s, align 8\n", r.text, loc->pir_ref);
+            fprintf(P.out, "    %s = load.ptr %s, align %d\n",
+                    r.text, loc->pir_ref, pir_ptr_align());
             return r;
         case LOC_PARAM_VAL:
             if (out_is_val_param) *out_is_val_param = 1;
@@ -1115,8 +1510,10 @@ static PirVal emit_local_addr(PirLocal *loc, int *out_is_val_param) {
         case LOC_ALLOCA_SCALAR:
         case LOC_ALLOCA_BYTES:
         case LOC_ALLOCA_STRUCT:
+        case LOC_ASSIGNED_FMT:
             return make_val(loc->pir_ref, "ptr");
         case LOC_STATIC_GLOBAL:
+        case LOC_ASSIGNED_FMT_STATIC:
             r = new_tmp_val("ptr");
             fprintf(P.out, "    %s = addr %s\n", r.text, loc->pir_ref);
             return r;
@@ -1137,7 +1534,7 @@ static PirVal emit_iptr_expr(expptr e) {
     if (!e) return make_val("0", "iptr");
     if (ISICON(e)) {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%ld", (long)e->constblock.Const.ci);
+        snprintf(buf, sizeof(buf), "%lld", const_int_val(&e->constblock));
         return make_val(buf, "iptr");
     }
     if (e->tag == TEXPR) {
@@ -1161,12 +1558,24 @@ static PirVal emit_ptr_offset_expr(PirVal base, expptr off_expr) {
     PirVal offv, r;
     if (!off_expr) return base;
     if (ISICON(off_expr)) {
-        return emit_ptr_offset_const(base, (long)off_expr->constblock.Const.ci);
+        return emit_ptr_offset_const(base, (long)const_int_val(&off_expr->constblock));
     }
     offv = emit_iptr_expr(off_expr);
     ensure_block_open();
     r = new_tmp_val("ptr");
     fprintf(P.out, "    %s = ptr_add.iptr %s, %s\n", r.text, base.text, offv.text);
+    return r;
+}
+
+static PirVal emit_proc_sym_addr(const char *sym_name, int ftype) {
+    PirVal r;
+    int arity = !forcedouble ? real_builtin_wrapper_arity(sym_name) : 0;
+    const char *target = arity > 0 ? ensure_real_builtin_thunk(sym_name, arity) : sym_name;
+    if (arity == 0)
+        ensure_extern_proc_sym(sym_name, ftype);
+    ensure_block_open();
+    r = new_tmp_val("ptr");
+    fprintf(P.out, "    %s = addr @%s\n", r.text, target);
     return r;
 }
 
@@ -1195,18 +1604,10 @@ static PirVal emit_name_addr(Namep np, int *out_is_val_param) {
         }
         if (np->vstg == STGEXT) {
             Extsym *es = &extsymtab[np->vardesc.varno];
-            ensure_extern_proc_sym(es->cextname, np->vtype);
-            ensure_block_open();
-            r = new_tmp_val("ptr");
-            fprintf(P.out, "    %s = addr @%s\n", r.text, es->cextname);
-            return r;
+            return emit_proc_sym_addr(es->cextname, np->vtype);
         }
         if (np->vstg == STGINTR) {
-            ensure_extern_proc_sym(np->cvarname, np->vtype);
-            ensure_block_open();
-            r = new_tmp_val("ptr");
-            fprintf(P.out, "    %s = addr @%s\n", r.text, np->cvarname);
-            return r;
+            return emit_proc_sym_addr(np->cvarname, np->vtype);
         }
     }
 
@@ -1237,11 +1638,7 @@ static PirVal emit_name_addr(Namep np, int *out_is_val_param) {
     /* Fallback: check if this is an implicit external proc */
     if (np->vstg == STGEXT) {
         Extsym *es = &extsymtab[np->vardesc.varno];
-        ensure_extern_proc_sym(es->cextname, np->vtype);
-        ensure_block_open();
-        r = new_tmp_val("ptr");
-        fprintf(P.out, "    %s = addr @%s\n", r.text, es->cextname);
-        return r;
+        return emit_proc_sym_addr(es->cextname, np->vtype);
     }
 
     errstr("pir_emit: unresolved variable '%s'", np->fvarname ? np->fvarname : "?");
@@ -1275,8 +1672,10 @@ static PirVal emit_ident_addr(const char *raw_id, int vtype, int vstg, int *out_
             sz = 1;
         else if (strncmp(tn, "shortint)", 9) == 0 || strncmp(tn, "shortlogical)", 13) == 0)
             sz = 2;
-        else if (strncmp(tn, "integer)", 8) == 0 || strncmp(tn, "logical)", 8) == 0)
+        else if (strncmp(tn, "integer)", 8) == 0)
             sz = uselonglong ? 8 : 4;
+        else if (strncmp(tn, "logical)", 8) == 0)
+            sz = (tylog == TYLOGICAL2) ? 2 : (uselonglong ? 8 : 4);
         else if (strncmp(tn, "longint)", 8) == 0 || strncmp(tn, "doublereal)", 11) == 0 ||
                  strncmp(tn, "complex)", 8) == 0)
             sz = 8;
@@ -1329,7 +1728,7 @@ static PirVal emit_ident_addr(const char *raw_id, int vtype, int vstg, int *out_
         return r;
     }
 
-    /* Look up in per-procedure locals (covers new_vars, ret_val, STGLENG, io_N, *_fmt) */
+    /* Look up in per-procedure locals (covers new_vars, ret_val, STGLENG, io_N) */
     loc = find_local_by_name(s);
     if (loc) return emit_local_addr(loc, out_is_val_param);
 
@@ -1385,23 +1784,35 @@ static PirVal emit_addrblock_addr(Addrp ap, int *out_is_val_param) {
             }
             break;
         }
-        case UNAM_IDENT:
-            base = emit_ident_addr(ap->user.ident, ap->vtype, ap->vstg, out_is_val_param);
+        case UNAM_IDENT: {
+            PirLocal *floc = find_assigned_fmt_addr(ap);
+            if (floc)
+                base = emit_local_addr(floc, out_is_val_param);
+            else
+                base = emit_ident_addr(ap->user.ident, ap->vtype, ap->vstg, out_is_val_param);
             break;
-        case UNAM_CHARP:
-            base = emit_ident_addr(ap->user.Charp, ap->vtype, ap->vstg, out_is_val_param);
+        }
+        case UNAM_CHARP: {
+            PirLocal *floc = find_assigned_fmt_addr(ap);
+            if (floc)
+                base = emit_local_addr(floc, out_is_val_param);
+            else
+                base = emit_ident_addr(ap->user.Charp, ap->vtype, ap->vstg, out_is_val_param);
             break;
+        }
         case UNAM_EXTERN: {
             Extsym *es = &extsymtab[ap->memno];
-            if (es->extstg != STGCOMMON)
-                ensure_extern_proc_sym(es->cextname, ap->vtype);
-            ensure_block_open();
-            base = new_tmp_val("ptr");
-            fprintf(P.out, "    %s = addr @%s\n", base.text, es->cextname);
+            if (es->extstg != STGCOMMON) {
+                base = emit_proc_sym_addr(es->cextname, ap->vtype);
+            } else {
+                ensure_block_open();
+                base = new_tmp_val("ptr");
+                fprintf(P.out, "    %s = addr @%s\n", base.text, es->cextname);
+            }
             break;
         }
         case UNAM_CONST: {
-            if (ap->vstg == STGMEMNO) {
+            if ((ap->vstg == STGMEMNO || ap->vstg == STGCONST) && ap->memno != BAD_MEMNO) {
                 struct Literal *litp, *lastlit = litpool + nliterals;
                 for (litp = litpool; litp < lastlit; ++litp) {
                     if (litp->litnum == ap->memno) break;
@@ -1411,13 +1822,13 @@ static PirVal emit_addrblock_addr(Addrp ap, int *out_is_val_param) {
                     ensure_block_open();
                     base = new_tmp_val("ptr");
                     fprintf(P.out, "    %s = addr @%s\n", base.text, lit_name(litp));
-                } else {
-                    base = make_val("null", "ptr");
+                    break;
                 }
-            } else if (ap->vtype == TYCHAR) {
+            }
+            if (ap->vtype == TYCHAR) {
                 const char *sym = emit_rodata_str(
                     ap->user.Const.ccp,
-                    ap->vleng && ISICON(ap->vleng) ? ap->vleng->constblock.Const.ci : 0,
+                    ap->vleng && ISICON(ap->vleng) ? (long)const_int_val(&ap->vleng->constblock) : 0,
                     ap->user.Const.ccp1.blanks, 1);
                 ensure_block_open();
                 base = new_tmp_val("ptr");
@@ -1437,14 +1848,14 @@ static PirVal emit_addrblock_addr(Addrp ap, int *out_is_val_param) {
 
     /* Apply memoffset for non-COMMON/non-EQUIV */
     if (!is_common_or_equiv && ap->memoffset) {
-        if (!ISICON(ap->memoffset) || ap->memoffset->constblock.Const.ci != 0) {
+        if (!ISICON(ap->memoffset) || const_int_val(&ap->memoffset->constblock) != 0) {
             if (ap->vtype == TYADDR) {
                 /* f2c scales TYADDR offsets by SZADDR (4); use portable elem_ptr ptr */
                 long elem_idx = 0;
                 PirVal r = new_tmp_val("ptr");
                 ensure_block_open();
                 if (ISICON(ap->memoffset)) {
-                    elem_idx = (long)ap->memoffset->constblock.Const.ci / typesize[TYADDR];
+                    elem_idx = (long)(const_int_val(&ap->memoffset->constblock) / typesize[TYADDR]);
                     fprintf(P.out, "    %s = elem_ptr ptr, %s, %ld\n", r.text, base.text, elem_idx);
                 } else {
                     PirVal offv = emit_iptr_expr(ap->memoffset);
@@ -1478,7 +1889,8 @@ static PirVal emit_lvalue(expptr e, int *out_is_val_param) {
             return emit_addrblock_addr(&e->addrblock, out_is_val_param);
         case TEXPR:
             if (e->exprblock.opcode == OPWHATSIN || e->exprblock.opcode == OPIDENTITY ||
-                (e->exprblock.opcode == OPCONV && e->exprblock.vtype == TYCHAR))
+                (e->exprblock.opcode == OPCONV && e->exprblock.vtype == TYCHAR &&
+                 e->exprblock.leftp && e->exprblock.leftp->headblock.vtype == TYCHAR))
                 return emit_lvalue(e->exprblock.leftp, out_is_val_param);
             if (e->exprblock.opcode == OPCOMMA) {
                 (void)emit_rvalue(e->exprblock.leftp);
@@ -1492,7 +1904,7 @@ static PirVal emit_lvalue(expptr e, int *out_is_val_param) {
                 const char *sym = emit_rodata_str(
                     e->constblock.Const.ccp,
                     e->constblock.vleng && ISICON(e->constblock.vleng)
-                        ? e->constblock.vleng->constblock.Const.ci : 0,
+                        ? (long)const_int_val(&e->constblock.vleng->constblock) : 0,
                     e->constblock.Const.ccp1.blanks, 1);
                 PirVal r = new_tmp_val("ptr");
                 ensure_block_open();
@@ -1522,7 +1934,17 @@ static PirVal emit_const(Constp cp) {
             snprintf(buf, sizeof(buf), "%ld", (long)(int16_t)cp->Const.ci);
             return make_val(buf, "i16");
         case TYLONG:
+            if (uselonglong) {
+                snprintf(buf, sizeof(buf), "%lld", (long long)cp->Const.ci);
+                return make_val(buf, "i64");
+            }
+            snprintf(buf, sizeof(buf), "%ld", (long)(int32_t)cp->Const.ci);
+            return make_val(buf, "i32");
         case TYLOGICAL:
+            if (tylog == TYLOGICAL2) {
+                snprintf(buf, sizeof(buf), "%ld", (long)(int16_t)cp->Const.ci);
+                return make_val(buf, "i16");
+            }
             if (uselonglong) {
                 snprintf(buf, sizeof(buf), "%lld", (long long)cp->Const.ci);
                 return make_val(buf, "i64");
@@ -1534,24 +1956,16 @@ static PirVal emit_const(Constp cp) {
             snprintf(buf, sizeof(buf), "%lld", (long long)cp->Const.cq);
             return make_val(buf, "i64");
 #endif
-        case TYREAL: {
-            float fv = (float)(cp->vstg ? parse_fortran_float(cp->Const.cds[0]) : cp->Const.cd[0]);
-            uint32_t bits = 0;
-            memcpy(&bits, &fv, sizeof(bits));
-            snprintf(buf, sizeof(buf), "f32:0x%08x", (unsigned)bits);
+        case TYREAL:
+            format_float_lit(buf, sizeof(buf), TYREAL, cp->vstg ? cp->Const.cds[0] : NULL, cp->Const.cd[0]);
             return make_val(buf, "f32");
-        }
-        case TYDREAL: {
-            double dv = cp->vstg ? parse_fortran_float(cp->Const.cds[0]) : cp->Const.cd[0];
-            uint64_t bits = 0;
-            memcpy(&bits, &dv, sizeof(bits));
-            snprintf(buf, sizeof(buf), "f64:0x%016llx", (unsigned long long)bits);
+        case TYDREAL:
+            format_float_lit(buf, sizeof(buf), TYDREAL, cp->vstg ? cp->Const.cds[0] : NULL, cp->Const.cd[0]);
             return make_val(buf, "f64");
-        }
         case TYCHAR: {
             const char *sym = emit_rodata_str(
                 cp->Const.ccp,
-                cp->vleng && ISICON(cp->vleng) ? cp->vleng->constblock.Const.ci : 0,
+                cp->vleng && ISICON(cp->vleng) ? (long)const_int_val(&cp->vleng->constblock) : 0,
                 cp->Const.ccp1.blanks, 1);
             PirVal r = new_tmp_val("ptr");
             ensure_block_open();
@@ -1570,6 +1984,38 @@ static PirVal emit_const(Constp cp) {
 /* =========================================================================
  * Call Emission (Direct, Indirect, Intrinsics, Fortran By-Ref & C By-Val)
  * ========================================================================= */
+
+typedef struct CallArgBuf {
+    PirVal *vals;
+    expptr *exprs;
+    int len;
+    int cap;
+} CallArgBuf;
+
+static void callarg_push(CallArgBuf *buf, PirVal val, const char *ty_override, expptr expr) {
+    if (buf->len == buf->cap) {
+        int nc = buf->cap ? buf->cap * 2 : 16;
+        PirVal *nv = (PirVal *)realloc(buf->vals, (size_t)nc * sizeof(PirVal));
+        expptr *ne = (expptr *)realloc(buf->exprs, (size_t)nc * sizeof(expptr));
+        if (!nv || !ne) Fatal("pir: out of memory");
+        buf->vals = nv;
+        buf->exprs = ne;
+        buf->cap = nc;
+    }
+    if (ty_override)
+        snprintf(val.ty, sizeof(val.ty), "%s", ty_override);
+    buf->vals[buf->len] = val;
+    buf->exprs[buf->len] = expr;
+    buf->len++;
+}
+
+static void callarg_free(CallArgBuf *buf) {
+    free(buf->vals);
+    free(buf->exprs);
+    buf->vals = NULL;
+    buf->exprs = NULL;
+    buf->len = buf->cap = 0;
+}
 
 static int is_callee_builtin(expptr name) {
     chainp cp;
@@ -1591,9 +2037,7 @@ static PirVal emit_call_expr(Exprp e) {
     chainp arglist = args_node ? args_node->listblock.listp : NULL;
     chainp cp;
 
-    PirVal arg_vals[MAX_SIG_PARAMS];
-    const char *arg_tys[MAX_SIG_PARAMS];
-    int nargs = 0;
+    CallArgBuf args = {NULL, NULL, 0, 0};
 
     int is_direct = 0;
     const char *direct_name = NULL;
@@ -1627,22 +2071,18 @@ static PirVal emit_call_expr(Exprp e) {
         if (arglist) {
             expptr rv = (expptr)arglist->datap;
             arglist = arglist->nextp;
-            arg_vals[nargs] = emit_lvalue(rv, NULL);
-            arg_tys[nargs] = "ptr";
-            nargs++;
+            callarg_push(&args, emit_lvalue(rv, NULL), "ptr", rv);
         }
     }
 
     /* Evaluate call arguments */
-    for (cp = arglist; cp && nargs < MAX_SIG_PARAMS; cp = cp->nextp) {
+    for (cp = arglist; cp; cp = cp->nextp) {
         expptr q = (expptr)cp->datap;
         if (!q) continue;
 
         /* I/O block */
         if (q->tag == TADDR && q->addrblock.vtype > TYERROR) {
-            arg_vals[nargs] = emit_lvalue(q, NULL);
-            arg_tys[nargs] = "ptr";
-            nargs++;
+            callarg_push(&args, emit_lvalue(q, NULL), "ptr", q);
             continue;
         }
 
@@ -1653,79 +2093,64 @@ static PirVal emit_call_expr(Exprp e) {
         /* Procedure passed as argument */
         if (q->headblock.vclass == CLPROC &&
             !(q->tag == TNAME && q->nameblock.vprocclass == PTHISPROC)) {
-            arg_vals[nargs] = emit_lvalue(q, NULL);
-            arg_tys[nargs] = "ptr";
-            nargs++;
+            callarg_push(&args, emit_lvalue(q, NULL), "ptr", q);
             continue;
         }
 
         if ((q->tag == TADDR || q->tag == TNAME) &&
             (byvalue || q->headblock.vstg != STGREG)) {
             if (q->headblock.vtype == TYCHAR) {
-                arg_vals[nargs] = emit_lvalue(q, NULL);
-                arg_tys[nargs] = "ptr";
-                nargs++;
+                callarg_push(&args, emit_lvalue(q, NULL), "ptr", q);
             } else if (byvalue) {
                 if (ISCOMPLEX(q->headblock.vtype)) {
-                    arg_vals[nargs] = emit_lvalue(q, NULL);
-                    arg_tys[nargs] = "ptr";
+                    callarg_push(&args, emit_lvalue(q, NULL), "ptr", q);
                 } else {
                     PirVal av = emit_rvalue(q);
-                    if (q->headblock.vtype == TYREAL && is_direct && is_readonly_libm(direct_name))
+                    if (q->headblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
                         av = emit_cast(av, "f64");
-                    arg_vals[nargs] = av;
-                    arg_tys[nargs] = arg_vals[nargs].ty;
+                    callarg_push(&args, av, NULL, q);
                 }
-                nargs++;
             } else {
                 /* Fortran pass-by-reference, except STGLENG (character length) */
                 int is_val_p = 0;
                 PirVal lv = emit_lvalue(q, &is_val_p);
                 if (is_val_p || q->headblock.vstg == STGLENG) {
                     lv = emit_cast(lv, pir_ftnlen_ty());
-                    arg_vals[nargs] = lv;
-                    arg_tys[nargs] = arg_vals[nargs].ty;
+                    callarg_push(&args, lv, NULL, q);
                 } else {
-                    arg_vals[nargs] = lv;
-                    arg_tys[nargs] = "ptr";
+                    callarg_push(&args, lv, "ptr", q);
                 }
-                nargs++;
             }
         } else if (q->tag == TCONST) {
             if (q->constblock.vtype == TYCHAR) {
-                arg_vals[nargs] = emit_const(&q->constblock);
-                arg_tys[nargs] = "ptr";
+                callarg_push(&args, emit_const(&q->constblock), "ptr", q);
             } else if (!byvalue && q->constblock.vtype == TYLONG) {
                 /* String length constant (ftnlen) */
                 PirVal cv = emit_cast(emit_const(&q->constblock), pir_ftnlen_ty());
-                arg_vals[nargs] = cv;
-                arg_tys[nargs] = arg_vals[nargs].ty;
+                callarg_push(&args, cv, NULL, q);
             } else {
                 PirVal cv = emit_const(&q->constblock);
-                if (byvalue && q->constblock.vtype == TYREAL && is_direct && is_readonly_libm(direct_name))
+                if (byvalue && q->constblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
                     cv = emit_cast(cv, "f64");
-                arg_vals[nargs] = cv;
-                arg_tys[nargs] = arg_vals[nargs].ty;
+                callarg_push(&args, cv, NULL, q);
             }
-            nargs++;
         } else {
             /* Computed expression (OPCOMMA_ARG -> ptr, OPADDR -> ptr, OPCHARCAST -> ptr,
                ftnlen arithmetic -> i32, byvalue math arg -> f64/i32, etc.) */
             PirVal ev = emit_rvalue(q);
             if (!byvalue && pir_is_int_ty(ev.ty) && strcmp(ev.ty, pir_ftnlen_ty()) != 0)
                 ev = emit_cast(ev, pir_ftnlen_ty());
-            else if (byvalue && q->headblock.vtype == TYREAL && is_direct && is_readonly_libm(direct_name))
+            else if (byvalue && q->headblock.vtype == TYREAL && is_direct && is_libm_double_arg_fn(direct_name))
                 ev = emit_cast(ev, "f64");
-            arg_vals[nargs] = ev;
-            arg_tys[nargs] = arg_vals[nargs].ty;
-            nargs++;
+            callarg_push(&args, ev, NULL, q);
         }
     }
 
     /* Fast path: emit PIR native fsqrt.f64 directly for sqrt(x)! */
-    if (is_direct && byvalue && nargs == 1 && strcmp(direct_name, "sqrt") == 0) {
-        PirVal x = emit_cast(arg_vals[0], "f64");
+    if (is_direct && byvalue && args.len == 1 && strcmp(direct_name, "sqrt") == 0) {
+        PirVal x = emit_cast(args.vals[0], "f64");
         PirVal r = new_tmp_val("f64");
+        callarg_free(&args);
         ensure_block_open();
         fprintf(P.out, "    %s = fsqrt.f64 %s\n", r.text, x.text);
         if (ftype == TYREAL && !forcedouble) return emit_cast(r, "f32");
@@ -1733,47 +2158,65 @@ static PirVal emit_call_expr(Exprp e) {
     }
 
     /* Fast path: inline d_imag / r_imag directly (strictly IEEE-754 exact load of .i field) */
-    if (is_direct && nargs == 1 && strcmp(arg_tys[0], "ptr") == 0 &&
+    if (is_direct && args.len == 1 && strcmp(args.vals[0].ty, "ptr") == 0 &&
         (strcmp(direct_name, "d_imag") == 0 || strcmp(direct_name, "r_imag") == 0)) {
         int is_d = (direct_name[0] == 'd');
         const char *fty = is_d ? "f64" : "f32";
         int off = is_d ? 8 : 4;
-        PirVal ip = emit_ptr_offset_const(arg_vals[0], off);
+        int al = pir_mem_align(args.exprs[0], fty);
+        PirVal ip = emit_ptr_offset_const(args.vals[0], off);
         PirVal r = new_tmp_val(fty);
+        callarg_free(&args);
         ensure_block_open();
-        fprintf(P.out, "    %s = load.%s %s, align %d\n", r.text, fty, ip.text, off);
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", r.text, fty, ip.text, al);
         if (!is_d && forcedouble) return emit_cast(r, "f64");
         return r;
     }
 
     /* Fast path: inline d_cnjg / r_cnjg directly (strictly IEEE-754 exact: load both, negate .i, store) */
-    if (is_direct && nargs == 2 &&
-        strcmp(arg_tys[0], "ptr") == 0 && strcmp(arg_tys[1], "ptr") == 0 &&
+    if (is_direct && args.len == 2 &&
+        strcmp(args.vals[0].ty, "ptr") == 0 && strcmp(args.vals[1].ty, "ptr") == 0 &&
         (strcmp(direct_name, "d_cnjg") == 0 || strcmp(direct_name, "r_cnjg") == 0)) {
         int is_d = (direct_name[0] == 'd');
         const char *fty = is_d ? "f64" : "f32";
         int off = is_d ? 8 : 4;
-        PirVal src_im_p = emit_ptr_offset_const(arg_vals[1], off);
-        PirVal dst_im_p = emit_ptr_offset_const(arg_vals[0], off);
+        int al_dst = pir_mem_align(args.exprs[0], fty);
+        int al_src = pir_mem_align(args.exprs[1], fty);
+        PirVal dst_p = args.vals[0];
+        PirVal src_p = args.vals[1];
+        PirVal src_im_p = emit_ptr_offset_const(src_p, off);
+        PirVal dst_im_p = emit_ptr_offset_const(dst_p, off);
         PirVal re = new_tmp_val(fty);
         PirVal im = new_tmp_val(fty);
         PirVal nim = new_tmp_val(fty);
+        callarg_free(&args);
         ensure_block_open();
-        fprintf(P.out, "    %s = load.%s %s, align %d\n", re.text, fty, arg_vals[1].text, off);
-        fprintf(P.out, "    %s = load.%s %s, align %d\n", im.text, fty, src_im_p.text, off);
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", re.text, fty, src_p.text, al_src);
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", im.text, fty, src_im_p.text, al_src);
         fprintf(P.out, "    %s = fneg.%s %s\n", nim.text, fty, im.text);
-        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, re.text, arg_vals[0].text, off);
-        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, nim.text, dst_im_p.text, off);
+        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, re.text, dst_p.text, al_dst);
+        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, nim.text, dst_im_p.text, al_dst);
         return make_val("", "void");
     }
 
     /* Emit direct or indirect call */
     {
         const char *ret_ty = pir_ret_ty(ftype, builtin);
+        int is_s_rnge = (is_direct && strcmp(direct_name, "s_rnge") == 0);
+        const char **arg_tys = NULL;
         int i;
         PirVal res = make_val("", ret_ty);
 
+        if (args.len > 0) {
+            arg_tys = (const char **)malloc((size_t)args.len * sizeof(const char *));
+            if (!arg_tys) Fatal("pir: out of memory");
+            for (i = 0; i < args.len; i++)
+                arg_tys[i] = args.vals[i].ty;
+        }
+
         /* Special cases: standard libf2c I/O & string & complex helpers */
+        if (is_s_rnge)
+            ret_ty = "i32";
         if (is_direct && strcmp(direct_name, "s_stop") == 0)
             ret_ty = "void";
         if (is_direct && (strcmp(direct_name, "s_copy") == 0 ||
@@ -1806,21 +2249,30 @@ static PirVal emit_call_expr(Exprp e) {
         }
 
         if (is_direct) {
-            const char *sig_override = record_call_target(direct_name, ret_ty, nargs, arg_tys);
+            const char *sig_override = record_call_target(direct_name, ret_ty, args.len, arg_tys);
             if (sig_override)
                 fprintf(P.out, "call @%s : @%s (", direct_name, sig_override);
             else
                 fprintf(P.out, "call @%s (", direct_name);
         } else {
-            const char *sig_name = intern_sig(ret_ty, nargs, arg_tys);
+            const char *sig_name = intern_sig(ret_ty, args.len, arg_tys);
             fprintf(P.out, "call_indirect @%s, %s(", sig_name, fn_ptr.text);
         }
 
-        for (i = 0; i < nargs; i++) {
+        for (i = 0; i < args.len; i++) {
             if (i) fprintf(P.out, ", ");
-            fprintf(P.out, "%s", arg_vals[i].text);
+            fprintf(P.out, "%s", args.vals[i].text);
         }
         fprintf(P.out, ") [nounwind]\n");
+
+        free(arg_tys);
+        callarg_free(&args);
+
+        if (is_s_rnge) {
+            const char *want_ty = pir_ret_ty(ftype, builtin);
+            if (strcmp(want_ty, "void") != 0 && strcmp(want_ty, res.ty) != 0)
+                res = emit_cast(res, want_ty);
+        }
 
         /* If expression result is TYREAL and callee returned f64, keep f64 if forcedouble,
            otherwise convert if needed on consumer side */
@@ -1846,6 +2298,38 @@ static const char *common_arith_ty(const char *a, const char *b, int expr_ftype)
     return "i8";
 }
 
+/* Guard shift against PIR's modulo-bit-width shift semantics when count >= bits. */
+static PirVal emit_guarded_shift(PirVal lv, PirVal raw_rv, const char *ty, int is_right) {
+    int bits = pir_int_bits(ty);
+    PirVal sh_rv = emit_cast(raw_rv, ty);
+    if (bits <= 0) {
+        PirVal r = new_tmp_val(ty);
+        ensure_block_open();
+        fprintf(P.out, "    %s = %s.%s %s, %s\n", r.text, is_right ? "sar" : "shl", ty, lv.text, sh_rv.text);
+        return r;
+    }
+    {
+        int rbits = pir_int_bits(raw_rv.ty);
+        const char *cmp_ty = (rbits > bits) ? raw_rv.ty : ty;
+        PirVal cmp_rv = (rbits > bits) ? raw_rv : sh_rv;
+        PirVal ok = new_tmp_val("i8");
+        PirVal sh = new_tmp_val(ty);
+        PirVal res = new_tmp_val(ty);
+        ensure_block_open();
+        fprintf(P.out, "    %s = cmp_lt_u.%s %s, %d\n", ok.text, cmp_ty, cmp_rv.text, bits);
+        if (!is_right) {
+            fprintf(P.out, "    %s = shl.%s %s, %s\n", sh.text, ty, lv.text, sh_rv.text);
+            fprintf(P.out, "    %s = select.%s %s, %s, 0\n", res.text, ty, ok.text, sh.text);
+        } else {
+            PirVal sgn = new_tmp_val(ty);
+            fprintf(P.out, "    %s = sar.%s %s, %s\n", sh.text, ty, lv.text, sh_rv.text);
+            fprintf(P.out, "    %s = sar.%s %s, %d\n", sgn.text, ty, lv.text, bits - 1);
+            fprintf(P.out, "    %s = select.%s %s, %s, %s\n", res.text, ty, ok.text, sh.text, sgn.text);
+        }
+        return res;
+    }
+}
+
 /* Emit compound assignment or pre-inc/dec (including prolog pointer adjustments!) */
 static PirVal emit_compound_assign(Exprp e) {
     unsigned int op = e->opcode;
@@ -1859,6 +2343,7 @@ static PirVal emit_compound_assign(Exprp e) {
         if (loc && loc->kind == LOC_PARAM_ARRAY) {
             PirVal cur, off, bytes, negb, adj;
             long elem_sz = (np->vtype == TYCHAR) ? 1 : typesize[(int)np->vtype];
+            int pal = pir_ptr_align();
             off = emit_cast(emit_rvalue(rp), "iptr");
             ensure_block_open();
             if (elem_sz != 1) {
@@ -1870,11 +2355,11 @@ static PirVal emit_compound_assign(Exprp e) {
             negb = new_tmp_val("iptr");
             fprintf(P.out, "    %s = neg.iptr %s\n", negb.text, bytes.text);
             cur = new_tmp_val("ptr");
-            fprintf(P.out, "    %s = load.ptr %s, align 8\n", cur.text, loc->pir_ref);
+            fprintf(P.out, "    %s = load.ptr %s, align %d\n", cur.text, loc->pir_ref, pal);
             adj = new_tmp_val("ptr");
             /* No [inbounds] because Fortran 1-based adjusted pointer points before element 0 */
             fprintf(P.out, "    %s = ptr_add.iptr %s, %s\n", adj.text, cur.text, negb.text);
-            fprintf(P.out, "    store.ptr %s, %s, align 8\n", adj.text, loc->pir_ref);
+            fprintf(P.out, "    store.ptr %s, %s, align %d\n", adj.text, loc->pir_ref, pal);
             return adj;
         }
     }
@@ -1882,13 +2367,21 @@ static PirVal emit_compound_assign(Exprp e) {
     {
         PirVal lptr = emit_lvalue(lp, NULL);
         const char *lty = pir_scalar_ty(lp->headblock.vtype);
-        int al = pir_scalar_align(lty);
+        int al = pir_mem_align(lp, lty);
         PirVal oldv = new_tmp_val(lty);
-        PirVal rv, res;
+        PirVal raw_rv, rv, res;
         int is_fp = pir_is_fp_ty(lty);
 
         ensure_block_open();
         fprintf(P.out, "    %s = load.%s %s, align %d\n", oldv.text, lty, lptr.text, al);
+
+        if (op == OPLSHIFTEQ || op == OPRSHIFTEQ) {
+            raw_rv = emit_rvalue(rp);
+            res = emit_guarded_shift(oldv, raw_rv, lty, op == OPRSHIFTEQ);
+            ensure_block_open();
+            fprintf(P.out, "    store.%s %s, %s, align %d\n", lty, res.text, lptr.text, al);
+            return res;
+        }
 
         if (op == OPPREINC || op == OPPREDEC) {
             rv = make_val(is_fp ? "1.0" : "1", lty);
@@ -1915,12 +2408,6 @@ static PirVal emit_compound_assign(Exprp e) {
                 break;
             case OPMODEQ:
                 fprintf(P.out, "    %s = rem_s.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            case OPLSHIFTEQ:
-                fprintf(P.out, "    %s = shl.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
-                break;
-            case OPRSHIFTEQ:
-                fprintf(P.out, "    %s = sar.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
                 break;
             case OPBITANDEQ:
                 fprintf(P.out, "    %s = and.%s %s, %s\n", res.text, lty, oldv.text, rv.text);
@@ -1960,7 +2447,7 @@ static PirVal emit_rvalue(expptr e) {
                 PirVal r = new_tmp_val(ty);
                 ensure_block_open();
                 fprintf(P.out, "    %s = load.%s %s, align %d\n",
-                        r.text, ty, addr.text, pir_scalar_align(ty));
+                        r.text, ty, addr.text, pir_mem_align(e, ty));
                 return r;
             }
         }
@@ -1969,8 +2456,17 @@ static PirVal emit_rvalue(expptr e) {
             Addrp ap = &e->addrblock;
             int is_val_p = 0;
             PirVal addr;
-            if (ap->uname_tag == UNAM_CONST && ap->vstg == STGCONST) {
-                return emit_const((Constp)ap);
+            if (ap->uname_tag == UNAM_CONST && ap->vstg == STGCONST &&
+                !ISCOMPLEX(ap->vtype) && ap->vtype != TYCHAR) {
+                struct Constblock tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                tmp.tag = TCONST;
+                tmp.vtype = ap->vtype;
+                tmp.vclass = ap->vclass;
+                tmp.vstg = ap->user.kludge.vstg1;
+                tmp.vleng = ap->vleng;
+                tmp.Const = ap->user.Const;
+                return emit_const(&tmp);
             }
             addr = emit_addrblock_addr(ap, &is_val_p);
             if (is_val_p) return addr;
@@ -1981,14 +2477,12 @@ static PirVal emit_rvalue(expptr e) {
             if (ap->uname_tag == UNAM_IDENT && strncmp(ap->user.ident, "fmt_", 4) == 0)
                 return addr;
             /* Assigned format variable (<v>_fmt) holds a `ptr` inside its slot! */
-            if (ap->vtype == TYCHAR && ap->uname_tag == UNAM_IDENT) {
-                size_t len = strlen(ap->user.ident);
-                if (len > 4 && strcmp(ap->user.ident + len - 4, "_fmt") == 0) {
-                    PirVal r = new_tmp_val("ptr");
-                    ensure_block_open();
-                    fprintf(P.out, "    %s = load.ptr %s, align 8\n", r.text, addr.text);
-                    return r;
-                }
+            if (find_assigned_fmt_addr(ap) != NULL) {
+                PirVal r = new_tmp_val("ptr");
+                ensure_block_open();
+                fprintf(P.out, "    %s = load.ptr %s, align %d\n",
+                        r.text, addr.text, pir_ptr_align());
+                return r;
             }
             if (ap->vtype == TYCHAR || ISCOMPLEX(ap->vtype) || ap->vtype > TYERROR)
                 return addr;
@@ -1997,7 +2491,7 @@ static PirVal emit_rvalue(expptr e) {
                 PirVal r = new_tmp_val(ty);
                 ensure_block_open();
                 fprintf(P.out, "    %s = load.%s %s, align %d\n",
-                        r.text, ty, addr.text, pir_scalar_align(ty));
+                        r.text, ty, addr.text, pir_mem_align(e, ty));
                 return r;
             }
         }
@@ -2026,7 +2520,7 @@ static PirVal emit_rvalue(expptr e) {
                         PirVal r = new_tmp_val(ty);
                         ensure_block_open();
                         fprintf(P.out, "    %s = load.%s %s, align %d\n",
-                                r.text, ty, addr.text, pir_scalar_align(ty));
+                                r.text, ty, addr.text, pir_mem_align(lp, ty));
                         return r;
                     }
                 }
@@ -2049,16 +2543,13 @@ static PirVal emit_rvalue(expptr e) {
 
                 case OPASSIGN: {
                     /* Special case: assigned format variable `i_fmt = fmt_10` */
-                    if (lp->tag == TADDR && lp->addrblock.vtype == TYCHAR &&
-                        lp->addrblock.uname_tag == UNAM_IDENT) {
-                        size_t n = strlen(lp->addrblock.user.ident);
-                        if (n > 4 && strcmp(lp->addrblock.user.ident + n - 4, "_fmt") == 0) {
-                            PirVal lptr = emit_lvalue(lp, NULL);
-                            PirVal rptr = emit_lvalue(rp, NULL);
-                            ensure_block_open();
-                            fprintf(P.out, "    store.ptr %s, %s, align 8\n", rptr.text, lptr.text);
-                            return rptr;
-                        }
+                    if (lp->tag == TADDR && find_assigned_fmt_addr(&lp->addrblock) != NULL) {
+                        PirVal lptr = emit_lvalue(lp, NULL);
+                        PirVal rptr = emit_lvalue(rp, NULL);
+                        ensure_block_open();
+                        fprintf(P.out, "    store.ptr %s, %s, align %d\n",
+                                rptr.text, lptr.text, pir_ptr_align());
+                        return rptr;
                     }
                     /* 1-byte CHARACTER*1 assignment (from putcheq) */
                     if (lp->headblock.vtype == TYCHAR) {
@@ -2068,14 +2559,17 @@ static PirVal emit_rvalue(expptr e) {
                         fprintf(P.out, "    store.i8 %s, %s, align 1\n", rv.text, lptr.text);
                         return rv;
                     }
-                    /* Complex / Double Complex copy assignment */
+                    /* Complex / Double Complex copy assignment (memmove handles EQUIVALENCE overlap) */
                     if (ISCOMPLEX(lp->headblock.vtype)) {
                         PirVal lptr = emit_lvalue(lp, NULL);
                         PirVal rptr = emit_lvalue(rp, NULL);
                         int sz = (lp->headblock.vtype == TYDCOMPLEX) ? 16 : 8;
-                        int al = (lp->headblock.vtype == TYDCOMPLEX) ? 8 : 4;
+                        const char *fty = (lp->headblock.vtype == TYDCOMPLEX) ? "f64" : "f32";
+                        int al_l = pir_mem_align(lp, fty);
+                        int al_r = pir_mem_align(rp, fty);
+                        int al = al_l < al_r ? al_l : al_r;
                         ensure_block_open();
-                        fprintf(P.out, "    memcpy %s, %s, %d, align %d\n",
+                        fprintf(P.out, "    memmove %s, %s, %d, align %d\n",
                                 lptr.text, rptr.text, sz, al);
                         return lptr;
                     }
@@ -2087,7 +2581,7 @@ static PirVal emit_rvalue(expptr e) {
                         rv = emit_cast(rv, lty);
                         ensure_block_open();
                         fprintf(P.out, "    store.%s %s, %s, align %d\n",
-                                lty, rv.text, lptr.text, pir_scalar_align(lty));
+                                lty, rv.text, lptr.text, pir_mem_align(lp, lty));
                         return rv;
                     }
                 }
@@ -2097,7 +2591,8 @@ static PirVal emit_rvalue(expptr e) {
                     PirVal lptr = emit_lvalue(lp, NULL);
                     PirVal rptr = emit_lvalue(rp, NULL);
                     ensure_block_open();
-                    fprintf(P.out, "    store.ptr %s, %s, align 8\n", rptr.text, lptr.text);
+                    fprintf(P.out, "    store.ptr %s, %s, align %d\n",
+                            rptr.text, lptr.text, pir_ptr_align());
                     return rptr;
                 }
 
@@ -2120,19 +2615,40 @@ static PirVal emit_rvalue(expptr e) {
                     const char *dst_ty = pir_scalar_ty(ex->vtype);
                     if (!lp) return make_val("0", dst_ty);
 
-                    /* ICHAR / character*1 -> integer (unsigned byte load!) */
-                    if (lt == TYCHAR) {
-                        PirVal cptr = emit_lvalue(lp, NULL);
-                        PirVal b = new_tmp_val("i8");
-                        /* TYCHAR rvalue (e.g. putchcmp/putcheq): zero-extend to i32 so
-                           signed comparisons match unsigned char ASCII ordering */
-                        const char *char_dst = (ex->vtype == TYCHAR) ? "i32" : dst_ty;
+                    /* CHAR(int_expr): convert integer to unsigned byte, zero-extended to i32 */
+                    if (ex->vtype == TYCHAR && lt != TYCHAR) {
+                        PirVal b = emit_cast(emit_rvalue(lp), "i8");
+                        char op_buf[160];
+                        PirVal z = new_tmp_val("i32");
+                        emit_cast_operand(b, op_buf, sizeof(op_buf));
                         ensure_block_open();
-                        fprintf(P.out, "    %s = load.i8 %s, align 1\n", b.text, cptr.text);
+                        fprintf(P.out, "    %s = zext.i32 %s\n", z.text, op_buf);
+                        return z;
+                    }
+                    /* ICHAR / character*1 -> integer (unsigned byte load or unwrapped CHAR(expr)) */
+                    if (lt == TYCHAR) {
+                        const char *char_dst = (ex->vtype == TYCHAR) ? "i32" : dst_ty;
+                        PirVal b;
+                        if (lp->tag == TEXPR && lp->exprblock.opcode == OPCONV &&
+                            lp->exprblock.vtype == TYCHAR && lp->exprblock.leftp &&
+                            lp->exprblock.leftp->headblock.vtype != TYCHAR) {
+                            b = emit_cast(emit_rvalue(lp->exprblock.leftp), "i8");
+                        } else {
+                            PirVal cptr = emit_lvalue(lp, NULL);
+                            b = new_tmp_val("i8");
+                            ensure_block_open();
+                            fprintf(P.out, "    %s = load.i8 %s, align 1\n", b.text, cptr.text);
+                        }
                         if (strcmp(char_dst, "i8") == 0) return b;
                         {
+                            char op_buf[160];
                             PirVal z = new_tmp_val(char_dst);
-                            fprintf(P.out, "    %s = zext.%s %s\n", z.text, char_dst, b.text);
+                            emit_cast_operand(b, op_buf, sizeof(op_buf));
+                            ensure_block_open();
+                            if (strcmp(char_dst, "iptr") == 0)
+                                fprintf(P.out, "    %s = icvt_u.iptr %s\n", z.text, op_buf);
+                            else
+                                fprintf(P.out, "    %s = zext.%s %s\n", z.text, char_dst, op_buf);
                             return z;
                         }
                     }
@@ -2143,7 +2659,7 @@ static PirVal emit_rvalue(expptr e) {
                         PirVal rv = new_tmp_val(rty);
                         ensure_block_open();
                         fprintf(P.out, "    %s = load.%s %s, align %d\n",
-                                rv.text, rty, cptr.text, pir_scalar_align(rty));
+                                rv.text, rty, cptr.text, pir_mem_align(lp, rty));
                         return emit_cast(rv, dst_ty);
                     }
                     return emit_cast(emit_rvalue(lp), dst_ty);
@@ -2244,16 +2760,12 @@ static PirVal emit_rvalue(expptr e) {
 
                 case OPBITOR:
                 case OPBITAND:
-                case OPBITXOR:
-                case OPLSHIFT:
-                case OPRSHIFT: {
+                case OPBITXOR: {
                     PirVal lv = emit_rvalue(lp);
                     PirVal rv = emit_rvalue(rp);
                     const char *ty = common_arith_ty(lv.ty, rv.ty, ex->vtype);
                     const char *mnem = (op == OPBITOR) ? "or"
-                                     : (op == OPBITAND) ? "and"
-                                     : (op == OPBITXOR) ? "xor"
-                                     : (op == OPLSHIFT) ? "shl" : "sar";
+                                     : (op == OPBITAND) ? "and" : "xor";
                     PirVal r;
                     lv = emit_cast(lv, ty);
                     rv = emit_cast(rv, ty);
@@ -2263,9 +2775,20 @@ static PirVal emit_rvalue(expptr e) {
                     return r;
                 }
 
+                case OPLSHIFT:
+                case OPRSHIFT: {
+                    PirVal lv = emit_rvalue(lp);
+                    PirVal raw_rv = emit_rvalue(rp);
+                    const char *ty = common_arith_ty(lv.ty, raw_rv.ty, ex->vtype);
+                    lv = emit_cast(lv, ty);
+                    return emit_guarded_shift(lv, raw_rv, ty, op == OPRSHIFT);
+                }
+
                 case OPBITTEST: {
                     PirVal lv = emit_rvalue(lp);
-                    PirVal rv = emit_cast(emit_rvalue(rp), lv.ty);
+                    PirVal raw_rv = emit_rvalue(rp);
+                    int bits = pir_int_bits(lv.ty);
+                    PirVal rv = emit_cast(raw_rv, lv.ty);
                     PirVal sh = new_tmp_val(lv.ty);
                     PirVal m = new_tmp_val(lv.ty);
                     PirVal b;
@@ -2273,6 +2796,17 @@ static PirVal emit_rvalue(expptr e) {
                     fprintf(P.out, "    %s = shr.%s %s, %s\n", sh.text, lv.ty, lv.text, rv.text);
                     fprintf(P.out, "    %s = and.%s %s, 1\n", m.text, lv.ty, sh.text);
                     b = emit_to_bool_i8(m);
+                    if (bits > 0) {
+                        int rbits = pir_int_bits(raw_rv.ty);
+                        const char *cmp_ty = (rbits > bits) ? raw_rv.ty : lv.ty;
+                        PirVal cmp_rv = (rbits > bits) ? raw_rv : rv;
+                        PirVal ok = new_tmp_val("i8");
+                        PirVal gb = new_tmp_val("i8");
+                        ensure_block_open();
+                        fprintf(P.out, "    %s = cmp_lt_u.%s %s, %d\n", ok.text, cmp_ty, cmp_rv.text, bits);
+                        fprintf(P.out, "    %s = and.i8 %s, %s\n", gb.text, b.text, ok.text);
+                        b = gb;
+                    }
                     return emit_bool_to_int(b, pir_scalar_ty(ex->vtype));
                 }
 
@@ -2448,7 +2982,8 @@ void pir_prolog_if_begin(Namep q) {
     if (loc && loc->kind == LOC_PARAM_ARRAY) {
         ptrv = new_tmp_val("ptr");
         ensure_block_open();
-        fprintf(P.out, "    %s = load.ptr %s, align 8\n", ptrv.text, loc->pir_ref);
+        fprintf(P.out, "    %s = load.ptr %s, align %d\n",
+                ptrv.text, loc->pir_ref, pir_ptr_align());
     } else if (loc) {
         ptrv = emit_local_addr(loc, NULL);
     } else {
@@ -2535,6 +3070,15 @@ static void emit_proc_formats(void) {
     }
 }
 
+static void emit_ptr_sym_offset(FILE *out, const char *sym_ref, long tot) {
+    if (tot > 0)
+        fprintf(out, "    .ptr %s + %ld\n", sym_ref, tot);
+    else if (tot < 0)
+        fprintf(out, "    .ptr %s - %ld\n", sym_ref, labs(tot));
+    else
+        fprintf(out, "    .ptr %s\n", sym_ref);
+}
+
 /* Resolve a static pointer expression inside an iob_list field initializer */
 static void emit_iob_ptr_field(FILE *out, const char *f) {
     const char *p = f;
@@ -2557,8 +3101,15 @@ static void emit_iob_ptr_field(FILE *out, const char *f) {
     }
 
     /* Strip optional C cast prefix like "(char *)" and "&" */
-    if (strncmp(p, "(char *)", 8) == 0) p += 8;
+    if (*p == '(') {
+        const char *rp = strchr(p, ')');
+        if (rp) p = rp + 1;
+    }
     while (*p == ' ') p++;
+    if (strcmp(p, "0") == 0) {
+        fprintf(out, "    .ptr null\n");
+        return;
+    }
     if (*p == '&') p++;
 
     /* Format string label */
@@ -2568,29 +3119,31 @@ static void emit_iob_ptr_field(FILE *out, const char *f) {
         return;
     }
 
-    /* Optional "+offset" suffix */
+    /* Optional "+offset" or "-offset" suffix */
     {
         char bname[96];
         long off = 0;
-        const char *plus = strchr(p, '+');
+        const char *sign = strchr(p, '+');
         PirLocal *loc;
-        if (plus) {
-            size_t bl = (size_t)(plus - p);
+        if (!sign) sign = strchr(p, '-');
+        if (sign) {
+            size_t bl = (size_t)(sign - p);
+            while (bl > 0 && p[bl - 1] == ' ') bl--;
             if (bl >= sizeof(bname)) bl = sizeof(bname) - 1;
             memcpy(bname, p, bl);
             bname[bl] = '\0';
-            off = atol(plus + 1);
+            off = (*sign == '+') ? atol(sign + 1) : atol(sign);
         } else {
             snprintf(bname, sizeof(bname), "%s", p);
         }
 
         loc = find_local_by_name(bname);
-        if (loc && loc->kind == LOC_STATIC_GLOBAL) {
-            if (off != 0)
-                fprintf(out, "    .ptr %s + %ld\n", loc->pir_ref, off);
-            else
-                fprintf(out, "    .ptr %s\n", loc->pir_ref);
-            return;
+        if (loc) {
+            if (loc->kind == LOC_STATIC_GLOBAL) {
+                emit_ptr_sym_offset(out, loc->pir_ref, off);
+                return;
+            }
+            fatalstr("pir_emit: static I/O block references non-static local '%s'", bname);
         }
 
         /* Check COMMON block reference "<comm><curno>.<var>" */
@@ -2604,10 +3157,8 @@ static void emit_iob_ptr_field(FILE *out, const char *f) {
                     if (np && np->vstg == STGCOMMON && strcmp(np->cvarname, vname) == 0) {
                         Extsym *comm = &extsymtab[np->vardesc.varno];
                         long tot = (long)np->voffset + off;
-                        if (tot != 0)
-                            fprintf(out, "    .ptr @%s + %ld\n", comm->cextname, tot);
-                        else
-                            fprintf(out, "    .ptr @%s\n", comm->cextname);
+                        snprintf(gsym, sizeof(gsym), "@%s", comm->cextname);
+                        emit_ptr_sym_offset(out, gsym, tot);
                         return;
                     }
                 }
@@ -2623,20 +3174,15 @@ static void emit_iob_ptr_field(FILE *out, const char *f) {
                     if (np->vstg == STGCOMMON) {
                         Extsym *comm = &extsymtab[np->vardesc.varno];
                         long tot = (long)np->voffset + off;
-                        if (tot != 0)
-                            fprintf(out, "    .ptr @%s + %ld\n", comm->cextname, tot);
-                        else
-                            fprintf(out, "    .ptr @%s\n", comm->cextname);
+                        snprintf(gsym, sizeof(gsym), "@%s", comm->cextname);
+                        emit_ptr_sym_offset(out, gsym, tot);
                         return;
                     }
                     if (np->vstg == STGEQUIV) {
                         long tot = (long)np->voffset + off;
-                        if (tot != 0)
-                            fprintf(out, "    .ptr @__f77_p%d_eqv_%d + %ld\n",
-                                    pir_proc_seq, np->vardesc.varno, tot);
-                        else
-                            fprintf(out, "    .ptr @__f77_p%d_eqv_%d\n",
-                                    pir_proc_seq, np->vardesc.varno);
+                        snprintf(gsym, sizeof(gsym), "@__f77_p%d_eqv_%d",
+                                 pir_proc_seq, np->vardesc.varno);
+                        emit_ptr_sym_offset(out, gsym, tot);
                         return;
                     }
                 }
@@ -2644,7 +3190,7 @@ static void emit_iob_ptr_field(FILE *out, const char *f) {
         }
     }
 
-    fprintf(out, "    .ptr null\n");
+    fatalstr("pir_emit: unresolved static I/O block pointer '%s'", (char *)f);
 }
 
 static void emit_proc_ioblocks(void) {
@@ -2673,11 +3219,11 @@ static void emit_proc_ioblocks(void) {
         {
             char *str_syms[32];
             memset(str_syms, 0, sizeof(str_syms));
-            for (i = 0; flds[i].name && L->fields[i]; i++) {
-                if (strcmp(flds[i].ty, "ptr") == 0 && L->fields[i][0] == '"') {
+            for (i = 0; flds[i].name && i < 32; i++) {
+                if (L->fields[i] && strcmp(flds[i].ty, "ptr") == 0 && L->fields[i][0] == '"') {
                     long ulen = 0;
                     char *unesc = unescape_f2c_str(L->fields[i] + 1, &ulen);
-                    str_syms[i] = strdup(emit_rodata_str(unesc, ulen, 0, 1));
+                    str_syms[i] = xstrdup(emit_rodata_str(unesc, ulen, 0, 1));
                     free(unesc);
                 }
             }
@@ -2686,7 +3232,7 @@ static void emit_proc_ioblocks(void) {
             for (i = 0; flds[i].name; i++) {
                 const char *fv = L->fields[i] ? L->fields[i] : "0";
                 if (strcmp(flds[i].ty, "ptr") == 0) {
-                    if (str_syms[i]) {
+                    if (i < 32 && str_syms[i]) {
                         fprintf(pir_decls_file, "    .ptr @%s\n", str_syms[i]);
                         free(str_syms[i]);
                     } else {
@@ -2718,7 +3264,7 @@ static void emit_proc_namelists(chainp nmch) {
     for (entry = hashtab; entry < lasthash; ++entry) {
         char upname[64];
         const char *nsym;
-        char dsym[96], dvsym[96];
+        char dsym[96], dvsym[96], gsym[128];
         int i;
 
         if (!(v = entry->varp) || !v->vnamelist) continue;
@@ -2732,14 +3278,15 @@ static void emit_proc_namelists(chainp nmch) {
         if (v->vdim) {
             struct Dimblock *dp = v->vdim;
             int nd = dp->ndim;
+            const char *fty = pir_ftnlen_ty();
             snprintf(dsym, sizeof(dsym), "__f77_p%d_%s_dims", pir_proc_seq, v->cvarname);
-            fprintf(pir_decls_file, ".rodata @%s, align 4\n", dsym);
-            fprintf(pir_decls_file, "    .%s %d, %ld, %ld",
-                    pir_ftnlen_ty(), nd,
-                    (long)dp->nelt->constblock.Const.ci,
-                    (long)dp->baseoffset->constblock.Const.ci);
+            fprintf(pir_decls_file, ".rodata @%s, align %d\n", dsym, pir_scalar_align(fty));
+            fprintf(pir_decls_file, "    .%s %d, %lld, %lld",
+                    fty, nd,
+                    const_int_val(&dp->nelt->constblock),
+                    const_int_val(&dp->baseoffset->constblock));
             for (i = 0; i < nd - 1; i++)
-                fprintf(pir_decls_file, ", %ld", (long)dp->dims[i].dimsize->constblock.Const.ci);
+                fprintf(pir_decls_file, ", %lld", const_int_val(&dp->dims[i].dimsize->constblock));
             fprintf(pir_decls_file, "\n.enddata\n\n");
         }
 
@@ -2748,17 +3295,11 @@ static void emit_proc_namelists(chainp nmch) {
         fprintf(pir_decls_file, "    .ptr @%s\n", nsym);
         if (v->vstg == STGCOMMON) {
             Extsym *comm = &extsymtab[v->vardesc.varno];
-            if (v->voffset)
-                fprintf(pir_decls_file, "    .ptr @%s + %ld\n", comm->cextname, (long)v->voffset);
-            else
-                fprintf(pir_decls_file, "    .ptr @%s\n", comm->cextname);
+            snprintf(gsym, sizeof(gsym), "@%s", comm->cextname);
+            emit_ptr_sym_offset(pir_decls_file, gsym, (long)v->voffset);
         } else if (v->vstg == STGEQUIV) {
-            if (v->voffset)
-                fprintf(pir_decls_file, "    .ptr @__f77_p%d_eqv_%d + %ld\n",
-                        pir_proc_seq, v->vardesc.varno, (long)v->voffset);
-            else
-                fprintf(pir_decls_file, "    .ptr @__f77_p%d_eqv_%d\n",
-                        pir_proc_seq, v->vardesc.varno);
+            snprintf(gsym, sizeof(gsym), "@__f77_p%d_eqv_%d", pir_proc_seq, v->vardesc.varno);
+            emit_ptr_sym_offset(pir_decls_file, gsym, (long)v->voffset);
         } else {
             PirLocal *loc = find_local_by_np(v);
             fprintf(pir_decls_file, "    .ptr %s\n",
@@ -2768,9 +3309,9 @@ static void emit_proc_namelists(chainp nmch) {
             fprintf(pir_decls_file, "    .ptr @%s\n", dsym);
         else
             fprintf(pir_decls_file, "    .ptr null\n");
-        fprintf(pir_decls_file, "    .i32 %ld\n",
-                v->vtype != TYCHAR ? (long)typeconv[(int)v->vtype]
-                                   : -(long)v->vleng->constblock.Const.ci);
+        fprintf(pir_decls_file, "    .i32 %lld\n",
+                v->vtype != TYCHAR ? (long long)typeconv[(int)v->vtype]
+                                   : (v->vleng && ISICON(v->vleng) ? -const_int_val(&v->vleng->constblock) : -1LL));
         fprintf(pir_decls_file, ".enddata\n\n");
     }
 
@@ -2829,7 +3370,7 @@ static void emit_proc_decls_and_allocas(void) {
 
     /* 3. Uninitialized EQUIVALENCE blocks -> pir_decls_file */
     for (eqv = eqvclass; eqv < lasteqv; eqv++) {
-        if (!eqv->eqvinit && eqv->eqvtop != eqv->eqvbottom) {
+        if (eqv->eqvtop != eqv->eqvbottom) {
             char esym[64];
             long sz = eqv->eqvtop - eqv->eqvbottom;
             if (sz <= 0) sz = 1;
@@ -2853,11 +3394,12 @@ static void emit_proc_decls_and_allocas(void) {
     /* 5. Allocate array parameter pointer slots in entry block (for prolog base adjustment) */
     {
         size_t i;
+        int pal = pir_ptr_align();
         for (i = 0; i < P.locals_len; i++) {
             if (P.locals[i].kind == LOC_PARAM_ARRAY) {
                 fprintf(P.out, "    %s = alloca ptr\n", P.locals[i].pir_ref);
-                fprintf(P.out, "    store.ptr %%a_%s, %s, align 8\n",
-                        P.locals[i].name, P.locals[i].pir_ref);
+                fprintf(P.out, "    store.ptr %%a_%s, %s, align %d\n",
+                        P.locals[i].name, P.locals[i].pir_ref, pal);
             }
         }
     }
@@ -2896,17 +3438,33 @@ static void emit_proc_decls_and_allocas(void) {
         }
 
         if ((io_sty = io_struct_name_by_ftype(Var->vtype)) != NULL) {
+            const IoFieldInfo *flds = io_struct_fields_by_name(io_sty);
+            int fi;
             loc.kind = LOC_ALLOCA_STRUCT;
             snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%v_%s", nm);
             snprintf(loc.struct_ty, sizeof(loc.struct_ty), "%s", io_sty);
             fprintf(P.out, "    %s = alloca @%s\n", loc.pir_ref, io_sty);
+            if (flds) {
+                const char *ity = pir_ftnlen_ty();
+                int ial = pir_scalar_align(ity);
+                int pal = pir_ptr_align();
+                for (fi = 0; flds[fi].name; fi++) {
+                    PirVal fp = new_tmp_val("ptr");
+                    fprintf(P.out, "    %s = field_ptr @%s, %s, %d\n",
+                            fp.text, io_sty, loc.pir_ref, fi);
+                    if (strcmp(flds[fi].ty, "ptr") == 0)
+                        fprintf(P.out, "    store.ptr null, %s, align %d\n", fp.text, pal);
+                    else
+                        fprintf(P.out, "    store.%s 0, %s, align %d\n", ity, fp.text, ial);
+                }
+            }
             add_local(&loc);
             continue;
         }
 
         if (Var->vtype == TYCHAR) {
-            if (Var->vleng && ISICON(Var->vleng) && Var->vleng->constblock.Const.ci > 0) {
-                long k = Var->vleng->constblock.Const.ci;
+            if (Var->vleng && ISICON(Var->vleng) && const_int_val(&Var->vleng->constblock) > 0) {
+                long k = (long)const_int_val(&Var->vleng->constblock);
                 if (Var->ntempelt > 1) k *= Var->ntempelt;
                 loc.kind = LOC_ALLOCA_BYTES;
                 snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%v_%s", nm);
@@ -2951,8 +3509,6 @@ static void emit_proc_decls_and_allocas(void) {
         /* Normal scalar temporary */
         {
             const char *pty = pir_scalar_ty(Var->vtype);
-            if (Var->vtype == TYREAL && forcedouble && strcmp(nm, "ret_val") == 0)
-                pty = "f64";
             loc.kind = LOC_ALLOCA_SCALAR;
             snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%v_%s", nm);
             snprintf(loc.pir_ty, sizeof(loc.pir_ty), "%s", pty);
@@ -2999,7 +3555,7 @@ static void emit_proc_decls_and_allocas(void) {
             snprintf(loc.pir_ref, sizeof(loc.pir_ref), "@%s", gsym);
             add_local(&loc);
 
-            if (stg != STGINIT && !pir_is_global_emitted(gsym)) {
+            if (!pir_is_global_emitted(gsym)) {
                 pir_mark_global_emitted(gsym);
                 fprintf(pir_decls_file, ".data @%s, align %d\n    .zero %ld\n.enddata\n\n",
                         gsym, align, bytes > 0 ? bytes : 1);
@@ -3020,23 +3576,37 @@ static void emit_proc_decls_and_allocas(void) {
         }
     }
 
-    /* 8. Assigned format variables (<name>_fmt) */
+    /* 8. Assigned format variables (<name>_fmt), namespaced distinctly from user variables */
     if (assigned_fmts) {
         chainp cp = assigned_fmts = revchain(assigned_fmts);
+        int pal = pir_ptr_align();
         do {
             Namep np = (Namep)cp->datap;
-            char fname[80];
+            char fname[96];
             PirLocal loc;
             snprintf(fname, sizeof(fname), "%s_fmt", np->fvarname);
-            if (!find_local_by_name(fname)) {
+            if (!find_assigned_fmt_by_name(fname)) {
                 memset(&loc, 0, sizeof(loc));
                 snprintf(loc.name, sizeof(loc.name), "%s", fname);
                 loc.ftype = TYADDR;
-                loc.kind = LOC_ALLOCA_SCALAR;
-                snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%v_%s", fname);
                 strcpy(loc.pir_ty, "ptr");
-                fprintf(P.out, "    %s = alloca ptr\n", loc.pir_ref);
-                fprintf(P.out, "    store.ptr null, %s, align 8\n", loc.pir_ref);
+                if (np->vsave || saveall || !useauto1) {
+                    char gsym[128];
+                    snprintf(gsym, sizeof(gsym), "__f77_p%d_fmtvar_%s",
+                             pir_proc_seq, np->fvarname);
+                    loc.kind = LOC_ASSIGNED_FMT_STATIC;
+                    snprintf(loc.pir_ref, sizeof(loc.pir_ref), "@%s", gsym);
+                    if (!pir_is_global_emitted(gsym)) {
+                        pir_mark_global_emitted(gsym);
+                        fprintf(pir_decls_file, ".data @%s, align %d\n    .ptr null\n.enddata\n\n",
+                                gsym, pal);
+                    }
+                } else {
+                    loc.kind = LOC_ASSIGNED_FMT;
+                    snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%fmt_%s", np->fvarname);
+                    fprintf(P.out, "    %s = alloca ptr\n", loc.pir_ref);
+                    fprintf(P.out, "    store.ptr null, %s, align %d\n", loc.pir_ref, pal);
+                }
                 add_local(&loc);
             }
         } while ((cp = cp->nextp) != NULL);
@@ -3057,10 +3627,11 @@ static void emit_proc_header(int pclass, const char *storage) {
     chainp lengths, args;
     int add_n = (nentry > 1);
     const char *noalias_str = pir_use_noalias ? " noalias" : "";
-    const char *ptys[MAX_SIG_PARAMS];
-    int nparams = 0;
+    StrList ptys = {NULL, 0, 0};
     char full_name[96];
     const char *ret_ty;
+    const char *ftn_ty = pir_ftnlen_ty();
+    const char *ftn_sext = pir_is_signext_ty(ftn_ty) ? " signext" : "";
 
     P.proc_class = pclass;
     P.is_multi_entry = add_n;
@@ -3086,8 +3657,8 @@ static void emit_proc_header(int pclass, const char *storage) {
 
     if (add_n) {
         PirLocal loc;
-        fprintf(P.out, "%%n__: i32");
-        ptys[nparams++] = "i32";
+        fprintf(P.out, "%%n__: i32 signext");
+        strlist_push(&ptys, "i32");
         memset(&loc, 0, sizeof(loc));
         strcpy(loc.name, "n__");
         loc.kind = LOC_PARAM_VAL;
@@ -3097,12 +3668,12 @@ static void emit_proc_header(int pclass, const char *storage) {
     }
 
     if (multitype) {
-        fprintf(P.out, "%s%%ret_val: ptr%s", nparams ? ", " : "", noalias_str);
-        ptys[nparams++] = "ptr";
+        fprintf(P.out, "%s%%ret_val: ptr%s", ptys.len ? ", " : "", noalias_str);
+        strlist_push(&ptys, "ptr");
     } else if (ONEOF(proctype, MSKCOMPLEX | MSKCHAR)) {
         PirLocal loc;
-        fprintf(P.out, "%s%%ret_val: ptr%s", nparams ? ", " : "", noalias_str);
-        ptys[nparams++] = "ptr";
+        fprintf(P.out, "%s%%ret_val: ptr%s", ptys.len ? ", " : "", noalias_str);
+        strlist_push(&ptys, "ptr");
         memset(&loc, 0, sizeof(loc));
         strcpy(loc.name, "ret_val");
         loc.kind = LOC_PARAM_SCALAR;
@@ -3112,14 +3683,14 @@ static void emit_proc_header(int pclass, const char *storage) {
 
         if (proctype == TYCHAR) {
             PirLocal lloc;
-            fprintf(P.out, ", %%ret_val_len: %s", pir_ftnlen_ty());
-            ptys[nparams++] = pir_ftnlen_ty();
+            fprintf(P.out, ", %%ret_val_len: %s%s", ftn_ty, ftn_sext);
+            strlist_push(&ptys, ftn_ty);
             memset(&lloc, 0, sizeof(lloc));
             strcpy(lloc.name, "ret_val_len");
             lloc.kind = LOC_PARAM_VAL;
             lloc.ftype = TYLONG;
             strcpy(lloc.pir_ref, "%ret_val_len");
-            strcpy(lloc.pir_ty, pir_ftnlen_ty());
+            strcpy(lloc.pir_ty, ftn_ty);
             add_local(&lloc);
         }
     }
@@ -3137,14 +3708,14 @@ static void emit_proc_header(int pclass, const char *storage) {
 
         if (arg->vclass == CLPROC) {
             /* Dummy procedure pointer (not data -> no noalias) */
-            fprintf(P.out, "%s%%a_%s: ptr", nparams ? ", " : "", arg->cvarname);
-            ptys[nparams++] = "ptr";
+            fprintf(P.out, "%s%%a_%s: ptr", ptys.len ? ", " : "", arg->cvarname);
+            strlist_push(&ptys, "ptr");
             loc.kind = LOC_PARAM_PROC;
             snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%a_%s", arg->cvarname);
         } else {
             /* Fortran data dummy argument -> aggressive ptr noalias per F77 §15.9.3.6! */
-            fprintf(P.out, "%s%%a_%s: ptr%s", nparams ? ", " : "", arg->cvarname, noalias_str);
-            ptys[nparams++] = "ptr";
+            fprintf(P.out, "%s%%a_%s: ptr%s", ptys.len ? ", " : "", arg->cvarname, noalias_str);
+            strlist_push(&ptys, "ptr");
             if (arg->vdim) {
                 loc.kind = LOC_PARAM_ARRAY;
                 snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%pa_%s", arg->cvarname);
@@ -3160,22 +3731,24 @@ static void emit_proc_header(int pclass, const char *storage) {
         Namep carg = (Namep)args->datap;
         char *lname = new_arg_length(carg);
         PirLocal loc;
-        fprintf(P.out, "%s%%l_%s: %s", nparams ? ", " : "", lname, pir_ftnlen_ty());
-        ptys[nparams++] = pir_ftnlen_ty();
+        fprintf(P.out, "%s%%l_%s: %s%s", ptys.len ? ", " : "", lname, ftn_ty, ftn_sext);
+        strlist_push(&ptys, ftn_ty);
 
         memset(&loc, 0, sizeof(loc));
         snprintf(loc.name, sizeof(loc.name), "%s", lname);
         loc.kind = LOC_PARAM_VAL;
         loc.ftype = TYLONG;
         snprintf(loc.pir_ref, sizeof(loc.pir_ref), "%%l_%s", lname);
-        snprintf(loc.pir_ty, sizeof(loc.pir_ty), "%s", pir_ftnlen_ty());
+        snprintf(loc.pir_ty, sizeof(loc.pir_ty), "%s", ftn_ty);
         add_local(&loc);
     }
 
-    fprintf(P.out, ") : %s, cc \"c\", nounwind\n", ret_ty);
+    fprintf(P.out, ") : %s, cc \"c\"%s, nounwind\n",
+            ret_ty, pir_is_signext_ty(ret_ty) ? ", signext" : "");
     fprintf(P.out, "entry:\n");
 
-    record_defined_proc(full_name, ret_ty, nparams, ptys);
+    record_defined_proc(full_name, ret_ty, ptys.len, ptys.items);
+    free(ptys.items);
     frchain(&lengths);
 
     emit_proc_decls_and_allocas();
@@ -3189,6 +3762,8 @@ void pir_emit_entry_wrappers(FILE *out) {
     chainp args, lengths;
     int i, k, mt, nL, type;
     const char *noalias_str = pir_use_noalias ? " noalias" : "";
+    const char *ftn_ty = pir_ftnlen_ty();
+    const char *ftn_sext = pir_is_signext_ty(ftn_ty) ? " signext" : "";
 
     if (!e || !e->enamep) return;
 
@@ -3208,8 +3783,7 @@ void pir_emit_entry_wrappers(FILE *out) {
     snprintf(base, sizeof(base), "%s0_", e->enamep->cvarname);
 
     do {
-        const char *ptys[MAX_SIG_PARAMS];
-        int nparams = 0;
+        StrList ptys = {NULL, 0, 0};
         const char *wret;
         const char *bret;
 
@@ -3222,27 +3796,29 @@ void pir_emit_entry_wrappers(FILE *out) {
         fprintf(out, "\n.proc export @%s (", np->cvarname);
         if (ONEOF(type, MSKCOMPLEX | MSKCHAR)) {
             fprintf(out, "%%ret_val: ptr%s", noalias_str);
-            ptys[nparams++] = "ptr";
+            strlist_push(&ptys, "ptr");
             if (type == TYCHAR) {
-                fprintf(out, ", %%ret_val_len: %s", pir_ftnlen_ty());
-                ptys[nparams++] = pir_ftnlen_ty();
+                fprintf(out, ", %%ret_val_len: %s%s", ftn_ty, ftn_sext);
+                strlist_push(&ptys, ftn_ty);
             }
         }
         for (args = e->arglist; args; args = args->nextp) {
             Namep ap = (Namep)args->datap;
             if (!ap) continue;
-            fprintf(out, "%s%%a_%s: ptr%s", nparams ? ", " : "", ap->cvarname,
+            fprintf(out, "%s%%a_%s: ptr%s", ptys.len ? ", " : "", ap->cvarname,
                     ap->vclass == CLPROC ? "" : noalias_str);
-            ptys[nparams++] = "ptr";
+            strlist_push(&ptys, "ptr");
         }
         for (args = lengths; args; args = args->nextp) {
             Namep carg = (Namep)args->datap;
             char *lname = new_arg_length(carg);
-            fprintf(out, "%s%%l_%s: %s", nparams ? ", " : "", lname, pir_ftnlen_ty());
-            ptys[nparams++] = pir_ftnlen_ty();
+            fprintf(out, "%s%%l_%s: %s%s", ptys.len ? ", " : "", lname, ftn_ty, ftn_sext);
+            strlist_push(&ptys, ftn_ty);
         }
-        fprintf(out, ") : %s, cc \"c\", nounwind\nentry:\n", wret);
-        record_defined_proc(np->cvarname, wret, nparams, ptys);
+        fprintf(out, ") : %s, cc \"c\"%s, nounwind\nentry:\n",
+                wret, pir_is_signext_ty(wret) ? ", signext" : "");
+        record_defined_proc(np->cvarname, wret, ptys.len, ptys.items);
+        free(ptys.items);
         frchain(&lengths);
 
         if (mt) {
@@ -3286,10 +3862,18 @@ void pir_emit_entry_wrappers(FILE *out) {
             if (type == TYCOMPLEX) {
                 fprintf(out, "    memcpy %%ret_val, %%rv_u, 8, align 4\n    ret\n");
             } else if (type == TYDCOMPLEX) {
-                fprintf(out, "    memcpy %%ret_val, %%rv_u, 16, align 8\n    ret\n");
+                fprintf(out, "    memcpy %%ret_val, %%rv_u, 16, align %d\n    ret\n",
+                        wordalign ? 4 : 8);
             } else if (strcmp(wret, "void") != 0) {
-                fprintf(out, "    %%rv = load.%s %%rv_u, align %d\n    ret %%rv\n",
-                        wret, pir_scalar_align(wret));
+                const char *sty = pir_scalar_ty(type);
+                if (strcmp(sty, wret) != 0) {
+                    fprintf(out, "    %%rv0 = load.%s %%rv_u, align %d\n",
+                            sty, pir_scalar_align(sty));
+                    fprintf(out, "    %%rv = fpext.%s %%rv0\n    ret %%rv\n", wret);
+                } else {
+                    fprintf(out, "    %%rv = load.%s %%rv_u, align %d\n    ret %%rv\n",
+                            sty, pir_scalar_align(sty));
+                }
             } else {
                 fprintf(out, "    ret\n");
             }
@@ -3310,8 +3894,11 @@ void pir_emit_entry_wrappers(FILE *out) {
 
 static int get_p1_token(FILE *infile) {
     int tok = P1_UNKNOWN;
-    if (fscanf(infile, "%d", &tok) == EOF)
+    int rc = fscanf(infile, "%d", &tok);
+    if (rc == EOF)
         return P1_EOF;
+    if (rc != 1)
+        Fatal("pir_emit: corrupt P1 stream");
     if (getc(infile) != '\n')
         getc(infile);
     return tok;
@@ -3319,15 +3906,20 @@ static int get_p1_token(FILE *infile) {
 
 static int p1gets(FILE *fp, char *str, int size) {
     int c;
-    if (!str) return 0;
+    if (!str || size <= 0) return 0;
     if ((c = getc(fp)) != ' ')
         ungetc(c, fp);
     if (fgets(str, size, fp)) {
         size_t len;
         str[size - 1] = '\0';
         len = strlen(str);
-        if (len > 0 && str[len - 1] == '\n')
+        if (len > 0 && str[len - 1] == '\n') {
             str[len - 1] = '\0';
+        } else {
+            int ch;
+            while ((ch = getc(fp)) != '\n' && ch != EOF)
+                ;
+        }
         return 1;
     }
     return feof(fp) ? EOF : 0;
@@ -3583,7 +4175,7 @@ static expptr read_p1_item(FILE *infile) {
             p1getd(infile, &lab);
             if (lab >= 0) {
                 struct Labelblock *lp = &labeltab[lab];
-                if (!lp->labused) return ENULL;
+                if (!lp->labused || lp->labtype == LABFORMAT) return ENULL;
                 format_user_label(lbl, sizeof(lbl), (long)lp->stateno);
             } else {
                 format_user_label(lbl, sizeof(lbl), lab);
@@ -3609,7 +4201,7 @@ static expptr read_p1_item(FILE *infile) {
             int then_lbl = new_lbl_id();
             int next_lbl = new_lbl_id();
             int end_lbl = new_lbl_id();
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top++];
+            PirCtrlFrame *f = ctrl_push();
             f->kind = CTRL_IF;
             f->next_lbl = next_lbl;
             f->end_lbl = end_lbl;
@@ -3626,6 +4218,51 @@ static expptr read_p1_item(FILE *infile) {
         case P1_ELSEIFSTART: {
             if (ei_next < ei_last && *ei_next++) {
                 /* Complicated ELSE IF condition: acts like P1_ELSE followed by nested P1_IF */
+                if (P.ctrl_top <= 0) return ENULL;
+                {
+                    PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
+                    if (!P.blk_terminated) {
+                        fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
+                        P.blk_terminated = 1;
+                    }
+                    emit_open_internal_lbl(f->next_lbl);
+                    f->has_else = 1;
+                }
+            }
+            return ENULL;
+        }
+
+        case P1_ELIF: {
+            expptr cond = read_p1_item(infile);
+            if (P.ctrl_top <= 0) {
+                frexpr(cond);
+                return ENULL;
+            }
+            {
+                PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
+                int then_lbl = new_lbl_id();
+                int new_next = new_lbl_id();
+                PirVal b;
+
+                if (!P.blk_terminated) {
+                    fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
+                    P.blk_terminated = 1;
+                }
+                emit_open_internal_lbl(f->next_lbl);
+                b = emit_to_bool_i8(emit_rvalue(cond));
+                ensure_block_open();
+                fprintf(P.out, "    br %s, bb_%d, bb_%d\n", b.text, then_lbl, new_next);
+                P.blk_terminated = 1;
+                f->next_lbl = new_next;
+                emit_open_internal_lbl(then_lbl);
+                frexpr(cond);
+            }
+            return ENULL;
+        }
+
+        case P1_ELSE: {
+            if (P.ctrl_top <= 0) return ENULL;
+            {
                 PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
                 if (!P.blk_terminated) {
                     fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
@@ -3637,61 +4274,22 @@ static expptr read_p1_item(FILE *infile) {
             return ENULL;
         }
 
-        case P1_ELIF: {
-            expptr cond = read_p1_item(infile);
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
-            int then_lbl = new_lbl_id();
-            int new_next = new_lbl_id();
-            PirVal b;
-
-            if (!P.blk_terminated) {
-                fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
-                P.blk_terminated = 1;
-            }
-            emit_open_internal_lbl(f->next_lbl);
-            b = emit_to_bool_i8(emit_rvalue(cond));
-            ensure_block_open();
-            fprintf(P.out, "    br %s, bb_%d, bb_%d\n", b.text, then_lbl, new_next);
-            P.blk_terminated = 1;
-            f->next_lbl = new_next;
-            emit_open_internal_lbl(then_lbl);
-            frexpr(cond);
-            return ENULL;
-        }
-
-        case P1_ELSE: {
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
-            if (!P.blk_terminated) {
-                fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
-                P.blk_terminated = 1;
-            }
-            emit_open_internal_lbl(f->next_lbl);
-            f->has_else = 1;
-            return ENULL;
-        }
-
-        case P1_ENDIF: {
-            PirCtrlFrame *f = &P.ctrl[--P.ctrl_top];
-            if (!P.blk_terminated) {
-                fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
-                P.blk_terminated = 1;
-            }
-            if (!f->has_else) {
-                emit_open_internal_lbl(f->next_lbl);
-                fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
-                P.blk_terminated = 1;
-            }
-            emit_open_internal_lbl(f->end_lbl);
-            return ENULL;
-        }
-
+        case P1_ENDIF:
         case P1_ENDELSE: {
-            PirCtrlFrame *f = &P.ctrl[--P.ctrl_top];
-            if (!P.blk_terminated) {
-                fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
-                P.blk_terminated = 1;
+            if (P.ctrl_top <= 0) return ENULL;
+            {
+                PirCtrlFrame *f = &P.ctrl[--P.ctrl_top];
+                if (!P.blk_terminated) {
+                    fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
+                    P.blk_terminated = 1;
+                }
+                if (!f->has_else) {
+                    emit_open_internal_lbl(f->next_lbl);
+                    fprintf(P.out, "    jmp bb_%d\n", f->end_lbl);
+                    P.blk_terminated = 1;
+                }
+                emit_open_internal_lbl(f->end_lbl);
             }
-            emit_open_internal_lbl(f->end_lbl);
             return ENULL;
         }
 
@@ -3702,7 +4300,7 @@ static expptr read_p1_item(FILE *infile) {
             int cond_lbl = new_lbl_id();
             int body_lbl = new_lbl_id();
             int end_lbl = new_lbl_id();
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top++];
+            PirCtrlFrame *f;
 
             if (init) emit_stmt_and_free(init);
 
@@ -3719,6 +4317,7 @@ static expptr read_p1_item(FILE *infile) {
             }
 
             emit_open_internal_lbl(body_lbl);
+            f = ctrl_push();
             f->kind = CTRL_FOR;
             f->cond_lbl = cond_lbl;
             f->end_lbl = end_lbl;
@@ -3729,7 +4328,7 @@ static expptr read_p1_item(FILE *infile) {
         case P1_WHILE1START: {
             int cond_lbl = new_lbl_id();
             int end_lbl = new_lbl_id();
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top++];
+            PirCtrlFrame *f = ctrl_push();
             emit_open_internal_lbl(cond_lbl);
             f->kind = CTRL_WHILE;
             f->cond_lbl = cond_lbl;
@@ -3740,51 +4339,62 @@ static expptr read_p1_item(FILE *infile) {
 
         case P1_WHILE2START: {
             expptr test = read_p1_item(infile);
-            PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
-            int body_lbl = new_lbl_id();
-            PirVal b = emit_to_bool_i8(emit_rvalue(test));
-            if (wh_next) wh_next++;
-            ensure_block_open();
-            fprintf(P.out, "    br %s, bb_%d, bb_%d\n", b.text, body_lbl, f->end_lbl);
-            P.blk_terminated = 1;
-            emit_open_internal_lbl(body_lbl);
-            frexpr(test);
+            if (P.ctrl_top <= 0) {
+                frexpr(test);
+                return ENULL;
+            }
+            {
+                PirCtrlFrame *f = &P.ctrl[P.ctrl_top - 1];
+                int body_lbl = new_lbl_id();
+                PirVal b = emit_to_bool_i8(emit_rvalue(test));
+                if (wh_next) wh_next++;
+                ensure_block_open();
+                fprintf(P.out, "    br %s, bb_%d, bb_%d\n", b.text, body_lbl, f->end_lbl);
+                P.blk_terminated = 1;
+                emit_open_internal_lbl(body_lbl);
+                frexpr(test);
+            }
             return ENULL;
         }
 
         case P1_ENDFOR: {
-            PirCtrlFrame *f = &P.ctrl[--P.ctrl_top];
-            if (f->kind == CTRL_FOR && f->inc_expr) {
-                if (!P.blk_terminated)
-                    emit_stmt_and_free(f->inc_expr);
-                else
-                    frexpr(f->inc_expr);
-                f->inc_expr = NULL;
+            if (P.ctrl_top <= 0) return ENULL;
+            {
+                PirCtrlFrame *f = &P.ctrl[--P.ctrl_top];
+                if (f->kind == CTRL_FOR && f->inc_expr) {
+                    if (!P.blk_terminated)
+                        emit_stmt_and_free(f->inc_expr);
+                    else
+                        frexpr(f->inc_expr);
+                    f->inc_expr = NULL;
+                }
+                if (!P.blk_terminated) {
+                    fprintf(P.out, "    jmp bb_%d\n", f->cond_lbl);
+                    P.blk_terminated = 1;
+                }
+                emit_open_internal_lbl(f->end_lbl);
             }
-            if (!P.blk_terminated) {
-                fprintf(P.out, "    jmp bb_%d\n", f->cond_lbl);
-                P.blk_terminated = 1;
-            }
-            emit_open_internal_lbl(f->end_lbl);
             return ENULL;
         }
 
         case P1_COMP_GOTO: {
             expptr idx_e = read_p1_item(infile);
             expptr lab_list = read_p1_item(infile);
-            PirVal iv = emit_cast(emit_rvalue(idx_e), "i32");
+            PirVal raw_iv = emit_rvalue(idx_e);
+            const char *sw_ty = (strcmp(raw_iv.ty, "i64") == 0) ? "i64" : "i32";
+            PirVal iv = emit_cast(raw_iv, sw_ty);
             int def_lbl = new_lbl_id();
             int i = 1;
             chainp elts;
 
             ensure_block_open();
-            fprintf(P.out, "    switch.i32 %s, bb_%d\n", iv.text, def_lbl);
+            fprintf(P.out, "    switch.%s %s, bb_%d\n", sw_ty, iv.text, def_lbl);
             if (lab_list && lab_list->tag == TLIST) {
                 for (elts = lab_list->listblock.listp; elts; elts = elts->nextp, i++) {
                     expptr le = (expptr)elts->datap;
                     if (le && ISICON(le)) {
                         char lbl[32];
-                        format_user_label(lbl, sizeof(lbl), (long)le->constblock.Const.ci);
+                        format_user_label(lbl, sizeof(lbl), (long)const_int_val(&le->constblock));
                         fprintf(P.out, "        .case %d, %s\n", i, lbl);
                     }
                 }
@@ -3805,21 +4415,28 @@ static expptr read_p1_item(FILE *infile) {
             int k = 0;
             chainp val;
 
-            if (expr->tag == TNAME)
+            if (expr && expr->tag == TNAME)
                 namep = &expr->nameblock;
-            else if (expr->tag == TEXPR && expr->exprblock.opcode == OPWHATSIN &&
+            else if (expr && expr->tag == TEXPR && expr->exprblock.opcode == OPWHATSIN &&
                      expr->exprblock.leftp && expr->exprblock.leftp->tag == TNAME)
                 namep = &expr->exprblock.leftp->nameblock;
-            else if (expr->tag == TADDR && expr->addrblock.uname_tag == UNAM_NAME)
+            else if (expr && expr->tag == TADDR && expr->addrblock.uname_tag == UNAM_NAME)
                 namep = expr->addrblock.user.name;
 
             ensure_block_open();
             fprintf(P.out, "    switch.i32 %s, bb_%d\n", iv.text, def_lbl);
             if (namep) {
                 for (val = namep->varxptr.assigned_values; val; val = val->nextp, k++) {
-                    char lbl[32];
-                    format_user_label(lbl, sizeof(lbl), (long)(Addr)val->datap);
-                    fprintf(P.out, "        .case %d, %s\n", k, lbl);
+                    long stno = (long)(Addr)val->datap;
+                    struct Labelblock *lp;
+                    for (lp = labeltab; lp < highlabtab; ++lp) {
+                        if ((long)lp->stateno == stno) break;
+                    }
+                    if (lp < highlabtab && lp->labtype != LABFORMAT && lp->labdefined) {
+                        char lbl[32];
+                        format_user_label(lbl, sizeof(lbl), stno);
+                        fprintf(P.out, "        .case %d, %s\n", k, lbl);
+                    }
                 }
             }
             fprintf(P.out, "    .endswitch\n");

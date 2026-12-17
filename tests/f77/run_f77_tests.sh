@@ -65,15 +65,15 @@ run_single_test() {
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
     ${CC:-cc} "$obj0" "$RT_LIB" -lm -o "$bin0"
-    "$bin0" > "$out0"
+    (cd "$TMP_DIR" && "$bin0") > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
     ${CC:-cc} "$obj2" "$RT_LIB" -lm -o "$bin2"
-    "$bin2" > "$out2"
+    (cd "$TMP_DIR" && "$bin2") > "$out2"
 
     "$PIRC" --target="$TARGET" -O3 -c "$pir" -o "$obj3"
     ${CC:-cc} "$obj3" "$RT_LIB" -lm -o "$bin3"
-    "$bin3" > "$out3"
+    (cd "$TMP_DIR" && "$bin3") > "$out3"
 
     if ! diff -u "$out0" "$out2"; then
         echo "  FAIL [$name]: -O0 vs -O2 output mismatch"
@@ -190,6 +190,73 @@ bsave: 10 35
 litref: 12  3.5 3 [XYZ]
 ld: 123 T F"
 
+run_single_test "16_audit_codegen" "$ROOT/tests/f77/16_audit_codegen.f" \
+"fcast: 1.50 0.84147
+char: T T T
+elif: 2 0 1
+bits: 16 -2147483648 0 0 F 2147483647 T
+i8: 5000000000 1 1 1 5000000000 9 2
+dowrap: 2 2 2 11
+adjbnd: 42.0
+fwdcall: T
+cmath: T T T T T T T T
+edge: -2147483648 0 -1.0 -2.0 [ABCDEF]"
+
+run_single_test "17_audit_data_entry" "$ROOT/tests/f77/17_audit_data_entry.f" \
+"entry:  3.0  4.0  3.75
+cdata:  1.0  2.0 -1.5 -2.5  3.0  4.0 -2.5  1.5
+trunc:  44  4464  -123456
+eqvdo: 7 42
+ualn: 7  3.25
+asg: 1
+asg: 2
+asg: 3
+lfmt: 999
+manych:A1M3Z9
+flit: T T T"
+
+run_single_test "18_audit_io_format" "$ROOT/tests/f77/18_audit_io_format.f" \
+"INLINE_OK
+W=  42
+   77
+ld_cmplx:  1.5  2.5  10.0  -2.0
+ld_rep:  7  7  7 /  1 20 30  9
+ld_null:  1 20  3
+ld_slash:  5 20 30
+ld_log: T F F T
+ld_longc: T
+fr_dec: 123.45  0.0015
+fr_bnbz:  12 12000
+fr_aw:[DEF]
+fr_eof:   1  10  99
+HDR:   1   2
+   3   4
+HI       OK
+123XY
+e12:[  0.1235E+03]
+1pe:[  1.2345E+02]
+2pf:[  123.45]
+e3:[   0.1235E+003]
+sp:[  +42]
+si5:[   42]
+ovfi:[***]
+ovff:[**********]
+w300: T
+  7 DONE
+HIHI
+intovf: T"
+
+run_single_test "19_audit_files_direct" "$ROOT/tests/f77/19_audit_files_direct.f" \
+"unk_new: 42 T 42
+nonnul: 0 777
+dir_unf: 100 200 300
+dir_fmt:[REC_TWO ][REC_ONE ]
+upd_fmt: 111 111 111 999   1
+upd_unf: 10 10 T
+inq1: T T 150
+inq2:[FORMATTED][SEQUENTIAL][YES] T
+inq3: F F F F F"
+
 # Check pure computational Fortran inside pirc --interp (provenance & alignment UB oracle!)
 echo "  CHECK [15_interp_pure]: pirc --interp (-O0 vs -O2) provenance/alignment check..."
 "$F77_PIR" --target="$TARGET" -o "$TMP_DIR/15_interp_pure.pir" "$ROOT/tests/f77/15_interp_pure.f"
@@ -263,6 +330,277 @@ elif grep -q "Subscript out of range" "$TMP_DIR/12_oob.err"; then
 else
     echo "  FAIL [12_bounds_check]: unexpected error message:"
     cat "$TMP_DIR/12_oob.err"
+    FAIL=$((FAIL + 1))
+fi
+
+# Check -R intrinsic procedure arg thunk, -h char literal, and -I2 forward subr
+cat > "$TMP_DIR/20_flag_R.f" <<'FEOF'
+      PROGRAM P
+      INTRINSIC SIN
+      REAL APPLY, R
+      EXTERNAL APPLY
+      R = APPLY(SIN, 1.0)
+      WRITE(*,'(F8.5)') R
+      END
+      REAL FUNCTION APPLY(F, X)
+      REAL F, X
+      EXTERNAL F
+      APPLY = F(X)
+      END
+FEOF
+run_single_test "20_flag_R_intrinsic" "$TMP_DIR/20_flag_R.f" " 0.84147" "-R"
+
+cat > "$TMP_DIR/21_flag_h.f" <<'FEOF'
+      PROGRAM P
+      CHARACTER*4 S
+      S = 'A   '
+      IF (S .EQ. 'A   ') WRITE(*,'(A)') 'OK'
+      END
+FEOF
+run_single_test "21_flag_h_charlit" "$TMP_DIR/21_flag_h.f" "OK" "-h"
+
+cat > "$TMP_DIR/22_flag_I2.f" <<'FEOF'
+      PROGRAM P
+      CALL SUB()
+      END
+      SUBROUTINE SUB()
+      WRITE(*,'(I2)') 1
+      END
+FEOF
+run_single_test "22_flag_I2_fwdsub" "$TMP_DIR/22_flag_I2.f" " 1" "-I2"
+
+# Check CLI, negative diagnostics, file-preservation, and long-line/path hardening
+echo "  CHECK [23_cli_and_neg]: CLI validation, error handling, and hardening..."
+CLI_DIR="$TMP_DIR/cli_neg"
+rm -rf "$CLI_DIR"
+mkdir -p "$CLI_DIR/d1dir" "$CLI_DIR/cwd_t"
+cat > "$CLI_DIR/valid.f" <<'FEOF'
+      PROGRAM P
+      WRITE(*,'(I1)') 1
+      END
+FEOF
+cp "$CLI_DIR/valid.f" "$CLI_DIR/a.f"
+cp "$CLI_DIR/valid.f" "$CLI_DIR/b.f"
+cat > "$CLI_DIR/no_end.f" <<'FEOF'
+      PROGRAM P
+      PRINT *, 1
+FEOF
+cat > "$CLI_DIR/bad_endif.f" <<'FEOF'
+      PROGRAM P
+      ENDIF
+      END
+FEOF
+cat > "$CLI_DIR/ovlp_data.f" <<'FEOF'
+      PROGRAM P
+      INTEGER I
+      CHARACTER*4 C
+      EQUIVALENCE (I, C)
+      DATA I /1/, C /'ABCD'/
+      PRINT *, I
+      END
+FEOF
+cat > "$CLI_DIR/long_syms.f" <<'FEOF'
+      PROGRAM P_1234567890_1234567890_1234567890_1234567890_AB
+      INTEGER*8 H
+      DATA H /Z'000000000000000000000000000000000000000000000000000000000
+     &000000000000000000000000000000001'/
+      CALL SUB_123456789012345678901(H)
+      END
+      SUBROUTINE SUB_123456789012345678901(X)
+      INTEGER*8 X
+      PRINT *, X
+      END
+      CHARACTER*4 FUNCTION CFN_12345678901234567890123456(F)
+      CHARACTER*4 F
+      EXTERNAL F
+      CFN_12345678901234567890123456 = F()
+      END
+FEOF
+cat > "$CLI_DIR/dup_sub.f" <<'FEOF'
+      SUBROUTINE DUP_123456789012345678901()
+      END
+      SUBROUTINE DUP_123456789012345678901()
+      END
+FEOF
+
+CLI_OK=1
+cli_expect_fail() {
+    local desc="$1"; shift
+    if (cd "$CLI_DIR" && "$F77_PIR" "$@" </dev/null >/dev/null 2>"$CLI_DIR/err.log"); then
+        echo "  FAIL [23_cli_and_neg]: expected failure for $desc"
+        CLI_OK=0
+    fi
+}
+
+# Missing final END must fail and preserve pre-existing -o file
+printf 'KEEP_ME\n' > "$CLI_DIR/existing.pir"
+cli_expect_fail "missing final END" -o "$CLI_DIR/existing.pir" "$CLI_DIR/no_end.f"
+if [ "$(cat "$CLI_DIR/existing.pir")" != "KEEP_ME" ]; then
+    echo "  FAIL [23_cli_and_neg]: missing-END deleted/clobbered existing -o file"
+    CLI_OK=0
+fi
+
+# -D1 debug flag must succeed cleanly
+if ! (cd "$CLI_DIR/d1dir" && "$F77_PIR" -D1 -o "$CLI_DIR/d1dir/v.pir" "$CLI_DIR/valid.f" </dev/null >/dev/null 2>&1); then
+    echo "  FAIL [23_cli_and_neg]: -D1 debug mode failed"
+    CLI_OK=0
+fi
+
+# Rejected CLI flags & arguments
+LONG_BAD_OPT="-$(printf 'Z%.0s' $(seq 1 1100))"
+cli_expect_fail "-O missing arg" -O
+cli_expect_fail "-Nn 0" -Nn 0 "$CLI_DIR/valid.f"
+cli_expect_fail "1100-byte invalid flag" "$LONG_BAD_OPT"
+cli_expect_fail "-o with multiple inputs" -o "$CLI_DIR/out.pir" "$CLI_DIR/a.f" "$CLI_DIR/b.f"
+cli_expect_fail "--target=" --target= "$CLI_DIR/valid.f"
+cli_expect_fail "-target=..." -target=x86_64-linux-gnu "$CLI_DIR/valid.f"
+cli_expect_fail "--target with quote" --target='x"y' "$CLI_DIR/valid.f"
+cli_expect_fail "mixed good.f bad.txt" "$CLI_DIR/valid.f" "$CLI_DIR/bad.txt"
+cli_expect_fail "legacy -s" -s "$CLI_DIR/valid.f"
+cli_expect_fail "legacy -I8" -I8 "$CLI_DIR/valid.f"
+cli_expect_fail "legacy -i2" -i2 "$CLI_DIR/valid.f"
+cli_expect_fail "legacy -W 1" -W 1 "$CLI_DIR/valid.f"
+
+# -T /nonexistent must fail and preserve ./c_output in CWD
+printf 'KEEP_COUT\n' > "$CLI_DIR/cwd_t/c_output"
+if (cd "$CLI_DIR/cwd_t" && "$F77_PIR" -T /nonexistent_f77_dir_99999 "$CLI_DIR/valid.f" </dev/null >/dev/null 2>&1); then
+    echo "  FAIL [23_cli_and_neg]: -T /nonexistent succeeded"
+    CLI_OK=0
+elif [ ! -f "$CLI_DIR/cwd_t/c_output" ] || [ "$(cat "$CLI_DIR/cwd_t/c_output")" != "KEEP_COUT" ]; then
+    echo "  FAIL [23_cli_and_neg]: -T /nonexistent deleted ./c_output"
+    CLI_OK=0
+fi
+
+# -o keep.pir nonexistent.f must fail and preserve keep.pir
+printf 'KEEP_PIR\n' > "$CLI_DIR/keep.pir"
+cli_expect_fail "-o keep.pir nonexistent.f" -o "$CLI_DIR/keep.pir" "$CLI_DIR/nonexistent_99999.f"
+if [ ! -f "$CLI_DIR/keep.pir" ] || [ "$(cat "$CLI_DIR/keep.pir")" != "KEEP_PIR" ]; then
+    echo "  FAIL [23_cli_and_neg]: nonexistent input deleted -o keep.pir"
+    CLI_OK=0
+fi
+
+# Syntax / semantic negative cases & long-name/path stress cases
+cli_expect_fail "unbalanced ENDIF" -o "$CLI_DIR/bad_endif.pir" "$CLI_DIR/bad_endif.f"
+cli_expect_fail "overlapping EQUIVALENCE DATA" -o "$CLI_DIR/ovlp.pir" "$CLI_DIR/ovlp_data.f"
+cli_expect_fail "duplicate 25-char subr" -o "$CLI_DIR/dup.pir" "$CLI_DIR/dup_sub.f"
+if ! "$F77_PIR" --target="$TARGET" -o "$CLI_DIR/long_syms.pir" "$CLI_DIR/long_syms.f" </dev/null >/dev/null 2>"$CLI_DIR/long_syms.err" \
+   || ! "$PIRC" --verify-hir "$CLI_DIR/long_syms.pir" >/dev/null 2>>"$CLI_DIR/long_syms.err"; then
+    echo "  FAIL [23_cli_and_neg]: long_syms.f failed:"
+    cat "$CLI_DIR/long_syms.err"
+    CLI_OK=0
+fi
+
+LONG_SUB="$CLI_DIR/d123456789012345678901234567890/d123456789012345678901234567890/d123456789012345678901234567890/d123456789012345678901234567890/d123456789012345678901234567890/d123456789012345678901234567890"
+mkdir -p "$LONG_SUB"
+cp "$CLI_DIR/valid.f" "$LONG_SUB/long_path_source_file.f"
+if ! "$F77_PIR" --target="$TARGET" -o "$CLI_DIR/long_path.pir" "$LONG_SUB/long_path_source_file.f" </dev/null >/dev/null 2>"$CLI_DIR/long_path.err" \
+   || ! "$PIRC" --verify-hir "$CLI_DIR/long_path.pir" >/dev/null 2>>"$CLI_DIR/long_path.err"; then
+    echo "  FAIL [23_cli_and_neg]: >270-char source path failed:"
+    cat "$CLI_DIR/long_path.err"
+    CLI_OK=0
+fi
+
+if [ "$CLI_OK" -eq 1 ]; then
+    echo "  PASS [23_cli_and_neg] (all CLI, error, long-symbol, and >270-char path checks)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Cross-target 32-bit pointer alignment, 64-bit signext ABI, and unaligned COMMON --interp
+echo "  CHECK [24_cross_target_abi]: 32-bit align, s390x/rv64 signext, unaligned COMMON..."
+XT_DIR="$TMP_DIR/xtarget"
+rm -rf "$XT_DIR"
+mkdir -p "$XT_DIR"
+cat > "$XT_DIR/cat_io.f" <<'FEOF'
+      SUBROUTINE CATIO(U, A, B)
+      INTEGER U
+      CHARACTER*4 A, B
+      CHARACTER*8 C
+      C = A // B
+      WRITE(U, '(A)') C
+      END
+FEOF
+cat > "$XT_DIR/signext_abi.f" <<'FEOF'
+      INTEGER*2 FUNCTION F16(A, B, C)
+      INTEGER*2 A, B
+      CHARACTER*(*) C
+      INTEGER X
+      X = ISHFT(LEN(C), -1)
+      F16 = A + B + X
+      END
+FEOF
+cat > "$XT_DIR/unaligned_common.f" <<'FEOF'
+      INTEGER FUNCTION CHKBLK()
+      COMMON /BLK/ I, D
+      INTEGER I
+      DOUBLE PRECISION D
+      I = 7
+      D = 3.25D0
+      IF (I .EQ. 7 .AND. D .EQ. 3.25D0) THEN
+          CHKBLK = 42
+      ELSE
+          CHKBLK = 0
+      ENDIF
+      END
+FEOF
+
+XT_OK=1
+for t32 in riscv32-unknown-linux-gnu i386-unknown-linux-gnu; do
+    p32="$XT_DIR/cat_${t32}.pir"
+    if ! "$F77_PIR" --target="$t32" -o "$p32" "$XT_DIR/cat_io.f" </dev/null >/dev/null 2>"$XT_DIR/xt.err" \
+       || grep -qE '(store|load)\.ptr.*align 8' "$p32" \
+       || ! grep -qE '(store|load)\.ptr.*align 4' "$p32" \
+       || ! "$PIRC" --verify-hir "$p32" >/dev/null 2>>"$XT_DIR/xt.err" \
+       || ! "$PIRC" --target="$t32" -O2 -S "$p32" -o "$XT_DIR/cat_${t32}.s" >/dev/null 2>>"$XT_DIR/xt.err"; then
+        echo "  FAIL [24_cross_target_abi]: 32-bit check failed for $t32"
+        cat "$XT_DIR/xt.err"
+        XT_OK=0
+    fi
+done
+
+for t64 in s390x-unknown-linux-gnu riscv64-unknown-linux-gnu; do
+    p64="$XT_DIR/sext_${t64}.pir"
+    if ! "$F77_PIR" --target="$t64" -o "$p64" "$XT_DIR/signext_abi.f" </dev/null >/dev/null 2>"$XT_DIR/xt.err" \
+       || ! grep -q ': i16, cc "c", signext' "$p64" \
+       || ! grep -q 'i32 signext' "$p64" \
+       || ! "$PIRC" --verify-hir "$p64" >/dev/null 2>>"$XT_DIR/xt.err" \
+       || ! "$PIRC" --target="$t64" -O2 -S "$p64" -o "$XT_DIR/sext_${t64}.s" >/dev/null 2>>"$XT_DIR/xt.err"; then
+        echo "  FAIL [24_cross_target_abi]: signext check failed for $t64"
+        cat "$XT_DIR/xt.err"
+        XT_OK=0
+    fi
+done
+
+pcom="$XT_DIR/unaligned_common.pir"
+"$F77_PIR" --target="$TARGET" -o "$pcom" "$XT_DIR/unaligned_common.f" </dev/null 2>"$XT_DIR/xt.err"
+if grep -qE '(store|load)\.f64.*align 8' "$pcom" || ! grep -qE '(store|load)\.f64.*align 4' "$pcom"; then
+    echo "  FAIL [24_cross_target_abi]: expected align 4 (no align 8) on unaligned COMMON f64"
+    XT_OK=0
+else
+    cat >> "$pcom" <<'PIREOF'
+
+.proc export @main () : i32, cc "c", nounwind
+entry:
+    %r = call @chkblk_ () [nounwind]
+    %ok = cmp_eq.i32 %r, 42
+    %rc = select.i32 %ok, 0, 1
+    ret %rc
+.endproc
+PIREOF
+    if ! "$PIRC" --verify-hir "$pcom" >/dev/null 2>>"$XT_DIR/xt.err" \
+       || ! "$PIRC" --target="$TARGET" -O0 --interp "$pcom" >/dev/null 2>>"$XT_DIR/xt.err" \
+       || ! "$PIRC" --target="$TARGET" -O2 --interp "$pcom" >/dev/null 2>>"$XT_DIR/xt.err"; then
+        echo "  FAIL [24_cross_target_abi]: unaligned COMMON --interp failed"
+        cat "$XT_DIR/xt.err"
+        XT_OK=0
+    fi
+fi
+
+if [ "$XT_OK" -eq 1 ]; then
+    echo "  PASS [24_cross_target_abi] (rv32/i386 align 4, s390x/rv64 signext, unaligned COMMON --interp)"
+    PASS=$((PASS + 1))
+else
     FAIL=$((FAIL + 1))
 fi
 

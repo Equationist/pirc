@@ -249,9 +249,6 @@ lit_name(struct Literal *litp)
 			sprintf (buf, "cs__%ld", val);
 		break;
 	case TYLONG:
-#ifdef TYQUAD
-	case TYQUAD:
-#endif
 		val = litp -> litval.litival;
 		if (val >= 100000 || val <= -10000)
 			sprintf (buf, "c_b%ld", litp -> litnum);
@@ -260,6 +257,29 @@ lit_name(struct Literal *litp)
 		else
 			sprintf (buf, "c__%ld", val);
 		break;
+#ifdef TYQUAD
+	case TYQUAD:
+#ifndef NO_LONG_LONG
+		{
+		Llong qval = litp -> litval.litqval;
+		if (qval >= 100000LL || qval <= -10000LL)
+			sprintf (buf, "cq_b%ld", litp -> litnum);
+		else if (qval < 0)
+			sprintf (buf, "cq_n%lld", -qval);
+		else
+			sprintf (buf, "cq__%lld", qval);
+		}
+#else
+		val = litp -> litval.litival;
+		if (val >= 100000 || val <= -10000)
+			sprintf (buf, "cq_b%ld", litp -> litnum);
+		else if (val < 0)
+			sprintf (buf, "cq_n%ld", -val);
+		else
+			sprintf (buf, "cq__%ld", val);
+#endif
+		break;
+#endif
 	case TYLOGICAL1:
 		fmt = "cl1_%s";
 		goto spr_logical;

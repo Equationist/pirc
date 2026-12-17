@@ -21,6 +21,8 @@ other tortious action, arising out of or in connection with the
 use or performance of this software.
 ****************************************************************/
 
+#include <limits.h>
+#include <stdint.h>
 #include "defs.h"
 #include "pir_emit.h"
 #include "names.h"
@@ -28,7 +30,11 @@ use or performance of this software.
 typedef struct { double dreal, dimag; } dcomplex;
 
 static void consbinop Argdcl((int, int, Constp, Constp, Constp));
+#ifndef NO_LONG_LONG
+static void conspower Argdcl((Constp, Constp, Llong));
+#else
 static void conspower Argdcl((Constp, Constp, long int));
+#endif
 static void zdiv Argdcl((dcomplex*, dcomplex*, dcomplex*));
 static tagptr mkpower Argdcl((tagptr));
 static tagptr stfcall Argdcl((Namep, struct Listblock*));
@@ -151,7 +157,7 @@ mkbitcon(int shift, int leng, char *s)
 {
 	Constp p;
 	unsigned long m, ovfl, x, y, z;
-	int L32, len;
+	int L32, len, len0 = leng;
 	char buff[100], *s0 = s;
 #ifndef NO_LONG_LONG
 	ULlong u;
@@ -178,16 +184,18 @@ mkbitcon(int shift, int leng, char *s)
 			y = y << shift | (x >> L32);
 			x = ((x << shift) | hextoi(*s++)) & ff;
 			}
+		else
+			s++;
 	/* Don't change the type to short for short constants, as
 	 * that is dangerous -- there is no syntax for long constants
 	 * with small values.
 	 */
-	p->Const.ci = (ftnint)x;
+	p->Const.ci = (ftnint)(int32_t)(uint32_t)x;
 #ifndef NO_LONG_LONG
 	if (m) {
 		if (allow_i8c) {
 			u = y;
-			p->Const.ucq = (u << 32) | x;
+			p->Const.ucq = (u << 32) | (x & 0xffffffffUL);
 			p->vtype = TYQUAD;
 			}
 		else
@@ -199,11 +207,11 @@ mkbitcon(int shift, int leng, char *s)
 	if (ovfl) {
 		if (--shift == 3)
 			shift = 1;
-		if ((len = (int)leng) > 60)
-			sprintf(buff, "%s constant '%.60s' truncated.",
+		if ((len = len0) > 60)
+			snprintf(buff, sizeof(buff), "%s constant '%.60s' truncated.",
 				kind[shift], s0);
 		else
-			sprintf(buff, "%s constant '%.*s' truncated.",
+			snprintf(buff, sizeof(buff), "%s constant '%.*s' truncated.",
 				kind[shift], len, s0);
 		err(buff);
 		}
@@ -264,25 +272,55 @@ mkcxcon(expptr realp, expptr imagp)
 		p = mkconst( (rtype==TYDREAL||itype==TYDREAL)
 				? TYDCOMPLEX : tycomplex);
 		if (realp->constblock.vstg || imagp->constblock.vstg) {
+			char qbuf[64];
 			p->vstg = 1;
-			p->Const.cds[0] = ISINT(rtype)
-				? string_num("", realp->constblock.Const.ci)
-				: realp->constblock.vstg
+			if (ISINT(rtype)) {
+#ifndef NO_LONG_LONG
+				if (rtype == TYQUAD) {
+					snprintf(qbuf, sizeof(qbuf), "%lld", realp->constblock.Const.cq);
+					p->Const.cds[0] = cds(qbuf, CNULL);
+				} else
+#endif
+				p->Const.cds[0] = cds(string_num("", realp->constblock.Const.ci), CNULL);
+			} else {
+				p->Const.cds[0] = realp->constblock.vstg
 					? realp->constblock.Const.cds[0]
-					: dtos(realp->constblock.Const.cd[0]);
-			p->Const.cds[1] = ISINT(itype)
-				? string_num("", imagp->constblock.Const.ci)
-				: imagp->constblock.vstg
+					: cds(dtos(realp->constblock.Const.cd[0]), CNULL);
+			}
+			if (ISINT(itype)) {
+#ifndef NO_LONG_LONG
+				if (itype == TYQUAD) {
+					snprintf(qbuf, sizeof(qbuf), "%lld", imagp->constblock.Const.cq);
+					p->Const.cds[1] = cds(qbuf, CNULL);
+				} else
+#endif
+				p->Const.cds[1] = cds(string_num("", imagp->constblock.Const.ci), CNULL);
+			} else {
+				p->Const.cds[1] = imagp->constblock.vstg
 					? imagp->constblock.Const.cds[0]
-					: dtos(imagp->constblock.Const.cd[0]);
+					: cds(dtos(imagp->constblock.Const.cd[0]), CNULL);
+			}
 			}
 		else {
+#ifndef NO_LONG_LONG
+			p->Const.cd[0] = (rtype == TYQUAD)
+				? (double)realp->constblock.Const.cq
+				: ISINT(rtype)
+					? (double)realp->constblock.Const.ci
+					: realp->constblock.Const.cd[0];
+			p->Const.cd[1] = (itype == TYQUAD)
+				? (double)imagp->constblock.Const.cq
+				: ISINT(itype)
+					? (double)imagp->constblock.Const.ci
+					: imagp->constblock.Const.cd[0];
+#else
 			p->Const.cd[0] = ISINT(rtype)
 				? realp->constblock.Const.ci
 				: realp->constblock.Const.cd[0];
 			p->Const.cd[1] = ISINT(itype)
 				? imagp->constblock.Const.ci
 				: imagp->constblock.Const.cd[0];
+#endif
 			}
 	}
 	else
@@ -1097,9 +1135,9 @@ mkfunct(expptr p0)
 		    if(np->vtype == TYCHAR) {
 			adjust_arginfo(np);
 			if (np->vpassed) {
-				char wbuf[160], *who;
+				char wbuf[256], *who;
 				who = np->fvarname;
-				sprintf(wbuf, "%s%s%s\n\t%s%s%s",
+				snprintf(wbuf, sizeof(wbuf), "%s%s%s\n\t%s%s%s",
 					"Character-valued dummy procedure ",
 					who, " not declared EXTERNAL.",
 			"Code may be wrong for previous function calls having ",
@@ -2665,7 +2703,6 @@ fold(expptr e)
 	ftnint i, bl, ll, lr;
 	char *q, *s;
 	struct Constblock lcon, rcon;
-	ftnint L;
 	double d;
 #ifndef NO_LONG_LONG
 	Llong LL, LR;
@@ -2716,19 +2753,25 @@ fold(expptr e)
 			switch(ltype) {
 			    case TYINT1:
 			    case TYSHORT:
-			    case TYLONG:
-				if ((L = lp->constblock.Const.ci) < 0) {
-					lp->constblock.Const.ci = -L;
-					if (L != -lp->constblock.Const.ci)
+			    case TYLONG: {
+				int64_t v = (int64_t)(int32_t)lp->constblock.Const.ci;
+				if (v < 0) {
+					if (v == INT32_MIN) {
 						intovfl();
+						lp->constblock.Const.ci = (ftnint)INT32_MIN;
+					} else
+						lp->constblock.Const.ci = (ftnint)(-v);
 					}
 				goto retlp;
+				}
 #ifndef NO_LONG_LONG
 			    case TYQUAD:
 				if ((LL = lp->constblock.Const.cq) < 0) {
-					lp->constblock.Const.cq = -LL;
-					if (LL != -lp->constblock.Const.cq)
+					if (LL == LLONG_MIN) {
 						intovfl();
+						lp->constblock.Const.cq = LLONG_MIN;
+					} else
+						lp->constblock.Const.cq = -LL;
 					}
 				goto retlp;
 #endif
@@ -2824,72 +2867,107 @@ fold(expptr e)
 	case OPLSHIFT:
 #ifndef NO_LONG_LONG
 		if (etype == TYQUAD) {
+			ULlong ures;
 			LRget(&LL, &LR, lp, rp);
-			p->Const.cq = LL << (int)LR;
-			if (p->Const.cq >> (int)LR != LL)
+			if (LR < 0 || LR >= 64)
+				goto ereturn;
+			ures = ((ULlong)LL) << (unsigned)LR;
+			p->Const.cq = (Llong)ures;
+			if ((Llong)(ures >> (unsigned)LR) != LL)
 				intovfl();
 			break;
 			}
 #endif
-		p->Const.ci = lp->constblock.Const.ci <<
-		    rp->constblock.Const.ci;
-		if ((((unsigned long)p->Const.ci) >> rp->constblock.Const.ci)
-				!= lp->constblock.Const.ci)
-			intovfl();
+		{
+			ftnint sh = rp->constblock.Const.ci;
+			uint32_t ul, ur;
+			if (sh < 0 || sh >= 32)
+				goto ereturn;
+			ul = (uint32_t)lp->constblock.Const.ci;
+			ur = ul << (unsigned)sh;
+			p->Const.ci = (ftnint)(int32_t)ur;
+			if ((ur >> (unsigned)sh) != ul)
+				intovfl();
+		}
 		break;
 
 	case OPRSHIFT:
 #ifndef NO_LONG_LONG
 		if (etype == TYQUAD) {
 			LRget(&LL, &LR, lp, rp);
-			p->Const.cq = LL >> (int)LR;
+			if (LR < 0 || LR >= 64)
+				goto ereturn;
+			p->Const.cq = (Llong)(((ULlong)LL) >> (unsigned)LR);
 			}
 		else
 #endif
-		p->Const.ci = (unsigned long)lp->constblock.Const.ci >>
-		    rp->constblock.Const.ci;
+		{
+			ftnint sh = rp->constblock.Const.ci;
+			if (sh < 0 || sh >= 32)
+				goto ereturn;
+			p->Const.ci = (ftnint)(int32_t)(((uint32_t)lp->constblock.Const.ci) >> (unsigned)sh);
+		}
 		break;
 
 	case OPBITTEST:
 #ifndef NO_LONG_LONG
-		if (ltype == TYQUAD)
-			p->Const.ci = (lp->constblock.Const.cq &
-				1LL << rp->constblock.Const.ci) != 0;
+		if (ltype == TYQUAD) {
+			ftnint sh = (rtype == TYQUAD) ? (ftnint)rp->constblock.Const.cq : rp->constblock.Const.ci;
+			if (sh < 0 || sh >= 64)
+				goto ereturn;
+			p->Const.ci = (((ULlong)lp->constblock.Const.cq) & (1ULL << (unsigned)sh)) != 0;
+			}
 		else
 #endif
-		p->Const.ci = (lp->constblock.Const.ci &
-				1L << rp->constblock.Const.ci) != 0;
+		{
+			ftnint sh = rp->constblock.Const.ci;
+			if (sh < 0 || sh >= 32)
+				goto ereturn;
+			p->Const.ci = (((uint32_t)lp->constblock.Const.ci) & (1u << (unsigned)sh)) != 0;
+		}
 		break;
 
 	case OPBITCLR:
 #ifndef NO_LONG_LONG
 		if (etype == TYQUAD) {
 			LRget(&LL, &LR, lp, rp);
-			p->Const.cq = LL & ~(1LL << (int)LR);
+			if (LR < 0 || LR >= 64)
+				goto ereturn;
+			p->Const.cq = (Llong)(((ULlong)LL) & ~(1ULL << (unsigned)LR));
 			}
 		else
 #endif
-		p->Const.ci = lp->constblock.Const.ci &
-				~(1L << rp->constblock.Const.ci);
+		{
+			ftnint sh = rp->constblock.Const.ci;
+			if (sh < 0 || sh >= 32)
+				goto ereturn;
+			p->Const.ci = (ftnint)(int32_t)(((uint32_t)lp->constblock.Const.ci) & ~(1u << (unsigned)sh));
+		}
 		break;
 
 	case OPBITSET:
 #ifndef NO_LONG_LONG
 		if (etype == TYQUAD) {
 			LRget(&LL, &LR, lp, rp);
-			p->Const.cq = LL | (1LL << (int)LR);
+			if (LR < 0 || LR >= 64)
+				goto ereturn;
+			p->Const.cq = (Llong)(((ULlong)LL) | (1ULL << (unsigned)LR));
 			}
 		else
 #endif
-		p->Const.ci = lp->constblock.Const.ci |
-				1L << rp->constblock.Const.ci;
+		{
+			ftnint sh = rp->constblock.Const.ci;
+			if (sh < 0 || sh >= 32)
+				goto ereturn;
+			p->Const.ci = (ftnint)(int32_t)(((uint32_t)lp->constblock.Const.ci) | (1u << (unsigned)sh));
+		}
 		break;
 
 	case OPCONCAT:
 		ll = lp->constblock.vleng->constblock.Const.ci;
 		lr = rp->constblock.vleng->constblock.Const.ci;
 		bl = lp->constblock.Const.ccp1.blanks;
-		p->Const.ccp = q = (char *) ckalloc(ll+lr+bl);
+		p->Const.ccp = q = (char *) ckalloc(ll+lr+bl+1);
 		p->Const.ccp1.blanks = rp->constblock.Const.ccp1.blanks;
 		p->vleng = ICON(ll+lr+bl);
 		s = lp->constblock.Const.ccp;
@@ -2900,17 +2978,29 @@ fold(expptr e)
 		s = rp->constblock.Const.ccp;
 		for(i = 0; i < lr; ++i)
 			*q++ = *s++;
+		*q = '\0';
 		break;
 
 
 	case OPPOWER:
-		if( !ISINT(rtype)
-		 || rp->constblock.Const.ci < 0 && zeroconst(lp))
+		if( !ISINT(rtype) )
+			goto ereturn;
+#ifndef NO_LONG_LONG
+		{
+			Llong expv = (rtype == TYQUAD) ? rp->constblock.Const.cq : (Llong)rp->constblock.Const.ci;
+			if (expv < 0 && zeroconst(lp))
+				goto ereturn;
+			conspower(p, (Constp)lp, expv);
+		}
+#else
+		if (rp->constblock.Const.ci < 0 && zeroconst(lp))
 			goto ereturn;
 		conspower(p, (Constp)lp, rp->constblock.Const.ci);
+#endif
 		break;
 
 	case OPSLASH:
+	case OPMOD:
 		if (zeroconst(rp))
 			goto ereturn;
 		/* no break */
@@ -2979,7 +3069,7 @@ consconv(int lt, Constp lc, Constp rc)
    bytes into a new 1 character string.  This is weird. */
 
 	case TYCHAR:
-		*(lv->ccp = (char *) ckalloc(1)) = (char)rv->ci;
+		*(lv->ccp = (char *) ckalloc(2)) = (char)rv->ci;
 		lv->ccp1.blanks = 0;
 		break;
 
@@ -2994,7 +3084,7 @@ consconv(int lt, Constp lc, Constp rc)
 		else if( ISINT(rt) ) {
 #ifndef NO_LONG_LONG
 			if (rt == TYQUAD)
-				lv->ci = rv->cq;
+				lv->ci = (ftnint)(int32_t)(uint32_t)rv->cq;
 			else
 #endif
 			lv->ci = rv->ci;
@@ -3013,7 +3103,7 @@ consconv(int lt, Constp lc, Constp rc)
 			else
 				lv->cq = rv->ci;
 			}
-		else	lv->cq = (ftnint)(rc->vstg
+		else	lv->cq = (Llong)(rc->vstg
 					? atof(rv->cds[0]) : rv->cd[0]);
 
 		break;
@@ -3054,7 +3144,6 @@ consnegop(Constp p)
 #endif
 {
 	char *s;
-	ftnint L;
 #ifndef NO_LONG_LONG
 	Llong LL;
 #endif
@@ -3080,15 +3169,25 @@ consnegop(Constp p)
 #ifdef TYQUAD0
 	case TYQUAD:
 #endif
-		p->Const.ci = -(L = p->Const.ci);
-		if (L != -p->Const.ci)
+		{
+		int64_t v = (int64_t)(int32_t)p->Const.ci;
+		if (v == INT32_MIN) {
 			intovfl();
+			p->Const.ci = (ftnint)INT32_MIN;
+			}
+		else
+			p->Const.ci = (ftnint)(-v);
+		}
 		break;
 #ifndef NO_LONG_LONG
 	case TYQUAD:
-		p->Const.cq = -(LL = p->Const.cq);
-		if (LL != -p->Const.cq)
+		LL = p->Const.cq;
+		if (LL == LLONG_MIN) {
 			intovfl();
+			p->Const.cq = LLONG_MIN;
+			}
+		else
+			p->Const.cq = -LL;
 		break;
 #endif
 	case TYCOMPLEX:
@@ -3115,12 +3214,21 @@ conspower(p, ap, n)
 	Constp ap;
 	ftnint n;
 #else
+#ifndef NO_LONG_LONG
+conspower(Constp p, Constp ap, Llong n)
+#else
 conspower(Constp p, Constp ap, ftnint n)
+#endif
 #endif
 {
 	union Constant *powp = &p->Const;
 	int type;
 	struct Constblock x, x0;
+#ifndef NO_LONG_LONG
+	ULlong un;
+#else
+	unsigned long un;
+#endif
 
 	if (n == 1) {
 		memcpy((char *)powp, (char *)&ap->Const, sizeof(ap->Const));
@@ -3184,17 +3292,24 @@ conspower(Constp p, Constp ap, ftnint n)
 	x0.vstg = 0;
 	if(n < 0)
 	{
-		n = -n;
+#ifndef NO_LONG_LONG
+		un = (ULlong)(-(n + 1)) + 1ULL;
+#else
+		un = (unsigned long)(-(n + 1)) + 1UL;
+#endif
 		if( ISINT(type) )
 		{
-			switch(ap->Const.ci) {
-				case 0:
-					err("0 ** negative number");
-					return;
-				case 1:
-				case -1:
-					goto mult;
+#ifndef NO_LONG_LONG
+			Llong iv = (type == TYQUAD) ? ap->Const.cq : (Llong)ap->Const.ci;
+#else
+			ftnint iv = ap->Const.ci;
+#endif
+			if (iv == 0) {
+				err("0 ** negative number");
+				return;
 				}
+			if (iv == 1 || iv == -1)
+				goto mult;
 			err("integer ** negative number");
 			return;
 		}
@@ -3205,14 +3320,20 @@ conspower(Constp p, Constp ap, ftnint n)
 			}
 		consbinop(OPSLASH, type, &x, p, &x0);
 	}
-	else
+	else {
+#ifndef NO_LONG_LONG
+		un = (ULlong)n;
+#else
+		un = (unsigned long)n;
+#endif
  mult:		consbinop(OPSTAR, type, &x, p, &x0);
+	}
 
 	for( ; ; )
 	{
-		if(n & 01)
+		if(un & 1)
 			consbinop(OPSTAR, type, p, p, &x);
-		if(n >>= 1)
+		if(un >>= 1)
 			consbinop(OPSTAR, type, &x, &x, &x);
 		else
 			break;
@@ -3241,7 +3362,6 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 				*cp = &cpp->Const;
 	ftnint k;
 	double ad[2], bd[2], temp;
-	ftnint a, b;
 #ifndef NO_LONG_LONG
 	Llong aL, bL;
 #endif
@@ -3267,15 +3387,20 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 #ifdef TYQUAD0
 		case TYQUAD:
 #endif
-			cp->ci = ap->ci + bp->ci;
-			if (ap->ci != cp->ci - bp->ci)
+			{
+			int64_t res = (int64_t)(int32_t)ap->ci + (int64_t)(int32_t)bp->ci;
+			if (res < INT32_MIN || res > INT32_MAX)
 				intovfl();
+			cp->ci = (ftnint)(int32_t)(uint32_t)res;
+			}
 			break;
 #ifndef NO_LONG_LONG
 		case TYQUAD:
-			cp->cq = ap->cq + bp->cq;
-			if (ap->cq != cp->cq - bp->cq)
+			aL = ap->cq;
+			bL = bp->cq;
+			if ((bL > 0 && aL > LLONG_MAX - bL) || (bL < 0 && aL < LLONG_MIN - bL))
 				intovfl();
+			cp->cq = (Llong)((ULlong)aL + (ULlong)bL);
 			break;
 #endif
 		case TYCOMPLEX:
@@ -3297,15 +3422,20 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 #ifdef TYQUAD0
 		case TYQUAD:
 #endif
-			cp->ci = ap->ci - bp->ci;
-			if (ap->ci != bp->ci + cp->ci)
+			{
+			int64_t res = (int64_t)(int32_t)ap->ci - (int64_t)(int32_t)bp->ci;
+			if (res < INT32_MIN || res > INT32_MAX)
 				intovfl();
+			cp->ci = (ftnint)(int32_t)(uint32_t)res;
+			}
 			break;
 #ifndef NO_LONG_LONG
 		case TYQUAD:
-			cp->cq = ap->cq - bp->cq;
-			if (ap->cq != bp->cq + cp->cq)
+			aL = ap->cq;
+			bL = bp->cq;
+			if ((bL < 0 && aL > LLONG_MAX + bL) || (bL > 0 && aL < LLONG_MIN + bL))
 				intovfl();
+			cp->cq = (Llong)((ULlong)aL - (ULlong)bL);
 			break;
 #endif
 		case TYCOMPLEX:
@@ -3327,16 +3457,30 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 #ifdef TYQUAD0
 		case TYQUAD:
 #endif
-			cp->ci = (a = ap->ci) * (b = bp->ci);
-			if (a && cp->ci / a != b)
+			{
+			int64_t res = (int64_t)(int32_t)ap->ci * (int64_t)(int32_t)bp->ci;
+			if (res < INT32_MIN || res > INT32_MAX)
 				intovfl();
+			cp->ci = (ftnint)(int32_t)(uint32_t)res;
+			}
 			break;
 #ifndef NO_LONG_LONG
-		case TYQUAD:
-			cp->cq = (aL = ap->cq) * (bL = bp->cq);
-			if (aL && cp->cq / aL != bL)
+		case TYQUAD: {
+			int ov = 0;
+			aL = ap->cq;
+			bL = bp->cq;
+			if (aL > 0) {
+				if (bL > 0) { if (aL > LLONG_MAX / bL) ov = 1; }
+				else if (bL < 0) { if (bL < LLONG_MIN / aL) ov = 1; }
+			} else if (aL < 0) {
+				if (bL > 0) { if (aL < LLONG_MIN / bL) ov = 1; }
+				else if (bL < 0) { if (bL < LLONG_MAX / aL) ov = 1; }
+			}
+			if (ov)
 				intovfl();
+			cp->cq = (Llong)((ULlong)aL * (ULlong)bL);
 			break;
+		}
 #endif
 		case TYREAL:
 		case TYDREAL:
@@ -3359,11 +3503,32 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 #ifdef TYQUAD0
 		case TYQUAD:
 #endif
-			cp->ci = ap->ci / bp->ci;
+			{
+			int32_t a32 = (int32_t)ap->ci, b32 = (int32_t)bp->ci;
+			if (b32 == 0) {
+				err("integer division by zero");
+				cp->ci = 0;
+			} else if (a32 == INT32_MIN && b32 == -1) {
+				intovfl();
+				cp->ci = (ftnint)INT32_MIN;
+			} else {
+				cp->ci = (ftnint)(a32 / b32);
+			}
+			}
 			break;
 #ifndef NO_LONG_LONG
 		case TYQUAD:
-			cp->cq = ap->cq / bp->cq;
+			aL = ap->cq;
+			bL = bp->cq;
+			if (bL == 0) {
+				err("integer division by zero");
+				cp->cq = 0;
+			} else if (aL == LLONG_MIN && bL == -1) {
+				intovfl();
+				cp->cq = LLONG_MIN;
+			} else {
+				cp->cq = aL / bL;
+			}
 			break;
 #endif
 		case TYREAL:
@@ -3381,11 +3546,30 @@ consbinop(int opcode, int type, Constp cpp, Constp app, Constp bpp)
 		if( ISINT(type) )
 		{
 #ifndef NO_LONG_LONG
-			if (type == TYQUAD)
-				cp->cq = ap->cq % bp->cq;
-			else
+			if (type == TYQUAD) {
+				aL = ap->cq;
+				bL = bp->cq;
+				if (bL == 0) {
+					err("integer mod by zero");
+					cp->cq = 0;
+				} else if (aL == LLONG_MIN && bL == -1) {
+					cp->cq = 0;
+				} else {
+					cp->cq = aL % bL;
+				}
+			} else
 #endif
-				cp->ci = ap->ci % bp->ci;
+			{
+				int32_t a32 = (int32_t)ap->ci, b32 = (int32_t)bp->ci;
+				if (b32 == 0) {
+					err("integer mod by zero");
+					cp->ci = 0;
+				} else if (a32 == INT32_MIN && b32 == -1) {
+					cp->ci = 0;
+				} else {
+					cp->ci = (ftnint)(a32 % b32);
+				}
+			}
 			break;
 		}
 		else
@@ -3626,6 +3810,8 @@ mkpower(expptr p)
 				err("integer**negative");
 				return( errnode() );
 			}
+			if (rp->constblock.Const.ci == INT32_MIN || rp->constblock.Const.ci == LONG_MIN)
+				goto runtime_pow;
 			rp->constblock.Const.ci = - rp->constblock.Const.ci;
 			p->exprblock.leftp = lp
 				= fixexpr((Exprp)mkexpr(OPSLASH, ICON(1), lp));
@@ -3642,6 +3828,7 @@ mkpower(expptr p)
 			return(p);
 		}
 	}
+ runtime_pow:
 	if( ISINT(rtype) )
 	{
 		if(ltype==TYSHORT && rtype==TYSHORT && (!ISCONST(lp) || tyint==TYSHORT) )
