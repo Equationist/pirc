@@ -175,6 +175,7 @@ type
 
     { ---- l-value / address & expression emission ---- }
     function  EmitLValueAddr(AExpr: TASTExpr; out AOutType: TTypeDesc): string;
+    function  EmitRawMemPtr(AExpr: TASTExpr): string;
     function  EmitExpr(AExpr: TASTExpr): string;
     procedure EmitExprInto(AExpr: TASTExpr; const ADstPtr: string; ADstType: TTypeDesc);
     function  EmitIdentExpr(AE: TIdentExpr): string;
@@ -207,6 +208,8 @@ type
     procedure EmitStmt(AStmt: TASTStmt);
     procedure EmitCompoundStmt(AStmt: TCompoundStmt);
     procedure EmitAssignment(AStmt: TAssignment);
+    procedure EmitSubscriptStoreAt(const ABasePtr: string; AContainerTy: TTypeDesc;
+                                   AIdxExpr, AValExpr: TASTExpr);
     procedure EmitFieldAssignment(AStmt: TFieldAssignment);
     procedure EmitStaticSubscriptAssign(AStmt: TStaticSubscriptAssign);
     procedure EmitPointerWriteStmt(AStmt: TPointerWriteStmt);
@@ -2401,7 +2404,9 @@ begin
 
       if HasSelf then
       begin
-        Slot := AddLocal('Self', AOwnerClass, False);
+        { Record Self is passed as a pointer (%p_self: ptr) to the aggregate,
+          so treat it as a var-param pointer slot just like any var record. }
+        Slot := AddLocal('Self', AOwnerClass, (AOwnerClass <> nil) and IsAggType(AOwnerClass));
         Slot.SkipRelease := True;
         FCurSelfSlot := Slot.SlotReg;
         EmitI('store.ptr %p_self, ' + FCurSelfSlot + ', align 8');
@@ -3026,6 +3031,17 @@ begin
         EmitI(TmpBuf + ' = ptr_add.i64 ' + BasePtr + ', ' + IntToStr(FA.FieldInfo.Offset) + ' [inbounds]');
         BasePtr := TmpBuf;
       end;
+      if FA.IsCharAccess and (FA.PropIndexExpr <> nil) then
+      begin
+        TmpBuf := FW.FreshTmp('sf');
+        EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+        IdxVal := EmitExpr(FA.PropIndexExpr);
+        Idx64 := CoerceIntWidth(IdxVal, PirScalarType(FA.PropIndexExpr.ResolvedType), 'i64',
+                                IsUnsignedIntType(FA.PropIndexExpr.ResolvedType));
+        Result := FW.FreshTmp('cp');
+        EmitI(Result + ' = ptr_add.i64 ' + TmpBuf + ', ' + Idx64 + ' [inbounds]');
+        Exit;
+      end;
       if FA.IsArrayAccess and (FA.PropIndexExpr <> nil) then
       begin
         IdxVal := EmitExpr(FA.PropIndexExpr);
@@ -3140,6 +3156,18 @@ begin
   TmpBuf := AllocSlot(PirTypeByteSize(AExpr.ResolvedType), PirTypeAlign(AExpr.ResolvedType), 'lv');
   EmitExprInto(AExpr, TmpBuf, AExpr.ResolvedType);
   Result := TmpBuf;
+end;
+
+function TCodeGenPIR.EmitRawMemPtr(AExpr: TASTExpr): string;
+var
+  DummyTy: TTypeDesc;
+begin
+  { Upstream AnalyseRawMemOperand rewrites Move/FillByte variable operands to
+    TAddrOfExpr so backends receive a pointer expression directly. }
+  if AExpr is TAddrOfExpr then
+    Result := EmitExpr(AExpr)
+  else
+    Result := EmitLValueAddr(AExpr, DummyTy);
 end;
 
 { ------------------------------------------------------------------ }
@@ -3570,17 +3598,9 @@ begin
   { String field char access: Obj.StrField[Idx] }
   if AE.IsCharAccess and (AE.PropIndexExpr <> nil) then
   begin
-    BasePtr := EmitLValueAddr(AE, BaseTy);
-    StrBase := FW.FreshTmp('sf');
-    EmitI(StrBase + ' = load.ptr ' + BasePtr + ', align 8');
-    IdxVal := EmitExpr(AE.PropIndexExpr);
-    Idx64 := CoerceIntWidth(IdxVal, PirScalarType(AE.PropIndexExpr.ResolvedType), 'i64',
-                            IsUnsignedIntType(AE.PropIndexExpr.ResolvedType));
-    Tmp := FW.FreshTmp('cp');
-    EmitI(Tmp + ' = ptr_add.i64 ' + StrBase + ', ' + Idx64 + ' [inbounds]');
-    ChVal := FW.FreshTmp('ch');
-    EmitI(ChVal + ' = load.i8 ' + Tmp + ', align 1');
-    Exit(ChVal);
+    Tmp := EmitLValueAddr(AE, BaseTy);
+    ChVal := LoadScalar(Tmp, FSymTable.TypeByte);
+    Exit(CoerceScalar(ChVal, FSymTable.TypeByte, AE.ResolvedType));
   end;
 
   { Plain field read }
@@ -4655,17 +4675,6 @@ begin
   AHandled := True;
   Result := '';
 
-  { Attribute RTTI builtins }
-  if AE.IsBuiltinHasClassAttr then
-  begin
-    V0 := FW.FreshTmp('c1');
-    EmitI(V0 + ' = addr ' + PirSym('typeinfo_' + CodegenMangle(AE.HasClassAttrClass)));
-    V1 := FW.FreshTmp('c2');
-    EmitI(V1 + ' = addr ' + PirSym('typeinfo_' + CodegenMangle(AE.HasClassAttrAttr)));
-    Result := EmitCallVal('_HasClassAttribute', '(%c: ptr, %a: ptr) : i8, cc "c", zeroext', 'i8', V0 + ', ' + V1);
-    Exit;
-  end;
-
   if AE.Args.Count > 0 then A0 := TASTExpr(AE.Args.Items[0]) else A0 := nil;
   if AE.Args.Count > 1 then A1 := TASTExpr(AE.Args.Items[1]) else A1 := nil;
   if AE.Args.Count > 2 then A2 := TASTExpr(AE.Args.Items[2]) else A2 := nil;
@@ -5230,7 +5239,35 @@ begin
     Exit(CoerceScalar(EmitCallVal('_ProcessExitCode', '(%h: ptr) : i32, cc "c", signext', 'i32', EmitExpr(A0)),
                       FSymTable.TypeInteger, AE.ResolvedType));
 
-  { Typecasts: string(pchar), PChar(str), Pointer(x), Int32(x), Float64(x), TClass(x), ... }
+  { Reflection / RTTI built-ins }
+  if IsBuiltinCall(AE, 'MethodAddress') and (A0 <> nil) and (A1 <> nil) then
+    Exit(EmitCallVal('_MethodAddress', '(%s: ptr, %n: ptr) : ptr, cc "c"', 'ptr',
+                     EmitExpr(A0) + ', ' + EmitExpr(A1)));
+  if AE.IsBuiltinHasClassAttr and (A0 <> nil) and (A1 <> nil) then
+    Exit(EmitCallVal('_HasClassAttribute', '(%c: ptr, %a: ptr) : i8, cc "c", zeroext', 'i8',
+                     EmitExpr(A0) + ', ' + EmitExpr(A1)));
+  if (AE.AttrRTTIBuiltin <> '') and (A0 <> nil) and (A1 <> nil) then
+  begin
+    if SameText(AE.AttrRTTIBuiltin, 'GetClassAttribute') then
+      Exit(EmitCallVal('_GetClassAttribute', '(%c: ptr, %a: ptr) : ptr, cc "c"', 'ptr',
+                       EmitExpr(A0) + ', ' + EmitExpr(A1)))
+    else if SameText(AE.AttrRTTIBuiltin, 'HasMethodAttribute') and (A2 <> nil) then
+      Exit(EmitCallVal('_HasMethodAttribute', '(%c: ptr, %n: ptr, %a: ptr) : i8, cc "c", zeroext', 'i8',
+                       EmitExpr(A0) + ', ' + EmitExpr(A1) + ', ' + EmitExpr(A2)))
+    else if SameText(AE.AttrRTTIBuiltin, 'GetMethodAttribute') and (A2 <> nil) then
+      Exit(EmitCallVal('_GetMethodAttribute', '(%c: ptr, %n: ptr, %a: ptr) : ptr, cc "c"', 'ptr',
+                       EmitExpr(A0) + ', ' + EmitExpr(A1) + ', ' + EmitExpr(A2)))
+    else if SameText(AE.AttrRTTIBuiltin, 'MethodAttributeCount') then
+      Exit(CoerceScalar(EmitCallVal('_MethodAttributeCount', '(%c: ptr, %n: ptr) : i32, cc "c", signext', 'i32',
+                                    EmitExpr(A0) + ', ' + EmitExpr(A1)),
+                        FSymTable.TypeInteger, AE.ResolvedType))
+    else if SameText(AE.AttrRTTIBuiltin, 'GetMethodAttributeAt') and (A2 <> nil) then
+      Exit(EmitCallVal('_GetMethodAttributeAt', '(%c: ptr, %n: ptr, %i: i32 signext) : ptr, cc "c"', 'ptr',
+                       EmitExpr(A0) + ', ' + EmitExpr(A1) + ', ' +
+                       CoerceScalar(EmitExpr(A2), A2.ResolvedType, FSymTable.TypeInteger)));
+  end;
+
+  { Typecasts: string(pchar), PChar(str), Pointer(x), Int32(x), Float64(x), TClass(x), TRunMethod(M), ... }
   if (AE.ResolvedDecl = nil) and (not AE.IsIndirectCall) and (not AE.IsProcFieldCall) and
      (AE.Args.Count = 1) and (A0 <> nil) then
   begin
@@ -5243,6 +5280,10 @@ begin
       EmitExprInto(A0, Tmp, AE.ResolvedType);
       Exit(Tmp);
     end;
+    if (AE.ResolvedType <> nil) and IsAggType(AE.ResolvedType) and
+       (A0.ResolvedType <> nil) and IsAggType(A0.ResolvedType) and
+       (PirTypeByteSize(A0.ResolvedType) = PirTypeByteSize(AE.ResolvedType)) then
+      Exit(EmitExpr(A0));
     if (AE.ResolvedType <> nil) and (not IsAggType(AE.ResolvedType)) then
     begin
       if TryLiteralImm(A0, Tmp, Tmp2) then
@@ -5280,7 +5321,15 @@ begin
   if (AE.ResolvedDecl = nil) and (not AE.IsIndirectCall) and (not AE.IsProcFieldCall) then
   begin
     Result := EmitBuiltinFuncExpr(AE, Handled);
-    if Handled then Exit;
+    if Handled then
+    begin
+      if (ASretPtr <> '') and IsAggType(AE.ResolvedType) and (Result <> ASretPtr) then
+      begin
+        EmitCopyMem(ASretPtr, Result, PirTypeByteSize(AE.ResolvedType), PirTypeAlign(AE.ResolvedType));
+        Result := ASretPtr;
+      end;
+      Exit;
+    end;
   end;
 
   SretBuf := ASretPtr;
@@ -5313,6 +5362,8 @@ begin
   end;
 
   MD := TMethodDecl(AE.ResolvedDecl);
+  if MD = nil then
+    raise EPIRCodeGenError.Create('Unsupported built-in or unresolved function call: ' + AE.Name);
   SelfPtr := '';
   if AE.IsImplicitSelfMethod and (FCurSelfSlot <> '') then
   begin
@@ -5320,7 +5371,7 @@ begin
     EmitI(SelfPtr + ' = load.ptr ' + FCurSelfSlot + ', align 8');
   end;
   Result := EmitDirectCall(MD, SelfPtr, '', SretBuf, AE.Args,
-                           (MD <> nil) and (MD.VTableSlot >= 0) and (SelfPtr <> ''),
+                           (MD.VTableSlot >= 0) and (SelfPtr <> ''),
                            MD.VTableSlot);
 end;
 
@@ -5330,6 +5381,9 @@ var
   MD: TMethodDecl;
   ITD: TInterfaceTypeDesc;
   PT: TProceduralTypeDesc;
+  RecvTy: TTypeDesc;
+  RecvSlot: TLocalSlot;
+  RecvSym: TSymbol;
   MIdx: Int;
 begin
   if AE.LoweredCall <> nil then
@@ -5345,13 +5399,35 @@ begin
   { Built-in InheritsFrom }
   if AE.IsBuiltinInheritsFrom and (AE.Args.Count = 1) then
   begin
-    if AE.ObjExpr <> nil then BasePtr := EmitExpr(AE.ObjExpr)
+    RecvTy := AE.ResolvedClassType;
+    if AE.ObjExpr <> nil then
+    begin
+      if RecvTy = nil then RecvTy := AE.ObjExpr.ResolvedType;
+      BasePtr := EmitExpr(AE.ObjExpr);
+    end
     else
     begin
-      BasePtr := FW.FreshTmp('ti');
-      EmitI(BasePtr + ' = addr ' + PirSym('typeinfo_' + TypeSymBase(AE.ResolvedClassType, AE.ObjectName)));
+      if RecvTy = nil then
+      begin
+        RecvSlot := FindLocal(AE.ObjectName);
+        if RecvSlot <> nil then RecvTy := RecvSlot.TypeDesc
+        else if FSymTable <> nil then
+        begin
+          RecvSym := FSymTable.Lookup(AE.ObjectName);
+          if RecvSym <> nil then RecvTy := RecvSym.TypeDesc;
+        end;
+      end;
+      BasePtr := LoadScalar(VarAddr(AE.ObjectName, AE.IsGlobal, ''), FSymTable.TypePointer);
     end;
     TIPtr := EmitExpr(TASTExpr(AE.Args.Items[0]));
+    if (RecvTy <> nil) and (RecvTy.Kind = tyClass) then
+    begin
+      Tmp := EmitCallVal('_IsInstance', '(%o: ptr, %t: ptr) : i32, cc "c", signext', 'i32',
+                         BasePtr + ', ' + TIPtr);
+      Result := FW.FreshTmp('ih');
+      EmitI(Result + ' = cmp_ne.i32 ' + Tmp + ', 0');
+      Exit;
+    end;
     Exit(EmitCallVal('_InheritsFrom', '(%c: ptr, %p: ptr) : i8, cc "c", zeroext', 'i8', BasePtr + ', ' + TIPtr));
   end;
 
@@ -5444,9 +5520,10 @@ begin
 
   { Regular or virtual class/record method call }
   MD := TMethodDecl(AE.ResolvedMethod);
+  if MD = nil then
+    raise EPIRCodeGenError.Create('Unresolved method call expression: ' + AE.Name);
   Result := EmitDirectCall(MD, BasePtr, '', SretBuf, AE.Args,
-                           (MD <> nil) and (MD.VTableSlot >= 0),
-                           MD.VTableSlot);
+                           MD.VTableSlot >= 0, MD.VTableSlot);
 end;
 
 function TCodeGenPIR.EmitIndirectCallExpr(AE: TIndirectFuncCallExpr; const ASretPtr: string): string;
@@ -5974,12 +6051,119 @@ begin
     StoreScalar(Val, DstAddr, LhsTy);
 end;
 
-procedure TCodeGenPIR.EmitFieldAssignment(AStmt: TFieldAssignment);
+procedure TCodeGenPIR.EmitSubscriptStoreAt(const ABasePtr: string; AContainerTy: TTypeDesc;
+                                           AIdxExpr, AValExpr: TASTExpr);
 var
-  BasePtr, DstAddr, Val, TmpBuf, IdxVal, Idx64, AdjIdx, Off: string;
-  DstTy: TTypeDesc;
+  BasePtr, IdxVal, Idx64, AdjIdx, Off, ElemPtr, TmpBuf, Val, LenVal, OobCond, LOob, LOk: string;
+  ElemTy: TTypeDesc;
   SAT: TStaticArrayTypeDesc;
   ElemSz: Int;
+begin
+  BasePtr := ABasePtr;
+  IdxVal := EmitExpr(AIdxExpr);
+  Idx64 := CoerceIntWidth(IdxVal, PirScalarType(AIdxExpr.ResolvedType), 'i64',
+                          IsUnsignedIntType(AIdxExpr.ResolvedType));
+
+  if (AContainerTy <> nil) and (AContainerTy.Kind = tyStaticArray) then
+  begin
+    SAT := TStaticArrayTypeDesc(AContainerTy);
+    ElemTy := SAT.ElementType;
+    ElemSz := PirTypeByteSize(ElemTy);
+    if SAT.LowBound <> 0 then
+    begin
+      AdjIdx := FW.FreshTmp('ai');
+      EmitI(AdjIdx + ' = sub.i64 ' + Idx64 + ', ' + IntToStr(SAT.LowBound));
+    end
+    else
+      AdjIdx := Idx64;
+  end
+  else if (AContainerTy <> nil) and (AContainerTy.Kind = tyDynArray) then
+  begin
+    TmpBuf := FW.FreshTmp('da');
+    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+    BasePtr := TmpBuf;
+    LenVal := EmitCallVal('_DynArrayLength', '(%p: ptr) : i64, cc "c"', 'i64', BasePtr);
+    OobCond := FW.FreshTmp('oob');
+    EmitI(OobCond + ' = cmp_ge_u.i64 ' + Idx64 + ', ' + LenVal);
+    LOob := FW.FreshLabel('da_oob');
+    LOk  := FW.FreshLabel('da_ok');
+    EmitI('br ' + OobCond + ', ' + LOob + ', ' + LOk);
+    FBlockTerminated := True;
+    EmitL(LOob);
+    EmitCallVoid('_Raise_RangeError', '() : void, cc "c", noreturn', '');
+    EmitI('unreachable');
+    FBlockTerminated := True;
+    EmitL(LOk);
+    ElemTy := TDynArrayTypeDesc(AContainerTy).ElementType;
+    ElemSz := PirTypeByteSize(ElemTy);
+    AdjIdx := Idx64;
+  end
+  else if (AContainerTy <> nil) and (AContainerTy.Kind = tyOpenArray) then
+  begin
+    TmpBuf := FW.FreshTmp('oa');
+    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+    BasePtr := TmpBuf;
+    ElemTy := TOpenArrayTypeDesc(AContainerTy).ElementType;
+    ElemSz := PirTypeByteSize(ElemTy);
+    AdjIdx := Idx64;
+  end
+  else if (AContainerTy <> nil) and AContainerTy.IsString() then
+  begin
+    { String byte write: ensure unique copy-on-write buffer first }
+    TmpBuf := FW.FreshTmp('so');
+    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+    LenVal := EmitCallVal('_StringUnique', '(%s: ptr) : ptr, cc "c"', 'ptr', TmpBuf);
+    EmitI('store.ptr ' + LenVal + ', ' + BasePtr + ', align 8');
+    ElemPtr := FW.FreshTmp('cp');
+    EmitI(ElemPtr + ' = ptr_add.i64 ' + LenVal + ', ' + Idx64 + ' [inbounds]');
+    Val := CoerceScalar(EmitExpr(AValExpr), AValExpr.ResolvedType, FSymTable.TypeByte);
+    EmitI('store.i8 ' + Val + ', ' + ElemPtr + ', align 1');
+    Exit;
+  end
+  else
+  begin
+    { Pointer / PChar subscript write }
+    TmpBuf := FW.FreshTmp('pp');
+    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+    BasePtr := TmpBuf;
+    if (AContainerTy <> nil) and (AContainerTy.Kind = tyPChar) then
+      ElemTy := FSymTable.TypeByte
+    else if (AContainerTy <> nil) and (AContainerTy.Kind = tyPointer) and
+            (TPointerTypeDesc(AContainerTy).BaseType <> nil) then
+      ElemTy := TPointerTypeDesc(AContainerTy).BaseType
+    else
+      ElemTy := AValExpr.ResolvedType;
+    ElemSz := PirTypeByteSize(ElemTy);
+    AdjIdx := Idx64;
+  end;
+
+  Off := FW.FreshTmp('off');
+  EmitI(Off + ' = mul.i64 ' + AdjIdx + ', ' + IntToStr(ElemSz));
+  ElemPtr := FW.FreshTmp('ep');
+  EmitI(ElemPtr + ' = ptr_add.i64 ' + BasePtr + ', ' + Off + ' [inbounds]');
+
+  if IsAggType(ElemTy) then
+  begin
+    TmpBuf := AllocSlot(PirTypeByteSize(ElemTy), PirTypeAlign(ElemTy), 'se');
+    EmitExprInto(AValExpr, TmpBuf, ElemTy);
+    if not ArcExprOwnsRef(AValExpr) then EmitRetainAt(TmpBuf, ElemTy);
+    EmitReleaseAt(ElemPtr, ElemTy, False);
+    EmitCopyMem(ElemPtr, TmpBuf, PirTypeByteSize(ElemTy), PirTypeAlign(ElemTy));
+  end
+  else
+  begin
+    Val := CoerceScalar(EmitExpr(AValExpr), AValExpr.ResolvedType, ElemTy);
+    if ArcScopeExitReleaseKind(ElemTy) <> arkNone then
+      EmitStoreManagedScalar(ElemPtr, Val, ElemTy, ArcExprOwnsRef(AValExpr), False, False)
+    else
+      StoreScalar(Val, ElemPtr, ElemTy);
+  end;
+end;
+
+procedure TCodeGenPIR.EmitFieldAssignment(AStmt: TFieldAssignment);
+var
+  BasePtr, DstAddr, Val, TmpBuf: string;
+  DstTy: TTypeDesc;
   IsWeakF, IsUnretF, OwnsRhs: Boolean;
 begin
   if AStmt.SetterCall <> nil then
@@ -5988,115 +6172,70 @@ begin
     Exit;
   end;
 
+  IsWeakF := False;
+  IsUnretF := False;
   if AStmt.IsClassVarWrite and (AStmt.ClassVarEmitName <> '') then
   begin
     DstAddr := FW.FreshTmp('cv');
     EmitI(DstAddr + ' = addr ' + PirSym(CodegenMangle(RawSymName(AStmt.ClassVarEmitName))));
     DstTy := AStmt.ClassVarLhsType;
-    if IsAggType(DstTy) then
-    begin
-      TmpBuf := AllocSlot(PirTypeByteSize(DstTy), PirTypeAlign(DstTy), 'cv');
-      EmitExprInto(AStmt.Expr, TmpBuf, DstTy);
-      if not ArcExprOwnsRef(AStmt.Expr) then EmitRetainAt(TmpBuf, DstTy);
-      EmitReleaseAt(DstAddr, DstTy, False);
-      EmitCopyMem(DstAddr, TmpBuf, PirTypeByteSize(DstTy), PirTypeAlign(DstTy));
-    end
-    else
-    begin
-      Val := CoerceScalar(EmitExpr(AStmt.Expr), AStmt.Expr.ResolvedType, DstTy);
-      if ArcScopeExitReleaseKind(DstTy) <> arkNone then
-        EmitStoreManagedScalar(DstAddr, Val, DstTy, ArcExprOwnsRef(AStmt.Expr), False, False)
-      else
-        StoreScalar(Val, DstAddr, DstTy);
-    end;
-    Exit;
-  end;
-
-  if AStmt.ObjExpr <> nil then
-  begin
-    if (AStmt.ObjExpr.ResolvedType <> nil) and (AStmt.ObjExpr.ResolvedType.Kind = tyClass) then
-      BasePtr := EmitExpr(AStmt.ObjExpr)
-    else
-      BasePtr := EmitLValueAddr(AStmt.ObjExpr, DstTy);
-  end
-  else if AStmt.IsImplicitSelf and (AStmt.ImplicitBaseInfo <> nil) then
-  begin
-    BasePtr := FW.FreshTmp('sp');
-    EmitI(BasePtr + ' = load.ptr ' + FCurSelfSlot + ', align 8');
-    if AStmt.ImplicitBaseInfo.Offset <> 0 then
-    begin
-      TmpBuf := FW.FreshTmp('bf');
-      EmitI(TmpBuf + ' = ptr_add.i64 ' + BasePtr + ', ' + IntToStr(AStmt.ImplicitBaseInfo.Offset) + ' [inbounds]');
-      BasePtr := TmpBuf;
-    end;
-    if AStmt.IsClassAccess then
-    begin
-      TmpBuf := FW.FreshTmp('co');
-      EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-      BasePtr := TmpBuf;
-    end;
   end
   else
   begin
-    BasePtr := VarAddr(AStmt.RecordName, AStmt.IsGlobal, '');
-    if AStmt.IsClassAccess then
+    if AStmt.ObjExpr <> nil then
     begin
-      TmpBuf := FW.FreshTmp('co');
-      EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-      BasePtr := TmpBuf;
+      if (AStmt.ObjExpr.ResolvedType <> nil) and (AStmt.ObjExpr.ResolvedType.Kind = tyClass) then
+        BasePtr := EmitExpr(AStmt.ObjExpr)
+      else
+        BasePtr := EmitLValueAddr(AStmt.ObjExpr, DstTy);
+    end
+    else if AStmt.IsImplicitSelf and (AStmt.ImplicitBaseInfo <> nil) then
+    begin
+      BasePtr := FW.FreshTmp('sp');
+      EmitI(BasePtr + ' = load.ptr ' + FCurSelfSlot + ', align 8');
+      if AStmt.ImplicitBaseInfo.Offset <> 0 then
+      begin
+        TmpBuf := FW.FreshTmp('bf');
+        EmitI(TmpBuf + ' = ptr_add.i64 ' + BasePtr + ', ' + IntToStr(AStmt.ImplicitBaseInfo.Offset) + ' [inbounds]');
+        BasePtr := TmpBuf;
+      end;
+      if AStmt.IsClassAccess then
+      begin
+        TmpBuf := FW.FreshTmp('co');
+        EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+        BasePtr := TmpBuf;
+      end;
+    end
+    else
+    begin
+      BasePtr := VarAddr(AStmt.RecordName, AStmt.IsGlobal, '');
+      if AStmt.IsClassAccess then
+      begin
+        TmpBuf := FW.FreshTmp('co');
+        EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
+        BasePtr := TmpBuf;
+      end;
     end;
-  end;
 
-  DstAddr := BasePtr;
-  DstTy := AStmt.Expr.ResolvedType;
-  IsWeakF := False;
-  IsUnretF := False;
-  if AStmt.FieldInfo <> nil then
-  begin
-    if AStmt.FieldInfo.Offset <> 0 then
+    DstAddr := BasePtr;
+    DstTy := AStmt.Expr.ResolvedType;
+    if AStmt.FieldInfo <> nil then
     begin
-      DstAddr := FW.FreshTmp('fp');
-      EmitI(DstAddr + ' = ptr_add.i64 ' + BasePtr + ', ' + IntToStr(AStmt.FieldInfo.Offset) + ' [inbounds]');
+      if AStmt.FieldInfo.Offset <> 0 then
+      begin
+        DstAddr := FW.FreshTmp('fp');
+        EmitI(DstAddr + ' = ptr_add.i64 ' + BasePtr + ', ' + IntToStr(AStmt.FieldInfo.Offset) + ' [inbounds]');
+      end;
+      DstTy := AStmt.FieldInfo.TypeDesc;
+      IsWeakF := AStmt.FieldInfo.IsWeak;
+      IsUnretF := AStmt.FieldInfo.IsUnretained;
     end;
-    DstTy := AStmt.FieldInfo.TypeDesc;
-    IsWeakF := AStmt.FieldInfo.IsWeak;
-    IsUnretF := AStmt.FieldInfo.IsUnretained;
   end;
 
   if AStmt.IsElemWrite and (AStmt.PropIndexExpr <> nil) and (DstTy <> nil) then
   begin
-    IdxVal := EmitExpr(AStmt.PropIndexExpr);
-    Idx64 := CoerceIntWidth(IdxVal, PirScalarType(AStmt.PropIndexExpr.ResolvedType), 'i64',
-                            IsUnsignedIntType(AStmt.PropIndexExpr.ResolvedType));
-    if DstTy.Kind = tyStaticArray then
-    begin
-      SAT := TStaticArrayTypeDesc(DstTy);
-      DstTy := SAT.ElementType;
-      ElemSz := PirTypeByteSize(DstTy);
-      if SAT.LowBound <> 0 then
-      begin
-        AdjIdx := FW.FreshTmp('ai');
-        EmitI(AdjIdx + ' = sub.i64 ' + Idx64 + ', ' + IntToStr(SAT.LowBound));
-      end
-      else
-        AdjIdx := Idx64;
-    end
-    else
-    begin
-      TmpBuf := FW.FreshTmp('da');
-      EmitI(TmpBuf + ' = load.ptr ' + DstAddr + ', align 8');
-      DstAddr := TmpBuf;
-      DstTy := TDynArrayTypeDesc(DstTy).ElementType;
-      ElemSz := PirTypeByteSize(DstTy);
-      AdjIdx := Idx64;
-    end;
-    Off := FW.FreshTmp('off');
-    EmitI(Off + ' = mul.i64 ' + AdjIdx + ', ' + IntToStr(ElemSz));
-    TmpBuf := FW.FreshTmp('ep');
-    EmitI(TmpBuf + ' = ptr_add.i64 ' + DstAddr + ', ' + Off + ' [inbounds]');
-    DstAddr := TmpBuf;
-    IsWeakF := False;
-    IsUnretF := False;
+    EmitSubscriptStoreAt(DstAddr, DstTy, AStmt.PropIndexExpr, AStmt.Expr);
+    Exit;
   end;
 
   if IsAggType(DstTy) then
@@ -6115,7 +6254,7 @@ begin
     Val := CoerceScalar(EmitExpr(AStmt.Expr), AStmt.Expr.ResolvedType, DstTy);
     if ArcScopeExitReleaseKind(DstTy) <> arkNone then
       EmitStoreManagedScalar(DstAddr, Val, DstTy, ArcExprOwnsRef(AStmt.Expr), IsWeakF, IsUnretF)
-    else if (AStmt.FieldInfo <> nil) and (not AStmt.IsElemWrite) then
+    else if (not AStmt.IsClassVarWrite) and (AStmt.FieldInfo <> nil) then
       StoreScalarAlign(Val, DstAddr, DstTy, EffectiveFieldAlign(DstTy, AStmt.FieldInfo.Offset))
     else
       StoreScalar(Val, DstAddr, DstTy);
@@ -6124,10 +6263,8 @@ end;
 
 procedure TCodeGenPIR.EmitStaticSubscriptAssign(AStmt: TStaticSubscriptAssign);
 var
-  BasePtr, IdxVal, Idx64, AdjIdx, Off, ElemPtr, TmpBuf, Val, LenVal, OobCond, LOob, LOk: string;
-  ArrTy, ElemTy: TTypeDesc;
-  SAT: TStaticArrayTypeDesc;
-  ElemSz: Int;
+  BasePtr, TmpBuf: string;
+  ArrTy: TTypeDesc;
 begin
   if AStmt.SetterCall <> nil then
   begin
@@ -6152,104 +6289,7 @@ begin
   else
     BasePtr := VarAddr(AStmt.ArrayName, AStmt.IsGlobal, '');
 
-  IdxVal := EmitExpr(AStmt.IndexExpr);
-  Idx64 := CoerceIntWidth(IdxVal, PirScalarType(AStmt.IndexExpr.ResolvedType), 'i64',
-                          IsUnsignedIntType(AStmt.IndexExpr.ResolvedType));
-
-  if (ArrTy <> nil) and (ArrTy.Kind = tyStaticArray) then
-  begin
-    SAT := TStaticArrayTypeDesc(ArrTy);
-    ElemTy := SAT.ElementType;
-    ElemSz := PirTypeByteSize(ElemTy);
-    if SAT.LowBound <> 0 then
-    begin
-      AdjIdx := FW.FreshTmp('ai');
-      EmitI(AdjIdx + ' = sub.i64 ' + Idx64 + ', ' + IntToStr(SAT.LowBound));
-    end
-    else
-      AdjIdx := Idx64;
-  end
-  else if (ArrTy <> nil) and (ArrTy.Kind = tyDynArray) then
-  begin
-    TmpBuf := FW.FreshTmp('da');
-    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-    BasePtr := TmpBuf;
-    LenVal := EmitCallVal('_DynArrayLength', '(%p: ptr) : i64, cc "c"', 'i64', BasePtr);
-    OobCond := FW.FreshTmp('oob');
-    EmitI(OobCond + ' = cmp_ge_u.i64 ' + Idx64 + ', ' + LenVal);
-    LOob := FW.FreshLabel('da_oob');
-    LOk  := FW.FreshLabel('da_ok');
-    EmitI('br ' + OobCond + ', ' + LOob + ', ' + LOk);
-    FBlockTerminated := True;
-    EmitL(LOob);
-    EmitCallVoid('_Raise_RangeError', '() : void, cc "c", noreturn', '');
-    EmitI('unreachable');
-    FBlockTerminated := True;
-    EmitL(LOk);
-    ElemTy := TDynArrayTypeDesc(ArrTy).ElementType;
-    ElemSz := PirTypeByteSize(ElemTy);
-    AdjIdx := Idx64;
-  end
-  else if (ArrTy <> nil) and (ArrTy.Kind = tyOpenArray) then
-  begin
-    TmpBuf := FW.FreshTmp('oa');
-    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-    BasePtr := TmpBuf;
-    ElemTy := TOpenArrayTypeDesc(ArrTy).ElementType;
-    ElemSz := PirTypeByteSize(ElemTy);
-    AdjIdx := Idx64;
-  end
-  else if (ArrTy <> nil) and ArrTy.IsString() then
-  begin
-    { String byte write: ensure unique copy-on-write buffer first }
-    TmpBuf := FW.FreshTmp('so');
-    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-    LenVal := EmitCallVal('_StringUnique', '(%s: ptr) : ptr, cc "c"', 'ptr', TmpBuf);
-    EmitI('store.ptr ' + LenVal + ', ' + BasePtr + ', align 8');
-    ElemPtr := FW.FreshTmp('cp');
-    EmitI(ElemPtr + ' = ptr_add.i64 ' + LenVal + ', ' + Idx64 + ' [inbounds]');
-    Val := CoerceScalar(EmitExpr(AStmt.ValueExpr), AStmt.ValueExpr.ResolvedType, FSymTable.TypeByte);
-    EmitI('store.i8 ' + Val + ', ' + ElemPtr + ', align 1');
-    Exit;
-  end
-  else
-  begin
-    { Pointer / PChar subscript write }
-    TmpBuf := FW.FreshTmp('pp');
-    EmitI(TmpBuf + ' = load.ptr ' + BasePtr + ', align 8');
-    BasePtr := TmpBuf;
-    if (ArrTy <> nil) and (ArrTy.Kind = tyPChar) then
-      ElemTy := FSymTable.TypeByte
-    else if (ArrTy <> nil) and (ArrTy.Kind = tyPointer) and
-            (TPointerTypeDesc(ArrTy).BaseType <> nil) then
-      ElemTy := TPointerTypeDesc(ArrTy).BaseType
-    else
-      ElemTy := AStmt.ValueExpr.ResolvedType;
-    ElemSz := PirTypeByteSize(ElemTy);
-    AdjIdx := Idx64;
-  end;
-
-  Off := FW.FreshTmp('off');
-  EmitI(Off + ' = mul.i64 ' + AdjIdx + ', ' + IntToStr(ElemSz));
-  ElemPtr := FW.FreshTmp('ep');
-  EmitI(ElemPtr + ' = ptr_add.i64 ' + BasePtr + ', ' + Off + ' [inbounds]');
-
-  if IsAggType(ElemTy) then
-  begin
-    TmpBuf := AllocSlot(PirTypeByteSize(ElemTy), PirTypeAlign(ElemTy), 'se');
-    EmitExprInto(AStmt.ValueExpr, TmpBuf, ElemTy);
-    if not ArcExprOwnsRef(AStmt.ValueExpr) then EmitRetainAt(TmpBuf, ElemTy);
-    EmitReleaseAt(ElemPtr, ElemTy, False);
-    EmitCopyMem(ElemPtr, TmpBuf, PirTypeByteSize(ElemTy), PirTypeAlign(ElemTy));
-  end
-  else
-  begin
-    Val := CoerceScalar(EmitExpr(AStmt.ValueExpr), AStmt.ValueExpr.ResolvedType, ElemTy);
-    if ArcScopeExitReleaseKind(ElemTy) <> arkNone then
-      EmitStoreManagedScalar(ElemPtr, Val, ElemTy, ArcExprOwnsRef(AStmt.ValueExpr), False, False)
-    else
-      StoreScalar(Val, ElemPtr, ElemTy);
-  end;
+  EmitSubscriptStoreAt(BasePtr, ArrTy, AStmt.IndexExpr, AStmt.ValueExpr);
 end;
 
 procedure TCodeGenPIR.EmitPointerWriteStmt(AStmt: TPointerWriteStmt);
@@ -6462,7 +6502,7 @@ end;
 procedure TCodeGenPIR.EmitForInStmt(AStmt: TForInStmt);
 var
   BasePtr, LenSlot, IdxSlot, VarAddrReg, LCond, LBody, LStep, LEnd: string;
-  IdxVal, LenVal, Cond, Off, ElemPtr, NextI, ElemVal, MaskVal, BitVal, InBit, Tmp: string;
+  IdxVal, LenVal, Cond, Off, ElemPtr, NextI, ElemVal, MaskVal, BitVal, InBit, Tmp, AdvSlot: string;
   ElemTy, CollTy, EnumTy: TTypeDesc;
   ElemSz: Int;
   LF: TLoopFrame;
@@ -6480,11 +6520,15 @@ begin
   ElemSz := PirTypeByteSize(ElemTy);
   CollTy := AStmt.CollExpr.ResolvedType;
 
-  { 1. Static array / dynamic array / open array / string byte iteration }
-  if AStmt.IsArrayIter or AStmt.IsDynArrayIter or AStmt.IsOpenArrayIter or AStmt.IsStringIter then
+  { 1. Static array / dynamic array / open array / string byte & UTF-8 codepoint iteration }
+  if AStmt.IsArrayIter or AStmt.IsDynArrayIter or AStmt.IsOpenArrayIter or
+     AStmt.IsStringIter or AStmt.IsCodePointIter then
   begin
     LenSlot := AllocSlot(8, 8, 'fl');
     IdxSlot := AllocSlot(8, 8, 'fi');
+    AdvSlot := '';
+    if AStmt.IsCodePointIter then
+      AdvSlot := AllocSlot(8, 8, 'fa');
     EmitI('store.i64 0, ' + IdxSlot + ', align 8');
 
     if AStmt.IsArrayIter then
@@ -6514,7 +6558,7 @@ begin
     end
     else
     begin
-      { String bytes }
+      { String bytes or UTF-8 codepoints }
       BasePtr := EmitExpr(AStmt.CollExpr);
       LenVal := EmitCallVal('_StringLength', '(%s: ptr) : i64, cc "c"', 'i64', BasePtr);
       EmitI('store.i64 ' + LenVal + ', ' + LenSlot + ', align 8');
@@ -6541,20 +6585,37 @@ begin
     PushLoop(LStep, LEnd);
     try
       EmitL(LBody);
-      Off := FW.FreshTmp('off');
-      EmitI(Off + ' = mul.i64 ' + IdxVal + ', ' + IntToStr(ElemSz));
-      ElemPtr := FW.FreshTmp('ep');
-      EmitI(ElemPtr + ' = ptr_add.i64 ' + BasePtr + ', ' + Off + ' [inbounds]');
       VarAddrReg := VarAddr(AStmt.VarName, AStmt.VarIsGlobal, '');
-      if IsAggType(ElemTy) then
-        EmitManagedCopy(VarAddrReg, ElemPtr, ElemTy, True)
+      if AStmt.IsCodePointIter then
+      begin
+        { _Utf8DecodeAt packs codepoint in low 32 bits and byte advance in high 32 bits }
+        Tmp := EmitCallVal('_Utf8DecodeAt', '(%s: ptr, %i: i64) : i64, cc "c"', 'i64',
+                           BasePtr + ', ' + IdxVal);
+        MaskVal := FW.FreshTmp('adv');
+        EmitI(MaskVal + ' = shr.i64 ' + Tmp + ', 32');
+        EmitI('store.i64 ' + MaskVal + ', ' + AdvSlot + ', align 8');
+        ElemVal := CoerceIntWidth(Tmp, 'i64', PirScalarType(ElemTy), False);
+        StoreScalar(ElemVal, VarAddrReg, ElemTy);
+      end
       else
       begin
-        ElemVal := LoadScalar(ElemPtr, ElemTy);
-        if ArcScopeExitReleaseKind(ElemTy) <> arkNone then
-          EmitStoreManagedScalar(VarAddrReg, ElemVal, ElemTy, False, False, False)
+        Off := FW.FreshTmp('off');
+        EmitI(Off + ' = mul.i64 ' + IdxVal + ', ' + IntToStr(ElemSz));
+        ElemPtr := FW.FreshTmp('ep');
+        EmitI(ElemPtr + ' = ptr_add.i64 ' + BasePtr + ', ' + Off + ' [inbounds]');
+        if IsAggType(ElemTy) then
+          EmitManagedCopy(VarAddrReg, ElemPtr, ElemTy, True)
         else
-          StoreScalar(ElemVal, VarAddrReg, ElemTy);
+        begin
+          if AStmt.IsStringIter then
+            ElemVal := CoerceScalar(LoadScalar(ElemPtr, FSymTable.TypeByte), FSymTable.TypeByte, ElemTy)
+          else
+            ElemVal := LoadScalar(ElemPtr, ElemTy);
+          if ArcScopeExitReleaseKind(ElemTy) <> arkNone then
+            EmitStoreManagedScalar(VarAddrReg, ElemVal, ElemTy, False, False, False)
+          else
+            StoreScalar(ElemVal, VarAddrReg, ElemTy);
+        end;
       end;
       EmitStmt(AStmt.Body);
       if not FBlockTerminated then
@@ -6569,8 +6630,18 @@ begin
     EmitL(LStep);
     IdxVal := FW.FreshTmp('ix');
     EmitI(IdxVal + ' = load.i64 ' + IdxSlot + ', align 8');
-    NextI := FW.FreshTmp('ni');
-    EmitI(NextI + ' = add.i64 ' + IdxVal + ', 1');
+    if AStmt.IsCodePointIter then
+    begin
+      MaskVal := FW.FreshTmp('ad');
+      EmitI(MaskVal + ' = load.i64 ' + AdvSlot + ', align 8');
+      NextI := FW.FreshTmp('ni');
+      EmitI(NextI + ' = add.i64 ' + IdxVal + ', ' + MaskVal);
+    end
+    else
+    begin
+      NextI := FW.FreshTmp('ni');
+      EmitI(NextI + ' = add.i64 ' + IdxVal + ', 1');
+    end;
     EmitI('store.i64 ' + NextI + ', ' + IdxSlot + ', align 8');
     EmitI('jmp ' + LCond);
     FBlockTerminated := True;
@@ -7433,14 +7504,14 @@ begin
   if IsBuiltinCall(ACall, 'Move') and (A0 <> nil) and (A1 <> nil) and (A2 <> nil) then
   begin
     EmitCallVoid('_BlaiseMove', '(%s: ptr, %d: ptr, %n: i64) : void, cc "c"',
-                 EmitLValueAddr(A0, Ty) + ', ' + EmitLValueAddr(A1, Ty) + ', ' +
+                 EmitRawMemPtr(A0) + ', ' + EmitRawMemPtr(A1) + ', ' +
                  CoerceScalar(EmitExpr(A2), A2.ResolvedType, FSymTable.TypeInt64));
     Exit;
   end;
   if IsBuiltinCall(ACall, 'FillByte') and (A0 <> nil) and (A1 <> nil) and (A2 <> nil) then
   begin
     EmitCallVoid('_BlaiseFillByte', '(%d: ptr, %n: i64, %v: i32 signext) : void, cc "c"',
-                 EmitLValueAddr(A0, Ty) + ', ' +
+                 EmitRawMemPtr(A0) + ', ' +
                  CoerceScalar(EmitExpr(A1), A1.ResolvedType, FSymTable.TypeInt64) + ', ' +
                  CoerceScalar(EmitExpr(A2), A2.ResolvedType, FSymTable.TypeInteger));
     Exit;
