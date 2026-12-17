@@ -1047,10 +1047,10 @@ var
   function strltnvf(a: strvsp; var b: idstr): boolean;
   var i, j, f: integer; c: char;
   begin
-    i := 1; j := 1;
-    while i < maxids do begin
+    i := 1; j := 1; f := maxids; c := ' ';
+    while i <= maxids do begin
       c := ' '; if a <> nil then begin c := a^.str[j]; j := j+1 end;
-      if lcase(c) <> lcase(b[i]) then begin f := i; i := maxids end else i := i+1;
+      if lcase(c) <> lcase(b[i]) then begin f := i; i := maxids + 1 end else i := i+1;
       if j > varsqt then begin a := a^.next; j := 1 end
     end;
     strltnvf := lcase(c) < lcase(b[f])
@@ -1543,19 +1543,23 @@ end;
                         nextch
                       end;
                     if chartp[ch] <> number then begin
-                      error(201); k := k+1; if k < digmax then digit[k] := '0'
+                      error(201); k := k+1; if k <= digmax then digit[k] := '0'
                     end else begin ev := 0; ferr := true;
                       repeat k := k+1;
-                        if k <= digmax then digit[k] := ch; nextch;
+                        if k <= digmax then digit[k] := ch;
                         if ferr then begin
-                          if ev <= mxint10 then
-                            ev := ev*10+ordint[digit[k]]
+                          if (ev < mxint10) or
+                             ((ev = mxint10) and (ordint[ch] <= maxint mod 10)) then
+                            ev := ev*10+ordint[ch]
                           else begin error(194); ferr := false end
-                        end
+                        end;
+                        nextch
                       until chartp[ch] <> number;
                       if (ev > maxexp) then begin
                         { clear out error exponent }
-                        while ks <= k do begin digit[ks] := '0'; ks := ks+1 end;
+                        while (ks <= k) and (ks <= digmax) do begin
+                          digit[ks] := '0'; ks := ks+1
+                        end;
                         if ferr then error(194);
                       end
                     end
@@ -1564,7 +1568,7 @@ end;
                  lvp^.cclass := reel;
                  with lvp^ do
                    begin for i := 1 to digmax do rvalb[i] := ' ';
-                     if k <= digmax then
+                     if k < digmax then
                        for i := 2 to k + 1 do rvalb[i] := digit[i-1]
                      else begin error(203); rvalb[2] := '0';
                             rvalb[3] := '.'; rvalb[4] := '0'
@@ -1577,18 +1581,20 @@ end;
               end
             else
               begin
+                sy := intconst;
                 if i > digmax then
                   begin error(203); val.intval := true; val.ival := 0 end
                 else
                   with val do
-                    begin val.intval := true; ival := 0;
+                    begin val.intval := true; ival := 0; ferr := true;
                       for k := 1 to i do
-                        begin
-                          if ival <= mxint10 then
+                        if ferr then begin
+                          if (ival < mxint10) or
+                             ((ival = mxint10) and
+                              (ordint[digit[k]] <= maxint mod 10)) then
                             ival := ival*10+ordint[digit[k]]
-                          else begin error(203); ival := 0 end
-                        end;
-                      sy := intconst
+                          else begin error(203); ival := 0; ferr := false end
+                        end
                     end
               end
           end;
@@ -1601,7 +1607,7 @@ end;
               until (eol) or (ch = '''');
               if eol then error(202) else nextch
             until ch <> '''';
-            string[lgth] := ' '; { get rid of trailing quote }
+            if lgth <= strglgth then string[lgth] := ' '; { get rid of trailing quote }
             lgth := lgth - 1;   (*now lgth = nr of chars in string*)
             if lgth = 1 then
               begin val.intval := true; val.ival := ord(string[1]) end
@@ -1675,7 +1681,9 @@ end;
          realconst:   begin write('real const: ');
                             writev(output, val.valp^.rval, 9) end;
          stringconst: begin write('string const: ''');
-                            writev(output, val.valp^.sval, val.valp^.slgth);
+                            if not val.intval then
+                              writev(output, val.valp^.sval, val.valp^.slgth)
+                            else write(chr(val.ival));
                             write('''') end;
          notsy: write('not'); mulop: write('*'); addop: write('+');
          relop: write('<'); lparent: write('('); rparent: write(')');
@@ -1847,8 +1855,8 @@ end;
                       pflist := nil
                     end
                 end else begin
-                  new(ufctptr,func,declared,actual); ininam(ufctptr);
-                  with ufctptr^ do
+                  new(lcp,func,declared,actual); ininam(lcp);
+                  with lcp^ do
                   begin klass := func; pfdeckind := declared; pfkind := actual;
                     strassvf(name, id); idtype := nil; next := nil;
                     forwdecl := false; externl := false; pflev := 0; pfname := 0;
@@ -2645,7 +2653,10 @@ end;
                     end;
                     if sy = range then insymbol else error(30);
                     constant(fsys,lsp1,lvalu);
-                    lsp^.max := lvalu;
+                    if lvalu.intval then lsp^.max := lvalu
+                    else begin
+                      lsp^.max.intval := true; lsp^.max.ival := 1
+                    end;
                     if lsp^.rangetype <> lsp1 then error(107);
                     if isbyte(lsp) then lsp^.size := 1;
                     fsize := lsp^.size
@@ -2799,7 +2810,9 @@ end;
             if lsp^.tagfieldp <> nil then
               if lsp^.tagfieldp^.idtype <> nil then begin
               getbounds(lsp^.tagfieldp^.idtype, mint, maxt);
-              if maxt-mint+1 > varmax then error(239)
+              if mint < -maxint then error(239)
+              else if addovf(maxt, -mint) then error(239)
+              else if maxt - mint >= varmax then error(239)
             end;
             repeat lsp2 := nil;
               if not (sy in fsys + [semicolon]) then
@@ -2817,10 +2830,11 @@ end;
                           nxtvar := lsp1; subvar := lsp2; varval := lvalu;
                           caslst := lsp2; packing := false
                     end;
-                  if not addovf(lvalu.ival, -mint) then
-                    if (lvalu.ival >= mint) and (lvalu.ival <= maxt) and
-                       (lvalu.ival-mint <= varmax) then
-                    lsp^.vart^[lvalu.ival-mint] := varlnm; { set case to logical }
+                  if mint >= -maxint then
+                    if not addovf(lvalu.ival, -mint) then
+                      if (lvalu.ival >= mint) and (lvalu.ival <= maxt) and
+                         (lvalu.ival-mint <= varmax) then
+                        lsp^.vart^[lvalu.ival-mint] := varlnm; { set case to logical }
                   lsp4 := lsp1;
                   while lsp4 <> nil do
                     with lsp4^ do
@@ -3431,9 +3445,12 @@ end;
               while lcp1 <> nil do
                 begin
                   with lcp1^ do
-                    if klass = vars then
+                    if klass = vars then begin
                       if idtype <> nil then
-                          if vaddr < lc then lc := vaddr;
+                        if vaddr < lc then lc := vaddr
+                    end else if klass in [proc, func] then begin
+                      if pfaddr < lc then lc := pfaddr
+                    end;
                   lcp1 := lcp1^.next
                 end
             end;
@@ -3875,7 +3892,7 @@ end;
       end (*genlpa*);
 
       procedure genctaivtcvb(fop: oprange; fp1,fp2,fp3: integer; fsp: stp);
-      begin if fp3 < 0 then error(511);
+      begin if fp3 < 0 then error(500);
         if prcode then
           begin putic; write(prr,mn[fop]:4);
             if fop <> 81(*cta*) then gentypindicator(fsp);
@@ -3970,7 +3987,7 @@ end;
                     if debug then
                       genctaivtcvb(82(*ivt*),vl^.varsaddr-fldaddr,vl^.varssize,
                                    vl^.vartl,vl^.idtype);
-                    gen0t(26(*sto*),basetype(idtype));
+                    gen0t(26(*sto*),idtype);
                   end;
                   gattr := gattrs
                 end;
@@ -4175,7 +4192,9 @@ end;
                             end;
                             with gattr do
                               begin kind := varbl; access := indrct;
-                                idplmt := 0; packing := false;
+                                idplmt := 0;
+                                if typtr <> nil then packing := typtr^.packing
+                                else packing := false;
                                 packcom := false; tagfield := false;
                                 ptrref := true; vartl := -1; ptrrec := false
                               end
@@ -4191,6 +4210,9 @@ end;
                              { index buffer }
                              gen1t(34(*inc*),fileidsize,gattr.typtr);
                              typtr := filtype;
+                             if gattr.typtr <> nil then
+                               gattr.packing := gattr.typtr^.packing
+                             else gattr.packing := false;
                           end else error(141);
                     insymbol
                   end;
@@ -4304,6 +4326,10 @@ end;
                             gen1t(51(*ldc*),lmin,basetype(gattr.typtr));
                             gen1t(51(*ldc*),lmax,basetype(gattr.typtr));
                             gen1(30(*csp*),40(*rib*))
+                          end else if gattr.typtr^.size = 1 then begin
+                            gen1t(51(*ldc*),0,intptr);
+                            gen1t(51(*ldc*),255,intptr);
+                            gen1(30(*csp*),40(*rib*))
                           end else gen1(30(*csp*),3(*rdi*))
                         end else
                           if comptypes(realptr,gattr.typtr) then
@@ -4320,8 +4346,10 @@ end;
                       else error(116);
                   end else begin { binary file }
                     if not comptypes(gattr.typtr,lsp^.filtype) then error(129);
-                    if gattr.typtr <> nil then begin
-                      if debug and (gattr.typtr^.form <= subrange) then begin
+                    if (gattr.typtr <> nil) and (lsp^.filtype <> nil) then begin
+                      if (gattr.typtr^.form <= subrange) and
+                         (gattr.typtr <> realptr) and
+                         (debug or (lsp^.filtype^.size <> gattr.typtr^.size)) then begin
                         getbounds(gattr.typtr, lmin, lmax);
                         gen2(51(*ldc*),1,lsp^.filtype^.size);
                         gen1t(51(*ldc*),lmin,intptr); { have to override this }
@@ -4503,17 +4531,16 @@ end;
           end (*write*) ;
 
           procedure packprocedure;
-            var lsp,lsp1: stp; lb, bs: integer; lattr: attr;
+            var lsp,lsp1: stp; lb, ub, bs: integer; lattr: attr;
           begin variable(fsys + [comma,rparent], false); loadaddress;
-            lsp := nil; lsp1 := nil; lb := 1; bs := 1;
+            lsp := nil; lsp1 := nil; lb := 0; bs := 1;
             lattr := gattr;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
                 if form = arrays then
                   begin lsp := inxtype; lsp1 := aeltype;
-                    if (inxtype = charptr) or (inxtype = boolptr) then lb := 0
-                    else if inxtype^.form = subrange then lb := inxtype^.min.ival;
-                    bs := aeltype^.size
+                    getbounds(inxtype, lb, ub);
+                    if aeltype <> nil then bs := aeltype^.size
                   end
                 else error(116);
             if sy = comma then insymbol else error(20);
@@ -4534,7 +4561,7 @@ end;
               with gattr.typtr^ do
                 if form = arrays then
                   begin
-                    if not comptypes(aeltype,lsp1) then error(116)
+                    if aeltype <> lsp1 then error(116)
                   end
                 else error(116);
             if (gattr.typtr <> nil) and (lattr.typtr <> nil) then
@@ -4542,10 +4569,10 @@ end;
           end (*pack*) ;
 
           procedure unpackprocedure;
-            var lsp,lsp1: stp; lattr,lattr1: attr; lb, bs: integer;
+            var lsp,lsp1: stp; lattr,lattr1: attr; lb, ub, bs: integer;
           begin variable(fsys + [comma,rparent], false); loadaddress;
             lattr := gattr;
-            lsp := nil; lsp1 := nil; lb := 1; bs := 1;
+            lsp := nil; lsp1 := nil; lb := 0; bs := 1;
             if gattr.typtr <> nil then
               with gattr.typtr^ do
                 if form = arrays then lsp1 := aeltype
@@ -4557,10 +4584,9 @@ end;
               with gattr.typtr^ do
                 if form = arrays then
                   begin
-                    if not comptypes(aeltype,lsp1) then error(116);
-                    if (inxtype = charptr) or (inxtype = boolptr) then lb := 0
-                    else if inxtype^.form = subrange then lb := inxtype^.min.ival;
-                    bs := aeltype^.size;
+                    if aeltype <> lsp1 then error(116);
+                    getbounds(inxtype, lb, ub);
+                    if aeltype <> nil then bs := aeltype^.size;
                     lsp := inxtype;
                   end
                 else error(116);
@@ -4625,7 +4651,7 @@ end;
                                 if varval.ival = lval.ival then
                                   begin lsize := size; lsp := subvar;
                                     if debug then begin
-                                      if lsp3^.vart = nil then error(510);
+                                      if lsp3^.vart = nil then error(500);
                                       if lsp2=charptr then
                                         gen2(51(*ldc*),6,lsp3^.vart^[varval.ival-mn])
                                       else gen2(51(*ldc*),1,lsp3^.vart^[varval.ival-mn])
@@ -4695,7 +4721,8 @@ end;
           procedure ordfunction;
           begin
             if gattr.typtr <> nil then
-              if gattr.typtr^.form >= power then error(125);
+              if (gattr.typtr^.form > subrange) or (gattr.typtr = realptr) then
+                error(125);
             gen0t(58(*ord*),gattr.typtr);
             gattr.typtr := intptr
           end (*ord*) ;
@@ -4705,6 +4732,7 @@ end;
             if gattr.typtr <> nil then
               if not intt(gattr.typtr) then error(125);
             gen0(59(*chr*));
+            if debug then checkbnds(charptr);
             gattr.typtr := charptr
           end (*chr*) ;
 
@@ -4752,9 +4780,11 @@ end;
           begin
             while (pla <> nil) and (plb <> nil) do begin
               if pla^.klass <> plb^.klass then error(189)
-              else if pla^.klass in [proc, func] then
+              else if pla^.klass in [proc, func] then begin
+                if (pla^.klass = func) and (pla^.idtype <> plb^.idtype) then
+                  error(189);
                 compparam(pla^.pflist, plb^.pflist)
-              else if pla^.klass <> vars then error(500)
+              end else if pla^.klass <> vars then error(500)
               else begin
                 if (pla^.vkind <> plb^.vkind) or
                    (pla^.idtype <> plb^.idtype) then error(189)
@@ -4784,17 +4814,23 @@ end;
                       else if nxt <> nil then
                         begin
                           if nxt^.klass = proc then searchid([proc],lcp)
-                          else
-                            begin searchid([func],lcp);
-                              { compare result types }
-                              if lcp^.idtype <> nxt^.idtype then error(128)
-                            end;
-                          { compare parameter lists }
-                          if (nxt^.klass in [proc,func]) and
-                             (lcp^.klass in [proc,func]) then
-                            compparam(nxt^.pflist, lcp^.pflist);
-                          if lcp^.pfkind = actual then genlpa(lcp^.pfname,abs(level-lcp^.pflev))
-                          else gen2(74(*lip*),abs(level-lcp^.pflev),lcp^.pfaddr);
+                          else searchid([func],lcp);
+                          lb := lcp^.pfdeckind = standard;
+                          if not lb then
+                            if lcp^.pfkind = actual then lb := lcp^.externl;
+                          if lb then error(164)
+                          else begin
+                            if (nxt^.klass = func) and
+                               (lcp^.idtype <> nxt^.idtype) then error(128);
+                            { compare parameter lists }
+                            if (nxt^.klass in [proc,func]) and
+                               (lcp^.klass in [proc,func]) then
+                              compparam(nxt^.pflist, lcp^.pflist);
+                            if lcp^.pfkind = actual then
+                              genlpa(lcp^.pfname,abs(level-lcp^.pflev))
+                            else
+                              gen2(74(*lip*),abs(level-lcp^.pflev),lcp^.pfaddr)
+                          end;
                           locpar := locpar+ptrsize*2;
                           insymbol;
                           if not (sy in fsys + [comma,rparent]) then
@@ -4856,13 +4892,15 @@ end;
                 if sy = rparent then insymbol else error(4)
               end (*if lparent*);
             lsize := 0;
-            if fcp^.klass = func then begin
-              lsize := fcp^.idtype^.size;
-              alignu(parmptr,lsize);
-            end;
+            if fcp^.klass = func then
+              if fcp^.idtype <> nil then begin
+                lsize := fcp^.idtype^.size;
+                alignu(parmptr,lsize);
+              end;
             if prcode then begin prtlabel(frlab); writeln(prr,'=',lsize:1) end;
+            if nxt <> nil then error(126);
             if lkind = actual then
-              begin if nxt <> nil then error(126);
+              begin
                 with fcp^ do
                   begin
                     if externl then gen1(30(*csp*),pfname)
@@ -5077,30 +5115,39 @@ end;
                                           else if comptypes(rattr.typtr,realptr) then
                                             begin error(109); rattr.typtr := nil end
                                           else
-                                            if comptypes(lsp^.elset,rattr.typtr) then
+                                            if comptypes(lsp^.elset,rattr.typtr) and
+                                               comptypes(gattr.typtr,rattr.typtr) then
                                               begin
                                                 if (gattr.kind = cst) and
-                                                   (rattr.kind = cst) then
-                                                  if (rattr.cval.ival < setlow) or
-                                                     (rattr.cval.ival > sethigh) or
-                                                     (gattr.cval.ival < setlow) or
-                                                     (gattr.cval.ival > sethigh) then
-                                                    error(304)
-                                                  else
-                                                    cstpart := cstpart+
-                                                      [gattr.cval.ival..rattr.cval.ival]
-                                                else
+                                                   (rattr.kind = cst) then begin
+                                                  if gattr.cval.ival <= rattr.cval.ival then
+                                                    if (rattr.cval.ival < setlow) or
+                                                       (rattr.cval.ival > sethigh) or
+                                                       (gattr.cval.ival < setlow) or
+                                                       (gattr.cval.ival > sethigh) then
+                                                      error(304)
+                                                    else
+                                                      cstpart := cstpart+
+                                                        [gattr.cval.ival..rattr.cval.ival]
+                                                end else
                                                   begin
                                                     if gattr.kind = cst then begin
+                                                      tattr := gattr; gattr := rattr;
+                                                      load;
+                                                      if not comptypes(rattr.typtr,intptr)
+                                                      then gen0t(58(*ord*),rattr.typtr);
+                                                      gattr := tattr;
                                                       load;
                                                       if not comptypes(gattr.typtr,intptr)
-                                                        then gen0t(58(*ord*),gattr.typtr)
+                                                      then gen0t(58(*ord*),gattr.typtr);
+                                                      gen1(72(*swp*),intsize);
+                                                    end else begin
+                                                      tattr := gattr; gattr := rattr;
+                                                      load;
+                                                      gattr := tattr;
+                                                      if not comptypes(rattr.typtr,intptr)
+                                                      then gen0t(58(*ord*),rattr.typtr);
                                                     end;
-                                                    tattr := gattr; gattr := rattr;
-                                                    load;
-                                                    gattr := tattr;
-                                                    if not comptypes(rattr.typtr,intptr)
-                                                    then gen0t(58(*ord*),rattr.typtr);
                                                     gen0(64(*rgs*));
                                                     if varpart then gen0(28(*uni*))
                                                     else varpart := true
@@ -5134,6 +5181,7 @@ end;
                             end;
                           if varpart then
                             begin
+                              gattr.kind := expr;
                               if cstpart <> [ ] then
                                 begin new(lvp,pset); pshcst(lvp);
                                   lvp^.pval := cstpart;
@@ -5143,7 +5191,7 @@ end;
                                     begin cstptrix := cstptrix + 1;
                                       cstptr[cstptrix] := lvp;
                                       gen2(51(*ldc*),5,cstptrix);
-                                      gen0(28(*uni*)); gattr.kind := expr
+                                      gen0(28(*uni*))
                                     end
                                 end
                             end
@@ -5409,6 +5457,7 @@ end;
                     end;
                   if comptypes(lattr.typtr,gattr.typtr) then begin
                     if filecomponent(gattr.typtr) then error(191);
+                    if tagasc and debug then checkbnds(lattr.typtr);
                     with lattr2 do
                       if kind = varbl then begin
                         if access = indrct then
@@ -5603,7 +5652,11 @@ end;
                 fstptr := lpt1; lpt1 := lpt2
               until lpt1 = nil;
               lmin := fstptr^.cslab;
-              if lmax - lmin < cixmax then
+              test := false;
+              if lmin >= -maxint then
+                if not addovf(lmax, -lmin) then
+                  test := lmax - lmin < cixmax;
+              if test then
                 begin
                   gen2t(45(*chk*),lmin,lmax,intptr);
                   gen2(51(*ldc*),1,lmin); gen0(21(*sbi*)); genlabel(lcix);
@@ -5705,6 +5758,7 @@ end;
             end
           else
             begin error(2); skip(fsys + [becomes,tosy,downtosy,dosy]) end;
+          genlabel(lcix); genlabel(laddr); lcs := lc;
           if sy = becomes then
             begin insymbol; expression(fsys + [tosy,downtosy,dosy], false);
               typ := basetype(gattr.typtr); { get base type }
@@ -5713,6 +5767,8 @@ end;
                   else
                     if comptypes(lattr.typtr,gattr.typtr) then begin
                       load; alignd(intptr,lc);
+                      if not comptypes(lattr.typtr,intptr) then
+                        gen0t(58(*ord*),gattr.typtr);
                       { store start to temp }
                       gen2t(56(*str*),0,lc-intsize,intptr);
                     end else error(145)
@@ -5731,26 +5787,25 @@ end;
                       if not comptypes(lattr.typtr,intptr) then
                         gen0t(58(*ord*),gattr.typtr);
                       gen2t(56(*str*),0,lc-intsize*2,intptr);
+                      { compare start and limit before assigning control variable }
+                      gen2t(54(*lod*),0,lc-intsize,intptr);
+                      gen2t(54(*lod*),0,lc-intsize*2,intptr);
+                      if lsy = tosy then gen2(52(*leq*),ord(typind),1)
+                      else gen2(48(*geq*),ord(typind),1);
+                      genujpxjp(33(*fjp*),lcix);
                       { set initial value of index }
                       gen2t(54(*lod*),0,lc-intsize,intptr);
                       if debug and (lattr.typtr <> nil) then
                         checkbnds(lattr.typtr);
                       store(lattr);
-                      genlabel(laddr); putlabel(laddr); markline;
-                      gattr := lattr; load;
-                      if not comptypes(gattr.typtr,intptr) then
-                        gen0t(58(*ord*),gattr.typtr);
-                      gen2t(54(*lod*),0,lc-intsize*2,intptr);
+                      putlabel(laddr); markline;
                       lcs := lc;
                       lc := lc - intsize*2;
                       if lc < lcmin then lcmin := lc;
-                      if lsy = tosy then gen2(52(*leq*),ord(typind),1)
-                      else gen2(48(*geq*),ord(typind),1);
                     end
                   else error(145)
             end
           else begin error(55); skip(fsys + [dosy]) end;
-          genlabel(lcix); genujpxjp(33(*fjp*),lcix);
           if sy = dosy then insymbol else error(54);
           addlvl;
           statement(fsys);
@@ -5894,8 +5949,8 @@ end;
           while lcp <> nil do
             with lcp^ do
               begin
-                if klass = vars then
-                  if idtype <> nil then
+                if klass = vars then begin
+                  if idtype <> nil then begin
                     if idtype^.form > power then
                       begin
                         llc1 := llc1 - ptrsize;
@@ -5917,7 +5972,12 @@ end;
                       { establish var block }
                       gen2t(54(*lod*),0,llc1,nilptr);
                       gen1(69(*vbs*),idtype^.size)
-                    end;
+                    end
+                  end
+                end else if klass in [proc, func] then begin
+                  llc1 := llc1 - ptrsize*2;
+                  alignd(parmptr, llc1)
+                end;
                 lcp := lcp^.next;
               end;
         end;
@@ -5960,7 +6020,7 @@ end;
               lcp := next
             end;
           if fprocp^.idtype = nil then gen1(42(*ret*),ord('p'))
-          else gen0t(42(*ret*),basetype(fprocp^.idtype));
+          else gen0t(42(*ret*),fprocp^.idtype);
           alignd(parmptr,lcmin);
           if prcode then
           begin writeln(prr,'l',segsize:4,'=',lcmin:1);
@@ -6787,7 +6847,7 @@ begin
              cipcnt:1);
   if ttpcnt <> 0 then
      writeln('*** Error: Compiler internal error: tag recycle balance: ',
-             cipcnt:1);
+             ttpcnt:1);
   if wtpcnt <> 0 then
      writeln('*** Error: Compiler internal error: with recycle balance: ',
              wtpcnt:1);

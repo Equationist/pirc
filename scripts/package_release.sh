@@ -144,10 +144,11 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/liboberonstdlib.a" "$STAGE/lib/oberon-pir/"
     cp "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
 
-    # p5-pir (bin/pcom + libp5rt.a + runtime source)
+    # p5-pir (bin/pcom + bin/p5_to_pir + libp5rt.a + runtime source)
     mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
     cp "$ROOT/frontends/p5-pir/bin/pcom" "$STAGE/lib/p5-pir/bin/"
-    chmod 755 "$STAGE/lib/p5-pir/bin/pcom"
+    cp "$ROOT/frontends/p5-pir/bin/p5_to_pir" "$STAGE/lib/p5-pir/bin/"
+    chmod 755 "$STAGE/lib/p5-pir/bin/pcom" "$STAGE/lib/p5-pir/bin/p5_to_pir"
     cp "$ROOT/frontends/p5-pir/build/runtime/$TRIPLE/libp5rt.a" "$STAGE/lib/p5-pir/"
     cp "$ROOT/frontends/p5-pir/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
 
@@ -294,8 +295,8 @@ EOF
     make_elf_archive "$STAGE/lib/oberon-pir/liboberonstdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
     cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
 
-    # ---- 2b. Cross-build static Linux x86_64 p5-pir + pcom + libp5rt.a ----
-    echo "[release] Cross-building static Linux x86_64 p5-pir + pcom + runtime..."
+    # ---- 2b. Cross-build static Linux x86_64 p5-pir + pcom + p5_to_pir + libp5rt.a ----
+    echo "[release] Cross-building static Linux x86_64 p5-pir + pcom + p5_to_pir + runtime..."
     P5_W="$WORK/p5"
     mkdir -p "$P5_W"
     P5_DIR="$ROOT/frontends/p5-pir"
@@ -303,13 +304,12 @@ EOF
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
         -c "$P5_DIR/src/p5_driver.c" -o "$P5_W/p5_driver.o"
-    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
-        -c "$P5_DIR/src/p5_to_pir.c" -o "$P5_W/p5_to_pir.o"
-    "$LINK_WRAP" "$P5_W/p5_driver.o" "$P5_W/p5_to_pir.o" -o "$STAGE/bin/p5-pir"
+    "$LINK_WRAP" "$P5_W/p5_driver.o" -o "$STAGE/bin/p5-pir"
 
     "$P5_HOST" --target="$PIR_TRIPLE" -o "$P5_W/pcom.pir" "$P5_DIR/build/stage2/pcom_pp.pas"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$P5_W/pcom.pir" -o "$P5_W/pcom.o"
+    "$P5_HOST" --target="$PIR_TRIPLE" -o "$P5_W/p5_to_pir.pir" "$P5_DIR/build/stage2/p5_to_pir_pp.pas"
+    "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$P5_W/p5_to_pir.pir" -o "$P5_W/p5_to_pir.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
         -c "$P5_DIR/runtime/p5_pir_rt.c" -o "$P5_W/p5_pir_rt_static.o"
@@ -318,7 +318,8 @@ EOF
         -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_static.o"
     mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
     "$LINK_WRAP" "$P5_W/pcom.o" "$P5_W/p5_pir_rt_static.o" "$P5_W/pir_rt_static.o" -o "$STAGE/lib/p5-pir/bin/pcom"
-    chmod 755 "$STAGE/lib/p5-pir/bin/pcom"
+    "$LINK_WRAP" "$P5_W/p5_to_pir.o" "$P5_W/p5_pir_rt_static.o" "$P5_W/pir_rt_static.o" -o "$STAGE/lib/p5-pir/bin/p5_to_pir"
+    chmod 755 "$STAGE/lib/p5-pir/bin/pcom" "$STAGE/lib/p5-pir/bin/p5_to_pir"
 
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \

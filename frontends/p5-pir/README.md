@@ -4,11 +4,11 @@
 
 ## Pure-PML Zero-Binary Bootstrap Pipeline
 
-Like `m2-pir` and `oberon-pir`, `p5-pir` bootstraps **directly** from its Pascal-P5 compiler source (`src/pcom.pas`) using pure declarative PML ([`boot/pascal.pml`](../../boot/pascal.pml)):
+Like `m2-pir` and `oberon-pir`, `p5-pir` bootstraps **directly** from its Pascal compiler sources (`src/pcom.pas` and `src/p5_to_pir.pas`) using pure declarative PML ([`boot/pascal.pml`](../../boot/pascal.pml)):
 
-1. **Stage 1 (`build/boot/pcom_s1`):** `build/pirboot` compiles `src/pcom.pas` directly via `boot/pascal.pml` (`-DWRDSIZ64`) into `build/boot/pcom_s1.pir`, which `pirc` verifies, compiles, and links with `libp5rt.a` (zero Stage-0 compiler code, zero prebuilt Pascal binaries).
-2. **Stage 2 (`bin/pcom` + `bin/p5-pir`):** Stage 1 (`pcom_s1`) compiles `src/pcom.pas` (preprocessed with `WRDSIZ64` + `SELF_COMPILE`) into P5 intermediate code (`build/stage2/pcom.p5`), which `p5_to_pir` lowers to verified PIR v1.0.0 HIR (`build/stage2/pcom.pir`), compiled by `pirc -O2 -c` and linked as the self-hosted `bin/pcom`.
-3. **Fixpoint (`make fixpoint`):** Stage 2 (`bin/p5-pir` + `bin/pcom`) recompiles `src/pcom.pas` and confirms a **0-byte diff** against Stage 2 across both intermediate P5-IR (`pcom.p5`) and PIR v1.0.0 HIR (`pcom.pir`).
+1. **Stage 1 (`build/boot/pcom_s1` + `build/boot/p5_to_pir_s1`):** `build/pirboot` compiles both `src/pcom.pas` (`-DWRDSIZ64`) and `src/p5_to_pir.pas` directly via `boot/pascal.pml` into verified PIR, which `pirc -O2 -c` compiles and links with `libp5rt.a` (zero Stage-0 compiler code, zero prebuilt Pascal binaries).
+2. **Stage 2 (`bin/pcom` + `bin/p5_to_pir` + `bin/p5-pir`):** Stage 1 (`pcom_s1` + `p5_to_pir_s1`) compiles both `src/pcom.pas` and `src/p5_to_pir.pas` (preprocessed with `WRDSIZ64` + `SELF_COMPILE`) into P5 intermediate code and verified PIR v1.0.0 HIR, compiled by `pirc -O2 -c` and linked as the self-hosted `bin/pcom` and `bin/p5_to_pir`.
+3. **Fixpoint (`make fixpoint`):** Stage 2 (`bin/p5-pir` + `bin/pcom` + `bin/p5_to_pir`) recompiles both `src/pcom.pas` and `src/p5_to_pir.pas` and confirms a **0-byte diff** against Stage 2 across both intermediate P5-IR (`.p5`) and PIR v1.0.0 HIR (`.pir`) for both passes.
 
 ## Quick Start
 
@@ -37,6 +37,7 @@ cc /tmp/hello.o frontends/p5-pir/build/runtime/aarch64-apple-darwin/libp5rt.a -o
 - `--emit-pcode <file>` — Also save intermediate P5 P-code to `<file>`
 - `--pcode-only` — Stop after `pcom` and write P5 P-code to `-o`
 - `--pcom=<path>` — Override path to `pcom` frontend binary (also `P5_PCOM`)
+- `--p5-to-pir=<path>` — Override path to `p5_to_pir` lowerer binary (also `P5_TO_PIR`)
 - `--list` — Print Pascal-P5 compiler listing to stderr
 
 ## Language Coverage
@@ -55,7 +56,7 @@ cc /tmp/hello.o frontends/p5-pir/build/runtime/aarch64-apple-darwin/libp5rt.a -o
 
 - `src/pcom.pas` — Pascal-P5 ISO/IEC 7185 frontend (with minimal `__PIRBOOT__` forward-body guards and inactive-variant `getbounds` fix)
 - `src/mpb64.inc` — 64-bit Machine Parameter Block
-- `src/p5_to_pir.c`, `src/p5_to_pir.h` — Strict C99 P5-IR → PIR v1.0.0 HIR compiler
-- `src/p5_driver.c` — Strict C99 relocatable CLI driver (`bin/p5-pir`)
+- `src/p5_to_pir.pas` — Self-hosted ISO/IEC 7185 Standard Pascal P5-IR → PIR v1.0.0 HIR lowerer (`bin/p5_to_pir`)
+- `src/p5_driver.c` — Thin C99 relocatable CLI driver (`bin/p5-pir`)
 - `runtime/p5_pir_rt.c` — Strict C99 ISO 7185 runtime library (`libp5rt.a` = `p5_pir_rt.o` + `runtime/pir_rt.o`)
 - `LICENSE.Pascal-P5` — Upstream ETH Zurich public domain + Scott A. Franco BSD 2-clause license notice

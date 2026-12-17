@@ -5,11 +5,11 @@
 ******************************************************************************}
 
       intsize     =        8;   { size of integer }
-      intal       =        4;   { alignment of integer }
+      intal       =        8;   { alignment of integer }
       intdig      =        20;  { number of decimal digits in integer }
       inthex      =        16;  { number of hex digits of integer }
       realsize    =        8;   { size of real }
-      realal      =        4;   { alignment of real }
+      realal      =        8;   { alignment of real }
       charsize    =        1;   { size of char }
       charal      =        1;   { alignment of char }
       charmax     =        1;
@@ -17,7 +17,7 @@
       boolal      =        1;   { alignment of boolean }
       ptrsize     =        8;   { size of pointer }
       adrsize     =        8;   { size of address }
-      adral       =        4;   { alignment of address }
+      adral       =        8;   { alignment of address }
       setsize     =       32;   { size of set }
       setal       =        1;   { alignment of set }
       filesize    =        1;   { required runtime space for file (lfn) }
@@ -30,14 +30,14 @@
       { Heap alignment should be either the natural word alignment of the
         machine, or the largest object needing alignment that will be allocated.
         It can also be used to enforce minimum block allocation policy. }
-      heapal      =        4;   { alignment for each heap arena }
-      gbsal       =        4;   { globals area alignment }
+      heapal      =        8;   { alignment for each heap arena }
+      gbsal       =        8;   { globals area alignment }
       sethigh     =      255;   { Sets are 256 values }
       setlow      =        0;
       ordmaxchar  =      255;   { Characters are 8 bit ISO/IEC 8859-1 }
       ordminchar  =        0;
       maxresult   = realsize;   { maximum size of function result }
-      marksize    =       56;   { 6*ptrsize }
+      marksize    =       56;   { 7*ptrsize }
       ujplen      =       9;    { length of ujp instruction (used for case
                                   jumps) }
       maxexp      =      308;   { maximum exponent of real }

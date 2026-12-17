@@ -91,7 +91,7 @@ int64_t __p5_ipj_label(void *exn) {
 /* ISO 7185 File System (Text + Binary Files)                                */
 /* ========================================================================= */
 
-#define P5_MAX_FILES 128
+#define P5_MAX_FILES 256
 
 /* Reserved logical file numbers matching Pascal-P5 (pint.pas) */
 #define P5_LFN_INPUT  1
@@ -107,6 +107,7 @@ typedef enum {
 
 typedef struct {
     FILE *fp;
+    const uint8_t *owner_var; /* owning Pascal file variable address (for slot reuse) */
     P5FileState state;
     bool is_binary;
     bool owned;       /* true if we opened it (should fclose on reopen/exit) */
@@ -165,28 +166,43 @@ void __p5_init(uint8_t *globals_base, int64_t globals_size) {
 void __p5_fini(void) {
     for (int i = 1; i < P5_MAX_FILES; i++) {
         if (g_files[i].fp) {
-            fflush(g_files[i].fp);
+            if (g_files[i].state == P5_FWRITE) {
+                fflush(g_files[i].fp);
+            }
             if (g_files[i].owned) {
                 fclose(g_files[i].fp);
                 g_files[i].fp = NULL;
                 g_files[i].owned = false;
+                g_files[i].state = P5_FCLOSED;
             }
         }
     }
 }
 
-/* Resolve file pointer `f` to logical file number (assigning one if 0). */
+/* Resolve file pointer `f` to logical file number (assigning or reusing one if 0). */
 static int p5_get_lfn(uint8_t *f) {
     p5_ensure_init();
     if (!f) __p5_trap("null file pointer");
     int lfn = (int)f[0];
     if (lfn == 0) {
-        if (g_next_lfn >= P5_MAX_FILES) {
-            __p5_trap("too many open files");
+        for (int i = 5; i < g_next_lfn; i++) {
+            if (g_files[i].owner_var == f) {
+                if (g_files[i].fp && g_files[i].owned) {
+                    fclose(g_files[i].fp);
+                }
+                lfn = i;
+                break;
+            }
         }
-        lfn = g_next_lfn++;
+        if (lfn == 0) {
+            if (g_next_lfn >= P5_MAX_FILES) {
+                __p5_trap("too many open files");
+            }
+            lfn = g_next_lfn++;
+        }
         f[0] = (uint8_t)lfn;
         memset(&g_files[lfn], 0, sizeof(g_files[lfn]));
+        g_files[lfn].owner_var = f;
     }
     if (lfn < 1 || lfn >= P5_MAX_FILES) {
         __p5_trap("invalid file descriptor");
@@ -237,6 +253,16 @@ static void p5_text_prime(P5FileSlot *s) {
     }
 }
 
+static void p5_text_reset_la(P5FileSlot *s) {
+    s->state = P5_FREAD;
+    s->is_binary = false;
+    s->has_la = false;
+    s->la_eof = false;
+    s->la_eoln = false;
+    s->last_was_eoln = true;
+    s->la_ch = ' ';
+}
+
 static void p5_open_prd(P5FileSlot *s) {
     if (s->fp && s->owned) {
         fclose(s->fp);
@@ -250,13 +276,7 @@ static void p5_open_prd(P5FileSlot *s) {
         exit(1);
     }
     s->owned = true;
-    s->state = P5_FREAD;
-    s->is_binary = false;
-    s->has_la = false;
-    s->la_eof = false;
-    s->la_eoln = false;
-    s->last_was_eoln = true;
-    s->la_ch = ' ';
+    p5_text_reset_la(s);
 }
 
 static void p5_open_prr(P5FileSlot *s) {
@@ -332,8 +352,7 @@ void __p5_rsf(uint8_t *f) {
         return;
     }
     if (lfn == P5_LFN_INPUT) {
-        s->state = P5_FREAD;
-        s->has_la = false;
+        p5_text_reset_la(s);
         return;
     }
     if (lfn == P5_LFN_OUTPUT || lfn == P5_LFN_PRR) {
@@ -344,16 +363,12 @@ void __p5_rsf(uint8_t *f) {
         if (!s->fp) __p5_trap("tmpfile failed");
         s->owned = true;
     } else {
-        fflush(s->fp);
+        if (s->state == P5_FWRITE) {
+            fflush(s->fp);
+        }
         rewind(s->fp);
     }
-    s->state = P5_FREAD;
-    s->is_binary = false;
-    s->has_la = false;
-    s->la_eof = false;
-    s->la_eoln = false;
-    s->last_was_eoln = true;
-    s->la_ch = ' ';
+    p5_text_reset_la(s);
 }
 
 void __p5_rwf(uint8_t *f) {
@@ -401,9 +416,17 @@ void __p5_fbv(uint8_t *f) {
     P5FileSlot *s = &g_files[lfn];
     if (lfn == P5_LFN_PRD && s->state == P5_FCLOSED) {
         p5_open_prd(s);
+    } else if (lfn == P5_LFN_PRR && s->state == P5_FCLOSED) {
+        p5_open_prr(s);
+    }
+    if (s->state == P5_FCLOSED) {
+        __p5_trap("file is not open");
     }
     if (s->state == P5_FREAD) {
         p5_text_prime(s);
+        if (s->la_eof) {
+            __p5_trap("end of file on buffer access");
+        }
         f[1] = s->la_ch;
     }
 }
@@ -413,9 +436,8 @@ int64_t __p5_eof(uint8_t *f) {
     P5FileSlot *s = &g_files[lfn];
     if (lfn == P5_LFN_PRD && s->state == P5_FCLOSED) {
         p5_open_prd(s);
-    }
-    if (lfn == P5_LFN_OUTPUT || lfn == P5_LFN_PRR) {
-        __p5_trap("eof on output file");
+    } else if (lfn == P5_LFN_PRR && s->state == P5_FCLOSED) {
+        p5_open_prr(s);
     }
     if (s->state == P5_FWRITE) {
         return 1;
@@ -431,8 +453,9 @@ int64_t __p5_eln(uint8_t *f) {
     P5FileSlot *s = p5_require_text_read(f);
     p5_text_prime(s);
     if (s->la_eof) {
-        /* Note: pint.pas allows eoln(prd) at eof -> false, errors on input */
-        return 0;
+        /* Note: pint.pas allows eoln(prd) at eof -> false, traps on other files per ISO 7185 */
+        if (s == &g_files[P5_LFN_PRD]) return 0;
+        __p5_trap("end of file on eoln");
     }
     return s->la_eoln ? 1 : 0;
 }
@@ -462,18 +485,29 @@ void __p5_pag(uint8_t *f) {
     fputc('\f', s->fp);
 }
 
+static void p5_write_rep(FILE *fp, int ch, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        fputc(ch, fp);
+    }
+}
+
 void __p5_wri(uint8_t *f, int64_t v, int64_t w) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
-    fprintf(s->fp, "%*lld", (int)w, (long long)v);
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%lld", (long long)v);
+    if (n < 0) return;
+    int64_t len = (int64_t)n;
+    if (w > len) {
+        p5_write_rep(s->fp, ' ', w - len);
+    }
+    fwrite(buf, 1, (size_t)n, s->fp);
 }
 
 void __p5_wrc(uint8_t *f, int64_t c, int64_t w) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
-    for (int64_t i = 1; i < w; i++) {
-        fputc(' ', s->fp);
-    }
+    p5_write_rep(s->fp, ' ', w - 1);
     fputc((int)(c & 0xFF), s->fp);
 }
 
@@ -483,7 +517,7 @@ void __p5_wrb(uint8_t *f, int64_t b, int64_t w) {
     const char *txt = b ? "true" : "false";
     int64_t len = b ? 4 : 5;
     if (w > len) {
-        for (int64_t i = 0; i < w - len; i++) fputc(' ', s->fp);
+        p5_write_rep(s->fp, ' ', w - len);
         fwrite(txt, 1, (size_t)len, s->fp);
     } else {
         fwrite(txt, 1, (size_t)w, s->fp);
@@ -494,7 +528,7 @@ void __p5_wrs(uint8_t *f, const uint8_t *str, int64_t w, int64_t l) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
     if (w > l) {
-        for (int64_t i = 0; i < w - l; i++) fputc(' ', s->fp);
+        p5_write_rep(s->fp, ' ', w - l);
         if (l > 0) fwrite(str, 1, (size_t)l, s->fp);
     } else {
         if (w > 0) fwrite(str, 1, (size_t)w, s->fp);
@@ -504,37 +538,52 @@ void __p5_wrs(uint8_t *f, const uint8_t *str, int64_t w, int64_t l) {
 void __p5_wrr(uint8_t *f, double r, int64_t w) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
-    /* ISO 7185 floating-point format: [ '-' | ' ' ] d '.' d..d 'e' [ '+' | '-' ] ddd */
-    int prec = (int)w - 8;
-    if (prec < 1) prec = 1;
-    if (prec > 17) prec = 17;
-    char buf[128];
+    /* ISO 7185 §6.9.3.4.1: [ '-' | ' ' ] d '.' d..d 'e' [ '+' | '-' ] ddd */
+    int64_t prec64 = w - 8;
+    int prec = (prec64 < 1) ? 1 : (prec64 > 17 ? 17 : (int)prec64);
+    char buf[64];
     int neg = signbit(r) && r != 0.0;
     double ar = fabs(r);
     int n = snprintf(buf, sizeof(buf), "%c%.*e", neg ? '-' : ' ', prec, ar);
-    if (n < 0) n = 0;
-    /* Normalize 2-digit exponent e+00 -> e+000 for ISO 7185 3-digit exponent */
+    if (n < 0) return;
     char *ep = strchr(buf, 'e');
-    char out[128];
     if (ep && (ep[1] == '+' || ep[1] == '-')) {
         size_t mant_len = (size_t)(ep - buf);
         int exp_val = atoi(ep + 2);
-        snprintf(out, sizeof(out), "%.*se%c%03d", (int)mant_len, buf, ep[1], exp_val);
+        fwrite(buf, 1, mant_len, s->fp);
+        if (prec64 > 17) {
+            p5_write_rep(s->fp, '0', prec64 - 17);
+        }
+        fprintf(s->fp, "e%c%03d", ep[1], exp_val);
     } else {
-        snprintf(out, sizeof(out), "%s", buf);
+        int64_t len = (int64_t)strlen(buf);
+        if (w > len) {
+            p5_write_rep(s->fp, ' ', w - len);
+        }
+        fwrite(buf, 1, (size_t)len, s->fp);
     }
-    int64_t out_len = (int64_t)strlen(out);
-    if (w > out_len) {
-        for (int64_t i = 0; i < w - out_len; i++) fputc(' ', s->fp);
-    }
-    fwrite(out, 1, (size_t)out_len, s->fp);
 }
 
 void __p5_wrf(uint8_t *f, double r, int64_t w, int64_t frac) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
     if (frac < 1) __p5_trap("write fraction < 1");
-    fprintf(s->fp, "%*.*f", (int)w, (int)frac, r);
+    if (r == 0.0) r = 0.0;
+    const int64_t max_frac = 1074;
+    int fprec = (frac > max_frac) ? (int)max_frac : (int)frac;
+    int64_t extra_zeros = (isfinite(r) && frac > max_frac) ? (frac - max_frac) : 0;
+    char buf[2048];
+    int n = snprintf(buf, sizeof(buf), "%.*f", fprec, r);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    int64_t pad = (w > (int64_t)n) ? (w - (int64_t)n) : 0;
+    if (pad > extra_zeros) {
+        p5_write_rep(s->fp, ' ', pad - extra_zeros);
+    }
+    fwrite(buf, 1, (size_t)n, s->fp);
+    if (extra_zeros > 0) {
+        p5_write_rep(s->fp, '0', extra_zeros);
+    }
 }
 
 static int64_t p5_read_int_impl(P5FileSlot *s) {
@@ -580,11 +629,52 @@ void __p5_rdi(uint8_t *f, void *dst) {
     memcpy(dst, &v, sizeof(v));
 }
 
+static void p5_store_subrange_int(void *dst, int64_t v, int64_t mn, int64_t mx) {
+    if (mn >= 0 && mx <= 255) {
+        uint8_t b = (uint8_t)v;
+        memcpy(dst, &b, 1);
+    } else {
+        memcpy(dst, &v, sizeof(v));
+    }
+}
+
 void __p5_rib(uint8_t *f, void *dst, int64_t mn, int64_t mx) {
     P5FileSlot *s = p5_require_text_read(f);
     int64_t v = p5_read_int_impl(s);
     if (v < mn || v > mx) __p5_trap("value read out of range");
-    memcpy(dst, &v, sizeof(v));
+    p5_store_subrange_int(dst, v, mn, mx);
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    char *heap;
+} P5DynBuf;
+
+static void p5_dynbuf_push(P5DynBuf *b, char c) {
+    if (b->len + 1 >= b->cap) {
+        size_t ncap = b->cap * 2;
+        if (ncap <= b->cap) {
+            free(b->heap);
+            __p5_trap("real input too long");
+        }
+        char *nb;
+        if (b->heap) {
+            nb = (char *)realloc(b->heap, ncap);
+        } else {
+            nb = (char *)malloc(ncap);
+            if (nb) memcpy(nb, b->data, b->len);
+        }
+        if (!nb) {
+            free(b->heap);
+            __p5_trap("out of memory");
+        }
+        b->heap = nb;
+        b->data = nb;
+        b->cap = ncap;
+    }
+    b->data[b->len++] = c;
 }
 
 void __p5_rdr(uint8_t *f, void *dst) {
@@ -595,54 +685,63 @@ void __p5_rdr(uint8_t *f, void *dst) {
         p5_text_prime(s);
     }
     if (s->la_eof) __p5_trap("end of file on read real");
-    char buf[256];
-    size_t pos = 0;
+    char stack_buf[256];
+    P5DynBuf buf = { stack_buf, 0, sizeof(stack_buf), NULL };
     if (s->la_ch == '+' || s->la_ch == '-') {
-        buf[pos++] = (char)s->la_ch;
+        p5_dynbuf_push(&buf, (char)s->la_ch);
         s->has_la = false;
         p5_text_prime(s);
     }
     if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
+        free(buf.heap);
         __p5_trap("invalid real format");
     }
     while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
-        if (pos + 1 < sizeof(buf)) buf[pos++] = (char)s->la_ch;
+        p5_dynbuf_push(&buf, (char)s->la_ch);
         s->has_la = false;
         p5_text_prime(s);
     }
     if (!s->la_eof && s->la_ch == '.') {
-        if (pos + 1 < sizeof(buf)) buf[pos++] = '.';
+        p5_dynbuf_push(&buf, '.');
         s->has_la = false;
         p5_text_prime(s);
         if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
+            free(buf.heap);
             __p5_trap("invalid real format");
         }
         while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = (char)s->la_ch;
+            p5_dynbuf_push(&buf, (char)s->la_ch);
             s->has_la = false;
             p5_text_prime(s);
         }
     }
     if (!s->la_eof && (s->la_ch == 'e' || s->la_ch == 'E')) {
-        if (pos + 1 < sizeof(buf)) buf[pos++] = 'e';
+        p5_dynbuf_push(&buf, 'e');
         s->has_la = false;
         p5_text_prime(s);
         if (!s->la_eof && (s->la_ch == '+' || s->la_ch == '-')) {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = (char)s->la_ch;
+            p5_dynbuf_push(&buf, (char)s->la_ch);
             s->has_la = false;
             p5_text_prime(s);
         }
         if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
+            free(buf.heap);
             __p5_trap("invalid real format");
         }
         while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
-            if (pos + 1 < sizeof(buf)) buf[pos++] = (char)s->la_ch;
+            p5_dynbuf_push(&buf, (char)s->la_ch);
             s->has_la = false;
             p5_text_prime(s);
         }
     }
-    buf[pos] = '\0';
-    double r = strtod(buf, NULL);
+    buf.data[buf.len] = '\0';
+    errno = 0;
+    double r = strtod(buf.data, NULL);
+    int saved_errno = errno;
+    free(buf.heap);
+    if (!isfinite(r) || (saved_errno == ERANGE && fabs(r) == HUGE_VAL)) {
+        __p5_trap("real input overflow");
+    }
     memcpy(dst, &r, sizeof(r));
 }
 
@@ -701,7 +800,9 @@ void __p5_rsb(uint8_t *f) {
     int lfn = p5_get_lfn(f);
     P5FileSlot *s = &g_files[lfn];
     if (!s->fp) __p5_trap("cannot reset unopened binary file");
-    fflush(s->fp);
+    if (s->state == P5_FWRITE) {
+        fflush(s->fp);
+    }
     rewind(s->fp);
     s->state = P5_FREAD;
     s->is_binary = true;
@@ -725,6 +826,9 @@ void __p5_rwb(uint8_t *f) {
 void __p5_fvb(uint8_t *f, int64_t elem_size) {
     int lfn = p5_get_lfn(f);
     P5FileSlot *s = &g_files[lfn];
+    if (s->state == P5_FCLOSED) {
+        __p5_trap("binary file not open");
+    }
     if (s->state == P5_FREAD && !s->bin_buf) {
         size_t n = fread(f + 1, 1, (size_t)elem_size, s->fp);
         if (n < (size_t)elem_size) {
@@ -779,6 +883,7 @@ void __p5_wbf(uint8_t *f, const uint8_t *src, int64_t len) {
     if (len > 0 && fwrite(src, 1, (size_t)len, s->fp) != (size_t)len) {
         __p5_trap("binary write failed");
     }
+    s->bin_buf = false;
 }
 
 void __p5_wbi(uint8_t *f, int64_t v) {
@@ -804,28 +909,36 @@ void __p5_wbb(uint8_t *f, int64_t b) {
     __p5_wbf(f, &byte_v, 1);
 }
 
-void __p5_rbf(uint8_t *f, uint8_t *dst, int64_t len) {
+static void p5_bin_read_bytes(uint8_t *f, uint8_t *dst, size_t len) {
     P5FileSlot *s = p5_require_bin_read(f);
     if (s->bin_buf) {
-        memcpy(dst, f + 1, (size_t)len);
+        if (len > 0) memcpy(dst, f + 1, len);
         s->bin_buf = false;
     } else {
-        if (fread(dst, 1, (size_t)len, s->fp) != (size_t)len) {
+        if (len > 0 && fread(dst, 1, len, s->fp) != len) {
             s->bin_eof = true;
             __p5_trap("end of binary file on read");
         }
     }
 }
 
+void __p5_rbf(uint8_t *f, uint8_t *dst, int64_t len) {
+    if (len < 0) __p5_trap("invalid binary read length");
+    p5_bin_read_bytes(f, dst, (size_t)len);
+}
+
 void __p5_rbr(uint8_t *f, uint8_t *dst, int64_t len, int64_t mn, int64_t mx) {
-    __p5_rbf(f, dst, len);
+    if (len != 1 && len != 8) __p5_trap("invalid binary subrange length");
+    uint8_t tmp[8];
+    p5_bin_read_bytes(f, tmp, (size_t)len);
     int64_t v = 0;
     if (len == 1) {
-        v = (int64_t)dst[0];
+        v = (int64_t)tmp[0];
     } else {
-        memcpy(&v, dst, sizeof(v));
+        memcpy(&v, tmp, sizeof(v));
     }
-    if (v < mn || v > mx) __p5_trap("binary value read out of range");
+    if (v < mn || v > mx) __p5_trap_code(1);
+    p5_store_subrange_int(dst, v, mn, mx);
 }
 
 /* ========================================================================= */
@@ -845,7 +958,8 @@ typedef struct {
 
 static P5HeapEntry *g_heap_tab = NULL;
 static size_t g_heap_cap = 0;
-static size_t g_heap_cnt = 0;
+static size_t g_heap_live = 0;
+static size_t g_heap_used = 0;
 
 static size_t p5_ptr_hash(const void *p) {
     uintptr_t x = (uintptr_t)p;
@@ -855,8 +969,7 @@ static size_t p5_ptr_hash(const void *p) {
     return (size_t)x;
 }
 
-static void p5_heap_grow(void) {
-    size_t ncap = g_heap_cap ? (g_heap_cap * 2) : 256;
+static void p5_heap_rehash(size_t ncap) {
     P5HeapEntry *ntab = (P5HeapEntry *)calloc(ncap, sizeof(P5HeapEntry));
     if (!ntab) __p5_trap("out of memory");
     size_t mask = ncap - 1;
@@ -871,6 +984,7 @@ static void p5_heap_grow(void) {
     free(g_heap_tab);
     g_heap_tab = ntab;
     g_heap_cap = ncap;
+    g_heap_used = g_heap_live;
 }
 
 static P5HeapEntry *p5_heap_find(const void *p) {
@@ -886,14 +1000,24 @@ static P5HeapEntry *p5_heap_find(const void *p) {
 }
 
 static void p5_heap_insert(void *p, int64_t ntags, const int64_t *tags) {
-    if (g_heap_cnt * 2 >= g_heap_cap) p5_heap_grow();
+    if (g_heap_used * 2 >= g_heap_cap) {
+        size_t ncap = (g_heap_cap == 0) ? 256
+                    : (g_heap_live * 4 >= g_heap_cap ? g_heap_cap * 2 : g_heap_cap);
+        p5_heap_rehash(ncap);
+    }
     size_t mask = g_heap_cap - 1;
     size_t idx = p5_ptr_hash(p) & mask;
     size_t first_tomb = (size_t)-1;
     for (;;) {
         void *k = g_heap_tab[idx].ptr;
         if (!k) {
-            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            size_t dst;
+            if (first_tomb != (size_t)-1) {
+                dst = first_tomb;
+            } else {
+                dst = idx;
+                g_heap_used++;
+            }
             g_heap_tab[dst].ptr = p;
             g_heap_tab[dst].ntags = ntags;
             g_heap_tab[dst].tags = NULL;
@@ -902,7 +1026,7 @@ static void p5_heap_insert(void *p, int64_t ntags, const int64_t *tags) {
                 if (!g_heap_tab[dst].tags) __p5_trap("out of memory");
                 memcpy(g_heap_tab[dst].tags, tags, (size_t)ntags * sizeof(int64_t));
             }
-            g_heap_cnt++;
+            g_heap_live++;
             return;
         }
         if (k == (void *)1 && first_tomb == (size_t)-1) {
@@ -910,6 +1034,15 @@ static void p5_heap_insert(void *p, int64_t ntags, const int64_t *tags) {
         }
         idx = (idx + 1) & mask;
     }
+}
+
+static void p5_heap_release(void *ptr, P5HeapEntry *e) {
+    free(e->tags);
+    e->tags = NULL;
+    e->ntags = 0;
+    e->ptr = (void *)1;
+    g_heap_live--;
+    free(ptr);
 }
 
 void *__p5_new(int64_t size);
@@ -941,11 +1074,7 @@ void __p5_dsp(void *ptr, int64_t size) {
     P5HeapEntry *e = p5_heap_find(ptr);
     if (!e) __p5_trap("dispose of invalid or already-freed pointer");
     if (e->ntags != 0) __p5_trap("new/dispose tags mismatch");
-    free(e->tags);
-    e->tags = NULL;
-    e->ntags = 0;
-    e->ptr = (void *)1;
-    free(ptr);
+    p5_heap_release(ptr, e);
 }
 
 void __p5_dsl(void *ptr, int64_t size, int64_t ntags, const int64_t *tags) {
@@ -957,11 +1086,7 @@ void __p5_dsl(void *ptr, int64_t size, int64_t ntags, const int64_t *tags) {
     for (int64_t i = 0; i < ntags; i++) {
         if (e->tags[i] != tags[i]) __p5_trap("new/dispose tags mismatch");
     }
-    free(e->tags);
-    e->tags = NULL;
-    e->ntags = 0;
-    e->ptr = (void *)1;
-    free(ptr);
+    p5_heap_release(ptr, e);
 }
 
 void __p5_cta(void *ptr, int64_t off, int64_t tag_idx, int64_t val, const int64_t *vtab) {
@@ -972,10 +1097,11 @@ void __p5_cta(void *ptr, int64_t off, int64_t tag_idx, int64_t val, const int64_
     if (e->ntags >= tag_idx && tag_idx >= 1) {
         int64_t count = vtab[0];
         int64_t lo = vtab[1];
-        int64_t idx = val - lo;
-        if (idx < 0 || idx >= count) __p5_trap_code(1);
+        if (val < lo) __p5_trap_code(1);
+        uint64_t idx = (uint64_t)val - (uint64_t)lo;
+        if (count <= 0 || idx >= (uint64_t)count) __p5_trap_code(1);
         int64_t alloc_logical = e->tags[e->ntags - tag_idx];
-        if (alloc_logical != vtab[idx + 2]) {
+        if (alloc_logical != vtab[(size_t)idx + 2]) {
             __p5_trap_code(12);
         }
     }
@@ -1082,8 +1208,9 @@ void __p5_set_chk_p(const P5Set *s, int64_t lo, int64_t hi) {
     for (int64_t v = 0; v < lo && v <= 255; v++) {
         if (__p5_set_in_p(v, s)) __p5_trap_code(9);
     }
-    for (int64_t v = hi + 1; v <= 255; v++) {
-        if (v >= 0 && __p5_set_in_p(v, s)) __p5_trap_code(9);
+    int64_t start = (hi < 0) ? 0 : (hi >= 255 ? 256 : hi + 1);
+    for (int64_t v = start; v <= 255; v++) {
+        if (__p5_set_in_p(v, s)) __p5_trap_code(9);
     }
 }
 
@@ -1133,27 +1260,39 @@ void __p5_str_copy(uint8_t *dst, int64_t dst_len, const char *src) {
 
 double __p5_sin(double x) { return sin(x); }
 double __p5_cos(double x) { return cos(x); }
-double __p5_exp(double x) { return exp(x); }
+
+double __p5_exp(double x) {
+    double r = exp(x);
+    if (!isfinite(r)) __p5_trap_code(11);
+    return r;
+}
 
 double __p5_log(double x) {
-    if (x <= 0.0) __p5_trap_code(15);
+    if (!(x > 0.0) || !isfinite(x)) __p5_trap_code(15);
     return log(x);
 }
 
 double __p5_sqt(double x) {
-    if (x < 0.0) __p5_trap_code(15);
+    if (!(x >= 0.0) || !isfinite(x)) __p5_trap_code(15);
     return sqrt(x);
 }
 
 double __p5_atn(double x) { return atan(x); }
 
+static int64_t p5_f64_to_i64_checked(double v) {
+    if (!isfinite(v) || !(v >= -9223372036854775808.0 && v < 9223372036854775808.0)) {
+        __p5_trap_code(11);
+    }
+    return (int64_t)v;
+}
+
 int64_t __p5_round(double x) {
-    /* ISO 7185: round(x) = trunc(x + 0.5) if x >= 0, else trunc(x - 0.5) */
-    return (x >= 0.0) ? (int64_t)(x + 0.5) : (int64_t)(x - 0.5);
+    /* C99 round() is round-half-away-from-zero, exact ISO 7185 §6.6.6.3 */
+    return p5_f64_to_i64_checked(round(x));
 }
 
 int64_t __p5_trunc(double x) {
-    return (int64_t)x;
+    return p5_f64_to_i64_checked(trunc(x));
 }
 
 /* ========================================================================= */
