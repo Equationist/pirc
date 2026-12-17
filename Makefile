@@ -18,7 +18,7 @@ SAN_LDFLAGS := -fsanitize=address,undefined -g $(LDFLAGS)
 DEPFLAGS    := -MMD -MP
 
 COMMON_SRCS   := src/common/arena.c src/common/diag.c
-TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c src/target/abi_pic.c src/target/abi_i8051.c src/target/abi_wasm32.c
+TARGET_SRCS   := src/target/target.c src/target/abi_sysv_x64.c src/target/abi_aapcs64.c src/target/abi_win64.c src/target/abi_rv32.c src/target/abi_rv64.c src/target/abi_ppc32.c src/target/abi_ppc64.c src/target/abi_avr.c src/target/abi_msp430.c src/target/abi_m68k.c src/target/abi_sparc32.c src/target/abi_sparc64.c src/target/abi_mips32.c src/target/abi_mips64.c src/target/abi_s390x.c src/target/abi_arm32.c src/target/abi_i386.c src/target/abi_xtensa.c src/target/abi_pic.c src/target/abi_i8051.c src/target/abi_z80.c src/target/abi_wasm32.c
 ANALYSIS_SRCS := src/analysis/cfg.c src/analysis/dom.c src/analysis/loops.c src/analysis/alias.c
 IR_SRCS       := src/ir/lexer.c src/ir/parser.c src/ir/printer.c src/ir/verify.c
 LOWER_SRCS    := src/lower/lower.c src/lower/exceptions.c src/lower/varargs.c src/lower/cabi.c \
@@ -72,6 +72,8 @@ BACKEND_SRCS  := src/backend/mir.c src/backend/regalloc.c src/backend/sched.c sr
                  src/backend/pic16/pic16_asm.c src/backend/pic16/pic16_encode.c \
                  src/backend/i8051/i8051_isel.c src/backend/i8051/i8051_frame.c \
                  src/backend/i8051/i8051_asm.c src/backend/i8051/i8051_encode.c \
+                 src/backend/z80/z80_isel.c src/backend/z80/z80_frame.c \
+                 src/backend/z80/z80_asm.c src/backend/z80/z80_encode.c \
                  src/backend/wasm/wasm_lower.c src/backend/wasm/wasm_wat.c \
                  src/backend/wasm/wasm_bin.c
 CORE_SRCS     := $(COMMON_SRCS) $(TARGET_SRCS) $(ANALYSIS_SRCS) $(IR_SRCS) $(LOWER_SRCS) $(OPT_SRCS) $(INTERP_SRCS) $(OBJ_SRCS) $(LD_SRCS) $(BACKEND_SRCS)
@@ -109,7 +111,7 @@ TEST_M0_SAN := $(BUILD_DIR)/test_m0_ir_san
 TEST_M1     := $(BUILD_DIR)/test_m1_cfg_dom
 TEST_M1_SAN := $(BUILD_DIR)/test_m1_cfg_dom_san
 
-.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
+.PHONY: all suite release release-macos-arm64 release-linux-x64 release-musl-x64 release-checksums clean pirld pirld-san test-ld test test-m0 test-m1 test-m0-san test-m1-san test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd test-direct-obj test-target-matrix test-frontend-qemu-matrix test-san test-san-core test-roundtrip test-verifier-neg bench cc-pir f77-pir test-f77 bootstrap test-c99 test-c17 ada-pir test-ada test-acvc83 bench-ada selfhost-ada zig-pir test-zig blaise-pir test-blaise hare-pir test-hare c3-pir test-c3 nim-pir test-nim v-pir test-v m2-pir test-m2 oberon-pir test-oberon dmd-pir test-dmd pirboot pirboot-san test-pirboot
 
 all: $(BIN) $(LD_BIN)
 
@@ -294,6 +296,9 @@ test-pic16: $(BIN_SAN)
 test-i8051: $(BIN_SAN)
 	sh tests/run_i8051_tests.sh ./$(BIN_SAN)
 
+test-z80: $(BIN_SAN) $(LD_BIN_SAN)
+	sh tests/run_z80_tests.sh ./$(BIN_SAN) ./$(LD_BIN_SAN)
+
 test-wasm32: $(BIN_SAN)
 	sh tests/run_wasm32_tests.sh ./$(BIN_SAN)
 
@@ -316,7 +321,7 @@ test-m1-san: $(TEST_M1_SAN)
 	./$(TEST_M1_SAN)
 
 SAN_CORE_TARGETS := test-m0-san test-m1-san test-roundtrip test-verifier-neg test-interp test-m3 test-m4 test-m5 test-m6 test-m7 test-m8 test-debug test-ld
-SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd
+SAN_ARCH_TARGETS := test-rv32 test-rv32ec test-rv64 test-ppc32 test-ppc64 test-ppc64be test-avr test-msp430 test-m68k test-sparc32 test-sparc64 test-mips32 test-mips64 test-s390x test-loongarch64 test-thumb2 test-thumb1 test-arm32 test-arm-variants test-i386 test-xtensa test-pic18 test-pic16 test-i8051 test-z80 test-wasm32 test-wasm64 test-wasi test-windows test-uefi test-freebsd test-openbsd
 
 test-san-core: $(BIN_SAN) $(SAN_CORE_TARGETS)
 	./$(BIN_SAN) --version
@@ -379,10 +384,11 @@ test: $(BIN) $(LD_BIN) test-m0 test-m1
 	sh tests/run_pic18_tests.sh ./$(BIN)
 	sh tests/run_pic16_tests.sh ./$(BIN)
 	sh tests/run_i8051_tests.sh ./$(BIN)
+	sh tests/run_z80_tests.sh ./$(BIN) ./$(LD_BIN)
 	sh tests/run_wasm32_tests.sh ./$(BIN)
 	sh tests/run_wasm64_tests.sh ./$(BIN)
 	sh tests/run_wasi_tests.sh ./$(BIN)
-	@echo "ALL M0-M8 + RV32 + RV32EC + RV64 + PPC32 + PPC64 + PPC64BE + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + THUMB1 + ARM32 + ARM_VARIANTS + I386 + XTENSA + PIC18 + PIC16 + I8051 + WASM32 + WASM64 + WASI + WINDOWS + UEFI + FREEBSD + OPENBSD TESTS PASSED"
+	@echo "ALL M0-M8 + RV32 + RV32EC + RV64 + PPC32 + PPC64 + PPC64BE + AVR + MSP430 + M68K + SPARC32 + SPARC64 + MIPS32 + MIPS64 + S390X + LOONGARCH64 + THUMB2 + THUMB1 + ARM32 + ARM_VARIANTS + I386 + XTENSA + PIC18 + PIC16 + I8051 + Z80 + WASM32 + WASM64 + WASI + WINDOWS + UEFI + FREEBSD + OPENBSD TESTS PASSED"
 
 bench: $(BIN)
 	PIRC=./$(BIN) bash tests/benchmarks/run_benchmarks.sh

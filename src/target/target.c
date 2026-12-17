@@ -126,6 +126,9 @@ static const PirArchDesc ARCH_TABLE[] = {
     { PIR_ARCH_I8051,  OS_BARE,
       2u, 2u, 2u, 0u, 16u, false, true, true, false, false, false, true, false, false,
       "i8051", "runtime/pir_rt_i8051.pir" },
+    { PIR_ARCH_Z80,    OS_BARE,
+      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      "z80", "runtime/pir_rt_z80.pir" },
 
     /* WebAssembly 32-bit (wasm32-unknown-unknown, wasm32-unknown-wasi) */
     { PIR_ARCH_WASM32, OS_BARE | OS_WASI,
@@ -244,6 +247,9 @@ static bool match_arch_token(const char *tok, PirArch *arch_out, PirArmIsa *arm_
     if (strcmp(tok, "i8051") == 0 || strcmp(tok, "mcs51") == 0 || strcmp(tok, "8051") == 0) {
         *arch_out = PIR_ARCH_I8051; return true;
     }
+    if (strcmp(tok, "z80") == 0 || strcmp(tok, "zilog80") == 0 || strcmp(tok, "z80a") == 0) {
+        *arch_out = PIR_ARCH_Z80; return true;
+    }
     if (strcmp(tok, "wasm32") == 0) { *arch_out = PIR_ARCH_WASM32; return true; }
     if (strcmp(tok, "wasm64") == 0) { *arch_out = PIR_ARCH_WASM64; return true; }
     return false;
@@ -339,7 +345,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->abi_supports_byval_size =
         (out->arch == PIR_ARCH_I386 || out->arch == PIR_ARCH_MSP430 ||
          out->arch == PIR_ARCH_PIC18 || out->arch == PIR_ARCH_PIC16 ||
-         out->arch == PIR_ARCH_I8051 ||
+         out->arch == PIR_ARCH_I8051 || out->arch == PIR_ARCH_Z80 ||
          out->arch == PIR_ARCH_M68K || out->arch == PIR_ARCH_MIPS32 ||
          out->arch == PIR_ARCH_MIPS64 || out->arch == PIR_ARCH_PPC64 ||
          (out->arch == PIR_ARCH_X86_64 && !pir_os_is_win_abi(out->os)));
@@ -363,6 +369,7 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
             out->abi_max_multi_ret_regs = 4u;
             break;
         case PIR_ARCH_X86_64:
@@ -1258,6 +1265,7 @@ static bool pir_abi_lookup_ops(const PirTargetSpec *target, PirAbiOps *ops) {
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:       ops->param = pir_abi_pic_param;     ops->retbuf = pir_abi_pic_retbuf;     return true;
         case PIR_ARCH_I8051:       ops->param = pir_abi_i8051_param;   ops->retbuf = pir_abi_i8051_retbuf;   return true;
+        case PIR_ARCH_Z80:         ops->param = pir_abi_z80_param;     ops->retbuf = pir_abi_z80_retbuf;     return true;
         case PIR_ARCH_WASM32:
         case PIR_ARCH_WASM64:      ops->param = pir_abi_wasm32_param;  ops->retbuf = pir_abi_wasm32_retbuf;  return true;
         case PIR_ARCH_UNKNOWN:
@@ -1304,7 +1312,8 @@ uint32_t pir_target_max_native_alloca_align(const PirTargetSpec *target) {
     switch (target->arch) {
         case PIR_ARCH_AVR:      return 1u;
         case PIR_ARCH_MSP430:
-        case PIR_ARCH_I8051:    return 2u;
+        case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:      return 2u;
         case PIR_ARCH_M68K:
         case PIR_ARCH_RV32EC:   return 4u;
         case PIR_ARCH_PIC18:
@@ -1349,6 +1358,7 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
             return false;
         case PIR_ARCH_M68K:
         case PIR_ARCH_SPARC32:
@@ -1412,6 +1422,7 @@ bool pir_target_has_hw_cmov(const PirTargetSpec *target) {
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:
         case PIR_ARCH_I8051:
+        case PIR_ARCH_Z80:
         case PIR_ARCH_WASM32:
         case PIR_ARCH_WASM64:
         case PIR_ARCH_UNKNOWN:
@@ -1424,7 +1435,8 @@ uint32_t pir_i128_align(const PirTargetSpec *target) {
     if (!target) return 16u;
     if (target->arch == PIR_ARCH_AVR) return 1u;
     if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
-        target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051) {
+        target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051 ||
+        target->arch == PIR_ARCH_Z80) {
         return 2u;
     }
     if (target->arch == PIR_ARCH_S390X) return 8u;
@@ -1945,6 +1957,7 @@ bool pir_abi_keeps_ext_attr(const PirTargetSpec *target, PirScalarType sc) {
             case PIR_ARCH_PIC18:
             case PIR_ARCH_PIC16:
             case PIR_ARCH_I8051:
+            case PIR_ARCH_Z80:
             case PIR_ARCH_WASM32:
             case PIR_ARCH_WASM64:
                 return false;
@@ -2196,6 +2209,14 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             allow_unsigned = true;
             allow_i64      = false;
             max_span       = 85u;
+            mul            = 4u;
+            add            = 2u;
+            break;
+        case PIR_ARCH_Z80:
+            /* Z80 indexed 16-bit jump table in .rodata (HL = table[idx*2]; JP (HL)). */
+            allow_unsigned = true;
+            allow_i64      = false;
+            max_span       = 128u;
             mul            = 4u;
             add            = 2u;
             break;

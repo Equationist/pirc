@@ -496,6 +496,38 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define I8051_SCRATCH_GP1 I8051_R12
 #define I8051_SCRATCH_GP2 I8051_R13
 
+/* Zilog Z80 (16-bit register-pair ABI) physical register numbering:
+ *   0      : r0  = DE          (hardware 16-bit pair, caller-saved, arg/ret #0)
+ *   1      : r1  = BC          (hardware 16-bit pair, caller-saved, arg/ret #1)
+ *   2..3   : r2..r3            (fixed RAM 0xFF80..0xFF83, caller-saved, arg/ret #2..#3)
+ *   4..9   : r4..r9            (fixed RAM 0xFF84..0xFF8F, callee-saved allocatable)
+ *   10..12 : t0..t2            (fixed RAM 0xFF90..0xFF95, caller-saved regalloc scratches GP0..GP2)
+ *   13     : fp  = IX          (hardware 16-bit index reg, callee-saved frame pointer)
+ *   14     : sp  = SP          (hardware 16-bit stack pointer)
+ * Dedicated hardware workhorses (never allocated, always free between MIR insts): HL, A/F, IY.
+ */
+#define Z80_GP(n)         ((MPReg)(n))
+#define Z80_R0            Z80_GP(0u)
+#define Z80_R1            Z80_GP(1u)
+#define Z80_R2            Z80_GP(2u)
+#define Z80_R3            Z80_GP(3u)
+#define Z80_R4            Z80_GP(4u)
+#define Z80_R5            Z80_GP(5u)
+#define Z80_R6            Z80_GP(6u)
+#define Z80_R7            Z80_GP(7u)
+#define Z80_R8            Z80_GP(8u)
+#define Z80_R9            Z80_GP(9u)
+#define Z80_T0            Z80_GP(10u)
+#define Z80_T1            Z80_GP(11u)
+#define Z80_T2            Z80_GP(12u)
+#define Z80_FP            Z80_GP(13u)
+#define Z80_SP            Z80_GP(14u)
+#define Z80_SCRATCH_GP0   Z80_T0
+#define Z80_SCRATCH_GP1   Z80_T1
+#define Z80_SCRATCH_GP2   Z80_T2
+#define Z80_REG_RAM_BASE  0xFF80u
+#define Z80_RT_TMP_ADDR   0xFF96u
+
 /* ARM Thumb-2 (ARMv7E-M, Cortex-M7 FPv5-D16) physical register numbering:
  *   0..15  : GP r0..r15
  *            r0..r3   caller-saved args/rets

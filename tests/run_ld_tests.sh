@@ -269,6 +269,7 @@ ELF_SPECS=(
     "pic18-unknown-elf:1:1:204"
     "pic16-unknown-elf:1:1:204"
     "i8051-unknown-elf:1:1:165"
+    "z80-unknown-elf:1:1:220"
 )
 
 for spec in "${ELF_SPECS[@]}"; do

@@ -191,6 +191,13 @@ bool pir_i8051_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_i8051_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_i8051_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
+/* Zilog Z80 (16-bit pair ABI: DE/BC/IX/SP + direct-RAM register file) backend passes */
+bool pir_z80_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                       const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_z80_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_z80_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_z80_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
 /* WebAssembly 32-bit (wasm32-unknown-unknown) WAT & binary module backend */
 bool pir_wasm_emit_wat(const PirModule *mod, const PirTargetSpec *target,
                        FILE *out, PirDiag *diag);

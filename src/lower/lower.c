@@ -855,7 +855,7 @@ static bool pir_legalize_overaligned_allocas(PirModule *mod, const PirTargetSpec
                     /* On byte-addressed 8051 (no hardware alignment trap), a non-escaping
                      * alloca.ptr never exposes its numeric address: clamping its align
                      * directly lets mem2reg/inline/gvn promote it into SSA registers! */
-                    if (target->arch == PIR_ARCH_I8051 &&
+                    if ((target->arch == PIR_ARCH_I8051 || target->arch == PIR_ARCH_Z80) &&
                         copy.op == PIR_OP_ALLOCA_PTR &&
                         alloca_addr_never_escapes(fn, copy.results[0], max_native_al)) {
                         fn->insts.data[iid].align = max_native_al;

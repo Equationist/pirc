@@ -1603,6 +1603,53 @@ static bool reloc_i8051(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
     }
 }
 
+/* ---- Zilog Z80 (EM_Z80 = 220) ---- */
+static bool reloc_z80(PirLdCtx *ctx, const PirLdObj *obj, uint32_t rtype,
+                      uint64_t S, uint64_t P, int64_t A, uint8_t *loc, uint64_t loc_max) {
+    uint64_t SA = (uint64_t)((int64_t)S + A);
+    switch (rtype) {
+        case 0u: return true; /* R_Z80_NONE */
+        case 1u: /* R_Z80_8 */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case 2u: /* R_Z80_8_DIS */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case 3u: /* R_Z80_8_PCREL */ {
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            int64_t d = (int64_t)SA - (int64_t)(P + 1u);
+            if (d < -128 || d > 127) {
+                pir_ld_error(ctx, "R_Z80_8_PCREL overflow (%lld) in '%s'",
+                             (long long)d, obj->path);
+                return false;
+            }
+            loc[0] = (uint8_t)(int8_t)d;
+            return true;
+        }
+        case 4u: /* R_Z80_16 (LE) */
+            if (!need_bytes(ctx, obj, loc_max, 2u)) return false;
+            pir_buf_patch_u16(loc, (uint16_t)SA, false);
+            return true;
+        case 6u: /* R_Z80_32 (LE) */
+            if (!need_bytes(ctx, obj, loc_max, 4u)) return false;
+            pir_buf_patch_u32(loc, (uint32_t)SA, false);
+            return true;
+        case 7u: /* R_Z80_BYTE0 (LO8) */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)(SA & 0xFFu);
+            return true;
+        case 8u: /* R_Z80_BYTE1 (HI8) */
+            if (!need_bytes(ctx, obj, loc_max, 1u)) return false;
+            loc[0] = (uint8_t)((SA >> 8u) & 0xFFu);
+            return true;
+        default:
+            pir_ld_error(ctx, "unsupported Z80 reloc %u in '%s'", rtype, obj->path);
+            return false;
+    }
+}
+
 /* =========================================================================
  * Unified ELF Relocation Dispatch
  * ========================================================================= */
@@ -1648,6 +1695,8 @@ bool pir_ld_elf_apply_reloc(PirLdCtx *ctx, const PirLdObj *obj, const PirLdInSec
             return reloc_pic(ctx, obj, r->type, S, A, loc, loc_max);
         case ELF_EM_8051:
             return reloc_i8051(ctx, obj, r->type, S, A, loc, loc_max);
+        case ELF_EM_Z80:
+            return reloc_z80(ctx, obj, r->type, S, P, A, loc, loc_max);
         default:
             pir_ld_error(ctx, "unsupported ELF machine %u in '%s'", ctx->elf_machine, obj->path);
             return false;

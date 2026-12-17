@@ -287,6 +287,14 @@ static const MPReg I8051_GP_REGS[] = {
 };
 #define NUM_I8051_GP_REGS ((uint32_t)(sizeof(I8051_GP_REGS) / sizeof(I8051_GP_REGS[0])))
 
+static const MPReg Z80_GP_REGS[] = {
+    /* Zilog Z80: hardware DE (r0) and BC (r1) first, then caller-saved RAM r2..r3,
+     * then callee-saved RAM r4..r9 (10 allocatable 16-bit pairs; HL/A/IY are free workhorses). */
+    Z80_R0, Z80_R1, Z80_R2, Z80_R3,
+    Z80_R4, Z80_R5, Z80_R6, Z80_R7, Z80_R8, Z80_R9
+};
+#define NUM_Z80_GP_REGS ((uint32_t)(sizeof(Z80_GP_REGS) / sizeof(Z80_GP_REGS[0])))
+
 static const MPReg T2_FP_REGS[] = {
     /* Caller-saved first: d0..d7 (overlay s0..s15) */
     T2_D(0), T2_D(1), T2_D(2), T2_D(3), T2_D(4), T2_D(5), T2_D(6), T2_D(7),
@@ -791,6 +799,19 @@ static const ArchRegDesc DESC_I8051 = {
     2u, 2u, 0u
 };
 
+static const ArchRegDesc DESC_Z80 = {
+    Z80_GP_REGS, NUM_Z80_GP_REGS, NULL, 0u,
+    REG_RANGE(Z80_R4, Z80_R9),
+    0u,
+    REG_RANGE(Z80_R0, Z80_R3) | REG_RANGE(Z80_T0, Z80_T2),
+    REG_RANGE(0, 14),
+    { Z80_SCRATCH_GP0, Z80_SCRATCH_GP1, Z80_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    Z80_SCRATCH_GP1, Z80_SCRATCH_GP0, Z80_SCRATCH_GP2, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, 0u
+};
+
 static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
     const PirTargetSpec *target = mf ? mf->target : NULL;
     if (!target) return &DESC_ARM64;
@@ -819,6 +840,7 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_PIC18:
         case PIR_ARCH_PIC16:       return &DESC_PIC;
         case PIR_ARCH_I8051:       return &DESC_I8051;
+        case PIR_ARCH_Z80:         return &DESC_Z80;
         case PIR_ARCH_UNKNOWN:
         case PIR_ARCH_WASM32:
         case PIR_ARCH_WASM64:      return &DESC_ARM64;
@@ -3505,7 +3527,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     bool allow_ppc_li_remat = (ra_arch == PIR_ARCH_PPC32 || ra_arch == PIR_ARCH_PPC64);
     bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
                                ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
-                               ra_arch == PIR_ARCH_I8051);
+                               ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80);
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
