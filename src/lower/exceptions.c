@@ -234,7 +234,7 @@ static uint64_t exc_jmpbuf_bytes(const PirTargetSpec *target) {
     if (target->arch == PIR_ARCH_AVR) return 32u;
     if (target->arch == PIR_ARCH_MSP430 || target->arch == PIR_ARCH_PIC18 ||
         target->arch == PIR_ARCH_PIC16  || target->arch == PIR_ARCH_I8051 ||
-        target->arch == PIR_ARCH_Z80) {
+        target->arch == PIR_ARCH_Z80    || pir_arch_is_mos65(target->arch)) {
         return 24u;
     }
     if (target->arch == PIR_ARCH_PPC64) return 656u;
@@ -279,7 +279,8 @@ static bool lower_exceptions_shadow_stack(PirModule *mod, const PirTargetSpec *t
                                  target->arch == PIR_ARCH_PIC18 ||
                                  target->arch == PIR_ARCH_PIC16 ||
                                  target->arch == PIR_ARCH_I8051 ||
-                                 target->arch == PIR_ARCH_Z80) ? 2u : 16u;
+                                 target->arch == PIR_ARCH_Z80 ||
+                                 pir_arch_is_mos65(target->arch)) ? 2u : 16u;
             PirInstIdVec entry_al = {0};
             exc_frame = pir_fn_emit_entry_alloca(mod, fn, "exc_fr", 2u * pb + jb_sz, al_align,
                                                  fn->src_line, 0u, &entry_al);

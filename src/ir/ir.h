@@ -818,9 +818,16 @@ typedef enum {
     PIR_ARCH_PIC16,
     PIR_ARCH_I8051,
     PIR_ARCH_Z80,
+    PIR_ARCH_MOS6502,
+    PIR_ARCH_MOS65C02,
+    PIR_ARCH_MOS65816,
     PIR_ARCH_WASM32,
     PIR_ARCH_WASM64
 } PirArch;
+
+static inline bool pir_arch_is_mos65(PirArch a) {
+    return a == PIR_ARCH_MOS6502 || a == PIR_ARCH_MOS65C02 || a == PIR_ARCH_MOS65816;
+}
 
 static inline bool pir_arch_is_wasm(PirArch a) {
     return a == PIR_ARCH_WASM32 || a == PIR_ARCH_WASM64;

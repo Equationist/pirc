@@ -63,7 +63,8 @@ static PirTypeLayout pir_type_layout_rec(const PirModule *mod, const PirTargetSp
                        target->arch == PIR_ARCH_PIC18 ||
                        target->arch == PIR_ARCH_PIC16 ||
                        target->arch == PIR_ARCH_I8051 ||
-                       target->arch == PIR_ARCH_Z80) {
+                       target->arch == PIR_ARCH_Z80 ||
+                       pir_arch_is_mos65(target->arch)) {
                 if (res.align > 2u) res.align = 2u;
             } else if (target->arch == PIR_ARCH_I386 &&
                        (ty.u.scalar == PIR_SCALAR_I64 || ty.u.scalar == PIR_SCALAR_F64)) {

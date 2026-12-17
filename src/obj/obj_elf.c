@@ -210,6 +210,30 @@ static bool get_elf_arch_info(const PirTargetSpec *target, ElfArchInfo *out) {
             out->r_abs16   = 4u; /* R_Z80_16 */
             out->r_rel32   = 0u;
             return true;
+        case PIR_ARCH_MOS6502:
+            out->e_machine = ELF_EM_MOS;
+            out->is_64     = false;
+            out->e_flags   = 0x0001u; /* EF_MOS_ARCH_6502 */
+            out->r_abs32   = 5u;      /* R_MOS_ABS32 */
+            out->r_abs16   = 2u;      /* R_MOS_ADDR16 */
+            out->r_rel32   = 0u;
+            return true;
+        case PIR_ARCH_MOS65C02:
+            out->e_machine = ELF_EM_MOS;
+            out->is_64     = false;
+            out->e_flags   = 0x0002u; /* EF_MOS_ARCH_65C02 */
+            out->r_abs32   = 5u;
+            out->r_abs16   = 2u;
+            out->r_rel32   = 0u;
+            return true;
+        case PIR_ARCH_MOS65816:
+            out->e_machine = ELF_EM_MOS;
+            out->is_64     = false;
+            out->e_flags   = 0x0010u; /* EF_MOS_ARCH_W65816 */
+            out->r_abs32   = 5u;
+            out->r_abs16   = 2u;
+            out->r_rel32   = 0u;
+            return true;
         default:
             return false;
     }

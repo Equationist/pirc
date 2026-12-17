@@ -1653,11 +1653,14 @@ static void encode_inst(Pic16EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_AVR_ICALL: {
-            /* Native PIC16F1xxx CALLW (2 TCY). */
+            /* Native PIC16F1xxx CALLW (2 TCY).
+             * ELF .text symbols are byte-addressed (2 * word_addr); shift right
+             * by 1 into PCLATH:W (LSRF sets C=hi<0>; MOVWF preserves C; RRF
+             * shifts C into lo<7>) to obtain the 15-bit program word address. */
             MPReg fn = ins->ops[0].u.preg;
-            emit14(ctx, pic16_movf(rhi(fn), PIC16_W));
+            emit14(ctx, pic16_lsrf(rhi(fn), PIC16_W));
             emit14(ctx, pic16_movwf(PIC16_SFR_PCLATH));
-            emit14(ctx, pic16_movf(rlo(fn), PIC16_W));
+            emit14(ctx, pic16_rrf(rlo(fn), PIC16_W));
             emit14(ctx, pic16_callw());
             return;
         }

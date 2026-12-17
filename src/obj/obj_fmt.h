@@ -96,6 +96,7 @@ bool     pir_obj_write_exec_file(const char *path, const uint8_t *data, size_t l
 #define ELF_EM_Z80            220u
 #define ELF_EM_RISCV          243u
 #define ELF_EM_LOONGARCH      258u
+#define ELF_EM_MOS            6502u
 
 /* RISC-V ELF e_flags */
 #define EF_RISCV_RVC              0x0001u

@@ -525,6 +525,42 @@ static inline uint32_t s390_reg_num(MPReg r) {
 #define Z80_SCRATCH_GP0   Z80_T0
 #define Z80_SCRATCH_GP1   Z80_T1
 #define Z80_SCRATCH_GP2   Z80_T2
+
+/* MOS 6502 / WDC 65C02 / WDC 65816 (16-bit Zero Page register-pair ABI):
+ *   0..3   : r0..r3   = ZP $00..$07 (caller-saved arg/ret #0..#3)
+ *   4..9   : r4..r9   = ZP $08..$13 (callee-saved allocatable)
+ *   10     : r10      = ZP $14..$15 (caller-saved allocatable)
+ *   11..13 : t0..t2   = ZP $16..$1B (caller-saved regalloc scratches GP0..GP2)
+ *   14     : fp       = ZP $1C..$1D (callee-saved software frame pointer)
+ *   15     : sp       = ZP $1E..$1F (16-bit software data stack pointer)
+ * Emitter / runtime internal Zero Page scratch: $20..$2F
+ *   $20:$21 = ZP_PTR (indirect load/store/call/switch vector; even-aligned -> no 6502 JMP bug)
+ *   $22:$23 = ZP_TMP0, $24:$25 = ZP_TMP1, $26:$27 = ZP_TMP2, $28..$2F = runtime scratch.
+ */
+#define MOS65_GP(n)         ((MPReg)(n))
+#define MOS65_R0            MOS65_GP(0u)
+#define MOS65_R1            MOS65_GP(1u)
+#define MOS65_R2            MOS65_GP(2u)
+#define MOS65_R3            MOS65_GP(3u)
+#define MOS65_R4            MOS65_GP(4u)
+#define MOS65_R5            MOS65_GP(5u)
+#define MOS65_R6            MOS65_GP(6u)
+#define MOS65_R7            MOS65_GP(7u)
+#define MOS65_R8            MOS65_GP(8u)
+#define MOS65_R9            MOS65_GP(9u)
+#define MOS65_R10           MOS65_GP(10u)
+#define MOS65_T0            MOS65_GP(11u)
+#define MOS65_T1            MOS65_GP(12u)
+#define MOS65_T2            MOS65_GP(13u)
+#define MOS65_FP            MOS65_GP(14u)
+#define MOS65_SP            MOS65_GP(15u)
+#define MOS65_SCRATCH_GP0   MOS65_T0
+#define MOS65_SCRATCH_GP1   MOS65_T1
+#define MOS65_SCRATCH_GP2   MOS65_T2
+#define MOS65_ZP_PTR        0x20u
+#define MOS65_ZP_TMP0       0x22u
+#define MOS65_ZP_TMP1       0x24u
+#define MOS65_ZP_TMP2       0x26u
 #define Z80_REG_RAM_BASE  0xFF80u
 #define Z80_RT_TMP_ADDR   0xFF96u
 

@@ -198,6 +198,15 @@ bool pir_z80_frame_lower(MFunc *mf, PirDiag *diag);
 void pir_z80_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
 void pir_z80_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
 
+/* MOS 6502 / WDC 65C02 / WDC 65816 (16-bit Zero Page register-pair ABI) backend passes */
+bool pir_mos65_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_index,
+                         const PirTargetSpec *target, MFunc *out_mf, PirDiag *diag);
+bool pir_mos65_frame_lower(MFunc *mf, PirDiag *diag);
+void pir_mos6502_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_mos6502_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+void pir_mos65816_asm_emitter_init(PirCodeEmitter *em, FILE *out, const PirTargetSpec *target);
+void pir_mos65816_obj_emitter_init(PirCodeEmitter *em, PirObj *obj, const PirTargetSpec *target);
+
 /* WebAssembly 32-bit (wasm32-unknown-unknown) WAT & binary module backend */
 bool pir_wasm_emit_wat(const PirModule *mod, const PirTargetSpec *target,
                        FILE *out, PirDiag *diag);

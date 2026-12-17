@@ -295,6 +295,14 @@ static const MPReg Z80_GP_REGS[] = {
 };
 #define NUM_Z80_GP_REGS ((uint32_t)(sizeof(Z80_GP_REGS) / sizeof(Z80_GP_REGS[0])))
 
+static const MPReg MOS65_GP_REGS[] = {
+    /* MOS 6502 / 65C02 / 65816: caller-saved ZP r0..r3 + r10 first,
+     * then callee-saved ZP r4..r9. */
+    MOS65_R0, MOS65_R1, MOS65_R2, MOS65_R3, MOS65_R10,
+    MOS65_R4, MOS65_R5, MOS65_R6, MOS65_R7, MOS65_R8, MOS65_R9
+};
+#define NUM_MOS65_GP_REGS ((uint32_t)(sizeof(MOS65_GP_REGS) / sizeof(MOS65_GP_REGS[0])))
+
 static const MPReg T2_FP_REGS[] = {
     /* Caller-saved first: d0..d7 (overlay s0..s15) */
     T2_D(0), T2_D(1), T2_D(2), T2_D(3), T2_D(4), T2_D(5), T2_D(6), T2_D(7),
@@ -812,6 +820,19 @@ static const ArchRegDesc DESC_Z80 = {
     2u, 2u, 0u
 };
 
+static const ArchRegDesc DESC_MOS65 = {
+    MOS65_GP_REGS, NUM_MOS65_GP_REGS, NULL, 0u,
+    REG_RANGE(MOS65_R4, MOS65_R9),
+    0u,
+    REG_RANGE(MOS65_R0, MOS65_R3) | REG_BIT(MOS65_R10) | REG_RANGE(MOS65_T0, MOS65_T2),
+    REG_RANGE(0, 15),
+    { MOS65_SCRATCH_GP0, MOS65_SCRATCH_GP1, MOS65_SCRATCH_GP2 }, 3u,
+    { MREG_NONE, MREG_NONE, MREG_NONE },
+    MOS65_SCRATCH_GP1, MOS65_SCRATCH_GP0, MOS65_SCRATCH_GP2, MREG_NONE, MREG_NONE,
+    IMM_LOAD_OP_U16, MI_AVR_LI, FP_IMM_G2F, MI_NOP, MI_NOP,
+    2u, 2u, 0u
+};
+
 static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
     const PirTargetSpec *target = mf ? mf->target : NULL;
     if (!target) return &DESC_ARM64;
@@ -841,6 +862,9 @@ static const ArchRegDesc *get_arch_reg_desc(const MFunc *mf) {
         case PIR_ARCH_PIC16:       return &DESC_PIC;
         case PIR_ARCH_I8051:       return &DESC_I8051;
         case PIR_ARCH_Z80:         return &DESC_Z80;
+        case PIR_ARCH_MOS6502:
+        case PIR_ARCH_MOS65C02:
+        case PIR_ARCH_MOS65816:    return &DESC_MOS65;
         case PIR_ARCH_UNKNOWN:
         case PIR_ARCH_WASM32:
         case PIR_ARCH_WASM64:      return &DESC_ARM64;
@@ -3527,7 +3551,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
     bool allow_ppc_li_remat = (ra_arch == PIR_ARCH_PPC32 || ra_arch == PIR_ARCH_PPC64);
     bool allow_avr_li_remat = (ra_arch == PIR_ARCH_MSP430 || ra_arch == PIR_ARCH_AVR ||
                                ra_arch == PIR_ARCH_PIC18 || ra_arch == PIR_ARCH_PIC16 ||
-                               ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80);
+                               ra_arch == PIR_ARCH_I8051 || ra_arch == PIR_ARCH_Z80 ||
+                               pir_arch_is_mos65(ra_arch));
     for (uint32_t b = 0u; b < nb; ++b) {
         const MBlock *blk = &mf->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {

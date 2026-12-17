@@ -1981,10 +1981,31 @@ static int run_sim(Cpu8051 *c, uint64_t max_steps, bool show_cycles) {
     return c->exit_code;
 }
 
+static bool emit_ihex_code(const char *path, const uint8_t *code, size_t len) {
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); return false; }
+    for (size_t addr = 0u; addr < len; addr += 16u) {
+        size_t n = (len - addr < 16u) ? (len - addr) : 16u;
+        uint32_t sum = (uint32_t)n + ((uint32_t)(addr >> 8u) & 0xFFu) + ((uint32_t)addr & 0xFFu);
+        fprintf(f, ":%02X%04X00", (unsigned)n, (unsigned)addr);
+        for (size_t i = 0u; i < n; ++i) {
+            uint8_t b = code[addr + i];
+            sum += b;
+            fprintf(f, "%02X", (unsigned)b);
+        }
+        fprintf(f, "%02X\n", (unsigned)((0u - sum) & 0xFFu));
+    }
+    fprintf(f, ":00000001FF\n");
+    fclose(f);
+    return true;
+}
+
 int main(int argc, char **argv) {
     uint64_t max_steps = 50000000ULL;
     bool show_cycles = false;
     bool assemble_only = false;
+    const char *emit_ihx = NULL;
+    const char *emit_xdata = NULL;
     const char *inputs[64];
     int ninputs = 0;
 
@@ -1995,6 +2016,10 @@ int main(int argc, char **argv) {
             show_cycles = true;
         } else if (strcmp(argv[i], "--assemble-only") == 0) {
             assemble_only = true;
+        } else if (strcmp(argv[i], "--emit-ihx") == 0 && i + 1 < argc) {
+            emit_ihx = argv[++i];
+        } else if (strcmp(argv[i], "--emit-xdata") == 0 && i + 1 < argc) {
+            emit_xdata = argv[++i];
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "i8051_as_sim: unknown option '%s'\n", argv[i]);
             return 2;
@@ -2044,6 +2069,24 @@ int main(int argc, char **argv) {
     if (!link_image(cpu->code, cpu->xdata)) {
         free(cpu);
         return 1;
+    }
+    if (emit_ihx || emit_xdata) {
+        int rc = 0;
+        if (emit_ihx && !emit_ihex_code(emit_ihx, cpu->code, g_secs[SEC_CODE].len)) rc = 1;
+        if (emit_xdata) {
+            FILE *xf = fopen(emit_xdata, "wb");
+            if (!xf) { perror(emit_xdata); rc = 1; }
+            else {
+                size_t xlen = (size_t)g_secs[SEC_DATA].base + g_secs[SEC_DATA].len;
+                if (xlen < (size_t)g_secs[SEC_RODATA].base + g_secs[SEC_RODATA].len)
+                    xlen = (size_t)g_secs[SEC_RODATA].base + g_secs[SEC_RODATA].len;
+                if (xlen > 65536u) xlen = 65536u;
+                if (xlen > 0u && fwrite(cpu->xdata, 1u, xlen, xf) != xlen) rc = 1;
+                fclose(xf);
+            }
+        }
+        free(cpu);
+        return rc;
     }
     int rc = run_sim(cpu, max_steps, show_cycles);
     free(cpu);
