@@ -2288,7 +2288,7 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             allow_unsigned = true;
             allow_i64      = false;
             max_span       = 128u;
-            mul            = 2u;
+            mul            = 4u;
             add            = 2u;
             break;
         case PIR_ARCH_MOS65816:
@@ -2296,7 +2296,7 @@ PirSwitchPlan pir_target_plan_switch(const PirTargetSpec *target, const PirInst 
             allow_unsigned = true;
             allow_i64      = false;
             max_span       = 256u;
-            mul            = 2u;
+            mul            = 4u;
             add            = 2u;
             break;
         case PIR_ARCH_WASM32:
