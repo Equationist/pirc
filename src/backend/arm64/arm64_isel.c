@@ -202,6 +202,52 @@ static void emit_sym_addr(ISelCtx *c, MVReg dst, const char *name, int64_t offse
     }
 }
 
+/* Encode IEEE-754 f32/f64 bit pattern into ARM64 8-bit FMOV immediate (a:b:cd:efgh).
+ * Returns true and writes [0..255] to *out_imm8 if representable. */
+static bool a64_encode_fp_imm8(uint64_t bits, uint8_t w, uint8_t *out_imm8) {
+    if (w == 8u) {
+        uint64_t frac = bits & ((UINT64_C(1) << 52u) - 1u);
+        if ((frac & ((UINT64_C(1) << 48u) - 1u)) != 0u) return false;
+        uint64_t exp = (bits >> 52u) & 0x7FFu;
+        if (exp < 1020u || exp > 1027u) return false;
+        uint32_t a    = (uint32_t)((bits >> 63u) & 1u);
+        uint32_t b    = (exp < 1024u) ? 1u : 0u;
+        uint32_t cd   = (uint32_t)(exp & 3u);
+        uint32_t efgh = (uint32_t)((frac >> 48u) & 0xFu);
+        *out_imm8 = (uint8_t)((a << 7u) | (b << 6u) | (cd << 4u) | efgh);
+        return true;
+    }
+    if (w == 4u) {
+        uint32_t b32  = (uint32_t)bits;
+        uint32_t frac = b32 & 0x7FFFFFu;
+        if ((frac & 0x7FFFFu) != 0u) return false;
+        uint32_t exp = (b32 >> 23u) & 0xFFu;
+        if (exp < 124u || exp > 131u) return false;
+        uint32_t a    = (b32 >> 31u) & 1u;
+        uint32_t b    = (exp < 128u) ? 1u : 0u;
+        uint32_t cd   = exp & 3u;
+        uint32_t efgh = (frac >> 19u) & 0xFu;
+        *out_imm8 = (uint8_t)((a << 7u) | (b << 6u) | (cd << 4u) | efgh);
+        return true;
+    }
+    return false;
+}
+
+static void emit_imm_fp(ISelCtx *c, MVReg dst, uint64_t bits, uint8_t w, uint32_t loc) {
+    uint8_t imm8 = 0u;
+    if ((w == 4u && (uint32_t)bits == 0u) || (w == 8u && bits == 0u)) {
+        emit(c, minst_make_2(MI_A64_FMOV_IMM, w, loc, mop_vreg_def(dst), mop_imm(-1)));
+        return;
+    }
+    if (a64_encode_fp_imm8(bits, w, &imm8)) {
+        emit(c, minst_make_2(MI_A64_FMOV_IMM, w, loc, mop_vreg_def(dst), mop_imm((int64_t)imm8)));
+        return;
+    }
+    MVReg gp = new_gp(c, w);
+    emit_imm_gp(c, gp, bits, w, loc);
+    emit(c, minst_make_2(MI_A64_FMOV_G2F, w, loc, mop_vreg_def(dst), mop_vreg_use(gp)));
+}
+
 static MVReg mat_op(ISelCtx *c, const PirOperand *op, uint32_t loc) {
     switch (op->kind) {
         case PIR_OPER_VAL:
@@ -214,10 +260,8 @@ static MVReg mat_op(ISelCtx *c, const PirOperand *op, uint32_t loc) {
         }
         case PIR_OPER_IMM_FLOAT: {
             uint8_t w = pir_type_vreg_bytes(op->type);
-            MVReg gp = new_gp(c, w);
             MVReg fp = new_fp(c, w);
-            emit_imm_gp(c, gp, op->u.imm_float.bits, w, loc);
-            emit(c, minst_make_2(MI_A64_FMOV_G2F, w, loc, mop_vreg_def(fp), mop_vreg_use(gp)));
+            emit_imm_fp(c, fp, op->u.imm_float.bits, w, loc);
             return fp;
         }
         case PIR_OPER_SYM: {
@@ -1679,9 +1723,7 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 emit_imm_gp(c, dst0, pir_isel_eval_imm_u64(op), pir_type_vreg_bytes(inst->ty), loc);
             } else if (op->kind == PIR_OPER_IMM_FLOAT) {
                 uint8_t w = pir_type_vreg_bytes(inst->ty);
-                MVReg gp = new_gp(c, w);
-                emit_imm_gp(c, gp, op->u.imm_float.bits, w, loc);
-                emit(c, minst_make_2(MI_A64_FMOV_G2F, w, loc, mop_vreg_def(dst0), mop_vreg_use(gp)));
+                emit_imm_fp(c, dst0, op->u.imm_float.bits, w, loc);
             } else {
                 MVReg s = mat_op(c, op, loc);
                 emit(c, minst_make_2(MI_COPY, pir_type_vreg_bytes(inst->ty), loc,
@@ -1818,6 +1860,40 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     m.aux_width = sh_m;
                     emit(c, m);
                     return true;
+                }
+            }
+            if (inst->op == PIR_OP_MUL && (w == 4u || w == 8u)) {
+                /* Strength-reduce scalar mul by (3|5|9) << s into add-shifted (+ optional lsl). */
+                const PirOperand *vop = NULL;
+                uint64_t kc = 0u;
+                if (inst->operands[1].kind == PIR_OPER_IMM_INT && !inst->operands[1].u.imm_int.is_negative &&
+                    inst->operands[1].u.imm_int.hi == 0u) {
+                    vop = &inst->operands[0];
+                    kc  = inst->operands[1].u.imm_int.lo;
+                } else if (inst->operands[0].kind == PIR_OPER_IMM_INT && !inst->operands[0].u.imm_int.is_negative &&
+                           inst->operands[0].u.imm_int.hi == 0u) {
+                    vop = &inst->operands[1];
+                    kc  = inst->operands[0].u.imm_int.lo;
+                }
+                if (vop && kc >= 3u) {
+                    uint8_t tz = 0u;
+                    uint64_t odd = kc;
+                    while ((odd & 1u) == 0u) { odd >>= 1u; tz++; }
+                    uint8_t add_sh = (odd == 3u) ? 1u : (odd == 5u) ? 2u : (odd == 9u) ? 3u : 0u;
+                    if (add_sh != 0u && tz < (uint8_t)(w * 8u)) {
+                        MVReg rv = mat_op(c, vop, loc);
+                        MVReg mid = (tz == 0u) ? dst0 : new_gp(c, w);
+                        MInst addm = minst_make_3(MI_A64_ADD_RR, w, loc,
+                            mop_vreg_def(mid), mop_vreg_use(rv), mop_vreg_use(rv));
+                        addm.aux_lane2 = 0u;
+                        addm.aux_width = add_sh;
+                        emit(c, addm);
+                        if (tz != 0u) {
+                            emit(c, minst_make_3(MI_A64_LSL_RI, w, loc,
+                                mop_vreg_def(dst0), mop_vreg_use(mid), mop_imm((int64_t)tz)));
+                        }
+                        return true;
+                    }
                 }
             }
             MVReg a = mat_op(c, &inst->operands[0], loc);

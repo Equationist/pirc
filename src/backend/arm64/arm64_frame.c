@@ -455,6 +455,14 @@ bool pir_arm64_frame_lower(MFunc *mf, PirDiag *diag) {
                     emit_add_signed_off_inplace(&out, dst, off, loc);
                 } else {
                     MPReg base = is_al_slot ? A64_SP : A64_FP_REG;
+                    if (!need_stack_realign && !mf->has_alloca_dyn &&
+                        (off < -4095 || off > 4095)) {
+                        int64_t sp_off = (int64_t)mf->local_frame_size + off;
+                        if (sp_off >= 0 && sp_off <= 4095) {
+                            base = A64_SP;
+                            off  = sp_off;
+                        }
+                    }
                     /* Compute into dst directly (scratch = dst is safe when dst != base). */
                     emit_add_signed_off(&out, dst, base, off, dst, loc);
                 }

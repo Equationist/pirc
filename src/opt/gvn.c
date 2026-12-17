@@ -2448,6 +2448,65 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
                     return false; /* Let GVN number the resulting shl! */
                 }
             }
+            /* Distribute mul(add/sub(x, k), C) -> add/sub(mul(x, C), k*C) for non-pow2
+             * small constant strides (e.g. 2D/4D column-major array indexing like (x+k)*5). */
+            if (ctx->aggressive && (bits == 64u || bits == 32u)) {
+                uint64_t mul_c = 0u;
+                PirOperand mvar;
+                bool has_mc = false;
+                if (has_b && cb >= 3u && cb <= 65536u && (cb & (cb - 1u)) != 0u && a.kind == PIR_OPER_VAL) {
+                    mul_c = cb; mvar = a; has_mc = true;
+                } else if (has_a && ca >= 3u && ca <= 65536u && (ca & (ca - 1u)) != 0u && b.kind == PIR_OPER_VAL) {
+                    mul_c = ca; mvar = b; has_mc = true;
+                }
+                if (has_mc && mvar.u.val < ctx->nvals) {
+                    PirInstId aid = ctx->fn->values.data[mvar.u.val].def_inst;
+                    if (aid != PIR_INVALID_ID) {
+                        const PirInst *ad = &ctx->fn->insts.data[aid];
+                        if ((ad->op == PIR_OP_ADD || ad->op == PIR_OP_SUB) && ad->operand_count == 2u &&
+                            pir_type_eq(ad->ty, ins->ty) &&
+                            (ad->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) == 0u) {
+                            PirOperand x_op;
+                            int64_t delta = 0;
+                            bool ok_k = false;
+                            uint64_t kc = 0u;
+                            if (ad->operands[0].kind == PIR_OPER_VAL && get_int_const(ctx, ad->operands[1], bits, &kc)) {
+                                x_op = ad->operands[0];
+                                delta = pir_sext_bits(kc, bits);
+                                if (ad->op == PIR_OP_SUB) {
+                                    if (delta != INT64_MIN) { delta = -delta; ok_k = true; }
+                                } else {
+                                    ok_k = true;
+                                }
+                            } else if (ad->op == PIR_OP_ADD && ad->operands[1].kind == PIR_OPER_VAL &&
+                                       get_int_const(ctx, ad->operands[0], bits, &kc)) {
+                                x_op = ad->operands[1];
+                                delta = pir_sext_bits(kc, bits);
+                                ok_k = true;
+                            }
+                            if (ok_k && delta != 0 && delta >= -65536 && delta <= 65536) {
+                                x_op.u.val = resolve_alias(ctx, x_op.u.val);
+                                PirType ty = ins->ty;
+                                PirOperand c_imm = pir_op_imm_i(mul_c, false, ty);
+                                PirOperand pops[2] = { x_op, c_imm };
+                                PirInst probe = pir_make_inst(PIR_OP_MUL, ty, 0u, 0u);
+                                probe.flags = PIR_FLAG_NONE;
+                                probe.operand_count = 2u;
+                                PirValueId mv = gvn_lookup_expr(ctx, &probe, pops);
+                                if (mv != PIR_INVALID_ID) {
+                                    int64_t scaled = delta * (int64_t)mul_c;
+                                    ins->op          = (scaled < 0) ? PIR_OP_SUB : PIR_OP_ADD;
+                                    ins->flags       = PIR_FLAG_NONE;
+                                    ins->operands[0] = pir_op_val(mv, ty);
+                                    ins->operands[1] = pir_op_imm_i((uint64_t)(scaled < 0 ? -scaled : scaled),
+                                                                    false, ty);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     /* Strength reduction: unsigned div_u/rem_u by non-zero constant (never traps). */

@@ -1214,10 +1214,9 @@ static PirVal emit_name_addr(Namep np, int *out_is_val_param) {
         Extsym *comm = &extsymtab[np->vardesc.varno];
         ensure_block_open();
         r = new_tmp_val("ptr");
+        fprintf(P.out, "    %s = addr @%s\n", r.text, comm->cextname);
         if (np->voffset != 0)
-            fprintf(P.out, "    %s = addr @%s + %ld\n", r.text, comm->cextname, (long)np->voffset);
-        else
-            fprintf(P.out, "    %s = addr @%s\n", r.text, comm->cextname);
+            r = emit_ptr_offset_const(r, (long)np->voffset);
         return r;
     }
 
@@ -1226,10 +1225,9 @@ static PirVal emit_name_addr(Namep np, int *out_is_val_param) {
         snprintf(esym, sizeof(esym), "__f77_p%d_eqv_%d", pir_proc_seq, np->vardesc.varno);
         ensure_block_open();
         r = new_tmp_val("ptr");
+        fprintf(P.out, "    %s = addr @%s\n", r.text, esym);
         if (np->voffset != 0)
-            fprintf(P.out, "    %s = addr @%s + %ld\n", r.text, esym, (long)np->voffset);
-        else
-            fprintf(P.out, "    %s = addr @%s\n", r.text, esym);
+            r = emit_ptr_offset_const(r, (long)np->voffset);
         return r;
     }
 
@@ -1732,6 +1730,41 @@ static PirVal emit_call_expr(Exprp e) {
         fprintf(P.out, "    %s = fsqrt.f64 %s\n", r.text, x.text);
         if (ftype == TYREAL && !forcedouble) return emit_cast(r, "f32");
         return r;
+    }
+
+    /* Fast path: inline d_imag / r_imag directly (strictly IEEE-754 exact load of .i field) */
+    if (is_direct && nargs == 1 && strcmp(arg_tys[0], "ptr") == 0 &&
+        (strcmp(direct_name, "d_imag") == 0 || strcmp(direct_name, "r_imag") == 0)) {
+        int is_d = (direct_name[0] == 'd');
+        const char *fty = is_d ? "f64" : "f32";
+        int off = is_d ? 8 : 4;
+        PirVal ip = emit_ptr_offset_const(arg_vals[0], off);
+        PirVal r = new_tmp_val(fty);
+        ensure_block_open();
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", r.text, fty, ip.text, off);
+        if (!is_d && forcedouble) return emit_cast(r, "f64");
+        return r;
+    }
+
+    /* Fast path: inline d_cnjg / r_cnjg directly (strictly IEEE-754 exact: load both, negate .i, store) */
+    if (is_direct && nargs == 2 &&
+        strcmp(arg_tys[0], "ptr") == 0 && strcmp(arg_tys[1], "ptr") == 0 &&
+        (strcmp(direct_name, "d_cnjg") == 0 || strcmp(direct_name, "r_cnjg") == 0)) {
+        int is_d = (direct_name[0] == 'd');
+        const char *fty = is_d ? "f64" : "f32";
+        int off = is_d ? 8 : 4;
+        PirVal src_im_p = emit_ptr_offset_const(arg_vals[1], off);
+        PirVal dst_im_p = emit_ptr_offset_const(arg_vals[0], off);
+        PirVal re = new_tmp_val(fty);
+        PirVal im = new_tmp_val(fty);
+        PirVal nim = new_tmp_val(fty);
+        ensure_block_open();
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", re.text, fty, arg_vals[1].text, off);
+        fprintf(P.out, "    %s = load.%s %s, align %d\n", im.text, fty, src_im_p.text, off);
+        fprintf(P.out, "    %s = fneg.%s %s\n", nim.text, fty, im.text);
+        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, re.text, arg_vals[0].text, off);
+        fprintf(P.out, "    store.%s %s, %s, align %d\n", fty, nim.text, dst_im_p.text, off);
+        return make_val("", "void");
     }
 
     /* Emit direct or indirect call */

@@ -915,6 +915,21 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
+        case MI_A64_FMOV_IMM: {
+            uint32_t ftype = (ins->width == 8u) ? 1u : 0u;
+            uint32_t d     = fp_num(ins->ops[0].u.preg);
+            int64_t  enc   = ins->ops[1].u.imm;
+            if (enc < 0) {
+                /* FMOV s/d, wzr/xzr */
+                emit32(ctx, (sf << 31u) | 0x1E270000u | (ftype << 22u) | (31u << 5u) | d);
+            } else {
+                /* FMOV (scalar, immediate) */
+                uint32_t imm8 = (uint32_t)enc & 0xFFu;
+                emit32(ctx, 0x1E201000u | (ftype << 22u) | (imm8 << 13u) | d);
+            }
+            return true;
+        }
+
         case MI_A64_FMOV_G2F: {
             uint32_t ftype = (ins->width == 8u) ? 1u : 0u;
             emit32(ctx, (sf << 31u) | 0x1E270000u | (ftype << 22u)

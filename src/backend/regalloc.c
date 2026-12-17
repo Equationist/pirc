@@ -2844,7 +2844,8 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                 }
             }
             /* Skip the original defining instruction of a spilled rematerializable vreg. */
-            if ((ins.op == MI_A64_MOVZ || ins.op == MI_A64_MOVN || ins.op == MI_FRAME_ADDR ||
+            if ((ins.op == MI_A64_MOVZ || ins.op == MI_A64_MOVN || ins.op == MI_A64_FMOV_IMM ||
+                 ins.op == MI_FRAME_ADDR ||
                  ins.op == MI_X64_MOV_RI || ins.op == MI_X64_SYM_ADDR || ins.op == MI_X64_MOVX_RI ||
                  ins.op == MI_RV32_LI || ins.op == MI_T2_LI || ins.op == MI_T2_SYM_ADDR ||
                  ins.op == MI_PPC_LI || ins.op == MI_AVR_LI) &&
@@ -3530,6 +3531,7 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
                     if (v < nv && def_cnt[v] < 2u) {
                         def_cnt[v]++;
                         bool is_mov_imm = ((ins->op == MI_A64_MOVZ || ins->op == MI_A64_MOVN ||
+                                            ins->op == MI_A64_FMOV_IMM ||
                                             ins->op == MI_X64_MOV_RI || ins->op == MI_X64_MOVX_RI) &&
                                            ins->op_count == 2u && k == 0u && !ins->ops[0].is_use &&
                                            ins->ops[1].kind == MOP_IMM);

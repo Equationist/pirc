@@ -720,6 +720,7 @@ typedef enum {
 
     /* ARM64 Scalar Floating-Point */
     MI_A64_FMOV_RR,     /* fmov s/d or mov v.16b */
+    MI_A64_FMOV_IMM,    /* fmov s/d, #imm8 (imm >= 0) or fmov s/d, wzr/xzr (imm == -1) */
     MI_A64_FMOV_G2F,    /* fmov s/d, w/x */
     MI_A64_FMOV_F2G,    /* fmov w/x, s/d */
     MI_A64_FADD,        /* fadd s/d */

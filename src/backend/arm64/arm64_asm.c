@@ -644,6 +644,26 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             }
             return;
 
+        case MI_A64_FMOV_IMM: {
+            fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            int64_t enc = ins->ops[1].u.imm;
+            if (enc < 0) {
+                fprintf(out, "\tfmov %s, %s\n", r0, ins->width <= 4u ? "wzr" : "xzr");
+            } else {
+                uint32_t imm8 = (uint32_t)enc & 0xFFu;
+                uint64_t a    = (imm8 >> 7u) & 1u;
+                uint64_t b    = (imm8 >> 6u) & 1u;
+                uint64_t cd   = (imm8 >> 4u) & 3u;
+                uint64_t efgh = imm8 & 0xFu;
+                uint64_t exp  = (b ? 1020u : 1024u) + cd;
+                uint64_t bits = (a << 63u) | (exp << 52u) | (efgh << 48u);
+                double val = 0.0;
+                memcpy(&val, &bits, sizeof(val));
+                fprintf(out, "\tfmov %s, #%.8f\n", r0, val);
+            }
+            return;
+        }
+
         case MI_A64_FMOV_G2F:
             fmt_fp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);

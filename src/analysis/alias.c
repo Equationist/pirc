@@ -227,12 +227,14 @@ PirBaseRelation pir_alias_compare_bases(const PirModule *mod,
                 uint32_t gb = pir_mod_find_global_by_name(mod, b->global_name, b->obj_id, &cb);
                 if (ga != PIR_INVALID_ID && gb != PIR_INVALID_ID) {
                     if (ga == gb) return PIR_BASE_SAME;
-                    /* Distinct non-interposable defined globals cannot alias; extern and weak
-                     * globals may alias via linker aliases/interposition across TUs. */
+                    /* Distinct defined globals (including linkonce/weak definitions such as
+                     * Fortran COMMON blocks, whose aliases are already canonicalized above)
+                     * cannot alias each other; extern/weak-extern symbols may alias via linker
+                     * aliases across TUs. */
                     if (mod->globals.data[ga].linkage != PIR_LINK_EXTERN &&
-                        mod->globals.data[ga].linkage != PIR_LINK_WEAK &&
+                        !mod->globals.data[ga].is_weak_extern &&
                         mod->globals.data[gb].linkage != PIR_LINK_EXTERN &&
-                        mod->globals.data[gb].linkage != PIR_LINK_WEAK) {
+                        !mod->globals.data[gb].is_weak_extern) {
                         return PIR_BASE_DISJOINT;
                     }
                     return PIR_BASE_UNKNOWN;

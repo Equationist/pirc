@@ -184,7 +184,7 @@ static bool licm_ptr_is_deref_safe(const PirModule *mod, const PirFunction *fn,
         uint32_t gi = pir_mod_find_global_by_name(mod, pi.global_name, pi.obj_id, NULL);
         if (gi < mod->globals.len) {
             const PirGlobal *g = &mod->globals.data[gi];
-            if (g->linkage != PIR_LINK_WEAK && !g->is_weak_extern &&
+            if (g->linkage != PIR_LINK_EXTERN && !g->is_weak_extern &&
                 g->seg != PIR_GSEG_TLS) {
                 PirTypeLayout gly;
                 memset(&gly, 0, sizeof(gly));
