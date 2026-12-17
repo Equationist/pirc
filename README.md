@@ -46,6 +46,7 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 - **Zig** ([`frontends/zig-pir/`](./frontends/zig-pir/)) — [`ziglang/zig`](https://github.com/ziglang/zig) (AIR → PIR)
 - **D (D2)** ([`frontends/dmd-pir/`](./frontends/dmd-pir/)) — [`dlang/dmd`](https://github.com/dlang/dmd) (with zero-binary `pirboot` bootstrap)
 - **Nim** ([`frontends/nim-pir/`](./frontends/nim-pir/)) — [`nim-lang/Nim`](https://github.com/nim-lang/Nim)
+- **C2** ([`frontends/c2-pir/`](./frontends/c2-pir/)) — [`c2lang/c2compiler`](https://github.com/c2lang/c2compiler)
 - **C3** ([`frontends/c3-pir/`](./frontends/c3-pir/)) — [`c3lang/c3c`](https://github.com/c3lang/c3c)
 - **Hare** ([`frontends/hare-pir/`](./frontends/hare-pir/)) — [`harec`](https://git.sr.ht/~sircmpwn/harec) (zero QBE)
 - **V** ([`frontends/v-pir/`](./frontends/v-pir/)) — [`vlang/v`](https://github.com/vlang/v) (SSA → PIR)
@@ -105,6 +106,7 @@ make oberon-pir && make test-oberon
 make zig-pir    && make test-zig
 make dmd-pir    && make test-dmd
 make nim-pir    && make test-nim
+make c2-pir     && make test-c2
 make c3-pir     && make test-c3
 make hare-pir   && make test-hare
 make v-pir      && make test-v
