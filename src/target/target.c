@@ -33,6 +33,8 @@ typedef struct {
     uint8_t  va_list_align;
     uint16_t max_simd_bits;
     uint8_t  max_int_bits;
+    uint8_t  alloc_gpr;
+    uint8_t  alloc_fpr;
     bool     is_big_endian;
     bool     allow_bare_shorthand;
     bool     has_mul_wide;
@@ -49,107 +51,107 @@ typedef struct {
 static const PirArchDesc ARCH_TABLE[] = {
     /* Tier-1 64-bit */
     { PIR_ARCH_X86_64, OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_DFLY | OS_BARE,
-      8u, 24u, 8u, 128u, 64u, false, false, true, true, true, true, true, true, true,
+      8u, 24u, 8u, 128u, 64u, 12u, 14u, false, false, true, true, true, true, true, true, true,
       "x86_64", "" },
     { PIR_ARCH_ARM64,  OS_LIN | OS_MAC | OS_WIN | OS_UEFI | OS_BSDS | OS_BARE,
-      8u, 32u, 8u, 128u, 64u, false, false, true, true, true, true, true, true, true,
+      8u, 32u, 8u, 128u, 64u, 25u, 29u, false, false, true, true, true, true, true, true, true,
       "aarch64", "" },
 
     /* Unix / Workstation 64-bit */
     { PIR_ARCH_RV64,   OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, false, false, true, false, true, false, true, true, true,
+      8u, 8u, 8u, 0u, 64u, 23u, 29u, false, false, true, false, true, false, true, true, true,
       "riscv64", "runtime/pir_rt_rv64.c" },
     { PIR_ARCH_PPC64,  OS_LIN | OS_FBSD | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, false, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, 24u, 28u, false, true, true, false, false, false, true, true, true,
       "powerpc64le", "runtime/pir_rt_ppc64.c" },
     { PIR_ARCH_SPARC64, OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, true, true, false, false, false, false, true, true, true,
+      8u, 8u, 8u, 0u, 64u, 17u, 13u, true, true, false, false, false, false, true, true, true,
       "sparc64", "runtime/pir_rt_sparc64.c" },
     { PIR_ARCH_MIPS64, OS_LIN | OS_BSDS | OS_BARE,
-      8u, 8u, 8u, 0u, 64u, true, true, true, false, false, false, true, true, true,
+      8u, 8u, 8u, 0u, 64u, 19u, 28u, true, true, true, false, false, false, true, true, true,
       "mips64", "runtime/pir_rt_mips64.c" },
     { PIR_ARCH_LOONGARCH64, OS_LIN | OS_OBSD | OS_BARE,
-      8u, 8u, 8u, 128u, 64u, false, true, true, false, true, false, true, true, true,
+      8u, 8u, 8u, 128u, 64u, 21u, 25u, false, true, true, false, true, false, true, true, true,
       "loongarch64", "runtime/pir_rt_loongarch64.c" },
     { PIR_ARCH_S390X,  OS_LIN | OS_BARE,
-      8u, 32u, 8u, 128u, 64u, true, true, true, false, false, false, true, true, true,
+      8u, 32u, 8u, 128u, 64u, 10u, 13u, true, true, true, false, false, false, true, true, true,
       "s390x", "runtime/pir_rt_s390x.c" },
 
     /* Unix / Embedded 32-bit */
     { PIR_ARCH_I386,   OS_LIN | OS_BSDS | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, false, true, true, true, true, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 4u, 5u, false, false, true, true, true, true, true, true, true,
       "i386", "runtime/pir_rt_i386.c" },
     { PIR_ARCH_ARM32,  OS_LIN | OS_BSDS | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, true, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 9u, 13u, false, false, true, false, false, true, true, true, true,
       "armv7", "runtime/pir_rt_arm32.c" },
     { PIR_ARCH_THUMB2, OS_LIN | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, true, true, false, true,
+      4u, 4u, 4u, 0u, 32u, 10u, 13u, false, false, true, false, false, true, true, false, true,
       "thumbv7em", "runtime/pir_rt_thumb2.c" },
     { PIR_ARCH_RV32,   OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, false, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 23u, 29u, false, false, true, false, false, false, true, true, true,
       "riscv32", "runtime/pir_rt_rv32.c" },
     { PIR_ARCH_PPC32,  OS_LIN | OS_BSDS | OS_BARE,
-      4u, 12u, 4u, 0u, 32u, true, false, true, false, false, false, true, true, true,
+      4u, 12u, 4u, 0u, 32u, 24u, 28u, true, false, true, false, false, false, true, true, true,
       "powerpc", "runtime/pir_rt_ppc32.c" },
     { PIR_ARCH_MIPS32, OS_LIN | OS_FBSD | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 19u, 13u, true, true, true, false, false, false, true, true, true,
       "mips", "runtime/pir_rt_mips32.c" },
     { PIR_ARCH_SPARC32, OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 17u, 13u, true, true, true, false, false, false, true, true, true,
       "sparc", "runtime/pir_rt_sparc32.c" },
     { PIR_ARCH_M68K,   OS_LIN | OS_NBSD | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, true, true, true, false, false, false, true, true, true,
+      4u, 4u, 4u, 0u, 32u, 5u, 5u, true, true, true, false, false, false, true, true, true,
       "m68k", "runtime/pir_rt_m68k.pir" },
     { PIR_ARCH_XTENSA, OS_LIN | OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, true, false, false, false, false, true, false, true,
+      4u, 4u, 4u, 0u, 32u, 9u, 0u, false, true, false, false, false, false, true, false, true,
       "xtensa", "runtime/pir_rt_xtensa.pir" },
 
     /* Bare-metal-only MCUs */
     { PIR_ARCH_RV32EC, OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, true, false, false, false, false, true, false, false,
+      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, false, false, true, false, false,
       "riscv32ec", "runtime/pir_rt_rv32ec.c" },
     { PIR_ARCH_THUMB1, OS_BARE,
-      4u, 4u, 4u, 0u, 32u, false, true, false, false, false, false, true, false, false,
+      4u, 4u, 4u, 0u, 32u, 7u, 0u, false, true, false, false, false, false, true, false, false,
       "thumbv6m", "runtime/pir_rt_thumb1.c" },
     { PIR_ARCH_AVR,    OS_BARE,
-      2u, 2u, 1u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      2u, 2u, 1u, 0u, 16u, 11u, 0u, false, true, true, false, false, false, true, false, false,
       "avr", "runtime/pir_rt_avr.c" },
     { PIR_ARCH_MSP430, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, false, false, false, false, true, false, false,
       "msp430", "runtime/pir_rt_msp430.c" },
     { PIR_ARCH_PIC18,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, true, false, false, false, true, false, false,
       "pic18", "runtime/pir_rt_pic.pir" },
     { PIR_ARCH_PIC16,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 8u, 0u, false, true, false, false, false, false, true, false, false,
       "pic16", "runtime/pir_rt_pic.pir" },
     { PIR_ARCH_I8051,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, true, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, true, false, false, false, true, false, false,
       "i8051", "runtime/pir_rt_i8051.pir" },
     { PIR_ARCH_Z80,    OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 10u, 0u, false, true, false, false, false, false, true, false, false,
       "z80", "runtime/pir_rt_z80.pir" },
     { PIR_ARCH_STM8,   OS_BARE,
-      2u, 2u, 2u, 0u, 16u, true, true, true, false, false, false, true, false, true,
+      2u, 2u, 2u, 0u, 16u, 11u, 0u, true, true, true, false, false, false, true, false, true,
       "stm8", "runtime/pir_rt_stm8.pir" },
     { PIR_ARCH_MOS6502,  OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
       "mos6502", "runtime/pir_rt_mos65.pir" },
     { PIR_ARCH_MOS65C02, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
       "mos65c02", "runtime/pir_rt_mos65.pir" },
     { PIR_ARCH_MOS65816, OS_BARE,
-      2u, 2u, 2u, 0u, 16u, false, true, false, false, false, false, true, false, false,
+      2u, 2u, 2u, 0u, 16u, 11u, 0u, false, true, false, false, false, false, true, false, false,
       "mos65816", "runtime/pir_rt_mos65.pir" },
 
     /* WebAssembly 32-bit (wasm32-unknown-unknown, wasm32-unknown-wasi) */
     { PIR_ARCH_WASM32, OS_BARE | OS_WASI,
-      4u, 4u, 4u, 0u, 64u, false, true, false, false, false, true, true, true, true,
+      4u, 4u, 4u, 0u, 64u, 32u, 32u, false, true, false, false, false, true, true, true, true,
       "wasm32", "" },
 
     /* WebAssembly 64-bit / Memory64 (wasm64-unknown-unknown, wasm64-unknown-wasi) */
     { PIR_ARCH_WASM64, OS_BARE | OS_WASI,
-      8u, 8u, 8u, 0u, 64u, false, true, false, false, false, true, true, true, true,
+      8u, 8u, 8u, 0u, 64u, 32u, 32u, false, true, false, false, false, true, true, true, true,
       "wasm64", "" },
 };
 
@@ -589,6 +591,19 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
             out->caps.has_bitops   = false;
         }
     }
+
+    out->caps.alloc_gpr = desc->alloc_gpr;
+    out->caps.alloc_fpr = out->caps.has_hw_fp ? desc->alloc_fpr : 0u;
+    out->caps.has_fast_unaligned = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
+    out->caps.has_hw_popcnt64    = (arch == PIR_ARCH_ARM64 && out->caps.has_bitops);
+    out->caps.prefer_sext_i32    = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
+                                    arch == PIR_ARCH_MIPS64);
+    out->caps.prefer_signed_i32_cmp = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
+                                       arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_SPARC64 ||
+                                       arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X);
+    out->caps.addr_hoist_limit   = (arch == PIR_ARCH_RV32)   ? 10u
+                                 : (arch == PIR_ARCH_THUMB2) ? 7u
+                                 : (arch == PIR_ARCH_THUMB1) ? 4u : 0u;
 
     return true;
 }

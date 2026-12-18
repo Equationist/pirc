@@ -909,6 +909,13 @@ typedef struct {
     bool     has_hw_round_fp; /* true -> backend lowers scalar floor/ceil/trunc/round directly */
     bool     has_hw_fmin_fmax;/* true -> backend lowers scalar fmin/fmax directly */
     bool     has_hw_rot;      /* true -> backend lowers scalar rotl/rotr directly */
+    uint8_t  alloc_gpr;       /* Allocatable GP register pool size (from regalloc) */
+    uint8_t  alloc_fpr;       /* Allocatable FP/SIMD register pool size (0 if soft-float) */
+    uint8_t  addr_hoist_limit;/* LICM GP-pressure limit for hoisting addr across calls (0=off) */
+    bool     has_fast_unaligned;   /* true -> unaligned scalar memops are fast (inline memcpy/memset) */
+    bool     has_hw_popcnt64;      /* true -> fast 64-bit popcnt (fold SWAR popcnt64 at -O3) */
+    bool     prefer_sext_i32;      /* true -> 64-bit ISA stores i32 sign-extended in GPRs */
+    bool     prefer_signed_i32_cmp;/* true -> 64-bit ISA favors signed i32 comparisons */
     bool     has_hw_bitrev;   /* true -> backend lowers scalar bitrev directly */
 } PirBackendCaps;
 

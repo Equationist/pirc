@@ -32,7 +32,7 @@ static bool all_ops_invariant(const PirFunction *fn, const PirLoop *lp, const Pi
 
 static bool licm_call_is_inline_memop(const PirModule *mod, const PirFunction *fn,
                                       const PirTargetSpec *target, const PirInst *ins) {
-    if (!target || (target->arch != PIR_ARCH_ARM64 && target->arch != PIR_ARCH_X86_64)) {
+    if (!target || !target->caps.has_fast_unaligned) {
         return false;
     }
     PirStdlibMemKind mk = pir_call_stdlib_mem_kind(mod, ins);
@@ -420,7 +420,8 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
                                     const PirCfg *cfg, PirLoop *lp, PirBlockId b,
                                     uint32_t *j_io, uint32_t *split_count_io,
                                     LicmNonEsc *non_esc, bool *rebuilt_needed) {
-    if (target && target->arch == PIR_ARCH_THUMB2 && *split_count_io >= 2u) return false;
+    bool tight_gp = (target && target->caps.alloc_gpr > 0u && target->caps.alloc_gpr <= 10u);
+    if (tight_gp && *split_count_io >= 2u) return false;
     PirInstId iid = fn->blocks.data[b].insts.data[*j_io];
     const PirInst *ins = &fn->insts.data[iid];
     if (ins->op != PIR_OP_PTR_ADD || ins->operand_count != 2u) return false;
@@ -488,7 +489,9 @@ static bool licm_try_split_inv_base(PirModule *mod, PirFunction *fn, const PirTa
         }
     }
     if (!matched) return false;
-    if (target && target->arch == PIR_ARCH_THUMB2 && licm_count_loop_gp_pressure(fn, lp) >= 8u) {
+    if (tight_gp &&
+        licm_count_loop_gp_pressure(fn, lp) >=
+            (uint32_t)(target->caps.alloc_gpr > 2u ? target->caps.alloc_gpr - 2u : 1u)) {
         return false;
     }
 
@@ -1814,6 +1817,28 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
     free(vis_cyc);
     free(stk_cyc);
 
+    /* Cap loop-carried memory promotions to the target's allocatable register budget
+     * per register class so small-register targets (x86_64/i386/MCUs) avoid spill storms. */
+    uint32_t gp_budget = (target->caps.alloc_gpr == 0u) ? 16u
+                       : (target->caps.alloc_gpr > 4u)  ? (uint32_t)(target->caps.alloc_gpr - 4u)
+                                                        : 1u;
+    uint32_t fp_budget = (target->caps.alloc_fpr == 0u) ? gp_budget
+                       : (target->caps.alloc_fpr > 4u)  ? (uint32_t)(target->caps.alloc_fpr - 4u)
+                                                        : 1u;
+    uint32_t hdr_gp_params = 0u, hdr_fp_params = 0u;
+    {
+        const PirBlock *hblk_cnt = &fn->blocks.data[lp->header];
+        for (uint32_t pk = 0u; pk < hblk_cnt->params.len; ++pk) {
+            PirValueId pv = hblk_cnt->params.data[pk];
+            if (pv < fn->values.len && pir_type_is_float(fn->values.data[pv].type) &&
+                target->caps.alloc_fpr > 0u) {
+                hdr_fp_params++;
+            } else {
+                hdr_gp_params++;
+            }
+        }
+    }
+
     bool promoted = false;
     for (uint32_t bi = 0u; bi < lp->blocks.len && !promoted; ++bi) {
         PirBlockId sb = lp->blocks.data[bi];
@@ -1827,6 +1852,8 @@ static bool licm_try_promote_inv_mem(PirModule *mod, PirFunction *fn, const PirT
             const PirInst *st = &fn->insts.data[st_id];
             if (st->op != PIR_OP_STORE || (st->flags & PIR_FLAG_VOLATILE) != 0u) continue;
             if (st->ty.kind != PIR_TYPE_SCALAR || st->operand_count < 2u) continue;
+            bool uses_fp = pir_type_is_float(st->ty) && target->caps.alloc_fpr > 0u;
+            if (uses_fp ? (hdr_fp_params >= fp_budget) : (hdr_gp_params >= gp_budget)) continue;
             PirOperand ptr = st->operands[1];
             if (!op_is_invariant(fn, lp, ptr)) continue;
             uint32_t ssz = pir_type_bits(st->ty, target->ptr_bytes) / 8u;
@@ -2266,15 +2293,8 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
             uint32_t leff    = loop_scan_effects(mod, fn, target, lp);
             bool has_barrier = (leff & PIR_EFF_MEM_BARRIER) != 0u;
             bool has_call    = (leff & PIR_EFF_REAL_CALL) != 0u;
-            bool addr_hoist_arch = (target->arch == PIR_ARCH_THUMB2 ||
-                                    target->arch == PIR_ARCH_THUMB1 ||
-                                    target->arch == PIR_ARCH_RV32   ||
-                                    target->arch == PIR_ARCH_RV32EC);
-            uint32_t addr_hoist_lim = (target->arch == PIR_ARCH_RV32)   ? 10u
-                                    : (target->arch == PIR_ARCH_THUMB2) ? 7u
-                                    : (target->arch == PIR_ARCH_THUMB1) ? 4u
-                                    : 0u;
-            uint32_t gp_pres = (has_call && addr_hoist_arch)
+            uint32_t addr_hoist_lim = target->caps.addr_hoist_limit;
+            uint32_t gp_pres = (has_call && addr_hoist_lim > 0u)
                                ? licm_count_loop_gp_pressure(fn, lp) : 99u;
 
             bool loop_changed = true;
@@ -2302,7 +2322,7 @@ void pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                                                      ins->operand_count == 2u &&
                                                      ins->operands[1].kind == PIR_OPER_IMM_INT);
                             bool skip_addr = (ins->op == PIR_OP_ADDR &&
-                                              !(addr_hoist_arch && gp_pres < addr_hoist_lim));
+                                              !(addr_hoist_lim > 0u && gp_pres < addr_hoist_lim));
                             if (!(has_call && (ins->ty.kind == PIR_TYPE_VECTOR ||
                                                ins->op == PIR_OP_CONST ||
                                                skip_addr ||

@@ -88,11 +88,76 @@ static void compact_target_args(PirModule *mod, PirBranchTarget *bt,
     bt->arg_count = dst;
 }
 
+/* Deduplicate block parameters that receive identical non-undef incoming operands
+ * across every reachable predecessor edge, letting DCE sweep the redundant copies. */
+static void dce_dedup_block_params(PirFunction *fn, const PirCfg *cfg) {
+    uint32_t nvals = fn->values.len;
+    if (nvals == 0u) return;
+    PirValueId *alias = NULL;
+    bool any = false;
+
+    for (uint32_t b = 1u; b < fn->blocks.len; ++b) {
+        if (!cfg->reachable[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        uint32_t np = blk->params.len;
+        if (np < 2u || cfg->preds[b].len == 0u) continue;
+
+        for (uint32_t j = 1u; j < np; ++j) {
+            PirValueId pj = blk->params.data[j];
+            if (pj >= nvals) continue;
+            for (uint32_t i = 0u; i < j; ++i) {
+                PirValueId pi = blk->params.data[i];
+                if (pi >= nvals) continue;
+                if (alias && alias[pi] != PIR_INVALID_ID) continue;
+                if (!pir_type_eq(fn->values.data[pi].type, fn->values.data[pj].type)) continue;
+
+                bool all_match = true;
+                bool saw_edge  = false;
+                for (uint32_t pe = 0u; pe < cfg->preds[b].len && all_match; ++pe) {
+                    PirBlockId pb = cfg->preds[b].data[pe];
+                    if (!cfg->reachable[pb]) continue;
+                    const PirBlock *pblk = &fn->blocks.data[pb];
+                    if (pblk->insts.len == 0u) { all_match = false; break; }
+                    const PirInst *term = &fn->insts.data[pblk->insts.data[pblk->insts.len - 1u]];
+                    uint32_t nt = pir_inst_target_count(term);
+                    for (uint32_t ti = 0u; ti < nt; ++ti) {
+                        const PirBranchTarget *bt = pir_inst_target_const(term, ti);
+                        if (bt->target != b) continue;
+                        saw_edge = true;
+                        if (bt->arg_count != np ||
+                            bt->args[i].kind == PIR_OPER_UNDEF ||
+                            !pir_operand_eq_exact(bt->args[i], bt->args[j])) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_match && saw_edge) {
+                    if (!alias) {
+                        alias = (PirValueId *)malloc(nvals * sizeof(PirValueId));
+                        if (!alias) abort();
+                        for (uint32_t v = 0u; v < nvals; ++v) alias[v] = PIR_INVALID_ID;
+                    }
+                    alias[pj] = pi;
+                    any = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (any) {
+        pir_fn_apply_val_alias(fn, alias, nvals);
+    }
+    free(alias);
+}
+
 void pir_opt_dce(PirModule *mod, PirFunction *fn) {
     if (fn->blocks.len == 0u) return;
 
     PirCfg cfg;
     pir_cfg_build(&cfg, fn);
+    dce_dedup_block_params(fn, &cfg);
 
     DceCtx ctx;
     ctx.fn        = fn;

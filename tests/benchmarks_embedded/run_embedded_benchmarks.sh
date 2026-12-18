@@ -3,9 +3,17 @@
 # SPDX-License-Identifier: MIT
 #
 # Embedded Cycle-Time Benchmark Suite:
-#   1. Intel 8051 (i8051-unknown-elf, -O2): exact MCS-51 machine cycles via i8051_as_sim --cycles
-#   2. ARM Cortex-M4 (thumbv7em-none-eabihf, -mcpu=cortex-m4, -O2): deterministic simulated cycles
+#   1. Intel 8051 (i8051-unknown-elf): exact MCS-51 machine cycles via i8051_as_sim --cycles
+#   2. ARM Cortex-M4 (thumbv7em-none-eabihf, -mcpu=cortex-m4): deterministic simulated cycles
 #      via QEMU -M mps2-an386 -icount shift=0,align=off,sleep=off + SysTick CVR
+#   3. ARM Cortex-M0 (thumbv6m-none-eabi): exact ARMv6-M DDI 0432C §3.3.1 cycles via cm0_cycle_sim
+#   4. RISC-V RV32EC (riscv32ec-unknown-elf): 5-stage in-order cycles via rv_cycle_sim --arch=rv32ec
+#   5. RISC-V RV32IMAFD (riscv32-unknown-elf): 5-stage in-order cycles via rv_cycle_sim --arch=rv32
+#   6. RISC-V RV64IMAFD (riscv64-unknown-elf): 5-stage in-order cycles via rv_cycle_sim --arch=rv64
+#
+# Env knobs:
+#   OPT=-O2|-O3        Optimization level (default: -O2)
+#   TARGETS=all|...    Space-separated subset of: i8051 cm4 cm0 rv32ec rv32 rv64 (default: all)
 
 set -euo pipefail
 
@@ -15,19 +23,59 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 PIRC="${PIRC:-$ROOT/build/pirc}"
 OPT="${OPT:--O2}"
+TARGETS="${TARGETS:-all}"
 T2_CC="${PIRC_THUMB2_CC:-$(pir_find_tool /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang clang || echo clang)}"
 T2_LD="${PIRC_THUMB2_LD:-$(pir_find_ld "$ROOT" || echo ld.lld)}"
 T2_QEMU="${PIRC_THUMB2_QEMU:-$(pir_find_tool qemu-system-arm /opt/homebrew/bin/qemu-system-arm /usr/local/bin/qemu-system-arm || echo qemu-system-arm)}"
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/pirc_emb_bench.XXXXXX")"
 trap 'rm -rf "$TMPD"' EXIT
 
+want_target() {
+    [ "$TARGETS" = "all" ] && return 0
+    case " $TARGETS " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 echo "=== Embedded Cycle-Time Benchmark Suite ==="
 echo "  pirc: $("$PIRC" --version)"
 echo ""
 
+# Shared PIR microbenchmarks for Cortex-M0 and RISC-V targets
+SHARED_PIR_TESTS=(
+    "tests/interp_exec/03_loop_sum.pir"
+    "tests/interp_exec/04_parallel_swap.pir"
+    "tests/interp_exec/05_block_args_loop.pir"
+    "tests/interp_exec/07_select_and_cmps.pir"
+    "tests/interp_exec/08_switch_vm.pir"
+    "tests/interp_exec/09_struct_byte_math.pir"
+    "tests/interp_exec/10_mem2reg_candidates.pir"
+    "tests/interp_exec/14_mul_wide_and_carry.pir"
+    "tests/interp_exec/19_quicksort_in_place.pir"
+    "tests/interp_exec/20_matmul_4x4_f32.pir"
+    "tests/interp_exec/29_shifted_sub_sext_and_cond_store.pir"
+)
+
+cat > "$TMPD/bench_kernel_driver.c" <<'EOF'
+#include <stdint.h>
+extern int putchar(int c);
+extern uint64_t bench_run(void);
+int main(void) {
+    static const char hex[] = "0123456789abcdef";
+    uint64_t chk = bench_run();
+    putchar('C'); putchar('H'); putchar('K'); putchar('=');
+    putchar('0'); putchar('x');
+    for (int i = 60; i >= 0; i -= 4) putchar(hex[(chk >> i) & 0xFu]);
+    putchar('\n');
+    return 0;
+}
+EOF
+
 # ---------------------------------------------------------------------------
 # Part 1: Intel 8051 (MCS-51 exact machine cycles)
 # ---------------------------------------------------------------------------
+if want_target i8051; then
 SIM8051="$TMPD/i8051_as_sim"
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
     "$ROOT/tests/i8051_exec/i8051_as_sim.c" -o "$SIM8051"
@@ -131,10 +179,12 @@ for rel in "${I8051_TESTS[@]}"; do
 done
 echo "----------------------------------------------------------------------------"
 printf "%-36s | %12d |\n\n" "TOTAL I8051 CYCLES" "$i8051_total"
+fi
 
 # ---------------------------------------------------------------------------
 # Part 2: ARM Cortex-M4 (thumbv7em-none-eabihf, QEMU mps2-an386 -icount shift=0)
 # ---------------------------------------------------------------------------
+if want_target cm4; then
 echo "--- ARM Cortex-M4 (thumbv7em-none-eabihf, -mcpu=cortex-m4, ${OPT}, QEMU mps2-an386) ---"
 
 cat > "$TMPD/m4_harness.c" <<'EOF'
@@ -379,4 +429,228 @@ for bk in 02_quicksort 03_wyhash_i128 05_switch_vm; do
 done
 
 echo "----------------------------------------------------------------------------"
-printf "%-36s | %12d |\n" "TOTAL M4 CYCLES" "$m4_total"
+printf "%-36s | %12d |\n\n" "TOTAL M4 CYCLES" "$m4_total"
+fi
+
+# ---------------------------------------------------------------------------
+# Part 3: ARM Cortex-M0 (thumbv6m-none-eabi, exact ARM DDI 0432C §3.3.1 cycles)
+# ---------------------------------------------------------------------------
+if want_target cm0; then
+echo "--- ARM Cortex-M0 (thumbv6m-none-eabi, ${OPT}, cm0_cycle_sim DDI 0432C §3.3.1) ---"
+
+SIM_CM0="$TMPD/cm0_cycle_sim"
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+    "$ROOT/tests/benchmarks_embedded/cm0_cycle_sim.c" -o "$SIM_CM0"
+
+"$T2_CC" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
+    -c "$ROOT/runtime/pir_rt_thumb1.S" -o "$TMPD/cm0_rt_s.o"
+"$T2_CC" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
+    -ffreestanding -fno-builtin -O2 -c "$ROOT/runtime/pir_rt_thumb1.c" -o "$TMPD/cm0_rt_c.o"
+"$T2_CC" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
+    -ffreestanding -fno-builtin -O2 -c "$TMPD/bench_kernel_driver.c" -o "$TMPD/cm0_kd.o"
+
+# Cortex-M0 benchmark linker script with 512 KiB SRAM (within cm0_cycle_sim's 4 MiB SRAM)
+# so heavy benchmarks like bench_02_quicksort (64 KiB array) fit comfortably.
+sed 's/LENGTH = 16K/LENGTH = 512K/; s/LENGTH = 256K/LENGTH = 512K/' \
+    "$ROOT/runtime/cortex_m0.ld" > "$TMPD/cm0_bench.ld"
+
+printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "Benchmark" "Cycles" "Insns" "CPI" "ASM ln" "Status"
+echo "----------------------------------------------------------------------------------------------"
+
+cm0_total=0
+for rel in "${SHARED_PIR_TESTS[@]}"; do
+    f="$ROOT/$rel"
+    base="$(basename "$f" .pir)"
+    asm="$TMPD/cm0_${base}.s"
+    obj="$TMPD/cm0_${base}.o"
+    elf="$TMPD/cm0_${base}.elf"
+    "$PIRC" --target=thumbv6m-none-eabi "$OPT" -S "$f" -o "$asm"
+    asmln="$(wc -l < "$asm" | tr -d ' ')"
+    "$T2_CC" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
+        -c "$asm" -o "$obj"
+    "$T2_LD" -T "$ROOT/runtime/cortex_m0.ld" "$TMPD/cm0_rt_s.o" "$obj" "$TMPD/cm0_rt_c.o" -o "$elf"
+
+    set +e
+    "$PIRC" --interp --target=thumbv6m-none-eabi -O0 "$f" >"$TMPD/ref.out" 2>/dev/null
+    ref_rc=$?
+    "$SIM_CM0" --cycles --max-steps 500000000 "$elf" >"$TMPD/sim.out" 2>"$TMPD/sim.err"
+    sim_rc=$?
+    set -e
+
+    cyc="$(awk '{for(i=1;i<=NF;i++) if($i~/^CYCLES=/){sub(/^CYCLES=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    ins="$(awk '{for(i=1;i<=NF;i++) if($i~/^INSNS=/){sub(/^INSNS=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    cpi="$(awk '{for(i=1;i<=NF;i++) if($i~/^CPI=/){sub(/^CPI=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    st="OK"
+    if [ "$sim_rc" -ne "$ref_rc" ] || ! cmp -s "$TMPD/ref.out" "$TMPD/sim.out" || [ -z "$cyc" ]; then
+        st="FAIL (rc=$sim_rc vs $ref_rc)"
+    fi
+    printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "$base" "${cyc:-ERR}" "${ins:-ERR}" "${cpi:-ERR}" "$asmln" "$st"
+    cm0_total=$((cm0_total + ${cyc:-0}))
+done
+
+for bk in 02_quicksort 03_wyhash_i128 05_switch_vm; do
+    f="$ROOT/tests/benchmarks/${bk}/impl.pir"
+    asm="$TMPD/cm0_bk_${bk}.s"
+    obj="$TMPD/cm0_bk_${bk}.o"
+    elf="$TMPD/cm0_bk_${bk}.elf"
+    "$PIRC" --target=thumbv6m-none-eabi "$OPT" -S "$f" -o "$asm"
+    asmln="$(wc -l < "$asm" | tr -d ' ')"
+    "$T2_CC" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
+        -c "$asm" -o "$obj"
+    "$T2_LD" -T "$TMPD/cm0_bench.ld" "$TMPD/cm0_rt_s.o" "$TMPD/cm0_kd.o" "$obj" "$TMPD/cm0_rt_c.o" -o "$elf"
+
+    set +e
+    "$SIM_CM0" --cycles --max-steps 0 "$elf" >"$TMPD/sim.out" 2>"$TMPD/sim.err"
+    sim_rc=$?
+    set -e
+
+    cyc="$(awk '{for(i=1;i<=NF;i++) if($i~/^CYCLES=/){sub(/^CYCLES=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    ins="$(awk '{for(i=1;i<=NF;i++) if($i~/^INSNS=/){sub(/^INSNS=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    cpi="$(awk '{for(i=1;i<=NF;i++) if($i~/^CPI=/){sub(/^CPI=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+    chk="$(tr -d '\r\n' < "$TMPD/sim.out")"
+    st="OK ($chk)"
+    if [ "$sim_rc" -ne 0 ] || [ -z "$cyc" ] || [ -z "$chk" ]; then
+        st="FAIL (rc=$sim_rc)"
+    fi
+    printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "bench_${bk}" "${cyc:-ERR}" "${ins:-ERR}" "${cpi:-ERR}" "$asmln" "$st"
+    cm0_total=$((cm0_total + ${cyc:-0}))
+done
+echo "----------------------------------------------------------------------------------------------"
+printf "%-36s | %12d |\n\n" "TOTAL CM0 CYCLES" "$cm0_total"
+fi
+
+# ---------------------------------------------------------------------------
+# Parts 4-6: RISC-V 5-Stage In-Order Simulator (RV32EC, RV32IMAFD, RV64IMAFD)
+# ---------------------------------------------------------------------------
+if want_target rv32ec || want_target rv32 || want_target rv64; then
+    SIM_RV="$TMPD/rv_cycle_sim"
+    cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
+        "$ROOT/tests/benchmarks_embedded/rv_cycle_sim.c" -o "$SIM_RV"
+fi
+
+run_rv_bench_suite() {
+    local label="$1"
+    local arch_flag="$2"
+    local pirc_target="$3"
+    local cc_target="$4"
+    local march="$5"
+    local mabi="$6"
+    local cc_extra="$7"
+    local as_extra="$8"
+    local ld_emul="$9"
+    local ld_script="${10}"
+    local rt_s="${11}"
+    local rt_c="${12}"
+    local total_label="${13}"
+    shift 13
+    local heavy_benches=("$@")
+
+    echo "--- ${label} (${pirc_target}, ${OPT}, rv_cycle_sim 5-stage in-order) ---"
+
+    local tag="${arch_flag}"
+    # shellcheck disable=SC2086
+    "$T2_CC" --target="$cc_target" -march="$march" -mabi="$mabi" $as_extra \
+        -c "$ROOT/$rt_s" -o "$TMPD/${tag}_rt_s.o"
+    # shellcheck disable=SC2086
+    "$T2_CC" --target="$cc_target" -march="$march" -mabi="$mabi" $cc_extra \
+        -ffreestanding -O2 -c "$ROOT/$rt_c" -o "$TMPD/${tag}_rt_c.o"
+    # shellcheck disable=SC2086
+    "$T2_CC" --target="$cc_target" -march="$march" -mabi="$mabi" $cc_extra \
+        -ffreestanding -O2 -c "$TMPD/bench_kernel_driver.c" -o "$TMPD/${tag}_kd.o"
+
+    printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "Benchmark" "Cycles" "Insns" "IPC" "ASM ln" "Status"
+    echo "----------------------------------------------------------------------------------------------"
+
+    local rv_total=0
+    for rel in "${SHARED_PIR_TESTS[@]}"; do
+        local f="$ROOT/$rel"
+        local base
+        base="$(basename "$f" .pir)"
+        local asm="$TMPD/${tag}_${base}.s"
+        local obj="$TMPD/${tag}_${base}.o"
+        local elf="$TMPD/${tag}_${base}.elf"
+        "$PIRC" --target="$pirc_target" "$OPT" -S "$f" -o "$asm"
+        local asmln
+        asmln="$(wc -l < "$asm" | tr -d ' ')"
+        # shellcheck disable=SC2086
+        "$T2_CC" --target="$cc_target" -march="$march" -mabi="$mabi" $as_extra -c "$asm" -o "$obj"
+        "$T2_LD" -m "$ld_emul" -T "$ROOT/$ld_script" \
+            "$TMPD/${tag}_rt_s.o" "$TMPD/${tag}_rt_c.o" "$obj" -o "$elf"
+
+        set +e
+        "$PIRC" --interp --target="$pirc_target" -O0 "$f" >"$TMPD/ref.out" 2>/dev/null
+        local ref_rc=$?
+        "$SIM_RV" --cycles --arch="$arch_flag" --max-steps 500000000 "$elf" >"$TMPD/sim.out" 2>"$TMPD/sim.err"
+        local sim_rc=$?
+        set -e
+
+        local cyc ins ipc st
+        cyc="$(awk '{for(i=1;i<=NF;i++) if($i~/^CYCLES=/){sub(/^CYCLES=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        ins="$(awk '{for(i=1;i<=NF;i++) if($i~/^INSNS=/){sub(/^INSNS=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        ipc="$(awk '{for(i=1;i<=NF;i++) if($i~/^IPC=/){sub(/^IPC=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        st="OK"
+        if [ "$sim_rc" -ne "$ref_rc" ] || ! cmp -s "$TMPD/ref.out" "$TMPD/sim.out" || [ -z "$cyc" ]; then
+            st="FAIL (rc=$sim_rc vs $ref_rc)"
+        fi
+        printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "$base" "${cyc:-ERR}" "${ins:-ERR}" "${ipc:-ERR}" "$asmln" "$st"
+        rv_total=$((rv_total + ${cyc:-0}))
+    done
+
+    for bk in "${heavy_benches[@]}"; do
+        local f="$ROOT/tests/benchmarks/${bk}/impl.pir"
+        local asm="$TMPD/${tag}_bk_${bk}.s"
+        local obj="$TMPD/${tag}_bk_${bk}.o"
+        local elf="$TMPD/${tag}_bk_${bk}.elf"
+        "$PIRC" --target="$pirc_target" "$OPT" -S "$f" -o "$asm"
+        local asmln
+        asmln="$(wc -l < "$asm" | tr -d ' ')"
+        # shellcheck disable=SC2086
+        "$T2_CC" --target="$cc_target" -march="$march" -mabi="$mabi" $as_extra -c "$asm" -o "$obj"
+        "$T2_LD" -m "$ld_emul" -T "$ROOT/$ld_script" \
+            "$TMPD/${tag}_rt_s.o" "$TMPD/${tag}_rt_c.o" "$TMPD/${tag}_kd.o" "$obj" -o "$elf"
+
+        set +e
+        "$SIM_RV" --cycles --arch="$arch_flag" --max-steps 0 "$elf" >"$TMPD/sim.out" 2>"$TMPD/sim.err"
+        local sim_rc=$?
+        set -e
+
+        local cyc ins ipc chk st
+        cyc="$(awk '{for(i=1;i<=NF;i++) if($i~/^CYCLES=/){sub(/^CYCLES=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        ins="$(awk '{for(i=1;i<=NF;i++) if($i~/^INSNS=/){sub(/^INSNS=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        ipc="$(awk '{for(i=1;i<=NF;i++) if($i~/^IPC=/){sub(/^IPC=/,"",$i); print $i; exit}}' "$TMPD/sim.err")"
+        chk="$(tr -d '\r\n' < "$TMPD/sim.out")"
+        st="OK ($chk)"
+        if [ "$sim_rc" -ne 0 ] || [ -z "$cyc" ] || [ -z "$chk" ]; then
+            st="FAIL (rc=$sim_rc)"
+        fi
+        printf "%-36s | %12s | %12s | %5s | %7s | %s\n" "bench_${bk}" "${cyc:-ERR}" "${ins:-ERR}" "${ipc:-ERR}" "$asmln" "$st"
+        rv_total=$((rv_total + ${cyc:-0}))
+    done
+
+    echo "----------------------------------------------------------------------------------------------"
+    printf "%-36s | %12d |\n\n" "$total_label" "$rv_total"
+}
+
+if want_target rv32ec; then
+    run_rv_bench_suite \
+        "RISC-V RV32EC" "rv32ec" "riscv32ec-unknown-elf" "riscv32-unknown-elf" \
+        "rv32ec" "ilp32e" "-mno-relax" "-mno-relax" "elf32lriscv" "runtime/rv32_virt.ld" \
+        "runtime/pir_rt_rv32ec.S" "runtime/pir_rt_rv32ec.c" "TOTAL RV32EC CYCLES" \
+        02_quicksort 03_wyhash_i128 05_switch_vm
+fi
+
+if want_target rv32; then
+    run_rv_bench_suite \
+        "RISC-V RV32IMAFD" "rv32" "riscv32-unknown-elf" "riscv32-unknown-elf" \
+        "rv32imafd" "ilp32d" "" "" "elf32lriscv" "runtime/rv32_virt.ld" \
+        "runtime/pir_rt_rv32.S" "runtime/pir_rt_rv32.c" "TOTAL RV32 CYCLES" \
+        01_matmul 02_quicksort 03_wyhash_i128 05_switch_vm
+fi
+
+if want_target rv64; then
+    run_rv_bench_suite \
+        "RISC-V RV64IMAFD" "rv64" "riscv64-unknown-elf" "riscv64-unknown-elf" \
+        "rv64imafd" "lp64d" "-mcmodel=medany" "" "elf64lriscv" "runtime/rv64_virt.ld" \
+        "runtime/pir_rt_rv64.S" "runtime/pir_rt_rv64.c" "TOTAL RV64 CYCLES" \
+        01_matmul 02_quicksort 03_wyhash_i128 05_switch_vm
+fi

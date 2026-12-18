@@ -3174,7 +3174,7 @@ pub const FuncGen = struct {
     fn emitPtrAddSub(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl"), is_sub: bool) !Val {
         const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
         const ptr_ty = ty_pl.ty;
-        const elem_sz = ptr_ty.childType(self.zcu).abiSize(self.zcu);
+        const elem_sz = ptr_ty.indexableElem(self.zcu).abiSize(self.zcu);
         const base = (try self.resolveRef(bin.lhs)).expectReg();
         if (elem_sz == 0) return .{ .reg = base };
         const idx_ty = self.air.typeOf(bin.rhs, self.ip);
@@ -3194,11 +3194,7 @@ pub const FuncGen = struct {
     fn emitPtrElemPtr(self: *FuncGen, ty_pl: @FieldType(Air.Inst.Data, "ty_pl")) !Val {
         const bin = self.air.extraData(Air.Bin, ty_pl.payload).data;
         const ptr_ty = self.air.typeOf(bin.lhs, self.ip);
-        const child = ptr_ty.childType(self.zcu);
-        const elem_ty = switch (child.zigTypeTag(self.zcu)) {
-            .array, .vector => child.childType(self.zcu),
-            else => child,
-        };
+        const elem_ty = ptr_ty.indexableElem(self.zcu);
         const elem_sz = elem_ty.abiSize(self.zcu);
         const base = (try self.resolveRef(bin.lhs)).expectReg();
         if (elem_sz == 0) return .{ .reg = base };
@@ -3432,40 +3428,41 @@ pub const FuncGen = struct {
             };
         }
         const child = ty.childType(self.zcu);
-        switch (child.zigTypeTag(self.zcu)) {
-            .array => {
-                const c = try self.freshReg();
-                try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.arrayLen(self.zcu) });
-                return .{
-                    .ptr = v,
-                    .len = c,
-                    .elem_ty = child.childType(self.zcu),
-                    .ptr_align = ptr_align,
-                    .is_volatile = is_volatile,
-                };
-            },
-            .vector => {
-                const c = try self.freshReg();
-                try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.vectorLen(self.zcu) });
-                return .{
-                    .ptr = v,
-                    .len = c,
-                    .elem_ty = child.childType(self.zcu),
-                    .ptr_align = ptr_align,
-                    .is_volatile = is_volatile,
-                };
-            },
-            else => {
-                // Many-item pointer (`[*]T`): length comes from the other operand.
-                return .{
-                    .ptr = v,
-                    .len = null,
-                    .elem_ty = child,
-                    .ptr_align = ptr_align,
-                    .is_volatile = is_volatile,
-                };
-            },
+        if (ty.ptrSize(self.zcu) == .one) {
+            switch (child.zigTypeTag(self.zcu)) {
+                .array => {
+                    const c = try self.freshReg();
+                    try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.arrayLen(self.zcu) });
+                    return .{
+                        .ptr = v,
+                        .len = c,
+                        .elem_ty = child.childType(self.zcu),
+                        .ptr_align = ptr_align,
+                        .is_volatile = is_volatile,
+                    };
+                },
+                .vector => {
+                    const c = try self.freshReg();
+                    try self.body.print("    {s} = const.{s} {d}\n", .{ c, self.mod.ptr_int_ty.name(), child.vectorLen(self.zcu) });
+                    return .{
+                        .ptr = v,
+                        .len = c,
+                        .elem_ty = child.childType(self.zcu),
+                        .ptr_align = ptr_align,
+                        .is_volatile = is_volatile,
+                    };
+                },
+                else => {},
+            }
         }
+        // Many-item pointer (`[*]T`, `[*c]T`): length comes from the other operand.
+        return .{
+            .ptr = v,
+            .len = null,
+            .elem_ty = child,
+            .ptr_align = ptr_align,
+            .is_volatile = is_volatile,
+        };
     }
 
     fn emitMemCopyOrMove(self: *FuncGen, bin: @FieldType(Air.Inst.Data, "bin_op"), op: []const u8) !Val {

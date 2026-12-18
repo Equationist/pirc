@@ -25,10 +25,11 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
-                            uint32_t max_trips, uint32_t max_insts);
+                            uint32_t max_trips, uint32_t max_insts, bool allow_multiblock);
 bool pir_opt_loop_unroll_partial(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_edge_split(PirModule *mod, PirFunction *fn);
 void pir_opt_mem2reg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
+void pir_opt_mem2reg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool o3);
 void pir_opt_gvn(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 void pir_opt_gvn_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                     bool aggressive, bool o3);

@@ -1246,8 +1246,10 @@ static bool try_vectorize_loop(PirModule *mod, PirFunction *fn, const PirTargetS
          * blowing the 14-reg YMM/ZMM pool or creating huge scalar remainder tails;
          * if a known constant trip count is smaller than step, gracefully step down
          * unroll (4 -> 2 -> 1) and then vector width (512 -> 256 -> 128 bits). */
-        uint32_t avail_vregs = (target->arch == PIR_ARCH_ARM64) ? 24u
-                             : (target->arch == PIR_ARCH_X86_64) ? 14u : 12u;
+        uint32_t avail_vregs = (target->caps.alloc_fpr >= 24u)
+                             ? (uint32_t)(target->caps.alloc_fpr - 4u)
+                             : (target->caps.alloc_fpr > 0u)
+                                 ? (uint32_t)target->caps.alloc_fpr : 12u;
         uint32_t est_vregs   = (load_cnt > 0u ? load_cnt : 1u) + 1u;
         bool fits_4x_regs    = (4u * est_vregs + 2u <= avail_vregs);
         uint32_t init_vec_bytes = vf * elem_bytes;

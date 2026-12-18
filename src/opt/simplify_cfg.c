@@ -2181,32 +2181,35 @@ void pir_opt_loop_rotate(PirModule *mod, PirFunction *fn) {
  * and 5-body N-body arrays) and eliminates inner-loop branch overhead.
  */
 
-static bool block_vals_used_outside(const PirFunction *fn, PirBlockId b) {
+static bool loop_vals_used_outside(const PirFunction *fn, const bool *in_loop) {
     uint32_t nvals = fn->values.len;
-    bool *in_b = (bool *)calloc(nvals > 0u ? nvals : 1u, sizeof(bool));
-    if (!in_b) abort();
-    const PirBlock *blk = &fn->blocks.data[b];
-    for (uint32_t k = 0u; k < blk->params.len; ++k) {
-        if (blk->params.data[k] < nvals) in_b[blk->params.data[k]] = true;
-    }
-    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
-        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
-        uint32_t rc = pir_inst_result_count(ins);
-        for (uint32_t r = 0u; r < rc; ++r) {
-            PirValueId rv = pir_inst_result(ins, r);
-            if (rv < nvals) in_b[rv] = true;
+    bool *in_l = (bool *)calloc(nvals > 0u ? nvals : 1u, sizeof(bool));
+    if (!in_l) abort();
+    for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (!in_loop[b]) continue;
+        const PirBlock *blk = &fn->blocks.data[b];
+        for (uint32_t k = 0u; k < blk->params.len; ++k) {
+            if (blk->params.data[k] < nvals) in_l[blk->params.data[k]] = true;
+        }
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            uint32_t rc = pir_inst_result_count(ins);
+            for (uint32_t r = 0u; r < rc; ++r) {
+                PirValueId rv = pir_inst_result(ins, r);
+                if (rv < nvals) in_l[rv] = true;
+            }
         }
     }
     bool escaped = false;
     for (uint32_t ob = 0u; ob < fn->blocks.len && !escaped; ++ob) {
-        if (ob == b) continue;
+        if (in_loop[ob]) continue;
         const PirBlock *oblk = &fn->blocks.data[ob];
         for (uint32_t j = 0u; j < oblk->insts.len && !escaped; ++j) {
             const PirInst *ins = &fn->insts.data[oblk->insts.data[j]];
             if (scfg_is_dbg_inst(ins)) continue;
             for (uint32_t k = 0u; k < ins->operand_count; ++k) {
                 if (ins->operands[k].kind == PIR_OPER_VAL &&
-                    ins->operands[k].u.val < nvals && in_b[ins->operands[k].u.val]) {
+                    ins->operands[k].u.val < nvals && in_l[ins->operands[k].u.val]) {
                     escaped = true;
                     break;
                 }
@@ -2216,7 +2219,7 @@ static bool block_vals_used_outside(const PirFunction *fn, PirBlockId b) {
                 const PirBranchTarget *bt = pir_inst_target_const(ins, ti);
                 for (uint32_t ai = 0u; ai < bt->arg_count; ++ai) {
                     if (bt->args[ai].kind == PIR_OPER_VAL &&
-                        bt->args[ai].u.val < nvals && in_b[bt->args[ai].u.val]) {
+                        bt->args[ai].u.val < nvals && in_l[bt->args[ai].u.val]) {
                         escaped = true;
                         break;
                     }
@@ -2224,8 +2227,109 @@ static bool block_vals_used_outside(const PirFunction *fn, PirBlockId b) {
             }
         }
     }
-    free(in_b);
+    free(in_l);
     return escaped;
+}
+
+static bool block_vals_used_outside(const PirFunction *fn, PirBlockId b) {
+    bool *in_loop = (bool *)calloc(fn->blocks.len > 0u ? fn->blocks.len : 1u, sizeof(bool));
+    if (!in_loop) abort();
+    in_loop[b] = true;
+    bool res = loop_vals_used_outside(fn, in_loop);
+    free(in_loop);
+    return res;
+}
+
+/* Compute exact compile-time trip count for a counted loop header `hdr` whose
+ * preheader passes `init_args` and whose latch `latch` ends in `lterm`
+ * (`br cond, back_ti, exit_ti`). Both the comparison and IV step must be defined
+ * in `hdr` or `latch` so each executes exactly once per iteration. */
+static uint32_t unroll_compute_const_trips(const PirFunction *fn, PirBlockId hdr,
+                                           PirBlockId latch, const PirOperand *init_args,
+                                           const PirInst *lterm, uint32_t back_ti,
+                                           uint32_t max_trips) {
+    const PirBlock *hblk = &fn->blocks.data[hdr];
+    if (lterm->op != PIR_OP_BR || lterm->operands[0].kind != PIR_OPER_VAL) return 0u;
+    PirValueId cond_v = lterm->operands[0].u.val;
+    if (cond_v >= fn->values.len) return 0u;
+    PirBlockId cblk = fn->values.data[cond_v].def_block;
+    if (cblk != hdr && cblk != latch) return 0u;
+    PirInstId cmp_id = fn->values.data[cond_v].def_inst;
+    if (cmp_id == PIR_INVALID_ID) return 0u;
+    const PirInst *cmp = &fn->insts.data[cmp_id];
+    if (cmp->op < PIR_OP_CMP_EQ || cmp->op > PIR_OP_CMP_GE_U ||
+        cmp->operand_count != 2u) {
+        return 0u;
+    }
+    uint32_t cbits = pir_scalar_int_bits(cmp->ty);
+    if (cbits == 0u) return 0u;
+
+    PirValueId cmp_val = PIR_INVALID_ID;
+    uint64_t lim_u64 = 0u;
+    bool cmp_val_is_lhs = true;
+    if (cmp->operands[0].kind == PIR_OPER_VAL &&
+        pir_op_const_int(fn, cmp->operands[1], &lim_u64)) {
+        cmp_val = cmp->operands[0].u.val;
+        cmp_val_is_lhs = true;
+    } else if (cmp->operands[1].kind == PIR_OPER_VAL &&
+               pir_op_const_int(fn, cmp->operands[0], &lim_u64)) {
+        cmp_val = cmp->operands[1].u.val;
+        cmp_val_is_lhs = false;
+    } else {
+        return 0u;
+    }
+
+    for (uint32_t pk = 0u; pk < hblk->params.len; ++pk) {
+        PirValueId iv = hblk->params.data[pk];
+        if (!pir_type_eq(fn->values.data[iv].type, cmp->ty)) continue;
+        uint64_t init_u64 = 0u;
+        if (!pir_op_const_int(fn, init_args[pk], &init_u64)) continue;
+        PirOperand back_op = lterm->targets[back_ti].args[pk];
+        if (back_op.kind != PIR_OPER_VAL || back_op.u.val >= fn->values.len) continue;
+        PirBlockId sblk = fn->values.data[back_op.u.val].def_block;
+        if (sblk != hdr && sblk != latch) continue;
+        PirInstId step_id = fn->values.data[back_op.u.val].def_inst;
+        if (step_id == PIR_INVALID_ID) continue;
+        const PirInst *st = &fn->insts.data[step_id];
+        if ((st->op != PIR_OP_ADD && st->op != PIR_OP_SUB) || st->operand_count != 2u ||
+            (st->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
+            continue;
+        }
+        uint64_t step_u64 = 0u;
+        bool is_sub = (st->op == PIR_OP_SUB);
+        bool step_ok = false;
+        if (st->operands[0].kind == PIR_OPER_VAL && st->operands[0].u.val == iv &&
+            pir_op_const_int(fn, st->operands[1], &step_u64)) {
+            step_ok = true;
+        } else if (!is_sub && st->operands[1].kind == PIR_OPER_VAL && st->operands[1].u.val == iv &&
+                   pir_op_const_int(fn, st->operands[0], &step_u64)) {
+            step_ok = true;
+        }
+        if (!step_ok || step_u64 == 0u) continue;
+
+        bool cmp_tests_next = false;
+        if (cmp_val == back_op.u.val) cmp_tests_next = true;
+        else if (cmp_val == iv) cmp_tests_next = false;
+        else continue;
+
+        uint64_t mask = pir_mask_bits(cbits);
+        uint64_t cur = init_u64 & mask;
+        for (uint32_t iter = 1u; iter <= max_trips; ++iter) {
+            uint64_t nxt = is_sub ? ((cur - step_u64) & mask) : ((cur + step_u64) & mask);
+            uint64_t tested = cmp_tests_next ? nxt : cur;
+            uint64_t lhs_v = cmp_val_is_lhs ? tested : lim_u64;
+            uint64_t rhs_v = cmp_val_is_lhs ? lim_u64 : tested;
+            uint64_t cres = 0u;
+            if (!pir_eval_int_cmp_u64(cmp->op, lhs_v, rhs_v, cbits, &cres)) {
+                break;
+            }
+            bool take_true = (cres != 0u);
+            bool exits = (back_ti == 1u) ? take_true : !take_true;
+            if (exits) return iter;
+            cur = nxt;
+        }
+    }
+    return 0u;
 }
 
 static PirOperand unroll_remap_op(PirOperand op, const PirValueId *vmap, uint32_t orig_nvals) {
@@ -2275,93 +2379,8 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
             continue;
         }
 
-        /* Condition must be an integer comparison defined inside b against a constant. */
-        PirValueId cond_v = term->operands[0].u.val;
-        if (cond_v >= fn->values.len || fn->values.data[cond_v].def_block != b) continue;
-        PirInstId cmp_id = fn->values.data[cond_v].def_inst;
-        if (cmp_id == PIR_INVALID_ID) continue;
-        const PirInst *cmp = &fn->insts.data[cmp_id];
-        if (cmp->op < PIR_OP_CMP_EQ || cmp->op > PIR_OP_CMP_GE_U ||
-            cmp->operand_count != 2u) {
-            continue;
-        }
-        uint32_t cbits = pir_scalar_int_bits(cmp->ty);
-        if (cbits == 0u) continue;
-
-        PirValueId cmp_val = PIR_INVALID_ID;
-        uint64_t lim_u64 = 0u;
-        bool cmp_val_is_lhs = true;
-        if (cmp->operands[0].kind == PIR_OPER_VAL &&
-            pir_op_const_int(fn, cmp->operands[1], &lim_u64)) {
-            cmp_val = cmp->operands[0].u.val;
-            cmp_val_is_lhs = true;
-        } else if (cmp->operands[1].kind == PIR_OPER_VAL &&
-                   pir_op_const_int(fn, cmp->operands[0], &lim_u64)) {
-            cmp_val = cmp->operands[1].u.val;
-            cmp_val_is_lhs = false;
-        } else {
-            continue;
-        }
-
-        /* Find matching induction variable parameter with constant init & constant step. */
-        uint32_t trips = 0u;
-        for (uint32_t pk = 0u; pk < blk->params.len; ++pk) {
-            PirValueId iv = blk->params.data[pk];
-            if (!pir_type_eq(fn->values.data[iv].type, cmp->ty)) continue;
-            uint64_t init_u64 = 0u;
-            if (!pir_op_const_int(fn, pterm->targets[0].args[pk], &init_u64)) continue;
-            PirOperand back_op = term->targets[back_ti].args[pk];
-            if (back_op.kind != PIR_OPER_VAL || back_op.u.val >= fn->values.len ||
-                fn->values.data[back_op.u.val].def_block != b) {
-                continue;
-            }
-            PirInstId step_id = fn->values.data[back_op.u.val].def_inst;
-            if (step_id == PIR_INVALID_ID) continue;
-            const PirInst *st = &fn->insts.data[step_id];
-            if ((st->op != PIR_OP_ADD && st->op != PIR_OP_SUB) || st->operand_count != 2u ||
-                (st->flags & (PIR_FLAG_TRAP | PIR_FLAG_TRAP_S | PIR_FLAG_TRAP_U)) != 0u) {
-                continue;
-            }
-            uint64_t step_u64 = 0u;
-            bool is_sub = (st->op == PIR_OP_SUB);
-            bool step_ok = false;
-            if (st->operands[0].kind == PIR_OPER_VAL && st->operands[0].u.val == iv &&
-                pir_op_const_int(fn, st->operands[1], &step_u64)) {
-                step_ok = true;
-            } else if (!is_sub && st->operands[1].kind == PIR_OPER_VAL && st->operands[1].u.val == iv &&
-                       pir_op_const_int(fn, st->operands[0], &step_u64)) {
-                step_ok = true;
-            }
-            if (!step_ok || step_u64 == 0u) continue;
-
-            bool cmp_tests_next = false;
-            if (cmp_val == back_op.u.val) cmp_tests_next = true;
-            else if (cmp_val == iv) cmp_tests_next = false;
-            else continue;
-
-            /* Simulate exact integer arithmetic to compute trip count safely. */
-            uint64_t mask = pir_mask_bits(cbits);
-            uint64_t cur = init_u64 & mask;
-            for (uint32_t iter = 1u; iter <= MAX_UNROLL_TRIPS; ++iter) {
-                uint64_t nxt = is_sub ? ((cur - step_u64) & mask) : ((cur + step_u64) & mask);
-                uint64_t tested = cmp_tests_next ? nxt : cur;
-                uint64_t lhs_v = cmp_val_is_lhs ? tested : lim_u64;
-                uint64_t rhs_v = cmp_val_is_lhs ? lim_u64 : tested;
-                uint64_t cres = 0u;
-                if (!pir_eval_int_cmp_u64(cmp->op, lhs_v, rhs_v, cbits, &cres)) {
-                    trips = 0u;
-                    break;
-                }
-                bool take_true = (cres != 0u);
-                bool exits = (back_ti == 1u) ? take_true : !take_true;
-                if (exits) {
-                    trips = iter;
-                    break;
-                }
-                cur = nxt;
-            }
-            if (trips > 0u) break;
-        }
+        uint32_t trips = unroll_compute_const_trips(fn, b, b, pterm->targets[0].args,
+                                                    term, back_ti, MAX_UNROLL_TRIPS);
 
         uint32_t body_len = blk->insts.len - 1u;
         uint32_t body_non_dbg = scfg_count_non_dbg(fn, blk);
@@ -2488,17 +2507,364 @@ static bool try_unroll_one_loop(PirModule *mod, PirFunction *fn, const PirCfg *c
     return false;
 }
 
+/* Unroll a small single-exit multi-block natural loop (e.g. a 5-trip outer loop
+ * containing a triangular inner loop `j = i+1..4`) at -O3 so inner trip counts
+ * become compile-time constants and subsequent SROA/mem2reg can promote stack arrays. */
+static bool try_unroll_one_multiblock_loop(PirModule *mod, PirFunction *fn,
+                                           const PirCfg *cfg) {
+    enum {
+        MAX_MB_BLOCKS = 8u,
+        MAX_MB_PARAMS = 24u,
+        MAX_MB_TRIPS  = 8u,
+        MAX_MB_INSTS  = 512u
+    };
+    if (fn->blocks.len < 3u) return false;
+
+    PirDom dom;
+    pir_dom_build(&dom, cfg);
+    PirLoopInfo li;
+    pir_loops_build(&li, cfg, &dom);
+
+    bool unrolled = false;
+    uint32_t orig_nblks = fn->blocks.len;
+
+    for (uint32_t lx = 0u; lx < li.loops.len; ++lx) {
+        const PirLoop *lp = &li.loops.data[lx];
+        PirBlockId hdr = lp->header;
+        uint32_t kblks = lp->blocks.len;
+        if (hdr == 0u || hdr >= orig_nblks || !cfg->reachable[hdr]) continue;
+        if (kblks < 2u || kblks > MAX_MB_BLOCKS) continue;
+
+        const PirBlock *hblk = &fn->blocks.data[hdr];
+        if (hblk->params.len == 0u || hblk->params.len > MAX_MB_PARAMS) continue;
+        if (cfg->preds[hdr].len != 2u) continue;
+
+        PirBlockId p0 = cfg->preds[hdr].data[0];
+        PirBlockId p1 = cfg->preds[hdr].data[1];
+        PirBlockId pre_bid = PIR_INVALID_ID;
+        PirBlockId latch_bid = PIR_INVALID_ID;
+        if (p0 < orig_nblks && p1 < orig_nblks) {
+            if (!lp->in_loop[p0] && lp->in_loop[p1]) {
+                pre_bid = p0; latch_bid = p1;
+            } else if (!lp->in_loop[p1] && lp->in_loop[p0]) {
+                pre_bid = p1; latch_bid = p0;
+            }
+        }
+        if (pre_bid == PIR_INVALID_ID || !cfg->reachable[pre_bid] ||
+            !pir_dom_dominates(&dom, hdr, latch_bid)) {
+            continue;
+        }
+        /* Reject if latch is itself the header of an inner loop (could execute >1x). */
+        bool latch_is_hdr = false;
+        for (uint32_t oy = 0u; oy < li.loops.len; ++oy) {
+            if (oy != lx && li.loops.data[oy].header == latch_bid) {
+                latch_is_hdr = true;
+                break;
+            }
+        }
+        if (latch_is_hdr) continue;
+
+        const PirBlock *pblk = &fn->blocks.data[pre_bid];
+        if (pblk->insts.len == 0u) continue;
+        const PirInst *pterm = &fn->insts.data[pblk->insts.data[pblk->insts.len - 1u]];
+        if (pterm->op != PIR_OP_JMP || pterm->targets[0].target != hdr ||
+            pterm->targets[0].arg_count != hblk->params.len) {
+            continue;
+        }
+
+        const PirBlock *lblk = &fn->blocks.data[latch_bid];
+        if (lblk->insts.len == 0u) continue;
+        const PirInst *lterm = &fn->insts.data[lblk->insts.data[lblk->insts.len - 1u]];
+        if (lterm->op != PIR_OP_BR || lterm->operands[0].kind != PIR_OPER_VAL) continue;
+
+        uint32_t back_ti = UINT32_MAX;
+        if (lterm->targets[0].target == hdr && lterm->targets[1].target < orig_nblks &&
+            !lp->in_loop[lterm->targets[1].target]) {
+            back_ti = 0u;
+        } else if (lterm->targets[1].target == hdr && lterm->targets[0].target < orig_nblks &&
+                   !lp->in_loop[lterm->targets[0].target]) {
+            back_ti = 1u;
+        } else {
+            continue;
+        }
+        uint32_t exit_ti = 1u - back_ti;
+        PirBlockId exit_bid = lterm->targets[exit_ti].target;
+        if (lterm->targets[back_ti].arg_count != hblk->params.len) continue;
+
+        uint32_t trips = unroll_compute_const_trips(fn, hdr, latch_bid,
+                                                    pterm->targets[0].args,
+                                                    lterm, back_ti, MAX_MB_TRIPS);
+        if (trips == 0u) continue;
+
+        /* Verify single-entry, single-exit, single-backedge, no calls/unsafe ops. */
+        bool ok = true;
+        uint32_t total_insts = 0u;
+        for (uint32_t m = 0u; m < kblks && ok; ++m) {
+            PirBlockId b = lp->blocks.data[m];
+            const PirBlock *blk = &fn->blocks.data[b];
+            if (blk->insts.len == 0u) { ok = false; break; }
+            if (b != hdr) {
+                for (uint32_t pi = 0u; pi < cfg->preds[b].len; ++pi) {
+                    PirBlockId pb = cfg->preds[b].data[pi];
+                    if (pb < orig_nblks && cfg->reachable[pb] && !lp->in_loop[pb]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            const PirInst *bt = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+            if (b != latch_bid) {
+                if (bt->op != PIR_OP_JMP && bt->op != PIR_OP_BR) { ok = false; break; }
+                uint32_t nt = pir_inst_target_count(bt);
+                for (uint32_t ti = 0u; ti < nt; ++ti) {
+                    PirBlockId tg = pir_inst_target_const(bt, ti)->target;
+                    if (tg >= orig_nblks || !lp->in_loop[tg] || tg == hdr) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                if (!scfg_is_dbg_inst(ins)) total_insts++;
+                if (ins->op == PIR_OP_ALLOCA_PTR || ins->op == PIR_OP_ALLOCA_DYN ||
+                    ins->op == PIR_OP_STACKSAVE || ins->op == PIR_OP_STACKRESTORE ||
+                    ins->op == PIR_OP_VA_START || ins->op == PIR_OP_DBG_DECLARE ||
+                    ins->op == PIR_OP_CALL || ins->op == PIR_OP_CALL_INDIRECT ||
+                    ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT ||
+                    ins->op == PIR_OP_RESUME) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok || trips * total_insts > MAX_MB_INSTS ||
+            loop_vals_used_outside(fn, lp->in_loop)) {
+            continue;
+        }
+
+        /* Build ordered block list with hdr at index 0. */
+        PirBlockId orig_bids[MAX_MB_BLOCKS];
+        uint32_t   orig_lens[MAX_MB_BLOCKS];
+        uint32_t   latch_idx = 0u;
+        orig_bids[0] = hdr;
+        uint32_t fill = 1u;
+        for (uint32_t m = 0u; m < kblks; ++m) {
+            if (lp->blocks.data[m] != hdr) orig_bids[fill++] = lp->blocks.data[m];
+        }
+        uint32_t *bid_to_idx = (uint32_t *)malloc(orig_nblks * sizeof(uint32_t));
+        if (!bid_to_idx) abort();
+        for (uint32_t b = 0u; b < orig_nblks; ++b) bid_to_idx[b] = UINT32_MAX;
+        for (uint32_t m = 0u; m < kblks; ++m) {
+            bid_to_idx[orig_bids[m]] = m;
+            orig_lens[m] = fn->blocks.data[orig_bids[m]].insts.len;
+            if (orig_bids[m] == latch_bid) latch_idx = m;
+        }
+
+        /* Snapshot header params, init/back/exit args, and original instruction IDs. */
+        uint32_t nparams    = hblk->params.len;
+        uint32_t orig_nvals = fn->values.len;
+        PirValueId h_params[MAX_MB_PARAMS];
+        PirType    h_ptypes[MAX_MB_PARAMS];
+        PirOperand cur_args[MAX_MB_PARAMS];
+        PirOperand back_args[MAX_MB_PARAMS];
+        for (uint32_t k = 0u; k < nparams; ++k) {
+            h_params[k]  = hblk->params.data[k];
+            h_ptypes[k]  = fn->values.data[h_params[k]].type;
+            cur_args[k]  = pterm->targets[0].args[k];
+            back_args[k] = lterm->targets[back_ti].args[k];
+        }
+        uint32_t exit_argc = lterm->targets[exit_ti].arg_count;
+        PirOperand *exit_args_snap = exit_argc > 0u
+            ? (PirOperand *)malloc(exit_argc * sizeof(PirOperand)) : NULL;
+        if (exit_argc > 0u && !exit_args_snap) abort();
+        for (uint32_t k = 0u; k < exit_argc; ++k) {
+            exit_args_snap[k] = lterm->targets[exit_ti].args[k];
+        }
+        uint32_t term_line = lterm->src_line;
+        uint32_t term_loc  = lterm->loc_idx;
+
+        PirBlockId *clone_bids = (PirBlockId *)malloc((size_t)trips * kblks * sizeof(PirBlockId));
+        PirValueId *vmap       = (PirValueId *)malloc((orig_nvals > 0u ? orig_nvals : 1u) * sizeof(PirValueId));
+        if (!clone_bids || !vmap) abort();
+
+        for (uint32_t t = 0u; t < trips; ++t) {
+            for (uint32_t m = 0u; m < kblks; ++m) {
+                uint32_t bline = fn->blocks.data[orig_bids[m]].src_line;
+                clone_bids[t * kblks + m] = pir_fn_new_block(mod, fn, "unr_m", bline);
+            }
+        }
+
+        /* Redirect preheader jump to first cloned header (0 args). */
+        PirInstId pterm_id = fn->blocks.data[pre_bid].insts.data[fn->blocks.data[pre_bid].insts.len - 1u];
+        fn->insts.data[pterm_id].targets[0].target    = clone_bids[0];
+        fn->insts.data[pterm_id].targets[0].arg_count = 0u;
+        fn->insts.data[pterm_id].targets[0].args      = NULL;
+
+        for (uint32_t t = 0u; t < trips; ++t) {
+            for (uint32_t v = 0u; v < orig_nvals; ++v) vmap[v] = PIR_INVALID_ID;
+
+            /* Bind header parameters for iteration t. */
+            PirBlockId dst_hdr = clone_bids[t * kblks + 0u];
+            for (uint32_t k = 0u; k < nparams; ++k) {
+                if (cur_args[k].kind == PIR_OPER_VAL) {
+                    vmap[h_params[k]] = cur_args[k].u.val;
+                } else {
+                    vmap[h_params[k]] = pir_emit_materialize_op(
+                        mod, fn, dst_hdr, &fn->blocks.data[dst_hdr].insts,
+                        PIR_INVALID_ID, "unr_p", h_ptypes[k], cur_args[k],
+                        term_line, term_loc);
+                }
+            }
+
+            /* Clone block parameters for all non-header loop blocks. */
+            for (uint32_t m = 1u; m < kblks; ++m) {
+                PirBlockId ob = orig_bids[m];
+                PirBlockId db = clone_bids[t * kblks + m];
+                uint32_t np = fn->blocks.data[ob].params.len;
+                for (uint32_t k = 0u; k < np; ++k) {
+                    PirValueId old_p = fn->blocks.data[ob].params.data[k];
+                    PirType pty = fn->values.data[old_p].type;
+                    PirValueId new_p = pir_fn_new_val(mod, fn, "unr_bp", pty, db, PIR_INVALID_ID, k);
+                    PIR_VEC_PUSH(&fn->blocks.data[db].params, new_p);
+                    if (old_p < orig_nvals) vmap[old_p] = new_p;
+                }
+            }
+
+            /* Pass 1: pre-allocate all instruction result ValueIds across the loop body
+             * so cross-block defs in arbitrary block order resolve cleanly. */
+            for (uint32_t m = 0u; m < kblks; ++m) {
+                PirBlockId ob = orig_bids[m];
+                PirBlockId db = clone_bids[t * kblks + m];
+                uint32_t limit = (m == latch_idx) ? (orig_lens[m] - 1u) : orig_lens[m];
+                for (uint32_t j = 0u; j < limit; ++j) {
+                    PirInstId oiid = fn->blocks.data[ob].insts.data[j];
+                    const PirInst *orig = &fn->insts.data[oiid];
+                    uint32_t rc = pir_inst_result_count(orig);
+                    for (uint32_t r = 0u; r < rc; ++r) {
+                        PirValueId old_rv = pir_inst_result(orig, r);
+                        if (old_rv != PIR_INVALID_ID && old_rv < orig_nvals) {
+                            PirType rty = fn->values.data[old_rv].type;
+                            PirValueId nrv = pir_fn_new_val(mod, fn, "unr", rty, db, PIR_INVALID_ID, r);
+                            vmap[old_rv] = nrv;
+                        }
+                    }
+                }
+            }
+
+            /* Pass 2: clone instructions with remapped operands, results, and branch targets. */
+            for (uint32_t m = 0u; m < kblks; ++m) {
+                PirBlockId ob = orig_bids[m];
+                PirBlockId db = clone_bids[t * kblks + m];
+                uint32_t limit = (m == latch_idx) ? (orig_lens[m] - 1u) : orig_lens[m];
+                for (uint32_t j = 0u; j < limit; ++j) {
+                    PirInstId oiid = fn->blocks.data[ob].insts.data[j];
+                    PirInst orig = fn->insts.data[oiid];
+                    PirInst ni   = orig;
+                    ni.results[0]    = PIR_INVALID_ID;
+                    ni.results[1]    = PIR_INVALID_ID;
+                    ni.extra_results = NULL;
+                    ni.result_count  = 0u;
+                    ni.targets[0].args = NULL; ni.targets[0].arg_count = 0u;
+                    ni.targets[1].args = NULL; ni.targets[1].arg_count = 0u;
+                    ni.switch_cases    = NULL; ni.switch_case_count    = 0u;
+
+                    if (orig.operand_count > 0u) {
+                        ni.operands = pir_alloc_ops(mod, orig.operand_count);
+                        for (uint32_t oi = 0u; oi < orig.operand_count; ++oi) {
+                            ni.operands[oi] = unroll_remap_op(orig.operands[oi], vmap, orig_nvals);
+                        }
+                    } else {
+                        ni.operands = NULL;
+                    }
+                    uint32_t rc = pir_inst_result_count(&orig);
+                    pir_inst_alloc_results(mod, &ni, rc);
+                    for (uint32_t r = 0u; r < rc; ++r) {
+                        PirValueId old_rv = pir_inst_result(&orig, r);
+                        if (old_rv != PIR_INVALID_ID && old_rv < orig_nvals) {
+                            pir_inst_set_result(&ni, r, vmap[old_rv]);
+                        }
+                    }
+                    uint32_t nt = pir_inst_target_count(&orig);
+                    for (uint32_t ti = 0u; ti < nt; ++ti) {
+                        const PirBranchTarget *obt = pir_inst_target_const(&orig, ti);
+                        PirBranchTarget *nbt = pir_inst_target(&ni, ti);
+                        nbt->target    = clone_bids[t * kblks + bid_to_idx[obt->target]];
+                        nbt->arg_count = obt->arg_count;
+                        if (obt->arg_count > 0u) {
+                            nbt->args = pir_alloc_ops(mod, obt->arg_count);
+                            for (uint32_t ai = 0u; ai < obt->arg_count; ++ai) {
+                                nbt->args[ai] = unroll_remap_op(obt->args[ai], vmap, orig_nvals);
+                            }
+                        } else {
+                            nbt->args = NULL;
+                        }
+                    }
+                    pir_fn_append_inst(fn, &fn->blocks.data[db].insts, ni);
+                }
+
+                if (m == latch_idx) {
+                    PirInst ejmp = pir_make_inst(PIR_OP_JMP, pir_type_scalar(PIR_SCALAR_VOID),
+                                                 term_line, term_loc);
+                    if (t + 1u < trips) {
+                        ejmp.targets[0].target    = clone_bids[(t + 1u) * kblks + 0u];
+                        ejmp.targets[0].arg_count = 0u;
+                        ejmp.targets[0].args      = NULL;
+                    } else {
+                        ejmp.targets[0].target    = exit_bid;
+                        ejmp.targets[0].arg_count = exit_argc;
+                        if (exit_argc > 0u) {
+                            ejmp.targets[0].args = pir_alloc_ops(mod, exit_argc);
+                            for (uint32_t k = 0u; k < exit_argc; ++k) {
+                                ejmp.targets[0].args[k] = unroll_remap_op(exit_args_snap[k], vmap, orig_nvals);
+                            }
+                        }
+                    }
+                    pir_fn_append_inst(fn, &fn->blocks.data[db].insts, ejmp);
+                }
+            }
+
+            if (t + 1u < trips) {
+                for (uint32_t k = 0u; k < nparams; ++k) {
+                    cur_args[k] = unroll_remap_op(back_args[k], vmap, orig_nvals);
+                }
+            }
+        }
+
+        free(vmap);
+        free(clone_bids);
+        free(exit_args_snap);
+        free(bid_to_idx);
+        unrolled = true;
+        break;
+    }
+
+    pir_loops_destroy(&li);
+    pir_dom_destroy(&dom);
+    return unrolled;
+}
+
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
-                            uint32_t max_trips, uint32_t max_insts) {
+                            uint32_t max_trips, uint32_t max_insts, bool allow_multiblock) {
     if (fn->blocks.len < 2u) return false;
     if (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) {
         return false;
     }
+    /* Gate multi-block outer-loop unrolling to wide-register targets (>=16 alloc GP or
+     * >=20 alloc FP) so 12-reg x86_64 and tight embedded targets avoid register spill storms. */
+    bool mb_ok = allow_multiblock &&
+                 (!target || target->caps.alloc_gpr == 0u ||
+                  target->caps.alloc_gpr >= 16u || target->caps.alloc_fpr >= 20u);
     bool any = false;
     for (uint32_t iter = 0u; iter < 32u; ++iter) {
         PirCfg cfg;
         pir_cfg_build(&cfg, fn);
         bool changed = try_unroll_one_loop(mod, fn, &cfg, max_trips, max_insts);
+        if (!changed && mb_ok) {
+            changed = try_unroll_one_multiblock_loop(mod, fn, &cfg);
+        }
         pir_cfg_destroy(&cfg);
         if (!changed) break;
         any = true;
@@ -2510,7 +2876,7 @@ bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec
 }
 
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) {
-    return pir_opt_loop_unroll_ex(mod, fn, target, 24u, 260u);
+    return pir_opt_loop_unroll_ex(mod, fn, target, 24u, 260u, false);
 }
 
 /* =========================================================================
@@ -2558,7 +2924,8 @@ static bool unroll_op_is_loop_inv(const PirFunction *fn, PirBlockId b, PirOperan
 }
 
 static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirCfg *cfg,
-                                     const PirLoopInfo *li, PirBlockId b) {
+                                     const PirLoopInfo *li, const PirTargetSpec *target,
+                                     PirBlockId b) {
     enum { MAX_PU_PARAMS = 8u, MAX_PU_BODY = 64u };
     if (b == 0u || b >= fn->blocks.len || !cfg->reachable[b]) return false;
     const PirBlock *blk = &fn->blocks.data[b];
@@ -2603,7 +2970,8 @@ static bool try_partial_unroll_block(PirModule *mod, PirFunction *fn, const PirC
     if (body_non_dbg > 0u) body_non_dbg--;
     if (body_non_dbg == 0u || body_non_dbg > 40u) return false;
 
-    uint32_t ufactor = (body_non_dbg <= 24u && blk->params.len <= 6u) ? 4u : 2u;
+    bool tight_regs = (target && target->caps.alloc_gpr > 0u && target->caps.alloc_gpr < 10u);
+    uint32_t ufactor = (!tight_regs && body_non_dbg <= 24u && blk->params.len <= 6u) ? 4u : 2u;
 
     /* Reject loops with calls, vectors, volatiles, atomics, stack mutators, or live-out defs. */
     for (uint32_t j = 0u; j < body_len; ++j) {
@@ -3169,7 +3537,7 @@ bool pir_opt_loop_unroll_partial(PirModule *mod, PirFunction *fn, const PirTarge
         bool changed = false;
         for (uint32_t b = 1u; b < orig_nblks; ++b) {
             if (done[b]) continue;
-            if (try_partial_unroll_block(mod, fn, &cfg, &li, b)) {
+            if (try_partial_unroll_block(mod, fn, &cfg, &li, target, b)) {
                 done[b] = true;
                 changed = true;
                 any = true;

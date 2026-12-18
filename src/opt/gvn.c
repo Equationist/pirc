@@ -1334,20 +1334,11 @@ static void gvn_rewrite_bool_not(GvnCtx *ctx, PirInst *ins, PirValueId bv) {
 }
 
 static bool gvn_prefer_sext_i32_to_i64(const PirTargetSpec *target) {
-    if (!target) return false;
-    return target->arch == PIR_ARCH_RV64 ||
-           target->arch == PIR_ARCH_LOONGARCH64 ||
-           target->arch == PIR_ARCH_MIPS64;
+    return target && target->caps.prefer_sext_i32;
 }
 
 static bool gvn_prefer_signed_i32_cmp(const PirTargetSpec *target) {
-    if (!target) return false;
-    return target->arch == PIR_ARCH_RV64 ||
-           target->arch == PIR_ARCH_LOONGARCH64 ||
-           target->arch == PIR_ARCH_MIPS64 ||
-           target->arch == PIR_ARCH_SPARC64 ||
-           target->arch == PIR_ARCH_PPC64 ||
-           target->arch == PIR_ARCH_S390X;
+    return target && target->caps.prefer_signed_i32_cmp;
 }
 
 /* Redundant trunc(zext(x)) / trunc(sext(x)) -> x, zext(trunc(x)) -> x, and sext <-> zext. */
@@ -4737,8 +4728,7 @@ static bool gvn_match_swar_pair_add(GvnCtx *ctx, const PirInst *add_ins,
 
 /* -O3: Recognize exact 4-step 64-bit SWAR popcnt -> PIR_OP_POPCNT (ARM64 NEON cnt). */
 static void gvn_try_fold_o3_popcnt64(GvnCtx *ctx, PirInst *ins) {
-    if (!ctx->o3 || !ctx->target || !ctx->target->caps.has_bitops ||
-        ctx->target->arch != PIR_ARCH_ARM64) return;
+    if (!ctx->o3 || !ctx->target || !ctx->target->caps.has_hw_popcnt64) return;
     PirOperand prod_op;
     if (!gvn_match_bin_const64(ctx, ins, PIR_OP_SHR, 56u, &prod_op)) return;
     PirOperand x3_op;
@@ -4811,7 +4801,7 @@ static void gvn_try_fold_o3_popcnt64(GvnCtx *ctx, PirInst *ins) {
 static void gvn_try_fold_o3_debruijn_ctz64(GvnCtx *ctx, PirBlockId blk_id,
                                            uint32_t *j_io, PirInstId iid) {
     if (!ctx->o3 || !ctx->target || !ctx->target->caps.has_bitops ||
-        (ctx->target->arch != PIR_ARCH_ARM64 && ctx->target->arch != PIR_ARCH_X86_64)) {
+        ctx->target->caps.max_int_bits < 64u) {
         return;
     }
     PirInst *ins = &ctx->fn->insts.data[iid];

@@ -1627,6 +1627,16 @@ static bool run_simplify_cfg(PirModule *mod, const PirTargetSpec *target, PirDia
     return verify_after_pass(mod, target, diag);
 }
 
+static bool run_mem2reg(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
+                        bool o3) {
+    for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
+            pir_opt_mem2reg_ex(mod, &mod->funcs.data[fi], target, o3);
+        }
+    }
+    return verify_after_pass(mod, target, diag);
+}
+
 static bool run_gvn(PirModule *mod, const PirTargetSpec *target, PirDiag *diag,
                     bool aggressive, bool o3) {
     for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
@@ -1645,7 +1655,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     bool aggressive = (opt_level >= 2);
     bool o3         = (opt_level >= 3);
     if (!run_simplify_cfg(mod, target, diag, aggressive)) return false;
-    if (!run_target(mod, target, diag, pir_opt_mem2reg))  return false;
+    if (!run_mem2reg(mod, target, diag, o3))              return false;
     if (aggressive && !run_target(mod, target, diag, pir_opt_divrem_to_mulsub)) return false;
     if (!run_gvn(mod, target, diag, aggressive, o3))      return false;
 
@@ -1657,7 +1667,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
         pir_opt_ipa_params(mod, target);
         if (!verify_after_pass(mod, target, diag))             return false;
         if (!run_simplify_cfg(mod, target, diag, true))        return false;
-        if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+        if (!run_mem2reg(mod, target, diag, o3))               return false;
         pir_opt_promote_readonly_internal_globals(mod);
         if (!run_gvn(mod, target, diag, true, o3))             return false;
         if (!run_target(mod, target, diag, pir_opt_licm))      return false;
@@ -1692,7 +1702,7 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             for (uint32_t fi = 0u; fi < mod->funcs.len; ++fi) {
                 if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].naked_asm == NULL) {
                     if (pir_opt_loop_unroll_ex(mod, &mod->funcs.data[fi], target,
-                                               max_utrips, max_uinsts)) {
+                                               max_utrips, max_uinsts, o3)) {
                         any_unroll = true;
                     }
                 }
@@ -1700,7 +1710,11 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
             if (!any_unroll) break;
             if (!verify_after_pass(mod, target, diag))             return false;
             if (!run_simplify_cfg(mod, target, diag, true))        return false;
-            if (!run_target(mod, target, diag, pir_opt_mem2reg))   return false;
+            if (o3) {
+                /* Fold newly exposed constant indices/offsets before SROA + mem2reg. */
+                if (!run_gvn(mod, target, diag, true, true))       return false;
+            }
+            if (!run_mem2reg(mod, target, diag, o3))               return false;
             if (!run_gvn(mod, target, diag, true, o3))             return false;
             if (!run_target(mod, target, diag, pir_opt_dse))       return false;
             if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
