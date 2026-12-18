@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: MIT
 #
 # Build and package a standalone PIRC release tarball containing:
-#   bin/   : pirc, pirld, pirboot, cc-pir, ada-pir, m2-pir, o7-pir
-#   lib/   : cc-pir headers, ada-pir DIANA/runtime/RTL, m2-pir & o7-pir stdlibs
+#   bin/   : pirc, pirld, pirboot, cc-pir, f77-pir, ada-pir, m2-pir, o7-pir, p5-pir, a68-pir
+#   lib/   : cc-pir headers, f77-pir runtime, ada-pir DIANA/runtime/RTL,
+#            m2-pir & o7-pir stdlibs, p5-pir tools/runtime, a68-pir stdlib/runtime
 #   runtime/, docs/, LICENSE, README.md
 #
 # Usage:
@@ -87,7 +88,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     fi
 
     echo "[release] Building native macOS ARM64 core + adapted frontends..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir o7-pir p5-pir a68-pir
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir f77-pir ada-pir m2-pir o7-pir p5-pir a68-pir
 
     # 1. Core backend-only tarball
     package_core_tarball "$TRIPLE" "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST"
@@ -95,6 +96,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     # Core + frontend binaries
     cp "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST" \
        "$ROOT/frontends/cc-pir/cc-pir" \
+       "$ROOT/frontends/f77-pir/f77-pir" \
        "$ROOT/frontends/ada-pir/ada-pir" \
        "$ROOT/frontends/m2-pir/bin/m2-pir" \
        "$ROOT/frontends/o7-pir/bin/o7-pir" \
@@ -102,6 +104,11 @@ if [ "$MODE" = "macos-arm64" ]; then
        "$ROOT/frontends/a68-pir/bin/a68-pir" \
        "$STAGE/bin/"
     chmod 755 "$STAGE/bin/"*
+
+    # f77-pir runtime (libf77rt.a + runtime source)
+    mkdir -p "$STAGE/lib/f77-pir/runtime"
+    cp "$ROOT/frontends/f77-pir/build/libf77rt.a" "$STAGE/lib/f77-pir/"
+    cp "$ROOT/frontends/f77-pir/runtime/f77_pir_rt.c" "$STAGE/lib/f77-pir/runtime/"
 
     # ada-pir bundled toolchain + RTL image + prebuilt macOS ARM64 runtime objects
     ADA_LIB="$STAGE/lib/ada-pir"
@@ -190,8 +197,9 @@ if [ "$MODE" = "linux-x64" ]; then
     echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir are built for cross-emission..."
     "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir o7-pir p5-pir a68-pir
 
-    # Copy static core + cc-pir binaries built by Makefile
-    cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" "$LX64_BIN/cc-pir" \
+    # Copy static core + cc-pir + f77-pir binaries built by Makefile
+    cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" \
+       "$LX64_BIN/cc-pir" "$LX64_BIN/f77-pir" \
        "$ROOT/frontends/ada-pir/ada-pir" \
        "$STAGE/bin/"
 
@@ -222,6 +230,33 @@ exec "$PIRLD_HOST" --format=elf -e _start \\
 EOF
     chmod 755 "$LINK_WRAP"
 
+    # Shared Linux x86_64 PIR runtime + POSIX PAL objects (static for bundled tools, PIC for user .a archives)
+    RT_W="$WORK/rt"
+    mkdir -p "$RT_W"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$RT_W/pir_rt_static.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
+        -c "$ROOT/runtime/pir_os_posix.c" -o "$RT_W/pir_os_static.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -c "$ROOT/runtime/pir_rt.c" -o "$RT_W/pir_rt_pic.o"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -c "$ROOT/runtime/pir_os_posix.c" -o "$RT_W/pir_os_pic.o"
+
+    # ---- 0. Cross-build Linux x86_64 f77-pir runtime (libf77rt.a) ----
+    echo "[release] Cross-building Linux x86_64 f77-pir runtime..."
+    F77_W="$WORK/f77"
+    mkdir -p "$F77_W" "$STAGE/lib/f77-pir/runtime"
+    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
+        -fno-stack-protector -fPIC -std=c99 $OPT -I"$ROOT/runtime" \
+        -c "$ROOT/frontends/f77-pir/runtime/f77_pir_rt.c" -o "$F77_W/f77_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/f77-pir/libf77rt.a" \
+        "$F77_W/f77_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
+    cp "$ROOT/frontends/f77-pir/runtime/f77_pir_rt.c" "$STAGE/lib/f77-pir/runtime/"
+
     # ---- 1. Cross-build static Linux x86_64 m2-pir + stdlib ----
     echo "[release] Cross-building static Linux x86_64 m2-pir + stdlib..."
     M2_W="$WORK/m2"
@@ -243,13 +278,14 @@ EOF
           "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$M2_W/pir/$base.pir" -o "$M2_W/obj/$base.o"
       done )
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$M2_DIR/runtime/m2_pir_rt.c" -o "$M2_W/m2_pir_rt_static.o"
-    "$LINK_WRAP" "$M2_W"/obj/*.o "$M2_W/m2_pir_rt_static.o" -o "$STAGE/bin/m2-pir"
+    "$LINK_WRAP" "$M2_W"/obj/*.o "$M2_W/m2_pir_rt_static.o" \
+        "$RT_W/pir_os_static.o" "$RT_W/pir_rt_static.o" -o "$STAGE/bin/m2-pir"
 
-    # PIC m2_pir_rt.o for user programs linked with host cc (glibc or musl)
+    # PIC runtime objects for user programs linked with host cc (glibc or musl)
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
         -c "$M2_DIR/runtime/m2_pir_rt.c" -o "$M2_W/m2_pir_rt_pic.o"
     ( cd "$M2_DIR" && \
       for f in $M2_STD_DEFS; do
@@ -262,7 +298,8 @@ EOF
       done )
     mkdir -p "$STAGE/lib/m2-pir/sbm" "$STAGE/lib/m2-pir/runtime"
     cp "$M2_W/std_sbm/"*.SBM "$STAGE/lib/m2-pir/sbm/"
-    make_elf_archive "$STAGE/lib/m2-pir/libm2stdlib.a" "$M2_W"/std_obj/*.o "$M2_W/m2_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/m2-pir/libm2stdlib.a" \
+        "$M2_W"/std_obj/*.o "$M2_W/m2_pir_rt_pic.o" "$RT_W/pir_os_pic.o" "$RT_W/pir_rt_pic.o"
     cp "$M2_DIR/runtime/m2_pir_rt.c" "$STAGE/lib/m2-pir/runtime/"
 
     # ---- 2. Cross-build static Linux x86_64 o7-pir + stdlib ----
@@ -284,12 +321,13 @@ EOF
       "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/smb" --out-dir "$OR_W/smb" --main -o "$OR_W/pir/ORPir.pir" src/ORPir.Mod && \
       "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$OR_W/pir/ORPir.pir" -o "$OR_W/obj/ORPir.o" )
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$OR_DIR/runtime/or_pir_rt.c" -o "$OR_W/or_pir_rt_static.o"
-    "$LINK_WRAP" "$OR_W"/obj/*.o "$OR_W/or_pir_rt_static.o" -o "$STAGE/bin/o7-pir"
+    "$LINK_WRAP" "$OR_W"/obj/*.o "$OR_W/or_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/o7-pir"
 
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
         -c "$OR_DIR/runtime/or_pir_rt.c" -o "$OR_W/or_pir_rt_pic.o"
     ( cd "$OR_DIR" && \
       "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/std_smb" --out-dir "$OR_W/std_smb" --sym-only stdlib/ORRT.Mod && \
@@ -300,7 +338,8 @@ EOF
       done )
     mkdir -p "$STAGE/lib/o7-pir/smb" "$STAGE/lib/o7-pir/runtime"
     cp "$OR_W/std_smb/"*.smb "$STAGE/lib/o7-pir/smb/"
-    make_elf_archive "$STAGE/lib/o7-pir/libo7stdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/o7-pir/libo7stdlib.a" \
+        "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
     cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/o7-pir/runtime/"
 
     # ---- 2b. Cross-build static Linux x86_64 p5-pir + pcom + p5_to_pir + libp5rt.a ----
@@ -310,32 +349,29 @@ EOF
     P5_DIR="$ROOT/frontends/p5-pir"
     P5_HOST="$P5_DIR/bin/p5-pir"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$P5_DIR/src/p5_driver.c" -o "$P5_W/p5_driver.o"
-    "$LINK_WRAP" "$P5_W/p5_driver.o" -o "$STAGE/bin/p5-pir"
+    "$LINK_WRAP" "$P5_W/p5_driver.o" "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/p5-pir"
 
-    "$P5_HOST" --target="$PIR_TRIPLE" -o "$P5_W/pcom.pir" "$P5_DIR/build/stage2/pcom_pp.pas"
+    "$P5_HOST" --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -o "$P5_W/pcom.pir" "$P5_DIR/build/stage2/pcom_pp.pas"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$P5_W/pcom.pir" -o "$P5_W/pcom.o"
-    "$P5_HOST" --target="$PIR_TRIPLE" -o "$P5_W/p5_to_pir.pir" "$P5_DIR/build/stage2/p5_to_pir_pp.pas"
+    "$P5_HOST" --pirc="$PIRC_HOST" --target="$PIR_TRIPLE" -o "$P5_W/p5_to_pir.pir" "$P5_DIR/build/stage2/p5_to_pir_pp.pas"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$P5_W/p5_to_pir.pir" -o "$P5_W/p5_to_pir.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$P5_DIR/runtime/p5_pir_rt.c" -o "$P5_W/p5_pir_rt_static.o"
-    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
-        -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_static.o"
     mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
-    "$LINK_WRAP" "$P5_W/pcom.o" "$P5_W/p5_pir_rt_static.o" "$P5_W/pir_rt_static.o" -o "$STAGE/lib/p5-pir/bin/pcom"
-    "$LINK_WRAP" "$P5_W/p5_to_pir.o" "$P5_W/p5_pir_rt_static.o" "$P5_W/pir_rt_static.o" -o "$STAGE/lib/p5-pir/bin/p5_to_pir"
+    "$LINK_WRAP" "$P5_W/pcom.o" "$P5_W/p5_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/lib/p5-pir/bin/pcom"
+    "$LINK_WRAP" "$P5_W/p5_to_pir.o" "$P5_W/p5_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/lib/p5-pir/bin/p5_to_pir"
     chmod 755 "$STAGE/lib/p5-pir/bin/pcom" "$STAGE/lib/p5-pir/bin/p5_to_pir"
 
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
         -c "$P5_DIR/runtime/p5_pir_rt.c" -o "$P5_W/p5_pir_rt_pic.o"
-    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
-        -c "$ROOT/runtime/pir_rt.c" -o "$P5_W/pir_rt_pic.o"
-    make_elf_archive "$STAGE/lib/p5-pir/libp5rt.a" "$P5_W/p5_pir_rt_pic.o" "$P5_W/pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/p5-pir/libp5rt.a" \
+        "$P5_W/p5_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
     cp "$P5_DIR/runtime/p5_pir_rt.c" "$STAGE/lib/p5-pir/runtime/"
 
     # ---- 2c. Cross-build static Linux x86_64 a68-pir + stdlib + liba68rt.a ----
@@ -344,29 +380,25 @@ EOF
     mkdir -p "$A68_W"
     A68_DIR="$ROOT/frontends/a68-pir"
     A68_HOST="$A68_DIR/bin/a68-pir"
-    "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$A68_W" "$A68_DIR/src/rscompiler.a68" -o "$A68_W/rscompiler.pir"
+    PIRC="$PIRC_HOST" "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$A68_W" "$A68_DIR/src/rscompiler.a68" -o "$A68_W/rscompiler.pir"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/rscompiler.pir" -o "$A68_W/rscompiler.o"
-    "$A68_HOST" --target="$PIR_TRIPLE" -I "$A68_W" "$A68_DIR/src/a68_pir.a68" -o "$A68_W/a68_pir.pir"
+    PIRC="$PIRC_HOST" "$A68_HOST" --target="$PIR_TRIPLE" -I "$A68_W" "$A68_DIR/src/a68_pir.a68" -o "$A68_W/a68_pir.pir"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/a68_pir.pir" -o "$A68_W/a68_pir.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$A68_DIR/runtime/a68_pir_rt.c" -o "$A68_W/a68_pir_rt_static.o"
-    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
-        -c "$ROOT/runtime/pir_rt.c" -o "$A68_W/pir_rt_static.o"
-    "$LINK_WRAP" "$A68_W/rscompiler.o" "$A68_W/a68_pir.o" "$A68_W/a68_pir_rt_static.o" "$A68_W/pir_rt_static.o" -o "$STAGE/bin/a68-pir"
+    "$LINK_WRAP" "$A68_W/rscompiler.o" "$A68_W/a68_pir.o" "$A68_W/a68_pir_rt_static.o" \
+        "$RT_W/pir_rt_static.o" "$RT_W/pir_os_static.o" -o "$STAGE/bin/a68-pir"
 
     mkdir -p "$STAGE/lib/a68-pir/stdlib" "$STAGE/lib/a68-pir/runtime"
-    "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$STAGE/lib/a68-pir/stdlib" "$A68_DIR/stdlib/standard.a68" -o "$A68_W/standard.pir"
+    PIRC="$PIRC_HOST" "$A68_HOST" --target="$PIR_TRIPLE" --out-dir "$STAGE/lib/a68-pir/stdlib" "$A68_DIR/stdlib/standard.a68" -o "$A68_W/standard.pir"
     "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$A68_W/standard.pir" -o "$A68_W/standard.o"
     make_elf_archive "$STAGE/lib/a68-pir/liba68stdlib.a" "$A68_W/standard.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
+        -fno-stack-protector -fPIC -std=c99 $OPT \
         -c "$A68_DIR/runtime/a68_pir_rt.c" -o "$A68_W/a68_pir_rt_pic.o"
-    "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 -D_POSIX_C_SOURCE=200809L $OPT \
-        -c "$ROOT/runtime/pir_rt.c" -o "$A68_W/pir_rt_pic.o"
-    make_elf_archive "$STAGE/lib/a68-pir/liba68rt.a" "$A68_W/a68_pir_rt_pic.o" "$A68_W/pir_rt_pic.o"
+    make_elf_archive "$STAGE/lib/a68-pir/liba68rt.a" \
+        "$A68_W/a68_pir_rt_pic.o" "$RT_W/pir_rt_pic.o" "$RT_W/pir_os_pic.o"
     cp "$A68_DIR/runtime/a68_pir_rt.c" "$STAGE/lib/a68-pir/runtime/"
 
     # ---- 3. Cross-build static Linux x86_64 ada-pir (10 Ada/DIANA tools + runtime) ----

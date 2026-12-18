@@ -298,8 +298,12 @@ void pir_init_target_info(void) {
             if (sep) {
                 size_t dlen = (size_t)(sep - pir_argv0);
                 if (dlen > 0 && dlen + 32 < sizeof(pirc_path)) {
-                    snprintf(pirc_path, sizeof(pirc_path), "%.*s/../../build/pirc", (int)dlen, pir_argv0);
+                    snprintf(pirc_path, sizeof(pirc_path), "%.*s/pirc", (int)dlen, pir_argv0);
                     if (pir_common_file_exists(pirc_path)) found_pirc = 1;
+                    if (!found_pirc) {
+                        snprintf(pirc_path, sizeof(pirc_path), "%.*s/../../build/pirc", (int)dlen, pir_argv0);
+                        if (pir_common_file_exists(pirc_path)) found_pirc = 1;
+                    }
                     if (!found_pirc) {
                         snprintf(pirc_path, sizeof(pirc_path), "%.*s/../../build/pirc-san", (int)dlen, pir_argv0);
                         if (pir_common_file_exists(pirc_path)) found_pirc = 1;

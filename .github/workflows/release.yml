@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g., 1.0.0)'
+        description: 'Release version without leading v (e.g., 1.1.0)'
         required: true
-        default: '1.0.0'
+        default: '1.1.0'
 
 permissions:
   contents: read
@@ -53,7 +53,7 @@ jobs:
           set -e
           test "$rc" -eq 42
 
-          # 2. Full tarball (read-only install + PATH invocation for all 4 adapted frontends)
+          # 2. Full tarball (read-only install + PATH invocation for all 7 adapted frontends)
           tar -xzf "build/release/pirc-${VER}-full-aarch64-apple-darwin.tar.gz" -C /tmp/smoke_full
           FULL="/tmp/smoke_full/pirc-${VER}-full-aarch64-apple-darwin"
           chmod -R a-w "$FULL"
@@ -64,6 +64,12 @@ jobs:
           cc-pir -O3 hello.c -o hello_c
           test "$(./hello_c)" = "C_OK=42"
 
+          printf '      PROGRAM HELLO\n      WRITE(*,10) 6*7\n   10 FORMAT('\''F77_OK='\'',I2)\n      END\n' > hello.f
+          f77-pir -o hello_f77.pir hello.f
+          pirc -O2 -c hello_f77.pir -o hello_f77.o
+          cc hello_f77.o "$FULL/lib/f77-pir/libf77rt.a" -o hello_f77 -lm -lpthread
+          test "$(./hello_f77)" = "F77_OK=42"
+
           printf 'with TEXT_IO; use TEXT_IO;\nprocedure HELLO is begin PUT_LINE("ADA_OK=42"); end HELLO;\n' > hello.ada
           ada-pir -O2 hello.ada -o hello_ada
           test "$(./hello_ada)" = "ADA_OK=42"
@@ -71,14 +77,26 @@ jobs:
           printf 'MODULE Hello;\nFROM InOut IMPORT WriteString, WriteInt, WriteLn;\nBEGIN WriteString("M2_OK="); WriteInt(42, 0); WriteLn END Hello.\n' > Hello.MOD
           m2-pir -I "$FULL/lib/m2-pir/sbm" -o Hello.pir Hello.MOD
           pirc -O2 -c Hello.pir -o Hello.o
-          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm
+          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm -lpthread
           test "$(./hello_m2)" = "M2_OK=42"
 
           printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
           o7-pir -I "$FULL/lib/o7-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
           pirc -O2 -c HelloOr.pir -o HelloOr.o
-          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm
+          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm -lpthread
           test "$(./hello_or)" = "OR_OK=42"
+
+          printf "program hello(output);\nbegin\n  writeln('P5_OK=', 6*7:2);\nend.\n" > hello.pas
+          p5-pir -o hello_p5.pir hello.pas
+          pirc -O2 -c hello_p5.pir -o hello_p5.o
+          cc hello_p5.o "$FULL/lib/p5-pir/libp5rt.a" -o hello_p5 -lm -lpthread
+          test "$(./hello_p5)" = "P5_OK=42"
+
+          printf 'PROGRAM hello CONTEXT VOID USE standard\nBEGIN\n  print_str("A68_OK="); print_int(6 * 7); newline\nEND\nFINISH\n' > hello.a68
+          a68-pir -I "$FULL/lib/a68-pir/stdlib" -o hello_a68.pir hello.a68
+          pirc -O2 -c hello_a68.pir -o hello_a68.o
+          cc hello_a68.o "$FULL/lib/a68-pir/liba68stdlib.a" "$FULL/lib/a68-pir/liba68rt.a" -o hello_a68 -lm -lpthread
+          test "$(./hello_a68)" = "A68_OK=42"
 
           chmod -R u+w "$FULL"
 
@@ -136,14 +154,22 @@ jobs:
           set -e
           test "$rc" -eq 42
 
-          # 2. Full tarball (verify static binaries + read-only install + PATH invocation)
+          # 2. Full tarball (verify static binaries + read-only install + PATH invocation for all 7 adapted frontends)
           tar -xzf "build/release/pirc-${VER}-full-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke_full
           FULL="/tmp/smoke_full/pirc-${VER}-full-x86_64-unknown-linux-musl"
-          file "$FULL/bin/cc-pir" "$FULL/bin/m2-pir" "$FULL/bin/o7-pir" "$FULL/lib/ada-pir/bin/diana2pir"
-          file "$FULL/bin/cc-pir" | grep -q "statically linked"
-          file "$FULL/bin/m2-pir" | grep -q "statically linked"
-          file "$FULL/bin/o7-pir" | grep -q "statically linked"
-          file "$FULL/lib/ada-pir/bin/diana2pir" | grep -q "statically linked"
+          for bin in \
+            "$FULL/bin/cc-pir" \
+            "$FULL/bin/f77-pir" \
+            "$FULL/bin/m2-pir" \
+            "$FULL/bin/o7-pir" \
+            "$FULL/bin/p5-pir" \
+            "$FULL/lib/p5-pir/bin/pcom" \
+            "$FULL/lib/p5-pir/bin/p5_to_pir" \
+            "$FULL/bin/a68-pir" \
+            "$FULL/lib/ada-pir/bin/diana2pir"; do
+            file "$bin"
+            file "$bin" | grep -q "statically linked"
+          done
 
           chmod -R a-w "$FULL"
           export PATH="$FULL/bin:$PATH"
@@ -153,6 +179,12 @@ jobs:
           cc-pir -O3 hello.c -o hello_c
           test "$(./hello_c)" = "C_OK=42"
 
+          printf '      PROGRAM HELLO\n      WRITE(*,10) 6*7\n   10 FORMAT('\''F77_OK='\'',I2)\n      END\n' > hello.f
+          f77-pir -o hello_f77.pir hello.f
+          pirc -O2 -c hello_f77.pir -o hello_f77.o
+          cc hello_f77.o "$FULL/lib/f77-pir/libf77rt.a" -o hello_f77 -lm -lpthread
+          test "$(./hello_f77)" = "F77_OK=42"
+
           printf 'with TEXT_IO; use TEXT_IO;\nprocedure HELLO is begin PUT_LINE("ADA_OK=42"); end HELLO;\n' > hello.ada
           ada-pir -O2 hello.ada -o hello_ada
           test "$(./hello_ada)" = "ADA_OK=42"
@@ -160,14 +192,26 @@ jobs:
           printf 'MODULE Hello;\nFROM InOut IMPORT WriteString, WriteInt, WriteLn;\nBEGIN WriteString("M2_OK="); WriteInt(42, 0); WriteLn END Hello.\n' > Hello.MOD
           m2-pir -I "$FULL/lib/m2-pir/sbm" -o Hello.pir Hello.MOD
           pirc -O2 -c Hello.pir -o Hello.o
-          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm
+          cc Hello.o "$FULL/lib/m2-pir/libm2stdlib.a" -o hello_m2 -lm -lpthread
           test "$(./hello_m2)" = "M2_OK=42"
 
           printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
           o7-pir -I "$FULL/lib/o7-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
           pirc -O2 -c HelloOr.pir -o HelloOr.o
-          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm
+          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm -lpthread
           test "$(./hello_or)" = "OR_OK=42"
+
+          printf "program hello(output);\nbegin\n  writeln('P5_OK=', 6*7:2);\nend.\n" > hello.pas
+          p5-pir -o hello_p5.pir hello.pas
+          pirc -O2 -c hello_p5.pir -o hello_p5.o
+          cc hello_p5.o "$FULL/lib/p5-pir/libp5rt.a" -o hello_p5 -lm -lpthread
+          test "$(./hello_p5)" = "P5_OK=42"
+
+          printf 'PROGRAM hello CONTEXT VOID USE standard\nBEGIN\n  print_str("A68_OK="); print_int(6 * 7); newline\nEND\nFINISH\n' > hello.a68
+          a68-pir -I "$FULL/lib/a68-pir/stdlib" -o hello_a68.pir hello.a68
+          pirc -O2 -c hello_a68.pir -o hello_a68.o
+          cc hello_a68.o "$FULL/lib/a68-pir/liba68stdlib.a" "$FULL/lib/a68-pir/liba68rt.a" -o hello_a68 -lm -lpthread
+          test "$(./hello_a68)" = "A68_OK=42"
 
           chmod -R u+w "$FULL"
 
