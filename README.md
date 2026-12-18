@@ -1,6 +1,6 @@
 # PIRC — Portable Intermediate Representation (PIR) Compiler
 
-PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 24 target architectures and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, and Algol 68RS (with separate source-only bridges for additional upstream compilers).
+PIRC is a permissively licensed optimizing compiler backend and linker built around the PIR intermediate representation ([`docs/PIR.md`](./docs/PIR.md)), supporting 31 target architectures (119 canonical target triples) and bundled with frontends for C, Ada 83, Fortran 77, Pascal (ISO 7185), Oberon-07, Modula-2, and Algol 68RS (with separate source-only bridges for additional upstream compilers).
 
 ## Motivation
 
@@ -13,7 +13,7 @@ None of the existing compilation target options met this gap:
 - **WebAssembly** is portable, but doesn't provide the close-to-the-metal native compilation needed for systems and embedded targets.
 - **Lightweight backends** (such as QBE) are simple to target, but leave significant optimization performance on the table and support only a limited set of architectures.
 
-Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 24 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
+Crucially, because PIR has a small, well-defined specification ([`docs/PIR.md`](./docs/PIR.md)), it gives language implementers a stable target: you can target PIR to bootstrap and ship across 31 architectures with PIRC today, and remain free to build your own optimizer or native backend for PIR in the future without rewriting your front-end.
 
 ## Features
 
@@ -58,12 +58,62 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 
 ## Supported Targets
 
-PIRC supports 24 architectures across bare-metal (`elf`/`none`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), FreeBSD, OpenBSD, NetBSD, and DragonFly BSD:
+PIRC supports 31 target architectures (119 canonical target triples) across bare-metal (`elf`/`none`/`eabi`/`eabihf`), Linux (`gnu`/`musl`), macOS (`darwin`), Windows (`msvc`/`gnu`), UEFI (`uefi`), FreeBSD, OpenBSD, NetBSD, DragonFly BSD, and WASI (`wasi`):
 
-- **64-bit:** `x86_64`, `aarch64` (ARM64), `riscv64`, `powerpc64le`, `sparc64`, `mips64` / `mips64el`, `loongarch64`, `s390x`
-- **32-bit:** `i386`, `armv7` (ARM32), `thumbv7em` / `thumbv7m` (Thumb-2), `riscv32`, `powerpc` (PPC32), `mips` / `mipsel` (MIPS32), `sparc` (SPARC32), `m68k`, `xtensa`
-- **Embedded & 8/16-bit MCUs:** `thumbv6m` (Thumb-1 / Cortex-M0), `avr`, `msp430`, `pic18`, `pic16`, `i8051`
-- **WebAssembly:** `wasm32`
+### 64-bit
+
+| Architecture | Endianness | Supported OS / Environments |
+|---|---|---|
+| `x86_64` | LE | Linux, macOS, Windows, UEFI, FreeBSD, OpenBSD, NetBSD, DragonFly BSD, bare-metal |
+| `aarch64` (ARM64) | LE | Linux, macOS, Windows, UEFI, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `riscv64` | LE | Linux, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `powerpc64le` / `powerpc64` | LE / BE | Linux, FreeBSD, OpenBSD, bare-metal |
+| `sparc64` | BE | Linux, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `mips64` / `mips64el` | BE / LE | Linux, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `loongarch64` | LE | Linux, OpenBSD, bare-metal |
+| `s390x` | BE | Linux, bare-metal |
+
+### 32-bit
+
+| Architecture | Endianness | Supported OS / Environments |
+|---|---|---|
+| `i386` | LE | Linux, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `armv7`, `armv6` (ARM32) | LE | Linux (`gnueabihf`/`gnueabi`), FreeBSD, OpenBSD, NetBSD, bare-metal (`eabihf`/`eabi`) |
+| `armv5te`, `armv4t` (ARM32) | LE | Linux (`gnueabi`), bare-metal (`eabi`) |
+| `thumbv7em`, `thumbv7m` (Thumb-2) | LE | `thumbv7em`: Linux (`gnueabihf`), bare-metal (`eabihf`); `thumbv7m`: bare-metal (`eabi`) |
+| `thumbv8m.main` (Thumb-2 / ARMv8-M Mainline) | LE | bare-metal (`eabihf`/`eabi`) |
+| `riscv32` | LE | Linux, NetBSD, bare-metal |
+| `powerpc` (PPC32) | BE | Linux, FreeBSD, OpenBSD, NetBSD, bare-metal |
+| `mips` / `mipsel` (MIPS32) | BE / LE | Linux, FreeBSD, NetBSD, bare-metal |
+| `sparc` (SPARC32) | BE | Linux, NetBSD, bare-metal |
+| `m68k` | BE | Linux, NetBSD, bare-metal |
+| `xtensa` | LE | Linux, bare-metal |
+
+### Embedded & 8/16-bit MCUs (bare-metal)
+
+| Architecture | Pointer / Int Width | Endianness | Notes |
+|---|---|---|---|
+| `riscv32ec` | 32-bit | LE | RISC-V RV32EC (`elf`) |
+| `thumbv6m`, `thumbv8m.base` | 32-bit | LE | ARM Thumb-1 / Cortex-M0, M0+, M23 (`none-eabi`) |
+| `avr` | 16-bit | LE | AVR 8-bit / 16-bit pair (`elf`) |
+| `msp430` | 16-bit | LE | TI MSP430 (`elf`) |
+| `pic18` | 16-bit | LE | Microchip PIC18 (`elf`) |
+| `pic16` | 16-bit | LE | Microchip PIC16 Enhanced Mid-Range (`elf`) |
+| `i8051` | 16-bit | LE | Intel 8051 / MCS-51 (`elf`) |
+| `z80` | 16-bit | LE | Zilog Z80 (`elf`) |
+| `stm8` | 16-bit | BE | STMicroelectronics STM8 (`elf`) |
+| `mos6502` | 16-bit | LE | MOS 6502 (`elf`) |
+| `mos65c02` | 16-bit | LE | WDC 65C02 (`elf`) |
+| `mos65816` | 16-bit | LE | WDC 65816 (`elf`) |
+
+### WebAssembly
+
+| Architecture | Pointer Width | Endianness | Supported Environments |
+|---|---|---|---|
+| `wasm32` | 32-bit | LE | Freestanding (`unknown-unknown`), WASI (`unknown-wasi`) |
+| `wasm64` | 64-bit | LE | Freestanding (`unknown-unknown`), WASI (`unknown-wasi`) (Memory64) |
+
+Optional SIMD and ISA extensions can be selected via `--caps=<profile>` (comma-separated: `default`, `scalar`, `avx2`, `avx512`, `fma`, `bmi2`, `x86-64-v3`, `x86-64-v4`, `rvv`, `rvv256`, `rvv512`, `msa`, `vsx`, `vx`, `lsx`, `notraparith`, `minimal`).
 
 Run `./build/pirc --list-targets` for the full list of canonical target triples, and `--target=<triple> --print-target-info` for target ABI metadata.
 
@@ -134,7 +184,7 @@ make fbc-pir    && make test-fbc
 
 ## AI Use
 
-This project was undergoing planning / design for years, but was finally built with extensive assistance from AI coding agents. A compiler suite of this scope (an optimizing middle-end, 24 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
+This project was undergoing planning / design for years, but was finally built with extensive assistance from AI coding agents. A compiler suite of this scope (an optimizing middle-end, 31 target backends, a universal linker, and 11 language frontends) would have been a gargantuan undertaking otherwise, and those likely to benefit from it (language implementers) are unlikely to have the requisite sustained interest in writing such a project in C. To maximize robustness and catch subtle bugs, PIRC and its frontends have been extensively fuzzed, verified after every IR pass under ASan/UBSan, and differentially tested against the reference LIR interpreter and upstream compilers across conformance suites and self-hosting bootstraps.
 
 Because PIR is defined by an independent specification ([`docs/PIR.md`](./docs/PIR.md)), PIRC does not have to be the only implementation. Indeed, the author plans to hand-write an alternative backend for PIR after finishing the design of a new own programming language, and you are encouraged to write your own PIR backend or optimizer as well if that interests you!
 
