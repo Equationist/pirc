@@ -1346,6 +1346,602 @@ void pir_opt_inline(PirModule *mod, const PirTargetSpec *target) {
 }
 
 /* =========================================================================
+ * Bounded Function-Pointer Specialization & Devirtualization
+ * =========================================================================
+ * Tracks pointer parameters that flow (directly or through internal/defined
+ * call chains) to indirect calls (`call_indirect` / `tailcall_indirect`).
+ * When a direct call site passes a known defined non-weak function symbol at
+ * such a parameter position, clones the callee into a deduplicated internal
+ * specialization with the callback bound to `addr @target`, devirtualizes the
+ * indirect call(s) in the clone, and redirects the call site. The original
+ * function remains intact for external callers and dynamic callbacks.
+ */
+
+#define SPEC_MAX_TRACKED_PARAMS 32u
+
+static bool resolve_const_sym_operand(const PirModule *mod, const PirFunction *fn,
+                                      PirOperand op, bool require_defined_func,
+                                      PirOperand *out_sym, uint32_t *out_fid) {
+    int64_t acc_off = 0;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (op.kind == PIR_OPER_SYM) {
+            if (pir_op_is_tls_sym(mod, &op)) return false;
+            if (op.u.sym.offset < -(INT64_C(1) << 29) || op.u.sym.offset > (INT64_C(1) << 29)) {
+                return false;
+            }
+            int64_t total_off = op.u.sym.offset + acc_off;
+            if (total_off < -(INT64_C(1) << 29) || total_off > (INT64_C(1) << 29)) {
+                return false;
+            }
+            if (op.u.sym.is_func) {
+                if (total_off != 0) return false;
+                uint32_t fid = pir_mod_find_func(mod, &op);
+                if (fid >= mod->funcs.len) return false;
+                const PirFunction *tf = &mod->funcs.data[fid];
+                if (require_defined_func) {
+                    if (!tf->is_defined || tf->linkage == PIR_LINK_WEAK || tf->is_weak_extern) {
+                        return false;
+                    }
+                }
+                if (out_sym) *out_sym = pir_op_sym_func(tf->name, fid);
+                if (out_fid) *out_fid = fid;
+                return true;
+            }
+            if (require_defined_func) return false;
+            uint32_t gid = pir_mod_find_global(mod, &op);
+            if (gid >= mod->globals.len) return false;
+            const PirGlobal *g = &mod->globals.data[gid];
+            if (g->addrspace != 0u || g->seg == PIR_GSEG_TLS) return false;
+            if (out_sym) {
+                PirOperand gs;
+                memset(&gs, 0, sizeof(gs));
+                gs.kind         = PIR_OPER_SYM;
+                gs.type         = pir_type_scalar(PIR_SCALAR_PTR);
+                gs.u.sym.name   = g->name;
+                gs.u.sym.offset = total_off;
+                gs.u.sym.is_func = false;
+                gs.u.sym.id     = gid;
+                *out_sym = gs;
+            }
+            if (out_fid) *out_fid = PIR_INVALID_ID;
+            return true;
+        }
+        if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return false;
+        PirInstId did = fn->values.data[op.u.val].def_inst;
+        if (did == PIR_INVALID_ID) return false;
+        const PirInst *d = &fn->insts.data[did];
+        if ((d->op == PIR_OP_COPY || d->op == PIR_OP_ADDR) && d->operand_count == 1u) {
+            op = d->operands[0];
+            continue;
+        }
+        if (!require_defined_func && d->op == PIR_OP_PTR_ADD && d->operand_count == 2u) {
+            int64_t step = 0;
+            if (pir_op_const_i64(fn, d->operands[1], &step) &&
+                step >= -(INT64_C(1) << 29) && step <= (INT64_C(1) << 29)) {
+                int64_t next_off = acc_off + step;
+                if (next_off >= -(INT64_C(1) << 29) && next_off <= (INT64_C(1) << 29)) {
+                    acc_off = next_off;
+                    op = d->operands[0];
+                    continue;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool devirtualize_func_indirect_calls(const PirModule *mod, PirFunction *fn) {
+    bool changed = false;
+    for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+        const PirBlock *blk = &fn->blocks.data[bi];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if ((ins->op != PIR_OP_CALL_INDIRECT && ins->op != PIR_OP_TAILCALL_INDIRECT) ||
+                ins->operand_count < 1u || ins->sig_id >= mod->sigs.len) {
+                continue;
+            }
+            PirOperand fn_sym;
+            uint32_t fid = PIR_INVALID_ID;
+            if (!resolve_const_sym_operand(mod, fn, ins->operands[0], false, &fn_sym, &fid)) {
+                continue;
+            }
+            if (!fn_sym.u.sym.is_func || fn_sym.u.sym.offset != 0 || fid >= mod->funcs.len) {
+                continue;
+            }
+            const PirSigDef *sig = &mod->sigs.data[ins->sig_id];
+            const PirFunction *callee = &mod->funcs.data[fid];
+            if (!pir_sig_matches_callee(sig, callee)) continue;
+            ins->op          = (ins->op == PIR_OP_TAILCALL_INDIRECT)
+                               ? PIR_OP_TAILCALL : PIR_OP_CALL;
+            ins->operands[0] = fn_sym;
+            ins->sig_id      = PIR_INVALID_ID;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static uint32_t val_origin_param_idx(const PirFunction *fn, PirOperand op) {
+    for (int depth = 0; depth < 8; ++depth) {
+        if (op.kind != PIR_OPER_VAL || op.u.val >= fn->values.len) return UINT32_MAX;
+        const PirValueDef *vd = &fn->values.data[op.u.val];
+        if (vd->def_block == PIR_INVALID_ID && vd->def_inst == PIR_INVALID_ID &&
+            vd->param_index < fn->param_count &&
+            fn->params[vd->param_index].val_id == op.u.val) {
+            return vd->param_index;
+        }
+        if (vd->def_inst == PIR_INVALID_ID) return UINT32_MAX;
+        const PirInst *d = &fn->insts.data[vd->def_inst];
+        if (d->op == PIR_OP_COPY && d->operand_count == 1u) {
+            op = d->operands[0];
+            continue;
+        }
+        return UINT32_MAX;
+    }
+    return UINT32_MAX;
+}
+
+static bool spec_name_exists(const PirModule *mod, const char *name) {
+    for (uint32_t i = 0u; i < mod->funcs.len; ++i) {
+        if (mod->funcs.data[i].name && strcmp(mod->funcs.data[i].name, name) == 0) return true;
+    }
+    for (uint32_t i = 0u; i < mod->globals.len; ++i) {
+        if (mod->globals.data[i].name && strcmp(mod->globals.data[i].name, name) == 0) return true;
+    }
+    for (uint32_t i = 0u; i < mod->aliases.len; ++i) {
+        if (mod->aliases.data[i].name && strcmp(mod->aliases.data[i].name, name) == 0) return true;
+    }
+    for (uint32_t i = 0u; i < mod->sigs.len; ++i) {
+        if (mod->sigs.data[i].name && strcmp(mod->sigs.data[i].name, name) == 0) return true;
+    }
+    for (uint32_t i = 0u; i < mod->agg_types.len; ++i) {
+        if (mod->agg_types.data[i].name && strcmp(mod->agg_types.data[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+static const char *make_unique_spec_name(PirModule *mod, const char *base, uint32_t *seq_io) {
+    if (!base) base = "fn";
+    if (pir_sym_is_raw(base)) base++;
+    char buf[256];
+    for (;;) {
+        uint32_t seq = (*seq_io)++;
+        snprintf(buf, sizeof(buf), "%.180s__pir_spec_%u", base, seq);
+        if (!spec_name_exists(mod, buf)) {
+            return pir_arena_strdup(&mod->arena, buf);
+        }
+    }
+}
+
+static bool fn_can_clone_for_spec(const PirModule *mod, uint32_t fi, uint32_t max_insts) {
+    const PirFunction *fn = &mod->funcs.data[fi];
+    if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL ||
+        fn->linkage == PIR_LINK_WEAK || fn->is_weak_extern ||
+        fn->is_variadic || fn->dbg_id != PIR_INVALID_ID ||
+        (fn->attrs & (PIR_FATTR_NOINLINE | PIR_FATTR_NAKED | PIR_FATTR_RETURNS_TWICE)) != 0u ||
+        fn->param_count == 0u || fn->insts.len > max_insts) {
+        return false;
+    }
+    for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+        const PirBlock *blk = &fn->blocks.data[bi];
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+            if (ins->unwind_lpad_id > 0u ||
+                ins->op == PIR_OP_INVOKE || ins->op == PIR_OP_INVOKE_INDIRECT ||
+                ins->op == PIR_OP_RESUME || ins->op == PIR_OP_ALLOCA_DYN ||
+                ins->op == PIR_OP_VA_START || ins->op == PIR_OP_DBG_DECLARE ||
+                ins->op == PIR_OP_DBG_VALUE ||
+                pir_call_is_returns_twice(mod, ins)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static uint32_t clone_func_for_spec(PirModule *mod, uint32_t orig_fi, const char *new_name) {
+    const PirFunction *src = &mod->funcs.data[orig_fi];
+    PirFunction nf;
+    memset(&nf, 0, sizeof(nf));
+    nf.name           = new_name;
+    nf.src_line       = src->src_line;
+    nf.linkage        = PIR_LINK_INTERNAL;
+    nf.is_weak_extern = false;
+    nf.section        = NULL;
+    nf.cc             = src->cc;
+    nf.attrs          = src->attrs;
+    nf.param_count    = src->param_count;
+    nf.is_variadic    = src->is_variadic;
+    nf.ret_type       = src->ret_type;
+    nf.ret_count      = src->ret_count;
+    nf.cabi_ret       = src->cabi_ret;
+    nf.is_defined     = true;
+    nf.naked_asm      = NULL;
+    nf.dbg_id         = PIR_INVALID_ID;
+
+    if (src->param_count > 0u && src->params) {
+        nf.params = (PirParamDecl *)pir_arena_alloc(
+            &mod->arena, (size_t)src->param_count * sizeof(PirParamDecl));
+        memcpy(nf.params, src->params, (size_t)src->param_count * sizeof(PirParamDecl));
+    }
+    if (src->ret_count >= 2u && src->ret_types) {
+        nf.ret_types = (PirType *)pir_arena_alloc(
+            &mod->arena, (size_t)src->ret_count * sizeof(PirType));
+        memcpy(nf.ret_types, src->ret_types, (size_t)src->ret_count * sizeof(PirType));
+    }
+
+    if (src->values.len > 0u) {
+        nf.values.data = (PirValueDef *)malloc((size_t)src->values.len * sizeof(PirValueDef));
+        if (!nf.values.data) abort();
+        memcpy(nf.values.data, src->values.data, (size_t)src->values.len * sizeof(PirValueDef));
+        nf.values.len = src->values.len;
+        nf.values.cap = src->values.len;
+    }
+
+    if (src->blocks.len > 0u) {
+        nf.blocks.data = (PirBlock *)calloc((size_t)src->blocks.len, sizeof(PirBlock));
+        if (!nf.blocks.data) abort();
+        nf.blocks.len = src->blocks.len;
+        nf.blocks.cap = src->blocks.len;
+        for (uint32_t b = 0u; b < src->blocks.len; ++b) {
+            const PirBlock *sb = &src->blocks.data[b];
+            PirBlock *db = &nf.blocks.data[b];
+            db->label    = sb->label;
+            db->src_line = sb->src_line;
+            if (sb->params.len > 0u) {
+                db->params.data = (PirValueId *)malloc((size_t)sb->params.len * sizeof(PirValueId));
+                if (!db->params.data) abort();
+                memcpy(db->params.data, sb->params.data, (size_t)sb->params.len * sizeof(PirValueId));
+                db->params.len = sb->params.len;
+                db->params.cap = sb->params.len;
+            }
+            if (sb->insts.len > 0u) {
+                db->insts.data = (PirInstId *)malloc((size_t)sb->insts.len * sizeof(PirInstId));
+                if (!db->insts.data) abort();
+                memcpy(db->insts.data, sb->insts.data, (size_t)sb->insts.len * sizeof(PirInstId));
+                db->insts.len = sb->insts.len;
+                db->insts.cap = sb->insts.len;
+            }
+        }
+    }
+
+    if (src->insts.len > 0u) {
+        nf.insts.data = (PirInst *)malloc((size_t)src->insts.len * sizeof(PirInst));
+        if (!nf.insts.data) abort();
+        nf.insts.len = src->insts.len;
+        nf.insts.cap = src->insts.len;
+        for (uint32_t i = 0u; i < src->insts.len; ++i) {
+            const PirInst *si = &src->insts.data[i];
+            PirInst ni = *si;
+            ni.loc_idx = 0u;
+            if (si->operand_count > 0u && si->operands) {
+                ni.operands = pir_alloc_ops(mod, si->operand_count);
+                memcpy(ni.operands, si->operands, (size_t)si->operand_count * sizeof(PirOperand));
+            }
+            if (si->result_count > 2u && si->extra_results) {
+                uint32_t ex = si->result_count - 2u;
+                ni.extra_results = (PirValueId *)pir_arena_alloc(&mod->arena, (size_t)ex * sizeof(PirValueId));
+                memcpy(ni.extra_results, si->extra_results, (size_t)ex * sizeof(PirValueId));
+            }
+            if (si->shuffle_len > 0u && si->shuffle_mask) {
+                ni.shuffle_mask = (uint8_t *)pir_arena_alloc(&mod->arena, si->shuffle_len);
+                memcpy(ni.shuffle_mask, si->shuffle_mask, si->shuffle_len);
+            }
+            if (si->op == PIR_OP_SWITCH && si->switch_case_count > 0u && si->switch_cases) {
+                ni.switch_cases = (PirSwitchCase *)pir_arena_alloc(
+                    &mod->arena, (size_t)si->switch_case_count * sizeof(PirSwitchCase));
+                memcpy(ni.switch_cases, si->switch_cases,
+                       (size_t)si->switch_case_count * sizeof(PirSwitchCase));
+            }
+            uint32_t nt = pir_inst_target_count(si);
+            for (uint32_t ti = 0u; ti < nt; ++ti) {
+                const PirBranchTarget *sbt = pir_inst_target_const(si, ti);
+                PirBranchTarget *dbt = pir_inst_target(&ni, ti);
+                if (sbt->arg_count > 0u && sbt->args) {
+                    dbt->args = pir_alloc_ops(mod, sbt->arg_count);
+                    memcpy(dbt->args, sbt->args, (size_t)sbt->arg_count * sizeof(PirOperand));
+                }
+            }
+            nf.insts.data[i] = ni;
+        }
+    }
+
+    uint32_t new_fi = mod->funcs.len;
+    PIR_VEC_PUSH(&mod->funcs, nf);
+    return new_fi;
+}
+
+typedef struct {
+    uint32_t orig_fi;
+    uint32_t bound_mask;
+    uint32_t bound_fids[SPEC_MAX_TRACKED_PARAMS];
+    uint32_t clone_fi;
+} SpecCloneEntry;
+
+static void collapse_entry_invariant_block_params(PirFunction *fn);
+
+void pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, bool o3) {
+    if (!mod || mod->funcs.len == 0u) return;
+    if (target && target->caps.max_int_bits > 0u && target->caps.max_int_bits <= 16u) return;
+
+    uint32_t max_fn_insts    = o3 ? 1200u : 400u;
+    uint32_t max_clones      = o3 ? 16u : 6u;
+    uint32_t max_total_insts = o3 ? 4000u : 1500u;
+
+    SpecCloneEntry *clones = (SpecCloneEntry *)calloc(max_clones, sizeof(SpecCloneEntry));
+    if (!clones) abort();
+    uint32_t n_clones = 0u;
+    uint32_t total_cloned_insts = 0u;
+    uint32_t spec_seq = 0u;
+
+    for (uint32_t round = 0u; round < 4u; ++round) {
+        uint32_t nfuncs = mod->funcs.len;
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            PirFunction *fn = &mod->funcs.data[fi];
+            if (fn->is_defined && fn->blocks.len > 0u && fn->naked_asm == NULL) {
+                collapse_entry_invariant_block_params(fn);
+            }
+        }
+
+        uint32_t *direct_called = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+        uint32_t *param_called  = (uint32_t *)calloc(nfuncs, sizeof(uint32_t));
+        if (!direct_called || !param_called) abort();
+
+        for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+            const PirFunction *fn = &mod->funcs.data[fi];
+            if (!fn->is_defined || fn->blocks.len == 0u || fn->param_count == 0u) continue;
+            for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+                const PirBlock *blk = &fn->blocks.data[bi];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if ((ins->op == PIR_OP_CALL_INDIRECT || ins->op == PIR_OP_TAILCALL_INDIRECT) &&
+                        ins->operand_count >= 1u && ins->sig_id < mod->sigs.len) {
+                        uint32_t pk = val_origin_param_idx(fn, ins->operands[0]);
+                        if (pk < SPEC_MAX_TRACKED_PARAMS) {
+                            direct_called[fi] |= (1u << pk);
+                            param_called[fi]  |= (1u << pk);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (uint32_t iter = 0u; iter < 8u; ++iter) {
+            bool prop_changed = false;
+            for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
+                const PirFunction *fn = &mod->funcs.data[fi];
+                if (!fn->is_defined || fn->blocks.len == 0u || fn->param_count == 0u) continue;
+                for (uint32_t bi = 0u; bi < fn->blocks.len; ++bi) {
+                    const PirBlock *blk = &fn->blocks.data[bi];
+                    for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                        const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                        if ((ins->op != PIR_OP_CALL && ins->op != PIR_OP_TAILCALL) ||
+                            ins->sig_id != PIR_INVALID_ID || ins->operand_count < 2u) {
+                            continue;
+                        }
+                        uint32_t cid = pir_mod_find_func(mod, &ins->operands[0]);
+                        if (cid >= nfuncs || param_called[cid] == 0u) continue;
+                        const PirFunction *callee = &mod->funcs.data[cid];
+                        if (!callee->is_defined || ins->operand_count != 1u + callee->param_count) {
+                            continue;
+                        }
+                        uint32_t lim = callee->param_count < SPEC_MAX_TRACKED_PARAMS
+                                       ? callee->param_count : SPEC_MAX_TRACKED_PARAMS;
+                        for (uint32_t k = 0u; k < lim; ++k) {
+                            if ((param_called[cid] & (1u << k)) == 0u) continue;
+                            uint32_t pk = val_origin_param_idx(fn, ins->operands[1u + k]);
+                            if (pk < SPEC_MAX_TRACKED_PARAMS && (param_called[fi] & (1u << pk)) == 0u) {
+                                param_called[fi] |= (1u << pk);
+                                prop_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!prop_changed) break;
+        }
+
+        bool any_specialized = false;
+        for (uint32_t caller_fi = 0u; caller_fi < nfuncs; ++caller_fi) {
+            if (!mod->funcs.data[caller_fi].is_defined ||
+                mod->funcs.data[caller_fi].blocks.len == 0u ||
+                mod->funcs.data[caller_fi].naked_asm != NULL) {
+                continue;
+            }
+            uint32_t nblks = mod->funcs.data[caller_fi].blocks.len;
+            for (uint32_t bi = 0u; bi < nblks; ++bi) {
+                uint32_t ninsts = mod->funcs.data[caller_fi].blocks.data[bi].insts.len;
+                for (uint32_t j = 0u; j < ninsts; ++j) {
+                    const PirFunction *caller = &mod->funcs.data[caller_fi];
+                    PirInstId iid = caller->blocks.data[bi].insts.data[j];
+                    const PirInst *ins = &caller->insts.data[iid];
+                    if ((ins->op != PIR_OP_CALL && ins->op != PIR_OP_TAILCALL) ||
+                        ins->sig_id != PIR_INVALID_ID || ins->unwind_lpad_id > 0u ||
+                        ins->operand_count < 2u) {
+                        continue;
+                    }
+                    uint32_t callee_fi = pir_mod_find_func(mod, &ins->operands[0]);
+                    if (callee_fi >= nfuncs || callee_fi == caller_fi ||
+                        param_called[callee_fi] == 0u) {
+                        continue;
+                    }
+                    const PirFunction *callee = &mod->funcs.data[callee_fi];
+                    if (ins->operand_count != 1u + callee->param_count) continue;
+                    if (!fn_can_clone_for_spec(mod, callee_fi, max_fn_insts)) continue;
+
+                    uint32_t bound_mask = 0u;
+                    uint32_t bound_fids[SPEC_MAX_TRACKED_PARAMS];
+                    memset(bound_fids, 0, sizeof(bound_fids));
+                    uint32_t lim = callee->param_count < SPEC_MAX_TRACKED_PARAMS
+                                   ? callee->param_count : SPEC_MAX_TRACKED_PARAMS;
+                    for (uint32_t k = 0u; k < lim; ++k) {
+                        if ((param_called[callee_fi] & (1u << k)) == 0u) continue;
+                        const PirParamDecl *pd = &callee->params[k];
+                        if (pd->type.kind != PIR_TYPE_SCALAR ||
+                            pd->type.u.scalar != PIR_SCALAR_PTR ||
+                            pd->type.addrspace != 0u ||
+                            pd->abi_kind != PIR_PARAM_NORMAL ||
+                            pd->abi_byval_size != 0u || pd->abi_stack_align != 0u ||
+                            pd->abi_force_stack || pd->abi_group_words > 1u) {
+                            continue;
+                        }
+                        const PirOperand *arg = &ins->operands[1u + k];
+                        if (arg->call_abi != PIR_PARAM_NORMAL || arg->call_byval_size != 0u ||
+                            arg->call_stack_align != 0u || arg->call_force_stack ||
+                            arg->call_group_words > 1u) {
+                            continue;
+                        }
+                        PirOperand sym;
+                        uint32_t tfid = PIR_INVALID_ID;
+                        if (!resolve_const_sym_operand(mod, caller, *arg, true, &sym, &tfid)) {
+                            continue;
+                        }
+                        /* If callee calls this param directly, require at least one matching sig. */
+                        if ((direct_called[callee_fi] & (1u << k)) != 0u) {
+                            bool sig_ok = false;
+                            for (uint32_t cbi = 0u; cbi < callee->blocks.len && !sig_ok; ++cbi) {
+                                const PirBlock *cblk = &callee->blocks.data[cbi];
+                                for (uint32_t cj = 0u; cj < cblk->insts.len; ++cj) {
+                                    const PirInst *cins = &callee->insts.data[cblk->insts.data[cj]];
+                                    if ((cins->op == PIR_OP_CALL_INDIRECT ||
+                                         cins->op == PIR_OP_TAILCALL_INDIRECT) &&
+                                        cins->operand_count >= 1u &&
+                                        cins->sig_id < mod->sigs.len &&
+                                        val_origin_param_idx(callee, cins->operands[0]) == k &&
+                                        pir_sig_matches_callee(&mod->sigs.data[cins->sig_id],
+                                                               &mod->funcs.data[tfid])) {
+                                        sig_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!sig_ok) continue;
+                        }
+                        bound_mask |= (1u << k);
+                        bound_fids[k] = tfid;
+                    }
+                    if (bound_mask == 0u) continue;
+
+                    /* Reuse an identical clone if already created. */
+                    uint32_t clone_fi = PIR_INVALID_ID;
+                    for (uint32_t ci = 0u; ci < n_clones; ++ci) {
+                        if (clones[ci].orig_fi == callee_fi &&
+                            clones[ci].bound_mask == bound_mask) {
+                            bool same = true;
+                            for (uint32_t k = 0u; k < SPEC_MAX_TRACKED_PARAMS; ++k) {
+                                if ((bound_mask & (1u << k)) != 0u &&
+                                    clones[ci].bound_fids[k] != bound_fids[k]) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            if (same) {
+                                clone_fi = clones[ci].clone_fi;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (clone_fi == PIR_INVALID_ID) {
+                        if (n_clones >= max_clones ||
+                            total_cloned_insts + callee->insts.len > max_total_insts) {
+                            continue;
+                        }
+                        uint32_t c_insts = callee->insts.len;
+                        const char *cname = make_unique_spec_name(mod, callee->name, &spec_seq);
+                        clone_fi = clone_func_for_spec(mod, callee_fi, cname);
+                        /* Re-fetch pointers after mod->funcs push! */
+                        PirFunction *cfn = &mod->funcs.data[clone_fi];
+                        uint32_t old_nvals = cfn->values.len;
+                        PirValueId *alias = (PirValueId *)malloc((size_t)old_nvals * sizeof(PirValueId));
+                        PirValueId bound_av[SPEC_MAX_TRACKED_PARAMS];
+                        if (!alias) abort();
+                        for (uint32_t v = 0u; v < old_nvals; ++v) alias[v] = PIR_INVALID_ID;
+                        for (uint32_t k = 0u; k < SPEC_MAX_TRACKED_PARAMS; ++k) {
+                            bound_av[k] = PIR_INVALID_ID;
+                        }
+
+                        uint32_t ins_pos = 0u;
+                        for (uint32_t k = 0u; k < lim; ++k) {
+                            if ((bound_mask & (1u << k)) == 0u) continue;
+                            uint32_t tfid = bound_fids[k];
+                            PirValueId av = pir_fn_new_val(mod, cfn, "spec_fn",
+                                                           pir_type_scalar(PIR_SCALAR_PTR),
+                                                           0u, PIR_INVALID_ID, 0u);
+                            PirInst ai = pir_make_inst(PIR_OP_ADDR, pir_type_scalar(PIR_SCALAR_PTR),
+                                                       cfn->src_line, 0u);
+                            ai.operand_count = 1u;
+                            ai.operands      = pir_alloc_ops(mod, 1u);
+                            ai.operands[0]   = pir_op_sym_func(mod->funcs.data[tfid].name, tfid);
+                            ai.results[0]    = av;
+                            pir_block_insert_inst_at(cfn, 0u, ins_pos++, ai);
+                            PirValueId pv = cfn->params[k].val_id;
+                            if (pv < old_nvals) alias[pv] = av;
+                            bound_av[k] = av;
+                        }
+                        pir_fn_apply_val_alias(cfn, alias, old_nvals);
+                        free(alias);
+
+                        /* Redirect self-recursive calls inside the clone that preserve the bound callbacks. */
+                        for (uint32_t cbi = 0u; cbi < cfn->blocks.len; ++cbi) {
+                            const PirBlock *cblk = &cfn->blocks.data[cbi];
+                            for (uint32_t cj = 0u; cj < cblk->insts.len; ++cj) {
+                                PirInst *cins = &cfn->insts.data[cblk->insts.data[cj]];
+                                if ((cins->op != PIR_OP_CALL && cins->op != PIR_OP_TAILCALL) ||
+                                    cins->sig_id != PIR_INVALID_ID ||
+                                    cins->operand_count != 1u + cfn->param_count) {
+                                    continue;
+                                }
+                                if (pir_mod_find_func(mod, &cins->operands[0]) != callee_fi) continue;
+                                bool all_match = true;
+                                for (uint32_t k = 0u; k < lim; ++k) {
+                                    if ((bound_mask & (1u << k)) == 0u) continue;
+                                    PirOperand sym;
+                                    uint32_t rtf = PIR_INVALID_ID;
+                                    if (!(cins->operands[1u + k].kind == PIR_OPER_VAL &&
+                                          cins->operands[1u + k].u.val == bound_av[k]) &&
+                                        !(resolve_const_sym_operand(mod, cfn, cins->operands[1u + k],
+                                                                    true, &sym, &rtf) &&
+                                          rtf == bound_fids[k])) {
+                                        all_match = false;
+                                        break;
+                                    }
+                                }
+                                if (all_match) {
+                                    cins->operands[0] = pir_op_sym_func(cfn->name, clone_fi);
+                                }
+                            }
+                        }
+
+                        (void)devirtualize_func_indirect_calls(mod, cfn);
+
+                        SpecCloneEntry *ce = &clones[n_clones++];
+                        ce->orig_fi    = callee_fi;
+                        ce->bound_mask = bound_mask;
+                        memcpy(ce->bound_fids, bound_fids, sizeof(bound_fids));
+                        ce->clone_fi   = clone_fi;
+                        total_cloned_insts += c_insts;
+                    }
+
+                    /* Redirect call site in caller to the specialized clone. */
+                    PirFunction *mcaller = &mod->funcs.data[caller_fi];
+                    PirInst *mins = &mcaller->insts.data[iid];
+                    mins->operands[0] = pir_op_sym_func(mod->funcs.data[clone_fi].name, clone_fi);
+                    any_specialized = true;
+                }
+            }
+        }
+
+        free(direct_called);
+        free(param_called);
+        if (!any_specialized) break;
+    }
+
+    free(clones);
+}
+
+/* =========================================================================
  * IPA Dead-Parameter & Invariant Constant-Argument Elimination
  * =========================================================================
  * For non-address-taken PIR_LINK_INTERNAL functions (all call sites visible):
@@ -1471,7 +2067,7 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
         }
     }
 
-    for (uint32_t round = 0u; round < 2u; ++round) {
+    for (uint32_t round = 0u; round < 4u; ++round) {
         bool any_changed = false;
 
         for (uint32_t fi = 0u; fi < nfuncs; ++fi) {
@@ -1502,13 +2098,16 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
              * pass-throughs at the same parameter position (which disappear when the param drops). */
             uint32_t *uses = pir_fn_build_use_counts(fn);
             uint32_t *self_pass_uses = (uint32_t *)calloc(np, sizeof(uint32_t));
-            bool *param_dead    = (bool *)calloc(np, sizeof(bool));
-            bool *param_can_c   = (bool *)calloc(np, sizeof(bool));
-            bool *param_has_c   = (bool *)calloc(np, sizeof(bool));
-            uint64_t *param_cval = (uint64_t *)calloc(np, sizeof(uint64_t));
-            bool *param_no_drop = (bool *)calloc(np, sizeof(bool));
+            bool *param_dead      = (bool *)calloc(np, sizeof(bool));
+            bool *param_can_c     = (bool *)calloc(np, sizeof(bool));
+            bool *param_has_c     = (bool *)calloc(np, sizeof(bool));
+            uint64_t *param_cval  = (uint64_t *)calloc(np, sizeof(uint64_t));
+            bool *param_can_sym   = (bool *)calloc(np, sizeof(bool));
+            bool *param_has_sym   = (bool *)calloc(np, sizeof(bool));
+            PirOperand *param_sym = (PirOperand *)calloc(np, sizeof(PirOperand));
+            bool *param_no_drop   = (bool *)calloc(np, sizeof(bool));
             if (!self_pass_uses || !param_dead || !param_can_c || !param_has_c ||
-                !param_cval || !param_no_drop) {
+                !param_cval || !param_can_sym || !param_has_sym || !param_sym || !param_no_drop) {
                 abort();
             }
 
@@ -1533,6 +2132,10 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
                 param_dead[k] = (pv < fn->values.len && uses[pv] <= self_pass_uses[k]);
                 uint32_t pbits = pir_scalar_int_bits(fn->params[k].type);
                 param_can_c[k] = (!param_dead[k] && pbits > 0u && pbits <= 64u);
+                param_can_sym[k] = (!param_dead[k] &&
+                                    fn->params[k].type.kind == PIR_TYPE_SCALAR &&
+                                    fn->params[k].type.u.scalar == PIR_SCALAR_PTR &&
+                                    fn->params[k].type.addrspace == 0u);
             }
             free(self_pass_uses);
             free(uses);
@@ -1569,24 +2172,44 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
                                 arg->call_group_words > 1u || pir_op_is_tls_sym(mod, arg)) {
                                 param_no_drop[k] = true;
                                 param_can_c[k]   = false;
+                                param_can_sym[k] = false;
                                 continue;
                             }
-                            if (!param_can_c[k]) continue;
-                            uint32_t pbits = pir_scalar_int_bits(fn->params[k].type);
-                            uint64_t raw = 0u;
-                            if (pir_op_const_int(caller, *arg, &raw)) {
-                                uint64_t masked = raw & pir_mask_bits(pbits);
-                                if (!param_has_c[k]) {
-                                    param_has_c[k] = true;
-                                    param_cval[k]  = masked;
-                                } else if (param_cval[k] != masked) {
+                            if (param_can_c[k]) {
+                                uint32_t pbits = pir_scalar_int_bits(fn->params[k].type);
+                                uint64_t raw = 0u;
+                                if (pir_op_const_int(caller, *arg, &raw)) {
+                                    uint64_t masked = raw & pir_mask_bits(pbits);
+                                    if (!param_has_c[k]) {
+                                        param_has_c[k] = true;
+                                        param_cval[k]  = masked;
+                                    } else if (param_cval[k] != masked) {
+                                        param_can_c[k] = false;
+                                    }
+                                } else if (ci == fi && arg->kind == PIR_OPER_VAL &&
+                                           arg->u.val == fn->params[k].val_id) {
+                                    /* Self-recursive pass-through preserves invariance. */
+                                } else {
                                     param_can_c[k] = false;
                                 }
-                            } else if (ci == fi && arg->kind == PIR_OPER_VAL &&
-                                       arg->u.val == fn->params[k].val_id) {
-                                /* Self-recursive pass-through preserves invariance. */
-                            } else {
-                                param_can_c[k] = false;
+                            }
+                            if (param_can_sym[k]) {
+                                PirOperand sym;
+                                if (resolve_const_sym_operand(mod, caller, *arg, false, &sym, NULL)) {
+                                    if (!param_has_sym[k]) {
+                                        param_has_sym[k] = true;
+                                        param_sym[k]     = sym;
+                                    } else if (param_sym[k].u.sym.is_func != sym.u.sym.is_func ||
+                                               param_sym[k].u.sym.offset != sym.u.sym.offset ||
+                                               strcmp(param_sym[k].u.sym.name, sym.u.sym.name) != 0) {
+                                        param_can_sym[k] = false;
+                                    }
+                                } else if (ci == fi && arg->kind == PIR_OPER_VAL &&
+                                           arg->u.val == fn->params[k].val_id) {
+                                    /* Self-recursive pass-through preserves invariance. */
+                                } else {
+                                    param_can_sym[k] = false;
+                                }
                             }
                         }
                     }
@@ -1600,16 +2223,18 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
                 for (uint32_t k = 0u; k < np; ++k) {
                     if (param_no_drop[k]) continue;
                     bool do_const = (non_self_calls > 0u && param_can_c[k] && param_has_c[k]);
-                    if (param_dead[k] || do_const) {
+                    bool do_sym   = (non_self_calls > 0u && param_can_sym[k] && param_has_sym[k]);
+                    if (param_dead[k] || do_const || do_sym) {
                         drop[k] = true;
                         drop_cnt++;
                     }
                 }
 
                 if (drop_cnt > 0u) {
-                    /* Materialize constant params at the start of entry block 0;
+                    /* Materialize constant/symbol params at the start of entry block 0;
                      * undef any DBG_VALUE referencing dropped dead params. */
                     uint32_t ins_pos = 0u;
+                    bool did_sym_prop = false;
                     for (uint32_t k = 0u; k < np; ++k) {
                         if (!drop[k]) continue;
                         PirValueId pv = fn->params[k].val_id;
@@ -1630,6 +2255,18 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
                                 fn->values.data[pv].def_inst    = PIR_INVALID_ID;
                                 fn->values.data[pv].param_index = 0u;
                             }
+                        } else if (param_can_sym[k] && param_has_sym[k]) {
+                            PirInst ai = pir_make_inst(PIR_OP_ADDR, pir_type_scalar(PIR_SCALAR_PTR),
+                                                       fn->src_line, 0u);
+                            ai.operand_count = 1u;
+                            ai.operands      = pir_alloc_ops(mod, 1u);
+                            ai.operands[0]   = param_sym[k];
+                            ai.results[0]    = pv;
+                            pir_block_insert_inst_at(fn, 0u, ins_pos++, ai);
+                            if (pv < fn->values.len) {
+                                fn->values.data[pv].param_index = 0u;
+                            }
+                            did_sym_prop = true;
                         } else {
                             PirType pty = fn->params[k].type;
                             uint32_t pbits = pir_scalar_int_bits(pty);
@@ -1686,12 +2323,18 @@ void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target) {
                             }
                         }
                     }
+                    if (did_sym_prop) {
+                        (void)devirtualize_func_indirect_calls(mod, fn);
+                    }
                     any_changed = true;
                 }
                 free(drop);
             }
 
             free(param_no_drop);
+            free(param_sym);
+            free(param_has_sym);
+            free(param_can_sym);
             free(param_cval);
             free(param_has_c);
             free(param_can_c);

@@ -2518,10 +2518,10 @@ static bool isel_inst(ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 MVReg amt_r = b;
                 if (inst->op == PIR_OP_ROTL) {
                     amt_r = new_gp(c, w);
-                    MVReg z = new_gp(c, w);
-                    emit_imm_gp(c, z, 0u, w, loc);
-                    emit(c, minst_make_3(MI_A64_SUB_RR, w, loc,
-                        mop_vreg_def(amt_r), mop_vreg_use(z), mop_vreg_use(b)));
+                    MInst neg = minst_make_3(MI_A64_SUB_RR, w, loc,
+                        mop_vreg_def(amt_r), mop_preg_use(A64_XZR), mop_vreg_use(b));
+                    neg.aux_id = 1u; /* neg (sub dst, wzr/xzr, b) */
+                    emit(c, neg);
                 }
                 emit(c, minst_make_3(MI_A64_ROR_RR, w, loc,
                     mop_vreg_def(dst0), mop_vreg_use(a), mop_vreg_use(amt_r)));

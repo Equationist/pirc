@@ -252,18 +252,26 @@ static void x64_cisc_fold_block(MBlock *blk) {
     uint32_t len = blk->insts.len;
     if (len < 2u) return;
 
-    /* A. Spilled-counter RMW folding -> MI_X64_ALU_MI. */
+    /* A. Spilled-counter / global RMW folding -> MI_X64_ALU_MI. */
     for (uint32_t j = 0u; j + 2u < len; ++j) {
         MInst *m0 = &insts[j], *m1 = &insts[j + 1u], *m2 = &insts[j + 2u];
         if (m0->is_volatile || m2->is_volatile) continue;
         if (m0->op != MI_X64_MOV_RM || (m0->width != 4u && m0->width != 8u) || m0->is_signed) continue;
         if (m2->op != MI_X64_MOV_MR || m2->width != m0->width) continue;
-        if (m0->ops[0].kind != MOP_PREG || m0->ops[1].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
-        if (m2->ops[0].kind != MOP_PREG || m2->ops[1].kind != MOP_PREG || m2->ops[2].kind != MOP_IMM) continue;
-        MPReg r    = m0->ops[0].u.preg;
-        MPReg base = m0->ops[1].u.preg;
+        if (m0->ops[0].kind != MOP_PREG || m0->ops[2].kind != MOP_IMM) continue;
+        if (m2->ops[0].kind != MOP_PREG || m2->ops[2].kind != MOP_IMM) continue;
+        MPReg r      = m0->ops[0].u.preg;
         int64_t disp = m0->ops[2].u.imm;
-        if (r == base || m2->ops[0].u.preg != r || m2->ops[1].u.preg != base || m2->ops[2].u.imm != disp) continue;
+        if (m2->ops[0].u.preg != r || m2->ops[2].u.imm != disp) continue;
+        bool same_base = false;
+        if (m0->ops[1].kind == MOP_PREG && m2->ops[1].kind == MOP_PREG) {
+            same_base = (m0->ops[1].u.preg != r && m0->ops[1].u.preg == m2->ops[1].u.preg);
+        } else if (m0->ops[1].kind == MOP_SYM && m2->ops[1].kind == MOP_SYM &&
+                   m0->ops[1].u.sym.name && m2->ops[1].u.sym.name) {
+            same_base = (m0->ops[1].u.sym.offset == m2->ops[1].u.sym.offset &&
+                         strcmp(m0->ops[1].u.sym.name, m2->ops[1].u.sym.name) == 0);
+        }
+        if (!same_base) continue;
 
         MOpcode alu_ri = MI_NOP;
         int64_t imm = 0;
@@ -285,7 +293,7 @@ static void x64_cisc_fold_block(MBlock *blk) {
         if (!x64_gp_dead_after_in_blk(insts, len, j + 2u, r)) continue;
 
         MInst rmw = minst_make_3(MI_X64_ALU_MI, m0->width, m1->loc_idx,
-            mop_imm(imm), mop_preg_use(base), mop_imm(disp));
+            mop_imm(imm), m0->ops[1], mop_imm(disp));
         rmw.aux_id = (uint32_t)alu_ri;
         *m0 = rmw;
         m1->op = MI_NOP; m1->op_count = 0u;
@@ -317,9 +325,12 @@ static void x64_cisc_fold_block(MBlock *blk) {
 
         if ((ld->op == MI_X64_MOV_RM || ld->op == MI_X64_MOV_RM_IDX) &&
             (ld->width == 4u || ld->width == 8u) && !ld->is_signed &&
-            ld->ops[0].kind == MOP_PREG && ld->ops[1].kind == MOP_PREG &&
-            ((ld->op == MI_X64_MOV_RM && ld->ops[2].kind == MOP_IMM) ||
-             (ld->op == MI_X64_MOV_RM_IDX && ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
+            ld->ops[0].kind == MOP_PREG &&
+            ((ld->op == MI_X64_MOV_RM &&
+              (ld->ops[1].kind == MOP_PREG || ld->ops[1].kind == MOP_SYM) &&
+              ld->ops[2].kind == MOP_IMM) ||
+             (ld->op == MI_X64_MOV_RM_IDX && ld->ops[1].kind == MOP_PREG &&
+              ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
             MPReg r_s = ld->ops[0].u.preg;
             bool is_idx = (ld->op == MI_X64_MOV_RM_IDX);
             uint8_t lw = ld->width;
@@ -373,9 +384,12 @@ static void x64_cisc_fold_block(MBlock *blk) {
 
         if ((ld->op == MI_X64_MOVX_RM || ld->op == MI_X64_MOVX_RM_IDX) &&
             (ld->width == 4u || ld->width == 8u) && ld->aux_lane2 == 0u &&
-            ld->ops[0].kind == MOP_PREG && ld->ops[1].kind == MOP_PREG &&
-            ((ld->op == MI_X64_MOVX_RM && ld->ops[2].kind == MOP_IMM) ||
-             (ld->op == MI_X64_MOVX_RM_IDX && ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
+            ld->ops[0].kind == MOP_PREG &&
+            ((ld->op == MI_X64_MOVX_RM &&
+              (ld->ops[1].kind == MOP_PREG || ld->ops[1].kind == MOP_SYM) &&
+              ld->ops[2].kind == MOP_IMM) ||
+             (ld->op == MI_X64_MOVX_RM_IDX && ld->ops[1].kind == MOP_PREG &&
+              ld->ops[2].kind == MOP_PREG && ld->ops[3].kind == MOP_IMM))) {
             MPReg x_s = ld->ops[0].u.preg;
             bool is_idx = (ld->op == MI_X64_MOVX_RM_IDX);
             if (x64_is_foldable_fp_rr(nx->op, ld->width) &&

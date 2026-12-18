@@ -1511,13 +1511,17 @@ bool pir_ld_macho_link(PirLdCtx *ctx) {
                                           : (r->type == X86_64_RELOC_SIGNED_2) ? 2
                                           : (r->type == X86_64_RELOC_SIGNED_4) ? 4 : 0;
                             int64_t in_add = (int64_t)(int32_t)pir_buf_read_u32(loc, false);
+                            int64_t diff;
                             if (!r->is_extern && r->sym_idx >= 1u && r->sym_idx <= o->sec_len) {
                                 /* Local Mach-O RIP-rel addend is relative to original P+4+extra */
                                 uint64_t orig_p = ts->src_vmaddr + r->offset + 4u + (uint64_t)extra;
                                 uint64_t orig_t = (uint64_t)((int64_t)orig_p + in_add);
-                                in_add = (int64_t)(orig_t - o->secs[r->sym_idx - 1u].src_vmaddr);
+                                int64_t sec_off = (int64_t)(orig_t - o->secs[r->sym_idx - 1u].src_vmaddr);
+                                diff = (int64_t)S + sec_off - (int64_t)(P + 4u + (uint64_t)extra);
+                            } else {
+                                /* External Mach-O SIGNED_1/2/4 in-place addend already includes -extra. */
+                                diff = (int64_t)S + in_add - (int64_t)(P + 4u);
                             }
-                            int64_t diff = (int64_t)S + in_add - (int64_t)(P + 4u + (uint64_t)extra);
                             if (!pir_ld_check_srange(ctx, o, diff, 32u, 0u)) { ok = false; break; }
                             pir_buf_patch_u32(loc, (uint32_t)diff, false);
                             break;

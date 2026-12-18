@@ -111,26 +111,40 @@ static void emit_modrm_reg(X64EncCtx *ctx, uint32_t reg, uint32_t rm) {
 
 /* Memory operand descriptor for ModRM/SIB emission */
 typedef struct {
-    bool     has_base;
-    uint32_t base;
-    bool     has_idx;
-    uint32_t idx;
-    uint8_t  scale; /* 0..3 => *1, *2, *4, *8 */
-    int32_t  disp;
+    bool        has_base;
+    uint32_t    base;
+    bool        has_idx;
+    uint32_t    idx;
+    uint8_t     scale; /* 0..3 => *1, *2, *4, *8 */
+    int32_t     disp;
+    bool        is_rip_sym;
+    const char *sym_name;
+    uint8_t     rip_imm_bytes; /* Trailing imm bytes after disp32 (0, 1, 2, or 4) */
 } X64Mem;
 
 static X64Mem mem_bd(MPReg base, int64_t disp) {
-    X64Mem m = { true, rnum(base), false, 0u, 0u, (int32_t)disp };
+    X64Mem m = { true, rnum(base), false, 0u, 0u, (int32_t)disp, false, NULL, 0u };
     return m;
 }
 
+static X64Mem mem_op(const MOperand *base, int64_t disp) {
+    if (base->kind == MOP_SYM) {
+        X64Mem m = { false, 0u, false, 0u, 0u, (int32_t)(base->u.sym.offset + disp),
+                     true, base->u.sym.name, 0u };
+        return m;
+    }
+    return mem_bd(base->u.preg, disp);
+}
+
 static X64Mem mem_bidx(MPReg base, MPReg idx, uint8_t scale, int64_t disp) {
-    X64Mem m = { true, rnum(base), true, rnum(idx), (uint8_t)(scale & 3u), (int32_t)disp };
+    X64Mem m = { true, rnum(base), true, rnum(idx), (uint8_t)(scale & 3u), (int32_t)disp,
+                 false, NULL, 0u };
     return m;
 }
 
 static X64Mem mem_idx_only(MPReg idx, uint8_t scale, int64_t disp) {
-    X64Mem m = { false, 0u, true, rnum(idx), (uint8_t)(scale & 3u), (int32_t)disp };
+    X64Mem m = { false, 0u, true, rnum(idx), (uint8_t)(scale & 3u), (int32_t)disp,
+                 false, NULL, 0u };
     return m;
 }
 
@@ -143,6 +157,18 @@ static void emit_rex_mem(X64EncCtx *ctx, bool w, uint32_t reg, const X64Mem *m, 
 static void emit_modrm_mem_scaled(X64EncCtx *ctx, uint32_t reg, const X64Mem *m,
                                   int32_t disp8_scale) {
     uint32_t r3 = reg & 7u;
+    if (m->is_rip_sym) {
+        uint32_t sym_idx = pir_obj_find_or_add_sym(ctx->obj, m->sym_name, false);
+        PirObjRelocKind rk = (m->rip_imm_bytes == 1u) ? PIR_REL_X64_PC32_1
+                           : (m->rip_imm_bytes == 2u) ? PIR_REL_X64_PC32_2
+                           : (m->rip_imm_bytes == 4u) ? PIR_REL_X64_PC32_4
+                                                      : PIR_REL_X64_PC32;
+        b1(ctx, (uint8_t)((r3 << 3u) | 5u));
+        uint64_t pos = x64_pos(ctx);
+        b4(ctx, 0u);
+        pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, rk, (int64_t)m->disp);
+        return;
+    }
     if (!m->has_base && m->has_idx) {
         /* [idx*scale + disp32]: mod=00, rm=4, SIB(scale, idx, base=5) + disp32 */
         b1(ctx, (uint8_t)((r3 << 3u) | 4u));
@@ -303,10 +329,12 @@ static void enc_gp_store(X64EncCtx *ctx, uint32_t src, const X64Mem *m, uint8_t 
 }
 
 static void enc_store_imm(X64EncCtx *ctx, const X64Mem *m, uint8_t width, int64_t imm) {
+    X64Mem mc = *m;
+    mc.rip_imm_bytes = (width == 1u) ? 1u : (width == 2u) ? 2u : 4u;
     if (width == 2u) b1(ctx, 0x66u);
-    emit_rex_mem(ctx, width == 8u, 0u, m, false);
+    emit_rex_mem(ctx, width == 8u, 0u, &mc, false);
     b1(ctx, width == 1u ? 0xC6u : 0xC7u);
-    emit_modrm_mem(ctx, 0u, m);
+    emit_modrm_mem(ctx, 0u, &mc);
     if (width == 1u)      b1(ctx, (uint8_t)imm);
     else if (width == 2u) b2(ctx, (uint16_t)imm);
     else                  b4(ctx, (uint32_t)imm);
@@ -497,7 +525,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_MOV_RM: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_gp_load(ctx, rnum(ins->ops[0].u.preg), &m, w, ins->is_signed, ins->aux_lane2 == 8u);
             return true;
         }
@@ -509,7 +537,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_MOV_MR: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_gp_store(ctx, rnum(ins->ops[0].u.preg), &m, w);
             return true;
         }
@@ -521,7 +549,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_MOV_MI: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_store_imm(ctx, &m, w, ins->ops[0].u.imm);
             return true;
         }
@@ -641,11 +669,12 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 b4(ctx, 0u);
                 pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_GOTPCREL, 0);
             } else {
-                b1(ctx, 0x8Du); /* lea dst, [rip + sym] */
+                b1(ctx, 0x8Du); /* lea dst, [rip + sym (+ off)] */
                 b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
                 uint64_t pos = x64_pos(ctx);
                 b4(ctx, 0u);
-                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PC32, 0);
+                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym_idx, PIR_REL_X64_PC32,
+                                  ins->ops[1].u.sym.offset);
             }
             return true;
         }
@@ -769,7 +798,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_ALU_RM:
         case MI_X64_ALU_RM_IDX: {
             X64Mem m = (ins->op == MI_X64_ALU_RM)
-                ? mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
                 : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
             uint32_t dst = rnum(ins->ops[0].u.preg);
             if (w == 2u) b1(ctx, 0x66u);
@@ -788,7 +817,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_ALU_MI: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             int64_t imm = ins->ops[0].u.imm;
             uint32_t sub = (ins->aux_id == (uint32_t)MI_X64_ADD_RI) ? 0u
                          : (ins->aux_id == (uint32_t)MI_X64_OR_RI)  ? 1u
@@ -797,10 +826,13 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             if (w == 2u) b1(ctx, 0x66u);
             emit_rex_mem(ctx, w == 8u, 0u, &m, false);
             if (w == 1u) {
+                m.rip_imm_bytes = 1u;
                 b1(ctx, 0x80u); emit_modrm_mem(ctx, sub, &m); b1(ctx, (uint8_t)imm);
             } else if (fits_i8(imm)) {
+                m.rip_imm_bytes = 1u;
                 b1(ctx, 0x83u); emit_modrm_mem(ctx, sub, &m); b1(ctx, (uint8_t)(int8_t)imm);
             } else {
+                m.rip_imm_bytes = (w == 2u) ? 2u : 4u;
                 b1(ctx, 0x81u); emit_modrm_mem(ctx, sub, &m);
                 if (w == 2u) b2(ctx, (uint16_t)imm);
                 else         b4(ctx, (uint32_t)imm);
@@ -811,7 +843,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_CMP_RM:
         case MI_X64_CMP_RM_IDX: {
             X64Mem m = (ins->op == MI_X64_CMP_RM)
-                ? mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
                 : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
             uint32_t reg = rnum(ins->ops[0].u.preg);
             if (w == 2u) b1(ctx, 0x66u);
@@ -825,16 +857,19 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_CMP_MI:
         case MI_X64_CMP_MI_IDX: {
             X64Mem m = (ins->op == MI_X64_CMP_MI)
-                ? mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
                 : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
             int64_t imm = ins->ops[0].u.imm;
             if (w == 2u) b1(ctx, 0x66u);
             emit_rex_mem(ctx, w == 8u, 0u, &m, false);
             if (w == 1u) {
+                m.rip_imm_bytes = 1u;
                 b1(ctx, 0x80u); emit_modrm_mem(ctx, 7u, &m); b1(ctx, (uint8_t)imm);
             } else if (fits_i8(imm)) {
+                m.rip_imm_bytes = 1u;
                 b1(ctx, 0x83u); emit_modrm_mem(ctx, 7u, &m); b1(ctx, (uint8_t)(int8_t)imm);
             } else {
+                m.rip_imm_bytes = (w == 2u) ? 2u : 4u;
                 b1(ctx, 0x81u); emit_modrm_mem(ctx, 7u, &m);
                 if (w == 2u) b2(ctx, (uint16_t)imm);
                 else         b4(ctx, (uint32_t)imm);
@@ -1051,7 +1086,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_MOVX_RM: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_xmm_load_store(ctx, true, rnum(ins->ops[0].u.preg), &m, w);
             return true;
         }
@@ -1063,7 +1098,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         }
 
         case MI_X64_MOVX_MR: {
-            X64Mem m = mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm);
+            X64Mem m = mem_op(&ins->ops[1], ins->ops[2].u.imm);
             enc_xmm_load_store(ctx, false, rnum(ins->ops[0].u.preg), &m, w);
             return true;
         }
@@ -1131,7 +1166,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_FP_RM:
         case MI_X64_FP_RM_IDX: {
             X64Mem m = (ins->op == MI_X64_FP_RM)
-                ? mem_bd(ins->ops[1].u.preg, ins->ops[2].u.imm)
+                ? mem_op(&ins->ops[1], ins->ops[2].u.imm)
                 : mem_bidx(ins->ops[1].u.preg, ins->ops[2].u.preg, ins->aux_width, ins->ops[3].u.imm);
             uint32_t dst = rnum(ins->ops[0].u.preg);
             uint8_t pp = 0u, op2 = 0u;
@@ -1658,7 +1693,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             uint64_t jt_rip_pos = x64_pos(ctx); b4(ctx, 0u);
             x64_add_fixup(ctx, X64_FIX_JT_RIP, jt_rip_pos, jtid, 0u);
             /* movsxd r10, dword ptr [r11 + idx_r*4] */
-            X64Mem jtm = { true, 11u, true, idx_r, 2u, 0 };
+            X64Mem jtm = { true, 11u, true, idx_r, 2u, 0, false, NULL, 0u };
             enc_gp_load(ctx, 10u, &jtm, 4u, true, true);
             /* add r10, r11; jmp r10 */
             enc_alu_rr(ctx, 0x00u, 0x01u, 8u, 10u, 11u);

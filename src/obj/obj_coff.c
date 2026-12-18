@@ -170,6 +170,9 @@ static uint16_t coff_reloc_type(PirArch arch, PirObjRelocKind kind) {
             case PIR_REL_REL32:
             case PIR_REL_X64_PC32:
             case PIR_REL_X64_PLT32:    return IMAGE_REL_AMD64_REL32;
+            case PIR_REL_X64_PC32_1:   return IMAGE_REL_AMD64_REL32_1;
+            case PIR_REL_X64_PC32_2:   return IMAGE_REL_AMD64_REL32_2;
+            case PIR_REL_X64_PC32_4:   return IMAGE_REL_AMD64_REL32_4;
             case PIR_REL_X64_SECREL:   return IMAGE_REL_AMD64_SECREL;
             default:                   return 0u;
         }
@@ -371,6 +374,8 @@ bool pir_obj_write_coff(const PirObj *obj, const PirTargetSpec *target, const ch
                     break;
                 }
             } else if (r->kind == PIR_REL_ABS32 || r->kind == PIR_REL_X64_PC32 ||
+                       r->kind == PIR_REL_X64_PC32_1 || r->kind == PIR_REL_X64_PC32_2 ||
+                       r->kind == PIR_REL_X64_PC32_4 ||
                        r->kind == PIR_REL_X64_PLT32 || r->kind == PIR_REL_X64_SECREL) {
                 if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
                     !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,

@@ -73,6 +73,9 @@ typedef enum {
     PIR_REL_A64_SECREL_LO12,    /* COFF ADD :secrel_lo12:sym */
     /* x86-64 relocations */
     PIR_REL_X64_PC32,           /* RIP-relative 32-bit disp (sym + addend - (P+4)) */
+    PIR_REL_X64_PC32_1,         /* RIP-relative 32-bit disp with 1-byte trailing imm (P+5) */
+    PIR_REL_X64_PC32_2,         /* RIP-relative 32-bit disp with 2-byte trailing imm (P+6) */
+    PIR_REL_X64_PC32_4,         /* RIP-relative 32-bit disp with 4-byte trailing imm (P+8) */
     PIR_REL_X64_PLT32,          /* CALL/JMP 32-bit disp (sym + addend - (P+4)) */
     PIR_REL_X64_GOTPCREL,       /* MOV r64, [rip + sym@GOTPCREL] */
     PIR_REL_X64_TPOFF32,        /* ELF local-exec TLS offset */

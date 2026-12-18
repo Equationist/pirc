@@ -1877,6 +1877,8 @@ bool pir_opt_module(PirModule *mod, const PirTargetSpec *target, int opt_level, 
     if (opt_level >= 2) {
         if (!run_simple(mod, target, diag, pir_opt_dce))       return false;
         if (!run_simplify_cfg(mod, target, diag, true))        return false;
+        pir_opt_specialize_fn_ptrs(mod, target, o3);
+        if (!verify_after_pass(mod, target, diag))             return false;
         pir_opt_inline_ex(mod, target, o3);
         if (!verify_after_pass(mod, target, diag))             return false;
         pir_opt_ipa_params(mod, target);

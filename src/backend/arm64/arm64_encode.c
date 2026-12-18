@@ -477,7 +477,8 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                                                       : 0u;/* UXTB */
                 enc_addsub_ext(ctx, sf, is_sub, false, gp_num(d), gp_num(n), gp_num(m),
                                opt, ins->aux_width);
-            } else if (d == A64_SP || n == A64_SP) {
+            } else if ((d == A64_SP || n == A64_SP) &&
+                       !(ins->op == MI_A64_SUB_RR && ins->aux_id == 1u)) {
                 /* SP operand requires extended-register encoding (UXTX=3 / UXTW=2). */
                 enc_addsub_ext(ctx, sf, is_sub, set_f, gp_num(d), gp_num(n), gp_num(m),
                                sf ? 3u : 2u, ins->aux_width);

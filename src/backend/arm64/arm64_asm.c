@@ -273,6 +273,12 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->op == MI_A64_LSL_RR)  ? "lslv"
                           : (ins->op == MI_A64_LSR_RR)  ? "lsrv"
                           : (ins->op == MI_A64_ASR_RR)  ? "asrv" : "rorv";
+            if (ins->op == MI_A64_SUB_RR && ins->aux_id == 1u) {
+                fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+                fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+                fprintf(out, "\tneg %s, %s\n", r0, r2);
+                return;
+            }
             fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
             fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
             if ((ins->op == MI_A64_ADD_RR || ins->op == MI_A64_SUB_RR) &&

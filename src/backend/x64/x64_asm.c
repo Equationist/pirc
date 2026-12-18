@@ -123,40 +123,79 @@ static void fmt_mem_idx(char *buf, size_t cap, MPReg base, MPReg idx, uint8_t sh
     }
 }
 
-static void emit_gp_load(FILE *out, MPReg dst, const char *mem, uint8_t width,
-                         bool is_signed, bool sext64) {
-    if (width == 1u) {
-        fprintf(out, "\t%s %s, byte ptr %s\n",
-                is_signed ? "movsx" : "movzx",
-                gp_name(dst, (is_signed && sext64) ? 8u : 4u), mem);
-    } else if (width == 2u) {
-        fprintf(out, "\t%s %s, word ptr %s\n",
-                is_signed ? "movsx" : "movzx",
-                gp_name(dst, (is_signed && sext64) ? 8u : 4u), mem);
-    } else if (width == 4u) {
-        if (is_signed && sext64) {
-            fprintf(out, "\tmovsxd %s, dword ptr %s\n", gp_name(dst, 8u), mem);
-        } else {
-            fprintf(out, "\tmov %s, dword ptr %s\n", gp_name(dst, 4u), mem);
-        }
-    } else {
-        fprintf(out, "\tmov %s, qword ptr %s\n", gp_name(dst, 8u), mem);
+static void emit_mem_op(FILE *out, const PirTargetSpec *target,
+                        const MOperand *base, int64_t disp, const char *idx_mem) {
+    if (idx_mem) {
+        fputs(idx_mem, out);
+        return;
     }
+    if (base->kind == MOP_SYM) {
+        int64_t d = base->u.sym.offset + disp;
+        fputs("[rip + ", out);
+        x64_emit_sym(out, target, base->u.sym.name);
+        if (d > 0)      fprintf(out, " + %" PRId64, d);
+        else if (d < 0) fprintf(out, " - %" PRId64, -d);
+        fputc(']', out);
+        return;
+    }
+    char buf[64];
+    fmt_mem_base_disp(buf, sizeof(buf), base->u.preg, disp);
+    fputs(buf, out);
 }
 
-static void emit_xmm_load_store(FILE *out, bool use_vex, bool is_load, MPReg reg,
-                                const char *mem, uint8_t width) {
+static void emit_gp_load(FILE *out, const PirTargetSpec *target, MPReg dst,
+                         const MOperand *base, int64_t disp, const char *idx_mem,
+                         uint8_t width, bool is_signed, bool sext64) {
+    if (width == 1u) {
+        fprintf(out, "\t%s %s, byte ptr ",
+                is_signed ? "movsx" : "movzx",
+                gp_name(dst, (is_signed && sext64) ? 8u : 4u));
+    } else if (width == 2u) {
+        fprintf(out, "\t%s %s, word ptr ",
+                is_signed ? "movsx" : "movzx",
+                gp_name(dst, (is_signed && sext64) ? 8u : 4u));
+    } else if (width == 4u) {
+        if (is_signed && sext64) {
+            fprintf(out, "\tmovsxd %s, dword ptr ", gp_name(dst, 8u));
+        } else {
+            fprintf(out, "\tmov %s, dword ptr ", gp_name(dst, 4u));
+        }
+    } else {
+        fprintf(out, "\tmov %s, qword ptr ", gp_name(dst, 8u));
+    }
+    emit_mem_op(out, target, base, disp, idx_mem);
+    fputc('\n', out);
+}
+
+static void emit_xmm_load_store(FILE *out, const PirTargetSpec *target, bool use_vex,
+                                bool is_load, MPReg reg,
+                                const MOperand *base, int64_t disp, const char *idx_mem,
+                                uint8_t width) {
     char xb[16];
     if (width == 64u) {
         fmt_zmm(xb, sizeof(xb), reg);
-        if (is_load) fprintf(out, "\tvmovdqu32 %s, zmmword ptr %s\n", xb, mem);
-        else         fprintf(out, "\tvmovdqu32 zmmword ptr %s, %s\n", mem, xb);
+        if (is_load) {
+            fprintf(out, "\tvmovdqu32 %s, zmmword ptr ", xb);
+            emit_mem_op(out, target, base, disp, idx_mem);
+            fputc('\n', out);
+        } else {
+            fputs("\tvmovdqu32 zmmword ptr ", out);
+            emit_mem_op(out, target, base, disp, idx_mem);
+            fprintf(out, ", %s\n", xb);
+        }
         return;
     }
     if (width == 32u) {
         fmt_ymm(xb, sizeof(xb), reg);
-        if (is_load) fprintf(out, "\tvmovdqu %s, ymmword ptr %s\n", xb, mem);
-        else         fprintf(out, "\tvmovdqu ymmword ptr %s, %s\n", mem, xb);
+        if (is_load) {
+            fprintf(out, "\tvmovdqu %s, ymmword ptr ", xb);
+            emit_mem_op(out, target, base, disp, idx_mem);
+            fputc('\n', out);
+        } else {
+            fputs("\tvmovdqu ymmword ptr ", out);
+            emit_mem_op(out, target, base, disp, idx_mem);
+            fprintf(out, ", %s\n", xb);
+        }
         return;
     }
     fmt_xmm(xb, sizeof(xb), reg);
@@ -165,9 +204,13 @@ static void emit_xmm_load_store(FILE *out, bool use_vex, bool is_load, MPReg reg
                                      : (use_vex ? "vmovups" : "movups");
     const char *qual = pir_asm_x86_ptr_qual(width);
     if (is_load) {
-        fprintf(out, "\t%s %s, %s %s\n", mnem, xb, qual, mem);
+        fprintf(out, "\t%s %s, %s ", mnem, xb, qual);
+        emit_mem_op(out, target, base, disp, idx_mem);
+        fputc('\n', out);
     } else {
-        fprintf(out, "\t%s %s %s, %s\n", mnem, qual, mem, xb);
+        fprintf(out, "\t%s %s ", mnem, qual);
+        emit_mem_op(out, target, base, disp, idx_mem);
+        fprintf(out, ", %s\n", xb);
     }
 }
 
@@ -230,20 +273,21 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_MOV_RM:
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            emit_gp_load(out, ins->ops[0].u.preg, mem, ins->width, ins->is_signed, ins->aux_lane2 == 8u);
+            emit_gp_load(out, target, ins->ops[0].u.preg, &ins->ops[1], ins->ops[2].u.imm, NULL,
+                         ins->width, ins->is_signed, ins->aux_lane2 == 8u);
             return;
 
         case MI_X64_MOV_RM_IDX:
             fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                         ins->aux_width, ins->ops[3].u.imm);
-            emit_gp_load(out, ins->ops[0].u.preg, mem, ins->width, ins->is_signed, ins->aux_lane2 == 8u);
+            emit_gp_load(out, target, ins->ops[0].u.preg, NULL, 0, mem,
+                         ins->width, ins->is_signed, ins->aux_lane2 == 8u);
             return;
 
         case MI_X64_MOV_MR:
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            fprintf(out, "\tmov %s %s, %s\n",
-                    pir_asm_x86_ptr_qual(ins->width), mem, gp_name(ins->ops[0].u.preg, ins->width));
+            fprintf(out, "\tmov %s ", pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, NULL);
+            fprintf(out, ", %s\n", gp_name(ins->ops[0].u.preg, ins->width));
             return;
 
         case MI_X64_MOV_MR_IDX:
@@ -254,9 +298,9 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_MOV_MI:
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            fprintf(out, "\tmov %s %s, %" PRId64 "\n",
-                    pir_asm_x86_ptr_qual(ins->width), mem, ins->ops[0].u.imm);
+            fprintf(out, "\tmov %s ", pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, NULL);
+            fprintf(out, ", %" PRId64 "\n", ins->ops[0].u.imm);
             return;
 
         case MI_X64_MOV_MI_IDX:
@@ -349,8 +393,11 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                 x64_emit_sym(out, target, name);
                 fputs("@GOTPCREL]\n", out);
             } else {
+                int64_t off = ins->ops[1].u.sym.offset;
                 fprintf(out, "\tlea %s, [rip + ", dst);
                 x64_emit_sym(out, target, name);
+                if (off > 0)      fprintf(out, " + %" PRId64, off);
+                else if (off < 0) fprintf(out, " - %" PRId64, -off);
                 fputs("]\n", out);
             }
             return;
@@ -437,15 +484,17 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->aux_id == (uint32_t)MI_X64_IMUL_RR) ? "imul"
                           : (ins->aux_id == (uint32_t)MI_X64_AND_RR)  ? "and"
                           : (ins->aux_id == (uint32_t)MI_X64_OR_RR)   ? "or" : "xor";
-            if (ins->op == MI_X64_ALU_RM) {
-                fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            } else {
+            const char *imem = NULL;
+            if (ins->op == MI_X64_ALU_RM_IDX) {
                 fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                             ins->aux_width, ins->ops[3].u.imm);
+                imem = mem;
             }
-            fprintf(out, "\t%s %s, %s %s\n", m,
+            fprintf(out, "\t%s %s, %s ", m,
                     gp_name(ins->ops[0].u.preg, ins->width),
-                    pir_asm_x86_ptr_qual(ins->width), mem);
+                    pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+            fputc('\n', out);
             return;
         }
 
@@ -454,42 +503,45 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->aux_id == (uint32_t)MI_X64_SUB_RI) ? "sub"
                           : (ins->aux_id == (uint32_t)MI_X64_AND_RI) ? "and"
                           : (ins->aux_id == (uint32_t)MI_X64_OR_RI)  ? "or" : "xor";
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            fprintf(out, "\t%s %s %s, %" PRId64 "\n", m,
-                    pir_asm_x86_ptr_qual(ins->width), mem, ins->ops[0].u.imm);
+            fprintf(out, "\t%s %s ", m, pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, NULL);
+            fprintf(out, ", %" PRId64 "\n", ins->ops[0].u.imm);
             return;
         }
 
         case MI_X64_CMP_RM:
         case MI_X64_CMP_RM_IDX: {
-            if (ins->op == MI_X64_CMP_RM) {
-                fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            } else {
+            const char *imem = NULL;
+            if (ins->op == MI_X64_CMP_RM_IDX) {
                 fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                             ins->aux_width, ins->ops[3].u.imm);
+                imem = mem;
             }
             if (ins->aux_id != 0u) {
-                fprintf(out, "\tcmp %s %s, %s\n",
-                        pir_asm_x86_ptr_qual(ins->width), mem,
-                        gp_name(ins->ops[0].u.preg, ins->width));
+                fprintf(out, "\tcmp %s ", pir_asm_x86_ptr_qual(ins->width));
+                emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+                fprintf(out, ", %s\n", gp_name(ins->ops[0].u.preg, ins->width));
             } else {
-                fprintf(out, "\tcmp %s, %s %s\n",
+                fprintf(out, "\tcmp %s, %s ",
                         gp_name(ins->ops[0].u.preg, ins->width),
-                        pir_asm_x86_ptr_qual(ins->width), mem);
+                        pir_asm_x86_ptr_qual(ins->width));
+                emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+                fputc('\n', out);
             }
             return;
         }
 
         case MI_X64_CMP_MI:
         case MI_X64_CMP_MI_IDX: {
-            if (ins->op == MI_X64_CMP_MI) {
-                fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            } else {
+            const char *imem = NULL;
+            if (ins->op == MI_X64_CMP_MI_IDX) {
                 fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                             ins->aux_width, ins->ops[3].u.imm);
+                imem = mem;
             }
-            fprintf(out, "\tcmp %s %s, %" PRId64 "\n",
-                    pir_asm_x86_ptr_qual(ins->width), mem, ins->ops[0].u.imm);
+            fprintf(out, "\tcmp %s ", pir_asm_x86_ptr_qual(ins->width));
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+            fprintf(out, ", %" PRId64 "\n", ins->ops[0].u.imm);
             return;
         }
 
@@ -680,25 +732,27 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
 
         case MI_X64_MOVX_RM:
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            emit_xmm_load_store(out, use_vex, true, ins->ops[0].u.preg, mem, ins->width);
+            emit_xmm_load_store(out, target, use_vex, true, ins->ops[0].u.preg,
+                                &ins->ops[1], ins->ops[2].u.imm, NULL, ins->width);
             return;
 
         case MI_X64_MOVX_RM_IDX:
             fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                         ins->aux_width, ins->ops[3].u.imm);
-            emit_xmm_load_store(out, use_vex, true, ins->ops[0].u.preg, mem, ins->width);
+            emit_xmm_load_store(out, target, use_vex, true, ins->ops[0].u.preg,
+                                NULL, 0, mem, ins->width);
             return;
 
         case MI_X64_MOVX_MR:
-            fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            emit_xmm_load_store(out, use_vex, false, ins->ops[0].u.preg, mem, ins->width);
+            emit_xmm_load_store(out, target, use_vex, false, ins->ops[0].u.preg,
+                                &ins->ops[1], ins->ops[2].u.imm, NULL, ins->width);
             return;
 
         case MI_X64_MOVX_MR_IDX:
             fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                         ins->aux_width, ins->ops[3].u.imm);
-            emit_xmm_load_store(out, use_vex, false, ins->ops[0].u.preg, mem, ins->width);
+            emit_xmm_load_store(out, target, use_vex, false, ins->ops[0].u.preg,
+                                NULL, 0, mem, ins->width);
             return;
 
         case MI_X64_MOVX_RI: {
@@ -754,20 +808,22 @@ static void emit_inst(X64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                           : (ins->aux_id == (uint32_t)MI_X64_DIVSS)   ? "divss"
                           : (ins->aux_id == (uint32_t)MI_X64_DIVSD)   ? "divsd"
                           : (ins->aux_id == (uint32_t)MI_X64_UCOMISS) ? "ucomiss" : "ucomisd";
-            if (ins->op == MI_X64_FP_RM) {
-                fmt_mem_base_disp(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.imm);
-            } else {
+            const char *imem = NULL;
+            if (ins->op == MI_X64_FP_RM_IDX) {
                 fmt_mem_idx(mem, sizeof(mem), ins->ops[1].u.preg, ins->ops[2].u.preg,
                             ins->aux_width, ins->ops[3].u.imm);
+                imem = mem;
             }
             fmt_xmm(x0, sizeof(x0), ins->ops[0].u.preg);
             if (use_vex && !is_ucomi) {
-                fprintf(out, "\tv%s %s, %s, %s %s\n", m, x0, x0,
-                        pir_asm_x86_ptr_qual(ins->width), mem);
+                fprintf(out, "\tv%s %s, %s, %s ", m, x0, x0,
+                        pir_asm_x86_ptr_qual(ins->width));
             } else {
-                fprintf(out, "\t%s%s %s, %s %s\n", use_vex ? "v" : "", m, x0,
-                        pir_asm_x86_ptr_qual(ins->width), mem);
+                fprintf(out, "\t%s%s %s, %s ", use_vex ? "v" : "", m, x0,
+                        pir_asm_x86_ptr_qual(ins->width));
             }
+            emit_mem_op(out, target, &ins->ops[1], ins->ops[2].u.imm, imem);
+            fputc('\n', out);
             return;
         }
 

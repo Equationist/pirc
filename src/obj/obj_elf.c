@@ -321,6 +321,9 @@ static uint32_t elf_reloc_type(const ElfArchInfo *ai, PirArch arch,
             case PIR_REL_ABS32:        return R_X86_64_32;
             case PIR_REL_REL32:        return R_X86_64_PC32;
             case PIR_REL_X64_PC32:     *addend_io -= 4; return R_X86_64_PC32;
+            case PIR_REL_X64_PC32_1:   *addend_io -= 5; return R_X86_64_PC32;
+            case PIR_REL_X64_PC32_2:   *addend_io -= 6; return R_X86_64_PC32;
+            case PIR_REL_X64_PC32_4:   *addend_io -= 8; return R_X86_64_PC32;
             case PIR_REL_X64_PLT32:    *addend_io -= 4; return R_X86_64_PLT32;
             case PIR_REL_X64_GOTPCREL: *addend_io -= 4; return R_X86_64_REX_GOTPCRELX;
             case PIR_REL_X64_TPOFF32:  return R_X86_64_TPOFF32;

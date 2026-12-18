@@ -513,6 +513,7 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                 /* x86-64 Mach-O */
                 uint32_t x64_rtype = 0u;
                 uint32_t x64_pcrel = 0u;
+                int64_t  x64_extra = 0;
                 switch ((unsigned)r->kind) {
                     case PIR_REL_ABS64:
                         if (!pir_obj_patch_sec_u64(s, sec_copies[si], r->offset,
@@ -534,6 +535,21 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                         x64_rtype = X86_64_RELOC_SIGNED;
                         x64_pcrel = 1u;
                         goto emit_x64_32;
+                    case PIR_REL_X64_PC32_1:
+                        x64_rtype = X86_64_RELOC_SIGNED_1;
+                        x64_pcrel = 1u;
+                        x64_extra = 1;
+                        goto emit_x64_32;
+                    case PIR_REL_X64_PC32_2:
+                        x64_rtype = X86_64_RELOC_SIGNED_2;
+                        x64_pcrel = 1u;
+                        x64_extra = 2;
+                        goto emit_x64_32;
+                    case PIR_REL_X64_PC32_4:
+                        x64_rtype = X86_64_RELOC_SIGNED_4;
+                        x64_pcrel = 1u;
+                        x64_extra = 4;
+                        goto emit_x64_32;
                     case PIR_REL_X64_GOTPCREL:
                         x64_rtype = X86_64_RELOC_GOT_LOAD;
                         x64_pcrel = 1u;
@@ -541,15 +557,17 @@ bool pir_obj_write_macho(const PirObj *obj, const PirTargetSpec *target, const c
                     case PIR_REL_X64_TLV:
                         x64_rtype = X86_64_RELOC_TLV;
                         x64_pcrel = 1u;
-                    emit_x64_32:
-                        if (r->addend < INT32_MIN || r->addend > INT32_MAX ||
+                    emit_x64_32: {
+                        int64_t patch_val = r->addend - x64_extra;
+                        if (patch_val < INT32_MIN || patch_val > INT32_MAX ||
                             !pir_obj_patch_sec_u32(s, sec_copies[si], r->offset,
-                                                   (uint32_t)(int32_t)r->addend, false)) {
+                                                   (uint32_t)(int32_t)patch_val, false)) {
                             reloc_ok = false;
                             break;
                         }
                         emit_macho_reloc(&rel_bufs[si], addr, msym, x64_pcrel, 2u, 1u, x64_rtype);
                         break;
+                    }
                     default:
                         reloc_ok = false;
                         break;

@@ -21,6 +21,7 @@ void pir_opt_prune_dead_internal_funcs(PirModule *mod);
 /* Individual LIR optimization passes */
 void pir_opt_inline(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3);
+void pir_opt_specialize_fn_ptrs(PirModule *mod, const PirTargetSpec *target, bool o3);
 void pir_opt_ipa_params(PirModule *mod, const PirTargetSpec *target);
 void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
@@ -101,6 +102,7 @@ void       pir_ops_resolve_alias(PirValueId *alias, uint32_t nvals, PirOperand *
 void       pir_fn_apply_val_alias(PirFunction *fn, PirValueId *alias, uint32_t nvals);
 void       pir_inst_clear_spec_flags(PirInst *ins);
 uint32_t   pir_mod_find_func(const PirModule *mod, const PirOperand *sym_op);
+bool       pir_sig_matches_callee(const PirSigDef *sig, const PirFunction *callee);
 uint32_t   pir_scalar_int_bits(PirType ty);
 uint64_t   pir_mask_bits(uint32_t bits);
 int64_t    pir_sext_bits(uint64_t v, uint32_t bits);

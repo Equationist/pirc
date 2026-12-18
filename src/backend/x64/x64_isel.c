@@ -101,6 +101,8 @@ typedef struct {
     int8_t              *memop_fold_op;  /* -1=none, 0/1=operand index of folded LOAD */
     uint32_t            *val_slot_id;    /* UINT32_MAX if not an alloca+disp value */
     int64_t             *val_slot_disp;  /* Constant byte offset from val_slot_id */
+    const char         **val_sym_name;   /* Direct RIP-relative data symbol (NULL if none) */
+    int64_t             *val_sym_disp;   /* Constant byte offset from val_sym_name */
     PirInstId            last_flags_cmp_id;
     uint32_t             cur_mblk;
     MVReg                sret_ptr_vreg;
@@ -246,10 +248,25 @@ static void lookup_symbol_meta(const PirModule *mod, const char *name,
     *out_is_func = sm.is_func; *out_is_tls = sm.is_tls; *out_use_got = sm.use_got;
 }
 
+static bool sym_is_direct_rip(const X64ISelCtx *c, const char *name, int64_t offset) {
+    if (!name || strncmp(name, "__pir_lsda_", 11) == 0) return false;
+    if (offset < -(INT64_C(1) << 29) || offset > (INT64_C(1) << 29)) return false;
+    bool is_func = false, is_tls = false, use_got = false;
+    lookup_symbol_meta(c->mod, name, &is_func, &is_tls, &use_got);
+    return !is_func && !is_tls && !use_got;
+}
+
 static void emit_sym_addr(X64ISelCtx *c, MVReg dst, const char *name, int64_t offset, uint32_t loc) {
     bool is_func = false, is_tls = false, use_got = false;
     lookup_symbol_meta(c->mod, name, &is_func, &is_tls, &use_got);
     if (name && strncmp(name, "__pir_lsda_", 11) == 0) use_got = false;
+
+    if (!use_got && (!is_tls || !pir_target_has_native_tls(c->target)) &&
+        offset >= -(INT64_C(1) << 29) && offset <= (INT64_C(1) << 29)) {
+        emit(c, minst_make_2(MI_X64_SYM_ADDR, 8u, loc,
+            mop_vreg_def(dst), mop_sym(name, offset, is_func, false, false)));
+        return;
+    }
 
     MVReg base = (offset != 0) ? new_gp(c, 8u) : dst;
     if (is_tls && pir_target_has_native_tls(c->target)) {
@@ -897,14 +914,21 @@ static bool try_match_vec_u8_sad(const PirFunction *fn, const uint32_t *val_uses
 }
 
 typedef struct {
-    bool     is_slot;
-    uint32_t slot_id;
-    bool     has_idx;
-    MVReg    base;
-    MVReg    idx;
-    uint8_t  shift;
-    int64_t  disp;
+    bool        is_slot;
+    uint32_t    slot_id;
+    bool        is_sym;
+    const char *sym_name;
+    bool        has_idx;
+    MVReg       base;
+    MVReg       idx;
+    uint8_t     shift;
+    int64_t     disp;
 } X64Addr;
+
+static inline MOperand x64_addr_base_op(const X64Addr *a) {
+    return a->is_sym ? mop_sym(a->sym_name, 0, false, false, false)
+                     : mop_vreg_use(a->base);
+}
 
 static void match_mem_addr(X64ISelCtx *c, const PirOperand *ptr_op, X64Addr *out, uint32_t loc);
 
@@ -920,7 +944,7 @@ static void emit_alu_mem_op(X64ISelCtx *c, MOpcode alu_op, uint8_t w, MVReg dst,
         mi.aux_width = addr->shift;
     } else {
         mi = minst_make_3(MI_X64_ALU_RM, w, loc,
-            mop_vreg_defuse(dst), mop_vreg_use(addr->base), mop_imm(addr->disp));
+            mop_vreg_defuse(dst), x64_addr_base_op(addr), mop_imm(addr->disp));
     }
     mi.aux_id = (uint32_t)alu_op;
     emit(c, mi);
@@ -937,7 +961,7 @@ static void emit_fp_mem_op(X64ISelCtx *c, MOpcode fp_op, uint8_t w, MVReg dst, b
             op0, mop_vreg_use(addr->base), mop_vreg_use(addr->idx), mop_imm(addr->disp));
         mi.aux_width = addr->shift;
     } else {
-        mi = minst_make_3(MI_X64_FP_RM, w, loc, op0, mop_vreg_use(addr->base), mop_imm(addr->disp));
+        mi = minst_make_3(MI_X64_FP_RM, w, loc, op0, x64_addr_base_op(addr), mop_imm(addr->disp));
     }
     mi.aux_id = (uint32_t)fp_op;
     emit(c, mi);
@@ -955,7 +979,7 @@ static void emit_cmp_mem_reg(X64ISelCtx *c, uint8_t w, MVReg reg, bool mem_is_lh
         mi.aux_width = addr->shift;
     } else {
         mi = minst_make_3(MI_X64_CMP_RM, w, loc,
-            mop_vreg_use(reg), mop_vreg_use(addr->base), mop_imm(addr->disp));
+            mop_vreg_use(reg), x64_addr_base_op(addr), mop_imm(addr->disp));
     }
     mi.aux_id = mem_is_lhs ? 1u : 0u;
     emit(c, mi);
@@ -973,7 +997,7 @@ static void emit_cmp_mem_imm(X64ISelCtx *c, uint8_t mb, int64_t simm,
         mi.aux_width = addr->shift;
     } else {
         mi = minst_make_3(MI_X64_CMP_MI, mb, loc,
-            mop_imm(simm), mop_vreg_use(addr->base), mop_imm(addr->disp));
+            mop_imm(simm), x64_addr_base_op(addr), mop_imm(addr->disp));
     }
     emit(c, mi);
 }
@@ -2456,12 +2480,26 @@ static void match_mem_addr(X64ISelCtx *c, const PirOperand *ptr_op, X64Addr *out
     out->base    = MVREG_NONE;
     out->idx     = MVREG_NONE;
 
+    if (ptr_op->kind == PIR_OPER_SYM &&
+        sym_is_direct_rip(c, ptr_op->u.sym.name, ptr_op->u.sym.offset)) {
+        out->is_sym   = true;
+        out->sym_name = ptr_op->u.sym.name;
+        out->disp     = ptr_op->u.sym.offset;
+        return;
+    }
+
     if (ptr_op->kind == PIR_OPER_VAL) {
         PirValueId vid = ptr_op->u.val;
         if (vid < c->fn->values.len && c->val_slot_id[vid] != UINT32_MAX) {
             out->is_slot = true;
             out->slot_id = c->val_slot_id[vid];
             out->disp    = c->val_slot_disp[vid];
+            return;
+        }
+        if (vid < c->fn->values.len && c->val_sym_name[vid] != NULL) {
+            out->is_sym   = true;
+            out->sym_name = c->val_sym_name[vid];
+            out->disp     = c->val_sym_disp[vid];
             return;
         }
         const PirValueDef *vd = &c->fn->values.data[vid];
@@ -4279,6 +4317,15 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     mop_imm(c->val_slot_disp[inst->results[0]])));
                 return true;
             }
+            /* Direct [rip + sym + disp] LEA when rooted at a direct non-TLS global symbol! */
+            if (inst->results[0] != PIR_INVALID_ID &&
+                c->val_sym_name[inst->results[0]] != NULL) {
+                emit(c, minst_make_2(MI_X64_SYM_ADDR, 8u, loc,
+                    mop_vreg_def(dst0),
+                    mop_sym(c->val_sym_name[inst->results[0]],
+                            c->val_sym_disp[inst->results[0]], false, false, false)));
+                return true;
+            }
             MVReg base = mat_op(c, &inst->operands[0], loc);
             if (inst->operands[1].kind == PIR_OPER_IMM_INT) {
                 int64_t off = (inst->ty.u.scalar == PIR_SCALAR_I32)
@@ -4349,7 +4396,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 emit(c, ld);
             } else {
                 MInst ld = minst_make_3(is_fp ? MI_X64_MOVX_RM : MI_X64_MOV_RM, mb, loc,
-                    mop_vreg_def(dst0), mop_vreg_use(addr.base), mop_imm(addr.disp));
+                    mop_vreg_def(dst0), x64_addr_base_op(&addr), mop_imm(addr.disp));
                 ld.is_signed = (sext_mode != 0u);
                 ld.aux_lane2 = (sext_mode == 2u) ? 8u : 0u;
                 emit(c, ld);
@@ -4380,7 +4427,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                         emit(c, st);
                     } else {
                         emit(c, minst_make_3(MI_X64_MOV_MI, mb, loc,
-                            mop_imm(simm), mop_vreg_use(addr.base), mop_imm(addr.disp)));
+                            mop_imm(simm), x64_addr_base_op(&addr), mop_imm(addr.disp)));
                     }
                     return true;
                 }
@@ -4397,7 +4444,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                 emit(c, st);
             } else {
                 emit(c, minst_make_3(is_fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, mb, loc,
-                    mop_vreg_use(val), mop_vreg_use(addr.base), mop_imm(addr.disp)));
+                    mop_vreg_use(val), x64_addr_base_op(&addr), mop_imm(addr.disp)));
             }
             return true;
         }
@@ -4554,7 +4601,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                 mop_imm(src_a.disp + off)));
                         } else {
                             emit(c, minst_make_3(fp ? MI_X64_MOVX_RM : MI_X64_MOV_RM, w, loc,
-                                mop_vreg_def(tv), mop_vreg_use(src_a.base),
+                                mop_vreg_def(tv), x64_addr_base_op(&src_a),
                                 mop_imm(src_a.disp + off)));
                         }
                         if (dst_a.is_slot) {
@@ -4563,7 +4610,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                 mop_imm(dst_a.disp + off)));
                         } else {
                             emit(c, minst_make_3(fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, w, loc,
-                                mop_vreg_use(tv), mop_vreg_use(dst_a.base),
+                                mop_vreg_use(tv), x64_addr_base_op(&dst_a),
                                 mop_imm(dst_a.disp + off)));
                         }
                         cur += w;
@@ -4595,7 +4642,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                 mop_imm(src_a.disp + coff[k])));
                         } else {
                             emit(c, minst_make_3(fp ? MI_X64_MOVX_RM : MI_X64_MOV_RM, cw[k], loc,
-                                mop_vreg_def(tv[k]), mop_vreg_use(src_a.base),
+                                mop_vreg_def(tv[k]), x64_addr_base_op(&src_a),
                                 mop_imm(src_a.disp + coff[k])));
                         }
                     }
@@ -4607,7 +4654,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                 mop_imm(dst_a.disp + coff[k])));
                         } else {
                             emit(c, minst_make_3(fp ? MI_X64_MOVX_MR : MI_X64_MOV_MR, cw[k], loc,
-                                mop_vreg_use(tv[k]), mop_vreg_use(dst_a.base),
+                                mop_vreg_use(tv[k]), x64_addr_base_op(&dst_a),
                                 mop_imm(dst_a.disp + coff[k])));
                         }
                     }
@@ -4639,7 +4686,7 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                     mop_vreg_use(vv), mop_slot(dst_a.slot_id), mop_imm(off)));
                             } else {
                                 emit(c, minst_make_3(MI_X64_MOVX_MR, 16u, loc,
-                                    mop_vreg_use(vv), mop_vreg_use(dst_a.base), mop_imm(off)));
+                                    mop_vreg_use(vv), x64_addr_base_op(&dst_a), mop_imm(off)));
                             }
                         } else if (imm_ok) {
                             int64_t simm = (w == 1u) ? (int64_t)(int8_t)rep
@@ -4651,14 +4698,14 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                                     mop_imm(simm), mop_slot(dst_a.slot_id), mop_imm(off)));
                             } else {
                                 emit(c, minst_make_3(MI_X64_MOV_MI, w, loc,
-                                    mop_imm(simm), mop_vreg_use(dst_a.base), mop_imm(off)));
+                                    mop_imm(simm), x64_addr_base_op(&dst_a), mop_imm(off)));
                             }
                         } else if (dst_a.is_slot) {
                             emit(c, minst_make_3(MI_STORE_SLOT, w, loc,
                                 mop_vreg_use(fv), mop_slot(dst_a.slot_id), mop_imm(off)));
                         } else {
                             emit(c, minst_make_3(MI_X64_MOV_MR, w, loc,
-                                mop_vreg_use(fv), mop_vreg_use(dst_a.base), mop_imm(off)));
+                                mop_vreg_use(fv), x64_addr_base_op(&dst_a), mop_imm(off)));
                         }
                         cur += w;
                         rem -= w;
@@ -4668,6 +4715,10 @@ static bool isel_inst(X64ISelCtx *c, PirInstId iid, PirBlockId cur_pir_blk) {
                     if (dst_a.is_slot) {
                         emit(c, minst_make_3(MI_FRAME_ADDR, 8u, loc,
                             mop_vreg_def(dst0), mop_slot(dst_a.slot_id), mop_imm(dst_a.disp)));
+                    } else if (dst_a.is_sym) {
+                        emit(c, minst_make_2(MI_X64_SYM_ADDR, 8u, loc,
+                            mop_vreg_def(dst0),
+                            mop_sym(dst_a.sym_name, dst_a.disp, false, false, false)));
                     } else if (dst_a.disp != 0) {
                         emit(c, minst_make_3(MI_X64_LEA, 8u, loc,
                             mop_vreg_def(dst0), mop_vreg_use(dst_a.base), mop_imm(dst_a.disp)));
@@ -5106,9 +5157,10 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
         }
     }
 
-    /* Pass 1: Pre-allocate ALLOCA_PTR stack slots and propagate (slot_id, disp32) through
-     * constant ptr_add chains in RPO order so local loads/stores/inline-memops address
-     * [rbp + slot_off + disp] directly with zero LEA overhead. */
+    /* Pass 1: Pre-allocate ALLOCA_PTR stack slots and track direct RIP-relative data
+     * globals, propagating constant ptr_add offsets in RPO order so local and global
+     * loads/stores/inline-memops address [rbp + slot_off + disp] or [rip + sym + disp]
+     * directly with zero LEA overhead. */
     for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
         const PirBlock *blk = &fn->blocks.data[cfg->rpo[ri]];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -5117,18 +5169,43 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                 uint32_t sid = mfunc_add_slot(c->mf, ins->imm_u64, ins->align, false);
                 c->val_slot_id[ins->results[0]]   = sid;
                 c->val_slot_disp[ins->results[0]] = 0;
+            } else if (ins->op == PIR_OP_ADDR && ins->results[0] != PIR_INVALID_ID &&
+                       ins->operand_count == 1u && ins->operands[0].kind == PIR_OPER_SYM &&
+                       sym_is_direct_rip(c, ins->operands[0].u.sym.name,
+                                         ins->operands[0].u.sym.offset)) {
+                c->val_sym_name[ins->results[0]] = ins->operands[0].u.sym.name;
+                c->val_sym_disp[ins->results[0]] = ins->operands[0].u.sym.offset;
             } else if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID &&
-                       ins->operands[0].kind == PIR_OPER_VAL &&
                        ins->operands[1].kind == PIR_OPER_IMM_INT) {
-                PirValueId bv = ins->operands[0].u.val;
-                if (bv < fn->values.len && c->val_slot_id[bv] != UINT32_MAX) {
-                    int64_t off = (ins->ty.u.scalar == PIR_SCALAR_I32)
-                                  ? (int64_t)(int32_t)pir_isel_eval_imm_u64(&ins->operands[1])
-                                  : (int64_t)pir_isel_eval_imm_u64(&ins->operands[1]);
-                    int64_t total = c->val_slot_disp[bv] + off;
-                    if (total >= INT32_MIN && total <= INT32_MAX) {
-                        c->val_slot_id[ins->results[0]]   = c->val_slot_id[bv];
-                        c->val_slot_disp[ins->results[0]] = total;
+                int64_t off = (ins->ty.u.scalar == PIR_SCALAR_I32)
+                              ? (int64_t)(int32_t)pir_isel_eval_imm_u64(&ins->operands[1])
+                              : (int64_t)pir_isel_eval_imm_u64(&ins->operands[1]);
+                if (ins->operands[0].kind == PIR_OPER_VAL) {
+                    PirValueId bv = ins->operands[0].u.val;
+                    if (bv < fn->values.len && c->val_slot_id[bv] != UINT32_MAX) {
+                        if (off >= INT32_MIN && off <= INT32_MAX) {
+                            int64_t total = c->val_slot_disp[bv] + off;
+                            if (total >= INT32_MIN && total <= INT32_MAX) {
+                                c->val_slot_id[ins->results[0]]   = c->val_slot_id[bv];
+                                c->val_slot_disp[ins->results[0]] = total;
+                            }
+                        }
+                    } else if (bv < fn->values.len && c->val_sym_name[bv] != NULL &&
+                               off >= -(INT64_C(1) << 29) && off <= (INT64_C(1) << 29)) {
+                        int64_t total = c->val_sym_disp[bv] + off;
+                        if (total >= -(INT64_C(1) << 29) && total <= (INT64_C(1) << 29)) {
+                            c->val_sym_name[ins->results[0]] = c->val_sym_name[bv];
+                            c->val_sym_disp[ins->results[0]] = total;
+                        }
+                    }
+                } else if (ins->operands[0].kind == PIR_OPER_SYM &&
+                           sym_is_direct_rip(c, ins->operands[0].u.sym.name,
+                                             ins->operands[0].u.sym.offset) &&
+                           off >= -(INT64_C(1) << 29) && off <= (INT64_C(1) << 29)) {
+                    int64_t total = ins->operands[0].u.sym.offset + off;
+                    if (total >= -(INT64_C(1) << 29) && total <= (INT64_C(1) << 29)) {
+                        c->val_sym_name[ins->results[0]] = ins->operands[0].u.sym.name;
+                        c->val_sym_disp[ins->results[0]] = total;
                     }
                 }
             }
@@ -5136,20 +5213,27 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
     }
 
     uint32_t *slot_ok_uses     = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
+    uint32_t *sym_ok_uses      = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
     uint32_t *const_pa_ok_uses = (uint32_t *)calloc((size_t)fn->values.len + 1u, sizeof(uint32_t));
     bool     *const_pa_memop   = (bool *)calloc((size_t)fn->values.len + 1u, sizeof(bool));
-    if (!slot_ok_uses || !const_pa_ok_uses || !const_pa_memop) abort();
+    if (!slot_ok_uses || !sym_ok_uses || !const_pa_ok_uses || !const_pa_memop) abort();
 
     for (uint32_t ri = 0u; ri < cfg->rpo_len; ++ri) {
         const PirBlock *blk = &fn->blocks.data[cfg->rpo[ri]];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
             if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID &&
-                c->val_slot_id[ins->results[0]] != UINT32_MAX &&
                 ins->operands[0].kind == PIR_OPER_VAL) {
-                /* Non-fused child ptr_add emits MI_FRAME_ADDR directly without parent vreg! */
-                slot_ok_uses[ins->operands[0].u.val]++;
-                continue;
+                if (c->val_slot_id[ins->results[0]] != UINT32_MAX) {
+                    /* Non-fused child ptr_add emits MI_FRAME_ADDR directly without parent vreg! */
+                    slot_ok_uses[ins->operands[0].u.val]++;
+                    continue;
+                }
+                if (c->val_sym_name[ins->results[0]] != NULL) {
+                    /* Non-fused child ptr_add emits MI_X64_SYM_ADDR directly without parent vreg! */
+                    sym_ok_uses[ins->operands[0].u.val]++;
+                    continue;
+                }
             }
             if (ins->op == PIR_OP_LOAD || ins->op == PIR_OP_STORE) {
                 const PirOperand *pop = (ins->op == PIR_OP_LOAD) ? &ins->operands[0] : &ins->operands[1];
@@ -5157,6 +5241,8 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                     PirValueId pv = pop->u.val;
                     if (c->val_slot_id[pv] != UINT32_MAX) {
                         slot_ok_uses[pv]++;
+                    } else if (c->val_sym_name[pv] != NULL) {
+                        sym_ok_uses[pv]++;
                     } else {
                         const PirValueDef *vd = &fn->values.data[pv];
                         if (vd->def_inst != PIR_INVALID_ID) {
@@ -5164,7 +5250,8 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                             if (pa->op == PIR_OP_PTR_ADD &&
                                 pa->operands[0].kind == PIR_OPER_VAL &&
                                 pa->operands[1].kind == PIR_OPER_IMM_INT &&
-                                c->val_slot_id[pa->operands[0].u.val] == UINT32_MAX) {
+                                c->val_slot_id[pa->operands[0].u.val] == UINT32_MAX &&
+                                c->val_sym_name[pa->operands[0].u.val] == NULL) {
                                 int64_t off = (pa->ty.u.scalar == PIR_SCALAR_I32)
                                               ? (int64_t)(int32_t)pir_isel_eval_imm_u64(&pa->operands[1])
                                               : (int64_t)pir_isel_eval_imm_u64(&pa->operands[1]);
@@ -5188,6 +5275,8 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                         if (c->val_slot_disp[pv] <= (int64_t)INT32_MAX - 256) {
                             slot_ok_uses[pv]++;
                         }
+                    } else if (c->val_sym_name[pv] != NULL) {
+                        sym_ok_uses[pv]++;
                     } else {
                         const PirValueDef *vd = &fn->values.data[pv];
                         if (vd->def_inst != PIR_INVALID_ID) {
@@ -5195,7 +5284,8 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                             if (pa->op == PIR_OP_PTR_ADD &&
                                 pa->operands[0].kind == PIR_OPER_VAL &&
                                 pa->operands[1].kind == PIR_OPER_IMM_INT &&
-                                c->val_slot_id[pa->operands[0].u.val] == UINT32_MAX) {
+                                c->val_slot_id[pa->operands[0].u.val] == UINT32_MAX &&
+                                c->val_sym_name[pa->operands[0].u.val] == NULL) {
                                 int64_t off = (pa->ty.u.scalar == PIR_SCALAR_I32)
                                               ? (int64_t)(int32_t)pir_isel_eval_imm_u64(&pa->operands[1])
                                               : (int64_t)pir_isel_eval_imm_u64(&pa->operands[1]);
@@ -5221,8 +5311,15 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                 c->val_uses[ins->results[0]] > 0u &&
                 slot_ok_uses[ins->results[0]] == c->val_uses[ins->results[0]]) {
                 c->inst_fused[iid] = true;
+            } else if ((ins->op == PIR_OP_ADDR || ins->op == PIR_OP_PTR_ADD) &&
+                       ins->results[0] != PIR_INVALID_ID &&
+                       c->val_sym_name[ins->results[0]] != NULL &&
+                       c->val_uses[ins->results[0]] > 0u &&
+                       sym_ok_uses[ins->results[0]] == c->val_uses[ins->results[0]]) {
+                c->inst_fused[iid] = true;
             } else if (ins->op == PIR_OP_PTR_ADD && ins->results[0] != PIR_INVALID_ID &&
                        c->val_slot_id[ins->results[0]] == UINT32_MAX &&
+                       c->val_sym_name[ins->results[0]] == NULL &&
                        ins->operands[0].kind == PIR_OPER_VAL &&
                        ins->operands[1].kind == PIR_OPER_IMM_INT &&
                        c->val_uses[ins->results[0]] > 0u &&
@@ -5232,6 +5329,7 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
         }
     }
     free(slot_ok_uses);
+    free(sym_ok_uses);
     free(const_pa_ok_uses);
 
     bool     *is_fusion_root = (bool *)calloc((size_t)fn->insts.len + 1u, sizeof(bool));
@@ -5533,6 +5631,7 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
             } else if (ins->op == PIR_OP_PTR_ADD && c->inst_fused[iid] &&
                        ins->results[0] != PIR_INVALID_ID &&
                        c->val_slot_id[ins->results[0]] == UINT32_MAX &&
+                       c->val_sym_name[ins->results[0]] == NULL &&
                        !const_pa_memop[ins->results[0]] &&
                        ins->operands[0].kind == PIR_OPER_VAL &&
                        ins->operands[1].kind == PIR_OPER_IMM_INT) {
@@ -5645,7 +5744,8 @@ static void analyze_fusion(X64ISelCtx *c, const PirCfg *cfg) {
                 pa->results[0] == PIR_INVALID_ID || blk_uses[pa->results[0]] == 0u ||
                 pa->operands[0].kind != PIR_OPER_VAL) continue;
             PirValueId bv = pa->operands[0].u.val;
-            if (c->val_uses[bv] != 1u || c->val_slot_id[bv] != UINT32_MAX) continue;
+            if (c->val_uses[bv] != 1u || c->val_slot_id[bv] != UINT32_MAX ||
+                c->val_sym_name[bv] != NULL) continue;
             const PirValueDef *bvd = &fn->values.data[bv];
             if (bvd->def_inst == PIR_INVALID_ID || bvd->def_block != bid ||
                 c->inst_fused[bvd->def_inst] || is_fusion_root[bvd->def_inst]) continue;
@@ -5716,8 +5816,11 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     ctx.memop_fold_op = (int8_t *)malloc(((size_t)fn->insts.len + 1u) * sizeof(int8_t));
     ctx.val_slot_id   = (uint32_t *)malloc(((size_t)fn->values.len + 1u) * sizeof(uint32_t));
     ctx.val_slot_disp = (int64_t *)calloc((size_t)fn->values.len + 1u, sizeof(int64_t));
+    ctx.val_sym_name  = (const char **)calloc((size_t)fn->values.len + 1u, sizeof(const char *));
+    ctx.val_sym_disp  = (int64_t *)calloc((size_t)fn->values.len + 1u, sizeof(int64_t));
     if (!ctx.val_vreg || !ctx.pir_to_mblk || !ctx.val_uses || !ctx.inst_fused ||
-        !ctx.load_sign_ext || !ctx.memop_fold_op || !ctx.val_slot_id || !ctx.val_slot_disp) abort();
+        !ctx.load_sign_ext || !ctx.memop_fold_op || !ctx.val_slot_id || !ctx.val_slot_disp ||
+        !ctx.val_sym_name || !ctx.val_sym_disp) abort();
     memset(ctx.memop_fold_op, -1, ((size_t)fn->insts.len + 1u) * sizeof(int8_t));
     for (uint32_t v = 0u; v <= fn->values.len; ++v) ctx.val_slot_id[v] = UINT32_MAX;
 
@@ -5850,6 +5953,8 @@ bool pir_x64_isel_func(const PirModule *mod, const PirFunction *fn, uint32_t fn_
     free(ctx.memop_fold_op);
     free(ctx.val_slot_id);
     free(ctx.val_slot_disp);
+    free(ctx.val_sym_name);
+    free(ctx.val_sym_disp);
     pir_cfg_destroy(&cfg);
     return ok && !pir_diag_has_errors(diag);
 }
