@@ -19,7 +19,7 @@ jobs:
     name: Build macOS ARM64
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Determine version
         id: ver
@@ -101,7 +101,7 @@ jobs:
           chmod -R u+w "$FULL"
 
       - name: Upload macOS ARM64 tarballs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pirc-macos-arm64
           path: |
@@ -112,7 +112,7 @@ jobs:
     name: Build Linux x86_64 (static musl)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Ensure clang is installed
         run: |
@@ -216,7 +216,7 @@ jobs:
           chmod -R u+w "$FULL"
 
       - name: Upload Linux x86_64 tarballs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pirc-linux-x64
           path: |
@@ -232,7 +232,7 @@ jobs:
       contents: write
     steps:
       - name: Download release tarballs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -234,13 +234,13 @@ EOF
     RT_W="$WORK/rt"
     mkdir -p "$RT_W"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
+        -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
         -c "$ROOT/runtime/pir_rt.c" -o "$RT_W/pir_rt_static.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 $OPT \
         -c "$ROOT/runtime/pir_os_posix.c" -o "$RT_W/pir_os_static.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
-        -fno-stack-protector -fPIC -std=c99 $OPT \
+        -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
         -c "$ROOT/runtime/pir_rt.c" -o "$RT_W/pir_rt_pic.o"
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -fPIC -std=c99 $OPT \
