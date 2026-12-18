@@ -17,12 +17,7 @@
  *                         (on PPC64: [0..655] jmp_buf, [656] exc, [664] prev, matching pir_rt.c)
  */
 
-#define _XOPEN_SOURCE 700
-
 #include <ctype.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -31,10 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../common/pir_rt_common.h"
 
 /* ------------------------------------------------------------------------- */
 /* Layout constants (matching upstream Blaise runtime.*)                      */
@@ -57,6 +51,9 @@ typedef void (*TFieldCleanupProc)(void *self);
 typedef void (*TDynElemHook)(void *data, int64_t count, int32_t retain);
 typedef void *(*TAttrThunk)(void);
 typedef void (*TRuntimeErrHook)(void);
+typedef void (*TConvertErrHook)(void *s);
+typedef void *(*TExcMessageHook)(void *obj);
+typedef void (*TProgramTeardownProc)(void);
 
 /* ------------------------------------------------------------------------- */
 /* Forward declarations                                                       */
@@ -135,31 +132,77 @@ void _BlaiseInit(void) {
     /* Portable C runtime requires no special arena boot. */
 }
 
-void *_BlaiseGetMem(int64_t size) {
-    if (size <= 0) size = 1;
-    void *p = malloc((size_t)size);
+static void write_all(int32_t fd, const char *buf, int64_t len) {
+    while (len > 0) {
+        int64_t w = __pir_os_fd_write(fd, buf, len);
+        if (w <= 0) break;
+        buf += w;
+        len -= w;
+    }
+}
+
+static void write_err_cstr(const char *s) {
+    if (s != NULL) {
+        size_t n = strlen(s);
+        if (n > 0) write_all(PIR_FD_STDERR, s, (int64_t)n);
+    }
+}
+
+static void *blaise_xalloc(int64_t n) {
+    int64_t req = n > 0 ? n : 1;
+    void *p = __pir_os_alloc(req);
     if (!p) {
-        fprintf(stderr, "blaise-pir: out of memory (%lld bytes)\n", (long long)size);
-        abort();
+        char msg[96];
+        int len = snprintf(msg, sizeof(msg),
+                           "blaise-pir: out of memory (alloc %" PRId64 " bytes)\n", n);
+        if (len > 0) write_all(PIR_FD_STDERR, msg, (int64_t)len);
+        __pir_os_abort();
     }
     return p;
 }
 
+static void *blaise_xcalloc(int64_t count, int64_t sz) {
+    int64_t c = (count > 0 && sz > 0) ? count : 1;
+    int64_t s = (count > 0 && sz > 0) ? sz : 1;
+    void *p = __pir_os_calloc(c, s);
+    if (!p) {
+        char msg[96];
+        int len = snprintf(msg, sizeof(msg),
+                           "blaise-pir: out of memory (calloc %" PRId64 " x %" PRId64 ")\n",
+                           count, sz);
+        if (len > 0) write_all(PIR_FD_STDERR, msg, (int64_t)len);
+        __pir_os_abort();
+    }
+    return p;
+}
+
+static void *blaise_xrealloc(void *ptr, int64_t n) {
+    int64_t req = n > 0 ? n : 1;
+    void *p = __pir_os_realloc(ptr, req);
+    if (!p) {
+        char msg[96];
+        int len = snprintf(msg, sizeof(msg),
+                           "blaise-pir: out of memory (realloc %" PRId64 " bytes)\n", n);
+        if (len > 0) write_all(PIR_FD_STDERR, msg, (int64_t)len);
+        __pir_os_abort();
+    }
+    return p;
+}
+
+void *_BlaiseGetMem(int64_t size) {
+    return blaise_xalloc(size);
+}
+
 void _BlaiseFreeMem(void *ptr) {
-    free(ptr);
+    __pir_os_free(ptr);
 }
 
 void *_BlaiseReallocMem(void *ptr, int64_t new_size) {
     if (new_size <= 0) {
-        free(ptr);
+        __pir_os_free(ptr);
         return NULL;
     }
-    void *p = realloc(ptr, (size_t)new_size);
-    if (!p) {
-        fprintf(stderr, "blaise-pir: out of memory in realloc (%lld bytes)\n", (long long)new_size);
-        abort();
-    }
-    return p;
+    return blaise_xrealloc(ptr, new_size);
 }
 
 void _BlaiseMove(void *src, void *dst, int64_t n) {
@@ -192,7 +235,7 @@ static void *str_alloc(int64_t len) {
     memset(raw, 0, STR_HDR_SIZE);
     char *data = raw + STR_HDR_SIZE;
     *str_cap_ptr(data) = cap;
-    *str_rc_ptr(data)  = 1;
+    *str_rc_ptr(data)  = 0; /* unowned, matching upstream StrAlloc contract */
     *str_len_ptr(data) = len;
     data[len] = '\0';
     return data;
@@ -226,7 +269,7 @@ void _StringRelease(void *ptr) {
     if (ptr == NULL) return;
     int32_t *rc = str_rc_ptr(ptr);
     if (*rc < 0) return; /* immortal */
-    if (_AtomicSubInt32(rc, 1) == 1) {
+    if (_AtomicSubInt32(rc, 1) <= 1) {
         _BlaiseFreeMem((char *)ptr - STR_HDR_SIZE);
     }
 }
@@ -242,6 +285,7 @@ void *_StringUnique(void *s) {
     if (rc == 1) return s;
     int64_t len = *str_len_ptr(s);
     void *copy = _StringFromBuf((const char *)s, len);
+    if (copy != NULL) *str_rc_ptr(copy) = 1; /* caller's slot owns this ref */
     _StringRelease(s);
     return copy;
 }
@@ -307,57 +351,43 @@ int32_t _StringSameText(void *s1, void *s2) {
 
 void *_StringCopy(void *s, int64_t from, int64_t count) {
     int64_t len = _StringLength(s);
-    if (len == 0 || count <= 0) return NULL;
-    if (from < 0) {
-        count += from;
-        from = 0;
-    }
-    if (from >= len || count <= 0) return NULL;
-    if (count > len - from) count = len - from;
+    if (from < 0) from = 0;
+    if (len == 0 || from >= len || count == 0) return NULL;
+    if (count < 0 || count > len - from) count = len - from;
     return _StringFromBuf((const char *)s + from, count);
 }
 
 void *_StringDelete(void *s, int64_t idx, int64_t count) {
     int64_t len = _StringLength(s);
-    if (len == 0 || count <= 0 || idx >= len) return s;
-    if (idx < 0) {
-        count += idx;
-        idx = 0;
+    if (len == 0 || count <= 0 || idx < 0 || idx >= len) {
+        return len > 0 ? _StringFromBuf((const char *)s, len) : NULL;
     }
-    if (count <= 0) return s;
     if (count > len - idx) count = len - idx;
     int64_t new_len = len - count;
-    void *out = NULL;
-    if (new_len > 0) {
-        char *buf = (char *)str_alloc(new_len);
-        if (idx > 0) memcpy(buf, s, (size_t)idx);
-        if (idx + count < len) memcpy(buf + idx, (const char *)s + idx + count, (size_t)(len - idx - count));
-        buf[new_len] = '\0';
-        out = buf;
-    }
-    _StringRelease(s);
-    return out;
+    if (new_len <= 0) return NULL;
+    char *buf = (char *)str_alloc(new_len);
+    if (idx > 0) memcpy(buf, s, (size_t)idx);
+    if (idx + count < len) memcpy(buf + idx, (const char *)s + idx + count, (size_t)(len - idx - count));
+    buf[new_len] = '\0';
+    return buf;
 }
 
 void *_StringSetLength(void *s, int64_t n) {
-    if (n <= 0) {
-        _StringRelease(s);
-        return NULL;
-    }
+    if (n <= 0) return NULL;
     int64_t old_len = _StringLength(s);
     char *out = (char *)str_alloc(n);
     int64_t copy_len = old_len < n ? old_len : n;
     if (copy_len > 0) memcpy(out, s, (size_t)copy_len);
     if (n > copy_len) memset(out + copy_len, 0, (size_t)(n - copy_len));
     out[n] = '\0';
-    _StringRelease(s);
     return out;
 }
 
 int64_t _StringPosEx(void *sub, void *s, int64_t start_pos) {
     int64_t slen = _StringLength(s);
     int64_t nlen = _StringLength(sub);
-    if (nlen == 0 || slen == 0 || nlen > slen) return -1;
+    if (nlen == 0) return 0;
+    if (slen == 0 || nlen > slen) return -1;
     if (start_pos < 0) start_pos = 0;
     if (start_pos > slen - nlen) return -1;
     const char *hay = (const char *)s;
@@ -420,8 +450,60 @@ void *_UInt64ToStr(uint64_t n) {
     return _StringFromBuf(buf, len);
 }
 
-static TRuntimeErrHook g_conv_err_hook = NULL;
-void _SetConvertErrorHook(void *hook) { g_conv_err_hook = (TRuntimeErrHook)hook; }
+static TConvertErrHook g_conv_err_hook = NULL;
+void _SetConvertErrorHook(void *hook) { g_conv_err_hook = (TConvertErrHook)hook; }
+
+uint8_t _ParseWholeInt(void *s, int32_t abits, uint8_t aunsigned, uint64_t *avalue) {
+    if (avalue != NULL) *avalue = 0;
+    int64_t len = _StringLength(s);
+    if (len == 0 || s == NULL || abits <= 0) return 0;
+    const unsigned char *data = (const unsigned char *)s;
+    int64_t i = 0;
+    int neg = 0;
+    if (data[0] == '-') {
+        if (aunsigned) return 0;
+        neg = 1;
+        i = 1;
+    } else if (data[0] == '+') {
+        i = 1;
+    }
+    uint64_t base = 10u;
+    if (i < len && data[i] == '$') {
+        base = 16u;
+        i++;
+    } else if (i + 1 < len && data[i] == '0' && (data[i + 1] == 'x' || data[i + 1] == 'X')) {
+        base = 16u;
+        i += 2;
+    }
+    if (i >= len) return 0;
+    uint64_t mask = (abits >= 64) ? UINT64_MAX : ((UINT64_C(1) << abits) - UINT64_C(1));
+    uint64_t limit;
+    if (base == 16u || aunsigned) {
+        limit = mask;
+    } else if (neg) {
+        limit = UINT64_C(1) << (abits - 1);
+    } else {
+        limit = (UINT64_C(1) << (abits - 1)) - UINT64_C(1);
+    }
+    uint64_t mag = 0u;
+    while (i < len) {
+        unsigned char c = data[i];
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (base == 16u && c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else if (base == 16u && c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else return 0;
+        if (mag > (limit - d) / base) return 0;
+        mag = mag * base + d;
+        i++;
+    }
+    if (base == 16u && !aunsigned && abits < 64 && (((mag >> (abits - 1)) & UINT64_C(1)) == UINT64_C(1))) {
+        mag |= ~mask;
+    }
+    if (neg) mag = (uint64_t)0 - mag;
+    if (avalue != NULL) *avalue = mag;
+    return 1;
+}
 
 int32_t _StrToInt(void *s) {
     if (s == NULL) return 0;
@@ -434,29 +516,17 @@ int64_t _StrToInt64(void *s) {
 }
 
 int32_t _StrToIntChecked(void *s) {
-    if (s == NULL) {
-        if (g_conv_err_hook) g_conv_err_hook();
-        return 0;
-    }
-    char *end = NULL;
-    long v = strtol((const char *)s, &end, 10);
-    if (end == (const char *)s || *end != '\0') {
-        if (g_conv_err_hook) g_conv_err_hook();
-    }
-    return (int32_t)v;
+    uint64_t v = 0;
+    if (_ParseWholeInt(s, 32, 0, &v)) return (int32_t)v;
+    if (g_conv_err_hook) g_conv_err_hook(s);
+    return _StrToInt(s);
 }
 
 int64_t _StrToInt64Checked(void *s) {
-    if (s == NULL) {
-        if (g_conv_err_hook) g_conv_err_hook();
-        return 0;
-    }
-    char *end = NULL;
-    long long v = strtoll((const char *)s, &end, 10);
-    if (end == (const char *)s || *end != '\0') {
-        if (g_conv_err_hook) g_conv_err_hook();
-    }
-    return (int64_t)v;
+    uint64_t v = 0;
+    if (_ParseWholeInt(s, 64, 0, &v)) return (int64_t)v;
+    if (g_conv_err_hook) g_conv_err_hook(s);
+    return _StrToInt64(s);
 }
 
 void *_DoubleToStr(double v) {
@@ -597,20 +667,42 @@ void *_StringFormatN(void *fmt_ptr, void *args_ptr, int32_t count) {
         int64_t tag = (ai < count && args) ? args[ai * 2] : 0;
         int64_t val = (ai < count && args) ? args[ai * 2 + 1] : 0;
         ++ai;
-        if (spec == 'd' || spec == 'D' || spec == 'u' || spec == 'x' || spec == 'X') {
+        if (spec == 'd' || spec == 'D' || spec == 'u' || spec == 'U' || spec == 'x' || spec == 'X') {
             int n;
-            if (spec == 'x') n = snprintf(tmp, sizeof(tmp), "%" PRIx64, (uint64_t)val);
-            else if (spec == 'X') n = snprintf(tmp, sizeof(tmp), "%" PRIX64, (uint64_t)val);
-            else if (spec == 'u') n = snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)val);
+            /* Blaise / FPC Format: both %x and %X emit upper-case hex digits. */
+            if (spec == 'x' || spec == 'X') n = snprintf(tmp, sizeof(tmp), "%" PRIX64, (uint64_t)val);
+            else if (spec == 'u' || spec == 'U') n = snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)val);
             else n = snprintf(tmp, sizeof(tmp), "%" PRId64, val);
             if (n < 0) plen = 0;
             else if ((size_t)n >= sizeof(tmp)) plen = sizeof(tmp) - 1;
             else plen = (size_t)n;
+            /* Precision on integer conversions = minimum digit count, zero-padded after sign */
+            if (prec > 0 && plen > 0) {
+                size_t sign = (tmp[0] == '-') ? 1u : 0u;
+                size_t digits = plen - sign;
+                if ((size_t)prec > digits) {
+                    size_t zpad = (size_t)prec - digits;
+                    size_t new_len = plen + zpad;
+                    if (new_len < sizeof(tmp)) {
+                        memmove(tmp + sign + zpad, tmp + sign, digits + 1u);
+                        memset(tmp + sign, '0', zpad);
+                        plen = new_len;
+                    } else {
+                        dyn_piece = (char *)_BlaiseGetMem((int64_t)new_len + 1);
+                        if (sign) dyn_piece[0] = tmp[0];
+                        memset(dyn_piece + sign, '0', zpad);
+                        memcpy(dyn_piece + sign + zpad, tmp + sign, digits + 1u);
+                        piece = dyn_piece;
+                        plen = new_len;
+                    }
+                }
+            }
         } else if (spec == 's' || spec == 'S') {
             void *sp = (void *)(uintptr_t)val;
             if (sp != NULL && tag == 1) {
                 piece = (const char *)sp;
                 plen = (size_t)_StringLength(sp);
+                if (prec >= 0 && (size_t)prec < plen) plen = (size_t)prec;
             } else {
                 piece = "";
                 plen = 0;
@@ -655,11 +747,15 @@ void *_StringFormatVarRecs(void *fmt_ptr, void *varrecs, int32_t count) {
         uint8_t vtype = vr[i * 16];
         int64_t vval = 0;
         memcpy(&vval, vr + i * 16 + 8, 8);
-        if (vtype == 3 || vtype == 11) { /* vtString / vtAnsiString */
-            pairs[i * 2] = 1;
-            pairs[i * 2 + 1] = vval;
-        } else if (vtype == 2) { /* vtExtended / float */
+        /* Match upstream uSymbolTable.pas vt* constants:
+           vtInteger(0), vtBoolean(1), vtExtended(3, boxed double*),
+           vtPointer(5), vtObject(7), vtInt64(16), vtAnsiString(20), vtEnum(24). */
+        if (vtype == 3) { /* vtExtended (boxed double ptr) */
             pairs[i * 2] = 2;
+            const int64_t *dp = (const int64_t *)(uintptr_t)vval;
+            pairs[i * 2 + 1] = dp ? *dp : 0;
+        } else if (vtype == 20 || vtype == 5 || vtype == 7) { /* vtAnsiString / vtPointer / vtObject */
+            pairs[i * 2] = 1;
             pairs[i * 2 + 1] = vval;
         } else {
             pairs[i * 2] = 0;
@@ -1038,13 +1134,29 @@ void *_ClassCreate(void *tinfo) {
 void TObject_Destroy(void *self) { (void)self; }
 
 void *TObject_ToString(void *self) {
-    if (self == NULL) return _StringFromPChar("nil");
+    if (self == NULL) {
+        void *s = _StringFromPChar("nil");
+        _StringAddRef(s);
+        return s;
+    }
     void **vtable = *(void ***)self;
-    if (vtable == NULL) return _StringFromPChar("TObject");
+    if (vtable == NULL) {
+        void *s = _StringFromPChar("TObject");
+        _StringAddRef(s);
+        return s;
+    }
     void *ti = vtable[0];
-    if (ti == NULL) return _StringFromPChar("TObject");
+    if (ti == NULL) {
+        void *s = _StringFromPChar("TObject");
+        _StringAddRef(s);
+        return s;
+    }
     void *cname = *(void **)((char *)ti + 16);
-    if (cname == NULL) return _StringFromPChar("TObject");
+    if (cname == NULL) {
+        void *s = _StringFromPChar("TObject");
+        _StringAddRef(s);
+        return s;
+    }
     _StringAddRef(cname);
     return cname;
 }
@@ -1053,14 +1165,14 @@ void TObject_AfterConstruction(void *self) { (void)self; }
 
 void _CheckNil(void *obj) {
     if (obj == NULL) {
-        fprintf(stderr, "Runtime error: nil object dereference\n");
-        exit(210);
+        write_err_cstr("Runtime error: nil object dereference\n");
+        __pir_os_exit(210);
     }
 }
 
 void _AbstractMethodError(void) {
-    fprintf(stderr, "Runtime error: abstract method called\n");
-    exit(211);
+    write_err_cstr("Runtime error: abstract method called\n");
+    __pir_os_exit(211);
 }
 
 int32_t _IsInstance(void *obj, void *target) {
@@ -1091,7 +1203,9 @@ int32_t _ImplementsInterface(void *obj, void *intf_ti) {
     while (ti != NULL) {
         void **impl = *(void ***)((char *)ti + 8);
         while (impl != NULL && impl[0] != NULL) {
-            if (impl[0] == intf_ti) return 1;
+            for (void *it = impl[0]; it != NULL; it = *(void **)it) {
+                if (it == intf_ti) return 1;
+            }
             impl += 2;
         }
         ti = *(void **)ti;
@@ -1106,7 +1220,9 @@ void *_GetItab(void *obj, void *intf_ti) {
     while (ti != NULL) {
         void **impl = *(void ***)((char *)ti + 8);
         while (impl != NULL && impl[0] != NULL) {
-            if (impl[0] == intf_ti) return impl[1];
+            for (void *it = impl[0]; it != NULL; it = *(void **)it) {
+                if (it == intf_ti) return impl[1];
+            }
             impl += 2;
         }
         ti = *(void **)ti;
@@ -1246,6 +1362,7 @@ void *_GetMethodAttributeAt(void *class_ti, void *name, int32_t idx) {
 
 void _LeakTrackerEnable(void) {}
 void _LeakTrackDynArray(void *ptr, int32_t is_new) { (void)ptr; (void)is_new; }
+void _LeakTrackString(void *ptr, int32_t is_new) { (void)ptr; (void)is_new; }
 void _LeakTrackerRegister(void *p, void *cn, void *un, int64_t line) { (void)p; (void)cn; (void)un; (void)line; }
 uint8_t _LeakTrackerSuspend(void) { return 0; }
 void _LeakTrackerResume(uint8_t prev) { (void)prev; }
@@ -1263,13 +1380,7 @@ uint8_t _LeakTrackerIsEnabled(void) { return 0; }
 #define EXC_OFS_PREV  392
 #endif
 
-typedef char blaise_exc_jmpbuf_check[(sizeof(jmp_buf) <= EXC_OFS_OBJ) ? 1 : -1];
-
-#if defined(_WIN32)
-#define BLAISE_LONGJMP(jb, val) longjmp((jb), (val))
-#else
-#define BLAISE_LONGJMP(jb, val) _longjmp((jb), (val))
-#endif
+PIR_RT_EXC_ASSERT_JMPBUF_FITS(blaise, EXC_OFS_OBJ);
 
 static __thread void *g_exc_top = NULL;
 static __thread void *g_current_exc = NULL;
@@ -1277,6 +1388,41 @@ static TRuntimeErrHook g_div0_hook = NULL;
 static TRuntimeErrHook g_cast_hook = NULL;
 static TRuntimeErrHook g_range_hook = NULL;
 static TRuntimeErrHook g_file_hook = NULL;
+static TExcMessageHook g_exc_message_hook = NULL;
+static void *g_program_teardown = NULL;
+
+void _RuntimeError(int32_t code, void *msg) {
+    char hdr[64];
+    int hlen = snprintf(hdr, sizeof(hdr), "Runtime error %" PRId32 ": ", code);
+    if (hlen > 0) write_all(PIR_FD_STDERR, hdr, (int64_t)hlen);
+    if (msg != NULL) {
+        int64_t len = _StringLength(msg);
+        if (len > 0) write_all(PIR_FD_STDERR, (const char *)msg, len);
+    }
+    write_all(PIR_FD_STDERR, "\n", 1);
+    __pir_os_exit(code);
+}
+
+void _SetProgramTeardown(void *teardown) {
+    g_program_teardown = teardown;
+}
+
+void _RunProgramTeardown(void) {
+    void *p = _AtomicXchgPtr(&g_program_teardown, NULL);
+    if (p != NULL) {
+        TProgramTeardownProc fn = (TProgramTeardownProc)p;
+        fn();
+    }
+}
+
+void _HaltProgram(int32_t code) {
+    _RunProgramTeardown();
+    __pir_os_exit(code);
+}
+
+void _SetExceptionMessageHook(void *hook) {
+    g_exc_message_hook = (TExcMessageHook)hook;
+}
 
 void _PushExcFrame(void *frame) {
     *(void **)((char *)frame + EXC_OFS_OBJ) = NULL;
@@ -1298,34 +1444,52 @@ void *_CurrentException(void) { return g_current_exc; }
 
 void *_CurrentExceptionMessage(void) {
     if (g_current_exc == NULL) return NULL;
-    /* Exception.FMessage is the first field at offset +8 (after vtable at +0). */
-    void *msg = *(void **)((char *)g_current_exc + 8);
-    if (msg != NULL) _StringAddRef(msg);
-    return msg;
+    /* Exception.FMessage is the first field at offset +8 (after vtable at +0);
+       returned borrowed (matching upstream runtime.exc.pas). */
+    return *(void **)((char *)g_current_exc + 8);
 }
 
 void _Raise(void *obj) {
-    if (obj != NULL) _ClassAddRef(obj);
-    if (g_current_exc != NULL) _ClassRelease(g_current_exc);
+    /* g_current_exc is a non-owning pointer to the in-flight exception
+       (matching upstream runtime.exc.pas); the caller's single +1 reference
+       transfers directly to the catching try..except / try..finally handler. */
     g_current_exc = obj;
     if (g_exc_top == NULL) {
-        void *msg = _CurrentExceptionMessage();
-        fprintf(stderr, "Unhandled exception");
-        if (msg != NULL) {
-            fprintf(stderr, ": %.*s", (int)_StringLength(msg), (const char *)msg);
-            _StringRelease(msg);
+        write_err_cstr("Runtime error 217: unhandled exception");
+        if (obj != NULL) {
+            void **vt = *(void ***)obj;
+            void *ti = vt ? vt[0] : NULL;
+            void *cname = ti ? *(void **)((char *)ti + 16) : NULL;
+            if (cname != NULL) {
+                int64_t clen = _StringLength(cname);
+                if (clen > 0) {
+                    write_all(PIR_FD_STDERR, " ", 1);
+                    write_all(PIR_FD_STDERR, (const char *)cname, clen);
+                }
+            }
+            void *msg = g_exc_message_hook ? g_exc_message_hook(obj) : _CurrentExceptionMessage();
+            if (msg != NULL) {
+                int64_t mlen = _StringLength(msg);
+                if (mlen > 0) {
+                    write_all(PIR_FD_STDERR, ": ", 2);
+                    write_all(PIR_FD_STDERR, (const char *)msg, mlen);
+                }
+            }
         }
-        fprintf(stderr, "\n");
-        exit(1);
+        write_all(PIR_FD_STDERR, "\n", 1);
+        __pir_os_exit(217);
     }
     void *frame = g_exc_top;
     g_exc_top = *(void **)((char *)frame + EXC_OFS_PREV);
     *(void **)((char *)frame + EXC_OFS_OBJ) = obj;
-    BLAISE_LONGJMP(*(jmp_buf *)frame, 1);
+    PIR_RT_LONGJMP(*(jmp_buf *)frame, 1);
 }
 
 void _Reraise(void *exc) {
-    if (exc == NULL) exc = g_current_exc;
+    if (exc == NULL) {
+        exc = g_current_exc;
+        if (exc != NULL) _ClassAddRef(exc);
+    }
     _Raise(exc);
 }
 
@@ -1339,20 +1503,20 @@ void _SetFileErrorHook(void *hook)  { g_file_hook  = (TRuntimeErrHook)hook; }
 
 void _DivByZero(void) {
     if (g_div0_hook) g_div0_hook();
-    fprintf(stderr, "Runtime error: division by zero\n");
-    exit(200);
+    write_err_cstr("Runtime error: division by zero\n");
+    __pir_os_exit(200);
 }
 
 void _Raise_InvalidCast(void) {
     if (g_cast_hook) g_cast_hook();
-    fprintf(stderr, "Runtime error: invalid typecast\n");
-    exit(219);
+    write_err_cstr("Runtime error: invalid typecast\n");
+    __pir_os_exit(219);
 }
 
 void _Raise_RangeError(void) {
     if (g_range_hook) g_range_hook();
-    fprintf(stderr, "Runtime error: range check error\n");
-    exit(201);
+    write_err_cstr("Runtime error: range check error\n");
+    __pir_os_exit(201);
 }
 
 void _UnwindInit(void *a, void *b) { (void)a; (void)b; }
@@ -1363,49 +1527,35 @@ int64_t _UnwindLastWalk(void) { return 0; }
 /* ------------------------------------------------------------------------- */
 
 int32_t _SetIn(void *s, int32_t ord, int32_t nbytes) {
-    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return 0;
-    const uint8_t *b = (const uint8_t *)s;
-    return (b[ord >> 3] & (1u << (ord & 7))) ? 1 : 0;
+    return (int32_t)pir_rt_bitset_in(s, (int64_t)ord, (int64_t)nbytes);
 }
 
 void _SetInclude(void *s, int32_t ord, int32_t nbytes) {
-    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return;
-    ((uint8_t *)s)[ord >> 3] |= (uint8_t)(1u << (ord & 7));
+    pir_rt_bitset_incl(s, (int64_t)ord, (int64_t)nbytes);
 }
 
 void _SetExclude(void *s, int32_t ord, int32_t nbytes) {
-    if (s == NULL || nbytes <= 0 || ord < 0 || (ord >> 3) >= nbytes) return;
-    ((uint8_t *)s)[ord >> 3] &= (uint8_t)~(1u << (ord & 7));
+    pir_rt_bitset_excl(s, (int64_t)ord, (int64_t)nbytes);
 }
 
 void _SetUnion(void *dest, void *a, void *b, int32_t nbytes) {
-    uint8_t *d = (uint8_t *)dest;
-    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < nbytes; ++i) d[i] = (uint8_t)(pa[i] | pb[i]);
+    pir_rt_bitset_union(dest, a, b, (int64_t)nbytes);
 }
 
 void _SetInter(void *dest, void *a, void *b, int32_t nbytes) {
-    uint8_t *d = (uint8_t *)dest;
-    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < nbytes; ++i) d[i] = (uint8_t)(pa[i] & pb[i]);
+    pir_rt_bitset_inter(dest, a, b, (int64_t)nbytes);
 }
 
 void _SetDiff(void *dest, void *a, void *b, int32_t nbytes) {
-    uint8_t *d = (uint8_t *)dest;
-    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < nbytes; ++i) d[i] = (uint8_t)(pa[i] & ~pb[i]);
+    pir_rt_bitset_diff(dest, a, b, (int64_t)nbytes);
 }
 
 int32_t _SetEqual(void *a, void *b, int32_t nbytes) {
-    return memcmp(a, b, (size_t)nbytes) == 0 ? 1 : 0;
+    return (int32_t)pir_rt_bitset_eq(a, b, (int64_t)nbytes);
 }
 
 int32_t _SetSubset(void *a, void *b, int32_t nbytes) {
-    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < nbytes; ++i) {
-        if ((pa[i] & ~pb[i]) != 0) return 0;
-    }
-    return 1;
+    return (int32_t)pir_rt_bitset_le(a, b, (int64_t)nbytes);
 }
 
 void _SetCopy(void *dest, void *src, int32_t nbytes) {
@@ -1437,58 +1587,49 @@ double  _BlaiseTanh(double x) { return tanh(x); }
 double  _BlaiseSqrtD(double x) { return sqrt(x); }
 double  _BlaiseFloorD(double x) { return floor(x); }
 double  _BlaiseCeilD(double x) { return ceil(x); }
-double  _BlaiseRoundD(double x) { return round(x); }
+double  _BlaiseRoundD(double x) { return rint(x); }
 double  _BlaiseFabs(double x) { return fabs(x); }
 double  _BlaiseScalbn(double x, int32_t n) { return scalbn(x, n); }
 double  _BlaiseFMod(double x, double y) { return fmod(x, y); }
 
 /* ------------------------------------------------------------------------- */
-/* Console I/O & OS helpers                                                   */
+/* Console I/O & PAL-backed OS helpers                                       */
 /* ------------------------------------------------------------------------- */
-
-static void write_all(int fd, const char *buf, size_t len) {
-    while (len > 0) {
-        ssize_t w = write(fd, buf, len);
-        if (w <= 0) break;
-        buf += w;
-        len -= (size_t)w;
-    }
-}
 
 void _SysWriteStr(int32_t fd, void *s) {
     if (s == NULL) return;
     int64_t len = _StringLength(s);
-    if (len > 0) write_all(fd, (const char *)s, (size_t)len);
+    if (len > 0) write_all(fd, (const char *)s, len);
 }
 
 void _SysWriteInt(int32_t fd, int32_t n) {
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%" PRId32, n);
-    if (len > 0) write_all(fd, buf, (size_t)len);
+    if (len > 0) write_all(fd, buf, (int64_t)len);
 }
 
 void _SysWriteInt64(int32_t fd, int64_t n) {
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%" PRId64, n);
-    if (len > 0) write_all(fd, buf, (size_t)len);
+    if (len > 0) write_all(fd, buf, (int64_t)len);
 }
 
 void _SysWriteUInt64(int32_t fd, uint64_t n) {
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%" PRIu64, n);
-    if (len > 0) write_all(fd, buf, (size_t)len);
+    if (len > 0) write_all(fd, buf, (int64_t)len);
 }
 
 void _SysWriteDouble(int32_t fd, double v) {
     char buf[64];
     int len = snprintf(buf, sizeof(buf), "%.15g", v);
-    if (len > 0) write_all(fd, buf, (size_t)len);
+    if (len > 0) write_all(fd, buf, (int64_t)len);
 }
 
 void _SysWriteSingle(int32_t fd, float v) {
     char buf[64];
     int len = snprintf(buf, sizeof(buf), "%.7g", (double)v);
-    if (len > 0) write_all(fd, buf, (size_t)len);
+    if (len > 0) write_all(fd, buf, (int64_t)len);
 }
 
 void _SysWriteBool(int32_t fd, uint8_t b) {
@@ -1501,168 +1642,290 @@ void _SysWriteNewline(int32_t fd) {
 }
 
 void _Halt(int32_t code) {
-    exit((int)code);
+    _HaltProgram(code);
 }
 
 void _Sleep(int32_t ms) {
     if (ms <= 0) return;
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    __pir_os_sleep_ns((int64_t)ms * 1000000LL);
 }
 
 int32_t _GetProcessID(void) {
-    return (int32_t)getpid();
+    return __pir_os_getpid();
 }
 
 void *_GetEnvVar(void *name) {
     if (name == NULL) return NULL;
-    const char *v = getenv((const char *)name);
-    return _StringFromPChar(v);
+    char buf[4096];
+    int64_t n = __pir_os_getenv((const char *)name, buf, (int64_t)sizeof(buf));
+    if (n <= 0) return NULL;
+    if (n < (int64_t)sizeof(buf)) return _StringFromBuf(buf, n);
+    char *dyn = (char *)__pir_os_alloc(n + 1);
+    if (!dyn) return NULL;
+    int64_t n2 = __pir_os_getenv((const char *)name, dyn, n + 1);
+    void *res = (n2 > 0) ? _StringFromBuf(dyn, n2 < n ? n2 : n) : NULL;
+    __pir_os_free(dyn);
+    return res;
 }
 
 void *_GetCurrentDir(void) {
     char buf[4096];
-    if (!getcwd(buf, sizeof(buf))) return NULL;
-    return _StringFromPChar(buf);
+    int32_t n = __pir_os_getcwd(buf, (int64_t)sizeof(buf));
+    if (n >= 0) return _StringFromBuf(buf, (int64_t)n);
+    if (n != PIR_ERR_RANGE) return NULL;
+    for (int64_t cap = 8192; cap <= 65536; cap *= 2) {
+        char *dyn = (char *)__pir_os_alloc(cap);
+        if (!dyn) return NULL;
+        n = __pir_os_getcwd(dyn, cap);
+        if (n >= 0) {
+            void *res = _StringFromBuf(dyn, (int64_t)n);
+            __pir_os_free(dyn);
+            return res;
+        }
+        __pir_os_free(dyn);
+        if (n != PIR_ERR_RANGE) return NULL;
+    }
+    return NULL;
 }
 
 int32_t _SetCurrentDir(void *path) {
     if (path == NULL) return 0;
-    return chdir((const char *)path) == 0 ? 1 : 0;
+    return __pir_os_chdir((const char *)path) == PIR_OK ? 1 : 0;
 }
 
 void *_GetTempDir(void) {
-    const char *t = getenv("TMPDIR");
-    return _StringFromPChar(t && *t ? t : "/tmp");
+    char buf[4096];
+    int64_t n = __pir_os_temp_dir(buf, (int64_t)sizeof(buf));
+    if (n <= 0) return NULL;
+    if (n < (int64_t)sizeof(buf)) return _StringFromBuf(buf, n);
+    char *dyn = (char *)__pir_os_alloc(n + 1);
+    if (!dyn) return NULL;
+    int64_t n2 = __pir_os_temp_dir(dyn, n + 1);
+    void *res = (n2 > 0) ? _StringFromBuf(dyn, n2 < n ? n2 : n) : NULL;
+    __pir_os_free(dyn);
+    return res;
 }
 
 int32_t _FileExists(void *path) {
     if (path == NULL) return 0;
-    struct stat st;
-    if (stat((const char *)path, &st) != 0) return 0;
-    return S_ISREG(st.st_mode) ? 1 : 0;
+    int32_t kind = PIR_FILE_NONE;
+    if (__pir_os_path_stat((const char *)path, 1, &kind, NULL, NULL, NULL) != PIR_OK) return 0;
+    return kind == PIR_FILE_REG ? 1 : 0;
 }
 
 int32_t _DirectoryExists(void *path) {
     if (path == NULL) return 0;
-    struct stat st;
-    if (stat((const char *)path, &st) != 0) return 0;
-    return S_ISDIR(st.st_mode) ? 1 : 0;
+    int32_t kind = PIR_FILE_NONE;
+    if (__pir_os_path_stat((const char *)path, 1, &kind, NULL, NULL, NULL) != PIR_OK) return 0;
+    return kind == PIR_FILE_DIR ? 1 : 0;
 }
 
 void _DeleteFile(void *path) {
-    if (path != NULL) unlink((const char *)path);
+    if (path != NULL) (void)__pir_os_path_unlink((const char *)path);
 }
 
 int32_t _RenameFile(void *old_p, void *new_p) {
     if (!old_p || !new_p) return 0;
-    return rename((const char *)old_p, (const char *)new_p) == 0 ? 1 : 0;
+    return __pir_os_path_rename((const char *)old_p, (const char *)new_p) == PIR_OK ? 1 : 0;
 }
 
 void *_ReadFile(void *path) {
     if (path == NULL) return NULL;
-    FILE *f = fopen((const char *)path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return NULL; }
-    char *buf = (char *)str_alloc((int64_t)sz);
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[rd] = '\0';
-    *str_len_ptr(buf) = (int64_t)rd;
+    int32_t fd = __pir_os_fd_open((const char *)path, PIR_O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    int64_t sz = __pir_os_fd_size(fd);
+    if (sz <= 0) {
+        (void)__pir_os_fd_close(fd);
+        return NULL;
+    }
+    char *buf = (char *)str_alloc(sz);
+    int64_t total = 0;
+    while (total < sz) {
+        int64_t r = __pir_os_fd_read(fd, buf + total, sz - total);
+        if (r <= 0) break;
+        total += r;
+    }
+    (void)__pir_os_fd_close(fd);
+    if (total == 0) {
+        _BlaiseFreeMem(buf - STR_HDR_SIZE);
+        return NULL;
+    }
+    buf[total] = '\0';
+    *str_len_ptr(buf) = total;
     return buf;
 }
 
 void _WriteFile(void *path, void *content) {
     if (path == NULL) return;
-    FILE *f = fopen((const char *)path, "wb");
-    if (!f) return;
+    int32_t fd = __pir_os_fd_open((const char *)path,
+                                  PIR_O_WRONLY | PIR_O_CREAT | PIR_O_TRUNC, 0644);
+    if (fd < 0) return;
     int64_t len = _StringLength(content);
-    if (len > 0) fwrite(content, 1, (size_t)len, f);
-    fclose(f);
+    if (len > 0) write_all(fd, (const char *)content, len);
+    (void)__pir_os_fd_close(fd);
 }
 
 void _AppendFile(void *path, void *content) {
     if (path == NULL) return;
-    FILE *f = fopen((const char *)path, "ab");
-    if (!f) return;
+    int32_t fd = __pir_os_fd_open((const char *)path,
+                                  PIR_O_WRONLY | PIR_O_CREAT | PIR_O_APPEND, 0644);
+    if (fd < 0) return;
     int64_t len = _StringLength(content);
-    if (len > 0) fwrite(content, 1, (size_t)len, f);
-    fclose(f);
+    if (len > 0) write_all(fd, (const char *)content, len);
+    (void)__pir_os_fd_close(fd);
 }
 
 int64_t _FileAge(void *path) {
     if (path == NULL) return -1;
-    struct stat st;
-    if (stat((const char *)path, &st) != 0) return -1;
-    return (int64_t)st.st_mtime;
+    int64_t mtime_ns = 0;
+    if (__pir_os_path_stat((const char *)path, 1, NULL, NULL, NULL, &mtime_ns) != PIR_OK) {
+        return -1;
+    }
+    int64_t sec = mtime_ns / 1000000000LL;
+    if (mtime_ns < 0 && (mtime_ns % 1000000000LL) != 0) sec -= 1;
+    return sec;
 }
 
 int32_t _ForceDirectories(void *path) {
     if (path == NULL) return 0;
-    const char *p = (const char *)path;
-    size_t len = strlen(p);
-    char *tmp = (char *)_BlaiseGetMem((int64_t)len + 2);
-    memcpy(tmp, p, len + 1);
-    for (size_t i = 1; i < len; ++i) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            mkdir(tmp, 0755);
-            tmp[i] = '/';
-        }
-    }
-    int ok = (mkdir(tmp, 0755) == 0 || errno == EEXIST) ? 1 : 0;
-    _BlaiseFreeMem(tmp);
-    return ok;
+    return __pir_os_mkdir_p((const char *)path) == PIR_OK ? 1 : 0;
 }
 
 void _RemoveDir(void *path) {
-    if (path != NULL) rmdir((const char *)path);
+    if (path != NULL) (void)__pir_os_rmdir((const char *)path);
 }
 
 int32_t _Exec(void *cmd) {
     if (cmd == NULL) return -1;
-    return (int32_t)system((const char *)cmd);
+    return __pir_os_shell((const char *)cmd);
 }
 
-int32_t _FdOpenRead(void *path)   { return path ? open((const char *)path, O_RDONLY) : -1; }
-int32_t _FdOpenWrite(void *path)  { return path ? open((const char *)path, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1; }
-int32_t _FdOpenAppend(void *path) { return path ? open((const char *)path, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1; }
-int64_t _FdRead(int32_t fd, void *buf, int64_t n)  { return (int64_t)read(fd, buf, (size_t)n); }
-int64_t _FdWrite(int32_t fd, void *buf, int64_t n) { return (int64_t)write(fd, buf, (size_t)n); }
-int64_t _FdSeek(int32_t fd, int64_t off, int32_t orig) { return (int64_t)lseek(fd, (off_t)off, orig); }
-int64_t _FdSize(int32_t fd) { struct stat st; return fstat(fd, &st) == 0 ? (int64_t)st.st_size : -1; }
-void    _FdClose(int32_t fd) { if (fd >= 0) close(fd); }
+int32_t _FdOpenRead(void *path) {
+    return path ? __pir_os_fd_open((const char *)path, PIR_O_RDONLY, 0) : -1;
+}
 
-extern char **environ;
+int32_t _FdOpenWrite(void *path) {
+    return path ? __pir_os_fd_open((const char *)path,
+                                   PIR_O_WRONLY | PIR_O_CREAT | PIR_O_TRUNC, 0644) : -1;
+}
+
+int32_t _FdOpenAppend(void *path) {
+    return path ? __pir_os_fd_open((const char *)path,
+                                   PIR_O_WRONLY | PIR_O_CREAT | PIR_O_APPEND, 0644) : -1;
+}
+
+int64_t _FdRead(int32_t fd, void *buf, int64_t n) {
+    return __pir_os_fd_read(fd, buf, n);
+}
+
+int64_t _FdWrite(int32_t fd, void *buf, int64_t n) {
+    return __pir_os_fd_write(fd, buf, n);
+}
+
+int64_t _FdSeek(int32_t fd, int64_t off, int32_t orig) {
+    int32_t whence = (orig == 0) ? PIR_SEEK_SET
+                   : (orig == 1) ? PIR_SEEK_CUR
+                   : (orig == 2) ? PIR_SEEK_END : orig;
+    return __pir_os_fd_seek(fd, off, whence);
+}
+
+int64_t _FdSize(int32_t fd) {
+    int64_t sz = __pir_os_fd_size(fd);
+    return sz >= 0 ? sz : -1;
+}
+
+void _FdClose(int32_t fd) {
+    if (fd >= 0) (void)__pir_os_fd_close(fd);
+}
+
+static void  *g_env_mu = NULL;
+static char  *g_env_buf = NULL;
+static int64_t g_env_len = 0;
+static char **g_env_vec = NULL;
+static char  *g_env_empty[1] = { NULL };
+
+static void *env_mutex(void) {
+    void *m = __sync_val_compare_and_swap(&g_env_mu, NULL, NULL);
+    if (m != NULL) return m;
+    void *nm = __pir_os_mutex_new(0);
+    if (!nm) return NULL;
+    if (!__sync_bool_compare_and_swap(&g_env_mu, NULL, nm)) {
+        __pir_os_mutex_free(nm);
+        return __sync_val_compare_and_swap(&g_env_mu, NULL, NULL);
+    }
+    return nm;
+}
 
 void *_EnvVector(void) {
-    return (void *)environ;
+    int64_t need = __pir_os_env_get_all(NULL, 0);
+    if (need <= 0) return (void *)g_env_empty;
+    char *tmp = (char *)__pir_os_alloc(need + 1);
+    if (!tmp) return (void *)g_env_empty;
+    int64_t got = __pir_os_env_get_all(tmp, need + 1);
+    if (got > need) {
+        char *nb = (char *)__pir_os_realloc(tmp, got + 1);
+        if (!nb) { __pir_os_free(tmp); return (void *)g_env_empty; }
+        tmp = nb;
+        need = got;
+        got = __pir_os_env_get_all(tmp, need + 1);
+    }
+    if (got <= 0) {
+        __pir_os_free(tmp);
+        return (void *)g_env_empty;
+    }
+    int64_t used = got < need ? got : need;
+    tmp[used] = '\0';
+
+    void *mu = env_mutex();
+    if (mu) __pir_os_mutex_lock(mu);
+    if (g_env_vec != NULL && g_env_buf != NULL &&
+        g_env_len == used && memcmp(g_env_buf, tmp, (size_t)used) == 0) {
+        void *cached = (void *)g_env_vec;
+        if (mu) __pir_os_mutex_unlock(mu);
+        __pir_os_free(tmp);
+        return cached;
+    }
+
+    int64_t count = 0;
+    for (int64_t p = 0; p < used; ) {
+        if (tmp[p] == '\0') break;
+        count++;
+        while (p < used && tmp[p] != '\0') p++;
+        p++;
+    }
+    char **vec = (char **)__pir_os_alloc((count + 1) * (int64_t)sizeof(char *));
+    if (!vec) {
+        void *fallback = g_env_vec ? (void *)g_env_vec : (void *)g_env_empty;
+        if (mu) __pir_os_mutex_unlock(mu);
+        __pir_os_free(tmp);
+        return fallback;
+    }
+    int64_t idx = 0;
+    for (int64_t p = 0; p < used && idx < count; ) {
+        if (tmp[p] == '\0') break;
+        vec[idx++] = tmp + p;
+        while (p < used && tmp[p] != '\0') p++;
+        p++;
+    }
+    vec[idx] = NULL;
+
+    __pir_os_free(g_env_vec);
+    __pir_os_free(g_env_buf);
+    g_env_buf = tmp;
+    g_env_len = used;
+    g_env_vec = vec;
+    if (mu) __pir_os_mutex_unlock(mu);
+    return (void *)vec;
 }
 
 int32_t _IsTerminal(int32_t fd) {
-    return isatty((int)fd) ? 1 : 0;
+    return __pir_os_fd_isatty(fd) ? 1 : 0;
 }
 
 int32_t _RandomBytes(void *buf, int64_t count) {
     if (count <= 0) return 1;
     if (buf == NULL) return 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return 0;
-    unsigned char *p = (unsigned char *)buf;
-    int64_t left = count;
-    while (left > 0) {
-        ssize_t r = read(fd, p, (size_t)left);
-        if (r <= 0) { close(fd); return 0; }
-        p += r;
-        left -= r;
-    }
-    close(fd);
-    return 1;
+    return __pir_os_random_bytes(buf, count) == PIR_OK ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1684,74 +1947,83 @@ void  _ProcessFree(void *h);
 
 void *_ListDir(void *path) {
     if (path == NULL) return NULL;
-    DIR *dir = opendir((const char *)path);
+    void *dir = __pir_os_dir_open((const char *)path);
     if (!dir) return NULL;
     size_t cap = 256;
     size_t len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) { closedir(dir); return NULL; }
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        const char *nm = ent->d_name;
-        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) continue;
-        size_t nlen = strlen(nm);
+    char *buf = (char *)__pir_os_alloc((int64_t)cap);
+    if (!buf) { (void)__pir_os_dir_close(dir); return NULL; }
+    char name[4096];
+    for (;;) {
+        int64_t n = __pir_os_dir_next(dir, name, (int64_t)sizeof(name), NULL);
+        if (n <= 0) break;
+        size_t nlen = (n < (int64_t)sizeof(name)) ? (size_t)n : (sizeof(name) - 1u);
         size_t need = len + nlen + (len > 0 ? 1u : 0u) + 1u;
         if (need > cap) {
             while (cap < need) cap *= 2u;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); closedir(dir); return NULL; }
+            char *nb = (char *)__pir_os_realloc(buf, (int64_t)cap);
+            if (!nb) { __pir_os_free(buf); (void)__pir_os_dir_close(dir); return NULL; }
             buf = nb;
         }
         if (len > 0) buf[len++] = '\n';
-        memcpy(buf + len, nm, nlen);
+        memcpy(buf + len, name, nlen);
         len += nlen;
     }
-    closedir(dir);
+    (void)__pir_os_dir_close(dir);
     void *res = len > 0 ? _StringFromBuf(buf, (int64_t)len) : NULL;
-    free(buf);
+    __pir_os_free(buf);
     return res;
 }
 
 void *_ReadLink(void *path) {
     if (path == NULL) return NULL;
     char buf[4096];
-    ssize_t n = readlink((const char *)path, buf, sizeof(buf) - 1);
+    int64_t n = __pir_os_readlink((const char *)path, buf, (int64_t)sizeof(buf));
     if (n <= 0) return NULL;
-    return _StringFromBuf(buf, (int64_t)n);
+    if (n < (int64_t)sizeof(buf)) return _StringFromBuf(buf, n);
+    char *dyn = (char *)__pir_os_alloc(n + 1);
+    if (!dyn) return NULL;
+    int64_t n2 = __pir_os_readlink((const char *)path, dyn, n + 1);
+    void *res = (n2 > 0) ? _StringFromBuf(dyn, n2 < n ? n2 : n) : NULL;
+    __pir_os_free(dyn);
+    return res;
 }
 
 void *_GetTempFileName(void) {
-    static unsigned long seq = 0;
-    const char *td = getenv("TMPDIR");
-    if (!td || td[0] == '\0') td = "/tmp";
-    size_t dlen = strlen(td);
-    while (dlen > 1 && td[dlen - 1] == '/') dlen--;
+    static int64_t seq = 0;
+    char td[4096];
+    int64_t dlen = __pir_os_temp_dir(td, (int64_t)sizeof(td));
+    if (dlen <= 0 || dlen >= (int64_t)sizeof(td)) {
+        td[0] = '.';
+        td[1] = '\0';
+        dlen = 1;
+    }
+    while (dlen > 1 && (td[dlen - 1] == '/' || td[dlen - 1] == '\\')) dlen--;
+    int64_t s = __sync_add_and_fetch(&seq, 1);
+    int32_t pid = __pir_os_getpid();
     char buf[4096];
     int n = (dlen == 1 && td[0] == '/')
-                ? snprintf(buf, sizeof(buf), "/blaise_%ld_%lu.tmp",
-                           (long)getpid(), ++seq)
-                : snprintf(buf, sizeof(buf), "%.*s/blaise_%ld_%lu.tmp",
-                           (int)dlen, td, (long)getpid(), ++seq);
+                ? snprintf(buf, sizeof(buf), "/blaise_%" PRId32 "_%" PRId64 ".tmp", pid, s)
+                : snprintf(buf, sizeof(buf), "%.*s/blaise_%" PRId32 "_%" PRId64 ".tmp",
+                           (int)dlen, td, pid, s);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return NULL;
     return _StringFromBuf(buf, (int64_t)n);
 }
 
 typedef struct {
-    char  *exe;
-    char **args;
-    size_t argc;
-    size_t cap;
-    pid_t  pid;
-    int    out_fd;
-    int    running;
-    int    exit_code;
+    char   *exe;
+    char  **args;
+    size_t  argc;
+    size_t  cap;
+    void   *proc;
+    int     running;
+    int32_t exit_code;
 } BlaiseProcess;
 
 void *_ProcessCreate(void) {
-    BlaiseProcess *p = (BlaiseProcess *)calloc(1, sizeof(BlaiseProcess));
-    if (!p) return NULL;
-    p->pid = -1;
-    p->out_fd = -1;
+    BlaiseProcess *p = (BlaiseProcess *)blaise_xcalloc(1, (int64_t)sizeof(BlaiseProcess));
+    p->proc = NULL;
+    p->running = 0;
     p->exit_code = -1;
     return p;
 }
@@ -1759,12 +2031,12 @@ void *_ProcessCreate(void) {
 void _ProcessSetExe(void *h, void *exe) {
     BlaiseProcess *p = (BlaiseProcess *)h;
     if (!p) return;
-    free(p->exe);
+    __pir_os_free(p->exe);
     p->exe = NULL;
     if (exe != NULL) {
         size_t n = strlen((const char *)exe);
-        p->exe = (char *)malloc(n + 1);
-        if (p->exe) memcpy(p->exe, exe, n + 1);
+        p->exe = (char *)__pir_os_alloc((int64_t)(n + 1u));
+        if (p->exe) memcpy(p->exe, exe, n + 1u);
     }
 }
 
@@ -1773,115 +2045,186 @@ void _ProcessAddArg(void *h, void *arg) {
     if (!p) return;
     if (p->argc == p->cap) {
         size_t ncap = p->cap ? p->cap * 2u : 8u;
-        char **na = (char **)realloc(p->args, ncap * sizeof(char *));
+        char **na = (char **)__pir_os_realloc(p->args, (int64_t)(ncap * sizeof(char *)));
         if (!na) return;
         p->args = na;
         p->cap = ncap;
     }
     const char *s = arg ? (const char *)arg : "";
     size_t n = strlen(s);
-    char *cp = (char *)malloc(n + 1);
+    char *cp = (char *)__pir_os_alloc((int64_t)(n + 1u));
     if (!cp) return;
-    memcpy(cp, s, n + 1);
+    memcpy(cp, s, n + 1u);
     p->args[p->argc++] = cp;
 }
 
 void _ProcessExecute(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
     if (!p || !p->exe) return;
-    if (p->out_fd >= 0) {
-        close(p->out_fd);
-        p->out_fd = -1;
+    if (p->proc != NULL) {
+        __pir_os_proc_free(p->proc);
+        p->proc = NULL;
     }
-    int pfd[2];
-    if (pipe(pfd) != 0) return;
-    char **argv = (char **)malloc((p->argc + 2u) * sizeof(char *));
-    if (!argv) { close(pfd[0]); close(pfd[1]); return; }
+    const char **argv = (const char **)blaise_xalloc(
+        (int64_t)((p->argc + 2u) * sizeof(const char *)));
     argv[0] = p->exe;
     for (size_t i = 0; i < p->argc; ++i) argv[i + 1] = p->args[i];
     argv[p->argc + 1] = NULL;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[1]);
-        execvp(p->exe, argv);
-        _exit(127);
-    }
-    free(argv);
-    close(pfd[1]);
-    if (pid < 0) {
-        close(pfd[0]);
+    void *proc = __pir_os_proc_spawn(
+        p->exe, argv,
+        PIR_PROC_SEARCH_PATH | PIR_PROC_CAPTURE_OUT | PIR_PROC_CAPTURE_ERR);
+    __pir_os_free(argv);
+    if (!proc) {
+        p->running = 0;
+        p->exit_code = -1;
         return;
     }
-    p->pid = pid;
-    p->out_fd = pfd[0];
+    p->proc = proc;
     p->running = 1;
     p->exit_code = -1;
 }
 
 int32_t _ProcessRunning(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
-    if (!p || !p->running || p->pid <= 0) return 0;
-    int st = 0;
-    pid_t r = waitpid(p->pid, &st, WNOHANG);
-    if (r == p->pid) {
-        p->running = 0;
-        p->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        return 0;
-    }
-    return 1;
+    if (!p || !p->running || !p->proc) return 0;
+    int32_t ec = -1;
+    int32_t r = __pir_os_proc_poll(p->proc, &ec);
+    if (r == 1) return 1;
+    p->running = 0;
+    if (r == 0) p->exit_code = ec;
+    return 0;
 }
 
 void *_ProcessReadOutput(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
-    if (!p || p->out_fd < 0) return NULL;
+    if (!p || !p->proc) return NULL;
     size_t cap = 4096;
     size_t len = 0;
-    char *buf = (char *)malloc(cap);
+    char *buf = (char *)__pir_os_alloc((int64_t)cap);
     if (!buf) return NULL;
     for (;;) {
         if (len + 4096u > cap) {
             cap *= 2u;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); return NULL; }
+            char *nb = (char *)__pir_os_realloc(buf, (int64_t)cap);
+            if (!nb) { __pir_os_free(buf); return NULL; }
             buf = nb;
         }
-        ssize_t n = read(p->out_fd, buf + len, cap - len);
+        int64_t n = __pir_os_proc_read(p->proc, buf + len, (int64_t)(cap - len));
         if (n <= 0) break;
         len += (size_t)n;
     }
-    close(p->out_fd);
-    p->out_fd = -1;
     void *res = len > 0 ? _StringFromBuf(buf, (int64_t)len) : NULL;
-    free(buf);
+    __pir_os_free(buf);
     return res;
 }
 
 void _ProcessWaitOnExit(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
-    if (!p || p->pid <= 0) return;
+    if (!p || !p->proc) return;
     if (p->running) {
-        int st = 0;
-        if (waitpid(p->pid, &st, 0) == p->pid) {
-            p->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        }
+        p->exit_code = __pir_os_proc_wait(p->proc);
         p->running = 0;
     }
 }
 
 int32_t _ProcessExitCode(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
-    return p ? (int32_t)p->exit_code : -1;
+    return p ? p->exit_code : -1;
 }
 
 void _ProcessFree(void *h) {
     BlaiseProcess *p = (BlaiseProcess *)h;
     if (!p) return;
-    if (p->out_fd >= 0) close(p->out_fd);
-    free(p->exe);
-    for (size_t i = 0; i < p->argc; ++i) free(p->args[i]);
-    free(p->args);
-    free(p);
+    if (p->proc) __pir_os_proc_free(p->proc);
+    __pir_os_free(p->exe);
+    for (size_t i = 0; i < p->argc; ++i) __pir_os_free(p->args[i]);
+    __pir_os_free(p->args);
+    __pir_os_free(p);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Clock & futex-like parking (Classes.TEvent / async.fibers)                */
+/* ------------------------------------------------------------------------- */
+
+int32_t _ClockMonotonicId(void) {
+#if defined(__APPLE__)
+    return 6;
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+    return 4;
+#else
+    return 1;
+#endif
+}
+
+#define PARK_BUCKETS 64
+
+typedef struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+} BlaiseTimeSpec;
+
+typedef struct {
+    void *mu;
+    void *cv;
+} ParkBucket;
+
+static ParkBucket g_park_buckets[PARK_BUCKETS];
+static volatile int32_t g_park_init_state = 0; /* 0=uninit, 1=initing, 2=ready */
+
+static void park_ensure_init(void) {
+    if (__sync_fetch_and_add(&g_park_init_state, 0) == 2) return;
+    if (__sync_bool_compare_and_swap(&g_park_init_state, 0, 1)) {
+        for (int i = 0; i < PARK_BUCKETS; ++i) {
+            g_park_buckets[i].mu = __pir_os_mutex_new(0);
+            g_park_buckets[i].cv = __pir_os_cond_new();
+        }
+        __sync_lock_test_and_set(&g_park_init_state, 2);
+    } else {
+        while (__sync_fetch_and_add(&g_park_init_state, 0) != 2) {
+            __pir_os_thread_yield();
+        }
+    }
+}
+
+static ParkBucket *park_bucket_for(void *addr) {
+    park_ensure_init();
+    uintptr_t h = (uintptr_t)addr;
+    h ^= h >> 16;
+    return &g_park_buckets[(h >> 2) & (PARK_BUCKETS - 1u)];
+}
+
+void _ParkWait(void *addr, int32_t expected, void *rel_ts_ptr) {
+    if (addr == NULL) return;
+    ParkBucket *b = park_bucket_for(addr);
+    if (!b->mu || !b->cv) return;
+    __pir_os_mutex_lock(b->mu);
+    if (*(volatile int32_t *)addr == expected) {
+        if (rel_ts_ptr == NULL) {
+            __pir_os_cond_wait(b->cv, b->mu);
+        } else {
+            const BlaiseTimeSpec *rel = (const BlaiseTimeSpec *)rel_ts_ptr;
+            int64_t rel_ns;
+            if (rel->tv_sec < 0 || (rel->tv_sec == 0 && rel->tv_nsec <= 0)) {
+                rel_ns = 0;
+            } else if (rel->tv_sec > 3600) {
+                rel_ns = 3600LL * 1000000000LL;
+            } else {
+                rel_ns = rel->tv_sec * 1000000000LL + rel->tv_nsec;
+            }
+            if (rel_ns > 0) {
+                (void)__pir_os_cond_timedwait_ns(b->cv, b->mu, rel_ns);
+            }
+        }
+    }
+    __pir_os_mutex_unlock(b->mu);
+}
+
+void _ParkWake(void *addr, int32_t count) {
+    if (addr == NULL) return;
+    ParkBucket *b = park_bucket_for(addr);
+    if (!b->mu || !b->cv) return;
+    __pir_os_mutex_lock(b->mu);
+    if (count <= 1) __pir_os_cond_signal(b->cv);
+    else            __pir_os_cond_broadcast(b->cv);
+    __pir_os_mutex_unlock(b->mu);
 }

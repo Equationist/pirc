@@ -4,7 +4,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
   FROM SYSTEM IMPORT VAL;
   FROM M2DA IMPORT
        ObjPtr, StrPtr, ParPtr, ObjClass, StrForm, Standard, ConstValue,
-       PtrSize, rngchk, ovflchk, TypeAlign,
+       PtrSize, TargetAlign, rngchk, ovflchk, TypeAlign,
        MinInt, MaxInt, MinDouble,
        notyp, undftyp, booltyp, chartyp, inttyp, cardtyp, bitstyp,
        dbltyp, lwordtyp, realtyp, lrltyp, proctyp, stringtyp,
@@ -224,12 +224,12 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         (* Walk static links curLev - x.lev times *)
         base := NewReg();
         EStr("    "); EReg(base); EStr(" = load.ptr %fp, align ");
-        EInt(PtrSize); ELn;
+        EInt(TypeAlign(addrtyp)); ELn;
         k := curLev - x.lev - 1;
         WHILE k > 0 DO
           next := NewReg();
           EStr("    "); EReg(next); EStr(" = load.ptr "); EReg(base);
-          EStr(", align "); EInt(PtrSize); ELn;
+          EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
           base := next;
           DEC(k);
         END;
@@ -270,7 +270,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF x.indir THEN
       p2 := NewReg();
       EStr("    "); EReg(p2); EStr(" = load.ptr "); EReg(p);
-      EStr(", align "); EInt(PtrSize); ELn;
+      EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
       p := p2;
     END;
     IF x.off # 0 THEN
@@ -750,7 +750,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     IF bt^.form = Addr THEN
       cur := NewReg();
       EStr("    "); EReg(cur); EStr(" = load.ptr "); EReg(dp);
-      EStr(", align "); EInt(PtrSize); ELn;
+      EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
       curI := NewReg();
       EStr("    "); EReg(curI); EStr(" = ptrtoint.iptr "); EReg(cur); ELn;
       delta := LoadIptr(amt);
@@ -765,7 +765,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
       res := NewReg();
       EStr("    "); EReg(res); EStr(" = inttoptr.ptr "); EReg(resI); ELn;
       EStr("    store.ptr "); EReg(res); EStr(", "); EReg(dp);
-      EStr(", align "); EInt(PtrSize); ELn;
+      EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
       RETURN
     END;
     PirTypeName(bt, ty);
@@ -1346,7 +1346,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     hiP := NewReg();
     EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(slotP);
     EStr(", "); EInt(PtrSize); ELn;
-    hiAlign := PtrSize;
+    hiAlign := TypeAlign(addrtyp);
     IF hiAlign > 4 THEN hiAlign := 4 END;
     hiR := NewReg();
     EStr("    "); EReg(hiR); EStr(" = load.i32 "); EReg(hiP);
@@ -1485,7 +1485,7 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
         (* Open array parameter: %p<idx>: ptr, %p<idx>_hi: i32 *)
         IF p^.varpar THEN
           EStr("    store.ptr %p"); EInt(idx); EStr(", "); EReg(sp);
-          EStr(", align "); EInt(PtrSize); ELn;
+          EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
         ELSE
           (* Value open array: allocate dynamic copy on stack & memcpy *)
           esz := p^.typ^.ElemTyp^.size;
@@ -1493,7 +1493,8 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
             safeB := NewReg();
             EStr("    "); EReg(safeB); EStr(" = const.iptr 1"); ELn;
             copyP := NewReg();
-            EStr("    "); EReg(copyP); EStr(" = alloca_dyn "); EReg(safeB); EStr(", align 8"); ELn;
+            EStr("    "); EReg(copyP); EStr(" = alloca_dyn "); EReg(safeB);
+            EStr(", align "); EInt(TargetAlign); ELn;
           ELSE
             cnt := NewReg();
             EStr("    "); EReg(cnt); EStr(" = add.i32 %p"); EInt(idx);
@@ -1509,23 +1510,24 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
             safeB := NewReg();
             EStr("    "); EReg(safeB); EStr(" = icvt_s.iptr "); EReg(one); ELn;
             copyP := NewReg();
-            EStr("    "); EReg(copyP); EStr(" = alloca_dyn "); EReg(safeB); EStr(", align 8"); ELn;
+            EStr("    "); EReg(copyP); EStr(" = alloca_dyn "); EReg(safeB);
+            EStr(", align "); EInt(TargetAlign); ELn;
             EStr("    memcpy "); EReg(copyP); EStr(", %p"); EInt(idx);
             EStr(", "); EReg(safeB); EStr(", align 1"); ELn;
           END;
           EStr("    store.ptr "); EReg(copyP); EStr(", "); EReg(sp);
-          EStr(", align "); EInt(PtrSize); ELn;
+          EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
         END;
         hiP := NewReg();
         EStr("    "); EReg(hiP); EStr(" = ptr_add.iptr "); EReg(sp);
         EStr(", "); EInt(PtrSize); ELn;
-        hiAlign := PtrSize;
+        hiAlign := TypeAlign(addrtyp);
         IF hiAlign > 4 THEN hiAlign := 4 END;
         EStr("    store.i32 %p"); EInt(idx); EStr("_hi, "); EReg(hiP);
         EStr(", align "); EInt(hiAlign); ELn;
       ELSIF p^.varpar THEN
         EStr("    store.ptr %p"); EInt(idx); EStr(", "); EReg(sp);
-        EStr(", align "); EInt(PtrSize); ELn;
+        EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
       ELSIF (p^.typ^.form = Array) OR (p^.typ^.form = Record) THEN
         IF p^.typ^.size > 0 THEN
           bytes := NewReg();
@@ -1574,12 +1576,12 @@ IMPLEMENTATION MODULE M2HA; (* HS 19.4.85 / 10.6.86 / 28.4.89 / 21.3.91 *)
     (* Sibling or outer nested proc: walk up curLev - calleeLev links *)
     steps := curLev - calleeLev;
     r := NewReg();
-    EStr("    "); EReg(r); EStr(" = load.ptr %fp, align "); EInt(PtrSize); ELn;
+    EStr("    "); EReg(r); EStr(" = load.ptr %fp, align "); EInt(TypeAlign(addrtyp)); ELn;
     DEC(steps);
     WHILE steps > 0 DO
       next := NewReg();
       EStr("    "); EReg(next); EStr(" = load.ptr "); EReg(r);
-      EStr(", align "); EInt(PtrSize); ELn;
+      EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
       r := next;
       DEC(steps);
     END;

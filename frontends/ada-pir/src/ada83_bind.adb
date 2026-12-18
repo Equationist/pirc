@@ -13,7 +13,7 @@ procedure Ada83_Bind is
    Lib_Dir       : Unbounded_String := To_Unbounded_String ("ADA__LIB");
    Main_Unit     : Unbounded_String := Null_Unbounded_String;
    Main_Obj      : Unbounded_String := Null_Unbounded_String;
-   Target_Triple : Unbounded_String := To_Unbounded_String ("aarch64-apple-darwin");
+   Target_Triple : Unbounded_String := To_Unbounded_String ("generic");
    Pir_Out       : Unbounded_String := Null_Unbounded_String;
    Objs_Out      : Unbounded_String := Null_Unbounded_String;
    Check_Only    : Boolean := False;

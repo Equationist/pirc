@@ -12,6 +12,10 @@
 #define _DARWIN_C_SOURCE
 #elif defined(__linux__)
 #define _GNU_SOURCE
+#else
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #endif
 
 #include "pir_os.h"
@@ -22,9 +26,11 @@
 #include <ucontext.h>
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -35,6 +41,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#else
+extern char **environ;
+#endif
 
 extern void __pir_unwind_resume(void *exn);
 
@@ -102,6 +115,28 @@ void __pir_os_sleep_ns(int64_t ns) {
         }
         ns -= chunk;
     }
+}
+
+int32_t __pir_os_local_time_fields(int64_t wall_ns, int32_t *out_8) {
+    if (!out_8) return PIR_ERR_INVAL;
+    int64_t sec = wall_ns / 1000000000LL;
+    int64_t rem = wall_ns % 1000000000LL;
+    if (rem < 0) {
+        sec -= 1;
+        rem += 1000000000LL;
+    }
+    time_t t = (time_t)sec;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return PIR_ERR_RANGE;
+    out_8[0] = (int32_t)(tmv.tm_year + 1900);
+    out_8[1] = (int32_t)(tmv.tm_mon + 1);
+    out_8[2] = (int32_t)tmv.tm_mday;
+    out_8[3] = (int32_t)tmv.tm_hour;
+    out_8[4] = (int32_t)tmv.tm_min;
+    out_8[5] = (int32_t)tmv.tm_sec;
+    out_8[6] = (int32_t)(rem / 1000000LL);
+    out_8[7] = (int32_t)tmv.tm_wday;
+    return PIR_OK;
 }
 
 /* =========================================================================
@@ -209,6 +244,132 @@ int32_t __pir_os_fd_isatty(int32_t fd) {
     return isatty((int)fd) ? 1 : 0;
 }
 
+static void pir_copy_str_out(const char *src, size_t len, char *out_buf, int64_t out_cap) {
+    if (!out_buf || out_cap <= 0) return;
+    uint64_t avail_u = (uint64_t)(out_cap - 1);
+    size_t avail = (avail_u > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)avail_u;
+    size_t copy = (len < avail) ? len : avail;
+    if (copy > 0u) memcpy(out_buf, src, copy);
+    out_buf[copy] = '\0';
+}
+
+static int32_t pir_stat_kind(mode_t m) {
+    if (S_ISREG(m)) return PIR_FILE_REG;
+    if (S_ISDIR(m)) return PIR_FILE_DIR;
+    if (S_ISLNK(m)) return PIR_FILE_LINK;
+    return PIR_FILE_OTHER;
+}
+
+static void pir_fill_stat(const struct stat *st, int32_t *out_kind, int32_t *out_mode,
+                          int64_t *out_size, int64_t *out_mtime_ns) {
+    if (out_kind) *out_kind = pir_stat_kind(st->st_mode);
+    if (out_mode) *out_mode = (int32_t)(st->st_mode & (mode_t)07777);
+    if (out_size) *out_size = (int64_t)st->st_size;
+    if (out_mtime_ns) {
+#ifdef __APPLE__
+        *out_mtime_ns = (int64_t)st->st_mtimespec.tv_sec * 1000000000LL
+                      + (int64_t)st->st_mtimespec.tv_nsec;
+#else
+        *out_mtime_ns = (int64_t)st->st_mtim.tv_sec * 1000000000LL
+                      + (int64_t)st->st_mtim.tv_nsec;
+#endif
+    }
+}
+
+static int32_t pir_wait_decode(int status) {
+    if (WIFEXITED(status))   return (int32_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
+    return PIR_ERR_GENERIC;
+}
+
+static char *pir_readlink_alloc(const char *path, size_t *out_len) {
+    size_t cap = 256u;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) {
+            int saved = errno;
+            free(buf);
+            errno = saved;
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            buf[(size_t)n] = '\0';
+            *out_len = (size_t)n;
+            return buf;
+        }
+        free(buf);
+        if (cap > (size_t)1u << 20) {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}
+
+static void pir_resolve_temp_dir(const char **out_dir, size_t *out_len) {
+    const char *tmpd = getenv("TMPDIR");
+    if (!tmpd || tmpd[0] == '\0') tmpd = "/tmp";
+    size_t len = strlen(tmpd);
+    while (len > 1u && tmpd[len - 1u] == '/') --len;
+    *out_dir = tmpd;
+    *out_len = len;
+}
+
+int32_t __pir_os_fd_stat(int32_t fd, int32_t *out_kind, int32_t *out_mode,
+                         int64_t *out_size, int64_t *out_mtime_ns) {
+    if (fd < 0) return PIR_ERR_INVAL;
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) return pir_map_errno(errno);
+    pir_fill_stat(&st, out_kind, out_mode, out_size, out_mtime_ns);
+    return PIR_OK;
+}
+
+int32_t __pir_os_fd_poll_read(int32_t fd, int64_t timeout_ns) {
+    if (fd < 0) return PIR_ERR_INVAL;
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    int64_t deadline = 0;
+    if (timeout_ns > 0) {
+        int64_t now = __pir_os_clock_mono_ns();
+        deadline = (now > INT64_MAX - timeout_ns) ? INT64_MAX : (now + timeout_ns);
+    }
+
+    for (;;) {
+        int timeout_ms = 0;
+        if (timeout_ns < 0) {
+            timeout_ms = -1;
+        } else if (timeout_ns > 0) {
+            int64_t rem = deadline - __pir_os_clock_mono_ns();
+            if (rem <= 0) {
+                timeout_ms = 0;
+            } else {
+                int64_t ms = (rem / 1000000LL) + ((rem % 1000000LL) != 0 ? 1LL : 0LL);
+                timeout_ms = (ms > (int64_t)INT_MAX) ? INT_MAX : (int)ms;
+            }
+        }
+        int rc = poll(&pfd, 1u, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                if (timeout_ns > 0 && __pir_os_clock_mono_ns() >= deadline) return 0;
+                continue;
+            }
+            return pir_map_errno(errno);
+        }
+        if (rc == 0) return 0;
+        if ((pfd.revents & POLLNVAL) != 0) return PIR_ERR_INVAL;
+        if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) return 1;
+        return 0;
+    }
+}
+
 int32_t __pir_os_path_unlink(const char *path) {
     if (!path || path[0] == '\0') return PIR_ERR_NOENT;
     if (unlink(path) != 0) return pir_map_errno(errno);
@@ -220,6 +381,55 @@ int32_t __pir_os_path_exists(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     return S_ISDIR(st.st_mode) ? 2 : 1;
+}
+
+int32_t __pir_os_path_stat(const char *path, int32_t follow_links,
+                           int32_t *out_kind, int32_t *out_mode,
+                           int64_t *out_size, int64_t *out_mtime_ns) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    struct stat st;
+    int rc = follow_links ? stat(path, &st) : lstat(path, &st);
+    if (rc != 0) return pir_map_errno(errno);
+    pir_fill_stat(&st, out_kind, out_mode, out_size, out_mtime_ns);
+    return PIR_OK;
+}
+
+int32_t __pir_os_path_rename(const char *old_path, const char *new_path) {
+    if (!old_path || !new_path) return PIR_ERR_INVAL;
+    if (old_path[0] == '\0' || new_path[0] == '\0') return PIR_ERR_NOENT;
+    if (rename(old_path, new_path) != 0) return pir_map_errno(errno);
+    return PIR_OK;
+}
+
+int32_t __pir_os_path_chmod(const char *path, int32_t mode) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    if (mode < 0) return PIR_ERR_INVAL;
+    if (chmod(path, (mode_t)mode) != 0) return pir_map_errno(errno);
+    return PIR_OK;
+}
+
+int32_t __pir_os_path_access(const char *path, int32_t mode_mask) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    if (mode_mask < 0 || (mode_mask & ~(PIR_ACCESS_R | PIR_ACCESS_W | PIR_ACCESS_X)) != 0) {
+        return PIR_ERR_INVAL;
+    }
+    int amode = 0;
+    if (mode_mask == PIR_ACCESS_EXISTS) {
+        amode = F_OK;
+    } else {
+        if ((mode_mask & PIR_ACCESS_R) != 0) amode |= R_OK;
+        if ((mode_mask & PIR_ACCESS_W) != 0) amode |= W_OK;
+        if ((mode_mask & PIR_ACCESS_X) != 0) amode |= X_OK;
+    }
+    if (access(path, amode) != 0) return pir_map_errno(errno);
+    return PIR_OK;
+}
+
+int32_t __pir_os_mkdir(const char *path, int32_t mode) {
+    if (!path || path[0] == '\0') return PIR_ERR_INVAL;
+    mode_t pmode = (mode > 0) ? (mode_t)mode : (mode_t)0755;
+    if (mkdir(path, pmode) != 0) return pir_map_errno(errno);
+    return PIR_OK;
 }
 
 static int32_t pir_mkdir_one(const char *path) {
@@ -256,6 +466,205 @@ int32_t __pir_os_mkdir_p(const char *path) {
     return res;
 }
 
+int32_t __pir_os_rmdir(const char *path) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    if (rmdir(path) != 0) return pir_map_errno(errno);
+    return PIR_OK;
+}
+
+int32_t __pir_os_chdir(const char *path) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    if (chdir(path) != 0) return pir_map_errno(errno);
+    return PIR_OK;
+}
+
+int64_t __pir_os_realpath(const char *path, char *out_buf, int64_t out_cap) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return (int64_t)pir_map_errno(errno);
+    size_t len = strlen(resolved);
+    pir_copy_str_out(resolved, len, out_buf, out_cap);
+    free(resolved);
+    return (int64_t)len;
+}
+
+int64_t __pir_os_readlink(const char *path, char *out_buf, int64_t out_cap) {
+    if (!path || path[0] == '\0') return PIR_ERR_NOENT;
+    size_t len = 0u;
+    char *target = pir_readlink_alloc(path, &len);
+    if (!target) return (int64_t)pir_map_errno(errno);
+    pir_copy_str_out(target, len, out_buf, out_cap);
+    free(target);
+    return (int64_t)len;
+}
+
+int64_t __pir_os_temp_dir(char *out_buf, int64_t out_cap) {
+    const char *tmpd = NULL;
+    size_t len = 0u;
+    pir_resolve_temp_dir(&tmpd, &len);
+    pir_copy_str_out(tmpd, len, out_buf, out_cap);
+    return (int64_t)len;
+}
+
+int32_t __pir_os_mkdtemp(const char *prefix, char *out_path, int64_t out_cap) {
+    if (!out_path || out_cap <= 1) return PIR_ERR_INVAL;
+    char *tmpl = NULL;
+    size_t need = 0u;
+    if (!prefix || prefix[0] == '\0') {
+        const char *tmpd = NULL;
+        size_t dlen = 0u;
+        pir_resolve_temp_dir(&tmpd, &dlen);
+        const char *suf = (dlen == 1u && tmpd[0] == '/') ? "pir_tmp_XXXXXX" : "/pir_tmp_XXXXXX";
+        size_t slen = strlen(suf);
+        need = dlen + slen;
+        tmpl = (char *)malloc(need + 1u);
+        if (!tmpl) return PIR_ERR_NOMEM;
+        memcpy(tmpl, tmpd, dlen);
+        memcpy(tmpl + dlen, suf, slen + 1u);
+    } else if (strchr(prefix, '/') != NULL) {
+        size_t plen = strlen(prefix);
+        need = plen + 6u;
+        tmpl = (char *)malloc(need + 1u);
+        if (!tmpl) return PIR_ERR_NOMEM;
+        memcpy(tmpl, prefix, plen);
+        memcpy(tmpl + plen, "XXXXXX", 7u);
+    } else {
+        const char *tmpd = NULL;
+        size_t dlen = 0u;
+        pir_resolve_temp_dir(&tmpd, &dlen);
+        size_t plen = strlen(prefix);
+        size_t sep = (dlen == 1u && tmpd[0] == '/') ? 0u : 1u;
+        need = dlen + sep + plen + 6u;
+        tmpl = (char *)malloc(need + 1u);
+        if (!tmpl) return PIR_ERR_NOMEM;
+        memcpy(tmpl, tmpd, dlen);
+        if (sep) tmpl[dlen] = '/';
+        memcpy(tmpl + dlen + sep, prefix, plen);
+        memcpy(tmpl + dlen + sep + plen, "XXXXXX", 7u);
+    }
+    if (!mkdtemp(tmpl)) {
+        int saved = errno;
+        free(tmpl);
+        return pir_map_errno(saved);
+    }
+    if ((int64_t)need + 1 > out_cap) {
+        (void)rmdir(tmpl);
+        free(tmpl);
+        return PIR_ERR_RANGE;
+    }
+    memcpy(out_path, tmpl, need + 1u);
+    free(tmpl);
+    return PIR_OK;
+}
+
+typedef struct PirPosixDir {
+    DIR    *dp;
+    char   *base_path;
+    size_t  base_len;
+} PirPosixDir;
+
+void *__pir_os_dir_open(const char *path) {
+    if (!path || path[0] == '\0') return NULL;
+    DIR *dp = opendir(path);
+    if (!dp) return NULL;
+    size_t blen = strlen(path);
+    while (blen > 1u && path[blen - 1u] == '/') --blen;
+    PirPosixDir *d = (PirPosixDir *)malloc(sizeof(PirPosixDir));
+    char *bp = (char *)malloc(blen + 1u);
+    if (!d || !bp) {
+        free(d);
+        free(bp);
+        closedir(dp);
+        return NULL;
+    }
+    memcpy(bp, path, blen);
+    bp[blen] = '\0';
+    d->dp = dp;
+    d->base_path = bp;
+    d->base_len = blen;
+    return (void *)d;
+}
+
+int64_t __pir_os_dir_next(void *dir, char *out_name, int64_t out_cap, int32_t *out_kind) {
+    if (!dir) return PIR_ERR_INVAL;
+    PirPosixDir *d = (PirPosixDir *)dir;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d->dp);
+        if (!ent) {
+            return (errno != 0) ? (int64_t)pir_map_errno(errno) : 0;
+        }
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+            continue;
+        }
+        size_t nlen = strlen(nm);
+        pir_copy_str_out(nm, nlen, out_name, out_cap);
+        if (out_kind) {
+            int32_t kind = PIR_FILE_NONE;
+#if defined(DT_REG) && defined(DT_DIR) && defined(DT_LNK) && defined(DT_UNKNOWN)
+            if (ent->d_type != DT_UNKNOWN) {
+                if (ent->d_type == DT_REG)      kind = PIR_FILE_REG;
+                else if (ent->d_type == DT_DIR) kind = PIR_FILE_DIR;
+                else if (ent->d_type == DT_LNK) kind = PIR_FILE_LINK;
+                else                            kind = PIR_FILE_OTHER;
+            }
+#endif
+            if (kind == PIR_FILE_NONE) {
+                size_t sep = (d->base_len == 1u && d->base_path[0] == '/') ? 0u : 1u;
+                char *full = (char *)malloc(d->base_len + sep + nlen + 1u);
+                if (full) {
+                    memcpy(full, d->base_path, d->base_len);
+                    if (sep) full[d->base_len] = '/';
+                    memcpy(full + d->base_len + sep, nm, nlen + 1u);
+                    struct stat st;
+                    if (lstat(full, &st) == 0) {
+                        kind = pir_stat_kind(st.st_mode);
+                    } else {
+                        kind = PIR_FILE_OTHER;
+                    }
+                    free(full);
+                } else {
+                    kind = PIR_FILE_OTHER;
+                }
+            }
+            *out_kind = kind;
+        }
+        return (int64_t)nlen;
+    }
+}
+
+int32_t __pir_os_dir_close(void *dir) {
+    if (!dir) return PIR_ERR_INVAL;
+    PirPosixDir *d = (PirPosixDir *)dir;
+    int rc = closedir(d->dp);
+    int saved = errno;
+    free(d->base_path);
+    free(d);
+    return (rc == 0) ? PIR_OK : pir_map_errno(saved);
+}
+
+int32_t __pir_os_getpid(void) {
+    return (int32_t)getpid();
+}
+
+int32_t __pir_os_shell(const char *cmd) {
+    if (!cmd) return PIR_ERR_INVAL;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return pir_map_errno(errno);
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return pir_map_errno(errno);
+    }
+    return pir_wait_decode(status);
+}
+
 int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
     if (!prog || prog[0] == '\0' || !argv) return PIR_ERR_INVAL;
     fflush(stdout);
@@ -270,9 +679,166 @@ int32_t __pir_os_spawn(const char *prog, const char *const *argv) {
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return pir_map_errno(errno);
     }
-    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return (int32_t)(128 + WTERMSIG(status));
-    return PIR_ERR_GENERIC;
+    return pir_wait_decode(status);
+}
+
+int32_t __pir_os_spawn_redir(const char *prog, const char *const *argv,
+                             int32_t in_fd, int32_t out_fd, int32_t err_fd) {
+    if (!prog || prog[0] == '\0' || !argv) return PIR_ERR_INVAL;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return pir_map_errno(errno);
+    if (pid == 0) {
+        int fds[3] = { (int)in_fd, (int)out_fd, (int)err_fd };
+        for (int i = 0; i < 3; ++i) {
+            if (fds[i] >= 0) {
+                if (fds[i] == i) {
+                    (void)fcntl(i, F_SETFD, 0);
+                } else {
+                    for (int j = i + 1; j < 3; ++j) {
+                        if (fds[j] == i) {
+                            int nf = dup(fds[j]);
+                            if (nf < 0) _exit(127);
+                            fds[j] = nf;
+                        }
+                    }
+                    while (dup2(fds[i], i) < 0) {
+                        if (errno != EINTR) _exit(127);
+                    }
+                }
+            }
+        }
+        execv(prog, (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return pir_map_errno(errno);
+    }
+    return pir_wait_decode(status);
+}
+
+typedef struct PirPosixProc {
+    pid_t   pid;
+    int     out_fd;
+    int     exited;
+    int32_t exit_code;
+} PirPosixProc;
+
+void *__pir_os_proc_spawn(const char *prog, const char *const *argv, int32_t flags) {
+    if (!prog || prog[0] == '\0' || !argv) return NULL;
+    int capture_out = (flags & PIR_PROC_CAPTURE_OUT) != 0;
+    int capture_err = (flags & PIR_PROC_CAPTURE_ERR) != 0;
+    int has_pipe = capture_out || capture_err;
+    int pfd[2] = { -1, -1 };
+    if (has_pipe) {
+        if (pipe(pfd) != 0) return NULL;
+        (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    }
+    PirPosixProc *proc = (PirPosixProc *)malloc(sizeof(PirPosixProc));
+    if (!proc) {
+        if (has_pipe) { close(pfd[0]); close(pfd[1]); }
+        return NULL;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (has_pipe) { close(pfd[0]); close(pfd[1]); }
+        free(proc);
+        return NULL;
+    }
+    if (pid == 0) {
+        if (has_pipe) {
+            close(pfd[0]);
+            if (capture_out) {
+                while (dup2(pfd[1], STDOUT_FILENO) < 0) {
+                    if (errno != EINTR) _exit(127);
+                }
+            }
+            if (capture_err) {
+                while (dup2(pfd[1], STDERR_FILENO) < 0) {
+                    if (errno != EINTR) _exit(127);
+                }
+            }
+            close(pfd[1]);
+        }
+        if ((flags & PIR_PROC_SEARCH_PATH) != 0) {
+            execvp(prog, (char *const *)argv);
+        } else {
+            execv(prog, (char *const *)argv);
+        }
+        _exit(127);
+    }
+    if (has_pipe) close(pfd[1]);
+    proc->pid = pid;
+    proc->out_fd = has_pipe ? pfd[0] : -1;
+    proc->exited = 0;
+    proc->exit_code = 0;
+    return (void *)proc;
+}
+
+int64_t __pir_os_proc_read(void *proc, void *buf, int64_t len) {
+    if (!proc || len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
+    if (len == 0) return 0;
+    PirPosixProc *p = (PirPosixProc *)proc;
+    if (p->out_fd < 0) return 0;
+    size_t chunk = ((uint64_t)len > (uint64_t)SSIZE_MAX) ? (size_t)SSIZE_MAX : (size_t)len;
+    ssize_t n;
+    do {
+        n = read(p->out_fd, buf, chunk);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return (int64_t)pir_map_errno(errno);
+    return (int64_t)n;
+}
+
+int32_t __pir_os_proc_poll(void *proc, int32_t *out_exit_code) {
+    if (!proc) return PIR_ERR_INVAL;
+    PirPosixProc *p = (PirPosixProc *)proc;
+    if (p->exited) {
+        if (out_exit_code) *out_exit_code = p->exit_code;
+        return 0;
+    }
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid(p->pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == 0) return 1;
+    if (r < 0) return pir_map_errno(errno);
+    p->exited = 1;
+    p->exit_code = pir_wait_decode(status);
+    if (out_exit_code) *out_exit_code = p->exit_code;
+    return 0;
+}
+
+int32_t __pir_os_proc_wait(void *proc) {
+    if (!proc) return PIR_ERR_INVAL;
+    PirPosixProc *p = (PirPosixProc *)proc;
+    if (p->exited) return p->exit_code;
+    int status = 0;
+    while (waitpid(p->pid, &status, 0) < 0) {
+        if (errno != EINTR) return pir_map_errno(errno);
+    }
+    p->exited = 1;
+    p->exit_code = pir_wait_decode(status);
+    return p->exit_code;
+}
+
+void __pir_os_proc_free(void *proc) {
+    if (!proc) return;
+    PirPosixProc *p = (PirPosixProc *)proc;
+    if (p->out_fd >= 0) {
+        close(p->out_fd);
+        p->out_fd = -1;
+    }
+    if (!p->exited && p->pid > 0) {
+        int status = 0;
+        (void)waitpid(p->pid, &status, WNOHANG);
+    }
+    free(p);
 }
 
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) {
@@ -307,12 +873,134 @@ int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) {
     const char *val = getenv(name);
     if (!val) return PIR_ERR_NOENT;
     size_t len = strlen(val);
-    if (out_buf && out_cap > 0) {
-        size_t copy = (len < (size_t)(out_cap - 1)) ? len : (size_t)(out_cap - 1);
-        if (copy > 0u) memcpy(out_buf, val, copy);
-        out_buf[copy] = '\0';
-    }
+    pir_copy_str_out(val, len, out_buf, out_cap);
     return (int64_t)len;
+}
+
+int32_t __pir_os_setenv(const char *name, const char *value, int32_t overwrite) {
+    if (!name || name[0] == '\0' || strchr(name, '=') != NULL || !value) {
+        return PIR_ERR_INVAL;
+    }
+    return (setenv(name, value, overwrite ? 1 : 0) == 0) ? PIR_OK : pir_map_errno(errno);
+}
+
+int32_t __pir_os_unsetenv(const char *name) {
+    if (!name || name[0] == '\0' || strchr(name, '=') != NULL) {
+        return PIR_ERR_INVAL;
+    }
+    return (unsetenv(name) == 0) ? PIR_OK : pir_map_errno(errno);
+}
+
+int64_t __pir_os_env_get_all(char *out_buf, int64_t out_cap) {
+#ifdef __APPLE__
+    char **envp = *_NSGetEnviron();
+#else
+    char **envp = environ;
+#endif
+    int64_t total = 0;
+    int64_t pos = 0;
+    int64_t limit = (out_buf && out_cap > 0) ? (out_cap - 1) : 0;
+    if (envp) {
+        for (size_t i = 0u; envp[i] != NULL; ++i) {
+            size_t elen = strlen(envp[i]) + 1u;
+            if (out_buf && out_cap > 0 && pos + (int64_t)elen <= limit) {
+                memcpy(out_buf + pos, envp[i], elen);
+                pos += (int64_t)elen;
+            }
+            total += (int64_t)elen;
+        }
+    }
+    if (out_buf && out_cap > 0) {
+        out_buf[pos] = '\0';
+    }
+    return total;
+}
+
+int64_t __pir_os_exe_path(char *out_buf, int64_t out_cap) {
+#if defined(__APPLE__)
+    uint32_t sz = 0u;
+    (void)_NSGetExecutablePath(NULL, &sz);
+    if (sz == 0u) return PIR_ERR_GENERIC;
+    char *raw = (char *)malloc((size_t)sz);
+    if (!raw) return PIR_ERR_NOMEM;
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        free(raw);
+        return PIR_ERR_GENERIC;
+    }
+    char *resolved = realpath(raw, NULL);
+    const char *src = resolved ? resolved : raw;
+    size_t len = strlen(src);
+    pir_copy_str_out(src, len, out_buf, out_cap);
+    free(resolved);
+    free(raw);
+    return (int64_t)len;
+#elif defined(__linux__)
+    size_t len = 0u;
+    char *target = pir_readlink_alloc("/proc/self/exe", &len);
+    if (!target) return (int64_t)pir_map_errno(errno);
+    pir_copy_str_out(target, len, out_buf, out_cap);
+    free(target);
+    return (int64_t)len;
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+    size_t len = 0u;
+    char *target = pir_readlink_alloc("/proc/curproc/file", &len);
+    if (!target) return (int64_t)pir_map_errno(errno);
+    pir_copy_str_out(target, len, out_buf, out_cap);
+    free(target);
+    return (int64_t)len;
+#elif defined(__NetBSD__)
+    size_t len = 0u;
+    char *target = pir_readlink_alloc("/proc/curproc/exe", &len);
+    if (!target) return (int64_t)pir_map_errno(errno);
+    pir_copy_str_out(target, len, out_buf, out_cap);
+    free(target);
+    return (int64_t)len;
+#else
+    (void)out_buf;
+    (void)out_cap;
+    return PIR_ERR_GENERIC;
+#endif
+}
+
+int32_t __pir_os_random_bytes(void *buf, int64_t len) {
+    if (len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
+    if (len == 0) return PIR_OK;
+#if defined(__APPLE__)
+    uint8_t *p = (uint8_t *)buf;
+    int64_t rem = len;
+    while (rem > 0) {
+        size_t chunk = ((uint64_t)rem > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)rem;
+        arc4random_buf(p, chunk);
+        p += chunk;
+        rem -= (int64_t)chunk;
+    }
+    return PIR_OK;
+#else
+    int fd;
+    do {
+        fd = open("/dev/urandom", O_RDONLY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return pir_map_errno(errno);
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    uint8_t *p = (uint8_t *)buf;
+    int64_t total = 0;
+    while (total < len) {
+        int64_t rem = len - total;
+        size_t chunk = ((uint64_t)rem > (uint64_t)SSIZE_MAX) ? (size_t)SSIZE_MAX : (size_t)rem;
+        ssize_t n;
+        do {
+            n = read(fd, p + total, chunk);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            int saved = (n < 0) ? errno : EIO;
+            close(fd);
+            return pir_map_errno(saved);
+        }
+        total += (int64_t)n;
+    }
+    close(fd);
+    return PIR_OK;
+#endif
 }
 
 int32_t __pir_os_atexit(void (*fn)(void)) {

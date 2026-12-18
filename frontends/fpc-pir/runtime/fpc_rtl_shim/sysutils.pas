@@ -153,8 +153,10 @@ implementation
 function rt_int_to_str(v: Int64): AnsiString; cdecl; external 'c' name 'fpc_pir_int_to_str';
 function rt_uint_to_str(v: QWord): AnsiString; cdecl; external 'c' name 'fpc_pir_uint_to_str';
 function rt_float_to_str(v: Double): AnsiString; cdecl; external 'c' name 'fpc_pir_float_to_str';
+function rt_format_float(v: Double; prec: LongInt; spec: Byte): AnsiString; cdecl; external 'c' name 'fpc_pir_format_float';
 function rt_int_to_hex(v: QWord; d: LongInt): AnsiString; cdecl; external 'c' name 'fpc_pir_int_to_hex';
-function rt_val_int(s: PAnsiChar; var code: LongInt): Int64; cdecl; external 'c' name 'fpc_pir_val_int';
+function rt_val_int(s: PAnsiChar; var code: LongInt): Int64; cdecl; external 'c' name 'fpc_pir_val_sint';
+function rt_val_uint(s: PAnsiChar; var code: LongInt): QWord; cdecl; external 'c' name 'fpc_pir_val_uint';
 function rt_ansi_upcase(const s: AnsiString): AnsiString; cdecl; external 'c' name 'fpc_pir_ansi_upcase';
 function rt_ansi_lowercase(const s: AnsiString): AnsiString; cdecl; external 'c' name 'fpc_pir_ansi_lowercase';
 function rt_ansi_cmp(const a, b: AnsiString): LongInt; cdecl; external 'c' name 'fpc_pir_ansi_cmp';
@@ -181,7 +183,7 @@ end;
 
 constructor Exception.CreateFmt(const Msg: AnsiString; const Args: array of const);
 begin
-  FMessage := Msg;
+  FMessage := Format(Msg, Args);
 end;
 
 procedure GetLocalTime(var SystemTime: TSystemTime);
@@ -273,7 +275,7 @@ function TryStrToQWord(const S: AnsiString; out Value: QWord): Boolean;
 var
   code: LongInt;
 begin
-  Value := QWord(rt_val_int(PAnsiChar(S), code));
+  Value := rt_val_uint(PAnsiChar(S), code);
   Result := code = 0;
 end;
 
@@ -566,7 +568,6 @@ begin
     begin
       I := I + 1;
       Prec := 0;
-      if (I <= N) and (Fmt[I] = '0') then ZeroPad := True;
       while (I <= N) and (Fmt[I] >= '0') and (Fmt[I] <= '9') do
       begin
         Prec := Prec * 10 + (Ord(Fmt[I]) - Ord('0'));
@@ -632,13 +633,16 @@ begin
         if (Prec >= 0) and (Prec < Length(ValStr)) then
           ValStr := Copy(ValStr, 1, Prec);
       end
-      else if (Spec = 'f') or (Spec = 'F') or (Spec = 'g') or (Spec = 'G') then
+      else if (Spec = 'f') or (Spec = 'F') or (Spec = 'g') or (Spec = 'G') or (Spec = 'e') or (Spec = 'E') then
       begin
-        if (Args[AI].VType = vtExtended) and (Args[AI].VExtended <> nil) then
-          VFlt := Args[AI].VExtended^
+        case Args[AI].VType of
+          vtExtended: if Args[AI].VExtended <> nil then VFlt := Args[AI].VExtended^ else VFlt := 0.0;
+          vtInt64:    if Args[AI].VInt64 <> nil then VFlt := Double(Args[AI].VInt64^) else VFlt := 0.0;
+          vtQWord:    if Args[AI].VQWord <> nil then VFlt := Double(Args[AI].VQWord^) else VFlt := 0.0;
         else
-          VFlt := Args[AI].VInteger;
-        ValStr := rt_float_to_str(VFlt);
+          VFlt := Double(Args[AI].VInteger);
+        end;
+        ValStr := rt_format_float(VFlt, LongInt(Prec), Byte(Spec));
       end
       else if (Spec = 'c') or (Spec = 'C') then
         ValStr := Args[AI].VChar;
@@ -706,7 +710,7 @@ end;
 
 function CreateDir(const NewDir: AnsiString): Boolean;
 begin
-  Result := rt_mkdir(PAnsiChar(NewDir)) = 0;
+  Result := rt_mkdir(PAnsiChar(NewDir)) <> 0;
 end;
 
 function ForceDirectories(const Dir: AnsiString): Boolean;
@@ -727,7 +731,7 @@ begin
       if not DirectoryExists(sub) then rt_mkdir(PAnsiChar(sub));
     end;
   end;
-  Result := rt_mkdir(PAnsiChar(Dir)) = 0;
+  Result := rt_mkdir(PAnsiChar(Dir)) <> 0;
 end;
 
 function GetLastOSError: LongInt;
@@ -743,7 +747,7 @@ end;
 function StringReplace(const S, OldPattern, NewPattern: AnsiString; Flags: TReplaceFlags): AnsiString;
 var
   p: LongInt;
-  rem: AnsiString;
+  rem, searchRem, searchPat: AnsiString;
 begin
   Result := '';
   rem := S;
@@ -752,13 +756,24 @@ begin
     Result := S;
     Exit;
   end;
-  p := Pos(OldPattern, rem);
+  if rfIgnoreCase in Flags then
+  begin
+    searchRem := UpperCase(rem);
+    searchPat := UpperCase(OldPattern);
+  end
+  else
+  begin
+    searchRem := rem;
+    searchPat := OldPattern;
+  end;
+  p := Pos(searchPat, searchRem);
   while p > 0 do
   begin
     Result := Result + Copy(rem, 1, p - 1) + NewPattern;
     rem := Copy(rem, p + Length(OldPattern), Length(rem));
     if not (rfReplaceAll in Flags) then Break;
-    p := Pos(OldPattern, rem);
+    searchRem := Copy(searchRem, p + Length(OldPattern), Length(searchRem));
+    p := Pos(searchPat, searchRem);
   end;
   Result := Result + rem;
 end;

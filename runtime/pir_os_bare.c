@@ -30,6 +30,10 @@ extern void  abort(void);
 int64_t __pir_os_clock_wall_ns(void) { return 0; }
 int64_t __pir_os_clock_mono_ns(void) { return 0; }
 void    __pir_os_sleep_ns(int64_t ns) { (void)ns; }
+int32_t __pir_os_local_time_fields(int64_t wall_ns, int32_t *out_8) {
+    (void)wall_ns;
+    return out_8 ? PIR_ERR_GENERIC : PIR_ERR_INVAL;
+}
 
 /* ---- Files / Console / Process ---- */
 
@@ -69,13 +73,105 @@ int64_t __pir_os_fd_seek(int32_t fd, int64_t offset, int32_t whence) {
 int64_t __pir_os_fd_size(int32_t fd) { (void)fd; return PIR_ERR_GENERIC; }
 int32_t __pir_os_fd_truncate(int32_t fd, int64_t size) { (void)fd; (void)size; return PIR_ERR_GENERIC; }
 int32_t __pir_os_fd_isatty(int32_t fd) { return (fd == PIR_FD_STDIN || fd == PIR_FD_STDOUT || fd == PIR_FD_STDERR) ? 1 : 0; }
+int32_t __pir_os_fd_stat(int32_t fd, int32_t *out_kind, int32_t *out_mode,
+                         int64_t *out_size, int64_t *out_mtime_ns) {
+    (void)fd; (void)out_kind; (void)out_mode; (void)out_size; (void)out_mtime_ns;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_fd_poll_read(int32_t fd, int64_t timeout_ns) {
+    (void)timeout_ns;
+    return (fd < 0) ? PIR_ERR_INVAL : 0;
+}
 int32_t __pir_os_path_unlink(const char *path) { (void)path; return PIR_ERR_GENERIC; }
 int32_t __pir_os_path_exists(const char *path) { (void)path; return 0; }
+int32_t __pir_os_path_stat(const char *path, int32_t follow_links,
+                           int32_t *out_kind, int32_t *out_mode,
+                           int64_t *out_size, int64_t *out_mtime_ns) {
+    (void)path; (void)follow_links; (void)out_kind; (void)out_mode;
+    (void)out_size; (void)out_mtime_ns;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_path_rename(const char *old_path, const char *new_path) {
+    (void)old_path; (void)new_path;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_path_chmod(const char *path, int32_t mode) {
+    (void)path; (void)mode;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_path_access(const char *path, int32_t mode_mask) {
+    (void)path; (void)mode_mask;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_mkdir(const char *path, int32_t mode) { (void)path; (void)mode; return PIR_ERR_GENERIC; }
 int32_t __pir_os_mkdir_p(const char *path) { (void)path; return PIR_ERR_GENERIC; }
+int32_t __pir_os_rmdir(const char *path) { (void)path; return PIR_ERR_GENERIC; }
+int32_t __pir_os_chdir(const char *path) { (void)path; return PIR_ERR_GENERIC; }
+int64_t __pir_os_realpath(const char *path, char *out_buf, int64_t out_cap) {
+    (void)path; (void)out_buf; (void)out_cap;
+    return PIR_ERR_GENERIC;
+}
+int64_t __pir_os_readlink(const char *path, char *out_buf, int64_t out_cap) {
+    (void)path; (void)out_buf; (void)out_cap;
+    return PIR_ERR_GENERIC;
+}
+int64_t __pir_os_temp_dir(char *out_buf, int64_t out_cap) {
+    (void)out_buf; (void)out_cap;
+    return PIR_ERR_GENERIC;
+}
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap) { (void)out_path; (void)out_cap; return PIR_ERR_GENERIC; }
+int32_t __pir_os_mkdtemp(const char *prefix, char *out_path, int64_t out_cap) {
+    (void)prefix; (void)out_path; (void)out_cap;
+    return PIR_ERR_GENERIC;
+}
 int32_t __pir_os_getcwd(char *out_buf, int64_t out_cap) { (void)out_buf; (void)out_cap; return PIR_ERR_GENERIC; }
+void   *__pir_os_dir_open(const char *path) { (void)path; return NULL; }
+int64_t __pir_os_dir_next(void *dir, char *out_name, int64_t out_cap, int32_t *out_kind) {
+    (void)out_name; (void)out_cap; (void)out_kind;
+    return dir ? PIR_ERR_GENERIC : PIR_ERR_INVAL;
+}
+int32_t __pir_os_dir_close(void *dir) { return dir ? PIR_ERR_GENERIC : PIR_ERR_INVAL; }
 int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap) { (void)name; (void)out_buf; (void)out_cap; return PIR_ERR_NOENT; }
+int32_t __pir_os_setenv(const char *name, const char *value, int32_t overwrite) {
+    (void)name; (void)value; (void)overwrite;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_unsetenv(const char *name) { (void)name; return PIR_ERR_GENERIC; }
+int64_t __pir_os_env_get_all(char *out_buf, int64_t out_cap) {
+    if (out_buf && out_cap > 0) out_buf[0] = '\0';
+    return 0;
+}
+int64_t __pir_os_exe_path(char *out_buf, int64_t out_cap) {
+    (void)out_buf; (void)out_cap;
+    return PIR_ERR_GENERIC;
+}
+int32_t __pir_os_getpid(void) { return 0; }
+int32_t __pir_os_shell(const char *cmd) { (void)cmd; return PIR_ERR_GENERIC; }
 int32_t __pir_os_spawn(const char *prog, const char *const *argv) { (void)prog; (void)argv; return PIR_ERR_GENERIC; }
+int32_t __pir_os_spawn_redir(const char *prog, const char *const *argv,
+                             int32_t in_fd, int32_t out_fd, int32_t err_fd) {
+    (void)prog; (void)argv; (void)in_fd; (void)out_fd; (void)err_fd;
+    return PIR_ERR_GENERIC;
+}
+void   *__pir_os_proc_spawn(const char *prog, const char *const *argv, int32_t flags) {
+    (void)prog; (void)argv; (void)flags;
+    return NULL;
+}
+int64_t __pir_os_proc_read(void *proc, void *buf, int64_t len) {
+    (void)buf; (void)len;
+    return proc ? PIR_ERR_GENERIC : PIR_ERR_INVAL;
+}
+int32_t __pir_os_proc_poll(void *proc, int32_t *out_exit_code) {
+    (void)out_exit_code;
+    return proc ? PIR_ERR_GENERIC : PIR_ERR_INVAL;
+}
+int32_t __pir_os_proc_wait(void *proc) { return proc ? PIR_ERR_GENERIC : PIR_ERR_INVAL; }
+void    __pir_os_proc_free(void *proc) { (void)proc; }
+int32_t __pir_os_random_bytes(void *buf, int64_t len) {
+    if (len < 0 || (!buf && len > 0)) return PIR_ERR_INVAL;
+    if (len == 0) return PIR_OK;
+    return PIR_ERR_GENERIC;
+}
 int32_t __pir_os_atexit(void (*fn)(void)) { (void)fn; return PIR_OK; }
 
 /* ---- Single-Threaded Sync / Thread Stubs ---- */

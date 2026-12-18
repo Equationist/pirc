@@ -304,7 +304,19 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     RETURN sz
   END LookupArchPtrSize;
 
-  PROCEDURE SetTarget*(triple: ARRAY OF CHAR): BOOLEAN;
+  PROCEDURE SetPtrSize*(sz: INTEGER): BOOLEAN;
+    VAR ok: BOOLEAN;
+  BEGIN
+    IF (sz = 2) OR (sz = 4) OR (sz = 8) THEN
+      ORB.SetPtrSize(sz);
+      ok := TRUE
+    ELSE
+      ok := FALSE
+    END ;
+    RETURN ok
+  END SetPtrSize;
+
+  PROCEDURE SetTargetWithPtrSize*(triple: ARRAY OF CHAR; ptrSzOverride: INTEGER): BOOLEAN;
     VAR arch: ARRAY 32 OF CHAR;
       i, len, ptrSz: INTEGER;
       ok: BOOLEAN;
@@ -320,7 +332,13 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     IF len = 0 THEN ok := FALSE END ;
     ptrSz := 0;
     IF ok THEN
-      IF StrEq(triple, "cortex-m0") THEN
+      IF ptrSzOverride # 0 THEN
+        IF (ptrSzOverride = 2) OR (ptrSzOverride = 4) OR (ptrSzOverride = 8) THEN
+          ptrSz := ptrSzOverride
+        ELSE
+          ptrSz := 0
+        END
+      ELSIF StrEq(triple, "cortex-m0") THEN
         ptrSz := 4
       ELSE
         i := 0;
@@ -342,6 +360,11 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
       ok := FALSE
     END ;
     RETURN ok
+  END SetTargetWithPtrSize;
+
+  PROCEDURE SetTarget*(triple: ARRAY OF CHAR): BOOLEAN;
+  BEGIN
+    RETURN SetTargetWithPtrSize(triple, 0)
   END SetTarget;
 
   (* ---- Type & symbol formatting ---- *)
@@ -659,6 +682,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     VAR off: LONGINT;
   BEGIN
     IF align < 1 THEN align := 1 END ;
+    IF align > ORB.PtrSize THEN align := ORB.PtrSize END ;
     IF sz < 1 THEN sz := 1 END ;
     off := ORB.AlignUp(curFrameSz, align);
     curFrameSz := off + sz;
@@ -667,7 +691,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
 
   PROCEDURE EnsureFrame*;
   BEGIN
-    IF curFrameSz = 0 THEN curFrameSz := 8 END
+    IF curFrameSz = 0 THEN curFrameSz := ORB.PtrSize END
   END EnsureFrame;
 
   PROCEDURE EmitEscapedByte(VAR b: TextBuf; ch: CHAR);
@@ -896,7 +920,7 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
   END BeginInitFunc;
 
   PROCEDURE EndFunc*(hasRet: BOOLEAN);
-    VAR sz: LONGINT;
+    VAR sz, al: LONGINT;
   BEGIN
     IF ~blockTerm THEN
       IF hasRet THEN
@@ -909,10 +933,12 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     BufAppendBuf(codeBuf, hdrBuf);
     BufStr(codeBuf, "entry:"); BufCh(codeBuf, 0AX);
     IF curFrameSz > 0 THEN
-      sz := ORB.AlignUp(curFrameSz, 8);
+      al := ORB.PtrSize;
+      sz := ORB.AlignUp(curFrameSz, al);
       BufStr(codeBuf, "    %fp = alloca.ptr ");
       BufLong(codeBuf, sz);
-      BufStr(codeBuf, ", align 8");
+      BufStr(codeBuf, ", align ");
+      BufLong(codeBuf, al);
       BufCh(codeBuf, 0AX)
     END ;
     BufAppendBuf(codeBuf, entryBuf);
@@ -978,7 +1004,8 @@ MODULE ORL; (* PIR v1.0.0 HIR Module & Text Emitter for oberon-pir, 2026 *)
     BufModGlobalSym(topBuf, 0);
     BufStr(topBuf, ", array(");
     BufLong(topBuf, sz);
-    BufStr(topBuf, ", i8), align 8");
+    BufStr(topBuf, ", i8), align ");
+    BufLong(topBuf, ORB.PtrSize);
     BufCh(topBuf, 0AX);
     BufStr(topBuf, "    .zero");
     BufCh(topBuf, 0AX);

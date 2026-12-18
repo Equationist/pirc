@@ -1,0 +1,354 @@
+module regression_core;
+
+import stdio { printf, EOF }
+
+// Bug 1: Negative i8/i16/i32 constants & negative enums
+type NegI8 enum i8 {
+    Min = -128,
+    NegOne = -1,
+    Pos = 5,
+}
+
+type NegI16 enum i16 {
+    Low = -32768,
+    Mid = -100,
+}
+
+type NegI32 enum i32 {
+    HugeNeg = -1000000,
+    Neg = -1,
+}
+
+fn i32 test_neg_constants() {
+    i32 eof_v = EOF;
+    i8 a = i8.min;
+    i16 b = i16.min;
+    i32 c = i32.min;
+    i64 d = i64.min;
+    NegI8 e8 = NegI8.Min;
+    NegI16 e16 = NegI16.Low;
+    NegI32 e32 = NegI32.Neg;
+
+    i32 sw_res = 0;
+    switch (e8) {
+    case Min:
+        sw_res = 10;
+        break;
+    case NegOne:
+        sw_res = 20;
+        break;
+    case Pos:
+        sw_res = 30;
+        break;
+    }
+
+    i32 sw_i8 = 0;
+    switch (a) {
+    case -128:
+        sw_i8 = 11;
+        break;
+    case -127 ... -1:
+        sw_i8 = 22;
+        break;
+    default:
+        sw_i8 = 33;
+        break;
+    }
+
+    printf("neg: eof=%d i8=%d i16=%d i32=%d i64=%d e=%d,%d,%d sw=%d,%d\n",
+           eof_v, a, b, c, d, e8, e16, e32, sw_res, sw_i8);
+    return 0;
+}
+
+// Bug 2: EnumAssocValue in functions and global initializers
+type Fruit enum u8 (const char* const label, i32 score) {
+    Apple  : { "apple",  11 },
+    Banana : { "banana", 22 },
+    Cherry : { "cherry", 33 },
+}
+
+const char* const* g_fruit_labels = Fruit.label;
+const i32* g_banana_score = &Fruit.score[Fruit.Banana];
+
+fn void test_enum_assoc() {
+    const char* const* tbl = Fruit.label;
+    printf("assoc: %s,%s,%s scores=%d,%d,%d\n",
+           Fruit.label[Fruit.Apple],
+           tbl[Fruit.Banana],
+           g_fruit_labels[Fruit.Cherry],
+           Fruit.score[Fruit.Apple],
+           *g_banana_score,
+           Fruit.score[Fruit.Cherry]);
+}
+
+// Bug 3 & 4: Self-referencing InitList assignment & overlapping aggregate self-assignment
+type Pair struct {
+    i32 a;
+    i32 b;
+}
+
+type BigBlob struct {
+    i64[8] data;
+}
+
+fn void test_aggregate_assign() {
+    Pair p = { .a = 10, .b = 20 }
+    p = { .a = p.b, .b = p.a }
+    printf("swap_init: %d,%d\n", p.a, p.b);
+
+    BigBlob b = { .data = { 1, 2, 3, 4, 5, 6, 7, 8 } }
+    b = b;
+    printf("self_assign: %d,%d,%d\n", b.data[0], b.data[3], b.data[7]);
+}
+
+// Bug 5: Compound assignment usual arithmetic conversions & narrow shifts
+fn void test_compound_assign() {
+    i32 sx = -10;
+    u32 uy = 3;
+    sx /= uy;
+    i32 sr = -10;
+    sr %= uy;
+
+    i64 s64 = -10;
+    u64 u64y = 3;
+    s64 /= u64y;
+
+    u8 ux = 200;
+    i8 iy = -1;
+    ux /= iy;
+
+    u8 sh8 = 1;
+    sh8 <<= 8;
+    u16 sh16 = 1;
+    sh16 <<= 16;
+
+    u8 rsh8 = 0x80;
+    rsh8 >>= 1;
+    i8 srsh8 = -4;
+    srsh8 >>= 1;
+    u8 rsh8_big = 0xFF;
+    rsh8_big >>= 8;
+
+    printf("compound: sx=%d sr=%d s64=%d ux=%d sh=%d,%d rsh=%d,%d,%d\n",
+           sx, sr, s64, ux, sh8, sh16, rsh8, srsh8, rsh8_big);
+}
+
+// Bug 7: Union bitfields
+type UBits union {
+    u32 raw;
+    u32 lo : 5;
+    i32 slo : 5;
+    u32 mid : 12;
+}
+
+const UBits G_ub_lo = { .lo = 19 }
+const UBits G_ub_slo = { .slo = -7 }
+
+fn void test_union_bitfields() {
+    UBits u = { .raw = 0xABCD1234 }
+    u32 r_lo = u.lo;
+    i32 r_slo = u.slo;
+    u.lo = 0x1F;
+    u32 raw_after_lo = u.raw;
+    u.slo = -3;
+    u32 raw_after_slo = u.raw;
+    i32 slo_after = u.slo;
+    UBits u2 = { .lo = 13 }
+    printf("ubit: g=%d,%d r=%d,%d raw1=%x raw2=%x slo2=%d u2=%d\n",
+           G_ub_lo.lo, G_ub_slo.slo, r_lo, r_slo, raw_after_lo, raw_after_slo, slo_after, u2.lo);
+}
+
+// Bug 8: 9-byte packed bitfields (signed & unsigned, plus byval/retbuf passing)
+type Packed9U struct @(packed) {
+    u8 pad : 3;
+    u64 val : 64;
+}
+
+type Packed9S struct @(packed) {
+    u8 pad : 5;
+    i64 val : 63;
+}
+
+const Packed9U G_p9u = { .pad = 5, .val = 0xFEDCBA9876543210 }
+const Packed9S G_p9s = { .pad = 21, .val = -0x123456789ABCDEF }
+
+fn Packed9U bump_p9u(Packed9U x) {
+    x.pad = (u8)((x.pad + 1) & 7);
+    x.val += 0x11;
+    return x;
+}
+
+fn Packed9S bump_p9s(Packed9S x) {
+    x.val -= 5;
+    return x;
+}
+
+fn void test_packed9_bitfields() {
+    Packed9U lu = G_p9u;
+    Packed9U ru = bump_p9u(lu);
+    Packed9S ls = G_p9s;
+    Packed9S rs = bump_p9s(ls);
+    printf("p9: sz=%d,%d u=%d:%x->%d:%x s=%d:%d->%d:%d\n",
+           sizeof(Packed9U), sizeof(Packed9S),
+           G_p9u.pad, G_p9u.val, ru.pad, ru.val,
+           G_p9s.pad, G_p9s.val, rs.pad, rs.val);
+}
+
+// Bug 9: Unary + integer promotion
+fn void test_unary_plus() {
+    u8 b = 200;
+    i8 sb = -5;
+    u16 w = 40000;
+    i16 sw = -1234;
+    printf("uplus: %d %d %d %d sz=%d\n", +b, +sb, +w, +sw, sizeof(+b));
+}
+
+// Bug 10: goto into dead if/else/compound/while/for/switch
+fn i32 test_goto_dead_impl(i32 mode) {
+    i32 acc = 0;
+    i32 wi = 0;
+    i32 fi = 0;
+    if (mode == 0) goto in_if;
+    if (mode == 1) goto in_else;
+    if (mode == 2) goto in_block;
+    if (mode == 3) goto in_while;
+    if (mode == 4) goto in_for;
+    goto in_switch;
+
+    if (mode > 100) {
+        acc += 999;
+    in_if:
+        acc += 11;
+    } else {
+        acc += 888;
+    in_else:
+        acc += 22;
+    }
+    return acc;
+
+    {
+        acc += 777;
+    in_block:
+        acc += 33;
+        return acc;
+    }
+
+    while (wi < 2) {
+        acc += 100;
+    in_while:
+        acc += 1;
+        wi++;
+    }
+    return acc;
+
+    for (fi = 50; fi < 3; fi++) {
+        acc += 10;
+    in_for:
+        acc += 1;
+    }
+    return acc;
+
+    switch (mode) {
+    case 99:
+        acc += 500;
+    in_switch:
+        acc += 4;
+        fallthrough;
+    case 100:
+        acc += 5;
+        break;
+    default:
+        acc += 600;
+        break;
+    }
+    return acc;
+}
+
+fn void test_goto_dead() {
+    printf("goto: %d %d %d %d %d %d\n",
+           test_goto_dead_impl(0),
+           test_goto_dead_impl(1),
+           test_goto_dead_impl(2),
+           test_goto_dead_impl(3),
+           test_goto_dead_impl(4),
+           test_goto_dead_impl(5));
+}
+
+// Bug 11: bool++ / bool--
+fn void test_bool_incdec() {
+    bool b1 = true;
+    bool old1 = b1++;
+    bool b2 = false;
+    bool old2 = b2++;
+    bool b3 = true;
+    bool old3 = b3--;
+    bool b4 = false;
+    bool old4 = b4--;
+    bool b5 = true;
+    bool pre5 = ++b5;
+    bool b6 = false;
+    bool pre6 = --b6;
+    printf("bool: %d/%d %d/%d %d/%d %d/%d %d/%d %d/%d\n",
+           (u8)old1, (u8)b1, (u8)old2, (u8)b2,
+           (u8)old3, (u8)b3, (u8)old4, (u8)b4,
+           (u8)pre5, (u8)b5, (u8)pre6, (u8)b6);
+}
+
+// Bug 12: Packed struct arrays/pointers/substructs + volatile struct members & bitfields
+type Inner struct {
+    i32 x;
+    i32 y;
+}
+
+type PackedComplex struct @(packed) {
+    u8 tag;
+    i32[3] arr;
+    Inner* ptr;
+    Inner sub;
+}
+
+type VolStruct struct {
+    i32 a;
+    u32 bf : 6;
+    i32 sbf : 6;
+}
+
+fn i32 sum_inner(Inner v) {
+    return v.x + v.y;
+}
+
+fn void test_packed_and_volatile() {
+    Inner target = { .x = 30, .y = 40 }
+    PackedComplex pc = {
+        .tag = 7,
+        .arr = { 100, 200, 300 },
+        .ptr = &target,
+        .sub = { .x = 5, .y = 6 },
+    }
+    pc.arr[1] += 50;
+    pc.ptr.x += 2;
+    i32 s = sum_inner(pc.sub);
+    printf("packed: tag=%d arr=%d,%d,%d ptr=%d,%d sub=%d\n",
+           pc.tag, pc.arr[0], pc.arr[1], pc.arr[2], pc.ptr.x, pc.ptr.y, s);
+
+    volatile VolStruct vs = { .a = 12, .bf = 17, .sbf = -9 }
+    volatile VolStruct* vp = &vs;
+    vp.a += 3;
+    vp.bf = 25;
+    vp.sbf = -4;
+    printf("vol: a=%d bf=%d sbf=%d\n", vp.a, vp.bf, vp.sbf);
+}
+
+public fn i32 main() {
+    test_neg_constants();
+    test_enum_assoc();
+    test_aggregate_assign();
+    test_compound_assign();
+    test_union_bitfields();
+    test_packed9_bitfields();
+    test_unary_plus();
+    test_goto_dead();
+    test_bool_incdec();
+    test_packed_and_volatile();
+    return 0;
+}

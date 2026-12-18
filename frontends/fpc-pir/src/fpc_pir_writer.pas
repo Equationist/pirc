@@ -113,10 +113,17 @@ procedure PirBufPutLn(var B: TPirBuf; const S: AnsiString);
 procedure PirBufPutInt(var B: TPirBuf; V: Int64);
 function PirBufToStr(const B: TPirBuf): AnsiString;
 
+procedure HashMapInit(var M: TPirHashMap; InitCap: LongInt);
+procedure HashMapClear(var M: TPirHashMap);
+function HashMapGet(const M: TPirHashMap; const Key: AnsiString; out Val: AnsiString): Boolean;
+function HashMapHas(const M: TPirHashMap; const Key: AnsiString): Boolean;
+procedure HashMapPut(var M: TPirHashMap; const Key, Val: AnsiString);
+
 function PirSym(const AName: AnsiString): AnsiString;
 function PirSanitizeName(const AName: AnsiString): AnsiString;
 function PirEscapeBytes(const S: AnsiString): AnsiString;
 function PirFormatFloat(V: Double): AnsiString;
+function PirFormatFloat32(V: Single): AnsiString;
 function PirCanonicalTriple(const ATriple: AnsiString): AnsiString;
 
 implementation
@@ -215,7 +222,7 @@ var
   I, N: SizeInt;
   H: QWord;
 begin
-  H := QWord(1469598103934665603);
+  H := QWord($CBF29CE484222325);
   N := Length(S);
   for I := 1 to N do
   begin
@@ -419,28 +426,20 @@ end;
 
 function PirFormatFloat(V: Double): AnsiString;
 var
-  S: AnsiString;
-  I, N: SizeInt;
-  HasDot: Boolean;
+  Bits: QWord;
 begin
-  if V <> V then Exit('nan');
-  if (V <> 0.0) and (V = V + V) then
-  begin
-    if V > 0.0 then Exit('inf') else Exit('-inf');
-  end;
-  S := FloatToStr(V);
-  N := Length(S);
-  HasDot := False;
-  for I := 1 to N do
-  begin
-    if (S[I] = '.') or (S[I] = 'e') or (S[I] = 'E') then
-    begin
-      HasDot := True;
-      Break;
-    end;
-  end;
-  if not HasDot then S := S + '.0';
-  Result := S;
+  Bits := 0;
+  Move(V, Bits, 8);
+  Result := 'f64:0x' + IntToHex(Bits, 16);
+end;
+
+function PirFormatFloat32(V: Single): AnsiString;
+var
+  Bits: DWord;
+begin
+  Bits := 0;
+  Move(V, Bits, 4);
+  Result := 'f32:0x' + IntToHex(QWord(Bits), 8);
 end;
 
 function PirCanonicalTriple(const ATriple: AnsiString): AnsiString;
@@ -448,7 +447,9 @@ var
   L: AnsiString;
 begin
   L := LowerCase(Trim(ATriple));
-  if (L = '') or (L = 'host') or (L = 'darwin-arm64') or (L = 'arm64-darwin') then
+  if (L = '') or (L = 'host') then
+    Exit('');
+  if (L = 'darwin-arm64') or (L = 'arm64-darwin') then
     Exit('aarch64-apple-darwin');
   if (L = 'x86_64-darwin') or (L = 'darwin-x86_64') then
     Exit('x86_64-apple-darwin');
@@ -466,7 +467,7 @@ end;
 constructor TPirWriter.Create;
 begin
   inherited Create;
-  FTargetTriple := 'aarch64-apple-darwin';
+  FTargetTriple := '';
   PirBufInit(FTypes, 4096);
   PirBufInit(FSigs, 4096);
   PirBufInit(FExterns, 8192);

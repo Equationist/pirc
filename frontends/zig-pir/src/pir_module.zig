@@ -8,6 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
+const build_options = @import("build_options");
 const zc = @import("zig_compiler");
 const pw = @import("pir_writer.zig");
 
@@ -23,6 +24,24 @@ pub const PirRep = union(enum) {
     none,
     scalar: ScalarTy,
     aggregate,
+};
+
+pub const OptionalRepr = enum {
+    ptr_like,
+    error_set,
+    slice_like,
+    opv_payload,
+    @"struct",
+};
+
+pub const PackedCAbiBacking = struct {
+    backing_ty: Type,
+    sc: ScalarTy,
+};
+
+pub const SymDeclInfo = struct {
+    sig_def: []const u8,
+    is_c: bool,
 };
 
 pub const DataItem = union(enum) {
@@ -222,8 +241,15 @@ pub const PirModule = struct {
     sig_by_def: std.StringHashMapUnmanaged([]const u8) = .empty,
     sig_defs: std.ArrayList(struct { name: []const u8, def: []const u8 }) = .empty,
 
+    // Canonical declared signature per function symbol (for `: @Sig` call-site overrides
+    // when multiple `extern` declarations share a symbol name with differing signatures).
+    sym_declared_sig: std.StringHashMapUnmanaged(SymDeclInfo) = .empty,
+
     // Runtime helper externs declared on demand (e.g. libm, compiler_rt).
     helper_externs: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+
+    // Deduplicated auxiliary `.rodata` definitions emitted on demand (e.g. `@__zig_tagstr_*`).
+    aux_rodata: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
 
     // Debug source files registered (`.file <id>, "<path>"`).
     file_ids: std.AutoHashMapUnmanaged(Zcu.File.Index, u32) = .empty,
@@ -298,7 +324,9 @@ pub const PirModule = struct {
         self.agg_type_by_zig.deinit(self.gpa);
         self.sig_by_def.deinit(self.gpa);
         self.sig_defs.deinit(self.gpa);
+        self.sym_declared_sig.deinit(self.gpa);
         self.helper_externs.deinit(self.gpa);
+        self.aux_rodata.deinit(self.gpa);
         self.file_ids.deinit(self.gpa);
         self.file_paths.deinit(self.gpa);
         self.dbg_type_by_key.deinit(self.gpa);
@@ -335,6 +363,76 @@ pub const PirModule = struct {
         return ScalarTy.vecFor(elem_sc, len);
     }
 
+    pub fn classifyOptional(self: *const PirModule, opt_ty: Type) OptionalRepr {
+        // C pointers `[*c]T` can appear in `is_null` / `is_non_null`.
+        if (opt_ty.zigTypeTag(self.zcu) == .pointer) return .ptr_like;
+        const payload_ty = opt_ty.optionalChild(self.zcu);
+        if (opt_ty.optionalReprIsPayload(self.zcu)) {
+            return switch (payload_ty.zigTypeTag(self.zcu)) {
+                .error_set => .error_set,
+                .pointer => if (payload_ty.isSlice(self.zcu)) .slice_like else .ptr_like,
+                else => unreachable,
+            };
+        }
+        if (!payload_ty.hasRuntimeBits(self.zcu)) return .opv_payload;
+        return .@"struct";
+    }
+
+    /// If `ty` is a `packed struct` or `packed union` whose backing integer fits in a PIR
+    /// scalar (`<= 128` bits), returns the backing integer Zig type and PIR scalar type for
+    /// C ABI lowering.
+    pub fn packedCAbiBacking(self: *const PirModule, ty: Type) ?PackedCAbiBacking {
+        if (!ty.hasRuntimeBits(self.zcu)) return null;
+        const tag = ty.zigTypeTag(self.zcu);
+        if (tag != .@"struct" and tag != .@"union") return null;
+        if (ty.containerLayout(self.zcu) != .@"packed") return null;
+        const backing_ty = ty.backingIntType(self.zcu);
+        return switch (self.classifyType(backing_ty)) {
+            .scalar => |sc| .{ .backing_ty = backing_ty, .sc = sc },
+            else => null,
+        };
+    }
+
+    /// Returns true if `ty` is or recursively contains a bitpacked storage type
+    /// (`@Vector(N, bool)`, `packed struct`, or `packed union`), whose field stores
+    /// lower to read-modify-write sequences that would otherwise read uninit stack bytes.
+    pub fn typeContainsBitpacked(self: *const PirModule, ty: Type) bool {
+        if (!ty.hasRuntimeBits(self.zcu)) return false;
+        return switch (ty.zigTypeTag(self.zcu)) {
+            .vector => ty.childType(self.zcu).zigTypeTag(self.zcu) == .bool,
+            .@"struct" => blk: {
+                if (ty.isTuple(self.zcu)) {
+                    const tup = self.ip.indexToKey(ty.toIntern()).tuple_type;
+                    for (tup.types.get(self.ip), tup.values.get(self.ip)) |fty_ip, fval_ip| {
+                        if (fval_ip != .none) continue;
+                        if (self.typeContainsBitpacked(Type.fromInterned(fty_ip))) break :blk true;
+                    }
+                    break :blk false;
+                }
+                const st = self.ip.loadStructType(ty.toIntern());
+                if (st.layout == .@"packed") break :blk true;
+                const field_types = st.field_types.get(self.ip);
+                var it = st.iterateRuntimeOrder(self.ip);
+                while (it.next()) |fi| {
+                    if (self.typeContainsBitpacked(Type.fromInterned(field_types[fi]))) break :blk true;
+                }
+                break :blk false;
+            },
+            .@"union" => blk: {
+                const un = self.zcu.typeToUnion(ty).?;
+                if (un.layout == .@"packed") break :blk true;
+                for (un.field_types.get(self.ip)) |fty_ip| {
+                    if (self.typeContainsBitpacked(Type.fromInterned(fty_ip))) break :blk true;
+                }
+                break :blk false;
+            },
+            .array => self.typeContainsBitpacked(ty.childType(self.zcu)),
+            .optional => self.typeContainsBitpacked(ty.optionalChild(self.zcu)),
+            .error_union => self.typeContainsBitpacked(ty.errorUnionPayload(self.zcu)),
+            else => false,
+        };
+    }
+
     pub fn classifyType(self: *const PirModule, ty: Type) PirRep {
         if (!ty.hasRuntimeBits(self.zcu)) return .none;
         return switch (ty.zigTypeTag(self.zcu)) {
@@ -363,9 +461,10 @@ pub const PirModule = struct {
                 if (ty.isSlice(self.zcu)) break :blk .aggregate;
                 break :blk .{ .scalar = .ptr };
             },
-            .optional => blk: {
-                if (ty.isPtrLikeOptional(self.zcu)) break :blk .{ .scalar = .ptr };
-                break :blk .aggregate;
+            .optional => switch (self.classifyOptional(ty)) {
+                .ptr_like => .{ .scalar = .ptr },
+                .error_set => .{ .scalar = ScalarTy.intForBits(self.zcu.errorSetBits()) },
+                .slice_like, .opv_payload, .@"struct" => .aggregate,
             },
             .vector => blk: {
                 if (self.classifyLegalVec(ty)) |vt| break :blk .{ .scalar = vt };
@@ -430,6 +529,7 @@ pub const PirModule = struct {
             .int => ty.intInfo(self.zcu).bits,
             .@"enum" => ty.backingIntType(self.zcu).intInfo(self.zcu).bits,
             .error_set => self.zcu.errorSetBits(),
+            .optional => if (self.classifyOptional(ty) == .error_set) self.zcu.errorSetBits() else 0,
             .vector => self.intBitWidth(ty.childType(self.zcu)),
             else => 0,
         };
@@ -438,6 +538,56 @@ pub const PirModule = struct {
     pub fn getAlignBytes(self: *const PirModule, ty: Type) u32 {
         const a = ty.abiAlignment(self.zcu).toByteUnits() orelse 1;
         return @intCast(@max(a, 1));
+    }
+
+    pub fn ptrAlignBytes(self: *const PirModule, ptr_ty: Type) u32 {
+        const a = ptr_ty.ptrAlignment(self.zcu).toByteUnits() orelse 1;
+        return @intCast(@max(a, 1));
+    }
+
+    /// Largest power-of-two alignment (capped at `base_align`) dividing `byte_offset`.
+    pub fn alignForOffset(base_align: u32, byte_offset: u64) u32 {
+        const ba = @max(base_align, 1);
+        if (byte_offset == 0) return ba;
+        const lsb = byte_offset & (~byte_offset +% 1);
+        const off_al: u32 = @intCast(@min(lsb, @as(u64, ba)));
+        return @max(off_al, 1);
+    }
+
+    /// Effective alignment of field `field_index` inside container `agg_ty` at `byte_offset`,
+    /// bounded by container base alignment, explicit field alignment (`align(1)`), and offset alignment.
+    pub fn fieldAlignBytes(
+        self: *const PirModule,
+        agg_ty: Type,
+        field_index: usize,
+        field_ty: Type,
+        base_align: u32,
+        byte_offset: u64,
+    ) u32 {
+        const off_al = alignForOffset(base_align, byte_offset);
+        const field_decl_al: u32 = blk: {
+            switch (agg_ty.zigTypeTag(self.zcu)) {
+                .@"struct", .@"union" => {
+                    if (agg_ty.containerLayout(self.zcu) != .@"packed") {
+                        const exp = agg_ty.explicitFieldAlignment(field_index, self.zcu);
+                        if (exp.toByteUnits()) |bu| break :blk @intCast(@max(bu, 1));
+                    }
+                },
+                else => {},
+            }
+            break :blk self.getAlignBytes(field_ty);
+        };
+        return @max(@min(off_al, field_decl_al), 1);
+    }
+
+    /// Byte offset of field `field_index` inside the struct/tuple/union pointed to by `ptr_agg_ty`
+    /// yielding a field pointer of type `ptr_field_ty`. Handles packed containers via `codegen.fieldOffset`.
+    pub fn fieldByteOffset(self: *const PirModule, ptr_agg_ty: Type, ptr_field_ty: Type, field_index: u32) u64 {
+        const agg_ty = ptr_agg_ty.childType(self.zcu);
+        return switch (agg_ty.zigTypeTag(self.zcu)) {
+            .@"union" => self.unionOffsets(agg_ty).payload_off,
+            else => codegen.fieldOffset(ptr_agg_ty, ptr_field_ty, field_index, self.zcu),
+        };
     }
 
     pub fn registerDebugFile(self: *PirModule, file_idx: Zcu.File.Index) !u32 {
@@ -450,11 +600,35 @@ pub const PirModule = struct {
         return id;
     }
 
-    pub fn registerHelperExtern(self: *PirModule, name: []const u8, decl_line: []const u8) !void {
+    pub fn recordDeclaredFuncSig(self: *PirModule, sym: []const u8, sig_def: []const u8, is_c: bool) !bool {
+        if (self.sym_declared_sig.contains(sym)) return false;
+        const sym_copy = try self.arena.dupe(u8, sym);
+        const sig_copy = try self.arena.dupe(u8, sig_def);
+        try self.sym_declared_sig.put(self.gpa, sym_copy, .{ .sig_def = sig_copy, .is_c = is_c });
+        return true;
+    }
+
+    pub fn registerHelperExtern(self: *PirModule, name: []const u8, decl_line: []const u8, sig_def: []const u8, is_c: bool) !void {
         if (self.helper_externs.contains(name)) return;
+        const claimed = try self.recordDeclaredFuncSig(name, sig_def, is_c);
+        if (!claimed) return;
         const name_copy = try self.arena.dupe(u8, name);
         const decl_copy = try self.arena.dupe(u8, decl_line);
         try self.helper_externs.put(self.gpa, name_copy, decl_copy);
+    }
+
+    pub fn registerRodataBytesZ(self: *PirModule, sym: []const u8, bytes: []const u8) !void {
+        const gop = try self.aux_rodata.getOrPut(self.gpa, sym);
+        if (gop.found_existing) return;
+        var sb = Buf.init(self.gpa);
+        defer sb.deinit();
+        try sb.writeAll(".rodata ");
+        try sb.writeGlobalSym(sym);
+        try sb.writeAll(", align 1\n    .bytes ");
+        try sb.writeEscapedString(bytes);
+        try sb.writeAll(", 0\n.enddata\n");
+        gop.key_ptr.* = try self.arena.dupe(u8, sym);
+        gop.value_ptr.* = try self.arena.dupe(u8, sb.items());
     }
 
     // =========================================================================
@@ -470,7 +644,7 @@ pub const PirModule = struct {
     pub fn ensureDbgCu(self: *PirModule) !void {
         if (self.dbg_cu_emitted) return;
         self.dbg_cu_emitted = true;
-        try self.dbg_defs.writeAll(".dbg_cu !cu0, producer=\"zig-pir 0.17.1\", lang=\"zig\", dir=");
+        try self.dbg_defs.print(".dbg_cu !cu0, producer=\"zig-pir {s}\", lang=\"zig\", dir=", .{build_options.version});
         try self.dbg_defs.writeEscapedString(self.dbg_dir);
         try self.dbg_defs.print(", opt={d}\n", .{self.dbg_opt_level});
     }
@@ -540,11 +714,18 @@ pub const PirModule = struct {
                 }
                 break :blk try self.getOrRegisterDbgVoidPtr();
             },
-            .optional => blk: {
-                if (ty.isPtrLikeOptional(self.zcu)) break :blk try self.getOrRegisterDbgVoidPtr();
-                const bits: u32 = @intCast(@min(@max(ty.abiSize(self.zcu) * 8, 8), 65536));
-                const key = try std.fmt.allocPrint(self.arena, "opt:{d}", .{bits});
-                break :blk try self.getOrRegisterDbgBase(key, "optional", bits, "unsigned");
+            .optional => switch (self.classifyOptional(ty)) {
+                .ptr_like => try self.getOrRegisterDbgVoidPtr(),
+                .error_set => blk: {
+                    const bits: u32 = self.zcu.errorSetBits();
+                    const key = try std.fmt.allocPrint(self.arena, "err:{d}", .{bits});
+                    break :blk try self.getOrRegisterDbgBase(key, "anyerror", bits, "unsigned");
+                },
+                .slice_like, .opv_payload, .@"struct" => blk: {
+                    const bits: u32 = @intCast(@min(@max(ty.abiSize(self.zcu) * 8, 8), 65536));
+                    const key = try std.fmt.allocPrint(self.arena, "opt:{d}", .{bits});
+                    break :blk try self.getOrRegisterDbgBase(key, "optional", bits, "unsigned");
+                },
             },
             .@"fn" => try self.getOrRegisterDbgVoidPtr(),
             .array, .vector => blk: {
@@ -740,6 +921,10 @@ pub const PirModule = struct {
     }
 
     fn writeCAbiFieldType(self: *PirModule, out: *Buf, ty: Type) anyerror!void {
+        if (self.packedCAbiBacking(ty)) |pb| {
+            try out.writeAll(pb.sc.name());
+            return;
+        }
         switch (self.classifyType(ty)) {
             .none => try out.writeAll("i8"),
             .scalar => |s| try out.writeAll(s.name()),
@@ -794,10 +979,11 @@ pub const PirModule = struct {
         const is_c = isCCallConv(fn_info.cc);
         const ret_ty = Type.fromInterned(fn_info.return_type);
         const ret_rep = self.classifyType(ret_ty);
+        const ret_packed = if (is_c) self.packedCAbiBacking(ret_ty) else null;
 
         try out.writeByte('(');
         var first = true;
-        if (ret_rep == .aggregate) {
+        if (ret_rep == .aggregate and ret_packed == null) {
             if (named_params) try out.writeAll("%ret_out: ");
             if (is_c) {
                 const tname = try self.getOrRegisterCAbiType(ret_ty);
@@ -831,10 +1017,15 @@ pub const PirModule = struct {
                 },
                 .aggregate => {
                     if (is_c) {
-                        const tname = try self.getOrRegisterCAbiType(pty);
-                        try out.writeAll("byval(");
-                        try out.writeGlobalSym(tname);
-                        try out.writeAll(") noalias");
+                        if (self.packedCAbiBacking(pty)) |pb| {
+                            try out.writeAll(pb.sc.name());
+                            try self.writeSmallIntExtParamAttr(out, pb.backing_ty, pb.sc);
+                        } else {
+                            const tname = try self.getOrRegisterCAbiType(pty);
+                            try out.writeAll("byval(");
+                            try out.writeGlobalSym(tname);
+                            try out.writeAll(") noalias");
+                        }
                     } else {
                         try out.writeAll("ptr noalias");
                     }
@@ -846,32 +1037,45 @@ pub const PirModule = struct {
             try out.writeAll("...");
         }
         try out.writeAll(") : ");
-        switch (ret_rep) {
-            .none, .aggregate => try out.writeAll("void"),
-            .scalar => |s| try out.writeAll(s.name()),
+        if (ret_packed) |pb| {
+            try out.writeAll(pb.sc.name());
+        } else {
+            switch (ret_rep) {
+                .none, .aggregate => try out.writeAll("void"),
+                .scalar => |s| try out.writeAll(s.name()),
+            }
         }
         try out.writeAll(if (is_c) ", cc \"c\"" else ", cc \"internal\"");
         if (is_c) {
-            if (ret_rep == .scalar) {
+            if (ret_packed) |pb| {
+                try self.writeSmallIntExtRetAttr(out, pb.backing_ty, pb.sc);
+            } else if (ret_rep == .scalar) {
                 try self.writeSmallIntExtRetAttr(out, ret_ty, ret_rep.scalar);
             }
         }
     }
 
-    /// Format the PIR parameter & return signature of a Zig function type.
-    /// Returns the `sig @S_N` symbol name for `call_indirect`.
-    pub fn getOrRegisterSig(self: *PirModule, fn_ty: Type) ![]const u8 {
+    pub fn formatFuncSig(self: *PirModule, fn_ty: Type) ![]const u8 {
         var def = Buf.init(self.gpa);
         defer def.deinit();
-
         try self.writeFuncSigBody(&def, fn_ty, false);
+        return try self.arena.dupe(u8, def.items());
+    }
 
-        const def_str = try self.arena.dupe(u8, def.items());
+    pub fn getOrRegisterSigRaw(self: *PirModule, def_str: []const u8) ![]const u8 {
         if (self.sig_by_def.get(def_str)) |existing| return existing;
+        const owned_def = try self.arena.dupe(u8, def_str);
         const name = try std.fmt.allocPrint(self.arena, "S_{d}", .{self.sig_defs.items.len});
-        try self.sig_defs.append(self.gpa, .{ .name = name, .def = def_str });
-        try self.sig_by_def.put(self.gpa, def_str, name);
+        try self.sig_defs.append(self.gpa, .{ .name = name, .def = owned_def });
+        try self.sig_by_def.put(self.gpa, owned_def, name);
         return name;
+    }
+
+    /// Format the PIR parameter & return signature of a Zig function type.
+    /// Returns the `sig @S_N` symbol name for `call_indirect` or `: @Sig` overrides.
+    pub fn getOrRegisterSig(self: *PirModule, fn_ty: Type) ![]const u8 {
+        const def_str = try self.formatFuncSig(fn_ty);
+        return self.getOrRegisterSigRaw(def_str);
     }
 
     pub fn collectExports(self: *PirModule) !void {
@@ -952,7 +1156,7 @@ pub const PirModule = struct {
     }
 
     pub fn enqueueNav(self: *PirModule, nav_idx: InternPool.Nav.Index) !void {
-        _ = try self.getNavSymbol(nav_idx);
+        const sym = try self.getNavSymbol(nav_idx);
         const nav = self.ip.getNav(nav_idx);
         const res = nav.resolved orelse return;
         if (res.value == .none) return;
@@ -960,12 +1164,19 @@ pub const PirModule = struct {
             .func => {
                 if (!self.func_queue.contains(res.value)) {
                     try self.func_queue.put(self.gpa, res.value, {});
+                    const fn_ty = Type.fromInterned(self.zcu.funcInfo(res.value).ty);
+                    const fn_info = self.zcu.typeToFunc(fn_ty).?;
+                    const sig_def = try self.formatFuncSig(fn_ty);
+                    _ = try self.recordDeclaredFuncSig(sym, sig_def, isCCallConv(fn_info.cc));
                 }
             },
             .@"extern" => |ext| {
                 const ext_ty = Type.fromInterned(ext.ty);
                 if (ext_ty.zigTypeTag(self.zcu) == .@"fn") {
-                    if (!self.extern_func_queue.contains(nav_idx)) {
+                    const fn_info = self.zcu.typeToFunc(ext_ty).?;
+                    const sig_def = try self.formatFuncSig(ext_ty);
+                    const claimed = try self.recordDeclaredFuncSig(sym, sig_def, isCCallConv(fn_info.cc));
+                    if (claimed and !self.extern_func_queue.contains(nav_idx)) {
                         try self.extern_func_queue.put(self.gpa, nav_idx, {});
                     }
                 } else {
@@ -987,6 +1198,10 @@ pub const PirModule = struct {
         const sym = try self.getNavSymbol(func.owner_nav);
         if (!self.func_queue.contains(func_ip)) {
             try self.func_queue.put(self.gpa, func_ip, {});
+            const fn_ty = Type.fromInterned(func.ty);
+            const fn_info = self.zcu.typeToFunc(fn_ty).?;
+            const sig_def = try self.formatFuncSig(fn_ty);
+            _ = try self.recordDeclaredFuncSig(sym, sig_def, isCCallConv(fn_info.cc));
         }
         return sym;
     }
@@ -1043,14 +1258,30 @@ pub const PirModule = struct {
             .opt_payload => |opt_ptr| self.resolveConstPtr(opt_ptr, offset),
             .field => |field| {
                 const base_ptr = Value.fromInterned(field.base);
-                const base_ty = base_ptr.typeOf(self.zcu).childType(self.zcu);
+                const base_ptr_ty = base_ptr.typeOf(self.zcu);
+                const base_ty = base_ptr_ty.childType(self.zcu);
                 const field_off: u64 = switch (base_ty.zigTypeTag(self.zcu)) {
                     .pointer => switch (field.index) {
                         Value.slice_ptr_index => 0,
                         Value.slice_len_index => self.ptr_bytes,
                         else => unreachable,
                     },
-                    .@"struct" => base_ty.structFieldOffset(@intCast(field.index), self.zcu),
+                    .@"struct" => if (base_ty.containerLayout(self.zcu) == .@"packed") blk: {
+                        const dst_ptr_ty = Type.fromInterned(ptr.ty);
+                        const base_bit: u64 = base_ptr_ty.ptrInfo(self.zcu).packed_offset.bit_offset;
+                        const field_bit: u64 = if (self.zcu.typeToPackedStruct(base_ty)) |ls|
+                            self.zcu.structPackedFieldBitOffset(ls, @intCast(field.index))
+                        else
+                            0;
+                        const dst_bit: u64 = if (dst_ptr_ty.zigTypeTag(self.zcu) == .pointer)
+                            dst_ptr_ty.ptrInfo(self.zcu).packed_offset.bit_offset
+                        else
+                            0;
+                        if (base_bit + field_bit >= dst_bit and (base_bit + field_bit - dst_bit) % 8 == 0) {
+                            break :blk codegen.fieldOffset(base_ptr_ty, dst_ptr_ty, @intCast(field.index), self.zcu);
+                        }
+                        break :blk (base_bit + field_bit) / 8;
+                    } else base_ty.structFieldOffset(@intCast(field.index), self.zcu),
                     .@"union" => self.unionOffsets(base_ty).payload_off,
                     else => 0,
                 };
@@ -1068,6 +1299,17 @@ pub const PirModule = struct {
             },
             .comptime_alloc, .comptime_field => .{ .int = offset },
         };
+    }
+
+    fn writeErrorCode(self: *const PirModule, db: *DataBuilder, code: u32) !void {
+        const sc = ScalarTy.intForBits(self.zcu.errorSetBits());
+        switch (sc) {
+            .i8 => try db.writeInt(u8, @intCast(code), self.endian),
+            .i16 => try db.writeInt(u16, @intCast(code), self.endian),
+            .i32 => try db.writeInt(u32, code, self.endian),
+            .i64 => try db.writeInt(u64, code, self.endian),
+            else => try db.writeInt(u16, @intCast(code), self.endian),
+        }
     }
 
     /// Serialize any Zig `Value` into a `DataBuilder` matching Zig's exact target ABI layout.
@@ -1098,16 +1340,16 @@ pub const PirModule = struct {
             },
             .err => |err| {
                 const code = try self.pt.getErrorValue(err.name);
-                try db.writeInt(u16, @intCast(code), self.endian);
+                try self.writeErrorCode(db, code);
             },
             .error_union => |eu| {
                 const payload_ty = ty.errorUnionPayload(self.zcu);
-                const err_val: u16 = switch (eu.val) {
-                    .err_name => |en| @intCast(try self.pt.getErrorValue(en)),
+                const err_val: u32 = switch (eu.val) {
+                    .err_name => |en| try self.pt.getErrorValue(en),
                     .payload => 0,
                 };
                 if (!payload_ty.hasRuntimeBits(self.zcu)) {
-                    try db.writeInt(u16, err_val, self.endian);
+                    try self.writeErrorCode(db, err_val);
                     return;
                 }
                 const start = db.byte_pos;
@@ -1115,7 +1357,7 @@ pub const PirModule = struct {
                 const pay_off = codegen.errUnionPayloadOffset(payload_ty, self.zcu);
                 if (err_off < pay_off) {
                     if (err_off > 0) try db.writeZeros(err_off);
-                    try db.writeInt(u16, err_val, self.endian);
+                    try self.writeErrorCode(db, err_val);
                     const cur = db.byte_pos - start;
                     if (pay_off > cur) try db.writeZeros(pay_off - cur);
                     switch (eu.val) {
@@ -1130,7 +1372,7 @@ pub const PirModule = struct {
                     }
                     const cur = db.byte_pos - start;
                     if (err_off > cur) try db.writeZeros(err_off - cur);
-                    try db.writeInt(u16, err_val, self.endian);
+                    try self.writeErrorCode(db, err_val);
                 }
                 const written = db.byte_pos - start;
                 if (abi_size > written) try db.writeZeros(abi_size - written);
@@ -1549,6 +1791,9 @@ pub const PirModule = struct {
                 try out.print("    .iptr {d}\n", .{s.len});
             }
             try out.writeAll(".enddata\n");
+        }
+        for (self.aux_rodata.values()) |decl_text| {
+            try out.writeAll(decl_text);
         }
     }
 

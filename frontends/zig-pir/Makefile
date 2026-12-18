@@ -18,8 +18,7 @@ CC_OPT       ?= -O2
 # ReleaseFast or ReleaseSmall (supported by upstream zig1 bootstrap C backend)
 ZIG_OPT      ?= ReleaseFast
 
-HOST_OS      := $(shell uname -s)
-HOST_ARCH    := $(shell uname -m)
+include ../common/host_target.mk
 
 ifeq ($(HOST_OS),Darwin)
   ZIG_HOST_OS := macos
@@ -27,22 +26,18 @@ ifeq ($(HOST_OS),Darwin)
 else ifeq ($(HOST_OS),FreeBSD)
   ZIG_HOST_OS := freebsd
   STACK_FLAG  := -Wl,-z,stack-size=0x3000000
+else ifeq ($(HOST_OS),OpenBSD)
+  ZIG_HOST_OS := openbsd
+  STACK_FLAG  := -Wl,-z,stack-size=0x3000000
+else ifeq ($(HOST_OS),NetBSD)
+  ZIG_HOST_OS := netbsd
+  STACK_FLAG  := -Wl,-z,stack-size=0x3000000
 else
   ZIG_HOST_OS := linux
   STACK_FLAG  := -Wl,-z,stack-size=0x3000000
 endif
 
-ifeq ($(HOST_ARCH),arm64)
-  ZIG_HOST_ARCH := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  ZIG_HOST_ARCH := aarch64
-else ifeq ($(HOST_ARCH),amd64)
-  ZIG_HOST_ARCH := x86_64
-else
-  ZIG_HOST_ARCH := $(HOST_ARCH)
-endif
-
-ZIG_HOST_TRIPLE ?= $(ZIG_HOST_ARCH)-$(ZIG_HOST_OS)
+ZIG_HOST_TRIPLE ?= $(TRIPLE_ARCH)-$(ZIG_HOST_OS)
 
 # Work around GCC bugs 119085 (union SRA miscompilation) and 94081 (packed-member warnings)
 # on C backend output, matching upstream Zig's bootstrap.c.

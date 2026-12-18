@@ -11,7 +11,21 @@ uses
   {$ifdef FPC_PIR_STAGE0}objpas,{$endif}
   SysUtils, compiler, fpc_pir_writer, fpc_pir_codegen;
 
+type
+  TPirTargetInfo = record
+    Triple: AnsiString;
+    Arch: AnsiString;
+    OS: AnsiString;
+    Pal: AnsiString;
+    RtPal: AnsiString;
+    PtrBytes: LongInt;
+    Endian: AnsiString;
+  end;
+
 function rt_system_exec(cmd: PAnsiChar): LongInt; cdecl; external 'c' name 'fpc_pir_system';
+function rt_run_process(exe: PAnsiChar; argv: Pointer; argc: LongInt; var out_ansi: AnsiString): LongInt; cdecl; external 'c' name 'fpc_pir_run_process';
+function rt_mkdtemp(prefix: PAnsiChar): AnsiString; cdecl; external 'c' name 'fpc_pir_mkdtemp';
+procedure rt_rmdir_rf(path: PAnsiChar); cdecl; external 'c' name 'fpc_pir_rmdir_rf';
 
 procedure PrintHelp;
 begin
@@ -27,7 +41,7 @@ begin
   WriteLn('  -S, --emit-asm         Emit target assembly via pirc');
   WriteLn('  -c                     Emit native object file (.o)');
   WriteLn('  -O0 | -O1 | -O2 | -O3  Optimization level for pirc (default: -O0)');
-  WriteLn('  --target=<triple>      PIR target triple (default: aarch64-apple-darwin)');
+  WriteLn('  --target=<triple>      PIR target triple (default: host target via pirc)');
   WriteLn('  -o, --output <path>    Output file path');
   WriteLn('  -Fu<dir>, --unit-path=<dir>  Add unit search directory');
   WriteLn('  -Fi<dir>               Add include search directory');
@@ -97,6 +111,66 @@ begin
   Result := 'pirc';
 end;
 
+function QueryTargetInfo(const PircPath, ReqTriple: AnsiString; var Info: TPirTargetInfo): Boolean;
+var
+  Argv: array[0..1] of PAnsiChar;
+  Arg0, Arg1, OutText, Line, K, V: AnsiString;
+  Argc, RC: LongInt;
+  I, N, LineStart, EqPos: SizeInt;
+begin
+  Result := False;
+  Info.Triple := '';
+  Info.Arch := '';
+  Info.OS := '';
+  Info.Pal := '';
+  Info.RtPal := '';
+  Info.PtrBytes := 8;
+  Info.Endian := 'little';
+
+  Arg1 := '--print-target-info';
+  if ReqTriple <> '' then
+  begin
+    Arg0 := '--target=' + ReqTriple;
+    Argv[0] := PAnsiChar(Arg0);
+    Argv[1] := PAnsiChar(Arg1);
+    Argc := 2;
+  end
+  else
+  begin
+    Argv[0] := PAnsiChar(Arg1);
+    Argv[1] := nil;
+    Argc := 1;
+  end;
+
+  OutText := '';
+  RC := rt_run_process(PAnsiChar(PircPath), @Argv[0], Argc, OutText);
+  if RC <> 0 then Exit(False);
+
+  N := Length(OutText);
+  I := 1;
+  while I <= N do
+  begin
+    LineStart := I;
+    while (I <= N) and (OutText[I] <> #10) do I := I + 1;
+    Line := Trim(Copy(OutText, LineStart, I - LineStart));
+    if (I <= N) and (OutText[I] = #10) then I := I + 1;
+    EqPos := Pos('=', Line);
+    if EqPos > 1 then
+    begin
+      K := Copy(Line, 1, EqPos - 1);
+      V := Copy(Line, EqPos + 1, Length(Line) - EqPos);
+      if K = 'triple' then Info.Triple := V
+      else if K = 'arch' then Info.Arch := V
+      else if K = 'os' then Info.OS := V
+      else if K = 'pal' then Info.Pal := V
+      else if K = 'rt_pal' then Info.RtPal := V
+      else if K = 'ptr_bytes' then Info.PtrBytes := StrToIntDef(V, 8)
+      else if K = 'endian' then Info.Endian := V;
+    end;
+  end;
+  Result := Info.Triple <> '';
+end;
+
 function ReadWholeFile(const Path: AnsiString): AnsiString;
 var
   F: File;
@@ -129,39 +203,164 @@ begin
   Result := True;
 end;
 
-function StripTargetDirective(const PirText: AnsiString): AnsiString;
+function ExtractPirSymFromLine(const TrimmedLine: AnsiString; var Sym: AnsiString): Boolean;
+var
+  AtPos, J, N: SizeInt;
+begin
+  Sym := '';
+  AtPos := Pos('@', TrimmedLine);
+  if AtPos <= 0 then Exit(False);
+  N := Length(TrimmedLine);
+  if (AtPos < N) and (TrimmedLine[AtPos + 1] = '"') then
+  begin
+    J := AtPos + 2;
+    while (J <= N) and (TrimmedLine[J] <> '"') do
+    begin
+      if (TrimmedLine[J] = '\') and (J < N) then J := J + 2
+      else J := J + 1;
+    end;
+    if J <= N then Sym := Copy(TrimmedLine, AtPos, J - AtPos + 1)
+    else Sym := Copy(TrimmedLine, AtPos, N - AtPos + 1);
+    Exit(True);
+  end;
+  J := AtPos + 1;
+  while (J <= N) and (TrimmedLine[J] <> ' ') and (TrimmedLine[J] <> #9) and
+        (TrimmedLine[J] <> '(') and (TrimmedLine[J] <> ',') and (TrimmedLine[J] <> ':') do
+    J := J + 1;
+  Sym := Copy(TrimmedLine, AtPos, J - AtPos);
+  Result := Length(Sym) > 1;
+end;
+
+function MergeInterpPir(const TargetTriple, InterpRtText, UserPirText: AnsiString): AnsiString;
 var
   I, N, LineStart: SizeInt;
-  Line: AnsiString;
+  Line, Trimmed, Sym: AnsiString;
   OutBuf: TPirBuf;
+  Seen: TPirHashMap;
+  IsExternDecl: Boolean;
 begin
-  N := Length(PirText);
-  PirBufInit(OutBuf, N + 64);
+  HashMapInit(Seen, 256);
+  { Collect all symbols declared or defined in the interpreter runtime }
+  N := Length(InterpRtText);
   I := 1;
   while I <= N do
   begin
     LineStart := I;
-    while (I <= N) and (PirText[I] <> #10) do I := I + 1;
-    Line := Copy(PirText, LineStart, I - LineStart);
-    if (I <= N) and (PirText[I] = #10) then I := I + 1;
-    if Pos('.target ', Trim(Line)) <> 1 then
-      PirBufPutLn(OutBuf, Line);
+    while (I <= N) and (InterpRtText[I] <> #10) do I := I + 1;
+    Trimmed := Trim(Copy(InterpRtText, LineStart, I - LineStart));
+    if (I <= N) and (InterpRtText[I] = #10) then I := I + 1;
+    if (Pos('.proc ', Trimmed) = 1) or (Pos('.data ', Trimmed) = 1) or
+       (Pos('.rodata ', Trimmed) = 1) or (Pos('.alias ', Trimmed) = 1) then
+    begin
+      if ExtractPirSymFromLine(Trimmed, Sym) then
+        HashMapPut(Seen, Sym, '1');
+    end;
   end;
+
+  PirBufInit(OutBuf, Length(InterpRtText) + Length(UserPirText) + 128);
+  PirBufPutLn(OutBuf, '.target "' + TargetTriple + '"');
+  PirBufPutStr(OutBuf, InterpRtText);
+  PirBufPutLn(OutBuf, '');
+
+  { Append user PIR, stripping .target and deduplicating extern declarations }
+  N := Length(UserPirText);
+  I := 1;
+  while I <= N do
+  begin
+    LineStart := I;
+    while (I <= N) and (UserPirText[I] <> #10) do I := I + 1;
+    Line := Copy(UserPirText, LineStart, I - LineStart);
+    if (I <= N) and (UserPirText[I] = #10) then I := I + 1;
+    Trimmed := Trim(Line);
+    if Pos('.target ', Trimmed) = 1 then Continue;
+    IsExternDecl := (Pos('.proc extern ', Trimmed) = 1) or
+                    (Pos('.data extern ', Trimmed) = 1) or
+                    (Pos('.rodata extern ', Trimmed) = 1);
+    if IsExternDecl and ExtractPirSymFromLine(Trimmed, Sym) then
+    begin
+      if HashMapHas(Seen, Sym) then Continue;
+      HashMapPut(Seen, Sym, '1');
+    end;
+    PirBufPutLn(OutBuf, Line);
+  end;
+
   Result := PirBufToStr(OutBuf);
   PirBufFree(OutBuf);
 end;
 
+function EnsureCObjUpToDate(const CcBin, ArchFlags, CFlags, SrcPath, ObjPath: AnsiString): Boolean;
 var
-  I, PC, RC, K: LongInt;
+  Cmd: AnsiString;
+begin
+  if FileExists(ObjPath) and (FileAge(ObjPath) >= FileAge(SrcPath)) then
+    Exit(True);
+  Cmd := ShellQuote(CcBin) + ArchFlags + ' ' + CFlags + ' -c ' + ShellQuote(SrcPath) + ' -o ' + ShellQuote(ObjPath);
+  Result := rt_system_exec(PAnsiChar(Cmd)) = 0;
+end;
+
+function CompileAndCollectUnitObjs(const Dir, PircPath, TargetTriple, OptLevel: AnsiString;
+                                   var LinkObjs: AnsiString): Boolean;
+var
+  SR: TSearchRec;
+  PirFile, ObjFile, Cmd: AnsiString;
+begin
+  Result := True;
+  if not DirectoryExists(Dir) then Exit(True);
+  { First compile any .pir files in Dir whose .o is missing or stale }
+  if FindFirst(Dir + '/*.pir', faAnyFile, SR) = 0 then
+  begin
+    repeat
+      if (SR.Attr and faDirectory) = 0 then
+      begin
+        PirFile := Dir + '/' + SR.Name;
+        ObjFile := ChangeFileExt(PirFile, '.o');
+        if (not FileExists(ObjFile)) or (FileAge(ObjFile) < FileAge(PirFile)) then
+        begin
+          Cmd := ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' ' + OptLevel
+               + ' -c ' + ShellQuote(PirFile) + ' -o ' + ShellQuote(ObjFile);
+          if rt_system_exec(PAnsiChar(Cmd)) <> 0 then
+          begin
+            FindClose(SR);
+            Exit(False);
+          end;
+        end;
+      end;
+    until FindNext(SR) <> 0;
+    FindClose(SR);
+  end;
+  { Collect all .o files in Dir with safe quoting }
+  if FindFirst(Dir + '/*.o', faAnyFile, SR) = 0 then
+  begin
+    repeat
+      if (SR.Attr and faDirectory) = 0 then
+        LinkObjs := LinkObjs + ' ' + ShellQuote(Dir + '/' + SR.Name);
+    until FindNext(SR) <> 0;
+    FindClose(SR);
+  end;
+end;
+
+var
+  I, PC, RC: LongInt;
   Arg, NextArg: AnsiString;
   ModeEmitPir, ModeVerifyHir, ModeInterp, ModeEmitAsm, ModeCompileObj: Boolean;
   ModeDumpAst, ModeRawFpc, ModePerUnitPir, ModeNoAutoRtl, ModeBuildSystem: Boolean;
-  OptLevel, TargetTriple, OutPath, PircPath, RtlCacheDir, OutUnitDir: AnsiString;
+  OptLevel, ReqTriple, TargetTriple, OutPath, PircPath, RtlCacheDir, OutUnitDir: AnsiString;
   SrcFile, FpcArgs, ExtraLibs, BridgeRoot, RepoRoot, RtlShimDir: AnsiString;
-  TmpBase, TmpPir, TmpObj, InterpPir, RtObj, PirRtObj, Cmd, PirOut, InterpRtText: AnsiString;
-  UnitPir, UnitObj, LinkObjs: AnsiString;
+  TmpDir, TmpPir, TmpObj, InterpPir, RtObj, PirRtObj, PirOsObj, PirOsSrc: AnsiString;
+  CcBin, ArchFlags, SafeTriple, PalLibs, Cmd, PirOut, InterpRtText, LinkObjs: AnsiString;
+  TInfo: TPirTargetInfo;
   FpcRes: LongInt;
   SkipNext: Boolean;
+  RtlUnits: array[0..11] of AnsiString;
+  UI: LongInt;
+
+  procedure CleanupAndHalt(Code: LongInt);
+  begin
+    if TmpDir <> '' then
+      rt_rmdir_rf(PAnsiChar(TmpDir));
+    Halt(Code);
+  end;
+
 begin
   ModeEmitPir := False;
   ModeVerifyHir := False;
@@ -174,7 +373,8 @@ begin
   ModeNoAutoRtl := False;
   ModeBuildSystem := False;
   OptLevel := '-O0';
-  TargetTriple := 'aarch64-apple-darwin';
+  ReqTriple := '';
+  TargetTriple := '';
   OutPath := '';
   PircPath := '';
   RtlCacheDir := '';
@@ -182,6 +382,7 @@ begin
   SrcFile := '';
   FpcArgs := '-n';
   ExtraLibs := '';
+  TmpDir := '';
 
   PC := ParamCount;
   if PC = 0 then
@@ -228,7 +429,7 @@ begin
     else if (Arg = '-g') or (Arg = '--debug') then
       begin { accepted for CLI compatibility } end
     else if Pos('--target=', Arg) = 1 then
-      TargetTriple := PirCanonicalTriple(Copy(Arg, 10, Length(Arg) - 9))
+      ReqTriple := PirCanonicalTriple(Copy(Arg, 10, Length(Arg) - 9))
     else if Pos('--pirc=', Arg) = 1 then
       PircPath := Copy(Arg, 8, Length(Arg) - 7)
     else if Pos('--rtl-cache=', Arg) = 1 then
@@ -253,7 +454,7 @@ begin
       end;
     end
     else if (Length(Arg) > 2) and (Copy(Arg, 1, 2) = '-l') then
-      ExtraLibs := ExtraLibs + ' ' + Arg
+      ExtraLibs := ExtraLibs + ' ' + ShellQuote(Arg)
     else if Arg = '-Us' then
     begin
       ModeBuildSystem := True;
@@ -297,11 +498,22 @@ begin
   if RtlCacheDir = '' then
     RtlCacheDir := BridgeRoot + '/build/rtl_cache';
 
+  { Resolve canonical target metadata via pirc --print-target-info }
+  if not QueryTargetInfo(PircPath, ReqTriple, TInfo) then
+  begin
+    WriteLn(StdErr, 'fpc-pir: error: failed to query target info from ', PircPath);
+    Halt(1);
+  end;
+  TargetTriple := TInfo.Triple;
+
   { Ensure RTL PPU cache exists unless building system.pas or --no-auto-rtl }
   if (not ModeNoAutoRtl) and (not FileExists(RtlCacheDir + '/system.ppu')) then
   begin
     ForceDirectories(RtlCacheDir);
-    Cmd := ShellQuote(ParamStr(0)) + ' --no-auto-rtl --per-unit-pir -Us'
+    Cmd := ShellQuote(ParamStr(0)) + ' --no-auto-rtl --per-unit-pir'
+         + ' --pirc=' + ShellQuote(PircPath)
+         + ' --target=' + ShellQuote(TargetTriple)
+         + ' -Us'
          + ' -Fu' + ShellQuote(RtlShimDir)
          + ' -FE' + ShellQuote(RtlCacheDir)
          + ' -FU' + ShellQuote(RtlCacheDir)
@@ -312,19 +524,34 @@ begin
       WriteLn(StdErr, 'fpc-pir: error: failed to compile RTL system.pas');
       Halt(RC);
     end;
-    { Compile core RTL shim units into cache }
-    Cmd := 'for u in objpas strings math dos baseunix unix sysutils charset unixcp fpwidestring fpintres si_c; do '
-         + ShellQuote(ParamStr(0)) + ' --no-auto-rtl --per-unit-pir'
-         + ' -Fu' + ShellQuote(RtlCacheDir)
-         + ' -Fu' + ShellQuote(RtlShimDir)
-         + ' -FE' + ShellQuote(RtlCacheDir)
-         + ' -FU' + ShellQuote(RtlCacheDir)
-         + ' ' + ShellQuote(RtlShimDir) + '/"$u.pas" || exit 1; done';
-    RC := rt_system_exec(PAnsiChar(Cmd));
-    if RC <> 0 then
+    RtlUnits[0] := 'objpas';
+    RtlUnits[1] := 'strings';
+    RtlUnits[2] := 'math';
+    RtlUnits[3] := 'dos';
+    RtlUnits[4] := 'baseunix';
+    RtlUnits[5] := 'unix';
+    RtlUnits[6] := 'sysutils';
+    RtlUnits[7] := 'charset';
+    RtlUnits[8] := 'unixcp';
+    RtlUnits[9] := 'fpwidestring';
+    RtlUnits[10] := 'fpintres';
+    RtlUnits[11] := 'si_c';
+    for UI := 0 to 11 do
     begin
-      WriteLn(StdErr, 'fpc-pir: error: failed to compile RTL shim units');
-      Halt(RC);
+      Cmd := ShellQuote(ParamStr(0)) + ' --no-auto-rtl --per-unit-pir'
+           + ' --pirc=' + ShellQuote(PircPath)
+           + ' --target=' + ShellQuote(TargetTriple)
+           + ' -Fu' + ShellQuote(RtlCacheDir)
+           + ' -Fu' + ShellQuote(RtlShimDir)
+           + ' -FE' + ShellQuote(RtlCacheDir)
+           + ' -FU' + ShellQuote(RtlCacheDir)
+           + ' ' + ShellQuote(RtlShimDir + '/' + RtlUnits[UI] + '.pas');
+      RC := rt_system_exec(PAnsiChar(Cmd));
+      if RC <> 0 then
+      begin
+        WriteLn(StdErr, 'fpc-pir: error: failed to compile RTL shim unit ', RtlUnits[UI]);
+        Halt(RC);
+      end;
     end;
   end;
 
@@ -332,10 +559,17 @@ begin
   if (not ModeBuildSystem) and DirectoryExists(RtlCacheDir) then
     FpcArgs := FpcArgs + ' -Fu' + RtlCacheDir;
 
-  TmpBase := '/tmp/fpc_pir_' + IntToStr(Int64(GetProcessID));
+  { Create private PAL temp directory (cleaned up before exit) }
+  TmpDir := rt_mkdtemp('fpc_pir_');
+  if TmpDir = '' then
+  begin
+    WriteLn(StdErr, 'fpc-pir: error: cannot create temporary directory');
+    Halt(1);
+  end;
+
   if OutUnitDir = '' then
   begin
-    OutUnitDir := TmpBase + '_u';
+    OutUnitDir := TmpDir + '/u';
     ForceDirectories(OutUnitDir);
     FpcArgs := FpcArgs + ' -FE' + OutUnitDir + ' -FU' + OutUnitDir;
   end
@@ -355,17 +589,17 @@ begin
   if (FpcRes <> 0) or PirCG.HasError then
   begin
     if FpcRes = 0 then FpcRes := 1;
-    Halt(FpcRes);
+    CleanupAndHalt(FpcRes);
   end;
 
   { Per-unit PIR emission mode (e.g. RTL cache build or Stage-2 self-hosting) }
   if ModePerUnitPir then
-    Halt(0);
+    CleanupAndHalt(0);
 
   { --dump-ast alone without codegen outputs }
   if ModeDumpAst and (not ModeEmitPir) and (not ModeVerifyHir) and
      (not ModeInterp) and (not ModeEmitAsm) and (not ModeCompileObj) and (OutPath = '') then
-    Halt(0);
+    CleanupAndHalt(0);
 
   { --emit-pir }
   if ModeEmitPir then
@@ -375,20 +609,20 @@ begin
       if not PirCG.WriteCombinedPir(OutPath) then
       begin
         WriteLn(StdErr, 'fpc-pir: error: cannot write ', OutPath);
-        Halt(1);
+        CleanupAndHalt(1);
       end;
     end
     else
       Write(PirCG.GetCombinedPir);
-    Halt(0);
+    CleanupAndHalt(0);
   end;
 
   { Write combined PIR to temp file for pirc }
-  TmpPir := TmpBase + '.pir';
+  TmpPir := TmpDir + '/out.pir';
   if not PirCG.WriteCombinedPir(TmpPir) then
   begin
     WriteLn(StdErr, 'fpc-pir: error: cannot write temp PIR ', TmpPir);
-    Halt(1);
+    CleanupAndHalt(1);
   end;
 
   { --verify-hir }
@@ -396,8 +630,7 @@ begin
   begin
     Cmd := ShellQuote(PircPath) + ' --verify-hir ' + ShellQuote(TmpPir);
     RC := rt_system_exec(PAnsiChar(Cmd));
-    DeleteFile(TmpPir);
-    Halt(RC);
+    CleanupAndHalt(RC);
   end;
 
   { --interp }
@@ -405,13 +638,11 @@ begin
   begin
     InterpRtText := ReadWholeFile(BridgeRoot + '/runtime/fpc_pir_rt_interp.pir');
     PirOut := ReadWholeFile(TmpPir);
-    InterpPir := TmpBase + '_interp.pir';
-    WriteWholeFile(InterpPir, '.target "' + TargetTriple + '"' + #10 + InterpRtText + #10 + StripTargetDirective(PirOut));
+    InterpPir := TmpDir + '/interp.pir';
+    WriteWholeFile(InterpPir, MergeInterpPir(TargetTriple, InterpRtText, PirOut));
     Cmd := ShellQuote(PircPath) + ' --interp ' + OptLevel + ' ' + ShellQuote(InterpPir);
     RC := rt_system_exec(PAnsiChar(Cmd));
-    DeleteFile(TmpPir);
-    DeleteFile(InterpPir);
-    Halt(RC);
+    CleanupAndHalt(RC);
   end;
 
   { -S / --emit-asm }
@@ -420,8 +651,7 @@ begin
     if OutPath = '' then OutPath := ChangeFileExt(SrcFile, '.s');
     Cmd := ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' ' + OptLevel + ' -S ' + ShellQuote(TmpPir) + ' -o ' + ShellQuote(OutPath);
     RC := rt_system_exec(PAnsiChar(Cmd));
-    DeleteFile(TmpPir);
-    Halt(RC);
+    CleanupAndHalt(RC);
   end;
 
   { -c (compile to native object file) }
@@ -430,60 +660,69 @@ begin
     if OutPath = '' then OutPath := ChangeFileExt(SrcFile, '.o');
     Cmd := ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' ' + OptLevel + ' -c ' + ShellQuote(TmpPir) + ' -o ' + ShellQuote(OutPath);
     RC := rt_system_exec(PAnsiChar(Cmd));
-    DeleteFile(TmpPir);
-    Halt(RC);
+    CleanupAndHalt(RC);
   end;
 
-  { Default: compile to native executable and link with fpc_pir_rt.o + pir_rt.o + RTL objs }
+  { Default: compile to native executable and link with target-keyed runtime objs }
   if OutPath = '' then OutPath := ChangeFileExt(SrcFile, '');
-  TmpObj := TmpBase + '.o';
+  TmpObj := TmpDir + '/out.o';
   Cmd := ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' ' + OptLevel + ' -c ' + ShellQuote(TmpPir) + ' -o ' + ShellQuote(TmpObj);
   RC := rt_system_exec(PAnsiChar(Cmd));
   if RC <> 0 then
+    CleanupAndHalt(RC);
+
+  CcBin := GetEnvironmentVariable('CC');
+  if CcBin = '' then CcBin := 'cc';
+  ArchFlags := '';
+  if TInfo.OS = 'macos' then
   begin
-    DeleteFile(TmpPir);
-    Halt(RC);
+    if TInfo.Arch = 'aarch64' then ArchFlags := ' -arch arm64'
+    else if TInfo.Arch = 'x86_64' then ArchFlags := ' -arch x86_64';
   end;
 
-  { Ensure runtime object files exist in BridgeRoot/build/boot/ (shared with Makefile) }
+  { Ensure target-keyed runtime object files exist in BridgeRoot/build/boot/ }
   ForceDirectories(BridgeRoot + '/build/boot');
-  RtObj := BridgeRoot + '/build/boot/fpc_pir_rt.o';
-  PirRtObj := BridgeRoot + '/build/boot/pir_rt.o';
-  Cmd := 'if [ ! -f ' + ShellQuote(RtObj) + ' ] || [ ' + ShellQuote(BridgeRoot + '/runtime/fpc_pir_rt.c') + ' -nt ' + ShellQuote(RtObj) + ' ]; then '
-       + 'cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -c '
-       + ShellQuote(BridgeRoot + '/runtime/fpc_pir_rt.c') + ' -o ' + ShellQuote(RtObj) + '; fi';
-  if rt_system_exec(PAnsiChar(Cmd)) <> 0 then Halt(1);
-  Cmd := 'if [ ! -f ' + ShellQuote(PirRtObj) + ' ] || [ ' + ShellQuote(RepoRoot + '/runtime/pir_rt.c') + ' -nt ' + ShellQuote(PirRtObj) + ' ]; then '
-       + 'cc -std=c99 -O2 -c ' + ShellQuote(RepoRoot + '/runtime/pir_rt.c') + ' -o ' + ShellQuote(PirRtObj) + '; fi';
-  if rt_system_exec(PAnsiChar(Cmd)) <> 0 then Halt(1);
+  SafeTriple := PirSanitizeName(TargetTriple);
+  RtObj := BridgeRoot + '/build/boot/fpc_pir_rt_' + SafeTriple + '.o';
+  PirRtObj := BridgeRoot + '/build/boot/pir_rt_' + SafeTriple + '.o';
+  PirOsObj := BridgeRoot + '/build/boot/pir_os_' + SafeTriple + '.o';
 
-  { Compile user unit .pir files in OutUnitDir -> .o if any exist }
+  if not EnsureCObjUpToDate(CcBin, ArchFlags, '-std=c99 -O2 -Wall -Wextra -Werror',
+                            BridgeRoot + '/runtime/fpc_pir_rt.c', RtObj) then
+    CleanupAndHalt(1);
+  if not EnsureCObjUpToDate(CcBin, ArchFlags, '-std=c99 -O2',
+                            RepoRoot + '/runtime/pir_rt.c', PirRtObj) then
+    CleanupAndHalt(1);
+  if TInfo.RtPal <> '' then
+  begin
+    PirOsSrc := RepoRoot + '/' + TInfo.RtPal;
+    if not EnsureCObjUpToDate(CcBin, ArchFlags, '-std=c99 -O2', PirOsSrc, PirOsObj) then
+      CleanupAndHalt(1);
+  end
+  else
+    PirOsObj := '';
+
+  { Compile & collect user unit .o files and cached RTL .o files }
   LinkObjs := ShellQuote(TmpObj);
-  if DirectoryExists(OutUnitDir) then
-  begin
-    Cmd := 'for p in ' + ShellQuote(OutUnitDir) + '/*.pir; do '
-         + '[ -f "$p" ] || continue; o="${p%.pir}.o"; '
-         + 'if [ ! -f "$o" ] || [ "$p" -nt "$o" ]; then '
-         + ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' ' + OptLevel + ' -c "$p" -o "$o" || exit 1; fi; done';
-    if rt_system_exec(PAnsiChar(Cmd)) <> 0 then Halt(1);
-    LinkObjs := LinkObjs + ' $(ls ' + ShellQuote(OutUnitDir) + '/*.o 2>/dev/null)';
-  end;
+  if not CompileAndCollectUnitObjs(OutUnitDir, PircPath, TargetTriple, OptLevel, LinkObjs) then
+    CleanupAndHalt(1);
+  if not CompileAndCollectUnitObjs(RtlCacheDir, PircPath, TargetTriple, '-O1', LinkObjs) then
+    CleanupAndHalt(1);
 
-  { Compile cached RTL .pir -> .o if present and needed }
-  if DirectoryExists(RtlCacheDir) then
-  begin
-    Cmd := 'for p in ' + ShellQuote(RtlCacheDir) + '/*.pir; do '
-         + '[ -f "$p" ] || continue; o="${p%.pir}.o"; '
-         + 'if [ ! -f "$o" ] || [ "$p" -nt "$o" ]; then '
-         + ShellQuote(PircPath) + ' --target=' + ShellQuote(TargetTriple) + ' -O1 -c "$p" -o "$o" || exit 1; fi; done';
-    if rt_system_exec(PAnsiChar(Cmd)) <> 0 then Halt(1);
-    LinkObjs := LinkObjs + ' ' + ShellQuote(RtlCacheDir) + '/*.o';
-  end;
+  { Gate link libraries on PAL }
+  if TInfo.Pal = 'posix' then
+    PalLibs := ' -lpthread -lm'
+  else if TInfo.Pal = 'win32' then
+    PalLibs := ' -lm'
+  else
+    PalLibs := '';
 
   { Link final executable }
-  Cmd := 'cc ' + LinkObjs + ' ' + ShellQuote(RtObj) + ' ' + ShellQuote(PirRtObj) + ExtraLibs + ' -lm -o ' + ShellQuote(OutPath);
+  Cmd := ShellQuote(CcBin) + ArchFlags + ' ' + LinkObjs
+       + ' ' + ShellQuote(RtObj) + ' ' + ShellQuote(PirRtObj);
+  if PirOsObj <> '' then
+    Cmd := Cmd + ' ' + ShellQuote(PirOsObj);
+  Cmd := Cmd + ExtraLibs + PalLibs + ' -o ' + ShellQuote(OutPath);
   RC := rt_system_exec(PAnsiChar(Cmd));
-  DeleteFile(TmpPir);
-  DeleteFile(TmpObj);
-  Halt(RC);
+  CleanupAndHalt(RC);
 end.

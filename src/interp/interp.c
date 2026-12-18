@@ -263,6 +263,148 @@ static void interp_endian_conv(const PirInterp *it, uint8_t *buf, PirType ty) {
     }
 }
 
+static uint64_t byte_mask_u64(size_t n) {
+    return (n >= 64u) ? UINT64_MAX : (((uint64_t)1u << n) - 1u);
+}
+
+static uint64_t pack_uninit_mask(const uint8_t *init_arr, size_t sz) {
+    uint64_t um = 0u;
+    for (size_t i = 0u; i < sz && i < 64u; ++i) {
+        if (init_arr[i] == 0u) {
+            um |= (UINT64_C(1) << i);
+        }
+    }
+    return um;
+}
+
+static void unpack_init_arr(uint64_t uninit_mask, uint8_t *init_arr, size_t sz) {
+    for (size_t i = 0u; i < sz && i < 64u; ++i) {
+        init_arr[i] = ((uninit_mask & (UINT64_C(1) << i)) != 0u) ? 0u : 1u;
+    }
+}
+
+static bool interp_require_init(PirInterp *it, const PirVal *v) {
+    if (v->uninit_mask != 0u) {
+        pir_interp_fail(it, PIR_INTERP_UB, "uninitialized memory read");
+        return false;
+    }
+    return true;
+}
+
+static bool interp_mem_read_with_init(PirInterp *it, PirPtr p, void *dst,
+                                      uint8_t *init_out, size_t size, uint32_t align) {
+    if (!pir_interp_check_access(it, p, size, align, false, false)) return false;
+    const PirAlloc *a = &it->allocs.data[p.alloc_id];
+    size_t off = (size_t)p.offset;
+    memcpy(dst, a->bytes + off, size);
+    memcpy(init_out, a->init_bits + off, size);
+    return true;
+}
+
+static bool interp_mem_write_with_init(PirInterp *it, PirPtr p, const void *src,
+                                       const uint8_t *init_in, size_t size, uint32_t align) {
+    if (!pir_interp_check_access(it, p, size, align, true, false)) return false;
+    PirAlloc *a = &it->allocs.data[p.alloc_id];
+    size_t off = (size_t)p.offset;
+    memcpy(a->bytes + off, src, size);
+    memcpy(a->init_bits + off, init_in, size);
+    pir_interp_clear_ptr_tags(a, off, size, it->ptr_bytes);
+    return true;
+}
+
+static bool interp_mem_read_ptr_val(PirInterp *it, PirPtr p, PirVal *out, uint32_t align) {
+    uint8_t pb = it->ptr_bytes;
+    uint8_t raw[8];
+    uint8_t init_arr[8];
+    memset(raw, 0, sizeof(raw));
+    memset(init_arr, 1, sizeof(init_arr));
+    if (!interp_mem_read_with_init(it, p, raw, init_arr, pb, align)) return false;
+    if (interp_is_be(it) && pb > 1u) {
+        bswap_inplace(raw, pb);
+        bswap_inplace(init_arr, pb);
+    }
+    memcpy(out->bytes, raw, pb);
+    out->uninit_mask = pack_uninit_mask(init_arr, pb);
+    if (out->uninit_mask != 0u) {
+        out->ptr.alloc_id = 0u;
+        out->ptr.offset   = 0;
+        return true;
+    }
+    uint64_t addr = 0u;
+    memcpy(&addr, raw, pb);
+    const PirAlloc *a = &it->allocs.data[p.alloc_id];
+    size_t off = (size_t)p.offset;
+    for (uint32_t i = 0u; i < a->ptr_tags.len; ++i) {
+        if (a->ptr_tags.data[i].byte_off == off) {
+            out->ptr = a->ptr_tags.data[i].ptr;
+            return true;
+        }
+    }
+    out->ptr = pir_interp_int_to_ptr(it, addr);
+    return true;
+}
+
+static bool interp_mem_write_ptr_val(PirInterp *it, PirPtr p, const PirVal *val, uint32_t align) {
+    if (val->uninit_mask == 0u) {
+        return pir_interp_mem_write_ptr(it, p, val->ptr, align);
+    }
+    uint8_t pb = it->ptr_bytes;
+    uint8_t raw[8];
+    uint8_t init_arr[8];
+    memcpy(raw, val->bytes, pb);
+    unpack_init_arr(val->uninit_mask, init_arr, pb);
+    if (interp_is_be(it) && pb > 1u) {
+        bswap_inplace(raw, pb);
+        bswap_inplace(init_arr, pb);
+    }
+    return interp_mem_write_with_init(it, p, raw, init_arr, pb, align);
+}
+
+static bool interp_mem_write_val(PirInterp *it, PirPtr p, const PirVal *val,
+                                 size_t sz, uint32_t align, bool apply_endian) {
+    uint8_t tmp[64];
+    uint8_t init_arr[64];
+    memcpy(tmp, val->bytes, sz);
+    unpack_init_arr(val->uninit_mask, init_arr, sz);
+    if (apply_endian) {
+        interp_endian_conv(it, tmp, val->ty);
+        interp_endian_conv(it, init_arr, val->ty);
+    }
+    return interp_mem_write_with_init(it, p, tmp, init_arr, sz, align);
+}
+
+static bool interp_combine_bitwise_uninit(PirInterp *it, PirOpcode op,
+                                          const PirVal *a, const PirVal *b,
+                                          size_t total_bytes, uint64_t *out_um) {
+    uint64_t um = 0u;
+    for (size_t i = 0u; i < total_bytes && i < 64u; ++i) {
+        bool ua = ((a->uninit_mask >> i) & 1u) != 0u;
+        bool ub = ((b->uninit_mask >> i) & 1u) != 0u;
+        if (!ua && !ub) continue;
+        if (op == PIR_OP_AND) {
+            if ((!ua && a->bytes[i] == 0x00u) || (!ub && b->bytes[i] == 0x00u)) {
+                continue; /* 0x00 & uninit == initialized 0x00 */
+            }
+            if ((!ua && a->bytes[i] == 0xFFu) || (!ub && b->bytes[i] == 0xFFu)) {
+                um |= (UINT64_C(1) << i); /* 0xFF & uninit == uninit */
+                continue;
+            }
+        } else { /* PIR_OP_OR */
+            if ((!ua && a->bytes[i] == 0xFFu) || (!ub && b->bytes[i] == 0xFFu)) {
+                continue; /* 0xFF | uninit == initialized 0xFF */
+            }
+            if ((!ua && a->bytes[i] == 0x00u) || (!ub && b->bytes[i] == 0x00u)) {
+                um |= (UINT64_C(1) << i); /* 0x00 | uninit == uninit */
+                continue;
+            }
+        }
+        pir_interp_fail(it, PIR_INTERP_UB, "uninitialized memory read");
+        return false;
+    }
+    *out_um = um;
+    return true;
+}
+
 bool pir_interp_mem_write_ptr(PirInterp *it, PirPtr p, PirPtr val, uint32_t align) {
     uint8_t pb = it->ptr_bytes;
     uint64_t addr = pir_interp_ptr_to_int(it, val);
@@ -706,6 +848,7 @@ static PirVal eval_operand(PirInterp *it, const CallFrame *fr, const PirOperand 
 }
 
 static bool check_bool_i8(PirInterp *it, const PirVal *v, uint8_t *out) {
+    if (!interp_require_init(it, v)) return false;
     uint64_t x = pir_val_get_u64(v);
     if (x != 0u && x != 1u) {
         pir_interp_fail(it, PIR_INTERP_UB, "invalid boolean i8 value %" PRIu64 " (must be 0 or 1)", x);
@@ -729,6 +872,9 @@ static bool exec_call_target(PirInterp *it, PirFuncId cid, PirSigId sig_id,
     }
     if (callee->is_defined) {
         return exec_function(it, cid, args, arg_meta, arg_count, out_rets, out_ret_cap);
+    }
+    for (uint32_t k = 0u; k < arg_count; ++k) {
+        if (!interp_require_init(it, &args[k])) return false;
     }
     PirType ret_ty = (sig_id < it->mod->sigs.len)
                      ? it->mod->sigs.data[sig_id].ret_type
@@ -766,6 +912,7 @@ static void transfer_branch(PirInterp *it, CallFrame *fr, const PirBranchTarget 
 static bool interp_resolve_indirect_callee(PirInterp *it, CallFrame *fr, const PirInst *inst,
                                            const char *op_name, PirFuncId *out_cid) {
     PirVal fn_ptr = eval_operand(it, fr, &inst->operands[0]);
+    if (!interp_require_init(it, &fn_ptr)) return false;
     if (fn_ptr.ptr.alloc_id == 0u || fn_ptr.ptr.alloc_id >= it->allocs.len ||
         !it->allocs.data[fn_ptr.ptr.alloc_id].is_func || fn_ptr.ptr.offset != 0) {
         pir_interp_fail(it, PIR_INTERP_UB, "%s through non-function pointer", op_name);
@@ -819,6 +966,7 @@ static bool interp_resolve_indirect_callee(PirInterp *it, CallFrame *fr, const P
 static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction *fn,
                                  const PirInst *inst) {
     PirVal ap = eval_operand(it, fr, &inst->operands[0]);
+    if (!interp_require_init(it, &ap)) return;
     bool is_sysv_x64 = (it->target && it->target->arch == PIR_ARCH_X86_64 &&
                         !pir_os_is_win_abi(it->target->os));
     bool is_aapcs64_lin = (it->target && it->target->arch == PIR_ARCH_ARM64 &&

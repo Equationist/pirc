@@ -1,0 +1,17 @@
+PROGRAM pal_io_read CONTEXT VOID USE standard
+BEGIN
+    INT a = read_int;
+    INT b = read_int;
+    REAL r = read_real;
+    BOOL f = read_bool;
+    BOOL t = read_bool;
+    CHAR nl = read_char;
+    VECTOR[]CHAR line = read_line;
+    print_int(a + b); space;
+    print_str(fixed(r, 0, 2)); space;
+    print_bool(f); space;
+    print_bool(t); space;
+    print_int(ABS nl); newline;
+    print_str(line); newline
+END
+FINISH

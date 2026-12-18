@@ -15,8 +15,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=../lib/host_env.sh
-. "$ROOT/tests/lib/host_env.sh"
+# shellcheck source=../lib/frontend_test_lib.sh
+. "$ROOT/tests/lib/frontend_test_lib.sh"
 
 PIRC="${PIRC:-$ROOT/build/pirc}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
@@ -51,14 +51,14 @@ run_one() {
     fi
 
     # 1. Emit PIR & verify HIR
-    if ! "$HARE_PIR" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
-        echo "  FAIL [$name]: hare-pir --emit-pir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" "$HARE_PIR" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} --emit-pir "$src" -o "$pir"; then
+        echo "  FAIL [$name]: hare-pir --emit-pir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$PIRC" --verify-hir "$pir" 2>"$TMP_DIR/${name}_verify.err"; then
-        echo "  FAIL [$name]: pirc --verify-hir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_verify.err" "$PIRC" --verify-hir "$pir"; then
+        echo "  FAIL [$name]: pirc --verify-hir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_verify.err"
         FAIL=$((FAIL + 1))
         return
@@ -66,14 +66,14 @@ run_one() {
 
     # 2. LIR interpreter (-O0 and -O2) for tests without host libc qsort/snprintf
     if [ "$name" != "13_c_ffi_and_abi" ]; then
-        if ! "$HARE_PIR" --pirc="$PIRC" ${extra_flags[@]+"${extra_flags[@]}"} --interp -O0 "$src" 2>"$TMP_DIR/${name}_interp0.err"; then
-            echo "  FAIL [$name]: hare-pir --interp -O0 failed:"
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_interp0.err" "$HARE_PIR" --pirc="$PIRC" ${extra_flags[@]+"${extra_flags[@]}"} --interp -O0 "$src"; then
+            echo "  FAIL [$name]: hare-pir --interp -O0 failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_interp0.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! "$HARE_PIR" --pirc="$PIRC" ${extra_flags[@]+"${extra_flags[@]}"} --interp -O2 "$src" 2>"$TMP_DIR/${name}_interp2.err"; then
-            echo "  FAIL [$name]: hare-pir --interp -O2 failed:"
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_interp2.err" "$HARE_PIR" --pirc="$PIRC" ${extra_flags[@]+"${extra_flags[@]}"} --interp -O2 "$src"; then
+            echo "  FAIL [$name]: hare-pir --interp -O2 failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_interp2.err"
             FAIL=$((FAIL + 1))
             return
@@ -81,40 +81,43 @@ run_one() {
     fi
 
     # 3. Native host target (-O0 and -O2)
-    if ! "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native $TARGET -O0 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o0.err" "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O0 "$src" -o "$bin_o0"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o0"; then
-        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($?)"
+    if ! pir_fe_run "$TMP_DIR/${name}_o0.out" "$TMP_DIR/${name}_o0.run.err" "$bin_o0"; then
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero ($PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o0.run.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
-    if ! "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native $TARGET -O2 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o2.err" "$HARE_PIR" --pirc="$PIRC" --target="$TARGET" ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_o2"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o2"; then
-        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($?)"
+    if ! pir_fe_run "$TMP_DIR/${name}_o2.out" "$TMP_DIR/${name}_o2.run.err" "$bin_o2"; then
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero ($PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o2.run.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
     if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
-        if ! "$HARE_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
-            echo "  FAIL [$name]: x86_64 -O2 build failed:"
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_x64.err" "$HARE_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin ${extra_flags[@]+"${extra_flags[@]}"} -O2 "$src" -o "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 build failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_x64.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! arch -x86_64 "$bin_x64"; then
-            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero ($?)"
+        if ! pir_fe_run "$TMP_DIR/${name}_x64.out" "$TMP_DIR/${name}_x64.run.err" arch -x86_64 "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero ($PIR_FE_RC)"
+            cat "$TMP_DIR/${name}_x64.run.err"
             FAIL=$((FAIL + 1))
             return
         fi
@@ -152,8 +155,7 @@ fi
 echo "[hare-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
 if "$HARE_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/hare/01_arith_and_bits.ha" -o "$DBG_PIR" \
-    && grep -q "^    \.loc 1," "$DBG_PIR" \
-    && "$PIRC" --verify-hir "$DBG_PIR"; then
+    && pir_fe_check_debug_pir "$PIRC" "$DBG_PIR" "debug loc directives"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))
 else
@@ -171,7 +173,16 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[hare-pir] Summary: $PASS passed, $FAIL failed"
-if [ "$FAIL" -ne 0 ]; then
-    exit 1
+# 8. CLI validation: empty -D "" must be rejected cleanly with EXIT_USER (1), not fmemopen crash (255)
+echo "[hare-pir] CLI validation check (-D \"\")..."
+pir_fe_run_quiet "$TMP_DIR/empty_def.err" "$HARE_PIR" -D "" --emit-pir "$ROOT/tests/hare/01_arith_and_bits.ha" || true
+if [ "$PIR_FE_RC" -eq 1 ]; then
+    echo "  PASS [cli empty -D rejected cleanly]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [cli empty -D]: expected exit 1, got $PIR_FE_RC"
+    cat "$TMP_DIR/empty_def.err"
+    FAIL=$((FAIL + 1))
 fi
+
+pir_fe_summary "hare-pir" "$PASS" "$FAIL"

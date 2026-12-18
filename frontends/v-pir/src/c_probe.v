@@ -164,8 +164,8 @@ fn collect_unknown_c_constants(a &flat.FlatAst, target_data ssa.TargetData) []st
 			continue
 		}
 		name := node.value_text()
-		if name.len == 0 || name in seen || name in fn_names || name in ['environ', 'errno']
-			|| !is_c_ident(name) {
+		if name.len == 0 || name in seen || name in fn_names
+			|| name in ['environ', 'errno', 'stdin', 'stdout', 'stderr'] || !is_c_ident(name) {
 			continue
 		}
 		if ssa.has_native_platform_constant(name, target_data) {
@@ -267,12 +267,15 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 	headers := collect_c_probe_headers(a, vroot, target)
 	cc := os.getenv_opt('CC') or { 'cc' }
 	mut cc_err_limit_flag := ''
+	mut cc_allow_int_conv := false
 	ver := os.exec([cc, '--version'])
 	ver_lower := ver.output.to_lower()
 	if ver_lower.contains('clang') {
 		cc_err_limit_flag = '-ferror-limit=0'
+		cc_allow_int_conv = true
 	} else if ver_lower.contains('gcc') || ver_lower.contains('free software foundation') {
 		cc_err_limit_flag = '-fmax-errors=0'
+		cc_allow_int_conv = true
 	}
 	probe_c := os.join_path(os.vtmp_dir(), 'vpir_cprobe_${os.getpid()}.c')
 	probe_bin := os.join_path(os.vtmp_dir(), 'vpir_cprobe_${os.getpid()}')
@@ -317,6 +320,7 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 				'#include <termios.h>',
 				'#include <sys/types.h>',
 				'#include <sys/stat.h>',
+				'#include <sys/mman.h>',
 				'#include <sys/ioctl.h>',
 				'#include <sys/wait.h>',
 				'#include <sys/socket.h>',
@@ -337,9 +341,14 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 			line_num++
 		}
 		helpers := [
+			'#if !defined(__GNUC__) && !defined(__clang__)',
+			'#define __builtin_constant_p(x) 1',
+			'#endif',
 			'static void vp_i(const char *n, long long v) { printf("I %s %lld\\n", n, v); }',
 			'static void vp_u(const char *n, unsigned long long v) { printf("I %s %llu\\n", n, v); }',
 			'static void vp_f(const char *n, double v) { printf("F %s %.17g\\n", n, v); }',
+			'static void vp_p(const char *n, const void *v) { printf("I %s %lld\\n", n, (long long)(intptr_t)v); }',
+			'static void vp_skip(const char *n, const char *v) { (void)n; (void)v; }',
 			'int main(void) {',
 		]
 		for hl in helpers {
@@ -351,7 +360,7 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 				continue
 			}
 			line_to_const[line_num] = ci
-			src.writeln('  _Generic((${cname}), float: vp_f, double: vp_f, long double: vp_f, unsigned long: vp_u, unsigned long long: vp_u, default: vp_i)("${cname}", (${cname}));')
+			src.writeln('  if (__builtin_constant_p(${cname})) _Generic((${cname}), float: vp_f, double: vp_f, long double: vp_f, unsigned long: vp_u, unsigned long long: vp_u, void *: vp_p, const void *: vp_p, char *: vp_skip, const char *: vp_skip, default: vp_i)("${cname}", (${cname}));')
 			line_num++
 		}
 		for si, sp in struct_specs {
@@ -376,6 +385,10 @@ fn probe_c_constants_and_structs(a &flat.FlatAst, vroot string, target pref.Targ
 
 		os.write_file(probe_c, src.str()) or { return res }
 		mut cc_args := [cc, '-std=c11', '-w']
+		if cc_allow_int_conv {
+			cc_args << '-Wno-error=int-conversion'
+			cc_args << '-Wno-int-conversion'
+		}
 		if cc_err_limit_flag.len > 0 {
 			cc_args << cc_err_limit_flag
 		}

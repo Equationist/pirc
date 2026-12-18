@@ -13,16 +13,15 @@ P5_PIR="$P5_DIR/bin/p5-pir"
 TMP_DIR="$P5_DIR/build/test_out"
 mkdir -p "$TMP_DIR"
 
-HOST_ARCH="$(uname -m)"
-HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-apple-darwin"
-elif [ "$HOST_OS" = "Darwin" ]; then
-    TARGET="x86_64-apple-darwin"
-elif [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-unknown-linux-gnu"
+TARGET_INFO="$("$PIRC" --print-target-info)"
+TARGET="${TARGET:-$(printf '%s\n' "$TARGET_INFO" | sed -n 's/^triple=//p')}"
+TARGET_PAL="$(printf '%s\n' "$TARGET_INFO" | sed -n 's/^pal=//p')"
+if [ "$TARGET_PAL" = "posix" ]; then
+    LINK_LIBS=(-lpthread -lm)
+elif [ "$TARGET_PAL" = "win32" ]; then
+    LINK_LIBS=(-lm)
 else
-    TARGET="x86_64-unknown-linux-gnu"
+    LINK_LIBS=()
 fi
 
 RT_LIB="$P5_DIR/build/runtime/$TARGET/libp5rt.a"
@@ -65,17 +64,17 @@ run_single_test() {
     fi
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    cc "$obj0" "$RT_LIB" -o "$bin0" -lm
+    cc "$obj0" "$RT_LIB" -o "$bin0" "${LINK_LIBS[@]}"
     "$bin0" > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    cc "$obj2" "$RT_LIB" -o "$bin2" -lm
+    cc "$obj2" "$RT_LIB" -o "$bin2" "${LINK_LIBS[@]}"
     "$bin2" > "$out2"
 
     "$P5_PIR" --target="$TARGET" --no-checks -o "$pir_nc" "$src"
     "$PIRC" --verify-hir "$pir_nc"
     "$PIRC" --target="$TARGET" -O2 -c "$pir_nc" -o "$objnc"
-    cc "$objnc" "$RT_LIB" -o "$binnc" -lm
+    cc "$objnc" "$RT_LIB" -o "$binnc" "${LINK_LIBS[@]}"
     "$binnc" > "$outnc"
 
     if ! diff -u "$out0" "$out2"; then
@@ -135,24 +134,24 @@ run_stdin_test() {
 
     "$PIRC" --verify-hir "$pir"
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    cc "$obj0" "$RT_LIB" -o "$bin0" -lm
+    cc "$obj0" "$RT_LIB" -o "$bin0" "${LINK_LIBS[@]}"
     "$bin0" < "$stdin_file" > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    cc "$obj2" "$RT_LIB" -o "$bin2" -lm
+    cc "$obj2" "$RT_LIB" -o "$bin2" "${LINK_LIBS[@]}"
     "$bin2" < "$stdin_file" > "$out2"
 
     "$P5_PIR" --target="$TARGET" --no-checks -o "$pir_nc" "$src"
     "$PIRC" --verify-hir "$pir_nc"
     "$PIRC" --target="$TARGET" -O2 -c "$pir_nc" -o "$objnc"
-    cc "$objnc" "$RT_LIB" -o "$binnc" -lm
+    cc "$objnc" "$RT_LIB" -o "$binnc" "${LINK_LIBS[@]}"
     "$binnc" < "$stdin_file" > "$outnc"
 
     { printf '{$d-}\n'; cat "$src"; } > "$src_dm"
     "$P5_PIR" --target="$TARGET" -o "$pir_dm" "$src_dm"
     "$PIRC" --verify-hir "$pir_dm"
     "$PIRC" --target="$TARGET" -O2 -c "$pir_dm" -o "$objdm"
-    cc "$objdm" "$RT_LIB" -o "$bindm" -lm
+    cc "$objdm" "$RT_LIB" -o "$bindm" "${LINK_LIBS[@]}"
     "$bindm" < "$stdin_file" > "$outdm"
 
     if ! diff -u "$out0" "$out2"; then
@@ -207,7 +206,7 @@ run_trap_test() {
         return
     fi
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj"
-    cc "$obj" "$RT_LIB" -o "$bin" -lm
+    cc "$obj" "$RT_LIB" -o "$bin" "${LINK_LIBS[@]}"
 
     local rc=0
     set +e
@@ -411,7 +410,7 @@ echo "  Running runtime check trap tests..."
 "$P5_PIR" --target="$TARGET" -o "$TMP_DIR/09_chk.pir" "$ROOT/tests/p5/09_runtime_trap.pas"
 "$PIRC" --verify-hir "$TMP_DIR/09_chk.pir"
 "$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/09_chk.pir" -o "$TMP_DIR/09_chk.o"
-cc "$TMP_DIR/09_chk.o" "$RT_LIB" -o "$TMP_DIR/09_chk" -lm
+cc "$TMP_DIR/09_chk.o" "$RT_LIB" -o "$TMP_DIR/09_chk" "${LINK_LIBS[@]}"
 if "$TMP_DIR/09_chk" >/dev/null 2>"$TMP_DIR/09_chk.err"; then
     echo "  FAIL [09_runtime_trap]: expected non-zero trap on subrange violation"
     FAIL=$((FAIL + 1))
@@ -419,7 +418,7 @@ else
     "$P5_PIR" --target="$TARGET" --no-checks -o "$TMP_DIR/09_nc.pir" "$ROOT/tests/p5/09_runtime_trap.pas"
     "$PIRC" --verify-hir "$TMP_DIR/09_nc.pir"
     "$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/09_nc.pir" -o "$TMP_DIR/09_nc.o"
-    cc "$TMP_DIR/09_nc.o" "$RT_LIB" -o "$TMP_DIR/09_nc" -lm
+    cc "$TMP_DIR/09_nc.o" "$RT_LIB" -o "$TMP_DIR/09_nc" "${LINK_LIBS[@]}"
     out_nc="$("$TMP_DIR/09_nc")"
     if [ "$out_nc" = "escaped=15" ]; then
         echo "  PASS [09_runtime_trap] (checked trapped, --no-checks printed escaped=15)"
@@ -485,6 +484,33 @@ run_neg_cli_test "missing_o" "requires an argument" -o
 run_neg_cli_test "dup_input" "multiple input files" "$TMP_DIR/cli_ok.pas" "$TMP_DIR/cli_ok.pas"
 run_neg_cli_test "empty_pcom" "requires a non-empty path" --pcom= "$TMP_DIR/cli_ok.pas"
 run_neg_cli_test "empty_p5_to_pir" "requires a non-empty path" --p5-to-pir= "$TMP_DIR/cli_ok.pas"
+run_neg_cli_test "empty_pirc" "requires a non-empty path" --pirc= "$TMP_DIR/cli_ok.pas"
+
+# PAL temp-file cleanup & default target-info (no --target) regression test
+echo "  Running PAL temp-file cleanup & default target-info tests..."
+PAL_TMP_DIR="$TMP_DIR/pal_tmp_check"
+rm -rf "$PAL_TMP_DIR"
+mkdir -p "$PAL_TMP_DIR"
+TMPDIR="$PAL_TMP_DIR" PIRC="$PIRC" "$P5_PIR" -o "$TMP_DIR/pal_default.pir" "$ROOT/tests/p5/08_files_text_binary.pas"
+"$PIRC" --verify-hir "$TMP_DIR/pal_default.pir"
+"$PIRC" --target="$TARGET" -O0 -c "$TMP_DIR/pal_default.pir" -o "$TMP_DIR/pal_default_o0.o"
+cc "$TMP_DIR/pal_default_o0.o" "$RT_LIB" -o "$TMP_DIR/pal_default_o0" "${LINK_LIBS[@]}"
+"$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/pal_default.pir" -o "$TMP_DIR/pal_default_o2.o"
+cc "$TMP_DIR/pal_default_o2.o" "$RT_LIB" -o "$TMP_DIR/pal_default_o2" "${LINK_LIBS[@]}"
+TMPDIR="$PAL_TMP_DIR" "$TMP_DIR/pal_default_o0" > "$TMP_DIR/pal_default_o0.out"
+TMPDIR="$PAL_TMP_DIR" "$TMP_DIR/pal_default_o2" > "$TMP_DIR/pal_default_o2.out"
+leaked_temps="$(ls -A "$PAL_TMP_DIR" | wc -l | tr -d ' ')"
+if [ "$leaked_temps" -ne 0 ]; then
+    echo "  FAIL [pal_temp_cleanup]: leaked $leaked_temps temp files in $PAL_TMP_DIR"
+    ls -la "$PAL_TMP_DIR"
+    FAIL=$((FAIL + 1))
+elif ! diff -u "$TMP_DIR/pal_default_o0.out" "$TMP_DIR/pal_default_o2.out"; then
+    echo "  FAIL [pal_temp_cleanup]: -O0 vs -O2 mismatch without --target"
+    FAIL=$((FAIL + 1))
+else
+    echo "  PASS [pal_temp_cleanup] (0 leaked temp files; default pirc --print-target-info -O0 == -O2)"
+    PASS=$((PASS + 1))
+fi
 
 # Cross-target PIR verification & codegen smoke check (x86_64 + riscv64)
 echo "  Running cross-target PIR verification & codegen checks..."

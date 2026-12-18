@@ -136,6 +136,7 @@ fn void PirDataImage.emit_items(PirDataImage* img, StringBuf* b) {
     u32 pos = 0;
     u32 ridx = 0;
     while (pos < img.size) {
+        while (ridx < img.reloc_len && img.relocs[ridx].offset < pos) ridx++;
         if (ridx < img.reloc_len && img.relocs[ridx].offset == pos) {
             b.add("    .ptr ");
             emit_sym(b, img.relocs[ridx].sym);
@@ -150,7 +151,8 @@ fn void PirDataImage.emit_items(PirDataImage* img, StringBuf* b) {
             ridx++;
             continue;
         }
-        u32 limit = (ridx < img.reloc_len) ? img.relocs[ridx].offset : img.size;
+        u32 limit = (ridx < img.reloc_len && img.relocs[ridx].offset < img.size)
+                  ? img.relocs[ridx].offset : img.size;
         if (img.bytes[pos] == 0) {
             u32 z = pos;
             while (z < limit && img.bytes[z] == 0) z++;
@@ -194,9 +196,21 @@ fn void PirDataImage.emit_items(PirDataImage* img, StringBuf* b) {
  * ========================================================================= */
 
 fn const char* PirContext.intern_string_global(PirContext* ctx, const u8* bytes, u32 len, bool nul_term) {
+    StringBuf* kb = StringBuf.create(len + 16, false, 0);
+    kb.print("%d:%d:", nul_term ? 1 : 0, len);
+    emit_quoted_bytes(kb, bytes, (usize)len);
+    void* existing = ctx.string_globals.get(kb.str());
+    if (existing) {
+        kb.free();
+        return (const char*)existing;
+    }
+    const char* key = ctx.intern(kb.str());
+    kb.free();
+
     char[32] sbuf;
     snprintf(sbuf, countof(sbuf), "__c2_str_%d", ctx.next_str_id++);
     const char* sym = ctx.intern(sbuf);
+    ctx.string_globals.set(key, (void*)sym);
 
     ctx.rodata_buf.add(".rodata ");
     emit_sym(ctx.rodata_buf, sym);
@@ -271,14 +285,19 @@ fn bool PirContext.eval_const_lvalue(PirContext* ctx, const Expr* e, const char*
         }
         if (d.isVariable()) {
             VarDecl* vd = (VarDecl*)d;
-            if (vd.isStatic()) {
-                *out_sym = ctx.static_local_sym(vd);
+            if (vd.isTLocal()) return false;
+            if (vd.isGlobal()) {
+                if (d.isExternal() && d.getModule() && d.getModule().isForeign()) {
+                    ctx.ensure_extern_global(vd);
+                } else {
+                    ctx.emit_global_def(vd, nil, false);
+                }
+                *out_sym = ctx.decl_sym(d);
                 *out_addend = 0;
                 return true;
             }
-            if (vd.isGlobal()) {
-                if (d.isExternal()) ctx.ensure_extern_global(vd);
-                *out_sym = ctx.decl_sym(d);
+            if (vd.isLocal() && vd.isStatic()) {
+                *out_sym = ctx.static_local_sym(vd);
                 *out_addend = 0;
                 return true;
             }
@@ -289,7 +308,8 @@ fn bool PirContext.eval_const_lvalue(PirContext* ctx, const Expr* e, const char*
         const MemberExpr* m = (const MemberExpr*)e;
         switch (m.getKind()) {
         case Module:
-        case StaticTypeFunc: {
+        case StaticTypeFunc:
+        case EnumAssocValue: {
             Decl* d = m.getFullDecl();
             if (!d) return false;
             if (d.isFunction()) {
@@ -301,7 +321,12 @@ fn bool PirContext.eval_const_lvalue(PirContext* ctx, const Expr* e, const char*
             }
             if (d.isVariable()) {
                 VarDecl* vd = (VarDecl*)d;
-                if (d.isExternal()) ctx.ensure_extern_global(vd);
+                if (vd.isTLocal()) return false;
+                if (d.isExternal() && d.getModule() && d.getModule().isForeign()) {
+                    ctx.ensure_extern_global(vd);
+                } else {
+                    ctx.emit_global_def(vd, nil, false);
+                }
                 *out_sym = ctx.decl_sym(d);
                 *out_addend = 0;
                 return true;
@@ -320,10 +345,16 @@ fn bool PirContext.eval_const_lvalue(PirContext* ctx, const Expr* e, const char*
                 Decl* d0 = m.getDecl(0);
                 if (!d0 || !d0.isVariable()) return false;
                 VarDecl* vd0 = (VarDecl*)d0;
-                if (vd0.isStatic()) bsym = ctx.static_local_sym(vd0);
-                else if (vd0.isGlobal()) {
-                    if (d0.isExternal()) ctx.ensure_extern_global(vd0);
+                if (vd0.isTLocal()) return false;
+                if (vd0.isGlobal()) {
+                    if (d0.isExternal() && d0.getModule() && d0.getModule().isForeign()) {
+                        ctx.ensure_extern_global(vd0);
+                    } else {
+                        ctx.emit_global_def(vd0, nil, false);
+                    }
                     bsym = ctx.decl_sym(d0);
+                } else if (vd0.isLocal() && vd0.isStatic()) {
+                    bsym = ctx.static_local_sym(vd0);
                 } else return false;
                 base_qt = d0.getType();
             }
@@ -427,7 +458,7 @@ fn bool PirContext.eval_const_addr(PirContext* ctx, const Expr* e, const char** 
     }
     case Member: {
         const MemberExpr* m = (const MemberExpr*)e;
-        if (m.getKind() == Module || m.getKind() == StaticTypeFunc) {
+        if (m.getKind() == Module || m.getKind() == StaticTypeFunc || m.getKind() == EnumAssocValue) {
             Decl* d = m.getFullDecl();
             if (d && d.isFunction()) {
                 FunctionDecl* fd = (FunctionDecl*)d;
@@ -563,10 +594,11 @@ fn void PirContext.fill_const_init(PirContext* ctx, PirDataImage* img, u32 off, 
                     const FieldDesignatedInitExpr* fdi = (const FieldDesignatedInitExpr*)v;
                     const FieldInitField* fif = fdi.getMemberInfo();
                     if (!fif || !fif.decl) continue;
-                    if (fif.is_bitfield) {
+                    PirBitfieldInfo bf = get_field_init_bitfield_info(fif);
+                    if (bf.is_bf) {
                         Value bv = ast.evalExpr(fdi.getInit());
                         if (!bv.isError()) {
-                            img.write_bitfield(off + fif.offset, fif.bitfield_offset, fif.bitfield_width, bv.as_u64());
+                            img.write_bitfield(off + fif.offset, bf.bit_off, bf.bit_width, bv.as_u64());
                         }
                     } else {
                         ctx.fill_const_init(img, off + fif.offset, fif.decl.getType(), fdi.getInit());
@@ -576,11 +608,8 @@ fn void PirContext.fill_const_init(PirContext* ctx, PirDataImage* img, u32 off, 
                     // Skip unnamed zero-width bitfields in positional init
                     while (pos_idx < mcount) {
                         const StructMemberLayout* ml = &layout.members[pos_idx];
-                        if (ml.is_bitfield && ml.bitfield_width == 0) {
-                            pos_idx++;
-                            continue;
-                        }
-                        if (ml.is_bitfield && !members[pos_idx].getNameIdx()) {
+                        PirBitfieldInfo bf = get_member_bitfield_info(members[pos_idx], std.isUnion() ? nil : ml);
+                        if (bf.is_bf && (bf.bit_width == 0 || !members[pos_idx].getNameIdx())) {
                             pos_idx++;
                             continue;
                         }
@@ -589,13 +618,15 @@ fn void PirContext.fill_const_init(PirContext* ctx, PirDataImage* img, u32 off, 
                     if (pos_idx >= mcount) break;
                     Decl* m = members[pos_idx];
                     const StructMemberLayout* ml = &layout.members[pos_idx];
-                    if (ml.is_bitfield) {
+                    u32 moff = std.isUnion() ? 0 : ml.offset;
+                    PirBitfieldInfo bf = get_member_bitfield_info(m, std.isUnion() ? nil : ml);
+                    if (bf.is_bf) {
                         Value bv = ast.evalExpr(v);
                         if (!bv.isError()) {
-                            img.write_bitfield(off + ml.offset, ml.bitfield_offset, ml.bitfield_width, bv.as_u64());
+                            img.write_bitfield(off + moff, bf.bit_off, bf.bit_width, bv.as_u64());
                         }
                     } else {
-                        ctx.fill_const_init(img, off + ml.offset, m.getType(), v);
+                        ctx.fill_const_init(img, off + moff, m.getType(), v);
                     }
                     pos_idx++;
                     if (std.isUnion()) break;
@@ -759,7 +790,6 @@ fn void on_func_pass2(void* arg, FunctionDecl* fd) {
     if (!d.isUsed()) return;
     if (fd.isTemplate()) return;
     if (!fd.getBody()) return;
-    if (d == ctx.mainFunc) ctx.has_main = true;
 
     const char* sym = ctx.decl_sym(d);
     if (ctx.defined_funcs.has(sym)) return;

@@ -38,4 +38,4 @@ extern (C) nothrow @nogc:
 pragma(mangle, "__dmd_pir_stat")  int stat(const(char)* path, stat_t* buf);
 pragma(mangle, "__dmd_pir_lstat") int lstat(const(char)* path, stat_t* buf);
 pragma(mangle, "__dmd_pir_fstat") int fstat(int fd, stat_t* buf);
-int mkdir(const(char)* path, mode_t mode);
+pragma(mangle, "__dmd_pir_mkdir") int mkdir(const(char)* path, mode_t mode);

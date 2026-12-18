@@ -26,23 +26,52 @@ IMPLEMENTATION MODULE FileUtil;
     IF i <= hi2 THEN dst[i] := 0C END;
   END CopyStr;
 
+  PROCEDURE IsSep(ch: CHAR): BOOLEAN;
+  BEGIN
+    RETURN (ch = "/") OR (ch = "\")
+  END IsSep;
+
+  PROCEDURE IsDriveLetter(ch: CHAR): BOOLEAN;
+  BEGIN
+    RETURN ((ch >= "A") & (ch <= "Z")) OR ((ch >= "a") & (ch <= "z"))
+  END IsDriveLetter;
+
+  PROCEDURE IsAbsPath(p: ARRAY OF CHAR): BOOLEAN;
+    VAR hi: LONGINT;
+  BEGIN
+    hi := LONG(HIGH(p));
+    IF (hi < 0D) OR (p[0] = 0C) THEN RETURN FALSE END;
+    IF IsSep(p[0]) THEN RETURN TRUE END;
+    IF (hi >= 1D) & IsDriveLetter(p[0]) & (p[1] = ":") THEN
+      RETURN TRUE
+    END;
+    RETURN FALSE
+  END IsAbsPath;
+
   PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR dst: ARRAY OF CHAR): BOOLEAN;
     VAR i, j, dhi, nhi, dsthi: LONGINT;
-        ok: BOOLEAN;
+        ok, hasBackslash, hasSlash: BOOLEAN;
+        sep: CHAR;
   BEGIN
     dhi := LONG(HIGH(dir));
     nhi := LONG(HIGH(name));
     dsthi := LONG(HIGH(dst));
     ok := TRUE;
+    hasBackslash := FALSE;
+    hasSlash := FALSE;
     i := 0D;
     WHILE (i <= dhi) & (i < dsthi) & (dir[i] # 0C) DO
       dst[i] := dir[i];
+      IF dir[i] = "\" THEN hasBackslash := TRUE
+      ELSIF dir[i] = "/" THEN hasSlash := TRUE
+      END;
       INC(i);
     END;
     IF (i <= dhi) & (dir[i] # 0C) THEN ok := FALSE END;
-    IF ok & (i > 0D) & (dst[i - 1D] # "/") THEN
+    IF ok & (i > 0D) & (NOT IsSep(dst[i - 1D])) THEN
+      IF hasBackslash & (NOT hasSlash) THEN sep := "\" ELSE sep := "/" END;
       IF i < dsthi THEN
-        dst[i] := "/";
+        dst[i] := sep;
         INC(i);
       ELSE
         ok := FALSE;
@@ -83,7 +112,7 @@ IMPLEMENTATION MODULE FileUtil;
   PROCEDURE MakeOutPath(name: ARRAY OF CHAR; VAR full: ARRAY OF CHAR);
     VAR joined: BOOLEAN;
   BEGIN
-    IF (outDir[0] # 0C) & (name[0] # "/") THEN
+    IF (outDir[0] # 0C) & (NOT IsAbsPath(name)) THEN
       joined := JoinPath(outDir, name, full);
     ELSE
       CopyStr(name, full);
@@ -105,7 +134,7 @@ IMPLEMENTATION MODULE FileUtil;
       ok := f.res = done;
       RETURN;
     END;
-    IF filename[0] # "/" THEN
+    IF NOT IsAbsPath(filename) THEN
       i := 0;
       WHILE i < nPaths DO
         IF JoinPath(paths[i], filename, cand) THEN

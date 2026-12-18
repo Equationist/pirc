@@ -75,39 +75,13 @@ static char *default_stdlib_dir(const char *self_dir)
 	return NULL;
 }
 
-static char *default_pirc_path(const char *self_dir)
+static char *default_pirc_path(const char *explicit_pirc, const char *self_dir)
 {
-	const char *env = getenv("PIRC");
-	if (env && env[0]) return strdup(env);
-	char buf[4096];
-	snprintf(buf, sizeof(buf), "%s/../../../build/pirc", self_dir);
-	if (path_exists(buf)) return strdup(buf);
-	return strdup("pirc");
-}
-
-static int run_cmd(char *const argv[])
-{
-	pid_t pid = fork();
-	if (pid < 0)
-	{
-		perror("c3-pir: fork");
-		return 1;
-	}
-	if (pid == 0)
-	{
-		execvp(argv[0], argv);
-		fprintf(stderr, "c3-pir: failed to exec '%s': %s\n", argv[0], strerror(errno));
-		_exit(127);
-	}
-	int status = 0;
-	if (waitpid(pid, &status, 0) < 0)
-	{
-		perror("c3-pir: waitpid");
-		return 1;
-	}
-	if (WIFEXITED(status)) return WEXITSTATUS(status);
-	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-	return 1;
+	char repo_root[PATH_MAX];
+	snprintf(repo_root, sizeof(repo_root), "%s/../../..", self_dir);
+	char resolved[PATH_MAX];
+	pir_common_resolve_pirc(explicit_pirc, repo_root, resolved, sizeof(resolved));
+	return strdup(resolved);
 }
 
 static bool write_file_all(const char *path, const char *data, size_t len)
@@ -292,9 +266,9 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	char *self_dir     = find_self_dir(argv[0]);
-	char *auto_stdlib  = stdlib_dir ? strdup(stdlib_dir) : default_stdlib_dir(self_dir);
-	char *resolved_pirc = pirc_path ? strdup(pirc_path) : default_pirc_path(self_dir);
+	char *self_dir      = find_self_dir(argv[0]);
+	char *auto_stdlib   = stdlib_dir ? strdup(stdlib_dir) : default_stdlib_dir(self_dir);
+	char *resolved_pirc = default_pirc_path(pirc_path, self_dir);
 
 	PirTargetInfo tinfo;
 	if (!pir_query_target_info(resolved_pirc, target_triple, &tinfo))
@@ -413,21 +387,14 @@ int main(int argc, char *argv[])
 	tmp_dir[0] = '\0';
 	char tmp_pir[PATH_MAX];
 	tmp_pir[0] = '\0';
+	if (!pir_common_make_temp_dir("c3_pir", tmp_dir, sizeof(tmp_dir)))
 	{
-		const char *td = getenv("TMPDIR");
-		if (!td || td[0] == '\0') td = "/tmp";
-		size_t dlen = strlen(td);
-		while (dlen > 1 && td[dlen - 1] == '/') dlen--;
-		int tn = (dlen == 1 && td[0] == '/')
-		             ? snprintf(tmp_dir, sizeof(tmp_dir), "/c3_pir_XXXXXX")
-		             : snprintf(tmp_dir, sizeof(tmp_dir), "%.*s/c3_pir_XXXXXX", (int)dlen, td);
-		if (tn < 0 || (size_t)tn >= sizeof(tmp_dir) || !mkdtemp(tmp_dir))
-		{
-			fprintf(stderr, "c3-pir: cannot create temp dir: %s\n", strerror(errno));
-			tmp_dir[0] = '\0';
-			rc = 1;
-			goto done;
-		}
+		fprintf(stderr, "c3-pir: cannot create temp dir: %s\n", strerror(errno));
+		tmp_dir[0] = '\0';
+		rc = 1;
+		goto done;
+	}
+	{
 		int pn = snprintf(tmp_pir, sizeof(tmp_pir), "%s/mod.pir", tmp_dir);
 		if (pn < 0 || (size_t)pn >= sizeof(tmp_pir))
 		{
@@ -446,14 +413,14 @@ int main(int argc, char *argv[])
 	if (verify_hir)
 	{
 		char *cmd[] = { resolved_pirc, "--verify-hir", tmp_pir, NULL };
-		rc = run_cmd(cmd);
+		rc = pir_common_run_cmd("c3-pir", cmd);
 		goto done;
 	}
 
 	if (run_interp)
 	{
 		char *cmd[] = { resolved_pirc, "--interp", (char *)opt_level, tmp_pir, NULL };
-		rc = run_cmd(cmd);
+		rc = pir_common_run_cmd("c3-pir", cmd);
 		goto done;
 	}
 
@@ -463,7 +430,7 @@ int main(int argc, char *argv[])
 		char tgt_flag[128];
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 		char *cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-S", "-o", (char *)out_s, tmp_pir, NULL };
-		rc = run_cmd(cmd);
+		rc = pir_common_run_cmd("c3-pir", cmd);
 		goto done;
 	}
 
@@ -473,7 +440,7 @@ int main(int argc, char *argv[])
 		char tgt_flag[128];
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 		char *cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-c", "-o", (char *)out_o, tmp_pir, NULL };
-		rc = run_cmd(cmd);
+		rc = pir_common_run_cmd("c3-pir", cmd);
 		goto done;
 	}
 
@@ -492,7 +459,7 @@ int main(int argc, char *argv[])
 		snprintf(tgt_flag, sizeof(tgt_flag), "--target=%s", target_triple);
 
 		char *pirc_cmd[] = { resolved_pirc, tgt_flag, (char *)opt_level, "-S", "-o", tmp_s, tmp_pir, NULL };
-		rc = run_cmd(pirc_cmd);
+		rc = pir_common_run_cmd("c3-pir", pirc_cmd);
 		if (rc != 0)
 		{
 			unlink(tmp_s);
@@ -501,30 +468,18 @@ int main(int argc, char *argv[])
 
 		char *cc_argv[128];
 		int cc_argc = 0;
-		cc_argv[cc_argc++] = "cc";
-		if (strcmp(tinfo.os, "macos") == 0)
-		{
-			if (strcmp(tinfo.arch, "x86_64") == 0)
-			{
-				cc_argv[cc_argc++] = "-arch";
-				cc_argv[cc_argc++] = "x86_64";
-			}
-			else if (strcmp(tinfo.arch, "aarch64") == 0)
-			{
-				cc_argv[cc_argc++] = "-arch";
-				cc_argv[cc_argc++] = "arm64";
-			}
-		}
+		cc_argv[cc_argc++] = (char *)pir_common_resolve_cc();
+		pir_common_append_macos_arch_flags(tinfo.os, tinfo.arch, cc_argv, &cc_argc);
 		cc_argv[cc_argc++] = tmp_s;
 		cc_argv[cc_argc++] = "-o";
 		cc_argv[cc_argc++] = (char *)out_bin;
-		cc_argv[cc_argc++] = "-lm";
+		pir_common_append_pal_link_flags(tinfo.pal, true, false, cc_argv, &cc_argc);
 		for (int i = 0; i < link_lib_count; i++)
 		{
 			cc_argv[cc_argc++] = (char *)link_libs[i];
 		}
 		cc_argv[cc_argc] = NULL;
-		rc = run_cmd(cc_argv);
+		rc = pir_common_run_cmd("c3-pir", cc_argv);
 		unlink(tmp_s);
 	}
 

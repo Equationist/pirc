@@ -45,11 +45,13 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(std.SemanticVersion, "semver", semver);
     build_options.addOption(bool, "enable_debug_extensions", enable_debug_extensions);
     build_options.addOption(bool, "enable_logging", false);
+    build_options.addOption(bool, "enable_link_snapshots", false);
     build_options.addOption(bool, "enable_tracy", false);
     build_options.addOption(bool, "enable_tracy_callstack", false);
     build_options.addOption(bool, "enable_tracy_allocation", false);
     build_options.addOption(u32, "tracy_callstack_depth", 0);
     build_options.addOption(bool, "value_tracing", false);
+    build_options.addOption(bool, "skip_non_native", false);
     build_options.addOption(DevEnv, "dev", .cbe);
     build_options.addOption(IoMode, "io_mode", .threaded);
     build_options.addOption(ValueInterpretMode, "value_interpret_mode", .direct);

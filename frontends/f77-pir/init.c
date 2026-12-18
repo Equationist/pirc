@@ -75,32 +75,75 @@ int impltype[26];
 ftnint implleng[26];
 int implstg[26];
 
+int pir_target_ptr_size  = SZADDR_DEFAULT;
+int pir_target_ptr_align = ALIADDR_DEFAULT;
+
 int tyint	= TYLONG ;
 int tylogical	= TYLONG;
 int tylog	= TYLOGICAL;
 int typesize[NTYPES] = {
-	1, SZADDR, 1, SZSHORT, SZLONG,
+	1, SZADDR_DEFAULT, 1, SZSHORT, SZLONG,
 #ifdef TYQUAD
 		2*SZLONG,
 #endif
 		SZLONG, 2*SZLONG,
 		2*SZLONG, 4*SZLONG, 1, SZSHORT, SZLONG, 1, 1, 0,
-		4*SZLONG + SZADDR,	/* sizeof(cilist) */
-		4*SZLONG + 2*SZADDR,	/* sizeof(icilist) */
-		4*SZLONG + 5*SZADDR,	/* sizeof(olist) */
-		2*SZLONG + SZADDR,	/* sizeof(cllist) */
-		2*SZLONG,		/* sizeof(alist) */
-		11*SZLONG + 15*SZADDR	/* sizeof(inlist) */
+		4*SZLONG + SZADDR_DEFAULT,	/* sizeof(cilist) */
+		4*SZLONG + 2*SZADDR_DEFAULT,	/* sizeof(icilist) */
+		4*SZLONG + 5*SZADDR_DEFAULT,	/* sizeof(olist) */
+		2*SZLONG + SZADDR_DEFAULT,	/* sizeof(cllist) */
+		2*SZLONG,			/* sizeof(alist) */
+		11*SZLONG + 15*SZADDR_DEFAULT	/* sizeof(inlist) */
 		};
 
 int typealign[NTYPES] = {
-	1, ALIADDR, 1, ALISHORT, ALILONG,
+	1, ALIADDR_DEFAULT, 1, ALISHORT, ALILONG,
 #ifdef TYQUAD
 	ALIDOUBLE,
 #endif
 	ALILONG, ALIDOUBLE,
 	ALILONG, ALIDOUBLE, 1, ALISHORT, ALILONG, 1, 1, 1,
 	ALILONG, ALILONG, ALILONG, ALILONG, ALILONG, ALILONG};
+
+ void
+pir_sync_target_typesizes(Void)
+{
+	int psz = pir_ptr_size();
+	int pal = pir_ptr_align();
+	int ioal;
+
+	pir_target_ptr_size = psz;
+	pir_target_ptr_align = pal;
+
+	typesize[TYADDR]    = psz;
+	typesize[TYCILIST]  = 4*SZLONG + psz;
+	typesize[TYICILIST] = 4*SZLONG + 2*psz;
+	typesize[TYOLIST]   = 4*SZLONG + 5*psz;
+	typesize[TYCLLIST]  = 2*SZLONG + psz;
+	typesize[TYALIST]   = 2*SZLONG;
+	typesize[TYINLIST]  = 11*SZLONG + 15*psz;
+
+	typealign[TYADDR]     = pal;
+	typealign[TYSHORT]    = pir_type_align(TYSHORT);
+	typealign[TYLONG]     = pir_type_align(TYLONG);
+#ifdef TYQUAD
+	typealign[TYQUAD]     = pir_type_align(TYQUAD);
+#endif
+	typealign[TYREAL]     = pir_type_align(TYREAL);
+	typealign[TYDREAL]    = pir_type_align(TYDREAL);
+	typealign[TYCOMPLEX]  = pir_type_align(TYCOMPLEX);
+	typealign[TYDCOMPLEX] = pir_type_align(TYDCOMPLEX);
+	typealign[TYLOGICAL2] = pir_type_align(TYLOGICAL2);
+	typealign[TYLOGICAL]  = pir_type_align(TYLOGICAL);
+
+	ioal = pal > typealign[TYLONG] ? pal : typealign[TYLONG];
+	typealign[TYCILIST]  = ioal;
+	typealign[TYICILIST] = ioal;
+	typealign[TYOLIST]   = ioal;
+	typealign[TYCLLIST]  = ioal;
+	typealign[TYALIST]   = typealign[TYLONG];
+	typealign[TYINLIST]  = ioal;
+}
 
 int type_choice[4] = { TYDREAL, TYSHORT, TYLONG,  TYSHORT };
 

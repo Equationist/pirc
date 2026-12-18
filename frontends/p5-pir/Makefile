@@ -11,44 +11,27 @@ PIRC             ?= $(ROOT)/build/pirc
 PIRBOOT          ?= $(ROOT)/build/pirboot
 CC               ?= cc
 AR               ?= ar
-C99_FLAGS        := -std=c99 -D_POSIX_C_SOURCE=200809L -O2 \
+C99_FLAGS        := -std=c99 -O2 \
                     -Wall -Wextra -Werror -Wswitch-enum -Wconversion \
                     -Wshadow -Wstrict-prototypes -Wmissing-prototypes
+PIR_RT_CFLAGS    := -std=c99 -O2
 
-HOST_ARCH        := $(shell uname -m)
-HOST_OS          := $(shell uname -s)
-
-ifeq ($(HOST_ARCH),arm64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),amd64)
-  TRIPLE_ARCH    := x86_64
-else ifeq ($(HOST_ARCH),x86_64)
-  TRIPLE_ARCH    := x86_64
-else
-  TRIPLE_ARCH    := $(HOST_ARCH)
-endif
-
-ifeq ($(HOST_OS),Darwin)
-  TARGET         ?= $(TRIPLE_ARCH)-apple-darwin
-else ifeq ($(HOST_OS),FreeBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-freebsd
-else ifeq ($(HOST_OS),OpenBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-openbsd
-else ifeq ($(HOST_OS),NetBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-netbsd
-else
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-linux-gnu
-endif
+include ../common/host_target.mk
 
 PIRC_ABS         := $(abspath $(PIRC))
 PIRBOOT_ABS      := $(abspath $(PIRBOOT))
+
+TARGET_PAL        = $(shell test -x "$(PIRC_ABS)" && "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
+PAL_LDFLAGS       = $(if $(filter posix,$(TARGET_PAL)),-lpthread -lm,$(if $(filter win32,$(TARGET_PAL)),-lm,$(if $(TARGET_PAL),,-lpthread -lm)))
+
+HOST_PAL          = $(shell test -x "$(PIRC_ABS)" && "$(PIRC_ABS)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
+HOST_PAL_LDFLAGS  = $(if $(filter posix,$(HOST_PAL)),-lpthread,$(if $(HOST_PAL),,-lpthread))
 
 BOOT_DIR         := build/boot
 BOOT_PML         := $(ROOT)/boot/pascal.pml
 STAGE2_DIR       := build/stage2
 STAGE3_DIR       := build/stage3
+DRIVER_DIR       := build/driver
 RT_OUT           := build/runtime/$(TARGET)
 RT_LIB           := $(RT_OUT)/libp5rt.a
 
@@ -68,13 +51,19 @@ STAGE1_LOWER_OBJ := $(BOOT_DIR)/p5_to_pir_s1.o
 STAGE1_LOWER_BIN := $(BOOT_DIR)/p5_to_pir_s1
 
 DRIVER_BIN       := bin/p5-pir
+DRIVER_OBJ       := $(DRIVER_DIR)/p5_driver.o
+DRIVER_PIRRT_OBJ := $(DRIVER_DIR)/pir_rt.o
+DRIVER_PIROS_OBJ := $(DRIVER_DIR)/pir_os.o
 PCOM_BIN         := bin/pcom
 LOWER_BIN        := bin/p5_to_pir
 
+PIR_OS_H         := $(ROOT)/runtime/pir_os.h
+PIR_BUFIO_H      := $(ROOT)/runtime/pir_rt_bufio.h
 RT_P5_C          := runtime/p5_pir_rt.c
 RT_PIR_C         := $(ROOT)/runtime/pir_rt.c
 RT_P5_OBJ        := $(RT_OUT)/p5_pir_rt.o
 RT_PIR_OBJ       := $(RT_OUT)/pir_rt.o
+RT_PIROS_OBJ     := $(RT_OUT)/pir_os.o
 
 .DELETE_ON_ERROR:
 
@@ -88,24 +77,44 @@ $(ROOT)/build/pirc:
 $(ROOT)/build/pirboot:
 	$(MAKE) -C $(ROOT) build/pirboot
 
-# ---- Runtime archive (libp5rt.a = p5_pir_rt.o + pir_rt.o) ----
-$(RT_P5_OBJ): $(RT_P5_C)
+# ---- Runtime archive (libp5rt.a = p5_pir_rt.o + pir_rt.o + pir_os.o) ----
+$(RT_P5_OBJ): $(RT_P5_C) $(PIR_OS_H) $(PIR_BUFIO_H)
 	@mkdir -p $(RT_OUT)
 	$(CC) $(C99_FLAGS) -c $< -o $@
 
 $(RT_PIR_OBJ): $(RT_PIR_C)
 	@mkdir -p $(RT_OUT)
-	$(CC) $(C99_FLAGS) -c $< -o $@
+	$(CC) $(PIR_RT_CFLAGS) -c $< -o $@
 
-$(RT_LIB): $(RT_P5_OBJ) $(RT_PIR_OBJ)
-	$(AR) rcs $@ $(RT_P5_OBJ) $(RT_PIR_OBJ)
+$(RT_PIROS_OBJ): $(PIR_OS_H) $(PIRC_ABS)
+	@mkdir -p $(RT_OUT)
+	@pal_rel="$$("$(PIRC_ABS)" --target="$(TARGET)" --print-target-info | sed -n 's/^rt_pal=//p')"; \
+	if [ -z "$$pal_rel" ]; then echo "[p5-pir] error: pirc --print-target-info returned empty rt_pal" >&2; exit 1; fi; \
+	$(CC) $(PIR_RT_CFLAGS) -c "$(ROOT)/$$pal_rel" -o $@
+
+$(RT_LIB): $(RT_P5_OBJ) $(RT_PIR_OBJ) $(RT_PIROS_OBJ)
+	$(AR) rcs $@ $(RT_P5_OBJ) $(RT_PIR_OBJ) $(RT_PIROS_OBJ)
 
 runtime: $(RT_LIB)
 
-# ---- Driver binary (bin/p5-pir = thin POSIX CLI wrapper p5_driver.c) ----
-$(DRIVER_BIN): src/p5_driver.c
+# ---- Driver binary (bin/p5-pir = PAL-backed OS-agnostic CLI driver p5_driver.c + pir_rt.o + pir_os.o) ----
+$(DRIVER_OBJ): src/p5_driver.c $(PIR_OS_H) $(PIR_BUFIO_H)
+	@mkdir -p $(DRIVER_DIR)
+	$(CC) $(C99_FLAGS) -c $< -o $@
+
+$(DRIVER_PIRRT_OBJ): $(RT_PIR_C)
+	@mkdir -p $(DRIVER_DIR)
+	$(CC) $(PIR_RT_CFLAGS) -c $< -o $@
+
+$(DRIVER_PIROS_OBJ): $(PIR_OS_H) $(PIRC_ABS)
+	@mkdir -p $(DRIVER_DIR)
+	@pal_rel="$$("$(PIRC_ABS)" --print-target-info | sed -n 's/^rt_pal=//p')"; \
+	if [ -z "$$pal_rel" ]; then echo "[p5-pir] error: pirc --print-target-info returned empty host rt_pal" >&2; exit 1; fi; \
+	$(CC) $(PIR_RT_CFLAGS) -c "$(ROOT)/$$pal_rel" -o $@
+
+$(DRIVER_BIN): $(DRIVER_OBJ) $(DRIVER_PIRRT_OBJ) $(DRIVER_PIROS_OBJ)
 	@mkdir -p bin
-	$(CC) $(C99_FLAGS) src/p5_driver.c -o $@.tmp
+	$(CC) $(DRIVER_OBJ) $(DRIVER_PIRRT_OBJ) $(DRIVER_PIROS_OBJ) -o $@.tmp $(HOST_PAL_LDFLAGS)
 	@mv -f $@.tmp $@
 
 # ---- Stage 1: Pure declarative PML (pirboot + boot/pascal.pml) -> pcom_s1 + p5_to_pir_s1 ----
@@ -119,7 +128,7 @@ $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
 
 $(STAGE1_BIN): $(STAGE1_OBJ) $(RT_LIB)
-	$(CC) $(STAGE1_OBJ) $(RT_LIB) -o $@ -lm
+	$(CC) $(STAGE1_OBJ) $(RT_LIB) -o $@ $(PAL_LDFLAGS)
 
 $(STAGE1_LOWER_PIR): $(BOOT_PML) $(LOWER_SRC) $(PIRBOOT_ABS)
 	@mkdir -p $(BOOT_DIR)
@@ -131,7 +140,7 @@ $(STAGE1_LOWER_OBJ): $(STAGE1_LOWER_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
 
 $(STAGE1_LOWER_BIN): $(STAGE1_LOWER_OBJ) $(RT_LIB)
-	$(CC) $(STAGE1_LOWER_OBJ) $(RT_LIB) -o $@ -lm
+	$(CC) $(STAGE1_LOWER_OBJ) $(RT_LIB) -o $@ $(PAL_LDFLAGS)
 
 stage1: $(STAGE1_BIN) $(STAGE1_LOWER_BIN)
 
@@ -295,21 +304,21 @@ $(LOWER_PP): $(LOWER_SRC) Makefile
 $(PCOM_BIN): $(STAGE1_BIN) $(STAGE1_LOWER_BIN) $(DRIVER_BIN) $(PCOM_PP) $(RT_LIB) $(PIRC_ABS)
 	@mkdir -p bin $(STAGE2_DIR)
 	@echo "[p5-pir] Stage 2: pcom_s1 + p5_to_pir_s1 -> $(PCOM_BIN) ($(TARGET))..."
-	./$(DRIVER_BIN) --pcom=$(STAGE1_BIN) --p5-to-pir=$(STAGE1_LOWER_BIN) --target=$(TARGET) \
+	./$(DRIVER_BIN) --pirc=$(PIRC_ABS) --pcom=$(STAGE1_BIN) --p5-to-pir=$(STAGE1_LOWER_BIN) --target=$(TARGET) \
 		--emit-pcode $(STAGE2_DIR)/pcom.p5 -o $(STAGE2_DIR)/pcom.pir $(PCOM_PP)
 	$(PIRC_ABS) --verify-hir $(STAGE2_DIR)/pcom.pir
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $(STAGE2_DIR)/pcom.pir -o $(STAGE2_DIR)/pcom.o
-	$(CC) $(STAGE2_DIR)/pcom.o $(RT_LIB) -o $@.tmp -lm
+	$(CC) $(STAGE2_DIR)/pcom.o $(RT_LIB) -o $@.tmp $(PAL_LDFLAGS)
 	@mv -f $@.tmp $@
 
 $(LOWER_BIN): $(STAGE1_BIN) $(STAGE1_LOWER_BIN) $(DRIVER_BIN) $(LOWER_PP) $(RT_LIB) $(PIRC_ABS)
 	@mkdir -p bin $(STAGE2_DIR)
 	@echo "[p5-pir] Stage 2: pcom_s1 + p5_to_pir_s1 -> $(LOWER_BIN) ($(TARGET))..."
-	./$(DRIVER_BIN) --pcom=$(STAGE1_BIN) --p5-to-pir=$(STAGE1_LOWER_BIN) --target=$(TARGET) \
+	./$(DRIVER_BIN) --pirc=$(PIRC_ABS) --pcom=$(STAGE1_BIN) --p5-to-pir=$(STAGE1_LOWER_BIN) --target=$(TARGET) \
 		--emit-pcode $(STAGE2_DIR)/p5_to_pir.p5 -o $(STAGE2_DIR)/p5_to_pir.pir $(LOWER_PP)
 	$(PIRC_ABS) --verify-hir $(STAGE2_DIR)/p5_to_pir.pir
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $(STAGE2_DIR)/p5_to_pir.pir -o $(STAGE2_DIR)/p5_to_pir.o
-	$(CC) $(STAGE2_DIR)/p5_to_pir.o $(RT_LIB) -o $@.tmp -lm
+	$(CC) $(STAGE2_DIR)/p5_to_pir.o $(RT_LIB) -o $@.tmp $(PAL_LDFLAGS)
 	@mv -f $@.tmp $@
 
 # ---- Fixpoint verification: Stage 2 == Stage 3 for BOTH pcom.pas and p5_to_pir.pas (0-byte diff) ----
@@ -317,9 +326,9 @@ fixpoint: $(DRIVER_BIN) $(PCOM_BIN) $(LOWER_BIN) $(PCOM_PP) $(LOWER_PP)
 	@rm -rf $(STAGE3_DIR)
 	@mkdir -p $(STAGE3_DIR)
 	@echo "[p5-pir] Fixpoint: compiling pcom.pas + p5_to_pir.pas with self-hosted Stage 2..."
-	./$(DRIVER_BIN) --target=$(TARGET) \
+	./$(DRIVER_BIN) --pirc=$(PIRC_ABS) --target=$(TARGET) \
 		--emit-pcode $(STAGE3_DIR)/pcom.p5 -o $(STAGE3_DIR)/pcom.pir $(PCOM_PP)
-	./$(DRIVER_BIN) --target=$(TARGET) \
+	./$(DRIVER_BIN) --pirc=$(PIRC_ABS) --target=$(TARGET) \
 		--emit-pcode $(STAGE3_DIR)/p5_to_pir.p5 -o $(STAGE3_DIR)/p5_to_pir.pir $(LOWER_PP)
 	@diff -u $(STAGE2_DIR)/pcom.p5 $(STAGE3_DIR)/pcom.p5
 	@diff -u $(STAGE2_DIR)/pcom.pir $(STAGE3_DIR)/pcom.pir
@@ -328,7 +337,7 @@ fixpoint: $(DRIVER_BIN) $(PCOM_BIN) $(LOWER_BIN) $(PCOM_PP) $(LOWER_PP)
 	@echo "[p5-pir] FIXPOINT OK: Stage 2 == Stage 3 (pcom: $$(wc -c < $(STAGE3_DIR)/pcom.pir | tr -d ' ') bytes PIR, p5_to_pir: $$(wc -c < $(STAGE3_DIR)/p5_to_pir.pir | tr -d ' ') bytes PIR)"
 
 clean:
-	rm -rf bin $(BOOT_DIR) $(STAGE2_DIR) $(STAGE3_DIR) build/runtime build/test_out build/p5_to_pir
+	rm -rf bin $(BOOT_DIR) $(DRIVER_DIR) $(STAGE2_DIR) $(STAGE3_DIR) build/runtime build/test_out build/p5_to_pir
 
 distclean: clean
 	rm -rf build

@@ -1,0 +1,8 @@
+ch=True,False,99
+cow=abcd,aZcd,99
+clsvar=xYz,-20,20
+raw=65,65,BCDE
+self=123,int,gen,str
+utf8=844,65195169090
+rtti=True,True,False,True,tagged,1
+deflate=hello hello hello blaise pir!

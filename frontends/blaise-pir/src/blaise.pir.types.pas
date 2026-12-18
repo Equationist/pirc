@@ -282,10 +282,10 @@ begin
     Result := MangleUnitPrefix(AOwnerUnit) + Result;
     Exit;
   end;
-  if (AOwnModuleVars <> nil) and (ACurrentUnit <> '') and
+  if (AOwnModuleVars <> nil) and
      (AOwnModuleVars.IndexOf(ACurrentUnit + '|' + AName) >= 0) then
   begin
-    if (AProgramName <> '') and SameText(ACurrentUnit, AProgramName) then
+    if (ACurrentUnit = '') or ((AProgramName <> '') and SameText(ACurrentUnit, AProgramName)) then
       Exit;
     Result := MangleUnitPrefix(ACurrentUnit) + Result;
     Exit;
@@ -618,7 +618,7 @@ begin
       AppendPirSigParam(SB, nil, J, P.ResolvedType, P.IsVarParam, P.IsOpenArray,
                         True, True, AW);
     end;
-    ForcePtrRet := (ASym = 'memcpy') or (ASym = 'memset');
+    ForcePtrRet := (ASym = 'memcpy') or (ASym = 'memset') or (ASym = 'memmove');
     AppendPirSigTail(SB, nil, ADecl.ResolvedReturnType, RetIsAgg, ADecl.IsVarArgs,
                      ForcePtrRet, First);
     Result := SB.ToString();

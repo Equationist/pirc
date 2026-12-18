@@ -1,10 +1,15 @@
 #ifndef SLIMCC_H
 #define SLIMCC_H
 
-#ifdef __APPLE__
+#if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
-#endif
 #define _XOPEN_SOURCE 700
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+/* BSD headers expose POSIX.1-2008 + BSD extensions (e.g. sysctl) by default;
+ * defining _XOPEN_SOURCE suppresses __BSD_VISIBLE on FreeBSD/OpenBSD. */
+#elif !defined(_WIN32)
+#define _XOPEN_SOURCE 700
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -1180,6 +1185,7 @@ typedef struct {
 
 extern PirTargetInfo pir_tinfo;
 void pir_init_target_info(void);
+const char *pir_default_host_target(void);
 
 static inline bool is_x64_pir_target(void) {
   if (pir_tinfo.loaded)
@@ -1229,7 +1235,12 @@ static inline bool is_ip16_pir_target(void) {
          strncmp(t, "pic18", 5) == 0 ||
          strncmp(t, "i8051", 5) == 0 ||
          strncmp(t, "mcs51", 5) == 0 ||
-         strncmp(t, "8051", 4) == 0;
+         strncmp(t, "8051", 4) == 0 ||
+         strncmp(t, "z80", 3) == 0 ||
+         strncmp(t, "stm8", 4) == 0 ||
+         strncmp(t, "mos65", 5) == 0 ||
+         strncmp(t, "6502", 4) == 0 ||
+         strncmp(t, "65816", 5) == 0;
 }
 
 static inline bool is_llp64_pir_target(void) {

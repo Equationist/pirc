@@ -116,7 +116,13 @@ struct PirBuf
 
     void putDouble(double v)
     {
-        // Lossless formatting; exact IEEE 754 bits emitted via putFloat32Bits/putFloat64Bits
+        // Guard NaN and +/-Inf with lossless IEEE-754 hex bits
+        ulong bits = *cast(ulong*)&v;
+        if ((bits & 0x7FF0000000000000UL) == 0x7FF0000000000000UL)
+        {
+            putFloat64Bits(v);
+            return;
+        }
         char[64] tmp;
         int n = snprintf(tmp.ptr, tmp.length, "%.17g", v);
         if (n <= 0)
@@ -160,7 +166,7 @@ struct PirBuf
         putChar('@');
         if (!name || name[0] == 0)
         {
-            putStr("\"\"");
+            putStr("_anon");
             return;
         }
         bool simple = (name[0] >= 'a' && name[0] <= 'z') ||

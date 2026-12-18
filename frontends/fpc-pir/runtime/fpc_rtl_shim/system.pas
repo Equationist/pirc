@@ -395,8 +395,13 @@ type
 
 var
   Input, Output, StdErr: Text;
+  {$ifndef FPC_PIR_STAGE0}
+  ExitCode: LongInt; external name 'fpc_pir_exitcode';
+  InOutRes: Word; external name 'fpc_pir_inoutres';
+  {$else}
   ExitCode: LongInt;
   InOutRes: Word;
+  {$endif}
   FileMode: Byte;
   DefaultSystemCodePage: TSystemCodePage;
 
@@ -578,7 +583,8 @@ function HexStr(val: Pointer): ShortString; overload;
 function OctStr(val: Int64; cnt: Byte): ShortString;
 function BinStr(val: Int64; cnt: Byte): ShortString;
 function GetFPCHeapStatus: TFPCHeapStatus;
-procedure UniqueString(var s: AnsiString);
+procedure UniqueString(var s: AnsiString); overload;
+procedure UniqueString(var s: UnicodeString); overload;
 procedure SetCodePage(var s: RawByteString; cp: TSystemCodePage; convert: Boolean = True);
 function StringCodePage(const s: RawByteString): TSystemCodePage;
 {$ifdef FPC_PIR_STAGE0}
@@ -612,24 +618,24 @@ procedure fpc_freemem(p: Pointer); cdecl; external 'c' name 'fpc_pir_freemem'; c
 procedure fpc_zeromem(p: Pointer; len: SizeUInt); cdecl; external 'c' name 'fpc_rt_zeromem'; compilerproc;
 procedure fpc_fillmem(out data; len: SizeUInt; b: Byte); cdecl; external 'c' name 'fpc_pir_fillchar'; compilerproc;
 
-procedure fpc_Shortstr_SetLength(var s: ShortString; len: SizeInt); cdecl; external 'c' name 'fpc_rt_sstr_setlength'; compilerproc;
+procedure fpc_Shortstr_SetLength(var s: OpenString; len: SizeInt); external 'c' name 'fpc_rt_sstr_setlength'; compilerproc;
 procedure fpc_shortstr_assign(len: LongInt; sstr, dstr: Pointer); cdecl; external 'c' name 'fpc_rt_sstr_assign'; compilerproc;
-procedure fpc_shortstr_to_shortstr(out res: ShortString; const sstr: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_to_sstr'; compilerproc;
-procedure fpc_shortstr_concat(var dests: ShortString; const s1, s2: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_concat'; compilerproc;
-procedure fpc_shortstr_concat_multi(var dests: ShortString; const sarr: array of PShortString); external 'c' name 'fpc_rt_sstr_concat_multi'; compilerproc;
-procedure fpc_shortstr_append_shortstr(var s1: ShortString; const s2: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_append'; compilerproc;
+procedure fpc_shortstr_to_shortstr(out res: OpenString; const sstr: ShortString); external 'c' name 'fpc_rt_sstr_to_sstr'; compilerproc;
+procedure fpc_shortstr_concat(var dests: OpenString; const s1, s2: ShortString); external 'c' name 'fpc_rt_sstr_concat'; compilerproc;
+procedure fpc_shortstr_concat_multi(var dests: OpenString; const sarr: array of PShortString); external 'c' name 'fpc_rt_sstr_concat_multi'; compilerproc;
+procedure fpc_shortstr_append_shortstr(var s1: OpenString; const s2: ShortString); external 'c' name 'fpc_rt_sstr_append'; compilerproc;
 function fpc_shortstr_compare(const left, right: ShortString): LongInt; cdecl; external 'c' name 'fpc_pir_sstr_cmp'; compilerproc;
 function fpc_shortstr_compare_equal(const left, right: ShortString): LongInt; cdecl; external 'c' name 'fpc_pir_sstr_cmp'; compilerproc;
-procedure fpc_pchar_to_shortstr(out res: ShortString; p: PChar); cdecl; external 'c' name 'fpc_rt_pchar_to_sstr'; compilerproc;
+procedure fpc_pchar_to_shortstr(out res: OpenString; p: PChar); external 'c' name 'fpc_rt_pchar_to_sstr'; compilerproc;
 function fpc_pchar_length(p: PChar): SizeInt; cdecl; external 'c' name 'fpc_rt_pchar_len'; compilerproc;
 function fpc_pwidechar_length(p: PWideChar): SizeInt; cdecl; external 'c' name 'fpc_rt_pwidechar_len'; compilerproc;
-procedure fpc_chararray_to_shortstr(out res: ShortString; const arr: array of Char; zerobased: Boolean = True); external 'c' name 'fpc_rt_chararr_to_sstr'; compilerproc;
+procedure fpc_chararray_to_shortstr(out res: OpenString; const arr: array of Char; zerobased: Boolean = True); external 'c' name 'fpc_rt_chararr_to_sstr'; compilerproc;
 procedure fpc_shortstr_to_chararray(out res: array of Char; const src: ShortString); external 'c' name 'fpc_rt_sstr_to_chararr'; compilerproc;
 function fpc_shortstr_Copy(const s: ShortString; index, count: SizeInt): ShortString; cdecl; external 'c' name 'fpc_rt_sstr_copy'; compilerproc;
 function fpc_char_copy(c: Char; index, count: SizeInt): ShortString; cdecl; external 'c' name 'fpc_rt_char_copy'; compilerproc;
 procedure fpc_shortstr_delete(var s: ShortString; index, count: SizeInt); cdecl; external 'c' name 'fpc_pir_sstr_delete'; compilerproc;
-procedure fpc_shortstr_insert(const source: ShortString; var s: ShortString; index: SizeInt); cdecl; external 'c' name 'fpc_rt_sstr_insert'; compilerproc;
-procedure fpc_shortstr_insert_char(source: Char; var s: ShortString; index: SizeInt); cdecl; external 'c' name 'fpc_rt_sstr_insert_char'; compilerproc;
+procedure fpc_shortstr_insert(const source: ShortString; var s: OpenString; index: SizeInt); external 'c' name 'fpc_rt_sstr_insert'; compilerproc;
+procedure fpc_shortstr_insert_char(source: Char; var s: OpenString; index: SizeInt); external 'c' name 'fpc_rt_sstr_insert_char'; compilerproc;
 
 function fpc_dynarray_copy(psrc, ti: Pointer; lowidx, count: TDynArrayIndex): fpc_stub_dynarray; cdecl; external 'c' name 'fpc_rt_dynarr_copy'; compilerproc;
 function fpc_dynarray_length(p: Pointer): TDynArrayIndex; cdecl; external 'c' name 'fpc_pir_dynarr_len'; compilerproc;
@@ -644,12 +650,12 @@ procedure fpc_dynarray_insert(var p: Pointer; source: SizeInt; data: Pointer; co
 procedure fpc_dynarray_concat(var dest: Pointer; pti: Pointer; const src1, src2: Pointer); cdecl; external 'c' name 'fpc_rt_dynarr_concat'; compilerproc;
 procedure fpc_dynarray_concat_multi(var dest: Pointer; pti: Pointer; const sarr: array of Pointer); external 'c' name 'fpc_rt_dynarr_concat_multi'; compilerproc;
 
-procedure fpc_ShortStr_sint(v: ValSInt; len: SizeInt; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_sint'; compilerproc;
-procedure fpc_shortstr_uint(v: ValUInt; len: SizeInt; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_uint'; compilerproc;
-procedure fpc_ShortStr_Float(d: ValReal; len, fr, rt: SizeInt; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_float'; compilerproc;
-procedure fpc_shortstr_bool(b: Boolean; len: SizeInt; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_bool'; compilerproc;
-procedure fpc_shortstr_enum(ordinal, len: SizeInt; typinfo, ord2strindex: Pointer; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_enum'; compilerproc;
-procedure fpc_shortstr_currency(c: Currency; len, fr: SizeInt; out s: ShortString); cdecl; external 'c' name 'fpc_rt_sstr_curr'; compilerproc;
+procedure fpc_ShortStr_sint(v: ValSInt; len: SizeInt; out s: OpenString); external 'c' name 'fpc_rt_sstr_sint'; compilerproc;
+procedure fpc_shortstr_uint(v: ValUInt; len: SizeInt; out s: OpenString); external 'c' name 'fpc_rt_sstr_uint'; compilerproc;
+procedure fpc_ShortStr_Float(d: ValReal; len, fr, rt: SizeInt; out s: OpenString); external 'c' name 'fpc_rt_sstr_float'; compilerproc;
+procedure fpc_shortstr_bool(b: Boolean; len: SizeInt; out s: OpenString); external 'c' name 'fpc_rt_sstr_bool'; compilerproc;
+procedure fpc_shortstr_enum(ordinal, len: SizeInt; typinfo, ord2strindex: Pointer; out s: OpenString); external 'c' name 'fpc_rt_sstr_enum'; compilerproc;
+procedure fpc_shortstr_currency(c: Currency; len, fr: SizeInt; out s: OpenString); external 'c' name 'fpc_rt_sstr_curr'; compilerproc;
 procedure fpc_AnsiStr_sint(v: ValSInt; Len: SizeInt; out S: RawByteString; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_ansi_sint'; compilerproc;
 procedure fpc_AnsiStr_uint(v: ValUInt; Len: SizeInt; out S: RawByteString; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_ansi_uint'; compilerproc;
 procedure fpc_AnsiStr_Float(d: ValReal; len, fr, rt: SizeInt; out s: RawByteString; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_ansi_float'; compilerproc;
@@ -673,7 +679,7 @@ procedure fpc_ansistr_incr_ref(S: Pointer); cdecl; external 'c' name 'fpc_pir_an
 procedure fpc_AnsiStr_Assign(var DestS: Pointer; S2: Pointer); cdecl; external 'c' name 'fpc_pir_ansi_assign'; compilerproc;
 procedure fpc_AnsiStr_Concat(var DestS: RawByteString; const S1, S2: RawByteString; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_ansi_concat'; compilerproc;
 procedure fpc_AnsiStr_Concat_multi(var DestS: RawByteString; const sarr: array of RawByteString; cp: TSystemCodePage); external 'c' name 'fpc_rt_ansi_concat_multi'; compilerproc;
-procedure fpc_AnsiStr_To_ShortStr(out res: ShortString; const S2: RawByteString); cdecl; external 'c' name 'fpc_rt_ansi_to_sstr'; compilerproc;
+procedure fpc_AnsiStr_To_ShortStr(out res: OpenString; const S2: RawByteString); external 'c' name 'fpc_rt_ansi_to_sstr'; compilerproc;
 function fpc_AnsiStr_To_AnsiStr(const S: RawByteString; cp: TSystemCodePage): RawByteString; cdecl; external 'c' name 'fpc_rt_ansi_to_ansi'; compilerproc;
 function fpc_ShortStr_To_AnsiStr(const S2: ShortString; cp: TSystemCodePage): RawByteString; cdecl; external 'c' name 'fpc_rt_sstr_to_ansi'; compilerproc;
 function fpc_Char_To_AnsiStr(const c: AnsiChar; cp: TSystemCodePage): RawByteString; cdecl; external 'c' name 'fpc_rt_char_to_ansi'; compilerproc;
@@ -691,7 +697,7 @@ function fpc_ansistr_Unique(var S: Pointer): Pointer; cdecl; external 'c' name '
 
 procedure fpc_UnicodeStr_Decr_Ref(var S: Pointer); cdecl; external 'c' name 'fpc_rt_ustr_decr'; compilerproc;
 procedure fpc_UnicodeStr_Incr_Ref(S: Pointer); cdecl; external 'c' name 'fpc_rt_ustr_incr'; compilerproc;
-procedure fpc_UnicodeStr_To_ShortStr(out res: ShortString; const S2: UnicodeString); cdecl; external 'c' name 'fpc_rt_ustr_to_sstr'; compilerproc;
+procedure fpc_UnicodeStr_To_ShortStr(out res: OpenString; const S2: UnicodeString); external 'c' name 'fpc_rt_ustr_to_sstr'; compilerproc;
 function fpc_ShortStr_To_UnicodeStr(const S2: ShortString): UnicodeString; cdecl; external 'c' name 'fpc_rt_sstr_to_ustr'; compilerproc;
 function fpc_UnicodeStr_To_AnsiStr(const S2: UnicodeString; cp: TSystemCodePage): AnsiString; cdecl; external 'c' name 'fpc_rt_ustr_to_ansi'; compilerproc;
 function fpc_AnsiStr_To_UnicodeStr(const S2: RawByteString): UnicodeString; cdecl; external 'c' name 'fpc_pir_ustr_from_ansi'; compilerproc;
@@ -712,7 +718,7 @@ function fpc_UChar_To_AnsiStr(const c: UnicodeChar; cp: TSystemCodePage): AnsiSt
 function fpc_UChar_To_ShortStr(const c: WideChar): ShortString; cdecl; external 'c' name 'fpc_rt_uchar_to_sstr'; compilerproc;
 function fpc_PWideChar_To_UnicodeStr(const p: PWideChar): UnicodeString; cdecl; external 'c' name 'fpc_rt_pwidechar_to_ustr'; compilerproc;
 function fpc_PWideChar_To_AnsiStr(const p: PWideChar; cp: TSystemCodePage): AnsiString; cdecl; external 'c' name 'fpc_rt_pwidechar_to_ansi'; compilerproc;
-procedure fpc_PWideChar_To_ShortStr(out res: ShortString; const p: PWideChar); cdecl; external 'c' name 'fpc_rt_pwidechar_to_sstr'; compilerproc;
+procedure fpc_PWideChar_To_ShortStr(out res: OpenString; const p: PWideChar); external 'c' name 'fpc_rt_pwidechar_to_sstr'; compilerproc;
 
 function fpc_get_input: PText; cdecl; external 'c' name 'fpc_rt_get_input'; compilerproc;
 function fpc_get_output: PText; cdecl; external 'c' name 'fpc_rt_get_output'; compilerproc;
@@ -735,7 +741,7 @@ procedure fpc_Read_Text_Enum(str2ordindex: Pointer; var t: Text; out ordinal: Lo
 procedure fpc_Read_Text_Currency(var f: Text; out v: Currency); cdecl; external 'c' name 'fpc_rt_read_curr'; compilerproc;
 procedure fpc_Read_End(var f: Text); cdecl; external 'c' name 'fpc_rt_read_end'; compilerproc;
 procedure fpc_ReadLn_End(var f: Text); cdecl; external 'c' name 'fpc_rt_readln_end'; compilerproc;
-procedure fpc_Read_Text_ShortStr(var f: Text; out s: String); cdecl; external 'c' name 'fpc_rt_read_sstr'; compilerproc;
+procedure fpc_Read_Text_ShortStr(var f: Text; out s: OpenString); external 'c' name 'fpc_rt_read_sstr'; compilerproc;
 procedure fpc_Read_Text_AnsiStr(var f: Text; out s: RawByteString; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_read_ansi'; compilerproc;
 procedure fpc_Read_Text_Char(var f: Text; out c: Char); cdecl; external 'c' name 'fpc_rt_read_char'; compilerproc;
 procedure fpc_Read_Text_SInt(var f: Text; out l: ValSInt); cdecl; external 'c' name 'fpc_rt_read_i64'; compilerproc;
@@ -790,7 +796,7 @@ procedure fpc_decref_array(data, typeinfo: Pointer; count: SizeInt); cdecl; exte
 function fpc_Copy(Src, Dest, TypeInfo: Pointer): SizeInt; cdecl; external 'c' name 'fpc_rt_copy_rtti'; compilerproc;
 procedure fpc_Copy_proc(Src, Dest, TypeInfo: Pointer); cdecl; external 'c' name 'fpc_rt_copy_rtti_proc'; compilerproc;
 
-procedure fpc_varset_load(const l; sourcesize: LongInt; var dest; size: PtrInt); cdecl; external 'c' name 'fpc_rt_set_load'; compilerproc;
+procedure fpc_varset_load(const l; sourcesize: PtrInt; var dest; size: PtrInt; srcminusdstbase: PtrInt); cdecl; external 'c' name 'fpc_rt_set_load'; compilerproc;
 procedure fpc_varset_create_element(b, size: PtrInt; var data); cdecl; external 'c' name 'fpc_rt_set_elem'; compilerproc;
 procedure fpc_varset_set(const source; var dest; b, size: PtrInt); cdecl; external 'c' name 'fpc_rt_set_incl'; compilerproc;
 procedure fpc_varset_unset(const source; var dest; b, size: PtrInt); cdecl; external 'c' name 'fpc_rt_set_excl'; compilerproc;
@@ -820,7 +826,7 @@ procedure fpc_reset_typed(var f: TypedFile; Size: LongInt); cdecl; external 'c' 
 procedure fpc_rewrite_typed(var f: TypedFile; Size: LongInt); cdecl; external 'c' name 'fpc_rt_rewrite_typed'; compilerproc;
 procedure fpc_typed_write(TypeSize: LongInt; var f: TypedFile; const Buf); cdecl; external 'c' name 'fpc_rt_typed_write'; compilerproc;
 procedure fpc_typed_read(TypeSize: LongInt; var f: TypedFile; out Buf); cdecl; external 'c' name 'fpc_rt_typed_read'; compilerproc;
-procedure fpc_setstring_shortstr(out s: ShortString; buf: PAnsiChar; len: SizeInt); cdecl; external 'c' name 'fpc_rt_setstring_sstr'; compilerproc;
+procedure fpc_setstring_shortstr(out s: OpenString; buf: PAnsiChar; len: SizeInt); external 'c' name 'fpc_rt_setstring_sstr'; compilerproc;
 procedure fpc_setstring_ansistr_pansichar(out s: RawByteString; buf: PAnsiChar; len: SizeInt; cp: TSystemCodePage); cdecl; external 'c' name 'fpc_rt_setstring_ansi'; compilerproc;
 procedure fpc_setstring_unicodestr_pwidechar(out s: UnicodeString; buf: PUnicodeChar; len: SizeInt); cdecl; external 'c' name 'fpc_rt_setstring_ustr'; compilerproc;
 procedure AbstractError; cdecl; external 'c' name 'fpc_rt_abstract_error';
@@ -871,6 +877,9 @@ procedure rt_file_rename(f: Pointer; newn: PAnsiChar); cdecl; external 'c' name 
 function rt_get_current_dir: AnsiString; cdecl; external 'c' name 'fpc_pir_get_current_dir';
 function rt_set_current_dir(p: PAnsiChar): LongInt; cdecl; external 'c' name 'fpc_pir_set_current_dir';
 function rt_mkdir(p: PAnsiChar): LongInt; cdecl; external 'c' name 'fpc_pir_mkdir';
+function rt_rmdir(p: PAnsiChar): LongInt; cdecl; external 'c' name 'fpc_pir_rmdir';
+function rt_ansi_unique(ps: Pointer): Pointer; cdecl; external 'c' name 'fpc_pir_ansi_unique';
+function rt_ustr_unique(ps: Pointer): Pointer; cdecl; external 'c' name 'fpc_rt_ustr_unique';
 function rt_ansi_upcase(const s: AnsiString): AnsiString; cdecl; external 'c' name 'fpc_pir_ansi_upcase';
 function rt_ansi_lowercase(const s: AnsiString): AnsiString; cdecl; external 'c' name 'fpc_pir_ansi_lowercase';
 function rt_str_of_char(c: Byte; l: Int64): AnsiString; cdecl; external 'c' name 'fpc_pir_str_of_char';
@@ -888,6 +897,7 @@ function rt_int(x: Double): Double; cdecl; external 'c' name 'fpc_pir_int';
 function rt_trunc(x: Double): Int64; cdecl; external 'c' name 'fpc_pir_trunc';
 function rt_round(x: Double): Int64; cdecl; external 'c' name 'fpc_pir_round';
 function rt_inherits_from(vmt, target: Pointer): LongInt; cdecl; external 'c' name 'fpc_pir_inherits_from';
+function rt_class_parent(vmt: Pointer): Pointer; cdecl; external 'c' name 'fpc_pir_class_parent';
 function rt_class_name_ansi(vmt: Pointer): AnsiString; cdecl; external 'c' name 'fpc_pir_class_name_ansi';
 function rt_obj_alloc(vmt: Pointer): Pointer; cdecl; external 'c' name 'fpc_pir_obj_alloc_fpc';
 procedure rt_obj_free(o: Pointer); cdecl; external 'c' name 'fpc_pir_obj_free';
@@ -944,16 +954,13 @@ end;
 
 class function TObject.ClassNameIs(const name: ShortString): Boolean;
 begin
-  Result := ClassName = name;
+  Result := UpCase(ClassName) = UpCase(name);
 end;
 
 class function TObject.ClassParent: TClass;
-var
-  p: ^Pointer;
 begin
   if Self = nil then Exit(nil);
-  p := Pointer(PtrUInt(Self) + 16);
-  Result := TClass(p^);
+  Result := TClass(rt_class_parent(Pointer(Self)));
 end;
 
 procedure TObject.DefaultHandlerStr(var message);
@@ -987,8 +994,13 @@ begin
 end;
 
 class function TObject.ClassName: ShortString;
+var
+  p: PShortString;
 begin
-  Result := rt_class_name_ansi(Pointer(Self));
+  if Self = nil then Exit('');
+  p := PVmt(Self)^.vClassName;
+  if p <> nil then Result := p^
+  else Result := '';
 end;
 
 class function TObject.InheritsFrom(AClass: TClass): Boolean;
@@ -1036,7 +1048,7 @@ end;
 
 function TVmt.GetvParent: PVmt;
 begin
-  if vParentRef <> nil then Result := vParentRef^ else Result := nil;
+  Result := PVmt(rt_class_parent(Pointer(@Self)));
 end;
 
 function TDoubleRec.GetSign: Boolean;
@@ -1255,7 +1267,7 @@ end;
 
 procedure Halt;
 begin
-  rt_halt(0);
+  rt_halt(ExitCode);
 end;
 
 procedure RunError(w: Word);
@@ -1901,17 +1913,17 @@ end;
 
 function SarShortint(v: ShortInt; s: Byte): ShortInt;
 begin
-  Result := ShortInt(Int64(v) div (Int64(1) shl (s and 7)));
+  Result := ShortInt(SarInt64(Int64(v), s and 7));
 end;
 
 function SarSmallint(v: SmallInt; s: Byte): SmallInt;
 begin
-  Result := SmallInt(Int64(v) div (Int64(1) shl (s and 15)));
+  Result := SmallInt(SarInt64(Int64(v), s and 15));
 end;
 
 function SarLongint(v: LongInt; s: Byte): LongInt;
 begin
-  Result := LongInt(Int64(v) div (Int64(1) shl (s and 31)));
+  Result := LongInt(SarInt64(Int64(v), s and 31));
 end;
 
 function SarInt64(v: Int64; s: Byte): Int64;
@@ -1995,6 +2007,12 @@ end;
 
 procedure UniqueString(var s: AnsiString);
 begin
+  rt_ansi_unique(@s);
+end;
+
+procedure UniqueString(var s: UnicodeString);
+begin
+  rt_ustr_unique(@s);
 end;
 
 procedure SetCodePage(var s: RawByteString; cp: TSystemCodePage; convert: Boolean);
@@ -2056,6 +2074,7 @@ end;
 
 procedure RmDir(const s: AnsiString);
 begin
+  rt_rmdir(PAnsiChar(s));
 end;
 
 procedure Truncate(var f: File);

@@ -522,31 +522,71 @@ package body Ada_Rt_Io is
       Ada_Pir_Store_U8 (Dst + Long_Integer (Len), 0);
    end Copy_Ada_Name;
 
-   function Store_Full_Name (Dst : Long_Integer; Cap : Integer; Cname : Long_Integer) return Boolean is
-      Clen : Integer;
-      Cwd  : Path_Buf;
-      Wlen : Integer;
+   function Is_Ascii_Alpha (B : Integer) return Boolean is
    begin
-      if Ada_Pir_Load_U8 (Cname) = 0 then
+      return (B >= 65 and then B <= 90) or else (B >= 97 and then B <= 122);
+   end Is_Ascii_Alpha;
+
+   function Is_Path_Sep (B : Integer) return Boolean is
+   begin
+      return B = 47 or else B = 92; -- '/' or '\'
+   end Is_Path_Sep;
+
+   function Has_Drive_Abs_Prefix (Addr : Long_Integer; Len : Integer) return Boolean is
+   begin
+      return Len >= 3
+        and then Is_Ascii_Alpha (Ada_Pir_Load_U8 (Addr))
+        and then Ada_Pir_Load_U8 (Addr + 1) = 58 -- ':'
+        and then Is_Path_Sep (Ada_Pir_Load_U8 (Addr + 2));
+   end Has_Drive_Abs_Prefix;
+
+   function Store_Full_Name (Dst : Long_Integer; Cap : Integer; Cname : Long_Integer) return Boolean is
+      Clen     : Integer;
+      C0       : Integer;
+      Cwd      : Path_Buf;
+      Cwd_Addr : Long_Integer;
+      Wlen     : Integer;
+      Last_C   : Integer;
+      Sep      : Integer;
+   begin
+      C0 := Ada_Pir_Load_U8 (Cname);
+      if C0 = 0 then
          Ada_Pir_Store_U8 (Dst, 0);
          return True;
       end if;
       Clen := Ada_Rt_Core.Cstr_Len_Addr (Cname);
-      if Ada_Pir_Load_U8 (Cname) = 47 then -- '/'
+      if Is_Path_Sep (C0) or else Has_Drive_Abs_Prefix (Cname, Clen) then
          if Clen >= Cap then
             return False;
          end if;
          Ada_Pir_Memcpy (Dst, Cname, Long_Integer (Clen + 1));
          return True;
       end if;
-      Wlen := Pir_Os_Getcwd (Long_Integer (Cwd (0)'Address), ADA_PATH_CAP);
+      Cwd_Addr := Long_Integer (Cwd (0)'Address);
+      Wlen := Pir_Os_Getcwd (Cwd_Addr, ADA_PATH_CAP);
       if Wlen > 0 then
-         if Wlen + 1 + Clen >= Cap then
-            return False;
+         Last_C := Ada_Pir_Load_U8 (Cwd_Addr + Long_Integer (Wlen - 1));
+         if Is_Path_Sep (Last_C) then
+            if Wlen + Clen >= Cap then
+               return False;
+            end if;
+            Ada_Pir_Memcpy (Dst, Cwd_Addr, Long_Integer (Wlen));
+            Ada_Pir_Memcpy (Dst + Long_Integer (Wlen), Cname, Long_Integer (Clen + 1));
+         else
+            if Wlen + 1 + Clen >= Cap then
+               return False;
+            end if;
+            if Ada_Pir_Load_U8 (Cwd_Addr) = 92
+              or else (Has_Drive_Abs_Prefix (Cwd_Addr, Wlen) and then Ada_Pir_Load_U8 (Cwd_Addr + 2) = 92)
+            then
+               Sep := 92; -- '\'
+            else
+               Sep := 47; -- '/'
+            end if;
+            Ada_Pir_Memcpy (Dst, Cwd_Addr, Long_Integer (Wlen));
+            Ada_Pir_Store_U8 (Dst + Long_Integer (Wlen), Sep);
+            Ada_Pir_Memcpy (Dst + Long_Integer (Wlen + 1), Cname, Long_Integer (Clen + 1));
          end if;
-         Ada_Pir_Memcpy (Dst, Long_Integer (Cwd (0)'Address), Long_Integer (Wlen));
-         Ada_Pir_Store_U8 (Dst + Long_Integer (Wlen), 47); -- '/'
-         Ada_Pir_Memcpy (Dst + Long_Integer (Wlen + 1), Cname, Long_Integer (Clen + 1));
          return True;
       end if;
       if Clen >= Cap then

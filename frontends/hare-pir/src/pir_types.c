@@ -4,48 +4,13 @@
  */
 
 #include "pir_types.h"
+#include "util.h"
 
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#undef malloc
-#undef calloc
-#undef realloc
-#undef strdup
-
-static void *
-pt_calloc(size_t n, size_t sz)
-{
-	void *p = calloc(n, sz);
-	if (!p && n && sz) {
-		fprintf(stderr, "hare-pir: out of memory\n");
-		abort();
-	}
-	return p;
-}
-
-static void *
-pt_realloc(void *p, size_t sz)
-{
-	void *np = realloc(p, sz);
-	if (!np && sz) {
-		fprintf(stderr, "hare-pir: out of memory\n");
-		abort();
-	}
-	return np;
-}
-
-static char *
-pt_strdup(const char *s)
-{
-	size_t n = strlen(s);
-	char *r = pt_calloc(n + 1, 1);
-	memcpy(r, s, n);
-	return r;
-}
 
 void
 pir_type_reg_init(struct pir_type_reg *reg)
@@ -177,11 +142,11 @@ hare_nested_tagged_offset(const struct type *tu, const struct type *target)
 	uint64_t offset = 0;
 
 	do {
-		offset += builtin_type_u32.align;
 		tu_memb = tagged_select_subtype(NULL, tu, target, false);
 		if (!tu_memb) {
 			break;
 		}
+		offset += builtin_type_u32.align;
 		if (tu_memb->align != 0 && offset % tu_memb->align != 0) {
 			offset += tu_memb->align - offset % tu_memb->align;
 		}
@@ -376,7 +341,7 @@ emit_tagged_agg_def(struct pir_type_reg *reg, const char *pir_name,
 			"    .field @%s\n"
 			".endtype\n",
 			bname, vname);
-		batch_names[nbatches++] = pt_strdup(bname);
+		batch_names[nbatches++] = xstrdup(bname);
 	}
 
 	uint8_t al = hare_type_align(d);
@@ -417,11 +382,11 @@ pir_type_intern_agg(struct pir_type_reg *reg, const struct type *t)
 
 	if (reg->naggs == reg->cap_aggs) {
 		reg->cap_aggs = reg->cap_aggs ? reg->cap_aggs * 2 : 64;
-		reg->aggs = pt_realloc(reg->aggs, reg->cap_aggs * sizeof(*reg->aggs));
+		reg->aggs = xrealloc(reg->aggs, reg->cap_aggs * sizeof(*reg->aggs));
 	}
 	char namebuf[64];
 	snprintf(namebuf, sizeof(namebuf), "__ht_%zu", reg->naggs);
-	char *pname = pt_strdup(namebuf);
+	char *pname = xstrdup(namebuf);
 	reg->aggs[reg->naggs].hare_type = d;
 	reg->aggs[reg->naggs].pir_name = pname;
 	reg->naggs++;
@@ -632,13 +597,13 @@ pir_type_intern_raw_sig(struct pir_type_reg *reg, const char *body)
 	}
 	if (reg->nsigs == reg->cap_sigs) {
 		reg->cap_sigs = reg->cap_sigs ? reg->cap_sigs * 2 : 32;
-		reg->sigs = pt_realloc(reg->sigs, reg->cap_sigs * sizeof(*reg->sigs));
+		reg->sigs = xrealloc(reg->sigs, reg->cap_sigs * sizeof(*reg->sigs));
 	}
 	char namebuf[64];
 	snprintf(namebuf, sizeof(namebuf), "__hsig_%zu", reg->nsigs);
 	struct pir_sig_entry *ent = &reg->sigs[reg->nsigs++];
-	ent->pir_name = pt_strdup(namebuf);
-	ent->body = pt_strdup(body);
+	ent->pir_name = xstrdup(namebuf);
+	ent->body = xstrdup(body);
 
 	pir_buf_printf(&reg->sig_buf, ".sig @%s %s\n", ent->pir_name, ent->body);
 	return ent->pir_name;

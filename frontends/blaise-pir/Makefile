@@ -8,36 +8,13 @@ ROOT             := $(abspath ../..)
 PIRC             ?= $(ROOT)/build/pirc
 PIRBOOT          ?= $(ROOT)/build/pirboot
 CC               ?= cc
-RT_CFLAGS        := -std=c99 -O2
+RT_CFLAGS        := -std=c99 -O2 -Wall -Wextra -Werror
+PIR_RT_CFLAGS    := -std=c99 -O2
 
-HOST_ARCH        := $(shell uname -m)
-HOST_OS          := $(shell uname -s)
-
-ifeq ($(HOST_ARCH),arm64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),amd64)
-  TRIPLE_ARCH    := x86_64
-else ifeq ($(HOST_ARCH),x86_64)
-  TRIPLE_ARCH    := x86_64
-else
-  TRIPLE_ARCH    := $(HOST_ARCH)
-endif
-
-ifeq ($(HOST_OS),Darwin)
-  TARGET         ?= $(TRIPLE_ARCH)-apple-darwin
-else ifeq ($(HOST_OS),FreeBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-freebsd
-else ifeq ($(HOST_OS),OpenBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-openbsd
-else ifeq ($(HOST_OS),NetBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-netbsd
-else
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-linux-gnu
-endif
+include ../common/host_target.mk
 
 BLAISE_REPO      ?= https://github.com/graemeg/blaise.git
+BLAISE_COMMIT    ?= 68762431b7224e1bb72a27e2b5f12b983c7bbe18
 UPSTREAM_DIR     := build/upstream
 BLAISE_SRC       ?= $(abspath $(UPSTREAM_DIR)/blaise)
 BLAISE_SRC_ABS   := $(abspath $(BLAISE_SRC))
@@ -58,7 +35,11 @@ STAGE1_PIR       := $(BOOT_DIR)/blaise_pir_s1.pir
 STAGE1_OBJ       := $(BOOT_DIR)/blaise_pir_s1.o
 STAGE1_RT_OBJ    := $(BOOT_DIR)/blaise_pir_rt.o
 STAGE1_PIRRT_OBJ := $(BOOT_DIR)/pir_rt.o
+STAGE1_PIROS_OBJ := $(BOOT_DIR)/pir_os.o
 STAGE1_BIN       := $(BOOT_DIR)/blaise_pir_s1
+
+TARGET_PAL        = $(shell "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
+PAL_LDFLAGS       = $(if $(filter posix,$(TARGET_PAL)),-lpthread,) $(if $(filter win32 baremetal uefi,$(TARGET_PAL)),,-lm)
 
 FIXPOINT_S1_PIR  := $(BOOT_DIR)/fixpoint_s1.pir
 FIXPOINT_S2_PIR  := $(BOOT_DIR)/fixpoint_s2.pir
@@ -66,7 +47,11 @@ FIXPOINT_S2_PIR  := $(BOOT_DIR)/fixpoint_s2.pir
 BIN              := bin/blaise-pir
 PAS_SRCS         := $(wildcard src/*.pas)
 RT_C             := runtime/blaise_pir_rt.c
+RT_COMMON_H      := $(ROOT)/frontends/common/pir_rt_common.h
 PIR_RT_C         := $(ROOT)/runtime/pir_rt.c
+PIR_OS_H         := $(ROOT)/runtime/pir_os.h
+PIR_OS_INC       := $(ROOT)/runtime/pir_os_common.inc
+PIR_OS_SRCS      := $(wildcard $(ROOT)/runtime/pir_os_*.c)
 
 .DELETE_ON_ERROR:
 
@@ -81,11 +66,12 @@ $(ROOT)/build/pirc:
 $(ROOT)/build/pirboot:
 	$(MAKE) -C $(ROOT) build/pirboot
 
-# Fallback clone of unmodified upstream Blaise Pascal sources (only when absent on disk)
+# Fallback clone of unmodified upstream Blaise Pascal sources (pinned to BLAISE_COMMIT)
 $(BLAISE_COMP_DIR)/Blaise.pas:
 	@mkdir -p $(UPSTREAM_DIR)
-	@echo "[blaise-pir] Cloning upstream Blaise sources (read-only, not vendored)..."
+	@echo "[blaise-pir] Cloning upstream Blaise sources at $(BLAISE_COMMIT) (read-only, not vendored)..."
 	@git clone "$(BLAISE_REPO)" "$(BLAISE_SRC_ABS)"
+	@git -C "$(BLAISE_SRC_ABS)" checkout --detach "$(BLAISE_COMMIT)"
 
 upstream: $(BLAISE_COMP_DIR)/Blaise.pas
 
@@ -116,21 +102,27 @@ $(STAGE1_PIR): $(STAGE0_BIN) $(PAS_SRCS) | $(BLAISE_COMP_DIR)/Blaise.pas
 $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
 
-$(STAGE1_RT_OBJ): $(RT_C)
+$(STAGE1_RT_OBJ): $(RT_C) $(RT_COMMON_H) $(PIR_OS_H)
 	@mkdir -p $(BOOT_DIR)
 	$(CC) $(RT_CFLAGS) -c $< -o $@
 
 $(STAGE1_PIRRT_OBJ): $(PIR_RT_C)
 	@mkdir -p $(BOOT_DIR)
-	$(CC) $(RT_CFLAGS) -c $< -o $@
+	$(CC) $(PIR_RT_CFLAGS) -c $< -o $@
 
-$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ)
-	$(CC) $^ -o $@ -lm
+$(STAGE1_PIROS_OBJ): $(PIR_OS_H) $(PIR_OS_INC) $(PIR_OS_SRCS) $(PIRC_ABS)
+	@mkdir -p $(BOOT_DIR)
+	@pal_rel="$$("$(PIRC_ABS)" --target="$(TARGET)" --print-target-info | sed -n 's/^rt_pal=//p')"; \
+	if [ -z "$$pal_rel" ]; then echo "[blaise-pir] error: pirc --print-target-info returned empty rt_pal" >&2; exit 1; fi; \
+	$(CC) $(PIR_RT_CFLAGS) -c "$(ROOT)/$$pal_rel" -o $@
+
+$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
+	$(CC) $^ -o $@ $(PAL_LDFLAGS)
 
 stage1: $(STAGE1_BIN)
 
 # ---- Stage 2: Self-hosted full blaise-pir compiler (bin/blaise-pir) ----
-$(BIN): $(STAGE1_BIN) $(PAS_SRCS) $(RT_C) $(PIR_RT_C) $(PIRC_ABS) | $(BLAISE_COMP_DIR)/Blaise.pas
+$(BIN): $(STAGE1_BIN) $(PAS_SRCS) $(RT_C) $(RT_COMMON_H) $(PIR_RT_C) $(PIR_OS_H) $(PIR_OS_INC) $(PIR_OS_SRCS) $(PIRC_ABS) | $(BLAISE_COMP_DIR)/Blaise.pas
 	@mkdir -p bin
 	@echo "[blaise-pir] Stage 2: blaise_pir_s1 -> $(BIN) ($(TARGET))..."
 	cd $(ROOT) && PIRC="$(PIRC_ABS)" CC="$(CC)" "$(abspath $(STAGE1_BIN))" \

@@ -642,11 +642,12 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
         isConstLim := FALSE;
         limConst := 0D;
         limR := LoadI32(e2);
-        limSlot := AllocFrame(4, 4);
+        limSlot := AllocFrame(4, TypeAlign(dbltyp));
         EnsureOpenBlock;
         sp := NewReg();
         EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
-        EStr("    store.i32 "); EReg(limR); EStr(", "); EReg(sp); EStr(", align 4"); ELn;
+        EStr("    store.i32 "); EReg(limR); EStr(", "); EReg(sp);
+        EStr(", align "); EInt(TypeAlign(dbltyp)); ELn;
       END;
     ELSE
       err(117);
@@ -667,7 +668,8 @@ IMPLEMENTATION MODULE M2CA; (* HS 19.4.85 / 10.6.86 / 29.2.92; WH 9.5.85 *)
       sp := NewReg();
       EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(limSlot); ELn;
       r := NewReg();
-      EStr("    "); EReg(r); EStr(" = load.i32 "); EReg(sp); EStr(", align 4"); ELn;
+      EStr("    "); EReg(r); EStr(" = load.i32 "); EReg(sp);
+      EStr(", align "); EInt(TypeAlign(dbltyp)); ELn;
       RETURN r
     END;
   END LoadForLimit;

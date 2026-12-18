@@ -75,7 +75,7 @@ static Decl *find_bitstruct_decl(Type *t)
 	return NULL;
 }
 
-static bool find_member_offset_rec(Decl *parent_decl, Decl *member, int64_t *out_off, Decl **out_bs)
+bool pir_find_member_offset_rec(Decl *parent_decl, Decl *member, int64_t *out_off, Decl **out_bs)
 {
 	if (!parent_decl || !member || !decl_has_members(parent_decl) || !parent_decl->strukt.members) return false;
 	Decl *um = pir_decl_unwrap(member);
@@ -122,7 +122,7 @@ static bool find_member_offset_rec(Decl *parent_decl, Decl *member, int64_t *out
 		if (!sub || sub == parent_decl) continue;
 		int64_t sub_off = 0;
 		Decl *sub_bs    = NULL;
-		if (find_member_offset_rec(sub, member, &sub_off, &sub_bs))
+		if (pir_find_member_offset_rec(sub, member, &sub_off, &sub_bs))
 		{
 			*out_off += (is_union ? 0 : (int64_t)m->offset) + sub_off;
 			if (out_bs && sub_bs) *out_bs = sub_bs;
@@ -132,7 +132,7 @@ static bool find_member_offset_rec(Decl *parent_decl, Decl *member, int64_t *out
 	return false;
 }
 
-static Decl *struct_decl_from_type(Type *t)
+Decl *pir_struct_decl_from_type(Type *t)
 {
 	if (!pir_valid_type(t)) return NULL;
 	t = pir_unwrap_alias(t);
@@ -177,33 +177,39 @@ static bool is_bitstruct_lvalue(Expr *e)
 	              e->access_resolved_expr.ref->var.kind == VARDECL_BITMEMBER));
 }
 
-static int resolve_bitstruct_base(PirFunc *f, Expr *parent_expr, Decl *member, Decl **out_bs_decl)
+static int resolve_bitstruct_base(PirFunc *f, Expr *parent_expr, Decl *member, Decl **out_bs_decl, size_t *out_align)
 {
-	Decl *parent_decl = struct_decl_from_type(parent_expr->type);
+	Decl *parent_decl = pir_struct_decl_from_type(parent_expr->type);
 	Decl *bs_decl     = find_bitstruct_decl(parent_expr->type);
 	int64_t bs_off    = 0;
 	if (!bs_decl && parent_decl)
 	{
-		find_member_offset_rec(parent_decl, member, &bs_off, &bs_decl);
+		pir_find_member_offset_rec(parent_decl, member, &bs_off, &bs_decl);
 	}
 	if (out_bs_decl) *out_bs_decl = bs_decl;
 
 	PirVal pv = pir_val_void();
 	int base_ptr = 0;
+	size_t pal   = 0;
 	if (parent_expr->type && pir_lower_type(parent_expr->type)->type_kind == TYPE_POINTER)
 	{
 		pir_emit_expr(f, parent_expr, &pv);
 		base_ptr = pir_rvalue(f, pv).reg;
+		Type *pt = pir_lower_type(parent_expr->type);
+		pal = pir_valid_type(pt->pointer) ? pir_type_align(pt->pointer) : 0;
 	}
 	else
 	{
 		pir_emit_lvalue_addr(f, parent_expr, &pv);
 		base_ptr = pv.reg;
+		pal = pv.align ? pv.align : pir_type_align(parent_expr->type);
 	}
+	if (parent_decl && parent_decl->strukt.is_packed) pal = 1;
+	if (out_align) *out_align = pal ? pir_gcd_pow2(pal, (size_t)bs_off) : 0;
 	return pir_emit_ptr_offset(f, base_ptr, bs_off);
 }
 
-static PirVal pir_emit_bitstruct_read_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, Type *result_type)
+static PirVal pir_emit_bitstruct_read_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, Type *result_type, size_t base_align)
 {
 	Type *ct = (bs_decl && bs_decl->strukt.container_type)
 	               ? pir_lower_type(bs_decl->strukt.container_type->type)
@@ -252,7 +258,8 @@ static PirVal pir_emit_bitstruct_read_at(PirFunc *f, int base_ptr, Decl *bs_decl
 		return pir_coerce_scalar(f, (PirVal){ .reg = acc, .type = acc_type, .is_addr = false }, result_type);
 	}
 
-	int raw = pir_emit_load_scalar(f, base_ptr, ct, 0);
+	size_t c_al = base_align ? pir_min_align(base_align, pir_type_align(ct)) : 0;
+	int raw = pir_emit_load_scalar(f, base_ptr, ct, c_al);
 	if (pir_is_bitstruct_requires_byteswap(f->ctx, bs_decl)) raw = pir_bswap_scalar_reg(f, raw, ct);
 	int cbits = (int)(pir_type_size(ct) * 8);
 	const char *cts = pir_scalar_type_str(f->ctx, ct);
@@ -287,11 +294,12 @@ static PirVal pir_emit_bitstruct_read_at(PirFunc *f, int base_ptr, Decl *bs_decl
 static PirVal emit_bitstruct_read(PirFunc *f, Expr *parent_expr, Decl *member, Type *result_type)
 {
 	Decl *bs_decl = NULL;
-	int base_ptr = resolve_bitstruct_base(f, parent_expr, member, &bs_decl);
-	return pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, result_type);
+	size_t base_align = 0;
+	int base_ptr = resolve_bitstruct_base(f, parent_expr, member, &bs_decl, &base_align);
+	return pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, result_type, base_align);
 }
 
-static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, PirVal rhs)
+static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, PirVal rhs, size_t base_align)
 {
 	Type *ct = (bs_decl && bs_decl->strukt.container_type)
 	               ? pir_lower_type(bs_decl->strukt.container_type->type)
@@ -332,9 +340,10 @@ static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl,
 		return;
 	}
 
+	size_t c_al = base_align ? pir_min_align(base_align, pir_type_align(ct)) : 0;
 	int cbits = (int)(pir_type_size(ct) * 8);
 	const char *cts = pir_scalar_type_str(f->ctx, ct);
-	int cur = pir_emit_load_scalar(f, base_ptr, ct, 0);
+	int cur = pir_emit_load_scalar(f, base_ptr, ct, c_al);
 	if (pir_is_bitstruct_requires_byteswap(f->ctx, bs_decl)) cur = pir_bswap_scalar_reg(f, cur, ct);
 
 	PirVal vr = pir_coerce_scalar(f, rhs, ct);
@@ -390,7 +399,7 @@ static void pir_emit_bitstruct_store_at(PirFunc *f, int base_ptr, Decl *bs_decl,
 		}
 	}
 	if (pir_is_bitstruct_requires_byteswap(f->ctx, bs_decl)) updated = pir_bswap_scalar_reg(f, updated, ct);
-	pir_emit_store_scalar(f, updated, base_ptr, ct, 0);
+	pir_emit_store_scalar(f, updated, base_ptr, ct, c_al);
 }
 
 static void pir_emit_designated_store_path(PirFunc *f, int slot, int64_t cur_off, Type *cur_t,
@@ -411,7 +420,7 @@ static void pir_emit_designated_store_path(PirFunc *f, int slot, int64_t cur_off
 		{
 			Decl *bit_member = td->strukt.members[de->index];
 			int base = pir_emit_ptr_offset(f, slot, cur_off);
-			pir_emit_bitstruct_store_at(f, base, td, bit_member, mv);
+			pir_emit_bitstruct_store_at(f, base, td, bit_member, mv, 0);
 			return;
 		}
 		if (cur_t->decl && cur_t->decl->strukt.members)
@@ -448,23 +457,18 @@ static void pir_emit_designated_store_path(PirFunc *f, int slot, int64_t cur_off
  * Lvalue Address Resolution
  * ========================================================================= */
 
-static int load_fault_from_val(PirFunc *f, PirVal v)
-{
-	if (v.fault_reg == 0) return 0;
-	if (v.fault_is_addr) return pir_emit_load_scalar(f, v.fault_reg, type_fault, (size_t)f->ctx->ptr_align);
-	return v.fault_reg;
-}
-
-static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex idx_info, Type **out_elem_type)
+static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex idx_info, Type **out_elem_type, size_t *out_align)
 {
 	Type *pt = pir_expr_type(parent_e);
 	Type *et = type_char;
 	int base_ptr = 0;
 	int len_reg  = 0;
+	size_t base_align = 0;
 
 	if (pt->type_kind == TYPE_POINTER)
 	{
 		et = pir_lower_type(pt->pointer);
+		base_align = pir_type_align(et);
 		PirVal pv = pir_val_void();
 		pir_emit_expr(f, parent_e, &pv);
 		base_ptr = pir_rvalue(f, pv).reg;
@@ -472,6 +476,7 @@ static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex id
 	else if (pt->type_kind == TYPE_SLICE)
 	{
 		et = pir_lower_type(pt->array.base);
+		base_align = pir_type_align(et);
 		PirVal pv = pir_val_void();
 		pir_emit_expr(f, parent_e, &pv);
 		PirVal pa = pir_to_addr(f, pv);
@@ -490,6 +495,7 @@ static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex id
 		PirVal pa = pir_val_void();
 		pir_emit_lvalue_addr(f, parent_e, &pa);
 		base_ptr = pa.reg;
+		base_align = pa.align ? pa.align : pir_type_align(pt);
 		if (idx_info.start_from_end)
 		{
 			len_reg = pir_new_reg(f);
@@ -502,6 +508,7 @@ static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex id
 		PirVal pa = pir_val_void();
 		pir_emit_lvalue_addr(f, parent_e, &pa);
 		base_ptr = pa.reg;
+		base_align = pa.align;
 	}
 
 	PirVal iv = pir_val_void();
@@ -518,6 +525,11 @@ static int emit_subscript_elem_ptr(PirFunc *f, Expr *parent_e, SubscriptIndex id
 	int off_r  = pir_new_reg(f);
 	pir_buf_printf(&f->body_buf, "    %%v%d = mul.%s %%v%d, %zu\n", off_r, f->ctx->iptr_ty, idx_r, esz);
 	if (out_elem_type) *out_elem_type = et;
+	if (out_align)
+	{
+		size_t ea = base_align ? pir_gcd_pow2(base_align, esz) : pir_type_align(et);
+		*out_align = pir_min_align(ea, pir_type_align(et));
+	}
 	return pir_emit_ptr_add_reg(f, base_ptr, off_r);
 }
 
@@ -549,11 +561,29 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 			if (pir_is_file_global(d))
 			{
 				if (d->is_extern) pir_ensure_extern_global(f->ctx, d);
+				const char *gsym = pir_decl_sym(f->ctx, d);
+				Type *dt = pir_decl_type(d);
 				int r = pir_new_reg(f);
 				pir_buf_printf(&f->body_buf, "    %%v%d = addr ", r);
-				pir_emit_sym(&f->body_buf, pir_decl_sym(f->ctx, d));
+				pir_emit_sym(&f->body_buf, gsym);
 				pir_buf_append_char(&f->body_buf, '\n');
-				if (out) *out = (PirVal){ .reg = r, .type = pir_decl_type(d), .is_addr = true };
+				int fr = 0;
+				if (IS_OPTIONAL(d))
+				{
+					fr = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = addr ", fr);
+					pir_emit_sym(&f->body_buf, pir_fault_slot_sym(gsym));
+					pir_buf_append_char(&f->body_buf, '\n');
+				}
+				size_t al = d->alignment ? (size_t)d->alignment : pir_type_align(dt);
+				if (out)
+				{
+					*out = (PirVal){
+						.reg = r, .type = dt, .is_addr = true,
+						.fault_reg = fr, .fault_is_addr = (fr != 0),
+						.align = al,
+					};
+				}
 				return;
 			}
 			if (d->decl_kind == DECL_VAR && d->var.kind == VARDECL_CONST && d->var.init_expr && !d->var.is_static)
@@ -570,9 +600,26 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 				pir_buf_printf(&f->body_buf, "    %%v%d = addr ", r);
 				pir_emit_sym(&f->body_buf, li->static_global_name);
 				pir_buf_append_char(&f->body_buf, '\n');
-				if (out) *out = (PirVal){ .reg = r, .type = li->type, .is_addr = true };
+				int fr = 0;
+				if (IS_OPTIONAL(d))
+				{
+					fr = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = addr ", fr);
+					pir_emit_sym(&f->body_buf, pir_fault_slot_sym(li->static_global_name));
+					pir_buf_append_char(&f->body_buf, '\n');
+				}
+				size_t al = d->alignment ? (size_t)d->alignment : pir_type_align(li->type);
+				if (out)
+				{
+					*out = (PirVal){
+						.reg = r, .type = li->type, .is_addr = true,
+						.fault_reg = fr, .fault_is_addr = (fr != 0),
+						.align = al,
+					};
+				}
 				return;
 			}
+			size_t al = d->alignment ? (size_t)d->alignment : pir_type_align(li->type);
 			if (out)
 			{
 				*out = (PirVal){
@@ -581,6 +628,7 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 					.is_addr = true,
 					.fault_reg = li->fault_slot_reg,
 					.fault_is_addr = (li->fault_slot_reg != 0),
+					.align = al,
 				};
 			}
 			return;
@@ -598,7 +646,7 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 				PirVal pv = pir_val_void();
 				pir_emit_expr(f, expr->unary_expr.expr, &pv);
 				PirVal rv = pir_rvalue(f, pv);
-				if (out) *out = (PirVal){ .reg = rv.reg, .type = et, .is_addr = true };
+				if (out) *out = (PirVal){ .reg = rv.reg, .type = et, .is_addr = true, .align = pir_type_align(et) };
 				return;
 			}
 			break;
@@ -624,27 +672,36 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 				int off = pir_new_reg(f);
 				pir_buf_printf(&f->body_buf, "    %%v%d = mul.%s %%v%d, %zu\n", off, f->ctx->iptr_ty, idx.reg, esz);
 				int ep = pir_emit_ptr_add_reg(f, tbl, off);
-				if (out) *out = (PirVal){ .reg = ep, .type = et, .is_addr = true };
+				if (out) *out = (PirVal){ .reg = ep, .type = et, .is_addr = true, .align = pir_type_align(et) };
 				return;
 			}
 
 			int base_ptr = 0;
+			size_t parent_align = 0;
+			int parent_fault = 0;
+			bool parent_fault_is_addr = false;
 			if (pt->type_kind == TYPE_POINTER)
 			{
 				PirVal pv = pir_val_void();
 				pir_emit_expr(f, parent, &pv);
 				base_ptr = pir_rvalue(f, pv).reg;
+				parent_align = pir_valid_type(pt->pointer) ? pir_type_align(pt->pointer) : 1;
+				parent_fault = pv.fault_reg;
+				parent_fault_is_addr = pv.fault_is_addr;
 			}
 			else
 			{
 				PirVal pa = pir_val_void();
 				pir_emit_lvalue_addr(f, parent, &pa);
 				base_ptr = pa.reg;
+				parent_align = pa.align ? pa.align : pir_type_align(pt);
+				parent_fault = pa.fault_reg;
+				parent_fault_is_addr = pa.fault_is_addr;
 			}
 
 			int64_t off = 0;
-			Decl *pdecl = struct_decl_from_type(parent->type);
-			if (pdecl && ref && find_member_offset_rec(pdecl, ref, &off, NULL))
+			Decl *pdecl = pir_struct_decl_from_type(parent->type);
+			if (pdecl && ref && pir_find_member_offset_rec(pdecl, ref, &off, NULL))
 			{
 				/* Computed full recursive offset through anonymous structs/unions */
 			}
@@ -652,15 +709,31 @@ void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out)
 			{
 				off = (int64_t)ref->offset;
 			}
+			if (pdecl && pdecl->strukt.is_packed) parent_align = 1;
+			size_t field_align = pir_min_align(pir_gcd_pow2(parent_align, (size_t)off), pir_type_align(et));
 			int fp = pir_emit_ptr_offset(f, base_ptr, off);
-			if (out) *out = (PirVal){ .reg = fp, .type = et, .is_addr = true };
+			if (out)
+			{
+				*out = (PirVal){
+					.reg = fp, .type = et, .is_addr = true,
+					.fault_reg = parent_fault, .fault_is_addr = parent_fault_is_addr,
+					.align = field_align,
+				};
+			}
 			return;
 		}
 		case EXPR_SUBSCRIPT:
 		{
 			Type *elem_t = et;
-			int ep = emit_subscript_elem_ptr(f, exprptr(expr->subscript_expr.expr), expr->subscript_expr.index, &elem_t);
-			if (out) *out = (PirVal){ .reg = ep, .type = pir_type_is_zst(et) ? elem_t : et, .is_addr = true };
+			size_t eal = 0;
+			int ep = emit_subscript_elem_ptr(f, exprptr(expr->subscript_expr.expr), expr->subscript_expr.index, &elem_t, &eal);
+			if (out)
+			{
+				*out = (PirVal){
+					.reg = ep, .type = pir_type_is_zst(et) ? elem_t : et, .is_addr = true,
+					.align = eal,
+				};
+			}
 			return;
 		}
 		case EXPR_BUILTIN_ACCESS:
@@ -730,10 +803,10 @@ static PirVal emit_scalar_binop(PirFunc *f, BinaryOp op, Type *res_type, PirVal 
 		op_t = pir_valid_type(lv.type) ? pir_lower_type(lv.type) : type_int;
 	}
 
-	/* Soft-represented floats (TYPE_BF16 as i16, TYPE_F128 as i128): compute in f32/f64 */
-	if (op_t->type_kind == TYPE_BF16 || op_t->type_kind == TYPE_F128)
+	/* Soft-represented floats (TYPE_BF16 as i16): compute in f32 */
+	if (op_t->type_kind == TYPE_BF16)
 	{
-		Type *wt = (op_t->type_kind == TYPE_BF16) ? type_float : type_double;
+		Type *wt = type_float;
 		PirVal wa = pir_coerce_scalar(f, lv, wt);
 		PirVal wb = pir_coerce_scalar(f, rv, wt);
 		PirVal wr = emit_scalar_binop(f, op, is_cmp ? type_bool : wt, wa, wb);
@@ -997,7 +1070,17 @@ static PirVal emit_vector_binop(PirFunc *f, BinaryOp op, Type *res_type, PirVal 
 
 	/* Fallback for non-power-of-two/odd vectors and arrays */
 	PirVal la = pir_to_addr(f, lv);
-	PirVal ra = pir_to_addr(f, rv);
+	bool r_is_vec = pir_valid_type(rv.type) && pir_type_is_vec_or_arr(rv.type);
+	PirVal ra = pir_val_void();
+	PirVal r_scalar = pir_val_void();
+	if (r_is_vec)
+	{
+		ra = pir_to_addr(f, rv);
+	}
+	else
+	{
+		r_scalar = pir_coerce_scalar(f, rv, let);
+	}
 
 	if (is_eq_ne)
 	{
@@ -1007,9 +1090,17 @@ static PirVal emit_vector_binop(PirFunc *f, BinaryOp op, Type *res_type, PirVal 
 		{
 			size_t esz = pir_type_size(let);
 			int ap = pir_emit_ptr_offset(f, la.reg, (int64_t)(i * esz));
-			int bp = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * esz));
 			int av = pir_emit_load_scalar(f, ap, let, 0);
-			int bv = pir_emit_load_scalar(f, bp, let, 0);
+			int bv;
+			if (r_is_vec)
+			{
+				int bp = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * esz));
+				bv = pir_emit_load_scalar(f, bp, let, 0);
+			}
+			else
+			{
+				bv = r_scalar.reg;
+			}
 			PirVal eq = emit_scalar_binop(f, BINARYOP_EQ, type_bool,
 			                              (PirVal){ .reg = av, .type = let },
 			                              (PirVal){ .reg = bv, .type = let });
@@ -1047,9 +1138,17 @@ static PirVal emit_vector_binop(PirFunc *f, BinaryOp op, Type *res_type, PirVal 
 	for (size_t i = 0; i < len; i++)
 	{
 		int ap = pir_emit_ptr_offset(f, la.reg, (int64_t)(i * les));
-		int bp = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * les));
 		int av = pir_emit_load_scalar(f, ap, let, 0);
-		int bv = pir_emit_load_scalar(f, bp, let, 0);
+		int bv;
+		if (r_is_vec)
+		{
+			int bp = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * les));
+			bv = pir_emit_load_scalar(f, bp, let, 0);
+		}
+		else
+		{
+			bv = r_scalar.reg;
+		}
 		PirVal lane = emit_scalar_binop(f, sop, is_vec_cmp ? type_bool : ret_et,
 		                                (PirVal){ .reg = av, .type = let },
 		                                (PirVal){ .reg = bv, .type = let });
@@ -1060,6 +1159,181 @@ static PirVal emit_vector_binop(PirFunc *f, BinaryOp op, Type *res_type, PirVal 
 	return (PirVal){ .reg = dst, .type = ret_t, .is_addr = true };
 }
 
+/* =========================================================================
+ * Structural & Slice Equality Helper (float/padding/nested-slice safe)
+ * ========================================================================= */
+
+int pir_emit_value_eq(PirFunc *f, Type *t, PirVal lv, PirVal rv)
+{
+	t = pir_lower_type(t);
+	if (pir_type_is_zst(t))
+	{
+		int r = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = const.i8 1\n", r);
+		return r;
+	}
+	if (t->type_kind == TYPE_SLICE)
+	{
+		Type *elem_t = pir_lower_type(t->array.base);
+		PirVal la = pir_to_addr(f, lv);
+		PirVal ra = pir_to_addr(f, rv);
+		size_t esz = pir_type_size(elem_t);
+		if (pir_type_can_memcmp_eq(elem_t))
+		{
+			f->ctx->need_slice_eq = true;
+			int eq = pir_new_reg(f);
+			pir_buf_printf(&f->body_buf, "    %%v%d = call @__c3_slice_eq(%%v%d, %%v%d, %zu)\n",
+			               eq, la.reg, ra.reg, esz ? esz : 1);
+			return eq;
+		}
+		/* Element-wise slice equality loop (handles floats, structs with padding, nested slices) */
+		int P  = f->ctx->ptr_bytes;
+		int PA = f->ctx->ptr_align;
+		int res_slot = pir_alloca_type(f, type_bool, 1);
+		int idx_slot = pir_alloca_type(f, type_usz, (size_t)PA);
+		int alp = pir_emit_ptr_offset(f, la.reg, P);
+		int blp = pir_emit_ptr_offset(f, ra.reg, P);
+		int al = pir_new_reg(f), bl = pir_new_reg(f), len_eq = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", al, f->ctx->iptr_ty, alp, PA);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", bl, f->ctx->iptr_ty, blp, PA);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, %%v%d\n", len_eq, f->ctx->iptr_ty, al, bl);
+
+		int l_init = pir_new_lbl(f), l_cond = pir_new_lbl(f), l_body = pir_new_lbl(f);
+		int l_true = pir_new_lbl(f), l_false = pir_new_lbl(f), l_done = pir_new_lbl(f);
+		pir_emit_br(f, len_eq, l_init, l_false);
+
+		pir_emit_label(f, l_init);
+		int ap = pir_emit_load_scalar(f, la.reg, type_voidptr, (size_t)PA);
+		int bp = pir_emit_load_scalar(f, ra.reg, type_voidptr, (size_t)PA);
+		pir_buf_printf(&f->body_buf, "    store.%s 0, %%v%d, align %d\n", f->ctx->iptr_ty, idx_slot, PA);
+		pir_emit_jmp(f, l_cond);
+
+		pir_emit_label(f, l_cond);
+		int ci = pir_new_reg(f), more = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", ci, f->ctx->iptr_ty, idx_slot, PA);
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_lt_u.%s %%v%d, %%v%d\n", more, f->ctx->iptr_ty, ci, al);
+		pir_emit_br(f, more, l_body, l_true);
+
+		pir_emit_label(f, l_body);
+		int bo = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = mul.%s %%v%d, %zu\n", bo, f->ctx->iptr_ty, ci, esz);
+		int aep = pir_emit_ptr_add_reg(f, ap, bo);
+		int bep = pir_emit_ptr_add_reg(f, bp, bo);
+		int eq_i = pir_emit_value_eq(f, elem_t,
+		                             (PirVal){ .reg = aep, .type = elem_t, .is_addr = true },
+		                             (PirVal){ .reg = bep, .type = elem_t, .is_addr = true });
+		int l_step = pir_new_lbl(f);
+		pir_emit_br(f, eq_i, l_step, l_false);
+
+		pir_emit_label(f, l_step);
+		int ni = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = add.%s %%v%d, 1\n", ni, f->ctx->iptr_ty, ci);
+		pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n", f->ctx->iptr_ty, ni, idx_slot, PA);
+		pir_emit_jmp(f, l_cond);
+
+		pir_emit_label(f, l_true);
+		pir_buf_printf(&f->body_buf, "    store.i8 1, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+
+		pir_emit_label(f, l_false);
+		pir_buf_printf(&f->body_buf, "    store.i8 0, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+
+		pir_emit_label(f, l_done);
+		return pir_emit_load_scalar(f, res_slot, type_bool, 1);
+	}
+	if (t->type_kind == TYPE_STRUCT && !pir_type_can_memcmp_eq(t) && t->decl && t->decl->strukt.members)
+	{
+		PirVal la = pir_to_addr(f, lv);
+		PirVal ra = pir_to_addr(f, rv);
+		size_t base_al = t->decl->strukt.is_packed ? 1 : pir_type_align(t);
+		int res_slot = pir_alloca_type(f, type_bool, 1);
+		int l_false  = pir_new_lbl(f), l_done = pir_new_lbl(f);
+		FOREACH(Decl *, m, t->decl->strukt.members)
+		{
+			if (!m) continue;
+			Type *mt = pir_decl_type(m);
+			if (pir_type_is_zst(mt)) continue;
+			size_t fal = pir_min_align(pir_gcd_pow2(base_al, (size_t)m->offset), pir_type_align(mt));
+			int afp = pir_emit_ptr_offset(f, la.reg, (int64_t)m->offset);
+			int bfp = pir_emit_ptr_offset(f, ra.reg, (int64_t)m->offset);
+			int eq_m = pir_emit_value_eq(f, mt,
+			                             (PirVal){ .reg = afp, .type = mt, .is_addr = true, .align = fal },
+			                             (PirVal){ .reg = bfp, .type = mt, .is_addr = true, .align = fal });
+			int l_next = pir_new_lbl(f);
+			pir_emit_br(f, eq_m, l_next, l_false);
+			pir_emit_label(f, l_next);
+		}
+		pir_buf_printf(&f->body_buf, "    store.i8 1, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+
+		pir_emit_label(f, l_false);
+		pir_buf_printf(&f->body_buf, "    store.i8 0, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+
+		pir_emit_label(f, l_done);
+		return pir_emit_load_scalar(f, res_slot, type_bool, 1);
+	}
+	if (pir_type_is_vec_or_arr(t))
+	{
+		Type *et = pir_lower_type(t->array.base);
+		if (pir_type_is_native_vec(t) || !pir_type_is_aggregate(et))
+		{
+			return emit_vector_binop(f, BINARYOP_EQ, type_bool, lv, rv).reg;
+		}
+		PirVal la = pir_to_addr(f, lv);
+		PirVal ra = pir_to_addr(f, rv);
+		size_t esz = pir_type_size(et);
+		int res_slot = pir_alloca_type(f, type_bool, 1);
+		int l_false  = pir_new_lbl(f), l_done = pir_new_lbl(f);
+		for (size_t i = 0; i < (size_t)t->array.len; i++)
+		{
+			int aep = pir_emit_ptr_offset(f, la.reg, (int64_t)(i * esz));
+			int bep = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * esz));
+			int eq_i = pir_emit_value_eq(f, et,
+			                             (PirVal){ .reg = aep, .type = et, .is_addr = true },
+			                             (PirVal){ .reg = bep, .type = et, .is_addr = true });
+			int l_next = pir_new_lbl(f);
+			pir_emit_br(f, eq_i, l_next, l_false);
+			pir_emit_label(f, l_next);
+		}
+		pir_buf_printf(&f->body_buf, "    store.i8 1, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+		pir_emit_label(f, l_false);
+		pir_buf_printf(&f->body_buf, "    store.i8 0, %%v%d, align 1\n", res_slot);
+		pir_emit_jmp(f, l_done);
+		pir_emit_label(f, l_done);
+		return pir_emit_load_scalar(f, res_slot, type_bool, 1);
+	}
+	if (pir_type_is_aggregate(t))
+	{
+		const char *ci = pir_c_int_ty(f->ctx);
+		pir_ensure_memcmp_extern(f->ctx);
+		PirVal la = pir_to_addr(f, lv);
+		PirVal ra = pir_to_addr(f, rv);
+		int rc = pir_new_reg(f), cmp = pir_new_reg(f);
+		pir_buf_printf(&f->body_buf, "    %%v%d = call @memcmp(%%v%d, %%v%d, %zu)\n",
+		               rc, la.reg, ra.reg, pir_type_size(t));
+		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.%s %%v%d, 0\n", cmp, ci, rc);
+		return cmp;
+	}
+	return emit_scalar_binop(f, BINARYOP_EQ, type_bool, lv, rv).reg;
+}
+
+static void emit_bitstruct_assign_at(PirFunc *f, int base_ptr, Decl *bs_decl, Decl *member, size_t base_align,
+                                     PirVal rhs, BinaryOp op, PirVal *out)
+{
+	Type *mt = pir_decl_type(member);
+	PirVal val = rhs;
+	if (op != BINARYOP_ASSIGN)
+	{
+		PirVal cur = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt, base_align);
+		val = emit_scalar_binop(f, compound_to_base_op(op), mt, cur, rhs);
+	}
+	pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, val, base_align);
+	if (out) *out = val;
+}
+
 void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs, BinaryOp op, PirVal *out)
 {
 	if (!lhs || !f->block_live) return;
@@ -1067,20 +1341,143 @@ void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs,
 	/* Bitstruct field write (evaluates parent expression exactly once) */
 	if (is_bitstruct_lvalue(lhs))
 	{
-		Expr *parent  = lhs->access_resolved_expr.parent;
-		Decl *member  = lhs->access_resolved_expr.ref;
-		Type *mt      = pir_decl_type(member);
-		Decl *bs_decl = NULL;
-		int base_ptr  = resolve_bitstruct_base(f, parent, member, &bs_decl);
+		Expr *parent      = lhs->access_resolved_expr.parent;
+		Decl *member      = lhs->access_resolved_expr.ref;
+		Decl *bs_decl     = NULL;
+		size_t base_align = 0;
+		int base_ptr      = resolve_bitstruct_base(f, parent, member, &bs_decl, &base_align);
 		if (!f->block_live) return;
-		PirVal val = rhs;
-		if (op != BINARYOP_ASSIGN)
+		emit_bitstruct_assign_at(f, base_ptr, bs_decl, member, base_align, rhs, op, out);
+		return;
+	}
+
+	/* Vector swizzle assignment: v.x = a, v.yw = { 20, 40 }, v.yw += { 1, 2 } */
+	if (lhs->expr_kind == EXPR_SWIZZLE)
+	{
+		Expr *pe = exprptr(lhs->swizzle_expr.parent);
+		PirVal paddr = pre_addr ? *pre_addr : pir_val_void();
+		if (paddr.reg == 0) pir_emit_lvalue_addr(f, pe, &paddr);
+		if (!f->block_live) return;
+
+		Type *pt  = pir_expr_type(pe);
+		Type *lt  = pir_expr_type(lhs);
+		Type *elt = pir_lower_type(pt->array.base);
+		size_t esz = pir_type_size(elt);
+		size_t count = pir_type_is_vec_or_arr(lt) ? (size_t)lt->array.len : 1;
+
+		/* Extract all RHS lane scalar regs before writing any parent lane (handles aliasing like v.xy = v.yx) */
+		int *rhs_lanes = (int *)calloc(count ? count : 1, sizeof(int));
+		Type *rt = pir_valid_type(rhs.type) ? pir_lower_type(rhs.type) : lt;
+		if (count == 1 || !pir_type_is_vec_or_arr(rt))
 		{
-			PirVal cur = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt);
-			val = emit_scalar_binop(f, compound_to_base_op(op), mt, cur, rhs);
+			PirVal sv = pir_coerce_scalar(f, rhs, elt);
+			for (size_t i = 0; i < count; i++) rhs_lanes[i] = sv.reg;
 		}
-		pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, val);
-		if (out) *out = val;
+		else if (pir_type_is_native_vec(rt))
+		{
+			PirVal rv = pir_coerce_scalar(f, rhs, rt);
+			const char *rvs = pir_native_vec_str(rt);
+			Type *ret = pir_lower_type(rt->array.base);
+			for (size_t i = 0; i < count; i++)
+			{
+				int e = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %zu\n", e, rvs, rv.reg, i);
+				rhs_lanes[i] = pir_coerce_scalar(f, (PirVal){ .reg = e, .type = ret }, elt).reg;
+			}
+		}
+		else
+		{
+			PirVal ra = pir_to_addr(f, rhs);
+			Type *ret = pir_lower_type(rt->array.base);
+			size_t resz = pir_type_size(ret);
+			for (size_t i = 0; i < count; i++)
+			{
+				int sp = pir_emit_ptr_offset(f, ra.reg, (int64_t)(i * resz));
+				int e  = pir_emit_load_scalar(f, sp, ret, 0);
+				rhs_lanes[i] = pir_coerce_scalar(f, (PirVal){ .reg = e, .type = ret }, elt).reg;
+			}
+		}
+
+		int *written_lanes = out ? (int *)calloc(count ? count : 1, sizeof(int)) : NULL;
+		if (pir_type_is_native_vec(pt))
+		{
+			const char *pvs = pir_native_vec_str(pt);
+			int cur = pir_emit_load_scalar(f, paddr.reg, pt, paddr.align);
+			for (size_t i = 0; i < count; i++)
+			{
+				int idx = SWIZZLE_INDEX(lhs->swizzle_expr.swizzle[i]);
+				int val_reg = rhs_lanes[i];
+				if (op != BINARYOP_ASSIGN)
+				{
+					int old_lane = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = extract.%s %%v%d, %d\n", old_lane, pvs, cur, idx);
+					PirVal nv = emit_scalar_binop(f, compound_to_base_op(op), elt,
+					                              (PirVal){ .reg = old_lane, .type = elt },
+					                              (PirVal){ .reg = val_reg, .type = elt });
+					val_reg = pir_coerce_scalar(f, nv, elt).reg;
+				}
+				if (written_lanes) written_lanes[i] = val_reg;
+				int nx = pir_new_reg(f);
+				pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %d\n", nx, pvs, cur, val_reg, idx);
+				cur = nx;
+			}
+			pir_emit_store_scalar(f, cur, paddr.reg, pt, paddr.align);
+		}
+		else
+		{
+			size_t pal = paddr.align ? paddr.align : pir_type_align(pt);
+			for (size_t i = 0; i < count; i++)
+			{
+				int idx = SWIZZLE_INDEX(lhs->swizzle_expr.swizzle[i]);
+				size_t byte_off = (size_t)idx * esz;
+				size_t lal = pir_min_align(pir_gcd_pow2(pal, byte_off), pir_type_align(elt));
+				int dp = pir_emit_ptr_offset(f, paddr.reg, (int64_t)byte_off);
+				int val_reg = rhs_lanes[i];
+				if (op != BINARYOP_ASSIGN)
+				{
+					int old_lane = pir_emit_load_scalar(f, dp, elt, lal);
+					PirVal nv = emit_scalar_binop(f, compound_to_base_op(op), elt,
+					                              (PirVal){ .reg = old_lane, .type = elt },
+					                              (PirVal){ .reg = val_reg, .type = elt });
+					val_reg = pir_coerce_scalar(f, nv, elt).reg;
+				}
+				if (written_lanes) written_lanes[i] = val_reg;
+				pir_emit_store_scalar(f, val_reg, dp, elt, lal);
+			}
+		}
+
+		if (out)
+		{
+			if (count == 1)
+			{
+				*out = (PirVal){ .reg = written_lanes[0], .type = elt, .is_addr = false };
+			}
+			else if (pir_type_is_native_vec(lt))
+			{
+				const char *lvs = pir_native_vec_str(lt);
+				int acc = 0;
+				for (size_t i = 0; i < count; i++)
+				{
+					int nx = pir_new_reg(f);
+					if (i == 0) pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s undef, %%v%d, 0\n", nx, lvs, written_lanes[0]);
+					else        pir_buf_printf(&f->body_buf, "    %%v%d = insert.%s %%v%d, %%v%d, %zu\n", nx, lvs, acc, written_lanes[i], i);
+					acc = nx;
+				}
+				*out = (PirVal){ .reg = acc, .type = lt, .is_addr = false };
+			}
+			else
+			{
+				int dst = pir_alloca_type(f, lt, 0);
+				for (size_t i = 0; i < count; i++)
+				{
+					int dp = pir_emit_ptr_offset(f, dst, (int64_t)(i * esz));
+					pir_emit_store_scalar(f, written_lanes[i], dp, elt, 0);
+				}
+				*out = (PirVal){ .reg = dst, .type = lt, .is_addr = true };
+			}
+		}
+		free(rhs_lanes);
+		free(written_lanes);
 		return;
 	}
 
@@ -1100,7 +1497,7 @@ void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs,
 		}
 		else if (lt->type_kind == TYPE_POINTER && (base_op == BINARYOP_ADD || base_op == BINARYOP_SUB))
 		{
-			int cur_p  = pir_emit_load_scalar(f, addr.reg, lt, 0);
+			int cur_p  = pir_emit_load_scalar(f, addr.reg, lt, addr.align);
 			PirVal iv  = pir_coerce_scalar(f, rhs, type_sz);
 			size_t psz = pir_type_size(lt->pointer);
 			if (psz == 0) psz = 1;
@@ -1122,33 +1519,134 @@ void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs,
 		}
 	}
 
-	pir_store_value_to_slot(f, addr.reg, lt, final_val);
+	pir_store_value_to_slot_aligned(f, addr.reg, lt, final_val, addr.align);
 
-	/* Update optional variable fault slot if assigning to an optional identifier */
-	if (lhs->expr_kind == EXPR_IDENTIFIER)
+	/* Update optional variable fault slot (works for stack locals, static locals, and globals) */
+	if (addr.fault_reg != 0 && addr.fault_is_addr)
 	{
-		Decl *d = pir_decl_unwrap(lhs->ident_expr);
-		if (d && d->decl_kind == DECL_VAR && IS_OPTIONAL(d))
+		int freg = pir_load_val_fault(f, rhs);
+		if (freg != 0)
 		{
-			PirLocalInfo *li = pir_get_or_create_local(f, d);
-			if (li && li->fault_slot_reg)
-			{
-				int freg = load_fault_from_val(f, rhs);
-				if (freg != 0)
-				{
-					pir_emit_store_scalar(f, freg, li->fault_slot_reg, type_fault, (size_t)f->ctx->ptr_align);
-				}
-				else
-				{
-					pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n",
-					               li->fault_slot_reg, f->ctx->ptr_align);
-				}
-				pir_clear_current_fault(f);
-			}
+			pir_emit_store_scalar(f, freg, addr.fault_reg, type_fault, (size_t)f->ctx->ptr_align);
 		}
+		else
+		{
+			pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n",
+			               addr.fault_reg, f->ctx->ptr_align);
+		}
+		pir_clear_current_fault(f);
 	}
 
 	if (out) *out = final_val;
+}
+
+/* Unified assignment lowering: resolves LHS address before RHS, handles bitstructs, swizzles, and optional targets */
+static void emit_assign_expr(PirFunc *f, Expr *le, Expr *re, BinaryOp op, PirVal *out)
+{
+	if (!le || !re || !f->block_live) return;
+
+	if (is_bitstruct_lvalue(le))
+	{
+		Expr *parent      = le->access_resolved_expr.parent;
+		Decl *member      = le->access_resolved_expr.ref;
+		Decl *bs_decl     = NULL;
+		size_t base_align = 0;
+		int base_ptr      = resolve_bitstruct_base(f, parent, member, &bs_decl, &base_align);
+		if (!f->block_live) return;
+
+		PirVal rv = pir_val_void();
+		pir_emit_expr(f, re, &rv);
+		if (!f->block_live) return;
+
+		emit_bitstruct_assign_at(f, base_ptr, bs_decl, member, base_align, rv, op, out);
+		return;
+	}
+
+	if (le->expr_kind == EXPR_SWIZZLE)
+	{
+		PirVal paddr = pir_val_void();
+		pir_emit_lvalue_addr(f, exprptr(le->swizzle_expr.parent), &paddr);
+		if (!f->block_live) return;
+
+		PirVal rv = pir_val_void();
+		pir_emit_expr(f, re, &rv);
+		if (!f->block_live) return;
+
+		pir_emit_lvalue_assign(f, le, &paddr, rv, op, out);
+		return;
+	}
+
+	PirVal laddr = pir_val_void();
+	pir_emit_lvalue_addr(f, le, &laddr);
+	if (!f->block_live) return;
+
+	if (laddr.fault_reg != 0 && laddr.fault_is_addr)
+	{
+		PirCatch old_c = f->active_catch;
+		int l_after    = pir_new_lbl(f);
+		int l_rejump   = (old_c.catch_lbl != 0) ? pir_new_lbl(f) : 0;
+		int catch_tgt  = l_rejump ? l_rejump : l_after;
+		f->active_catch = (PirCatch){ .catch_lbl = catch_tgt, .fault_slot = laddr.fault_reg };
+
+		/* For compound assignment on an optional variable, short-circuit if LHS already holds a fault */
+		if (op != BINARYOP_ASSIGN)
+		{
+			int cur_f = pir_emit_load_scalar(f, laddr.fault_reg, type_fault, (size_t)f->ctx->ptr_align);
+			pir_emit_optional_jump(f, cur_f, false);
+		}
+
+		PirVal rv = pir_val_void();
+		if (f->block_live) pir_emit_expr(f, re, &rv);
+		f->active_catch = old_c;
+
+		PirVal res_v = pir_val_void();
+		int res_slot = 0;
+		Type *lt = pir_valid_type(laddr.type) ? pir_lower_type(laddr.type) : pir_expr_type(le);
+		if (out && !pir_type_is_zst(lt)) res_slot = pir_alloca_type(f, lt, 0);
+
+		bool ok_live = f->block_live;
+		if (ok_live)
+		{
+			pir_emit_lvalue_assign(f, le, &laddr, rv, op, &res_v);
+			if (res_slot) pir_store_value_to_slot(f, res_slot, lt, res_v);
+			pir_emit_jmp(f, l_after);
+		}
+
+		if (l_rejump)
+		{
+			pir_emit_label(f, l_rejump);
+			int fval = pir_emit_load_scalar(f, laddr.fault_reg, type_fault, (size_t)f->ctx->ptr_align);
+			if (old_c.fault_slot != 0)
+			{
+				pir_emit_store_scalar(f, fval, old_c.fault_slot, type_fault, (size_t)f->ctx->ptr_align);
+			}
+			pir_emit_jmp(f, old_c.catch_lbl);
+		}
+
+		if (ok_live || !l_rejump)
+		{
+			pir_emit_label(f, l_after);
+			if (out)
+			{
+				if (!res_slot) *out = pir_val_void();
+				else
+				{
+					PirVal v = {
+						.reg = res_slot, .type = lt, .is_addr = true,
+						.fault_reg = laddr.fault_reg, .fault_is_addr = true,
+					};
+					*out = pir_type_is_aggregate(lt) ? v : pir_rvalue(f, v);
+				}
+			}
+		}
+		return;
+	}
+
+	PirVal rv = pir_val_void();
+	pir_emit_expr(f, re, &rv);
+	if (!f->block_live) return;
+
+	pir_emit_lvalue_assign(f, le, &laddr, rv, op, out);
 }
 
 /* =========================================================================
@@ -1194,11 +1692,20 @@ static void emit_const_expr(PirFunc *f, Expr *expr, PirVal *out)
 			}
 			else if (type_is_unsigned(et))
 			{
-				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %" PRIu64 "\n", r, ts, int_to_u64(ec->ixx));
+				uint64_t uv = int_to_u64(ec->ixx);
+				size_t bits = pir_type_size(et) * 8;
+				if (bits > 0 && bits < 64) uv &= ((1ULL << bits) - 1ULL);
+				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %" PRIu64 "\n", r, ts, uv);
 			}
 			else
 			{
 				int64_t sv = int_to_i64(ec->ixx);
+				size_t bits = pir_type_size(et) * 8;
+				if (bits > 0 && bits < 64)
+				{
+					uint64_t sh = 64 - bits;
+					sv = (int64_t)((uint64_t)sv << sh) >> sh;
+				}
 				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s %" PRId64 "\n", r, ts, sv);
 			}
 			if (out) *out = (PirVal){ .reg = r, .type = et, .is_addr = false };
@@ -1223,29 +1730,9 @@ static void emit_const_expr(PirFunc *f, Expr *expr, PirVal *out)
 		case CONST_FLOAT:
 		{
 			int r = pir_new_reg(f);
-			if (et->type_kind == TYPE_F128)
-			{
-				uint64_t lo = 0, hi = 0;
-				pir_double_to_f128_bits((double)ec->fxx.f, &lo, &hi);
-				if (hi == 0)
-				{
-					pir_buf_printf(&f->body_buf, "    %%v%d = const.i128 %" PRIu64 "\n", r, lo);
-				}
-				else
-				{
-					int hr = pir_new_reg(f), sh = pir_new_reg(f), lr = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = const.i128 %" PRIu64 "\n", hr, hi);
-					pir_buf_printf(&f->body_buf, "    %%v%d = shl.i128 %%v%d, 64\n", sh, hr);
-					pir_buf_printf(&f->body_buf, "    %%v%d = const.i128 %" PRIu64 "\n", lr, lo);
-					pir_buf_printf(&f->body_buf, "    %%v%d = or.i128 %%v%d, %%v%d\n", r, sh, lr);
-				}
-			}
-			else
-			{
-				pir_buf_printf(&f->body_buf, "    %%v%d = const.%s ", r, pir_scalar_type_str(f->ctx, et));
-				pir_emit_float_bits(&f->body_buf, (double)ec->fxx.f, et->type_kind);
-				pir_buf_append_char(&f->body_buf, '\n');
-			}
+			pir_buf_printf(&f->body_buf, "    %%v%d = const.%s ", r, pir_scalar_type_str(f->ctx, et));
+			pir_emit_float_bits(&f->body_buf, (double)ec->fxx.f, et->type_kind);
+			pir_buf_append_char(&f->body_buf, '\n');
 			if (out) *out = (PirVal){ .reg = r, .type = et, .is_addr = false };
 			return;
 		}
@@ -1475,7 +1962,6 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 
 	if (is_c3_va)
 	{
-		int src_i = 0;
 		for (int i = 0; i < sig_pcount; i++)
 		{
 			Decl *pd = (sig && sig->params && i < vec_size(sig->params)) ? sig->params[i] : NULL;
@@ -1520,9 +2006,9 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 					arg_vals[i] = (PirVal){ .reg = slice_slot, .type = pt, .is_addr = true };
 				}
 			}
-			else if (src_i < fixed_argc)
+			else if (i < fixed_argc)
 			{
-				Expr *ae = call->arguments[src_i++];
+				Expr *ae = call->arguments[i];
 				if (ae)
 				{
 					pir_emit_expr(f, ae, &arg_vals[i]);
@@ -1692,10 +2178,24 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 	}
 	pir_buf_append(&f->body_buf, ")\n");
 
-	/* If this was a void? call returning fault directly, mirror into __c3_current_fault */
-	if (is_opt_ret && (low_ret->type_kind == TYPE_ANYFAULT || low_ret == type_fault) && ret_reg != 0)
+	/* Handle optional return fault propagation */
+	int call_fault_reg = 0;
+	if (is_opt_ret && f->block_live)
 	{
-		pir_store_current_fault(f, ret_reg);
+		if ((low_ret->type_kind == TYPE_ANYFAULT || low_ret == type_fault) && ret_reg != 0)
+		{
+			call_fault_reg = ret_reg;
+			pir_store_current_fault(f, ret_reg);
+		}
+		else
+		{
+			call_fault_reg = pir_load_current_fault(f);
+		}
+		if (f->active_catch.catch_lbl != 0)
+		{
+			pir_emit_optional_jump(f, call_fault_reg, false);
+			call_fault_reg = 0;
+		}
 	}
 
 	if (call->no_return || (fn_decl && fn_decl->func_decl.signature.attrs.noreturn))
@@ -1708,7 +2208,7 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 	{
 		if (is_retbuf)
 		{
-			*out = (PirVal){ .reg = retbuf_slot, .type = low_ret, .is_addr = true };
+			*out = (PirVal){ .reg = retbuf_slot, .type = low_ret, .is_addr = true, .fault_reg = call_fault_reg };
 		}
 		else if (has_scalar_ret)
 		{
@@ -1716,13 +2216,13 @@ static void emit_call_expr(PirFunc *f, Expr *expr, PirVal *out)
 				.reg = ret_reg,
 				.type = low_ret,
 				.is_addr = false,
-				.fault_reg = (is_opt_ret && (low_ret->type_kind == TYPE_ANYFAULT || low_ret == type_fault)) ? ret_reg : 0,
+				.fault_reg = call_fault_reg,
 				.fault_is_addr = false,
 			};
 		}
 		else
 		{
-			*out = pir_val_void();
+			*out = (PirVal){ .reg = 0, .type = type_void, .is_addr = false, .fault_reg = call_fault_reg };
 		}
 	}
 
@@ -1747,14 +2247,6 @@ static int emit_scalar_neg_reg(PirFunc *f, Type *t, int val_reg)
 		pir_buf_printf(&f->body_buf, "    %%v%d = xor.i16 %%v%d, 32768\n", r, val_reg);
 		return r;
 	}
-	if (t->type_kind == TYPE_F128)
-	{
-		int one = pir_new_reg(f), sbit = pir_new_reg(f), r = pir_new_reg(f);
-		pir_buf_printf(&f->body_buf, "    %%v%d = const.i128 1\n", one);
-		pir_buf_printf(&f->body_buf, "    %%v%d = shl.i128 %%v%d, 127\n", sbit, one);
-		pir_buf_printf(&f->body_buf, "    %%v%d = xor.i128 %%v%d, %%v%d\n", r, val_reg, sbit);
-		return r;
-	}
 	int r = pir_new_reg(f);
 	pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d\n",
 	               r, pir_type_is_scalar_float(t) ? "fneg" : "neg",
@@ -1762,23 +2254,12 @@ static int emit_scalar_neg_reg(PirFunc *f, Type *t, int val_reg)
 	return r;
 }
 
-static void emit_macro_param_decl(PirFunc *f, Decl *d, bool had_optional_arg, int flt_slot, int exit_lbl)
+static void emit_macro_param_decl(PirFunc *f, Decl *d)
 {
-	if (!d || d->decl_kind != DECL_VAR) return;
+	if (!d || d->decl_kind != DECL_VAR || !f->block_live) return;
+	if (d->var.no_init && d->var.defaulted) return;
 	if (d->var.kind == VARDECL_PARAM_CT || d->var.kind == VARDECL_PARAM_CT_TYPE || d->var.kind == VARDECL_PARAM_EXPR) return;
 	pir_emit_local_decl(f, d, NULL);
-	if (had_optional_arg && f->block_live)
-	{
-		int cf = pir_load_current_fault(f);
-		int err = pir_new_reg(f);
-		pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", err, cf);
-		int l_eb = pir_new_lbl(f), l_ok = pir_new_lbl(f);
-		pir_emit_br(f, err, l_eb, l_ok);
-		pir_emit_label(f, l_eb);
-		if (flt_slot) pir_emit_store_scalar(f, cf, flt_slot, type_fault, (size_t)f->ctx->ptr_align);
-		pir_emit_jmp(f, exit_lbl);
-		pir_emit_label(f, l_ok);
-	}
 }
 
 void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
@@ -1835,6 +2316,15 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			}
 			PirVal addr = pir_val_void();
 			pir_emit_lvalue_addr(f, expr, &addr);
+			if (!f->block_live) return;
+			if (addr.fault_reg != 0 && f->active_catch.catch_lbl != 0)
+			{
+				int freg = pir_load_val_fault(f, addr);
+				pir_emit_optional_jump(f, freg, false);
+				if (!f->block_live) return;
+				addr.fault_reg     = 0;
+				addr.fault_is_addr = false;
+			}
 			if (out) *out = addr;
 			return;
 		}
@@ -1864,7 +2354,8 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			PirVal pv = pir_val_void();
 			pir_emit_expr(f, exprptr(expr->typeid_info_expr.parent), &pv);
 			int tid = pir_coerce_scalar(f, pv, type_typeid).reg;
-			int P = f->ctx->ptr_bytes;
+			int P   = f->ctx->ptr_bytes;
+			int PA  = f->ctx->ptr_align;
 
 			int is_null = pir_new_reg(f);
 			pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.ptr %%v%d, null\n", is_null, tid);
@@ -1879,7 +2370,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			{
 				int vp = pir_new_reg(f);
 				pir_buf_printf(&f->body_buf, "    %%v%d = addr @__c3_typeid_void\n", vp);
-				pir_emit_store_scalar(f, vp, res_slot, type_typeid, (size_t)P);
+				pir_emit_store_scalar(f, vp, res_slot, type_typeid, (size_t)PA);
 			}
 			else
 			{
@@ -1900,7 +2391,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				{
 					int fp = pir_emit_ptr_offset(f, tid, P * 3);
 					int v  = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", v, f->ctx->iptr_ty, fp, P);
+					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", v, f->ctx->iptr_ty, fp, PA);
 					pir_store_value_to_slot(f, res_slot, rt, (PirVal){ .reg = v, .type = type_usz });
 					break;
 				}
@@ -1908,44 +2399,44 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				{
 					int fp = pir_emit_ptr_offset(f, tid, P * 5);
 					int v  = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", v, f->ctx->iptr_ty, fp, P);
+					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", v, f->ctx->iptr_ty, fp, PA);
 					pir_store_value_to_slot(f, res_slot, rt, (PirVal){ .reg = v, .type = type_usz });
 					break;
 				}
 				case TYPEID_INFO_INNER:
 				{
 					int fp = pir_emit_ptr_offset(f, tid, P * 4);
-					int v  = pir_emit_load_scalar(f, fp, type_typeid, (size_t)P);
-					pir_emit_store_scalar(f, v, res_slot, type_typeid, (size_t)P);
+					int v  = pir_emit_load_scalar(f, fp, type_typeid, (size_t)PA);
+					pir_emit_store_scalar(f, v, res_slot, type_typeid, (size_t)PA);
 					break;
 				}
 				case TYPEID_INFO_PARENTOF:
 				{
 					int fp  = pir_emit_ptr_offset(f, tid, P);
-					int v   = pir_emit_load_scalar(f, fp, type_typeid, (size_t)P);
+					int v   = pir_emit_load_scalar(f, fp, type_typeid, (size_t)PA);
 					int vp  = pir_new_reg(f);
 					int eq0 = pir_new_reg(f);
 					int sel = pir_new_reg(f);
 					pir_buf_printf(&f->body_buf, "    %%v%d = addr @__c3_typeid_void\n", vp);
 					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.ptr %%v%d, null\n", eq0, v);
 					pir_buf_printf(&f->body_buf, "    %%v%d = select.ptr %%v%d, %%v%d, %%v%d\n", sel, eq0, vp, v);
-					pir_emit_store_scalar(f, sel, res_slot, type_typeid, (size_t)P);
+					pir_emit_store_scalar(f, sel, res_slot, type_typeid, (size_t)PA);
 					break;
 				}
 				case TYPEID_INFO_NAMES:
 				{
 					int np  = pir_emit_ptr_offset(f, tid, P * 7);
-					int ptr = pir_emit_load_scalar(f, np, type_voidptr, (size_t)P);
+					int ptr = pir_emit_load_scalar(f, np, type_voidptr, (size_t)PA);
 					int lp  = pir_emit_ptr_offset(f, tid, P * 5);
 					int len = pir_new_reg(f);
-					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", len, f->ctx->iptr_ty, lp, P);
+					pir_buf_printf(&f->body_buf, "    %%v%d = load.%s %%v%d, align %d\n", len, f->ctx->iptr_ty, lp, PA);
 					int n0  = pir_new_reg(f);
 					int zlen = pir_new_reg(f);
 					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.ptr %%v%d, null\n", n0, ptr);
 					pir_buf_printf(&f->body_buf, "    %%v%d = select.%s %%v%d, 0, %%v%d\n", zlen, f->ctx->iptr_ty, n0, len);
-					pir_emit_store_scalar(f, ptr, res_slot, type_voidptr, (size_t)P);
+					pir_emit_store_scalar(f, ptr, res_slot, type_voidptr, (size_t)PA);
 					int rlp = pir_emit_ptr_offset(f, res_slot, P);
-					pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n", f->ctx->iptr_ty, zlen, rlp, P);
+					pir_buf_printf(&f->body_buf, "    store.%s %%v%d, %%v%d, align %d\n", f->ctx->iptr_ty, zlen, rlp, PA);
 					break;
 				}
 				default:
@@ -1995,43 +2486,53 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				return;
 			}
 
-			/* Optional ?? fallback operator */
+			/* Optional ?? fallback operator: catch LHS locally, evaluate RHS under outer active_catch */
 			if (op == BINARYOP_ELSE)
 			{
-				int res_slot = pir_type_is_zst(et) ? 0 : pir_alloca_type(f, et, 0);
+				int res_slot   = pir_type_is_zst(et) ? 0 : pir_alloca_type(f, et, 0);
+				int l_fallback = pir_new_lbl(f);
+				int l_done     = pir_new_lbl(f);
+
+				PirCatch old_c = f->active_catch;
+				f->active_catch = (PirCatch){ .catch_lbl = l_fallback, .fault_slot = 0 };
 				PirVal lv = pir_val_void();
 				pir_emit_expr(f, le, &lv);
-				if (!f->block_live) return;
-				int cf = load_fault_from_val(f, lv);
-				if (cf == 0) cf = pir_load_current_fault(f);
-				int has_err = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", has_err, cf);
+				if (f->block_live)
+				{
+					int cf = pir_load_val_fault(f, lv);
+					if (cf != 0) pir_emit_optional_jump(f, cf, false);
+				}
+				f->active_catch = old_c;
 
-				int l_fallback = pir_new_lbl(f), l_ok = pir_new_lbl(f), l_done = pir_new_lbl(f);
-				pir_emit_br(f, has_err, l_fallback, l_ok);
-
-				pir_emit_label(f, l_ok);
-				if (res_slot) pir_store_value_to_slot(f, res_slot, et, lv);
-				pir_emit_jmp(f, l_done);
+				bool l_live = f->block_live;
+				if (l_live)
+				{
+					if (res_slot) pir_store_value_to_slot(f, res_slot, et, lv);
+					pir_emit_jmp(f, l_done);
+				}
 
 				pir_emit_label(f, l_fallback);
 				pir_clear_current_fault(f);
 				PirVal rv = pir_val_void();
 				pir_emit_expr(f, re, &rv);
-				if (f->block_live)
+				bool r_live = f->block_live;
+				if (r_live)
 				{
 					if (res_slot) pir_store_value_to_slot(f, res_slot, et, rv);
 					pir_emit_jmp(f, l_done);
 				}
 
-				pir_emit_label(f, l_done);
-				if (out)
+				if (l_live || r_live)
 				{
-					if (!res_slot) *out = pir_val_void();
-					else
+					pir_emit_label(f, l_done);
+					if (out)
 					{
-						PirVal v = { .reg = res_slot, .type = et, .is_addr = true };
-						*out = pir_type_is_aggregate(et) ? v : pir_rvalue(f, v);
+						if (!res_slot) *out = pir_val_void();
+						else
+						{
+							PirVal v = { .reg = res_slot, .type = et, .is_addr = true };
+							*out = pir_type_is_aggregate(et) ? v : pir_rvalue(f, v);
+						}
 					}
 				}
 				return;
@@ -2040,19 +2541,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			/* Assignment & compound assignment (evaluate LHS address before RHS, matching LLVM) */
 			if (op >= BINARYOP_ASSIGN && op <= BINARYOP_SUB_ASSIGN)
 			{
-				bool is_bit = (le->expr_kind == EXPR_BITACCESS ||
-				               (le->expr_kind == EXPR_ACCESS_RESOLVED && le->access_resolved_expr.ref &&
-				                le->access_resolved_expr.ref->decl_kind == DECL_VAR &&
-				                le->access_resolved_expr.ref->var.kind == VARDECL_BITMEMBER));
-				PirVal laddr = pir_val_void();
-				if (!is_bit) pir_emit_lvalue_addr(f, le, &laddr);
-				if (!f->block_live) return;
-
-				PirVal rv = pir_val_void();
-				pir_emit_expr(f, re, &rv);
-				if (!f->block_live) return;
-
-				pir_emit_lvalue_assign(f, le, is_bit ? NULL : &laddr, rv, op, out);
+				emit_assign_expr(f, le, re, op, out);
 				return;
 			}
 
@@ -2111,16 +2600,10 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				return;
 			}
 
-			/* Slice equality */
+			/* Slice equality (float/padding/nested-slice safe via pir_emit_value_eq) */
 			if (lt->type_kind == TYPE_SLICE && rt->type_kind == TYPE_SLICE && (op == BINARYOP_EQ || op == BINARYOP_NE))
 			{
-				f->ctx->need_slice_eq = true;
-				PirVal la = pir_to_addr(f, lv);
-				PirVal ra = pir_to_addr(f, rv);
-				size_t esz = pir_type_size(lt->array.base);
-				int eq = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = call @__c3_slice_eq(%%v%d, %%v%d, %zu)\n",
-				               eq, la.reg, ra.reg, esz ? esz : 1);
+				int eq = pir_emit_value_eq(f, lt, lv, rv);
 				if (op == BINARYOP_NE)
 				{
 					int ne = pir_new_reg(f);
@@ -2134,6 +2617,19 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			/* Vector / array binary ops & comparisons */
 			if (pir_type_is_vec_or_arr(lt) && pir_type_is_vec_or_arr(rt))
 			{
+				if ((op == BINARYOP_EQ || op == BINARYOP_NE) && !pir_type_is_native_vec(lt) &&
+				    pir_type_is_aggregate(pir_lower_type(lt->array.base)))
+				{
+					int eq = pir_emit_value_eq(f, lt, lv, rv);
+					if (op == BINARYOP_NE)
+					{
+						int ne = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = xor.i8 %%v%d, 1\n", ne, eq);
+						eq = ne;
+					}
+					if (out) *out = (PirVal){ .reg = eq, .type = type_bool, .is_addr = false };
+					return;
+				}
 				PirVal res = emit_vector_binop(f, op, et, lv, rv);
 				if (out) *out = res;
 				return;
@@ -2142,18 +2638,14 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			/* Aggregate equality (struct/any/union) */
 			if ((pir_type_is_aggregate(lt) || pir_type_is_aggregate(rt)) && (op == BINARYOP_EQ || op == BINARYOP_NE))
 			{
-				const char *ci = pir_c_int_ty(f->ctx);
-				char msig[128];
-				snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", f->ctx->iptr_ty, ci);
-				pir_ensure_extern_c_func(f->ctx, "memcmp", msig);
-				PirVal la = pir_to_addr(f, lv);
-				PirVal ra = pir_to_addr(f, rv);
-				int rc = pir_new_reg(f), cmp = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = call @memcmp(%%v%d, %%v%d, %zu)\n",
-				               rc, la.reg, ra.reg, pir_type_size(lt));
-				pir_buf_printf(&f->body_buf, "    %%v%d = %s.%s %%v%d, 0\n",
-				               cmp, (op == BINARYOP_EQ) ? "cmp_eq" : "cmp_ne", ci, rc);
-				if (out) *out = (PirVal){ .reg = cmp, .type = type_bool, .is_addr = false };
+				int eq = pir_emit_value_eq(f, lt, lv, rv);
+				if (op == BINARYOP_NE)
+				{
+					int ne = pir_new_reg(f);
+					pir_buf_printf(&f->body_buf, "    %%v%d = xor.i8 %%v%d, 1\n", ne, eq);
+					eq = ne;
+				}
+				if (out) *out = (PirVal){ .reg = eq, .type = type_bool, .is_addr = false };
 				return;
 			}
 
@@ -2330,22 +2822,37 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			PirVal one = { .reg = one_r, .type = type_int, .is_addr = false };
 			if (is_bitstruct_lvalue(inner))
 			{
-				Expr *parent  = inner->access_resolved_expr.parent;
-				Decl *member  = inner->access_resolved_expr.ref;
-				Type *mt      = pir_decl_type(member);
-				Decl *bs_decl = NULL;
-				int base_ptr  = resolve_bitstruct_base(f, parent, member, &bs_decl);
+				Expr *parent      = inner->access_resolved_expr.parent;
+				Decl *member      = inner->access_resolved_expr.ref;
+				Type *mt          = pir_decl_type(member);
+				Decl *bs_decl     = NULL;
+				size_t base_align = 0;
+				int base_ptr      = resolve_bitstruct_base(f, parent, member, &bs_decl, &base_align);
 				if (!f->block_live) return;
-				PirVal old_val = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt);
+				PirVal old_val = pir_emit_bitstruct_read_at(f, base_ptr, bs_decl, member, mt, base_align);
 				PirVal new_val = emit_scalar_binop(f, (op == UNARYOP_INC) ? BINARYOP_ADD : BINARYOP_SUB,
 				                                   mt, old_val, one);
-				pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, new_val);
+				pir_emit_bitstruct_store_at(f, base_ptr, bs_decl, member, new_val, base_align);
 				if (out) *out = old_val;
 				return;
 			}
 			PirVal addr = pir_val_void();
 			pir_emit_lvalue_addr(f, inner, &addr);
-			PirVal old_val = pir_rvalue(f, addr);
+			if (!f->block_live) return;
+			PirVal old_val = pir_val_void();
+			if (out)
+			{
+				if (pir_type_is_aggregate(addr.type))
+				{
+					int snap = pir_alloca_type(f, addr.type, 0);
+					pir_emit_memcpy(f, snap, addr.reg, pir_type_size(addr.type), 1);
+					old_val = (PirVal){ .reg = snap, .type = addr.type, .is_addr = true };
+				}
+				else
+				{
+					old_val = pir_rvalue(f, addr);
+				}
+			}
 			pir_emit_lvalue_assign(f, inner, &addr, one,
 			                       (op == UNARYOP_INC) ? BINARYOP_ADD_ASSIGN : BINARYOP_SUB_ASSIGN, NULL);
 			if (out) *out = old_val;
@@ -2361,9 +2868,8 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 
 		case EXPR_BITASSIGN:
 		{
-			PirVal rv = pir_val_void();
-			pir_emit_expr(f, exprptr(expr->binary_expr.right), &rv);
-			pir_emit_lvalue_assign(f, exprptr(expr->binary_expr.left), NULL, rv, expr->binary_expr.operator, out);
+			emit_assign_expr(f, exprptr(expr->binary_expr.left), exprptr(expr->binary_expr.right),
+			                 expr->binary_expr.operator, out);
 			return;
 		}
 
@@ -2378,6 +2884,15 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			}
 			PirVal a = pir_val_void();
 			pir_emit_lvalue_addr(f, expr, &a);
+			if (!f->block_live) return;
+			if (a.fault_reg != 0 && f->active_catch.catch_lbl != 0)
+			{
+				int freg = pir_load_val_fault(f, a);
+				pir_emit_optional_jump(f, freg, false);
+				if (!f->block_live) return;
+				a.fault_reg     = 0;
+				a.fault_is_addr = false;
+			}
 			if (out) *out = pir_type_is_aggregate(et) ? a : pir_rvalue(f, a);
 			return;
 		}
@@ -2414,16 +2929,15 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 		case EXPR_SUBSCRIPT_ADDR:
 		{
 			Type *elem_t = NULL;
-			int ep = emit_subscript_elem_ptr(f, exprptr(expr->subscript_expr.expr), expr->subscript_expr.index, &elem_t);
+			int ep = emit_subscript_elem_ptr(f, exprptr(expr->subscript_expr.expr), expr->subscript_expr.index, &elem_t, NULL);
 			if (out) *out = (PirVal){ .reg = ep, .type = et, .is_addr = false };
 			return;
 		}
 
 		case EXPR_SUBSCRIPT_ASSIGN:
 		{
-			PirVal rv = pir_val_void();
-			pir_emit_expr(f, exprptr(expr->binary_expr.right), &rv);
-			pir_emit_lvalue_assign(f, exprptr(expr->binary_expr.left), NULL, rv, expr->binary_expr.operator, out);
+			emit_assign_expr(f, exprptr(expr->binary_expr.left), exprptr(expr->binary_expr.right),
+			                 expr->binary_expr.operator, out);
 			return;
 		}
 
@@ -2852,7 +3366,29 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			}
 			int slot = pir_alloca_type(f, et, 0);
 			pir_emit_zero_mem(f, slot, pir_type_size(et), pir_type_align(et));
-			if (et->type_kind == TYPE_STRUCT && et->decl && et->decl->strukt.members)
+			if (et->type_kind == TYPE_SLICE)
+			{
+				if (n > 0)
+				{
+					Type *elt  = pir_lower_type(et->array.base);
+					size_t esz = pir_type_size(elt);
+					size_t eal = pir_type_align(elt);
+					int arr_slot = pir_alloca_bytes(f, (size_t)n * (esz ? esz : 1), eal);
+					for (int i = 0; i < n; i++)
+					{
+						PirVal ev = pir_val_void();
+						pir_emit_expr(f, els[i], &ev);
+						if (!f->block_live) return;
+						int ep = pir_emit_ptr_offset(f, arr_slot, (int64_t)((size_t)i * esz));
+						pir_store_value_to_slot(f, ep, elt, ev);
+					}
+					pir_emit_store_scalar(f, arr_slot, slot, type_voidptr, (size_t)f->ctx->ptr_align);
+					int lp = pir_emit_ptr_offset(f, slot, f->ctx->ptr_bytes);
+					pir_buf_printf(&f->body_buf, "    store.%s %d, %%v%d, align %d\n",
+					               f->ctx->iptr_ty, n, lp, f->ctx->ptr_align);
+				}
+			}
+			else if (et->type_kind == TYPE_STRUCT && et->decl && et->decl->strukt.members)
 			{
 				Decl **ms = et->decl->strukt.members;
 				int mc = vec_size(ms);
@@ -3339,9 +3875,26 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 		}
 
 		case EXPR_DISCARD:
-			pir_emit_ignored_expr(f, expr->inner_expr);
+		{
+			if (expr->inner_expr && pir_valid_type(expr->inner_expr->type) && type_is_optional(expr->inner_expr->type))
+			{
+				int l_done = pir_new_lbl(f);
+				PirCatch old_c = f->active_catch;
+				f->active_catch = (PirCatch){ .catch_lbl = l_done, .fault_slot = 0 };
+				PirVal dummy = pir_val_void();
+				pir_emit_expr(f, expr->inner_expr, &dummy);
+				f->active_catch = old_c;
+				if (f->block_live) pir_emit_jmp(f, l_done);
+				pir_emit_label(f, l_done);
+				pir_clear_current_fault(f);
+			}
+			else
+			{
+				pir_emit_ignored_expr(f, expr->inner_expr);
+			}
 			if (out) *out = pir_val_void();
 			return;
+		}
 
 		case EXPR_NOP:
 			if (out) *out = pir_val_void();
@@ -3366,7 +3919,14 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			PirVal inner_v = pir_val_void();
 			if (expr->inner_expr) pir_emit_expr(f, expr->inner_expr, &inner_v);
+			if (!f->block_live) return;
 			int freg = pir_coerce_scalar(f, inner_v, type_fault).reg;
+			if (f->active_catch.catch_lbl != 0)
+			{
+				pir_emit_optional_jump(f, freg, true);
+				if (out) *out = pir_val_void();
+				return;
+			}
 			pir_store_current_fault(f, freg);
 			if (f->macro_fault_slot != 0)
 			{
@@ -3399,46 +3959,74 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 
 		case EXPR_FORCE_UNWRAP:
 		{
+			int l_trap = pir_new_lbl(f);
+			PirCatch old_c = f->active_catch;
+			f->active_catch = (PirCatch){ .catch_lbl = l_trap, .fault_slot = 0 };
+
 			PirVal iv = pir_val_void();
 			if (expr->inner_expr) pir_emit_expr(f, expr->inner_expr, &iv);
-			if (!f->block_live) return;
-			int cf = load_fault_from_val(f, iv);
-			if (cf == 0) cf = pir_load_current_fault(f);
-			int is_err = pir_new_reg(f);
-			pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", is_err, cf);
-			pir_buf_printf(&f->body_buf, "    trap_if %%v%d\n", is_err);
-			iv.fault_reg     = 0;
-			iv.fault_is_addr = false;
-			if (out) *out = iv;
+			if (f->block_live)
+			{
+				int cf = pir_load_val_fault(f, iv);
+				if (cf != 0) pir_emit_optional_jump(f, cf, false);
+			}
+			f->active_catch = old_c;
+
+			bool ok_live = f->block_live;
+			int l_ok     = ok_live ? pir_new_lbl(f) : 0;
+			if (ok_live) pir_emit_jmp(f, l_ok);
+
+			pir_emit_label(f, l_trap);
+			pir_buf_append(&f->body_buf, "    trap\n");
+			f->block_live = false;
+
+			if (ok_live)
+			{
+				pir_emit_label(f, l_ok);
+				iv.fault_reg     = 0;
+				iv.fault_is_addr = false;
+				if (out) *out = iv;
+			}
 			return;
 		}
 
 		case EXPR_RETHROW:
 		{
+			int err_slot = pir_alloca_type(f, type_fault, (size_t)f->ctx->ptr_align);
+			int l_err    = pir_new_lbl(f);
+			PirCatch old_c = f->active_catch;
+			f->active_catch = (PirCatch){ .catch_lbl = l_err, .fault_slot = err_slot };
+
 			PirVal iv = pir_val_void();
 			if (expr->rethrow_expr.inner) pir_emit_expr(f, expr->rethrow_expr.inner, &iv);
-			if (!f->block_live) return;
-			int cf = load_fault_from_val(f, iv);
-			if (cf != 0) pir_store_current_fault(f, cf);
-			else cf = pir_load_current_fault(f);
+			if (f->block_live)
+			{
+				int cf = pir_load_val_fault(f, iv);
+				if (cf != 0) pir_emit_optional_jump(f, cf, false);
+			}
+			f->active_catch = old_c;
 
-			int is_err = pir_new_reg(f);
-			pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", is_err, cf);
-			int l_err = pir_new_lbl(f), l_ok = pir_new_lbl(f);
-			pir_emit_br(f, is_err, l_err, l_ok);
+			bool ok_live = f->block_live;
+			int l_ok     = ok_live ? pir_new_lbl(f) : 0;
+			if (ok_live) pir_emit_jmp(f, l_ok);
 
 			pir_emit_label(f, l_err);
+			int cf = pir_emit_load_scalar(f, err_slot, type_fault, (size_t)f->ctx->ptr_align);
+			pir_store_current_fault(f, cf);
 			if (expr->rethrow_expr.cleanup)
 			{
 				pir_emit_stmt_chain(f, expr->rethrow_expr.cleanup);
-				pir_store_current_fault(f, cf);
+				if (f->block_live) pir_store_current_fault(f, cf);
 			}
 			pir_emit_check_fault_and_return(f, expr);
 
-			pir_emit_label(f, l_ok);
-			iv.fault_reg     = 0;
-			iv.fault_is_addr = false;
-			if (out) *out = iv;
+			if (ok_live)
+			{
+				pir_emit_label(f, l_ok);
+				iv.fault_reg     = 0;
+				iv.fault_is_addr = false;
+				if (out) *out = iv;
+			}
 			return;
 		}
 
@@ -3446,11 +4034,37 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 		{
 			if (!expr->try_expr.optional)
 			{
-				PirLocalInfo *li = expr->try_expr.decl ? pir_get_or_create_local(f, expr->try_expr.decl) : NULL;
-				int res = pir_new_reg(f);
-				if (li && li->fault_slot_reg)
+				Decl *td = expr->try_expr.decl ? pir_decl_unwrap(expr->try_expr.decl) : NULL;
+				int fptr = 0;
+				if (td && IS_OPTIONAL(td))
 				{
-					int fv = pir_emit_load_scalar(f, li->fault_slot_reg, type_fault, (size_t)f->ctx->ptr_align);
+					if (pir_is_file_global(td))
+					{
+						fptr = pir_new_reg(f);
+						pir_buf_printf(&f->body_buf, "    %%v%d = addr ", fptr);
+						pir_emit_sym(&f->body_buf, pir_fault_slot_sym(pir_decl_sym(f->ctx, td)));
+						pir_buf_append_char(&f->body_buf, '\n');
+					}
+					else
+					{
+						PirLocalInfo *li = pir_get_or_create_local(f, td);
+						if (li && li->static_global_name)
+						{
+							fptr = pir_new_reg(f);
+							pir_buf_printf(&f->body_buf, "    %%v%d = addr ", fptr);
+							pir_emit_sym(&f->body_buf, pir_fault_slot_sym(li->static_global_name));
+							pir_buf_append_char(&f->body_buf, '\n');
+						}
+						else if (li)
+						{
+							fptr = li->fault_slot_reg;
+						}
+					}
+				}
+				int res = pir_new_reg(f);
+				if (fptr != 0)
+				{
+					int fv = pir_emit_load_scalar(f, fptr, type_fault, (size_t)f->ctx->ptr_align);
 					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.ptr %%v%d, null\n", res, fv);
 				}
 				else
@@ -3460,51 +4074,85 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				if (out) *out = (PirVal){ .reg = res, .type = type_bool, .is_addr = false };
 				return;
 			}
+
+			int ok_slot = pir_alloca_type(f, type_bool, 1);
+			int l_fail  = pir_new_lbl(f);
+			int l_done  = pir_new_lbl(f);
+			PirCatch old_c = f->active_catch;
+			f->active_catch = (PirCatch){ .catch_lbl = l_fail, .fault_slot = 0 };
+
 			PirVal ov = pir_val_void();
 			pir_emit_expr(f, expr->try_expr.optional, &ov);
-			if (!f->block_live) return;
-			int freg = load_fault_from_val(f, ov);
-			if (freg == 0) freg = pir_load_current_fault(f);
-			int ok = pir_new_reg(f);
-			pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.ptr %%v%d, null\n", ok, freg);
-
-			int l_assign = pir_new_lbl(f), l_done = pir_new_lbl(f);
-			pir_emit_br(f, ok, l_assign, l_done);
-
-			pir_emit_label(f, l_assign);
-			if (expr->try_expr.assign_existing && expr->try_expr.lhs)
+			if (f->block_live)
 			{
-				pir_emit_lvalue_assign(f, expr->try_expr.lhs, NULL, ov, BINARYOP_ASSIGN, NULL);
+				int cf = pir_load_val_fault(f, ov);
+				if (cf != 0) pir_emit_optional_jump(f, cf, false);
 			}
-			else if (expr->try_expr.decl)
+			f->active_catch = old_c;
+
+			if (f->block_live)
 			{
-				PirLocalInfo *li = pir_get_or_create_local(f, expr->try_expr.decl);
-				pir_store_value_to_slot(f, li->slot_reg, li->type, ov);
+				if (expr->try_expr.assign_existing && expr->try_expr.lhs)
+				{
+					pir_emit_lvalue_assign(f, expr->try_expr.lhs, NULL, ov, BINARYOP_ASSIGN, NULL);
+				}
+				else if (expr->try_expr.decl)
+				{
+					PirLocalInfo *li = pir_get_or_create_local(f, expr->try_expr.decl);
+					pir_store_value_to_slot(f, li->slot_reg, li->type, ov);
+				}
+				pir_buf_printf(&f->body_buf, "    store.i8 1, %%v%d, align 1\n", ok_slot);
+				pir_emit_jmp(f, l_done);
 			}
+
+			pir_emit_label(f, l_fail);
+			pir_buf_printf(&f->body_buf, "    store.i8 0, %%v%d, align 1\n", ok_slot);
 			pir_emit_jmp(f, l_done);
 
 			pir_emit_label(f, l_done);
 			pir_clear_current_fault(f);
+			int ok = pir_emit_load_scalar(f, ok_slot, type_bool, 1);
 			if (out) *out = (PirVal){ .reg = ok, .type = type_bool, .is_addr = false };
 			return;
 		}
 
 		case EXPR_CATCH:
 		{
-			PirVal last = pir_val_void();
-			FOREACH(Expr *, e, expr->catch_expr.exprs)
-			{
-				pir_emit_expr(f, e, &last);
-				if (!f->block_live) return;
-			}
-			int freg = load_fault_from_val(f, last);
-			if (freg == 0) freg = pir_load_current_fault(f);
-			pir_clear_current_fault(f);
+			int err_slot = 0;
 			if (expr->catch_expr.decl)
 			{
 				PirLocalInfo *li = pir_get_or_create_local(f, expr->catch_expr.decl);
-				pir_emit_store_scalar(f, freg, li->slot_reg, type_fault, (size_t)f->ctx->ptr_align);
+				err_slot = li->slot_reg;
 			}
+			else
+			{
+				err_slot = pir_alloca_type(f, type_fault, (size_t)f->ctx->ptr_align);
+			}
+			int l_catch = pir_new_lbl(f);
+			PirCatch old_c = f->active_catch;
+			f->active_catch = (PirCatch){ .catch_lbl = l_catch, .fault_slot = err_slot };
+
+			FOREACH(Expr *, e, expr->catch_expr.exprs)
+			{
+				if (!f->block_live) break;
+				PirVal ev = pir_val_void();
+				pir_emit_expr(f, e, &ev);
+				if (f->block_live)
+				{
+					int cf = pir_load_val_fault(f, ev);
+					if (cf != 0) pir_emit_optional_jump(f, cf, false);
+				}
+			}
+			f->active_catch = old_c;
+
+			if (f->block_live)
+			{
+				pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n", err_slot, f->ctx->ptr_align);
+				pir_emit_jmp(f, l_catch);
+			}
+			pir_emit_label(f, l_catch);
+			pir_clear_current_fault(f);
+			int freg = pir_emit_load_scalar(f, err_slot, type_fault, (size_t)f->ctx->ptr_align);
 			if (out) *out = (PirVal){ .reg = freg, .type = type_fault, .is_addr = false };
 			return;
 		}
@@ -3515,27 +4163,29 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			pir_buf_printf(&f->body_buf, "    store.i8 1, %%v%d, align 1\n", res_slot);
 			int l_fail = pir_new_lbl(f), l_done = pir_new_lbl(f);
 
+			PirCatch old_c = f->active_catch;
+			f->active_catch = (PirCatch){ .catch_lbl = l_fail, .fault_slot = 0 };
+
 			FOREACH(Expr *, e, expr->try_unwrap_chain_expr)
 			{
+				if (!f->block_live) break;
 				PirVal ev = pir_val_void();
 				pir_emit_expr(f, e, &ev);
 				if (!f->block_live) break;
-				int cf = pir_load_current_fault(f);
-				int err = pir_new_reg(f);
-				pir_buf_printf(&f->body_buf, "    %%v%d = cmp_ne.ptr %%v%d, null\n", err, cf);
-				int bad = err;
+				int cf = pir_load_val_fault(f, ev);
+				if (cf != 0) pir_emit_optional_jump(f, cf, false);
+				if (!f->block_live) break;
 				if (ev.type && ev.type->type_kind == TYPE_BOOL && ev.reg != 0)
 				{
-					int b = pir_to_bool_i8(f, ev);
+					int b  = pir_to_bool_i8(f, ev);
 					int nb = pir_new_reg(f);
-					bad = pir_new_reg(f);
 					pir_buf_printf(&f->body_buf, "    %%v%d = cmp_eq.i8 %%v%d, 0\n", nb, b);
-					pir_buf_printf(&f->body_buf, "    %%v%d = or.i8 %%v%d, %%v%d\n", bad, err, nb);
+					int l_next = pir_new_lbl(f);
+					pir_emit_br(f, nb, l_fail, l_next);
+					pir_emit_label(f, l_next);
 				}
-				int l_next = pir_new_lbl(f);
-				pir_emit_br(f, bad, l_fail, l_next);
-				pir_emit_label(f, l_next);
 			}
+			f->active_catch = old_c;
 			if (f->block_live) pir_emit_jmp(f, l_done);
 
 			pir_emit_label(f, l_fail);
@@ -3572,6 +4222,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 			int old_flt   = f->macro_fault_slot;
 			Type *old_ty  = f->macro_ret_type;
 			int old_exit  = f->macro_exit_lbl;
+			PirCatch old_c = f->active_catch;
 			int exit_lbl  = pir_new_lbl(f);
 
 			f->macro_ret_slot   = ret_slot;
@@ -3585,44 +4236,65 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				.block_error_var     = (void *)(uintptr_t)flt_slot,
 				.block_optional_exit = (void *)et,
 			};
+			BlockExit *old_block_exit = expr->macro_block.block_exit ? *expr->macro_block.block_exit : NULL;
 			if (expr->macro_block.block_exit) *expr->macro_block.block_exit = &b_exit;
 
-			FOREACH(Decl *, param, expr->macro_block.params)
+			/* Evaluate macro arguments under macro's optional exit catch (if optional) or outer catch */
+			if (is_opt && flt_slot != 0)
 			{
-				if (!param) continue;
+				f->active_catch = (PirCatch){ .catch_lbl = exit_lbl, .fault_slot = flt_slot };
+			}
+			FOREACH(Decl *, param, expr->macro_block.arguments)
+			{
+				if (!param || !f->block_live) continue;
 				if (param->decl_kind == DECL_DECLARRAY)
 				{
 					FOREACH(Decl *, d, param->decls)
 					{
-						emit_macro_param_decl(f, d, expr->macro_block.had_optional_arg, flt_slot, exit_lbl);
+						emit_macro_param_decl(f, d);
 					}
 					continue;
 				}
-				emit_macro_param_decl(f, param, expr->macro_block.had_optional_arg, flt_slot, exit_lbl);
+				emit_macro_param_decl(f, param);
 			}
 
-			pir_emit_stmt_chain(f, expr->macro_block.first_stmt);
+			/* Clear active_catch for macro body statements (exits occur via AST_BLOCK_EXIT_STMT / EXPR_RETHROW) */
+			f->active_catch = (PirCatch){0, 0};
+			if (f->block_live) pir_emit_stmt_chain(f, expr->macro_block.first_stmt);
 			pir_emit_label(f, exit_lbl);
-			if (flt_slot != 0)
-			{
-				int cf = pir_emit_load_scalar(f, flt_slot, type_fault, (size_t)f->ctx->ptr_align);
-				pir_store_current_fault(f, cf);
-			}
 
+			if (expr->macro_block.block_exit) *expr->macro_block.block_exit = old_block_exit;
 			f->macro_ret_slot   = old_ret;
 			f->macro_fault_slot = old_flt;
 			f->macro_ret_type   = old_ty;
 			f->macro_exit_lbl   = old_exit;
+			f->active_catch     = old_c;
+
+			int out_fault_slot = flt_slot;
+			if (flt_slot != 0 && f->block_live)
+			{
+				int cf = pir_emit_load_scalar(f, flt_slot, type_fault, (size_t)f->ctx->ptr_align);
+				if (f->active_catch.catch_lbl != 0)
+				{
+					pir_emit_optional_jump(f, cf, false);
+					if (!f->block_live) return;
+					out_fault_slot = 0;
+				}
+				else
+				{
+					pir_store_current_fault(f, cf);
+				}
+			}
 
 			if (out)
 			{
 				if (!ret_slot)
 				{
-					*out = (PirVal){ .reg = 0, .type = type_void, .is_addr = false, .fault_reg = flt_slot, .fault_is_addr = (flt_slot != 0) };
+					*out = (PirVal){ .reg = 0, .type = type_void, .is_addr = false, .fault_reg = out_fault_slot, .fault_is_addr = (out_fault_slot != 0) };
 				}
 				else
 				{
-					PirVal v = { .reg = ret_slot, .type = et, .is_addr = true, .fault_reg = flt_slot, .fault_is_addr = (flt_slot != 0) };
+					PirVal v = { .reg = ret_slot, .type = et, .is_addr = true, .fault_reg = out_fault_slot, .fault_is_addr = (out_fault_slot != 0) };
 					*out = pir_type_is_aggregate(et) ? v : pir_rvalue(f, v);
 				}
 			}
@@ -3650,7 +4322,7 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 				pir_store_value_to_slot(f, li->slot_reg, li->type, v);
 				if (li->fault_slot_reg)
 				{
-					int fg = load_fault_from_val(f, v);
+					int fg = pir_load_val_fault(f, v);
 					if (fg == 0 && type_is_optional(ve->type)) fg = pir_load_current_fault(f);
 					if (fg != 0) pir_emit_store_scalar(f, fg, li->fault_slot_reg, type_fault, (size_t)f->ctx->ptr_align);
 					else pir_buf_printf(&f->body_buf, "    store.ptr null, %%v%d, align %d\n", li->fault_slot_reg, f->ctx->ptr_align);
@@ -3694,9 +4366,23 @@ void pir_emit_expr(PirFunc *f, Expr *expr, PirVal *out)
 void pir_emit_ignored_expr(PirFunc *f, Expr *expr)
 {
 	if (!expr || !f->block_live) return;
+	bool is_opt = pir_valid_type(expr->type) && type_is_optional(expr->type);
+	if (is_opt && f->active_catch.catch_lbl == 0)
+	{
+		int l_done = pir_new_lbl(f);
+		PirCatch old_c = f->active_catch;
+		f->active_catch = (PirCatch){ .catch_lbl = l_done, .fault_slot = 0 };
+		PirVal dummy = pir_val_void();
+		pir_emit_expr(f, expr, &dummy);
+		f->active_catch = old_c;
+		if (f->block_live) pir_emit_jmp(f, l_done);
+		pir_emit_label(f, l_done);
+		pir_clear_current_fault(f);
+		return;
+	}
 	PirVal dummy = pir_val_void();
 	pir_emit_expr(f, expr, &dummy);
-	if (f->block_live && pir_valid_type(expr->type) && type_is_optional(expr->type))
+	if (f->block_live && is_opt)
 	{
 		pir_clear_current_fault(f);
 	}

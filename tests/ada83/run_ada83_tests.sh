@@ -35,6 +35,48 @@ ada_rt_suffix() {
     esac
 }
 
+ada_rt_link_args() {
+    local tgt="$1"
+    local rtdir="$ROOT/frontends/ada-pir/build"
+    local tinfo os="" pal=""
+    tinfo="$("$PIRC" --target="$tgt" --print-target-info 2>/dev/null || true)"
+    while IFS='=' read -r _k _v; do
+        _v="${_v%$'\r'}"
+        case "$_k" in
+            os)  os="$_v" ;;
+            pal) pal="$_v" ;;
+        esac
+    done <<< "$tinfo"
+    local safe_tgt
+    safe_tgt="$(printf '%s' "$tgt" | tr -c 'A-Za-z0-9_' '_')"
+    local rt_sfx
+    rt_sfx="$(ada_rt_suffix "$tgt")"
+    if [ "$os" = "macos" ] && [ -f "$rtdir/ada_rt_${rt_sfx}.o" ]; then
+        printf '%s\n' \
+            "$rtdir/ada_rt_${rt_sfx}.o" \
+            "$rtdir/ada_io_${rt_sfx}.o" \
+            "$rtdir/ada_task_${rt_sfx}.o" \
+            "$rtdir/pir_rt_${rt_sfx}.o" \
+            "$rtdir/pir_os_${rt_sfx}.o"
+    elif [ -f "$rtdir/rt_cache/${safe_tgt}/.ready" ]; then
+        printf '%s\n' \
+            "$rtdir/rt_cache/${safe_tgt}/ada_rt_core.o" \
+            "$rtdir/rt_cache/${safe_tgt}/ada_rt_pir.o" \
+            "$rtdir/rt_cache/${safe_tgt}/ada_rt_flt.o" \
+            "$rtdir/rt_cache/${safe_tgt}/ada_rt_io.o" \
+            "$rtdir/rt_cache/${safe_tgt}/ada_rt_task.o" \
+            "$rtdir/rt_cache/${safe_tgt}/pir_rt.o" \
+            "$rtdir/rt_cache/${safe_tgt}/pir_os.o"
+    fi
+    case "$pal" in
+        win32|baremetal|uefi) ;;
+        *) printf '%s\n' "-lm" ;;
+    esac
+    if [ "$pal" = "posix" ]; then
+        printf '%s\n' "-lpthread"
+    fi
+}
+
 run_ada_bin() {
     local tgt="$1"; shift
     if [ "$tgt" = "x86_64-apple-darwin" ] && [ "$PIR_HOST_ARCH_NORM" != "x86_64" ]; then
@@ -852,14 +894,15 @@ run_audit_w2_multi_case() {
     fi
 
     # [A83-08-06] Single-file -S/--emit-pir enforces library-subp ABE check & standalone subunit elab cycle
-    local rt_sfx
-    rt_sfx="$(ada_rt_suffix "$TARGET")"
     local cc_arch
     cc_arch="$(ada_cc_arch_flags "$TARGET")"
+    local rt_link=()
+    while IFS= read -r _rline; do
+        [ -n "$_rline" ] && rt_link+=("$_rline")
+    done < <(ada_rt_link_args "$TARGET")
     if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -S "$mdir/w2_0806_abe_subp.ada" -o "$TMP/w2_0806_abe.s" 2>"$TMP/cc.err" &&
        cc $cc_arch "$TMP/w2_0806_abe.s" \
-          "$rtdir/ada_rt_${rt_sfx}.o" "$rtdir/ada_io_${rt_sfx}.o" "$rtdir/ada_task_${rt_sfx}.o" \
-          "$rtdir/pir_rt_${rt_sfx}.o" "$rtdir/pir_os_${rt_sfx}.o" -lm -lpthread -o "$TMP/w2_0806_abe_bin" 2>"$TMP/cc.err" &&
+          "${rt_link[@]}" -o "$TMP/w2_0806_abe_bin" 2>"$TMP/cc.err" &&
        ! "$TMP/w2_0806_abe_bin" >"$TMP/w2_0806_abe.out" 2>&1 &&
        grep -qi "PROGRAM_ERROR" "$TMP/w2_0806_abe.out"; then
         PASS=$((PASS + 1))
@@ -1211,6 +1254,155 @@ EOF
     echo "  PASS $name"
 }
 
+run_host_target_agnostic_case() {
+    local name="50_host_target_agnostic"
+    local d2p="$ROOT/frontends/ada-pir/bin/diana2pir"
+    local abind="${ADA83_BIND:-$ROOT/frontends/ada-pir/bin/ada83_bind}"
+    local dbin="$ROOT/frontends/diana/bin"
+    local rtl="$ROOT/frontends/ada-pir/build/rtl_lib"
+
+    # 1. Verify ada83_bind defaults to .target "generic" when --target is omitted
+    local bdir="$TMP/ht_bind_lib"
+    mkdir -p "$bdir"
+    cat >"$TMP/ht_hello.ada" <<'EOF'
+with Text_IO; use Text_IO;
+procedure Ht_Hello is
+begin
+   Put_Line ("HT_OK");
+end Ht_Hello;
+EOF
+    if "$ADA_CC" --pirc="$PIRC" --target="$TARGET" -O2 -L "$bdir" -c "$TMP/ht_hello.ada" 2>"$TMP/cc.err" &&
+       "$abind" --lib "$bdir/ADA__LIB" --main ht_hello --emit-pir "$TMP/ht_bind_default.pir" 2>"$TMP/cc.err" &&
+       head -n 1 "$TMP/ht_bind_default.pir" | grep -qx '\.target "generic"' &&
+       ! grep -q "aarch64-apple-darwin" "$TMP/ht_bind_default.pir" &&
+       "$PIRC" --verify-hir "$TMP/ht_bind_default.pir" 2>"$TMP/cc.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ht_bind_default_target] ada83_bind did not default to .target \"generic\":"
+        head -n 5 "$TMP/ht_bind_default.pir" 2>/dev/null || true
+        cat "$TMP/cc.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # 2. Verify diana2pir defaults to .target "generic" when --target is omitted
+    local dw="$TMP/ht_d2p_work"
+    mkdir -p "$dw/ADA__LIB"
+    cp "$rtl/PARSE.VM" "$rtl/PARSE.BIN" "$rtl/DIANA.BIN" "$rtl/ADA__LIB.CTL" "$dw/"
+    cp -R "$rtl/ADA__LIB/." "$dw/ADA__LIB"
+    chmod -R u+w "$dw"
+    if (
+        cd "$dw"
+        cp "$TMP/ht_hello.ada" '$$$PGM.TMP'
+        cp PARSE.VM '$$$.TMP'
+        "$dbin/parphase" >/dev/null 2>&1 &&
+        "$dbin/libphase" >/dev/null 2>&1 &&
+        cp '$$$.TMP' SEMPHASE.TMP &&
+        "$dbin/semphase" >/dev/null 2>&1 &&
+        "$d2p" --main -o "$TMP/ht_d2p_default.pir"
+    ) 2>"$TMP/cc.err" &&
+       head -n 1 "$TMP/ht_d2p_default.pir" | grep -qx '\.target "generic"' &&
+       ! grep -q "aarch64-apple-darwin" "$TMP/ht_d2p_default.pir" &&
+       "$PIRC" --verify-hir "$TMP/ht_d2p_default.pir" 2>"$TMP/cc.err"; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL [ht_d2p_default_target] diana2pir did not default to .target \"generic\":"
+        head -n 5 "$TMP/ht_d2p_default.pir" 2>/dev/null || true
+        cat "$TMP/cc.err" 2>/dev/null || true
+        FAIL=$((FAIL + 1))
+    fi
+
+    # 3. Verify cross-target --emit-pir + --verify-hir + -c on non-Darwin targets
+    for xtgt in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+        local xpir="$TMP/ht_cross_${xtgt}.pir"
+        local xobj="$TMP/ht_cross_${xtgt}.o"
+        if "$ADA_CC" --pirc="$PIRC" --target="$xtgt" -O0 --emit-pir "$TMP/ht_hello.ada" -o "$xpir" 2>"$TMP/cc.err" &&
+           head -n 1 "$xpir" | grep -qx "\.target \"$xtgt\"" &&
+           ! grep -q "aarch64-apple-darwin" "$xpir" &&
+           "$PIRC" --target="$xtgt" --verify-hir "$xpir" 2>"$TMP/cc.err" &&
+           "$ADA_CC" --pirc="$PIRC" --target="$xtgt" -O2 -c "$TMP/ht_hello.ada" -o "$xobj" 2>"$TMP/cc.err" &&
+           [ -s "$xobj" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL [ht_cross:$xtgt] cross-target --emit-pir/-c failed:"
+            head -n 5 "$xpir" 2>/dev/null || true
+            cat "$TMP/cc.err" 2>/dev/null || true
+            FAIL=$((FAIL + 1))
+        fi
+    done
+
+    # 4. Verify Store_Full_Name handles relative, POSIX absolute, and Windows absolute path forms
+    local pdir="$TMP/ht_path_work"
+    mkdir -p "$pdir/C:" "$pdir/c:"
+    local abs_file="$pdir/posix_abs.txt"
+    cat >"$TMP/ht_paths.ada" <<EOF
+with Text_IO; use Text_IO;
+procedure Ht_Paths is
+   F : File_Type;
+   procedure Check_Exact (Path : String) is
+   begin
+      Create (F, Out_File, Path);
+      declare
+         Got : constant String := Name (F);
+      begin
+         Delete (F);
+         if Got /= Path then
+            Put_Line ("MISMATCH: expected=" & Path & " got=" & Got);
+            raise Program_Error;
+         end if;
+      end;
+   end Check_Exact;
+begin
+   -- Relative path must be expanded with cwd prefix
+   Create (F, Out_File, "rel_file.txt");
+   declare
+      Got : constant String := Name (F);
+      Sfx : constant String := "/rel_file.txt";
+   begin
+      Delete (F);
+      if Got'Length <= Sfx'Length
+        or else (Got (Got'First) /= '/' and then Got (Got'First) /= '\'
+                 and then not (Got'Length >= 3 and then Got (Got'First + 1) = ':'))
+        or else Got (Got'Last - Sfx'Length + 1 .. Got'Last) /= Sfx
+      then
+         Put_Line ("REL_MISMATCH: " & Got);
+         raise Program_Error;
+      end if;
+   end;
+
+   -- POSIX absolute path must NOT be prefixed with cwd
+   Check_Exact ("${abs_file}");
+
+   -- Windows absolute path forms must NOT be prefixed with cwd
+   Check_Exact ("\win_bs_file.txt");
+   Check_Exact ("C:\win_drv_bs.txt");
+   Check_Exact ("C:/win_drv_fwd.txt");
+   Check_Exact ("c:/win_drv_low.txt");
+   Put_Line ("HT_PATHS_OK");
+end Ht_Paths;
+EOF
+    local target_os
+    target_os="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^os=//p' | tr -d '\r')"
+    if [ "$target_os" != "windows" ]; then
+        for cfg in "${ADA_CFGS[@]}"; do
+            local tgt="${cfg%%:*}"
+            local opt="${cfg##*:}"
+            local pbin="$TMP/ht_paths_${tgt}_${opt#-}"
+            local pout="$TMP/ht_paths_${tgt}_${opt#-}.out"
+            if "$ADA_CC" --pirc="$PIRC" --target="$tgt" "$opt" "$TMP/ht_paths.ada" -o "$pbin" 2>"$TMP/cc.err" &&
+               (cd "$pdir" && run_ada_bin "$tgt" "$pbin") >"$pout" 2>"$TMP/run.err" &&
+               grep -qx "HT_PATHS_OK" "$pout"; then
+                PASS=$((PASS + 1))
+            else
+                echo "FAIL [ht_paths $tgt $opt] Store_Full_Name path handling failed:"
+                cat "$TMP/cc.err" "$pout" "$TMP/run.err" 2>/dev/null || true
+                FAIL=$((FAIL + 1))
+            fi
+        done
+    fi
+
+    echo "  PASS $name"
+}
+
 echo "=== Ada 83 -> DIANA -> PIR Conformance Suite (PIRC=$PIRC, WITH_GNAT=$WITH_GNAT) ==="
 run_case "01_exc"     "$TDIR/01_checked_arith_and_exceptions.ada"
 run_case "02_nested"  "$TDIR/02_nested_subprograms_static_link.ada"
@@ -1268,6 +1460,7 @@ run_r2_multi_and_driver_case
 run_audit_w2_multi_case
 run_a83_support_lib_case
 run_prerel_fixes_case
+run_host_target_agnostic_case
 
 NEG_OK=0
 NEG_FAIL_BEFORE=$FAIL

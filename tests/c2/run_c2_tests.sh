@@ -4,19 +4,21 @@
 #
 # End-to-end differential test suite for frontends/c2-pir (C2 -> PIR v1.0.0 HIR).
 # Verifies every test via:
-#   1. Upstream c2c (C backend) reference execution (stdout + exit code oracle)
+#   1. Upstream c2c (C backend) reference execution (stdout + exit code oracle, isolated in TMP_DIR)
 #   2. HIR verification (`pirc --verify-hir`)
 #   3. LIR interpreter differential check (`pirc --interp -O0` vs `-O2`, where libc-free)
 #   4. Native host target execution (`-O0` and `-O2`) vs upstream c2c stdout
 #   5. Native x86_64 macOS execution via Rosetta 2 (`-O2`, if available) vs upstream c2c stdout
-#   6. Debug `.loc`/`.dbg_*` directive check (`-g --emit-pir`)
-#   7. Cross-target PIR -> assembly lowering sanity (`riscv64-unknown-linux-gnu`)
+#   6. Debug `.loc`/`.dbg_*` directive check (`-g --emit-pir`, enc=address, distinct t_agg_<bits>)
+#   7. Structural PIR invariants (single global .tls, string dedup, extern noreturn, volatile)
+#   8. Cross-target PIR -> assembly lowering sanity (`riscv64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`)
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=../lib/host_env.sh
-. "$ROOT/tests/lib/host_env.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/frontend_test_lib.sh
+. "$ROOT/tests/lib/frontend_test_lib.sh"
 
 PIRC="${PIRC:-$ROOT/build/pirc}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
@@ -70,34 +72,32 @@ run_one() {
     local pir="$TMP_DIR/${name}.pir"
     local ref_dir="$TMP_DIR/ref_${name}"
     local ref_out="$TMP_DIR/${name}_ref.out"
+    local ref_err="$TMP_DIR/${name}_ref.err"
     local bin_o0="$TMP_DIR/${name}_host_o0"
     local bin_o2="$TMP_DIR/${name}_host_o2"
     local bin_x64="$TMP_DIR/${name}_x64_o2"
 
-    # 1. Upstream c2c reference oracle (run in ROOT so relative @(embed) paths match)
+    # 1. Upstream c2c reference oracle (isolated in ref_dir with tests symlink so ROOT/output is never touched)
     rm -rf "$ref_dir"
     mkdir -p "$ref_dir"
+    ln -sfn "$ROOT/tests" "$ref_dir/tests"
     local ref_bin="$ref_dir/output/${name}/${name}"
-    if ! (cd "$ROOT" && C2_LIBDIR="$C2_LIBDIR_VAL" C2_PLUGINDIR="$C2_UPSTREAM_DIR/output/plugins" \
+    if ! (cd "$ref_dir" && C2_LIBDIR="$C2_LIBDIR_VAL" C2_PLUGINDIR="$C2_UPSTREAM_DIR/output/plugins" \
           "$C2_UPSTREAM" --noplugins --quiet ${up_flags[@]+"${up_flags[@]}"} -o "$name" "$src" ${extra_srcs[@]+"${extra_srcs[@]}"}) >"$TMP_DIR/${name}_ref_build.log" 2>&1; then
         echo "  FAIL [$name]: upstream c2c compile failed:"
         cat "$TMP_DIR/${name}_ref_build.log"
         FAIL=$((FAIL + 1))
         return
     fi
-    if [ -x "$ROOT/output/${name}/${name}" ]; then
-        mv "$ROOT/output/${name}/${name}" "$ref_dir/${name}"
-        rm -rf "$ROOT/output/${name}"
-        rmdir "$ROOT/output" 2>/dev/null || true
-        ref_bin="$ref_dir/${name}"
-    else
-        echo "  FAIL [$name]: upstream c2c did not produce output/${name}/${name}"
+    if [ ! -x "$ref_bin" ]; then
+        echo "  FAIL [$name]: upstream c2c did not produce $ref_bin"
         cat "$TMP_DIR/${name}_ref_build.log"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$ref_bin" >"$ref_out"; then
-        echo "  FAIL [$name]: upstream c2c reference execution failed"
+    if ! pir_fe_run "$ref_out" "$ref_err" "$ref_bin"; then
+        echo "  FAIL [$name]: upstream c2c reference execution failed (rc=$PIR_FE_RC)"
+        cat "$ref_err"
         FAIL=$((FAIL + 1))
         return
     fi
@@ -109,8 +109,8 @@ run_one() {
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$PIRC" --verify-hir "$pir" 2>"$TMP_DIR/${name}_verify.err"; then
-        echo "  FAIL [$name]: pirc --verify-hir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_verify.err" "$PIRC" --verify-hir "$pir"; then
+        echo "  FAIL [$name]: pirc --verify-hir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_verify.err"
         FAIL=$((FAIL + 1))
         return
@@ -118,27 +118,23 @@ run_one() {
 
     # 3. LIR interpreter (-O0 and -O2)
     if [ "$do_interp" -eq 1 ]; then
-        if ! "$PIRC" --interp -O0 "$pir" >"$TMP_DIR/${name}_interp0.out" 2>"$TMP_DIR/${name}_interp0.err"; then
-            echo "  FAIL [$name]: pirc --interp -O0 failed:"
+        if ! pir_fe_run "$TMP_DIR/${name}_interp0.out" "$TMP_DIR/${name}_interp0.err" "$PIRC" --interp -O0 "$pir"; then
+            echo "  FAIL [$name]: pirc --interp -O0 failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_interp0.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! cmp -s "$ref_out" "$TMP_DIR/${name}_interp0.out"; then
-            echo "  FAIL [$name]: --interp -O0 output mismatch vs upstream c2c:"
-            diff -u "$ref_out" "$TMP_DIR/${name}_interp0.out" || true
+        if ! pir_fe_diff_output "$name --interp -O0" "$ref_out" "$TMP_DIR/${name}_interp0.out"; then
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! "$PIRC" --interp -O2 "$pir" >"$TMP_DIR/${name}_interp2.out" 2>"$TMP_DIR/${name}_interp2.err"; then
-            echo "  FAIL [$name]: pirc --interp -O2 failed:"
+        if ! pir_fe_run "$TMP_DIR/${name}_interp2.out" "$TMP_DIR/${name}_interp2.err" "$PIRC" --interp -O2 "$pir"; then
+            echo "  FAIL [$name]: pirc --interp -O2 failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_interp2.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! cmp -s "$ref_out" "$TMP_DIR/${name}_interp2.out"; then
-            echo "  FAIL [$name]: --interp -O2 output mismatch vs upstream c2c:"
-            diff -u "$ref_out" "$TMP_DIR/${name}_interp2.out" || true
+        if ! pir_fe_diff_output "$name --interp -O2" "$ref_out" "$TMP_DIR/${name}_interp2.out"; then
             FAIL=$((FAIL + 1))
             return
         fi
@@ -151,14 +147,13 @@ run_one() {
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o0" >"$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native $TARGET -O0 execution returned non-zero"
+    if ! pir_fe_run "$TMP_DIR/${name}_o0.out" "$TMP_DIR/${name}_o0_run.err" "$bin_o0"; then
+        echo "  FAIL [$name]: native $TARGET -O0 execution returned rc=$PIR_FE_RC"
+        cat "$TMP_DIR/${name}_o0_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native $TARGET -O0 output mismatch vs upstream c2c:"
-        diff -u "$ref_out" "$TMP_DIR/${name}_o0.out" || true
+    if ! pir_fe_diff_output "$name native -O0" "$ref_out" "$TMP_DIR/${name}_o0.out"; then
         FAIL=$((FAIL + 1))
         return
     fi
@@ -169,14 +164,13 @@ run_one() {
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o2" >"$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native $TARGET -O2 execution returned non-zero"
+    if ! pir_fe_run "$TMP_DIR/${name}_o2.out" "$TMP_DIR/${name}_o2_run.err" "$bin_o2"; then
+        echo "  FAIL [$name]: native $TARGET -O2 execution returned rc=$PIR_FE_RC"
+        cat "$TMP_DIR/${name}_o2_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! cmp -s "$ref_out" "$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native $TARGET -O2 output mismatch vs upstream c2c:"
-        diff -u "$ref_out" "$TMP_DIR/${name}_o2.out" || true
+    if ! pir_fe_diff_output "$name native -O2" "$ref_out" "$TMP_DIR/${name}_o2.out"; then
         FAIL=$((FAIL + 1))
         return
     fi
@@ -189,14 +183,13 @@ run_one() {
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! arch -x86_64 "$bin_x64" >"$TMP_DIR/${name}_x64.out"; then
-            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero"
+        if ! pir_fe_run "$TMP_DIR/${name}_x64.out" "$TMP_DIR/${name}_x64_run.err" arch -x86_64 "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 execution returned rc=$PIR_FE_RC"
+            cat "$TMP_DIR/${name}_x64_run.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! cmp -s "$ref_out" "$TMP_DIR/${name}_x64.out"; then
-            echo "  FAIL [$name]: x86_64 -O2 output mismatch vs upstream c2c:"
-            diff -u "$ref_out" "$TMP_DIR/${name}_x64.out" || true
+        if ! pir_fe_diff_output "$name x86_64 -O2" "$ref_out" "$TMP_DIR/${name}_x64.out"; then
             FAIL=$((FAIL + 1))
             return
         fi
@@ -211,34 +204,67 @@ for f in "$ROOT"/tests/c2/[0-9][0-9]_*.c2; do
     run_one "$f"
 done
 
-# 6. Debug loc + structured debug metadata check
-echo "[c2-pir] Debug loc directives check..."
-DBG_PIR="$TMP_DIR/03_debug.pir"
-if "$C2_PIR" --libdir="$C2_LIBDIR_VAL" --pirc="$PIRC" -g --target="$TARGET" --emit-pir "$ROOT/tests/c2/03_control_flow.c2" -o "$DBG_PIR" 2>"$TMP_DIR/dbg.err" \
-    && grep -q "^    \.loc 0," "$DBG_PIR" \
-    && grep -q "^\.dbg_proc " "$DBG_PIR" \
-    && grep -q "^    \.dbg_declare " "$DBG_PIR" \
-    && "$PIRC" --verify-hir "$DBG_PIR" 2>>"$TMP_DIR/dbg.err"; then
+# 6. Debug loc + structured debug metadata check (including enc=address & distinct t_agg_<bits>)
+echo "[c2-pir] Debug loc & metadata check..."
+DBG_PIR="$TMP_DIR/17_debug.pir"
+if "$C2_PIR" --libdir="$C2_LIBDIR_VAL" --pirc="$PIRC" -g --target="$TARGET" --emit-pir "$ROOT/tests/c2/17_regression_tls_and_attrs.c2" -o "$DBG_PIR" 2>"$TMP_DIR/dbg.err" \
+    && pir_fe_check_debug_pir "$PIRC" "$DBG_PIR" "debug metadata" \
+    && grep -q '^\.dbg_proc ' "$DBG_PIR" \
+    && grep -q '^    \.dbg_declare ' "$DBG_PIR" \
+    && grep -q '^\.dbg_base !t_ptr, .*enc=address' "$DBG_PIR" \
+    && grep -q '^\.dbg_base !t_agg_64, ' "$DBG_PIR" \
+    && grep -q '^\.dbg_base !t_agg_192, ' "$DBG_PIR"; then
     echo "  PASS [debug loc & dbg metadata]"
     PASS=$((PASS + 1))
 else
     echo "  FAIL [debug loc & dbg metadata]"
-    cat "$TMP_DIR/dbg.err"
+    cat "$TMP_DIR/dbg.err" || true
     FAIL=$((FAIL + 1))
 fi
 
-# 7. Cross-target PIR -> assembly check (RISC-V 64)
+# 7. Structural PIR invariants check (global .tls dedup, string dedup, extern noreturn, volatile)
+echo "[c2-pir] Structural PIR invariants check..."
+TLS_PIR="$TMP_DIR/17_regression_tls_and_attrs.pir"
+CORE_PIR="$TMP_DIR/16_regression_core.pir"
+tls_count="$(grep -c '^\.tls ' "$TLS_PIR" || true)"
+sl_tls_count="$(grep -c '^\.tls @__c2_sl_' "$TLS_PIR" || true)"
+dedup_str_count="$(grep -c 'DEDUP_TAG_STRING' "$TLS_PIR" || true)"
+if [ "$tls_count" -eq 1 ] \
+    && [ "$sl_tls_count" -eq 0 ] \
+    && [ "$dedup_str_count" -eq 1 ] \
+    && grep -q '^\.proc extern @exit .*, noreturn' "$TLS_PIR" \
+    && grep -q '\[volatile\]' "$CORE_PIR"; then
+    echo "  PASS [PIR invariants: single .tls, string dedup, extern noreturn, volatile]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [PIR invariants]: tls=$tls_count sl_tls=$sl_tls_count dedup_str=$dedup_str_count"
+    FAIL=$((FAIL + 1))
+fi
+
+# 8. Cross-target PIR -> assembly checks (RISC-V 64 & Windows x86_64 LLP64)
 echo "[c2-pir] Cross-target check (riscv64-unknown-linux-gnu)..."
-if "$C2_PIR" --libdir="$C2_LIBDIR_VAL" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu -O2 -S "$ROOT/tests/c2/03_control_flow.c2" -o "$TMP_DIR/03_rv64.s" 2>"$TMP_DIR/rv64.err"; then
+RV64_PIR="$TMP_DIR/03_rv64.pir"
+if "$C2_PIR" --libdir="$C2_LIBDIR_VAL" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu --emit-pir "$ROOT/tests/c2/03_control_flow.c2" -o "$RV64_PIR" 2>"$TMP_DIR/rv64.err" \
+    && pir_fe_check_cross_asm "$PIRC" riscv64-unknown-linux-gnu "$RV64_PIR" "$TMP_DIR/03_rv64.s" "riscv64"; then
     echo "  PASS [cross-target riscv64-unknown-linux-gnu]"
     PASS=$((PASS + 1))
 else
     echo "  FAIL [cross-target riscv64-unknown-linux-gnu]"
-    cat "$TMP_DIR/rv64.err"
+    cat "$TMP_DIR/rv64.err" || true
     FAIL=$((FAIL + 1))
 fi
 
-echo "[c2-pir] Summary: $PASS passed, $FAIL failed"
-if [ "$FAIL" -ne 0 ]; then
-    exit 1
+echo "[c2-pir] Cross-target check (x86_64-pc-windows-msvc LLP64)..."
+WIN64_PIR="$TMP_DIR/12_win64.pir"
+if "$C2_PIR" --libdir="$C2_LIBDIR_VAL" --pirc="$PIRC" --target=x86_64-pc-windows-msvc --emit-pir "$ROOT/tests/c2/12_builtins_and_intrinsics.c2" -o "$WIN64_PIR" 2>"$TMP_DIR/win64.err" \
+    && pir_fe_check_cross_asm "$PIRC" x86_64-pc-windows-msvc "$WIN64_PIR" "$TMP_DIR/12_win64.s" "win64" \
+    && grep -q 'clz\.i32' "$WIN64_PIR"; then
+    echo "  PASS [cross-target x86_64-pc-windows-msvc LLP64]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [cross-target x86_64-pc-windows-msvc LLP64]"
+    cat "$TMP_DIR/win64.err" || true
+    FAIL=$((FAIL + 1))
 fi
+
+pir_fe_summary "c2-pir" "$PASS" "$FAIL"

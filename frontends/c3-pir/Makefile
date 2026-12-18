@@ -8,7 +8,7 @@ CC            ?= cc
 AR            ?= ar
 
 C3C_REPO      ?= https://github.com/c3lang/c3c.git
-C3C_VERSION   ?= v0.8.6
+C3C_VERSION   ?= v0.8.7
 
 HOST_OS       := $(shell uname -s)
 HOST_ARCH     := $(shell uname -m)
@@ -38,7 +38,7 @@ BIN           := bin/c3-pir
 OPT           ?= -O2
 
 C3_COMMON_FLAGS := -std=c11 $(OPT) -g \
-	-DLLVM_AVAILABLE=0 -DTB_AVAILABLE=0 \
+	-DLLVM_AVAILABLE=0 \
 	-I$(C3C_SRC)/src \
 	-I$(C3C_SRC)/dependencies/miniz \
 	-I$(C3C_SRC)/dependencies/xz \
@@ -112,6 +112,7 @@ C3_COMPILER_SRCS := \
 	src/compiler/sema_liveness.c \
 	src/compiler/sema_name_resolution.c \
 	src/compiler/sema_passes.c \
+	src/compiler/sema_static_analysis.c \
 	src/compiler/sema_stmts.c \
 	src/compiler/sema_types.c \
 	src/compiler/semantic_analyser.c \
@@ -222,9 +223,9 @@ $(FRONTEND_LIB): $(UPSTREAM_OBJS)
 
 frontend-lib: $(FRONTEND_LIB)
 
-$(BR_OBJ_DIR)/%.o: src/%.c $(BRIDGE_HDRS) $(GEN_DIR)/git_hash.h $(GEN_DIR)/docs_template.h
+$(BR_OBJ_DIR)/%.o: src/%.c $(BRIDGE_HDRS) ../common/pir_bridge_common.h $(GEN_DIR)/git_hash.h $(GEN_DIR)/docs_template.h
 	@mkdir -p $(dir $@)
-	$(CC) $(C3_COMMON_FLAGS) $(BRIDGE_WARN) -Isrc -c $< -o $@
+	$(CC) $(C3_COMMON_FLAGS) $(BRIDGE_WARN) -Isrc -I../common -c $< -o $@
 
 $(BIN): $(BRIDGE_OBJS) $(FRONTEND_LIB)
 	@mkdir -p bin

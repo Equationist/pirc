@@ -15,14 +15,26 @@ mkdir -p "$TMP_DIR"
 
 HOST_ARCH="$(uname -m)"
 HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-apple-darwin"
-elif [ "$HOST_OS" = "Darwin" ]; then
-    TARGET="x86_64-apple-darwin"
-elif [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-unknown-linux-gnu"
+if [ "$HOST_ARCH" = "arm64" ] || [ "$HOST_ARCH" = "aarch64" ]; then
+    TRIPLE_ARCH="aarch64"
+elif [ "$HOST_ARCH" = "amd64" ] || [ "$HOST_ARCH" = "x86_64" ]; then
+    TRIPLE_ARCH="x86_64"
 else
-    TARGET="x86_64-unknown-linux-gnu"
+    TRIPLE_ARCH="$HOST_ARCH"
+fi
+case "$HOST_OS" in
+    Darwin)  TARGET="${TRIPLE_ARCH}-apple-darwin" ;;
+    FreeBSD) TARGET="${TRIPLE_ARCH}-unknown-freebsd" ;;
+    OpenBSD) TARGET="${TRIPLE_ARCH}-unknown-openbsd" ;;
+    NetBSD)  TARGET="${TRIPLE_ARCH}-unknown-netbsd" ;;
+    *)       TARGET="${TRIPLE_ARCH}-unknown-linux-gnu" ;;
+esac
+
+TARGET_PAL="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')"
+if [ "$TARGET_PAL" = "posix" ]; then
+    PAL_LDFLAGS="-lpthread -lm"
+else
+    PAL_LDFLAGS="-lm"
 fi
 
 STD_SMB="$OR_DIR/build/stdlib/$TARGET/smb"
@@ -62,11 +74,11 @@ run_single_test() {
     fi
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    cc "$obj0" "$STD_LIB" -o "$bin0" -lm
+    cc "$obj0" "$STD_LIB" -o "$bin0" $PAL_LDFLAGS
     "$bin0" > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    cc "$obj2" "$STD_LIB" -o "$bin2" -lm
+    cc "$obj2" "$STD_LIB" -o "$bin2" $PAL_LDFLAGS
     "$bin2" > "$out2"
 
     if ! diff -u "$out0" "$out2"; then
@@ -144,7 +156,7 @@ mkdir -p "$SEP_DIR"
 "$PIRC" --target="$TARGET" -O2 -c "$SEP_DIR/Shapes.pir" -o "$SEP_DIR/Shapes.o"
 "$PIRC" --target="$TARGET" -O2 -c "$SEP_DIR/Circles.pir" -o "$SEP_DIR/Circles.o"
 "$PIRC" --target="$TARGET" -O2 -c "$SEP_DIR/Main08.pir" -o "$SEP_DIR/Main08.o"
-cc "$SEP_DIR/Shapes.o" "$SEP_DIR/Circles.o" "$SEP_DIR/Main08.o" "$STD_LIB" -o "$SEP_DIR/Main08" -lm
+cc "$SEP_DIR/Shapes.o" "$SEP_DIR/Circles.o" "$SEP_DIR/Main08.o" "$STD_LIB" -o "$SEP_DIR/Main08" $PAL_LDFLAGS
 "$SEP_DIR/Main08" > "$SEP_DIR/Main08.out"
 printf '%s\n' "init=100 id=7 area=48 count=101" > "$SEP_DIR/Main08.exp"
 if diff -u "$SEP_DIR/Main08.exp" "$SEP_DIR/Main08.out"; then
@@ -178,7 +190,7 @@ run_trap_test() {
     "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$pir" "$src"
     "$PIRC" --verify-hir "$pir"
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj"
-    cc "$obj" "$STD_LIB" -o "$bin" -lm
+    cc "$obj" "$STD_LIB" -o "$bin" $PAL_LDFLAGS
     if "$bin" >"$TMP_DIR/${name}.out" 2>"$TMP_DIR/${name}.err"; then
         echo "  FAIL [$name]: expected runtime trap, exited 0"
         FAIL=$((FAIL + 1))
@@ -223,7 +235,7 @@ T12_BIN="$TMP_DIR/12_stdin_in"
 "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$T12_PIR" "$ROOT/tests/oberon/12_stdin_in.Mod"
 "$PIRC" --verify-hir "$T12_PIR"
 "$PIRC" --target="$TARGET" -O2 -c "$T12_PIR" -o "$T12_OBJ"
-cc "$T12_OBJ" "$STD_LIB" -o "$T12_BIN" -lm
+cc "$T12_OBJ" "$STD_LIB" -o "$T12_BIN" $PAL_LDFLAGS
 
 printf 'a\n\nb\n' | "$T12_BIN" lines > "$TMP_DIR/12_lines.out"
 printf '%s\n' "1:[a]" "2:[]" "3:[b]" "count=3" > "$TMP_DIR/12_lines.exp"
@@ -268,10 +280,10 @@ for m in SepA SepB SepC SepNoPollute ModNameThirtyCharactersLong123 Main15; do
 done
 cc "$SEP15_DIR/SepA_o0.o" "$SEP15_DIR/SepB_o0.o" "$SEP15_DIR/SepC_o0.o" \
    "$SEP15_DIR/SepNoPollute_o0.o" "$SEP15_DIR/ModNameThirtyCharactersLong123_o0.o" \
-   "$SEP15_DIR/Main15_o0.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o0" -lm
+   "$SEP15_DIR/Main15_o0.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o0" $PAL_LDFLAGS
 cc "$SEP15_DIR/SepA_o2.o" "$SEP15_DIR/SepB_o2.o" "$SEP15_DIR/SepC_o2.o" \
    "$SEP15_DIR/SepNoPollute_o2.o" "$SEP15_DIR/ModNameThirtyCharactersLong123_o2.o" \
-   "$SEP15_DIR/Main15_o2.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o2" -lm
+   "$SEP15_DIR/Main15_o2.o" "$STD_LIB" -o "$SEP15_DIR/Main15_o2" $PAL_LDFLAGS
 "$SEP15_DIR/Main15_o0" > "$SEP15_DIR/Main15_o0.out"
 "$SEP15_DIR/Main15_o2" > "$SEP15_DIR/Main15_o2.out"
 printf '%s\n' \
@@ -638,7 +650,7 @@ EOF
 "$PIRC" --verify-hir "$TREF_DIR/UseMany.pir"
 "$PIRC" --target="$TARGET" -O2 -c "$TREF_DIR/ManyTypes.pir" -o "$TREF_DIR/ManyTypes.o"
 "$PIRC" --target="$TARGET" -O2 -c "$TREF_DIR/UseMany.pir" -o "$TREF_DIR/UseMany.o"
-cc "$TREF_DIR/ManyTypes.o" "$TREF_DIR/UseMany.o" "$STD_LIB" -o "$TREF_DIR/UseMany" -lm
+cc "$TREF_DIR/ManyTypes.o" "$TREF_DIR/UseMany.o" "$STD_LIB" -o "$TREF_DIR/UseMany" $PAL_LDFLAGS
 if [ "$("$TREF_DIR/UseMany")" = "141" ]; then
     echo "  PASS [many_types_smb] (>128 exported types SMB round-trip)"
     PASS=$((PASS + 1))
@@ -702,6 +714,166 @@ else
     cat "$MSP_PIR"
     FAIL=$((FAIL + 1))
 fi
+
+# Test 16: PAL runtime migration regressions (PirBufFile, FileExists dir, FileRename, formatting)
+run_single_test "16_pal_runtime" "$ROOT/tests/oberon/16_pal_runtime.Mod" \
+"exists_dir=ok
+bufio_large=ok
+rename_del=ok
+int=[  -2147483648][  0][42]
+hex= 1234ABCD
+real=1.5 fix=[  3.125]"
+
+# Test 16b: Unflushed stdout (no trailing newline) flushed cleanly on normal exit via __pir_os_atexit
+FLUSH_DIR="$TMP_DIR/atexit_flush"
+rm -rf "$FLUSH_DIR"
+mkdir -p "$FLUSH_DIR"
+cat > "$FLUSH_DIR/FlushExit.Mod" <<'EOF'
+MODULE FlushExit;
+  IMPORT Out;
+BEGIN
+  Out.String("flushed_on_exit")
+END FlushExit.
+EOF
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$FLUSH_DIR/FlushExit.pir" "$FLUSH_DIR/FlushExit.Mod"
+"$PIRC" --verify-hir "$FLUSH_DIR/FlushExit.pir"
+"$PIRC" --target="$TARGET" -O0 -c "$FLUSH_DIR/FlushExit.pir" -o "$FLUSH_DIR/FlushExit_o0.o"
+"$PIRC" --target="$TARGET" -O2 -c "$FLUSH_DIR/FlushExit.pir" -o "$FLUSH_DIR/FlushExit_o2.o"
+cc "$FLUSH_DIR/FlushExit_o0.o" "$STD_LIB" -o "$FLUSH_DIR/FlushExit_o0" $PAL_LDFLAGS
+cc "$FLUSH_DIR/FlushExit_o2.o" "$STD_LIB" -o "$FLUSH_DIR/FlushExit_o2" $PAL_LDFLAGS
+if [ "$("$FLUSH_DIR/FlushExit_o0")" = "flushed_on_exit" ] && [ "$("$FLUSH_DIR/FlushExit_o2")" = "flushed_on_exit" ]; then
+    echo "  PASS [16b_stdout_atexit_flush] (unflushed PirBufFile stdout flushed on normal exit)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16b_stdout_atexit_flush]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 16c: Path separator ('/' and '\') & Windows drive prefix handling in ORPir & Files
+PATH_DIR="$TMP_DIR/path_sep_drive"
+rm -rf "$PATH_DIR"
+mkdir -p "$PATH_DIR/sub"
+cat > "$PATH_DIR/dir.v1\\noext" <<'EOF'
+MODULE PathBack;
+END PathBack.
+EOF
+cat > "$PATH_DIR/C:.Mod" <<'EOF'
+MODULE PathDrvDot;
+END PathDrvDot.
+EOF
+cat > "$PATH_DIR/C:hello.Mod" <<'EOF'
+MODULE PathDrvStem;
+END PathDrvStem.
+EOF
+(
+    cd "$PATH_DIR"
+    "$OR_PIR" --target="$TARGET" --no-sym 'dir.v1\noext'
+    "$OR_PIR" --target="$TARGET" --no-sym 'C:.Mod'
+    "$OR_PIR" --target="$TARGET" --no-sym 'C:hello.Mod'
+)
+if [ -f "$PATH_DIR/dir.v1\\noext.pir" ] && [ ! -f "$PATH_DIR/dir.pir" ] \
+   && [ -f "$PATH_DIR/C:.Mod.pir" ] && [ ! -f "$PATH_DIR/C:.pir" ] \
+   && [ -f "$PATH_DIR/C:hello.pir" ]; then
+    echo "  PASS [16c_orpir_path_sep_drive] (MakeDefaultOut handles backslash & drive prefix)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16c_orpir_path_sep_drive]: unexpected outputs:"
+    ls -la "$PATH_DIR"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 16d: Files.Mod HasDirPart & JoinPath with backslash and Windows drive prefix
+cat > "$PATH_DIR/TestFilesPaths.Mod" <<'EOF'
+MODULE TestFilesPaths;
+  IMPORT Files, ORRT, Out;
+  VAR f: Files.File; r: Files.Rider;
+BEGIN
+  Files.SetOutDir("sub");
+  f := Files.New("plain.dat");
+  ASSERT(f # NIL); Files.Set(r, f, 0); Files.WriteByte(r, 1); Files.Register(f);
+  f := Files.New("C:drv.dat");
+  ASSERT(f # NIL); Files.Set(r, f, 0); Files.WriteByte(r, 2); Files.Register(f);
+  f := Files.New("a\b.dat");
+  ASSERT(f # NIL); Files.Set(r, f, 0); Files.WriteByte(r, 3); Files.Register(f);
+  ASSERT(ORRT.FileExists("sub/plain.dat") = 1);
+  ASSERT(ORRT.FileExists("C:drv.dat") = 1);
+  ASSERT(ORRT.FileExists("sub/C:drv.dat") = 0);
+  ASSERT(ORRT.FileExists("a\b.dat") = 1);
+  ASSERT(ORRT.FileExists("sub/a\b.dat") = 0);
+  Out.String("files_paths=ok"); Out.Ln
+END TestFilesPaths.
+EOF
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$PATH_DIR/TestFilesPaths.pir" "$PATH_DIR/TestFilesPaths.Mod"
+"$PIRC" --verify-hir "$PATH_DIR/TestFilesPaths.pir"
+"$PIRC" --target="$TARGET" -O2 -c "$PATH_DIR/TestFilesPaths.pir" -o "$PATH_DIR/TestFilesPaths.o"
+cc "$PATH_DIR/TestFilesPaths.o" "$STD_LIB" -o "$PATH_DIR/TestFilesPaths" $PAL_LDFLAGS
+if [ "$(cd "$PATH_DIR" && ./TestFilesPaths)" = "files_paths=ok" ]; then
+    echo "  PASS [16d_files_path_sep_drive] (Files.New/Old respect backslash & drive prefix)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16d_files_path_sep_drive]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 16e: Target frame & module global alignment clamping (no hardcoded align 8 on 16/32-bit)
+cat > "$PSZ_DIR/AlignCheck.Mod" <<'EOF'
+MODULE AlignCheck;
+  VAR g: INTEGER;
+  PROCEDURE Foo*(x: INTEGER): INTEGER;
+    VAR a: INTEGER;
+  BEGIN a := x + g; RETURN a
+  END Foo;
+BEGIN g := 7
+END AlignCheck.
+EOF
+"$OR_PIR" --target="i686-unknown-linux-gnu" --no-sym -o "$PSZ_DIR/align32.pir" "$PSZ_DIR/AlignCheck.Mod"
+"$PIRC" --verify-hir "$PSZ_DIR/align32.pir"
+if grep -q "alloca\.ptr .*, align 4" "$PSZ_DIR/align32.pir" \
+   && grep -q "___G, array(.*, i8), align 4" "$PSZ_DIR/align32.pir" \
+   && ! grep -q "align 8" "$PSZ_DIR/align32.pir"; then
+    echo "  PASS [16e_align_clamp_32] (32-bit target clamps frame & global alignment to 4)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16e_align_clamp_32]: unexpected PIR:"
+    cat "$PSZ_DIR/align32.pir"
+    FAIL=$((FAIL + 1))
+fi
+
+"$OR_PIR" --target="msp430-unknown-elf" --no-sym -o "$PSZ_DIR/align16.pir" "$PSZ_DIR/AlignCheck.Mod"
+"$PIRC" --verify-hir "$PSZ_DIR/align16.pir"
+if grep -q "alloca\.ptr .*, align 2" "$PSZ_DIR/align16.pir" \
+   && grep -q "___G, array(.*, i8), align 2" "$PSZ_DIR/align16.pir" \
+   && ! grep -q "align 8" "$PSZ_DIR/align16.pir"; then
+    echo "  PASS [16f_align_clamp_16] (16-bit target clamps frame & global alignment to 2)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16f_align_clamp_16]: unexpected PIR:"
+    cat "$PSZ_DIR/align16.pir"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 16g: --ptr-size=<N> override (new target arch, either flag order, override known arch, CLI errors)
+"$OR_PIR" --target="future32-unknown-elf" --ptr-size=4 --no-sym -o "$PSZ_DIR/future32.pir" "$PSZ_DIR/PtrSz.Mod"
+"$OR_PIR" --ptr-size=2 --target="future16-unknown-elf" --no-sym -o "$PSZ_DIR/future16.pir" "$PSZ_DIR/PtrSz.Mod"
+"$OR_PIR" --target="x86_64-unknown-linux-gnu" --ptr-size=4 --no-sym -o "$PSZ_DIR/x32ovr.pir" "$PSZ_DIR/PtrSz.Mod"
+"$OR_PIR" --ptr-size 4 --target "future32b-unknown-elf" --no-sym -o "$PSZ_DIR/future32b.pir" "$PSZ_DIR/PtrSz.Mod"
+"$PIRC" --verify-hir "$PSZ_DIR/x32ovr.pir"
+if grep -q 'const\.i32 4' "$PSZ_DIR/future32.pir" && grep -q 'align 4' "$PSZ_DIR/future32.pir" \
+   && grep -q 'const\.i32 2' "$PSZ_DIR/future16.pir" && grep -q 'align 2' "$PSZ_DIR/future16.pir" \
+   && grep -q 'const\.i32 4' "$PSZ_DIR/x32ovr.pir" && grep -q 'align 4' "$PSZ_DIR/x32ovr.pir" \
+   && grep -q 'const\.i32 4' "$PSZ_DIR/future32b.pir"; then
+    echo "  PASS [16g_ptr_size_override] (--ptr-size works for arbitrary arches & either option order)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [16g_ptr_size_override]"
+    FAIL=$((FAIL + 1))
+fi
+
+check_cli_reject "cli_ptr_size_bad3" --ptr-size=3 --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_ptr_size_zero" --ptr-size=0 --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_ptr_size_empty" --ptr-size= --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_ptr_size_alpha" --ptr-size=abc --no-sym -o "$TMP_DIR/cli.pir" "$CLI_DUMMY"
+check_cli_reject "cli_ptr_size_trailing" "$CLI_DUMMY" --ptr-size
 
 # Cross-target codegen smoke test (64-bit & 32-bit targets)
 echo "[oberon-pir] Verifying cross-target PIR emission & assembly generation..."

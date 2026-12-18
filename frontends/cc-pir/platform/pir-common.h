@@ -8,19 +8,31 @@
 #define CC_PIR_PLATFORM_COMMON_H
 
 #include "slimcc.h"
-#ifdef __APPLE__
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 static char *resolve_self_dir(void) {
   static char *cached;
   if (cached)
     return cached;
+#ifdef PATH_MAX
   char buf[PATH_MAX];
-#ifdef __APPLE__
-  uint32_t sz = sizeof(buf);
+#else
+  char buf[4096];
+#endif
+#if defined(__APPLE__)
+  uint32_t sz = (uint32_t)sizeof(buf);
   if (_NSGetExecutablePath(buf, &sz) == 0) {
-    char resolved[PATH_MAX];
+    char resolved[sizeof(buf)];
     const char *p = realpath(buf, resolved) ? resolved : buf;
     cached = strdup(dirname(strdup(p)));
     return cached;
@@ -32,8 +44,107 @@ static char *resolve_self_dir(void) {
     cached = strdup(dirname(strdup(buf)));
     return cached;
   }
+#elif defined(__FreeBSD__)
+  {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    size_t sz = sizeof(buf);
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && sz > 0) {
+      buf[sizeof(buf) - 1] = '\0';
+      char resolved[sizeof(buf)];
+      const char *p = realpath(buf, resolved) ? resolved : buf;
+      cached = strdup(dirname(strdup(p)));
+      return cached;
+    }
+  }
+  {
+    ssize_t n = readlink("/proc/curproc/file", buf, sizeof(buf) - 1);
+    if (n > 0) {
+      buf[n] = '\0';
+      cached = strdup(dirname(strdup(buf)));
+      return cached;
+    }
+  }
+#elif defined(__NetBSD__)
+#  ifdef KERN_PROC_PATHNAME
+  {
+    int mib[4] = { CTL_KERN, KERN_PROC_ARGS, -1, KERN_PROC_PATHNAME };
+    size_t sz = sizeof(buf);
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && sz > 0) {
+      buf[sizeof(buf) - 1] = '\0';
+      char resolved[sizeof(buf)];
+      const char *p = realpath(buf, resolved) ? resolved : buf;
+      cached = strdup(dirname(strdup(p)));
+      return cached;
+    }
+  }
+#  endif
+  {
+    ssize_t n = readlink("/proc/curproc/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+      buf[n] = '\0';
+      cached = strdup(dirname(strdup(buf)));
+      return cached;
+    }
+  }
+#elif defined(__DragonFly__)
+  {
+    ssize_t n = readlink("/proc/curproc/file", buf, sizeof(buf) - 1);
+    if (n > 0) {
+      buf[n] = '\0';
+      cached = strdup(dirname(strdup(buf)));
+      return cached;
+    }
+  }
+#elif defined(_WIN32)
+  {
+    DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)sizeof(buf));
+    if (n > 0 && n < (DWORD)sizeof(buf)) {
+      buf[n] = '\0';
+      char *slash = strrchr(buf, '\\');
+      char *fslash = strrchr(buf, '/');
+      if (fslash && (!slash || fslash > slash))
+        slash = fslash;
+      if (slash) {
+        *slash = '\0';
+        cached = strdup(buf);
+      } else {
+        cached = strdup(".");
+      }
+      return cached;
+    }
+  }
 #endif
-  cached = strdup(dirname(strdup(argv0)));
+#if !defined(_WIN32)
+  /* OpenBSD and generic POSIX fallback: resolve argv0 directly or via PATH. */
+  if (argv0 && argv0[0]) {
+    if (strchr(argv0, '/')) {
+      if (realpath(argv0, buf)) {
+        cached = strdup(dirname(strdup(buf)));
+        return cached;
+      }
+    } else {
+      const char *path_env = getenv("PATH");
+      if (path_env && path_env[0]) {
+        const char *p = path_env;
+        while (*p) {
+          const char *colon = strchr(p, ':');
+          size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+          char *cand = dlen ? format("%.*s/%s", (int)dlen, p, argv0)
+                            : format("./%s", argv0);
+          if (access(cand, X_OK) == 0) {
+            const char *res = realpath(cand, buf) ? buf : cand;
+            cached = strdup(dirname(strdup(res)));
+            return cached;
+          }
+          if (!colon)
+            break;
+          p = colon + 1;
+        }
+      }
+    }
+  }
+#endif
+  cached = strdup(dirname(strdup(argv0 ? argv0 : ".")));
   return cached;
 }
 
@@ -70,6 +181,34 @@ static char *resolve_slimcc_headers(void) {
   error("can't find built-in headers");
 }
 
+static const char *pir_host_os_name(void) {
+#if defined(__APPLE__)
+  return "macos";
+#elif defined(__FreeBSD__)
+  return "freebsd";
+#elif defined(__OpenBSD__)
+  return "openbsd";
+#elif defined(__NetBSD__)
+  return "netbsd";
+#elif defined(__DragonFly__)
+  return "dragonfly";
+#elif defined(_WIN32)
+  return "windows";
+#elif defined(__linux__)
+  return "linux";
+#else
+  return "unknown";
+#endif
+}
+
+static const char *pir_effective_triple(void) {
+  if (pir_tinfo.loaded && pir_tinfo.canon_triple[0])
+    return pir_tinfo.canon_triple;
+  if (opt_pir_target && opt_pir_target[0])
+    return opt_pir_target;
+  return pir_default_host_target();
+}
+
 static const char *pir_effective_os(const char *host_default) {
   if (pir_tinfo.loaded && pir_tinfo.os[0])
     return pir_tinfo.os;
@@ -84,6 +223,13 @@ static const char *pir_effective_os(const char *host_default) {
       return "freebsd";
     if (strstr(opt_pir_target, "openbsd"))
       return "openbsd";
+    if (strstr(opt_pir_target, "netbsd"))
+      return "netbsd";
+    if (strstr(opt_pir_target, "dragonfly"))
+      return "dragonfly";
+    if (strstr(opt_pir_target, "elf") || strstr(opt_pir_target, "eabi") ||
+        strstr(opt_pir_target, "none") || strstr(opt_pir_target, "wasm"))
+      return "baremetal";
   }
   return host_default;
 }
@@ -125,7 +271,7 @@ static void pir_common_init_cc1(const char *host_default) {
     define_macro("__NO_INLINE__", "1");
   } else if (strcmp(os, "freebsd") == 0) {
     define_macro("__ELF__", "1");
-    define_macro("__FreeBSD__", "1");
+    define_macro("__FreeBSD__", "14");
     define_macro("__unix__", "1");
     if (!is_iso_std)
       define_macro("unix", "1");
@@ -135,6 +281,15 @@ static void pir_common_init_cc1(const char *host_default) {
   } else if (strcmp(os, "openbsd") == 0) {
     define_macro("__ELF__", "1");
     define_macro("__OpenBSD__", "1");
+    define_macro("__unix__", "1");
+    if (!is_iso_std)
+      define_macro("unix", "1");
+    define_macro("__PIC__", "2");
+    define_macro("__pic__", "2");
+    define_macro("__NO_INLINE__", "1");
+  } else if (strcmp(os, "netbsd") == 0) {
+    define_macro("__ELF__", "1");
+    define_macro("__NetBSD__", "1");
     define_macro("__unix__", "1");
     if (!is_iso_std)
       define_macro("unix", "1");
@@ -153,8 +308,10 @@ static void pir_common_init_cc1(const char *host_default) {
 void run_assembler(const char *input, const char *output) {
   StringArray arr = {0};
   strarray_push(&arr, resolve_pirc());
-  strarray_push(&arr, "--target");
-  strarray_push(&arr, opt_pir_target);
+  if (opt_pir_target && opt_pir_target[0] && strcmp(opt_pir_target, "generic") != 0) {
+    strarray_push(&arr, "--target");
+    strarray_push(&arr, opt_pir_target);
+  }
   if (opt_pir_caps && opt_pir_caps[0]) {
     strarray_push(&arr, "--caps");
     strarray_push(&arr, opt_pir_caps);

@@ -403,7 +403,6 @@ const char *pir_scalar_type_str(PirContext *ctx, Type *t)
 		case TYPE_BF16: return "i16";
 		case TYPE_F32:  return "f32";
 		case TYPE_F64:  return "f64";
-		case TYPE_F128: return "i128";
 		case TYPE_POINTER:
 		case TYPE_FUNC_PTR:
 		case TYPE_ANYFAULT:
@@ -424,7 +423,6 @@ const char *pir_zero_scalar_lit(PirContext *ctx, Type *t)
 	if (t->type_kind == TYPE_BF16) return "0";
 	if (t->type_kind == TYPE_F32) return "f32:0x00000000";
 	if (t->type_kind == TYPE_F64) return "f64:0x0000000000000000";
-	if (t->type_kind == TYPE_F128) return "0";
 	return "0";
 }
 
@@ -501,6 +499,12 @@ const char *pir_fault_sym(PirContext *ctx, Decl *fault_decl)
 	return pir_intern(str_printf("__c3_fault_%s", pir_decl_sym(ctx, fault_decl)));
 }
 
+const char *pir_fault_slot_sym(const char *var_sym)
+{
+	if (!var_sym || !var_sym[0]) var_sym = "_anon";
+	return pir_intern(str_printf("%s__fault", var_sym));
+}
+
 static const char *build_typeid_key(PirContext *ctx, Type *t, int depth)
 {
 	if (!pir_valid_type(t) || depth > 20) return "void";
@@ -523,7 +527,6 @@ static const char *build_typeid_key(PirContext *ctx, Type *t, int depth)
 		case TYPE_BF16:    return "bfloat";
 		case TYPE_F32:     return "float";
 		case TYPE_F64:     return "double";
-		case TYPE_F128:    return "float128";
 		case TYPE_ANY:     return "any";
 		case TYPE_ANYFAULT: return "fault";
 		case TYPE_TYPEID:  return "typeid";
@@ -601,8 +604,7 @@ int pir_type_introspect_kind(Type *t)
 		case TYPE_F16:
 		case TYPE_BF16:
 		case TYPE_F32:
-		case TYPE_F64:
-		case TYPE_F128:       return INTROSPECT_TYPE_FLOAT;
+		case TYPE_F64:        return INTROSPECT_TYPE_FLOAT;
 		case TYPE_TYPEID:     return INTROSPECT_TYPE_TYPEID;
 		case TYPE_ANYFAULT:   return INTROSPECT_TYPE_ANYFAULT;
 		case TYPE_ANY:        return INTROSPECT_TYPE_ANY;
@@ -649,6 +651,39 @@ Type *pir_method_target_type(Decl *m)
 		}
 	}
 	return NULL;
+}
+
+bool pir_type_can_memcmp_eq(Type *t)
+{
+	if (!pir_valid_type(t)) return true;
+	t = pir_lower_type(t);
+	if (pir_type_is_zst(t)) return true;
+	if (pir_type_is_scalar_int(t) || pir_type_is_ptr_like(t) || pir_type_is_any(t)) return true;
+	if (pir_type_is_scalar_float(t)) return false;
+	if (t->type_kind == TYPE_SLICE) return false;
+	if (t->type_kind == TYPE_ARRAY || t->type_kind == TYPE_VECTOR || t->type_kind == TYPE_SIMD_VECTOR)
+	{
+		if (!pir_valid_type(t->array.base)) return false;
+		if (!pir_type_can_memcmp_eq(t->array.base)) return false;
+		return pir_type_size(t) == (size_t)t->array.len * pir_type_size(t->array.base);
+	}
+	if (t->type_kind == TYPE_STRUCT)
+	{
+		Decl *d = t->decl;
+		if (!d || !d->strukt.members) return true;
+		size_t total = pir_type_size(t);
+		size_t sum   = 0;
+		FOREACH(Decl *, m, d->strukt.members)
+		{
+			if (!m) continue;
+			Type *mt = pir_decl_type(m);
+			if (!pir_type_can_memcmp_eq(mt)) return false;
+			sum += pir_type_size(mt);
+		}
+		return sum == total;
+	}
+	if (t->type_kind == TYPE_UNION) return true;
+	return false;
 }
 
 /* =========================================================================
@@ -1030,6 +1065,14 @@ void pir_ensure_extern_c_func(PirContext *ctx, const char *name, const char *sig
 	pir_buf_printf(&ctx->externs_buf, " %s\n", sig_text);
 }
 
+void pir_ensure_memcmp_extern(PirContext *ctx)
+{
+	const char *ci = pir_c_int_ty(ctx);
+	char msig[128];
+	snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", ctx->iptr_ty, ci);
+	pir_ensure_extern_c_func(ctx, "memcmp", msig);
+}
+
 void pir_ensure_extern_func(PirContext *ctx, Decl *fn)
 {
 	if (!fn) return;
@@ -1077,6 +1120,17 @@ void pir_ensure_extern_global(PirContext *ctx, Decl *var)
 		pir_buf_printf(&ctx->externs_buf, ", align %zu", round_pow2_align((size_t)var->alignment));
 	}
 	pir_buf_append_char(&ctx->externs_buf, '\n');
+	if (IS_OPTIONAL(var))
+	{
+		const char *fsym = pir_fault_slot_sym(sym);
+		if (!htable_get(&ctx->emitted_externs, (void *)fsym) && !htable_get(&ctx->defined_globals, (void *)fsym))
+		{
+			htable_set(&ctx->emitted_externs, (void *)fsym, (void *)1);
+			pir_buf_printf(&ctx->externs_buf, "%s extern ", var->var.is_threadlocal ? ".tls" : ".data");
+			pir_emit_sym(&ctx->externs_buf, fsym);
+			pir_buf_printf(&ctx->externs_buf, ", ptr, align %d\n", ctx->ptr_align);
+		}
+	}
 }
 
 /* =========================================================================

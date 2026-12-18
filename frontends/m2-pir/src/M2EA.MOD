@@ -70,10 +70,10 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
   BEGIN
     IF (par^.typ^.form = Array) & par^.typ^.dyn THEN
       (* Descriptor: ptr (PtrSize) + high (4 bytes) *)
-      al := PtrSize;
+      al := TypeAlign(addrtyp);
       sz := PtrSize + 4;
     ELSIF par^.varpar THEN
-      al := PtrSize;
+      al := TypeAlign(addrtyp);
       sz := PtrSize;
     ELSE
       al := TypeAlign(par^.typ);
@@ -565,10 +565,10 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
     END;
     EnsureOpenBlock;
     p := EmitAddr(x);
-    slot := AllocFrame(PtrSize, PtrSize);
+    slot := AllocFrame(PtrSize, TypeAlign(addrtyp));
     sp := NewReg();
     EStr("    "); EReg(sp); EStr(" = ptr_add.iptr %fp, "); EInt(slot); ELn;
-    EStr("    store.ptr "); EReg(p); EStr(", "); EReg(sp); EStr(", align "); EInt(PtrSize); ELn;
+    EStr("    store.ptr "); EReg(p); EStr(", "); EReg(sp); EStr(", align "); EInt(TypeAlign(addrtyp)); ELn;
     wtab[wlev].slotOff := slot;
     wtab[wlev].recTyp := x.typ;
   END GenWith;
@@ -1322,7 +1322,8 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
               EnsureOpenBlock;
               dp := EmitAddr(p);
               r := NewReg();
-              EStr("    "); EReg(r); EStr(" = load.i16 "); EReg(dp); EStr(", align 2"); ELn;
+              EStr("    "); EReg(r); EStr(" = load.i16 "); EReg(dp);
+              EStr(", align "); EInt(TypeAlign(bitstyp)); ELn;
               IF SimpleC(x) THEN
                 li := LongVal(x);
                 IF (li < LONG(lo)) OR (li > LONG(hi)) THEN err(60); i := 0
@@ -1347,7 +1348,8 @@ IMPLEMENTATION MODULE M2EA; (* Hermann Seiler 19.4.85 / 10.6.86 / 21.3.91 *)
                   EStr("    "); EReg(r2); EStr(" = and.i16 "); EReg(r); EStr(", "); EReg(y.reg); ELn;
                 END;
               END;
-              EStr("    store.i16 "); EReg(r2); EStr(", "); EReg(dp); EStr(", align 2"); ELn;
+              EStr("    store.i16 "); EReg(r2); EStr(", "); EReg(dp);
+              EStr(", align "); EInt(TypeAlign(bitstyp)); ELn;
             ELSE err(144) END;
           END;
           p.typ := notyp;

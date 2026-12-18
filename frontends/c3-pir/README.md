@@ -6,8 +6,8 @@
 
 Mirroring `frontends/zig-pir` and `frontends/blaise-pir`, **no upstream `c3c` files are vendored or modified in this repository**:
 
-1. `frontends/c3-pir/Makefile` clones unmodified upstream `c3lang/c3c` (pinned to `C3C_VERSION`, default `v0.8.6`) into gitignored `build/upstream/c3c` (or uses `C3C_SRC=/path/to/c3c`).
-2. The pure-C11 frontend sources are compiled with `-DLLVM_AVAILABLE=0 -DTB_AVAILABLE=0` (zero LLVM or C++ dependencies) and archived into `build/libc3_frontend.a`, omitting only `src/main.c`, `src/compiler/llvm_codegen*.c`, and `src/compiler/c_codegen*.c`.
+1. `frontends/c3-pir/Makefile` clones unmodified upstream `c3lang/c3c` (pinned to `C3C_VERSION`, default `v0.8.7`) into gitignored `build/upstream/c3c` (or uses `C3C_SRC=/path/to/c3c`).
+2. The pure-C11 frontend sources are compiled with `-DLLVM_AVAILABLE=0` (zero LLVM or C++ dependencies) and archived into `build/libc3_frontend.a`, omitting only `src/main.c`, `src/compiler/llvm_codegen*.c`, and `src/compiler/c_codegen*.c`.
 3. `src/main.c` drives `c3c`'s unmodified frontend pipeline (`parse_arguments` → `compiler_init` → `compile_target`), passing the upstream C3 standard library (`build/upstream/c3c/lib`) automatically unless `--no-stdlib` is specified.
 4. `src/pir_module.c` implements `c3c`'s `BACKEND_C` entry hooks (`c_gen` / `c_codegen`) to lower semantically analyzed `Module*` trees, static data blobs + relocations, runtime type metadata (`typeid`), fault descriptors, dynamic interface dispatchers/resolvers, and `@init`/`@finalizer` hooks into portable PIR v1.0.0 HIR text.
 5. `src/pir_types.c`, `src/pir_stmt.c`, `src/pir_expr.c`, `src/pir_builtins.c`, and `src/pir_writer.c` translate C3 types, C-ABI `layout`/`byval`/`retbuf` signatures, statements, expressions, `$$builtin` intrinsics, and `.file`/`.loc` debug locations into verified PIR v1.0.0 HIR, then invoke `pirc` (and the system linker when producing executables).

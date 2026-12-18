@@ -3,17 +3,18 @@
  * SPDX-License-Identifier: MIT
  *
  * Portable strict-C99 runtime for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
- * Provides the C ABI backing for stdlib/ORRT.Mod.
+ * Provides the C ABI backing for stdlib/ORRT.Mod, built strictly on the PIR PAL
+ * (runtime/pir_os.h) and header-only buffered I/O (runtime/pir_rt_bufio.h).
  */
 
-#define _POSIX_C_SOURCE 200809L
-
-#include <ctype.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../../runtime/pir_rt_bufio.h"
 
 #define OR_MAX_FILES 64
 
@@ -62,8 +63,45 @@ float OR__ORRT__Ln(float x);
 
 static int g_argc = 0;
 static char **g_argv = NULL;
-static FILE *g_files[OR_MAX_FILES];
-static uint8_t g_file_mode[OR_MAX_FILES]; /* 0 = none, 1 = read, 2 = write */
+static int g_stdio_inited = 0;
+static PirBufFile g_stdin;
+static PirBufFile g_stdout;
+static PirBufFile g_stderr;
+static PirBufFile *g_files[OR_MAX_FILES];
+static uint8_t g_file_writable[OR_MAX_FILES];
+
+static void or_flush_all(void) {
+    if (!g_stdio_inited) return;
+    (void)pir_bf_flush(&g_stdout);
+    (void)pir_bf_flush(&g_stderr);
+    for (int32_t i = 1; i < OR_MAX_FILES; i++) {
+        if (g_files[i] != NULL) {
+            (void)pir_bf_flush(g_files[i]);
+        }
+    }
+}
+
+static void or_ensure_stdio(void) {
+    if (!g_stdio_inited) {
+        pir_bf_init_fd(&g_stdin, PIR_FD_STDIN, 0);
+        pir_bf_init_fd(&g_stdout, PIR_FD_STDOUT, 0);
+        pir_bf_init_fd(&g_stderr, PIR_FD_STDERR, 0);
+        g_stdio_inited = 1;
+        (void)__pir_os_atexit(or_flush_all);
+    }
+}
+
+static int or_is_space(int32_t c) {
+    return (c == ' ' || c == '\t' || c == '\n' ||
+            c == '\r' || c == '\v' || c == '\f');
+}
+
+static void or_write_err_cstr(const char *s) {
+    or_ensure_stdio();
+    if (s != NULL) {
+        (void)pir_bf_puts(&g_stderr, s);
+    }
+}
 
 static char *or_dup_cstr(const char *src, int32_t cap) {
     size_t max_len = (cap > 0) ? (size_t)cap : 0u;
@@ -73,7 +111,7 @@ static char *or_dup_cstr(const char *src, int32_t cap) {
             n++;
         }
     }
-    char *dst = (char *)malloc(n + 1u);
+    char *dst = (char *)__pir_os_alloc((int64_t)n + 1);
     if (dst == NULL) return NULL;
     if (n > 0u) memcpy(dst, src, n);
     dst[n] = '\0';
@@ -93,6 +131,18 @@ static int32_t or_c_to_str(const char *src, char *dst, int32_t len) {
     return (int32_t)slen;
 }
 
+static void or_write_str_buf(PirBufFile *bf, const char *s, int32_t s_len) {
+    if (s == NULL || s_len <= 0) return;
+    size_t max_len = (size_t)s_len;
+    size_t n = 0u;
+    while (n < max_len && s[n] != '\0') {
+        n++;
+    }
+    if (n > 0u) {
+        (void)pir_bf_write(bf, s, (int64_t)n);
+    }
+}
+
 void OR__ORRT__init(void) {
     /* Runtime module initializer (no-op; OR__ORRT__Init called from main). */
 }
@@ -105,21 +155,27 @@ void OR__ORRT__Init(int32_t argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
     memset(g_files, 0, sizeof(g_files));
-    memset(g_file_mode, 0, sizeof(g_file_mode));
+    memset(g_file_writable, 0, sizeof(g_file_writable));
+    or_ensure_stdio();
 }
 
 void OR__ORRT__Halt(int32_t code) {
-    fflush(stdout);
-    fflush(stderr);
-    exit((int)code);
+    or_flush_all();
+    __pir_os_exit(code);
 }
 
 void OR__ORRT__Trap(int32_t trapno, int32_t pos) {
-    fflush(stdout);
-    fprintf(stderr, "oberon-pir runtime trap %ld at pos %ld\n",
-            (long)trapno, (long)pos);
-    fflush(stderr);
-    exit(1);
+    char msg[96];
+    or_ensure_stdio();
+    (void)pir_bf_flush(&g_stdout);
+    int n = snprintf(msg, sizeof(msg), "oberon-pir runtime trap %ld at pos %ld\n",
+                     (long)trapno, (long)pos);
+    if (n > 0) {
+        size_t len = ((size_t)n < sizeof(msg)) ? (size_t)n : (sizeof(msg) - 1u);
+        (void)pir_bf_write(&g_stderr, msg, (int64_t)len);
+    }
+    (void)pir_bf_flush(&g_stderr);
+    __pir_os_exit(1);
 }
 
 int32_t OR__ORRT__ArgCount(void) {
@@ -135,31 +191,49 @@ int32_t OR__ORRT__GetArg(int32_t idx, char *buf, int32_t buf_len) {
 }
 
 void *OR__ORRT__Alloc(int32_t size) {
+    char msg[96];
     if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX - 16u) {
-        fprintf(stderr, "oberon-pir runtime: invalid allocation size (%ld bytes)\n", (long)size);
-        exit(1);
+        (void)snprintf(msg, sizeof(msg),
+                       "oberon-pir runtime: invalid allocation size (%ld bytes)\n",
+                       (long)size);
+        or_write_err_cstr(msg);
+        or_flush_all();
+        __pir_os_exit(1);
     }
     size_t n = (size > 0) ? (size_t)size : 1u;
-    void *p = calloc(1u, n);
+    void *p = __pir_os_calloc(1, (int64_t)n);
     if (p == NULL) {
-        fprintf(stderr, "oberon-pir runtime: out of memory (%lu bytes)\n", (unsigned long)n);
-        exit(1);
+        (void)snprintf(msg, sizeof(msg),
+                       "oberon-pir runtime: out of memory (%lu bytes)\n",
+                       (unsigned long)n);
+        or_write_err_cstr(msg);
+        or_flush_all();
+        __pir_os_exit(1);
     }
     return p;
 }
 
 void *OR__ORRT__New(int32_t size, void *td) {
+    char msg[96];
     /* Reserve a 16-byte aligned header; place the type descriptor pointer
      * directly before the returned record address at (ret - sizeof(void*)). */
     if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX - 16u) {
-        fprintf(stderr, "oberon-pir runtime: invalid record size (%ld bytes)\n", (long)size);
-        exit(1);
+        (void)snprintf(msg, sizeof(msg),
+                       "oberon-pir runtime: invalid record size (%ld bytes)\n",
+                       (long)size);
+        or_write_err_cstr(msg);
+        or_flush_all();
+        __pir_os_exit(1);
     }
     size_t body = (size > 0) ? (size_t)size : 1u;
-    unsigned char *raw = (unsigned char *)calloc(1u, 16u + body);
+    unsigned char *raw = (unsigned char *)__pir_os_calloc(1, (int64_t)(16u + body));
     if (raw == NULL) {
-        fprintf(stderr, "oberon-pir runtime: out of memory (%lu bytes)\n", (unsigned long)body);
-        exit(1);
+        (void)snprintf(msg, sizeof(msg),
+                       "oberon-pir runtime: out of memory (%lu bytes)\n",
+                       (unsigned long)body);
+        or_write_err_cstr(msg);
+        or_flush_all();
+        __pir_os_exit(1);
     }
     unsigned char *ret = raw + 16u;
     memcpy(ret - sizeof(void *), &td, sizeof(void *));
@@ -167,64 +241,134 @@ void *OR__ORRT__New(int32_t size, void *td) {
 }
 
 void OR__ORRT__Free(void *p) {
-    free(p);
+    __pir_os_free(p);
 }
 
 void OR__ORRT__WriteChar(uint8_t ch) {
-    putchar((int)ch);
+    or_ensure_stdio();
+    (void)pir_bf_putc(&g_stdout, (int32_t)ch);
 }
 
 void OR__ORRT__WriteErrChar(uint8_t ch) {
-    fputc((int)ch, stderr);
+    or_ensure_stdio();
+    (void)pir_bf_putc(&g_stderr, (int32_t)ch);
 }
 
 void OR__ORRT__WriteLn(void) {
-    putchar('\n');
-    fflush(stdout);
+    or_ensure_stdio();
+    (void)pir_bf_putc(&g_stdout, '\n');
+    (void)pir_bf_flush(&g_stdout);
 }
 
 void OR__ORRT__WriteErrLn(void) {
-    fputc('\n', stderr);
-    fflush(stderr);
+    or_ensure_stdio();
+    (void)pir_bf_putc(&g_stderr, '\n');
+    (void)pir_bf_flush(&g_stderr);
 }
 
 void OR__ORRT__WriteStr(const char *s, int32_t s_len) {
-    size_t n = (s_len > 0) ? (size_t)s_len : 0u;
-    for (size_t i = 0; i < n && s[i] != '\0'; i++) {
-        putchar((unsigned char)s[i]);
-    }
+    or_ensure_stdio();
+    or_write_str_buf(&g_stdout, s, s_len);
 }
 
 void OR__ORRT__WriteErrStr(const char *s, int32_t s_len) {
-    size_t n = (s_len > 0) ? (size_t)s_len : 0u;
-    for (size_t i = 0; i < n && s[i] != '\0'; i++) {
-        fputc((unsigned char)s[i], stderr);
-    }
+    or_ensure_stdio();
+    or_write_str_buf(&g_stderr, s, s_len);
 }
 
 void OR__ORRT__WriteInt(int32_t v, int32_t width) {
-    int w = (width > 0) ? (int)width : 0;
-    printf("%*ld", w, (long)v);
+    char rev[16];
+    char out[16];
+    int n = 0;
+    int pos = 0;
+    uint32_t mag;
+
+    or_ensure_stdio();
+    if (v < 0) {
+        out[pos++] = '-';
+        mag = (uint32_t)(-(int64_t)v);
+    } else {
+        mag = (uint32_t)v;
+    }
+    if (mag == 0u) {
+        rev[n++] = '0';
+    } else {
+        while (mag > 0u) {
+            rev[n++] = (char)('0' + (mag % 10u));
+            mag /= 10u;
+        }
+    }
+    while (n > 0) {
+        out[pos++] = rev[--n];
+    }
+    int pad = (width > pos) ? (int)(width - pos) : 0;
+    while (pad > 0) {
+        (void)pir_bf_putc(&g_stdout, ' ');
+        pad--;
+    }
+    (void)pir_bf_write(&g_stdout, out, (int64_t)pos);
 }
 
 void OR__ORRT__WriteHex(int32_t v) {
-    printf(" %08lX", (unsigned long)(uint32_t)v);
+    static const char hex[] = "0123456789ABCDEF";
+    char buf[9];
+    uint32_t u = (uint32_t)v;
+
+    or_ensure_stdio();
+    buf[0] = ' ';
+    for (int i = 0; i < 8; i++) {
+        buf[1 + i] = hex[(u >> (28 - 4 * i)) & 0xFu];
+    }
+    (void)pir_bf_write(&g_stdout, buf, 9);
 }
 
 void OR__ORRT__WriteReal(float v, int32_t width) {
+    char stack_buf[128];
     int w = (width > 0) ? (int)width : 0;
-    printf("%*g", w, (double)v);
+
+    or_ensure_stdio();
+    int n = snprintf(stack_buf, sizeof(stack_buf), "%*g", w, (double)v);
+    if (n < 0) return;
+    if ((size_t)n < sizeof(stack_buf)) {
+        (void)pir_bf_write(&g_stdout, stack_buf, (int64_t)n);
+    } else {
+        char *dyn = (char *)__pir_os_alloc((int64_t)n + 1);
+        if (dyn != NULL) {
+            int n2 = snprintf(dyn, (size_t)n + 1u, "%*g", w, (double)v);
+            if (n2 > 0) {
+                (void)pir_bf_write(&g_stdout, dyn, (int64_t)n2);
+            }
+            __pir_os_free(dyn);
+        }
+    }
 }
 
 void OR__ORRT__WriteRealFix(float v, int32_t width, int32_t frac) {
+    char stack_buf[128];
     int w = (width > 0) ? (int)width : 0;
     int f = (frac >= 0) ? (int)frac : 0;
-    printf("%*.*f", w, f, (double)v);
+
+    or_ensure_stdio();
+    int n = snprintf(stack_buf, sizeof(stack_buf), "%*.*f", w, f, (double)v);
+    if (n < 0) return;
+    if ((size_t)n < sizeof(stack_buf)) {
+        (void)pir_bf_write(&g_stdout, stack_buf, (int64_t)n);
+    } else {
+        char *dyn = (char *)__pir_os_alloc((int64_t)n + 1);
+        if (dyn != NULL) {
+            int n2 = snprintf(dyn, (size_t)n + 1u, "%*.*f", w, f, (double)v);
+            if (n2 > 0) {
+                (void)pir_bf_write(&g_stdout, dyn, (int64_t)n2);
+            }
+            __pir_os_free(dyn);
+        }
+    }
 }
 
 int32_t OR__ORRT__ReadChar(uint8_t *ch) {
-    int c = getchar();
-    if (c == EOF) {
+    or_ensure_stdio();
+    int32_t c = pir_bf_getc(&g_stdin);
+    if (c < 0) {
         if (ch != NULL) *ch = 0;
         return 0;
     }
@@ -233,19 +377,21 @@ int32_t OR__ORRT__ReadChar(uint8_t *ch) {
 }
 
 int32_t OR__ORRT__ReadInt(int32_t *v) {
-    int c;
-    while ((c = getchar()) != EOF && isspace((unsigned char)c)) {
+    int32_t c;
+
+    or_ensure_stdio();
+    while ((c = pir_bf_getc(&g_stdin)) >= 0 && or_is_space(c)) {
         /* skip leading whitespace */
     }
-    if (c == EOF) return 0;
+    if (c < 0) return 0;
 
     int neg = 0;
     if (c == '+' || c == '-') {
         neg = (c == '-');
-        c = getchar();
+        c = pir_bf_getc(&g_stdin);
     }
     if (c < '0' || c > '9') {
-        if (c != EOF) (void)ungetc(c, stdin);
+        if (c >= 0) (void)pir_bf_ungetc(&g_stdin, c);
         return 0;
     }
 
@@ -261,9 +407,9 @@ int32_t OR__ORRT__ReadInt(int32_t *v) {
                 acc = acc * 10u + d;
             }
         }
-        c = getchar();
+        c = pir_bf_getc(&g_stdin);
     }
-    if (c != EOF) (void)ungetc(c, stdin);
+    if (c >= 0) (void)pir_bf_ungetc(&g_stdin, c);
     if (overflow) return 0;
 
     int32_t res;
@@ -280,129 +426,117 @@ int32_t OR__ORRT__ReadInt(int32_t *v) {
     return 1;
 }
 
-static int32_t alloc_fd(FILE *fp) {
+static int32_t alloc_fd(PirBufFile *bf, uint8_t writable) {
     for (int32_t i = 1; i < OR_MAX_FILES; i++) {
         if (g_files[i] == NULL) {
-            g_files[i] = fp;
-            g_file_mode[i] = 0u;
+            g_files[i] = bf;
+            g_file_writable[i] = writable;
             return i;
         }
     }
     return -1;
 }
 
-int32_t OR__ORRT__FileOpenRead(const char *name, int32_t name_len) {
+static int32_t or_file_open_common(const char *name, int32_t name_len,
+                                   int32_t flags, int32_t mode,
+                                   uint8_t writable) {
     char *path = or_dup_cstr(name, name_len);
     if (path == NULL) return -1;
-    FILE *fp = fopen(path, "rb");
-    free(path);
-    if (fp == NULL) return -1;
-    int32_t fd = alloc_fd(fp);
+    PirBufFile *bf = (PirBufFile *)__pir_os_alloc((int64_t)sizeof(PirBufFile));
+    if (bf == NULL) {
+        __pir_os_free(path);
+        return -1;
+    }
+    int32_t rc = pir_bf_open(bf, path, flags, mode);
+    __pir_os_free(path);
+    if (rc < 0) {
+        __pir_os_free(bf);
+        return -1;
+    }
+    int32_t fd = alloc_fd(bf, writable);
     if (fd < 0) {
-        fclose(fp);
+        (void)pir_bf_close(bf);
+        __pir_os_free(bf);
         return -1;
     }
     return fd;
 }
 
+int32_t OR__ORRT__FileOpenRead(const char *name, int32_t name_len) {
+    return or_file_open_common(name, name_len, PIR_O_RDONLY, 0, 0u);
+}
+
 int32_t OR__ORRT__FileOpenWrite(const char *name, int32_t name_len) {
-    char *path = or_dup_cstr(name, name_len);
-    if (path == NULL) return -1;
-    FILE *fp = fopen(path, "w+b");
-    free(path);
-    if (fp == NULL) return -1;
-    int32_t fd = alloc_fd(fp);
-    if (fd < 0) {
-        fclose(fp);
-        return -1;
-    }
-    return fd;
+    return or_file_open_common(name, name_len,
+                               PIR_O_RDWR | PIR_O_CREAT | PIR_O_TRUNC, 0666, 1u);
 }
 
 int32_t OR__ORRT__FileClose(int32_t fd) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
-    int rc = fclose(g_files[fd]);
+    int32_t rc = pir_bf_close(g_files[fd]);
+    __pir_os_free(g_files[fd]);
     g_files[fd] = NULL;
-    g_file_mode[fd] = 0u;
-    return (rc == 0) ? 0 : -1;
+    g_file_writable[fd] = 0u;
+    return (rc == PIR_OK) ? 0 : -1;
 }
 
 int32_t OR__ORRT__FileDelete(const char *name, int32_t name_len) {
     char *path = or_dup_cstr(name, name_len);
     if (path == NULL) return -1;
-    int rc = remove(path);
-    free(path);
-    return (rc == 0) ? 0 : -1;
+    int32_t rc = __pir_os_path_unlink(path);
+    __pir_os_free(path);
+    return (rc == PIR_OK) ? 0 : -1;
 }
 
 int32_t OR__ORRT__FileReadByte(int32_t fd) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
-    if (g_file_mode[fd] == 2u) {
-        if (fseek(g_files[fd], 0L, SEEK_CUR) != 0) return -1;
-    }
-    g_file_mode[fd] = 1u;
-    int c = fgetc(g_files[fd]);
-    if (c == EOF) return -1;
-    return (int32_t)(c & 0xFF);
+    int32_t c = pir_bf_getc(g_files[fd]);
+    if (c < 0) return -1;
+    return c & 0xFF;
 }
 
 int32_t OR__ORRT__FileWriteByte(int32_t fd, int32_t b) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
-    if (g_file_mode[fd] == 1u) {
-        if (fseek(g_files[fd], 0L, SEEK_CUR) != 0) return -1;
-    }
-    g_file_mode[fd] = 2u;
-    return (fputc((int)(b & 0xFF), g_files[fd]) == EOF) ? -1 : 0;
+    if (!g_file_writable[fd]) return -1;
+    return (pir_bf_putc(g_files[fd], b & 0xFF) < 0) ? -1 : 0;
 }
 
 int32_t OR__ORRT__FileWriteBuf(int32_t fd, const void *buf, int32_t len) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
+    if (!g_file_writable[fd]) return -1;
     if (len < 0 || (len > 0 && buf == NULL)) return -1;
     if (len == 0) return 0;
-    if (g_file_mode[fd] == 1u) {
-        if (fseek(g_files[fd], 0L, SEEK_CUR) != 0) return -1;
-    }
-    g_file_mode[fd] = 2u;
-    size_t w = fwrite(buf, 1u, (size_t)len, g_files[fd]);
-    return (w == (size_t)len) ? 0 : -1;
+    int64_t w = pir_bf_write(g_files[fd], buf, (int64_t)len);
+    return (w == (int64_t)len) ? 0 : -1;
 }
 
 int32_t OR__ORRT__FileGetPos(int32_t fd) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
-    long p = ftell(g_files[fd]);
-    if (p < 0 || (uint64_t)p > (uint64_t)INT32_MAX) return -1;
+    int64_t p = pir_bf_tell(g_files[fd]);
+    if (p < 0 || p > (int64_t)INT32_MAX) return -1;
     return (int32_t)p;
 }
 
 int32_t OR__ORRT__FileSetPos(int32_t fd, int32_t pos) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
     if (pos < 0) pos = 0;
-    if (fseek(g_files[fd], (long)pos, SEEK_SET) != 0) return -1;
-    g_file_mode[fd] = 0u;
-    return 0;
+    int64_t r = pir_bf_seek(g_files[fd], (int64_t)pos, PIR_SEEK_SET);
+    return (r < 0) ? -1 : 0;
 }
 
 int32_t OR__ORRT__FileLength(int32_t fd) {
     if (fd <= 0 || fd >= OR_MAX_FILES || g_files[fd] == NULL) return -1;
-    FILE *fp = g_files[fd];
-    long cur = ftell(fp);
-    if (cur < 0) return -1;
-    if (fseek(fp, 0L, SEEK_END) != 0) return -1;
-    long end = ftell(fp);
-    (void)fseek(fp, cur, SEEK_SET);
-    g_file_mode[fd] = 0u;
-    if (end < 0 || (uint64_t)end > (uint64_t)INT32_MAX) return -1;
+    int64_t end = pir_bf_size(g_files[fd]);
+    if (end < 0 || end > (int64_t)INT32_MAX) return -1;
     return (int32_t)end;
 }
 
 int32_t OR__ORRT__FileExists(const char *name, int32_t name_len) {
     char *path = or_dup_cstr(name, name_len);
     if (path == NULL) return 0;
-    FILE *fp = fopen(path, "rb");
-    free(path);
-    if (fp == NULL) return 0;
-    fclose(fp);
-    return 1;
+    int32_t ex = __pir_os_path_exists(path);
+    __pir_os_free(path);
+    return (ex == 1) ? 1 : 0;
 }
 
 int32_t OR__ORRT__FileRename(const char *oldn, int32_t old_len,
@@ -410,14 +544,14 @@ int32_t OR__ORRT__FileRename(const char *oldn, int32_t old_len,
     char *p1 = or_dup_cstr(oldn, old_len);
     char *p2 = or_dup_cstr(newn, new_len);
     if (p1 == NULL || p2 == NULL) {
-        free(p1);
-        free(p2);
+        __pir_os_free(p1);
+        __pir_os_free(p2);
         return -1;
     }
-    int rc = rename(p1, p2);
-    free(p1);
-    free(p2);
-    return (rc == 0) ? 0 : -1;
+    int32_t rc = __pir_os_path_rename(p1, p2);
+    __pir_os_free(p1);
+    __pir_os_free(p2);
+    return (rc == PIR_OK) ? 0 : -1;
 }
 
 int32_t OR__ORRT__RealToBits(float r) {

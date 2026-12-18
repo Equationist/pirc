@@ -14,16 +14,15 @@ RT_LIB="$F77_DIR/build/libf77rt.a"
 TMP_DIR="$F77_DIR/build/test_out"
 mkdir -p "$TMP_DIR"
 
-HOST_ARCH="$(uname -m)"
-HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-apple-darwin"
-elif [ "$HOST_OS" = "Darwin" ]; then
-    TARGET="x86_64-apple-darwin"
-elif [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-unknown-linux-gnu"
+TARGET_INFO="$("$PIRC" --print-target-info)"
+TARGET="${TARGET:-$(printf '%s\n' "$TARGET_INFO" | sed -n 's/^triple=//p')}"
+TARGET_PAL="$(printf '%s\n' "$TARGET_INFO" | sed -n 's/^pal=//p')"
+if [ "$TARGET_PAL" = "posix" ]; then
+    PAL_LIBS="-lm -lpthread"
+elif [ "$TARGET_PAL" = "win32" ]; then
+    PAL_LIBS="-lm"
 else
-    TARGET="x86_64-unknown-linux-gnu"
+    PAL_LIBS=""
 fi
 
 PASS=0
@@ -64,15 +63,15 @@ run_single_test() {
     fi
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    ${CC:-cc} "$obj0" "$RT_LIB" -lm -o "$bin0"
+    ${CC:-cc} "$obj0" "$RT_LIB" $PAL_LIBS -o "$bin0"
     (cd "$TMP_DIR" && "$bin0") > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    ${CC:-cc} "$obj2" "$RT_LIB" -lm -o "$bin2"
+    ${CC:-cc} "$obj2" "$RT_LIB" $PAL_LIBS -o "$bin2"
     (cd "$TMP_DIR" && "$bin2") > "$out2"
 
     "$PIRC" --target="$TARGET" -O3 -c "$pir" -o "$obj3"
-    ${CC:-cc} "$obj3" "$RT_LIB" -lm -o "$bin3"
+    ${CC:-cc} "$obj3" "$RT_LIB" $PAL_LIBS -o "$bin3"
     (cd "$TMP_DIR" && "$bin3") > "$out3"
 
     if ! diff -u "$out0" "$out2"; then
@@ -317,7 +316,7 @@ echo "  CHECK [11_multi_tu]: separate compilation with COMMON + BLOCK DATA..."
 "$PIRC" --verify-hir "$TMP_DIR/mtu_lib.pir"
 "$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/mtu_main.pir" -o "$TMP_DIR/mtu_main.o"
 "$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/mtu_lib.pir" -o "$TMP_DIR/mtu_lib.o"
-${CC:-cc} "$TMP_DIR/mtu_main.o" "$TMP_DIR/mtu_lib.o" "$RT_LIB" -lm -o "$TMP_DIR/mtu_bin"
+${CC:-cc} "$TMP_DIR/mtu_main.o" "$TMP_DIR/mtu_lib.o" "$RT_LIB" $PAL_LIBS -o "$TMP_DIR/mtu_bin"
 "$TMP_DIR/mtu_bin" > "$TMP_DIR/mtu.out"
 printf 'multitu:  20.0  14\n' > "$TMP_DIR/mtu.exp"
 if diff -u "$TMP_DIR/mtu.exp" "$TMP_DIR/mtu.out"; then
@@ -333,7 +332,7 @@ echo "  CHECK [12_bounds_check]: -C catches out-of-bounds subscript..."
 "$F77_PIR" --target="$TARGET" -C -o "$TMP_DIR/12_oob.pir" "$ROOT/tests/f77/12_bounds_check.f"
 "$PIRC" --verify-hir "$TMP_DIR/12_oob.pir"
 "$PIRC" --target="$TARGET" -O2 -c "$TMP_DIR/12_oob.pir" -o "$TMP_DIR/12_oob.o"
-${CC:-cc} "$TMP_DIR/12_oob.o" "$RT_LIB" -lm -o "$TMP_DIR/12_oob"
+${CC:-cc} "$TMP_DIR/12_oob.o" "$RT_LIB" $PAL_LIBS -o "$TMP_DIR/12_oob"
 if "$TMP_DIR/12_oob" >/dev/null 2>"$TMP_DIR/12_oob.err"; then
     echo "  FAIL [12_bounds_check]: expected non-zero exit on OOB subscript"
     FAIL=$((FAIL + 1))
@@ -612,6 +611,107 @@ fi
 
 if [ "$XT_OK" -eq 1 ]; then
     echo "  PASS [24_cross_target_abi] (rv32/i386 align 4, s390x/rv64 signext, unaligned COMMON --interp)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# PAL temp-file / TMPDIR-TEMP / 8-bit, 16-bit, 32-bit, 64-bit target-agnostic alignment checks
+echo "  CHECK [26_pal_and_target_agnostic]: PAL scratch/TMPDIR/TEMP + 8/16/32/64-bit target alignments..."
+PAL_DIR="$TMP_DIR/pal_check"
+rm -rf "$PAL_DIR"
+mkdir -p "$PAL_DIR/custom_tmpdir" "$PAL_DIR/custom_temp" "$PAL_DIR/rt_tmp"
+
+cat > "$PAL_DIR/blocks.f" <<'FEOF'
+      SUBROUTINE BLKS(U)
+      INTEGER U
+      COMMON /CBLK/ A, B
+      DOUBLE PRECISION A, B
+      INTEGER E1(2), E2
+      EQUIVALENCE (E1(1), E2)
+      DATA E1 /11, 22/
+      A = 1.5D0
+      B = 2.5D0
+      WRITE(U, '(2I4)') E2, E1(2)
+      END
+FEOF
+
+cat > "$PAL_DIR/pal_scratch.f" <<'FEOF'
+      PROGRAM PALSCR
+      INTEGER I, IOS
+      LOGICAL EX
+      OPEN(UNIT=41, STATUS='SCRATCH', FORM='FORMATTED')
+      WRITE(41, '(I4)') 123
+      WRITE(41, '(I4)') 456
+      BACKSPACE 41
+      READ(41, '(I4)') I
+      WRITE(*, '(A,I4)') 'SCR:', I
+      CLOSE(41)
+      OPEN(UNIT=42, FILE='pal_new_test.dat', STATUS='NEW')
+      WRITE(42, '(I4)') 789
+      ENDFILE 42
+      CLOSE(42)
+      OPEN(UNIT=43, FILE='pal_new_test.dat', STATUS='NEW', IOSTAT=IOS)
+      INQUIRE(FILE='pal_new_test.dat', EXIST=EX)
+      WRITE(*, '(A,L2,L2)') 'NEW:', (IOS .NE. 0), EX
+      OPEN(UNIT=44, FILE='pal_new_test.dat', STATUS='OLD')
+      CLOSE(44, STATUS='DELETE')
+      INQUIRE(FILE='pal_new_test.dat', EXIST=EX)
+      WRITE(*, '(A,L2)') 'DEL:', EX
+      END
+FEOF
+
+PAL_OK=1
+# 1. Verify TMPDIR and TEMP env handling (and clean temp dir removal)
+if ! env TMPDIR="$PAL_DIR/custom_tmpdir" "$F77_PIR" --target="$TARGET" -o "$PAL_DIR/t1.pir" "$PAL_DIR/blocks.f" </dev/null >/dev/null 2>"$PAL_DIR/pal.err" \
+   || ! "$PIRC" --verify-hir "$PAL_DIR/t1.pir" >/dev/null 2>>"$PAL_DIR/pal.err" \
+   || [ -n "$(ls -A "$PAL_DIR/custom_tmpdir")" ]; then
+    echo "  FAIL [26_pal_and_target_agnostic]: TMPDIR handling or temp cleanup failed"
+    cat "$PAL_DIR/pal.err"
+    PAL_OK=0
+fi
+
+if ! env -u TMPDIR TEMP="$PAL_DIR/custom_temp" "$F77_PIR" -o "$PAL_DIR/t2.pir" "$PAL_DIR/blocks.f" </dev/null >/dev/null 2>"$PAL_DIR/pal.err" \
+   || ! "$PIRC" --verify-hir "$PAL_DIR/t2.pir" >/dev/null 2>>"$PAL_DIR/pal.err" \
+   || [ -n "$(ls -A "$PAL_DIR/custom_temp")" ]; then
+    echo "  FAIL [26_pal_and_target_agnostic]: TEMP fallback or no---target probing failed"
+    cat "$PAL_DIR/pal.err"
+    PAL_OK=0
+fi
+
+# 2. Verify target-agnostic alignment clamping across 8-bit, 16-bit, 32-bit, and 64-bit targets
+for spec in "avr-unknown-none:1:align (2|4|8)" "msp430-unknown-none:2:align (4|8)" "i386-unknown-linux-gnu:4:align 8" "x86_64-pc-windows-msvc:8:NOMATCH_SENTINEL"; do
+    tgt="${spec%%:*}"
+    rest="${spec#*:}"
+    want_al="${rest%%:*}"
+    forbid_re="${rest#*:}"
+    out_pir="$PAL_DIR/blk_${tgt}.pir"
+    if ! "$F77_PIR" --target="$tgt" -o "$out_pir" "$PAL_DIR/blocks.f" </dev/null >/dev/null 2>"$PAL_DIR/pal.err" \
+       || ! grep -q "cblk_, align ${want_al}" "$out_pir" \
+       || grep -qE "$forbid_re" "$out_pir" \
+       || ! "$PIRC" --verify-hir "$out_pir" >/dev/null 2>>"$PAL_DIR/pal.err"; then
+        echo "  FAIL [26_pal_and_target_agnostic]: alignment check failed for $tgt (expected align $want_al)"
+        cat "$PAL_DIR/pal.err"
+        PAL_OK=0
+    fi
+done
+
+# 3. Verify PAL-backed SCRATCH auto-unlink + NEW O_EXCL + ENDFILE + CLOSE(DELETE) + INQUIRE
+"$F77_PIR" --target="$TARGET" -o "$PAL_DIR/pal_scratch.pir" "$PAL_DIR/pal_scratch.f"
+"$PIRC" --verify-hir "$PAL_DIR/pal_scratch.pir"
+"$PIRC" --target="$TARGET" -O2 -c "$PAL_DIR/pal_scratch.pir" -o "$PAL_DIR/pal_scratch.o"
+${CC:-cc} "$PAL_DIR/pal_scratch.o" "$RT_LIB" $PAL_LIBS -o "$PAL_DIR/pal_scratch"
+(cd "$PAL_DIR" && env TMPDIR="$PAL_DIR/rt_tmp" "$PAL_DIR/pal_scratch") > "$PAL_DIR/pal_scratch.out"
+printf 'SCR: 456\nNEW: T T\nDEL: F\n' > "$PAL_DIR/pal_scratch.exp"
+if ! diff -u "$PAL_DIR/pal_scratch.exp" "$PAL_DIR/pal_scratch.out" \
+   || [ -n "$(ls -A "$PAL_DIR/rt_tmp")" ]; then
+    echo "  FAIL [26_pal_and_target_agnostic]: PAL scratch/NEW/DELETE runtime check failed or leaked temp file"
+    ls -la "$PAL_DIR/rt_tmp"
+    PAL_OK=0
+fi
+
+if [ "$PAL_OK" -eq 1 ]; then
+    echo "  PASS [26_pal_and_target_agnostic] (PAL scratch auto-unlink, TMPDIR/TEMP, avr/msp430/i386/win64 aligns)"
     PASS=$((PASS + 1))
 else
     FAIL=$((FAIL + 1))

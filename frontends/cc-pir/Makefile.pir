@@ -12,6 +12,7 @@ TARGET_OS ?= $(shell uname -s)
 ifeq ($(TARGET_OS),Darwin)
 PLAT_SRC := platform/macos-arm64-pir.c
 else
+# Linux, FreeBSD, OpenBSD, NetBSD, DragonFly, and other POSIX hosts.
 PLAT_SRC := platform/linux-pir.c
 endif
 
@@ -34,4 +35,4 @@ cc-pir: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS)
 
 clean:
-	rm -f cc-pir $(OBJS)
+	rm -f cc-pir *.pir.o platform/*.pir.o

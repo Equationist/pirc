@@ -207,6 +207,7 @@ PIRC_OS=""
 PIRC_PAL=""
 PIRC_RT_PAL=""
 while IFS='=' read -r _k _v; do
+    _v="${_v%$'\r'}"
     case "$_k" in
         triple) PIRC_TRIPLE="$_v" ;;
         arch)   PIRC_ARCH="$_v" ;;
@@ -218,6 +219,9 @@ done <<< "$PIRC_TINFO"
 if [ -z "$PIRC_TRIPLE" ]; then
     echo "ada-pir: failed to query target info from '$PIRC'" >&2
     exit 1
+fi
+if [ -z "$PIRC_RT_PAL" ]; then
+    PIRC_RT_PAL="runtime/pir_os_posix.c"
 fi
 TARGET="$PIRC_TRIPLE"
 
@@ -431,7 +435,7 @@ for idx in "${!SRCS[@]}"; do
     # Commit compiled unit into ADA__LIB only AFTER codegen & pirc -c succeed!
     if [ -n "$LIB_DIR" ]; then
         rm -rf "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
-        (cp -cR "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" 2>/dev/null || cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp") && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
+        (cp -cR "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp" 2>/dev/null || { rm -rf "$WORK/ADA__LIB.bak.tmp"; cp -R "$WORK/ADA__LIB" "$WORK/ADA__LIB.bak.tmp"; }) && mv -f "$WORK/ADA__LIB.bak.tmp" "$WORK/ADA__LIB.bak"
     fi
     if ! (
         cd "$WORK"
@@ -472,6 +476,7 @@ fi
 
 OBJS=()
 while IFS= read -r obj_line || [ -n "$obj_line" ]; do
+    obj_line="${obj_line%$'\r'}"
     [ -n "$obj_line" ] && OBJS+=("$obj_line")
 done < "$OBJS_TXT"
 OBJS+=("$BIND_OBJ")
@@ -479,6 +484,30 @@ OBJS+=("$BIND_OBJ")
 if [ -z "$OUTPUT" ]; then
     OUTPUT="a.out"
 fi
+
+CC_ARCH_FLAGS=()
+if [ "$PIRC_OS" = "macos" ]; then
+    case "$PIRC_ARCH" in
+        aarch64) CC_ARCH_FLAGS=(-arch arm64) ;;
+        x86_64)  CC_ARCH_FLAGS=(-arch x86_64) ;;
+    esac
+fi
+
+PAL_LINK_FLAGS=()
+case "$PIRC_PAL" in
+    win32|baremetal|uefi) ;;
+    *) PAL_LINK_FLAGS+=(-lm) ;;
+esac
+if [ "$PIRC_PAL" = "posix" ]; then
+    PAL_LINK_FLAGS+=(-lpthread)
+fi
+
+compile_pir_c_rt() {
+    local out_rt="$1"
+    local out_os="$2"
+    "${CC:-cc}" ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} -std=c99 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$out_rt"
+    "${CC:-cc}" ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} -std=c99 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$out_os"
+}
 
 link_with_rt_dir() {
     local rt_dir="$1"
@@ -493,14 +522,7 @@ link_with_rt_dir() {
         pir_rt_o="$c_cache/pir_rt.o"
         pir_os_o="$c_cache/pir_os.o"
         if [ ! -f "$pir_rt_o" ] || [ ! -f "$pir_os_o" ]; then
-            if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
-                if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
-                "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$pir_rt_o"
-                "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$pir_os_o"
-            else
-                "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$pir_rt_o"
-                "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$pir_os_o"
-            fi
+            compile_pir_c_rt "$pir_rt_o" "$pir_os_o"
         fi
     fi
     local rt_objs=(
@@ -512,14 +534,9 @@ link_with_rt_dir() {
         "$pir_rt_o"
         "$pir_os_o"
     )
-    if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
-        if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
-        "${CC:-cc}" -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-            "${rt_objs[@]}" -lm -lpthread -o "$OUTPUT"
-    else
-        "${CC:-cc}" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
-            "${rt_objs[@]}" -lm -lpthread -o "$OUTPUT"
-    fi
+    "${CC:-cc}" ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} \
+        "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+        "${rt_objs[@]}" ${PAL_LINK_FLAGS[@]+"${PAL_LINK_FLAGS[@]}"} -o "$OUTPUT"
 }
 
 SAFE_TGT="$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9_' '_')"
@@ -530,14 +547,16 @@ elif [ -f "$ADA_RT_CACHE_ROOT/$SAFE_TGT/.ready" ]; then
 elif [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; } && \
      [ -f "$SCRIPT_DIR/build/ada_rt_$([ "$PIRC_ARCH" = "aarch64" ] && echo arm64 || echo x64).o" ]; then
     if [ "$PIRC_ARCH" = "aarch64" ]; then
-        CC_ARCH="arm64"; RT_SFX="arm64"
+        RT_SFX="arm64"
     else
-        CC_ARCH="x86_64"; RT_SFX="x64"
+        RT_SFX="x64"
     fi
-    "${CC:-cc}" -arch "$CC_ARCH" "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
+    "${CC:-cc}" ${CC_ARCH_FLAGS[@]+"${CC_ARCH_FLAGS[@]}"} \
+        "${OBJS[@]}" ${EXTRA_LINK[@]+"${EXTRA_LINK[@]}"} \
         "$SCRIPT_DIR/build/ada_rt_${RT_SFX}.o" "$SCRIPT_DIR/build/ada_io_${RT_SFX}.o" \
         "$SCRIPT_DIR/build/ada_task_${RT_SFX}.o" "$SCRIPT_DIR/build/pir_rt_${RT_SFX}.o" \
-        "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" -lm -lpthread -o "$OUTPUT"
+        "$SCRIPT_DIR/build/pir_os_${RT_SFX}.o" \
+        ${PAL_LINK_FLAGS[@]+"${PAL_LINK_FLAGS[@]}"} -o "$OUTPUT"
 else
     # Build & cache the pure-Ada 83 + PIR + PAL runtime on demand
     RT_DIR="$ADA_RT_CACHE_ROOT/$SAFE_TGT"
@@ -557,14 +576,7 @@ else
         "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_task.ads"
         "$0" --no-checks -O2 --target="$TARGET" --pirc="$PIRC" -L "$RT_DIR/lib" -c "$ADA_RT_SRC_DIR/ada_rt_task.adb" -o "$RT_DIR/ada_rt_task.o"
         "$PIRC" --target="$TARGET" -O2 -c "$ADA_RT_SRC_DIR/ada_rt_pir.pir" -o "$RT_DIR/ada_rt_pir.o"
-        if [ "$PIRC_OS" = "macos" ] && { [ "$PIRC_ARCH" = "aarch64" ] || [ "$PIRC_ARCH" = "x86_64" ]; }; then
-            if [ "$PIRC_ARCH" = "aarch64" ]; then CC_ARCH="arm64"; else CC_ARCH="x86_64"; fi
-            "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
-            "${CC:-cc}" -arch "$CC_ARCH" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
-        else
-            "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$RT_DIR/pir_rt.o"
-            "${CC:-cc}" -std=c99 -D_XOPEN_SOURCE=700 -O2 -c "$ROOT/$PIRC_RT_PAL" -o "$RT_DIR/pir_os.o"
-        fi
+        compile_pir_c_rt "$RT_DIR/pir_rt.o" "$RT_DIR/pir_os.o"
         touch "$RT_DIR/.ready"
     fi
     link_with_rt_dir "$RT_DIR"

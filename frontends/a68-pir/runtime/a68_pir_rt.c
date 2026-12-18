@@ -2,7 +2,10 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: MIT
  *
- * Strict C99 runtime library for a68-pir (Algol 68RS -> PIR v1.0.0).
+ * Strict C99 OS-agnostic runtime library for a68-pir (Algol 68RS -> PIR v1.0.0).
+ * Zero POSIX or OS-specific headers: all memory, process, and I/O operations
+ * route through the PIR Platform Abstraction Layer (runtime/pir_os.h) and
+ * PAL-backed buffered I/O (runtime/pir_rt_bufio.h).
  * Provides:
  *   1. General Algol 68 runtime (allocation, strings, vectors, rows, transput,
  *      whole/fixed/float, math, complex ops, runtime checks).
@@ -13,14 +16,17 @@
  */
 
 #include <ctype.h>
-#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <stdio.h>   /* snprintf/vsnprintf formatting only (zero FILE* I/O) */
+#include <stdlib.h>  /* strtod/strtof/strtoll/strtoull only */
 #include <string.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../../runtime/pir_rt_bufio.h"
 
 /* ========================================================================= */
 /* Common Algol 68 Descriptor Types                                          */
@@ -28,7 +34,7 @@
 
 typedef struct A68Vec {
     uint8_t *ptr;
-    intptr_t len;
+    int64_t len;
 } A68Vec;
 
 typedef struct A68Compl {
@@ -149,6 +155,131 @@ double __a68_compl_abs(double re, double im);
 double __a68_compl_arg(double re, double im);
 
 /* ========================================================================= */
+/* PAL Standard Streams, Formatting, Error & Path Helpers                    */
+/* ========================================================================= */
+
+static PirBufFile g_bf_stdin;
+static PirBufFile g_bf_stdout;
+static PirBufFile g_bf_stderr;
+static bool g_bf_std_inited = false;
+
+static void a68_atexit_flush(void) {
+    if (g_bf_std_inited) {
+        (void)pir_bf_flush(&g_bf_stdout);
+        (void)pir_bf_flush(&g_bf_stderr);
+    }
+}
+
+static void a68_std_init(void) {
+    if (!g_bf_std_inited) {
+        pir_bf_init_fd(&g_bf_stdin, PIR_FD_STDIN, 0);
+        pir_bf_init_fd(&g_bf_stdout, PIR_FD_STDOUT, 0);
+        pir_bf_init_fd(&g_bf_stderr, PIR_FD_STDERR, 0);
+        g_bf_std_inited = true;
+        (void)__pir_os_atexit(a68_atexit_flush);
+    }
+}
+
+static void a68_exit(int32_t code) {
+    a68_atexit_flush();
+    __pir_os_exit(code);
+}
+
+static const char *a68_pal_errstr(int32_t rc) {
+    switch (rc) {
+        case PIR_OK:           return "ok";
+        case PIR_ERR_NOENT:    return "no such file or directory";
+        case PIR_ERR_EXIST:    return "file exists";
+        case PIR_ERR_ACCES:    return "permission denied";
+        case PIR_ERR_ISDIR:    return "is a directory";
+        case PIR_ERR_TIMEDOUT: return "timed out";
+        case PIR_ERR_NOMEM:    return "out of memory";
+        case PIR_ERR_INVAL:    return "invalid argument";
+        case PIR_ERR_INTR:     return "interrupted";
+        case PIR_ERR_RANGE:    return "result out of range";
+        default:               return "I/O error";
+    }
+}
+
+static void a68_bf_vprintf(PirBufFile *bf, const char *fmt, va_list ap) {
+    char stack_buf[512];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    if (n <= 0) {
+        va_end(ap2);
+        return;
+    }
+    if ((size_t)n < sizeof(stack_buf)) {
+        va_end(ap2);
+        (void)pir_bf_write(bf, stack_buf, (int64_t)n);
+        return;
+    }
+    char *heap_buf = (char *)__pir_os_alloc((int64_t)n + 1);
+    if (heap_buf) {
+        int n2 = vsnprintf(heap_buf, (size_t)n + 1u, fmt, ap2);
+        if (n2 > 0) (void)pir_bf_write(bf, heap_buf, (int64_t)n2);
+        __pir_os_free(heap_buf);
+    }
+    va_end(ap2);
+}
+
+static void a68_bf_printf(PirBufFile *bf, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    a68_bf_vprintf(bf, fmt, ap);
+    va_end(ap);
+}
+
+static void a68_err_printf(const char *fmt, ...) {
+    a68_std_init();
+    va_list ap;
+    va_start(ap, fmt);
+    a68_bf_vprintf(&g_bf_stderr, fmt, ap);
+    va_end(ap);
+    (void)pir_bf_flush(&g_bf_stderr);
+}
+
+static void a68_out_printf(const char *fmt, ...) {
+    a68_std_init();
+    va_list ap;
+    va_start(ap, fmt);
+    a68_bf_vprintf(&g_bf_stdout, fmt, ap);
+    va_end(ap);
+}
+
+static bool a68_is_path_sep(char c) {
+    return c == '/' || c == '\\';
+}
+
+static bool a68_has_path_sep(const char *s) {
+    for (; s && *s; s++) {
+        if (a68_is_path_sep(*s)) return true;
+    }
+    return false;
+}
+
+static void a68_join_path(char *out, size_t cap, const char *dir, const char *leaf) {
+    if (!dir || !dir[0]) {
+        (void)snprintf(out, cap, "%s", leaf ? leaf : "");
+        return;
+    }
+    size_t dlen = strlen(dir);
+    if (a68_is_path_sep(dir[dlen - 1u])) {
+        (void)snprintf(out, cap, "%s%s", dir, leaf ? leaf : "");
+    } else {
+        char sep = (strchr(dir, '\\') != NULL && strchr(dir, '/') == NULL) ? '\\' : '/';
+        (void)snprintf(out, cap, "%s%c%s", dir, sep, leaf ? leaf : "");
+    }
+}
+
+static void a68_join_mod_path(char *out, size_t cap, const char *dir, const char *modname) {
+    char leaf[64];
+    (void)snprintf(leaf, sizeof(leaf), "%s.a68m", modname);
+    a68_join_path(out, cap, dir, leaf);
+}
+
+/* ========================================================================= */
 /* Global CLI Args & Memory Allocation                                       */
 /* ========================================================================= */
 
@@ -156,6 +287,7 @@ static int32_t g_argc = 0;
 static char **g_argv = NULL;
 
 void __a68_rt_init_args(int32_t argc, char **argv) {
+    a68_std_init();
     g_argc = argc;
     g_argv = argv;
 }
@@ -165,7 +297,9 @@ void __a68_init(int32_t argc, char **argv) {
 }
 
 void __a68_fini(void) {
-    fflush(stdout);
+    a68_std_init();
+    (void)pir_bf_flush(&g_bf_stdout);
+    (void)pir_bf_flush(&g_bf_stderr);
 }
 
 void __a68_newline(void) {
@@ -173,49 +307,49 @@ void __a68_newline(void) {
 }
 
 void *__a68_alloc(int64_t size) {
-    size_t n = (size > 0) ? (size_t)size : 1u;
-    void *p = malloc(n);
+    int64_t n = (size > 0) ? size : 1;
+    void *p = __pir_os_alloc(n);
     if (!p) {
-        fprintf(stderr, "a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
-        exit(1);
+        a68_err_printf("a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
+        a68_exit(1);
     }
     return p;
 }
 
 void *__a68_alloc_zero(int64_t size) {
-    size_t n = (size > 0) ? (size_t)size : 1u;
-    void *p = calloc(1u, n);
+    int64_t n = (size > 0) ? size : 1;
+    void *p = __pir_os_calloc(1, n);
     if (!p) {
-        fprintf(stderr, "a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
-        exit(1);
+        a68_err_printf("a68-rt: out of memory allocating %" PRId64 " bytes\n", size);
+        a68_exit(1);
     }
     return p;
 }
 
 void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi) {
-    fprintf(stderr, "a68-rt: index %" PRId64 " out of bounds [%" PRId64 ":%" PRId64 "]\n",
-            idx, lo, hi);
-    exit(1);
+    a68_err_printf("a68-rt: index %" PRId64 " out of bounds [%" PRId64 ":%" PRId64 "]\n",
+                   idx, lo, hi);
+    a68_exit(1);
 }
 
 void __a68_trap_nil(void) {
-    fprintf(stderr, "a68-rt: nil reference dereference\n");
-    exit(1);
+    a68_err_printf("a68-rt: nil reference dereference\n");
+    a68_exit(1);
 }
 
 void __a68_trap_div0(void) {
-    fprintf(stderr, "a68-rt: integer division by zero\n");
-    exit(1);
+    a68_err_printf("a68-rt: integer division by zero\n");
+    a68_exit(1);
 }
 
 void __a68_trap_union(void) {
-    fprintf(stderr, "a68-rt: union mode mismatch\n");
-    exit(1);
+    a68_err_printf("a68-rt: union mode mismatch\n");
+    a68_exit(1);
 }
 
 void __a68_trap_case(int64_t val) {
-    fprintf(stderr, "a68-rt: case index %" PRId64 " out of range\n", val);
-    exit(1);
+    a68_err_printf("a68-rt: case index %" PRId64 " out of range\n", val);
+    a68_exit(1);
 }
 
 /* ========================================================================= */
@@ -246,10 +380,10 @@ A68Vec __a68_boot_hex(const char **parts, int64_t n) {
             }
             if (len >= cap) {
                 cap *= 2;
-                uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                uint8_t *nb = (uint8_t *)__pir_os_realloc(buf, (int64_t)cap);
                 if (!nb) {
-                    fprintf(stderr, "a68-rt: OOM in boot_hex\n");
-                    exit(1);
+                    a68_err_printf("a68-rt: OOM in boot_hex\n");
+                    a68_exit(1);
                 }
                 buf = nb;
             }
@@ -258,7 +392,7 @@ A68Vec __a68_boot_hex(const char **parts, int64_t n) {
     }
     A68Vec v;
     v.ptr = buf;
-    v.len = (intptr_t)len;
+    v.len = (int64_t)len;
     return v;
 }
 
@@ -284,7 +418,7 @@ A68Vec __a68_boot_cstr_to_vec(const char *s) {
     if (n > 0) memcpy(p, s, n);
     p[n] = 0;
     v.ptr = p;
-    v.len = (intptr_t)n;
+    v.len = (int64_t)n;
     return v;
 }
 
@@ -315,12 +449,16 @@ typedef struct A68LoadedMod {
     size_t ka_len;
 } A68LoadedMod;
 
-static FILE *g_in_fp = NULL;
-static FILE *g_out_fp = NULL;
+static PirBufFile g_in_bf;
+static bool g_in_open = false;
+static PirBufFile g_out_bf;
+static PirBufFile *g_out_fp = NULL;
 static const char *g_in_path = NULL;
 static const char *g_out_path = NULL;
 static const char *g_out_dir = ".";
 static const char *g_target_triple = NULL;
+static bool g_ptr_size_cached = false;
+static int64_t g_ptr_size_val = 8;
 static const char *g_incdirs[A68F_MAX_INCDIRS];
 static int g_n_incdirs = 0;
 static bool g_stars[256];
@@ -347,37 +485,42 @@ static void cstr_to_id(const char *s, uint8_t out[32]) {
     memcpy(out, s, n);
 }
 
-static void write_hex_bytes(FILE *fp, const uint8_t *data, size_t len) {
+static void write_hex_bytes(PirBufFile *bf, const uint8_t *data, size_t len) {
     static const char hex[] = "0123456789abcdef";
-    fputc(' ', fp);
-    fprintf(fp, "%zu ", len);
+    (void)pir_bf_putc(bf, ' ');
+    a68_bf_printf(bf, "%zu ", len);
     if (len == 0) {
-        fputc('-', fp);
+        (void)pir_bf_putc(bf, '-');
         return;
     }
     for (size_t i = 0; i < len; i++) {
-        fputc(hex[(data[i] >> 4) & 0xFu], fp);
-        fputc(hex[data[i] & 0xFu], fp);
+        (void)pir_bf_putc(bf, (int32_t)(uint8_t)hex[(data[i] >> 4) & 0xFu]);
+        (void)pir_bf_putc(bf, (int32_t)(uint8_t)hex[data[i] & 0xFu]);
     }
 }
 
-static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+static int hex_val(int32_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
     return -1;
 }
 
 int64_t __a68f_init(void) {
+    a68_std_init();
     memset(g_stars, 0, sizeof(g_stars));
     g_n_incdirs = 0;
     g_n_mods = 0;
     g_line_no = 0;
     g_error_count = 0;
+    g_in_open = false;
+    g_out_fp = NULL;
     g_in_path = NULL;
     g_out_path = NULL;
     g_out_dir = ".";
     g_target_triple = NULL;
+    g_ptr_size_cached = false;
+    g_ptr_size_val = (int64_t)sizeof(void *);
     g_check_bounds = true;
     g_long_long = true;
     g_optbool = false;
@@ -385,7 +528,7 @@ int64_t __a68f_init(void) {
     for (int32_t i = 1; i < g_argc; i++) {
         const char *arg = g_argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
-            fprintf(stdout,
+            a68_out_printf(
                 "Usage: a68-pir [options] <input.a68>\n"
                 "Options:\n"
                 "  -o <file>             Write PIR v1.0.0 HIR to <file> (default: stdout)\n"
@@ -397,28 +540,28 @@ int64_t __a68f_init(void) {
                 "  --long-long           Enable --long-long mode\n"
                 "  --optbool             Enable --optbool mode\n"
                 "  -h, --help            Show this help message\n");
-            exit(0);
+            a68_exit(0);
         } else if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= g_argc) {
-                fprintf(stderr, "a68-pir: -o requires an argument\n");
+                a68_err_printf("a68-pir: -o requires an argument\n");
                 return 1;
             }
             g_out_path = g_argv[++i];
         } else if (strncmp(arg, "--target=", 9) == 0) {
             g_target_triple = arg + 9;
             if (!g_target_triple[0]) {
-                fprintf(stderr, "a68-pir: --target requires a non-empty triple\n");
+                a68_err_printf("a68-pir: --target requires a non-empty triple\n");
                 return 1;
             }
         } else if (strcmp(arg, "--target") == 0) {
             if (i + 1 >= g_argc) {
-                fprintf(stderr, "a68-pir: --target requires an argument\n");
+                a68_err_printf("a68-pir: --target requires an argument\n");
                 return 1;
             }
             g_target_triple = g_argv[++i];
         } else if (strcmp(arg, "-I") == 0) {
             if (i + 1 >= g_argc) {
-                fprintf(stderr, "a68-pir: -I requires an argument\n");
+                a68_err_printf("a68-pir: -I requires an argument\n");
                 return 1;
             }
             if (g_n_incdirs < A68F_MAX_INCDIRS) g_incdirs[g_n_incdirs++] = g_argv[++i];
@@ -426,7 +569,7 @@ int64_t __a68f_init(void) {
             if (g_n_incdirs < A68F_MAX_INCDIRS) g_incdirs[g_n_incdirs++] = arg + 2;
         } else if (strcmp(arg, "--out-dir") == 0) {
             if (i + 1 >= g_argc) {
-                fprintf(stderr, "a68-pir: --out-dir requires an argument\n");
+                a68_err_printf("a68-pir: --out-dir requires an argument\n");
                 return 1;
             }
             g_out_dir = g_argv[++i];
@@ -434,7 +577,7 @@ int64_t __a68f_init(void) {
             g_out_dir = arg + 10;
         } else if (strcmp(arg, "--staredit") == 0) {
             if (i + 1 >= g_argc) {
-                fprintf(stderr, "a68-pir: --staredit requires an argument\n");
+                a68_err_printf("a68-pir: --staredit requires an argument\n");
                 return 1;
             }
             const char *st = g_argv[++i];
@@ -449,11 +592,11 @@ int64_t __a68f_init(void) {
         } else if (strcmp(arg, "--optbool") == 0) {
             g_optbool = true;
         } else if (arg[0] == '-' && arg[1] != '\0') {
-            fprintf(stderr, "a68-pir: unknown option '%s'\n", arg);
+            a68_err_printf("a68-pir: unknown option '%s'\n", arg);
             return 1;
         } else {
             if (g_in_path) {
-                fprintf(stderr, "a68-pir: multiple input files are not supported\n");
+                a68_err_printf("a68-pir: multiple input files are not supported\n");
                 return 1;
             }
             g_in_path = arg;
@@ -461,54 +604,57 @@ int64_t __a68f_init(void) {
     }
 
     if (!g_in_path) {
-        fprintf(stderr, "a68-pir: missing input .a68 file\n");
+        a68_err_printf("a68-pir: missing input .a68 file\n");
         return 1;
     }
 
-    g_in_fp = fopen(g_in_path, "rb");
-    if (!g_in_fp) {
-        fprintf(stderr, "a68-pir: cannot open '%s': %s\n", g_in_path, strerror(errno));
+    int32_t irc = pir_bf_open(&g_in_bf, g_in_path, PIR_O_RDONLY, 0);
+    if (irc != PIR_OK) {
+        a68_err_printf("a68-pir: cannot open '%s': %s\n", g_in_path, a68_pal_errstr(irc));
         return 1;
     }
+    g_in_open = true;
 
     if (g_out_path && strcmp(g_out_path, "-") != 0) {
-        g_out_fp = fopen(g_out_path, "wb");
-        if (!g_out_fp) {
-            fprintf(stderr, "a68-pir: cannot create '%s': %s\n", g_out_path, strerror(errno));
-            fclose(g_in_fp);
-            g_in_fp = NULL;
+        int32_t orc = pir_bf_open(&g_out_bf, g_out_path,
+                                  PIR_O_WRONLY | PIR_O_CREAT | PIR_O_TRUNC, 0644);
+        if (orc != PIR_OK) {
+            a68_err_printf("a68-pir: cannot create '%s': %s\n", g_out_path, a68_pal_errstr(orc));
+            (void)pir_bf_close(&g_in_bf);
+            g_in_open = false;
             return 1;
         }
+        g_out_fp = &g_out_bf;
     } else {
-        g_out_fp = stdout;
+        g_out_fp = &g_bf_stdout;
     }
 
     return 0;
 }
 
 int8_t __a68f_readline(A68Vec line, int64_t *size) {
-    if (!g_in_fp) {
+    if (!g_in_open) {
         if (size) *size = 0;
         return 0;
     }
-    intptr_t max_len = line.len;
+    int64_t max_len = line.len;
     if (max_len <= 0) {
         if (size) *size = 0;
         return 0;
     }
-    int c = fgetc(g_in_fp);
-    if (c == EOF) {
+    int32_t c = pir_bf_getc(&g_in_bf);
+    if (c < 0) {
         if (size) *size = 0;
         return 0;
     }
-    intptr_t n = 0;
-    while (c != EOF && c != '\n') {
+    int64_t n = 0;
+    while (c >= 0 && c != '\n') {
         if (c != '\r') {
             if (n < max_len) {
                 line.ptr[n++] = (uint8_t)c;
             }
         }
-        c = fgetc(g_in_fp);
+        c = pir_bf_getc(&g_in_bf);
     }
     g_line_no++;
     /* Staredit filtering (same semantics as ctrans a68toc.a68 lines 174-196) */
@@ -521,16 +667,19 @@ int8_t __a68f_readline(A68Vec line, int64_t *size) {
             n = 0;
         }
     }
-    if (size) *size = (int64_t)n;
+    if (size) *size = n;
     return 1;
 }
 
 void __a68f_fault(A68Vec msg, int64_t severity) {
-    fprintf(stderr, "%s:%" PRId64 ": ", g_in_path ? g_in_path : "<input>", g_line_no);
+    a68_std_init();
+    a68_bf_printf(&g_bf_stderr, "%s:%" PRId64 ": ",
+                  g_in_path ? g_in_path : "<input>", g_line_no);
     if (msg.ptr && msg.len > 0) {
-        fwrite(msg.ptr, 1u, (size_t)msg.len, stderr);
+        (void)pir_bf_write(&g_bf_stderr, msg.ptr, msg.len);
     }
-    fputc('\n', stderr);
+    (void)pir_bf_putc(&g_bf_stderr, '\n');
+    (void)pir_bf_flush(&g_bf_stderr);
     (void)severity;
     g_error_count++;
 }
@@ -759,8 +908,8 @@ int64_t __a68f_lookup(A68Vec word, int8_t bold) {
     };
 
     char tmp[64];
-    intptr_t n = word.len;
-    if (n <= 0 || n >= (intptr_t)sizeof(tmp)) return bold ? 156 : 176;
+    int64_t n = word.len;
+    if (n <= 0 || n >= (int64_t)sizeof(tmp)) return bold ? 156 : 176;
     memcpy(tmp, word.ptr, (size_t)n);
     tmp[n] = '\0';
 
@@ -789,12 +938,12 @@ int64_t __a68f_lookup(A68Vec word, int8_t bold) {
 
 void __a68f_rec(int64_t tag, int64_t ll) {
     if (!g_out_fp) return;
-    fprintf(g_out_fp, "R %" PRId64 " %" PRId64, tag, ll);
+    a68_bf_printf(g_out_fp, "R %" PRId64 " %" PRId64, tag, ll);
 }
 
 void __a68f_i(int64_t v) {
     if (!g_out_fp) return;
-    fprintf(g_out_fp, " %" PRId64, v);
+    a68_bf_printf(g_out_fp, " %" PRId64, v);
 }
 
 void __a68f_s(A68Vec s) {
@@ -816,21 +965,52 @@ void __a68f_id(const uint8_t *id) {
 
 void __a68f_endrec(void) {
     if (!g_out_fp) return;
-    fputc('\n', g_out_fp);
+    (void)pir_bf_putc(g_out_fp, '\n');
 }
 
-static FILE *open_mod_spec(const char *modname) {
+static bool open_mod_spec(const char *modname, PirBufFile *out_bf) {
     char path[1024];
     for (int i = 0; i < g_n_incdirs; i++) {
-        snprintf(path, sizeof(path), "%s/%s.a68m", g_incdirs[i], modname);
-        FILE *fp = fopen(path, "rb");
-        if (fp) return fp;
+        a68_join_mod_path(path, sizeof(path), g_incdirs[i], modname);
+        if (pir_bf_open(out_bf, path, PIR_O_RDONLY, 0) == PIR_OK) return true;
     }
-    snprintf(path, sizeof(path), "%s/%s.a68m", g_out_dir, modname);
-    FILE *fp = fopen(path, "rb");
-    if (fp) return fp;
-    snprintf(path, sizeof(path), "%s.a68m", modname);
-    return fopen(path, "rb");
+    a68_join_mod_path(path, sizeof(path), g_out_dir, modname);
+    if (pir_bf_open(out_bf, path, PIR_O_RDONLY, 0) == PIR_OK) return true;
+    (void)snprintf(path, sizeof(path), "%s.a68m", modname);
+    return pir_bf_open(out_bf, path, PIR_O_RDONLY, 0) == PIR_OK;
+}
+
+static bool bf_read_tok(PirBufFile *bf, char *buf, size_t cap) {
+    int32_t c;
+    do {
+        c = pir_bf_getc(bf);
+    } while (c >= 0 && isspace((unsigned char)c));
+    if (c < 0) return false;
+    size_t n = 0;
+    while (c >= 0 && !isspace((unsigned char)c)) {
+        if (n + 1u < cap) buf[n++] = (char)c;
+        c = pir_bf_getc(bf);
+    }
+    buf[n] = '\0';
+    return n > 0;
+}
+
+static bool parse_i64_tok(const char *tok, int64_t *out) {
+    if (!tok || !tok[0]) return false;
+    char *endp = NULL;
+    long long v = strtoll(tok, &endp, 10);
+    if (endp == tok || *endp != '\0') return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool parse_size_tok(const char *tok, size_t *out) {
+    if (!tok || !tok[0] || tok[0] == '-') return false;
+    char *endp = NULL;
+    unsigned long long v = strtoull(tok, &endp, 10);
+    if (endp == tok || *endp != '\0') return false;
+    *out = (size_t)v;
+    return true;
 }
 
 int64_t __a68f_mod_details(const uint8_t *name, int64_t mtype, int8_t specs,
@@ -865,10 +1045,10 @@ int64_t __a68f_mod_details(const uint8_t *name, int64_t mtype, int8_t specs,
         }
     }
 
-    FILE *fp = open_mod_spec(mname);
-    if (!fp) return -1;
+    PirBufFile bf;
+    if (!open_mod_spec(mname, &bf)) return -1;
     if (g_n_mods >= A68F_MAX_MODS) {
-        fclose(fp);
+        (void)pir_bf_close(&bf);
         return -1;
     }
 
@@ -877,30 +1057,39 @@ int64_t __a68f_mod_details(const uint8_t *name, int64_t mtype, int8_t specs,
     strncpy(m->name, mname, 32);
     m->name[32] = '\0';
 
-    char hdr[32];
-    long long m_type = -1, s_no = 0, s_nl = 0, s_ng = 0;
+    char hdr[32], t_type[32], t_no[32], t_nl[32], t_ng[32], t_len[32];
+    int64_t m_type = -1, s_no = 0, s_nl = 0, s_ng = 0;
     size_t ka_len = 0;
-    if (fscanf(fp, "%31s %lld %lld %lld %lld %zu ", hdr, &m_type, &s_no, &s_nl, &s_ng, &ka_len) != 6 ||
-        strcmp(hdr, "A68M1") != 0) {
-        fclose(fp);
+    if (!bf_read_tok(&bf, hdr, sizeof(hdr)) || strcmp(hdr, "A68M1") != 0 ||
+        !bf_read_tok(&bf, t_type, sizeof(t_type)) || !parse_i64_tok(t_type, &m_type) ||
+        !bf_read_tok(&bf, t_no, sizeof(t_no)) || !parse_i64_tok(t_no, &s_no) ||
+        !bf_read_tok(&bf, t_nl, sizeof(t_nl)) || !parse_i64_tok(t_nl, &s_nl) ||
+        !bf_read_tok(&bf, t_ng, sizeof(t_ng)) || !parse_i64_tok(t_ng, &s_ng) ||
+        !bf_read_tok(&bf, t_len, sizeof(t_len)) || !parse_size_tok(t_len, &ka_len)) {
+        (void)pir_bf_close(&bf);
         return -1;
     }
-    m->type = (int64_t)m_type;
-    m->spec_no = (int64_t)s_no;
-    m->spec_nl = (int64_t)s_nl;
-    m->spec_ng = (int64_t)s_ng;
+    m->type = m_type;
+    m->spec_no = s_no;
+    m->spec_nl = s_nl;
+    m->spec_ng = s_ng;
     m->ka_len = ka_len;
     m->ka = (uint8_t *)__a68_alloc((int64_t)(ka_len > 0 ? ka_len : 1));
+    if (ka_len > 0) {
+        int32_t c0 = pir_bf_getc(&bf);
+        while (c0 >= 0 && (c0 == ' ' || c0 == '\t')) c0 = pir_bf_getc(&bf);
+        if (c0 >= 0) (void)pir_bf_ungetc(&bf, c0);
+    }
     for (size_t i = 0; i < ka_len; i++) {
-        int hi = hex_val((char)fgetc(fp));
-        int lo = hex_val((char)fgetc(fp));
+        int hi = hex_val(pir_bf_getc(&bf));
+        int lo = hex_val(pir_bf_getc(&bf));
         if (hi < 0 || lo < 0) {
-            fclose(fp);
+            (void)pir_bf_close(&bf);
             return -1;
         }
         m->ka[i] = (uint8_t)((hi << 4) | lo);
     }
-    fclose(fp);
+    (void)pir_bf_close(&bf);
 
     int idx = g_n_mods++;
     *out_type = m->type;
@@ -926,7 +1115,7 @@ A68Vec __a68f_give_spec(const uint8_t *modname, const uint8_t *fname, int64_t ym
         *out_nl = m->spec_nl;
         *out_ng = m->spec_ng;
         v.ptr = m->ka;
-        v.len = (intptr_t)m->ka_len;
+        v.len = (int64_t)m->ka_len;
     }
     return v;
 }
@@ -936,36 +1125,44 @@ void __a68f_save_spec(const uint8_t *modname, int64_t no, int64_t nl, int64_t ng
     id_to_cstr(modname, mname);
     if (!mname[0]) return;
     char path[1024];
-    snprintf(path, sizeof(path), "%s/%s.a68m", g_out_dir, mname);
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        fprintf(stderr, "a68_front: cannot write module spec '%s': %s\n", path, strerror(errno));
+    a68_join_mod_path(path, sizeof(path), g_out_dir, mname);
+    PirBufFile bf;
+    int32_t rc = pir_bf_open(&bf, path, PIR_O_WRONLY | PIR_O_CREAT | PIR_O_TRUNC, 0644);
+    if (rc != PIR_OK) {
+        a68_err_printf("a68_front: cannot write module spec '%s': %s\n",
+                       path, a68_pal_errstr(rc));
         g_error_count++;
         return;
     }
     size_t len = (ka.ptr && ka.len > 0) ? (size_t)ka.len : 0u;
-    fprintf(fp, "A68M1 -1 %" PRId64 " %" PRId64 " %" PRId64 " %zu ", no, nl, ng, len);
+    a68_bf_printf(&bf, "A68M1 -1 %" PRId64 " %" PRId64 " %" PRId64 " %zu ", no, nl, ng, len);
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < len; i++) {
-        fputc(hex[(ka.ptr[i] >> 4) & 0xFu], fp);
-        fputc(hex[ka.ptr[i] & 0xFu], fp);
+        (void)pir_bf_putc(&bf, (int32_t)(uint8_t)hex[(ka.ptr[i] >> 4) & 0xFu]);
+        (void)pir_bf_putc(&bf, (int32_t)(uint8_t)hex[ka.ptr[i] & 0xFu]);
     }
-    fputc('\n', fp);
-    fclose(fp);
+    (void)pir_bf_putc(&bf, '\n');
+    (void)pir_bf_close(&bf);
 }
 
 void __a68f_finish(int64_t rc) {
-    if (g_in_fp) {
-        fclose(g_in_fp);
-        g_in_fp = NULL;
+    if (g_in_open) {
+        (void)pir_bf_close(&g_in_bf);
+        g_in_open = false;
     }
-    if (g_out_fp && g_out_fp != stdout) {
-        fclose(g_out_fp);
+    if (g_out_fp) {
+        if (g_out_fp == &g_out_bf) {
+            (void)pir_bf_close(&g_out_bf);
+        } else {
+            (void)pir_bf_flush(g_out_fp);
+        }
         g_out_fp = NULL;
     }
     if (rc != 0 || g_error_count > 0) {
-        if (g_out_path) remove(g_out_path);
-        exit(1);
+        if (g_out_path && strcmp(g_out_path, "-") != 0) {
+            (void)__pir_os_path_unlink(g_out_path);
+        }
+        a68_exit(1);
     }
 }
 
@@ -982,7 +1179,7 @@ A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
     }
     if (byte_stride == 1) {
         r.ptr = (uint8_t *)(uintptr_t)data;
-        r.len = (intptr_t)len;
+        r.len = len;
         return r;
     }
     uint8_t *p = (uint8_t *)__a68_alloc(len + 1);
@@ -991,15 +1188,15 @@ A68Vec __a68_str_pack(const uint8_t *data, int64_t len, int64_t byte_stride) {
     }
     p[len] = 0;
     r.ptr = p;
-    r.len = (intptr_t)len;
+    r.len = len;
     return r;
 }
 
 A68Vec __a68_str_concat(A68Vec a, A68Vec b) {
-    intptr_t la = (a.ptr && a.len > 0) ? a.len : 0;
-    intptr_t lb = (b.ptr && b.len > 0) ? b.len : 0;
-    intptr_t tot = la + lb;
-    uint8_t *p = (uint8_t *)__a68_alloc((int64_t)(tot + 1));
+    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
+    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
+    int64_t tot = la + lb;
+    uint8_t *p = (uint8_t *)__a68_alloc(tot + 1);
     if (la > 0) memcpy(p, a.ptr, (size_t)la);
     if (lb > 0) memcpy(p + la, b.ptr, (size_t)lb);
     p[tot] = 0;
@@ -1021,8 +1218,8 @@ A68Vec __a68_str_concat_cc(uint8_t a, uint8_t b) {
 }
 
 A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b) {
-    intptr_t lb = (b.ptr && b.len > 0) ? b.len : 0;
-    uint8_t *p = (uint8_t *)__a68_alloc((int64_t)(lb + 2));
+    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
+    uint8_t *p = (uint8_t *)__a68_alloc(lb + 2);
     p[0] = a;
     if (lb > 0) memcpy(p + 1, b.ptr, (size_t)lb);
     p[lb + 1] = 0;
@@ -1033,8 +1230,8 @@ A68Vec __a68_str_concat_cs(uint8_t a, A68Vec b) {
 }
 
 A68Vec __a68_str_concat_sc(A68Vec a, uint8_t b) {
-    intptr_t la = (a.ptr && a.len > 0) ? a.len : 0;
-    uint8_t *p = (uint8_t *)__a68_alloc((int64_t)(la + 2));
+    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
+    uint8_t *p = (uint8_t *)__a68_alloc(la + 2);
     if (la > 0) memcpy(p, a.ptr, (size_t)la);
     p[la] = b;
     p[la + 1] = 0;
@@ -1045,9 +1242,9 @@ A68Vec __a68_str_concat_sc(A68Vec a, uint8_t b) {
 }
 
 int64_t __a68_str_cmp(A68Vec a, A68Vec b) {
-    intptr_t la = (a.ptr && a.len > 0) ? a.len : 0;
-    intptr_t lb = (b.ptr && b.len > 0) ? b.len : 0;
-    intptr_t ml = (la < lb) ? la : lb;
+    int64_t la = (a.ptr && a.len > 0) ? a.len : 0;
+    int64_t lb = (b.ptr && b.len > 0) ? b.len : 0;
+    int64_t ml = (la < lb) ? la : lb;
     if (ml > 0) {
         int c = memcmp(a.ptr, b.ptr, (size_t)ml);
         if (c != 0) return (c < 0) ? -1 : 1;
@@ -1064,10 +1261,10 @@ A68Vec __a68_str_mult(int64_t n, A68Vec s) {
         r.len = 0;
         return r;
     }
-    intptr_t tot = (intptr_t)n * s.len;
-    uint8_t *p = (uint8_t *)__a68_alloc((int64_t)(tot + 1));
+    int64_t tot = n * s.len;
+    uint8_t *p = (uint8_t *)__a68_alloc(tot + 1);
     for (int64_t i = 0; i < n; i++) {
-        memcpy(p + i * s.len, s.ptr, (size_t)s.len);
+        memcpy(p + (size_t)(i * s.len), s.ptr, (size_t)s.len);
     }
     p[tot] = 0;
     A68Vec r;
@@ -1088,7 +1285,7 @@ A68Vec __a68_char_mult(int64_t n, uint8_t c) {
     p[n] = 0;
     A68Vec r;
     r.ptr = p;
-    r.len = (intptr_t)n;
+    r.len = n;
     return r;
 }
 
@@ -1115,7 +1312,7 @@ A68Vec __a68_whole(int64_t v, int64_t width) {
     p[aw] = 0;
     A68Vec r;
     r.ptr = p;
-    r.len = (intptr_t)aw;
+    r.len = aw;
     return r;
 }
 
@@ -1138,7 +1335,7 @@ A68Vec __a68_fixed(double v, int64_t width, int64_t after) {
     p[aw] = 0;
     A68Vec r;
     r.ptr = p;
-    r.len = (intptr_t)aw;
+    r.len = aw;
     return r;
 }
 
@@ -1162,7 +1359,7 @@ A68Vec __a68_float(double v, int64_t width, int64_t after, int64_t expw) {
     p[aw] = 0;
     A68Vec r;
     r.ptr = p;
-    r.len = (intptr_t)aw;
+    r.len = aw;
     return r;
 }
 
@@ -1171,79 +1368,145 @@ A68Vec __a68_float(double v, int64_t width, int64_t after, int64_t expw) {
 /* ========================================================================= */
 
 void __a68_print_int(int64_t v) {
-    printf("%" PRId64, v);
+    a68_out_printf("%" PRId64, v);
 }
 
 void __a68_print_real(double v) {
-    printf("%.10g", v);
+    a68_out_printf("%.10g", v);
 }
 
 void __a68_print_bool(int8_t v) {
-    fputc(v ? 'T' : 'F', stdout);
+    a68_std_init();
+    (void)pir_bf_putc(&g_bf_stdout, v ? 'T' : 'F');
 }
 
 void __a68_print_char(uint8_t c) {
-    fputc((int)c, stdout);
+    a68_std_init();
+    (void)pir_bf_putc(&g_bf_stdout, (int32_t)c);
 }
 
 void __a68_print_str(A68Vec s) {
+    a68_std_init();
     if (s.ptr && s.len > 0) {
-        fwrite(s.ptr, 1u, (size_t)s.len, stdout);
+        (void)pir_bf_write(&g_bf_stdout, s.ptr, s.len);
     }
 }
 
 void __a68_print_bits(uint64_t b) {
-    printf("16r%" PRIx64, b);
+    a68_out_printf("16r%" PRIx64, b);
 }
 
 void __a68_print_compl(double re, double im) {
-    printf("%.10g%+.10gi", re, im);
+    a68_out_printf("%.10g%+.10gi", re, im);
 }
 
 void __a68_print_newline(void) {
-    fputc('\n', stdout);
+    a68_std_init();
+    (void)pir_bf_putc(&g_bf_stdout, '\n');
 }
 
 void __a68_print_space(void) {
-    fputc(' ', stdout);
+    a68_std_init();
+    (void)pir_bf_putc(&g_bf_stdout, ' ');
 }
 
 int64_t __a68_read_int(void) {
-    long long v = 0;
-    if (scanf("%lld", &v) != 1) return 0;
+    a68_std_init();
+    int32_t c;
+    do {
+        c = pir_bf_getc(&g_bf_stdin);
+    } while (c >= 0 && isspace((unsigned char)c));
+    if (c < 0) return 0;
+    char buf[64];
+    size_t n = 0;
+    if (c == '+' || c == '-') {
+        buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+    }
+    while (c >= 0 && isdigit((unsigned char)c)) {
+        if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+    }
+    if (c >= 0) (void)pir_bf_ungetc(&g_bf_stdin, c);
+    buf[n] = '\0';
+    char *endp = NULL;
+    long long v = strtoll(buf, &endp, 10);
+    if (endp == buf) return 0;
     return (int64_t)v;
 }
 
 double __a68_read_real(void) {
-    double v = 0.0;
-    if (scanf("%lf", &v) != 1) return 0.0;
+    a68_std_init();
+    int32_t c;
+    do {
+        c = pir_bf_getc(&g_bf_stdin);
+    } while (c >= 0 && isspace((unsigned char)c));
+    if (c < 0) return 0.0;
+    char buf[128];
+    size_t n = 0;
+    if (c == '+' || c == '-') {
+        buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+    }
+    while (c >= 0 && isdigit((unsigned char)c)) {
+        if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+    }
+    if (c == '.') {
+        if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+        while (c >= 0 && isdigit((unsigned char)c)) {
+            if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+            c = pir_bf_getc(&g_bf_stdin);
+        }
+    }
+    if (c == 'e' || c == 'E') {
+        if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+        c = pir_bf_getc(&g_bf_stdin);
+        if (c == '+' || c == '-') {
+            if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+            c = pir_bf_getc(&g_bf_stdin);
+        }
+        while (c >= 0 && isdigit((unsigned char)c)) {
+            if (n + 1u < sizeof(buf)) buf[n++] = (char)c;
+            c = pir_bf_getc(&g_bf_stdin);
+        }
+    }
+    if (c >= 0) (void)pir_bf_ungetc(&g_bf_stdin, c);
+    buf[n] = '\0';
+    char *endp = NULL;
+    double v = strtod(buf, &endp);
+    if (endp == buf) return 0.0;
     return v;
 }
 
 uint8_t __a68_read_char(void) {
-    int c = fgetc(stdin);
-    return (c == EOF) ? 0u : (uint8_t)c;
+    a68_std_init();
+    int32_t c = pir_bf_getc(&g_bf_stdin);
+    return (c < 0) ? 0u : (uint8_t)c;
 }
 
 int8_t __a68_read_bool(void) {
-    int c;
+    a68_std_init();
+    int32_t c;
     do {
-        c = fgetc(stdin);
-    } while (c != EOF && isspace(c));
+        c = pir_bf_getc(&g_bf_stdin);
+    } while (c >= 0 && isspace((unsigned char)c));
     return (c == 'T' || c == 't' || c == '1') ? 1 : 0;
 }
 
 A68Vec __a68_read_line(void) {
+    a68_std_init();
     size_t cap = 128;
     size_t len = 0;
     uint8_t *buf = (uint8_t *)__a68_alloc((int64_t)cap);
-    int c;
-    while ((c = fgetc(stdin)) != EOF && c != '\n') {
+    int32_t c;
+    while ((c = pir_bf_getc(&g_bf_stdin)) >= 0 && c != '\n') {
         if (c == '\r') continue;
         if (len + 1 >= cap) {
             cap *= 2;
-            uint8_t *nb = (uint8_t *)realloc(buf, cap);
-            if (!nb) exit(1);
+            uint8_t *nb = (uint8_t *)__pir_os_realloc(buf, (int64_t)cap);
+            if (!nb) a68_exit(1);
             buf = nb;
         }
         buf[len++] = (uint8_t)c;
@@ -1251,7 +1514,7 @@ A68Vec __a68_read_line(void) {
     buf[len] = 0;
     A68Vec v;
     v.ptr = buf;
-    v.len = (intptr_t)len;
+    v.len = (int64_t)len;
     return v;
 }
 
@@ -1350,16 +1613,157 @@ int8_t __a68f_check_bounds(void) {
     return g_check_bounds ? 1 : 0;
 }
 
-int64_t __a68f_ptr_size(void) {
+static bool a68_query_pirc_ptr_bytes(const char *pirc_prog, int32_t extra_flags,
+                                     int64_t *out_ptr_bytes) {
+    if (!pirc_prog || !pirc_prog[0]) return false;
+    char tgt_arg[256];
+    const char *argv[4];
+    int ac = 0;
+    argv[ac++] = pirc_prog;
     if (g_target_triple && g_target_triple[0]) {
-        if (strstr(g_target_triple, "i386") || strstr(g_target_triple, "arm-") ||
-            strstr(g_target_triple, "riscv32") || strstr(g_target_triple, "wasm32") ||
-            strstr(g_target_triple, "mips-") || strstr(g_target_triple, "ppc-") ||
-            strstr(g_target_triple, "powerpc-") || strstr(g_target_triple, "sparc-")) {
-            return 4;
+        int n = snprintf(tgt_arg, sizeof(tgt_arg), "--target=%s", g_target_triple);
+        if (n <= 0 || (size_t)n >= sizeof(tgt_arg)) return false;
+        argv[ac++] = tgt_arg;
+    }
+    argv[ac++] = "--print-target-info";
+    argv[ac] = NULL;
+
+    void *proc = __pir_os_proc_spawn(pirc_prog, argv,
+                                     PIR_PROC_CAPTURE_OUT | extra_flags);
+    if (!proc) return false;
+
+    char buf[4096];
+    size_t total = 0;
+    while (total + 1u < sizeof(buf)) {
+        int64_t nr = __pir_os_proc_read(proc, buf + total,
+                                        (int64_t)(sizeof(buf) - 1u - total));
+        if (nr <= 0) break;
+        total += (size_t)nr;
+    }
+    buf[total] = '\0';
+
+    int32_t rc = __pir_os_proc_wait(proc);
+    __pir_os_proc_free(proc);
+    if (rc != 0) return false;
+
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t line_len = strlen(p);
+        if (line_len > 0u && p[line_len - 1u] == '\r') p[line_len - 1u] = '\0';
+        if (strncmp(p, "ptr_bytes=", 10u) == 0) {
+            char *endp = NULL;
+            long long v = strtoll(p + 10, &endp, 10);
+            if (endp != p + 10 && *endp == '\0' && (v == 2 || v == 4 || v == 8)) {
+                *out_ptr_bytes = (int64_t)v;
+                return true;
+            }
         }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool a68_try_pirc_candidate(const char *path, int64_t *out_ptr_bytes) {
+    if (!path || !path[0]) return false;
+    if (__pir_os_path_exists(path) != 1) return false;
+    return a68_query_pirc_ptr_bytes(path, 0, out_ptr_bytes);
+}
+
+static int64_t a68_fallback_ptr_size(const char *triple) {
+    if (!triple || !triple[0]) {
+        return (int64_t)sizeof(void *);
+    }
+    char arch[32];
+    size_t i = 0;
+    while (triple[i] && triple[i] != '-' && i + 1u < sizeof(arch)) {
+        arch[i] = (char)tolower((unsigned char)triple[i]);
+        i++;
+    }
+    arch[i] = '\0';
+    if (strcmp(arch, "avr") == 0 || strcmp(arch, "msp430") == 0 ||
+        strcmp(arch, "z80") == 0 || strcmp(arch, "i8051") == 0 ||
+        strcmp(arch, "mos6502") == 0 || strcmp(arch, "mos65816") == 0 ||
+        strcmp(arch, "stm8") == 0 || strcmp(arch, "pic16") == 0 ||
+        strcmp(arch, "pic18") == 0) {
+        return 2;
+    }
+    if (strcmp(arch, "i386") == 0 || strcmp(arch, "i486") == 0 ||
+        strcmp(arch, "i586") == 0 || strcmp(arch, "i686") == 0 ||
+        strcmp(arch, "x86") == 0 || strcmp(arch, "arm") == 0 ||
+        strncmp(arch, "armv", 4u) == 0 || strncmp(arch, "thumb", 5u) == 0 ||
+        strcmp(arch, "riscv32") == 0 || strcmp(arch, "wasm32") == 0 ||
+        strcmp(arch, "mips") == 0 || strcmp(arch, "mipsel") == 0 ||
+        strcmp(arch, "ppc") == 0 || strcmp(arch, "powerpc") == 0 ||
+        strcmp(arch, "sparc") == 0 || strcmp(arch, "m68k") == 0 ||
+        strcmp(arch, "xtensa") == 0) {
+        return 4;
     }
     return 8;
+}
+
+int64_t __a68f_ptr_size(void) {
+    if (g_ptr_size_cached) return g_ptr_size_val;
+
+    int64_t ptr_bytes = 0;
+    bool found = false;
+
+    /* 1. Try PIRC environment variable if set */
+    char env_pirc[1024];
+    int64_t env_len = __pir_os_getenv("PIRC", env_pirc, (int64_t)sizeof(env_pirc));
+    if (env_len > 0 && env_len < (int64_t)sizeof(env_pirc)) {
+        if (a68_has_path_sep(env_pirc)) {
+            found = a68_try_pirc_candidate(env_pirc, &ptr_bytes);
+        } else {
+            found = a68_query_pirc_ptr_bytes(env_pirc, PIR_PROC_SEARCH_PATH, &ptr_bytes);
+        }
+    }
+
+    /* 2. Walk ancestor directories of our own executable for build/pirc or sibling pirc */
+    if (!found) {
+        char exe_path[1024];
+        int64_t exelen = __pir_os_exe_path(exe_path, (int64_t)sizeof(exe_path));
+        if (exelen > 0 && exelen < (int64_t)sizeof(exe_path)) {
+            char dir[1024];
+            memcpy(dir, exe_path, (size_t)exelen + 1u);
+            for (int depth = 0; depth < 6 && !found; depth++) {
+                size_t len = strlen(dir);
+                while (len > 0u && a68_is_path_sep(dir[len - 1u])) len--;
+                while (len > 0u && !a68_is_path_sep(dir[len - 1u])) len--;
+                if (len == 0u) break;
+                if (len > 1u && a68_is_path_sep(dir[len - 1u])) len--;
+                dir[len] = '\0';
+
+                char bdir[1024];
+                char cand[1024];
+                a68_join_path(bdir, sizeof(bdir), dir, "build");
+                a68_join_path(cand, sizeof(cand), bdir, "pirc");
+                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                a68_join_path(cand, sizeof(cand), bdir, "pirc.exe");
+                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                a68_join_path(cand, sizeof(cand), dir, "pirc");
+                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                a68_join_path(cand, sizeof(cand), dir, "pirc.exe");
+                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+            }
+        }
+    }
+
+    /* 3. Try 'pirc' on PATH */
+    if (!found) {
+        found = a68_query_pirc_ptr_bytes("pirc", PIR_PROC_SEARCH_PATH, &ptr_bytes);
+    }
+
+    /* 4. Clean fallback only if pirc is unavailable */
+    if (!found) {
+        ptr_bytes = a68_fallback_ptr_size(g_target_triple);
+    }
+
+    g_ptr_size_val = ptr_bytes;
+    g_ptr_size_cached = true;
+    return g_ptr_size_val;
 }
 
 static void rs_num_to_cfloat(A68Vec s, char out[256]) {
@@ -1400,9 +1804,13 @@ int64_t __a68f_parse_f32_bits(A68Vec s) {
 }
 
 void __a68f_err(A68Vec msg) {
-    fprintf(stderr, "a68-pir: error: ");
-    if (msg.ptr && msg.len > 0) fwrite(msg.ptr, 1u, (size_t)msg.len, stderr);
-    fputc('\n', stderr);
+    a68_std_init();
+    (void)pir_bf_puts(&g_bf_stderr, "a68-pir: error: ");
+    if (msg.ptr && msg.len > 0) {
+        (void)pir_bf_write(&g_bf_stderr, msg.ptr, msg.len);
+    }
+    (void)pir_bf_putc(&g_bf_stderr, '\n');
+    (void)pir_bf_flush(&g_bf_stderr);
     g_error_count++;
 }
 
@@ -1420,10 +1828,10 @@ static void tbuf_reserve(A68TextBuf *b, size_t extra) {
     if (b->len + extra + 1u <= b->cap) return;
     size_t ncap = b->cap ? b->cap * 2u : 1024u;
     while (ncap < b->len + extra + 1u) ncap *= 2u;
-    b->data = (char *)realloc(b->data, ncap);
+    b->data = (char *)__pir_os_realloc(b->data, (int64_t)ncap);
     if (!b->data) {
-        fprintf(stderr, "a68-pir: out of memory in output buffer\n");
-        exit(1);
+        a68_err_printf("a68-pir: out of memory in output buffer\n");
+        a68_exit(1);
     }
     b->cap = ncap;
 }
@@ -1437,10 +1845,10 @@ int64_t __a68f_buf_new(void) {
         }
     }
     size_t ncap = g_n_tbufs ? g_n_tbufs * 2u : 64u;
-    g_tbufs = (A68TextBuf *)realloc(g_tbufs, ncap * sizeof(A68TextBuf));
+    g_tbufs = (A68TextBuf *)__pir_os_realloc(g_tbufs, (int64_t)(ncap * sizeof(A68TextBuf)));
     if (!g_tbufs) {
-        fprintf(stderr, "a68-pir: out of memory in buffer table\n");
-        exit(1);
+        a68_err_printf("a68-pir: out of memory in buffer table\n");
+        a68_exit(1);
     }
     memset(g_tbufs + g_n_tbufs, 0, (ncap - g_n_tbufs) * sizeof(A68TextBuf));
     size_t id = g_n_tbufs;
@@ -1526,7 +1934,7 @@ void __a68f_buf_put_san(int64_t bid, A68Vec s) {
 
 void __a68f_buf_put_esc(int64_t bid, A68Vec s) {
     if (!s.ptr || s.len <= 0) return;
-    for (intptr_t i = 0; i < s.len; i++) {
+    for (int64_t i = 0; i < s.len; i++) {
         uint8_t ch = s.ptr[i];
         if (ch == '\\') {
             tbuf_write_raw(bid, "\\\\", 2u);
@@ -1566,6 +1974,6 @@ int8_t __a68f_buf_eq(int64_t a, int64_t b) {
 void __a68f_buf_flush(int64_t bid) {
     if (!g_out_fp || bid < 0 || (size_t)bid >= g_n_tbufs) return;
     if (g_tbufs[bid].len > 0) {
-        fwrite(g_tbufs[bid].data, 1u, g_tbufs[bid].len, g_out_fp);
+        (void)pir_bf_write(g_out_fp, g_tbufs[bid].data, (int64_t)g_tbufs[bid].len);
     }
 }

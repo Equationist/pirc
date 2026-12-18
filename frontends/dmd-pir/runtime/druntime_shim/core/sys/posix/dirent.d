@@ -16,6 +16,6 @@ enum DT_LNK     = 10;
 
 extern (C) nothrow @nogc:
 
-DIR* opendir(const(char)* name);
-int closedir(DIR* dirp);
-pragma(mangle, "__dmd_pir_readdir") dirent* readdir(DIR* dirp);
+pragma(mangle, "__dmd_pir_opendir")  DIR* opendir(const(char)* name);
+pragma(mangle, "__dmd_pir_closedir") int closedir(DIR* dirp);
+pragma(mangle, "__dmd_pir_readdir")  dirent* readdir(DIR* dirp);

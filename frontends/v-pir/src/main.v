@@ -5,28 +5,6 @@ module main
 
 import os
 
-fn default_host_triple() string {
-	$if macos {
-		$if arm64 {
-			return 'aarch64-apple-darwin'
-		} $else {
-			return 'x86_64-apple-darwin'
-		}
-	} $else $if linux {
-		$if arm64 {
-			return 'aarch64-unknown-linux-gnu'
-		} $else {
-			return 'x86_64-unknown-linux-gnu'
-		}
-	} $else $if freebsd {
-		return 'x86_64-unknown-freebsd'
-	} $else $if openbsd {
-		return 'x86_64-unknown-openbsd'
-	} $else {
-		return 'x86_64-unknown-linux-gnu'
-	}
-}
-
 fn print_usage() {
 	eprintln('Usage: v-pir [options] <source.v | dir>')
 	eprintln('Options:')
@@ -38,7 +16,7 @@ fn print_usage() {
 	eprintln('  -c                    Emit native object file (.o) via pirc')
 	eprintln('  -O0 | -O1 | -O2 | -O3 pirc optimization level (default: -O0)')
 	eprintln('  -prod                 Enable V SSA optimizer + pirc -O2')
-	eprintln('  --target=<triple>     PIR target triple (default: ${default_host_triple()})')
+	eprintln('  --target=<triple>     PIR target triple (default: pirc host target)')
 	eprintln('  --vroot=<dir>         Override upstream V root directory (or \$VROOT)')
 	eprintln('  --pirc=<path>         Override pirc binary path (or \$PIRC)')
 	eprintln('  --no-builtin          Skip loading vlib/builtin (minimal freestanding mode)')
@@ -49,6 +27,19 @@ fn print_usage() {
 	eprintln('  -o, --output <path>   Output file path')
 	eprintln('  -l<lib>               Extra link library')
 	eprintln('  -h, --help            Show this help')
+}
+
+fn append_darwin_arch_flags(mut args []string, tinfo PirTargetInfo) {
+	if tinfo.os != 'macos' {
+		return
+	}
+	if tinfo.arch == 'x86_64' {
+		args << '-arch'
+		args << 'x86_64'
+	} else if tinfo.arch == 'aarch64' {
+		args << '-arch'
+		args << 'arm64'
+	}
 }
 
 fn run_cmd(args []string) int {
@@ -76,7 +67,7 @@ fn main() {
 	mut run_ssa_opt := false
 	mut opt_level := '-O0'
 	mut opt_explicit := false
-	mut target := default_host_triple()
+	mut target := ''
 	mut vroot_override := os.getenv('VROOT')
 	mut pirc_path := os.getenv('PIRC')
 	mut out_path := ''
@@ -126,25 +117,31 @@ fn main() {
 			pirc_path = a[7..]
 		} else if a == '-d' {
 			i++
-			if i < args.len {
-				defines << args[i]
+			if i >= args.len {
+				eprintln('v-pir: missing argument after `${a}`')
+				exit(1)
 			}
+			defines << args[i]
 		} else if a.starts_with('--define=') {
 			defines << a[9..]
 		} else if a.starts_with('-d=') {
 			defines << a[3..]
 		} else if a == '-p' {
 			i++
-			if i < args.len {
-				search_dirs << args[i]
+			if i >= args.len {
+				eprintln('v-pir: missing argument after `${a}`')
+				exit(1)
 			}
+			search_dirs << args[i]
 		} else if a.starts_with('--path=') {
 			search_dirs << a[7..]
 		} else if a == '-o' || a == '--output' {
 			i++
-			if i < args.len {
-				out_path = args[i]
+			if i >= args.len {
+				eprintln('v-pir: missing argument after `${a}`')
+				exit(1)
 			}
+			out_path = args[i]
 		} else if a.starts_with('-l') {
 			extra_libs << a
 		} else if a.starts_with('-') {
@@ -167,7 +164,12 @@ fn main() {
 	repo_root := os.dir(os.dir(frontend_dir))
 
 	if pirc_path.len == 0 {
-		pirc_path = os.join_path(repo_root, 'build', 'pirc')
+		cand := os.join_path(repo_root, 'build', 'pirc')
+		if !os.is_file(cand) && os.is_file(cand + '.exe') {
+			pirc_path = cand + '.exe'
+		} else {
+			pirc_path = cand
+		}
 	}
 	vroot := if vroot_override.len > 0 {
 		vroot_override
@@ -175,10 +177,15 @@ fn main() {
 		os.join_path(frontend_dir, 'build', 'upstream', 'v')
 	}
 
+	tinfo := query_pirc_target_info(pirc_path, target) or {
+		eprintln(err.msg())
+		exit(1)
+	}
+
 	fe := run_v_frontend(FrontendOptions{
 		input_path:  input_path
 		vroot:       vroot
-		target:      target
+		target_info: tinfo
 		defines:     defines
 		search_dirs: search_dirs
 		no_builtin:  no_builtin
@@ -193,7 +200,8 @@ fn main() {
 		eprint(dump_ssa(fe.module))
 	}
 
-	mut cg := PirCodegen.new(fe.module, fe.ast, target, fe.ptr_bytes, debug_info)
+	mut cg := PirCodegen.new(fe.module, fe.ast, tinfo.triple, tinfo.ptr_bytes, tinfo.is_big_endian,
+		debug_info)
 	pir_text := cg.emit_module() or {
 		eprintln(err.msg())
 		exit(1)
@@ -211,7 +219,7 @@ fn main() {
 		exit(0)
 	}
 
-	tmp_dir := os.join_path(frontend_dir, 'build', 'rt_cache')
+	tmp_dir := os.temp_dir()
 	os.mkdir_all(tmp_dir) or {}
 	trimmed_in := input_path.trim_right('/\\')
 	raw_name := if trimmed_in.len == 0 || trimmed_in == '.' {
@@ -221,7 +229,7 @@ fn main() {
 	}
 	base_stem := if os.is_dir(input_path) { raw_name } else { raw_name.all_before_last('.') }
 	base_name := if base_stem.len > 0 { base_stem } else { 'out' }
-	pir_file := os.join_path(tmp_dir, '${base_name}_${os.getpid()}.pir')
+	pir_file := os.join_path(tmp_dir, 'vpir_${base_name}_${os.getpid()}.pir')
 	os.write_file(pir_file, pir_text) or {
 		eprintln('v-pir: failed writing temp PIR `${pir_file}`: ${err}')
 		exit(1)
@@ -235,14 +243,14 @@ fn main() {
 
 	if emit_asm {
 		asm_out := if out_path.len > 0 { out_path } else { '${base_name}.s' }
-		rc := run_cmd([pirc_path, '--target=${target}', opt_level, '-S', pir_file, '-o', asm_out])
+		rc := run_cmd([pirc_path, '--target=${tinfo.triple}', opt_level, '-S', pir_file, '-o', asm_out])
 		os.rm(pir_file) or {}
 		exit(rc)
 	}
 
 	if compile_obj {
 		obj_out := if out_path.len > 0 { out_path } else { '${base_name}.o' }
-		rc := run_cmd([pirc_path, '--target=${target}', opt_level, '-c', pir_file, '-o', obj_out])
+		rc := run_cmd([pirc_path, '--target=${tinfo.triple}', opt_level, '-c', pir_file, '-o', obj_out])
 		os.rm(pir_file) or {}
 		exit(rc)
 	}
@@ -254,8 +262,8 @@ fn main() {
 	}
 
 	// Compile PIR -> native object file -> link executable with system C linker.
-	obj_file := os.join_path(tmp_dir, '${base_name}_${os.getpid()}.o')
-	rc1 := run_cmd([pirc_path, '--target=${target}', opt_level, '-c', pir_file, '-o', obj_file])
+	obj_file := os.join_path(tmp_dir, 'vpir_${base_name}_${os.getpid()}.o')
+	rc1 := run_cmd([pirc_path, '--target=${tinfo.triple}', opt_level, '-c', pir_file, '-o', obj_file])
 	os.rm(pir_file) or {}
 	if rc1 != 0 {
 		exit(rc1)
@@ -268,8 +276,8 @@ fn main() {
 	mut rt_obj := ''
 	pir_rt_c := os.join_path(repo_root, 'runtime', 'pir_rt.c')
 	if os.is_file(pir_rt_c) {
-		target_tag := sanitize_pir_label(target)
-		cand_obj := os.join_path(tmp_dir, 'pir_rt_${target_tag}.o')
+		target_tag := sanitize_pir_label(tinfo.triple)
+		cand_obj := os.join_path(tmp_dir, 'vpir_rt_${target_tag}.o')
 		mut need_rt := !os.is_file(cand_obj)
 		if !need_rt {
 			if os.file_last_mod_unix(pir_rt_c) > os.file_last_mod_unix(cand_obj) {
@@ -277,15 +285,9 @@ fn main() {
 			}
 		}
 		if need_rt {
-			rt_tmp := os.join_path(tmp_dir, 'pir_rt_${target_tag}_${os.getpid()}.o.tmp')
-			mut rt_cc_args := [cc, '-std=c99', '-D_XOPEN_SOURCE=700', '-O2']
-			if target.starts_with('x86_64-apple-darwin') {
-				rt_cc_args << '-arch'
-				rt_cc_args << 'x86_64'
-			} else if target.starts_with('aarch64-apple-darwin') {
-				rt_cc_args << '-arch'
-				rt_cc_args << 'arm64'
-			}
+			rt_tmp := os.join_path(tmp_dir, 'vpir_rt_${target_tag}_${os.getpid()}.o.tmp')
+			mut rt_cc_args := [cc, '-std=c99', '-O2']
+			append_darwin_arch_flags(mut rt_cc_args, tinfo)
 			rt_cc_args << ['-c', pir_rt_c, '-o', rt_tmp]
 			rc_rt := run_cmd(rt_cc_args)
 			if rc_rt != 0 {
@@ -306,19 +308,17 @@ fn main() {
 	}
 
 	mut link_args := [cc]
-	if target.starts_with('x86_64-apple-darwin') {
-		link_args << '-arch'
-		link_args << 'x86_64'
-	} else if target.starts_with('aarch64-apple-darwin') {
-		link_args << '-arch'
-		link_args << 'arm64'
-	}
+	append_darwin_arch_flags(mut link_args, tinfo)
 	link_args << obj_file
 	if rt_obj.len > 0 {
 		link_args << rt_obj
 	}
-	link_args << '-lm'
-	link_args << '-lpthread'
+	if tinfo.pal !in ['win32', 'baremetal', 'uefi'] {
+		link_args << '-lm'
+	}
+	if tinfo.pal == 'posix' {
+		link_args << '-lpthread'
+	}
 	for lib in extra_libs {
 		link_args << lib
 	}

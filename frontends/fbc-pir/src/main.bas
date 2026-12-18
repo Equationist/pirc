@@ -1,10 +1,25 @@
 ' Copyright (c) 2026 Ummon Karpe
 ' SPDX-License-Identifier: MIT
 '
-' CLI driver for fbc-pir: Zero-upstream-edits FreeBASIC (fbc) -> PIR v1.0.0 HIR compiler bridge.
+' CLI driver for fbc-pir: Zero-Upstream-Edits FreeBASIC (fbc) -> PIR v1.0.0 HIR compiler bridge.
 
 #include once "pir_common.bi"
+#include once "hash.bi"
 #include once "file.bi"
+
+#ifdef __FB_WIN32__
+declare function GetCurrentProcessId alias "GetCurrentProcessId" ( ) as ulong
+private function hGetPid( ) as ulong
+	return GetCurrentProcessId( )
+end function
+#else
+extern "c"
+declare function getpid( ) as long
+end extern
+private function hGetPid( ) as ulong
+	return culng( getpid( ) )
+end function
+#endif
 
 enum FBC_PIR_MODE
 	MODE_LINK_EXE = 0
@@ -14,6 +29,19 @@ enum FBC_PIR_MODE
 	MODE_EMIT_ASM
 	MODE_EMIT_OBJ
 end enum
+
+type PIRTARGETINFO
+	valid      as integer
+	triple     as string
+	arch       as string
+	os         as string
+	abi        as string
+	obj_format as string
+	pal        as string
+	ptr_bytes  as integer
+	endian     as string
+	sym_prefix as string
+end type
 
 private function hShellQuote( byref s as string ) as string
 	dim as string out_s = "'"
@@ -64,119 +92,173 @@ private function hBaseNameNoExt( byref p as string ) as string
 	return bn
 end function
 
-private function hDefaultHostTriple( ) as string
-#if defined( __FB_DARWIN__ )
-	#if defined( __FB_ARM__ ) or defined( __FB_AARCH64__ )
-		return "aarch64-apple-darwin"
-	#elseif defined( __FB_64BIT__ )
-		return "x86_64-apple-darwin"
-	#else
-		return "i386-apple-darwin"
-	#endif
-#elseif defined( __FB_LINUX__ )
-	#if defined( __FB_ARM__ ) or defined( __FB_AARCH64__ )
-		#if defined( __FB_64BIT__ )
-			return "aarch64-unknown-linux-gnu"
-		#else
-			return "armv7-unknown-linux-gnueabihf"
-		#endif
-	#elseif defined( __FB_64BIT__ )
-		return "x86_64-unknown-linux-gnu"
-	#else
-		return "i386-unknown-linux-gnu"
-	#endif
-#elseif defined( __FB_FREEBSD__ )
-	return "x86_64-unknown-freebsd"
-#elseif defined( __FB_WIN32__ )
-	#if defined( __FB_64BIT__ )
-		return "x86_64-pc-windows-msvc"
-	#else
-		return "i386-pc-windows-msvc"
-	#endif
-#else
-	return "x86_64-unknown-linux-gnu"
-#endif
+private function hGetTmpDir( ) as string
+	dim as string d = environ( "TMPDIR" )
+	if( len( d ) = 0 ) then d = environ( "TEMP" )
+	if( len( d ) = 0 ) then d = environ( "TMP" )
+	if( len( d ) = 0 ) then d = "/tmp"
+	while( len( d ) > 1 andalso (right( d, 1 ) = "/" or right( d, 1 ) = "\") )
+		d = left( d, len( d ) - 1 )
+	wend
+	return d
 end function
 
-private sub hMapTargetTripleToFb _
+'' Query canonical target metadata directly from `pirc [--target=...] --print-target-info`.
+private function hQueryTargetInfo _
 	( _
-		byref triple as string, _
+		byref pirc_path as string, _
+		byref req_triple as string, _
+		byref info as PIRTARGETINFO _
+	) as integer
+
+	info.valid = FALSE
+	info.triple = ""
+	info.arch = ""
+	info.os = ""
+	info.abi = ""
+	info.obj_format = ""
+	info.pal = ""
+	info.ptr_bytes = 8
+	info.endian = "little"
+	info.sym_prefix = ""
+
+	dim as string cmd = hShellQuote( pirc_path )
+	if( len( req_triple ) > 0 ) then
+		cmd += " --target=" + hShellQuote( req_triple )
+	end if
+	cmd += " --print-target-info"
+
+	dim as integer f = freefile
+	if( open pipe( cmd, for input, as #f ) <> 0 ) then
+		return FALSE
+	end if
+
+	dim as string ln
+	while( not eof( f ) )
+		line input #f, ln
+		if( len( ln ) > 0 andalso right( ln, 1 ) = chr( 13 ) ) then
+			ln = left( ln, len( ln ) - 1 )
+		end if
+		dim as integer eq = instr( ln, "=" )
+		if( eq > 1 ) then
+			dim as string k = left( ln, eq - 1 )
+			dim as string v = mid( ln, eq + 1 )
+			select case k
+			case "triple"     : info.triple = v
+			case "arch"       : info.arch = v
+			case "os"         : info.os = v
+			case "abi"        : info.abi = v
+			case "obj_format" : info.obj_format = v
+			case "pal"        : info.pal = v
+			case "ptr_bytes"  : info.ptr_bytes = valint( v )
+			case "endian"     : info.endian = v
+			case "sym_prefix" : info.sym_prefix = v
+			end select
+		end if
+	wend
+	close #f
+
+	if( len( info.triple ) > 0 ) then
+		info.valid = TRUE
+		if( info.ptr_bytes <= 0 ) then info.ptr_bytes = 8
+		return TRUE
+	end if
+	return FALSE
+end function
+
+private sub hMapTargetInfoToFb _
+	( _
+		byref info as PIRTARGETINFO, _
 		byref out_os as integer, _
 		byref out_cpu as integer _
 	)
-	dim as string lt = lcase( triple )
-
-	'' OS
-	if( instr( lt, "darwin" ) > 0 or instr( lt, "macos" ) > 0 ) then
+	select case lcase( info.os )
+	case "macos", "darwin"
 		out_os = FB_COMPTARGET_DARWIN
-	elseif( instr( lt, "windows" ) > 0 or instr( lt, "mingw" ) > 0 or instr( lt, "msvc" ) > 0 ) then
+	case "windows"
 		out_os = FB_COMPTARGET_WIN32
-	elseif( instr( lt, "freebsd" ) > 0 ) then
+	case "freebsd"
 		out_os = FB_COMPTARGET_FREEBSD
-	elseif( instr( lt, "openbsd" ) > 0 ) then
+	case "openbsd"
 		out_os = FB_COMPTARGET_OPENBSD
-	elseif( instr( lt, "netbsd" ) > 0 ) then
+	case "netbsd"
 		out_os = FB_COMPTARGET_NETBSD
-	elseif( instr( lt, "dragonfly" ) > 0 ) then
+	case "dragonfly"
 		out_os = FB_COMPTARGET_DRAGONFLY
-	else
+	case else
 		out_os = FB_COMPTARGET_LINUX
-	end if
+	end select
 
-	'' CPU / pointer width
-	if( left( lt, 7 ) = "aarch64" or left( lt, 5 ) = "arm64" ) then
+	select case lcase( info.arch )
+	case "aarch64", "arm64"
 		out_cpu = FB_CPUTYPE_AARCH64
-	elseif( left( lt, 6 ) = "x86_64" or left( lt, 5 ) = "amd64" ) then
+	case "x86_64", "amd64"
 		out_cpu = FB_CPUTYPE_X86_64
-	elseif( left( lt, 7 ) = "riscv64" or left( lt, 11 ) = "loongarch64" or _
-	        left( lt, 7 ) = "sparc64" or left( lt, 6 ) = "mips64" or left( lt, 5 ) = "s390x" ) then
-		'' 64-bit LP64 Unix CPU layout
-		out_cpu = FB_CPUTYPE_AARCH64
-	elseif( left( lt, 11 ) = "powerpc64le" or left( lt, 7 ) = "ppc64le" ) then
+	case "ppc64le", "powerpc64le"
 		out_cpu = FB_CPUTYPE_PPC64LE
-	elseif( left( lt, 9 ) = "powerpc64" or left( lt, 5 ) = "ppc64" ) then
+	case "ppc64", "powerpc64"
 		out_cpu = FB_CPUTYPE_PPC64
-	elseif( left( lt, 7 ) = "powerpc" or left( lt, 3 ) = "ppc" ) then
+	case "ppc", "powerpc"
 		out_cpu = FB_CPUTYPE_PPC
-	elseif( left( lt, 4 ) = "i386" or left( lt, 4 ) = "i486" or left( lt, 4 ) = "i586" or left( lt, 4 ) = "i686" ) then
+	case "i386", "i486", "i586", "i686"
 		out_cpu = FB_CPUTYPE_686
-	elseif( left( lt, 3 ) = "arm" or left( lt, 5 ) = "thumb" or left( lt, 7 ) = "riscv32" or _
-	        left( lt, 6 ) = "wasm32" or left( lt, 4 ) = "mips" or left( lt, 5 ) = "sparc" or _
-	        left( lt, 4 ) = "m68k" or left( lt, 6 ) = "xtensa" ) then
-		out_cpu = FB_CPUTYPE_ARMV7A
-	else
-		out_cpu = FB_CPUTYPE_X86_64
-	end if
+	case else
+		if( info.ptr_bytes >= 8 ) then
+			if( info.endian = "big" ) then
+				out_cpu = FB_CPUTYPE_PPC64
+			else
+				out_cpu = FB_CPUTYPE_AARCH64
+			end if
+		else
+			if( info.endian = "big" ) then
+				out_cpu = FB_CPUTYPE_PPC
+			else
+				out_cpu = FB_CPUTYPE_ARMV7A
+			end if
+		end if
+	end select
 end sub
 
-private function hFbTargetLibSubdir( byref triple as string ) as string
-	dim as string lt = lcase( triple )
+private function hFbTargetLibSubdir( byref info as PIRTARGETINFO ) as string
+	dim as string os_l = lcase( info.os )
 	dim as string os_part = "linux"
-	if( instr( lt, "darwin" ) > 0 or instr( lt, "macos" ) > 0 ) then
+	if( os_l = "macos" or os_l = "darwin" ) then
 		os_part = "darwin"
-	elseif( instr( lt, "freebsd" ) > 0 ) then
-		os_part = "freebsd"
-	elseif( instr( lt, "openbsd" ) > 0 ) then
-		os_part = "openbsd"
-	elseif( instr( lt, "netbsd" ) > 0 ) then
-		os_part = "netbsd"
-	elseif( instr( lt, "windows" ) > 0 ) then
-		if( left( lt, 6 ) = "x86_64" ) then return "win64"
-		return "win32"
+	elseif( os_l = "windows" ) then
+		return iif( info.ptr_bytes >= 8, "win64", "win32" )
+	elseif( os_l = "freebsd" or os_l = "openbsd" or os_l = "netbsd" ) then
+		os_part = os_l
 	end if
 
-	dim as string arch_part = "x86_64"
-	if( left( lt, 7 ) = "aarch64" or left( lt, 5 ) = "arm64" ) then
+	dim as string arch_l = lcase( info.arch )
+	dim as string arch_part = arch_l
+	if( arch_l = "aarch64" or arch_l = "arm64" ) then
 		arch_part = "aarch64"
-	elseif( left( lt, 6 ) = "x86_64" ) then
+	elseif( arch_l = "x86_64" or arch_l = "amd64" ) then
 		arch_part = "x86_64"
-	elseif( left( lt, 4 ) = "i386" or left( lt, 4 ) = "i686" ) then
+	elseif( arch_l = "i386" or arch_l = "i686" ) then
 		arch_part = "x86"
-	elseif( left( lt, 3 ) = "arm" ) then
+	elseif( left( arch_l, 3 ) = "arm" ) then
 		arch_part = "arm"
 	end if
 	return os_part + "-" + arch_part
 end function
+
+private sub hApplyErrOpt( byval level as integer )
+	if( level >= 1 ) then
+		fbSetOption( FB_COMPOPT_ERRORCHECK, TRUE )
+		fbSetOption( FB_COMPOPT_UNWINDINFO, TRUE )
+	end if
+	if( level >= 2 ) then
+		fbSetOption( FB_COMPOPT_RESUMEERROR, TRUE )
+	end if
+	if( level >= 3 ) then
+		fbSetOption( FB_COMPOPT_EXTRAERRCHECK, TRUE )
+		fbSetOption( FB_COMPOPT_ERRLOCATION, TRUE )
+		fbSetOption( FB_COMPOPT_ARRAYBOUNDCHECK, TRUE )
+		fbSetOption( FB_COMPOPT_NULLPTRCHECK, TRUE )
+	end if
+end sub
 
 private sub hPrintUsage( )
 	print "fbc-pir — Zero-Upstream-Edits FreeBASIC (fbc) -> PIR v1.0.0 HIR Compiler Bridge"
@@ -193,11 +275,11 @@ private sub hPrintUsage( )
 	print ""
 	print "Options:"
 	print "  -O0 | -O1 | -O2 | -O3 Optimization level passed to pirc (default: -O0)"
-	print "  --target=<triple>     PIR target triple (default: host triple)"
+	print "  --target=<triple>     PIR target triple (default: host triple from pirc)"
 	print "  -lang <dialect>       FreeBASIC dialect: fb, fblite, qb, deprecated (default: fb)"
 	print "  -i <dir>              Add include search path"
 	print "  -d <sym>[=<val>]      Predefine preprocessor symbol"
-	print "  -e | -ex | -exx       Runtime error checking / RESUME / bounds+null checks"
+	print "  -e | -ex | -exx       Runtime error checking / RESUME / bounds+null+location checks"
 	print "  -g, --debug           Emit PIR .file/.loc debug line locations"
 	print "  -w <level>            Warning level (all, pedantic, none, or number)"
 	print "  -m <module>           Specify main module name"
@@ -245,13 +327,208 @@ private function hWriteEntireFile( byref path as string, byref content as string
 	return TRUE
 end function
 
-'' Strip `.target "..."` line from a PIR string (for merging modules)
-private function hStripTargetLine( byref s as string ) as string
-	dim as integer p = instr( s, ".target " )
-	if( p <= 0 ) then return s
-	dim as integer nl = instr( p, s, !"\n" )
-	if( nl <= 0 ) then return left( s, p - 1 )
-	return left( s, p - 1 ) + mid( s, nl + 1 )
+'' ---------------------------------------------------------------------------
+'' --interp PIR Module & Runtime Merger (deduplicates externs & resolves iptr)
+'' ---------------------------------------------------------------------------
+
+private function hIsWordChar( byval c as integer ) as integer
+	return ((c >= asc("A") and c <= asc("Z")) or _
+	        (c >= asc("a") and c <= asc("z")) or _
+	        (c >= asc("0") and c <= asc("9")) or _
+	        (c = asc("_")))
+end function
+
+'' Replace standalone token `iptr` with concrete target int-ptr type ("i64" / "i32")
+'' so the portable runtime matches compiled FreeBASIC call sites on both 64-bit and 32-bit.
+private function hSpecializeIptr( byref text as string, byref concrete as string ) as string
+	dim as string out_s = ""
+	dim as integer n = len( text )
+	dim as integer i = 1
+	while( i <= n )
+		dim as integer p = instr( i, text, "iptr" )
+		if( p <= 0 ) then
+			out_s += mid( text, i )
+			exit while
+		end if
+		dim as integer ok_before = (p = 1) orelse (not hIsWordChar( text[p - 2] ))
+		dim as integer ok_after = (p + 4 > n) orelse (not hIsWordChar( text[p + 3] ))
+		if( ok_before and ok_after ) then
+			out_s += mid( text, i, p - i ) + concrete
+			i = p + 4
+		else
+			out_s += mid( text, i, p - i + 4 )
+			i = p + 4
+		end if
+	wend
+	return out_s
+end function
+
+'' Extract a PIR symbol token (`@ident` or `@"..."`) starting at the first `@` in s.
+private function hExtractPirSym( byref s as string ) as string
+	dim as integer p = instr( s, "@" )
+	if( p <= 0 ) then return ""
+	dim as integer n = len( s )
+	if( p < n andalso s[p] = asc("""") ) then
+		dim as integer j = p + 2
+		while( j <= n )
+			dim as integer c = s[j - 1]
+			if( c = asc("\") and j < n ) then
+				j += 2
+			elseif( c = asc("""") ) then
+				return mid( s, p, j - p + 1 )
+			else
+				j += 1
+			end if
+		wend
+		return mid( s, p )
+	else
+		dim as integer j = p + 1
+		while( j <= n andalso hIsWordChar( s[j - 1] ) )
+			j += 1
+		wend
+		return mid( s, p, j - p )
+	end if
+end function
+
+private sub hStrSetMark( byval st as TSTRSET ptr, byref key as string )
+	if( len( key ) > 0 andalso hashLookup( @st->hash, strptr( key ) ) = NULL ) then
+		strsetAdd( st, key, 1 )
+	end if
+end sub
+
+private function hStrSetHas( byval st as TSTRSET ptr, byref key as string ) as integer
+	if( len( key ) = 0 ) then return FALSE
+	return (hashLookup( @st->hash, strptr( key ) ) <> NULL)
+end function
+
+private function hNextLine( byref text as string, byref pos_i as integer ) as string
+	dim as integer n = len( text )
+	if( pos_i > n ) then return ""
+	dim as integer nl = instr( pos_i, text, !"\n" )
+	dim as string ln
+	if( nl <= 0 ) then
+		ln = mid( text, pos_i )
+		pos_i = n + 1
+	else
+		ln = mid( text, pos_i, nl - pos_i )
+		pos_i = nl + 1
+	end if
+	if( len( ln ) > 0 andalso right( ln, 1 ) = chr( 13 ) ) then
+		ln = left( ln, len( ln ) - 1 )
+	end if
+	return ln
+end function
+
+private function hMergePirForInterp _
+	( _
+		mods() as string, _
+		byval mod_count as integer, _
+		byref raw_rt as string, _
+		byval ptr_bytes as integer _
+	) as string
+
+	dim as TSTRSET def_procs
+	dim as TSTRSET def_globs
+	dim as TSTRSET seen_proc_ext
+	dim as TSTRSET seen_data_ext
+	strsetInit( @def_procs, 256 )
+	strsetInit( @def_globs, 256 )
+	strsetInit( @seen_proc_ext, 256 )
+	strsetInit( @seen_data_ext, 256 )
+
+	'' Pass 1: collect all defined procedures and globals from user modules
+	for m as integer = 0 to mod_count - 1
+		dim as integer p = 1
+		dim as integer n = len( mods(m) )
+		while( p <= n )
+			dim as string ln = hNextLine( mods(m), p )
+			if( left( ln, 6 ) = ".proc " and left( ln, 13 ) <> ".proc extern " ) then
+				hStrSetMark( @def_procs, hExtractPirSym( ln ) )
+			elseif( (left( ln, 6 ) = ".data " and left( ln, 13 ) <> ".data extern ") or _
+			        (left( ln, 8 ) = ".rodata " and left( ln, 15 ) <> ".rodata extern ") or _
+			        (left( ln, 5 ) = ".tls " and left( ln, 12 ) <> ".tls extern ") ) then
+				hStrSetMark( @def_globs, hExtractPirSym( ln ) )
+			end if
+		wend
+	next
+
+	'' Pass 2: specialize runtime `iptr` -> concrete target int-ptr width & filter out
+	'' any runtime procedure already defined by user code (e.g. user-defined @nearbyint).
+	dim as string filtered_rt = ""
+	if( len( raw_rt ) > 0 ) then
+		dim as string concrete_iptr = iif( ptr_bytes = 4, "i32", "i64" )
+		dim as string rt = hSpecializeIptr( raw_rt, concrete_iptr )
+		dim as integer p = 1
+		dim as integer n = len( rt )
+		dim as integer skipping = FALSE
+		while( p <= n )
+			dim as string ln = hNextLine( rt, p )
+			if( skipping ) then
+				if( trim( ln ) = ".endproc" ) then
+					skipping = FALSE
+				end if
+				continue while
+			end if
+			if( left( ln, 6 ) = ".proc " and left( ln, 13 ) <> ".proc extern " ) then
+				dim as string sym = hExtractPirSym( ln )
+				if( hStrSetHas( @def_procs, sym ) ) then
+					skipping = TRUE
+					continue while
+				end if
+				hStrSetMark( @def_procs, sym )
+			elseif( (left( ln, 6 ) = ".data " and left( ln, 13 ) <> ".data extern ") or _
+			        (left( ln, 8 ) = ".rodata " and left( ln, 15 ) <> ".rodata extern ") or _
+			        (left( ln, 5 ) = ".tls " and left( ln, 12 ) <> ".tls extern ") ) then
+				hStrSetMark( @def_globs, hExtractPirSym( ln ) )
+			end if
+			filtered_rt += ln + !"\n"
+		wend
+	end if
+
+	'' Pass 3: concatenate modules + filtered runtime, stripping redundant .target and extern decls
+	dim as string out_s = ""
+	dim as integer total_chunks = mod_count + iif( len( filtered_rt ) > 0, 1, 0 )
+	for c as integer = 0 to total_chunks - 1
+		dim as string chunk
+		if( c < mod_count ) then
+			chunk = mods(c)
+		else
+			chunk = filtered_rt
+		end if
+		dim as integer p = 1
+		dim as integer n = len( chunk )
+		while( p <= n )
+			dim as string ln = hNextLine( chunk, p )
+			if( c > 0 and left( ln, 8 ) = ".target " ) then
+				continue while
+			end if
+			if( left( ln, 13 ) = ".proc extern " ) then
+				dim as string sym = hExtractPirSym( ln )
+				if( hStrSetHas( @def_procs, sym ) or hStrSetHas( @seen_proc_ext, sym ) ) then
+					continue while
+				end if
+				hStrSetMark( @seen_proc_ext, sym )
+			elseif( left( ln, 13 ) = ".data extern " or _
+			        left( ln, 15 ) = ".rodata extern " or _
+			        left( ln, 12 ) = ".tls extern " ) then
+				dim as string sym = hExtractPirSym( ln )
+				if( hStrSetHas( @def_globs, sym ) or hStrSetHas( @seen_data_ext, sym ) ) then
+					continue while
+				end if
+				hStrSetMark( @seen_data_ext, sym )
+			end if
+			out_s += ln + !"\n"
+		wend
+		if( c + 1 < total_chunks ) then
+			out_s += !"\n"
+		end if
+	next
+
+	strsetEnd( @def_procs )
+	strsetEnd( @def_globs )
+	strsetEnd( @seen_proc_ext )
+	strsetEnd( @seen_data_ext )
+	return out_s
 end function
 
 '' Called by upstream pp.bas when a source file contains `#cmdline "..."`.
@@ -265,7 +542,7 @@ sub fbcParseArgsFromString _
 	dim as string s = trim( *args_in )
 	if( len( s ) = 0 ) then exit sub
 
-	'' Parse simple whitespace-delimited tokens for common #cmdline flags (-lang, -d, -i, -e/-ex/-exx)
+	'' Parse whitespace-delimited tokens for #cmdline flags (-lang, -forcelang, -d, -i, -e/-ex/-exx)
 	dim as integer pos_i = 1
 	dim as integer slen = len( s )
 	while( pos_i <= slen )
@@ -279,17 +556,15 @@ sub fbcParseArgsFromString _
 		wend
 		dim as string tok = mid( s, start_i, pos_i - start_i )
 		if( tok = "-e" ) then
-			fbSetOption( FB_COMPOPT_ERRORCHECK, TRUE )
+			hApplyErrOpt( 1 )
+			if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
 		elseif( tok = "-ex" ) then
-			fbSetOption( FB_COMPOPT_ERRORCHECK, TRUE )
-			fbSetOption( FB_COMPOPT_RESUMEERROR, TRUE )
+			hApplyErrOpt( 2 )
+			if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
 		elseif( tok = "-exx" ) then
-			fbSetOption( FB_COMPOPT_ERRORCHECK, TRUE )
-			fbSetOption( FB_COMPOPT_RESUMEERROR, TRUE )
-			fbSetOption( FB_COMPOPT_EXTRAERRCHECK, TRUE )
-			fbSetOption( FB_COMPOPT_ARRAYBOUNDCHECK, TRUE )
-			fbSetOption( FB_COMPOPT_NULLPTRCHECK, TRUE )
-		elseif( tok = "-lang" ) then
+			hApplyErrOpt( 3 )
+			if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
+		elseif( tok = "-lang" or tok = "-forcelang" ) then
 			while( pos_i <= slen andalso (mid( s, pos_i, 1 ) = " " or mid( s, pos_i, 1 ) = chr( 9 )) )
 				pos_i += 1
 			wend
@@ -298,10 +573,42 @@ sub fbcParseArgsFromString _
 				pos_i += 1
 			wend
 			dim as string ls = lcase( mid( s, vstart, pos_i - vstart ) )
-			if( ls = "fb" ) then fbSetOption( FB_COMPOPT_LANG, FB_LANG_FB )
-			if( ls = "fblite" ) then fbSetOption( FB_COMPOPT_LANG, FB_LANG_FB_FBLITE )
-			if( ls = "qb" ) then fbSetOption( FB_COMPOPT_LANG, FB_LANG_QB )
-			if( ls = "deprecated" ) then fbSetOption( FB_COMPOPT_LANG, FB_LANG_FB_DEPRECATED )
+			dim as integer lv = fbGetLangId( strptr( ls ) )
+			if( lv <> FB_LANG_INVALID ) then
+				if( tok = "-forcelang" or fbGetOption( FB_COMPOPT_FORCELANG ) = FALSE ) then
+					fbSetOption( FB_COMPOPT_LANG, lv )
+					if( tok = "-forcelang" ) then
+						fbSetOption( FB_COMPOPT_FORCELANG, TRUE )
+					end if
+					if( is_source ) then
+						fbSetOption( FB_COMPOPT_RESTART_LANG, lv )
+						fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
+					end if
+				end if
+			end if
+		elseif( tok = "-d" or tok = "-i" ) then
+			while( pos_i <= slen andalso (mid( s, pos_i, 1 ) = " " or mid( s, pos_i, 1 ) = chr( 9 )) )
+				pos_i += 1
+			wend
+			dim as integer vstart = pos_i
+			while( pos_i <= slen andalso mid( s, pos_i, 1 ) <> " " andalso mid( s, pos_i, 1 ) <> chr( 9 ) )
+				pos_i += 1
+			wend
+			dim as string v = mid( s, vstart, pos_i - vstart )
+			if( len( v ) > 0 ) then
+				if( tok = "-d" ) then
+					fbAddPreDefine( v )
+				else
+					fbAddIncludePath( v )
+				end if
+				if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
+			end if
+		elseif( left( tok, 2 ) = "-D" and len( tok ) > 2 ) then
+			fbAddPreDefine( mid( tok, 3 ) )
+			if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
+		elseif( left( tok, 2 ) = "-I" and len( tok ) > 2 ) then
+			fbAddIncludePath( mid( tok, 3 ) )
+			if( is_source ) then fbRestartBeginRequest( FB_RESTART_PARSER_CMDLINE )
 		end if
 	wend
 end sub
@@ -313,9 +620,10 @@ end sub
 private function mainDriver( ) as integer
 	dim as FBC_PIR_MODE mode = MODE_LINK_EXE
 	dim as string opt_level = "-O0"
-	dim as string target_triple = hDefaultHostTriple( )
+	dim as string req_triple = ""
 	dim as string output_path = ""
 	dim as string main_mod = ""
+	dim as integer main_mod_explicit = FALSE
 	dim as string pirc_path = environ( "PIRC" )
 	dim as string fbc_root = environ( "FBC_ROOT" )
 	dim as string cc_exe = environ( "CC" )
@@ -323,9 +631,7 @@ private function mainDriver( ) as integer
 
 	dim as integer lang_id = FB_LANG_FB
 	dim as integer emit_debug = FALSE
-	dim as integer err_e = FALSE
-	dim as integer err_ex = FALSE
-	dim as integer err_exx = FALSE
+	dim as integer err_level = 0
 	dim as integer warn_level = -1
 	dim as integer no_rt = FALSE
 	dim as integer verbose = FALSE
@@ -379,9 +685,17 @@ private function mainDriver( ) as integer
 		elseif( arg = "-O0" or arg = "-O1" or arg = "-O2" or arg = "-O3" ) then
 			opt_level = arg
 		elseif( left( arg, 9 ) = "--target=" ) then
-			target_triple = mid( arg, 10 )
+			req_triple = mid( arg, 10 )
+			if( len( req_triple ) = 0 ) then
+				print #0, "fbc-pir: error: option '--target=' requires a non-empty triple"
+				return 1
+			end if
 		elseif( arg = "--target" ) then
-			target_triple = command( argc )
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '--target' requires an argument"
+				return 1
+			end if
+			req_triple = command( argc )
 			argc += 1
 		elseif( left( arg, 7 ) = "--pirc=" ) then
 			pirc_path = mid( arg, 8 )
@@ -394,18 +708,31 @@ private function mainDriver( ) as integer
 		elseif( arg = "-v" or arg = "--verbose" ) then
 			verbose = TRUE
 		elseif( arg = "-e" ) then
-			err_e = TRUE
+			if( err_level < 1 ) then err_level = 1
 		elseif( arg = "-ex" ) then
-			err_e = TRUE : err_ex = TRUE
+			if( err_level < 2 ) then err_level = 2
 		elseif( arg = "-exx" ) then
-			err_e = TRUE : err_ex = TRUE : err_exx = TRUE
+			if( err_level < 3 ) then err_level = 3
 		elseif( arg = "-o" or arg = "--output" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '" + arg + "' requires an argument"
+				return 1
+			end if
 			output_path = command( argc )
 			argc += 1
 		elseif( arg = "-m" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '-m' requires an argument"
+				return 1
+			end if
 			main_mod = command( argc )
+			main_mod_explicit = TRUE
 			argc += 1
 		elseif( arg = "-lang" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '-lang' requires an argument"
+				return 1
+			end if
 			dim as string ls = lcase( command( argc ) )
 			argc += 1
 			select case ls
@@ -418,6 +745,10 @@ private function mainDriver( ) as integer
 				return 1
 			end select
 		elseif( arg = "-i" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '-i' requires an argument"
+				return 1
+			end if
 			inc_count += 1
 			redim preserve inc_paths(0 to inc_count - 1)
 			inc_paths(inc_count - 1) = command( argc )
@@ -427,6 +758,10 @@ private function mainDriver( ) as integer
 			redim preserve inc_paths(0 to inc_count - 1)
 			inc_paths(inc_count - 1) = mid( arg, 3 )
 		elseif( arg = "-d" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '-d' requires an argument"
+				return 1
+			end if
 			def_count += 1
 			redim preserve pre_defs(0 to def_count - 1)
 			pre_defs(def_count - 1) = command( argc )
@@ -436,6 +771,10 @@ private function mainDriver( ) as integer
 			redim preserve pre_defs(0 to def_count - 1)
 			pre_defs(def_count - 1) = mid( arg, 3 )
 		elseif( arg = "-w" ) then
+			if( len( command( argc ) ) = 0 ) then
+				print #0, "fbc-pir: error: option '-w' requires an argument"
+				return 1
+			end if
 			dim as string ws = lcase( command( argc ) )
 			argc += 1
 			if( ws = "none" ) then
@@ -467,13 +806,21 @@ private function mainDriver( ) as integer
 		return 1
 	end if
 
+	'' Query authoritative target metadata from pirc
+	dim as PIRTARGETINFO tinfo
+	if( hQueryTargetInfo( pirc_path, req_triple, tinfo ) = FALSE ) then
+		print #0, "fbc-pir: error: failed to query target info from '" + pirc_path + "'" + iif( len( req_triple ) > 0, " for target '" + req_triple + "'", "" )
+		return 1
+	end if
+	dim as string target_triple = tinfo.triple
+
 	'' Configure upstream fbc compiler library
 	fbGlobalInit( )
 	fbSetOption( FB_COMPOPT_BACKEND, FB_BACKEND_GCC )
 
 	dim as integer fb_os = FB_COMPTARGET_LINUX
 	dim as integer fb_cpu = FB_CPUTYPE_X86_64
-	hMapTargetTripleToFb( target_triple, fb_os, fb_cpu )
+	hMapTargetInfoToFb( tinfo, fb_os, fb_cpu )
 	fbSetOption( FB_COMPOPT_TARGET, fb_os )
 	fbSetOption( FB_COMPOPT_CPUTYPE, fb_cpu )
 	fbSetOption( FB_COMPOPT_LANG, lang_id )
@@ -485,17 +832,7 @@ private function mainDriver( ) as integer
 		fbSetOption( FB_COMPOPT_DEBUG, TRUE )
 		fbSetOption( FB_COMPOPT_DEBUGINFO, TRUE )
 	end if
-	if( err_e ) then
-		fbSetOption( FB_COMPOPT_ERRORCHECK, TRUE )
-	end if
-	if( err_ex ) then
-		fbSetOption( FB_COMPOPT_RESUMEERROR, TRUE )
-	end if
-	if( err_exx ) then
-		fbSetOption( FB_COMPOPT_EXTRAERRCHECK, TRUE )
-		fbSetOption( FB_COMPOPT_ARRAYBOUNDCHECK, TRUE )
-		fbSetOption( FB_COMPOPT_NULLPTRCHECK, TRUE )
-	end if
+	hApplyErrOpt( err_level )
 	if( warn_level >= 0 ) then
 		fbSetOption( FB_COMPOPT_WARNINGLEVEL, warn_level )
 	end if
@@ -515,20 +852,27 @@ private function mainDriver( ) as integer
 	next
 
 	pir_opt.target_triple = target_triple
+	pir_opt.target_os = tinfo.os
+	pir_opt.obj_format = tinfo.obj_format
+	pir_opt.sym_prefix = tinfo.sym_prefix
+	pir_opt.ptr_bytes = tinfo.ptr_bytes
 	pir_opt.emit_debug = emit_debug
 	pir_opt.use_interp_rt = (mode = MODE_INTERP)
+	pir_opt.mod_prefix = ""
+	pir_opt.file_id_base = 0
 
 	'' Determine main module name
 	if( len( main_mod ) = 0 ) then
 		main_mod = hBaseNameNoExt( inputs(0) )
 	end if
 
-	'' Temp prefix for intermediate .pir / .o files
-	dim as string tmp_base = "/tmp/fbc_pir_" + str( cint( timer * 1000 ) ) + "_" + hBaseNameNoExt( inputs(0) )
+	'' Temp prefix honoring $TMPDIR / $TEMP + PID to avoid parallel collisions
+	dim as string tmp_base = hGetTmpDir( ) + "/fbc_pir_" + str( hGetPid( ) ) + "_" + str( clngint( timer * 10000 ) ) + "_" + hBaseNameNoExt( inputs(0) )
 	dim as string pir_files(0 to input_count - 1)
 	dim as string obj_files(0 to input_count - 1)
 
 	'' Compile each .bas input to .pir via unmodified upstream fbc frontend + ir_pir.bas
+	dim as integer next_file_id = 0
 	for i as integer = 0 to input_count - 1
 		dim as string src = inputs(i)
 		if( fileexists( src ) = FALSE ) then
@@ -537,12 +881,24 @@ private function mainDriver( ) as integer
 		end if
 
 		dim as integer is_main = FALSE
-		if( mode <> MODE_EMIT_OBJ ) then
+		if( mode = MODE_EMIT_OBJ ) then
+			if( main_mod_explicit andalso lcase( hBaseNameNoExt( src ) ) = lcase( main_mod ) ) then
+				is_main = TRUE
+			end if
+		else
 			if( input_count = 1 ) then
 				is_main = TRUE
 			elseif( lcase( hBaseNameNoExt( src ) ) = lcase( main_mod ) ) then
 				is_main = TRUE
 			end if
+		end if
+
+		if( mode = MODE_INTERP and input_count > 1 ) then
+			pir_opt.mod_prefix = "__m" + str( i ) + "_"
+			pir_opt.file_id_base = next_file_id
+		else
+			pir_opt.mod_prefix = ""
+			pir_opt.file_id_base = 0
 		end if
 
 		dim as string pfile
@@ -553,8 +909,12 @@ private function mainDriver( ) as integer
 		end if
 		pir_files(i) = pfile
 
-		'' Compile with upstream #lang restart loop (mirrors fbc.bas)
+		'' Compile with upstream #lang / #cmdline restart loop (mirrors fbc.bas)
+		dim as integer prev_lang = fbGetOption( FB_COMPOPT_LANG )
 		do
+			if( fbGetOption( FB_COMPOPT_RESTART_LANG ) <> FB_LANG_INVALID ) then
+				fbSetOption( FB_COMPOPT_LANG, fbGetOption( FB_COMPOPT_RESTART_LANG ) )
+			end if
 			fbInit( is_main, "", input_count )
 			fbCompile( src, pfile, "", is_main )
 			if( errGetCount( ) > 0 ) then
@@ -565,9 +925,17 @@ private function mainDriver( ) as integer
 				fbEnd( )
 				exit do
 			end if
-			fbRestartEndRequest( FB_RESTART_PARSER )
+			fbRestartEndRequest( FB_RESTART_PARSER or FB_RESTART_FBC_CMDLINE )
 			fbEnd( )
 		loop
+
+		if( fbGetOption( FB_COMPOPT_RESTART_LANG ) = FB_LANG_INVALID ) then
+			fbSetOption( FB_COMPOPT_LANG, prev_lang )
+		end if
+
+		if( mode = MODE_INTERP and input_count > 1 ) then
+			next_file_id += pirGetFileCount( )
+		end if
 	next
 
 	'' Mode: --emit-pir
@@ -594,15 +962,16 @@ private function mainDriver( ) as integer
 	'' Mode: --interp
 	if( mode = MODE_INTERP ) then
 		dim as string merged_pir = tmp_base + "_interp.pir"
-		dim as string combined = hReadEntireFile( pir_files(0) )
-		kill pir_files(0)
-		for i as integer = 1 to input_count - 1
-			combined += !"\n" + hStripTargetLine( hReadEntireFile( pir_files(i) ) )
+		dim as string mod_texts(0 to input_count - 1)
+		for i as integer = 0 to input_count - 1
+			mod_texts(i) = hReadEntireFile( pir_files(i) )
 			kill pir_files(i)
 		next
+		dim as string rt_text = ""
 		if( no_rt = FALSE and fileexists( interp_rt_path ) ) then
-			combined += !"\n" + hReadEntireFile( interp_rt_path )
+			rt_text = hReadEntireFile( interp_rt_path )
 		end if
+		dim as string combined = hMergePirForInterp( mod_texts(), input_count, rt_text, tinfo.ptr_bytes )
 		hWriteEntireFile( merged_pir, combined )
 		dim as string cmd = hShellQuote( pirc_path ) + " --interp " + opt_level + " --target=" + hShellQuote( target_triple ) + " " + hShellQuote( merged_pir )
 		dim as integer rc = hRunCmd( cmd, verbose )
@@ -645,19 +1014,18 @@ private function mainDriver( ) as integer
 	dim as string exe_out = iif( len( output_path ) > 0, output_path, hBaseNameNoExt( inputs(0) ) )
 	dim as string link_cmd = hShellQuote( cc_exe )
 
-	'' On macOS cross-compiling to x86_64-apple-darwin, pass -arch x86_64 to clang linker
-	dim as string lt = lcase( target_triple )
-	if( instr( lt, "darwin" ) > 0 ) then
-		if( left( lt, 6 ) = "x86_64" ) then
+	'' On Darwin/macOS, pass -arch matching target arch
+	if( tinfo.os = "macos" or tinfo.os = "darwin" ) then
+		if( tinfo.arch = "x86_64" ) then
 			link_cmd += " -arch x86_64"
-		elseif( left( lt, 7 ) = "aarch64" or left( lt, 5 ) = "arm64" ) then
+		elseif( tinfo.arch = "aarch64" or tinfo.arch = "arm64" ) then
 			link_cmd += " -arch arm64"
 		end if
 	end if
 
 	link_cmd += " -o " + hShellQuote( exe_out )
 
-	dim as string fb_subdir = hFbTargetLibSubdir( target_triple )
+	dim as string fb_subdir = hFbTargetLibSubdir( tinfo )
 	dim as string libdir = fbc_root + "/lib/freebasic/" + fb_subdir
 	if( no_rt = FALSE ) then
 		dim as string rt0 = libdir + "/fbrt0.o"
@@ -677,9 +1045,13 @@ private function mainDriver( ) as integer
 		else
 			print #0, "fbc-pir: warning: FreeBASIC runtime library not found at " + libfb
 		end if
-		link_cmd += " -lncurses -lm -lpthread"
+		if( tinfo.pal = "posix" ) then
+			link_cmd += " -lncurses -lm -lpthread"
+		end if
 	else
-		link_cmd += " -lm"
+		if( tinfo.pal = "posix" ) then
+			link_cmd += " -lm"
+		end if
 	end if
 
 	link_cmd += extra_link_flags

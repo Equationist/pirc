@@ -14,18 +14,17 @@
  *     sequential & direct-access I/O, OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE.
  */
 
-#define _POSIX_C_SOURCE 200809L
-
 #include <ctype.h>
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../../runtime/pir_rt_bufio.h"
 
 typedef int32_t ftnint;
 typedef int32_t ftnlen;
@@ -107,6 +106,52 @@ typedef struct {
 } inlist;
 
 /* =========================================================================
+ * PAL Standard Stream Buffers & Diagnostics
+ * ========================================================================= */
+
+static PirBufFile g_bf_stdin;
+static PirBufFile g_bf_stdout;
+static PirBufFile g_bf_stderr;
+static int        g_std_bf_inited = 0;
+
+static void init_std_bfs(void) {
+    if (g_std_bf_inited) return;
+    g_std_bf_inited = 1;
+    pir_bf_init_fd(&g_bf_stdin,  PIR_FD_STDIN,  0);
+    pir_bf_init_fd(&g_bf_stdout, PIR_FD_STDOUT, 0);
+    pir_bf_init_fd(&g_bf_stderr, PIR_FD_STDERR, 0);
+}
+
+static void rt_err_write(const char *s, size_t n) {
+    init_std_bfs();
+    if (s && n > 0) (void)pir_bf_write(&g_bf_stderr, s, (int64_t)n);
+}
+
+static void rt_err_puts(const char *s) {
+    if (s) rt_err_write(s, strlen(s));
+}
+
+static void rt_err_putc(char c) {
+    init_std_bfs();
+    (void)pir_bf_putc(&g_bf_stderr, (unsigned char)c);
+}
+
+static void rt_err_printf(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    int n;
+    init_std_bfs();
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    (void)pir_bf_write(&g_bf_stderr, buf, (int64_t)n);
+}
+
+static void f77_flush_all_units(void);
+
+/* =========================================================================
  * Program Entry & Control
  * ========================================================================= */
 
@@ -115,43 +160,49 @@ extern int MAIN__(void);
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    init_std_bfs();
     MAIN__();
-    fflush(stdout);
-    fflush(stderr);
+    f77_flush_all_units();
     return 0;
 }
 
 void s_stop(const char *s, ftnlen n) {
-    fflush(stdout);
+    init_std_bfs();
+    (void)pir_bf_flush(&g_bf_stdout);
     if (s && n > 0) {
         ftnlen k = n;
         while (k > 0 && s[k - 1] == ' ') k--;
         if (k > 0) {
-            fprintf(stderr, "STOP ");
-            fwrite(s, 1, (size_t)k, stderr);
-            fputc('\n', stderr);
+            rt_err_puts("STOP ");
+            rt_err_write(s, (size_t)k);
+            rt_err_putc('\n');
         }
     }
-    fflush(stderr);
-    exit(0);
+    (void)pir_bf_flush(&g_bf_stderr);
+    f77_flush_all_units();
+    __pir_os_exit(0);
 }
 
 int s_paus(const char *s, ftnlen n) {
-    fflush(stdout);
+    init_std_bfs();
+    (void)pir_bf_flush(&g_bf_stdout);
     if (s && n > 0) {
-        fprintf(stderr, "PAUSE ");
-        fwrite(s, 1, (size_t)n, stderr);
-        fputc('\n', stderr);
+        rt_err_puts("PAUSE ");
+        rt_err_write(s, (size_t)n);
+        rt_err_putc('\n');
+        (void)pir_bf_flush(&g_bf_stderr);
     }
     return 0;
 }
 
 ftnint s_rnge(const char *varn, ftnint offset, const char *procn, ftnint line) {
-    fprintf(stderr, "Subscript out of range on file line %d, procedure %s.\n"
-                    "Attempt to access element %lld of variable %s.\n",
-            (int)line, procn ? procn : "?", (long long)offset + 1LL, varn ? varn : "?");
-    fflush(stderr);
-    exit(1);
+    rt_err_printf("Subscript out of range on file line %d, procedure %s.\n"
+                  "Attempt to access element %lld of variable %s.\n",
+                  (int)line, procn ? procn : "?", (long long)offset + 1LL, varn ? varn : "?");
+    (void)pir_bf_flush(&g_bf_stderr);
+    f77_flush_all_units();
+    __pir_os_exit(1);
+    return 0;
 }
 
 /* =========================================================================
@@ -192,10 +243,12 @@ void s_cat(char *lp, char *rpp[], const ftnint rnp[], const ftnint *np, ftnlen l
             uintptr_t sp_lo = (uintptr_t)sp;
             uintptr_t sp_hi = sp_lo + (uintptr_t)(size_t)sl;
             if (!(sp_hi <= lp_lo || lp_hi <= sp_lo)) {
-                tmp = (char *)malloc((size_t)ll);
+                tmp = (char *)__pir_os_alloc((int64_t)ll);
                 if (!tmp) {
-                    fprintf(stderr, "f77rt: out of memory in s_cat\n");
-                    exit(1);
+                    rt_err_puts("f77rt: out of memory in s_cat\n");
+                    (void)pir_bf_flush(&g_bf_stderr);
+                    __pir_os_exit(1);
+                    return;
                 }
                 dst = tmp;
                 break;
@@ -217,7 +270,7 @@ void s_cat(char *lp, char *rpp[], const ftnint rnp[], const ftnint *np, ftnlen l
 
     if (tmp) {
         memcpy(lp, tmp, (size_t)ll);
-        free(tmp);
+        __pir_os_free(tmp);
     }
 }
 
@@ -790,21 +843,21 @@ typedef enum {
 } IoDir;
 
 typedef struct {
-    ftnint unit_num;
-    FILE  *fp;
-    int    is_open;
-    int    is_std;
-    int    is_scratch;
-    int    is_unformatted;
-    int    form_known;
-    int    is_direct;
-    int    blank_zero;
-    int    at_endfile;
-    int    need_trunc;
-    ftnint recl;
-    ftnint nextrec;
-    IoDir  last_op;
-    char   fname[512];
+    ftnint      unit_num;
+    PirBufFile *bf;
+    int         is_open;
+    int         is_std;
+    int         is_scratch;
+    int         is_unformatted;
+    int         form_known;
+    int         is_direct;
+    int         blank_zero;
+    int         at_endfile;
+    int         need_trunc;
+    ftnint      recl;
+    ftnint      nextrec;
+    IoDir       last_op;
+    char        fname[512];
 } F77Unit;
 
 static F77Unit *g_units = NULL;
@@ -843,7 +896,7 @@ static F77Unit *alloc_unit_slot(ftnint unum) {
     }
     if (g_unit_count == g_unit_cap) {
         size_t ncap = g_unit_cap ? g_unit_cap * 2 : 32;
-        F77Unit *nu = (F77Unit *)realloc(g_units, ncap * sizeof(F77Unit));
+        F77Unit *nu = (F77Unit *)__pir_os_realloc(g_units, (int64_t)(ncap * sizeof(F77Unit)));
         if (!nu) return NULL;
         g_units = nu;
         g_unit_cap = ncap;
@@ -854,14 +907,13 @@ static F77Unit *alloc_unit_slot(ftnint unum) {
 }
 
 static int unit_flush_trunc(F77Unit *u) {
-    if (!u || !u->fp) return 0;
-    if (u->last_op == DIR_WRITE) fflush(u->fp);
+    if (!u || !u->bf) return 0;
+    if (u->last_op == DIR_WRITE) (void)pir_bf_flush(u->bf);
     if (u->need_trunc && !u->is_std && !u->is_direct) {
-        off_t pos = ftello(u->fp);
+        int64_t pos = pir_bf_tell(u->bf);
         if (pos >= 0) {
-            (void)fseeko(u->fp, pos, SEEK_SET);
-            if (ftruncate(fileno(u->fp), pos) != 0) return -1;
-            (void)fseeko(u->fp, pos, SEEK_SET);
+            if (pir_bf_truncate(u->bf, pos) < 0) return -1;
+            (void)pir_bf_seek(u->bf, pos, PIR_SEEK_SET);
         }
         u->need_trunc = 0;
     }
@@ -871,9 +923,17 @@ static int unit_flush_trunc(F77Unit *u) {
 static void f77_flush_all_units(void) {
     size_t i;
     for (i = 0; i < g_unit_count; i++) {
-        if (g_units[i].is_open && g_units[i].fp && !g_units[i].is_std) {
+        if (g_units[i].is_open && g_units[i].bf && !g_units[i].is_std) {
             (void)unit_flush_trunc(&g_units[i]);
+            (void)pir_bf_close(g_units[i].bf);
+            __pir_os_free(g_units[i].bf);
+            g_units[i].bf = NULL;
+            g_units[i].is_open = 0;
         }
+    }
+    if (g_std_bf_inited) {
+        (void)pir_bf_flush(&g_bf_stdout);
+        (void)pir_bf_flush(&g_bf_stderr);
     }
 }
 
@@ -881,13 +941,14 @@ static void init_units(void) {
     F77Unit *u;
     if (g_units_inited) return;
     g_units_inited = 1;
-    atexit(f77_flush_all_units);
+    init_std_bfs();
+    (void)__pir_os_atexit(f77_flush_all_units);
     u = alloc_unit_slot(0);
-    if (u) { u->fp = stderr; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
+    if (u) { u->bf = &g_bf_stderr; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
     u = alloc_unit_slot(5);
-    if (u) { u->fp = stdin;  u->is_open = 1; u->is_std = 1; u->form_known = 1; }
+    if (u) { u->bf = &g_bf_stdin;  u->is_open = 1; u->is_std = 1; u->form_known = 1; }
     u = alloc_unit_slot(6);
-    if (u) { u->fp = stdout; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
+    if (u) { u->bf = &g_bf_stdout; u->is_open = 1; u->is_std = 1; u->form_known = 1; }
 }
 
 static F77Unit *find_unit(ftnint unum) {
@@ -902,41 +963,44 @@ static F77Unit *find_unit(ftnint unum) {
     return NULL;
 }
 
-static FILE *open_file_with_status(const char *fname, char status_ch, int unformatted, int *out_scratch) {
-    const char *m_rw = unformatted ? "r+b" : "r+";
-    const char *m_ro = unformatted ? "rb"  : "r";
-    const char *m_wr = unformatted ? "w+b" : "w+";
-    FILE *fp = NULL;
+static PirBufFile *open_file_with_status(const char *fname, char status_ch, int unformatted, int *out_scratch) {
+    PirBufFile *bf = (PirBufFile *)__pir_os_alloc((int64_t)sizeof(PirBufFile));
+    int32_t rc = PIR_ERR_GENERIC;
+    (void)unformatted;
     *out_scratch = 0;
+    if (!bf) return NULL;
 
     switch (status_ch) {
         case 'S':
             *out_scratch = 1;
-            return tmpfile();
+            rc = pir_bf_open_temp(bf);
+            break;
         case 'O':
-            fp = fopen(fname, m_rw);
-            if (!fp) fp = fopen(fname, m_ro);
-            return fp;
-        case 'N': {
-            struct stat st;
-            if (stat(fname, &st) == 0) return NULL;
-            return fopen(fname, m_wr);
-        }
+            rc = pir_bf_open(bf, fname, PIR_O_RDWR, 0666);
+            if (rc < 0) rc = pir_bf_open(bf, fname, PIR_O_RDONLY, 0666);
+            break;
+        case 'N':
+            rc = pir_bf_open(bf, fname, PIR_O_RDWR | PIR_O_CREAT | PIR_O_EXCL, 0666);
+            break;
         case 'R':
-            return fopen(fname, m_wr);
+            rc = pir_bf_open(bf, fname, PIR_O_RDWR | PIR_O_CREAT | PIR_O_TRUNC, 0666);
+            break;
         case 'U':
         case '\0':
         default:
-            fp = fopen(fname, m_rw);
-            if (!fp) {
-                if (errno == ENOENT) {
-                    fp = fopen(fname, m_wr);
-                } else {
-                    fp = fopen(fname, m_ro);
-                }
+            rc = pir_bf_open(bf, fname, PIR_O_RDWR, 0666);
+            if (rc == PIR_ERR_NOENT) {
+                rc = pir_bf_open(bf, fname, PIR_O_RDWR | PIR_O_CREAT | PIR_O_TRUNC, 0666);
+            } else if (rc < 0) {
+                rc = pir_bf_open(bf, fname, PIR_O_RDONLY, 0666);
             }
-            return fp;
+            break;
     }
+    if (rc < 0) {
+        __pir_os_free(bf);
+        return NULL;
+    }
+    return bf;
 }
 
 /* form_mode: 0 = formatted, 1 = unformatted, -1 = form not yet known (e.g. ENDFILE) */
@@ -944,7 +1008,7 @@ static F77Unit *get_unit(ftnint unum, int form_mode) {
     F77Unit *u;
     char buf[64];
     int scratch = 0;
-    FILE *fp;
+    PirBufFile *bf;
 
     init_units();
     if (unum < 0) return NULL;
@@ -952,16 +1016,17 @@ static F77Unit *get_unit(ftnint unum, int form_mode) {
     if (u) return u;
 
     snprintf(buf, sizeof(buf), "fort.%d", (int)unum);
-    fp = open_file_with_status(buf, 'U', form_mode != 0, &scratch);
-    if (!fp) return NULL;
+    bf = open_file_with_status(buf, 'U', form_mode != 0, &scratch);
+    if (!bf) return NULL;
 
     u = alloc_unit_slot(unum);
     if (!u) {
-        fclose(fp);
+        (void)pir_bf_close(bf);
+        __pir_os_free(bf);
         return NULL;
     }
     u->unit_num = unum;
-    u->fp = fp;
+    u->bf = bf;
     u->is_open = 1;
     u->is_std = 0;
     u->is_scratch = scratch;
@@ -989,21 +1054,23 @@ static int unit_bind_form(F77Unit *u, int want_unformatted) {
 }
 
 static void unit_sync_dir(F77Unit *u, IoDir next_dir) {
-    if (!u || !u->fp) return;
+    if (!u || !u->bf) return;
     if (u->last_op != DIR_NONE && u->last_op != next_dir) {
         if (u->last_op == DIR_WRITE) {
             (void)unit_flush_trunc(u);
         }
-        (void)fseeko(u->fp, 0, SEEK_CUR);
+        (void)pir_bf_seek(u->bf, 0, PIR_SEEK_CUR);
     }
     u->last_op = next_dir;
 }
 
 static ftnint ctrl_fail(ftnflag errflag, int code, const char *msg) {
     if (errflag) return code;
-    fprintf(stderr, "f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
-    fflush(stderr);
-    exit(1);
+    rt_err_printf("f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
+    (void)pir_bf_flush(&g_bf_stderr);
+    f77_flush_all_units();
+    __pir_os_exit(1);
+    return code;
 }
 
 /* Current I/O session state */
@@ -1027,10 +1094,10 @@ typedef struct {
 } FmtGroup;
 
 static struct {
-    IoMode   mode;
-    F77Unit *unit;
-    FILE    *fp;
-    ftnflag  cierr;
+    IoMode      mode;
+    F77Unit    *unit;
+    PirBufFile *bf;
+    ftnflag     cierr;
     ftnflag  ciend;
     ftnint   err_code;
     int      first_item;
@@ -1098,10 +1165,10 @@ static struct {
 } g_io;
 
 static void io_reset_session(void) {
-    free(g_io.uf_buf);
-    free(g_io.line_buf);
-    free(g_io.out_buf);
-    free(g_io.ld_str);
+    __pir_os_free(g_io.uf_buf);
+    __pir_os_free(g_io.line_buf);
+    __pir_os_free(g_io.out_buf);
+    __pir_os_free(g_io.ld_str);
     memset(&g_io, 0, sizeof(g_io));
 }
 
@@ -1112,16 +1179,20 @@ static ftnint io_fail(int code, int is_eof, const char *msg) {
         }
         g_io.err_code = -1;
         if (g_io.ciend) return -1;
-        fprintf(stderr, "f77rt: end of file (%s)\n", msg ? msg : "EOF");
-        fflush(stderr);
-        exit(1);
+        rt_err_printf("f77rt: end of file (%s)\n", msg ? msg : "EOF");
+        (void)pir_bf_flush(&g_bf_stderr);
+        f77_flush_all_units();
+        __pir_os_exit(1);
+        return -1;
     }
     if (code <= 0) code = 1;
     g_io.err_code = code;
     if (g_io.cierr) return code;
-    fprintf(stderr, "f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
-    fflush(stderr);
-    exit(1);
+    rt_err_printf("f77rt: I/O error %d: %s\n", code, msg ? msg : "I/O failure");
+    (void)pir_bf_flush(&g_bf_stderr);
+    f77_flush_all_units();
+    __pir_os_exit(1);
+    return code;
 }
 
 static int ensure_char_buf(char **bufp, size_t *capp, size_t need) {
@@ -1131,7 +1202,7 @@ static int ensure_char_buf(char **bufp, size_t *capp, size_t need) {
         if (ncap > SIZE_MAX / 2) return 0;
         ncap *= 2;
     }
-    char *nb = (char *)realloc(*bufp, ncap);
+    char *nb = (char *)__pir_os_realloc(*bufp, (int64_t)ncap);
     if (!nb) return 0;
     *bufp = nb;
     *capp = ncap;
@@ -1182,8 +1253,8 @@ static void ld_putc(char c) {
         }
         g_io.int_buf[(size_t)g_io.int_cur_rec * (size_t)g_io.int_rlen + (size_t)g_io.int_pos] = c;
         g_io.int_pos++;
-    } else if (g_io.fp) {
-        if (fputc((unsigned char)c, g_io.fp) == EOF) {
+    } else if (g_io.bf) {
+        if (pir_bf_putc(g_io.bf, (unsigned char)c) < 0) {
             (void)io_fail(145, 0, "list-directed write failed");
         }
     }
@@ -1215,13 +1286,13 @@ static int io_load_line(void) {
     }
     if (g_io.mode == IO_RDFE) {
         size_t n = g_io.direct_recl;
-        if (!g_io.fp) return 0;
+        if (!g_io.bf) return 0;
         if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, n + 1)) {
             (void)io_fail(121, 0, "out of memory reading direct record");
             return 0;
         }
-        size_t got = fread(g_io.line_buf, 1, n, g_io.fp);
-        if (got < n) return 0;
+        int64_t got = pir_bf_read(g_io.bf, g_io.line_buf, (int64_t)n);
+        if (got != (int64_t)n) return 0;
         g_io.line_buf[n] = '\0';
         g_io.line_len = n;
         g_io.line_pos = 0;
@@ -1230,35 +1301,29 @@ static int io_load_line(void) {
         if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec;
         return 1;
     }
-    if (!g_io.fp) return 0;
+    if (!g_io.bf) return 0;
     if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, 256)) {
         (void)io_fail(121, 0, "out of memory reading line");
         return 0;
     }
     g_io.line_len = 0;
     for (;;) {
-        size_t avail = g_io.line_cap - g_io.line_len;
-        if (avail < 2) {
-            if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, g_io.line_cap * 2)) {
-                (void)io_fail(121, 0, "out of memory reading line");
-                return 0;
-            }
-            avail = g_io.line_cap - g_io.line_len;
-        }
-        int chunk = (avail > (size_t)INT_MAX) ? INT_MAX : (int)avail;
-        if (!fgets(g_io.line_buf + g_io.line_len, chunk, g_io.fp)) {
+        int32_t ch = pir_bf_getc(g_io.bf);
+        if (ch < 0) {
             if (g_io.line_len == 0) return 0;
             break;
         }
-        size_t got = strlen(g_io.line_buf + g_io.line_len);
-        g_io.line_len += got;
-        if (got == 0 || g_io.line_buf[g_io.line_len - 1] == '\n') break;
+        if (ch == '\n') break;
+        if (!ensure_char_buf(&g_io.line_buf, &g_io.line_cap, g_io.line_len + 2)) {
+            (void)io_fail(121, 0, "out of memory reading line");
+            return 0;
+        }
+        g_io.line_buf[g_io.line_len++] = (char)ch;
     }
-    while (g_io.line_len > 0 &&
-           (g_io.line_buf[g_io.line_len - 1] == '\n' ||
-            g_io.line_buf[g_io.line_len - 1] == '\r')) {
-        g_io.line_buf[--g_io.line_len] = '\0';
+    while (g_io.line_len > 0 && g_io.line_buf[g_io.line_len - 1] == '\r') {
+        g_io.line_len--;
     }
+    g_io.line_buf[g_io.line_len] = '\0';
     g_io.line_pos = 0;
     g_io.line_loaded = 1;
     return 1;
@@ -1287,7 +1352,7 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
 
     if (raw_len + 32 > ccap) {
         ccap = raw_len + 32;
-        clean = (char *)malloc(ccap);
+        clean = (char *)__pir_os_alloc((int64_t)ccap);
         if (!clean) return 0;
     }
 
@@ -1305,7 +1370,7 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
     clean[clen] = '\0';
 
     if (clen == 0) {
-        if (clean != sbuf) free(clean);
+        if (clean != sbuf) __pir_os_free(clean);
         if (allow_blank_zero) {
             *out_val = 0.0;
             return 1;
@@ -1320,9 +1385,9 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
     size_t nlen = 0;
     if (clen + 48 > ncap) {
         ncap = clen + 48;
-        norm = (char *)malloc(ncap);
+        norm = (char *)__pir_os_alloc((int64_t)ncap);
         if (!norm) {
-            if (clean != sbuf) free(clean);
+            if (clean != sbuf) __pir_os_free(clean);
             return 0;
         }
     }
@@ -1348,8 +1413,8 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
     }
     if (!has_digit) {
         if (!allow_blank_zero) {
-            if (norm != nbuf) free(norm);
-            if (clean != sbuf) free(clean);
+            if (norm != nbuf) __pir_os_free(norm);
+            if (clean != sbuf) __pir_os_free(clean);
             return 0;
         }
         /* In formatted real input (ANSI X3.9-1978 §13.5.9), a mantissa with no
@@ -1366,18 +1431,18 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
                 exp_digits = 1;
             }
             if (!exp_digits) {
-                if (norm != nbuf) free(norm);
-                if (clean != sbuf) free(clean);
+                if (norm != nbuf) __pir_os_free(norm);
+                if (clean != sbuf) __pir_os_free(clean);
                 return 0;
             }
         }
         if (*p != '\0') {
-            if (norm != nbuf) free(norm);
-            if (clean != sbuf) free(clean);
+            if (norm != nbuf) __pir_os_free(norm);
+            if (clean != sbuf) __pir_os_free(clean);
             return 0;
         }
-        if (norm != nbuf) free(norm);
-        if (clean != sbuf) free(clean);
+        if (norm != nbuf) __pir_os_free(norm);
+        if (clean != sbuf) __pir_os_free(clean);
         *out_val = 0.0;
         return 1;
     }
@@ -1395,16 +1460,16 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
             exp_digits = 1;
         }
         if (!exp_digits) {
-            if (norm != nbuf) free(norm);
-            if (clean != sbuf) free(clean);
+            if (norm != nbuf) __pir_os_free(norm);
+            if (clean != sbuf) __pir_os_free(clean);
             return 0;
         }
         exp_val *= exp_sign;
     }
 
     if (*p != '\0') {
-        if (norm != nbuf) free(norm);
-        if (clean != sbuf) free(clean);
+        if (norm != nbuf) __pir_os_free(norm);
+        if (clean != sbuf) __pir_os_free(clean);
         return 0;
     }
 
@@ -1421,8 +1486,8 @@ static int parse_f_real_field(const char *raw, size_t raw_len, int blank_zero,
     char *endp = NULL;
     double val = strtod(norm, &endp);
     int ok = (endp != norm && *endp == '\0');
-    if (norm != nbuf) free(norm);
-    if (clean != sbuf) free(clean);
+    if (norm != nbuf) __pir_os_free(norm);
+    if (clean != sbuf) __pir_os_free(clean);
     if (!ok) return 0;
     *out_val = val;
     return 1;
@@ -1439,7 +1504,7 @@ static int parse_f_int_field(const char *raw, size_t raw_len, int blank_zero,
 
     if (raw_len + 2 > ccap) {
         ccap = raw_len + 2;
-        clean = (char *)malloc(ccap);
+        clean = (char *)__pir_os_alloc((int64_t)ccap);
         if (!clean) return 0;
     }
     for (i = 0; i < raw_len; i++) {
@@ -1454,30 +1519,43 @@ static int parse_f_int_field(const char *raw, size_t raw_len, int blank_zero,
     clean[clen] = '\0';
 
     if (clen == 0) {
-        if (clean != sbuf) free(clean);
+        if (clean != sbuf) __pir_os_free(clean);
         if (allow_blank_zero) { *out_val = 0; return 1; }
         return 0;
     }
 
     const char *p = clean;
-    if (*p == '+' || *p == '-') p++;
+    int neg = 0;
+    if (*p == '+') p++;
+    else if (*p == '-') { neg = 1; p++; }
     if (!isdigit((unsigned char)*p)) {
-        if (clean != sbuf) free(clean);
+        if (clean != sbuf) __pir_os_free(clean);
         return 0;
     }
-    while (isdigit((unsigned char)*p)) p++;
-    if (*p != '\0') {
-        if (clean != sbuf) free(clean);
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    uint64_t acc = 0;
+    int overflow = 0;
+    while (isdigit((unsigned char)*p)) {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (acc > (limit - d) / 10ULL) {
+            overflow = 1;
+        } else {
+            acc = acc * 10ULL + d;
+        }
+        p++;
+    }
+    if (*p != '\0' || overflow) {
+        if (clean != sbuf) __pir_os_free(clean);
         return 0;
     }
-
-    errno = 0;
-    char *endp = NULL;
-    long long v = strtoll(clean, &endp, 10);
-    int ok = (endp != clean && *endp == '\0' && errno != ERANGE);
-    if (clean != sbuf) free(clean);
-    if (!ok) return 0;
-    *out_val = v;
+    if (clean != sbuf) __pir_os_free(clean);
+    if (neg) {
+        *out_val = (acc == (uint64_t)INT64_MAX + 1ULL)
+                   ? (long long)INT64_MIN
+                   : -(long long)acc;
+    } else {
+        *out_val = (long long)acc;
+    }
     return 1;
 }
 
@@ -1695,7 +1773,7 @@ ftnint s_wsle(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 0);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed write");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in list-directed write");
     if (u->is_direct) return io_fail(105, 0, "list-directed write on direct-access unit");
     if (!unit_bind_form(u, 0)) return io_fail(106, 0, "list-directed write on unformatted unit");
     unit_sync_dir(u, DIR_WRITE);
@@ -1703,7 +1781,7 @@ ftnint s_wsle(cilist *a) {
     if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSLE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.first_item = 1;
     return 0;
 }
@@ -1711,7 +1789,7 @@ ftnint s_wsle(cilist *a) {
 ftnint e_wsle(void) {
     if (g_io.err_code == 0) {
         ld_putc('\n');
-        if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+        if (g_io.bf && g_io.unit && g_io.unit->last_op == DIR_WRITE) (void)pir_bf_flush(g_io.bf);
     }
     ftnint rc = g_io.err_code;
     io_reset_session();
@@ -1723,13 +1801,13 @@ ftnint s_rsle(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 0);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in list-directed read");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in list-directed read");
     if (u->is_direct) return io_fail(105, 0, "list-directed read on direct-access unit");
     if (!unit_bind_form(u, 0)) return io_fail(106, 0, "list-directed read on unformatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSLE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     return 0;
 }
 
@@ -2003,23 +2081,23 @@ static ftnint fmt_end_record(int is_write, int suppress_nl) {
                 return io_fail(116, 0, "formatted direct write exceeds RECL");
             }
             if (g_io.out_len > 0 &&
-                fwrite(g_io.out_buf, 1, g_io.out_len, g_io.fp) != g_io.out_len) {
+                pir_bf_write(g_io.bf, g_io.out_buf, (int64_t)g_io.out_len) != (int64_t)g_io.out_len) {
                 return io_fail(116, 0, "formatted direct write failed");
             }
             size_t pad = g_io.direct_recl - g_io.out_len;
             while (pad-- > 0) {
-                if (fputc(' ', g_io.fp) == EOF) {
+                if (pir_bf_putc(g_io.bf, ' ') < 0) {
                     return io_fail(116, 0, "formatted direct write pad failed");
                 }
             }
             g_io.direct_rec++;
             if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec;
-        } else if (g_io.fp) {
+        } else if (g_io.bf) {
             if (g_io.out_len > 0 &&
-                fwrite(g_io.out_buf, 1, g_io.out_len, g_io.fp) != g_io.out_len) {
+                pir_bf_write(g_io.bf, g_io.out_buf, (int64_t)g_io.out_len) != (int64_t)g_io.out_len) {
                 return io_fail(154, 0, "formatted write failed");
             }
-            if (!suppress_nl && fputc('\n', g_io.fp) == EOF) {
+            if (!suppress_nl && pir_bf_putc(g_io.bf, '\n') < 0) {
                 return io_fail(154, 0, "formatted write newline failed");
             }
         }
@@ -2372,7 +2450,7 @@ static void fmt_write_int(long long v, int w, int m, int sign_plus) {
     size_t total = (size_t)(has_sign + zpad + dlen);
     if (total + 1 > ocap) {
         ocap = total + 1;
-        out = (char *)malloc(ocap);
+        out = (char *)__pir_os_alloc((int64_t)ocap);
         if (!out) { emit_stars(w); return; }
     }
     size_t pos = 0;
@@ -2384,7 +2462,7 @@ static void fmt_write_int(long long v, int w, int m, int sign_plus) {
     out[pos] = '\0';
 
     emit_numeric_field(out, w);
-    if (out != sbuf) free(out);
+    if (out != sbuf) __pir_os_free(out);
 }
 
 static void fmt_write_nonfinite(double v, int w, int sign_plus) {
@@ -2410,7 +2488,7 @@ static void fmt_write_F(double v, int w, int d, int scale_k, int sign_plus) {
     if (needed < 0) { emit_stars(w); return; }
     if ((size_t)needed + 2 > ocap) {
         ocap = (size_t)needed + 4;
-        out = (char *)malloc(ocap);
+        out = (char *)__pir_os_alloc((int64_t)ocap);
         if (!out) { emit_stars(w); return; }
         needed = snprintf(out, ocap, spec, d, v);
     }
@@ -2448,7 +2526,7 @@ static void fmt_write_F(double v, int w, int d, int scale_k, int sign_plus) {
         }
     }
     emit_numeric_field(res, w);
-    if (out != sbuf) free(out);
+    if (out != sbuf) __pir_os_free(out);
 }
 
 static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
@@ -2496,13 +2574,13 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     } else {
         size_t tneed = (size_t)nsig + 32;
         if (tneed > sizeof(tbuf)) {
-            tmp = (char *)malloc(tneed);
+            tmp = (char *)__pir_os_alloc((int64_t)tneed);
             if (!tmp) { emit_stars(w); return; }
         }
         if ((size_t)nsig + 2 > sizeof(digs_stack)) {
-            digs = (char *)malloc((size_t)nsig + 2);
+            digs = (char *)__pir_os_alloc((int64_t)((size_t)nsig + 2));
             if (!digs) {
-                if (tmp != tbuf) free(tmp);
+                if (tmp != tbuf) __pir_os_free(tmp);
                 emit_stars(w);
                 return;
             }
@@ -2543,8 +2621,8 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     if (ew > 0) {
         int en = snprintf(ebuf, sizeof(ebuf), "%c%c%0*d", exp_ch, esgn, ew, abs_e);
         if (en < 0 || en > ew + 2) {
-            if (digs != digs_stack) free(digs);
-            if (tmp != tbuf) free(tmp);
+            if (digs != digs_stack) __pir_os_free(digs);
+            if (tmp != tbuf) __pir_os_free(tmp);
             emit_stars(w);
             return;
         }
@@ -2553,8 +2631,8 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     } else if (abs_e < 1000) {
         snprintf(ebuf, sizeof(ebuf), "%c%03d", esgn, abs_e);
     } else {
-        if (digs != digs_stack) free(digs);
-        if (tmp != tbuf) free(tmp);
+        if (digs != digs_stack) __pir_os_free(digs);
+        if (tmp != tbuf) __pir_os_free(tmp);
         emit_stars(w);
         return;
     }
@@ -2563,10 +2641,10 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     size_t oneed = (size_t)(int_digits + lead_frac_zeros + frac_digits) + elen + 8;
     if (oneed > ocap) {
         ocap = oneed;
-        out = (char *)malloc(ocap);
+        out = (char *)__pir_os_alloc((int64_t)ocap);
         if (!out) {
-            if (digs != digs_stack) free(digs);
-            if (tmp != tbuf) free(tmp);
+            if (digs != digs_stack) __pir_os_free(digs);
+            if (tmp != tbuf) __pir_os_free(tmp);
             emit_stars(w);
             return;
         }
@@ -2615,9 +2693,9 @@ static void fmt_write_ED(double v, int w, int d, int ew, int scale_k,
     }
     emit_numeric_field(res, w);
 
-    if (out != obuf) free(out);
-    if (digs != digs_stack) free(digs);
-    if (tmp != tbuf) free(tmp);
+    if (out != obuf) __pir_os_free(out);
+    if (digs != digs_stack) __pir_os_free(digs);
+    if (tmp != tbuf) __pir_os_free(tmp);
 }
 
 static void fmt_write_G(double v, int w, int d, int ew, int scale_k, int sign_plus) {
@@ -2632,14 +2710,14 @@ static void fmt_write_G(double v, int w, int d, int ew, int scale_k, int sign_pl
         char *tmp = tbuf;
         size_t tneed = (size_t)d + 32;
         if (tneed > sizeof(tbuf)) {
-            tmp = (char *)malloc(tneed);
+            tmp = (char *)__pir_os_alloc((int64_t)tneed);
             if (!tmp) { emit_stars(w); return; }
         }
         snprintf(tmp, (tmp == tbuf) ? sizeof(tbuf) : tneed, "%.*e", d - 1, av);
         char *ep = strchr(tmp, 'e');
         if (!ep) ep = strchr(tmp, 'E');
         int e0 = ep ? atoi(ep + 1) : 0;
-        if (tmp != tbuf) free(tmp);
+        if (tmp != tbuf) __pir_os_free(tmp);
 
         int mag_n = e0 + 1;
         if (mag_n >= 0 && mag_n <= d) {
@@ -2663,7 +2741,7 @@ ftnint s_wsfe(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 0);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted write");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in formatted write");
     if (u->is_direct) return io_fail(105, 0, "sequential formatted write on direct-access unit");
     if (!unit_bind_form(u, 0)) return io_fail(106, 0, "formatted write on unformatted unit");
     unit_sync_dir(u, DIR_WRITE);
@@ -2671,7 +2749,7 @@ ftnint s_wsfe(cilist *a) {
     if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSFE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.blank_zero = u->blank_zero;
     fmt_init_str(a->cifmt);
     return 0;
@@ -2682,7 +2760,7 @@ ftnint e_wsfe(void) {
         (void)fmt_advance(1, 1);
         if (g_io.err_code == 0) {
             (void)fmt_end_record(1, g_io.suppress_nl);
-            if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+            if (g_io.bf && g_io.unit && g_io.unit->last_op == DIR_WRITE) (void)pir_bf_flush(g_io.bf);
         }
     }
     ftnint rc = g_io.err_code;
@@ -2695,13 +2773,13 @@ ftnint s_rsfe(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 0);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in formatted read");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in formatted read");
     if (u->is_direct) return io_fail(105, 0, "sequential formatted read on direct-access unit");
     if (!unit_bind_form(u, 0)) return io_fail(106, 0, "formatted read on unformatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSFE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.blank_zero = u->blank_zero;
     fmt_init_str(a->cifmt);
     if (!io_load_line()) {
@@ -2724,18 +2802,18 @@ ftnint s_wdfe(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = find_unit(a->ciunit);
-    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
+    if (!u || !u->bf || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
         return io_fail(110, 0, "formatted direct write requires OPEN(ACCESS='DIRECT', FORM='FORMATTED', RECL=...)");
     }
     if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in formatted direct write");
     unit_sync_dir(u, DIR_WRITE);
-    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
-    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+    int64_t off = (int64_t)(a->cirec - 1) * (int64_t)u->recl;
+    if (pir_bf_seek(u->bf, off, PIR_SEEK_SET) < 0) {
         return io_fail(112, 0, "seek failed in formatted direct write");
     }
     g_io.mode = IO_WDFE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.direct_recl = (size_t)u->recl;
     g_io.direct_rec = a->cirec;
     g_io.blank_zero = u->blank_zero;
@@ -2748,7 +2826,7 @@ ftnint e_wdfe(void) {
         (void)fmt_advance(1, 1);
         if (g_io.err_code == 0) {
             (void)fmt_end_record(1, 0);
-            if (g_io.fp && g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+            if (g_io.bf && g_io.unit && g_io.unit->last_op == DIR_WRITE) (void)pir_bf_flush(g_io.bf);
         }
     }
     ftnint rc = g_io.err_code;
@@ -2761,18 +2839,18 @@ ftnint s_rdfe(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = find_unit(a->ciunit);
-    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
+    if (!u || !u->bf || !u->is_direct || u->recl <= 0 || u->is_unformatted) {
         return io_fail(110, 0, "formatted direct read requires OPEN(ACCESS='DIRECT', FORM='FORMATTED', RECL=...)");
     }
     if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in formatted direct read");
     unit_sync_dir(u, DIR_READ);
-    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
-    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+    int64_t off = (int64_t)(a->cirec - 1) * (int64_t)u->recl;
+    if (pir_bf_seek(u->bf, off, PIR_SEEK_SET) < 0) {
         return io_fail(112, 0, "seek failed in formatted direct read");
     }
     g_io.mode = IO_RDFE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.direct_recl = (size_t)u->recl;
     g_io.direct_rec = a->cirec;
     g_io.blank_zero = u->blank_zero;
@@ -2962,7 +3040,7 @@ ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
             char fstack[256];
             char *field = fstack;
             if (field_w + 1 > sizeof(fstack)) {
-                field = (char *)malloc(field_w + 1);
+                field = (char *)__pir_os_alloc((int64_t)(field_w + 1));
                 if (!field) return io_fail(121, 0, "out of memory in formatted read");
             }
             size_t k;
@@ -2976,7 +3054,7 @@ ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
                 case 'I': {
                     long long iv = 0;
                     int ok = parse_f_int_field(field, field_w, g_io.blank_zero, 1, &iv);
-                    if (field != fstack) free(field);
+                    if (field != fstack) __pir_os_free(field);
                     if (!ok) return io_fail(160, 0, "invalid formatted integer input");
                     store_int_bytes(p, len, iv);
                     break;
@@ -2988,7 +3066,7 @@ ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
                     double dv = 0.0;
                     int ok = parse_f_real_field(field, field_w, g_io.blank_zero,
                                                 g_io.cur_d, g_io.scale_k, 1, &dv);
-                    if (field != fstack) free(field);
+                    if (field != fstack) __pir_os_free(field);
                     if (!ok) return io_fail(161, 0, "invalid formatted real input");
                     store_fp_bytes(p, len, dv);
                     break;
@@ -2996,13 +3074,13 @@ ftnint do_fio(const ftnint *nump, char *ptr, ftnlen len) {
                 case 'L': {
                     int lv = 0;
                     int ok = parse_f_logical(field, &lv);
-                    if (field != fstack) free(field);
+                    if (field != fstack) __pir_os_free(field);
                     if (!ok) return io_fail(162, 0, "invalid formatted logical input");
                     store_int_bytes(p, len, lv);
                     break;
                 }
                 default:
-                    if (field != fstack) free(field);
+                    if (field != fstack) __pir_os_free(field);
                     break;
             }
         }
@@ -3019,7 +3097,7 @@ ftnint s_wsue(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 1);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted write");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in unformatted write");
     if (u->is_direct) return io_fail(105, 0, "sequential unformatted write on direct-access unit");
     if (!unit_bind_form(u, 1)) return io_fail(106, 0, "unformatted write on formatted unit");
     unit_sync_dir(u, DIR_WRITE);
@@ -3027,19 +3105,19 @@ ftnint s_wsue(cilist *a) {
     if (!u->is_std) u->need_trunc = 1;
     g_io.mode = IO_WSUE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     return 0;
 }
 
 ftnint e_wsue(void) {
-    if (g_io.err_code == 0 && g_io.fp) {
+    if (g_io.err_code == 0 && g_io.bf) {
         uint32_t rlen = (uint32_t)g_io.uf_len;
-        if (fwrite(&rlen, sizeof(rlen), 1, g_io.fp) != 1 ||
-            (g_io.uf_len > 0 && fwrite(g_io.uf_buf, 1, g_io.uf_len, g_io.fp) != g_io.uf_len) ||
-            fwrite(&rlen, sizeof(rlen), 1, g_io.fp) != 1) {
+        if (pir_bf_write(g_io.bf, &rlen, (int64_t)sizeof(rlen)) != (int64_t)sizeof(rlen) ||
+            (g_io.uf_len > 0 && pir_bf_write(g_io.bf, g_io.uf_buf, (int64_t)g_io.uf_len) != (int64_t)g_io.uf_len) ||
+            pir_bf_write(g_io.bf, &rlen, (int64_t)sizeof(rlen)) != (int64_t)sizeof(rlen)) {
             (void)io_fail(124, 0, "unformatted sequential write failed");
         } else if (g_io.unit && g_io.unit->last_op == DIR_WRITE) {
-            fflush(g_io.fp);
+            (void)pir_bf_flush(g_io.bf);
         }
     }
     ftnint rc = g_io.err_code;
@@ -3052,16 +3130,19 @@ ftnint s_rsue(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = get_unit(a->ciunit, 1);
-    if (!u || !u->fp) return io_fail(100, 0, "invalid unit in unformatted read");
+    if (!u || !u->bf) return io_fail(100, 0, "invalid unit in unformatted read");
     if (u->is_direct) return io_fail(105, 0, "sequential unformatted read on direct-access unit");
     if (!unit_bind_form(u, 1)) return io_fail(106, 0, "unformatted read on formatted unit");
     unit_sync_dir(u, DIR_READ);
     g_io.mode = IO_RSUE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     uint32_t rlen = 0;
-    if (fread(&rlen, sizeof(rlen), 1, u->fp) != 1) {
-        return io_fail(125, !ferror(u->fp), "EOF reading unformatted record");
+    u->bf->err = 0;
+    u->bf->eof = 0;
+    int64_t got = pir_bf_read(u->bf, &rlen, (int64_t)sizeof(rlen));
+    if (got != (int64_t)sizeof(rlen)) {
+        return io_fail(125, (got >= 0 && !u->bf->err), "EOF reading unformatted record");
     }
     g_io.uf_rec_len = (size_t)rlen;
     g_io.uf_rec_rem = (size_t)rlen;
@@ -3069,15 +3150,15 @@ ftnint s_rsue(cilist *a) {
 }
 
 ftnint e_rsue(void) {
-    if (g_io.err_code == 0 && g_io.fp) {
+    if (g_io.err_code == 0 && g_io.bf) {
         uint32_t trail = 0;
         if (g_io.uf_rec_rem > 0) {
-            if (fseeko(g_io.fp, (off_t)g_io.uf_rec_rem, SEEK_CUR) != 0) {
+            if (pir_bf_seek(g_io.bf, (int64_t)g_io.uf_rec_rem, PIR_SEEK_CUR) < 0) {
                 (void)io_fail(126, 0, "seek past unread unformatted bytes failed");
             }
         }
         if (g_io.err_code == 0) {
-            if (fread(&trail, sizeof(trail), 1, g_io.fp) != 1 ||
+            if (pir_bf_read(g_io.bf, &trail, (int64_t)sizeof(trail)) != (int64_t)sizeof(trail) ||
                 (size_t)trail != g_io.uf_rec_len) {
                 (void)io_fail(127, 0, "corrupt unformatted record trailer");
             }
@@ -3093,27 +3174,27 @@ ftnint s_wdue(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = find_unit(a->ciunit);
-    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
+    if (!u || !u->bf || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
         return io_fail(110, 0, "unformatted direct write requires OPEN(ACCESS='DIRECT', FORM='UNFORMATTED', RECL=...)");
     }
     if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in unformatted direct write");
     unit_sync_dir(u, DIR_WRITE);
-    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
-    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+    int64_t off = (int64_t)(a->cirec - 1) * (int64_t)u->recl;
+    if (pir_bf_seek(u->bf, off, PIR_SEEK_SET) < 0) {
         return io_fail(112, 0, "seek failed in unformatted direct write");
     }
     g_io.mode = IO_WDUE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.direct_recl = (size_t)u->recl;
     g_io.direct_rec = a->cirec;
     return 0;
 }
 
 ftnint e_wdue(void) {
-    if (g_io.err_code == 0 && g_io.fp) {
+    if (g_io.err_code == 0 && g_io.bf) {
         if (g_io.uf_len > 0 &&
-            fwrite(g_io.uf_buf, 1, g_io.uf_len, g_io.fp) != g_io.uf_len) {
+            pir_bf_write(g_io.bf, g_io.uf_buf, (int64_t)g_io.uf_len) != (int64_t)g_io.uf_len) {
             (void)io_fail(113, 0, "unformatted direct write failed");
         }
         if (g_io.err_code == 0 && g_io.uf_len < g_io.direct_recl) {
@@ -3122,7 +3203,7 @@ ftnint e_wdue(void) {
             memset(zeros, 0, sizeof(zeros));
             while (rem > 0) {
                 size_t chunk = (rem < sizeof(zeros)) ? rem : sizeof(zeros);
-                if (fwrite(zeros, 1, chunk, g_io.fp) != chunk) {
+                if (pir_bf_write(g_io.bf, zeros, (int64_t)chunk) != (int64_t)chunk) {
                     (void)io_fail(113, 0, "unformatted direct write pad failed");
                     break;
                 }
@@ -3131,7 +3212,7 @@ ftnint e_wdue(void) {
         }
         if (g_io.err_code == 0) {
             if (g_io.unit) g_io.unit->nextrec = g_io.direct_rec + 1;
-            if (g_io.unit && g_io.unit->last_op == DIR_WRITE) fflush(g_io.fp);
+            if (g_io.unit && g_io.unit->last_op == DIR_WRITE) (void)pir_bf_flush(g_io.bf);
         }
     }
     ftnint rc = g_io.err_code;
@@ -3144,18 +3225,18 @@ ftnint s_rdue(cilist *a) {
     g_io.cierr = a->cierr;
     g_io.ciend = a->ciend;
     F77Unit *u = find_unit(a->ciunit);
-    if (!u || !u->fp || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
+    if (!u || !u->bf || !u->is_direct || u->recl <= 0 || !u->is_unformatted) {
         return io_fail(110, 0, "unformatted direct read requires OPEN(ACCESS='DIRECT', FORM='UNFORMATTED', RECL=...)");
     }
     if (a->cirec < 1) return io_fail(111, 0, "invalid REC= in unformatted direct read");
     unit_sync_dir(u, DIR_READ);
-    off_t off = (off_t)(a->cirec - 1) * (off_t)u->recl;
-    if (fseeko(u->fp, off, SEEK_SET) != 0) {
+    int64_t off = (int64_t)(a->cirec - 1) * (int64_t)u->recl;
+    if (pir_bf_seek(u->bf, off, PIR_SEEK_SET) < 0) {
         return io_fail(112, 0, "seek failed in unformatted direct read");
     }
     g_io.mode = IO_RDUE;
     g_io.unit = u;
-    g_io.fp = u->fp;
+    g_io.bf = u->bf;
     g_io.direct_recl = (size_t)u->recl;
     g_io.direct_rec = a->cirec;
     g_io.uf_rec_len = (size_t)u->recl;
@@ -3200,7 +3281,7 @@ ftnint do_uio(const ftnint *nump, char *ptr, ftnlen len) {
                 if (ncap > SIZE_MAX / 2) { ncap = need; break; }
                 ncap *= 2;
             }
-            unsigned char *nb = (unsigned char *)realloc(g_io.uf_buf, ncap);
+            unsigned char *nb = (unsigned char *)__pir_os_realloc(g_io.uf_buf, (int64_t)ncap);
             if (!nb) return io_fail(121, 0, "out of memory in unformatted write");
             g_io.uf_buf = nb;
             g_io.uf_cap = ncap;
@@ -3210,15 +3291,19 @@ ftnint do_uio(const ftnint *nump, char *ptr, ftnlen len) {
         return 0;
     }
 
-    if ((g_io.mode == IO_RSUE || g_io.mode == IO_RDUE) && g_io.fp) {
+    if ((g_io.mode == IO_RSUE || g_io.mode == IO_RDUE) && g_io.bf) {
         if (nbytes > g_io.uf_rec_rem) {
             return io_fail(122, 0, "unformatted read exceeds record length");
         }
-        if (fread(ptr, 1, nbytes, g_io.fp) != nbytes) {
+        g_io.bf->err = 0;
+        g_io.bf->eof = 0;
+        int64_t got = pir_bf_read(g_io.bf, ptr, (int64_t)nbytes);
+        if (got != (int64_t)nbytes) {
             if (g_io.mode == IO_RDUE) {
                 return io_fail(115, 0, "unformatted direct read failed");
             }
-            return io_fail(123, feof(g_io.fp), "unformatted sequential read failed");
+            return io_fail(123, (got >= 0 && g_io.bf->eof && !g_io.bf->err),
+                           "unformatted sequential read failed");
         }
         g_io.uf_rec_rem -= nbytes;
     }
@@ -3233,7 +3318,7 @@ ftnint f_open(olist *a) {
     char fname[512];
     char sta_ch, acc_ch, fm_ch, blnk_ch;
     int is_direct, is_unformatted, blank_zero, is_scratch = 0;
-    FILE *fp;
+    PirBufFile *bf;
     F77Unit *u;
 
     init_units();
@@ -3265,25 +3350,27 @@ ftnint f_open(olist *a) {
     /* Close existing connection on this unit if open */
     u = find_unit(a->ounit);
     if (u) {
-        if (!u->is_std && u->fp) {
+        if (!u->is_std && u->bf) {
             (void)unit_flush_trunc(u);
-            fclose(u->fp);
+            (void)pir_bf_close(u->bf);
+            __pir_os_free(u->bf);
         }
         memset(u, 0, sizeof(*u));
     }
 
-    fp = open_file_with_status(fname, sta_ch ? sta_ch : 'U', is_unformatted, &is_scratch);
-    if (!fp) {
+    bf = open_file_with_status(fname, sta_ch ? sta_ch : 'U', is_unformatted, &is_scratch);
+    if (!bf) {
         return ctrl_fail(a->oerr, 101, "OPEN failed");
     }
 
     u = alloc_unit_slot(a->ounit);
     if (!u) {
-        fclose(fp);
+        (void)pir_bf_close(bf);
+        __pir_os_free(bf);
         return ctrl_fail(a->oerr, 121, "out of memory allocating unit");
     }
     u->unit_num = a->ounit;
-    u->fp = fp;
+    u->bf = bf;
     u->is_open = 1;
     u->is_std = 0;
     u->is_scratch = is_scratch;
@@ -3307,19 +3394,20 @@ ftnint f_clos(cllist *a) {
     if (a->cunit < 0) return ctrl_fail(a->cerr, 170, "negative unit in CLOSE");
     F77Unit *u = find_unit(a->cunit);
     if (!u) return 0;
-    if (!u->is_std && u->fp) {
+    if (!u->is_std && u->bf) {
         int del = (fopt_first_char(a->csta) == 'D');
         char saved_fname[512];
         snprintf(saved_fname, sizeof(saved_fname), "%s", u->fname);
         int was_scratch = u->is_scratch;
 
         (void)unit_flush_trunc(u);
-        int rc = fclose(u->fp);
+        int32_t rc = pir_bf_close(u->bf);
+        __pir_os_free(u->bf);
         if (del && !was_scratch && saved_fname[0]) {
-            (void)remove(saved_fname);
+            (void)__pir_os_path_unlink(saved_fname);
         }
         memset(u, 0, sizeof(*u));
-        if (rc != 0) return ctrl_fail(a->cerr, 171, "CLOSE failed");
+        if (rc < 0) return ctrl_fail(a->cerr, 171, "CLOSE failed");
     }
     return 0;
 }
@@ -3328,10 +3416,12 @@ ftnint f_rew(alist *a) {
     init_units();
     if (a->aunit < 0) return ctrl_fail(a->aerr, 130, "negative unit in REWIND");
     F77Unit *u = find_unit(a->aunit);
-    if (!u || !u->fp) return 0;
+    if (!u || !u->bf) return 0;
     if (u->is_direct) return ctrl_fail(a->aerr, 131, "REWIND on direct-access unit");
     if (unit_flush_trunc(u) != 0) return ctrl_fail(a->aerr, 139, "REWIND truncate failed");
-    rewind(u->fp);
+    (void)pir_bf_seek(u->bf, 0, PIR_SEEK_SET);
+    u->bf->err = 0;
+    u->bf->eof = 0;
     u->at_endfile = 0;
     u->last_op = DIR_NONE;
     return 0;
@@ -3341,7 +3431,7 @@ ftnint f_back(alist *a) {
     init_units();
     if (a->aunit < 0) return ctrl_fail(a->aerr, 132, "negative unit in BACKSPACE");
     F77Unit *u = find_unit(a->aunit);
-    if (!u || !u->fp) return 0;
+    if (!u || !u->bf) return 0;
     if (u->is_direct) return ctrl_fail(a->aerr, 133, "BACKSPACE on direct-access unit");
 
     if (unit_flush_trunc(u) != 0) return ctrl_fail(a->aerr, 139, "BACKSPACE truncate failed");
@@ -3351,12 +3441,13 @@ ftnint f_back(alist *a) {
      * data record) without skipping over the last data record. */
     if (u->at_endfile) {
         u->at_endfile = 0;
-        clearerr(u->fp);
+        u->bf->err = 0;
+        u->bf->eof = 0;
         u->last_op = DIR_NONE;
         return 0;
     }
 
-    off_t pos = ftello(u->fp);
+    int64_t pos = pir_bf_tell(u->bf);
     if (pos < 0) return ctrl_fail(a->aerr, 134, "BACKSPACE on non-seekable unit");
     if (pos == 0) {
         u->last_op = DIR_NONE;
@@ -3366,13 +3457,13 @@ ftnint f_back(alist *a) {
     if (u->is_unformatted) {
         uint32_t rlen = 0;
         if (pos < 8) return ctrl_fail(a->aerr, 135, "corrupt unformatted file in BACKSPACE");
-        if (fseeko(u->fp, pos - 4, SEEK_SET) != 0 ||
-            fread(&rlen, sizeof(rlen), 1, u->fp) != 1) {
+        if (pir_bf_seek(u->bf, pos - 4, PIR_SEEK_SET) < 0 ||
+            pir_bf_read(u->bf, &rlen, (int64_t)sizeof(rlen)) != (int64_t)sizeof(rlen)) {
             return ctrl_fail(a->aerr, 135, "BACKSPACE failed reading unformatted trailer");
         }
-        off_t total = (off_t)rlen + 8;
+        int64_t total = (int64_t)rlen + 8;
         if (total > pos) return ctrl_fail(a->aerr, 135, "corrupt record length in BACKSPACE");
-        if (fseeko(u->fp, pos - total, SEEK_SET) != 0) {
+        if (pir_bf_seek(u->bf, pos - total, PIR_SEEK_SET) < 0) {
             return ctrl_fail(a->aerr, 135, "BACKSPACE seek failed");
         }
         u->last_op = DIR_NONE;
@@ -3380,27 +3471,28 @@ ftnint f_back(alist *a) {
     }
 
     /* Formatted sequential BACKSPACE */
-    off_t cur = pos - 1;
+    int64_t cur = pos - 1;
     unsigned char ch = 0;
-    if (fseeko(u->fp, cur, SEEK_SET) != 0 || fread(&ch, 1, 1, u->fp) != 1) {
+    if (pir_bf_seek(u->bf, cur, PIR_SEEK_SET) < 0 || pir_bf_read(u->bf, &ch, 1) != 1) {
         return ctrl_fail(a->aerr, 136, "BACKSPACE read failed");
     }
     if (ch == '\n') {
         cur--;
         if (cur >= 0) {
-            if (fseeko(u->fp, cur, SEEK_SET) != 0 || fread(&ch, 1, 1, u->fp) != 1) {
+            if (pir_bf_seek(u->bf, cur, PIR_SEEK_SET) < 0 || pir_bf_read(u->bf, &ch, 1) != 1) {
                 return ctrl_fail(a->aerr, 136, "BACKSPACE read failed");
             }
             if (ch == '\r') cur--;
         }
     }
 
-    off_t target = 0;
+    int64_t target = 0;
     while (cur >= 0) {
         unsigned char chunk[256];
-        off_t start = (cur >= (off_t)sizeof(chunk) - 1) ? (cur - (off_t)sizeof(chunk) + 1) : 0;
+        int64_t start = (cur >= (int64_t)sizeof(chunk) - 1) ? (cur - (int64_t)sizeof(chunk) + 1) : 0;
         size_t clen = (size_t)(cur - start + 1);
-        if (fseeko(u->fp, start, SEEK_SET) != 0 || fread(chunk, 1, clen, u->fp) != clen) {
+        if (pir_bf_seek(u->bf, start, PIR_SEEK_SET) < 0 ||
+            pir_bf_read(u->bf, chunk, (int64_t)clen) != (int64_t)clen) {
             return ctrl_fail(a->aerr, 136, "BACKSPACE scan failed");
         }
         size_t j = clen;
@@ -3408,7 +3500,7 @@ ftnint f_back(alist *a) {
         while (j > 0) {
             j--;
             if (chunk[j] == '\n') {
-                target = start + (off_t)j + 1;
+                target = start + (int64_t)j + 1;
                 found = 1;
                 break;
             }
@@ -3417,7 +3509,7 @@ ftnint f_back(alist *a) {
         cur = start - 1;
     }
 
-    if (fseeko(u->fp, target, SEEK_SET) != 0) {
+    if (pir_bf_seek(u->bf, target, PIR_SEEK_SET) < 0) {
         return ctrl_fail(a->aerr, 136, "BACKSPACE seek failed");
     }
     u->last_op = DIR_NONE;
@@ -3428,17 +3520,16 @@ ftnint f_end(alist *a) {
     init_units();
     if (a->aunit < 0) return ctrl_fail(a->aerr, 137, "negative unit in ENDFILE");
     F77Unit *u = get_unit(a->aunit, -1);
-    if (!u || !u->fp) return ctrl_fail(a->aerr, 137, "ENDFILE unit open failed");
+    if (!u || !u->bf) return ctrl_fail(a->aerr, 137, "ENDFILE unit open failed");
     if (u->is_direct) return ctrl_fail(a->aerr, 138, "ENDFILE on direct-access unit");
 
-    if (u->last_op == DIR_WRITE) fflush(u->fp);
-    off_t pos = ftello(u->fp);
+    if (u->last_op == DIR_WRITE) (void)pir_bf_flush(u->bf);
+    int64_t pos = pir_bf_tell(u->bf);
     if (pos >= 0) {
-        (void)fseeko(u->fp, pos, SEEK_SET);
-        if (ftruncate(fileno(u->fp), pos) != 0) {
+        if (pir_bf_truncate(u->bf, pos) < 0) {
             return ctrl_fail(a->aerr, 139, "ENDFILE truncate failed");
         }
-        (void)fseeko(u->fp, pos, SEEK_SET);
+        (void)pir_bf_seek(u->bf, pos, PIR_SEEK_SET);
     }
     u->need_trunc = 0;
     u->at_endfile = 1;
@@ -3483,13 +3574,12 @@ ftnint f_inqu(inlist *a) {
     init_units();
     if (a->infile && a->infilen > 0) {
         char fname[512];
-        struct stat st;
         int exists;
         F77Unit *found = NULL;
         size_t i;
 
         trim_fstr(fname, sizeof(fname), a->infile, a->infilen);
-        exists = (stat(fname, &st) == 0);
+        exists = (__pir_os_path_exists(fname) != 0);
         for (i = 0; i < g_unit_count; i++) {
             if (g_units[i].is_open && !g_units[i].is_scratch &&
                 g_units[i].fname[0] && strcmp(g_units[i].fname, fname) == 0) {

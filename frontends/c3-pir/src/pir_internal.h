@@ -7,6 +7,7 @@
 #define C3_PIR_INTERNAL_H
 
 #include "compiler/codegen_internal.h"
+#include "pir_bridge_common.h"
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -17,24 +18,31 @@
 #include <string.h>
 
 /* =========================================================================
- * Dynamic text buffer
+ * Dynamic text buffer (backed by frontends/common/pir_bridge_common.h)
  * ========================================================================= */
 
-typedef struct {
-	char *data;
-	size_t len;
-	size_t cap;
-} PirBuf;
+typedef PirCommonBuf PirBuf;
 
-void pir_buf_init(PirBuf *b);
-void pir_buf_free(PirBuf *b);
-void pir_buf_clear(PirBuf *b);
-void pir_buf_reserve(PirBuf *b, size_t extra);
-void pir_buf_append_n(PirBuf *b, const char *s, size_t n);
-void pir_buf_append(PirBuf *b, const char *s);
-void pir_buf_append_char(PirBuf *b, char ch);
-void pir_buf_printf(PirBuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-void pir_buf_vprintf(PirBuf *b, const char *fmt, va_list ap);
+static inline void pir_buf_init(PirBuf *b) { pir_cbuf_init(b); }
+static inline void pir_buf_free(PirBuf *b) { pir_cbuf_free(b); }
+static inline void pir_buf_clear(PirBuf *b)
+{
+	b->len = 0;
+	if (b->data) b->data[0] = '\0';
+}
+static inline void pir_buf_reserve(PirBuf *b, size_t extra) { pir_cbuf_reserve(b, extra); }
+static inline void pir_buf_append_n(PirBuf *b, const char *s, size_t n) { if (s) pir_cbuf_putn(b, s, n); }
+static inline void pir_buf_append(PirBuf *b, const char *s) { pir_cbuf_puts(b, s); }
+static inline void pir_buf_append_char(PirBuf *b, char ch) { pir_cbuf_putc(b, ch); }
+static inline void pir_buf_vprintf(PirBuf *b, const char *fmt, va_list ap) { pir_cbuf_vprintf(b, fmt, ap); }
+static inline void pir_buf_printf(PirBuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static inline void pir_buf_printf(PirBuf *b, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	pir_cbuf_vprintf(b, fmt, ap);
+	va_end(ap);
+}
 
 /* =========================================================================
  * Driver <-> c_gen bridge configuration
@@ -58,18 +66,7 @@ typedef struct {
 extern PirBridgeConfig g_pir_bridge;
 
 /* Target info queried from `pirc --print-target-info` */
-typedef struct {
-	char triple[128];
-	char arch[32];
-	char os[32];
-	char abi[32];
-	char obj_format[16];
-	char pal[16];
-	int ptr_bytes;
-	int ptr_align;
-	int c_int_bytes;
-	bool is_big_endian;
-} PirTargetInfo;
+typedef PirCommonTargetInfo PirTargetInfo;
 
 /* Target triple querying & mapping */
 bool pir_query_target_info(const char *pirc_path, const char *req_triple, PirTargetInfo *out);
@@ -88,12 +85,43 @@ typedef struct {
 	bool is_addr;      /* true: %v<reg> is ptr to storage of `type`; false: scalar SSA value */
 	int fault_reg;     /* Optional fault reg (0 = non-optional) */
 	bool fault_is_addr;/* true if fault_reg is ptr to a `ptr` slot */
+	size_t align;      /* Known alignment when is_addr (0 = natural alignment of type) */
 } PirVal;
 
 static inline PirVal pir_val_void(void)
 {
-	return (PirVal){ .reg = 0, .type = type_void, .is_addr = false, .fault_reg = 0, .fault_is_addr = false };
+	return (PirVal){ .reg = 0, .type = type_void, .is_addr = false, .fault_reg = 0, .fault_is_addr = false, .align = 0 };
 }
+
+static inline size_t pir_min_align(size_t a, size_t b)
+{
+	if (a == 0) return b;
+	if (b == 0) return a;
+	return a < b ? a : b;
+}
+
+static inline size_t pir_gcd_pow2(size_t base_align, size_t offset)
+{
+	if (base_align == 0) base_align = 1;
+	if (offset == 0) return base_align;
+	size_t off_pow2 = offset & (~offset + 1);
+	return base_align < off_pow2 ? base_align : off_pow2;
+}
+
+/* Active optional catch target for short-circuiting fault propagation */
+typedef struct {
+	int catch_lbl;   /* 0 = no active catch target */
+	int fault_slot;  /* ptr slot of type `ptr` for fault (0 = discard fault) */
+} PirCatch;
+
+/* Side-table control-flow codegen metadata per AST statement (avoids mutating AST unions) */
+typedef struct {
+	int exit_lbl;
+	int continue_lbl;
+	int retry_lbl;
+	int cond_slot;
+	Type *cond_type;
+} PirAstCF;
 
 /* =========================================================================
  * Per-function codegen state
@@ -133,6 +161,7 @@ typedef struct PirFunc {
 	int macro_exit_lbl;
 
 	PirVal retval;
+	PirCatch active_catch;
 
 	/* Debug loc deduplication & structured debug scope */
 	const char *dbg_sp_name;
@@ -142,8 +171,9 @@ typedef struct PirFunc {
 	int last_dbg_line;
 	int last_dbg_col;
 
-	/* Local variable tables (Decl* -> PirLocalInfo*) */
+	/* Local variable tables (Decl* -> PirLocalInfo*) & control-flow side table (Ast* -> PirAstCF*) */
 	HTable locals;
+	HTable ast_cf;
 } PirFunc;
 
 /* =========================================================================
@@ -221,7 +251,6 @@ void pir_emit_sym(PirBuf *b, const char *sym);
 void pir_emit_quoted_bytes(PirBuf *b, const uint8_t *bytes, size_t len);
 uint16_t pir_float_to_f16_bits(float f);
 uint16_t pir_float_to_bf16_bits(float f);
-void pir_double_to_f128_bits(double d, uint64_t *out_lo, uint64_t *out_hi);
 void pir_emit_float_bits(PirBuf *b, double val, TypeKind kind);
 int pir_register_file(PirContext *ctx, FileId file_id);
 int pir_ensure_default_file(PirContext *ctx);
@@ -267,10 +296,12 @@ const char *pir_decl_sym(PirContext *ctx, Decl *decl);
 const char *pir_decl_link_sym(PirContext *ctx, Decl *decl);
 const char *pir_enum_assoc_sym(PirContext *ctx, Decl *enum_decl, Decl *param);
 const char *pir_fault_sym(PirContext *ctx, Decl *fault_decl);
+const char *pir_fault_slot_sym(const char *var_sym);
 const char *pir_typeid_sym(PirContext *ctx, Type *t);
 void pir_record_needed_typeid(PirContext *ctx, Type *t);
 int pir_type_introspect_kind(Type *t);
 Type *pir_method_target_type(Decl *m);
+bool pir_type_can_memcmp_eq(Type *t);
 
 /* Signatures and extern declarations */
 void pir_emit_retbuf_param(PirContext *ctx, PirBuf *b, Type *ret_type, const char *name);
@@ -279,6 +310,7 @@ const char *pir_ensure_sig(PirContext *ctx, Signature *sig, bool is_varargs_over
 const char *pir_ensure_sig_from_types(PirContext *ctx, Type *rtype, Type **param_types, int param_count, bool is_variadic);
 void pir_ensure_extern_func(PirContext *ctx, Decl *fn);
 void pir_ensure_extern_c_func(PirContext *ctx, const char *name, const char *sig_text);
+void pir_ensure_memcmp_extern(PirContext *ctx);
 void pir_ensure_extern_global(PirContext *ctx, Decl *var);
 
 /* Built-in type declarations & helper metadata emission */
@@ -315,7 +347,7 @@ int pir_alloca_bytes(PirFunc *f, size_t bytes, size_t align);
 void pir_emit_zero_mem(PirFunc *f, int ptr_reg, size_t bytes, size_t align);
 void pir_emit_memcpy(PirFunc *f, int dst_reg, int src_reg, size_t bytes, size_t align);
 void pir_emit_memmove(PirFunc *f, int dst_reg, int src_reg, size_t bytes, size_t align);
-void pir_free_locals(HTable *locals);
+void pir_free_htable_values(HTable *ht);
 int pir_emit_ptr_offset(PirFunc *f, int base_reg, int64_t byte_offset);
 int pir_emit_ptr_add_reg(PirFunc *f, int base_reg, int byte_off_reg);
 int pir_emit_load_scalar(PirFunc *f, int ptr_reg, Type *t, size_t align_override);
@@ -325,11 +357,14 @@ int pir_emit_zero_val(PirFunc *f, Type *t);
 int pir_load_current_fault(PirFunc *f);
 void pir_store_current_fault(PirFunc *f, int fault_reg);
 void pir_clear_current_fault(PirFunc *f);
+int pir_load_val_fault(PirFunc *f, PirVal v);
+void pir_emit_optional_jump(PirFunc *f, int fault_reg, bool is_always_fault);
 
 PirVal pir_rvalue(PirFunc *f, PirVal v);
 PirVal pir_to_addr(PirFunc *f, PirVal v);
 int pir_to_bool_i8(PirFunc *f, PirVal v);
 PirVal pir_coerce_scalar(PirFunc *f, PirVal v, Type *dst_type);
+void pir_store_value_to_slot_aligned(PirFunc *f, int dst_ptr, Type *dst_type, PirVal src, size_t dst_align);
 void pir_store_value_to_slot(PirFunc *f, int dst_ptr, Type *dst_type, PirVal src);
 
 PirLocalInfo *pir_get_or_create_local(PirFunc *f, Decl *decl);
@@ -350,6 +385,9 @@ void pir_emit_ignored_expr(PirFunc *f, Expr *expr);
 void pir_emit_lvalue_addr(PirFunc *f, Expr *expr, PirVal *out);
 void pir_emit_lvalue_assign(PirFunc *f, Expr *lhs, PirVal *pre_addr, PirVal rhs, BinaryOp op, PirVal *out);
 void pir_emit_builtin_call(PirFunc *f, Expr *expr, PirVal *out);
+int pir_emit_value_eq(PirFunc *f, Type *t, PirVal lv, PirVal rv);
+bool pir_find_member_offset_rec(Decl *parent_decl, Decl *member, int64_t *out_off, Decl **out_bs);
+Decl *pir_struct_decl_from_type(Type *t);
 
 /* Bitstruct helpers */
 bool pir_is_bitstruct_array(Type *type, Decl **out_decl);

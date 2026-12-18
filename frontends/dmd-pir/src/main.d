@@ -38,30 +38,19 @@ import pir_writer;
 
 extern (C)
 {
-    int fork();
-    int execvp(const(char)* file, const(char)** argv);
-    int waitpid(int pid, int* status, int options);
-    void _exit(int status);
-    char* mkdtemp(char* tmpl);
-    int rmdir(const(char)* path);
+    int __dmd_pir_run_process(const(char)** argv);
+    int __dmd_pir_run_process_capture(const(char)** argv, char* outBuf, size_t outCap, size_t* outLen);
+    int __dmd_pir_mkdtemp(const(char)* prefix, char* outBuf, size_t outCap);
 }
 
 bool createTempDir(char* buf, size_t bufLen)
 {
-    const(char)* td = getenv("TMPDIR");
-    if (!td || td[0] == 0)
-        td = "/tmp";
-    size_t dlen = strlen(td);
-    while (dlen > 1 && td[dlen - 1] == '/')
-        dlen--;
-    int n;
-    if (dlen == 1 && td[0] == '/')
-        n = snprintf(buf, bufLen, "/dmd_pir_XXXXXX");
-    else
-        n = snprintf(buf, bufLen, "%.*s/dmd_pir_XXXXXX", cast(int)dlen, td);
-    if (n <= 0 || cast(size_t)n >= bufLen)
-        return false;
-    return mkdtemp(buf) !is null;
+    return __dmd_pir_mkdtemp("dmd_pir_", buf, bufLen) == 0;
+}
+
+int runProcess(const(char)** argv)
+{
+    return __dmd_pir_run_process(argv);
 }
 
 struct CliOptions
@@ -96,33 +85,6 @@ struct CliOptions
     bool noDruntime;
 }
 
-const(char)* defaultHostTriple()
-{
-    version (OSX)
-    {
-        version (AArch64)
-            return "aarch64-apple-darwin";
-        else
-            return "x86_64-apple-darwin";
-    }
-    else version (FreeBSD)
-    {
-        version (AArch64)
-            return "aarch64-unknown-freebsd";
-        else
-            return "x86_64-unknown-freebsd";
-    }
-    else
-    {
-        version (AArch64)
-            return "aarch64-unknown-linux-gnu";
-        else version (RISCV64)
-            return "riscv64-unknown-linux-gnu";
-        else
-            return "x86_64-unknown-linux-gnu";
-    }
-}
-
 void printUsage()
 {
     printf("Usage: dmd-pir [options] <file.d>...\n");
@@ -152,6 +114,23 @@ bool fileExists(const(char)* path)
         return false;
     stat_t st;
     return stat(path, &st) == 0;
+}
+
+void copyStrField(char* dst, size_t cap, const(char)* src)
+{
+    if (!dst || cap == 0)
+        return;
+    if (!src)
+    {
+        dst[0] = 0;
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap)
+        n = cap - 1;
+    if (n > 0)
+        memcpy(dst, src, n);
+    dst[n] = 0;
 }
 
 char* pathJoin(const(char)* a, const(char)* b)
@@ -188,6 +167,30 @@ char* dirNameOf(const(char)* path)
     memcpy(d, path, n);
     d[n] = 0;
     return d;
+}
+
+void ensureDirRecursive(const(char)* path)
+{
+    if (!path || path[0] == 0)
+        return;
+    char[4096] tmp;
+    copyStrField(tmp.ptr, tmp.length, path);
+    size_t len = strlen(tmp.ptr);
+    while (len > 1 && tmp[len - 1] == '/')
+    {
+        len -= 1;
+        tmp[len] = 0;
+    }
+    for (size_t i = 1; i < len; i++)
+    {
+        if (tmp[i] == '/')
+        {
+            tmp[i] = 0;
+            mkdir(tmp.ptr, 0x1ED); // 0755
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp.ptr, 0x1ED);
 }
 
 char* detectFrontendDir(const(char)* argv0)
@@ -241,26 +244,194 @@ char* detectRepoRoot(const(char)* feDir)
     return p;
 }
 
-int runProcess(const(char)** argv)
+const(char)* resolvePircPath(const(char)* explicitPirc, const(char)* repoRoot)
 {
-    int pid = fork();
-    if (pid < 0)
+    if (explicitPirc && explicitPirc[0] != 0)
+        return explicitPirc;
+    const(char)* envPirc = getenv("PIRC");
+    if (envPirc && envPirc[0] != 0)
+        return envPirc;
+    if (repoRoot && repoRoot[0] != 0)
     {
-        fprintf(stderr, "dmd-pir: fork() failed\n");
-        return 1;
+        char* p1 = pathJoin(repoRoot, "build/pirc");
+        if (fileExists(p1))
+            return p1;
+        free(p1);
+        char* p2 = pathJoin(repoRoot, "build/pirc-san");
+        if (fileExists(p2))
+            return p2;
+        free(p2);
     }
-    if (pid == 0)
+    return "pirc";
+}
+
+bool queryTargetInfo(const(char)* pirc, const(char)* reqTriple, ref TargetInfo outInfo)
+{
+    memset(&outInfo, 0, TargetInfo.sizeof);
+    outInfo.ptrBytes = 8;
+    outInfo.isBigEndian = false;
+
+    char[256] tgtFlag;
+    const(char)*[4] qargs;
+    size_t nq = 0;
+    qargs[nq++] = pirc;
+    if (reqTriple && reqTriple[0] != 0)
     {
-        execvp(argv[0], argv);
-        fprintf(stderr, "dmd-pir: failed to execute '%s'\n", argv[0]);
-        _exit(127);
+        snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", reqTriple);
+        qargs[nq++] = tgtFlag.ptr;
     }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0)
-        return 1;
-    if ((status & 0x7F) == 0)
-        return (status >> 8) & 0xFF;
-    return 128 + (status & 0x7F);
+    qargs[nq++] = "--print-target-info";
+    qargs[nq] = null;
+
+    char[4096] outBuf;
+    size_t outLen = 0;
+    int rc = __dmd_pir_run_process_capture(qargs.ptr, outBuf.ptr, outBuf.length, &outLen);
+    if (rc != 0)
+    {
+        fprintf(stderr, "dmd-pir: failed to query '%s --print-target-info' (exit %d)\n", pirc, rc);
+        return false;
+    }
+
+    char* p = outBuf.ptr;
+    while (p && *p != 0)
+    {
+        char* nl = strchr(p, '\n');
+        if (nl)
+            *nl = 0;
+        size_t llen = strlen(p);
+        if (llen > 0 && p[llen - 1] == '\r')
+            p[llen - 1] = 0;
+        char* eq = strchr(p, '=');
+        if (eq)
+        {
+            *eq = 0;
+            const(char)* k = p;
+            const(char)* v = eq + 1;
+            if (strcmp(k, "triple") == 0)
+                copyStrField(outInfo.triple.ptr, outInfo.triple.length, v);
+            else if (strcmp(k, "arch") == 0)
+                copyStrField(outInfo.arch.ptr, outInfo.arch.length, v);
+            else if (strcmp(k, "os") == 0)
+                copyStrField(outInfo.os.ptr, outInfo.os.length, v);
+            else if (strcmp(k, "pal") == 0)
+                copyStrField(outInfo.pal.ptr, outInfo.pal.length, v);
+            else if (strcmp(k, "rt_pal") == 0)
+                copyStrField(outInfo.rtPal.ptr, outInfo.rtPal.length, v);
+            else if (strcmp(k, "ptr_bytes") == 0)
+                outInfo.ptrBytes = atoi(v);
+            else if (strcmp(k, "endian") == 0)
+                outInfo.isBigEndian = (strcmp(v, "big") == 0);
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    if (outInfo.triple[0] == 0 || outInfo.arch[0] == 0 || outInfo.os[0] == 0)
+    {
+        fprintf(stderr, "dmd-pir: malformed --print-target-info output from '%s'\n", pirc);
+        return false;
+    }
+    return true;
+}
+
+void removePredefVersionIdent(const(char)* ident)
+{
+    if (!ident)
+        return;
+    Identifier id = Identifier.idPool(ident, cast(uint)strlen(ident));
+    size_t i = 0;
+    while (i < global.versionids.length)
+    {
+        if (global.versionids[i] is id)
+            global.versionids.remove(i);
+        else
+            i += 1;
+    }
+}
+
+void appendMacosArchFlags(ref TargetInfo tinfo, const(char)** argv, ref size_t argc)
+{
+    if (strcmp(tinfo.os.ptr, "macos") != 0)
+        return;
+    if (strcmp(tinfo.arch.ptr, "x86_64") == 0)
+    {
+        argv[argc++] = "-arch";
+        argv[argc++] = "x86_64";
+    }
+    else if (strcmp(tinfo.arch.ptr, "aarch64") == 0)
+    {
+        argv[argc++] = "-arch";
+        argv[argc++] = "arm64";
+    }
+}
+
+bool compileRtObjAtomic(const(char)* cc, const(char)* cacheDir, const(char)* rtSrc,
+                        const(char)* hdrDep, const(char)* stem, ref TargetInfo tinfo,
+                        char* outObj, size_t outSz)
+{
+    ensureDirRecursive(cacheDir);
+
+    char[128] safeTriple;
+    size_t ti = 0;
+    for (size_t i = 0; tinfo.triple[i] != 0 && ti + 1 < safeTriple.length; i++)
+    {
+        char c = tinfo.triple[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_';
+        safeTriple[ti++] = ok ? c : '_';
+    }
+    safeTriple[ti] = 0;
+
+    int on = snprintf(outObj, outSz, "%s/%s_%s.o", cacheDir, stem, safeTriple.ptr);
+    if (on <= 0 || cast(size_t)on >= outSz)
+        return false;
+
+    stat_t srcSt;
+    if (stat(rtSrc, &srcSt) != 0)
+    {
+        fprintf(stderr, "dmd-pir: runtime source not found at '%s'\n", rtSrc);
+        return false;
+    }
+    long latestMtime = srcSt.st_mtime;
+    if (hdrDep && hdrDep[0] != 0)
+    {
+        stat_t hdrSt;
+        if (stat(hdrDep, &hdrSt) == 0 && hdrSt.st_mtime > latestMtime)
+            latestMtime = hdrSt.st_mtime;
+    }
+
+    stat_t objSt;
+    if (stat(outObj, &objSt) == 0 && objSt.st_mtime >= latestMtime)
+        return true;
+
+    char[4096] tmpObj;
+    int tn = snprintf(tmpObj.ptr, tmpObj.length, "%s.tmp.%d", outObj, getpid());
+    if (tn <= 0 || cast(size_t)tn >= tmpObj.length)
+        return false;
+
+    const(char)*[16] cargs;
+    size_t nc = 0;
+    cargs[nc++] = cc;
+    cargs[nc++] = "-std=c99";
+    cargs[nc++] = "-O2";
+    cargs[nc++] = "-c";
+    appendMacosArchFlags(tinfo, cargs.ptr, nc);
+    cargs[nc++] = rtSrc;
+    cargs[nc++] = "-o";
+    cargs[nc++] = tmpObj.ptr;
+    cargs[nc] = null;
+
+    if (runProcess(cargs.ptr) != 0)
+    {
+        unlink(tmpObj.ptr);
+        return false;
+    }
+    if (rename(tmpObj.ptr, outObj) != 0)
+    {
+        unlink(tmpObj.ptr);
+        return false;
+    }
+    return true;
 }
 
 ubyte[] readSourceFile(const(char)* path)
@@ -314,7 +485,7 @@ char* stripExtAndDir(const(char)* path)
     return r;
 }
 
-bool appendFileContents(const(char)* srcPath, const(char)* dstPath)
+bool appendInterpRuntimeDedup(const(char)* srcPath, const(char)* dstPath, ref PirModule mod)
 {
     FILE* sf = fopen(srcPath, "rb");
     if (!sf)
@@ -325,18 +496,57 @@ bool appendFileContents(const(char)* srcPath, const(char)* dstPath)
         fclose(sf);
         return false;
     }
-    char[4096] buf;
+    char[1024] line;
     while (true)
     {
-        size_t n = fread(buf.ptr, 1, buf.length, sf);
-        if (n == 0)
+        size_t len = 0;
+        int ch = 0;
+        while (len + 1 < line.length)
+        {
+            ch = fgetc(sf);
+            if (ch == EOF)
+                break;
+            line[len++] = cast(char)ch;
+            if (ch == '\n')
+                break;
+        }
+        if (len == 0)
             break;
-        fwrite(buf.ptr, 1, n, df);
+        line[len] = 0;
+
+        bool skip = false;
+        const(char)* pfx = ".proc extern @";
+        size_t pfxLen = 14;
+        if (len > pfxLen && strncmp(line.ptr, pfx, pfxLen) == 0)
+        {
+            size_t sStart = pfxLen;
+            size_t sEnd = sStart;
+            while (sEnd < len && line[sEnd] != ' ' && line[sEnd] != '\t' &&
+                   line[sEnd] != '(' && line[sEnd] != '\n' && line[sEnd] != '\r')
+            {
+                sEnd += 1;
+            }
+            if (sEnd > sStart)
+            {
+                char[256] sym;
+                size_t slen = sEnd - sStart;
+                if (slen >= sym.length)
+                    slen = sym.length - 1;
+                memcpy(sym.ptr, line.ptr + sStart, slen);
+                sym[slen] = 0;
+                if (mod.isDefined(sym.ptr) || mod.externFuncs.contains(sym.ptr))
+                    skip = true;
+            }
+        }
+        if (!skip)
+            fwrite(line.ptr, 1, len, df);
     }
     fclose(sf);
     fclose(df);
     return true;
 }
+
+extern (C) int fgetc(FILE* stream);
 
 bool isStdOrRuntimeImport(Module m)
 {
@@ -356,11 +566,41 @@ bool isStdOrRuntimeImport(Module m)
     return false;
 }
 
+void topoSortModulesDfs(size_t idx, Module* rawMods, size_t nRaw,
+                        ubyte* state, Module* sorted, ref size_t nSorted)
+{
+    if (state[idx] != 0)
+        return;
+    state[idx] = 1; // visiting (breaks import cycles)
+    Module m = rawMods[idx];
+    if (m)
+    {
+        for (size_t ai = 0; ai < m.aimports.length; ai++)
+        {
+            Module imp = m.aimports[ai];
+            if (!imp)
+                continue;
+            for (size_t j = 0; j < nRaw; j++)
+            {
+                if (rawMods[j] is imp)
+                {
+                    if (state[j] == 0)
+                        topoSortModulesDfs(j, rawMods, nRaw, state, sorted, nSorted);
+                    break;
+                }
+            }
+        }
+    }
+    state[idx] = 2; // done
+    sorted[nSorted] = m;
+    nSorted += 1;
+}
+
 extern (C) int main(int argc, char** argv)
 {
     CliOptions opts;
     opts.optFlag = "-O0";
-    opts.targetTriple = defaultHostTriple();
+    opts.targetTriple = null;
 
     for (int i = 1; i < argc; i++)
     {
@@ -477,6 +717,13 @@ extern (C) int main(int argc, char** argv)
 
     char* feDir = detectFrontendDir(argv[0]);
     char* repoRoot = detectRepoRoot(feDir);
+    const(char)* pirc = resolvePircPath(opts.pircPath, repoRoot);
+
+    // Query authoritative target info from `pirc [--target=...] --print-target-info`
+    TargetInfo tinfo;
+    if (!queryTargetInfo(pirc, opts.targetTriple, tinfo))
+        return 1;
+    opts.targetTriple = tinfo.triple.ptr;
 
     // Initialize DMD v2.114.0 frontend
     global._init();
@@ -514,28 +761,45 @@ extern (C) int main(int argc, char** argv)
         global.filePath.push(opts.fileImpPaths[i]);
     }
 
-    // Configure target OS & architecture from `--target=<triple>`
-    if (strstr(opts.targetTriple, "darwin") != null || strstr(opts.targetTriple, "apple") != null)
+    // Configure DMD target OS & architecture from pirc --print-target-info
+    if (strcmp(tinfo.os.ptr, "macos") == 0)
         target.os = Target.OS.OSX;
-    else if (strstr(opts.targetTriple, "freebsd") != null)
+    else if (strcmp(tinfo.os.ptr, "freebsd") == 0)
         target.os = Target.OS.FreeBSD;
-    else if (strstr(opts.targetTriple, "openbsd") != null)
+    else if (strcmp(tinfo.os.ptr, "openbsd") == 0)
         target.os = Target.OS.OpenBSD;
-    else if (strstr(opts.targetTriple, "windows") != null || strstr(opts.targetTriple, "mingw") != null)
+    else if (strcmp(tinfo.os.ptr, "windows") == 0)
         target.os = Target.OS.Windows;
     else
         target.os = Target.OS.linux;
 
-    if (strstr(opts.targetTriple, "aarch64") != null || strstr(opts.targetTriple, "arm64") != null)
+    bool isArchAArch64 = (strcmp(tinfo.arch.ptr, "aarch64") == 0);
+    bool isArchX86_64 = (strcmp(tinfo.arch.ptr, "x86_64") == 0);
+    bool isArchX86 = (strcmp(tinfo.arch.ptr, "x86") == 0 || strcmp(tinfo.arch.ptr, "i386") == 0 || strcmp(tinfo.arch.ptr, "i686") == 0);
+    if (isArchAArch64)
     {
         target.isAArch64 = true;
         target.isX86_64 = false;
         target.isX86 = false;
     }
-    else
+    else if (isArchX86_64)
     {
         target.isAArch64 = false;
         target.isX86_64 = true;
+        target.isX86 = false;
+    }
+    else if (isArchX86 || tinfo.ptrBytes == 4)
+    {
+        target.isAArch64 = false;
+        target.isX86_64 = false;
+        target.isX86 = true;
+    }
+    else
+    {
+        // Other 64-bit architectures (e.g. riscv64): use DMD's non-x86 64-bit layout mode
+        // (avoids X86_64/D_SIMD/D_InlineAsm_X86_64) and override predefined version idents below.
+        target.isAArch64 = true;
+        target.isX86_64 = false;
         target.isX86 = false;
     }
     target._init(global.params);
@@ -547,6 +811,38 @@ extern (C) int main(int argc, char** argv)
     Objc._init();
     Loc._init();
     addDefaultVersionIdentifiers(global.params, target);
+
+    // Fix up predefined architecture / endianness version identifiers for non-x86/non-aarch64 targets
+    if (!isArchAArch64 && !isArchX86_64 && !isArchX86)
+    {
+        removePredefVersionIdent("AArch64");
+        removePredefVersionIdent("X86_64");
+        removePredefVersionIdent("X86");
+        removePredefVersionIdent("D_InlineAsm");
+        removePredefVersionIdent("D_InlineAsm_X86");
+        removePredefVersionIdent("D_InlineAsm_X86_64");
+        if (strcmp(tinfo.arch.ptr, "riscv64") == 0)
+            VersionCondition.addPredefinedGlobalIdent("RISCV64");
+        else if (strcmp(tinfo.arch.ptr, "riscv32") == 0)
+            VersionCondition.addPredefinedGlobalIdent("RISCV32");
+        else if (strcmp(tinfo.arch.ptr, "ppc64") == 0)
+            VersionCondition.addPredefinedGlobalIdent("PPC64");
+        else if (strcmp(tinfo.arch.ptr, "loongarch64") == 0)
+            VersionCondition.addPredefinedGlobalIdent("LoongArch64");
+        else if (strcmp(tinfo.arch.ptr, "arm") == 0)
+            VersionCondition.addPredefinedGlobalIdent("ARM");
+    }
+    if (tinfo.isBigEndian)
+    {
+        removePredefVersionIdent("LittleEndian");
+        VersionCondition.addPredefinedGlobalIdent("BigEndian");
+    }
+    if (strcmp(tinfo.os.ptr, "windows") == 0 && tinfo.ptrBytes == 8 && !isArchX86_64)
+    {
+        removePredefVersionIdent("Win32");
+        VersionCondition.addPredefinedGlobalIdent("Win64");
+    }
+
     for (size_t i = 0; i < opts.nVersions; i++)
     {
         VersionCondition.addGlobalIdent(opts.versions[i][0 .. strlen(opts.versions[i])]);
@@ -554,6 +850,7 @@ extern (C) int main(int argc, char** argv)
     CTFloat.initialize();
 
     // Parse all explicitly provided input modules
+    // Note: m.parse() already registers m in Module.amodules.
     Module* rootMods = cast(Module*)malloc(opts.nInputs * Module.sizeof);
     for (size_t i = 0; i < opts.nInputs; i++)
     {
@@ -567,7 +864,6 @@ extern (C) int main(int argc, char** argv)
         m.parse();
         m.importedFrom = m;
         rootMods[i] = m;
-        Module.amodules.push(m);
         free(modName);
     }
 
@@ -629,13 +925,24 @@ extern (C) int main(int argc, char** argv)
         return 0;
     }
 
-    // Collect modules to emit (explicit inputs + user/dmd imported modules)
-    size_t nEmitMods = 0;
-    Module* emitMods = cast(Module*)malloc((Module.amodules.length + opts.nInputs) * Module.sizeof);
+    // Collect deduplicated modules to emit (explicit inputs + user/dmd imported modules)
+    size_t nRawEmit = 0;
+    Module* rawEmitMods = cast(Module*)malloc((Module.amodules.length + opts.nInputs) * Module.sizeof);
     for (size_t i = 0; i < Module.amodules.length; i++)
     {
         Module cm = Module.amodules[i];
         if (!cm)
+            continue;
+        bool already = false;
+        for (size_t k = 0; k < nRawEmit; k++)
+        {
+            if (rawEmitMods[k] is cm)
+            {
+                already = true;
+                break;
+            }
+        }
+        if (already)
             continue;
         bool isExplicit = false;
         for (size_t j = 0; j < opts.nInputs; j++)
@@ -648,14 +955,27 @@ extern (C) int main(int argc, char** argv)
         }
         if (isExplicit || !isStdOrRuntimeImport(cm))
         {
-            emitMods[nEmitMods] = cm;
-            nEmitMods += 1;
+            rawEmitMods[nRawEmit] = cm;
+            nRawEmit += 1;
         }
     }
 
+    // Topologically sort modules by `m.aimports` so imported modules' `static this()`
+    // run before importing modules (and `static ~this()` runs in reverse order).
+    Module* emitMods = cast(Module*)malloc((nRawEmit + 1) * Module.sizeof);
+    ubyte* topoState = cast(ubyte*)calloc(nRawEmit + 1, 1);
+    size_t nEmitMods = 0;
+    for (size_t i = 0; i < nRawEmit; i++)
+    {
+        if (topoState[i] == 0)
+            topoSortModulesDfs(i, rawEmitMods, nRawEmit, topoState, emitMods, nEmitMods);
+    }
+    free(topoState);
+    free(rawEmitMods);
+
     // Lower post-semantic3 DMD AST -> PIR v1.0.0 HIR
     PirCodegen cg;
-    cg.init(opts.targetTriple);
+    cg.init(tinfo);
     if (opts.debugInfo)
     {
         int optLvl = 0;
@@ -712,17 +1032,6 @@ extern (C) int main(int argc, char** argv)
     if (opts.emitPir)
         return 0;
 
-    // Locate `pirc` binary
-    const(char)* pirc = opts.pircPath;
-    if (!pirc)
-    {
-        const(char)* envPirc = getenv("PIRC");
-        if (envPirc && envPirc[0] != 0)
-            pirc = envPirc;
-        else
-            pirc = pathJoin(repoRoot, "build/pirc");
-    }
-
     // `--verify-hir`
     if (opts.verifyHir)
     {
@@ -740,17 +1049,18 @@ extern (C) int main(int argc, char** argv)
         return rc;
     }
 
-    // `--interp` (append pure-PIR runtime + run `pirc --interp`)
+    // `--interp` (append deduplicated pure-PIR runtime + run `pirc <opt> --interp`)
     if (opts.runInterp)
     {
         char* interpRt = pathJoin(feDir, "runtime/dmd_pir_rt_interp.pir");
         if (fileExists(interpRt))
-            appendFileContents(interpRt, pirOut);
+            appendInterpRuntimeDedup(interpRt, pirOut, cg.mod);
         const(char)*[6] iargs;
         iargs[0] = pirc;
-        iargs[1] = "--interp";
-        iargs[2] = pirOut;
-        iargs[3] = null;
+        iargs[1] = opts.optFlag;
+        iargs[2] = "--interp";
+        iargs[3] = pirOut;
+        iargs[4] = null;
         int rc = runProcess(iargs.ptr);
         if (usingTmpPir)
         {
@@ -764,8 +1074,8 @@ extern (C) int main(int argc, char** argv)
     if (opts.emitAsm)
     {
         const(char)* asmOut = opts.outPath ? opts.outPath : "out.s";
-        char[128] tgtFlag;
-        snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", opts.targetTriple);
+        char[160] tgtFlag;
+        snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", tinfo.triple.ptr);
         const(char)*[8] sargs;
         sargs[0] = pirc;
         sargs[1] = tgtFlag.ptr;
@@ -788,8 +1098,8 @@ extern (C) int main(int argc, char** argv)
     if (opts.compileOnly)
     {
         const(char)* objOut = opts.outPath ? opts.outPath : "out.o";
-        char[128] tgtFlag;
-        snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", opts.targetTriple);
+        char[160] tgtFlag;
+        snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", tinfo.triple.ptr);
         const(char)*[8] cargs;
         cargs[0] = pirc;
         cargs[1] = tgtFlag.ptr;
@@ -808,7 +1118,8 @@ extern (C) int main(int argc, char** argv)
         return rc;
     }
 
-    // Default: compile PIR -> .o and link with dmd_pir_rt.c + pir_rt.c into native executable
+    // Default: compile PIR -> .o and link with atomically cached target-keyed
+    // dmd_pir_rt_<triple>.o + pir_rt_<triple>.o + pir_os_<triple>.o
     char[4096] tmpObjBuf;
     int on = snprintf(tmpObjBuf.ptr, tmpObjBuf.length, "%s/mod.o", tmpDirBuf.ptr);
     if (on <= 0 || cast(size_t)on >= tmpObjBuf.length)
@@ -821,8 +1132,8 @@ extern (C) int main(int argc, char** argv)
         fprintf(stderr, "dmd-pir: temporary object path too long\n");
         return 1;
     }
-    char[128] tgtFlag;
-    snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", opts.targetTriple);
+    char[160] tgtFlag;
+    snprintf(tgtFlag.ptr, tgtFlag.length, "--target=%s", tinfo.triple.ptr);
 
     const(char)*[8] pargs;
     pargs[0] = pirc;
@@ -846,25 +1157,71 @@ extern (C) int main(int argc, char** argv)
     if (!cc || cc[0] == 0)
         cc = "cc";
     const(char)* binOut = opts.outPath ? opts.outPath : "a.out";
+    char* cacheDir = pathJoin(feDir, "build/rt_cache");
     char* rtC = pathJoin(feDir, "runtime/dmd_pir_rt.c");
     char* pirRtC = pathJoin(repoRoot, "runtime/pir_rt.c");
+    char* pirOsH = pathJoin(repoRoot, "runtime/pir_os.h");
+    char* pirOsC = (tinfo.rtPal[0] != 0) ? pathJoin(repoRoot, tinfo.rtPal.ptr) : null;
+
+    char[4096] dmdRtObj;
+    char[4096] pirRtObj;
+    char[4096] pirOsObj;
+    bool hasDmdRt = false;
+    bool hasPirRt = false;
+    bool hasPirOs = false;
+
+    if (fileExists(rtC))
+    {
+        if (!compileRtObjAtomic(cc, cacheDir, rtC, pirOsH, "dmd_pir_rt", tinfo, dmdRtObj.ptr, dmdRtObj.length))
+        {
+            remove(tmpObjBuf.ptr);
+            if (tmpDirBuf[0] != 0) rmdir(tmpDirBuf.ptr);
+            return 1;
+        }
+        hasDmdRt = true;
+    }
+    if (fileExists(pirRtC))
+    {
+        if (!compileRtObjAtomic(cc, cacheDir, pirRtC, null, "pir_rt", tinfo, pirRtObj.ptr, pirRtObj.length))
+        {
+            remove(tmpObjBuf.ptr);
+            if (tmpDirBuf[0] != 0) rmdir(tmpDirBuf.ptr);
+            return 1;
+        }
+        hasPirRt = true;
+    }
+    if (pirOsC && fileExists(pirOsC))
+    {
+        if (!compileRtObjAtomic(cc, cacheDir, pirOsC, pirOsH, "pir_os", tinfo, pirOsObj.ptr, pirOsObj.length))
+        {
+            remove(tmpObjBuf.ptr);
+            if (tmpDirBuf[0] != 0) rmdir(tmpDirBuf.ptr);
+            return 1;
+        }
+        hasPirOs = true;
+    }
 
     const(char)*[64] largs;
     size_t nl = 0;
     largs[nl++] = cc;
-    largs[nl++] = "-std=c99";
-    largs[nl++] = "-D_XOPEN_SOURCE=700";
+    appendMacosArchFlags(tinfo, largs.ptr, nl);
     largs[nl++] = tmpObjBuf.ptr;
-    if (fileExists(rtC))
-        largs[nl++] = rtC;
-    if (fileExists(pirRtC))
-        largs[nl++] = pirRtC;
-    for (size_t i = 0; i < opts.nLibs && nl < 58; i++)
+    if (hasDmdRt)
+        largs[nl++] = dmdRtObj.ptr;
+    if (hasPirRt)
+        largs[nl++] = pirRtObj.ptr;
+    if (hasPirOs)
+        largs[nl++] = pirOsObj.ptr;
+    for (size_t i = 0; i < opts.nLibs && nl < 56; i++)
         largs[nl++] = opts.libs[i];
-    largs[nl++] = "-lm";
+    if (strcmp(tinfo.pal.ptr, "posix") == 0)
+    {
+        largs[nl++] = "-lpthread";
+        largs[nl++] = "-lm";
+    }
     largs[nl++] = "-o";
     largs[nl++] = binOut;
-    largs[nl++] = null;
+    largs[nl] = null;
 
     rc = runProcess(largs.ptr);
     remove(tmpObjBuf.ptr);

@@ -37,9 +37,10 @@ static inline bool pir_ptr_is_null(PirPtr p) {
 }
 
 typedef struct {
-    PirType ty;
-    uint8_t bytes[64]; /* Up to 512-bit scalar or vector value (little-endian) */
-    PirPtr  ptr;       /* Provenance pointer when ty == PIR_SCALAR_PTR */
+    PirType  ty;
+    uint8_t  bytes[64];   /* Up to 512-bit scalar or vector value (little-endian) */
+    uint64_t uninit_mask; /* Bit i == 1 iff byte i of value is uninitialized */
+    PirPtr   ptr;         /* Provenance pointer when ty == PIR_SCALAR_PTR */
 } PirVal;
 
 typedef struct {

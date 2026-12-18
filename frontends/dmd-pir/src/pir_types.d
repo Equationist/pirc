@@ -15,6 +15,7 @@ import dmd.dmodule;
 import dmd.dstruct;
 import dmd.dsymbol;
 import dmd.dtemplate;
+import dmd.expression;
 import dmd.expressionsem : toInteger;
 import dmd.func;
 import dmd.identifier;
@@ -22,6 +23,17 @@ import dmd.mtype;
 import dmd.typesem;
 
 import pir_writer;
+
+struct TargetInfo
+{
+    char[128] triple;
+    char[32] arch;
+    char[32] os;
+    char[32] pal;
+    char[128] rtPal;
+    int ptrBytes;
+    bool isBigEndian;
+}
 
 struct TargetAbi
 {
@@ -31,15 +43,17 @@ struct TargetAbi
     bool isArm64;
     bool isX86_64;
     bool isRiscv64;
+    bool isBigEndian;
 
-    void initFromTriple(const(char)* t)
+    void initFromTargetInfo(ref TargetInfo info)
     {
-        triple = t;
-        ptrSize = 8;
-        isDarwin = (strstr(t, "darwin") != null || strstr(t, "apple") != null);
-        isArm64 = (strstr(t, "aarch64") != null || strstr(t, "arm64") != null);
-        isX86_64 = (strstr(t, "x86_64") != null || strstr(t, "amd64") != null);
-        isRiscv64 = (strstr(t, "riscv64") != null);
+        triple = info.triple.ptr;
+        ptrSize = info.ptrBytes > 0 ? info.ptrBytes : 8;
+        isDarwin = (strcmp(info.os.ptr, "macos") == 0);
+        isArm64 = (strcmp(info.arch.ptr, "aarch64") == 0);
+        isX86_64 = (strcmp(info.arch.ptr, "x86_64") == 0);
+        isRiscv64 = (strcmp(info.arch.ptr, "riscv64") == 0);
+        isBigEndian = info.isBigEndian;
     }
 }
 
@@ -122,11 +136,17 @@ bool isSliceType(Type t)
 
 int aaKeyKind(Type kt)
 {
-    if (kt is null || !isSliceType(kt))
+    if (kt is null)
         return 0;
-    long esz = typeSize(elemTypeOf(kt));
-    if (esz < 1) esz = 1;
-    return cast(int)esz;
+    if (isSliceType(kt))
+    {
+        long esz = typeSize(elemTypeOf(kt));
+        if (esz < 1) esz = 1;
+        return cast(int)esz;
+    }
+    if (isFloatType(kt))
+        return isFloat32Type(kt) ? -4 : -8;
+    return 0;
 }
 
 bool isStaticArrayType(Type t)
@@ -272,10 +292,26 @@ int typeAlign(Type t)
         {
             uint a = ts.sym.alignsize;
             if (a == 0 || a == 1234)
-                return 8;
-            if (a > 16)
-                a = 16;
-            return cast(int)a;
+                a = 8;
+            if (!ts.sym.alignment.isDefault() && !ts.sym.alignment.isUnknown())
+            {
+                uint ua = ts.sym.alignment.get();
+                if (ts.sym.alignment.isPack())
+                {
+                    if (ua > 0 && ua < a)
+                        a = ua;
+                }
+                else if (ua > 0)
+                {
+                    a = ua;
+                }
+            }
+            if (a < 1) a = 1;
+            if (a > 4096) a = 4096;
+            uint p2 = 1;
+            while (p2 < a && p2 < 4096)
+                p2 = p2 * 2;
+            return cast(int)p2;
         }
     }
     return 8;
@@ -433,7 +469,8 @@ void appendTypeKey(ref PirBuf b, Type t)
     if (bt.ty == TY.Tint64) { b.putStr("i64"); return; }
     if (bt.ty == TY.Tuns64) { b.putStr("u64"); return; }
     if (bt.ty == TY.Tfloat32) { b.putStr("f32"); return; }
-    if (bt.ty == TY.Tfloat64 || bt.ty == TY.Tfloat80) { b.putStr("f64"); return; }
+    if (bt.ty == TY.Tfloat64) { b.putStr("f64"); return; }
+    if (bt.ty == TY.Tfloat80) { b.putStr("f80"); return; }
     if (bt.ty == TY.Tpointer)
     {
         b.putChar('P');
@@ -514,6 +551,116 @@ void appendTypeKey(ref PirBuf b, Type t)
     b.putChar('X');
 }
 
+void appendTemplateExprArg(ref PirBuf b, Expression ex)
+{
+    if (!ex)
+    {
+        b.putChar('N');
+        return;
+    }
+    if (auto ie = ex.isIntegerExp())
+    {
+        long iv = cast(long)ie.toInteger();
+        if (iv < 0)
+        {
+            b.putChar('N');
+            b.putUInt(cast(ulong)(-(iv + 1)) + 1);
+        }
+        else
+            b.putInt(iv);
+        return;
+    }
+    if (auto re = ex.isRealExp())
+    {
+        double dv = cast(double)re.value;
+        ulong bits = *cast(ulong*)&dv;
+        char[24] tmp;
+        int n = snprintf(tmp.ptr, tmp.length, "R%016llx", bits);
+        if (n > 0)
+            b.putBytes(tmp.ptr, cast(size_t)n);
+        return;
+    }
+    if (ex.isNullExp() !is null)
+    {
+        b.putStr("Null");
+        return;
+    }
+    if (auto se = ex.isStringExp())
+    {
+        b.putChar('S');
+        b.putUInt(cast(ulong)se.len);
+        b.putChar('_');
+        for (size_t si = 0; si < se.len; si++)
+        {
+            uint ch = cast(uint)se.getIndex(si);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+            {
+                b.putChar(cast(char)ch);
+            }
+            else
+            {
+                b.putChar('x');
+                uint hi = (ch >> 4) & 0xF;
+                uint lo = ch & 0xF;
+                b.putChar(cast(char)(hi < 10 ? ('0' + hi) : ('A' + hi - 10)));
+                b.putChar(cast(char)(lo < 10 ? ('0' + lo) : ('A' + lo - 10)));
+            }
+        }
+        return;
+    }
+    if (auto ale = ex.isArrayLiteralExp())
+    {
+        size_t n = ale.elements ? ale.elements.length : 0;
+        b.putChar('A');
+        b.putUInt(cast(ulong)n);
+        for (size_t i = 0; i < n; i++)
+        {
+            b.putChar('_');
+            Expression el = (*ale.elements)[i];
+            if (!el) el = ale.basis;
+            appendTemplateExprArg(b, el);
+        }
+        b.putChar('Z');
+        return;
+    }
+    if (auto sle = ex.isStructLiteralExp())
+    {
+        b.putChar('U');
+        if (sle.sd && sle.sd.ident)
+            appendSanitized(b, sle.sd.ident.toChars());
+        size_t n = sle.elements ? sle.elements.length : 0;
+        b.putChar('_');
+        b.putUInt(cast(ulong)n);
+        for (size_t i = 0; i < n; i++)
+        {
+            b.putChar('_');
+            appendTemplateExprArg(b, (*sle.elements)[i]);
+        }
+        b.putChar('Z');
+        return;
+    }
+    if (auto ve = ex.isVarExp())
+    {
+        b.putChar('V');
+        if (ve.var)
+            appendDsymbolChain(b, ve.var);
+        return;
+    }
+    if (auto soe = ex.isSymOffExp())
+    {
+        b.putChar('V');
+        if (soe.var)
+            appendDsymbolChain(b, soe.var);
+        if (soe.offset != 0)
+        {
+            b.putChar('_');
+            b.putUInt(cast(ulong)soe.offset);
+        }
+        return;
+    }
+    b.putChar('E');
+}
+
 void appendDsymbolChain(ref PirBuf b, Dsymbol sym)
 {
     if (!sym)
@@ -551,41 +698,7 @@ void appendDsymbolChain(ref PirBuf b, Dsymbol sym)
                     }
                     else if (auto ex = isExpression(o))
                     {
-                        if (auto ie = ex.isIntegerExp())
-                        {
-                            long iv = cast(long)ie.toInteger();
-                            if (iv < 0)
-                            {
-                                b.putChar('N');
-                                b.putUInt(cast(ulong)(-(iv + 1)) + 1);
-                            }
-                            else
-                                b.putInt(iv);
-                        }
-                        else if (auto se = ex.isStringExp())
-                        {
-                            b.putChar('S');
-                            b.putUInt(cast(ulong)se.len);
-                            b.putChar('_');
-                            for (size_t si = 0; si < se.len; si++)
-                            {
-                                uint ch = cast(uint)se.getIndex(si);
-                                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
-                                {
-                                    b.putChar(cast(char)ch);
-                                }
-                                else
-                                {
-                                    b.putChar('x');
-                                    uint hi = (ch >> 4) & 0xF;
-                                    uint lo = ch & 0xF;
-                                    b.putChar(cast(char)(hi < 10 ? ('0' + hi) : ('A' + hi - 10)));
-                                    b.putChar(cast(char)(lo < 10 ? ('0' + lo) : ('A' + lo - 10)));
-                                }
-                            }
-                        }
-                        else
-                            b.putChar('E');
+                        appendTemplateExprArg(b, ex);
                     }
                     else
                         b.putChar('O');
@@ -611,6 +724,19 @@ void appendDsymbolChain(ref PirBuf b, Dsymbol sym)
                 {
                     b.putChar('_');
                     b.putInt(cast(long)pfd.loc.charnum);
+                }
+            }
+        }
+        else if (auto pvd = s.isVarDeclaration())
+        {
+            if (pvd.toParent() && pvd.toParent().isFuncDeclaration())
+            {
+                b.putStr("_L");
+                b.putInt(cast(long)pvd.loc.linnum);
+                if (pvd.loc.charnum > 0)
+                {
+                    b.putChar('_');
+                    b.putInt(cast(long)pvd.loc.charnum);
                 }
             }
         }
@@ -656,6 +782,18 @@ bool isDMainFunc(FuncDeclaration fd)
     return p !is null && p.isModule() !is null;
 }
 
+bool isUnmangledExternC(FuncDeclaration fd)
+{
+    if (!fd || !isExternCFunc(fd) || !fd.ident)
+        return false;
+    if (fd.isNested() || fd.isThis())
+        return false;
+    Dsymbol p = fd.toParent();
+    if (!p)
+        return true;
+    return p.isModule() !is null || p.isNspace() !is null || p.isFuncDeclaration() !is null;
+}
+
 char* mangleFunc(FuncDeclaration fd)
 {
     PirBuf b;
@@ -669,8 +807,7 @@ char* mangleFunc(FuncDeclaration fd)
         b.putSlice(fd.mangleOverride);
         return dupBufStr(b);
     }
-    if (isExternCFunc(fd) && fd.ident && fd.toParent() &&
-        (fd.toParent().isModule() !is null || fd.toParent().isNspace() !is null))
+    if (isUnmangledExternC(fd))
     {
         b.putStr(fd.ident.toChars());
         return dupBufStr(b);

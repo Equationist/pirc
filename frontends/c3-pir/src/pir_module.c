@@ -583,8 +583,18 @@ static bool eval_const_ptr(PirContext *ctx, Expr *e, const char **out_sym, int64
 					if (eval_const_ptr(ctx, inner->access_resolved_expr.parent, &bsym, &badd))
 					{
 						Decl *ref = inner->access_resolved_expr.ref;
+						int64_t off = 0;
+						Decl *pdecl = pir_struct_decl_from_type(inner->access_resolved_expr.parent->type);
+						if (pdecl && ref && pir_find_member_offset_rec(pdecl, ref, &off, NULL))
+						{
+							/* Full recursive offset through anonymous nested structs/unions */
+						}
+						else if (ref && ref->decl_kind == DECL_VAR)
+						{
+							off = (int64_t)ref->offset;
+						}
 						*out_sym    = bsym;
-						*out_addend = badd + (ref ? (int64_t)ref->offset : 0);
+						*out_addend = badd + off;
 						return true;
 					}
 				}
@@ -594,6 +604,29 @@ static bool eval_const_ptr(PirContext *ctx, Expr *e, const char **out_sym, int64
 				return true;
 			}
 			return false;
+		case EXPR_ACCESS_RESOLVED:
+		{
+			const char *bsym = NULL;
+			int64_t badd = 0;
+			if (eval_const_ptr(ctx, e->access_resolved_expr.parent, &bsym, &badd))
+			{
+				Decl *ref = e->access_resolved_expr.ref;
+				int64_t off = 0;
+				Decl *pdecl = pir_struct_decl_from_type(e->access_resolved_expr.parent->type);
+				if (pdecl && ref && pir_find_member_offset_rec(pdecl, ref, &off, NULL))
+				{
+					/* Full recursive offset */
+				}
+				else if (ref && ref->decl_kind == DECL_VAR)
+				{
+					off = (int64_t)ref->offset;
+				}
+				*out_sym    = bsym;
+				*out_addend = badd + off;
+				return true;
+			}
+			return false;
+		}
 		case EXPR_SUBSCRIPT_ADDR:
 		{
 			const char *bsym = NULL;
@@ -828,8 +861,9 @@ static void fill_const_bitstruct(PirContext *ctx, PirDataImage *img, size_t off,
 static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type *type, ConstInitializer *init)
 {
 	if (!init || init->kind == CONST_INIT_ZERO) return;
-	Type *it = pir_valid_type(init->type) ? init->type : type;
-	Type *flat = pir_valid_type(it) ? type_flatten(it) : NULL;
+	Type *it          = pir_valid_type(init->type) ? init->type : type;
+	Type *flat        = pir_valid_type(it) ? type_flatten(it) : NULL;
+	Type *target_flat = pir_valid_type(type) ? type_flatten(type) : NULL;
 
 	if (flat && flat->type_kind == TYPE_BITSTRUCT)
 	{
@@ -837,14 +871,15 @@ static void fill_const_init(PirContext *ctx, PirDataImage *img, size_t off, Type
 		return;
 	}
 
-	if (flat && flat->type_kind == TYPE_SLICE &&
-	    (init->kind == CONST_INIT_ARRAY || init->kind == CONST_INIT_ARRAY_FULL))
+	Type *slice_t = (target_flat && target_flat->type_kind == TYPE_SLICE) ? target_flat
+	              : (flat && flat->type_kind == TYPE_SLICE) ? flat : NULL;
+	if (slice_t && (init->kind == CONST_INIT_ARRAY || init->kind == CONST_INIT_ARRAY_FULL))
 	{
-		Type *elem_t = pir_lower_type(flat->array.base);
+		Type *elem_t = pir_lower_type(slice_t->array.base);
 		size_t esz   = pir_type_size(elem_t);
 		size_t eal   = pir_type_align(elem_t);
 		ConstInitializer **els = (init->kind == CONST_INIT_ARRAY_FULL) ? init->init_array_full : init->init_array.elements;
-		size_t count = (init->kind == CONST_INIT_ARRAY_FULL) ? (size_t)flat->array.len : (size_t)vec_size(els);
+		size_t count = (size_t)vec_size(els);
 		/* Determine max index */
 		size_t max_len = count;
 		if (init->kind == CONST_INIT_ARRAY)
@@ -969,13 +1004,6 @@ static void img_write_float_val(PirDataImage *img, size_t off, Type *type, doubl
 			uint32_t bits;
 			memcpy(&bits, &fv, 4);
 			img_write_u64_sized(img, off, bits, 4);
-			return;
-		}
-		case TYPE_F128:
-		{
-			uint64_t lo = 0, hi = 0;
-			pir_double_to_f128_bits(dv, &lo, &hi);
-			img_write_i128(img, off, lo, hi);
 			return;
 		}
 		default:
@@ -1202,6 +1230,32 @@ static void fill_const_expr(PirContext *ctx, PirDataImage *img, size_t off, Type
 		{
 			Expr **els = expr->initializer_list;
 			int n      = vec_size(els);
+			if (type->type_kind == TYPE_SLICE)
+			{
+				if (n > 0)
+				{
+					Type *et   = pir_lower_type(type->array.base);
+					size_t esz = pir_type_size(et);
+					size_t eal = pir_type_align(et);
+					PirDataImage sub;
+					img_init(&sub, (size_t)n * (esz ? esz : 1), ctx->ptr_bytes, ctx->is_big_endian);
+					for (int i = 0; i < n; i++)
+					{
+						fill_const_expr(ctx, &sub, (size_t)i * esz, et, els[i]);
+					}
+					const char *bsym = pir_intern(str_printf("__c3_sl_%d", ctx->next_anon_id++));
+					pir_buf_append(&ctx->rodata_buf, ".rodata ");
+					pir_emit_sym(&ctx->rodata_buf, bsym);
+					pir_buf_printf(&ctx->rodata_buf, ", align %zu\n", eal);
+					img_emit_data_items(&ctx->rodata_buf, &sub);
+					pir_buf_append(&ctx->rodata_buf, ".enddata\n");
+					img_free(&sub);
+
+					img_add_reloc(img, off, bsym, 0);
+					img_write_u64_sized(img, off + (size_t)ctx->ptr_bytes, (uint64_t)n, (size_t)ctx->ptr_bytes);
+				}
+				return;
+			}
 			if (type->type_kind == TYPE_STRUCT && type->decl && type->decl->strukt.members)
 			{
 				Decl **members = type->decl->strukt.members;
@@ -1388,19 +1442,29 @@ void pir_emit_global_def(PirContext *ctx, Decl *var, const char *override_sym, b
 	if (align == 0) align = 1;
 	if (sz == 0) sz = 1;
 
+	bool is_opt   = IS_OPTIONAL(var);
 	bool is_tls   = var->var.is_threadlocal;
-	bool is_const = (var->var.kind == VARDECL_CONST) && !is_tls && !var->var.is_static &&
-	                (!var->var.init_expr || pir_can_static_init(var->var.init_expr));
+	const char *fault_init_sym = NULL;
+	int64_t fault_init_addend  = 0;
+	bool is_static_fault_init  = false;
+	if (is_opt && var->var.init_expr && var->var.init_expr->expr_kind == EXPR_OPTIONAL &&
+	    var->var.init_expr->inner_expr &&
+	    eval_const_ptr(ctx, var->var.init_expr->inner_expr, &fault_init_sym, &fault_init_addend))
+	{
+		is_static_fault_init = true;
+	}
+	bool has_static_init = is_static_fault_init || (var->var.init_expr && pir_can_static_init(var->var.init_expr));
+	bool is_const = (var->var.kind == VARDECL_CONST) && !is_tls && !var->var.is_static && !is_opt &&
+	                (!var->var.init_expr || has_static_init);
 	bool is_exp   = !force_private && (var->is_export || var->visibility == VISIBLE_PUBLIC);
 	bool is_weak  = !force_private && var->is_weak;
 
 	const char *seg = is_tls ? ".tls" : (is_const ? ".rodata" : ".data");
 	PirBuf *dst     = is_const ? &ctx->rodata_buf : &ctx->globals_buf;
 
-	bool has_static_init = var->var.init_expr && pir_can_static_init(var->var.init_expr);
 	PirDataImage img;
 	img_init(&img, sz, ctx->ptr_bytes, ctx->is_big_endian);
-	if (has_static_init)
+	if (has_static_init && !is_static_fault_init)
 	{
 		fill_const_expr(ctx, &img, 0, vt, var->var.init_expr);
 	}
@@ -1434,7 +1498,34 @@ void pir_emit_global_def(PirContext *ctx, Decl *var, const char *override_sym, b
 	}
 	img_free(&img);
 
-	if (var->var.init_expr && !has_static_init && !override_sym)
+	/* Companion fault slot for global / static-local optional variables */
+	if (is_opt)
+	{
+		const char *fsym = pir_fault_slot_sym(sym);
+		if (!htable_get(&ctx->defined_globals, (void *)fsym))
+		{
+			htable_set(&ctx->defined_globals, (void *)fsym, (void *)1);
+			const char *fseg = is_tls ? ".tls" : ".data";
+			pir_buf_append(&ctx->globals_buf, fseg);
+			if (is_weak) pir_buf_append(&ctx->globals_buf, " weak ");
+			else if (is_exp) pir_buf_append(&ctx->globals_buf, " export ");
+			else pir_buf_append_char(&ctx->globals_buf, ' ');
+			pir_emit_sym(&ctx->globals_buf, fsym);
+			pir_buf_printf(&ctx->globals_buf, ", ptr, align %d\n    .ptr ", ctx->ptr_align);
+			if (is_static_fault_init && fault_init_sym)
+			{
+				pir_emit_sym(&ctx->globals_buf, fault_init_sym);
+				if (fault_init_addend > 0) pir_buf_printf(&ctx->globals_buf, " + %" PRId64, fault_init_addend);
+			}
+			else
+			{
+				pir_buf_append(&ctx->globals_buf, "null");
+			}
+			pir_buf_append(&ctx->globals_buf, "\n.enddata\n");
+		}
+	}
+
+	if (var->var.init_expr && !has_static_init)
 	{
 		vec_add(ctx->runtime_init_vars, var);
 	}
@@ -1488,10 +1579,70 @@ static void emit_enum_assoc_tables(PirContext *ctx, Decl *enum_decl)
  * Dynamic Dispatchers (Interfaces / `any`) & Runtime Helpers
  * ========================================================================= */
 
+static const char *dyn_fn_key(PirContext *ctx, Decl *dyn_fn)
+{
+	dyn_fn = pir_decl_unwrap(dyn_fn);
+	const char *iface = "";
+	if (dyn_fn && dyn_fn->func_decl.type_parent)
+	{
+		TypeInfo *ti = type_infoptrzero(dyn_fn->func_decl.type_parent);
+		if (ti && pir_valid_type(ti->type) && ti->type->decl)
+		{
+			iface = pir_decl_sym(ctx, ti->type->decl);
+		}
+	}
+	if (iface[0])
+	{
+		return pir_intern(str_printf("%s__%s_%u", iface, pir_decl_sym(ctx, dyn_fn), (unsigned)declid(dyn_fn)));
+	}
+	return pir_intern(str_printf("%s_%u", pir_decl_sym(ctx, dyn_fn), (unsigned)declid(dyn_fn)));
+}
+
+static bool dyn_abi_type_eq(PirContext *ctx, Type *a, Type *b)
+{
+	Type *la = pir_lower_type(a);
+	Type *lb = pir_lower_type(b);
+	bool za = pir_type_is_zst(la);
+	bool zb = pir_type_is_zst(lb);
+	if (za != zb) return false;
+	if (za) return true;
+	if (pir_type_is_aggregate(la) != pir_type_is_aggregate(lb)) return false;
+	if (pir_type_size(la) != pir_type_size(lb)) return false;
+	if (strcmp(pir_type_ref(ctx, la), pir_type_ref(ctx, lb)) != 0) return false;
+	const char *ea = pir_small_int_ext_name(la);
+	const char *eb = pir_small_int_ext_name(lb);
+	if ((ea != NULL) != (eb != NULL)) return false;
+	if (ea && eb && strcmp(ea, eb) != 0) return false;
+	return true;
+}
+
+static bool dyn_method_sig_matches(PirContext *ctx, Decl *dyn_fn, Decl *m)
+{
+	Signature *dsig = &dyn_fn->func_decl.signature;
+	Signature *msig = &m->func_decl.signature;
+	if (dsig->variadic != msig->variadic) return false;
+
+	Type *dr = typeget(dsig->rtype);
+	Type *mr = typeget(msig->rtype);
+	if (type_is_optional(dr) != type_is_optional(mr)) return false;
+	if (!dyn_abi_type_eq(ctx, dr, mr)) return false;
+
+	int dpcount = dsig->params ? vec_size(dsig->params) : 0;
+	int mpcount = msig->params ? vec_size(msig->params) : 0;
+	if (dpcount != mpcount || dpcount < 1) return false;
+	for (int i = 1; i < dpcount; i++)
+	{
+		Type *dp = pir_decl_type(dsig->params[i]);
+		Type *mp = pir_decl_type(msig->params[i]);
+		if (!dyn_abi_type_eq(ctx, dp, mp)) return false;
+	}
+	return true;
+}
+
 const char *pir_ensure_dyn_dispatcher(PirContext *ctx, Decl *dyn_fn)
 {
 	dyn_fn = pir_decl_unwrap(dyn_fn);
-	const char *sym = pir_intern(str_printf("__c3_dyn_%s", pir_decl_sym(ctx, dyn_fn)));
+	const char *sym = pir_intern(str_printf("__c3_dyn_%s", dyn_fn_key(ctx, dyn_fn)));
 	if (!htable_get(&ctx->emitted_dyn_funcs, (void *)sym))
 	{
 		htable_set(&ctx->emitted_dyn_funcs, (void *)sym, (void *)1);
@@ -1504,7 +1655,7 @@ const char *pir_ensure_dyn_resolver(PirContext *ctx, Decl *dyn_fn)
 {
 	(void)pir_ensure_dyn_dispatcher(ctx, dyn_fn);
 	dyn_fn = pir_decl_unwrap(dyn_fn);
-	return pir_intern(str_printf("__c3_resolve_%s", pir_decl_sym(ctx, dyn_fn)));
+	return pir_intern(str_printf("__c3_resolve_%s", dyn_fn_key(ctx, dyn_fn)));
 }
 
 static void emit_runtime_helper_funcs(PirContext *ctx)
@@ -1544,9 +1695,7 @@ static void emit_runtime_helper_funcs(PirContext *ctx)
 	if (ctx->need_slice_eq)
 	{
 		const char *ci = pir_c_int_ty(ctx);
-		char msig[128];
-		snprintf(msig, sizeof(msig), "(%%p0: ptr, %%p1: ptr, %%p2: %s) : %s, cc \"c\", signext", ctx->iptr_ty, ci);
-		pir_ensure_extern_c_func(ctx, "memcmp", msig);
+		pir_ensure_memcmp_extern(ctx);
 		pir_buf_printf(&ctx->funcs_buf,
 			".proc @__c3_slice_eq (%%a: byval(@__c3_slice) noalias, %%b: byval(@__c3_slice) noalias, %%esz: %s) : i8, cc \"c\", zeroext\n"
 			"entry:\n"
@@ -1589,14 +1738,13 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 	for (int di = 0; di < vec_size(ctx->needed_dyn_funcs); di++)
 	{
 		Decl *dyn_fn = ctx->needed_dyn_funcs[di];
-		const char *disp_name    = pir_intern(str_printf("__c3_dyn_%s", pir_decl_sym(ctx, dyn_fn)));
-		const char *resolve_name = pir_intern(str_printf("__c3_resolve_%s", pir_decl_sym(ctx, dyn_fn)));
+		const char *key          = dyn_fn_key(ctx, dyn_fn);
+		const char *disp_name    = pir_intern(str_printf("__c3_dyn_%s", key));
+		const char *resolve_name = pir_intern(str_printf("__c3_resolve_%s", key));
 
-		/* Collect all implementing methods with matching name */
+		/* Collect all @dynamic implementing methods matching name and lowered ABI signature */
 		const char *method_name = dyn_fn->name;
 		Decl **impls            = NULL;
-		Decl *def_method        = declptrzero(dyn_fn->func_decl.default_method);
-		if (def_method && strip_unused() && !def_method->is_live) def_method = NULL;
 
 		FOREACH(Module *, mod, compiler.context.module_list)
 		{
@@ -1606,11 +1754,12 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 				if (!unit) continue;
 				FOREACH(Decl *, m, unit->methods)
 				{
-					if (!m || m->decl_kind != DECL_FUNC || m->is_template || m->func_decl.attr_interface_method) continue;
-					if (m == def_method) continue;
+					if (!m || m->decl_kind != DECL_FUNC || m->is_template ||
+					    m->func_decl.attr_interface_method || !m->func_decl.attr_dynamic) continue;
 					if (!m->name || !method_name || strcmp(m->name, method_name) != 0) continue;
 					if (!m->func_decl.body && !m->is_extern) continue;
 					if (strip_unused() && !m->is_live) continue;
+					if (!dyn_method_sig_matches(ctx, dyn_fn, m)) continue;
 					Type *tt = pir_method_target_type(m);
 					if (!tt) continue;
 					if (tt->type_kind == TYPE_INTERFACE || tt->type_kind == TYPE_ANY) continue;
@@ -1652,21 +1801,8 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			"    %%pp = ptr_add.%s %%cur, %d\n"
 			"    %%parent = load.ptr %%pp, align %d\n"
 			"    jmp loop(%%parent)\n"
-			"not_found:\n", icount, ctx->iptr_ty, P, PA);
-		if (def_method)
-		{
-			if (def_method->is_extern || !def_method->func_decl.body)
-			{
-				pir_ensure_extern_func(ctx, def_method);
-			}
-			pir_buf_append(&ctx->funcs_buf, "    %df = addr ");
-			pir_emit_sym(&ctx->funcs_buf, pir_decl_sym(ctx, def_method));
-			pir_buf_append(&ctx->funcs_buf, "\n    ret %df\n.endproc\n\n");
-		}
-		else
-		{
-			pir_buf_append(&ctx->funcs_buf, "    ret null\n.endproc\n\n");
-		}
+			"not_found:\n"
+			"    ret null\n.endproc\n\n", icount, ctx->iptr_ty, P, PA);
 
 		/* 2. Emit dispatcher: @__c3_dyn_* ([%retbuf], %self: byval(@__c3_any) noalias, %p1, ...) */
 		Signature *sig = &dyn_fn->func_decl.signature;
@@ -1786,33 +1922,7 @@ static void emit_dyn_dispatchers(PirContext *ctx)
 			}
 		}
 
-		pir_buf_printf(&ctx->funcs_buf, "chk%d:\n", chk_idx);
-		if (def_method)
-		{
-			const char *fn = pir_decl_sym(ctx, def_method);
-			if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "    call ");
-			else pir_buf_append(&ctx->funcs_buf, "    %drv = call ");
-			pir_emit_sym(&ctx->funcs_buf, fn);
-			pir_buf_append_char(&ctx->funcs_buf, '(');
-			int ae = 0;
-			if (ret_agg) { pir_buf_append(&ctx->funcs_buf, "%retbuf"); ae++; }
-			if (ae++) pir_buf_append(&ctx->funcs_buf, ", ");
-			pir_buf_append(&ctx->funcs_buf, "%self");
-			for (int k = 1; k < pcount; k++)
-			{
-				Type *pt = pir_decl_type(sig->params[k]);
-				if (pir_type_is_zst(pt)) continue;
-				pir_buf_printf(&ctx->funcs_buf, ", %%p%d", k);
-			}
-			pir_buf_append(&ctx->funcs_buf, ")\n");
-			if (ret_agg || ret_void) pir_buf_append(&ctx->funcs_buf, "    ret\n");
-			else pir_buf_append(&ctx->funcs_buf, "    ret %drv\n");
-		}
-		else
-		{
-			pir_buf_append(&ctx->funcs_buf, "    trap\n");
-		}
-		pir_buf_append(&ctx->funcs_buf, ".endproc\n\n");
+		pir_buf_printf(&ctx->funcs_buf, "chk%d:\n    trap\n.endproc\n\n", chk_idx);
 	}
 }
 
@@ -1860,17 +1970,52 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 		pir_buf_init(&f.alloca_buf);
 		pir_buf_init(&f.body_buf);
 		htable_init(&f.locals, 256);
+		htable_init(&f.ast_cf, 64);
 
 		FOREACH(Decl *, var, ctx->runtime_init_vars)
 		{
 			if (!var || !var->var.init_expr) continue;
-			PirVal v = pir_val_void();
-			pir_emit_expr(&f, var->var.init_expr, &v);
-			int gptr = pir_new_reg(&f);
-			pir_buf_printf(&f.body_buf, "    %%v%d = addr ", gptr);
-			pir_emit_sym(&f.body_buf, pir_decl_sym(ctx, var));
-			pir_buf_append_char(&f.body_buf, '\n');
-			pir_store_value_to_slot(&f, gptr, pir_decl_type(var), v);
+			const char *vsym = (const char *)htable_get(&ctx->static_local_names, var);
+			if (!vsym) vsym = pir_decl_sym(ctx, var);
+
+			if (IS_OPTIONAL(var))
+			{
+				int gfp = pir_new_reg(&f);
+				pir_buf_printf(&f.body_buf, "    %%v%d = addr ", gfp);
+				pir_emit_sym(&f.body_buf, pir_fault_slot_sym(vsym));
+				pir_buf_append_char(&f.body_buf, '\n');
+
+				int l_after = pir_new_lbl(&f);
+				PirCatch old_c = f.active_catch;
+				f.active_catch = (PirCatch){ .catch_lbl = l_after, .fault_slot = gfp };
+
+				PirVal v = pir_val_void();
+				pir_emit_expr(&f, var->var.init_expr, &v);
+				f.active_catch = old_c;
+				if (f.block_live)
+				{
+					int gptr = pir_new_reg(&f);
+					pir_buf_printf(&f.body_buf, "    %%v%d = addr ", gptr);
+					pir_emit_sym(&f.body_buf, vsym);
+					pir_buf_append_char(&f.body_buf, '\n');
+					pir_store_value_to_slot(&f, gptr, pir_decl_type(var), v);
+					pir_buf_printf(&f.body_buf, "    store.ptr null, %%v%d, align %d\n", gfp, ctx->ptr_align);
+					pir_emit_jmp(&f, l_after);
+				}
+				pir_emit_label(&f, l_after);
+				pir_clear_current_fault(&f);
+			}
+			else
+			{
+				PirVal v = pir_val_void();
+				pir_emit_expr(&f, var->var.init_expr, &v);
+				if (!f.block_live) continue;
+				int gptr = pir_new_reg(&f);
+				pir_buf_printf(&f.body_buf, "    %%v%d = addr ", gptr);
+				pir_emit_sym(&f.body_buf, vsym);
+				pir_buf_append_char(&f.body_buf, '\n');
+				pir_store_value_to_slot(&f, gptr, pir_decl_type(var), v);
+			}
 		}
 		if (f.block_live) pir_buf_append(&f.body_buf, "    ret\n");
 
@@ -1881,7 +2026,8 @@ static void emit_runtime_init_and_fini(PirContext *ctx)
 
 		pir_buf_free(&f.alloca_buf);
 		pir_buf_free(&f.body_buf);
-		pir_free_locals(&f.locals);
+		pir_free_htable_values(&f.locals);
+		pir_free_htable_values(&f.ast_cf);
 	}
 
 	/* Emit @__c3_init_runtime() */
@@ -2136,4 +2282,10 @@ bool c_codegen(void *context, const char **object_name)
 	(void)context;
 	if (object_name) *object_name = NULL;
 	return true;
+}
+
+size_t c_codegen_cost(void *context)
+{
+	(void)context;
+	return 0;
 }

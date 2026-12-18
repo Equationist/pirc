@@ -270,70 +270,298 @@ fn (mut r PirTypeRegistry) intern_sig(param_specs []string, ret_spec string, ret
 	return name
 }
 
-// is_known_c_int_return_libc returns true for standard C library functions that
-// return C `int` (32-bit signed) even though v.ssa's builtin extern table registers
-// them with `i64` as their SSA return type.
-fn is_known_c_int_return_libc(c_name string) bool {
-	return c_name in [
-		'memcmp', 'strcmp', 'strncmp', 'puts', 'putchar', 'getchar', 'close',
-		'stat', 'lstat', 'statvfs', 'rename', 'remove', 'unlink', 'rmdir', 'chdir',
-		'system', 'closedir', 'fileno', 'getc', 'atoi', 'pipe', 'setenv', 'unsetenv',
-		'waitpid', 'dup', 'dup2', 'isatty', 'sleep', 'usleep', 'nanosleep',
-		'clock_gettime', 'gettimeofday', 'feof', 'ferror', 'fclose', 'pclose',
-		'fputs', 'fseek', 'fflush', 'open', 'printf', 'fprintf', 'sprintf', 'snprintf',
-		'dprintf', 'sscanf', 'vprintf', 'vfprintf', 'vsnprintf', 'vsprintf',
-		'pthread_mutex_init', 'pthread_mutex_lock', 'pthread_mutex_trylock',
-		'pthread_mutex_unlock', 'pthread_mutex_destroy', 'getpid', 'getppid',
-		'getuid', 'geteuid', 'getgid', 'getegid', 'fork', 'kill', 'raise', 'atexit',
-		'access', 'mkdir', 'chmod', 'chown', 'truncate', 'ftruncate', 'fchmod',
-		'fstat', 'sigaction', 'sigemptyset', 'sigaddset', 'sigprocmask',
-		'sched_yield', 'fcntl', 'ioctl', 'select', 'poll', 'socket', 'bind',
-		'listen', 'accept', 'connect', 'shutdown', 'setsockopt', 'getsockopt',
-		'getsockname', 'getpeername',
-	]
+// CLibcParamOverride describes a single parameter type override for a C libc extern
+// whose v.ssa prototype uses i64 where the C ABI requires i32 (signext/zeroext).
+struct CLibcParamOverride {
+	idx  int
+	spec string
 }
 
-// known_c_variadic_fixed_count returns the fixed (non-variadic) parameter count
-// for well-known variadic C library functions, or -1 if not variadic.
-fn known_c_variadic_fixed_count(c_name string) int {
-	return match c_name {
-		'printf' { 1 }
-		'fprintf', 'sprintf', 'dprintf', 'sscanf', 'open', 'fcntl', 'ioctl' { 2 }
-		'snprintf' { 3 }
-		else { -1 }
+// CLibcSig unifies canonical C library signatures, variadic fixed-arg counts,
+// C `int` return overrides, and narrow parameter overrides in one single table.
+struct CLibcSig {
+	has_canonical bool
+	params        []string
+	ret           string
+	ret_ext       string
+	is_variadic   bool
+	returns_c_int bool
+	param_ov      []CLibcParamOverride
+}
+
+fn (s CLibcSig) variadic_fixed() int {
+	if s.is_variadic {
+		return s.params.len
 	}
+	return -1
 }
 
-// c_libc_param_override returns (pir_type, ext_attr) when parameter `idx` of a
-// well-known C library function takes C `int`/`mode_t` (i32) even if v.ssa registered it as `i64`.
-fn c_libc_param_override(c_name string, idx int) (string, string) {
+fn (s CLibcSig) param_override(idx int) (string, string) {
+	for ov in s.param_ov {
+		if ov.idx == idx {
+			if sp := ov.spec.index(' ') {
+				return ov.spec[..sp], ov.spec[sp + 1..]
+			}
+			return ov.spec, ''
+		}
+	}
+	return '', ''
+}
+
+// lookup_c_libc_sig returns unified C ABI metadata for well-known libc / runtime externs.
+fn lookup_c_libc_sig(c_name string, iptr_t string, is_darwin bool) ?CLibcSig {
 	return match c_name {
-		'write', 'read', 'close', 'dup', 'isatty', 'exit', '_exit', 'putchar', 'strerror' {
-			if idx == 0 { 'i32', 'signext' } else { '', '' }
-		}
-		'dup2' {
-			if idx == 0 || idx == 1 { 'i32', 'signext' } else { '', '' }
-		}
-		'open' {
-			if idx == 1 { 'i32', 'signext' } else { '', '' }
+		// Full canonical signatures (core memory/alloc/io/variadic/poll/helpers)
+		'memcpy', 'memmove' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'ptr', iptr_t]
+				ret:           'ptr'
+			}
 		}
 		'memset' {
-			if idx == 1 { 'i32', 'signext' } else { '', '' }
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'i32 signext', iptr_t]
+				ret:           'ptr'
+				param_ov:      [CLibcParamOverride{1, 'i32 signext'}]
+			}
 		}
-		'strchr', 'strrchr', 'fseek', 'setenv', 'access' {
-			if idx == 1 { 'i32', 'signext' } else { '', '' }
+		'memcmp' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'ptr', iptr_t]
+				ret:           'i32'
+				ret_ext:       'signext'
+				returns_c_int: true
+			}
+		}
+		'malloc' {
+			CLibcSig{
+				has_canonical: true
+				params:        [iptr_t]
+				ret:           'ptr'
+			}
+		}
+		'calloc' {
+			CLibcSig{
+				has_canonical: true
+				params:        [iptr_t, iptr_t]
+				ret:           'ptr'
+			}
+		}
+		'realloc' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', iptr_t]
+				ret:           'ptr'
+			}
+		}
+		'free' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr']
+				ret:           'void'
+			}
+		}
+		'exit', '_exit' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext']
+				ret:           'void'
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'abort' {
+			CLibcSig{
+				has_canonical: true
+				params:        []string{}
+				ret:           'void'
+			}
+		}
+		'write', 'read' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext', 'ptr', iptr_t]
+				ret:           iptr_t
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'strlen' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr']
+				ret:           iptr_t
+			}
+		}
+		'strcmp' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'ptr']
+				ret:           'i32'
+				ret_ext:       'signext'
+				returns_c_int: true
+			}
+		}
+		'strncmp' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'ptr', iptr_t]
+				ret:           'i32'
+				ret_ext:       'signext'
+				returns_c_int: true
+			}
+		}
+		'printf' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+			}
+		}
+		'fprintf', 'sprintf', 'sscanf' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'ptr']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+			}
+		}
+		'snprintf' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', iptr_t, 'ptr']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+			}
+		}
+		'dprintf' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext', 'ptr']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'open' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', 'i32 signext']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{1, 'i32 signext'}]
+			}
+		}
+		'fcntl' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext', 'i32 signext']
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}, CLibcParamOverride{1, 'i32 signext'}]
+			}
+		}
+		'ioctl' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext', iptr_t]
+				ret:           'i32'
+				ret_ext:       'signext'
+				is_variadic:   true
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'poll' {
+			nfds_param := if is_darwin { 'i32 zeroext' } else { iptr_t }
+			CLibcSig{
+				has_canonical: true
+				params:        ['ptr', nfds_param, 'i32 signext']
+				ret:           'i32'
+				ret_ext:       'signext'
+				returns_c_int: true
+			}
+		}
+		'v_os_fd_poll_revents', 'v_cmdexec_poll_revents' {
+			CLibcSig{
+				has_canonical: true
+				params:        ['i32 signext', 'i16 signext']
+				ret:           'i16'
+				ret_ext:       'signext'
+			}
+		}
+		// Partial ABI overrides (param widths and/or C `int` return)
+		'close', 'dup', 'isatty', 'putchar', 'clock_gettime' {
+			CLibcSig{
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'strerror' {
+			CLibcSig{
+				param_ov: [CLibcParamOverride{0, 'i32 signext'}]
+			}
+		}
+		'dup2' {
+			CLibcSig{
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}, CLibcParamOverride{1, 'i32 signext'}]
+			}
+		}
+		'fseek', 'setenv', 'access' {
+			CLibcSig{
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{1, 'i32 signext'}]
+			}
+		}
+		'strchr', 'strrchr' {
+			CLibcSig{
+				param_ov: [CLibcParamOverride{1, 'i32 signext'}]
+			}
 		}
 		'mkdir', 'chmod' {
-			if idx == 1 { 'i32', 'zeroext' } else { '', '' }
+			CLibcSig{
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{1, 'i32 zeroext'}]
+			}
 		}
 		'waitpid' {
-			if idx == 0 || idx == 2 { 'i32', 'signext' } else { '', '' }
+			CLibcSig{
+				returns_c_int: true
+				param_ov:      [CLibcParamOverride{0, 'i32 signext'}, CLibcParamOverride{2, 'i32 signext'}]
+			}
 		}
-		'clock_gettime' {
-			if idx == 0 { 'i32', 'signext' } else { '', '' }
+		// Standard C `int`-returning libc functions (v.ssa registers return as i64)
+		'puts', 'getchar', 'stat', 'lstat', 'statvfs', 'rename', 'remove', 'unlink', 'rmdir',
+		'chdir', 'system', 'closedir', 'fileno', 'getc', 'atoi', 'pipe', 'unsetenv', 'sleep',
+		'usleep', 'nanosleep', 'gettimeofday', 'feof', 'ferror', 'fclose', 'pclose', 'fputs',
+		'fflush', 'vprintf', 'vfprintf', 'vsnprintf', 'vsprintf', 'pthread_mutex_init',
+		'pthread_mutex_lock', 'pthread_mutex_trylock', 'pthread_mutex_unlock',
+		'pthread_mutex_destroy', 'getpid', 'getppid', 'getuid', 'geteuid', 'getgid', 'getegid',
+		'fork', 'kill', 'raise', 'atexit', 'chown', 'truncate', 'ftruncate', 'fchmod', 'fstat',
+		'sigaction', 'sigemptyset', 'sigaddset', 'sigprocmask', 'sched_yield', 'select', 'socket',
+		'bind', 'listen', 'accept', 'connect', 'shutdown', 'setsockopt', 'getsockopt',
+		'getsockname', 'getpeername' {
+			CLibcSig{
+				returns_c_int: true
+			}
 		}
 		else {
-			'', ''
+			none
 		}
 	}
 }

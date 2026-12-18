@@ -49,17 +49,17 @@ static const char *resolve_sdkroot(void) {
 }
 
 void platform_init_driver(void) {
-  dumpmachine_str = is_x64_pir_target() ? "x86_64-apple-darwin" : "aarch64-apple-darwin";
   default_as = resolve_pirc();
+  dumpmachine_str = pir_effective_triple();
 }
 
 void platform_init_cc1(void) {
-  pir_common_init_cc1("macos");
+  pir_common_init_cc1(pir_host_os_name());
 }
 
 void platform_stdinc_paths(StringArray *paths) {
   char *hdr_dir = resolve_slimcc_headers();
-  const char *os = pir_effective_os("macos");
+  const char *os = pir_effective_os(pir_host_os_name());
 
   if (strcmp(os, "macos") == 0) {
     char *mac_fix = format("%s/platform_fix/macos_arm64", hdr_dir);
@@ -102,20 +102,38 @@ void platform_stdinc_paths(StringArray *paths) {
 }
 
 void platform_search_dirs(StringArray *paths) {
-  const char *sdk = resolve_sdkroot();
-  if (sdk)
-    strarray_push(paths, format("%s/usr/lib", sdk));
-  strarray_push(paths, "/usr/lib");
+  const char *os = pir_effective_os(pir_host_os_name());
+  if (strcmp(os, "macos") == 0) {
+    const char *sdk = resolve_sdkroot();
+    if (sdk)
+      strarray_push(paths, format("%s/usr/lib", sdk));
+    strarray_push(paths, "/usr/lib");
+    return;
+  }
+  /* Cross-targeting non-macOS OS: never query xcrun or leak host macOS SDK libs. */
+  if (opt_isysroot && opt_isysroot[0]) {
+    char *p1 = format("%s/usr/lib", opt_isysroot);
+    if (file_exists(p1))
+      strarray_push(paths, p1);
+    char *p2 = format("%s/lib", opt_isysroot);
+    if (file_exists(p2))
+      strarray_push(paths, p2);
+  }
 }
 
 void run_host_assembler(const char *input, const char *output, bool preprocess,
                         StringArray *extra_args) {
   StringArray arr = {0};
   strarray_push(&arr, "cc");
-  strarray_push(&arr, "-arch");
-  strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
-  if (opt_isysroot && opt_isysroot[0]) {
-    strarray_push(&arr, "-isysroot");
+  if (strcmp(pir_effective_os(pir_host_os_name()), "macos") == 0) {
+    strarray_push(&arr, "-arch");
+    strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
+    if (opt_isysroot && opt_isysroot[0]) {
+      strarray_push(&arr, "-isysroot");
+      strarray_push(&arr, opt_isysroot);
+    }
+  } else if (opt_isysroot && opt_isysroot[0]) {
+    strarray_push(&arr, "--sysroot");
     strarray_push(&arr, opt_isysroot);
   }
   if (preprocess && extra_args) {
@@ -133,10 +151,15 @@ void run_host_assembler(const char *input, const char *output, bool preprocess,
 void run_linker(StringArray *paths, StringArray *inputs, const char *output) {
   StringArray arr = {0};
   strarray_push(&arr, "cc");
-  strarray_push(&arr, "-arch");
-  strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
-  if (opt_isysroot && opt_isysroot[0]) {
-    strarray_push(&arr, "-isysroot");
+  if (strcmp(pir_effective_os(pir_host_os_name()), "macos") == 0) {
+    strarray_push(&arr, "-arch");
+    strarray_push(&arr, is_x64_pir_target() ? "x86_64" : "arm64");
+    if (opt_isysroot && opt_isysroot[0]) {
+      strarray_push(&arr, "-isysroot");
+      strarray_push(&arr, opt_isysroot);
+    }
+  } else if (opt_isysroot && opt_isysroot[0]) {
+    strarray_push(&arr, "--sysroot");
     strarray_push(&arr, opt_isysroot);
   }
   strarray_push(&arr, "-o");

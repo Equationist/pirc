@@ -70,19 +70,8 @@ fn PirVal PirFunc.emit_decl_lvalue(PirFunc* f, Decl* d) {
 
     if (d.isVariable()) {
         VarDecl* vd = (VarDecl*)d;
-        if (vd.isStatic()) {
-            PirLocalInfo* info = f.get_or_create_local(vd, 0);
-            i32 r = f.new_reg();
-            f.body_buf.print("    %%v%d = addr ", r);
-            emit_sym(f.body_buf, info.static_global_name);
-            f.body_buf.add1('\n');
-            v.reg = r;
-            v.qt = d.getType();
-            v.is_addr = true;
-            return v;
-        }
         if (vd.isGlobal()) {
-            // External const scalar defines (like c_errno.EINVAL = 22) have no linker symbol; emit as constant
+            // External const scalar defines (like c_errno.EINVAL = 22, stdio.EOF = -1) have no linker symbol; emit as constant
             QualType vqt = d.getType();
             if (d.isExternal() && vd.getInit() && vqt.isConst() && !vqt.isVolatile() && !vd.isAddrUsed() &&
                 (type_is_scalar_int(vqt) || type_is_float(vqt))) {
@@ -90,16 +79,7 @@ fn PirVal PirFunc.emit_decl_lvalue(PirFunc* f, Decl* d) {
                 if (!cv.isError()) {
                     v.qt = vqt;
                     v.is_addr = false;
-                    if (type_is_bool(vqt)) {
-                        v.reg = f.emit_const_int("i8", cv.as_bool() ? 1 : 0);
-                    } else if (type_is_float(vqt)) {
-                        v.reg = f.new_reg();
-                        f.body_buf.print("    %%v%d = const.%s ", v.reg, f.ctx.scalar_type_str(vqt));
-                        emit_float_bits(f.body_buf, cv.toFloat(), type_is_f32(vqt));
-                        f.body_buf.add1('\n');
-                    } else {
-                        v.reg = f.emit_const_uint(f.ctx.scalar_type_str(vqt), cv.as_u64());
-                    }
+                    v.reg = f.emit_const_value(vqt, cv);
                     return v;
                 }
             }
@@ -128,6 +108,17 @@ fn PirVal PirFunc.emit_decl_lvalue(PirFunc* f, Decl* d) {
             i32 r = f.new_reg();
             f.body_buf.print("    %%v%d = addr ", r);
             emit_sym(f.body_buf, sym);
+            f.body_buf.add1('\n');
+            v.reg = r;
+            v.qt = d.getType();
+            v.is_addr = true;
+            return v;
+        }
+        if (vd.isLocal() && vd.isStatic()) {
+            PirLocalInfo* info = f.get_or_create_local(vd, 0);
+            i32 r = f.new_reg();
+            f.body_buf.print("    %%v%d = addr ", r);
+            emit_sym(f.body_buf, info.static_global_name);
             f.body_buf.add1('\n');
             v.reg = r;
             v.qt = d.getType();
@@ -179,22 +170,26 @@ fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
         switch (m.getKind()) {
         case Module:
         case StaticTypeFunc:
+        case EnumAssocValue:
             return f.emit_decl_lvalue(m.getFullDecl());
         case StructMember: {
             PirVal base = f.emit_member_base(m);
             QualType base_qt = base.qt;
             i32 struct_ptr = base.reg;
+            bool base_unaligned = (base.align_override == 1);
 
             const Type* bt = canon_type(base_qt);
             if (bt && bt.getKind() == Pointer) {
                 if (base.is_addr) {
-                    struct_ptr = f.emit_load_scalar(base.reg, base_qt, false);
+                    struct_ptr = f.emit_load_scalar(base.reg, base_qt, false, base.align_override);
                 }
                 base_qt = ((const PointerType*)bt).getInner();
                 bt = canon_type(base_qt);
+                base_unaligned = false;
             } else if (!base.is_addr) {
                 PirVal ba = f.to_addr(base);
                 struct_ptr = ba.reg;
+                base_unaligned = false;
             }
 
             if (!bt || bt.getKind() != Struct) {
@@ -217,21 +212,27 @@ fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
             PirVal res = {}
             res.reg = f.emit_ptr_offset(struct_ptr, (i64)off);
             res.qt = found_decl ? found_decl.getType() : e.getType();
+            res.qt.setQuals(e.getType().getQuals());
+            if (base_qt.isVolatile()) res.qt.setQuals((u32)QualType_Volatile);
             res.is_addr = true;
             u32 nat_al = f.ctx.type_align(res.qt);
-            if (std.isPacked() || base.align_override == 1 || (nat_al > 1 && (off % nat_al) != 0)) {
+            if (std.isPacked() || base_unaligned || (nat_al > 1 && (off % nat_al) != 0)) {
                 res.align_override = 1;
             }
-            if (ml.is_bitfield) {
+            PirBitfieldInfo bf = get_member_bitfield_info(found_decl, std.isUnion() ? nil : &ml);
+            if (bf.is_bf) {
                 res.is_bf = true;
-                res.bf_bit_off = ml.bitfield_offset;
-                res.bf_bit_width = ml.bitfield_width;
-                res.bf_signed = ml.bitfield_signed != 0;
+                res.bf_bit_off = bf.bit_off;
+                res.bf_bit_width = bf.bit_width;
+                res.bf_signed = bf.is_signed;
             }
             return res;
         }
-        default:
-            return f.to_addr(f.emit_expr(e));
+        default: {
+            Decl* fd = m.getFullDecl();
+            if (fd) return f.emit_decl_lvalue(fd);
+            return pir_val_void();
+        }
         }
     }
     case ArraySubscript: {
@@ -242,10 +243,16 @@ fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
         Expr* base_e = ase.getBase();
         Expr* idx_e = ase.getIndex();
 
+        const Expr* base_u = unwrap_const_expr(base_e);
+        if (base_u && base_u.getKind() == ImplicitCast &&
+            ((const ImplicitCastExpr*)base_u).getKind() == ArrayToPointerDecay) {
+            base_u = unwrap_const_expr(((const ImplicitCastExpr*)base_u).getInner());
+        }
         PirVal base_v;
-        const Type* bt = canon_type(base_e.getType());
-        if (bt && bt.getKind() == Array) {
-            base_v = f.emit_lvalue(base_e);
+        const Type* bt = base_u ? canon_type(base_u.getType()) : nil;
+        bool is_arr_base = (bt && bt.getKind() == Array);
+        if (is_arr_base) {
+            base_v = f.emit_lvalue(base_u);
         } else {
             base_v = f.rvalue(f.emit_expr(base_e));
         }
@@ -253,18 +260,7 @@ fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
         PirVal idx_v = f.rvalue(f.emit_expr(idx_e));
         u32 esz = f.ctx.type_size(e.getType());
 
-        i32 off_reg = idx_v.reg;
-        u32 idx_sz = f.ctx.type_size(idx_v.qt);
-        if (idx_sz != (u32)f.ctx.ptr_bytes) {
-            off_reg = f.new_reg();
-            if (idx_sz < (u32)f.ctx.ptr_bytes) {
-                f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
-                                 off_reg, type_is_signed(idx_v.qt) ? "sext" : "zext",
-                                 f.ctx.iptr_ty, idx_v.reg);
-            } else {
-                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", off_reg, f.ctx.iptr_ty, idx_v.reg);
-            }
-        }
+        i32 off_reg = f.emit_widen_to_iptr(idx_v.reg, idx_v.qt);
         if (esz != 1) {
             i32 scaled = f.new_reg();
             f.body_buf.print("    %%v%d = mul.%s %%v%d, %d\n", scaled, f.ctx.iptr_ty, off_reg, esz);
@@ -274,7 +270,11 @@ fn PirVal PirFunc.emit_lvalue(PirFunc* f, const Expr* e) {
         PirVal res = {}
         res.reg = f.emit_ptr_add_reg(base_v.reg, off_reg);
         res.qt = e.getType();
+        if (is_arr_base && base_v.qt.isVolatile()) res.qt.setQuals((u32)QualType_Volatile);
         res.is_addr = true;
+        if (is_arr_base && base_v.align_override > 0) {
+            res.align_override = base_v.align_override;
+        }
         return res;
     }
     case UnaryOperator: {
@@ -403,6 +403,18 @@ fn PirVal PirFunc.emit_bit_offset(PirFunc* f, const Expr* base, const BitOffsetE
  * Binary Arithmetic / Bitwise / Comparison Core
  * ========================================================================= */
 
+fn QualType common_int_type(PirContext* ctx, QualType lqt, QualType rqt) {
+    QualType lp = (ctx.type_size(lqt) < 4) ? getBuiltinQT(Int32) : lqt;
+    QualType rp = (ctx.type_size(rqt) < 4) ? getBuiltinQT(Int32) : rqt;
+    u32 lsz = ctx.type_size(lp);
+    u32 rsz = ctx.type_size(rp);
+    if (lsz > rsz) return lp;
+    if (rsz > lsz) return rp;
+    if (!type_is_signed(lp)) return lp;
+    if (!type_is_signed(rp)) return rp;
+    return lp;
+}
+
 fn PirVal PirFunc.emit_arith_op(PirFunc* f, BinaryOpcode op, PirVal lv, PirVal rv, QualType res_qt) {
     PirVal out = {}
     out.qt = res_qt;
@@ -418,18 +430,7 @@ fn PirVal PirFunc.emit_arith_op(PirFunc* f, BinaryOpcode op, PirVal lv, PirVal r
             esz = f.ctx.type_size(((const PointerType*)pt).getInner());
             if (esz == 0) esz = 1;
         }
-        i32 idx_r = rv.reg;
-        u32 rsz = f.ctx.type_size(rv.qt);
-        if (rsz != (u32)f.ctx.ptr_bytes) {
-            idx_r = f.new_reg();
-            if (rsz < (u32)f.ctx.ptr_bytes) {
-                f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
-                                 idx_r, type_is_signed(rv.qt) ? "sext" : "zext",
-                                 f.ctx.iptr_ty, rv.reg);
-            } else {
-                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", idx_r, f.ctx.iptr_ty, rv.reg);
-            }
-        }
+        i32 idx_r = f.emit_widen_to_iptr(rv.reg, rv.qt);
         if (op == Subtract) {
             i32 neg = f.new_reg();
             f.body_buf.print("    %%v%d = sub.%s 0, %%v%d\n", neg, f.ctx.iptr_ty, idx_r);
@@ -504,12 +505,8 @@ fn PirVal PirFunc.emit_arith_op(PirFunc* f, BinaryOpcode op, PirVal lv, PirVal r
             f.body_buf.print("    %%v%d = %s.%s %%v%d, %%v%d\n",
                              r, cop, f.ctx.scalar_type_str(cqt), cl.reg, cr.reg);
         } else {
-            // Integer comparison: widen to common width
-            u32 lsz = f.ctx.type_size(lv.qt);
-            u32 rsz = f.ctx.type_size(rv.qt);
-            QualType cqt = (lsz >= rsz) ? lv.qt : rv.qt;
-            // If equal width and either unsigned, use unsigned
-            if (lsz == rsz && !type_is_signed(rv.qt)) cqt = rv.qt;
+            // Integer comparison: widen via usual arithmetic conversions
+            QualType cqt = common_int_type(f.ctx, lv.qt, rv.qt);
             PirVal cl = f.coerce_scalar(lv, cqt);
             PirVal cr = f.coerce_scalar(rv, cqt);
             bool is_s = type_is_signed(cqt);
@@ -617,20 +614,27 @@ fn bool PirFunc.try_emit_compiler_builtin(PirFunc* f, const char* sym, const Cal
     if (strncmp(sym, "__builtin_", 10) != 0 || nargs != 1) return false;
     const char* bn = sym + 10;
 
+    bool long_is64 = (f.ctx.ptr_bytes == 8 && strcmp(f.ctx.os, "windows") != 0);
     bool is64 = false;
     const char* base_op = nil;
     if (strcmp(bn, "clz") == 0) { base_op = "clz"; is64 = false; }
-    if (strcmp(bn, "clzl") == 0 || strcmp(bn, "clzll") == 0) { base_op = "clz"; is64 = true; }
+    if (strcmp(bn, "clzl") == 0) { base_op = "clz"; is64 = long_is64; }
+    if (strcmp(bn, "clzll") == 0) { base_op = "clz"; is64 = true; }
     if (strcmp(bn, "ctz") == 0) { base_op = "ctz"; is64 = false; }
-    if (strcmp(bn, "ctzl") == 0 || strcmp(bn, "ctzll") == 0) { base_op = "ctz"; is64 = true; }
+    if (strcmp(bn, "ctzl") == 0) { base_op = "ctz"; is64 = long_is64; }
+    if (strcmp(bn, "ctzll") == 0) { base_op = "ctz"; is64 = true; }
     if (strcmp(bn, "popcount") == 0) { base_op = "popcnt"; is64 = false; }
-    if (strcmp(bn, "popcountl") == 0 || strcmp(bn, "popcountll") == 0) { base_op = "popcnt"; is64 = true; }
+    if (strcmp(bn, "popcountl") == 0) { base_op = "popcnt"; is64 = long_is64; }
+    if (strcmp(bn, "popcountll") == 0) { base_op = "popcnt"; is64 = true; }
     if (strcmp(bn, "ffs") == 0) { base_op = "ffs"; is64 = false; }
-    if (strcmp(bn, "ffsl") == 0 || strcmp(bn, "ffsll") == 0) { base_op = "ffs"; is64 = true; }
+    if (strcmp(bn, "ffsl") == 0) { base_op = "ffs"; is64 = long_is64; }
+    if (strcmp(bn, "ffsll") == 0) { base_op = "ffs"; is64 = true; }
     if (strcmp(bn, "parity") == 0) { base_op = "parity"; is64 = false; }
-    if (strcmp(bn, "parityl") == 0 || strcmp(bn, "parityll") == 0) { base_op = "parity"; is64 = true; }
+    if (strcmp(bn, "parityl") == 0) { base_op = "parity"; is64 = long_is64; }
+    if (strcmp(bn, "parityll") == 0) { base_op = "parity"; is64 = true; }
     if (strcmp(bn, "clrsb") == 0) { base_op = "clrsb"; is64 = false; }
-    if (strcmp(bn, "clrsbl") == 0 || strcmp(bn, "clrsbll") == 0) { base_op = "clrsb"; is64 = true; }
+    if (strcmp(bn, "clrsbl") == 0) { base_op = "clrsb"; is64 = long_is64; }
+    if (strcmp(bn, "clrsbll") == 0) { base_op = "clrsb"; is64 = true; }
     if (!base_op) return false;
 
     QualType arg_qt = is64 ? getBuiltinQT(UInt64) : getBuiltinQT(UInt32);
@@ -866,6 +870,12 @@ fn PirVal PirFunc.emit_call_expr(PirFunc* f, const CallExpr* call) {
             arg_qts[i] = expected_qt;
         } else if (type_is_aggregate(expected_qt)) {
             PirVal aa = f.to_addr(av);
+            if (aa.align_override > 0 && aa.align_override < f.ctx.type_align(expected_qt)) {
+                i32 tmp = f.alloca_type(expected_qt);
+                f.emit_memmove(tmp, aa.reg, f.ctx.type_size(expected_qt), aa.align_override);
+                aa.reg = tmp;
+                aa.align_override = 0;
+            }
             arg_regs[i] = aa.reg;
             arg_qts[i] = expected_qt;
         } else if (is_va) {
@@ -970,32 +980,13 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
         return f.emit_expr(((const NamedArgument*)e).getInner());
     case IntegerLiteral:
     case CharLiteral:
-    case BooleanLiteral: {
-        Value v = ast.evalExpr(e);
-        QualType qt = e.getType();
-        PirVal res = {}
-        res.qt = qt;
-        if (type_is_bool(qt)) {
-            res.reg = f.emit_const_int("i8", v.as_bool() ? 1 : 0);
-        } else if (type_is_float(qt)) {
-            res.reg = f.new_reg();
-            f.body_buf.print("    %%v%d = const.%s ", res.reg, f.ctx.scalar_type_str(qt));
-            emit_float_bits(f.body_buf, v.toFloat(), type_is_f32(qt));
-            f.body_buf.add1('\n');
-        } else {
-            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(qt), v.as_u64());
-        }
-        return res;
-    }
+    case BooleanLiteral:
     case FloatLiteral: {
         Value v = ast.evalExpr(e);
         QualType qt = e.getType();
         PirVal res = {}
-        res.reg = f.new_reg();
         res.qt = qt;
-        f.body_buf.print("    %%v%d = const.%s ", res.reg, f.ctx.scalar_type_str(qt));
-        emit_float_bits(f.body_buf, v.toFloat(), type_is_f32(qt));
-        f.body_buf.add1('\n');
+        res.reg = f.emit_const_value(qt, v);
         return res;
     }
     case StringLiteral: {
@@ -1027,7 +1018,7 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
             Value v = ast.evalExpr(e);
             PirVal res = {}
             res.qt = e.getType();
-            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(res.qt), v.as_u64());
+            res.reg = f.emit_const_value(res.qt, v);
             return res;
         }
         return f.emit_decl_lvalue(d);
@@ -1038,7 +1029,7 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
             Value v = ast.evalExpr(e);
             PirVal res = {}
             res.qt = e.getType();
-            res.reg = f.emit_const_uint(f.ctx.scalar_type_str(res.qt), v.as_u64());
+            res.reg = f.emit_const_value(res.qt, v);
             return res;
         }
         return f.emit_lvalue(e);
@@ -1109,7 +1100,7 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
         case Deref:
             return f.emit_lvalue(e);
         case Plus:
-            return f.rvalue(f.emit_expr(u.getInner()));
+            return f.coerce_scalar(f.emit_expr(u.getInner()), e.getType());
         case Minus: {
             PirVal v = f.coerce_scalar(f.emit_expr(u.getInner()), e.getType());
             PirVal res = {}
@@ -1174,6 +1165,7 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
                 f.body_buf.print("    %%v%d = %s.%s %%v%d, 1\n",
                                  next_v.reg, is_inc ? "add" : "sub", f.ctx.scalar_type_str(lv.qt), old_v.reg);
             }
+            next_v = f.coerce_scalar(next_v, lv.qt);
 
             if (lv.is_bf) {
                 f.emit_store_bitfield(lv, next_v.reg, lv.qt);
@@ -1231,8 +1223,21 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
         if (op == Assign) {
             PirVal lv = f.emit_lvalue(bo.getLHS());
             Expr* rhs = bo.getRHS();
-            if (rhs.isInitList() || type_is_aggregate(lv.qt)) {
-                f.emit_init_into_slot(lv.reg, lv.qt, rhs, lv.align_override);
+            const Expr* rhs_u = unwrap_const_expr(rhs);
+            if ((rhs_u && rhs_u.isInitList()) || type_is_aggregate(lv.qt)) {
+                if (rhs_u && rhs_u.isInitList()) {
+                    // Materialize InitList into a temporary slot first so self-referencing
+                    // assignments like `p = { .a = p.b, .b = p.a }` read old fields intact.
+                    i32 tmp = f.alloca_type(lv.qt);
+                    f.emit_init_into_slot(tmp, lv.qt, rhs_u);
+                    if (!f.ctx.type_is_zst(lv.qt)) {
+                        u32 nat_al = f.ctx.type_align(lv.qt);
+                        u32 al = (lv.align_override > 0 && lv.align_override < nat_al) ? lv.align_override : nat_al;
+                        f.emit_memmove(lv.reg, tmp, f.ctx.type_size(lv.qt), al);
+                    }
+                } else {
+                    f.emit_init_into_slot(lv.reg, lv.qt, rhs, lv.align_override);
+                }
                 return lv;
             }
             PirVal rv = f.emit_expr(rhs);
@@ -1255,17 +1260,18 @@ fn PirVal PirFunc.emit_expr(PirFunc* f, const Expr* e) {
             PirVal rv = f.rvalue(f.emit_expr(bo.getRHS()));
             BinaryOpcode bop = compound_to_base_op(op);
 
-            // Compute in wider/common type if RHS is wider or float (e.g. i32 += f64 or u8 += i32)
+            // Compute in promoted / usual-arithmetic-conversion type
             QualType calc_qt = lv.qt;
             if (!type_is_ptr_like(lv.qt)) {
-                if (type_is_float(rv.qt) && !type_is_float(lv.qt)) {
-                    calc_qt = rv.qt;
-                } else if (type_is_float(lv.qt) && type_is_float(rv.qt) && f.ctx.type_size(rv.qt) > f.ctx.type_size(lv.qt)) {
-                    calc_qt = rv.qt;
-                } else if (type_is_scalar_int(lv.qt) && type_is_scalar_int(rv.qt) &&
-                           bop != ShiftLeft && bop != ShiftRight &&
-                           f.ctx.type_size(rv.qt) > f.ctx.type_size(lv.qt)) {
-                    calc_qt = rv.qt;
+                if (type_is_float(lv.qt) || type_is_float(rv.qt)) {
+                    calc_qt = (type_is_f32(lv.qt) && type_is_f32(rv.qt))
+                            ? getBuiltinQT(Float32) : getBuiltinQT(Float64);
+                } else if (bop == ShiftLeft || bop == ShiftRight) {
+                    if (f.ctx.type_size(lv.qt) < 4) {
+                        calc_qt = getBuiltinQT(Int32);
+                    }
+                } else if (type_is_scalar_int(lv.qt) && type_is_scalar_int(rv.qt)) {
+                    calc_qt = common_int_type(f.ctx, lv.qt, rv.qt);
                 }
             }
 

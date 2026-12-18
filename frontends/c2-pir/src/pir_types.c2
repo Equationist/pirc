@@ -10,7 +10,7 @@ import size_analyser;
 import string_buffer { StringBuf }
 
 import stdio { snprintf }
-import stdlib { calloc, free }
+import stdlib { calloc, realloc, free }
 import string { strcmp, strncmp }
 
 /* =========================================================================
@@ -252,14 +252,62 @@ fn const char* PirContext.zero_scalar_lit(PirContext* ctx, QualType qt) {
     return "0";
 }
 
-fn const char* int_type_for_size(u32 sz) {
-    switch (sz) {
-    case 1: return "i8";
-    case 2: return "i16";
-    case 4: return "i32";
-    case 8: return "i64";
-    default: return "i8";
+type PirBitfieldInfo struct {
+    bool is_bf;
+    u8 bit_off;
+    u8 bit_width;
+    bool is_signed;
+}
+
+fn PirBitfieldInfo get_member_bitfield_info(const Decl* d, const StructMemberLayout* ml) {
+    PirBitfieldInfo info = {}
+    if (ml && ml.is_bitfield) {
+        info.is_bf = true;
+        info.bit_off = ml.bitfield_offset;
+        info.bit_width = ml.bitfield_width;
+        info.is_signed = ml.bitfield_signed != 0;
+        return info;
     }
+    if (d && d.isVariable()) {
+        const VarDecl* vd = (const VarDecl*)d;
+        const BitFieldLayout* bl = vd.getBitfieldLayout();
+        if (bl) {
+            info.is_bf = true;
+            info.bit_off = bl.bit_offset;
+            info.bit_width = bl.bit_width;
+            info.is_signed = type_is_signed(d.getType());
+        }
+    }
+    return info;
+}
+
+fn PirBitfieldInfo get_field_init_bitfield_info(const FieldInitField* fif) {
+    PirBitfieldInfo info = {}
+    if (!fif) return info;
+    if (fif.is_bitfield) {
+        info.is_bf = true;
+        info.bit_off = fif.bitfield_offset;
+        info.bit_width = fif.bitfield_width;
+        info.is_signed = fif.bitfield_signed != 0;
+        return info;
+    }
+    return get_member_bitfield_info(fif.decl, nil);
+}
+
+type AggFieldEntry struct {
+    u32 off;
+    const char* ref;
+}
+
+fn void agg_fields_push(AggFieldEntry** arr, u32* len, u32* cap, u32 off, const char* ref) {
+    if (*len >= *cap) {
+        u32 nc = (*cap) ? (*cap) * 2 : 16;
+        *arr = realloc(*arr, nc * sizeof(AggFieldEntry));
+        *cap = nc;
+    }
+    (*arr)[*len].off = off;
+    (*arr)[*len].ref = ref;
+    (*len)++;
 }
 
 /* =========================================================================
@@ -417,12 +465,11 @@ fn const char* PirContext.agg_type_name(PirContext* ctx, QualType qt) {
         const StructLayout* layout = std.getLayout();
 
         // Collect field refs & offsets (recursively emit nested aggregates BEFORE printing this .type)
-        const char** mrefs = calloc(mcount, sizeof(const char*));
-        u32* moffs = calloc(mcount, sizeof(u32));
-        bool* mvalid = calloc(mcount, sizeof(bool));
+        AggFieldEntry* fields = nil;
+        u32 flen = 0;
+        u32 fcap = 0;
         u32 max_msz = 0;
         u32 max_mal = 1;
-        u32 valid_count = 0;
 
         // Track last emitted bitfield storage unit to avoid duplicate overlapping .at entries
         u32 last_bf_end = 0;
@@ -432,39 +479,63 @@ fn const char* PirContext.agg_type_name(PirContext* ctx, QualType qt) {
             Decl* m = members[i];
             if (!m) continue;
             const StructMemberLayout* ml = &layout.members[i];
-            if (ml.is_bitfield) {
-                if (ml.bitfield_width == 0) continue;
+            PirBitfieldInfo bf = get_member_bitfield_info(m, std.isUnion() ? nil : ml);
+            if (bf.is_bf) {
+                if (bf.bit_width == 0) continue;
                 u32 off = std.isUnion() ? 0 : ml.offset;
-                u32 bit_end = (u32)ml.bitfield_offset + (u32)ml.bitfield_width;
+                u32 bit_end = (u32)bf.bit_off + (u32)bf.bit_width;
                 u32 need_bytes = (bit_end + 7) / 8;
-                u32 unit_sz = ml.size;
-                if (unit_sz == 0 || off + unit_sz > sz) unit_sz = need_bytes;
-                if (unit_sz > 8) unit_sz = 8;
-                if (!std.isUnion() && has_last_bf && off < last_bf_end) {
-                    // Already covered by previous bitfield storage unit; cover any trailing bytes if packed
-                    if (off + need_bytes > last_bf_end && last_bf_end < sz) {
-                        mrefs[i] = "i8";
-                        moffs[i] = last_bf_end;
-                        mvalid[i] = true;
-                        valid_count++;
-                        last_bf_end++;
+                if (std.isUnion()) {
+                    u32 ubytes = need_bytes;
+                    if (!std.isPacked()) {
+                        u32 bsz = ctx.type_size(m.getType());
+                        if (bsz > ubytes && bsz <= sz) ubytes = bsz;
                     }
+                    if (ubytes > sz) ubytes = sz;
+                    if (ubytes == 0) continue;
+                    const char* tref = nil;
+                    u32 ual = 1;
+                    if (ubytes == 8) { tref = "i64"; ual = 8; }
+                    else if (ubytes == 4) { tref = "i32"; ual = 4; }
+                    else if (ubytes == 2) { tref = "i16"; ual = 2; }
+                    else if (ubytes == 1) { tref = "i8"; ual = 1; }
+                    else {
+                        char[32] abuf;
+                        snprintf(abuf, countof(abuf), "array(%d, i8)", ubytes);
+                        tref = ctx.intern(abuf);
+                    }
+                    agg_fields_push(&fields, &flen, &fcap, 0, tref);
+                    if (ubytes > max_msz) max_msz = ubytes;
+                    if (ual > max_mal) max_mal = ual;
                     continue;
                 }
-                const char* bf_ty = (unit_sz == 8 && (off % 8 == 0) && off + 8 <= sz) ? "i64"
-                                  : (unit_sz == 4 && (off % 4 == 0) && off + 4 <= sz) ? "i32"
-                                  : (unit_sz == 2 && (off % 2 == 0) && off + 2 <= sz) ? "i16"
-                                  : "i8";
-                u32 covered = (bf_ty[1] == '6') ? 8 : (bf_ty[1] == '3') ? 4 : (bf_ty[1] == '1') ? 2 : 1;
-                if (off + covered <= sz) {
-                    mrefs[i] = bf_ty;
-                    moffs[i] = off;
-                    mvalid[i] = true;
-                    valid_count++;
-                    if (covered > max_msz) max_msz = covered;
-                    if (covered > max_mal) max_mal = covered;
+                u32 span_end = off + need_bytes;
+                if (!std.isPacked() && ml.size > need_bytes && off + ml.size <= sz) {
+                    span_end = off + ml.size;
+                }
+                if (span_end > sz) span_end = sz;
+                u32 cur = off;
+                if (has_last_bf && cur < last_bf_end) cur = last_bf_end;
+                while (cur < span_end) {
+                    if (std.isPacked()) {
+                        agg_fields_push(&fields, &flen, &fcap, cur, "i8");
+                        cur += 1;
+                        if (1 > max_msz) max_msz = 1;
+                    } else {
+                        u32 c = 1;
+                        const char* cty = "i8";
+                        if (cur + 8 <= span_end && (cur % 8 == 0)) { c = 8; cty = "i64"; }
+                        else if (cur + 4 <= span_end && (cur % 4 == 0)) { c = 4; cty = "i32"; }
+                        else if (cur + 2 <= span_end && (cur % 2 == 0)) { c = 2; cty = "i16"; }
+                        agg_fields_push(&fields, &flen, &fcap, cur, cty);
+                        cur += c;
+                        if (c > max_msz) max_msz = c;
+                        if (c > max_mal) max_mal = c;
+                    }
+                }
+                if (!has_last_bf || cur > last_bf_end) {
                     has_last_bf = true;
-                    last_bf_end = off + covered;
+                    last_bf_end = cur;
                 }
                 continue;
             }
@@ -474,46 +545,38 @@ fn const char* PirContext.agg_type_name(PirContext* ctx, QualType qt) {
             u32 mal = ctx.type_align(mt);
             u32 off = std.isUnion() ? 0 : ml.offset;
             if (msz == 0 || off > sz || msz > sz - off) continue;
-            mrefs[i] = ctx.type_ref(mt);
-            moffs[i] = off;
-            mvalid[i] = true;
-            valid_count++;
+            agg_fields_push(&fields, &flen, &fcap, off, ctx.type_ref(mt));
             if (msz > max_msz) max_msz = msz;
             if (mal > max_mal) max_mal = mal;
         }
 
-        if (valid_count == 0) {
+        if (flen == 0) {
             ctx.types_buf.print(".type @%s, layout, size %d, align %d\n.endtype\n", tname, sz, align);
         } else if (std.isUnion()) {
             u32 eff_al = align > max_mal ? align : max_mal;
             u32 union_sz = (max_msz + eff_al - 1) & ~(eff_al - 1);
             if (union_sz == sz) {
                 ctx.types_buf.print(".type @%s, union, align %d\n", tname, align);
-                for (u32 i = 0; i < mcount; i++) {
-                    if (!mvalid[i]) continue;
-                    ctx.types_buf.print("    .field %s\n", mrefs[i]);
+                for (u32 i = 0; i < flen; i++) {
+                    ctx.types_buf.print("    .field %s\n", fields[i].ref);
                 }
                 ctx.types_buf.add(".endtype\n");
             } else {
                 ctx.types_buf.print(".type @%s, layout, size %d, align %d\n", tname, sz, align);
-                for (u32 i = 0; i < mcount; i++) {
-                    if (!mvalid[i]) continue;
-                    ctx.types_buf.print("    .at 0, %s\n", mrefs[i]);
+                for (u32 i = 0; i < flen; i++) {
+                    ctx.types_buf.print("    .at 0, %s\n", fields[i].ref);
                 }
                 ctx.types_buf.add(".endtype\n");
             }
         } else {
             ctx.types_buf.print(".type @%s, layout, size %d, align %d\n", tname, sz, align);
-            for (u32 i = 0; i < mcount; i++) {
-                if (!mvalid[i]) continue;
-                ctx.types_buf.print("    .at %d, %s\n", moffs[i], mrefs[i]);
+            for (u32 i = 0; i < flen; i++) {
+                ctx.types_buf.print("    .at %d, %s\n", fields[i].off, fields[i].ref);
             }
             ctx.types_buf.add(".endtype\n");
         }
 
-        free(mrefs);
-        free(moffs);
-        free(mvalid);
+        free(fields);
         return tname;
     }
 
@@ -650,6 +713,13 @@ fn void PirContext.ensure_extern_func(PirContext* ctx, const FunctionDecl* fd) {
 
     StringBuf* sb = StringBuf.create(128, false, 0);
     ctx.format_func_sig(sb, fd, true);
+    if (fd.hasAttrNoReturn()) {
+        sb.add(", noreturn");
+    }
+    if (strcmp(sym, "setjmp") == 0 || strcmp(sym, "_setjmp") == 0 ||
+        strcmp(sym, "sigsetjmp") == 0 || strcmp(sym, "__sigsetjmp") == 0) {
+        sb.add(", returns_twice");
+    }
     ctx.externs_buf.add(".proc extern ");
     emit_sym(ctx.externs_buf, sym);
     ctx.externs_buf.print(" %s\n", sb.str());

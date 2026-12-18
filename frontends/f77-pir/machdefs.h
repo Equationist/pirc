@@ -1,7 +1,7 @@
 #define TYLENG	TYLONG		/* char string length field */
 
 #define TYINT	TYLONG
-#define SZADDR	4
+#define SZADDR_DEFAULT	4
 #define SZSHORT	2
 #define SZINT	4
 
@@ -12,12 +12,18 @@
 
 /* Alignment restrictions */
 
-#define ALIADDR SZADDR
+#define ALIADDR_DEFAULT	SZADDR_DEFAULT
 #define ALISHORT SZSHORT
 #define ALILONG 4
 #define ALIDOUBLE 8
 #define ALIINT	ALILONG
 #define ALILENG	ALILONG
+
+/* Dynamic target pointer size/alignment (synced from pirc --print-target-info) */
+extern int pir_target_ptr_size;
+extern int pir_target_ptr_align;
+#define SZADDR	pir_target_ptr_size
+#define ALIADDR	pir_target_ptr_align
 
 #define BLANKCOMMON "_BLNK__"		/* Name for the unnamed
 					   common block; this is unique

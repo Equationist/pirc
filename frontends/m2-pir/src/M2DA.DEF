@@ -109,9 +109,10 @@ DEFINITION MODULE M2DA; (* NW 23.3.85; WH 22.5.85 / 9.1.86  *)
           notyp, undftyp, booltyp, chartyp, cardtyp, inttyp,
           bitstyp, lwordtyp, dbltyp, realtyp, lrltyp, proctyp, stringtyp,
           addrtyp, wordtyp, bytetyp: StrPtr;
-          rngchk    : BOOLEAN;
-          ovflchk   : BOOLEAN;
-          PtrSize   : INTEGER;
+          rngchk      : BOOLEAN;
+          ovflchk     : BOOLEAN;
+          PtrSize     : INTEGER;
+          TargetAlign : INTEGER;
 
   PROCEDURE ALLOCATE(VAR a: ADDRESS; n: INTEGER);
   PROCEDURE ResetHeap(a: ADDRESS);

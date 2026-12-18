@@ -85,6 +85,12 @@ fn void PirFunc.emit_memcpy(PirFunc* f, i32 dst_reg, i32 src_reg, u32 bytes, u32
     f.body_buf.print("    memcpy %%v%d, %%v%d, %d, align %d\n", dst_reg, src_reg, bytes, align);
 }
 
+fn void PirFunc.emit_memmove(PirFunc* f, i32 dst_reg, i32 src_reg, u32 bytes, u32 align) {
+    if (!f.block_live || bytes == 0) return;
+    if (align == 0) align = 1;
+    f.body_buf.print("    memmove %%v%d, %%v%d, %d, align %d\n", dst_reg, src_reg, bytes, align);
+}
+
 fn i32 PirFunc.emit_ptr_offset(PirFunc* f, i32 base_reg, i64 byte_offset) {
     if (byte_offset == 0) return base_reg;
     i32 r = f.new_reg();
@@ -129,6 +135,56 @@ fn i32 PirFunc.emit_const_uint(PirFunc* f, const char* ity, u64 val) {
     return r;
 }
 
+fn i64 mask_signed_val(Value v, u32 sz) {
+    i64 sv = v.as_i64();
+    if (sz == 1) return (i64)(i8)sv;
+    if (sz == 2) return (i64)(i16)sv;
+    if (sz == 4) return (i64)(i32)sv;
+    return sv;
+}
+
+fn u64 mask_unsigned_val(Value v, u32 sz) {
+    u64 uv = v.as_u64();
+    if (sz < 8) {
+        u64 mask = (sz == 0) ? 0 : (((u64)1 << (sz * 8)) - 1);
+        uv &= mask;
+    }
+    return uv;
+}
+
+fn i32 PirFunc.emit_const_value(PirFunc* f, QualType qt, Value v) {
+    if (type_is_bool(qt)) {
+        return f.emit_const_int("i8", v.as_bool() ? 1 : 0);
+    }
+    if (type_is_float(qt)) {
+        i32 r = f.new_reg();
+        f.body_buf.print("    %%v%d = const.%s ", r, f.ctx.scalar_type_str(qt));
+        emit_float_bits(f.body_buf, v.toFloat(), type_is_f32(qt));
+        f.body_buf.add1('\n');
+        return r;
+    }
+    const char* ity = f.ctx.scalar_type_str(qt);
+    u32 sz = f.ctx.type_size(qt);
+    if (type_is_signed(qt)) {
+        return f.emit_const_int(ity, mask_signed_val(v, sz));
+    }
+    return f.emit_const_uint(ity, mask_unsigned_val(v, sz));
+}
+
+fn i32 PirFunc.emit_widen_to_iptr(PirFunc* f, i32 reg, QualType qt) {
+    u32 sz = f.ctx.type_size(qt);
+    if (sz == (u32)f.ctx.ptr_bytes) return reg;
+    i32 r = f.new_reg();
+    if (sz < (u32)f.ctx.ptr_bytes) {
+        f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
+                         r, type_is_signed(qt) ? "sext" : "zext",
+                         f.ctx.iptr_ty, reg);
+    } else {
+        f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", r, f.ctx.iptr_ty, reg);
+    }
+    return r;
+}
+
 fn i32 PirFunc.emit_zero_val(PirFunc* f, QualType qt) {
     if (type_is_void(qt)) return 0;
     if (type_is_aggregate(qt)) {
@@ -142,8 +198,30 @@ fn i32 PirFunc.emit_zero_val(PirFunc* f, QualType qt) {
 }
 
 /* =========================================================================
- * Bitfield Read / Write Helpers (byte-level, handles packed & aligned)
+ * Bitfield Read / Write Helpers (byte-level, handles packed & aligned, 1..9 bytes)
  * ========================================================================= */
+
+fn i32 PirFunc.emit_gather_bitfield_bytes(PirFunc* f, i32 base_ptr, u32 total_bytes, const char* wty, bool is_vol) {
+    i32 acc = f.emit_const_uint(wty, 0);
+    const char* vol = is_vol ? " [volatile]" : "";
+    for (u32 i = 0; i < total_bytes; i++) {
+        i32 p = f.emit_ptr_offset(base_ptr, (i64)i);
+        i32 b = f.new_reg();
+        f.body_buf.print("    %%v%d = load.i8 %%v%d, align 1%s\n", b, p, vol);
+        i32 bw = f.new_reg();
+        f.body_buf.print("    %%v%d = zext.%s %%v%d\n", bw, wty, b);
+        u32 sh_amt = f.ctx.is_big_endian ? ((total_bytes - 1 - i) * 8) : (i * 8);
+        i32 shifted = bw;
+        if (sh_amt > 0) {
+            shifted = f.new_reg();
+            f.body_buf.print("    %%v%d = shl.%s %%v%d, %d\n", shifted, wty, bw, sh_amt);
+        }
+        i32 next_acc = f.new_reg();
+        f.body_buf.print("    %%v%d = or.%s %%v%d, %%v%d\n", next_acc, wty, acc, shifted);
+        acc = next_acc;
+    }
+    return acc;
+}
 
 fn i32 PirFunc.emit_load_bitfield(PirFunc* f, PirVal lval) {
     u32 bit_off = (u32)lval.bf_bit_off;
@@ -151,57 +229,43 @@ fn i32 PirFunc.emit_load_bitfield(PirFunc* f, PirVal lval) {
     if (bit_w == 0) return f.emit_zero_val(lval.qt);
 
     u32 total_bytes = (bit_off + bit_w + 7) / 8;
-    if (total_bytes > 8) total_bytes = 8;
+    bool use_128 = (total_bytes > 8);
+    const char* wty = use_128 ? "i128" : "i64";
+    u32 wbits = use_128 ? 128 : 64;
 
-    i32 acc = f.emit_const_uint("i64", 0);
-    for (u32 i = 0; i < total_bytes; i++) {
-        i32 p = f.emit_ptr_offset(lval.reg, (i64)i);
-        i32 b = f.new_reg();
-        f.body_buf.print("    %%v%d = load.i8 %%v%d, align 1\n", b, p);
-        i32 b64 = f.new_reg();
-        f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", b64, b);
-        u32 sh_amt = f.ctx.is_big_endian ? ((total_bytes - 1 - i) * 8) : (i * 8);
-        i32 shifted = b64;
-        if (sh_amt > 0) {
-            shifted = f.new_reg();
-            f.body_buf.print("    %%v%d = shl.i64 %%v%d, %d\n", shifted, b64, sh_amt);
-        }
-        i32 next_acc = f.new_reg();
-        f.body_buf.print("    %%v%d = or.i64 %%v%d, %%v%d\n", next_acc, acc, shifted);
-        acc = next_acc;
-    }
+    i32 acc = f.emit_gather_bitfield_bytes(lval.reg, total_bytes, wty, lval.qt.isVolatile());
 
     // Extract [bit_off .. bit_off + bit_w - 1]
     u32 shift_r = f.ctx.is_big_endian ? (total_bytes * 8 - bit_off - bit_w) : bit_off;
     i32 val = acc;
     if (lval.bf_signed && bit_w < 64) {
-        u32 shl_top = 64 - (shift_r + bit_w);
+        u32 shl_top = wbits - (shift_r + bit_w);
         if (shl_top > 0) {
             i32 t1 = f.new_reg();
-            f.body_buf.print("    %%v%d = shl.i64 %%v%d, %d\n", t1, val, shl_top);
+            f.body_buf.print("    %%v%d = shl.%s %%v%d, %d\n", t1, wty, val, shl_top);
             val = t1;
         }
-        u32 shr_s = 64 - bit_w;
+        u32 shr_s = wbits - bit_w;
         i32 t2 = f.new_reg();
-        f.body_buf.print("    %%v%d = sar.i64 %%v%d, %d\n", t2, val, shr_s);
+        f.body_buf.print("    %%v%d = sar.%s %%v%d, %d\n", t2, wty, val, shr_s);
         val = t2;
     } else {
         if (shift_r > 0) {
             i32 t1 = f.new_reg();
-            f.body_buf.print("    %%v%d = shr.i64 %%v%d, %d\n", t1, val, shift_r);
+            f.body_buf.print("    %%v%d = shr.%s %%v%d, %d\n", t1, wty, val, shift_r);
             val = t1;
         }
         if (bit_w < 64) {
             u64 mask = ((u64)1 << bit_w) - 1;
             i32 t2 = f.new_reg();
-            f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", t2, val, mask);
+            f.body_buf.print("    %%v%d = and.%s %%v%d, %d\n", t2, wty, val, mask);
             val = t2;
         }
     }
 
     // Truncate to field's declared scalar type
     const char* dst_ty = f.ctx.scalar_type_str(lval.qt);
-    if (strcmp(dst_ty, "i64") == 0) return val;
+    if (strcmp(dst_ty, wty) == 0) return val;
     i32 res = f.new_reg();
     f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", res, dst_ty, val);
     return res;
@@ -213,67 +277,71 @@ fn void PirFunc.emit_store_bitfield(PirFunc* f, PirVal lval, i32 val_reg, QualTy
     u32 bit_w = (u32)lval.bf_bit_width;
     if (bit_w == 0) return;
 
-    // Widen val_reg to i64
-    const char* vty = f.ctx.scalar_type_str(val_qt);
-    i32 v64 = val_reg;
-    if (strcmp(vty, "i64") != 0) {
-        v64 = f.new_reg();
-        f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", v64, val_reg);
-    }
-
     u32 total_bytes = (bit_off + bit_w + 7) / 8;
-    if (total_bytes > 8) total_bytes = 8;
+    bool use_128 = (total_bytes > 8);
+    const char* wty = use_128 ? "i128" : "i64";
+    bool is_vol = lval.qt.isVolatile();
+
+    // Widen val_reg to working width (i64 or i128)
+    const char* vty = f.ctx.scalar_type_str(val_qt);
+    i32 vw = val_reg;
+    if (strcmp(vty, wty) != 0) {
+        vw = f.new_reg();
+        f.body_buf.print("    %%v%d = zext.%s %%v%d\n", vw, wty, val_reg);
+    }
 
     // Load current container bytes into acc
-    i32 acc = f.emit_const_uint("i64", 0);
-    for (u32 i = 0; i < total_bytes; i++) {
-        i32 p = f.emit_ptr_offset(lval.reg, (i64)i);
-        i32 b = f.new_reg();
-        f.body_buf.print("    %%v%d = load.i8 %%v%d, align 1\n", b, p);
-        i32 b64 = f.new_reg();
-        f.body_buf.print("    %%v%d = zext.i64 %%v%d\n", b64, b);
-        u32 sh_amt = f.ctx.is_big_endian ? ((total_bytes - 1 - i) * 8) : (i * 8);
-        i32 shifted = b64;
-        if (sh_amt > 0) {
-            shifted = f.new_reg();
-            f.body_buf.print("    %%v%d = shl.i64 %%v%d, %d\n", shifted, b64, sh_amt);
-        }
-        i32 next_acc = f.new_reg();
-        f.body_buf.print("    %%v%d = or.i64 %%v%d, %%v%d\n", next_acc, acc, shifted);
-        acc = next_acc;
-    }
+    i32 acc = f.emit_gather_bitfield_bytes(lval.reg, total_bytes, wty, is_vol);
 
     u32 shift_l = f.ctx.is_big_endian ? (total_bytes * 8 - bit_off - bit_w) : bit_off;
     u64 fmask = (bit_w == 64) ? ~((u64)0) : (((u64)1 << bit_w) - 1);
-    u64 clear_mask = ~(fmask << shift_l);
 
-    i32 masked_v = v64;
+    i32 masked_v = vw;
     if (bit_w < 64) {
         masked_v = f.new_reg();
-        f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", masked_v, v64, fmask);
+        f.body_buf.print("    %%v%d = and.%s %%v%d, %d\n", masked_v, wty, vw, fmask);
     }
     i32 ins = masked_v;
     if (shift_l > 0) {
         ins = f.new_reg();
-        f.body_buf.print("    %%v%d = shl.i64 %%v%d, %d\n", ins, masked_v, shift_l);
+        f.body_buf.print("    %%v%d = shl.%s %%v%d, %d\n", ins, wty, masked_v, shift_l);
     }
-    i32 cleared = f.new_reg();
-    f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", cleared, acc, clear_mask);
+
+    i32 cleared = 0;
+    if (use_128) {
+        i32 fm = f.new_reg();
+        f.body_buf.print("    %%v%d = const.i128 %d\n", fm, fmask);
+        i32 fms = fm;
+        if (shift_l > 0) {
+            fms = f.new_reg();
+            f.body_buf.print("    %%v%d = shl.i128 %%v%d, %d\n", fms, fm, shift_l);
+        }
+        i32 cm = f.new_reg();
+        f.body_buf.print("    %%v%d = xor.i128 %%v%d, -1\n", cm, fms);
+        cleared = f.new_reg();
+        f.body_buf.print("    %%v%d = and.i128 %%v%d, %%v%d\n", cleared, acc, cm);
+    } else {
+        u64 clear_mask = ~(fmask << shift_l);
+        cleared = f.new_reg();
+        f.body_buf.print("    %%v%d = and.i64 %%v%d, %d\n", cleared, acc, clear_mask);
+    }
+
     i32 merged = f.new_reg();
-    f.body_buf.print("    %%v%d = or.i64 %%v%d, %%v%d\n", merged, cleared, ins);
+    f.body_buf.print("    %%v%d = or.%s %%v%d, %%v%d\n", merged, wty, cleared, ins);
 
     // Store container bytes back
+    const char* vol = is_vol ? " [volatile]" : "";
     for (u32 i = 0; i < total_bytes; i++) {
         u32 sh_amt = f.ctx.is_big_endian ? ((total_bytes - 1 - i) * 8) : (i * 8);
         i32 piece = merged;
         if (sh_amt > 0) {
             piece = f.new_reg();
-            f.body_buf.print("    %%v%d = shr.i64 %%v%d, %d\n", piece, merged, sh_amt);
+            f.body_buf.print("    %%v%d = shr.%s %%v%d, %d\n", piece, wty, merged, sh_amt);
         }
         i32 b8 = f.new_reg();
         f.body_buf.print("    %%v%d = trunc.i8 %%v%d\n", b8, piece);
         i32 p = f.emit_ptr_offset(lval.reg, (i64)i);
-        f.body_buf.print("    store.i8 %%v%d, %%v%d, align 1\n", b8, p);
+        f.body_buf.print("    store.i8 %%v%d, %%v%d, align 1%s\n", b8, p, vol);
     }
 }
 
@@ -396,17 +464,7 @@ fn PirVal PirFunc.coerce_scalar(PirFunc* f, PirVal v, QualType dst_qt) {
             }
         }
     } else if (!src_ptr && dst_ptr) {
-        u32 ssz = f.ctx.type_size(v.qt);
-        i32 iv = v.reg;
-        if (ssz != (u32)f.ctx.ptr_bytes) {
-            iv = f.new_reg();
-            if (ssz < (u32)f.ctx.ptr_bytes) {
-                f.body_buf.print("    %%v%d = %s.%s %%v%d\n",
-                                 iv, type_is_signed(v.qt) ? "sext" : "zext", f.ctx.iptr_ty, v.reg);
-            } else {
-                f.body_buf.print("    %%v%d = trunc.%s %%v%d\n", iv, f.ctx.iptr_ty, v.reg);
-            }
-        }
+        i32 iv = f.emit_widen_to_iptr(v.reg, v.qt);
         r = f.new_reg();
         f.body_buf.print("    %%v%d = inttoptr.ptr %%v%d\n", r, iv);
     } else if (src_flt && dst_flt) {
@@ -450,7 +508,8 @@ fn void PirFunc.store_value_to_slot(PirFunc* f, i32 dst_ptr, QualType dst_qt, Pi
     if (type_is_aggregate(dst_qt)) {
         PirVal sa = f.to_addr(src);
         u32 al = align_override > 0 ? align_override : f.ctx.type_align(dst_qt);
-        f.emit_memcpy(dst_ptr, sa.reg, f.ctx.type_size(dst_qt), al);
+        if (sa.align_override > 0 && sa.align_override < al) al = sa.align_override;
+        f.emit_memmove(dst_ptr, sa.reg, f.ctx.type_size(dst_qt), al);
         return;
     }
     PirVal cv = f.coerce_scalar(src, dst_qt);
@@ -635,7 +694,8 @@ fn void PirFunc.emit_init_into_slot(PirFunc* f, i32 dst_ptr, QualType qt, const 
                     const FieldInitField* fif = fdi.getMemberInfo();
                     if (!fif || !fif.decl) continue;
                     i32 fp = f.emit_ptr_offset(dst_ptr, (i64)fif.offset);
-                    if (fif.is_bitfield) {
+                    PirBitfieldInfo bf = get_field_init_bitfield_info(fif);
+                    if (bf.is_bf) {
                         PirVal rv = f.emit_expr(fdi.getInit());
                         rv = f.coerce_scalar(rv, fif.decl.getType());
                         PirVal lv = {}
@@ -643,9 +703,9 @@ fn void PirFunc.emit_init_into_slot(PirFunc* f, i32 dst_ptr, QualType qt, const 
                         lv.qt = fif.decl.getType();
                         lv.is_addr = true;
                         lv.is_bf = true;
-                        lv.bf_bit_off = fif.bitfield_offset;
-                        lv.bf_bit_width = fif.bitfield_width;
-                        lv.bf_signed = fif.bitfield_signed != 0;
+                        lv.bf_bit_off = bf.bit_off;
+                        lv.bf_bit_width = bf.bit_width;
+                        lv.bf_signed = bf.is_signed;
                         f.emit_store_bitfield(lv, rv.reg, rv.qt);
                     } else {
                         u32 fal = field_al;
@@ -657,7 +717,8 @@ fn void PirFunc.emit_init_into_slot(PirFunc* f, i32 dst_ptr, QualType qt, const 
                 } else {
                     while (pos_idx < mcount) {
                         const StructMemberLayout* ml = &layout.members[pos_idx];
-                        if (ml.is_bitfield && (ml.bitfield_width == 0 || !members[pos_idx].getNameIdx())) {
+                        PirBitfieldInfo bf = get_member_bitfield_info(members[pos_idx], std.isUnion() ? nil : ml);
+                        if (bf.is_bf && (bf.bit_width == 0 || !members[pos_idx].getNameIdx())) {
                             pos_idx++;
                             continue;
                         }
@@ -666,8 +727,10 @@ fn void PirFunc.emit_init_into_slot(PirFunc* f, i32 dst_ptr, QualType qt, const 
                     if (pos_idx >= mcount) break;
                     Decl* m = members[pos_idx];
                     const StructMemberLayout* ml = &layout.members[pos_idx];
-                    i32 fp = f.emit_ptr_offset(dst_ptr, (i64)ml.offset);
-                    if (ml.is_bitfield) {
+                    u32 moff = std.isUnion() ? 0 : ml.offset;
+                    i32 fp = f.emit_ptr_offset(dst_ptr, (i64)moff);
+                    PirBitfieldInfo bf = get_member_bitfield_info(m, std.isUnion() ? nil : ml);
+                    if (bf.is_bf) {
                         PirVal rv = f.emit_expr(v);
                         rv = f.coerce_scalar(rv, m.getType());
                         PirVal lv = {}
@@ -675,14 +738,14 @@ fn void PirFunc.emit_init_into_slot(PirFunc* f, i32 dst_ptr, QualType qt, const 
                         lv.qt = m.getType();
                         lv.is_addr = true;
                         lv.is_bf = true;
-                        lv.bf_bit_off = ml.bitfield_offset;
-                        lv.bf_bit_width = ml.bitfield_width;
-                        lv.bf_signed = ml.bitfield_signed != 0;
+                        lv.bf_bit_off = bf.bit_off;
+                        lv.bf_bit_width = bf.bit_width;
+                        lv.bf_signed = bf.is_signed;
                         f.emit_store_bitfield(lv, rv.reg, rv.qt);
                     } else {
                         u32 fal = field_al;
                         u32 nat_al = f.ctx.type_align(m.getType());
-                        if (fal == 0 && nat_al > 1 && (ml.offset % nat_al) != 0) fal = 1;
+                        if (fal == 0 && nat_al > 1 && (moff % nat_al) != 0) fal = 1;
                         f.emit_init_into_slot(fp, m.getType(), v, fal);
                     }
                     pos_idx++;
@@ -720,13 +783,60 @@ fn void PirFunc.emit_var_decl_stmt(PirFunc* f, VarDecl* vd) {
     f.emit_init_into_slot(info.slot_reg, qt, ie);
 }
 
+fn bool stmt_has_goto_label(const Stmt* s) {
+    if (!s) return false;
+    switch (s.getKind()) {
+    case Label: {
+        const LabelStmt* ls = (const LabelStmt*)s;
+        if (ls.hasGoto()) return true;
+        return stmt_has_goto_label(ls.getStmt());
+    }
+    case Compound: {
+        CompoundStmt* c = (CompoundStmt*)s;
+        u32 count = c.getCount();
+        Stmt** stmts = c.getStmts();
+        for (u32 i = 0; i < count; i++) {
+            if (stmt_has_goto_label(stmts[i])) return true;
+        }
+        return false;
+    }
+    case If: {
+        const IfStmt* is = (const IfStmt*)s;
+        return stmt_has_goto_label(is.getThen()) || stmt_has_goto_label(is.getElse());
+    }
+    case While: {
+        const WhileStmt* w = (const WhileStmt*)s;
+        return stmt_has_goto_label(w.getBody());
+    }
+    case For: {
+        const ForStmt* fs = (const ForStmt*)s;
+        return stmt_has_goto_label(fs.getBody());
+    }
+    case Switch: {
+        SwitchStmt* sw = (SwitchStmt*)s;
+        u32 ncases = sw.getNumCases();
+        SwitchCase** cases = sw.getCases();
+        for (u32 i = 0; i < ncases; i++) {
+            u32 nstmts = cases[i].getNumStmts();
+            Stmt** stmts = cases[i].getStmts();
+            for (u32 j = 0; j < nstmts; j++) {
+                if (stmt_has_goto_label(stmts[j])) return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
 fn void PirFunc.emit_stmt(PirFunc* f, const Stmt* s) {
     if (!s) return;
     if (!f.block_live) {
-        // Still allow labels to revive control flow
-        if (s.getKind() != Label) return;
+        // Descend into statements containing a goto target label so nested labels are always emitted
+        if (!stmt_has_goto_label(s)) return;
     }
-    f.emit_loc(s.getLoc());
+    if (f.block_live) f.emit_loc(s.getLoc());
 
     switch (s.getKind()) {
     case Return: {
@@ -850,7 +960,7 @@ fn void PirFunc.emit_label_stmt(PirFunc* f, const LabelStmt* ls) {
     }
     const Stmt* inner = ls.getStmt();
     if (!inner) return;
-    if (!f.block_live) return;
+    if (!f.block_live && !stmt_has_goto_label(inner)) return;
     switch (inner.getKind()) {
     case For:
         f.emit_for_stmt((const ForStmt*)inner, name_idx);
@@ -873,8 +983,29 @@ fn void PirFunc.emit_if_stmt(PirFunc* f, const IfStmt* is) {
     const Stmt* then_s = is.getThen();
     const Stmt* else_s = is.getElse();
 
-    if (decl) f.emit_stmt(decl);
-    if (!f.block_live) return;
+    if (f.block_live && decl) f.emit_stmt(decl);
+    if (!f.block_live) {
+        i32 join_lbl = f.new_lbl();
+        bool need_join = false;
+        if (stmt_has_goto_label(then_s)) {
+            f.emit_stmt(then_s);
+            if (f.block_live) {
+                f.emit_jmp(join_lbl);
+                need_join = true;
+            }
+        }
+        if (stmt_has_goto_label(else_s)) {
+            f.emit_stmt(else_s);
+            if (f.block_live) {
+                f.emit_jmp(join_lbl);
+                need_join = true;
+            }
+        }
+        if (need_join) {
+            f.emit_label(join_lbl);
+        }
+        return;
+    }
 
     i32 then_lbl = f.new_lbl();
     i32 join_lbl = f.new_lbl();
@@ -902,7 +1033,7 @@ fn void PirFunc.emit_while_stmt(PirFunc* f, const WhileStmt* w, u32 label_name) 
     i32 body_lbl = f.new_lbl();
     i32 join_lbl = f.new_lbl();
 
-    f.emit_jmp(cond_lbl);
+    if (f.block_live) f.emit_jmp(cond_lbl);
     f.emit_label(cond_lbl);
 
     Stmt* cond = w.getCond();
@@ -933,15 +1064,15 @@ fn void PirFunc.emit_while_stmt(PirFunc* f, const WhileStmt* w, u32 label_name) 
 
 fn void PirFunc.emit_for_stmt(PirFunc* f, const ForStmt* fs, u32 label_name) {
     const Stmt* init_s = fs.getInit();
-    if (init_s) f.emit_stmt(init_s);
-    if (!f.block_live) return;
+    if (f.block_live && init_s) f.emit_stmt(init_s);
+    if (!f.block_live && !stmt_has_goto_label(fs.getBody())) return;
 
     i32 cond_lbl = f.new_lbl();
     i32 body_lbl = f.new_lbl();
     i32 cont_lbl = f.new_lbl();
     i32 join_lbl = f.new_lbl();
 
-    f.emit_jmp(cond_lbl);
+    if (f.block_live) f.emit_jmp(cond_lbl);
     f.emit_label(cond_lbl);
 
     Expr* cond = fs.getCond();
@@ -968,9 +1099,50 @@ fn void PirFunc.emit_for_stmt(PirFunc* f, const ForStmt* fs, u32 label_name) {
 }
 
 fn void PirFunc.emit_switch_stmt(PirFunc* f, const SwitchStmt* sw, u32 label_name) {
-    if (sw.hasDecl()) {
+    if (f.block_live && sw.hasDecl()) {
         f.emit_stmt(sw.getDecl());
-        if (!f.block_live) return;
+    }
+
+    u32 num_cases = sw.getNumCases();
+    SwitchCase** cases = ((SwitchStmt*)sw).getCases();
+
+    if (!f.block_live) {
+        if (!stmt_has_goto_label((const Stmt*)sw)) return;
+        i32 join_lbl = f.new_lbl();
+        i32* case_lbls = num_cases > 0 ? calloc(num_cases, sizeof(i32)) : nil;
+        for (u32 i = 0; i < num_cases; i++) case_lbls[i] = f.new_lbl();
+
+        f.push_scope(join_lbl, 0, label_name);
+        bool fallthrough_active = false;
+        for (u32 i = 0; i < num_cases; i++) {
+            SwitchCase* sc = cases[i];
+            u32 nstmts = sc.getNumStmts();
+            Stmt** stmts = sc.getStmts();
+            bool case_has_lbl = false;
+            for (u32 j = 0; j < nstmts; j++) {
+                if (stmt_has_goto_label(stmts[j])) { case_has_lbl = true; break; }
+            }
+            if (!fallthrough_active && !case_has_lbl) continue;
+            if (fallthrough_active) {
+                f.emit_label(case_lbls[i]);
+                fallthrough_active = false;
+            }
+            for (u32 j = 0; j < nstmts; j++) {
+                f.emit_stmt(stmts[j]);
+            }
+            if (f.block_live) {
+                if (sc.hasFallthrough() && i + 1 < num_cases) {
+                    f.emit_jmp(case_lbls[i + 1]);
+                    fallthrough_active = true;
+                } else {
+                    f.emit_jmp(join_lbl);
+                }
+            }
+        }
+        f.pop_scope();
+        free(case_lbls);
+        f.emit_label(join_lbl);
+        return;
     }
 
     Expr* cond = sw.getCond();
@@ -981,10 +1153,8 @@ fn void PirFunc.emit_switch_stmt(PirFunc* f, const SwitchStmt* sw, u32 label_nam
         cqt = ((const AlternateExpr*)cond).getGenerated().getType();
     }
     bool is_signed = type_is_signed(cqt);
+    u32 csz = f.ctx.type_size(cqt);
     const char* cty_str = f.ctx.scalar_type_str(cqt);
-
-    u32 num_cases = sw.getNumCases();
-    SwitchCase** cases = ((SwitchStmt*)sw).getCases();
 
     i32 join_lbl = f.new_lbl();
     i32 default_lbl = join_lbl;
@@ -1010,16 +1180,18 @@ fn void PirFunc.emit_switch_stmt(PirFunc* f, const SwitchStmt* sw, u32 label_nam
                 Value vlo = ast.evalExpr(re.getLHS());
                 Value vhi = ast.evalExpr(re.getRHS());
                 if (is_signed) {
-                    f.body_buf.print("        .range_s %d, %d, L%d\n", vlo.as_i64(), vhi.as_i64(), case_lbls[i]);
+                    f.body_buf.print("        .range_s %d, %d, L%d\n",
+                                     mask_signed_val(vlo, csz), mask_signed_val(vhi, csz), case_lbls[i]);
                 } else {
-                    f.body_buf.print("        .range_u %d, %d, L%d\n", vlo.as_u64(), vhi.as_u64(), case_lbls[i]);
+                    f.body_buf.print("        .range_u %d, %d, L%d\n",
+                                     mask_unsigned_val(vlo, csz), mask_unsigned_val(vhi, csz), case_lbls[i]);
                 }
             } else {
                 Value v = ast.evalExpr(ce);
                 if (is_signed) {
-                    f.body_buf.print("        .case %d, L%d\n", v.as_i64(), case_lbls[i]);
+                    f.body_buf.print("        .case %d, L%d\n", mask_signed_val(v, csz), case_lbls[i]);
                 } else {
-                    f.body_buf.print("        .case %d, L%d\n", v.as_u64(), case_lbls[i]);
+                    f.body_buf.print("        .case %d, L%d\n", mask_unsigned_val(v, csz), case_lbls[i]);
                 }
             }
         }

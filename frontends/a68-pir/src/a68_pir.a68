@@ -206,6 +206,21 @@ PROC b_nl = (INT bid) VOID:
 PROC p_alignup = (INT v, a) INT:
     IF a <= 1 THEN v ELSE ((v + a - 1) OVER a) * a FI;
 
+PROC p_put_ptr_ity = (INT bid) VOID:
+    IF p_ptrsz = 2 THEN b_puts(bid, "i16")
+    ELIF p_ptrsz = 4 THEN b_puts(bid, "i32")
+    ELSE b_puts(bid, "i64")
+    FI;
+
+PROC p_nlgoto_base = INT:
+    IF p_ptrsz = 2 THEN 4096 ELSE 174587904 FI;
+
+PROC p_clamp_al = (INT al) INT:
+    IF al <= 0 THEN 1
+    ELIF p_ptrsz > 0 ANDTH al > p_ptrsz THEN p_ptrsz
+    ELSE al
+    FI;
+
 PROC p_copy_vec = (VECTOR[]CHAR src) REF VECTOR[]CHAR:
 BEGIN
     INT n = UPB src;
@@ -1413,7 +1428,7 @@ BEGIN
     IF NOT p_term THEN
         b_puts(b_entry, "    %v"); b_puti(b_entry, v);
         b_puts(b_entry, " = alloca "); b_puts(b_entry, ty);
-        b_puts(b_entry, ", align "); b_puti(b_entry, IF al > 0 THEN al ELSE 1 FI); b_nl(b_entry)
+        b_puts(b_entry, ", align "); b_puti(b_entry, p_clamp_al(al)); b_nl(b_entry)
     FI;
     v
 END;
@@ -2046,8 +2061,9 @@ PROC p_goto = (INT ln_in) VOID:
 IF NOT p_term THEN
     INT ln = p_lab_canon(ln_in);
     IF ln >= 0 ANDTH ln < p_maxlab ANDTH def OF p_labs[ln + 1] ANDTH ownr OF p_labs[ln + 1] /= p_curr THEN
-        INT ct = p_ci64(174587904 + ln);
-        INT ep = p_newv;
+        INT ct = p_newv, ep = p_newv;
+        b_puts(b_body, "    %v"); b_puti(b_body, ct); b_puts(b_body, " = const.");
+        p_put_ptr_ity(b_body); b_puts(b_body, " "); b_puti(b_body, p_nlgoto_base + ln); b_nl(b_body);
         b_puts(b_body, "    %v"); b_puti(b_body, ep); b_puts(b_body, " = inttoptr.ptr %v"); b_puti(b_body, ct); b_nl(b_body);
         b_puts(b_body, "    resume %v"); b_puti(b_body, ep); b_nl(b_body);
         p_set_term
@@ -5443,11 +5459,13 @@ BEGIN
         b_puts(b_body, "L"); b_puti(b_body, p_unwl); b_putl(b_body, " (%exn: ptr):");
         INT tagi = p_newv, lrethrow = p_newl;
         p_mark_live(lrethrow);
-        b_puts(b_body, "    %v"); b_puti(b_body, tagi); b_putl(b_body, " = ptrtoint.i64 %exn");
-        b_puts(b_body, "    switch.i64 %v"); b_puti(b_body, tagi); b_puts(b_body, ", L"); b_puti(b_body, lrethrow); b_nl(b_body);
+        b_puts(b_body, "    %v"); b_puti(b_body, tagi); b_puts(b_body, " = ptrtoint.");
+        p_put_ptr_ity(b_body); b_putl(b_body, " %exn");
+        b_puts(b_body, "    switch."); p_put_ptr_ity(b_body);
+        b_puts(b_body, " %v"); b_puti(b_body, tagi); b_puts(b_body, ", L"); b_puti(b_body, lrethrow); b_nl(b_body);
         FOR k TO nnllabs OF ri DO
             INT ln = (nllabs OF ri)[k];
-            b_puts(b_body, "        .case "); b_puti(b_body, 174587904 + ln); b_puts(b_body, ", L_u"); b_puti(b_body, ln); b_nl(b_body)
+            b_puts(b_body, "        .case "); b_puti(b_body, p_nlgoto_base + ln); b_puts(b_body, ", L_u"); b_puti(b_body, ln); b_nl(b_body)
         OD;
         b_putl(b_body, "    .endswitch");
         p_set_term;
@@ -5509,16 +5527,20 @@ BEGIN
 
     { Allocate frame only if routine has nested children (matches p_prescan!) }
     IF hasch OF ri THEN
+        INT fral = p_clamp_al(8);
         IF heapfr OF ri THEN
             INT est := p_ptrsz;
+            INT maxal := fral;
             FOR k TO nfdecs OF ri DO
                 INT uid = (fdecs OF ri)[k];
                 INT sm = p_store_mode(iddtp OF p_ids[uid], mode OF p_ids[uid]);
                 INT sz := p_msize(sm), al := p_malign(sm);
                 IF sz <= 0 THEN sz := 1; al := 1 FI;
+                IF al > maxal THEN maxal := al FI;
                 est := p_alignup(est, al) + sz
             OD;
-            est := p_alignup(est, 8);
+            IF p_ptrsz = 2 ANDTH maxal > 2 THEN maxal := 2 FI;
+            est := p_alignup(est, maxal);
             INT cs = p_newv, fp = p_newv;
             b_puts(b_entry, "    %v"); b_puti(b_entry, cs); b_puts(b_entry, " = const.i64 "); b_puti(b_entry, est); b_nl(b_entry);
             b_puts(b_entry, "    %v"); b_puti(b_entry, fp); b_puts(b_entry, " = call @__a68_alloc_zero(%v");
@@ -5527,7 +5549,7 @@ BEGIN
         ELSE
             INT fp = p_newv;
             b_puts(b_entry, "    %v"); b_puti(b_entry, fp); b_puts(b_entry, " = alloca @__a68_fr_");
-            b_puti(b_entry, ridx); b_putl(b_entry, ", align 8");
+            b_puti(b_entry, ridx); b_puts(b_entry, ", align "); b_puti(b_entry, fral); b_nl(b_entry);
             p_frptr := fp
         FI;
         { Store incoming static link %__env into frame field 0 }

@@ -9,7 +9,7 @@
 .proc extern @memcmp (ptr, ptr, i64) : i32, cc "c", signext
 .proc extern @abort () : void, cc "c"
 
-.proc export @"rt.abort" (%path: ptr, %line: i64, %col: i64, %msg: byval(@__hare_str)) : void, cc "c"
+.proc export @"rt.abort" (%path: ptr, %line: i64, %col: i64, %msg: byval(@__hare_str) noalias) : void, cc "c"
 entry:
     call @abort()
     trap
@@ -53,7 +53,7 @@ entry:
     ret
 .endproc
 
-.proc export @"rt.strcmp" (%a: byval(@__hare_str), %b: byval(@__hare_str)) : i8, cc "c", zeroext
+.proc export @"rt.strcmp" (%a: byval(@__hare_str) noalias, %b: byval(@__hare_str) noalias) : i8, cc "c", zeroext
 entry:
     %al_p = ptr_add.i64 %a, 8
     %bl_p = ptr_add.i64 %b, 8
@@ -148,13 +148,18 @@ halve (%c: i64):
     %hc = shr.i64 %c, 1
     jmp shrink_loop(%hc)
 finish (%c2: i64):
-    %nc = shl.i64 %c2, 1
+    %shl_ovf = cmp_gt_u.i64 %c2, 9223372036854775807
+    br %shl_ovf, done, finish_double(%c2)
+finish_double (%c3: i64):
+    %nc = shl.i64 %c3, 1
     %noshrink = cmp_ge_u.i64 %nc, %cap0
     br %noshrink, done, apply(%nc)
 apply (%ac: i64):
-    %bytes = mul.i64 %ac, %membsz
-    %bz = cmp_eq.i64 %bytes, 0
-    br %bz, free_empty(%ac), do_realloc(%ac, %bytes)
+    %bytes, %mul_ovf = mul_ovf_u.i64 %ac, %membsz
+    br %mul_ovf, done, check_zero(%ac, %bytes)
+check_zero (%zc: i64, %zb: i64):
+    %bz = cmp_eq.i64 %zb, 0
+    br %bz, free_empty(%zc), do_realloc(%zc, %zb)
 free_empty (%fc: i64):
     %old0 = load.ptr %s, align 8
     call @free(%old0)

@@ -3,22 +3,19 @@
 
 # Makefile for hare-pir: Zero-upstream-edits Hare checked-AST -> PIR v1.0.0 backend
 # Links directly against unmodified upstream harec's 13 pure frontend files (zero QBE code).
+include ../common/host_target.mk
+
 ROOT          := $(abspath ../..)
-PIRC          := $(ROOT)/build/pirc
+PIRC          ?= $(ROOT)/build/pirc
 
 HAREC_REPO    ?= https://git.sr.ht/~sircmpwn/harec
 HAREC_VERSION ?= 0.26.3
 
-HOST_ARCH     := $(shell uname -m)
-HOST_OS       := $(shell uname -s)
-
-ifeq ($(HOST_ARCH),arm64)
+ifeq ($(TRIPLE_ARCH),aarch64)
   HAREC_DEFAULT_ARCH := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  HAREC_DEFAULT_ARCH := aarch64
-else ifeq ($(HOST_ARCH),riscv64)
+else ifeq ($(TRIPLE_ARCH),riscv64)
   HAREC_DEFAULT_ARCH := riscv64
-else ifeq ($(HOST_ARCH),ppc64le)
+else ifeq ($(TRIPLE_ARCH),ppc64le)
   HAREC_DEFAULT_ARCH := ppc64le
 else
   HAREC_DEFAULT_ARCH := x86_64
@@ -77,7 +74,7 @@ UPSTREAM_SRCS := \
 UPSTREAM_OBJS := $(patsubst %.c,$(UPSTREAM_OBJ)/%.o,$(UPSTREAM_SRCS))
 
 BRIDGE_SRCS   := src/main.c src/pir_writer.c src/pir_types.c src/gen_pir.c
-BRIDGE_HDRS   := src/pir_writer.h src/pir_types.h src/gen_pir.h
+BRIDGE_HDRS   := src/pir_writer.h src/pir_types.h src/gen_pir.h ../common/pir_bridge_common.h
 BRIDGE_OBJS   := $(patsubst src/%.c,$(BRIDGE_OBJ)/%.o,$(BRIDGE_SRCS))
 
 .PHONY: all clean distclean upstream test
@@ -104,6 +101,11 @@ $(BIN): $(UPSTREAM_OBJS) $(BRIDGE_OBJS) | bin
 	@echo "[hare-pir] Linking hare-pir against unmodified upstream harec $(HAREC_VERSION) frontend..."
 	$(CC) $(LDFLAGS) -o $@.tmp $(UPSTREAM_OBJS) $(BRIDGE_OBJS) $(LIBS)
 	@mv -f $@.tmp $@
+
+test: $(BIN)
+	PIRC="$(PIRC)" HARE_PIR="$(abspath $(BIN))" bash "$(ROOT)/tests/hare/run_hare_tests.sh"
+	PIRC="$(PIRC)" HARE_PIR="$(abspath $(BIN))" bash tests/run_regressions.sh
+	PIRC="$(PIRC)" HARE_PIR="$(abspath $(BIN))" bash tests/run_a5a_regressions.sh
 
 clean:
 	rm -rf bin $(OBJ_DIR) build/rt_cache build/test_out

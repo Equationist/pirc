@@ -3,21 +3,23 @@
  * SPDX-License-Identifier: MIT
  *
  * ISO/IEC 7185 Standard Pascal runtime for p5-pir (Pascal-P5 -> PIR v1.0.0).
- * Strict C99, zero external dependencies beyond libc/libm.
+ * Strict C99 built on the PIR Platform Abstraction Layer (runtime/pir_os.h
+ * and runtime/pir_rt_bufio.h), zero direct OS/POSIX or FILE* calls.
  *
  * Serves both:
  *   1. Stage 1 pure-PML bootstrap of pcom.pas (boot/pascal.pml)
  *   2. All user Pascal programs and self-hosted Stage 2/3 pcom compiled by p5-pir
  */
 
-#include <ctype.h>
-#include <errno.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../../runtime/pir_rt_bufio.h"
 
 /* ========================================================================= */
 /* Error / Trap Reporting                                                    */
@@ -26,9 +28,21 @@
 void __p5_trap(const char *msg);
 void __p5_trap_code(int64_t code);
 
+static void p5_stderr_write(const char *s, size_t len) {
+    if (len > 0) {
+        (void)__pir_os_fd_write(PIR_FD_STDERR, s, (int64_t)len);
+    }
+}
+
+static void p5_stderr_puts(const char *s) {
+    if (s) p5_stderr_write(s, strlen(s));
+}
+
 void __p5_trap(const char *msg) {
-    fprintf(stderr, "*** P5 runtime error: %s\n", msg ? msg : "fault");
-    exit(1);
+    p5_stderr_puts("*** P5 runtime error: ");
+    p5_stderr_puts(msg ? msg : "fault");
+    p5_stderr_write("\n", 1);
+    __pir_os_exit(1);
 }
 
 void __p5_trap_code(int64_t code) {
@@ -106,11 +120,10 @@ typedef enum {
 } P5FileState;
 
 typedef struct {
-    FILE *fp;
+    PirBufFile bf;
     const uint8_t *owner_var; /* owning Pascal file variable address (for slot reuse) */
     P5FileState state;
     bool is_binary;
-    bool owned;       /* true if we opened it (should fclose on reopen/exit) */
     bool has_la;      /* text lookahead valid */
     bool la_eof;      /* text EOF reached */
     bool la_eoln;     /* text current lookahead is end-of-line */
@@ -128,22 +141,28 @@ static uint8_t *g_globals_base = NULL;
 void __p5_init(uint8_t *globals_base, int64_t globals_size);
 void __p5_fini(void);
 
+static void p5_slot_clear(P5FileSlot *s) {
+    memset(s, 0, sizeof(*s));
+    pir_bf_init_fd(&s->bf, -1, 0);
+}
+
 static void p5_ensure_init(void) {
     if (g_inited) return;
     g_inited = true;
-    memset(g_files, 0, sizeof(g_files));
+    for (int i = 0; i < P5_MAX_FILES; i++) {
+        p5_slot_clear(&g_files[i]);
+    }
     /* Standard input (lazy read) */
-    g_files[P5_LFN_INPUT].fp = stdin;
+    pir_bf_init_fd(&g_files[P5_LFN_INPUT].bf, PIR_FD_STDIN, 0);
     g_files[P5_LFN_INPUT].state = P5_FREAD;
-    g_files[P5_LFN_INPUT].owned = false;
     g_files[P5_LFN_INPUT].last_was_eoln = true;
     /* Standard output */
-    g_files[P5_LFN_OUTPUT].fp = stdout;
+    pir_bf_init_fd(&g_files[P5_LFN_OUTPUT].bf, PIR_FD_STDOUT, 0);
     g_files[P5_LFN_OUTPUT].state = P5_FWRITE;
-    g_files[P5_LFN_OUTPUT].owned = false;
     /* prd and prr stay closed until reset/rewrite (or lazy open on use) */
     g_files[P5_LFN_PRD].state = P5_FCLOSED;
     g_files[P5_LFN_PRR].state = P5_FCLOSED;
+    (void)__pir_os_atexit(__p5_fini);
 }
 
 void __p5_init(uint8_t *globals_base, int64_t globals_size) {
@@ -160,19 +179,17 @@ void __p5_init(uint8_t *globals_base, int64_t globals_size) {
         if (globals_size >= 5) globals_base[4] = P5_LFN_PRD;
         if (globals_size >= 7) globals_base[6] = P5_LFN_PRR;
     }
-    atexit(__p5_fini);
 }
 
 void __p5_fini(void) {
+    if (!g_inited) return;
     for (int i = 1; i < P5_MAX_FILES; i++) {
-        if (g_files[i].fp) {
+        if (g_files[i].bf.fd >= 0) {
             if (g_files[i].state == P5_FWRITE) {
-                fflush(g_files[i].fp);
+                (void)pir_bf_flush(&g_files[i].bf);
             }
-            if (g_files[i].owned) {
-                fclose(g_files[i].fp);
-                g_files[i].fp = NULL;
-                g_files[i].owned = false;
+            if (g_files[i].bf.owned) {
+                (void)pir_bf_close(&g_files[i].bf);
                 g_files[i].state = P5_FCLOSED;
             }
         }
@@ -187,8 +204,8 @@ static int p5_get_lfn(uint8_t *f) {
     if (lfn == 0) {
         for (int i = 5; i < g_next_lfn; i++) {
             if (g_files[i].owner_var == f) {
-                if (g_files[i].fp && g_files[i].owned) {
-                    fclose(g_files[i].fp);
+                if (g_files[i].bf.fd >= 0 && g_files[i].bf.owned) {
+                    (void)pir_bf_close(&g_files[i].bf);
                 }
                 lfn = i;
                 break;
@@ -201,7 +218,7 @@ static int p5_get_lfn(uint8_t *f) {
             lfn = g_next_lfn++;
         }
         f[0] = (uint8_t)lfn;
-        memset(&g_files[lfn], 0, sizeof(g_files[lfn]));
+        p5_slot_clear(&g_files[lfn]);
         g_files[lfn].owner_var = f;
     }
     if (lfn < 1 || lfn >= P5_MAX_FILES) {
@@ -212,23 +229,23 @@ static int p5_get_lfn(uint8_t *f) {
 
 static void p5_text_prime(P5FileSlot *s) {
     if (s->has_la) return;
-    if (!s->fp) {
+    if (s->bf.fd < 0) {
         s->has_la = true;
         s->la_eof = true;
         s->la_eoln = false;
         s->la_ch = ' ';
         return;
     }
-    int c = fgetc(s->fp);
+    int32_t c = pir_bf_getc(&s->bf);
     if (c == '\r') {
-        int next = fgetc(s->fp);
-        if (next != '\n' && next != EOF) {
-            ungetc(next, s->fp);
+        int32_t next = pir_bf_getc(&s->bf);
+        if (next != '\n' && next >= 0) {
+            (void)pir_bf_ungetc(&s->bf, next);
         }
         c = '\n';
     }
     s->has_la = true;
-    if (c == EOF) {
+    if (c < 0) {
         if (!s->last_was_eoln) {
             /* ISO 7185 §6.4.3.5: every non-empty text line ends with eoln before eof */
             s->last_was_eoln = true;
@@ -263,35 +280,56 @@ static void p5_text_reset_la(P5FileSlot *s) {
     s->la_ch = ' ';
 }
 
+static char *p5_getenv_dup(const char *name) {
+    int64_t n = __pir_os_getenv(name, NULL, 0);
+    if (n <= 0) return NULL;
+    char *buf = (char *)__pir_os_alloc(n + 1);
+    if (!buf) __p5_trap("out of memory");
+    int64_t n2 = __pir_os_getenv(name, buf, n + 1);
+    if (n2 <= 0) {
+        __pir_os_free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 static void p5_open_prd(P5FileSlot *s) {
-    if (s->fp && s->owned) {
-        fclose(s->fp);
-        s->fp = NULL;
+    if (s->bf.fd >= 0 && s->bf.owned) {
+        (void)pir_bf_close(&s->bf);
     }
-    const char *path = getenv("P5_PRD");
-    if (!path || !path[0]) path = "prd";
-    s->fp = fopen(path, "rb");
-    if (!s->fp) {
-        fprintf(stderr, "*** P5 runtime error: cannot open prd '%s': %s\n", path, strerror(errno));
-        exit(1);
+    char *env_path = p5_getenv_dup("P5_PRD");
+    const char *path = env_path ? env_path : "prd";
+    int32_t rc = pir_bf_open(&s->bf, path, PIR_O_RDONLY, 0);
+    if (rc < 0) {
+        char ebuf[128];
+        p5_stderr_puts("*** P5 runtime error: cannot open prd '");
+        p5_stderr_puts(path);
+        int en = snprintf(ebuf, sizeof(ebuf), "' (err=%d)\n", (int)rc);
+        if (en > 0) p5_stderr_write(ebuf, (size_t)en);
+        __pir_os_free(env_path);
+        __pir_os_exit(1);
     }
-    s->owned = true;
+    __pir_os_free(env_path);
     p5_text_reset_la(s);
 }
 
 static void p5_open_prr(P5FileSlot *s) {
-    if (s->fp && s->owned) {
-        fclose(s->fp);
-        s->fp = NULL;
+    if (s->bf.fd >= 0 && s->bf.owned) {
+        (void)pir_bf_close(&s->bf);
     }
-    const char *path = getenv("P5_PRR");
-    if (!path || !path[0]) path = "prr";
-    s->fp = fopen(path, "wb");
-    if (!s->fp) {
-        fprintf(stderr, "*** P5 runtime error: cannot open prr '%s': %s\n", path, strerror(errno));
-        exit(1);
+    char *env_path = p5_getenv_dup("P5_PRR");
+    const char *path = env_path ? env_path : "prr";
+    int32_t rc = pir_bf_open(&s->bf, path, PIR_O_WRONLY | PIR_O_CREAT | PIR_O_TRUNC, 0666);
+    if (rc < 0) {
+        char ebuf[128];
+        p5_stderr_puts("*** P5 runtime error: cannot open prr '");
+        p5_stderr_puts(path);
+        int en = snprintf(ebuf, sizeof(ebuf), "' (err=%d)\n", (int)rc);
+        if (en > 0) p5_stderr_write(ebuf, (size_t)en);
+        __pir_os_free(env_path);
+        __pir_os_exit(1);
     }
-    s->owned = true;
+    __pir_os_free(env_path);
     s->state = P5_FWRITE;
     s->is_binary = false;
     s->has_la = false;
@@ -358,15 +396,13 @@ void __p5_rsf(uint8_t *f) {
     if (lfn == P5_LFN_OUTPUT || lfn == P5_LFN_PRR) {
         __p5_trap("reset on output file");
     }
-    if (!s->fp) {
-        s->fp = tmpfile();
-        if (!s->fp) __p5_trap("tmpfile failed");
-        s->owned = true;
+    if (s->bf.fd < 0) {
+        if (pir_bf_open_temp(&s->bf) != PIR_OK) __p5_trap("temp file open failed");
     } else {
         if (s->state == P5_FWRITE) {
-            fflush(s->fp);
+            (void)pir_bf_flush(&s->bf);
         }
-        rewind(s->fp);
+        if (pir_bf_seek(&s->bf, 0, PIR_SEEK_SET) < 0) __p5_trap("file rewind failed");
     }
     p5_text_reset_la(s);
 }
@@ -385,12 +421,10 @@ void __p5_rwf(uint8_t *f) {
     if (lfn == P5_LFN_INPUT || lfn == P5_LFN_PRD) {
         __p5_trap("rewrite on input file");
     }
-    if (s->fp && s->owned) {
-        fclose(s->fp);
+    if (s->bf.fd >= 0 && s->bf.owned) {
+        (void)pir_bf_close(&s->bf);
     }
-    s->fp = tmpfile();
-    if (!s->fp) __p5_trap("tmpfile failed");
-    s->owned = true;
+    if (pir_bf_open_temp(&s->bf) != PIR_OK) __p5_trap("temp file open failed");
     s->state = P5_FWRITE;
     s->is_binary = false;
     s->has_la = false;
@@ -408,7 +442,7 @@ void __p5_get(uint8_t *f) {
 
 void __p5_put(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
-    fputc((int)f[1], s->fp);
+    (void)pir_bf_putc(&s->bf, (int32_t)f[1]);
 }
 
 void __p5_fbv(uint8_t *f) {
@@ -477,17 +511,17 @@ void __p5_rln(uint8_t *f) {
 
 void __p5_wln(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
-    fputc('\n', s->fp);
+    (void)pir_bf_putc(&s->bf, '\n');
 }
 
 void __p5_pag(uint8_t *f) {
     P5FileSlot *s = p5_require_text_write(f);
-    fputc('\f', s->fp);
+    (void)pir_bf_putc(&s->bf, '\f');
 }
 
-static void p5_write_rep(FILE *fp, int ch, int64_t count) {
+static void p5_write_rep(PirBufFile *bf, int32_t ch, int64_t count) {
     for (int64_t i = 0; i < count; i++) {
-        fputc(ch, fp);
+        (void)pir_bf_putc(bf, ch);
     }
 }
 
@@ -499,16 +533,16 @@ void __p5_wri(uint8_t *f, int64_t v, int64_t w) {
     if (n < 0) return;
     int64_t len = (int64_t)n;
     if (w > len) {
-        p5_write_rep(s->fp, ' ', w - len);
+        p5_write_rep(&s->bf, ' ', w - len);
     }
-    fwrite(buf, 1, (size_t)n, s->fp);
+    (void)pir_bf_write(&s->bf, buf, len);
 }
 
 void __p5_wrc(uint8_t *f, int64_t c, int64_t w) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
-    p5_write_rep(s->fp, ' ', w - 1);
-    fputc((int)(c & 0xFF), s->fp);
+    p5_write_rep(&s->bf, ' ', w - 1);
+    (void)pir_bf_putc(&s->bf, (int32_t)(c & 0xFF));
 }
 
 void __p5_wrb(uint8_t *f, int64_t b, int64_t w) {
@@ -517,10 +551,10 @@ void __p5_wrb(uint8_t *f, int64_t b, int64_t w) {
     const char *txt = b ? "true" : "false";
     int64_t len = b ? 4 : 5;
     if (w > len) {
-        p5_write_rep(s->fp, ' ', w - len);
-        fwrite(txt, 1, (size_t)len, s->fp);
+        p5_write_rep(&s->bf, ' ', w - len);
+        (void)pir_bf_write(&s->bf, txt, len);
     } else {
-        fwrite(txt, 1, (size_t)w, s->fp);
+        (void)pir_bf_write(&s->bf, txt, w);
     }
 }
 
@@ -528,10 +562,10 @@ void __p5_wrs(uint8_t *f, const uint8_t *str, int64_t w, int64_t l) {
     P5FileSlot *s = p5_require_text_write(f);
     if (w < 1) __p5_trap("write width < 1");
     if (w > l) {
-        p5_write_rep(s->fp, ' ', w - l);
-        if (l > 0) fwrite(str, 1, (size_t)l, s->fp);
+        p5_write_rep(&s->bf, ' ', w - l);
+        if (l > 0) (void)pir_bf_write(&s->bf, str, l);
     } else {
-        if (w > 0) fwrite(str, 1, (size_t)w, s->fp);
+        if (w > 0) (void)pir_bf_write(&s->bf, str, w);
     }
 }
 
@@ -548,19 +582,21 @@ void __p5_wrr(uint8_t *f, double r, int64_t w) {
     if (n < 0) return;
     char *ep = strchr(buf, 'e');
     if (ep && (ep[1] == '+' || ep[1] == '-')) {
-        size_t mant_len = (size_t)(ep - buf);
+        int64_t mant_len = (int64_t)(ep - buf);
         int exp_val = atoi(ep + 2);
-        fwrite(buf, 1, mant_len, s->fp);
+        (void)pir_bf_write(&s->bf, buf, mant_len);
         if (prec64 > 17) {
-            p5_write_rep(s->fp, '0', prec64 - 17);
+            p5_write_rep(&s->bf, '0', prec64 - 17);
         }
-        fprintf(s->fp, "e%c%03d", ep[1], exp_val);
+        char ebuf[32];
+        int en = snprintf(ebuf, sizeof(ebuf), "e%c%03d", ep[1], exp_val);
+        if (en > 0) (void)pir_bf_write(&s->bf, ebuf, (int64_t)en);
     } else {
         int64_t len = (int64_t)strlen(buf);
         if (w > len) {
-            p5_write_rep(s->fp, ' ', w - len);
+            p5_write_rep(&s->bf, ' ', w - len);
         }
-        fwrite(buf, 1, (size_t)len, s->fp);
+        (void)pir_bf_write(&s->bf, buf, len);
     }
 }
 
@@ -578,11 +614,11 @@ void __p5_wrf(uint8_t *f, double r, int64_t w, int64_t frac) {
     if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
     int64_t pad = (w > (int64_t)n) ? (w - (int64_t)n) : 0;
     if (pad > extra_zeros) {
-        p5_write_rep(s->fp, ' ', pad - extra_zeros);
+        p5_write_rep(&s->bf, ' ', pad - extra_zeros);
     }
-    fwrite(buf, 1, (size_t)n, s->fp);
+    (void)pir_bf_write(&s->bf, buf, (int64_t)n);
     if (extra_zeros > 0) {
-        p5_write_rep(s->fp, '0', extra_zeros);
+        p5_write_rep(&s->bf, '0', extra_zeros);
     }
 }
 
@@ -655,19 +691,19 @@ typedef struct {
 static void p5_dynbuf_push(P5DynBuf *b, char c) {
     if (b->len + 1 >= b->cap) {
         size_t ncap = b->cap * 2;
-        if (ncap <= b->cap) {
-            free(b->heap);
+        if (ncap <= b->cap || ncap > (size_t)INT64_MAX) {
+            __pir_os_free(b->heap);
             __p5_trap("real input too long");
         }
         char *nb;
         if (b->heap) {
-            nb = (char *)realloc(b->heap, ncap);
+            nb = (char *)__pir_os_realloc(b->heap, (int64_t)ncap);
         } else {
-            nb = (char *)malloc(ncap);
+            nb = (char *)__pir_os_alloc((int64_t)ncap);
             if (nb) memcpy(nb, b->data, b->len);
         }
         if (!nb) {
-            free(b->heap);
+            __pir_os_free(b->heap);
             __p5_trap("out of memory");
         }
         b->heap = nb;
@@ -693,7 +729,7 @@ void __p5_rdr(uint8_t *f, void *dst) {
         p5_text_prime(s);
     }
     if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
-        free(buf.heap);
+        __pir_os_free(buf.heap);
         __p5_trap("invalid real format");
     }
     while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
@@ -706,7 +742,7 @@ void __p5_rdr(uint8_t *f, void *dst) {
         s->has_la = false;
         p5_text_prime(s);
         if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
-            free(buf.heap);
+            __pir_os_free(buf.heap);
             __p5_trap("invalid real format");
         }
         while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
@@ -725,7 +761,7 @@ void __p5_rdr(uint8_t *f, void *dst) {
             p5_text_prime(s);
         }
         if (s->la_eof || s->la_ch < '0' || s->la_ch > '9') {
-            free(buf.heap);
+            __pir_os_free(buf.heap);
             __p5_trap("invalid real format");
         }
         while (!s->la_eof && s->la_ch >= '0' && s->la_ch <= '9') {
@@ -735,11 +771,9 @@ void __p5_rdr(uint8_t *f, void *dst) {
         }
     }
     buf.data[buf.len] = '\0';
-    errno = 0;
     double r = strtod(buf.data, NULL);
-    int saved_errno = errno;
-    free(buf.heap);
-    if (!isfinite(r) || (saved_errno == ERANGE && fabs(r) == HUGE_VAL)) {
+    __pir_os_free(buf.heap);
+    if (!isfinite(r) || fabs(r) == HUGE_VAL) {
         __p5_trap("real input overflow");
     }
     memcpy(dst, &r, sizeof(r));
@@ -799,11 +833,11 @@ static P5FileSlot *p5_require_bin_write(uint8_t *f) {
 void __p5_rsb(uint8_t *f) {
     int lfn = p5_get_lfn(f);
     P5FileSlot *s = &g_files[lfn];
-    if (!s->fp) __p5_trap("cannot reset unopened binary file");
+    if (s->bf.fd < 0) __p5_trap("cannot reset unopened binary file");
     if (s->state == P5_FWRITE) {
-        fflush(s->fp);
+        (void)pir_bf_flush(&s->bf);
     }
-    rewind(s->fp);
+    if (pir_bf_seek(&s->bf, 0, PIR_SEEK_SET) < 0) __p5_trap("binary file rewind failed");
     s->state = P5_FREAD;
     s->is_binary = true;
     s->bin_buf = false;
@@ -813,10 +847,8 @@ void __p5_rsb(uint8_t *f) {
 void __p5_rwb(uint8_t *f) {
     int lfn = p5_get_lfn(f);
     P5FileSlot *s = &g_files[lfn];
-    if (s->fp && s->owned) fclose(s->fp);
-    s->fp = tmpfile();
-    if (!s->fp) __p5_trap("tmpfile failed");
-    s->owned = true;
+    if (s->bf.fd >= 0 && s->bf.owned) (void)pir_bf_close(&s->bf);
+    if (pir_bf_open_temp(&s->bf) != PIR_OK) __p5_trap("temp file open failed");
     s->state = P5_FWRITE;
     s->is_binary = true;
     s->bin_buf = false;
@@ -830,8 +862,8 @@ void __p5_fvb(uint8_t *f, int64_t elem_size) {
         __p5_trap("binary file not open");
     }
     if (s->state == P5_FREAD && !s->bin_buf) {
-        size_t n = fread(f + 1, 1, (size_t)elem_size, s->fp);
-        if (n < (size_t)elem_size) {
+        int64_t n = pir_bf_read(&s->bf, f + 1, elem_size);
+        if (n < elem_size) {
             s->bin_eof = true;
             __p5_trap("end of binary file");
         }
@@ -846,8 +878,8 @@ void __p5_gbf(uint8_t *f, int64_t elem_size) {
     if (s->bin_buf) {
         s->bin_buf = false;
     } else {
-        size_t n = fread(f + 1, 1, (size_t)elem_size, s->fp);
-        if (n < (size_t)elem_size) {
+        int64_t n = pir_bf_read(&s->bf, f + 1, elem_size);
+        if (n < elem_size) {
             s->bin_eof = true;
             __p5_trap("end of binary file on get");
         }
@@ -857,7 +889,7 @@ void __p5_gbf(uint8_t *f, int64_t elem_size) {
 void __p5_pbf(uint8_t *f, int64_t elem_size) {
     P5FileSlot *s = p5_require_bin_write(f);
     if (!s->bin_buf) __p5_trap("binary file buffer undefined on put");
-    if (fwrite(f + 1, 1, (size_t)elem_size, s->fp) != (size_t)elem_size) {
+    if (pir_bf_write(&s->bf, f + 1, elem_size) != elem_size) {
         __p5_trap("binary write failed");
     }
     s->bin_buf = false;
@@ -869,18 +901,18 @@ int64_t __p5_efb(uint8_t *f) {
     if (s->state == P5_FWRITE) return 1;
     if (s->state != P5_FREAD) __p5_trap("binary file not open");
     if (s->bin_buf) return 0;
-    int c = fgetc(s->fp);
-    if (c == EOF) {
+    int32_t c = pir_bf_getc(&s->bf);
+    if (c < 0) {
         s->bin_eof = true;
         return 1;
     }
-    ungetc(c, s->fp);
+    (void)pir_bf_ungetc(&s->bf, c);
     return 0;
 }
 
 void __p5_wbf(uint8_t *f, const uint8_t *src, int64_t len) {
     P5FileSlot *s = p5_require_bin_write(f);
-    if (len > 0 && fwrite(src, 1, (size_t)len, s->fp) != (size_t)len) {
+    if (len > 0 && pir_bf_write(&s->bf, src, len) != len) {
         __p5_trap("binary write failed");
     }
     s->bin_buf = false;
@@ -915,7 +947,7 @@ static void p5_bin_read_bytes(uint8_t *f, uint8_t *dst, size_t len) {
         if (len > 0) memcpy(dst, f + 1, len);
         s->bin_buf = false;
     } else {
-        if (len > 0 && fread(dst, 1, len, s->fp) != len) {
+        if (len > 0 && pir_bf_read(&s->bf, dst, (int64_t)len) != (int64_t)len) {
             s->bin_eof = true;
             __p5_trap("end of binary file on read");
         }
@@ -970,7 +1002,7 @@ static size_t p5_ptr_hash(const void *p) {
 }
 
 static void p5_heap_rehash(size_t ncap) {
-    P5HeapEntry *ntab = (P5HeapEntry *)calloc(ncap, sizeof(P5HeapEntry));
+    P5HeapEntry *ntab = (P5HeapEntry *)__pir_os_calloc((int64_t)ncap, (int64_t)sizeof(P5HeapEntry));
     if (!ntab) __p5_trap("out of memory");
     size_t mask = ncap - 1;
     for (size_t i = 0; i < g_heap_cap; i++) {
@@ -981,7 +1013,7 @@ static void p5_heap_rehash(size_t ncap) {
             ntab[idx] = g_heap_tab[i];
         }
     }
-    free(g_heap_tab);
+    __pir_os_free(g_heap_tab);
     g_heap_tab = ntab;
     g_heap_cap = ncap;
     g_heap_used = g_heap_live;
@@ -1022,7 +1054,7 @@ static void p5_heap_insert(void *p, int64_t ntags, const int64_t *tags) {
             g_heap_tab[dst].ntags = ntags;
             g_heap_tab[dst].tags = NULL;
             if (ntags > 0) {
-                g_heap_tab[dst].tags = (int64_t *)malloc((size_t)ntags * sizeof(int64_t));
+                g_heap_tab[dst].tags = (int64_t *)__pir_os_alloc(ntags * (int64_t)sizeof(int64_t));
                 if (!g_heap_tab[dst].tags) __p5_trap("out of memory");
                 memcpy(g_heap_tab[dst].tags, tags, (size_t)ntags * sizeof(int64_t));
             }
@@ -1037,12 +1069,12 @@ static void p5_heap_insert(void *p, int64_t ntags, const int64_t *tags) {
 }
 
 static void p5_heap_release(void *ptr, P5HeapEntry *e) {
-    free(e->tags);
+    __pir_os_free(e->tags);
     e->tags = NULL;
     e->ntags = 0;
     e->ptr = (void *)1;
     g_heap_live--;
-    free(ptr);
+    __pir_os_free(ptr);
 }
 
 void *__p5_new(int64_t size);
@@ -1054,7 +1086,7 @@ void __p5_ctp(void *ptr);
 
 void *__p5_new(int64_t size) {
     if (size < 0) __p5_trap("negative allocation size");
-    void *p = calloc(1, (size_t)(size > 0 ? size : 8));
+    void *p = __pir_os_calloc(1, size > 0 ? size : 8);
     if (!p) __p5_trap("out of memory");
     p5_heap_insert(p, 0, NULL);
     return p;
@@ -1062,7 +1094,7 @@ void *__p5_new(int64_t size) {
 
 void *__p5_nwl(int64_t size, int64_t ntags, const int64_t *tags) {
     if (size < 0 || ntags < 0 || ntags > 64) __p5_trap("invalid variant new");
-    void *p = calloc(1, (size_t)(size > 0 ? size : 8));
+    void *p = __pir_os_calloc(1, size > 0 ? size : 8);
     if (!p) __p5_trap("out of memory");
     p5_heap_insert(p, ntags, tags);
     return p;

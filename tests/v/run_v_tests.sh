@@ -15,9 +15,10 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=../lib/host_env.sh
-. "$ROOT/tests/lib/host_env.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/frontend_test_lib.sh
+. "$ROOT/tests/lib/frontend_test_lib.sh"
 
 PIRC="${PIRC:-$ROOT/build/pirc}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
@@ -59,105 +60,102 @@ run_one() {
     local out_x64="$TMP_DIR/${name}_x64.out"
 
     # 1. Upstream V reference execution
-    if ! "$UPSTREAM_V" -cc cc -o "$ref_bin" "$src" 2>"$TMP_DIR/${name}_ref.err"; then
-        echo "  FAIL [$name]: upstream v reference compile failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_ref.err" "$UPSTREAM_V" -cc cc -o "$ref_bin" "$src"; then
+        echo "  FAIL [$name]: upstream v reference compile failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_ref.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$ref_bin" >"$ref_out"; then
-        echo "  FAIL [$name]: upstream v reference run failed"
+    if ! pir_fe_run "$ref_out" "$TMP_DIR/${name}_ref_run.err" "$ref_bin"; then
+        echo "  FAIL [$name]: upstream v reference run failed (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_ref_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 2. Emit PIR & verify HIR
-    if ! "$V_PIR" --target="$TARGET" --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
-        echo "  FAIL [$name]: v-pir --emit-pir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" "$V_PIR" --pirc="$PIRC" --target="$TARGET" --emit-pir "$src" -o "$pir"; then
+        echo "  FAIL [$name]: v-pir --emit-pir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$PIRC" --verify-hir "$pir" 2>"$TMP_DIR/${name}_verify.err"; then
-        echo "  FAIL [$name]: pirc --verify-hir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_verify.err" "$PIRC" --verify-hir "$pir"; then
+        echo "  FAIL [$name]: pirc --verify-hir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_verify.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 3. Native -O0 build & differential stdout check
-    if ! "$V_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native -O0 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o0.err" "$V_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "$src" -o "$bin_o0"; then
+        echo "  FAIL [$name]: native -O0 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o0" >"$out_o0"; then
-        echo "  FAIL [$name]: native -O0 execution returned non-zero ($?)"
+    if ! pir_fe_run "$out_o0" "$TMP_DIR/${name}_o0_run.err" "$bin_o0"; then
+        echo "  FAIL [$name]: native -O0 execution returned non-zero (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o0_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$ref_out" "$out_o0" >"$TMP_DIR/${name}_diff0.txt"; then
-        echo "  FAIL [$name]: -O0 stdout differs from upstream v:"
-        cat "$TMP_DIR/${name}_diff0.txt"
+    if ! pir_fe_diff_output "[$name] -O0" "$ref_out" "$out_o0"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Native -O2 build & differential stdout check
-    if ! "$V_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native -O2 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o2.err" "$V_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "$src" -o "$bin_o2"; then
+        echo "  FAIL [$name]: native -O2 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o2" >"$out_o2"; then
-        echo "  FAIL [$name]: native -O2 execution returned non-zero ($?)"
+    if ! pir_fe_run "$out_o2" "$TMP_DIR/${name}_o2_run.err" "$bin_o2"; then
+        echo "  FAIL [$name]: native -O2 execution returned non-zero (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o2_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$ref_out" "$out_o2" >"$TMP_DIR/${name}_diff2.txt"; then
-        echo "  FAIL [$name]: -O2 stdout differs from upstream v:"
-        cat "$TMP_DIR/${name}_diff2.txt"
+    if ! pir_fe_diff_output "[$name] -O2" "$ref_out" "$out_o2"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 5. Native -prod (V SSA optimizer + pirc -O2) build & differential stdout check
-    if ! "$V_PIR" --pirc="$PIRC" --target="$TARGET" -prod "$src" -o "$bin_prod" 2>"$TMP_DIR/${name}_prod.err"; then
-        echo "  FAIL [$name]: native -prod build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_prod.err" "$V_PIR" --pirc="$PIRC" --target="$TARGET" -prod "$src" -o "$bin_prod"; then
+        echo "  FAIL [$name]: native -prod build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_prod.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_prod" >"$out_prod"; then
-        echo "  FAIL [$name]: native -prod execution returned non-zero ($?)"
+    if ! pir_fe_run "$out_prod" "$TMP_DIR/${name}_prod_run.err" "$bin_prod"; then
+        echo "  FAIL [$name]: native -prod execution returned non-zero (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_prod_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$ref_out" "$out_prod" >"$TMP_DIR/${name}_diffprod.txt"; then
-        echo "  FAIL [$name]: -prod stdout differs from upstream v:"
-        cat "$TMP_DIR/${name}_diffprod.txt"
+    if ! pir_fe_diff_output "[$name] -prod" "$ref_out" "$out_prod"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 6. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
     if [ "$TARGET" = "aarch64-apple-darwin" ] && pir_has_rosetta; then
-        if ! "$V_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
-            echo "  FAIL [$name]: x86_64 -O2 build failed:"
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_x64.err" "$V_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 build failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_x64.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! arch -x86_64 "$bin_x64" >"$out_x64"; then
-            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero ($?)"
+        if ! pir_fe_run "$out_x64" "$TMP_DIR/${name}_x64_run.err" arch -x86_64 "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero (rc=$PIR_FE_RC)"
+            cat "$TMP_DIR/${name}_x64_run.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! diff -u "$ref_out" "$out_x64" >"$TMP_DIR/${name}_diffx64.txt"; then
-            echo "  FAIL [$name]: x86_64 -O2 stdout differs from upstream v:"
-            cat "$TMP_DIR/${name}_diffx64.txt"
+        if ! pir_fe_diff_output "[$name] x86_64 -O2" "$ref_out" "$out_x64"; then
             FAIL=$((FAIL + 1))
             return
         fi
@@ -168,7 +166,8 @@ run_one() {
 }
 
 echo "[v-pir] Running V 0.5.3 SSA -> PIR v1.0.0 differential test suite..."
-for f in "$ROOT"/tests/v/[0-9][0-9]_*.v; do
+for f in "$ROOT"/tests/v/[0-9][0-9]_*.v "$ROOT"/tests/v/audit_*.v; do
+    [ -f "$f" ] || continue
     if [ "$(basename "$f")" = "17_freestanding_interp.v" ]; then
         continue
     fi
@@ -178,7 +177,7 @@ done
 # 7. Freestanding --no-builtin LIR interpreter differential check (-O0 vs -O2)
 echo "[v-pir] Freestanding --no-builtin LIR interpreter check..."
 INTERP_PIR="$TMP_DIR/17_interp.pir"
-if "$V_PIR" --no-builtin --target="$TARGET" --emit-pir "$ROOT/tests/v/17_freestanding_interp.v" -o "$INTERP_PIR" \
+if "$V_PIR" --pirc="$PIRC" --no-builtin --target="$TARGET" --emit-pir "$ROOT/tests/v/17_freestanding_interp.v" -o "$INTERP_PIR" \
     && "$PIRC" --verify-hir "$INTERP_PIR" \
     && "$PIRC" --interp -O0 "$INTERP_PIR" \
     && "$PIRC" --interp -O2 "$INTERP_PIR"; then
@@ -192,9 +191,8 @@ fi
 # 8. Debug loc directives check
 echo "[v-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
-if "$V_PIR" -g --target="$TARGET" --emit-pir "$ROOT/tests/v/01_arith_and_bits.v" -o "$DBG_PIR" \
-    && grep -q "^    \.loc " "$DBG_PIR" \
-    && "$PIRC" --verify-hir "$DBG_PIR"; then
+if "$V_PIR" --pirc="$PIRC" -g --target="$TARGET" --emit-pir "$ROOT/tests/v/01_arith_and_bits.v" -o "$DBG_PIR" \
+    && pir_fe_check_debug_pir "$PIRC" "$DBG_PIR" "[debug loc directives]"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))
 else
@@ -202,11 +200,12 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 9. Cross-target PIR -> assembly check (RISC-V 64)
+# 9. Cross-target PIR -> assembly & HIR verification checks (RISC-V 64, x86_64 Linux)
 echo "[v-pir] Cross-target riscv64-unknown-linux-gnu assembly check..."
+RV_PIR="$TMP_DIR/04_rv64.pir"
 RV_ASM="$TMP_DIR/04_rv64.s"
-if "$V_PIR" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu -O2 -S "$ROOT/tests/v/04_fns_mut_and_recursion.v" -o "$RV_ASM" \
-    && [ -s "$RV_ASM" ]; then
+if "$V_PIR" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu --emit-pir "$ROOT/tests/v/04_fns_mut_and_recursion.v" -o "$RV_PIR" \
+    && pir_fe_check_cross_asm "$PIRC" "riscv64-unknown-linux-gnu" "$RV_PIR" "$RV_ASM" "[riscv64-unknown-linux-gnu -S]"; then
     echo "  PASS [riscv64-unknown-linux-gnu -S]"
     PASS=$((PASS + 1))
 else
@@ -214,5 +213,40 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[v-pir] Summary: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+echo "[v-pir] Cross-target x86_64-unknown-linux-gnu HIR verification check..."
+X64_LINUX_PIR="$TMP_DIR/04_x64_linux.pir"
+if "$V_PIR" --pirc="$PIRC" --target=x86_64-unknown-linux-gnu --emit-pir "$ROOT/tests/v/04_fns_mut_and_recursion.v" -o "$X64_LINUX_PIR" \
+    && "$PIRC" --verify-hir "$X64_LINUX_PIR"; then
+    echo "  PASS [x86_64-unknown-linux-gnu --verify-hir]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [x86_64-unknown-linux-gnu --verify-hir]"
+    FAIL=$((FAIL + 1))
+fi
+
+# 10. Default host target (via pirc --print-target-info) & invalid target rejection
+echo "[v-pir] Default host target & invalid target rejection checks..."
+HOST_DEF_PIR="$TMP_DIR/01_host_default.pir"
+if "$V_PIR" --pirc="$PIRC" --emit-pir "$ROOT/tests/v/01_arith_and_bits.v" -o "$HOST_DEF_PIR" \
+    && "$PIRC" --verify-hir "$HOST_DEF_PIR"; then
+    echo "  PASS [default host target via --print-target-info]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [default host target via --print-target-info]"
+    FAIL=$((FAIL + 1))
+fi
+
+BOGUS_ERR="$TMP_DIR/bogus_target.err"
+if "$V_PIR" --pirc="$PIRC" --target=bogus-unknown-triple --emit-pir "$ROOT/tests/v/01_arith_and_bits.v" > /dev/null 2>"$BOGUS_ERR"; then
+    echo "  FAIL [invalid --target=bogus-unknown-triple should fail]"
+    FAIL=$((FAIL + 1))
+elif grep -q "bogus-unknown-triple" "$BOGUS_ERR"; then
+    echo "  PASS [invalid --target=bogus-unknown-triple rejected cleanly]"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [invalid --target=bogus-unknown-triple lacked clear error]:"
+    cat "$BOGUS_ERR"
+    FAIL=$((FAIL + 1))
+fi
+
+pir_fe_summary "[v-pir]" "$PASS" "$FAIL"

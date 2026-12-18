@@ -2,9 +2,9 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: MIT
 #
-# Differential test suite for frontends/nim-pir (Nim 2.2 compiler library -> PIR v1.0.0 HIR).
+# Differential test suite for frontends/nim-pir (Nim 2.4 compiler library -> PIR v1.0.0 HIR).
 # Verifies every test via:
-#   1. Upstream Nim 2.2 reference execution (`nim c --mm:arc`)
+#   1. Upstream Nim 2.4 reference execution (`nim c --mm:arc`)
 #   2. HIR verification (`nim-pir --emit-pir` + `pirc --verify-hir`)
 #   3. Native host execution (`-O0` and `-O2`) with byte-for-byte stdout comparison vs upstream Nim
 #   4. Native x86_64 macOS execution via Rosetta 2 (`-O2`, if available)
@@ -13,7 +13,11 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/frontend_test_lib.sh
+. "$ROOT/tests/lib/frontend_test_lib.sh"
+
 PIRC="${PIRC:-$ROOT/build/pirc}"
 NIM_PIR="${NIM_PIR:-$ROOT/frontends/nim-pir/bin/nim-pir}"
 UPSTREAM_NIM="${UPSTREAM_NIM:-$ROOT/frontends/nim-pir/build/upstream/nim/bin/nim}"
@@ -33,20 +37,10 @@ if [ ! -x "$UPSTREAM_NIM" ]; then
     exit 1
 fi
 
-HOST_ARCH="$(uname -m)"
-HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ]; then
-    if [ "$HOST_ARCH" = "arm64" ]; then
-        HOST_TRIPLE="aarch64-apple-darwin"
-    else
-        HOST_TRIPLE="x86_64-apple-darwin"
-    fi
-else
-    if [ "$HOST_ARCH" = "aarch64" ]; then
-        HOST_TRIPLE="aarch64-unknown-linux-gnu"
-    else
-        HOST_TRIPLE="x86_64-unknown-linux-gnu"
-    fi
+HOST_TRIPLE="$PIR_HOST_TRIPLE"
+HAS_ROSETTA=0
+if pir_has_rosetta; then
+    HAS_ROSETTA=1
 fi
 
 PASS=0
@@ -67,86 +61,90 @@ run_one() {
     local out_x64="$TMP_DIR/${name}_x64.out"
 
     # 1. Upstream Nim reference execution
-    if ! "$UPSTREAM_NIM" c --mm:arc --hints:off --warnings:off --nimcache:"$TMP_DIR/refcache_${name}" -o:"$ref_bin" "$src" 2>"$TMP_DIR/${name}_ref.err"; then
-        echo "  FAIL [$name]: upstream nim reference compile failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_ref.err" \
+            "$UPSTREAM_NIM" c --mm:arc --hints:off --warnings:off \
+            --nimcache:"$TMP_DIR/refcache_${name}" -o:"$ref_bin" "$src"; then
+        echo "  FAIL [$name]: upstream nim reference compile failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_ref.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$ref_bin" >"$ref_out"; then
-        echo "  FAIL [$name]: upstream nim reference run failed"
+    if ! pir_fe_run "$ref_out" "$TMP_DIR/${name}_ref_run.err" "$ref_bin"; then
+        echo "  FAIL [$name]: upstream nim reference run failed (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_ref_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 2. Emit PIR & verify HIR
-    if ! "$NIM_PIR" --target="$HOST_TRIPLE" --emit-pir "$src" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
-        echo "  FAIL [$name]: nim-pir --emit-pir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" \
+            "$NIM_PIR" --pirc="$PIRC" --target="$HOST_TRIPLE" --emit-pir "$src" -o "$pir"; then
+        echo "  FAIL [$name]: nim-pir --emit-pir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$PIRC" --verify-hir "$pir" 2>"$TMP_DIR/${name}_verify.err"; then
-        echo "  FAIL [$name]: pirc --verify-hir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_verify.err" "$PIRC" --verify-hir "$pir"; then
+        echo "  FAIL [$name]: pirc --verify-hir failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_verify.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 3. Native -O0 build & differential stdout check
-    if ! "$NIM_PIR" --pirc="$PIRC" --target="$HOST_TRIPLE" -O0 "$src" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native -O0 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o0.err" \
+            "$NIM_PIR" --pirc="$PIRC" --target="$HOST_TRIPLE" -O0 "$src" -o "$bin_o0"; then
+        echo "  FAIL [$name]: native -O0 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o0" >"$out_o0"; then
-        echo "  FAIL [$name]: native -O0 execution returned non-zero ($?)"
+    if ! pir_fe_run "$out_o0" "$TMP_DIR/${name}_o0_run.err" "$bin_o0"; then
+        echo "  FAIL [$name]: native -O0 execution returned non-zero (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o0_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$ref_out" "$out_o0" >"$TMP_DIR/${name}_diff0.txt"; then
-        echo "  FAIL [$name]: -O0 stdout differs from upstream nim:"
-        cat "$TMP_DIR/${name}_diff0.txt"
+    if ! pir_fe_diff_output "[$name] -O0" "$ref_out" "$out_o0"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Native -O2 build & differential stdout check
-    if ! "$NIM_PIR" --pirc="$PIRC" --target="$HOST_TRIPLE" -O2 "$src" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native -O2 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o2.err" \
+            "$NIM_PIR" --pirc="$PIRC" --target="$HOST_TRIPLE" -O2 "$src" -o "$bin_o2"; then
+        echo "  FAIL [$name]: native -O2 build failed (rc=$PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o2" >"$out_o2"; then
-        echo "  FAIL [$name]: native -O2 execution returned non-zero ($?)"
+    if ! pir_fe_run "$out_o2" "$TMP_DIR/${name}_o2_run.err" "$bin_o2"; then
+        echo "  FAIL [$name]: native -O2 execution returned non-zero (rc=$PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o2_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$ref_out" "$out_o2" >"$TMP_DIR/${name}_diff2.txt"; then
-        echo "  FAIL [$name]: -O2 stdout differs from upstream nim:"
-        cat "$TMP_DIR/${name}_diff2.txt"
+    if ! pir_fe_diff_output "[$name] -O2" "$ref_out" "$out_o2"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 5. Native x86_64 (-O2 via Rosetta 2 on Apple Silicon)
-    if [ "$HOST_TRIPLE" = "aarch64-apple-darwin" ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
-        if ! "$NIM_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64" 2>"$TMP_DIR/${name}_x64.err"; then
-            echo "  FAIL [$name]: x86_64 -O2 build failed:"
+    if [ "$HAS_ROSETTA" -eq 1 ]; then
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_x64.err" \
+                "$NIM_PIR" --pirc="$PIRC" --target=x86_64-apple-darwin -O2 "$src" -o "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 build failed (rc=$PIR_FE_RC):"
             cat "$TMP_DIR/${name}_x64.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! arch -x86_64 "$bin_x64" >"$out_x64"; then
-            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero ($?)"
+        if ! pir_fe_run "$out_x64" "$TMP_DIR/${name}_x64_run.err" arch -x86_64 "$bin_x64"; then
+            echo "  FAIL [$name]: x86_64 -O2 execution returned non-zero (rc=$PIR_FE_RC)"
+            cat "$TMP_DIR/${name}_x64_run.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! diff -u "$ref_out" "$out_x64" >"$TMP_DIR/${name}_diffx64.txt"; then
-            echo "  FAIL [$name]: x86_64 -O2 stdout differs from upstream nim:"
-            cat "$TMP_DIR/${name}_diffx64.txt"
+        if ! pir_fe_diff_output "[$name] x86_64 -O2" "$ref_out" "$out_x64"; then
             FAIL=$((FAIL + 1))
             return
         fi
@@ -156,17 +154,19 @@ run_one() {
     PASS=$((PASS + 1))
 }
 
-echo "[nim-pir] Running Nim 2.2 -> PIR v1.0.0 differential test suite..."
+echo "[nim-pir] Running Nim 2.4 -> PIR v1.0.0 differential test suite..."
 for f in "$ROOT"/tests/nim/t[0-9][0-9]_*.nim; do
-    run_one "$f"
+    [ -f "$f" ] && run_one "$f"
 done
+if [ -f "$ROOT/tests/nim/audit_pre_rel_nim.nim" ]; then
+    run_one "$ROOT/tests/nim/audit_pre_rel_nim.nim"
+fi
 
 # 6. Debug loc directives check
 echo "[nim-pir] Debug loc directives check..."
 DBG_PIR="$TMP_DIR/01_debug.pir"
-if "$NIM_PIR" -g --target="$HOST_TRIPLE" --emit-pir "$ROOT/tests/nim/t01_arith_and_bits.nim" -o "$DBG_PIR" \
-    && grep -q "^    \.loc 1," "$DBG_PIR" \
-    && "$PIRC" --verify-hir "$DBG_PIR"; then
+if "$NIM_PIR" --pirc="$PIRC" -g --target="$HOST_TRIPLE" --emit-pir "$ROOT/tests/nim/t01_arith_and_bits.nim" -o "$DBG_PIR" \
+    && pir_fe_check_debug_pir "$PIRC" "$DBG_PIR" "[debug loc directives]"; then
     echo "  PASS [debug loc directives]"
     PASS=$((PASS + 1))
 else
@@ -174,11 +174,25 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 7. Cross-target PIR -> assembly check (RISC-V 64)
+# 7. Cross-target PIR -> verify-hir & assembly checks (Linux x86_64, Windows x86_64 MSVC, RISC-V 64)
+for XTARGET in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+    echo "[nim-pir] Cross-target ${XTARGET} HIR verification check..."
+    X_PIR="$TMP_DIR/04_${XTARGET}.pir"
+    if "$NIM_PIR" --pirc="$PIRC" --target="$XTARGET" --emit-pir "$ROOT/tests/nim/t04_procs_var_and_recursion.nim" -o "$X_PIR" \
+        && "$PIRC" --verify-hir "$X_PIR"; then
+        echo "  PASS [${XTARGET} --verify-hir]"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [${XTARGET} --verify-hir]"
+        FAIL=$((FAIL + 1))
+    fi
+done
+
 echo "[nim-pir] Cross-target riscv64-unknown-linux-gnu assembly check..."
+RV_PIR="$TMP_DIR/04_rv64.pir"
 RV_ASM="$TMP_DIR/04_rv64.s"
-if "$NIM_PIR" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu -O2 -S "$ROOT/tests/nim/t04_procs_var_and_recursion.nim" -o "$RV_ASM" \
-    && [ -s "$RV_ASM" ]; then
+if "$NIM_PIR" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu --emit-pir "$ROOT/tests/nim/t04_procs_var_and_recursion.nim" -o "$RV_PIR" \
+    && pir_fe_check_cross_asm "$PIRC" "riscv64-unknown-linux-gnu" "$RV_PIR" "$RV_ASM" "[riscv64-unknown-linux-gnu -S]"; then
     echo "  PASS [riscv64-unknown-linux-gnu -S]"
     PASS=$((PASS + 1))
 else
@@ -186,5 +200,4 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[nim-pir] Summary: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+pir_fe_summary "nim-pir" "$PASS" "$FAIL"

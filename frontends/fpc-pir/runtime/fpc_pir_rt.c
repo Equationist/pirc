@@ -20,18 +20,13 @@
  *                      [-16] refcnt:i64, [-8] high:i64 (len - 1).
  *   - Class instance: [0] vmt:ptr, [8+] fields.
  *   - Class VMT:      [0] inst_size:i64, [8] neg_inst_size:i64,
- *                     [16] parent_vmt:ptr, [24] class_name:ptr (C string),
+ *                     [16] parent_vmt:ptr (or indirect ptr), [24] class_name:PShortString,
  *                     [32] intf_table:ptr, [40] rtti_ptr:ptr,
  *                     [48+] virtual method table slots.
  *   - File / Text:    64-byte opaque struct holding FILE*, mode, recsize, path, etc.
  */
 
-#define _XOPEN_SOURCE 700
-
 #include <ctype.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -40,10 +35,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
+
+#include "../../../runtime/pir_os.h"
+#include "../../common/pir_rt_common.h"
 
 /* ========================================================================= */
 /* Headers & Constants                                                       */
@@ -83,8 +77,8 @@ extern void __pir_unwind_resume(void *exc);
 
 static int g_argc = 0;
 static char **g_argv = NULL;
-static int32_t g_inoutres = 0;
-static int32_t g_exitcode = 0;
+uint16_t fpc_pir_inoutres = 0;
+int32_t fpc_pir_exitcode = 0;
 
 void fpc_pir_set_args(int32_t argc, char **argv) {
     g_argc = (int)argc;
@@ -96,36 +90,36 @@ int32_t fpc_pir_paramcount(void) {
 }
 
 int32_t fpc_pir_get_inoutres(void) {
-    int32_t r = g_inoutres;
-    g_inoutres = 0;
+    int32_t r = (int32_t)fpc_pir_inoutres;
+    fpc_pir_inoutres = 0;
     return r;
 }
 
 void fpc_pir_set_inoutres(int32_t v) {
-    g_inoutres = v;
+    fpc_pir_inoutres = (uint16_t)v;
 }
 
 int32_t fpc_pir_get_exitcode(void) {
-    return g_exitcode;
+    return fpc_pir_exitcode;
 }
 
 void fpc_pir_set_exitcode(int32_t v) {
-    g_exitcode = v;
+    fpc_pir_exitcode = v;
 }
 
 void fpc_pir_halt(int32_t code) {
-    exit((int)code);
+    __pir_os_exit(code);
 }
 
 void fpc_pir_runerror(int32_t code) {
     fprintf(stderr, "Runtime error %d\n", (int)code);
-    exit((int)(code ? code : 1));
+    __pir_os_exit(code ? code : 1);
 }
 
 void fpc_pir_assert_fail(const char *msg, const char *fname, int32_t line) {
     fprintf(stderr, "Assertion failed: %s (%s:%d)\n",
             msg ? msg : "", fname ? fname : "<unknown>", (int)line);
-    exit(227);
+    __pir_os_exit(227);
 }
 
 /* ========================================================================= */
@@ -134,37 +128,37 @@ void fpc_pir_assert_fail(const char *msg, const char *fname, int32_t line) {
 
 void *fpc_pir_getmem(int64_t sz) {
     if (sz <= 0) sz = 1;
-    void *p = malloc((size_t)sz);
+    void *p = __pir_os_alloc(sz);
     if (!p) {
         fprintf(stderr, "fpc-pir: out of memory (%" PRId64 " bytes)\n", sz);
-        exit(203);
+        __pir_os_exit(203);
     }
     return p;
 }
 
 void *fpc_pir_allocmem(int64_t sz) {
     if (sz <= 0) sz = 1;
-    void *p = calloc(1, (size_t)sz);
+    void *p = __pir_os_calloc(1, sz);
     if (!p) {
         fprintf(stderr, "fpc-pir: out of memory (%" PRId64 " bytes)\n", sz);
-        exit(203);
+        __pir_os_exit(203);
     }
     return p;
 }
 
 void fpc_pir_freemem(void *p) {
-    free(p);
+    __pir_os_free(p);
 }
 
 void *fpc_pir_reallocmem(void *p, int64_t sz) {
     if (sz <= 0) {
-        free(p);
+        __pir_os_free(p);
         return NULL;
     }
-    void *np = realloc(p, (size_t)sz);
+    void *np = __pir_os_realloc(p, sz);
     if (!np) {
         fprintf(stderr, "fpc-pir: out of memory (realloc %" PRId64 " bytes)\n", sz);
-        exit(203);
+        __pir_os_exit(203);
     }
     return np;
 }
@@ -177,20 +171,26 @@ void fpc_pir_fillchar(void *dst, int64_t count, uint8_t val) {
 
 void fpc_pir_fillword(void *dst, int64_t count, uint16_t val) {
     if (!dst || count <= 0) return;
-    uint16_t *p = (uint16_t *)dst;
-    for (int64_t i = 0; i < count; i++) p[i] = val;
+    uint8_t *p = (uint8_t *)dst;
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(p + (size_t)i * sizeof(val), &val, sizeof(val));
+    }
 }
 
 void fpc_pir_filldword(void *dst, int64_t count, uint32_t val) {
     if (!dst || count <= 0) return;
-    uint32_t *p = (uint32_t *)dst;
-    for (int64_t i = 0; i < count; i++) p[i] = val;
+    uint8_t *p = (uint8_t *)dst;
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(p + (size_t)i * sizeof(val), &val, sizeof(val));
+    }
 }
 
 void fpc_pir_fillqword(void *dst, int64_t count, uint64_t val) {
     if (!dst || count <= 0) return;
-    uint64_t *p = (uint64_t *)dst;
-    for (int64_t i = 0; i < count; i++) p[i] = val;
+    uint8_t *p = (uint8_t *)dst;
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(p + (size_t)i * sizeof(val), &val, sizeof(val));
+    }
 }
 
 void fpc_pir_move(const void *src, void *dst, int64_t count) {
@@ -220,18 +220,22 @@ int64_t fpc_pir_indexbyte(const void *buf, int64_t len, uint8_t val) {
 
 int64_t fpc_pir_indexword(const void *buf, int64_t len, uint16_t val) {
     if (!buf || len <= 0) return -1;
-    const uint16_t *p = (const uint16_t *)buf;
+    const uint8_t *p = (const uint8_t *)buf;
     for (int64_t i = 0; i < len; i++) {
-        if (p[i] == val) return i;
+        uint16_t cur;
+        memcpy(&cur, p + (size_t)i * sizeof(cur), sizeof(cur));
+        if (cur == val) return i;
     }
     return -1;
 }
 
 int64_t fpc_pir_indexdword(const void *buf, int64_t len, uint32_t val) {
     if (!buf || len <= 0) return -1;
-    const uint32_t *p = (const uint32_t *)buf;
+    const uint8_t *p = (const uint8_t *)buf;
     for (int64_t i = 0; i < len; i++) {
-        if (p[i] == val) return i;
+        uint32_t cur;
+        memcpy(&cur, p + (size_t)i * sizeof(cur), sizeof(cur));
+        if (cur == val) return i;
     }
     return -1;
 }
@@ -242,11 +246,7 @@ int64_t fpc_pir_indexdword(const void *buf, int64_t len, uint32_t val) {
 
 char *fpc_pir_ansi_new(const char *data, int64_t len) {
     if (len <= 0) return NULL;
-    FpcStrHdr *h = (FpcStrHdr *)malloc(sizeof(FpcStrHdr) + (size_t)len + 1);
-    if (!h) {
-        fprintf(stderr, "fpc-pir: out of memory allocating AnsiString\n");
-        exit(203);
-    }
+    FpcStrHdr *h = (FpcStrHdr *)fpc_pir_getmem((int64_t)sizeof(FpcStrHdr) + len + 1);
     h->codepage = 65001;
     h->elemsize = 1;
     h->pad = 0;
@@ -293,7 +293,7 @@ void fpc_pir_ansi_decref(char *s) {
     FpcStrHdr *h = ((FpcStrHdr *)s) - 1;
     if (h->refcnt > 0) {
         h->refcnt--;
-        if (h->refcnt == 0) free(h);
+        if (h->refcnt == 0) __pir_os_free(h);
     }
 }
 
@@ -604,8 +604,7 @@ int64_t fpc_pir_sstr_pos(const uint8_t *sub, const uint8_t *s) {
 
 uint16_t *fpc_pir_ustr_new(const uint16_t *data, int64_t len) {
     if (len <= 0) return NULL;
-    FpcStrHdr *h = (FpcStrHdr *)malloc(sizeof(FpcStrHdr) + (size_t)(len + 1) * 2);
-    if (!h) exit(203);
+    FpcStrHdr *h = (FpcStrHdr *)fpc_pir_getmem((int64_t)sizeof(FpcStrHdr) + (len + 1) * 2);
     h->codepage = 1200;
     h->elemsize = 2;
     h->pad = 0;
@@ -699,6 +698,25 @@ char *fpc_pir_float_to_str(double v) {
     return fpc_pir_ansi_new(buf, (int64_t)n);
 }
 
+char *fpc_pir_format_float(double v, int32_t prec, uint8_t spec) {
+    char buf[128];
+    int n = 0;
+    if (spec == 'f' || spec == 'F') {
+        int p = (prec >= 0) ? (int)prec : 2;
+        n = snprintf(buf, sizeof(buf), "%.*f", p, v);
+    } else if (spec == 'e' || spec == 'E') {
+        int p = (prec >= 0) ? (int)prec : 6;
+        n = snprintf(buf, sizeof(buf), (spec == 'E') ? "%.*E" : "%.*e", p, v);
+    } else {
+        int p = (prec >= 0) ? (int)prec : 15;
+        if (p < 1) p = 1;
+        n = snprintf(buf, sizeof(buf), (spec == 'G') ? "%.*G" : "%.*g", p, v);
+    }
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    return fpc_pir_ansi_new(buf, (int64_t)n);
+}
+
 char *fpc_pir_int_to_hex(uint64_t v, int32_t digits) {
     char buf[64];
     if (digits < 1) digits = 1;
@@ -707,7 +725,9 @@ char *fpc_pir_int_to_hex(uint64_t v, int32_t digits) {
     return fpc_pir_ansi_new(buf, (int64_t)n);
 }
 
-int64_t fpc_pir_val_int(const char *s, int32_t *code) {
+static uint64_t fpc_pir_val_parse(const char *s, int allow_neg, int strict_signed,
+                                  int *out_neg, int32_t *code) {
+    if (out_neg) *out_neg = 0;
     if (!s) {
         if (code) *code = 1;
         return 0;
@@ -719,8 +739,16 @@ int64_t fpc_pir_val_int(const char *s, int32_t *code) {
         return 0;
     }
     int neg = 0;
-    if (*p == '-') { neg = 1; p++; }
-    else if (*p == '+') { p++; }
+    if (*p == '-') {
+        if (!allow_neg) {
+            if (code) *code = (int32_t)(p - s) + 1;
+            return 0;
+        }
+        neg = 1;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
     int base = 10;
     if (*p == '$') { base = 16; p++; }
     else if (*p == '%') { base = 2; p++; }
@@ -730,7 +758,18 @@ int64_t fpc_pir_val_int(const char *s, int32_t *code) {
         if (code) *code = (int32_t)(p - s) + 1;
         return 0;
     }
+    uint64_t limit;
+    if (!allow_neg) {
+        limit = UINT64_MAX;
+    } else if (neg) {
+        limit = (uint64_t)INT64_MAX + 1u;
+    } else if (!strict_signed || base != 10) {
+        limit = UINT64_MAX;
+    } else {
+        limit = (uint64_t)INT64_MAX;
+    }
     uint64_t acc = 0;
+    uint64_t ubase = (uint64_t)base;
     while (*p) {
         int d = -1;
         if (*p >= '0' && *p <= '9') d = *p - '0';
@@ -740,11 +779,52 @@ int64_t fpc_pir_val_int(const char *s, int32_t *code) {
             if (code) *code = (int32_t)(p - s) + 1;
             return 0;
         }
-        acc = acc * (uint64_t)base + (uint64_t)d;
+        uint64_t ud = (uint64_t)d;
+        if (acc > (limit - ud) / ubase) {
+            if (code) *code = (int32_t)(p - s) + 1;
+            return 0;
+        }
+        acc = acc * ubase + ud;
         p++;
     }
+    if (out_neg) *out_neg = neg;
     if (code) *code = 0;
-    return neg ? -(int64_t)acc : (int64_t)acc;
+    return acc;
+}
+
+int64_t fpc_pir_val_int(const char *s, int32_t *code) {
+    int neg = 0;
+    int32_t c = 0;
+    /* Used by Stage-1 blaise_s0 Val() for both Int64 and QWord destinations */
+    uint64_t acc = fpc_pir_val_parse(s, 1, 0, &neg, &c);
+    if (code) *code = c;
+    if (c != 0) return 0;
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1u) return INT64_MIN;
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+int64_t fpc_pir_val_sint(const char *s, int32_t *code) {
+    int neg = 0;
+    int32_t c = 0;
+    uint64_t acc = fpc_pir_val_parse(s, 1, 1, &neg, &c);
+    if (code) *code = c;
+    if (c != 0) return 0;
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1u) return INT64_MIN;
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+uint64_t fpc_pir_val_uint(const char *s, int32_t *code) {
+    int32_t c = 0;
+    uint64_t acc = fpc_pir_val_parse(s, 0, 0, NULL, &c);
+    if (code) *code = c;
+    if (c != 0) return 0;
+    return acc;
 }
 
 double fpc_pir_val_float(const char *s, int32_t *code) {
@@ -814,8 +894,7 @@ void fpc_pir_dynarr_setlength(void **pa, int64_t newlen, int64_t elem_sz) {
     }
     if (elem_sz <= 0) elem_sz = 1;
     int64_t oldlen = fpc_pir_dynarr_len(*pa);
-    FpcDynArrHdr *h = (FpcDynArrHdr *)calloc(1, sizeof(FpcDynArrHdr) + (size_t)newlen * (size_t)elem_sz);
-    if (!h) exit(203);
+    FpcDynArrHdr *h = (FpcDynArrHdr *)fpc_pir_allocmem((int64_t)sizeof(FpcDynArrHdr) + newlen * elem_sz);
     h->refcnt = 1;
     h->high = newlen - 1;
     void *na = (void *)(h + 1);
@@ -839,79 +918,51 @@ void *fpc_pir_dynarr_copy(const void *src, int64_t idx, int64_t cnt, int64_t ele
 }
 
 /* ========================================================================= */
-/* 256-bit Sets (32 bytes = 4 x uint64_t)                                    */
+/* 256-bit Sets (delegating to shared pir_rt_bitset_* in pir_rt_common.h)    */
 /* ========================================================================= */
 
 void fpc_pir_set_zero(void *dst) {
-    memset(dst, 0, 32);
+    if (dst) memset(dst, 0, 32);
 }
 
 void fpc_pir_set_add_elem(void *dst, int64_t e) {
-    if (e < 0 || e > 255) return;
-    uint8_t *p = (uint8_t *)dst;
-    p[e >> 3] |= (uint8_t)(1u << (e & 7));
+    pir_rt_bitset_incl(dst, e, 32);
 }
 
 void fpc_pir_set_del_elem(void *dst, int64_t e) {
-    if (e < 0 || e > 255) return;
-    uint8_t *p = (uint8_t *)dst;
-    p[e >> 3] &= (uint8_t)~(1u << (e & 7));
+    pir_rt_bitset_excl(dst, e, 32);
 }
 
 void fpc_pir_set_add_range(void *dst, int64_t lo, int64_t hi) {
-    if (lo < 0) lo = 0;
-    if (hi > 255) hi = 255;
-    uint8_t *p = (uint8_t *)dst;
-    for (int64_t i = lo; i <= hi; i++) {
-        p[i >> 3] |= (uint8_t)(1u << (i & 7));
-    }
+    pir_rt_bitset_add_range(dst, lo, hi, 32);
 }
 
 int32_t fpc_pir_set_in(const void *s, int64_t e) {
-    if (e < 0 || e > 255) return 0;
-    const uint8_t *p = (const uint8_t *)s;
-    return (p[e >> 3] & (uint8_t)(1u << (e & 7))) ? 1 : 0;
+    return (int32_t)pir_rt_bitset_in(s, e, 32);
 }
 
 void fpc_pir_set_union(void *dst, const void *a, const void *b) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    uint8_t *pd = (uint8_t *)dst;
-    for (int i = 0; i < 32; i++) pd[i] = (uint8_t)(pa[i] | pb[i]);
+    pir_rt_bitset_union(dst, a, b, 32);
 }
 
 void fpc_pir_set_diff(void *dst, const void *a, const void *b) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    uint8_t *pd = (uint8_t *)dst;
-    for (int i = 0; i < 32; i++) pd[i] = (uint8_t)(pa[i] & (uint8_t)~pb[i]);
+    pir_rt_bitset_diff(dst, a, b, 32);
 }
 
 void fpc_pir_set_inter(void *dst, const void *a, const void *b) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    uint8_t *pd = (uint8_t *)dst;
-    for (int i = 0; i < 32; i++) pd[i] = (uint8_t)(pa[i] & pb[i]);
+    pir_rt_bitset_inter(dst, a, b, 32);
 }
 
 void fpc_pir_set_symdiff(void *dst, const void *a, const void *b) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    uint8_t *pd = (uint8_t *)dst;
-    for (int i = 0; i < 32; i++) pd[i] = (uint8_t)(pa[i] ^ pb[i]);
+    pir_rt_bitset_symdiff(dst, a, b, 32);
 }
 
 int32_t fpc_pir_set_eq(const void *a, const void *b) {
-    return memcmp(a, b, 32) == 0 ? 1 : 0;
+    return (int32_t)pir_rt_bitset_eq(a, b, 32);
 }
 
 int32_t fpc_pir_set_le(const void *a, const void *b) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int i = 0; i < 32; i++) {
-        if ((pa[i] & (uint8_t)~pb[i]) != 0) return 0;
-    }
-    return 1;
+    return (int32_t)pir_rt_bitset_le(a, b, 32);
 }
 
 /* ========================================================================= */
@@ -930,12 +981,15 @@ static void *fpc_pir_parent_vmt(void *cur) {
     return *(void **)p; /* FPC indirect parent VMT (VMT_*_indirect) */
 }
 
+void *fpc_pir_class_parent(void *vmt) {
+    return fpc_pir_parent_vmt(vmt);
+}
+
 void *fpc_pir_obj_alloc(void *vmt) {
     if (!vmt) return NULL;
     int64_t inst_sz = *(int64_t *)vmt;
     if (inst_sz < 8) inst_sz = 8;
-    void *obj = calloc(1, (size_t)inst_sz);
-    if (!obj) exit(203);
+    void *obj = fpc_pir_allocmem(inst_sz);
     *(void **)obj = vmt;
     return obj;
 }
@@ -980,7 +1034,7 @@ void *fpc_pir_obj_alloc_fpc(void *vmt) {
 }
 
 void fpc_pir_obj_free(void *obj) {
-    free(obj);
+    __pir_os_free(obj);
 }
 
 int32_t fpc_pir_inherits_from(void *vmt, void *target_vmt) {
@@ -1003,19 +1057,27 @@ void *fpc_pir_as_class(void *obj, void *target_vmt) {
     if (!obj) return NULL;
     if (!fpc_pir_is_class(obj, target_vmt)) {
         fprintf(stderr, "Runtime error 219: Invalid typecast\n");
-        exit(219);
+        __pir_os_exit(219);
     }
     return obj;
 }
 
 const char *fpc_pir_class_name_cstr(void *vmt) {
+    static char buf[256];
     if (!vmt) return "";
-    const char *nm = (const char *)(((void **)vmt)[3]);
-    return nm ? nm : "";
+    const uint8_t *ss = (const uint8_t *)(((void **)vmt)[3]);
+    if (!ss || ss[0] == 0) return "";
+    size_t n = (size_t)ss[0];
+    memcpy(buf, ss + 1, n);
+    buf[n] = '\0';
+    return buf;
 }
 
 char *fpc_pir_class_name_ansi(void *vmt) {
-    return fpc_pir_ansi_from_cstr(fpc_pir_class_name_cstr(vmt));
+    if (!vmt) return NULL;
+    const uint8_t *ss = (const uint8_t *)(((void **)vmt)[3]);
+    if (!ss || ss[0] == 0) return NULL;
+    return fpc_pir_ansi_new((const char *)(ss + 1), (int64_t)ss[0]);
 }
 
 /* ========================================================================= */
@@ -1024,7 +1086,7 @@ char *fpc_pir_class_name_ansi(void *vmt) {
 
 void FPC_ABSTRACTERROR(void) {
     fprintf(stderr, "Runtime error 211: Abstract method called\n");
-    exit(211);
+    __pir_os_exit(211);
 }
 
 void fpc_pir_raise(void *exc_obj) {
@@ -1039,11 +1101,7 @@ void fpc_pir_raise(void *exc_obj) {
 #define EXC_OFS_PREV  392
 #endif
 
-#if defined(_WIN32)
-#define FPC_LONGJMP(jb, val) longjmp((jb), (val))
-#else
-#define FPC_LONGJMP(jb, val) _longjmp((jb), (val))
-#endif
+PIR_RT_EXC_ASSERT_JMPBUF_FITS(fpc, EXC_OFS_OBJ);
 
 static __thread void *g_exc_top = NULL;
 static __thread void *g_cur_exc = NULL;
@@ -1064,12 +1122,12 @@ void _Raise(void *obj) {
     g_cur_exc = obj;
     if (g_exc_top == NULL) {
         fprintf(stderr, "Unhandled Pascal exception (%p)\n", obj);
-        exit(217);
+        __pir_os_exit(217);
     }
     void *frame = g_exc_top;
     g_exc_top = *(void **)((char *)frame + EXC_OFS_PREV);
     *(void **)((char *)frame + EXC_OFS_OBJ) = obj;
-    FPC_LONGJMP(*(jmp_buf *)frame, 1);
+    PIR_RT_LONGJMP(*(jmp_buf *)frame, 1);
 }
 
 void _Reraise(void *obj) {
@@ -1085,73 +1143,45 @@ void *_CurrentException(void) {
     return g_cur_exc;
 }
 
-/* Stage-1 blaise_s0 bridge helpers for 256-bit sets, dynarrs, and interfaces */
+/* Stage-1 blaise_s0 bridge helpers (delegating to shared pir_rt_bitset_*) */
 int32_t _SetIn(const void *s, int32_t o, int32_t n) {
-    if (!s || o < 0 || o >= n * 8) return 0;
-    const uint8_t *p = (const uint8_t *)s;
-    return (p[o >> 3] & (uint8_t)(1u << (o & 7))) ? 1 : 0;
+    return (int32_t)pir_rt_bitset_in(s, (int64_t)o, (int64_t)n);
 }
 
 void _SetInclude(void *s, int32_t o, int32_t n) {
-    if (!s || o < 0 || o >= n * 8) return;
-    uint8_t *p = (uint8_t *)s;
-    p[o >> 3] |= (uint8_t)(1u << (o & 7));
+    pir_rt_bitset_incl(s, (int64_t)o, (int64_t)n);
 }
 
 void _SetIncludeRange(void *s, int32_t lo, int32_t hi, int32_t n) {
-    if (!s || n <= 0) return;
-    if (lo < 0) lo = 0;
-    if (hi >= n * 8) hi = n * 8 - 1;
-    uint8_t *p = (uint8_t *)s;
-    for (int32_t o = lo; o <= hi; o++) p[o >> 3] |= (uint8_t)(1u << (o & 7));
+    pir_rt_bitset_add_range(s, (int64_t)lo, (int64_t)hi, (int64_t)n);
 }
 
 void _SetExclude(void *s, int32_t o, int32_t n) {
-    if (!s || o < 0 || o >= n * 8) return;
-    uint8_t *p = (uint8_t *)s;
-    p[o >> 3] &= (uint8_t)~(1u << (o & 7));
+    pir_rt_bitset_excl(s, (int64_t)o, (int64_t)n);
 }
 
 int32_t _SetEqual(const void *a, const void *b, int32_t n) {
-    if (n <= 0) return 1;
-    return memcmp(a, b, (size_t)n) == 0 ? 1 : 0;
+    return (int32_t)pir_rt_bitset_eq(a, b, (int64_t)n);
 }
 
 void _SetUnion(void *d, const void *a, const void *b, int32_t n) {
-    uint8_t *pd = (uint8_t *)d;
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < n; i++) pd[i] = (uint8_t)(pa[i] | pb[i]);
+    pir_rt_bitset_union(d, a, b, (int64_t)n);
 }
 
 void _SetInter(void *d, const void *a, const void *b, int32_t n) {
-    uint8_t *pd = (uint8_t *)d;
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < n; i++) pd[i] = (uint8_t)(pa[i] & pb[i]);
+    pir_rt_bitset_inter(d, a, b, (int64_t)n);
 }
 
 void _SetDiff(void *d, const void *a, const void *b, int32_t n) {
-    uint8_t *pd = (uint8_t *)d;
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < n; i++) pd[i] = (uint8_t)(pa[i] & (uint8_t)~pb[i]);
+    pir_rt_bitset_diff(d, a, b, (int64_t)n);
 }
 
 void _SetSymDiff(void *d, const void *a, const void *b, int32_t n) {
-    uint8_t *pd = (uint8_t *)d;
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < n; i++) pd[i] = (uint8_t)(pa[i] ^ pb[i]);
+    pir_rt_bitset_symdiff(d, a, b, (int64_t)n);
 }
 
 int32_t _SetSubset(const void *a, const void *b, int32_t n) {
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    for (int32_t i = 0; i < n; i++) {
-        if ((pa[i] & (uint8_t)~pb[i]) != 0) return 0;
-    }
-    return 1;
+    return (int32_t)pir_rt_bitset_le(a, b, (int64_t)n);
 }
 
 void *_DynArraySetLength(void *p, int64_t n, int32_t sz) {
@@ -1179,9 +1209,9 @@ int32_t _ImplementsInterface(void *obj, void *intf_ti) {
     return _GetItab(obj, intf_ti) != NULL ? 1 : 0;
 }
 
-/* POSIX Directory Scanning for SysUtils.FindFirst / FindNext / FindClose */
+/* PAL Directory Scanning for SysUtils.FindFirst / FindNext / FindClose */
 typedef struct {
-    DIR *dir;
+    void *dir;
     char dir_path[1024];
     char pattern[256];
 } FpcFindState;
@@ -1209,21 +1239,24 @@ static int fpc_glob_match(const char *pat, const char *str) {
 int32_t fpc_pir_find_next(void *handle, char **out_name, int32_t *out_attr, int64_t *out_size, int64_t *out_time) {
     FpcFindState *st = (FpcFindState *)handle;
     if (!st || !st->dir) return -1;
+    char dname[512];
     for (;;) {
-        struct dirent *de = readdir(st->dir);
-        if (!de) return -1;
-        if (!fpc_glob_match(st->pattern, de->d_name)) continue;
-        char full[1400];
-        snprintf(full, sizeof(full), "%s/%s", st->dir_path, de->d_name);
-        struct stat sb;
-        int32_t attr = 0x20; /* faArchive */
-        int64_t sz = 0, tm = 0;
-        if (stat(full, &sb) == 0) {
-            if (S_ISDIR(sb.st_mode)) attr = 0x10; /* faDirectory */
-            sz = (int64_t)sb.st_size;
-            tm = (int64_t)sb.st_mtime;
+        int32_t dkind = PIR_FILE_NONE;
+        int64_t nlen = __pir_os_dir_next(st->dir, dname, (int64_t)sizeof(dname), &dkind);
+        if (nlen <= 0) return -1;
+        if (!fpc_glob_match(st->pattern, dname)) continue;
+        char full[1600];
+        snprintf(full, sizeof(full), "%s/%s", st->dir_path, dname);
+        int32_t skind = dkind;
+        int32_t smode = 0;
+        int64_t sz = 0, mtime_ns = 0;
+        int32_t attr = (dkind == PIR_FILE_DIR) ? 0x10 : 0x20;
+        int64_t tm = 0;
+        if (__pir_os_path_stat(full, 1, &skind, &smode, &sz, &mtime_ns) == PIR_OK) {
+            attr = (skind == PIR_FILE_DIR) ? 0x10 : 0x20;
+            tm = mtime_ns / 1000000000LL;
         }
-        if (out_name) *out_name = fpc_pir_ansi_from_cstr(de->d_name);
+        if (out_name) *out_name = fpc_pir_ansi_from_cstr(dname);
         if (out_attr) *out_attr = attr;
         if (out_size) *out_size = sz;
         if (out_time) *out_time = tm;
@@ -1236,7 +1269,7 @@ int32_t fpc_pir_find_first(const char *path, int32_t attr_mask, void **out_handl
     (void)attr_mask;
     if (!path || !out_handle) return -1;
     *out_handle = NULL;
-    FpcFindState *st = (FpcFindState *)calloc(1, sizeof(FpcFindState));
+    FpcFindState *st = (FpcFindState *)__pir_os_calloc(1, (int64_t)sizeof(FpcFindState));
     if (!st) return -1;
     const char *slash = strrchr(path, '/');
     if (slash) {
@@ -1253,14 +1286,14 @@ int32_t fpc_pir_find_first(const char *path, int32_t attr_mask, void **out_handl
         snprintf(st->pattern, sizeof(st->pattern), "%s", path);
     }
     if (st->pattern[0] == '\0') strcpy(st->pattern, "*");
-    st->dir = opendir(st->dir_path);
+    st->dir = __pir_os_dir_open(st->dir_path);
     if (!st->dir) {
-        free(st);
+        __pir_os_free(st);
         return -1;
     }
     if (fpc_pir_find_next(st, out_name, out_attr, out_size, out_time) != 0) {
-        closedir(st->dir);
-        free(st);
+        __pir_os_dir_close(st->dir);
+        __pir_os_free(st);
         return -1;
     }
     *out_handle = st;
@@ -1270,8 +1303,8 @@ int32_t fpc_pir_find_first(const char *path, int32_t attr_mask, void **out_handl
 void fpc_pir_find_close(void *handle) {
     FpcFindState *st = (FpcFindState *)handle;
     if (!st) return;
-    if (st->dir) closedir(st->dir);
-    free(st);
+    if (st->dir) __pir_os_dir_close(st->dir);
+    __pir_os_free(st);
 }
 
 /* ========================================================================= */
@@ -1357,13 +1390,13 @@ void fpc_pir_file_assign(FpcFileRec *f, const char *path) {
     memset(f, 0, sizeof(*f));
     if (path && path[0] != '\0') {
         size_t n = strlen(path);
-        f->path = (char *)malloc(n + 1);
+        f->path = (char *)__pir_os_alloc((int64_t)(n + 1));
         if (f->path) memcpy(f->path, path, n + 1);
     }
 }
 
 void fpc_pir_file_reset(FpcFileRec *f, int32_t recsize, int32_t is_text) {
-    if (!f) { g_inoutres = 103; return; }
+    if (!f) { fpc_pir_inoutres = 103; return; }
     if (f->fp && f->fp != stdin && f->fp != stdout && f->fp != stderr) {
         fclose(f->fp);
         f->fp = NULL;
@@ -1373,21 +1406,21 @@ void fpc_pir_file_reset(FpcFileRec *f, int32_t recsize, int32_t is_text) {
     if (!f->path || f->path[0] == '\0') {
         f->fp = stdin;
         f->mode = 1;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
         return;
     }
     f->fp = fopen(f->path, "rb");
     if (!f->fp) {
-        g_inoutres = 2;
+        fpc_pir_inoutres = 2;
         f->mode = 0;
     } else {
         f->mode = 1;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
     }
 }
 
 void fpc_pir_file_rewrite(FpcFileRec *f, int32_t recsize, int32_t is_text) {
-    if (!f) { g_inoutres = 103; return; }
+    if (!f) { fpc_pir_inoutres = 103; return; }
     if (f->fp && f->fp != stdin && f->fp != stdout && f->fp != stderr) {
         fclose(f->fp);
         f->fp = NULL;
@@ -1397,36 +1430,36 @@ void fpc_pir_file_rewrite(FpcFileRec *f, int32_t recsize, int32_t is_text) {
     if (!f->path || f->path[0] == '\0') {
         f->fp = stdout;
         f->mode = 2;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
         return;
     }
     f->fp = fopen(f->path, "wb+");
     if (!f->fp) {
-        g_inoutres = 5;
+        fpc_pir_inoutres = 5;
         f->mode = 0;
     } else {
         f->mode = 2;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
     }
 }
 
 void fpc_pir_file_append(FpcFileRec *f) {
-    if (!f) { g_inoutres = 103; return; }
+    if (!f) { fpc_pir_inoutres = 103; return; }
     f->is_text = 1;
     f->recsize = 1;
     if (!f->path || f->path[0] == '\0') {
         f->fp = stdout;
         f->mode = 2;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
         return;
     }
     f->fp = fopen(f->path, "ab");
     if (!f->fp) {
-        g_inoutres = 5;
+        fpc_pir_inoutres = 5;
         f->mode = 0;
     } else {
         f->mode = 2;
-        g_inoutres = 0;
+        fpc_pir_inoutres = 0;
     }
 }
 
@@ -1437,7 +1470,7 @@ void fpc_pir_file_close(FpcFileRec *f) {
     }
     f->fp = NULL;
     f->mode = 0;
-    g_inoutres = 0;
+    fpc_pir_inoutres = 0;
 }
 
 int32_t fpc_pir_file_eof(FpcFileRec *f) {
@@ -1457,7 +1490,7 @@ int32_t fpc_pir_file_eoln(FpcFileRec *f) {
 }
 
 int64_t fpc_pir_file_size(FpcFileRec *f) {
-    if (!f || !f->fp) { g_inoutres = 103; return 0; }
+    if (!f || !f->fp) { fpc_pir_inoutres = 103; return 0; }
     long cur = ftell(f->fp);
     fseek(f->fp, 0, SEEK_END);
     long end = ftell(f->fp);
@@ -1467,24 +1500,24 @@ int64_t fpc_pir_file_size(FpcFileRec *f) {
 }
 
 int64_t fpc_pir_file_pos(FpcFileRec *f) {
-    if (!f || !f->fp) { g_inoutres = 103; return 0; }
+    if (!f || !f->fp) { fpc_pir_inoutres = 103; return 0; }
     long cur = ftell(f->fp);
     int64_t rsz = f->recsize > 0 ? f->recsize : 1;
     return (int64_t)cur / rsz;
 }
 
 void fpc_pir_file_seek(FpcFileRec *f, int64_t pos) {
-    if (!f || !f->fp) { g_inoutres = 103; return; }
+    if (!f || !f->fp) { fpc_pir_inoutres = 103; return; }
     int64_t rsz = f->recsize > 0 ? f->recsize : 1;
-    if (fseek(f->fp, (long)(pos * rsz), SEEK_SET) != 0) g_inoutres = 100;
-    else g_inoutres = 0;
+    if (fseek(f->fp, (long)(pos * rsz), SEEK_SET) != 0) fpc_pir_inoutres = 100;
+    else fpc_pir_inoutres = 0;
 }
 
 int64_t fpc_pir_file_blockread(FpcFileRec *f, void *buf, int64_t count) {
     if (!f || !f->fp || !buf || count <= 0) return 0;
     size_t rsz = (size_t)(f->recsize > 0 ? f->recsize : 1);
     size_t got = fread(buf, rsz, (size_t)count, f->fp);
-    g_inoutres = 0;
+    fpc_pir_inoutres = 0;
     return (int64_t)got;
 }
 
@@ -1492,15 +1525,14 @@ int64_t fpc_pir_file_blockwrite(FpcFileRec *f, const void *buf, int64_t count) {
     if (!f || !f->fp || !buf || count <= 0) return 0;
     size_t rsz = (size_t)(f->recsize > 0 ? f->recsize : 1);
     size_t wrote = fwrite(buf, rsz, (size_t)count, f->fp);
-    g_inoutres = (wrote == (size_t)count) ? 0 : 101;
+    fpc_pir_inoutres = (wrote == (size_t)count) ? 0 : 101;
     return (int64_t)wrote;
 }
 
 char *fpc_pir_readln_ansi(FpcFileRec *f) {
     FILE *fp = resolve_in_fp(f);
     size_t cap = 256, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) exit(203);
+    char *buf = (char *)pir_rt_xmalloc("fpc-pir", cap);
     int c;
     while ((c = fgetc(fp)) != EOF) {
         if (c == '\n') break;
@@ -1511,8 +1543,7 @@ char *fpc_pir_readln_ansi(FpcFileRec *f) {
         }
         if (len + 1 >= cap) {
             cap *= 2;
-            buf = (char *)realloc(buf, cap);
-            if (!buf) exit(203);
+            buf = (char *)pir_rt_xrealloc("fpc-pir", buf, cap);
         }
         buf[len++] = (char)c;
     }
@@ -1522,72 +1553,90 @@ char *fpc_pir_readln_ansi(FpcFileRec *f) {
 }
 
 void fpc_pir_file_erase(FpcFileRec *f) {
-    if (!f || !f->path) { g_inoutres = 2; return; }
-    g_inoutres = (unlink(f->path) == 0) ? 0 : 2;
+    if (!f || !f->path) { fpc_pir_inoutres = 2; return; }
+    fpc_pir_inoutres = (__pir_os_path_unlink(f->path) == PIR_OK) ? 0 : 2;
 }
 
 void fpc_pir_file_rename(FpcFileRec *f, const char *newname) {
-    if (!f || !f->path || !newname) { g_inoutres = 2; return; }
-    g_inoutres = (rename(f->path, newname) == 0) ? 0 : 2;
+    if (!f || !f->path || !newname) { fpc_pir_inoutres = 2; return; }
+    fpc_pir_inoutres = (__pir_os_path_rename(f->path, newname) == PIR_OK) ? 0 : 2;
 }
 
 /* ========================================================================= */
-/* OS, Filesystem, Process & Time Helpers                                    */
+/* OS, Filesystem, Process & Time Helpers (PAL-backed via __pir_os_*)        */
 /* ========================================================================= */
 
 char *fpc_pir_getenv(const char *name) {
-    if (!name) return NULL;
-    const char *v = getenv(name);
-    if (!v) return NULL;
-    return fpc_pir_ansi_from_cstr(v);
+    if (!name || name[0] == '\0') return NULL;
+    char stack_buf[4096];
+    int64_t n = __pir_os_getenv(name, stack_buf, (int64_t)sizeof(stack_buf));
+    if (n <= 0) return NULL;
+    if (n < (int64_t)sizeof(stack_buf)) {
+        return fpc_pir_ansi_new(stack_buf, n);
+    }
+    char *big = (char *)pir_rt_xmalloc("fpc-pir", (size_t)n + 1u);
+    int64_t n2 = __pir_os_getenv(name, big, n + 1);
+    char *res = (n2 > 0) ? fpc_pir_ansi_new(big, n2) : NULL;
+    free(big);
+    return res;
 }
 
 const char *fpc_pir_getenv_cstr(const char *name) {
-    if (!name) return NULL;
-    return getenv(name);
+    static char *g_env_heap = NULL;
+    static size_t g_env_cap = 0;
+    if (!name || name[0] == '\0') return NULL;
+    int64_t n = __pir_os_getenv(name, NULL, 0);
+    if (n < 0) return NULL;
+    size_t need = (size_t)n + 1u;
+    if (need > g_env_cap) {
+        g_env_heap = (char *)pir_rt_xrealloc("fpc-pir", g_env_heap, need);
+        g_env_cap = need;
+    }
+    if (__pir_os_getenv(name, g_env_heap, (int64_t)g_env_cap) < 0) return NULL;
+    return g_env_heap;
 }
 
 int32_t fpc_pir_file_exists(const char *path) {
     if (!path || path[0] == '\0') return 0;
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
-    return S_ISREG(st.st_mode) ? 1 : 0;
+    int32_t kind = PIR_FILE_NONE;
+    if (__pir_os_path_stat(path, 1, &kind, NULL, NULL, NULL) != PIR_OK) return 0;
+    return (kind == PIR_FILE_REG) ? 1 : 0;
 }
 
 int32_t fpc_pir_dir_exists(const char *path) {
     if (!path || path[0] == '\0') return 0;
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
-    return S_ISDIR(st.st_mode) ? 1 : 0;
+    int32_t kind = PIR_FILE_NONE;
+    if (__pir_os_path_stat(path, 1, &kind, NULL, NULL, NULL) != PIR_OK) return 0;
+    return (kind == PIR_FILE_DIR) ? 1 : 0;
 }
 
 int64_t fpc_pir_file_age(const char *path) {
     if (!path || path[0] == '\0') return -1;
-    struct stat st;
-    if (stat(path, &st) != 0) return -1;
-    return (int64_t)st.st_mtime;
+    int64_t mtime_ns = 0;
+    if (__pir_os_path_stat(path, 1, NULL, NULL, NULL, &mtime_ns) != PIR_OK) return -1;
+    return mtime_ns / 1000000000LL;
 }
 
 char *fpc_pir_get_current_dir(void) {
     char buf[4096];
-    if (!getcwd(buf, sizeof(buf))) return fpc_pir_ansi_from_cstr(".");
+    if (__pir_os_getcwd(buf, (int64_t)sizeof(buf)) < 0) return fpc_pir_ansi_from_cstr(".");
     return fpc_pir_ansi_from_cstr(buf);
 }
 
 int32_t fpc_pir_set_current_dir(const char *path) {
     if (!path) return 0;
-    return chdir(path) == 0 ? 1 : 0;
+    return (__pir_os_chdir(path) == PIR_OK) ? 1 : 0;
 }
 
 char *fpc_pir_expand_filename(const char *path) {
     if (!path || path[0] == '\0') return fpc_pir_get_current_dir();
     char resolved[4096];
-    if (realpath(path, resolved) != NULL) {
+    if (__pir_os_realpath(path, resolved, (int64_t)sizeof(resolved)) >= 0) {
         return fpc_pir_ansi_from_cstr(resolved);
     }
     if (path[0] == '/') return fpc_pir_ansi_from_cstr(path);
     char cwd[4096];
-    if (!getcwd(cwd, sizeof(cwd))) return fpc_pir_ansi_from_cstr(path);
+    if (__pir_os_getcwd(cwd, (int64_t)sizeof(cwd)) < 0) return fpc_pir_ansi_from_cstr(path);
     char full[4096];
     snprintf(full, sizeof(full), "%s/%s", cwd, path);
     return fpc_pir_ansi_from_cstr(full);
@@ -1595,102 +1644,117 @@ char *fpc_pir_expand_filename(const char *path) {
 
 int32_t fpc_pir_delete_file(const char *path) {
     if (!path) return 0;
-    return unlink(path) == 0 ? 1 : 0;
+    return (__pir_os_path_unlink(path) == PIR_OK) ? 1 : 0;
 }
 
 int32_t fpc_pir_rename_file(const char *oldn, const char *newn) {
     if (!oldn || !newn) return 0;
-    return rename(oldn, newn) == 0 ? 1 : 0;
+    return (__pir_os_path_rename(oldn, newn) == PIR_OK) ? 1 : 0;
 }
 
 int32_t fpc_pir_mkdir(const char *path) {
     if (!path) return 0;
-    return mkdir(path, 0755) == 0 ? 1 : 0;
+    return (__pir_os_mkdir(path, 0755) == PIR_OK) ? 1 : 0;
+}
+
+int32_t fpc_pir_rmdir(const char *path) {
+    if (!path) return 0;
+    return (__pir_os_rmdir(path) == PIR_OK) ? 1 : 0;
+}
+
+char *fpc_pir_mkdtemp(const char *prefix) {
+    char buf[4096];
+    if (__pir_os_mkdtemp(prefix, buf, (int64_t)sizeof(buf)) != PIR_OK) return NULL;
+    return fpc_pir_ansi_from_cstr(buf);
+}
+
+void fpc_pir_rmdir_rf(const char *path) {
+    if (!path || path[0] == '\0') return;
+    void *d = __pir_os_dir_open(path);
+    if (d) {
+        char name[512];
+        int32_t kind = PIR_FILE_NONE;
+        while (__pir_os_dir_next(d, name, (int64_t)sizeof(name), &kind) > 0) {
+            size_t plen = strlen(path);
+            size_t nlen = strlen(name);
+            char *child = (char *)pir_rt_xmalloc("fpc-pir", plen + nlen + 2u);
+            memcpy(child, path, plen);
+            child[plen] = '/';
+            memcpy(child + plen + 1u, name, nlen + 1u);
+            if (kind == PIR_FILE_DIR) {
+                fpc_pir_rmdir_rf(child);
+            } else {
+                (void)__pir_os_path_unlink(child);
+            }
+            free(child);
+        }
+        (void)__pir_os_dir_close(d);
+    }
+    (void)__pir_os_rmdir(path);
 }
 
 int32_t fpc_pir_chmod(const char *path, int32_t mode) {
     if (!path) return -1;
-    return chmod(path, (mode_t)mode);
+    return (__pir_os_path_chmod(path, mode) == PIR_OK) ? 0 : -1;
 }
 
 int32_t fpc_pir_system(const char *cmd) {
     if (!cmd) return -1;
-    int st = system(cmd);
-    if (st < 0) return -1;
-    if (WIFEXITED(st)) return (int32_t)WEXITSTATUS(st);
-    return 127;
+    return __pir_os_shell(cmd);
 }
 
 int32_t fpc_pir_getpid(void) {
-    return (int32_t)getpid();
+    return __pir_os_getpid();
 }
 
 void fpc_pir_get_local_time(uint16_t *year, uint16_t *month, uint16_t *day,
                             uint16_t *hour, uint16_t *minute, uint16_t *second,
                             uint16_t *msec) {
-    time_t now = time(NULL);
-    struct tm tm_val;
-    localtime_r(&now, &tm_val);
-    if (year)   *year   = (uint16_t)(tm_val.tm_year + 1900);
-    if (month)  *month  = (uint16_t)(tm_val.tm_mon + 1);
-    if (day)    *day    = (uint16_t)tm_val.tm_mday;
-    if (hour)   *hour   = (uint16_t)tm_val.tm_hour;
-    if (minute) *minute = (uint16_t)tm_val.tm_min;
-    if (second) *second = (uint16_t)tm_val.tm_sec;
-    if (msec)   *msec   = 0;
+    int64_t now_ns = __pir_os_clock_wall_ns();
+    int32_t f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    (void)__pir_os_local_time_fields(now_ns, f);
+    if (year)   *year   = (uint16_t)f[0];
+    if (month)  *month  = (uint16_t)f[1];
+    if (day)    *day    = (uint16_t)f[2];
+    if (hour)   *hour   = (uint16_t)f[3];
+    if (minute) *minute = (uint16_t)f[4];
+    if (second) *second = (uint16_t)f[5];
+    if (msec)   *msec   = (uint16_t)f[6];
 }
 
-/* Subprocess execution capturing stdout/stderr */
+/* Subprocess execution capturing stdout/stderr via PAL */
 int32_t fpc_pir_run_process(const char *exe, const char *const *argv, int32_t argc, char **out_ansi) {
     if (out_ansi) *out_ansi = NULL;
-    if (!exe) return -1;
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
+    if (!exe || argc < 0) return -1;
+    const char **av = (const char **)pir_rt_xmalloc("fpc-pir", ((size_t)argc + 2u) * sizeof(const char *));
+    av[0] = exe;
+    for (int32_t i = 0; i < argc; i++) {
+        av[i + 1] = (argv && argv[i]) ? argv[i] : "";
     }
-    if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
-        char **av = (char **)malloc(((size_t)argc + 2) * sizeof(char *));
-        if (!av) _exit(127);
-        av[0] = (char *)exe;
-        for (int32_t i = 0; i < argc; i++) av[i + 1] = (char *)(argv[i] ? argv[i] : "");
-        av[argc + 1] = NULL;
-        execvp(exe, av);
-        _exit(127);
-    }
-    close(pipefd[1]);
+    av[argc + 1] = NULL;
+    void *proc = __pir_os_proc_spawn(exe, av, PIR_PROC_SEARCH_PATH | PIR_PROC_CAPTURE_OUT | PIR_PROC_CAPTURE_ERR);
+    free(av);
+    if (!proc) return -1;
+
     size_t cap = 4096, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (buf) {
-        for (;;) {
-            if (len + 1024 > cap) {
-                cap *= 2;
-                char *nb = (char *)realloc(buf, cap);
-                if (!nb) break;
-                buf = nb;
-            }
-            ssize_t r = read(pipefd[0], buf + len, cap - len - 1);
-            if (r <= 0) break;
-            len += (size_t)r;
+    char *buf = (char *)pir_rt_xmalloc("fpc-pir", cap);
+    for (;;) {
+        if (len + 1024u > cap) {
+            cap *= 2u;
+            buf = (char *)pir_rt_xrealloc("fpc-pir", buf, cap);
         }
-        buf[len] = '\0';
+        int64_t r = __pir_os_proc_read(proc, buf + len, (int64_t)(cap - len - 1u));
+        if (r <= 0) break;
+        len += (size_t)r;
     }
-    close(pipefd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (out_ansi && buf) {
+    buf[len] = '\0';
+    int32_t rc = __pir_os_proc_wait(proc);
+    __pir_os_proc_free(proc);
+    if (out_ansi) {
         *out_ansi = fpc_pir_ansi_new(buf, (int64_t)len);
     }
     free(buf);
-    if (WIFEXITED(status)) return (int32_t)WEXITSTATUS(status);
-    return -1;
+    return rc;
 }
 
 /* ========================================================================= */
@@ -1709,26 +1773,16 @@ double fpc_pir_int(double x)   { return trunc(x); }
 int64_t fpc_pir_trunc(double x){ return (int64_t)trunc(x); }
 int64_t fpc_pir_round(double x){ return (int64_t)llround(x); }
 
-/* ========================================================================= */
-/* SysUtils.Format Helper                                                    */
-/* ========================================================================= */
-
+/* Stage-1 blaise_s0 (--fpc-rt) Format(fmt, [...]) bridge */
 typedef struct {
     int64_t tag;   /* 0=i64, 1=ansi, 2=f64, 3=char */
-    union {
-        int64_t i;
-        const char *s;
-        double f;
-    } val;
+    union { int64_t i; const char *s; double f; } val;
 } FpcFmtArg;
 
 static void fmt_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
-    if (*len + n + 1 > *cap) {
-        size_t ncap = *cap * 2 + n + 64;
-        char *nb = (char *)realloc(*buf, ncap);
-        if (!nb) return;
-        *buf = nb;
-        *cap = ncap;
+    if (*len + n + 1u > *cap) {
+        *cap = *cap * 2u + n + 64u;
+        *buf = (char *)pir_rt_xrealloc("fpc-pir", *buf, *cap);
     }
     memcpy(*buf + *len, src, n);
     *len += n;
@@ -1736,99 +1790,65 @@ static void fmt_append(char **buf, size_t *len, size_t *cap, const char *src, si
 }
 
 char *fpc_pir_format(const char *fmt, const void *args_ptr, int32_t nargs) {
-    if (!fmt) return fpc_pir_ansi_new("", 0);
+    if (!fmt) return NULL;
     const FpcFmtArg *args = (const FpcFmtArg *)args_ptr;
-    size_t cap = strlen(fmt) + 64, len = 0;
-    char *out = (char *)malloc(cap);
-    if (!out) exit(203);
+    size_t cap = strlen(fmt) + 64u, len = 0;
+    char *out = (char *)pir_rt_xmalloc("fpc-pir", cap);
     out[0] = '\0';
     int32_t ai = 0;
-    const char *p = fmt;
-    while (*p) {
-        if (*p != '%') {
-            fmt_append(&out, &len, &cap, p, 1);
-            p++;
-            continue;
-        }
+    for (const char *p = fmt; *p; ) {
+        if (*p != '%') { fmt_append(&out, &len, &cap, p++, 1); continue; }
         p++;
-        if (*p == '%') {
-            fmt_append(&out, &len, &cap, "%", 1);
-            p++;
-            continue;
-        }
-        int left_align = 0;
+        if (*p == '%') { fmt_append(&out, &len, &cap, "%", 1); p++; continue; }
+        int left_align = 0, width = 0, prec = -1, zero_pad = 0;
         if (*p == '-') { left_align = 1; p++; }
-        int width = 0;
-        int prec = -1;
-        int zero_pad = 0;
         if (*p == '0') zero_pad = 1;
-        while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
-        if (*p == '.') {
-            p++;
-            prec = 0;
-            if (*p == '0') zero_pad = 1;
-            while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); p++; }
-        }
-        char spec = *p;
-        if (spec) p++;
-        char tmp[128];
-        tmp[0] = '\0';
+        while (*p >= '0' && *p <= '9') { width = width * 10 + (*p++ - '0'); }
+        if (*p == '.') { p++; prec = 0; while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0'); }
+        char spec = *p ? *p++ : '\0';
+        char tmp[128] = "";
         const char *str = tmp;
         size_t slen = 0;
         int32_t idx = ai++;
-        if (idx >= nargs || !args) {
-            str = "";
-            slen = 0;
-        } else if (spec == 'd' || spec == 'D' || spec == 'u' || spec == 'U') {
-            int64_t v = (args[idx].tag == 0) ? args[idx].val.i : 0;
-            int min_digits = (prec > 0) ? prec : (zero_pad ? width : 0);
-            int n;
-            if (spec == 'u' || spec == 'U') {
-                if (min_digits > 0) n = snprintf(tmp, sizeof(tmp), "%0*" PRIu64, min_digits, (uint64_t)v);
-                else n = snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)v);
-            } else {
-                if (min_digits > 0) n = snprintf(tmp, sizeof(tmp), "%0*" PRId64, min_digits, v);
-                else n = snprintf(tmp, sizeof(tmp), "%" PRId64, v);
+        if (idx < nargs && args) {
+            if (spec == 'd' || spec == 'D' || spec == 'u' || spec == 'U') {
+                int64_t v = (args[idx].tag == 0) ? args[idx].val.i : 0;
+                int n;
+                if (spec == 'u' || spec == 'U') {
+                    n = (prec >= 0) ? snprintf(tmp, sizeof(tmp), "%.*" PRIu64, prec, (uint64_t)v)
+                                    : snprintf(tmp, sizeof(tmp), "%" PRIu64, (uint64_t)v);
+                } else {
+                    n = (prec >= 0) ? snprintf(tmp, sizeof(tmp), "%.*" PRId64, prec, v)
+                                    : snprintf(tmp, sizeof(tmp), "%" PRId64, v);
+                }
+                slen = (n > 0) ? (size_t)n : 0;
+            } else if (spec == 'x' || spec == 'X') {
+                uint64_t v = (args[idx].tag == 0) ? (uint64_t)args[idx].val.i : 0;
+                int n = (prec >= 0)
+                    ? snprintf(tmp, sizeof(tmp), (spec == 'X') ? "%.*" PRIX64 : "%.*" PRIx64, prec, v)
+                    : snprintf(tmp, sizeof(tmp), (spec == 'X') ? "%" PRIX64 : "%" PRIx64, v);
+                slen = (n > 0) ? (size_t)n : 0;
+            } else if (spec == 's' || spec == 'S') {
+                str = (args[idx].tag == 1 && args[idx].val.s) ? args[idx].val.s : "";
+                slen = strlen(str);
+                if (prec >= 0 && (size_t)prec < slen) slen = (size_t)prec;
+            } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
+                double v = (args[idx].tag == 2) ? args[idx].val.f : (double)args[idx].val.i;
+                char *fs = fpc_pir_format_float(v, prec, (uint8_t)spec);
+                if (fs) { slen = (size_t)fpc_pir_ansi_len(fs); if (slen >= sizeof(tmp)) slen = sizeof(tmp) - 1u; memcpy(tmp, fs, slen); tmp[slen] = '\0'; fpc_pir_ansi_decref(fs); }
+            } else if (spec == 'c' || spec == 'C') {
+                tmp[0] = (char)(args[idx].val.i & 0xFF); tmp[1] = '\0'; slen = 1;
             }
-            slen = (n > 0) ? (size_t)n : 0;
-        } else if (spec == 'x' || spec == 'X') {
-            uint64_t v = (args[idx].tag == 0) ? (uint64_t)args[idx].val.i : 0;
-            int min_digits = (prec > 0) ? prec : (zero_pad ? width : 0);
-            int n;
-            if (min_digits > 0) n = snprintf(tmp, sizeof(tmp), (spec == 'X') ? "%0*" PRIX64 : "%0*" PRIx64, min_digits, v);
-            else n = snprintf(tmp, sizeof(tmp), (spec == 'X') ? "%" PRIX64 : "%" PRIx64, v);
-            slen = (n > 0) ? (size_t)n : 0;
-        } else if (spec == 's' || spec == 'S') {
-            str = (args[idx].tag == 1 && args[idx].val.s) ? args[idx].val.s : "";
-            slen = strlen(str);
-            if (prec >= 0 && (size_t)prec < slen) slen = (size_t)prec;
-        } else if (spec == 'f' || spec == 'F' || spec == 'g' || spec == 'G' || spec == 'e' || spec == 'E') {
-            double v = (args[idx].tag == 2) ? args[idx].val.f : (double)args[idx].val.i;
-            int n;
-            if (prec >= 0) n = snprintf(tmp, sizeof(tmp), "%.*f", prec, v);
-            else n = snprintf(tmp, sizeof(tmp), "%.15g", v);
-            slen = (n > 0) ? (size_t)n : 0;
-        } else if (spec == 'c' || spec == 'C') {
-            tmp[0] = (char)(args[idx].val.i & 0xFF);
-            tmp[1] = '\0';
-            slen = 1;
         }
         int pad = (width > (int)slen) ? (width - (int)slen) : 0;
-        if (!left_align) {
-            char pc = zero_pad ? '0' : ' ';
-            for (int k = 0; k < pad; k++) fmt_append(&out, &len, &cap, &pc, 1);
-        }
+        if (!left_align) { char pc = zero_pad ? '0' : ' '; for (int k = 0; k < pad; k++) fmt_append(&out, &len, &cap, &pc, 1); }
         fmt_append(&out, &len, &cap, str, slen);
-        if (left_align) {
-            char pc = ' ';
-            for (int k = 0; k < pad; k++) fmt_append(&out, &len, &cap, &pc, 1);
-        }
+        if (left_align) { char pc = ' '; for (int k = 0; k < pad; k++) fmt_append(&out, &len, &cap, &pc, 1); }
     }
     char *res = fpc_pir_ansi_new(out, (int64_t)len);
     free(out);
     return res;
 }
-
 
 /* ========================================================================= */
 /* Bit Intrinsics (BSF / BSR / PopCnt / BSwap)                               */
@@ -1883,10 +1903,12 @@ void fpc_rt_zeromem(void *p, uint64_t len) {
     if (p && len > 0) memset(p, 0, (size_t)len);
 }
 
-void fpc_rt_sstr_setlength(uint8_t *s, int64_t len) {
+void fpc_rt_sstr_setlength(uint8_t *s, int64_t high_s, int64_t len) {
     if (!s) return;
+    if (high_s < 0) high_s = 0;
+    if (high_s > 255) high_s = 255;
     if (len < 0) len = 0;
-    if (len > 255) len = 255;
+    if (len > high_s) len = high_s;
     s[0] = (uint8_t)len;
 }
 
@@ -1894,23 +1916,25 @@ void fpc_rt_sstr_assign(int32_t len, const uint8_t *sstr, uint8_t *dstr) {
     fpc_pir_sstr_assign(dstr, (int64_t)len, sstr);
 }
 
-void fpc_rt_sstr_to_sstr(uint8_t *res, const uint8_t *sstr) {
-    fpc_pir_sstr_assign(res, 255, sstr);
+void fpc_rt_sstr_to_sstr(uint8_t *res, int64_t high_res, const uint8_t *sstr) {
+    fpc_pir_sstr_assign(res, high_res, sstr);
 }
 
-void fpc_rt_sstr_concat(uint8_t *dests, const uint8_t *s1, const uint8_t *s2) {
-    fpc_pir_sstr_concat(dests, 255, s1, s2);
+void fpc_rt_sstr_concat(uint8_t *dests, int64_t high_dest, const uint8_t *s1, const uint8_t *s2) {
+    fpc_pir_sstr_concat(dests, high_dest, s1, s2);
 }
 
-void fpc_rt_sstr_concat_multi(uint8_t *dests, const uint8_t *const *sarr, int64_t high_idx) {
+void fpc_rt_sstr_concat_multi(uint8_t *dests, int64_t high_dest, const uint8_t *const *sarr, int64_t high_idx) {
     if (!dests) return;
+    if (high_dest < 0) high_dest = 0;
+    if (high_dest > 255) high_dest = 255;
     uint8_t tmp[256];
     int64_t pos = 0;
     for (int64_t i = 0; i <= high_idx && sarr; i++) {
         const uint8_t *p = sarr[i];
         if (!p) continue;
         int64_t n = (int64_t)p[0];
-        if (pos + n > 255) n = 255 - pos;
+        if (pos + n > high_dest) n = high_dest - pos;
         if (n > 0) {
             memcpy(tmp + 1 + pos, p + 1, (size_t)n);
             pos += n;
@@ -1920,19 +1944,22 @@ void fpc_rt_sstr_concat_multi(uint8_t *dests, const uint8_t *const *sarr, int64_
     memcpy(dests, tmp, (size_t)(pos + 1));
 }
 
-void fpc_rt_sstr_append(uint8_t *s1, const uint8_t *s2) {
+void fpc_rt_sstr_append(uint8_t *s1, int64_t high_s1, const uint8_t *s2) {
     if (!s1 || !s2) return;
+    if (high_s1 < 0) high_s1 = 0;
+    if (high_s1 > 255) high_s1 = 255;
     int64_t l1 = (int64_t)s1[0];
+    if (l1 > high_s1) l1 = high_s1;
     int64_t l2 = (int64_t)s2[0];
-    if (l1 + l2 > 255) l2 = 255 - l1;
+    if (l1 + l2 > high_s1) l2 = high_s1 - l1;
     if (l2 > 0) {
         memcpy(s1 + 1 + l1, s2 + 1, (size_t)l2);
         s1[0] = (uint8_t)(l1 + l2);
     }
 }
 
-void fpc_rt_pchar_to_sstr(uint8_t *res, const char *p) {
-    fpc_pir_sstr_from_cstr(res, 255, p);
+void fpc_rt_pchar_to_sstr(uint8_t *res, int64_t high_res, const char *p) {
+    fpc_pir_sstr_from_cstr(res, high_res, p);
 }
 
 int64_t fpc_rt_pchar_len(const char *p) {
@@ -1946,8 +1973,10 @@ int64_t fpc_rt_pwidechar_len(const uint16_t *p) {
     return n;
 }
 
-void fpc_rt_chararr_to_sstr(uint8_t *res, const char *arr, int64_t high_idx, uint8_t zerobased) {
+void fpc_rt_chararr_to_sstr(uint8_t *res, int64_t high_res, const char *arr, int64_t high_idx, uint8_t zerobased) {
     if (!res) return;
+    if (high_res < 0) high_res = 0;
+    if (high_res > 255) high_res = 255;
     int64_t n = high_idx + 1;
     if (n < 0) n = 0;
     if (zerobased && arr) {
@@ -1955,7 +1984,7 @@ void fpc_rt_chararr_to_sstr(uint8_t *res, const char *arr, int64_t high_idx, uin
         while (zn < n && arr[zn] != '\0') zn++;
         n = zn;
     }
-    if (n > 255) n = 255;
+    if (n > high_res) n = high_res;
     res[0] = (uint8_t)n;
     if (n > 0 && arr) memcpy(res + 1, arr, (size_t)n);
 }
@@ -1979,14 +2008,14 @@ void fpc_rt_char_copy(uint8_t *ret, uint8_t c, int64_t idx, int64_t cnt) {
     else { ret[0] = 0; }
 }
 
-void fpc_rt_sstr_insert(const uint8_t *src, uint8_t *s, int64_t idx) {
-    fpc_pir_sstr_insert(src, s, 255, idx);
+void fpc_rt_sstr_insert(const uint8_t *src, uint8_t *s, int64_t high_s, int64_t idx) {
+    fpc_pir_sstr_insert(src, s, high_s, idx);
 }
 
-void fpc_rt_sstr_insert_char(uint8_t c, uint8_t *s, int64_t idx) {
+void fpc_rt_sstr_insert_char(uint8_t c, uint8_t *s, int64_t high_s, int64_t idx) {
     uint8_t tmp[2];
     tmp[0] = 1; tmp[1] = c;
-    fpc_pir_sstr_insert(tmp, s, 255, idx);
+    fpc_pir_sstr_insert(tmp, s, high_s, idx);
 }
 
 /* Dynamic array compilerprocs */
@@ -2001,6 +2030,17 @@ static int64_t fpc_rt_dynarr_elesize(const void *pti) {
         if (v > 0 && v < (1 << 20)) esz = v;
     }
     return esz;
+}
+
+static void *fpc_rt_dynarr_eletype(const void *pti) {
+    if (!pti) return NULL;
+    const uint8_t *t = (const uint8_t *)pti;
+    uint8_t nlen = t[1];
+    size_t ofs = ((size_t)2 + (size_t)nlen + 7u) & ~(size_t)7u;
+    void **eltype2_ref = NULL;
+    memcpy(&eltype2_ref, t + ofs + 8, sizeof(eltype2_ref));
+    if (!eltype2_ref) return NULL;
+    return *eltype2_ref;
 }
 
 void *fpc_rt_dynarr_copy(const void *psrc, void *ti, int64_t lowidx, int64_t count) {
@@ -2026,7 +2066,16 @@ void fpc_rt_dynarr_incr(void *p) {
 
 void fpc_rt_dynarr_setlength(void **p, void *pti, int64_t dimcount, const int64_t *dims) {
     if (!p || dimcount <= 0 || !dims) return;
-    fpc_pir_dynarr_setlength(p, dims[0], fpc_rt_dynarr_elesize(pti));
+    int64_t esz = fpc_rt_dynarr_elesize(pti);
+    fpc_pir_dynarr_setlength(p, dims[0], esz);
+    if (dimcount > 1 && *p && dims[0] > 0) {
+        void *sub_ti = fpc_rt_dynarr_eletype(pti);
+        uint8_t *base = (uint8_t *)(*p);
+        for (int64_t i = 0; i < dims[0]; i++) {
+            void **elem_ptr = (void **)(base + (size_t)i * (size_t)esz);
+            fpc_rt_dynarr_setlength(elem_ptr, sub_ti, dimcount - 1, dims + 1);
+        }
+    }
 }
 
 void fpc_rt_dynarr_assign(void **dest, void *src, void *ti) {
@@ -2037,11 +2086,56 @@ void fpc_rt_dynarr_assign(void **dest, void *src, void *ti) {
 }
 
 void fpc_rt_dynarr_delete(void **p, int64_t source, int64_t count, void *pti) {
-    (void)p; (void)source; (void)count; (void)pti;
+    if (!p || !*p || count <= 0 || source < 0) return;
+    int64_t len = fpc_pir_dynarr_len(*p);
+    if (source >= len) return;
+    if (count > len - source) count = len - source;
+    int64_t newlen = len - count;
+    if (newlen <= 0) {
+        *p = NULL;
+        return;
+    }
+    int64_t esz = fpc_rt_dynarr_elesize(pti);
+    void *na = NULL;
+    fpc_pir_dynarr_setlength(&na, newlen, esz);
+    if (!na) return;
+    const uint8_t *src = (const uint8_t *)(*p);
+    uint8_t *dst = (uint8_t *)na;
+    if (source > 0) {
+        memcpy(dst, src, (size_t)source * (size_t)esz);
+    }
+    int64_t tail = len - (source + count);
+    if (tail > 0) {
+        memcpy(dst + (size_t)source * (size_t)esz,
+               src + (size_t)(source + count) * (size_t)esz,
+               (size_t)tail * (size_t)esz);
+    }
+    *p = na;
 }
 
 void fpc_rt_dynarr_insert(void **p, int64_t source, void *data, int64_t count, void *pti) {
-    (void)p; (void)source; (void)data; (void)count; (void)pti;
+    if (!p || !data || count <= 0) return;
+    int64_t len = fpc_pir_dynarr_len(*p);
+    if (source < 0) source = 0;
+    if (source > len) source = len;
+    int64_t newlen = len + count;
+    int64_t esz = fpc_rt_dynarr_elesize(pti);
+    void *na = NULL;
+    fpc_pir_dynarr_setlength(&na, newlen, esz);
+    if (!na) return;
+    const uint8_t *src = (const uint8_t *)(*p);
+    uint8_t *dst = (uint8_t *)na;
+    if (source > 0 && src) {
+        memcpy(dst, src, (size_t)source * (size_t)esz);
+    }
+    memcpy(dst + (size_t)source * (size_t)esz, data, (size_t)count * (size_t)esz);
+    int64_t tail = len - source;
+    if (tail > 0 && src) {
+        memcpy(dst + (size_t)(source + count) * (size_t)esz,
+               src + (size_t)source * (size_t)esz,
+               (size_t)tail * (size_t)esz);
+    }
+    *p = na;
 }
 
 void fpc_rt_dynarr_concat(void **dest, void *pti, const void *src1, const void *src2) {
@@ -2080,34 +2174,34 @@ void fpc_rt_dynarr_rangecheck(void *p, int64_t i) {
 }
 
 /* Str / Val compilerprocs */
-void fpc_rt_sstr_sint(int64_t v, int64_t len, uint8_t *s) {
-    fpc_pir_str_int_sstr(v, (int32_t)len, s, 255);
+void fpc_rt_sstr_sint(int64_t v, int64_t len, uint8_t *s, int64_t high_s) {
+    fpc_pir_str_int_sstr(v, (int32_t)len, s, high_s);
 }
 
-void fpc_rt_sstr_uint(uint64_t v, int64_t len, uint8_t *s) {
-    fpc_pir_str_uint_sstr(v, (int32_t)len, s, 255);
+void fpc_rt_sstr_uint(uint64_t v, int64_t len, uint8_t *s, int64_t high_s) {
+    fpc_pir_str_uint_sstr(v, (int32_t)len, s, high_s);
 }
 
-void fpc_rt_sstr_float(double d, int64_t len, int64_t fr, int64_t rt, uint8_t *s) {
+void fpc_rt_sstr_float(double d, int64_t len, int64_t fr, int64_t rt, uint8_t *s, int64_t high_s) {
     (void)rt;
-    fpc_pir_str_float_sstr(d, (int32_t)len, (int32_t)fr, s, 255);
+    fpc_pir_str_float_sstr(d, (int32_t)len, (int32_t)fr, s, high_s);
 }
 
-void fpc_rt_sstr_bool(uint8_t b, int64_t len, uint8_t *s) {
+void fpc_rt_sstr_bool(uint8_t b, int64_t len, uint8_t *s, int64_t high_s) {
     const char *t = b ? "TRUE" : "FALSE";
     char buf[64];
     if (len > 0) snprintf(buf, sizeof(buf), "%*s", (int)len, t);
     else snprintf(buf, sizeof(buf), "%s", t);
-    fpc_pir_sstr_from_cstr(s, 255, buf);
+    fpc_pir_sstr_from_cstr(s, high_s, buf);
 }
 
-void fpc_rt_sstr_enum(int64_t ordinal, int64_t len, void *typinfo, void *ord2str, uint8_t *s) {
+void fpc_rt_sstr_enum(int64_t ordinal, int64_t len, void *typinfo, void *ord2str, uint8_t *s, int64_t high_s) {
     (void)typinfo; (void)ord2str;
-    fpc_pir_str_int_sstr(ordinal, (int32_t)len, s, 255);
+    fpc_pir_str_int_sstr(ordinal, (int32_t)len, s, high_s);
 }
 
-void fpc_rt_sstr_curr(int64_t c, int64_t len, int64_t fr, uint8_t *s) {
-    fpc_pir_str_float_sstr((double)c / 10000.0, (int32_t)len, (int32_t)fr, s, 255);
+void fpc_rt_sstr_curr(int64_t c, int64_t len, int64_t fr, uint8_t *s, int64_t high_s) {
+    fpc_pir_str_float_sstr((double)c / 10000.0, (int32_t)len, (int32_t)fr, s, high_s);
 }
 
 void fpc_rt_ansi_sint(int64_t v, int64_t len, char **s, uint16_t cp) {
@@ -2134,7 +2228,7 @@ void fpc_rt_ansi_float(double d, int64_t len, int64_t fr, int64_t rt, char **s, 
 void fpc_rt_ansi_bool(uint8_t b, int64_t len, char **s, uint16_t cp) {
     (void)cp;
     uint8_t tmp[256];
-    fpc_rt_sstr_bool(b, len, tmp);
+    fpc_rt_sstr_bool(b, len, tmp, 255);
     if (s) *s = fpc_pir_sstr_to_ansi(tmp);
 }
 
@@ -2167,13 +2261,21 @@ int64_t fpc_rt_val_sint_sstr(int64_t destsize, const uint8_t *s, int64_t *code) 
     if (n > 0) memcpy(buf, s + 1, (size_t)n);
     buf[n] = '\0';
     int32_t c32 = 0;
-    int64_t r = fpc_pir_val_int(buf, &c32);
+    int64_t r = fpc_pir_val_sint(buf, &c32);
     if (code) *code = (int64_t)c32;
     return r;
 }
 
 uint64_t fpc_rt_val_uint_sstr(const uint8_t *s, int64_t *code) {
-    return (uint64_t)fpc_rt_val_sint_sstr(8, s, code);
+    char buf[260];
+    int64_t n = s ? (int64_t)s[0] : 0;
+    if (n > 255) n = 255;
+    if (n > 0) memcpy(buf, s + 1, (size_t)n);
+    buf[n] = '\0';
+    int32_t c32 = 0;
+    uint64_t r = fpc_pir_val_uint(buf, &c32);
+    if (code) *code = (int64_t)c32;
+    return r;
 }
 
 double fpc_rt_val_real_ansi(const char *s, int64_t *code) {
@@ -2186,13 +2288,16 @@ double fpc_rt_val_real_ansi(const char *s, int64_t *code) {
 int64_t fpc_rt_val_sint_ansi(int64_t destsize, const char *s, int64_t *code) {
     (void)destsize;
     int32_t c32 = 0;
-    int64_t r = fpc_pir_val_int(s ? s : "", &c32);
+    int64_t r = fpc_pir_val_sint(s ? s : "", &c32);
     if (code) *code = (int64_t)c32;
     return r;
 }
 
 uint64_t fpc_rt_val_uint_ansi(const char *s, int64_t *code) {
-    return (uint64_t)fpc_rt_val_sint_ansi(8, s, code);
+    int32_t c32 = 0;
+    uint64_t r = fpc_pir_val_uint(s ? s : "", &c32);
+    if (code) *code = (int64_t)c32;
+    return r;
 }
 
 int64_t fpc_rt_val_curr_sstr(const uint8_t *s, int64_t *code) {
@@ -2232,8 +2337,7 @@ void fpc_rt_ansi_concat_multi(char **dest, const char *const *sarr, int64_t high
     if (!dest) return;
     int64_t tot = 0;
     for (int64_t i = 0; i <= high_idx && sarr; i++) tot += fpc_pir_ansi_len(sarr[i]);
-    char *buf = (char *)malloc((size_t)(tot + 1));
-    if (!buf) exit(203);
+    char *buf = (char *)pir_rt_xmalloc("fpc-pir", (size_t)(tot + 1));
     int64_t off = 0;
     for (int64_t i = 0; i <= high_idx && sarr; i++) {
         int64_t l = fpc_pir_ansi_len(sarr[i]);
@@ -2244,8 +2348,8 @@ void fpc_rt_ansi_concat_multi(char **dest, const char *const *sarr, int64_t high
     free(buf);
 }
 
-void fpc_rt_ansi_to_sstr(uint8_t *res, const char *s) {
-    fpc_pir_sstr_from_ansi(res, 255, s);
+void fpc_rt_ansi_to_sstr(uint8_t *res, int64_t high_res, const char *s) {
+    fpc_pir_sstr_from_ansi(res, high_res, s);
 }
 
 char *fpc_rt_ansi_to_ansi(const char *s, uint16_t cp) {
@@ -2303,11 +2407,23 @@ void fpc_rt_ansi_setlength(char **ps, int64_t l, uint16_t cp) {
     fpc_pir_ansi_setlength(ps, l);
 }
 
-void fpc_rt_ustr_decr(void **ps) { if (ps) *ps = NULL; }
-void fpc_rt_ustr_incr(void *p) { (void)p; }
-void fpc_rt_ustr_to_sstr(uint8_t *res, const uint16_t *u) {
+void fpc_rt_ustr_decr(void **ps) {
+    if (!ps || !*ps) return;
+    FpcStrHdr *h = ((FpcStrHdr *)(*ps)) - 1;
+    if (h->refcnt > 0) {
+        h->refcnt--;
+        if (h->refcnt == 0) __pir_os_free(h);
+    }
+    *ps = NULL;
+}
+void fpc_rt_ustr_incr(void *p) {
+    if (!p) return;
+    FpcStrHdr *h = ((FpcStrHdr *)p) - 1;
+    if (h->refcnt > 0) h->refcnt++;
+}
+void fpc_rt_ustr_to_sstr(uint8_t *res, int64_t high_res, const uint16_t *u) {
     char *a = fpc_pir_ustr_to_ansi(u);
-    fpc_pir_sstr_from_ansi(res, 255, a);
+    fpc_pir_sstr_from_ansi(res, high_res, a);
 }
 uint16_t *fpc_rt_sstr_to_ustr(const uint8_t *s) {
     return fpc_pir_ustr_from_ansi(fpc_pir_sstr_to_ansi(s));
@@ -2316,7 +2432,13 @@ char *fpc_rt_ustr_to_ansi(const uint16_t *u, uint16_t cp) {
     (void)cp;
     return fpc_pir_ustr_to_ansi(u);
 }
-void fpc_rt_ustr_assign(void **dst, void *src) { if (dst) *dst = src; }
+void fpc_rt_ustr_assign(void **dst, void *src) {
+    if (!dst) return;
+    if (*dst == src) return;
+    fpc_rt_ustr_incr(src);
+    fpc_rt_ustr_decr(dst);
+    *dst = src;
+}
 void fpc_rt_ustr_concat(uint16_t **dst, const uint16_t *s1, const uint16_t *s2) {
     if (dst) *dst = fpc_pir_ustr_concat(s1, s2);
 }
@@ -2337,7 +2459,15 @@ uint16_t *fpc_rt_ustr_copy(const uint16_t *u, int64_t idx, int64_t cnt) {
     if (idx - 1 + cnt > n) cnt = n - (idx - 1);
     return fpc_pir_ustr_new(u + (idx - 1), cnt);
 }
-void *fpc_rt_ustr_unique(void **ps) { return ps ? *ps : NULL; }
+void *fpc_rt_ustr_unique(void **ps) {
+    if (!ps || !*ps) return NULL;
+    FpcStrHdr *h = ((FpcStrHdr *)(*ps)) - 1;
+    if (h->refcnt == 1) return *ps;
+    uint16_t *copy = fpc_pir_ustr_new((const uint16_t *)(*ps), h->len);
+    fpc_rt_ustr_decr(ps);
+    *ps = copy;
+    return copy;
+}
 uint16_t fpc_rt_char_to_uchar(uint8_t c) { return (uint16_t)c; }
 uint8_t fpc_rt_uchar_to_char(uint16_t u) { return (uint8_t)(u & 0xFFu); }
 uint16_t *fpc_rt_uchar_to_ustr(uint16_t u) { return fpc_pir_ustr_new(&u, 1); }
@@ -2351,10 +2481,12 @@ char *fpc_rt_pwidechar_to_ansi(const uint16_t *p, uint16_t cp) {
     (void)cp;
     return fpc_pir_ustr_to_ansi(fpc_rt_pwidechar_to_ustr(p));
 }
-void fpc_rt_pwidechar_to_sstr(uint8_t *res, const uint16_t *p) {
-    int64_t n = fpc_rt_pwidechar_len(p);
-    if (n > 255) n = 255;
+void fpc_rt_pwidechar_to_sstr(uint8_t *res, int64_t high_res, const uint16_t *p) {
     if (!res) return;
+    if (high_res < 0) high_res = 0;
+    if (high_res > 255) high_res = 255;
+    int64_t n = fpc_rt_pwidechar_len(p);
+    if (n > high_res) n = high_res;
     res[0] = (uint8_t)n;
     for (int64_t i = 0; i < n; i++) res[1 + i] = (uint8_t)(p[i] & 0xFFu);
 }
@@ -2394,9 +2526,9 @@ void fpc_rt_readln_end(FpcFileRec *f) {
     int c;
     while ((c = fgetc(fp)) != EOF && c != '\n') {}
 }
-void fpc_rt_read_sstr(FpcFileRec *f, uint8_t *s) {
+void fpc_rt_read_sstr(FpcFileRec *f, uint8_t *s, int64_t high_s) {
     char *line = fpc_pir_readln_ansi(f);
-    fpc_pir_sstr_from_ansi(s, 255, line);
+    fpc_pir_sstr_from_ansi(s, high_s, line);
 }
 void fpc_rt_read_ansi(FpcFileRec *f, char **s, uint16_t cp) {
     (void)cp;
@@ -2408,17 +2540,17 @@ void fpc_rt_read_char(FpcFileRec *f, uint8_t *c) {
 }
 void fpc_rt_read_i64(FpcFileRec *f, int64_t *l) {
     long long v = 0;
-    if (fscanf(resolve_in_fp(f), "%lld", &v) != 1) g_inoutres = 106;
+    if (fscanf(resolve_in_fp(f), "%lld", &v) != 1) fpc_pir_inoutres = 106;
     if (l) *l = (int64_t)v;
 }
 void fpc_rt_read_u64(FpcFileRec *f, uint64_t *u) {
     unsigned long long v = 0;
-    if (fscanf(resolve_in_fp(f), "%llu", &v) != 1) g_inoutres = 106;
+    if (fscanf(resolve_in_fp(f), "%llu", &v) != 1) fpc_pir_inoutres = 106;
     if (u) *u = (uint64_t)v;
 }
 void fpc_rt_read_f64(FpcFileRec *f, double *v) {
     double d = 0.0;
-    if (fscanf(resolve_in_fp(f), "%lf", &d) != 1) g_inoutres = 106;
+    if (fscanf(resolve_in_fp(f), "%lf", &d) != 1) fpc_pir_inoutres = 106;
     if (v) *v = d;
 }
 void fpc_rt_read_enum(void *s2o, FpcFileRec *f, int32_t *ord) {
@@ -2474,7 +2606,7 @@ void *fpc_rt_help_ctor(void *self, void **vmt, uint32_t vmt_pos) {
         if (sz < 8) sz = 8;
     }
     if (!self && sz > 0) {
-        self = calloc(1, (size_t)sz);
+        self = fpc_pir_allocmem(sz);
     }
     if (self && vmt && *vmt && (int64_t)vmt_pos + 8 <= sz) {
         *(void **)((uint8_t *)self + vmt_pos) = *vmt;
@@ -2483,11 +2615,11 @@ void *fpc_rt_help_ctor(void *self, void **vmt, uint32_t vmt_pos) {
 }
 void fpc_rt_help_dtor(void *self, void *vmt, uint32_t vmt_pos) {
     (void)vmt_pos;
-    if (self && vmt) free(self);
+    if (self && vmt) __pir_os_free(self);
 }
 void fpc_rt_help_fail(void *self, void **vmt, uint32_t vmt_pos) {
     (void)vmt_pos;
-    if (self && vmt && *vmt) free(self);
+    if (self && vmt && *vmt) __pir_os_free(self);
 }
 void fpc_rt_check_obj(void *vmt) { if (!vmt) fpc_pir_runerror(210); }
 void fpc_rt_check_obj_ext(void *vmt, void *expvmt) {
@@ -2549,44 +2681,49 @@ void fpc_rt_copy_rtti_proc(void *src, void *dst, void *ti) {
     (void)fpc_rt_copy_rtti(src, dst, ti);
 }
 
-void fpc_rt_set_load(const void *l, int32_t srcsz, void *dst, int64_t sz) {
+void fpc_rt_set_load(const void *l, int64_t srcsz, void *dst, int64_t sz, int64_t srcminusdstbase) {
     if (!dst || sz <= 0) return;
     memset(dst, 0, (size_t)sz);
-    int64_t cp = (srcsz < sz) ? (int64_t)srcsz : sz;
-    if (l && cp > 0) memcpy(dst, l, (size_t)cp);
+    if (!l || srcsz <= 0) return;
+    int64_t src_ofs = (srcminusdstbase < 0) ? -srcminusdstbase : 0;
+    int64_t dst_ofs = (srcminusdstbase > 0) ? srcminusdstbase : 0;
+    if (src_ofs >= srcsz || dst_ofs >= sz) return;
+    int64_t cp = srcsz - src_ofs;
+    if (sz - dst_ofs < cp) cp = sz - dst_ofs;
+    if (cp > 0) memcpy((uint8_t *)dst + dst_ofs, (const uint8_t *)l + src_ofs, (size_t)cp);
 }
 void fpc_rt_set_elem(int64_t b, int64_t sz, void *data) {
     if (!data || sz <= 0) return;
     memset(data, 0, (size_t)sz);
-    _SetInclude(data, (int32_t)b, (int32_t)sz);
+    pir_rt_bitset_incl(data, b, sz);
 }
 void fpc_rt_set_incl(const void *src, void *dst, int64_t b, int64_t sz) {
     if (!dst || sz <= 0) return;
     if (src && src != dst) memcpy(dst, src, (size_t)sz);
-    _SetInclude(dst, (int32_t)b, (int32_t)sz);
+    pir_rt_bitset_incl(dst, b, sz);
 }
 void fpc_rt_set_excl(const void *src, void *dst, int64_t b, int64_t sz) {
     if (!dst || sz <= 0) return;
     if (src && src != dst) memcpy(dst, src, (size_t)sz);
-    _SetExclude(dst, (int32_t)b, (int32_t)sz);
+    pir_rt_bitset_excl(dst, b, sz);
 }
 void fpc_rt_set_range(const void *org, void *dst, int64_t l, int64_t h, int64_t sz) {
     if (!dst || sz <= 0) return;
     if (org && org != dst) memcpy(dst, org, (size_t)sz);
-    _SetIncludeRange(dst, (int32_t)l, (int32_t)h, (int32_t)sz);
+    pir_rt_bitset_add_range(dst, l, h, sz);
 }
-void fpc_rt_set_union(const void *s1, const void *s2, void *dst, int64_t sz) { _SetUnion(dst, s1, s2, (int32_t)sz); }
-void fpc_rt_set_inter(const void *s1, const void *s2, void *dst, int64_t sz) { _SetInter(dst, s1, s2, (int32_t)sz); }
-void fpc_rt_set_diff(const void *s1, const void *s2, void *dst, int64_t sz) { _SetDiff(dst, s1, s2, (int32_t)sz); }
-void fpc_rt_set_symdiff(const void *s1, const void *s2, void *dst, int64_t sz) { _SetSymDiff(dst, s1, s2, (int32_t)sz); }
-uint8_t fpc_rt_set_eq(const void *s1, const void *s2, int64_t sz) { return (uint8_t)_SetEqual(s1, s2, (int32_t)sz); }
-uint8_t fpc_rt_set_sub(const void *s1, const void *s2, int64_t sz) { return (uint8_t)_SetSubset(s1, s2, (int32_t)sz); }
+void fpc_rt_set_union(const void *s1, const void *s2, void *dst, int64_t sz) { pir_rt_bitset_union(dst, s1, s2, sz); }
+void fpc_rt_set_inter(const void *s1, const void *s2, void *dst, int64_t sz) { pir_rt_bitset_inter(dst, s1, s2, sz); }
+void fpc_rt_set_diff(const void *s1, const void *s2, void *dst, int64_t sz) { pir_rt_bitset_diff(dst, s1, s2, sz); }
+void fpc_rt_set_symdiff(const void *s1, const void *s2, void *dst, int64_t sz) { pir_rt_bitset_symdiff(dst, s1, s2, sz); }
+uint8_t fpc_rt_set_eq(const void *s1, const void *s2, int64_t sz) { return (uint8_t)pir_rt_bitset_eq(s1, s2, sz); }
+uint8_t fpc_rt_set_sub(const void *s1, const void *s2, int64_t sz) { return (uint8_t)pir_rt_bitset_le(s1, s2, sz); }
 
 void fpc_rt_objecterror(void) { fpc_pir_runerror(210); }
 void fpc_rt_rangeerror(void) { fpc_pir_runerror(201); }
 void fpc_rt_divbyzero(void) { fpc_pir_runerror(200); }
 void fpc_rt_overflow(void) { fpc_pir_runerror(215); }
-void fpc_rt_iocheck(void) { if (g_inoutres != 0) fpc_pir_runerror(g_inoutres); }
+void fpc_rt_iocheck(void) { if (fpc_pir_inoutres != 0) fpc_pir_runerror((int32_t)fpc_pir_inoutres); }
 void fpc_rt_stackcheck(uint64_t sz) { (void)sz; }
 void fpc_rt_init_units(void) {}
 void fpc_rt_do_exit(void) {}
@@ -2605,10 +2742,12 @@ void fpc_rt_typed_read(int32_t sz, FpcFileRec *f, void *buf) {
     if (f) f->recsize = sz > 0 ? sz : 1;
     fpc_pir_file_blockread(f, buf, 1);
 }
-void fpc_rt_setstring_sstr(uint8_t *s, const char *buf, int64_t len) {
+void fpc_rt_setstring_sstr(uint8_t *s, int64_t high_s, const char *buf, int64_t len) {
     if (!s) return;
+    if (high_s < 0) high_s = 0;
+    if (high_s > 255) high_s = 255;
     if (len < 0) len = 0;
-    if (len > 255) len = 255;
+    if (len > high_s) len = high_s;
     s[0] = (uint8_t)len;
     if (buf && len > 0) memcpy(s + 1, buf, (size_t)len);
 }

@@ -1,0 +1,15 @@
+shr=2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647
+rec-nested=17,2
+sqrt=3,4
+intfinh-is=True,True,True,True
+intfinh-call=15,15,25
+intfinh-sup=15
+virt-intf=14,17
+shadow1=999,111,111,222,unit-tag
+shadow2=999,333,333
+packed=5000102081,5,2005
+const-arr=50,6,37
+rec-const=7,13,origin,100,200,global
+typed-const=610,1210
+nested-ovl=27,12345
+shadow-unit-fini:333

@@ -2461,7 +2461,10 @@ void init_macros(void) {
       if (pir_tinfo.ptr_bytes == 8)
         define_macro("_WIN64", "1");
     }
-  } else {
+  } else if (!opt_pir_target ||
+             (!strstr(opt_pir_target, "windows") && !strstr(opt_pir_target, "mingw") &&
+              !strstr(opt_pir_target, "elf") && !strstr(opt_pir_target, "eabi") &&
+              !strstr(opt_pir_target, "none"))) {
     define_macro("__unix", "1");
     define_macro("__unix__", "1");
   }
@@ -2553,8 +2556,18 @@ void init_macros(void) {
       define_macro("__PIC16__", "1");
     } else if (!strcmp(a, "i8051")) {
       define_macro("__MCS51__", "1");
+    } else if (!strcmp(a, "z80")) {
+      define_macro("__Z80__", "1");
+    } else if (!strcmp(a, "stm8")) {
+      define_macro("__STM8__", "1");
+    } else if (!strcmp(a, "mos6502")) {
+      define_macro("__MOS6502__", "1");
+    } else if (!strcmp(a, "mos65816")) {
+      define_macro("__MOS65816__", "1");
     } else if (!strcmp(a, "wasm32")) {
       define_macro("__wasm32__", "1");
+    } else if (!strcmp(a, "wasm64")) {
+      define_macro("__wasm64__", "1");
     }
   } else if (is_x64_pir_target()) {
     define_macro("__x86_64__", "1");
@@ -2566,7 +2579,9 @@ void init_macros(void) {
     define_macro("__LITTLE_ENDIAN__", "1");
   } else if (is_ip16_pir_target()) {
     define_macro("__LITTLE_ENDIAN__", "1");
-  } else {
+  } else if (opt_pir_target &&
+             (strncmp(opt_pir_target, "aarch64", 7) == 0 ||
+              strncmp(opt_pir_target, "arm64", 5) == 0)) {
     define_macro("__aarch64__", "1");
     define_macro("__arm64__", "1");
     define_macro("__arm64", "1");
@@ -2574,6 +2589,8 @@ void init_macros(void) {
     define_macro("__ARM_ARCH", "8");
     define_macro("__LITTLE_ENDIAN__", "1");
     define_macro("__AARCH64EL__", "1");
+  } else {
+    define_macro("__LITTLE_ENDIAN__", "1");
   }
   define_macro("__CC_PIR__", "1");
 

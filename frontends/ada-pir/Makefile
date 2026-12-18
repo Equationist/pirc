@@ -10,46 +10,39 @@ DIANA_FE   := $(DIANA_DIR)/frontend
 CC         ?= cc
 CFLAGS     ?= -std=c99 -O2 -Wall -Wextra -Werror
 
-PIRC       := $(ROOT)/build/pirc
-PIRBOOT    := $(ROOT)/build/pirboot
+PIRC       ?= $(ROOT)/build/pirc
+PIRBOOT    ?= $(ROOT)/build/pirboot
 ADA_PML    := $(ROOT)/boot/ada.pml
 ADA_S0_SRC := $(ROOT)/boot/stage0/ada_s0.adb
 
-# Portable host OS / arch / target triple detection (zero xcrun)
-HOST_OS    := $(shell uname -s)
-HOST_ARCH  := $(shell uname -m)
-ifeq ($(HOST_OS),Darwin)
-  ifeq ($(HOST_ARCH),arm64)
-    HOST_TRIPLE := aarch64-apple-darwin
-  else
-    HOST_TRIPLE := x86_64-apple-darwin
-  endif
-else ifeq ($(HOST_OS),FreeBSD)
-  ifeq ($(HOST_ARCH),arm64)
-    HOST_TRIPLE := aarch64-unknown-freebsd
-  else ifeq ($(HOST_ARCH),aarch64)
-    HOST_TRIPLE := aarch64-unknown-freebsd
-  else
-    HOST_TRIPLE := x86_64-unknown-freebsd
-  endif
-else ifeq ($(HOST_OS),OpenBSD)
-  ifeq ($(HOST_ARCH),arm64)
-    HOST_TRIPLE := aarch64-unknown-openbsd
-  else ifeq ($(HOST_ARCH),aarch64)
-    HOST_TRIPLE := aarch64-unknown-openbsd
-  else
-    HOST_TRIPLE := x86_64-unknown-openbsd
-  endif
-else
-  ifeq ($(HOST_ARCH),aarch64)
-    HOST_TRIPLE := aarch64-unknown-linux-gnu
-  else ifeq ($(HOST_ARCH),arm64)
-    HOST_TRIPLE := aarch64-unknown-linux-gnu
-  else
-    HOST_TRIPLE := x86_64-unknown-linux-gnu
+include ../common/host_target.mk
+
+# Query canonical host target metadata from pirc --print-target-info (single source of truth)
+PIRC_ABS         := $(abspath $(PIRC))
+PIRC_TINFO       := $(shell test -x "$(PIRC_ABS)" && "$(PIRC_ABS)" --print-target-info 2>/dev/null)
+HOST_TRIPLE      := $(or $(patsubst triple=%,%,$(filter triple=%,$(PIRC_TINFO))),$(TARGET))
+PIRC_OS          := $(patsubst os=%,%,$(filter os=%,$(PIRC_TINFO)))
+ifeq ($(strip $(PIRC_OS)),)
+  ifeq ($(HOST_OS),Darwin)
+    PIRC_OS      := macos
   endif
 endif
+PIRC_PAL         := $(or $(patsubst pal=%,%,$(filter pal=%,$(PIRC_TINFO))),posix)
+PIRC_RT_PAL      := $(or $(patsubst rt_pal=%,%,$(filter rt_pal=%,$(PIRC_TINFO))),runtime/pir_os_posix.c)
+PIR_OS_C         := $(ROOT)/$(PIRC_RT_PAL)
 SAFE_HOST_TRIPLE := $(subst -,_,$(HOST_TRIPLE))
+
+ifeq ($(filter win32 baremetal uefi,$(PIRC_PAL)),)
+  HOST_LIBM      := -lm
+else
+  HOST_LIBM      :=
+endif
+ifeq ($(PIRC_PAL),posix)
+  HOST_LIBPTHREAD := -lpthread
+else
+  HOST_LIBPTHREAD :=
+endif
+HOST_PAL_LIBS    := $(HOST_LIBM) $(HOST_LIBPTHREAD)
 
 # Final native self-hosted toolchain outputs (Stage 2)
 DIANA_PROGS := errphase fixpre libphase loadgrmr parphase prettydi semphase writelib
@@ -87,8 +80,8 @@ ADA_RT_SRCS := \
 	runtime/ada_rt_task.ads runtime/ada_rt_task.adb \
 	runtime/ada_rt_pir.pir
 
-# Runtime object targets (dual-arch arm64 + x86_64 on macOS; host-only on Linux/BSD)
-ifeq ($(HOST_OS),Darwin)
+# Runtime object targets (dual-arch arm64 + x86_64 on macOS; host-only on other OSes)
+ifeq ($(PIRC_OS),macos)
   RT_ARM64  := build/ada_rt_arm64.o
   RT_X64    := build/ada_rt_x64.o
   IO_ARM64  := build/ada_io_arm64.o
@@ -133,7 +126,7 @@ $(ADA_S0): $(ADA_S0_SRC) $(ADA_PML) $(PIRBOOT) $(PIRC)
 	@mkdir -p build/boot
 	@$(PIRBOOT) $(ADA_PML) $(ADA_S0_SRC) --target=$(HOST_TRIPLE) -o build/boot/ada_s0.pir
 	@$(PIRC) --target=$(HOST_TRIPLE) -O2 -c build/boot/ada_s0.pir -o build/boot/ada_s0.o
-	@$(CC) build/boot/ada_s0.o -o $@ -lm
+	@$(CC) build/boot/ada_s0.o -o $@ $(HOST_LIBM)
 	@echo "[ada-pir] Stage 0 (pirboot): built $@"
 
 # ==============================================================================
@@ -143,7 +136,7 @@ $(S1_PIR_RT): $(ROOT)/runtime/pir_rt.c
 	@mkdir -p $(S1_OBJ_DIR)
 	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(S1_PIR_OS): $(ROOT)/runtime/pir_os_posix.c $(ROOT)/runtime/pir_os.h
+$(S1_PIR_OS): $(PIR_OS_C) $(ROOT)/runtime/pir_os.h
 	@mkdir -p $(S1_OBJ_DIR)
 	@$(CC) $(CFLAGS) -c $< -o $@
 
@@ -152,7 +145,7 @@ $(S1_BIN_DIR)/$(1): $(ADA_S0) $(DIANA_SRCS) $(PIRC)
 	@mkdir -p $(S1_BIN_DIR) $(S1_OBJ_DIR) $(S1_PIR_DIR)
 	@$(ADA_S0) --target=$(HOST_TRIPLE) -I $(DIANA_SRC) $(2) -o $(S1_PIR_DIR)/$(1).pir
 	@$(PIRC) --target=$(HOST_TRIPLE) -O2 -c $(S1_PIR_DIR)/$(1).pir -o $(S1_OBJ_DIR)/$(1).o
-	@$(CC) $(S1_OBJ_DIR)/$(1).o -o $$@ -lm
+	@$(CC) $(S1_OBJ_DIR)/$(1).o -o $$@ $(HOST_LIBM)
 	@echo "[ada-pir] Stage 1 (ada_s0): $$@"
 endef
 
@@ -170,7 +163,7 @@ $(S1_BIN_DIR)/$(1): $(ADA_S0) $(A83_SRCS) $(DIANA_SRCS) $(S1_PIR_RT) $(S1_PIR_OS
 	@mkdir -p $(S1_BIN_DIR) $(S1_OBJ_DIR) $(S1_PIR_DIR)
 	@$(ADA_S0) --target=$(HOST_TRIPLE) -I src -I $(DIANA_SRC) src/$(1).adb -o $(S1_PIR_DIR)/$(1).pir
 	@$(PIRC) --target=$(HOST_TRIPLE) -O2 -c $(S1_PIR_DIR)/$(1).pir -o $(S1_OBJ_DIR)/$(1).o
-	@$(CC) $(S1_OBJ_DIR)/$(1).o $(S1_PIR_RT) $(S1_PIR_OS) -o $$@ -lm
+	@$(CC) $(S1_OBJ_DIR)/$(1).o $(S1_PIR_RT) $(S1_PIR_OS) -o $$@ $(HOST_PAL_LIBS)
 	@echo "[ada-pir] Stage 1 (ada_s0): $$@"
 endef
 
@@ -237,17 +230,17 @@ $(eval $(call BUILD_RTL_IMG,$(RTL_IMG),$(DIANA_DIR)/bin,native 64-bit))
 # ==============================================================================
 # Native Stage-2 pure-Ada + PIR runtime objects
 # ==============================================================================
-ifeq ($(HOST_OS),Darwin)
+ifeq ($(PIRC_OS),macos)
 $(PIR_ARM64): $(ROOT)/runtime/pir_rt.c | build
 	$(CC) $(CFLAGS) -arch arm64 -c $< -o $@
 
 $(PIR_X64): $(ROOT)/runtime/pir_rt.c | build
 	$(CC) $(CFLAGS) -arch x86_64 -c $< -o $@
 
-$(POS_ARM64): $(ROOT)/runtime/pir_os_posix.c $(ROOT)/runtime/pir_os.h | build
+$(POS_ARM64): $(PIR_OS_C) $(ROOT)/runtime/pir_os.h | build
 	$(CC) $(CFLAGS) -arch arm64 -c $< -o $@
 
-$(POS_X64): $(ROOT)/runtime/pir_os_posix.c $(ROOT)/runtime/pir_os.h | build
+$(POS_X64): $(PIR_OS_C) $(ROOT)/runtime/pir_os.h | build
 	$(CC) $(CFLAGS) -arch x86_64 -c $< -o $@
 
 # Parameterized pure-Ada + PIR runtime build: $(1)=short arch, $(2)=cc/ld arch, $(3)=target triple, $(4)=rt.o, $(5)=io.o, $(6)=tk.o
@@ -277,7 +270,7 @@ endef
 $(eval $(call BUILD_RT_ARCH,arm64,arm64,aarch64-apple-darwin,$(RT_ARM64),$(IO_ARM64),$(TK_ARM64)))
 $(eval $(call BUILD_RT_ARCH,x64,x86_64,x86_64-apple-darwin,$(RT_X64),$(IO_X64),$(TK_X64)))
 else
-$(RT_HOST_DIR)/.ready: $(ADA_RT_SRCS) $(ROOT)/runtime/pir_rt.c $(ROOT)/runtime/pir_os_posix.c $(ROOT)/runtime/pir_os.h $(BIN) $(BIND_BIN) $(DIANA_BINS) $(RTL_IMG)/.ready $(PIRC) ada-pir
+$(RT_HOST_DIR)/.ready: $(ADA_RT_SRCS) $(ROOT)/runtime/pir_rt.c $(PIR_OS_C) $(ROOT)/runtime/pir_os.h $(BIN) $(BIND_BIN) $(DIANA_BINS) $(RTL_IMG)/.ready $(PIRC) ada-pir
 	@rm -rf $(RT_HOST_DIR)
 	@mkdir -p $(RT_HOST_DIR)
 	@./ada-pir --no-checks -O2 --pirc=$(PIRC) --target=$(HOST_TRIPLE) -L $(RT_HOST_DIR)/lib -c runtime/ada_rt_sys.ads
@@ -291,7 +284,7 @@ $(RT_HOST_DIR)/.ready: $(ADA_RT_SRCS) $(ROOT)/runtime/pir_rt.c $(ROOT)/runtime/p
 	@./ada-pir --no-checks -O2 --pirc=$(PIRC) --target=$(HOST_TRIPLE) -L $(RT_HOST_DIR)/lib -c runtime/ada_rt_task.adb -o $(RT_HOST_DIR)/ada_rt_task.o
 	@$(PIRC) --target=$(HOST_TRIPLE) -O2 -c runtime/ada_rt_pir.pir -o $(RT_HOST_DIR)/ada_rt_pir.o
 	@$(CC) $(CFLAGS) -c $(ROOT)/runtime/pir_rt.c -o $(RT_HOST_DIR)/pir_rt.o
-	@$(CC) $(CFLAGS) -c $(ROOT)/runtime/pir_os_posix.c -o $(RT_HOST_DIR)/pir_os.o
+	@$(CC) $(CFLAGS) -c $(PIR_OS_C) -o $(RT_HOST_DIR)/pir_os.o
 	@touch $@
 	@echo "[ada-pir] Built pure-Ada + PIR host runtime ($(HOST_TRIPLE))"
 endif

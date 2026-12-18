@@ -56,6 +56,9 @@ fn is_simple_pir_ident(s string) bool {
 
 // pir_sym formats a module-level symbol (@name or @"escaped").
 fn pir_sym(name string) string {
+	if name.len == 0 {
+		return '@_anon'
+	}
 	if is_simple_pir_ident(name) {
 		return '@${name}'
 	}
@@ -200,10 +203,13 @@ fn parse_ssa_float(raw string) f64 {
 	if s.len == 0 {
 		return 0.0
 	}
-	if s == 'nan' || s == 'NaN' || s == '-nan' {
+	if s == '-nan' || s == '-NaN' {
+		return math.f64_from_bits(math.f64_bits(math.nan()) | u64(0x8000000000000000))
+	}
+	if s == 'nan' || s == 'NaN' || s == '+nan' || s == '+NaN' {
 		return math.nan()
 	}
-	if s == 'inf' || s == '+inf' || s == 'Inf' {
+	if s == 'inf' || s == '+inf' || s == 'Inf' || s == '+Inf' {
 		return math.inf(1)
 	}
 	if s == '-inf' || s == '-Inf' {

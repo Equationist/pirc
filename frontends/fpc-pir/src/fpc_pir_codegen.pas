@@ -28,6 +28,7 @@ type
     PirTy: AnsiString;
     Def: tdef;
     IsAddr: Boolean;
+    Align: Int64;
   end;
 
   TSymSlotEntry = record
@@ -47,6 +48,25 @@ type
   TLabelEntry = record
     LabSym: Pointer;
     LabName: AnsiString;
+    TryDepth: LongInt;
+  end;
+
+  TTryKind = (tkTryExcept, tkTryFinally);
+  TUnwindKind = (ukJump, ukExitProc);
+
+  TTryFrameEntry = record
+    Kind: TTryKind;
+    ActionSlot: AnsiString;
+    LblFin: AnsiString;
+    InTryBody: Boolean;
+  end;
+
+  TPendingExitEntry = record
+    FrameIdx: LongInt;
+    ActionCode: LongInt;
+    Kind: TUnwindKind;
+    TargetLbl: AnsiString;
+    TargetDepth: LongInt;
   end;
 
   TPirCodeGen = class
@@ -91,9 +111,16 @@ type
 
     FLoopBreak: array[0..63] of AnsiString;
     FLoopCont: array[0..63] of AnsiString;
+    FLoopTryDepth: array[0..63] of LongInt;
     FLoopDepth: LongInt;
-    FTryDepth: LongInt;
+    FTryStack: array[0..63] of TTryFrameEntry;
+    FTryStackLen: LongInt;
+    FPendingExits: array of TPendingExitEntry;
+    FPendingExitCount: LongInt;
+    FExcObjSlots: array[0..63] of AnsiString;
+    FExcObjDepth: LongInt;
     FExitLabels: array[0..63] of AnsiString;
+    FExitTryDepth: array[0..63] of LongInt;
     FExitDepth: LongInt;
 
     procedure EmitEntry(const S: AnsiString);
@@ -114,11 +141,18 @@ type
     function FindTempSlot(TN: Pointer): LongInt;
     procedure AddTempSlot(TN: Pointer; const SlotReg: AnsiString; Def: tdef);
     function GetOrCreateLabel(LabSym: Pointer): AnsiString;
+    function GetLabelTryDepth(LabSym: Pointer): LongInt;
+    procedure SetLabelTryDepth(LabSym: Pointer; Depth: LongInt);
+    procedure ScanLabelTryDepths(N: tnode; Depth: LongInt);
+    function RegisterPendingExit(FrameIdx: LongInt; Kind: TUnwindKind;
+                                 const TargetLbl: AnsiString; TargetDepth: LongInt): LongInt;
+    procedure EmitUnwindJump(Kind: TUnwindKind; const TargetLbl: AnsiString; TargetDepth: LongInt);
 
     function EnsureExternProc(PD: tprocdef): AnsiString;
     procedure EnsureRtExtern(const Sym, DeclLine: AnsiString);
 
     function MakeVal(const Reg, PirTy: AnsiString; Def: tdef; IsAddr: Boolean): TPirVal;
+    function MakeAddrVal(const Reg: AnsiString; Def: tdef; EffAlign: Int64): TPirVal;
     function MakeVoidVal: TPirVal;
     function MakeZeroVal(Def: tdef): TPirVal;
 
@@ -127,7 +161,9 @@ type
     function CoerceToDef(const V: TPirVal; DstDef: tdef): TPirVal;
     function ToBoolI8(const V: TPirVal): AnsiString;
     function LoadFromAddr(const PtrReg: AnsiString; Def: tdef): TPirVal;
+    function LoadFromAddrAlign(const PtrReg: AnsiString; Def: tdef; EffAlign: Int64): TPirVal;
     procedure StoreToAddr(const PtrReg: AnsiString; DstDef: tdef; const V: TPirVal);
+    procedure StoreToAddrAlign(const PtrReg: AnsiString; DstDef: tdef; const V: TPirVal; EffAlign: Int64);
     procedure EmitReturnValue;
 
     function EmitAddr(N: tnode): TPirVal;
@@ -185,7 +221,7 @@ constructor TPirCodeGen.Create;
 begin
   inherited Create;
   FW := TPirWriter.Create;
-  FTargetTriple := 'aarch64-apple-darwin';
+  FTargetTriple := '';
   FEnabled := False;
   FCombinedMode := False;
   FDumpAst := False;
@@ -199,7 +235,9 @@ begin
   FTempCount := 0;
   FLabelCount := 0;
   FLoopDepth := 0;
-  FTryDepth := 0;
+  FTryStackLen := 0;
+  FPendingExitCount := 0;
+  FExcObjDepth := 0;
   FExitDepth := 0;
 end;
 
@@ -379,6 +417,26 @@ begin
   FTempCount := FTempCount + 1;
 end;
 
+function AlignPow2Of(Off: Int64): Int64;
+var
+  A: Int64;
+begin
+  if Off = 0 then Exit(8);
+  if Off < 0 then Off := -Off;
+  A := 1;
+  while (A < 8) and ((Off and A) = 0) do
+    A := A shl 1;
+  Result := A;
+end;
+
+function MinAlign(A, B: Int64): Int64;
+begin
+  if A < 1 then A := 1;
+  if B < 1 then B := 1;
+  if A < B then Result := A else Result := B;
+  if Result > 8 then Result := 8;
+end;
+
 function TPirCodeGen.GetOrCreateLabel(LabSym: Pointer): AnsiString;
 var
   I, NewCap: LongInt;
@@ -394,7 +452,161 @@ begin
   end;
   FLabels[FLabelCount].LabSym := LabSym;
   FLabels[FLabelCount].LabName := Result;
+  FLabels[FLabelCount].TryDepth := 0;
   FLabelCount := FLabelCount + 1;
+end;
+
+function TPirCodeGen.GetLabelTryDepth(LabSym: Pointer): LongInt;
+var
+  I: LongInt;
+begin
+  for I := 0 to FLabelCount - 1 do
+    if FLabels[I].LabSym = LabSym then Exit(FLabels[I].TryDepth);
+  Result := 0;
+end;
+
+procedure TPirCodeGen.SetLabelTryDepth(LabSym: Pointer; Depth: LongInt);
+var
+  I: LongInt;
+begin
+  GetOrCreateLabel(LabSym);
+  for I := 0 to FLabelCount - 1 do
+    if FLabels[I].LabSym = LabSym then
+    begin
+      FLabels[I].TryDepth := Depth;
+      Exit;
+    end;
+end;
+
+procedure TPirCodeGen.ScanLabelTryDepths(N: tnode; Depth: LongInt);
+var
+  S: tstatementnode;
+  I: LongInt;
+  CB: pcaseblock;
+  CurOn: tnode;
+begin
+  if N = nil then Exit;
+  case N.nodetype of
+    blockn:
+      ScanLabelTryDepths(tblocknode(N).left, Depth);
+    statementn:
+      begin
+        S := tstatementnode(N);
+        while S <> nil do
+        begin
+          if S.left <> nil then ScanLabelTryDepths(S.left, Depth);
+          if (S.right <> nil) and (S.right.nodetype = statementn) then
+            S := tstatementnode(S.right)
+          else
+          begin
+            if S.right <> nil then ScanLabelTryDepths(S.right, Depth);
+            S := nil;
+          end;
+        end;
+      end;
+    ifn:
+      begin
+        ScanLabelTryDepths(tifnode(N).right, Depth);
+        ScanLabelTryDepths(tifnode(N).t1, Depth);
+      end;
+    whilerepeatn:
+      ScanLabelTryDepths(twhilerepeatnode(N).right, Depth);
+    forn:
+      ScanLabelTryDepths(tfornode(N).t2, Depth);
+    casen:
+      begin
+        if tcasenode(N).blocks <> nil then
+          for I := 0 to tcasenode(N).blocks.Count - 1 do
+          begin
+            CB := pcaseblock(tcasenode(N).blocks[I]);
+            if (CB <> nil) and (CB^.statement <> nil) then
+              ScanLabelTryDepths(CB^.statement, Depth);
+          end;
+        ScanLabelTryDepths(tcasenode(N).elseblock, Depth);
+      end;
+    labeln:
+      begin
+        if tlabelnode(N).labsym <> nil then
+          SetLabelTryDepth(Pointer(tlabelnode(N).labsym), Depth);
+        ScanLabelTryDepths(tlabelnode(N).left, Depth);
+      end;
+    tryexceptn:
+      begin
+        ScanLabelTryDepths(ttryexceptnode(N).left, Depth + 1);
+        CurOn := ttryexceptnode(N).right;
+        while (CurOn <> nil) and (CurOn.nodetype = onn) do
+        begin
+          ScanLabelTryDepths(tonnode(CurOn).right, Depth);
+          CurOn := tonnode(CurOn).left;
+        end;
+        ScanLabelTryDepths(ttryexceptnode(N).t1, Depth);
+      end;
+    tryfinallyn:
+      begin
+        ScanLabelTryDepths(ttryfinallynode(N).left, Depth + 1);
+        ScanLabelTryDepths(ttryfinallynode(N).right, Depth);
+      end;
+  end;
+end;
+
+function TPirCodeGen.RegisterPendingExit(FrameIdx: LongInt; Kind: TUnwindKind;
+                                         const TargetLbl: AnsiString; TargetDepth: LongInt): LongInt;
+var
+  I, NewCap, MaxCode: LongInt;
+begin
+  MaxCode := 1;
+  for I := 0 to FPendingExitCount - 1 do
+  begin
+    if FPendingExits[I].FrameIdx = FrameIdx then
+    begin
+      if (FPendingExits[I].Kind = Kind) and
+         (FPendingExits[I].TargetLbl = TargetLbl) and
+         (FPendingExits[I].TargetDepth = TargetDepth) then
+        Exit(FPendingExits[I].ActionCode);
+      if FPendingExits[I].ActionCode > MaxCode then
+        MaxCode := FPendingExits[I].ActionCode;
+    end;
+  end;
+  Result := MaxCode + 1;
+  if FPendingExitCount >= Length(FPendingExits) then
+  begin
+    NewCap := Length(FPendingExits) * 2;
+    if NewCap < 16 then NewCap := 16;
+    SetLength(FPendingExits, NewCap);
+  end;
+  FPendingExits[FPendingExitCount].FrameIdx := FrameIdx;
+  FPendingExits[FPendingExitCount].ActionCode := Result;
+  FPendingExits[FPendingExitCount].Kind := Kind;
+  FPendingExits[FPendingExitCount].TargetLbl := TargetLbl;
+  FPendingExits[FPendingExitCount].TargetDepth := TargetDepth;
+  FPendingExitCount := FPendingExitCount + 1;
+end;
+
+procedure TPirCodeGen.EmitUnwindJump(Kind: TUnwindKind; const TargetLbl: AnsiString; TargetDepth: LongInt);
+var
+  Idx, ActCode: LongInt;
+begin
+  if TargetDepth < 0 then TargetDepth := 0;
+  Idx := FTryStackLen - 1;
+  while Idx >= TargetDepth do
+  begin
+    if FTryStack[Idx].InTryBody then
+    begin
+      EmitBody('    call @_PopExcFrame()');
+      if FTryStack[Idx].Kind = tkTryFinally then
+      begin
+        ActCode := RegisterPendingExit(Idx, Kind, TargetLbl, TargetDepth);
+        EmitBody('    store.i32 ' + IntToStr(ActCode) + ', ' + FTryStack[Idx].ActionSlot + ', align 4');
+        EmitJmp(FTryStack[Idx].LblFin);
+        Exit;
+      end;
+    end;
+    Idx := Idx - 1;
+  end;
+  if Kind = ukExitProc then
+    EmitReturnValue
+  else if TargetLbl <> '' then
+    EmitJmp(TargetLbl);
 end;
 
 procedure TPirCodeGen.EnsureRtExtern(const Sym, DeclLine: AnsiString);
@@ -408,7 +620,7 @@ var
 begin
   Sym := PirMangledProcName(PD);
   if not FW.HasGlobal('__defproc_' + Sym) then
-    FW.DeclareExternFunc(Sym, PirBuildExternProcDecl(PD, Sym));
+    FW.DeclareExternFunc(Sym, PirBuildExternProcDecl(FW, PD, Sym));
   Result := Sym;
 end;
 
@@ -418,6 +630,19 @@ begin
   Result.PirTy := PirTy;
   Result.Def := Def;
   Result.IsAddr := IsAddr;
+  if Def <> nil then Result.Align := PirDefAlign(Def)
+  else Result.Align := 1;
+end;
+
+function TPirCodeGen.MakeAddrVal(const Reg: AnsiString; Def: tdef; EffAlign: Int64): TPirVal;
+begin
+  Result.Reg := Reg;
+  Result.PirTy := 'ptr';
+  Result.Def := Def;
+  Result.IsAddr := True;
+  if EffAlign < 1 then EffAlign := 1;
+  if EffAlign > 8 then EffAlign := 8;
+  Result.Align := EffAlign;
 end;
 
 function TPirCodeGen.MakeVoidVal: TPirVal;
@@ -426,6 +651,7 @@ begin
   Result.PirTy := 'void';
   Result.Def := nil;
   Result.IsAddr := False;
+  Result.Align := 1;
 end;
 
 function TPirCodeGen.MakeZeroVal(Def: tdef): TPirVal;
@@ -621,7 +847,7 @@ begin
     end;
     if PirIsPtrDef(DstDef) then
       Exit(MakeVal(V.Reg, 'ptr', DstDef, False));
-    Exit(LoadFromAddr(V.Reg, DstDef));
+    Exit(LoadFromAddrAlign(V.Reg, DstDef, V.Align));
   end;
 
   if PirIsBoolDef(DstDef) then
@@ -642,7 +868,12 @@ begin
     EmitBody('    ' + Result + ' = const.i8 0');
     Exit;
   end;
-  if PirIsBoolDef(V.Def) and (V.PirTy = 'i8') then Exit(V.Reg);
+  { Only canonical 0/1 Pascal booleans (pasbool1/pasbool8) skip normalization;
+    ByteBool (bool8bit, where True=$FF and any non-zero is true) MUST normalize
+    via cmp_ne.i8 so PIR br/select/xor always receive 0 or 1. }
+  if (V.Def <> nil) and (V.Def.typ = orddef) and
+     (torddef(V.Def).ordtype in [pasbool1, pasbool8]) and (V.PirTy = 'i8') then
+    Exit(V.Reg);
   Result := FW.FreshTmp('b');
   if V.PirTy = 'ptr' then
     EmitBody('    ' + Result + ' = cmp_ne.ptr ' + V.Reg + ', null')
@@ -653,21 +884,31 @@ begin
 end;
 
 function TPirCodeGen.LoadFromAddr(const PtrReg: AnsiString; Def: tdef): TPirVal;
+begin
+  Result := LoadFromAddrAlign(PtrReg, Def, PirDefAlign(Def));
+end;
+
+function TPirCodeGen.LoadFromAddrAlign(const PtrReg: AnsiString; Def: tdef; EffAlign: Int64): TPirVal;
 var
   PT, R: AnsiString;
   Al: Int64;
 begin
-  if Def = nil then Exit(MakeVal(PtrReg, 'ptr', nil, True));
-  if PirIsAggDef(Def) then Exit(MakeVal(PtrReg, 'ptr', Def, True));
+  if Def = nil then Exit(MakeAddrVal(PtrReg, nil, EffAlign));
+  Al := MinAlign(PirDefAlign(Def), EffAlign);
+  if PirIsAggDef(Def) then Exit(MakeAddrVal(PtrReg, Def, Al));
   PT := PirScalarType(Def);
   if PT = 'void' then Exit(MakeVoidVal);
-  Al := PirDefAlign(Def);
   R := FW.FreshTmp('ld');
   EmitBody('    ' + R + ' = load.' + PT + ' ' + PtrReg + ', align ' + IntToStr(Al));
   Result := MakeVal(R, PT, Def, False);
 end;
 
 procedure TPirCodeGen.StoreToAddr(const PtrReg: AnsiString; DstDef: tdef; const V: TPirVal);
+begin
+  StoreToAddrAlign(PtrReg, DstDef, V, PirDefAlign(DstDef));
+end;
+
+procedure TPirCodeGen.StoreToAddrAlign(const PtrReg: AnsiString; DstDef: tdef; const V: TPirVal; EffAlign: Int64);
 var
   CV: TPirVal;
   Sz, Al, MaxLen: Int64;
@@ -692,14 +933,14 @@ begin
     end;
     CV := CoerceToDef(V, DstDef);
     Sz := PirDefSize(DstDef);
-    Al := PirDefAlign(DstDef);
+    Al := MinAlign(MinAlign(PirDefAlign(DstDef), EffAlign), CV.Align);
     if Sz > 0 then
       EmitCopyMem(PtrReg, CV.Reg, Sz, Al);
     Exit;
   end;
   CV := CoerceToDef(V, DstDef);
   if (CV.PirTy = 'void') or (CV.Reg = '') then Exit;
-  Al := PirDefAlign(DstDef);
+  Al := MinAlign(PirDefAlign(DstDef), EffAlign);
   EmitBody('    store.' + CV.PirTy + ' ' + CV.Reg + ', ' + PtrReg + ', align ' + IntToStr(Al));
 end;
 
@@ -847,8 +1088,14 @@ begin
         if (po_virtualmethod in PD.procoptions) and (not (loadnf_inherited in N.loadnodeflags)) and
            (PD.struct <> nil) and is_class(PD.struct) and (PD.extnumber >= 0) then
         begin
-          AddrReg := FW.FreshTmp('vmt');
-          EmitBody('    ' + AddrReg + ' = load.ptr ' + PFP + ', align 8');
+          if ((N.left <> nil) and (N.left.resultdef <> nil) and (N.left.resultdef.typ = classrefdef)) or
+             ((N.left = nil) and (FCurPD <> nil) and (po_classmethod in FCurPD.procoptions)) then
+            AddrReg := PFP
+          else
+          begin
+            AddrReg := FW.FreshTmp('vmt');
+            EmitBody('    ' + AddrReg + ' = load.ptr ' + PFP + ', align 8');
+          end;
           Tmp := FW.FreshTmp('vfp');
           EmitBody('    ' + Tmp + ' = load.ptr ' + EmitPtrAdd(AddrReg, tobjectdef(PD.struct).vmtmethodoffset(PD.extnumber)) + ', align 8');
         end
@@ -947,32 +1194,31 @@ function TPirCodeGen.EmitSubscriptNode(N: tsubscriptnode; WantAddr: Boolean): TP
 var
   Base: TPirVal;
   BasePtr, FldPtr: AnsiString;
-  Off: Int64;
+  Off, BaseAlign, EffAlign: Int64;
 begin
   if (N.left <> nil) and (N.left.resultdef <> nil) and
      (N.left.resultdef.typ = objectdef) and is_class(N.left.resultdef) then
   begin
     Base := EmitExpr(N.left);
     BasePtr := Base.Reg;
+    BaseAlign := 8;
   end
   else
   begin
     Base := EmitAddr(N.left);
     BasePtr := Base.Reg;
+    BaseAlign := Base.Align;
+    if (N.left <> nil) and (N.left.resultdef <> nil) then
+      BaseAlign := MinAlign(BaseAlign, PirDefAlign(N.left.resultdef));
   end;
   Off := 0;
   if N.vs <> nil then Off := N.vs.fieldoffset;
   FldPtr := EmitPtrAdd(BasePtr, Off);
+  EffAlign := MinAlign(MinAlign(BaseAlign, AlignPow2Of(Off)), PirDefAlign(N.resultdef));
   if WantAddr or PirIsAggDef(N.resultdef) then
-    Result := MakeVal(FldPtr, 'ptr', N.resultdef, True)
-  else if (Off mod PirDefAlign(N.resultdef)) <> 0 then
-  begin
-    BasePtr := FW.FreshTmp('ld');
-    EmitBody('    ' + BasePtr + ' = load.' + PirScalarType(N.resultdef) + ' ' + FldPtr + ', align 1');
-    Result := MakeVal(BasePtr, PirScalarType(N.resultdef), N.resultdef, False);
-  end
+    Result := MakeAddrVal(FldPtr, N.resultdef, EffAlign)
   else
-    Result := LoadFromAddr(FldPtr, N.resultdef);
+    Result := LoadFromAddrAlign(FldPtr, N.resultdef, EffAlign);
 end;
 
 function TPirCodeGen.EmitVecNode(N: tvecnode; WantAddr: Boolean): TPirVal;
@@ -980,7 +1226,7 @@ var
   Base, IdxV: TPirVal;
   BasePtr, IdxReg, AdjReg, MulReg, ElemPtr: AnsiString;
   LDef: tdef;
-  ElemSz, Lo: Int64;
+  ElemSz, Lo, BaseAlign, EffAlign: Int64;
 begin
   LDef := N.left.resultdef;
   IdxV := CoerceScalar(EmitExpr(N.right), 'i64', True, nil);
@@ -988,59 +1234,41 @@ begin
   ElemSz := PirDefSize(N.resultdef);
   if ElemSz < 1 then ElemSz := 1;
 
+  AdjReg := IdxReg;
   if PirIsShortStrDef(LDef) then
   begin
     Base := EmitAddr(N.left);
     BasePtr := Base.Reg;
+    BaseAlign := 1;
     { ShortString is 0-indexed (0 = length, 1..255 = chars) }
-    ElemPtr := EmitPtrAddReg(BasePtr, IdxReg);
+    ElemSz := 1;
   end
   else if PirIsAnsiStrDef(LDef) or PirIsUnicodeStrDef(LDef) then
   begin
     Base := EmitExpr(N.left);
     BasePtr := Base.Reg;
+    BaseAlign := 8;
     { AnsiString/UnicodeString is 1-based }
     AdjReg := FW.FreshTmp('idx');
     EmitBody('    ' + AdjReg + ' = sub.i64 ' + IdxReg + ', 1');
-    if ElemSz > 1 then
-    begin
-      MulReg := FW.FreshTmp('off');
-      EmitBody('    ' + MulReg + ' = mul.i64 ' + AdjReg + ', ' + IntToStr(ElemSz));
-      ElemPtr := EmitPtrAddReg(BasePtr, MulReg);
-    end
-    else
-      ElemPtr := EmitPtrAddReg(BasePtr, AdjReg);
   end
   else if PirIsDynArrDef(LDef) then
   begin
     Base := EmitExpr(N.left);
     BasePtr := Base.Reg;
-    if ElemSz > 1 then
-    begin
-      MulReg := FW.FreshTmp('off');
-      EmitBody('    ' + MulReg + ' = mul.i64 ' + IdxReg + ', ' + IntToStr(ElemSz));
-      ElemPtr := EmitPtrAddReg(BasePtr, MulReg);
-    end
-    else
-      ElemPtr := EmitPtrAddReg(BasePtr, IdxReg);
+    BaseAlign := 8;
   end
   else if (LDef <> nil) and (LDef.typ = pointerdef) then
   begin
     Base := EmitExpr(N.left);
     BasePtr := Base.Reg;
-    if ElemSz > 1 then
-    begin
-      MulReg := FW.FreshTmp('off');
-      EmitBody('    ' + MulReg + ' = mul.i64 ' + IdxReg + ', ' + IntToStr(ElemSz));
-      ElemPtr := EmitPtrAddReg(BasePtr, MulReg);
-    end
-    else
-      ElemPtr := EmitPtrAddReg(BasePtr, IdxReg);
+    BaseAlign := PirDefAlign(N.resultdef);
   end
   else if (LDef <> nil) and (LDef.typ = arraydef) then
   begin
     Base := EmitAddr(N.left);
     BasePtr := Base.Reg;
+    BaseAlign := MinAlign(Base.Align, PirDefAlign(LDef));
     Lo := 0;
     if not (is_open_array(LDef) or is_array_of_const(LDef)) then
       Lo := tarraydef(LDef).lowrange;
@@ -1048,28 +1276,30 @@ begin
     begin
       AdjReg := FW.FreshTmp('idx');
       EmitBody('    ' + AdjReg + ' = sub.i64 ' + IdxReg + ', ' + IntToStr(Lo));
-    end
-    else
-      AdjReg := IdxReg;
-    if ElemSz > 1 then
-    begin
-      MulReg := FW.FreshTmp('off');
-      EmitBody('    ' + MulReg + ' = mul.i64 ' + AdjReg + ', ' + IntToStr(ElemSz));
-      ElemPtr := EmitPtrAddReg(BasePtr, MulReg);
-    end
-    else
-      ElemPtr := EmitPtrAddReg(BasePtr, AdjReg);
+    end;
   end
   else
   begin
     Base := EmitAddr(N.left);
-    ElemPtr := EmitPtrAddReg(Base.Reg, IdxReg);
+    BasePtr := Base.Reg;
+    BaseAlign := 1;
+    ElemSz := 1;
   end;
 
-  if WantAddr or PirIsAggDef(N.resultdef) then
-    Result := MakeVal(ElemPtr, 'ptr', N.resultdef, True)
+  if ElemSz > 1 then
+  begin
+    MulReg := FW.FreshTmp('off');
+    EmitBody('    ' + MulReg + ' = mul.i64 ' + AdjReg + ', ' + IntToStr(ElemSz));
+    ElemPtr := EmitPtrAddReg(BasePtr, MulReg);
+  end
   else
-    Result := LoadFromAddr(ElemPtr, N.resultdef);
+    ElemPtr := EmitPtrAddReg(BasePtr, AdjReg);
+
+  EffAlign := MinAlign(MinAlign(BaseAlign, AlignPow2Of(ElemSz)), PirDefAlign(N.resultdef));
+  if WantAddr or PirIsAggDef(N.resultdef) then
+    Result := MakeAddrVal(ElemPtr, N.resultdef, EffAlign)
+  else
+    Result := LoadFromAddrAlign(ElemPtr, N.resultdef, EffAlign);
 end;
 
 function TPirCodeGen.EmitAddr(N: tnode): TPirVal;
@@ -1131,7 +1361,7 @@ begin
           if (ttypeconvnode(N).left.nodetype in [loadn, subscriptn, vecn, derefn, temprefn, typeconvn]) then
           begin
             V := EmitAddr(ttypeconvnode(N).left);
-            Exit(MakeVal(V.Reg, 'ptr', N.resultdef, True));
+            Exit(MakeAddrVal(V.Reg, N.resultdef, MinAlign(V.Align, PirDefAlign(N.resultdef))));
           end;
         end;
         V := EmitExpr(N);
@@ -1146,9 +1376,12 @@ begin
            (tinlinenode(N).inlinenumber = in_aligned_x) then
         begin
           if (tinlinenode(N).left <> nil) and (tinlinenode(N).left.nodetype = callparan) then
-            Exit(EmitAddr(tcallparanode(tinlinenode(N).left).left))
+            V := EmitAddr(tcallparanode(tinlinenode(N).left).left)
           else
-            Exit(EmitAddr(tinlinenode(N).left));
+            V := EmitAddr(tinlinenode(N).left);
+          if tinlinenode(N).inlinenumber = in_unaligned_x then
+            V.Align := 1;
+          Exit(V);
         end;
       end;
     callparan:
@@ -1457,6 +1690,18 @@ begin
     EmitLabel(LblEnd);
     R := FW.FreshTmp('sc');
     EmitBody('    ' + R + ' = load.i8 ' + ResSlot + ', align 1');
+    Exit(CoerceScalar(MakeVal(R, 'i8', nil, False), PirScalarType(ResDef), False, ResDef));
+  end;
+
+  { Boolean XOR (normalized so ByteBool/Boolean mix works cleanly) }
+  if (N.nodetype = xorn) and PirIsBoolDef(ResDef) then
+  begin
+    LV := EmitExpr(N.left);
+    RV := EmitExpr(N.right);
+    LhsB := ToBoolI8(LV);
+    RhsB := ToBoolI8(RV);
+    R := FW.FreshTmp('bx');
+    EmitBody('    ' + R + ' = cmp_ne.i8 ' + LhsB + ', ' + RhsB);
     Exit(CoerceScalar(MakeVal(R, 'i8', nil, False), PirScalarType(ResDef), False, ResDef));
   end;
 
@@ -1778,11 +2023,20 @@ begin
   OpTy := PirScalarType(ResDef);
   if (OpTy <> 'i8') and (OpTy <> 'i16') and (OpTy <> 'i32') and (OpTy <> 'i64') then
     OpTy := 'i64';
-  if (PirBitsOf(LV.PirTy) > PirBitsOf(OpTy)) or (PirBitsOf(RV.PirTy) > PirBitsOf(OpTy)) then
+  if (N.nodetype = shln) or (N.nodetype = shrn) then
+  begin
+    { Shift width is determined by LHS/result, never widened by shift-count width }
+    if PirBitsOf(LV.PirTy) > PirBitsOf(OpTy) then
+      OpTy := LV.PirTy;
+  end
+  else if (PirBitsOf(LV.PirTy) > PirBitsOf(OpTy)) or (PirBitsOf(RV.PirTy) > PirBitsOf(OpTy)) then
     OpTy := 'i64';
   IsSigned := PirIsSignedDef(ResDef) or PirIsSignedDef(LDef);
   LReg := CoerceScalar(LV, OpTy, IsSigned, nil).Reg;
-  RReg := CoerceScalar(RV, OpTy, IsSigned, nil).Reg;
+  if (N.nodetype = shln) or (N.nodetype = shrn) then
+    RReg := CoerceScalar(RV, OpTy, False, nil).Reg
+  else
+    RReg := CoerceScalar(RV, OpTy, IsSigned, nil).Reg;
   case N.nodetype of
     addn: OpName := 'add.';
     subn: OpName := 'sub.';
@@ -2177,7 +2431,7 @@ begin
             P2 := tcallparanode(Para.right).left;
         end;
         LV := EmitAddr(P1);
-        V := LoadFromAddr(LV.Reg, P1.resultdef);
+        V := LoadFromAddrAlign(LV.Reg, P1.resultdef, LV.Align);
         if P2 <> nil then
         begin
           if V.PirTy = 'ptr' then
@@ -2216,7 +2470,7 @@ begin
             R2 := R3;
           end;
           R := EmitPtrAddReg(V.Reg, R2);
-          StoreToAddr(LV.Reg, P1.resultdef, MakeVal(R, 'ptr', P1.resultdef, False));
+          StoreToAddrAlign(LV.Reg, P1.resultdef, MakeVal(R, 'ptr', P1.resultdef, False), LV.Align);
         end
         else
         begin
@@ -2225,7 +2479,7 @@ begin
             EmitBody('    ' + R + ' = add.' + V.PirTy + ' ' + V.Reg + ', ' + RV.Reg)
           else
             EmitBody('    ' + R + ' = sub.' + V.PirTy + ' ' + V.Reg + ', ' + RV.Reg);
-          StoreToAddr(LV.Reg, P1.resultdef, MakeVal(R, V.PirTy, P1.resultdef, False));
+          StoreToAddrAlign(LV.Reg, P1.resultdef, MakeVal(R, V.PirTy, P1.resultdef, False), LV.Align);
         end;
         Exit(MakeVoidVal);
       end;
@@ -2261,10 +2515,17 @@ begin
         end
         else
         begin
-          V := LoadFromAddr(LV.Reg, P1.resultdef);
+          V := LoadFromAddrAlign(LV.Reg, P1.resultdef, LV.Align);
           R := CoerceScalar(V, 'i64', False, nil).Reg;
+          { Guard against out-of-range ordinals wrapping mod 64 }
+          Lbl1 := FW.FreshTmp('rng');
+          EmitBody('    ' + Lbl1 + ' = cmp_lt_u.i64 ' + RV.Reg + ', 64');
+          Lbl2 := FW.FreshTmp('om');
+          EmitBody('    ' + Lbl2 + ' = and.i64 ' + RV.Reg + ', 63');
+          Lbl3 := FW.FreshTmp('sh');
+          EmitBody('    ' + Lbl3 + ' = shl.i64 1, ' + Lbl2);
           R2 := FW.FreshTmp('bit');
-          EmitBody('    ' + R2 + ' = shl.i64 1, ' + RV.Reg);
+          EmitBody('    ' + R2 + ' = select.i64 ' + Lbl1 + ', ' + Lbl3 + ', 0');
           R3 := FW.FreshTmp('ns');
           if N.inlinenumber = in_include_x_y then
             EmitBody('    ' + R3 + ' = or.i64 ' + R + ', ' + R2)
@@ -2274,7 +2535,7 @@ begin
             EmitBody('    ' + PT + ' = not.i64 ' + R2);
             EmitBody('    ' + R3 + ' = and.i64 ' + R + ', ' + PT);
           end;
-          StoreToAddr(LV.Reg, P1.resultdef, CoerceScalar(MakeVal(R3, 'i64', nil, False), PirScalarType(P1.resultdef), False, P1.resultdef));
+          StoreToAddrAlign(LV.Reg, P1.resultdef, CoerceScalar(MakeVal(R3, 'i64', nil, False), PirScalarType(P1.resultdef), False, P1.resultdef), LV.Align);
         end;
         Exit(MakeVoidVal);
       end;
@@ -2333,34 +2594,21 @@ begin
 
     in_abs_long:
       begin
-        LV := EmitExpr(N.left);
-        PT := LV.PirTy;
-        Slot := EmitAlloca(PirDefSize(N.resultdef), PirDefAlign(N.resultdef));
-        R := FW.FreshTmp('lt');
-        EmitBody('    ' + R + ' = cmp_lt_s.' + PT + ' ' + LV.Reg + ', 0');
-        Lbl1 := FW.FreshLabel('Labs_n_');
-        Lbl2 := FW.FreshLabel('Labs_p_');
-        Lbl3 := FW.FreshLabel('Labs_e_');
-        EmitBr(R, Lbl1, Lbl2);
-        EmitLabel(Lbl1);
-        R2 := FW.FreshTmp('ng');
-        EmitBody('    ' + R2 + ' = neg.' + PT + ' ' + LV.Reg);
-        EmitBody('    store.' + PT + ' ' + R2 + ', ' + Slot + ', align ' + IntToStr(PirDefAlign(N.resultdef)));
-        EmitJmp(Lbl3);
-        EmitLabel(Lbl2);
-        EmitBody('    store.' + PT + ' ' + LV.Reg + ', ' + Slot + ', align ' + IntToStr(PirDefAlign(N.resultdef)));
-        EmitJmp(Lbl3);
-        EmitLabel(Lbl3);
-        Exit(LoadFromAddr(Slot, N.resultdef));
+        PT := PirScalarType(N.resultdef);
+        LV := CoerceScalar(EmitExpr(N.left), PT, True, N.resultdef);
+        R := FW.FreshTmp('abs');
+        EmitBody('    ' + R + ' = abs.' + PT + ' ' + LV.Reg);
+        Exit(MakeVal(R, PT, N.resultdef, False));
       end;
 
     in_abs_real:
       begin
-        LV := CoerceScalar(EmitExpr(N.left), 'f64', True, nil);
-        EnsureRtExtern('fabs', '.proc extern @fabs (%x: f64) : f64, cc "c"');
+        PT := PirScalarType(N.resultdef);
+        if (PT <> 'f32') and (PT <> 'f64') then PT := 'f64';
+        LV := CoerceScalar(EmitExpr(N.left), PT, True, N.resultdef);
         R := FW.FreshTmp('fa');
-        EmitBody('    ' + R + ' = call @fabs(' + LV.Reg + ')');
-        Exit(CoerceScalar(MakeVal(R, 'f64', nil, False), PirScalarType(N.resultdef), True, N.resultdef));
+        EmitBody('    ' + R + ' = fabs.' + PT + ' ' + LV.Reg);
+        Exit(MakeVal(R, PT, N.resultdef, False));
       end;
 
     in_sqr_real:
@@ -2375,11 +2623,12 @@ begin
 
     in_sqrt_real:
       begin
-        LV := CoerceScalar(EmitExpr(N.left), 'f64', True, nil);
-        EnsureRtExtern('fpc_pir_sqrt', '.proc extern @fpc_pir_sqrt (%x: f64) : f64, cc "c"');
+        PT := PirScalarType(N.resultdef);
+        if (PT <> 'f32') and (PT <> 'f64') then PT := 'f64';
+        LV := CoerceScalar(EmitExpr(N.left), PT, True, N.resultdef);
         R := FW.FreshTmp('sr');
-        EmitBody('    ' + R + ' = call @fpc_pir_sqrt(' + LV.Reg + ')');
-        Exit(CoerceScalar(MakeVal(R, 'f64', nil, False), PirScalarType(N.resultdef), True, N.resultdef));
+        EmitBody('    ' + R + ' = fsqrt.' + PT + ' ' + LV.Reg);
+        Exit(MakeVal(R, PT, N.resultdef, False));
       end;
 
     in_round_real:
@@ -2399,7 +2648,24 @@ begin
         Exit(CoerceScalar(MakeVal(R, 'i64', nil, False), PirScalarType(N.resultdef), True, N.resultdef));
       end;
 
-    in_unaligned_x, in_aligned_x:
+    in_unaligned_x:
+      begin
+        if (N.left <> nil) and (N.left.nodetype = callparan) then
+          P1 := tcallparanode(N.left).left
+        else
+          P1 := N.left;
+        if (P1 <> nil) and (P1.nodetype in [loadn, subscriptn, vecn, derefn, temprefn]) then
+        begin
+          LV := EmitAddr(P1);
+          if PirIsAggDef(N.resultdef) then
+            Exit(MakeAddrVal(LV.Reg, N.resultdef, 1))
+          else
+            Exit(LoadFromAddrAlign(LV.Reg, N.resultdef, 1));
+        end;
+        Exit(EmitExpr(P1));
+      end;
+
+    in_aligned_x:
       begin
         if (N.left <> nil) and (N.left.nodetype = callparan) then
           Exit(EmitExpr(tcallparanode(N.left).left))
@@ -2463,7 +2729,6 @@ begin
         end
         else begin P1 := N.left; P2 := nil; end;
         PT := PirScalarType(N.resultdef);
-        SetSz := PirBitsOf(PT);
         LV := CoerceScalar(EmitExpr(P1), PT, False, N.resultdef);
         if P2 <> nil then RV := CoerceScalar(EmitExpr(P2), PT, False, nil)
         else
@@ -2472,24 +2737,11 @@ begin
           EmitBody('    ' + R2 + ' = const.' + PT + ' 1');
           RV := MakeVal(R2, PT, nil, False);
         end;
-        R2 := FW.FreshTmp('rm');
-        EmitBody('    ' + R2 + ' = and.' + PT + ' ' + RV.Reg + ', ' + IntToStr(SetSz - 1));
-        R3 := FW.FreshTmp('rc');
-        EmitBody('    ' + R3 + ' = sub.' + PT + ' ' + IntToStr(SetSz) + ', ' + R2);
-        Slot := FW.FreshTmp('ra');
-        Lbl1 := FW.FreshTmp('rb');
         R := FW.FreshTmp('rot');
         if (N.inlinenumber = in_rol_x) or (N.inlinenumber = in_rol_x_y) then
-        begin
-          EmitBody('    ' + Slot + ' = shl.' + PT + ' ' + LV.Reg + ', ' + R2);
-          EmitBody('    ' + Lbl1 + ' = shr.' + PT + ' ' + LV.Reg + ', ' + R3);
-        end
+          EmitBody('    ' + R + ' = rotl.' + PT + ' ' + LV.Reg + ', ' + RV.Reg)
         else
-        begin
-          EmitBody('    ' + Slot + ' = shr.' + PT + ' ' + LV.Reg + ', ' + R2);
-          EmitBody('    ' + Lbl1 + ' = shl.' + PT + ' ' + LV.Reg + ', ' + R3);
-        end;
-        EmitBody('    ' + R + ' = or.' + PT + ' ' + Slot + ', ' + Lbl1);
+          EmitBody('    ' + R + ' = rotr.' + PT + ' ' + LV.Reg + ', ' + RV.Reg);
         Exit(MakeVal(R, PT, N.resultdef, False));
       end;
 
@@ -2498,35 +2750,41 @@ begin
         LV := CoerceScalar(EmitExpr(N.left), 'i64', False, nil);
         if N.inlinenumber = in_bsf_x then
         begin
-          EnsureRtExtern('fpc_pir_bsf64', '.proc extern @fpc_pir_bsf64 (%v: i64) : i64, cc "c"');
+          R2 := FW.FreshTmp('bz');
+          EmitBody('    ' + R2 + ' = cmp_eq.i64 ' + LV.Reg + ', 0');
+          R3 := FW.FreshTmp('ctz');
+          EmitBody('    ' + R3 + ' = ctz.i64 ' + LV.Reg);
           R := FW.FreshTmp('bsf');
-          EmitBody('    ' + R + ' = call @fpc_pir_bsf64(' + LV.Reg + ')');
+          EmitBody('    ' + R + ' = select.i64 ' + R2 + ', 255, ' + R3);
         end
         else if N.inlinenumber = in_bsr_x then
         begin
-          EnsureRtExtern('fpc_pir_bsr64', '.proc extern @fpc_pir_bsr64 (%v: i64) : i64, cc "c"');
+          R2 := FW.FreshTmp('bz');
+          EmitBody('    ' + R2 + ' = cmp_eq.i64 ' + LV.Reg + ', 0');
+          R3 := FW.FreshTmp('clz');
+          EmitBody('    ' + R3 + ' = clz.i64 ' + LV.Reg);
+          Slot := FW.FreshTmp('bs');
+          EmitBody('    ' + Slot + ' = sub.i64 63, ' + R3);
           R := FW.FreshTmp('bsr');
-          EmitBody('    ' + R + ' = call @fpc_pir_bsr64(' + LV.Reg + ')');
+          EmitBody('    ' + R + ' = select.i64 ' + R2 + ', 255, ' + Slot);
         end
         else
         begin
-          EnsureRtExtern('fpc_pir_popcnt64', '.proc extern @fpc_pir_popcnt64 (%v: i64) : i64, cc "c"');
           R := FW.FreshTmp('pop');
-          EmitBody('    ' + R + ' = call @fpc_pir_popcnt64(' + LV.Reg + ')');
+          EmitBody('    ' + R + ' = popcnt.i64 ' + LV.Reg);
         end;
         Exit(CoerceScalar(MakeVal(R, 'i64', nil, False), PirScalarType(N.resultdef), False, N.resultdef));
       end;
 
     in_const_swap_word, in_const_swap_long, in_const_swap_qword:
       begin
-        LV := CoerceScalar(EmitExpr(N.left), 'i64', False, nil);
-        if N.inlinenumber = in_const_swap_word then SetSz := 2
-        else if N.inlinenumber = in_const_swap_long then SetSz := 4
-        else SetSz := 8;
-        EnsureRtExtern('fpc_pir_bswap', '.proc extern @fpc_pir_bswap (%v: i64, %nb: i32 signext) : i64, cc "c"');
+        if N.inlinenumber = in_const_swap_word then PT := 'i16'
+        else if N.inlinenumber = in_const_swap_long then PT := 'i32'
+        else PT := 'i64';
+        LV := CoerceScalar(EmitExpr(N.left), PT, False, nil);
         R := FW.FreshTmp('bsw');
-        EmitBody('    ' + R + ' = call @fpc_pir_bswap(' + LV.Reg + ', ' + IntToStr(SetSz) + ')');
-        Exit(CoerceScalar(MakeVal(R, 'i64', nil, False), PirScalarType(N.resultdef), False, N.resultdef));
+        EmitBody('    ' + R + ' = bswap.' + PT + ' ' + LV.Reg);
+        Exit(CoerceScalar(MakeVal(R, PT, nil, False), PirScalarType(N.resultdef), False, N.resultdef));
       end;
   end;
 
@@ -2655,7 +2913,7 @@ end;
 
 procedure TPirCodeGen.EmitTryExceptNode(N: ttryexceptnode);
 var
-  FrameSlot, JmpBufPtr, SJRes, IsExc, ExcObj, VmtSym, VmtAddr, IsMatch, IsNotNil: AnsiString;
+  FrameSlot, JmpBufPtr, ExcObjSlot, SJRes, IsExc, ExcObj, VmtSym, VmtAddr, IsMatch, IsNotNil: AnsiString;
   LblTry, LblExc, LblEnd, LblNext, LblHit: AnsiString;
   OnNode: tnode;
   ONC: tonnode;
@@ -2665,6 +2923,8 @@ begin
   { Frame layout matching fpc_pir_rt.c: [0] jmpbuf, [384/656] obj, [392/664] prev }
   FrameSlot := EmitAlloca(672, 16);
   JmpBufPtr := FrameSlot;
+  ExcObjSlot := EmitAlloca(8, 8);
+  EmitBody('    store.ptr null, ' + ExcObjSlot + ', align 8');
   EnsureRtExtern('_PushExcFrame', '.proc extern @_PushExcFrame (%f: ptr) : void, cc "c"');
   EnsureRtExtern('_PopExcFrame', '.proc extern @_PopExcFrame () : void, cc "c"');
   EnsureRtExtern('_CurrentException', '.proc extern @_CurrentException () : ptr, cc "c"');
@@ -2684,23 +2944,38 @@ begin
   EmitBr(IsExc, LblExc, LblTry);
 
   EmitLabel(LblTry);
-  FTryDepth := FTryDepth + 1;
+  FTryStack[FTryStackLen].Kind := tkTryExcept;
+  FTryStack[FTryStackLen].ActionSlot := '';
+  FTryStack[FTryStackLen].LblFin := '';
+  FTryStack[FTryStackLen].InTryBody := True;
+  FTryStackLen := FTryStackLen + 1;
   if N.left <> nil then EmitStmt(N.left);
-  FTryDepth := FTryDepth - 1;
-  EmitBody('    call @_PopExcFrame()');
-  EmitJmp(LblEnd);
+  FTryStackLen := FTryStackLen - 1;
+  if not FCurTerm then
+  begin
+    EmitBody('    call @_PopExcFrame()');
+    EmitJmp(LblEnd);
+  end;
 
   EmitLabel(LblExc);
+  { Save current exception object in per-try local slot immediately upon landing
+    so nested try/except blocks cannot overwrite it via TLS g_cur_exc. }
+  ExcObj := FW.FreshTmp('eo');
+  EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
+  EmitBody('    store.ptr ' + ExcObj + ', ' + ExcObjSlot + ', align 8');
+  FExcObjSlots[FExcObjDepth] := ExcObjSlot;
+  FExcObjDepth := FExcObjDepth + 1;
+
   if N.right <> nil then
   begin
     { Chain of on-handlers in N.right, fallback in N.t1 }
-    ExcObj := FW.FreshTmp('eo');
-    EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
     OnNode := N.right;
     while (OnNode <> nil) and (OnNode.nodetype = onn) do
     begin
       ONC := tonnode(OnNode);
       LblNext := FW.FreshLabel('Lon_nx_');
+      ExcObj := FW.FreshTmp('eo');
+      EmitBody('    ' + ExcObj + ' = load.ptr ' + ExcObjSlot + ', align 8');
       if ONC.excepttype <> nil then
       begin
         VmtSym := PirVmtSymName(ONC.excepttype);
@@ -2741,6 +3016,8 @@ begin
     end
     else
     begin
+      ExcObj := FW.FreshTmp('eo');
+      EmitBody('    ' + ExcObj + ' = load.ptr ' + ExcObjSlot + ', align 8');
       EmitBody('    call @_Reraise(' + ExcObj + ')');
       EmitUnreachable;
     end;
@@ -2753,18 +3030,23 @@ begin
   else
     EmitJmp(LblEnd);
 
+  FExcObjDepth := FExcObjDepth - 1;
   EmitLabel(LblEnd);
 end;
 
 procedure TPirCodeGen.EmitTryFinallyNode(N: ttryfinallynode);
 var
-  FrameSlot, JmpBufPtr, SJRes, IsExc, CaughtSlot, WasExc, ExcObj: AnsiString;
-  LblTry, LblCaught, LblFin, LblReraise, LblEnd: AnsiString;
+  FrameSlot, JmpBufPtr, SJRes, IsExc, ActionSlot, ExcObjSlot, ActVal, CmpA, ExcObj: AnsiString;
+  LblTry, LblCaught, LblFin, LblReraise, LblEnd, LblDisp, LblNext: AnsiString;
+  MyFrameIdx, I, SavedPend, PendEnd, Dst: LongInt;
+  PE: TPendingExitEntry;
 begin
   FrameSlot := EmitAlloca(672, 16);
   JmpBufPtr := FrameSlot;
-  CaughtSlot := EmitAlloca(1, 1);
-  EmitBody('    store.i8 0, ' + CaughtSlot + ', align 1');
+  ActionSlot := EmitAlloca(4, 4);
+  EmitBody('    store.i32 0, ' + ActionSlot + ', align 4');
+  ExcObjSlot := EmitAlloca(8, 8);
+  EmitBody('    store.ptr null, ' + ExcObjSlot + ', align 8');
   EnsureRtExtern('_PushExcFrame', '.proc extern @_PushExcFrame (%f: ptr) : void, cc "c"');
   EnsureRtExtern('_PopExcFrame', '.proc extern @_PopExcFrame () : void, cc "c"');
   EnsureRtExtern('_CurrentException', '.proc extern @_CurrentException () : ptr, cc "c"');
@@ -2786,25 +3068,70 @@ begin
   EmitBr(IsExc, LblCaught, LblTry);
 
   EmitLabel(LblTry);
-  FTryDepth := FTryDepth + 1;
+  MyFrameIdx := FTryStackLen;
+  SavedPend := FPendingExitCount;
+  FTryStack[MyFrameIdx].Kind := tkTryFinally;
+  FTryStack[MyFrameIdx].ActionSlot := ActionSlot;
+  FTryStack[MyFrameIdx].LblFin := LblFin;
+  FTryStack[MyFrameIdx].InTryBody := True;
+  FTryStackLen := FTryStackLen + 1;
   if N.left <> nil then EmitStmt(N.left);
-  FTryDepth := FTryDepth - 1;
-  EmitBody('    call @_PopExcFrame()');
-  EmitJmp(LblFin);
+  FTryStackLen := FTryStackLen - 1;
+  if not FCurTerm then
+  begin
+    EmitBody('    call @_PopExcFrame()');
+    EmitJmp(LblFin);
+  end;
 
   EmitLabel(LblCaught);
-  EmitBody('    store.i8 1, ' + CaughtSlot + ', align 1');
+  EmitBody('    store.i32 1, ' + ActionSlot + ', align 4');
+  ExcObj := FW.FreshTmp('eo');
+  EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
+  EmitBody('    store.ptr ' + ExcObj + ', ' + ExcObjSlot + ', align 8');
   EmitJmp(LblFin);
 
   EmitLabel(LblFin);
   if N.right <> nil then EmitStmt(N.right);
-  WasExc := FW.FreshTmp('we');
-  EmitBody('    ' + WasExc + ' = load.i8 ' + CaughtSlot + ', align 1');
-  EmitBr(WasExc, LblReraise, LblEnd);
+  if not FCurTerm then
+  begin
+    ActVal := FW.FreshTmp('act');
+    EmitBody('    ' + ActVal + ' = load.i32 ' + ActionSlot + ', align 4');
+    CmpA := FW.FreshTmp('ae');
+    EmitBody('    ' + CmpA + ' = cmp_eq.i32 ' + ActVal + ', 1');
+    LblNext := FW.FreshLabel('Ltf_ck_');
+    EmitBr(CmpA, LblReraise, LblNext);
+
+    EmitLabel(LblNext);
+    PendEnd := FPendingExitCount;
+    for I := SavedPend to PendEnd - 1 do
+    begin
+      if FPendingExits[I].FrameIdx = MyFrameIdx then
+      begin
+        PE := FPendingExits[I];
+        CmpA := FW.FreshTmp('ad');
+        EmitBody('    ' + CmpA + ' = cmp_eq.i32 ' + ActVal + ', ' + IntToStr(PE.ActionCode));
+        LblDisp := FW.FreshLabel('Ltf_dp_');
+        LblNext := FW.FreshLabel('Ltf_nx_');
+        EmitBr(CmpA, LblDisp, LblNext);
+        EmitLabel(LblDisp);
+        EmitUnwindJump(PE.Kind, PE.TargetLbl, PE.TargetDepth);
+        EmitLabel(LblNext);
+      end;
+    end;
+    EmitJmp(LblEnd);
+  end;
+  Dst := SavedPend;
+  for I := SavedPend to FPendingExitCount - 1 do
+    if FPendingExits[I].FrameIdx <> MyFrameIdx then
+    begin
+      if Dst <> I then FPendingExits[Dst] := FPendingExits[I];
+      Dst := Dst + 1;
+    end;
+  FPendingExitCount := Dst;
 
   EmitLabel(LblReraise);
   ExcObj := FW.FreshTmp('eo');
-  EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
+  EmitBody('    ' + ExcObj + ' = load.ptr ' + ExcObjSlot + ', align 8');
   EmitBody('    call @_Reraise(' + ExcObj + ')');
   EmitUnreachable;
 
@@ -2827,7 +3154,10 @@ begin
   else
   begin
     ExcObj := FW.FreshTmp('eo');
-    EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
+    if FExcObjDepth > 0 then
+      EmitBody('    ' + ExcObj + ' = load.ptr ' + FExcObjSlots[FExcObjDepth - 1] + ', align 8')
+    else
+      EmitBody('    ' + ExcObj + ' = call @_CurrentException()');
     EmitBody('    call @_Reraise(' + ExcObj + ')');
   end;
   EmitUnreachable;
@@ -2837,7 +3167,7 @@ function TPirCodeGen.EmitExpr(N: tnode): TPirVal;
 var
   Def: tdef;
   LV, RV: TPirVal;
-  R, R2, R3, PT, Sym, Slot: AnsiString;
+  R, R2, R3, R4, R5, R6, PT, Sym, Slot: AnsiString;
   SC: tstringconstnode;
   SVal: AnsiString;
   Idx, I, Bytes: LongInt;
@@ -2845,6 +3175,8 @@ var
   PS: pconstset;
   VN: tloadvmtaddrnode;
   OD: tobjectdef;
+  TargetPD: tabstractprocdef;
+  WalkPI: tprocinfo;
 begin
   if N = nil then Exit(MakeVoidVal);
   Def := N.resultdef;
@@ -2879,7 +3211,10 @@ begin
         PT := PirScalarType(Def);
         if (PT <> 'f32') and (PT <> 'f64') then PT := 'f64';
         R := FW.FreshTmp('cf');
-        EmitBody('    ' + R + ' = const.' + PT + ' ' + PirFormatFloat(trealconstnode(N).value_real));
+        if PT = 'f32' then
+          EmitBody('    ' + R + ' = const.f32 ' + PirFormatFloat32(Single(trealconstnode(N).value_real)))
+        else
+          EmitBody('    ' + R + ' = const.f64 ' + PirFormatFloat(trealconstnode(N).value_real));
         Exit(MakeVal(R, PT, Def, False));
       end;
 
@@ -3002,7 +3337,13 @@ begin
     setelementn:
       begin
         { [a] or [a..b] }
-        LV := CoerceScalar(EmitExpr(tsetelementnode(N).left), 'i64', False, nil);
+        LV := CoerceScalar(EmitExpr(tsetelementnode(N).left), 'i64', True, nil);
+        if (Def <> nil) and (Def.typ = setdef) and (tsetdef(Def).setbase <> 0) then
+        begin
+          R2 := FW.FreshTmp('sb');
+          EmitBody('    ' + R2 + ' = sub.i64 ' + LV.Reg + ', ' + IntToStr(tsetdef(Def).setbase));
+          LV := MakeVal(R2, 'i64', nil, False);
+        end;
         if PirIsJumboSetDef(Def) then
         begin
           Bytes := LongInt(PirDefSize(Def));
@@ -3010,9 +3351,15 @@ begin
           EmitZeroInit(Slot, Bytes, 8);
           if tsetelementnode(N).right <> nil then
           begin
-            RV := CoerceScalar(EmitExpr(tsetelementnode(N).right), 'i32', True, nil);
+            RV := CoerceScalar(EmitExpr(tsetelementnode(N).right), 'i64', True, nil);
+            if (Def <> nil) and (Def.typ = setdef) and (tsetdef(Def).setbase <> 0) then
+            begin
+              R2 := FW.FreshTmp('sb');
+              EmitBody('    ' + R2 + ' = sub.i64 ' + RV.Reg + ', ' + IntToStr(tsetdef(Def).setbase));
+              RV := MakeVal(R2, 'i64', nil, False);
+            end;
             EnsureRtExtern('_SetIncludeRange', '.proc extern @_SetIncludeRange (%s: ptr, %lo: i32 signext, %hi: i32 signext, %n: i32 signext) : void, cc "c"');
-            EmitBody('    call @_SetIncludeRange(' + Slot + ', ' + CoerceScalar(LV, 'i32', True, nil).Reg + ', ' + RV.Reg + ', ' + IntToStr(Bytes) + ')');
+            EmitBody('    call @_SetIncludeRange(' + Slot + ', ' + CoerceScalar(LV, 'i32', True, nil).Reg + ', ' + CoerceScalar(RV, 'i32', True, nil).Reg + ', ' + IntToStr(Bytes) + ')');
           end
           else
           begin
@@ -3021,21 +3368,61 @@ begin
           end;
           Exit(MakeVal(Slot, 'ptr', Def, True));
         end;
-        { Small set }
-        R := FW.FreshTmp('se');
-        EmitBody('    ' + R + ' = shl.i64 1, ' + LV.Reg);
+        { Small set (<=64 bits), guarded against out-of-range ordinals wrapping mod 64 }
         if tsetelementnode(N).right <> nil then
         begin
-          RV := CoerceScalar(EmitExpr(tsetelementnode(N).right), 'i64', False, nil);
-          { Range [lo..hi]: ((~0 >> (63 - hi)) & (~0 << lo)) }
-          R2 := FW.FreshTmp('hi1');
-          EmitBody('    ' + R2 + ' = sub.i64 63, ' + RV.Reg);
-          R3 := FW.FreshTmp('mhi');
-          EmitBody('    ' + R3 + ' = shr.i64 -1, ' + R2);
+          RV := CoerceScalar(EmitExpr(tsetelementnode(N).right), 'i64', True, nil);
+          if (Def <> nil) and (Def.typ = setdef) and (tsetdef(Def).setbase <> 0) then
+          begin
+            R2 := FW.FreshTmp('sb');
+            EmitBody('    ' + R2 + ' = sub.i64 ' + RV.Reg + ', ' + IntToStr(tsetdef(Def).setbase));
+            RV := MakeVal(R2, 'i64', nil, False);
+          end;
+          { Clamp lo >= 0, hi <= 63; empty if lo_c > hi_c or lo_c >= 64 or hi_c < 0 }
+          R2 := FW.FreshTmp('lo0');
+          EmitBody('    ' + R2 + ' = cmp_lt_s.i64 ' + LV.Reg + ', 0');
+          R3 := FW.FreshTmp('loc');
+          EmitBody('    ' + R3 + ' = select.i64 ' + R2 + ', 0, ' + LV.Reg);
+          R2 := FW.FreshTmp('hi63');
+          EmitBody('    ' + R2 + ' = cmp_gt_s.i64 ' + RV.Reg + ', 63');
+          R4 := FW.FreshTmp('hic');
+          EmitBody('    ' + R4 + ' = select.i64 ' + R2 + ', 63, ' + RV.Reg);
+          R2 := FW.FreshTmp('v1');
+          EmitBody('    ' + R2 + ' = cmp_le_s.i64 ' + R3 + ', ' + R4);
+          R5 := FW.FreshTmp('v2');
+          EmitBody('    ' + R5 + ' = cmp_lt_s.i64 ' + R3 + ', 64');
+          R6 := FW.FreshTmp('v3');
+          EmitBody('    ' + R6 + ' = cmp_ge_s.i64 ' + R4 + ', 0');
+          Slot := FW.FreshTmp('va');
+          EmitBody('    ' + Slot + ' = and.i8 ' + R2 + ', ' + R5);
+          R5 := FW.FreshTmp('val');
+          EmitBody('    ' + R5 + ' = and.i8 ' + Slot + ', ' + R6);
+          { Safe masked shifts: ((~0 >> ((63 - hi_c) & 63)) & (~0 << (lo_c & 63))) }
+          R2 := FW.FreshTmp('hr');
+          EmitBody('    ' + R2 + ' = sub.i64 63, ' + R4);
+          R6 := FW.FreshTmp('hrm');
+          EmitBody('    ' + R6 + ' = and.i64 ' + R2 + ', 63');
+          R4 := FW.FreshTmp('mhi');
+          EmitBody('    ' + R4 + ' = shr.i64 -1, ' + R6);
+          R6 := FW.FreshTmp('lom');
+          EmitBody('    ' + R6 + ' = and.i64 ' + R3 + ', 63');
           R2 := FW.FreshTmp('mlo');
-          EmitBody('    ' + R2 + ' = shl.i64 -1, ' + LV.Reg);
+          EmitBody('    ' + R2 + ' = shl.i64 -1, ' + R6);
+          R3 := FW.FreshTmp('msk');
+          EmitBody('    ' + R3 + ' = and.i64 ' + R4 + ', ' + R2);
           R := FW.FreshTmp('sr');
-          EmitBody('    ' + R + ' = and.i64 ' + R3 + ', ' + R2);
+          EmitBody('    ' + R + ' = select.i64 ' + R5 + ', ' + R3 + ', 0');
+        end
+        else
+        begin
+          R2 := FW.FreshTmp('rng');
+          EmitBody('    ' + R2 + ' = cmp_lt_u.i64 ' + LV.Reg + ', 64');
+          R3 := FW.FreshTmp('om');
+          EmitBody('    ' + R3 + ' = and.i64 ' + LV.Reg + ', 63');
+          R4 := FW.FreshTmp('sh');
+          EmitBody('    ' + R4 + ' = shl.i64 1, ' + R3);
+          R := FW.FreshTmp('se');
+          EmitBody('    ' + R + ' = select.i64 ' + R2 + ', ' + R4 + ', 0');
         end;
         Exit(CoerceScalar(MakeVal(R, 'i64', nil, False), PirScalarType(Def), False, Def));
       end;
@@ -3122,12 +3509,24 @@ begin
 
     loadparentfpn:
       begin
-        if FCurFrameSlot <> '' then
-          Exit(MakeVal(FCurFrameSlot, 'ptr', Def, False));
+        TargetPD := tloadparentfpnode(N).parentpd;
+        if (TargetPD = FCurPD) or (TargetPD = nil) then
+        begin
+          if FCurFrameSlot <> '' then
+            Exit(MakeVal(FCurFrameSlot, 'ptr', Def, False));
+        end;
         if FCurParentFpSlot <> '' then
         begin
           R := FW.FreshTmp('pfp');
           EmitBody('    ' + R + ' = load.ptr ' + FCurParentFpSlot + ', align 8');
+          WalkPI := FCurPI.parent;
+          while (WalkPI <> nil) and (TargetPD <> nil) and (WalkPI.procdef <> TargetPD) do
+          begin
+            R2 := FW.FreshTmp('pfp');
+            EmitBody('    ' + R2 + ' = load.ptr ' + R + ', align 8');
+            R := R2;
+            WalkPI := WalkPI.parent;
+          end;
           Exit(MakeVal(R, 'ptr', Def, False));
         end;
         Exit(MakeZeroVal(Def));
@@ -3347,6 +3746,7 @@ begin
         begin
           R := FW.FreshLabel('Lblk_ex_');
           FExitLabels[FExitDepth] := R;
+          FExitTryDepth[FExitDepth] := FTryStackLen;
           FExitDepth := FExitDepth + 1;
           if tblocknode(N).left <> nil then
             RV := EmitExpr(tblocknode(N).left)
@@ -3435,6 +3835,7 @@ begin
         begin
           L1 := FW.FreshLabel('Lblk_ex_');
           FExitLabels[FExitDepth] := L1;
+          FExitTryDepth[FExitDepth] := FTryStackLen;
           FExitDepth := FExitDepth + 1;
           EmitStmt(tblocknode(N).left);
           FExitDepth := FExitDepth - 1;
@@ -3481,17 +3882,7 @@ begin
       begin
         LV := EmitAddr(tassignmentnode(N).left);
         RV := EmitExpr(tassignmentnode(N).right);
-        if (tassignmentnode(N).left.nodetype = subscriptn) and
-           (tsubscriptnode(tassignmentnode(N).left).vs <> nil) and
-           (not PirIsAggDef(tassignmentnode(N).left.resultdef)) and
-           ((tsubscriptnode(tassignmentnode(N).left).vs.fieldoffset mod PirDefAlign(tassignmentnode(N).left.resultdef)) <> 0) then
-        begin
-          RV := CoerceToDef(RV, tassignmentnode(N).left.resultdef);
-          if (RV.PirTy <> 'void') and (RV.Reg <> '') then
-            EmitBody('    store.' + RV.PirTy + ' ' + RV.Reg + ', ' + LV.Reg + ', align 1');
-        end
-        else
-          StoreToAddr(LV.Reg, tassignmentnode(N).left.resultdef, RV);
+        StoreToAddrAlign(LV.Reg, tassignmentnode(N).left.resultdef, RV, LV.Align);
         Exit;
       end;
 
@@ -3531,6 +3922,7 @@ begin
         LEnd := FW.FreshLabel('Llp_e_');
         FLoopBreak[FLoopDepth] := LEnd;
         FLoopCont[FLoopDepth] := LCond;
+        FLoopTryDepth[FLoopDepth] := FTryStackLen;
         FLoopDepth := FLoopDepth + 1;
 
         if lnf_testatbegin in WR.loopflags then
@@ -3594,11 +3986,12 @@ begin
           if IsSigned then EmitBody('    ' + CmpR + ' = cmp_le_s.' + VT + ' ' + RV.Reg + ', ' + CV.Reg)
           else EmitBody('    ' + CmpR + ' = cmp_le_u.' + VT + ' ' + RV.Reg + ', ' + CV.Reg);
         end;
-        StoreToAddr(LoopVarAddr.Reg, FN.left.resultdef, RV);
+        StoreToAddrAlign(LoopVarAddr.Reg, FN.left.resultdef, RV, LoopVarAddr.Align);
         EmitBr(CmpR, LBody, LEnd);
 
         FLoopBreak[FLoopDepth] := LEnd;
         FLoopCont[FLoopDepth] := LCond;
+        FLoopTryDepth[FLoopDepth] := FTryStackLen;
         FLoopDepth := FLoopDepth + 1;
 
         EmitLabel(LBody);
@@ -3606,7 +3999,7 @@ begin
         EmitJmp(LCond);
 
         EmitLabel(LCond);
-        CurV := LoadFromAddr(LoopVarAddr.Reg, FN.left.resultdef).Reg;
+        CurV := LoadFromAddrAlign(LoopVarAddr.Reg, FN.left.resultdef, LoopVarAddr.Align).Reg;
         NextV := LoadFromAddr(LimV, FN.left.resultdef).Reg;
         CmpR := FW.FreshTmp('fd');
         EmitBody('    ' + CmpR + ' = cmp_eq.' + VT + ' ' + CurV + ', ' + NextV);
@@ -3616,7 +4009,7 @@ begin
         NextV := FW.FreshTmp('fn');
         if IsBack then EmitBody('    ' + NextV + ' = sub.' + VT + ' ' + CurV + ', 1')
         else EmitBody('    ' + NextV + ' = add.' + VT + ' ' + CurV + ', 1');
-        StoreToAddr(LoopVarAddr.Reg, FN.left.resultdef, MakeVal(NextV, VT, FN.left.resultdef, False));
+        StoreToAddrAlign(LoopVarAddr.Reg, FN.left.resultdef, MakeVal(NextV, VT, FN.left.resultdef, False), LoopVarAddr.Align);
         EmitJmp(LBody);
 
         FLoopDepth := FLoopDepth - 1;
@@ -3632,13 +4025,15 @@ begin
 
     breakn:
       begin
-        if FLoopDepth > 0 then EmitJmp(FLoopBreak[FLoopDepth - 1]);
+        if FLoopDepth > 0 then
+          EmitUnwindJump(ukJump, FLoopBreak[FLoopDepth - 1], FLoopTryDepth[FLoopDepth - 1]);
         Exit;
       end;
 
     continuen:
       begin
-        if FLoopDepth > 0 then EmitJmp(FLoopCont[FLoopDepth - 1]);
+        if FLoopDepth > 0 then
+          EmitUnwindJump(ukJump, FLoopCont[FLoopDepth - 1], FLoopTryDepth[FLoopDepth - 1]);
         Exit;
       end;
 
@@ -3648,7 +4043,7 @@ begin
         begin
           if texitnode(N).left <> nil then
             EmitStmt(texitnode(N).left);
-          EmitJmp(FExitLabels[FExitDepth - 1]);
+          EmitUnwindJump(ukJump, FExitLabels[FExitDepth - 1], FExitTryDepth[FExitDepth - 1]);
           Exit;
         end;
         if (texitnode(N).left <> nil) and (FCurRetSlot <> '') then
@@ -3656,9 +4051,7 @@ begin
           RV := EmitExpr(texitnode(N).left);
           StoreToAddr(FCurRetSlot, FCurRetDef, RV);
         end;
-        for Idx := 1 to FTryDepth do
-          EmitBody('    call @_PopExcFrame()');
-        EmitReturnValue;
+        EmitUnwindJump(ukExitProc, '', 0);
         Exit;
       end;
 
@@ -3673,7 +4066,8 @@ begin
     goton:
       begin
         if tgotonode(N).labelsym <> nil then
-          EmitJmp(GetOrCreateLabel(Pointer(tgotonode(N).labelsym)));
+          EmitUnwindJump(ukJump, GetOrCreateLabel(Pointer(tgotonode(N).labelsym)),
+                         GetLabelTryDepth(Pointer(tgotonode(N).labelsym)));
         Exit;
       end;
 
@@ -3743,7 +4137,9 @@ begin
   FTempCount := 0;
   FLabelCount := 0;
   FLoopDepth := 0;
-  FTryDepth := 0;
+  FTryStackLen := 0;
+  FPendingExitCount := 0;
+  FExcObjDepth := 0;
   FExitDepth := 0;
 
   FCurHasSret := PirProcHasSret(PD);
@@ -3944,15 +4340,27 @@ begin
         begin
           ArgIdx := FindSymSlot(Pointer(SymObj));
           if ArgIdx >= 0 then
-            EmitBody('    store.ptr ' + FSyms[ArgIdx].SlotReg + ', ' + EmitPtrAdd(FrameSlot, Int64(FrameIdx) * 8) + ', align 8');
+          begin
+            if FSyms[ArgIdx].IsByRefPtr then
+            begin
+              ArgName := FW.FreshTmp('lr');
+              EmitBody('    ' + ArgName + ' = load.ptr ' + FSyms[ArgIdx].SlotReg + ', align 8');
+              EmitBody('    store.ptr ' + ArgName + ', ' + EmitPtrAdd(FrameSlot, Int64(FrameIdx) * 8) + ', align 8');
+            end
+            else
+              EmitBody('    store.ptr ' + FSyms[ArgIdx].SlotReg + ', ' + EmitPtrAdd(FrameSlot, Int64(FrameIdx) * 8) + ', align 8');
+          end;
           FrameIdx := FrameIdx + 1;
         end;
       end;
   end;
 
-  { Lower procedure body AST }
+  { Pre-scan label try-depths so forward gotos out of try/finally unwind cleanly }
   if Body <> nil then
+  begin
+    ScanLabelTryDepths(Body, 0);
     EmitStmt(Body);
+  end;
   if not FCurTerm then
     EmitReturnValue;
 
@@ -4141,8 +4549,8 @@ procedure TPirCodeGen.EmitAsmListData(List: TAsmList; IsReadOnly: Boolean);
 var
   Item: tai;
   InBlock, HasData: Boolean;
-  CurSym, TargetSym, SectKind, SVal, ExportStr, ModPref: AnsiString;
-  CurAlign, SymOfs: Int64;
+  CurSym, TargetSym, EndSym, SectKind, SVal, ExportStr, ModPref, SymExpr: AnsiString;
+  CurAlign, SymOfs, BlockOfs, Al, Pad: Int64;
   DB: tai_datablock;
   TS: tai_symbol;
   TL: tai_label;
@@ -4179,6 +4587,7 @@ var
       FW.EmitGlobal('.enddata');
       InBlock := False;
       HasData := False;
+      BlockOfs := 0;
     end;
   end;
 
@@ -4187,6 +4596,7 @@ begin
   InBlock := False;
   HasData := False;
   CurAlign := 8;
+  BlockOfs := 0;
   if IsReadOnly then SectKind := '.rodata' else SectKind := '.data';
   ModPref := '';
   if (FCurModule <> nil) and (tmodule(FCurModule).modulename <> nil) then
@@ -4199,8 +4609,25 @@ begin
       ait_align:
         begin
           TA := tai_align_abstract(Item);
-          if TA.aligntype > CurAlign then CurAlign := TA.aligntype;
-          if CurAlign > 8 then CurAlign := 8;
+          if InBlock then
+          begin
+            Al := TA.aligntype;
+            if Al > 1 then
+            begin
+              Pad := (Al - (BlockOfs mod Al)) mod Al;
+              if Pad > 0 then
+              begin
+                HasData := True;
+                FW.EmitGlobal('    .zero ' + IntToStr(Pad));
+                BlockOfs := BlockOfs + Pad;
+              end;
+            end;
+          end
+          else
+          begin
+            if TA.aligntype > CurAlign then CurAlign := TA.aligntype;
+            if CurAlign > 8 then CurAlign := 8;
+          end;
         end;
 
       ait_datablock:
@@ -4245,6 +4672,7 @@ begin
               FW.EmitGlobal(SectKind + ExportStr + ' ' + PirSym(CurSym) + ', align ' + IntToStr(CurAlign));
               InBlock := True;
               HasData := False;
+              BlockOfs := 0;
             end;
           end;
           CurAlign := 8;
@@ -4264,6 +4692,7 @@ begin
               FW.EmitGlobal(SectKind + ExportStr + ' ' + PirSym(CurSym) + ', align ' + IntToStr(CurAlign));
               InBlock := True;
               HasData := False;
+              BlockOfs := 0;
             end;
           end;
           CurAlign := 8;
@@ -4285,19 +4714,50 @@ begin
                 FW.DeclareExternGlobal(TargetSym, '.data extern ' + PirSym(TargetSym) + ', ptr');
               SymOfs := TC.symofs;
               if SymOfs = 0 then SymOfs := TC.value;
-              if SymOfs <> 0 then
-                FW.EmitGlobal('    .ptr ' + PirSym(TargetSym) + ' + ' + IntToStr(SymOfs))
+              if SymOfs > 0 then
+                SymExpr := PirSym(TargetSym) + ' + ' + IntToStr(SymOfs)
+              else if SymOfs < 0 then
+                SymExpr := PirSym(TargetSym) + ' - ' + IntToStr(-SymOfs)
               else
-                FW.EmitGlobal('    .ptr ' + PirSym(TargetSym));
+                SymExpr := PirSym(TargetSym);
+              if (TC.endsym <> nil) and
+                 (TC.consttype in [aitconst_32bit, aitconst_32bit_unaligned]) then
+              begin
+                EndSym := FormatAsmSym(TC.endsym);
+                if (not FW.HasGlobal(EndSym)) and (not FW.HasGlobal('__defproc_' + EndSym)) then
+                  FW.DeclareExternGlobal(EndSym, '.data extern ' + PirSym(EndSym) + ', ptr');
+                FW.EmitGlobal('    .rel32 ' + SymExpr + ' - ' + PirSym(EndSym));
+                BlockOfs := BlockOfs + 4;
+              end
+              else
+              begin
+                FW.EmitGlobal('    .ptr ' + SymExpr);
+                BlockOfs := BlockOfs + 8;
+              end;
             end
             else
             begin
               case TC.consttype of
-                aitconst_8bit:  FW.EmitGlobal('    .i8 ' + IntToStr(TC.value and $FF));
-                aitconst_16bit: FW.EmitGlobal('    .i16 ' + IntToStr(TC.value and $FFFF));
-                aitconst_32bit: FW.EmitGlobal('    .i32 ' + IntToStr(TC.value and $FFFFFFFF));
+                aitconst_8bit:
+                  begin
+                    FW.EmitGlobal('    .i8 ' + IntToStr(TC.value and $FF));
+                    BlockOfs := BlockOfs + 1;
+                  end;
+                aitconst_16bit, aitconst_16bit_unaligned:
+                  begin
+                    FW.EmitGlobal('    .i16 ' + IntToStr(TC.value and $FFFF));
+                    BlockOfs := BlockOfs + 2;
+                  end;
+                aitconst_32bit, aitconst_32bit_unaligned:
+                  begin
+                    FW.EmitGlobal('    .i32 ' + IntToStr(TC.value and $FFFFFFFF));
+                    BlockOfs := BlockOfs + 4;
+                  end;
               else
-                FW.EmitGlobal('    .i64 ' + IntToStr(TC.value));
+                begin
+                  FW.EmitGlobal('    .i64 ' + IntToStr(TC.value));
+                  BlockOfs := BlockOfs + 8;
+                end;
               end;
             end;
           end;
@@ -4314,6 +4774,7 @@ begin
               SetLength(SVal, TSt.len);
               Move(TSt.str^, PAnsiChar(SVal)^, TSt.len);
               FW.EmitGlobal('    .bytes "' + PirEscapeBytes(SVal) + '"');
+              BlockOfs := BlockOfs + TSt.len;
             end;
           end;
         end;
@@ -4329,12 +4790,14 @@ begin
               F32 := TR.value.s32val;
               Move(F32, Bits32, 4);
               FW.EmitGlobal('    .i32 ' + IntToStr(Bits32));
+              BlockOfs := BlockOfs + 4;
             end
             else
             begin
               F64 := Double(TR.value.s64val);
               Move(F64, Bits64, 8);
               FW.EmitGlobal('    .i64 ' + IntToStr(Bits64));
+              BlockOfs := BlockOfs + 8;
             end;
           end;
         end;

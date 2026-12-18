@@ -4,6 +4,11 @@
 
 .sig @__irt_cleanup_sig (ptr) : void, cc "c"
 .sig @__irt_dyn_hook_sig (ptr, i64, i32 signext) : void, cc "c"
+.sig @__irt_teardown_sig () : void, cc "c"
+
+.data @__irt_program_teardown, ptr, align 8
+    .ptr null
+.enddata
 
 .rodata @__irt_fmt_i32, align 1
     .bytes "%d"
@@ -52,9 +57,42 @@ entry:
     ret
 .endproc
 
+.proc export @_SetProgramTeardown (%fn: ptr) : void, cc "c"
+entry:
+    %g = addr @__irt_program_teardown
+    store.ptr %fn, %g, align 8
+    ret
+.endproc
+
+.proc export @_RunProgramTeardown () : void, cc "c"
+entry:
+    %g = addr @__irt_program_teardown
+    %fn = load.ptr %g, align 8
+    store.ptr null, %g, align 8
+    %nn = cmp_ne.ptr %fn, 0
+    br %nn, run, done
+run:
+    call_indirect @__irt_teardown_sig, %fn()
+    jmp done
+done:
+    ret
+.endproc
+
+.proc export @_HaltProgram (%code: i32 signext) : void, cc "c", noreturn
+entry:
+    call @_RunProgramTeardown()
+    call @exit(%code)
+    unreachable
+.endproc
+
+.proc export @_SetExceptionMessageHook (%hook: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
 .proc export @_Halt (%code: i32 signext) : void, cc "c", noreturn
 entry:
-    call @exit(%code)
+    call @_HaltProgram(%code)
     unreachable
 .endproc
 
@@ -189,7 +227,7 @@ ok:
 dec:
     %nrc = sub.i32 %rc, 1
     store.i32 %nrc, %rp, align 4
-    %z = cmp_eq.i32 %nrc, 0
+    %z = cmp_le_s.i32 %nrc, 0
     br %z, fr, done
 fr:
     %base = ptr_add.i64 %s, -24
@@ -214,7 +252,7 @@ alloc:
     %data = ptr_add.i64 %raw, 24 [inbounds]
     store.i64 %tot, %raw, align 8
     %p12 = ptr_add.i64 %raw, 12 [inbounds]
-    store.i32 1, %p12, align 4
+    store.i32 0, %p12, align 4
     %p16 = ptr_add.i64 %raw, 16 [inbounds]
     store.i64 %tot, %p16, align 8
     %has_a = cmp_gt_s.i64 %la, 0
@@ -298,7 +336,7 @@ ok:
 dec:
     %nrc = sub.i32 %rc, 1
     store.i32 %nrc, %rp, align 4
-    %z = cmp_eq.i32 %nrc, 0
+    %z = cmp_le_s.i32 %nrc, 0
     br %z, fr, done
 fr:
     %hp = ptr_add.i64 %p, -24
@@ -624,10 +662,16 @@ inner (%c2: ptr, %ent: ptr):
 chk_ent (%c3: ptr, %e2: ptr):
     %iti = load.ptr %e2, align 8
     %end_tbl = cmp_eq.ptr %iti, 0
-    br %end_tbl, next_par(%c3), cmp_iti(%c3, %e2, %iti)
-cmp_iti (%c4: ptr, %e3: ptr, %iti2: ptr):
+    br %end_tbl, next_par(%c3), walk_it(%c3, %e2, %iti)
+walk_it (%c4: ptr, %e3: ptr, %itc: ptr):
+    %it_nil = cmp_eq.ptr %itc, 0
+    br %it_nil, adv(%c4, %e3), cmp_iti(%c4, %e3, %itc)
+cmp_iti (%c7: ptr, %e5: ptr, %iti2: ptr):
     %hit = cmp_eq.ptr %iti2, %intf_ti
-    br %hit, found(%e3), adv(%c4, %e3)
+    br %hit, found(%e5), next_it(%c7, %e5, %iti2)
+next_it (%c8: ptr, %e6: ptr, %iti3: ptr):
+    %it_par = load.ptr %iti3, align 8
+    jmp walk_it(%c8, %e6, %it_par)
 found (%ef: ptr):
     %itp = ptr_add.i64 %ef, 8 [inbounds]
     %itab = load.ptr %itp, align 8

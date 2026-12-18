@@ -1,14 +1,14 @@
-# nim-pir — Nim 2.2 → PIR v1.0.0 Frontend Bridge
+# nim-pir — Nim 2.4 → PIR v1.0.0 Frontend Bridge
 
 `nim-pir` is a zero-upstream-edits compiler frontend that links directly against
-the unmodified upstream Nim 2.2.14 compiler library (`compiler/`), runs Nim's
+the unmodified upstream Nim 2.4.4 compiler library (`compiler/`), runs Nim's
 full parser, semantic analyzer, macro/template/generic expander, lambda lifter,
 and inline-iterator transformer (`semPass` + `transf`), and emits verified
 **PIR v1.0.0 HIR** lowered to native machine code by `pirc`.
 
 ## Architecture
 
-- **Zero upstream edits:** `Makefile` downloads and builds unmodified Nim 2.2.14
+- **Zero upstream edits:** `Makefile` downloads and builds unmodified Nim 2.4.4
   into the gitignored `build/upstream/nim/` directory.
 - **Compiler pass integration (`src/nim_pir.nim`):** Registers `semPass` and a
   custom PIR code-generation pass (`makePirGenPass`) on Nim's `ModuleGraph`,
@@ -30,7 +30,7 @@ and inline-iterator transformer (`semPass` + `transf`), and emits verified
 ## Building & Testing
 
 ```sh
-make nim-pir      # fetches & builds upstream Nim 2.2.14 (once) and builds bin/nim-pir
+make nim-pir      # fetches & builds upstream Nim 2.4.4 (once) and builds bin/nim-pir
 make test-nim     # runs full differential test suite vs upstream nim c
 ```
 

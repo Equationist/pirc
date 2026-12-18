@@ -52,6 +52,8 @@ type
     function  FreshLabel(const APrefix: string = 'L'): string;
     function  FreshDbgId(const APrefix: string = 'd'): string;
     procedure ResetFuncCounters;
+    procedure SaveFuncCounters(out ATmp, ALbl: Int);
+    procedure RestoreFuncCounters(ATmp, ALbl: Int);
 
     { Deduplicated declarations }
     procedure DeclareType(const AName, ADeclLine: string);
@@ -343,6 +345,18 @@ procedure TPIRWriter.ResetFuncCounters;
 begin
   FTmpCounter   := 0;
   FLabelCounter := 0;
+end;
+
+procedure TPIRWriter.SaveFuncCounters(out ATmp, ALbl: Int);
+begin
+  ATmp := FTmpCounter;
+  ALbl := FLabelCounter;
+end;
+
+procedure TPIRWriter.RestoreFuncCounters(ATmp, ALbl: Int);
+begin
+  FTmpCounter   := ATmp;
+  FLabelCounter := ALbl;
 end;
 
 procedure TPIRWriter.DeclareType(const AName, ADeclLine: string);

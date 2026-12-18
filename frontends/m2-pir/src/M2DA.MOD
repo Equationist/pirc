@@ -41,20 +41,20 @@ IMPLEMENTATION MODULE M2DA;  (* NW 20.5.84; WH 19.8.86; HS 21.3.91 *)
     IF t = NIL THEN RETURN 1 END;
     CASE t^.form OF
       Undef, Byte, Bool, Char, Enum, String:
-        RETURN 1
+        a := 1
     | Int, Word, Set:
-        RETURN 2
+        a := 2
     | Double, LWord, Real:
-        RETURN 4
+        a := 4
     | LongReal:
-        RETURN 8
+        a := 8
     | Pointer, Addr, ProcTyp, Opaque:
-        RETURN PtrSize
+        a := PtrSize
     | Range:
-        RETURN TypeAlign(t^.RBaseTyp)
+        a := TypeAlign(t^.RBaseTyp)
     | Array:
-        IF t^.dyn THEN RETURN PtrSize
-        ELSE RETURN TypeAlign(t^.ElemTyp)
+        IF t^.dyn THEN a := PtrSize
+        ELSE a := TypeAlign(t^.ElemTyp)
         END
     | Record:
         maxA := 1;
@@ -64,12 +64,16 @@ IMPLEMENTATION MODULE M2DA;  (* NW 20.5.84; WH 19.8.86; HS 21.3.91 *)
           IF a > maxA THEN maxA := a END;
           fld := fld^.next;
         END;
-        RETURN maxA
+        a := maxA
     END;
+    IF (TargetAlign > 0) & (a > TargetAlign) THEN a := TargetAlign END;
+    IF a < 1 THEN a := 1 END;
+    RETURN a
   END TypeAlign;
 
 BEGIN
   PtrSize := 8;
+  TargetAlign := 8;
   rngchk := TRUE;
   ovflchk := FALSE;
   Allocate(base, HeapSize);

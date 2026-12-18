@@ -28,6 +28,13 @@ fi
 STD_SBM="$M2_DIR/build/stdlib/$TARGET/sbm"
 STD_LIB="$M2_DIR/build/stdlib/$TARGET/libm2stdlib.a"
 
+TARGET_PAL="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')"
+if [ "$TARGET_PAL" = "posix" ] || [ -z "$TARGET_PAL" ]; then
+    LINK_LIBS=(-lpthread -lm)
+else
+    LINK_LIBS=(-lm)
+fi
+
 PASS=0
 FAIL=0
 
@@ -62,11 +69,11 @@ run_single_test() {
     fi
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    cc "$obj0" "$STD_LIB" -o "$bin0" -lm
+    cc "$obj0" "$STD_LIB" -o "$bin0" "${LINK_LIBS[@]}"
     "$bin0" > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    cc "$obj2" "$STD_LIB" -o "$bin2" -lm
+    cc "$obj2" "$STD_LIB" -o "$bin2" "${LINK_LIBS[@]}"
     "$bin2" > "$out2"
 
     if ! diff -u "$out0" "$out2"; then
@@ -226,7 +233,7 @@ run_expect_trap() {
         local obj="$TMP_DIR/${name}_${opt}.o"
         local bin="$TMP_DIR/${name}_${opt}"
         "$PIRC" --target="$TARGET" -"$opt" -c "$pir" -o "$obj"
-        cc "$obj" "$STD_LIB" -o "$bin" -lm
+        cc "$obj" "$STD_LIB" -o "$bin" "${LINK_LIBS[@]}"
         local rc=0
         bash -c '"$1" >/dev/null 2>&1' _ "$bin" 2>/dev/null || rc=$?
         if [ "$rc" -eq 0 ]; then
@@ -294,7 +301,7 @@ EOF
 HALT_OK=1
 for opt in O0 O2; do
     "$PIRC" --target="$TARGET" -"$opt" -c "$TMP_DIR/halt42.pir" -o "$TMP_DIR/halt42_${opt}.o"
-    cc "$TMP_DIR/halt42_${opt}.o" "$STD_LIB" -o "$TMP_DIR/halt42_${opt}" -lm
+    cc "$TMP_DIR/halt42_${opt}.o" "$STD_LIB" -o "$TMP_DIR/halt42_${opt}" "${LINK_LIBS[@]}"
     rc=0
     "$TMP_DIR/halt42_${opt}" || rc=$?
     if [ "$rc" -ne 42 ]; then
@@ -319,7 +326,7 @@ printf '%s' "-2147483648" > "$TMP_DIR/12_stderr.exp"
 IO_OK=1
 for opt in O0 O2; do
     "$PIRC" --target="$TARGET" -"$opt" -c "$TMP_DIR/12_stdin_stderr.pir" -o "$TMP_DIR/12_${opt}.o"
-    cc "$TMP_DIR/12_${opt}.o" "$STD_LIB" -o "$TMP_DIR/12_${opt}" -lm
+    cc "$TMP_DIR/12_${opt}.o" "$STD_LIB" -o "$TMP_DIR/12_${opt}" "${LINK_LIBS[@]}"
     printf '%s' "-1 40000 65537 12345 40000 4294967296 99999999999999999999999999 -32768 foo bar" \
         | "$TMP_DIR/12_${opt}" >"$TMP_DIR/12_${opt}.out" 2>"$TMP_DIR/12_${opt}.err"
     if ! diff -u "$TMP_DIR/12_stdin.exp" "$TMP_DIR/12_${opt}.out" || \
@@ -398,7 +405,7 @@ for opt in O0 O2; do
         "$PIRC" --target="$TARGET" -"$opt" -c "$SEP13_DIR/${m}.pir" -o "$SEP13_DIR/${m}_${opt}.o"
     done
     cc "$SEP13_DIR/ModA_${opt}.o" "$SEP13_DIR/ModB_${opt}.o" "$SEP13_DIR/Helper_${opt}.o" \
-       "$SEP13_DIR/ModC_${opt}.o" "$SEP13_DIR/Main13_${opt}.o" "$STD_LIB" -o "$SEP13_DIR/Main13_${opt}" -lm
+       "$SEP13_DIR/ModC_${opt}.o" "$SEP13_DIR/Main13_${opt}.o" "$STD_LIB" -o "$SEP13_DIR/Main13_${opt}" "${LINK_LIBS[@]}"
     "$SEP13_DIR/Main13_${opt}" > "$SEP13_DIR/Main13_${opt}.out"
     if ! diff -u "$SEP13_DIR/Main13.exp" "$SEP13_DIR/Main13_${opt}.out"; then
         echo "  FAIL [13_sep_regressions -$opt]"
@@ -609,6 +616,8 @@ BEGIN p := LSH(p, 1); END M.'
 run_cli_expect_fail "neg_cli_trailing_o" -o
 run_cli_expect_fail "neg_cli_empty_target" --target= "$ROOT/tests/m2/01_arith_divmod.mod"
 run_cli_expect_fail "neg_cli_two_inputs" "$ROOT/tests/m2/01_arith_divmod.mod" "$ROOT/tests/m2/02_control_flow.mod"
+run_cli_expect_fail "neg_cli_bad_ptr_size" --ptr-size=3 "$ROOT/tests/m2/01_arith_divmod.mod"
+run_cli_expect_fail "neg_cli_bad_ptr_align" --ptr-align=3 "$ROOT/tests/m2/01_arith_divmod.mod"
 
 # Test 08: Separate compilation (DEFINITION + IMPLEMENTATION + opaque Handle + main)
 SEP_DIR="$TMP_DIR/sep08"
@@ -620,7 +629,7 @@ mkdir -p "$SEP_DIR"
 "$PIRC" --verify-hir "$SEP_DIR/Main08.pir"
 "$PIRC" --target="$TARGET" -O2 -c "$SEP_DIR/Counter.pir" -o "$SEP_DIR/Counter.o"
 "$PIRC" --target="$TARGET" -O2 -c "$SEP_DIR/Main08.pir" -o "$SEP_DIR/Main08.o"
-cc "$SEP_DIR/Counter.o" "$SEP_DIR/Main08.o" "$STD_LIB" -o "$SEP_DIR/Main08" -lm
+cc "$SEP_DIR/Counter.o" "$SEP_DIR/Main08.o" "$STD_LIB" -o "$SEP_DIR/Main08" "${LINK_LIBS[@]}"
 "$SEP_DIR/Main08" > "$SEP_DIR/Main08.out"
 printf '%s\n' "init_glb=100 h1=15 h2=27 glb=102" > "$SEP_DIR/Main08.exp"
 if diff -u "$SEP_DIR/Main08.exp" "$SEP_DIR/Main08.out"; then
@@ -683,6 +692,130 @@ for xtarget16 in z80-unknown-elf stm8-unknown-elf mos6502-unknown-elf; do
         FAIL=$((FAIL + 1))
     fi
 done
+
+# Test 14: PAL runtime (PirBufFile, GetEnv, File I/O, RunCmd, BusyReadChar, 64-bit fmt) + FileUtil Windows/POSIX paths
+"$M2_PIR" --target="$TARGET" -I "$STD_SBM" -o "$TMP_DIR/14_pal_and_paths.pir" "$ROOT/tests/m2/14_pal_and_paths.mod"
+"$PIRC" --verify-hir "$TMP_DIR/14_pal_and_paths.pir"
+printf '%s\n' "fmt=-2147483648,  42,4294967295,DEADBEEF,  3.5
+env=ok
+file=ok
+runcmd=ok
+busy=ok
+paths=ok" > "$TMP_DIR/14_pal.exp"
+PAL_OK=1
+for opt in O0 O2; do
+    "$PIRC" --target="$TARGET" -"$opt" -c "$TMP_DIR/14_pal_and_paths.pir" -o "$TMP_DIR/14_${opt}.o"
+    cc "$TMP_DIR/14_${opt}.o" "$STD_LIB" -o "$TMP_DIR/14_${opt}" "${LINK_LIBS[@]}"
+    printf 'Z!' | M2_PAL_TEST_ENV="hello_pal" M2_PAL_TMP_FILE="$TMP_DIR/pal_io_${opt}.bin" \
+        "$TMP_DIR/14_${opt}" >"$TMP_DIR/14_${opt}.out"
+    if ! diff -u "$TMP_DIR/14_pal.exp" "$TMP_DIR/14_${opt}.out"; then
+        echo "  FAIL [14_pal_and_paths -$opt]"
+        PAL_OK=0
+    fi
+done
+if [ "$PAL_OK" -eq 1 ]; then
+    echo "  PASS [14_pal_and_paths] (PAL bufio/env/file/shell/poll + FileUtil POSIX/Win paths at -O0/-O2)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# Target-clamped frame & module global alignment + --ptr-size / --ptr-align verification
+cat <<'EOF' > "$TMP_DIR/target_align_check.mod"
+MODULE TargetAlignCheck;
+  FROM SYSTEM IMPORT ADDRESS, SIZE;
+  VAR gPtr: ADDRESS;
+      gReal: LONGREAL;
+      gSz: INTEGER;
+
+  PROCEDURE Outer(a: ARRAY OF INTEGER);
+    VAR x: LONGREAL;
+        i, s: INTEGER;
+    PROCEDURE Inner;
+    BEGIN
+      x := 1.5D0;
+    END Inner;
+  BEGIN
+    s := 0;
+    FOR i := 0 TO HIGH(a) DO
+      s := s + a[i];
+    END;
+    Inner;
+  END Outer;
+
+BEGIN
+  gPtr := NIL;
+  gReal := 2.5D0;
+  gSz := SIZE(ADDRESS);
+END TargetAlignCheck.
+EOF
+
+# 32-bit target: align clamped to 4 (no align 8!)
+"$M2_PIR" --target="i686-unknown-linux-gnu" -o "$TMP_DIR/align_i686.pir" "$TMP_DIR/target_align_check.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/align_i686.pir" && \
+   grep -q '%fp = alloca\.ptr .*, align 4' "$TMP_DIR/align_i686.pir" && \
+   grep -q '\.data export @M2__TargetAlignCheck__G, .*, align 4' "$TMP_DIR/align_i686.pir" && \
+   ! grep -q 'align 8' "$TMP_DIR/align_i686.pir"; then
+    echo "  PASS [target_align_i686] (frame/global/alloca_dyn clamped to align 4, zero align 8)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [target_align_i686]"
+    FAIL=$((FAIL + 1))
+fi
+
+# 16-bit target (z80): align clamped to 2 (no align 4 or align 8!)
+"$M2_PIR" --target="z80-unknown-elf" -o "$TMP_DIR/align_z80.pir" "$TMP_DIR/target_align_check.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/align_z80.pir" && \
+   grep -q '%fp = alloca\.ptr .*, align 2' "$TMP_DIR/align_z80.pir" && \
+   grep -q '\.data export @M2__TargetAlignCheck__G, .*, align 2' "$TMP_DIR/align_z80.pir" && \
+   ! grep -Eq 'align [48]' "$TMP_DIR/align_z80.pir"; then
+    echo "  PASS [target_align_z80] (frame/global/alloca_dyn clamped to align 2, zero align 4/8)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [target_align_z80]"
+    FAIL=$((FAIL + 1))
+fi
+
+# AVR target: ptr_bytes=2, ptr_align=1 (all alignments clamped to 1!)
+"$M2_PIR" --target="avr-unknown-elf" -o "$TMP_DIR/align_avr.pir" "$TMP_DIR/target_align_check.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/align_avr.pir" && \
+   grep -q '%fp = alloca\.ptr .*, align 1' "$TMP_DIR/align_avr.pir" && \
+   grep -q '\.data export @M2__TargetAlignCheck__G, .*, align 1' "$TMP_DIR/align_avr.pir" && \
+   ! grep -Eq 'align [248]' "$TMP_DIR/align_avr.pir"; then
+    echo "  PASS [target_align_avr] (frame/global/alloca_dyn clamped to align 1, zero align 2/4/8)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [target_align_avr]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Explicit --ptr-size=4 on generic target
+"$M2_PIR" --target="generic" --ptr-size=4 -o "$TMP_DIR/ptrsize_gen4.pir" "$TMP_DIR/target_align_check.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/ptrsize_gen4.pir" && \
+   grep -q 'const\.i16 4' "$TMP_DIR/ptrsize_gen4.pir" && \
+   grep -q '%fp = alloca\.ptr .*, align 4' "$TMP_DIR/ptrsize_gen4.pir" && \
+   grep -q '\.data export @M2__TargetAlignCheck__G, .*, align 4' "$TMP_DIR/ptrsize_gen4.pir" && \
+   ! grep -q 'align 8' "$TMP_DIR/ptrsize_gen4.pir"; then
+    echo "  PASS [cli_ptr_size_4] (--target=generic --ptr-size=4 -> PtrSize=4, align 4)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [cli_ptr_size_4]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Explicit --ptr-size=2 --ptr-align=1 on generic target
+"$M2_PIR" --target="generic" --ptr-size=2 --ptr-align=1 -o "$TMP_DIR/ptrsize_gen2_a1.pir" "$TMP_DIR/target_align_check.mod"
+if "$PIRC" --verify-hir "$TMP_DIR/ptrsize_gen2_a1.pir" && \
+   grep -q 'const\.i16 2' "$TMP_DIR/ptrsize_gen2_a1.pir" && \
+   grep -q '%fp = alloca\.ptr .*, align 1' "$TMP_DIR/ptrsize_gen2_a1.pir" && \
+   grep -q '\.data export @M2__TargetAlignCheck__G, .*, align 1' "$TMP_DIR/ptrsize_gen2_a1.pir" && \
+   ! grep -Eq 'align [248]' "$TMP_DIR/ptrsize_gen2_a1.pir"; then
+    echo "  PASS [cli_ptr_size_2_align_1] (--target=generic --ptr-size=2 --ptr-align=1 -> PtrSize=2, align 1)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [cli_ptr_size_2_align_1]"
+    FAIL=$((FAIL + 1))
+fi
 
 echo "[m2-pir] Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

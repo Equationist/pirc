@@ -19,12 +19,10 @@
 
 #include <inttypes.h>
 #include <math.h>
-#include <setjmp.h>
 #include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+
+#include "../../common/pir_rt_common.h"
+#include "../../../runtime/pir_os.h"
 
 #define NIM_STR_LITERAL_FLAG ((int64_t)1 << 62)
 
@@ -61,6 +59,56 @@ typedef struct NimExcObj {
 } NimExcObj;
 
 /* =========================================================================
+ * PAL-Backed I/O & OOM-Checked Allocation Helpers
+ * ========================================================================= */
+
+static void nim_write_fd(int32_t fd, const char *buf, int64_t len) {
+    if (buf != NULL && len > 0) {
+        (void)__pir_os_fd_write(fd, buf, len);
+    }
+}
+
+static void nim_write_cstr(int32_t fd, const char *s) {
+    if (s != NULL && s[0] != '\0') {
+        (void)__pir_os_fd_write(fd, s, (int64_t)strlen(s));
+    }
+}
+
+static void nim_oom_abort(const char *op, int64_t bytes) {
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf),
+                     "nim-pir: out of memory (%s %" PRId64 " bytes)\n",
+                     op, bytes);
+    if (n > 0) {
+        int64_t wlen = (n < (int)sizeof(buf)) ? (int64_t)n : (int64_t)(sizeof(buf) - 1);
+        nim_write_fd(PIR_FD_STDERR, buf, wlen);
+    }
+    __pir_os_abort();
+}
+
+static void *nim_os_xalloc(int64_t sz) {
+    int64_t n = (sz > 0) ? sz : 1;
+    void *p = __pir_os_alloc(n);
+    if (!p) nim_oom_abort("alloc", n);
+    return p;
+}
+
+static void *nim_os_xcalloc(int64_t count, int64_t sz) {
+    int64_t c = (count > 0 && sz > 0) ? count : 1;
+    int64_t s = (count > 0 && sz > 0) ? sz : 1;
+    void *p = __pir_os_calloc(c, s);
+    if (!p) nim_oom_abort("calloc", (c <= INT64_MAX / s) ? (c * s) : INT64_MAX);
+    return p;
+}
+
+static void *nim_os_xrealloc(void *ptr, int64_t new_sz) {
+    int64_t n = (new_sz > 0) ? new_sz : 1;
+    void *p = __pir_os_realloc(ptr, n);
+    if (!p) nim_oom_abort("realloc", n);
+    return p;
+}
+
+/* =========================================================================
  * Process Init & OS Arguments
  * ========================================================================= */
 
@@ -84,12 +132,14 @@ int64_t __nim_param_count(void) {
 }
 
 void __nim_quit(int64_t code) {
-    exit((int)code);
+    __pir_os_exit((int32_t)code);
 }
 
 void __nim_panic(const char *msg) {
-    fprintf(stderr, "Error: %s\n", msg ? msg : "fatal error");
-    exit(1);
+    nim_write_cstr(PIR_FD_STDERR, "Error: ");
+    nim_write_cstr(PIR_FD_STDERR, msg ? msg : "fatal error");
+    nim_write_fd(PIR_FD_STDERR, "\n", 1);
+    __pir_os_exit(1);
 }
 
 /* =========================================================================
@@ -104,29 +154,20 @@ void *__nim_new_obj(int64_t sz, const NimTypeInfo *ti);
 uint8_t __nim_is_subtype(const NimTypeInfo *sub, const NimTypeInfo *target);
 
 void *__nim_alloc(int64_t sz) {
-    size_t n = (sz > 0) ? (size_t)sz : 1u;
-    void *p = malloc(n);
-    if (!p) __nim_panic("out of memory");
-    return p;
+    return nim_os_xalloc(sz);
 }
 
 void *__nim_alloc0(int64_t sz) {
-    size_t n = (sz > 0) ? (size_t)sz : 1u;
-    void *p = calloc(1u, n);
-    if (!p) __nim_panic("out of memory");
-    return p;
+    return nim_os_xcalloc(1, sz);
 }
 
 void *__nim_realloc(void *p, int64_t old_sz, int64_t new_sz) {
     (void)old_sz;
-    size_t n = (new_sz > 0) ? (size_t)new_sz : 1u;
-    void *np = realloc(p, n);
-    if (!np) __nim_panic("out of memory");
-    return np;
+    return nim_os_xrealloc(p, new_sz);
 }
 
 void __nim_dealloc(void *p) {
-    free(p);
+    __pir_os_free(p);
 }
 
 void *__nim_new_obj(int64_t sz, const NimTypeInfo *ti) {
@@ -156,8 +197,7 @@ uint8_t __nim_is_subtype(const NimTypeInfo *sub, const NimTypeInfo *target) {
 
 static NimStrPayload *str_alloc_payload(int64_t cap) {
     if (cap < 8) cap = 8;
-    NimStrPayload *p = (NimStrPayload *)malloc(sizeof(int64_t) + (size_t)cap + 1u);
-    if (!p) __nim_panic("out of memory");
+    NimStrPayload *p = (NimStrPayload *)nim_os_xalloc((int64_t)sizeof(int64_t) + cap + 1);
     p->cap     = cap;
     p->data[0] = '\0';
     return p;
@@ -183,7 +223,7 @@ static void str_ensure_mut(NimStr *s, int64_t need_cap) {
         memcpy(np->data, s->p->data, (size_t)s->len);
     }
     np->data[s->len] = '\0';
-    if (!is_lit) free(s->p);
+    if (!is_lit) __pir_os_free(s->p);
     s->p = np;
 }
 
@@ -255,9 +295,22 @@ void __nim_str_from_cstr(NimStr *out, const char *s) {
 
 void __nim_str_copy(NimStr *dst, const NimStr *src) {
     if (dst == src) return;
-    if (!src || src->len <= 0 || src->p == NULL) {
+    if (!src || src->p == NULL) {
         dst->len = 0;
         dst->p   = NULL;
+        return;
+    }
+    if (src->len <= 0) {
+        int64_t raw_cap = src->p->cap;
+        bool is_lit = (raw_cap & NIM_STR_LITERAL_FLAG) != 0;
+        int64_t cur_cap = raw_cap & ~NIM_STR_LITERAL_FLAG;
+        if (!is_lit && cur_cap > 0) {
+            dst->p   = str_alloc_payload(cur_cap);
+            dst->len = 0;
+        } else {
+            dst->len = 0;
+            dst->p   = NULL;
+        }
         return;
     }
     __nim_str_from_buf(dst, src->p->data, src->len);
@@ -303,7 +356,7 @@ void __nim_str_append_str(NimStr *dst, const NimStr *src) {
         NimStr tmp;
         __nim_str_copy(&tmp, src);
         __nim_str_append_str(dst, &tmp);
-        if (tmp.p) free(tmp.p);
+        if (tmp.p) __pir_os_free(tmp.p);
         return;
     }
     str_ensure_mut(dst, dst->len + slen);
@@ -427,13 +480,13 @@ void __nim_char_to_str(NimStr *out, uint8_t ch) {
 
 void __nim_echo_str(const NimStr *s) {
     if (s && s->len > 0 && s->p != NULL) {
-        fwrite(s->p->data, 1u, (size_t)s->len, stdout);
+        nim_write_fd(PIR_FD_STDOUT, s->p->data, s->len);
     }
 }
 
 void __nim_echo_nl(void) {
-    fputc('\n', stdout);
-    fflush(stdout);
+    nim_write_fd(PIR_FD_STDOUT, "\n", 1);
+    (void)__pir_os_fd_flush(PIR_FD_STDOUT);
 }
 
 FILE *__nim_get_stdin(void) {
@@ -449,20 +502,44 @@ FILE *__nim_get_stderr(void) {
 }
 
 void __nim_file_write_str(FILE *f, const NimStr *s) {
-    if (!f) f = stdout;
+    if (!f || f == stdout) {
+        __nim_echo_str(s);
+        return;
+    }
+    if (f == stderr) {
+        if (s && s->len > 0 && s->p != NULL) {
+            nim_write_fd(PIR_FD_STDERR, s->p->data, s->len);
+        }
+        return;
+    }
     if (s && s->len > 0 && s->p != NULL) {
         fwrite(s->p->data, 1u, (size_t)s->len, f);
     }
 }
 
 void __nim_file_write_nl(FILE *f) {
-    if (!f) f = stdout;
+    if (!f || f == stdout) {
+        __nim_echo_nl();
+        return;
+    }
+    if (f == stderr) {
+        nim_write_fd(PIR_FD_STDERR, "\n", 1);
+        (void)__pir_os_fd_flush(PIR_FD_STDERR);
+        return;
+    }
     fputc('\n', f);
     fflush(f);
 }
 
 void __nim_file_flush(FILE *f) {
-    if (!f) f = stdout;
+    if (!f || f == stdout) {
+        (void)__pir_os_fd_flush(PIR_FD_STDOUT);
+        return;
+    }
+    if (f == stderr) {
+        (void)__pir_os_fd_flush(PIR_FD_STDERR);
+        return;
+    }
     fflush(f);
 }
 
@@ -476,8 +553,12 @@ void __nim_param_str(NimStr *out, int64_t idx) {
 }
 
 void __nim_assert_fail(const NimStr *msg) {
-    fprintf(stderr, "AssertionDefect: %s\n", __nim_str_cstr(msg));
-    exit(1);
+    nim_write_cstr(PIR_FD_STDERR, "AssertionDefect: ");
+    if (msg && msg->len > 0 && msg->p != NULL) {
+        nim_write_fd(PIR_FD_STDERR, msg->p->data, msg->len);
+    }
+    nim_write_fd(PIR_FD_STDERR, "\n", 1);
+    __pir_os_exit(1);
 }
 
 /* =========================================================================
@@ -487,9 +568,11 @@ void __nim_assert_fail(const NimStr *msg) {
 static NimSeqPayload *seq_alloc_payload(int64_t cap, int64_t elem_size) {
     if (cap < 4) cap = 4;
     if (elem_size < 1) elem_size = 1;
-    size_t bytes = sizeof(int64_t) + (size_t)cap * (size_t)elem_size;
-    NimSeqPayload *p = (NimSeqPayload *)calloc(1u, bytes);
-    if (!p) __nim_panic("out of memory");
+    if (cap > (INT64_MAX - (int64_t)sizeof(int64_t)) / elem_size) {
+        nim_oom_abort("calloc", INT64_MAX);
+    }
+    int64_t bytes = (int64_t)sizeof(int64_t) + cap * elem_size;
+    NimSeqPayload *p = (NimSeqPayload *)nim_os_xcalloc(1, bytes);
     p->cap = cap;
     return p;
 }
@@ -531,7 +614,7 @@ void __nim_seq_set_len(NimSeq *s, int64_t new_len, int64_t elem_size) {
         if (s->p != NULL && s->len > 0) {
             memcpy(np->data, s->p->data, (size_t)s->len * (size_t)elem_size);
         }
-        free(s->p);
+        __pir_os_free(s->p);
         s->p = np;
     } else if (new_len > s->len) {
         memset(s->p->data + (size_t)s->len * (size_t)elem_size, 0,
@@ -542,13 +625,24 @@ void __nim_seq_set_len(NimSeq *s, int64_t new_len, int64_t elem_size) {
 
 void __nim_seq_copy(NimSeq *dst, const NimSeq *src, int64_t elem_size) {
     if (dst == src) return;
-    if (!src || src->len <= 0 || src->p == NULL) {
+    if (!src || src->p == NULL) {
         dst->len = 0;
         dst->p   = NULL;
         return;
     }
     if (elem_size < 1) elem_size = 1;
-    NimSeqPayload *np = seq_alloc_payload(src->len, elem_size);
+    if (src->len <= 0) {
+        if (src->p->cap > 0) {
+            dst->p   = seq_alloc_payload(src->p->cap, elem_size);
+            dst->len = 0;
+        } else {
+            dst->len = 0;
+            dst->p   = NULL;
+        }
+        return;
+    }
+    int64_t cap = (src->p->cap > src->len) ? src->p->cap : src->len;
+    NimSeqPayload *np = seq_alloc_payload(cap, elem_size);
     memcpy(np->data, src->p->data, (size_t)src->len * (size_t)elem_size);
     dst->p   = np;
     dst->len = src->len;
@@ -566,7 +660,7 @@ void __nim_seq_add(NimSeq *s, const void *elem, int64_t elem_size) {
         }
         /* Copy elem before freeing old payload in case elem aliases s->p->data */
         memcpy(np->data + (size_t)idx * (size_t)elem_size, elem, (size_t)elem_size);
-        free(s->p);
+        __pir_os_free(s->p);
         s->p   = np;
         s->len = idx + 1;
         return;
@@ -612,65 +706,48 @@ uint8_t __nim_set_eq(const uint8_t *a, const uint8_t *b, int64_t nbytes);
 uint8_t __nim_set_le(const uint8_t *a, const uint8_t *b, int64_t nbytes);
 
 uint8_t __nim_set_in(const uint8_t *s, int64_t idx, int64_t nbytes) {
-    if (idx < 0 || (idx >> 3) >= nbytes) return 0u;
-    return (uint8_t)((s[idx >> 3] >> (idx & 7)) & 1u);
+    return (uint8_t)pir_rt_bitset_in(s, idx, nbytes);
 }
 
 void __nim_set_incl(uint8_t *s, int64_t idx, int64_t nbytes) {
-    if (idx < 0 || (idx >> 3) >= nbytes) return;
-    s[idx >> 3] |= (uint8_t)(1u << (idx & 7));
+    pir_rt_bitset_incl(s, idx, nbytes);
 }
 
 void __nim_set_excl(uint8_t *s, int64_t idx, int64_t nbytes) {
-    if (idx < 0 || (idx >> 3) >= nbytes) return;
-    s[idx >> 3] &= (uint8_t)~(1u << (idx & 7));
+    pir_rt_bitset_excl(s, idx, nbytes);
 }
 
 int64_t __nim_set_card(const uint8_t *s, int64_t nbytes) {
-    int64_t c = 0;
-    for (int64_t i = 0; i < nbytes; ++i) {
-        uint8_t b = s[i];
-        while (b) { b &= (uint8_t)(b - 1u); c++; }
-    }
-    return c;
+    return pir_rt_bitset_card(s, nbytes);
 }
 
 void __nim_set_union(uint8_t *dst, const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    for (int64_t i = 0; i < nbytes; ++i) dst[i] = (uint8_t)(a[i] | b[i]);
+    pir_rt_bitset_union(dst, a, b, nbytes);
 }
 
 void __nim_set_inter(uint8_t *dst, const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    for (int64_t i = 0; i < nbytes; ++i) dst[i] = (uint8_t)(a[i] & b[i]);
+    pir_rt_bitset_inter(dst, a, b, nbytes);
 }
 
 void __nim_set_diff(uint8_t *dst, const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    for (int64_t i = 0; i < nbytes; ++i) dst[i] = (uint8_t)(a[i] & (uint8_t)~b[i]);
+    pir_rt_bitset_diff(dst, a, b, nbytes);
 }
 
 void __nim_set_symdiff(uint8_t *dst, const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    for (int64_t i = 0; i < nbytes; ++i) dst[i] = (uint8_t)(a[i] ^ b[i]);
+    pir_rt_bitset_symdiff(dst, a, b, nbytes);
 }
 
 uint8_t __nim_set_eq(const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    return (nbytes <= 0 || memcmp(a, b, (size_t)nbytes) == 0) ? 1u : 0u;
+    return (uint8_t)pir_rt_bitset_eq(a, b, nbytes);
 }
 
 uint8_t __nim_set_le(const uint8_t *a, const uint8_t *b, int64_t nbytes) {
-    for (int64_t i = 0; i < nbytes; ++i) {
-        if ((a[i] & (uint8_t)~b[i]) != 0u) return 0u;
-    }
-    return 1u;
+    return (uint8_t)pir_rt_bitset_le(a, b, nbytes);
 }
 
 /* =========================================================================
  * Exceptions (setjmp/longjmp frame stack compatible with __pir_setjmp)
  * ========================================================================= */
-
-#if defined(_WIN32)
-#define NIM_LONGJMP(jb, val) longjmp((jb), (val))
-#else
-#define NIM_LONGJMP(jb, val) _longjmp((jb), (val))
-#endif
 
 typedef struct NimExcFrame {
     struct NimExcFrame *prev;
@@ -682,7 +759,7 @@ typedef struct NimExcFrame {
 } NimExcFrame;
 
 typedef char nim_exc_frame_size_check[(sizeof(NimExcFrame) <= 768u) ? 1 : -1];
-typedef char nim_exc_frame_jb_check[(sizeof(jmp_buf) <= 752u) ? 1 : -1];
+PIR_RT_EXC_ASSERT_JMPBUF_FITS(nim, 752u);
 
 static NimExcFrame *g_exc_stack     = NULL;
 static NimExcObj   *g_cur_exc       = NULL;
@@ -719,12 +796,16 @@ void __nim_exc_raise(NimExcObj *exc) {
         NimExcFrame *top = g_exc_stack;
         g_exc_stack = top->prev;
         g_handled_len = (size_t)top->handled_depth;
-        NIM_LONGJMP(top->jb_u.jb, 1);
+        PIR_RT_LONGJMP(top->jb_u.jb, 1);
     }
     const char *ename = (exc && exc->m_type && exc->m_type->name) ? exc->m_type->name : "Exception";
     const char *emsg  = exc ? __nim_str_cstr(&exc->msg) : "";
-    fprintf(stderr, "Error: unhandled exception: %s [%s]\n", emsg, ename);
-    exit(1);
+    nim_write_cstr(PIR_FD_STDERR, "Error: unhandled exception: ");
+    nim_write_cstr(PIR_FD_STDERR, emsg);
+    nim_write_cstr(PIR_FD_STDERR, " [");
+    nim_write_cstr(PIR_FD_STDERR, ename);
+    nim_write_cstr(PIR_FD_STDERR, "]\n");
+    __pir_os_exit(1);
 }
 
 void __nim_exc_reraise(void) {
@@ -752,8 +833,7 @@ void __nim_exc_msg(NimStr *out) {
 void __nim_exc_enter(void) {
     if (g_handled_len >= g_handled_cap) {
         size_t ncap = g_handled_cap ? g_handled_cap * 2u : 16u;
-        NimExcObj **ns = (NimExcObj **)realloc(g_handled_stack, ncap * sizeof(NimExcObj *));
-        if (!ns) __nim_panic("out of memory");
+        NimExcObj **ns = (NimExcObj **)nim_os_xrealloc(g_handled_stack, (int64_t)(ncap * sizeof(NimExcObj *)));
         g_handled_stack = ns;
         g_handled_cap   = ncap;
     }

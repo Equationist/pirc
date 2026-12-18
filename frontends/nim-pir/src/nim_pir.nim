@@ -4,21 +4,9 @@
 ## CLI driver for nim-pir: Zero-upstream-edits Nim compiler frontend -> PIR v1.0.0 HIR.
 
 import std/[os, osproc, strutils]
-import compiler/[options, idents, ast, modulegraphs, passes, sem, lineinfos,
-                 pathutils, condsyms, msgs, platform, nimconf, commands, extccomp]
-import pir_codegen
-
-proc defaultHostTriple(): string =
-  when defined(macosx) and defined(arm64):
-    "aarch64-apple-darwin"
-  elif defined(macosx) and defined(amd64):
-    "x86_64-apple-darwin"
-  elif defined(linux) and defined(arm64):
-    "aarch64-unknown-linux-gnu"
-  elif defined(linux) and defined(amd64):
-    "x86_64-unknown-linux-gnu"
-  else:
-    "x86_64-unknown-linux-gnu"
+import compiler/[options, idents, modulegraphs, passes, lineinfos,
+                 pathutils, condsyms, platform, nimconf, commands, extccomp]
+import pir_writer, pir_codegen
 
 proc printUsage() =
   stderr.writeLine("""Usage: nim-pir [options] <source.nim>
@@ -30,7 +18,7 @@ Options:
   -S, --emit-asm      Emit target assembly via pirc
   -c                  Emit native object file (.o) via pirc
   -O0 | -O1 | -O2 | -O3  pirc optimization level (default: -O0)
-  --target=<triple>   PIR target triple (default: """ & defaultHostTriple() & """)
+  --target=<triple>   PIR target triple (default: pirc host triple)
   -p:<dir>, --path:<dir>   Add module search directory
   -d:<sym>, --define:<sym> Define compile-time symbol
   --nim-lib=<dir>     Override upstream Nim lib/ directory
@@ -40,31 +28,138 @@ Options:
   -l<lib>             Extra link library
   -h, --help          Show this help""")
 
-proc configureTarget(conf: ConfigRef; triple: string) =
-  let t = triple.toLowerAscii()
-  var osKind = osMacosx
-  if "linux" in t: osKind = osLinux
-  elif "freebsd" in t: osKind = osFreebsd
-  elif "openbsd" in t: osKind = osOpenbsd
-  elif "windows" in t or "msvc" in t or "mingw" in t: osKind = osWindows
+proc resolvePircPath(explicitPath, repoRoot: string): string =
+  if explicitPath.len > 0:
+    return explicitPath
+  let envPirc = getEnv("PIRC", "")
+  if envPirc.len > 0:
+    return envPirc
+  let cand = repoRoot / "build" / "pirc"
+  if fileExists(cand):
+    return cand
+  let candSan = repoRoot / "build" / "pirc-san"
+  if fileExists(candSan):
+    return candSan
+  result = "pirc"
 
-  var cpuKind = cpuArm64
-  if t.startsWith("x86_64") or t.startsWith("amd64"): cpuKind = cpuAmd64
-  elif t.startsWith("i386") or t.startsWith("i686"): cpuKind = cpuI386
-  elif t.startsWith("riscv64"): cpuKind = cpuRiscv64
-  elif t.startsWith("riscv32"): cpuKind = cpuRiscv32
-  elif t.startsWith("arm-") or t.startsWith("armv") or t.startsWith("thumb"): cpuKind = cpuArm
-  elif t.startsWith("powerpc64"): cpuKind = cpuPowerpc64el
-  elif t.startsWith("powerpc-"): cpuKind = cpuPowerpc
-  elif t.startsWith("mips64"): cpuKind = cpuMips64
-  elif t.startsWith("mips"): cpuKind = cpuMips
-  elif t.startsWith("sparc"): cpuKind = cpuSparc
-  elif t.startsWith("avr"): cpuKind = cpuAvr
-  elif t.startsWith("msp430"): cpuKind = cpuMsp430
+proc queryPircTargetInfo(pircPath, reqTriple: string): PirTargetInfo =
+  var cmd = quoteShell(pircPath)
+  if reqTriple.len > 0:
+    cmd.add(" --target=" & quoteShell(reqTriple))
+  cmd.add(" --print-target-info")
+  let (output, exitCode) = execCmdEx(cmd)
+  if exitCode != 0:
+    let msg = output.strip()
+    if msg.len > 0:
+      stderr.writeLine("nim-pir: " & msg)
+    elif reqTriple.len > 0:
+      stderr.writeLine("nim-pir: unsupported target '" & reqTriple & "'")
+    else:
+      stderr.writeLine("nim-pir: failed to query target info from " & pircPath)
+    quit(1)
+
+  result.ptrBytes = 8
+  for rawLine in output.splitLines():
+    let line = rawLine.strip()
+    let eq = line.find('=')
+    if eq <= 0: continue
+    let k = line[0..<eq]
+    let v = line[eq+1..^1]
+    case k
+    of "triple": result.triple = v
+    of "arch": result.arch = v
+    of "os": result.os = v
+    of "abi": result.abi = v
+    of "obj_format": result.objFormat = v
+    of "pal": result.pal = v
+    of "rt_pal": result.rtPal = v
+    of "rt_arch": result.rtArch = v
+    of "ptr_bytes":
+      try: result.ptrBytes = parseInt(v)
+      except ValueError: discard
+    of "endian":
+      result.bigEndian = (v == "big")
+    else: discard
+
+  if result.triple.len == 0 or result.arch.len == 0 or result.os.len == 0:
+    stderr.writeLine("nim-pir: malformed --print-target-info output from " & pircPath)
+    quit(1)
+
+proc sanitizeTriple(triple: string): string =
+  result = newStringOfCap(triple.len)
+  for c in triple:
+    if c in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+      result.add(c)
+    else:
+      result.add('_')
+
+proc configureTarget(conf: ConfigRef; tinfo: PirTargetInfo) =
+  let osKind = case tinfo.os
+    of "macos": osMacosx
+    of "linux": osLinux
+    of "windows": osWindows
+    of "freebsd": osFreebsd
+    of "openbsd": osOpenbsd
+    of "netbsd": osNetbsd
+    of "dragonfly": osDragonfly
+    else: osStandalone
+
+  let cpuKind = case tinfo.arch
+    of "x86_64": cpuAmd64
+    of "i386": cpuI386
+    of "aarch64": cpuArm64
+    of "armv4t", "armv5te", "armv6", "armv7",
+       "thumbv6m", "thumbv7m", "thumbv7em", "thumbv8m.base", "thumbv8m.main": cpuArm
+    of "riscv64": cpuRiscV64
+    of "riscv32", "riscv32ec": cpuRiscV32
+    of "powerpc64": cpuPowerpc64
+    of "powerpc64le": cpuPowerpc64el
+    of "powerpc": cpuPowerpc
+    of "mips64": cpuMips64
+    of "mips64el": cpuMips64el
+    of "mips": cpuMips
+    of "mipsel": cpuMipsel
+    of "sparc64": cpuSparc64
+    of "sparc": cpuSparc
+    of "s390x": cpuS390x
+    of "m68k": cpuM68k
+    of "loongarch64": cpuLoongArch64
+    of "avr": cpuAVR
+    of "msp430": cpuMSP430
+    of "wasm32": cpuWasm32
+    of "wasm64": cpuWasm64
+    of "xtensa": cpuEsp
+    else:
+      if tinfo.ptrBytes == 2: cpuAVR
+      elif tinfo.ptrBytes == 4: cpuI386
+      else: cpuAmd64
+
   setTarget(conf.target, osKind, cpuKind)
 
 proc runCmd(cmd: string): int =
   execCmd(cmd)
+
+proc ensureRtObj(cc, archFlag, extraCFlags, srcPath: string;
+                 deps: openArray[string]; objPath, pidStr: string) =
+  var needBuild = not fileExists(objPath) or fileNewer(srcPath, objPath)
+  if not needBuild:
+    for dep in deps:
+      if dep.len > 0 and fileExists(dep) and fileNewer(dep, objPath):
+        needBuild = true
+        break
+  if needBuild:
+    let tmpObj = objPath & "." & pidStr & ".tmp"
+    var cmd = quoteShell(cc) & " -std=c99 -O2"
+    if extraCFlags.len > 0:
+      cmd.add(" " & extraCFlags)
+    if archFlag.len > 0:
+      cmd.add(" " & archFlag)
+    cmd.add(" -c " & quoteShell(srcPath) & " -o " & quoteShell(tmpObj))
+    let rc = runCmd(cmd)
+    if rc != 0:
+      if fileExists(tmpObj): removeFile(tmpObj)
+      quit(rc)
+    moveFile(tmpObj, objPath)
 
 proc main() =
   var
@@ -76,9 +171,9 @@ proc main() =
     compileObj = false
     debugInfo = false
     optLevel = "-O0"
-    target = defaultHostTriple()
+    reqTarget = ""
     nimLibOverride = getEnv("NIM_LIB_DIR", "")
-    pircPath = getEnv("PIRC", "")
+    pircOverride = ""
     outPath = ""
     srcPath = ""
     searchPaths: seq[string] = @[]
@@ -100,9 +195,9 @@ proc main() =
     elif a == "-c": compileObj = true
     elif a == "-g" or a == "--debug": debugInfo = true
     elif a in ["-O0", "-O1", "-O2", "-O3"]: optLevel = a
-    elif a.startsWith("--target="): target = a[9..^1]
+    elif a.startsWith("--target="): reqTarget = a[9..^1]
     elif a.startsWith("--nim-lib="): nimLibOverride = a[10..^1]
-    elif a.startsWith("--pirc="): pircPath = a[7..^1]
+    elif a.startsWith("--pirc="): pircOverride = a[7..^1]
     elif a.startsWith("-p:"): searchPaths.add(a[3..^1])
     elif a.startsWith("--path:"): searchPaths.add(a[7..^1])
     elif a.startsWith("-p="): searchPaths.add(a[3..^1])
@@ -130,8 +225,9 @@ proc main() =
   let exeDir = parentDir(getAppFilename())
   let frontendDir = parentDir(exeDir)
   let repoRoot = parentDir(parentDir(frontendDir))
-  if pircPath.len == 0:
-    pircPath = repoRoot / "build" / "pirc"
+  let pircPath = resolvePircPath(pircOverride, repoRoot)
+  let tinfo = queryPircTargetInfo(pircPath, reqTarget)
+  let target = tinfo.triple
 
   var nimRoot = frontendDir / "build" / "upstream" / "nim"
   if nimLibOverride.len > 0:
@@ -153,7 +249,7 @@ proc main() =
   processSwitch("mm", "arc", passCmd2, unknownLineInfo, conf)
   processSwitch("hints", "off", passCmd2, unknownLineInfo, conf)
   processSwitch("warnings", "off", passCmd2, unknownLineInfo, conf)
-  configureTarget(conf, target)
+  configureTarget(conf, tinfo)
   for sp in searchPaths:
     conf.searchPaths.add(AbsoluteDir(absolutePath(sp)))
   for d in defines:
@@ -165,7 +261,7 @@ proc main() =
   extccomp.initVars(conf)
 
   let optNum = if optLevel == "-O3": 3 elif optLevel == "-O2": 2 elif optLevel == "-O1": 1 else: 0
-  let cg = newPirCodegen(graph, target, debugInfo, dumpAst, optNum)
+  let cg = newPirCodegen(graph, tinfo, debugInfo, dumpAst, optNum)
   registerPass(graph, semPass)
   registerPass(graph, makePirGenPass(cg))
   compileProject(graph)
@@ -182,10 +278,11 @@ proc main() =
       stdout.write(pirText)
     quit(0)
 
-  let tmpDir = frontendDir / "build" / "rt_cache"
+  let tmpDir = getTempDir()
   createDir(tmpDir)
   let baseName = splitFile(srcPath).name
-  let pirFile = tmpDir / (baseName & "_" & $getCurrentProcessId() & ".pir")
+  let pidStr = $getCurrentProcessId()
+  let pirFile = tmpDir / ("nim_pir_" & baseName & "_" & pidStr & ".pir")
   writeFile(pirFile, pirText)
 
   if verifyHir:
@@ -212,44 +309,60 @@ proc main() =
     removeFile(pirFile)
     quit(rc)
 
-  # Compile to native executable linked with nim_pir_rt.c + pir_rt.c
-  let objFile = tmpDir / (baseName & "_" & $getCurrentProcessId() & ".o")
+  # Compile to native executable linked with nim_pir_rt.c + pir_rt.c + PAL (tinfo.rtPal)
+  let objFile = tmpDir / ("nim_pir_" & baseName & "_" & pidStr & ".o")
   let rc1 = runCmd(quoteShell(pircPath) & " --target=" & quoteShell(target) & " " &
                    optLevel & " -c " & quoteShell(pirFile) & " -o " & quoteShell(objFile))
   removeFile(pirFile)
   if rc1 != 0: quit(rc1)
 
+  let rtCacheDir = frontendDir / "build" / "rt_cache"
+  createDir(rtCacheDir)
+
   let cc = getEnv("CC", "cc")
   let rtSrc = frontendDir / "runtime" / "nim_pir_rt.c"
+  let commonRtHdr = parentDir(frontendDir) / "common" / "pir_rt_common.h"
   let pirRtSrc = repoRoot / "runtime" / "pir_rt.c"
-  let archFlag = if target.startsWith("x86_64-apple-darwin"): "-arch x86_64"
-                 elif target.startsWith("aarch64-apple-darwin"): "-arch arm64"
-                 else: ""
-  let tag = if archFlag.len > 0: target.replace("-", "_") else: "host"
-  let rtObj = tmpDir / ("nim_pir_rt_" & tag & ".o")
-  let pirRtObj = tmpDir / ("pir_rt_" & tag & ".o")
-  let pidStr = $getCurrentProcessId()
+  let pirOsHdr = repoRoot / "runtime" / "pir_os.h"
+  let pirOsCommonInc = repoRoot / "runtime" / "pir_os_common.inc"
+  let archFlag =
+    if tinfo.os == "macos" and tinfo.arch == "x86_64": "-arch x86_64"
+    elif tinfo.os == "macos" and tinfo.arch == "aarch64": "-arch arm64"
+    else: ""
+  let safeTriple = sanitizeTriple(tinfo.triple)
+  let rtObj = rtCacheDir / ("nim_pir_rt_" & safeTriple & ".o")
+  let pirRtObj = rtCacheDir / ("pir_rt_" & safeTriple & ".o")
+  let pirRtCFlags = if tinfo.pal == "posix": "-D_XOPEN_SOURCE=700" else: ""
 
-  if not fileExists(rtObj) or fileNewer(rtSrc, rtObj):
-    let rtTmp = rtObj & "." & pidStr & ".tmp"
-    let rcRt = runCmd(quoteShell(cc) & " -std=c99 -D_XOPEN_SOURCE=700 -O2 " & archFlag &
-                      " -c " & quoteShell(rtSrc) & " -o " & quoteShell(rtTmp))
-    if rcRt != 0:
-      if fileExists(rtTmp): removeFile(rtTmp)
-      quit(rcRt)
-    moveFile(rtTmp, rtObj)
-  if not fileExists(pirRtObj) or fileNewer(pirRtSrc, pirRtObj):
-    let pirRtTmp = pirRtObj & "." & pidStr & ".tmp"
-    let rcPrt = runCmd(quoteShell(cc) & " -std=c99 -D_XOPEN_SOURCE=700 -O2 " & archFlag &
-                       " -c " & quoteShell(pirRtSrc) & " -o " & quoteShell(pirRtTmp))
-    if rcPrt != 0:
-      if fileExists(pirRtTmp): removeFile(pirRtTmp)
-      quit(rcPrt)
-    moveFile(pirRtTmp, pirRtObj)
+  ensureRtObj(cc, archFlag, "", rtSrc, [commonRtHdr, pirOsHdr], rtObj, pidStr)
+  ensureRtObj(cc, archFlag, pirRtCFlags, pirRtSrc, [], pirRtObj, pidStr)
+
+  var palObj = ""
+  if tinfo.rtPal.len > 0:
+    let palSrc = repoRoot / tinfo.rtPal
+    palObj = rtCacheDir / ("pir_os_" & safeTriple & ".o")
+    ensureRtObj(cc, archFlag, "", palSrc, [pirOsHdr, pirOsCommonInc], palObj, pidStr)
+
+  var archRtObj = ""
+  if tinfo.rtArch.len > 0 and tinfo.rtArch.endsWith(".c"):
+    let archRtSrc = repoRoot / tinfo.rtArch
+    if fileExists(archRtSrc):
+      archRtObj = rtCacheDir / ("pir_rt_arch_" & safeTriple & ".o")
+      ensureRtObj(cc, archFlag, "", archRtSrc, [], archRtObj, pidStr)
 
   let binOut = if outPath.len > 0: outPath else: baseName
-  var linkCmd = quoteShell(cc) & " " & archFlag & " " & quoteShell(objFile) & " " &
-                quoteShell(rtObj) & " " & quoteShell(pirRtObj) & " -lm"
+  var linkCmd = quoteShell(cc)
+  if archFlag.len > 0:
+    linkCmd.add(" " & archFlag)
+  linkCmd.add(" " & quoteShell(objFile) & " " & quoteShell(rtObj) & " " & quoteShell(pirRtObj))
+  if palObj.len > 0:
+    linkCmd.add(" " & quoteShell(palObj))
+  if archRtObj.len > 0:
+    linkCmd.add(" " & quoteShell(archRtObj))
+  if tinfo.pal notin ["win32", "baremetal", "uefi"]:
+    linkCmd.add(" -lm")
+  if tinfo.pal == "posix":
+    linkCmd.add(" -lpthread")
   for lib in extraLibs:
     linkCmd.add(" " & quoteShell(lib))
   linkCmd.add(" -o " & quoteShell(binOut))

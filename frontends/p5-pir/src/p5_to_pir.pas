@@ -11,7 +11,7 @@
     input  (stdin):  3 configuration lines:
                        line 1: '1' (checks enabled) or '0' (--no-checks)
                        line 2: target triple (may be empty)
-                       line 3: '1' (host big-endian fallback) or '0'
+                       line 3: '1' (target big-endian) or '0' (little-endian)
     output (stdout): error messages only (empty on success)
 }
 
@@ -284,7 +284,6 @@ var
 
   { Configuration read from stdin }
   cfgChecks: boolean;
-  cfgHostBe: boolean;
   cfgBigEndian: boolean;
   cfgTarget: array [1..maxTargetLen] of char;
   cfgTargetLen: integer;
@@ -802,123 +801,8 @@ begin
 end;
 
 { ========================================================================= }
-{ Configuration & Target Endianness                                         }
+{ Configuration (passed from p5-pir driver via stdin)                       }
 { ========================================================================= }
-
-function archEq3(c1, c2, c3: char; alen: integer): boolean;
-begin
-  if alen <> 3 then archEq3 := false
-  else if cfgTarget[1] <> c1 then archEq3 := false
-  else if cfgTarget[2] <> c2 then archEq3 := false
-  else archEq3 := cfgTarget[3] = c3
-end;
-
-function archEq4(c1, c2, c3, c4: char; alen: integer): boolean;
-begin
-  if alen <> 4 then archEq4 := false
-  else if cfgTarget[1] <> c1 then archEq4 := false
-  else if cfgTarget[2] <> c2 then archEq4 := false
-  else if cfgTarget[3] <> c3 then archEq4 := false
-  else archEq4 := cfgTarget[4] = c4
-end;
-
-function archEq5(c1, c2, c3, c4, c5: char; alen: integer): boolean;
-begin
-  if alen <> 5 then archEq5 := false
-  else if cfgTarget[1] <> c1 then archEq5 := false
-  else if cfgTarget[2] <> c2 then archEq5 := false
-  else if cfgTarget[3] <> c3 then archEq5 := false
-  else if cfgTarget[4] <> c4 then archEq5 := false
-  else archEq5 := cfgTarget[5] = c5
-end;
-
-function archEq6(c1, c2, c3, c4, c5, c6: char; alen: integer): boolean;
-begin
-  if alen <> 6 then archEq6 := false
-  else if cfgTarget[1] <> c1 then archEq6 := false
-  else if cfgTarget[2] <> c2 then archEq6 := false
-  else if cfgTarget[3] <> c3 then archEq6 := false
-  else if cfgTarget[4] <> c4 then archEq6 := false
-  else if cfgTarget[5] <> c5 then archEq6 := false
-  else archEq6 := cfgTarget[6] = c6
-end;
-
-function archEq7(c1, c2, c3, c4, c5, c6, c7: char; alen: integer): boolean;
-begin
-  if alen <> 7 then archEq7 := false
-  else if cfgTarget[1] <> c1 then archEq7 := false
-  else if cfgTarget[2] <> c2 then archEq7 := false
-  else if cfgTarget[3] <> c3 then archEq7 := false
-  else if cfgTarget[4] <> c4 then archEq7 := false
-  else if cfgTarget[5] <> c5 then archEq7 := false
-  else if cfgTarget[6] <> c6 then archEq7 := false
-  else archEq7 := cfgTarget[7] = c7
-end;
-
-function archEq9(c1, c2, c3, c4, c5, c6, c7, c8, c9: char; alen: integer): boolean;
-begin
-  if alen <> 9 then archEq9 := false
-  else if cfgTarget[1] <> c1 then archEq9 := false
-  else if cfgTarget[2] <> c2 then archEq9 := false
-  else if cfgTarget[3] <> c3 then archEq9 := false
-  else if cfgTarget[4] <> c4 then archEq9 := false
-  else if cfgTarget[5] <> c5 then archEq9 := false
-  else if cfgTarget[6] <> c6 then archEq9 := false
-  else if cfgTarget[7] <> c7 then archEq9 := false
-  else if cfgTarget[8] <> c8 then archEq9 := false
-  else archEq9 := cfgTarget[9] = c9
-end;
-
-function archEq11(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11: char; alen: integer): boolean;
-begin
-  if alen <> 11 then archEq11 := false
-  else if cfgTarget[1] <> c1 then archEq11 := false
-  else if cfgTarget[2] <> c2 then archEq11 := false
-  else if cfgTarget[3] <> c3 then archEq11 := false
-  else if cfgTarget[4] <> c4 then archEq11 := false
-  else if cfgTarget[5] <> c5 then archEq11 := false
-  else if cfgTarget[6] <> c6 then archEq11 := false
-  else if cfgTarget[7] <> c7 then archEq11 := false
-  else if cfgTarget[8] <> c8 then archEq11 := false
-  else if cfgTarget[9] <> c9 then archEq11 := false
-  else if cfgTarget[10] <> c10 then archEq11 := false
-  else archEq11 := cfgTarget[11] = c11
-end;
-
-function targetIsBigEndian: boolean;
-var alen: integer;
-    done: boolean;
-begin
-  if cfgTargetLen = 0 then
-    targetIsBigEndian := cfgHostBe
-  else begin
-    alen := 0;
-    done := false;
-    while (alen < cfgTargetLen) and (not done) do begin
-      if cfgTarget[alen + 1] = '-' then done := true
-      else alen := alen + 1
-    end;
-    if archEq5('s', '3', '9', '0', 'x', alen) then targetIsBigEndian := true
-    else if archEq9('p', 'o', 'w', 'e', 'r', 'p', 'c', '6', '4', alen) then targetIsBigEndian := true
-    else if archEq5('p', 'p', 'c', '6', '4', alen) then targetIsBigEndian := true
-    else if archEq11('p', 'o', 'w', 'e', 'r', 'p', 'c', '6', '4', 'b', 'e', alen) then targetIsBigEndian := true
-    else if archEq7('p', 'p', 'c', '6', '4', 'b', 'e', alen) then targetIsBigEndian := true
-    else if archEq7('p', 'o', 'w', 'e', 'r', 'p', 'c', alen) then targetIsBigEndian := true
-    else if archEq3('p', 'p', 'c', alen) then targetIsBigEndian := true
-    else if archEq5('p', 'p', 'c', '3', '2', alen) then targetIsBigEndian := true
-    else if archEq7('s', 'p', 'a', 'r', 'c', '6', '4', alen) then targetIsBigEndian := true
-    else if archEq7('s', 'p', 'a', 'r', 'c', 'v', '9', alen) then targetIsBigEndian := true
-    else if archEq5('s', 'p', 'a', 'r', 'c', alen) then targetIsBigEndian := true
-    else if archEq7('s', 'p', 'a', 'r', 'c', 'v', '8', alen) then targetIsBigEndian := true
-    else if archEq6('m', 'i', 'p', 's', '6', '4', alen) then targetIsBigEndian := true
-    else if archEq4('m', 'i', 'p', 's', alen) then targetIsBigEndian := true
-    else if archEq4('m', '6', '8', 'k', alen) then targetIsBigEndian := true
-    else if archEq4('s', 't', 'm', '8', alen) then targetIsBigEndian := true
-    else if archEq5('s', 't', 'm', '8', 's', alen) then targetIsBigEndian := true
-    else if archEq5('s', 't', 'm', '8', 'l', alen) then targetIsBigEndian := true
-    else targetIsBigEndian := false
-  end
-end;
 
 procedure readConfig;
 var ch: char;
@@ -927,7 +811,7 @@ var ch: char;
     hasFirst: boolean;
 begin
   cfgChecks := true;
-  cfgHostBe := false;
+  cfgBigEndian := false;
   cfgTargetLen := 0;
 
   { Line 1: checks ('0' or '1') }
@@ -969,7 +853,7 @@ begin
     if not eof(input) then readln(input)
   end;
 
-  { Line 3: host big-endian fallback ('0' or '1') }
+  { Line 3: target endianness from pirc --print-target-info ('0'=LE, '1'=BE) }
   if not eof(input) then begin
     hasFirst := false;
     firstCh := '0';
@@ -986,10 +870,8 @@ begin
       end
     end;
     if not eof(input) then readln(input);
-    if hasFirst and (firstCh = '1') then cfgHostBe := true
-  end;
-
-  cfgBigEndian := targetIsBigEndian
+    if hasFirst and (firstCh = '1') then cfgBigEndian := true
+  end
 end;
 
 { ========================================================================= }

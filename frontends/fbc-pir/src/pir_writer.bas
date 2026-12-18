@@ -8,12 +8,6 @@
 
 dim shared pir_opt as PIRBRIDGEOPT
 
-type PIRSTRENTRY
-	key_bytes   as string
-	align_val   as integer
-	sym_name    as string
-end type
-
 type PIRWRITERCTX
 	sec_files   as string
 	sec_types   as string
@@ -83,6 +77,34 @@ function pirIsIdentChar( byval c as integer ) as integer
 	return FALSE
 end function
 
+function pirEscapeString( byref s as string, byval allow_nul_nl as integer = TRUE ) as string
+	dim as string out_s = ""
+	for i as integer = 0 to len( s ) - 1
+		dim as integer c = s[i]
+		select case c
+		case 0
+			if( allow_nul_nl ) then out_s += "\0"
+		case 9
+			out_s += "\t"
+		case 10
+			if( allow_nul_nl ) then out_s += "\n"
+		case 13
+			if( allow_nul_nl ) then out_s += "\r"
+		case asc("\")
+			out_s += "\\"
+		case asc("""")
+			out_s += "\"""
+		case else
+			if( c >= 32 and c < 127 ) then
+				out_s += chr( c )
+			else
+				out_s += "\x" + hex( c, 2 )
+			end if
+		end select
+	next
+	return out_s
+end function
+
 function pirQuoteSym( byref raw_name as string ) as string
 	dim as integer n = len( raw_name )
 	if( n = 0 ) then
@@ -103,30 +125,7 @@ function pirQuoteSym( byref raw_name as string ) as string
 		return "@" + raw_name
 	end if
 
-	dim as string out_s = "@"""
-	for i as integer = 0 to n - 1
-		dim as integer c = raw_name[i]
-		select case c
-		case asc("\")
-			out_s += "\\"
-		case asc("""")
-			out_s += "\"""
-		case 10
-			out_s += "\n"
-		case 13
-			out_s += "\r"
-		case 9
-			out_s += "\t"
-		case else
-			if( c < 32 or c >= 127 ) then
-				out_s += "\x" + hex( c, 2 )
-			else
-				out_s += chr( c )
-			end if
-		end select
-	next
-	out_s += """"
-	return out_s
+	return "@""" + pirEscapeString( raw_name, TRUE ) + """"
 end function
 
 function pirSanitizeLabel( byval raw_name as zstring ptr ) as string
@@ -249,7 +248,7 @@ end sub
 
 function pirInternStrLit( byval raw_bytes as ubyte ptr, byval byte_len as integer, byval align_val as integer ) as string
 	'' Build an unambiguous hash key from align + hex bytes (avoiding NUL truncation in zstring hash)
-	dim as string hkey = str( align_val ) + ":"
+	dim as string hkey = "B:" + str( align_val ) + ":"
 	for i as integer = 0 to byte_len - 1
 		hkey += hex( raw_bytes[i], 2 )
 	next
@@ -257,13 +256,13 @@ function pirInternStrLit( byval raw_bytes as ubyte ptr, byval byte_len as intege
 	dim as any ptr found = hashLookup( @wctx.str_set.hash, strptr( hkey ) )
 	if( found <> NULL ) then
 		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
-		return "@__fb_str_" + str( item->userdata )
+		return "@" + pir_opt.mod_prefix + "__fb_str_" + str( item->userdata )
 	end if
 
 	dim as integer idx = wctx.str_count
 	wctx.str_count += 1
 	strsetAdd( @wctx.str_set, hkey, idx )
-	dim as string sym_name = "@__fb_str_" + str( idx )
+	dim as string sym_name = "@" + pir_opt.mod_prefix + "__fb_str_" + str( idx )
 
 	'' Emit into .rodata
 	dim as integer a = pirNextPow2Align( align_val )
@@ -278,30 +277,70 @@ function pirInternStrLit( byval raw_bytes as ubyte ptr, byval byte_len as intege
 	return sym_name
 end function
 
+function pirInternWstrLit( byval codes as ulong ptr, byval wlen as integer, byval wcsz as integer ) as string
+	if( wcsz <> 1 and wcsz <> 2 and wcsz <> 4 ) then wcsz = 4
+	if( wlen <= 0 ) then wlen = 1
+
+	dim as string hkey = "W:" + str( wcsz ) + ":"
+	for i as integer = 0 to wlen - 1
+		hkey += hex( codes[i], wcsz * 2 )
+	next
+
+	dim as any ptr found = hashLookup( @wctx.str_set.hash, strptr( hkey ) )
+	if( found <> NULL ) then
+		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
+		return "@" + pir_opt.mod_prefix + "__fb_str_" + str( item->userdata )
+	end if
+
+	dim as integer idx = wctx.str_count
+	wctx.str_count += 1
+	strsetAdd( @wctx.str_set, hkey, idx )
+	dim as string sym_name = "@" + pir_opt.mod_prefix + "__fb_str_" + str( idx )
+
+	dim as string item_dir = iif( wcsz = 2, ".i16 ", iif( wcsz = 1, ".i8 ", ".i32 " ) )
+	dim as integer a = pirNextPow2Align( wcsz )
+	pirEmitRodataLine( ".rodata " + sym_name + ", align " + str( a ) )
+	dim as integer i = 0
+	while( i < wlen )
+		dim as string ln = "    " + item_dir
+		dim as integer chunk = 0
+		while( i < wlen and chunk < 16 )
+			if( chunk > 0 ) then ln += ", "
+			dim as ulong v = codes[i]
+			if( wcsz = 1 ) then
+				v and= &hFFu
+			elseif( wcsz = 2 ) then
+				v and= &hFFFFu
+			end if
+			ln += str( v )
+			i += 1
+			chunk += 1
+		wend
+		pirEmitRodataLine( ln )
+	wend
+	pirEmitRodataLine( ".enddata" )
+
+	return sym_name
+end function
+
 function pirInternFile( byref path as string ) as integer
 	for i as integer = 0 to wctx.file_count - 1
 		if( wctx.files(i) = path ) then
-			return i
+			return pir_opt.file_id_base + i
 		end if
 	next
-	dim as integer fid = wctx.file_count
+	dim as integer local_id = wctx.file_count
 	wctx.file_count += 1
 	redim preserve wctx.files(0 to wctx.file_count - 1)
-	wctx.files(fid) = path
+	wctx.files(local_id) = path
 
-	dim as string esc = ""
-	for i as integer = 0 to len( path ) - 1
-		dim as integer c = path[i]
-		if( c = asc("\") ) then
-			esc += "\\"
-		elseif( c = asc("""") ) then
-			esc += "\"""
-		elseif( c >= 32 and c < 127 ) then
-			esc += chr( c )
-		end if
-	next
-	pirEmitFileLine( ".file " + str( fid ) + ", """ + esc + """" )
+	dim as integer fid = pir_opt.file_id_base + local_id
+	pirEmitFileLine( ".file " + str( fid ) + ", """ + pirEscapeString( path, FALSE ) + """" )
 	return fid
+end function
+
+function pirGetFileCount( ) as integer
+	return wctx.file_count
 end function
 
 function pirGetFullOutput( byref target_triple as string ) as string

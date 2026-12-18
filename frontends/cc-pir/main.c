@@ -62,17 +62,76 @@ const char *default_as = "pirc";
 const char *dumpmachine_str;
 const char *opt_isysroot;
 const char *opt_pirc;
-#if defined(__APPLE__) && defined(__aarch64__)
-const char *opt_pir_target = "aarch64-apple-darwin";
-#elif defined(__APPLE__) && defined(__x86_64__)
-const char *opt_pir_target = "x86_64-apple-darwin";
-#elif defined(__aarch64__)
-const char *opt_pir_target = "aarch64-unknown-linux-gnu";
-#elif defined(__x86_64__)
-const char *opt_pir_target = "x86_64-unknown-linux-gnu";
-#else
-const char *opt_pir_target = "aarch64-apple-darwin";
+const char *opt_pir_target = NULL;
+
+const char *pir_default_host_target(void) {
+#if defined(__APPLE__)
+#  if defined(__aarch64__) || defined(__arm64__)
+  return "aarch64-apple-darwin";
+#  elif defined(__x86_64__)
+  return "x86_64-apple-darwin";
+#  endif
+#elif defined(__FreeBSD__)
+#  if defined(__aarch64__)
+  return "aarch64-unknown-freebsd";
+#  elif defined(__x86_64__) || defined(__amd64__)
+  return "x86_64-unknown-freebsd";
+#  elif defined(__riscv) && (__riscv_xlen == 64)
+  return "riscv64-unknown-freebsd";
+#  elif defined(__i386__)
+  return "i386-unknown-freebsd";
+#  endif
+#elif defined(__OpenBSD__)
+#  if defined(__aarch64__)
+  return "aarch64-unknown-openbsd";
+#  elif defined(__x86_64__) || defined(__amd64__)
+  return "x86_64-unknown-openbsd";
+#  elif defined(__riscv) && (__riscv_xlen == 64)
+  return "riscv64-unknown-openbsd";
+#  elif defined(__i386__)
+  return "i386-unknown-openbsd";
+#  endif
+#elif defined(__NetBSD__)
+#  if defined(__aarch64__)
+  return "aarch64-unknown-netbsd";
+#  elif defined(__x86_64__) || defined(__amd64__)
+  return "x86_64-unknown-netbsd";
+#  elif defined(__i386__)
+  return "i386-unknown-netbsd";
+#  endif
+#elif defined(_WIN32)
+#  if defined(_M_ARM64) || defined(__aarch64__)
+  return "aarch64-pc-windows-msvc";
+#  elif defined(_M_X64) || defined(__x86_64__)
+  return "x86_64-pc-windows-msvc";
+#  elif defined(_M_IX86) || defined(__i386__)
+  return "i386-pc-windows-msvc";
+#  endif
+#elif defined(__linux__)
+#  if defined(__aarch64__)
+  return "aarch64-unknown-linux-gnu";
+#  elif defined(__x86_64__)
+  return "x86_64-unknown-linux-gnu";
+#  elif defined(__riscv) && (__riscv_xlen == 64)
+  return "riscv64-unknown-linux-gnu";
+#  elif defined(__riscv) && (__riscv_xlen == 32)
+  return "riscv32-unknown-linux-gnu";
+#  elif defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
+  return "powerpc64le-unknown-linux-gnu";
+#  elif defined(__powerpc64__)
+  return "powerpc64-unknown-linux-gnu";
+#  elif defined(__s390x__)
+  return "s390x-unknown-linux-gnu";
+#  elif defined(__loongarch_lp64)
+  return "loongarch64-unknown-linux-gnu";
+#  elif defined(__arm__)
+  return "armv7-unknown-linux-gnueabihf";
+#  elif defined(__i386__)
+  return "i386-unknown-linux-gnu";
+#  endif
 #endif
+  return "generic";
+}
 int opt_pir_opt_level = 2;
 const char *opt_pir_caps;
 bool opt_fwrapv = false;
@@ -149,13 +208,13 @@ void pir_init_target_info(void) {
 
   int pfd[2];
   if (pipe(pfd) != 0)
-    return;
+    goto fallback;
 
   pid_t pid = fork();
   if (pid < 0) {
     close(pfd[0]);
     close(pfd[1]);
-    return;
+    goto fallback;
   }
   if (pid == 0) {
     close(pfd[0]);
@@ -225,9 +284,39 @@ void pir_init_target_info(void) {
   while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
   if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && got_arch) {
     pir_tinfo.loaded = true;
+    if ((!opt_pir_target || !opt_pir_target[0]) && pir_tinfo.canon_triple[0]) {
+      opt_pir_target = pir_tinfo.canon_triple;
+      last_target = opt_pir_target;
+    }
     if (pir_tinfo.canon_triple[0])
       dumpmachine_str = pir_tinfo.canon_triple;
+    return;
   }
+
+fallback:
+  if (!opt_pir_target || !opt_pir_target[0]) {
+    opt_pir_target = pir_default_host_target();
+    last_target = opt_pir_target;
+  }
+  if (opt_pir_target && opt_pir_target[0])
+    dumpmachine_str = opt_pir_target;
+}
+
+static bool pir_target_accepts_elf_ld_flags(void) {
+  if (pir_tinfo.loaded) {
+    if (strcmp(pir_tinfo.os, "macos") == 0 ||
+        strcmp(pir_tinfo.obj_format, "macho") == 0 ||
+        strcmp(pir_tinfo.obj_format, "coff") == 0)
+      return false;
+    return true;
+  }
+  if (opt_pir_target && opt_pir_target[0]) {
+    if (strstr(opt_pir_target, "darwin") || strstr(opt_pir_target, "macos") ||
+        strstr(opt_pir_target, "windows") || strstr(opt_pir_target, "mingw"))
+      return false;
+    return true;
+  }
+  return false;
 }
 static bool pir_default_char_is_unsigned(void) {
   if (pir_tinfo.loaded) {
@@ -535,12 +624,15 @@ static void build_ld_paths(const char *opt_B, StringArray *paths) {
 static int parse_args(int argc, char **argv, StringArray *input_args) {
   const char *opt_B = NULL;
   bool opt_nostdinc = false;
+  bool opt_dumpmachine = false;
+  bool opt_print_search_dirs = false;
   bool has_gnu_keywords_option = false;
   int non_input_cnt = 0;
 
   StringArray libpaths = {0};
   StringArray isystem = {0};
   StringArray idirafter = {0};
+  StringArray elf_ld_flags = {0};
 
   const char *arg;
   for (int i = 1; i < argc; i++) {
@@ -573,21 +665,14 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
     }
 
     if (!strcmp(argv[i], "-dumpmachine")) {
-      pir_init_target_info();
-      if (!dumpmachine_str)
-        error("'-dumpmachine' not configured");
-      puts(dumpmachine_str);
-      exit(0);
+      opt_dumpmachine = true;
+      continue;
     }
 
     if (!strcmp(argv[i], "-print-search-dirs") ||
         !strcmp(argv[i], "--print-search-dirs")) {
-      StringArray dirs = {0};
-      platform_search_dirs(&dirs);
-      printf("libraries: =");
-      for (int i = 0; i < dirs.len; i++)
-        printf("%s%s", dirs.data[i], (i + 1 != dirs.len) ? ":" : "\n");
-      exit(0);
+      opt_print_search_dirs = true;
+      continue;
     }
 
     if (take_arg_s(argv, &i, &arg, "-o")) {
@@ -1024,24 +1109,18 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
         continue;
       }
 
-#ifndef __APPLE__
       if (!strcmp(arg, "rdynamic") ||
           !strcmp(arg, "static") ||
           !strcmp(arg, "pie") ||
           !strcmp(arg, "no-pie")) {
-        strarray_push(&opt_ld_flags, argv[i]);
+        strarray_push(&elf_ld_flags, argv[i]);
         continue;
       }
-#endif
 
       if (!strcmp(arg, "r") ||
-          !strcmp(arg, "rdynamic") ||
-          !strcmp(arg, "static") ||
           !strcmp(arg, "static-pie") ||
           !strcmp(arg, "static-libgcc") ||
-          !strcmp(arg, "pie") ||
           !strcmp(arg, "nopie") ||
-          !strcmp(arg, "no-pie") ||
           !strcmp(arg, "pipe"))
         continue;
     }
@@ -1170,6 +1249,29 @@ static int parse_args(int argc, char **argv, StringArray *input_args) {
   }
 
   pir_init_target_info();
+
+  if (opt_dumpmachine) {
+    if (!dumpmachine_str)
+      error("'-dumpmachine' not configured");
+    puts(dumpmachine_str);
+    exit(0);
+  }
+
+  if (opt_print_search_dirs) {
+    StringArray dirs = {0};
+    platform_search_dirs(&dirs);
+    printf("libraries: =");
+    for (int i = 0; i < dirs.len; i++)
+      printf("%s%s", dirs.data[i], (i + 1 != dirs.len) ? ":" : "\n");
+    if (dirs.len == 0)
+      putchar('\n');
+    exit(0);
+  }
+
+  if (pir_target_accepts_elf_ld_flags()) {
+    for (int i = 0; i < elf_ld_flags.len; i++)
+      strarray_push(&opt_ld_flags, elf_ld_flags.data[i]);
+  }
 
   if (opt_char_signedness != 0)
     ty_pchar->is_unsigned = (opt_char_signedness > 0);
@@ -1689,8 +1791,10 @@ int main(int argc, char **argv) {
         /* Invoke pirc -S to translate PIR -> target assembly */
         StringArray pargs = {0};
         strarray_push(&pargs, opt_pirc ? opt_pirc : default_as);
-        strarray_push(&pargs, "--target");
-        strarray_push(&pargs, opt_pir_target);
+        if (opt_pir_target && opt_pir_target[0] && strcmp(opt_pir_target, "generic") != 0) {
+          strarray_push(&pargs, "--target");
+          strarray_push(&pargs, opt_pir_target);
+        }
         if (opt_pir_caps && opt_pir_caps[0]) {
           strarray_push(&pargs, "--caps");
           strarray_push(&pargs, opt_pir_caps);

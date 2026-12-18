@@ -13,16 +13,25 @@ A68_PIR="$A68_DIR/bin/a68-pir"
 TMP_DIR="$A68_DIR/build/test_out"
 mkdir -p "$TMP_DIR"
 
-HOST_ARCH="$(uname -m)"
-HOST_OS="$(uname -s)"
-if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-apple-darwin"
-elif [ "$HOST_OS" = "Darwin" ]; then
-    TARGET="x86_64-apple-darwin"
-elif [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
-    TARGET="aarch64-unknown-linux-gnu"
+TARGET="${TARGET:-$("$PIRC" --print-target-info 2>/dev/null | sed -n 's/^triple=//p')}"
+if [ -z "$TARGET" ]; then
+    HOST_ARCH="$(uname -m)"
+    HOST_OS="$(uname -s)"
+    if [ "$HOST_OS" = "Darwin" ] && [ "$HOST_ARCH" = "arm64" ]; then
+        TARGET="aarch64-apple-darwin"
+    elif [ "$HOST_OS" = "Darwin" ]; then
+        TARGET="x86_64-apple-darwin"
+    elif [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
+        TARGET="aarch64-unknown-linux-gnu"
+    else
+        TARGET="x86_64-unknown-linux-gnu"
+    fi
+fi
+TARGET_PAL="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')"
+if [ "${TARGET_PAL:-posix}" = "posix" ]; then
+    LINK_LIBS="-lpthread -lm"
 else
-    TARGET="x86_64-unknown-linux-gnu"
+    LINK_LIBS="-lm"
 fi
 
 STD_DIR="$A68_DIR/build/stdlib/$TARGET"
@@ -67,17 +76,17 @@ run_single_test() {
     fi
 
     "$PIRC" --target="$TARGET" -O0 -c "$pir" -o "$obj0"
-    cc "$obj0" "$STD_LIB" "$RT_LIB" -o "$bin0" -lm
+    cc "$obj0" "$STD_LIB" "$RT_LIB" -o "$bin0" $LINK_LIBS
     "$bin0" > "$out0"
 
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj2"
-    cc "$obj2" "$STD_LIB" "$RT_LIB" -o "$bin2" -lm
+    cc "$obj2" "$STD_LIB" "$RT_LIB" -o "$bin2" $LINK_LIBS
     "$bin2" > "$out2"
 
     "$A68_PIR" --target="$TARGET" --no-checks -I "$STD_DIR" -o "$pir_nc" "$src" 2>"$TMP_DIR/${name}_nc.err"
     "$PIRC" --verify-hir "$pir_nc"
     "$PIRC" --target="$TARGET" -O2 -c "$pir_nc" -o "$objnc"
-    cc "$objnc" "$STD_LIB" "$RT_LIB" -o "$binnc" -lm
+    cc "$objnc" "$STD_LIB" "$RT_LIB" -o "$binnc" $LINK_LIBS
     "$binnc" > "$outnc"
 
     if ! diff -u "$out0" "$out2"; then
@@ -120,7 +129,7 @@ run_trap_test() {
     fi
     "$PIRC" --verify-hir "$pir"
     "$PIRC" --target="$TARGET" -O2 -c "$pir" -o "$obj"
-    cc "$obj" "$STD_LIB" "$RT_LIB" -o "$bin" -lm
+    cc "$obj" "$STD_LIB" "$RT_LIB" -o "$bin" $LINK_LIBS
 
     set +e
     "$bin" > /dev/null 2>"$errf"
@@ -248,7 +257,7 @@ if "$A68_PIR" --target="$TARGET" --out-dir "$DECS_DIR" "$ROOT/tests/a68/10_decs_
    && "$A68_PIR" --target="$TARGET" -I "$STD_DIR" -I "$DECS_DIR" "$ROOT/tests/a68/10_decs_use.a68" -o "$DECS_DIR/t10_use.pir" \
    && "$PIRC" --verify-hir "$DECS_DIR/t10_use.pir" \
    && "$PIRC" --target="$TARGET" -O2 -c "$DECS_DIR/t10_use.pir" -o "$DECS_DIR/t10_use.o" \
-   && cc "$DECS_DIR/t10_mod.o" "$DECS_DIR/t10_use.o" "$STD_LIB" "$RT_LIB" -o "$DECS_DIR/t10" -lm; then
+   && cc "$DECS_DIR/t10_mod.o" "$DECS_DIR/t10_use.o" "$STD_LIB" "$RT_LIB" -o "$DECS_DIR/t10" $LINK_LIBS; then
     "$DECS_DIR/t10" > "$DECS_DIR/t10.out"
     printf '1337 100 125 140 55 decs-ok\n' > "$DECS_DIR/t10.exp"
     if diff -u "$DECS_DIR/t10.exp" "$DECS_DIR/t10.out"; then
@@ -296,6 +305,74 @@ if make -C "$A68_DIR" PIRC="$ROOT/build/pirc" fixpoint >/dev/null; then
     PASS=$((PASS + 1))
 else
     echo "  FAIL [20_selfhost_fixpoint]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 21: PAL PirBufFile stdin/stdout transput roundtrip
+echo "  Running [21_pal_io_read]..."
+IO_DIR="$TMP_DIR/t21"
+mkdir -p "$IO_DIR"
+if "$A68_PIR" --target="$TARGET" -I "$STD_DIR" -o "$IO_DIR/t21.pir" "$ROOT/tests/a68/21_pal_io_read.a68" \
+   && "$PIRC" --verify-hir "$IO_DIR/t21.pir" \
+   && "$PIRC" --target="$TARGET" -O0 -c "$IO_DIR/t21.pir" -o "$IO_DIR/t21_o0.o" \
+   && cc "$IO_DIR/t21_o0.o" "$STD_LIB" "$RT_LIB" -o "$IO_DIR/t21_o0" $LINK_LIBS \
+   && "$PIRC" --target="$TARGET" -O2 -c "$IO_DIR/t21.pir" -o "$IO_DIR/t21_o2.o" \
+   && cc "$IO_DIR/t21_o2.o" "$STD_LIB" "$RT_LIB" -o "$IO_DIR/t21_o2" $LINK_LIBS; then
+    printf '  -17 59 3.25e0 F T\nHello PAL bufio!\n' > "$IO_DIR/t21.in"
+    printf '42 3.25 F T 10\nHello PAL bufio!\n' > "$IO_DIR/t21.exp"
+    "$IO_DIR/t21_o0" < "$IO_DIR/t21.in" > "$IO_DIR/t21_o0.out"
+    "$IO_DIR/t21_o2" < "$IO_DIR/t21.in" > "$IO_DIR/t21_o2.out"
+    if diff -u "$IO_DIR/t21_o0.out" "$IO_DIR/t21_o2.out" && diff -u "$IO_DIR/t21.exp" "$IO_DIR/t21_o2.out"; then
+        echo "  PASS [21_pal_io_read] (PAL PirBufFile stdin/stdout -O0 == -O2 == expected)"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL [21_pal_io_read]: output mismatch"
+        FAIL=$((FAIL + 1))
+    fi
+else
+    echo "  FAIL [21_pal_io_read]: build failed"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 22: Cross-target 32-bit i386 non-local GOTO (ptrtoint.i32 / switch.i32)
+run_cross_test "22_cross_i386_nlgoto" "i386-unknown-linux-gnu" "$ROOT/tests/a68/11_goto_nonlocal.a68"
+if grep -q "ptrtoint\.i32 %exn" "$TMP_DIR/cross_i386-unknown-linux-gnu/22_cross_i386_nlgoto.pir" \
+   && grep -q "switch\.i32 " "$TMP_DIR/cross_i386-unknown-linux-gnu/22_cross_i386_nlgoto.pir"; then
+    echo "  PASS [22b_i386_ptrtoint_i32] (verified ptrtoint.i32 + switch.i32 on 32-bit target)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [22b_i386_ptrtoint_i32]: expected ptrtoint.i32 + switch.i32"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 23: Cross-target 32-bit riscv32 closures & heap frames
+run_cross_test "23_cross_riscv32" "riscv32-unknown-linux-gnu" "$ROOT/tests/a68/06_procs_manorboy.a68"
+
+# Test 24: Cross-target 16-bit msp430 non-local GOTO HIR verification (ptrtoint.i16 / switch.i16)
+M16_DIR="$TMP_DIR/cross_msp430"
+mkdir -p "$M16_DIR"
+if "$A68_PIR" --target="msp430-unknown-elf" --out-dir "$M16_DIR" "$A68_DIR/stdlib/standard.a68" -o "$M16_DIR/standard.pir" \
+   && "$A68_PIR" --target="msp430-unknown-elf" -I "$M16_DIR" "$ROOT/tests/a68/11_goto_nonlocal.a68" -o "$M16_DIR/t11.pir" \
+   && "$PIRC" --target="msp430-unknown-elf" --verify-hir "$M16_DIR/t11.pir" \
+   && grep -q "ptrtoint\.i16 %exn" "$M16_DIR/t11.pir" \
+   && grep -q "switch\.i16 " "$M16_DIR/t11.pir"; then
+    echo "  PASS [24_cross_msp430_hir] (verified ptrtoint.i16 + switch.i16 on 16-bit target)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [24_cross_msp430_hir]"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 25: Trailing path separator handling in --out-dir and -I
+TSEP_DIR="$TMP_DIR/t25_sep"
+mkdir -p "$TSEP_DIR"
+if "$A68_PIR" --target="$TARGET" --out-dir "$TSEP_DIR/" "$ROOT/tests/a68/10_decs_mod.a68" -o "$TSEP_DIR/mod.pir" \
+   && "$A68_PIR" --target="$TARGET" -I "$STD_DIR/" -I "$TSEP_DIR/" "$ROOT/tests/a68/10_decs_use.a68" -o "$TSEP_DIR/use.pir" \
+   && "$PIRC" --verify-hir "$TSEP_DIR/use.pir"; then
+    echo "  PASS [25_decs_trailing_sep] (--out-dir dir/ and -I dir/ handled cleanly)"
+    PASS=$((PASS + 1))
+else
+    echo "  FAIL [25_decs_trailing_sep]"
     FAIL=$((FAIL + 1))
 fi
 

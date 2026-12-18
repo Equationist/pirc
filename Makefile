@@ -461,6 +461,7 @@ blaise-pir: $(BIN) $(BOOT_BIN)
 	$(MAKE) -C frontends/blaise-pir all
 
 test-blaise: $(BIN_SAN) blaise-pir
+	$(MAKE) -C frontends/blaise-pir fixpoint
 	PIRC=./$(BIN_SAN) bash tests/blaise/run_blaise_tests.sh
 
 # FreePascal (fpc 3.2.4) -> PIR frontend (zero-binary pirboot bootstrap of pass_2 -> PIR backend)
@@ -468,6 +469,7 @@ fpc-pir: $(BIN) $(BOOT_BIN)
 	$(MAKE) -C frontends/fpc-pir all
 
 test-fpc: $(BIN_SAN) fpc-pir
+	$(MAKE) -C frontends/fpc-pir fixpoint
 	PIRC=./$(BIN_SAN) bash tests/fpc/run_fpc_tests.sh
 
 # Hare -> PIR frontend (zero-upstream-edits checked-AST -> PIR backend)
@@ -492,7 +494,7 @@ test-c3: $(BIN_SAN) c3-pir
 	$(MAKE) -C frontends/c3-pir release-c3c
 	PIRC=./$(BIN_SAN) bash tests/c3/run_c3_tests.sh
 
-# Nim -> PIR frontend (zero-upstream-edits Nim 2.2 compiler library -> PIR backend)
+# Nim -> PIR frontend (zero-upstream-edits Nim 2.4 compiler library -> PIR backend)
 nim-pir:
 	$(MAKE) -C frontends/nim-pir all
 

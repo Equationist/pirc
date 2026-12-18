@@ -10,18 +10,20 @@
  * harec's ABI and memory layouts (`str` / `slice` = { data, length, capacity }).
  */
 
+#include "../../../runtime/pir_os.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#ifdef __APPLE__
-#define HARE_SYM(name) __asm__("_" name)
-#else
-#define HARE_SYM(name) __asm__(name)
+#define HARE_STR2(x) #x
+#define HARE_STR(x) HARE_STR2(x)
+#ifndef __USER_LABEL_PREFIX__
+#define __USER_LABEL_PREFIX__
 #endif
+#define HARE_SYM(name) __asm__(HARE_STR(__USER_LABEL_PREFIX__) name)
 
 struct hare_str {
 	const uint8_t *data;
@@ -57,19 +59,38 @@ static const char *const fixed_reasons[6] = {
 	"error occurred",
 };
 
+static void
+hare_write_stderr(const char *buf, size_t len)
+{
+	size_t off = 0;
+	while (off < len) {
+		int64_t n = __pir_os_fd_write(PIR_FD_STDERR, buf + off, (int64_t)(len - off));
+		if (n <= 0) {
+			break;
+		}
+		off += (size_t)n;
+	}
+}
+
 void
 hare_rt_abort(const struct hare_str *path, uint64_t line, uint64_t col,
               struct hare_str msg)
 {
-	fprintf(stderr, "Abort: %.*s:%llu:%llu: %.*s\n",
-		(int)(path ? path->length : 0),
-		(path && path->data) ? (const char *)path->data : "<unknown>",
+	const char *pstr = (path && path->data) ? (const char *)path->data : "<unknown>";
+	int plen = (path && path->data) ? (int)path->length : 9;
+	const char *mstr = msg.data ? (const char *)msg.data : "";
+	int mlen = msg.data ? (int)msg.length : 0;
+	char buf[1024];
+	int n = snprintf(buf, sizeof(buf), "Abort: %.*s:%llu:%llu: %.*s\n",
+		plen, pstr,
 		(unsigned long long)line,
 		(unsigned long long)col,
-		(int)msg.length,
-		msg.data ? (const char *)msg.data : "");
-	fflush(stderr);
-	abort();
+		mlen, mstr);
+	if (n > 0) {
+		size_t len = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
+		hare_write_stderr(buf, len);
+	}
+	__pir_os_abort();
 }
 
 void
@@ -97,8 +118,10 @@ hare_rt_ensure(struct hare_slice *s, size_t membsz)
 			cap = s->length;
 		} else {
 			if (cap > (SIZE_MAX / 2u)) {
-				fprintf(stderr, "Abort: slice out of memory (overflow)\n");
-				abort();
+				static const char oom_msg[] = "Abort: slice out of memory (overflow)\n";
+				hare_write_stderr(oom_msg, sizeof(oom_msg) - 1u);
+				__pir_os_abort();
+				return 0;
 			}
 			cap *= 2u;
 		}
@@ -108,12 +131,15 @@ hare_rt_ensure(struct hare_slice *s, size_t membsz)
 	}
 	size_t bytes = cap * membsz;
 	if (bytes == 0) {
-		free(s->data);
+		__pir_os_free(s->data);
 		s->data = NULL;
 		s->capacity = cap;
 		return 1;
 	}
-	void *data = realloc(s->data, bytes);
+	if (bytes > (size_t)INT64_MAX) {
+		return 0;
+	}
+	void *data = __pir_os_realloc(s->data, (int64_t)bytes);
 	if (!data) {
 		return 0;
 	}
@@ -144,12 +170,15 @@ hare_rt_unensure(struct hare_slice *s, size_t membsz)
 	}
 	size_t bytes = cap * membsz;
 	if (bytes == 0) {
-		free(s->data);
+		__pir_os_free(s->data);
 		s->data = NULL;
 		s->capacity = cap;
 		return;
 	}
-	void *data = realloc(s->data, bytes);
+	if (bytes > (size_t)INT64_MAX) {
+		return;
+	}
+	void *data = __pir_os_realloc(s->data, (int64_t)bytes);
 	if (data) {
 		s->data = data;
 		s->capacity = cap;
@@ -159,13 +188,16 @@ hare_rt_unensure(struct hare_slice *s, size_t membsz)
 void *
 hare_rt_malloc(size_t n)
 {
-	return malloc(n == 0 ? 1u : n);
+	if (n > (size_t)INT64_MAX) {
+		return NULL;
+	}
+	return __pir_os_alloc((int64_t)(n == 0 ? 1u : n));
 }
 
 void
 hare_rt_free(void *p)
 {
-	free(p);
+	__pir_os_free(p);
 }
 
 void

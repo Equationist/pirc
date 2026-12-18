@@ -7,15 +7,18 @@
 #   1. HIR verification (`pirc-san --verify-hir` if built, else `pirc --verify-hir`)
 #   2. Native execution at `-O0` and `-O2` against exact expected stdout
 #   3. Additional `-O1` equivalence on `16_opt_levels.d`
-#   4. Pure-PIR LIR interpreter (`dmd-pir --interp`) on interp-compatible tests
+#   4. Pure-PIR LIR interpreter (`dmd-pir --interp`) on interp-compatible tests (including `-O2` + libc dedup)
 #   5. Cross-target assembly lowering (`x86_64-apple-darwin` and `riscv64-unknown-linux-gnu`)
-#   6. Negative test verifying inline `asm` produces a clean diagnostic and non-zero exit
+#   6. Debug info (`-g`) verification including `va_list` parameters (`--verify-hir`, `.file`, `.loc`)
+#   7. Runtime bounds-check & `assert(cond, "msg")` failure diagnostics
+#   8. Negative test verifying inline `asm` produces a clean diagnostic and non-zero exit
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=../lib/host_env.sh
-. "$ROOT/tests/lib/host_env.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/frontend_test_lib.sh
+. "$ROOT/tests/lib/frontend_test_lib.sh"
 
 PIRC="${PIRC:-$ROOT/build/pirc}"
 PIRC_VERIFY="$PIRC"
@@ -53,65 +56,65 @@ run_positive() {
     printf '%s\n' "$expected" > "$exp_file"
 
     # 1. Emit PIR & verify HIR
-    if ! "$DMD_PIR" --target="$TARGET" --emit-pir "${srcs[@]}" -o "$pir" 2>"$TMP_DIR/${name}_emit.err"; then
-        echo "  FAIL [$name]: dmd-pir --emit-pir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" --emit-pir "${srcs[@]}" -o "$pir"; then
+        echo "  FAIL [$name]: dmd-pir --emit-pir failed (exit $PIR_FE_RC):"
         cat "$TMP_DIR/${name}_emit.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$PIRC_VERIFY" --verify-hir "$pir" 2>"$TMP_DIR/${name}_verify.err"; then
-        echo "  FAIL [$name]: --verify-hir failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_verify.err" "$PIRC_VERIFY" --verify-hir "$pir"; then
+        echo "  FAIL [$name]: --verify-hir failed (exit $PIR_FE_RC):"
         cat "$TMP_DIR/${name}_verify.err"
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 2. Native -O0 build & run
-    if ! "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "${srcs[@]}" -o "$bin_o0" 2>"$TMP_DIR/${name}_o0.err"; then
-        echo "  FAIL [$name]: native $TARGET -O0 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o0.err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O0 "${srcs[@]}" -o "$bin_o0"; then
+        echo "  FAIL [$name]: native $TARGET -O0 build failed (exit $PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o0.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o0" >"$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native -O0 execution returned non-zero"
+    if ! pir_fe_run "$TMP_DIR/${name}_o0.out" "$TMP_DIR/${name}_o0_run.err" "$bin_o0"; then
+        echo "  FAIL [$name]: native -O0 execution returned non-zero ($PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o0_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$exp_file" "$TMP_DIR/${name}_o0.out"; then
-        echo "  FAIL [$name]: native -O0 stdout mismatch"
+    if ! pir_fe_diff_output "$name (-O0)" "$exp_file" "$TMP_DIR/${name}_o0.out"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 3. Native -O2 build & run
-    if ! "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "${srcs[@]}" -o "$bin_o2" 2>"$TMP_DIR/${name}_o2.err"; then
-        echo "  FAIL [$name]: native $TARGET -O2 build failed:"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_o2.err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O2 "${srcs[@]}" -o "$bin_o2"; then
+        echo "  FAIL [$name]: native $TARGET -O2 build failed (exit $PIR_FE_RC):"
         cat "$TMP_DIR/${name}_o2.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! "$bin_o2" >"$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native -O2 execution returned non-zero"
+    if ! pir_fe_run "$TMP_DIR/${name}_o2.out" "$TMP_DIR/${name}_o2_run.err" "$bin_o2"; then
+        echo "  FAIL [$name]: native -O2 execution returned non-zero ($PIR_FE_RC)"
+        cat "$TMP_DIR/${name}_o2_run.err"
         FAIL=$((FAIL + 1))
         return
     fi
-    if ! diff -u "$exp_file" "$TMP_DIR/${name}_o2.out"; then
-        echo "  FAIL [$name]: native -O2 stdout mismatch"
+    if ! pir_fe_diff_output "$name (-O2)" "$exp_file" "$TMP_DIR/${name}_o2.out"; then
         FAIL=$((FAIL + 1))
         return
     fi
 
     # 4. Extra -O1 check for 16_opt_levels
     if [ "$name" = "16_opt_levels" ]; then
-        if ! "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O1 "${srcs[@]}" -o "$bin_o1" 2>"$TMP_DIR/${name}_o1.err"; then
-            echo "  FAIL [$name]: native -O1 build failed:"
+        if ! pir_fe_run_quiet "$TMP_DIR/${name}_o1.err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -O1 "${srcs[@]}" -o "$bin_o1"; then
+            echo "  FAIL [$name]: native -O1 build failed (exit $PIR_FE_RC):"
             cat "$TMP_DIR/${name}_o1.err"
             FAIL=$((FAIL + 1))
             return
         fi
-        if ! "$bin_o1" >"$TMP_DIR/${name}_o1.out" || ! diff -u "$exp_file" "$TMP_DIR/${name}_o1.out"; then
-            echo "  FAIL [$name]: native -O1 mismatch"
+        if ! pir_fe_run "$TMP_DIR/${name}_o1.out" "$TMP_DIR/${name}_o1_run.err" "$bin_o1" || \
+           ! pir_fe_diff_output "$name (-O1)" "$exp_file" "$TMP_DIR/${name}_o1.out"; then
             FAIL=$((FAIL + 1))
             return
         fi
@@ -119,17 +122,30 @@ run_positive() {
 
     # 5. Pure-PIR LIR interpreter check (--interp)
     case "$name" in
-        01_arith_bits|04_functions|15_interp|16_opt_levels)
-            if ! "$DMD_PIR" --pirc="$PIRC" --interp "${srcs[@]}" >"$TMP_DIR/${name}_interp.out" 2>"$TMP_DIR/${name}_interp.err"; then
-                echo "  FAIL [$name]: --interp failed:"
+        01_arith_bits|04_functions|15_interp|16_opt_levels|22_interp_libc)
+            if ! pir_fe_run "$TMP_DIR/${name}_interp.out" "$TMP_DIR/${name}_interp.err" \
+                 "$DMD_PIR" --pirc="$PIRC" --interp "${srcs[@]}"; then
+                echo "  FAIL [$name]: --interp failed (exit $PIR_FE_RC):"
                 cat "$TMP_DIR/${name}_interp.err"
                 FAIL=$((FAIL + 1))
                 return
             fi
-            if ! diff -u "$exp_file" "$TMP_DIR/${name}_interp.out"; then
-                echo "  FAIL [$name]: --interp stdout mismatch"
+            if ! pir_fe_diff_output "$name (--interp)" "$exp_file" "$TMP_DIR/${name}_interp.out"; then
                 FAIL=$((FAIL + 1))
                 return
+            fi
+            if [ "$name" = "22_interp_libc" ]; then
+                if ! pir_fe_run "$TMP_DIR/${name}_interp_o2.out" "$TMP_DIR/${name}_interp_o2.err" \
+                     "$DMD_PIR" --pirc="$PIRC" -O2 --interp "${srcs[@]}"; then
+                    echo "  FAIL [$name]: -O2 --interp failed (exit $PIR_FE_RC):"
+                    cat "$TMP_DIR/${name}_interp_o2.err"
+                    FAIL=$((FAIL + 1))
+                    return
+                fi
+                if ! pir_fe_diff_output "$name (-O2 --interp)" "$exp_file" "$TMP_DIR/${name}_interp_o2.out"; then
+                    FAIL=$((FAIL + 1))
+                    return
+                fi
             fi
             ;;
     esac
@@ -137,15 +153,15 @@ run_positive() {
     # 6. Cross-target assembly lowering check for 17_cross_target
     if [ "$name" = "17_cross_target" ]; then
         for xt in x86_64-apple-darwin riscv64-unknown-linux-gnu; do
+            local xt_pir="$TMP_DIR/${name}_${xt}.pir"
             local asm_out="$TMP_DIR/${name}_${xt}.s"
-            if ! "$DMD_PIR" --pirc="$PIRC" --target="$xt" -O2 -S "${srcs[@]}" -o "$asm_out" 2>"$TMP_DIR/${name}_${xt}.err"; then
-                echo "  FAIL [$name]: cross-target -S ($xt) failed:"
-                cat "$TMP_DIR/${name}_${xt}.err"
+            if ! pir_fe_run_quiet "$TMP_DIR/${name}_${xt}_emit.err" "$DMD_PIR" --pirc="$PIRC" --target="$xt" --emit-pir "${srcs[@]}" -o "$xt_pir"; then
+                echo "  FAIL [$name]: cross-target --emit-pir ($xt) failed:"
+                cat "$TMP_DIR/${name}_${xt}_emit.err"
                 FAIL=$((FAIL + 1))
                 return
             fi
-            if [ ! -s "$asm_out" ]; then
-                echo "  FAIL [$name]: empty assembly output for $xt"
+            if ! pir_fe_check_cross_asm "$PIRC" "$xt" "$xt_pir" "$asm_out" "$name ($xt)"; then
                 FAIL=$((FAIL + 1))
                 return
             fi
@@ -156,12 +172,73 @@ run_positive() {
     PASS=$((PASS + 1))
 }
 
+run_debug_info_test() {
+    local name="debug_info_valist"
+    local src="$ROOT/tests/dmd/20_bugfix_regressions.d"
+    local pir="$TMP_DIR/${name}.pir"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" -g --emit-pir "$src" -o "$pir"; then
+        echo "  FAIL [$name]: dmd-pir -g --emit-pir failed:"
+        cat "$TMP_DIR/${name}_emit.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! pir_fe_check_debug_pir "$PIRC_VERIFY" "$pir" "$name"; then
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    echo "  PASS [$name]"
+    PASS=$((PASS + 1))
+}
+
+run_bounds_and_assert_checks() {
+    local name="23_bounds_and_assert_traps"
+    local bin="$TMP_DIR/23_bounds_and_assert_o0"
+    local sub_err=""
+    for pair in "bounds_idx:Range violation" "bounds_slice:Range violation" "assert_msg:custom boom message"; do
+        local mode="${pair%%:*}"
+        local needle="${pair#*:}"
+        sub_err="$TMP_DIR/${name}_${mode}.err"
+        if pir_fe_run "$TMP_DIR/${name}_${mode}.out" "$sub_err" "$bin" "$mode"; then
+            echo "  FAIL [$name/$mode]: expected non-zero exit, got 0"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+        if ! grep -q "$needle" "$sub_err"; then
+            echo "  FAIL [$name/$mode]: expected stderr containing '$needle', got:"
+            cat "$sub_err"
+            FAIL=$((FAIL + 1))
+            return
+        fi
+    done
+    echo "  PASS [$name]"
+    PASS=$((PASS + 1))
+}
+
+run_riscv64_target_test() {
+    local name="24_target_riscv64"
+    local src="$ROOT/tests/dmd/24_target_riscv64.d"
+    local pir="$TMP_DIR/${name}.pir"
+    local asm="$TMP_DIR/${name}.s"
+    if ! pir_fe_run_quiet "$TMP_DIR/${name}_emit.err" "$DMD_PIR" --pirc="$PIRC" --target=riscv64-unknown-linux-gnu --emit-pir "$src" -o "$pir"; then
+        echo "  FAIL [$name]: riscv64 --emit-pir failed:"
+        cat "$TMP_DIR/${name}_emit.err"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    if ! pir_fe_check_cross_asm "$PIRC" "riscv64-unknown-linux-gnu" "$pir" "$asm" "$name"; then
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    echo "  PASS [$name]"
+    PASS=$((PASS + 1))
+}
+
 run_negative_asm() {
     local name="18_reject_asm"
     local src="$ROOT/tests/dmd/18_reject_asm.d"
     local err="$TMP_DIR/${name}.err"
     local pir="$TMP_DIR/${name}.pir"
-    if "$DMD_PIR" --target="$TARGET" --emit-pir "$src" -o "$pir" >"$TMP_DIR/${name}.out" 2>"$err"; then
+    if pir_fe_run "$TMP_DIR/${name}.out" "$err" "$DMD_PIR" --pirc="$PIRC" --target="$TARGET" --emit-pir "$src" -o "$pir"; then
         echo "  FAIL [$name]: expected non-zero exit for inline asm"
         FAIL=$((FAIL + 1))
         return
@@ -306,7 +383,69 @@ va2=71
 EOF
 )" "$ROOT/tests/dmd/19_aa_slice_float_is_vaarg.d"
 
+run_positive "audit_pre_rel_dmd" "$(cat <<'EOF'
+aa=2165
+mem=36
+va=200
+vsn=vsn=77
+aaeq=1111
+acmp=31
+lct=31
+fin=142
+nan=3
+cvec=13,24
+ncat=221
+ovlp=11234
+mng=123
+ifc=1231
+EOF
+)" "$ROOT/tests/dmd/audit_pre_rel_dmd.d"
+
+run_positive "20_bugfix_regressions" "$(cat <<'EOF'
+iface_tid=1955
+ci_init=11
+catch_cl=1
+nested_st=111
+fin_uw=42111
+symoff_ptr=133
+throw_mid=63
+local_c=13
+mangle=244
+user_va=47
+slice_bool=7
+nz_init=127
+ushr_ass=12732767
+eq_fcmp=127
+aa_lit_f0=324
+dchar_cat=11
+align64=11
+va_param=42
+nan_inf=1
+EOF
+)" "$ROOT/tests/dmd/20_bugfix_regressions.d"
+
+run_positive "21_mod_ctors_dtors" "$(cat <<'EOF'
+ctor:dep:1
+ctor:main:1:dep=1
+run:dep=1:main=1
+dtor:main
+dtor:dep
+EOF
+)" "$ROOT/tests/dmd/21_mod_ctors_dtors/main.d" "$ROOT/tests/dmd/21_mod_ctors_dtors/dep.d"
+
+run_positive "22_interp_libc" "$(cat <<'EOF'
+interp_libc=1:1
+EOF
+)" "$ROOT/tests/dmd/22_interp_libc.d"
+
+run_positive "23_bounds_and_assert" "$(cat <<'EOF'
+ok=20,30
+EOF
+)" "$ROOT/tests/dmd/23_bounds_and_assert.d"
+
+run_debug_info_test
+run_bounds_and_assert_checks
+run_riscv64_target_test
 run_negative_asm
 
-echo "[test-dmd] Summary: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+pir_fe_summary "dmd-pir" "$PASS" "$FAIL"

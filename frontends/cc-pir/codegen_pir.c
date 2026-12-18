@@ -13,6 +13,9 @@
 
 #include <ctype.h>
 #include <math.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 /* =========================================================================
  * 1. Dynamic String Buffer & Module-Level Registries
@@ -390,7 +393,7 @@ static bool is_darwin_a64_bitint_i32_abi(Type *ty) {
   } else {
     if (is_x64_pir_target())
       return false;
-    if (opt_pir_target && !strstr(opt_pir_target, "darwin") && !strstr(opt_pir_target, "macos"))
+    if (!opt_pir_target || (!strstr(opt_pir_target, "darwin") && !strstr(opt_pir_target, "macos")))
       return false;
   }
   return ty->bit_cnt < 32 && ty->bit_cnt != 1 && ty->bit_cnt != 8 && ty->bit_cnt != 16;
@@ -4875,7 +4878,12 @@ int codegen(Obj *prog, FILE *out) {
   }
 
   /* 4. Emit final PIR v1.0.0 HIR module in canonical order! */
-  fprintf(out, ".target \"%s\"\n", opt_pir_target ? opt_pir_target : "aarch64-apple-darwin");
+  const char *emit_target = (opt_pir_target && opt_pir_target[0])
+                              ? opt_pir_target
+                              : ((pir_tinfo.loaded && pir_tinfo.canon_triple[0])
+                                   ? pir_tinfo.canon_triple
+                                   : "generic");
+  fprintf(out, ".target \"%s\"\n", emit_target);
 
   if (opt_g) {
     (void)dbg_register_display_file(-1);
@@ -4886,8 +4894,16 @@ int codegen(Obj *prog, FILE *out) {
       fprintf(out, ".file %d, %s\n", i, fsb.buf);
       sb_free(&fsb);
     }
+#ifdef PATH_MAX
     char cwd_buf[PATH_MAX];
+#else
+    char cwd_buf[4096];
+#endif
+#ifdef _WIN32
+    const char *cwd = _getcwd(cwd_buf, (int)sizeof(cwd_buf)) ? cwd_buf : ".";
+#else
     const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : ".";
+#endif
     SBuf dsb;
     sb_init(&dsb);
     sb_emit_escaped_str(&dsb, cwd);

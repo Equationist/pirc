@@ -8,6 +8,7 @@
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
+const build_options = @import("build_options");
 const zc = @import("zig_compiler");
 const air_extract = @import("air_extract.zig");
 const pm = @import("pir_module.zig");
@@ -119,9 +120,11 @@ fn pirInfoToZigQuery(arena: mem.Allocator, info: PirTargetInfo) !std.Target.Quer
         "riscv32"
     else if (mem.eql(u8, info.arch, "powerpc64le"))
         "powerpc64le"
+    else if (mem.eql(u8, info.arch, "powerpc64"))
+        "powerpc64"
     else if (mem.eql(u8, info.arch, "powerpc"))
         "powerpc"
-    else if (mem.eql(u8, info.arch, "armv7"))
+    else if (mem.startsWith(u8, info.arch, "arm"))
         "arm"
     else if (mem.startsWith(u8, info.arch, "thumb"))
         "thumb"
@@ -151,6 +154,8 @@ fn pirInfoToZigQuery(arena: mem.Allocator, info: PirTargetInfo) !std.Target.Quer
         "msp430"
     else if (mem.eql(u8, info.arch, "wasm32"))
         "wasm32"
+    else if (mem.eql(u8, info.arch, "wasm64"))
+        "wasm64"
     else
         std.process.fatal("zig-pir: Zig frontend does not support architecture '{s}'", .{info.arch});
 
@@ -168,14 +173,23 @@ fn pirInfoToZigQuery(arena: mem.Allocator, info: PirTargetInfo) !std.Target.Quer
         "netbsd"
     else if (mem.eql(u8, info.os, "dragonfly"))
         "dragonfly"
-    else if (mem.eql(u8, info.os, "baremetal"))
+    else if (mem.eql(u8, info.os, "uefi"))
+        "uefi"
+    else if (mem.eql(u8, info.os, "wasi"))
+        "wasi"
+    else if (mem.eql(u8, info.os, "baremetal") or mem.eql(u8, info.os, "unknown"))
         "freestanding"
     else
         std.process.fatal("zig-pir: Zig frontend does not support OS '{s}'", .{info.os});
 
     const zig_abi: ?[]const u8 = if (mem.eql(u8, info.os, "linux")) blk: {
-        const is_musl = mem.eql(u8, info.abi, "musl");
-        if (mem.eql(u8, info.arch, "armv7")) {
+        if (mem.eql(u8, info.abi, "musleabihf") or mem.eql(u8, info.abi, "musleabi") or
+            mem.eql(u8, info.abi, "gnueabihf") or mem.eql(u8, info.abi, "gnueabi"))
+        {
+            break :blk info.abi;
+        }
+        const is_musl = mem.startsWith(u8, info.abi, "musl");
+        if (mem.startsWith(u8, info.arch, "arm")) {
             break :blk if (is_musl) "musleabihf" else "gnueabihf";
         } else if (mem.eql(u8, info.arch, "mips64") or mem.eql(u8, info.arch, "mips64el")) {
             break :blk if (is_musl) "muslabi64" else "gnuabi64";
@@ -184,9 +198,9 @@ fn pirInfoToZigQuery(arena: mem.Allocator, info: PirTargetInfo) !std.Target.Quer
         }
     } else if (mem.eql(u8, info.os, "windows")) blk: {
         break :blk if (mem.eql(u8, info.abi, "gnu")) "gnu" else "msvc";
-    } else if (mem.eql(u8, info.os, "baremetal")) blk: {
-        if (mem.startsWith(u8, info.arch, "thumb") or mem.eql(u8, info.arch, "armv7"))
-            break :blk "eabi";
+    } else if (mem.eql(u8, info.os, "baremetal") or mem.eql(u8, info.os, "unknown")) blk: {
+        if (mem.startsWith(u8, info.arch, "thumb") or mem.startsWith(u8, info.arch, "arm"))
+            break :blk if (mem.eql(u8, info.abi, "eabihf")) "eabihf" else "eabi";
         break :blk "none";
     } else null;
 
@@ -208,7 +222,8 @@ fn defaultZigLibDir(arena: mem.Allocator, self_exe_path: []const u8, environ_map
     if (environ_map.get("ZIG_LIB_DIR")) |v| return v;
     if (std.fs.path.dirname(self_exe_path)) |bin_dir| {
         if (std.fs.path.dirname(bin_dir)) |root_dir| {
-            return std.fs.path.join(arena, &.{ root_dir, "build", "upstream", "zig-0.17.1", "lib" }) catch null;
+            const zig_dir = std.fmt.allocPrint(arena, "zig-{s}", .{build_options.version}) catch return null;
+            return std.fs.path.join(arena, &.{ root_dir, "build", "upstream", zig_dir, "lib" }) catch null;
         }
     }
     return null;
@@ -284,12 +299,14 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             opts.compile_only = true;
         } else if (mem.eql(u8, arg, "-O0") or mem.eql(u8, arg, "-O1") or mem.eql(u8, arg, "-O2") or mem.eql(u8, arg, "-O3")) {
             opts.opt_level = arg;
-        } else if (mem.eql(u8, arg, "-o") and i + 1 < args.len) {
+        } else if (mem.eql(u8, arg, "-o")) {
+            if (i + 1 >= args.len) std.process.fatal("missing argument after '{s}'", .{arg});
             i += 1;
             opts.output_path = args[i];
         } else if (mem.cutPrefix(u8, arg, "--target=")) |t| {
             opts.target_triple = t;
-        } else if (mem.eql(u8, arg, "--target") and i + 1 < args.len) {
+        } else if (mem.eql(u8, arg, "--target")) {
+            if (i + 1 >= args.len) std.process.fatal("missing argument after '{s}'", .{arg});
             i += 1;
             opts.target_triple = args[i];
         } else if (mem.cutPrefix(u8, arg, "--zig-lib=")) |d| {
@@ -367,6 +384,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     const input_base = std.fs.path.basename(abs_input);
 
     const strip = opts.zig_mode != .debug;
+    const is_hosted = !mem.eql(u8, tinfo.os, "baremetal") and !mem.eql(u8, tinfo.os, "uefi") and !mem.eql(u8, tinfo.os, "unknown");
     const config = try Compilation.Config.resolve(.{
         .output_mode = opts.output_mode,
         .root_strip = strip,
@@ -377,6 +395,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         .is_test = false,
         .use_llvm = false,
         .use_lld = false,
+        .link_libc = is_hosted,
         .root_error_tracing = false,
         .any_error_tracing = false,
     });
@@ -495,10 +514,12 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         return 0;
     }
 
-    // Write temporary .pir file with PID-unique filename so parallel builds do not collide
+    // Write temporary .pir file with a portable random suffix so parallel builds do not collide
     // and defers clean up on both success and error returns.
-    const pid = std.c.getpid();
-    const tmp_base = try std.fmt.allocPrint(arena, "{s}.zigpir.{d}.tmp", .{ opts.output_path orelse std.fs.path.stem(input_base), pid });
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_id = std.mem.readInt(u64, &rand_bytes, .little);
+    const tmp_base = try std.fmt.allocPrint(arena, "{s}.zigpir.{x:0>16}.tmp", .{ opts.output_path orelse std.fs.path.stem(input_base), rand_id });
     const tmp_pir = try std.fmt.allocPrint(arena, "{s}.pir", .{tmp_base});
     try writeFileAll(io, tmp_pir, pir_text);
     defer Io.Dir.cwd().deleteFile(io, tmp_pir) catch {};
@@ -531,9 +552,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     if (pirc_rc != 0) return pirc_rc;
 
     const out_exe = opts.output_path orelse "a.out";
+    const cc = environ_map.get("CC") orelse "cc";
     var link_argv: std.ArrayList([]const u8) = .empty;
     defer link_argv.deinit(gpa);
-    try link_argv.append(gpa, "cc");
+    try link_argv.append(gpa, cc);
     if (mem.eql(u8, tinfo.os, "macos")) {
         if (mem.eql(u8, tinfo.arch, "aarch64")) {
             try link_argv.appendSlice(gpa, &.{ "-arch", "arm64" });
@@ -541,7 +563,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             try link_argv.appendSlice(gpa, &.{ "-arch", "x86_64" });
         }
     }
-    try link_argv.appendSlice(gpa, &.{ tmp_obj, "-o", out_exe, "-lm" });
+    try link_argv.appendSlice(gpa, &.{ tmp_obj, "-o", out_exe });
+    if (!mem.eql(u8, tinfo.pal, "win32") and !mem.eql(u8, tinfo.pal, "baremetal") and !mem.eql(u8, tinfo.pal, "uefi")) {
+        try link_argv.append(gpa, "-lm");
+    }
 
     return try runSubprocess(io, link_argv.items);
 }

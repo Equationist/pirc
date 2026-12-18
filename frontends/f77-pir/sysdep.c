@@ -176,7 +176,7 @@ assign_debug_names(Void)
 set_tmp_names(Void)
 {
 #ifdef MSDOS
-	char buf[64], *s, *t;
+	char buf[512], *s, *t;
 #ifdef _WIN32
 	DWORD flags, maxlen, volser;
 	char volname[512], f2c[24], fsname[512], *name1;
@@ -195,20 +195,28 @@ set_tmp_names(Void)
 		return;
 #endif
 
-	if (!*tmpdir || *tmpdir == '.' && !tmpdir[1])
-		t = "";
-	else {
-		/* substitute \ for / to avoid confusion with a
-		 * switch indicator in the system("sort ...")
-		 * call in formatdata.c
-		 */
-		for(s = tmpdir, t = buf; *s; s++, t++)
-			if ((*t = *s) == '/')
-				*t = '\\';
-		if (t[-1] != '\\')
-			*t++ = '\\';
-		*t = 0;
-		t = buf;
+	{
+		const char *env_tmp = (*tmpdir) ? tmpdir : NULL;
+		if (!env_tmp || !*env_tmp) env_tmp = getenv("TMPDIR");
+		if (!env_tmp || !*env_tmp) env_tmp = getenv("TEMP");
+		if (!env_tmp || !*env_tmp) env_tmp = getenv("TMP");
+		if (!env_tmp || !*env_tmp || (*env_tmp == '.' && !env_tmp[1]))
+			t = "";
+		else {
+			/* substitute \ for / to avoid confusion with a
+			 * switch indicator in the system("sort ...")
+			 * call in formatdata.c
+			 */
+			size_t ei = 0;
+			for(s = (char *)env_tmp, t = buf; *s && ei + 2 < sizeof(buf); s++, t++, ei++)
+				if ((*t = *s) == '/')
+					*t = '\\';
+			if (t > buf && t[-1] != '\\')
+				*t++ = '\\';
+			*t = 0;
+			t = buf;
+			tmpdir = buf;
+			}
 		}
 	alloc_names();
 	sprintf(c_functions, "%s%sfunc", t, f2c);
@@ -230,10 +238,15 @@ set_tmp_names(Void)
 		}
 	pid = getpid();
 	{
-		const char *base_dir = (*tmpdir) ? tmpdir : "/tmp";
-		size_t blen = strlen(base_dir);
+		const char *base_dir = (*tmpdir) ? tmpdir : NULL;
+		size_t blen;
 		char *tmpl;
-		while (blen > 1 && base_dir[blen - 1] == '/')
+		if (!base_dir || !*base_dir) base_dir = getenv("TMPDIR");
+		if (!base_dir || !*base_dir) base_dir = getenv("TEMP");
+		if (!base_dir || !*base_dir) base_dir = getenv("TMP");
+		if (!base_dir || !*base_dir) base_dir = "/tmp";
+		blen = strlen(base_dir);
+		while (blen > 1 && (base_dir[blen - 1] == '/' || base_dir[blen - 1] == '\\'))
 			blen--;
 		tmpl = (char *)ckalloc((int)(blen + 16));
 		if (blen == 1 && base_dir[0] == '/')
@@ -291,7 +304,7 @@ c_name(char *s, int ft)
 
 	b = s0 = s;
 	while(c = *s++)
-		if (c == '/')
+		if (c == '/' || c == '\\')
 			b = s;
 	if (--s < s0 + 3 || s[-2] != '.'
 			 || ((c = *--s) != 'f' && c != 'F')) {
@@ -607,7 +620,7 @@ outbuf_adjust(Void)
 	char *s;
 
 	n = n1 = strlen(outbuf);
-	if (*outbuf && outbuf[n-1] != '/')
+	if (*outbuf && outbuf[n-1] != '/' && outbuf[n-1] != '\\')
 		n1++;
 	s = Alloc(n+64);
 	outbtail = s + n1;

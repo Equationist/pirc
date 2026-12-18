@@ -11,10 +11,18 @@
 '' ---------------------------------------------------------------------------
 
 type PIRLOCALENTRY
-	sym       as FBSYMBOL ptr
-	ssa_ptr   as string       '' "%loc_N" for stack allocas
-	is_static as integer      '' TRUE if static local emitted as module global
-	glob_name as string       '' "@..." if is_static
+	sym        as FBSYMBOL ptr
+	ssa_ptr    as string       '' "%loc_N" for stack allocas
+	is_static  as integer      '' TRUE if static local emitted as module global
+	glob_name  as string       '' "@..." if is_static
+	slot_align as integer      '' actual alignment emitted on alloca.ptr
+end type
+
+type PIRCTORDTOR
+	proc     as FBSYMBOL ptr
+	raw_prio as integer        '' 0 if unspecified, else 101..65535
+	eff_prio as integer        '' 65535 if raw_prio = 0, else raw_prio
+	seq      as integer        '' collection order for stable tie-breaking
 end type
 
 type PIRREGENTRY
@@ -73,6 +81,12 @@ type PIRCTX
 	def_procs(any)   as FBSYMBOL ptr
 	def_proc_count   as integer
 
+	'' Collected module-level constructors and destructors (emitted sorted in _emitEnd)
+	ctors(any)       as PIRCTORDTOR
+	ctor_count       as integer
+	dtors(any)       as PIRCTORDTOR
+	dtor_count       as integer
+
 	'' Global var initializer stream state
 	varini_sym       as FBSYMBOL ptr
 	varini_name      as string
@@ -85,8 +99,6 @@ type PIRCTX
 
 	'' Debug line tracking
 	cur_file_id      as integer
-	cur_line         as integer
-	has_loc          as integer
 
 	'' Pending inline asm rejection flag
 	had_inline_asm   as integer
@@ -98,7 +110,7 @@ dim shared pctx as PIRCTX
 declare sub hMaybeEmitGlobalVar( byval sym as FBSYMBOL ptr )
 declare sub hMaybeEmitGlobalVarExceptDataStmt( byval sym as FBSYMBOL ptr )
 declare sub hMaybeEmitProcExtern( byval sym as FBSYMBOL ptr )
-declare sub hMaybeEmitGlobalCtorDtor( byval sym as FBSYMBOL ptr )
+declare sub hCollectGlobalCtorDtor( byval sym as FBSYMBOL ptr )
 
 '' ---------------------------------------------------------------------------
 '' SSA / Basic Block Helpers
@@ -198,7 +210,7 @@ private function hGetLocalStaticGlobalName( byval sym as FBSYMBOL ptr, byref out
 		'' Already given a globally unique name by symb-mangling.bas
 		raw = *symbGetMangledName( sym )
 	else
-		raw = "__fb_st_" + str( pctx.static_id ) + "_" + *symbGetMangledName( sym )
+		raw = pir_opt.mod_prefix + "__fb_st_" + str( pctx.static_id ) + "_" + *symbGetMangledName( sym )
 		pctx.static_id += 1
 	end if
 	pctx.statics(idx).glob_name = pirQuoteSym( raw )
@@ -222,19 +234,17 @@ private function hInternFbLiteral( byval sym as FBSYMBOL ptr ) as string
 		dim as longint wlen = symbGetWstrLen( sym ) '' includes trailing NUL
 		dim as integer wcsz = typeGetSize( FB_DATATYPE_WCHAR )
 		if( wcsz <= 0 ) then wcsz = 4
-		dim as integer blen = cint( wlen * wcsz )
-		if( blen <= 0 ) then blen = wcsz
-		dim as ubyte buf(0 to blen - 1)
-		for i as integer = 0 to cint( wlen ) - 1
-			dim as ulong ch = 0
-			if( i < cint( wlen ) - 1 ) then
-				ch = (*w)[i]
+		if( wlen <= 0 ) then wlen = 1
+		dim as integer n = cint( wlen )
+		dim as ulong codes(0 to n - 1)
+		for i as integer = 0 to n - 1
+			if( i < n - 1 ) then
+				codes(i) = culng( (*w)[i] )
+			else
+				codes(i) = 0
 			end if
-			for b as integer = 0 to wcsz - 1
-				buf(i * wcsz + b) = cubyte( (ch shr (b * 8)) and &hFF )
-			next
 		next
-		return pirInternStrLit( @buf(0), blen, wcsz )
+		return pirInternWstrLit( @codes(0), n, wcsz )
 	else
 		dim as zstring ptr z = hUnescape( symbGetVarLitText( sym ) )
 		dim as longint slen = symbGetStrLen( sym ) '' includes trailing NUL
@@ -262,7 +272,7 @@ private function hFindLocal( byval sym as FBSYMBOL ptr ) as integer
 	return -1
 end function
 
-private function hAllocLocalSlot( byval sym as FBSYMBOL ptr ) as integer
+private function hAllocLocalSlot( byval sym as FBSYMBOL ptr, byval force_ptr as integer = FALSE ) as integer
 	dim as integer existing = hFindLocal( sym )
 	if( existing >= 0 ) then
 		return existing
@@ -278,6 +288,7 @@ private function hAllocLocalSlot( byval sym as FBSYMBOL ptr ) as integer
 		pctx.locals(idx).is_static = TRUE
 		pctx.locals(idx).glob_name = hGetLocalStaticGlobalName( sym, already_emitted )
 		pctx.locals(idx).ssa_ptr = ""
+		pctx.locals(idx).slot_align = pirSymAlign( sym )
 		return idx
 	end if
 
@@ -288,14 +299,24 @@ private function hAllocLocalSlot( byval sym as FBSYMBOL ptr ) as integer
 
 	dim as integer dtype = symbGetFullType( sym )
 	dim as FBSYMBOL ptr subtype = symbGetSubtype( sym )
-	if( symbIsRef( sym ) ) then
-		hEmitEntry( slot + " = alloca.ptr " + str( pirPtrSize( ) ) + ", align " + str( pirPtrSize( ) ) )
-	elseif( pirIsVaListType( dtype, subtype ) ) then
+	if( symbIsVar( sym ) or symbIsField( sym ) ) then
+		symbGetRealType( sym, dtype, subtype )
+	elseif( symbIsRef( sym ) or symbIsImport( sym ) ) then
+		dtype = typeAddrOf( dtype )
+	end if
+
+	if( pirIsVaListType( dtype, subtype ) ) then
+		pctx.locals(idx).slot_align = pirPtrSize( )
 		hEmitEntry( slot + " = alloca va_list" )
+	elseif( force_ptr or symbIsRef( sym ) or (symbIsParamVar( sym ) and typeGetPtrCnt( dtype ) > 0) ) then
+		dim as integer psize = pirPtrSize( )
+		pctx.locals(idx).slot_align = psize
+		hEmitEntry( slot + " = alloca.ptr " + str( psize ) + ", align " + str( psize ) )
 	else
 		dim as longint sz = symbGetRealSize( sym )
 		if( sz <= 0 ) then sz = 1
 		dim as integer al = pirSymAlign( sym )
+		pctx.locals(idx).slot_align = al
 		hEmitEntry( slot + " = alloca.ptr " + str( sz ) + ", align " + str( al ) )
 	end if
 
@@ -391,14 +412,7 @@ private function hCoerceScalar _
 		return r
 	end if
 
-	'' equal-size float <-> int bitcast (used when _setVregDataType reinterprets bits)
-	if( (src_ty = "f32" and dst_ty = "i32") or (src_ty = "i32" and dst_ty = "f32") or _
-	    (src_ty = "f64" and dst_ty = "i64") or (src_ty = "i64" and dst_ty = "f64") ) then
-		hEmitInst( r + " = bitcast." + dst_ty + " " + v )
-		return r
-	end if
-
-	'' fallback: float <-> int with different width
+	'' numeric float <-> int conversion
 	if( hIsFloatPirTy( src_ty ) and hIsIntPirTy( dst_ty ) ) then
 		if( src_signed ) then
 			hEmitInst( r + " = fptosi." + dst_ty + " " + v )
@@ -418,6 +432,29 @@ private function hCoerceScalar _
 
 	hEmitInst( r + " = copy." + dst_ty + " " + v )
 	return r
+end function
+
+'' Bit-reinterpreting scalar cast (used exclusively when _setVregDataType mutates a REG vreg's type).
+private function hBitcastScalar _
+	( _
+		byref v as string, _
+		byref src_ty as string, _
+		byref dst_ty as string, _
+		byval src_signed as integer = TRUE _
+	) as string
+
+	if( src_ty = dst_ty ) then
+		return v
+	end if
+
+	if( (src_ty = "f32" and dst_ty = "i32") or (src_ty = "i32" and dst_ty = "f32") or _
+	    (src_ty = "f64" and dst_ty = "i64") or (src_ty = "i64" and dst_ty = "f64") ) then
+		dim as string r = hNextSsa( )
+		hEmitInst( r + " = bitcast." + dst_ty + " " + v )
+		return r
+	end if
+
+	return hCoerceScalar( v, src_ty, dst_ty, src_signed )
 end function
 
 '' Format an integer literal safely within the signed/unsigned range of PIR type ty.
@@ -516,8 +553,9 @@ private function hAddrOfVreg( byval vreg as IRVREG ptr ) as string
 	case IR_VREGTYPE_OFS
 		dim as string base_p = hAddrOfSym( vreg->sym )
 		if( vreg->ofs <> 0 ) then
+			dim as string ipt = pirIntPtrType( )
 			dim as string r = hNextSsa( )
-			hEmitInst( r + " = ptr_add." + pirIntPtrType( ) + " " + base_p + ", " + str( vreg->ofs ) )
+			hEmitInst( r + " = ptr_add." + ipt + " " + base_p + ", " + hFormatIntConst( ipt, vreg->ofs, TRUE ) )
 			return r
 		end if
 		return base_p
@@ -532,8 +570,9 @@ private function hAddrOfVreg( byval vreg as IRVREG ptr ) as string
 				dim as string idx_v = hEvalVreg( vreg->vidx, idx_ty, idx_agg )
 				p = hCoerceScalar( idx_v, idx_ty, "ptr", FALSE )
 				if( vreg->ofs <> 0 ) then
+					dim as string ipt = pirIntPtrType( )
 					dim as string r = hNextSsa( )
-					hEmitInst( r + " = ptr_add." + pirIntPtrType( ) + " " + p + ", " + str( vreg->ofs ) )
+					hEmitInst( r + " = ptr_add." + ipt + " " + p + ", " + hFormatIntConst( ipt, vreg->ofs, TRUE ) )
 					p = r
 				end if
 			else
@@ -541,7 +580,8 @@ private function hAddrOfVreg( byval vreg as IRVREG ptr ) as string
 				if( vreg->ofs = 0 ) then
 					hEmitInst( r + " = const.ptr null" )
 				else
-					hEmitInst( r + " = inttoptr.ptr " + str( vreg->ofs ) + ": " + pirIntPtrType( ) )
+					dim as string ipt = pirIntPtrType( )
+					hEmitInst( r + " = inttoptr.ptr " + hFormatIntConst( ipt, vreg->ofs, FALSE ) + ": " + ipt )
 				end if
 				p = r
 			end if
@@ -569,8 +609,9 @@ private function hAddrOfVreg( byval vreg as IRVREG ptr ) as string
 		end if
 
 		if( vreg->ofs <> 0 ) then
+			dim as string ipt = pirIntPtrType( )
 			dim as string r = hNextSsa( )
-			hEmitInst( r + " = ptr_add." + pirIntPtrType( ) + " " + p + ", " + str( vreg->ofs ) )
+			hEmitInst( r + " = ptr_add." + ipt + " " + p + ", " + hFormatIntConst( ipt, vreg->ofs, TRUE ) )
 			p = r
 		end if
 		return p
@@ -584,12 +625,18 @@ private function hAddrOfVreg( byval vreg as IRVREG ptr ) as string
 end function
 
 private function hMemAlignForVreg( byval vreg as IRVREG ptr ) as integer
-	'' Conservative sound alignment: direct un-offset VAR uses min(type_align, sym_align);
+	'' Conservative sound alignment: direct un-offset VAR uses min(type_align, sym_align, slot_align);
 	'' any offset, index, or pointer deref uses align 1 to avoid UB on packed structs / PEEK / POKE.
 	if( vreg->typ = IR_VREGTYPE_VAR and vreg->sym <> NULL and vreg->vidx = NULL and vreg->ofs = 0 ) then
 		dim as integer ta = pirTypeAlign( vreg->dtype, vreg->subtype )
 		dim as integer sa = pirSymAlign( vreg->sym )
 		if( sa < ta ) then ta = sa
+		if( symbIsLocal( vreg->sym ) ) then
+			dim as integer lidx = hFindLocal( vreg->sym )
+			if( lidx >= 0 andalso pctx.locals(lidx).slot_align > 0 andalso pctx.locals(lidx).slot_align < ta ) then
+				ta = pctx.locals(lidx).slot_align
+			end if
+		end if
 		if( ta < 1 ) then ta = 1
 		return ta
 	end if
@@ -615,7 +662,8 @@ private function hEvalVreg( byval vreg as IRVREG ptr, byref out_ty as string, by
 			if( vreg->value.i = 0 ) then
 				hEmitInst( r + " = const.ptr null" )
 			else
-				hEmitInst( r + " = inttoptr.ptr " + str( vreg->value.i ) + ": " + pirIntPtrType( ) )
+				dim as string ipt = pirIntPtrType( )
+				hEmitInst( r + " = inttoptr.ptr " + hFormatIntConst( ipt, vreg->value.i, FALSE ) + ": " + ipt )
 			end if
 		elseif( typeGetDtOnly( vreg->dtype ) = FB_DATATYPE_BOOLEAN ) then
 			out_ty = "i8"
@@ -664,12 +712,12 @@ private function hEvalVreg( byval vreg as IRVREG ptr, byref out_ty as string, by
 			hEmitEntry( sp + " = alloca.ptr " + str( sz ) + ", align " + str( pirPtrSize( ) ) )
 			hEmitInst( "store." + sty + " " + sv + ", " + sp + ", align 1" )
 			out_is_agg = TRUE
-			out_ty = iif( typeGetDtOnly( vreg->dtype ) = FB_DATATYPE_STRING, pirEnsureFbStringType( ), pirEnsureStructType( vreg->subtype ) )
+			out_ty = pirAggregateTypeName( vreg->dtype, vreg->subtype )
 			return sp
 		end if
 		dim as string want_ty = pirScalarType( vreg->dtype )
 		out_ty = want_ty
-		return hCoerceScalar( sv, sty, want_ty, typeIsSigned( pctx.regs(vreg->reg).fb_dtype ) )
+		return hBitcastScalar( sv, sty, want_ty, typeIsSigned( pctx.regs(vreg->reg).fb_dtype ) )
 
 	case IR_VREGTYPE_VAR, IR_VREGTYPE_IDX, IR_VREGTYPE_PTR
 		dim as string p = hAddrOfVreg( vreg )
@@ -679,11 +727,7 @@ private function hEvalVreg( byval vreg as IRVREG ptr, byref out_ty as string, by
 		end if
 		if( pirIsAggregateType( vreg->dtype, vreg->subtype ) ) then
 			out_is_agg = TRUE
-			if( typeGetDtOnly( vreg->dtype ) = FB_DATATYPE_STRING ) then
-				out_ty = pirEnsureFbStringType( )
-			else
-				out_ty = pirEnsureStructType( vreg->subtype )
-			end if
+			out_ty = pirAggregateTypeName( vreg->dtype, vreg->subtype )
 			return p
 		end if
 		out_ty = pirScalarType( vreg->dtype )
@@ -726,7 +770,7 @@ private sub hStoreVal _
 		dim as longint sz = pirTypeByteSize( dst->dtype, dst->subtype )
 		if( sz > 0 ) then
 			if( src_is_agg ) then
-				hEmitInst( "memcpy " + dst_p + ", " + src_v + ", " + str( sz ) + ", align 1" )
+				hEmitInst( "memmove " + dst_p + ", " + src_v + ", " + str( sz ) + ", align 1" )
 			else
 				hEmitInst( "store." + src_ty + " " + src_v + ", " + dst_p + ", align 1" )
 			end if
@@ -751,14 +795,16 @@ end sub
 '' ---------------------------------------------------------------------------
 
 private function hCallLibm1( byref fn_name as string, byref fty as string, byref arg as string ) as string
-	pirEnsureExternFunc( fn_name, ".proc extern @" + fn_name + " (" + fty + ") : " + fty + ", cc ""c"", nounwind" )
+	dim as string sig_body = "(" + fty + ") : " + fty + ", cc ""c"""
+	pirEnsureExternFunc( fn_name, ".proc extern @" + fn_name + " " + sig_body + ", nounwind", sig_body )
 	dim as string r = hNextSsa( )
 	hEmitInst( r + " = call @" + fn_name + " (" + arg + ")" )
 	return r
 end function
 
 private function hCallLibm2( byref fn_name as string, byref fty as string, byref a1 as string, byref a2 as string ) as string
-	pirEnsureExternFunc( fn_name, ".proc extern @" + fn_name + " (" + fty + ", " + fty + ") : " + fty + ", cc ""c"", nounwind" )
+	dim as string sig_body = "(" + fty + ", " + fty + ") : " + fty + ", cc ""c"""
+	pirEnsureExternFunc( fn_name, ".proc extern @" + fn_name + " " + sig_body + ", nounwind", sig_body )
 	dim as string r = hNextSsa( )
 	hEmitInst( r + " = call @" + fn_name + " (" + a1 + ", " + a2 + ")" )
 	return r
@@ -797,9 +843,11 @@ private function _emitBegin( ) as integer
 	erase pctx.statics
 	pctx.def_proc_count = 0
 	erase pctx.def_procs
+	pctx.ctor_count = 0
+	erase pctx.ctors
+	pctx.dtor_count = 0
+	erase pctx.dtors
 	pctx.cur_file_id = -1
-	pctx.cur_line = 0
-	pctx.has_loc = FALSE
 	pctx.had_inline_asm = FALSE
 
 	if( pir_opt.emit_debug and len( env.inf.name ) > 0 ) then
@@ -830,15 +878,27 @@ private sub hMaybeEmitProcExtern( byval s as FBSYMBOL ptr )
 	end if
 
 	dim as string mname = *symbGetMangledName( s )
+	if( pirIsProcNameDefined( mname ) ) then
+		exit sub
+	end if
+
 	dim as string key = "extfn:" + mname
 	if( pirHasDeclKey( key ) ) then
 		exit sub
 	end if
 	pirMarkDeclKey( key )
-	pirEmitExternLine( pirFormatProcExtern( s ) )
+
+	dim as string recorded_body = pirGetSymSig( mname )
+	if( len( recorded_body ) > 0 ) then
+		pirEmitExternLine( pirFormatProcExternWithBody( mname, recorded_body ) )
+	else
+		dim as string body = pirFormatProcSigBody( s )
+		pirSetSymSig( mname, body, FALSE )
+		pirEmitExternLine( pirFormatProcExternWithBody( mname, body ) )
+	end if
 end sub
 
-private sub hMaybeEmitGlobalCtorDtor( byval proc as FBSYMBOL ptr )
+private sub hCollectGlobalCtorDtor( byval proc as FBSYMBOL ptr )
 	if( symbGetIsFuncPtr( proc ) ) then
 		exit sub
 	end if
@@ -846,21 +906,110 @@ private sub hMaybeEmitGlobalCtorDtor( byval proc as FBSYMBOL ptr )
 		exit sub
 	end if
 
-	dim as string qname = pirQuoteSym( *symbGetMangledName( proc ) )
-	dim as integer psize = pirPtrSize( )
+	dim as integer raw_p = symbGetProcPriority( proc )
+	dim as integer eff_p = iif( raw_p = 0, 65535, raw_p )
 
 	if( symbGetIsGlobalCtor( proc ) ) then
-		dim as string cname = "@__fb_ctor_" + str( pctx.static_id )
-		pctx.static_id += 1
-		pirEmitCtorLine( ".rodata " + cname + ", align " + str( psize ) + ", section "".init_array""" )
-		pirEmitCtorLine( "    .ptr " + qname )
-		pirEmitCtorLine( ".enddata" )
+		dim as integer idx = pctx.ctor_count
+		pctx.ctor_count += 1
+		redim preserve pctx.ctors(0 to pctx.ctor_count - 1)
+		pctx.ctors(idx).proc = proc
+		pctx.ctors(idx).raw_prio = raw_p
+		pctx.ctors(idx).eff_prio = eff_p
+		pctx.ctors(idx).seq = idx
 	elseif( symbGetIsGlobalDtor( proc ) ) then
-		dim as string dname = "@__fb_dtor_" + str( pctx.static_id )
-		pctx.static_id += 1
-		pirEmitCtorLine( ".rodata " + dname + ", align " + str( psize ) + ", section "".fini_array""" )
+		dim as integer idx = pctx.dtor_count
+		pctx.dtor_count += 1
+		redim preserve pctx.dtors(0 to pctx.dtor_count - 1)
+		pctx.dtors(idx).proc = proc
+		pctx.dtors(idx).raw_prio = raw_p
+		pctx.dtors(idx).eff_prio = eff_p
+		pctx.dtors(idx).seq = idx
+	end if
+end sub
+
+private sub hEmitAllGlobalCtorsDtors( )
+	dim as integer psize = pirPtrSize( )
+	dim as integer is_elf = (pir_opt.obj_format = "elf")
+
+	'' Sort ctors ascending by (eff_prio, seq)
+	for i as integer = 1 to pctx.ctor_count - 1
+		dim as PIRCTORDTOR cur = pctx.ctors(i)
+		dim as integer j = i - 1
+		while( j >= 0 andalso (pctx.ctors(j).eff_prio > cur.eff_prio or _
+		       (pctx.ctors(j).eff_prio = cur.eff_prio and pctx.ctors(j).seq > cur.seq)) )
+			pctx.ctors(j + 1) = pctx.ctors(j)
+			j -= 1
+		wend
+		pctx.ctors(j + 1) = cur
+	next
+
+	'' Sort dtors descending by (eff_prio, seq) — exact execution order at exit
+	for i as integer = 1 to pctx.dtor_count - 1
+		dim as PIRCTORDTOR cur = pctx.dtors(i)
+		dim as integer j = i - 1
+		while( j >= 0 andalso (pctx.dtors(j).eff_prio < cur.eff_prio or _
+		       (pctx.dtors(j).eff_prio = cur.eff_prio and pctx.dtors(j).seq < cur.seq)) )
+			pctx.dtors(j + 1) = pctx.dtors(j)
+			j -= 1
+		wend
+		pctx.dtors(j + 1) = cur
+	next
+
+	'' Emit ctors
+	for i as integer = 0 to pctx.ctor_count - 1
+		dim as string qname = pirQuoteSym( *symbGetMangledName( pctx.ctors(i).proc ) )
+		dim as string cname = "@" + pir_opt.mod_prefix + "__fb_ctor_" + str( i )
+		dim as string sec = ".init_array"
+		if( is_elf and pctx.ctors(i).raw_prio <> 0 ) then
+			sec = ".init_array." + right( "00000" + str( pctx.ctors(i).raw_prio ), 5 )
+		end if
+		pirEmitCtorLine( ".rodata " + cname + ", align " + str( psize ) + ", section """ + sec + """" )
 		pirEmitCtorLine( "    .ptr " + qname )
 		pirEmitCtorLine( ".enddata" )
+	next
+
+	'' Emit dtors
+	if( pctx.dtor_count > 0 ) then
+		if( is_elf ) then
+			'' ELF .fini_array is executed backwards at exit: emit reverse of descending order
+			'' (lowest prio first, highest/default last) so both GNU ld and backward CRT run descending.
+			for i as integer = pctx.dtor_count - 1 to 0 step -1
+				dim as string qname = pirQuoteSym( *symbGetMangledName( pctx.dtors(i).proc ) )
+				dim as string dname = "@" + pir_opt.mod_prefix + "__fb_dtor_" + str( i )
+				dim as string sec = ".fini_array"
+				if( pctx.dtors(i).raw_prio <> 0 ) then
+					sec = ".fini_array." + right( "00000" + str( pctx.dtors(i).raw_prio ), 5 )
+				end if
+				pirEmitCtorLine( ".rodata " + dname + ", align " + str( psize ) + ", section """ + sec + """" )
+				pirEmitCtorLine( "    .ptr " + qname )
+				pirEmitCtorLine( ".enddata" )
+			next
+		else
+			'' Non-ELF (Darwin/Mach-O, COFF/Windows): register via .init_array helper calling atexit()
+			'' in reverse of descending order so LIFO atexit runs destructors in exact priority order!
+			dim as string atexit_body = "(ptr) : i32, cc ""c"", signext"
+			pirEnsureExternFunc( "atexit", ".proc extern @atexit " + atexit_body, atexit_body )
+			dim as string reg_fn = "@" + pir_opt.mod_prefix + "__fb_register_dtors"
+			dim as string ptxt = ".proc " + reg_fn + " () : void, cc ""c""" + !"\n"
+			ptxt += "entry:" + !"\n"
+			dim as integer ridx = 0
+			for i as integer = pctx.dtor_count - 1 to 0 step -1
+				dim as string qname = pirQuoteSym( *symbGetMangledName( pctx.dtors(i).proc ) )
+				dim as string reg = "%d" + str( ridx )
+				ridx += 1
+				ptxt += "    " + reg + " = addr " + qname + !"\n"
+				ptxt += "    call @atexit (" + reg + ")" + !"\n"
+			next
+			ptxt += "    ret" + !"\n"
+			ptxt += ".endproc" + !"\n\n"
+			pirEmitProcText( ptxt )
+
+			dim as string init_sym = "@" + pir_opt.mod_prefix + "__fb_dtor_init"
+			pirEmitCtorLine( ".rodata " + init_sym + ", align " + str( psize ) + ", section "".init_array""" )
+			pirEmitCtorLine( "    .ptr " + reg_fn )
+			pirEmitCtorLine( ".enddata" )
+		end if
 	end if
 end sub
 
@@ -946,8 +1095,9 @@ private sub _emitEnd( )
 	symbForEachGlobal( FB_SYMBCLASS_VAR, @hMaybeEmitGlobalVarExceptDataStmt )
 	irForEachDataStmt( @hMaybeEmitGlobalVar )
 
-	'' Emit global constructors and destructors
-	symbForEachGlobal( FB_SYMBCLASS_PROC, @hMaybeEmitGlobalCtorDtor )
+	'' Collect and emit global constructors and destructors in priority order
+	symbForEachGlobal( FB_SYMBCLASS_PROC, @hCollectGlobalCtorDtor )
+	hEmitAllGlobalCtorsDtors( )
 
 	dim as string final_pir = pirGetFullOutput( pir_opt.target_triple )
 	if( put( #env.outf.num, , final_pir ) <> 0 ) then
@@ -1091,6 +1241,7 @@ private sub _emitProcBegin _
 
 	'' Build .proc header and spill incoming parameters into entry-block allocas
 	dim as string mname = *symbGetMangledName( proc )
+	pirSetSymSig( mname, pirFormatProcSigBody( proc ), TRUE )
 	dim as string qname = pirQuoteSym( mname )
 	dim as string hdr = ".proc "
 	if( symbIsPrivate( proc ) = FALSE ) then
@@ -1114,7 +1265,7 @@ private sub _emitProcBegin _
 		hdr += hp + ": ptr"
 		pcnt += 1
 		if( hidden <> NULL ) then
-			dim as integer hidx = hAllocLocalSlot( hidden )
+			dim as integer hidx = hAllocLocalSlot( hidden, TRUE )
 			hEmitEntry( "store.ptr " + hp + ", " + pctx.locals(hidx).ssa_ptr + ", align " + str( pirPtrSize( ) ) )
 		end if
 	end if
@@ -1141,7 +1292,7 @@ private sub _emitProcBegin _
 					hEmitEntry( "va_copy " + pctx.locals(lidx).ssa_ptr + ", " + pname )
 				end if
 			elseif( pirIsAggregateType( dtype, subtype ) ) then
-				dim as string aty = iif( typeGetDtOnly( dtype ) = FB_DATATYPE_STRING, pirEnsureFbStringType( ), pirEnsureStructType( subtype ) )
+				dim as string aty = pirAggregateTypeName( dtype, subtype )
 				hdr += pname + ": byval(" + aty + ")"
 				if( pvar <> NULL ) then
 					dim as integer lidx = hAllocLocalSlot( pvar )
@@ -1154,8 +1305,8 @@ private sub _emitProcBegin _
 				dim as string pty = pirScalarType( dtype )
 				hdr += pname + ": " + pty + pirExtAttr( dtype )
 				if( pvar <> NULL ) then
-					dim as integer lidx = hAllocLocalSlot( pvar )
-					dim as integer al = pirSymAlign( pvar )
+					dim as integer lidx = hAllocLocalSlot( pvar, (pty = "ptr") )
+					dim as integer al = pctx.locals(lidx).slot_align
 					dim as integer ta = pirTypeAlign( dtype, subtype )
 					if( ta < al ) then al = ta
 					if( al < 1 ) then al = 1
@@ -1189,7 +1340,7 @@ private sub _emitProcEnd _
 
 	if( pctx.cur_is_naked ) then
 		dim as string out_s = pctx.proc_header + !"\n"
-		out_s += "    .asm """ + pctx.cur_naked_asm + """" + !"\n"
+		out_s += "    .asm """ + pirEscapeString( pctx.cur_naked_asm, TRUE ) + """" + !"\n"
 		out_s += ".endproc" + !"\n\n"
 		pirEmitProcText( out_s )
 		pctx.in_proc = FALSE
@@ -1311,7 +1462,13 @@ private sub _emitLoadRes( byval v1 as IRVREG ptr, byval vr as IRVREG ptr )
 	elseif( pctx.cur_ret_ty = "void" ) then
 		hEmitTerm( "ret" )
 	else
-		dim as string cv = hCoerceScalar( sv, sty, pctx.cur_ret_ty, typeIsSigned( v1->dtype ) )
+		dim as string cv
+		if( sagg ) then
+			cv = hNextSsa( )
+			hEmitInst( cv + " = load." + pctx.cur_ret_ty + " " + sv + ", align 1" )
+		else
+			cv = hCoerceScalar( sv, sty, pctx.cur_ret_ty, typeIsSigned( v1->dtype ) )
+		end if
 		hEmitTerm( "ret " + cv )
 	end if
 end sub
@@ -1866,16 +2023,16 @@ private sub hDoPirCall _
 		dim as string av = hEvalVreg( arg->vr, av_ty, av_agg )
 
 		if( is_vararg ) then
-			'' Variadic call arguments carry explicit PIR type annotations (+ signext/zeroext on i8/i16)
+			'' Variadic call arguments carry explicit PIR type annotations (+ signext/zeroext on i8/i16 only)
 			if( pirIsAggregateType( arg->vr->dtype, arg->vr->subtype ) ) then
-				dim as string aty = iif( typeGetDtOnly( arg->vr->dtype ) = FB_DATATYPE_STRING, pirEnsureFbStringType( ), pirEnsureStructType( arg->vr->subtype ) )
+				dim as string aty = pirAggregateTypeName( arg->vr->dtype, arg->vr->subtype )
 				args_str += av + ": byval(" + aty + ")"
 			elseif( av_ty = "f32" ) then
 				'' C default argument promotion: float -> double in varargs
 				dim as string dv = hCoerceScalar( av, "f32", "f64", TRUE )
 				args_str += dv + ": f64"
 			else
-				args_str += av + ": " + av_ty + pirExtAttr( arg->vr->dtype )
+				args_str += av + ": " + av_ty + pirExtAttr( arg->vr->dtype, TRUE )
 			end if
 		elseif( arg->param <> NULL ) then
 			if( pirIsVaListType( pdtype, psubtype ) ) then
@@ -1905,8 +2062,19 @@ private sub hDoPirCall _
 		dim as string sig_name = pirEnsureProcSig( proc )
 		call_rhs = "call_indirect " + sig_name + ", " + fn_ptr_ssa + "(" + args_str + ")"
 	else
-		dim as string qname = pirQuoteSym( *symbGetMangledName( proc ) )
-		call_rhs = "call " + qname + " (" + args_str + ")"
+		dim as string mname = *symbGetMangledName( proc )
+		dim as string qname = pirQuoteSym( mname )
+		dim as string call_body = pirFormatProcSigBody( proc )
+		dim as string existing = pirGetSymSig( mname )
+		if( len( existing ) = 0 ) then
+			pirSetSymSig( mname, call_body, FALSE )
+			call_rhs = "call " + qname + " (" + args_str + ")"
+		elseif( existing <> call_body ) then
+			dim as string sig_name = pirEnsureProcSig( proc )
+			call_rhs = "call " + qname + " : " + sig_name + " (" + args_str + ")"
+		else
+			call_rhs = "call " + qname + " (" + args_str + ")"
+		end if
 	end if
 
 	if( ret_agg ) then
@@ -2034,7 +2202,7 @@ private sub _emitMem _
 			dim as string src = hEvalVreg( v2, t2, a2 )
 			dst = hCoerceScalar( dst, t1, "ptr", FALSE )
 			src = hCoerceScalar( src, t2, "ptr", FALSE )
-			hEmitInst( "memcpy " + dst + ", " + src + ", " + str( culngint( bytes ) ) + ", align 1" )
+			hEmitInst( "memmove " + dst + ", " + src + ", " + str( culngint( bytes ) ) + ", align 1" )
 		end if
 	end select
 end sub
@@ -2063,7 +2231,7 @@ private sub _emitMacro _
 	case AST_OP_VA_ARG
 		dim as string ap = hAddrOfVreg( v1 )
 		if( pirIsAggregateType( vr->dtype, vr->subtype ) ) then
-			dim as string aty = iif( typeGetDtOnly( vr->dtype ) = FB_DATATYPE_STRING, pirEnsureFbStringType( ), pirEnsureStructType( vr->subtype ) )
+			dim as string aty = pirAggregateTypeName( vr->dtype, vr->subtype )
 			dim as longint sz = pirTypeByteSize( vr->dtype, vr->subtype )
 			if( sz <= 0 ) then sz = 1
 			dim as string slot = "%loc_" + str( pctx.loc_id )
@@ -2116,11 +2284,15 @@ private sub _emitAsmLine( byval asmtokenhead as ASTASMTOK ptr )
 			if( n->type = AST_ASMTOK_TEXT and n->text <> NULL ) then
 				pctx.cur_naked_asm += *n->text
 			elseif( n->type = AST_ASMTOK_SYMB and n->sym <> NULL ) then
-				pctx.cur_naked_asm += *symbGetMangledName( n->sym )
+				dim as string sname = *symbGetMangledName( n->sym )
+				if( env.underscoreprefix ) then
+					sname = "_" + sname
+				end if
+				pctx.cur_naked_asm += sname
 			end if
 			n = n->next
 		wend
-		pctx.cur_naked_asm += "\n"
+		pctx.cur_naked_asm += !"\n"
 		exit sub
 	end if
 
@@ -2192,7 +2364,7 @@ private sub _emitVarIniI( byval sym as FBSYMBOL ptr, byval value as longint )
 		if( value = 0 ) then
 			pctx.varini_items += "    .ptr null" + !"\n"
 		else
-			pctx.varini_items += "    .ptr " + str( culngint( value ) ) + !"\n"
+			pctx.varini_items += "    .ptr " + hFormatIntConst( pirIntPtrType( ), value, FALSE ) + !"\n"
 		end if
 		pctx.varini_bytes += pirPtrSize( )
 		exit sub

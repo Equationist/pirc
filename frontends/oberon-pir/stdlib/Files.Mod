@@ -41,25 +41,51 @@ MODULE Files;
     RETURN ok
   END CopyStr;
 
-  PROCEDURE HasSlash(s: ARRAY OF CHAR): BOOLEAN;
+  PROCEDURE IsPathSep(ch: CHAR): BOOLEAN;
+  BEGIN
+    RETURN (ch = "/") OR (ch = "\")
+  END IsPathSep;
+
+  PROCEDURE HasDrivePrefix(s: ARRAY OF CHAR): BOOLEAN;
+    VAR ch: CHAR; res: BOOLEAN;
+  BEGIN res := FALSE;
+    IF (LEN(s) >= 2) & (s[0] # 0X) & (s[1] = ":") THEN
+      ch := s[0];
+      IF ((ch >= "A") & (ch <= "Z")) OR ((ch >= "a") & (ch <= "z")) THEN
+        res := TRUE
+      END
+    END ;
+    RETURN res
+  END HasDrivePrefix;
+
+  PROCEDURE HasDirPart(s: ARRAY OF CHAR): BOOLEAN;
     VAR i: INTEGER; res: BOOLEAN;
-  BEGIN i := 0; res := FALSE;
-    WHILE (i < LEN(s)) & (s[i] # 0X) DO
-      IF s[i] = "/" THEN res := TRUE END ;
+  BEGIN res := HasDrivePrefix(s);
+    i := 0;
+    WHILE (~res) & (i < LEN(s)) & (s[i] # 0X) DO
+      IF IsPathSep(s[i]) THEN res := TRUE END ;
       INC(i)
     END ;
     RETURN res
-  END HasSlash;
+  END HasDirPart;
 
   PROCEDURE JoinPath(dir, name: ARRAY OF CHAR; VAR out: ARRAY OF CHAR): BOOLEAN;
-    VAR i, j, lim: INTEGER; ok: BOOLEAN;
+    VAR i, j, lim: INTEGER; ok, hasBack, hasFwd: BOOLEAN; sep: CHAR;
   BEGIN i := 0; lim := LEN(out) - 1; ok := lim >= 0;
+    hasBack := FALSE; hasFwd := FALSE;
     WHILE (i < LEN(dir)) & (i < lim) & (dir[i] # 0X) DO
-      out[i] := dir[i]; INC(i)
+      out[i] := dir[i];
+      IF dir[i] = "\" THEN hasBack := TRUE
+      ELSIF dir[i] = "/" THEN hasFwd := TRUE
+      END ;
+      INC(i)
     END ;
     IF ok & (i < LEN(dir)) & (dir[i] # 0X) THEN ok := FALSE END ;
-    IF ok & (i > 0) & (out[i - 1] # "/") THEN
-      IF i < lim THEN out[i] := "/"; INC(i) ELSE ok := FALSE END
+    IF ok & (i > 0) & (~IsPathSep(out[i - 1])) &
+       ~((i = 2) & (out[1] = ":") &
+         (((out[0] >= "A") & (out[0] <= "Z")) OR ((out[0] >= "a") & (out[0] <= "z")))) THEN
+      IF hasBack & (~hasFwd) THEN sep := "\" ELSE sep := "/" END ;
+      IF i < lim THEN out[i] := sep; INC(i) ELSE ok := FALSE END
     END ;
     j := 0;
     WHILE ok & (j < LEN(name)) & (i < lim) & (name[j] # 0X) DO
@@ -94,7 +120,7 @@ MODULE Files;
   PROCEDURE Old*(name: ARRAY OF CHAR): File;
     VAR f: File; fd, i: INTEGER; full: PathStr; ok: BOOLEAN;
   BEGIN f := NIL; fd := -1;
-    IF HasSlash(name) THEN
+    IF HasDirPart(name) THEN
       IF CopyStr(name, full) THEN
         fd := ORRT.FileOpenRead(full)
       END
@@ -128,7 +154,7 @@ MODULE Files;
   PROCEDURE New*(name: ARRAY OF CHAR): File;
     VAR f: File; fd: INTEGER; full: PathStr; ok: BOOLEAN;
   BEGIN f := NIL; fd := -1; ok := FALSE;
-    IF ~HasSlash(name) THEN
+    IF ~HasDirPart(name) THEN
       IF ~outDirInvalid THEN
         IF outDir[0] # 0X THEN
           ok := JoinPath(outDir, name, full)

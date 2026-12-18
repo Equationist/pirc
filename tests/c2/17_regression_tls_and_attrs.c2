@@ -1,0 +1,55 @@
+module regression_tls_attrs;
+
+import stdio { printf }
+import stdlib { exit }
+
+// Bug 6: Global tlocal shared across multiple functions (single .tls symbol)
+tlocal i32 g_tls_val = 40;
+
+fn void bump_tls(i32 delta) {
+    g_tls_val += delta;
+}
+
+fn i32 read_tls() {
+    return g_tls_val;
+}
+
+// Bug 13: Two differently-sized structs + pointer for debug metadata check
+type SmallBox struct {
+    i32 a;
+    i32 b;
+}
+
+type LargeBox struct {
+    i64 a;
+    i64 b;
+    i64 c;
+}
+
+fn i64 inspect_boxes(const SmallBox* sp, const LargeBox* lp) {
+    return (i64)(sp.a + sp.b) + lp.a + lp.b + lp.c;
+}
+
+// Identical string literals for rodata deduplication check
+fn const char* get_tag_a() {
+    return "DEDUP_TAG_STRING";
+}
+
+fn const char* get_tag_b() {
+    return "DEDUP_TAG_STRING";
+}
+
+public fn i32 main() {
+    bump_tls(5);
+    g_tls_val += 7;
+    if (read_tls() != 52) {
+        exit(1);
+    }
+
+    SmallBox sb = { .a = 3, .b = 4 }
+    LargeBox lb = { .a = 10, .b = 20, .c = 30 }
+    i64 total = inspect_boxes(&sb, &lb);
+
+    printf("tls=%d boxes=%d tags=%s,%s\n", read_tls(), total, get_tag_a(), get_tag_b());
+    return 0;
+}

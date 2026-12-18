@@ -14,6 +14,14 @@
 extern char *pir_target_triple;
 extern char *pir_output_path;
 extern int pir_use_noalias;
+extern const char *pir_argv0;
+
+/* Target info probing (queries pirc --print-target-info; never host sizeof(void*)) */
+void pir_init_target_info Argdcl((void));
+void pir_sync_target_typesizes Argdcl((void));
+int pir_ptr_size Argdcl((void));
+int pir_ptr_align Argdcl((void));
+int pir_block_align Argdcl((void));
 
 /* Intermediate declaration file (collects per-proc private globals) */
 extern FILE *pir_decls_file;

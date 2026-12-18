@@ -3,9 +3,9 @@
 
 # Makefile for nim-pir: Zero-upstream-edits Nim compiler frontend -> PIR v1.0.0 HIR backend
 ROOT         := $(abspath ../..)
-PIRC         := $(ROOT)/build/pirc
+PIRC         ?= $(ROOT)/build/pirc
 
-NIM_VERSION  ?= 2.2.14
+NIM_VERSION  ?= 2.4.4
 NIM_TARBALL  := nim-$(NIM_VERSION).tar.xz
 NIM_URL      ?= https://nim-lang.org/download/$(NIM_TARBALL)
 
@@ -58,6 +58,9 @@ $(BIN): $(NIM_BIN) $(NIM_SRCS)
 		-o:$(BIN).tmp \
 		src/nim_pir.nim
 	@mv -f $(BIN).tmp $(BIN)
+
+test: $(BIN)
+	@PIRC="$(PIRC)" bash $(ROOT)/tests/nim/run_nim_tests.sh
 
 clean:
 	rm -rf bin $(NIM_CACHE) build/rt_cache build/test_out

@@ -10,6 +10,8 @@ DEFINITION MODULE M2LA; (* HS 20.5.85; 21.3.91 *)
       curFrameSz : LONGINT;
 
   PROCEDURE SetTarget(triple: ARRAY OF CHAR);
+  PROCEDURE SetPtrSize(bytes: INTEGER);
+  PROCEDURE SetPtrAlign(align: INTEGER);
   PROCEDURE SetDebugInfo(on: BOOLEAN);
   PROCEDURE SetSourceFile(path: ARRAY OF CHAR);
   PROCEDURE DebugEnabled(): BOOLEAN;

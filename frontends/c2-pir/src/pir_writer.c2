@@ -11,7 +11,7 @@ import src_loc { SrcLoc }
 import string_buffer { StringBuf }
 import string_pool { StringPool }
 
-import c_errno { errno }
+import c_errno { errno, EINTR }
 import stdio { fprintf, stderr, snprintf }
 import stdlib { malloc, calloc, realloc, free, atoi }
 import string { strcmp, strncmp, strlen, memcpy, memset, strdup, strchr }
@@ -28,6 +28,7 @@ public type PirTargetInfo struct {
     char[32] abi;
     char[16] obj_format;
     char[16] pal;
+    char[64] rt_pal;
     i32 ptr_bytes;
     i32 ptr_align;
     i32 c_int_bytes;
@@ -92,15 +93,23 @@ public fn bool query_target_info(const char* pirc_path, const char* req_triple, 
     usize total = 0;
     while (total + 1 < sizeof(buf)) {
         isize n = read(fds[0], buf + total, sizeof(buf) - 1 - total);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         total += (usize)n;
     }
     buf[total] = '\0';
     close(fds[0]);
 
     i32 status = 0;
-    waitpid(pid, &status, 0);
-    if ((status & 0x7f) != 0 || ((status >> 8) & 0xff) != 0) {
+    i32 wrc = 0;
+    while ((wrc = waitpid(pid, &status, 0)) < 0) {
+        if (errno == EINTR) continue;
+        break;
+    }
+    if (wrc < 0 || (status & 0x7f) != 0 || ((status >> 8) & 0xff) != 0) {
         return false;
     }
 
@@ -126,6 +135,8 @@ public fn bool query_target_info(const char* pirc_path, const char* req_triple, 
                 snprintf(out.obj_format, countof(out.obj_format), "%s", val);
             } else if (strcmp(key, "pal") == 0) {
                 snprintf(out.pal, countof(out.pal), "%s", val);
+            } else if (strcmp(key, "rt_pal") == 0) {
+                snprintf(out.rt_pal, countof(out.rt_pal), "%s", val);
             } else if (strcmp(key, "ptr_bytes") == 0) {
                 out.ptr_bytes = atoi(val);
             } else if (strcmp(key, "ptr_align") == 0) {
@@ -145,23 +156,59 @@ public fn bool query_target_info(const char* pirc_path, const char* req_triple, 
 
 // Map PIR target info to a 4-component triple accepted by upstream c2compiler's compiler_target.fromString
 public fn const char* target_info_to_c2_triple(const PirTargetInfo* info) {
+    bool is_32 = (info.ptr_bytes <= 4);
+    bool is_arm64 = (strcmp(info.arch, "aarch64") == 0 || strcmp(info.arch, "arm64") == 0);
+    bool is_x64 = (strcmp(info.arch, "x86_64") == 0 || strcmp(info.arch, "amd64") == 0);
+    bool is_rv64 = (strcmp(info.arch, "riscv64") == 0);
+    bool is_rv32 = (strcmp(info.arch, "riscv32") == 0 || strcmp(info.arch, "riscv32ec") == 0);
+    bool is_i386 = (strcmp(info.arch, "i386") == 0 || strcmp(info.arch, "i686") == 0);
+    bool is_arm32 = (!is_arm64 && (strncmp(info.arch, "arm", 3) == 0 || strncmp(info.arch, "thumb", 5) == 0));
+
     if (strcmp(info.os, "macos") == 0 || strcmp(info.os, "darwin") == 0) {
-        if (strcmp(info.arch, "x86_64") == 0) return "x86_64-apple-darwin-macho";
+        if (is_x64) return "x86_64-apple-darwin-macho";
         return "arm64-apple-darwin-macho";
     }
-    if (strcmp(info.os, "freebsd") == 0) {
+    if (strcmp(info.os, "freebsd") == 0 || strcmp(info.os, "dragonfly") == 0) {
+        if (is_arm64) return "arm64-unknown-freebsd-bsd";
+        if (is_rv64) return "riscv64-unknown-freebsd-bsd";
+        if (is_arm32) return "arm-unknown-freebsd-bsd";
+        if (is_32) return "i686-unknown-freebsd-bsd";
         return "x86_64-unknown-freebsd-bsd";
     }
-    if (strcmp(info.os, "openbsd") == 0) {
+    if (strcmp(info.os, "openbsd") == 0 || strcmp(info.os, "netbsd") == 0) {
+        if (is_arm64) return "arm64-unknown-openbsd-bsd";
+        if (is_rv64) return "riscv64-unknown-openbsd-bsd";
+        if (is_rv32) return "riscv32-unknown-openbsd-bsd";
+        if (is_arm32) return "arm-unknown-openbsd-bsd";
+        if (is_32) return "i686-unknown-openbsd-bsd";
         return "x86_64-unknown-openbsd-bsd";
     }
-    if (strcmp(info.arch, "riscv64") == 0) return "riscv64-unknown-linux-gnu";
-    if (strcmp(info.arch, "riscv32") == 0) return "riscv32-unknown-linux-rv32";
-    if (strcmp(info.arch, "aarch64") == 0 || strcmp(info.arch, "arm64") == 0) return "arm64-unknown-linux-gnu";
-    if (strcmp(info.arch, "x86_64") == 0 || strcmp(info.arch, "amd64") == 0) return "x86_64-unknown-linux-gnu";
-    if (strcmp(info.arch, "i386") == 0 || strcmp(info.arch, "i686") == 0) return "i686-unknown-linux-gnu";
-    if (strncmp(info.arch, "arm", 3) == 0 || strncmp(info.arch, "thumb", 5) == 0) return "arm-unknown-linux-gnueabi";
-    if (info.ptr_bytes == 4) return "riscv32-unknown-linux-rv32";
+    // Windows/UEFI: upstream c2compiler's libs/libc headers omit SYSTEM_CYGWIN FILE/errno
+    // declarations, so use the matching-width Linux triple for frontend analysis while
+    // c2-pir keeps info.os="windows" and info.pal="win32" for PIR emission, LLP64 builtins,
+    // and linker flags.
+    if (strcmp(info.os, "windows") == 0 || strcmp(info.os, "uefi") == 0) {
+        if (is_arm64) return "arm64-unknown-linux-gnu";
+        if (is_32) return "i686-unknown-linux-gnu";
+        return "x86_64-unknown-linux-gnu";
+    }
+    if (is_rv64) return "riscv64-unknown-linux-gnu";
+    if (is_rv32) return "riscv32-unknown-linux-rv32";
+    if (is_arm64) return "arm64-unknown-linux-gnu";
+    if (is_x64) return "x86_64-unknown-linux-gnu";
+    if (is_i386) return "i686-unknown-linux-gnu";
+    if (is_arm32) return "arm-unknown-linux-gnueabi";
+    if (strncmp(info.arch, "powerpc64", 9) == 0 || strncmp(info.arch, "ppc64", 5) == 0 ||
+        strcmp(info.arch, "s390x") == 0 || strncmp(info.arch, "mips64", 6) == 0 ||
+        strcmp(info.arch, "sparc64") == 0 || strcmp(info.arch, "sparcv9") == 0 ||
+        strcmp(info.arch, "loongarch64") == 0 || strcmp(info.arch, "wasm64") == 0) {
+        return "x86_64-unknown-linux-gnu";
+    }
+    if (strncmp(info.arch, "powerpc", 7) == 0 || strncmp(info.arch, "ppc", 3) == 0 ||
+        strncmp(info.arch, "mips", 4) == 0 || strncmp(info.arch, "sparc", 5) == 0 ||
+        is_32) {
+        return "riscv32-unknown-linux-rv32";
+    }
     return "x86_64-unknown-linux-gnu";
 }
 
@@ -432,7 +479,6 @@ type PirContext struct {
     const StringPool* astPool;
     SourceMgr* sm;
     const Decl* mainFunc;
-    bool has_main;
     bool had_error;
 
     StringPool* intern_pool;
@@ -476,9 +522,6 @@ type PirContext struct {
     FunctionDecl** dtor_funcs;
     u32 dtor_count;
     u32 dtor_cap;
-
-    bool need_strswitch;
-    bool need_c2_assert_fail;
 }
 
 /* =========================================================================
@@ -651,11 +694,14 @@ fn const char* PirContext.dbg_type_ref(PirContext* ctx, QualType qt) {
         return ctx.dbg_type_ref(et.getDecl().getImplType());
     case Pointer:
     case Function:
-        return ctx.emit_dbg_base("t_ptr", "ptr", (u32)(ctx.ptr_bytes * 8), "unsigned");
-    default:
+        return ctx.emit_dbg_base("t_ptr", "ptr", (u32)(ctx.ptr_bytes * 8), "address");
+    default: {
         u32 bits = ctx.type_size(qt) * 8;
         if (bits == 0) bits = 8;
-        return ctx.emit_dbg_base("t_agg", "struct", bits, "unsigned");
+        char[32] id_buf;
+        snprintf(id_buf, countof(id_buf), "t_agg_%d", bits);
+        return ctx.emit_dbg_base(id_buf, "struct", bits, "unsigned");
+    }
     }
 }
 

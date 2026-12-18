@@ -14,7 +14,7 @@ interface
 
 uses
   SysUtils,
-  globtype, symconst, symtype, symbase, symdef, symsym, defutil,
+  globtype, symconst, symtype, symbase, symdef, symsym, symtable, defutil,
   fpc_pir_writer;
 
 { True if Def is passed/stored in memory (alloca/slot) rather than as a single
@@ -59,8 +59,12 @@ function PirMangledProcName(PD: tprocdef): AnsiString;
 function PirMangledVarName(VS: tstaticvarsym): AnsiString;
 function PirVmtSymName(OD: tobjectdef): AnsiString;
 
+{ Register a PIR `.type` layout descriptor for a C ABI recorddef and return its
+  symbol name (without leading '@'). }
+function PirRegisterCType(W: TPirWriter; Def: tdef): AnsiString;
+
 { Build a PIR extern `.proc extern ...` declaration line for PD. }
-function PirBuildExternProcDecl(PD: tprocdef; const SymName: AnsiString): AnsiString;
+function PirBuildExternProcDecl(W: TPirWriter; PD: tprocdef; const SymName: AnsiString): AnsiString;
 
 { Build and register a PIR `.sig` for an indirect call through PD (or a
   tprocvardef), returning the registered sig name (without '@'). }
@@ -334,11 +338,8 @@ begin
   if (po_external in PD.procoptions) then
   begin
     if assigned(PD.import_name) and (PD.import_name^ <> '') then
-      Raw := PD.import_name^
-    else
-      Raw := PD.mangledname;
-    Result := PirStripLeadingUnderscore(Raw);
-    Exit;
+      Exit(PD.import_name^);
+    Exit(PirStripLeadingUnderscore(PD.mangledname));
   end;
   Raw := PD.mangledname;
   if Raw = '' then
@@ -366,21 +367,100 @@ begin
   Result := PirSanitizeName(PirStripLeadingUnderscore(Raw));
 end;
 
-function PirBuildExternProcDecl(PD: tprocdef; const SymName: AnsiString): AnsiString;
+function PirCTypeRef(W: TPirWriter; Def: tdef): AnsiString;
 var
-  ParamsStr, RetStr, RetAttr, PT: AnsiString;
-  HasSret: Boolean;
+  Sz: Int64;
+  AD: tarraydef;
+  ElemCount: Int64;
+begin
+  if Def = nil then Exit('i8');
+  if Def.typ = recorddef then
+    Exit(PirSym(PirRegisterCType(W, Def)));
+  if (Def.typ = arraydef) and (not is_dynamic_array(Def)) then
+  begin
+    AD := tarraydef(Def);
+    ElemCount := AD.elecount;
+    if ElemCount < 0 then ElemCount := 0;
+    Exit('array(' + IntToStr(ElemCount) + ', ' + PirCTypeRef(W, AD.elementdef) + ')');
+  end;
+  if PirIsAggDef(Def) then
+  begin
+    Sz := PirDefSize(Def);
+    if Sz < 0 then Sz := 0;
+    Exit('array(' + IntToStr(Sz) + ', i8)');
+  end;
+  Result := PirScalarType(Def);
+  if Result = 'void' then Result := 'i8';
+end;
+
+function PirRegisterCType(W: TPirWriter; Def: tdef): AnsiString;
+var
+  RD: trecorddef;
+  TypeName, Decl, FieldTy: AnsiString;
+  Sz, Al, FSz: Int64;
+  I: LongInt;
+  Sym: tsym;
+  FVS: tfieldvarsym;
+begin
+  if (Def = nil) or (Def.typ <> recorddef) then Exit('__cstruct_empty');
+  RD := trecorddef(Def);
+  TypeName := '__cstruct_' + IntToStr(RD.defid);
+  Sz := PirDefSize(RD);
+  if Sz < 0 then Sz := 0;
+  Al := PirDefAlign(RD);
+  if Al < 1 then Al := 1;
+  Decl := '.type ' + PirSym(TypeName) + ', layout, size ' + IntToStr(Sz) + ', align ' + IntToStr(Al);
+  if (RD.symtable <> nil) and (RD.symtable.SymList <> nil) then
+  begin
+    for I := 0 to RD.symtable.SymList.Count - 1 do
+    begin
+      Sym := tsym(RD.symtable.SymList[I]);
+      if Sym.typ = fieldvarsym then
+      begin
+        FVS := tfieldvarsym(Sym);
+        FSz := PirDefSize(FVS.vardef);
+        if (FVS.fieldoffset >= 0) and (FSz > 0) and (FVS.fieldoffset + FSz <= Sz) then
+        begin
+          FieldTy := PirCTypeRef(W, FVS.vardef);
+          Decl := Decl + #10 + '    .at ' + IntToStr(FVS.fieldoffset) + ', ' + FieldTy;
+        end;
+      end;
+    end;
+  end;
+  Decl := Decl + #10 + '.endtype';
+  if W <> nil then
+    W.DeclareType(TypeName, Decl);
+  Result := TypeName;
+end;
+
+function PirIsExtCAbiProc(PD: tprocdef): Boolean;
+begin
+  Result := (PD <> nil) and (po_external in PD.procoptions) and
+            (PD.proccalloption in [pocall_cdecl, pocall_cppdecl, pocall_sysv_abi_cdecl, pocall_ms_abi_cdecl]);
+end;
+
+function PirBuildExternProcDecl(W: TPirWriter; PD: tprocdef; const SymName: AnsiString): AnsiString;
+var
+  ParamsStr, RetStr, RetAttr, PT, CTypeName: AnsiString;
+  HasSret, IsExtC: Boolean;
   I, ArgIdx: LongInt;
   VS: tparavarsym;
   First: Boolean;
 begin
   HasSret := PirProcHasSret(PD);
+  IsExtC := PirIsExtCAbiProc(PD);
   ParamsStr := '';
   First := True;
   ArgIdx := 0;
   if HasSret then
   begin
-    ParamsStr := '%__ret: ptr';
+    if IsExtC and (PD.returndef <> nil) and (PD.returndef.typ = recorddef) then
+    begin
+      CTypeName := PirRegisterCType(W, PD.returndef);
+      ParamsStr := '%__ret: retbuf(' + PirSym(CTypeName) + ')';
+    end
+    else
+      ParamsStr := '%__ret: ptr';
     First := False;
   end;
   if (PD.paras <> nil) then
@@ -391,7 +471,12 @@ begin
       if (vo_is_funcret in VS.varoptions) then Continue;
       if not First then ParamsStr := ParamsStr + ', ';
       First := False;
-      if PirParamIsByRef(VS) then
+      if IsExtC and (VS.varspez = vs_value) and (VS.vardef <> nil) and (VS.vardef.typ = recorddef) then
+      begin
+        CTypeName := PirRegisterCType(W, VS.vardef);
+        PT := 'byval(' + PirSym(CTypeName) + ')';
+      end
+      else if PirParamIsByRef(VS) then
         PT := 'ptr'
       else
         PT := PirScalarType(VS.vardef) + PirSmallIntParamAttr(VS.vardef);

@@ -1099,7 +1099,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
         Check(ORS.semicolon, "; missing")
       END
     END ;
-    varsize := ORB.AlignUp(varsize, 8);
+    varsize := ORB.AlignUp(varsize, ORB.PtrSize);
     ptbase := pbsList;
     WHILE ptbase # NIL DO
       IF ptbase.type.base.form = ORB.Int THEN ORS.Mark("undefined pointer base") END ;

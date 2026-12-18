@@ -8,34 +8,9 @@ ROOT             := $(abspath ../..)
 PIRC             ?= $(ROOT)/build/pirc
 PIRBOOT          ?= $(ROOT)/build/pirboot
 CC               ?= cc
-RT_CFLAGS        := -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror
+RT_CFLAGS        := -std=c99 -O2 -Wall -Wextra -Werror
 
-HOST_ARCH        := $(shell uname -m)
-HOST_OS          := $(shell uname -s)
-
-ifeq ($(HOST_ARCH),arm64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),amd64)
-  TRIPLE_ARCH    := x86_64
-else ifeq ($(HOST_ARCH),x86_64)
-  TRIPLE_ARCH    := x86_64
-else
-  TRIPLE_ARCH    := $(HOST_ARCH)
-endif
-
-ifeq ($(HOST_OS),Darwin)
-  TARGET         ?= $(TRIPLE_ARCH)-apple-darwin
-else ifeq ($(HOST_OS),FreeBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-freebsd
-else ifeq ($(HOST_OS),OpenBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-openbsd
-else ifeq ($(HOST_OS),NetBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-netbsd
-else
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-linux-gnu
-endif
+include ../common/host_target.mk
 
 DMD_VERSION      ?= v2.114.0
 DMD_REPO         ?= https://github.com/dlang/dmd.git
@@ -48,6 +23,21 @@ DRUNTIME_SHIM    := $(abspath runtime/druntime_shim)
 
 PIRC_ABS         := $(abspath $(PIRC))
 PIRBOOT_ABS      := $(abspath $(PIRBOOT))
+
+# Query canonical PIR PAL source & platform from pirc --print-target-info
+RT_PAL_REL       := $(shell test -x "$(PIRC_ABS)" && "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^rt_pal=//p')
+ifeq ($(strip $(RT_PAL_REL)),)
+  RT_PAL_REL     := runtime/pir_os_posix.c
+endif
+TARGET_PAL       := $(shell test -x "$(PIRC_ABS)" && "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
+ifeq ($(strip $(TARGET_PAL)),)
+  TARGET_PAL     := posix
+endif
+ifeq ($(TARGET_PAL),posix)
+  LINK_LIBS      := -lpthread -lm
+else
+  LINK_LIBS      :=
+endif
 
 BOOT_DIR         := build/boot
 STAGE0_PML       := $(ROOT)/boot/d.pml
@@ -69,6 +59,7 @@ STAGE1_PIR       := $(BOOT_DIR)/dmd_pir_s1.pir
 STAGE1_OBJ       := $(BOOT_DIR)/dmd_pir_s1.o
 STAGE1_RT_OBJ    := $(BOOT_DIR)/dmd_pir_rt_dmd.o
 STAGE1_PIRRT_OBJ := $(BOOT_DIR)/pir_rt.o
+STAGE1_PIROS_OBJ := $(BOOT_DIR)/pir_os.o
 STAGE1_BIN       := $(BOOT_DIR)/dmd_pir_s1
 
 STAGE2_PIR       := $(BOOT_DIR)/dmd_pir_s2.pir
@@ -81,9 +72,20 @@ FIXPOINT_S3_PIR  := $(BOOT_DIR)/fixpoint_s3.pir
 
 BIN              := bin/dmd-pir
 BRIDGE_SRCS      := src/pir_writer.d src/pir_types.d src/pir_codegen.d src/main.d
-SHIM_SRCS        := $(wildcard runtime/druntime_shim/*.d runtime/druntime_shim/core/*.d runtime/druntime_shim/core/stdc/*.d runtime/druntime_shim/core/sys/posix/*.d runtime/druntime_shim/core/sys/posix/sys/*.d)
+SHIM_SRCS        := $(wildcard \
+                    runtime/druntime_shim/*.d \
+                    runtime/druntime_shim/core/*.d \
+                    runtime/druntime_shim/core/stdc/*.d \
+                    runtime/druntime_shim/core/gc/*.d \
+                    runtime/druntime_shim/core/internal/gc/impl/conservative/*.d \
+                    runtime/druntime_shim/core/thread/*.d \
+                    runtime/druntime_shim/core/sys/posix/*.d \
+                    runtime/druntime_shim/core/sys/posix/sys/*.d \
+                    runtime/druntime_shim/core/sys/windows/*.d)
 RT_C             := runtime/dmd_pir_rt.c
 PIR_RT_C         := $(ROOT)/runtime/pir_rt.c
+PIR_OS_C         := $(ROOT)/$(RT_PAL_REL)
+PIR_OS_H         := $(ROOT)/runtime/pir_os.h
 
 DMD_FLAGS        := -Isrc \
                     -I$(DRUNTIME_SHIM) \
@@ -114,11 +116,15 @@ $(DMD_COMP_SRC)/dmd/dmodule.d:
 upstream: $(DMD_COMP_SRC)/dmd/dmodule.d
 
 # ---- Runtime object files (strict C99; DMD_PIR_NO_ALLOCMEMORY avoids collision with dmd.root.rmem._d_allocmemory) ----
-$(STAGE1_RT_OBJ): $(RT_C)
+$(STAGE1_RT_OBJ): $(RT_C) $(PIR_OS_H)
 	@mkdir -p $(BOOT_DIR)
 	$(CC) $(RT_CFLAGS) -DDMD_PIR_NO_ALLOCMEMORY -c $< -o $@
 
 $(STAGE1_PIRRT_OBJ): $(PIR_RT_C)
+	@mkdir -p $(BOOT_DIR)
+	$(CC) -std=c99 -O2 -c $< -o $@
+
+$(STAGE1_PIROS_OBJ): $(PIR_OS_C) $(PIR_OS_H)
 	@mkdir -p $(BOOT_DIR)
 	$(CC) -std=c99 -O2 -c $< -o $@
 
@@ -145,8 +151,8 @@ $(STAGE1_PIR): $(STAGE0_BIN) $(BRIDGE_SRCS) $(SHIM_SRCS) | $(DMD_COMP_SRC)/dmd/d
 $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --target=$(TARGET) -O0 -c $< -o $@
 
-$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ)
-	$(CC) $^ -o $@ -lm
+$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
+	$(CC) $^ -o $@ $(LINK_LIBS)
 
 stage1: $(STAGE1_BIN)
 
@@ -154,16 +160,16 @@ stage1: $(STAGE1_BIN)
 $(STAGE2_PIR): $(STAGE1_BIN) $(BRIDGE_SRCS) $(SHIM_SRCS) | $(DMD_COMP_SRC)/dmd/dmodule.d
 	@mkdir -p $(BOOT_DIR)
 	@echo "[dmd-pir] Stage 2: dmd_pir_s1 -> $(STAGE2_PIR) ($(TARGET))..."
-	$(STAGE1_BIN) $(DMD_FLAGS) --target=$(TARGET) --emit-pir src/main.d -o $@
+	$(STAGE1_BIN) $(DMD_FLAGS) --target=$(TARGET) --pirc=$(PIRC_ABS) --emit-pir src/main.d -o $@
 
 STAGE2_OPT       ?= -O0
 
 $(STAGE2_OBJ): $(STAGE2_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --target=$(TARGET) $(STAGE2_OPT) -c $< -o $@
 
-$(BIN): $(STAGE2_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ)
+$(BIN): $(STAGE2_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
 	@mkdir -p bin
-	$(CC) $^ -o $@.tmp -lm
+	$(CC) $^ -o $@.tmp $(LINK_LIBS)
 	@mv -f $@.tmp $@
 	@echo "[dmd-pir] Built $(BIN) (Stage 2 self-hosted DMD v2.114.0 -> PIR compiler)"
 
@@ -172,10 +178,10 @@ stage2: $(BIN)
 # ---- Fixpoint Verification: Stage 2 PIR vs Stage 3 PIR (0-byte self-hosting diff) ----
 fixpoint: $(BIN)
 	@echo "[dmd-pir] Verifying Stage 2 vs Stage 3 self-hosting fixpoint..."
-	$(BIN) $(DMD_FLAGS) --target=$(TARGET) --emit-pir src/main.d -o $(FIXPOINT_S2_PIR)
+	$(BIN) $(DMD_FLAGS) --target=$(TARGET) --pirc=$(PIRC_ABS) --emit-pir src/main.d -o $(FIXPOINT_S2_PIR)
 	$(PIRC_ABS) --target=$(TARGET) $(STAGE2_OPT) -c $(FIXPOINT_S2_PIR) -o $(FIXPOINT_S3_OBJ)
-	$(CC) $(FIXPOINT_S3_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) -o $(FIXPOINT_S3_BIN) -lm
-	$(FIXPOINT_S3_BIN) $(DMD_FLAGS) --target=$(TARGET) --emit-pir src/main.d -o $(FIXPOINT_S3_PIR)
+	$(CC) $(FIXPOINT_S3_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) -o $(FIXPOINT_S3_BIN) $(LINK_LIBS)
+	$(FIXPOINT_S3_BIN) $(DMD_FLAGS) --target=$(TARGET) --pirc=$(PIRC_ABS) --emit-pir src/main.d -o $(FIXPOINT_S3_PIR)
 	cmp $(FIXPOINT_S2_PIR) $(FIXPOINT_S3_PIR)
 	@echo "[dmd-pir] PASS: 0-byte self-hosting fixpoint verified ($(FIXPOINT_S2_PIR) == $(FIXPOINT_S3_PIR))"
 
@@ -183,7 +189,7 @@ test: $(BIN)
 	PIRC=$(PIRC_ABS) bash $(ROOT)/tests/dmd/run_dmd_tests.sh
 
 clean:
-	rm -rf bin $(BOOT_DIR) build/test_out
+	rm -rf bin $(BOOT_DIR) build/test_out build/rt_cache
 
 distclean: clean
 	rm -rf build

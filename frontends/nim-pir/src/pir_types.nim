@@ -3,11 +3,12 @@
 
 ## Nim PType -> PIR type classification, memory layout, and runtime TypeInfo registry.
 
-import std/[tables, strutils]
-import compiler/[ast, types, options, idents, lineinfos, int128]
+import std/[tables, sets, strutils]
+import compiler/[ast, types, options, idents, int128]
 import pir_writer
 
 type
+  ItemKey* = tuple[module, item: int32]
   PirTypeKind* = enum
     ptkVoid
     ptkBool
@@ -37,43 +38,54 @@ type
   PirTypeLayout* = ref object
     kind*: PirTypeKind
     pirTy*: string      # scalar PIR type ("i8", "i64", "f64", "ptr", "void") or "ptr" for aggregates
+    nimType*: PType     # skipped underlying Nim PType (for deep-copy / RTTI helpers)
     size*: int
     align*: int
     isAgg*: bool        # true => passed/stored by memory address in local slots
     isSigned*: bool
+    isPacked*: bool
     hasTypeHeader*: bool
     elemType*: PType    # for array/seq/openArray/ptr/ref/set
     arrayLen*: int      # for ptkArray
     firstOrd*: int64    # for ptkArray / ptkSmallSet / ptkLargeSet
     fields*: seq[PirFieldLayout]
-    fieldById*: Table[int, int]   # sym.id -> index in fields
+    fieldById*: Table[ItemKey, int]  # symKey -> index in fields
     fieldByName*: Table[string, int]
 
   TypeCache* = ref object
     w*: PirWriter
     conf*: ConfigRef
-    layouts*: Table[int, PirTypeLayout]     # PType.itemId hash -> layout
-    typeInfos*: Table[int, string]          # PType.itemId hash -> @__nti_...
-    pirTypes*: Table[int, string]           # PType.itemId hash -> @__nty_...
-    visitingPirTypes*: Table[int, bool]
+    layouts*: Table[ItemKey, PirTypeLayout]
+    typeInfos*: Table[ItemKey, string]      # typeKey -> @__nti_...
+    pirTypes*: Table[ItemKey, string]       # typeKey -> @__nty_...
+    visitingPirTypes*: Table[ItemKey, bool]
 
 proc alignUp*(v, a: int): int {.inline.} =
   if a <= 1: return v
   let r = v mod a
   if r == 0: v else: v + (a - r)
 
-proc typeKey*(t: PType): int {.inline.} =
-  if t == nil: return 0
-  result = int(t.itemId.module) * 1_000_003 xor int(t.itemId.item)
+proc typeKey*(t: PType): ItemKey {.inline.} =
+  if t == nil: return (0'i32, 0'i32)
+  (t.itemId.module, t.itemId.item)
+
+proc symKey*(s: PSym): ItemKey {.inline.} =
+  if s == nil: return (0'i32, 0'i32)
+  (s.itemId.module, s.itemId.item)
+
+proc itemKeyStr*(k: ItemKey): string {.inline.} =
+  let ms = if k.module < 0: "m" & $(-int64(k.module)) else: $k.module
+  let isStr = if k.item < 0: "m" & $(-int64(k.item)) else: $k.item
+  ms & "_" & isStr
 
 proc newTypeCache*(w: PirWriter; conf: ConfigRef): TypeCache =
   TypeCache(
     w: w,
     conf: conf,
-    layouts: initTable[int, PirTypeLayout](),
-    typeInfos: initTable[int, string](),
-    pirTypes: initTable[int, string](),
-    visitingPirTypes: initTable[int, bool]()
+    layouts: initTable[ItemKey, PirTypeLayout](),
+    typeInfos: initTable[ItemKey, string](),
+    pirTypes: initTable[ItemKey, string](),
+    visitingPirTypes: initTable[ItemKey, bool]()
   )
 
 proc skipNimType*(t: PType): PType =
@@ -102,16 +114,16 @@ proc hasObjectTypeHeader*(t: PType): bool =
 proc getLayout*(tc: TypeCache; rawType: PType): PirTypeLayout
 
 proc collectRecFields(tc: TypeCache; n: PNode; off: var int; maxAlign: var int;
-                      fields: var seq[PirFieldLayout]) =
+                      fields: var seq[PirFieldLayout]; isPacked = false) =
   if n == nil: return
   case n.kind
   of nkRecList:
     for c in n:
-      tc.collectRecFields(c, off, maxAlign, fields)
+      tc.collectRecFields(c, off, maxAlign, fields, isPacked)
   of nkSym:
     let s = n.sym
     let fl = tc.getLayout(s.typ)
-    let fa = max(1, fl.align)
+    let fa = if isPacked: 1 else: max(1, fl.align)
     let fs = max(1, fl.size)
     off = alignUp(off, fa)
     if fa > maxAlign: maxAlign = fa
@@ -126,7 +138,7 @@ proc collectRecFields(tc: TypeCache; n: PNode; off: var int; maxAlign: var int;
     off += fs
   of nkRecCase:
     # Discriminant field first
-    tc.collectRecFields(n[0], off, maxAlign, fields)
+    tc.collectRecFields(n[0], off, maxAlign, fields, isPacked)
     # Variant branches overlap starting at the same base offset
     let baseOff = off
     var branchMaxEnd = baseOff
@@ -134,7 +146,7 @@ proc collectRecFields(tc: TypeCache; n: PNode; off: var int; maxAlign: var int;
       let br = n[i]
       if br.kind in {nkOfBranch, nkElse} and br.len > 0:
         var brOff = baseOff
-        tc.collectRecFields(br[^1], brOff, maxAlign, fields)
+        tc.collectRecFields(br[^1], brOff, maxAlign, fields, isPacked)
         if brOff > branchMaxEnd: branchMaxEnd = brOff
     off = branchMaxEnd
   else:
@@ -260,7 +272,7 @@ proc getLayout*(tc: TypeCache; rawType: PType): PirTypeLayout =
         elemType: elemT, firstOrd: lo
       )
   of tyTuple:
-    res = PirTypeLayout(kind: ptkTuple, pirTy: "ptr", size: 1, align: 1, isAgg: true)
+    res = PirTypeLayout(kind: ptkTuple, pirTy: "ptr", nimType: t, size: 1, align: 1, isAgg: true)
     tc.layouts[k] = res
     var off = 0
     var maxA = 1
@@ -281,11 +293,13 @@ proc getLayout*(tc: TypeCache; rawType: PType): PirTypeLayout =
     res.size = max(1, alignUp(off, maxA))
     res.align = maxA
     for i, f in res.fields:
-      if f.sym != nil: res.fieldById[f.sym.id] = i
+      if f.sym != nil: res.fieldById[symKey(f.sym)] = i
       res.fieldByName[f.name.toLowerAscii()] = i
     return res
   of tyObject:
-    res = PirTypeLayout(kind: ptkObject, pirTy: "ptr", size: 8, align: 8, isAgg: true)
+    let isPacked = tfPacked in t.flags
+    res = PirTypeLayout(kind: ptkObject, pirTy: "ptr", nimType: t, size: 8, align: if isPacked: 1 else: 8,
+                        isAgg: true, isPacked: isPacked)
     # Register placeholder early to break recursive ref/ptr cycles
     tc.layouts[k] = res
     var off = 0
@@ -302,34 +316,99 @@ proc getLayout*(tc: TypeCache; rawType: PType): PirTypeLayout =
       res.hasTypeHeader = bl.hasTypeHeader or hasHdr
       res.fields = bl.fields
       off = bl.size
-      maxA = max(maxA, bl.align)
+      if not isPacked:
+        maxA = max(maxA, bl.align)
     elif hasHdr:
       # Reserve offset 0 for m_type: ptr (const NimTypeInfo *)
       off = ptrB
-      maxA = ptrB
+      if not isPacked:
+        maxA = ptrB
 
     # Special case: Exception base fields (ensure msg: NimStr at offset 8 matches NimExcObj!)
     if t.sym != nil and t.sym.name.s == "Exception" and res.fields.len == 0:
-      if off < ptrB: off = ptrB; maxA = max(maxA, ptrB)
+      if off < ptrB:
+        off = ptrB
+        if not isPacked: maxA = max(maxA, ptrB)
 
     if t.n != nil:
-      tc.collectRecFields(t.n, off, maxA, res.fields)
+      tc.collectRecFields(t.n, off, maxA, res.fields, isPacked)
 
-    res.size = max(1, alignUp(off, maxA))
-    res.align = maxA
+    if isPacked:
+      res.size = max(1, off)
+      res.align = 1
+    else:
+      res.size = max(1, alignUp(off, maxA))
+      res.align = maxA
     for i, f in res.fields:
-      if f.sym != nil: res.fieldById[f.sym.id] = i
+      if f.sym != nil: res.fieldById[symKey(f.sym)] = i
       res.fieldByName[f.name.toLowerAscii()] = i
     return res
   else:
     res = PirTypeLayout(kind: ptkSInt, pirTy: ptrInt, size: ptrB, align: ptrB, isSigned: true)
 
+  res.nimType = t
   tc.layouts[k] = res
   result = res
 
+proc needsDeepCopyAux(tc: TypeCache; rawType: PType; visited: var HashSet[ItemKey]): bool =
+  if rawType == nil: return false
+  let l = tc.getLayout(rawType)
+  case l.kind
+  of ptkStr, ptkSeq: return true
+  of ptkArray:
+    if l.arrayLen <= 0 or l.elemType == nil: return false
+    return tc.needsDeepCopyAux(l.elemType, visited)
+  of ptkObject, ptkTuple:
+    let k = typeKey(l.nimType)
+    if k in visited: return false
+    visited.incl(k)
+    for f in l.fields:
+      if tc.needsDeepCopyAux(f.typ, visited):
+        return true
+    return false
+  else:
+    return false
+
+proc needsDeepCopy*(tc: TypeCache; rawType: PType): bool =
+  var visited = initHashSet[ItemKey]()
+  tc.needsDeepCopyAux(rawType, visited)
+
+proc hasAnyTypeHeaderAux(tc: TypeCache; rawType: PType; visited: var HashSet[ItemKey]): bool =
+  if rawType == nil: return false
+  let l = tc.getLayout(rawType)
+  case l.kind
+  of ptkObject:
+    if l.hasTypeHeader: return true
+    let k = typeKey(l.nimType)
+    if k in visited: return false
+    visited.incl(k)
+    for f in l.fields:
+      if tc.hasAnyTypeHeaderAux(f.typ, visited):
+        return true
+    return false
+  of ptkTuple:
+    let k = typeKey(l.nimType)
+    if k in visited: return false
+    visited.incl(k)
+    for f in l.fields:
+      if tc.hasAnyTypeHeaderAux(f.typ, visited):
+        return true
+    return false
+  of ptkArray:
+    if l.arrayLen <= 0 or l.elemType == nil: return false
+    return tc.hasAnyTypeHeaderAux(l.elemType, visited)
+  else:
+    return false
+
+proc hasAnyTypeHeader*(tc: TypeCache; rawType: PType): bool =
+  var visited = initHashSet[ItemKey]()
+  tc.hasAnyTypeHeaderAux(rawType, visited)
+
 proc findField*(l: PirTypeLayout; sym: PSym; name: string): int =
-  if sym != nil and sym.id in l.fieldById:
-    return l.fieldById[sym.id]
+  if sym != nil:
+    let sk = symKey(sym)
+    if sk in l.fieldById:
+      return l.fieldById[sk]
   let low = name.toLowerAscii()
   if low in l.fieldByName:
     return l.fieldByName[low]
@@ -349,8 +428,9 @@ proc getOrEmitTypeInfo*(tc: TypeCache; rawType: PType): string =
   let k = typeKey(t)
   if k in tc.typeInfos: return tc.typeInfos[k]
 
-  let tname = if t.sym != nil: t.sym.name.s else: "Object_" & $abs(k)
-  let sym = "@__nti_" & sanitizeIdent(tname) & "_" & $abs(k)
+  let ks = itemKeyStr(k)
+  let tname = if t.sym != nil: t.sym.name.s else: "Object_" & ks
+  let sym = "@__nti_" & sanitizeIdent(tname) & "_" & ks
   tc.typeInfos[k] = sym
 
   var baseSym = "0"
@@ -377,7 +457,7 @@ proc getOrEmitPirType*(tc: TypeCache; rawType: PType): string =
   let k = typeKey(t)
   if k in tc.pirTypes:
     return tc.pirTypes[k]
-  let sym = "@__nty_" & $abs(k)
+  let sym = "@__nty_" & itemKeyStr(k)
   if k in tc.visitingPirTypes:
     return sym
   tc.visitingPirTypes[k] = true

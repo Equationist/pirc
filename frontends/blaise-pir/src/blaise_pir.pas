@@ -36,6 +36,7 @@ type
     Abi:         string;
     ObjFormat:   string;
     Pal:         string;
+    RtPal:       string;
     PtrBytes:    Int;
     IsBigEndian: Boolean;
   end;
@@ -131,13 +132,31 @@ begin
   Result := 'pirc';
 end;
 
+function SafeTripleName(const ATriple: string): string;
+var
+  I: Int;
+  B: Byte;
+begin
+  Result := '';
+  for I := 0 to Length(ATriple) - 1 do
+  begin
+    B := ATriple[I];
+    if ((B >= 97) and (B <= 122)) or   { a..z }
+       ((B >= 65) and (B <= 90)) or    { A..Z }
+       ((B >= 48) and (B <= 57)) or    { 0..9 }
+       (B = 95) or (B = 45) then       { _ or - }
+      Result := Result + Copy(ATriple, I, 1)
+    else
+      Result := Result + '_';
+  end;
+end;
+
 function ResolveCCPath: string;
 var
   EnvCC: string;
 begin
   EnvCC := GetEnvironmentVariable('CC');
   if EnvCC <> '' then Exit(EnvCC);
-  if FileExists('/usr/bin/cc') then Exit('/usr/bin/cc');
   Result := 'cc';
 end;
 
@@ -156,6 +175,7 @@ begin
   AInfo.Abi := '';
   AInfo.ObjFormat := '';
   AInfo.Pal := '';
+  AInfo.RtPal := '';
   AInfo.PtrBytes := 8;
   AInfo.IsBigEndian := False;
 
@@ -195,6 +215,8 @@ begin
         AInfo.ObjFormat := AfterPrefix(Line, 'obj_format=')
       else if StartsWithStr(Line, 'pal=') then
         AInfo.Pal := AfterPrefix(Line, 'pal=')
+      else if StartsWithStr(Line, 'rt_pal=') then
+        AInfo.RtPal := AfterPrefix(Line, 'rt_pal=')
       else if StartsWithStr(Line, 'ptr_bytes=') then
       begin
         Val := AfterPrefix(Line, 'ptr_bytes=');
@@ -234,18 +256,26 @@ begin
   end;
 end;
 
-function CompileCObjectIfNeeded(const ASrcC, AObjPath: string;
+function CompileCObjectIfNeeded(const ASrcC, AExtraDep1, AExtraDep2, AObjPath: string;
                                 const AInfo: TPirTargetInfo;
                                 out AErr: string): Boolean;
 var
   Args: TStringList;
-  OutText: string;
+  OutText, TmpObjPath: string;
   RC: Int;
+  ObjAge: Int64;
 begin
   AErr := '';
-  if FileExists(AObjPath) and (FileAge(AObjPath) >= FileAge(ASrcC)) then
-    Exit(True);
+  if FileExists(AObjPath) then
+  begin
+    ObjAge := FileAge(AObjPath);
+    if (ObjAge >= FileAge(ASrcC)) and
+       ((AExtraDep1 = '') or (not FileExists(AExtraDep1)) or (ObjAge >= FileAge(AExtraDep1))) and
+       ((AExtraDep2 = '') or (not FileExists(AExtraDep2)) or (ObjAge >= FileAge(AExtraDep2))) then
+      Exit(True);
+  end;
   ForceDirectories(DirOfPath(AObjPath));
+  TmpObjPath := AObjPath + '.tmp.' + IntToStr(GetProcessID());
   Args := TStringList.Create();
   try
     Args.Add('-std=c99');
@@ -254,15 +284,25 @@ begin
     Args.Add('-c');
     Args.Add(ASrcC);
     Args.Add('-o');
-    Args.Add(AObjPath);
+    Args.Add(TmpObjPath);
     RC := RunCmd(ResolveCCPath(), Args, OutText);
     if RC <> 0 then
     begin
+      DeleteFile(TmpObjPath);
       AErr := 'cc failed compiling ' + ASrcC + ': ' + OutText;
       Exit(False);
     end;
   finally
     Args.Free();
+  end;
+  if not RenameFile(TmpObjPath, AObjPath) then
+  begin
+    DeleteFile(TmpObjPath);
+    if not FileExists(AObjPath) then
+    begin
+      AErr := 'failed to install cached object ' + AObjPath;
+      Exit(False);
+    end;
   end;
   Result := True;
 end;
@@ -285,7 +325,9 @@ var
   Units, UnitIfaces: TObjectList;
   CGObj: TCodeGenPIR;
   CG: ICodeGen;
-  TmpBase, TmpPir, TmpAsm, TmpObj, RtCacheDir, BlaiseRtC, PirRtC, BlaiseRtObj, PirRtObj: string;
+  TmpBase, TmpPir, TmpAsm, TmpObj, RtCacheDir, SafeTriple: string;
+  BlaiseRtC, PirRtC, PirOsC, PirOsH, PirOsInc: string;
+  BlaiseRtObj, PirRtObj, PirOsObj: string;
   Args: TStringList;
   CmdOut, ErrMsg: string;
   TargetDesc: TTargetDesc;
@@ -434,6 +476,30 @@ begin
       TargetDesc.CPU := cpuArm64;
     GTarget := TargetDesc;
 
+    { Inject target OS and CPU conditional symbols into Defines so TLexer and
+      TUnitLoader replace the host-seeded predefines via TLexer.ApplyDefines. }
+    case TargetDesc.OS of
+      osFreeBSD: Defines.Add('FREEBSD');
+      osWindows: Defines.Add('WINDOWS');
+      osMacOS:   Defines.Add('DARWIN');
+    else
+      Defines.Add('LINUX');
+    end;
+    if TargetDesc.OS <> osWindows then
+      Defines.Add('UNIX');
+    if TInfo.Arch = 'aarch64' then
+    begin
+      Defines.Add('CPUARM64');
+      Defines.Add('CPUAARCH64');
+    end
+    else if TInfo.Arch = 'x86_64' then
+    begin
+      Defines.Add('CPUX86_64');
+      Defines.Add('CPUAMD64');
+    end
+    else if TInfo.Arch = 'riscv64' then
+      Defines.Add('CPURISCV64');
+
     { ---- Stage 1: Parse with unmodified upstream Blaise TLexer + TParser ---- }
     SrcSL := TStringList.Create();
     Lexer := nil;
@@ -449,6 +515,8 @@ begin
       Lexer := TLexer.Create(SrcSL.Text, SourceFile);
       if Defines.Count > 0 then
         Lexer.ApplyDefines(Defines);
+      if (TInfo.Arch <> 'aarch64') and (TInfo.Arch <> 'x86_64') then
+        Lexer.ClearCPUDefines();
       Parser := TParser.Create(Lexer);
       IsUnitMode := Parser.IsUnitTopLevel();
       if IsUnitMode then
@@ -686,21 +754,38 @@ begin
       Halt(0);
     end;
 
-    { Native executable link: assemble TmpAsm + link with cached C runtime + pir_rt.c }
+    { Native executable link: assemble TmpAsm + link with cached C runtime + pir_rt.c + PAL }
     if OutputFile = '' then OutputFile := ChangeFileExt(SourceFile, '');
+    if TInfo.RtPal = '' then
+    begin
+      WriteLn(StdErr, 'blaise-pir: pirc --print-target-info returned empty rt_pal for target ', TInfo.Triple);
+      DeleteFile(TmpAsm);
+      Halt(1);
+    end;
+    SafeTriple  := SafeTripleName(TargetTriple);
     RtCacheDir  := JoinPath(FrontendDir, 'build/rt_cache');
     BlaiseRtC   := JoinPath(FrontendDir, 'runtime/blaise_pir_rt.c');
     PirRtC      := JoinPath(RepoRoot, 'runtime/pir_rt.c');
-    BlaiseRtObj := JoinPath(RtCacheDir, 'blaise_pir_rt_' + TargetTriple + '.o');
-    PirRtObj    := JoinPath(RtCacheDir, 'pir_rt_' + TargetTriple + '.o');
+    PirOsC      := JoinPath(RepoRoot, TInfo.RtPal);
+    PirOsH      := JoinPath(RepoRoot, 'runtime/pir_os.h');
+    PirOsInc    := JoinPath(RepoRoot, 'runtime/pir_os_common.inc');
+    BlaiseRtObj := JoinPath(RtCacheDir, 'blaise_pir_rt_' + SafeTriple + '.o');
+    PirRtObj    := JoinPath(RtCacheDir, 'pir_rt_' + SafeTriple + '.o');
+    PirOsObj    := JoinPath(RtCacheDir, 'pir_os_' + SafeTriple + '.o');
 
-    if not CompileCObjectIfNeeded(BlaiseRtC, BlaiseRtObj, TInfo, ErrMsg) then
+    if not CompileCObjectIfNeeded(BlaiseRtC, JoinPath(RepoRoot, 'frontends/common/pir_rt_common.h'), PirOsH, BlaiseRtObj, TInfo, ErrMsg) then
     begin
       WriteLn(StdErr, ErrMsg);
       DeleteFile(TmpAsm);
       Halt(1);
     end;
-    if not CompileCObjectIfNeeded(PirRtC, PirRtObj, TInfo, ErrMsg) then
+    if not CompileCObjectIfNeeded(PirRtC, '', '', PirRtObj, TInfo, ErrMsg) then
+    begin
+      WriteLn(StdErr, ErrMsg);
+      DeleteFile(TmpAsm);
+      Halt(1);
+    end;
+    if not CompileCObjectIfNeeded(PirOsC, PirOsH, PirOsInc, PirOsObj, TInfo, ErrMsg) then
     begin
       WriteLn(StdErr, ErrMsg);
       DeleteFile(TmpAsm);
@@ -713,7 +798,11 @@ begin
       Args.Add(TmpAsm);
       Args.Add(BlaiseRtObj);
       Args.Add(PirRtObj);
-      Args.Add('-lm');
+      Args.Add(PirOsObj);
+      if TInfo.Pal = 'posix' then
+        Args.Add('-lpthread');
+      if (TInfo.Pal <> 'win32') and (TInfo.Pal <> 'baremetal') and (TInfo.Pal <> 'uefi') then
+        Args.Add('-lm');
       for I := 0 to ExtraLibs.Count - 1 do
         if not SameText(ExtraLibs.Strings[I], 'c') then
           Args.Add('-l' + ExtraLibs.Strings[I]);

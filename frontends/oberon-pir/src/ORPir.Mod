@@ -1,9 +1,9 @@
 MODULE ORPir;
 (* Copyright (c) 2026 Ummon Karpe *)
 (* SPDX-License-Identifier: MIT *)
-(* Unix CLI driver for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
+(* Portable CLI driver for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
    Usage:
-     oberon-pir [--target=<triple>] [-I <dir>]... [--out-dir <dir>]
+     oberon-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]
                 [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>
 *)
   IMPORT ORRT, Args, Files, ORL, ORP;
@@ -11,9 +11,9 @@ MODULE ORPir;
   TYPE Str1024 = ARRAY 1024 OF CHAR;
 
   VAR
-    argc, i: INTEGER;
-    arg, val, inFile, outFile: Str1024;
-    emitMain, writeSym, symOnly, noSym, hasOut, endOpts, ok: BOOLEAN;
+    argc, i, ptrSizeOverride: INTEGER;
+    arg, val, inFile, outFile, targetArg: Str1024;
+    emitMain, writeSym, symOnly, noSym, hasOut, hasTarget, endOpts, ok: BOOLEAN;
 
   PROCEDURE StrEq(a, b: ARRAY OF CHAR): BOOLEAN;
     VAR k: INTEGER; eq: BOOLEAN;
@@ -74,12 +74,42 @@ MODULE ORPir;
     END
   END GetArgChecked;
 
-  PROCEDURE ApplyTarget(t: ARRAY OF CHAR);
+  PROCEDURE ParsePtrSize(s: ARRAY OF CHAR): INTEGER;
+    VAR sz: INTEGER;
+  BEGIN sz := 0;
+    IF StrEq(s, "2") THEN sz := 2
+    ELSIF StrEq(s, "4") THEN sz := 4
+    ELSIF StrEq(s, "8") THEN sz := 8
+    ELSE Fail2("invalid pointer size (expected 2, 4, or 8): ", s)
+    END ;
+    RETURN sz
+  END ParsePtrSize;
+
+  PROCEDURE SetTargetArg(t: ARRAY OF CHAR);
   BEGIN
-    IF ~ORL.SetTarget(t) THEN
+    IF t[0] = 0X THEN
       Fail2("invalid or unsupported target: ", t)
-    END
-  END ApplyTarget;
+    END ;
+    SubStr(t, 0, targetArg);
+    hasTarget := TRUE
+  END SetTargetArg;
+
+  PROCEDURE IsPathSep(ch: CHAR): BOOLEAN;
+  BEGIN
+    RETURN (ch = "/") OR (ch = "\")
+  END IsPathSep;
+
+  PROCEDURE HasDrivePrefix(s: ARRAY OF CHAR): BOOLEAN;
+    VAR ch: CHAR; res: BOOLEAN;
+  BEGIN res := FALSE;
+    IF (LEN(s) >= 2) & (s[0] # 0X) & (s[1] = ":") THEN
+      ch := s[0];
+      IF ((ch >= "A") & (ch <= "Z")) OR ((ch >= "a") & (ch <= "z")) THEN
+        res := TRUE
+      END
+    END ;
+    RETURN res
+  END HasDrivePrefix;
 
   PROCEDURE SetInputFile(path: ARRAY OF CHAR);
   BEGIN
@@ -97,8 +127,11 @@ MODULE ORPir;
       res: BOOLEAN;
   BEGIN
     k := 0; baseStart := 0; dot := -1;
+    IF HasDrivePrefix(src) THEN
+      baseStart := 2; k := 2
+    END ;
     WHILE (k < LEN(src)) & (src[k] # 0X) DO
-      IF src[k] = "/" THEN
+      IF IsPathSep(src[k]) THEN
         baseStart := k + 1;
         dot := -1
       ELSIF (src[k] = ".") & (k > baseStart) THEN
@@ -123,7 +156,7 @@ MODULE ORPir;
 
   PROCEDURE Usage;
   BEGIN
-    ORRT.WriteErrStr("Usage: oberon-pir [--target=<triple>] [-I <dir>]... [--out-dir <dir>]");
+    ORRT.WriteErrStr("Usage: oberon-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]");
     ORRT.WriteErrLn;
     ORRT.WriteErrStr("                  [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>");
     ORRT.WriteErrLn
@@ -132,11 +165,14 @@ MODULE ORPir;
 BEGIN
   inFile[0] := 0X;
   outFile[0] := 0X;
+  targetArg[0] := 0X;
+  ptrSizeOverride := 0;
   emitMain := FALSE;
   writeSym := TRUE;
   symOnly := FALSE;
   noSym := FALSE;
   hasOut := FALSE;
+  hasTarget := FALSE;
   endOpts := FALSE;
   Files.ClearSearchPaths;
   Files.SetOutDir("");
@@ -182,12 +218,20 @@ BEGIN
         Fail("missing argument for -o")
       END
     ELSIF StartsWith(arg, "--target=") THEN
-      SubStr(arg, 9, val); ApplyTarget(val)
+      SubStr(arg, 9, val); SetTargetArg(val)
     ELSIF StrEq(arg, "--target") THEN
       IF i + 1 < argc THEN
-        INC(i); GetArgChecked(i, val); ApplyTarget(val)
+        INC(i); GetArgChecked(i, val); SetTargetArg(val)
       ELSE
         Fail("missing argument for --target")
+      END
+    ELSIF StartsWith(arg, "--ptr-size=") THEN
+      SubStr(arg, 11, val); ptrSizeOverride := ParsePtrSize(val)
+    ELSIF StrEq(arg, "--ptr-size") THEN
+      IF i + 1 < argc THEN
+        INC(i); GetArgChecked(i, val); ptrSizeOverride := ParsePtrSize(val)
+      ELSE
+        Fail("missing argument for --ptr-size")
       END
     ELSIF arg[0] # "-" THEN
       SetInputFile(arg)
@@ -195,6 +239,16 @@ BEGIN
       Fail2("unknown option: ", arg)
     END ;
     INC(i)
+  END ;
+
+  IF hasTarget THEN
+    IF ~ORL.SetTargetWithPtrSize(targetArg, ptrSizeOverride) THEN
+      Fail2("invalid or unsupported target: ", targetArg)
+    END
+  ELSIF ptrSizeOverride # 0 THEN
+    IF ~ORL.SetPtrSize(ptrSizeOverride) THEN
+      Fail("invalid pointer size")
+    END
   END ;
 
   IF symOnly & noSym THEN

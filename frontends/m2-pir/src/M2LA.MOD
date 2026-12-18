@@ -5,7 +5,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   FROM FileSystem IMPORT File, Response, Close, WriteBytes;
   FROM FileUtil IMPORT ExtLookup;
   FROM M2DA IMPORT ObjPtr, StrPtr, ParPtr, StrForm, ObjClass,
-                   PtrSize, notyp, TypeAlign, MaxInt;
+                   PtrSize, TargetAlign, notyp, TypeAlign, MaxInt;
   FROM M2SA IMPORT Mark, IdBuf, curLine;
   IMPORT M2RT;
 
@@ -32,6 +32,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   VAR targetTriple: ARRAY [0..63] OF CHAR;
       srcFile: ARRAY [0..255] OF CHAR;
       dbgEnabled: BOOLEAN;
+      ptrSizeExplicit, ptrAlignExplicit: BOOLEAN;
       declBuf, dataBuf, codeBuf, hdrBuf, entryBuf, funcBuf, topBuf, dbgBuf: TextBuf;
       inEntry: BOOLEAN;
       nextStr: INTEGER;
@@ -242,38 +243,66 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     IF i <= hd THEN dst[i] := 0C END;
   END CopyName;
 
+  PROCEDURE SetPtrSize(bytes: INTEGER);
+  BEGIN
+    IF (bytes = 2) OR (bytes = 4) OR (bytes = 8) THEN
+      PtrSize := bytes;
+      ptrSizeExplicit := TRUE;
+      IF NOT ptrAlignExplicit THEN
+        TargetAlign := bytes;
+      END;
+    END;
+  END SetPtrSize;
+
+  PROCEDURE SetPtrAlign(align: INTEGER);
+  BEGIN
+    IF (align = 1) OR (align = 2) OR (align = 4) OR (align = 8) THEN
+      TargetAlign := align;
+      ptrAlignExplicit := TRUE;
+    END;
+  END SetPtrAlign;
+
   PROCEDURE SetTarget(triple: ARRAY OF CHAR);
   BEGIN
     CopyName(triple, targetTriple);
     IF (triple[0] = 0C) OR StrEq(triple, "generic") THEN
-      (* Keep current/default PtrSize *)
-    ELSIF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
-          StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") OR
-          StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") OR
-          StartsWith(triple, "z80") OR StartsWith(triple, "zilog80") OR
-          StartsWith(triple, "stm8") OR StartsWith(triple, "mos") OR
-          StartsWith(triple, "6502") OR StartsWith(triple, "65c02") OR
-          StartsWith(triple, "w65c02") OR StartsWith(triple, "65816") OR
-          StartsWith(triple, "w65816") OR StartsWith(triple, "65c816") THEN
-      PtrSize := 2;
-    ELSIF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
-          StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR
-          StartsWith(triple, "riscv64") OR StartsWith(triple, "powerpc64") OR
-          StartsWith(triple, "ppc64") OR StartsWith(triple, "s390x") OR
-          StartsWith(triple, "loongarch64") OR StartsWith(triple, "sparc64") OR
-          StartsWith(triple, "sparcv9") OR StartsWith(triple, "mips64") OR
-          StartsWith(triple, "wasm64") THEN
-      PtrSize := 8;
-    ELSIF StartsWith(triple, "i386") OR StartsWith(triple, "i486") OR
-          StartsWith(triple, "i586") OR StartsWith(triple, "i686") OR
-          StartsWith(triple, "x86") OR StartsWith(triple, "arm") OR
-          StartsWith(triple, "thumb") OR StartsWith(triple, "riscv32") OR
-          StartsWith(triple, "rv32") OR StartsWith(triple, "wasm32") OR
-          StartsWith(triple, "mips") OR StartsWith(triple, "powerpc") OR
-          StartsWith(triple, "ppc") OR StartsWith(triple, "sparc") OR
-          StartsWith(triple, "m68k") OR StartsWith(triple, "xtensa") OR
-          StartsWith(triple, "loongarch32") THEN
-      PtrSize := 4;
+      (* Keep current/default PtrSize and TargetAlign *)
+    ELSIF NOT ptrSizeExplicit THEN
+      IF StartsWith(triple, "avr") OR StartsWith(triple, "msp430") OR
+         StartsWith(triple, "pic1") OR StartsWith(triple, "i8051") OR
+         StartsWith(triple, "mcs51") OR StartsWith(triple, "8051") OR
+         StartsWith(triple, "z80") OR StartsWith(triple, "zilog80") OR
+         StartsWith(triple, "stm8") OR StartsWith(triple, "mos") OR
+         StartsWith(triple, "6502") OR StartsWith(triple, "65c02") OR
+         StartsWith(triple, "w65c02") OR StartsWith(triple, "65816") OR
+         StartsWith(triple, "w65816") OR StartsWith(triple, "65c816") THEN
+        PtrSize := 2;
+      ELSIF StartsWith(triple, "x86_64") OR StartsWith(triple, "amd64") OR
+            StartsWith(triple, "aarch64") OR StartsWith(triple, "arm64") OR
+            StartsWith(triple, "riscv64") OR StartsWith(triple, "powerpc64") OR
+            StartsWith(triple, "ppc64") OR StartsWith(triple, "s390x") OR
+            StartsWith(triple, "loongarch64") OR StartsWith(triple, "sparc64") OR
+            StartsWith(triple, "sparcv9") OR StartsWith(triple, "mips64") OR
+            StartsWith(triple, "wasm64") THEN
+        PtrSize := 8;
+      ELSIF StartsWith(triple, "i386") OR StartsWith(triple, "i486") OR
+            StartsWith(triple, "i586") OR StartsWith(triple, "i686") OR
+            StartsWith(triple, "x86") OR StartsWith(triple, "arm") OR
+            StartsWith(triple, "thumb") OR StartsWith(triple, "riscv32") OR
+            StartsWith(triple, "rv32") OR StartsWith(triple, "wasm32") OR
+            StartsWith(triple, "mips") OR StartsWith(triple, "powerpc") OR
+            StartsWith(triple, "ppc") OR StartsWith(triple, "sparc") OR
+            StartsWith(triple, "m68k") OR StartsWith(triple, "xtensa") OR
+            StartsWith(triple, "loongarch32") THEN
+        PtrSize := 4;
+      END;
+    END;
+    IF NOT ptrAlignExplicit THEN
+      IF StartsWith(triple, "avr") THEN
+        TargetAlign := 1;
+      ELSE
+        TargetAlign := PtrSize;
+      END;
     END;
   END SetTarget;
 
@@ -720,6 +749,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
   PROCEDURE AllocFrame(sz, align: INTEGER): INTEGER;
     VAR off, endOff, a, s: LONGINT;
   BEGIN
+    IF (TargetAlign > 0) & (align > TargetAlign) THEN align := TargetAlign END;
     IF align < 1 THEN align := 1 END;
     IF sz < 1 THEN sz := 1 END;
     a := LONG(align);
@@ -1064,7 +1094,7 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
 
   PROCEDURE EndFunc(hasRet: BOOLEAN; retTyp: StrPtr);
     VAR rty: ARRAY [0..15] OF CHAR;
-        falign: INTEGER;
+        falign, palign: INTEGER;
         fa, fsz: LONGINT;
   BEGIN
     IF NOT inFunc THEN RETURN END;
@@ -1083,8 +1113,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
       END;
       BufCh(funcBuf, 12C);
     END;
-    falign := PtrSize;
-    IF falign < 8 THEN falign := 8 END;
+    falign := TargetAlign;
+    IF falign < 1 THEN falign := 1 END;
     fa := LONG(falign);
     fsz := ((curFrameSz + fa - 1D) DIV fa) * fa;
     IF fsz < fa THEN fsz := fa END;
@@ -1097,8 +1127,10 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     BufInt(codeBuf, falign);
     BufCh(codeBuf, 12C);
     IF curIsNested THEN
+      palign := PtrSize;
+      IF palign > falign THEN palign := falign END;
       BufStr(codeBuf, "    store.ptr %sl, %fp, align ");
-      BufInt(codeBuf, PtrSize);
+      BufInt(codeBuf, palign);
       BufCh(codeBuf, 12C);
     END;
     IF dbgEnabled THEN
@@ -1258,7 +1290,8 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     VAR out: File;
         ok: BOOLEAN;
         mainM: ObjPtr;
-        gsz: LONGINT;
+        galign: INTEGER;
+        ga, gsz: LONGINT;
   BEGIN
     ExtLookup(out, outPath, TRUE, ok);
     IF NOT ok THEN
@@ -1331,14 +1364,18 @@ IMPLEMENTATION MODULE M2LA; (* HS 20.5.85 / 29.2.92 *)
     (* 4. Module global data block & init guard *)
     BufReset(topBuf);
     BufCh(topBuf, 12C);
+    galign := TargetAlign;
+    IF galign < 1 THEN galign := 1 END;
+    ga := LONG(galign);
     gsz := LONG(datasize);
-    IF gsz < 8D THEN gsz := 8D END;
-    gsz := ((gsz + 7D) DIV 8D) * 8D;
+    IF gsz < ga THEN gsz := ga END;
+    gsz := ((gsz + ga - 1D) DIV ga) * ga;
     BufStr(topBuf, ".data export ");
     BufModGlobalSym(topBuf, mainM);
     BufStr(topBuf, ", array(");
     BufLong(topBuf, gsz);
-    BufStr(topBuf, ", i8), align 8");
+    BufStr(topBuf, ", i8), align ");
+    BufInt(topBuf, galign);
     BufCh(topBuf, 12C);
     BufStr(topBuf, "    .zero");
     BufCh(topBuf, 12C);
@@ -1401,8 +1438,11 @@ BEGIN
   BufInit(dbgBuf);
   InitTables;
   dbgEnabled := FALSE;
+  ptrSizeExplicit := FALSE;
+  ptrAlignExplicit := FALSE;
   srcFile[0] := 0C;
   targetTriple[0] := 0C;
   PtrSize := 8;
+  TargetAlign := 8;
   InitM2LM;
 END M2LA. (* Copyright Departement Informatik, ETH Zuerich, Switzerland, 1992 *)

@@ -3,9 +3,21 @@
 
 ## PIR v1.0.0 HIR multi-stream emitter for nim-pir.
 
-import std/[strutils, tables, sets, math]
+import std/[strutils, tables, sets]
 
 type
+  PirTargetInfo* = object
+    triple*: string
+    arch*: string
+    os*: string
+    abi*: string
+    objFormat*: string
+    pal*: string
+    rtPal*: string
+    rtArch*: string
+    ptrBytes*: int
+    bigEndian*: bool
+
   PirFuncFrame* = object
     header*: string
     dbgScope*: string
@@ -33,26 +45,12 @@ type
     dbgCounter*: int
     dbgCuEmitted*: bool
 
-proc newPirWriter*(triple: string): PirWriter =
-  var ptrB = 8
-  if triple.startsWith("avr") or triple.startsWith("msp430") or
-     triple.startsWith("i8051") or triple.startsWith("pic"):
-    ptrB = 2
-  elif triple.startsWith("i386") or triple.startsWith("arm-") or
-       triple.startsWith("armv") or triple.startsWith("thumb") or
-       triple.startsWith("riscv32") or triple.startsWith("powerpc-") or
-       triple.startsWith("m68k") or triple.startsWith("sparc-") or
-       triple.startsWith("mips-") or triple.startsWith("mipsel") or
-       triple.startsWith("xtensa"):
-    ptrB = 4
-  let be = triple.startsWith("s390x") or triple.startsWith("m68k") or
-           triple.startsWith("sparc") or triple.startsWith("powerpc-") or
-           triple.startsWith("powerpc64-") or triple.startsWith("mips-") or
-           triple.startsWith("mips64-")
+proc newPirWriter*(tinfo: PirTargetInfo): PirWriter =
+  let ptrB = if tinfo.ptrBytes in {2, 4, 8}: tinfo.ptrBytes else: 8
   result = PirWriter(
-    targetTriple: triple,
+    targetTriple: tinfo.triple,
     ptrBytes: ptrB,
-    bigEndian: be,
+    bigEndian: tinfo.bigEndian,
     declOnce: initHashSet[string](),
     cstrInterns: initTable[string, string](),
     nimStrInterns: initTable[string, string](),
@@ -62,7 +60,7 @@ proc newPirWriter*(triple: string): PirWriter =
     dbgCounter: 0,
     dbgCuEmitted: false
   )
-  result.headerBuf.add(".target \"" & triple & "\"\n")
+  result.headerBuf.add(".target \"" & tinfo.triple & "\"\n")
 
 proc ptrIntTy*(w: PirWriter): string {.inline.} =
   if w.ptrBytes == 8: "i64"
@@ -103,8 +101,11 @@ proc pirEscapeBytes*(s: string): string =
   result.add('"')
 
 proc pirSym*(s: string): string =
-  if s.len > 0 and s[0] == '@': return s
-  var bare = s.len > 0 and s[0] in {'a'..'z', 'A'..'Z', '_'}
+  if s.len == 0: return "@_anon"
+  if s[0] == '@':
+    if s.len == 1 or s == "@\"\"": return "@_anon"
+    return s
+  var bare = s[0] in {'a'..'z', 'A'..'Z', '_'}
   if bare:
     for i in 1..<s.len:
       if s[i] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}:

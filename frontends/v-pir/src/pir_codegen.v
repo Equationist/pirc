@@ -3,6 +3,7 @@
 
 module main
 
+import math
 import os
 import strings
 import v.flat
@@ -12,21 +13,24 @@ import v.token
 // PirCodegen lowers a v.ssa.Module into verified PIR v1.0.0 HIR text.
 struct PirCodegen {
 mut:
-	m         &ssa.Module   = unsafe { nil }
-	ast       &flat.FlatAst = unsafe { nil }
-	target    string
-	ptr_bytes int = 8
-	debug     bool
+	m             &ssa.Module   = unsafe { nil }
+	ast           &flat.FlatAst = unsafe { nil }
+	target        string
+	ptr_bytes     int = 8
+	is_big_endian bool
+	debug         bool
 
 	types PirTypeRegistry
 
 	// Function symbol resolution
-	fn_pir_sym     map[int]string // fid -> raw PIR symbol name (without @)
-	fn_is_extern   map[int]bool   // fid -> emitted as extern func
-	fn_has_c_int_r map[int]bool   // fid -> extern returns C i32 (v.ssa sees i64)
-	fn_var_fixed   map[int]int    // fid -> fixed param count if variadic, else -1
-	defined_syms   map[string]bool
-	extern_decls   map[string]string // raw sym -> PIR extern decl line
+	fn_pir_sym         map[int]string // fid -> raw PIR symbol name (without @)
+	fn_is_extern       map[int]bool   // fid -> emitted as extern func
+	fn_has_c_int_r     map[int]bool   // fid -> extern returns C i32 (v.ssa sees i64)
+	fn_var_fixed       map[int]int    // fid -> fixed param count if variadic, else -1
+	defined_syms       map[string]bool
+	user_main_bare_fns map[string]bool // bare user fn names in `module main` (not exported)
+	main_mod_fids      map[int]bool    // defined Function IDs belonging to `module main`
+	extern_decls       map[string]string // raw sym -> PIR extern decl line
 	extern_order   []string
 	need_calloc       bool
 	need_fmod         bool
@@ -77,20 +81,23 @@ mut:
 	fn_body        PirWriter
 }
 
-fn PirCodegen.new(m &ssa.Module, ast &flat.FlatAst, target string, ptr_bytes int, debug bool) PirCodegen {
+fn PirCodegen.new(m &ssa.Module, ast &flat.FlatAst, target string, ptr_bytes int, is_big_endian bool, debug bool) PirCodegen {
 	return PirCodegen{
-		m:              m
-		ast:            ast
-		target:         target
-		ptr_bytes:      ptr_bytes
-		debug:          debug
+		m:             m
+		ast:           ast
+		target:        target
+		ptr_bytes:     ptr_bytes
+		is_big_endian: is_big_endian
+		debug:         debug
 		types:          PirTypeRegistry.new(m, ptr_bytes)
 		fn_pir_sym:     map[int]string{}
 		fn_is_extern:   map[int]bool{}
 		fn_has_c_int_r: map[int]bool{}
 		fn_var_fixed:   map[int]int{}
-		defined_syms:   map[string]bool{}
-		extern_decls:      map[string]string{}
+		defined_syms:       map[string]bool{}
+		user_main_bare_fns: map[string]bool{}
+		main_mod_fids:      map[int]bool{}
+		extern_decls:       map[string]string{}
 		need_poll_helpers: map[string]bool{}
 		global_pir_sym:    map[string]string{}
 		cstr_syms:      map[string]string{}
@@ -125,13 +132,33 @@ fn (g &PirCodegen) blk_label(bid int) string {
 	return 'b${bid}'
 }
 
+fn (g &PirCodegen) c_libc_sig(sym string) ?CLibcSig {
+	return lookup_c_libc_sig(sym, g.types.iptr_type(), g.target.contains('darwin'))
+}
+
 // resolve_all_functions determines symbol names, extern status, and ABI overrides
 // for every function in the SSA module.
 fn (mut g PirCodegen) resolve_all_functions() {
+	mut exported_c_syms := map[string]bool{}
+	for _, alias in g.m.export_aliases {
+		if alias.len > 0 {
+			exported_c_syms[alias] = true
+		}
+	}
 	// Pass 1: record all defined (non-extern, non-empty) V functions.
+	// Namespace non-exported V functions with `__vfn_` so user functions in
+	// `module main` (e.g. `fn write`, `fn close`) never collide with or hijack C libc externs.
 	for fid, f in g.m.funcs {
 		if !f.is_c_extern && f.blocks.len > 0 {
-			sym := if f.name == 'main' { '__v_main' } else { f.name }
+			sym := if f.name == 'main' {
+				'__v_main'
+			} else if alias := g.m.export_aliases[f.name] {
+				alias
+			} else if f.name.len == 0 {
+				'__vfn_anon_${fid}'
+			} else {
+				'__vfn_${f.name}'
+			}
 			g.fn_pir_sym[fid] = sym
 			g.fn_is_extern[fid] = false
 			g.fn_has_c_int_r[fid] = false
@@ -146,12 +173,15 @@ fn (mut g PirCodegen) resolve_all_functions() {
 		}
 		mut c_name := f.name
 		if mapped := g.m.export_c_names[c_name] {
-			// Freestanding exported V function overrides libc name.
-			g.fn_pir_sym[fid] = mapped
-			g.fn_is_extern[fid] = false
-			g.fn_has_c_int_r[fid] = false
-			g.fn_var_fixed[fid] = -1
-			continue
+			if mid := g.m.func_index[mapped] {
+				if mid_sym := g.fn_pir_sym[mid] {
+					g.fn_pir_sym[fid] = mid_sym
+					g.fn_is_extern[fid] = false
+					g.fn_has_c_int_r[fid] = false
+					g.fn_var_fixed[fid] = -1
+					continue
+				}
+			}
 		}
 		if mapped_sym := g.m.c_extern_symbols[c_name] {
 			c_name = mapped_sym
@@ -163,7 +193,18 @@ fn (mut g PirCodegen) resolve_all_functions() {
 		} else if c_name == 'v_native_tls_free' {
 			c_name = 'free'
 		}
-		if c_name in g.defined_syms {
+		if mapped := g.m.export_c_names[c_name] {
+			if mid := g.m.func_index[mapped] {
+				if mid_sym := g.fn_pir_sym[mid] {
+					g.fn_pir_sym[fid] = mid_sym
+					g.fn_is_extern[fid] = false
+					g.fn_has_c_int_r[fid] = false
+					g.fn_var_fixed[fid] = -1
+					continue
+				}
+			}
+		}
+		if c_name in exported_c_syms && c_name in g.defined_syms {
 			g.fn_pir_sym[fid] = c_name
 			g.fn_is_extern[fid] = false
 			g.fn_has_c_int_r[fid] = false
@@ -174,11 +215,84 @@ fn (mut g PirCodegen) resolve_all_functions() {
 		g.fn_is_extern[fid] = true
 		// Check whether v.ssa registered this C int-returning function with i64.
 		ret_is_i64 := g.types.is_int(f.typ) && g.types.int_bits(f.typ) == 64
-		g.fn_has_c_int_r[fid] = ret_is_i64 && is_known_c_int_return_libc(c_name)
-		if f.is_variadic {
-			g.fn_var_fixed[fid] = f.variadic_start
+		if csig := g.c_libc_sig(c_name) {
+			g.fn_has_c_int_r[fid] = ret_is_i64 && csig.returns_c_int
+			if f.is_variadic {
+				g.fn_var_fixed[fid] = f.variadic_start
+			} else {
+				g.fn_var_fixed[fid] = csig.variadic_fixed()
+			}
 		} else {
-			g.fn_var_fixed[fid] = known_c_variadic_fixed_count(c_name)
+			g.fn_has_c_int_r[fid] = false
+			g.fn_var_fixed[fid] = if f.is_variadic { f.variadic_start } else { -1 }
+		}
+	}
+
+	// Pass 3: identify user `module main` functions so upstream v.ssa synthetic
+	// runtime helpers (e.g. `v_os_execute_capture_start` calling `b.fn_ids['close']`)
+	// resolve to `C.<name>` instead of accidentally calling a user `module main` function.
+	if g.ast != unsafe { nil } {
+		mut main_fn_names := map[string]bool{}
+		mut main_file_ids := map[int]bool{}
+		mut cur_mod := 'main'
+		for ni, node in g.ast.nodes {
+			match node.kind {
+				.file {
+					cur_mod = 'main'
+				}
+				.module_decl {
+					if node.value.len > 0 {
+						cur_mod = node.value
+					}
+				}
+				.fn_decl {
+					if cur_mod == 'main' && node.value.len > 0 {
+						main_fn_names[node.value] = true
+						if node.pos.id > 0 {
+							main_file_ids[int(node.pos.id)] = true
+						}
+						if ni >= g.ast.user_code_start && node.value != 'main'
+							&& node.value !in g.m.export_aliases && !node.value.contains('.') {
+							g.user_main_bare_fns[node.value] = true
+						}
+					}
+				}
+				else {}
+			}
+		}
+		if g.user_main_bare_fns.len > 0 {
+			for fid, f in g.m.funcs {
+				if f.is_c_extern || f.blocks.len == 0 {
+					continue
+				}
+				if f.name == 'main' || f.name in main_fn_names || f.name.starts_with('main.') {
+					g.main_mod_fids[fid] = true
+					continue
+				}
+				mut in_main := false
+				for bid in f.blocks {
+					if bid < 0 || bid >= g.m.blocks.len {
+						continue
+					}
+					for vid in g.m.blocks[bid].instrs {
+						if vid <= 0 || vid >= g.m.values.len
+							|| g.m.values[vid].kind != .instruction {
+							continue
+						}
+						ins := g.m.instrs[g.m.values[vid].index]
+						if ins.pos.id > 0 && int(ins.pos.id) in main_file_ids {
+							in_main = true
+							break
+						}
+					}
+					if in_main {
+						break
+					}
+				}
+				if in_main {
+					g.main_mod_fids[fid] = true
+				}
+			}
 		}
 	}
 }
@@ -236,7 +350,7 @@ fn (g &PirCodegen) collect_reachable_functions() []int {
 					}
 					v := g.m.values[op_id]
 					if v.kind == .func_ref {
-						target_fid := g.resolve_func_ref_id(v)
+						target_fid := g.resolve_func_ref_in_fn(fid, v)
 						if target_fid >= 0 && target_fid !in reached {
 							worklist << target_fid
 						}
@@ -263,6 +377,13 @@ fn (g &PirCodegen) resolve_func_ref_id(v ssa.Value) int {
 				return mid
 			}
 		}
+		if f.name.starts_with('C.') {
+			if mapped := g.m.export_c_names[f.name[2..]] {
+				if mid := g.m.func_index[mapped] {
+					return mid
+				}
+			}
+		}
 		return v.index
 	}
 	if mapped := g.m.export_c_names[v.name] {
@@ -270,10 +391,31 @@ fn (g &PirCodegen) resolve_func_ref_id(v ssa.Value) int {
 			return mid
 		}
 	}
+	if v.name.starts_with('C.') {
+		if mapped := g.m.export_c_names[v.name[2..]] {
+			if mid := g.m.func_index[mapped] {
+				return mid
+			}
+		}
+	}
 	if fid := g.m.func_index[v.name] {
 		return fid
 	}
 	return -1
+}
+
+fn (g &PirCodegen) resolve_func_ref_in_fn(caller_fid int, v ssa.Value) int {
+	fid := g.resolve_func_ref_id(v)
+	if fid >= 0 && fid < g.m.funcs.len && g.user_main_bare_fns.len > 0 && caller_fid >= 0
+		&& caller_fid !in g.main_mod_fids {
+		tf := g.m.funcs[fid]
+		if !tf.is_c_extern && tf.blocks.len > 0 && tf.name in g.user_main_bare_fns {
+			if c_fid := g.m.func_index['C.${tf.name}'] {
+				return c_fid
+			}
+		}
+	}
+	return fid
 }
 
 // ensure_cstr interns a C NUL-terminated string literal and returns its PIR @symbol.
@@ -437,11 +579,19 @@ fn (mut g PirCodegen) collect_and_emit_globals() {
 		} else if gv.initial_value != 0 {
 			if !g.types.is_aggregate(gv.typ) && g.types.is_int(gv.typ) {
 				ty_str := g.types.pir_scalar(gv.typ)
-				g.global_decls << '${dir} ${pir_sym(sym)}, ${ty_str}, align ${align}\n    .${ty_str} ${gv.initial_value}\n.enddata'
+				val_str := format_int_for_pir(gv.initial_value, ty_str, !g.types.is_unsigned(gv.typ))
+				g.global_decls << '${dir} ${pir_sym(sym)}, ${ty_str}, align ${align}\n    .${ty_str} ${val_str}\n.enddata'
 			} else {
 				mut bytes := []u8{len: if size < 8 { size } else { 8 }}
-				for bi in 0 .. bytes.len {
-					bytes[bi] = u8(u64(gv.initial_value) >> (bi * 8))
+				if !g.is_big_endian {
+					for bi in 0 .. bytes.len {
+						bytes[bi] = u8(u64(gv.initial_value) >> (bi * 8))
+					}
+				} else {
+					for bi in 0 .. bytes.len {
+						shift := (bytes.len - 1 - bi) * 8
+						bytes[bi] = u8(u64(gv.initial_value) >> shift)
+					}
 				}
 				mut gb := strings.new_builder(128)
 				gb.writeln('${dir} ${pir_sym(sym)}, align ${align}')
@@ -494,34 +644,6 @@ fn (mut g PirCodegen) register_extern_decl(sym string, param_specs []string, ret
 	g.extern_order << sym
 }
 
-// canonical_libc_sig returns (params, ret, ret_ext, is_variadic, ok) for core libc symbols whose
-// exact C signature is required by pirc (e.g. memory intrinsic lowering) or variadic ABI.
-fn (g &PirCodegen) canonical_libc_sig(sym string) ([]string, string, string, bool, bool) {
-	iptr_t := g.types.iptr_type()
-	return match sym {
-		'memcpy', 'memmove' { ['ptr', 'ptr', iptr_t], 'ptr', '', false, true }
-		'memset' { ['ptr', 'i32 signext', iptr_t], 'ptr', '', false, true }
-		'memcmp' { ['ptr', 'ptr', iptr_t], 'i32', 'signext', false, true }
-		'malloc' { [iptr_t], 'ptr', '', false, true }
-		'calloc' { [iptr_t, iptr_t], 'ptr', '', false, true }
-		'realloc' { ['ptr', iptr_t], 'ptr', '', false, true }
-		'free' { ['ptr'], 'void', '', false, true }
-		'exit', '_exit' { ['i32 signext'], 'void', '', false, true }
-		'abort' { []string{}, 'void', '', false, true }
-		'write', 'read' { ['i32 signext', 'ptr', iptr_t], iptr_t, '', false, true }
-		'strlen' { ['ptr'], iptr_t, '', false, true }
-		'strcmp' { ['ptr', 'ptr'], 'i32', 'signext', false, true }
-		'strncmp' { ['ptr', 'ptr', iptr_t], 'i32', 'signext', false, true }
-		'printf' { ['ptr'], 'i32', 'signext', true, true }
-		'fprintf' { ['ptr', 'ptr'], 'i32', 'signext', true, true }
-		'sprintf' { ['ptr', 'ptr'], 'i32', 'signext', true, true }
-		'snprintf' { ['ptr', iptr_t, 'ptr'], 'i32', 'signext', true, true }
-		'open' { ['ptr', 'i32 signext'], 'i32', 'signext', true, true }
-		'v_os_fd_poll_revents', 'v_cmdexec_poll_revents' { ['i32 signext', 'i16 signext'], 'i16', 'signext', false, true }
-		else { []string{}, '', '', false, false }
-	}
-}
-
 // func_signature_parts builds the PIR parameter specification list, return type,
 // return extension attribute (`signext`/`zeroext`), and variadic flag for fid.
 fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, string, bool) {
@@ -558,10 +680,12 @@ fn (mut g PirCodegen) func_signature_parts(fid int) ([]string, string, string, b
 			mut pty := g.types.pir_scalar(ptid)
 			mut ext := g.types.pir_int_ext_attr(ptid, pty)
 			if is_ext {
-				ov, ov_ext := c_libc_param_override(c_sym, pi)
-				if ov.len > 0 {
-					pty = ov
-					ext = ov_ext
+				if csig := g.c_libc_sig(c_sym) {
+					ov, ov_ext := csig.param_override(pi)
+					if ov.len > 0 {
+						pty = ov
+						ext = ov_ext
+					}
 				}
 			}
 			params << format_param_with_ext(pty, ext)
@@ -601,7 +725,14 @@ fn (mut g PirCodegen) emit_module() !string {
 	// (`v_os_fd_poll_revents` / `v_cmdexec_poll_revents`) if referenced.
 	for helper_sym, _ in g.need_poll_helpers {
 		iptr_t := g.types.iptr_type()
-		g.register_extern_decl('poll', ['ptr', iptr_t, 'i32 signext'], 'i32', 'signext', false)
+		if poll_sig := g.c_libc_sig('poll') {
+			g.register_extern_decl('poll', poll_sig.params, poll_sig.ret, poll_sig.ret_ext,
+				poll_sig.is_variadic)
+		} else {
+			nfds_param := if g.target.contains('darwin') { 'i32 zeroext' } else { iptr_t }
+			g.register_extern_decl('poll', ['ptr', nfds_param, 'i32 signext'], 'i32', 'signext',
+				false)
+		}
 		funcs_out.writeln('.proc ${pir_sym(helper_sym)} (%fd: i32 signext, %events: i16 signext) : i16, cc "c", signext')
 		funcs_out.writeln('entry:')
 		funcs_out.writeln('    %pfd = alloca.ptr 8, align 4')
@@ -923,6 +1054,32 @@ fn (mut g PirCodegen) register_dbg_var(name string, dbg_ty string, file_id int, 
 	return id
 }
 
+fn (mut g PirCodegen) format_dbg_declare(vid int, fallback_prefix string, var_tid ssa.TypeID, pos token.Pos, arg_idx int, slot_reg string) string {
+	if !g.debug || g.cur_dbg_scope.len == 0 {
+		return ''
+	}
+	vname := if g.m.values[vid].name.len > 0 {
+		g.m.values[vid].name
+	} else {
+		'${fallback_prefix}_${vid}'
+	}
+	mut vfid := g.cur_dbg_file
+	mut vline := g.cur_dbg_line
+	if pos.id > 0 {
+		vfid, vline, _ = g.resolve_pos_file_line(pos)
+	}
+	vty := g.ensure_dbg_var_type(var_tid)
+	dv := g.register_dbg_var(vname, vty, vfid, vline, g.cur_dbg_scope, arg_idx)
+	return '    .dbg_declare ${dv}, ${slot_reg}'
+}
+
+fn (mut g PirCodegen) emit_dbg_declare(vid int, fallback_prefix string, var_tid ssa.TypeID, pos token.Pos, arg_idx int, slot_reg string) {
+	decl := g.format_dbg_declare(vid, fallback_prefix, var_tid, pos, arg_idx, slot_reg)
+	if decl.len > 0 {
+		g.fn_body.writeln(decl)
+	}
+}
+
 fn (mut g PirCodegen) emit_pos_loc(pos token.Pos) {
 	if !g.debug || g.ast == unsafe { nil } || pos.id <= 0 {
 		return
@@ -1116,20 +1273,10 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 					align := valid_pir_align(g.m.type_align(elem_tid))
 					g.hoisted_alloc[int(vid)] = total_sz
 					entry_allocas << '    ${g.val_reg(int(vid))} = alloca.ptr ${total_sz}, align ${align}'
-					if g.debug && g.cur_dbg_scope.len > 0 {
-						vname := if g.m.values[vid].name.len > 0 {
-							g.m.values[vid].name
-						} else {
-							'local_${int(vid)}'
-						}
-						mut vfid := g.cur_dbg_file
-						mut vline := g.cur_dbg_line
-						if instr.pos.id > 0 {
-							vfid, vline, _ = g.resolve_pos_file_line(instr.pos)
-						}
-						vty := g.ensure_dbg_var_type(elem_tid)
-						dv := g.register_dbg_var(vname, vty, vfid, vline, g.cur_dbg_scope, 0)
-						entry_allocas << '    .dbg_declare ${dv}, ${g.val_reg(int(vid))}'
+					decl := g.format_dbg_declare(int(vid), 'local', elem_tid, instr.pos, 0,
+						g.val_reg(int(vid)))
+					if decl.len > 0 {
+						entry_allocas << decl
 					}
 					g.val_pir_type[int(vid)] = 'ptr'
 				}
@@ -1146,6 +1293,26 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 		}
 	}
 
+	// Allocate scratch slots for blocks with >1 aggregate phi so parallel phi
+	// copies never clobber a slot that another phi in the same block reads.
+	for _, phis in g.phi_by_block {
+		mut agg_phis := []int{}
+		for pvid in phis {
+			pt := g.m.values[pvid].typ
+			if g.types.is_aggregate(pt) && g.m.type_size(pt) > 0 {
+				agg_phis << pvid
+			}
+		}
+		if agg_phis.len > 1 {
+			for pvid in agg_phis {
+				pt := g.m.values[pvid].typ
+				sz := g.m.type_size(pt)
+				align := valid_pir_align(g.m.type_align(pt))
+				entry_allocas << '    %phi_tmp_${pvid} = alloca.ptr ${sz}, align ${align}'
+			}
+		}
+	}
+
 	// Allocate entry slots for any scalar values mutated by .assign.
 	for dst_id, _ in g.assigned_vals {
 		if dst_id <= 0 || dst_id >= g.m.values.len {
@@ -1157,17 +1324,11 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 				sz := g.m.type_size(dtid)
 				align := valid_pir_align(g.m.type_align(dtid))
 				entry_allocas << '    ${g.val_reg(dst_id)} = alloca.ptr ${sz}, align ${align}'
-				if g.debug && g.cur_dbg_scope.len > 0 {
-					vname := if g.m.values[dst_id].name.len > 0 {
-						g.m.values[dst_id].name
-					} else {
-						'var_${dst_id}'
-					}
-					vty := g.ensure_dbg_var_type(dtid)
-					arg_i := param_arg_idx[dst_id] or { 0 }
-					dv := g.register_dbg_var(vname, vty, g.cur_dbg_file, g.cur_dbg_line,
-						g.cur_dbg_scope, arg_i)
-					entry_allocas << '    .dbg_declare ${dv}, ${g.val_reg(dst_id)}'
+				arg_i := param_arg_idx[dst_id] or { 0 }
+				decl := g.format_dbg_declare(dst_id, 'var', dtid, token.Pos{}, arg_i,
+					g.val_reg(dst_id))
+				if decl.len > 0 {
+					entry_allocas << decl
 				}
 				agg_slot_emitted[dst_id] = true
 				g.val_pir_type[dst_id] = 'ptr'
@@ -1176,17 +1337,11 @@ fn (mut g PirCodegen) emit_function(fid int, mut out PirWriter) ! {
 			sz := g.m.type_size(dtid)
 			align := valid_pir_align(if sz > 0 { sz } else { 8 })
 			entry_allocas << '    %aslot_${dst_id} = alloca.ptr ${if sz > 0 { sz } else { 8 }}, align ${align}'
-			if g.debug && g.cur_dbg_scope.len > 0 {
-				vname := if g.m.values[dst_id].name.len > 0 {
-					g.m.values[dst_id].name
-				} else {
-					'var_${dst_id}'
-				}
-				vty := g.ensure_dbg_var_type(dtid)
-				arg_i := param_arg_idx[dst_id] or { 0 }
-				dv := g.register_dbg_var(vname, vty, g.cur_dbg_file, g.cur_dbg_line,
-					g.cur_dbg_scope, arg_i)
-				entry_allocas << '    .dbg_declare ${dv}, %aslot_${dst_id}'
+			arg_i := param_arg_idx[dst_id] or { 0 }
+			decl := g.format_dbg_declare(dst_id, 'var', dtid, token.Pos{}, arg_i,
+				'%aslot_${dst_id}')
+			if decl.len > 0 {
+				entry_allocas << decl
 			}
 			g.val_pir_type[dst_id] = g.types.pir_scalar(dtid)
 		}
@@ -1545,19 +1700,39 @@ fn (mut g PirCodegen) emit_block(bid int) ! {
 	}
 
 	// Materialize aggregate phis (copy from %phi_in_N into entry alloca slot %vN)
-	// and .assign-tracked scalar phis.
+	// and .assign-tracked scalar phis. When >1 aggregate phi exists in this block,
+	// stage copies through scratch slots %phi_tmp_N to preserve parallel-copy semantics.
+	mut agg_phis := []int{}
 	for pvid in phis {
 		pt := g.m.values[pvid].typ
 		if g.types.is_aggregate(pt) {
-			sz := g.m.type_size(pt)
-			if sz > 0 {
-				align := valid_pir_align(g.m.type_align(pt))
-				g.fn_body.writeln('    memmove ${g.val_reg(pvid)}, %phi_in_${pvid}, ${sz}, align ${align}')
+			if g.m.type_size(pt) > 0 {
+				agg_phis << pvid
 			}
 		} else if pvid in g.assigned_vals {
 			pty := g.types.pir_scalar(pt)
 			align := pir_scalar_align(pty, g.ptr_bytes)
 			g.fn_body.writeln('    store.${pty} %phi_in_${pvid}, %aslot_${pvid}, align ${align}')
+		}
+	}
+	if agg_phis.len == 1 {
+		pvid := agg_phis[0]
+		pt := g.m.values[pvid].typ
+		sz := g.m.type_size(pt)
+		align := valid_pir_align(g.m.type_align(pt))
+		g.fn_body.writeln('    memmove ${g.val_reg(pvid)}, %phi_in_${pvid}, ${sz}, align ${align}')
+	} else if agg_phis.len > 1 {
+		for pvid in agg_phis {
+			pt := g.m.values[pvid].typ
+			sz := g.m.type_size(pt)
+			align := valid_pir_align(g.m.type_align(pt))
+			g.fn_body.writeln('    memcpy %phi_tmp_${pvid}, %phi_in_${pvid}, ${sz}, align ${align}')
+		}
+		for pvid in agg_phis {
+			pt := g.m.values[pvid].typ
+			sz := g.m.type_size(pt)
+			align := valid_pir_align(g.m.type_align(pt))
+			g.fn_body.writeln('    memcpy ${g.val_reg(pvid)}, %phi_tmp_${pvid}, ${sz}, align ${align}')
 		}
 	}
 
@@ -1731,14 +1906,19 @@ fn (mut g PirCodegen) materialize_scalar(vid int) !(string, string) {
 			return t, 'ptr'
 		}
 		.func_ref {
-			target_fid := g.resolve_func_ref_id(v)
+			target_fid := g.resolve_func_ref_in_fn(g.cur_fid, v)
 			mut sym := v.name
 			if target_fid >= 0 {
 				sym = g.fn_pir_sym[target_fid]
 				if g.fn_is_extern[target_fid] {
-					cp, cr, cr_ext, cv, ok := g.canonical_libc_sig(sym)
-					if ok {
-						g.register_extern_decl(sym, cp, cr, cr_ext, cv)
+					if csig := g.c_libc_sig(sym) {
+						if csig.has_canonical {
+							g.register_extern_decl(sym, csig.params, csig.ret, csig.ret_ext,
+								csig.is_variadic)
+						} else {
+							ps, rt, rt_ext, is_var := g.func_signature_parts(target_fid)
+							g.register_extern_decl(sym, ps, rt, rt_ext, is_var)
+						}
 					} else {
 						ps, rt, rt_ext, is_var := g.func_signature_parts(target_fid)
 						g.register_extern_decl(sym, ps, rt, rt_ext, is_var)
@@ -1852,6 +2032,55 @@ fn (mut g PirCodegen) coerce_scalar(op string, from_ty string, to_ty string, sig
 	return t
 }
 
+// load_scalar_from_agg loads the leading scalar bytes of an aggregate SSA slot
+// as `dst_ty`, zero-extending if the aggregate is smaller than `sizeof(dst_ty)`.
+fn (mut g PirCodegen) load_scalar_from_agg(vid int, dst_ty string) !string {
+	v := g.m.values[vid]
+	src_sz := g.m.type_size(v.typ)
+	if src_sz <= 0 || dst_ty == 'void' {
+		return zero_literal_for(dst_ty)
+	}
+	dst_sz := pir_scalar_align(dst_ty, g.ptr_bytes)
+	slot_ptr := g.materialize_agg_ptr(vid, v.typ)!
+	if src_sz >= dst_sz {
+		t := g.fresh_tmp()
+		g.fn_body.writeln('    ${t} = load.${dst_ty} ${slot_ptr}, align 1')
+		return t
+	}
+	if src_sz in [1, 2, 4, 8] && (pir_int_bits_of(dst_ty) > 0 || dst_ty == 'ptr') {
+		load_ty := match src_sz {
+			1 { 'i8' }
+			2 { 'i16' }
+			4 { 'i32' }
+			else { 'i64' }
+		}
+		t := g.fresh_tmp()
+		g.fn_body.writeln('    ${t} = load.${load_ty} ${slot_ptr}, align 1')
+		return g.coerce_scalar(t, load_ty, dst_ty, false)
+	}
+	tmp_slot := g.fresh_tmp()
+	g.fn_body.writeln('    ${tmp_slot} = alloca.ptr ${dst_sz}, align ${dst_sz}')
+	g.fn_body.writeln('    memset ${tmp_slot}, 0, ${dst_sz}, align ${dst_sz}')
+	g.fn_body.writeln('    memcpy ${tmp_slot}, ${slot_ptr}, ${src_sz}, align 1')
+	t := g.fresh_tmp()
+	g.fn_body.writeln('    ${t} = load.${dst_ty} ${tmp_slot}, align ${dst_sz}')
+	return t
+}
+
+fn (mut g PirCodegen) spill_scalar_to_agg_slot(op string, from_ty string, expect_tid ssa.TypeID) string {
+	sz := g.m.type_size(expect_tid)
+	scalar_sz := pir_scalar_align(from_ty, g.ptr_bytes)
+	min_sz := if scalar_sz > 8 { scalar_sz } else { 8 }
+	slot_sz := if sz > min_sz { sz } else { min_sz }
+	slot_align := if scalar_sz > 8 { scalar_sz } else { 8 }
+	slot := g.fresh_tmp()
+	g.fn_body.writeln('    ${slot} = alloca.ptr ${slot_sz}, align ${slot_align}')
+	g.fn_body.writeln('    memset ${slot}, 0, ${slot_sz}, align ${slot_align}')
+	align := pir_scalar_align(from_ty, g.ptr_bytes)
+	g.fn_body.writeln('    store.${from_ty} ${op}, ${slot}, align ${align}')
+	return slot
+}
+
 fn (mut g PirCodegen) materialize_scalar_as(vid int, to_ty string, signed_hint bool) !string {
 	if vid <= 0 || vid >= g.m.values.len {
 		return zero_literal_for(to_ty)
@@ -1886,6 +2115,10 @@ fn (mut g PirCodegen) materialize_scalar_as(vid int, to_ty string, signed_hint b
 			return format_int_for_pir(ival, to_ty, use_signed)
 		}
 	}
+	if g.types.is_aggregate(v.typ)
+		&& v.kind !in [.string_literal, .c_string_literal, .global, .func_ref] {
+		return g.load_scalar_from_agg(vid, to_ty)
+	}
 	op, from_ty := g.materialize_scalar(vid)!
 	src_signed := if g.types.is_int(v.typ) { !g.types.is_unsigned(v.typ) } else { signed_hint }
 	return g.coerce_scalar(op, from_ty, to_ty, src_signed)
@@ -1910,12 +2143,25 @@ fn (mut g PirCodegen) materialize_agg_ptr(vid int, expect_tid ssa.TypeID) !strin
 			return t
 		}
 		.constant {
-			// Zero aggregate constant -> read-only zero buffer.
-			sz := g.m.type_size(expect_tid)
-			zsym := g.ensure_zero_buf(if sz > 0 { sz } else { 8 })
-			t := g.fresh_tmp()
-			g.fn_body.writeln('    ${t} = addr ${zsym}')
-			return t
+			is_zero := if g.types.is_float(v.typ) {
+				math.f64_bits(parse_ssa_float(v.name)) == 0
+			} else {
+				parse_ssa_int(v.name) == 0
+			}
+			if is_zero {
+				// Zero aggregate constant -> read-only zero buffer.
+				sz := g.m.type_size(expect_tid)
+				zsym := g.ensure_zero_buf(if sz > 0 { sz } else { 8 })
+				t := g.fresh_tmp()
+				g.fn_body.writeln('    ${t} = addr ${zsym}')
+				return t
+			}
+			if g.types.is_aggregate(v.typ) {
+				ival := parse_ssa_int(v.name)
+				return g.spill_scalar_to_agg_slot('${ival}', 'i64', expect_tid)
+			}
+			op, from_ty := g.materialize_scalar(vid)!
+			return g.spill_scalar_to_agg_slot(op, from_ty, expect_tid)
 		}
 		.global {
 			op, _ := g.materialize_scalar(vid)!
@@ -1932,17 +2178,7 @@ fn (mut g PirCodegen) materialize_agg_ptr(vid int, expect_tid ssa.TypeID) !strin
 			// Scalar value being stored/used as an aggregate (e.g. small struct packed in int):
 			// spill it to a stack slot.
 			op, from_ty := g.materialize_scalar(vid)!
-			sz := g.m.type_size(expect_tid)
-			scalar_sz := pir_scalar_align(from_ty, g.ptr_bytes)
-			min_sz := if scalar_sz > 8 { scalar_sz } else { 8 }
-			slot_sz := if sz > min_sz { sz } else { min_sz }
-			slot_align := if scalar_sz > 8 { scalar_sz } else { 8 }
-			slot := g.fresh_tmp()
-			g.fn_body.writeln('    ${slot} = alloca.ptr ${slot_sz}, align ${slot_align}')
-			g.fn_body.writeln('    memset ${slot}, 0, ${slot_sz}, align ${slot_align}')
-			align := pir_scalar_align(from_ty, g.ptr_bytes)
-			g.fn_body.writeln('    store.${from_ty} ${op}, ${slot}, align ${align}')
-			return slot
+			return g.spill_scalar_to_agg_slot(op, from_ty, expect_tid)
 		}
 	}
 }
@@ -2042,20 +2278,8 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 					p_align := pir_scalar_align('ptr', g.ptr_bytes)
 					g.fn_body.writeln('    store.ptr ${ptr_reg}, %aslot_${vid}, align ${p_align}')
 				}
-				if g.debug && g.cur_dbg_scope.len > 0 && vid !in g.assigned_vals {
-					vname := if g.m.values[vid].name.len > 0 {
-						g.m.values[vid].name
-					} else {
-						'local_${vid}'
-					}
-					mut vfid := g.cur_dbg_file
-					mut vline := g.cur_dbg_line
-					if instr.pos.id > 0 {
-						vfid, vline, _ = g.resolve_pos_file_line(instr.pos)
-					}
-					vty := g.ensure_dbg_var_type(elem_tid)
-					dv := g.register_dbg_var(vname, vty, vfid, vline, g.cur_dbg_scope, 0)
-					g.fn_body.writeln('    .dbg_declare ${dv}, ${ptr_reg}')
+				if vid !in g.assigned_vals {
+					g.emit_dbg_declare(vid, 'local', elem_tid, instr.pos, 0, ptr_reg)
 				}
 				g.fn_body.writeln('    memset ${ptr_reg}, 0, ${bytes_tmp}, align ${align}')
 			}
@@ -2109,10 +2333,8 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 				}
 			} else {
 				pty := g.types.pir_scalar(instr.typ)
-				align := pir_scalar_align(pty, g.ptr_bytes)
 				src_ptr := g.materialize_scalar_as(ops[0], 'ptr', false)!
 				// Use align 1 for safety on potentially unaligned packed/C struct fields.
-				_ = align
 				g.bind_scalar_result(vid, pty, 'load.${pty} ${src_ptr}, align 1')
 			}
 			return false
@@ -2132,30 +2354,29 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 			}
 			dst_ptr := g.materialize_scalar_as(dst_id, 'ptr', false)!
 
-			if g.types.is_aggregate(elem_tid) || g.types.is_aggregate(src_val.typ) {
-				target_tid := if g.types.is_aggregate(elem_tid) { elem_tid } else { src_val.typ }
-				mut copy_sz := g.m.type_size(target_tid)
-				if g.types.is_aggregate(elem_tid) && g.types.is_aggregate(src_val.typ) {
-					es := g.m.type_size(elem_tid)
-					ss := g.m.type_size(src_val.typ)
-					if es > 0 && ss > 0 && es < ss {
-						copy_sz = es
-					}
-				}
-				if copy_sz > 0 {
+			dest_is_agg := g.types.is_aggregate(elem_tid)
+			dest_is_opaque := elem_tid <= 0 || g.types.is_void(elem_tid)
+			if dest_is_agg || (dest_is_opaque && g.types.is_aggregate(src_val.typ)) {
+				target_tid := if dest_is_agg { elem_tid } else { src_val.typ }
+				dst_sz := g.m.type_size(target_tid)
+				if dst_sz > 0 {
 					if src_val.kind == .constant && parse_ssa_int(src_val.name) == 0 {
-						g.fn_body.writeln('    memset ${dst_ptr}, 0, ${copy_sz}, align 1')
+						g.fn_body.writeln('    memset ${dst_ptr}, 0, ${dst_sz}, align 1')
+					} else if g.types.is_aggregate(src_val.typ) && src_val.kind != .constant {
+						src_sz := g.m.type_size(src_val.typ)
+						copy_sz := if src_sz > 0 && src_sz < dst_sz { src_sz } else { dst_sz }
+						if copy_sz < dst_sz {
+							g.fn_body.writeln('    memset ${dst_ptr}, 0, ${dst_sz}, align 1')
+						}
+						src_ptr := g.materialize_agg_ptr(src_id, src_val.typ)!
+						g.fn_body.writeln('    memmove ${dst_ptr}, ${src_ptr}, ${copy_sz}, align 1')
 					} else {
 						src_ptr := g.materialize_agg_ptr(src_id, target_tid)!
-						g.fn_body.writeln('    memmove ${dst_ptr}, ${src_ptr}, ${copy_sz}, align 1')
+						g.fn_body.writeln('    memmove ${dst_ptr}, ${src_ptr}, ${dst_sz}, align 1')
 					}
 				}
 			} else {
-				store_tid := if elem_tid > 0 && !g.types.is_void(elem_tid) {
-					elem_tid
-				} else {
-					src_val.typ
-				}
+				store_tid := if !dest_is_opaque { elem_tid } else { src_val.typ }
 				pty := g.types.pir_scalar(store_tid)
 				val_op := g.materialize_scalar_as(src_id, pty, !g.types.is_unsigned(store_tid))!
 				g.fn_body.writeln('    store.${pty} ${val_op}, ${dst_ptr}, align 1')
@@ -2217,9 +2438,29 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 				return false
 			}
 
+			// Narrow-integer shifts (i8/i16): PIR shifts mask shift count mod width,
+			// whereas V/C promotes narrow integer shifts to i32 before truncating back.
+			if instr.op in [.shl, .lshr, .ashr] && res_ty in ['i8', 'i16'] {
+				lhs_narrow := g.materialize_scalar_as(ops[0], res_ty, instr.op == .ashr)!
+				lhs32 := g.coerce_scalar(lhs_narrow, res_ty, 'i32', instr.op == .ashr)!
+				rhs_pty := g.types.pir_scalar(rhs_tid)
+				rhs32 := if rhs_pty in ['i8', 'i16'] {
+					rn := g.materialize_scalar_as(ops[1], rhs_pty, false)!
+					g.coerce_scalar(rn, rhs_pty, 'i32', false)!
+				} else {
+					g.materialize_scalar_as(ops[1], 'i32', false)!
+				}
+				pir_op := ssa_int_op_to_pir(instr.op)
+				sh_tmp := g.fresh_tmp()
+				g.fn_body.writeln('    ${sh_tmp} = ${pir_op}.i32 ${lhs32}, ${rhs32}')
+				g.bind_scalar_result(vid, res_ty, 'trunc.${res_ty} ${sh_tmp}')
+				return false
+			}
+
 			signed := instr.op !in [.udiv, .urem, .lshr] && !g.types.is_unsigned(instr.typ)
+			rhs_signed := if instr.op in [.shl, .lshr, .ashr] { false } else { signed }
 			lhs := g.materialize_scalar_as(ops[0], res_ty, signed)!
-			rhs := g.materialize_scalar_as(ops[1], res_ty, false)!
+			rhs := g.materialize_scalar_as(ops[1], res_ty, rhs_signed)!
 			pir_op := ssa_int_op_to_pir(instr.op)
 			g.bind_scalar_result(vid, res_ty, '${pir_op}.${res_ty} ${lhs}, ${rhs}')
 			return false
@@ -2455,12 +2696,20 @@ fn (mut g PirCodegen) emit_instruction(vid int, instr ssa.Instruction) !bool {
 			}
 			pty := g.types.pir_scalar(instr.typ)
 			pop := g.materialize_scalar_as(ops[0], 'ptr', false)!
-			vop := g.materialize_scalar_as(ops[1], pty, !g.types.is_unsigned(instr.typ))!
 			rmw_op := match instr.op {
 				.atomic_xchg { 'xchg' }
 				.atomic_add { 'add' }
 				else { 'sub' }
 			}
+			if pty == 'ptr' && instr.op in [.atomic_add, .atomic_sub] {
+				iptr_t := g.types.iptr_type()
+				delta := g.materialize_scalar_as(ops[1], iptr_t, true)!
+				old_int := g.fresh_tmp()
+				g.fn_body.writeln('    ${old_int} = atomic_rmw.${rmw_op}.${iptr_t} ${pop}, ${delta} [seq_cst]')
+				g.bind_scalar_result(vid, 'ptr', 'inttoptr.ptr ${old_int}')
+				return false
+			}
+			vop := g.materialize_scalar_as(ops[1], pty, !g.types.is_unsigned(instr.typ))!
 			g.bind_scalar_result(vid, pty, 'atomic_rmw.${rmw_op}.${pty} ${pop}, ${vop} [seq_cst]')
 			return false
 		}
@@ -2727,6 +2976,17 @@ fn (mut g PirCodegen) emit_cast(vid int, instr ssa.Instruction) ! {
 	}
 
 	dst_ty := g.types.pir_scalar(dst_tid)
+	src_val := g.m.values[src_id]
+	if g.types.is_aggregate(src_tid)
+		&& src_val.kind !in [.string_literal, .c_string_literal, .global, .func_ref, .constant] {
+		loaded := g.load_scalar_from_agg(src_id, dst_ty)!
+		if instr.op == .trunc && g.types.is_bool(dst_tid) && dst_ty == 'i8' {
+			g.bind_scalar_result(vid, 'i8', 'and.i8 ${loaded}, 1')
+		} else {
+			g.bind_scalar_copy(vid, dst_ty, loaded)
+		}
+		return
+	}
 	src_op, src_ty := g.materialize_scalar(src_id)!
 
 	match instr.op {
@@ -2859,7 +3119,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 
 	// Direct C libm IEEE 754 math calls -> native PIR FP instructions.
 	if !is_indirect && callee_val.kind == .func_ref {
-		target_fid := g.resolve_func_ref_id(callee_val)
+		target_fid := g.resolve_func_ref_in_fn(g.cur_fid, callee_val)
 		if target_fid >= 0 && g.fn_is_extern[target_fid] && g.types.is_float(instr.typ) {
 			csym := g.fn_pir_sym[target_fid]
 			if ops.len == 2 {
@@ -2958,7 +3218,7 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	}
 
 	// Direct call
-	target_fid := g.resolve_func_ref_id(callee_val)
+	target_fid := g.resolve_func_ref_in_fn(g.cur_fid, callee_val)
 	if target_fid < 0 {
 		return error('v-pir: unresolved call target `${callee_val.name}`')
 	}
@@ -2971,13 +3231,14 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	mut decl_params, mut decl_ret, mut decl_ret_ext, mut decl_is_var := g.func_signature_parts(target_fid)
 	mut use_canonical_ext := false
 	if is_ext {
-		cp, cr, cr_ext, cv, ok := g.canonical_libc_sig(callee_sym)
-		if ok {
-			decl_params = cp.clone()
-			decl_ret = cr
-			decl_ret_ext = cr_ext
-			decl_is_var = cv
-			use_canonical_ext = true
+		if csig := g.c_libc_sig(callee_sym) {
+			if csig.has_canonical {
+				decl_params = csig.params.clone()
+				decl_ret = csig.ret
+				decl_ret_ext = csig.ret_ext
+				decl_is_var = csig.is_variadic
+				use_canonical_ext = true
+			}
 		}
 	}
 
@@ -3064,10 +3325,12 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 			mut pty := g.types.pir_scalar(ftid)
 			mut ext := g.types.pir_int_ext_attr(ftid, pty)
 			if is_ext {
-				ov, ov_ext := c_libc_param_override(callee_sym, arg_idx)
-				if ov.len > 0 {
-					pty = ov
-					ext = ov_ext
+				if csig := g.c_libc_sig(callee_sym) {
+					ov, ov_ext := csig.param_override(arg_idx)
+					if ov.len > 0 {
+						pty = ov
+						ext = ov_ext
+					}
 				}
 			}
 			override_params << format_param_with_ext(pty, ext)
@@ -3111,10 +3374,12 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 					mut pty := g.types.pir_scalar(ftid)
 					mut ext := g.types.pir_int_ext_attr(ftid, pty)
 					if is_ext {
-						ov, ov_ext := c_libc_param_override(callee_sym, arg_idx)
-						if ov.len > 0 {
-							pty = ov
-							ext = ov_ext
+						if csig := g.c_libc_sig(callee_sym) {
+							ov, ov_ext := csig.param_override(arg_idx)
+							if ov.len > 0 {
+								pty = ov
+								ext = ov_ext
+							}
 						}
 					}
 					override_params << format_param_with_ext(pty, ext)
@@ -3125,7 +3390,8 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 	}
 
 	// Check if this call site needs a `: @Sig` override (e.g., an extern declared by an earlier
-	// call site with a different signature, or a non-variadic call with extra arguments).
+	// call site or address-taken `.func_ref` with a different signature, including variadic C externs,
+	// or a non-variadic call with extra arguments).
 	if is_ext {
 		expected_decl := if use_canonical_ext {
 			decl_params
@@ -3134,10 +3400,11 @@ fn (mut g PirCodegen) emit_call(vid int, instr ssa.Instruction) ! {
 		} else {
 			decl_params
 		}
-		if !decl_is_var && override_params.len != expected_decl.len {
+		if override_params.len != expected_decl.len {
 			need_sig_override = true
-		} else if !decl_is_var {
-			cur_decl := format_extern_proc_decl(callee_sym, override_params, decl_ret, decl_ret_ext, false)
+		} else {
+			cur_decl := format_extern_proc_decl(callee_sym, override_params, decl_ret, decl_ret_ext,
+				decl_is_var)
 			if existing := g.extern_decls[callee_sym] {
 				if existing != cur_decl {
 					need_sig_override = true

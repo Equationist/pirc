@@ -294,7 +294,7 @@ static int64_t item_byte_size(const PirDataItem *it) {
         case TYDCOMPLEX:
             return 16;
         case TYADDR:
-            return typesize[TYADDR] > 0 ? (int64_t)typesize[TYADDR] : 4;
+            return (int64_t)pir_ptr_size();
         default:
             return (it->ftype >= 0 && it->ftype < NTYPES && typesize[it->ftype] > 0)
                 ? (int64_t)typesize[it->ftype]
@@ -358,7 +358,7 @@ static void emit_one_data_object(FILE *out, const char *varname, PirDataBuf *buf
     char sym[256];
     const char *linkage = "";
     int64_t total_bytes = 0;
-    int align = 8;
+    int align = pir_block_align();
     size_t i;
     int64_t cur_off = 0;
     int64_t blank_end = 0;
@@ -381,7 +381,7 @@ static void emit_one_data_object(FILE *out, const char *varname, PirDataBuf *buf
         ext->extinit = 1;
         snprintf(sym, sizeof(sym), "%s", ext->cextname);
         linkage = "export ";
-        align = 8;
+        align = pir_block_align();
     } else if (varname[0] == '1' && varname[1] == 'q' && varname[2] == '.') {
         long long memno_ll = 0;
         long long eqv_idx = 0;
@@ -392,7 +392,7 @@ static void emit_one_data_object(FILE *out, const char *varname, PirDataBuf *buf
         eqv = &eqvclass[eqv_idx];
         total_bytes = (int64_t)eqv->eqvtop - (int64_t)eqv->eqvbottom;
         snprintf(sym, sizeof(sym), "__f77_p%d_eqv_%d", pir_proc_seq, (int)eqv_idx);
-        align = 8;
+        align = pir_block_align();
     } else if (varname[0] == '0' && varname[1] == 'v' && varname[2] == '.') {
         long long memno_ll = 0;
         Namep np = NULL;

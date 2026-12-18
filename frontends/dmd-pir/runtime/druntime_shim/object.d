@@ -63,6 +63,8 @@ extern (C) nothrow @nogc
 
 class Object
 {
+    void* __monitor;
+
     string toString()
     {
         return "object.Object";
@@ -359,17 +361,33 @@ bool __equals(T1, T2)(scope const T1[] lhs, scope const T2[] rhs)
     return true;
 }
 
-int __cmp(T1, T2)(scope const T1[] lhs, scope const T2[] rhs) @safe pure nothrow @nogc
+auto __cmp(T1, T2)(scope const T1[] lhs, scope const T2[] rhs) @safe pure nothrow @nogc
 {
     size_t n = lhs.length < rhs.length ? lhs.length : rhs.length;
-    for (size_t i = 0; i < n; i++)
+    static if (is(immutable(T1) == immutable(float)) || is(immutable(T1) == immutable(double)) || is(immutable(T1) == immutable(real)) ||
+               is(immutable(T2) == immutable(float)) || is(immutable(T2) == immutable(double)) || is(immutable(T2) == immutable(real)))
     {
-        if (lhs[i] < rhs[i]) return -1;
-        if (lhs[i] > rhs[i]) return 1;
+        for (size_t i = 0; i < n; i++)
+        {
+            if (lhs[i] < rhs[i]) return -1.0f;
+            if (lhs[i] > rhs[i]) return 1.0f;
+            if (lhs[i] != rhs[i]) return float.nan;
+        }
+        if (lhs.length < rhs.length) return -1.0f;
+        if (lhs.length > rhs.length) return 1.0f;
+        return 0.0f;
     }
-    if (lhs.length < rhs.length) return -1;
-    if (lhs.length > rhs.length) return 1;
-    return 0;
+    else
+    {
+        for (size_t i = 0; i < n; i++)
+        {
+            if (lhs[i] < rhs[i]) return -1;
+            if (lhs[i] > rhs[i]) return 1;
+        }
+        if (lhs.length < rhs.length) return -1;
+        if (lhs.length > rhs.length) return 1;
+        return 0;
+    }
 }
 
 int __switch(T, caseLabels...)(const scope T[] condition) pure nothrow @safe @nogc
@@ -553,7 +571,18 @@ Tret _d_arraycatnTX(Tret : Tret_El[], Tret_El, Tarr...)(auto ref Tarr froms) @tr
 
 size_t _d_arraysetlengthT(Tarr : T[], T)(return ref scope Tarr arr, size_t newlength) @trusted
 {
+    size_t oldLen = arr.length;
     __pir_rt_arraysetlengthT(T.sizeof, newlength, cast(void*)&arr);
+    static if (!__traits(isZeroInit, T))
+    {
+        if (newlength > oldLen)
+        {
+            T initVal = T.init;
+            ubyte* dst = cast(ubyte*)arr.ptr;
+            for (size_t i = oldLen; i < newlength; i++)
+                _pir_copy_bytes(dst + i * T.sizeof, cast(const(void)*)&initVal, T.sizeof);
+        }
+    }
     return arr.length;
 }
 
@@ -567,8 +596,24 @@ private int _pir_aa_key_kind(K)() @safe pure nothrow @nogc
         return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
     else static if (is(K == inout(E[]), E))
         return cast(int)(E.sizeof > 0 ? E.sizeof : 1);
+    else static if (is(immutable(K) == immutable(float)))
+        return -4;
+    else static if (is(immutable(K) == immutable(double)) || is(immutable(K) == immutable(real)))
+        return -8;
     else
         return 0;
+}
+
+private K _pir_aa_norm_key(K)(K k) @safe pure nothrow @nogc
+{
+    static if (is(immutable(K) == immutable(float)) ||
+               is(immutable(K) == immutable(double)) ||
+               is(immutable(K) == immutable(real)))
+    {
+        if (k == 0)
+            return cast(K)0.0;
+    }
+    return k;
 }
 
 void* _d_assocarrayliteralTX(K, V)(K[] keys, V[] vals) @trusted
@@ -577,7 +622,11 @@ void* _d_assocarrayliteralTX(K, V)(K[] keys, V[] vals) @trusted
     void* aa = _d_aa_new(K.sizeof, V.sizeof, kk);
     for (size_t i = 0; i < keys.length; i++)
     {
-        void* slot = _d_aa_get(&aa, cast(const void*)&keys[i], K.sizeof, V.sizeof, kk);
+        K k = _pir_aa_norm_key!K(keys[i]);
+        static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
+            void* slot = _d_aa_get_ex(&aa, cast(const void*)&k, K.sizeof, V.sizeof, kk, cast(const void*)&_pir_aa_hash_cb!K, cast(const void*)&_pir_aa_eq_cb!K);
+        else
+            void* slot = _d_aa_get(&aa, cast(const void*)&k, K.sizeof, V.sizeof, kk);
         _pir_copy_bytes(slot, cast(const void*)&vals[i], V.sizeof);
     }
     return aa;
@@ -598,7 +647,7 @@ private extern (C) int _pir_aa_eq_cb(K)(const(void)* a, const(void)* b) @trusted
 V* _d_aaGetY(K, V, T : V1[K1], K1, V1, K2)(auto ref scope T aa, auto ref K2 key, out bool found) @trusted
 {
     int kk = _pir_aa_key_kind!K();
-    K k = cast(K)key;
+    K k = _pir_aa_norm_key!K(cast(K)key);
     void* raw = *cast(void**)&aa;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
     {
@@ -619,7 +668,7 @@ V* _d_aaGetY(K, V, T : V1[K1], K1, V1, K2)(auto ref scope T aa, auto ref K2 key,
 V* _d_aaGetRvalueX(K, V, K2)(inout V[K] aa, auto ref scope K2 key) @trusted
 {
     int kk = _pir_aa_key_kind!K();
-    K k = cast(K)key;
+    K k = _pir_aa_norm_key!K(cast(K)key);
     void* raw = *cast(void**)&aa;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
         return cast(V*)_d_aa_in_ex(raw, cast(const void*)&k, K.sizeof, kk, cast(const void*)&_pir_aa_hash_cb!K, cast(const void*)&_pir_aa_eq_cb!K);
@@ -630,7 +679,7 @@ V* _d_aaGetRvalueX(K, V, K2)(inout V[K] aa, auto ref scope K2 key) @trusted
 V* _d_aaIn(T : V[K], K, V, K2)(inout T a, auto ref scope K2 key) @trusted
 {
     int kk = _pir_aa_key_kind!K();
-    K k = cast(K)key;
+    K k = _pir_aa_norm_key!K(cast(K)key);
     void* raw = *cast(void**)&a;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
         return cast(V*)_d_aa_in_ex(raw, cast(const void*)&k, K.sizeof, kk, cast(const void*)&_pir_aa_hash_cb!K, cast(const void*)&_pir_aa_eq_cb!K);
@@ -641,7 +690,7 @@ V* _d_aaIn(T : V[K], K, V, K2)(inout T a, auto ref scope K2 key) @trusted
 bool _d_aaDel(T : V[K], K, V, K2)(T a, auto ref K2 key) @trusted
 {
     int kk = _pir_aa_key_kind!K();
-    K k = cast(K)key;
+    K k = _pir_aa_norm_key!K(cast(K)key);
     void* raw = *cast(void**)&a;
     static if (is(K == struct) && __traits(hasMember, K, "toHash") && __traits(hasMember, K, "opEquals"))
         return _d_aa_del_ex(raw, cast(const void*)&k, K.sizeof, kk, cast(const void*)&_pir_aa_hash_cb!K, cast(const void*)&_pir_aa_eq_cb!K) != 0;

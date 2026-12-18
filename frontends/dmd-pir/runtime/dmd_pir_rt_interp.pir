@@ -127,6 +127,7 @@ done:
 
 .proc export @_d_dynamic_cast (%obj: ptr, %target: ptr) : ptr, cc "c"
 entry:
+    %cur_slot = alloca ptr, align 8
     %is_null = cmp_eq.ptr %obj, null
     br %is_null, ret_null, check_tgt
 check_tgt:
@@ -138,7 +139,6 @@ load_ci:
     br %vptr_null, ret_null, walk_init
 walk_init:
     %ci0 = load.ptr %vptr, align 8
-    %cur_slot = alloca ptr, align 8
     store.ptr %ci0, %cur_slot, align 8
     jmp walk
 walk:
@@ -165,6 +165,11 @@ entry:
 .endproc
 
 .proc export @_d_assert (%file: byval(@__d_slice), %line: i32 zeroext) : void, cc "c", noreturn
+entry:
+    trap
+.endproc
+
+.proc export @_d_assert_msg (%msg: byval(@__d_slice), %file: byval(@__d_slice), %line: i32 zeroext) : void, cc "c", noreturn
 entry:
     trap
 .endproc

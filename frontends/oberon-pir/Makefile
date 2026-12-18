@@ -11,33 +11,9 @@ PIRBOOT          ?= $(ROOT)/build/pirboot
 CC               ?= cc
 AR               ?= ar
 RT_CFLAGS        := -std=c99 -O2 -Wall -Wextra -Werror
+PIR_RT_CFLAGS    := -std=c99 -O2
 
-HOST_ARCH        := $(shell uname -m)
-HOST_OS          := $(shell uname -s)
-
-ifeq ($(HOST_ARCH),arm64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),aarch64)
-  TRIPLE_ARCH    := aarch64
-else ifeq ($(HOST_ARCH),amd64)
-  TRIPLE_ARCH    := x86_64
-else ifeq ($(HOST_ARCH),x86_64)
-  TRIPLE_ARCH    := x86_64
-else
-  TRIPLE_ARCH    := $(HOST_ARCH)
-endif
-
-ifeq ($(HOST_OS),Darwin)
-  TARGET         ?= $(TRIPLE_ARCH)-apple-darwin
-else ifeq ($(HOST_OS),FreeBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-freebsd
-else ifeq ($(HOST_OS),OpenBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-openbsd
-else ifeq ($(HOST_OS),NetBSD)
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-netbsd
-else
-  TARGET         ?= $(TRIPLE_ARCH)-unknown-linux-gnu
-endif
+include ../common/host_target.mk
 
 PIRC_ABS         := $(abspath $(PIRC))
 PIRBOOT_ABS      := $(abspath $(PIRBOOT))
@@ -48,7 +24,12 @@ BOOT_PML         := $(ROOT)/boot/oberon.pml
 STAGE1_PIR       := $(BOOT_DIR)/oberon_pir_s1.pir
 STAGE1_OBJ       := $(BOOT_DIR)/oberon_pir_s1.o
 STAGE1_RT_OBJ    := $(BOOT_DIR)/or_pir_rt.o
+STAGE1_PIRRT_OBJ := $(BOOT_DIR)/pir_rt.o
+STAGE1_PIROS_OBJ := $(BOOT_DIR)/pir_os.o
 STAGE1_BIN       := $(BOOT_DIR)/oberon_pir_s1
+
+TARGET_PAL        = $(shell "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
+PAL_LDFLAGS       = $(if $(filter posix,$(TARGET_PAL)),-lpthread -lm,-lm)
 
 STAGE2_DIR       := build/stage2
 STAGE3_DIR       := build/stage3
@@ -57,6 +38,10 @@ STDLIB_LIB       := $(STDLIB_OUT)/liboberonstdlib.a
 
 BIN              := bin/oberon-pir
 RT_C             := runtime/or_pir_rt.c
+PIR_RT_C         := $(ROOT)/runtime/pir_rt.c
+PIR_OS_H         := $(ROOT)/runtime/pir_os.h
+PIR_BUFIO_H      := $(ROOT)/runtime/pir_rt_bufio.h
+PIR_OS_DEPS      := $(PIR_OS_H) $(ROOT)/runtime/pir_os_common.inc $(wildcard $(ROOT)/runtime/pir_os_*.c)
 
 # Dependency-ordered Oberon-07 stdlib modules (ORRT is C-backed, sym-only)
 STDLIB_SYM_MODS  := stdlib/ORRT.Mod
@@ -95,17 +80,27 @@ $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
 	$(PIRC_ABS) --verify-hir $<
 	$(PIRC_ABS) --target=$(TARGET) -O2 -c $< -o $@
 
-$(STAGE1_RT_OBJ): $(RT_C)
+$(STAGE1_RT_OBJ): $(RT_C) $(PIR_OS_H) $(PIR_BUFIO_H)
 	@mkdir -p $(BOOT_DIR)
 	$(CC) $(RT_CFLAGS) -c $< -o $@
 
-$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ)
-	$(CC) $^ -o $@ -lm
+$(STAGE1_PIRRT_OBJ): $(PIR_RT_C)
+	@mkdir -p $(BOOT_DIR)
+	$(CC) $(PIR_RT_CFLAGS) -c $< -o $@
+
+$(STAGE1_PIROS_OBJ): $(PIR_OS_DEPS) $(PIRC_ABS)
+	@mkdir -p $(BOOT_DIR)
+	@pal_rel="$$($(PIRC_ABS) --target=$(TARGET) --print-target-info | sed -n 's/^rt_pal=//p')"; \
+	if [ -z "$$pal_rel" ]; then echo "[oberon-pir] error: pirc --print-target-info returned empty rt_pal" >&2; exit 1; fi; \
+	$(CC) $(PIR_RT_CFLAGS) -c "$(ROOT)/$$pal_rel" -o $@
+
+$(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
+	$(CC) $^ -o $@ $(PAL_LDFLAGS)
 
 stage1: $(STAGE1_BIN)
 
 # ---- Stage 2: Self-hosted Project Oberon-07 compiler (bin/oberon-pir) ----
-$(BIN): $(STAGE1_BIN) $(STAGE1_RT_OBJ) $(ALL_SRCS) $(PIRC_ABS)
+$(BIN): $(STAGE1_BIN) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) $(ALL_SRCS) $(PIRC_ABS)
 	@mkdir -p bin $(STAGE2_DIR)/smb $(STAGE2_DIR)/pir $(STAGE2_DIR)/obj
 	@echo "[oberon-pir] Stage 2: oberon_pir_s1 -> $(BIN) ($(TARGET))..."
 	@for f in $(STDLIB_SYM_MODS); do \
@@ -120,11 +115,11 @@ $(BIN): $(STAGE1_BIN) $(STAGE1_RT_OBJ) $(ALL_SRCS) $(PIRC_ABS)
 	@$(STAGE1_BIN) --target=$(TARGET) -I $(STAGE2_DIR)/smb --out-dir $(STAGE2_DIR)/smb --main -o "$(STAGE2_DIR)/pir/ORPir.pir" "$(COMP_MAIN_MOD)"
 	@$(PIRC_ABS) --verify-hir "$(STAGE2_DIR)/pir/ORPir.pir"
 	@$(PIRC_ABS) --target=$(TARGET) -O2 -c "$(STAGE2_DIR)/pir/ORPir.pir" -o "$(STAGE2_DIR)/obj/ORPir.o"
-	$(CC) $(STAGE2_DIR)/obj/*.o $(STAGE1_RT_OBJ) -o $(BIN).tmp -lm
+	$(CC) $(STAGE2_DIR)/obj/*.o $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) -o $(BIN).tmp $(PAL_LDFLAGS)
 	@mv -f $(BIN).tmp $(BIN)
 
 # ---- Prebuilt stdlib .smb symbols + static archive for user programs ----
-$(STDLIB_LIB): $(BIN) $(STDLIB_SYM_MODS) $(STDLIB_CODE_MODS) $(STAGE1_RT_OBJ) $(PIRC_ABS)
+$(STDLIB_LIB): $(BIN) $(STDLIB_SYM_MODS) $(STDLIB_CODE_MODS) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) $(PIRC_ABS)
 	@mkdir -p $(STDLIB_OUT)/smb $(STDLIB_OUT)/pir $(STDLIB_OUT)/obj
 	@echo "[oberon-pir] Building stdlib for $(TARGET)..."
 	@for f in $(STDLIB_SYM_MODS); do \
@@ -136,7 +131,8 @@ $(STDLIB_LIB): $(BIN) $(STDLIB_SYM_MODS) $(STDLIB_CODE_MODS) $(STAGE1_RT_OBJ) $(
 		$(PIRC_ABS) --verify-hir "$(STDLIB_OUT)/pir/$$base.pir" || exit 1; \
 		$(PIRC_ABS) --target=$(TARGET) -O2 -c "$(STDLIB_OUT)/pir/$$base.pir" -o "$(STDLIB_OUT)/obj/$$base.o" || exit 1; \
 	done
-	$(AR) rcs $@ $(STDLIB_OUT)/obj/*.o $(STAGE1_RT_OBJ)
+	rm -f $@
+	$(AR) rcs $@ $(STDLIB_OUT)/obj/*.o $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
 
 stdlib: $(STDLIB_LIB)
 

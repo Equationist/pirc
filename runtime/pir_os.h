@@ -50,6 +50,24 @@
 #define PIR_ERR_INTR     -9
 #define PIR_ERR_RANGE    -10
 
+/* Canonical file kinds (out_kind) */
+#define PIR_FILE_NONE   0
+#define PIR_FILE_REG    1
+#define PIR_FILE_DIR    2
+#define PIR_FILE_LINK   3
+#define PIR_FILE_OTHER  4
+
+/* Canonical access check masks (__pir_os_path_access) */
+#define PIR_ACCESS_EXISTS 0
+#define PIR_ACCESS_X      1
+#define PIR_ACCESS_W      2
+#define PIR_ACCESS_R      4
+
+/* Canonical subprocess spawn flags (__pir_os_proc_spawn) */
+#define PIR_PROC_SEARCH_PATH  1  /* Search PATH for prog */
+#define PIR_PROC_CAPTURE_OUT  2  /* Capture child stdout for __pir_os_proc_read */
+#define PIR_PROC_CAPTURE_ERR  4  /* Capture child stderr (merged with stdout if CAPTURE_OUT set) */
+
 /* ---- Memory ---- */
 void   *__pir_os_alloc(int64_t size);
 void   *__pir_os_calloc(int64_t count, int64_t size);
@@ -60,6 +78,7 @@ void    __pir_os_free(void *ptr);
 int64_t __pir_os_clock_wall_ns(void);
 int64_t __pir_os_clock_mono_ns(void);
 void    __pir_os_sleep_ns(int64_t ns);
+int32_t __pir_os_local_time_fields(int64_t wall_ns, int32_t *out_8);
 
 /* ---- Files / FS / Environment / Process ---- */
 int32_t __pir_os_fd_open(const char *path, int32_t flags, int32_t mode);
@@ -71,13 +90,46 @@ int64_t __pir_os_fd_size(int32_t fd);
 int32_t __pir_os_fd_truncate(int32_t fd, int64_t size);
 int32_t __pir_os_fd_flush(int32_t fd);
 int32_t __pir_os_fd_isatty(int32_t fd);
+int32_t __pir_os_fd_stat(int32_t fd, int32_t *out_kind, int32_t *out_mode,
+                         int64_t *out_size, int64_t *out_mtime_ns);
+int32_t __pir_os_fd_poll_read(int32_t fd, int64_t timeout_ns);
 int32_t __pir_os_path_unlink(const char *path);
 int32_t __pir_os_path_exists(const char *path);
+int32_t __pir_os_path_stat(const char *path, int32_t follow_links,
+                           int32_t *out_kind, int32_t *out_mode,
+                           int64_t *out_size, int64_t *out_mtime_ns);
+int32_t __pir_os_path_rename(const char *old_path, const char *new_path);
+int32_t __pir_os_path_chmod(const char *path, int32_t mode);
+int32_t __pir_os_path_access(const char *path, int32_t mode_mask);
+int32_t __pir_os_mkdir(const char *path, int32_t mode);
 int32_t __pir_os_mkdir_p(const char *path);
+int32_t __pir_os_rmdir(const char *path);
+int32_t __pir_os_chdir(const char *path);
+int64_t __pir_os_realpath(const char *path, char *out_buf, int64_t out_cap);
+int64_t __pir_os_readlink(const char *path, char *out_buf, int64_t out_cap);
+int64_t __pir_os_temp_dir(char *out_buf, int64_t out_cap);
 int32_t __pir_os_temp_open(char *out_path, int64_t out_cap);
+int32_t __pir_os_mkdtemp(const char *prefix, char *out_path, int64_t out_cap);
 int32_t __pir_os_getcwd(char *out_buf, int64_t out_cap);
+void   *__pir_os_dir_open(const char *path);
+int64_t __pir_os_dir_next(void *dir, char *out_name, int64_t out_cap, int32_t *out_kind);
+int32_t __pir_os_dir_close(void *dir);
 int64_t __pir_os_getenv(const char *name, char *out_buf, int64_t out_cap);
+int32_t __pir_os_setenv(const char *name, const char *value, int32_t overwrite);
+int32_t __pir_os_unsetenv(const char *name);
+int64_t __pir_os_env_get_all(char *out_buf, int64_t out_cap);
+int64_t __pir_os_exe_path(char *out_buf, int64_t out_cap);
+int32_t __pir_os_getpid(void);
+int32_t __pir_os_shell(const char *cmd);
 int32_t __pir_os_spawn(const char *prog, const char *const *argv);
+int32_t __pir_os_spawn_redir(const char *prog, const char *const *argv,
+                             int32_t in_fd, int32_t out_fd, int32_t err_fd);
+void   *__pir_os_proc_spawn(const char *prog, const char *const *argv, int32_t flags);
+int64_t __pir_os_proc_read(void *proc, void *buf, int64_t len);
+int32_t __pir_os_proc_poll(void *proc, int32_t *out_exit_code);
+int32_t __pir_os_proc_wait(void *proc);
+void    __pir_os_proc_free(void *proc);
+int32_t __pir_os_random_bytes(void *buf, int64_t len);
 int32_t __pir_os_atexit(void (*fn)(void));
 void    __pir_os_exit(int32_t code);
 void    __pir_os_abort(void);

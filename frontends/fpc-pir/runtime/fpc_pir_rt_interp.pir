@@ -26,8 +26,11 @@
     .i8 0
 .enddata
 
-.data @__firt_exitcode, align 4
+.data export @fpc_pir_exitcode, align 4
     .zero 4
+.enddata
+.data export @fpc_pir_inoutres, align 2
+    .zero 2
 .enddata
 .data @__firt_stdout_rec, align 8
     .zero 64
@@ -50,9 +53,16 @@ entry:
 
 .proc export @fpc_pir_get_exitcode () : i32, cc "c", signext
 entry:
-    %a = addr @__firt_exitcode
+    %a = addr @fpc_pir_exitcode
     %v = load.i32 %a, align 4
     ret %v
+.endproc
+
+.proc export @fpc_pir_set_exitcode (%v: i32 signext) : void, cc "c"
+entry:
+    %a = addr @fpc_pir_exitcode
+    store.i32 %v, %a, align 4
+    ret
 .endproc
 
 .proc export @fpc_pir_halt (%code: i32 signext) : void, cc "c", noreturn
@@ -523,25 +533,22 @@ L_z:
     store.i8 0, %dst, align 1
     ret
 L_g:
+    %c0 = cmp_lt_s.i64 %max, 0
+    %m0 = select.i64 %c0, 0, %max
+    %c1 = cmp_gt_s.i64 %m0, 255
+    %mc = select.i64 %c1, 255, %m0
     %l8 = load.i8 %src, align 1
     %l = zext.i64 %l8
-    %gt = cmp_gt_s.i64 %l, %max
-    br %gt, L_cl, L_ok
-L_cl:
-    %m8 = trunc.i8 %max
-    store.i8 %m8, %dst, align 1
-    %d1 = ptr_add.i64 %dst, 1
-    %s1 = ptr_add.i64 %src, 1
-    memcpy %d1, %s1, %max, align 1
-    ret
-L_ok:
-    store.i8 %l8, %dst, align 1
-    %nz = cmp_gt_s.i64 %l, 0
+    %gt = cmp_gt_s.i64 %l, %mc
+    %n = select.i64 %gt, %mc, %l
+    %n8 = trunc.i8 %n
+    store.i8 %n8, %dst, align 1
+    %nz = cmp_gt_s.i64 %n, 0
     br %nz, L_cp, L_done
 L_cp:
     %d2 = ptr_add.i64 %dst, 1
     %s2 = ptr_add.i64 %src, 1
-    memcpy %d2, %s2, %l, align 1
+    memcpy %d2, %s2, %n, align 1
     jmp L_done
 L_done:
     ret
@@ -554,18 +561,27 @@ entry:
     ret
 .endproc
 
-.proc export @fpc_rt_sstr_to_sstr (%dst: ptr, %src: ptr) : void, cc "c"
+.proc export @fpc_rt_sstr_to_sstr (%dst: ptr, %max: i64, %src: ptr) : void, cc "c"
 entry:
-    call @fpc_pir_sstr_assign(%dst, 255, %src)
+    call @fpc_pir_sstr_assign(%dst, %max, %src)
     ret
 .endproc
 
-.proc export @fpc_rt_sstr_concat (%dst: ptr, %a: ptr, %b: ptr) : void, cc "c"
+.proc export @fpc_rt_sstr_concat (%dst: ptr, %max: i64, %a: ptr, %b: ptr) : void, cc "c"
 entry:
+    %c0 = cmp_lt_s.i64 %max, 0
+    %m0 = select.i64 %c0, 0, %max
+    %c1 = cmp_gt_s.i64 %m0, 255
+    %mc = select.i64 %c1, 255, %m0
     %la8 = load.i8 %a, align 1
     %lb8 = load.i8 %b, align 1
-    %la = zext.i64 %la8
-    %lb = zext.i64 %lb8
+    %la0 = zext.i64 %la8
+    %lb0 = zext.i64 %lb8
+    %ag = cmp_gt_s.i64 %la0, %mc
+    %la = select.i64 %ag, %mc, %la0
+    %rem = sub.i64 %mc, %la
+    %bg = cmp_gt_s.i64 %lb0, %rem
+    %lb = select.i64 %bg, %rem, %lb0
     %tot = add.i64 %la, %lb
     %tmp = alloca.ptr 256, align 1
     %t8 = trunc.i8 %tot
@@ -660,12 +676,32 @@ entry:
 entry:
     %n = load.i64 %dims, align 8
     %ok = cmp_gt_s.i64 %n, 0
-    br %ok, L_al, L_nil
+    br %ok, L_esz, L_nil
 L_nil:
     store.ptr null, %pa, align 8
     ret
+L_esz:
+    %esz_slot = alloca.ptr 8, align 8
+    store.i64 8, %esz_slot, align 8
+    %has_ti = cmp_ne.ptr %pti, null
+    br %has_ti, L_rdti, L_al
+L_rdti:
+    %np = ptr_add.i64 %pti, 1
+    %nlen8 = load.i8 %np, align 1
+    %nlen = zext.i64 %nlen8
+    %o1 = add.i64 %nlen, 9
+    %ofs = and.i64 %o1, -8
+    %ep = ptr_add.i64 %pti, %ofs
+    %v = load.i64 %ep, align 8
+    %vok1 = cmp_gt_s.i64 %v, 0
+    %vok2 = cmp_lt_s.i64 %v, 1048576
+    %vok = and.i8 %vok1, %vok2
+    %eszc = select.i64 %vok, %v, 8
+    store.i64 %eszc, %esz_slot, align 8
+    jmp L_al
 L_al:
-    %bytes = mul.i64 %n, 8
+    %esz = load.i64 %esz_slot, align 8
+    %bytes = mul.i64 %n, %esz
     %tot = add.i64 %bytes, 16
     %raw = call @malloc(%tot)
     memset %raw, 0, %tot, align 1
@@ -682,7 +718,7 @@ L_cp:
     %lt = cmp_lt_s.i64 %ol, %n
     br %lt, L_c1, L_c2
 L_c1:
-    %b1 = mul.i64 %ol, 8
+    %b1 = mul.i64 %ol, %esz
     %nz1 = cmp_gt_s.i64 %b1, 0
     br %nz1, L_m1, L_st
 L_m1:
@@ -712,6 +748,8 @@ L_al:
     store.ptr %vmt, %o2, align 8
     ret %o2
 .endproc
+
+.alias export @fpc_pir_obj_alloc_fpc, @fpc_pir_obj_alloc
 
 .proc export @fpc_pir_obj_free (%o: ptr) : void, cc "c"
 entry:
@@ -898,3 +936,130 @@ entry:
     %r = bswap.i16 %v
     ret %r
 .endproc
+
+; ---- TObject VMT & Base Methods (for --interp OOP) ----
+
+.proc export @SYSTEM___TOBJECT_______NEWINSTANCE__TOBJECT (%vmt: ptr) : ptr, cc "c"
+entry:
+    %o = call @fpc_pir_obj_alloc_fpc(%vmt)
+    ret %o
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______FREEINSTANCE (%self: ptr) : void, cc "c"
+entry:
+    call @fpc_pir_obj_free(%self)
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______DESTROY (%self: ptr, %vmt: ptr) : void, cc "c"
+entry:
+    %nz = cmp_ne.ptr %vmt, null
+    br %nz, L_free, L_done
+L_free:
+    call @fpc_pir_obj_free(%self)
+    jmp L_done
+L_done:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______AFTERCONSTRUCTION (%self: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______BEFOREDESTRUCTION (%self: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______SAFECALLEXCEPTION_TOBJECT_POINTER__LONGINT (%self: ptr, %eo: ptr, %ea: ptr) : i32, cc "c", signext
+entry:
+    ret 0
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______DEFAULTHANDLER_formal (%self: ptr, %msg: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______DEFAULTHANDLERSTR_formal (%self: ptr, %msg: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______DISPATCH_formal (%self: ptr, %msg: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______DISPATCHSTR_formal (%self: ptr, %msg: ptr) : void, cc "c"
+entry:
+    ret
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______EQUALS_TOBJECT__BOOLEAN (%self: ptr, %other: ptr) : i8, cc "c", zeroext
+entry:
+    %eq = cmp_eq.ptr %self, %other
+    ret %eq
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______GETHASHCODE__INT64 (%self: ptr) : i64, cc "c"
+entry:
+    %h = ptrtoint.i64 %self
+    ret %h
+.endproc
+
+.proc export @SYSTEM___TOBJECT_______TOSTRING__ANSISTRING (%self: ptr) : ptr, cc "c"
+entry:
+    ret null
+.endproc
+
+.rodata @__firt_tobj_name, align 1
+    .i8 7
+    .bytes "TObject"
+.enddata
+
+.data export @VMT__SYSTEM____TOBJECT, align 8
+    .i64 8
+    .i64 -8
+    .i64 0
+    .ptr @__firt_tobj_name
+    .i64 0
+    .i64 0
+    .i64 0
+    .i64 0
+    .i64 0
+    .i64 0
+    .i64 0
+    .i64 0
+    .ptr @SYSTEM___TOBJECT_______DESTROY
+    .ptr @SYSTEM___TOBJECT_______NEWINSTANCE__TOBJECT
+    .ptr @SYSTEM___TOBJECT_______FREEINSTANCE
+    .ptr @SYSTEM___TOBJECT_______SAFECALLEXCEPTION_TOBJECT_POINTER__LONGINT
+    .ptr @SYSTEM___TOBJECT_______DEFAULTHANDLER_formal
+    .ptr @SYSTEM___TOBJECT_______AFTERCONSTRUCTION
+    .ptr @SYSTEM___TOBJECT_______BEFOREDESTRUCTION
+    .ptr @SYSTEM___TOBJECT_______DEFAULTHANDLERSTR_formal
+    .ptr @SYSTEM___TOBJECT_______DISPATCH_formal
+    .ptr @SYSTEM___TOBJECT_______DISPATCHSTR_formal
+    .ptr @SYSTEM___TOBJECT_______EQUALS_TOBJECT__BOOLEAN
+    .ptr @SYSTEM___TOBJECT_______GETHASHCODE__INT64
+    .ptr @SYSTEM___TOBJECT_______TOSTRING__ANSISTRING
+    .i64 0
+.enddata
+
+.data export @VMT__SYSTEM____TOBJECT_indirect, align 8
+    .ptr @VMT__SYSTEM____TOBJECT
+.enddata
+
+.data export @RTTI__SYSTEM____TOBJECT_indirect, align 8
+    .i64 0
+.enddata
+
+.data export @RTTI__SYSTEM____BYTE_indirect, align 8
+    .i64 0
+.enddata
+
+.data export @RTTI__SYSTEM____LONGINT_indirect, align 8
+    .i64 0
+.enddata

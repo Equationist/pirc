@@ -11,7 +11,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
   FROM M2DA IMPORT
        WordSize, MinInt, MaxInt, PtrSize, Standard, rngchk, ovflchk, TypeAlign,
        inttyp, cardtyp, realtyp, chartyp, bitstyp, dbltyp, notyp,
-       stringtyp, lrltyp, undftyp, mainmod, sysmod,
+       stringtyp, lrltyp, undftyp, addrtyp, mainmod, sysmod,
        ObjPtr, StrPtr, ParPtr, ConstValue, StrForm, ObjClass;
   FROM M2SA IMPORT
        Symbol, sym, id, numtyp, intval, dblval, realval, lrlval, source, IdBuf,
@@ -42,7 +42,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
        LongVal, WordVal, SetConInt, ConvertTyp, GenHalt,
        EmitProcPrologue, EmitReturn, InitM2HM;
   FROM M2LA IMPORT
-       SetTarget, SetDebugInfo, SetSourceFile, EmitLoc,
+       SetTarget, SetPtrSize, SetPtrAlign, SetDebugInfo, SetSourceFile, EmitLoc,
        InitM2LM, NewLabel, AllocString,
        BeginFunc, BeginInitFunc, EmitLabelDef, EndFunc,
        RecordLocalInit, OutPirFile;
@@ -834,9 +834,9 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
         ob^.vlev := curLev;
         ob^.varpar := par^.varpar;
         IF (par^.typ^.form = Array) & par^.typ^.dyn THEN
-          al := PtrSize; sz := PtrSize + 4;
+          al := TypeAlign(addrtyp); sz := PtrSize + 4;
         ELSIF par^.varpar THEN
-          al := PtrSize; sz := PtrSize;
+          al := TypeAlign(addrtyp); sz := PtrSize;
         ELSE
           al := TypeAlign(par^.typ);
           sz := par^.typ^.size;
@@ -1537,6 +1537,58 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
           RETURN FALSE
         END;
         SetTarget(val);
+      ELSIF HasPrefix(arg, "--ptr-size=") THEN
+        SubStr(arg, 11, val);
+        IF StrEq(val, "2") THEN SetPtrSize(2)
+        ELSIF StrEq(val, "4") THEN SetPtrSize(4)
+        ELSIF StrEq(val, "8") THEN SetPtrSize(8)
+        ELSE
+          WriteErrString("m2-pir: invalid value for --ptr-size= (expected 2, 4, or 8): ");
+          WriteErrString(val); WriteErrLn;
+          RETURN FALSE
+        END;
+      ELSIF StrEq(arg, "--ptr-size") THEN
+        INC(i);
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for --ptr-size"); WriteErrLn;
+          RETURN FALSE
+        END;
+        n := GetArg(i, val);
+        IF StrEq(val, "2") THEN SetPtrSize(2)
+        ELSIF StrEq(val, "4") THEN SetPtrSize(4)
+        ELSIF StrEq(val, "8") THEN SetPtrSize(8)
+        ELSE
+          WriteErrString("m2-pir: invalid value for --ptr-size (expected 2, 4, or 8): ");
+          WriteErrString(val); WriteErrLn;
+          RETURN FALSE
+        END;
+      ELSIF HasPrefix(arg, "--ptr-align=") THEN
+        SubStr(arg, 12, val);
+        IF StrEq(val, "1") THEN SetPtrAlign(1)
+        ELSIF StrEq(val, "2") THEN SetPtrAlign(2)
+        ELSIF StrEq(val, "4") THEN SetPtrAlign(4)
+        ELSIF StrEq(val, "8") THEN SetPtrAlign(8)
+        ELSE
+          WriteErrString("m2-pir: invalid value for --ptr-align= (expected 1, 2, 4, or 8): ");
+          WriteErrString(val); WriteErrLn;
+          RETURN FALSE
+        END;
+      ELSIF StrEq(arg, "--ptr-align") THEN
+        INC(i);
+        IF i >= argc THEN
+          WriteErrString("m2-pir: missing argument for --ptr-align"); WriteErrLn;
+          RETURN FALSE
+        END;
+        n := GetArg(i, val);
+        IF StrEq(val, "1") THEN SetPtrAlign(1)
+        ELSIF StrEq(val, "2") THEN SetPtrAlign(2)
+        ELSIF StrEq(val, "4") THEN SetPtrAlign(4)
+        ELSIF StrEq(val, "8") THEN SetPtrAlign(8)
+        ELSE
+          WriteErrString("m2-pir: invalid value for --ptr-align (expected 1, 2, 4, or 8): ");
+          WriteErrString(val); WriteErrLn;
+          RETURN FALSE
+        END;
       ELSIF StrEq(arg, "--no-range-check") OR StrEq(arg, "-R") THEN
         rngchk := FALSE;
       ELSIF StrEq(arg, "--overflow-check") OR StrEq(arg, "-V") THEN
@@ -1546,7 +1598,7 @@ MODULE M2Pir; (* NW 6.3.83; WH 30.9.87; HS 17.9.91 / 29.5.92 *)
       ELSIF StrEq(arg, "--emit-pir") THEN
         (* default behavior *)
       ELSIF StrEq(arg, "--help") OR StrEq(arg, "-h") THEN
-        WriteErrString("Usage: m2-pir [--target=<triple>] [-I <dir>] [--out-dir <dir>] [-o <out>] [-g] [--no-range-check] <input.DEF|input.MOD>");
+        WriteErrString("Usage: m2-pir [--target=<triple>] [--ptr-size=<2|4|8>] [--ptr-align=<1|2|4|8>] [-I <dir>] [--out-dir <dir>] [-o <out>] [-g] [--no-range-check] <input.DEF|input.MOD>");
         WriteErrLn;
         M2RT.Halt(0);
       ELSIF arg[0] = "-" THEN

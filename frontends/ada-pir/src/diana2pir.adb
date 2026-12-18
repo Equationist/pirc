@@ -14,7 +14,7 @@ with Cg_Stmt;
 with Lib_Binder;
 
 procedure Diana2Pir is
-   Target_Triple : Unbounded_String := To_Unbounded_String ("aarch64-apple-darwin");
+   Target_Triple : Unbounded_String := To_Unbounded_String ("generic");
    Output_Path   : Unbounded_String := Null_Unbounded_String;
    Record_Obj    : Unbounded_String := Null_Unbounded_String;
    Lib_Dir       : Unbounded_String := To_Unbounded_String ("ADA__LIB");

@@ -63,17 +63,18 @@ static const char *linux_multiarch_dir(void) {
 }
 
 void platform_init_driver(void) {
-  dumpmachine_str = linux_multiarch_dir();
   default_as = resolve_pirc();
+  dumpmachine_str = pir_effective_triple();
 }
 
 void platform_init_cc1(void) {
-  pir_common_init_cc1("linux");
+  pir_common_init_cc1(pir_host_os_name());
 }
 
 void platform_stdinc_paths(StringArray *paths) {
   char *hdr_dir = resolve_slimcc_headers();
-  const char *os = pir_effective_os("linux");
+  const char *host_os = pir_host_os_name();
+  const char *os = pir_effective_os(host_os);
 
   if (strcmp(os, "linux") == 0) {
     char *linux_fix = format("%s/platform_fix/linux", hdr_dir);
@@ -81,22 +82,35 @@ void platform_stdinc_paths(StringArray *paths) {
       add_include_path(paths, linux_fix);
     add_include_path(paths, format("%s/include", hdr_dir));
 
-    const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
-    const char *multiarch = linux_multiarch_dir();
+    if (strcmp(host_os, "linux") == 0 || (opt_isysroot && opt_isysroot[0])) {
+      const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
+      const char *multiarch = linux_multiarch_dir();
 
+      char *p_local = format("%s/usr/local/include", root);
+      if (file_exists(p_local))
+        add_include_path(paths, p_local);
+
+      char *p_ma = format("%s/usr/include/%s", root, multiarch);
+      if (file_exists(p_ma))
+        add_include_path(paths, p_ma);
+
+      add_include_path(paths, format("%s/usr/include", root));
+    }
+    return;
+  }
+
+  /* Native BSD / other POSIX host targeting its own OS. */
+  if (strcmp(os, host_os) == 0 && strcmp(os, "unknown") != 0) {
+    add_include_path(paths, format("%s/include", hdr_dir));
+    const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
     char *p_local = format("%s/usr/local/include", root);
     if (file_exists(p_local))
       add_include_path(paths, p_local);
-
-    char *p_ma = format("%s/usr/include/%s", root, multiarch);
-    if (file_exists(p_ma))
-      add_include_path(paths, p_ma);
-
     add_include_path(paths, format("%s/usr/include", root));
     return;
   }
 
-  /* Cross-targeting non-Linux OS: avoid host Linux /usr/include. */
+  /* Cross-targeting a different OS: avoid host /usr/include. */
   if (strcmp(os, "macos") == 0) {
     char *mac_fix = format("%s/platform_fix/macos_arm64", hdr_dir);
     if (file_exists(mac_fix))
@@ -108,17 +122,45 @@ void platform_stdinc_paths(StringArray *paths) {
 }
 
 void platform_search_dirs(StringArray *paths) {
-  const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
-  const char *multiarch = linux_multiarch_dir();
+  const char *host_os = pir_host_os_name();
+  const char *os = pir_effective_os(host_os);
 
-  char *cands[4];
-  cands[0] = format("%s/usr/lib/%s", root, multiarch);
-  cands[1] = format("%s/usr/local/lib", root);
-  cands[2] = format("%s/usr/lib", root);
-  cands[3] = format("%s/lib", root);
-  for (int i = 0; i < 4; i++) {
-    if (file_exists(cands[i]))
-      strarray_push(paths, cands[i]);
+  if (strcmp(os, "linux") == 0 && (strcmp(host_os, "linux") == 0 || (opt_isysroot && opt_isysroot[0]))) {
+    const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
+    const char *multiarch = linux_multiarch_dir();
+
+    char *cands[4];
+    cands[0] = format("%s/usr/lib/%s", root, multiarch);
+    cands[1] = format("%s/usr/local/lib", root);
+    cands[2] = format("%s/usr/lib", root);
+    cands[3] = format("%s/lib", root);
+    for (int i = 0; i < 4; i++) {
+      if (file_exists(cands[i]))
+        strarray_push(paths, cands[i]);
+    }
+    return;
+  }
+
+  if (strcmp(os, host_os) == 0 && strcmp(os, "unknown") != 0) {
+    const char *root = (opt_isysroot && opt_isysroot[0]) ? opt_isysroot : "";
+    char *cands[3];
+    cands[0] = format("%s/usr/local/lib", root);
+    cands[1] = format("%s/usr/lib", root);
+    cands[2] = format("%s/lib", root);
+    for (int i = 0; i < 3; i++) {
+      if (file_exists(cands[i]))
+        strarray_push(paths, cands[i]);
+    }
+    return;
+  }
+
+  if (opt_isysroot && opt_isysroot[0]) {
+    char *p1 = format("%s/usr/lib", opt_isysroot);
+    if (file_exists(p1))
+      strarray_push(paths, p1);
+    char *p2 = format("%s/lib", opt_isysroot);
+    if (file_exists(p2))
+      strarray_push(paths, p2);
   }
 }
 

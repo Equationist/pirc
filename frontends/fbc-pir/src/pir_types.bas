@@ -13,6 +13,11 @@ type PIRUDTENTRY
 	in_prog  as integer
 end type
 
+type PIRSYMSIGENTRY
+	sig_body   as string
+	is_defined as integer
+end type
+
 type PIRTYPESCTX
 	fbstring_emitted as integer
 	udts(any)        as PIRUDTENTRY
@@ -20,6 +25,10 @@ type PIRTYPESCTX
 	sig_set          as TSTRSET
 	sig_inited       as integer
 	sig_count        as integer
+	sym_sig_set      as TSTRSET
+	sym_sig_inited   as integer
+	sym_sigs(any)    as PIRSYMSIGENTRY
+	sym_sig_count    as integer
 end type
 
 dim shared tctx as PIRTYPESCTX
@@ -35,6 +44,15 @@ sub pirTypesReset( )
 	strsetInit( @tctx.sig_set, 128 )
 	tctx.sig_inited = TRUE
 	tctx.sig_count = 0
+
+	if( tctx.sym_sig_inited ) then
+		strsetEnd( @tctx.sym_sig_set )
+		tctx.sym_sig_inited = FALSE
+	end if
+	strsetInit( @tctx.sym_sig_set, 256 )
+	tctx.sym_sig_inited = TRUE
+	tctx.sym_sig_count = 0
+	erase tctx.sym_sigs
 end sub
 
 function pirPtrSize( ) as integer
@@ -80,6 +98,13 @@ function pirIsAggregateType( byval dtype as integer, byval subtype as FBSYMBOL p
 	end select
 end function
 
+function pirAggregateTypeName( byval dtype as integer, byval subtype as FBSYMBOL ptr ) as string
+	if( typeGetDtOnly( dtype ) = FB_DATATYPE_STRING ) then
+		return pirEnsureFbStringType( )
+	end if
+	return pirEnsureStructType( subtype )
+end function
+
 function pirScalarType( byval dtype as integer ) as string
 	if( typeGetPtrCnt( dtype ) > 0 ) then
 		return "ptr"
@@ -114,8 +139,9 @@ function pirScalarType( byval dtype as integer ) as string
 	end select
 end function
 
-'' Returns " signext" or " zeroext" for sub-word C ABI integer types, else "".
-function pirExtAttr( byval dtype as integer ) as string
+'' Returns " signext" or " zeroext" for sub-word / 32-bit C ABI integer types, else "".
+'' When for_vararg = TRUE, restricts to i8/i16 per PIR v1.0.0 §7.1 #7.
+function pirExtAttr( byval dtype as integer, byval for_vararg as integer = FALSE ) as string
 	if( typeGetPtrCnt( dtype ) > 0 ) then
 		return ""
 	end if
@@ -128,22 +154,30 @@ function pirExtAttr( byval dtype as integer ) as string
 		return " signext"
 	case FB_DATATYPE_BOOLEAN, FB_DATATYPE_UBYTE, FB_DATATYPE_CHAR, FB_DATATYPE_USHORT
 		return " zeroext"
-	case else
-		return ""
+	case FB_DATATYPE_LONG
+		if( not for_vararg ) then return " signext"
+	case FB_DATATYPE_ULONG
+		if( not for_vararg ) then return " zeroext"
+	case FB_DATATYPE_INTEGER
+		if( (not for_vararg) and (not fbIs64Bit( )) ) then return " signext"
+	case FB_DATATYPE_UINT
+		if( (not for_vararg) and (not fbIs64Bit( )) ) then return " zeroext"
 	end select
+	return ""
 end function
 
 function pirEnsureFbStringType( ) as string
+	dim as string tname = "@" + pir_opt.mod_prefix + "FBSTRING"
 	if( tctx.fbstring_emitted = FALSE ) then
 		tctx.fbstring_emitted = TRUE
 		dim as string it = pirIntPtrType( )
-		pirEmitTypeLine( ".type @FBSTRING, struct" )
+		pirEmitTypeLine( ".type " + tname + ", struct" )
 		pirEmitTypeLine( "    .field ptr" )
 		pirEmitTypeLine( "    .field " + it )
 		pirEmitTypeLine( "    .field " + it )
 		pirEmitTypeLine( ".endtype" )
 	end if
-	return "@FBSTRING"
+	return tname
 end function
 
 private function hFindOrAddUdt( byval udt as FBSYMBOL ptr ) as integer
@@ -156,7 +190,7 @@ private function hFindOrAddUdt( byval udt as FBSYMBOL ptr ) as integer
 	tctx.udt_count += 1
 	redim preserve tctx.udts(0 to tctx.udt_count - 1)
 	tctx.udts(idx).udt_sym = udt
-	tctx.udts(idx).pir_name = "@__fb_udt_" + str( idx )
+	tctx.udts(idx).pir_name = "@" + pir_opt.mod_prefix + "__fb_udt_" + str( idx )
 	tctx.udts(idx).emitted = FALSE
 	tctx.udts(idx).in_prog = FALSE
 	return idx
@@ -220,11 +254,13 @@ end function
 
 function pirSymAlign( byval sym as FBSYMBOL ptr ) as integer
 	if( sym = NULL ) then return pirPtrSize( )
-	if( symbIsRef( sym ) or symbIsImport( sym ) ) then
-		return pirPtrSize( )
-	end if
 	dim as integer dtype = symbGetFullType( sym )
 	dim as FBSYMBOL ptr subtype = symbGetSubtype( sym )
+	if( symbIsVar( sym ) or symbIsField( sym ) ) then
+		symbGetRealType( sym, dtype, subtype )
+	elseif( symbIsRef( sym ) or symbIsImport( sym ) ) then
+		return pirPtrSize( )
+	end if
 	if( pirIsVaListType( dtype, subtype ) ) then
 		return pirPtrSize( )
 	end if
@@ -362,10 +398,7 @@ end function
 function pirProcRetAggType( byval proc as FBSYMBOL ptr ) as string
 	dim as integer rdt = symbGetProcRealType( proc )
 	dim as FBSYMBOL ptr rsub = symbGetProcRealSubtype( proc )
-	if( typeGetDtOnly( rdt ) = FB_DATATYPE_STRING ) then
-		return pirEnsureFbStringType( )
-	end if
-	return pirEnsureStructType( rsub )
+	return pirAggregateTypeName( rdt, rsub )
 end function
 
 function pirProcRetScalarType( byval proc as FBSYMBOL ptr ) as string
@@ -375,8 +408,8 @@ function pirProcRetScalarType( byval proc as FBSYMBOL ptr ) as string
 	return pirScalarType( symbGetProcRealType( proc ) )
 end function
 
-'' Formats the parameter type list (without enclosing parens) for .sig or .proc extern.
-private function hFormatProcSigBody( byval proc as FBSYMBOL ptr ) as string
+'' Formats the parameter type list and return type for .sig or .proc extern.
+function pirFormatProcSigBody( byval proc as FBSYMBOL ptr ) as string
 	dim as string plist = ""
 	dim as integer pcnt = 0
 
@@ -406,11 +439,7 @@ private function hFormatProcSigBody( byval proc as FBSYMBOL ptr ) as string
 			if( pirIsVaListType( dtype, subtype ) ) then
 				plist += "byval(va_list)"
 			elseif( pirIsAggregateType( dtype, subtype ) ) then
-				if( typeGetDtOnly( dtype ) = FB_DATATYPE_STRING ) then
-					plist += "byval(" + pirEnsureFbStringType( ) + ")"
-				else
-					plist += "byval(" + pirEnsureStructType( subtype ) + ")"
-				end if
+				plist += "byval(" + pirAggregateTypeName( dtype, subtype ) + ")"
 			else
 				plist += pirScalarType( dtype ) + pirExtAttr( dtype )
 			end if
@@ -433,24 +462,62 @@ private function hFormatProcSigBody( byval proc as FBSYMBOL ptr ) as string
 end function
 
 function pirEnsureProcSig( byval proc as FBSYMBOL ptr ) as string
-	dim as string body = hFormatProcSigBody( proc )
+	dim as string body = pirFormatProcSigBody( proc )
 	dim as any ptr found = hashLookup( @tctx.sig_set.hash, strptr( body ) )
 	if( found <> NULL ) then
 		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
-		return "@__fb_sig_" + str( item->userdata )
+		return "@" + pir_opt.mod_prefix + "__fb_sig_" + str( item->userdata )
 	end if
 	dim as integer sid = tctx.sig_count
 	tctx.sig_count += 1
 	strsetAdd( @tctx.sig_set, body, sid )
-	dim as string sname = "@__fb_sig_" + str( sid )
+	dim as string sname = "@" + pir_opt.mod_prefix + "__fb_sig_" + str( sid )
 	pirEmitSigLine( ".sig " + sname + " " + body )
 	return sname
 end function
 
-function pirFormatProcExtern( byval proc as FBSYMBOL ptr ) as string
-	dim as string mname = *symbGetMangledName( proc )
+function pirGetSymSig( byref mname as string ) as string
+	dim as any ptr found = hashLookup( @tctx.sym_sig_set.hash, strptr( mname ) )
+	if( found <> NULL ) then
+		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
+		return tctx.sym_sigs(item->userdata).sig_body
+	end if
+	return ""
+end function
+
+sub pirSetSymSig( byref mname as string, byref sig_body as string, byval is_defined as integer = FALSE )
+	dim as any ptr found = hashLookup( @tctx.sym_sig_set.hash, strptr( mname ) )
+	if( found <> NULL ) then
+		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
+		dim as integer idx = item->userdata
+		if( is_defined ) then
+			tctx.sym_sigs(idx).sig_body = sig_body
+			tctx.sym_sigs(idx).is_defined = TRUE
+		elseif( len( tctx.sym_sigs(idx).sig_body ) = 0 ) then
+			tctx.sym_sigs(idx).sig_body = sig_body
+		end if
+		exit sub
+	end if
+	dim as integer idx = tctx.sym_sig_count
+	tctx.sym_sig_count += 1
+	redim preserve tctx.sym_sigs(0 to tctx.sym_sig_count - 1)
+	tctx.sym_sigs(idx).sig_body = sig_body
+	tctx.sym_sigs(idx).is_defined = is_defined
+	strsetAdd( @tctx.sym_sig_set, mname, idx )
+end sub
+
+function pirIsProcNameDefined( byref mname as string ) as integer
+	dim as any ptr found = hashLookup( @tctx.sym_sig_set.hash, strptr( mname ) )
+	if( found <> NULL ) then
+		dim as TSTRSETITEM ptr item = cptr( TSTRSETITEM ptr, found )
+		return tctx.sym_sigs(item->userdata).is_defined
+	end if
+	return FALSE
+end function
+
+function pirFormatProcExternWithBody( byref mname as string, byref sig_body as string ) as string
 	dim as string qname = pirQuoteSym( mname )
-	dim as string body = hFormatProcSigBody( proc )
+	dim as string body = sig_body
 	'' Special case: setjmp / _setjmp needs returns_twice so pirc preserves live values across GOSUB/setjmp
 	if( mname = "setjmp" or mname = "_setjmp" or mname = "__setjmp" or mname = "sigsetjmp" ) then
 		body += ", returns_twice"
@@ -458,7 +525,15 @@ function pirFormatProcExtern( byval proc as FBSYMBOL ptr ) as string
 	return ".proc extern " + qname + " " + body
 end function
 
-sub pirEnsureExternFunc( byref cname as string, byref pir_sig_line as string )
+function pirFormatProcExtern( byval proc as FBSYMBOL ptr ) as string
+	dim as string mname = *symbGetMangledName( proc )
+	return pirFormatProcExternWithBody( mname, pirFormatProcSigBody( proc ) )
+end function
+
+sub pirEnsureExternFunc( byref cname as string, byref pir_sig_line as string, byref sig_body as string = "" )
+	if( len( sig_body ) > 0 ) then
+		pirSetSymSig( cname, sig_body, FALSE )
+	end if
 	dim as string key = "extfn:" + cname
 	if( pirHasDeclKey( key ) = FALSE ) then
 		pirMarkDeclKey( key )

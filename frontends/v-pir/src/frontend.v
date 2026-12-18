@@ -13,10 +13,23 @@ import v.ssa.optimize
 import v.transform
 import v.types
 
+struct PirTargetInfo {
+	triple        string
+	arch          string
+	os            string
+	abi           string
+	obj_format    string
+	pal           string
+	rt_pal        string
+	rt_arch       string
+	ptr_bytes     int
+	is_big_endian bool
+}
+
 struct FrontendOptions {
 	input_path  string
 	vroot       string
-	target      string
+	target_info PirTargetInfo
 	defines     []string
 	search_dirs []string
 	no_builtin  bool
@@ -25,82 +38,122 @@ struct FrontendOptions {
 }
 
 struct FrontendResult {
-	ast       &flat.FlatAst
-	module    &ssa.Module
-	ptr_bytes int
+	ast    &flat.FlatAst
+	module &ssa.Module
 }
 
-// target_triple_to_v_target maps a pirc target triple (e.g. aarch64-apple-darwin,
-// x86_64-unknown-linux-gnu, riscv64-unknown-linux-gnu) to V's pref.Target.
-fn target_triple_to_v_target(triple string) (pref.Target, int) {
-	t := triple.to_lower()
-	mut v_os := 'linux'
-	if t.contains('darwin') || t.contains('macos') {
-		v_os = 'macos'
-	} else if t.contains('windows') || t.contains('msvc') || t.contains('mingw') {
-		v_os = 'windows'
-	} else if t.contains('freebsd') {
-		v_os = 'freebsd'
-	} else if t.contains('openbsd') {
-		v_os = 'openbsd'
-	} else if t.contains('netbsd') {
-		v_os = 'netbsd'
-	} else if t.contains('dragonfly') {
-		v_os = 'dragonfly'
-	} else if t.starts_with('wasm32') {
-		v_os = 'wasm32_emscripten'
+// query_pirc_target_info queries `pirc [--target=...] --print-target-info` for
+// authoritative target metadata (triple, arch, os, abi, pal, rt_pal, ptr_bytes, endian).
+fn query_pirc_target_info(pirc_path string, requested_target string) !PirTargetInfo {
+	mut args := [pirc_path]
+	if requested_target.len > 0 {
+		args << '--target=${requested_target}'
+	}
+	args << '--print-target-info'
+	res := os.exec(args)
+	if res.exit_code != 0 {
+		msg := res.output.trim_space()
+		if msg.len > 0 {
+			return error('v-pir: ${msg}')
+		}
+		return error('v-pir: `${pirc_path} --print-target-info` failed with exit code ${res.exit_code}')
 	}
 
-	mut v_arch := 'arm64'
-	mut ptr_bytes := 8
-	if t.starts_with('x86_64') || t.starts_with('amd64') {
-		v_arch = 'amd64'
-	} else if t.starts_with('aarch64') || t.starts_with('arm64') {
-		v_arch = 'arm64'
-	} else if t.starts_with('riscv64') {
-		v_arch = 'riscv64'
-	} else if t.starts_with('riscv32') {
-		v_arch = 'riscv32'
-		ptr_bytes = 4
-	} else if t.starts_with('i386') || t.starts_with('i686') || t.starts_with('x86-') {
-		v_arch = 'x86'
-		ptr_bytes = 4
-	} else if t.starts_with('armv7') || t.starts_with('arm-') || t.starts_with('thumb') {
-		v_arch = 'arm32'
-		ptr_bytes = 4
-	} else if t.starts_with('powerpc64le') || t.starts_with('ppc64le') {
-		v_arch = 'ppc64le'
-	} else if t.starts_with('powerpc64') || t.starts_with('ppc64') {
-		v_arch = 'ppc64'
-	} else if t.starts_with('powerpc') || t.starts_with('ppc') {
-		v_arch = 'ppc'
-		ptr_bytes = 4
-	} else if t.starts_with('s390x') {
-		v_arch = 's390x'
-	} else if t.starts_with('loongarch64') {
-		v_arch = 'loongarch64'
-	} else if t.starts_with('sparc64') {
-		v_arch = 'sparc64'
-	} else if t.starts_with('wasm32') {
-		v_arch = 'wasm32'
-		ptr_bytes = 4
-	} else if t.starts_with('mips64') {
-		v_arch = 'riscv64'
-	} else if t.starts_with('mips') || t.starts_with('sparc') || t.starts_with('m68k')
-		|| t.starts_with('xtensa') {
-		v_arch = 'riscv32'
-		ptr_bytes = 4
-	} else if t.starts_with('avr') || t.starts_with('msp430') || t.starts_with('pic')
-		|| t.starts_with('i8051') {
-		v_arch = 'riscv32'
-		ptr_bytes = 2
+	mut triple := ''
+	mut arch := ''
+	mut os_name := ''
+	mut abi := ''
+	mut obj_format := ''
+	mut pal := ''
+	mut rt_pal := ''
+	mut rt_arch := ''
+	mut ptr_bytes := 0
+	mut endian := ''
+
+	for raw_line in res.output.split_into_lines() {
+		line := raw_line.trim_space()
+		eq := line.index('=') or { continue }
+		key := line[..eq].trim_space()
+		val := line[eq + 1..].trim_space()
+		match key {
+			'triple' { triple = val }
+			'arch' { arch = val }
+			'os' { os_name = val }
+			'abi' { abi = val }
+			'obj_format' { obj_format = val }
+			'pal' { pal = val }
+			'rt_pal' { rt_pal = val }
+			'rt_arch' { rt_arch = val }
+			'ptr_bytes' { ptr_bytes = val.int() }
+			'endian' { endian = val }
+			else {}
+		}
 	}
 
-	vt := pref.target_from(v_os, v_arch) or { pref.host_target() }
-	if ptr_bytes != 2 {
-		ptr_bytes = vt.pointer_bits / 8
+	if triple.len == 0 || arch.len == 0 || os_name.len == 0 || ptr_bytes <= 0
+		|| endian !in ['little', 'big'] {
+		return error('v-pir: malformed `--print-target-info` output from `${pirc_path}`')
 	}
-	return vt, ptr_bytes
+
+	return PirTargetInfo{
+		triple:        triple
+		arch:          arch
+		os:            os_name
+		abi:           abi
+		obj_format:    obj_format
+		pal:           pal
+		rt_pal:        rt_pal
+		rt_arch:       rt_arch
+		ptr_bytes:     ptr_bytes
+		is_big_endian: endian == 'big'
+	}
+}
+
+// pir_target_info_to_v_target maps authoritative pirc target metadata to V's pref.Target.
+fn pir_target_info_to_v_target(tinfo PirTargetInfo) !pref.Target {
+	v_arch := match tinfo.arch {
+		'x86_64' { 'amd64' }
+		'aarch64' { 'arm64' }
+		'i386' { 'x86' }
+		'riscv64' { 'riscv64' }
+		'riscv32', 'riscv32ec' { 'riscv32' }
+		'armv4t', 'armv5te', 'armv6', 'armv7', 'thumbv6m', 'thumbv7m', 'thumbv7em',
+		'thumbv8m.base', 'thumbv8m.main' { 'arm32' }
+		'powerpc64le' { 'ppc64le' }
+		'powerpc64' { 'ppc64' }
+		'powerpc' { 'ppc' }
+		's390x' { 's390x' }
+		'loongarch64' { 'loongarch64' }
+		'sparc64' { 'sparc64' }
+		'wasm32' { 'wasm32' }
+		else {
+			if tinfo.ptr_bytes >= 8 {
+				if tinfo.is_big_endian { 'ppc64' } else { 'riscv64' }
+			} else {
+				if tinfo.is_big_endian { 'ppc' } else { 'riscv32' }
+			}
+		}
+	}
+
+	v_os := match tinfo.os {
+		'macos' { 'macos' }
+		'linux' { 'linux' }
+		'windows' { 'windows' }
+		'freebsd' { 'freebsd' }
+		'openbsd' { 'openbsd' }
+		'netbsd' { 'netbsd' }
+		'dragonfly' { 'dragonfly' }
+		'wasi', 'baremetal', 'uefi', 'unknown' {
+			if v_arch == 'wasm32' { 'wasm32_emscripten' } else { 'linux' }
+		}
+		else {
+			if v_arch == 'wasm32' { 'wasm32_emscripten' } else { 'linux' }
+		}
+	}
+
+	return pref.target_from(v_os, v_arch) or {
+		return error('v-pir: unsupported target mapping for `${tinfo.triple}` (os=${tinfo.os}, arch=${tinfo.arch}): ${err}')
+	}
 }
 
 // dir_has_v_sources checks whether a directory contains at least one non-test .v file.
@@ -140,7 +193,8 @@ fn resolve_module_dir(mod_name string, project_root string, vroot string, search
 // (parser -> recursive imports -> TypeChecker -> transform -> markused -> ssa.build_with_options)
 // and returns the resulting FlatAst and ssa.Module.
 fn run_v_frontend(opts FrontendOptions) !FrontendResult {
-	v_target, ptr_bytes := target_triple_to_v_target(opts.target)
+	tinfo := opts.target_info
+	v_target := pir_target_info_to_v_target(tinfo)!
 	mut prefs := pref.new_preferences()
 	prefs.vroot = opts.vroot
 	prefs.target = v_target
@@ -333,8 +387,8 @@ fn run_v_frontend(opts FrontendOptions) !FrontendResult {
 
 	// 6. Probe any unknown C constants and C struct layouts from system headers, then build SSA.
 	target_data := ssa.TargetData{
-		ptr_size:      ptr_bytes
-		endian_little: v_target.endian != 'big'
+		ptr_size:      tinfo.ptr_bytes
+		endian_little: !tinfo.is_big_endian
 		os:            v_target.os
 		arch:          v_target.arch
 	}
@@ -365,8 +419,7 @@ fn run_v_frontend(opts FrontendOptions) !FrontendResult {
 	}
 
 	return FrontendResult{
-		ast:       a
-		module:    m
-		ptr_bytes: ptr_bytes
+		ast:    a
+		module: m
 	}
 }

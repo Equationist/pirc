@@ -280,6 +280,8 @@ set_externs(Void)
 	exit(1);
 	}
 
+    pir_init_target_info();
+    pir_sync_target_typesizes();
     if (wordalign)
 	typealign[TYDREAL] = typealign[TYDCOMPLEX] = typealign[TYREAL];
     szleng = typesize[TYLONG];
@@ -436,13 +438,15 @@ show_help(char *progname)
  static char *
 pir_default_outname(const char *src)
 {
-	const char *base = strrchr(src, '/');
+	const char *s1 = strrchr(src, '/');
+	const char *s2 = strrchr(src, '\\');
+	const char *sep = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+	const char *base = sep ? sep + 1 : src;
 	const char *dot;
 	size_t dirlen = (outbuf && *outbuf) ? strlen(outbuf) : 0;
 	size_t len;
 	char *res;
 
-	base = base ? base + 1 : src;
 	dot = strrchr(base, '.');
 	len = dot ? (size_t)(dot - base) : strlen(base);
 	res = (char *)ckalloc((int)(dirlen + len + 5));
@@ -484,6 +488,7 @@ main(int argc, char **argv)
 
 	diagfile = stderr;
 	setbuf(stderr, stderrbuf);	/* arrange for fast error msgs */
+	pir_argv0 = (argc > 0 && argv) ? argv[0] : NULL;
 
 	argkludge(&argc, &argv);		/* for _WIN32 */
 	argc = I_args(argc, argv);	/* extract -I, --target=, --no-noalias args */

@@ -9,6 +9,8 @@
  * `noalias` annotations per Fortran 77 (ANSI X3.9-1978 §15.9.3.6).
  */
 
+#include "../common/pir_bridge_common.h"
+
 #include "defs.h"
 #include "p1defs.h"
 #include "names.h"
@@ -22,6 +24,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef F77_PIR_REPO_ROOT
+#define F77_PIR_REPO_ROOT ""
+#endif
 
 extern int uselonglong;
 extern int forcedouble;
@@ -45,6 +51,10 @@ extern char *dcm_fmt_string;
 char *pir_target_triple = NULL;
 char *pir_output_path = NULL;
 int pir_use_noalias = 1;
+const char *pir_argv0 = NULL;
+
+static PirCommonTargetInfo pir_tinfo;
+static int pir_tinfo_ready = 0;
 
 FILE *pir_decls_file = NULL;
 char *pir_decls_fname = "pir_decls";
@@ -211,40 +221,139 @@ static int pir_int_bits(const char *t) {
     return 0; /* iptr or non-int */
 }
 
-static int pir_ptr_align(void) {
-    char arch[32];
+static void pir_extract_triple_arch(const char *triple, char *out, size_t cap) {
     size_t i = 0;
-    if (!pir_target_triple || !*pir_target_triple)
-        return (int)sizeof(void *) >= 8 ? 8 : 4;
-    while (pir_target_triple[i] && pir_target_triple[i] != '-' && i + 1 < sizeof(arch)) {
-        arch[i] = (char)tolower((unsigned char)pir_target_triple[i]);
+    if (!triple) {
+        if (cap > 0) out[0] = '\0';
+        return;
+    }
+    while (triple[i] && triple[i] != '-' && i + 1 < cap) {
+        out[i] = (char)tolower((unsigned char)triple[i]);
         i++;
     }
-    arch[i] = '\0';
-    if (strcmp(arch, "generic") == 0)
-        return (int)sizeof(void *) >= 8 ? 8 : 4;
-    if (strcmp(arch, "avr") == 0)
-        return 1;
-    if (strcmp(arch, "msp430") == 0 ||
-        strncmp(arch, "pic16", 5) == 0 || strncmp(arch, "pic18", 5) == 0 ||
-        strcmp(arch, "i8051") == 0 || strcmp(arch, "mcs51") == 0 || strcmp(arch, "8051") == 0 ||
-        strncmp(arch, "z80", 3) == 0 || strcmp(arch, "zilog80") == 0 ||
-        strncmp(arch, "stm8", 4) == 0 || strncmp(arch, "mos", 3) == 0 ||
-        strcmp(arch, "6502") == 0 || strncmp(arch, "65c02", 5) == 0 ||
-        strcmp(arch, "w65c02") == 0 || strcmp(arch, "65816") == 0 ||
-        strcmp(arch, "w65816") == 0 || strcmp(arch, "65c816") == 0)
-        return 2;
-    if (strcmp(arch, "i386") == 0 || strcmp(arch, "i486") == 0 ||
-        strcmp(arch, "i586") == 0 || strcmp(arch, "i686") == 0 || strcmp(arch, "x86") == 0 ||
-        strncmp(arch, "riscv32", 7) == 0 || strncmp(arch, "rv32", 4) == 0 ||
-        strcmp(arch, "powerpc") == 0 || strcmp(arch, "ppc") == 0 || strcmp(arch, "ppc32") == 0 ||
-        strcmp(arch, "sparc") == 0 || strcmp(arch, "sparcv8") == 0 || strcmp(arch, "sparc32") == 0 ||
-        strcmp(arch, "mips") == 0 || strcmp(arch, "mipsel") == 0 ||
-        strcmp(arch, "m68k") == 0 || strcmp(arch, "xtensa") == 0 ||
-        strcmp(arch, "arm") == 0 || strncmp(arch, "armv", 4) == 0 ||
-        strncmp(arch, "thumb", 5) == 0 || strcmp(arch, "wasm32") == 0)
-        return 4;
-    return 8;
+    out[i] = '\0';
+}
+
+static void pir_fallback_target_info(const char *triple, PirCommonTargetInfo *out) {
+    char arch[32];
+    memset(out, 0, sizeof(*out));
+    out->ptr_bytes = 8;
+    out->ptr_align = 8;
+    out->c_int_bytes = 4;
+
+    pir_extract_triple_arch(triple, arch, sizeof(arch));
+    snprintf(out->arch, sizeof(out->arch), "%s", arch);
+    if (!arch[0] || strcmp(arch, "generic") == 0)
+        return;
+
+    if (strcmp(arch, "avr") == 0) {
+        out->ptr_bytes = 2;
+        out->ptr_align = 1;
+        out->c_int_bytes = 2;
+    } else if (strcmp(arch, "msp430") == 0 ||
+               strncmp(arch, "pic16", 5) == 0 || strncmp(arch, "pic18", 5) == 0 ||
+               strcmp(arch, "i8051") == 0 || strcmp(arch, "mcs51") == 0 || strcmp(arch, "8051") == 0 ||
+               strncmp(arch, "z80", 3) == 0 || strcmp(arch, "zilog80") == 0 ||
+               strncmp(arch, "stm8", 4) == 0 || strncmp(arch, "mos", 3) == 0 ||
+               strcmp(arch, "6502") == 0 || strncmp(arch, "65c02", 5) == 0 ||
+               strcmp(arch, "w65c02") == 0 || strcmp(arch, "65816") == 0 ||
+               strcmp(arch, "w65816") == 0 || strcmp(arch, "65c816") == 0) {
+        out->ptr_bytes = 2;
+        out->ptr_align = 2;
+        out->c_int_bytes = 2;
+    } else if (strcmp(arch, "i386") == 0 || strcmp(arch, "i486") == 0 ||
+               strcmp(arch, "i586") == 0 || strcmp(arch, "i686") == 0 || strcmp(arch, "x86") == 0 ||
+               strncmp(arch, "riscv32", 7) == 0 || strncmp(arch, "rv32", 4) == 0 ||
+               strcmp(arch, "powerpc") == 0 || strcmp(arch, "ppc") == 0 || strcmp(arch, "ppc32") == 0 ||
+               strcmp(arch, "sparc") == 0 || strcmp(arch, "sparcv8") == 0 || strcmp(arch, "sparc32") == 0 ||
+               strcmp(arch, "mips") == 0 || strcmp(arch, "mipsel") == 0 ||
+               strcmp(arch, "m68k") == 0 || strcmp(arch, "xtensa") == 0 ||
+               strcmp(arch, "arm") == 0 || strncmp(arch, "armv", 4) == 0 ||
+               strncmp(arch, "thumb", 5) == 0 || strcmp(arch, "wasm32") == 0) {
+        out->ptr_bytes = 4;
+        out->ptr_align = 4;
+    }
+}
+
+void pir_init_target_info(void) {
+    const char *req = (pir_target_triple && pir_target_triple[0] &&
+                       strcmp(pir_target_triple, "generic") != 0)
+                    ? pir_target_triple : NULL;
+    pir_tinfo_ready = 1;
+
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        char pirc_path[PATH_MAX];
+        int found_pirc = 0;
+        const char *env_pirc = getenv("PIRC");
+
+        if (env_pirc && env_pirc[0]) {
+            snprintf(pirc_path, sizeof(pirc_path), "%s", env_pirc);
+            found_pirc = 1;
+        }
+        if (!found_pirc && pir_argv0 && pir_argv0[0]) {
+            const char *s1 = strrchr(pir_argv0, '/');
+            const char *s2 = strrchr(pir_argv0, '\\');
+            const char *sep = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+            if (sep) {
+                size_t dlen = (size_t)(sep - pir_argv0);
+                if (dlen > 0 && dlen + 32 < sizeof(pirc_path)) {
+                    snprintf(pirc_path, sizeof(pirc_path), "%.*s/../../build/pirc", (int)dlen, pir_argv0);
+                    if (pir_common_file_exists(pirc_path)) found_pirc = 1;
+                    if (!found_pirc) {
+                        snprintf(pirc_path, sizeof(pirc_path), "%.*s/../../build/pirc-san", (int)dlen, pir_argv0);
+                        if (pir_common_file_exists(pirc_path)) found_pirc = 1;
+                    }
+                }
+            }
+        }
+        if (!found_pirc) {
+            pir_common_resolve_pirc(NULL, F77_PIR_REPO_ROOT, pirc_path, sizeof(pirc_path));
+        }
+        if (pir_common_query_target_info(pirc_path, req, &pir_tinfo)) {
+            if (pir_tinfo.ptr_bytes <= 0) pir_tinfo.ptr_bytes = 8;
+            if (pir_tinfo.ptr_align <= 0) pir_tinfo.ptr_align = pir_tinfo.ptr_bytes;
+            return;
+        }
+    }
+#endif
+
+    pir_fallback_target_info(req, &pir_tinfo);
+}
+
+int pir_ptr_size(void) {
+    if (!pir_tinfo_ready) pir_init_target_info();
+    return pir_tinfo.ptr_bytes > 0 ? pir_tinfo.ptr_bytes : 8;
+}
+
+int pir_ptr_align(void) {
+    if (!pir_tinfo_ready) pir_init_target_info();
+    return pir_tinfo.ptr_align > 0 ? pir_tinfo.ptr_align : 8;
+}
+
+static int pir_target_is_i386(void) {
+    if (!pir_tinfo_ready) pir_init_target_info();
+    return strcmp(pir_tinfo.arch, "i386") == 0 ||
+           strcmp(pir_tinfo.arch, "i486") == 0 ||
+           strcmp(pir_tinfo.arch, "i586") == 0 ||
+           strcmp(pir_tinfo.arch, "i686") == 0 ||
+           strcmp(pir_tinfo.arch, "x86") == 0;
+}
+
+static int pir_clamp_align(int al) {
+    int pal = pir_ptr_align();
+    if (al <= 1) return 1;
+    if (pal <= 2 && al > pal)
+        al = pal;
+    else if (pir_target_is_i386() && al > 4)
+        al = 4;
+    if (wordalign && al > 4)
+        al = 4;
+    return al;
+}
+
+int pir_block_align(void) {
+    return pir_clamp_align(8);
 }
 
 int pir_type_align(int ftype) {
@@ -255,35 +364,47 @@ int pir_type_align(int ftype) {
             return 1;
         case TYSHORT:
         case TYLOGICAL2:
-            return 2;
+            return pir_clamp_align(2);
         case TYLONG:
-            return uselonglong ? 8 : 4;
+            return pir_clamp_align(uselonglong ? 8 : 4);
         case TYLOGICAL:
-            if (tylog == TYLOGICAL2) return 2;
-            return uselonglong ? 8 : 4;
+            if (tylog == TYLOGICAL2) return pir_clamp_align(2);
+            return pir_clamp_align(uselonglong ? 8 : 4);
 #ifdef TYQUAD
         case TYQUAD:
-            return 8;
+            return pir_clamp_align(8);
 #endif
         case TYREAL:
         case TYCOMPLEX:
-            return 4;
+            return pir_clamp_align(4);
         case TYDREAL:
         case TYDCOMPLEX:
-            return 8;
+            return pir_clamp_align(8);
         case TYADDR:
             return pir_ptr_align();
         default:
-            return 8;
+            return pir_clamp_align(8);
     }
 }
 
 static int pir_scalar_align(const char *t) {
     if (strcmp(t, "i8") == 0) return 1;
-    if (strcmp(t, "i16") == 0) return 2;
-    if (strcmp(t, "i32") == 0 || strcmp(t, "f32") == 0) return 4;
-    if (strcmp(t, "ptr") == 0) return pir_ptr_align();
-    return 8;
+    if (strcmp(t, "i16") == 0) return pir_clamp_align(2);
+    if (strcmp(t, "i32") == 0 || strcmp(t, "f32") == 0) return pir_clamp_align(4);
+    if (strcmp(t, "ptr") == 0 || strcmp(t, "iptr") == 0) return pir_ptr_align();
+    return pir_clamp_align(8);
+}
+
+static int pir_iostruct_align(void) {
+    int pal = pir_ptr_align();
+    int ial = pir_scalar_align(pir_ftnlen_ty());
+    return pal > ial ? pal : ial;
+}
+
+static int pir_vardesc_align(void) {
+    int pal = pir_ptr_align();
+    int ial = pir_scalar_align("i32");
+    return pal > ial ? pal : ial;
 }
 
 static int pir_gcd_pow2(int nat, long off) {
@@ -1008,7 +1129,7 @@ void pir_emit_commons(FILE *out) {
         pir_mark_global_emitted(ext->cextname);
         long sz = ext->maxleng > 0 ? ext->maxleng : 4;
         /* Uninitialized COMMON uses weak linkage so multiple TUs merge cleanly */
-        fprintf(out, ".data weak @%s, align 8\n", ext->cextname);
+        fprintf(out, ".data weak @%s, align %d\n", ext->cextname, pir_block_align());
         fprintf(out, "    .zero %ld\n", sz);
         fprintf(out, ".enddata\n\n");
     }
@@ -3228,7 +3349,7 @@ static void emit_proc_ioblocks(void) {
                 }
             }
 
-            fprintf(pir_decls_file, ".data @%s, @%s, align 8\n", gsym, L->type);
+            fprintf(pir_decls_file, ".data @%s, @%s, align %d\n", gsym, L->type, pir_iostruct_align());
             for (i = 0; flds[i].name; i++) {
                 const char *fv = L->fields[i] ? L->fields[i] : "0";
                 if (strcmp(flds[i].ty, "ptr") == 0) {
@@ -3291,7 +3412,7 @@ static void emit_proc_namelists(chainp nmch) {
         }
 
         snprintf(dvsym, sizeof(dvsym), "__f77_p%d_%s_dv", pir_proc_seq, v->cvarname);
-        fprintf(pir_decls_file, ".data @%s, @F77Vardesc, align 8\n", dvsym);
+        fprintf(pir_decls_file, ".data @%s, @F77Vardesc, align %d\n", dvsym, pir_vardesc_align());
         fprintf(pir_decls_file, "    .ptr @%s\n", nsym);
         if (v->vstg == STGCOMMON) {
             Extsym *comm = &extsymtab[v->vardesc.varno];
@@ -3329,7 +3450,7 @@ static void emit_proc_namelists(chainp nmch) {
         nsym = emit_rodata_str(upname, (long)strlen(upname), 0, 1);
 
         snprintf(vlsym, sizeof(vlsym), "__f77_p%d_%s_vl", pir_proc_seq, var->cvarname);
-        fprintf(pir_decls_file, ".data @%s, align 8\n", vlsym);
+        fprintf(pir_decls_file, ".data @%s, align %d\n", vlsym, pir_ptr_align());
         for (q = var->varxptr.namelist; q; q = q->nextp) {
             v = (Namep)q->datap;
             if (!v->vnamelist) continue;
@@ -3340,7 +3461,7 @@ static void emit_proc_namelists(chainp nmch) {
         fprintf(pir_decls_file, ".enddata\n\n");
 
         pir_format_proc_sym(nlsym, sizeof(nlsym), var->cvarname);
-        fprintf(pir_decls_file, ".data @%s, @F77Namelist, align 8\n", nlsym);
+        fprintf(pir_decls_file, ".data @%s, @F77Namelist, align %d\n", nlsym, pir_vardesc_align());
         fprintf(pir_decls_file, "    .ptr @%s\n", nsym);
         fprintf(pir_decls_file, "    .ptr @%s\n", vlsym);
         fprintf(pir_decls_file, "    .i32 %d\n", cnt);
@@ -3377,7 +3498,8 @@ static void emit_proc_decls_and_allocas(void) {
             snprintf(esym, sizeof(esym), "__f77_p%d_eqv_%d", pir_proc_seq, (int)(eqv - eqvclass));
             if (!pir_is_global_emitted(esym)) {
                 pir_mark_global_emitted(esym);
-                fprintf(pir_decls_file, ".data @%s, align 8\n    .zero %ld\n.enddata\n\n", esym, sz);
+                fprintf(pir_decls_file, ".data @%s, align %d\n    .zero %ld\n.enddata\n\n",
+                        esym, pir_block_align(), sz);
             }
         }
     }
@@ -3860,10 +3982,11 @@ void pir_emit_entry_wrappers(FILE *out) {
 
         if (mt) {
             if (type == TYCOMPLEX) {
-                fprintf(out, "    memcpy %%ret_val, %%rv_u, 8, align 4\n    ret\n");
+                fprintf(out, "    memcpy %%ret_val, %%rv_u, 8, align %d\n    ret\n",
+                        pir_type_align(TYCOMPLEX));
             } else if (type == TYDCOMPLEX) {
                 fprintf(out, "    memcpy %%ret_val, %%rv_u, 16, align %d\n    ret\n",
-                        wordalign ? 4 : 8);
+                        pir_type_align(TYDCOMPLEX));
             } else if (strcmp(wret, "void") != 0) {
                 const char *sty = pir_scalar_ty(type);
                 if (strcmp(sty, wret) != 0) {
