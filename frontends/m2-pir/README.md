@@ -4,7 +4,7 @@
 
 ## Pure-PML Zero-Binary Bootstrap Pipeline
 
-Like `frontends/oberon-pir`, `m2-pir` bootstraps **directly** from its unmodified Modula-2 compiler sources using pure declarative PML ([`boot/m2.pml`](../../boot/m2.pml)):
+Like `frontends/o7-pir`, `m2-pir` bootstraps **directly** from its unmodified Modula-2 compiler sources using pure declarative PML ([`boot/m2.pml`](../../boot/m2.pml)):
 
 1. **Stage 1 (`build/boot/m2_pir_s1`):** `build/pirboot` compiles `m2-pir`'s refactored MacMETH sources (`stdlib/{M2RT,System,Terminal,Args,FileSystem,FileUtil}.DEF/.MOD` + `src/M2*.DEF/.MOD`) directly via `boot/m2.pml` into `build/boot/m2_pir_s1.pir`, which `pirc` verifies, compiles, and links with `runtime/m2_pir_rt.c` (zero Stage-0 compiler code, zero prebuilt Modula-2 binaries).
 2. **Stage 2 (`bin/m2-pir`):** Stage 1 (`m2_pir_s1`) separately compiles all 17 `.DEF` modules into `.SBM` symbol files and all 17 `.MOD` modules into verified `.pir` → `.o` object files, linking the self-hosted `bin/m2-pir`.

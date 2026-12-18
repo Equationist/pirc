@@ -62,9 +62,9 @@ a.out
 /frontends/m2-pir/bin/
 /frontends/m2-pir/build/
 
-# Frontends: oberon-pir build outputs
-/frontends/oberon-pir/bin/
-/frontends/oberon-pir/build/
+# Frontends: o7-pir build outputs
+/frontends/o7-pir/bin/
+/frontends/o7-pir/build/
 
 # Frontends: p5-pir build outputs
 /frontends/p5-pir/bin/

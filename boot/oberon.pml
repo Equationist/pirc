@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: MIT
 --
 -- Pure declarative Oberon-07 (Project Oberon 2013) PML specification -> PIR v1.0.0 HIR.
--- Compiles frontends/oberon-pir directly from unmodified Oberon-07 sources into Stage 1
+-- Compiles frontends/o7-pir directly from unmodified Oberon-07 sources into Stage 1
 -- with zero Stage-0 compiler code.
 
 language "oberon-07"

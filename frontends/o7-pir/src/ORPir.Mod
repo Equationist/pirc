@@ -1,10 +1,10 @@
 MODULE ORPir;
 (* Copyright (c) 2026 Ummon Karpe *)
 (* SPDX-License-Identifier: MIT *)
-(* Portable CLI driver for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
+(* Portable CLI driver for o7-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
    Usage:
-     oberon-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]
-                [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>
+     o7-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]
+            [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>
 *)
   IMPORT ORRT, Args, Files, ORL, ORP;
 
@@ -50,14 +50,14 @@ MODULE ORPir;
 
   PROCEDURE Fail(msg: ARRAY OF CHAR);
   BEGIN
-    ORRT.WriteErrStr("oberon-pir: ");
+    ORRT.WriteErrStr("o7-pir: ");
     ORRT.WriteErrStr(msg); ORRT.WriteErrLn;
     ORRT.Halt(1)
   END Fail;
 
   PROCEDURE Fail2(msg, detail: ARRAY OF CHAR);
   BEGIN
-    ORRT.WriteErrStr("oberon-pir: ");
+    ORRT.WriteErrStr("o7-pir: ");
     ORRT.WriteErrStr(msg);
     ORRT.WriteErrStr(detail); ORRT.WriteErrLn;
     ORRT.Halt(1)
@@ -156,9 +156,9 @@ MODULE ORPir;
 
   PROCEDURE Usage;
   BEGIN
-    ORRT.WriteErrStr("Usage: oberon-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]");
+    ORRT.WriteErrStr("Usage: o7-pir [--target=<triple>] [--ptr-size=<2|4|8>] [-I <dir>]... [--out-dir <dir>]");
     ORRT.WriteErrLn;
-    ORRT.WriteErrStr("                  [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>");
+    ORRT.WriteErrStr("              [--main] [--sym-only] [--no-sym] [-o <out.pir>] [--] <file.Mod>");
     ORRT.WriteErrLn
   END Usage;
 

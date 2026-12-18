@@ -75,9 +75,9 @@ jobs:
           test "$(./hello_m2)" = "M2_OK=42"
 
           printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
-          oberon-pir -I "$FULL/lib/oberon-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
+          o7-pir -I "$FULL/lib/o7-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
           pirc -O2 -c HelloOr.pir -o HelloOr.o
-          cc HelloOr.o "$FULL/lib/oberon-pir/liboberonstdlib.a" -o hello_or -lm
+          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm
           test "$(./hello_or)" = "OR_OK=42"
 
           chmod -R u+w "$FULL"
@@ -139,10 +139,10 @@ jobs:
           # 2. Full tarball (verify static binaries + read-only install + PATH invocation)
           tar -xzf "build/release/pirc-${VER}-full-x86_64-unknown-linux-musl.tar.gz" -C /tmp/smoke_full
           FULL="/tmp/smoke_full/pirc-${VER}-full-x86_64-unknown-linux-musl"
-          file "$FULL/bin/cc-pir" "$FULL/bin/m2-pir" "$FULL/bin/oberon-pir" "$FULL/lib/ada-pir/bin/diana2pir"
+          file "$FULL/bin/cc-pir" "$FULL/bin/m2-pir" "$FULL/bin/o7-pir" "$FULL/lib/ada-pir/bin/diana2pir"
           file "$FULL/bin/cc-pir" | grep -q "statically linked"
           file "$FULL/bin/m2-pir" | grep -q "statically linked"
-          file "$FULL/bin/oberon-pir" | grep -q "statically linked"
+          file "$FULL/bin/o7-pir" | grep -q "statically linked"
           file "$FULL/lib/ada-pir/bin/diana2pir" | grep -q "statically linked"
 
           chmod -R a-w "$FULL"
@@ -164,9 +164,9 @@ jobs:
           test "$(./hello_m2)" = "M2_OK=42"
 
           printf 'MODULE HelloOr;\nIMPORT Out;\nBEGIN Out.String("OR_OK="); Out.Int(42, 0); Out.Ln END HelloOr.\n' > HelloOr.Mod
-          oberon-pir -I "$FULL/lib/oberon-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
+          o7-pir -I "$FULL/lib/o7-pir/smb" --no-sym --main -o HelloOr.pir HelloOr.Mod
           pirc -O2 -c HelloOr.pir -o HelloOr.o
-          cc HelloOr.o "$FULL/lib/oberon-pir/liboberonstdlib.a" -o hello_or -lm
+          cc HelloOr.o "$FULL/lib/o7-pir/libo7stdlib.a" -o hello_or -lm
           test "$(./hello_or)" = "OR_OK=42"
 
           chmod -R u+w "$FULL"

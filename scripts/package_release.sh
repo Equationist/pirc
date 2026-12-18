@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 #
 # Build and package a standalone PIRC release tarball containing:
-#   bin/   : pirc, pirld, pirboot, cc-pir, ada-pir, m2-pir, oberon-pir
-#   lib/   : cc-pir headers, ada-pir DIANA/runtime/RTL, m2-pir & oberon-pir stdlibs
+#   bin/   : pirc, pirld, pirboot, cc-pir, ada-pir, m2-pir, o7-pir
+#   lib/   : cc-pir headers, ada-pir DIANA/runtime/RTL, m2-pir & o7-pir stdlibs
 #   runtime/, docs/, LICENSE, README.md
 #
 # Usage:
@@ -87,7 +87,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     fi
 
     echo "[release] Building native macOS ARM64 core + adapted frontends..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir oberon-pir p5-pir a68-pir
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot cc-pir ada-pir m2-pir o7-pir p5-pir a68-pir
 
     # 1. Core backend-only tarball
     package_core_tarball "$TRIPLE" "$PIRC_HOST" "$PIRLD_HOST" "$PIRBOOT_HOST"
@@ -97,7 +97,7 @@ if [ "$MODE" = "macos-arm64" ]; then
        "$ROOT/frontends/cc-pir/cc-pir" \
        "$ROOT/frontends/ada-pir/ada-pir" \
        "$ROOT/frontends/m2-pir/bin/m2-pir" \
-       "$ROOT/frontends/oberon-pir/bin/oberon-pir" \
+       "$ROOT/frontends/o7-pir/bin/o7-pir" \
        "$ROOT/frontends/p5-pir/bin/p5-pir" \
        "$ROOT/frontends/a68-pir/bin/a68-pir" \
        "$STAGE/bin/"
@@ -139,11 +139,11 @@ if [ "$MODE" = "macos-arm64" ]; then
     cp "$ROOT/frontends/m2-pir/build/stdlib/$TRIPLE/libm2stdlib.a" "$STAGE/lib/m2-pir/"
     cp "$ROOT/frontends/m2-pir/runtime/m2_pir_rt.c" "$STAGE/lib/m2-pir/runtime/"
 
-    # oberon-pir stdlib (.smb + liboberonstdlib.a + runtime source)
-    mkdir -p "$STAGE/lib/oberon-pir/smb" "$STAGE/lib/oberon-pir/runtime"
-    cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/smb/"*.smb "$STAGE/lib/oberon-pir/smb/"
-    cp "$ROOT/frontends/oberon-pir/build/stdlib/$TRIPLE/liboberonstdlib.a" "$STAGE/lib/oberon-pir/"
-    cp "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
+    # o7-pir stdlib (.smb + libo7stdlib.a + runtime source)
+    mkdir -p "$STAGE/lib/o7-pir/smb" "$STAGE/lib/o7-pir/runtime"
+    cp "$ROOT/frontends/o7-pir/build/stdlib/$TRIPLE/smb/"*.smb "$STAGE/lib/o7-pir/smb/"
+    cp "$ROOT/frontends/o7-pir/build/stdlib/$TRIPLE/libo7stdlib.a" "$STAGE/lib/o7-pir/"
+    cp "$ROOT/frontends/o7-pir/runtime/or_pir_rt.c" "$STAGE/lib/o7-pir/runtime/"
 
     # p5-pir (bin/pcom + bin/p5_to_pir + libp5rt.a + runtime source)
     mkdir -p "$STAGE/lib/p5-pir/bin" "$STAGE/lib/p5-pir/runtime"
@@ -186,9 +186,9 @@ if [ "$MODE" = "linux-x64" ]; then
     mkdir -p "$STAGE/lib/cc-pir"
     cp -R "$ROOT/frontends/cc-pir/slimcc_headers" "$STAGE/lib/cc-pir/"
 
-    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, oberon-pir, p5-pir, a68-pir) exist
-    echo "[release] Ensuring host ada-pir, m2-pir, oberon-pir, p5-pir, a68-pir are built for cross-emission..."
-    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir oberon-pir p5-pir a68-pir
+    # Ensure host compilers for self-hosted frontends (ada-pir, m2-pir, o7-pir, p5-pir, a68-pir) exist
+    echo "[release] Ensuring host ada-pir, m2-pir, o7-pir, p5-pir, a68-pir are built for cross-emission..."
+    "${MAKE:-make}" -C "$ROOT" build/pirc build/pirld build/pirboot ada-pir m2-pir o7-pir p5-pir a68-pir
 
     # Copy static core + cc-pir binaries built by Makefile
     cp "$LX64_BIN/pirc" "$LX64_BIN/pirld" "$LX64_BIN/pirboot" "$LX64_BIN/cc-pir" \
@@ -265,12 +265,12 @@ EOF
     make_elf_archive "$STAGE/lib/m2-pir/libm2stdlib.a" "$M2_W"/std_obj/*.o "$M2_W/m2_pir_rt_pic.o"
     cp "$M2_DIR/runtime/m2_pir_rt.c" "$STAGE/lib/m2-pir/runtime/"
 
-    # ---- 2. Cross-build static Linux x86_64 oberon-pir + stdlib ----
-    echo "[release] Cross-building static Linux x86_64 oberon-pir + stdlib..."
-    OR_W="$WORK/oberon"
+    # ---- 2. Cross-build static Linux x86_64 o7-pir + stdlib ----
+    echo "[release] Cross-building static Linux x86_64 o7-pir + stdlib..."
+    OR_W="$WORK/o7"
     mkdir -p "$OR_W/smb" "$OR_W/pir" "$OR_W/obj" "$OR_W/std_smb" "$OR_W/std_pir" "$OR_W/std_obj"
-    OR_HOST="$ROOT/frontends/oberon-pir/bin/oberon-pir"
-    OR_DIR="$ROOT/frontends/oberon-pir"
+    OR_HOST="$ROOT/frontends/o7-pir/bin/o7-pir"
+    OR_DIR="$ROOT/frontends/o7-pir"
     OR_STD_CODE="stdlib/Args.Mod stdlib/Files.Mod stdlib/Texts.Mod stdlib/Oberon.Mod stdlib/Out.Mod stdlib/In.Mod stdlib/Strings.Mod stdlib/Math.Mod"
     OR_COMP_LIB="src/ORS.Mod src/ORB.Mod src/ORL.Mod src/ORG.Mod src/ORP.Mod"
 
@@ -286,7 +286,7 @@ EOF
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -std=c99 -D_XOPEN_SOURCE=700 $OPT \
         -c "$OR_DIR/runtime/or_pir_rt.c" -o "$OR_W/or_pir_rt_static.o"
-    "$LINK_WRAP" "$OR_W"/obj/*.o "$OR_W/or_pir_rt_static.o" -o "$STAGE/bin/oberon-pir"
+    "$LINK_WRAP" "$OR_W"/obj/*.o "$OR_W/or_pir_rt_static.o" -o "$STAGE/bin/o7-pir"
 
     "$CLANG" --target=x86_64-unknown-linux-musl -nostdinc -isystem "$MUSL_INC" \
         -fno-stack-protector -fPIC -std=c99 -D_XOPEN_SOURCE=700 $OPT \
@@ -298,10 +298,10 @@ EOF
           "$OR_HOST" --target="$PIR_TRIPLE" -I "$OR_W/std_smb" --out-dir "$OR_W/std_smb" -o "$OR_W/std_pir/$base.pir" "$f"
           "$PIRC_HOST" --target="$PIR_TRIPLE" -O2 -c "$OR_W/std_pir/$base.pir" -o "$OR_W/std_obj/$base.o"
       done )
-    mkdir -p "$STAGE/lib/oberon-pir/smb" "$STAGE/lib/oberon-pir/runtime"
-    cp "$OR_W/std_smb/"*.smb "$STAGE/lib/oberon-pir/smb/"
-    make_elf_archive "$STAGE/lib/oberon-pir/liboberonstdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
-    cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/oberon-pir/runtime/"
+    mkdir -p "$STAGE/lib/o7-pir/smb" "$STAGE/lib/o7-pir/runtime"
+    cp "$OR_W/std_smb/"*.smb "$STAGE/lib/o7-pir/smb/"
+    make_elf_archive "$STAGE/lib/o7-pir/libo7stdlib.a" "$OR_W"/std_obj/*.o "$OR_W/or_pir_rt_pic.o"
+    cp "$OR_DIR/runtime/or_pir_rt.c" "$STAGE/lib/o7-pir/runtime/"
 
     # ---- 2b. Cross-build static Linux x86_64 p5-pir + pcom + p5_to_pir + libp5rt.a ----
     echo "[release] Cross-building static Linux x86_64 p5-pir + pcom + p5_to_pir + runtime..."

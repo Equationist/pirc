@@ -2,14 +2,14 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: MIT
 #
-# End-to-end test suite for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
+# End-to-end test suite for o7-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PIRC="${PIRC:-$ROOT/build/pirc}"
-OR_DIR="$ROOT/frontends/oberon-pir"
-OR_PIR="$OR_DIR/bin/oberon-pir"
+OR_DIR="$ROOT/frontends/o7-pir"
+OR_PIR="$OR_DIR/bin/o7-pir"
 TMP_DIR="$OR_DIR/build/test_out"
 mkdir -p "$TMP_DIR"
 
@@ -38,7 +38,7 @@ else
 fi
 
 STD_SMB="$OR_DIR/build/stdlib/$TARGET/smb"
-STD_LIB="$OR_DIR/build/stdlib/$TARGET/liboberonstdlib.a"
+STD_LIB="$OR_DIR/build/stdlib/$TARGET/libo7stdlib.a"
 
 PASS=0
 FAIL=0
@@ -60,7 +60,7 @@ run_single_test() {
     printf '%s\n' "$expected" > "$expf"
 
     if ! "$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$pir" "$src" 2>"$TMP_DIR/${name}.err"; then
-        echo "  FAIL [$name]: oberon-pir failed:"
+        echo "  FAIL [$name]: o7-pir failed:"
         cat "$TMP_DIR/${name}.err"
         FAIL=$((FAIL + 1))
         return
@@ -97,9 +97,9 @@ run_single_test() {
     PASS=$((PASS + 1))
 }
 
-echo "[oberon-pir] Running Oberon-07 -> PIR end-to-end tests ($TARGET)..."
+echo "[o7-pir] Running Oberon-07 -> PIR end-to-end tests ($TARGET)..."
 
-run_single_test "01_arith_divmod" "$ROOT/tests/oberon/01_arith_divmod.Mod" \
+run_single_test "01_arith_divmod" "$ROOT/tests/o7/01_arith_divmod.Mod" \
 "div=-3 mod=2
 pos_div=2 pos_mod=1
 exact_div=-2 exact_mod=0
@@ -107,7 +107,7 @@ abs=42 odd=ok incdec=5
 byte=205 chr=A ord=90
 lsl=48 asr=-4 ror=4"
 
-run_single_test "02_control_flow" "$ROOT/tests/oberon/02_control_flow.Mod" \
+run_single_test "02_control_flow" "$ROOT/tests/o7/02_control_flow.Mod" \
 "for_up=55
 for_down=30
 gcd=21
@@ -115,31 +115,31 @@ repeat=256
 case=1499 chcase=1
 sc_and=ok sc_or=ok"
 
-run_single_test "03_arrays_strings" "$ROOT/tests/oberon/03_arrays_strings.Mod" \
+run_single_test "03_arrays_strings" "$ROOT/tests/o7/03_arrays_strings.Mod" \
 "open_sum=15 doubled=30
 grid=258
 str=Oberon-07 len=9 cmp=ok
 hex=OK"
 
-run_single_test "04_sets" "$ROOT/tests/oberon/04_sets.Mod" \
+run_single_test "04_sets" "$ROOT/tests/o7/04_sets.Mod" \
 "u=8 i=2 d=4 s=6
 comp=26
 incl_excl=ok
 dyn=5"
 
-run_single_test "05_records_oop" "$ROOT/tests/oberon/05_records_oop.Mod" \
+run_single_test "05_records_oop" "$ROOT/tests/o7/05_records_oop.Mod" \
 "ptr_case=107,228
 guard=7,5
 var_rec=1007,2025,9
 proj=77"
 
-run_single_test "06_procs_and_lists" "$ROOT/tests/oberon/06_procs_and_lists.Mod" \
+run_single_test "06_procs_and_lists" "$ROOT/tests/o7/06_procs_and_lists.Mod" \
 "list=10,20,30,40,50 sum=150
 fact=720 add=42 mul=42
 get=12345 put=67890 sz=4 bit0=1
 copy=110"
 
-run_single_test "07_floats" "$ROOT/tests/oberon/07_floats.Mod" \
+run_single_test "07_floats" "$ROOT/tests/o7/07_floats.Mod" \
 "sqrt=300 floor=-4 abs=32 flt=17
 unpk=150 exp=2 pack=600
 real_bits=ok"
@@ -147,9 +147,9 @@ real_bits=ok"
 # Test 08: Separate compilation (cross-module record extension, type descriptors, globals, init order)
 SEP_DIR="$TMP_DIR/sep08"
 mkdir -p "$SEP_DIR"
-"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$SEP_DIR" -o "$SEP_DIR/Shapes.pir" "$ROOT/tests/oberon/08_separate_mod/Shapes.Mod"
-"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP_DIR" --out-dir "$SEP_DIR" -o "$SEP_DIR/Circles.pir" "$ROOT/tests/oberon/08_separate_mod/Circles.Mod"
-"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP_DIR" --no-sym --main -o "$SEP_DIR/Main08.pir" "$ROOT/tests/oberon/08_separate_mod/Main08.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --out-dir "$SEP_DIR" -o "$SEP_DIR/Shapes.pir" "$ROOT/tests/o7/08_separate_mod/Shapes.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP_DIR" --out-dir "$SEP_DIR" -o "$SEP_DIR/Circles.pir" "$ROOT/tests/o7/08_separate_mod/Circles.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" -I "$SEP_DIR" --no-sym --main -o "$SEP_DIR/Main08.pir" "$ROOT/tests/o7/08_separate_mod/Main08.Mod"
 "$PIRC" --verify-hir "$SEP_DIR/Shapes.pir"
 "$PIRC" --verify-hir "$SEP_DIR/Circles.pir"
 "$PIRC" --verify-hir "$SEP_DIR/Main08.pir"
@@ -168,7 +168,7 @@ else
 fi
 
 # Test 09: Pre-release regression suite (OBERON-1..8)
-run_single_test "09_regressions" "$ROOT/tests/oberon/09_regressions.Mod" \
+run_single_test "09_regressions" "$ROOT/tests/o7/09_regressions.Mod" \
 "oberon1=ok
 oberon2=ok
 oberon3=ok
@@ -204,10 +204,10 @@ run_trap_test() {
     fi
 }
 
-run_trap_test "10_case_trap" "$ROOT/tests/oberon/10_case_trap.Mod" "trap 6" "unmatched CASE traps with trap 6"
+run_trap_test "10_case_trap" "$ROOT/tests/o7/10_case_trap.Mod" "trap 6" "unmatched CASE traps with trap 6"
 
 # Test 11: Comprehensive audit regressions (runtime / codegen / language / stdlib)
-run_single_test "11_audit_regressions" "$ROOT/tests/oberon/11_audit_regressions.Mod" \
+run_single_test "11_audit_regressions" "$ROOT/tests/o7/11_audit_regressions.Mod" \
 "guard_lval=ok
 nil_type=ok
 deref_rdo=ok
@@ -232,7 +232,7 @@ files_ops=ok"
 T12_PIR="$TMP_DIR/12_stdin_in.pir"
 T12_OBJ="$TMP_DIR/12_stdin_in.o"
 T12_BIN="$TMP_DIR/12_stdin_in"
-"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$T12_PIR" "$ROOT/tests/oberon/12_stdin_in.Mod"
+"$OR_PIR" --target="$TARGET" -I "$STD_SMB" --no-sym --main -o "$T12_PIR" "$ROOT/tests/o7/12_stdin_in.Mod"
 "$PIRC" --verify-hir "$T12_PIR"
 "$PIRC" --target="$TARGET" -O2 -c "$T12_PIR" -o "$T12_OBJ"
 cc "$T12_OBJ" "$STD_LIB" -o "$T12_BIN" $PAL_LDFLAGS
@@ -259,11 +259,11 @@ else
 fi
 
 # Tests 13-14: Additional runtime trap regressions
-run_trap_test "13_div_neg_trap" "$ROOT/tests/oberon/13_div_neg_trap.Mod" "trap 8" "negative runtime divisor traps with trap 8"
-run_trap_test "14_empty_open_copy_trap" "$ROOT/tests/oberon/14_empty_open_copy_trap.Mod" "trap 3" "fixed := open of empty record overflow traps with trap 3"
+run_trap_test "13_div_neg_trap" "$ROOT/tests/o7/13_div_neg_trap.Mod" "trap 8" "negative runtime divisor traps with trap 8"
+run_trap_test "14_empty_open_copy_trap" "$ROOT/tests/o7/14_empty_open_copy_trap.Mod" "trap 3" "fixed := open of empty record overflow traps with trap 3"
 
 # Test 15: Separate compilation / .smb audit regressions
-SEP15_SRC="$ROOT/tests/oberon/15_audit_sep_mod"
+SEP15_SRC="$ROOT/tests/o7/15_audit_sep_mod"
 SEP15_DIR="$TMP_DIR/sep15"
 rm -rf "$SEP15_DIR"
 mkdir -p "$SEP15_DIR"
@@ -352,7 +352,7 @@ key_rc=$?
 set -e
 if [ "$key_rc" -ne 0 ] && [ "$key_rc" -lt 128 ] && [ "$key_rc" -ne 124 ] \
    && grep -q "inconsistent import" "$KEY_DIR/KeyMain.err" \
-   && ! grep -q "oberon-pir runtime trap" "$KEY_DIR/KeyMain.err"; then
+   && ! grep -q "o7-pir runtime trap" "$KEY_DIR/KeyMain.err"; then
     echo "  PASS [smb_key_mismatch] (inconsistent .smb key rejected cleanly)"
     PASS=$((PASS + 1))
 else
@@ -380,7 +380,7 @@ check_compile_reject() {
         echo "  FAIL [$name]: compiler crashed or timed out (rc=$rc)"
         cat "$err"
         FAIL=$((FAIL + 1))
-    elif grep -q "oberon-pir runtime trap" "$err"; then
+    elif grep -q "o7-pir runtime trap" "$err"; then
         echo "  FAIL [$name]: compiler hit internal runtime trap:"
         cat "$err"
         FAIL=$((FAIL + 1))
@@ -601,7 +601,7 @@ check_cli_reject() {
         echo "  FAIL [$name]: CLI crashed or timed out (rc=$rc)"
         cat "$err"
         FAIL=$((FAIL + 1))
-    elif grep -q "oberon-pir runtime trap" "$err"; then
+    elif grep -q "o7-pir runtime trap" "$err"; then
         echo "  FAIL [$name]: CLI hit internal runtime trap:"
         cat "$err"
         FAIL=$((FAIL + 1))
@@ -716,7 +716,7 @@ else
 fi
 
 # Test 16: PAL runtime migration regressions (PirBufFile, FileExists dir, FileRename, formatting)
-run_single_test "16_pal_runtime" "$ROOT/tests/oberon/16_pal_runtime.Mod" \
+run_single_test "16_pal_runtime" "$ROOT/tests/o7/16_pal_runtime.Mod" \
 "exists_dir=ok
 bufio_large=ok
 rename_del=ok
@@ -876,13 +876,13 @@ check_cli_reject "cli_ptr_size_alpha" --ptr-size=abc --no-sym -o "$TMP_DIR/cli.p
 check_cli_reject "cli_ptr_size_trailing" "$CLI_DUMMY" --ptr-size
 
 # Cross-target codegen smoke test (64-bit & 32-bit targets)
-echo "[oberon-pir] Verifying cross-target PIR emission & assembly generation..."
+echo "[o7-pir] Verifying cross-target PIR emission & assembly generation..."
 for xtarget in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu i386-unknown-linux-gnu m68k-unknown-linux-gnu; do
     XDIR="$TMP_DIR/xt_${xtarget}"
     mkdir -p "$XDIR"
     "$OR_PIR" --target="$xtarget" --out-dir "$XDIR" --sym-only "$OR_DIR/stdlib/ORRT.Mod"
     "$OR_PIR" --target="$xtarget" -I "$XDIR" --out-dir "$XDIR" -o "$XDIR/Out.pir" "$OR_DIR/stdlib/Out.Mod"
-    "$OR_PIR" --target="$xtarget" -I "$XDIR" --no-sym --main -o "$XDIR/test01.pir" "$ROOT/tests/oberon/01_arith_divmod.Mod"
+    "$OR_PIR" --target="$xtarget" -I "$XDIR" --no-sym --main -o "$XDIR/test01.pir" "$ROOT/tests/o7/01_arith_divmod.Mod"
     "$PIRC" --verify-hir "$XDIR/Out.pir"
     "$PIRC" --verify-hir "$XDIR/test01.pir"
     "$PIRC" --target="$xtarget" -O2 -S "$XDIR/test01.pir" -o "$XDIR/test01.s"
@@ -890,5 +890,5 @@ for xtarget in x86_64-unknown-linux-gnu riscv64-unknown-linux-gnu i386-unknown-l
     PASS=$((PASS + 1))
 done
 
-echo "[oberon-pir] Summary: $PASS passed, $FAIL failed"
+echo "[o7-pir] Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

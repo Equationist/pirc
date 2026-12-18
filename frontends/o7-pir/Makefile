@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Ummon Karpe
 # SPDX-License-Identifier: MIT
 
-# Makefile for oberon-pir: Pure-PML zero-binary-bootstrap Project Oberon-07 -> PIR compiler
-# Builds bin/oberon-pir directly from unmodified Oberon-07 sources using only make, CC, ar,
+# Makefile for o7-pir: Pure-PML zero-binary-bootstrap Project Oberon-07 -> PIR compiler
+# Builds bin/o7-pir directly from unmodified Oberon-07 sources using only make, CC, ar,
 # linker, POSIX sh, $(ROOT)/build/pirc, and $(ROOT)/build/pirboot (zero Stage-0 compiler,
 # zero prebuilt Oberon binaries).
 ROOT             := $(abspath ../..)
@@ -21,12 +21,12 @@ PIRBOOT_ABS      := $(abspath $(PIRBOOT))
 BOOT_DIR         := build/boot
 BOOT_PML         := $(ROOT)/boot/oberon.pml
 
-STAGE1_PIR       := $(BOOT_DIR)/oberon_pir_s1.pir
-STAGE1_OBJ       := $(BOOT_DIR)/oberon_pir_s1.o
+STAGE1_PIR       := $(BOOT_DIR)/o7_pir_s1.pir
+STAGE1_OBJ       := $(BOOT_DIR)/o7_pir_s1.o
 STAGE1_RT_OBJ    := $(BOOT_DIR)/or_pir_rt.o
 STAGE1_PIRRT_OBJ := $(BOOT_DIR)/pir_rt.o
 STAGE1_PIROS_OBJ := $(BOOT_DIR)/pir_os.o
-STAGE1_BIN       := $(BOOT_DIR)/oberon_pir_s1
+STAGE1_BIN       := $(BOOT_DIR)/o7_pir_s1
 
 TARGET_PAL        = $(shell "$(PIRC_ABS)" --target="$(TARGET)" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')
 PAL_LDFLAGS       = $(if $(filter posix,$(TARGET_PAL)),-lpthread -lm,-lm)
@@ -34,9 +34,9 @@ PAL_LDFLAGS       = $(if $(filter posix,$(TARGET_PAL)),-lpthread -lm,-lm)
 STAGE2_DIR       := build/stage2
 STAGE3_DIR       := build/stage3
 STDLIB_OUT       := build/stdlib/$(TARGET)
-STDLIB_LIB       := $(STDLIB_OUT)/liboberonstdlib.a
+STDLIB_LIB       := $(STDLIB_OUT)/libo7stdlib.a
 
-BIN              := bin/oberon-pir
+BIN              := bin/o7-pir
 RT_C             := runtime/or_pir_rt.c
 PIR_RT_C         := $(ROOT)/runtime/pir_rt.c
 PIR_OS_H         := $(ROOT)/runtime/pir_os.h
@@ -70,10 +70,10 @@ $(ROOT)/build/pirc:
 $(ROOT)/build/pirboot:
 	$(MAKE) -C $(ROOT) build/pirboot
 
-# ---- Stage 1: Pure declarative PML (pirboot + boot/oberon.pml) -> oberon-pir Stage 1 ----
+# ---- Stage 1: Pure declarative PML (pirboot + boot/oberon.pml) -> o7-pir Stage 1 ----
 $(STAGE1_PIR): $(BOOT_PML) $(BOOT_SRCS) $(PIRBOOT_ABS)
 	@mkdir -p $(BOOT_DIR)
-	@echo "[oberon-pir] Stage 1: pirboot (pure PML) -> $(STAGE1_PIR) ($(TARGET))..."
+	@echo "[o7-pir] Stage 1: pirboot (pure PML) -> $(STAGE1_PIR) ($(TARGET))..."
 	$(PIRBOOT_ABS) $(BOOT_PML) $(BOOT_SRCS) --target=$(TARGET) -o $@
 
 $(STAGE1_OBJ): $(STAGE1_PIR) $(PIRC_ABS)
@@ -91,7 +91,7 @@ $(STAGE1_PIRRT_OBJ): $(PIR_RT_C)
 $(STAGE1_PIROS_OBJ): $(PIR_OS_DEPS) $(PIRC_ABS)
 	@mkdir -p $(BOOT_DIR)
 	@pal_rel="$$($(PIRC_ABS) --target=$(TARGET) --print-target-info | sed -n 's/^rt_pal=//p')"; \
-	if [ -z "$$pal_rel" ]; then echo "[oberon-pir] error: pirc --print-target-info returned empty rt_pal" >&2; exit 1; fi; \
+	if [ -z "$$pal_rel" ]; then echo "[o7-pir] error: pirc --print-target-info returned empty rt_pal" >&2; exit 1; fi; \
 	$(CC) $(PIR_RT_CFLAGS) -c "$(ROOT)/$$pal_rel" -o $@
 
 $(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ)
@@ -99,10 +99,10 @@ $(STAGE1_BIN): $(STAGE1_OBJ) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS
 
 stage1: $(STAGE1_BIN)
 
-# ---- Stage 2: Self-hosted Project Oberon-07 compiler (bin/oberon-pir) ----
+# ---- Stage 2: Self-hosted Project Oberon-07 compiler (bin/o7-pir) ----
 $(BIN): $(STAGE1_BIN) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) $(ALL_SRCS) $(PIRC_ABS)
 	@mkdir -p bin $(STAGE2_DIR)/smb $(STAGE2_DIR)/pir $(STAGE2_DIR)/obj
-	@echo "[oberon-pir] Stage 2: oberon_pir_s1 -> $(BIN) ($(TARGET))..."
+	@echo "[o7-pir] Stage 2: o7_pir_s1 -> $(BIN) ($(TARGET))..."
 	@for f in $(STDLIB_SYM_MODS); do \
 		$(STAGE1_BIN) --target=$(TARGET) -I $(STAGE2_DIR)/smb --out-dir $(STAGE2_DIR)/smb --sym-only "$$f" || exit 1; \
 	done
@@ -121,7 +121,7 @@ $(BIN): $(STAGE1_BIN) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) $
 # ---- Prebuilt stdlib .smb symbols + static archive for user programs ----
 $(STDLIB_LIB): $(BIN) $(STDLIB_SYM_MODS) $(STDLIB_CODE_MODS) $(STAGE1_RT_OBJ) $(STAGE1_PIRRT_OBJ) $(STAGE1_PIROS_OBJ) $(PIRC_ABS)
 	@mkdir -p $(STDLIB_OUT)/smb $(STDLIB_OUT)/pir $(STDLIB_OUT)/obj
-	@echo "[oberon-pir] Building stdlib for $(TARGET)..."
+	@echo "[o7-pir] Building stdlib for $(TARGET)..."
 	@for f in $(STDLIB_SYM_MODS); do \
 		$(BIN) --target=$(TARGET) -I $(STDLIB_OUT)/smb --out-dir $(STDLIB_OUT)/smb --sym-only "$$f" || exit 1; \
 	done
@@ -140,7 +140,7 @@ stdlib: $(STDLIB_LIB)
 fixpoint: $(STAGE1_BIN) $(BIN) $(ALL_SRCS)
 	@rm -rf $(STAGE3_DIR)
 	@mkdir -p $(STAGE3_DIR)/smb $(STAGE3_DIR)/pir
-	@echo "[oberon-pir] Fixpoint: compiling all modules with Stage 2 $(BIN)..."
+	@echo "[o7-pir] Fixpoint: compiling all modules with Stage 2 $(BIN)..."
 	@for f in $(STDLIB_SYM_MODS); do \
 		$(BIN) --target=$(TARGET) -I $(STAGE3_DIR)/smb --out-dir $(STAGE3_DIR)/smb --sym-only "$$f" || exit 1; \
 	done
@@ -151,7 +151,7 @@ fixpoint: $(STAGE1_BIN) $(BIN) $(ALL_SRCS)
 	@$(BIN) --target=$(TARGET) -I $(STAGE3_DIR)/smb --out-dir $(STAGE3_DIR)/smb --main -o "$(STAGE3_DIR)/pir/ORPir.pir" "$(COMP_MAIN_MOD)"
 	@diff -ru $(STAGE2_DIR)/smb $(STAGE3_DIR)/smb
 	@diff -ru $(STAGE2_DIR)/pir $(STAGE3_DIR)/pir
-	@echo "[oberon-pir] FIXPOINT OK: Stage 1 and Stage 2 emitted byte-identical SMB + PIR ($$(cat $(STAGE3_DIR)/pir/*.pir | wc -c | tr -d ' ') bytes)"
+	@echo "[o7-pir] FIXPOINT OK: Stage 1 and Stage 2 emitted byte-identical SMB + PIR ($$(cat $(STAGE3_DIR)/pir/*.pir | wc -c | tr -d ' ') bytes)"
 
 clean:
 	rm -rf bin $(BOOT_DIR) $(STAGE2_DIR) $(STAGE3_DIR) build/stdlib build/test_out

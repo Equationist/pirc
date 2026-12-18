@@ -1,5 +1,5 @@
 MODULE Test11;
-(* Comprehensive audit regression tests for oberon-pir *)
+(* Comprehensive audit regression tests for o7-pir *)
   IMPORT SYSTEM, ORRT, Out, Strings, Texts, Files;
 
   CONST

@@ -1170,7 +1170,7 @@ MODULE ORP; (* N. Wirth 1.7.97 / 17.9.2018  Oberon-07 parser *)
   BEGIN
     NEW(T); Texts.Open(T, inPath);
     IF T.len <= 0 THEN
-      Texts.WriteString(W, "oberon-pir: cannot open ");
+      Texts.WriteString(W, "o7-pir: cannot open ");
       Texts.WriteString(W, inPath); Texts.WriteLn(W);
       Texts.Append(Oberon.Log, W.buf);
       ok := FALSE

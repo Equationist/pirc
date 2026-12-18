@@ -448,7 +448,7 @@ cat > "$TMP_DIR/or_pure_pml.expected" << 'EOF'
 42 -3 2 1 zero,one,two
 EOF
 if ! "$PIRBOOT" "$ROOT/boot/oberon.pml" \
-        "$ROOT/frontends/oberon-pir/stdlib/ORRT.Mod" \
+        "$ROOT/frontends/o7-pir/stdlib/ORRT.Mod" \
         "$TMP_DIR/or_helper.Mod" "$TMP_DIR/or_main.Mod" \
         --target="$TARGET" -o "$TMP_DIR/or_pure_pml.pir" 2>"$TMP_DIR/or_pure_pml.err" || \
    ! "$PIRC" --verify-hir "$TMP_DIR/or_pure_pml.pir" 2>"$TMP_DIR/or_pure_pml_v.err"; then
@@ -456,12 +456,18 @@ if ! "$PIRBOOT" "$ROOT/boot/oberon.pml" \
     cat "$TMP_DIR/or_pure_pml.err" "$TMP_DIR/or_pure_pml_v.err"
     FAIL=$((FAIL + 1))
 else
-    cc -std=c99 -O2 -c "$ROOT/frontends/oberon-pir/runtime/or_pir_rt.c" -o "$TMP_DIR/or_pir_rt.o"
+    OR_RT_PAL="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^rt_pal=//p')"
+    OR_PAL_KIND="$("$PIRC" --target="$TARGET" --print-target-info 2>/dev/null | sed -n 's/^pal=//p')"
+    OR_PAL_LDFLAGS="-lm"
+    if [ "$OR_PAL_KIND" = "posix" ]; then OR_PAL_LDFLAGS="-lpthread -lm"; fi
+    cc -std=c99 -O2 -c "$ROOT/frontends/o7-pir/runtime/or_pir_rt.c" -o "$TMP_DIR/or_pir_rt.o"
+    cc -std=c99 -O2 -c "$ROOT/runtime/pir_rt.c" -o "$TMP_DIR/or_pir_rt_core.o"
+    cc -std=c99 -O2 -c "$ROOT/$OR_RT_PAL" -o "$TMP_DIR/or_pir_os.o"
     "$PIRC" -O0 -c "$TMP_DIR/or_pure_pml.pir" -o "$TMP_DIR/or_pure_pml_o0.o"
-    cc "$TMP_DIR/or_pure_pml_o0.o" "$TMP_DIR/or_pir_rt.o" -o "$TMP_DIR/or_pure_pml_o0" -lm
+    cc "$TMP_DIR/or_pure_pml_o0.o" "$TMP_DIR/or_pir_rt.o" "$TMP_DIR/or_pir_rt_core.o" "$TMP_DIR/or_pir_os.o" -o "$TMP_DIR/or_pure_pml_o0" $OR_PAL_LDFLAGS
     "$TMP_DIR/or_pure_pml_o0" > "$TMP_DIR/or_pure_pml_o0.out"
     "$PIRC" -O2 -c "$TMP_DIR/or_pure_pml.pir" -o "$TMP_DIR/or_pure_pml_o2.o"
-    cc "$TMP_DIR/or_pure_pml_o2.o" "$TMP_DIR/or_pir_rt.o" -o "$TMP_DIR/or_pure_pml_o2" -lm
+    cc "$TMP_DIR/or_pure_pml_o2.o" "$TMP_DIR/or_pir_rt.o" "$TMP_DIR/or_pir_rt_core.o" "$TMP_DIR/or_pir_os.o" -o "$TMP_DIR/or_pure_pml_o2" $OR_PAL_LDFLAGS
     "$TMP_DIR/or_pure_pml_o2" > "$TMP_DIR/or_pure_pml_o2.out"
     if diff -u "$TMP_DIR/or_pure_pml.expected" "$TMP_DIR/or_pure_pml_o0.out" && \
        diff -u "$TMP_DIR/or_pure_pml.expected" "$TMP_DIR/or_pure_pml_o2.out"; then

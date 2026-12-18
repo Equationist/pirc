@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Ummon Karpe
  * SPDX-License-Identifier: MIT
  *
- * Portable strict-C99 runtime for oberon-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
+ * Portable strict-C99 runtime for o7-pir (Project Oberon-07 -> PIR v1.0.0 compiler).
  * Provides the C ABI backing for stdlib/ORRT.Mod, built strictly on the PIR PAL
  * (runtime/pir_os.h) and header-only buffered I/O (runtime/pir_rt_bufio.h).
  */
@@ -168,7 +168,7 @@ void OR__ORRT__Trap(int32_t trapno, int32_t pos) {
     char msg[96];
     or_ensure_stdio();
     (void)pir_bf_flush(&g_stdout);
-    int n = snprintf(msg, sizeof(msg), "oberon-pir runtime trap %ld at pos %ld\n",
+    int n = snprintf(msg, sizeof(msg), "o7-pir runtime trap %ld at pos %ld\n",
                      (long)trapno, (long)pos);
     if (n > 0) {
         size_t len = ((size_t)n < sizeof(msg)) ? (size_t)n : (sizeof(msg) - 1u);
@@ -194,7 +194,7 @@ void *OR__ORRT__Alloc(int32_t size) {
     char msg[96];
     if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX - 16u) {
         (void)snprintf(msg, sizeof(msg),
-                       "oberon-pir runtime: invalid allocation size (%ld bytes)\n",
+                       "o7-pir runtime: invalid allocation size (%ld bytes)\n",
                        (long)size);
         or_write_err_cstr(msg);
         or_flush_all();
@@ -204,7 +204,7 @@ void *OR__ORRT__Alloc(int32_t size) {
     void *p = __pir_os_calloc(1, (int64_t)n);
     if (p == NULL) {
         (void)snprintf(msg, sizeof(msg),
-                       "oberon-pir runtime: out of memory (%lu bytes)\n",
+                       "o7-pir runtime: out of memory (%lu bytes)\n",
                        (unsigned long)n);
         or_write_err_cstr(msg);
         or_flush_all();
@@ -219,7 +219,7 @@ void *OR__ORRT__New(int32_t size, void *td) {
      * directly before the returned record address at (ret - sizeof(void*)). */
     if (size < 0 || (uint64_t)size > (uint64_t)SIZE_MAX - 16u) {
         (void)snprintf(msg, sizeof(msg),
-                       "oberon-pir runtime: invalid record size (%ld bytes)\n",
+                       "o7-pir runtime: invalid record size (%ld bytes)\n",
                        (long)size);
         or_write_err_cstr(msg);
         or_flush_all();
@@ -229,7 +229,7 @@ void *OR__ORRT__New(int32_t size, void *td) {
     unsigned char *raw = (unsigned char *)__pir_os_calloc(1, (int64_t)(16u + body));
     if (raw == NULL) {
         (void)snprintf(msg, sizeof(msg),
-                       "oberon-pir runtime: out of memory (%lu bytes)\n",
+                       "o7-pir runtime: out of memory (%lu bytes)\n",
                        (unsigned long)body);
         or_write_err_cstr(msg);
         or_flush_all();
