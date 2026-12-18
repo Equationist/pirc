@@ -27,6 +27,7 @@ typedef struct {
     bool           *blk_skip;
     const uint32_t *blk_off;
     const uint32_t *blk_size;
+    const bool     *blk_in_loop;
     uint32_t       *actual_blk_est;
     uint32_t        cur_blk;
     uint32_t        local_lbl_seq;
@@ -204,9 +205,17 @@ static void emit_li32(T1AsmCtx *ctx, MPReg dst, uint32_t val) {
     inv_flags(ctx);
 }
 
-/* Flush pending literal pool before the 1020-byte PC-relative LDR limit is approached. */
+/* Flush pending literal pool before the 1020-byte PC-relative LDR limit is approached.
+ * After an unconditional branch/return (after_uncond == true), flushing costs zero
+ * runtime instructions so flush eagerly. Inside a loop block when !after_uncond,
+ * avoid emitting `b .lt` over a pool unless genuinely close to the 1020-byte limit. */
 static void maybe_flush_ltorg(T1AsmCtx *ctx, bool after_uncond) {
-    if (ctx->lit_count == 0u || ctx->lit_est_bytes < 420u) return;
+    if (ctx->lit_count == 0u) return;
+    if (!after_uncond) {
+        bool in_loop = (ctx->blk_in_loop != NULL && ctx->blk_in_loop[ctx->cur_blk]);
+        uint32_t limit = in_loop ? 640u : 480u;
+        if (ctx->lit_est_bytes < limit) return;
+    }
     FILE *out = ctx->base.out;
     const char *lp = pir_asm_lbl_pfx(ctx->base.target);
     if (after_uncond) {
@@ -1172,6 +1181,9 @@ static void emit_inst(T1AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
                     fprintf(out, "\tpush {r7}\n\tldr r7, [sp, #4]\n\tmov lr, r7\n\tpop {r7}\n\tadd sp, sp, #4\n");
                     note_bytes(ctx, 10u);
                 }
+            }
+            if (pop_pc && !pop_lr) {
+                maybe_flush_ltorg(ctx, true);
             }
             inv_flags(ctx);
             return;
@@ -2188,7 +2200,22 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     uint32_t *blk_off        = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
     uint32_t *blk_size       = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
     uint32_t *actual_blk_est = (uint32_t *)calloc((size_t)nb + 1u, sizeof(uint32_t));
-    if (!blk_off || !blk_size || !actual_blk_est) abort();
+    bool     *blk_in_loop    = (bool *)calloc((size_t)nb + 1u, sizeof(bool));
+    if (!blk_off || !blk_size || !actual_blk_est || !blk_in_loop) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+            uint32_t sb = blk->succs.data[s];
+            if (sb >= nb) continue;
+            uint32_t tb = redir_blk(ctx, sb);
+            if (tb <= b) {
+                for (uint32_t k = tb; k <= b; ++k) {
+                    blk_in_loop[k] = true;
+                }
+            }
+        }
+    }
     uint32_t cur_off = 0u;
     for (uint32_t b = 0u; b < nb; ++b) {
         blk_off[b] = cur_off;
@@ -2208,6 +2235,7 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     blk_off[nb] = cur_off;
     ctx->blk_off        = blk_off;
     ctx->blk_size       = blk_size;
+    ctx->blk_in_loop    = blk_in_loop;
     ctx->actual_blk_est = actual_blk_est;
 
     pir_asm_emit_func_prologue(out, mod, target, mf, 1u, "%", pir_asm_arm32_needs_sym_quote);
@@ -2863,11 +2891,13 @@ static bool t1_emit_function(PirCodeEmitter *em, const PirModule *mod, const MFu
     ctx->blk_skip       = NULL;
     ctx->blk_off        = NULL;
     ctx->blk_size       = NULL;
+    ctx->blk_in_loop    = NULL;
     ctx->actual_blk_est = NULL;
     free(blk_redir);
     free(blk_skip);
     free(blk_off);
     free(blk_size);
+    free(blk_in_loop);
     free(actual_blk_est);
     free(live_in);
     return true;

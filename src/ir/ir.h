@@ -916,6 +916,9 @@ typedef struct {
     bool     has_hw_popcnt64;      /* true -> fast 64-bit popcnt (fold SWAR popcnt64 at -O3) */
     bool     prefer_sext_i32;      /* true -> 64-bit ISA stores i32 sign-extended in GPRs */
     bool     prefer_signed_i32_cmp;/* true -> 64-bit ISA favors signed i32 comparisons */
+    bool     has_hw_vec_fabs;      /* true -> backend lowers vector fabs directly */
+    bool     has_hw_vec_f32;       /* true -> backend has native 32-bit float SIMD */
+    bool     has_hw_vec_i64_mul;   /* true -> backend has native 64-bit integer SIMD mul */
     bool     has_hw_bitrev;   /* true -> backend lowers scalar bitrev directly */
 } PirBackendCaps;
 

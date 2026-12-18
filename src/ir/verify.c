@@ -1595,9 +1595,13 @@ static void verify_inst(Verifier *v, const PirFunction *fn, const PirInst *inst)
             break;
 
         case PIR_OP_FABS: case PIR_OP_FSQRT:
-            if (v->mode == PIR_VERIFY_LIR && v->target &&
-                (!v->target->caps.has_hw_fabs_fsqrt || inst->ty.kind != PIR_TYPE_SCALAR)) {
-                pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fabs/fsqrt for this type");
+            if (v->mode == PIR_VERIFY_LIR && v->target) {
+                bool ok_scalar = (inst->ty.kind == PIR_TYPE_SCALAR && v->target->caps.has_hw_fabs_fsqrt);
+                bool ok_vec    = (inst->op == PIR_OP_FABS && inst->ty.kind == PIR_TYPE_VECTOR &&
+                                  v->target->caps.has_hw_vec_fabs);
+                if (!ok_scalar && !ok_vec) {
+                    pir_diag_error(v->diag, inst->src_line, 0u, "LIR target does not support native fabs/fsqrt for this type");
+                }
             }
             check_result_count(v, inst, 1u);
             check_op_count(v, inst, 1u);

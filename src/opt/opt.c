@@ -90,6 +90,123 @@ bool pir_op_is_tls_sym(const PirModule *mod, const PirOperand *op) {
     return gid != PIR_INVALID_ID && mod->globals.data[gid].seg == PIR_GSEG_TLS;
 }
 
+static bool pir_call_is_pure_libm_math(const PirModule *mod, const PirFunction *fn,
+                                       const PirInst *ins, uint32_t cattrs,
+                                       PirCabiRetKind cret) {
+    if (!mod || !ins || ins->op != PIR_OP_CALL || ins->unwind_lpad_id != 0u ||
+        cret != PIR_CABI_RET_NONE ||
+        (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+        return false;
+    }
+    if (ins->results[0] == PIR_INVALID_ID || ins->results[1] != PIR_INVALID_ID) {
+        return false;
+    }
+    if (ins->operand_count < 2u || ins->operand_count > 4u ||
+        ins->operands[0].kind != PIR_OPER_SYM || !ins->operands[0].u.sym.is_func ||
+        !ins->operands[0].u.sym.name || ins->operands[0].u.sym.offset != 0) {
+        return false;
+    }
+    if (ins->ty.kind != PIR_TYPE_SCALAR ||
+        (ins->ty.u.scalar != PIR_SCALAR_F32 && ins->ty.u.scalar != PIR_SCALAR_F64)) {
+        return false;
+    }
+    uint32_t nargs = ins->operand_count - 1u;
+    if (ins->sig_id < mod->sigs.len) {
+        const PirSigDef *sd = &mod->sigs.data[ins->sig_id];
+        if (sd->cc != PIR_CC_C || sd->is_variadic || sd->param_count != nargs ||
+            sd->cabi_ret.kind != PIR_CABI_RET_NONE ||
+            (sd->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+            return false;
+        }
+    }
+    uint32_t fi = pir_mod_find_func(mod, &ins->operands[0]);
+    if (fi != PIR_INVALID_ID) {
+        const PirFunction *cf = &mod->funcs.data[fi];
+        if (cf->is_defined || cf->is_weak_extern || cf->cc != PIR_CC_C ||
+            cf->is_variadic || cf->param_count != nargs ||
+            cf->cabi_ret.kind != PIR_CABI_RET_NONE ||
+            (cf->attrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) != 0u) {
+            return false;
+        }
+    }
+    const char *name = (fi != PIR_INVALID_ID && mod->funcs.data[fi].name)
+                       ? mod->funcs.data[fi].name
+                       : ins->operands[0].u.sym.name;
+    if (!name || name[0] == '\0') return false;
+
+    /* no_errno == true: functions guaranteed never to set errno on any C99/POSIX platform.
+     * no_errno == false: domain/range-erroring math functions; pure-hoistable only under
+     * [fast] or on macOS/Darwin (where libm never sets errno, matching Apple Clang default). */
+    static const struct { const char *name; uint8_t nargs; bool no_errno; } libm_tbl[] = {
+        { "fabs",      1u, true  }, { "copysign",  2u, true  },
+        { "floor",     1u, true  }, { "ceil",      1u, true  },
+        { "trunc",     1u, true  }, { "round",     1u, true  },
+        { "rint",      1u, true  }, { "nearbyint", 1u, true  },
+        { "cbrt",      1u, true  },
+        { "sin",       1u, false }, { "cos",       1u, false },
+        { "tan",       1u, false }, { "asin",      1u, false },
+        { "acos",      1u, false }, { "atan",      1u, false },
+        { "atan2",     2u, false }, { "sinh",      1u, false },
+        { "cosh",      1u, false }, { "tanh",      1u, false },
+        { "exp",       1u, false }, { "exp2",      1u, false },
+        { "expm1",     1u, false }, { "log",       1u, false },
+        { "log2",      1u, false }, { "log10",     1u, false },
+        { "pow",       2u, false }, { "sqrt",      1u, false },
+        { "hypot",     2u, false }, { "fma",       3u, false },
+        { "erf",       1u, false }, { "erfc",      1u, false }
+    };
+
+    size_t nlen = strlen(name);
+    PirScalarType want_scalar = PIR_SCALAR_VOID;
+    bool no_errno = false;
+    for (size_t i = 0u; i < sizeof(libm_tbl) / sizeof(libm_tbl[0]); ++i) {
+        if ((uint32_t)libm_tbl[i].nargs != nargs) continue;
+        size_t blen = strlen(libm_tbl[i].name);
+        if (nlen == blen && memcmp(name, libm_tbl[i].name, blen) == 0) {
+            want_scalar = PIR_SCALAR_F64;
+            no_errno = libm_tbl[i].no_errno;
+            break;
+        }
+        if (nlen == blen + 1u && name[blen] == 'f' &&
+            memcmp(name, libm_tbl[i].name, blen) == 0) {
+            want_scalar = PIR_SCALAR_F32;
+            no_errno = libm_tbl[i].no_errno;
+            break;
+        }
+    }
+    if (want_scalar == PIR_SCALAR_VOID || ins->ty.u.scalar != want_scalar) {
+        return false;
+    }
+    if (!no_errno && (ins->flags & PIR_FLAG_FAST) == 0u) {
+        const char *tr = mod->target_triple;
+        bool is_darwin = (tr != NULL &&
+                          (strstr(tr, "darwin") != NULL || strstr(tr, "macos") != NULL));
+        if (!is_darwin) return false;
+    }
+
+    PirType want_ty = pir_type_scalar(want_scalar);
+    if (fi != PIR_INVALID_ID) {
+        const PirFunction *cf = &mod->funcs.data[fi];
+        if (!pir_type_eq(cf->ret_type, want_ty)) return false;
+        for (uint32_t k = 0u; k < nargs; ++k) {
+            if (!pir_type_eq(cf->params[k].type, want_ty)) return false;
+        }
+    }
+    for (uint32_t k = 1u; k < ins->operand_count; ++k) {
+        const PirOperand *arg = &ins->operands[k];
+        if (arg->call_abi != PIR_PARAM_NORMAL || arg->call_byval_size != 0u) {
+            return false;
+        }
+        PirType aty = (arg->kind == PIR_OPER_VAL && fn && arg->u.val < fn->values.len)
+                      ? fn->values.data[arg->u.val].type
+                      : arg->type;
+        if (!pir_type_eq(aty, want_ty)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const PirInst *ins) {
     if (!ins) return PIR_EFF_NONE;
     uint32_t eff = PIR_EFF_NONE;
@@ -262,9 +379,13 @@ uint32_t pir_inst_effects(const PirModule *mod, const PirFunction *fn, const Pir
                     cret   = mod->funcs.data[fi].cabi_ret.kind;
                 }
             }
-            if ((cattrs & PIR_FATTR_READONLY) != 0u &&
-                (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
-                cret == PIR_CABI_RET_NONE) {
+            if (pure_flags_ok && pir_call_is_pure_libm_math(mod, fn, ins, cattrs, cret)) {
+                /* Pure external libm math call (scalar f32/f64, 1..3 args): read-none and
+                 * hoistable/CSE-able while preserving PIR_EFF_REAL_CALL for call-pressure passes. */
+                eff |= PIR_EFF_PURE_HOISTABLE | PIR_EFF_REAL_CALL;
+            } else if ((cattrs & PIR_FATTR_READONLY) != 0u &&
+                       (cattrs & (PIR_FATTR_RETURNS_TWICE | PIR_FATTR_NORETURN)) == 0u &&
+                       cret == PIR_CABI_RET_NONE) {
                 /* readonly + nounwind still allows deterministic traps (trap/trap_if/div0)
                  * and non-termination; preserve PIR_EFF_MAY_TRAP so DCE never deletes calls,
                  * while omitting WRITE_MEM/MEM_BARRIER to enable read-only memory optimizations. */
@@ -1542,6 +1663,88 @@ static void pir_opt_divrem_to_mulsub(PirModule *mod, PirFunction *fn, const PirT
     }
 }
 
+static bool block_term_targets(const PirFunction *fn, PirBlockId from_b, PirBlockId to_b) {
+    const PirBlock *blk = &fn->blocks.data[from_b];
+    if (blk->insts.len == 0u) return false;
+    const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+    uint32_t nt = pir_inst_target_count(term);
+    for (uint32_t ti = 0u; ti < nt; ++ti) {
+        if (pir_inst_target_const(term, ti)->target == to_b) return true;
+    }
+    return false;
+}
+
+/* Mark serial scalar FP reduction chains (length >= 2) accumulating onto a loop block's
+ * 1..2 scalar FP block parameters so pir_opt_fma_contract leaves them as lower-latency
+ * fmul + fadd instead of 4-cycle serial fmadd chains. */
+static void fma_mark_serial_scalar_accum_chains(const PirFunction *fn, PirBlockId b,
+                                                bool *skip_fma, uint32_t orig_ninsts) {
+    const PirBlock *blk = &fn->blocks.data[b];
+    if (blk->insts.len < 2u) return;
+
+    /* Identify the loop header whose 1..2 scalar FP block params feed block b:
+     * either b itself (1-block self-loop) or a header h in a 2-block loop h -> b -> h. */
+    PirBlockId param_blk = PIR_INVALID_ID;
+    if (block_term_targets(fn, b, b)) {
+        param_blk = b;
+    } else if (blk->params.len == 0u) {
+        const PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+        uint32_t nt = pir_inst_target_count(term);
+        for (uint32_t ti = 0u; ti < nt; ++ti) {
+            PirBlockId dst = pir_inst_target_const(term, ti)->target;
+            if (dst < fn->blocks.len && dst != b && block_term_targets(fn, dst, b)) {
+                param_blk = dst;
+                break;
+            }
+        }
+    }
+    if (param_blk == PIR_INVALID_ID) return;
+
+    const PirBlock *pblk = &fn->blocks.data[param_blk];
+    PirValueId fp_params[2];
+    uint32_t fp_param_cnt = 0u;
+    for (uint32_t k = 0u; k < pblk->params.len; ++k) {
+        PirValueId pv = pblk->params.data[k];
+        if (pv >= fn->values.len) continue;
+        PirType pt = fn->values.data[pv].type;
+        if (pt.kind == PIR_TYPE_SCALAR &&
+            (pt.u.scalar == PIR_SCALAR_F32 || pt.u.scalar == PIR_SCALAR_F64)) {
+            if (fp_param_cnt < 2u) fp_params[fp_param_cnt] = pv;
+            fp_param_cnt++;
+        }
+    }
+    if (fp_param_cnt == 0u || fp_param_cnt > 2u) return;
+
+    PirInstId *chain = (PirInstId *)malloc(blk->insts.len * sizeof(PirInstId));
+    if (!chain) abort();
+    for (uint32_t pi = 0u; pi < fp_param_cnt; ++pi) {
+        PirValueId cur = fp_params[pi];
+        uint32_t clen = 0u;
+        for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+            PirInstId iid = blk->insts.data[j];
+            if (iid >= orig_ninsts) continue;
+            const PirInst *ins = &fn->insts.data[iid];
+            if ((ins->op != PIR_OP_FADD && ins->op != PIR_OP_FSUB) ||
+                ins->ty.kind != PIR_TYPE_SCALAR ||
+                ins->operand_count != 2u ||
+                ins->results[0] == PIR_INVALID_ID) {
+                continue;
+            }
+            if ((ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val == cur) ||
+                (ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val == cur)) {
+                chain[clen++] = iid;
+                cur = ins->results[0];
+            }
+        }
+        if (clen >= 2u) {
+            for (uint32_t k = 0u; k < clen; ++k) {
+                skip_fma[chain[k]] = true;
+            }
+        }
+    }
+    free(chain);
+}
+
 /* Contract `fadd/fsub [fast]` with a single-use `fmul [fast]` into single-rounding
  * `fma [fast]` when the target provides native hardware FMA (scalar via `has_hw_fma`,
  * vector via `has_hw_vec_fma`). Only transforms `[fast]` FP ops so strict IEEE 754
@@ -1550,14 +1753,25 @@ void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *
     if (!target || (!target->caps.has_hw_fma && !target->caps.has_hw_vec_fma)) return;
     if (fn->values.len == 0u) return;
 
-    uint32_t orig_nvals = fn->values.len;
+    uint32_t orig_nvals  = fn->values.len;
+    uint32_t orig_ninsts = fn->insts.len;
     uint32_t *uses = pir_fn_build_use_counts(fn);
+    bool *skip_fma = orig_ninsts ? (bool *)calloc(orig_ninsts, sizeof(bool)) : NULL;
+    if (orig_ninsts && !skip_fma) abort();
+
     for (uint32_t b = 0u; b < fn->blocks.len; ++b) {
+        if (target->caps.has_hw_fma && skip_fma) {
+            fma_mark_serial_scalar_accum_chains(fn, b, skip_fma, orig_ninsts);
+        }
         for (uint32_t j = 0u; j < fn->blocks.data[b].insts.len; ++j) {
             PirInstId iid = fn->blocks.data[b].insts.data[j];
             PirInst *ins = &fn->insts.data[iid];
             if ((ins->op != PIR_OP_FADD && ins->op != PIR_OP_FSUB) ||
                 ins->operand_count != 2u || (ins->flags & PIR_FLAG_FAST) == 0u) {
+                continue;
+            }
+            if (ins->ty.kind == PIR_TYPE_SCALAR && skip_fma &&
+                iid < orig_ninsts && skip_fma[iid]) {
                 continue;
             }
             bool hw_ok = (ins->ty.kind == PIR_TYPE_SCALAR && target->caps.has_hw_fma) ||
@@ -1614,6 +1828,7 @@ void pir_opt_fma_contract(PirModule *mod, PirFunction *fn, const PirTargetSpec *
             }
         }
     }
+    free(skip_fma);
     free(uses);
 }
 

@@ -1575,14 +1575,6 @@ static uint64_t iv_spill_score(const LiveInterval *iv) {
     uint32_t s = iv_start(iv);
     uint32_t e = iv_end(iv);
     uint64_t span = (e > s) ? (uint64_t)(e - s) : 1u;
-    if (iv->remat_cost == 1u) {
-        /* 1-instruction rematerializable constants are cheap (1 cycle, no stack store):
-         * scale well below real same-depth variables so they never evict live values,
-         * while still staying in registers when unused regs exist or vs much colder values. */
-        if (w <= 8u) return 0u;
-        uint64_t sc = (w << 8u) / (span > 1u ? span : 1u);
-        return sc > 0u ? sc : 1u;
-    }
     /* Sublinear (sqrt) span penalty: short temporaries (span 1..4) still strongly
      * beat long same-depth variables (e.g. unrolled SHA-256), while outer-depth
      * loop-hot variables (POW64 weight) beat short lower-depth temps. */
@@ -1595,11 +1587,18 @@ static uint64_t iv_spill_score(const LiveInterval *iv) {
         r = (r + x / r) >> 1u;
         if (r == 0u) r = 1u;
     }
+    if (iv->remat_cost == 1u) {
+        /* 1-instruction rematerializable immediates yield to same-depth live values (1/128)
+         * and remat_cost==2 values (1/4), while deep inner-loop constants still beat much
+         * colder outer-loop variables instead of being crushed by linear function span. */
+        if (w <= 8u) return 0u;
+        uint64_t sc = (w << 9u) / r;
+        return sc > 0u ? sc : 1u;
+    }
     if (iv->remat_cost == 2u) {
-        /* 2-instruction rematerializable sym/large-frame addresses (movw+movt, lla, large sp+off):
-         * yield to real variables at the same loop depth (1/32 weight, never evicting real
-         * same-depth live vars), while keeping loop-hot addresses in registers over colder-depth
-         * variables (64x weight/level) and 1-cycle constants. */
+        /* 2-instruction or memory/RIP-relative rematerializable values (movw+movt, lla,
+         * x64 sym lea, FP const-pool load, large sp+off): yield to same-depth live values
+         * (1/32), while keeping loop-hot constants/bases in regs over colder outer vars. */
         if (w <= 4u) return 0u;
         uint64_t sc = (w << 11u) / r;
         return sc > 0u ? sc : 1u;
@@ -3381,15 +3380,19 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
             }
         }
 
-        /* Unified intra-block spill-slot store-to-reload forwarding cache: eliminates
-         * redundant spill reloads (and STLF stalls) on non-address-taken spill slots. */
+        /* Unified intra-block spill-slot store-to-reload forwarding cache and dead-spill-store
+         * elimination: eliminates redundant spill reloads (and STLF stalls) as well as dead
+         * intermediate stores to non-address-taken spill slots (e.g. two-address copy+op). */
         if (mf->target &&
             mf->target->arch != PIR_ARCH_UNKNOWN && !pir_arch_is_wasm(mf->target->arch)) {
             PirArch fw_arch = mf->target->arch;
             bool is_x86 = (fw_arch == PIR_ARCH_X86_64 || fw_arch == PIR_ARCH_I386);
             struct { bool valid; uint32_t slot_id; MPReg reg; uint8_t width; } sc[2];
+            struct { bool valid; uint32_t slot_id; uint32_t inst_idx; uint8_t width; } pst[4];
             memset(sc, 0, sizeof(sc));
+            memset(pst, 0, sizeof(pst));
             uint32_t sc_next = 0u;
+            uint32_t pst_next = 0u;
             for (uint32_t i = 0u; i < out.len; ++i) {
                 MInst *mi = &out.data[i];
                 if (mi->op == MI_LOAD_SLOT && mi->op_count == 2u && !mi->is_signed &&
@@ -3423,6 +3426,11 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                         }
                     }
                     if (hit) continue;
+                    /* Cache miss: this load actually reads memory from sid, so any earlier
+                     * pending store to sid is live and must not be eliminated. */
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        if (pst[p].valid && pst[p].slot_id == sid) pst[p].valid = false;
+                    }
                     /* Large-offset MI_LOAD_SLOT in RISC frame lowering may clobber GP scratches. */
                     bool safe_ld = is_x86 || (fw_arch == PIR_ARCH_THUMB2 &&
                                               ((dst < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
@@ -3448,6 +3456,33 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     mf->slots.data[mi->ops[1].u.slot_id].is_spill) {
                     uint32_t sid = mi->ops[1].u.slot_id;
                     MPReg src = mi->ops[0].u.preg;
+                    /* If an earlier store to the same non-address-taken spill slot was never
+                     * read from memory before being completely overwritten here, kill it! */
+                    uint32_t ptgt = UINT32_MAX;
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        if (pst[p].valid && pst[p].slot_id == sid) {
+                            if (mi->width >= pst[p].width) {
+                                out.data[pst[p].inst_idx].op       = MI_NOP;
+                                out.data[pst[p].inst_idx].op_count = 0u;
+                            }
+                            ptgt = p;
+                            break;
+                        }
+                    }
+                    if (ptgt == UINT32_MAX) {
+                        for (uint32_t p = 0u; p < 4u; ++p) {
+                            if (!pst[p].valid) { ptgt = p; break; }
+                        }
+                        if (ptgt == UINT32_MAX) {
+                            ptgt = pst_next;
+                            pst_next = (pst_next + 1u) & 3u;
+                        }
+                    }
+                    pst[ptgt].valid    = true;
+                    pst[ptgt].slot_id  = sid;
+                    pst[ptgt].inst_idx = i;
+                    pst[ptgt].width    = mi->width;
+
                     bool safe_st = is_x86 || (fw_arch == PIR_ARCH_THUMB2 &&
                                               ((src < 32u) ? t2_small_gp_frame : t2_small_fp_frame));
                     if (!safe_st) {
@@ -3472,6 +3507,23 @@ static bool rewrite_blocks(MFunc *mf, const ArchRegDesc *desc,
                     sc[tgt].reg     = src;
                     sc[tgt].width   = mi->width;
                     continue;
+                }
+                /* Any other instruction referencing MOP_SLOT (e.g. VFMADD213_RM, signed load)
+                 * may read that spill slot from memory -> mark any pending store live.
+                 * Any branch/jump/jtable instruction clears all pending stores defensively. */
+                bool has_cf_op = false;
+                for (uint8_t k = 0u; k < mi->op_count; ++k) {
+                    if (mi->ops[k].kind == MOP_SLOT) {
+                        uint32_t rsid = mi->ops[k].u.slot_id;
+                        for (uint32_t p = 0u; p < 4u; ++p) {
+                            if (pst[p].valid && pst[p].slot_id == rsid) pst[p].valid = false;
+                        }
+                    } else if (mi->ops[k].kind == MOP_BLOCK || mi->ops[k].kind == MOP_JTABLE) {
+                        has_cf_op = true;
+                    }
+                }
+                if (mi->is_call || has_cf_op || minst_invalidates_spill_cache(mi, fw_arch)) {
+                    for (uint32_t p = 0u; p < 4u; ++p) pst[p].valid = false;
                 }
                 if (minst_invalidates_spill_cache(mi, fw_arch)) {
                     sc[0].valid = false;
@@ -3812,6 +3864,8 @@ bool pir_regalloc_run(MFunc *mf, PirDiag *diag) {
             }
             bool cost2 = ((remat_inst[v].op == MI_T2_SYM_ADDR && ra_arch != PIR_ARCH_THUMB1) ||
                           remat_inst[v].op == MI_RV32_SYM_ADDR ||
+                          remat_inst[v].op == MI_X64_SYM_ADDR ||
+                          remat_inst[v].op == MI_X64_MOVX_RI ||
                           large_frame);
             v_ivs[v].remat_cost = cost2 ? 2u : 1u;
         } else {

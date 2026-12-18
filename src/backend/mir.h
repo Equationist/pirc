@@ -863,6 +863,7 @@ typedef enum {
     MI_A64_VFMIN,       /* fmin vd.arr, vn.arr, vm.arr */
     MI_A64_VFMAX,       /* fmax vd.arr, vn.arr, vm.arr */
     MI_A64_VFNEG,       /* fneg vd.arr, vn.arr */
+    MI_A64_VFABS,       /* fabs vd.arr, vn.arr */
     MI_A64_VCMEQ,       /* cmeq vd.arr, vn.arr, vm.arr */
     MI_A64_VCMGT,       /* cmgt vd.arr, vn.arr, vm.arr */
     MI_A64_VCMGE,       /* cmge vd.arr, vn.arr, vm.arr */
@@ -880,6 +881,9 @@ typedef enum {
     MI_A64_VSHL_S,      /* sshl vd.arr, vn.arr, vm.arr */
     MI_A64_VSHL_U,      /* ushl vd.arr, vn.arr, vm.arr */
     MI_A64_VNEG,        /* neg vd.arr, vn.arr */
+    MI_A64_VABS,        /* abs vd.arr, vn.arr */
+    MI_A64_VUABDL,      /* uabdl vd.8h, vn.8b, vm.8b */
+    MI_A64_VUABAL,      /* uabal vd.8h, vn.8b, vm.8b (in-place accumulator: vd += |vn - vm|) */
     MI_A64_VCNT,        /* cnt vd.8b, vn.8b */
     MI_A64_VADDV,       /* addv bd, vn.8b */
     MI_A64_VSCVTF,      /* scvtf vd.arr, vn.arr */
@@ -1071,6 +1075,10 @@ typedef enum {
     MI_X64_PUNPCKLQDQ,
     MI_X64_CVTDQ2PS,
     MI_X64_CVTTPS2DQ,
+    MI_X64_PMAXUB,      /* [v]pmaxub dst, src (width=16/32/64) */
+    MI_X64_PMINUB,      /* [v]pminub dst, src (width=16/32/64) */
+    MI_X64_PSRAW_I,     /* [v]psraw dst, imm8 (aux_width=imm8, width=16/32/64) */
+    MI_X64_PSRAD_I,     /* [v]psrad dst, imm8 (aux_width=imm8, width=16/32/64) */
     MI_X64_VZEROUPPER,  /* vzeroupper (clears upper YMM/ZMM bits before SSE/ABI transitions) */
 
     /* x86-64 Control Flow */

@@ -32,7 +32,8 @@ typedef struct {
 
 typedef struct {
     uint64_t bits;
-    uint8_t  width;      /* 4 or 8 */
+    uint8_t  width;      /* 4, 8, 16, 32, or 64 */
+    uint8_t  elem_w;     /* 4 or 8 */
     uint32_t sym_idx;    /* Local symbol in .rodata */
 } X64ObjFpConst;
 
@@ -219,10 +220,13 @@ static void emit_evex(X64EncCtx *ctx, uint8_t mm, uint8_t pp, uint8_t ll, bool W
     b1(ctx, p2);
 }
 
-static uint32_t intern_fp_const(X64EncCtx *ctx, uint32_t fn_index, uint64_t bits, uint8_t width) {
-    if (width == 4u) bits &= 0xFFFFFFFFULL;
+static uint32_t intern_fp_const(X64EncCtx *ctx, uint32_t fn_index, uint64_t bits,
+                                uint8_t width, uint8_t elem_w) {
+    if (elem_w == 4u) bits &= 0xFFFFFFFFULL;
     for (uint32_t i = 0u; i < ctx->fp_len; ++i) {
-        if (ctx->fp_pool[i].width == width && ctx->fp_pool[i].bits == bits) {
+        if (ctx->fp_pool[i].width == width &&
+            ctx->fp_pool[i].elem_w == elem_w &&
+            ctx->fp_pool[i].bits == bits) {
             return ctx->fp_pool[i].sym_idx;
         }
     }
@@ -237,14 +241,18 @@ static uint32_t intern_fp_const(X64EncCtx *ctx, uint32_t fn_index, uint64_t bits
     uint32_t ro_sec = pir_obj_get_section(ctx->obj, PIR_SEC_RODATA, NULL);
     pir_obj_sec_align(ctx->obj, ro_sec, width);
     uint64_t off = ctx->obj->secs[ro_sec].len;
-    if (width == 4u) pir_obj_emit_u32_le(ctx->obj, ro_sec, (uint32_t)bits);
-    else             pir_obj_emit_u64_le(ctx->obj, ro_sec, bits);
+    uint32_t reps = (uint32_t)(width / elem_w);
+    for (uint32_t r = 0u; r < reps; ++r) {
+        if (elem_w == 4u) pir_obj_emit_u32_le(ctx->obj, ro_sec, (uint32_t)bits);
+        else              pir_obj_emit_u64_le(ctx->obj, ro_sec, bits);
+    }
     char cname[64];
     snprintf(cname, sizeof(cname), "l_pir_fp_%u_%u", fn_index, idx);
     uint32_t sym = pir_obj_define_sym(ctx->obj, cname, true, ro_sec, off, width,
                                       PIR_SYM_LOCAL, PIR_SYM_OBJECT);
     ctx->fp_pool[idx].bits    = bits;
     ctx->fp_pool[idx].width   = width;
+    ctx->fp_pool[idx].elem_w  = elem_w;
     ctx->fp_pool[idx].sym_idx = sym;
     return sym;
 }
@@ -1069,12 +1077,42 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_MOVX_RI: {
             uint32_t dst  = rnum(ins->ops[0].u.preg);
             uint64_t bits = (uint64_t)ins->ops[1].u.imm;
-            uint8_t  fw   = (w <= 4u) ? 4u : 8u;
+            if (w >= 16u) {
+                uint8_t vw = (w == 64u) ? 64u : (w == 32u) ? 32u : 16u;
+                uint8_t ew = (ins->aux_width == 4u) ? 4u : 8u;
+                if ((ew == 4u ? (bits & 0xFFFFFFFFULL) : bits) == 0u) {
+                    if (vw == 64u) {
+                        enc_vec_rr(ctx, 64u, use_vex, 1u, 1u, false, 0xEFu, dst, dst, dst);
+                    } else {
+                        enc_vec_rr(ctx, vw, use_vex, 1u, 0u, false, 0x57u, dst, dst, dst);
+                    }
+                    return true;
+                }
+                uint32_t sym = intern_fp_const(ctx, mf->fn_index, bits, vw, ew);
+                if (vw == 64u) {
+                    emit_evex(ctx, 1u, 2u, 2u, false, dst, 0u, 0u, 0u);
+                    b1(ctx, 0x6Fu);
+                } else if (vw == 32u) {
+                    emit_vex3(ctx, 1u, 2u, true, false, dst, 0u, 0u, 0u);
+                    b1(ctx, 0x6Fu);
+                } else if (use_vex) {
+                    emit_vex3(ctx, 1u, 0u, false, false, dst, 0u, 0u, 0u);
+                    b1(ctx, 0x10u);
+                } else {
+                    emit_rex(ctx, false, dst, 0u, 0u, false);
+                    b1(ctx, 0x0Fu); b1(ctx, 0x10u);
+                }
+                b1(ctx, (uint8_t)(((dst & 7u) << 3u) | 5u));
+                uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
+                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
+                return true;
+            }
+            uint8_t fw = (w <= 4u) ? 4u : 8u;
             if ((fw == 4u ? (bits & 0xFFFFFFFFULL) : bits) == 0u) {
                 enc_vec_rr(ctx, 16u, use_vex, 1u, 0u, false, 0x57u, dst, dst, dst);
                 return true;
             }
-            uint32_t sym = intern_fp_const(ctx, mf->fn_index, bits, fw);
+            uint32_t sym = intern_fp_const(ctx, mf->fn_index, bits, fw, fw);
             if (use_vex) {
                 emit_vex3(ctx, 1u, fw == 4u ? 2u : 3u, false, false, dst, 0u, 0u, 0u);
                 b1(ctx, 0x10u);
@@ -1126,6 +1164,26 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_ANDPS:
         case MI_X64_XORPS: {
             uint32_t d = rnum(ins->ops[0].u.preg);
+            if (ins->op_count == 2u && ins->ops[1].kind == MOP_IMM) {
+                uint8_t pool_w = (w == 64u) ? 64u : (w == 32u) ? 32u : 16u;
+                uint8_t ew = (ins->aux_width == 4u) ? 4u : 8u;
+                uint32_t sym = intern_fp_const(ctx, mf->fn_index, (uint64_t)ins->ops[1].u.imm, pool_w, ew);
+                uint8_t op2 = (pool_w == 64u) ? (ins->op == MI_X64_ANDPS ? 0xDBu : 0xEFu)
+                                              : (ins->op == MI_X64_ANDPS ? 0x54u : 0x57u);
+                if (pool_w == 64u) {
+                    emit_evex(ctx, 1u, 1u, 2u, false, d, d, 0u, 0u);
+                } else if (pool_w == 32u || use_vex) {
+                    emit_vex3(ctx, 1u, 0u, pool_w == 32u, false, d, d, 0u, 0u);
+                } else {
+                    emit_rex(ctx, false, d, 0u, 0u, false);
+                    b1(ctx, 0x0Fu);
+                }
+                b1(ctx, op2);
+                b1(ctx, (uint8_t)(((d & 7u) << 3u) | 5u));
+                uint64_t pos = x64_pos(ctx); b4(ctx, 0u);
+                pir_obj_add_reloc(ctx->obj, ctx->cur_sec, pos, sym, PIR_REL_X64_PC32, 0);
+                return true;
+            }
             uint32_t s = rnum(ins->op_count >= 2u ? ins->ops[1].u.preg : ins->ops[0].u.preg);
             uint8_t op2 = (w == 64u) ? (ins->op == MI_X64_ANDPS ? 0xDBu : 0xEFu)
                                      : (ins->op == MI_X64_ANDPS ? 0x54u : 0x57u);
@@ -1239,6 +1297,7 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_X64_PCMPEQB: case MI_X64_PCMPEQW: case MI_X64_PCMPEQD: case MI_X64_PCMPEQQ:
         case MI_X64_PCMPGTB: case MI_X64_PCMPGTW: case MI_X64_PCMPGTD: case MI_X64_PCMPGTQ:
         case MI_X64_PUNPCKLBW: case MI_X64_PUNPCKLWD: case MI_X64_PUNPCKLDQ: case MI_X64_PUNPCKLQDQ:
+        case MI_X64_PMAXUB: case MI_X64_PMINUB:
         case MI_X64_CVTDQ2PS: case MI_X64_CVTTPS2DQ: {
             uint32_t d = rnum(ins->ops[0].u.preg);
             uint32_t s = rnum(ins->op_count >= 2u ? ins->ops[1].u.preg : ins->ops[0].u.preg);
@@ -1307,6 +1366,8 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                 case MI_X64_PUNPCKLWD:  pp = 1u; op = 0x61u; break;
                 case MI_X64_PUNPCKLDQ:  pp = 1u; op = 0x62u; break;
                 case MI_X64_PUNPCKLQDQ: pp = 1u; op = 0x6Cu; evex_w = true; break;
+                case MI_X64_PMAXUB:     pp = 1u; op = 0xDEu; break;
+                case MI_X64_PMINUB:     pp = 1u; op = 0xDAu; break;
                 case MI_X64_CVTDQ2PS:   pp = 0u; op = 0x5Bu; is_unary = true; break;
                 case MI_X64_CVTTPS2DQ:  pp = 2u; op = 0x5Bu; is_unary = true; break;
                 default: return false;
@@ -1319,6 +1380,25 @@ static bool x64_encode_inst(X64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             bool is_2op = is_unary || ins->op == MI_X64_UCOMISS || ins->op == MI_X64_UCOMISD;
             uint32_t vvvv = is_2op ? 0u : (is_scalar_un ? s : d);
             enc_vec_rr(ctx, w, use_vex, mm, pp, evex_w, op, d, vvvv, s);
+            return true;
+        }
+
+        case MI_X64_PSRAW_I:
+        case MI_X64_PSRAD_I: {
+            uint32_t d = rnum(ins->ops[0].u.preg);
+            uint8_t op = (ins->op == MI_X64_PSRAW_I) ? 0x71u : 0x72u;
+            if (w == 64u) {
+                emit_evex(ctx, 1u, 1u, 2u, false, 0u, d, 0u, d);
+            } else if (w == 32u || use_vex) {
+                emit_vex3(ctx, 1u, 1u, w == 32u, false, 0u, d, 0u, d);
+            } else {
+                b1(ctx, 0x66u);
+                emit_rex(ctx, false, 0u, 0u, d, false);
+                b1(ctx, 0x0Fu);
+            }
+            b1(ctx, op);
+            emit_modrm_reg(ctx, 4u, d);
+            b1(ctx, ins->aux_width);
             return true;
         }
 

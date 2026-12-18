@@ -95,8 +95,7 @@ static bool slp_vec_for_scalar(const PirTargetSpec *target, PirType ty,
         *out_vf = 2u; *out_eb = 8u; *out_vt = PIR_VEC_V2F64; return true;
     }
     if (ty.u.scalar == PIR_SCALAR_F32) {
-        /* Strict z13 s390x has no native v4f32 FP ops and scalarizes each op heavily. */
-        if (target && target->arch == PIR_ARCH_S390X) return false;
+        if (target && !target->caps.has_hw_vec_f32) return false;
         *out_vf = 4u; *out_eb = 4u; *out_vt = PIR_VEC_V4F32; return true;
     }
     if (ty.u.scalar == PIR_SCALAR_I32) {
@@ -191,8 +190,7 @@ static bool slp_op_is_legal(const PirTargetSpec *target, const PirInst *ins,
                (op == PIR_OP_FMA && target && target->caps.has_hw_vec_fma);
     }
     if (op == PIR_OP_MUL) {
-        /* SSE2 lacks native v2i64 multiply; restrict v2i64 mul to targets with native support. */
-        if (vt == PIR_VEC_V2I64 && target && target->arch == PIR_ARCH_X86_64) return false;
+        if (vt == PIR_VEC_V2I64 && target && !target->caps.has_hw_vec_i64_mul) return false;
         return true;
     }
     return op == PIR_OP_ADD || op == PIR_OP_SUB ||

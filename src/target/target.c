@@ -601,6 +601,10 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
     out->caps.prefer_signed_i32_cmp = (arch == PIR_ARCH_RV64 || arch == PIR_ARCH_LOONGARCH64 ||
                                        arch == PIR_ARCH_MIPS64 || arch == PIR_ARCH_SPARC64 ||
                                        arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X);
+    out->caps.has_hw_vec_fabs       = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
+    out->caps.has_hw_vec_f32        = (out->caps.max_simd_bits >= 128u && arch != PIR_ARCH_S390X);
+    out->caps.has_hw_vec_i64_mul    = (out->caps.max_simd_bits >= 128u &&
+                                       !(arch == PIR_ARCH_X86_64 && out->caps.max_simd_bits < 512u));
     out->caps.addr_hoist_limit   = (arch == PIR_ARCH_RV32)   ? 10u
                                  : (arch == PIR_ARCH_THUMB2) ? 7u
                                  : (arch == PIR_ARCH_THUMB1) ? 4u : 0u;
@@ -979,6 +983,12 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
     } else if (spec->arch == PIR_ARCH_X86_64 && spec->caps.has_hw_fma) {
         spec->caps.has_hw_vec_fma = true;
     }
+    spec->caps.has_hw_popcnt64    = (spec->arch == PIR_ARCH_ARM64 && spec->caps.has_bitops);
+    spec->caps.has_hw_vec_fabs    = (spec->caps.max_simd_bits >= 128u &&
+                                     (spec->arch == PIR_ARCH_ARM64 || spec->arch == PIR_ARCH_X86_64));
+    spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u && spec->arch != PIR_ARCH_S390X);
+    spec->caps.has_hw_vec_i64_mul = (spec->caps.max_simd_bits >= 128u &&
+                                     !(spec->arch == PIR_ARCH_X86_64 && spec->caps.max_simd_bits < 512u));
     return true;
 }
 

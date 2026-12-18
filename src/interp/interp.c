@@ -1828,9 +1828,16 @@ tail_enter:
                 case PIR_OP_FABS: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     if (!interp_require_init(it, &a)) break;
-                    unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
+                    PirScalarType sc = (inst->ty.kind == PIR_TYPE_VECTOR)
+                                       ? pir_vec_elem_scalar(inst->ty.u.vec)
+                                       : inst->ty.u.scalar;
+                    uint32_t lanes = (inst->ty.kind == PIR_TYPE_VECTOR)
+                                     ? pir_vec_lanes(inst->ty.u.vec) : 1u;
+                    unsigned bits = pir_scalar_bits(sc, it->ptr_bytes);
                     uint64_t mask = (bits == 32u) ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
-                    write_lane_u64(&r0, 0u, bits, read_lane_u64(&a, 0u, bits) & mask);
+                    for (uint32_t l = 0u; l < lanes; ++l) {
+                        write_lane_u64(&r0, l, bits, read_lane_u64(&a, l, bits) & mask);
+                    }
                     break;
                 }
 

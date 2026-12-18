@@ -108,6 +108,14 @@ static void fmt_gp(char *buf, size_t cap, MPReg p, uint8_t width) {
     snprintf(buf, cap, "%c%u", width <= 4u ? 'w' : 'x', a64_reg_num(p));
 }
 
+static void fmt_gp_zr(char *buf, size_t cap, MPReg p, uint8_t width) {
+    if (p == A64_XZR) {
+        snprintf(buf, cap, "%s", width <= 4u ? "wzr" : "xzr");
+        return;
+    }
+    fmt_gp(buf, cap, p, width);
+}
+
 static void fmt_fp(char *buf, size_t cap, MPReg p, uint8_t width) {
     char c = (width == 1u) ? 'b' : (width == 2u) ? 'h' : (width == 4u) ? 's' : (width == 8u) ? 'd' : 'q';
     snprintf(buf, cap, "%c%u", c, a64_reg_num(p));
@@ -402,9 +410,9 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_A64_CSEL:
         case MI_A64_CSINC:
-            fmt_gp(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
-            fmt_gp(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
-            fmt_gp(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
+            fmt_gp_zr(r0, sizeof(r0), ins->ops[0].u.preg, ins->width);
+            fmt_gp_zr(r1, sizeof(r1), ins->ops[1].u.preg, ins->width);
+            fmt_gp_zr(r2, sizeof(r2), ins->ops[2].u.preg, ins->width);
             fprintf(out, "\t%s %s, %s, %s, %s\n",
                     ins->op == MI_A64_CSINC ? "csinc" : "csel",
                     r0, r1, r2, cond_str(ins->ops[3].u.cond));
@@ -792,11 +800,13 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             return;
         }
 
-        case MI_A64_VMVN: case MI_A64_VFNEG: case MI_A64_VNEG:
+        case MI_A64_VMVN: case MI_A64_VFNEG: case MI_A64_VFABS: case MI_A64_VNEG: case MI_A64_VABS:
         case MI_A64_VSCVTF: case MI_A64_VUCVTF: case MI_A64_VFCVTZS: case MI_A64_VFCVTZU: {
             const char *m = (ins->op == MI_A64_VMVN)    ? "not"
                           : (ins->op == MI_A64_VFNEG)   ? "fneg"
+                          : (ins->op == MI_A64_VFABS)   ? "fabs"
                           : (ins->op == MI_A64_VNEG)    ? "neg"
+                          : (ins->op == MI_A64_VABS)    ? "abs"
                           : (ins->op == MI_A64_VSCVTF)  ? "scvtf"
                           : (ins->op == MI_A64_VUCVTF)  ? "ucvtf"
                           : (ins->op == MI_A64_VFCVTZS) ? "fcvtzs" : "fcvtzu";
@@ -806,6 +816,15 @@ static void emit_inst(A64AsmCtx *ctx, const MFunc *mf, const MInst *ins) {
             fprintf(out, "\t%s %s.%s, %s.%s\n", m, r0, a, r1, a);
             return;
         }
+
+        case MI_A64_VUABDL:
+        case MI_A64_VUABAL:
+            fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);
+            fmt_v(r1, sizeof(r1), ins->ops[1].u.preg);
+            fmt_v(r2, sizeof(r2), ins->ops[2].u.preg);
+            fprintf(out, "\t%s %s.8h, %s.8b, %s.8b\n",
+                    ins->op == MI_A64_VUABAL ? "uabal" : "uabdl", r0, r1, r2);
+            return;
 
         case MI_A64_VDUP_GP:
             fmt_v(r0, sizeof(r0), ins->ops[0].u.preg);

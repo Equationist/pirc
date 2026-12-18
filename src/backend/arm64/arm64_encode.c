@@ -1097,20 +1097,31 @@ static bool a64_encode_inst(A64EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             return true;
         }
 
-        case MI_A64_VNEG: {
+        case MI_A64_VNEG:
+        case MI_A64_VABS: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
-            emit32(ctx, 0x2E20B800u | (q << 30u) | (sz << 22u)
+            uint32_t base = (ins->op == MI_A64_VABS) ? 0x0E20B800u : 0x2E20B800u;
+            emit32(ctx, base | (q << 30u) | (sz << 22u)
                       | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
             return true;
         }
 
-        case MI_A64_VFNEG: case MI_A64_VSCVTF: case MI_A64_VUCVTF:
+        case MI_A64_VUABDL:
+        case MI_A64_VUABAL: {
+            uint32_t base = (ins->op == MI_A64_VUABAL) ? 0x2E205000u : 0x2E207000u;
+            emit32(ctx, base | (fp_num(ins->ops[2].u.preg) << 16u)
+                      | (fp_num(ins->ops[1].u.preg) << 5u) | fp_num(ins->ops[0].u.preg));
+            return true;
+        }
+
+        case MI_A64_VFNEG: case MI_A64_VFABS: case MI_A64_VSCVTF: case MI_A64_VUCVTF:
         case MI_A64_VFCVTZS: case MI_A64_VFCVTZU: {
             uint32_t q = 0u, sz = 0u;
             neon_arr_bits(ins->arr, &q, &sz);
             uint32_t fsz = (sz == 3u) ? 1u : 0u;
             uint32_t base = (ins->op == MI_A64_VFNEG)   ? 0x2EA0F800u
+                          : (ins->op == MI_A64_VFABS)   ? 0x0EA0F800u
                           : (ins->op == MI_A64_VSCVTF)  ? 0x0E21D800u
                           : (ins->op == MI_A64_VUCVTF)  ? 0x2E21D800u
                           : (ins->op == MI_A64_VFCVTZS) ? 0x0EA1B800u : 0x2EA1B800u;

@@ -23,6 +23,8 @@
 
 #define INLINE_MAX_INSTS_GENERAL      64u
 #define INLINE_MAX_BLOCKS_GENERAL     14u
+#define INLINE_MAX_INSTS_O3_INTERNAL  112u
+#define INLINE_MAX_BLOCKS_O3_INTERNAL 20u
 #define INLINE_MAX_INSTS_SINGLE_CALL  260u
 #define INLINE_MAX_BLOCKS_SINGLE_CALL 40u
 #define INLINE_MAX_INSTS_SINGLE_CONST  512u
@@ -210,6 +212,7 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
                                  uint32_t total_calls_to_callee,
                                  bool is_addr_taken,
                                  bool has_const_arg,
+                                 bool o3_internal_boost,
                                  uint32_t *out_inst_count, uint64_t *out_alloca_bytes,
                                  bool *out_has_call) {
     if (!callee->is_defined || callee->naked_asm != NULL) return false;
@@ -234,11 +237,17 @@ static bool is_callee_inlineable(const PirModule *mod, const PirFunction *callee
     bool allow_large_single_const = (single_internal && !is_addr_taken && has_const_arg &&
                                      (!target || target->caps.max_int_bits == 0u ||
                                       target->caps.max_int_bits > 16u));
+    bool allow_o3_internal = (o3_internal_boost &&
+                              callee->linkage == PIR_LINK_INTERNAL &&
+                              !is_addr_taken &&
+                              target && target->caps.alloc_gpr >= 10u);
     uint32_t max_blocks = allow_large_single_const ? INLINE_MAX_BLOCKS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_BLOCKS_SINGLE_CALL
+                        : allow_o3_internal        ? INLINE_MAX_BLOCKS_O3_INTERNAL
                                                    : INLINE_MAX_BLOCKS_GENERAL;
     uint32_t max_insts  = allow_large_single_const ? INLINE_MAX_INSTS_SINGLE_CONST
                         : prefer_inline            ? INLINE_MAX_INSTS_SINGLE_CALL
+                        : allow_o3_internal        ? INLINE_MAX_INSTS_O3_INTERNAL
                                                    : INLINE_MAX_INSTS_GENERAL;
     if (ccfg->rpo_len > max_blocks) return false;
 
@@ -1030,7 +1039,7 @@ static void self_inline_tiny_o3(PirModule *mod, const PirTargetSpec *target,
         uint64_t snap_alloca_bytes = 0u;
         bool snap_has_call = false;
         bool ok = is_callee_inlineable(mod, &snap, &scfg, target, memcpy_cid,
-                                       2u, true, false, &snap_insts,
+                                       2u, true, false, false, &snap_insts,
                                        &snap_alloca_bytes, &snap_has_call);
         bool has_loop = cfg_has_backedge(&scfg);
         uint32_t self_calls = 0u;
@@ -1254,7 +1263,8 @@ void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                 bool has_const_arg = call_has_const_or_rodata_arg(mod, caller, ins);
                 bool ok = is_callee_inlineable(mod, callee, &ccfg, target, memcpy_cid,
                                                call_counts[cid], is_addr_taken[cid],
-                                               has_const_arg, &callee_insts,
+                                               has_const_arg, o3 && !is_self_rec[cid],
+                                               &callee_insts,
                                                &callee_alloca_bytes, &callee_has_call);
                 if (ok && is_self_rec[fi] && callee_alloca_bytes > 0u) {
                     ok = false;
@@ -1264,14 +1274,15 @@ void pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                 }
                 /* Avoid pulling a looping helper (e.g. cold normalize/shift) into
                  * a reused/inline helper, which would bloat the helper and block its
-                 * own inlining — except when the callee is a single-caller internal
+                 * own inlining — except when the caller is itself self-recursive (never
+                 * inlined into its own callers) or the callee is a single-caller internal
                  * function specialized on a constant/rodata argument (zero duplication). */
                 bool single_const_spec = (callee->linkage == PIR_LINK_INTERNAL &&
                                           call_counts[cid] == 1u && !is_addr_taken[cid] &&
                                           has_const_arg);
                 if (ok && callee_insts > 24u &&
                     ((caller->attrs & PIR_FATTR_INLINE) != 0u ||
-                     (call_counts[fi] > 1u && !single_const_spec)) &&
+                     (call_counts[fi] > 1u && !is_self_rec[fi] && !single_const_spec)) &&
                     cfg_has_backedge(&ccfg)) {
                     ok = false;
                 }

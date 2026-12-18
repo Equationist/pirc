@@ -89,6 +89,7 @@ typedef struct {
     bool                *blk_skip;
     const uint32_t      *blk_off;
     const uint32_t      *blk_size;
+    const bool          *blk_in_loop;
     uint32_t             cur_blk;
     uint32_t             relax_level;    /* 0=est, 1=relax B8, 2=relax B8+B11 */
     bool                 encode_err;
@@ -599,11 +600,16 @@ static void flush_ltorg(T1EncCtx *ctx, bool after_uncond) {
 
 static void maybe_flush_ltorg(T1EncCtx *ctx, bool after_uncond) {
     if (ctx->lit_ref_len == 0u) return;
+    if (after_uncond) {
+        flush_ltorg(ctx, true);
+        return;
+    }
     uint64_t worst_end = cur_pos(ctx) + 4u + (uint64_t)ctx->lit_ent_len * 4u;
     uint64_t span = (worst_end > ctx->lit_first_pos) ? (worst_end - ctx->lit_first_pos) : 0u;
-    uint64_t limit = after_uncond ? 300u : 600u;
+    bool in_loop = (ctx->blk_in_loop != NULL && ctx->blk_in_loop[ctx->cur_blk]);
+    uint64_t limit = in_loop ? 720u : 560u;
     if (span >= limit) {
-        flush_ltorg(ctx, after_uncond);
+        flush_ltorg(ctx, false);
     }
 }
 
@@ -1556,6 +1562,9 @@ static bool encode_inst(T1EncCtx *ctx, const MFunc *mf, const MInst *ins) {
                     emit_pop_mask(ctx, 1u << 7u);
                     emit16(ctx, t1_add_sp_imm7(4u));
                 }
+            }
+            if (pop_pc && !pop_lr) {
+                maybe_flush_ltorg(ctx, true);
             }
             inv_flags(ctx);
             return true;
@@ -3121,8 +3130,25 @@ static bool t1_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
         cur_off += bsz;
     }
     blk_off[nb] = cur_off;
-    ctx->blk_off  = blk_off;
-    ctx->blk_size = blk_size;
+    bool *blk_in_loop = (bool *)calloc((size_t)nb + 1u, sizeof(bool));
+    if (!blk_in_loop) abort();
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if (b > 0u && blk_skip && blk_skip[b]) continue;
+        const MBlock *blk = &mf->blocks.data[b];
+        for (uint32_t s = 0u; s < blk->succs.len; ++s) {
+            uint32_t sb = blk->succs.data[s];
+            if (sb >= nb) continue;
+            uint32_t tb = redir_blk(ctx, sb);
+            if (tb <= b) {
+                for (uint32_t k = tb; k <= b; ++k) {
+                    blk_in_loop[k] = true;
+                }
+            }
+        }
+    }
+    ctx->blk_off     = blk_off;
+    ctx->blk_size    = blk_size;
+    ctx->blk_in_loop = blk_in_loop;
 
     /* 4-byte align function start so .text sh_addralign >= 4 (required for Thumb LDR [pc, #imm]) */
     pir_obj_sec_align(ctx->obj, ctx->cur_sec, 4u);
@@ -3211,13 +3237,15 @@ static bool t1_obj_emit_function(PirCodeEmitter *em, const PirModule *mod, const
 
     ctx->blk_redir = NULL;
     ctx->blk_skip  = NULL;
-    ctx->blk_off   = NULL;
-    ctx->blk_size  = NULL;
+    ctx->blk_off     = NULL;
+    ctx->blk_size    = NULL;
+    ctx->blk_in_loop = NULL;
     free(blk_redir);
     free(blk_skip);
     free(blk_skip_init);
     free(blk_off);
     free(blk_size);
+    free(blk_in_loop);
     free(actual_blk_off);
     free(live_in);
     return ok;
