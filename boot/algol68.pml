@@ -1182,6 +1182,8 @@ rewrite
 
   -- Explicit casts & struct constructors
   | @A68CastTuple(t, es) -> @MakeStruct(t, es)
+  | @A68Cast(@RowTy(Named("MDE")), e) -> @VecToRowMde(e)
+  | @A68Cast(@RowTy(Named("__a68_union")), e) -> @VecToRowMde(e)
   | @A68Cast(Named("__a68_row_mde"), e) -> @VecToRowMde(e)
   | @A68Cast(Ptr(t), LitNull) -> Cast(Ptr(t), LitNull)
   | @A68Cast(Ptr(Ptr(t)), e) -> Deref(e)
