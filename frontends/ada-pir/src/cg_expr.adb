@@ -623,10 +623,10 @@ package body Cg_Expr is
             LP : constant String := Next_Reg (Ctx.E, "ap");
          begin
             if Is_Shared_Object (Ctx, Pfx_Node) then
-               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align 8 [volatile]");
+               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align " & Al_Ptr (Ctx) & " [volatile]");
                Emit_Inst (Ctx.E, "fence [seq_cst]");
             else
-               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align 8");
+               Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (Val.Reg) & ", align " & Al_Ptr (Ctx));
             end if;
             Val.Reg := To_Unbounded_String (LP);
          end;
@@ -697,9 +697,9 @@ package body Cg_Expr is
                declare
                   Src_ETI      : constant Type_Info := Get_Type_Info (Ctx, STI_C.Elem_Type);
                   Dst_ETI      : constant Type_Info := Get_Type_Info (Ctx, ETI.Elem_Type);
-                  Src_EAl      : constant Natural := Elem_Storage_Align (Src_ETI);
-                  Dst_ESz      : constant Natural := Elem_Storage_Size (Dst_ETI);
-                  Dst_EAl      : constant Natural := Elem_Storage_Align (Dst_ETI);
+                  Src_EAl      : constant Natural := Elem_Storage_Align (Ctx, Src_ETI);
+                  Dst_ESz      : constant Natural := Elem_Storage_Size (Ctx, Dst_ETI);
+                  Dst_EAl      : constant Natural := Elem_Storage_Align (Ctx, Dst_ETI);
                   Buf_Al       : constant Natural := Natural (Sel_Int (ETI.Is_Bit_Packed, 1, Integer (Dst_EAl)));
                   Tot64, Byt64 : Unbounded_String;
                   AlB          : Unbounded_String;
@@ -803,9 +803,9 @@ package body Cg_Expr is
                BI     : constant String := Next_Reg (Ctx.E, "bebi");
             begin
                Emit_Inst (Ctx.E, FP0 & " = field_ptr @__ada_bit_elem, " & Pair_P & ", 0");
-               Emit_Inst (Ctx.E, BP  & " = load.ptr " & FP0 & ", align 8");
+               Emit_Inst (Ctx.E, BP  & " = load.ptr " & FP0 & ", align " & Al_Ptr (Ctx));
                Emit_Inst (Ctx.E, FP1 & " = field_ptr @__ada_bit_elem, " & Pair_P & ", 1");
-               Emit_Inst (Ctx.E, BI  & " = load.i64 " & FP1 & ", align 8");
+               Emit_Inst (Ctx.E, BI  & " = load.i64 " & FP1 & ", align " & Al_I64 (Ctx));
                Out_Ptr := To_Unbounded_String (BP);
                Out_Bit := To_Unbounded_String (BI);
             end;
@@ -815,7 +815,7 @@ package body Cg_Expr is
                BI : constant String := Next_Reg (Ctx.E, "rbi");
             begin
                Out_Ptr := To_Unbounded_String (Emit_Var_Addr (Ctx, V));
-               Emit_Inst (Ctx.E, BI & " = load.i64 " & BA & ", align 8");
+               Emit_Inst (Ctx.E, BI & " = load.i64 " & BA & ", align " & Al_I64 (Ctx));
                Out_Bit := To_Unbounded_String (BI);
             end;
          else
@@ -947,7 +947,7 @@ package body Cg_Expr is
                            Res.Kind := EK_Scalar;
                            Res.Reg  := To_Unbounded_String (Emit_Enclosing_Task_Self_By_Key (Ctx, Tree_Key (TTS)));
                            Res.Pir_Type := To_Unbounded_String ("ptr");
-                           Res.Ada_Type := TTS; Res.Align := 8;
+                           Res.Ada_Type := TTS; Res.Align := Target_Ptr_Align (Ctx);
                            return Res;
                         end if;
                      end;
@@ -971,7 +971,7 @@ package body Cg_Expr is
                            Emit_Inst (Ctx.E, R & " = const.ptr 0");
                            Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (R);
                            Res.Pir_Type := To_Unbounded_String ("ptr");
-                           Res.Ada_Type := CONST_VOID; Res.Align := 8;
+                           Res.Ada_Type := CONST_VOID; Res.Align := Target_Ptr_Align (Ctx);
                         end if;
                         return Res;
                      end;
@@ -1000,7 +1000,7 @@ package body Cg_Expr is
                                  if Is_Disp then
                                     Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                                  else
-                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                                  end if;
                                  AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erda"));
                                  Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res, Load_Bit_Off => TI.Is_Bit_Packed);
@@ -1016,10 +1016,10 @@ package body Cg_Expr is
                                  if Is_Disp then
                                     Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                                  else
-                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
+                                    Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", Target_Ptr_Align (Ctx)));
                                  end if;
                                  AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "erpa"));
-                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
+                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align " & Al_Ptr (Ctx));
                                  Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (LP);
                                  Res.Pir_Type := TI.Pir_Type; Res.Ada_Type := ATy; Res.Align := TI.Align;
                                  if Cg_Expr_Arrays.Is_Bit_Elem_Renaming_Expr (Ctx, Ren_E, ATy) then
@@ -1031,10 +1031,10 @@ package body Cg_Expr is
                                        if Is_Disp then
                                           Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i8", 1));
                                        else
-                                          Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i64", 8));
+                                          Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i64", Target_Scalar_Align (Ctx, 8)));
                                        end if;
                                        BA := To_Unbounded_String (Emit_Sym_Addr (Ctx, BSym, Is_Disp, "erba"));
-                                       Emit_Inst (Ctx.E, BI & " = load.i64 " & To_String (BA) & ", align 8");
+                                       Emit_Inst (Ctx.E, BI & " = load.i64 " & To_String (BA) & ", align " & Al_I64 (Ctx));
                                        Res.Is_Bit_Packed := True;
                                        Res.Bit_Idx_Reg   := To_Unbounded_String (BI);
                                        Res.Align         := 1;
@@ -1053,7 +1053,7 @@ package body Cg_Expr is
                            if Is_Disp then
                               Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                            else
-                              Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
+                              Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                            end if;
                            AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, Is_Disp, "egda"));
                            Emit_Unpack_Arr_Desc (Ctx, To_String (AR), ATy, Res);
@@ -1069,7 +1069,7 @@ package body Cg_Expr is
                         begin
                            Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "i8", 1));
                            AR := To_Unbounded_String (Emit_Sym_Addr (Ctx, GSym, True, "egpa"));
-                           Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align 8");
+                           Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (AR) & ", align " & Al_Ptr (Ctx));
                            Res.Kind := EK_Addr; Res.Reg := To_Unbounded_String (LP);
                            Res.Pir_Type := TI.Pir_Type; Res.Ada_Type := ATy; Res.Align := TI.Align;
                            return Res;
@@ -1083,9 +1083,9 @@ package body Cg_Expr is
                            AR   : constant String := Next_Reg (Ctx.E, "egaa");
                            LP   : constant String := Next_Reg (Ctx.E, "egap");
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", Target_Ptr_Align (Ctx)));
                            Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                           Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
+                           Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align " & Al_Ptr (Ctx));
                            Res.Kind     := EK_Addr;
                            Res.Reg      := To_Unbounded_String (LP);
                            Res.Pir_Type := TI.Pir_Type;
@@ -1402,7 +1402,7 @@ package body Cg_Expr is
                      EP : constant String := Emit_Elem_Ptr (Ctx, ETI, To_String (Cur_Ptr), To_String (Flat));
                   begin
                      if ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic then
-                        Emit_Unpack_Arr_Desc (Ctx, EP, ATI.Elem_Type, Res, Align => Max_Nat (1, Min_Nat (8, Arr_Val.Align)));
+                        Emit_Unpack_Arr_Desc (Ctx, EP, ATI.Elem_Type, Res, Align => Max_Nat (1, Min_Nat (Target_Arr_Desc_Align (Ctx), Arr_Val.Align)));
                         return Res;
                      end if;
                      Res.Kind     := EK_Addr;
@@ -1819,7 +1819,7 @@ package body Cg_Expr is
             Res.Reg            := To_Unbounded_String (AR);
             Res.Pir_Type       := To_Unbounded_String ("ptr");
             Res.Ada_Type       := ET;
-            Res.Align          := Elem_Bytes;
+            Res.Align          := Target_Scalar_Align (Ctx, Elem_Bytes);
             Res.NDims          := 1;
             Res.First_Regs (1) := F_R;
             Res.Last_Regs (1)  := L_R;
@@ -2330,7 +2330,7 @@ package body Cg_Expr is
             declare
                ETI    : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
                ND     : constant Natural := Max_Nat (1, Min_Nat (TI.NDims, Max_Array_Dims));
-               ESz    : constant Natural := Elem_Storage_Size (ETI);
+               ESz    : constant Natural := Elem_Storage_Size (Ctx, ETI);
                Firsts : Str_Array_4;
                Lasts  : Str_Array_4;
                Tot64  : Unbounded_String;
@@ -2400,7 +2400,7 @@ package body Cg_Expr is
 
                declare
                   Byt_U : Unbounded_String;
-                  EAl   : constant Natural := Elem_Storage_Align (ETI);
+                  EAl   : constant Natural := Elem_Storage_Align (Ctx, ETI);
                begin
                   Emit_Array_Byte_Size_I64 (Ctx, Firsts, Lasts, ND, ESz, Tot64, Byt_U, Is_Bit_Packed => TI.Is_Bit_Packed);
                   Emit_Inst (Ctx.E, Byt & " = copy.i64 " & To_String (Byt_U));
@@ -2555,7 +2555,7 @@ package body Cg_Expr is
                Res.Reg      := To_Unbounded_String (R);
                Res.Pir_Type := To_Unbounded_String ("ptr");
                Res.Ada_Type := ET;
-               Res.Align    := 8;
+               Res.Align    := Target_Ptr_Align (Ctx);
                return Res;
             end;
 
@@ -2934,7 +2934,7 @@ package body Cg_Expr is
                      Res.Reg      := To_Unbounded_String (Self_R);
                      Res.Pir_Type := To_Unbounded_String ("ptr");
                      Res.Ada_Type := TS;
-                     Res.Align    := 8;
+                     Res.Align    := Target_Ptr_Align (Ctx);
                      return Res;
                   end;
                end if;
@@ -2943,7 +2943,7 @@ package body Cg_Expr is
                begin
                   Emit_Inst (Ctx.E, R & " = const.i32 0");
                   Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
-                  Res.Pir_Type := To_Unbounded_String ("i32"); Res.Align := 4;
+                  Res.Pir_Type := To_Unbounded_String ("i32"); Res.Align := Target_Scalar_Align (Ctx, 4);
                   return Res;
                end;
             end;
@@ -2955,7 +2955,7 @@ package body Cg_Expr is
                Emit_Comment (Ctx.E, "Unhandled expr node: " & NODE_IMAGE (K));
                Emit_Inst (Ctx.E, R & " = const.i32 0");
                Res.Kind := EK_Scalar; Res.Reg := To_Unbounded_String (R);
-               Res.Pir_Type := To_Unbounded_String ("i32"); Res.Align := 4;
+               Res.Pir_Type := To_Unbounded_String ("i32"); Res.Align := Target_Scalar_Align (Ctx, 4);
                return Res;
             end;
       end case;

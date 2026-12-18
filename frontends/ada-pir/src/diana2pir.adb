@@ -15,6 +15,8 @@ with Lib_Binder;
 
 procedure Diana2Pir is
    Target_Triple : Unbounded_String := To_Unbounded_String ("generic");
+   Ptr_Bytes_Opt : Unbounded_String := Null_Unbounded_String;
+   Ptr_Align_Opt : Unbounded_String := Null_Unbounded_String;
    Output_Path   : Unbounded_String := Null_Unbounded_String;
    Record_Obj    : Unbounded_String := Null_Unbounded_String;
    Lib_Dir       : Unbounded_String := To_Unbounded_String ("ADA__LIB");
@@ -25,6 +27,21 @@ procedure Diana2Pir is
    Failed        : Boolean := False;
 
    I : Natural := 1;
+
+   function Parse_Nat_Opt (S : String) return Natural is
+      V : Natural := 0;
+   begin
+      for K in S'Range loop
+         if S (K) >= '0' and then S (K) <= '9' then
+            if V <= 100_000 then
+               V := V * 10 + (Character'Pos (S (K)) - Character'Pos ('0'));
+            end if;
+         else
+            return 0;
+         end if;
+      end loop;
+      return V;
+   end Parse_Nat_Opt;
 
    procedure Fail_Close (Msg : String) is
    begin
@@ -65,6 +82,12 @@ begin
             Emit_Debug := True;
          else
             Match_Opt (Arg, "--target", Target_Triple, Matched);
+            if not Matched then
+               Match_Opt (Arg, "--ptr-bytes", Ptr_Bytes_Opt, Matched);
+            end if;
+            if not Matched then
+               Match_Opt (Arg, "--ptr-align", Ptr_Align_Opt, Matched);
+            end if;
             if not Matched then
                Match_Opt (Arg, "--record-obj", Record_Obj, Matched);
             end if;
@@ -151,7 +174,9 @@ begin
                         Enable_Checks => Enable_Checks,
                         Emit_Main     => False,
                         Emit_Debug    => Emit_Debug,
-                        Source_File   => Src_File);
+                        Source_File   => Src_File,
+                        Ptr_Bytes     => Parse_Nat_Opt (To_String (Ptr_Bytes_Opt)),
+                        Ptr_Align     => Parse_Nat_Opt (To_String (Ptr_Align_Opt)));
                      CU_Ctx.Lib_Dir := Lib_Dir;
                      Cg_Stmt.Emit_Compilation (CU_Ctx, Structure, Only_CU => CU_I);
                      Pir_Emit.Write_Module (CU_Ctx.E, To_String (Out_Base) & "__cu" & Pir_Emit.Img (CU_I) & ".pir");
@@ -166,7 +191,9 @@ begin
                Enable_Checks => Enable_Checks,
                Emit_Main     => Emit_Main,
                Emit_Debug    => Emit_Debug,
-               Source_File   => Src_File);
+               Source_File   => Src_File,
+               Ptr_Bytes     => Parse_Nat_Opt (To_String (Ptr_Bytes_Opt)),
+               Ptr_Align     => Parse_Nat_Opt (To_String (Ptr_Align_Opt)));
             Ctx.Lib_Dir := Lib_Dir;
 
             Cg_Stmt.Emit_Compilation (Ctx, Structure);

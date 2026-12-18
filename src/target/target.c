@@ -1404,6 +1404,10 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_MOS6502:
         case PIR_ARCH_MOS65C02:
         case PIR_ARCH_MOS65816:
+        case PIR_ARCH_THUMB2:
+        case PIR_ARCH_THUMB1:
+            /* Cortex-M (ARMv6-M / ARMv7-M / ARMv7E-M / ARMv8-M) has no CP15 TPIDRURO,
+             * even for uClinux/Linux targets (e.g. thumbv7em-unknown-linux-gnueabihf). */
             return false;
         case PIR_ARCH_M68K:
         case PIR_ARCH_SPARC32:
@@ -1413,8 +1417,6 @@ bool pir_target_has_native_tls(const PirTargetSpec *target) {
         case PIR_ARCH_PPC64:
         case PIR_ARCH_S390X:
         case PIR_ARCH_LOONGARCH64:
-        case PIR_ARCH_THUMB2:
-        case PIR_ARCH_THUMB1:
         case PIR_ARCH_XTENSA:
             return target->os != PIR_OS_BAREMETAL;
         case PIR_ARCH_ARM32:

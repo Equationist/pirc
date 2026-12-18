@@ -848,7 +848,7 @@ static bool encode_inst(Arm32EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             int64_t off = ins->ops[1].u.sym.offset;
             uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, sname, false);
 
-            if (ins->ops[1].u.sym.is_tls) {
+            if (ins->ops[1].u.sym.is_tls && pir_target_has_native_tls(ctx->target)) {
                 MPReg tp = pick_tmp(rd, T2_SP);
                 uint32_t tp_r = gp_num(tp);
                 emit32(ctx, 0xEE1D0F70u | (tp_r << 12u)); /* mrc p15, 0, tp, c13, c0, 3 */

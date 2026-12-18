@@ -46,6 +46,12 @@ _pir_m68k_trap:
     move.l  #132, -(%sp)
     jsr     _pir_m68k_exit
 
+    .p2align 2
+    .globl __m68k_read_tp
+__m68k_read_tp:
+    movea.l #0, %a0
+    rts
+
     // void _pir_m68k_putc(int ch) -- writes 1 byte to QEMU Goldfish TTY at 0xFF008000
     .p2align 2
     .globl _pir_m68k_putc

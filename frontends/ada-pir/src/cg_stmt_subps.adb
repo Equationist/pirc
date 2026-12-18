@@ -782,7 +782,7 @@ package body Cg_Stmt_Subps is
                      declare
                         PtrR : constant String := Next_Reg (Ctx.E, "sfp");
                      begin
-                        Emit_Inst (Ctx.E, PtrR & " = load.ptr " & SlotP & ", align 8");
+                        Emit_Inst (Ctx.E, PtrR & " = load.ptr " & SlotP & ", align " & Al_Ptr (Ctx));
                         FA := To_Unbounded_String (PtrR);
                      end;
                   else
@@ -821,9 +821,9 @@ package body Cg_Stmt_Subps is
             SL_Sym : constant String := "@ada_sl__" & Qualified_Ada_Name (Subp_Id);
             SLoc   : constant String := Next_Reg (Ctx.E, "sll");
          begin
-            Emit_Entry_Alloca (Ctx.E, SLoc & " = alloca ptr, align 8");
+            Emit_Entry_Alloca (Ctx.E, SLoc & " = alloca ptr, align " & Al_Ptr (Ctx));
             Emit_Display_Push_Slot (Ctx, SL_Sym, SLoc, "sl");
-            Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Frame_Reg) & ", " & SLoc & ", align 8");
+            Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Frame_Reg) & ", " & SLoc & ", align " & Al_Ptr (Ctx));
          end;
       end if;
 
@@ -883,7 +883,7 @@ package body Cg_Stmt_Subps is
                                  GSym : constant String := "@ada_g__" & Qualified_Ada_Name (Can_P);
                                  Slot : constant String := Next_Reg (Ctx.E, "spd");
                               begin
-                                 Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align 8");
+                                 Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
                                  Emit_Display_Push_Slot (Ctx, GSym, Slot, "spd");
                                  Emit_Store_Arr_Desc (Ctx, Slot, PN & "_ptr", VInfo.First_Regs, VInfo.Last_Regs, ND);
                                  VInfo.Has_Desc := True;
@@ -907,7 +907,7 @@ package body Cg_Stmt_Subps is
                               GSym_U, GA_U : Unbounded_String;
                            begin
                               Emit_Stub_Display_Global (Ctx, Can_P, "ptr", 8, GSym_U, GA_U);
-                              Emit_Inst (Ctx.E, "store.ptr " & PN & ", " & To_String (GA_U) & ", align 8");
+                              Emit_Inst (Ctx.E, "store.ptr " & PN & ", " & To_String (GA_U) & ", align " & Al_Ptr (Ctx));
                               -- Also export 'Constrained display so separate subunits enforce discriminant checks!
                               if Length (VInfo.Constrained_Reg) > 0 then
                                  declare
@@ -1219,7 +1219,7 @@ package body Cg_Stmt_Subps is
                Add_Global_Decl (Ctx.E, SL_Sym, Format_Extern_Data (SL_Sym, "i8", 1));
                Emit_Entry_Alloca (Ctx.E, SGA & " = addr " & SL_Sym);
                Emit_Entry_Alloca (Ctx.E, SGL & " = call @__ada_display_lookup(" & SGA & ")");
-               Emit_Entry_Alloca (Ctx.E, SGV & " = load.ptr " & SGL & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, SGV & " = load.ptr " & SGL & ", align " & Al_Ptr (Ctx));
                Ctx.Cur_SL_Reg := To_Unbounded_String (SGV);
             end;
          else
@@ -1251,12 +1251,12 @@ package body Cg_Stmt_Subps is
                FR : constant String := Next_Reg (Ctx.E, "fr");
                FP : constant String := Next_Reg (Ctx.E, "frp");
             begin
-               Emit_Entry_Alloca (Ctx.E, FR & " = alloca " & To_String (SI.Frame_Type) & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, FR & " = alloca " & To_String (SI.Frame_Type) & ", align " & Al_Ptr (Ctx));
                Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (SI.Frame_Type) & ", " & FR & ", 0");
                if Length (Ctx.Cur_SL_Reg) > 0 then
-                  Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_SL_Reg) & ", " & FP & ", align 8");
+                  Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_SL_Reg) & ", " & FP & ", align " & Al_Ptr (Ctx));
                else
-                  Emit_Inst (Ctx.E, "store.ptr 0, " & FP & ", align 8");
+                  Emit_Inst (Ctx.E, "store.ptr 0, " & FP & ", align " & Al_Ptr (Ctx));
                end if;
                Ctx.Cur_Frame_Reg := To_Unbounded_String (FR);
             end;
@@ -1507,11 +1507,11 @@ package body Cg_Stmt_Subps is
                FP  : constant String := Next_Reg (Ctx.E, "tfrp");
                FP1 : constant String := Next_Reg (Ctx.E, "tfrs");
             begin
-               Emit_Entry_Alloca (Ctx.E, FR & " = alloca " & To_String (TSI.Frame_Type) & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, FR & " = alloca " & To_String (TSI.Frame_Type) & ", align " & Al_Ptr (Ctx));
                Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (TSI.Frame_Type) & ", " & FR & ", 0");
-               Emit_Inst (Ctx.E, "store.ptr %__sl, " & FP & ", align 8");
+               Emit_Inst (Ctx.E, "store.ptr %__sl, " & FP & ", align " & Al_Ptr (Ctx));
                Emit_Inst (Ctx.E, FP1 & " = field_ptr " & To_String (TSI.Frame_Type) & ", " & FR & ", 1");
-               Emit_Inst (Ctx.E, "store.ptr %__self, " & FP1 & ", align 8");
+               Emit_Inst (Ctx.E, "store.ptr %__self, " & FP1 & ", align " & Al_Ptr (Ctx));
                Ctx.Cur_Frame_Reg := To_Unbounded_String (FR);
             end;
          end if;
@@ -1534,15 +1534,15 @@ package body Cg_Stmt_Subps is
                declare
                   MS : constant String := Next_Reg (Ctx.E, "tmst");
                begin
-                  Emit_Entry_Alloca (Ctx.E, MS & " = alloca ptr, align 8");
-                  Emit_Inst (Ctx.E, "store.ptr 0, " & MS & ", align 8");
+                  Emit_Entry_Alloca (Ctx.E, MS & " = alloca ptr, align " & Al_Ptr (Ctx));
+                  Emit_Inst (Ctx.E, "store.ptr 0, " & MS & ", align " & Al_Ptr (Ctx));
                   Mst_Slot := To_Unbounded_String (MS);
                end;
             end if;
             Push_Handler (Ctx, Act_Fail);
             if Has_Tasks then
                Emit_Call_Or_Invoke (Ctx, "@__ada_master_enter", "", "ptr", Local_Mst);
-               Emit_Inst (Ctx.E, "store.ptr " & To_String (Local_Mst) & ", " & To_String (Mst_Slot) & ", align 8");
+               Emit_Inst (Ctx.E, "store.ptr " & To_String (Local_Mst) & ", " & To_String (Mst_Slot) & ", align " & Al_Ptr (Ctx));
                Ctx.Cur_Master_Reg := Local_Mst;
                Push_Cleanup (Ctx, CK_Master, To_String (Local_Mst));
                Ctx.Cur_Task_Base_Cleanup_Depth := Cleanup_Depth (Ctx);
@@ -1595,7 +1595,7 @@ package body Cg_Stmt_Subps is
                declare
                   ML : constant String := Next_Reg (Ctx.E, "tml");
                begin
-                  Emit_Inst (Ctx.E, ML & " = load.ptr " & To_String (Mst_Slot) & ", align 8");
+                  Emit_Inst (Ctx.E, ML & " = load.ptr " & To_String (Mst_Slot) & ", align " & Al_Ptr (Ctx));
                   Emit_Call_Or_Invoke (Ctx, "@__ada_master_abort_unactivated", ML, "", Dummy, Nounwind => True);
                end;
             end if;

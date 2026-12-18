@@ -745,12 +745,17 @@ static bool encode_inst(XtEncCtx *ctx, const MFunc *mf, const MInst *ins) {
         case MI_RV32_ATOMIC_RMW: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
             uint32_t ld_op = (ins->width == 1u) ? XT_MEM_L8UI
-                           : (ins->width == 2u) ? XT_MEM_L16UI : XT_MEM_L32I;
+                           : (ins->width == 2u) ? (ins->is_signed ? XT_MEM_L16SI : XT_MEM_L16UI)
+                                                : XT_MEM_L32I;
             uint32_t st_op = (ins->width == 1u) ? XT_MEM_S8I
                            : (ins->width == 2u) ? XT_MEM_S16I : XT_MEM_S32I;
             uint32_t sh    = (ins->width == 1u) ? 0u : (ins->width == 2u) ? 1u : 2u;
             emit_u24(ctx, XT_INSN_MEMW);
             emit_ldst(ctx, ld_op, sh, d, p, 0u);
+            if (ins->width == 1u && ins->is_signed) {
+                emit_slli(ctx, d, d, 24u);
+                emit_srai(ctx, d, d, 24u);
+            }
             switch ((PirRmwOp)ins->aux_id) {
                 case PIR_RMW_XCHG: emit_mov(ctx, XT_ASM_TMP, v); break;
                 case PIR_RMW_ADD:  emit_add(ctx, XT_ASM_TMP, d, v); break;

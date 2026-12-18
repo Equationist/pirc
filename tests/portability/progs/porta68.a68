@@ -1,0 +1,129 @@
+{ Copyright (c) 2026 Ummon Karpe - SPDX-License-Identifier: MIT
+  Cross-platform portability probe for Algol 68RS (a68-pir).
+  Returns 42 on full pass, or 1..8 identifying the failing sub-check. }
+DECS porta68 CONTEXT VOID:
+
+  MODE REC = STRUCT(CHAR tag, INT val, BOOL flag, INT tail);
+  MODE ITEM = STRUCT(INT k, CHAR c);
+  MODE PAIR = STRUCT(INT a, INT b, CHAR tag);
+
+  VECTOR[4]INT g tab := (11, -22, 33, -44);
+  INT g acc := 100;
+
+  PROC mutate rec = (REF REC p) VOID:
+  BEGIN
+    IF ABS tag OF p /= 65 OR val OF p /= 1193046 OR
+       NOT flag OF p OR tail OF p /= -77777 THEN
+      val OF p := -1
+    ELSE
+      tag OF p  := REPR 88;
+      val OF p  PLUSAB 1000;
+      flag OF p := FALSE;
+      tail OF p MINUSAB 223
+    FI
+  END;
+
+  PROC sum items = (REF VECTOR[]ITEM arr) INT:
+  BEGIN
+    INT total := 0;
+    FOR i TO UPB arr DO
+      total PLUSAB (k OF arr[i] + ABS c OF arr[i])
+    OD;
+    total
+  END;
+
+  PROC sum10 = (INT a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) INT:
+    a0 * 1 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 +
+    a5 * 6 + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10;
+
+  PROC transform pair = (PAIR p) PAIR:
+    (a OF p + 10, b OF p - 5, REPR (ABS tag OF p + 1));
+
+  PROC rec mix = (INT n, x) INT:
+    IF n <= 0 THEN x
+    ELSE
+      INT a = x + n * 3;
+      INT b = x - n * 2;
+      INT c = sum10(1, -2, 3, -4, 5, -6, 7, -8, 9, -10);
+      INT sub = rec mix(n - 1, x + 1);
+      sub + a * 2 - b + (c + 55)
+    FI;
+
+  PROC bump global = (INT idx, delta) VOID:
+  BEGIN
+    g acc PLUSAB (g tab[idx] + delta);
+    g tab[idx] PLUSAB 1
+  END;
+
+  PROC dispatch = (INT k) INT:
+    CASE k + 1 IN
+      3, 7, -5, k * 2, k * 2, 19, k * 2, k * 2, k * 2, k * 2, 31
+    OUT
+      k * 2
+    ESAC;
+
+  PROC check arith = (INT nv, dv) INT:
+    IF (nv OVER dv) /= -3 OR (nv MOD dv) /= 3 THEN 0 ELSE 1 FI;
+
+  PROC port test = INT:
+  BEGIN
+    INT res := 42;
+
+    REC r := (REPR 65, 1193046, TRUE, -77777);
+    mutate rec(r);
+    IF ABS tag OF r /= 88 OR val OF r /= 1194046 OR
+       flag OF r OR tail OF r /= -78000 THEN
+      res := 1
+    FI;
+
+    IF res = 42 THEN
+      VECTOR[4]ITEM items;
+      FOR i TO 4 DO
+        items[i] := (i * 1000, REPR (i * 10))
+      OD;
+      IF sum items(items) /= 10100 THEN res := 2 FI
+    FI;
+
+    IF res = 42 THEN
+      IF sum10(1, -2, 3, -4, 5, -6, 7, -8, 9, -10) /= -55 THEN res := 3 FI
+    FI;
+
+    IF res = 42 THEN
+      PAIR p := (100, -30, REPR 5);
+      PAIR q = transform pair(p);
+      IF a OF q /= 110 OR b OF q /= -35 OR ABS tag OF q /= 6 OR
+         a OF p /= 100 OR b OF p /= -30 OR ABS tag OF p /= 5 THEN
+        res := 4
+      FI
+    FI;
+
+    IF res = 42 THEN
+      IF rec mix(5, 10) /= 195 THEN res := 5 FI
+    FI;
+
+    IF res = 42 THEN
+      IF check arith(-17, 5) = 0 THEN res := 6 FI
+    FI;
+
+    IF res = 42 THEN
+      bump global(1, 5);
+      bump global(2, 10);
+      bump global(4, 44);
+      IF g acc /= 104 OR g tab[1] + g tab[2] + g tab[3] + g tab[4] /= -19 THEN
+        res := 7
+      FI
+    FI;
+
+    IF res = 42 THEN
+      INT sw := 0;
+      FOR k FROM 0 TO 10 DO
+        sw PLUSAB dispatch(k)
+      OD;
+      IF sw /= 129 THEN res := 8 FI
+    FI;
+
+    res
+  END
+
+KEEP port test
+FINISH

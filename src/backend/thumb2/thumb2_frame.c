@@ -100,7 +100,7 @@ bool pir_thumb2_frame_lower(MFunc *mf, PirDiag *diag) {
                     ins->op == MI_VA_START ||
                     (ins->op == MI_T2_SYM_ADDR && ins->op_count >= 2u &&
                      ins->ops[1].kind == MOP_SYM &&
-                     (ins->ops[1].u.sym.is_tls ||
+                     ((ins->ops[1].u.sym.is_tls && pir_target_has_native_tls(mf->target)) ||
                       ins->ops[1].u.sym.offset < -32768 || ins->ops[1].u.sym.offset > 32767)) ||
                     ins->op == MI_T2_LD || ins->op == MI_T2_ST ||
                     (mf->target->arch == PIR_ARCH_ARM32 &&

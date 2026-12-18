@@ -1,6 +1,6 @@
 # `hare-pir` — Zero-Upstream-Edits Hare Checked-AST → PIR v1.0.0 Backend
 
-`hare-pir` compiles [Hare](https://harelang.org) source code directly from upstream [`harec`](https://git.sr.ht/~sircmpwn/harec)'s type-checked AST (`struct unit`, `struct declaration`, `struct expression`, `struct type`) into **PIR v1.0.0 HIR** — with **zero QBE dependency** — and hands the resulting module to `pirc` for HIR/LIR verification, optimization, sanitizer interpretation, or native code generation across all `pirc` targets.
+`hare-pir` compiles [Hare](https://harelang.org) source code directly from upstream [`harec`](https://git.sr.ht/~sircmpwn/harec)'s type-checked AST (`struct unit`, `struct declaration`, `struct expression`, `struct type`) into **PIR v1.0.0 HIR** — with **zero QBE dependency** — and hands the resulting module to `pirc` for HIR/LIR verification, optimization, sanitizer interpretation, or native code generation across 64-bit little-endian `pirc` targets.
 
 ## Architecture: Staying in Sync with Upstream `harec`
 
@@ -32,7 +32,7 @@ make && make hare-pir
 ./frontends/hare-pir/bin/hare-pir -O2 tests/hare/09_tagged_and_match.ha -o /tmp/tagged_test
 /tmp/tagged_test
 
-# Cross-compile to any pirc target (e.g., x86_64 macOS or RISC-V 64):
+# Cross-compile to any 64-bit little-endian pirc target (e.g., x86_64 macOS or RISC-V 64):
 ./frontends/hare-pir/bin/hare-pir --target=x86_64-apple-darwin -O2 tests/hare/01_arith_and_bits.ha -o /tmp/01_x64
 ./frontends/hare-pir/bin/hare-pir --target=riscv64-unknown-linux-gnu -O2 -S tests/hare/01_arith_and_bits.ha -o /tmp/01_rv64.s
 
@@ -69,4 +69,5 @@ make test-hare
 
 ## Scope Notes
 
+- **Target limitation:** Requires a **64-bit little-endian** target (`x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `mips64el`, `loongarch64`, `wasm64`), per the Hare language and upstream `harec` ABI assumptions; 32-bit, 16-bit/8-bit, and big-endian targets are rejected with a diagnostic.
 - Supports Hare scalar types (`i8`..`i64`, `u8`..`u64`, `int`, `uint`, `size`, `uintptr`, `f32`, `f64`, `bool`, `rune`, `void`, `done`, `nomem`, `never`), pointers & nullable pointers, strings (`==`/`!=`/`len`), bounded/unbounded/expandable arrays, slices (`alloc`/`free`/`append`/`insert`/`delete`/subslicing/slice assignment), structs (embedded, `@packed`, autofill, `@undefined`), unions, tuples & tuple unpacking, enums, type aliases, tagged unions (including nested/subset matching, `match`, `if let`, `is`, `as`, error propagation `?`/`!`), `switch` (via native PIR `switch.<I>` for integer/enum/rune/bool), loops (`for` accumulator, `for ..` value/pointer/iterator, `else`, labeled `break`/`continue`/`yield`), `defer`, function pointers, Hare variadics (`T...`), C variadics (`vastart`/`vaarg`/`vaend` via native PIR `va_list`), `@init`/`@fini`/`@test`, `@threadlocal`, `@symbol` C FFI (`byval`/`retbuf`/varargs), `static let`, `-D` defines, and multi-module compilation (`-t` typedefs + `HARE_TD_*`).

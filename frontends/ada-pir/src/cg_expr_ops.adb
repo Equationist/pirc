@@ -408,8 +408,8 @@ package body Cg_Expr_Ops is
       R_V       : Expr_Val;
       ETI       : constant Type_Info := Get_Type_Info (Ctx, Comp_T);
       Is_DE     : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-      EAl       : constant Natural := Elem_Storage_Align (ETI);
-      ESz       : constant Natural := Elem_Storage_Size (ETI);
+      EAl       : constant Natural := Elem_Storage_Align (Ctx, ETI);
+      ESz       : constant Natural := Elem_Storage_Size (Ctx, ETI);
       L_Len, R_Len : Unbounded_String;
       L_Ptr, R_Ptr : Unbounded_String;
       Res       : Expr_Val;
@@ -468,7 +468,7 @@ package body Cg_Expr_Ops is
                            end loop;
                            Cg_Expr_Arrays.Emit_Constrained_Array_Check (Ctx, Comp_T, ETI, Src_E,
                              Dst_Firsts => Firsts, Dst_Lasts => Lasts);
-                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align 8");
+                           Emit_Entry_Alloca (Ctx.E, TmpD & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
                            Emit_Store_Arr_Desc (Ctx, TmpD, To_String (Src_E.Reg), Firsts, Lasts, ND_E);
                            Out_Ptr := To_Unbounded_String (TmpD);
                         end;
@@ -700,7 +700,7 @@ package body Cg_Expr_Ops is
       is
          ETI    : constant Type_Info := Get_Type_Info (Ctx, Elem_Type);
          Is_DE  : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-         ESz    : constant Natural := Elem_Storage_Size (ETI);
+         ESz    : constant Natural := Elem_Storage_Size (Ctx, ETI);
          All_Eq : Unbounded_String;
          Tot64  : Unbounded_String;
          Tot2   : Unbounded_String;
@@ -841,10 +841,10 @@ package body Cg_Expr_Ops is
             declare
                UV1, UV2 : Expr_Val;
                ND       : constant Natural := Max_Nat (1, Min_Nat (VTI.NDims, Max_Array_Dims));
-               DAl      : Natural := 8;
+               DAl      : Natural := Target_Arr_Desc_Align (Ctx);
             begin
                if Align_Override > 0 then
-                  DAl := Min_Nat (8, Align_Override);
+                  DAl := Min_Nat (Target_Arr_Desc_Align (Ctx), Align_Override);
                end if;
                Emit_Unpack_Arr_Desc (Ctx, P1_Reg, RT, UV1, Align => DAl);
                Emit_Unpack_Arr_Desc (Ctx, P2_Reg, RT, UV2, Align => DAl);
@@ -1252,7 +1252,7 @@ package body Cg_Expr_Ops is
             end if;
             Res.Reg      := To_Unbounded_String (OReg);
             Res.Pir_Type := To_Unbounded_String ("f64");
-            Res.Align    := 8;
+            Res.Align    := Target_Scalar_Align (Ctx, 8);
             return Res;
          end;
       end if;

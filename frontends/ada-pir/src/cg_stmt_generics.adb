@@ -1212,7 +1212,7 @@ package body Cg_Stmt_Generics is
                                  declare
                                     LP : constant String := Next_Reg (Ctx.E, "gfp");
                                  begin
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                                     Flag_Ptr := To_Unbounded_String (LP);
                                  end;
                               end if;
@@ -1314,7 +1314,7 @@ package body Cg_Stmt_Generics is
                      if TI.Kind = TK_Unconstrained_Array
                        or else (TI.Kind = TK_Constrained_Array and then TI.Is_Dynamic)
                      then
-                        Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
+                        Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                         VInfo.Kind        := VK_Dyn_Array;
                         VInfo.Desc_Global := To_Unbounded_String (GSym);
                         VInfo.Pir_Name    := To_Unbounded_String (GSym);
@@ -1354,7 +1354,7 @@ package body Cg_Stmt_Generics is
                         declare
                            GSym : constant String := "@ada_rnd__" & Exp_Name;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", 8));
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                            VInfo.Kind        := VK_Dyn_Array;
                            VInfo.Has_Desc    := True;
                            VInfo.Desc_Global := To_Unbounded_String (GSym);
@@ -1366,7 +1366,7 @@ package body Cg_Stmt_Generics is
                         declare
                            GSym : constant String := "@ada_rnp__" & Exp_Name;
                         begin
-                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
+                           Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", Target_Ptr_Align (Ctx)));
                            VInfo.Kind     := VK_Global_Ptr;
                            VInfo.Pir_Name := To_Unbounded_String (GSym);
                            VInfo.Pir_Type := TI.Pir_Type;
@@ -1416,12 +1416,12 @@ package body Cg_Stmt_Generics is
                      VInfo  : Var_Info;
                   begin
                      Register_Ext_Gen_Task (Ctx, TS, Src, Exp_Pfx, Ext_Tasks);
-                     Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
+                     Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", Target_Ptr_Align (Ctx)));
                      VInfo.Kind     := VK_Global;
                      VInfo.Pir_Name := To_Unbounded_String (GSym);
                      VInfo.Pir_Type := To_Unbounded_String ("ptr");
                      VInfo.Ada_Type := TS;
-                     VInfo.Align    := 8;
+                     VInfo.Align    := Target_Ptr_Align (Ctx);
                      Var_Maps.Include (Ext_Vars, Tree_Key (Can_Id), VInfo);
                   end;
                elsif not Is_Void_Tree (Src) and then KIND (Src) in CLASS_TYPE_NAME then

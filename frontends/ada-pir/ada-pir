@@ -206,14 +206,18 @@ PIRC_ARCH=""
 PIRC_OS=""
 PIRC_PAL=""
 PIRC_RT_PAL=""
+PIRC_PTR_BYTES=""
+PIRC_PTR_ALIGN=""
 while IFS='=' read -r _k _v; do
     _v="${_v%$'\r'}"
     case "$_k" in
-        triple) PIRC_TRIPLE="$_v" ;;
-        arch)   PIRC_ARCH="$_v" ;;
-        os)     PIRC_OS="$_v" ;;
-        pal)    PIRC_PAL="$_v" ;;
-        rt_pal) PIRC_RT_PAL="$_v" ;;
+        triple)    PIRC_TRIPLE="$_v" ;;
+        arch)      PIRC_ARCH="$_v" ;;
+        os)        PIRC_OS="$_v" ;;
+        pal)       PIRC_PAL="$_v" ;;
+        rt_pal)    PIRC_RT_PAL="$_v" ;;
+        ptr_bytes) PIRC_PTR_BYTES="$_v" ;;
+        ptr_align) PIRC_PTR_ALIGN="$_v" ;;
     esac
 done <<< "$PIRC_TINFO"
 if [ -z "$PIRC_TRIPLE" ]; then
@@ -381,10 +385,17 @@ for idx in "${!SRCS[@]}"; do
         run_phase semphase "$WORK/sem.log" 1 || exit 1
         check_diana_errors "$WORK/err.log" || exit 1
 
+        D2P_LAYOUT_ARGS=()
+        if [ -n "$PIRC_PTR_BYTES" ]; then
+            D2P_LAYOUT_ARGS+=("--ptr-bytes=$PIRC_PTR_BYTES")
+        fi
+        if [ -n "$PIRC_PTR_ALIGN" ]; then
+            D2P_LAYOUT_ARGS+=("--ptr-align=$PIRC_PTR_ALIGN")
+        fi
         if [ "$USE_SINGLE_DIRECT" -eq 1 ]; then
-            "$DIANA2PIR" --target="$TARGET" "$CHECKS_FLAG" --main -o "$pir_out"
+            "$DIANA2PIR" --target="$TARGET" "${D2P_LAYOUT_ARGS[@]}" "$CHECKS_FLAG" --main -o "$pir_out"
         else
-            "$DIANA2PIR" --target="$TARGET" "$CHECKS_FLAG" --no-main --lib="$WORK/ADA__LIB" --record-obj="$obj_out" -o "$pir_out"
+            "$DIANA2PIR" --target="$TARGET" "${D2P_LAYOUT_ARGS[@]}" "$CHECKS_FLAG" --no-main --lib="$WORK/ADA__LIB" --record-obj="$obj_out" -o "$pir_out"
         fi
     ); then
         rollback_lib

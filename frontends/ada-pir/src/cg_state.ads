@@ -32,7 +32,6 @@ package Cg_State is
    end record;
 
    Max_Array_Dims : constant Natural := 16;
-   Arr_Desc_Size  : constant Natural := 8 + 2 * Max_Array_Dims * 8 + 8; -- 272 bytes (ptr + 16*(first,last) + bit_off)
 
    type Dim_Array is array (1 .. Max_Array_Dims) of Dim_Bound;
 
@@ -446,8 +445,11 @@ package Cg_State is
    package Accept_Vecs is new A83_Vectors (Natural, Accept_Frame);
 
    type Context_Rec is record
-      E             : Pir_Emit.Emitter;
-      Enable_Checks : Boolean := True;
+      E                : Pir_Emit.Emitter;
+      Ptr_Bytes        : Natural := 8;
+      Ptr_Align        : Natural := 8;
+      Max_Scalar_Align : Natural := 8;
+      Enable_Checks    : Boolean := True;
       Emit_Main     : Boolean := True;
       Emit_Debug    : Boolean := False;
       Dbg_Counter   : Natural := 0;
@@ -536,7 +538,21 @@ package Cg_State is
       Enable_Checks : Boolean;
       Emit_Main     : Boolean;
       Emit_Debug    : Boolean := False;
-      Source_File   : String := "");
+      Source_File   : String := "";
+      Ptr_Bytes     : Natural := 0;
+      Ptr_Align     : Natural := 0);
+
+   -- Target layout & alignment helpers (matching pirc target ABI rules)
+   function Target_Ptr_Bytes (Ctx : Context) return Natural;
+   function Target_Ptr_Align (Ctx : Context) return Natural;
+   function Target_Scalar_Align (Ctx : Context; Nat_Bytes : Natural) return Natural;
+   function Target_Align_For_Type (Ctx : Context; Pir_Type : String) return Natural;
+   function Target_Arr_Desc_Size (Ctx : Context) return Natural;
+   function Target_Arr_Desc_Align (Ctx : Context) return Natural;
+   function Al_Ptr (Ctx : Context) return String;
+   function Al_I64 (Ctx : Context) return String;
+   function Al_I32 (Ctx : Context) return String;
+   function Al_Arr_Desc (Ctx : Context) return String;
 
    -- Scoped temporary Var_Maps binding guard (restores shadowed outer bindings in LIFO order)
    type Saved_Var_Entry is record
@@ -781,9 +797,9 @@ package Cg_State is
       Restore_SP    : Boolean := True);
 
    -- Storage byte size / alignment / PIR type of an element stored inside an array or record
-   -- (dynamic constrained arrays are stored inline as Arr_Desc_Size-byte @__ada_arr_desc structs).
-   function Elem_Storage_Size (ETI : Type_Info) return Natural;
-   function Elem_Storage_Align (ETI : Type_Info) return Natural;
+   -- (dynamic constrained arrays are stored inline as @__ada_arr_desc structs).
+   function Elem_Storage_Size (Ctx : Context; ETI : Type_Info) return Natural;
+   function Elem_Storage_Align (Ctx : Context; ETI : Type_Info) return Natural;
    function Elem_Storage_Pir_Type
      (Ctx        : Context;
       TI         : Type_Info;

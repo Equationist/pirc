@@ -15,6 +15,7 @@
 #include "backend/isel_common.h"
 #include "lower/lower.h"
 #include "opt/opt.h"
+#include "target/target.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -144,6 +145,9 @@ static void lookup_symbol_meta(const PirModule *mod, const char *name,
 static void emit_sym_addr(T2ISelCtx *c, MVReg dst, const char *name, int64_t offset, uint32_t loc) {
     bool is_func = false, is_tls = false;
     lookup_symbol_meta(c->mod, name, &is_func, &is_tls);
+    if (is_tls && !pir_target_has_native_tls(c->target)) {
+        is_tls = false;
+    }
     emit(c, minst_make_2(MI_T2_SYM_ADDR, 4u, loc,
         mop_vreg_def(dst), mop_sym(name, is_func ? 0 : offset, is_func, is_tls, false)));
     if (is_func && offset != 0) {

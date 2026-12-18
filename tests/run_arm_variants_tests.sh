@@ -97,12 +97,20 @@ check_asm_invariants() {
                 echo "FAIL: $cfg_name unexpectedly emitted .fpu fpv5-d16"
                 FAIL=$((FAIL + 1))
             fi
+            if grep -qE 'mrc[[:space:]]+p15|\(TPOFF\)' "$all_s"; then
+                echo "FAIL: $cfg_name emitted forbidden CP15/TPOFF on Cortex-M"
+                FAIL=$((FAIL + 1))
+            fi
             ;;
         v8m_main_hf)
             grep -q '\.arch armv8-m\.main' "$all_s" || { echo "FAIL: $cfg_name missing .arch armv8-m.main"; FAIL=$((FAIL + 1)); }
             grep -q '\.fpu fpv5-d16' "$all_s" || { echo "FAIL: $cfg_name missing .fpu fpv5-d16"; FAIL=$((FAIL + 1)); }
             grep -qE '\b(lda|ldab|ldah)\b' "$all_s" || { echo "FAIL: $cfg_name missing lda*"; FAIL=$((FAIL + 1)); }
             grep -qE '\b(stl|stlb|stlh)\b' "$all_s" || { echo "FAIL: $cfg_name missing stl*"; FAIL=$((FAIL + 1)); }
+            if grep -qE 'mrc[[:space:]]+p15|\(TPOFF\)' "$all_s"; then
+                echo "FAIL: $cfg_name emitted forbidden CP15/TPOFF on Cortex-M"
+                FAIL=$((FAIL + 1))
+            fi
             ;;
         v8m_base)
             grep -q '\.arch armv8-m\.base' "$all_s" || { echo "FAIL: $cfg_name missing .arch armv8-m.base"; FAIL=$((FAIL + 1)); }
@@ -112,9 +120,9 @@ check_asm_invariants() {
             ;;
         armv6_soft|armv6_hf)
             grep -q '\.arch armv6' "$all_s" || { echo "FAIL: $cfg_name missing .arch armv6"; FAIL=$((FAIL + 1)); }
-            if grep -qE '\b(movw|movt|rbit|mls|ubfx|ldrexb|ldrexh|clrex)\b|\.arch_extension idiv' "$all_s"; then
+            if grep -qE '\b(movw|movt|rbit|mls|ubfx|ldrexb|ldrexh|clrex)\b|\.arch_extension idiv|c13, c0, 3|\(TPOFF\)' "$all_s"; then
                 echo "FAIL: $cfg_name emitted forbidden ARMv7/v6K instruction"
-                grep -nE '\b(movw|movt|rbit|mls|ubfx|ldrexb|ldrexh|clrex)\b|\.arch_extension idiv' "$all_s" | head -n 5
+                grep -nE '\b(movw|movt|rbit|mls|ubfx|ldrexb|ldrexh|clrex)\b|\.arch_extension idiv|c13, c0, 3|\(TPOFF\)' "$all_s" | head -n 5
                 FAIL=$((FAIL + 1))
             fi
             if [ "$cfg_name" = "armv6_hf" ]; then
@@ -123,17 +131,17 @@ check_asm_invariants() {
             ;;
         armv5te)
             grep -q '\.arch armv5te' "$all_s" || { echo "FAIL: $cfg_name missing .arch armv5te"; FAIL=$((FAIL + 1)); }
-            if grep -qE '\b(movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|rev16|usat|rbit|mls|ubfx)\b|\.arch_extension idiv' "$all_s"; then
+            if grep -qE '\b(movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|rev16|usat|rbit|mls|ubfx)\b|\.arch_extension idiv|c13, c0, 3|\(TPOFF\)' "$all_s"; then
                 echo "FAIL: $cfg_name emitted forbidden ARMv6/v7 instruction"
-                grep -nE '\b(movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|rev16|usat|rbit|mls|ubfx)\b|\.arch_extension idiv' "$all_s" | head -n 5
+                grep -nE '\b(movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|rev16|usat|rbit|mls|ubfx)\b|\.arch_extension idiv|c13, c0, 3|\(TPOFF\)' "$all_s" | head -n 5
                 FAIL=$((FAIL + 1))
             fi
             ;;
         armv4t)
             grep -q '\.arch armv4t' "$all_s" || { echo "FAIL: $cfg_name missing .arch armv4t"; FAIL=$((FAIL + 1)); }
-            if grep -qE '\b(blx|clz|movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|usat|rbit|mls|ubfx)\b|pop[[:space:]]+\{[^}]*pc\}' "$all_s"; then
+            if grep -qE '\b(blx|clz|movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|usat|rbit|mls|ubfx)\b|pop[[:space:]]+\{[^}]*pc\}|c13, c0, 3|\(TPOFF\)' "$all_s"; then
                 echo "FAIL: $cfg_name emitted forbidden ARMv5+/v6/v7 instruction"
-                grep -nE '\b(blx|clz|movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|usat|rbit|mls|ubfx)\b|pop[[:space:]]+\{[^}]*pc\}' "$all_s" | head -n 5
+                grep -nE '\b(blx|clz|movw|movt|sxtb|sxth|uxtb|uxth|ldrex|strex|rev|usat|rbit|mls|ubfx)\b|pop[[:space:]]+\{[^}]*pc\}|c13, c0, 3|\(TPOFF\)' "$all_s" | head -n 5
                 FAIL=$((FAIL + 1))
             fi
             ;;
@@ -273,6 +281,79 @@ run_config "armv5te" "armv5te-none-eabi" "-march=armv5te -marm -mfloat-abi=soft"
 
 run_config "armv4t" "armv4t-none-eabi" "-march=armv4t -marm -mfloat-abi=soft" \
     "runtime/pir_rt_arm32.S" "runtime/pir_rt_arm32.c" "runtime/arm_versatilepb.ld" "-M versatilepb -cpu ti925t"
+
+# Also verify Linux triples for pre-v7 ARM32 emit no CP15 TPIDRURO / TPOFF and execute TLS+invoke live on QEMU
+run_linux_tls_check() {
+    cfg_name="$1"
+    lin_tgt="$2"
+    cc_tgt="$3"
+    ccflags="$4"
+    qflags="$5"
+    rt_s_obj="$TMP_DIR/${cfg_name}_rt_s.o"
+    rt_c_obj="$TMP_DIR/${cfg_name}_rt_c.o"
+    f="tests/arm_variants_exec/06_tls_and_exceptions.pir"
+
+    for opt in -O0 -O2; do
+        sfile="$TMP_DIR/lin_${cfg_name}_${opt}.s"
+        ofile="$TMP_DIR/lin_${cfg_name}_${opt}_asm.o"
+        efile="$TMP_DIR/lin_${cfg_name}_${opt}_asm.elf"
+        dofile="$TMP_DIR/lin_${cfg_name}_${opt}_dir.o"
+        defile="$TMP_DIR/lin_${cfg_name}_${opt}_dir.elf"
+        if ! "$PIRC" --target="$lin_tgt" "$opt" -S "$f" -o "$sfile" 2>"$TMP_DIR/err.txt"; then
+            echo "FAIL: $lin_tgt codegen -S ($opt) failed:"
+            cat "$TMP_DIR/err.txt"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if grep -qE 'c13, c0, 3|\(TPOFF\)|\.section[[:space:]]+\.t(data|bss)' "$sfile"; then
+            echo "FAIL: $lin_tgt ($opt) emitted forbidden TPIDRURO/ELF TLS:"
+            grep -nE 'c13, c0, 3|\(TPOFF\)|\.section[[:space:]]+\.t(data|bss)' "$sfile" | head -n 5
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        # shellcheck disable=SC2086
+        if ! "$ARM_CC" --target="$cc_tgt" $ccflags -c "$sfile" -o "$ofile" 2>"$TMP_DIR/err.txt" || \
+           ! "$ARM_LD" -T runtime/arm_versatilepb.ld "$rt_s_obj" "$ofile" "$rt_c_obj" -o "$efile" 2>"$TMP_DIR/err.txt"; then
+            echo "FAIL: $lin_tgt asm build ($opt) failed:"
+            cat "$TMP_DIR/err.txt"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        run_qemu_elf "$qflags" "$efile" "$TMP_DIR/qemu.out"
+        qrc=$?
+        if [ "$qrc" -ne 0 ]; then
+            echo "FAIL: $lin_tgt QEMU asm ($opt) exited rc=$qrc (expected 0)"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! "$PIRC" --target="$lin_tgt" "$opt" --direct-obj -c "$f" -o "$dofile" 2>"$TMP_DIR/err.txt" || \
+           ! "$ARM_LD" -T runtime/arm_versatilepb.ld "$rt_s_obj" "$dofile" "$rt_c_obj" -o "$defile" 2>"$TMP_DIR/err.txt"; then
+            echo "FAIL: $lin_tgt direct-obj build ($opt) failed:"
+            cat "$TMP_DIR/err.txt"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        run_qemu_elf "$qflags" "$defile" "$TMP_DIR/qemu.out"
+        dqrc=$?
+        if [ "$dqrc" -ne 0 ]; then
+            echo "FAIL: $lin_tgt QEMU direct-obj ($opt) exited rc=$dqrc (expected 0)"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        PASS=$((PASS + 1))
+    done
+    echo "  $lin_tgt 06_tls_and_exceptions (-O0/-O2 asm + direct-obj QEMU): PASS"
+}
+
+echo "[ARM-VARIANTS gate] === Pre-v7 Linux TLS + invoke regression checks ==="
+run_linux_tls_check "armv4t" "armv4t-unknown-linux-gnueabi" "armv4t-none-eabi" \
+    "-march=armv4t -marm -mfloat-abi=soft" "-M versatilepb -cpu ti925t"
+run_linux_tls_check "armv5te" "armv5te-unknown-linux-gnueabi" "armv5te-none-eabi" \
+    "-march=armv5te -marm -mfloat-abi=soft" "-M versatilepb -cpu arm926"
+run_linux_tls_check "armv6_soft" "armv6-unknown-linux-gnueabi" "armv6-none-eabi" \
+    "-march=armv6 -marm -mfloat-abi=soft" "-M versatilepb -cpu arm1176"
+run_linux_tls_check "armv6_hf" "armv6-unknown-linux-gnueabihf" "armv6-none-eabihf" \
+    "-march=armv6 -marm -mfpu=vfp -mfloat-abi=hard" "-M versatilepb -cpu arm1176"
 
 echo "[ARM-VARIANTS gate] Summary: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

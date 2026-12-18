@@ -90,6 +90,8 @@ A68Vec __a68f_target_triple(void);
 A68Vec __a68f_source_name(void);
 int8_t __a68f_check_bounds(void);
 int64_t __a68f_ptr_size(void);
+int64_t __a68f_ptr_align(void);
+int64_t __a68f_i64_align(void);
 int64_t __a68f_parse_f64_bits(A68Vec s);
 int64_t __a68f_parse_f32_bits(A68Vec s);
 int64_t __a68f_buf_new(void);
@@ -459,6 +461,8 @@ static const char *g_out_dir = ".";
 static const char *g_target_triple = NULL;
 static bool g_ptr_size_cached = false;
 static int64_t g_ptr_size_val = 8;
+static int64_t g_ptr_align_val = 8;
+static int64_t g_i64_align_val = 8;
 static const char *g_incdirs[A68F_MAX_INCDIRS];
 static int g_n_incdirs = 0;
 static bool g_stars[256];
@@ -521,6 +525,8 @@ int64_t __a68f_init(void) {
     g_target_triple = NULL;
     g_ptr_size_cached = false;
     g_ptr_size_val = (int64_t)sizeof(void *);
+    g_ptr_align_val = (int64_t)sizeof(void *);
+    g_i64_align_val = 8;
     g_check_bounds = true;
     g_long_long = true;
     g_optbool = false;
@@ -1613,8 +1619,10 @@ int8_t __a68f_check_bounds(void) {
     return g_check_bounds ? 1 : 0;
 }
 
-static bool a68_query_pirc_ptr_bytes(const char *pirc_prog, int32_t extra_flags,
-                                     int64_t *out_ptr_bytes) {
+static bool a68_query_pirc_target_info(const char *pirc_prog, int32_t extra_flags,
+                                       int64_t *out_ptr_bytes,
+                                       int64_t *out_ptr_align,
+                                       int64_t *out_i64_align) {
     if (!pirc_prog || !pirc_prog[0]) return false;
     char tgt_arg[256];
     const char *argv[4];
@@ -1646,6 +1654,13 @@ static bool a68_query_pirc_ptr_bytes(const char *pirc_prog, int32_t extra_flags,
     __pir_os_proc_free(proc);
     if (rc != 0) return false;
 
+    int64_t pb = 0;
+    int64_t pa = 0;
+    bool got_pb = false;
+    bool got_pa = false;
+    char arch[32];
+    arch[0] = '\0';
+
     char *p = buf;
     while (*p) {
         char *nl = strchr(p, '\n');
@@ -1656,25 +1671,63 @@ static bool a68_query_pirc_ptr_bytes(const char *pirc_prog, int32_t extra_flags,
             char *endp = NULL;
             long long v = strtoll(p + 10, &endp, 10);
             if (endp != p + 10 && *endp == '\0' && (v == 2 || v == 4 || v == 8)) {
-                *out_ptr_bytes = (int64_t)v;
-                return true;
+                pb = (int64_t)v;
+                got_pb = true;
             }
+        } else if (strncmp(p, "ptr_align=", 10u) == 0) {
+            char *endp = NULL;
+            long long v = strtoll(p + 10, &endp, 10);
+            if (endp != p + 10 && *endp == '\0' && (v == 1 || v == 2 || v == 4 || v == 8)) {
+                pa = (int64_t)v;
+                got_pa = true;
+            }
+        } else if (strncmp(p, "arch=", 5u) == 0) {
+            size_t j = 0;
+            const char *ap = p + 5;
+            while (ap[j] && j + 1u < sizeof(arch)) {
+                arch[j] = (char)tolower((unsigned char)ap[j]);
+                j++;
+            }
+            arch[j] = '\0';
         }
         if (!nl) break;
         p = nl + 1;
     }
-    return false;
+    if (!got_pb) return false;
+    if (!got_pa) pa = (strcmp(arch, "avr") == 0) ? 1 : pb;
+    int64_t i64a = 8;
+    if (pa == 1 || strcmp(arch, "avr") == 0) {
+        i64a = 1;
+    } else if (pb == 2) {
+        i64a = 2;
+    } else if (strcmp(arch, "i386") == 0) {
+        i64a = 4;
+    }
+    *out_ptr_bytes = pb;
+    *out_ptr_align = pa;
+    *out_i64_align = i64a;
+    return true;
 }
 
-static bool a68_try_pirc_candidate(const char *path, int64_t *out_ptr_bytes) {
+static bool a68_try_pirc_candidate(const char *path,
+                                   int64_t *out_ptr_bytes,
+                                   int64_t *out_ptr_align,
+                                   int64_t *out_i64_align) {
     if (!path || !path[0]) return false;
     if (__pir_os_path_exists(path) != 1) return false;
-    return a68_query_pirc_ptr_bytes(path, 0, out_ptr_bytes);
+    return a68_query_pirc_target_info(path, 0, out_ptr_bytes, out_ptr_align, out_i64_align);
 }
 
-static int64_t a68_fallback_ptr_size(const char *triple) {
+static void a68_fallback_target_info(const char *triple,
+                                     int64_t *out_ptr_bytes,
+                                     int64_t *out_ptr_align,
+                                     int64_t *out_i64_align) {
     if (!triple || !triple[0]) {
-        return (int64_t)sizeof(void *);
+        int64_t pb = (int64_t)sizeof(void *);
+        *out_ptr_bytes = pb;
+        *out_ptr_align = pb;
+        *out_i64_align = 8;
+        return;
     }
     char arch[32];
     size_t i = 0;
@@ -1683,31 +1736,54 @@ static int64_t a68_fallback_ptr_size(const char *triple) {
         i++;
     }
     arch[i] = '\0';
-    if (strcmp(arch, "avr") == 0 || strcmp(arch, "msp430") == 0 ||
+    if (strcmp(arch, "avr") == 0) {
+        *out_ptr_bytes = 2;
+        *out_ptr_align = 1;
+        *out_i64_align = 1;
+        return;
+    }
+    if (strcmp(arch, "msp430") == 0 ||
         strcmp(arch, "z80") == 0 || strcmp(arch, "i8051") == 0 ||
-        strcmp(arch, "mos6502") == 0 || strcmp(arch, "mos65816") == 0 ||
+        strcmp(arch, "mos6502") == 0 || strcmp(arch, "mos65c02") == 0 ||
+        strcmp(arch, "mos65816") == 0 ||
         strcmp(arch, "stm8") == 0 || strcmp(arch, "pic16") == 0 ||
         strcmp(arch, "pic18") == 0) {
-        return 2;
+        *out_ptr_bytes = 2;
+        *out_ptr_align = 2;
+        *out_i64_align = 2;
+        return;
     }
     if (strcmp(arch, "i386") == 0 || strcmp(arch, "i486") == 0 ||
         strcmp(arch, "i586") == 0 || strcmp(arch, "i686") == 0 ||
-        strcmp(arch, "x86") == 0 || strcmp(arch, "arm") == 0 ||
+        strcmp(arch, "x86") == 0) {
+        *out_ptr_bytes = 4;
+        *out_ptr_align = 4;
+        *out_i64_align = 4;
+        return;
+    }
+    if (strcmp(arch, "arm") == 0 ||
         strncmp(arch, "armv", 4u) == 0 || strncmp(arch, "thumb", 5u) == 0 ||
         strcmp(arch, "riscv32") == 0 || strcmp(arch, "wasm32") == 0 ||
         strcmp(arch, "mips") == 0 || strcmp(arch, "mipsel") == 0 ||
         strcmp(arch, "ppc") == 0 || strcmp(arch, "powerpc") == 0 ||
         strcmp(arch, "sparc") == 0 || strcmp(arch, "m68k") == 0 ||
         strcmp(arch, "xtensa") == 0) {
-        return 4;
+        *out_ptr_bytes = 4;
+        *out_ptr_align = 4;
+        *out_i64_align = 8;
+        return;
     }
-    return 8;
+    *out_ptr_bytes = 8;
+    *out_ptr_align = 8;
+    *out_i64_align = 8;
 }
 
-int64_t __a68f_ptr_size(void) {
-    if (g_ptr_size_cached) return g_ptr_size_val;
+static void a68_ensure_target_info(void) {
+    if (g_ptr_size_cached) return;
 
-    int64_t ptr_bytes = 0;
+    int64_t ptr_bytes = 8;
+    int64_t ptr_align = 8;
+    int64_t i64_align = 8;
     bool found = false;
 
     /* 1. Try PIRC environment variable if set */
@@ -1715,9 +1791,10 @@ int64_t __a68f_ptr_size(void) {
     int64_t env_len = __pir_os_getenv("PIRC", env_pirc, (int64_t)sizeof(env_pirc));
     if (env_len > 0 && env_len < (int64_t)sizeof(env_pirc)) {
         if (a68_has_path_sep(env_pirc)) {
-            found = a68_try_pirc_candidate(env_pirc, &ptr_bytes);
+            found = a68_try_pirc_candidate(env_pirc, &ptr_bytes, &ptr_align, &i64_align);
         } else {
-            found = a68_query_pirc_ptr_bytes(env_pirc, PIR_PROC_SEARCH_PATH, &ptr_bytes);
+            found = a68_query_pirc_target_info(env_pirc, PIR_PROC_SEARCH_PATH,
+                                               &ptr_bytes, &ptr_align, &i64_align);
         }
     }
 
@@ -1740,30 +1817,47 @@ int64_t __a68f_ptr_size(void) {
                 char cand[1024];
                 a68_join_path(bdir, sizeof(bdir), dir, "build");
                 a68_join_path(cand, sizeof(cand), bdir, "pirc");
-                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                if (a68_try_pirc_candidate(cand, &ptr_bytes, &ptr_align, &i64_align)) { found = true; break; }
                 a68_join_path(cand, sizeof(cand), bdir, "pirc.exe");
-                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                if (a68_try_pirc_candidate(cand, &ptr_bytes, &ptr_align, &i64_align)) { found = true; break; }
                 a68_join_path(cand, sizeof(cand), dir, "pirc");
-                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                if (a68_try_pirc_candidate(cand, &ptr_bytes, &ptr_align, &i64_align)) { found = true; break; }
                 a68_join_path(cand, sizeof(cand), dir, "pirc.exe");
-                if (a68_try_pirc_candidate(cand, &ptr_bytes)) { found = true; break; }
+                if (a68_try_pirc_candidate(cand, &ptr_bytes, &ptr_align, &i64_align)) { found = true; break; }
             }
         }
     }
 
     /* 3. Try 'pirc' on PATH */
     if (!found) {
-        found = a68_query_pirc_ptr_bytes("pirc", PIR_PROC_SEARCH_PATH, &ptr_bytes);
+        found = a68_query_pirc_target_info("pirc", PIR_PROC_SEARCH_PATH,
+                                           &ptr_bytes, &ptr_align, &i64_align);
     }
 
     /* 4. Clean fallback only if pirc is unavailable */
     if (!found) {
-        ptr_bytes = a68_fallback_ptr_size(g_target_triple);
+        a68_fallback_target_info(g_target_triple, &ptr_bytes, &ptr_align, &i64_align);
     }
 
     g_ptr_size_val = ptr_bytes;
+    g_ptr_align_val = ptr_align;
+    g_i64_align_val = i64_align;
     g_ptr_size_cached = true;
+}
+
+int64_t __a68f_ptr_size(void) {
+    a68_ensure_target_info();
     return g_ptr_size_val;
+}
+
+int64_t __a68f_ptr_align(void) {
+    a68_ensure_target_info();
+    return g_ptr_align_val;
+}
+
+int64_t __a68f_i64_align(void) {
+    a68_ensure_target_info();
+    return g_i64_align_val;
 }
 
 static void rs_num_to_cfloat(A68Vec s, char out[256]) {

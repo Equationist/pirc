@@ -798,7 +798,7 @@ static bool encode_inst(T2EncCtx *ctx, const MFunc *mf, const MInst *ins) {
             int64_t off = ins->ops[1].u.sym.offset;
             uint32_t sym = pir_obj_find_or_add_sym(ctx->obj, sname, false);
 
-            if (ins->ops[1].u.sym.is_tls && pir_os_is_elf_unix(target->os)) {
+            if (ins->ops[1].u.sym.is_tls && pir_target_has_native_tls(target)) {
                 uint32_t tp = pick_tmp_num(rd, 13u);
                 /* mrc p15, 0, tp, c13, c0, 3 */
                 emit32_t2(ctx, 0xEE1Du, (uint16_t)((tp << 12u) | 0x0F70u));

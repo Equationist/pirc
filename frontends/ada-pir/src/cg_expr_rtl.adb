@@ -196,9 +196,9 @@ package body Cg_Expr_RTL is
             Fn  : constant String := A83_Strings.Sel_Str (Name = "NAME", "@__ada_tio_name", "@__ada_tio_form");
             RV  : Unbounded_String;
          begin
-            Emit_Entry_Alloca (Ctx.E, LP & " = alloca i32, align 4");
+            Emit_Entry_Alloca (Ctx.E, LP & " = alloca i32, align " & Al_I32 (Ctx));
             Emit_Call_Or_Invoke (Ctx, Fn, To_String (FLV.Reg) & ", " & LP, "ptr", RV);
-            Emit_Inst (Ctx.E, LV & " = load.i32 " & LP & ", align 4");
+            Emit_Inst (Ctx.E, LV & " = load.i32 " & LP & ", align " & Al_I32 (Ctx));
             Emit_Inst (Ctx.E, One & " = const.i64 1");
             Res.Kind := EK_Slice; Res.Reg := RV; Res.Pir_Type := To_Unbounded_String ("ptr");
             Res.Ada_Type := Res_Type; Res.Align := 1; Res.NDims := 1;
@@ -278,7 +278,7 @@ package body Cg_Expr_RTL is
                      Emit_Term (Ctx.E, "br " & Cnd & ", " & L_Nn & ", " & L_Dn);
                      Emit_Label (Ctx.E, L_Nn);
                      Emit_Inst (Ctx.E, P0 & " = field_ptr @__ada_arr_desc, " & PV & ", 0");
-                     Emit_Inst (Ctx.E, DP & " = load.ptr " & P0 & ", align 8");
+                     Emit_Inst (Ctx.E, DP & " = load.ptr " & P0 & ", align " & Al_Ptr (Ctx));
                      if PI.Found then
                         Emit_Call_Or_Invoke (Ctx, "@__ada_pool_free", To_String (UP_U) & ", " & DP, "", Dummy, Nounwind => True);
                      else
@@ -377,7 +377,7 @@ package body Cg_Expr_RTL is
          is
             ETI_D     : constant Type_Info := Get_Type_Info (Ctx, RTI.Elem_Type);
             Tot_D     : Unbounded_String;
-            Loc_EAl   : constant Natural := Elem_Storage_Align (ETI_D);
+            Loc_EAl   : constant Natural := Elem_Storage_Align (Ctx, ETI_D);
             Loc_ND    : constant Natural := Max_Nat (1, Min_Nat (RTI.NDims, Max_Array_Dims));
             Loc_Fs    : Str_Array_4;
             Loc_Ls    : Str_Array_4;
@@ -391,7 +391,7 @@ package body Cg_Expr_RTL is
                   Get_Array_Dim_Bounds (Ctx, Src, D_I, Loc_Fs (D_I), Loc_Ls (D_I));
                end if;
             end loop;
-            Emit_Array_Byte_Size_I64 (Ctx, Loc_Fs, Loc_Ls, Loc_ND, Elem_Storage_Size (ETI_D), Tot_D, Loc_DSz64, Is_Bit_Packed => RTI.Is_Bit_Packed);
+            Emit_Array_Byte_Size_I64 (Ctx, Loc_Fs, Loc_Ls, Loc_ND, Elem_Storage_Size (Ctx, ETI_D), Tot_D, Loc_DSz64, Is_Bit_Packed => RTI.Is_Bit_Packed);
             declare
                AlB_D : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Loc_DSz64), Loc_EAl, "uc");
             begin
@@ -495,7 +495,7 @@ package body Cg_Expr_RTL is
                   for D_I in 1 .. ND_U loop
                      Get_Array_Dim_Bounds (Ctx, V_U, D_I, Fs (D_I), Ls (D_I));
                   end loop;
-                  Emit_Array_Byte_Size_I64 (Ctx, Fs, Ls, ND_U, Elem_Storage_Size (ETI_U), Tot_U, Sz_Out, Is_Bit_Packed => TI_U.Is_Bit_Packed);
+                  Emit_Array_Byte_Size_I64 (Ctx, Fs, Ls, ND_U, Elem_Storage_Size (Ctx, ETI_U), Tot_U, Sz_Out, Is_Bit_Packed => TI_U.Is_Bit_Packed);
                end;
             else
                declare
@@ -588,9 +588,9 @@ package body Cg_Expr_RTL is
                   Emit_Inst (C.E, E64 & " = zext.i64 " & BV);
                   Emit_Inst (C.E, E1 & " = and.i64 " & E64 & ", 1");
                   Emit_Inst (C.E, Sh & " = shl.i64 " & E1 & ", " & IR);
-                  Emit_Inst (C.E, Cur & " = load.i64 " & Acc & ", align 8");
+                  Emit_Inst (C.E, Cur & " = load.i64 " & Acc & ", align " & Al_I64 (C));
                   Emit_Inst (C.E, Nw & " = or.i64 " & Cur & ", " & Sh);
-                  Emit_Inst (C.E, "store.i64 " & Nw & ", " & Acc & ", align 8");
+                  Emit_Inst (C.E, "store.i64 " & Nw & ", " & Acc & ", align " & Al_I64 (C));
                end On_Bit;
 
                procedure Pack_Bits is new Emit_Counted_I64_Loop (On_Bit);
@@ -599,10 +599,10 @@ package body Cg_Expr_RTL is
                NB64 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (SF), To_String (SL)));
                Emit_Inst (Ctx.E, Lt64 & " = cmp_lt_s.i64 " & To_String (NB64) & ", 64");
                Emit_Inst (Ctx.E, Lim64 & " = select.i64 " & Lt64 & ", " & To_String (NB64) & ", 64");
-               Emit_Entry_Alloca (Ctx.E, Acc & " = alloca i64, align 8");
-               Emit_Inst (Ctx.E, "store.i64 0, " & Acc & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, Acc & " = alloca i64, align " & Al_I64 (Ctx));
+               Emit_Inst (Ctx.E, "store.i64 0, " & Acc & ", align " & Al_I64 (Ctx));
                Pack_Bits (Ctx, Lim64, "ubp");
-               Emit_Inst (Ctx.E, To_String (Fin) & " = load.i64 " & Acc & ", align 8");
+               Emit_Inst (Ctx.E, To_String (Fin) & " = load.i64 " & Acc & ", align " & Al_I64 (Ctx));
                -- Sign-extend narrow bit-width into signed integer, fixed, or negative-rep enum types (P3-6.2)
                if Cg_Expr_Scalar.Scalar_Needs_Bit_Sign_Ext (Ctx, Res_Type, RTI) then
                   Fin := To_Unbounded_String (Emit_Sign_Extend_Dyn_Bits_I64 (To_String (Fin), Lim64, 64, "ups"));
@@ -672,7 +672,7 @@ package body Cg_Expr_RTL is
                      for D_I in 1 .. ND_T loop
                         Emit_Index_Bounds (Ctx, RTI.Dims (D_I).Idx_Type, DF (D_I), DL (D_I));
                      end loop;
-                     Emit_Array_Byte_Size_I64 (Ctx, DF, DL, ND_T, Elem_Storage_Size (ETI_T), Tot64, Byt64, Is_Bit_Packed => RTI.Is_Bit_Packed);
+                     Emit_Array_Byte_Size_I64 (Ctx, DF, DL, ND_T, Elem_Storage_Size (Ctx, ETI_T), Tot64, Byt64, Is_Bit_Packed => RTI.Is_Bit_Packed);
                      declare
                         AlB : constant String := Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt64), 1, "up");
                      begin
@@ -901,7 +901,7 @@ package body Cg_Expr_RTL is
                      In64 : Unbounded_String;
                      PosR : Unbounded_String;
                   begin
-                     Emit_Inst (Ctx.E, R64 & " = load.i64 " & Buf & ", align 8");
+                     Emit_Inst (Ctx.E, R64 & " = load.i64 " & Buf & ", align " & Al_I64 (Ctx));
                      if Cg_Expr_Composite.Enum_Rep_Has_Negative (Res_BT) then
                         -- Sign-extend from Cp_Sz bytes (when Cp_Sz in 1..7)
                         declare
@@ -960,7 +960,7 @@ package body Cg_Expr_RTL is
                            Eff_Src.Pir_Type  := To_Unbounded_String ("i64");
                            Eff_STI.Pir_Type  := To_Unbounded_String ("i64");
                            Eff_STI.Byte_Size := 8;
-                           Eff_STI.Align     := 8;
+                           Eff_STI.Align     := Target_Scalar_Align (Ctx, 8);
                         end;
                      end if;
 
@@ -1231,7 +1231,7 @@ package body Cg_Expr_RTL is
                      pragma Unreferenced (Cnt);
                      Emit_Inst (Ctx.E, PA & " = addr " & To_String (PS));
                      Emit_Inst (Ctx.E, PE & " = elem_ptr ptr, " & PA & ", " & Idx64);
-                     Emit_Inst (Ctx.E, SP & " = load.ptr " & PE & ", align 8");
+                     Emit_Inst (Ctx.E, SP & " = load.ptr " & PE & ", align " & Al_Ptr (Ctx));
                      Emit_Inst (Ctx.E, LC & " = cmp_eq." & To_String (SetV.Pir_Type) & " " & To_String (SetV.Reg) & ", 0");
                      Emit_Inst (Ctx.E, LC32 & " = zext.i32 " & LC);
                      Emit_Call_Or_Invoke (Ctx, "@__ada_tio_put_enum" & Sfx,
@@ -1268,7 +1268,7 @@ package body Cg_Expr_RTL is
                   declare
                      LaVal : constant String := Next_Reg (Ctx.E, "lav");
                   begin
-                     Emit_Inst (Ctx.E, LaVal & " = load.i32 " & To_String (LaTmp) & ", align 4");
+                     Emit_Inst (Ctx.E, LaVal & " = load.i32 " & To_String (LaTmp) & ", align " & Al_I32 (Ctx));
                      Emit_Store_Scalar_Target (Ctx, LaTgt, LaVal, "i32", CONST_VOID);
                   end;
                end if;
@@ -1298,7 +1298,7 @@ package body Cg_Expr_RTL is
                begin
                   ItTgt := Resolve_Scalar_Target (Ctx, Args (2));
                   LaTgt := Resolve_Scalar_Target (Ctx, Args (3));
-                  Emit_Entry_Alloca (Ctx.E, LT & " = alloca i32, align 4");
+                  Emit_Entry_Alloca (Ctx.E, LT & " = alloca i32, align " & Al_I32 (Ctx));
                   Emit_Str_Ptr_Len (Ctx, Src, SP, SF, SL);
                   LaTmp   := To_Unbounded_String (LT);
                   Src_Arg := To_Unbounded_String (To_String (SP) & ", " & To_String (SF) & ", " & To_String (SL));
@@ -1427,10 +1427,10 @@ package body Cg_Expr_RTL is
                   AccP : constant String := Next_Reg (Ctx.E, "btfa");
                   ResS : constant String := Next_Reg (Ctx.E, "btfr");
                begin
-                  Emit_Entry_Alloca (Ctx.E, AccP & " = alloca i64, align 8");
-                  Emit_Inst (Ctx.E, "store.i64 " & Img (Elem_Sz) & ", " & AccP & ", align 8");
+                  Emit_Entry_Alloca (Ctx.E, AccP & " = alloca i64, align " & Al_I64 (Ctx));
+                  Emit_Inst (Ctx.E, "store.i64 " & Img (Elem_Sz) & ", " & AccP & ", align " & Al_I64 (Ctx));
                   Cg_Expr_Composite.Emit_Bio_Flat_Dyn_Size (Ctx, "", Bio_Elem_T, AccP);
-                  Emit_Inst (Ctx.E, ResS & " = load.i64 " & AccP & ", align 8");
+                  Emit_Inst (Ctx.E, ResS & " = load.i64 " & AccP & ", align " & Al_I64 (Ctx));
                   return ResS;
                end;
             end if;
@@ -1491,10 +1491,10 @@ package body Cg_Expr_RTL is
                AccP : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_Write, "dwsz", "drsz"));
                FSz  : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_Write, "dwfs", "drfs"));
             begin
-               Emit_Entry_Alloca (Ctx.E, AccP & " = alloca i64, align 8");
-               Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & AccP & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, AccP & " = alloca i64, align " & Al_I64 (Ctx));
+               Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & AccP & ", align " & Al_I64 (Ctx));
                Cg_Expr_Composite.Emit_Bio_Flat_Dyn_Size (Ctx, Size_Src_Ptr, Bio_Elem_T, AccP);
-               Emit_Inst (Ctx.E, FSz & " = load.i64 " & AccP & ", align 8");
+               Emit_Inst (Ctx.E, FSz & " = load.i64 " & AccP & ", align " & Al_I64 (Ctx));
                Flat_Sz := To_Unbounded_String (FSz);
             end;
          end if;
@@ -1504,8 +1504,8 @@ package body Cg_Expr_RTL is
                Emit_Inst (Ctx.E, "memset " & To_String (Flat_B) & ", 0, " & To_String (Flat_Sz) & ", align 1");
             end if;
             Emit_Inst (Ctx.E, "memcpy " & To_String (Flat_B) & ", " & Data_Ptr & ", " & Sz64 & ", align 1");
-            Emit_Entry_Alloca (Ctx.E, Off_P & " = alloca i64, align 8");
-            Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & Off_P & ", align 8");
+            Emit_Entry_Alloca (Ctx.E, Off_P & " = alloca i64, align " & Al_I64 (Ctx));
+            Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & Off_P & ", align " & Al_I64 (Ctx));
             Cg_Expr_Composite.Emit_Bio_Flat_Dyn_Transfer (Ctx, Data_Ptr, Bio_Elem_T, To_String (Flat_B), Off_P, Is_Pack => True);
             Emit_Call_Or_Invoke (Ctx, "@__ada_dir_write",
               File_Ptr & ", " & To_String (Flat_B) & ", " & To_String (Flat_Sz) & ", " & Pos64 & ", " & Has_Pos, "", Dummy_R);
@@ -1513,8 +1513,8 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, "@__ada_dir_read",
               File_Ptr & ", " & To_String (Flat_B) & ", " & To_String (Flat_Sz) & ", " & Pos64 & ", " & Has_Pos, "", Dummy_R);
             Emit_Inst (Ctx.E, "memcpy " & Data_Ptr & ", " & To_String (Flat_B) & ", " & Sz64 & ", align 1");
-            Emit_Entry_Alloca (Ctx.E, Off_P & " = alloca i64, align 8");
-            Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & Off_P & ", align 8");
+            Emit_Entry_Alloca (Ctx.E, Off_P & " = alloca i64, align " & Al_I64 (Ctx));
+            Emit_Inst (Ctx.E, "store.i64 " & Sz64 & ", " & Off_P & ", align " & Al_I64 (Ctx));
             Cg_Expr_Composite.Emit_Bio_Flat_Dyn_Transfer (Ctx, Data_Ptr, Bio_Elem_T, To_String (Flat_B), Off_P, Is_Pack => False);
          end if;
          Cg_Expr_Alloc.Emit_Temp_Buffer_End (Ctx, To_String (SS_Mk), Used_SS);
@@ -1523,7 +1523,7 @@ package body Cg_Expr_RTL is
       function Emit_Bio_Pack_Dim_Lens (Arr_V : Expr_Val) return String is
          LensP : constant String := Next_Reg (Ctx.E, "blns");
       begin
-         Emit_Entry_Alloca (Ctx.E, LensP & " = alloca array(" & Img (Arr_NDims) & ", i64), align 8");
+         Emit_Entry_Alloca (Ctx.E, LensP & " = alloca array(" & Img (Arr_NDims) & ", i64), align " & Al_I64 (Ctx));
          for D_I in 1 .. Arr_NDims loop
             declare
                F_D, L_D : Unbounded_String;
@@ -1533,7 +1533,7 @@ package body Cg_Expr_RTL is
                Get_Array_Dim_Bounds (Ctx, Arr_V, D_I, F_D, L_D);
                DL64 := To_Unbounded_String (Emit_Dim_Len_I64 (Ctx, To_String (F_D), To_String (L_D)));
                Emit_Inst (Ctx.E, EP_L & " = elem_ptr i64, " & LensP & ", " & Img (D_I - 1));
-               Emit_Inst (Ctx.E, "store.i64 " & To_String (DL64) & ", " & EP_L & ", align 8");
+               Emit_Inst (Ctx.E, "store.i64 " & To_String (DL64) & ", " & EP_L & ", align " & Al_I64 (Ctx));
             end;
          end loop;
          return LensP;
@@ -1578,7 +1578,7 @@ package body Cg_Expr_RTL is
                         CT  : constant TREE := Subst_Resolve_Type (Ctx, D (SM_COMP_TYPE, RT));
                         CTI : constant Type_Info := Get_Type_Info (Ctx, CT);
                      begin
-                        Arr_Comp_Sz := Elem_Storage_Size (CTI);
+                        Arr_Comp_Sz := Elem_Storage_Size (Ctx, CTI);
                      end;
                   elsif ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic then
                      Is_Dyn_Con_Arr := True;
@@ -1586,7 +1586,7 @@ package body Cg_Expr_RTL is
                      declare
                         CTI : constant Type_Info := Get_Type_Info (Ctx, ETI.Elem_Type);
                      begin
-                        Arr_Comp_Sz := Elem_Storage_Size (CTI);
+                        Arr_Comp_Sz := Elem_Storage_Size (Ctx, CTI);
                      end;
                   end if;
                   if Is_Dir and then not Is_Uncon_Arr and then not Is_Dyn_Con_Arr
@@ -1915,7 +1915,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, Fn, To_String (FLV.Reg), "i32", RV);
             Res.Kind := EK_Scalar; Res.Reg := RV;
             Res.Pir_Type := To_Unbounded_String ("i32");
-            Res.Ada_Type := Res_Type; Res.Align := 4;
+            Res.Ada_Type := Res_Type; Res.Align := Target_Scalar_Align (Ctx, 4);
          end;
          Handled := True;
          return;
@@ -2040,7 +2040,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, Fn, "", "i32", HV, Nounwind => True);
             Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & To_String (RTI.Pir_Type) & ", align " & Img (RTI.Align));
             Emit_Inst (Ctx.E, FP & " = field_ptr " & To_String (RTI.Pir_Type) & ", " & Tmp & ", 0");
-            Emit_Inst (Ctx.E, "store.i32 " & To_String (HV) & ", " & FP & ", align 4");
+            Emit_Inst (Ctx.E, "store.i32 " & To_String (HV) & ", " & FP & ", align " & Al_I32 (Ctx));
             Res.Kind     := EK_Addr;
             Res.Reg      := To_Unbounded_String (Tmp);
             Res.Pir_Type := RTI.Pir_Type;
@@ -2095,7 +2095,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, Fn, FP, "i32", RV);
             Res.Kind := EK_Scalar; Res.Reg := RV;
             Res.Pir_Type := To_Unbounded_String ("i32");
-            Res.Ada_Type := Res_Type; Res.Align := 4;
+            Res.Ada_Type := Res_Type; Res.Align := Target_Scalar_Align (Ctx, 4);
          end;
          Handled := True;
       elsif Name = "END_OF_LINE" or else Name = "END_OF_PAGE" or else Name = "END_OF_FILE" then
@@ -2177,11 +2177,11 @@ package body Cg_Expr_RTL is
             SP, SF, SL : Unbounded_String;
             Dummy      : Unbounded_String;
          begin
-            Emit_Entry_Alloca (Ctx.E, LaTmp & " = alloca i32, align 4");
+            Emit_Entry_Alloca (Ctx.E, LaTmp & " = alloca i32, align " & Al_I32 (Ctx));
             Emit_Str_Ptr_Len (Ctx, SLV, SP, SF, SL);
             Emit_Call_Or_Invoke (Ctx, "@__ada_tio_get_line",
               FP & ", " & To_String (SP) & ", " & To_String (SF) & ", " & To_String (SL) & ", " & LaTmp, "", Dummy);
-            Emit_Inst (Ctx.E, LaVal & " = load.i32 " & LaTmp & ", align 4");
+            Emit_Inst (Ctx.E, LaVal & " = load.i32 " & LaTmp & ", align " & Al_I32 (Ctx));
             Emit_Store_Scalar_Target (Ctx, LaTgt, LaVal, "i32", CONST_VOID);
          end;
          Handled := True;
@@ -2244,7 +2244,7 @@ package body Cg_Expr_RTL is
             Res.Reg      := RV;
             Res.Pir_Type := To_Unbounded_String ("i64");
             Res.Ada_Type := Res_Type;
-            Res.Align    := 8;
+            Res.Align    := Target_Scalar_Align (Ctx, 8);
          end;
          Handled := True;
       elsif Name = "YEAR" or else Name = "MONTH" or else Name = "DAY" then
@@ -2259,7 +2259,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, Fn, To_String (TV.Reg), "i32", RV);
             Res.Kind := EK_Scalar; Res.Reg := RV;
             Res.Pir_Type := To_Unbounded_String ("i32");
-            Res.Ada_Type := Res_Type; Res.Align := 4;
+            Res.Ada_Type := Res_Type; Res.Align := Target_Scalar_Align (Ctx, 4);
          end;
          Handled := True;
       elsif Name = "SECONDS" then
@@ -2270,7 +2270,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, "@__ada_cal_seconds", To_String (TV.Reg), "i64", RV);
             Res.Kind := EK_Scalar; Res.Reg := RV;
             Res.Pir_Type := To_Unbounded_String ("i64");
-            Res.Ada_Type := Res_Type; Res.Align := 8;
+            Res.Ada_Type := Res_Type; Res.Align := Target_Scalar_Align (Ctx, 8);
          end;
          Handled := True;
       elsif Name = "TIME_OF" then
@@ -2300,7 +2300,7 @@ package body Cg_Expr_RTL is
             Emit_Call_Or_Invoke (Ctx, "@__ada_cal_time_of", Y32 & ", " & M32 & ", " & D32 & ", " & To_String (S64), "i64", RV);
             Res.Kind := EK_Scalar; Res.Reg := RV;
             Res.Pir_Type := To_Unbounded_String ("i64");
-            Res.Ada_Type := Res_Type; Res.Align := 8;
+            Res.Ada_Type := Res_Type; Res.Align := Target_Scalar_Align (Ctx, 8);
          end;
          Handled := True;
       elsif Name = "SPLIT" then
@@ -2322,16 +2322,16 @@ package body Cg_Expr_RTL is
             Tgt_M := Resolve_Scalar_Target (Ctx, Args (3));
             Tgt_D := Resolve_Scalar_Target (Ctx, Args (4));
             Tgt_S := Resolve_Scalar_Target (Ctx, Args (5));
-            Emit_Entry_Alloca (Ctx.E, YT & " = alloca i32, align 4");
-            Emit_Entry_Alloca (Ctx.E, MT & " = alloca i32, align 4");
-            Emit_Entry_Alloca (Ctx.E, DT & " = alloca i32, align 4");
-            Emit_Entry_Alloca (Ctx.E, ST & " = alloca i64, align 8");
+            Emit_Entry_Alloca (Ctx.E, YT & " = alloca i32, align " & Al_I32 (Ctx));
+            Emit_Entry_Alloca (Ctx.E, MT & " = alloca i32, align " & Al_I32 (Ctx));
+            Emit_Entry_Alloca (Ctx.E, DT & " = alloca i32, align " & Al_I32 (Ctx));
+            Emit_Entry_Alloca (Ctx.E, ST & " = alloca i64, align " & Al_I64 (Ctx));
             Emit_Call_Or_Invoke (Ctx, "@__ada_cal_split",
               To_String (TV.Reg) & ", " & YT & ", " & MT & ", " & DT & ", " & ST, "", Dummy);
-            Emit_Inst (Ctx.E, YV & " = load.i32 " & YT & ", align 4");
-            Emit_Inst (Ctx.E, MV & " = load.i32 " & MT & ", align 4");
-            Emit_Inst (Ctx.E, DV & " = load.i32 " & DT & ", align 4");
-            Emit_Inst (Ctx.E, SV & " = load.i64 " & ST & ", align 8");
+            Emit_Inst (Ctx.E, YV & " = load.i32 " & YT & ", align " & Al_I32 (Ctx));
+            Emit_Inst (Ctx.E, MV & " = load.i32 " & MT & ", align " & Al_I32 (Ctx));
+            Emit_Inst (Ctx.E, DV & " = load.i32 " & DT & ", align " & Al_I32 (Ctx));
+            Emit_Inst (Ctx.E, SV & " = load.i64 " & ST & ", align " & Al_I64 (Ctx));
             Emit_Store_Scalar_Target (Ctx, Tgt_Y, YV, "i32", Subst_Tree (Ctx, D (SM_EXP_TYPE, Args (2))));
             Emit_Store_Scalar_Target (Ctx, Tgt_M, MV, "i32", Subst_Tree (Ctx, D (SM_EXP_TYPE, Args (3))));
             Emit_Store_Scalar_Target (Ctx, Tgt_D, DV, "i32", Subst_Tree (Ctx, D (SM_EXP_TYPE, Args (4))));

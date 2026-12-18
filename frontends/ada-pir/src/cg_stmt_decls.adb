@@ -326,7 +326,7 @@ package body Cg_Stmt_Decls is
             Emit_Default_Init (Ctx, Ptr, Ada_T);
          end if;
       elsif Zero_Init_Access and then Is_Access_Type (Subst_Resolve_Type (Ctx, Ada_T)) then
-         Emit_Inst (Ctx.E, "store.ptr 0, " & Ptr & ", align 8");
+         Emit_Inst (Ctx.E, "store.ptr 0, " & Ptr & ", align " & Al_Ptr (Ctx));
       elsif not Is_Const
         and then (TI.Kind = TK_Record or else Is_Task_Type (Subst_Resolve_Type (Ctx, Ada_T))
                   or else (TI.Kind = TK_Constrained_Array and then not TI.Is_Dynamic))
@@ -621,7 +621,7 @@ package body Cg_Stmt_Decls is
                begin
                   Resolve_Global_Object_Sym (Ctx, Can_Id, Is_Global, Export_All, Sym, Link);
                   Add_Global_Decl (Ctx.E, To_String (Sym),
-                    Format_Data_Zero (To_String (Link), To_String (Sym), "@__ada_arr_desc", 8));
+                    Format_Data_Zero (To_String (Link), To_String (Sym), "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                   if not Defer_Addr then
                      Emit_Inst (Ctx.E, GA & " = addr " & To_String (Sym));
                      Emit_Store_Arr_Desc (Ctx, GA, To_String (PtrR), Firsts, Lasts, ND);
@@ -638,7 +638,7 @@ package body Cg_Stmt_Decls is
                   declare
                      Slot : constant String := Next_Reg (Ctx.E, "aptr_" & Sanitize_Ident (Sym_Name (VID)) & "_");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align 8");
+                     Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
                      VInfo.Desc_Global := To_Unbounded_String (Slot);
                      VInfo.Has_Desc    := True;
                      Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Slot);
@@ -659,10 +659,10 @@ package body Cg_Stmt_Decls is
             Link   : constant String := A83_Strings.Sel_Str (Do_Exp, "export ", "");
             GA     : constant String := Next_Reg (Ctx.E, "gpa");
          begin
-            Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "ptr", 8));
+            Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "ptr", Target_Ptr_Align (Ctx)));
             if not Defer_Addr then
                Emit_Inst (Ctx.E, GA & " = addr " & GSym);
-               Emit_Inst (Ctx.E, "store.ptr " & To_String (PtrR) & ", " & GA & ", align 8");
+               Emit_Inst (Ctx.E, "store.ptr " & To_String (PtrR) & ", " & GA & ", align " & Al_Ptr (Ctx));
             end if;
             VInfo.Kind       := VK_Global_Ptr;
             VInfo.Pir_Name   := To_Unbounded_String (GSym);
@@ -674,7 +674,7 @@ package body Cg_Stmt_Decls is
          declare
             Slot : constant String := Next_Reg (Ctx.E, "aptr_" & Sanitize_Ident (Sym_Name (VID)) & "_");
          begin
-            Emit_Entry_Alloca (Ctx.E, Slot & " = alloca ptr, align 8");
+            Emit_Entry_Alloca (Ctx.E, Slot & " = alloca ptr, align " & Al_Ptr (Ctx));
             VInfo.Kind          := VK_Local_Ptr;
             VInfo.Pir_Name      := To_Unbounded_String (Slot);
             VInfo.Owner_Subp    := Ctx.Cur_Subp_Key;
@@ -833,8 +833,8 @@ package body Cg_Stmt_Decls is
             declare
                GA_U     : Unbounded_String;
                ETI      : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
-               EAl      : constant Natural := Elem_Storage_Align (ETI);
-               ESz      : constant Natural := Elem_Storage_Size (ETI);
+               EAl      : constant Natural := Elem_Storage_Align (Ctx, ETI);
+               ESz      : constant Natural := Elem_Storage_Size (Ctx, ETI);
                ND       : Natural := Max_Int (1, Min_Int (TI.NDims, Max_Array_Dims));
                Data_Ptr : Unbounded_String;
             begin
@@ -847,7 +847,7 @@ package body Cg_Stmt_Decls is
                   declare
                      Slot : constant String := Next_Reg (Ctx.E, "sda");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align 8");
+                     Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
                      Emit_Display_Push_Slot (Ctx, GSym, Slot, "sd");
                      GA_U                := To_Unbounded_String (Slot);
                      VInfo.Owner_Subp    := Ctx.Cur_Subp_Key;
@@ -855,13 +855,13 @@ package body Cg_Stmt_Decls is
                      Maybe_Spill_To_Frame (Ctx, VInfo.Captured_Slot, Slot);
                   end;
                elsif Use_Heap_Disp then
-                  GA_U                 := To_Unbounded_String (Emit_Display_Alloc_Push (Ctx, GSym, Arr_Desc_Size, "sd"));
+                  GA_U                 := To_Unbounded_String (Emit_Display_Alloc_Push (Ctx, GSym, Target_Arr_Desc_Size (Ctx), "sd"));
                   VInfo.Pir_Name       := GSym_U;
                   VInfo.Desc_Global    := GSym_U;
                   VInfo.Is_Display_Sym := True;
                   VInfo.Owner_Subp     := 0;
                else
-                  Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "@__ada_arr_desc", 8));
+                  Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                   VInfo.Pir_Name    := GSym_U;
                   VInfo.Desc_Global := GSym_U;
                   VInfo.Owner_Subp  := 0;
@@ -1006,8 +1006,8 @@ package body Cg_Stmt_Decls is
       Has_Dyn  : in out Boolean)
    is
       ETI   : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
-      EAl   : constant Natural := Elem_Storage_Align (ETI);
-      ESz   : constant Natural := Elem_Storage_Size (ETI);
+      EAl   : constant Natural := Elem_Storage_Align (Ctx, ETI);
+      ESz   : constant Natural := Elem_Storage_Size (Ctx, ETI);
       Dim   : Natural := 0;
       Tot64 : Unbounded_String;
       Byt   : Unbounded_String;
@@ -1079,8 +1079,8 @@ package body Cg_Stmt_Decls is
       if not Is_Const or else KIND (Init_Exp) /= DN_STRING_LITERAL then
          declare
             ETI   : constant Type_Info := Get_Type_Info (Ctx, TI.Elem_Type);
-            EAl   : constant Natural := Elem_Storage_Align (ETI);
-            ESz   : constant Natural := Elem_Storage_Size (ETI);
+            EAl   : constant Natural := Elem_Storage_Align (Ctx, ETI);
+            ESz   : constant Natural := Elem_Storage_Size (Ctx, ETI);
             Tot64 : Unbounded_String;
             Byt   : Unbounded_String;
             Buf_U : Unbounded_String;
@@ -1701,8 +1701,8 @@ package body Cg_Stmt_Decls is
                               MA     : constant String := Next_Reg (Ctx.E, "amstl");
                               Cap_Sl : Natural := Lookup_Captured_Slot (Ctx, AM_Key);
                            begin
-                              Emit_Entry_Alloca (Ctx.E, MA & " = alloca ptr, align 8");
-                              Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MA & ", align 8");
+                              Emit_Entry_Alloca (Ctx.E, MA & " = alloca ptr, align " & Al_Ptr (Ctx));
+                              Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MA & ", align " & Al_Ptr (Ctx));
                               if Cap_Sl = 0 then
                                  Cap_Sl := Lookup_Captured_Slot (Ctx, Tree_Key (BS));
                               end if;
@@ -1713,9 +1713,9 @@ package body Cg_Stmt_Decls is
                                  declare
                                     MG : constant String := Next_Reg (Ctx.E, "amstg");
                                  begin
-                                    Add_Global_Decl (Ctx.E, MSym, Format_Data_Zero (Link_M, MSym, "ptr", 8));
+                                    Add_Global_Decl (Ctx.E, MSym, Format_Data_Zero (Link_M, MSym, "ptr", Target_Ptr_Align (Ctx)));
                                     Emit_Inst (Ctx.E, MG & " = addr " & MSym);
-                                    Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MG & ", align 8");
+                                    Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MG & ", align " & Al_Ptr (Ctx));
                                  end;
                               end if;
                               Access_Master_Maps.Include (Ctx.Access_Masters, AM_Key,
@@ -1729,9 +1729,9 @@ package body Cg_Stmt_Decls is
                            declare
                               MA : constant String := Next_Reg (Ctx.E, "amst");
                            begin
-                              Add_Global_Decl (Ctx.E, MSym, Format_Data_Zero (Link_M, MSym, "ptr", 8));
+                              Add_Global_Decl (Ctx.E, MSym, Format_Data_Zero (Link_M, MSym, "ptr", Target_Ptr_Align (Ctx)));
                               Emit_Inst (Ctx.E, MA & " = addr " & MSym);
-                              Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MA & ", align 8");
+                              Emit_Inst (Ctx.E, "store.ptr " & To_String (Ctx.Cur_Master_Reg) & ", " & MA & ", align " & Al_Ptr (Ctx));
                               Access_Master_Maps.Include (Ctx.Access_Masters, AM_Key,
                                 (Local_Ptr  => Null_Unbounded_String,
                                  Global_Sym => MSym_U,
@@ -1774,11 +1774,11 @@ package body Cg_Stmt_Decls is
          P0     : constant String := Next_Reg (Ctx.E, "rnp0");
          P1     : constant String := Next_Reg (Ctx.E, "rnp1");
       begin
-         Emit_Entry_Alloca (Ctx.E, Pair_R & " = alloca @__ada_bit_elem, align 8");
+         Emit_Entry_Alloca (Ctx.E, Pair_R & " = alloca @__ada_bit_elem, align " & Al_Arr_Desc (Ctx));
          Emit_Inst (Ctx.E, P0 & " = field_ptr @__ada_bit_elem, " & Pair_R & ", 0");
-         Emit_Inst (Ctx.E, "store.ptr " & To_String (LV.Reg) & ", " & P0 & ", align 8");
+         Emit_Inst (Ctx.E, "store.ptr " & To_String (LV.Reg) & ", " & P0 & ", align " & Al_Ptr (Ctx));
          Emit_Inst (Ctx.E, P1 & " = field_ptr @__ada_bit_elem, " & Pair_R & ", 1");
-         Emit_Inst (Ctx.E, "store.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & P1 & ", align 8");
+         Emit_Inst (Ctx.E, "store.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & P1 & ", align " & Al_I64 (Ctx));
          Maybe_Spill_To_Frame (Ctx, V.Captured_Slot, Pair_R);
          V.Has_Desc := True;
       end Spill_Bit_Elem_Pair;
@@ -1864,21 +1864,21 @@ package body Cg_Stmt_Decls is
                      declare
                         Slot : constant String := Next_Reg (Ctx.E, "rndl");
                      begin
-                        Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align 8");
+                        Emit_Entry_Alloca (Ctx.E, Slot & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
                         Emit_Display_Push_Slot (Ctx, GSym, Slot, "rn");
                         GA_U := To_Unbounded_String (Slot);
                         V.Owner_Subp := Ctx.Cur_Subp_Key;
                         Maybe_Spill_To_Frame (Ctx, V.Captured_Slot, Slot);
                      end;
                   elsif Use_Heap_Disp then
-                     GA_U             := To_Unbounded_String (Emit_Display_Alloc_Push (Ctx, GSym, Arr_Desc_Size, "rn"));
+                     GA_U             := To_Unbounded_String (Emit_Display_Alloc_Push (Ctx, GSym, Target_Arr_Desc_Size (Ctx), "rn"));
                      V.Desc_Global    := To_Unbounded_String (GSym);
                      V.Is_Display_Sym := True;
                   else
                      declare
                         GA : constant String := Next_Reg (Ctx.E, "rndg");
                      begin
-                        Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "@__ada_arr_desc", 8));
+                        Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "@__ada_arr_desc", Target_Arr_Desc_Align (Ctx)));
                         Emit_Inst (Ctx.E, GA & " = addr " & GSym);
                         GA_U          := To_Unbounded_String (GA);
                         V.Desc_Global := To_Unbounded_String (GSym);
@@ -1938,7 +1938,7 @@ package body Cg_Stmt_Decls is
                            declare
                               PLoc : constant String := Next_Reg (Ctx.E, "rnpl");
                            begin
-                              Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca ptr, align 8");
+                              Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca ptr, align " & Al_Ptr (Ctx));
                               Emit_Display_Push_Slot (Ctx, PSym, PLoc, "rnp");
                               PA_U := To_Unbounded_String (PLoc);
                            end;
@@ -1948,12 +1948,12 @@ package body Cg_Stmt_Decls is
                            declare
                               PA : constant String := Next_Reg (Ctx.E, "rnpa");
                            begin
-                              Add_Global_Decl (Ctx.E, PSym, Format_Data_Zero ("export", PSym, "ptr", 8));
+                              Add_Global_Decl (Ctx.E, PSym, Format_Data_Zero ("export", PSym, "ptr", Target_Ptr_Align (Ctx)));
                               Emit_Inst (Ctx.E, PA & " = addr " & PSym);
                               PA_U := To_Unbounded_String (PA);
                            end;
                         end if;
-                        Emit_Inst (Ctx.E, "store.ptr " & To_String (GA_U) & ", " & To_String (PA_U) & ", align 8");
+                        Emit_Inst (Ctx.E, "store.ptr " & To_String (GA_U) & ", " & To_String (PA_U) & ", align " & Al_Ptr (Ctx));
                      end;
                   end if;
                end;
@@ -1966,7 +1966,7 @@ package body Cg_Stmt_Decls is
                      declare
                         PLoc : constant String := Next_Reg (Ctx.E, "rnpl");
                      begin
-                        Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca ptr, align 8");
+                        Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca ptr, align " & Al_Ptr (Ctx));
                         Emit_Display_Push_Slot (Ctx, GSym, PLoc, "rn");
                         GA_U         := To_Unbounded_String (PLoc);
                         V.Kind       := VK_Param_Ptr;
@@ -1982,14 +1982,14 @@ package body Cg_Stmt_Decls is
                      declare
                         GA : constant String := Next_Reg (Ctx.E, "rnpg");
                      begin
-                        Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "ptr", 8));
+                        Add_Global_Decl (Ctx.E, GSym, Format_Data_Zero (Link, GSym, "ptr", Target_Ptr_Align (Ctx)));
                         Emit_Inst (Ctx.E, GA & " = addr " & GSym);
                         GA_U       := To_Unbounded_String (GA);
                         V.Kind     := VK_Global_Ptr;
                         V.Pir_Name := To_Unbounded_String (GSym);
                      end;
                   end if;
-                  Emit_Inst (Ctx.E, "store.ptr " & To_String (LV.Reg) & ", " & To_String (GA_U) & ", align 8");
+                  Emit_Inst (Ctx.E, "store.ptr " & To_String (LV.Reg) & ", " & To_String (GA_U) & ", align " & Al_Ptr (Ctx));
                   if V.Is_Bit_Elem and then Length (LV.Bit_Idx_Reg) > 0 then
                      declare
                         BSym : constant String := Sel_Str (Is_Exp, "@ada_rnb__" & Exp_Name, "@ada_rnb_" & Sfx);
@@ -1999,7 +1999,7 @@ package body Cg_Stmt_Decls is
                            declare
                               BLoc : constant String := Next_Reg (Ctx.E, "rnbl");
                            begin
-                              Emit_Entry_Alloca (Ctx.E, BLoc & " = alloca i64, align 8");
+                              Emit_Entry_Alloca (Ctx.E, BLoc & " = alloca i64, align " & Al_I64 (Ctx));
                               Emit_Display_Push_Slot (Ctx, BSym, BLoc, "rnb");
                               BA_U          := To_Unbounded_String (BLoc);
                               V.Bit_Idx_Reg := LV.Bit_Idx_Reg;
@@ -2011,13 +2011,13 @@ package body Cg_Stmt_Decls is
                            declare
                               BA : constant String := Next_Reg (Ctx.E, "rnbg");
                            begin
-                              Add_Global_Decl (Ctx.E, BSym, Format_Data_Item (Link, BSym, "i64", ".i64 0", 8));
+                              Add_Global_Decl (Ctx.E, BSym, Format_Data_Item (Link, BSym, "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
                               Emit_Inst (Ctx.E, BA & " = addr " & BSym);
                               BA_U             := To_Unbounded_String (BA);
                               V.Bit_Idx_Global := To_Unbounded_String (BSym);
                            end;
                         end if;
-                        Emit_Inst (Ctx.E, "store.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & To_String (BA_U) & ", align 8");
+                        Emit_Inst (Ctx.E, "store.i64 " & To_String (LV.Bit_Idx_Reg) & ", " & To_String (BA_U) & ", align " & Al_I64 (Ctx));
                      end;
                   end if;
                   if Use_Stack_Disp then
@@ -2213,11 +2213,11 @@ package body Cg_Stmt_Decls is
                      GA : constant String := Next_Reg (Ctx.E, "dgpa");
                   begin
                      Emit_Inst (Ctx.E, GA & " = addr " & To_String (V.Pir_Name));
-                     Emit_Inst (Ctx.E, "store.ptr " & PtrR & ", " & GA & ", align 8");
+                     Emit_Inst (Ctx.E, "store.ptr " & PtrR & ", " & GA & ", align " & Al_Ptr (Ctx));
                   end;
                   V.Has_Desc := False;
                else
-                  Emit_Inst (Ctx.E, "store.ptr " & PtrR & ", " & To_String (V.Pir_Name) & ", align 8");
+                  Emit_Inst (Ctx.E, "store.ptr " & PtrR & ", " & To_String (V.Pir_Name) & ", align " & Al_Ptr (Ctx));
                   V.Has_Desc := False;
                end if;
                Var_Maps.Replace (Ctx.Vars, Tree_Key (Def_N), V);
@@ -2296,14 +2296,14 @@ package body Cg_Stmt_Decls is
                               Link_S : constant String := A83_Strings.Sel_Str (Export_All, "export ", "");
                               SA     : constant String := Next_Reg (Ctx.E, "ssza");
                            begin
-                              Add_Global_Decl (Ctx.E, SSym, Format_Data_Item (Link_S, SSym, "i64", ".i64 0", 8));
+                              Add_Global_Decl (Ctx.E, SSym, Format_Data_Item (Link_S, SSym, "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
                               Emit_Inst (Ctx.E, SA & " = addr " & SSym);
-                              Emit_Inst (Ctx.E, "store.i64 " & V64 & ", " & SA & ", align 8");
+                              Emit_Inst (Ctx.E, "store.i64 " & V64 & ", " & SA & ", align " & Al_I64 (Ctx));
                               SE.Ptr_Reg    := To_Unbounded_String (SSym);
                               SE.Is_Global  := True;
                               SE.Pir_Type   := To_Unbounded_String ("i64");
                               SE.Ada_Type   := SV.Ada_Type;
-                              SE.Align      := 8;
+                              SE.Align      := Target_Scalar_Align (Ctx, 8);
                               SE.Owner_Subp := 0;
                            end;
                         else
@@ -2348,8 +2348,8 @@ package body Cg_Stmt_Decls is
                         Cap_P  : constant Natural := Lookup_Captured_Slot (Ctx, MK_P);
                         PE_Loc : Saved_Expr_Info;
                      begin
-                        Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca i64, align 8");
-                        Emit_Inst (Ctx.E, "store.i64 0, " & PLoc & ", align 8");
+                        Emit_Entry_Alloca (Ctx.E, PLoc & " = alloca i64, align " & Al_I64 (Ctx));
+                        Emit_Inst (Ctx.E, "store.i64 0, " & PLoc & ", align " & Al_I64 (Ctx));
                         Maybe_Spill_To_Frame (Ctx, Cap_P, PLoc);
                         PE_Loc.Ptr_Reg    := To_Unbounded_String (PLoc);
                         PE_Loc.Is_Global  := False;
@@ -2360,10 +2360,10 @@ package body Cg_Stmt_Decls is
                   else
                      Saved_Expr_Maps.Exclude (Ctx.Pool_Used_Locals, Tree_Key (PTS));
                   end if;
-                  Add_Global_Decl (Ctx.E, To_String (PSym_U), Format_Data_Item (Link_P, To_String (PSym_U), "i64", ".i64 0", 8));
+                  Add_Global_Decl (Ctx.E, To_String (PSym_U), Format_Data_Item (Link_P, To_String (PSym_U), "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
                   U32_Str_Maps.Include (Ctx.Pool_Used_Syms, Tree_Key (PTS), PSym_U);
                   Emit_Inst (Ctx.E, PA & " = addr " & To_String (PSym_U));
-                  Emit_Inst (Ctx.E, "store.i64 0, " & PA & ", align 8");
+                  Emit_Inst (Ctx.E, "store.i64 0, " & PA & ", align " & Al_I64 (Ctx));
                end;
             end if;
          end;
@@ -2467,14 +2467,14 @@ package body Cg_Stmt_Decls is
                            if Src_RE.Is_Local then
                               Src_Cap := Lookup_Captured_Slot (Ctx, Tree_Key (E_Id), Owner_Subp => Src_RE.Owner_Subp);
                            end if;
-                           Emit_Entry_Alloca (Ctx.E, Pair_A & " = alloca array(2, i64), align 8");
+                           Emit_Entry_Alloca (Ctx.E, Pair_A & " = alloca array(2, i64), align " & Al_I64 (Ctx));
                            if Src_Cap > 0 then
                               declare
                                  -- P6-W6.1: Up_P is the frame slot address holding Pair_A; dereference once to get Pair_Ptr!
                                  Up_P     : constant String := Emit_Captured_Slot_Ptr (Ctx, Src_RE.Owner_Subp, Src_Cap);
                                  Pair_Ptr : constant String := Next_Reg (Ctx.E, "rpp");
                               begin
-                                 Emit_Inst (Ctx.E, Pair_Ptr & " = load.ptr " & Up_P & ", align 8");
+                                 Emit_Inst (Ctx.E, Pair_Ptr & " = load.ptr " & Up_P & ", align " & Al_Ptr (Ctx));
                                  Emit_Load_Entry_Pair (Ctx, Pair_Ptr, GTV, GIV);
                               end;
                            else
@@ -2485,9 +2485,9 @@ package body Cg_Stmt_Decls is
                                  IV  : constant String := Next_Reg (Ctx.E, "riv");
                               begin
                                  Emit_Inst (Ctx.E, GTA & " = addr " & TS_G);
-                                 Emit_Inst (Ctx.E, TV & " = load.ptr " & GTA & ", align 8");
+                                 Emit_Inst (Ctx.E, TV & " = load.ptr " & GTA & ", align " & Al_Ptr (Ctx));
                                  Emit_Inst (Ctx.E, GIA & " = addr " & IS_G);
-                                 Emit_Inst (Ctx.E, IV & " = load.i32 " & GIA & ", align 4");
+                                 Emit_Inst (Ctx.E, IV & " = load.i32 " & GIA & ", align " & Al_I32 (Ctx));
                                  GTV := To_Unbounded_String (TV);
                                  GIV := To_Unbounded_String (IV);
                               end;
@@ -2525,12 +2525,12 @@ package body Cg_Stmt_Decls is
                        (Emit_Entry_Index_Reg (Ctx, Entry_Maps.Element (Ctx.Entries, Tree_Key (E_Id)), Fam_Exp));
                   end if;
                   if Is_Global then
-                     Add_Global_Decl (Ctx.E, TSym, Format_Data_Zero (RLink, TSym, "ptr", 8));
-                     Add_Global_Decl (Ctx.E, ISym, Format_Data_Item (RLink, ISym, "i32", ".i32 0", 4));
+                     Add_Global_Decl (Ctx.E, TSym, Format_Data_Zero (RLink, TSym, "ptr", Target_Ptr_Align (Ctx)));
+                     Add_Global_Decl (Ctx.E, ISym, Format_Data_Item (RLink, ISym, "i32", ".i32 0", Target_Scalar_Align (Ctx, 4)));
                      Emit_Inst (Ctx.E, TA & " = addr " & TSym);
-                     Emit_Inst (Ctx.E, "store.ptr " & To_String (Task_Ptr) & ", " & TA & ", align 8");
+                     Emit_Inst (Ctx.E, "store.ptr " & To_String (Task_Ptr) & ", " & TA & ", align " & Al_Ptr (Ctx));
                      Emit_Inst (Ctx.E, IA & " = addr " & ISym);
-                     Emit_Inst (Ctx.E, "store.i32 " & To_String (EIdx_Reg) & ", " & IA & ", align 4");
+                     Emit_Inst (Ctx.E, "store.i32 " & To_String (EIdx_Reg) & ", " & IA & ", align " & Al_I32 (Ctx));
                      Renamed_Entry_Maps.Include (Ctx.Renamed_Entries, Tree_Key (SID),
                        (Task_Sym      => To_Unbounded_String (TSym),
                         Idx_Sym       => To_Unbounded_String (ISym),
@@ -2549,14 +2549,14 @@ package body Cg_Stmt_Decls is
                         SK     : constant Unsigned_32 := Tree_Key (SID);
                         Cap_Sl : constant Natural := Lookup_Captured_Slot (Ctx, SK);
                      begin
-                        Emit_Entry_Alloca (Ctx.E, Pair_A & " = alloca array(2, i64), align 8");
+                        Emit_Entry_Alloca (Ctx.E, Pair_A & " = alloca array(2, i64), align " & Al_I64 (Ctx));
                         Emit_Store_Entry_Pair (Ctx, Pair_A, To_String (Task_Ptr), To_String (EIdx_Reg), Off_I);
-                        Add_Global_Decl (Ctx.E, TSym, Format_Data_Zero ("", TSym, "ptr", 8));
-                        Add_Global_Decl (Ctx.E, ISym, Format_Data_Item ("", ISym, "i32", ".i32 0", 4));
+                        Add_Global_Decl (Ctx.E, TSym, Format_Data_Zero ("", TSym, "ptr", Target_Ptr_Align (Ctx)));
+                        Add_Global_Decl (Ctx.E, ISym, Format_Data_Item ("", ISym, "i32", ".i32 0", Target_Scalar_Align (Ctx, 4)));
                         Emit_Inst (Ctx.E, TA & " = addr " & TSym);
-                        Emit_Inst (Ctx.E, "store.ptr " & To_String (Task_Ptr) & ", " & TA & ", align 8");
+                        Emit_Inst (Ctx.E, "store.ptr " & To_String (Task_Ptr) & ", " & TA & ", align " & Al_Ptr (Ctx));
                         Emit_Inst (Ctx.E, IA & " = addr " & ISym);
-                        Emit_Inst (Ctx.E, "store.i32 " & To_String (EIdx_Reg) & ", " & IA & ", align 4");
+                        Emit_Inst (Ctx.E, "store.i32 " & To_String (EIdx_Reg) & ", " & IA & ", align " & Al_I32 (Ctx));
                         Maybe_Spill_To_Frame (Ctx, Cap_Sl, Pair_A);
                         Renamed_Entry_Maps.Include (Ctx.Renamed_Entries, SK,
                           (Task_Sym      => To_Unbounded_String (Pair_A),
@@ -3000,10 +3000,10 @@ package body Cg_Stmt_Decls is
                               BF_P  : constant String := Next_Reg (Ctx.E, "eflbp");
                            begin
                               Add_Type_Decl (Ctx.E, Format_Agg_Type ("@__ada_ef_loc", "struct", "i64, i64, i32"));
-                              Emit_Entry_Alloca (Ctx.E, LR & " = alloca @__ada_ef_loc, align 8");
+                              Emit_Entry_Alloca (Ctx.E, LR & " = alloca @__ada_ef_loc, align " & Al_I64 (Ctx));
                               Maybe_Spill_To_Frame (Ctx, Cap_S, LR);
                               Emit_Inst (Ctx.E, BF_P & " = field_ptr @__ada_ef_loc, " & LR & ", 2");
-                              Emit_Inst (Ctx.E, "store.i32 " & To_String (Cur_Base32) & ", " & BF_P & ", align 4");
+                              Emit_Inst (Ctx.E, "store.i32 " & To_String (Cur_Base32) & ", " & BF_P & ", align " & Al_I32 (Ctx));
                               Loc_EF_Reg         := To_Unbounded_String (LR);
                               EI_E.Fam_Is_Local  := True;
                               EI_E.Fam_Owner     := Ctx.Cur_Subp_Key;
@@ -3017,9 +3017,9 @@ package body Cg_Stmt_Decls is
                               BSym : constant String := To_String (EI_E.Fam_Base_Sym);
                               BA   : constant String := Next_Reg (Ctx.E, "efbd");
                            begin
-                              Add_Global_Decl (Ctx.E, BSym, Format_Data_Item (EF_Link, BSym, "i32", ".i32 0", 4));
+                              Add_Global_Decl (Ctx.E, BSym, Format_Data_Item (EF_Link, BSym, "i32", ".i32 0", Target_Scalar_Align (Ctx, 4)));
                               Emit_Inst (Ctx.E, BA & " = addr " & BSym);
-                              Emit_Inst (Ctx.E, "store.i32 " & To_String (Cur_Base32) & ", " & BA & ", align 4");
+                              Emit_Inst (Ctx.E, "store.i32 " & To_String (Cur_Base32) & ", " & BA & ", align " & Al_I32 (Ctx));
                            end;
                         end if;
                      end if;
@@ -3115,17 +3115,17 @@ package body Cg_Stmt_Decls is
                                     HP_L : constant String := Next_Reg (Ctx.E, "eflhp");
                                  begin
                                     Emit_Inst (Ctx.E, LP_L & " = field_ptr @__ada_ef_loc, " & To_String (Loc_EF_Reg) & ", 0");
-                                    Emit_Inst (Ctx.E, "store.i64 " & To_String (Lo64_E) & ", " & LP_L & ", align 8");
+                                    Emit_Inst (Ctx.E, "store.i64 " & To_String (Lo64_E) & ", " & LP_L & ", align " & Al_I64 (Ctx));
                                     Emit_Inst (Ctx.E, HP_L & " = field_ptr @__ada_ef_loc, " & To_String (Loc_EF_Reg) & ", 1");
-                                    Emit_Inst (Ctx.E, "store.i64 " & To_String (Hi64_E) & ", " & HP_L & ", align 8");
+                                    Emit_Inst (Ctx.E, "store.i64 " & To_String (Hi64_E) & ", " & HP_L & ", align " & Al_I64 (Ctx));
                                  end;
                               end if;
-                              Add_Global_Decl (Ctx.E, LSym, Format_Data_Item (EF_Link, LSym, "i64", ".i64 0", 8));
-                              Add_Global_Decl (Ctx.E, HSym, Format_Data_Item (EF_Link, HSym, "i64", ".i64 -1", 8));
+                              Add_Global_Decl (Ctx.E, LSym, Format_Data_Item (EF_Link, LSym, "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
+                              Add_Global_Decl (Ctx.E, HSym, Format_Data_Item (EF_Link, HSym, "i64", ".i64 -1", Target_Scalar_Align (Ctx, 8)));
                               Emit_Inst (Ctx.E, LA & " = addr " & LSym);
-                              Emit_Inst (Ctx.E, "store.i64 " & To_String (Lo64_E) & ", " & LA & ", align 8");
+                              Emit_Inst (Ctx.E, "store.i64 " & To_String (Lo64_E) & ", " & LA & ", align " & Al_I64 (Ctx));
                               Emit_Inst (Ctx.E, HA & " = addr " & HSym);
-                              Emit_Inst (Ctx.E, "store.i64 " & To_String (Hi64_E) & ", " & HA & ", align 8");
+                              Emit_Inst (Ctx.E, "store.i64 " & To_String (Hi64_E) & ", " & HA & ", align " & Al_I64 (Ctx));
                               Emit_Inst (Ctx.E, Ge & " = cmp_ge_s.i64 " & To_String (Hi64_E) & ", " & To_String (Lo64_E));
                               Emit_Inst (Ctx.E, Df & " = sub.i64 " & To_String (Hi64_E) & ", " & To_String (Lo64_E));
                               Emit_Inst (Ctx.E, BigD & " = cmp_ge_u.i64 " & Df & ", 1048576");
@@ -3180,9 +3180,9 @@ package body Cg_Stmt_Decls is
                         MK_N  : constant Unsigned_32 := Inst_Tagged_Key (TK_E, To_String (Ctx.Gen_Inst_Tag) & "_efn");
                         Cap_N : constant Natural := Lookup_Captured_Slot (Ctx, MK_N);
                      begin
-                        Emit_Entry_Alloca (Ctx.E, Loc_N & " = alloca i32, align 4");
+                        Emit_Entry_Alloca (Ctx.E, Loc_N & " = alloca i32, align " & Al_I32 (Ctx));
                         Maybe_Spill_To_Frame (Ctx, Cap_N, Loc_N);
-                        Emit_Inst (Ctx.E, "store.i32 " & Tot & ", " & Loc_N & ", align 4");
+                        Emit_Inst (Ctx.E, "store.i32 " & Tot & ", " & Loc_N & ", align " & Al_I32 (Ctx));
                         TI_E.Dyn_Is_Local  := True;
                         TI_E.Dyn_Owner     := Ctx.Cur_Subp_Key;
                         TI_E.Dyn_Cap_Slot  := Cap_N;
@@ -3191,9 +3191,9 @@ package body Cg_Stmt_Decls is
                      end;
                   end if;
                   if NSym'Length > 0 then
-                     Add_Global_Decl (Ctx.E, NSym, Format_Data_Item (EF_Link, NSym, "i32", ".i32 1", 4));
+                     Add_Global_Decl (Ctx.E, NSym, Format_Data_Item (EF_Link, NSym, "i32", ".i32 1", Target_Scalar_Align (Ctx, 4)));
                      Emit_Inst (Ctx.E, NA & " = addr " & NSym);
-                     Emit_Inst (Ctx.E, "store.i32 " & Tot & ", " & NA & ", align 4");
+                     Emit_Inst (Ctx.E, "store.i32 " & Tot & ", " & NA & ", align " & Al_I32 (Ctx));
                   end if;
                end;
             end if;
@@ -3220,14 +3220,14 @@ package body Cg_Stmt_Decls is
                   Resolve_Global_Object_Sym (Ctx, Can_Id, Is_Global, Export_All, GSym_U, Link_U);
                   VInfo.Pir_Type := To_Unbounded_String ("ptr");
                   VInfo.Ada_Type := TS;
-                  VInfo.Align    := 8;
+                  VInfo.Align    := Target_Ptr_Align (Ctx);
                   if Use_Stack_Disp then
                      declare
                         Reg : constant String := Next_Reg (Ctx.E, "t_" & Sanitize_Ident (Sym_Name (Src)) & "_");
                      begin
-                        Emit_Entry_Alloca (Ctx.E, Reg & " = alloca ptr, align 8");
+                        Emit_Entry_Alloca (Ctx.E, Reg & " = alloca ptr, align " & Al_Ptr (Ctx));
                         Emit_Display_Push_Slot (Ctx, To_String (GSym_U), Reg, "th");
-                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & Reg & ", align 8");
+                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & Reg & ", align " & Al_Ptr (Ctx));
                         VInfo.Kind          := VK_Local_Alloca;
                         VInfo.Pir_Name      := To_Unbounded_String (Reg);
                         VInfo.Owner_Subp    := Ctx.Cur_Subp_Key;
@@ -3236,9 +3236,9 @@ package body Cg_Stmt_Decls is
                      end;
                   elsif Use_Heap_Disp then
                      declare
-                        GA : constant String := Emit_Display_Alloc_Push (Ctx, To_String (GSym_U), 8, "th");
+                        GA : constant String := Emit_Display_Alloc_Push (Ctx, To_String (GSym_U), Target_Ptr_Bytes (Ctx), "th");
                      begin
-                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & GA & ", align 8");
+                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & GA & ", align " & Al_Ptr (Ctx));
                         VInfo.Kind           := VK_Global;
                         VInfo.Is_Display_Sym := True;
                         VInfo.Pir_Name       := GSym_U;
@@ -3249,9 +3249,9 @@ package body Cg_Stmt_Decls is
                         GA : constant String := Next_Reg (Ctx.E, "tga");
                      begin
                         Add_Global_Decl (Ctx.E, To_String (GSym_U),
-                          Format_Data_Zero (To_String (Link_U), To_String (GSym_U), "ptr", 8));
+                          Format_Data_Zero (To_String (Link_U), To_String (GSym_U), "ptr", Target_Ptr_Align (Ctx)));
                         Emit_Inst (Ctx.E, GA & " = addr " & To_String (GSym_U));
-                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & GA & ", align 8");
+                        Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & GA & ", align " & Al_Ptr (Ctx));
                         VInfo.Kind       := VK_Global;
                         VInfo.Pir_Name   := GSym_U;
                         VInfo.Owner_Subp := 0;
@@ -3263,13 +3263,13 @@ package body Cg_Stmt_Decls is
                declare
                   Reg : constant String := Next_Reg (Ctx.E, "t_" & Sanitize_Ident (Sym_Name (Src)) & "_");
                begin
-                  Emit_Entry_Alloca (Ctx.E, Reg & " = alloca ptr, align 8");
-                  Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & Reg & ", align 8");
+                  Emit_Entry_Alloca (Ctx.E, Reg & " = alloca ptr, align " & Al_Ptr (Ctx));
+                  Emit_Inst (Ctx.E, "store.ptr " & TH & ", " & Reg & ", align " & Al_Ptr (Ctx));
                   VInfo.Kind          := VK_Local_Alloca;
                   VInfo.Pir_Name      := To_Unbounded_String (Reg);
                   VInfo.Pir_Type      := To_Unbounded_String ("ptr");
                   VInfo.Ada_Type      := TS;
-                  VInfo.Align         := 8;
+                  VInfo.Align         := Target_Ptr_Align (Ctx);
                   VInfo.Owner_Subp    := Ctx.Cur_Subp_Key;
                   VInfo.Captured_Slot := Lookup_Captured_Slot (Ctx, Key);
                   Var_Maps.Include (Ctx.Vars, Key, VInfo);

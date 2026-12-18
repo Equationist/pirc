@@ -215,8 +215,15 @@ static bool xt_is_already_zext_subword(const XtISelCtx *c, const PirOperand *op,
         case PIR_OP_CMP_LT_S: case PIR_OP_CMP_LE_S: case PIR_OP_CMP_GT_S: case PIR_OP_CMP_GE_S:
         case PIR_OP_CMP_LT_U: case PIR_OP_CMP_LE_U: case PIR_OP_CMP_GT_U: case PIR_OP_CMP_GE_U:
             return true;
-        case PIR_OP_ZEXT:
-            return xt_val_width(d->operands[0].type) <= w;
+        case PIR_OP_ZEXT: {
+            uint8_t sw = xt_val_width(d->operands[0].type);
+            if (sw > w) return false;
+            if (sw < 4u && pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len,
+                                                          d->results[0], sw)) {
+                return false;
+            }
+            return true;
+        }
         case PIR_OP_AND:
             if (d->operands[1].kind == PIR_OPER_IMM_INT &&
                 pir_isel_eval_imm_u32(&d->operands[1]) <= mask) {
@@ -237,11 +244,21 @@ static bool xt_is_already_zext_subword(const XtISelCtx *c, const PirOperand *op,
 
 static bool xt_is_already_sext_subword(const XtISelCtx *c, const PirOperand *op, uint8_t w) {
     if (w != 1u && w != 2u) return false;
-    if (op->kind != PIR_OPER_VAL || !c->val_def_inst || !c->load_signed_ext) return false;
+    if (op->kind != PIR_OPER_VAL || !c->val_def_inst) return false;
     PirInstId diid = c->val_def_inst[op->u.val];
     if (diid == PIR_INVALID_ID) return false;
     const PirInst *d = &c->fn->insts.data[diid];
-    return d->op == PIR_OP_LOAD && c->load_signed_ext[diid] != 0u && xt_val_width(d->ty) == w;
+    if (d->op == PIR_OP_LOAD && c->load_signed_ext &&
+        c->load_signed_ext[diid] != 0u && xt_val_width(d->ty) == w) {
+        return true;
+    }
+    if (d->op == PIR_OP_CONST && d->operands[0].kind == PIR_OPER_IMM_INT) {
+        uint32_t cv = pir_isel_eval_imm_u32(&d->operands[0]);
+        uint32_t sx = (w == 1u) ? (uint32_t)(int32_t)(int8_t)cv
+                                : (uint32_t)(int32_t)(int16_t)cv;
+        return cv == sx;
+    }
+    return false;
 }
 
 static bool xt_resolve_mem_addr(const XtISelCtx *c, const PirOperand *ptr_op, uint8_t w,
@@ -323,7 +340,10 @@ static void xt_analyze_demand_and_ranges(XtISelCtx *c) {
     c->val_is_bool  = (uint8_t *)calloc((size_t)nv + 1u, sizeof(uint8_t));
     if (!c->val_demanded || !c->val_nonneg || !c->val_is_bool) abort();
 
-    /* 1. Forward pass for val_nonneg and val_is_bool. */
+    /* 1. Backward fixed-point demanded-bits analysis (needed before ZEXT range check). */
+    pir_isel_compute_demanded_bits32(fn, NULL, NULL, c->val_demanded);
+
+    /* 2. Forward pass for val_nonneg and val_is_bool. */
     for (uint32_t b = 0u; b < nb; ++b) {
         const PirBlock *blk = &fn->blocks.data[b];
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
@@ -341,9 +361,13 @@ static void xt_analyze_demand_and_ranges(XtISelCtx *c) {
                     }
                     break;
                 }
-                case PIR_OP_ZEXT:
-                    if (xt_val_width(inst->operands[0].type) < 4u) c->val_nonneg[rv] = 1u;
+                case PIR_OP_ZEXT: {
+                    uint8_t sw = xt_val_width(inst->operands[0].type);
+                    if (sw < 4u && !pir_isel_demanded_within_bytes(c->val_demanded, nv, rv, sw)) {
+                        c->val_nonneg[rv] = 1u;
+                    }
                     break;
+                }
                 case PIR_OP_LOAD:
                 case PIR_OP_ATOMIC_LOAD:
                     if (xt_val_width(inst->ty) < 4u && (!c->load_signed_ext || !c->load_signed_ext[iid])) {
@@ -363,9 +387,15 @@ static void xt_analyze_demand_and_ranges(XtISelCtx *c) {
                 }
                 case PIR_OP_SHR: {
                     uint32_t sh = 0u;
-                    if (xt_eval_const_u32(c, &inst->operands[1], &sh) && (sh & 31u) >= 1u) {
+                    uint8_t w = xt_val_width(inst->ty);
+                    uint32_t bits = (uint32_t)w * 8u;
+                    if (w < 4u) {
                         c->val_nonneg[rv] = 1u;
-                        if ((sh & 31u) == 31u) c->val_is_bool[rv] = 1u;
+                    }
+                    if (xt_eval_const_u32(c, &inst->operands[1], &sh)) {
+                        uint32_t eff = sh & (bits - 1u);
+                        if (eff >= 1u) c->val_nonneg[rv] = 1u;
+                        if (eff == bits - 1u) c->val_is_bool[rv] = 1u;
                     }
                     break;
                 }
@@ -380,9 +410,6 @@ static void xt_analyze_demand_and_ranges(XtISelCtx *c) {
             }
         }
     }
-
-    /* 2. Backward fixed-point demanded-bits analysis. */
-    pir_isel_compute_demanded_bits32(fn, NULL, NULL, c->val_demanded);
 }
 
 static bool xt_is_loop_inv_op(const XtISelCtx *c, const PirOperand *op, uint32_t loop_blk) {
@@ -819,14 +846,16 @@ static void xt_analyze_fusion(XtISelCtx *c) {
             PirInstId iid = blk->insts.data[j];
             const PirInst *inst = &fn->insts.data[iid];
 
+            /* Fuse sext(load.i16) -> hardware l16si. Xtensa has no l8si, so keep
+             * load.i8 as l8ui and let PIR_OP_SEXT handle sign-extension (and dead-sext
+             * elision based on the SEXT result's demanded bits). */
             if (inst->op == PIR_OP_SEXT && inst->operand_count == 1u &&
                 inst->operands[0].kind == PIR_OPER_VAL) {
                 PirValueId lv = inst->operands[0].u.val;
                 PirInstId liid = c->val_def_inst[lv];
                 if (liid != PIR_INVALID_ID && c->val_uses[lv] == 1u && !c->is_fusion_root[liid]) {
                     const PirInst *ld = &fn->insts.data[liid];
-                    if (ld->op == PIR_OP_LOAD &&
-                        (ld->ty.u.scalar == PIR_SCALAR_I8 || ld->ty.u.scalar == PIR_SCALAR_I16)) {
+                    if (ld->op == PIR_OP_LOAD && ld->ty.u.scalar == PIR_SCALAR_I16) {
                         uint8_t lw = xt_val_width(ld->ty);
                         if (ld->align == 0u || ld->align >= lw) {
                             c->load_signed_ext[liid] = 1u;
@@ -1663,11 +1692,6 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
                 }
             } else {
                 bool is_s = (c->load_signed_ext && c->load_signed_ext[iid] != 0u);
-                if (w == 1u && is_s &&
-                    pir_isel_demanded_within_bytes(c->val_demanded, c->fn->values.len,
-                                                   inst->results[0], 1u)) {
-                    is_s = false;
-                }
                 uint32_t slot = UINT32_MAX;
                 const PirOperand *base_op = &inst->operands[0];
                 int64_t disp = 0;
@@ -2117,11 +2141,16 @@ static void isel_inst(XtISelCtx *c, PirInstId iid, const PirInst *inst) {
 
         case PIR_OP_ATOMIC_RMW: {
             MVReg dst = c->val_vreg[inst->results[0]];
+            uint8_t w = xt_val_width(inst->ty);
             MVReg ptr = mat_op(c, &inst->operands[0], loc);
-            MVReg val = mat_op(c, &inst->operands[1], loc);
-            MInst ar = minst_make_3(MI_RV32_ATOMIC_RMW, xt_val_width(inst->ty), loc,
+            bool is_s_rmw = (inst->rmw_op == PIR_RMW_MIN_S || inst->rmw_op == PIR_RMW_MAX_S);
+            bool is_u_rmw = (inst->rmw_op == PIR_RMW_MIN_U || inst->rmw_op == PIR_RMW_MAX_U);
+            MVReg val = (is_s_rmw || is_u_rmw) ? mat_ext(c, &inst->operands[1], w, is_s_rmw, loc)
+                                               : mat_op(c, &inst->operands[1], loc);
+            MInst ar = minst_make_3(MI_RV32_ATOMIC_RMW, w, loc,
                 mop_vreg_def_ec(dst), mop_vreg_use(ptr), mop_vreg_use(val));
             ar.aux_id      = (uint32_t)inst->rmw_op;
+            ar.is_signed   = is_s_rmw;
             ar.is_volatile = true;
             emit(c, ar);
             return;

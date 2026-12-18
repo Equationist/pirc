@@ -230,8 +230,8 @@ package body Cg_Expr_Arrays is
       Res.Data_Ptr   := V.Reg;
       Res.Ada_Type   := V.Ada_Type;
       Res.Elem_Type  := TI.Elem_Type;
-      Res.Elem_Size  := Elem_Storage_Size (ETI);
-      Res.Elem_Align := Elem_Storage_Align (ETI);
+      Res.Elem_Size  := Elem_Storage_Size (Ctx, ETI);
+      Res.Elem_Align := Elem_Storage_Align (Ctx, ETI);
       Res.NDims      := ND;
       for D_I in 1 .. ND loop
          Get_Array_Dim_Bounds (Ctx, V, D_I, Res.Firsts (D_I), Res.Lasts (D_I));
@@ -741,10 +741,10 @@ package body Cg_Expr_Arrays is
                               L64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (RL), To_String (RT), Base_IT));
                               H64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (RH), To_String (RT), Base_IT));
                               -- Cache Pass-1 choice range so Pass 2 does NOT re-evaluate side effects
-                              Save_Scalar_Slot (Ctx, To_String (L64), "i64", 8, SR.Lo_Ptr, SR.Is_Global);
-                              Save_Scalar_Slot (Ctx, To_String (H64), "i64", 8, SR.Hi_Ptr, SR.Is_Global);
+                              Save_Scalar_Slot (Ctx, To_String (L64), "i64", Target_Scalar_Align (Ctx, 8), SR.Lo_Ptr, SR.Is_Global);
+                              Save_Scalar_Slot (Ctx, To_String (H64), "i64", Target_Scalar_Align (Ctx, 8), SR.Hi_Ptr, SR.Is_Global);
                               SR.Pir_Type   := To_Unbounded_String ("i64");
-                              SR.Align      := 8;
+                              SR.Align      := Target_Scalar_Align (Ctx, 8);
                               SR.Owner_Subp := Ctx.Cur_Subp_Key;
                               Saved_Range_Maps.Include (Ctx.Saved_Type_Ranges, Tree_Key (Ch), SR);
                               U32_Vecs.Append (Rng_Keys, Tree_Key (Ch));
@@ -920,10 +920,10 @@ package body Cg_Expr_Arrays is
                                     Emit_Discrete_Range (Ctx, D (AS_DISCRETE_RANGE, Ch), RT, RL, RH);
                                     L64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (RL), To_String (RT), B_IT));
                                     H64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, To_String (RH), To_String (RT), B_IT));
-                                    Save_Scalar_Slot (Ctx, To_String (L64), "i64", 8, SR.Lo_Ptr, SR.Is_Global);
-                                    Save_Scalar_Slot (Ctx, To_String (H64), "i64", 8, SR.Hi_Ptr, SR.Is_Global);
+                                    Save_Scalar_Slot (Ctx, To_String (L64), "i64", Target_Scalar_Align (Ctx, 8), SR.Lo_Ptr, SR.Is_Global);
+                                    Save_Scalar_Slot (Ctx, To_String (H64), "i64", Target_Scalar_Align (Ctx, 8), SR.Hi_Ptr, SR.Is_Global);
                                     SR.Pir_Type   := To_Unbounded_String ("i64");
-                                    SR.Align      := 8;
+                                    SR.Align      := Target_Scalar_Align (Ctx, 8);
                                     SR.Owner_Subp := Ctx.Cur_Subp_Key;
                                     Saved_Range_Maps.Include (Ctx.Saved_Type_Ranges, Tree_Key (Ch), SR);
                                     U32_Vecs.Append (Rng_Keys, Tree_Key (Ch));
@@ -1476,20 +1476,21 @@ package body Cg_Expr_Arrays is
       Align    : Natural := 8;
       Bit_Off  : String := "")
    is
-      P0 : constant String := Next_Reg (Ctx.E, "adp0");
-      Al : constant String := Img (Max_Nat (1, Min_Nat (8, Align)));
+      P0     : constant String := Next_Reg (Ctx.E, "adp0");
+      Al_P   : constant String := Img (Max_Nat (1, Min_Nat (Target_Ptr_Align (Ctx), Align)));
+      Al_I64 : constant String := Img (Max_Nat (1, Min_Nat (Target_Scalar_Align (Ctx, 8), Align)));
    begin
       Emit_Inst (Ctx.E, P0 & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", 0");
-      Emit_Inst (Ctx.E, "store.ptr " & Data_Ptr & ", " & P0 & ", align " & Al);
+      Emit_Inst (Ctx.E, "store.ptr " & Data_Ptr & ", " & P0 & ", align " & Al_P);
       for D_Idx in 1 .. Min_Nat (ND, Max_Array_Dims) loop
          declare
             FP : constant String := Next_Reg (Ctx.E, "adfp");
             LP : constant String := Next_Reg (Ctx.E, "adlp");
          begin
             Emit_Inst (Ctx.E, FP & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", " & Img (2 * D_Idx - 1));
-            Emit_Inst (Ctx.E, "store.i64 " & To_String (Firsts (D_Idx)) & ", " & FP & ", align " & Al);
+            Emit_Inst (Ctx.E, "store.i64 " & To_String (Firsts (D_Idx)) & ", " & FP & ", align " & Al_I64);
             Emit_Inst (Ctx.E, LP & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", " & Img (2 * D_Idx));
-            Emit_Inst (Ctx.E, "store.i64 " & To_String (Lasts (D_Idx)) & ", " & LP & ", align " & Al);
+            Emit_Inst (Ctx.E, "store.i64 " & To_String (Lasts (D_Idx)) & ", " & LP & ", align " & Al_I64);
          end;
       end loop;
       if Desc_Ty = "@__ada_arr_desc" then
@@ -1498,7 +1499,7 @@ package body Cg_Expr_Arrays is
             B_V : constant String := A83_Strings.Sel_Str (Bit_Off'Length > 0, Bit_Off, "0");
          begin
             Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_arr_desc, " & Desc_Ptr & ", " & Img (2 * Max_Array_Dims + 1));
-            Emit_Inst (Ctx.E, "store.i64 " & B_V & ", " & BP & ", align " & Al);
+            Emit_Inst (Ctx.E, "store.i64 " & B_V & ", " & BP & ", align " & Al_I64);
          end;
       end if;
    end Emit_Store_Arr_Desc;
@@ -1512,15 +1513,16 @@ package body Cg_Expr_Arrays is
       Align        : Natural := 8;
       Load_Bit_Off : Boolean := False)
    is
-      DTI : constant Type_Info := Get_Type_Info (Ctx, Des_T);
-      ETI : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
-      ND  : constant Natural := Max_Nat (1, Min_Nat (DTI.NDims, Max_Array_Dims));
-      P0  : constant String := Next_Reg (Ctx.E, "adp");
-      D0  : constant String := Next_Reg (Ctx.E, "add");
-      Al  : constant String := Img (Max_Nat (1, Min_Nat (8, Align)));
+      DTI    : constant Type_Info := Get_Type_Info (Ctx, Des_T);
+      ETI    : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
+      ND     : constant Natural := Max_Nat (1, Min_Nat (DTI.NDims, Max_Array_Dims));
+      P0     : constant String := Next_Reg (Ctx.E, "adp");
+      D0     : constant String := Next_Reg (Ctx.E, "add");
+      Al_P   : constant String := Img (Max_Nat (1, Min_Nat (Target_Ptr_Align (Ctx), Align)));
+      Al_I64 : constant String := Img (Max_Nat (1, Min_Nat (Target_Scalar_Align (Ctx, 8), Align)));
    begin
       Emit_Inst (Ctx.E, P0 & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", 0");
-      Emit_Inst (Ctx.E, D0 & " = load.ptr " & P0 & ", align " & Al);
+      Emit_Inst (Ctx.E, D0 & " = load.ptr " & P0 & ", align " & Al_P);
       Out_Val.Kind          := EK_Slice;
       Out_Val.Reg           := To_Unbounded_String (D0);
       Out_Val.Pir_Type      := To_Unbounded_String ("ptr");
@@ -1541,9 +1543,9 @@ package body Cg_Expr_Arrays is
             LV : constant String := Next_Reg (Ctx.E, "adlv");
          begin
             Emit_Inst (Ctx.E, FP & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", " & Img (2 * D_Idx - 1));
-            Emit_Inst (Ctx.E, FV & " = load.i64 " & FP & ", align " & Al);
+            Emit_Inst (Ctx.E, FV & " = load.i64 " & FP & ", align " & Al_I64);
             Emit_Inst (Ctx.E, LP & " = field_ptr " & Desc_Ty & ", " & Desc_Ptr & ", " & Img (2 * D_Idx));
-            Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align " & Al);
+            Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align " & Al_I64);
             Out_Val.First_Regs (D_Idx) := To_Unbounded_String (FV);
             Out_Val.Last_Regs (D_Idx)  := To_Unbounded_String (LV);
          end;
@@ -1554,7 +1556,7 @@ package body Cg_Expr_Arrays is
             BV : constant String := Next_Reg (Ctx.E, "adbo");
          begin
             Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_arr_desc, " & Desc_Ptr & ", " & Img (2 * Max_Array_Dims + 1));
-            Emit_Inst (Ctx.E, BV & " = load.i64 " & BP & ", align " & Al);
+            Emit_Inst (Ctx.E, BV & " = load.i64 " & BP & ", align " & Al_I64);
             Out_Val.Bit_Idx_Reg := To_Unbounded_String (BV);
          end;
       end if;

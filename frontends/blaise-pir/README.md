@@ -1,6 +1,6 @@
 # `blaise-pir` — Zero-Upstream-Edits Blaise `ICodeGen` → PIR v1.0.0 Backend
 
-`blaise-pir` compiles modern Object Pascal (**Blaise**) source code by linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend (`TLexer`, `TParser`, `TSemanticAnalyser`, `TUnitLoader`) and implementing Blaise's **`blaise.codegen.ICodeGen`** backend adapter interface (`docs/design.adoc#63-backend-adapter-interface`) to emit **PIR v1.0.0 HIR**, handing the resulting module to `pirc` for HIR/LIR verification, optimization, sanitizer interpretation, or native code generation across all `pirc` targets.
+`blaise-pir` compiles modern Object Pascal (**Blaise**) source code by linking directly against an unmodified, self-hosted upstream [Blaise](https://github.com/graemeg/blaise) compiler frontend (`TLexer`, `TParser`, `TSemanticAnalyser`, `TUnitLoader`) and implementing Blaise's **`blaise.codegen.ICodeGen`** backend adapter interface (`docs/design.adoc#63-backend-adapter-interface`) to emit **PIR v1.0.0 HIR**, handing the resulting module to `pirc` for HIR/LIR verification, optimization, sanitizer interpretation, or native code generation across 64-bit little-endian `pirc` targets.
 
 ## Architecture: Staying in Sync with Upstream Blaise
 
@@ -31,7 +31,7 @@ make && make blaise-pir
 ./frontends/blaise-pir/bin/blaise-pir -O2 tests/blaise/09_classes_and_oop.pas -o /tmp/oop_test
 /tmp/oop_test
 
-# Cross-compile to any pirc target (e.g., x86_64 macOS or RISC-V 64):
+# Cross-compile to any 64-bit little-endian pirc target (e.g., x86_64 macOS or RISC-V 64):
 ./frontends/blaise-pir/bin/blaise-pir --target=x86_64-apple-darwin -O2 tests/blaise/13_exceptions.pas -o /tmp/exc_x64
 ./frontends/blaise-pir/bin/blaise-pir --target=riscv64-unknown-linux-gnu -O2 -S tests/blaise/01_arith_and_bits.pas -o /tmp/01_rv64.s
 
@@ -68,5 +68,6 @@ make test-blaise
 
 ## Scope Notes
 
+- **Target limitation:** Requires a **64-bit little-endian** target (`x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `mips64el`, `loongarch64`, `wasm64`), matching upstream Blaise's 64-bit ABI and runtime object/string/dynamic-array layouts; 32-bit, 16-bit/8-bit, and big-endian targets are rejected with a diagnostic.
 - Supports Blaise scalar types (`Int8`..`Int64`, `Byte`/`UInt16`..`UInt64`, `Boolean`, `Float32`/`Float64`, `Pointer`/`PChar`), UTF-8 ARC strings and `Format`, static/dynamic/open arrays, `record` & `packed record` with methods/properties/operator overloading and managed-field ARC, enums, small & jumbo (256-bit) sets, classes (ARC, constructors, `Destroy`, `AfterConstruction`, single inheritance, `virtual`/`override`, `inherited`, properties, `static` members, `is`/`as`, `[Weak]`, attributes), zero-GUID interfaces (`Supports`, itab dispatch), reified generics (classes, records, interfaces, functions, methods), procedural pointers, `of object` method pointers, `reference to` closures & arrow lambdas (including per-iteration block-scoped capture), `try`/`except`/`on`/`finally`/`raise` (including Blaise's upstream `SysUtils` unit), C `external` + `varargs`, and multi-unit compilation (`uses`, `initialization`/`finalization`).
 - Pure `assembler; nostackframe; asm ... end;` routines lower directly to PIR §4.4 `naked` procedures with `.asm "..."`; inline `asm ... end` statements inside regular SSA procedures are rejected with a clear diagnostic because PIR v1.0.0 omits constraint-string inline assembly inside SSA blocks (`docs/PIR.md` §1.3).

@@ -310,7 +310,7 @@ static void emit_inst(void *vctx, const MFunc *mf, const MInst *ins) {
             const char *d = gp_name(rd);
             const char *sname = ins->ops[1].u.sym.name;
             int64_t off = ins->ops[1].u.sym.offset;
-            if (ins->ops[1].u.sym.is_tls) {
+            if (ins->ops[1].u.sym.is_tls && pir_target_has_native_tls(target)) {
                 MPReg tp = pick_tmp(rd, T2_SP);
                 uint32_t seq = ctx->local_lbl_seq++;
                 fprintf(out, "\tmrc p15, 0, %s, c13, c0, 3\n", gp_name(tp));

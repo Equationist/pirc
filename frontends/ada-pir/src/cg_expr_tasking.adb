@@ -57,7 +57,7 @@ package body Cg_Expr_Tasking is
                         declare
                            LP : constant String := Next_Reg (Ctx.E, "tfl");
                         begin
-                           Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align 8");
+                           Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align " & Al_Ptr (Ctx));
                            return LP;
                         end;
                      end if;
@@ -89,7 +89,7 @@ package body Cg_Expr_Tasking is
                   declare
                      DV : constant String := Next_Reg (Ctx.E, "tnev");
                   begin
-                     Emit_Inst (Ctx.E, DV & " = load.i32 " & To_String (Loc_DP) & ", align 4");
+                     Emit_Inst (Ctx.E, DV & " = load.i32 " & To_String (Loc_DP) & ", align " & Al_I32 (Ctx));
                      NE_Arg := To_Unbounded_String (DV);
                   end;
                elsif Length (TI.Dyn_Entries_Sym) > 0 then
@@ -99,12 +99,12 @@ package body Cg_Expr_Tasking is
                      DV   : constant String := Next_Reg (Ctx.E, "tnev");
                   begin
                      if TI.Dyn_Entries_Exp then
-                        Add_Global_Decl (Ctx.E, DSym, Format_Extern_Data (DSym, "i32", 4));
+                        Add_Global_Decl (Ctx.E, DSym, Format_Extern_Data (DSym, "i32", Target_Scalar_Align (Ctx, 4)));
                      else
-                        Add_Global_Decl (Ctx.E, DSym, Format_Data_Item ("", DSym, "i32", ".i32 " & Img (TI.Num_Entries), 4));
+                        Add_Global_Decl (Ctx.E, DSym, Format_Data_Item ("", DSym, "i32", ".i32 " & Img (TI.Num_Entries), Target_Scalar_Align (Ctx, 4)));
                      end if;
                      Emit_Inst (Ctx.E, DA & " = addr " & DSym);
-                     Emit_Inst (Ctx.E, DV & " = load.i32 " & DA & ", align 4");
+                     Emit_Inst (Ctx.E, DV & " = load.i32 " & DA & ", align " & Al_I32 (Ctx));
                      NE_Arg := To_Unbounded_String (DV);
                   end;
                end if;
@@ -236,7 +236,7 @@ package body Cg_Expr_Tasking is
          begin
             Add_Type_Decl (Ctx.E, Format_Agg_Type ("@__ada_ef_loc", "struct", "i64, i64, i32"));
             Emit_Inst (Ctx.E, BP & " = field_ptr @__ada_ef_loc, " & To_String (Loc_Fam_P) & ", 2");
-            Emit_Inst (Ctx.E, BV & " = load.i32 " & BP & ", align 4");
+            Emit_Inst (Ctx.E, BV & " = load.i32 " & BP & ", align " & Al_I32 (Ctx));
             Base_R := To_Unbounded_String (BV);
          end;
       elsif Length (EI.Fam_Base_Sym) > 0 then
@@ -246,12 +246,12 @@ package body Cg_Expr_Tasking is
             BV   : constant String := Next_Reg (Ctx.E, "efbv");
          begin
             if EI.Fam_Exported then
-               Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i32", 4));
+               Add_Global_Decl (Ctx.E, BSym, Format_Extern_Data (BSym, "i32", Target_Scalar_Align (Ctx, 4)));
             else
-               Add_Global_Decl (Ctx.E, BSym, Format_Data_Item ("", BSym, "i32", ".i32 " & Img (EI.Base_Idx), 4));
+               Add_Global_Decl (Ctx.E, BSym, Format_Data_Item ("", BSym, "i32", ".i32 " & Img (EI.Base_Idx), Target_Scalar_Align (Ctx, 4)));
             end if;
             Emit_Inst (Ctx.E, BA & " = addr " & BSym);
-            Emit_Inst (Ctx.E, BV & " = load.i32 " & BA & ", align 4");
+            Emit_Inst (Ctx.E, BV & " = load.i32 " & BA & ", align " & Al_I32 (Ctx));
             Base_R := To_Unbounded_String (BV);
          end;
       else
@@ -288,9 +288,9 @@ package body Cg_Expr_Tasking is
                         HV : constant String := Next_Reg (Ctx.E, "efhv");
                      begin
                         Emit_Inst (Ctx.E, LP & " = field_ptr @__ada_ef_loc, " & To_String (Loc_Fam_P) & ", 0");
-                        Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align 8");
+                        Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align " & Al_I64 (Ctx));
                         Emit_Inst (Ctx.E, HP & " = field_ptr @__ada_ef_loc, " & To_String (Loc_Fam_P) & ", 1");
-                        Emit_Inst (Ctx.E, HV & " = load.i64 " & HP & ", align 8");
+                        Emit_Inst (Ctx.E, HV & " = load.i64 " & HP & ", align " & Al_I64 (Ctx));
                         Lo64 := To_Unbounded_String (LV);
                         Hi64 := To_Unbounded_String (HV);
                      end;
@@ -304,16 +304,16 @@ package body Cg_Expr_Tasking is
                         HV   : constant String := Next_Reg (Ctx.E, "efhv");
                      begin
                         if EI.Fam_Exported then
-                           Add_Global_Decl (Ctx.E, LSym, Format_Extern_Data (LSym, "i64", 8));
-                           Add_Global_Decl (Ctx.E, HSym, Format_Extern_Data (HSym, "i64", 8));
+                           Add_Global_Decl (Ctx.E, LSym, Format_Extern_Data (LSym, "i64", Target_Scalar_Align (Ctx, 8)));
+                           Add_Global_Decl (Ctx.E, HSym, Format_Extern_Data (HSym, "i64", Target_Scalar_Align (Ctx, 8)));
                         else
-                           Add_Global_Decl (Ctx.E, LSym, Format_Data_Item ("", LSym, "i64", ".i64 0", 8));
-                           Add_Global_Decl (Ctx.E, HSym, Format_Data_Item ("", HSym, "i64", ".i64 -1", 8));
+                           Add_Global_Decl (Ctx.E, LSym, Format_Data_Item ("", LSym, "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
+                           Add_Global_Decl (Ctx.E, HSym, Format_Data_Item ("", HSym, "i64", ".i64 -1", Target_Scalar_Align (Ctx, 8)));
                         end if;
                         Emit_Inst (Ctx.E, LA & " = addr " & LSym);
-                        Emit_Inst (Ctx.E, LV & " = load.i64 " & LA & ", align 8");
+                        Emit_Inst (Ctx.E, LV & " = load.i64 " & LA & ", align " & Al_I64 (Ctx));
                         Emit_Inst (Ctx.E, HA & " = addr " & HSym);
-                        Emit_Inst (Ctx.E, HV & " = load.i64 " & HA & ", align 8");
+                        Emit_Inst (Ctx.E, HV & " = load.i64 " & HA & ", align " & Al_I64 (Ctx));
                         Lo64 := To_Unbounded_String (LV);
                         Hi64 := To_Unbounded_String (HV);
                      end;

@@ -50,9 +50,9 @@ Each bridge links directly against unmodified upstream compiler sources (zero up
 - **Nim** ([`frontends/nim-pir/`](./frontends/nim-pir/)) — [`nim-lang/Nim`](https://github.com/nim-lang/Nim)
 - **C2** ([`frontends/c2-pir/`](./frontends/c2-pir/)) — [`c2lang/c2compiler`](https://github.com/c2lang/c2compiler)
 - **C3** ([`frontends/c3-pir/`](./frontends/c3-pir/)) — [`c3lang/c3c`](https://github.com/c3lang/c3c)
-- **Hare** ([`frontends/hare-pir/`](./frontends/hare-pir/)) — [`harec`](https://git.sr.ht/~sircmpwn/harec) (zero QBE)
+- **Hare** ([`frontends/hare-pir/`](./frontends/hare-pir/)) — [`harec`](https://git.sr.ht/~sircmpwn/harec) (zero QBE; 64-bit little-endian targets only)
 - **V** ([`frontends/v-pir/`](./frontends/v-pir/)) — [`vlang/v`](https://github.com/vlang/v) (SSA → PIR)
-- **Blaise (Object Pascal)** ([`frontends/blaise-pir/`](./frontends/blaise-pir/)) — [`graemeg/blaise`](https://github.com/graemeg/blaise) (`ICodeGen` → PIR)
+- **Blaise (Object Pascal)** ([`frontends/blaise-pir/`](./frontends/blaise-pir/)) — [`graemeg/blaise`](https://github.com/graemeg/blaise) (`ICodeGen` → PIR; 64-bit little-endian targets only)
 - **FreePascal (`fpc`)** ([`frontends/fpc-pir/`](./frontends/fpc-pir/)) — [`freepascal.org/fpc/source`](https://gitlab.com/freepascal.org/fpc/source) (zero-binary `pirboot` bootstrap, `pass_2` → PIR)
 - **FreeBASIC (`fbc`)** ([`frontends/fbc-pir/`](./frontends/fbc-pir/)) — [`freebasic/fbc`](https://github.com/freebasic/fbc) (`IR_VTBL` → PIR)
 

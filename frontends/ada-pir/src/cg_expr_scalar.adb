@@ -908,9 +908,9 @@ package body Cg_Expr_Scalar is
                                  AR   : constant String := Next_Reg (Ctx.E, "bfrpa");
                                  LP   : constant String := Next_Reg (Ctx.E, "bfrpp");
                               begin
-                                 Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", 8));
+                                 Add_Global_Decl (Ctx.E, GSym, Format_Extern_Data (GSym, "ptr", Target_Ptr_Align (Ctx)));
                                  Emit_Inst (Ctx.E, AR & " = addr " & GSym);
-                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align 8");
+                                 Emit_Inst (Ctx.E, LP & " = load.ptr " & AR & ", align " & Al_Ptr (Ctx));
                                  Found        := True;
                                  Rec_Ptr      := To_Unbounded_String (LP);
                                  FE           := Field_Maps.Element (Ctx.Fields, CK_X);
@@ -1088,13 +1088,14 @@ package body Cg_Expr_Scalar is
          Cur_R := To_Unbounded_String (Emit_Bit_Load_Typed (Ctx, To_String (Tgt.Dst_Ptr), To_String (Tgt.Bit_Idx_Reg), To_String (Tgt.Inner_Pir)));
       else
          declare
-            R : constant String := Next_Reg (Ctx.E, "stld");
+            R  : constant String := Next_Reg (Ctx.E, "stld");
+            Al : constant Natural := Max_Nat (1, Min_Nat (Tgt.Inner_Al, Target_Align_For_Type (Ctx, To_String (Tgt.Inner_Pir))));
          begin
             if Tgt.Is_Shared then
-               Emit_Inst (Ctx.E, R & " = load." & To_String (Tgt.Inner_Pir) & " " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Tgt.Inner_Al) & " [volatile]");
+               Emit_Inst (Ctx.E, R & " = load." & To_String (Tgt.Inner_Pir) & " " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Al) & " [volatile]");
                Emit_Inst (Ctx.E, "fence [seq_cst]");
             else
-               Emit_Inst (Ctx.E, R & " = load." & To_String (Tgt.Inner_Pir) & " " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Tgt.Inner_Al));
+               Emit_Inst (Ctx.E, R & " = load." & To_String (Tgt.Inner_Pir) & " " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Al));
             end if;
             Cur_R := To_Unbounded_String (Emit_Mem_Decode_Scalar (Ctx, R, To_String (Tgt.Inner_Pir), Tgt.Inner_T));
          end;
@@ -1178,13 +1179,14 @@ package body Cg_Expr_Scalar is
          else
             declare
                Enc_R : constant String := Emit_Mem_Encode_Scalar (Ctx, To_String (Fin_R), To_String (Tgt.Inner_Pir), Tgt.Inner_T);
+               Al    : constant Natural := Max_Nat (1, Min_Nat (Tgt.Inner_Al, Target_Align_For_Type (Ctx, To_String (Tgt.Inner_Pir))));
             begin
                if Tgt.Is_Shared then
                   Emit_Inst (Ctx.E, "fence [seq_cst]");
-                  Emit_Inst (Ctx.E, "store." & To_String (Tgt.Inner_Pir) & " " & Enc_R & ", " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Tgt.Inner_Al) & " [volatile]");
+                  Emit_Inst (Ctx.E, "store." & To_String (Tgt.Inner_Pir) & " " & Enc_R & ", " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Al) & " [volatile]");
                   Emit_Inst (Ctx.E, "fence [seq_cst]");
                else
-                  Emit_Inst (Ctx.E, "store." & To_String (Tgt.Inner_Pir) & " " & Enc_R & ", " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Tgt.Inner_Al));
+                  Emit_Inst (Ctx.E, "store." & To_String (Tgt.Inner_Pir) & " " & Enc_R & ", " & To_String (Tgt.Dst_Ptr) & ", align " & Img (Al));
                end if;
             end;
          end if;
@@ -1217,7 +1219,7 @@ package body Cg_Expr_Scalar is
       Dst_Ptr  : String;
       Align    : Natural)
    is
-      Eff_Al : constant Natural := Max_Nat (1, Align);
+      Eff_Al : constant Natural := Max_Nat (1, Min_Nat (Align, Target_Align_For_Type (Ctx, Pir_Type)));
       Stored : constant String := Emit_Mem_Encode_Scalar (Ctx, Val_Reg, Pir_Type, Ada_Type);
    begin
       Emit_Inst (Ctx.E, "store." & Pir_Type & " " & Stored & ", " & Dst_Ptr & ", align " & Img (Eff_Al));

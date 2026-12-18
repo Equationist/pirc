@@ -201,7 +201,7 @@ package body Cg_Expr_Attr is
                   pragma Unreferenced (Cnt);
                   Emit_Inst (Ctx.E, PA & " = addr " & To_String (PS));
                   Emit_Inst (Ctx.E, PE & " = elem_ptr ptr, " & PA & ", " & Idx64);
-                  Emit_Inst (Ctx.E, SP & " = load.ptr " & PE & ", align 8");
+                  Emit_Inst (Ctx.E, SP & " = load.ptr " & PE & ", align " & Al_Ptr (Ctx));
                   Emit_Call_Or_Invoke (Ctx, "@__ada_cstr_len", SP, "i32", SL, Nounwind => True);
                   Res.Kind := EK_Slice; Res.Reg := To_Unbounded_String (SP);
                   Res.Pir_Type := To_Unbounded_String ("ptr");
@@ -316,8 +316,8 @@ package body Cg_Expr_Attr is
          begin
             if not Has_Symbol (Ctx.E, PS) then
                Add_Data_Decl (Ctx.E, PS,
-                 ".rodata " & PS & ", align 8" & ASCII.LF &
-                 "    .zero 8" & ASCII.LF &
+                 ".rodata " & PS & ", align " & Al_Ptr (Ctx) & ASCII.LF &
+                 "    .zero " & Img (Target_Ptr_Bytes (Ctx)) & ASCII.LF &
                  ".enddata");
             end if;
             Ptrs_Sym := To_Unbounded_String (PS);
@@ -331,7 +331,7 @@ package body Cg_Expr_Attr is
          Lits : SEQ_TYPE := LIST (D (SM_LITERAL_S, BE));
          Lit  : TREE;
          Idx  : Natural := 0;
-         PBuf : Unbounded_String := To_Unbounded_String (".rodata " & PS & ", align 8" & ASCII.LF);
+         PBuf : Unbounded_String := To_Unbounded_String (".rodata " & PS & ", align " & Al_Ptr (Ctx) & ASCII.LF);
       begin
          Ptrs_Sym := To_Unbounded_String (PS);
          Count := 0;
@@ -576,7 +576,7 @@ package body Cg_Expr_Attr is
       Align       : Natural) return Expr_Val
    is
       ETI          : constant Type_Info := Get_Type_Info (Ctx, PTI.Elem_Type);
-      ESz          : constant Natural := Elem_Storage_Size (ETI);
+      ESz          : constant Natural := Elem_Storage_Size (Ctx, ETI);
       ND           : constant Natural := Max_Nat (1, Min_Nat (PTI.NDims, Max_Array_Dims));
       Fs, Ls       : Str_Array_4;
       Tot64, Byt64 : Unbounded_String;
@@ -1172,7 +1172,7 @@ package body Cg_Expr_Attr is
                   else
                      declare
                         ETI   : constant Type_Info := Get_Type_Info (Ctx, PTI.Elem_Type);
-                        EBits : constant Integer_64 := Integer_64 (Elem_Storage_Size (ETI)) * 8;
+                        EBits : constant Integer_64 := Integer_64 (Elem_Storage_Size (Ctx, ETI)) * 8;
                      begin
                         if EBits > 0 and then N_Tot > Integer_64'Last / EBits then
                            Ovf_B := True;
@@ -1411,7 +1411,7 @@ package body Cg_Expr_Attr is
                   UP : constant String := Emit_Captured_Slot_Ptr (Ctx, V_A.Owner_Subp, V_A.Captured_Slot);
                   LP : constant String := Next_Reg (Ctx.E, "uap");
                begin
-                  Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align 8");
+                  Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align " & Al_Ptr (Ctx));
                   Emit_Inst (Ctx.E, R & " = ptrtoint.i64 " & LP);
                   return Make_Attr_Scalar (R, "i64", ET, 8);
                end;
@@ -2164,7 +2164,7 @@ package body Cg_Expr_Attr is
                   TH : constant String := Next_Reg (Ctx.E, "ath");
                begin
                   Emit_Null_Check (Ctx, To_String (TReg));
-                  Emit_Inst (Ctx.E, TH & " = load.ptr " & To_String (TReg) & ", align 8");
+                  Emit_Inst (Ctx.E, TH & " = load.ptr " & To_String (TReg) & ", align " & Al_Ptr (Ctx));
                   TReg := To_Unbounded_String (TH);
                end;
             end if;

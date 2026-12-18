@@ -2771,6 +2771,8 @@ static bool t1_emit_function_pass(T1EncCtx *ctx, const MFunc *mf,
                 MPReg fv = is_csel ? sel->ops[4].u.preg : sel->ops[3].u.preg;
                 if ((ins->op == MI_T2_XOR || ins->op == MI_T2_OR || ins->op == MI_T2_AND ||
                      ins->op == MI_T2_ADD || ins->op == MI_T2_SUB) &&
+                    ins->aux_id == 0u && ins->op_count == 3u &&
+                    ins->ops[0].kind == MOP_PREG && ins->ops[1].kind == MOP_PREG && ins->ops[2].kind == MOP_PREG &&
                     is_lo(ins->ops[0].u.preg) && is_lo(ins->ops[1].u.preg) && is_lo(ins->ops[2].u.preg) &&
                     is_lo(d) && is_lo(c) &&
                     ins->ops[0].u.preg != d && ins->ops[0].u.preg != c &&

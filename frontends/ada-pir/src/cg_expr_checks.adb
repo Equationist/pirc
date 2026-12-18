@@ -51,7 +51,7 @@ package body Cg_Expr_Checks is
                declare
                   LP : constant String := Next_Reg (Ctx.E, Prefix);
                begin
-                  Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align 8");
+                  Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align " & Al_Ptr (Ctx));
                   return LP;
                end;
             end if;
@@ -185,8 +185,8 @@ package body Cg_Expr_Checks is
                      LP : constant String := Next_Reg (Ctx.E, "ssup");
                      LV : constant String := Next_Reg (Ctx.E, "ssul");
                   begin
-                     Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align 8");
-                     Emit_Inst (Ctx.E, LV & " = load." & To_String (SE.Pir_Type) & " " & LP & ", align " & Img (Max_Nat (1, SE.Align)));
+                     Emit_Inst (Ctx.E, LP & " = load.ptr " & UP & ", align " & Al_Ptr (Ctx));
+                     Emit_Inst (Ctx.E, LV & " = load." & To_String (SE.Pir_Type) & " " & LP & ", align " & Img (Max_Nat (1, Min_Nat (SE.Align, Target_Align_For_Type (Ctx, To_String (SE.Pir_Type))))));
                      Loc_Res.Kind     := EK_Scalar;
                      Loc_Res.Reg      := To_Unbounded_String (LV);
                      Loc_Res.Pir_Type := SE.Pir_Type;
@@ -210,17 +210,18 @@ package body Cg_Expr_Checks is
       Align   : Natural;
       Is_Glob : Boolean) return String
    is
-      V : constant String := Next_Reg (Ctx.E, "svl");
+      V  : constant String := Next_Reg (Ctx.E, "svl");
+      Al : constant Natural := Max_Nat (1, Min_Nat (Align, Target_Align_For_Type (Ctx, Pir_Ty)));
    begin
       if Is_Glob then
          declare
             A : constant String := Next_Reg (Ctx.E, "sva");
          begin
             Emit_Inst (Ctx.E, A & " = addr " & Ptr_Str);
-            Emit_Inst (Ctx.E, V & " = load." & Pir_Ty & " " & A & ", align " & Img (Max_Nat (1, Align)));
+            Emit_Inst (Ctx.E, V & " = load." & Pir_Ty & " " & A & ", align " & Img (Al));
          end;
       else
-         Emit_Inst (Ctx.E, V & " = load." & Pir_Ty & " " & Ptr_Str & ", align " & Img (Max_Nat (1, Align)));
+         Emit_Inst (Ctx.E, V & " = load." & Pir_Ty & " " & Ptr_Str & ", align " & Img (Al));
       end if;
       return V;
    end Load_Saved_Slot;
@@ -233,7 +234,7 @@ package body Cg_Expr_Checks is
       Ptr_Out     : out Unbounded_String;
       Is_Glob_Out : out Boolean)
    is
-      Al : constant Natural := Max_Nat (1, Align);
+      Al : constant Natural := Max_Nat (1, Min_Nat (Align, Target_Align_For_Type (Ctx, Pir_Ty)));
    begin
       if Ctx.Cur_Subp_Key = 0 then
          declare
@@ -389,7 +390,7 @@ package body Cg_Expr_Checks is
       FP_S : constant String := Next_Reg (Ctx.E, Prefix);
    begin
       Emit_Inst (Ctx.E, FP_S & " = field_ptr " & To_String (SI_F.Frame_Type) & ", " & To_String (Ctx.Cur_Frame_Reg) & ", " & Img (Cap_Slot));
-      Emit_Inst (Ctx.E, "store.ptr " & Val_Ptr & ", " & FP_S & ", align 8");
+      Emit_Inst (Ctx.E, "store.ptr " & Val_Ptr & ", " & FP_S & ", align " & Al_Ptr (Ctx));
    end Emit_Capture_To_Frame_Slot;
 
    procedure Emit_Load_Range_Pair
@@ -660,7 +661,7 @@ package body Cg_Expr_Checks is
             end if;
             W64 := To_Unbounded_String (Emit_Widen_To_I64 (Ctx, LV_I, PT_I, DT_I));
             Emit_Inst (Ctx.E, EP_I & " = elem_ptr i64, " & Base_Ptr & ", " & Img (I - 1));
-            Emit_Inst (Ctx.E, "store.i64 " & To_String (W64) & ", " & EP_I & ", align 8");
+            Emit_Inst (Ctx.E, "store.i64 " & To_String (W64) & ", " & EP_I & ", align " & Al_I64 (Ctx));
          end;
       end loop;
    end Emit_Store_Disc_Array;
@@ -815,7 +816,7 @@ package body Cg_Expr_Checks is
                         declare
                            Pair : constant String := Next_Reg (Ctx.E, "srlp");
                         begin
-                           Emit_Inst (Ctx.E, Pair & " = load.ptr " & FP & ", align 8");
+                           Emit_Inst (Ctx.E, Pair & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                            Emit_Load_Range_Pair (Ctx, Pair, PT, Al, "srl", Loc_Lo, Loc_Hi);
                            Loc_PT := Cand.Pir_Type;
                            return True;
@@ -913,10 +914,10 @@ package body Cg_Expr_Checks is
          LV    : constant String := Next_Reg (Ctx.E, "sdxv");
          Arr_N : constant Natural := Max_Nat (8, Max_Nat (Disc_Idx, Count_Record_Discs (Ctx, Rec_Type)));
       begin
-         Add_Global_Decl (Ctx.E, Sym, Format_Extern_Data (Sym, "array(" & Img (Arr_N) & ", i64)", 8));
+         Add_Global_Decl (Ctx.E, Sym, Format_Extern_Data (Sym, "array(" & Img (Arr_N) & ", i64)", Target_Scalar_Align (Ctx, 8)));
          Emit_Inst (Ctx.E, GA & " = addr " & Sym);
          Emit_Inst (Ctx.E, EP & " = elem_ptr i64, " & GA & ", " & Img (Disc_Idx - 1));
-         Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align 8");
+         Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align " & Al_I64 (Ctx));
          Loc_Out := To_Unbounded_String (LV);
          return True;
       end Load_Ext_Disc;
@@ -957,9 +958,9 @@ package body Cg_Expr_Checks is
                            EP  : constant String := Next_Reg (Ctx.E, "sdle");
                            LV  : constant String := Next_Reg (Ctx.E, "sdlv");
                         begin
-                           Emit_Inst (Ctx.E, Arr & " = load.ptr " & FP & ", align 8");
+                           Emit_Inst (Ctx.E, Arr & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                            Emit_Inst (Ctx.E, EP & " = elem_ptr i64, " & Arr & ", " & Img (Disc_Idx - 1));
-                           Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align 8");
+                           Emit_Inst (Ctx.E, LV & " = load.i64 " & EP & ", align " & Al_I64 (Ctx));
                            Loc_Out := To_Unbounded_String (LV);
                            return True;
                         end;
@@ -1163,7 +1164,7 @@ package body Cg_Expr_Checks is
             declare
                GA : constant String := Next_Reg (Ctx.E, "vsdga");
             begin
-               Add_Global_Decl (Ctx.E, Exp_Sym, Format_Data_Zero ("export", Exp_Sym, "array(" & Img (Arr_N) & ", i64)", 8));
+               Add_Global_Decl (Ctx.E, Exp_Sym, Format_Data_Zero ("export", Exp_Sym, "array(" & Img (Arr_N) & ", i64)", Target_Scalar_Align (Ctx, 8)));
                Emit_Inst (Ctx.E, GA & " = addr " & Exp_Sym);
                Emit_Store_Disc_Array (Ctx, GA, SD, DTs, Is_Glob => True, Prefix => "vsdep");
                SD.Ext_Arr_Sym := To_Unbounded_String (Exp_Sym);
@@ -1178,7 +1179,7 @@ package body Cg_Expr_Checks is
                declare
                   Arr : constant String := Next_Reg (Ctx.E, "vsdar");
                begin
-                  Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align 8");
+                  Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align " & Al_I64 (Ctx));
                   Emit_Store_Disc_Array (Ctx, Arr, SD, DTs, Is_Glob => False, Prefix => "vsdep");
                   Emit_Capture_To_Frame_Slot (Ctx, CS, Arr, "vsdcf");
                   SD.Cap_Slot := CS;
@@ -1314,7 +1315,7 @@ package body Cg_Expr_Checks is
             begin
                if SD.Is_Global and then Length (SD.Ext_Arr_Sym) = 0 then
                   Collect_Record_Disc_Types (Ctx, RT, DTs);
-                  Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", 8));
+                  Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", Target_Scalar_Align (Ctx, 8)));
                   Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                   Emit_Store_Disc_Array (Ctx, GA, SD, DTs, Is_Glob => True, Prefix => "isd");
                   SD.Ext_Arr_Sym := To_Unbounded_String (Sym);
@@ -1536,7 +1537,7 @@ package body Cg_Expr_Checks is
                         SR.Ext_Pair_Sym := To_Unbounded_String ("@ada_vsr__" & QNm);
                         SR.Pir_Type     := To_Unbounded_String (Sel_Str (Is_D, "i64", To_String (TI.Pir_Type)));
                         if Is_D then
-                           SR.Align := 8;
+                           SR.Align := Target_Scalar_Align (Ctx, 8);
                         else
                            SR.Align := Max_Nat (1, TI.Align);
                         end if;
@@ -1578,7 +1579,7 @@ package body Cg_Expr_Checks is
                                  SR.Ext_Pair_Sym := To_Unbounded_String ("@ada_vsr__" & QNm);
                                  SR.Pir_Type     := To_Unbounded_String (Sel_Str (Is_D, "i64", To_String (TI.Pir_Type)));
                                  if Is_D then
-                                    SR.Align := 8;
+                                    SR.Align := Target_Scalar_Align (Ctx, 8);
                                  else
                                     SR.Align := Max_Nat (1, TI.Align);
                                  end if;
@@ -1597,7 +1598,7 @@ package body Cg_Expr_Checks is
                                        begin
                                           SR.Ext_Pair_Sym := To_Unbounded_String ("@ada_vsr__" & QNm & "__d" & Img (D_I));
                                           SR.Pir_Type     := To_Unbounded_String ("i64");
-                                          SR.Align        := 8;
+                                          SR.Align        := Target_Scalar_Align (Ctx, 8);
                                           SR.Is_Global    := True;
                                           Overlay_Range (Inst_Tagged_Key (Tree_Key (IT_R), Tag), SR);
                                        end;
@@ -2201,9 +2202,9 @@ package body Cg_Expr_Checks is
                   Bad : constant String := Next_Reg (Ctx.E, "acbd");
                begin
                   Emit_Inst (Ctx.E, FP & " = field_ptr @__ada_arr_desc, " & Rec_Ptr & ", " & Img (2 * Dim - 1));
-                  Emit_Inst (Ctx.E, FV & " = load.i64 " & FP & ", align 8");
+                  Emit_Inst (Ctx.E, FV & " = load.i64 " & FP & ", align " & Al_I64 (Ctx));
                   Emit_Inst (Ctx.E, LP & " = field_ptr @__ada_arr_desc, " & Rec_Ptr & ", " & Img (2 * Dim));
-                  Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align 8");
+                  Emit_Inst (Ctx.E, LV & " = load.i64 " & LP & ", align " & Al_I64 (Ctx));
                   Emit_Index_Bounds (Ctx, Idx_T, TF, TL);
                   Emit_Inst (Ctx.E, CF & " = cmp_ne.i64 " & FV & ", " & To_String (TF));
                   Emit_Inst (Ctx.E, CL & " = cmp_ne.i64 " & LV & ", " & To_String (TL));
@@ -2515,9 +2516,9 @@ package body Cg_Expr_Checks is
                      if Found_SR then
                         Loc_VL.Kind := EK_Scalar; Loc_VL.Pir_Type := SR_PT; Loc_VL.Ada_Type := T_Node;
                         if To_String (SR_PT) = "f32" then
-                           Loc_VL.Align := 4;
+                           Loc_VL.Align := Target_Scalar_Align (Ctx, 4);
                         else
-                           Loc_VL.Align := 8;
+                           Loc_VL.Align := Target_Scalar_Align (Ctx, 8);
                         end if;
                         Loc_VL.Reg  := L0;
                         Loc_VH.Kind := EK_Scalar; Loc_VH.Pir_Type := SR_PT; Loc_VH.Ada_Type := T_Node; Loc_VH.Align := Loc_VL.Align;
@@ -2670,7 +2671,7 @@ package body Cg_Expr_Checks is
                            Sym : constant String := "@ada_sd__" & Qualified_Ada_Name (SN_R);
                            GA  : constant String := Next_Reg (Ctx.E, "sdga");
                         begin
-                           Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", 8));
+                           Add_Global_Decl (Ctx.E, Sym, Format_Data_Zero ("export", Sym, "array(" & Img (Arr_N) & ", i64)", Target_Scalar_Align (Ctx, 8)));
                            Emit_Inst (Ctx.E, GA & " = addr " & Sym);
                            Emit_Store_Disc_Array (Ctx, GA, SD, Disc_Ada_Ts, Is_Glob => True, Prefix => "sdeg");
                            SD.Ext_Arr_Sym := To_Unbounded_String (Sym);
@@ -2688,7 +2689,7 @@ package body Cg_Expr_Checks is
                   declare
                      Arr : constant String := Next_Reg (Ctx.E, "sdar");
                   begin
-                     Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align 8");
+                     Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Arr_N) & ", i64), align " & Al_I64 (Ctx));
                      Emit_Store_Disc_Array (Ctx, Arr, SD, Disc_Ada_Ts, Is_Glob => False, Prefix => "sdep");
                      Emit_Capture_To_Frame_Slot (Ctx, CS, Arr, "sdcf");
                      SD.Cap_Slot := CS;
@@ -3519,7 +3520,7 @@ package body Cg_Expr_Checks is
                                  CP : constant String := Next_Reg (Ctx.E, "ccp");
                                  CV : constant String := Next_Reg (Ctx.E, "ccv");
                               begin
-                                 Emit_Inst (Ctx.E, CP & " = load.ptr " & FP & ", align 8");
+                                 Emit_Inst (Ctx.E, CP & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                                  Emit_Inst (Ctx.E, CV & " = load.i8 " & CP & ", align 1");
                                  return CV;
                               end;

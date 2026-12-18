@@ -111,6 +111,9 @@ fn query_pirc_target_info(pirc_path string, requested_target string) !PirTargetI
 
 // pir_target_info_to_v_target maps authoritative pirc target metadata to V's pref.Target.
 fn pir_target_info_to_v_target(tinfo PirTargetInfo) !pref.Target {
+	if tinfo.ptr_bytes != 4 && tinfo.ptr_bytes != 8 {
+		return error('v-pir: V frontend requires a 32-bit or 64-bit target (got `${tinfo.triple}`: ${tinfo.ptr_bytes}-byte pointers)')
+	}
 	v_arch := match tinfo.arch {
 		'x86_64' { 'amd64' }
 		'aarch64' { 'arm64' }

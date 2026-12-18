@@ -346,8 +346,8 @@ package body Cg_Expr_Composite is
       Check_Base_Bounds : Boolean := True)
    is
       ETI    : constant Type_Info := Get_Type_Info (Ctx, ATI.Elem_Type);
-      EAl    : constant Natural := Elem_Storage_Align (ETI);
-      ESz    : constant Natural := Elem_Storage_Size (ETI);
+      EAl    : constant Natural := Elem_Storage_Align (Ctx, ETI);
+      ESz    : constant Natural := Elem_Storage_Size (Ctx, ETI);
       ND_A   : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
       Byt    : Unbounded_String;
       Loc_Fs : Str_Array_4;
@@ -373,7 +373,7 @@ package body Cg_Expr_Composite is
       end loop;
       Emit_Array_Byte_Size_I64 (Ctx, Loc_Fs, Loc_Ls, ND_A, ESz, Loc_T, Byt, Is_Bit_Packed => ATI.Is_Bit_Packed);
       Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Emit_Clamp_Alloc_Size_I64 (Ctx, To_String (Byt), EAl, "da"), "ptr", Loc_DP);
-      Emit_Store_Arr_Desc (Ctx, Desc_Ptr, To_String (Loc_DP), Loc_Fs, Loc_Ls, ND_A, Align => Max_Nat (1, Min_Nat (8, Desc_Al)));
+      Emit_Store_Arr_Desc (Ctx, Desc_Ptr, To_String (Loc_DP), Loc_Fs, Loc_Ls, ND_A, Align => Max_Nat (1, Min_Nat (Target_Arr_Desc_Align (Ctx), Desc_Al)));
       Firsts := Loc_Fs;
       Lasts  := Loc_Ls;
       Tot64  := Loc_T;
@@ -484,15 +484,15 @@ package body Cg_Expr_Composite is
          declare
             ETI   : constant Type_Info := Get_Type_Info (Ctx, CTI_Top.Elem_Type);
             Is_DE : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-            EAl   : constant Natural := Elem_Storage_Align (ETI);
-            ESz   : constant Natural := Elem_Storage_Size (ETI);
+            EAl   : constant Natural := Elem_Storage_Align (Ctx, ETI);
+            ESz   : constant Natural := Elem_Storage_Size (Ctx, ETI);
             DataP : Unbounded_String;
             Tot64 : Unbounded_String;
          begin
             On_Dyn_Arr (Ctx, Elem_Ptr, Elem_Type, CTI_Top, Max_Align, DataP, Tot64);
             if Is_DE or else Type_Has_Dyn_Arr (Ctx, CTI_Top.Elem_Type) then
                Walk_Array_Elems (To_String (DataP), To_String (Tot64), CTI_Top.Elem_Type, ESz,
-                 Natural (Sel_Int (Is_DE, 8, Integer (EAl))), Prefix & "a");
+                 Natural (Sel_Int (Is_DE, Integer (Target_Arr_Desc_Align (Ctx)), Integer (EAl))), Prefix & "a");
             end if;
          end;
       elsif CTI_Top.Kind = TK_Record then
@@ -506,7 +506,7 @@ package body Cg_Expr_Composite is
       elsif CTI_Top.Kind = TK_Constrained_Array and then not CTI_Top.Is_Dynamic then
          declare
             ETI         : constant Type_Info := Get_Type_Info (Ctx, CTI_Top.Elem_Type);
-            ESz         : constant Natural := Elem_Storage_Size (ETI);
+            ESz         : constant Natural := Elem_Storage_Size (Ctx, ETI);
             Total_Elems : Integer_64;
             St_Ok       : Boolean;
          begin
@@ -541,10 +541,10 @@ package body Cg_Expr_Composite is
          Tot64_Out    : out Unbounded_String)
       is
          ETI  : constant Type_Info := Get_Type_Info (C, ATI.Elem_Type);
-         EAl  : constant Natural := Elem_Storage_Align (ETI);
-         ESz  : constant Natural := Elem_Storage_Size (ETI);
+         EAl  : constant Natural := Elem_Storage_Align (C, ETI);
+         ESz  : constant Natural := Elem_Storage_Size (C, ETI);
          ND_A : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
-         DAl  : constant Natural := Max_Nat (1, Min_Nat (8, Desc_Al));
+         DAl  : constant Natural := Max_Nat (1, Min_Nat (Target_Ptr_Align (C), Desc_Al));
          Orig : Expr_Val;
          Byt  : Unbounded_String;
          NewP : Unbounded_String;
@@ -586,10 +586,10 @@ package body Cg_Expr_Composite is
          Tot64_Out    : out Unbounded_String)
       is
          ETI     : constant Type_Info := Get_Type_Info (C, ATI.Elem_Type);
-         EAl     : constant Natural := Elem_Storage_Align (ETI);
-         ESz     : constant Natural := Elem_Storage_Size (ETI);
+         EAl     : constant Natural := Elem_Storage_Align (C, ETI);
+         ESz     : constant Natural := Elem_Storage_Size (C, ETI);
          ND_A    : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
-         DAl     : constant Natural := Max_Nat (1, Min_Nat (8, Desc_Al));
+         DAl     : constant Natural := Max_Nat (1, Min_Nat (Target_Ptr_Align (C), Desc_Al));
          Bnd_Ptr : constant String := Next_Reg (C.E, "bsbp");
          Bnd_Sz  : constant String := Img (Long_Integer (ND_A * 16));
          Desc_V  : Expr_Val;
@@ -598,16 +598,16 @@ package body Cg_Expr_Composite is
          Loc_DP  : Unbounded_String;
          Dummy   : Unbounded_String;
       begin
-         Emit_Inst (C.E, Bnd_Ptr & " = ptr_add.i64 " & Arr_Desc_Ptr & ", 8 [inbounds]");
+         Emit_Inst (C.E, Bnd_Ptr & " = field_ptr @__ada_arr_desc, " & Arr_Desc_Ptr & ", 1");
          if Is_Write then
-            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => DAl);
+            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => Desc_Al);
             Emit_Array_Byte_Size_I64 (C, Desc_V.First_Regs, Desc_V.Last_Regs, ND_A, ESz, Loc_Tot, Byt, Is_Bit_Packed => ATI.Is_Bit_Packed);
             Emit_Call_Or_Invoke (C, "@__ada_seq_write", File_Ptr & ", " & Bnd_Ptr & ", " & Bnd_Sz, "", Dummy);
             declare
                LP : constant String := Next_Reg (C.E, "bslp");
             begin
-               Emit_Entry_Alloca (C.E, LP & " = alloca i64, align 8");
-               Emit_Inst (C.E, "store.i64 " & To_String (Loc_Tot) & ", " & LP & ", align 8");
+               Emit_Entry_Alloca (C.E, LP & " = alloca i64, align " & Al_I64 (C));
+               Emit_Inst (C.E, "store.i64 " & To_String (Loc_Tot) & ", " & LP & ", align " & Al_I64 (C));
                Emit_Call_Or_Invoke (C, "@__ada_seq_write_framed_nd",
                  File_Ptr & ", " & To_String (Desc_V.Reg) & ", 1, " & LP & ", " & To_String (Byt), "", Dummy);
             end;
@@ -615,14 +615,14 @@ package body Cg_Expr_Composite is
             Data_Ptr_Out := Desc_V.Reg;
          else
             Emit_Call_Or_Invoke (C, "@__ada_seq_read", File_Ptr & ", " & Bnd_Ptr & ", " & Bnd_Sz, "", Dummy);
-            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => DAl);
+            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => Desc_Al);
             Emit_Array_Byte_Size_I64 (C, Desc_V.First_Regs, Desc_V.Last_Regs, ND_A, ESz, Loc_Tot, Byt, Is_Bit_Packed => ATI.Is_Bit_Packed);
             Emit_Call_Or_Invoke (C, "@__ada_alloc", Emit_Clamp_Alloc_Size_I64 (C, To_String (Byt), EAl, "bs"), "ptr", Loc_DP);
             declare
                LP : constant String := Next_Reg (C.E, "bslp");
             begin
-               Emit_Entry_Alloca (C.E, LP & " = alloca i64, align 8");
-               Emit_Inst (C.E, "store.i64 " & To_String (Loc_Tot) & ", " & LP & ", align 8");
+               Emit_Entry_Alloca (C.E, LP & " = alloca i64, align " & Al_I64 (C));
+               Emit_Inst (C.E, "store.i64 " & To_String (Loc_Tot) & ", " & LP & ", align " & Al_I64 (C));
                Emit_Call_Or_Invoke (C, "@__ada_seq_read_framed_nd",
                  File_Ptr & ", " & To_String (Loc_DP) & ", 1, " & LP & ", " & To_String (Byt), "", Dummy);
             end;
@@ -846,7 +846,7 @@ package body Cg_Expr_Composite is
             declare
                ETI       : constant Type_Info := Get_Type_Info (Ctx, CTI.Elem_Type);
                Is_DE     : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-               ESz       : constant Integer_64 := Integer_64 (Elem_Storage_Size (ETI));
+               ESz       : constant Integer_64 := Integer_64 (Elem_Storage_Size (Ctx, ETI));
                ND_A      : constant Natural := Max_Nat (1, Min_Nat (CTI.NDims, Max_Array_Dims));
                Tot_Max   : Integer_64 := 1;
                El_Extra  : Integer_64 := 0;
@@ -1065,9 +1065,9 @@ package body Cg_Expr_Composite is
          OldV : constant String := Next_Reg (C.E, "bfso");
          NewV : constant String := Next_Reg (C.E, "bfsn");
       begin
-         Emit_Inst (C.E, OldV & " = load.i64 " & Acc_Ptr & ", align 8");
+         Emit_Inst (C.E, OldV & " = load.i64 " & Acc_Ptr & ", align " & Al_I64 (C));
          Emit_Inst (C.E, NewV & " = add.i64 " & OldV & ", " & Delta_Reg);
-         Emit_Inst (C.E, "store.i64 " & NewV & ", " & Acc_Ptr & ", align 8");
+         Emit_Inst (C.E, "store.i64 " & NewV & ", " & Acc_Ptr & ", align " & Al_I64 (C));
       end Add_Acc;
 
       procedure Handle_Dyn_Arr
@@ -1080,9 +1080,9 @@ package body Cg_Expr_Composite is
          Tot64_Out    : out Unbounded_String)
       is
          ETI  : constant Type_Info := Get_Type_Info (C, ATI.Elem_Type);
-         ESz  : constant Natural := Elem_Storage_Size (ETI);
+         ESz  : constant Natural := Elem_Storage_Size (C, ETI);
          ND_A : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
-         DAl  : constant Natural := Max_Nat (1, Min_Nat (8, Desc_Al));
+         DAl  : constant Natural := Max_Nat (1, Min_Nat (Target_Arr_Desc_Align (C), Desc_Al));
          Desc : Expr_Val;
          Byt  : Unbounded_String;
       begin
@@ -1107,7 +1107,7 @@ package body Cg_Expr_Composite is
          if TI_X.Kind = TK_Constrained_Array and then TI_X.Is_Dynamic then
             declare
                ETI_X        : constant Type_Info := Get_Type_Info (Ctx, TI_X.Elem_Type);
-               ESz_X        : constant Natural := Elem_Storage_Size (ETI_X);
+               ESz_X        : constant Natural := Elem_Storage_Size (Ctx, ETI_X);
                ND_X         : constant Natural := Max_Nat (1, Min_Nat (TI_X.NDims, Max_Array_Dims));
                Fs, Ls       : Str_Array_4;
                Tot_X, Byt_X : Unbounded_String;
@@ -1247,10 +1247,10 @@ package body Cg_Expr_Composite is
          PtrR : constant String := Next_Reg (C.E, "bfp");
          NxtO : constant String := Next_Reg (C.E, "bfn");
       begin
-         Emit_Inst (C.E, CurO & " = load.i64 " & Off_Ptr & ", align 8");
+         Emit_Inst (C.E, CurO & " = load.i64 " & Off_Ptr & ", align " & Al_I64 (C));
          Emit_Inst (C.E, PtrR & " = ptr_add.i64 " & Flat_Buf & ", " & CurO & " [inbounds]");
          Emit_Inst (C.E, NxtO & " = add.i64 " & CurO & ", " & Bytes_Reg);
-         Emit_Inst (C.E, "store.i64 " & NxtO & ", " & Off_Ptr & ", align 8");
+         Emit_Inst (C.E, "store.i64 " & NxtO & ", " & Off_Ptr & ", align " & Al_I64 (C));
          Cur_Ptr_Out := To_Unbounded_String (PtrR);
       end Advance_Flat;
 
@@ -1264,10 +1264,10 @@ package body Cg_Expr_Composite is
          Tot64_Out    : out Unbounded_String)
       is
          ETI     : constant Type_Info := Get_Type_Info (C, ATI.Elem_Type);
-         EAl     : constant Natural := Elem_Storage_Align (ETI);
-         ESz     : constant Natural := Elem_Storage_Size (ETI);
+         EAl     : constant Natural := Elem_Storage_Align (C, ETI);
+         ESz     : constant Natural := Elem_Storage_Size (C, ETI);
          ND_A    : constant Natural := Max_Nat (1, Min_Nat (ATI.NDims, Max_Array_Dims));
-         DAl     : constant Natural := Max_Nat (1, Min_Nat (8, Desc_Al));
+         DAl     : constant Natural := Max_Nat (1, Min_Nat (Target_Ptr_Align (C), Desc_Al));
          Bnd_Ptr : constant String := Next_Reg (C.E, "bftb");
          Bnd_Sz  : constant String := Img (Long_Integer (ND_A * 16));
          FP_Bnd  : Unbounded_String;
@@ -1276,18 +1276,18 @@ package body Cg_Expr_Composite is
          Desc_V  : Expr_Val;
          Byt     : Unbounded_String;
       begin
-         Emit_Inst (C.E, Bnd_Ptr & " = ptr_add.i64 " & Arr_Desc_Ptr & ", 8 [inbounds]");
+         Emit_Inst (C.E, Bnd_Ptr & " = field_ptr @__ada_arr_desc, " & Arr_Desc_Ptr & ", 1");
          Advance_Flat (C, Bnd_Sz, FP_Bnd);
          if Is_Pack then
             Emit_Inst (C.E, "memcpy " & To_String (FP_Bnd) & ", " & Bnd_Ptr & ", " & Bnd_Sz & ", align 1");
-            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => DAl);
+            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => Desc_Al);
             Emit_Array_Byte_Size_I64 (C, Desc_V.First_Regs, Desc_V.Last_Regs, ND_A, ESz, Tot64_Out, Byt, Is_Bit_Packed => ATI.Is_Bit_Packed);
             Advance_Flat (C, To_String (Byt), FP_Dat);
             Emit_Inst (C.E, "memcpy " & To_String (FP_Dat) & ", " & To_String (Desc_V.Reg) & ", " & To_String (Byt) & ", align 1");
             Data_Ptr_Out := Desc_V.Reg;
          else
             Emit_Inst (C.E, "memcpy " & Bnd_Ptr & ", " & To_String (FP_Bnd) & ", " & Bnd_Sz & ", align 1");
-            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => DAl);
+            Emit_Unpack_Arr_Desc (C, Arr_Desc_Ptr, Arr_T, Desc_V, Align => Desc_Al);
             Emit_Array_Byte_Size_I64 (C, Desc_V.First_Regs, Desc_V.Last_Regs, ND_A, ESz, Tot64_Out, Byt, Is_Bit_Packed => ATI.Is_Bit_Packed);
             Advance_Flat (C, To_String (Byt), FP_Dat);
             Emit_Call_Or_Invoke (C, "@__ada_alloc", Emit_Clamp_Alloc_Size_I64 (C, To_String (Byt), EAl, "bft"), "ptr", Loc_DP);
@@ -1364,9 +1364,9 @@ package body Cg_Expr_Composite is
          declare
             ETI    : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
             Is_DE  : constant Boolean := ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic;
-            EAl    : constant Natural := Elem_Storage_Align (ETI);
+            EAl    : constant Natural := Elem_Storage_Align (Ctx, ETI);
             Mem_Al : constant Natural := Max_Nat (1, Min_Nat (Min_Nat (EAl, Max_Align), Src_Al));
-            ESz    : constant Natural := Elem_Storage_Size (ETI);
+            ESz    : constant Natural := Elem_Storage_Size (Ctx, ETI);
             ND     : constant Natural := Max_Nat (1, Min_Nat (Natural (Sel_Int (DTI.NDims > 0, Integer (DTI.NDims), 1)), Max_Array_Dims));
             SF, SL : Str_Array_4;
             Tot64  : Unbounded_String;
@@ -1864,7 +1864,7 @@ package body Cg_Expr_Composite is
                            elsif not Is_Void_Tree (Unw_V) and then KIND (Unw_V) = DN_STRING_LITERAL then
                               declare
                                  SV  : constant Expr_Val := Emit_Expr (Ctx, Unw_V, Dst_Type);
-                                 ESz : constant Natural := Elem_Storage_Size (ETI);
+                                 ESz : constant Natural := Elem_Storage_Size (Ctx, ETI);
                                  Byt : constant String := Next_Reg (Ctx.E, "sby");
                               begin
                                  -- P3-3.8 / P5-R4: Check multi-D string sub-aggregate length & unconstrained lower bound!
@@ -2474,7 +2474,7 @@ package body Cg_Expr_Composite is
       Sym : constant String := "@ada_erep_" & Tree_Key_Str (BT);
       EL  : SEQ_TYPE := LIST (D (SM_LITERAL_S, BT));
       Lit : TREE;
-      Buf : Unbounded_String := To_Unbounded_String (".rodata " & Sym & ", align 8" & ASCII.LF);
+      Buf : Unbounded_String := To_Unbounded_String (".rodata " & Sym & ", align " & Al_I64 (Ctx) & ASCII.LF);
       N   : Natural := 0;
    begin
       while not IS_EMPTY (EL) loop
@@ -2520,7 +2520,7 @@ package body Cg_Expr_Composite is
       Emit_Inst (Ctx.E, TA & " = addr " & To_String (Tbl));
       Emit_Inst (Ctx.E, Off & " = mul.i64 " & P64 & ", 8 [unsafe_s]");
       Emit_Inst (Ctx.E, EP & " = ptr_add.i64 " & TA & ", " & Off & " [inbounds]");
-      Emit_Inst (Ctx.E, RV & " = load.i64 " & EP & ", align 8");
+      Emit_Inst (Ctx.E, RV & " = load.i64 " & EP & ", align " & Al_I64 (Ctx));
       return RV;
    end Emit_Enum_Pos_To_Rep_I64;
 
@@ -2554,7 +2554,7 @@ package body Cg_Expr_Composite is
       Emit_Label (Ctx.E, L_B);
       Emit_Inst (Ctx.E, Off & " = mul.i64 " & IR & ", 8 [unsafe_s]");
       Emit_Inst (Ctx.E, EP & " = ptr_add.i64 " & TA & ", " & Off & " [inbounds]");
-      Emit_Inst (Ctx.E, CV & " = load.i64 " & EP & ", align 8");
+      Emit_Inst (Ctx.E, CV & " = load.i64 " & EP & ", align " & Al_I64 (Ctx));
       Emit_Inst (Ctx.E, Eq & " = cmp_eq.i64 " & CV & ", " & Rep_I64);
       Emit_Term (Ctx.E, "br " & Eq & ", " & L_D & "(" & IR & "), " & L_N);
       Emit_Label (Ctx.E, L_N);
@@ -3225,8 +3225,8 @@ package body Cg_Expr_Composite is
                         Emit_Unpack_Arr_Desc (Ctx, SP, SCT, SV, Align => Src_DAl);
                         declare
                            ETI_D : constant Type_Info := Get_Type_Info (Ctx, DCTI.Elem_Type);
-                           EAl_D : constant Natural := Elem_Storage_Align (ETI_D);
-                           ESz_D : constant Natural := Elem_Storage_Size (ETI_D);
+                           EAl_D : constant Natural := Elem_Storage_Align (Ctx, ETI_D);
+                           ESz_D : constant Natural := Elem_Storage_Size (Ctx, ETI_D);
                            ND_D  : constant Natural := Max_Nat (1, Min_Nat (DCTI.NDims, Max_Array_Dims));
                            T_D, B_D : Unbounded_String;
                            NP_D     : Unbounded_String;
@@ -3265,8 +3265,8 @@ package body Cg_Expr_Composite is
                               return;
                            end if;
                            declare
-                              SE_Sz : constant Natural := Elem_Storage_Size (SETI);
-                              DE_Sz : constant Natural := Elem_Storage_Size (DETI);
+                              SE_Sz : constant Natural := Elem_Storage_Size (Ctx, SETI);
+                              DE_Sz : constant Natural := Elem_Storage_Size (Ctx, DETI);
 
                               procedure On_El (C : Context; IR : String) is
                                  S_Off : constant String := Next_Reg (C.E, "rcso");
@@ -3288,9 +3288,9 @@ package body Cg_Expr_Composite is
                                        ND2 : constant Natural := Max_Nat (1, Min_Nat (DETI.NDims, Max_Array_Dims));
                                     begin
                                        Emit_Unpack_Arr_Desc (C, S_EP, SATI.Elem_Type, SV2, Align => Src_DAl);
-                                       Emit_Array_Byte_Size_I64 (C, SV2.First_Regs, SV2.Last_Regs, ND2, Elem_Storage_Size (ET2), T2, B2, Is_Bit_Packed => DETI.Is_Bit_Packed);
+                                       Emit_Array_Byte_Size_I64 (C, SV2.First_Regs, SV2.Last_Regs, ND2, Elem_Storage_Size (C, ET2), T2, B2, Is_Bit_Packed => DETI.Is_Bit_Packed);
                                        Emit_Call_Or_Invoke (C, "@__ada_alloc",
-                                         Emit_Clamp_Alloc_Size_I64 (C, To_String (B2), Elem_Storage_Align (ET2), "rc2"), "ptr", NP2);
+                                         Emit_Clamp_Alloc_Size_I64 (C, To_String (B2), Elem_Storage_Align (C, ET2), "rc2"), "ptr", NP2);
                                        Emit_Store_Arr_Desc (C, D_EP, To_String (NP2), SV2.First_Regs, SV2.Last_Regs, ND2, Align => Desc_Al);
                                     end;
                                  elsif DETI.Kind = TK_Constrained_Array and then not DETI.Is_Dynamic
@@ -3404,7 +3404,7 @@ package body Cg_Expr_Composite is
       RT  : constant TREE := Subst_Resolve_Type (Ctx, Dst_Type);
       BT  : constant TREE := Subst_Base_Type (Ctx, RT);
       DTI : constant Type_Info := Get_Type_Info (Ctx, RT);
-      Ptr_Al : constant Natural := Max_Nat (1, Min_Nat (8, Max_Align));
+      Ptr_Al : constant Natural := Max_Nat (1, Min_Nat (Target_Ptr_Align (Ctx), Max_Align));
    begin
       if Is_Void_Tree (RT) then
          return;

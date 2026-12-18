@@ -134,7 +134,7 @@ package body Cg_Expr_Alloc is
                      declare
                         LP : constant String := Next_Reg (Ctx.E, "pulp");
                      begin
-                        Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align 8");
+                        Emit_Inst (Ctx.E, LP & " = load.ptr " & SP & ", align " & Al_Ptr (Ctx));
                         return LP;
                      end;
                   end if;
@@ -147,9 +147,9 @@ package body Cg_Expr_Alloc is
          UP   : constant String := Next_Reg (Ctx.E, "pup");
       begin
          if PI.Is_Lib_Pool then
-            Add_Global_Decl (Ctx.E, PSym, Format_Extern_Data (PSym, "i64", 8));
+            Add_Global_Decl (Ctx.E, PSym, Format_Extern_Data (PSym, "i64", Target_Scalar_Align (Ctx, 8)));
          else
-            Add_Global_Decl (Ctx.E, PSym, Format_Data_Item ("", PSym, "i64", ".i64 0", 8));
+            Add_Global_Decl (Ctx.E, PSym, Format_Data_Item ("", PSym, "i64", ".i64 0", Target_Scalar_Align (Ctx, 8)));
          end if;
          Emit_Inst (Ctx.E, UP & " = addr " & PSym);
          return UP;
@@ -171,9 +171,9 @@ package body Cg_Expr_Alloc is
             SGA  : constant String := Next_Reg (Ctx.E, "sspa");
             SGV  : constant String := Next_Reg (Ctx.E, "sspv");
          begin
-            Add_Global_Decl (Ctx.E, SSym, Format_Extern_Data (SSym, "i64", 8));
+            Add_Global_Decl (Ctx.E, SSym, Format_Extern_Data (SSym, "i64", Target_Scalar_Align (Ctx, 8)));
             Emit_Inst (Ctx.E, SGA & " = addr " & SSym);
-            Emit_Inst (Ctx.E, SGV & " = load.i64 " & SGA & ", align 8");
+            Emit_Inst (Ctx.E, SGV & " = load.i64 " & SGA & ", align " & Al_I64 (Ctx));
             return SGV;
          end;
       else
@@ -229,7 +229,7 @@ package body Cg_Expr_Alloc is
                              Cg_Expr_Checks.Emit_Local_Or_Captured_Ptr (Ctx, AMI.Owner_Subp, AMI.Local_Ptr, AMI.Cap_Slot, "amp");
                         begin
                            if MP'Length > 0 then
-                              Emit_Inst (Ctx.E, MV & " = load.ptr " & MP & ", align 8");
+                              Emit_Inst (Ctx.E, MV & " = load.ptr " & MP & ", align " & Al_Ptr (Ctx));
                               return To_Unbounded_String (MV);
                            end if;
                         end;
@@ -238,7 +238,7 @@ package body Cg_Expr_Alloc is
                         declare
                            MA : constant String := Emit_Sym_Addr (Ctx, To_String (AMI.Global_Sym), AMI.Is_Display, "ama");
                         begin
-                           Emit_Inst (Ctx.E, MV & " = load.ptr " & MA & ", align 8");
+                           Emit_Inst (Ctx.E, MV & " = load.ptr " & MA & ", align " & Al_Ptr (Ctx));
                            return To_Unbounded_String (MV);
                         end;
                      end if;
@@ -279,10 +279,10 @@ package body Cg_Expr_Alloc is
                   if Is_Disp then
                      Add_Global_Decl (Ctx.E, MSym, Format_Extern_Data (MSym, "i8", 1));
                   else
-                     Add_Global_Decl (Ctx.E, MSym, Format_Extern_Data (MSym, "ptr", 8));
+                     Add_Global_Decl (Ctx.E, MSym, Format_Extern_Data (MSym, "ptr", Target_Ptr_Align (Ctx)));
                   end if;
                   MA := To_Unbounded_String (Emit_Sym_Addr (Ctx, MSym, Is_Disp, "amxs"));
-                  Emit_Inst (Ctx.E, MV & " = load.ptr " & To_String (MA) & ", align 8");
+                  Emit_Inst (Ctx.E, MV & " = load.ptr " & To_String (MA) & ", align " & Al_Ptr (Ctx));
                   return To_Unbounded_String (MV);
                end;
             end if;
@@ -405,8 +405,8 @@ package body Cg_Expr_Alloc is
             Base_Arr : constant TREE := Resolve_Type_Spec (Base_Type_Spec (Des_T));
             BTI      : constant Type_Info := Get_Type_Info (Ctx, Base_Arr);
             ETI      : constant Type_Info := Get_Type_Info (Ctx, BTI.Elem_Type);
-            EAl      : constant Natural := Elem_Storage_Align (ETI);
-            ESz      : constant Natural := Elem_Storage_Size (ETI);
+            EAl      : constant Natural := Elem_Storage_Align (Ctx, ETI);
+            ESz      : constant Natural := Elem_Storage_Size (Ctx, ETI);
             Firsts   : Str_Array_4;
             Lasts    : Str_Array_4;
             ND       : Natural := 0;
@@ -495,7 +495,7 @@ package body Cg_Expr_Alloc is
                   end if;
                end;
             end if;
-            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Img (Arr_Desc_Size), "ptr", Desc_Ptr);
+            Emit_Call_Or_Invoke (Ctx, "@__ada_alloc", Img (Target_Arr_Desc_Size (Ctx)), "ptr", Desc_Ptr);
             Emit_Store_Arr_Desc (Ctx, To_String (Desc_Ptr), To_String (Data_Ptr), Firsts, Lasts, ND);
             if Is_Void_Tree (Des_T) or else KIND (Des_T) /= DN_CONSTRAINED_ARRAY then
                Emit_Discriminant_Check (Ctx, To_String (Desc_Ptr), ET, Is_Access => True);
@@ -504,7 +504,7 @@ package body Cg_Expr_Alloc is
             Res.Reg      := Desc_Ptr;
             Res.Pir_Type := To_Unbounded_String ("ptr");
             Res.Ada_Type := ET;
-            Res.Align    := 8;
+            Res.Align    := Target_Ptr_Align (Ctx);
             return Res;
          end;
       end if;
@@ -519,8 +519,8 @@ package body Cg_Expr_Alloc is
             -- Dynamic constrained array allocator (`new ARR` or `new ARR'(...)` where ARR has dynamic bounds)
             declare
                ETI    : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
-               EAl    : constant Natural := Elem_Storage_Align (ETI);
-               ESz    : constant Natural := Elem_Storage_Size (ETI);
+               EAl    : constant Natural := Elem_Storage_Align (Ctx, ETI);
+               ESz    : constant Natural := Elem_Storage_Size (Ctx, ETI);
                ND     : constant Natural := Max_Nat (1, Min_Nat (DTI.NDims, Max_Array_Dims));
                Firsts : Str_Array_4;
                Lasts  : Str_Array_4;
@@ -593,8 +593,8 @@ package body Cg_Expr_Alloc is
                if DesTI.Kind = TK_Constrained_Array and then DesTI.Is_Dynamic then
                   declare
                      ETI_D : constant Type_Info := Get_Type_Info (Ctx, DesTI.Elem_Type);
-                     EAl_D : constant Natural := Elem_Storage_Align (ETI_D);
-                     ESz_D : constant Natural := Elem_Storage_Size (ETI_D);
+                     EAl_D : constant Natural := Elem_Storage_Align (Ctx, ETI_D);
+                     ESz_D : constant Natural := Elem_Storage_Size (Ctx, ETI_D);
                      Tot_D, Byt_D : Unbounded_String;
                   begin
                      Emit_Array_Byte_Size_I64 (Ctx, AF, AL, ND_U, ESz_D, Tot_D, Byt_D, Is_Bit_Packed => DesTI.Is_Bit_Packed);
@@ -663,7 +663,7 @@ package body Cg_Expr_Alloc is
                   Begin_Alloc_Master_Guard (G);
                   TH := To_Unbounded_String (Emit_Create_Task_Handle (Ctx, Alloc_T, Activate_Now => False));
                   Emit_Acc_Alloc (Img (Max_Nat (1, DTI.Byte_Size)), Ptr_R);
-                  Emit_Inst (Ctx.E, "store.ptr " & To_String (TH) & ", " & To_String (Ptr_R) & ", align 8");
+                  Emit_Inst (Ctx.E, "store.ptr " & To_String (TH) & ", " & To_String (Ptr_R) & ", align " & Al_Ptr (Ctx));
                   End_Alloc_Master_Guard (G);
                end;
             else
@@ -701,7 +701,7 @@ package body Cg_Expr_Alloc is
       Res.Reg      := Ptr_R;
       Res.Pir_Type := To_Unbounded_String ("ptr");
       Res.Ada_Type := ET;
-      Res.Align    := 8;
+      Res.Align    := Target_Ptr_Align (Ctx);
       return Res;
    end Emit_Allocator_Expr;
 

@@ -444,10 +444,16 @@ static void emit_inst(XtAsmCtx *ctx, const MFunc *mf, const MInst *ins) {
 
         case MI_RV32_ATOMIC_RMW: {
             MPReg d = ins->ops[0].u.preg, p = ins->ops[1].u.preg, v = ins->ops[2].u.preg;
-            const char *ldm = (ins->width == 1u) ? "l8ui" : (ins->width == 2u) ? "l16ui" : "l32i";
+            const char *ldm = (ins->width == 1u) ? "l8ui"
+                            : (ins->width == 2u) ? (ins->is_signed ? "l16si" : "l16ui")
+                                                 : "l32i";
             const char *stm = (ins->width == 1u) ? "s8i"  : (ins->width == 2u) ? "s16i"  : "s32i";
             sb_puts(&ctx->body, "\tmemw\n");
             sb_printf(&ctx->body, "\t%s %s, %s, 0\n", ldm, gp_name(d), gp_name(p));
+            if (ins->width == 1u && ins->is_signed) {
+                sb_printf(&ctx->body, "\tslli %s, %s, 24\n\tsrai %s, %s, 24\n",
+                          gp_name(d), gp_name(d), gp_name(d), gp_name(d));
+            }
             switch ((PirRmwOp)ins->aux_id) {
                 case PIR_RMW_XCHG: sb_printf(&ctx->body, "\tmov a8, %s\n", gp_name(v)); break;
                 case PIR_RMW_ADD:  sb_printf(&ctx->body, "\tadd a8, %s, %s\n", gp_name(d), gp_name(v)); break;

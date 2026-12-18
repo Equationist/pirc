@@ -218,31 +218,64 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "[THUMB2 gate] Checking Thumb-2 Linux TLS (TPIDRURW + TPOFF) codegen..."
-cat > "$TMP_DIR/t2_linux_tls.pir" << 'EOF'
-.target "thumbv7-unknown-linux-gnueabihf"
-.tls @t_var, i32, align 4
-    .i32 42
-.enddata
-.proc export @get_tls () : i32, noinline, nounwind
-entry:
-    %p = addr @t_var
-    %v = load.i32 %p, align 4
-    ret %v
-.endproc
-EOF
-for opt in -O0 -O2; do
-    tls_s="$TMP_DIR/t2_linux_tls_${opt}.s"
-    tls_o="$TMP_DIR/t2_linux_tls_${opt}.o"
-    if "$PIRC" --target=thumbv7-unknown-linux-gnueabihf "$opt" -S "$TMP_DIR/t2_linux_tls.pir" -o "$tls_s" 2>"$TMP_DIR/err.txt" && \
-       grep -q "mrc p15, 0," "$tls_s" && grep -q "(TPOFF)" "$tls_s" && \
-       "$T2_CC" --target=thumbv7-unknown-linux-gnueabihf -c "$tls_s" -o "$tls_o" 2>"$TMP_DIR/err.txt"; then
+echo "[THUMB2 gate] Checking Cortex-M Thumb-2 TLS + invoke (bare-metal & uClinux, no CP15)..."
+for t2_tls_tgt in thumbv7em-none-eabihf thumbv7em-unknown-linux-gnueabihf thumbv7-unknown-linux-gnueabihf; do
+    for opt in -O0 -O2; do
+        tls_s="$TMP_DIR/t2_tls_${t2_tls_tgt}_${opt}.s"
+        tls_o="$TMP_DIR/t2_tls_${t2_tls_tgt}_${opt}_asm.o"
+        tls_elf="$TMP_DIR/t2_tls_${t2_tls_tgt}_${opt}_asm.elf"
+        tls_do="$TMP_DIR/t2_tls_${t2_tls_tgt}_${opt}_dir.o"
+        tls_delf="$TMP_DIR/t2_tls_${t2_tls_tgt}_${opt}_dir.elf"
+        if ! "$PIRC" --target="$t2_tls_tgt" "$opt" -S tests/arm_variants_exec/06_tls_and_exceptions.pir -o "$tls_s" 2>"$TMP_DIR/err.txt"; then
+            echo "FAIL: Thumb-2 TLS+invoke codegen ($t2_tls_tgt $opt) failed:"
+            cat "$TMP_DIR/err.txt"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if grep -qE "mrc[[:space:]]+p15|\(TPOFF\)|\.section[[:space:]]+\.t(data|bss)" "$tls_s"; then
+            echo "FAIL: $t2_tls_tgt ($opt) emitted forbidden CP15/ELF TLS on Cortex-M:"
+            grep -nE "mrc[[:space:]]+p15|\(TPOFF\)|\.section[[:space:]]+\.t(data|bss)" "$tls_s" | head -n 5
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if ! "$T2_CC" --target=thumbv7em-none-eabihf -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard \
+                -c "$tls_s" -o "$tls_o" 2>"$TMP_DIR/err.txt"; then
+            echo "FAIL: Thumb-2 TLS+invoke assemble ($t2_tls_tgt $opt) failed:"
+            cat "$TMP_DIR/err.txt"
+            FAIL=$((FAIL + 1))
+            continue
+        fi
+        if [ "$HAVE_EXEC" -eq 1 ]; then
+            if ! "$T2_LD" -T runtime/thumb2_mps2_an500.ld "$RT_S_OBJ" "$tls_o" "$RT_C_OBJ" -o "$tls_elf" 2>"$TMP_DIR/err.txt"; then
+                echo "FAIL: Thumb-2 TLS+invoke asm link ($t2_tls_tgt $opt) failed:"
+                cat "$TMP_DIR/err.txt"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+            run_qemu_elf "$tls_elf" "$TMP_DIR/qemu.out"
+            qrc=$?
+            if [ "$qrc" -ne 0 ]; then
+                echo "FAIL: Thumb-2 TLS+invoke QEMU asm ($t2_tls_tgt $opt) exited rc=$qrc (expected 0)"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+            if ! "$PIRC" --target="$t2_tls_tgt" "$opt" --direct-obj -c tests/arm_variants_exec/06_tls_and_exceptions.pir -o "$tls_do" 2>"$TMP_DIR/err.txt" || \
+               ! "$T2_LD" -T runtime/thumb2_mps2_an500.ld "$RT_S_OBJ" "$tls_do" "$RT_C_OBJ" -o "$tls_delf" 2>"$TMP_DIR/err.txt"; then
+                echo "FAIL: Thumb-2 TLS+invoke direct-obj build ($t2_tls_tgt $opt) failed:"
+                cat "$TMP_DIR/err.txt"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+            run_qemu_elf "$tls_delf" "$TMP_DIR/qemu.out"
+            dqrc=$?
+            if [ "$dqrc" -ne 0 ]; then
+                echo "FAIL: Thumb-2 TLS+invoke QEMU direct-obj ($t2_tls_tgt $opt) exited rc=$dqrc (expected 0)"
+                FAIL=$((FAIL + 1))
+                continue
+            fi
+        fi
         PASS=$((PASS + 1))
-    else
-        echo "FAIL: Thumb-2 Linux TLS ($opt) check failed:"
-        cat "$TMP_DIR/err.txt"
-        FAIL=$((FAIL + 1))
-    fi
+    done
 done
 
 echo "[THUMB2 gate] Checking byte-identical deterministic Thumb-2 assembly emission..."

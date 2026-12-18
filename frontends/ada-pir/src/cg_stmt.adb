@@ -331,7 +331,7 @@ package body Cg_Stmt is
             Emit_Inst (Ctx.E,
               FP & " = field_ptr " & To_String (FSI.Frame_Type) & ", " &
               To_String (Ctx.Cur_Frame_Reg) & ", " & Img (Slot));
-            Emit_Inst (Ctx.E, "store.ptr " & Ptr_Reg & ", " & FP & ", align 8");
+            Emit_Inst (Ctx.E, "store.ptr " & Ptr_Reg & ", " & FP & ", align " & Al_Ptr (Ctx));
          end;
       end if;
    end Maybe_Spill_To_Frame;
@@ -352,7 +352,7 @@ package body Cg_Stmt is
          declare
             DR : constant String := Next_Reg (Ctx.E, Pfx);
          begin
-            Emit_Entry_Alloca (Ctx.E, DR & " = alloca @__ada_arr_desc, align 8");
+            Emit_Entry_Alloca (Ctx.E, DR & " = alloca @__ada_arr_desc, align " & Al_Arr_Desc (Ctx));
             Emit_Store_Arr_Desc (Ctx, DR, Data_Ptr, Firsts, Lasts, NDims, Bit_Off => Bit_Off);
             Maybe_Spill_To_Frame (Ctx, Slot, DR);
             Has_Desc := True;
@@ -536,7 +536,7 @@ package body Cg_Stmt is
                declare
                   LP : constant String := Next_Reg (Ctx.E, "atp");
                begin
-                  Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (TV.Reg) & ", align 8");
+                  Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (TV.Reg) & ", align " & Al_Ptr (Ctx));
                   Task_Ptr := To_Unbounded_String (LP);
                end;
                Register_Task_Spec (Ctx, D (SM_DESIG_TYPE, TT), Ctx.Cur_Subp_Key);
@@ -567,10 +567,10 @@ package body Cg_Stmt is
       Off8  : constant String := Next_Reg (Ctx.E, "ren8");
       Off_I : constant String := Next_Reg (Ctx.E, "reni");
    begin
-      Emit_Inst (Ctx.E, "store.ptr " & Task_Ptr & ", " & Pair_Ptr & ", align 8");
+      Emit_Inst (Ctx.E, "store.ptr " & Task_Ptr & ", " & Pair_Ptr & ", align " & Al_Ptr (Ctx));
       Emit_Inst (Ctx.E, Off8 & " = const.i64 8");
       Emit_Inst (Ctx.E, Off_I & " = ptr_add.i64 " & Pair_Ptr & ", " & Off8);
-      Emit_Inst (Ctx.E, "store.i32 " & EIdx_Reg & ", " & Off_I & ", align 4");
+      Emit_Inst (Ctx.E, "store.i32 " & EIdx_Reg & ", " & Off_I & ", align " & Al_I32 (Ctx));
       Off_I_Out := To_Unbounded_String (Off_I);
    end Emit_Store_Entry_Pair;
 
@@ -585,10 +585,10 @@ package body Cg_Stmt is
       Off_I : constant String := Next_Reg (Ctx.E, "reio");
       IV    : constant String := Next_Reg (Ctx.E, "reiv");
    begin
-      Emit_Inst (Ctx.E, TV & " = load.ptr " & Pair_Ptr & ", align 8");
+      Emit_Inst (Ctx.E, TV & " = load.ptr " & Pair_Ptr & ", align " & Al_Ptr (Ctx));
       Emit_Inst (Ctx.E, Off8 & " = const.i64 8");
       Emit_Inst (Ctx.E, Off_I & " = ptr_add.i64 " & Pair_Ptr & ", " & Off8);
-      Emit_Inst (Ctx.E, IV & " = load.i32 " & Off_I & ", align 4");
+      Emit_Inst (Ctx.E, IV & " = load.i32 " & Off_I & ", align " & Al_I32 (Ctx));
       Task_Out := To_Unbounded_String (TV);
       EIdx_Out := To_Unbounded_String (IV);
    end Emit_Load_Entry_Pair;
@@ -2173,7 +2173,7 @@ package body Cg_Stmt is
                               CCP : constant String := Next_Reg (Ctx.E, "dccp");
                               CCV : constant String := Next_Reg (Ctx.E, "dccv");
                            begin
-                              Emit_Inst (Ctx.E, CCP & " = load.ptr " & CFP & ", align 8");
+                              Emit_Inst (Ctx.E, CCP & " = load.ptr " & CFP & ", align " & Al_Ptr (Ctx));
                               Emit_Inst (Ctx.E, CCV & " = load.i8 " & CCP & ", align 1");
                               Dyn_Con_Reg := To_Unbounded_String (CCV);
                            end;
@@ -2305,8 +2305,8 @@ package body Cg_Stmt is
             -- Allocate temp buffer with LHS's bounds, initialize temp, then copy to LHS
             declare
                ETI      : constant Type_Info := Get_Type_Info (Ctx, DTI.Elem_Type);
-               EAl      : constant Natural := Elem_Storage_Align (ETI);
-               ESz      : constant Natural := Elem_Storage_Size (ETI);
+               EAl      : constant Natural := Elem_Storage_Align (Ctx, ETI);
+               ESz      : constant Natural := Elem_Storage_Size (Ctx, ETI);
                ND       : constant Natural := Max_Int (1, Min_Int (DTI.NDims, Max_Array_Dims));
                LFs, LLs : Str_Array_4;
                Tot64    : Unbounded_String;
@@ -2467,8 +2467,8 @@ package body Cg_Stmt is
          declare
             RTI              : constant Type_Info := Get_Type_Info (Ctx, Ctx.Cur_Ret_Type);
             ETI              : constant Type_Info := Get_Type_Info (Ctx, RTI.Elem_Type);
-            EAl              : constant Natural := Elem_Storage_Align (ETI);
-            ESz              : constant Natural := Elem_Storage_Size (ETI);
+            EAl              : constant Natural := Elem_Storage_Align (Ctx, ETI);
+            ESz              : constant Natural := Elem_Storage_Size (Ctx, ETI);
             ND               : constant Natural := Max_Int (1, Min_Int (Max_Int (1, RTI.NDims), Max_Array_Dims));
             Desc_Ty          : constant String := Get_Arr_Desc_Type (Ctx, ND);
             Firsts           : Str_Array_4;
@@ -2632,13 +2632,13 @@ package body Cg_Stmt is
                Arr   : constant String := Next_Reg (Ctx.E, "abarr");
                Dummy : Unbounded_String;
             begin
-               Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Cnt) & ", ptr), align 8");
+               Emit_Entry_Alloca (Ctx.E, Arr & " = alloca array(" & Img (Cnt) & ", ptr), align " & Al_Ptr (Ctx));
                for I in 0 .. Cnt - 1 loop
                   declare
                      EP : constant String := Next_Reg (Ctx.E, "abep");
                   begin
                      Emit_Inst (Ctx.E, EP & " = elem_ptr ptr, " & Arr & ", " & Img (I));
-                     Emit_Inst (Ctx.E, "store.ptr " & To_String (Str_Vecs.Element (Regs, I)) & ", " & EP & ", align 8");
+                     Emit_Inst (Ctx.E, "store.ptr " & To_String (Str_Vecs.Element (Regs, I)) & ", " & EP & ", align " & Al_Ptr (Ctx));
                   end;
                end loop;
                Emit_Call_Or_Invoke (Ctx, "@__ada_task_abort_list", Arr & ", " & Img (Cnt), "", Dummy, Nounwind => True);
@@ -2726,8 +2726,8 @@ package body Cg_Stmt is
                      TSym   : constant String := "@ada_rent_t__" & RQName;
                      ISym   : constant String := "@ada_rent_i__" & RQName;
                   begin
-                     Add_Global_Decl (Ctx.E, TSym, Format_Extern_Data (TSym, "ptr", 8));
-                     Add_Global_Decl (Ctx.E, ISym, Format_Extern_Data (ISym, "i32", 4));
+                     Add_Global_Decl (Ctx.E, TSym, Format_Extern_Data (TSym, "ptr", Target_Ptr_Align (Ctx)));
+                     Add_Global_Decl (Ctx.E, ISym, Format_Extern_Data (ISym, "i32", Target_Scalar_Align (Ctx, 4)));
                      Renamed_Entry_Maps.Include (Ctx.Renamed_Entries, Tree_Key (PDef),
                        (Task_Sym      => To_Unbounded_String (TSym),
                         Idx_Sym       => To_Unbounded_String (ISym),
@@ -2798,7 +2798,7 @@ package body Cg_Stmt is
                                  declare
                                     LP : constant String := Next_Reg (Ctx.E, "rslv");
                                  begin
-                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align 8");
+                                    Emit_Inst (Ctx.E, LP & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                                     Base_P   := To_Unbounded_String (LP);
                                     Found_SL := True;
                                  end;
@@ -2815,9 +2815,9 @@ package body Cg_Stmt is
                               IV : constant String := Next_Reg (Ctx.E, "reiv");
                            begin
                               Emit_Inst (Ctx.E, TA & " = addr " & To_String (REI.Fallback_TSym));
-                              Emit_Inst (Ctx.E, TV & " = load.ptr " & TA & ", align 8");
+                              Emit_Inst (Ctx.E, TV & " = load.ptr " & TA & ", align " & Al_Ptr (Ctx));
                               Emit_Inst (Ctx.E, IA & " = addr " & To_String (REI.Fallback_ISym));
-                              Emit_Inst (Ctx.E, IV & " = load.i32 " & IA & ", align 4");
+                              Emit_Inst (Ctx.E, IV & " = load.i32 " & IA & ", align " & Al_I32 (Ctx));
                               Task_Ptr := To_Unbounded_String (TV);
                               EIdx_Reg := To_Unbounded_String (IV);
                            end;
@@ -2831,9 +2831,9 @@ package body Cg_Stmt is
                         IV : constant String := Next_Reg (Ctx.E, "reiv");
                      begin
                         Emit_Inst (Ctx.E, TA & " = addr " & To_String (REI.Task_Sym));
-                        Emit_Inst (Ctx.E, TV & " = load.ptr " & TA & ", align 8");
+                        Emit_Inst (Ctx.E, TV & " = load.ptr " & TA & ", align " & Al_Ptr (Ctx));
                         Emit_Inst (Ctx.E, IA & " = addr " & To_String (REI.Idx_Sym));
-                        Emit_Inst (Ctx.E, IV & " = load.i32 " & IA & ", align 4");
+                        Emit_Inst (Ctx.E, IV & " = load.i32 " & IA & ", align " & Al_I32 (Ctx));
                         Task_Ptr := To_Unbounded_String (TV);
                         EIdx_Reg := To_Unbounded_String (IV);
                      end;
@@ -2862,7 +2862,7 @@ package body Cg_Stmt is
             declare
                PR : constant String := Next_Reg (Ctx.E, "epkt");
             begin
-               Emit_Entry_Alloca (Ctx.E, PR & " = alloca " & To_String (EI.Pkt_Type) & ", align 8");
+               Emit_Entry_Alloca (Ctx.E, PR & " = alloca " & To_String (EI.Pkt_Type) & ", align " & Al_Arr_Desc (Ctx));
                Pkt_Reg := To_Unbounded_String (PR);
                Cg_Expr_Call.Marshal_Entry_Params (Ctx, EI.Entry_Header, Param_L, PR, To_String (EI.Pkt_Type), MS);
             end;
@@ -3039,7 +3039,7 @@ package body Cg_Stmt is
                                        ND : constant Natural := Max_Int (1, Min_Int (PTI.NDims, Max_Array_Dims));
                                     begin
                                        Emit_Inst (Ctx.E, Fld & " = field_ptr " & To_String (EI.Pkt_Type) & ", " & Pkt_Ptr & ", " & Img (FIdx));
-                                       Emit_Inst (Ctx.E, DP & " = load.ptr " & Fld & ", align 8");
+                                       Emit_Inst (Ctx.E, DP & " = load.ptr " & Fld & ", align " & Al_Ptr (Ctx));
                                        FIdx := FIdx + 1;
                                        VI.Kind     := VK_Uncon_Array_Param;
                                        VI.Pir_Name := To_Unbounded_String (DP);
@@ -3052,10 +3052,10 @@ package body Cg_Stmt is
                                              LV : constant String := Next_Reg (Ctx.E, "aplv");
                                           begin
                                              Emit_Inst (Ctx.E, FF & " = field_ptr " & To_String (EI.Pkt_Type) & ", " & Pkt_Ptr & ", " & Img (FIdx));
-                                             Emit_Inst (Ctx.E, FV & " = load.i64 " & FF & ", align 8");
+                                             Emit_Inst (Ctx.E, FV & " = load.i64 " & FF & ", align " & Al_I64 (Ctx));
                                              FIdx := FIdx + 1;
                                              Emit_Inst (Ctx.E, LF & " = field_ptr " & To_String (EI.Pkt_Type) & ", " & Pkt_Ptr & ", " & Img (FIdx));
-                                             Emit_Inst (Ctx.E, LV & " = load.i64 " & LF & ", align 8");
+                                             Emit_Inst (Ctx.E, LV & " = load.i64 " & LF & ", align " & Al_I64 (Ctx));
                                              FIdx := FIdx + 1;
                                              VI.First_Regs (D_I) := To_Unbounded_String (FV);
                                              VI.Last_Regs (D_I)  := To_Unbounded_String (LV);
@@ -3067,7 +3067,7 @@ package body Cg_Stmt is
                                        PV : constant String := Next_Reg (Ctx.E, "app");
                                     begin
                                        Emit_Inst (Ctx.E, Fld & " = field_ptr " & To_String (EI.Pkt_Type) & ", " & Pkt_Ptr & ", " & Img (FIdx));
-                                       Emit_Inst (Ctx.E, PV & " = load.ptr " & Fld & ", align 8");
+                                       Emit_Inst (Ctx.E, PV & " = load.ptr " & Fld & ", align " & Al_Ptr (Ctx));
                                        FIdx := FIdx + 1;
                                        VI.Kind     := VK_Param_Ptr;
                                        VI.Pir_Name := To_Unbounded_String (PV);
@@ -3192,10 +3192,10 @@ package body Cg_Stmt is
             Call_R   : Unbounded_String;
             Pkt_R    : constant String := Next_Reg (Ctx.E, "apkr");
          begin
-            Emit_Entry_Alloca (Ctx.E, Pkt_Slot & " = alloca ptr, align 8");
+            Emit_Entry_Alloca (Ctx.E, Pkt_Slot & " = alloca ptr, align " & Al_Ptr (Ctx));
             Emit_Call_Or_Invoke (Ctx, "@__ada_accept_begin",
               To_String (Self_R) & ", " & EIdx & ", " & Pkt_Slot, "ptr", Call_R);
-            Emit_Inst (Ctx.E, Pkt_R & " = load.ptr " & Pkt_Slot & ", align 8");
+            Emit_Inst (Ctx.E, Pkt_R & " = load.ptr " & Pkt_Slot & ", align " & Al_Ptr (Ctx));
             Emit_Accept_Core (Stm, To_String (Self_R), Pkt_R, To_String (Call_R));
          end;
       else -- DN_SELECTIVE_WAIT
@@ -3260,11 +3260,11 @@ package body Cg_Stmt is
                L_Term   : constant String := Next_Label (Ctx.E, "sw_trm");
                Sw_Str   : Unbounded_String;
             begin
-               Emit_Entry_Alloca (Ctx.E, AK_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align 4");
-               Emit_Entry_Alloca (Ctx.E, EI_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align 4");
-               Emit_Entry_Alloca (Ctx.E, DL_Arr & " = alloca array(" & Img (Alloc_N) & ", i64), align 8");
-               Emit_Entry_Alloca (Ctx.E, Pkt_Slot & " = alloca ptr, align 8");
-               Emit_Entry_Alloca (Ctx.E, Cal_Slot & " = alloca ptr, align 8");
+               Emit_Entry_Alloca (Ctx.E, AK_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align " & Al_I32 (Ctx));
+               Emit_Entry_Alloca (Ctx.E, EI_Arr & " = alloca array(" & Img (Alloc_N) & ", i32), align " & Al_I32 (Ctx));
+               Emit_Entry_Alloca (Ctx.E, DL_Arr & " = alloca array(" & Img (Alloc_N) & ", i64), align " & Al_I64 (Ctx));
+               Emit_Entry_Alloca (Ctx.E, Pkt_Slot & " = alloca ptr, align " & Al_Ptr (Ctx));
+               Emit_Entry_Alloca (Ctx.E, Cal_Slot & " = alloca ptr, align " & Al_Ptr (Ctx));
 
                -- P3-4.15: LRM 9.7.1(5) Pass 1: evaluate ALL guards before any delay/entry-family index expressions
                for I in 0 .. NArm - 1 loop
@@ -3277,8 +3277,8 @@ package body Cg_Stmt is
                      Emit_Inst (Ctx.E, KP & " = elem_ptr i32, " & AK_Arr & ", " & Img (I));
                      Emit_Inst (Ctx.E, EP & " = elem_ptr i32, " & EI_Arr & ", " & Img (I));
                      Emit_Inst (Ctx.E, DP & " = elem_ptr i64, " & DL_Arr & ", " & Img (I));
-                     Emit_Inst (Ctx.E, "store.i32 0, " & EP & ", align 4");
-                     Emit_Inst (Ctx.E, "store.i64 0, " & DP & ", align 8");
+                     Emit_Inst (Ctx.E, "store.i32 0, " & EP & ", align " & Al_I32 (Ctx));
+                     Emit_Inst (Ctx.E, "store.i64 0, " & DP & ", align " & Al_I64 (Ctx));
                      if not Is_Void_Tree (Arm.Guard) then
                         declare
                            GV  : constant Expr_Val := Emit_Expr (Ctx, Arm.Guard);
@@ -3286,10 +3286,10 @@ package body Cg_Stmt is
                            Sel : constant String := Next_Reg (Ctx.E, "swks");
                         begin
                            Emit_Inst (Ctx.E, Sel & " = select.i32 " & GR & ", " & Img (Arm.Alt_Kind) & ", 0");
-                           Emit_Inst (Ctx.E, "store.i32 " & Sel & ", " & KP & ", align 4");
+                           Emit_Inst (Ctx.E, "store.i32 " & Sel & ", " & KP & ", align " & Al_I32 (Ctx));
                         end;
                      else
-                        Emit_Inst (Ctx.E, "store.i32 " & Img (Arm.Alt_Kind) & ", " & KP & ", align 4");
+                        Emit_Inst (Ctx.E, "store.i32 " & Img (Arm.Alt_Kind) & ", " & KP & ", align " & Al_I32 (Ctx));
                      end if;
                   end;
                end loop;
@@ -3315,23 +3315,23 @@ package body Cg_Stmt is
                                  L_Opn : constant String := Next_Label (Ctx.E, "swg_o");
                                  L_Cls : constant String := Next_Label (Ctx.E, "swg_c");
                               begin
-                                 Emit_Inst (Ctx.E, KV & " = load.i32 " & KP & ", align 4");
+                                 Emit_Inst (Ctx.E, KV & " = load.i32 " & KP & ", align " & Al_I32 (Ctx));
                                  Emit_Inst (Ctx.E, Is_Op & " = cmp_ne.i32 " & KV & ", 0");
                                  Emit_Term (Ctx.E, "br " & Is_Op & ", " & L_Opn & ", " & L_Cls);
                                  Emit_Label (Ctx.E, L_Opn);
                                  if Arm.Alt_Kind = 1 then
-                                    Emit_Inst (Ctx.E, "store.i32 " & Compute_Accept_EIdx (Arm.First_S) & ", " & EP & ", align 4");
+                                    Emit_Inst (Ctx.E, "store.i32 " & Compute_Accept_EIdx (Arm.First_S) & ", " & EP & ", align " & Al_I32 (Ctx));
                                  else
-                                    Emit_Inst (Ctx.E, "store.i64 " & Emit_Duration_Ns (Ctx, D (AS_EXP, Arm.First_S)) & ", " & DP & ", align 8");
+                                    Emit_Inst (Ctx.E, "store.i64 " & Emit_Duration_Ns (Ctx, D (AS_EXP, Arm.First_S)) & ", " & DP & ", align " & Al_I64 (Ctx));
                                  end if;
                                  Emit_Term (Ctx.E, "jmp " & L_Cls);
                                  Emit_Label (Ctx.E, L_Cls);
                               end;
                            else
                               if Arm.Alt_Kind = 1 then
-                                 Emit_Inst (Ctx.E, "store.i32 " & Compute_Accept_EIdx (Arm.First_S) & ", " & EP & ", align 4");
+                                 Emit_Inst (Ctx.E, "store.i32 " & Compute_Accept_EIdx (Arm.First_S) & ", " & EP & ", align " & Al_I32 (Ctx));
                               else
-                                 Emit_Inst (Ctx.E, "store.i64 " & Emit_Duration_Ns (Ctx, D (AS_EXP, Arm.First_S)) & ", " & DP & ", align 8");
+                                 Emit_Inst (Ctx.E, "store.i64 " & Emit_Duration_Ns (Ctx, D (AS_EXP, Arm.First_S)) & ", " & DP & ", align " & Al_I64 (Ctx));
                               end if;
                            end if;
                         end;
@@ -3389,8 +3389,8 @@ package body Cg_Stmt is
                                     PR : constant String := Next_Reg (Ctx.E, "swpr");
                                     CR : constant String := Next_Reg (Ctx.E, "swcr");
                                  begin
-                                    Emit_Inst (Ctx.E, PR & " = load.ptr " & Pkt_Slot & ", align 8");
-                                    Emit_Inst (Ctx.E, CR & " = load.ptr " & Cal_Slot & ", align 8");
+                                    Emit_Inst (Ctx.E, PR & " = load.ptr " & Pkt_Slot & ", align " & Al_Ptr (Ctx));
+                                    Emit_Inst (Ctx.E, CR & " = load.ptr " & Cal_Slot & ", align " & Al_Ptr (Ctx));
                                     Emit_Accept_Core (Arm.First_S, To_String (Self_R), PR, CR);
                                  end;
                               end if;

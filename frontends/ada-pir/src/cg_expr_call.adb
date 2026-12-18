@@ -800,7 +800,7 @@ package body Cg_Expr_Call is
                declare
                   Tmp : constant String := Next_Reg (Ctx.E, A83_Strings.Sel_Str (Is_C_ABI, "cretdesc", "retdesc"));
                begin
-                  Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ", align 8");
+                  Emit_Entry_Alloca (Ctx.E, Tmp & " = alloca " & Get_Arr_Desc_Type (Ctx, RTI.NDims) & ", align " & Al_Arr_Desc (Ctx));
                   MS.Ret_Buf := To_Unbounded_String (Tmp);
                   Add_Call_Arg (MS, Tmp);
                end;

@@ -102,7 +102,7 @@ proc configureTarget(conf: ConfigRef; tinfo: PirTargetInfo) =
     of "openbsd": osOpenbsd
     of "netbsd": osNetbsd
     of "dragonfly": osDragonfly
-    else: osStandalone
+    else: osAny
 
   let cpuKind = case tinfo.arch
     of "x86_64": cpuAmd64
@@ -131,10 +131,19 @@ proc configureTarget(conf: ConfigRef; tinfo: PirTargetInfo) =
     of "xtensa": cpuEsp
     else:
       if tinfo.ptrBytes == 2: cpuAVR
-      elif tinfo.ptrBytes == 4: cpuI386
-      else: cpuAmd64
+      elif tinfo.ptrBytes == 4:
+        if tinfo.bigEndian: cpuPowerpc else: cpuI386
+      else:
+        if tinfo.bigEndian: cpuPowerpc64 else: cpuAmd64
 
   setTarget(conf.target, osKind, cpuKind)
+  if osKind == osAny:
+    # Bare-metal, UEFI, and Wasm targets have no hosted thread or OS virtual-memory
+    # layer. Disable Nim threads (matching config/nim.cfg `@if any: threads:off`) and
+    # select `useMalloc` so `system/mmdisp` uses `system/mm/malloc` instead of
+    # `system/osalloc` (which rejects `osAny`).
+    processSwitch("threads", "off", passCmd2, unknownLineInfo, conf)
+    defineSymbol(conf.symbols, "useMalloc")
 
 proc runCmd(cmd: string): int =
   execCmd(cmd)
@@ -243,6 +252,7 @@ proc main() =
   setFromProjectName(conf, absolutePath(srcPath))
   var cache = newIdentCache()
   var graph = newModuleGraph(cache, conf)
+  configureTarget(conf, tinfo)
   processSwitch("hints", "off", passCmd2, unknownLineInfo, conf)
   processSwitch("warnings", "off", passCmd2, unknownLineInfo, conf)
   loadConfigs(DefaultConfig, cache, conf, graph.idgen)

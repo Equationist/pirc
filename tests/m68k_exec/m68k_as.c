@@ -209,6 +209,13 @@ static void asm_err(AsmCtx *a, const char *msg) {
 
 static uint32_t sym_vaddr(AsmCtx *a, const char *name) {
     if (a->pass == 1) return 0u;
+    char stripped[200];
+    size_t nlen = strlen(name);
+    if (nlen > 6u && nlen < sizeof(stripped) && strcmp(name + nlen - 6u, "@TLSLE") == 0) {
+        memcpy(stripped, name, nlen - 6u);
+        stripped[nlen - 6u] = '\0';
+        name = stripped;
+    }
     Sym *s = sym_find(&a->syms, name, a->file_id);
     if (!s || !s->defined) {
         /* Linker-provided special symbols */

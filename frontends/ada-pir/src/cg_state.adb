@@ -71,18 +71,98 @@ package body Cg_State is
       return ((Val + Al - 1) / Al) * Al;
    end Align_Up;
 
+   function Has_Pfx_CI (S : String; Pfx : String) return Boolean is
+   begin
+      if S'Length < Pfx'Length then
+         return False;
+      end if;
+      for K in Natural range 0 .. Pfx'Length - 1 loop
+         declare
+            C1 : Character := S (S'First + K);
+            C2 : Character := Pfx (Pfx'First + K);
+         begin
+            if C1 >= 'A' and then C1 <= 'Z' then
+               C1 := Character'Val (Character'Pos (C1) + 32);
+            end if;
+            if C2 >= 'A' and then C2 <= 'Z' then
+               C2 := Character'Val (Character'Pos (C2) + 32);
+            end if;
+            if C1 /= C2 then
+               return False;
+            end if;
+         end;
+      end loop;
+      return True;
+   end Has_Pfx_CI;
+
    procedure Init_Context
      (Ctx           : in out Context;
       Target_Triple : String;
       Enable_Checks : Boolean;
       Emit_Main     : Boolean;
       Emit_Debug    : Boolean := False;
-      Source_File   : String := "")
+      Source_File   : String := "";
+      Ptr_Bytes     : Natural := 0;
+      Ptr_Align     : Natural := 0)
    is
+      PB      : Natural := 8;
+      PA      : Natural := 8;
+      Is_I386 : constant Boolean :=
+        Has_Pfx_CI (Target_Triple, "i386")
+        or else Has_Pfx_CI (Target_Triple, "i486")
+        or else Has_Pfx_CI (Target_Triple, "i586")
+        or else Has_Pfx_CI (Target_Triple, "i686");
    begin
       if Ctx = null then
          Ctx := new Context_Rec;
       end if;
+      if Has_Pfx_CI (Target_Triple, "avr") then
+         PB := 2;
+         PA := 1;
+      elsif Has_Pfx_CI (Target_Triple, "msp430")
+        or else Has_Pfx_CI (Target_Triple, "pic18")
+        or else Has_Pfx_CI (Target_Triple, "pic16")
+        or else Has_Pfx_CI (Target_Triple, "i8051")
+        or else Has_Pfx_CI (Target_Triple, "z80")
+        or else Has_Pfx_CI (Target_Triple, "stm8")
+        or else Has_Pfx_CI (Target_Triple, "mos65")
+      then
+         PB := 2;
+         PA := 2;
+      elsif Is_I386
+        or else Has_Pfx_CI (Target_Triple, "armv")
+        or else Has_Pfx_CI (Target_Triple, "arm-")
+        or else Has_Pfx_CI (Target_Triple, "thumb")
+        or else Has_Pfx_CI (Target_Triple, "riscv32")
+        or else Has_Pfx_CI (Target_Triple, "powerpc-")
+        or else Has_Pfx_CI (Target_Triple, "sparc-")
+        or else Has_Pfx_CI (Target_Triple, "mips-")
+        or else Has_Pfx_CI (Target_Triple, "mipsel")
+        or else Has_Pfx_CI (Target_Triple, "m68k")
+        or else Has_Pfx_CI (Target_Triple, "xtensa")
+        or else Has_Pfx_CI (Target_Triple, "wasm32")
+      then
+         PB := 4;
+         PA := 4;
+      end if;
+      if Ptr_Bytes > 0 then
+         PB := Ptr_Bytes;
+      end if;
+      if Ptr_Align > 0 then
+         PA := Ptr_Align;
+      end if;
+      Ctx.Ptr_Bytes := PB;
+      Ctx.Ptr_Align := PA;
+      if PA <= 1 then
+         Ctx.Max_Scalar_Align := 1;
+      elsif PB <= 2 then
+         Ctx.Max_Scalar_Align := 2;
+      elsif Is_I386 then
+         Ctx.Max_Scalar_Align := 4;
+      else
+         Ctx.Max_Scalar_Align := 8;
+      end if;
+
       Pir_Emit.Init (Ctx.E, Target_Triple);
       Ctx.Enable_Checks := Enable_Checks;
       Ctx.Emit_Main     := Emit_Main;
@@ -97,6 +177,67 @@ package body Cg_State is
             ".dbg_cu !cu0, producer=""ada-pir 1.0"", lang=""ada83"", dir=""."", opt=0");
       end if;
    end Init_Context;
+
+   function Target_Ptr_Bytes (Ctx : Context) return Natural is
+   begin
+      return Max_Nat (1, Ctx.Ptr_Bytes);
+   end Target_Ptr_Bytes;
+
+   function Target_Ptr_Align (Ctx : Context) return Natural is
+   begin
+      return Max_Nat (1, Ctx.Ptr_Align);
+   end Target_Ptr_Align;
+
+   function Target_Scalar_Align (Ctx : Context; Nat_Bytes : Natural) return Natural is
+   begin
+      return Min_Nat (Max_Nat (1, Nat_Bytes), Max_Nat (1, Ctx.Max_Scalar_Align));
+   end Target_Scalar_Align;
+
+   function Target_Align_For_Type (Ctx : Context; Pir_Type : String) return Natural is
+   begin
+      if Pir_Type = "ptr" then
+         return Target_Ptr_Align (Ctx);
+      elsif Pir_Type = "i8" then
+         return 1;
+      elsif Pir_Type = "i16" or else Pir_Type = "f16" then
+         return Target_Scalar_Align (Ctx, 2);
+      elsif Pir_Type = "i32" or else Pir_Type = "f32" then
+         return Target_Scalar_Align (Ctx, 4);
+      else
+         return Target_Scalar_Align (Ctx, 8);
+      end if;
+   end Target_Align_For_Type;
+
+   function Target_Arr_Desc_Size (Ctx : Context) return Natural is
+   begin
+      return Align_Up (Target_Ptr_Bytes (Ctx), Target_Scalar_Align (Ctx, 8))
+        + (2 * Max_Array_Dims + 1) * 8;
+   end Target_Arr_Desc_Size;
+
+   function Target_Arr_Desc_Align (Ctx : Context) return Natural is
+   begin
+      return Max_Nat (Target_Ptr_Align (Ctx), Target_Scalar_Align (Ctx, 8));
+   end Target_Arr_Desc_Align;
+
+   function Al_Ptr (Ctx : Context) return String is
+   begin
+      return Img (Target_Ptr_Align (Ctx));
+   end Al_Ptr;
+
+   function Al_I64 (Ctx : Context) return String is
+   begin
+      return Img (Target_Scalar_Align (Ctx, 8));
+   end Al_I64;
+
+   function Al_I32 (Ctx : Context) return String is
+   begin
+      return Img (Target_Scalar_Align (Ctx, 4));
+   end Al_I32;
+
+   function Al_Arr_Desc (Ctx : Context) return String is
+   begin
+      return Img (Target_Arr_Desc_Align (Ctx));
+   end Al_Arr_Desc;
 
    function Subst_Tree (Ctx : Context; T : TREE) return TREE is
       Cur : TREE := T;
@@ -443,7 +584,7 @@ package body Cg_State is
       K  : constant String := Next_Reg (Ctx.E, Pfx & "k");
    begin
       Add_Global_Decl (Ctx.E, Sym, Format_Data_Item ("export", Sym, "i8", ".i8 0", 1));
-      Emit_Entry_Alloca (Ctx.E, Nd & " = alloca array(4, ptr), align 8");
+      Emit_Entry_Alloca (Ctx.E, Nd & " = alloca array(4, ptr), align " & Al_Ptr (Ctx));
       Emit_Inst (Ctx.E, K & " = addr " & Sym);
       Emit_Inst (Ctx.E, "call @__ada_display_push(" & Nd & ", " & K & ", " & Val_Ptr & ")");
    end Emit_Display_Push_Slot;
@@ -474,7 +615,7 @@ package body Cg_State is
    begin
       if ETI.Kind = TK_Constrained_Array and then not ETI.Is_Dynamic then
          declare
-            Stride : constant Natural := Elem_Storage_Size (ETI);
+            Stride : constant Natural := Elem_Storage_Size (Ctx, ETI);
             BOff   : constant String := Next_Reg (Ctx.E, "ebo");
          begin
             Emit_Inst (Ctx.E, BOff & " = mul.i64 " & Idx_64 & ", " & Img (Stride));
@@ -1081,7 +1222,7 @@ package body Cg_State is
                   SV : constant String := Next_Reg (Ctx.E, "etsv");
                begin
                   Emit_Inst (Ctx.E, SP & " = field_ptr " & To_String (F_Ty) & ", " & To_String (F_Ptr) & ", 1");
-                  Emit_Inst (Ctx.E, SV & " = load.ptr " & SP & ", align 8");
+                  Emit_Inst (Ctx.E, SV & " = load.ptr " & SP & ", align " & Al_Ptr (Ctx));
                   return SV;
                end;
             end if;
@@ -1110,18 +1251,18 @@ package body Cg_State is
       return Name;
    end Get_Arr_Desc_Type;
 
-   function Elem_Storage_Size (ETI : Type_Info) return Natural is
+   function Elem_Storage_Size (Ctx : Context; ETI : Type_Info) return Natural is
    begin
       if ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic then
-         return Arr_Desc_Size;
+         return Target_Arr_Desc_Size (Ctx);
       end if;
       return Max_Nat (1, Align_Up (ETI.Byte_Size, Max_Nat (1, ETI.Align)));
    end Elem_Storage_Size;
 
-   function Elem_Storage_Align (ETI : Type_Info) return Natural is
+   function Elem_Storage_Align (Ctx : Context; ETI : Type_Info) return Natural is
    begin
       if ETI.Kind = TK_Constrained_Array and then ETI.Is_Dynamic then
-         return 8;
+         return Target_Arr_Desc_Align (Ctx);
       end if;
       return Max_Nat (1, ETI.Align);
    end Elem_Storage_Align;
@@ -1371,8 +1512,8 @@ package body Cg_State is
       procedure Append_Field (Comp_Id : TREE; FT : Type_Info) is
          FE     : Field_Entry;
          F_Pir  : constant String  := Elem_Storage_Pir_Type (Ctx, FT);
-         F_Sz   : constant Natural := Elem_Storage_Size (FT);
-         F_Al   : constant Natural := Elem_Storage_Align (FT);
+         F_Sz   : constant Natural := Elem_Storage_Size (Ctx, FT);
+         F_Al   : constant Natural := Elem_Storage_Align (Ctx, FT);
          Off_Al : constant Natural := Align_Up (Offset, F_Al);
       begin
          if FIdx > 0 then
@@ -1444,8 +1585,8 @@ package body Cg_State is
                         CT      : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, VCID));
                         FT      : constant Type_Info := Get_Type_Info (Ctx, CT);
                         F_Pir   : constant String  := Elem_Storage_Pir_Type (Ctx, FT);
-                        F_Sz    : constant Natural := Elem_Storage_Size (FT);
-                        F_Al    : constant Natural := Elem_Storage_Align (FT);
+                        F_Sz    : constant Natural := Elem_Storage_Size (Ctx, FT);
+                        F_Al    : constant Natural := Elem_Storage_Align (Ctx, FT);
                         V_Off_A : constant Natural := Align_Up (V_Off, F_Al);
                         FE      : Field_Entry;
                         VCK     : constant Unsigned_32 := Tree_Key (VCID);
@@ -1580,19 +1721,19 @@ package body Cg_State is
       if U32_Sets.Contains (Ctx.In_Progress_Recs, Key) then
          Info.Kind := TK_Record;
          Info.Pir_Type := To_Unbounded_String (TName);
-         Info.Byte_Size := 8;
-         Info.Align := 8;
+         Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+         Info.Align := Target_Ptr_Align (Ctx);
          return Info;
       end if;
       Info.Kind := TK_Record;
       Info.Pir_Type := To_Unbounded_String (TName);
       Info.Byte_Size := 8;
-      Info.Align := 8;
+      Info.Align := Target_Scalar_Align (Ctx, 8);
 
       if Is_Void_Tree (Base_Rec) or else KIND (Base_Rec) /= DN_RECORD then
          Add_Type_Decl (Ctx.E, Format_Agg_Type (TName, "struct", "i64"));
          Info.Byte_Size := 8;
-         Info.Align := 8;
+         Info.Align := Target_Scalar_Align (Ctx, 8);
          if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
             Type_Maps.Include (Ctx.Types, Key, Info);
          end if;
@@ -1635,7 +1776,7 @@ package body Cg_State is
                         FE  : Field_Entry := Field_Maps.Element (Ctx.Fields, CK);
                         CT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, CID));
                         FT  : constant Type_Info := Get_Type_Info (Ctx, CT);
-                        Al  : constant Natural := Elem_Storage_Align (FT);
+                        Al  : constant Natural := Elem_Storage_Align (Ctx, FT);
                         Off : constant Natural := Align_Up (Max_End, Al);
                      begin
                         FE.Has_Explicit_Offset := True;
@@ -1731,7 +1872,7 @@ package body Cg_State is
                                        else
                                           FE.Bit_Size := 0;
                                           declare
-                                             Comp_Sz : constant Natural := Elem_Storage_Size (FT_R);
+                                             Comp_Sz : constant Natural := Elem_Storage_Size (Ctx, FT_R);
                                           begin
                                              if FE.Byte_Offset + Comp_Sz > Comp_End then
                                                 Comp_End := FE.Byte_Offset + Comp_Sz;
@@ -1787,7 +1928,7 @@ package body Cg_State is
                         FE  : constant Field_Entry := Field_Maps.Element (Ctx.Fields, CK);
                         CT  : constant TREE := Subst_Tree (Ctx, D (SM_OBJ_TYPE, Can_C));
                         FT  : constant Type_Info := Get_Type_Info (Ctx, CT);
-                        FSz : constant Natural := Elem_Storage_Size (FT);
+                        FSz : constant Natural := Elem_Storage_Size (Ctx, FT);
                         FPT : constant String := Elem_Storage_Pir_Type (Ctx, FT, Exact_Dims => True);
                      begin
                         if FE.Has_Explicit_Offset
@@ -1914,8 +2055,8 @@ package body Cg_State is
       if Is_Task_Type (R) then
          Info.Kind      := TK_Scalar;
          Info.Pir_Type  := To_Unbounded_String ("ptr");
-         Info.Byte_Size := 8;
-         Info.Align     := 8;
+         Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+         Info.Align     := Target_Ptr_Align (Ctx);
          if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then Type_Maps.Include (Ctx.Types, Key, Info); end if;
          return Info;
 
@@ -1943,9 +2084,14 @@ package body Cg_State is
             end if;
             Info.Kind      := TK_Scalar;
             Info.Pir_Type  := To_Unbounded_String (Pir_Scalar_Type (Eff_R));
-            Bits           := Scalar_Bits (Eff_R);
-            Info.Byte_Size := Max_Nat (1, Bits / 8);
-            Info.Align     := Info.Byte_Size;
+            if To_String (Info.Pir_Type) = "ptr" then
+               Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+               Info.Align     := Target_Ptr_Align (Ctx);
+            else
+               Bits           := Scalar_Bits (Eff_R);
+               Info.Byte_Size := Max_Nat (1, Bits / 8);
+               Info.Align     := Target_Scalar_Align (Ctx, Info.Byte_Size);
+            end if;
          end;
          if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then Type_Maps.Include (Ctx.Types, Key, Info); end if;
          return Info;
@@ -2034,7 +2180,7 @@ package body Cg_State is
                if Info.Is_Bit_Packed then
                   E_Al := 1;
                else
-                  E_Al := Elem_Storage_Align (EI);
+                  E_Al := Elem_Storage_Align (Ctx, EI);
                end if;
                Info.Align := E_Al;
                if All_St and then Total <= 16_777_216 then
@@ -2043,7 +2189,7 @@ package body Cg_State is
                      N_Elems : constant Long_Integer :=
                        Max_I64 (1, Long_Integer (Total));
                      Elem_Stride : constant Long_Integer :=
-                       Long_Integer (Elem_Storage_Size (EI));
+                       Long_Integer (Elem_Storage_Size (Ctx, EI));
                      Tot_Bytes : Long_Integer;
                      TName   : constant String :=
                        "@ada_arr_" & Tree_Key_Str (R) &
@@ -2088,15 +2234,15 @@ package body Cg_State is
                      else
                         Info.Is_Dynamic := True;
                         Info.Pir_Type := To_Unbounded_String ("ptr");
-                        Info.Byte_Size := 8;
-                        Info.Align := 8;
+                        Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+                        Info.Align := Target_Ptr_Align (Ctx);
                      end if;
                   end;
                else
                   Info.Is_Dynamic := True;
                   Info.Pir_Type := To_Unbounded_String ("ptr");
-                  Info.Byte_Size := 8;
-                  Info.Align := 8;
+                  Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+                  Info.Align := Target_Ptr_Align (Ctx);
                end if;
             end;
             if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
@@ -2123,8 +2269,8 @@ package body Cg_State is
             end loop;
             Info.NDims := Dim;
             Info.Pir_Type := To_Unbounded_String ("ptr");
-            Info.Byte_Size := 8;
-            Info.Align := 8;
+            Info.Byte_Size := Target_Ptr_Bytes (Ctx);
+            Info.Align := Target_Ptr_Align (Ctx);
             if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
                Type_Maps.Include (Ctx.Types, Key, Info);
             end if;
@@ -2135,7 +2281,7 @@ package body Cg_State is
          Info.Kind := TK_Scalar;
          Info.Pir_Type := To_Unbounded_String ("i64");
          Info.Byte_Size := 8;
-         Info.Align := 8;
+         Info.Align := Target_Scalar_Align (Ctx, 8);
          if Tree_Maps.Is_Empty (Ctx.Generic_Subst) then
             Type_Maps.Include (Ctx.Types, Key, Info);
          end if;
@@ -3100,7 +3246,7 @@ package body Cg_State is
                   FP  : constant String := Next_Reg (Ctx.E, "slp");
                   NSL : constant String := Next_Reg (Ctx.E, "sl");
                   I1  : constant String := FP & " = field_ptr " & To_String (PI.Frame_Type) & ", " & To_String (SL) & ", 0";
-                  I2  : constant String := NSL & " = load.ptr " & FP & ", align 8";
+                  I2  : constant String := NSL & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx);
                begin
                   if Hoist_Entry then
                      Emit_Entry_Alloca (Ctx.E, I1);
@@ -3130,7 +3276,7 @@ package body Cg_State is
             GA : constant String := Emit_Sym_Addr (Ctx, To_String (V.Pir_Name), V.Is_Display_Sym, "gpa");
             LP : constant String := Next_Reg (Ctx.E, "gpl");
          begin
-            Emit_Inst (Ctx.E, LP & " = load.ptr " & GA & ", align 8");
+            Emit_Inst (Ctx.E, LP & " = load.ptr " & GA & ", align " & Al_Ptr (Ctx));
             return LP;
          end;
       elsif V.Kind = VK_Local_Ptr
@@ -3139,7 +3285,7 @@ package body Cg_State is
          declare
             LP : constant String := Next_Reg (Ctx.E, "lpl");
          begin
-            Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (V.Pir_Name) & ", align 8");
+            Emit_Inst (Ctx.E, LP & " = load.ptr " & To_String (V.Pir_Name) & ", align " & Al_Ptr (Ctx));
             return LP;
          end;
       elsif V.Owner_Subp = Ctx.Cur_Subp_Key or else V.Owner_Subp = 0 or else V.Captured_Slot <= 0 then
@@ -3160,7 +3306,7 @@ package body Cg_State is
                      declare
                         LP : constant String := Next_Reg (Ctx.E, "ulpl");
                      begin
-                        Emit_Inst (Ctx.E, LP & " = load.ptr " & Cached & ", align 8");
+                        Emit_Inst (Ctx.E, LP & " = load.ptr " & Cached & ", align " & Al_Ptr (Ctx));
                         return LP;
                      end;
                   end if;
@@ -3176,13 +3322,13 @@ package body Cg_State is
                   Emit_Entry_Alloca (Ctx.E,
                     FP & " = field_ptr " & To_String (F_Ty) & ", " &
                     To_String (F_Ptr) & ", " & Img (V.Captured_Slot));
-                  Emit_Entry_Alloca (Ctx.E, VA & " = load.ptr " & FP & ", align 8");
+                  Emit_Entry_Alloca (Ctx.E, VA & " = load.ptr " & FP & ", align " & Al_Ptr (Ctx));
                   U64_Str_Maps.Include (Ctx.Uplevel_Cache, Cache_Key, To_Unbounded_String (VA));
                   if V.Kind = VK_Local_Ptr then
                      declare
                         LP : constant String := Next_Reg (Ctx.E, "ulpl");
                      begin
-                        Emit_Inst (Ctx.E, LP & " = load.ptr " & VA & ", align 8");
+                        Emit_Inst (Ctx.E, LP & " = load.ptr " & VA & ", align " & Al_Ptr (Ctx));
                         return LP;
                      end;
                   end if;

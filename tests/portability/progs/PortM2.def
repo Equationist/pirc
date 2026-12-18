@@ -1,0 +1,5 @@
+(* Copyright (c) 2026 Ummon Karpe - SPDX-License-Identifier: MIT
+   Cross-platform portability probe for Modula-2 (m2-pir). *)
+DEFINITION MODULE PortM2;
+  PROCEDURE PortTest(): LONGINT;
+END PortM2.
