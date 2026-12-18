@@ -2365,7 +2365,7 @@ int main(int argc, char **argv) {
     path_dirname(parent1, cfg.root_dir, sizeof(cfg.root_dir));
 
     path_fmt(cfg.ada_front_dir, sizeof(cfg.ada_front_dir), "%s/frontends/ada-pir", cfg.root_dir);
-    path_fmt(cfg.diana_bin, sizeof(cfg.diana_bin), "%s/frontends/diana/bin", cfg.root_dir);
+    path_fmt(cfg.diana_bin, sizeof(cfg.diana_bin), "%s/diana/bin", cfg.ada_front_dir);
     path_fmt(cfg.diana2pir, sizeof(cfg.diana2pir), "%s/bin/diana2pir", cfg.ada_front_dir);
     path_fmt(cfg.ada83_bind, sizeof(cfg.ada83_bind), "%s/bin/ada83_bind", cfg.ada_front_dir);
     path_fmt(cfg.rtl_img, sizeof(cfg.rtl_img), "%s/build/rtl_lib", cfg.ada_front_dir);

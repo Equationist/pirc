@@ -9,14 +9,14 @@
 # Modes:
 #   default          : Build one self-hosted stage from DIANA_BIN/DIANA2PIR/ADA83_BIND/RTL_IMG
 #                      (with --verify-stage2: build two consecutive stages and assert 0-byte PIR fixed point)
-#   --install        : Install final self-hosted binaries into frontends/diana/bin and bin/
+#   --install        : Install final self-hosted binaries into diana/bin and bin/
 #   --build-rtl <diana_bin> <rtl_dir> : Build an Ada 83 RTL library image using <diana_bin>
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ADA="$SCRIPT_DIR/ada-pir"
-DIANA_DIR="$ROOT/frontends/diana"
+DIANA_DIR="$SCRIPT_DIR/diana"
 DIANA_SRC="$DIANA_DIR/source"
 DIANA_FE="$DIANA_DIR/frontend"
 A83_SRC="$SCRIPT_DIR/src"
@@ -258,7 +258,7 @@ compare_stages() {
 }
 
 FINAL_BIN=""
-S0_DIANA="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
+S0_DIANA="${DIANA_BIN:-$DIANA_DIR/bin}"
 S0_D2P="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
 S0_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
 S0_RTL="${RTL_IMG:-$SCRIPT_DIR/build/rtl_lib}"

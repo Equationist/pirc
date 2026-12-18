@@ -1258,7 +1258,7 @@ run_host_target_agnostic_case() {
     local name="50_host_target_agnostic"
     local d2p="$ROOT/frontends/ada-pir/bin/diana2pir"
     local abind="${ADA83_BIND:-$ROOT/frontends/ada-pir/bin/ada83_bind}"
-    local dbin="$ROOT/frontends/diana/bin"
+    local dbin="$ROOT/frontends/ada-pir/diana/bin"
     local rtl="$ROOT/frontends/ada-pir/build/rtl_lib"
 
     # 1. Verify ada83_bind defaults to .target "generic" when --target is omitted

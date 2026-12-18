@@ -4,7 +4,7 @@
 # Makefile for ada-pir (DIANA Ada 83 -> PIR frontend + runtime + RTL image)
 # 100% zero-GNAT, zero-prebuilt-binary bootstrap via pirboot + boot/stage0/ada_s0.adb.
 ROOT       := $(abspath ../..)
-DIANA_DIR  := $(abspath ../diana)
+DIANA_DIR  := $(abspath diana)
 DIANA_SRC  := $(DIANA_DIR)/source
 DIANA_FE   := $(DIANA_DIR)/frontend
 CC         ?= cc

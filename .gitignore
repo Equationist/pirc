@@ -87,19 +87,19 @@ a.out
 /frontends/fpc-pir/build/
 
 # Frontends: diana (vendored) build outputs
-/frontends/diana/bin/
-/frontends/diana/obj/
-/frontends/diana/lib/
-/frontends/diana/alire/
-/frontends/diana/config/
-/frontends/diana/frontend/alire/
-/frontends/diana/frontend/config/
-/frontends/diana/frontend/*/alire/
-/frontends/diana/frontend/*/config/
+/frontends/ada-pir/diana/bin/
+/frontends/ada-pir/diana/obj/
+/frontends/ada-pir/diana/lib/
+/frontends/ada-pir/diana/alire/
+/frontends/ada-pir/diana/config/
+/frontends/ada-pir/diana/frontend/alire/
+/frontends/ada-pir/diana/frontend/config/
+/frontends/ada-pir/diana/frontend/*/alire/
+/frontends/ada-pir/diana/frontend/*/config/
 # Diana Ada 83 sources use .a extension (do not ignore as C static archives)
-!frontends/diana/frontend/*/src/*.a
-!frontends/diana/misc/*.a
-!frontends/diana/source/*.a
+!frontends/ada-pir/diana/frontend/*/src/*.a
+!frontends/ada-pir/diana/misc/*.a
+!frontends/ada-pir/diana/source/*.a
 
 # Compiled C99 test runner binaries & test caches
 /tests/tools/pir_run_timeout

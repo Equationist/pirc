@@ -35,7 +35,7 @@ All vendored frontends in this repository are permissively licensed under MIT/BS
 
 - **C** ([`frontends/cc-pir/`](./frontends/cc-pir/)) — Adapted from [`slimcc`](https://github.com/fuhsnn/slimcc), with 3-stage self-hosting bootstrap support.
 - **Fortran 77** ([`frontends/f77-pir/`](./frontends/f77-pir/)) — Adapted from AT&T/Bellcore [`f2c`](https://www.netlib.org/f2c/), emitting PIR HIR with Fortran `noalias` semantics and a standalone C99 runtime.
-- **Ada 83** ([`frontends/ada-pir/`](./frontends/ada-pir/)) — Built on the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend (`frontends/diana/`), bootstrapped via `pirboot`.
+- **Ada 83** ([`frontends/ada-pir/`](./frontends/ada-pir/)) — Built on the vendored [`diana`](https://github.com/reznikmm/diana) Ada 83 frontend (`frontends/ada-pir/diana/`), bootstrapped via `pirboot`.
 - **Modula-2 (PIM4)** ([`frontends/m2-pir/`](./frontends/m2-pir/)) — Refactored from ETH Zurich's MacMETH Modula-2 V3.3 compiler, with a pure-PML self-hosting bootstrap.
 - **Oberon-07** ([`frontends/o7-pir/`](./frontends/o7-pir/)) — Refactored from Niklaus Wirth's Project Oberon 2013 compiler, with a pure-PML self-hosting bootstrap.
 - **Pascal (ISO 7185)** ([`frontends/p5-pir/`](./frontends/p5-pir/)) — Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 / ISO 7185), with a pure-PML self-hosting bootstrap.
@@ -145,7 +145,7 @@ This repository is licensed under the MIT License (see [`LICENSE`](./LICENSE)). 
 - PIRC compiler, `pirboot`, `pirld`, runtime, frontend adaptations/bridges, documentation, and test suites: Copyright (c) 2026 Ummon Karpe ([`LICENSE`](./LICENSE)).
 - `frontends/cc-pir/`: Adapted from upstream [`slimcc`](https://github.com/fuhsnn/slimcc), licensed under the MIT License (see [`frontends/cc-pir/LICENSE`](./frontends/cc-pir/LICENSE) and [`frontends/cc-pir/README_PIR.md`](./frontends/cc-pir/README_PIR.md)).
 - `frontends/f77-pir/`: Adapted from AT&T/Lucent/Bellcore [`f2c`](https://www.netlib.org/f2c/) (see [`frontends/f77-pir/Notice`](./frontends/f77-pir/Notice) and [`frontends/f77-pir/README.md`](./frontends/f77-pir/README.md)).
-- `frontends/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under The Unlicense (see [`frontends/diana/LICENSE`](./frontends/diana/LICENSE)).
+- `frontends/ada-pir/diana/`: Vendored from [`reznikmm/diana`](https://github.com/reznikmm/diana), released into the public domain under The Unlicense (see [`frontends/ada-pir/diana/LICENSE`](./frontends/ada-pir/diana/LICENSE)).
 - `frontends/m2-pir/`: Refactored from the ETH Zurich MacMETH Modula-2 V3.3 compiler (Copyright 1992 Departement Informatik, ETH Zuerich; see [`frontends/m2-pir/COPYRIGHT.ETH`](./frontends/m2-pir/COPYRIGHT.ETH)).
 - `frontends/o7-pir/`: Refactored from the Project Oberon 2013 compiler (`or.zip`; Copyright (C)2013 Niklaus Wirth, Juerg Gutknecht, Paul Reed; see [`frontends/o7-pir/LICENSE.ProjectOberon`](./frontends/o7-pir/LICENSE.ProjectOberon)).
 - `frontends/p5-pir/`: Adapted from [`Pascal-P5`](https://github.com/samiam95124/Pascal-P5) (ETH Zurich Pascal-P4 public domain + Copyright (c) 2020 Scott A. Franco, BSD 2-Clause License; see [`frontends/p5-pir/LICENSE.Pascal-P5`](./frontends/p5-pir/LICENSE.Pascal-P5)).

@@ -33,7 +33,7 @@ if [ -d "$SCRIPT_DIR/../lib/ada-pir" ]; then
 else
     # In-tree repository layout: frontends/ada-pir/ada-pir
     ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-    DIANA_BIN="${DIANA_BIN:-$ROOT/frontends/diana/bin}"
+    DIANA_BIN="${DIANA_BIN:-$SCRIPT_DIR/diana/bin}"
     DIANA2PIR="${DIANA2PIR:-$SCRIPT_DIR/bin/diana2pir}"
     ADA83_BIND="${ADA83_BIND:-$SCRIPT_DIR/bin/ada83_bind}"
     RTL_IMG="${RTL_IMG:-$SCRIPT_DIR/build/rtl_lib}"

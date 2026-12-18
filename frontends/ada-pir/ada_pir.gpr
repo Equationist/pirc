@@ -1,7 +1,7 @@
 -- Copyright (c) 2026 Ummon Karpe
 -- SPDX-License-Identifier: MIT
 
-with "../diana/gnat/diana.gpr";
+with "diana/gnat/diana.gpr";
 
 project Ada83_Pir is
 

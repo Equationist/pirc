@@ -107,7 +107,7 @@ if [ "$MODE" = "macos-arm64" ]; then
     ADA_LIB="$STAGE/lib/ada-pir"
     mkdir -p "$ADA_LIB/bin" "$ADA_LIB/runtime" "$ADA_LIB/rt/$SAFE_TRIPLE"
     for p in errphase fixpre libphase loadgrmr parphase prettydi semphase writelib; do
-        cp "$ROOT/frontends/diana/bin/$p" "$ADA_LIB/bin/$p"
+        cp "$ROOT/frontends/ada-pir/diana/bin/$p" "$ADA_LIB/bin/$p"
     done
     cp "$ROOT/frontends/ada-pir/bin/diana2pir" "$ROOT/frontends/ada-pir/bin/ada83_bind" "$ADA_LIB/bin/"
     chmod 755 "$ADA_LIB/bin/"*
