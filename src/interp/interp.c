@@ -1017,6 +1017,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             const PirVal *va = &fr->varargs[k];
             const PirCallArgMeta *mt = fr->vararg_meta ? &fr->vararg_meta[k] : NULL;
             if (mt && mt->byval_size > 0u) {
+                if (!interp_require_init(it, va)) return;
                 size_t al = (mt->byval_align > 8u) ? (size_t)mt->byval_align : 8u;
                 uint64_t cur_va = oaa_base_va + (uint64_t)oaa_off;
                 uint64_t al_va  = (cur_va + (uint64_t)al - 1u) & ~((uint64_t)al - 1u);
@@ -1046,7 +1047,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     dst.offset   = (int64_t)oaa_off;
                     oaa_off += (vsz + 7u) & ~(size_t)7u;
                 }
-                pir_interp_mem_write(it, dst, va->bytes, vsz, 1u);
+                interp_mem_write_val(it, dst, va, vsz, 1u, false);
             } else {
                 PirPtr dst;
                 if (!(mt && mt->force_stack) && gp_off + 8u <= 48u) {
@@ -1063,9 +1064,9 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 8u;
                 }
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
-                    pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                    interp_mem_write_ptr_val(it, dst, va, 1u);
                 } else {
-                    pir_interp_mem_write(it, dst, va->bytes, vsz <= 8u ? vsz : 8u, 1u);
+                    interp_mem_write_val(it, dst, va, vsz <= 8u ? vsz : 8u, 1u, false);
                 }
             }
         }
@@ -1126,7 +1127,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     dst.offset   = (int64_t)stk_off;
                     stk_off += (vsz + 7u) & ~(size_t)7u;
                 }
-                pir_interp_mem_write(it, dst, va->bytes, vsz, 1u);
+                interp_mem_write_val(it, dst, va, vsz, 1u, false);
             } else {
                 PirPtr dst;
                 if (cur_gr + 8 <= 0) {
@@ -1142,9 +1143,9 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     stk_off += 8u;
                 }
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
-                    pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                    interp_mem_write_ptr_val(it, dst, va, 1u);
                 } else {
-                    pir_interp_mem_write(it, dst, va->bytes, vsz <= 8u ? vsz : 8u, 1u);
+                    interp_mem_write_val(it, dst, va, vsz <= 8u ? vsz : 8u, 1u, false);
                 }
             }
         }
@@ -1206,9 +1207,12 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 8u;
                 }
                 uint8_t tmp[8];
+                uint8_t init_arr[8];
                 memcpy(tmp, va->bytes, 8u);
+                unpack_init_arr(va->uninit_mask, init_arr, 8u);
                 bswap_inplace(tmp, 8u);
-                pir_interp_mem_write(it, dst, tmp, 8u, 1u);
+                bswap_inplace(init_arr, 8u);
+                interp_mem_write_with_init(it, dst, tmp, init_arr, 8u, 1u);
             } else {
                 const PirCallArgMeta *mt = fr->vararg_meta ? &fr->vararg_meta[k] : NULL;
                 bool need_align8 = (mt && mt->stack_align >= 8u);
@@ -1237,13 +1241,18 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 4u;
                 }
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
-                    pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                    interp_mem_write_ptr_val(it, dst, va, 1u);
                 } else {
                     uint32_t w32 = (uint32_t)pir_val_get_u64(va);
                     uint8_t tmp[4];
+                    uint8_t init_arr[4];
+                    size_t vsz = type_byte_size(va->ty, it->ptr_bytes);
+                    memset(init_arr, 1, sizeof(init_arr));
+                    unpack_init_arr(va->uninit_mask, init_arr, vsz < 4u ? vsz : 4u);
                     memcpy(tmp, &w32, 4u);
                     bswap_inplace(tmp, 4u);
-                    pir_interp_mem_write(it, dst, tmp, 4u, 1u);
+                    bswap_inplace(init_arr, 4u);
+                    interp_mem_write_with_init(it, dst, tmp, init_arr, 4u, 1u);
                 }
             }
         }
@@ -1290,11 +1299,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 size_t vsz = (size_t)(pir_vec_bits(va->ty.u.vec) / 8u);
                 if (vsz == 0u || vsz > 64u) vsz = 8u;
                 PirPtr dst = { oaa_aid, (int64_t)oaa_off };
-                uint8_t tmp[64];
-                memset(tmp, 0, sizeof(tmp));
-                memcpy(tmp, va->bytes, vsz);
-                interp_endian_conv(it, tmp, va->ty);
-                pir_interp_mem_write(it, dst, tmp, vsz, 1u);
+                interp_mem_write_val(it, dst, va, vsz, 1u, true);
                 oaa_off += (vsz + 7u) & ~(size_t)7u;
                 continue;
             }
@@ -1312,18 +1317,25 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 8u;
                 }
                 uint8_t tmp[8];
+                uint8_t init_arr[8];
                 memset(tmp, 0, sizeof(tmp));
+                memset(init_arr, 1, sizeof(init_arr));
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_F32) {
                     /* SystemZ s390x: unpromoted 4B single-f32 struct sits at +0 in FP reg_save_area
                      * (high 32 bits of 64-bit FP reg) and right-justified at +4 in overflow stack slot. */
                     uint8_t *slot_p = in_rsa ? tmp : (tmp + 4u);
+                    uint8_t *slot_i = in_rsa ? init_arr : (init_arr + 4u);
                     memcpy(slot_p, va->bytes, 4u);
+                    unpack_init_arr(va->uninit_mask, slot_i, 4u);
                     bswap_inplace(slot_p, 4u);
+                    bswap_inplace(slot_i, 4u);
                 } else {
                     memcpy(tmp, va->bytes, 8u);
+                    unpack_init_arr(va->uninit_mask, init_arr, 8u);
                     bswap_inplace(tmp, 8u);
+                    bswap_inplace(init_arr, 8u);
                 }
-                pir_interp_mem_write(it, dst, tmp, 8u, 1u);
+                interp_mem_write_with_init(it, dst, tmp, init_arr, 8u, 1u);
             } else {
                 PirPtr dst;
                 if (cur_gp < 5u) {
@@ -1336,13 +1348,18 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                     oaa_off += 8u;
                 }
                 if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
-                    pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                    interp_mem_write_ptr_val(it, dst, va, 1u);
                 } else {
                     uint64_t w64 = pir_val_get_u64(va);
                     uint8_t tmp[8];
+                    uint8_t init_arr[8];
+                    size_t vsz = type_byte_size(va->ty, it->ptr_bytes);
+                    memset(init_arr, 1, sizeof(init_arr));
+                    unpack_init_arr(va->uninit_mask, init_arr, vsz < 8u ? vsz : 8u);
                     memcpy(tmp, &w64, 8u);
                     bswap_inplace(tmp, 8u);
-                    pir_interp_mem_write(it, dst, tmp, 8u, 1u);
+                    bswap_inplace(init_arr, 8u);
+                    interp_mem_write_with_init(it, dst, tmp, init_arr, 8u, 1u);
                 }
             }
         }
@@ -1386,6 +1403,7 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
                 }
             }
             if (mt && mt->byval_size > 0u) {
+                if (!interp_require_init(it, va)) return;
                 size_t al = (mt->byval_align > slot_sz) ? (size_t)mt->byval_align : slot_sz;
                 if (al > slot_sz) {
                     off = (off + al - 1u) & ~(al - 1u);
@@ -1426,28 +1444,25 @@ static void interp_exec_va_start(PirInterp *it, CallFrame *fr, const PirFunction
             PirPtr dst = { va_aid, (int64_t)off };
             bool be_tgt = (it->target && it->target->is_big_endian);
             if (va->ty.kind == PIR_TYPE_SCALAR && va->ty.u.scalar == PIR_SCALAR_PTR) {
-                pir_interp_mem_write_ptr(it, dst, va->ptr, 1u);
+                interp_mem_write_ptr_val(it, dst, va, 1u);
             } else if (be_tgt && va->ty.kind == PIR_TYPE_VECTOR && vsz <= 64u) {
-                uint8_t tmp[64];
-                memset(tmp, 0, sizeof(tmp));
-                memcpy(tmp, va->bytes, vsz);
-                interp_endian_conv(it, tmp, va->ty);
-                pir_interp_mem_write(it, dst, tmp, vsz, 1u);
+                interp_mem_write_val(it, dst, va, vsz, 1u, true);
             } else if (be_tgt && vsz <= 16u) {
                 if (vsz < slot_sz && slot_sz <= 8u) {
                     uint64_t wv = pir_val_get_u64(va);
                     uint8_t tmp[8];
+                    uint8_t init_arr[8];
+                    memset(init_arr, 1, sizeof(init_arr));
+                    unpack_init_arr(va->uninit_mask, init_arr, vsz);
                     memcpy(tmp, &wv, slot_sz);
                     bswap_inplace(tmp, slot_sz);
-                    pir_interp_mem_write(it, dst, tmp, slot_sz, 1u);
+                    bswap_inplace(init_arr, slot_sz);
+                    interp_mem_write_with_init(it, dst, tmp, init_arr, slot_sz, 1u);
                 } else {
-                    uint8_t tmp[16];
-                    memcpy(tmp, va->bytes, vsz);
-                    interp_endian_conv(it, tmp, va->ty);
-                    pir_interp_mem_write(it, dst, tmp, vsz, 1u);
+                    interp_mem_write_val(it, dst, va, vsz, 1u, true);
                 }
             } else {
-                pir_interp_mem_write(it, dst, va->bytes, vsz, 1u);
+                interp_mem_write_val(it, dst, va, vsz, 1u, false);
             }
             if (in_avr_va_agg && vsz == 1u) {
                 off += 1u;
@@ -1484,6 +1499,7 @@ tail_enter:
         if (fn->params[i].val_id < fn->values.len) {
             if (i < arg_count) {
                 if (fn->params[i].abi_byval_size > 0u) {
+                    if (!interp_require_init(it, &args[i])) break;
                     if (fn->params[i].abi_byval_size > PIR_MAX_ALLOC_SIZE) {
                         pir_interp_fail(it, PIR_INTERP_ERR,
                                         "byval_size %" PRIu64 " exceeds interpreter limit",
@@ -1559,12 +1575,41 @@ tail_enter:
                     PirScalarType sc = (inst->ty.kind == PIR_TYPE_VECTOR)
                                        ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
                     unsigned bits = pir_scalar_bits(sc, it->ptr_bytes);
+                    size_t bsz = (size_t)(bits / 8u);
+                    if (inst->op == PIR_OP_AND || inst->op == PIR_OP_OR) {
+                        if ((a.uninit_mask != 0u || b.uninit_mask != 0u) &&
+                            !interp_combine_bitwise_uninit(it, inst->op, &a, &b,
+                                                           (size_t)lanes * bsz, &r0.uninit_mask)) {
+                            break;
+                        }
+                    } else if (inst->op == PIR_OP_SHL || inst->op == PIR_OP_SHR) {
+                        if (!interp_require_init(it, &b)) break;
+                    } else {
+                        if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
+                    }
+                    uint64_t lmask = byte_mask_u64(bsz);
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         uint64_t ua = read_lane_u64(&a, l, bits);
                         uint64_t ub = read_lane_u64(&b, l, bits);
                         uint64_t out_l = 0u;
                         if (!eval_int_binop_lane(it, inst->op, inst->flags, bits, ua, ub, &out_l)) break;
                         write_lane_u64(&r0, l, bits, out_l);
+                        if ((inst->op == PIR_OP_SHL || inst->op == PIR_OP_SHR) && a.uninit_mask != 0u) {
+                            size_t loff = (size_t)l * bsz;
+                            uint64_t lane_um = (a.uninit_mask >> loff) & lmask;
+                            if (lane_um != 0u) {
+                                unsigned sh = (unsigned)(ub & (uint64_t)(bits - 1u));
+                                if ((sh % 8u) != 0u) {
+                                    pir_interp_fail(it, PIR_INTERP_UB, "uninitialized memory read");
+                                    break;
+                                }
+                                unsigned k = sh / 8u;
+                                uint64_t res_um = (inst->op == PIR_OP_SHL)
+                                                  ? ((lane_um << k) & lmask)
+                                                  : (lane_um >> k);
+                                r0.uninit_mask |= (res_um << loff);
+                            }
+                        }
                     }
                     break;
                 }
@@ -1574,6 +1619,7 @@ tail_enter:
                 case PIR_OP_MUL_OVF_S: case PIR_OP_MUL_OVF_U: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t mask = width_mask(bits);
                     uint64_t ua = pir_val_get_u64(&a) & mask;
@@ -1617,6 +1663,8 @@ tail_enter:
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
                     PirVal c = eval_operand(it, &fr, &inst->operands[2]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b) ||
+                        !interp_require_init(it, &c)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t mask = width_mask(bits);
                     uint64_t ua = pir_val_get_u64(&a) & mask;
@@ -1655,6 +1703,7 @@ tail_enter:
                 case PIR_OP_MUL_WIDE_S: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     uint64_t lo = 0u, hi = 0u;
                     if (inst->ty.u.scalar == PIR_SCALAR_I16) {
                         if (inst->op == PIR_OP_MUL_WIDE_U) {
@@ -1691,6 +1740,7 @@ tail_enter:
                 case PIR_OP_CLZ: case PIR_OP_CTZ: case PIR_OP_POPCNT: case PIR_OP_BSWAP:
                 case PIR_OP_BITREV: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &a)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t ua = pir_val_get_u64(&a) & width_mask(bits);
                     uint64_t res = 0u;
@@ -1733,6 +1783,7 @@ tail_enter:
                 case PIR_OP_ROTL: case PIR_OP_ROTR: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t mask = width_mask(bits);
                     uint64_t ua = pir_val_get_u64(&a) & mask;
@@ -1750,6 +1801,7 @@ tail_enter:
                 case PIR_OP_FADD: case PIR_OP_FSUB: case PIR_OP_FMUL: case PIR_OP_FDIV: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     uint32_t lanes = (inst->ty.kind == PIR_TYPE_VECTOR) ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType sc = (inst->ty.kind == PIR_TYPE_VECTOR)
                                        ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
@@ -1775,6 +1827,7 @@ tail_enter:
 
                 case PIR_OP_FABS: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &a)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t mask = (bits == 32u) ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
                     write_lane_u64(&r0, 0u, bits, read_lane_u64(&a, 0u, bits) & mask);
@@ -1784,6 +1837,7 @@ tail_enter:
                 case PIR_OP_FMIN: case PIR_OP_FMAX: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     PirScalarType sc = inst->ty.u.scalar;
                     if (sc == PIR_SCALAR_F32) {
                         uint32_t ba = (uint32_t)read_lane_u64(&a, 0u, 32u);
@@ -1834,6 +1888,7 @@ tail_enter:
                 case PIR_OP_FSQRT: case PIR_OP_FLOOR: case PIR_OP_CEIL:
                 case PIR_OP_FTRUNC: case PIR_OP_ROUND: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &a)) break;
                     PirScalarType sc = inst->ty.u.scalar;
                     if (sc == PIR_SCALAR_F32) {
                         float fa = (float)read_lane_f64(&a, 0u, sc);
@@ -1857,6 +1912,8 @@ tail_enter:
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
                     PirVal cv = eval_operand(it, &fr, &inst->operands[2]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b) ||
+                        !interp_require_init(it, &cv)) break;
                     uint32_t lanes = (inst->ty.kind == PIR_TYPE_VECTOR) ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType sc = (inst->ty.kind == PIR_TYPE_VECTOR)
                                        ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
@@ -1878,6 +1935,7 @@ tail_enter:
 
                 case PIR_OP_FNEG: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &a)) break;
                     uint32_t lanes = (inst->ty.kind == PIR_TYPE_VECTOR) ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType sc = (inst->ty.kind == PIR_TYPE_VECTOR)
                                        ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
@@ -1896,6 +1954,7 @@ tail_enter:
                 case PIR_OP_CMP_GE_S: case PIR_OP_CMP_GE_U: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     if (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_PTR) {
                         uint64_t pa = pir_interp_ptr_to_int(it, a.ptr);
                         uint64_t pb = pir_interp_ptr_to_int(it, b.ptr);
@@ -1938,6 +1997,7 @@ tail_enter:
                 case PIR_OP_FCMP_ULE: case PIR_OP_FCMP_UGT: case PIR_OP_FCMP_UGE: {
                     PirVal a = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal b = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &a) || !interp_require_init(it, &b)) break;
                     bool is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
                     uint32_t lanes = is_vec ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType sc = is_vec ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar;
@@ -1955,8 +2015,11 @@ tail_enter:
                     PirVal tv   = eval_operand(it, &fr, &inst->operands[1]);
                     PirVal fv   = eval_operand(it, &fr, &inst->operands[2]);
                     if (inst->ty.kind == PIR_TYPE_VECTOR) {
+                        if (!interp_require_init(it, &cond)) break;
                         uint32_t lanes = pir_vec_lanes(inst->ty.u.vec);
                         unsigned bits = pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), it->ptr_bytes);
+                        size_t bsz = (size_t)(bits / 8u);
+                        uint64_t lmask = byte_mask_u64(bsz);
                         uint64_t all1 = width_mask(bits);
                         for (uint32_t l = 0u; l < lanes; ++l) {
                             uint64_t m = read_lane_u64(&cond, l, bits);
@@ -1964,7 +2027,10 @@ tail_enter:
                                 pir_interp_fail(it, PIR_INTERP_UB, "invalid vector select mask lane");
                                 break;
                             }
-                            write_lane_u64(&r0, l, bits, m ? read_lane_u64(&tv, l, bits) : read_lane_u64(&fv, l, bits));
+                            const PirVal *src_v = m ? &tv : &fv;
+                            write_lane_u64(&r0, l, bits, read_lane_u64(src_v, l, bits));
+                            size_t loff = (size_t)l * bsz;
+                            r0.uninit_mask |= (((src_v->uninit_mask >> loff) & lmask) << loff);
                         }
                     } else {
                         uint8_t cb = 0u;
@@ -1977,21 +2043,31 @@ tail_enter:
 
                 case PIR_OP_ZEXT: case PIR_OP_SEXT: case PIR_OP_TRUNC: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (inst->op == PIR_OP_SEXT && !interp_require_init(it, &src)) break;
                     bool is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
                     uint32_t lanes = is_vec ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     unsigned sb = pir_scalar_bits(is_vec ? pir_vec_elem_scalar(src.ty.u.vec) : src.ty.u.scalar, it->ptr_bytes);
                     unsigned db = pir_scalar_bits(is_vec ? pir_vec_elem_scalar(inst->ty.u.vec) : inst->ty.u.scalar, it->ptr_bytes);
+                    size_t sbsz = (size_t)(sb / 8u);
+                    size_t dbsz = (size_t)(db / 8u);
+                    size_t keep_bsz = (sbsz < dbsz) ? sbsz : dbsz;
+                    uint64_t kmask = byte_mask_u64(keep_bsz);
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         uint64_t uv = read_lane_u64(&src, l, sb);
                         uint64_t rv = (inst->op == PIR_OP_SEXT) ? ((uint64_t)sext_u64(uv, sb) & width_mask(db))
                                                                 : (uv & width_mask(db));
                         write_lane_u64(&r0, l, db, rv);
+                        if (inst->op != PIR_OP_SEXT && src.uninit_mask != 0u) {
+                            uint64_t lum = (src.uninit_mask >> ((size_t)l * sbsz)) & kmask;
+                            r0.uninit_mask |= (lum << ((size_t)l * dbsz));
+                        }
                     }
                     break;
                 }
 
                 case PIR_OP_FPEXT: case PIR_OP_FPTRUNC: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &src)) break;
                     bool is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
                     uint32_t lanes = is_vec ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType ss = is_vec ? pir_vec_elem_scalar(src.ty.u.vec) : src.ty.u.scalar;
@@ -2004,6 +2080,7 @@ tail_enter:
 
                 case PIR_OP_FPTOSI: case PIR_OP_FPTOUI: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &src)) break;
                     bool is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
                     uint32_t lanes = is_vec ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     PirScalarType ss = is_vec ? pir_vec_elem_scalar(src.ty.u.vec) : src.ty.u.scalar;
@@ -2018,6 +2095,7 @@ tail_enter:
 
                 case PIR_OP_SITOFP: case PIR_OP_UITOFP: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &src)) break;
                     bool is_vec = (inst->ty.kind == PIR_TYPE_VECTOR);
                     uint32_t lanes = is_vec ? pir_vec_lanes(inst->ty.u.vec) : 1u;
                     unsigned sb = pir_scalar_bits(is_vec ? pir_vec_elem_scalar(src.ty.u.vec) : src.ty.u.scalar, it->ptr_bytes);
@@ -2037,12 +2115,14 @@ tail_enter:
 
                 case PIR_OP_PTRTOINT: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &src)) break;
                     pir_val_set_u64(&r0, inst->ty, pir_interp_ptr_to_int(it, src.ptr));
                     break;
                 }
 
                 case PIR_OP_INTTOPTR: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &src)) break;
                     r0.ptr = pir_interp_int_to_ptr(it, pir_val_get_u64(&src));
                     break;
                 }
@@ -2050,6 +2130,8 @@ tail_enter:
                 case PIR_OP_ADDRSPACECAST: {
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
                     r0.ptr = src.ptr;
+                    r0.uninit_mask = src.uninit_mask;
+                    memcpy(r0.bytes, src.bytes, it->ptr_bytes);
                     break;
                 }
 
@@ -2057,32 +2139,61 @@ tail_enter:
                     PirVal src = eval_operand(it, &fr, &inst->operands[0]);
                     bool src_is_ptr = (src.ty.kind == PIR_TYPE_SCALAR && src.ty.u.scalar == PIR_SCALAR_PTR);
                     bool dst_is_ptr = (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_PTR);
+                    size_t src_sz = type_byte_size(src.ty, it->ptr_bytes);
+                    size_t dst_sz = type_byte_size(inst->ty, it->ptr_bytes);
                     if (src_is_ptr && dst_is_ptr) {
                         r0.ptr = src.ptr;
+                        r0.uninit_mask = src.uninit_mask;
+                        memcpy(r0.bytes, src.bytes, it->ptr_bytes);
                     } else if (src_is_ptr) {
                         uint8_t buf[64];
+                        uint8_t init_arr[64];
                         memset(buf, 0, sizeof(buf));
-                        uint64_t a = pir_interp_ptr_to_int(it, src.ptr);
-                        memcpy(buf, &a, it->ptr_bytes);
+                        memset(init_arr, 1, sizeof(init_arr));
+                        if (src.uninit_mask == 0u) {
+                            uint64_t a = pir_interp_ptr_to_int(it, src.ptr);
+                            memcpy(buf, &a, it->ptr_bytes);
+                        } else {
+                            memcpy(buf, src.bytes, it->ptr_bytes);
+                            unpack_init_arr(src.uninit_mask, init_arr, it->ptr_bytes);
+                        }
                         interp_endian_conv(it, buf, src.ty);
                         interp_endian_conv(it, buf, inst->ty);
+                        interp_endian_conv(it, init_arr, src.ty);
+                        interp_endian_conv(it, init_arr, inst->ty);
                         memcpy(r0.bytes, buf, sizeof(r0.bytes));
+                        r0.uninit_mask = pack_uninit_mask(init_arr, dst_sz);
                     } else if (dst_is_ptr) {
                         uint8_t buf[64];
+                        uint8_t init_arr[64];
                         memset(buf, 0, sizeof(buf));
+                        memset(init_arr, 1, sizeof(init_arr));
                         memcpy(buf, src.bytes, sizeof(buf));
+                        unpack_init_arr(src.uninit_mask, init_arr, src_sz);
                         interp_endian_conv(it, buf, src.ty);
                         interp_endian_conv(it, buf, inst->ty);
-                        uint64_t a = 0u;
-                        memcpy(&a, buf, it->ptr_bytes);
-                        r0.ptr = pir_interp_int_to_ptr(it, a);
+                        interp_endian_conv(it, init_arr, src.ty);
+                        interp_endian_conv(it, init_arr, inst->ty);
+                        memcpy(r0.bytes, buf, it->ptr_bytes);
+                        r0.uninit_mask = pack_uninit_mask(init_arr, it->ptr_bytes);
+                        if (r0.uninit_mask == 0u) {
+                            uint64_t a = 0u;
+                            memcpy(&a, buf, it->ptr_bytes);
+                            r0.ptr = pir_interp_int_to_ptr(it, a);
+                        }
                     } else {
                         uint8_t buf[64];
+                        uint8_t init_arr[64];
                         memset(buf, 0, sizeof(buf));
+                        memset(init_arr, 1, sizeof(init_arr));
                         memcpy(buf, src.bytes, sizeof(buf));
+                        unpack_init_arr(src.uninit_mask, init_arr, src_sz);
                         interp_endian_conv(it, buf, src.ty);
                         interp_endian_conv(it, buf, inst->ty);
+                        interp_endian_conv(it, init_arr, src.ty);
+                        interp_endian_conv(it, init_arr, inst->ty);
                         memcpy(r0.bytes, buf, sizeof(r0.bytes));
+                        r0.uninit_mask = pack_uninit_mask(init_arr, dst_sz);
                     }
                     break;
                 }
@@ -2091,8 +2202,10 @@ tail_enter:
                     PirVal sc = eval_operand(it, &fr, &inst->operands[0]);
                     uint32_t lanes = pir_vec_lanes(inst->ty.u.vec);
                     size_t esz = pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), it->ptr_bytes) / 8u;
+                    uint64_t elem_um = sc.uninit_mask & byte_mask_u64(esz);
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         memcpy(r0.bytes + l * esz, sc.bytes, esz);
+                        r0.uninit_mask |= (elem_um << ((size_t)l * esz));
                     }
                     break;
                 }
@@ -2100,7 +2213,9 @@ tail_enter:
                 case PIR_OP_EXTRACT: {
                     PirVal v = eval_operand(it, &fr, &inst->operands[0]);
                     size_t esz = pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), it->ptr_bytes) / 8u;
-                    memcpy(r0.bytes, v.bytes + (size_t)inst->imm_u64 * esz, esz);
+                    size_t loff = (size_t)inst->imm_u64 * esz;
+                    memcpy(r0.bytes, v.bytes + loff, esz);
+                    r0.uninit_mask = (v.uninit_mask >> loff) & byte_mask_u64(esz);
                     break;
                 }
 
@@ -2108,8 +2223,11 @@ tail_enter:
                     PirVal v = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal s = eval_operand(it, &fr, &inst->operands[1]);
                     size_t esz = pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), it->ptr_bytes) / 8u;
+                    size_t loff = (size_t)inst->imm_u64 * esz;
+                    uint64_t lmask = byte_mask_u64(esz);
                     memcpy(r0.bytes, v.bytes, sizeof(r0.bytes));
-                    memcpy(r0.bytes + (size_t)inst->imm_u64 * esz, s.bytes, esz);
+                    memcpy(r0.bytes + loff, s.bytes, esz);
+                    r0.uninit_mask = (v.uninit_mask & ~(lmask << loff)) | ((s.uninit_mask & lmask) << loff);
                     break;
                 }
 
@@ -2118,11 +2236,13 @@ tail_enter:
                     PirVal v2 = eval_operand(it, &fr, &inst->operands[1]);
                     uint32_t lanes = pir_vec_lanes(inst->ty.u.vec);
                     size_t esz = pir_scalar_bits(pir_vec_elem_scalar(inst->ty.u.vec), it->ptr_bytes) / 8u;
+                    uint64_t lmask = byte_mask_u64(esz);
                     for (uint32_t l = 0u; l < lanes; ++l) {
                         uint8_t idx = inst->shuffle_mask[l];
-                        const uint8_t *src_b = (idx < lanes) ? (v1.bytes + idx * esz)
-                                                             : (v2.bytes + (idx - lanes) * esz);
-                        memcpy(r0.bytes + l * esz, src_b, esz);
+                        const PirVal *src_v = (idx < lanes) ? &v1 : &v2;
+                        size_t src_off = (size_t)((idx < lanes) ? idx : (idx - lanes)) * esz;
+                        memcpy(r0.bytes + l * esz, src_v->bytes + src_off, esz);
+                        r0.uninit_mask |= (((src_v->uninit_mask >> src_off) & lmask) << ((size_t)l * esz));
                     }
                     break;
                 }
@@ -2144,6 +2264,7 @@ tail_enter:
 
                 case PIR_OP_ALLOCA_DYN: {
                     PirVal szv = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &szv)) break;
                     uint64_t sz = pir_val_get_u64(&szv);
                     uint32_t aid = pir_interp_alloc_new(it, (size_t)sz, inst->align,
                                                         false, false, true, false);
@@ -2166,6 +2287,7 @@ tail_enter:
 
                 case PIR_OP_STACKRESTORE: {
                     PirVal sp = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &sp)) break;
                     uint32_t expected_tag = 0x80000000u | (fr.frame_id & 0x7FFFFFFFu);
                     if (sp.ptr.alloc_id != expected_tag || sp.ptr.offset <= 0 ||
                         sp.ptr.offset > (int64_t)UINT32_MAX) {
@@ -2197,6 +2319,7 @@ tail_enter:
                 case PIR_OP_PTR_ADD: {
                     PirVal base = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal offv = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &base) || !interp_require_init(it, &offv)) break;
                     unsigned obits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     int64_t delta = sext_u64(pir_val_get_u64(&offv), obits);
                     if (obits > (unsigned)it->ptr_bytes * 8u) {
@@ -2261,12 +2384,28 @@ tail_enter:
 
                 case PIR_OP_LOAD: {
                     PirVal p = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &p)) break;
+                    bool is_vol = (inst->flags & PIR_FLAG_VOLATILE) != 0u;
                     if (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_PTR) {
-                        pir_interp_mem_read_ptr(it, p.ptr, &r0.ptr, inst->align);
+                        if (is_vol) {
+                            pir_interp_mem_read_ptr(it, p.ptr, &r0.ptr, inst->align);
+                        } else {
+                            interp_mem_read_ptr_val(it, p.ptr, &r0, inst->align);
+                        }
                     } else {
                         size_t sz = type_byte_size(inst->ty, it->ptr_bytes);
-                        if (pir_interp_mem_read(it, p.ptr, r0.bytes, sz, inst->align)) {
-                            interp_endian_conv(it, r0.bytes, inst->ty);
+                        if (is_vol) {
+                            if (pir_interp_mem_read(it, p.ptr, r0.bytes, sz, inst->align)) {
+                                interp_endian_conv(it, r0.bytes, inst->ty);
+                            }
+                        } else {
+                            uint8_t init_arr[64];
+                            memset(init_arr, 1, sizeof(init_arr));
+                            if (interp_mem_read_with_init(it, p.ptr, r0.bytes, init_arr, sz, inst->align)) {
+                                interp_endian_conv(it, r0.bytes, inst->ty);
+                                interp_endian_conv(it, init_arr, inst->ty);
+                                r0.uninit_mask = pack_uninit_mask(init_arr, sz);
+                            }
                         }
                     }
                     break;
@@ -2275,20 +2414,22 @@ tail_enter:
                 case PIR_OP_STORE: {
                     PirVal val = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal p   = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &p)) break;
+                    if ((inst->flags & PIR_FLAG_VOLATILE) != 0u && !interp_require_init(it, &val)) break;
                     if (inst->ty.kind == PIR_TYPE_SCALAR && inst->ty.u.scalar == PIR_SCALAR_PTR) {
-                        pir_interp_mem_write_ptr(it, p.ptr, val.ptr, inst->align);
+                        interp_mem_write_ptr_val(it, p.ptr, &val, inst->align);
                     } else {
                         size_t sz = type_byte_size(inst->ty, it->ptr_bytes);
-                        uint8_t tmp[64];
-                        memcpy(tmp, val.bytes, sz);
-                        interp_endian_conv(it, tmp, inst->ty);
-                        pir_interp_mem_write(it, p.ptr, tmp, sz, inst->align);
+                        PirVal tv = val;
+                        tv.ty = inst->ty;
+                        interp_mem_write_val(it, p.ptr, &tv, sz, inst->align, true);
                     }
                     break;
                 }
 
                 case PIR_OP_ATOMIC_LOAD: {
                     PirVal p = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &p)) break;
                     uint32_t nat = (uint32_t)type_byte_size(inst->ty, it->ptr_bytes);
                     if (inst->ty.u.scalar == PIR_SCALAR_PTR) {
                         pir_interp_mem_read_ptr(it, p.ptr, &r0.ptr, nat);
@@ -2303,6 +2444,7 @@ tail_enter:
                 case PIR_OP_ATOMIC_STORE: {
                     PirVal val = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal p   = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &val) || !interp_require_init(it, &p)) break;
                     uint32_t nat = (uint32_t)type_byte_size(inst->ty, it->ptr_bytes);
                     if (inst->ty.u.scalar == PIR_SCALAR_PTR) {
                         pir_interp_mem_write_ptr(it, p.ptr, val.ptr, nat);
@@ -2318,6 +2460,7 @@ tail_enter:
                 case PIR_OP_ATOMIC_RMW: {
                     PirVal p   = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal val = eval_operand(it, &fr, &inst->operands[1]);
+                    if (!interp_require_init(it, &p) || !interp_require_init(it, &val)) break;
                     uint32_t nat = (uint32_t)type_byte_size(inst->ty, it->ptr_bytes);
                     if (inst->ty.u.scalar == PIR_SCALAR_PTR) {
                         if (!pir_interp_mem_read_ptr(it, p.ptr, &r0.ptr, nat)) break;
@@ -2360,6 +2503,8 @@ tail_enter:
                     PirVal p    = eval_operand(it, &fr, &inst->operands[0]);
                     PirVal expv = eval_operand(it, &fr, &inst->operands[1]);
                     PirVal newv = eval_operand(it, &fr, &inst->operands[2]);
+                    if (!interp_require_init(it, &p) || !interp_require_init(it, &expv) ||
+                        !interp_require_init(it, &newv)) break;
                     uint32_t nat = (uint32_t)type_byte_size(inst->ty, it->ptr_bytes);
                     if (!pir_interp_check_access(it, p.ptr, nat, nat, true, true)) break;
                     if (inst->ty.u.scalar == PIR_SCALAR_PTR) {
@@ -2420,11 +2565,13 @@ tail_enter:
                                         inst->ty.u.scalar == PIR_SCALAR_VOID && nargs == 2u);
                         cp.has_out = sj_sret;
                         if (sj_sret) {
-                            cp.out = cargs[0].ptr;
-                            cp.jb  = cargs[1].ptr;
-                            uint32_t z32 = 0u;
-                            pir_interp_mem_write(it, cp.out, &z32, 4u, 1u);
-                        } else {
+                            if (interp_require_init(it, &cargs[0]) && interp_require_init(it, &cargs[1])) {
+                                cp.out = cargs[0].ptr;
+                                cp.jb  = cargs[1].ptr;
+                                uint32_t z32 = 0u;
+                                pir_interp_mem_write(it, cp.out, &z32, 4u, 1u);
+                            }
+                        } else if (interp_require_init(it, &cargs[0])) {
                             cp.jb  = cargs[0].ptr;
                             if (inst->results[0] != PIR_INVALID_ID) {
                                 pir_val_set_u64(&r0, fn->values.data[inst->results[0]].type, 0u);
@@ -2537,6 +2684,7 @@ tail_enter:
 
                 case PIR_OP_SWITCH: {
                     PirVal sv = eval_operand(it, &fr, &inst->operands[0]);
+                    if (!interp_require_init(it, &sv)) break;
                     unsigned bits = pir_scalar_bits(inst->ty.u.scalar, it->ptr_bytes);
                     uint64_t mask = width_mask(bits);
                     uint64_t val = pir_val_get_u64(&sv) & mask;
@@ -3056,15 +3204,22 @@ PirInterpStatus pir_interp_run(const PirModule *mod, const PirTargetSpec *target
                     if (r0_ty.kind == PIR_TYPE_SCALAR && r0_ty.u.scalar == PIR_SCALAR_I16) {
                         uint32_t lo_idx = be ? (n - 1u) : 0u;
                         uint32_t hi_idx = be ? (n - 2u) : 1u;
-                        uint32_t lo16 = (uint16_t)pir_val_get_u64(&main_rets[lo_idx]);
-                        uint32_t hi16 = (uint16_t)pir_val_get_u64(&main_rets[hi_idx]);
-                        it.exit_code = (int)(int32_t)(lo16 | (hi16 << 16u));
+                        if (interp_require_init(&it, &main_rets[lo_idx]) &&
+                            interp_require_init(&it, &main_rets[hi_idx])) {
+                            uint32_t lo16 = (uint16_t)pir_val_get_u64(&main_rets[lo_idx]);
+                            uint32_t hi16 = (uint16_t)pir_val_get_u64(&main_rets[hi_idx]);
+                            it.exit_code = (int)(int32_t)(lo16 | (hi16 << 16u));
+                        }
                     } else {
                         uint32_t lo_idx = be ? (n - 1u) : 0u;
-                        it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[lo_idx]);
+                        if (interp_require_init(&it, &main_rets[lo_idx])) {
+                            it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[lo_idx]);
+                        }
                     }
                 } else if (mfn->ret_type.kind == PIR_TYPE_SCALAR && mfn->ret_type.u.scalar != PIR_SCALAR_VOID) {
-                    it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[0]);
+                    if (interp_require_init(&it, &main_rets[0])) {
+                        it.exit_code = (int)(int32_t)pir_val_get_u64(&main_rets[0]);
+                    }
                 } else {
                     it.exit_code = 0;
                 }
