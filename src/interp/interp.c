@@ -279,7 +279,7 @@ static uint64_t pack_uninit_mask(const uint8_t *init_arr, size_t sz) {
 
 static void unpack_init_arr(uint64_t uninit_mask, uint8_t *init_arr, size_t sz) {
     for (size_t i = 0u; i < sz && i < 64u; ++i) {
-        init_arr[i] = ((uninit_mask & (UINT64_C(1) << i)) != 0u) ? 0u : 1u;
+        init_arr[i] = (uint8_t)(((uninit_mask & (UINT64_C(1) << i)) != 0u) ? 0u : 1u);
     }
 }
 

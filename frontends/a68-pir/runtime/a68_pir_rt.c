@@ -1060,8 +1060,7 @@ int64_t __a68f_mod_details(const uint8_t *name, int64_t mtype, int8_t specs,
 
     A68LoadedMod *m = &g_mods[g_n_mods];
     memset(m, 0, sizeof(*m));
-    strncpy(m->name, mname, 32);
-    m->name[32] = '\0';
+    snprintf(m->name, sizeof(m->name), "%s", mname);
 
     char hdr[32], t_type[32], t_no[32], t_nl[32], t_ng[32], t_len[32];
     int64_t m_type = -1, s_no = 0, s_nl = 0, s_ng = 0;
