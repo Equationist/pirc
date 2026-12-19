@@ -1,0 +1,6 @@
+(* Copyright (c) 2026 Ummon Karpe
+ * SPDX-License-Identifier: MIT
+ * Embedded Modula-2 (PIM4) MCU Kernel 3 Definition: NOR-Flash KV Store. *)
+DEFINITION MODULE EmbM2Flash;
+  PROCEDURE EmbRun(): LONGINT;
+END EmbM2Flash.

@@ -1,0 +1,122 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Embedded Algol 68RS MCU Kernel 3:
+    RTOS Binary-Heap Timer Scheduler + Protocol TLV State Machine
+    Exercises Algol 68 STRUCT records, VECTOR[] arrays, heap sift-up/sift-down,
+    and table/CASE-driven protocol FSM transitions on bare-metal MCUs. }
+DECS emba68_fsm CONTEXT VOID:
+
+  MODE TIMEREV = STRUCT(INT deadline, INT task id, INT ev kind);
+
+  INT hcap = 32;
+
+  PROC emb run = INT:
+  BEGIN
+    VECTOR[hcap]TIMEREV heap;
+    INT hsz := 0;
+
+    PROC push ev = (INT dl, INT tid, INT ek) VOID:
+      IF hsz < hcap THEN
+        hsz PLUSAB 1;
+        INT i := hsz;
+        BOOL done := FALSE;
+        WHILE i > 1 AND NOT done DO
+          INT p = i OVER 2;
+          IF deadline OF heap[p] <= dl THEN
+            done := TRUE
+          ELSE
+            heap[i] := heap[p];
+            i := p
+          FI
+        OD;
+        heap[i] := TIMEREV(dl, tid, ek)
+      FI;
+
+    PROC pop ev = TIMEREV:
+    BEGIN
+      TIMEREV top = heap[1];
+      TIMEREV last = heap[hsz];
+      hsz MINUSAB 1;
+      IF hsz >= 1 THEN
+        INT i := 1;
+        BOOL done := FALSE;
+        WHILE NOT done DO
+          INT c := i * 2;
+          IF c > hsz THEN
+            done := TRUE
+          ELSE
+            IF c + 1 <= hsz THEN
+              IF deadline OF heap[c + 1] < deadline OF heap[c] THEN
+                c PLUSAB 1
+              FI
+            FI;
+            IF deadline OF heap[c] >= deadline OF last THEN
+              done := TRUE
+            ELSE
+              heap[i] := heap[c];
+              i := c
+            FI
+          FI
+        OD;
+        heap[i] := last
+      FI;
+      top
+    END;
+
+    INT state := 0;
+    INT fsm acc := 0;
+    INT seed := 31337;
+    INT s1 := 1, s2 := 0;
+
+    { Seed initial 12 timer events }
+    FOR k TO 12 DO
+      seed := (seed * 1103 + 7919) MOD 65521;
+      push ev(100 + (seed MOD 400), k, seed MOD 4)
+    OD;
+
+    FOR step TO 140 DO
+      TIMEREV ev = pop ev;
+      INT ek = ev kind OF ev;
+      INT tid = task id OF ev;
+
+      { 5-state x 4-event protocol FSM }
+      IF state = 0 THEN
+        IF ek = 1 THEN fsm acc PLUSAB 17; state := 1
+        ELIF ek = 2 THEN fsm acc PLUSAB 53; state := 2
+        ELSE fsm acc PLUSAB 3; state := 0
+        FI
+      ELIF state = 1 THEN
+        IF ek = 0 THEN fsm acc PLUSAB 11; state := 2
+        ELIF ek = 3 THEN fsm acc PLUSAB 29; state := 0
+        ELSE fsm acc PLUSAB 7; state := 3
+        FI
+      ELIF state = 2 THEN
+        IF ek = 1 THEN fsm acc PLUSAB 41; state := 3
+        ELIF ek = 2 THEN fsm acc PLUSAB 101; state := 4
+        ELSE fsm acc PLUSAB 19; state := 1
+        FI
+      ELIF state = 3 THEN
+        IF ek = 0 THEN fsm acc PLUSAB 67; state := 4
+        ELIF ek = 3 THEN fsm acc PLUSAB 83; state := 1
+        ELSE fsm acc PLUSAB 23; state := 0
+        FI
+      ELSE
+        IF ek = 2 THEN fsm acc PLUSAB 131; state := 0
+        ELSE fsm acc PLUSAB 37; state := 2
+        FI
+      FI;
+
+      seed := (seed * 1103 + 7919) MOD 65521;
+      push ev(deadline OF ev + 15 + (seed MOD 97), (tid MOD 12) + 1, (ek + seed) MOD 4);
+
+      INT mixv = (fsm acc + state * 31 + deadline OF ev) MOD 65521;
+      s1 := (s1 + mixv) MOD 65521;
+      s2 := (s2 + s1) MOD 32749
+    OD;
+
+    s2 * 65536 + s1
+  END
+
+KEEP emb run
+FINISH

@@ -958,6 +958,47 @@ static void exec_thumb32(Cm4State *c, uint16_t hw1, uint16_t hw2, uint32_t pc) {
                 else if (d_op1 == 5u) ext = v & 0xFFu;
                 else { hardfault(c); return; }
                 c->r[rd] = (rn == 15u) ? ext : (c->r[rn] + ext);
+            } else if ((d_op1 & 0x8u) != 0u && (d_op2 & 0x8u) == 0u &&
+                       (d_op1 == 0x8u || d_op1 == 0x9u || d_op1 == 0xCu || d_op1 == 0xDu)) {
+                /* Parallel ADD16/SUB16/ADD8/SUB8 (S/Q/SH/U/UQ/UH) */
+                bool is_sub = (d_op1 == 0xCu || d_op1 == 0xDu);
+                bool is_16  = (d_op1 == 0x9u || d_op1 == 0xDu);
+                bool is_u   = (d_op2 & 4u) != 0u;
+                uint32_t mode = d_op2 & 3u; /* 0=wrap, 1=sat, 2=halving */
+                if (mode == 3u) { hardfault(c); return; }
+                uint32_t a = c->r[rn], b = c->r[rm], res = 0u;
+                if (is_16) {
+                    for (unsigned lane = 0u; lane < 2u; ++lane) {
+                        uint32_t sh = lane * 16u;
+                        int32_t va = is_u ? (int32_t)((a >> sh) & 0xFFFFu) : (int32_t)(int16_t)((a >> sh) & 0xFFFFu);
+                        int32_t vb = is_u ? (int32_t)((b >> sh) & 0xFFFFu) : (int32_t)(int16_t)((b >> sh) & 0xFFFFu);
+                        int32_t r = is_sub ? (va - vb) : (va + vb);
+                        if (mode == 1u) {
+                            int32_t lo = is_u ? 0 : -32768;
+                            int32_t hi = is_u ? 65535 : 32767;
+                            if (r < lo) r = lo; else if (r > hi) r = hi;
+                        } else if (mode == 2u) {
+                            r >>= 1;
+                        }
+                        res |= ((uint32_t)r & 0xFFFFu) << sh;
+                    }
+                } else {
+                    for (unsigned lane = 0u; lane < 4u; ++lane) {
+                        uint32_t sh = lane * 8u;
+                        int32_t va = is_u ? (int32_t)((a >> sh) & 0xFFu) : (int32_t)(int8_t)((a >> sh) & 0xFFu);
+                        int32_t vb = is_u ? (int32_t)((b >> sh) & 0xFFu) : (int32_t)(int8_t)((b >> sh) & 0xFFu);
+                        int32_t r = is_sub ? (va - vb) : (va + vb);
+                        if (mode == 1u) {
+                            int32_t lo = is_u ? 0 : -128;
+                            int32_t hi = is_u ? 255 : 127;
+                            if (r < lo) r = lo; else if (r > hi) r = hi;
+                        } else if (mode == 2u) {
+                            r >>= 1;
+                        }
+                        res |= ((uint32_t)r & 0xFFu) << sh;
+                    }
+                }
+                c->r[rd] = res;
             } else if ((d_op1 & 0xCu) == 0x8u && (d_op2 & 0xCu) == 0x8u) { /* REV / REV16 / RBIT / REVSH / CLZ */
                 uint32_t v = c->r[rm];
                 if (d_op1 == 0x9u && d_op2 == 0x8u) { /* REV */

@@ -4,7 +4,8 @@
 #
 # Mainframe C Benchmark Suite Runner (x86_64 & AArch64):
 #   Compares cc-pir/pirc against Clang and GNU GCC on real-world C libraries:
-#     zlib, lz4, monocypher, lua, cblas, libxml2
+#     zlib, lz4, monocypher, lua, cblas, yyjson, xxhash, kissfft, libxml2,
+#     bzip2, zstd, pcre2, libtommath, stb, sqlite3
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -159,6 +160,14 @@ EOF
         -e 's/@WITH_RUN_DEBUG@/0/g' \
         -e 's/@WITH_[A-Z0-9_]*@/0/g' \
         "$UP/libxml2/include/libxml/xmlversion.h.in" > "$TMPB/xmlcfg/libxml/xmlversion.h"
+}
+
+# Generate minimal pure-C PCRE2 config.h + pcre2.h + pcre2_chartables.c in $TMPB/pcre2cfg
+setup_pcre2_cfg() {
+    mkdir -p "$TMPB/pcre2cfg"
+    cp "$UP/pcre2/src/config.h.generic" "$TMPB/pcre2cfg/config.h"
+    cp "$UP/pcre2/src/pcre2.h.generic" "$TMPB/pcre2cfg/pcre2.h"
+    cp "$UP/pcre2/src/pcre2_chartables.c.dist" "$TMPB/pcre2cfg/pcre2_chartables.c"
 }
 
 compile_and_link() {
@@ -365,6 +374,83 @@ if want_bench libxml2; then
     run_one_bench libxml2 \
         -I"$TMPB/xmlcfg" -I"$X/include" -I"$X" -DHAVE_CONFIG_H -DLIBXML_STATIC -- \
         "${XML_SRCS[@]}"
+fi
+
+# 10. bzip2 (Burrows-Wheeler block sorting + MTF + Huffman)
+if want_bench bzip2; then
+    BZ="$UP/bzip2"
+    run_one_bench bzip2 \
+        -I"$BZ" -- \
+        "$BZ/blocksort.c" "$BZ/huffman.c" "$BZ/crctable.c" "$BZ/randtable.c" \
+        "$BZ/compress.c" "$BZ/decompress.c" "$BZ/bzlib.c" \
+        "$SCRIPT_DIR/bench_bzip2.c"
+fi
+
+# 11. Zstandard (FSE/ANS + LZ77 + Huffman)
+if want_bench zstd; then
+    ZS="$UP/zstd/lib"
+    ZSTD_SRCS=(
+        "$ZS/common/debug.c" "$ZS/common/entropy_common.c" "$ZS/common/error_private.c"
+        "$ZS/common/fse_decompress.c" "$ZS/common/xxhash.c" "$ZS/common/zstd_common.c"
+        "$ZS/compress/fse_compress.c" "$ZS/compress/hist.c" "$ZS/compress/huf_compress.c"
+        "$ZS/compress/zstd_compress.c" "$ZS/compress/zstd_compress_literals.c"
+        "$ZS/compress/zstd_compress_sequences.c" "$ZS/compress/zstd_compress_superblock.c"
+        "$ZS/compress/zstd_double_fast.c" "$ZS/compress/zstd_fast.c"
+        "$ZS/compress/zstd_lazy.c" "$ZS/compress/zstd_ldm.c" "$ZS/compress/zstd_opt.c"
+        "$ZS/decompress/huf_decompress.c" "$ZS/decompress/zstd_ddict.c"
+        "$ZS/decompress/zstd_decompress.c" "$ZS/decompress/zstd_decompress_block.c"
+        "$SCRIPT_DIR/bench_zstd.c"
+    )
+    run_one_bench zstd \
+        -I"$ZS" -I"$ZS/common" -DZSTD_DISABLE_ASM=1 -- \
+        "${ZSTD_SRCS[@]}"
+fi
+
+# 12. PCRE2 (regex compile, NFA backtracking & DFA match)
+if want_bench pcre2; then
+    setup_pcre2_cfg
+    P2="$UP/pcre2/src"
+    PCRE2_SRCS=(
+        "$P2/pcre2_auto_possess.c" "$TMPB/pcre2cfg/pcre2_chartables.c"
+        "$P2/pcre2_chkdint.c" "$P2/pcre2_compile.c" "$P2/pcre2_config.c"
+        "$P2/pcre2_context.c" "$P2/pcre2_dfa_match.c" "$P2/pcre2_error.c"
+        "$P2/pcre2_extuni.c" "$P2/pcre2_find_bracket.c" "$P2/pcre2_maketables.c"
+        "$P2/pcre2_match.c" "$P2/pcre2_match_data.c" "$P2/pcre2_newline.c"
+        "$P2/pcre2_ord2utf.c" "$P2/pcre2_pattern_info.c" "$P2/pcre2_script_run.c"
+        "$P2/pcre2_string_utils.c" "$P2/pcre2_study.c" "$P2/pcre2_substitute.c"
+        "$P2/pcre2_substring.c" "$P2/pcre2_tables.c" "$P2/pcre2_ucd.c"
+        "$P2/pcre2_valid_utf.c" "$P2/pcre2_xclass.c"
+        "$SCRIPT_DIR/bench_pcre2.c"
+    )
+    run_one_bench pcre2 \
+        -I"$TMPB/pcre2cfg" -I"$P2" -DHAVE_CONFIG_H -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC -- \
+        "${PCRE2_SRCS[@]}"
+fi
+
+# 13. LibTomMath (arbitrary-precision bignum arithmetic & Montgomery modexp)
+if want_bench libtommath; then
+    LTM="$UP/libtommath"
+    LTM_SRCS=("$LTM"/bn_*.c "$SCRIPT_DIR/bench_libtommath.c")
+    run_one_bench libtommath \
+        -I"$LTM" -- \
+        "${LTM_SRCS[@]}"
+fi
+
+# 14. stb (Perlin texture synthesis, PNG/JPEG encode & decode, DXT5 compression)
+if want_bench stb; then
+    STB="$UP/stb"
+    run_one_bench stb \
+        -I"$STB" -- \
+        "$SCRIPT_DIR/bench_stb.c"
+fi
+
+# 15. SQLite 3 (in-memory B-tree DB engine, SQL parser, VDBE VM, joins & aggregates)
+if want_bench sqlite3; then
+    SQ="$UP/sqlite3"
+    run_one_bench sqlite3 \
+        -I"$SQ" -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+        -DSQLITE_OMIT_WAL=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DQS=0 -- \
+        "$SQ/sqlite3.c" "$SCRIPT_DIR/bench_sqlite3.c"
 fi
 
 python3 "$SUITE_DIR/lib/stats_report.py" mainframe "$OUT_TSV" clang

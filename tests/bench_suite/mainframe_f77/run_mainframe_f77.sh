@@ -5,7 +5,9 @@
 # Mainframe Fortran 77 Benchmark Suite Runner (x86_64 & AArch64):
 #   Compares f77-pir/pirc against Flang and GNU gfortran on classic Netlib F77 libraries:
 #     f77_blas (Netlib BLAS), f77_linpack (LINPACK+EISPACK),
-#     f77_fftpack (FFTPACK), f77_minpack (MINPACK), f77_sparskit (CSR SpMV+CG)
+#     f77_fftpack (FFTPACK), f77_minpack (MINPACK), f77_sparskit (CSR SpMV+CG),
+#     f77_quadpack (QUADPACK), f77_rkf45 (ODE RKF45), f77_fitpack (Dierckx FITPACK),
+#     f77_shallow (NCAR Shallow-Water 2D PDE)
 #
 # Env knobs:
 #   ARCH=aarch64|x86_64   Target architecture (default: host arch)
@@ -237,6 +239,39 @@ fi
 # 5. SPARSKIT-style CSR SpMV + CG
 if want_bench f77_sparskit; then
     run_one_f77 f77_sparskit "$SCRIPT_DIR/bench_sparskit.f"
+fi
+
+# 6. Netlib QUADPACK (DQAGS adaptive Gauss-Kronrod quadrature + Wynn epsilon)
+if want_bench f77_quadpack; then
+    Q="$UP/netlib_quadpack"
+    run_one_f77 f77_quadpack \
+        "$SCRIPT_DIR/d1mach_f77.f" \
+        "$Q/dqags.f" "$Q/dqagse.f" "$Q/dqk21.f" "$Q/dqelg.f" "$Q/dqpsrt.f" \
+        "$SCRIPT_DIR/bench_quadpack.f"
+fi
+
+# 7. Netlib ODE RKF45 (Runge-Kutta-Fehlberg 4(5) adaptive ODE solver)
+if want_bench f77_rkf45; then
+    O="$UP/netlib_ode"
+    run_one_f77 f77_rkf45 \
+        "$SCRIPT_DIR/d1mach_f77.f" \
+        "$O/rkf45.f" \
+        "$SCRIPT_DIR/bench_rkf45.f"
+fi
+
+# 8. Netlib Dierckx FITPACK (B-spline smoothing curve fit + evaluation)
+if want_bench f77_fitpack; then
+    D="$UP/netlib_dierckx"
+    run_one_f77 f77_fitpack \
+        "$D/curfit.f" "$D/fpcurf.f" "$D/splev.f" "$D/fpbspl.f" \
+        "$D/fpback.f" "$D/fpgivs.f" "$D/fprota.f" "$D/fpdisc.f" \
+        "$D/fpknot.f" "$D/fprati.f" "$D/fpchec.f" \
+        "$SCRIPT_DIR/bench_fitpack.f"
+fi
+
+# 9. NCAR Shallow-Water 2D Atmospheric PDE Stencil
+if want_bench f77_shallow; then
+    run_one_f77 f77_shallow "$SCRIPT_DIR/bench_shallow.f"
 fi
 
 BASE_F="${FLANG:+flang}"

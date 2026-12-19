@@ -4,7 +4,8 @@
 #
 # Secondary Ada 83 Benchmark Suite Runner:
 #   Compares ada-pir/pirc against GNAT (GCC Ada) on realistic Ada 83 workloads:
-#     01_booch_containers, 02_avionics_ekf, 03_telemetry_crc_lz, 04_dense_lu_chol
+#     01_booch_containers, 02_avionics_ekf, 03_telemetry_crc_lz, 04_dense_lu_chol,
+#     05_atc_radar_track, 06_arinc429_sched, 07_sparse_fem_cg
 
 set -euo pipefail
 
@@ -18,7 +19,13 @@ PIRC="${PIRC:-$ROOT/build/pirc}"
 ADA_CC="${ADA_CC:-$ROOT/frontends/ada-pir/ada-pir}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 OPT="${OPT:--O3}"
+BENCHES="${BENCHES:-all}"
 GNAT_LARGS="$(pir_gnat_largs)"
+
+want_bench() {
+    [ "$BENCHES" = "all" ] && return 0
+    case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 
 RESULTS_DIR="$SUITE_DIR/results"
 mkdir -p "$RESULTS_DIR"
@@ -39,8 +46,9 @@ printf "benchmark\tcompiler\tmedian_ms\tmin_ms\tcode_bytes\tchecksum\tstatus\n" 
 
 get_text_size() { size "$1" 2>/dev/null | awk 'NR==2{print $1}' || echo 0; }
 
-for src in "$SCRIPT_DIR"/0*.adb; do
+for src in "$SCRIPT_DIR"/[0-9][0-9]_*.adb; do
     base="$(basename "$src" .adb)"
+    want_bench "$base" || continue
     ref_chk=""
 
     # 1. ada-pir + pirc

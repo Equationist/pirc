@@ -37,6 +37,7 @@ PIRC="${PIRC:-$ROOT/build/pirc}"
 PIRLD="${PIRLD:-$ROOT/build/pirld}"
 TARGETS="${TARGETS:-all}"
 FRONTENDS="${FRONTENDS:-all}"
+KERNELS="${KERNELS:-all}"
 
 ADA_PIR="$ROOT/frontends/ada-pir/ada-pir"
 F77_PIR="$ROOT/frontends/f77-pir/f77-pir"
@@ -50,7 +51,7 @@ if [ -z "$CLANG" ]; then
     exit 1
 fi
 
-# Auto-discover Alire/PATH GCC/GNAT cross toolchains for ARM & RISC-V
+# Auto-discover Alire/PATH GCC/GNAT, GM2, and GA68 cross toolchains for ARM & RISC-V
 ARM_GNAT_ROOT=""
 for d in "$HOME"/.local/share/alire/toolchains/gnat_arm_elf_*; do
     [ -x "$d/bin/arm-eabi-gcc" ] && ARM_GNAT_ROOT="$d"
@@ -59,6 +60,11 @@ RV_GNAT_ROOT=""
 for d in "$HOME"/.local/share/alire/toolchains/gnat_riscv64_elf_*; do
     [ -x "$d/bin/riscv64-elf-gcc" ] && RV_GNAT_ROOT="$d"
 done
+
+ARM_GM2="$(pir_find_tool /opt/homebrew/bin/arm-none-eabi-gm2 "$HOME/.local/opt/arm-none-eabi-gcc16/bin/arm-none-eabi-gm2" arm-none-eabi-gm2 || true)"
+RV_GM2="$(pir_find_tool /opt/homebrew/bin/riscv64-elf-gm2 "$HOME/.local/opt/riscv64-elf-gcc16/bin/riscv64-elf-gm2" riscv64-elf-gm2 || true)"
+ARM_GA68="$(pir_find_tool /opt/homebrew/bin/arm-none-eabi-ga68 "$HOME/.local/opt/arm-none-eabi-gcc16/bin/arm-none-eabi-ga68" arm-none-eabi-ga68 || true)"
+RV_GA68="$(pir_find_tool /opt/homebrew/bin/riscv64-elf-ga68 "$HOME/.local/opt/riscv64-elf-gcc16/bin/riscv64-elf-ga68" riscv64-elf-ga68 || true)"
 
 for bin in "$PIRC" "$PIRLD" "$ADA_PIR" "$F77_PIR" "$M2_PIR" "$A68_PIR"; do
     if [ ! -x "$bin" ]; then
@@ -76,23 +82,56 @@ want_item() {
     case " $list " in *" $item "*) return 0 ;; *) return 1 ;; esac
 }
 
+# Map kernel ID -> frontend family (ada | f77 | m2 | a68)
+kernel_fe() {
+    case "$1" in
+        ada_*) echo "ada" ;;
+        f77_*) echo "f77" ;;
+        m2_*)  echo "m2"  ;;
+        a68_*) echo "a68" ;;
+    esac
+}
+
 golden_chk() {
     case "$1" in
-        ada) echo "0x0257e062" ;;
-        f77) echo "0x2fc31a28" ;;
-        m2)  echo "0x5e57a932" ;;
-        a68) echo "0x1ca2556e" ;;
+        ada_pid_ring)    echo "0x0257e062" ;;
+        ada_can_crc)     echo "0x10602291" ;;
+        ada_kalman_q12)  echo "0x3f01c78a" ;;
+        f77_dsp_fir)     echo "0x2fc31a28" ;;
+        f77_biquad_fft)  echo "0x00aede0c" ;;
+        f77_svpwm_lut)   echo "0x0f5c6e29" ;;
+        m2_rtos_cfg)     echo "0x5e57a932" ;;
+        m2_proto_modbus) echo "0x387c6f4e" ;;
+        m2_flash_kv)     echo "0x40d64549" ;;
+        a68_ella_net)    echo "0x1ca2556e" ;;
+        a68_dsp_lut)     echo "0x01704557" ;;
+        a68_fsm_heap)    echo "0x2dc3902b" ;;
     esac
 }
 
 fe_label() {
     case "$1" in
-        ada) echo "ada83 (pid+ring)" ;;
-        f77) echo "f77   (fir+mat4)" ;;
-        m2)  echo "m2    (rtos+cfg)" ;;
-        a68) echo "a68   (ella+net)" ;;
+        ada_pid_ring)    echo "ada83 (pid+ring)" ;;
+        ada_can_crc)     echo "ada83 (can+crc)"  ;;
+        ada_kalman_q12)  echo "ada83 (ekf+q12)"  ;;
+        f77_dsp_fir)     echo "f77   (fir+mat4)" ;;
+        f77_biquad_fft)  echo "f77   (iir+fft)"  ;;
+        f77_svpwm_lut)   echo "f77   (svpwm)"    ;;
+        m2_rtos_cfg)     echo "m2    (rtos+cfg)" ;;
+        m2_proto_modbus) echo "m2    (cobs+mb)"  ;;
+        m2_flash_kv)     echo "m2    (flash+kv)" ;;
+        a68_ella_net)    echo "a68   (ella+net)" ;;
+        a68_dsp_lut)     echo "a68   (dsp+lut)"  ;;
+        a68_fsm_heap)    echo "a68   (fsm+heap)" ;;
     esac
 }
+
+ALL_KERNELS=(
+    ada_pid_ring ada_can_crc ada_kalman_q12
+    f77_dsp_fir f77_biquad_fft f77_svpwm_lut
+    m2_rtos_cfg m2_proto_modbus m2_flash_kv
+    a68_ella_net a68_dsp_lut a68_fsm_heap
+)
 
 # Build exact cycle-accurate MCU simulators once
 SIM_CM4="$TMPD/cm4_cycle_sim"
@@ -106,7 +145,7 @@ cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Ws
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wconversion -Wshadow \
     "$ROOT/tests/benchmarks_embedded/rv_cycle_sim.c" -o "$SIM_RV"
 
-echo "=== Embedded MCU Frontend Suite (Ada 83 vs GNAT, F77 vs Flang, Modula-2, Algol 68) ==="
+echo "=== Embedded MCU Frontend Suite (Ada 83 vs GNAT, F77 vs Flang, Modula-2 vs GM2, Algol 68 vs GA68) ==="
 echo "  pirc     : $PIRC ($("$PIRC" --version))"
 echo "  pirld    : $PIRLD"
 echo "  clang    : $CLANG"
@@ -115,65 +154,93 @@ echo "  arm-gnat : ${ARM_GNAT_ROOT:+${ARM_GNAT_ROOT}/bin/arm-eabi-gcc}"
 [ -z "$ARM_GNAT_ROOT" ] && echo "  arm-gnat : none"
 echo "  rv-gnat  : ${RV_GNAT_ROOT:+${RV_GNAT_ROOT}/bin/riscv64-elf-gcc}"
 [ -z "$RV_GNAT_ROOT" ] && echo "  rv-gnat  : none"
+echo "  arm-gm2  : ${ARM_GM2:-none}"
+echo "  rv-gm2   : ${RV_GM2:-none}"
+echo "  arm-ga68 : ${ARM_GA68:-none}"
+echo "  rv-ga68  : ${RV_GA68:-none}"
 echo ""
 
-# Emit PIR for one frontend targeting $tgt, appending the uniform @emb_fe_run adapter
+# Emit PIR for one kernel targeting $tgt, appending the uniform @emb_fe_run adapter
 emit_fe_pir() {
-    local fe="$1" tgt="$2" wdir="$3" out_pir="$4" err_f="$5"
+    local kern="$1" tgt="$2" wdir="$3" out_pir="$4" err_f="$5"
     local raw="$wdir/raw.pir"
     mkdir -p "$wdir"
     rm -f "$raw" "$out_pir"
 
-    case "$fe" in
-        ada)
+    case "$kern" in
+        ada_pid_ring|ada_can_crc|ada_kalman_q12)
+            local src_adb="" ada_sym=""
+            case "$kern" in
+                ada_pid_ring)   src_adb="$SCRIPT_DIR/ada_pid_ring.adb";   ada_sym="@ada__ada_emb_kernel__ret_integer" ;;
+                ada_can_crc)    src_adb="$SCRIPT_DIR/ada_can_crc.adb";    ada_sym="@ada__ada_can_crc__ret_integer" ;;
+                ada_kalman_q12) src_adb="$SCRIPT_DIR/ada_kalman_q12.adb"; ada_sym="@ada__ada_kalman_q12__ret_integer" ;;
+            esac
             "$ADA_PIR" --pirc="$PIRC" --target="$tgt" --checks --emit-pir \
-                -o "$raw" "$SCRIPT_DIR/ada_pid_ring.adb" >"$err_f" 2>&1 || return 1
+                -o "$raw" "$src_adb" >"$err_f" 2>&1 || return 1
             cat "$raw" > "$out_pir"
-            cat >> "$out_pir" <<'EOF'
+            cat >> "$out_pir" <<EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
-    %r = call @ada__ada_emb_kernel__ret_integer()
+    %r = call ${ada_sym}()
     ret %r
 .endproc
 EOF
             ;;
-        f77)
+        f77_dsp_fir|f77_biquad_fft|f77_svpwm_lut)
+            local src_f="" f77_sym=""
+            case "$kern" in
+                f77_dsp_fir)    src_f="$SCRIPT_DIR/f77_dsp_fir.f";    f77_sym="@f77emb_" ;;
+                f77_biquad_fft) src_f="$SCRIPT_DIR/f77_biquad_fft.f"; f77_sym="@f77fft_" ;;
+                f77_svpwm_lut)  src_f="$SCRIPT_DIR/f77_svpwm_lut.f";  f77_sym="@f77mot_" ;;
+            esac
             "$F77_PIR" --target="$tgt" \
-                -o "$raw" "$SCRIPT_DIR/f77_dsp_fir.f" >"$err_f" 2>&1 || return 1
+                -o "$raw" "$src_f" >"$err_f" 2>&1 || return 1
             cat "$raw" > "$out_pir"
-            cat >> "$out_pir" <<'EOF'
+            cat >> "$out_pir" <<EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
-    %r = call @f77emb_()
+    %r = call ${f77_sym}()
     ret %r
 .endproc
 EOF
             ;;
-        m2)
+        m2_rtos_cfg|m2_proto_modbus|m2_flash_kv)
+            local m2_mod=""
+            case "$kern" in
+                m2_rtos_cfg)     m2_mod="EmbM2" ;;
+                m2_proto_modbus) m2_mod="EmbM2Proto" ;;
+                m2_flash_kv)     m2_mod="EmbM2Flash" ;;
+            esac
             "$M2_PIR" --target="$tgt" --out-dir "$wdir" \
-                "$SCRIPT_DIR/EmbM2.def" >"$err_f" 2>&1 || return 1
+                "$SCRIPT_DIR/${m2_mod}.def" >"$err_f" 2>&1 || return 1
             "$M2_PIR" --target="$tgt" -I "$wdir" \
-                -o "$raw" "$SCRIPT_DIR/EmbM2.mod" >>"$err_f" 2>&1 || return 1
+                -o "$raw" "$SCRIPT_DIR/${m2_mod}.mod" >>"$err_f" 2>&1 || return 1
             cat "$raw" > "$out_pir"
-            cat >> "$out_pir" <<'EOF'
+            cat >> "$out_pir" <<EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
-    call @M2__EmbM2__init()
-    %r = call @M2__EmbM2__EmbRun()
+    call @M2__${m2_mod}__init()
+    %r = call @M2__${m2_mod}__EmbRun()
     ret %r
 .endproc
 EOF
             ;;
-        a68)
+        a68_ella_net|a68_dsp_lut|a68_fsm_heap)
+            local a68_base=""
+            case "$kern" in
+                a68_ella_net) a68_base="emba68" ;;
+                a68_dsp_lut)  a68_base="emba68_dsp" ;;
+                a68_fsm_heap) a68_base="emba68_fsm" ;;
+            esac
             "$A68_PIR" --target="$tgt" --out-dir "$wdir" \
-                -o "$raw" "$SCRIPT_DIR/emba68.a68" >"$err_f" 2>&1 || return 1
+                -o "$raw" "$SCRIPT_DIR/${a68_base}.a68" >"$err_f" 2>&1 || return 1
             local a68_fn
-            a68_fn="$(grep -oE '@__a68_emba68_[A-Za-z0-9_]*embrun' "$raw" | head -n 1)"
+            a68_fn="$(grep -oE "@__a68_${a68_base}_[A-Za-z0-9_]*embrun" "$raw" | head -n 1)"
             if [ -z "$a68_fn" ]; then
-                echo "missing @__a68_emba68_*embrun symbol" >"$err_f"
+                echo "missing @__a68_${a68_base}_*embrun symbol" >"$err_f"
                 return 1
             fi
             cat "$raw" > "$out_pir"
@@ -181,7 +248,7 @@ EOF
 
 .proc export @emb_fe_run () : i32, cc "c"
 entry:
-    call @__a68_init_emba68()
+    call @__a68_init_${a68_base}()
     %np = const.ptr null
     %r64 = call ${a68_fn}(%np)
     %r = trunc.i32 %r64
@@ -211,7 +278,9 @@ run_elf_sim() {
 # Compile reference compiler object + tiny emb_fe_run bridge when available.
 # Sets REF_NAME and REF_OBJS (space-separated) on success; leaves REF_NAME="" if unavailable.
 build_ref_objs() {
-    local tname="$1" fe="$2" wdir="$3" err_f="$4"
+    local tname="$1" kern="$2" wdir="$3" err_f="$4"
+    local fe
+    fe="$(kernel_fe "$kern")"
     REF_NAME=""
     REF_OBJS=()
     local rdir="$wdir/ref"
@@ -254,36 +323,156 @@ build_ref_objs() {
                 ;;
         esac
         REF_NAME="gnat16"
-        cp "$SCRIPT_DIR/ada_pid_ring.adb" "$rdir/ada_emb_kernel.adb"
-        cat > "$rdir/bridge.c" <<'EOF'
+        local src_adb="" unit_name=""
+        case "$kern" in
+            ada_pid_ring)   src_adb="$SCRIPT_DIR/ada_pid_ring.adb";   unit_name="ada_emb_kernel" ;;
+            ada_can_crc)    src_adb="$SCRIPT_DIR/ada_can_crc.adb";    unit_name="ada_can_crc" ;;
+            ada_kalman_q12) src_adb="$SCRIPT_DIR/ada_kalman_q12.adb"; unit_name="ada_kalman_q12" ;;
+        esac
+        cp "$src_adb" "$rdir/${unit_name}.adb"
+        cat > "$rdir/bridge.c" <<EOF
 #include <stdint.h>
-extern int _ada_ada_emb_kernel(void);
-uint32_t emb_fe_run(void) { return (uint32_t)_ada_ada_emb_kernel(); }
+extern int _ada_${unit_name}(void);
+uint32_t emb_fe_run(void) { return (uint32_t)_ada_${unit_name}(); }
 EOF
-        (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" ada_emb_kernel.adb -o ada_emb_kernel.o) >"$err_f" 2>&1 || return 1
+        (cd "$rdir" && "$gnat_cc" -c -gnat83 -O3 "${gnat_flags[@]}" "${unit_name}.adb" -o "${unit_name}.o") >"$err_f" 2>&1 || return 1
         "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
-        REF_OBJS=("$rdir/ada_emb_kernel.o" "$rdir/bridge.o")
+        REF_OBJS=("$rdir/${unit_name}.o" "$rdir/bridge.o")
         return 0
     fi
 
     if [ "$fe" = "f77" ] && [ -n "$FLANG" ]; then
         REF_NAME="flang"
+        local src_f="" f77_fn=""
+        case "$kern" in
+            f77_dsp_fir)    src_f="$SCRIPT_DIR/f77_dsp_fir.f";    f77_fn="f77emb_" ;;
+            f77_biquad_fft) src_f="$SCRIPT_DIR/f77_biquad_fft.f"; f77_fn="f77fft_" ;;
+            f77_svpwm_lut)  src_f="$SCRIPT_DIR/f77_svpwm_lut.f";  f77_fn="f77mot_" ;;
+        esac
         # Flang 23 TargetRewrite handles 32-bit LE via i386-unknown-elf; lower the
         # resulting target-neutral LLVM IR to the exact MCU target with Clang -O3.
-        "$FLANG" --target=i386-unknown-elf -O0 -emit-llvm -S "$SCRIPT_DIR/f77_dsp_fir.f" \
+        "$FLANG" --target=i386-unknown-elf -O0 -emit-llvm -S "$src_f" \
             -o "$rdir/f77.ll" >"$err_f" 2>&1 || return 1
         sed -e '/^target triple =/d' -e '/^target datalayout =/d' \
             -e 's/"target-cpu"="[^"]*"//g' -e 's/"target-features"="[^"]*"//g' \
             "$rdir/f77.ll" > "$rdir/f77_clean.ll"
         "$CLANG" -Wno-override-module "${clang_tgt_flags[@]}" -O3 -x ir \
             -c "$rdir/f77_clean.ll" -o "$rdir/f77.o" >>"$err_f" 2>&1 || return 1
-        cat > "$rdir/bridge.c" <<'EOF'
+        cat > "$rdir/bridge.c" <<EOF
 #include <stdint.h>
-extern int f77emb_(void);
-uint32_t emb_fe_run(void) { return (uint32_t)f77emb_(); }
+extern int ${f77_fn}(void);
+uint32_t emb_fe_run(void) { return (uint32_t)${f77_fn}(); }
 EOF
         "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
         REF_OBJS=("$rdir/f77.o" "$rdir/bridge.o")
+        return 0
+    fi
+
+    if [ "$fe" = "m2" ]; then
+        local gm2_cc="" gm2_flags=()
+        case "$tname" in
+            cortex-m4f)
+                [ -n "$ARM_GM2" ] || return 0
+                gm2_cc="$ARM_GM2"
+                gm2_flags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+                ;;
+            cortex-m0)
+                [ -n "$ARM_GM2" ] || return 0
+                gm2_cc="$ARM_GM2"
+                gm2_flags=(-mcpu=cortex-m0 -mthumb -mfloat-abi=soft)
+                ;;
+            rv32imafc)
+                [ -n "$RV_GM2" ] || return 0
+                gm2_cc="$RV_GM2"
+                gm2_flags=(-march=rv32imafc -mabi=ilp32f -mno-relax)
+                ;;
+            rv32imac)
+                [ -n "$RV_GM2" ] || return 0
+                gm2_cc="$RV_GM2"
+                gm2_flags=(-march=rv32imac -mabi=ilp32 -mno-relax)
+                ;;
+        esac
+        REF_NAME="gm216"
+        local m2_mod=""
+        case "$kern" in
+            m2_rtos_cfg)     m2_mod="EmbM2" ;;
+            m2_proto_modbus) m2_mod="EmbM2Proto" ;;
+            m2_flash_kv)     m2_mod="EmbM2Flash" ;;
+        esac
+        cp "$SCRIPT_DIR/${m2_mod}.def" "$rdir/${m2_mod}.def"
+        # Translate m2-pir's Swiss LONGINT suffix (nnnD) and LONG()/INTEGER() casts to standard PIM4 for gm2
+        sed -E -e 's/([0-9]+)D/\1/g' -e 's/LONG\(/VAL(LONGINT, /g' -e 's/INTEGER\(/VAL(INTEGER, /g' \
+            "$SCRIPT_DIR/${m2_mod}.mod" > "$rdir/${m2_mod}.mod"
+        "$gm2_cc" -c -fpim4 -O3 -ffunction-sections -fdata-sections "${gm2_flags[@]}" \
+            -I"$rdir" "$rdir/${m2_mod}.mod" -o "$rdir/${m2_mod}.o" >"$err_f" 2>&1 || return 1
+        cat > "$rdir/bridge.c" <<EOF
+#include <stdint.h>
+extern long long ${m2_mod}_EmbRun(void);
+uint32_t emb_fe_run(void) { return (uint32_t)${m2_mod}_EmbRun(); }
+EOF
+        "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
+        REF_OBJS=("$rdir/${m2_mod}.o" "$rdir/bridge.o")
+        return 0
+    fi
+
+    if [ "$fe" = "a68" ]; then
+        local ga68_cc="" ga68_flags=()
+        case "$tname" in
+            cortex-m4f)
+                [ -n "$ARM_GA68" ] || return 0
+                ga68_cc="$ARM_GA68"
+                ga68_flags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+                ;;
+            cortex-m0)
+                [ -n "$ARM_GA68" ] || return 0
+                ga68_cc="$ARM_GA68"
+                ga68_flags=(-mcpu=cortex-m0 -mthumb -mfloat-abi=soft)
+                ;;
+            rv32imafc)
+                [ -n "$RV_GA68" ] || return 0
+                ga68_cc="$RV_GA68"
+                ga68_flags=(-march=rv32imafc -mabi=ilp32f -mno-relax)
+                ;;
+            rv32imac)
+                [ -n "$RV_GA68" ] || return 0
+                ga68_cc="$RV_GA68"
+                ga68_flags=(-march=rv32imac -mabi=ilp32 -mno-relax)
+                ;;
+        esac
+        REF_NAME="ga6816"
+        local a68_base=""
+        case "$kern" in
+            a68_ella_net) a68_base="emba68" ;;
+            a68_dsp_lut)  a68_base="emba68_dsp" ;;
+            a68_fsm_heap) a68_base="emba68_fsm" ;;
+        esac
+        {
+            echo "MODULE EMBA ="
+            echo "DEF"
+            sed -E \
+                -e 's/^DECS .*$//' \
+                -e 's/^KEEP .*$//' \
+                -e 's/^FINISH$//' \
+                -e 's/VECTOR\[/[/g' \
+                -e 's/VECTOR\[\]/[]/g' \
+                -e 's/^  PROC emb run = INT:/  PUB PROC emb run = INT:/' \
+                "$SCRIPT_DIR/${a68_base}.a68"
+            echo "  ; SKIP"
+            echo "FED"
+        } > "$rdir/${a68_base}.a68"
+        "$ga68_cc" -c -fstropping=upper -fbuilding-libga68 -O3 -ffunction-sections -fdata-sections \
+            "${ga68_flags[@]}" "$rdir/${a68_base}.a68" -o "$rdir/${a68_base}.o" >"$err_f" 2>&1 || return 1
+        cat > "$rdir/bridge.c" <<'EOF'
+#include <stdint.h>
+extern void EMBA__prelude(void);
+extern int EMBA_embrun(void);
+uint32_t emb_fe_run(void) {
+    EMBA__prelude();
+    return (uint32_t)EMBA_embrun();
+}
+EOF
+        "$CLANG" "${clang_tgt_flags[@]}" -ffreestanding -O2 -c "$rdir/bridge.c" -o "$rdir/bridge.o" >>"$err_f" 2>&1 || return 1
+        REF_OBJS=("$rdir/${a68_base}.o" "$rdir/bridge.o")
         return 0
     fi
 
@@ -308,16 +497,19 @@ run_target_suite() {
     printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  %s\n" \
         "FRONTEND" "CHECKSUM" "O0 CYCLES" "O3 CYCLES" "REF CYCLES" "vs REF" "STATUS"
 
-    for fe in ada f77 m2 a68; do
+    for kern in "${ALL_KERNELS[@]}"; do
+        local fe
+        fe="$(kernel_fe "$kern")"
         want_item "$FRONTENDS" "$fe" || continue
+        want_item "$KERNELS" "$kern" || continue
         local lbl wdir pir err_f gold
-        lbl="$(fe_label "$fe")"
-        gold="$(golden_chk "$fe")"
-        wdir="$TMPD/${tname}_${fe}"
+        lbl="$(fe_label "$kern")"
+        gold="$(golden_chk "$kern")"
+        wdir="$TMPD/${tname}_${kern}"
         pir="$wdir/prog.pir"
         err_f="$wdir/err.txt"
 
-        if ! emit_fe_pir "$fe" "$ptgt" "$wdir" "$pir" "$err_f"; then
+        if ! emit_fe_pir "$kern" "$ptgt" "$wdir" "$pir" "$err_f"; then
             printf "  %-18s  %-10s  %10s  %10s  %17s  %7s  FAIL (frontend)\n" "$lbl" "-" "-" "-" "-" "-"
             head -n 6 "$err_f" | sed 's/^/    /'
             FAIL=$((FAIL + 1))
@@ -359,14 +551,16 @@ run_target_suite() {
         local ref_str="-" vs_ref="-" ref_err=""
         REF_NAME=""
         REF_OBJS=()
-        if build_ref_objs "$tname" "$fe" "$wdir" "$err_f"; then
+        if build_ref_objs "$tname" "$kern" "$wdir" "$err_f"; then
             if [ -n "$REF_NAME" ]; then
                 local ref_elf="$wdir/ref_${REF_NAME}.elf"
                 if "$PIRLD" --gc-sections $ld_flags -T "$ld_script" "$rt_s_o" "$harness_o" "${REF_OBJS[@]}" "$rt_c_o" -o "$ref_elf" >>"$err_f" 2>&1; then
                     local rcr cycr insr chkr
                     read -r rcr cycr insr chkr <<< "$(run_elf_sim "$ref_elf" "${sim_cmd[@]}")"
-                    if [ "$rcr" -ne 0 ] || [ "$cycr" -le 0 ] || [ "$chkr" != "$gold" ]; then
-                        ref_err="ref($REF_NAME) sim rc=$rcr chk=$chkr"
+                    local exp_chk="$gold"
+                    [ "$exp_chk" = "AUTO" ] && exp_chk="$chk3"
+                    if [ "$rcr" -ne 0 ] || [ "$cycr" -le 0 ] || [ "$chkr" != "$exp_chk" ]; then
+                        ref_err="ref($REF_NAME) sim rc=$rcr chk=$chkr (exp=$exp_chk)"
                     else
                         ref_str="${cycr} (${REF_NAME})"
                         if [ "$cyc3" -gt 0 ]; then
@@ -392,7 +586,7 @@ run_target_suite() {
         elif [ "$chk0" != "$chk3" ]; then
             status="FAIL"
             detail="O0($chk0) != O3($chk3)"
-        elif [ "$chk3" != "$gold" ]; then
+        elif [ "$gold" != "AUTO" ] && [ "$chk3" != "$gold" ]; then
             status="FAIL"
             detail="got $chk3 expected $gold"
         elif [ "$cyc3" -gt "$cyc0" ]; then

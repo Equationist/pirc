@@ -4,7 +4,8 @@
 #
 # Secondary Algol 68RS Benchmark Suite Runner:
 #   Benchmarks a68-pir/pirc (-O2 and -O3) and compares against GCC ga68 when available:
-#     01_nag_lu_cheb, 02_compl_fft, 03_adaptive_quad, 04_ella_sim
+#     01_nag_lu_cheb, 02_compl_fft, 03_adaptive_quad, 04_ella_sim,
+#     05_rk4_nbody_ode, 06_sym_diff_eval, 07_sor_pde_2d
 
 set -euo pipefail
 
@@ -18,12 +19,19 @@ PIRC="${PIRC:-$ROOT/build/pirc}"
 A68_DIR="$ROOT/frontends/a68-pir"
 A68_PIR="${A68_PIR:-$A68_DIR/bin/a68-pir}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
+OPT="${OPT:--O3}"
+BENCHES="${BENCHES:-all}"
+
+want_bench() {
+    [ "$BENCHES" = "all" ] && return 0
+    case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 
 STD_DIR="$A68_DIR/build/stdlib/$TARGET"
 STD_LIB="$STD_DIR/liba68stdlib.a"
 RT_LIB="$A68_DIR/build/runtime/$TARGET/liba68rt.a"
 
-GA68="$(pir_find_tool ga68 ga68-16 /opt/homebrew/bin/ga68 /opt/homebrew/bin/ga68-16 || true)"
+GA68="$(pir_find_tool /opt/homebrew/bin/ga68-16 /opt/homebrew/bin/ga68 "$HOME/.local/opt/gcc16-a68/bin/ga68-16" ga68-16 ga68 || true)"
 if [ "${GA68_OFF:-}" = "1" ]; then GA68=""; fi
 
 RESULTS_DIR="$SUITE_DIR/results"
@@ -33,7 +41,7 @@ OUT_TSV="${OUT_TSV:-$RESULTS_DIR/secondary_a68.tsv}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pirc_sec_a68.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "=== Secondary Algol 68RS Benchmark Suite (target=${TARGET}) ==="
+echo "=== Secondary Algol 68RS Benchmark Suite (target=${TARGET}, opt=${OPT}) ==="
 echo "  pirc: $("$PIRC" --version)"
 echo "  ga68: ${GA68:-not installed (comparing a68-pir -O0 vs -O2 vs -O3)}"
 echo ""
@@ -70,14 +78,15 @@ make_rr_wrapper() {
         echo "BEGIN"
         echo "    PROC print_str = (STRING s) VOID: puts(s);"
         echo "    PROC print_int = (INT v) VOID: puts(whole(v, 0));"
-        echo "    PROC newline   = VOID: puts(newline_char);"
+        echo "    PROC newline   = VOID: puts(\"'n\");"
         sed -e '1s/^PROGRAM .*$/BEGIN/' -e '$s/^FINISH$/END/' "$in_src"
         echo "END"
     } > "$out_src"
 }
 
-for src in "$SCRIPT_DIR"/0*.a68; do
+for src in "$SCRIPT_DIR"/[0-9][0-9]_*.a68; do
     base="$(basename "$src" .a68)"
+    want_bench "$base" || continue
     ref_chk=""
 
     if ! "$A68_PIR" --target="$TARGET" -I "$STD_DIR" -o "$TMP/${base}.pir" "$src" 2>"$TMP/err.txt"; then
@@ -109,7 +118,7 @@ for src in "$SCRIPT_DIR"/0*.a68; do
     if [ -n "$GA68" ]; then
         make_rr_wrapper "$src" "$TMP/${base}_rr.a68"
         gbin="$TMP/${base}_ga68"
-        if "$GA68" -O2 "$TMP/${base}_rr.a68" -o "$gbin" 2>"$TMP/gerr.txt"; then
+        if "$GA68" -fstropping=upper "$OPT" "$TMP/${base}_rr.a68" -o "$gbin" 2>"$TMP/gerr.txt"; then
             sz="$(get_text_size "$gbin")"
             read -r med min chk <<< "$(time_binary "$gbin")"
             st="OK"

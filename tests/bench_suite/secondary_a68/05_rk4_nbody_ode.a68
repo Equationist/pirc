@@ -1,0 +1,106 @@
+PROGRAM b05_rk4_nbody_ode CONTEXT VOID USE standard
+BEGIN
+    { Secondary Algol 68RS Benchmark 05: NAG-Style RK4 Gravitational N-Body ODE Integrator
+      Exercises Algol 68 user-defined MODE STRUCT, custom vector operators (OP +, OP -, OP *),
+      and fourth-order Runge-Kutta integration of a coupled 8-body gravitational system. }
+
+    MODE VECT = STRUCT (REAL x, REAL y, REAL z);
+
+    OP + = (VECT a, VECT b) VECT:
+        (x OF a + x OF b, y OF a + y OF b, z OF a + z OF b);
+    OP - = (VECT a, VECT b) VECT:
+        (x OF a - x OF b, y OF a - y OF b, z OF a - z OF b);
+    OP * = (REAL s, VECT a) VECT:
+        (s * x OF a, s * y OF a, s * z OF a);
+
+    INT nb = 8;
+    [1:nb]VECT pos, vel;
+    [1:nb]VECT k1p, k2p, k3p, k4p;
+    [1:nb]VECT k1v, k2v, k3v, k4v;
+    [1:nb]VECT tp, tv;
+    [1:nb]REAL mass;
+
+    PROC compute_accel = ([]VECT p, REF[]VECT acc) VOID:
+    BEGIN
+        FOR i TO nb DO
+            REAL ax := 0.0, ay := 0.0, az := 0.0;
+            REAL xi = x OF p[i], yi = y OF p[i], zi = z OF p[i];
+            FOR j TO nb DO
+                IF i /= j THEN
+                    REAL dx = x OF p[j] - xi;
+                    REAL dy = y OF p[j] - yi;
+                    REAL dz = z OF p[j] - zi;
+                    REAL r2 = dx * dx + dy * dy + dz * dz + 0.04;
+                    REAL inv_r3 = mass[j] / (r2 * sqrt(r2));
+                    ax PLUSAB dx * inv_r3;
+                    ay PLUSAB dy * inv_r3;
+                    az PLUSAB dz * inv_r3
+                FI
+            OD;
+            acc[i] := (ax, ay, az)
+        OD
+    END;
+
+    { Initialize deterministic 8-body solar-system-like configuration }
+    mass[1] := 10.0;
+    pos[1]  := (0.0, 0.0, 0.0);
+    vel[1]  := (0.0, 0.0, 0.0);
+    FOR i FROM 2 TO nb DO
+        REAL rad = 1.0 + (i - 1) * 0.75;
+        REAL ang = (i - 1) * 0.9;
+        REAL spd = sqrt(10.0 / rad);
+        mass[i] := 0.02 + (i MOD 3) * 0.015;
+        pos[i]  := (rad * cos(ang), rad * sin(ang), 0.1 * ((i MOD 3) - 1));
+        vel[i]  := (-spd * sin(ang), spd * cos(ang), 0.05 * ((i MOD 2) * 2 - 1))
+    OD;
+
+    REAL dt = 0.005;
+    REAL half_dt = 0.5 * dt;
+    REAL sixth_dt = dt / 6.0;
+
+    FOR step TO 4000 DO
+        compute_accel(pos, k1v);
+        FOR i TO nb DO
+            k1p[i] := vel[i];
+            tp[i]  := pos[i] + half_dt * k1p[i];
+            tv[i]  := vel[i] + half_dt * k1v[i]
+        OD;
+
+        compute_accel(tp, k2v);
+        FOR i TO nb DO
+            k2p[i] := tv[i];
+            tp[i]  := pos[i] + half_dt * k2p[i];
+            tv[i]  := vel[i] + half_dt * k2v[i]
+        OD;
+
+        compute_accel(tp, k3v);
+        FOR i TO nb DO
+            k3p[i] := tv[i];
+            tp[i]  := pos[i] + dt * k3p[i];
+            tv[i]  := vel[i] + dt * k3v[i]
+        OD;
+
+        compute_accel(tp, k4v);
+        FOR i TO nb DO
+            k4p[i] := tv[i];
+            pos[i] := pos[i] + sixth_dt * (k1p[i] + 2.0 * k2p[i] + 2.0 * k3p[i] + k4p[i]);
+            vel[i] := vel[i] + sixth_dt * (k1v[i] + 2.0 * k2v[i] + 2.0 * k3v[i] + k4v[i])
+        OD
+    OD;
+
+    REAL energy := 0.0;
+    FOR i TO nb DO
+        VECT v = vel[i];
+        energy PLUSAB 0.5 * mass[i] * (x OF v * x OF v + y OF v * y OF v + z OF v * z OF v);
+        FOR j FROM i + 1 TO nb DO
+            VECT d = pos[j] - pos[i];
+            REAL r = sqrt(x OF d * x OF d + y OF d * y OF d + z OF d * z OF d + 0.04);
+            energy MINUSAB mass[i] * mass[j] / r
+        OD
+    OD;
+
+    print_str("BENCH=a68_rk4_nbody CHK=");
+    print_int(ENTIER (energy * 100000.0));
+    newline
+END
+FINISH

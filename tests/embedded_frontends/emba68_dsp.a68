@@ -1,0 +1,85 @@
+{ Copyright (c) 2026 Ummon Karpe
+  SPDX-License-Identifier: MIT
+
+  Embedded Algol 68RS MCU Kernel 2:
+    Fixed-Point Q12 FIR + Biquad IIR Sensor Conditioning & NTC Thermistor LUT
+    Exercises bare-metal Algol 68 VECTOR[]INT DSP loops, linear LUT interpolation,
+    saturation clamping, and 5-tap median filtering with zero heap allocation. }
+DECS emba68_dsp CONTEXT VOID:
+
+  PROC sat16 = (INT x) INT:
+    IF x > 32767 THEN 32767 ELIF x < -32768 THEN -32768 ELSE x FI;
+
+  PROC median5 = (REF VECTOR[]INT w, REF VECTOR[]INT a) INT:
+  BEGIN
+    FOR i TO 5 DO a[i] := w[i] OD;
+    FOR i TO 4 DO
+      FOR j FROM i + 1 TO 5 DO
+        IF a[i] > a[j] THEN
+          INT t = a[i]; a[i] := a[j]; a[j] := t
+        FI
+      OD
+    OD;
+    a[3]
+  END;
+
+  PROC emb run = INT:
+  BEGIN
+    VECTOR[12]INT fir;
+    VECTOR[12]INT dline;
+    VECTOR[17]INT ntc lut;
+    VECTOR[5]INT  adc win;
+    VECTOR[5]INT  med tmp;
+
+    fir[1] := 96;  fir[2] := 192; fir[3] := 320; fir[4] := 416;
+    fir[5] := 480; fir[6] := 544; fir[7] := 544; fir[8] := 480;
+    fir[9] := 416; fir[10] := 320; fir[11] := 192; fir[12] := 96;
+    FOR k TO 12 DO dline[k] := 0 OD;
+
+    ntc lut[1] := 1250; ntc lut[2] := 1080; ntc lut[3] := 935;  ntc lut[4] := 810;
+    ntc lut[5] := 700;  ntc lut[6] := 602;  ntc lut[7] := 512;  ntc lut[8] := 430;
+    ntc lut[9] := 352;  ntc lut[10] := 278; ntc lut[11] := 206; ntc lut[12] := 134;
+    ntc lut[13] := 62;  ntc lut[14] := -14; ntc lut[15] := -96; ntc lut[16] := -192;
+    ntc lut[17] := -310;
+
+    FOR k TO 5 DO adc win[k] := 1800 + k * 7 OD;
+
+    INT bq s1 := 0, bq s2 := 0;
+    INT s1 := 1, s2 := 0;
+    INT seed := 14231;
+
+    FOR step TO 120 DO
+      seed := (seed * 1103 + 7919) MOD 65521;
+      INT xin = (seed MOD 2048) - 1024;
+
+      { 12-tap Q12 FIR filter }
+      FOR k FROM 12 BY -1 TO 2 DO dline[k] := dline[k - 1] OD;
+      dline[1] := xin;
+      INT acc := 0;
+      FOR k TO 12 DO acc PLUSAB fir[k] * dline[k] OD;
+      INT yfir = sat16(acc OVER 4096);
+
+      { Fixed-point Q10 transposed direct-form-II biquad IIR }
+      INT yiir = sat16((256 * yfir) OVER 1024 + bq s1);
+      bq s1 := sat16((512 * yfir + 176 * yiir) OVER 1024 + bq s2);
+      bq s2 := sat16((256 * yfir - 180 * yiir) OVER 1024);
+
+      { 5-tap median + piecewise-linear NTC thermistor LUT interpolation }
+      adc win[((step - 1) MOD 5) + 1] := 1200 + ((seed * 3) MOD 2048);
+      INT med = median5(adc win, med tmp);
+      INT seg = med OVER 256;
+      INT rem = med MOD 256;
+      INT t0 = ntc lut[seg + 1];
+      INT t1 = ntc lut[seg + 2];
+      INT temp = t0 + ((t1 - t0) * rem) OVER 256;
+
+      INT mixv = ((yfir + 8192) + (yiir + 8192) * 3 + (temp + 1000)) MOD 65521;
+      s1 := (s1 + mixv) MOD 65521;
+      s2 := (s2 + s1) MOD 32749
+    OD;
+
+    s2 * 65536 + s1
+  END
+
+KEEP emb run
+FINISH

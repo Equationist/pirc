@@ -163,7 +163,7 @@ if want_target cortex-m4f; then
     "$CLANG" --target=thumbv7em-none-eabihf -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
         -ffreestanding -O2 -I"$INC_EMB" -c "$SCRIPT_DIR/rt/m4_rt_min.c" -o "$TMPD/m4_rt_c.o"
 
-    for src in "$SCRIPT_DIR"/0*.c; do
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
         bname="$(basename "$src" .c)"
         want_bench "$bname" || continue
         rm -f "$TMPD/ref_chk.txt"
@@ -221,7 +221,7 @@ if want_target cortex-m0; then
     "$CLANG" --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -mfloat-abi=soft \
         -ffreestanding -fno-builtin -O2 -c "$ROOT/runtime/pir_rt_thumb1.c" -o "$TMPD/cm0_rt_c.o"
 
-    for src in "$SCRIPT_DIR"/0*.c; do
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
         bname="$(basename "$src" .c)"
         want_bench "$bname" || continue
         rm -f "$TMPD/ref_chk.txt"
@@ -282,7 +282,7 @@ run_rv_target() {
     "$CLANG" --target=riscv32-unknown-elf -march="$march" -mabi="$mabi" -mno-relax \
         -ffreestanding -fno-builtin -O2 -DPIR_RT_NEED_GCC_FCMP=1 -c "$ROOT/$rt_c" -o "$TMPD/${tname}_rt_c.o"
 
-    for src in "$SCRIPT_DIR"/0*.c; do
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
         bname="$(basename "$src" .c)"
         want_bench "$bname" || continue
         rm -f "$TMPD/ref_chk.txt"
@@ -335,7 +335,7 @@ if want_target avr; then
     "$CLANG" --target=avr -mmcu=atmega1280 -mdouble=64 -ffreestanding -fno-builtin -O2 -DPIR_RT_NEED_GCC_FCMP=1 \
         -c "$ROOT/runtime/pir_rt_avr.c" -o "$TMPD/avr_rt_c.o"
 
-    for src in "$SCRIPT_DIR"/0*.c; do
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
         bname="$(basename "$src" .c)"
         want_bench "$bname" || continue
         rm -f "$TMPD/ref_chk.txt"
@@ -377,7 +377,7 @@ if want_target msp430; then
     "$CLANG" --target=msp430-unknown-elf -ffreestanding -fno-builtin -Os -I"$INC_EMB" \
         -c "$SCRIPT_DIR/rt/msp430_fp_abi.c" -o "$TMPD/msp_fp.o"
 
-    for src in "$SCRIPT_DIR"/0*.c; do
+    for src in "$SCRIPT_DIR"/[0-9][0-9]_*.c; do
         bname="$(basename "$src" .c)"
         want_bench "$bname" || continue
         rm -f "$TMPD/ref_chk.txt"

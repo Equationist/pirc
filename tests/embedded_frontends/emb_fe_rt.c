@@ -117,3 +117,74 @@ void __a68_trap_bounds(int64_t idx, int64_t lo, int64_t hi) {
 void __a68_trap_divzero(void) {
     __builtin_trap();
 }
+
+/* ---- GCC ga68 minimal bare-metal runtime stubs (bounds checks enabled) ---- */
+void _libga68_bounds(const char *file, unsigned int line, int idx, int lo, int hi) {
+    (void)file; (void)line; (void)idx; (void)lo; (void)hi;
+    __builtin_trap();
+}
+
+void *_libga68_malloc(size_t sz) {
+    return __a68_alloc((int64_t)sz);
+}
+
+/* ---- GCC gm2 minimal bare-metal module registration stubs ---- */
+void m2pim_M2RTS_RegisterModule(const char *name, const char *lib,
+                                void (*init)(void), void (*fini)(void),
+                                void (*deps)(void)) {
+    (void)name; (void)lib; (void)init; (void)fini; (void)deps;
+}
+
+void m2pim_M2RTS_RequestDependant(const char *m, const char *d) {
+    (void)m; (void)d;
+}
+
+#if defined(__arm__)
+__attribute__((weak)) void __aeabi_unwind_cpp_pr0(void) { __builtin_trap(); }
+__attribute__((weak)) void __aeabi_unwind_cpp_pr1(void) { __builtin_trap(); }
+#if defined(__ARM_ARCH_7EM__)
+extern uint64_t __udivdi3(uint64_t a, uint64_t b);
+extern uint64_t __umoddi3(uint64_t a, uint64_t b);
+extern int64_t  __divdi3(int64_t a, int64_t b);
+extern int64_t  __moddi3(int64_t a, int64_t b);
+
+__attribute__((used)) void __emb_t2_uldivmod_out(uint64_t a, uint64_t b, uint64_t *out) {
+    out[0] = __udivdi3(a, b);
+    out[1] = __umoddi3(a, b);
+}
+__attribute__((used)) void __emb_t2_ldivmod_out(int64_t a, int64_t b, int64_t *out) {
+    out[0] = __divdi3(a, b);
+    out[1] = __moddi3(a, b);
+}
+__attribute__((weak, naked)) void __aeabi_uldivmod(void) {
+    __asm__ volatile(
+        "push {r4, lr}\n"
+        "sub sp, sp, #24\n"
+        "add r4, sp, #8\n"
+        "str r4, [sp, #0]\n"
+        "bl __emb_t2_uldivmod_out\n"
+        "ldr r0, [sp, #8]\n"
+        "ldr r1, [sp, #12]\n"
+        "ldr r2, [sp, #16]\n"
+        "ldr r3, [sp, #20]\n"
+        "add sp, sp, #24\n"
+        "pop {r4, pc}\n"
+    );
+}
+__attribute__((weak, naked)) void __aeabi_ldivmod(void) {
+    __asm__ volatile(
+        "push {r4, lr}\n"
+        "sub sp, sp, #24\n"
+        "add r4, sp, #8\n"
+        "str r4, [sp, #0]\n"
+        "bl __emb_t2_ldivmod_out\n"
+        "ldr r0, [sp, #8]\n"
+        "ldr r1, [sp, #12]\n"
+        "ldr r2, [sp, #16]\n"
+        "ldr r3, [sp, #20]\n"
+        "add sp, sp, #24\n"
+        "pop {r4, pc}\n"
+    );
+}
+#endif
+#endif

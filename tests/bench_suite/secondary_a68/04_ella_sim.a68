@@ -39,8 +39,8 @@ BEGIN
 
     INT chk := 0;
     FOR cyc TO 1500 DO
-        { Drive 16 primary inputs from LFSR-like pattern }
-        INT pat := (cyc * 1103515245 + 12345) MOD 65536;
+        { Drive 16 primary inputs from LFSR-like pattern (32-bit-INT safe) }
+        INT pat := (cyc * 25173 + 13849) MOD 65536;
         FOR p TO 16 DO
             wire_val[p] := pat MOD 2;
             pat OVERAB 2
@@ -61,7 +61,7 @@ BEGIN
         FOR k FROM nwires - 15 TO nwires DO
             obs := obs * 2 + wire_val[k]
         OD;
-        chk := (chk * 31 + obs) MOD 1000000007
+        chk := (chk * 31 + obs) MOD 10000007
     OD;
 
     print_str("BENCH=a68_ella_sim CHK=");

@@ -1,0 +1,27 @@
+C     Copyright (c) 2026 Ummon Karpe
+C     SPDX-License-Identifier: MIT
+C     Portable IEEE-754 double-precision D1MACH and silent XERROR stub
+C     for Netlib QUADPACK and ODE/RKF45 benchmarks.
+      DOUBLE PRECISION FUNCTION D1MACH(I)
+      IMPLICIT NONE
+      INTEGER I
+      IF (I .EQ. 1) THEN
+         D1MACH = 2.2250738585072014D-308
+      ELSE IF (I .EQ. 2) THEN
+         D1MACH = 1.7976931348623157D+308
+      ELSE IF (I .EQ. 3) THEN
+         D1MACH = 1.1102230246251565D-16
+      ELSE IF (I .EQ. 4) THEN
+         D1MACH = 2.2204460492503131D-16
+      ELSE
+         D1MACH = 0.3010299956639812D0
+      END IF
+      RETURN
+      END
+
+      SUBROUTINE XERROR(MESSG, NMESSG, NERR, LEVEL)
+      IMPLICIT NONE
+      INTEGER NMESSG, NERR, LEVEL
+      CHARACTER*(*) MESSG
+      RETURN
+      END

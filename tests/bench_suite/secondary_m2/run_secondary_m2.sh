@@ -4,7 +4,8 @@
 #
 # Secondary Modula-2 (PIM4) Benchmark Suite Runner:
 #   Compares m2-pir/pirc against GNU Modula-2 (gm2 -fpim4) on realistic PIM4 workloads:
-#     01_compiler_front, 02_bitset_dataflow, 03_lzw_codec, 04_numlib_fft_lu
+#     01_compiler_front, 02_bitset_dataflow, 03_lzw_codec, 04_numlib_fft_lu,
+#     05_btree_index, 06_dijkstra_mst, 07_lilith_raster
 
 set -euo pipefail
 
@@ -19,12 +20,34 @@ M2_DIR="$ROOT/frontends/m2-pir"
 M2_PIR="${M2_PIR:-$M2_DIR/bin/m2-pir}"
 TARGET="${TARGET:-$PIR_HOST_TRIPLE}"
 OPT="${OPT:--O3}"
+BENCHES="${BENCHES:-all}"
+
+want_bench() {
+    [ "$BENCHES" = "all" ] && return 0
+    case " $BENCHES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 
 STD_SBM="$M2_DIR/build/stdlib/$TARGET/sbm"
 STD_LIB="$M2_DIR/build/stdlib/$TARGET/libm2stdlib.a"
 
-GM2="$(pir_find_tool /opt/homebrew/bin/gm2 /usr/local/bin/gm2 gm2 || true)"
-if [ "${GM2_OFF:-}" = "1" ]; then GM2=""; fi
+GM2=""
+if [ "${GM2_OFF:-}" != "1" ]; then
+    for cand in /opt/homebrew/bin/gm2-16 /opt/homebrew/bin/gm2 \
+                "$HOME/.local/opt/gcc16-m2/bin/gm2-16" "$HOME/.local/opt/gcc16-lang/bin/gm2-16" \
+                /usr/local/bin/gm2 gm2; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            GM2="$(command -v "$cand")"
+            # Prefer native host-arch gm2 over Rosetta x86_64 gm2 on Apple Silicon
+            if [ "$PIR_HOST_OS" = "Darwin" ] && [ "$PIR_HOST_ARCH_NORM" = "aarch64" ]; then
+                if file -L "$GM2" 2>/dev/null | grep -q "arm64"; then
+                    break
+                fi
+            else
+                break
+            fi
+        fi
+    done
+fi
 
 RESULTS_DIR="$SUITE_DIR/results"
 mkdir -p "$RESULTS_DIR"
@@ -63,8 +86,9 @@ print(f"{times[len(times)//2]:.3f} {times[0]:.3f} {chk}")
 PY
 }
 
-for src in "$SCRIPT_DIR"/0*.mod; do
+for src in "$SCRIPT_DIR"/[0-9][0-9]_*.mod; do
     base="$(basename "$src" .mod)"
+    want_bench "$base" || continue
     ref_chk=""
 
     # 1. m2-pir + pirc

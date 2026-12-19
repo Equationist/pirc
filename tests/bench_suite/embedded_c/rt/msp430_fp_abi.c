@@ -14,6 +14,11 @@ extern uint32_t __floatunsisf(uint32_t v);
 extern int32_t  __fixsfsi(uint32_t a);
 extern uint32_t __fixunssfsi(uint32_t a);
 extern int8_t   __pir_fcmp_sf(uint32_t a, uint32_t b);
+extern uint32_t __mspabi_divlu(uint32_t a, uint32_t b);
+extern uint32_t __mspabi_remlu(uint32_t a, uint32_t b);
+
+uint32_t __mspabi_divul(uint32_t a, uint32_t b) { return __mspabi_divlu(a, b); }
+uint32_t __mspabi_remul(uint32_t a, uint32_t b) { return __mspabi_remlu(a, b); }
 
 uint32_t __mspabi_addf(uint32_t a, uint32_t b)  { return __addsf3(a, b); }
 uint32_t __mspabi_subf(uint32_t a, uint32_t b)  { return __subsf3(a, b); }
