@@ -506,6 +506,7 @@ exdo(int range, Namep loopname, chainp spec)
 	int dotype;		/* type of the index variable */
 	int incsign;		/* sign of the increment, if it's constant
 				   */
+	int domax_is_plus1 = 0;	/* 1 if ctlstack->domax holds expr for DOLIMIT == expr - 1 */
 	Addrp dovarp;		/* loop index variable */
 	expptr doinit;		/* constant or register for init param */
 	expptr par[3];		/* local specification parameters */
@@ -632,8 +633,36 @@ exdo(int range, Namep loopname, chainp spec)
 	if( ISCONST(DOLIMIT) )
 		ctlstack->domax = mkconv(dotype, DOLIMIT);
 	else {
-		ctlstack->domax = (expptr) mktmp0(dotype, ENULL);
-		puteq (cpexpr (ctlstack -> domax), DOLIMIT);
+		expptr base = ENULL;
+		if (dotype == TYLONG && !onetripflag
+		 && ISICON(doinit) && doinit->constblock.Const.ci == 0
+		 && ISCONST(DOINCR) && ISINT(DOINCR->headblock.vtype)
+		 && const_int_val(DOINCR) == 1
+		 && DOLIMIT->tag == TEXPR && DOLIMIT->exprblock.vtype == TYLONG) {
+			int op = DOLIMIT->exprblock.opcode;
+			expptr lp = DOLIMIT->exprblock.leftp;
+			expptr rp = DOLIMIT->exprblock.rightp;
+			if (op == OPMINUS && ISICON(rp) && rp->constblock.Const.ci == 1)
+				base = lp;
+			else if (op == OPPLUS && ISICON(rp) && rp->constblock.Const.ci == -1)
+				base = lp;
+			else if (op == OPPLUS && ISICON(lp) && lp->constblock.Const.ci == -1)
+				base = rp;
+			if (base != ENULL && base->headblock.vtype != TYLONG)
+				base = ENULL;
+		}
+		if (base != ENULL) {
+			expptr other = (base == DOLIMIT->exprblock.leftp)
+				? DOLIMIT->exprblock.rightp : DOLIMIT->exprblock.leftp;
+			frexpr(other);
+			free((charptr)DOLIMIT);
+			ctlstack->domax = (expptr) mktmp0(TYLONG, ENULL);
+			puteq (cpexpr (ctlstack -> domax), base);
+			domax_is_plus1 = 1;
+		} else {
+			ctlstack->domax = (expptr) mktmp0(dotype, ENULL);
+			puteq (cpexpr (ctlstack -> domax), DOLIMIT);
+		}
 	} /* else */
 
 /* Declare the loop increment value, casting it to the type of the index
@@ -670,63 +699,105 @@ exdo(int range, Namep loopname, chainp spec)
 		}
 	}
 
-/* Fast vectorizable path for overflow-free constant-step i32 DO loops
-   (e.g. DO I = 1, N; DO K = 12, 2, -1; DO I = N, 1, -1; DO I = 1, N, 2):
+/* Fast vectorizable path for overflow-free i32 DO loops
+   (e.g. DO I = 1, N; DO K = 0, HALF - 1; DO K = 12, 2, -1; DO I = 1, 32, LEN):
    uses a single upward i32 trip counter k = 0 .. trip-1 so pirc auto-vectorizes
    and avoids 64-bit arithmetic on 32-bit targets while avoiding INT32_MAX wraparound. */
 
-	if (dotype == TYLONG && !onetripflag && ISICON(ctlstack->dostep)) {
-		ftnint m3 = ctlstack->dostep->constblock.Const.ci;
+	if (dotype == TYLONG && !onetripflag) {
 		expptr tc_fast = ENULL;
-		if (m3 != (-2147483647 - 1)) {
-			if (ISICON(doinit) && ISICON(ctlstack->domax)) {
-				Llong m1 = (Llong)doinit->constblock.Const.ci;
-				Llong m2 = (Llong)ctlstack->domax->constblock.Const.ci;
-				Llong s  = (Llong)m3;
-				ULlong tc64 = 0;
-				if (s > 0 && m2 >= m1)
-					tc64 = ((ULlong)(m2 - m1) / (ULlong)s) + 1ULL;
-				else if (s < 0 && m1 >= m2)
-					tc64 = ((ULlong)(m1 - m2) / (ULlong)(-s)) + 1ULL;
-				if (tc64 <= 0x7fffffffULL
-				 && (tc64 == 0 || (tc64 - 1ULL) * (ULlong)(s > 0 ? s : -s) <= 0x7fffffffULL))
-					tc_fast = ICON((ftnint)tc64);
-			} else if (m3 > 0 && ISICON(doinit)
-			 && doinit->constblock.Const.ci >= (m3 == 1 ? 1 : 0)) {
-				ftnint m1 = doinit->constblock.Const.ci;
-				expptr diff;
-				if (m3 == 1)
-					diff = (m1 == 1)
-						? cpexpr(ctlstack->domax)
-						: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1 - 1));
-				else {
-					expptr span = (m1 == 0)
-						? cpexpr(ctlstack->domax)
-						: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1));
-					diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(m3)), ICON(1));
+		if (ISICON(ctlstack->dostep)) {
+			ftnint m3 = ctlstack->dostep->constblock.Const.ci;
+			if (m3 != (-2147483647 - 1)) {
+				if (domax_is_plus1 && m3 == 1) {
+					expptr tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPGT, cpexpr(ctlstack->domax), ICON(0)),
+						mkexpr(OPCOLON, cpexpr(ctlstack->domax), ICON(0)));
+					tc_fast = (expptr)mktmp0(TYLONG, ENULL);
+					puteq(cpexpr(tc_fast), tc_expr);
+				} else if (ISICON(doinit) && ISICON(ctlstack->domax)) {
+					Llong m1 = (Llong)doinit->constblock.Const.ci;
+					Llong m2 = (Llong)ctlstack->domax->constblock.Const.ci;
+					Llong s  = (Llong)m3;
+					ULlong tc64 = 0;
+					if (s > 0 && m2 >= m1)
+						tc64 = ((ULlong)(m2 - m1) / (ULlong)s) + 1ULL;
+					else if (s < 0 && m1 >= m2)
+						tc64 = ((ULlong)(m1 - m2) / (ULlong)(-s)) + 1ULL;
+					if (tc64 <= 0x7fffffffULL
+					 && (tc64 == 0 || (tc64 - 1ULL) * (ULlong)(s > 0 ? s : -s) <= 0x7fffffffULL))
+						tc_fast = ICON((ftnint)tc64);
+				} else if (m3 > 0 && ISICON(doinit)
+				 && doinit->constblock.Const.ci >= (m3 == 1 ? 1 : 0)) {
+					ftnint m1 = doinit->constblock.Const.ci;
+					expptr diff;
+					if (m3 == 1)
+						diff = (m1 == 1)
+							? cpexpr(ctlstack->domax)
+							: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1 - 1));
+					else {
+						expptr span = (m1 == 0)
+							? cpexpr(ctlstack->domax)
+							: mkexpr(OPMINUS, cpexpr(ctlstack->domax), ICON(m1));
+						diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(m3)), ICON(1));
+					}
+					expptr tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPGE, cpexpr(ctlstack->domax), ICON(m1)),
+						mkexpr(OPCOLON, diff, ICON(0)));
+					tc_fast = (expptr)mktmp0(TYLONG, ENULL);
+					puteq(cpexpr(tc_fast), tc_expr);
+				} else if (m3 < 0 && ISICON(ctlstack->domax)
+				 && ctlstack->domax->constblock.Const.ci >= (m3 == -1 ? 1 : 0)) {
+					ftnint m2 = ctlstack->domax->constblock.Const.ci;
+					expptr diff;
+					if (m3 == -1)
+						diff = (m2 == 1)
+							? cpexpr(doinit)
+							: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2 - 1));
+					else {
+						expptr span = (m2 == 0)
+							? cpexpr(doinit)
+							: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2));
+						diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(-m3)), ICON(1));
+					}
+					expptr tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPGE, cpexpr(doinit), ICON(m2)),
+						mkexpr(OPCOLON, diff, ICON(0)));
+					tc_fast = (expptr)mktmp0(TYLONG, ENULL);
+					puteq(cpexpr(tc_fast), tc_expr);
 				}
-				expptr tc_expr = mkexpr(OPQUEST,
-					mkexpr(OPGE, cpexpr(ctlstack->domax), ICON(m1)),
-					mkexpr(OPCOLON, diff, ICON(0)));
-				tc_fast = (expptr)mktmp0(TYLONG, ENULL);
-				puteq(cpexpr(tc_fast), tc_expr);
-			} else if (m3 < 0 && ISICON(ctlstack->domax)
-			 && ctlstack->domax->constblock.Const.ci >= (m3 == -1 ? 1 : 0)) {
-				ftnint m2 = ctlstack->domax->constblock.Const.ci;
-				expptr diff;
-				if (m3 == -1)
-					diff = (m2 == 1)
-						? cpexpr(doinit)
-						: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2 - 1));
-				else {
-					expptr span = (m2 == 0)
-						? cpexpr(doinit)
-						: mkexpr(OPMINUS, cpexpr(doinit), ICON(m2));
-					diff = mkexpr(OPPLUS, mkexpr(OPSLASH, span, ICON(-m3)), ICON(1));
+			}
+		} else if (ISICON(doinit) && ISICON(ctlstack->domax)) {
+			Llong m1 = (Llong)doinit->constblock.Const.ci;
+			Llong m2 = (Llong)ctlstack->domax->constblock.Const.ci;
+			Llong span = (m2 >= m1) ? (m2 - m1) : (m1 - m2);
+			if (m1 >= 0 && m2 >= 0 && span < 2147483647LL) {
+				expptr tc_expr;
+				if (m2 > m1) {
+					tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPGT, cpexpr(ctlstack->dostep), ICON(0)),
+						mkexpr(OPCOLON,
+							mkexpr(OPPLUS,
+								mkexpr(OPSLASH, ICON((ftnint)span), cpexpr(ctlstack->dostep)),
+								ICON(1)),
+							ICON(0)));
+				} else if (m1 > m2) {
+					expptr neg_div = mkexpr(OPQUEST,
+						mkexpr(OPEQ, cpexpr(ctlstack->dostep), ICON(-2147483647 - 1)),
+						mkexpr(OPCOLON,
+							ICON(1),
+							mkexpr(OPPLUS,
+								mkexpr(OPSLASH, ICON((ftnint)span),
+									mkexpr(OPNEG, cpexpr(ctlstack->dostep), ENULL)),
+								ICON(1))));
+					tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPLT, cpexpr(ctlstack->dostep), ICON(0)),
+						mkexpr(OPCOLON, neg_div, ICON(0)));
+				} else {
+					tc_expr = mkexpr(OPQUEST,
+						mkexpr(OPNE, cpexpr(ctlstack->dostep), ICON(0)),
+						mkexpr(OPCOLON, ICON(1), ICON(0)));
 				}
-				expptr tc_expr = mkexpr(OPQUEST,
-					mkexpr(OPGE, cpexpr(doinit), ICON(m2)),
-					mkexpr(OPCOLON, diff, ICON(0)));
 				tc_fast = (expptr)mktmp0(TYLONG, ENULL);
 				puteq(cpexpr(tc_fast), tc_expr);
 			}
@@ -741,16 +812,22 @@ exdo(int range, Namep loopname, chainp spec)
 			inc  = mkexpr(OPPLUSEQ, cpexpr(ctlstack->dok), ICON(1));
 			ctlstack->dotrip_fast = 1;
 			p1_for(init, test, inc);
-			if (m3 == 1)
-				step_k = mkexpr(OPPLUS, cpexpr(ctlstack->dok), cpexpr(doinit));
-			else if (m3 == -1)
-				step_k = mkexpr(OPMINUS, cpexpr(doinit), cpexpr(ctlstack->dok));
-			else if (m3 > 0)
+			if (ISICON(ctlstack->dostep)) {
+				ftnint m3 = ctlstack->dostep->constblock.Const.ci;
+				if (m3 == 1)
+					step_k = mkexpr(OPPLUS, cpexpr(ctlstack->dok), cpexpr(doinit));
+				else if (m3 == -1)
+					step_k = mkexpr(OPMINUS, cpexpr(doinit), cpexpr(ctlstack->dok));
+				else if (m3 > 0)
+					step_k = mkexpr(OPPLUS, cpexpr(doinit),
+						mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(m3)));
+				else
+					step_k = mkexpr(OPMINUS, cpexpr(doinit),
+						mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(-m3)));
+			} else {
 				step_k = mkexpr(OPPLUS, cpexpr(doinit),
-					mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(m3)));
-			else
-				step_k = mkexpr(OPMINUS, cpexpr(doinit),
-					mkexpr(OPSTAR, cpexpr(ctlstack->dok), ICON(-m3)));
+					mkexpr(OPSTAR, cpexpr(ctlstack->dok), cpexpr(ctlstack->dostep)));
+			}
 			puteq((expptr)dovarp, step_k);
 			return;
 		}
@@ -941,22 +1018,27 @@ enddo(int here)
 			p1for_end ();
 
 			if (ctlstack->dotrip_fast) {
-				ftnint m3 = ctlstack->dostep->constblock.Const.ci;
 				expptr final_val;
-				if (ISICON(ctlstack->doinit) && ISICON(ctlstack->dotrip)) {
-					uint32_t fv = (uint32_t)ctlstack->doinit->constblock.Const.ci
-						+ (uint32_t)ctlstack->dotrip->constblock.Const.ci * (uint32_t)m3;
-					final_val = ICON((ftnint)(int32_t)fv);
-				} else if (m3 == 1) {
-					final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
-				} else if (m3 == -1) {
-					final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
-				} else if (m3 > 0) {
-					final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit),
-						mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(m3)));
+				if (ISICON(ctlstack->dostep)) {
+					ftnint m3 = ctlstack->dostep->constblock.Const.ci;
+					if (ISICON(ctlstack->doinit) && ISICON(ctlstack->dotrip)) {
+						uint32_t fv = (uint32_t)ctlstack->doinit->constblock.Const.ci
+							+ (uint32_t)ctlstack->dotrip->constblock.Const.ci * (uint32_t)m3;
+						final_val = ICON((ftnint)(int32_t)fv);
+					} else if (m3 == 1) {
+						final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
+					} else if (m3 == -1) {
+						final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit), cpexpr(ctlstack->dotrip));
+					} else if (m3 > 0) {
+						final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit),
+							mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(m3)));
+					} else {
+						final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit),
+							mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(-m3)));
+					}
 				} else {
-					final_val = mkexpr(OPMINUS, cpexpr(ctlstack->doinit),
-						mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), ICON(-m3)));
+					final_val = mkexpr(OPPLUS, cpexpr(ctlstack->doinit),
+						mkexpr(OPSTAR, cpexpr(ctlstack->dotrip), cpexpr(ctlstack->dostep)));
 				}
 				puteq((expptr)mkplace(np), final_val);
 			}

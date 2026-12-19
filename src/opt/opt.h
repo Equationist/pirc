@@ -27,6 +27,7 @@ void pir_opt_simplify_cfg(PirModule *mod, PirFunction *fn, const PirTargetSpec *
 bool pir_opt_simplify_cfg_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target, bool aggressive);
 bool pir_opt_loop_unroll_ex(PirModule *mod, PirFunction *fn, const PirTargetSpec *target,
                             uint32_t max_trips, uint32_t max_insts, bool allow_multiblock);
+bool pir_opt_crc_loops(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 bool pir_opt_loop_unroll_partial(PirModule *mod, PirFunction *fn, const PirTargetSpec *target);
 void pir_opt_edge_split(PirModule *mod, PirFunction *fn);
 bool pir_opt_edge_split_ex(PirModule *mod, PirFunction *fn);

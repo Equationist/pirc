@@ -1251,32 +1251,76 @@ static bool emit_div_rem_wide(WideCtx *ctx, const PirInst *copy,
     bool is_s   = (copy->op == PIR_OP_DIV_S || copy->op == PIR_OP_REM_S);
     bool is_rem = (copy->op == PIR_OP_REM_S || copy->op == PIR_OP_REM_U);
 
-    /* i32 div/rem narrowing to native 16-bit div/rem for zext16 & safe sext16 operands! */
-    if (ctx->spec->kind == WIDE_KIND_I32) {
+    /* Narrow i32->i16 or i64->i32 div/rem for zext & safe sext operands, plus
+     * constant power-of-2 div/rem strength reduction (eliminates __divdi3/__moddi3). */
+    if (ctx->spec->kind == WIDE_KIND_I32 || ctx->spec->kind == WIDE_KIND_I64) {
         uint64_t cv0 = 0u, cv1 = 0u;
         uint8_t inf0 = query_operand_info(ctx, &copy->operands[0], &cv0);
         uint8_t inf1 = query_operand_info(ctx, &copy->operands[1], &cv1);
+        uint32_t hbits = ctx->spec->half_bits;
         bool a_zext = (inf0 & WIDE_INFO_ZEXT) != 0u;
         bool b_zext = (inf1 & WIDE_INFO_ZEXT) != 0u;
         if (a_zext && b_zext) {
-            PirOpcode op16 = is_rem ? PIR_OP_REM_U : PIR_OP_DIV_U;
-            w_bin(ctx, op16, th, copy->flags & ~(uint32_t)PIR_FLAG_WRAP, alo, blo, rlo);
+            PirOpcode oph = is_rem ? PIR_OP_REM_U : PIR_OP_DIV_U;
+            w_bin(ctx, oph, th, copy->flags & ~(uint32_t)PIR_FLAG_WRAP, alo, blo, rlo);
             w_un(ctx, PIR_OP_CONST, th, pir_op_imm_i(0u, false, th), rhi);
             return true;
         }
         bool a_sext = (inf0 & WIDE_INFO_SEXT) != 0u;
         bool b_sext = (inf1 & WIDE_INFO_SEXT) != 0u;
         if (is_s && a_sext && b_sext) {
-            /* Safe iff INT16_MIN / -1 cannot occur (which overflows in i16 but not in i32). */
+            /* Safe iff HALF_MIN / -1 cannot occur (which overflows in half_bits but not full). */
+            int64_t hmin = (hbits == 16u) ? (int64_t)INT16_MIN : (int64_t)INT32_MIN;
+            int64_t s0   = (hbits == 16u) ? (int64_t)(int32_t)(uint32_t)cv0 : (int64_t)cv0;
+            int64_t s1   = (hbits == 16u) ? (int64_t)(int32_t)(uint32_t)cv1 : (int64_t)cv1;
             bool safe_no_ovf = a_zext || b_zext ||
-                               (((inf0 & WIDE_INFO_CONST) != 0u) && (int32_t)(uint32_t)cv0 != INT16_MIN) ||
-                               (((inf1 & WIDE_INFO_CONST) != 0u) && (int32_t)(uint32_t)cv1 != -1);
+                               (((inf0 & WIDE_INFO_CONST) != 0u) && s0 != hmin) ||
+                               (((inf1 & WIDE_INFO_CONST) != 0u) && s1 != -1);
             if (safe_no_ovf) {
-                PirOpcode op16 = is_rem ? PIR_OP_REM_S : PIR_OP_DIV_S;
-                w_bin(ctx, op16, th, copy->flags, alo, blo, rlo);
+                PirOpcode oph = is_rem ? PIR_OP_REM_S : PIR_OP_DIV_S;
+                w_bin(ctx, oph, th, copy->flags, alo, blo, rlo);
                 w_bin(ctx, PIR_OP_SAR, th, 0u,
-                      pir_op_val(rlo, th), pir_op_imm_i(15u, false, th), rhi);
+                      pir_op_val(rlo, th), pir_op_imm_i((uint64_t)(hbits - 1u), false, th), rhi);
                 return true;
+            }
+        }
+        /* Constant positive power-of-2 divisor 2^sh with 1 <= sh < half_bits. */
+        if ((inf1 & WIDE_INFO_CONST) != 0u && cv1 >= 2u && (cv1 & (cv1 - 1u)) == 0u) {
+            uint32_t sh = 0u;
+            uint64_t tmp_d = cv1;
+            while (tmp_d > 1u) { tmp_d >>= 1u; sh++; }
+            if (sh >= 1u && sh < hbits) {
+                uint64_t mask = (UINT64_C(1) << sh) - 1u;
+                if (!is_s) {
+                    if (is_rem) {
+                        w_bin(ctx, PIR_OP_AND, th, 0u, alo, pir_op_imm_i(mask, false, th), rlo);
+                        w_un(ctx, PIR_OP_CONST, th, pir_op_imm_i(0u, false, th), rhi);
+                    } else {
+                        PirValueId lsh = w_bin(ctx, PIR_OP_SHR, th, 0u, alo, pir_op_imm_i(sh, false, th), PIR_INVALID_ID);
+                        PirValueId hcy = w_bin(ctx, PIR_OP_SHL, th, 0u, ahi, pir_op_imm_i((uint64_t)(hbits - sh), false, th), PIR_INVALID_ID);
+                        w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(lsh, th), pir_op_val(hcy, th), rlo);
+                        w_bin(ctx, PIR_OP_SHR, th, 0u, ahi, pir_op_imm_i(sh, false, th), rhi);
+                    }
+                    return true;
+                } else {
+                    PirValueId sgn  = w_bin(ctx, PIR_OP_SAR, th, 0u, ahi, pir_op_imm_i((uint64_t)(hbits - 1u), false, th), PIR_INVALID_ID);
+                    PirValueId bias = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(sgn, th), pir_op_imm_i(mask, false, th), PIR_INVALID_ID);
+                    PirValueId adjl = w_bin(ctx, PIR_OP_ADD, th, 0u, alo, pir_op_val(bias, th), PIR_INVALID_ID);
+                    if (is_rem) {
+                        PirValueId rem_u = w_bin(ctx, PIR_OP_AND, th, 0u, pir_op_val(adjl, th), pir_op_imm_i(mask, false, th), PIR_INVALID_ID);
+                        w_bin(ctx, PIR_OP_SUB, th, 0u, pir_op_val(rem_u, th), pir_op_val(bias, th), rlo);
+                        w_bin(ctx, PIR_OP_SAR, th, 0u, pir_op_val(rlo, th), pir_op_imm_i((uint64_t)(hbits - 1u), false, th), rhi);
+                    } else {
+                        PirValueId cy8  = w_bin(ctx, PIR_OP_CMP_LT_U, th, 0u, pir_op_val(adjl, th), alo, PIR_INVALID_ID);
+                        PirValueId cyh  = w_un(ctx, PIR_OP_ZEXT, th, pir_op_val(cy8, t8), PIR_INVALID_ID);
+                        PirValueId adjh = w_bin(ctx, PIR_OP_ADD, th, 0u, ahi, pir_op_val(cyh, th), PIR_INVALID_ID);
+                        PirValueId lsh  = w_bin(ctx, PIR_OP_SHR, th, 0u, pir_op_val(adjl, th), pir_op_imm_i(sh, false, th), PIR_INVALID_ID);
+                        PirValueId hcy  = w_bin(ctx, PIR_OP_SHL, th, 0u, pir_op_val(adjh, th), pir_op_imm_i((uint64_t)(hbits - sh), false, th), PIR_INVALID_ID);
+                        w_bin(ctx, PIR_OP_OR, th, 0u, pir_op_val(lsh, th), pir_op_val(hcy, th), rlo);
+                        w_bin(ctx, PIR_OP_SAR, th, 0u, pir_op_val(adjh, th), pir_op_imm_i(sh, false, th), rhi);
+                    }
+                    return true;
+                }
             }
         }
     }

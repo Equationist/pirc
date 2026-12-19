@@ -1846,8 +1846,7 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
         if (is_cs) break;
         cs_prefix++;
     }
-    uint32_t rr_cursor    = 0u;
-    uint32_t cs_rr_cursor = cs_prefix;
+    uint32_t rr_cursor = 0u;
 
     for (uint32_t oi = 0u; oi < norder; ++oi) {
         uint32_t cur_v = order[oi];
@@ -1938,9 +1937,20 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
             }
         }
         if (chosen == MREG_NONE) {
-            if (cs_prefix > 1u) {
+            /* Count free caller-saved registers for [cur_s, cur_e). When >= 2 caller-saved
+             * registers are free, rotate strictly among caller-saved registers (preserves
+             * compact Thumb-2 low-reg encodings and avoids Cortex-M4F regressions).
+             * Otherwise (<= 1 caller-saved free), rotate across the unified zero-cost ring
+             * (caller-saved + already-used callee-saved) to break WAW/WAR chains without
+             * pushing fresh callee-saved registers. */
+            uint32_t free_cs = 0u;
+            for (uint32_t pi = 0u; pi < cs_prefix; ++pi) {
+                if (free_until[pool[pi]] >= cur_e) free_cs++;
+            }
+            if (free_cs >= 2u) {
+                uint32_t start = rr_cursor % cs_prefix;
                 for (uint32_t k = 0u; k < cs_prefix; ++k) {
-                    uint32_t pi = (rr_cursor + k) % cs_prefix;
+                    uint32_t pi = (start + k) % cs_prefix;
                     MPReg p = pool[pi];
                     if (free_until[p] >= cur_e) {
                         chosen = p;
@@ -1948,32 +1958,27 @@ static void run_linear_scan_class(MFunc *mf, MRegClass rc, const uint32_t *blk_w
                         break;
                     }
                 }
-            } else if (cs_prefix == 1u && free_until[pool[0]] >= cur_e) {
-                chosen = pool[0];
-            }
-            /* Round-robin among already-used callee-saved registers first (breaks WAW/WAR
-             * chains for post-RA load/store clustering without pushing fresh callee-saved regs). */
-            if (chosen == MREG_NONE && cs_prefix < pool_len) {
-                uint32_t cs_len = pool_len - cs_prefix;
-                if (cs_len > 1u) {
-                    for (uint32_t k = 0u; k < cs_len; ++k) {
-                        uint32_t pi = cs_prefix + ((cs_rr_cursor - cs_prefix + k) % cs_len);
-                        if (pi >= 64u || (used_pool_mask & (UINT64_C(1) << pi)) == 0u) continue;
-                        MPReg p = pool[pi];
-                        if (free_until[p] >= cur_e) {
-                            chosen = p;
-                            cs_rr_cursor = cs_prefix + ((pi - cs_prefix + 1u) % cs_len);
-                            break;
-                        }
-                    }
-                }
-                for (uint32_t pi = cs_prefix; chosen == MREG_NONE && pi < pool_len; ++pi) {
+            } else {
+                for (uint32_t k = 0u; k < pool_len; ++k) {
+                    uint32_t pi = (rr_cursor + k) % pool_len;
+                    bool zero_cost = (pi < cs_prefix) ||
+                                     (pi < 64u && (used_pool_mask & (UINT64_C(1) << pi)) != 0u);
+                    if (!zero_cost) continue;
                     MPReg p = pool[pi];
                     if (free_until[p] >= cur_e) {
                         chosen = p;
-                        cs_rr_cursor = cs_prefix + ((pi - cs_prefix + 1u) % cs_len);
+                        rr_cursor = (pi + 1u) % pool_len;
                         break;
                     }
+                }
+            }
+            /* Fallback: push a fresh callee-saved register only when no zero-cost register is free. */
+            for (uint32_t pi = cs_prefix; chosen == MREG_NONE && pi < pool_len; ++pi) {
+                MPReg p = pool[pi];
+                if (free_until[p] >= cur_e) {
+                    chosen = p;
+                    rr_cursor = (pi + 1u) % pool_len;
+                    break;
                 }
             }
         }

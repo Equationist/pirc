@@ -2364,6 +2364,20 @@ static void hoist_inst(PirFunction *fn, PirBlockId from_b, uint32_t idx, PirBloc
     }
 }
 
+/* Return true iff block b dominates every reachable in-loop latch of lp. */
+static bool licm_block_dominates_latches(const PirCfg *cfg, const PirDom *dom,
+                                         const PirLoop *lp, PirBlockId b) {
+    bool has_latch = false;
+    for (uint32_t pi = 0u; pi < cfg->preds[lp->header].len; ++pi) {
+        PirBlockId p = cfg->preds[lp->header].data[pi];
+        if (p < lp->num_blocks && lp->in_loop[p] && cfg->reachable[p]) {
+            has_latch = true;
+            if (!pir_dom_dominates(dom, b, p)) return false;
+        }
+    }
+    return has_latch;
+}
+
 /* Sort loop indices innermost-first (smallest block count first, stable). */
 static uint32_t *licm_sort_loops_innermost(const PirLoopInfo *li) {
     uint32_t nl = li->loops.len;
@@ -2426,6 +2440,7 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                 for (uint32_t ri = 0u; ri < cfg.rpo_len; ++ri) {
                     PirBlockId b = cfg.rpo[ri];
                     if (b >= lp->num_blocks || !lp->in_loop[b]) continue;
+                    bool b_dom_latches = licm_block_dominates_latches(&cfg, &dom, lp, b);
 
                     uint32_t j = 0u;
                     while (j + 1u < fn->blocks.data[b].insts.len) {
@@ -2440,13 +2455,18 @@ bool pir_opt_licm(PirModule *mod, PirFunction *fn, const PirTargetSpec *target) 
                              * trivial constants / symbol addresses / constant-offset ptr_add are
                              * cheaper to fold or rematerialize than to hold in callee-saved regs
                              * or spill slots across a call. On Thumb-2, hoisting PIR_OP_ADDR into
-                             * a free callee-saved reg saves movw+movt every iter (e.g. crc32). */
+                             * a free callee-saved reg saves movw+movt every iter (e.g. crc32).
+                             * Also avoid hoisting PIR_OP_CONST from cold/conditional loop blocks
+                             * that do not dominate the loop latches, which pins registers across
+                             * the hot loop path. */
                             bool is_const_ptr_add = (ins->op == PIR_OP_PTR_ADD &&
                                                      ins->operand_count == 2u &&
                                                      ins->operands[1].kind == PIR_OPER_IMM_INT);
                             bool skip_addr = (ins->op == PIR_OP_ADDR &&
                                               !(addr_hoist_lim > 0u && gp_pres < addr_hoist_lim));
-                            if (!(has_call && (ins->ty.kind == PIR_TYPE_VECTOR ||
+                            bool skip_cold_const = (ins->op == PIR_OP_CONST && !b_dom_latches);
+                            if (!skip_cold_const &&
+                                !(has_call && (ins->ty.kind == PIR_TYPE_VECTOR ||
                                                ins->op == PIR_OP_CONST ||
                                                skip_addr ||
                                                is_const_ptr_add))) {

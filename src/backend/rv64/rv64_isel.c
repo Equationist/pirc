@@ -752,6 +752,24 @@ static void rv64_recompute_uses(Rv64ISelCtx *c, const PirValueId *alias) {
                     PirValueId v = alias ? rv64_canon_val(alias, acc->u.val) : acc->u.val;
                     c->val_uses[v]++;
                 }
+            } else if (inst->op == PIR_OP_FMA && c->is_fusion_root[iid]) {
+                for (uint32_t k = 0u; k < inst->operand_count && k < 3u; ++k) {
+                    const PirOperand *op = &inst->operands[k];
+                    if (op->kind == PIR_OPER_VAL && op->u.val < nv) {
+                        PirValueId v = alias ? rv64_canon_val(alias, op->u.val) : op->u.val;
+                        PirInstId niid = c->val_def_inst[v];
+                        if (niid != PIR_INVALID_ID && c->inst_fused[niid] &&
+                            fn->insts.data[niid].op == PIR_OP_FNEG) {
+                            const PirOperand *src = &fn->insts.data[niid].operands[0];
+                            if (src->kind == PIR_OPER_VAL && src->u.val < nv) {
+                                PirValueId sv = alias ? rv64_canon_val(alias, src->u.val) : src->u.val;
+                                c->val_uses[sv]++;
+                            }
+                            continue;
+                        }
+                        c->val_uses[v]++;
+                    }
+                }
             } else if (inst->op == PIR_OP_SELECT && c->is_fusion_root[iid] == 2u) {
                 const PirOperand *dop = NULL;
                 if (rv64_match_abs_select(c, inst, NULL, NULL, &dop, NULL) && dop &&
@@ -2139,6 +2157,24 @@ static void rv64_analyze_fusion(Rv64ISelCtx *c) {
                     c->fma_mul_side[iid]     = (uint8_t)best_side;
                     c->fma_kind[iid]         = (inst->op == PIR_OP_FADD) ? 1u
                                              : (best_side == 0u) ? 2u : 3u;
+                }
+            }
+
+            /* RV64 FMA + FNEG fusion: single-use same-block FNEG feeding PIR_OP_FMA -> fmsub/fnmsub/fnmadd. */
+            if (c->target && c->target->arch == PIR_ARCH_RV64 &&
+                inst->op == PIR_OP_FMA && inst->operand_count == 3u &&
+                pir_isel_is_fp_type(inst->ty) && !c->inst_fused[iid] && !c->is_fusion_root[iid]) {
+                for (uint32_t fk = 0u; fk < 3u; ++fk) {
+                    if (inst->operands[fk].kind != PIR_OPER_VAL) continue;
+                    PirValueId fv = rv64_canon_val(alias, inst->operands[fk].u.val);
+                    PirInstId niid = c->val_def_inst[fv];
+                    if (niid == PIR_INVALID_ID || c->val_def_blk[fv] != b) continue;
+                    if (c->val_uses[fv] != 1u || c->inst_fused[niid] || c->is_fusion_root[niid]) continue;
+                    const PirInst *fn_inst = &fn->insts.data[niid];
+                    if (fn_inst->op == PIR_OP_FNEG && pir_type_eq(fn_inst->ty, inst->ty)) {
+                        c->inst_fused[niid]    = 1u;
+                        c->is_fusion_root[iid] = 1u;
+                    }
                 }
             }
 
@@ -4672,12 +4708,28 @@ static void isel_inst(Rv64ISelCtx *c, PirInstId iid, const PirInst *inst) {
             if (c->target && c->target->arch == PIR_ARCH_RV64) {
                 MVReg dst = c->val_vreg[inst->results[0]];
                 uint8_t w = rv64_val_width(inst->ty);
-                MVReg a  = mat_op(c, &inst->operands[0], loc);
-                MVReg b  = mat_op(c, &inst->operands[1], loc);
-                MVReg cv = mat_op(c, &inst->operands[2], loc);
+                PirOperand ops[3] = { inst->operands[0], inst->operands[1], inst->operands[2] };
+                bool neg_prod = false;
+                bool neg_acc  = false;
+                if (c->val_def_inst && c->inst_fused) {
+                    for (uint32_t fk = 0u; fk < 3u; ++fk) {
+                        if (ops[fk].kind != PIR_OPER_VAL || ops[fk].u.val >= c->fn->values.len) continue;
+                        PirInstId di = c->val_def_inst[ops[fk].u.val];
+                        if (di != PIR_INVALID_ID && c->inst_fused[di] &&
+                            c->fn->insts.data[di].op == PIR_OP_FNEG) {
+                            ops[fk] = c->fn->insts.data[di].operands[0];
+                            if (fk < 2u) neg_prod = !neg_prod;
+                            else         neg_acc  = true;
+                        }
+                    }
+                }
+                MVReg a  = mat_op(c, &ops[0], loc);
+                MVReg b  = mat_op(c, &ops[1], loc);
+                MVReg cv = mat_op(c, &ops[2], loc);
                 MInst fm = minst_make_4(MI_RV32_FADD, w, loc,
                     mop_vreg_def(dst), mop_vreg_use(a), mop_vreg_use(b), mop_vreg_use(cv));
-                fm.aux_id = 1u; /* fmadd.{s,d} */
+                /* 1=fmadd (+ab+c), 2=fmsub (+ab-c), 3=fnmsub (-ab+c), 4=fnmadd (-ab-c). */
+                fm.aux_id = neg_prod ? (neg_acc ? 4u : 3u) : (neg_acc ? 2u : 1u);
                 emit(c, fm);
                 return;
             }

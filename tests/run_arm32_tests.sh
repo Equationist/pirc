@@ -109,8 +109,8 @@ check_file() {
                 FAIL=$((FAIL + 1))
                 continue
             fi
-            # 22_mem_and_str_shims.pir declares 64-bit `strlen() -> i64` vs 32-bit `size_t strlen()`.
-            if [ "$base" != "22_mem_and_str_shims" ]; then
+            # 21_heap_malloc_realloc_free and 22_mem_and_str_shims declare 64-bit i64 size_t vs 32-bit AAPCS32 size_t.
+            if [ "$base" != "21_heap_malloc_realloc_free" ] && [ "$base" != "22_mem_and_str_shims" ]; then
                 run_qemu_elf "$efile" "$TMP_DIR/qemu.out"
                 qrc=$?
                 if [ "$qrc" -ne "$ref_rc" ] || ! diff -q "$TMP_DIR/ref.out" "$TMP_DIR/qemu.out" >/dev/null 2>&1; then

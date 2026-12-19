@@ -1553,6 +1553,44 @@ static bool gvn_fold_cmp(GvnCtx *ctx, PirInst *ins, PirValueId res) {
         }
     }
 
+    /* Sign-bit compare through XOR with constant:
+     * (x ^ C) < 0 -> x < 0 (if sign bit of C is 0) or x >= 0 (if sign bit of C is 1);
+     * (x ^ C) >= 0 -> x >= 0 (if sign bit of C is 0) or x < 0 (if sign bit of C is 1). */
+    if ((ins->op == PIR_OP_CMP_LT_S || ins->op == PIR_OP_CMP_GE_S) && cbits > 1u) {
+        uint64_t zc = 0u;
+        if (get_int_const(ctx, ins->operands[1], cbits, &zc) && zc == 0u &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->nvals) {
+            PirValueId xv = resolve_alias(ctx, ins->operands[0].u.val);
+            PirInstId xid = ctx->fn->values.data[xv].def_inst;
+            if (xid != PIR_INVALID_ID) {
+                const PirInst *xd = &ctx->fn->insts.data[xid];
+                uint64_t sign_bit = UINT64_C(1) << (cbits - 1u);
+                uint64_t xc = 0u;
+                if (xd->op == PIR_OP_XOR && xd->operand_count == 2u) {
+                    PirOperand x_other;
+                    bool found_xc = false;
+                    if (get_int_const(ctx, xd->operands[1], cbits, &xc)) {
+                        x_other = xd->operands[0];
+                        found_xc = true;
+                    } else if (get_int_const(ctx, xd->operands[0], cbits, &xc)) {
+                        x_other = xd->operands[1];
+                        found_xc = true;
+                    }
+                    if (found_xc) {
+                        if (x_other.kind == PIR_OPER_VAL && x_other.u.val < ctx->nvals) {
+                            x_other.u.val = resolve_alias(ctx, x_other.u.val);
+                        }
+                        ins->operands[0] = x_other;
+                        if ((xc & sign_bit) != 0u) {
+                            ins->op = (ins->op == PIR_OP_CMP_LT_S) ? PIR_OP_CMP_GE_S : PIR_OP_CMP_LT_S;
+                        }
+                        ctx->changed = true;
+                    }
+                }
+            }
+        }
+    }
+
     /* Signed-zero compare folding for provably non-negative operands (MSB known 0). */
     if ((ins->op == PIR_OP_CMP_LT_S || ins->op == PIR_OP_CMP_LE_S ||
          ins->op == PIR_OP_CMP_GT_S || ins->op == PIR_OP_CMP_GE_S) && cbits > 1u) {
@@ -1847,6 +1885,78 @@ static bool gvn_fold_select(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
             }
         }
     }
+    /* Floored/Euclidean MOD by positive power of two:
+     * select(r < 0, r + 2^k, r) or select(r >= 0, r, r + 2^k)
+     * where r = rem_s(x, 2^k) -> x & (2^k - 1).
+     * Exact for all two's-complement x (including INT_MIN) and all 2^k > 0. */
+    if (sbits >= 8u && sbits <= 64u &&
+        ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->nvals &&
+        ins->operands[1].kind == PIR_OPER_VAL && ins->operands[1].u.val < ctx->nvals &&
+        ins->operands[2].kind == PIR_OPER_VAL && ins->operands[2].u.val < ctx->nvals) {
+        PirValueId cv_id = resolve_alias(ctx, ins->operands[0].u.val);
+        PirValueId tv_id = resolve_alias(ctx, ins->operands[1].u.val);
+        PirValueId fv_id = resolve_alias(ctx, ins->operands[2].u.val);
+        PirInstId cid = ctx->fn->values.data[cv_id].def_inst;
+        if (cid != PIR_INVALID_ID) {
+            const PirInst *ci = &ctx->fn->insts.data[cid];
+            uint64_t cz = 1u, cd = 0u, cr = 0u;
+            PirValueId rem_v = PIR_INVALID_ID;
+            PirValueId add_v = PIR_INVALID_ID;
+            if (ci->operand_count == 2u && pir_type_eq(ci->ty, ins->ty) &&
+                ci->operands[0].kind == PIR_OPER_VAL &&
+                get_int_const(ctx, ci->operands[1], sbits, &cz) && cz == 0u) {
+                PirValueId c_lhs = resolve_alias(ctx, ci->operands[0].u.val);
+                if (ci->op == PIR_OP_CMP_LT_S && c_lhs == fv_id) {
+                    rem_v = fv_id;
+                    add_v = tv_id;
+                } else if (ci->op == PIR_OP_CMP_GE_S && c_lhs == tv_id) {
+                    rem_v = tv_id;
+                    add_v = fv_id;
+                }
+            }
+            if (rem_v != PIR_INVALID_ID && add_v != PIR_INVALID_ID) {
+                PirInstId rid = ctx->fn->values.data[rem_v].def_inst;
+                PirInstId aid = ctx->fn->values.data[add_v].def_inst;
+                if (rid != PIR_INVALID_ID && aid != PIR_INVALID_ID) {
+                    const PirInst *ri = &ctx->fn->insts.data[rid];
+                    const PirInst *ai = &ctx->fn->insts.data[aid];
+                    if (ri->op == PIR_OP_REM_S && ri->operand_count == 2u &&
+                        pir_type_eq(ri->ty, ins->ty) &&
+                        get_int_const(ctx, ri->operands[1], sbits, &cr)) {
+                        int64_t sd = pir_sext_bits(cr, sbits);
+                        if (sd >= 2 && ((uint64_t)sd & ((uint64_t)sd - 1u)) == 0u &&
+                            ai->op == PIR_OP_ADD && ai->operand_count == 2u &&
+                            !has_trap_ovf_flag(ai->flags)) {
+                            bool add_ok = false;
+                            if (ai->operands[0].kind == PIR_OPER_VAL &&
+                                resolve_alias(ctx, ai->operands[0].u.val) == rem_v &&
+                                get_int_const(ctx, ai->operands[1], sbits, &cd) && cd == cr) {
+                                add_ok = true;
+                            } else if (ai->operands[1].kind == PIR_OPER_VAL &&
+                                       resolve_alias(ctx, ai->operands[1].u.val) == rem_v &&
+                                       get_int_const(ctx, ai->operands[0], sbits, &cd) && cd == cr) {
+                                add_ok = true;
+                            }
+                            if (add_ok) {
+                                PirOperand xop = ri->operands[0];
+                                if (xop.kind == PIR_OPER_VAL && xop.u.val < ctx->nvals) {
+                                    xop.u.val = resolve_alias(ctx, xop.u.val);
+                                }
+                                ins->op            = PIR_OP_AND;
+                                ins->flags         = PIR_FLAG_NONE;
+                                ins->operands      = pir_alloc_ops(ctx->mod, 2u);
+                                ins->operands[0]   = xop;
+                                ins->operands[1]   = pir_op_imm_i((uint64_t)sd - 1u, false, ins->ty);
+                                ins->operand_count = 2u;
+                                ctx->changed       = true;
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     /* select.iN(c, trunc.iN(a), trunc.iN(b)) -> trunc.iN(select.iM(c, a, b)) when
      * a and b share integer scalar type iM with N < M <= max_int_bits.
      * Replaces two truncations with one and lets demanded-bits strip zext(trunc) chains. */
@@ -2051,6 +2161,24 @@ static bool gvn_fold_float(GvnCtx *ctx, PirInst *ins) {
         (ins->operands[0].type.u.scalar == PIR_SCALAR_F32 ||
          ins->operands[0].type.u.scalar == PIR_SCALAR_F64)) {
         PirScalarType ssk = ins->operands[0].type.u.scalar;
+        /* fptrunc.f32(fpext.f64(x: f32)) -> x (exact IEEE-754 identity on f32 values;
+         * eliminates redundant f32->f64->f32 casts and soft-f64 libcalls after inlining). */
+        if (ins->op == PIR_OP_FPTRUNC && ssk == PIR_SCALAR_F64 &&
+            ins->ty.u.scalar == PIR_SCALAR_F32 &&
+            ins->operands[0].kind == PIR_OPER_VAL && ins->operands[0].u.val < ctx->nvals) {
+            PirValueId sv = resolve_alias(ctx, ins->operands[0].u.val);
+            PirInstId did = ctx->fn->values.data[sv].def_inst;
+            if (did != PIR_INVALID_ID) {
+                const PirInst *d = &ctx->fn->insts.data[did];
+                if (d->op == PIR_OP_FPEXT && d->operand_count == 1u &&
+                    d->operands[0].kind == PIR_OPER_VAL && d->operands[0].u.val < ctx->nvals &&
+                    pir_type_eq(ctx->fn->values.data[d->operands[0].u.val].type, ins->ty)) {
+                    PirValueId xv = resolve_alias(ctx, d->operands[0].u.val);
+                    gvn_set_alias(ctx, ins->results[0], xv);
+                    return true;
+                }
+            }
+        }
         uint64_t fb = 0u;
         if (get_float_const(ctx, ins->operands[0], ssk, &fb)) {
             if (ins->op == PIR_OP_FPEXT && ssk == PIR_SCALAR_F32 && ins->ty.u.scalar == PIR_SCALAR_F64) {
@@ -2255,6 +2383,21 @@ static PirValueId gvn_emit_const_before(GvnCtx *ctx, PirBlockId blk_id, uint32_t
     return v;
 }
 
+static PirValueId gvn_emit_un_before(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
+                                     PirOpcode op, PirType res_ty, PirOperand src,
+                                     uint32_t sline, uint32_t sloc, const char *pfx) {
+    PirValueId v = pir_fn_new_val(ctx->mod, ctx->fn, pfx, res_ty, blk_id, PIR_INVALID_ID, 0u);
+    gvn_grow_vals(ctx);
+    PirInst ni = pir_make_inst(op, res_ty, sline, sloc);
+    ni.flags         = PIR_FLAG_NONE;
+    ni.operand_count = 1u;
+    ni.operands      = pir_alloc_ops(ctx->mod, 1u);
+    ni.operands[0]   = src;
+    ni.results[0]    = v;
+    gvn_insert_inst_before(ctx, blk_id, j_io, ni);
+    return v;
+}
+
 static PirValueId gvn_emit_bin_before(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
                                       PirOpcode op, PirType inst_ty, PirType res_ty,
                                       uint32_t flags, PirOperand lhs, PirOperand rhs,
@@ -2274,7 +2417,7 @@ static PirValueId gvn_emit_bin_before(GvnCtx *ctx, PirBlockId blk_id, uint32_t *
 
 /* Hacker's Delight Fig 10-2: unsigned magic multiplier for n / d (3 <= d < 2^(bits-1), non-pow2). */
 static bool gvn_magic_u(uint64_t d, uint32_t bits, uint64_t *out_m, uint32_t *out_s, bool *out_add) {
-    if (bits != 32u && bits != 64u) return false;
+    if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return false;
     uint64_t mask  = pir_mask_bits(bits);
     uint64_t two_p = UINT64_C(1) << (bits - 1u);
     d &= mask;
@@ -2319,7 +2462,7 @@ static bool gvn_magic_u(uint64_t d, uint32_t bits, uint64_t *out_m, uint32_t *ou
 
 /* Hacker's Delight Fig 10-1: signed magic multiplier for n / d (|d| >= 3, non-pow2). */
 static bool gvn_magic_s(int64_t d, uint32_t bits, uint64_t *out_m, uint32_t *out_s) {
-    if (bits != 32u && bits != 64u) return false;
+    if (bits != 8u && bits != 16u && bits != 32u && bits != 64u) return false;
     uint64_t mask  = pir_mask_bits(bits);
     uint64_t two_p = UINT64_C(1) << (bits - 1u);
     uint64_t du    = (uint64_t)d & mask;
@@ -2376,6 +2519,91 @@ static PirValueId gvn_emit_mul_wide_hi(GvnCtx *ctx, PirBlockId blk_id, uint32_t 
     mw.result_count  = 2u;
     gvn_insert_inst_before(ctx, blk_id, j_io, mw);
     return vhi;
+}
+
+/* Emit narrow unsigned Granlund-Montgomery constant div/rem in i32 (nbits <= 16).
+ * Returns true if the instruction was rewritten; *out_killed is true when the
+ * original instruction was aliased & neutralized. */
+static bool gvn_emit_narrow_udiv_gm(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
+                                    PirInstId iid, PirValueId res,
+                                    PirOperand a, uint32_t bits, uint32_t nbits,
+                                    uint64_t div_u, bool is_rem, bool *out_killed) {
+    uint64_t magic = 0u;
+    uint32_t sh = 0u;
+    bool add_ind = false;
+    if (!gvn_magic_u(div_u, nbits, &magic, &sh, &add_ind)) return false;
+
+    const PirInst *ins0 = &ctx->fn->insts.data[iid];
+    PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+    uint32_t sline = ins0->src_line, sloc = ins0->loc_idx;
+
+    PirOperand a32 = a;
+    if (bits < 32u) {
+        PirValueId az = gvn_emit_un_before(ctx, blk_id, j_io, PIR_OP_ZEXT, ti32, a, sline, sloc, "duz");
+        a32 = pir_op_val(az, ti32);
+    }
+    PirValueId mv = gvn_emit_const_before(ctx, blk_id, j_io, ti32, magic, sline, sloc, "dum");
+    PirValueId prod = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_MUL, ti32, ti32, PIR_FLAG_NONE,
+                                          a32, pir_op_val(mv, ti32), sline, sloc, "dumul");
+    PirValueId q32;
+    if (!add_ind) {
+        q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SHR, ti32, ti32, PIR_FLAG_NONE,
+                                  pir_op_val(prod, ti32), pir_op_imm_i(nbits + sh, false, ti32),
+                                  sline, sloc, "duq");
+    } else {
+        /* When nbits <= 16 in i32, a32 + hi < 2^17 cannot overflow i32, so
+         * (a32 + hi) >> sh replaces the 4-op overflow-free average sequence. */
+        PirValueId hi = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SHR, ti32, ti32, PIR_FLAG_NONE,
+                                            pir_op_val(prod, ti32), pir_op_imm_i(nbits, false, ti32),
+                                            sline, sloc, "duhi");
+        PirValueId sum = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_ADD, ti32, ti32, PIR_FLAG_NONE,
+                                             a32, pir_op_val(hi, ti32), sline, sloc, "dusum");
+        q32 = (sh > 0u)
+            ? gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SHR, ti32, ti32, PIR_FLAG_NONE,
+                                  pir_op_val(sum, ti32), pir_op_imm_i(sh, false, ti32),
+                                  sline, sloc, "duq")
+            : sum;
+    }
+
+    if (is_rem) {
+        PirValueId dv = gvn_emit_const_before(ctx, blk_id, j_io, ti32, div_u, sline, sloc, "dud");
+        PirValueId qp = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_MUL, ti32, ti32, PIR_FLAG_NONE,
+                                            pir_op_val(q32, ti32), pir_op_val(dv, ti32),
+                                            sline, sloc, "dup");
+        if (bits == 32u) {
+            PirInst *ins = &ctx->fn->insts.data[iid];
+            ins->op          = PIR_OP_SUB;
+            ins->flags       = PIR_FLAG_NONE;
+            ins->operands[0] = a32;
+            ins->operands[1] = pir_op_val(qp, ti32);
+            *out_killed = false;
+            return true;
+        }
+        PirValueId r32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SUB, ti32, ti32, PIR_FLAG_NONE,
+                                             a32, pir_op_val(qp, ti32), sline, sloc, "dur");
+        PirInst *ins = &ctx->fn->insts.data[iid];
+        ins->op            = PIR_OP_TRUNC;
+        ins->flags         = PIR_FLAG_NONE;
+        ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+        ins->operands[0]   = pir_op_val(r32, ti32);
+        ins->operand_count = 1u;
+        *out_killed = false;
+        return true;
+    }
+
+    PirInst *ins = &ctx->fn->insts.data[iid];
+    if (bits < 32u) {
+        ins->op            = PIR_OP_TRUNC;
+        ins->flags         = PIR_FLAG_NONE;
+        ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+        ins->operands[0]   = pir_op_val(q32, ti32);
+        ins->operand_count = 1u;
+        *out_killed = false;
+        return true;
+    }
+    gvn_alias_and_neutralize(ctx, ins, res, q32);
+    *out_killed = true;
+    return true;
 }
 
 static bool gvn_strip_inner_mask(GvnCtx *ctx, PirOperand *op, uint64_t mval, uint32_t bits) {
@@ -2538,6 +2766,41 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
         if ((ins->op == PIR_OP_AND || ins->op == PIR_OP_OR) && a.kind == PIR_OPER_VAL) {
             gvn_set_alias(ctx, res, a.u.val);
             return true;
+        }
+    }
+
+    /* Boolean implication fold: (x != 0) && (x < 0) -> (x < 0). */
+    if (ins->op == PIR_OP_AND && bits == 8u &&
+        a.kind == PIR_OPER_VAL && b.kind == PIR_OPER_VAL &&
+        a.u.val < ctx->nvals && b.u.val < ctx->nvals) {
+        PirValueId va = resolve_alias(ctx, a.u.val);
+        PirValueId vb = resolve_alias(ctx, b.u.val);
+        PirInstId ida = ctx->fn->values.data[va].def_inst;
+        PirInstId idb = ctx->fn->values.data[vb].def_inst;
+        if (ida != PIR_INVALID_ID && idb != PIR_INVALID_ID) {
+            const PirInst *ia = &ctx->fn->insts.data[ida];
+            const PirInst *ib = &ctx->fn->insts.data[idb];
+            for (int ord = 0; ord < 2; ++ord) {
+                const PirInst *cne = (ord == 0) ? ia : ib;
+                const PirInst *clt = (ord == 0) ? ib : ia;
+                PirValueId vlt     = (ord == 0) ? vb : va;
+                if (cne->op == PIR_OP_CMP_NE && clt->op == PIR_OP_CMP_LT_S &&
+                    cne->operand_count == 2u && clt->operand_count == 2u &&
+                    pir_type_eq(cne->ty, clt->ty)) {
+                    uint32_t cbits = pir_scalar_int_bits(clt->ty);
+                    uint64_t z0 = 1u, z1 = 1u;
+                    if (cbits > 0u &&
+                        get_int_const(ctx, cne->operands[1], cbits, &z0) && z0 == 0u &&
+                        get_int_const(ctx, clt->operands[1], cbits, &z1) && z1 == 0u &&
+                        cne->operands[0].kind == PIR_OPER_VAL &&
+                        clt->operands[0].kind == PIR_OPER_VAL &&
+                        resolve_alias(ctx, cne->operands[0].u.val) ==
+                        resolve_alias(ctx, clt->operands[0].u.val)) {
+                        gvn_alias_and_neutralize(ctx, ins, res, vlt);
+                        return true;
+                    }
+                }
+            }
         }
     }
 
@@ -2957,6 +3220,30 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
             }
         }
         /* Granlund-Montgomery constant unsigned division/remainder via mul_wide_u. */
+        /* Narrow unsigned Granlund-Montgomery via single 32-bit mul (no mul_wide needed;
+         * handles i8/i16 on all 32/64-bit HW-mul targets including Cortex-M0, and i32
+         * operands whose upper 16 bits are known zero when !has_mul_wide). */
+        bool has_mul32_u = (ctx->target &&
+                            (ctx->target->caps.max_int_bits == 0u ||
+                             ctx->target->caps.max_int_bits >= 32u) &&
+                            ctx->target->arch != PIR_ARCH_RV32EC);
+        uint32_t nbits_u = 0u;
+        if (ctx->aggressive && ctx->lower_divrem && has_mul32_u &&
+            a.kind == PIR_OPER_VAL && cb >= 3u && (cb & (cb - 1u)) != 0u) {
+            if (bits == 8u || bits == 16u) {
+                nbits_u = bits;
+            } else if (bits == 32u && !ctx->target->caps.has_mul_wide && cb < 32768u &&
+                       (gvn_known_zero_bits_op(ctx, a, 32u, 0) & UINT64_C(0xFFFF0000)) == UINT64_C(0xFFFF0000)) {
+                nbits_u = 16u;
+            }
+        }
+        if (nbits_u > 0u) {
+            bool killed = false;
+            if (gvn_emit_narrow_udiv_gm(ctx, blk_id, j_io, iid, res, a, bits, nbits_u,
+                                        cb, ins->op == PIR_OP_REM_U, &killed)) {
+                return killed;
+            }
+        }
         if (ctx->aggressive && ctx->lower_divrem && ctx->target && ctx->target->caps.has_mul_wide &&
             (bits == 32u || bits == 64u) && bits <= ctx->target->caps.max_int_bits &&
             a.kind == PIR_OPER_VAL && cb >= 3u && (cb & (cb - 1u)) != 0u) {
@@ -3121,9 +3408,8 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
                     }
                     return false;
                 }
-                if (ctx->aggressive && ctx->target &&
-                    ctx->target->caps.max_int_bits >= 32u &&
-                    bits >= 32u && bits <= ctx->target->caps.max_int_bits) {
+                if (ctx->aggressive && ctx->lower_divrem && ctx->target &&
+                    bits >= 8u && bits <= ctx->target->caps.max_int_bits) {
                     /* Exact signed division/remainder by 2^sh: q = (a + ((a < 0) ? (2^sh - 1) : 0)) >>s sh. */
                     PirType ty = ins->ty;
                     uint32_t sline = ins->src_line, sloc = ins->loc_idx;
@@ -3160,6 +3446,96 @@ static bool gvn_fold_arith_sr(GvnCtx *ctx, PirBlockId blk_id, uint32_t *j_io,
                     ins->operands[0] = a;
                     ins->operands[1] = pir_op_val(mask_hi, ty);
                     return false;
+                }
+            }
+        }
+        /* Narrow signed Granlund-Montgomery via single 32-bit mul (no mul_wide needed;
+         * handles i8/i16 on all 32/64-bit HW-mul targets including Cortex-M0, and bounded
+         * i32 operands fitting in u16/i16 when !has_mul_wide). */
+        bool has_mul32_s = (ctx->target &&
+                            (ctx->target->caps.max_int_bits == 0u ||
+                             ctx->target->caps.max_int_bits >= 32u) &&
+                            ctx->target->arch != PIR_ARCH_RV32EC);
+        if (ctx->aggressive && ctx->lower_divrem && has_mul32_s && a.kind == PIR_OPER_VAL) {
+            /* Subcase 1: i32 without mul_wide whose range fits in u16 [0, 65535] and sb in [3, 32767]. */
+            if (bits == 32u && !ctx->target->caps.has_mul_wide && has_srange &&
+                alo_nn >= 0 && ahi_nn <= 65535 && sb >= 3 && sb < 32768 &&
+                ((uint64_t)sb & ((uint64_t)sb - 1u)) != 0u) {
+                bool killed = false;
+                if (gvn_emit_narrow_udiv_gm(ctx, blk_id, j_io, iid, res, a, 32u, 16u,
+                                            (uint64_t)sb, is_rem, &killed)) {
+                    return killed;
+                }
+            }
+            /* Subcase 2: i8/i16 (all HW-mul32 targets) or i32 in [-32768, 32767] (!has_mul_wide). */
+            uint32_t nbits_s = 0u;
+            if (bits == 8u || bits == 16u) {
+                nbits_s = bits;
+            } else if (bits == 32u && !ctx->target->caps.has_mul_wide && has_srange &&
+                       alo_nn >= -32768 && ahi_nn <= 32767 &&
+                       sb > -32768 && sb < 32768) {
+                nbits_s = 16u;
+            }
+            if (nbits_s > 0u) {
+                uint64_t magic = 0u;
+                uint32_t sh = 0u;
+                if (gvn_magic_s(sb, nbits_s, &magic, &sh)) {
+                    PirType ti32 = pir_type_scalar(PIR_SCALAR_I32);
+                    uint32_t sline = ins->src_line, sloc = ins->loc_idx;
+                    uint64_t two_p = UINT64_C(1) << (nbits_s - 1u);
+                    PirOperand a32 = a;
+                    if (bits < 32u) {
+                        PirValueId asx = gvn_emit_un_before(ctx, blk_id, j_io, PIR_OP_SEXT, ti32, a, sline, sloc, "dsx");
+                        a32 = pir_op_val(asx, ti32);
+                    }
+                    uint64_t m32_u = (uint64_t)pir_sext_bits(magic, nbits_s) & UINT64_C(0xFFFFFFFF);
+                    PirValueId mv = gvn_emit_const_before(ctx, blk_id, j_io, ti32, m32_u, sline, sloc, "dsm");
+                    PirValueId prod = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_MUL, ti32, ti32, PIR_FLAG_NONE,
+                                                          a32, pir_op_val(mv, ti32), sline, sloc, "dsmul");
+                    PirValueId q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SAR, ti32, ti32, PIR_FLAG_NONE,
+                                                         pir_op_val(prod, ti32), pir_op_imm_i(nbits_s, false, ti32),
+                                                         sline, sloc, "dshi");
+                    if (sb > 0 && (magic & two_p) != 0u) {
+                        q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_ADD, ti32, ti32, PIR_FLAG_NONE,
+                                                  pir_op_val(q32, ti32), a32, sline, sloc, "dsc");
+                    } else if (sb < 0 && (magic & two_p) == 0u) {
+                        q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SUB, ti32, ti32, PIR_FLAG_NONE,
+                                                  pir_op_val(q32, ti32), a32, sline, sloc, "dsc");
+                    }
+                    if (sh > 0u) {
+                        q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SAR, ti32, ti32, PIR_FLAG_NONE,
+                                                  pir_op_val(q32, ti32), pir_op_imm_i(sh, false, ti32),
+                                                  sline, sloc, "dsq");
+                    }
+                    if (!(known_nonneg && sb > 0)) {
+                        PirValueId sgn = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SHR, ti32, ti32, PIR_FLAG_NONE,
+                                                             pir_op_val(q32, ti32), pir_op_imm_i(31u, false, ti32),
+                                                             sline, sloc, "dsg");
+                        q32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_ADD, ti32, ti32, PIR_FLAG_NONE,
+                                                  pir_op_val(q32, ti32), pir_op_val(sgn, ti32),
+                                                  sline, sloc, "dsqf");
+                    }
+                    PirValueId out32 = q32;
+                    if (is_rem) {
+                        uint64_t sb32_u = (uint64_t)sb & UINT64_C(0xFFFFFFFF);
+                        PirValueId dv = gvn_emit_const_before(ctx, blk_id, j_io, ti32, sb32_u, sline, sloc, "dsd");
+                        PirValueId qp = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_MUL, ti32, ti32, PIR_FLAG_NONE,
+                                                            pir_op_val(q32, ti32), pir_op_val(dv, ti32),
+                                                            sline, sloc, "dsp");
+                        out32 = gvn_emit_bin_before(ctx, blk_id, j_io, PIR_OP_SUB, ti32, ti32, PIR_FLAG_NONE,
+                                                    a32, pir_op_val(qp, ti32), sline, sloc, "dsr");
+                    }
+                    ins = &ctx->fn->insts.data[iid];
+                    if (bits < 32u) {
+                        ins->op            = PIR_OP_TRUNC;
+                        ins->flags         = PIR_FLAG_NONE;
+                        ins->operands      = pir_alloc_ops(ctx->mod, 1u);
+                        ins->operands[0]   = pir_op_val(out32, ti32);
+                        ins->operand_count = 1u;
+                        return false;
+                    }
+                    gvn_alias_and_neutralize(ctx, ins, res, out32);
+                    return true;
                 }
             }
         }

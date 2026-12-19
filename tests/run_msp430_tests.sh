@@ -111,11 +111,13 @@ run_msp_suite() {
                     continue
                 fi
                 # Unoptimized -O0 of 13_optional_ops_ovf_bitops exceeds MSP430's 64 KiB 16-bit address space;
-                # 21_heap_libc_shims and 22_mem_and_str_shims declare 64-bit i64 size_t vs 16-bit MSP430 size_t.
+                # 21_heap_libc_shims, 21_heap_malloc_realloc_free, and 22_mem_and_str_shims declare 64-bit i64 size_t vs 16-bit MSP430 size_t.
                 if [ "$RT_OK" -eq 1 ] && \
                    ! { [ "$base" = "13_optional_ops_ovf_bitops" ] && [ "$opt" = "-O0" ]; } && \
                    ! { [ "$base" = "42_x64_avx512_fma_bmi2" ] && [ "$opt" = "-O0" ]; } && \
-                   [ "$base" != "21_heap_libc_shims" ] && [ "$base" != "22_mem_and_str_shims" ] && \
+                   [ "$base" != "21_heap_libc_shims" ] && \
+                   [ "$base" != "21_heap_malloc_realloc_free" ] && \
+                   [ "$base" != "22_mem_and_str_shims" ] && \
                    [ "$base" != "16_pal_os_abi" ]; then
                     if ! "$MSP_LD" --gc-sections -T runtime/msp430.ld "$rt_start" "$TMP_DIR/rt_c.o" "$obj" -o "$elf" 2>"$TMP_DIR/ld.err"; then
                         echo "FAIL: MSP430 link ($opt) failed on $f:"

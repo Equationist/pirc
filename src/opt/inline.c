@@ -254,7 +254,7 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
         out->has_cfg = true;
         ccfg = &out->cfg;
     }
-    if (ccfg->rpo_len == 0u || ccfg->rpo_len > INLINE_MAX_BLOCKS_SINGLE_CONST) {
+    if (ccfg->rpo_len == 0u || ccfg->rpo_len > INLINE_MAX_BLOCKS_SINGLE_O3_INL) {
         if (out->has_cfg) { pir_cfg_destroy(&out->cfg); out->has_cfg = false; }
         return;
     }
@@ -296,7 +296,7 @@ static void analyze_callee_inline_info(const PirModule *mod, const PirFunction *
         for (uint32_t j = 0u; j < blk->insts.len; ++j) {
             const PirInst *ins = &callee->insts.data[blk->insts.data[j]];
             n_insts += inst_inline_cost(callee, ins, target);
-            if (n_insts > INLINE_MAX_INSTS_SINGLE_CONST) {
+            if (n_insts > INLINE_MAX_INSTS_SINGLE_O3_INL) {
                 if (out->has_cfg) { pir_cfg_destroy(&out->cfg); out->has_cfg = false; }
                 return;
             }
@@ -1310,10 +1310,12 @@ bool pir_opt_inline_ex(PirModule *mod, const PirTargetSpec *target, bool o3) {
                                           call_counts[cid] == 1u && !is_addr_taken[cid] &&
                                           has_const_arg);
                 bool caller_inlinable  = (!is_self_rec[fi] &&
+                                          call_counts[fi] > 0u &&
+                                          caller->blocks.len <= INLINE_MAX_BLOCKS_SINGLE_CALL &&
                                           caller->insts.len <= INLINE_MAX_INSTS_SINGLE_CALL);
-                if (ok && callee_insts > 24u &&
+                if (ok && callee_insts > 24u && caller_inlinable &&
                     ((caller->attrs & PIR_FATTR_INLINE) != 0u ||
-                     (call_counts[fi] > 1u && caller_inlinable && !single_const_spec)) &&
+                     (call_counts[fi] > 1u && !single_const_spec)) &&
                     ci->has_backedge) {
                     ok = false;
                 }

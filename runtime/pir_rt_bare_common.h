@@ -95,16 +95,23 @@ extern void __pir_longjmp(void *jb, PIR_RT_LONGJMP_VAL_T val) __attribute__((nor
 
 #ifdef PIR_RT_NEED_HI3
 static void pir_u16_divmod(uint16_t a, uint16_t b, uint16_t *qo, uint16_t *ro) {
-    uint16_t q = 0u, r = 0u;
     if (b == 0u) { *qo = 0u; *ro = 0u; return; }
-    for (int8_t bit = 15; bit >= 0; --bit) {
-        r = (uint16_t)((r << 1u) | ((a >> (uint8_t)bit) & 1u));
-        if (r >= b) {
-            r = (uint16_t)(r - b);
-            q = (uint16_t)(q | (uint16_t)(1u << (uint8_t)bit));
-        }
+    if (a < b) { *qo = 0u; *ro = a; return; }
+    uint16_t q = 0u;
+    uint16_t bit = 1u;
+    while (b < a && (b & UINT16_C(0x8000)) == 0u) {
+        b = (uint16_t)(b << 1u);
+        bit = (uint16_t)(bit << 1u);
     }
-    *qo = q; *ro = r;
+    while (bit != 0u) {
+        if (a >= b) {
+            a = (uint16_t)(a - b);
+            q = (uint16_t)(q | bit);
+        }
+        b = (uint16_t)(b >> 1u);
+        bit = (uint16_t)(bit >> 1u);
+    }
+    *qo = q; *ro = a;
 }
 
 uint16_t __udivhi3(uint16_t a, uint16_t b);
@@ -136,19 +143,29 @@ int16_t __modhi3(int16_t a, int16_t b) {
 }
 #endif /* PIR_RT_NEED_HI3 */
 
-#ifdef PIR_RT_NEED_SI3
+#if defined(PIR_RT_NEED_SI3) || (defined(PIR_RT_NEED_DI3) && defined(__arm__) && !defined(__ARM_FEATURE_IDIV))
 static void pir_u32_divmod(uint32_t a, uint32_t b, uint32_t *qo, uint32_t *ro) {
-    uint32_t q = 0u, r = 0u;
     if (b == 0u) { *qo = 0u; *ro = 0u; return; }
-    for (int8_t bit = 31; bit >= 0; --bit) {
-        r = (r << 1u) | ((a >> (uint8_t)bit) & 1u);
-        if (r >= b) {
-            r -= b;
-            q |= (UINT32_C(1) << (uint8_t)bit);
-        }
+    if (a < b) { *qo = 0u; *ro = a; return; }
+    uint32_t q = 0u;
+    uint32_t bit = 1u;
+    while (b < a && (b & UINT32_C(0x80000000)) == 0u) {
+        b <<= 1u;
+        bit <<= 1u;
     }
-    *qo = q; *ro = r;
+    while (bit != 0u) {
+        if (a >= b) {
+            a -= b;
+            q |= bit;
+        }
+        b >>= 1u;
+        bit >>= 1u;
+    }
+    *qo = q; *ro = a;
 }
+#endif
+
+#ifdef PIR_RT_NEED_SI3
 
 uint32_t __udivsi3(uint32_t a, uint32_t b);
 uint32_t __umodsi3(uint32_t a, uint32_t b);
@@ -181,16 +198,37 @@ int32_t __modsi3(int32_t a, int32_t b) {
 
 #ifdef PIR_RT_NEED_DI3
 static void pir_u64_divmod(uint64_t a, uint64_t b, uint64_t *qo, uint64_t *ro) {
-    uint64_t q = 0u, r = 0u;
     if (b == 0u) { *qo = 0u; *ro = 0u; return; }
-    for (int8_t bit = 63; bit >= 0; --bit) {
-        r = (r << 1u) | ((a >> (uint8_t)bit) & 1u);
-        if (r >= b) {
-            r -= b;
-            q |= (UINT64_C(1) << (uint8_t)bit);
-        }
+    if (a < b) { *qo = 0u; *ro = a; return; }
+    if (((a | b) >> 32u) == 0u) {
+#if defined(PIR_RT_NEED_SI3) || (defined(__arm__) && !defined(__ARM_FEATURE_IDIV))
+        uint32_t q32 = 0u, r32 = 0u;
+        pir_u32_divmod((uint32_t)a, (uint32_t)b, &q32, &r32);
+        *qo = (uint64_t)q32;
+        *ro = (uint64_t)r32;
+#else
+        uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
+        uint32_t q32 = a32 / b32;
+        *qo = (uint64_t)q32;
+        *ro = (uint64_t)(a32 - PIR_RT_MUL32(q32, b32));
+#endif
+        return;
     }
-    *qo = q; *ro = r;
+    uint64_t q = 0u;
+    uint64_t bit = 1u;
+    while (b < a && (b & (UINT64_C(1) << 63u)) == 0u) {
+        b <<= 1u;
+        bit <<= 1u;
+    }
+    while (bit != 0u) {
+        if (a >= b) {
+            a -= b;
+            q |= bit;
+        }
+        b >>= 1u;
+        bit >>= 1u;
+    }
+    *qo = q; *ro = a;
 }
 
 uint64_t __udivmoddi4(uint64_t a, uint64_t b, uint64_t *rem);

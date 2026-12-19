@@ -438,6 +438,18 @@ static void populate_target_abi_flags(PirTargetSpec *out) {
     out->forbids_func_reloc_offset       = (out->arch == PIR_ARCH_AVR);
 }
 
+static bool target_has_hw_vec_i64_mul(PirArch arch, uint16_t max_simd_bits) {
+    if (max_simd_bits < 128u) return false;
+    /* Only targets with a native 64-bit integer SIMD multiply instruction:
+     * x86-64 AVX-512 (vpmullq), RV64 RVV (vmul.vv SEW=64), LoongArch64 LSX (vmul.d),
+     * MIPS64 MSA (mulv.d). ARM64 NEON, PPC64 VSX (POWER8), and S390X VX (z13)
+     * lack native 64-bit integer vector multiply and scalarize/emulate it. */
+    return (arch == PIR_ARCH_X86_64 && max_simd_bits >= 512u) ||
+           arch == PIR_ARCH_RV64 ||
+           arch == PIR_ARCH_LOONGARCH64 ||
+           arch == PIR_ARCH_MIPS64;
+}
+
 static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out) {
     if (!triple || !triple[0] || !out) {
         return false;
@@ -630,8 +642,7 @@ static bool pir_target_from_triple_inner(const char *triple, PirTargetSpec *out)
                                        arch == PIR_ARCH_PPC64 || arch == PIR_ARCH_S390X);
     out->caps.has_hw_vec_fabs       = (arch == PIR_ARCH_ARM64 || arch == PIR_ARCH_X86_64);
     out->caps.has_hw_vec_f32        = (out->caps.max_simd_bits >= 128u && arch != PIR_ARCH_S390X);
-    out->caps.has_hw_vec_i64_mul    = (out->caps.max_simd_bits >= 128u &&
-                                       !(arch == PIR_ARCH_X86_64 && out->caps.max_simd_bits < 512u));
+    out->caps.has_hw_vec_i64_mul    = target_has_hw_vec_i64_mul(arch, out->caps.max_simd_bits);
     out->caps.addr_hoist_limit   = (arch == PIR_ARCH_RV32)   ? 10u
                                  : (arch == PIR_ARCH_THUMB2) ? 7u
                                  : (arch == PIR_ARCH_THUMB1) ? 4u : 0u;
@@ -1008,8 +1019,7 @@ bool pir_target_apply_caps(PirTargetSpec *spec, const char *profile) {
     spec->caps.has_hw_vec_fabs    = (spec->caps.max_simd_bits >= 128u &&
                                      (spec->arch == PIR_ARCH_ARM64 || spec->arch == PIR_ARCH_X86_64));
     spec->caps.has_hw_vec_f32     = (spec->caps.max_simd_bits >= 128u && spec->arch != PIR_ARCH_S390X);
-    spec->caps.has_hw_vec_i64_mul = (spec->caps.max_simd_bits >= 128u &&
-                                     !(spec->arch == PIR_ARCH_X86_64 && spec->caps.max_simd_bits < 512u));
+    spec->caps.has_hw_vec_i64_mul = target_has_hw_vec_i64_mul(spec->arch, spec->caps.max_simd_bits);
     return true;
 }
 

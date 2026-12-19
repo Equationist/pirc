@@ -115,9 +115,12 @@ static PirValueId exc_emit_addr(PirModule *mod, PirFunction *fn, PirBlockId b,
 
 static bool invoke_is_throwing(const PirModule *mod, const PirInst *ins) {
     if (ins->op == PIR_OP_INVOKE) {
-        uint32_t attrs = (ins->sig_id < mod->sigs.len)
-                         ? mod->sigs.data[ins->sig_id].attrs
-                         : mod->funcs.data[ins->operands[0].u.sym.id].attrs;
+        uint32_t attrs = 0u;
+        if (ins->sig_id < mod->sigs.len) attrs |= mod->sigs.data[ins->sig_id].attrs;
+        if (ins->operand_count > 0u && ins->operands[0].kind == PIR_OPER_SYM &&
+            ins->operands[0].u.sym.id < mod->funcs.len) {
+            attrs |= mod->funcs.data[ins->operands[0].u.sym.id].attrs;
+        }
         return !(attrs & PIR_FATTR_NOUNWIND);
     }
     if (ins->op == PIR_OP_INVOKE_INDIRECT) {
@@ -166,7 +169,13 @@ static void invoke_get_sig(const PirModule *mod, const PirInst *ins,
     bool use_sig = (ins->op == PIR_OP_INVOKE_INDIRECT) || (ins->sig_id < mod->sigs.len);
     if (use_sig) {
         const PirSigDef *sig = &mod->sigs.data[ins->sig_id];
-        *is_nw     = (sig->attrs & PIR_FATTR_NOUNWIND) != 0u;
+        uint32_t attrs = sig->attrs;
+        if (ins->op == PIR_OP_INVOKE && ins->operand_count > 0u &&
+            ins->operands[0].kind == PIR_OPER_SYM &&
+            ins->operands[0].u.sym.id < mod->funcs.len) {
+            attrs |= mod->funcs.data[ins->operands[0].u.sym.id].attrs;
+        }
+        *is_nw     = (attrs & PIR_FATTR_NOUNWIND) != 0u;
         *ret_ty    = sig->ret_type;
         *ret_types = sig->ret_types;
         *ret_cnt   = pir_sig_ret_count(sig);
@@ -829,7 +838,172 @@ static bool lower_exceptions_table(PirModule *mod, const PirTargetSpec *target,
     return true;
 }
 
+/* Optimistic fixed-point reachable-block nounwind inference run before EH lowering.
+ * Proves non-interposable defined functions (internal/hidden linkage, or non-weak on
+ * bare-metal OS_NONE) nounwind when no reachable block can execute `resume` or a
+ * throwing call/tailcall (including mutually recursive non-throwing cycles). */
+static void exc_infer_nounwind(PirModule *mod, const PirTargetSpec *target) {
+    uint32_t nf = mod->funcs.len;
+    if (nf == 0u) return;
+
+    /* Skip inference if no invoke exists anywhere in the module. */
+    bool any_invoke = false;
+    for (uint32_t fi = 0u; fi < nf && !any_invoke; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if (!fn->is_defined) continue;
+        for (uint32_t b = 0u; b < fn->blocks.len && !any_invoke; ++b) {
+            const PirBlock *blk = &fn->blocks.data[b];
+            if (blk->insts.len == 0u) continue;
+            PirOpcode op = fn->insts.data[blk->insts.data[blk->insts.len - 1u]].op;
+            if (op == PIR_OP_INVOKE || op == PIR_OP_INVOKE_INDIRECT) any_invoke = true;
+        }
+    }
+    if (!any_invoke) return;
+
+    uint32_t max_blks = 0u;
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        if (mod->funcs.data[fi].is_defined && mod->funcs.data[fi].blocks.len > max_blks) {
+            max_blks = mod->funcs.data[fi].blocks.len;
+        }
+    }
+    if (max_blks == 0u) return;
+
+    uint8_t    *cand_nw = (uint8_t *)calloc(nf, 1u);
+    uint8_t    *reach   = (uint8_t *)malloc(max_blks);
+    PirBlockId *queue   = (PirBlockId *)malloc(max_blks * sizeof(PirBlockId));
+    if (!cand_nw || !reach || !queue) {
+        free(cand_nw);
+        free(reach);
+        free(queue);
+        return;
+    }
+
+    bool bare_metal = (target && target->os == PIR_OS_BAREMETAL);
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        const PirFunction *fn = &mod->funcs.data[fi];
+        if ((fn->attrs & PIR_FATTR_NOUNWIND) != 0u) {
+            cand_nw[fi] = 1u;
+            continue;
+        }
+        if (!fn->is_defined || fn->blocks.len == 0u || fn->naked_asm != NULL) continue;
+        bool non_interposable = (fn->linkage == PIR_LINK_INTERNAL ||
+                                 fn->linkage == PIR_LINK_HIDDEN) ||
+                                (bare_metal && fn->linkage != PIR_LINK_WEAK);
+        if (non_interposable) {
+            cand_nw[fi] = 1u;
+        }
+    }
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t fi = 0u; fi < nf; ++fi) {
+            if (!cand_nw[fi]) continue;
+            const PirFunction *fn = &mod->funcs.data[fi];
+            if ((fn->attrs & PIR_FATTR_NOUNWIND) != 0u) continue;
+            if (!fn->is_defined || fn->blocks.len == 0u) {
+                cand_nw[fi] = 0u;
+                changed = true;
+                continue;
+            }
+
+            uint32_t nb = fn->blocks.len;
+            memset(reach, 0, nb);
+            uint32_t qh = 0u, qt = 0u;
+            reach[0] = 1u;
+            queue[qt++] = 0u;
+
+            bool can_throw = false;
+            while (qh < qt && !can_throw) {
+                PirBlockId bid = queue[qh++];
+                const PirBlock *blk = &fn->blocks.data[bid];
+                for (uint32_t j = 0u; j < blk->insts.len; ++j) {
+                    const PirInst *ins = &fn->insts.data[blk->insts.data[j]];
+                    if (ins->op == PIR_OP_RESUME) {
+                        can_throw = true;
+                        break;
+                    }
+                    if (ins->op == PIR_OP_CALL || ins->op == PIR_OP_TAILCALL) {
+                        if ((ins->flags & PIR_FLAG_NOUNWIND) != 0u) continue;
+                        bool call_nw = false;
+                        if (ins->sig_id < mod->sigs.len &&
+                            (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_NOUNWIND) != 0u) {
+                            call_nw = true;
+                        }
+                        if (!call_nw && ins->operand_count > 0u &&
+                            ins->operands[0].kind == PIR_OPER_SYM &&
+                            ins->operands[0].u.sym.id < nf) {
+                            PirFuncId cid = ins->operands[0].u.sym.id;
+                            if (cand_nw[cid]) {
+                                call_nw = true;
+                            }
+                        }
+                        if (!call_nw) {
+                            can_throw = true;
+                            break;
+                        }
+                    } else if (ins->op == PIR_OP_CALL_INDIRECT ||
+                               ins->op == PIR_OP_TAILCALL_INDIRECT) {
+                        if ((ins->flags & PIR_FLAG_NOUNWIND) != 0u) continue;
+                        bool call_nw = (ins->sig_id < mod->sigs.len &&
+                                        (mod->sigs.data[ins->sig_id].attrs & PIR_FATTR_NOUNWIND) != 0u);
+                        if (!call_nw) {
+                            can_throw = true;
+                            break;
+                        }
+                    }
+                }
+                if (can_throw || blk->insts.len == 0u) continue;
+
+                PirInst *term = &fn->insts.data[blk->insts.data[blk->insts.len - 1u]];
+                uint32_t nt = pir_inst_target_count(term);
+                bool inv_nw = false;
+                if (term->op == PIR_OP_INVOKE) {
+                    if (term->sig_id < mod->sigs.len &&
+                        (mod->sigs.data[term->sig_id].attrs & PIR_FATTR_NOUNWIND) != 0u) {
+                        inv_nw = true;
+                    } else if (term->operand_count > 0u &&
+                               term->operands[0].kind == PIR_OPER_SYM &&
+                               term->operands[0].u.sym.id < nf &&
+                               cand_nw[term->operands[0].u.sym.id]) {
+                        inv_nw = true;
+                    }
+                } else if (term->op == PIR_OP_INVOKE_INDIRECT) {
+                    if (term->sig_id < mod->sigs.len &&
+                        (mod->sigs.data[term->sig_id].attrs & PIR_FATTR_NOUNWIND) != 0u) {
+                        inv_nw = true;
+                    }
+                }
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    if (inv_nw && t == 1u) continue; /* unwind target unreachable for nounwind invoke */
+                    PirBlockId succ = pir_inst_target(term, t)->target;
+                    if (succ < nb && !reach[succ]) {
+                        reach[succ] = 1u;
+                        queue[qt++] = succ;
+                    }
+                }
+            }
+
+            if (can_throw) {
+                cand_nw[fi] = 0u;
+                changed = true;
+            }
+        }
+    }
+
+    for (uint32_t fi = 0u; fi < nf; ++fi) {
+        if (cand_nw[fi] && mod->funcs.data[fi].is_defined) {
+            mod->funcs.data[fi].attrs |= PIR_FATTR_NOUNWIND;
+        }
+    }
+
+    free(cand_nw);
+    free(reach);
+    free(queue);
+}
+
 bool pir_lower_exceptions(PirModule *mod, const PirTargetSpec *target, PirDiag *diag) {
+    exc_infer_nounwind(mod, target);
     PirExceptionLowerer lowerer = (target->caps.unwind_model == PIR_UNWIND_TABLE)
                                       ? lower_exceptions_table
                                       : lower_exceptions_shadow_stack;
