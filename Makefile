@@ -567,7 +567,7 @@ suite: $(BIN) $(LD_BIN) $(BOOT_BIN) cc-pir f77-pir ada-pir blaise-pir fpc-pir ha
 # - `make release` builds both aarch64-apple-darwin (on macOS, or on Linux with MACOS_SDK=...)
 #   and static x86_64-unknown-linux-musl (using SHA-256-pinned musl + pirld on macOS or Linux).
 # - Individual targets: `make release-macos-arm64`, `make release-linux-x64`.
-RELEASE_VERSION ?= 1.1.0
+RELEASE_VERSION ?= 1.1.1
 RELEASE_DIR     ?= $(BUILD_DIR)/release
 RELEASE_CLANG   ?= clang
 MUSL_VERSION    := 1.2.5
